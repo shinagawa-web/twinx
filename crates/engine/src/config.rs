@@ -35,8 +35,8 @@ pub struct Directive {
     pub at: String,
 }
 
-pub fn tokenize(b: &[u8]) -> Result<Vec<(Tok, usize)>, (String, usize)> {
-    let (mut out, mut i, mut line, mut stmt) = (Vec::new(), 0, 1, 0);
+fn tokenize(b: &[u8], out: &mut Vec<(Tok, usize)>) -> Result<(), (String, usize)> {
+    let (mut i, mut line, mut stmt) = (0, 1, 0);
     while i < b.len() {
         let c = b[i];
         match c {
@@ -85,7 +85,7 @@ pub fn tokenize(b: &[u8]) -> Result<Vec<(Tok, usize)>, (String, usize)> {
         if matches!(out.last(), Some((Tok::Semi | Tok::Open | Tok::Close, _))) { stmt = out.len(); }
         i += 1;
     }
-    Ok(out)
+    Ok(())
 }
 
 fn lua_block(b: &[u8], mut i: usize, line: &mut usize) -> Result<usize, (String, usize)> {
@@ -174,10 +174,16 @@ pub fn read_in(text: &(impl AsRef<[u8]> + ?Sized), file: &Path, dir: &Path, file
 }
 
 pub fn read_noting(text: &(impl AsRef<[u8]> + ?Sized), file: &Path, dir: &Path, files: &impl Files, notes: &mut Notes) -> Result<Parsed, String> {
-    read_lines(text.as_ref(), file, dir, files, LineOf::FirstWord, notes)
+    let (parsed, error) = read_lines(text.as_ref(), file, dir, files, LineOf::FirstWord, notes);
+    error.map_or(Ok(parsed), Err)
 }
 
 pub fn read_as_nginx(text: &(impl AsRef<[u8]> + ?Sized), file: &Path, dir: &Path, files: &impl Files) -> Result<Parsed, String> {
+    let (parsed, error) = read_up_to_error(text, file, dir, files);
+    error.map_or(Ok(parsed), Err)
+}
+
+pub fn read_up_to_error(text: &(impl AsRef<[u8]> + ?Sized), file: &Path, dir: &Path, files: &impl Files) -> (Parsed, Option<String>) {
     read_lines(text.as_ref(), file, dir, files, LineOf::LastToken, &mut Notes::default())
 }
 
@@ -187,16 +193,31 @@ enum LineOf {
     LastToken,
 }
 
-fn read_lines(text: &[u8], file: &Path, dir: &Path, files: &impl Files, line_of: LineOf, notes: &mut Notes) -> Result<Parsed, String> {
-    let mut read = Vec::new();
-    let directives = walk(text, file, dir, files, line_of, &mut read, notes)?;
-    Ok(Parsed { directives, read })
+fn read_lines(text: &[u8], file: &Path, dir: &Path, files: &impl Files, line_of: LineOf, notes: &mut Notes) -> (Parsed, Option<String>) {
+    let mut parsed = Parsed::default();
+    let error = walk(text, file, dir, files, line_of, &mut parsed.directives, &mut parsed.read, notes).err();
+    (parsed, error)
 }
 
-fn walk(text: &[u8], file: &Path, dir: &Path, files: &impl Files, line_of: LineOf, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<Vec<Directive>, String> {
-    let at = |line: usize| format!("{}:{}", file.display(), line);
-    let toks = tokenize(text).map_err(|(msg, line)| format!("{msg} in {}", at(line)))?;
+#[allow(clippy::too_many_arguments)]
+fn walk(text: &[u8], file: &Path, dir: &Path, files: &impl Files, line_of: LineOf, out: &mut Vec<Directive>, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<(), String> {
     let mut stack: Vec<Vec<Directive>> = vec![Vec::new()];
+    let result = fill(text, file, dir, files, line_of, &mut stack, read, notes);
+    while let Some(inner) = stack.pop() {
+        match stack.last_mut() {
+            Some(outer) => outer.last_mut().unwrap().block = Some(inner),
+            None => out.extend(inner),
+        }
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill(text: &[u8], file: &Path, dir: &Path, files: &impl Files, line_of: LineOf, stack: &mut Vec<Vec<Directive>>, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<(), String> {
+    let at = |line: usize| format!("{}:{}", file.display(), line);
+    let mut toks = Vec::new();
+    let split = tokenize(text, &mut toks).map_err(|(msg, line)| format!("{msg} in {}", at(line)));
+    if line_of == LineOf::FirstWord { split.clone()?; }
     let mut words: Vec<(String, usize)> = Vec::new();
     for (tok, line) in toks {
         match tok {
@@ -209,8 +230,7 @@ fn walk(text: &[u8], file: &Path, dir: &Path, files: &impl Files, line_of: LineO
                 if first.0 == "include" {
                     if tok == Tok::Open { return Err(format!("directive \"include\" is not terminated by \";\" in {here}")); }
                     if words.len() != 1 { return Err(format!("invalid number of arguments in \"include\" directive in {here}")); }
-                    let included = include(&words.pop().unwrap().0, dir, &here, files, line_of, read, notes)?;
-                    stack.last_mut().unwrap().extend(included);
+                    include(&words.pop().unwrap().0, dir, &here, files, line_of, stack.last_mut().unwrap(), read, notes)?;
                     continue;
                 }
                 let d = Directive {
@@ -229,10 +249,11 @@ fn walk(text: &[u8], file: &Path, dir: &Path, files: &impl Files, line_of: LineO
             }
         }
     }
+    split?;
     let end = at(1 + text.iter().filter(|&&c| c == b'\n').count());
     if !words.is_empty() { return Err(format!("unexpected end of file, expecting \";\" or \"}}\" in {end}")); }
     if stack.len() > 1 { return Err(format!("unexpected end of file, expecting \"}}\" in {end}")); }
-    Ok(stack.pop().unwrap())
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -268,7 +289,8 @@ impl Notes {
     }
 }
 
-fn include(name: &str, dir: &Path, at: &str, source: &impl Files, line_of: LineOf, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<Vec<Directive>, String> {
+#[allow(clippy::too_many_arguments)]
+fn include(name: &str, dir: &Path, at: &str, source: &impl Files, line_of: LineOf, out: &mut Vec<Directive>, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<(), String> {
     let path = dir.join(name);
     let files = if path.to_string_lossy().contains(['*', '?', '[']) {
         match source.glob(&path) {
@@ -277,7 +299,6 @@ fn include(name: &str, dir: &Path, at: &str, source: &impl Files, line_of: LineO
             None => return Err(format!("glob() \"{}\" failed in {at}", path.display())),
         }
     } else { vec![path] };
-    let mut out = Vec::new();
     for file in files {
         let (text, _open) = match source.read(&file) {
             Ok(read) => read,
@@ -285,9 +306,9 @@ fn include(name: &str, dir: &Path, at: &str, source: &impl Files, line_of: LineO
             Err(e) => return Err(format!("{e} in {at}")),
         };
         read.push((file.clone(), text.clone()));
-        out.extend(walk(&text, &file, dir, source, line_of, read, notes)?);
+        walk(&text, &file, dir, source, line_of, out, read, notes)?;
     }
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]
