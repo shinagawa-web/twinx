@@ -1,34 +1,27 @@
 use md5::{Digest, Md5};
 
-use crate::vars::{Render, Request, Sent, Template};
+pub use twinx_engine::secure_link::*;
 
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct SecureLink {
-    pub variable: Option<Template>,
-    pub md5: Option<Template>,
-    pub secret: Option<Vec<u8>>,
-}
+use crate::vars::{Render, Request, Sent};
 
-impl SecureLink {
-    pub fn value(&self, r: &Request, s: &Sent) -> Option<Vec<u8>> {
-        if let Some(secret) = &self.secret { return old_style(r.request_uri().as_bytes(), secret).map(<[u8]>::to_vec) }
-        let (variable, md5) = (self.variable.as_ref()?, self.md5.as_ref()?);
-        let value = crate::vars::bytes(&variable.render(r, s));
-        let (hash, expires) = match value.iter().position(|&c| c == b',') {
-            Some(at) => {
-                let text = &value[at + 1..];
-                let expires = seconds(text).filter(|&t| t > 0)?;
-                *r.shared.secure_link_expires.lock().unwrap() = Some(text.to_vec());
-                (&value[..at], expires)
-            }
-            None => (&value[..], 0),
-        };
-        if hash.len() > 24 { return None }
-        let hash = decode_base64url(hash).filter(|h| h.len() == 16)?;
-        if hash[..] != Md5::digest(crate::vars::bytes(&md5.render(r, s)))[..] { return None }
-        let now = crate::clock::seconds();
-        Some(if expires != 0 && expires < now { b"0".to_vec() } else { b"1".to_vec() })
-    }
+pub fn value(link: &SecureLink, r: &Request, s: &Sent) -> Option<Vec<u8>> {
+    if let Some(secret) = &link.secret { return old_style(r.request_uri().as_bytes(), secret).map(<[u8]>::to_vec) }
+    let (variable, md5) = (link.variable.as_ref()?, link.md5.as_ref()?);
+    let value = crate::vars::bytes(&variable.render(r, s));
+    let (hash, expires) = match value.iter().position(|&c| c == b',') {
+        Some(at) => {
+            let text = &value[at + 1..];
+            let expires = seconds(text).filter(|&t| t > 0)?;
+            *r.shared.secure_link_expires.lock().unwrap() = Some(text.to_vec());
+            (&value[..at], expires)
+        }
+        None => (&value[..], 0),
+    };
+    if hash.len() > 24 { return None }
+    let hash = decode_base64url(hash).filter(|h| h.len() == 16)?;
+    if hash[..] != Md5::digest(crate::vars::bytes(&md5.render(r, s)))[..] { return None }
+    let now = crate::clock::seconds();
+    Some(if expires != 0 && expires < now { b"0".to_vec() } else { b"1".to_vec() })
 }
 
 fn old_style<'a>(uri: &'a [u8], secret: &[u8]) -> Option<&'a [u8]> {
