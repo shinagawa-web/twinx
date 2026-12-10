@@ -2903,7 +2903,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         if ["etag", "last-modified"].contains(&name.to_ascii_lowercase().as_str()) { resp.headers.retain(|h| !h.0.eq_ignore_ascii_case(name)); }
         if !value.is_empty() { resp.headers.push((name.clone(), value)); }
     }
-    let (cookie, logs) = level.userid.headers(r);
+    let (cookie, logs) = crate::userid::headers(&level.userid, r);
     logs.iter().for_each(|(severity, msg)| log_at(level, r, severity, msg, ""));
     resp.headers.extend(cookie);
     if let Some(m) = subbing.take() { sub_filter(level, r, &mut resp, m, streamed_sub); }

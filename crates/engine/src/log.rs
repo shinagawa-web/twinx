@@ -1,0 +1,15 @@
+use crate::template::{Escape, Template};
+
+#[derive(Debug)]
+pub struct Format {
+    pub line: Template,
+    pub escape: Escape,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Syslog {
+    pub facility: usize,
+    pub severity: Option<usize>,
+    pub tag: String,
+    pub hostname: Option<String>,
+}

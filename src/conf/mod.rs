@@ -1656,10 +1656,7 @@ pub fn unix_url(rest: &str) -> Option<(&str, Option<String>)> {
     Some(path.split_once(':').map_or((path, None), |(p, uri)| (p, Some(uri.to_string()))))
 }
 
-pub fn host_port(host: &str, default: u16) -> Option<(&str, u16)> {
-    let (name, port) = match host.rsplit_once(':') { Some((n, p)) if !p.contains(']') => (n, p.parse().ok()?), _ => (host, default) };
-    Some((name.strip_prefix('[').and_then(|n| n.strip_suffix(']')).unwrap_or(name), port))
-}
+pub use twinx_engine::addr::host_port;
 
 pub fn addresses(host: &dyn Host, name: &str, port: u16) -> Vec<SocketAddr> {
     if let Ok(ip) = name.parse::<IpAddr>() { return vec![SocketAddr::new(ip, port)]; }
@@ -1793,12 +1790,6 @@ pub const GZIP_PROXIED: [(&str, u16); 9] = [("off", 1 << 1), ("expired", 1 << 2)
 
 pub(crate) use twinx_engine::pattern::pcre;
 
-pub(crate) fn flag(d: &Directive) -> Result<bool, String> {
-    let (value, name) = (&d.args[0], &d.name);
-    let found = [("on", true), ("off", false)].into_iter().find(|f| f.0 == value.to_ascii_lowercase()).map(|f| f.1);
-    found.ok_or_else(|| format!("invalid value \"{value}\" in \"{name}\" directive, it must be \"on\" or \"off\""))
-}
-
 fn size_value(names: &crate::vars::Names, s: &str) -> Result<Template, String> {
     let t = Template::parse_in(names, s)?;
     if t.0.iter().all(|p| matches!(p, Part::Text(_))) { size(s)?; }
@@ -1826,7 +1817,7 @@ fn atoi(s: &str) -> bool {
 }
 
 pub use twinx_engine::units::size;
-use twinx_engine::units::{offset, scaled};
+use twinx_engine::units::{flag, offset, scaled};
 
 fn pool_size(name: &str, n: u64) -> Result<u64, String> {
     match name {
