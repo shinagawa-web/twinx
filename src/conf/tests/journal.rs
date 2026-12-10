@@ -626,11 +626,11 @@ fn a_wrong_stream_cipher_is_reported_when_stream_ends() {
     let wrong = "SSL_CTX_set_cipher_list(\"NOSUCH-CIPHER\") failed in t.conf:2";
     let fails = |rest: &str| build_text(&format!("stream {{ {cipher} {rest}")).unwrap_err();
     assert_eq!(fails("}"), wrong);
-    let e = fails("server { listen 127.0.0.1:8082 ipv6only=bad; return a; } }");
-    assert!(e.contains("ipv6only"), "{e}");
     let good = cipher.replace("ssl_verify_client on;", "");
     let fails = |rest: &str| build_text(&format!("stream {{ {good} {rest}")).unwrap_err();
     for rest in ["}", "server { listen 127.0.0.1:8444 ssl; return a; ssl_certificate c.crt; } }", "server { listen 127.0.0.1:8444 ssl; return a; } }", "} http { log_not_found bogus; }"] { assert_eq!(fails(rest), wrong, "{rest}") }
+    let e = fails("server { listen 127.0.0.1:8082 ipv6only=bad; return a; } }");
+    assert!(e.contains("ipv6only"), "{e}");
     assert_eq!(fails("\nmap_hash_max_size bad; }"), "\"map_hash_max_size\" directive invalid number in t.conf:3");
 }
 

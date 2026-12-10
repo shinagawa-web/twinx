@@ -42,9 +42,11 @@ my $second = 'listen 127.0.0.1:8444 ssl; return a;';
 my $cert = 'ssl_certificate cert.pem; ssl_certificate_key cert.key;';
 my $missing = 'ssl_certificate missing.pem; ssl_certificate_key missing.key;';
 my $cipher = 'ssl_ciphers NOSUCH-CIPHER;';
+my $flag = 'ssl_prefer_server_ciphers bad;';
 my $command = 'ssl_conf_command NoSuchCommand 1;';
 
 my $bad_cipher = qr/SSL_CTX_set_cipher_list\("NOSUCH-CIPHER"\) failed/;
+my $bad_flag = qr/invalid value "bad" in "ssl_prefer_server_ciphers" directive/;
 my $bad_command = qr/SSL_CONF_cmd\("NoSuchCommand", "1"\) failed/;
 my $bad_cert = qr/cannot load certificate "[^"]*missing\.pem"/;
 
@@ -52,12 +54,12 @@ like(said($t, "server { $first $cert } server { $second $cert }"),
 	qr/test is successful/, 'no error');
 
 like(said($t, "server { $first $cert $cipher }"
-	. " server { $second $cert order_unknown; }"),
-	qr/unknown directive "order_unknown"/,
+	. " server { $second $cert $flag }"),
+	$bad_flag,
 	'a reading error in a later server wins over a cipher');
 like(said($t, "server { $first $cert $command }"
-	. " server { $second $cert order_unknown; }"),
-	qr/unknown directive "order_unknown"/,
+	. " server { $second $cert $flag }"),
+	$bad_flag,
 	'a reading error in a later server wins over a command');
 like(said($t, "server { $first $cert $cipher } map_hash_max_size bad;"),
 	qr/"map_hash_max_size" directive invalid number/,
