@@ -32,6 +32,8 @@ use log::{log_cache_params, log_escape, log_level, log_parameters, syslog};
 #[macro_use]
 mod proxy;
 use proxy::proxy_pass_slashes;
+mod tls_load;
+pub use tls_load::{BUILTIN, Ocsp, SessionOptions, Stapling};
 #[macro_use]
 mod ssl;
 use ssl::{certified, small_ssl_buffer, verify_client};
@@ -1022,6 +1024,7 @@ impl Default for MailLevel {
 
 #[cfg(test)]
 pub fn build(main: &[Directive], prefix: &Path) -> Result<Config, String> {
+    tests::checks_as_it_replays(main, prefix, &crate::host::Os, Vec::new());
     build_with(main, prefix, &crate::host::Os)
 }
 
@@ -1037,11 +1040,40 @@ pub fn analyze(main: &[Directive], prefix: &Path, host: &dyn Host, read: Vec<cra
     let unprovided: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
     let mut notes = read;
     let built = build_levels(main, prefix, host, &unprovided, Some(&mut notes));
-    for name in std::mem::take(&mut *unprovided.lock().unwrap()) {
+    note_unprovided(main, std::mem::take(&mut *unprovided.lock().unwrap()), &mut notes);
+    (built, notes)
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Checked {
+    pub ignored: Vec<String>,
+    pub warnings: Vec<String>,
+    pub conflicts: Vec<(String, String)>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn check(main: &[Directive], prefix: &Path, host: &dyn Host, mut notes: Vec<crate::config::Note>) -> (Result<Checked, Refused>, Vec<crate::config::Note>) {
+    let Read { config, journal, unprovided, mut obsolete, error, .. } = match read(main, prefix, host, Some(&mut notes)) {
+        Ok(read) => read,
+        Err(refused) => return (Err(refused), notes),
+    };
+    note_unprovided(main, unprovided, &mut notes);
+    let ReadConfig { ignored, mut warnings, conflicts, .. } = config;
+    let checked = match journal::check(journal, error, host.files()) {
+        Ok(()) => Ok(Checked { ignored, warnings, conflicts }),
+        Err(error) => {
+            warnings.append(&mut obsolete);
+            Err(Refused { error, warnings })
+        }
+    };
+    (checked, notes)
+}
+
+fn note_unprovided(main: &[Directive], names: Vec<String>, notes: &mut Vec<crate::config::Note>) {
+    for name in names {
         let at = first_use(main, &name).or_else(|| main.first().map(|d| d.at.as_str())).unwrap_or_default().to_string();
         notes.push(crate::config::Note { at, what: format!("the value of ${name} is not known: twinx does not provide it") });
     }
-    (built, notes)
 }
 
 fn first_use<'a>(block: &'a [Directive], name: &str) -> Option<&'a str> {

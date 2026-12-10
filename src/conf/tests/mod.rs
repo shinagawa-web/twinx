@@ -35,6 +35,15 @@ fn build_text(text: &str) -> Result<Config, String> {
     build(&parse(&format!("{events}{text}"), Path::new("t.conf")).unwrap(), &dir)
 }
 
+pub(super) fn checks_as_it_replays(main: &[Directive], prefix: &Path, host: &dyn Host, notes: Vec<crate::config::Note>) {
+    let (mut replayed, unprovided) = (notes.clone(), Default::default());
+    let built = read(main, prefix, host, Some(&mut replayed)).and_then(|read| build_read(read, &unprovided));
+    note_unprovided(main, std::mem::take(&mut *unprovided.lock().unwrap()), &mut replayed);
+    let built = built.map(|c| Checked { ignored: c.ignored, warnings: c.warnings, conflicts: c.conflicts });
+    if built.as_ref().is_err_and(|r| r.error.starts_with("mmap(")) { return }
+    assert_eq!(check(main, prefix, host, notes), (built, replayed));
+}
+
 fn refuse_text(text: &str) -> Refused {
     let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -48,7 +57,9 @@ fn analyzed_in(text: &str, file: &Path, dir: &Path) -> (Result<Config, String>, 
         Ok(p) => p.directives,
         Err(e) => return (Err(e), notes.into_vec()),
     };
-    let (built, notes) = analyze(&main, dir, &crate::host::Os, notes.into_vec());
+    let notes = notes.into_vec();
+    checks_as_it_replays(&main, dir, &crate::host::Os, notes.clone());
+    let (built, notes) = analyze(&main, dir, &crate::host::Os, notes);
     (built.map_err(|r| r.error), notes)
 }
 
