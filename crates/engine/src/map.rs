@@ -1,7 +1,7 @@
 use std::sync::{Arc, OnceLock};
 
 use crate::config::Directive;
-use super::vars::{Names, Template};
+use crate::vars::{Names, Template};
 
 pub struct Map<T = Template> {
     pub source: T,
@@ -64,7 +64,7 @@ pub fn parse<T>(source: &str, block: &[Directive], template: &dyn Fn(&str) -> Re
         if d.name == "default" { map.default.get_or_insert(value); continue }
         if let Some(re) = key.strip_prefix('~') {
             let (caseless, re) = re.strip_prefix('*').map_or((false, re), |re| (true, re));
-            let regex = regex::Regex::new(&format!("{}{}", if caseless { "(?i)" } else { "" }, super::pattern::pcre(re))).map_err(|e| format!("invalid regular expression \"{re}\": {e} in {at}"))?;
+            let regex = regex::Regex::new(&format!("{}{}", if caseless { "(?i)" } else { "" }, crate::pattern::pcre(re))).map_err(|e| format!("invalid regular expression \"{re}\": {e} in {at}"))?;
             map.regexes.push((regex, value));
             continue
         }

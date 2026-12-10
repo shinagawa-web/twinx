@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 
 use crate::config::Directive;
 use crate::geo::Net;
-pub use crate::plain::vars::GEOIP as VARIABLES;
+pub use twinx_engine::vars::GEOIP as VARIABLES;
 use crate::vars::Request;
 
 const COUNTRY_BEGIN: u32 = 16_776_960;

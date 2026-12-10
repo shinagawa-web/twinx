@@ -1,4 +1,4 @@
-use super::{geo, map, split};
+use crate::{geo, map, split};
 
 #[derive(Default)]
 pub struct Names {
