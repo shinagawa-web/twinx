@@ -35,13 +35,13 @@ pub(super) struct MailServer {
 
 pub(super) struct MailRead {
     pub server: MailServer,
-    pub error_log: Vec<(Arc<crate::log::Log>, usize)>,
+    pub error_log: Vec<super::log::ErrorPlain>,
 }
 
-pub(super) fn build_servers(read: Vec<MailRead>, resolvers: &plain::BuiltResolvers) -> Vec<Arc<crate::mail::Server>> {
+pub(super) fn build_servers(read: Vec<MailRead>, logs: &super::log::BuiltLogs, resolvers: &plain::BuiltResolvers) -> Vec<Arc<crate::mail::Server>> {
     read.into_iter().map(|MailRead { server, error_log }| {
         let resolver = server.resolver.and_then(|id| resolvers.get(&id).cloned());
-        Arc::new(server.build(error_log, resolver))
+        Arc::new(server.build(logs.errors(&error_log), resolver))
     }).collect()
 }
 
@@ -160,9 +160,9 @@ impl Builder<'_> {
                 "proxy_timeout" => l.proxy_timeout = millis(&d.args[0]).map_err(at)?,
                 "proxy_pass_error_message" => l.pass_error_message = flag(d).map_err(at)?,
                 "error_log" => {
-                    let logs = self.runtime_error_log(&vec![d.args.clone()], &d.at)?;
+                    let log = self.error_log(&d.args, &d.at)?;
                     if !logs_set { l.error_log = Some(Vec::new()); logs_set = true; }
-                    l.error_log.get_or_insert_default().extend(logs);
+                    l.error_log.get_or_insert_default().push(log);
                 }
                 "auth_http" => {
                     let url = d.args[0].strip_prefix("http://").unwrap_or(&d.args[0]);

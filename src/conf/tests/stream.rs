@@ -609,10 +609,11 @@ fn stream_log_formats_and_access_logs_are_read_plain_and_built_once() {
     assert_eq!((a.len(), b.len(), own.len(), off.len()), (1, 1, 4, 0));
     assert!(Arc::ptr_eq(&a[0], &b[0]) && !Arc::ptr_eq(&a[0], &own[0]));
     assert!([&own[0], &own[2], &own[3]].iter().all(|l| Arc::ptr_eq(&l.format, &a[0].format)) && !Arc::ptr_eq(&own[1].format, &a[0].format));
-    let file = |l: &crate::stream_proxy::AccessLog| target_file(&l.target).unwrap();
+    let target = |l: &crate::stream_proxy::AccessLog| match &l.target { crate::stream_proxy::Target::File(f) => Some(f.clone()), crate::stream_proxy::Target::Path(_) => None };
+    let file = |l: &crate::stream_proxy::AccessLog| target(l).unwrap();
     let crate::log::Target::File(http) = &c.servers[0].level.access_log[0].target else { panic!("a literal path is a file") };
     assert!(Arc::ptr_eq(&file(&a[0]), &file(&own[0])) && Arc::ptr_eq(&file(&a[0]), http));
-    assert!(!Arc::ptr_eq(&file(&own[2]), &file(&own[3])) && target_file(&own[1].target).is_none());
+    assert!(!Arc::ptr_eq(&file(&own[2]), &file(&own[3])) && target(&own[1]).is_none());
     assert!([&a[0], &own[0], &own[2], &own[3]].iter().all(|l| file(l).file.get().is_some()));
     assert!(Arc::ptr_eq(a[0].buffer.as_ref().unwrap(), own[0].buffer.as_ref().unwrap()) && a[0].buffer.as_ref().unwrap().get().is_some());
     let _ = std::fs::remove_dir_all(&dir);

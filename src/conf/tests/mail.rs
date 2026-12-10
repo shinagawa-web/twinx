@@ -135,7 +135,7 @@ fn mail_servers_are_built_from_the_read_plain_servers() {
     assert!(read.config.mail.is_empty());
     assert_eq!(read.mail.iter().map(|r| (r.server.listen.len(), r.server.ssl.len(), r.server.protocol)).collect::<Vec<_>>(), [(1, 0, Protocol::Smtp), (2, 1, Protocol::Imap)]);
     assert_eq!(read.mail[0].server.resolver.map(|id| read.resolvers[&id].clone()), Some(crate::resolver::Params::parse(&["127.0.0.1:5353".to_string()], "", &mut crate::config::Notes::default()).unwrap()));
-    let logs: Vec<_> = read.mail.iter().map(|r| r.error_log[0].0.clone()).collect();
+    assert_eq!(read.mail.iter().map(|r| r.error_log.clone()).collect::<Vec<_>>(), [vec![(0, 1)], vec![(0, 1)]]);
     let c = super::super::build_read(read, &Default::default()).unwrap_or_else(|r| panic!("{}", r.error));
     let addr = |p: u16| SocketAddr::from(([127, 0, 0, 1], p));
     assert_eq!(c.mail.len(), 2);
@@ -148,5 +148,5 @@ fn mail_servers_are_built_from_the_read_plain_servers() {
     let timeouts = |s: &crate::mail::Server| [s.timeout, s.proxy_timeout, s.auth_http_timeout, s.resolver.as_ref().unwrap().1].map(|t| t.as_secs());
     assert_eq!((timeouts(a), timeouts(b)), ([5, 7, 60, 30], [6, 86400, 2, 3]));
     assert!(Arc::ptr_eq(&a.resolver.as_ref().unwrap().0, &b.resolver.as_ref().unwrap().0));
-    assert!(Arc::ptr_eq(&a.error_log[0].0, &logs[0]) && Arc::ptr_eq(&b.error_log[0].0, &logs[1]));
+    assert!(Arc::ptr_eq(&a.error_log[0].0, &b.error_log[0].0) && a.error_log[0].0.file.get().is_some());
 }

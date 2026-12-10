@@ -23,9 +23,13 @@ const NEAREST: [&str; 4] = ["limit_req", "limit_conn", "access_log", "error_log"
 
 pub(super) type NearestIds = [Option<usize>; 4];
 
-pub(super) type AccessLogs = HashMap<usize, Vec<Arc<AccessLog>>>;
+pub(super) type AccessLogs = HashMap<usize, Vec<usize>>;
 
-pub(super) type ErrorLogs = HashMap<usize, Vec<(Arc<crate::log::Log>, usize)>>;
+pub(super) type BuiltAccessLogs = HashMap<usize, Vec<Arc<AccessLog>>>;
+
+pub(super) type ErrorLogs = HashMap<usize, Vec<log::ErrorPlain>>;
+
+pub(super) type BuiltErrorLogs = HashMap<usize, Vec<(Arc<crate::log::Log>, usize)>>;
 
 pub(super) type CertCaches = HashMap<usize, Option<[u64; 3]>>;
 
@@ -73,7 +77,7 @@ pub(super) fn plain_servers(main: &[Directive]) -> Vec<PlainServer> {
 
 type Shared = (<kind::Runtime as kind::Kind>::FileCache, <kind::Runtime as kind::Kind>::LogCache, <kind::Runtime as kind::Kind>::QuicHostKey, <kind::Runtime as kind::Kind>::Resolver, [<kind::Runtime as kind::Kind>::CacheZone; 4], <kind::Runtime as kind::Kind>::CertCache, Option<crate::tls::SessionZone>);
 
-pub(super) fn install(servers: &mut [Server], plain: &[PlainServer], (quic_keys, cert_caches, session_zones, resolvers): (&HashMap<usize, quic::HostKey>, &BuiltCertCaches, &BuiltSessionZones, &BuiltResolvers), (passes, limits, access_logs, error_logs): (&HashMap<usize, Arc<Proxy>>, &BuiltLimits, &AccessLogs, &ErrorLogs), zones: Arc<HashMap<String, Arc<crate::cache::Zone>>>, names: &crate::vars::Names) {
+pub(super) fn install(servers: &mut [Server], plain: &[PlainServer], (quic_keys, cert_caches, session_zones, resolvers): (&HashMap<usize, quic::HostKey>, &BuiltCertCaches, &BuiltSessionZones, &BuiltResolvers), (passes, limits, access_logs, error_logs): (&HashMap<usize, Arc<Proxy>>, &BuiltLimits, &BuiltAccessLogs, &BuiltErrorLogs), zones: Arc<HashMap<String, Arc<crate::cache::Zone>>>, names: &crate::vars::Names) {
     let (mut files, mut logs, mut caches) = (HashMap::new(), HashMap::new(), HashMap::new());
     let mut zone = |p: &<kind::Plain as kind::Kind>::CacheZone, directive: &str| p.as_ref().and_then(|(id, a)| caches.entry(*id).or_insert_with(|| cache::cache_zone(names, &zones, directive, a).ok().flatten()).clone());
     let mut shared = |p: &LevelOf<kind::Plain>, session: &Option<crate::tls::SessionZone>| (built(&mut files, &p.open_file_cache, cache::file_cache), built(&mut logs, &p.log_cache, log_cache), p.quic_host_key.as_ref().and_then(|(id, _)| quic_keys.get(id).cloned()), p.resolver.as_ref().and_then(|(id, _)| resolvers.get(id).cloned()), [zone(&p.proxy_cache, "proxy_cache"), zone(&p.fastcgi_cache, "fastcgi_cache"), zone(&p.scgi_cache, "scgi_cache"), zone(&p.uwsgi_cache, "uwsgi_cache")], p.ssl_certificate_cache.as_ref().and_then(|(id, _)| cert_caches.get(id).cloned().flatten()), session.clone());
@@ -107,11 +111,25 @@ fn set_shared(level: &mut Level, value: &Shared) {
     (level.open_file_cache, level.log_cache, level.quic_host_key, level.resolver, [level.proxy_cache, level.fastcgi_cache, level.scgi_cache, level.uwsgi_cache], level.ssl_certificate_cache, level.ssl_sessions.zone) = value.clone();
 }
 
+pub(super) fn install_clients(servers: &mut [Server], clients: &[ssl::ClientSlot]) {
+    for s in servers {
+        for level in std::iter::once(&mut s.level).chain(s.locations.iter_mut().map(|l| &mut l.level)) { set_clients(level, clients) }
+    }
+}
+
+fn set_clients(level: &mut Level, clients: &[ssl::ClientSlot]) {
+    for op in &mut level.script {
+        if let Op::If(_, _, inner, _) = op { set_clients(Arc::make_mut(inner), clients) }
+    }
+    if let Some((_, inner, _)) = &mut level.limit_except { set_clients(Arc::make_mut(inner), clients) }
+    for to in [&mut level.proxy_ssl, &mut level.grpc_ssl, &mut level.uwsgi_ssl] { to.tls = to.tls_id.and_then(|id| clients.get(id).cloned()) }
+}
+
 fn set_passes(level: &mut Level, ids: Ids, passes: &HashMap<usize, Arc<Proxy>>) {
     [level.proxy, level.fastcgi, level.memcached] = ids.map(|id| id.and_then(|id| passes.get(&id).cloned()));
 }
 
-fn set_nearest(level: &mut Level, ids: NearestIds, lists: (&BuiltLimits, &AccessLogs, &ErrorLogs)) {
+fn set_nearest(level: &mut Level, ids: NearestIds, lists: (&BuiltLimits, &BuiltAccessLogs, &BuiltErrorLogs)) {
     for op in &mut level.script {
         if let Op::If(_, _, inner, _) = op { set_nearest(Arc::make_mut(inner), ids, lists) }
     }

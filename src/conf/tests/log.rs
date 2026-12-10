@@ -210,3 +210,75 @@ fn installed_error_logs_follow_main_http_server_and_locations() {
     assert_eq!((errors(&c.servers[0].level), errors(&c.servers[0].locations[0].level)), (vec![("h.log".to_string(), 3)], vec![("h.log".to_string(), 3)]));
     assert!(build_text("http { server { location / { if ($arg_x) { error_log x.log; } } } }").unwrap_err().contains("\"error_log\" directive is not allowed here"));
 }
+
+#[test]
+fn logs_are_read_plain_and_every_module_gets_one_handle_per_file() {
+    use super::super::journal::{Event, Load, Phase};
+    use super::super::log::{self, LogPlain, Open, TargetPlain};
+    let dir = std::env::temp_dir().join(format!("twinx-logs-plain-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let text = "events { }
+error_log all.log;
+error_log stderr info;
+http {
+access_log all.log;
+server { listen 127.0.0.1:8080;
+access_log all.log combined buffer=4k flush=1s;
+access_log v_$host.log;
+location / {
+error_log syslog:server=127.0.0.1:5140,tag=t warn;
+error_log all.log crit; } } }
+stream { log_format s $remote_addr; access_log all.log s;
+server { listen 127.0.0.1:9000; return a; }
+server { listen 127.0.0.1:9001; return a; error_log all.log alert; } }
+mail { auth_http 127.0.0.1:80/auth;
+server { listen 127.0.0.1:8025; protocol smtp; error_log all.log; }
+server { listen 127.0.0.1:8026; protocol smtp; } }";
+    let main = parse(text, Path::new("t.conf")).unwrap();
+    let path = dir.join("all.log");
+    for analysis in [true, false] {
+        let mut notes = Vec::new();
+        let read = super::super::read(&main, &dir, &crate::host::Os, analysis.then_some(&mut notes)).unwrap_or_else(|r| panic!("{}", r.error));
+        assert_eq!(read.error, Ok(()));
+        let load = |log: usize, open: Open, line: usize| log::Load { log, open, at: format!("t.conf:{line}"), analysis };
+        let addr = (!analysis).then(|| SocketAddr::from(([127, 0, 0, 1], 5140)));
+        let expected = [(Phase::CycleEnd, load(0, Open::Path(path.clone()), 2)), (Phase::CycleEnd, load(1, Open::Stderr, 3)), (Phase::Directive, load(2, Open::Syslog(addr, "127.0.0.1:5140".into()), 10))];
+        let loads: Vec<_> = read.journal.iter().filter_map(|e| match e { Event::Load(phase, Load::Log(l)) => Some((*phase, l)), _ => None }).collect();
+        assert_eq!(loads, expected.iter().map(|(phase, l)| (*phase, l)).collect::<Vec<_>>());
+        assert_eq!(read.logs.paths, HashMap::from([(path.clone(), 0)]));
+        assert_eq!(read.logs.list[..2], [LogPlain { syslog: None, buffer: Some((4096, Some(Duration::from_secs(1)), None)) }, LogPlain::default()]);
+        assert_eq!((read.logs.list.len(), read.logs.list[2].syslog.as_ref().map(|s| (s.tag.as_str(), s.severity))), (3, Some(("t", None))));
+        assert_eq!(read.logs.main, [(0, None), (1, Some(1))]);
+        assert!(matches!(read.logs.access.iter().map(|l| &l.target).collect::<Vec<_>>()[..], [TargetPlain::Log(0), TargetPlain::Log(0), TargetPlain::Path(_)]));
+        assert!(read.logs.access.iter().all(|l| l.format == "combined") && read.stream_logs.access[0].target == TargetPlain::Log(0));
+        assert_eq!(read.stream.iter().map(|s| s.level.error_log.clone()).collect::<Vec<_>>(), [vec![(0, 4), (1, 1)], vec![(0, 6)]]);
+        assert_eq!(read.mail.iter().map(|s| s.error_log.clone()).collect::<Vec<_>>(), [vec![(0, 4)], vec![(0, 4), (1, 1)]]);
+        assert!(read.config.logs.is_empty() && read.config.emerg_logs.is_empty() && !path.exists());
+        let c = super::super::build_read(read, &Default::default()).unwrap_or_else(|r| panic!("{}", r.error));
+        assert_eq!(path.exists(), !analysis);
+        assert_eq!((c.logs.len(), c.emerg_logs.len(), c.notice_logs.len(), c.warn_logs.len()), (1, 2, 2, 1));
+        let (all, stderr) = (&c.logs[0].1, &c.emerg_logs[1]);
+        let (http, location) = (&c.servers[0].level, &c.servers[0].locations[0].level);
+        let Target::File(access) = &http.access_log[0].target else { panic!("a literal path is a file") };
+        let crate::stream_proxy::Target::File(stream) = &c.stream[0].logs[0].target else { panic!("a literal path is a file") };
+        for log in [&c.emerg_logs[0], access, stream, &http.error_log[0].0, &location.error_log[1].0, &c.stream[0].error_log[0].0, &c.stream[1].error_log[0].0, &c.mail[0].error_log[0].0, &c.mail[1].error_log[0].0] { assert!(Arc::ptr_eq(log, all)) }
+        for log in [&http.error_log[1].0, &c.stream[0].error_log[1].0, &c.mail[1].error_log[1].0] { assert!(Arc::ptr_eq(log, stderr)) }
+        assert!([all, stderr, &location.error_log[0].0].iter().all(|l| l.file.get().is_some()));
+        let buffer = |slot: &Option<crate::log::Slot>| slot.as_ref().and_then(|s| s.get()).cloned().unwrap();
+        assert!(Arc::ptr_eq(&buffer(&http.access_log[0].buffer), &buffer(&c.stream[0].logs[0].buffer)));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_first_log_named_is_the_first_open_to_fail() {
+    for (text, name, line) in [
+        ("events { }\nstream {\nerror_log /nonexistent/twinx-d5/a.log;\n}\nerror_log /nonexistent/twinx-d5/b.log;", "b", 5),
+        ("events { }\nstream {\nerror_log /nonexistent/twinx-d5/a.log;\n}\nhttp {\naccess_log /nonexistent/twinx-d5/b.log;\naccess_log /nonexistent/twinx-d5/a.log;\n}", "a", 3),
+    ] {
+        let e = build_text(text).unwrap_err();
+        assert!(e.starts_with(&format!("open() \"/nonexistent/twinx-d5/{name}.log\" failed (")) && e.ends_with(&format!(" in t.conf:{line}")), "{e}");
+        assert!(analyzed(text).0.is_ok());
+    }
+}

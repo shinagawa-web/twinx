@@ -41,7 +41,7 @@ type Groups<'a> = (&'a upstream::BuiltUpstreams, &'a [Arc<crate::stream_proxy::G
 impl Load {
     fn run(self, names: &crate::vars::Names, built: &mut ssl::Built, zones: &cache::BuiltCacheZones, groups: Groups<'_>) -> Result<(), String> {
         match self {
-            Load::Log(l) => l.run(),
+            Load::Log(l) => l.run(built.logs()),
             Load::Tls(l) => l.run_into(names, built),
             Load::Cache(l) => l.run(zones),
             Load::Limit(l) => l.run(built.limit_zones()),
@@ -82,7 +82,7 @@ fn replay_in(journal: Vec<Event>, read: Result<(), String>, names: &crate::vars:
 
 fn merged(load: &Load) -> u8 {
     match load {
-        Load::Tls(ssl::Load::StreamClient(..)) => 0,
+        Load::Tls(ssl::Load::StreamClient { .. }) => 0,
         Load::Tls(ssl::Load::Client { .. }) => 2,
         _ => 1,
     }
