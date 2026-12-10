@@ -24,7 +24,7 @@ impl StreamLevel {
 }
 
 impl StreamLogs {
-    fn build(self, logs: &super::log::BuiltLogs) -> Vec<Arc<crate::stream_proxy::AccessLog>> {
+    fn build(self, logs: &super::log_build::BuiltLogs) -> Vec<Arc<crate::stream_proxy::AccessLog>> {
         use super::log::{AccessPlain, TargetPlain};
         use crate::stream_proxy::Target;
         let formats: HashMap<String, Arc<crate::stream_proxy::Format>> = self.formats.into_iter().map(|(name, format)| (name, Arc::new(format))).collect();
@@ -36,7 +36,7 @@ impl StreamLogs {
     }
 }
 
-pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: &[Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>], (logs, files): (StreamLogs, &super::log::BuiltLogs), maps: crate::stream_proxy::Maps<crate::geoip::Conf>, groups: &BuiltGroups, (cert_caches, session_zones, clients, resolvers): (&super::plain::BuiltCertCaches, &super::plain::BuiltSessionZones, &[ssl_build::ClientSlot], &super::plain::BuiltResolvers)) -> Vec<Arc<crate::stream_proxy::Server>> {
+pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: &[Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>], (logs, files): (StreamLogs, &super::log_build::BuiltLogs), maps: crate::stream_proxy::Maps<crate::geoip::Conf>, groups: &BuiltGroups, (cert_caches, session_zones, clients, resolvers): (&super::plain_build::BuiltCertCaches, &super::plain_build::BuiltSessionZones, &[ssl_build::ClientSlot], &super::plain_build::BuiltResolvers)) -> Vec<Arc<crate::stream_proxy::Server>> {
     let logs = logs.build(files);
     let maps = Arc::new(maps);
     let ssl: Vec<Socket> = read.iter().flat_map(|r| r.server.ssl_listen.clone()).collect();
@@ -45,7 +45,7 @@ pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: &[Arc<crate::limi
     read.into_iter().map(|StreamRead { mut server, level }| {
         let mut built = crate::stream_proxy::Server {
             logs: level.access_log.iter().map(|&i| Arc::clone(&logs[i])).collect(),
-            log_cache: level.open_log_file_cache.map(|(id, params)| Arc::clone(log_caches.entry(id).or_insert_with(|| super::log::log_cache_of(params)))),
+            log_cache: level.open_log_file_cache.map(|(id, params)| Arc::clone(log_caches.entry(id).or_insert_with(|| super::log_build::log_cache_of(params)))),
             error_log: files.errors(&level.error_log),
             maps: Arc::clone(&maps),
             resolver: level.resolver.and_then(|id| resolvers.get(&id).cloned()),
@@ -61,7 +61,7 @@ pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: &[Arc<crate::limi
 }
 
 impl StreamServer {
-    fn build(self, plain: StreamLevel, server: &mut crate::stream_proxy::Server, (conn_zones, cert_caches, session_zones, clients): (&[Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>], &super::plain::BuiltCertCaches, &super::plain::BuiltSessionZones, &[ssl_build::ClientSlot])) {
+    fn build(self, plain: StreamLevel, server: &mut crate::stream_proxy::Server, (conn_zones, cert_caches, session_zones, clients): (&[Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>], &super::plain_build::BuiltCertCaches, &super::plain_build::BuiltSessionZones, &[ssl_build::ClientSlot])) {
         let cache = |id: Option<usize>| id.and_then(|id| cert_caches.get(&id).cloned().flatten());
         (server.certificate_cache, server.proxy_ssl_cache) = (cache(plain.tls.certificate_cache), cache(plain.proxy_tls.cache));
         server.proxy_ssl = plain.proxy_tls.slot.and_then(|id| clients.get(id).cloned());
@@ -73,7 +73,7 @@ impl StreamServer {
 }
 
 impl StreamUpstream {
-    pub(super) fn build(self, resolvers: &super::plain::BuiltResolvers) -> crate::stream_proxy::Group {
+    pub(super) fn build(self, resolvers: &super::plain_build::BuiltResolvers) -> crate::stream_proxy::Group {
         let mut balance = self.balance;
         if let crate::stream_proxy::Balance::Consistent(_, points) = &mut balance { *points = crate::stream_proxy::points(&self.peers) }
         let mut group = crate::stream_proxy::Group::new(self.name, self.peers.into_iter().map(crate::stream_proxy::built).collect());
@@ -86,7 +86,7 @@ impl StreamUpstream {
 
 pub(super) type BuiltGroups = Arc<Vec<Arc<crate::stream_proxy::Group>>>;
 
-pub(super) fn build_groups(groups: Vec<StreamUpstream>, resolvers: &super::plain::BuiltResolvers) -> BuiltGroups {
+pub(super) fn build_groups(groups: Vec<StreamUpstream>, resolvers: &super::plain_build::BuiltResolvers) -> BuiltGroups {
     Arc::new(groups.into_iter().map(|plain| Arc::new(plain.build(resolvers))).collect())
 }
 

@@ -36,23 +36,7 @@ pub(super) enum Event {
     Refused { at: String, message: String },
 }
 
-type Groups<'a> = (&'a upstream::BuiltUpstreams, &'a [Arc<crate::stream_proxy::Group>]);
-
 impl Load {
-    fn run(self, names: &crate::vars::Names, built: &mut ssl_build::Built, zones: &cache::BuiltCacheZones, groups: Groups<'_>) -> Result<(), String> {
-        match self {
-            Load::Log(l) => l.run(built.logs()),
-            Load::Tls(l) => l.run_into(names, built),
-            Load::Cache(l) => l.run(zones),
-            Load::Limit(l) => l.run(built.limit_zones()),
-            Load::Session(l) => l.run(built.session_zones()),
-            Load::Upstream(l) => l.run(groups.0),
-            Load::StreamGroup(l) => l.run(groups.1),
-            Load::File(l) => l.run_into(&crate::disk::Disk, built.quic_keys()),
-            Load::Module(l) => l.run(&crate::disk::Disk),
-        }
-    }
-
     fn check(self, trials: &mut zone::Trials<'_>) -> Result<(), String> {
         match self {
             Load::Tls(ssl::Load::OcspZone { name, size, at }) => trials.ocsp(name, size, &at),
@@ -67,20 +51,12 @@ impl Load {
     }
 }
 
-pub(super) fn replay(journal: Vec<Event>, read: Result<(), String>) -> Result<(), String> {
-    replay_in(journal, read, &crate::vars::Names::default(), &mut ssl_build::Built::default(), &HashMap::new(), (&HashMap::new(), &[]))
-}
-
-fn replay_in(journal: Vec<Event>, read: Result<(), String>, names: &crate::vars::Names, built: &mut ssl_build::Built, zones: &cache::BuiltCacheZones, groups: Groups<'_>) -> Result<(), String> {
-    walk(journal, read, |load| load.run(names, built, zones, groups))
-}
-
 pub(super) fn check(journal: Vec<Event>, read: Result<(), String>, host: &dyn Host) -> Result<(), String> {
     let mut trials = zone::Trials::new(host);
     walk(journal, read, |load| load.check(&mut trials))
 }
 
-fn walk(journal: Vec<Event>, read: Result<(), String>, mut run: impl FnMut(Load) -> Result<(), String>) -> Result<(), String> {
+pub(super) fn walk(journal: Vec<Event>, read: Result<(), String>, mut run: impl FnMut(Load) -> Result<(), String>) -> Result<(), String> {
     let mut last = Vec::new();
     let mut open: Vec<(Block, Load)> = Vec::new();
     for event in journal {
@@ -112,9 +88,4 @@ fn merged(load: &Load) -> u8 {
         },
         _ => 1,
     }
-}
-
-pub(super) fn replay_names(journal: Vec<Event>, read: Result<(), String>, names: &crate::vars::Names, mut built: ssl_build::Built, zones: &cache::BuiltCacheZones, groups: Groups<'_>) -> (Result<(), String>, ssl_build::Built) {
-    let result = replay_in(journal, read, names, &mut built, zones, groups);
-    (result, built)
 }

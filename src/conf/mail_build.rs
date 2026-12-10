@@ -1,7 +1,7 @@
 use super::*;
 use super::mail::{MailRead, MailServer};
 
-pub(super) fn build_servers(read: Vec<MailRead>, logs: &super::log::BuiltLogs, resolvers: &plain::BuiltResolvers) -> Vec<Arc<crate::mail::Server>> {
+pub(super) fn build_servers(read: Vec<MailRead>, logs: &super::log_build::BuiltLogs, resolvers: &plain_build::BuiltResolvers) -> Vec<Arc<crate::mail::Server>> {
     read.into_iter().map(|MailRead { server, error_log }| {
         let resolver = server.resolver.and_then(|id| resolvers.get(&id).cloned());
         Arc::new(server.build(logs.errors(&error_log), resolver))

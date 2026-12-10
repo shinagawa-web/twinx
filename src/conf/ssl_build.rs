@@ -50,7 +50,7 @@ fn configured(load: &ClientLoad) -> Result<Arc<rustls::ClientConfig>, String> {
 }
 
 impl ServerOptions {
-    pub(super) fn build(self, zones: &super::plain::BuiltSessionZones) -> crate::tls::Options {
+    pub(super) fn build(self, zones: &super::plain_build::BuiltSessionZones) -> crate::tls::Options {
         let s = self.sessions;
         let sessions = crate::tls::Sessions { tickets: s.tickets, cache: s.cache, builtin: s.builtin, zone: s.zone.and_then(|name| zones.get(&name).cloned()), timeout: s.timeout, early_data: s.early_data };
         crate::tls::Options { verify: self.verify, sessions, compress: self.compress, ciphers: self.ciphers, protocols: self.protocols, prefer: self.prefer, curves: self.curves, crl: self.crl, depth: self.depth, ocsp: self.ocsp, ticket_keys: self.ticket_keys, stapling: self.stapling, client_ca: self.client_ca, tls13: None, ktls: false }
@@ -86,10 +86,10 @@ fn commanded_server(load: ServerLoad, commands: &[(String, String)], strict: boo
 
 #[derive(Default)]
 pub(super) struct Built {
-    cert_caches: super::plain::BuiltCertCaches,
+    cert_caches: super::plain_build::BuiltCertCaches,
     quic_keys: super::quic_build::BuiltKeys,
     limit_zones: crate::limit::Zones,
-    session_zones: super::plain::BuiltSessionZones,
+    session_zones: super::plain_build::BuiltSessionZones,
     logs: Vec<Arc<crate::log::Log>>,
     clients: Vec<ClientSlot>,
     stream_clients: Vec<ClientSlot>,
@@ -99,7 +99,7 @@ pub(super) struct Built {
 }
 
 impl Built {
-    pub(super) fn with_cert_caches(cert_caches: super::plain::BuiltCertCaches) -> Built {
+    pub(super) fn with_cert_caches(cert_caches: super::plain_build::BuiltCertCaches) -> Built {
         Built { cert_caches, ..Built::default() }
     }
 
@@ -115,7 +115,7 @@ impl Built {
         &self.limit_zones
     }
 
-    pub(super) fn with_session_zones(self, session_zones: super::plain::BuiltSessionZones) -> Built {
+    pub(super) fn with_session_zones(self, session_zones: super::plain_build::BuiltSessionZones) -> Built {
         Built { session_zones, ..self }
     }
 
@@ -123,7 +123,7 @@ impl Built {
         Built { clients, stream_clients, ..self }
     }
 
-    pub(super) fn session_zones(&self) -> &super::plain::BuiltSessionZones {
+    pub(super) fn session_zones(&self) -> &super::plain_build::BuiltSessionZones {
         &self.session_zones
     }
 

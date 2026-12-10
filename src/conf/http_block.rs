@@ -1,7 +1,7 @@
 use super::*;
 
 impl Builder<'_> {
-    pub(super) fn http(&mut self, block: &[Directive], error_log_id: Option<usize>) -> Result<Vec<ReadServer>, String> {
+    pub(super) fn http(&mut self, block: &[Directive], end: &str, error_log_id: Option<usize>) -> Result<Vec<ReadServer>, String> {
         let (temp, proxy_temp, fastcgi_temp, scgi_temp, uwsgi_temp) = (self.path("client_body_temp"), self.path("proxy_temp"), self.path("fastcgi_temp"), self.path("scgi_temp"), self.path("uwsgi_temp"));
         let mut ssl = ReadSslTo { session_reuse: true, verify_depth: 1, protocols: [true, true], ..ReadSslTo::default() };
         self.ssl_to_tls(&mut ssl, true, "proxy", true);
@@ -135,7 +135,9 @@ impl Builder<'_> {
         let servers = block.iter().filter(|d| d.name == "server");
         let servers: Vec<ReadServer> = servers.map(|d| { self.later = later_upstreams(block, d); self.server(d.block.as_deref().unwrap_or_default(), &level, &d.at).map(|s| ReadServer { at: d.at.clone(), ..s }) }).collect::<Result<_, _>>()?;
         self.later.clear();
-        if servers.iter().any(|s| s.level.large_header_buffers.1 < s.level.connection_pool) { return Err("the \"large_client_header_buffers\" size must be equal to or greater than \"connection_pool_size\"".into()) }
+        let analysis = self.analysis;
+        let at_end = |e: String| if analysis { e } else { format!("{e} in {end}") };
+        if servers.iter().any(|s| s.level.large_header_buffers.1 < s.level.connection_pool) { return Err(at_end("the \"large_client_header_buffers\" size must be equal to or greater than \"connection_pool_size\"".into())) }
         certified(self, &servers, &block.iter().filter(|d| d.name == "server").map(|d| d.at.as_str()).collect::<Vec<_>>())?;
         let tls: Vec<&Socket> = servers.iter().flat_map(|s| &s.ssl).collect();
         servers.iter().filter(|s| s.listen.iter().any(|a| tls.contains(&a))).try_for_each(|s| small_ssl_buffer(self, &s.level))?;
@@ -147,7 +149,7 @@ impl Builder<'_> {
             check_buffers("fastcgi", (l.fastcgi_buffer_size, l.fastcgi_buffers), (l.fastcgi_busy_buffers_size, l.fastcgi_temp_file_write_size, l.fastcgi_max_temp_file_size))?;
             check_buffers("scgi", (l.scgi_buffer_size, l.scgi_buffers), (l.scgi_busy_buffers_size, l.scgi_temp_file_write_size, l.scgi_max_temp_file_size))?;
             check_buffers("uwsgi", (l.uwsgi_buffer_size, l.uwsgi_buffers), (l.uwsgi_busy_buffers_size, l.uwsgi_temp_file_write_size, l.uwsgi_max_temp_file_size))
-        })?;
+        }).map_err(at_end)?;
         if default("proxy_temp_path") { self.temp_path("proxy_temp", &[1, 2], None)?; }
         if default("fastcgi_temp_path") { self.temp_path("fastcgi_temp", &[1, 2], None)?; }
         if default("uwsgi_temp_path") { self.temp_path("uwsgi_temp", &[1, 2], None)?; }

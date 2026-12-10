@@ -231,25 +231,9 @@ pub(super) struct CacheZonePlain {
 
 pub(super) type CacheZones = HashMap<String, CacheZonePlain>;
 
-pub(super) type BuiltCacheZones = HashMap<String, Arc<crate::cache::Zone>>;
-
-pub(super) fn cache_zone_of(p: &CacheZonePlain) -> Arc<crate::cache::Zone> {
-    let mut zone = crate::cache::Zone::unshared(p.path.clone(), &p.levels, p.inactive, p.limits, p.manager);
-    zone.tag = p.tag;
-    Arc::new(zone)
-}
-
-pub(super) fn cache_zones_of(zones: &CacheZones) -> BuiltCacheZones {
-    zones.iter().map(|(name, p)| (name.clone(), cache_zone_of(p))).collect()
-}
-
 pub(super) fn temp_levels(args: &[String]) -> Option<Vec<usize>> {
     let levels: Vec<usize> = args.iter().map(|a| a.parse().ok().filter(|n| (1..=10).contains(n) && a.bytes().all(|c| c.is_ascii_digit()))).collect::<Option<_>>()?;
     (levels.iter().sum::<usize>() <= 10).then_some(levels)
-}
-
-pub(super) fn file_cache_of((max, inactive): (usize, u64)) -> Arc<crate::ofc::Cache> {
-    Arc::new(crate::ofc::Cache::new(max, inactive))
 }
 
 pub(super) fn file_cache_params(args: &[String]) -> Result<Option<(usize, u64)>, String> {
@@ -270,13 +254,6 @@ pub(super) fn file_cache_params(args: &[String]) -> Result<Option<(usize, u64)>,
     if off { return Ok(None); }
     if max == 0 { return Err("\"open_file_cache\" must have the \"max\" parameter".into()); }
     Ok(Some((max as usize, inactive as u64)))
-}
-
-pub(super) fn cache_zone(names: &crate::vars::Names, zones: &Arc<HashMap<String, Arc<crate::cache::Zone>>>, directive: &str, a: &str) -> Result<Option<CacheZone>, String> {
-    match Template::parse_in(names, a)? {
-        t if t.fixed().is_none() => Ok(Some(CacheZone::Named(t, super::http_block::cache_tag(directive), Arc::clone(zones)))),
-        _ => (a != "off").then(|| zones.get(a).cloned().map(CacheZone::Fixed).ok_or_else(|| format!("\"{directive}\" zone \"{a}\" is unknown"))).transpose(),
-    }
 }
 
 impl Builder<'_> {

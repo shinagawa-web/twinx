@@ -175,7 +175,7 @@ fn levels_of_temporary_files() {
         ("client_body_temp_path proxy_temp;\nserver { }", default("proxy_temp", 1)),
         ("\nproxy_temp_path client_body_temp 1; server { }", default("client_body_temp", 2)),
         ("server { proxy_buffers 1 4k; }\nserver { proxy_temp_path client_body_temp 1; }", default("client_body_temp", 2)),
-        ("server { proxy_buffers 1 4k; }\nserver { client_body_temp_path proxy_temp; }", "there must be at least 2 \"proxy_buffers\"".into()),
+        ("server { proxy_buffers 1 4k; }\nserver { client_body_temp_path proxy_temp; }", "there must be at least 2 \"proxy_buffers\" in t.conf:2".into()),
     ] {
         assert_eq!(build_text(&format!("http {{ {http} }}")).err(), Some(want), "{http}");
     }
@@ -238,7 +238,7 @@ fn runtime_cache_fields_keep_their_types() {
 fn open_log_file_cache_is_built_from_its_plain_value() {
     let args = ["max=3", "inactive=20s", "min_uses=2", "valid=1m"].map(String::from);
     let c = build_text("http { open_log_file_cache max=3 inactive=20s min_uses=2 valid=1m; server { listen 127.0.0.1:8080; } }").unwrap();
-    assert_eq!(format!("{:?}", c.servers[0].level.log_cache), format!("{:?}", log_cache_params(&args).unwrap().map(crate::conf::log::log_cache_of)));
+    assert_eq!(format!("{:?}", c.servers[0].level.log_cache), format!("{:?}", log_cache_params(&args).unwrap().map(crate::conf::log_build::log_cache_of)));
     assert!(build_text("http { open_log_file_cache max=0; }").unwrap_err().contains("\"open_log_file_cache\" must have \"max\" parameter in t.conf:1"));
 }
 
@@ -246,7 +246,7 @@ fn open_log_file_cache_is_built_from_its_plain_value() {
 fn open_file_cache_is_built_from_its_plain_value() {
     let args = ["max=10", "inactive=30s"].map(String::from);
     let c = build_text("http { open_file_cache max=10 inactive=30s; server { listen 127.0.0.1:8080; } }").unwrap();
-    assert_eq!(format!("{:?}", c.servers[0].level.open_file_cache), format!("{:?}", crate::conf::cache::file_cache_params(&args).unwrap().map(crate::conf::cache::file_cache_of)));
+    assert_eq!(format!("{:?}", c.servers[0].level.open_file_cache), format!("{:?}", crate::conf::cache::file_cache_params(&args).unwrap().map(crate::conf::cache_build::file_cache_of)));
     assert!(build_text("http { open_file_cache inactive=10s; }").unwrap_err().contains("\"open_file_cache\" must have the \"max\" parameter in t.conf:1"));
 }
 
