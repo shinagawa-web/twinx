@@ -4,10 +4,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-pub type Opened = std::io::Result<(File, Metadata)>;
+pub use twinx_engine::ofc::*;
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Use { pub valid: u64, pub min_uses: u64, pub errors: bool }
+pub type Opened = std::io::Result<(File, Metadata)>;
 
 #[derive(Debug)]
 pub struct Cache { max: usize, inactive: u64, files: Mutex<Files> }

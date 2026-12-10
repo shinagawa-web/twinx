@@ -57,9 +57,10 @@ pub fn param(ctype: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::tests::Mem;
 
     fn block(text: &str) -> Vec<Directive> {
-        crate::config::parse(&format!("m {{ {text} }}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap().remove(0).block.unwrap()
+        crate::config::parse(&format!("m {{ {text} }}"), std::path::Path::new("t"), &Mem(Vec::new())).unwrap().remove(0).block.unwrap()
     }
 
     fn args(a: &str, b: &str) -> Vec<String> {
