@@ -228,6 +228,15 @@ fn access_log_off_takes_no_parameter() {
 }
 
 #[test]
+fn stream_access_log_needs_a_format() {
+    for text in ["stream {\naccess_log a.log;\n}", "stream { server { listen 127.0.0.1:9000; return a;\naccess_log off; access_log $remote_addr.log;\n} }"] {
+        assert_eq!(build_text(text).unwrap_err(), "log format is not specified in t.conf:2");
+        assert_eq!(analyzed(text).0.unwrap_err(), "log format is not specified in t.conf:2");
+    }
+    assert_eq!(build_text("stream {\naccess_log a.log buffer=4k;\n}").unwrap_err(), "unknown log format \"buffer=4k\" in t.conf:2");
+}
+
+#[test]
 fn stream_access_log_off_wins_in_its_block() {
     let text = "stream { log_format f $remote_addr; access_log off; access_log t.log f; server { listen 127.0.0.1:9000; return a; } \
         server { listen 127.0.0.1:9001; access_log a.log f; return a; } server { listen 127.0.0.1:9002; access_log b.log f; access_log off; return a; } }";
