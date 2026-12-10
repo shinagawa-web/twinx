@@ -8,12 +8,18 @@ pub trait Files {
     fn read(&self, path: &Path) -> Result<(Vec<u8>, impl Sized), String> where Self: Sized;
     fn bytes(&self, path: &Path, limit: Option<u64>) -> Result<Vec<u8>, Unread>;
     fn glob(&self, pattern: &Path) -> Option<Vec<PathBuf>>;
+    fn complete(&self) -> bool { true }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Unread {
+    NotGiven,
     Open(i32, String),
     Read(i32, String),
+}
+
+pub fn not_given(directive: &str, path: &Path) -> String {
+    format!("not checked: file \"{}\" in \"{directive}\" was not given", path.display())
 }
 
 pub fn first(mut bytes: Vec<u8>, limit: Option<u64>) -> Vec<u8> {
@@ -325,6 +331,7 @@ fn include(name: &str, dir: &Path, at: &str, source: &impl Files, line_of: LineO
     let path = dir.join(name);
     let files = if path.to_string_lossy().contains(['*', '?', '[']) {
         match source.glob(&path) {
+            Some(files) if files.is_empty() && notes.analyzing() && !source.complete() => { notes.note(at, format!("include \"{}\" not read: no matching file was given", path.display())); files }
             Some(files) => files,
             None if notes.analyzing() => { notes.note(at, format!("include \"{}\" not read: glob() failed", path.display())); Vec::new() }
             None => return Err(format!("glob() \"{}\" failed in {at}", path.display())),

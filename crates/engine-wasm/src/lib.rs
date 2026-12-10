@@ -86,7 +86,7 @@ impl Files for MapFiles {
 
     fn bytes(&self, path: &Path, limit: Option<u64>) -> Result<Vec<u8>, config::Unread> {
         let _open = OpenFile::open(&self.open).ok_or_else(|| config::Unread::Open(24, "Too many open files".into()))?;
-        let text = self.files.get(path.to_string_lossy().as_ref()).ok_or_else(|| config::Unread::Open(2, "No such file or directory".into()))?;
+        let text = self.files.get(path.to_string_lossy().as_ref()).ok_or(config::Unread::NotGiven)?;
         Ok(config::first(text.clone().into_bytes(), limit))
     }
 

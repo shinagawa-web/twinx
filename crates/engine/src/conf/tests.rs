@@ -44,3 +44,98 @@ fn passes_are_recorded_by_directive() {
         assert_eq!(b.record_pass(module, &directive(target)).unwrap_err(), error);
     }
 }
+
+struct Alone;
+
+impl Host for Alone {
+    fn asks_system(&self) -> bool { false }
+    fn root(&self) -> bool { true }
+    fn cpus(&self) -> usize { 1 }
+    fn page_size(&self) -> u64 { 4096 }
+    fn cacheline(&self) -> u64 { 64 }
+    fn hostname(&self) -> Option<String> { None }
+    fn user(&self, _: &str) -> std::io::Result<u32> { panic!("user") }
+    fn group(&self, _: &str) -> std::io::Result<u32> { panic!("group") }
+    fn resolve(&self, _: &str, _: u16) -> std::io::Result<Vec<SocketAddr>> { Err(std::io::ErrorKind::Unsupported.into()) }
+    fn addrinfo(&self, _: &str) -> Vec<IpAddr> { Vec::new() }
+    fn trial_map(&self, _: usize) -> Result<Box<dyn core::any::Any>, String> { Ok(Box::new(())) }
+    fn files(&self) -> &dyn crate::config::Files { &Nothing }
+}
+
+struct Nothing;
+
+impl crate::config::Files for Nothing {
+    fn read(&self, path: &Path) -> Result<(Vec<u8>, impl Sized), String> { Err::<(Vec<u8>, ()), _>(format!("\"{}\" was not given", path.display())) }
+    fn bytes(&self, _: &Path, _: Option<u64>) -> Result<Vec<u8>, crate::config::Unread> { Err(crate::config::Unread::NotGiven) }
+    fn glob(&self, _: &Path) -> Option<Vec<PathBuf>> { Some(Vec::new()) }
+    fn complete(&self) -> bool { false }
+}
+
+fn checked_alone(text: &str) -> (Result<Checked, String>, Vec<String>) {
+    let mut notes = crate::config::Notes::taking();
+    let parsed = crate::config::read_noting(text, Path::new("t.conf"), Path::new("/p"), &Nothing, &mut notes).unwrap();
+    let (checked, notes) = check(&parsed.directives, Path::new("/p"), &Alone, notes.into_vec());
+    (checked.map_err(|r| r.error), notes.iter().map(ToString::to_string).collect())
+}
+
+#[test]
+fn what_a_caller_without_files_or_dns_cannot_check_is_a_note() {
+    let file = |directive: &str, path: &str| format!("file \"{path}\" in \"{directive}\" was not given");
+    let host = |directive: &str, name: &str| format!("host \"{name}\" in \"{directive}\" cannot be looked up here");
+    let cases = [
+        ("load_module modules/a.so;", file("load_module", "/p/modules/a.so")),
+        ("http { server { quic_host_key /k/host.key; } }", file("quic_host_key", "/k/host.key")),
+        ("http { geoip_country /g/c.dat; }", file("geoip_country", "/g/c.dat")),
+        ("http { geoip_city /g/c.dat utf8; }", file("geoip_city", "/g/c.dat")),
+        ("http { geoip_org /g/o.dat; }", file("geoip_org", "/g/o.dat")),
+        ("stream { geoip_country /g/c.dat; }", file("geoip_country", "/g/c.dat")),
+        ("stream { geoip_city /g/c.dat; }", file("geoip_city", "/g/c.dat")),
+        ("stream { geoip_org /g/o.dat; }", file("geoip_org", "/g/o.dat")),
+        ("http { set_real_ip_from lb.example; }", host("set_real_ip_from", "lb.example")),
+        ("stream { set_real_ip_from lb.example; }", host("set_real_ip_from", "lb.example")),
+        ("mail { set_real_ip_from lb.example; }", host("set_real_ip_from", "lb.example")),
+        ("mail { auth_http http://auth.example:9000/auth; }", host("auth_http", "auth.example")),
+        ("mail { auth_http 127.0.0.1:9000; server { listen mx.example:25; } }", host("listen", "mx.example")),
+        ("stream { server { listen db.example:5432; return x; } }", host("listen", "db.example")),
+        ("stream { server { listen 127.0.0.1:5432; proxy_pass db.example:5432; } }", host("proxy_pass", "db.example")),
+        ("stream { server { listen 127.0.0.1:5432; pass db.example:5432; } }", host("pass", "db.example")),
+        ("stream { upstream u { server db.example:5432; } }", host("server", "db.example")),
+        ("http { server { location / { fastcgi_pass php.example:9000; } } }", host("fastcgi_pass", "php.example")),
+        ("http { server { location / { grpc_pass grpc://g.example:9000; } } }", host("grpc_pass", "g.example")),
+        ("error_log syslog:server=logs.example;", host("syslog:server", "logs.example")),
+        ("user www staff;", "user \"www\" and group \"staff\" cannot be looked up here".to_string()),
+        ("worker_processes auto; worker_cpu_affinity 01 10 11;", "the number of \"worker_cpu_affinity\" masks, the number of CPUs is not known here".to_string()),
+    ];
+    for (text, what) in cases {
+        let want = [format!("t.conf:1: not checked: {what}")];
+        let unchecked = |notes: Vec<String>| notes.into_iter().filter(|n| n.contains(": not checked: ")).collect::<Vec<_>>();
+        let (checked, notes) = checked_alone(&format!("{text}\nevents {{ }}\n"));
+        assert_eq!(checked.map(|c| c.warnings), Ok(Vec::new()), "{text}");
+        assert_eq!(unchecked(notes), want, "{text}");
+        let (checked, notes) = checked_alone(&format!("{text}\nevents {{ }}\nworker_priority x;\n"));
+        assert_eq!(checked.map(|c| c.warnings), Err("\"worker_priority\" directive invalid number in t.conf:3".to_string()), "{text}");
+        assert_eq!(unchecked(notes), want, "{text}");
+    }
+}
+
+#[test]
+fn a_name_that_is_not_looked_up_causes_no_false_error_and_hides_none() {
+    let error = |text: &str| checked_alone(&format!("{text}\nevents {{ }}\n")).0.map(|c| c.conflicts).map_err(|e| e.split(" in t.conf").next().unwrap_or_default().to_string());
+    for text in [
+        "mail { auth_http 127.0.0.1:9000; server { listen a.example:25; } server { listen b.example:25; } server { listen 25; } }",
+        "stream { server { listen a.example:53; listen b.example:53; listen 53; return x; } }",
+        "http { server { listen a.example:80 default_server; } server { listen b.example:80 default_server; } server { listen 80 default_server; } }",
+    ] {
+        assert_eq!(error(text), Ok(Vec::new()), "{text}");
+    }
+    assert_eq!(error("http { set_real_ip_from 1/8; }"), Err("host not found in set_real_ip_from \"1/8\"".into()));
+    assert_eq!(error("http { geoip_country /g/c.dat latin1; }"), Err("invalid parameter \"latin1\"".into()));
+    assert_eq!(error("stream { upstream u { server db.example:0; } }"), Err("invalid port in upstream \"db.example:0\"".into()));
+}
+
+#[test]
+fn an_include_without_a_given_file_is_a_note() {
+    let (checked, notes) = checked_alone("events { }\ninclude conf.d/*.conf;\ninclude a.conf;\n");
+    assert!(checked.is_ok());
+    assert_eq!(notes, ["t.conf:2: include \"/p/conf.d/*.conf\" not read: no matching file was given", "t.conf:3: include \"/p/a.conf\" not read: \"/p/a.conf\" was not given"]);
+}

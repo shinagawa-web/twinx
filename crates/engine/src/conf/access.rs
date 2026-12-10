@@ -53,6 +53,15 @@ pub fn access_net(arg: &str) -> Result<Option<crate::geo::Net>, String> {
 }
 
 impl Builder<'_> {
+    pub fn real_ip_from(&self, d: &Directive) -> Result<Vec<crate::geo::Net>, String> {
+        let arg = &d.args[0];
+        if self.analysis && crate::geo::net(arg).is_none() && crate::addr::stand_in(self.host, arg).is_some() {
+            self.note(&d.at, unchecked_host(arg, &d.name));
+            return Ok(Vec::new())
+        }
+        real_ip_from(self.host, arg).map_err(|e| format!("{e} in {}", d.at))
+    }
+
     pub fn plain_limit_req(args: &[Vec<String>], zones: &[crate::limit::ReqZonePlain]) -> Result<Vec<crate::limit::ReqPlain>, String> {
         args.iter().try_fold(Vec::new(), |mut limits, a| {
             let limit = crate::limit::req_plain(a, &limits, |n| zones.iter().any(|z| z.name == n))?;
@@ -102,7 +111,7 @@ impl Builder<'_> {
                 access.get_or_insert_default().push((access_net(&d.args[0]).map_err(at)?, d.name == "allow"));
             }
             "satisfy" => level.satisfy_any = ["all", "any"].iter().position(|v| *v == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"satisfy\" directive, it must be \"all\" or \"any\"", d.args[0])))? == 1,
-            "set_real_ip_from" => real_from.get_or_insert_default().extend(real_ip_from(self.host, &d.args[0]).map_err(at)?),
+            "set_real_ip_from" => real_from.get_or_insert_default().extend(self.real_ip_from(d)?),
             "real_ip_header" => level.real_ip_header = d.args[0].clone(),
             "real_ip_recursive" => level.real_ip_recursive = flag(d).map_err(at)?,
             "auth_basic_user_file" => level.auth_basic_user_file = Some((self.template(&d.args[0]).map_err(at)?, self.prefix.to_path_buf())),

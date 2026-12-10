@@ -34,7 +34,7 @@ impl Builder<'_> {
         let id = std::ptr::from_ref(d) as usize;
         let path = self.path(&d.args[0]);
         let load = Load { path: path.clone(), at: d.at.clone(), id };
-        let key = if self.analysis { self.journal.push(super::journal::Event::Load(super::journal::Phase::Directive, super::journal::Load::File(load))); None } else { Some(load.read(self.host.files())?) };
+        let key = if self.analysis { self.journal.push(super::journal::Event::Load(super::journal::Phase::Directive, super::journal::Load::File(load))); None } else { load.read(self.host.files())? };
         self.quic_keys.insert(id, (path, key));
         Ok(id)
     }
@@ -49,13 +49,15 @@ pub struct Load {
 }
 
 impl Load {
-    pub fn read(&self, files: &dyn crate::config::Files) -> Result<Box<[u8]>, String> {
-        let key = files.bytes(&self.path, None).map_err(|e| {
-            let (crate::config::Unread::Open(code, text) | crate::config::Unread::Read(code, text)) = e;
-            format!("open() \"{}\" failed ({code}: {text}) in {}", self.path.display(), self.at)
-        })?;
+    pub fn read(&self, files: &dyn crate::config::Files) -> Result<Option<Box<[u8]>>, String> {
+        use crate::config::Unread;
+        let key = match files.bytes(&self.path, None) {
+            Ok(key) => key,
+            Err(Unread::NotGiven) => return Ok(None),
+            Err(Unread::Open(code, text) | Unread::Read(code, text)) => return Err(format!("open() \"{}\" failed ({code}: {text}) in {}", self.path.display(), self.at)),
+        };
         if key.is_empty() { return Err(format!("\"{}\" zero key size in {}", self.path.display(), self.at)) }
-        Ok(key.into())
+        Ok(Some(key.into()))
     }
 }
 

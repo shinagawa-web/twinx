@@ -1,6 +1,7 @@
 use core::net::{IpAddr, SocketAddr};
 
 pub trait Host {
+    fn asks_system(&self) -> bool { true }
     fn root(&self) -> bool;
     fn cpus(&self) -> usize;
     fn page_size(&self) -> u64;
