@@ -17,15 +17,9 @@ variant() {
   f="$app/v-$1/twinx_engine_wasm_bg.wasm"
   echo "TRIAL $1 raw $(wc -c < "$f") gzip $(gzip -9 -c "$f" | wc -c)"
   cp "$f" "$app/v-$1/twinx_engine_wasm.js" "$app/node_modules/@shinagawa-web/twinx-engine/"
-  node answers.mjs answers.jsonl 2>&1 | cut -c1-300 | grep -E "answers:|differently|fail" | sed "s/^/TRIAL $1 /" | head -8
+  node answers.mjs answers.jsonl 2>&1 | cut -c1-300 | grep -E "answers:|differently|fail" | sed "s/^/TRIAL $1 /" | head -12
 }
 variant noperf
-CARGO_PROFILE_RELEASE_OPT_LEVEL=s variant noperf-s
-CARGO_PROFILE_RELEASE_OPT_LEVEL=z variant noperf-z
-sed -i 's/MAX_NESTED: usize = 32/MAX_NESTED: usize = 1000000/; s/MAX_TEXT: usize = 4 << 20/MAX_TEXT: usize = 64 << 20/' "$root/crates/engine-wasm/src/lib.rs"
-variant probe > /dev/null
-timeout 150 node probe.mjs "$app/v-probe"
-sed -i 's/MAX_NESTED: usize = 1000000/MAX_NESTED: usize = 32/; s/MAX_TEXT: usize = 64 << 20/MAX_TEXT: usize = 4 << 20/' "$root/crates/engine-wasm/src/lib.rs"
 sed -i 's/features = \["std"/features = ["perf", "std"/' "$root/crates/engine/Cargo.toml"
 variant perf
 sed -i 's/^regex = .*/regex = { package = "regex-lite", version = "0.1" }/' "$root/crates/engine/Cargo.toml"

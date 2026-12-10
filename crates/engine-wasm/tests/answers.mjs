@@ -32,7 +32,7 @@ for (const [path, text, native] of natives) {
   if (answer && !isDeepStrictEqual(answer, native)) failed.push(`${path}\nwasm:   ${JSON.stringify(answer)}\nnative: ${JSON.stringify(native)}\n${text.slice(0, 500)}`);
 }
 report("configurations of the test files are answered differently");
-assert.ok(natives.length > 1000 && refused > 30, `${natives.length} configurations, ${refused} refused`);
+assert.ok(natives.length > 2000 && refused > 50, `${natives.length} configurations, ${refused} refused`);
 console.log(`answers: ${natives.length} configurations of the test files, ${refused} refused, the same as native, in ${seconds(start)} s`);
 
 const around = {

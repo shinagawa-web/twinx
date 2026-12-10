@@ -15,6 +15,16 @@ fn configurations(text: &str) -> Vec<String> {
         if end.is_empty() { continue }
         found.push(lines.by_ref().take_while(|l| *l != end).map(|l| format!("{l}\n")).collect());
     }
+    for (at, _) in text.match_indices("'events {") {
+        let (mut conf, mut chars) = (String::new(), text[at + 1..].chars());
+        while let Some(c) = chars.next().filter(|&c| c != '\'') {
+            match (c, chars.clone().next()) {
+                ('\\', Some(next @ ('\\' | '\''))) => { conf.push(next); chars.next(); }
+                _ => conf.push(c),
+            }
+        }
+        found.push(conf);
+    }
     found.retain(|c: &String| c.contains("events"));
     found
 }
