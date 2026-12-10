@@ -223,7 +223,7 @@ pub(super) fn log_cache_params(args: &[String]) -> Result<Option<LogCachePlain>,
 }
 
 impl Builder<'_> {
-    pub(super) fn log_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut Level, p: &mut Pending) -> Result<bool, String> {
+    pub(super) fn log_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
         let Pending { logs, errors, .. } = p;
         let at = |e: String| format!("{e} in {}", d.at);
         match d.name.as_str() {

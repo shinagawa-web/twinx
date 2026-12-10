@@ -24,7 +24,7 @@ macro_rules! quic_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($r
 } } }
 
 impl Builder<'_> {
-    pub(super) fn quic_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut Level, _p: &mut Pending) -> Result<bool, String> {
+    pub(super) fn quic_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, _p: &mut Pending) -> Result<bool, String> {
         let at = |e: String| format!("{e} in {}", d.at);
         match d.name.as_str() {
             "quic_retry" => level.quic_retry = flag(d).map_err(at)?,

@@ -113,7 +113,7 @@ pub(super) fn error_page(names: &crate::vars::Names, args: &[String]) -> Result<
 }
 
 impl Builder<'_> {
-    pub(super) fn location_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut Level, p: &mut Pending) -> Result<bool, String> {
+    pub(super) fn location_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
         let Pending { pages, types, .. } = p;
         let at = |e: String| format!("{e} in {}", d.at);
         match d.name.as_str() {

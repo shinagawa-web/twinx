@@ -243,7 +243,7 @@ pub(super) fn fastcgi_traps(block: &[Directive], skips: &Skips, unread: bool, no
 }
 
 impl Builder<'_> {
-    pub(super) fn backends_directive(&mut self, block: &[Directive], _i: usize, d: &Directive, ctx: u16, level: &mut Level, p: &mut Pending) -> Result<bool, String> {
+    pub(super) fn backends_directive(&mut self, block: &[Directive], _i: usize, d: &Directive, ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
         let Pending { grpc_headers, uwsgi_params, scgi_params, fastcgi_params, catch_stderr, fastcgi_hidden, fastcgi_passed, grpc_hidden, grpc_passed, scgi_hidden, scgi_passed, uwsgi_hidden, uwsgi_passed, own_proxy, .. } = p;
         let at = |e: String| format!("{e} in {}", d.at);
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));
