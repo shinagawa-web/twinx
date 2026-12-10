@@ -471,6 +471,7 @@ async fn authenticate(server: &Server, io: &mut Io, args: &[Vec<u8>], salt: &str
 enum Auth {
     Ok { addr: SocketAddr, login: Vec<u8>, passwd: Option<Vec<u8>> },
     Fail { message: Vec<u8>, wait: u64, code: Vec<u8> },
+    Wait(u64),
     Error,
 }
 
@@ -502,6 +503,7 @@ const SENDING_PASSWORD: &str = "sending password to upstream";
 const HTTP_AUTH: &str = "in http auth state";
 const SENDING_AUTH: &str = "sending AUTH to upstream";
 const LOG_LINE: usize = 2048;
+const AUTH_ANSWER: usize = 1024;
 
 #[derive(Clone, Copy)]
 struct Context<'a> {
@@ -520,7 +522,8 @@ impl<'a> Context<'a> {
     fn text(&self, text: &[u8], action: &str) -> Vec<u8> {
         let Client { number, peer, addr, .. } = self.client;
         let starttls = if self.starttls { " using starttls" } else { "" };
-        let mut line = [format!("*{number} ").as_bytes(), text, format!(" while {action}, client: {}{starttls}, server: {addr}", peer.ip()).as_bytes()].concat();
+        let action = if action.is_empty() { String::new() } else { format!(" while {action}") };
+        let mut line = [format!("*{number} ").as_bytes(), text, format!("{action}, client: {}{starttls}, server: {addr}", peer.ip()).as_bytes()].concat();
         if !self.login.is_empty() { line.extend([b", login: \"", self.login, b"\""].concat()) }
         if let Some(up) = self.upstream { line.extend(format!(", upstream: {}:{}", up.ip(), up.port()).into_bytes()) }
         line
@@ -646,30 +649,33 @@ fn auth_field(got: &[u8], at: usize) -> Head<'_> {
 #[derive(Debug, PartialEq)]
 struct Answered {
     login: Vec<u8>,
+    passwd: Option<Vec<u8>>,
+    waiting: bool,
     auth: Result<Auth, String>,
 }
 
-fn auth_answer(got: &[u8], c: &Credentials, smtp: bool) -> Option<Answered> {
+fn auth_answer(got: &[u8], c: &Credentials, smtp: bool, mut waiting: bool) -> Option<Answered> {
     const STATUS: &[u8] = b"HTTP/";
-    let (mut login, mut passwd) = (c.login.clone(), Some(c.passwd.clone()).filter(|p| c.method != "external" || !p.is_empty()));
+    let (mut login, mut passwd) = (c.login.clone(), Some(c.passwd.clone()).filter(|p| match c.method { "cram-md5" | "apop" => false, "external" => !p.is_empty(), _ => true }));
     let (mut message, mut server, mut port, mut wait, mut code) = (None, Vec::new(), Vec::new(), 0, Vec::new());
     let mut at = 0;
     if STATUS.starts_with(got) { return None }
     if got.starts_with(STATUS) {
         match line_end(got, 0, "sent invalid response") {
             Ok((_, next)) => at = next,
-            Err(Head::Wrong(text)) => return Some(Answered { login, auth: Err(text.into()) }),
+            Err(Head::Wrong(text)) => return Some(Answered { login, passwd, waiting, auth: Err(text.into()) }),
             Err(_) => return None,
         }
     }
     loop {
         let (name, value) = match auth_field(got, at) {
             Head::More => return None,
-            Head::Wrong(text) => return Some(Answered { login, auth: Err(text.into()) }),
+            Head::Wrong(text) => return Some(Answered { login, passwd, waiting, auth: Err(text.into()) }),
             Head::End => break,
             Head::Field(name, value, next) => { at = next; (name, value.to_vec()) }
         };
         match name.to_ascii_lowercase().as_slice() {
+            b"auth-status" if value == b"WAIT" => waiting = true,
             b"auth-status" if value != b"OK" => message = Some(value),
             b"auth-server" => server = value,
             b"auth-port" => port = value,
@@ -680,7 +686,8 @@ fn auth_answer(got: &[u8], c: &Credentials, smtp: bool) -> Option<Answered> {
             _ => {}
         }
     }
-    if let Some(message) = message.filter(|m| !smtp || !m.is_empty()) { return Some(Answered { login, auth: Ok(Auth::Fail { message, wait, code }) }) }
+    if let Some(message) = message.filter(|m| !smtp || !m.is_empty()) { return Some(Answered { login, passwd, waiting, auth: Ok(Auth::Fail { message, wait, code }) }) }
+    if waiting { return Some(Answered { login, passwd, waiting, auth: Ok(Auth::Wait(wait)) }) }
     let text = |v: &[u8]| String::from_utf8_lossy(v).into_owned();
     let auth = if server.is_empty() || port.is_empty() {
         Err("did not send server or port".into())
@@ -689,43 +696,65 @@ fn auth_answer(got: &[u8], c: &Credentials, smtp: bool) -> Option<Answered> {
     } else {
         let ip = text(&server).parse::<std::net::IpAddr>().map_err(|_| format!("sent invalid server address:\"{}\"", text(&server)));
         let port = digits(&port).and_then(|p| u16::try_from(p).ok()).filter(|&p| p > 0).ok_or_else(|| format!("sent invalid server port:\"{}\"", text(&port)));
-        ip.and_then(|ip| Ok(Auth::Ok { addr: SocketAddr::new(ip, port?), login: login.clone(), passwd }))
+        ip.and_then(|ip| Ok(Auth::Ok { addr: SocketAddr::new(ip, port?), login: login.clone(), passwd: passwd.clone() }))
     };
-    Some(Answered { login, auth })
+    Some(Answered { login, passwd, waiting, auth })
 }
 
 fn digits(value: &[u8]) -> Option<i64> {
     std::str::from_utf8(value).ok().filter(|v| v.bytes().all(|b| b.is_ascii_digit()))?.parse().ok()
 }
 
-async fn auth_http(server: &Server, c: &Credentials, (salt, attempt, client): (&str, u32, &Client), ssl: Option<&crate::tls::Session>, smtp: Option<&Smtp>) -> Auth {
-    let Some(a) = &server.auth_http else { return Auth::Error };
+async fn auth_http(server: &Server, c: &Credentials, asked: (&str, u32, &Client), ssl: Option<&crate::tls::Session>, smtp: Option<&Smtp>) -> Auth {
+    let (mut changed, mut waiting) = (None, false);
+    loop {
+        let c = changed.as_ref().unwrap_or(c);
+        let Some(answered) = auth_ask(server, c, asked, ssl, smtp, waiting).await else { return Auth::Error };
+        let wait = match answered.auth {
+            Ok(Auth::Wait(wait)) => wait,
+            Ok(Auth::Fail { wait, .. }) if answered.waiting && wait > 0 => wait,
+            auth => return auth.unwrap_or(Auth::Error),
+        };
+        changed = Some(Credentials { login: answered.login, passwd: answered.passwd.unwrap_or_default(), method: c.method });
+        waiting = wait == 0;
+        if !waiting { tokio::time::sleep(Duration::from_secs(wait)).await }
+    }
+}
+
+async fn auth_ask(server: &Server, c: &Credentials, (salt, attempt, client): (&str, u32, &Client), ssl: Option<&crate::tls::Session>, smtp: Option<&Smtp>, waiting: bool) -> Option<Answered> {
+    let a = server.auth_http.as_ref()?;
     let of = Context::new(server, client, &c.login, ssl.is_some());
     let lost = |e: std::io::Error| of.broken("recv()", &e, HTTP_AUTH);
     let ask = async {
         let mut tcp = TcpStream::connect(a.addr).await.map_err(|e| of.unconnected(a.addr, &e, HTTP_AUTH, ("recv()", HTTP_AUTH))).ok()?;
         tcp.write_all(&auth_request(server, a, c, (salt, attempt, client), ssl, smtp)).await.map_err(lost).ok()?;
         let mut head = Vec::new();
-        let mut chunk = [0u8; BUFFER];
+        let mut chunk = [0u8; AUTH_ANSWER];
         loop {
-            let n = tcp.read(&mut chunk).await.map_err(lost).ok()?;
-            head.extend_from_slice(&chunk[..n]);
-            if n == 0 || head.len() > 4 * BUFFER { return None }
-            if let Some(answered) = auth_answer(&head, c, server.protocol == Protocol::Smtp) { return Some(answered) }
+            if head.len() == AUTH_ANSWER {
+                while matches!(tcp.try_read(&mut chunk), Ok(1..)) {}
+                let _ = tcp.read(&mut chunk).await;
+                return None
+            }
+            let n = tcp.read(&mut chunk[head.len()..]).await.map_err(lost).ok()?;
+            if n == 0 { return None }
+            let start = head.len();
+            head.extend_from_slice(&chunk[start..start + n]);
+            if let Some(answered) = auth_answer(&head, c, server.protocol == Protocol::Smtp, waiting) { return Some(answered) }
         }
     };
     match tokio::time::timeout(server.auth_http_timeout, ask).await {
-        Ok(Some(Answered { login, auth })) => {
-            let of = Context { login: &login, ..of };
-            match &auth {
+        Ok(Some(answered)) => {
+            let of = Context { login: &answered.login, ..of };
+            match &answered.auth {
                 Ok(Auth::Fail { message, .. }) => of.log("info", [b"client login failed: \"", message.as_slice(), b"\""].concat(), HTTP_AUTH),
                 Err(text) => of.log("error", format!("auth http server {} {text}", a.addr), HTTP_AUTH),
                 Ok(_) => {}
             }
-            auth.unwrap_or(Auth::Error)
+            Some(answered)
         }
-        Ok(None) => Auth::Error,
-        Err(_) => { of.log("error", format!("auth http server {} timed out (110: Connection timed out)", a.addr), HTTP_AUTH); Auth::Error }
+        Ok(None) => None,
+        Err(_) => { of.log("error", format!("auth http server {} timed out (110: Connection timed out)", a.addr), HTTP_AUTH); None }
     }
 }
 
@@ -838,20 +867,24 @@ async fn imap_login(of: Context<'_>, tag: &[u8], addr: SocketAddr, passwd: &[u8]
     Ok((up.io, reply))
 }
 
-async fn proxy(server: &Server, mut client: Io, mut up: Io) {
+async fn proxy(of: Context<'_>, addr: SocketAddr, mut client: Io, (mut up, reply): (Io, Vec<u8>)) -> Result<(), Closed> {
+    let of = Context { upstream: Some(addr), ..of };
+    of.log("info", "client logged in", "");
+    client.send(&reply).await?;
     let pending = client.rest();
-    if up.send(&pending).await.is_err() { return }
+    if up.send(&pending).await.is_err() { return Ok(()) }
     let pending = up.rest();
-    if client.send(&pending).await.is_err() { return }
+    if client.send(&pending).await.is_err() { return Ok(()) }
     let (mut a, mut b) = ([0u8; BUFFER], [0u8; BUFFER]);
     loop {
-        let moved = tokio::time::timeout(server.proxy_timeout, async {
+        let moved = tokio::time::timeout(of.server.proxy_timeout, async {
+            let done = || { of.log("info", "proxied session done", ""); false };
             tokio::select! {
-                r = client.stream.read(&mut a) => match r { Ok(n @ 1..) => up.stream.write_all(&a[..n]).await.is_ok(), _ => false },
-                r = up.stream.read(&mut b) => match r { Ok(n @ 1..) => client.stream.write_all(&b[..n]).await.is_ok(), _ => false },
+                r = client.stream.read(&mut a) => match r { Ok(n @ 1..) => up.stream.write_all(&a[..n]).await.is_ok(), _ => done() },
+                r = up.stream.read(&mut b) => match r { Ok(n @ 1..) => client.stream.write_all(&b[..n]).await.is_ok(), _ => done() },
             }
         }).await;
-        if moved != Ok(true) { return }
+        if moved != Ok(true) { return Ok(()) }
     }
 }
 
@@ -910,10 +943,11 @@ async fn imap(server: &Server, mut io: Io, salt: &str, client: &Client) -> Resul
                 tokio::time::sleep(Duration::from_secs(wait)).await;
                 io.send(&reply).await?;
             }
-            Auth::Error => { let _ = io.send(INTERNAL).await; return Ok(()) }
+            Auth::Error | Auth::Wait(_) => { let _ = io.send(INTERNAL).await; return Ok(()) }
             Auth::Ok { addr, login, passwd } => {
-                match imap_login(Context::new(server, client, &login, io.ssl.is_some()), &tag, addr, &passwd.unwrap_or_default()).await {
-                    Ok((up, reply)) => { io.send(&reply).await?; proxy(server, io, up).await; }
+                let of = Context::new(server, client, &login, io.ssl.is_some());
+                match imap_login(of, &tag, addr, &passwd.unwrap_or_default()).await {
+                    Ok(up) => proxy(of, addr, io, up).await?,
                     Err(refusal) => { let _ = io.send(refusal.as_deref().unwrap_or(INTERNAL)).await; }
                 }
                 return Ok(())
@@ -966,10 +1000,11 @@ async fn pop3(server: &Server, mut io: Io, salt: &str, client: &Client) -> Resul
                 tokio::time::sleep(Duration::from_secs(wait)).await;
                 io.send(&reply).await?;
             }
-            Auth::Error => { let _ = io.send(POP3_INTERNAL).await; return Ok(()) }
+            Auth::Error | Auth::Wait(_) => { let _ = io.send(POP3_INTERNAL).await; return Ok(()) }
             Auth::Ok { addr, login, passwd } => {
-                match pop3_login(Context::new(server, client, &login, io.ssl.is_some()), addr, &passwd.unwrap_or_default()).await {
-                    Ok((up, reply)) => { io.send(&reply).await?; proxy(server, io, up).await; }
+                let of = Context::new(server, client, &login, io.ssl.is_some());
+                match pop3_login(of, addr, &passwd.unwrap_or_default()).await {
+                    Ok(up) => proxy(of, addr, io, up).await?,
                     Err(refusal) => { let _ = io.send(refusal.as_deref().unwrap_or(POP3_INTERNAL)).await; }
                 }
                 return Ok(())
@@ -1056,10 +1091,11 @@ async fn login(server: &Server, mut io: Io, c: Credentials, (salt, attempt, clie
             io.send(&reply).await?;
             Ok(Some(io))
         }
-        Auth::Error => { let _ = io.send(SMTP_INTERNAL).await; Ok(None) }
+        Auth::Error | Auth::Wait(_) => { let _ = io.send(SMTP_INTERNAL).await; Ok(None) }
         Auth::Ok { addr, login, passwd } => {
-            match smtp_login(Context::new(server, client, &login, io.ssl.is_some()), addr, state, (passwd.as_deref(), c.method == "none")).await {
-                Ok((up, reply)) => { io.send(&reply).await?; proxy(server, io, up).await; }
+            let of = Context::new(server, client, &login, io.ssl.is_some());
+            match smtp_login(of, addr, state, (passwd.as_deref(), c.method == "none")).await {
+                Ok(up) => proxy(of, addr, io, up).await?,
                 Err(refusal) => { let _ = io.send(refusal.as_deref().unwrap_or(SMTP_INTERNAL)).await; }
             }
             Ok(None)
@@ -1165,13 +1201,13 @@ mod tests {
     }
 
     fn auth_response(head: &[u8], c: &Credentials, smtp: bool) -> Auth {
-        auth_answer(head, c, smtp).unwrap().auth.unwrap_or(Auth::Error)
+        auth_answer(head, c, smtp, false).unwrap().auth.unwrap_or(Auth::Error)
     }
 
     #[test]
     fn wrong_auth_http_answers_are_named() {
         let c = Credentials { login: b"u".to_vec(), passwd: Vec::new(), method: "external" };
-        let wrong = |head: &str, smtp| auth_answer(head.as_bytes(), &c, smtp).map(|a| (String::from_utf8(a.login).unwrap(), a.auth.unwrap_err()));
+        let wrong = |head: &str, smtp| auth_answer(head.as_bytes(), &c, smtp, false).map(|a| (String::from_utf8(a.login).unwrap(), a.auth.unwrap_err()));
         let said = |login: &str, text: &str| Some((login.to_string(), text.to_string()));
         for head in ["", "HT", "HTTP/1.0 200 OK", "HTTP/1.0 200 OK\r", "HTTP/1.0 200 OK\r\n", "HTTP/1.0 200 OK\r\nAuth", "HTTP/1.0 200 OK\r\nAuth-Status: OK\r\n", "HTTP/1.0 200 OK\r\n\r"] {
             assert_eq!(wrong(head, false), None, "{head:?}");
@@ -1338,6 +1374,22 @@ mod tests {
     }
 
     #[test]
+    fn auth_http_may_tell_to_wait() {
+        let c = |method| Credentials { login: b"u".to_vec(), passwd: b"p".to_vec(), method };
+        let ask = |fields: &str, method, waiting| {
+            let a = auth_answer(format!("HTTP/1.0 200 OK\r\n{fields}\r\n").as_bytes(), &c(method), false, waiting).unwrap();
+            (a.login, a.passwd, a.waiting, a.auth.unwrap())
+        };
+        let (u, p) = (b"u".to_vec(), Some(b"p".to_vec()));
+        assert_eq!(ask("Auth-Status: WAIT\r\nAuth-Wait: 2\r\n", "plain", false), (u.clone(), p.clone(), true, Auth::Wait(2)));
+        assert_eq!(ask("Auth-Status: WAIT\r\n", "cram-md5", false), (u.clone(), None, true, Auth::Wait(0)));
+        assert_eq!(ask("Auth-Status: WAIT\r\nAuth-User: x\r\nAuth-Pass: y\r\n", "apop", false), (b"x".to_vec(), Some(b"y".to_vec()), true, Auth::Wait(0)));
+        assert_eq!(ask("Auth-Status: OK\r\nAuth-Server: 127.0.0.1\r\nAuth-Port: 1\r\n", "plain", true), (u.clone(), p.clone(), true, Auth::Wait(0)));
+        let no = Auth::Fail { message: b"No".to_vec(), wait: 0, code: Vec::new() };
+        assert_eq!(ask("Auth-Status: WAIT\r\nAuth-Status: No\r\n", "plain", false), (u, p, true, no));
+    }
+
+    #[test]
     fn auth_http_tells_of_the_tls_session_and_the_client_certificate() {
         let mut s = server(Protocol::Imap, &[], PLAIN, Starttls::Off);
         let plain = crate::tls::Session { protocol: "TLSv1.3".into(), cipher: "TLS_AES_256_GCM_SHA384".into(), verify: "NONE".into(), ..Default::default() };
@@ -1459,6 +1511,7 @@ mod tests {
         let mut s = server(Protocol::Smtp, &[], PLAIN, Starttls::On);
         let c = client(None);
         let text = |of: Context<'_>| String::from_utf8(of.text(b"failed", "waiting")).unwrap();
+        assert_eq!(Context::new(&s, &c, b"u", false).text(b"client logged in", ""), b"*7 client logged in, client: 127.0.0.2, server: 0.0.0.0:8025, login: \"u\"");
         assert_eq!(text(Context::new(&s, &c, b"", false)), "*7 failed while waiting, client: 127.0.0.2, server: 0.0.0.0:8025");
         let up = Some("[::1]:25".parse().unwrap());
         assert_eq!(text(Context { upstream: up, ..Context::new(&s, &c, b"u", true) }), "*7 failed while waiting, client: 127.0.0.2 using starttls, server: 0.0.0.0:8025, login: \"u\", upstream: ::1:25");
