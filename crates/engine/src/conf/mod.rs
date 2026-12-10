@@ -809,6 +809,7 @@ pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut
         b.errors.push(log);
         b.error_logs.insert(std::ptr::from_ref(d) as usize, b.errors.clone());
     }
+    let unknown_workers = b.analysis && !b.host.asks_system() && main.iter().any(|d| d.name == "worker_processes" && d.args == ["auto"]);
     for (i, d) in main.iter().enumerate() {
         b.check(d, MAIN)?;
         if d.name == "user" && !b.host.root() {
@@ -833,7 +834,11 @@ pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut
             "worker_rlimit_nofile" => config.rlimit_nofile = Some(d.args[0].parse().map_err(|_| format!("invalid number in {}", d.at))?),
             "worker_processes" if d.args[0] == "auto" => config.workers = b.host.cpus(),
             "worker_processes" => config.workers = d.args[0].parse::<u32>().map_err(|_| format!("invalid value \"{}\" in \"worker_processes\" directive in {}", d.args[0], d.at))? as usize,
-            "worker_cpu_affinity" => config.cpu_affinity = Some(cpu_affinity(b.host, d)?),
+            "worker_cpu_affinity" => {
+                let (auto, masks) = cpu_affinity(b.host, d)?;
+                if unknown_workers && !auto && masks.len() != 1 { b.note(&d.at, "not checked: the number of \"worker_cpu_affinity\" masks, the number of CPUs is not known here".into()) }
+                config.cpu_affinity = Some((auto, masks));
+            }
             "load_module" => load_module(b.host.files(), &main[..i], d, prefix, &mut b.journal, b.analysis)?,
             "quic_bpf" => config.quic_bpf = flag(d).map_err(|e| format!("{e} in {}", d.at))?,
             "timer_resolution" => config.timer_resolution = millis(&d.args[0]).map_err(|e| format!("\"timer_resolution\" directive {e} in {}", d.at))?,
@@ -924,10 +929,7 @@ pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut
     if b.analysis && !b.host.asks_system() { listening.retain(|s| !matches!(s, Socket::Inet(SocketAddr::V4(a)) if a.ip().octets()[0] == 0 && !a.ip().is_unspecified())) }
     if config.connections < listening.len() + 1 { return Err(format!("{} worker_connections are not enough for {} listening sockets", config.connections, listening.len())); }
     config.temp_paths = std::mem::take(&mut b.temp_paths).into_iter().map(|t| t.0).collect();
-    let unknown = main.iter().find(|d| d.name == "worker_processes" && d.args == ["auto"]).filter(|_| b.analysis && !b.host.asks_system());
-    if let Some((false, masks)) = &config.cpu_affinity && masks.len() != 1 && let Some(d) = unknown {
-        b.note(&d.at, "not checked: the number of \"worker_cpu_affinity\" masks, the number of CPUs is not known here".into());
-    } else if let Some((false, masks)) = &config.cpu_affinity && masks.len() != 1 && masks.len() != config.workers {
+    if let Some((false, masks)) = &config.cpu_affinity && masks.len() != 1 && masks.len() != config.workers && !unknown_workers {
         config.warnings.push("the number of \"worker_processes\" is not equal to the number of \"worker_cpu_affinity\" masks, using last mask for remaining worker processes".into());
     }
     Ok(())
