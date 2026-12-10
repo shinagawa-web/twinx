@@ -154,13 +154,13 @@ impl Builder<'_> {
 
     pub fn level(&mut self, block: &[Directive], ctx: u16, level: &mut ReadLevel) -> Result<(), String> {
         if self.analysis { level.take_skipped(block, &self.skips) }
+        let joined: HashMap<usize, Directive> = block.iter().enumerate().filter_map(|(i, d)| Some((i, joined(&block[..i], d)?))).collect();
         let mut limit = None;
         let mut p = Pending::default();
         for (i, d) in block.iter().enumerate() {
             self.check(d, ctx)?;
             once(&block[..i], d)?;
-            let joined = joined(&block[..i], d);
-            let j = joined.as_ref().unwrap_or(d);
+            let j = joined.get(&i).unwrap_or(d);
             if self.analysis {
                 let named = |name: &str| conf_command_file(name);
                 let file = if d.name.ends_with("ssl_conf_command") { d.args.get(1).filter(|_| named(&d.args[0])) } else { d.args.first().filter(|_| TLS_FILES.contains(&d.name.as_str())) };
