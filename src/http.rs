@@ -1329,7 +1329,7 @@ fn note(resp: &mut Response, rest: &Rest, read: usize) {
 
 impl Rest {
     fn url(&self) -> String {
-        self.to.as_ref().map_or_else(String::new, |(scheme, addr, uri)| format!("{scheme}://{addr}{uri}"))
+        self.to.as_ref().map_or_else(String::new, |(scheme, addr, uri)| format!("{scheme}://{}", addr.with_uri(uri)))
     }
 
     fn give_back(mut self, ended: bool, whole: bool) {
@@ -2344,7 +2344,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     let pipes = stored.is_none() && r.method != "HEAD";
     let (mut out, headers, at, url, streamed) = loop {
         let Some(i) = up.choose(&mut tried, &mut hashed).filter(|_| tries > 0) else { if timed { fail("timeout") } return gave(if timed { 504 } else { 502 }, &addrs) };
-        let (url, _held) = (format!("fastcgi://{}", up.peers[i].addr), up.held(i));
+        let (url, _held) = (format!("fastcgi://{}", up.peers[i].addr.with_uri("")), up.held(i));
         addrs.push(up.peers[i].addr.to_string());
         tries -= 1;
         let disabled = |failed| if up.done(i, failed) { log_at(level, r, "warn", &format!("upstream server temporarily disabled while {READING_HEAD}"), &url) };
@@ -2355,7 +2355,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
             Ok(s) => { if level.fastcgi_socket_keepalive { let _ = socket2::SockRef::from(&s).set_keepalive(true); } Conn::new(Stream::Tcp(s), Instant::now()) }
             Err(e) => {
                 let late = matches!(e, NoAnswer::TimedOut(_));
-                log_at(level, r, "error", &match e { NoAnswer::Closed(m) => m, _ => format!("{TIMED_OUT} while {CONNECTING}") }, &url);
+                match e { NoAnswer::Closed(m) => log_at(level, r, "error", &m, &url), _ => log_at(level, r, "error", &format!("{TIMED_OUT} while {CONNECTING}"), &format!("fastcgi://{}", up.peers[i].addr)) }
                 disabled(true);
                 let cause = if late { "timeout" } else { "error" };
                 timed |= late;
@@ -2400,8 +2400,8 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
             r.shared.timedout.store(true, Ordering::Relaxed);
             return Response { status: 408, upstream_addr: Some(addrs.join(", ")), ..Response::default() };
         }
-        let Ok(ended): Result<std::io::Result<bool>, _> = read else { log_at(level, r, "error", &format!("{TIMED_OUT} while {READING_HEAD}"), &url); timed = true; disabled(true); fail("timeout"); if next("timeout", true) { continue } return gave(504, &addrs) };
-        if ended.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::TimedOut) { log_at(level, r, "error", &format!("{TIMED_OUT} while {SENDING}"), &url); timed = true; disabled(true); fail("timeout"); if next("timeout", true) { continue } return gave(504, &addrs) }
+        let Ok(ended): Result<std::io::Result<bool>, _> = read else { log_at(level, r, "error", &format!("{TIMED_OUT} while {READING_HEAD}"), &format!("fastcgi://{}", up.peers[i].addr)); timed = true; disabled(true); fail("timeout"); if next("timeout", true) { continue } return gave(504, &addrs) };
+        if ended.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::TimedOut) { log_at(level, r, "error", &format!("{TIMED_OUT} while {SENDING}"), &format!("fastcgi://{}", up.peers[i].addr)); timed = true; disabled(true); fail("timeout"); if next("timeout", true) { continue } return gave(504, &addrs) }
         let big = big || crate::fastcgi::head(&out).is_some_and(|h| h.1 + 8 > level.fastcgi_buffer_size);
         let head = crate::fastcgi::head(&out).filter(|_| ended.is_ok() && !caught && !big);
         if big { log_at(level, r, "error", "upstream sent too big header while reading response header from upstream", &url) }
@@ -2490,7 +2490,7 @@ async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
     loop {
         let Some(i) = up.choose(&mut tried, &mut hashed).filter(|_| tries > 0) else { return special(if timed { 504 } else { 502 }) };
         let (addr, _held) = (up.peers[i].addr.clone(), up.held(i));
-        let url = format!("memcached://{addr}");
+        let url = format!("memcached://{}", addr.with_uri(""));
         tries -= 1;
         let more = tries > 0;
         let disabled = |failed| if up.done(i, failed) { log_at(level, r, "warn", &format!("upstream server temporarily disabled while {READING_HEAD}"), &url) };
@@ -2503,7 +2503,7 @@ async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
                 Ok(s) => { if level.memcached_socket_keepalive { let _ = socket2::SockRef::from(&s).set_keepalive(true); } Conn::new(Stream::Tcp(s), Instant::now()) }
                 Err(e) => {
                     let late = matches!(e, NoAnswer::TimedOut(_));
-                    log_at(level, r, "error", &match e { NoAnswer::Closed(m) => m, _ => format!("{TIMED_OUT} while {CONNECTING}") }, &url);
+                    match e { NoAnswer::Closed(m) => log_at(level, r, "error", &m, &url), _ => log_at(level, r, "error", &format!("{TIMED_OUT} while {CONNECTING}"), &format!("memcached://{addr}")) }
                     disabled(true);
                     timed |= late;
                     if more && next(if late { "timeout" } else { "error" }) { continue }
@@ -2512,7 +2512,7 @@ async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
             },
         };
         if tokio::time::timeout(send_timeout, tokio::io::AsyncWriteExt::write_all(&mut s.stream, &req)).await.is_err() {
-            log_at(level, r, "error", &format!("{TIMED_OUT} while {SENDING}"), &url);
+            log_at(level, r, "error", &format!("{TIMED_OUT} while {SENDING}"), &format!("memcached://{addr}"));
             timed = true;
             disabled(true);
             if more && next("timeout") { continue }
@@ -2539,7 +2539,7 @@ async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
             Ok(Err(e)) if e.to_string() == BIG_HEADER => { log_at(level, r, "error", &format!("{BIG_HEADER} while {READING_HEAD}"), &url); disabled(true); if more && next("invalid_response") { continue } return special(502) }
             Ok(Ok(ended)) => ended,
             Ok(Err(_)) => false,
-            Err(_) => { log_at(level, r, "error", &format!("{TIMED_OUT} while {READING_HEAD}"), &url); timed = true; disabled(true); if more && next("timeout") { continue } return special(504) }
+            Err(_) => { log_at(level, r, "error", &format!("{TIMED_OUT} while {READING_HEAD}"), &format!("memcached://{addr}")); timed = true; disabled(true); if more && next("timeout") { continue } return special(504) }
         };
         match crate::memcached::head(&buf, &key) {
             None => { log_at(level, r, "error", "upstream prematurely closed connection while reading response header from upstream", &url); disabled(true); if more && next("error") { continue } return special(502) }
@@ -4320,10 +4320,18 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let tag = level as *const Level as usize;
     let mut hashed = up.hashed(r.peer.ip(), &r.headers, |k| k.render(r, &sent));
     let mut last = None;
-    let url = |peer: &dyn std::fmt::Display, uri: &str| format!("{}://{peer}{uri}", if p.ssl { "https" } else { "http" });
+    let scheme = match (level.scgi, level.uwsgi, level.grpc) {
+        (true, ..) => "scgi",
+        (_, true, _) => if p.ssl { "suwsgi" } else { "uwsgi" },
+        (.., true) => if p.ssl { "grpcs" } else { "grpc" },
+        _ => if p.ssl { "https" } else { "http" },
+    };
+    let named = !(level.scgi || level.uwsgi || level.proxy_h2 && cache.is_none());
+    let url = |peer: &Addr, uri: &str| format!("{scheme}://{}", peer.with_uri(if named { uri } else { "" }));
+    let unmarked = |peer: &dyn std::fmt::Display, uri: &str| format!("{scheme}://{peer}{}", if named { uri } else { "" });
     loop {
         let Some(i) = up.choose(&mut tried, &mut hashed) else {
-            log_at(level, r, "error", "no live upstreams while connecting to upstream", &url(&host, &uri));
+            log_at(level, r, "error", "no live upstreams while connecting to upstream", &unmarked(&host, &uri));
             addrs.push(if up.name.is_empty() { host.clone() } else { up.name.clone() });
             (statuses.push("502".into()), times.push([None, None, Some(0)]), bytes.push([0; 3]));
             break
@@ -4394,7 +4402,10 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
             Err(NoAnswer::Closed(msg) | NoAnswer::Other(msg)) => { why = msg; None }
         };
         if stream_failed && !why.is_empty() { why = format!("{} while {READING_HEAD}", failed_over_h2(&slot)); }
-        if !why.is_empty() { log_at(level, r, "error", &why, &url(&addr, &uri)); }
+        if !why.is_empty() {
+            let late = answer.as_ref().is_some_and(|a| a.generated);
+            log_at(level, r, "error", &why, &if late { unmarked(&addr, &uri) } else { url(&addr, &uri) });
+        }
         if counted[0] > 0 && r.method != "HEAD" && answer.as_ref().is_some_and(|a| a.rest.is_none() && (ignored("x-accel-redirect") || !a.upstream.iter().any(|h| h.0.eq_ignore_ascii_case("x-accel-redirect")))) {
             log_at(level, r, "warn", &format!("{MORE} while {}", if level.proxy_buffering { "reading upstream" } else { READING_HEAD }), &url(&addr, &uri));
         }
@@ -4418,7 +4429,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
             up.learn(i, created, hashed.session.as_deref(), h);
         }
         if let Some(rest) = answer.as_mut().and_then(|a| a.rest.as_mut()).filter(|_| !again) {
-            (rest.started, rest.trailers, rest.to) = (start, trailers, Some((if p.ssl { "https" } else { "http" }, addr.clone(), std::mem::take(&mut uri))));
+            (rest.started, rest.trailers, rest.to) = (start, trailers, Some((scheme, addr.clone(), if named { std::mem::take(&mut uri) } else { String::new() })));
             (rest.slot, rest.home, rest.held) = (Some(slot).filter(|_| level.proxy_h2), Some((up.clone(), addr.clone(), tag)), held.take());
         }
         if up.done(i, answer.is_none() || timed_out || again && !matches!(status, Some(403 | 404))) {

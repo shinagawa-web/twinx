@@ -25,6 +25,12 @@ impl std::fmt::Display for Addr {
     }
 }
 
+impl Addr {
+    pub fn with_uri(&self, uri: &str) -> String {
+        format!("{self}{}{uri}", if matches!(self, Addr::Unix(_)) { ":" } else { "" })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Peer {
     pub addr: Addr,
