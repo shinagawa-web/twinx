@@ -527,6 +527,7 @@ pub(super) fn stream_upstream_block(host: &dyn Host, d: &Directive, names: &[Str
         }
     }
     if upstream.peers.is_empty() && upstream.resolving.is_empty() && !notes.analyzing() && !inner.iter().any(|e| e.name == "server") { return Err(format!("no servers are inside upstream in {}", d.end)) }
+    if let (None, twinx_engine::stream_upstream::Balance::Consistent(_, points)) = (&upstream.zone, &mut upstream.balance) { *points = twinx_engine::stream_upstream::points(&upstream.peers)? }
     Ok(upstream)
 }
 

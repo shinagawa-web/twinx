@@ -2384,6 +2384,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     let Some(bind) = bind.map(|(a, t)| crate::conf::local_addr(&a).map(|a| (a, t))).map_or(Some(None), |b| b.map(Some)) else { return special(500) };
     let limit = level.fastcgi_next_upstream_tries;
     let (mut tried, mut tries, mut timed, mut seen, first) = (vec![false; up.peers.len()], if limit > 0 { up.tries().min(limit) } else { up.tries() }, false, Seen::new(), Instant::now());
+    if let Some(e) = up.missing_points() { log_at(level, r, "emerg", &e, ""); return special(500) }
     let mut hashed = up.hashed(r.peer.ip(), &r.headers, |k| k.render(r, &Sent::default()));
     let gave = |status: u16, seen: &Seen| seen.on(special(status));
     let listed = |cond: &str| level.fastcgi_next_upstream.iter().any(|c| c == cond);
@@ -2577,6 +2578,7 @@ async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
     let limit = level.memcached_next_upstream_tries;
     let mut seen = Seen::new();
     let (mut tried, mut tries, mut timed, first) = (vec![false; up.peers.len()], if limit > 0 { up.tries().min(limit) } else { up.tries() }, false, Instant::now());
+    if let Some(e) = up.missing_points() { log_at(level, r, "emerg", &e, ""); return special(500) }
     let mut hashed = up.hashed(r.peer.ip(), &r.headers, |k| k.render(r, &Sent::default()));
     let [connect_timeout, send_timeout, read_timeout] = level.memcached_timeouts;
     let within = || level.memcached_next_upstream_timeout.is_zero() || first.elapsed() < level.memcached_next_upstream_timeout;
@@ -4474,6 +4476,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let hints = (http11(&r.line) || multiplexed(&r.line)) && level.early_hints.iter().any(|t| !matches!(t.render(r, &sent).as_str(), "" | "0"));
     let name = ((level.proxy_ssl.verify || level.proxy_ssl.server_name) && p.ssl).then(|| ssl_name(&level.proxy_ssl.name.as_ref().map_or_else(|| host.clone(), |t| t.render(r, &sent))).to_string());
     let tag = level as *const Level as usize;
+    if let Some(e) = up.missing_points() { log_at(level, r, "emerg", &e, ""); return special(500) }
     let mut hashed = up.hashed(r.peer.ip(), &r.headers, |k| k.render(r, &sent));
     let mut last = None;
     let scheme = match (level.scgi, level.uwsgi, level.grpc) {

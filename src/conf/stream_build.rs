@@ -69,7 +69,7 @@ fn built_server(read: StreamServer, plain: StreamLevel, server: &mut crate::stre
 
 pub(super) fn built_group(plain: StreamUpstream, resolvers: &super::plain_build::BuiltResolvers) -> crate::stream_proxy::Group {
     let mut balance = plain.balance;
-    if let crate::stream_proxy::Balance::Consistent(_, points) = &mut balance { *points = crate::stream_proxy::points(&plain.peers) }
+    if let (Some(_), crate::stream_proxy::Balance::Consistent(_, points)) = (&plain.zone, &mut balance) { *points = crate::stream_proxy::points(&plain.peers).unwrap_or_default() }
     let mut group = crate::stream_proxy::Group::new(plain.name, plain.peers.into_iter().map(crate::stream_proxy::built).collect());
     group.balance = balance;
     group.resolving = plain.resolving.into_iter().map(|(r, _)| crate::stream_proxy::built_resolving(r)).collect();
