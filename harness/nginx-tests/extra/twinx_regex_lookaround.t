@@ -27,6 +27,11 @@ events {
 http {
     %%TEST_GLOBALS_HTTP%%
 
+    map $request_uri $deny {
+        default              0;
+        "~\w+\.php(?!x)"     1;
+    }
+
     map $arg_m $mapped {
         default                        none;
         "~^(?!no)(?<word>\w+)-\1$"     "twice $1 $word";
@@ -95,6 +100,15 @@ http {
             return 200 "else";
         }
 
+        location /deny/ {
+            return 200 "deny $deny";
+        }
+
+        location /cookie {
+            if ($http_cookie ~* "(?=.*bot)(?!.*google)") { return 200 "bot"; }
+            return 200 "no bot";
+        }
+
         location /map {
             return 200 $mapped;
         }
@@ -113,7 +127,7 @@ http {
 
 EOF
 
-$t->run()->plan(37);
+$t->run()->plan(42);
 
 is(body('/.git/config'), "hidden", 'negative look-ahead');
 is(body('/.well-known/x'), "root", 'negative look-ahead, not matched');
@@ -149,14 +163,20 @@ is(body('/map?m=w2'), "reset w", 'branch reset');
 is(body('/map?m=y.y'), "quoted", 'quoted');
 is(body('/map?m=y.yz'), "none", 'quoted, not matched');
 is(body('/map?m=z{X}'), "braces", 'braces that are no quantifier');
+is(body('/deny/' . 'a' x 1500 . '/x.php'), 'deny 1', 'map, long URI');
+is(body('/deny/' . 'a' x 7000 . '/x.php'), 'deny 1', 'map, longer URI');
+is(body('/deny/' . 'a' x 7000 . '/x.phpx'), 'deny 0', 'map, longer URI, not matched');
+is(body('/cookie', undef, 'a' x 7000), 'no bot', 'if, long cookie, not matched');
+is(body('/cookie', undef, 'a' x 7000 . 'Bot'), 'bot', 'if, long cookie');
 is(body('/', 'a.example.com'), 'name a', 'server_name');
 is(body('/', 'A.EXAMPLE.com'), 'name a', 'server_name, other case');
 is(body('/', 'www.example.com'), 'root', 'server_name, not matched');
 
 sub body {
-	my ($uri, $host) = @_;
+	my ($uri, $host, $cookie) = @_;
 	$host = 'localhost' unless defined $host;
-	my $r = http("GET $uri HTTP/1.0\x0d\x0aHost: $host\x0d\x0a\x0d\x0a");
+	$cookie = defined $cookie ? "Cookie: $cookie\x0d\x0a" : '';
+	my $r = http("GET $uri HTTP/1.0\x0d\x0aHost: $host\x0d\x0a$cookie\x0d\x0a");
 	return undef unless defined $r && $r =~ /\x0d\x0a\x0d\x0a(.*)$/s;
 	return $1;
 }

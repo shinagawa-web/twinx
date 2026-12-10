@@ -29,7 +29,7 @@ http {
 
     map $arg_m $mapped {
         default          other;
-        ~^(a+)+(?!b)$    bad;
+        ~^(a+)+\1$    bad;
         ~^a              later;
     }
 
@@ -41,22 +41,31 @@ http {
             return 200 "root";
         }
 
-        location ~ ^/l/(a+)+(?!b)$ {
+        location ~ ^/l/(a+)+\1$ {
             return 200 "matched";
         }
 
         location /rewrite/ {
-            rewrite ^/rewrite/(a+)+(?!b)$ /x last;
+            rewrite ^/rewrite/(a+)+\1$ /x last;
             return 200 "after";
         }
 
+        location /page/ {
+            error_page 500 /err/x;
+            rewrite ^/page/(a+)+\1$ /x last;
+        }
+
+        location ~ ^/err/(?!y) {
+            return 200 "page";
+        }
+
         location /if/ {
-            if ($arg_a ~ "^(a+)+(?!b)$") { return 200 "matched"; }
+            if ($arg_a ~ "^(a+)+\1$") { return 200 "matched"; }
             return 200 "after";
         }
 
         location /ifnot/ {
-            if ($arg_a !~ "^(a+)+(?!b)$") { return 200 "matched"; }
+            if ($arg_a !~ "^(a+)+\1$") { return 200 "matched"; }
             return 200 "after";
         }
 
@@ -65,7 +74,7 @@ http {
         }
 
         location /referer {
-            valid_referers ~^(a+)+(?!b)$;
+            valid_referers ~^(a+)+\1$;
             return 200 "[$invalid_referer]";
         }
 
@@ -73,26 +82,26 @@ http {
             gzip on;
             gzip_min_length 0;
             gzip_types *;
-            gzip_disable ^(a+)+(?!b)$;
+            gzip_disable ^(a+)+\1$;
             return 200 "plain";
         }
 
         location /redirect {
             proxy_pass http://127.0.0.1:8081;
-            proxy_redirect ~^/(a+)+(?!b)$ /first;
+            proxy_redirect ~^/(a+)+\1$ /first;
             proxy_redirect ~^/a /second;
         }
 
         location /flags {
             proxy_pass http://127.0.0.1:8081;
-            proxy_cookie_flags ~^(a+)+(?!b)$ secure;
+            proxy_cookie_flags ~^(a+)+\1$ secure;
         }
 
     }
 
     server {
         listen       127.0.0.1:8080;
-        server_name  ~^(a+)+(?!b)$;
+        server_name  ~^(a+)+\1$;
 
         location / {
             return 200 "named";
@@ -119,13 +128,14 @@ http {
 EOF
 
 $t->todo_alerts();
-$t->run()->plan(14);
+$t->run()->plan(15);
 
 my $bad = 'a' x 60 . '!';
 
 like(get("/l/$bad"), qr/^HTTP\S+ 500 /, 'location');
 like(get('/l/aaa'), qr/matched$/, 'location, matched');
 like(get("/rewrite/$bad"), qr/^HTTP\S+ 500 /, 'rewrite');
+like(get("/page/$bad"), qr/^HTTP\S+ 500 .*page$/s, 'error_page after the limit');
 like(get("/if/?a=$bad"), qr/^HTTP\S+ 500 /, 'if');
 like(get("/ifnot/?a=$bad"), qr/^HTTP\S+ 500 /, 'if, negative');
 like(get("/map?m=$bad"), qr/other$/, 'map');

@@ -3,6 +3,9 @@ const LARGEST: usize = 1 << 16;
 const UNSET: u32 = u32::MAX;
 pub const STEPS: usize = 1_000_000;
 pub const LEAST: usize = 20_000;
+const LEAST_PER_BYTE: usize = 16;
+const REMEMBER_AFTER: usize = 4096;
+const REMEMBERED: usize = 1 << 19;
 
 #[derive(Debug)]
 pub struct Steps(std::sync::atomic::AtomicUsize);
@@ -72,7 +75,7 @@ enum Node {
     Capture(usize, Box<Node>),
     Atomic(Box<Node>),
     Look { ahead: bool, negative: bool, body: Box<Node> },
-    Repeat { body: Box<Node>, min: usize, max: Option<usize>, greed: Greed },
+    Repeat { body: Box<Node>, min: usize, max: Option<usize>, greed: Greed, empty: bool },
     Same { to: To, caseless: bool, at: usize },
 }
 
@@ -89,8 +92,11 @@ struct Parser<'a> {
     possessive: bool,
     same: bool,
     quoted: bool,
+    looks: usize,
+    references: Vec<Reference>,
 }
 
+type Reference = (Option<usize>, Option<String>, usize);
 type Parsed<T> = Result<T, Invalid>;
 
 impl Parser<'_> {
@@ -200,9 +206,11 @@ impl Parser<'_> {
     fn repeated(&mut self, mut item: Node) -> Parsed<Node> {
         if self.quoted { return Ok(item) }
         if let Some((min, max)) = self.counts()? {
+            if matches!(item, Node::Assert(_) | Node::Keep) { self.at -= 1; return self.err("quantifier does not follow a repeatable item") }
             let greed = if self.eat("?") { Greed::Lazy } else if self.eat("+") { Greed::Possessive } else { Greed::Greedy };
             self.possessive |= greed == Greed::Possessive;
-            item = Node::Repeat { body: Box::new(item), min, max, greed };
+            let empty = first(&item).1;
+            item = Node::Repeat { body: Box::new(item), min, max, greed, empty };
         }
         Ok(item)
     }
@@ -291,7 +299,9 @@ impl Parser<'_> {
     }
 
     fn look(&mut self, ahead: bool, negative: bool) -> Parsed<Node> {
+        self.looks += 1;
         let body = self.alternatives(false)?;
+        self.looks -= 1;
         if !ahead {
             let all = match &body { Node::Alt(all) => &all[..], one => std::slice::from_ref(one) };
             if all.iter().any(|n| width(n).is_none()) { return self.err("lookbehind assertion is not fixed length") }
@@ -301,6 +311,7 @@ impl Parser<'_> {
 
     fn reference(&mut self, to: To) -> Node {
         self.same = true;
+        self.references.push(match &to { To::Number(n) => (Some(*n), None, self.at), To::Name(n) => (None, Some(n.clone()), self.at) });
         Node::Same { to, caseless: self.flags.caseless, at: self.at }
     }
 
@@ -315,8 +326,14 @@ impl Parser<'_> {
             b'Z' => Node::Assert(Assert::LastEnd),
             b'b' => Node::Assert(Assert::Word),
             b'B' => Node::Assert(Assert::NotWord),
+            b'K' if self.looks > 0 => return self.err("\\K is not allowed in lookarounds"),
             b'K' => Node::Keep,
-            b'N' => Node::Set(DOT),
+            b'N' => {
+                let after = self.at;
+                if self.peek() == Some(b'{') && self.counts()?.is_none() { return self.err("PCRE2 does not support \\F, \\L, \\l, \\N{name}, \\U, or \\u") }
+                self.at = after;
+                Node::Set(DOT)
+            }
             b'R' => Node::Atomic(Box::new(Node::Alt(vec![
                 Node::Concat(vec![Node::Set(set_of(|c| c == b'\r')), Node::Set(set_of(|c| c == b'\n'))]),
                 Node::Set(set_of(|c| matches!(c, 10..=13 | 0x85))),
@@ -482,18 +499,18 @@ impl Parser<'_> {
             let Some(item) = self.class_item()? else { continue };
             first = false;
             let low = match item {
-                Ok(set) => { (0..4).for_each(|i| sets[i] |= set[i]); continue }
+                Ok(set) => {
+                    if !self.quoted && self.peek() == Some(b'-') && self.p.get(self.at + 1).is_some_and(|c| *c != b']') { return self.err("invalid range in character class") }
+                    (0..4).for_each(|i| sets[i] |= set[i]);
+                    continue
+                }
                 Err(c) => c,
             };
             if self.quoted || self.peek() != Some(b'-') || matches!(self.p.get(self.at + 1), None | Some(b']')) { add(&mut singles, low); continue }
             self.at += 1;
             let high = loop { if let Some(item) = self.class_item()? { break item } };
             match high {
-                Ok(set) => {
-                    add(&mut singles, low);
-                    add(&mut singles, b'-');
-                    (0..4).for_each(|i| sets[i] |= set[i]);
-                }
+                Ok(_) => return self.err("invalid range in character class"),
                 Err(high) if high < low => return self.err("range out of order in character class"),
                 Err(high) => (low..=high).for_each(|c| add(&mut singles, c)),
             }
@@ -524,7 +541,7 @@ fn begins(node: &Node, same: bool) -> Begin {
     match node {
         Node::Assert(Assert::Start) => Begin::Text,
         Node::Assert(Assert::LineStart) => Begin::Line,
-        Node::Repeat { body, min: 0, max: None, greed } if !same && *greed != Greed::Possessive => match **body {
+        Node::Repeat { body, min: 0, max: None, greed, .. } if !same && *greed != Greed::Possessive => match **body {
             Node::Set(ANY) => Begin::Text,
             Node::Set(DOT) => Begin::Line,
             _ => Begin::Anywhere,
@@ -538,6 +555,30 @@ fn begins(node: &Node, same: bool) -> Begin {
         _ => Begin::Anywhere,
     }
 }
+
+fn first(node: &Node) -> (Set, bool) {
+    let join = |a: Set, b: Set| std::array::from_fn(|i| a[i] | b[i]);
+    match node {
+        Node::Set(set) => (*set, false),
+        Node::Assert(_) | Node::Keep | Node::Look { .. } => ([0; 4], true),
+        Node::Same { .. } => (ANY, true),
+        Node::Capture(_, body) | Node::Atomic(body) => first(body),
+        Node::Repeat { body, min, .. } => { let (set, empty) = first(body); (set, empty || *min == 0) }
+        Node::Alt(all) => all.iter().map(first).fold(([0; 4], false), |a, b| (join(a.0, b.0), a.1 || b.1)),
+        Node::Concat(all) => {
+            let mut set = [0; 4];
+            for one in all {
+                let (more, empty) = first(one);
+                set = join(set, more);
+                if !empty { return (set, false) }
+            }
+            (set, true)
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Mark { row: usize, rounds: Vec<u32> }
 
 #[derive(Debug)]
 enum Op {
@@ -557,7 +598,7 @@ enum Op {
     Done,
 }
 
-struct Compiler<'a> { ops: Vec<Op>, groups: usize, slots: usize, names: &'a [(String, usize)], work: usize }
+struct Compiler<'a> { ops: Vec<Op>, groups: usize, slots: usize, names: &'a [(String, usize)], work: usize, rounds: Vec<u32>, marks: Vec<(usize, Vec<u32>)> }
 
 impl Compiler<'_> {
     fn push(&mut self, op: Op) -> Parsed<usize> {
@@ -565,6 +606,8 @@ impl Compiler<'_> {
         self.ops.push(op);
         Ok(self.ops.len() - 1)
     }
+
+    fn mark(&mut self) { if self.marks.last().is_none_or(|m| m.0 != self.ops.len()) { self.marks.push((self.ops.len(), self.rounds.clone())) } }
 
     fn here(&self) -> u32 { self.ops.len() as u32 }
 
@@ -586,15 +629,15 @@ impl Compiler<'_> {
                 self.emit(body)?;
                 self.push(Op::Close { group: *group as u32, opened })?;
             }
-            Node::Atomic(body) => self.inside(body, Op::Atomic, false)?,
-            Node::Look { ahead, negative, body } => self.inside(body, |end| Op::Look { negative: *negative, end }, !ahead)?,
-            Node::Repeat { body, min, max, greed: Greed::Possessive } => {
+            Node::Atomic(body) => self.apart(|c| c.inside(body, Op::Atomic, false))?,
+            Node::Look { ahead, negative, body } => self.apart(|c| c.inside(body, |end| Op::Look { negative: *negative, end }, !ahead))?,
+            Node::Repeat { body, min, max, greed: Greed::Possessive, empty } => {
                 let begin = self.push(Op::Done)?;
-                self.repeat(body, *min, *max, false)?;
+                self.apart(|c| c.repeat((body, *empty), *min, *max, false))?;
                 self.push(Op::Done)?;
                 self.ops[begin] = Op::Atomic(self.here());
             }
-            Node::Repeat { body, min, max, greed } => self.repeat(body, *min, *max, *greed == Greed::Lazy)?,
+            Node::Repeat { body, min, max, greed, empty } => self.repeat((body, *empty), *min, *max, *greed == Greed::Lazy)?,
             Node::Same { to, caseless, at } => {
                 let group = match to { To::Number(n) => Some(*n).filter(|n| *n <= self.groups), To::Name(name) => self.names.iter().find(|n| n.0 == *name).map(|n| n.1) };
                 let group = group.ok_or_else(|| Invalid { reason: "reference to non-existent subpattern".into(), at: *at })?;
@@ -604,10 +647,17 @@ impl Compiler<'_> {
         Ok(())
     }
 
+    fn apart(&mut self, f: impl FnOnce(&mut Self) -> Parsed<()>) -> Parsed<()> {
+        let outer = std::mem::take(&mut self.rounds);
+        f(self)?;
+        self.rounds = outer;
+        Ok(())
+    }
+
     fn either(&mut self, all: &[Node], before: impl Fn(&mut Self, &Node) -> Parsed<()>) -> Parsed<()> {
         let mut jumps = Vec::new();
         for (i, one) in all.iter().enumerate() {
-            let split = if i + 1 < all.len() { Some(self.push(Op::Done)?) } else { None };
+            let split = if i + 1 < all.len() { self.mark(); Some(self.push(Op::Done)?) } else { None };
             before(self, one)?;
             self.emit(one)?;
             if let Some(split) = split {
@@ -630,28 +680,41 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    fn repeat(&mut self, body: &Node, min: usize, max: Option<usize>, lazy: bool) -> Parsed<()> {
+    fn repeat(&mut self, (body, empty): (&Node, bool), min: usize, max: Option<usize>, lazy: bool) -> Parsed<()> {
         if let Node::Set(set) = body {
             self.push(Op::Run { set: Box::new(*set), min: min as u32, max: max.map_or(UNSET, |m| m as u32), lazy })?;
+            self.mark();
             return Ok(());
         }
-        for _ in 0..min { self.emit(body)? }
-        let split = |at: usize, out: u32| if lazy { Op::Split { first: out, second: at as u32 + 1 } } else { Op::Split { first: at as u32 + 1, second: out } };
+        let split = |body: u32, out: u32| if lazy { Op::Split { first: out, second: body } } else { Op::Split { first: body, second: out } };
         let Some(max) = max else {
-            let (begin, slot) = (self.push(Op::Done)?, self.slots as u32);
+            for _ in 1..min { self.emit(body)? }
+            let slot = self.slots as u32;
             self.slots += 1;
-            self.push(Op::Save(slot))?;
+            let before = if min == 0 { self.mark(); Some(self.push(Op::Done)?) } else { None };
+            let begin = self.push(Op::Save(slot))? as u32;
+            if empty { self.rounds.push(slot) }
             self.emit(body)?;
-            self.push(Op::Again { slot, to: begin as u32 })?;
-            self.ops[begin] = split(begin, self.here());
+            if empty { self.rounds.pop(); }
+            let again = self.push(Op::Done)?;
+            let leave = self.push(Op::Done)?;
+            self.mark();
+            let after = self.push(Op::Done)?;
+            let out = self.here();
+            self.ops[again] = Op::Again { slot, to: after as u32 };
+            self.ops[leave] = Op::Jump(out);
+            self.ops[after] = split(begin, out);
+            if let Some(before) = before { self.ops[before] = split(begin, out) }
             return Ok(());
         };
+        for _ in 0..min { self.emit(body)? }
         let mut splits = Vec::new();
         for _ in min..max {
+            self.mark();
             splits.push(self.push(Op::Done)?);
             self.emit(body)?;
         }
-        for at in splits { self.ops[at] = split(at, self.here()) }
+        for at in splits { self.ops[at] = split(at as u32 + 1, self.here()) }
         Ok(())
     }
 }
@@ -663,6 +726,11 @@ pub struct Backtrack {
     slots: usize,
     names: Vec<Option<String>>,
     from: Begin,
+    first: Option<Box<Set>>,
+    marks: Vec<Mark>,
+    marked: Vec<u32>,
+    rows: usize,
+    pub remember_after: usize,
     pub possessive: bool,
 }
 
@@ -671,17 +739,28 @@ pub type Spans = Vec<Option<std::ops::Range<usize>>>;
 impl Backtrack {
     pub fn new(pattern: &str, caseless: bool) -> Result<Backtrack, Invalid> {
         let bytes = crate::vars::bytes(pattern);
-        let mut parser = Parser { p: &bytes, at: 0, flags: Flags { caseless, ..Flags::default() }, groups: 0, names: Vec::new(), depth: 0, possessive: false, same: false, quoted: false };
+        let mut parser = Parser { p: &bytes, at: 0, flags: Flags { caseless, ..Flags::default() }, groups: 0, names: Vec::new(), depth: 0, possessive: false, same: false, quoted: false, looks: 0, references: Vec::new() };
         let node = parser.alternatives(false)?;
         if parser.at < bytes.len() { return parser.err("unmatched closing parenthesis") }
-        let Parser { groups, names: named, possessive, same, .. } = parser;
-        let mut c = Compiler { ops: Vec::new(), groups, slots: (groups + 1) * 3, names: &named, work: 0 };
+        let Parser { groups, names: named, possessive, same, references, .. } = parser;
+        if let Some((_, _, at)) = references.into_iter().find(|(n, name, _)| n.is_some_and(|n| n > groups) || name.as_ref().is_some_and(|name| !named.iter().any(|n| n.0 == *name))) {
+            return Err(Invalid { reason: "reference to non-existent subpattern".into(), at });
+        }
+        let mut c = Compiler { ops: Vec::new(), groups, slots: (groups + 1) * 3, names: &named, work: 0, rounds: Vec::new(), marks: Vec::new() };
         c.emit(&node)?;
         c.push(Op::Done)?;
-        let (ops, slots) = (c.ops, c.slots);
+        let (ops, slots, found) = (c.ops, c.slots, c.marks);
+        let (mut marks, mut marked, mut rows) = (Vec::new(), vec![UNSET; ops.len()], 0);
+        for (pc, rounds) in if same { Vec::new() } else { found } {
+            marked[pc] = marks.len() as u32;
+            let row = rows;
+            rows += rounds.len() + 1;
+            marks.push(Mark { row, rounds });
+        }
+        let start = first(&node);
         let mut names = vec![None; groups + 1];
         for (name, group) in named { names[group] = Some(name) }
-        Ok(Backtrack { pattern: pattern.to_string(), ops, slots, names, from: begins(&node, same), possessive })
+        Ok(Backtrack { pattern: pattern.to_string(), ops, slots, names, from: begins(&node, same), first: (!start.1).then(|| Box::new(start.0)), marks, marked, rows, remember_after: REMEMBER_AFTER, possessive })
     }
 
     pub fn as_str(&self) -> &str { &self.pattern }
@@ -691,8 +770,9 @@ impl Backtrack {
     pub fn find(&self, text: &[u8], steps: &Steps) -> Result<Option<Spans>, Exhausted> {
         if text.len() >= UNSET as usize { return Err(Exhausted) }
         let left = steps.left();
-        let given = left.max(LEAST);
-        let mut m = Matcher { ops: &self.ops, text, slots: vec![UNSET; self.slots], stack: Vec::new(), steps: given };
+        let given = left.max(LEAST + LEAST_PER_BYTE * text.len());
+        let remember_at = if self.rows == 0 { 0 } else { given.saturating_sub(self.remember_after) };
+        let mut m = Matcher { re: self, ops: &self.ops, text, slots: vec![UNSET; self.slots], stack: Vec::new(), steps: given, remember_at, memory: None };
         let found = self.search(&mut m);
         steps.set(if found.is_err() { 0 } else { left.saturating_sub(given - m.steps) });
         found
@@ -700,7 +780,16 @@ impl Backtrack {
 
     fn search(&self, m: &mut Matcher) -> Result<Option<Spans>, Exhausted> {
         let text = m.text;
-        for start in 0..=text.len() {
+        let mut next = 0;
+        while next <= text.len() {
+            if let (Some(set), Begin::Anywhere) = (&self.first, self.from) {
+                let skipped = text[next..].iter().take_while(|c| !has(set, **c)).count();
+                m.spend(skipped / 4)?;
+                next += skipped;
+                if next == text.len() { break }
+            }
+            let start = next;
+            next += 1;
             match self.from {
                 Begin::Text if start > 0 => break,
                 Begin::Line if start > 0 && text[start - 1] != b'\n' => { m.spend(1)?; continue }
@@ -721,14 +810,73 @@ enum Frame {
     Restore { slot: u32, old: u32 },
     Shorter { pc: u32, least: u32, pos: u32 },
     Longer { pc: u32, pos: u32, left: u32 },
+    Failed { row: u32, pos: u32 },
 }
 
-struct Matcher<'a> { ops: &'a [Op], text: &'a [u8], slots: Vec<u32>, stack: Vec<Frame>, steps: usize }
+struct Memory { failed: Vec<u64>, stride: usize, runs: Vec<(u32, u32)> }
+
+impl Memory {
+    fn holds(&self, row: usize, pos: usize) -> bool { self.failed[row * self.stride + pos / 64] & 1 << (pos % 64) != 0 }
+
+    fn fail(&mut self, row: usize, pos: usize) { self.failed[row * self.stride + pos / 64] |= 1 << (pos % 64) }
+
+    fn lower(&self, row: usize, mut pos: usize, least: usize) -> usize {
+        while pos > least {
+            let open = !self.failed[row * self.stride + pos / 64] & u64::MAX >> (63 - pos % 64);
+            if open != 0 { return (pos / 64 * 64 + 63 - open.leading_zeros() as usize).max(least) }
+            if pos < 64 { return least }
+            pos = pos / 64 * 64 - 1;
+        }
+        least
+    }
+
+    fn higher(&self, row: usize, mut pos: usize, most: usize) -> Option<usize> {
+        while pos <= most {
+            let open = !self.failed[row * self.stride + pos / 64] & u64::MAX << (pos % 64);
+            if open != 0 { return Some(pos / 64 * 64 + open.trailing_zeros() as usize).filter(|p| *p <= most) }
+            pos = (pos / 64 + 1) * 64;
+        }
+        None
+    }
+}
+
+struct Matcher<'a> { re: &'a Backtrack, ops: &'a [Op], text: &'a [u8], slots: Vec<u32>, stack: Vec<Frame>, steps: usize, remember_at: usize, memory: Option<Memory> }
 
 impl Matcher<'_> {
     fn spend(&mut self, n: usize) -> Result<(), Exhausted> {
         self.steps = self.steps.checked_sub(n).ok_or(Exhausted)?;
         Ok(())
+    }
+
+    #[cold]
+    fn remember(&mut self) {
+        self.remember_at = 0;
+        let stride = self.text.len() / 64 + 1;
+        if self.re.rows * stride <= REMEMBERED { self.memory = Some(Memory { failed: vec![0; self.re.rows * stride], stride, runs: vec![(1, 0); self.re.marks.len()] }) }
+    }
+
+    fn failed(&mut self, pc: usize, pos: usize) -> bool {
+        let (Some(memory), Some(mark)) = (&self.memory, self.re.marks.get(self.re.marked[pc] as usize)) else { return false };
+        let row = mark.row + mark.rounds.iter().filter(|s| self.slots[**s as usize] == pos as u32).count();
+        if memory.holds(row, pos) { return true }
+        self.stack.push(Frame::Failed { row: row as u32, pos: pos as u32 });
+        false
+    }
+
+    fn reach(&mut self, after: usize, set: &Set, pos: usize, most: usize) -> Result<usize, Exhausted> {
+        let text = self.text;
+        let scan = |most: usize| text[pos..pos + most].iter().take_while(|c| has(set, **c)).count();
+        if let (Some(memory), true) = (&mut self.memory, most > 64) {
+            let run = &mut memory.runs[self.re.marked[after] as usize];
+            if (run.0 as usize..=run.1 as usize).contains(&pos) { return Ok(most.min(run.1 as usize - pos)) }
+            let n = scan(text.len() - pos);
+            *run = (pos as u32, (pos + n) as u32);
+            self.spend(n / 4)?;
+            return Ok(most.min(n));
+        }
+        let n = scan(most);
+        self.spend(n / 4)?;
+        Ok(n)
     }
 
     fn save(&mut self, slot: u32, value: u32) {
@@ -762,19 +910,36 @@ impl Matcher<'_> {
     }
 
     fn back(&mut self, base: usize) -> Option<(usize, usize)> {
+        let ops = self.ops;
         while self.stack.len() > base {
             match self.stack.pop()? {
                 Frame::Restore { slot, old } => self.slots[slot as usize] = old,
                 Frame::Branch { pc, pos } => return Some((pc as usize, pos as usize)),
-                Frame::Shorter { pc, least, pos } => {
+                Frame::Failed { row, pos } => if let Some(memory) = &mut self.memory { memory.fail(row as usize, pos as usize) },
+                Frame::Shorter { pc, least, mut pos } => {
+                    if let Some(memory) = &self.memory {
+                        let open = memory.lower(self.re.marks[self.re.marked[pc as usize] as usize].row, pos as usize, least as usize) as u32;
+                        self.steps = self.steps.saturating_sub((pos - open) as usize / 1024);
+                        pos = open;
+                    }
                     if pos > least { self.stack.push(Frame::Shorter { pc, least, pos: pos - 1 }) }
                     return Some((pc as usize, pos as usize));
                 }
                 Frame::Longer { pc, pos, left } => {
-                    let Op::Run { set, .. } = &self.ops[pc as usize - 1] else { continue };
+                    let Op::Run { set, .. } = &ops[pc as usize - 1] else { continue };
                     if left == 0 || !self.text.get(pos as usize).is_some_and(|c| has(set, *c)) { continue }
-                    self.stack.push(Frame::Longer { pc, pos: pos + 1, left: left - 1 });
-                    return Some((pc as usize, pos as usize + 1));
+                    let mut to = pos + 1;
+                    if self.memory.as_ref().is_some_and(|m| m.holds(self.re.marks[self.re.marked[pc as usize] as usize].row, to as usize)) {
+                        let most = (self.text.len() - pos as usize).min(left as usize);
+                        let Ok(n) = self.reach(pc as usize, set, pos as usize, most) else { self.steps = 0; return None };
+                        let row = self.re.marks[self.re.marked[pc as usize] as usize].row;
+                        let open = self.memory.as_ref().and_then(|m| m.higher(row, to as usize, pos as usize + n));
+                        self.steps = self.steps.saturating_sub((open.unwrap_or(pos as usize + n) - pos as usize) / 1024);
+                        let Some(open) = open else { continue };
+                        to = open as u32;
+                    }
+                    self.stack.push(Frame::Longer { pc, pos: to, left: left - (to - pos) });
+                    return Some((pc as usize, to as usize));
                 }
             }
         }
@@ -785,14 +950,19 @@ impl Matcher<'_> {
         let (base, ops, text) = (self.stack.len(), self.ops, self.text);
         loop {
             self.spend(1)?;
+            if self.steps < self.remember_at { self.remember() }
+            if self.memory.is_some() && self.failed(pc, pos) {
+                let Some(next) = self.back(base) else { return self.spend(1).map(|()| None) };
+                (pc, pos) = next;
+                continue;
+            }
             let next = match &ops[pc] {
                 Op::Byte(b) => (text.get(pos) == Some(b)).then_some((pc + 1, pos + 1)),
                 Op::Set(set) => text.get(pos).is_some_and(|c| has(set, *c)).then_some((pc + 1, pos + 1)),
                 Op::Run { set, min, max, lazy } => {
                     let wanted = if *lazy { *min } else { *max };
                     let most = (text.len() - pos).min(wanted as usize);
-                    let n = text[pos..pos + most].iter().take_while(|c| has(set, **c)).count();
-                    self.spend(n / 4)?;
+                    let n = self.reach(pc + 1, set, pos, most)?;
                     let (after, least) = (pc as u32 + 1, pos + *min as usize);
                     if n < *min as usize { None } else {
                         if *lazy { self.stack.push(Frame::Longer { pc: after, pos: least as u32, left: max - min }) }
@@ -832,7 +1002,7 @@ impl Matcher<'_> {
                     return Ok(Some(pos));
                 }
             };
-            let Some(next) = next.or_else(|| self.back(base)) else { return Ok(None) };
+            let Some(next) = next.or_else(|| self.back(base)) else { return self.spend(1).map(|()| None) };
             (pc, pos) = next;
         }
     }
@@ -895,6 +1065,18 @@ mod tests {
             ("(?s)^a.b", "a\nb", Some(&["a\nb"])),
             ("(\\d{2,3}){2}(?=x)", "12345x", Some(&["12345", "45"])),
             ("^(?:a?){3}a{3}(?!a)", "aaa", Some(&["aaa"])),
+            ("^(?:(a)b|a)c", "ac", Some(&["ac", "-"])),
+            ("(?!(a)c)a(b)?", "ab", Some(&["ab", "-", "b"])),
+            ("((?>a(b)?))+(?!x)c", "abac", Some(&["abac", "a", "b"])),
+            ("([[:upper:]]\\g{-1}|)+", "AabB", Some(&["", ""])),
+            ("(?:()|(?|(a)|(b)|){1,2}?)+?c", "bc", Some(&["bc", "-", "b"])),
+            ("(?:a|())+b(?!c)", "ab", Some(&["ab", ""])),
+            ("^a\\h\\H\\R\\R$", "a\tb\r\n\n", Some(&["a\tb\r\n\n"])),
+            ("^\\R\\n", "\r\n", None),
+            ("^[[:^digit:]x]+(?!.)", "a1", None),
+            ("^[[:^digit:]1]+(?!.)", "a1", Some(&["a1"])),
+            ("^(?i)a(?-i)b(?!c)", "Ab", Some(&["Ab"])),
+            ("^(?i)a(?-i)b(?!c)", "AB", None),
         ] {
             assert_eq!(found(pattern, text), expected.map(|e| e.iter().map(|s| s.to_string()).collect()), "{pattern} on {text:?}");
         }
@@ -908,8 +1090,10 @@ mod tests {
         for p in patterns {
             let (ours, theirs) = (Backtrack::new(p, false).unwrap(), regex::bytes::Regex::new(p).unwrap());
             for t in &texts {
-                let expected = theirs.find(t.as_bytes()).map(|m| m.range());
-                assert_eq!(ours.find(t.as_bytes(), &Steps::default()).unwrap().and_then(|s| s[0].clone()), expected, "{p} on {t}");
+                let expected = theirs.captures(t.as_bytes()).map(|c| c.iter().map(|m| m.map(|m| m.range())).collect::<Vec<_>>());
+                let groups = if p.contains(")*") { 1 } else { theirs.captures_len() };
+                let cut = |all: Option<Spans>| all.map(|mut all| { all.truncate(groups); all });
+                assert_eq!(cut(ours.find(t.as_bytes(), &Steps::default()).unwrap()), cut(expected), "{p} on {t}");
             }
         }
     }
@@ -926,8 +1110,8 @@ mod tests {
         assert!(refused("(?:(?:(?:){9999}){9999}){9999}").contains("regular expression is too large"));
         assert!(refused(&"(".repeat(9999)).contains("parentheses are too deeply nested"));
         assert!(refused("\\p{L}(?!a)").contains("\\p is not supported by twinx"));
-        for p in ["\\", "(?", "(?<", "(?<n", "[", "[[:", "[a-", "[\\", "\\x{", "\\g", "\\g{", "\\k", "\\c", "(?P", "(?i", "(?#", "a{2,1}", "a{99999}", "(*UTF8)a", "(?R)", "(?(1)a)", "\\g+", "\\g{-9}", "\\g0"] { assert!(Backtrack::new(p, false).is_err(), "{p}"); }
-        for p in ["", "|", "()", "(?i)", "\\Q", "\\E", "a{", "a{,", "a{,2}", "(?#x)", "^*", "(?=a)*", "[]]", "[\\Q]\\E]"] { assert!(Backtrack::new(p, false).is_ok(), "{p}"); }
+        for p in ["\\", "(?", "(?<", "(?<n", "[", "[[:", "[a-", "[\\", "\\x{", "\\g", "\\g{", "\\k", "\\c", "(?P", "(?i", "(?#", "a{2,1}", "a{99999}", "(*UTF8)a", "(?R)", "(?(1)a)", "\\g+", "\\g{-9}", "\\g0", "[\\w-.]", "[[:digit:]-a]", "[a-\\d]", "\\b+a", "^*a", "\\K*", "(?=\\Ka)a", "(?<!a\\K)", "\\N{x}", "(a)\\2{0}"] { assert!(Backtrack::new(p, false).is_err(), "{p}"); }
+        for p in ["", "|", "()", "(?i)", "\\Q", "\\E", "a{", "a{,", "a{,2}", "(?#x)", "(?=a)*", "[\\w-]", "\\N{2}", "[]]", "[\\Q]\\E]"] { assert!(Backtrack::new(p, false).is_ok(), "{p}"); }
     }
 
     #[test]
@@ -949,18 +1133,54 @@ mod tests {
             slowest = slowest.max(took);
         }
         assert!(slowest < std::time::Duration::from_secs(2), "{slowest:?}");
-        assert_eq!(Backtrack::new("^(a+)+(?!b)$", false).unwrap().find(format!("{long}!").as_bytes(), &Steps::default()), Err(Exhausted));
+        assert_eq!(Backtrack::new("^(a+)+\\1$", false).unwrap().find(format!("{long}!").as_bytes(), &Steps::default()), Err(Exhausted));
         assert!(Backtrack::new("/\\.(?!well-known)", false).unwrap().find("/a".repeat(16000).as_bytes(), &Steps::default()).unwrap().is_none());
     }
 
     #[test]
+    fn long_subjects_match_as_short_ones_do() {
+        let a = |n: usize| "a".repeat(n);
+        for (pattern, text, expected) in [
+            ("\\w+\\.php(?!x)", format!("/{}/x.php", a(1500)), true), ("\\w+\\.php(?!x)", format!("/{}/x.php", a(16000)), true), ("\\w+\\.php(?!x)", format!("/{}/x.phpx", a(16000)), false),
+            ("(?=.*bot)(?!.*google)", a(16000), false), ("(?=.*bot)(?!.*google)", format!("{}bot", a(16000)), true), ("(?=.*bot)(?!.*google)", format!("google{}bot{}", a(8000), a(8000)), true),
+            ("(?=.*?bot)(?!.*?google)", a(16000), false), ("\\w+?\\.php(?!x)", format!("/{}/x.php", a(8000)), true), ("\\w++\\.php", format!("/{}/x.php", a(8000)), true),
+            ("^(a+)+(?!b)$", format!("{}!", a(8000)), false), ("^(a|aa)+(?!b)$", format!("{}!", a(8000)), false), ("^(?:a*|b)*(?!b)c", a(8000), false), (".*.*.*(?!b)c", a(8000), false),
+        ] {
+            let got = Backtrack::new(pattern, false).unwrap().find(text.as_bytes(), &Steps::default());
+            assert_eq!(got.map(|m| m.is_some()), Ok(expected), "{pattern} on {} bytes", text.len());
+        }
+        for nested in ["(?>", "(?=", "(?:", "("] {
+            let re = Backtrack::new(&format!("{}a{}(?!b)", nested.repeat(248), ")".repeat(248)), false).unwrap();
+            assert!(re.find(b"xa", &Steps::default()).unwrap().is_some() && re.find(b"xb", &Steps::default()).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn remembered_failures_change_no_match() {
+        let parts = ["a", "b", "a*", "a+?", "(a|ab)", "(a*)*", "(?:a|())+", "(?:(a)|b)*?", "(?=(a+))", "(?!ab)", "(?>a*|b)", "(?:a?b?){1,3}", "(?:(?:a|b?)+c?)*", "$", "c"];
+        let texts: Vec<String> = ["", "ab", "aabb", "abcab", "bbaac", "cabab"].iter().map(|t| t.to_string()).chain([format!("{}b{}c", "a".repeat(70), "ab".repeat(40))]).collect();
+        for (x, y, z) in parts.iter().flat_map(|x| parts.iter().flat_map(move |y| parts.iter().map(move |z| (x, y, z)))) {
+            let mut re = Backtrack::new(&format!("{x}{y}{z}"), false).unwrap();
+            for t in &texts {
+                let steps = || { let s = Steps::default(); s.set(20_000); s };
+                re.remember_after = usize::MAX;
+                let without = re.find(t.as_bytes(), &steps());
+                re.remember_after = 0;
+                let with = re.find(t.as_bytes(), &steps());
+                if without.is_ok() { assert_eq!(with, without, "{x}{y}{z} on {t}") }
+            }
+        }
+    }
+
+    #[test]
     fn the_matches_of_a_request_share_the_steps() {
-        let (steps, plain, bad) = (Steps::default(), Backtrack::new("/\\.(?!well-known)", false).unwrap(), Backtrack::new("^(a+)+(?!b)$", false).unwrap());
+        let (steps, plain, bad) = (Steps::default(), Backtrack::new("/\\.(?!well-known)", false).unwrap(), Backtrack::new("^(a+)+\\1$", false).unwrap());
         assert!(plain.find(&b"/a".repeat(4000), &steps).unwrap().is_none());
-        assert!((STEPS - 20_000..STEPS - 8000).contains(&steps.left()), "{}", steps.left());
+        assert!((STEPS - 20_000..STEPS - 4000).contains(&steps.left()), "{}", steps.left());
         assert_eq!(bad.find(format!("{}!", "a".repeat(60)).as_bytes(), &steps), Err(Exhausted));
         assert_eq!(steps.left(), 0);
         assert!(plain.find(&b"/a".repeat(4000), &steps).unwrap().is_none() && plain.find(b"/.git", &steps).unwrap().is_some());
-        assert_eq!(plain.find(&b"/a".repeat(16000), &steps), Err(Exhausted));
+        assert!(plain.find(&b"/a".repeat(16000), &steps).unwrap().is_none());
+        assert_eq!(bad.find(format!("{}!", "a".repeat(60)).as_bytes(), &steps), Err(Exhausted));
     }
 }

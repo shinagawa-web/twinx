@@ -5366,15 +5366,15 @@ pub fn route<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr, local: Sock
     if failed.is_some() { return Err(500) }
     name_captures(&mut r, captures);
     r.server_name = server.name.clone();
-    if route::search(server, &r.uri, &r.shared.steps).3.is_some() { return Err(500) }
-    let found = relocated(server, &r);
+    let found = relocated(server, &r).map_err(|_| 500u16)?;
     Ok((server, found, r))
 }
 
-pub fn relocated<K: Kind>(server: &ServerOf<K>, r: &Request) -> Option<usize> {
-    let (_, found, regex, _) = route::search(server, &r.uri, &r.shared.steps);
+pub fn relocated<K: Kind>(server: &ServerOf<K>, r: &Request) -> Result<Option<usize>, Failed> {
+    let (_, found, regex, failed) = route::search(server, &r.uri, &r.shared.steps);
+    if let Some(failed) = failed { return Err(failed) }
     location_captures(server, regex, r, &r.uri);
-    found
+    Ok(found)
 }
 
 fn location_captures<K: Kind>(server: &ServerOf<K>, regex: Option<usize>, r: &Request, uri: &str) {

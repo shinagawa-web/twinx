@@ -14,7 +14,7 @@ fn main() {
         let caseless = words.next() == Some("i");
         let pattern = twinx_engine::vars::text(&unhex(words.next().unwrap()));
         let re = match Backtrack::new(&pattern, caseless) {
-            Ok(re) => re,
+            Ok(mut re) => { if std::env::args().nth(1).as_deref() == Some("first") { re.remember_after = 0 } re }
             Err(e) => { writeln!(out, "refused {}", e.shown("").replace('\n', "~")).unwrap(); continue }
         };
         let all: Vec<String> = words.map(|s| match re.find(&unhex(s), &Steps::default()) {
@@ -32,6 +32,7 @@ fn time() {
         ("^(a+)+(?!b)$", format!("{long}!")), ("^(a+)+(?!b)$", format!("/{long}c")), ("^(a|aa)+(?!b)$", format!("{long}!")), ("^(a*)*(?!b)c", long.clone()),
         ("/(?!.*x)y", "/".repeat(8000)), ("(a+)\\1\\1b", long.clone()), ("(?:(?=(a*))a)*b", long.clone()), ("(?:.*)(?:.*)(?:.*)(?!b)c", long.clone()),
         ("(?>a*)b", long.clone()), ("(?:(?>(a)*)b|a)*c", long.clone()), ("(?<=a{4000})b", long.clone()),
+        ("\\w+\\.php(?!x)", format!("/{long}/x.php")), ("(?=.*bot)(?!.*google)", long.clone()), ("(?=.*?bot)(?!.*google)", long.clone()), ("^(a+)+\\1$", format!("{long}!")), ("^(a|aa)+\\1$", format!("{long}!")), ("(?:(a)|b)*\\1z", long.clone()), ("(?:a|b)*+z", long.clone()), ("(?:(?:a?b?c?)*d?)*z(?!a)", long.clone()), ("(?:a?){200}(?!b)z", long.clone()),
         ("(?:(a)(a)|(a))*(?!a)b", long.clone()), ("(?:((((a)))))*(?!a)b", long.clone()), ("(?=(?:(?:(a)|b)*))z", long.clone()), ("(?:(?=(?:(a))*)(?!b))z", long.clone()), ("(?>(?>(?>(?>(?:(a))*))))z", long.clone()),
         ("(a*?)\\1(?!b)c", long.clone()), ("(?i)(a+)\\1\\1b", long.clone()), ("a(?=a{0,4000}b)", long.clone()), ("(?:a|b|c|d|e|f)*(?!a)z", long.clone()), ("[ab]*[ac]*[ad]*(?!b)z", long.clone()), ("a*(?!b)z", long.clone()),
     ];

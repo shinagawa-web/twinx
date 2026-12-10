@@ -138,10 +138,18 @@ impl BytesRegex {
 
 pub fn pcre(p: &str) -> String {
     let (mut out, mut rest) = (String::new(), p);
-    while let Some(i) = rest.find("\\Q") {
-        let (quoted, next) = rest[i + 2..].split_once("\\E").unwrap_or((&rest[i + 2..], ""));
-        out += &format!("{}{}", &rest[..i], regex::escape(quoted));
-        rest = next;
+    while let Some(i) = rest.find('\\') {
+        let after = &rest[i + 1..];
+        if let Some(quote) = after.strip_prefix('Q') {
+            let (quoted, next) = quote.split_once("\\E").unwrap_or((quote, ""));
+            out += &rest[..i];
+            out += &regex::escape(quoted);
+            rest = next;
+        } else {
+            let end = i + 1 + after.chars().next().map_or(0, char::len_utf8);
+            out += &rest[..end];
+            rest = &rest[end..];
+        }
     }
     out + rest
 }
@@ -187,6 +195,11 @@ mod tests {
     }
 
     #[test]
+    fn quotes_start_only_at_an_unescaped_q() {
+        assert_eq!(pcre("a\\\\Qb.\\Q.(\\E+\\d\\\\\\Q.\\\\"), "a\\\\Qb.\\.\\(+\\d\\\\\\.\\\\\\\\");
+    }
+
+    #[test]
     fn captures_keep_bytes_that_are_not_utf8() {
         let re = Regex::new("^/(?<n>.)(.)(?!x)", false).unwrap();
         let subject = text(b"/\xe9\xff");
@@ -199,9 +212,9 @@ mod tests {
 
     #[test]
     fn a_match_over_the_limit_fails() {
-        let re = Regex::new("^(a+)+(?!b)$", false).unwrap();
+        let re = Regex::new("^(a+)+\\1$", false).unwrap();
         let subject = format!("{}!", "a".repeat(100));
-        assert_eq!(re.is_match(&subject, &Steps::default()).unwrap_err().0, format!("pcre2_match() failed: -47 on \"{subject}\" using \"^(a+)+(?!b)$\""));
+        assert_eq!(re.is_match(&subject, &Steps::default()).unwrap_err().0, format!("pcre2_match() failed: -47 on \"{subject}\" using \"^(a+)+\\1$\""));
     }
 
     #[test]

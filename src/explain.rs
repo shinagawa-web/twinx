@@ -232,8 +232,11 @@ pub fn explain(Accepted { config, passes }: &Accepted, ask: &Ask) -> Result<Vec<
         lines.extend(s.said.take().unwrap_or_default());
         ended = !matches!(stop, Stop::No | Stop::Yes);
         if !ended && s.moved {
-            location = crate::http::relocated(server, &to).map(|i| &server.locations[i]);
-            lines.push(location_line(location));
+            location = match crate::http::relocated(server, &to) {
+                Ok(found) => found.map(|i| &server.locations[i]),
+                Err(failed) => { lines.push(format!("{} status=500", failed.0)); ended = true; None }
+            };
+            if !ended { lines.push(location_line(location)) }
         }
     }
     let mut level = None;
@@ -255,7 +258,10 @@ pub fn explain(Accepted { config, passes }: &Accepted, ask: &Ask) -> Result<Vec<
             if ended || !s.changed { break }
             cycles += 1;
             if cycles > 10 { lines.push("rewrite cycles status=500".into()); ended = true; break }
-            location = crate::http::relocated(server, &to).map(|i| &server.locations[i]);
+            location = match crate::http::relocated(server, &to) {
+                Ok(found) => found.map(|i| &server.locations[i]),
+                Err(failed) => { lines.push(format!("{} status=500", failed.0)); ended = true; break }
+            };
             lines.push(location_line(location));
             level = None;
         }
@@ -289,7 +295,10 @@ pub fn explain(Accepted { config, passes }: &Accepted, ask: &Ask) -> Result<Vec<
             Some(named) => Some(named),
             None => {
                 to.to_mut().redirect(target.split('?').next().unwrap_or_default().to_string(), target.clone());
-                crate::http::relocated(server, &to).map(|i| &server.locations[i])
+                match crate::http::relocated(server, &to) {
+                    Ok(found) => found.map(|i| &server.locations[i]),
+                    Err(failed) => { lines.push(format!("{} status=500", failed.0)); ended = true; break 'search }
+                }
             }
         };
         lines.push(location_line(location));

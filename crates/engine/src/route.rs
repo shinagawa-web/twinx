@@ -153,13 +153,13 @@ mod tests {
 
     #[test]
     fn a_regex_over_the_limit_fails_the_search_unless_an_outer_one_matches() {
-        let config = read("server {\nlisten 127.0.0.1:80;\nserver_name ~^(a+)+(?!b)$;\nlocation /p/ { location ~ ^/p/(a+)+(?!b)$ { } }\nlocation /q/ { location ~ ^/q/(a+)+(?!b)$ { } }\nlocation ~ ^/q { }\n}");
+        let config = read("server {\nlisten 127.0.0.1:80;\nserver_name ~^(a+)+\\1$;\nlocation /p/ { location ~ ^/p/(a+)+\\1$ { } }\nlocation /q/ { location ~ ^/q/(a+)+\\1$ { } }\nlocation ~ ^/q { }\n}");
         let bad = format!("{}!", "a".repeat(60));
         let (s, inet) = (&config.servers[0], Socket::Inet("127.0.0.1:80".parse().unwrap()));
         let found = |uri: &str| { let ((path, _, _), _, _, failed) = search(s, uri, &Default::default()); (path, failed.is_some()) };
         assert_eq!(found(&format!("/p/{bad}")), ("/p/", true));
         assert_eq!(found(&format!("/q/{bad}")), ("^/q", false));
-        assert_eq!(found("/p/aa"), ("^/p/(a+)+(?!b)$", false));
+        assert_eq!(found("/p/aa"), ("^/p/(a+)+\\1$", false));
         assert!(server(&config, &inet, Some(&bad), &Default::default()).2.is_some() && server(&config, &inet, Some("aa"), &Default::default()).2.is_none());
     }
 }
