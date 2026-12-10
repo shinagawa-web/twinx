@@ -1157,7 +1157,7 @@ mod tests {
 
     #[test]
     fn remembered_failures_change_no_match() {
-        let parts = ["a", "b", "a*", "a+?", "(a|ab)", "(a*)*", "(?:a|())+", "(?:(a)|b)*?", "(?=(a+))", "(?!ab)", "(?>a*|b)", "(?:a?b?){1,3}", "(?:(?:a|b?)+c?)*", "$", "c"];
+        let parts = &["a", "b", "a*", "a+?", "(a|ab)", "(a*)*", "(?:a|())+", "(?:(a)|b)*?", "(?=(a+))", "(?!ab)", "(?>a*|b)", "(?:a?b?){1,3}", "(?:(?:a|b?)+c?)*", "$", "c"];
         let texts: Vec<String> = ["", "ab", "aabb", "abcab", "bbaac", "cabab"].iter().map(|t| t.to_string()).chain([format!("{}b{}c", "a".repeat(70), "ab".repeat(40))]).collect();
         for (x, y, z) in parts.iter().flat_map(|x| parts.iter().flat_map(move |y| parts.iter().map(move |z| (x, y, z)))) {
             let mut re = Backtrack::new(&format!("{x}{y}{z}"), false).unwrap();

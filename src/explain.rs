@@ -678,6 +678,9 @@ mod tests {
         assert_eq!(script_of(conf, "http://a:8080/a/z"), ["location t:4 /a/", "rewrite t:5 /a/z -> /b/z (last)", "location t:7 /b/", "upstream t:8 http://127.0.0.1:9000", "uri t:8 /b/z"]);
         let looped = "server { listen 127.0.0.1:8080;\nlocation / {\nrewrite ^ /x last;\n}\n}";
         assert_eq!(explained(looped, "GET", "http://a:8080/", &[]).last().unwrap(), "rewrite cycles status=500");
+        let limited = "server { listen 127.0.0.1:8080;\nlocation /a/ {\nrewrite ^/a/(.*)$ /b/$1 last;\n}\nlocation /b/ {\n}\nlocation ~ ^/b/(a+)+\\1$ {\n}\n}";
+        let bad = format!("{}!", "a".repeat(60));
+        assert_eq!(explained(limited, "GET", &format!("http://a:8080/a/{bad}"), &[]).last().unwrap(), &format!("pcre2_match() failed: -47 on \"/b/{bad}\" using \"^/b/(a+)+\\1$\" status=500"));
     }
 
     #[test]
