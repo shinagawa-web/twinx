@@ -83,6 +83,7 @@ mod gzip;
 mod http2;
 #[macro_use]
 mod quic;
+mod quic_build;
 #[macro_use]
 mod ssi;
 #[macro_use]
@@ -1067,7 +1068,7 @@ fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<Strin
     let limits = plain::build_limits(limits, &limit_zones);
     let cert_caches: plain::BuiltCertCaches = cert_caches.into_iter().map(|(id, p)| (id, p.map(ssl::cert_cache_of))).collect();
     let session_zones: plain::BuiltSessionZones = session_zones.into_keys().map(|name| (name, Default::default())).collect();
-    let quic_keys: quic::BuiltKeys = quic_keys.into_iter().map(|(id, (_, key))| (id, quic::host_key(key))).collect();
+    let quic_keys: quic_build::BuiltKeys = quic_keys.into_iter().map(|(id, (_, key))| (id, quic_build::host_key(key))).collect();
     let zones = Arc::new(cache::cache_zones_of(&zones));
     config.caches = zones.values().cloned().collect();
     let logs = log::build_logs(list);

@@ -360,7 +360,7 @@ fn commanded_server(load: ServerLoad, commands: &[(String, String)], strict: boo
 #[derive(Default)]
 pub(super) struct Built {
     cert_caches: super::plain::BuiltCertCaches,
-    quic_keys: super::quic::BuiltKeys,
+    quic_keys: super::quic_build::BuiltKeys,
     limit_zones: crate::limit::Zones,
     session_zones: super::plain::BuiltSessionZones,
     logs: Vec<Arc<crate::log::Log>>,
@@ -376,7 +376,7 @@ impl Built {
         Built { cert_caches, ..Built::default() }
     }
 
-    pub(super) fn with_quic_keys(self, quic_keys: super::quic::BuiltKeys) -> Built {
+    pub(super) fn with_quic_keys(self, quic_keys: super::quic_build::BuiltKeys) -> Built {
         Built { quic_keys, ..self }
     }
 
@@ -408,7 +408,7 @@ impl Built {
         &self.logs
     }
 
-    pub(super) fn quic_keys(&self) -> &super::quic::BuiltKeys {
+    pub(super) fn quic_keys(&self) -> &super::quic_build::BuiltKeys {
         &self.quic_keys
     }
 

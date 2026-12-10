@@ -37,7 +37,7 @@ pub(super) struct Shared<'a> {
     pub(super) limits: &'a BuiltLimits,
     pub(super) access_logs: &'a BuiltAccessLogs,
     pub(super) error_logs: &'a BuiltErrorLogs,
-    pub(super) quic_keys: &'a quic::BuiltKeys,
+    pub(super) quic_keys: &'a quic_build::BuiltKeys,
     pub(super) cert_caches: &'a BuiltCertCaches,
     pub(super) resolvers: &'a BuiltResolvers,
     pub(super) zones: &'a Arc<cache::BuiltCacheZones>,
