@@ -2,7 +2,7 @@ use super::*;
 use super::upstream::{HttpUpstream, Load};
 
 impl HttpUpstream {
-    pub(super) fn build(self, resolvers: &plain::BuiltResolvers) -> Upstream {
+    pub(super) fn build(self, resolvers: &plain_build::BuiltResolvers) -> Upstream {
         let mut upstream = Upstream::new(self.peers);
         (upstream.name, upstream.keepalive, upstream.balance) = (self.name, self.keepalive, self.balance);
         upstream.resolving = self.resolving.into_iter().map(|(r, _)| r).collect();
@@ -14,7 +14,7 @@ impl HttpUpstream {
 
 pub(super) type BuiltUpstreams = HashMap<String, Arc<Upstream>>;
 
-pub(super) fn build_upstreams(upstreams: HashMap<String, HttpUpstream>, resolvers: &plain::BuiltResolvers) -> BuiltUpstreams {
+pub(super) fn build_upstreams(upstreams: HashMap<String, HttpUpstream>, resolvers: &plain_build::BuiltResolvers) -> BuiltUpstreams {
     upstreams.into_iter().map(|(name, plain)| (name, Arc::new(plain.build(resolvers)))).collect()
 }
 

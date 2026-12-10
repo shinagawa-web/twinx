@@ -8,7 +8,7 @@ impl CacheLoad {
 }
 
 impl SessionLoad {
-    pub(super) fn run(self, zones: &plain::BuiltSessionZones) -> Result<(), String> {
+    pub(super) fn run(self, zones: &plain_build::BuiltSessionZones) -> Result<(), String> {
         let memory = crate::shm::zone(&self.name, self.size).map_err(|m| format!("{m} in {}", self.at))?;
         if let Some(slot) = zones.get(&self.name) { let _ = slot.set(memory); }
         Ok(())
