@@ -375,10 +375,10 @@ impl Evaluate for Var {
                 crate::browser::Browser::value(browser.as_deref(), r.headers.iter().find(|h| h.0.eq_ignore_ascii_case("user-agent")).map(|h| h.1.as_str()), *modern)
             }
             Var::Msie => if r.headers.iter().find(|h| h.0.eq_ignore_ascii_case("user-agent")).is_some_and(|h| crate::browser::msie(&h.1)) { "1".to_string() } else { String::new() },
-            Var::SecureLink => { let link = r.shared.secure_link.lock().unwrap().clone(); return link?.value(r, s) }
+            Var::SecureLink => { let link = r.shared.secure_link.lock().unwrap().clone(); return crate::secure_link::value(link.as_deref()?, r, s) }
             Var::SecureLinkExpires => return r.shared.secure_link_expires.lock().unwrap().clone(),
-            Var::UidGot => { let u = r.shared.userid.lock().unwrap().clone(); return u?.got_value(r).map(String::into_bytes) }
-            Var::UidSet => { let u = r.shared.userid.lock().unwrap().clone(); return u?.set_value(r).map(String::into_bytes) }
+            Var::UidGot => { let u = r.shared.userid.lock().unwrap().clone(); return crate::userid::got_value(u.as_deref()?, r).map(String::into_bytes) }
+            Var::UidSet => { let u = r.shared.userid.lock().unwrap().clone(); return crate::userid::set_value(u.as_deref()?, r).map(String::into_bytes) }
             Var::UidReset => String::new(),
             Var::SliceRange => r.shared.slice_range.lock().unwrap().clone()?,
             Var::IsArgs => (if Var::Args.value(r, s, now).is_some_and(|a| !a.is_empty()) { "?" } else { "" }).to_string(),

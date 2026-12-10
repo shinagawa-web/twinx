@@ -29,6 +29,11 @@ impl std::fmt::Display for Socket {
     }
 }
 
+pub fn host_port(host: &str, default: u16) -> Option<(&str, u16)> {
+    let (name, port) = match host.rsplit_once(':') { Some((n, p)) if !p.contains(']') => (n, p.parse().ok()?), _ => (host, default) };
+    Some((name.strip_prefix('[').and_then(|n| n.strip_suffix(']')).unwrap_or(name), port))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
