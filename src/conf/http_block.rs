@@ -77,7 +77,7 @@ impl Builder<'_> {
             self.check(d, HTTP)?;
             let ((name, size), levels, inactive, limits, manager) = cache_path(self.host, &d.args[1..]).map_err(|e| format!("{e} in {}", d.at))?;
             let path = self.path(d.args[0].strip_suffix('/').unwrap_or(&d.args[0]));
-            if let Some((_, first)) = cache_paths.iter().find(|p| p.0 == path) { return Err(format!("the same path name \"{}\" used in {first} and in {at} in {at}", path.display(), at = d.at)); }
+            if let Some((_, first)) = cache_paths.iter().find(|p| p.0 == path) { return Err(format!("the same path name \"{}\" used in {first} and in {}", path.display(), d.at)); }
             let tag = cache_tag(&d.name);
             if self.zones.get(&name).is_some_and(|z| z.tag != tag) { return Err(format!("the shared memory zone \"{name}\" is already declared for a different use in {}", d.at)); }
             if self.zones.contains_key(&name) { return Err(format!("duplicate zone \"{name}\" in {}", d.at)); }

@@ -162,12 +162,26 @@ pub fn read_in(text: &(impl AsRef<[u8]> + ?Sized), file: &Path, dir: &Path, file
 }
 
 pub fn read_noting(text: &(impl AsRef<[u8]> + ?Sized), file: &Path, dir: &Path, files: &impl Files, notes: &mut Notes) -> Result<Parsed, String> {
+    read_lines(text.as_ref(), file, dir, files, LineOf::FirstWord, notes)
+}
+
+pub fn read_as_nginx(text: &(impl AsRef<[u8]> + ?Sized), file: &Path, dir: &Path, files: &impl Files) -> Result<Parsed, String> {
+    read_lines(text.as_ref(), file, dir, files, LineOf::LastToken, &mut Notes::default())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LineOf {
+    FirstWord,
+    LastToken,
+}
+
+fn read_lines(text: &[u8], file: &Path, dir: &Path, files: &impl Files, line_of: LineOf, notes: &mut Notes) -> Result<Parsed, String> {
     let mut read = Vec::new();
-    let directives = walk(text.as_ref(), file, dir, files, &mut read, notes)?;
+    let directives = walk(text, file, dir, files, line_of, &mut read, notes)?;
     Ok(Parsed { directives, read })
 }
 
-fn walk(text: &[u8], file: &Path, dir: &Path, files: &impl Files, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<Vec<Directive>, String> {
+fn walk(text: &[u8], file: &Path, dir: &Path, files: &impl Files, line_of: LineOf, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<Vec<Directive>, String> {
     let at = |line: usize| format!("{}:{}", file.display(), line);
     let toks = tokenize(text).map_err(|(msg, line)| format!("{msg} in {}", at(line)))?;
     let mut stack: Vec<Vec<Directive>> = vec![Vec::new()];
@@ -179,10 +193,11 @@ fn walk(text: &[u8], file: &Path, dir: &Path, files: &impl Files, read: &mut Vec
                 let c = if tok == Tok::Semi { ';' } else { '{' };
                 if words.is_empty() { return Err(format!("unexpected \"{c}\" in {}", at(line))); }
                 let first = words.remove(0);
+                let here = at(if line_of == LineOf::FirstWord { first.1 } else { line });
                 if first.0 == "include" {
-                    if tok == Tok::Open { return Err(format!("directive \"include\" is not terminated by \";\" in {}", at(first.1))); }
-                    if words.len() != 1 { return Err(format!("invalid number of arguments in \"include\" directive in {}", at(first.1))); }
-                    let included = include(&words.pop().unwrap().0, dir, &at(first.1), files, read, notes)?;
+                    if tok == Tok::Open { return Err(format!("directive \"include\" is not terminated by \";\" in {here}")); }
+                    if words.len() != 1 { return Err(format!("invalid number of arguments in \"include\" directive in {here}")); }
+                    let included = include(&words.pop().unwrap().0, dir, &here, files, line_of, read, notes)?;
                     stack.last_mut().unwrap().extend(included);
                     continue;
                 }
@@ -190,7 +205,7 @@ fn walk(text: &[u8], file: &Path, dir: &Path, files: &impl Files, read: &mut Vec
                     name: first.0,
                     args: words.drain(..).map(|w| w.0).collect(),
                     block: (tok == Tok::Open).then(Vec::new),
-                    at: at(first.1),
+                    at: here,
                 };
                 stack.last_mut().unwrap().push(d);
                 if tok == Tok::Open { stack.push(Vec::new()); }
@@ -241,7 +256,7 @@ impl Notes {
     }
 }
 
-fn include(name: &str, dir: &Path, at: &str, source: &impl Files, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<Vec<Directive>, String> {
+fn include(name: &str, dir: &Path, at: &str, source: &impl Files, line_of: LineOf, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<Vec<Directive>, String> {
     let path = dir.join(name);
     let files = if path.to_string_lossy().contains(['*', '?', '[']) {
         match source.glob(&path) {
@@ -258,7 +273,7 @@ fn include(name: &str, dir: &Path, at: &str, source: &impl Files, read: &mut Vec
             Err(e) => return Err(format!("{e} in {at}")),
         };
         read.push((file.clone(), text.clone()));
-        out.extend(walk(&text, &file, dir, source, read, notes)?);
+        out.extend(walk(&text, &file, dir, source, line_of, read, notes)?);
     }
     Ok(out)
 }
@@ -368,6 +383,27 @@ mod tests {
         let (read, notes) = files.noting("include a.conf;\ninclude missing.conf;\ninclude a.conf;\ninclude a.conf;\n");
         assert_eq!(read.unwrap().len(), 3);
         assert_eq!(notes, ["/c/main.conf:2: include \"/c/missing.conf\" not read: open() \"/c/missing.conf\" failed (2: No such file or directory)"]);
+    }
+
+    #[test]
+    fn the_line_is_that_of_the_first_word_or_as_nginx_of_the_last_token() {
+        let files = Mem(vec![("/c/a.conf", "\na\n1\n;\n")]);
+        let text = "http\n{\n b\n  'x\ny'\n ;\n include\n a.conf\n ;\n}\n";
+        let (main, dir) = (Path::new("/c/main.conf"), Path::new("/c"));
+        let lines = |p: Parsed| {
+            let http = &p.directives[0];
+            std::iter::once(http).chain(http.block.as_ref().unwrap()).map(|d| d.at.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(lines(read(text, main, &files).unwrap()), ["/c/main.conf:1", "/c/main.conf:3", "/c/a.conf:2"]);
+        assert_eq!(lines(read_as_nginx(text, main, dir, &files).unwrap()), ["/c/main.conf:2", "/c/main.conf:6", "/c/a.conf:4"]);
+        for (text, message) in [
+            ("include\nmissing.conf\n;\n", "open() \"/c/missing.conf\" failed (2: No such file or directory)"),
+            ("include\na\nb;\n", "invalid number of arguments in \"include\" directive"),
+            ("include\na.conf\n{ }\n", "directive \"include\" is not terminated by \";\""),
+        ] {
+            assert_eq!(read(text, main, &files), Err(format!("{message} in /c/main.conf:1")));
+            assert_eq!(read_as_nginx(text, main, dir, &files), Err(format!("{message} in /c/main.conf:3")));
+        }
     }
 
     #[test]
