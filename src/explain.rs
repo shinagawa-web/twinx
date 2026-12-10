@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 
-use crate::conf::{Condition, Fallback, LevelMethods, Match, ServerName};
+use crate::conf::{Condition, Fallback, LevelMethods, Match};
 use crate::http::{Pass, Script, Stop};
 use crate::vars::{Part, Render, Sent, Var};
 use twinx_engine::addr::Socket;
@@ -482,13 +482,7 @@ fn default_line(config: &ReadConfig, on: &Socket, host: Option<&str>) -> Option<
 
 fn server_line(s: &ReadServer) -> String {
     let listen: Vec<String> = s.listen.iter().map(|a| format!("{a}{}", if s.defaults.contains(a) { " default_server" } else { "" })).collect();
-    let mut names: Vec<String> = s.names.iter().map(|n| match n {
-        ServerName::Exact(n) if n.is_empty() => "\"\"".to_string(),
-        ServerName::Exact(n) => n.clone(),
-        ServerName::Leading(suffix) => format!("*{suffix}"),
-        ServerName::Trailing(prefix) => format!("{prefix}*"),
-        ServerName::Regex(re) => format!("~{}", re.as_str().strip_prefix("(?i)").unwrap_or(re.as_str())),
-    }).collect();
+    let mut names: Vec<String> = s.names.iter().map(twinx_engine::explain::name).collect();
     if names.is_empty() { names.push("\"\"".into()) }
     format!("server {} listen {} server_name {}", s.at, listen.join(" "), names.join(" "))
 }

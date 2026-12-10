@@ -1,7 +1,11 @@
 use core::net::IpAddr;
 
 use crate::addr::Socket;
-use crate::conf::ReadConfig;
+use crate::conf::{OpOf, ReadConfig, ReadLevel, ReadLocation, ReadServer};
+use crate::location::Match;
+use crate::request::{Head, parse};
+use crate::route;
+use crate::server_name::ServerName;
 
 pub fn listen<'a>(config: &'a ReadConfig, host: &str, port: u16) -> Result<&'a Socket, String> {
     let at = |a: &Socket, ip: &dyn Fn(IpAddr) -> bool| matches!(a, Socket::Inet(a) if ip(a.ip()));
@@ -16,4 +20,184 @@ pub fn head(method: &str, target: &str, authority: &str, headers: &[(String, Str
     if !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("host")) { head += &format!("Host: {authority}\r\n") }
     headers.iter().for_each(|(n, v)| head += &format!("{n}: {v}\r\n"));
     head + "\r\n"
+}
+
+pub fn name(n: &ServerName) -> String {
+    match n {
+        ServerName::Exact(n) if n.is_empty() => "\"\"".to_string(),
+        ServerName::Exact(n) => n.clone(),
+        ServerName::Leading(suffix) => format!("*{suffix}"),
+        ServerName::Trailing(prefix) => format!("{prefix}*"),
+        ServerName::Regex(re) => format!("~{}", re.as_str().strip_prefix("(?i)").unwrap_or(re.as_str())),
+    }
+}
+
+pub struct Ask {
+    pub method: String,
+    pub host: String,
+    pub authority: String,
+    pub port: u16,
+    pub target: String,
+    pub headers: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Setting {
+    pub name: &'static str,
+    pub value: String,
+    pub at: Option<String>,
+}
+
+pub struct Chosen<'a> {
+    pub on: &'a Socket,
+    pub server: &'a ReadServer,
+    pub named: Option<&'a ServerName>,
+    pub location: Option<&'a ReadLocation>,
+    pub level: &'a ReadLevel,
+    pub adds_slash: bool,
+    pub uri: String,
+}
+
+pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>, u16>, String> {
+    let on = listen(config, &ask.host, ask.port)?;
+    let (mut method, mut uri, mut target, mut line, mut headers, mut host) = Default::default();
+    let to = Head { method: &mut method, uri: &mut uri, target: &mut target, line: &mut line, headers: &mut headers, host: &mut host };
+    let head = head(&ask.method, &ask.target, &ask.authority, &ask.headers);
+    if let Err(status) = parse(to, head.as_bytes(), &route::default_server(config, on).level, false) { return Ok(Err(status)) }
+    let found = route::named(config, on, host.as_deref());
+    let server = found.as_ref().map_or_else(|| route::default_server(config, on), |f| f.0);
+    let ((_, _, adds_slash), found_location, _) = route::search(server, &uri);
+    let location = found_location.map(|i| &server.locations[i]);
+    let level = location.map_or(&server.level, |l| route::limited(&l.level, &method).unwrap_or(&l.level));
+    Ok(Ok(Chosen { on, server, named: found.map(|f| f.1), location, level, adds_slash, uri }))
+}
+
+impl Chosen<'_> {
+    pub fn server_reason(&self) -> &'static str {
+        match self.named {
+            Some(ServerName::Exact(_)) => "exact",
+            Some(ServerName::Leading(_) | ServerName::Trailing(_)) => "wildcard",
+            Some(ServerName::Regex(_)) => "regex",
+            None if self.default_at().is_some() => "default_server",
+            None => "first",
+        }
+    }
+
+    pub fn default_at(&self) -> Option<&str> {
+        self.server.defaults_at.iter().find(|(a, _)| self.named.is_none() && a == self.on).map(|(_, at)| at.as_str())
+    }
+
+    pub fn settings(&self) -> Vec<Setting> {
+        let l = self.level;
+        let set = |name, value: String, at: &str| Setting { name, value, at: Some(at.to_string()) };
+        let mut out = Vec::new();
+        out.push(l.root_written.as_ref().map_or_else(|| Setting { name: "root", value: "html".into(), at: None }, |(name, w)| set(*name, w.value.clone(), &w.at)));
+        out.push(l.index_written.as_ref().map_or_else(|| Setting { name: "index", value: "index.html".into(), at: None }, |w| set("index", w.value.clone(), &w.at)));
+        out.extend(l.try_files.iter().map(|t| set("try_files", t.written.clone(), &t.at)));
+        out.extend(self.location.and_then(|l| l.level.limit_except.as_ref()).filter(|(_, inner, _)| std::ptr::eq(&**inner, l)).map(|(_, _, w)| set("limit_except", w.value.clone(), &w.at)));
+        if l.proxy_id.is_some() && !l.grpc && !l.uwsgi && !l.scgi {
+            out.extend(l.proxy_pass.iter().map(|w| set("proxy_pass", w.value.clone(), &w.at)));
+            out.extend(l.proxy_set_header.iter().map(|(n, _, w)| set("proxy_set_header", format!("{n} {}", w.value), &w.at)));
+        }
+        if l.proxy_id.is_some() && l.grpc { out.extend(l.grpc_set_header.iter().map(|(n, _, w)| set("grpc_set_header", format!("{n} {}", w.value), &w.at))) }
+        if l.fastcgi_id.is_some() {
+            let own = l.skipped.len() - l.skipped_own;
+            for (i, s) in l.skipped.iter().enumerate() {
+                let name = match s.name.as_str() {
+                    "fastcgi_pass" if i >= own => "fastcgi_pass",
+                    "fastcgi_param" => "fastcgi_param",
+                    "fastcgi_index" => "fastcgi_index",
+                    "fastcgi_split_path_info" => "fastcgi_split_path_info",
+                    _ => continue,
+                };
+                out.push(set(name, s.args.join(" "), &format!("{}:{}", s.file, s.line)));
+            }
+        }
+        let header = |always: bool| if always { " always" } else { "" };
+        out.extend(l.add_header.iter().map(|(n, _, always, w)| set("add_header", format!("{n} {}{}", w.value, header(*always)), &w.at)));
+        out.extend(l.add_trailer.iter().map(|(n, _, always, w)| set("add_trailer", format!("{n} {}{}", w.value, header(*always)), &w.at)));
+        out
+    }
+
+    pub fn not_evaluated(&self) -> Vec<Setting> {
+        let l = self.level;
+        let mut out = script(&self.server.level);
+        if self.adds_slash { return out }
+        if self.location.is_some() { out.extend(script(l)) }
+        out.extend(l.try_files.iter().map(|t| Setting { name: "try_files", value: t.written.clone(), at: Some(t.at.clone()) }));
+        let passes = l.proxy_id.is_some() || l.fastcgi_id.is_some() || l.memcached_id.is_some();
+        if self.uri.ends_with('/') && !passes { out.extend(self.settings().into_iter().filter(|s| s.name == "index")) }
+        out
+    }
+}
+
+fn script(level: &ReadLevel) -> Vec<Setting> {
+    level.script.iter().filter_map(|op| {
+        let (name, value, at) = match op {
+            OpOf::Rewrite(rw) => ("rewrite", rw.written.value.clone(), &rw.written.at),
+            OpOf::If(_, _, _, w) => ("if", w.value.clone(), &w.at),
+            OpOf::Return(code, _, at) => ("return", code.to_string(), at),
+            OpOf::Set(..) | OpOf::Break => return None,
+        };
+        Some(Setting { name, value, at: Some(at.clone()) })
+    }).collect()
+}
+
+pub fn location_reason(l: &ReadLocation) -> &'static str {
+    match l.kind {
+        Match::Exact => "exact",
+        Match::Prefix => "prefix",
+        Match::NoRegex => "prefix_no_regex",
+        Match::Regex(_) => "regex",
+        Match::Named => "named",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn accepted(http: &str) -> crate::conf::Accepted {
+        let main = crate::config::parse(&format!("events {{ }}\nhttp {{\n{http}\n}}"), Path::new("t"), &crate::config::tests::Mem(Vec::new())).unwrap();
+        crate::conf::accept(&main, Path::new("/p"), &crate::conf::tests::Literals, Vec::new()).0.unwrap()
+    }
+
+    fn ask(host: &str, method: &str, target: &str) -> Ask {
+        Ask { method: method.into(), host: host.into(), authority: host.into(), port: 80, target: target.into(), headers: Vec::new() }
+    }
+
+    #[test]
+    fn says_why_a_server_and_a_location_are_chosen() {
+        let a = accepted("server { listen 80; server_name a *.b ~^c\\d$; location / { } location = /e { } location ^~ /n/ { } location ~ \\.php$ { } }\nserver { listen 80 default_server; }\nserver { listen 127.0.0.1:80; }");
+        let reasons = |host: &str, target: &str| { let c = choose(&a.config, &ask(host, "GET", target)).unwrap().ok().unwrap(); (c.server.at.clone(), c.server_reason(), c.location.map(location_reason)) };
+        assert_eq!(reasons("a", "/x"), ("t:3".into(), "exact", Some("prefix")));
+        assert_eq!(reasons("x.b", "/e"), ("t:3".into(), "wildcard", Some("exact")));
+        assert_eq!(reasons("c1", "/n/a.php"), ("t:3".into(), "regex", Some("prefix_no_regex")));
+        assert_eq!(reasons("A", "/%61/../x.php?q"), ("t:3".into(), "exact", Some("regex")));
+        assert_eq!(reasons("other", "/"), ("t:4".into(), "default_server", None));
+        assert_eq!(reasons("127.0.0.1", "/"), ("t:5".into(), "first", None));
+        assert_eq!(choose(&a.config, &ask("a", "GET", "/../x")).unwrap().err(), Some(400));
+        assert_eq!(choose(&a.config, &Ask { port: 81, ..ask("a", "GET", "/") }).err().unwrap(), "no server listens on port 81");
+    }
+
+    #[test]
+    fn says_the_settings_with_their_places_and_what_is_not_evaluated() {
+        let a = accepted("root /r;\nadd_header X $uri always;\nserver {\nlisten 80;\nrewrite ^/o /n;\nlocation / {\nlimit_except GET {\nproxy_pass http://127.0.0.1:81;\n}\ntry_files $uri =404;\n}\nlocation /d/ { }\n}");
+        let said = |list: Vec<Setting>| list.into_iter().map(|s| format!("{} {} {}", s.at.unwrap_or_default(), s.name, s.value)).collect::<Vec<_>>();
+        let get = choose(&a.config, &ask("a", "GET", "/")).unwrap().ok().unwrap();
+        assert_eq!(said(get.settings()), ["t:3 root /r", " index index.html", "t:12 try_files $uri =404", "t:4 add_header X $uri always"]);
+        assert_eq!(said(get.not_evaluated()), ["t:7 rewrite ^/o /n", "t:12 try_files $uri =404", " index index.html"]);
+        let post = choose(&a.config, &ask("a", "POST", "/")).unwrap().ok().unwrap();
+        assert!(said(post.settings()).contains(&"t:9 limit_except GET".to_string()) && said(post.settings()).contains(&"t:10 proxy_pass http://127.0.0.1:81".to_string()), "{:?}", post.settings());
+        let dir = choose(&a.config, &ask("a", "GET", "/d/x")).unwrap().ok().unwrap();
+        assert_eq!(said(dir.not_evaluated()), ["t:7 rewrite ^/o /n"]);
+    }
+
+    #[test]
+    fn says_when_the_answer_is_a_redirect_that_adds_a_slash() {
+        let a = accepted("server { listen 80; location /p/ { rewrite ^ /x; proxy_pass http://127.0.0.1:81; } }");
+        let to = |target: &str| { let c = choose(&a.config, &ask("a", "GET", target)).unwrap().ok().unwrap(); (c.adds_slash, c.location.is_some(), c.not_evaluated().len()) };
+        assert_eq!([to("/p"), to("/p/"), to("/q")], [(true, true, 0), (false, true, 1), (false, false, 0)]);
+    }
 }

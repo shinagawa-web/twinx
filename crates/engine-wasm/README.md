@@ -3,7 +3,7 @@
 The nginx configuration parser, the directive and variable tables and the check of `twinx check`, for a browser or node. Each twinx release has it as `twinx-engine-wasm-<version>.tgz`.
 
 ```js
-import init, { check } from "@shinagawa-web/twinx-engine";
+import init, { check, explain } from "@shinagawa-web/twinx-engine";
 
 await init();
 const answer = check({ "nginx.conf": text, "conf.d/site.conf": site }, "nginx.conf");
@@ -26,6 +26,29 @@ const answer = check({ "nginx.conf": text, "conf.d/site.conf": site }, "nginx.co
 `error` and the entries of the lists have `message`, `file` and `line`. `file` and `line` are `null` when the message has no place.
 
 The check sees only the given files. It has no DNS, users or groups, and it does not try to allocate shared memory zones. A file, host name or user it would need becomes a note that starts with `not checked:`, `include "..." not read:` or `host "..." not resolved`, not an error.
+
+## The answer of `explain`
+
+`explain(files, main, request)` says which server and location take a request, why, and the settings in force there.
+
+```js
+const answer = explain(files, "nginx.conf", { scheme: "http", host: "example.com", method: "GET", path: "/a.php?b=c" });
+```
+
+`port` (the port of the scheme when left out) and `headers` (an object of strings) are optional. The scheme only gives the port. A `Host` header takes the place of `host` in the choice of the server name.
+
+| Field | Holds |
+|---|---|
+| `error` | the first error of the configuration, as in `check`, or what is wrong with the request, such as a port no server listens on; or `null` |
+| `notes` | as in `check` |
+| `status` | the status of the answer when the request is refused before a server is chosen, such as 400; or `null` |
+| `server` | `file` and `line`; `reason`: `exact`, `wildcard` or `regex` for the kind of server name that matched, `default_server` or `first` when none did; `name`: the name that matched, or `null`; `address`: the address the request comes in on, or `null` when it is a host name; `default_at`: the place of `listen ... default_server` when that is the reason |
+| `location` | `file`, `line` and `args` as written; `reason`: `exact` (`=`), `prefix`, `prefix_no_regex` (`^~`) or `regex`; `adds_slash`: `true` when the request is answered with a redirect to the URI with a slash at its end; `null` when no location matches |
+| `settings` | `root` or `alias`, `index`, `try_files`, `limit_except`, `add_header`, `add_trailer` and the proxy, gRPC and FastCGI settings for which reading keeps the place, each with `name`, `value` as written, `file` and `line`; a default has no place |
+| `not_evaluated` | each `rewrite`, `if`, `return`, `try_files` and `index` that may change the outcome, in the form of `settings` |
+| `may_differ` | `true` when the final server or location may be another one: something is in `not_evaluated`, an `include` was not read, or a server listens on a host name |
+
+The location is the one for the URI as received. `explain` follows no rewrite and no `error_page`, looks at no files, and does not check the size of the request.
 
 ## Limits
 

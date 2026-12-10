@@ -407,6 +407,37 @@ fn a_page_is_answered_as_the_command_line_except_for_what_it_cannot_look_at() {
 }
 
 #[test]
+fn a_page_chooses_the_server_and_location_the_command_line_explains() {
+    let dir = analysis_dir("explained");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (mut same, mut located, mut failed) = (0, 0, Vec::new());
+    for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/harness/nginx-tests/extra")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "t") { continue }
+        let text = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
+        for conf in confs(&text).iter().filter(|c| c.contains("events")) {
+            let Ok(main) = parse(&expanded(conf, &dir), &path) else { continue };
+            let Ok(accepted) = twinx_engine::conf::accept(&main, &dir, &crate::host::Os, Vec::new()).0 else { continue };
+            let Some(port) = accepted.config.servers.iter().flat_map(|s| &s.listen).find_map(|a| match a { twinx_engine::addr::Socket::Inet(a) => Some(a.port()), _ => None }) else { continue };
+            let within = accepted.config.servers.iter().flat_map(|s| &s.locations).map(|l| l.path.as_str()).find(|p| p.len() > 1 && p.starts_with('/') && p.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'/')).unwrap_or("/a");
+            for (host, method, target) in [("localhost", "GET", "/"), ("127.0.0.1", "GET", "/a//../x.php?a"), ("www.example.com", "POST", within), ("a", "GET", within.trim_end_matches('/')), ("b", "GET", "/../x")] {
+                let target = if target.is_empty() { "/" } else { target };
+                let authority = format!("{host}:{port}");
+                let line = crate::explain::explain(&accepted, &crate::explain::Ask { method: method.into(), url: format!("http://{authority}{target}"), headers: Vec::new() })
+                    .map(|lines| (lines[0].split(' ').nth(1).unwrap_or_default().to_string(), lines.iter().find(|l| l.starts_with("location ")).cloned().unwrap_or_default()));
+                let ask = twinx_engine::explain::Ask { method: method.into(), host: host.into(), authority, port, target: target.into(), headers: Vec::new() };
+                let page = twinx_engine::explain::choose(&accepted.config, &ask).and_then(|c| c.map_err(|status| format!("the request is answered with status {status}")))
+                    .map(|c| (c.server.at.clone(), c.location.map_or("location none".to_string(), |l| format!("location {} {}", l.at, l.args.join(" ")))));
+                if line == page { same += 1; located += usize::from(page.is_ok_and(|p| p.1 != "location none")) } else { failed.push(format!("{} {method} {host} {target}\n{line:?}\n{page:?}\n{conf}", path.display())) }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{} differ\n{}", failed.len(), failed.iter().take(10).cloned().collect::<Vec<_>>().join("\n"));
+    println!("{same} requests explained the same, {located} with a location");
+    assert!(same > 5000 && located > 2500, "{same} same, {located} with a location");
+}
+
+#[test]
 fn repeated_directives_keep_every_line() {
     let read = |lines: &str| build_text(&format!("http {{ server {{ listen 127.0.0.1:8080; location / {{ {lines} }} }} }}")).map(|c| c.servers[0].locations[0].level.clone()).unwrap();
     let l = read("gzip_types text/css; gzip_types text/xml; gzip_proxied expired; gzip_proxied auth; gzip_disable a; gzip_disable b; ssi_types a/a; ssi_types b/b; addition_types a/a; addition_types b/b; sub_filter_types a/a; sub_filter_types b/b; charset_types a/a; charset_types b/b;");

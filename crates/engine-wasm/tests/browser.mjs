@@ -33,6 +33,7 @@ const calls = (engine) => {
     check: engine.check({ "t.conf": "events { }\nhttp {\nproxy_timeout 1s;\n}" }, "t.conf"),
     nested: engine.check({ "t.conf": `events { }\nhttp {\nserver {\n${"location / {\n".repeat(30)}${"}".repeat(32)}` }, "t.conf"),
     tooNested: engine.check({ "t.conf": "a {\n".repeat(100000) }, "t.conf"),
+    explain: engine.explain({ "t.conf": "events { }\nhttp {\nserver {\nlisten 80;\nlocation / { }\n}\n}" }, "t.conf", { scheme: "http", host: "a", method: "GET", path: "/x" }),
     directives: engine.directives(),
     variables: engine.variables(),
   };

@@ -2,7 +2,7 @@ use std::io::Write;
 
 use twinx_engine::nginx_directives::{Args, NGINX_DIRECTIVES};
 use twinx_engine::twinx_directives::{MANY, TWINX_DIRECTIVES};
-use twinx_engine_wasm::{check_json, quote};
+use twinx_engine_wasm::{check_json, explain_json, quote};
 
 const MAIN: &str = "/t/nginx.conf";
 
@@ -41,6 +41,23 @@ fn expanded(conf: &str) -> String {
     out
 }
 
+fn requests(conf: &str) -> Vec<String> {
+    let words: Vec<&str> = conf.split_whitespace().collect();
+    let after = |name: &str| words.windows(2).filter(|w| w[0] == name).map(|w| w[1].trim_end_matches(';')).collect::<Vec<_>>();
+    let ports: Vec<u16> = after("listen").iter().filter_map(|l| l.rsplit(':').next()?.parse().ok()).collect();
+    let names = after("server_name");
+    let paths: Vec<&str> = words.iter().enumerate().filter(|(_, w)| **w == "location").filter_map(|(i, _)| words[i + 1..].iter().take(2).find(|w| w.starts_with('/')).copied()).collect();
+    let (first, last) = (ports.first().copied().unwrap_or(8080), ports.last().copied().unwrap_or(8080));
+    let ask = |host: &str, port: u16, method: &str, path: &str| format!("{{\"scheme\":\"http\",\"host\":{},\"port\":{port},\"method\":{},\"path\":{}}}", quote(host), quote(method), quote(path));
+    vec![
+        ask("localhost", first, "GET", "/"),
+        ask("127.0.0.1", last, "GET", "/a//b/../x.php?a=%20"),
+        ask(names.first().unwrap_or(&"example.com"), first, "GET", paths.first().unwrap_or(&"/index.html")),
+        ask(names.last().unwrap_or(&"www.example.com"), last, "POST", &format!("{}x", paths.last().unwrap_or(&"/%61"))),
+        ask("a.example", first, "GET", paths.get(paths.len() / 2).map_or("/a", |p| p.trim_end_matches('/'))),
+    ]
+}
+
 const PATTERNS: [&str; 16] = ["(", "[", "a{2,1}", "\\p{Greek}", "\\p{Nope}", "(?<a>x)(?<a>y)", "(?=x)", "(?!x)y", "x++", "\\1", "*a", "(?i)\u{e9}", "\\w{100}", "(\\w{1000}){1000}", "^/(?<id>\\d+)$", "[[:alpha:]&&[^a]]"];
 
 const PLACES: [&str; 6] = [
@@ -66,7 +83,9 @@ fn main() {
     writeln!(out, "[{}]", commands.join(",")).unwrap();
     let mut answer = |from: &str, text: &str| {
         let conf = quote(text);
-        writeln!(out, "[{},{conf},{}]", quote(from), check_json(&format!("{{{}:{conf}}}", quote(MAIN)), MAIN)).unwrap();
+        let files = format!("{{{}:{conf}}}", quote(MAIN));
+        let explained: Vec<String> = requests(text).iter().map(|r| format!("[{r},{}]", explain_json(&files, MAIN, r))).collect();
+        writeln!(out, "[{},{conf},{},[{}]]", quote(from), check_json(&files, MAIN), explained.join(",")).unwrap();
     };
     for pattern in PATTERNS {
         for place in PLACES { answer(pattern, &format!("events {{ }}\n{}\n", place.replace('@', &pattern.replace('\\', "\\\\")))) }
