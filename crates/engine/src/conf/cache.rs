@@ -149,7 +149,7 @@ pub fn temp_levels(args: &[String]) -> Option<Vec<usize>> {
     (levels.iter().sum::<usize>() <= 10).then_some(levels)
 }
 
-pub fn file_cache_params(args: &[String]) -> Result<Option<(usize, u64)>, String> {
+pub fn file_cache_params(args: &[String]) -> Result<Option<(u64, u64)>, String> {
     let (mut off, mut max, mut inactive) = (false, 0, 60);
     for a in args {
         let bad = || format!("invalid \"open_file_cache\" parameter \"{a}\"");
@@ -166,7 +166,7 @@ pub fn file_cache_params(args: &[String]) -> Result<Option<(usize, u64)>, String
     }
     if off { return Ok(None); }
     if max == 0 { return Err("\"open_file_cache\" must have the \"max\" parameter".into()); }
-    Ok(Some((max as usize, inactive as u64)))
+    Ok(Some((max as u64, inactive as u64)))
 }
 
 impl Builder<'_> {
@@ -212,7 +212,7 @@ impl Builder<'_> {
                 level.uwsgi_temp_levels = temp_levels(&d.args[1..]).ok_or_else(invalid)?;
                 self.temp_path(&d.args[0], &level.uwsgi_temp_levels, Some(&d.at))?;
             }
-            "proxy_temp_file_write_size" => level.proxy_temp_file_write_size = Some(size(&d.args[0]).map_err(|_| invalid())? as usize),
+            "proxy_temp_file_write_size" => level.proxy_temp_file_write_size = Some(size(&d.args[0]).map_err(|_| invalid())?),
             "proxy_cache" | "fastcgi_cache" | "scgi_cache" | "uwsgi_cache" => {
                 self.cache_zone_check(d, ctx)?;
                 *match d.name.as_str() { "proxy_cache" => &mut level.proxy_cache_name, "scgi_cache" => &mut level.scgi_cache_name, "uwsgi_cache" => &mut level.uwsgi_cache_name, _ => &mut level.fastcgi_cache_name } = Some((std::ptr::from_ref(d) as usize, d.args[0].clone()));
@@ -271,7 +271,7 @@ impl Builder<'_> {
                 if let Some(a) = d.args.iter().find(|a| !VALUES.contains(&a.as_str())) { return Err(at(format!("invalid value \"{a}\""))); }
                 *match d.name.as_str() { "scgi_cache_use_stale" => &mut level.scgi_cache_use_stale, "uwsgi_cache_use_stale" => &mut level.uwsgi_cache_use_stale, _ => &mut level.fastcgi_cache_use_stale } = if d.args.iter().any(|a| a == "off") { Vec::new() } else { d.args.clone() };
             }
-            "proxy_max_temp_file_size" => level.proxy_max_temp_file_size = size(&d.args[0]).map_err(|_| invalid())? as usize,
+            "proxy_max_temp_file_size" => level.proxy_max_temp_file_size = size(&d.args[0]).map_err(|_| invalid())?,
             "proxy_temp_path" => {
                 level.proxy_temp_path = self.path(&d.args[0]);
                 level.proxy_temp_levels = temp_levels(&d.args[1..]).ok_or_else(invalid)?;
@@ -287,12 +287,12 @@ impl Builder<'_> {
                 level.body_temp_levels = temp_levels(&d.args[1..]).ok_or_else(invalid)?;
                 self.temp_path(&d.args[0], &level.body_temp_levels, Some(&d.at))?;
             }
-            "fastcgi_temp_file_write_size" => level.fastcgi_temp_file_write_size = Some(size(&d.args[0]).map_err(|_| invalid())? as usize),
-            "fastcgi_max_temp_file_size" => level.fastcgi_max_temp_file_size = size(&d.args[0]).map_err(|_| invalid())? as usize,
-            "scgi_temp_file_write_size" => level.scgi_temp_file_write_size = Some(size(&d.args[0]).map_err(|_| invalid())? as usize),
-            "scgi_max_temp_file_size" => level.scgi_max_temp_file_size = size(&d.args[0]).map_err(|_| invalid())? as usize,
-            "uwsgi_temp_file_write_size" => level.uwsgi_temp_file_write_size = Some(size(&d.args[0]).map_err(|_| invalid())? as usize),
-            "uwsgi_max_temp_file_size" => level.uwsgi_max_temp_file_size = size(&d.args[0]).map_err(|_| invalid())? as usize,
+            "fastcgi_temp_file_write_size" => level.fastcgi_temp_file_write_size = Some(size(&d.args[0]).map_err(|_| invalid())?),
+            "fastcgi_max_temp_file_size" => level.fastcgi_max_temp_file_size = size(&d.args[0]).map_err(|_| invalid())?,
+            "scgi_temp_file_write_size" => level.scgi_temp_file_write_size = Some(size(&d.args[0]).map_err(|_| invalid())?),
+            "scgi_max_temp_file_size" => level.scgi_max_temp_file_size = size(&d.args[0]).map_err(|_| invalid())?,
+            "uwsgi_temp_file_write_size" => level.uwsgi_temp_file_write_size = Some(size(&d.args[0]).map_err(|_| invalid())?),
+            "uwsgi_max_temp_file_size" => level.uwsgi_max_temp_file_size = size(&d.args[0]).map_err(|_| invalid())?,
             "open_file_cache" => level.open_file_cache_params = file_cache_params(&d.args).map_err(at)?.map(|params| (std::ptr::from_ref(d) as usize, params)),
             "open_file_cache_valid" => level.open_file_cache_use.valid = seconds(&d.args[0]).map_err(|_| invalid())?.as_secs(),
             "open_file_cache_min_uses" => level.open_file_cache_use.min_uses = Some(&d.args[0]).filter(|a| !a.is_empty() && a.bytes().all(|c| c.is_ascii_digit())).and_then(|a| a.parse::<i64>().ok())
@@ -313,16 +313,16 @@ macro_rules! cache_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($
     pub body_temp_levels: Vec<usize>,
     pub fastcgi_store: Option<Option<Template>>,
     pub fastcgi_store_access: u32 = 0o600,
-    pub fastcgi_temp_file_write_size: Option<usize>,
-    pub fastcgi_max_temp_file_size: usize = 1 << 30,
+    pub fastcgi_temp_file_write_size: Option<K::Size>,
+    pub fastcgi_max_temp_file_size: K::Size = 1 << 30,
     pub fastcgi_temp_path: PathBuf,
     pub fastcgi_temp_levels: Vec<usize> = vec![1, 2],
-    pub scgi_temp_file_write_size: Option<usize>,
-    pub scgi_max_temp_file_size: usize = 1 << 30,
+    pub scgi_temp_file_write_size: Option<K::Size>,
+    pub scgi_max_temp_file_size: K::Size = 1 << 30,
     pub scgi_temp_path: PathBuf,
     pub scgi_temp_levels: Vec<usize> = vec![1, 2],
-    pub uwsgi_temp_file_write_size: Option<usize>,
-    pub uwsgi_max_temp_file_size: usize = 1 << 30,
+    pub uwsgi_temp_file_write_size: Option<K::Size>,
+    pub uwsgi_max_temp_file_size: K::Size = 1 << 30,
     pub uwsgi_temp_path: PathBuf,
     pub uwsgi_temp_levels: Vec<usize> = vec![1, 2],
     pub fastcgi_cache: K::CacheZone,
@@ -356,14 +356,14 @@ macro_rules! cache_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($
     pub proxy_cache_convert_head: bool = true,
     pub proxy_cache_post: bool,
     pub proxy_cache_revalidate: bool,
-    pub proxy_temp_file_write_size: Option<usize>,
-    pub proxy_max_temp_file_size: usize = 1 << 30,
+    pub proxy_temp_file_write_size: Option<K::Size>,
+    pub proxy_max_temp_file_size: K::Size = 1 << 30,
     pub proxy_temp_path: PathBuf,
     pub proxy_temp_levels: Vec<usize> = vec![1, 2],
     pub proxy_store: Option<Option<Template>>,
     pub proxy_store_access: u32 = 0o600,
     pub open_file_cache: K::FileCache,
-    pub open_file_cache_params: Option<(usize, (usize, u64))>,
+    pub open_file_cache_params: Option<(usize, (u64, u64))>,
     pub open_file_cache_use: crate::ofc::Use = crate::ofc::Use { valid: 60, min_uses: 1, errors: false },
     pub scgi_cache: K::CacheZone,
     pub scgi_cache_name: Option<(usize, String)>,

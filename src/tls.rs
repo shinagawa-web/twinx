@@ -469,7 +469,7 @@ pub struct Sessions {
 impl Default for Sessions {
     fn default() -> Sessions {
         let plain = crate::conf::SessionOptions::default();
-        Sessions { tickets: plain.tickets, cache: plain.cache, builtin: plain.builtin, zone: None, timeout: plain.timeout, early_data: plain.early_data }
+        Sessions { tickets: plain.tickets, cache: plain.cache, builtin: plain.builtin as usize, zone: None, timeout: plain.timeout, early_data: plain.early_data }
     }
 }
 
@@ -814,7 +814,7 @@ pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Path>), named: Opt
     let stored = sessions.cache || sessions.early_data;
     config.session_storage = match &sessions.zone {
         Some(zone) => Arc::new(Shared(zone.clone(), sessions.timeout, context)),
-        None if stored => Arc::new(Kept(Arc::new(Builtin::new(if sessions.cache { sessions.builtin } else { BUILTIN }, Duration::from_secs(sessions.timeout))))),
+        None if stored => Arc::new(Kept(Arc::new(Builtin::new(if sessions.cache { sessions.builtin } else { BUILTIN as usize }, Duration::from_secs(sessions.timeout))))),
         None => Arc::new(rustls::server::NoServerSessionStorage {}),
     };
     let file = options.ticket_keys.iter().map(|f| TicketKey::load(f)).collect::<Result<Vec<_>, _>>()?;

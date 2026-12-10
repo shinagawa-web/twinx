@@ -20,10 +20,7 @@ pub fn hash_init_into(host: &dyn Host, name: &str, keys: &[Option<&str>], max: u
     let nelts = keys.len() as u64;
     let mut start = (nelts / (room / 16).max(1)).max(1);
     if max > 10000 && nelts > 0 && max / nelts < 100 { start = max - 1000 }
-    let fits = |size: u64| {
-        let mut test = vec![0u64; size as usize];
-        hashed.iter().all(|&(k, e)| { let b = &mut test[(k % size) as usize]; *b += e; *b <= room })
-    };
+    let fits = |size: u64| fill(&hashed, size, 0, room);
     let size = match (start..=max).find(|&s| fits(s)) {
         Some(size) => size,
         None => {
@@ -31,13 +28,24 @@ pub fn hash_init_into(host: &dyn Host, name: &str, keys: &[Option<&str>], max: u
             max
         }
     };
-    let mut test = vec![8u64; size as usize];
-    for &(k, e) in &hashed {
-        let b = &mut test[(k % size) as usize];
-        *b += e;
-        if *b > 65536 - line { return Err(format!("could not build {name}, you should increase {name}_max_size: {max}")) }
-    }
+    if !fill(&hashed, size, 8, 65536 - line) { return Err(format!("could not build {name}, you should increase {name}_max_size: {max}")) }
     Ok(())
+}
+
+const DENSE: usize = 1 << 16;
+
+fn fill(hashed: &[(u64, u64)], size: u64, first: u64, room: u64) -> bool {
+    let add = |b: &mut u64, e: u64| { *b += e; *b <= room };
+    match usize::try_from(size).ok().filter(|&n| n <= DENSE) {
+        Some(n) => {
+            let mut buckets = vec![first; n];
+            hashed.iter().all(|&(k, e)| add(&mut buckets[(k % size) as usize], e))
+        }
+        None => {
+            let mut buckets = std::collections::HashMap::new();
+            hashed.iter().all(|&(k, e)| add(buckets.entry(k % size).or_insert(first), e))
+        }
+    }
 }
 
 fn wildcard_init(host: &dyn Host, name: &str, names: &[Vec<u8>], max: u64, bucket: u64, out: &mut Vec<String>) -> Result<(), String> {
@@ -103,5 +111,19 @@ impl HashKeys {
             wildcard_init(host, name, list, max, bucket, &mut out)?;
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buckets_fill_alike_at_any_size() {
+        let hashed = [(1, 40), (1 + (1 << 40), 40), (2, 24)];
+        for (size, room) in [(16, 88), (DENSE as u64, 88), (DENSE as u64 + 1, 48), (1 << 40, 88), (i64::MAX as u64, 48)] {
+            assert!(fill(&hashed, size, 8, room), "{size}");
+        }
+        for size in [16, DENSE as u64, 1 << 33, 1 << 40] { assert!(!fill(&hashed, size, 8, 87), "{size}") }
     }
 }

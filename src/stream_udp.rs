@@ -61,8 +61,8 @@ fn udp(addr: SocketAddr, l: crate::conf::Listening) -> std::io::Result<UdpSocket
 fn configure(socket: &UdpSocket, l: crate::conf::Listening) -> std::io::Result<()> {
     let s = socket2::SockRef::from(socket);
     if l.reuseport { s.set_reuse_port(true)?; }
-    if let Some(n) = l.buffers[0] { s.set_recv_buffer_size(n)?; }
-    if let Some(n) = l.buffers[1] { s.set_send_buffer_size(n)?; }
+    if let Some(n) = l.buffers[0] { s.set_recv_buffer_size(n as usize)?; }
+    if let Some(n) = l.buffers[1] { s.set_send_buffer_size(n as usize)?; }
     Ok(())
 }
 

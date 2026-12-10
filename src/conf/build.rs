@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use super::*;
 
 pub(super) trait Build<T> {
@@ -14,6 +16,30 @@ pub(super) struct Levels(HashMap<*const LevelOf<kind::Plain>, (Arc<LevelOf<kind:
 impl<T> Build<T> for T {
     fn build(self, _: &mut Levels) -> T {
         self
+    }
+}
+
+impl Build<usize> for u64 {
+    fn build(self, _: &mut Levels) -> usize {
+        self as usize
+    }
+}
+
+impl Build<Option<usize>> for Option<u64> {
+    fn build(self, _: &mut Levels) -> Option<usize> {
+        self.map(|n| n as usize)
+    }
+}
+
+impl Build<(usize, usize)> for (u64, u64) {
+    fn build(self, _: &mut Levels) -> (usize, usize) {
+        (self.0 as usize, self.1 as usize)
+    }
+}
+
+impl Build<(Vec<String>, usize, Duration)> for (Vec<String>, u64, Duration) {
+    fn build(self, _: &mut Levels) -> (Vec<String>, usize, Duration) {
+        (self.0, self.1 as usize, self.2)
     }
 }
 
@@ -82,7 +108,7 @@ impl Build<Option<(Vec<String>, Arc<Level>, Written)>> for Option<(Vec<String>, 
 impl Build<SslTo> for SslToOf<kind::Plain> {
     fn build(self, levels: &mut Levels) -> SslTo {
         let SslToOf { session_reuse, certificate, certificate_text, certificate_key, password_file, certificate_vars, certificate_cache_id, certificate_cache, verify, trusted_certificate, crl, verify_depth, name, server_name, protocols, ciphers, conf_commands, tls_id, tls } = self;
-        SslTo { session_reuse, certificate, certificate_text, certificate_key, password_file, certificate_vars, certificate_cache_id, certificate_cache: certificate_cache.build(levels), verify, trusted_certificate, crl, verify_depth, name, server_name, protocols, ciphers, conf_commands, tls_id, tls: tls.build(levels) }
+        SslTo { session_reuse, certificate, certificate_text, certificate_key, password_file, certificate_vars, certificate_cache_id, certificate_cache: certificate_cache.build(levels), verify, trusted_certificate, crl, verify_depth: verify_depth as usize, name, server_name, protocols, ciphers, conf_commands, tls_id, tls: tls.build(levels) }
     }
 }
 
@@ -104,13 +130,13 @@ pub(super) fn keyed<T>(plain: Vec<(Socket, T)>) -> Vec<(SocketAddr, T)> {
 impl Build<Server> for ServerOf<kind::Plain> {
     fn build(self, levels: &mut Levels) -> Server {
         let ServerOf { listen, names, name, level, locations, children, ssl, tls: (), defaults, defaults_at, backlogs, buffers, ipv6only_off, reuseport, sockopts, http2, proxy_protocol, sockets, binds, named, at, tables: () } = self;
-        Server { listen: addrs(listen), names, name, level: level.build(levels), locations: each(locations, levels), children, ssl: addrs(ssl), tls: Default::default(), defaults: addrs(defaults), defaults_at: keyed(defaults_at), backlogs: keyed(backlogs), buffers: keyed(buffers), ipv6only_off: addrs(ipv6only_off), reuseport: keyed(reuseport), sockopts: keyed(sockopts), http2: addrs(http2), proxy_protocol: addrs(proxy_protocol), sockets: keyed(sockets), binds: addrs(binds), named, at, tables: Default::default() }
+        Server { listen: addrs(listen), names, name, level: level.build(levels), locations: each(locations, levels), children, ssl: addrs(ssl), tls: Default::default(), defaults: addrs(defaults), defaults_at: keyed(defaults_at), backlogs: keyed(backlogs), buffers: keyed(buffers).into_iter().map(|(addr, sizes)| (addr, sizes.map(|n| n.map(|n| n as usize)))).collect(), ipv6only_off: addrs(ipv6only_off), reuseport: keyed(reuseport), sockopts: keyed(sockopts), http2: addrs(http2), proxy_protocol: addrs(proxy_protocol), sockets: keyed(sockets), binds: addrs(binds), named, at, tables: Default::default() }
     }
 }
 
 impl Build<Config> for ConfigOf<kind::Plain> {
     fn build(self, levels: &mut Levels) -> Config {
         let ConfigOf { daemon, pid, lock_file, rlimit_nofile, rlimit_core, priority, cpu_affinity, master_process, shutdown_timeout, timer_resolution, working_directory, env, user, warnings, ignored, conflicts, emerg_logs: (), alert_logs: (), crit_logs: (), notice_logs: (), warn_logs: (), logs: (), connections, workers, quic_bpf, transparent, temp_paths, servers, mail: (), stream: (), upstreams: (), caches: (), user_variables, capture_variables } = self;
-        Config { daemon, pid, lock_file, rlimit_nofile, rlimit_core, priority, cpu_affinity, master_process, shutdown_timeout, timer_resolution, working_directory, env, user, warnings, ignored, conflicts, emerg_logs: Default::default(), alert_logs: Default::default(), crit_logs: Default::default(), notice_logs: Default::default(), warn_logs: Default::default(), logs: Default::default(), connections, workers, quic_bpf, transparent, temp_paths, servers: each(servers, levels), mail: Default::default(), stream: Default::default(), upstreams: Default::default(), caches: Default::default(), user_variables, capture_variables }
+        Config { daemon, pid, lock_file, rlimit_nofile, rlimit_core, priority, cpu_affinity, master_process, shutdown_timeout, timer_resolution, working_directory, env, user, warnings, ignored, conflicts, emerg_logs: Default::default(), alert_logs: Default::default(), crit_logs: Default::default(), notice_logs: Default::default(), warn_logs: Default::default(), logs: Default::default(), connections: connections as usize, workers, quic_bpf, transparent, temp_paths, servers: each(servers, levels), mail: Default::default(), stream: Default::default(), upstreams: Default::default(), caches: Default::default(), user_variables, capture_variables }
     }
 }

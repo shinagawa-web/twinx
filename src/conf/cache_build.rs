@@ -13,8 +13,8 @@ pub(super) fn cache_zones_of(zones: &CacheZones) -> BuiltCacheZones {
     zones.iter().map(|(name, p)| (name.clone(), cache_zone_of(p))).collect()
 }
 
-pub(super) fn file_cache_of((max, inactive): (usize, u64)) -> Arc<crate::ofc::Cache> {
-    Arc::new(crate::ofc::Cache::new(max, inactive))
+pub(super) fn file_cache_of((max, inactive): (u64, u64)) -> Arc<crate::ofc::Cache> {
+    Arc::new(crate::ofc::Cache::new(max as usize, inactive))
 }
 
 pub(super) fn cache_zone(names: &crate::vars::Names, zones: &Arc<HashMap<String, Arc<crate::cache::Zone>>>, directive: &str, a: &str) -> Result<Option<CacheZone>, String> {

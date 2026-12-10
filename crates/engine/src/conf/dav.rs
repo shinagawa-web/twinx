@@ -28,5 +28,5 @@ macro_rules! dav_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($re
     pub dav_methods: u8,
     pub dav_access: u32 = 0o600,
     pub create_full_put_path: bool,
-    pub min_delete_depth: usize,
+    pub min_delete_depth: K::Size,
 } } }

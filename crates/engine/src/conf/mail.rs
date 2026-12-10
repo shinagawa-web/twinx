@@ -26,9 +26,9 @@ pub struct MailServer {
     pub auth_http_headers: String,
     pub resolver: Option<usize>,
     pub resolver_timeout: Duration,
-    pub client_buffer: usize,
-    pub imap_client_buffer: usize,
-    pub proxy_buffer: usize,
+    pub client_buffer: u64,
+    pub imap_client_buffer: u64,
+    pub proxy_buffer: u64,
     pub auth_http_timeout: Duration,
     pub greeting_delay: Duration,
 }
@@ -187,7 +187,7 @@ impl Builder<'_> {
                     if !keys_set { l.ticket_keys.clear(); keys_set = true; }
                     l.ticket_keys.push(self.path(&d.args[0]));
                 }
-                "ssl_verify_depth" => l.depth = Some(&d.args[0]).filter(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit())).and_then(|v| v.parse::<i64>().ok()).and_then(|n| usize::try_from(n).ok()).ok_or_else(|| at(format!("\"{}\" directive invalid number", d.name)))?,
+                "ssl_verify_depth" => l.depth = Some(&d.args[0]).filter(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit())).and_then(|v| v.parse::<i64>().ok()).and_then(|n| u64::try_from(n).ok()).ok_or_else(|| at(format!("\"{}\" directive invalid number", d.name)))?,
                 "proxy" => { flag(d).map_err(at)?; }
                 "auth_http_pass_client_cert" => l.pass_client_cert = flag(d).map_err(at)?,
                 "max_errors" => l.max_errors = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
@@ -196,9 +196,9 @@ impl Builder<'_> {
                 "resolver" if d.args == ["off"] => l.resolver = None,
                 "resolver" => l.resolver = Some(self.resolver(d).map_err(at)?),
                 "resolver_timeout" => l.resolver_timeout = millis(&d.args[0]).map_err(at)?,
-                "smtp_client_buffer" => l.client_buffer = size(&d.args[0]).ok().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| at("invalid value".into()))?,
-                "imap_client_buffer" => l.imap_client_buffer = size(&d.args[0]).ok().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| at("invalid value".into()))?,
-                "proxy_buffer" => l.proxy_buffer = size(&d.args[0]).ok().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| at("invalid value".into()))?,
+                "smtp_client_buffer" => l.client_buffer = size(&d.args[0]).map_err(|_| at("invalid value".into()))?,
+                "imap_client_buffer" => l.imap_client_buffer = size(&d.args[0]).map_err(|_| at("invalid value".into()))?,
+                "proxy_buffer" => l.proxy_buffer = size(&d.args[0]).map_err(|_| at("invalid value".into()))?,
                 "auth_http_timeout" => l.auth_http_timeout = millis(&d.args[0]).map_err(at)?,
                 "smtp_greeting_delay" => l.greeting_delay = millis(&d.args[0]).map_err(at)?,
                 "xclient" => l.xclient = flag(d).map_err(at)?,

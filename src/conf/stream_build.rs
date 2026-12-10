@@ -6,20 +6,20 @@ use super::stream::{GroupLoad, StreamLevel, StreamLogs, StreamRead, StreamServer
 pub(super) fn apply(level: StreamLevel, s: &mut crate::stream_proxy::Server, zones: &[Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>]) {
     (s.sets, s.real_ip_from, s.access, s.cert_vars) = (level.sets, level.real_ip_from, level.access, level.cert_vars);
     s.conn_limits = crate::limit::built_conn(&level.conn_limits, zones);
-    (s.requests, s.responses, s.pass, s.pass_name, s.pass_var, s.pass_to, s.ret, s.bind) = (level.requests, level.responses, level.pass.as_ref().map(crate::unix::of), level.pass_name, level.pass_var, level.pass_to, level.ret, level.bind);
+    (s.requests, s.responses, s.pass, s.pass_name, s.pass_var, s.pass_to, s.ret, s.bind) = (level.requests as usize, level.responses.map(|n| n as usize), level.pass.as_ref().map(crate::unix::of), level.pass_name, level.pass_var, level.pass_to, level.ret, level.bind);
     (s.connect_timeout, s.timeout, s.preread_timeout, s.proxy_protocol_timeout, s.ssl_handshake_timeout, s.resolver_timeout) = (level.connect_timeout, level.timeout, level.preread_timeout, level.proxy_protocol_timeout, level.ssl_handshake_timeout, level.resolver_timeout);
     (s.proxy_protocol, s.download_rate, s.upload_rate, s.conn_dry_run, s.conn_log_level) = (level.proxy_protocol, level.download_rate, level.upload_rate, level.conn_dry_run, level.conn_log_level);
     (s.server_name, s.names, s.name_regexes) = (level.server_name, level.names, level.name_regexes);
-    (s.preread, s.preread_buffer, s.half_close, s.buffer, s.nodelay, s.socket_keepalive) = (level.preread, level.preread_buffer, level.half_close, level.buffer, level.nodelay, level.socket_keepalive);
-    (s.next_upstream, s.next_upstream_tries, s.next_upstream_timeout) = (level.next_upstream, level.next_upstream_tries, level.next_upstream_timeout);
+    (s.preread, s.preread_buffer, s.half_close, s.buffer, s.nodelay, s.socket_keepalive) = (level.preread, level.preread_buffer as usize, level.half_close, level.buffer as usize, level.nodelay, level.socket_keepalive);
+    (s.next_upstream, s.next_upstream_tries, s.next_upstream_timeout) = (level.next_upstream, level.next_upstream_tries as usize, level.next_upstream_timeout);
     let t = level.tls;
     (s.certificates, s.keys, s.password_file, s.protocols, s.ciphers, s.prefer, s.conf_commands) = (t.certificates, t.keys, t.password_file, t.protocols, t.ciphers, t.prefer, t.conf_commands);
-    (s.verify, s.verify_depth, s.client_certificate, s.trusted_certificate, s.crl, s.ocsp, s.ocsp_responder, s.ocsp_cache) = (t.verify, t.verify_depth, t.client_certificate, t.trusted_certificate, t.crl, t.ocsp, t.ocsp_responder, t.ocsp_cache);
+    (s.verify, s.verify_depth, s.client_certificate, s.trusted_certificate, s.crl, s.ocsp, s.ocsp_responder, s.ocsp_cache) = (t.verify, t.verify_depth as usize, t.client_certificate, t.trusted_certificate, t.crl, t.ocsp, t.ocsp_responder, t.ocsp_cache);
     (s.alpn, s.reject_handshake, s.compress, s.dhparam, s.curves, s.ticket_keys, s.sessions.tickets) = (t.alpn, t.reject_handshake, t.compress, t.dhparam, t.curves, t.ticket_keys, t.tickets);
-    (s.stapling, s.sessions.cache, s.sessions.builtin, s.sessions.timeout) = (t.stapling, t.session_cache.on, t.session_cache.builtin, t.session_timeout);
+    (s.stapling, s.sessions.cache, s.sessions.builtin, s.sessions.timeout) = (t.stapling, t.session_cache.on, t.session_cache.builtin as usize, t.session_timeout);
     let x = level.proxy_tls;
     (s.proxy_ssl_reuse, s.proxy_ssl_files, s.proxy_ssl_vars, s.proxy_ssl_commands) = (x.reuse, x.files, x.vars, x.commands);
-    (s.proxy_ssl_server_name, s.proxy_ssl_protocols, s.proxy_ssl_ciphers, s.proxy_ssl_name, s.proxy_ssl_verify) = (x.server_name, x.protocols, x.ciphers, x.name, x.verify);
+    (s.proxy_ssl_server_name, s.proxy_ssl_protocols, s.proxy_ssl_ciphers, s.proxy_ssl_name, s.proxy_ssl_verify) = (x.server_name, x.protocols, x.ciphers, x.name, (x.verify.0, x.verify.1, x.verify.2, x.verify.3 as usize));
 }
 
 fn built_logs(plain: StreamLogs, logs: &super::log_build::BuiltLogs) -> Vec<Arc<crate::stream_proxy::AccessLog>> {
