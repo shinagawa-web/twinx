@@ -1,4 +1,5 @@
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::config::Directive;
@@ -6,7 +7,7 @@ use crate::vars::{Names, Template};
 
 pub const UNIX: Ipv6Addr = Ipv6Addr::new(0x100, 0, 0, 0, 0, 0, 0, 0);
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Net {
     addr: u128,
     len: u32,
@@ -78,6 +79,7 @@ pub fn parse_in(names: &Names, args: &[String], block: &[Directive], at: &str, s
     let source = args.get(..args.len() - 1).and_then(|a| a.first()).map(|a| Template::parse_in(names, a)).transpose().map_err(|e| format!("{e} in {at}"))?;
     let ranges = block.iter().any(|d| d.name == "ranges" && d.args.is_empty());
     let mut geo = Geo { source, proxies: Vec::new(), recursive: false, volatile: false, default: None, kind: if ranges { Kind::Ranges(Vec::new()) } else { Kind::Nets(Vec::new()) } };
+    let (mut given, mut places): (Vec<Option<(Net, String)>>, HashMap<Net, usize>) = Default::default();
     for d in block {
         let at = &d.at;
         if d.args.is_empty() && (d.name == "ranges" || !stream && matches!(d.name.as_str(), "proxy_recursive" | "volatile")) { geo.recursive |= d.name == "proxy_recursive"; geo.volatile |= d.name == "volatile"; continue }
@@ -87,10 +89,10 @@ pub fn parse_in(names: &Names, args: &[String], block: &[Directive], at: &str, s
         if key == "proxy" && !stream { geo.proxies.push(net(value).ok_or_else(|| format!("invalid network \"{value}\" in {at}"))?); continue }
         let (target, delete) = if key == "delete" { (value.as_str(), true) } else { (key, false) };
         match &mut geo.kind {
-            Kind::Nets(nets) => {
+            Kind::Nets(_) => {
                 let n = net(target).ok_or_else(|| format!("invalid network \"{target}\" in {at}"))?;
-                nets.retain(|e| e.0 != n);
-                if !delete { nets.push((n, value.clone())) }
+                if let Some(i) = places.remove(&n) { given[i] = None }
+                if !delete { places.insert(n, given.len()); given.push(Some((n, value.clone()))) }
             }
             Kind::Ranges(ranges) => {
                 let range = target.split_once('-').and_then(|(a, b)| Some((v4(a)?, v4(b)?))).filter(|(a, b)| a <= b);
@@ -99,6 +101,7 @@ pub fn parse_in(names: &Names, args: &[String], block: &[Directive], at: &str, s
             }
         }
     }
+    if let Kind::Nets(nets) = &mut geo.kind { *nets = given.into_iter().flatten().collect() }
     Ok((name.to_string(), geo))
 }
 

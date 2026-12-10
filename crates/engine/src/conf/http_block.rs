@@ -12,7 +12,7 @@ impl Builder<'_> {
         for d in block.iter().filter(|d| d.name == "upstream") {
             self.check(d, HTTP)?;
             let block = d.block.as_deref().unwrap_or_default();
-            if self.upstreams.keys().any(|u| u.eq_ignore_ascii_case(&d.args[0])) { return Err(format!("duplicate upstream \"{}\" in {}", d.args[0], d.at)); }
+            if self.upstream_names.contains_key(&d.args[0].to_ascii_lowercase()) { return Err(format!("duplicate upstream \"{}\" in {}", d.args[0], d.at)); }
             block.iter().enumerate().try_for_each(|(i, s)| self.check(s, UPS).and_then(|()| once(&block[..i], s)))?;
             for s in block.iter().filter(|s| s.name == "resolver" || s.name == "resolver_timeout") {
                 if s.name == "resolver" { self.resolver_noting(&s.args, &s.at).map_err(|e| format!("{e} in {}", s.at))?; } else { millis(&s.args[0]).map_err(|e| format!("{e} in {}", s.at))?; }
@@ -48,6 +48,7 @@ impl Builder<'_> {
                 if let Some(a) = args.get(1).filter(|a| *a != "consistent") { return Err(format!("invalid parameter \"{a}\" in {at}")) }
                 hashes.push((d.args[0].clone(), args, at, used));
             }
+            self.upstream_names.insert(d.args[0].to_ascii_lowercase(), d.args[0].clone());
             self.upstreams.insert(d.args[0].clone(), plain);
         }
         if let Some(name) = upstream_zones.iter().find(|(_, size)| **size == 0).map(|z| z.0) { return Err(format!("zero size shared memory zone \"{name}\"")) }
@@ -135,15 +136,16 @@ impl Builder<'_> {
         self.names = names;
         (self.limit_zones, self.conn_zones) = (req?, conn?);
         self.level(block, HTTP, &mut level)?;
-        let servers = block.iter().filter(|d| d.name == "server");
-        let servers: Vec<ReadServer> = servers.map(|d| { self.later = later_upstreams(block, d); self.server(d.block.as_deref().unwrap_or_default(), &level, &d.at).map(|s| ReadServer { at: d.at.clone(), ..s }) }).collect::<Result<_, _>>()?;
-        self.later.clear();
+        self.later = Later::of(block);
+        let servers = block.iter().enumerate().filter(|(_, d)| d.name == "server");
+        let servers: Vec<ReadServer> = servers.map(|(i, d)| { self.later.after = i; self.server(d.block.as_deref().unwrap_or_default(), &level, &d.at).map(|s| ReadServer { at: d.at.clone(), ..s }) }).collect::<Result<_, _>>()?;
+        self.later = Later::default();
         let analysis = self.analysis;
         let at_end = |e: String| if analysis { e } else { format!("{e} in {end}") };
         if servers.iter().any(|s| s.level.large_header_buffers.1 < s.level.connection_pool) { return Err(at_end("the \"large_client_header_buffers\" size must be equal to or greater than \"connection_pool_size\"".into())) }
         certified(self, &servers, &block.iter().filter(|d| d.name == "server").map(|d| d.at.as_str()).collect::<Vec<_>>())?;
-        let tls: Vec<&Socket> = servers.iter().flat_map(|s| &s.ssl).collect();
-        servers.iter().filter(|s| s.listen.iter().any(|a| tls.contains(&a))).try_for_each(|s| small_ssl_buffer(self, &s.level))?;
+        let tls: HashSet<&Socket> = servers.iter().flat_map(|s| &s.ssl).collect();
+        servers.iter().filter(|s| s.listen.iter().any(|a| tls.contains(a))).try_for_each(|s| small_ssl_buffer(self, &s.level))?;
         let given = |block: &[Directive], name| block.iter().any(|d| d.name == name);
         let default = |name| !given(block, name) && block.iter().any(|d| d.name == "server" && !given(d.block.as_deref().unwrap_or_default(), name));
         if default("client_body_temp_path") { self.temp_path("client_body_temp", &[], None)?; }

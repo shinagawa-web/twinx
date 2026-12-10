@@ -1,5 +1,16 @@
 use super::*;
 
+pub fn by_address<'a, T: std::hash::Hash + Eq + 'a>(lists: impl Iterator<Item = &'a [T]>) -> Vec<(&'a T, Vec<usize>)> {
+    let (mut places, mut out) = (HashMap::<&T, usize>::new(), Vec::<(&T, Vec<usize>)>::new());
+    for (i, list) in lists.enumerate() {
+        for address in list {
+            let place = *places.entry(address).or_insert_with(|| { out.push((address, Vec::new())); out.len() - 1 });
+            if out[place].1.last() != Some(&i) { out[place].1.push(i) }
+        }
+    }
+    out
+}
+
 pub fn conflicting_names(host: &dyn Host, block: &[Directive], servers: &[ReadServer]) -> Vec<(String, String)> {
     let blocks: Vec<&Directive> = block.iter().filter(|d| d.name == "server").collect();
     let names: Vec<Vec<String>> = blocks.iter().map(|d| {
@@ -13,16 +24,14 @@ pub fn conflicting_names(host: &dyn Host, block: &[Directive], servers: &[ReadSe
         else if n.ends_with(".*") { vec![(2, n.to_string())] }
         else { vec![(0, n.to_string())] }
     };
-    let mut sockets: Vec<&(Socket, bool)> = Vec::new();
-    for a in servers.iter().flat_map(|s| &s.sockets) { if !sockets.contains(&a) { sockets.push(a) } }
     let written = |d: &Directive, addr: &Socket| {
         let names = |l: &&Directive| l.name == "listen" && matches!((not_looked_up(host, &l.args[0]).and_then(|n| crate::addr::stand_in(host, n)), addr), (Some(ip), Socket::Inet(a)) if a.ip() == ip);
         d.block.iter().flatten().find(names).map_or_else(|| addr.to_string(), |l| shown(host, &l.args[0], addr))
     };
     let mut conflicts = Vec::new();
-    for socket in sockets {
+    for (socket, on) in by_address(servers.iter().map(|s| &s.sockets[..])) {
         let (addr, mut taken) = (&socket.0, HashMap::<(u8, String), usize>::new());
-        for (i, _) in servers.iter().enumerate().filter(|(_, s)| s.sockets.contains(socket)) {
+        for i in on {
             for n in &names[i] {
                 let keys = keys(n);
                 if keys.iter().any(|k| taken.get(k).is_some_and(|&j| j != i)) {
@@ -81,23 +90,28 @@ pub fn location_order(block: &[Directive]) -> Vec<(String, String)> {
         let regexes: Vec<(&Directive, &regex::bytes::Regex, &String)> = locations.iter()
             .filter_map(|(d, kind, path)| if let Match::Regex(re) = kind { Some((*d, re, path)) } else { None }).collect();
         let name = |d: &Directive| d.args.join(" ");
+        let (mut every, mut same) = (None, [HashMap::<&str, usize>::new(), HashMap::new()]);
         for (i, (b, _, path)) in regexes.iter().enumerate() {
             let caseless = b.args[0] == "~*";
-            let earlier = regexes[..i].iter().find(|(a, _, p)| CATCH_ALL.contains(&p.as_str()) || *p == *path && (a.args[0] == "~*" || !caseless));
-            if let Some((a, _, p)) = earlier {
+            let earlier = every.into_iter().chain(same[usize::from(caseless)].get(path.as_str()).copied()).min();
+            if CATCH_ALL.contains(&path.as_str()) { every.get_or_insert(i); }
+            same[0].entry(path).or_insert(i);
+            if caseless { same[1].entry(path).or_insert(i); }
+            if let Some((a, _, p)) = earlier.map(|e| &regexes[e]) {
                 let what = if CATCH_ALL.contains(&p.as_str()) { "every URI" } else { "every URI it matches" };
                 out.push((b.at.clone(), format!("location \"{}\" is never used: location \"{}\" of {} before it matches {what}", name(b), name(a), a.at)));
             }
         }
+        let prefixes: HashSet<&str> = locations.iter().filter(|(_, k, _)| matches!(k, Match::Prefix | Match::NoRegex)).map(|(_, _, p)| p.as_str()).collect();
+        let exacts: HashSet<&str> = locations.iter().filter(|(_, k, _)| matches!(k, Match::Exact)).map(|(_, _, p)| p.as_str()).collect();
+        let samples: Vec<String> = regexes.iter().map(|(_, _, p)| regex_sample(p)).collect();
         for (d, kind, path) in &locations {
             if !matches!(kind, Match::Prefix) || path == "/" || d.block.iter().flatten().any(|d| d.name == "location") { continue }
-            let longest = |uri: &str| locations.iter().filter(|(_, k, p)| matches!(k, Match::Prefix | Match::NoRegex) && uri.starts_with(p.as_str())).map(|(_, _, p)| p.len()).max();
-            let exact = |uri: &str| locations.iter().any(|(_, k, p)| matches!(k, Match::Exact) && p == uri);
-            let found = regexes.iter().find_map(|(_, _, p)| {
-                let s = regex_sample(p);
+            let longer = |uri: &str| (path.len() + 1..=uri.len()).any(|n| prefixes.contains(&uri[..n]));
+            let found = samples.iter().find_map(|s| {
                 [format!("{path}a{s}"), format!("{path}{s}"), s.clone(), path.clone()].into_iter().find(|u| {
                     u.starts_with(path.as_str()) && !u.contains("//") && u.bytes().all(|c| c.is_ascii_graphic() && !b"?#%".contains(&c))
-                        && longest(u) == Some(path.len()) && !exact(u) && regexes.iter().any(|(_, re, _)| re.is_match(u.as_bytes()))
+                        && !longer(u) && !exacts.contains(u.as_str()) && regexes.iter().any(|(_, re, _)| re.is_match(u.as_bytes()))
                 })
             });
             if let Some(uri) = found {

@@ -20,8 +20,7 @@ pub fn fds() -> Vec<std::os::fd::RawFd> {
 }
 
 pub fn bind(config: &Config) -> Result<(), String> {
-    let mut addrs = Vec::new();
-    for addr in config.stream.iter().flat_map(|s| &s.udp_listen) { if !addrs.contains(addr) { addrs.push(*addr) } }
+    let mut addrs = crate::http::distinct(config.stream.iter().flat_map(|s| &s.udp_listen).copied());
     crate::http::fold(&mut addrs, |a| config.stream.iter().any(|s| s.binds.contains(&(*a, true))));
     let listening = |addr: SocketAddr| config.stream.iter().flat_map(|s| &s.udp_sockets).find(|o| o.0 == addr).map_or_else(crate::conf::Listening::default, |o| o.1);
     let clones = |addr: SocketAddr| if listening(addr).reuseport && config.master_process { config.workers.max(1) } else { 1 };
@@ -33,8 +32,9 @@ pub fn bind(config: &Config) -> Result<(), String> {
 }
 
 fn own(sockets: &[(UdpSocket, SocketAddr)], worker: usize) -> Vec<(UdpSocket, SocketAddr)> {
+    let places = crate::http::places(sockets.iter().map(|s| s.1));
     sockets.iter().enumerate().filter(|(i, (_, addr))| {
-        let clones: Vec<usize> = sockets.iter().enumerate().filter(|o| o.1.1 == *addr).map(|o| o.0).collect();
+        let clones = &places[addr];
         clones.len() == 1 || clones.get(worker % clones.len()) == Some(i)
     }).filter_map(|(_, (s, a))| Some((s.try_clone().ok()?, *a))).collect()
 }
