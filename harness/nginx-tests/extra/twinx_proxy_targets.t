@@ -242,7 +242,7 @@ sub http_daemon {
 		}
 
 		my $body = "$name $uri $host";
-		print $client "HTTP/1.1 200 OK\r\n"
+		print $client "HTTP/1.1 200 OK\r\nConnection: close\r\n"
 			. 'Content-Length: ' . length($body) . "\r\n\r\n$body";
 		close $client;
 	}
