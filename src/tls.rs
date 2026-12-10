@@ -53,8 +53,13 @@ pub fn new_configuration(inheritable: bool) {
 
 static LOADED: Mutex<Vec<(PathBuf, (i64, u64), u64, Vec<u8>)>> = Mutex::new(Vec::new());
 
+#[cfg(test)]
+pub fn holding() -> impl Sized {
+    LOADED.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn read(path: &Path, kept: bool) -> std::io::Result<Vec<u8>> {
-    let (generation, mut loaded) = (GENERATION.load(Ordering::Relaxed), LOADED.lock().unwrap());
+    let (generation, mut loaded) = (GENERATION.load(Ordering::Relaxed), LOADED.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
     if let Some(old) = loaded.iter().find(|l| kept && l.0 == path && l.2 == generation) { return Ok(old.3.clone()) }
     let (meta, inherit) = (file(path), kept && INHERITABLE.load(Ordering::Relaxed));
     if let Some(old) = loaded.iter_mut().find(|l| inherit && l.0 == path && Some(l.1) == meta) { old.2 = generation; return Ok(old.3.clone()) }

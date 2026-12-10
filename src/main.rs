@@ -154,9 +154,47 @@ fn load(a: &Args) -> Result<conf::Config, String> {
     load_read(a).map(|(config, _)| config)
 }
 
+thread_local! { static CAUGHT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) } }
+
+fn record_panics() {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let before = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let caught = CAUGHT.try_with(|c| {
+                let mut c = c.borrow_mut();
+                let Some(text) = c.as_mut() else { return false };
+                if !text.is_empty() { return true }
+                let why = info.payload().downcast_ref::<String>().map(String::as_str).or_else(|| info.payload().downcast_ref::<&str>().copied()).unwrap_or("unknown reason");
+                *text = why.replace(char::is_control, " ");
+                if let Some(at) = info.location() { *text += &format!(" at {at}") }
+                true
+            });
+            if !caught.unwrap_or(false) { before(info) }
+        }));
+    });
+}
+
+fn guarded<T>(doing: &str, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    record_panics();
+    CAUGHT.set(Some(String::new()));
+    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    let why = CAUGHT.take().unwrap_or_default();
+    done.unwrap_or_else(|_| Err(format!("panic while {doing}: {why}")))
+}
+
 fn load_read(a: &Args) -> Result<(conf::Config, Vec<(PathBuf, Vec<u8>)>), String> {
+    guarded("loading the configuration", || load_unguarded(a))
+}
+
+fn load_unguarded(a: &Args) -> Result<(conf::Config, Vec<(PathBuf, Vec<u8>)>), String> {
     let file = a.prefix.join(&a.conf);
     let text = std::fs::read(&file).map_err(|e| format!("open() \"{}\" failed ({e})", file.display()))?;
+    #[cfg(test)]
+    if text.starts_with(b"#panic") {
+        let _held = (cache::holding(), ocsp::holding(), shm::holding(), tls::holding());
+        panic!("asked for\nby a test")
+    }
     let dir = file.parent().unwrap_or(Path::new(""));
     let refused = |main: &[config::Directive], error: String| twinx_engine::check::first_refusal(main, nginx_directives::Context::Main).unwrap_or(error);
     let (globals, error) = config::read_parameter(&a.globals, dir, &disk::Disk);
@@ -375,7 +413,7 @@ fn run(a: &Args) -> Result<(), String> {
             c.lock_file = config.lock_file.clone();
             Arc::new(c)
         }).and_then(|c| Ok((c.clone(), bind(&c, &listeners, false)?))).map_err(|e| emerg(&e, Some(&a.prefix.join(&a.error_log)))) else { continue };
-        if let Err((level, msg)) = bpf::build(&new, &h3::sockets()) {
+        if let Err((level, msg)) = guarded("grouping the QUIC sockets", || Ok(bpf::build(&new, &h3::sockets()))).unwrap_or_else(|e| Err(("emerg", e))) {
             log(if level == "emerg" { &new.emerg_logs } else { &new.alert_logs }, level, &msg);
             log(&new.emerg_logs, "emerg", bpf::RELOAD_FAILED);
         }
@@ -819,7 +857,7 @@ fn log(logs: &[Arc<crate::log::Log>], level: &str, msg: &str) {
 }
 
 fn bind(config: &conf::Config, open: &[(TcpListener, SocketAddr)], stderr: bool) -> Result<Vec<(TcpListener, SocketAddr)>, String> {
-    http::bind(config, open, |failed| match failed {
+    guarded("opening the listening sockets", || http::bind(config, open, |failed| match failed {
         Some(e) => {
             if stderr { eprintln!("twinx: [emerg] {e}") }
             log(&config.emerg_logs, "emerg", e);
@@ -828,7 +866,7 @@ fn bind(config: &conf::Config, open: &[(TcpListener, SocketAddr)], stderr: bool)
             log(&config.notice_logs, "notice", "try again to bind() after 500ms");
             std::thread::sleep(Duration::from_millis(500));
         }
-    })
+    }))
 }
 
 fn emerg(msg: &str, log: Option<&Path>) {
@@ -846,6 +884,74 @@ fn report(level: &str, msg: &str, log: Option<&Path>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_running_server_survives_a_panic_while_loading() {
+        use std::io::Read;
+        use std::os::unix::process::CommandExt;
+        const CHILD: &str = "TWINX_TEST_SURVIVES_A_PANIC";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let list = ["-p", dir.to_str().unwrap(), "-c", "t.conf", "-e", "error.log"].map(String::from);
+            return run(&args(&list).unwrap()).unwrap()
+        }
+        let name = concat!(module_path!(), "::a_running_server_survives_a_panic_while_loading").split_once("::").unwrap().1;
+        for mode in ["on", "off"] {
+            let dir = std::env::temp_dir().join(format!("twinx-survives-{mode}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            let write = |first: &str, log: &str, answer: &str| std::fs::write(dir.join("t.conf"), format!("{first}\ndaemon off; master_process {mode}; pid t.pid; error_log {log} notice; events {{ }}\nhttp {{ access_log off; ssl_ocsp_cache shared:o:1m; limit_req_zone $uri zone=l:1m rate=1r/s; proxy_cache_path cache keys_zone=k:1m; server {{ listen 127.0.0.1:{port}; return 200 {answer}; }} }}\n")).unwrap();
+            let connect = || std::net::TcpStream::connect(("127.0.0.1", port)).inspect(|s| s.set_read_timeout(Some(Duration::from_secs(5))).unwrap());
+            let answer = |mut s: std::net::TcpStream, rest: &str| { let mut text = String::new(); s.write_all(rest.as_bytes()).and_then(|()| s.read_to_string(&mut text)).map(|_| text).unwrap_or_default() };
+            let get = || connect().map(|s| answer(s, "GET / HTTP/1.0\r\n\r\n")).unwrap_or_default();
+            let log = || std::fs::read_to_string(dir.join("error.log")).unwrap_or_default();
+            let until = |what: &str, done: &dyn Fn() -> bool| {
+                let end = Instant::now() + Duration::from_secs(20);
+                while !done() { assert!(Instant::now() < end, "{mode}: {what}: {}", log()); std::thread::sleep(Duration::from_millis(20)) }
+            };
+            write("", "error.log", "one");
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", name, "--test-threads=1"]).env(CHILD, &dir).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+            unsafe { command.pre_exec(|| {
+                let mut set = signal_set();
+                for s in [SIGCHLD, SIGUSR2, SIGWINCH] { libc::sigaddset(&mut set, s); }
+                libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+                Ok(())
+            }) };
+            let mut child = command.spawn().unwrap();
+            let pid = child.id() as pid_t;
+            until("started", &|| get().ends_with("one"));
+            let mut open = connect().unwrap();
+            open.write_all(b"GET / HTTP/1.0\r\n").unwrap();
+            write("#panic", "error.log", "two");
+            for n in 1..=2 {
+                unsafe { libc::kill(pid, SIGHUP) };
+                until("logged", &|| log().matches("[emerg]").count() == n);
+                assert!(log().contains(&format!("[emerg] {pid}#0: panic while loading the configuration: asked for by a test at src/main.rs:")), "{}", log());
+                assert!(get().ends_with("one"), "{mode}: {}", log());
+            }
+            assert!(answer(open, "\r\n").ends_with("one"), "{mode}: {}", log());
+            write("", "new.log", "three");
+            unsafe { libc::kill(pid, SIGHUP) };
+            until("loaded", &|| dir.join("new.log").exists());
+            if mode == "on" { until("reloaded", &|| get().ends_with("three")) }
+            assert_eq!((log().matches("[emerg]").count(), child.try_wait().unwrap()), (2, None), "{mode}: {}", log());
+            unsafe { libc::kill(pid, SIGTERM) };
+            assert!(child.wait().unwrap().success(), "{mode}: {}", log());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_panic_is_an_error_with_its_message_and_place() {
+        let held = || { let _held = (cache::holding(), ocsp::holding(), shm::holding(), tls::holding()); let none: [u8; 0] = []; Ok(none[std::hint::black_box(1)]) };
+        let error = guarded("testing", held).unwrap_err();
+        assert!(error.starts_with("panic while testing: index out of bounds: the len is 0 but the index is 1 at src/main.rs:"), "{error}");
+        assert_eq!(guarded("testing", || Err::<(), _>("plain".into())), Err("plain".into()));
+        assert_eq!(guarded("testing", || Ok(1)), Ok(1));
+        assert!(shm::zone("after a panic", 8192).is_ok());
+        assert!(ocsp::zone("after a panic", 8192).is_ok());
+    }
 
     #[test]
     fn a_transparent_worker_keeps_only_net_raw() {

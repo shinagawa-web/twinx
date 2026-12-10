@@ -178,6 +178,11 @@ unsafe impl Sync for Keys {}
 
 static TABLES: Mutex<Vec<(String, Keys)>> = Mutex::new(Vec::new());
 
+#[cfg(test)]
+pub fn holding() -> impl Sized {
+    TABLES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn capacity(size: u64, page: u64) -> usize {
     let pool = 200 + u64::from(page.trailing_zeros()).saturating_sub(3) * (24 + 32);
     let pages = size.saturating_sub(pool) / (page + 24);
@@ -201,7 +206,7 @@ fn digest(key: &str) -> [u8; 16] {
 
 impl Keys {
     fn shared(dir: &std::path::Path, name: &str, size: u64) -> Result<Keys, String> {
-        let (id, mut tables) = (format!("{name}:{size}:{}", dir.display()), TABLES.lock().unwrap());
+        let (id, mut tables) = (format!("{name}:{size}:{}", dir.display()), TABLES.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         if let Some(t) = tables.iter().find(|t| t.0 == id) { return Ok(t.1) }
         let keys = Keys::new(size)?;
         tables.push((id, keys));
