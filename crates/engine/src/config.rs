@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 pub const TOO_MANY_OPEN: &str = "failed (24: Too many open files)";
 
 pub trait Files {
-    fn read(&self, path: &Path) -> Result<(String, impl Sized), String>;
+    fn read(&self, path: &Path) -> Result<(Vec<u8>, impl Sized), String>;
     fn glob(&self, pattern: &Path) -> Option<Vec<PathBuf>>;
 }
 
@@ -23,8 +23,7 @@ pub struct Directive {
     pub at: String,
 }
 
-pub fn tokenize(text: &str) -> Result<Vec<(Tok, usize)>, (String, usize)> {
-    let b = text.as_bytes();
+pub fn tokenize(b: &[u8]) -> Result<Vec<(Tok, usize)>, (String, usize)> {
     let (mut out, mut i, mut line, mut stmt) = (Vec::new(), 0, 1, 0);
     while i < b.len() {
         let c = b[i];
@@ -34,14 +33,14 @@ pub fn tokenize(text: &str) -> Result<Vec<(Tok, usize)>, (String, usize)> {
             b';' => out.push((Tok::Semi, line)),
             b'{' if matches!(out.get(stmt), Some((Tok::Word(w), _)) if w.ends_with("_by_lua_block")) => {
                 let (start, end) = (line, lua_block(b, i + 1, &mut line)?);
-                out.push((Tok::Word(String::from_utf8_lossy(&b[i + 1..end]).into_owned()), start));
+                out.push((Tok::Word(String::from_utf8_lossy(utf8(&b[i + 1..end], start)?).into_owned()), start));
                 out.push((Tok::Open, start));
                 out.push((Tok::Close, line));
                 i = end;
             }
             b'{' => out.push((Tok::Open, line)),
             b'}' => out.push((Tok::Close, line)),
-            b'#' => i = text[i..].find('\n').map_or(b.len(), |n| i + n) - 1,
+            b'#' => i = b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |n| i + n) - 1,
             b'"' | b'\'' => {
                 let (start, mut raw) = (line, Vec::new());
                 i += 1;
@@ -54,7 +53,7 @@ pub fn tokenize(text: &str) -> Result<Vec<(Tok, usize)>, (String, usize)> {
                 if i >= b.len() { return Err(("unexpected end of file, expecting \";\" or \"}\"".into(), line)); }
                 let next = b.get(i + 1).copied().unwrap_or(b' ');
                 if !b" \t\r\n;{})".contains(&next) { return Err((format!("unexpected \"{}\"", next as char), line)); }
-                out.push((Tok::Word(unescape(&raw)), start));
+                out.push((Tok::Word(unescape(utf8(&raw, start)?)), start));
             }
             _ => {
                 let (start, mut raw, mut var) = (i, Vec::new(), false);
@@ -66,7 +65,7 @@ pub fn tokenize(text: &str) -> Result<Vec<(Tok, usize)>, (String, usize)> {
                     raw.push(b[i]);
                     i += 1;
                 }
-                out.push((Tok::Word(unescape(&raw)), line));
+                out.push((Tok::Word(unescape(utf8(&raw, line)?)), line));
                 continue;
             }
         }
@@ -95,7 +94,7 @@ fn lua_block(b: &[u8], mut i: usize, line: &mut usize) -> Result<usize, (String,
                 i += 2;
                 match long_bracket(b, i) {
                     Some(n) => i = long_end(b, i + n + 2, n, line),
-                    None => while i + 1 < b.len() && b[i + 1] != b'\n' { i += 1; },
+                    None => while i < b.len() && b[i] != b'\n' { i += 1; },
                 }
             }
             b'[' => if let Some(n) = long_bracket(b, i) { i = long_end(b, i + n + 2, n, line) },
@@ -122,6 +121,12 @@ fn long_end(b: &[u8], mut i: usize, n: usize, line: &mut usize) -> usize {
     b.len()
 }
 
+fn utf8(raw: &[u8], line: usize) -> Result<&[u8], (String, usize)> {
+    let Err(e) = std::str::from_utf8(raw) else { return Ok(raw) };
+    let (before, rest) = raw.split_at(e.valid_up_to());
+    Err((format!("invalid UTF-8 byte 0x{:02X} outside a comment", rest[0]), line + before.iter().filter(|&&c| c == b'\n').count()))
+}
+
 fn unescape(raw: &[u8]) -> String {
     let (mut out, mut i) = (Vec::with_capacity(raw.len()), 0);
     while i < raw.len() {
@@ -136,32 +141,32 @@ fn unescape(raw: &[u8]) -> String {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Parsed {
     pub directives: Vec<Directive>,
-    pub read: Vec<(PathBuf, String)>,
+    pub read: Vec<(PathBuf, Vec<u8>)>,
 }
 
-pub fn parse(text: &str, file: &Path, files: &impl Files) -> Result<Vec<Directive>, String> {
+pub fn parse(text: &(impl AsRef<[u8]> + ?Sized), file: &Path, files: &impl Files) -> Result<Vec<Directive>, String> {
     parse_in(text, file, file.parent().unwrap_or(Path::new("")), files)
 }
 
-pub fn parse_in(text: &str, file: &Path, dir: &Path, files: &impl Files) -> Result<Vec<Directive>, String> {
+pub fn parse_in(text: &(impl AsRef<[u8]> + ?Sized), file: &Path, dir: &Path, files: &impl Files) -> Result<Vec<Directive>, String> {
     read_in(text, file, dir, files).map(|p| p.directives)
 }
 
-pub fn read(text: &str, file: &Path, files: &impl Files) -> Result<Parsed, String> {
+pub fn read(text: &(impl AsRef<[u8]> + ?Sized), file: &Path, files: &impl Files) -> Result<Parsed, String> {
     read_in(text, file, file.parent().unwrap_or(Path::new("")), files)
 }
 
-pub fn read_in(text: &str, file: &Path, dir: &Path, files: &impl Files) -> Result<Parsed, String> {
+pub fn read_in(text: &(impl AsRef<[u8]> + ?Sized), file: &Path, dir: &Path, files: &impl Files) -> Result<Parsed, String> {
     read_noting(text, file, dir, files, &mut Notes::default())
 }
 
-pub fn read_noting(text: &str, file: &Path, dir: &Path, files: &impl Files, notes: &mut Notes) -> Result<Parsed, String> {
+pub fn read_noting(text: &(impl AsRef<[u8]> + ?Sized), file: &Path, dir: &Path, files: &impl Files, notes: &mut Notes) -> Result<Parsed, String> {
     let mut read = Vec::new();
-    let directives = walk(text, file, dir, files, &mut read, notes)?;
+    let directives = walk(text.as_ref(), file, dir, files, &mut read, notes)?;
     Ok(Parsed { directives, read })
 }
 
-fn walk(text: &str, file: &Path, dir: &Path, files: &impl Files, read: &mut Vec<(PathBuf, String)>, notes: &mut Notes) -> Result<Vec<Directive>, String> {
+fn walk(text: &[u8], file: &Path, dir: &Path, files: &impl Files, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<Vec<Directive>, String> {
     let at = |line: usize| format!("{}:{}", file.display(), line);
     let toks = tokenize(text).map_err(|(msg, line)| format!("{msg} in {}", at(line)))?;
     let mut stack: Vec<Vec<Directive>> = vec![Vec::new()];
@@ -196,7 +201,7 @@ fn walk(text: &str, file: &Path, dir: &Path, files: &impl Files, read: &mut Vec<
             }
         }
     }
-    let line = text.lines().count().max(1);
+    let line = text.split_inclusive(|&c| c == b'\n').count().max(1);
     if !words.is_empty() || stack.len() > 1 { return Err(format!("unexpected end of file, expecting \";\" or \"}}\" in {}", at(line))); }
     Ok(stack.pop().unwrap())
 }
@@ -234,7 +239,7 @@ impl Notes {
     }
 }
 
-fn include(name: &str, dir: &Path, at: &str, source: &impl Files, read: &mut Vec<(PathBuf, String)>, notes: &mut Notes) -> Result<Vec<Directive>, String> {
+fn include(name: &str, dir: &Path, at: &str, source: &impl Files, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<Vec<Directive>, String> {
     let path = dir.join(name);
     let files = if path.to_string_lossy().contains(['*', '?', '[']) {
         match source.glob(&path) {
@@ -263,8 +268,8 @@ mod tests {
     struct Mem(Vec<(&'static str, &'static str)>);
 
     impl Files for Mem {
-        fn read(&self, path: &Path) -> Result<(String, impl Sized), String> {
-            let text = self.0.iter().find(|(p, _)| Path::new(p) == path).map(|(_, t)| t.to_string());
+        fn read(&self, path: &Path) -> Result<(Vec<u8>, impl Sized), String> {
+            let text = self.0.iter().find(|(p, _)| Path::new(p) == path).map(|(_, t)| t.as_bytes().to_vec());
             text.map(|t| (t, ())).ok_or_else(|| format!("open() \"{}\" failed (2: No such file or directory)", path.display()))
         }
 
@@ -314,7 +319,7 @@ mod tests {
     }
 
     impl Files for Limited {
-        fn read(&self, path: &Path) -> Result<(String, impl Sized), String> {
+        fn read(&self, path: &Path) -> Result<(Vec<u8>, impl Sized), String> {
             self.reads.set(self.reads.get() + 1);
             if std::rc::Rc::strong_count(&self.open) > self.limit { return Err(format!("open() \"{}\" failed (24: Too many open files)", path.display())) }
             let (text, _) = self.files.read(path)?;
@@ -369,7 +374,7 @@ mod tests {
         let parsed = read("http {\n include a.conf;\n}\ninclude z.conf;\n", Path::new("/c/main.conf"), &files).unwrap();
         let names: Vec<&str> = parsed.directives.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, ["http", "z"]);
-        let got: Vec<(String, &str)> = parsed.read.iter().map(|(p, t)| (p.display().to_string(), t.as_str())).collect();
+        let got: Vec<(String, &str)> = parsed.read.iter().map(|(p, t)| (p.display().to_string(), std::str::from_utf8(t).unwrap())).collect();
         assert_eq!(got, [("/c/a.conf".to_string(), "a;\ninclude b.conf;\n"), ("/c/b.conf".to_string(), "b;\n"), ("/c/z.conf".to_string(), "z;\n")]);
     }
 
@@ -399,6 +404,30 @@ mod tests {
         assert_eq!(p("if ($a = \"b\") { }").unwrap()[0].args, ["($a", "=", "b", ")"]);
     }
 
+    #[test]
+    fn comments_hold_any_bytes() {
+        let text = b"a; # \x83\x5c\n# \xc6\xfc\xcb\xdc\r\nb x#y '# z'; # caf\xe9 { ; \"\n# \x95\x5c";
+        let d = parse(text, Path::new("t.conf"), &Mem(Vec::new())).unwrap();
+        let got: Vec<(&str, &str)> = d.iter().map(|d| (d.name.as_str(), d.at.as_str())).collect();
+        assert_eq!(got, [("a", "t.conf:1"), ("b", "t.conf:3")]);
+        assert_eq!(d[1].args, ["x#y", "# z"]);
+    }
+
+    #[test]
+    fn bytes_that_are_not_utf8_are_refused_outside_comments() {
+        for (text, byte, line) in [
+            (&b"a;\nb caf\xe9;\n"[..], "E9", 2),
+            (&b"a x#\x83\x5c;"[..], "83", 1),
+            (&b"a;\nb '\n# \xc6\xfc';"[..], "C6", 3),
+            (&b"\xff;"[..], "FF", 1),
+            (&b"a_by_lua_block {\n\n# \x95\x5c\n}"[..], "95", 3),
+        ] {
+            let error = format!("invalid UTF-8 byte 0x{byte} outside a comment in t.conf:{line}");
+            assert_eq!(parse(text, Path::new("t.conf"), &Mem(Vec::new())), Err(error));
+        }
+        assert_eq!(p("a caf\u{e9} '\u{65e5}';").unwrap()[0].args, ["caf\u{e9}", "\u{65e5}"]);
+    }
+
     fn lua(text: &str) -> Vec<Directive> {
         p(&format!("location / {{ content_by_lua_block {{{text}}} return 204; }}")).unwrap()[0].block.clone().unwrap()
     }
@@ -424,6 +453,26 @@ mod tests {
             let d = lua(text);
             assert_eq!(d[0].args, [text], "{text:?}");
             assert_eq!(d[1].name, "return", "{text:?}");
+        }
+    }
+
+    #[test]
+    fn lua_comments_end_where_lua_ends_them() {
+        for (text, at) in [
+            ("a_by_lua_block {\n--\n}\nb;\n", "t.conf:4"),
+            ("a_by_lua_block {\n--\n f()\n}\nb;\n", "t.conf:5"),
+            ("a_by_lua_block {\n--\n--\n\n}\nb;\n", "t.conf:6"),
+            ("a_by_lua_block {\r\n--\r\n}\r\nb;\r\n", "t.conf:4"),
+            ("a_by_lua_block {\n-- }\n}\nb;\n", "t.conf:4"),
+            ("a_by_lua_block {\n--[[ }\n]]\n--[==[ ]] }\n]=] }\n]==]\n}\nb;\n", "t.conf:8"),
+        ] {
+            let d = p(text).unwrap();
+            assert_eq!((d.len(), d[1].name.as_str(), d[1].at.as_str()), (2, "b", at), "{text:?}");
+        }
+        assert_eq!(p("a_by_lua_block {\n--\n f()\n}\n;\n").unwrap_err(), "unexpected \";\" in t.conf:5");
+        for (text, at) in [("a_by_lua_block {\n--", " in t.conf:2"), ("a_by_lua_block {\n--\n f()", " in t.conf:3")] {
+            let e = p(text).unwrap_err();
+            assert!(e.ends_with(at), "{text:?}: {e}");
         }
     }
 

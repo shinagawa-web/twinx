@@ -280,6 +280,7 @@ pub(super) struct StreamProxyTls {
     pub slot: Option<usize>,
     pub reuse: bool,
     pub files: (Option<Vec<crate::stream_proxy::Piece>>, Option<Vec<crate::stream_proxy::Piece>>, Option<PathBuf>),
+    pub certificate: String,
     pub vars: Option<(Vec<crate::stream_proxy::Piece>, Vec<crate::stream_proxy::Piece>, PathBuf)>,
     pub cache: Option<usize>,
     pub commands: Vec<(String, String)>,
@@ -292,7 +293,7 @@ pub(super) struct StreamProxyTls {
 
 impl Default for StreamProxyTls {
     fn default() -> StreamProxyTls {
-        StreamProxyTls { slot: None, reuse: true, files: (None, None, None), vars: None, cache: None, commands: Vec::new(), server_name: false, protocols: [true, true], ciphers: None, name: None, verify: (false, None, None, 1) }
+        StreamProxyTls { slot: None, reuse: true, files: (None, None, None), certificate: String::new(), vars: None, cache: None, commands: Vec::new(), server_name: false, protocols: [true, true], ciphers: None, name: None, verify: (false, None, None, 1) }
     }
 }
 
@@ -743,7 +744,7 @@ impl Builder<'_> {
             let certified = !level.tls.certificates.is_empty();
             let used = certified || level.tls.reject_handshake;
             if let Some(cert) = level.tls.certificates.last().filter(|_| level.tls.keys.len() < level.tls.certificates.len()) {
-                self.stream_tls(ssl::Load::Refused { proxy: false, error: format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", cert.strip_prefix(self.prefix).unwrap_or(cert).display()) });
+                self.stream_tls(ssl::Load::Refused { error: format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", cert.strip_prefix(self.prefix).unwrap_or(cert).display()) });
             }
             if let Some((list, at)) = level.tls.ciphers.as_ref().filter(|_| used) {
                 match self.analysis.then(|| crate::tls::unimplemented_ciphers(list, level.tls.protocols)).flatten() {
@@ -752,7 +753,7 @@ impl Builder<'_> {
                 }
             }
             let conflict = stream_tls_conflict(&level.tls).filter(|_| used);
-            if let Some((_, error)) = conflict.clone().filter(|_| self.analysis) { self.stream_tls(ssl::Load::Refused { proxy: false, error }) }
+            if let Some((_, error)) = conflict.clone().filter(|_| self.analysis) { self.stream_tls(ssl::Load::Refused { error }) }
             if used && self.analysis { self.stream_tls(ssl::Load::Commands { commands: level.tls.conf_commands.clone(), protocols: level.tls.protocols }) }
             if used && !self.analysis {
                 let ocsp = level.tls.ocsp.map(|leaf| crate::ocsp::Ocsp { leaf, responder: level.tls.ocsp_responder.clone(), cache: level.tls.ocsp_cache.clone() });
@@ -769,7 +770,7 @@ impl Builder<'_> {
                     let pieces = named.iter().map(|(c, k)| Ok((template(c)?, template(k)?))).collect::<Result<Vec<_>, String>>();
                     match pieces {
                         Ok(pieces) => level.cert_vars = Some((pieces, self.prefix.to_path_buf())),
-                        Err(error) => self.stream_tls(ssl::Load::Refused { proxy: false, error }),
+                        Err(error) => self.stream_tls(ssl::Load::Refused { error }),
                     }
                 }
             }
@@ -783,7 +784,7 @@ impl Builder<'_> {
             let mut on = on.iter().copied();
             let Some(default) = Some(*default).filter(|(s, _)| s.level.tls.certificates.is_empty()) else { continue };
             if let Some((_, at)) = if default.0.level.tls.reject_handshake { on.find(|(s, _)| s.level.tls.certificates.is_empty() && !s.level.tls.reject_handshake) } else { Some(default) } {
-                self.stream_tls(ssl::Load::Refused { proxy: false, error: format!("no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in {at}") });
+                self.stream_tls(ssl::Load::Refused { error: format!("no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in {at}") });
                 break
             }
         }
@@ -792,7 +793,7 @@ impl Builder<'_> {
 
     pub(super) fn stream_level(&mut self, block: &[Directive], ctx: u16, context: Context, mut p: StreamLevel) -> Result<StreamLevel, String> {
         let mut access: Option<Vec<(Option<crate::geo::Net>, bool)>> = None;
-        let mut logs: Option<Vec<usize>> = None;
+        let mut logs: Option<super::log::AccessList> = None;
         let mut errors: Option<Vec<super::log::ErrorPlain>> = None;
         let mut conns: Option<(Vec<Vec<String>>, Vec<crate::limit::ConnPlain>)> = None;
         let (mut certificates, mut keys): (Option<Vec<PathBuf>>, Option<Vec<PathBuf>>) = (None, None);
@@ -847,9 +848,9 @@ impl Builder<'_> {
                 "proxy_ssl_certificate" | "proxy_ssl_certificate_key" => {
                     let pieces = match crate::stream_proxy::template_with(&d.args[0], &self.stream_maps) {
                         Ok(pieces) => pieces,
-                        Err(name) => { self.unimplemented_stream(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?; continue }
+                        Err(name) => { self.unimplemented_stream(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?; vec![crate::stream_proxy::Piece::Text(d.args[0].clone())] }
                     };
-                    if d.name == "proxy_ssl_certificate" { p.proxy_tls.files.0 = Some(pieces) } else { p.proxy_tls.files.1 = Some(pieces) }
+                    if d.name == "proxy_ssl_certificate" { (p.proxy_tls.files.0, p.proxy_tls.certificate) = (Some(pieces), d.args[0].clone()) } else { p.proxy_tls.files.1 = Some(pieces) }
                     proxy_ssl.get_or_insert(p.proxy_tls.slot.is_some());
                 }
                 "proxy_ssl_password_file" => { p.proxy_tls.files.2 = Some(self.path(&d.args[0])); proxy_ssl.get_or_insert(p.proxy_tls.slot.is_some()); }
@@ -869,8 +870,8 @@ impl Builder<'_> {
                     let v = &mut p.proxy_tls.verify;
                     match d.name.as_str() {
                         "proxy_ssl_verify" => v.0 = flag(d).map_err(at)?,
-                        "proxy_ssl_trusted_certificate" => v.1 = Some(self.path(&d.args[0])),
-                        "proxy_ssl_crl" => v.2 = Some(self.path(&d.args[0])),
+                        "proxy_ssl_trusted_certificate" => v.1 = (!d.args[0].is_empty()).then(|| self.path(&d.args[0])),
+                        "proxy_ssl_crl" => v.2 = (!d.args[0].is_empty()).then(|| self.path(&d.args[0])),
                         _ => v.3 = d.args[0].parse().map_err(|_| at(format!("invalid value \"{}\" in \"{}\" directive", d.args[0], d.name)))?,
                     }
                     proxy_ssl.get_or_insert(p.proxy_tls.slot.is_some());
@@ -952,8 +953,9 @@ impl Builder<'_> {
                         Err(name) => self.unimplemented_stream(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
                     }
                 }
+                "access_log" if super::log::access_off(&d.args).map_err(at)? => logs.get_or_insert_default().off = true,
                 "access_log" => match self.stream_access_log(&d.args, &d.at) {
-                    Ok(log) => logs.get_or_insert_default().extend(log),
+                    Ok(log) => logs.get_or_insert_default().list.extend(log),
                     Err(Ok(name)) => self.unimplemented_stream(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
                     Err(Err(m)) => return Err(at(m)),
                 },
@@ -962,31 +964,27 @@ impl Builder<'_> {
         }
         if let Some(access) = access { p.access = access }
         if let Some((_, conns)) = conns { p.conn_limits = conns }
-        if let Some(logs) = logs { p.access_log = logs }
+        if let Some(logs) = logs { p.access_log = logs.written() }
         if let Some(errors) = errors { p.error_log = errors }
         if let Some(certificates) = certificates { p.tls.certificates = certificates }
         if let Some(keys) = keys { p.tls.keys = keys }
         if let Some(commands) = commands { p.proxy_tls.commands = commands }
         if let Some(commands) = ssl_commands { p.tls.conf_commands = commands }
         if let Some(keys) = ticket_keys { p.tls.ticket_keys = keys }
-        let unverified = ctx == SSRV && proxy_ssl.unwrap_or(p.proxy_tls.slot.is_some()) && p.proxy_tls.verify.0 && p.proxy_tls.verify.1.is_none();
+        let literal = |p: &[crate::stream_proxy::Piece]| p.iter().map(|p| match p { crate::stream_proxy::Piece::Text(t) => Some(t.as_str()), _ => None }).collect::<Option<String>>();
+        let names = p.proxy_tls.files.0.clone().zip(p.proxy_tls.files.1.clone()).filter(|(c, _)| !c.is_empty());
+        let fixed = names.as_ref().and_then(|(c, k)| literal(c).zip(literal(k))).map(|(c, k)| (self.path(&c), crate::tls::key_path(self.prefix, &k)));
         if let Some(on) = proxy_ssl {
-            let literal = |p: &[crate::stream_proxy::Piece]| p.iter().map(|p| match p { crate::stream_proxy::Piece::Text(t) => Some(t.as_str()), _ => None }).collect::<Option<String>>();
-            let names = p.proxy_tls.files.0.clone().zip(p.proxy_tls.files.1.clone()).filter(|(c, _)| !c.is_empty());
-            let fixed = names.as_ref().and_then(|(c, k)| literal(c).zip(literal(k))).map(|(c, k)| (self.path(&c), crate::tls::key_path(self.prefix, &k)));
             p.proxy_tls.vars = names.filter(|_| fixed.is_none()).map(|(c, k)| (c, k, self.prefix.to_path_buf()));
-            if on {
-                let load = ssl::StreamClientLoad { commands: p.proxy_tls.commands.clone(), protocols: p.proxy_tls.protocols, fixed, password: p.proxy_tls.files.2.clone(), verify: p.proxy_tls.verify.clone(), ciphers: p.proxy_tls.ciphers.clone(), reuse: p.proxy_tls.reuse, server_name: p.proxy_tls.server_name, analyzing: self.analysis };
-                let load = if unverified { ssl::StreamClientLoad { commands: Vec::new(), verify: (false, None, None, 1), ..load } } else { load };
-                let id = self.stream_clients;
-                self.stream_clients += 1;
-                self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Stream), journal::Load::Tls(ssl::Load::StreamClient { load: Box::new(load), id })));
-                p.proxy_tls.slot = Some(id);
-            } else {
-                p.proxy_tls.slot = None;
-            }
+            p.proxy_tls.slot = on.then_some(self.stream_clients);
+            self.stream_clients += usize::from(on);
         }
-        if unverified { self.stream_tls(ssl::Load::Refused { proxy: true, error: "no proxy_ssl_trusted_certificate for proxy_ssl_verify".into() }) }
+        if let Some(id) = p.proxy_tls.slot.filter(|_| ctx == SSRV) {
+            let x = &p.proxy_tls;
+            let keyless = x.files.0.as_ref().filter(|c| !c.is_empty() && x.files.1.is_none()).map(|_| x.certificate.clone());
+            let load = ssl::StreamClientLoad { commands: x.commands.clone(), protocols: x.protocols, fixed, keyless, password: x.files.2.clone(), verify: x.verify.clone(), ciphers: x.ciphers.clone(), reuse: x.reuse, server_name: x.server_name, analyzing: self.analysis };
+            self.stream_tls(ssl::Load::StreamClient { load: Box::new(load), id });
+        }
         Ok(p)
     }
 

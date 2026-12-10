@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 pub struct Disk;
 
 impl crate::config::Files for Disk {
-    fn read(&self, path: &Path) -> Result<(String, impl Sized), String> {
+    fn read(&self, path: &Path) -> Result<(Vec<u8>, impl Sized), String> {
         let mut f = File::open(path).map_err(|e| crate::spool::failed("open()", path, &e))?;
-        let mut text = String::new();
-        f.read_to_string(&mut text).map_err(|e| crate::spool::failed("read()", path, &e))?;
+        let mut text = Vec::new();
+        f.read_to_end(&mut text).map_err(|e| crate::spool::failed("read()", path, &e))?;
         Ok((text, f))
     }
 

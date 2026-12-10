@@ -75,11 +75,11 @@ impl Drop for OpenFile<'_> {
 }
 
 impl Files for MapFiles {
-    fn read(&self, path: &Path) -> Result<(String, impl Sized), String> {
+    fn read(&self, path: &Path) -> Result<(Vec<u8>, impl Sized), String> {
         let key = path.to_string_lossy();
         let open = OpenFile::open(&self.open).ok_or_else(|| format!("open() \"{key}\" {}", config::TOO_MANY_OPEN))?;
         match self.files.get(key.as_ref()) {
-            Some(text) => Ok((text.clone(), open)),
+            Some(text) => Ok((text.clone().into_bytes(), open)),
             None => Err(format!("open() \"{key}\" failed (2: No such file or directory)")),
         }
     }
