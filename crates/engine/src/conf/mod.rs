@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::addr::{Socket, socket_addrs};
+use crate::addr::{Socket, socket_addrs, url_error};
 pub use crate::addr::{addresses, host_port, local_addr, unix_url};
 use crate::check::{DATA_BLOCKS, defined_variable, inner_context, note_inside, note_unread};
 use crate::config::Directive;
@@ -570,6 +570,11 @@ pub const REPEATED: &[&str] = &[
     "proxy_no_cache", "proxy_cache_bypass", "proxy_ignore_headers", "fastcgi_no_cache", "fastcgi_cache_bypass", "scgi_no_cache", "scgi_cache_bypass", "uwsgi_no_cache", "uwsgi_cache_bypass", "fastcgi_ignore_headers", "fastcgi_hide_header", "fastcgi_pass_header", "grpc_ignore_headers", "grpc_hide_header", "grpc_pass_header", "scgi_ignore_headers", "scgi_hide_header", "scgi_pass_header", "uwsgi_ignore_headers", "uwsgi_hide_header", "uwsgi_pass_header", "geoip_proxy",
     "imap_capabilities", "pop3_capabilities", "smtp_capabilities", "imap_auth", "pop3_auth", "smtp_auth", "protocol",
     "types", "auth_request_set", "sub_filter", "geo", "map", "split_clients", "charset_map", "limit_req_zone", "limit_req", "limit_conn_zone", "limit_conn", "set_real_ip_from", "allow", "deny", "modern_browser", "ancient_browser", "modern_browser_value", "ancient_browser_value",
+    "dav_methods", "empty_gif", "fastcgi_split_path_info", "flv", "grpc_set_header", "gzip_disable", "gzip_proxied", "mp4", "random", "stub_status", "userid_flags", "uwsgi_next_upstream", "valid_referers", "zone", "addition_types", "charset_types", "ssi_types", "sub_filter_types", "proxy_cache_methods", "proxy_cache_use_stale", "fastcgi_cache_methods", "fastcgi_cache_use_stale", "scgi_cache_methods", "scgi_cache_use_stale", "uwsgi_cache_methods", "uwsgi_cache_use_stale",
+];
+
+const JOINED: &[&str] = &[
+    "addition_types", "charset_types", "dav_methods", "early_hints", "gzip_proxied", "gzip_types", "index", "keepalive_disable", "ssi_types", "sub_filter_types", "userid_flags", "valid_referers", "proxy_next_upstream", "fastcgi_next_upstream", "grpc_next_upstream", "memcached_next_upstream", "scgi_next_upstream", "uwsgi_next_upstream", "proxy_cache_methods", "proxy_cache_use_stale", "fastcgi_cache_methods", "fastcgi_cache_use_stale", "scgi_cache_methods", "scgi_cache_use_stale", "uwsgi_cache_methods", "uwsgi_cache_use_stale",
 ];
 
 pub const COMBINED: &str =
@@ -696,21 +701,31 @@ pub struct Checked {
     pub conflicts: Vec<(String, String)>,
 }
 
-pub fn check(main: &[Directive], prefix: &Path, host: &dyn Host, mut notes: Vec<crate::config::Note>) -> (Result<Checked, Refused>, Vec<crate::config::Note>) {
-    let Read { config, journal, unprovided, mut obsolete, error, .. } = match read(main, prefix, host, Some(&mut notes)) {
+#[derive(Debug)]
+pub struct Accepted {
+    pub config: ReadConfig,
+    pub passes: HashMap<usize, PlainPass>,
+}
+
+pub fn check(main: &[Directive], prefix: &Path, host: &dyn Host, notes: Vec<crate::config::Note>) -> (Result<Checked, Refused>, Vec<crate::config::Note>) {
+    let (accepted, notes) = accept(main, prefix, host, notes);
+    (accepted.map(|Accepted { config: ReadConfig { ignored, warnings, conflicts, .. }, .. }| Checked { ignored, warnings, conflicts }), notes)
+}
+
+pub fn accept(main: &[Directive], prefix: &Path, host: &dyn Host, mut notes: Vec<crate::config::Note>) -> (Result<Accepted, Refused>, Vec<crate::config::Note>) {
+    let Read { mut config, journal, passes, unprovided, mut obsolete, error, .. } = match read(main, prefix, host, Some(&mut notes)) {
         Ok(read) => read,
         Err(refused) => return (Err(refused), notes),
     };
     note_unprovided(main, unprovided, &mut notes);
-    let ReadConfig { ignored, mut warnings, conflicts, .. } = config;
-    let checked = match journal::check(journal, error, host, &mut notes) {
-        Ok(()) => Ok(Checked { ignored, warnings, conflicts }),
+    let accepted = match journal::check(journal, error, host, &mut notes) {
+        Ok(()) => Ok(Accepted { config, passes }),
         Err(error) => {
-            warnings.append(&mut obsolete);
-            Err(Refused { error, warnings })
+            config.warnings.append(&mut obsolete);
+            Err(Refused { error, warnings: config.warnings })
         }
     };
-    (checked, notes)
+    (accepted, notes)
 }
 
 pub fn note_unprovided(main: &[Directive], names: Vec<String>, notes: &mut Vec<crate::config::Note>) {
@@ -1163,6 +1178,9 @@ impl Builder<'_> {
 
     fn pass(&self, module: PassModule, a: &str) -> Result<PlainPass, String> {
         let wrapped = |plain: &str, secure: &str| match (a.strip_prefix(plain), a.strip_prefix(secure)) { (Some(r), _) => format!("http://{r}"), (_, Some(r)) => format!("https://{r}"), _ => format!("http://{a}") };
+        let schemes: &[&str] = match module { PassModule::Grpc => &["grpc://", "grpcs://"], PassModule::Uwsgi => &["uwsgi://", "suwsgi://"], _ => &[] };
+        let rest = schemes.iter().find_map(|s| a.strip_prefix(s)).unwrap_or(a);
+        if module != PassModule::Proxy && !a.contains('$') && let Some(e) = url_error(rest, false, false) { return Err(format!("{e} in upstream \"{rest}\"")) }
         let url = match module {
             PassModule::Proxy => return self.proxy(a),
             PassModule::Fastcgi | PassModule::Memcached => return self.proxy(&format!("http://{a}")),
@@ -1198,7 +1216,7 @@ impl Builder<'_> {
             return Ok(PlainPass { host: "localhost".into(), ssl, uri, url: None, grpc: false, group: PassGroup::Unix(Addr::Unix(Path::new(path).into())) });
         }
         let (host, uri) = rest.find('/').map_or((rest, None), |i| (&rest[..i], Some(rest[i..].to_string())));
-        if host_port(host, 80).is_some_and(|(_, port)| port == 0) { return Err(format!("invalid port in upstream \"{rest}\"")); }
+        if let Some(e) = url_error(rest, true, false) { return Err(format!("{e} in upstream \"{rest}\"")); }
         let implicit = || {
             let (name, port) = host_port(host, if ssl { 443 } else { 80 }).ok_or(())?;
             let key = format!("{}:{port}", name.to_ascii_lowercase());
@@ -1248,9 +1266,19 @@ pub fn port_refused(name: &str, port: &str) -> String {
     format!("upstream \"{name}\" may not have port {}", port.parse::<u16>().map_or_else(|_| port.to_string(), |p| p.to_string()))
 }
 
+fn joined(before: &[Directive], d: &Directive) -> Option<Directive> {
+    if !JOINED.contains(&d.name.as_str()) || !before.iter().any(|b| b.name == d.name) { return None }
+    let args = before.iter().filter(|b| b.name == d.name).chain([d]).flat_map(|b| b.args.iter().cloned()).collect();
+    Some(Directive { args, ..d.clone() })
+}
+
 pub fn once(before: &[Directive], d: &Directive) -> Result<(), String> {
+    once_in(before, d, &[])
+}
+
+pub fn once_in(before: &[Directive], d: &Directive, single: &[&str]) -> Result<(), String> {
     let off = (d.name == "proxy_redirect" || d.name.starts_with("proxy_cookie_")) && before.iter().any(|b| b.name == d.name && b.args == ["off"]);
-    if !off && REPEATED.contains(&d.name.as_str()) { return Ok(()) }
+    if !off && REPEATED.contains(&d.name.as_str()) && !single.contains(&d.name.as_str()) { return Ok(()) }
     if d.name.starts_with("map_hash_") && before.iter().any(|b| b.name == "map") { return Err(format!("\"{}\" directive is duplicate in {}", d.name, d.at)) }
     let other = match d.name.as_str() { "root" => "alias", "alias" => "root", _ => "" };
     let field = |n: &str| match n { "proxy_downstream_buffer" | "proxy_upstream_buffer" => "proxy_buffer_size", _ => n }.to_string();

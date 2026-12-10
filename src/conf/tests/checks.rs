@@ -405,3 +405,58 @@ fn a_page_is_answered_as_the_command_line_except_for_what_it_cannot_look_at() {
     assert!(failed.is_empty(), "{} differ\n{}", failed.len(), failed.iter().take(10).cloned().collect::<Vec<_>>().join("\n"));
     assert!(same > 2000 && looked < 100, "{same} same, {looked} looked up");
 }
+
+#[test]
+fn repeated_directives_keep_every_line() {
+    let read = |lines: &str| build_text(&format!("http {{ server {{ listen 127.0.0.1:8080; location / {{ {lines} }} }} }}")).map(|c| c.servers[0].locations[0].level.clone()).unwrap();
+    let l = read("gzip_types text/css; gzip_types text/xml; gzip_proxied expired; gzip_proxied auth; gzip_disable a; gzip_disable b; ssi_types a/a; ssi_types b/b; addition_types a/a; addition_types b/b; sub_filter_types a/a; sub_filter_types b/b; charset_types a/a; charset_types b/b;");
+    assert_eq!(l.gzip_types, ["text/css", "text/xml"]);
+    assert_eq!(l.gzip_proxied, read("gzip_proxied expired auth;").gzip_proxied);
+    assert_eq!(l.gzip_disable.len(), 2);
+    for types in [&l.ssi_types, &l.addition_types, &l.sub_filter_types, l.charset_types.as_ref().unwrap()] { assert_eq!(*types, ["a/a", "b/b"]); }
+    let l = read("proxy_cache_methods POST; proxy_cache_methods GET; fastcgi_cache_methods POST; fastcgi_cache_methods GET; scgi_cache_methods POST; scgi_cache_methods GET; uwsgi_cache_methods POST; uwsgi_cache_methods GET;");
+    assert_eq!([l.proxy_cache_post, l.fastcgi_cache_post, l.scgi_cache_post, l.uwsgi_cache_post], [true; 4]);
+    let l = read("proxy_cache_use_stale error; proxy_cache_use_stale timeout; fastcgi_cache_use_stale error; fastcgi_cache_use_stale timeout; scgi_cache_use_stale error; scgi_cache_use_stale timeout; uwsgi_cache_use_stale error; uwsgi_cache_use_stale timeout;");
+    for stale in [&l.proxy_cache_use_stale, &l.fastcgi_cache_use_stale, &l.scgi_cache_use_stale, &l.uwsgi_cache_use_stale] { assert_eq!(*stale, ["error", "timeout"]); }
+    let l = read("proxy_next_upstream error; proxy_next_upstream timeout; uwsgi_next_upstream error; uwsgi_next_upstream timeout; fastcgi_next_upstream off; fastcgi_next_upstream error; index a; index b; dav_methods PUT; dav_methods DELETE; userid_flags secure; userid_flags httponly;");
+    assert_eq!((l.proxy_next_upstream, l.uwsgi_next_upstream.0, l.fastcgi_next_upstream.len(), l.index.len()), (vec!["error".to_string(), "timeout".into()], vec!["error".to_string(), "timeout".into()], 0, 2));
+    assert_eq!(l.dav_methods, read("dav_methods PUT DELETE;").dav_methods);
+    assert!(l.userid.secure && l.userid.httponly);
+    let l = read("valid_referers none; valid_referers blocked;");
+    assert!(l.referers.is_some_and(|r| r.none && r.blocked));
+    read("grpc_set_header A a; grpc_set_header B b; stub_status; stub_status; empty_gif; empty_gif; flv; flv; mp4; mp4;");
+    assert!(build_text("http { upstream u { server 127.0.0.1:1; random two; random; zone a 1m; zone b 1m; } }").is_ok());
+}
+
+#[test]
+fn directives_repeated_only_in_http() {
+    for (conf, name) in [
+        ("stream { proxy_next_upstream on; proxy_next_upstream on; }", "proxy_next_upstream"),
+        ("stream { server { listen 127.0.0.1:9000; return a; return b; } }", "return"),
+        ("mail { server_name a; server_name b; }", "server_name"),
+        ("stream { upstream u { server 127.0.0.1:1; resolver 127.0.0.1; resolver 127.0.0.1; } }", "resolver"),
+    ] {
+        assert_eq!(build_text(conf).unwrap_err(), format!("\"{name}\" directive is duplicate in t.conf:1"));
+    }
+}
+
+#[test]
+fn ports_that_are_not_numbers() {
+    for port in ["x", "0", "70000"] {
+        let a = format!("127.0.0.1:{port}");
+        for pass in ["grpc_pass ", "fastcgi_pass ", "scgi_pass ", "uwsgi_pass ", "memcached_pass ", "proxy_pass http://", "grpc_pass grpcs://"] {
+            assert_eq!(build_text(&format!("http {{ server {{ location / {{ {pass}{a}; }} }} }}")).unwrap_err(), format!("invalid port in upstream \"{a}\" in t.conf:1"));
+        }
+        for (conf, what) in [
+            (format!("http {{ upstream u {{ server {a}; }} }}"), format!("upstream \"{a}\"")),
+            (format!("stream {{ upstream u {{ server {a}; }} }}"), format!("upstream \"{a}\"")),
+            (format!("stream {{ server {{ listen 127.0.0.1:9000; proxy_pass {a}; }} }}"), format!("upstream \"{a}\"")),
+            (format!("stream {{ server {{ listen 127.0.0.1:9000; pass {a}; }} }}"), format!("\"{a}\" of the \"pass\" directive")),
+            (format!("http {{ server {{ listen {a}; }} }}"), format!("\"{a}\" of the \"listen\" directive")),
+            (format!("http {{ access_log syslog:server={a}; }}"), format!("syslog server \"{a}\"")),
+            (format!("mail {{ auth_http http://{a}/x; }}"), format!("auth_http \"{a}/x\"")),
+        ] {
+            assert_eq!(build_text(&conf).unwrap_err(), format!("invalid port in {what} in t.conf:1"));
+        }
+    }
+}

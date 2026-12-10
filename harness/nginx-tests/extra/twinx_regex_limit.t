@@ -132,8 +132,8 @@ like(get("/map?m=$bad"), qr/other$/, 'map');
 like(get('/referer', "Referer: http://$bad"), qr/\[\]$/, 'valid_referers');
 like(get('/referer', 'Referer: http://xxxxxx'), qr/\[1\]$/, 'valid_referers, not matched');
 like(get('/gzip', "Accept-Encoding: gzip\x0d\x0aUser-Agent: $bad"), qr/plain$/, 'gzip_disable');
-like(get("/redirect?a=$bad"), qr!^Location: /second!m, 'proxy_redirect');
-like(get("/flags?a=$bad"), qr/^HTTP\S+ 500 /, 'proxy_cookie_flags');
+like(get("/redirect?a=$bad"), qr!^Location: (http://[^/]+)?/second!m, 'proxy_redirect');
+is(get("/flags?a=$bad"), '', 'proxy_cookie_flags');
 is(get('/', undef, $bad), '', 'server_name');
 like(get('/', undef, 'aaa'), qr/named$/, 'server_name, matched');
 

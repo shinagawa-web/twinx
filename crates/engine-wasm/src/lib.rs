@@ -421,7 +421,7 @@ fn check_files(files_json: &str, main: &str) -> Result<report::Report, String> {
 }
 
 pub fn check_json(files_json: &str, main: &str) -> String {
-    let report = check_files(files_json, main).unwrap_or_else(|e| report::Report { included: 0, wrapped: false, error: Some(Said { message: e, at: None }), notes: Vec::new(), ignored: Vec::new(), warnings: Vec::new(), conflicts: Vec::new(), refused: true });
+    let report = check_files(files_json, main).unwrap_or_else(|e| report::Report { included: 0, wrapped: None, error: Some(Said { message: e, at: None }), notes: Vec::new(), ignored: Vec::new(), warnings: Vec::new(), conflicts: Vec::new(), refused: true });
     let notes: Vec<String> = report
         .notes
         .iter()
@@ -439,7 +439,7 @@ pub fn check_json(files_json: &str, main: &str) -> String {
         list(&report.ignored),
         list(&report.conflicts),
         report.refused,
-        report.wrapped
+        report.wrapped.is_some()
     )
 }
 

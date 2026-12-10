@@ -154,18 +154,20 @@ impl Builder<'_> {
 
     pub fn level(&mut self, block: &[Directive], ctx: u16, level: &mut ReadLevel) -> Result<(), String> {
         if self.analysis { level.take_skipped(block, &self.skips) }
+        let joined: HashMap<usize, Directive> = block.iter().enumerate().filter_map(|(i, d)| Some((i, joined(&block[..i], d)?))).collect();
         let mut limit = None;
         let mut p = Pending::default();
         for (i, d) in block.iter().enumerate() {
             self.check(d, ctx)?;
             once(&block[..i], d)?;
+            let j = joined.get(&i).unwrap_or(d);
             if self.analysis {
                 let named = |name: &str| conf_command_file(name);
                 let file = if d.name.ends_with("ssl_conf_command") { d.args.get(1).filter(|_| named(&d.args[0])) } else { d.args.first().filter(|_| TLS_FILES.contains(&d.name.as_str())) };
                 if let Some(file) = file.filter(|f| !f.contains('$')) { self.note(&d.at, format!("{} \"{file}\" not loaded", d.name)) }
             }
             let at = |e: String| format!("{e} in {}", d.at);
-            if self.ssl_directive(block, i, d, ctx, level, &mut p)? || self.proxy_directive(block, i, d, ctx, level, &mut p)? || self.backends_directive(block, i, d, ctx, level, &mut p)? || self.cache_directive(block, i, d, ctx, level, &mut p)? || self.rewrite_directive(block, i, d, ctx, level, &mut p)? || self.location_directive(block, i, d, ctx, level, &mut p)? || self.access_directive(block, i, d, ctx, level, &mut p)? || self.log_directive(block, i, d, ctx, level, &mut p)? || self.gzip_directive(block, i, d, ctx, level, &mut p)? || self.http2_directive(block, i, d, ctx, level, &mut p)? || self.quic_directive(block, i, d, ctx, level, &mut p)? || self.ssi_directive(block, i, d, ctx, level, &mut p)? || self.filter_directive(block, i, d, ctx, level, &mut p)? || self.charset_directive(block, i, d, ctx, level, &mut p)? || self.dav_directive(block, i, d, ctx, level, &mut p)? || self.mirror_directive(block, i, d, ctx, level, &mut p)? || self.media_directive(block, i, d, ctx, level, &mut p)? || self.http_directive(block, i, d, ctx, level, &mut p)? { continue; }
+            if self.ssl_directive(block, i, j, ctx, level, &mut p)? || self.proxy_directive(block, i, j, ctx, level, &mut p)? || self.backends_directive(block, i, j, ctx, level, &mut p)? || self.cache_directive(block, i, j, ctx, level, &mut p)? || self.rewrite_directive(block, i, j, ctx, level, &mut p)? || self.location_directive(block, i, j, ctx, level, &mut p)? || self.access_directive(block, i, j, ctx, level, &mut p)? || self.log_directive(block, i, j, ctx, level, &mut p)? || self.gzip_directive(block, i, j, ctx, level, &mut p)? || self.http2_directive(block, i, j, ctx, level, &mut p)? || self.quic_directive(block, i, j, ctx, level, &mut p)? || self.ssi_directive(block, i, j, ctx, level, &mut p)? || self.filter_directive(block, i, j, ctx, level, &mut p)? || self.charset_directive(block, i, j, ctx, level, &mut p)? || self.dav_directive(block, i, j, ctx, level, &mut p)? || self.mirror_directive(block, i, j, ctx, level, &mut p)? || self.media_directive(block, i, j, ctx, level, &mut p)? || self.http_directive(block, i, j, ctx, level, &mut p)? { continue; }
             match d.name.as_str() {
                 "limit_except" => {
                     const METHODS: &[&str] = &["GET", "HEAD", "POST", "PUT", "DELETE", "MKCOL", "COPY", "MOVE", "OPTIONS", "PROPFIND", "PROPPATCH", "LOCK", "UNLOCK", "PATCH"];

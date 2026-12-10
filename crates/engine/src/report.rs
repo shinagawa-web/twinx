@@ -2,7 +2,9 @@ use std::path::Path;
 
 use crate::conf;
 use crate::config::{Directive, Files, Note, Notes, read_noting};
+use crate::directive_checks::{nginx_command, nginx_has};
 use crate::host::Host;
+use crate::nginx_directives::Context;
 use crate::refused::Refused;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,7 +36,7 @@ impl std::fmt::Display for Said {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Report {
     pub included: usize,
-    pub wrapped: bool,
+    pub wrapped: Option<&'static str>,
     pub error: Option<Said>,
     pub notes: Vec<Note>,
     pub ignored: Vec<Said>,
@@ -45,20 +47,33 @@ pub struct Report {
 
 pub struct Analysis<T> {
     pub included: usize,
-    pub wrapped: bool,
+    pub wrapped: Option<&'static str>,
     pub answer: Result<T, Refused>,
     pub notes: Vec<Note>,
 }
 
 pub fn check(text: &[u8], file: &Path, files: &impl Files, host: &dyn Host) -> Report {
-    let Analysis { included, wrapped, answer, notes } = analyze(text, file, files, host, conf::check);
+    let Analysis { included, wrapped, answer, mut notes } = analyze(text, file, files, host, conf::check);
     let said = |list: Vec<String>| list.into_iter().map(Said::from).collect::<Vec<_>>();
     let (error, ignored, warnings, conflicts) = match answer {
         Ok(c) => (None, said(c.ignored), said(c.warnings), c.conflicts.into_iter().map(|(at, what)| Said::from(format!("{what} in {at}"))).collect()),
         Err(r) => (Some(Said::from(r.error)), Vec::new(), said(r.warnings), Vec::new()),
     };
+    if let Some(block) = wrapped && error.as_ref().is_some_and(|e| e.message.ends_with("\" directive is not allowed here")) {
+        notes.insert(0, Note { at: format!("{}:1", file.display()), what: read_inside(block) });
+    }
     let refused = error.is_some() || notes.iter().any(refuses);
     Report { included, wrapped, error, notes, ignored, warnings, conflicts, refused }
+}
+
+pub fn read_inside(block: &str) -> String {
+    format!("read as the inside of \"{block}\": the file has no http, events, stream or mail block")
+}
+
+fn wrapping(main: &[Directive]) -> Option<&'static str> {
+    if main.iter().any(|d| ["http", "events", "stream", "mail"].contains(&d.name.as_str())) { return None }
+    let in_server = |d: &Directive| !nginx_has(&d.name) || nginx_command(&d.name, Context::HttpServer).is_some();
+    Some(if main.iter().any(|d| d.name == "location") && main.iter().all(in_server) { "server" } else { "http" })
 }
 
 fn refuses(note: &Note) -> bool {
@@ -70,15 +85,19 @@ pub fn analyze<T>(text: &[u8], file: &Path, files: &impl Files, host: &dyn Host,
     let mut notes = Notes::taking();
     let parsed = match read_noting(text, file, dir, files, &mut notes) {
         Ok(p) => p,
-        Err(e) => return Analysis { included: 0, wrapped: false, answer: Err(e.into()), notes: notes.into_vec() },
+        Err(e) => return Analysis { included: 0, wrapped: None, answer: Err(e.into()), notes: notes.into_vec() },
     };
     let included = parsed.read.len();
     let mut main = parsed.directives;
-    let wrapped = !main.iter().any(|d| d.name == "http" || d.name == "events");
-    if wrapped {
+    let wrapped = wrapping(&main);
+    if wrapped.is_some() || !main.iter().any(|d| d.name == "http" || d.name == "events") {
         let at = format!("{}:1", file.display());
         let block = |name: &str, inner| Directive { name: name.into(), args: Vec::new(), block: Some(inner), at: at.clone(), end: at.clone() };
-        main = vec![block("events", Vec::new()), block("http", main)];
+        match wrapped {
+            Some("server") => main = vec![block("events", Vec::new()), block("http", vec![block("server", main)])],
+            Some(_) => main = vec![block("events", Vec::new()), block("http", main)],
+            None => main.push(block("events", Vec::new())),
+        }
     }
     let (answer, notes) = read(&main, dir, host, notes.into_vec());
     Analysis { included, wrapped, answer, notes }
@@ -101,11 +120,28 @@ mod tests {
     #[test]
     fn a_file_without_http_or_events_is_read_as_an_http_block() {
         let site = "server {\nlisten 127.0.0.1:8080;\n}\n";
-        let clean = Report { included: 0, wrapped: true, error: None, notes: Vec::new(), ignored: Vec::new(), warnings: Vec::new(), conflicts: Vec::new(), refused: false };
+        let clean = Report { included: 0, wrapped: Some("http"), error: None, notes: Vec::new(), ignored: Vec::new(), warnings: Vec::new(), conflicts: Vec::new(), refused: false };
         assert_eq!(checked(site, Vec::new()), clean);
-        assert_eq!(checked("events { }\nhttp {\ninclude a.conf;\n}\n", vec![("/c/a.conf", site)]), Report { included: 1, wrapped: false, ..clean });
+        assert_eq!(checked("events { }\nhttp {\ninclude a.conf;\n}\n", vec![("/c/a.conf", site)]), Report { included: 1, wrapped: None, ..clean });
         let refused = checked("server {\nlisten 127.0.0.1:8080;\n}\nproxy_timeout 1s;\n", Vec::new());
-        assert_eq!((refused.wrapped, refused.refused, refused.error), (true, true, Some(said("\"proxy_timeout\" directive is not allowed here", "/c/t.conf", 4))));
+        assert_eq!((refused.wrapped, refused.refused, refused.error), (Some("http"), true, Some(said("\"proxy_timeout\" directive is not allowed here", "/c/t.conf", 4))));
+        assert_eq!(refused.notes, [Note { at: "/c/t.conf:1".into(), what: "read as the inside of \"http\": the file has no http, events, stream or mail block".into() }]);
+    }
+
+    #[test]
+    fn a_file_of_locations_is_read_as_a_server_block() {
+        let report = checked("location / {\nreturn 204;\n}\nclient_max_body_size 1m;\n", Vec::new());
+        assert_eq!((report.wrapped, report.error, report.notes), (Some("server"), None, Vec::new()));
+        let mixed = checked("location / {\nreturn 204;\n}\nserver {\nlisten 127.0.0.1:8080;\n}\n", Vec::new());
+        assert_eq!((mixed.wrapped, mixed.error, mixed.notes.len()), (Some("http"), Some(said("\"location\" directive is not allowed here", "/c/t.conf", 1)), 1));
+    }
+
+    #[test]
+    fn a_file_with_stream_or_mail_is_a_main_file() {
+        for text in ["stream {\nserver {\nlisten 127.0.0.1:9000;\nreturn a;\n}\n}\n", "mail {\nserver_name a;\n}\n"] {
+            let report = checked(text, Vec::new());
+            assert_eq!((report.wrapped, report.error, report.refused), (None, None, false), "{text}");
+        }
     }
 
     #[test]

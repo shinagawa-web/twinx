@@ -1451,7 +1451,10 @@ impl Run for Plain {
     fn log_at(_: &LevelOf<Plain>, _: &Request, _: &str, _: &str) {}
     fn tested(level: &LevelOf<Plain>, r: &Request, p: &std::path::Path) -> std::io::Result<std::fs::Metadata> {
         unlinked(level, r, p, libc::O_PATH)?;
-        std::fs::metadata(p)
+        match level.open_file_cache_params {
+            None => std::fs::metadata(p),
+            Some(_) => { unlinked(level, r, p, libc::O_RDONLY | libc::O_NONBLOCK)?; nonblocking(p).map(|o| o.1) }
+        }
     }
 }
 
@@ -4759,7 +4762,7 @@ fn location_headers(r: &Request, level: &Level, resp: &mut Response) {
             Ok(cookie) => if let Some(cookie) = cookie { h.1 = cookie; },
             Err(failed) => {
                 log_at(level, r, "alert", &failed.0, "");
-                *resp = Response { upstream: std::mem::take(&mut resp.upstream), ..special(500) };
+                *resp = Response { upstream: std::mem::take(&mut resp.upstream), logged: Some(resp.status), ..special(CLOSED) };
                 return
             }
         }

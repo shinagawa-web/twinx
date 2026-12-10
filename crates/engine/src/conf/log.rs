@@ -20,7 +20,10 @@ pub fn syslog(host: &dyn Host, params: &str, access: bool, analysis: bool) -> Re
     for p in params.split_terminator(',') {
         let (name, value) = p.split_once('=').unwrap_or((p, ""));
         match name {
-            "server" => server = Some(value),
+            "server" => {
+                if let Some(e) = crate::addr::url_error(value, false, false) { return Err(format!("{e} in syslog server \"{value}\"")) }
+                server = Some(value);
+            }
             "facility" => s.facility = FACILITIES.iter().position(|f| *f == value).ok_or_else(|| format!("unknown syslog facility \"{value}\""))?,
             "severity" => s.severity = Some(LEVELS.iter().position(|l| *l == value).map(|i| 7 - i).ok_or_else(|| format!("unknown syslog severity \"{value}\""))?).filter(|_| access).or(s.severity),
             "tag" if value.len() > 32 || !value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => return Err(format!("syslog \"tag\" {}", if value.len() > 32 { "length exceeds 32" } else { "only allows alphanumeric characters and underscore" })),

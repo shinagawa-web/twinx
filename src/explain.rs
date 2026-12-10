@@ -1,8 +1,12 @@
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 
-use crate::conf::{Condition, Config, Fallback, Level, LevelMethods, Location, Match, Server, ServerName};
+use crate::conf::{Condition, Fallback, LevelMethods, Match, ServerName};
 use crate::http::{Pass, Script, Stop};
 use crate::vars::{Part, Render, Sent, Var};
+use twinx_engine::addr::Socket;
+use twinx_engine::conf::{Accepted, ReadConfig, ReadLevel, ReadLocation, ReadServer};
+use twinx_engine::pass::PlainPass;
 use twinx_engine::route;
 
 pub const USAGE: &str = "usage: twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...]
@@ -209,27 +213,27 @@ fn url(u: &str) -> Result<(&str, &str, u16, String), String> {
     Ok((authority, host, port, target))
 }
 
-fn listen(config: &Config, host: &str, port: u16) -> Result<SocketAddr, String> {
-    let on: Vec<SocketAddr> = config.servers.iter().flat_map(|s| s.listen.iter().copied()).filter(|a| a.port() == port).collect();
+fn listen<'a>(config: &'a ReadConfig, host: &str, port: u16) -> Result<(&'a Socket, SocketAddr), String> {
+    let on: Vec<(&Socket, SocketAddr)> = config.servers.iter().flat_map(|s| &s.listen).map(|a| (a, crate::unix::of(a))).filter(|(_, a)| a.port() == port).collect();
     let ip = host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().ok();
-    let exact = ip.and_then(|ip| on.iter().find(|a| a.ip() == ip));
-    exact.or_else(|| on.iter().find(|a| a.ip().is_unspecified())).or_else(|| on.first()).copied().ok_or_else(|| format!("no server listens on port {port}"))
+    let exact = ip.and_then(|ip| on.iter().find(|(_, a)| a.ip() == ip));
+    exact.or_else(|| on.iter().find(|(_, a)| a.ip().is_unspecified())).or_else(|| on.first()).copied().ok_or_else(|| format!("no server listens on port {port}"))
 }
 
-pub fn explain(config: &Config, ask: &Ask) -> Result<Vec<String>, String> {
+pub fn explain(Accepted { config, passes }: &Accepted, ask: &Ask) -> Result<Vec<String>, String> {
     let (authority, host, port, target) = url(&ask.url)?;
-    let listen = listen(config, host, port)?;
+    let (on, listen) = listen(config, host, port)?;
     let names = crate::vars::Names { user: config.user_variables.clone(), captures: config.capture_variables.clone(), ..Default::default() };
     let given_host = ask.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("host"));
     let mut head = format!("{} {target} HTTP/1.1\r\n", ask.method);
     if !given_host { head += &format!("Host: {authority}\r\n") }
     ask.headers.iter().for_each(|(n, v)| head += &format!("{n}: {v}\r\n"));
     head += "\r\n";
-    let (server, location, mut r) = crate::http::route(config, &listen, listen, &head).map_err(|status| format!("the request is answered with status {status}"))?;
-    if config.servers.iter().any(|s| s.ssl.contains(&listen)) { r.ssl = Some(Default::default()) }
+    let (server, location, mut r) = crate::http::route(config, on, listen, &head).map_err(|status| format!("the request is answered with status {status}"))?;
+    if config.servers.iter().any(|s| s.ssl.contains(on)) { r.ssl = Some(Default::default()) }
     let mut location = location.map(|i| &server.locations[i]);
     let mut lines = vec![server_line(server)];
-    lines.extend(default_line(config, listen, r.host.as_deref()));
+    lines.extend(default_line(config, on, listen, r.host.as_deref()));
     lines.push(location_line(location));
     let mut to = std::borrow::Cow::Owned(r);
     let (mut ended, mut moved) = (false, false);
@@ -278,8 +282,8 @@ pub fn explain(config: &Config, ask: &Ask) -> Result<Vec<String>, String> {
         let target = if let Some((name, path)) = crate::http::tried_file(tf, lv, &to) {
             lines.push(format!("{head} {name} (file {})", path.display()));
             to.to_mut().uri = name;
-            let passes = lv.proxy.is_some() || lv.skipped_here("fastcgi_pass").next().is_some();
-            match crate::http::index_target(lv, &to, &path).filter(|_| to.uri.ends_with('/') && !passes) {
+            let passed = lv.proxy_id.is_some() || lv.skipped_here("fastcgi_pass").next().is_some();
+            match crate::http::index_target(lv, &to, &path).filter(|_| to.uri.ends_with('/') && !passed) {
                 Some(target) => { lines.push(format!("index -> {target}")); target }
                 None => break,
             }
@@ -308,7 +312,7 @@ pub fn explain(config: &Config, ask: &Ask) -> Result<Vec<String>, String> {
     let denied = ended || access.as_ref().is_some_and(|a| a.ends_with("status=403"));
     lines.extend(access);
     if !denied {
-        lines.extend(location.zip(level).map_or_else(Vec::new, |(l, level)| proxy_lines(l, level, r, moved, tried)));
+        lines.extend(location.zip(level).map_or_else(Vec::new, |(l, level)| proxy_lines(passes, l, level, r, moved, tried)));
         lines.extend(level.map_or_else(Vec::new, |level| fastcgi_lines(&names, level, r)));
         lines.extend(location.zip(level).map_or_else(Vec::new, |(l, level)| file_lines(l, level, r)));
     }
@@ -316,7 +320,7 @@ pub fn explain(config: &Config, ask: &Ask) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
-fn location_line(location: Option<&Location>) -> String {
+fn location_line(location: Option<&ReadLocation>) -> String {
     location.map_or_else(|| "location none".to_string(), |l| format!("location {} {}", l.at, l.args.join(" ")))
 }
 
@@ -329,15 +333,15 @@ pub(crate) fn unknown(cond: &Condition, r: &crate::vars::Request) -> bool {
     vars.iter().any(|t| t.0.iter().any(|p| matches!(p, Part::Var(v) if later(v, r))))
 }
 
-fn access_line(level: &Level) -> Option<String> {
+fn access_line(level: &ReadLevel) -> Option<String> {
     let (net, _) = level.access.first()?;
     if net.is_some() || level.satisfy_any { return Some("access unevaluated".into()) }
     crate::http::denied(level, IpAddr::from([127, 0, 0, 1])).then(|| "access status=403".into())
 }
 
-fn proxy_lines(l: &Location, level: &Level, r: &crate::vars::Request, moved: bool, tried: bool) -> Vec<String> {
-    let (Some(p), Some(w)) = (&level.proxy, &level.proxy_pass) else { return Vec::new() };
-    let p = Pass::from(&**p);
+fn proxy_lines(passes: &HashMap<usize, PlainPass>, l: &ReadLocation, level: &ReadLevel, r: &crate::vars::Request, moved: bool, tried: bool) -> Vec<String> {
+    let (Some(p), Some(w)) = (level.proxy_id.and_then(|id| passes.get(&id)), &level.proxy_pass) else { return Vec::new() };
+    let p = Pass::from(p);
     if p.url.is_some_and(|u| u.0.iter().any(|p| matches!(p, Part::Var(v) if later(v, r)))) {
         let mut lines = vec![format!("upstream {} unevaluated {}", w.at, w.value), format!("uri {} unevaluated", w.at)];
         lines.extend(proxy_header_lines(level, r, None));
@@ -358,8 +362,8 @@ fn proxy_lines(l: &Location, level: &Level, r: &crate::vars::Request, moved: boo
     lines
 }
 
-fn file_lines(l: &Location, level: &Level, r: &crate::vars::Request) -> Vec<String> {
-    if level.proxy.is_some() || level.fastcgi.is_some() || level.memcached.is_some() || level.try_files.is_some() { return Vec::new() }
+fn file_lines(l: &ReadLocation, level: &ReadLevel, r: &crate::vars::Request) -> Vec<String> {
+    if level.proxy_id.is_some() || level.fastcgi_id.is_some() || level.memcached_id.is_some() || level.try_files.is_some() { return Vec::new() }
     let mut lines = vec![match &level.root_written {
         Some((name, w)) => format!("{name} {} {}", w.at, w.value),
         None => format!("root default {}", level.root.display()),
@@ -382,7 +386,7 @@ fn file_lines(l: &Location, level: &Level, r: &crate::vars::Request) -> Vec<Stri
     lines
 }
 
-fn proxy_header_lines(level: &Level, r: &crate::vars::Request, host: Option<String>) -> Vec<String> {
+fn proxy_header_lines(level: &ReadLevel, r: &crate::vars::Request, host: Option<String>) -> Vec<String> {
     let known = host.is_some();
     let sent = Sent { proxy_host: host.clone(), ..Sent::default() };
     let values = crate::http::proxy_set_headers(level, r, &sent);
@@ -402,7 +406,7 @@ fn proxy_header_lines(level: &Level, r: &crate::vars::Request, host: Option<Stri
     lines
 }
 
-fn fastcgi_lines(names: &crate::vars::Names, level: &Level, r: &crate::vars::Request) -> Vec<String> {
+fn fastcgi_lines(names: &crate::vars::Names, level: &ReadLevel, r: &crate::vars::Request) -> Vec<String> {
     let Some(pass) = level.skipped_here("fastcgi_pass").next() else { return Vec::new() };
     let mut lines = vec![format!("fastcgi {}:{} {}", pass.file, pass.line, pass.args.join(" "))];
     let split = level.skipped_inherited("fastcgi_split_path_info").last().and_then(|s| twinx_engine::pattern::Regex::new(s.args.first()?, false).ok());
@@ -461,7 +465,7 @@ fn evaluate(value: &str, known: &dyn Fn(&str) -> Option<String>) -> Option<Strin
     Some(out)
 }
 
-fn header_lines(level: &Level, r: &crate::vars::Request) -> Vec<String> {
+fn header_lines(level: &ReadLevel, r: &crate::vars::Request) -> Vec<String> {
     level.add_header.iter().map(|(name, value, always, written)| {
         let when = if *always { "always" } else { ADDED_FOR };
         match value.0.iter().any(|p| matches!(p, Part::Var(v) if later(v, r))) {
@@ -480,15 +484,15 @@ fn later(v: &Var, r: &crate::vars::Request) -> bool {
         | Var::ProxyHost | Var::ProxyPort | Var::RequestFilename | Var::RealpathRoot | Var::Set(..))
 }
 
-fn default_line(config: &Config, listen: SocketAddr, host: Option<&str>) -> Option<String> {
-    if !matches!(route::named(config, &listen, host), Ok(None)) { return None }
-    let server = route::default_server(config, &listen);
-    let by = server.defaults_at.iter().find(|(a, _)| *a == listen).map_or_else(|| format!("implicit {listen} (the first server there)"), |(_, at)| format!("{at} {listen}"));
+fn default_line(config: &ReadConfig, on: &Socket, listen: SocketAddr, host: Option<&str>) -> Option<String> {
+    if !matches!(route::named(config, on, host), Ok(None)) { return None }
+    let server = route::default_server(config, on);
+    let by = server.defaults_at.iter().find(|(a, _)| a == on).map_or_else(|| format!("implicit {listen} (the first server there)"), |(_, at)| format!("{at} {listen}"));
     Some(format!("default_server {by}: no server_name matched \"{}\"", host.unwrap_or_default()))
 }
 
-fn server_line(s: &Server) -> String {
-    let listen: Vec<String> = s.listen.iter().map(|a| if s.defaults.contains(a) { format!("{a} default_server") } else { a.to_string() }).collect();
+fn server_line(s: &ReadServer) -> String {
+    let listen: Vec<String> = s.listen.iter().map(|a| format!("{}{}", crate::unix::of(a), if s.defaults.contains(a) { " default_server" } else { "" })).collect();
     let mut names: Vec<String> = s.names.iter().map(|n| match n {
         ServerName::Exact(n) if n.is_empty() => "\"\"".to_string(),
         ServerName::Exact(n) => n.clone(),
@@ -504,12 +508,21 @@ fn server_line(s: &Server) -> String {
 mod tests {
     use super::*;
 
+    fn accepted(text: &str) -> Result<Accepted, String> {
+        let main = crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap();
+        let dir = std::env::temp_dir();
+        let built = crate::conf::analyze(&main, &dir, &crate::host::Os, Vec::new()).0.map_err(|r| r.error);
+        let accepted = twinx_engine::conf::accept(&main, &dir, &crate::host::Os, Vec::new()).0.map_err(|r| r.error);
+        assert_eq!(accepted.as_ref().err(), built.as_ref().err());
+        accepted
+    }
+
     fn explained(conf: &str, method: &str, url: &str, headers: &[&str]) -> Vec<String> {
         explained_all(conf, method, url, headers).into_iter().filter(|l| !l.starts_with("default_server ")).collect()
     }
 
     fn explained_all(conf: &str, method: &str, url: &str, headers: &[&str]) -> Vec<String> {
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }}\nhttp {{\n{conf}\n}}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = accepted(&format!("events {{ }}\nhttp {{\n{conf}\n}}")).unwrap();
         let mut list = vec![method.to_string(), url.to_string()];
         headers.iter().for_each(|h| list.extend(["-H".to_string(), h.to_string()]));
         explain(&config, &ask(&list).unwrap()).unwrap()
@@ -716,7 +729,7 @@ mod tests {
 
     fn fastcgi_of(conf: &str, url: &str, headers: &[&str]) -> Vec<String> {
         let text = format!("events {{ }}\nhttp {{\nserver {{ listen 127.0.0.1:8080;\n{conf}\n}}\n}}");
-        let config = crate::conf::analyze(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir(), &crate::host::Os, Vec::new()).0.map_err(|r| r.error);
+        let config = accepted(&text);
         let mut list = vec!["GET".to_string(), url.to_string()];
         headers.iter().for_each(|h| list.extend(["-H".to_string(), h.to_string()]));
         explain(&config.unwrap(), &ask(&list).unwrap()).unwrap().into_iter().filter(|l| l.starts_with("fastcgi")).collect()
@@ -748,7 +761,7 @@ mod tests {
         let conf = format!("root {};\nlocation / {{\ntry_files $uri $uri/ /index.php?$args;\n}}\nlocation ~ \\.php$ {{\nfastcgi_param Q $query_string;\nfastcgi_param U $uri;\nfastcgi_pass 127.0.0.1:9000;\n}}\nlocation /s/ {{\ntry_files $uri =404;\n}}", dir.display());
         let run = |conf: &str, url: &str| {
             let text = format!("events {{ }}\nhttp {{\nserver {{ listen 127.0.0.1:8080;\n{conf}\n}}\n}}");
-            let config = crate::conf::analyze(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir(), &crate::host::Os, Vec::new()).0.map_err(|r| r.error);
+            let config = accepted(&text);
             explain(&config.unwrap(), &ask(&["GET".to_string(), url.to_string()]).unwrap()).unwrap()[1..].iter().filter(|l| !l.starts_with("default_server ")).cloned().collect::<Vec<_>>()
         };
         let tf = "try_files t:6 $uri $uri/ /index.php?$args ->";
@@ -770,6 +783,20 @@ mod tests {
     }
 
     #[test]
+    fn looks_for_a_file_as_serving_does_with_and_without_open_file_cache() {
+        let dir = std::env::temp_dir().join(format!("twinx-explain-ofc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a"), "a").unwrap();
+        for cache in ["", "open_file_cache max=10;"] {
+            let conf = format!("server {{ listen 127.0.0.1:8080; root {}; {cache}\nlocation / {{\ntry_files $uri =404;\n}}\n}}", dir.display());
+            let tried = |url: &str| explained(&conf, "GET", url, &[])[2].clone();
+            assert_eq!(tried("http://a:8080/a"), format!("try_files t:5 $uri =404 -> /a (file {}/a)", dir.display()));
+            assert_eq!(tried("http://a:8080/b"), "try_files t:5 $uri =404 -> =404 (fallback)");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn adds_fastcgi_index_to_a_directory_uri() {
         let conf = "location / {\nfastcgi_index index.php;\nfastcgi_param SCRIPT_NAME $fastcgi_script_name;\nfastcgi_pass unix:/run/php.sock;\n}";
         assert_eq!(fastcgi_of(conf, "http://a:8080/d/", &[]), ["fastcgi t:7 unix:/run/php.sock", "fastcgi_param t:6 SCRIPT_NAME: /d/index.php"]);
@@ -786,7 +813,7 @@ mod tests {
     fn refuses_a_variable_nothing_declares_as_nginx_does() {
         let refused = |conf: &str| {
             let text = format!("events {{ }}\nhttp {{\nserver {{ listen 127.0.0.1:8080;\n{conf}\n}}\n}}");
-            crate::conf::analyze(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir(), &crate::host::Os, Vec::new()).0.map_err(|r| r.error).unwrap_err()
+            accepted(&text).unwrap_err()
         };
         assert_eq!(refused("location / {\nfastcgi_param X $nope;\nfastcgi_pass 127.0.0.1:9000;\n}"), "unknown \"nope\" variable in t:5");
         assert!(refused("location / {\nadd_header X $nope;\n}").starts_with("unknown \"nope\" variable"));

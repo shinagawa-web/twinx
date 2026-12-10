@@ -30,6 +30,9 @@ pub fn http_peer(resolver: &dyn Host, args: &[String], analysis: bool) -> Result
     if let Some(service) = service {
         if service.is_empty() { return Err("service is empty".into()) }
         if !resolve { return Err(format!("service upstream \"{host}\" requires \"resolve\" parameter")) }
+    }
+    if let Some(e) = url_error(host, false, false) { return Err(format!("{e} in upstream \"{host}\"")) }
+    if let Some(service) = service {
         if host.parse::<SocketAddr>().is_ok() || !host.starts_with('[') && host.matches(':').count() == 1 { return Err(format!("service upstream \"{host}\" may not have port")) }
         if host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().is_ok() { return Err(format!("service upstream \"{host}\" requires domain name")) }
         let name = if service.starts_with('_') { format!("{service}.{host}") } else { format!("_{service}._tcp.{host}") };
@@ -140,7 +143,7 @@ pub fn http_upstream(host: &dyn Host, d: &Directive, notes: &mut crate::config::
     if upstream.resolving.is_empty() && upstream.peers.iter().all(|p| p.backup) { return Err(format!("no servers in upstream \"{}\" in {}", d.args[0], d.at)); }
     upstream.keepalive = upstream_keepalive(block)?;
     let balancing = block.iter().rfind(|d| matches!(d.name.as_str(), "ip_hash" | "hash" | "least_conn" | "random"));
-    upstream.balance = match balancing.map(|d| (d.name.as_str(), d)) { Some(("ip_hash", _)) => Balance::IpHash, Some(("least_conn", _)) => Balance::LeastConn, Some(("random", r)) => Balance::Random(!r.args.is_empty()), _ => Balance::RoundRobin };
+    upstream.balance = match balancing.map(|d| (d.name.as_str(), d)) { Some(("ip_hash", _)) => Balance::IpHash, Some(("least_conn", _)) => Balance::LeastConn, Some(("random", _)) => Balance::Random(block.iter().any(|r| r.name == "random" && !r.args.is_empty())), _ => Balance::RoundRobin };
     for r in block.iter().filter(|r| r.name == "random") {
         if let Some(a) = r.args.first().filter(|a| *a != "two").or_else(|| r.args.get(1).filter(|a| *a != "least_conn")) { return Err(format!("invalid parameter \"{a}\" in {}", r.at)) }
     }

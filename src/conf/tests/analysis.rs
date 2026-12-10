@@ -496,7 +496,7 @@ fn analysis_notes_a_host_name_in_resolver() {
     let (built, notes) = analyzed(text);
     assert!(built.unwrap().servers[0].level.resolver.is_some());
     assert_eq!(notes, ["t.conf:1: host \"no-such-host.invalid\" not resolved"]);
-    assert_eq!(analyzed("http { resolver a.invalid:x; }").0.unwrap_err(), "host not found in resolver \"a.invalid:x\" in t.conf:1");
+    assert_eq!(analyzed("http { resolver a.invalid:x; }").0.unwrap_err(), "invalid port in resolver \"a.invalid:x\" in t.conf:1");
 }
 
 #[test]
