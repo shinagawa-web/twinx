@@ -49,7 +49,7 @@ mod tests {
         assert_eq!(splits("split_clients $args split_x { * a; }").unwrap_err(), "invalid variable name \"split_x\" in t:1");
         assert_eq!(splits("split_clients $args $split_x { 10% a b; }").unwrap_err(), "invalid percent value \"10%\" in t:1");
         assert_eq!(splits("split_clients $args $split_x { 0% a; }").unwrap_err(), "invalid percent value \"0%\" in t:1");
-        assert_eq!(splits("split_clients $args $split_x { 60% a; 50% b; }").unwrap_err(), "\"split_clients\" directive percent total is greater than 100% in t:1");
+        assert_eq!(splits("split_clients $args $split_x {\n60% a;\n50% b;\n}").unwrap_err(), "percent total is greater than 100% in t:4");
         assert!(splits("split_clients $split_unknown_var $split_x { * a; }").is_err());
     }
 }

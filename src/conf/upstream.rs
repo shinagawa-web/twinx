@@ -163,7 +163,7 @@ pub(super) fn http_upstream(host: &dyn Host, d: &Directive, notes: &mut crate::c
             }
         }
     }
-    if upstream.peers.is_empty() && upstream.resolving.is_empty() { return Err(format!("no servers are inside upstream in {}", d.at)); }
+    if upstream.peers.is_empty() && upstream.resolving.is_empty() { return Err(format!("no servers are inside upstream in {}", d.end)); }
     if upstream.resolving.is_empty() && upstream.peers.iter().all(|p| p.backup) { return Err(format!("no servers in upstream \"{}\" in {}", d.args[0], d.at)); }
     upstream.keepalive = upstream_keepalive(block)?;
     let balancing = block.iter().rfind(|d| matches!(d.name.as_str(), "ip_hash" | "hash" | "least_conn" | "random"));

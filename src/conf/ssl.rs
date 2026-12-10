@@ -213,7 +213,7 @@ impl Builder<'_> {
         for entry in plain {
             let Some((name, args)) = entry.split_first() else { continue };
             let Some((_, rest)) = ssl_to(name) else { continue };
-            let d = Directive { name: name.clone(), args: args.to_vec(), block: None, at: at.to_string() };
+            let d = Directive { name: name.clone(), args: args.to_vec(), block: None, at: at.to_string(), end: at.to_string() };
             self.ssl_to(&d, rest, &mut to).map_err(|e| format!("{e} in {at}"))?;
         }
         Ok(to)
