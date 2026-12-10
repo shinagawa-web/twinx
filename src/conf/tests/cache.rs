@@ -325,12 +325,13 @@ fn inheriting_levels_share_one_open_log_file_cache() {
 }
 
 type Id = fn(&Level) -> Option<usize>;
+type ReadId = fn(&LevelOf<kind::Plain>) -> Option<usize>;
 
-fn with_inner_levels(servers: &[Server]) -> Vec<&Level> {
-    fn add<'a>(level: &'a Level, out: &mut Vec<&'a Level>) {
+fn with_inner_levels<K: kind::Kind>(servers: &[ServerOf<K>]) -> Vec<&LevelOf<K>> {
+    fn add<'a, K: kind::Kind>(level: &'a LevelOf<K>, out: &mut Vec<&'a LevelOf<K>>) {
         out.push(level);
         for op in &level.script {
-            if let Op::If(_, _, inner, _) = op { add(inner, out) }
+            if let OpOf::If(_, _, inner, _) = op { add(inner, out) }
         }
         if let Some((_, inner, _)) = &level.limit_except { add(inner, out) }
     }
@@ -342,7 +343,7 @@ fn with_inner_levels(servers: &[Server]) -> Vec<&Level> {
     out
 }
 
-fn numbered(servers: &[Server], id: Id) -> Vec<Option<usize>> {
+fn numbered<K: kind::Kind>(servers: &[ServerOf<K>], id: fn(&LevelOf<K>) -> Option<usize>) -> Vec<Option<usize>> {
     let mut seen = Vec::new();
     with_inner_levels(servers).into_iter().map(|l| id(l).map(|id| seen.iter().position(|s| *s == id).unwrap_or_else(|| { seen.push(id); seen.len() - 1 }))).collect()
 }
@@ -355,7 +356,7 @@ fn zone_id(name: &Option<(usize, String)>) -> Option<usize> {
     name.as_ref().filter(|n| n.1 != "off").map(|n| n.0)
 }
 
-fn check_levels(main: &[Directive], (id, ids): (Id, &[Option<usize>]), (address, addresses): (Id, &[Option<usize>])) {
+fn check_levels(main: &[Directive], (id, ids): (ReadId, &[Option<usize>]), (address, addresses): (Id, &[Option<usize>])) {
     let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for analysis in [false, true] {
@@ -363,7 +364,6 @@ fn check_levels(main: &[Directive], (id, ids): (Id, &[Option<usize>]), (address,
         let read = super::super::read(main, &dir, &crate::host::Os, analysis.then_some(&mut notes)).unwrap_or_else(|r| panic!("{}", r.error));
         assert_eq!(read.error, Ok(()));
         assert_eq!(numbered(&read.config.servers, id), ids, "analysis {analysis} {main:?}");
-        assert!(with_inner_levels(&read.config.servers).into_iter().all(|l| address(l).is_none()));
         let c = super::super::build_read(read, &Default::default()).unwrap_or_else(|r| panic!("{}", r.error));
         assert_eq!(numbered(&c.servers, address), addresses, "analysis {analysis} {main:?}");
     }
@@ -378,7 +378,7 @@ fn shared_values_are_read_into_every_level_and_built_from_there() {
     let zones = |m: &str| [format!("{m}_cache level_{m}_a;"), format!("{m}_cache level_{m}_b;"), format!("{m}_cache off;"), format!("{m}_cache level_{m}_c;")];
     let same = |d: &str, off: &str| [d, d, off, d].map(String::from);
     let server_only = |d: &str| [d, "", "", d].map(String::from);
-    let fields: [(String, [String; 4], Id, Id); 9] = [
+    let fields: [(String, [String; 4], ReadId, Id); 9] = [
         (paths("proxy"), zones("proxy"), |l| zone_id(&l.proxy_cache_name), |l| zone_address(&l.proxy_cache)),
         (paths("fastcgi"), zones("fastcgi"), |l| zone_id(&l.fastcgi_cache_name), |l| zone_address(&l.fastcgi_cache)),
         (paths("scgi"), zones("scgi"), |l| zone_id(&l.scgi_cache_name), |l| zone_address(&l.scgi_cache)),
@@ -409,11 +409,11 @@ fn passes_limits_and_logs_are_read_into_every_level_and_built_from_there() {
     let proxy = some([-1, -1, 0, 1, 0, 2, -1, -1, -1, 3, -1, -1, -1, -1, -1]);
     let list = some([0, 0, 1, 1, 1, 1, 1, 1, 1, 2, 0, 0, 0, 3, 3]);
     let access = (some([0, 0, 1, 2, 1, 3, 1, 1, 1, 4, 0, 0, 0, 5, 5]), some([0, 0, 1, 2, 1, -1, 1, 1, 1, -1, 0, 0, 0, 3, 3]));
-    let proxied: (Id, Id) = (|l| l.proxy_id, |l| l.proxy.as_ref().map(|p| Arc::as_ptr(p) as usize));
-    let errors: (Id, Id) = (|l| l.error_log_id, |l| l.error_log.last().map(|e| Arc::as_ptr(&e.0) as usize));
+    let proxied: (ReadId, Id) = (|l| l.proxy_id, |l| l.proxy.as_ref().map(|p| Arc::as_ptr(p) as usize));
+    let errors: (ReadId, Id) = (|l| l.error_log_id, |l| l.error_log.last().map(|e| Arc::as_ptr(&e.0) as usize));
     let req = ["a", "b", "c", "d", "e", "f"].map(|z| format!("limit_req_zone $uri zone=level_req_{z}:1m rate=1r/s;")).concat() + " limit_req zone=level_req_a; limit_req zone=level_req_b;";
     let conn = ["a", "b", "c", "d", "e", "f"].map(|z| format!("limit_conn_zone $uri zone=level_conn_{z}:1m;")).concat() + " limit_conn level_conn_a 1; limit_conn level_conn_b 1;";
-    let fields: [(&str, [&str; 6], (Id, Id), _); 9] = [
+    let fields: [(&str, [&str; 6], (ReadId, Id), _); 9] = [
         ("", ["", "proxy_pass http://127.0.0.1:9001/u;", "grpc_pass 127.0.0.1:9002;", "proxy_pass http://127.0.0.1:9001;", "scgi_pass 127.0.0.1:9001;", ""], proxied, (proxy, proxy)),
         ("", ["", "uwsgi_pass 127.0.0.1:9001;", "proxy_pass http://$host;", "proxy_pass http://$host;", "proxy_pass http://level_group;", "} upstream level_group { server 127.0.0.1:9003;"], proxied, (proxy, proxy)),
         ("", ["", "fastcgi_pass 127.0.0.1:9001;", "fastcgi_pass 127.0.0.1:9001;", "", "fastcgi_pass $host;", ""], (|l| l.fastcgi_id, |l| l.fastcgi.as_ref().map(|p| Arc::as_ptr(p) as usize)), (pass, pass)),
@@ -442,7 +442,6 @@ fn cache_paths_read_plain_zone_specs() {
     assert_eq!(read.zones["Z"], super::super::cache::CacheZonePlain { path: dir.join("c"), levels: vec![1, 2], size: 1 << 20, inactive: 30, limits: (5 << 20, 0), manager: (manager, manager, false), tag: "proxy" });
     assert_eq!(read.zones["F"], super::super::cache::CacheZonePlain { path: dir.join("f"), levels: Vec::new(), size: 2 << 20, inactive: 600, limits: (u64::MAX, 0), manager: (manager, manager, true), tag: "fastcgi" });
     assert_eq!(read.zones.len(), 2);
-    assert!(read.config.caches.is_empty());
 }
 
 #[test]

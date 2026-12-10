@@ -60,3 +60,39 @@ fn a_plain_level_becomes_a_runtime_level() {
     assert_eq!(nested.proxy_id, Some(3));
     assert!(Arc::ptr_eq(nested.types.as_ref().unwrap(), &types) && Arc::ptr_eq(level.types.as_ref().unwrap(), &types));
 }
+
+#[test]
+fn reading_alone_yields_a_plain_config() {
+    let dir = analysis_dir("plain-config");
+    std::fs::create_dir_all(&dir).unwrap();
+    let text = "worker_processes 3; events { } \
+        http { access_log plain.log; upstream u { server 127.0.0.1:9001; } \
+            server { listen 127.0.0.1:8080; server_name a.test; location /a { proxy_pass http://u; if ($arg_x) { set $y 1; } limit_except GET { deny all; } location /a/b { } } location @n { return 204; } } \
+            server { listen 127.0.0.1:8081; } } \
+        stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:9002; } } \
+        mail { auth_http 127.0.0.1:80/auth; server { listen 127.0.0.1:8025; protocol smtp; } }";
+    let main = parse(text, Path::new("t.conf")).unwrap();
+    let read = crate::conf::read(&main, &dir, &crate::host::Os, None).unwrap_or_else(|r| panic!("{}", r.error));
+    assert_eq!(read.error, Ok(()));
+    let config: &ConfigOf<kind::Plain> = &read.config;
+    assert_eq!((config.workers, config.servers.len(), read.stream.len(), read.mail.len()), (3, 2, 1, 1));
+    let a = &config.servers[0].locations[0].level;
+    let (proxy, log) = (a.proxy_id, a.access_log_id);
+    assert!(proxy.is_some() && log.is_some() && log == config.servers[1].level.access_log_id);
+    assert!(matches!(&a.script[..], [OpOf::If(_, body, inner, _)] if matches!(body[..], [OpOf::Set(..)]) && inner.access_log_id == log));
+    assert!(!dir.join("plain.log").exists());
+
+    let c = crate::conf::build_read(read, &Default::default()).unwrap_or_else(|r| panic!("{}", r.error));
+    assert!(dir.join("plain.log").exists());
+    assert_eq!((c.workers, c.servers.len(), c.stream.len(), c.mail.len(), c.upstreams.len()), (3, 2, 1, 1, 1));
+    let s = &c.servers[0];
+    assert_eq!(s.locations.iter().map(|l| l.path.as_str()).collect::<Vec<_>>(), ["/a", "/a/b", "@n"]);
+    assert_eq!((&s.children, &s.locations[0].children), (&vec![0, 2], &vec![1]));
+    assert!(matches!(&s.names[..], [ServerName::Exact(n)] if n == "a.test") && matches!(s.locations[2].kind, Match::Named));
+    let a = &s.locations[0].level;
+    let log = &a.access_log[0];
+    for level in [&s.level, &s.locations[1].level, &c.servers[1].level, &**inner(&a.script[0]).1, &*a.limit_except.as_ref().unwrap().1] { assert!(Arc::ptr_eq(log, &level.access_log[0])) }
+    assert!(Arc::ptr_eq(&a.proxy.as_ref().unwrap().upstream, &c.upstreams[0]) && s.locations[1].level.proxy.is_none());
+    assert!(Arc::ptr_eq(&s.tables, &c.servers[1].tables));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

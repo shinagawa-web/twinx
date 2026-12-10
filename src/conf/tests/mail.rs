@@ -132,7 +132,6 @@ fn mail_servers_are_built_from_the_read_plain_servers() {
     let text = "events { } mail { auth_http 127.0.0.1:80/auth; timeout 5s; resolver 127.0.0.1:5353; error_log stderr info; server { listen 127.0.0.1:8025; protocol smtp; proxy_timeout 7s; } server { listen 127.0.0.1:8993 ssl; listen 127.0.0.1:8143 proxy_protocol; protocol imap; timeout 6s; auth_http 127.0.0.1:81/other; auth_http_timeout 2s; resolver_timeout 3s; ssl_certificate mail-built.crt; ssl_certificate_key mail-built.key; } }";
     let main = parse(text, Path::new("t.conf")).unwrap();
     let read = super::super::read(&main, &dir, &crate::host::Os, None).unwrap_or_else(|r| panic!("{}", r.error));
-    assert!(read.config.mail.is_empty());
     assert_eq!(read.mail.iter().map(|r| (r.server.listen.len(), r.server.ssl.len(), r.server.protocol)).collect::<Vec<_>>(), [(1, 0, Protocol::Smtp), (2, 1, Protocol::Imap)]);
     assert_eq!(read.mail[0].server.resolver.map(|id| read.resolvers[&id].clone()), Some(crate::resolver::Params::parse(&["127.0.0.1:5353".to_string()], "", &mut crate::config::Notes::default()).unwrap()));
     assert_eq!(read.mail.iter().map(|r| r.error_log.clone()).collect::<Vec<_>>(), [vec![(0, 1)], vec![(0, 1)]]);
