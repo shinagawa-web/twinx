@@ -1,4 +1,4 @@
-use twinx_engine::{browser, charset, lua_directives, nginx_directives, nginx_variables, tls_names};
+use twinx_engine::{browser, charset, lua_directives, nginx_directives, nginx_variables, referer, tls_names};
 
 mod auth;
 mod autoindex;
@@ -15,7 +15,6 @@ mod dav;
 mod disk;
 mod expires;
 mod fastcgi;
-mod referer;
 mod scgi;
 mod secure_link;
 mod uwsgi;

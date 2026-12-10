@@ -1,6 +1,8 @@
-use core::net::SocketAddr;
+use core::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
+
+use crate::host::Host;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Socket {
@@ -34,6 +36,30 @@ pub fn host_port(host: &str, default: u16) -> Option<(&str, u16)> {
     Some((name.strip_prefix('[').and_then(|n| n.strip_suffix(']')).unwrap_or(name), port))
 }
 
+pub fn unix_url(rest: &str) -> Option<(&str, Option<String>)> {
+    let path = rest.get(..5).filter(|p| p.eq_ignore_ascii_case("unix:")).map(|_| &rest[5..])?;
+    Some(path.split_once(':').map_or((path, None), |(p, uri)| (p, Some(uri.to_string()))))
+}
+
+pub fn addresses(host: &dyn Host, name: &str, port: u16) -> Vec<SocketAddr> {
+    if let Ok(ip) = name.parse::<IpAddr>() { return vec![SocketAddr::new(ip, port)]; }
+    let mut ips = host.addrinfo(name);
+    ips.sort_by_key(|ip| ip.is_ipv6());
+    ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect()
+}
+
+pub fn socket_addrs(host: &dyn Host, s: &str) -> std::io::Result<Vec<SocketAddr>> {
+    if let Ok(addr) = s.parse::<SocketAddr>() { return Ok(vec![addr]) }
+    let invalid = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, m.to_string());
+    let (name, port) = s.rsplit_once(':').ok_or_else(|| invalid("invalid socket address"))?;
+    host.resolve(name, port.parse().map_err(|_| invalid("invalid port value"))?)
+}
+
+pub fn local_addr(s: &str) -> Option<SocketAddr> {
+    let ip = |a: &str| a.parse::<IpAddr>().ok().map(|ip| SocketAddr::new(ip, 0));
+    ip(s).or_else(|| s.strip_prefix('[')?.strip_suffix(']').and_then(ip)).or_else(|| s.parse().ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -43,5 +69,24 @@ mod tests {
         let (a, b) = (Socket::unix("unix:/tmp/a.sock").unwrap(), Socket::unix("unix:/tmp/b.sock").unwrap());
         assert_eq!((a.to_string(), a == b, Socket::unix("127.0.0.1:80")), ("unix:/tmp/a.sock".into(), false, None));
         assert_eq!(Socket::from(SocketAddr::from(([127, 0, 0, 1], 80))).to_string(), "127.0.0.1:80");
+    }
+
+    #[test]
+    fn hosts_and_ports() {
+        assert_eq!(host_port("a:81", 80), Some(("a", 81)));
+        assert_eq!(host_port("a", 80), Some(("a", 80)));
+        assert_eq!(host_port("[::1]:81", 80), Some(("::1", 81)));
+        assert_eq!(host_port("[::1]", 80), Some(("::1", 80)));
+        assert_eq!(host_port("a:x", 80), None);
+    }
+
+    #[test]
+    fn local_addresses() {
+        assert_eq!(local_addr("127.0.0.2"), Some("127.0.0.2:0".parse().unwrap()));
+        assert_eq!(local_addr("127.0.0.2:8000"), Some("127.0.0.2:8000".parse().unwrap()));
+        assert_eq!(local_addr("::1"), Some("[::1]:0".parse().unwrap()));
+        assert_eq!(local_addr("[::1]"), Some("[::1]:0".parse().unwrap()));
+        assert_eq!(local_addr("[::1]:81"), Some("[::1]:81".parse().unwrap()));
+        assert_eq!(local_addr("127.0.0.1:x"), None);
     }
 }

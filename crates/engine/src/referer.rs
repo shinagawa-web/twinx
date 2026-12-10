@@ -1,4 +1,4 @@
-use crate::conf::ServerName;
+use crate::server_name::{ServerName, server_name};
 
 #[derive(Debug, Clone, Default)]
 pub struct Referers {
@@ -20,13 +20,13 @@ impl Referers {
                 "server_names" => r.server_names = true,
                 _ => {
                     if let Some(re) = a.strip_prefix('~') {
-                        let re = regex::Regex::new(&format!("(?i){}", crate::conf::pcre(re))).map_err(|e| format!("invalid regular expression \"{re}\": {e}"))?;
+                        let re = regex::Regex::new(&format!("(?i){}", crate::pattern::pcre(re))).map_err(|e| format!("invalid regular expression \"{re}\": {e}"))?;
                         crate::vars::add_captures(names, &re);
                         r.regexes.push(re);
                         continue;
                     }
                     let (host, uri) = match a.find('/') { Some(at) => (&a[..at], Some(a[at..].to_string())), None => (a.as_str(), None) };
-                    let names = crate::conf::server_name(host).ok().filter(|n| !host.is_empty() && !n.iter().any(|n| matches!(n, ServerName::Regex(_))));
+                    let names = server_name(host).ok().filter(|n| !host.is_empty() && !n.iter().any(|n| matches!(n, ServerName::Regex(_))));
                     let names = names.ok_or_else(|| format!("invalid hostname or wildcard \"{a}\""))?;
                     r.hosts.extend(names.into_iter().map(|n| (n, uri.clone())));
                 }
@@ -101,7 +101,7 @@ mod tests {
     #[test]
     fn regexes_and_server_names() {
         let mut r = referers("~exa(?-i)mple ~/u$ server_names");
-        r.add_server_names(&crate::conf::server_name("~^ba").unwrap().into_iter().chain(crate::conf::server_name("loc").unwrap()).collect::<Vec<_>>());
+        r.add_server_names(&server_name("~^ba").unwrap().into_iter().chain(server_name("loc").unwrap()).collect::<Vec<_>>());
         for ok in ["http://EXAmple.org", "http://x.org/u", "http://BAr/x", "http://LOC:1"] { assert!(r.valid(Some(ok)), "{ok}"); }
         for bad in ["http://exaMple.org", "http://foobar", "loc", &format!("http://{}", "e".repeat(257))] { assert!(!r.valid(Some(bad)), "{bad}"); }
         assert!(Referers::parse(&mut crate::vars::Names::default(), &["ex*ample".to_string()]).unwrap_err().contains("invalid hostname or wildcard \"ex*ample\""));

@@ -6,6 +6,7 @@ use std::time::Duration;
 use x509_parser::prelude::*;
 
 pub use crate::conf::Ocsp;
+pub use twinx_engine::ocsp::memory;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Status {
@@ -22,6 +23,8 @@ struct Entry {
     stored: u64,
 }
 
+const _: () = assert!(size_of::<Entry>() == twinx_engine::ocsp::ENTRY);
+
 struct Head {
     lock: AtomicBool,
     stored: AtomicU64,
@@ -37,11 +40,6 @@ struct Zone {
 unsafe impl Send for Zone {}
 
 static ZONES: Mutex<Vec<(String, u64, Zone)>> = Mutex::new(Vec::new());
-
-pub fn memory(size: u64) -> usize {
-    let size = usize::try_from(size).unwrap_or(usize::MAX);
-    size - size % size_of::<Entry>()
-}
 
 pub fn zone(name: &str, size: u64) -> Result<(), String> {
     let mut zones = ZONES.lock().unwrap();

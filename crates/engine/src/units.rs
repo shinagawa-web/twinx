@@ -22,6 +22,14 @@ pub fn flag(d: &Directive) -> Result<bool, String> {
     found.ok_or_else(|| format!("invalid value \"{value}\" in \"{name}\" directive, it must be \"on\" or \"off\""))
 }
 
+pub fn seconds(s: &str) -> Result<Duration, String> {
+    crate::expires::parse_time(s).filter(|t| *t >= 0).map(|t| Duration::from_secs(t as u64)).ok_or_else(|| "invalid value".to_string())
+}
+
+pub fn atoi(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<i64>().is_ok()
+}
+
 pub fn millis(s: &str) -> Result<Duration, String> {
     let (b, mut i, mut total, mut value, mut valid, mut step, mut unit) = (s.as_bytes(), 0, 0i64, 0i64, false, 0, false);
     while i < b.len() {
