@@ -111,18 +111,21 @@ fn set_shared(level: &mut Level, value: &Shared) {
     (level.open_file_cache, level.log_cache, level.quic_host_key, level.resolver, [level.proxy_cache, level.fastcgi_cache, level.scgi_cache, level.uwsgi_cache], level.ssl_certificate_cache, level.ssl_sessions.zone) = value.clone();
 }
 
-pub(super) fn install_clients(servers: &mut [Server], clients: &[ssl::ClientSlot]) {
+pub(super) fn install_clients(servers: &mut [Server], clients: &[ssl::ClientSlot], cert_caches: &BuiltCertCaches) {
     for s in servers {
-        for level in std::iter::once(&mut s.level).chain(s.locations.iter_mut().map(|l| &mut l.level)) { set_clients(level, clients) }
+        for level in std::iter::once(&mut s.level).chain(s.locations.iter_mut().map(|l| &mut l.level)) { set_clients(level, clients, cert_caches) }
     }
 }
 
-fn set_clients(level: &mut Level, clients: &[ssl::ClientSlot]) {
+fn set_clients(level: &mut Level, clients: &[ssl::ClientSlot], cert_caches: &BuiltCertCaches) {
     for op in &mut level.script {
-        if let Op::If(_, _, inner, _) = op { set_clients(Arc::make_mut(inner), clients) }
+        if let Op::If(_, _, inner, _) = op { set_clients(Arc::make_mut(inner), clients, cert_caches) }
     }
-    if let Some((_, inner, _)) = &mut level.limit_except { set_clients(Arc::make_mut(inner), clients) }
-    for to in [&mut level.proxy_ssl, &mut level.grpc_ssl, &mut level.uwsgi_ssl] { to.tls = to.tls_id.and_then(|id| clients.get(id).cloned()) }
+    if let Some((_, inner, _)) = &mut level.limit_except { set_clients(Arc::make_mut(inner), clients, cert_caches) }
+    for to in [&mut level.proxy_ssl, &mut level.grpc_ssl, &mut level.uwsgi_ssl] {
+        to.tls = to.tls_id.and_then(|id| clients.get(id).cloned());
+        to.certificate_cache = to.certificate_cache_id.and_then(|id| cert_caches.get(&id).cloned().flatten());
+    }
 }
 
 fn set_passes(level: &mut Level, ids: Ids, passes: &HashMap<usize, Arc<Proxy>>) {
