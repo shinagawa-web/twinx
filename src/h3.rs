@@ -439,8 +439,8 @@ impl quinn::crypto::Session for Tracked {
 
     fn handshake_data(&self) -> Option<Box<dyn std::any::Any>> {
         let data = self.inner.handshake_data()?.downcast::<quinn::crypto::rustls::HandshakeData>().ok()?;
-        let names = |ids: &[u16]| ids.iter().map(|&c| crate::tls::cipher(c)).collect::<Vec<_>>().join(":");
-        let cipher = self.cipher.map(|c| crate::tls::cipher(c)).unwrap_or_default();
+        let names = |ids: &[u16]| ids.iter().map(|&c| crate::tls_names::cipher(c)).collect::<Vec<_>>().join(":");
+        let cipher = self.cipher.map(|c| crate::tls_names::cipher(c)).unwrap_or_default();
         Some(Box::new(Handshake { server_name: data.server_name, reused: self.reused, early: self.early_data, cipher, ciphers: names(&self.ciphers), alpn: data.protocol.unwrap_or_default() }))
     }
 
