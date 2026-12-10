@@ -111,7 +111,7 @@ impl Builder<'_> {
         let mut learned: Vec<(String, String)> = Vec::new();
         for (name, args, at) in stickies {
             let Some(up) = self.upstreams.get_mut(&name) else { continue };
-            super::upstream::apply_sticky(up, &self.names, &args, &at)?;
+            super::upstream::apply_sticky(self.host, up, &self.names, &args, &at)?;
             let Some(learn) = up.sticky_learn.as_ref().filter(|_| args[0] == "learn") else { continue };
             if let Some(other) = learned.iter().find(|(_, zone)| *zone == learn.zone.0).map(|u| &u.0) { return Err(format!("sticky zone \"{}\" is already used in upstream \"{other}\" in {at}", learn.zone.0)) }
             learned.push((name.clone(), learn.zone.0.clone()));

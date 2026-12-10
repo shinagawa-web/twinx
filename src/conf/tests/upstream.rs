@@ -135,7 +135,7 @@ fn servers_resolved_at_run_time() {
     assert_eq!(c.upstreams.iter().find(|u| u.name == "u").unwrap().sticky_cookie.as_ref().map(|s| s.name.as_str()), Some("srv"));
     let c = build_text("http { upstream u { server 127.0.0.1:1; sticky learn create=$cookie_a lookup=$cookie_b zone=z:1m timeout=2 header; } }").unwrap();
     let learn = c.upstreams.iter().find(|u| u.name == "u").unwrap().sticky_learn.clone().unwrap();
-    assert_eq!((learn.zone.clone(), learn.timeout, learn.header, learn.memory.get().is_some()), (("z".to_string(), 1 << 20), 2000, true, true));
+    assert_eq!((learn.plain.zone.clone(), learn.plain.timeout, learn.plain.header, learn.memory.get().is_some()), (("z".to_string(), 1 << 20), 2000, true, true));
     assert_eq!(build_text("http { upstream u { server 127.0.0.1:1; sticky other x; } }").unwrap_err(), "unknown parameter \"other\" in t.conf:1");
     let twice = "http { upstream u { server 127.0.0.1:1; sticky learn create=$cookie_a lookup=$cookie_b zone=y:1m; } upstream v { server 127.0.0.1:1; sticky learn create=$cookie_a lookup=$cookie_b zone=y:1m; } }";
     assert_eq!(build_text(twice).unwrap_err(), "sticky zone \"y\" is already used in upstream \"u\" in t.conf:1");
@@ -188,7 +188,7 @@ fn sticky_and_hash_are_read_into_plain_data() {
     assert_eq!(plain.sticky, [(args(&["cookie", "srv", "expires=max"]), "t.conf:5".to_string())]);
     let names = crate::vars::Names::default();
     let mut applied = plain.clone();
-    apply_sticky(&mut applied, &names, &plain.sticky[0].0, &plain.sticky[0].1).unwrap();
+    apply_sticky(&crate::host::Os, &mut applied, &names, &plain.sticky[0].0, &plain.sticky[0].1).unwrap();
     apply_hash(&mut applied, &names, &plain.hash[0].0, &plain.hash[0].1, plain.hash[0].2).unwrap();
     let built = applied.build(&Default::default());
     let mut before = Upstream::new(plain.peers.clone());
@@ -197,6 +197,52 @@ fn sticky_and_hash_are_read_into_plain_data() {
     let points = crate::stream_proxy::chash_points(before.peers.iter().enumerate().map(|(i, p)| (i, &*p.name, p.weight as u64)));
     before.balance = Balance::Consistent(Template::parse_in(&names, "$request_uri").unwrap(), points);
     assert_eq!(format!("{built:?}"), format!("{before:?}"));
+}
+
+struct LargePages;
+
+impl Host for LargePages {
+    fn root(&self) -> bool { crate::host::Os.root() }
+    fn cpus(&self) -> usize { crate::host::Os.cpus() }
+    fn page_size(&self) -> u64 { 1 << 20 }
+    fn cacheline(&self) -> u64 { crate::host::Os.cacheline() }
+    fn hostname(&self) -> Option<String> { crate::host::Os.hostname() }
+    fn user(&self, name: &str) -> std::io::Result<libc::uid_t> { crate::host::Os.user(name) }
+    fn group(&self, name: &str) -> std::io::Result<libc::gid_t> { crate::host::Os.group(name) }
+    fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> { crate::host::Os.resolve(host, port) }
+    fn addrinfo(&self, name: &str) -> Vec<IpAddr> { crate::host::Os.addrinfo(name) }
+}
+
+const LEARN: &str = "events { }\nhttp {\nupstream u {\nserver 127.0.0.1:8081;\nsticky learn create=$cookie_a lookup=$cookie_b zone=d10c_learn:8191k timeout=2 header;\n}\n}";
+
+#[test]
+fn sticky_learn_is_read_into_plain_parameters_and_its_memory_is_filled_after_the_build() {
+    let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let main = parse(LEARN, Path::new("t.conf")).unwrap();
+    let read = |notes: Option<&mut Vec<crate::config::Note>>| super::super::read(&main, &dir, &crate::host::Os, notes).unwrap_or_else(|r| panic!("{}", r.error));
+    let template = |t: &str| Template::parse_in(&crate::vars::Names::default(), t).unwrap();
+    let expected = crate::upstream::LearnPlain { lookup: vec![template("$cookie_b")], create: vec![template("$cookie_a")], zone: ("d10c_learn".into(), 8191 << 10), timeout: 2000, header: true };
+    let memory = |read: super::super::Read| {
+        let Ok(config) = super::super::build_read(read, &Default::default()) else { panic!("the group is refused") };
+        let learn = config.upstreams[0].sticky_learn.clone().unwrap();
+        assert_eq!(learn.plain, expected);
+        learn.memory.get().copied()
+    };
+    let (first, second, analyzed) = (read(None), read(None), read(Some(&mut Vec::new())));
+    for r in [&first, &second, &analyzed] { assert_eq!(r.upstreams["u"].sticky_learn.as_ref(), Some(&expected)) }
+    assert!(std::ptr::eq(memory(first).unwrap(), memory(second).unwrap()));
+    assert!(memory(analyzed).is_none());
+}
+
+#[test]
+fn the_smallest_sticky_learn_zone_follows_the_page_size_of_the_host() {
+    let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let built = |text: &str, host: &dyn Host| build_with(&parse(text, Path::new("t.conf")).unwrap(), &dir, host).map(|_| ());
+    assert_eq!(built(LEARN, &LargePages), Err("\"sticky\" directive zone is too small in t.conf:5".to_string()));
+    assert_eq!(built(LEARN, &crate::host::Os), Ok(()));
+    assert_eq!(built(&LEARN.replace("8191k", "8m"), &LargePages), Ok(()));
 }
 
 #[test]

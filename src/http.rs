@@ -4414,7 +4414,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
             conn => if let Some(conn) = conn.flatten() { up.put(conn, addr.clone(), tag) },
         }
         if let (Some(a), Some(h)) = (answer.as_ref().filter(|a| up.sticky_learn.is_some() && !again && !a.generated && a.status != 499), held.as_mut()) {
-            let created = up.sticky_learn.iter().flat_map(|l| &l.create).map(|t| t.render(r, &Sent { upstream: a.upstream.clone(), ..Sent::default() })).find(|v| !v.is_empty());
+            let created = up.sticky_learn.iter().flat_map(|l| &l.plain.create).map(|t| t.render(r, &Sent { upstream: a.upstream.clone(), ..Sent::default() })).find(|v| !v.is_empty());
             up.learn(i, created, hashed.session.as_deref(), h);
         }
         if let Some(rest) = answer.as_mut().and_then(|a| a.rest.as_mut()).filter(|_| !again) {
