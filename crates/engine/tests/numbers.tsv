@@ -1,0 +1,451 @@
+events { worker_connections 2147483647; } http { }	
+events { worker_connections 2147483648; } http { }	
+events { worker_connections 3000000000; } http { }	
+events { worker_connections 4294967295; } http { }	
+events { worker_connections 4294967296; } http { }	
+events { worker_connections 9223372036854775807; } http { }	
+events { worker_connections 9223372036854775808; } http { }	invalid number "9223372036854775808"
+events { } http { proxy_next_upstream_tries 2147483647; server { listen 127.0.0.1:8080; } }	
+events { } http { proxy_next_upstream_tries 2147483648; server { listen 127.0.0.1:8080; } }	
+events { } http { proxy_next_upstream_tries 3000000000; server { listen 127.0.0.1:8080; } }	
+events { } http { proxy_next_upstream_tries 4294967295; server { listen 127.0.0.1:8080; } }	
+events { } http { proxy_next_upstream_tries 4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { proxy_next_upstream_tries 18446744073709551615; server { listen 127.0.0.1:8080; } }	
+events { } http { proxy_next_upstream_tries 18446744073709551616; server { listen 127.0.0.1:8080; } }	invalid number
+events { } http { fastcgi_next_upstream_tries 2147483647; server { listen 127.0.0.1:8080; } }	
+events { } http { fastcgi_next_upstream_tries 2147483648; server { listen 127.0.0.1:8080; } }	
+events { } http { fastcgi_next_upstream_tries 3000000000; server { listen 127.0.0.1:8080; } }	
+events { } http { fastcgi_next_upstream_tries 4294967295; server { listen 127.0.0.1:8080; } }	
+events { } http { fastcgi_next_upstream_tries 4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { fastcgi_next_upstream_tries 18446744073709551615; server { listen 127.0.0.1:8080; } }	
+events { } http { fastcgi_next_upstream_tries 18446744073709551616; server { listen 127.0.0.1:8080; } }	invalid number
+events { } http { scgi_next_upstream_tries 2147483647; server { listen 127.0.0.1:8080; } }	
+events { } http { scgi_next_upstream_tries 2147483648; server { listen 127.0.0.1:8080; } }	
+events { } http { scgi_next_upstream_tries 3000000000; server { listen 127.0.0.1:8080; } }	
+events { } http { scgi_next_upstream_tries 4294967295; server { listen 127.0.0.1:8080; } }	
+events { } http { scgi_next_upstream_tries 4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { scgi_next_upstream_tries 18446744073709551615; server { listen 127.0.0.1:8080; } }	
+events { } http { scgi_next_upstream_tries 18446744073709551616; server { listen 127.0.0.1:8080; } }	invalid number
+events { } http { uwsgi_next_upstream_tries 2147483647; server { listen 127.0.0.1:8080; } }	
+events { } http { uwsgi_next_upstream_tries 2147483648; server { listen 127.0.0.1:8080; } }	
+events { } http { uwsgi_next_upstream_tries 3000000000; server { listen 127.0.0.1:8080; } }	
+events { } http { uwsgi_next_upstream_tries 4294967295; server { listen 127.0.0.1:8080; } }	
+events { } http { uwsgi_next_upstream_tries 4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { uwsgi_next_upstream_tries 18446744073709551615; server { listen 127.0.0.1:8080; } }	
+events { } http { uwsgi_next_upstream_tries 18446744073709551616; server { listen 127.0.0.1:8080; } }	invalid number
+events { } http { grpc_next_upstream_tries 2147483647; server { listen 127.0.0.1:8080; } }	
+events { } http { grpc_next_upstream_tries 2147483648; server { listen 127.0.0.1:8080; } }	
+events { } http { grpc_next_upstream_tries 3000000000; server { listen 127.0.0.1:8080; } }	
+events { } http { grpc_next_upstream_tries 4294967295; server { listen 127.0.0.1:8080; } }	
+events { } http { grpc_next_upstream_tries 4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { grpc_next_upstream_tries 18446744073709551615; server { listen 127.0.0.1:8080; } }	
+events { } http { grpc_next_upstream_tries 18446744073709551616; server { listen 127.0.0.1:8080; } }	invalid number
+events { } http { memcached_next_upstream_tries 2147483647; server { listen 127.0.0.1:8080; } }	
+events { } http { memcached_next_upstream_tries 2147483648; server { listen 127.0.0.1:8080; } }	
+events { } http { memcached_next_upstream_tries 3000000000; server { listen 127.0.0.1:8080; } }	
+events { } http { memcached_next_upstream_tries 4294967295; server { listen 127.0.0.1:8080; } }	
+events { } http { memcached_next_upstream_tries 4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { memcached_next_upstream_tries 18446744073709551615; server { listen 127.0.0.1:8080; } }	
+events { } http { memcached_next_upstream_tries 18446744073709551616; server { listen 127.0.0.1:8080; } }	invalid number
+events { } http { max_headers 2147483647; server { listen 127.0.0.1:8080; } }	
+events { } http { max_headers 2147483648; server { listen 127.0.0.1:8080; } }	
+events { } http { max_headers 3000000000; server { listen 127.0.0.1:8080; } }	
+events { } http { max_headers 4294967295; server { listen 127.0.0.1:8080; } }	
+events { } http { max_headers 4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { max_headers 18446744073709551615; server { listen 127.0.0.1:8080; } }	
+events { } http { max_headers 18446744073709551616; server { listen 127.0.0.1:8080; } }	invalid number
+events { } http { max_ranges 2147483647; server { listen 127.0.0.1:8080; } }	
+events { } http { max_ranges 2147483648; server { listen 127.0.0.1:8080; } }	
+events { } http { max_ranges 3000000000; server { listen 127.0.0.1:8080; } }	
+events { } http { max_ranges 4294967295; server { listen 127.0.0.1:8080; } }	
+events { } http { max_ranges 4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { max_ranges 18446744073709551615; server { listen 127.0.0.1:8080; } }	
+events { } http { max_ranges 18446744073709551616; server { listen 127.0.0.1:8080; } }	invalid number
+events { } http { http2_max_concurrent_streams 2147483647; server { listen 127.0.0.1:8080; } }	
+events { } http { http2_max_concurrent_streams 2147483648; server { listen 127.0.0.1:8080; } }	
+events { } http { http2_max_concurrent_streams 3000000000; server { listen 127.0.0.1:8080; } }	
+events { } http { http2_max_concurrent_streams 4294967295; server { listen 127.0.0.1:8080; } }	
+events { } http { http2_max_concurrent_streams 4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { http2_max_concurrent_streams 18446744073709551615; server { listen 127.0.0.1:8080; } }	
+events { } http { http2_max_concurrent_streams 18446744073709551616; server { listen 127.0.0.1:8080; } }	invalid number
+events { } http { keepalive_requests 2147483647; server { listen 127.0.0.1:8080; } }	
+events { } http { keepalive_requests 2147483648; server { listen 127.0.0.1:8080; } }	
+events { } http { keepalive_requests 3000000000; server { listen 127.0.0.1:8080; } }	
+events { } http { keepalive_requests 4294967295; server { listen 127.0.0.1:8080; } }	
+events { } http { keepalive_requests 4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { keepalive_requests 18446744073709551615; server { listen 127.0.0.1:8080; } }	
+events { } http { keepalive_requests 18446744073709551616; server { listen 127.0.0.1:8080; } }	invalid number
+events { } http { min_delete_depth 2147483647; server { listen 127.0.0.1:8080; } }	
+events { } http { min_delete_depth 2147483648; server { listen 127.0.0.1:8080; } }	
+events { } http { min_delete_depth 3000000000; server { listen 127.0.0.1:8080; } }	
+events { } http { min_delete_depth 4294967295; server { listen 127.0.0.1:8080; } }	
+events { } http { min_delete_depth 4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { min_delete_depth 18446744073709551615; server { listen 127.0.0.1:8080; } }	
+events { } http { min_delete_depth 18446744073709551616; server { listen 127.0.0.1:8080; } }	invalid number "18446744073709551616"
+events { } http { ssl_verify_depth 2147483647; server { listen 127.0.0.1:8080; } }	
+events { } http { ssl_verify_depth 2147483648; server { listen 127.0.0.1:8080; } }	
+events { } http { ssl_verify_depth 3000000000; server { listen 127.0.0.1:8080; } }	
+events { } http { ssl_verify_depth 4294967295; server { listen 127.0.0.1:8080; } }	
+events { } http { ssl_verify_depth 4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { ssl_verify_depth 18446744073709551615; server { listen 127.0.0.1:8080; } }	
+events { } http { ssl_verify_depth 18446744073709551616; server { listen 127.0.0.1:8080; } }	invalid value "18446744073709551616" in "ssl_verify_depth" directive
+events { } stream { ssl_verify_depth 2147483647; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { ssl_verify_depth 2147483648; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { ssl_verify_depth 3000000000; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { ssl_verify_depth 4294967295; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { ssl_verify_depth 4294967296; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { ssl_verify_depth 18446744073709551615; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { ssl_verify_depth 18446744073709551616; server { listen 127.0.0.1:9000; return x; } }	invalid value "18446744073709551616" in "ssl_verify_depth" directive
+events { } http { proxy_ssl_verify_depth 2147483647; server { listen 127.0.0.1:8080; } }	
+events { } http { proxy_ssl_verify_depth 2147483648; server { listen 127.0.0.1:8080; } }	
+events { } http { proxy_ssl_verify_depth 3000000000; server { listen 127.0.0.1:8080; } }	
+events { } http { proxy_ssl_verify_depth 4294967295; server { listen 127.0.0.1:8080; } }	
+events { } http { proxy_ssl_verify_depth 4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { proxy_ssl_verify_depth 18446744073709551615; server { listen 127.0.0.1:8080; } }	
+events { } http { proxy_ssl_verify_depth 18446744073709551616; server { listen 127.0.0.1:8080; } }	invalid value "18446744073709551616" in "proxy_ssl_verify_depth" directive
+events { } stream { proxy_ssl_verify_depth 2147483647; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { proxy_ssl_verify_depth 2147483648; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { proxy_ssl_verify_depth 3000000000; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { proxy_ssl_verify_depth 4294967295; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { proxy_ssl_verify_depth 4294967296; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { proxy_ssl_verify_depth 18446744073709551615; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { proxy_ssl_verify_depth 18446744073709551616; server { listen 127.0.0.1:9000; return x; } }	invalid value "18446744073709551616" in "proxy_ssl_verify_depth" directive
+events { } http { ssl_session_cache builtin:2147483647; server { listen 127.0.0.1:8080; } }	
+events { } http { ssl_session_cache builtin:2147483648; server { listen 127.0.0.1:8080; } }	
+events { } http { ssl_session_cache builtin:3000000000; server { listen 127.0.0.1:8080; } }	
+events { } http { ssl_session_cache builtin:4294967295; server { listen 127.0.0.1:8080; } }	
+events { } http { ssl_session_cache builtin:4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { ssl_session_cache builtin:9223372036854775807; server { listen 127.0.0.1:8080; } }	
+events { } http { ssl_session_cache builtin:9223372036854775808; server { listen 127.0.0.1:8080; } }	invalid session cache "builtin:9223372036854775808"
+events { } http { open_log_file_cache max=2147483647; server { listen 127.0.0.1:8080; } }	
+events { } http { open_log_file_cache max=2147483648; server { listen 127.0.0.1:8080; } }	
+events { } http { open_log_file_cache max=3000000000; server { listen 127.0.0.1:8080; } }	
+events { } http { open_log_file_cache max=4294967295; server { listen 127.0.0.1:8080; } }	
+events { } http { open_log_file_cache max=4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { open_log_file_cache max=9223372036854775807; server { listen 127.0.0.1:8080; } }	
+events { } http { open_log_file_cache max=9223372036854775808; server { listen 127.0.0.1:8080; } }	invalid "open_log_file_cache" parameter "max=9223372036854775808"
+events { } http { open_file_cache max=2147483647; server { listen 127.0.0.1:8080; } }	
+events { } http { open_file_cache max=2147483648; server { listen 127.0.0.1:8080; } }	
+events { } http { open_file_cache max=3000000000; server { listen 127.0.0.1:8080; } }	
+events { } http { open_file_cache max=4294967295; server { listen 127.0.0.1:8080; } }	
+events { } http { open_file_cache max=4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { open_file_cache max=9223372036854775807; server { listen 127.0.0.1:8080; } }	
+events { } http { open_file_cache max=9223372036854775808; server { listen 127.0.0.1:8080; } }	invalid "open_file_cache" parameter "max=9223372036854775808"
+events { } stream { proxy_next_upstream_tries 2147483647; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { proxy_next_upstream_tries 2147483648; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { proxy_next_upstream_tries 3000000000; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { proxy_next_upstream_tries 4294967295; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { proxy_next_upstream_tries 4294967296; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { proxy_next_upstream_tries 18446744073709551615; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { proxy_next_upstream_tries 18446744073709551616; server { listen 127.0.0.1:9000; return x; } }	invalid number
+events { } stream { proxy_requests 2147483647; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { proxy_requests 2147483648; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { proxy_requests 3000000000; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { proxy_requests 4294967295; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { proxy_requests 4294967296; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { proxy_requests 18446744073709551615; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { proxy_requests 18446744073709551616; server { listen 127.0.0.1:9000; return x; } }	invalid number
+events { } stream { proxy_responses 2147483647; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { proxy_responses 2147483648; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { proxy_responses 3000000000; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { proxy_responses 4294967295; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { proxy_responses 4294967296; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { proxy_responses 18446744073709551615; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { proxy_responses 18446744073709551616; server { listen 127.0.0.1:9000; return x; } }	invalid number
+events { } mail { auth_http 127.0.0.1:80; ssl_verify_depth 2147483647; server { listen 127.0.0.1:143; } }	
+events { } mail { auth_http 127.0.0.1:80; ssl_verify_depth 2147483648; server { listen 127.0.0.1:143; } }	
+events { } mail { auth_http 127.0.0.1:80; ssl_verify_depth 3000000000; server { listen 127.0.0.1:143; } }	
+events { } mail { auth_http 127.0.0.1:80; ssl_verify_depth 4294967295; server { listen 127.0.0.1:143; } }	
+events { } mail { auth_http 127.0.0.1:80; ssl_verify_depth 4294967296; server { listen 127.0.0.1:143; } }	
+events { } mail { auth_http 127.0.0.1:80; ssl_verify_depth 9223372036854775807; server { listen 127.0.0.1:143; } }	
+events { } mail { auth_http 127.0.0.1:80; ssl_verify_depth 9223372036854775808; server { listen 127.0.0.1:143; } }	"ssl_verify_depth" directive invalid number
+events { } http { upstream u { server 127.0.0.1:8081; keepalive 2147483647; } server { listen 127.0.0.1:8080; location / { proxy_pass http://u; } } }	
+events { } http { upstream u { server 127.0.0.1:8081; keepalive 2147483648; } server { listen 127.0.0.1:8080; location / { proxy_pass http://u; } } }	
+events { } http { upstream u { server 127.0.0.1:8081; keepalive 3000000000; } server { listen 127.0.0.1:8080; location / { proxy_pass http://u; } } }	
+events { } http { upstream u { server 127.0.0.1:8081; keepalive 4294967295; } server { listen 127.0.0.1:8080; location / { proxy_pass http://u; } } }	
+events { } http { upstream u { server 127.0.0.1:8081; keepalive 4294967296; } server { listen 127.0.0.1:8080; location / { proxy_pass http://u; } } }	
+events { } http { upstream u { server 127.0.0.1:8081; keepalive 18446744073709551615; } server { listen 127.0.0.1:8080; location / { proxy_pass http://u; } } }	
+events { } http { upstream u { server 127.0.0.1:8081; keepalive 18446744073709551616; } server { listen 127.0.0.1:8080; location / { proxy_pass http://u; } } }	invalid value "18446744073709551616" in "keepalive" directive
+events { } http { proxy_temp_file_write_size 2147483648; server { listen 127.0.0.1:8080; } }	
+events { } http { proxy_temp_file_write_size 4294967295; server { listen 127.0.0.1:8080; } }	
+events { } http { proxy_temp_file_write_size 4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { proxy_temp_file_write_size 4096m; server { listen 127.0.0.1:8080; } }	
+events { } http { proxy_temp_file_write_size 4194304k; server { listen 127.0.0.1:8080; } }	
+events { } http { proxy_temp_file_write_size 9223372036854775807; server { listen 127.0.0.1:8080; } }	
+events { } http { proxy_temp_file_write_size 9007199254740991k; server { listen 127.0.0.1:8080; } }	
+events { } http { proxy_temp_file_write_size 8796093022207m; server { listen 127.0.0.1:8080; } }	
+events { } http { proxy_temp_file_write_size 9223372036854775808; server { listen 127.0.0.1:8080; } }	"proxy_temp_file_write_size" directive invalid value
+events { } http { proxy_temp_file_write_size 9007199254740992k; server { listen 127.0.0.1:8080; } }	"proxy_temp_file_write_size" directive invalid value
+events { } http { proxy_temp_file_write_size 8796093022208m; server { listen 127.0.0.1:8080; } }	"proxy_temp_file_write_size" directive invalid value
+events { } http { proxy_temp_file_write_size 18446744073709551616; server { listen 127.0.0.1:8080; } }	"proxy_temp_file_write_size" directive invalid value
+events { } http { proxy_max_temp_file_size 2147483648; server { listen 127.0.0.1:8080; } }	
+events { } http { proxy_max_temp_file_size 4294967295; server { listen 127.0.0.1:8080; } }	
+events { } http { proxy_max_temp_file_size 4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { proxy_max_temp_file_size 4096m; server { listen 127.0.0.1:8080; } }	
+events { } http { proxy_max_temp_file_size 4194304k; server { listen 127.0.0.1:8080; } }	
+events { } http { proxy_max_temp_file_size 9223372036854775807; server { listen 127.0.0.1:8080; } }	
+events { } http { proxy_max_temp_file_size 9007199254740991k; server { listen 127.0.0.1:8080; } }	
+events { } http { proxy_max_temp_file_size 8796093022207m; server { listen 127.0.0.1:8080; } }	
+events { } http { proxy_max_temp_file_size 9223372036854775808; server { listen 127.0.0.1:8080; } }	"proxy_max_temp_file_size" directive invalid value
+events { } http { proxy_max_temp_file_size 9007199254740992k; server { listen 127.0.0.1:8080; } }	"proxy_max_temp_file_size" directive invalid value
+events { } http { proxy_max_temp_file_size 8796093022208m; server { listen 127.0.0.1:8080; } }	"proxy_max_temp_file_size" directive invalid value
+events { } http { proxy_max_temp_file_size 18446744073709551616; server { listen 127.0.0.1:8080; } }	"proxy_max_temp_file_size" directive invalid value
+events { } http { fastcgi_temp_file_write_size 2147483648; server { listen 127.0.0.1:8080; } }	
+events { } http { fastcgi_temp_file_write_size 4294967295; server { listen 127.0.0.1:8080; } }	
+events { } http { fastcgi_temp_file_write_size 4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { fastcgi_temp_file_write_size 4096m; server { listen 127.0.0.1:8080; } }	
+events { } http { fastcgi_temp_file_write_size 4194304k; server { listen 127.0.0.1:8080; } }	
+events { } http { fastcgi_temp_file_write_size 9223372036854775807; server { listen 127.0.0.1:8080; } }	
+events { } http { fastcgi_temp_file_write_size 9007199254740991k; server { listen 127.0.0.1:8080; } }	
+events { } http { fastcgi_temp_file_write_size 8796093022207m; server { listen 127.0.0.1:8080; } }	
+events { } http { fastcgi_temp_file_write_size 9223372036854775808; server { listen 127.0.0.1:8080; } }	"fastcgi_temp_file_write_size" directive invalid value
+events { } http { fastcgi_temp_file_write_size 9007199254740992k; server { listen 127.0.0.1:8080; } }	"fastcgi_temp_file_write_size" directive invalid value
+events { } http { fastcgi_temp_file_write_size 8796093022208m; server { listen 127.0.0.1:8080; } }	"fastcgi_temp_file_write_size" directive invalid value
+events { } http { fastcgi_temp_file_write_size 18446744073709551616; server { listen 127.0.0.1:8080; } }	"fastcgi_temp_file_write_size" directive invalid value
+events { } http { fastcgi_max_temp_file_size 2147483648; server { listen 127.0.0.1:8080; } }	
+events { } http { fastcgi_max_temp_file_size 4294967295; server { listen 127.0.0.1:8080; } }	
+events { } http { fastcgi_max_temp_file_size 4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { fastcgi_max_temp_file_size 4096m; server { listen 127.0.0.1:8080; } }	
+events { } http { fastcgi_max_temp_file_size 4194304k; server { listen 127.0.0.1:8080; } }	
+events { } http { fastcgi_max_temp_file_size 9223372036854775807; server { listen 127.0.0.1:8080; } }	
+events { } http { fastcgi_max_temp_file_size 9007199254740991k; server { listen 127.0.0.1:8080; } }	
+events { } http { fastcgi_max_temp_file_size 8796093022207m; server { listen 127.0.0.1:8080; } }	
+events { } http { fastcgi_max_temp_file_size 9223372036854775808; server { listen 127.0.0.1:8080; } }	"fastcgi_max_temp_file_size" directive invalid value
+events { } http { fastcgi_max_temp_file_size 9007199254740992k; server { listen 127.0.0.1:8080; } }	"fastcgi_max_temp_file_size" directive invalid value
+events { } http { fastcgi_max_temp_file_size 8796093022208m; server { listen 127.0.0.1:8080; } }	"fastcgi_max_temp_file_size" directive invalid value
+events { } http { fastcgi_max_temp_file_size 18446744073709551616; server { listen 127.0.0.1:8080; } }	"fastcgi_max_temp_file_size" directive invalid value
+events { } http { scgi_temp_file_write_size 2147483648; server { listen 127.0.0.1:8080; } }	
+events { } http { scgi_temp_file_write_size 4294967295; server { listen 127.0.0.1:8080; } }	
+events { } http { scgi_temp_file_write_size 4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { scgi_temp_file_write_size 4096m; server { listen 127.0.0.1:8080; } }	
+events { } http { scgi_temp_file_write_size 4194304k; server { listen 127.0.0.1:8080; } }	
+events { } http { scgi_temp_file_write_size 9223372036854775807; server { listen 127.0.0.1:8080; } }	
+events { } http { scgi_temp_file_write_size 9007199254740991k; server { listen 127.0.0.1:8080; } }	
+events { } http { scgi_temp_file_write_size 8796093022207m; server { listen 127.0.0.1:8080; } }	
+events { } http { scgi_temp_file_write_size 9223372036854775808; server { listen 127.0.0.1:8080; } }	"scgi_temp_file_write_size" directive invalid value
+events { } http { scgi_temp_file_write_size 9007199254740992k; server { listen 127.0.0.1:8080; } }	"scgi_temp_file_write_size" directive invalid value
+events { } http { scgi_temp_file_write_size 8796093022208m; server { listen 127.0.0.1:8080; } }	"scgi_temp_file_write_size" directive invalid value
+events { } http { scgi_temp_file_write_size 18446744073709551616; server { listen 127.0.0.1:8080; } }	"scgi_temp_file_write_size" directive invalid value
+events { } http { scgi_max_temp_file_size 2147483648; server { listen 127.0.0.1:8080; } }	
+events { } http { scgi_max_temp_file_size 4294967295; server { listen 127.0.0.1:8080; } }	
+events { } http { scgi_max_temp_file_size 4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { scgi_max_temp_file_size 4096m; server { listen 127.0.0.1:8080; } }	
+events { } http { scgi_max_temp_file_size 4194304k; server { listen 127.0.0.1:8080; } }	
+events { } http { scgi_max_temp_file_size 9223372036854775807; server { listen 127.0.0.1:8080; } }	
+events { } http { scgi_max_temp_file_size 9007199254740991k; server { listen 127.0.0.1:8080; } }	
+events { } http { scgi_max_temp_file_size 8796093022207m; server { listen 127.0.0.1:8080; } }	
+events { } http { scgi_max_temp_file_size 9223372036854775808; server { listen 127.0.0.1:8080; } }	"scgi_max_temp_file_size" directive invalid value
+events { } http { scgi_max_temp_file_size 9007199254740992k; server { listen 127.0.0.1:8080; } }	"scgi_max_temp_file_size" directive invalid value
+events { } http { scgi_max_temp_file_size 8796093022208m; server { listen 127.0.0.1:8080; } }	"scgi_max_temp_file_size" directive invalid value
+events { } http { scgi_max_temp_file_size 18446744073709551616; server { listen 127.0.0.1:8080; } }	"scgi_max_temp_file_size" directive invalid value
+events { } http { uwsgi_temp_file_write_size 2147483648; server { listen 127.0.0.1:8080; } }	
+events { } http { uwsgi_temp_file_write_size 4294967295; server { listen 127.0.0.1:8080; } }	
+events { } http { uwsgi_temp_file_write_size 4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { uwsgi_temp_file_write_size 4096m; server { listen 127.0.0.1:8080; } }	
+events { } http { uwsgi_temp_file_write_size 4194304k; server { listen 127.0.0.1:8080; } }	
+events { } http { uwsgi_temp_file_write_size 9223372036854775807; server { listen 127.0.0.1:8080; } }	
+events { } http { uwsgi_temp_file_write_size 9007199254740991k; server { listen 127.0.0.1:8080; } }	
+events { } http { uwsgi_temp_file_write_size 8796093022207m; server { listen 127.0.0.1:8080; } }	
+events { } http { uwsgi_temp_file_write_size 9223372036854775808; server { listen 127.0.0.1:8080; } }	"uwsgi_temp_file_write_size" directive invalid value
+events { } http { uwsgi_temp_file_write_size 9007199254740992k; server { listen 127.0.0.1:8080; } }	"uwsgi_temp_file_write_size" directive invalid value
+events { } http { uwsgi_temp_file_write_size 8796093022208m; server { listen 127.0.0.1:8080; } }	"uwsgi_temp_file_write_size" directive invalid value
+events { } http { uwsgi_temp_file_write_size 18446744073709551616; server { listen 127.0.0.1:8080; } }	"uwsgi_temp_file_write_size" directive invalid value
+events { } http { uwsgi_max_temp_file_size 2147483648; server { listen 127.0.0.1:8080; } }	
+events { } http { uwsgi_max_temp_file_size 4294967295; server { listen 127.0.0.1:8080; } }	
+events { } http { uwsgi_max_temp_file_size 4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { uwsgi_max_temp_file_size 4096m; server { listen 127.0.0.1:8080; } }	
+events { } http { uwsgi_max_temp_file_size 4194304k; server { listen 127.0.0.1:8080; } }	
+events { } http { uwsgi_max_temp_file_size 9223372036854775807; server { listen 127.0.0.1:8080; } }	
+events { } http { uwsgi_max_temp_file_size 9007199254740991k; server { listen 127.0.0.1:8080; } }	
+events { } http { uwsgi_max_temp_file_size 8796093022207m; server { listen 127.0.0.1:8080; } }	
+events { } http { uwsgi_max_temp_file_size 9223372036854775808; server { listen 127.0.0.1:8080; } }	"uwsgi_max_temp_file_size" directive invalid value
+events { } http { uwsgi_max_temp_file_size 9007199254740992k; server { listen 127.0.0.1:8080; } }	"uwsgi_max_temp_file_size" directive invalid value
+events { } http { uwsgi_max_temp_file_size 8796093022208m; server { listen 127.0.0.1:8080; } }	"uwsgi_max_temp_file_size" directive invalid value
+events { } http { uwsgi_max_temp_file_size 18446744073709551616; server { listen 127.0.0.1:8080; } }	"uwsgi_max_temp_file_size" directive invalid value
+events { } http { grpc_buffer_size 2147483648; server { listen 127.0.0.1:8080; } }	
+events { } http { grpc_buffer_size 4294967295; server { listen 127.0.0.1:8080; } }	
+events { } http { grpc_buffer_size 4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { grpc_buffer_size 4096m; server { listen 127.0.0.1:8080; } }	
+events { } http { grpc_buffer_size 4194304k; server { listen 127.0.0.1:8080; } }	
+events { } http { grpc_buffer_size 9223372036854775807; server { listen 127.0.0.1:8080; } }	
+events { } http { grpc_buffer_size 9007199254740991k; server { listen 127.0.0.1:8080; } }	
+events { } http { grpc_buffer_size 8796093022207m; server { listen 127.0.0.1:8080; } }	
+events { } http { grpc_buffer_size 9223372036854775808; server { listen 127.0.0.1:8080; } }	"grpc_buffer_size" directive invalid value
+events { } http { grpc_buffer_size 9007199254740992k; server { listen 127.0.0.1:8080; } }	"grpc_buffer_size" directive invalid value
+events { } http { grpc_buffer_size 8796093022208m; server { listen 127.0.0.1:8080; } }	"grpc_buffer_size" directive invalid value
+events { } http { grpc_buffer_size 18446744073709551616; server { listen 127.0.0.1:8080; } }	"grpc_buffer_size" directive invalid value
+events { } http { memcached_buffer_size 2147483648; server { listen 127.0.0.1:8080; } }	
+events { } http { memcached_buffer_size 4294967295; server { listen 127.0.0.1:8080; } }	
+events { } http { memcached_buffer_size 4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { memcached_buffer_size 4096m; server { listen 127.0.0.1:8080; } }	
+events { } http { memcached_buffer_size 4194304k; server { listen 127.0.0.1:8080; } }	
+events { } http { memcached_buffer_size 9223372036854775807; server { listen 127.0.0.1:8080; } }	
+events { } http { memcached_buffer_size 9007199254740991k; server { listen 127.0.0.1:8080; } }	
+events { } http { memcached_buffer_size 8796093022207m; server { listen 127.0.0.1:8080; } }	
+events { } http { memcached_buffer_size 9223372036854775808; server { listen 127.0.0.1:8080; } }	"memcached_buffer_size" directive invalid value
+events { } http { memcached_buffer_size 9007199254740992k; server { listen 127.0.0.1:8080; } }	"memcached_buffer_size" directive invalid value
+events { } http { memcached_buffer_size 8796093022208m; server { listen 127.0.0.1:8080; } }	"memcached_buffer_size" directive invalid value
+events { } http { memcached_buffer_size 18446744073709551616; server { listen 127.0.0.1:8080; } }	"memcached_buffer_size" directive invalid value
+events { } http { postpone_gzipping 2147483648; server { listen 127.0.0.1:8080; } }	
+events { } http { postpone_gzipping 4294967295; server { listen 127.0.0.1:8080; } }	
+events { } http { postpone_gzipping 4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { postpone_gzipping 4096m; server { listen 127.0.0.1:8080; } }	
+events { } http { postpone_gzipping 4194304k; server { listen 127.0.0.1:8080; } }	
+events { } http { postpone_gzipping 9223372036854775807; server { listen 127.0.0.1:8080; } }	
+events { } http { postpone_gzipping 9007199254740991k; server { listen 127.0.0.1:8080; } }	
+events { } http { postpone_gzipping 8796093022207m; server { listen 127.0.0.1:8080; } }	
+events { } http { postpone_gzipping 9223372036854775808; server { listen 127.0.0.1:8080; } }	"postpone_gzipping" directive invalid value
+events { } http { postpone_gzipping 9007199254740992k; server { listen 127.0.0.1:8080; } }	"postpone_gzipping" directive invalid value
+events { } http { postpone_gzipping 8796093022208m; server { listen 127.0.0.1:8080; } }	"postpone_gzipping" directive invalid value
+events { } http { postpone_gzipping 18446744073709551616; server { listen 127.0.0.1:8080; } }	"postpone_gzipping" directive invalid value
+events { } http { ssi_value_length 2147483648; server { listen 127.0.0.1:8080; } }	
+events { } http { ssi_value_length 4294967295; server { listen 127.0.0.1:8080; } }	
+events { } http { ssi_value_length 4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { ssi_value_length 4096m; server { listen 127.0.0.1:8080; } }	
+events { } http { ssi_value_length 4194304k; server { listen 127.0.0.1:8080; } }	
+events { } http { ssi_value_length 9223372036854775807; server { listen 127.0.0.1:8080; } }	
+events { } http { ssi_value_length 9007199254740991k; server { listen 127.0.0.1:8080; } }	
+events { } http { ssi_value_length 8796093022207m; server { listen 127.0.0.1:8080; } }	
+events { } http { ssi_value_length 9223372036854775808; server { listen 127.0.0.1:8080; } }	"ssi_value_length" directive invalid value
+events { } http { ssi_value_length 9007199254740992k; server { listen 127.0.0.1:8080; } }	"ssi_value_length" directive invalid value
+events { } http { ssi_value_length 8796093022208m; server { listen 127.0.0.1:8080; } }	"ssi_value_length" directive invalid value
+events { } http { ssi_value_length 18446744073709551616; server { listen 127.0.0.1:8080; } }	"ssi_value_length" directive invalid value
+events { } http { subrequest_output_buffer_size 2147483648; server { listen 127.0.0.1:8080; } }	
+events { } http { subrequest_output_buffer_size 4294967295; server { listen 127.0.0.1:8080; } }	
+events { } http { subrequest_output_buffer_size 4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { subrequest_output_buffer_size 4096m; server { listen 127.0.0.1:8080; } }	
+events { } http { subrequest_output_buffer_size 4194304k; server { listen 127.0.0.1:8080; } }	
+events { } http { subrequest_output_buffer_size 9223372036854775807; server { listen 127.0.0.1:8080; } }	
+events { } http { subrequest_output_buffer_size 9007199254740991k; server { listen 127.0.0.1:8080; } }	
+events { } http { subrequest_output_buffer_size 8796093022207m; server { listen 127.0.0.1:8080; } }	
+events { } http { subrequest_output_buffer_size 9223372036854775808; server { listen 127.0.0.1:8080; } }	"subrequest_output_buffer_size" directive invalid value
+events { } http { subrequest_output_buffer_size 9007199254740992k; server { listen 127.0.0.1:8080; } }	"subrequest_output_buffer_size" directive invalid value
+events { } http { subrequest_output_buffer_size 8796093022208m; server { listen 127.0.0.1:8080; } }	"subrequest_output_buffer_size" directive invalid value
+events { } http { subrequest_output_buffer_size 18446744073709551616; server { listen 127.0.0.1:8080; } }	"subrequest_output_buffer_size" directive invalid value
+events { } http { client_header_buffer_size 2147483648; server { listen 127.0.0.1:8080; } }	
+events { } http { client_header_buffer_size 4294967295; server { listen 127.0.0.1:8080; } }	
+events { } http { client_header_buffer_size 4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { client_header_buffer_size 4096m; server { listen 127.0.0.1:8080; } }	
+events { } http { client_header_buffer_size 4194304k; server { listen 127.0.0.1:8080; } }	
+events { } http { client_header_buffer_size 9223372036854775807; server { listen 127.0.0.1:8080; } }	
+events { } http { client_header_buffer_size 9007199254740991k; server { listen 127.0.0.1:8080; } }	
+events { } http { client_header_buffer_size 8796093022207m; server { listen 127.0.0.1:8080; } }	
+events { } http { client_header_buffer_size 9223372036854775808; server { listen 127.0.0.1:8080; } }	"client_header_buffer_size" directive invalid value
+events { } http { client_header_buffer_size 9007199254740992k; server { listen 127.0.0.1:8080; } }	"client_header_buffer_size" directive invalid value
+events { } http { client_header_buffer_size 8796093022208m; server { listen 127.0.0.1:8080; } }	"client_header_buffer_size" directive invalid value
+events { } http { client_header_buffer_size 18446744073709551616; server { listen 127.0.0.1:8080; } }	"client_header_buffer_size" directive invalid value
+events { } http { http2_chunk_size 2147483648; server { listen 127.0.0.1:8080; } }	
+events { } http { http2_chunk_size 4294967295; server { listen 127.0.0.1:8080; } }	
+events { } http { http2_chunk_size 4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { http2_chunk_size 4096m; server { listen 127.0.0.1:8080; } }	
+events { } http { http2_chunk_size 4194304k; server { listen 127.0.0.1:8080; } }	
+events { } http { http2_chunk_size 9223372036854775807; server { listen 127.0.0.1:8080; } }	
+events { } http { http2_chunk_size 9007199254740991k; server { listen 127.0.0.1:8080; } }	
+events { } http { http2_chunk_size 8796093022207m; server { listen 127.0.0.1:8080; } }	
+events { } http { http2_chunk_size 9223372036854775808; server { listen 127.0.0.1:8080; } }	"9223372036854775808" is invalid
+events { } http { http2_chunk_size 9007199254740992k; server { listen 127.0.0.1:8080; } }	"9007199254740992k" is invalid
+events { } http { http2_chunk_size 8796093022208m; server { listen 127.0.0.1:8080; } }	"8796093022208m" is invalid
+events { } http { http2_chunk_size 18446744073709551616; server { listen 127.0.0.1:8080; } }	"18446744073709551616" is invalid
+events { } stream { preread_buffer_size 2147483648; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { preread_buffer_size 4294967295; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { preread_buffer_size 4294967296; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { preread_buffer_size 4096m; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { preread_buffer_size 4194304k; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { preread_buffer_size 9223372036854775807; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { preread_buffer_size 9007199254740991k; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { preread_buffer_size 8796093022207m; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { preread_buffer_size 9223372036854775808; server { listen 127.0.0.1:9000; return x; } }	"9223372036854775808" is invalid
+events { } stream { preread_buffer_size 9007199254740992k; server { listen 127.0.0.1:9000; return x; } }	"9007199254740992k" is invalid
+events { } stream { preread_buffer_size 8796093022208m; server { listen 127.0.0.1:9000; return x; } }	"8796093022208m" is invalid
+events { } stream { preread_buffer_size 18446744073709551616; server { listen 127.0.0.1:9000; return x; } }	"18446744073709551616" is invalid
+events { } stream { proxy_buffer_size 2147483648; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { proxy_buffer_size 4294967295; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { proxy_buffer_size 4294967296; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { proxy_buffer_size 4096m; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { proxy_buffer_size 4194304k; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { proxy_buffer_size 9223372036854775807; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { proxy_buffer_size 9007199254740991k; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { proxy_buffer_size 8796093022207m; server { listen 127.0.0.1:9000; return x; } }	
+events { } stream { proxy_buffer_size 9223372036854775808; server { listen 127.0.0.1:9000; return x; } }	"9223372036854775808" is invalid
+events { } stream { proxy_buffer_size 9007199254740992k; server { listen 127.0.0.1:9000; return x; } }	"9007199254740992k" is invalid
+events { } stream { proxy_buffer_size 8796093022208m; server { listen 127.0.0.1:9000; return x; } }	"8796093022208m" is invalid
+events { } stream { proxy_buffer_size 18446744073709551616; server { listen 127.0.0.1:9000; return x; } }	"18446744073709551616" is invalid
+events { } mail { auth_http 127.0.0.1:80; imap_client_buffer 2147483648; server { listen 127.0.0.1:143; } }	
+events { } mail { auth_http 127.0.0.1:80; imap_client_buffer 4294967295; server { listen 127.0.0.1:143; } }	
+events { } mail { auth_http 127.0.0.1:80; imap_client_buffer 4294967296; server { listen 127.0.0.1:143; } }	
+events { } mail { auth_http 127.0.0.1:80; imap_client_buffer 4096m; server { listen 127.0.0.1:143; } }	
+events { } mail { auth_http 127.0.0.1:80; imap_client_buffer 4194304k; server { listen 127.0.0.1:143; } }	
+events { } mail { auth_http 127.0.0.1:80; imap_client_buffer 9223372036854775807; server { listen 127.0.0.1:143; } }	
+events { } mail { auth_http 127.0.0.1:80; imap_client_buffer 9007199254740991k; server { listen 127.0.0.1:143; } }	
+events { } mail { auth_http 127.0.0.1:80; imap_client_buffer 8796093022207m; server { listen 127.0.0.1:143; } }	
+events { } mail { auth_http 127.0.0.1:80; imap_client_buffer 9223372036854775808; server { listen 127.0.0.1:143; } }	invalid value
+events { } mail { auth_http 127.0.0.1:80; imap_client_buffer 9007199254740992k; server { listen 127.0.0.1:143; } }	invalid value
+events { } mail { auth_http 127.0.0.1:80; imap_client_buffer 8796093022208m; server { listen 127.0.0.1:143; } }	invalid value
+events { } mail { auth_http 127.0.0.1:80; imap_client_buffer 18446744073709551616; server { listen 127.0.0.1:143; } }	invalid value
+events { } mail { auth_http 127.0.0.1:80; smtp_client_buffer 2147483648; server { listen 127.0.0.1:143; } }	
+events { } mail { auth_http 127.0.0.1:80; smtp_client_buffer 4294967295; server { listen 127.0.0.1:143; } }	
+events { } mail { auth_http 127.0.0.1:80; smtp_client_buffer 4294967296; server { listen 127.0.0.1:143; } }	
+events { } mail { auth_http 127.0.0.1:80; smtp_client_buffer 4096m; server { listen 127.0.0.1:143; } }	
+events { } mail { auth_http 127.0.0.1:80; smtp_client_buffer 4194304k; server { listen 127.0.0.1:143; } }	
+events { } mail { auth_http 127.0.0.1:80; smtp_client_buffer 9223372036854775807; server { listen 127.0.0.1:143; } }	
+events { } mail { auth_http 127.0.0.1:80; smtp_client_buffer 9007199254740991k; server { listen 127.0.0.1:143; } }	
+events { } mail { auth_http 127.0.0.1:80; smtp_client_buffer 8796093022207m; server { listen 127.0.0.1:143; } }	
+events { } mail { auth_http 127.0.0.1:80; smtp_client_buffer 9223372036854775808; server { listen 127.0.0.1:143; } }	invalid value
+events { } mail { auth_http 127.0.0.1:80; smtp_client_buffer 9007199254740992k; server { listen 127.0.0.1:143; } }	invalid value
+events { } mail { auth_http 127.0.0.1:80; smtp_client_buffer 8796093022208m; server { listen 127.0.0.1:143; } }	invalid value
+events { } mail { auth_http 127.0.0.1:80; smtp_client_buffer 18446744073709551616; server { listen 127.0.0.1:143; } }	invalid value
+events { } mail { auth_http 127.0.0.1:80; proxy_buffer 2147483648; server { listen 127.0.0.1:143; } }	
+events { } mail { auth_http 127.0.0.1:80; proxy_buffer 4294967295; server { listen 127.0.0.1:143; } }	
+events { } mail { auth_http 127.0.0.1:80; proxy_buffer 4294967296; server { listen 127.0.0.1:143; } }	
+events { } mail { auth_http 127.0.0.1:80; proxy_buffer 4096m; server { listen 127.0.0.1:143; } }	
+events { } mail { auth_http 127.0.0.1:80; proxy_buffer 4194304k; server { listen 127.0.0.1:143; } }	
+events { } mail { auth_http 127.0.0.1:80; proxy_buffer 9223372036854775807; server { listen 127.0.0.1:143; } }	
+events { } mail { auth_http 127.0.0.1:80; proxy_buffer 9007199254740991k; server { listen 127.0.0.1:143; } }	
+events { } mail { auth_http 127.0.0.1:80; proxy_buffer 8796093022207m; server { listen 127.0.0.1:143; } }	
+events { } mail { auth_http 127.0.0.1:80; proxy_buffer 9223372036854775808; server { listen 127.0.0.1:143; } }	invalid value
+events { } mail { auth_http 127.0.0.1:80; proxy_buffer 9007199254740992k; server { listen 127.0.0.1:143; } }	invalid value
+events { } mail { auth_http 127.0.0.1:80; proxy_buffer 8796093022208m; server { listen 127.0.0.1:143; } }	invalid value
+events { } mail { auth_http 127.0.0.1:80; proxy_buffer 18446744073709551616; server { listen 127.0.0.1:143; } }	invalid value
+events { } http { access_log logs/a.log combined buffer=2147483648; server { listen 127.0.0.1:8080; } }	
+events { } http { access_log logs/a.log combined buffer=4294967295; server { listen 127.0.0.1:8080; } }	
+events { } http { access_log logs/a.log combined buffer=4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { access_log logs/a.log combined buffer=4096m; server { listen 127.0.0.1:8080; } }	
+events { } http { access_log logs/a.log combined buffer=4194304k; server { listen 127.0.0.1:8080; } }	
+events { } http { access_log logs/a.log combined buffer=9223372036854775807; server { listen 127.0.0.1:8080; } }	
+events { } http { access_log logs/a.log combined buffer=9007199254740991k; server { listen 127.0.0.1:8080; } }	
+events { } http { access_log logs/a.log combined buffer=8796093022207m; server { listen 127.0.0.1:8080; } }	
+events { } http { access_log logs/a.log combined buffer=9223372036854775808; server { listen 127.0.0.1:8080; } }	invalid buffer size "9223372036854775808"
+events { } http { access_log logs/a.log combined buffer=9007199254740992k; server { listen 127.0.0.1:8080; } }	invalid buffer size "9007199254740992k"
+events { } http { access_log logs/a.log combined buffer=8796093022208m; server { listen 127.0.0.1:8080; } }	invalid buffer size "8796093022208m"
+events { } http { access_log logs/a.log combined buffer=18446744073709551616; server { listen 127.0.0.1:8080; } }	invalid buffer size "18446744073709551616"
+events { } http { proxy_buffers 4294967297 4k; server { listen 127.0.0.1:8080; } }	
+events { } http { proxy_max_temp_file_size 0; proxy_buffers 8 4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { proxy_max_temp_file_size 0; proxy_buffers 3 4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { proxy_max_temp_file_size 0; proxy_buffers 2 4294967296; server { listen 127.0.0.1:8080; } }	"proxy_busy_buffers_size" must be less than the size of all "proxy_buffers" minus one buffer
+events { } http { proxy_max_temp_file_size 0; proxy_buffer_size 4294967296; server { listen 127.0.0.1:8080; } }	"proxy_busy_buffers_size" must be less than the size of all "proxy_buffers" minus one buffer
+events { } http { proxy_busy_buffers_size 4294967296; server { listen 127.0.0.1:8080; } }	"proxy_busy_buffers_size" must be less than the size of all "proxy_buffers" minus one buffer
+events { } http { fastcgi_buffers 4294967297 4k; server { listen 127.0.0.1:8080; } }	
+events { } http { fastcgi_max_temp_file_size 0; fastcgi_buffers 8 4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { fastcgi_max_temp_file_size 0; fastcgi_buffers 3 4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { fastcgi_max_temp_file_size 0; fastcgi_buffers 2 4294967296; server { listen 127.0.0.1:8080; } }	"fastcgi_busy_buffers_size" must be less than the size of all "fastcgi_buffers" minus one buffer
+events { } http { fastcgi_max_temp_file_size 0; fastcgi_buffer_size 4294967296; server { listen 127.0.0.1:8080; } }	"fastcgi_busy_buffers_size" must be less than the size of all "fastcgi_buffers" minus one buffer
+events { } http { fastcgi_busy_buffers_size 4294967296; server { listen 127.0.0.1:8080; } }	"fastcgi_busy_buffers_size" must be less than the size of all "fastcgi_buffers" minus one buffer
+events { } http { scgi_buffers 4294967297 4k; server { listen 127.0.0.1:8080; } }	
+events { } http { scgi_max_temp_file_size 0; scgi_buffers 8 4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { scgi_max_temp_file_size 0; scgi_buffers 3 4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { scgi_max_temp_file_size 0; scgi_buffers 2 4294967296; server { listen 127.0.0.1:8080; } }	"scgi_busy_buffers_size" must be less than the size of all "scgi_buffers" minus one buffer
+events { } http { scgi_max_temp_file_size 0; scgi_buffer_size 4294967296; server { listen 127.0.0.1:8080; } }	"scgi_busy_buffers_size" must be less than the size of all "scgi_buffers" minus one buffer
+events { } http { scgi_busy_buffers_size 4294967296; server { listen 127.0.0.1:8080; } }	"scgi_busy_buffers_size" must be less than the size of all "scgi_buffers" minus one buffer
+events { } http { uwsgi_buffers 4294967297 4k; server { listen 127.0.0.1:8080; } }	
+events { } http { uwsgi_max_temp_file_size 0; uwsgi_buffers 8 4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { uwsgi_max_temp_file_size 0; uwsgi_buffers 3 4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { uwsgi_max_temp_file_size 0; uwsgi_buffers 2 4294967296; server { listen 127.0.0.1:8080; } }	"uwsgi_busy_buffers_size" must be less than the size of all "uwsgi_buffers" minus one buffer
+events { } http { uwsgi_max_temp_file_size 0; uwsgi_buffer_size 4294967296; server { listen 127.0.0.1:8080; } }	"uwsgi_busy_buffers_size" must be less than the size of all "uwsgi_buffers" minus one buffer
+events { } http { uwsgi_busy_buffers_size 4294967296; server { listen 127.0.0.1:8080; } }	"uwsgi_busy_buffers_size" must be less than the size of all "uwsgi_buffers" minus one buffer
+events { } http { large_client_header_buffers 4294967296 8k; server { listen 127.0.0.1:8080; } }	
+events { } http { large_client_header_buffers 4 4294967296; connection_pool_size 4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { connection_pool_size 4294967296; server { listen 127.0.0.1:8080; } }	the "large_client_header_buffers" size must be equal to or greater than "connection_pool_size"
+events { } http { gzip_buffers 4294967296 4294967296; server { listen 127.0.0.1:8080; } }	
+events { } http { server_names_hash_max_size 4294967297; server { listen 127.0.0.1:8080; } }	
+events { } http { server_names_hash_max_size 9223372036854775807; server { listen 127.0.0.1:8080; } }	
+events { } http { server_names_hash_max_size 9223372036854775808; server { listen 127.0.0.1:8080; } }	"server_names_hash_max_size" directive invalid number

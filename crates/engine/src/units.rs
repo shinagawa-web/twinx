@@ -61,7 +61,7 @@ pub fn size_value(names: &Names, s: &str) -> Result<Template, String> {
     Ok(t)
 }
 
-pub fn check_buffers(m: &str, (first, (count, size)): (usize, (usize, usize)), (busy, write, max): (Option<usize>, Option<usize>, usize)) -> Result<(), String> {
+pub fn check_buffers(m: &str, (first, (count, size)): (u64, (u64, u64)), (busy, write, max): (Option<u64>, Option<u64>, u64)) -> Result<(), String> {
     let largest = first.max(size);
     let busy = busy.unwrap_or(2 * largest);
     let least = |name| format!("\"{m}_{name}\" must be equal to or greater than the maximum of the value of \"{m}_buffer_size\" and one of the \"{m}_buffers\"");

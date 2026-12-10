@@ -20,7 +20,7 @@ pub(super) fn build_logs(list: Vec<LogPlain>) -> BuiltLogs {
     let mut built = BuiltLogs::default();
     for LogPlain { syslog, buffer } in list {
         let file = Arc::new(crate::log::Log { file: std::sync::OnceLock::new(), syslog });
-        built.buffers.push(buffer.map(|(size, flush, gzip)| Arc::new(crate::log::Buffer::new(file.clone(), size, flush, gzip))));
+        built.buffers.push(buffer.map(|(size, flush, gzip)| Arc::new(crate::log::Buffer::new(file.clone(), size as usize, flush, gzip))));
         built.files.push(file);
     }
     built
@@ -58,7 +58,7 @@ impl BuiltLogs {
 }
 
 pub(super) fn log_cache_of((max, inactive, min_uses, valid): LogCachePlain) -> Arc<Cache> {
-    Arc::new(Cache::new(max, inactive, min_uses, valid))
+    Arc::new(Cache::new(max as usize, inactive, min_uses, valid))
 }
 
 pub(super) fn run(load: Load, logs: &[Arc<crate::log::Log>]) -> Result<(), String> {

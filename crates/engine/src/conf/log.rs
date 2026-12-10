@@ -65,10 +65,10 @@ pub fn log_parameters(args: &[String]) -> Result<LogParameters, String> {
     }
     if flush.is_some() && buffer.is_none() && gzip.is_none() { return Err(format!("no buffer is defined for access_log \"{}\"", args[0])); }
     let buffer = buffer.or(gzip.map(|_| 64 * 1024));
-    Ok(LogParameters { buffer: buffer.map(|b| (b as usize, flush)), gzip, condition })
+    Ok(LogParameters { buffer: buffer.map(|b| (b, flush)), gzip, condition })
 }
 
-pub type BufferPlain = (usize, Option<Duration>, Option<u32>);
+pub type BufferPlain = (u64, Option<Duration>, Option<u32>);
 
 #[derive(Debug, Default, PartialEq)]
 pub struct LogPlain {
@@ -124,7 +124,7 @@ pub struct Logs {
 }
 
 impl Logs {
-    fn buffer(&mut self, name: &str, log: Option<usize>, buffer: Option<(usize, Option<Duration>)>, gzip: Option<u32>) -> Result<(), String> {
+    fn buffer(&mut self, name: &str, log: Option<usize>, buffer: Option<(u64, Option<Duration>)>, gzip: Option<u32>) -> Result<(), String> {
         let Some((size, flush)) = buffer else { return Ok(()) };
         let Some(log) = log else { return Err("buffered logs cannot have variables in name".into()) };
         let log = &mut self.list[log];
@@ -153,7 +153,7 @@ pub fn log_cache_params(args: &[String]) -> Result<Option<LogCachePlain>, String
     let [max, inactive, min_uses, valid] = values.map(|v| v.1);
     if max == 0 { return Err("\"open_log_file_cache\" must have \"max\" parameter".into()); }
     let secs = |s: i64| Duration::from_secs(s as u64);
-    Ok(Some((max as usize, secs(inactive), min_uses as u32, secs(valid))))
+    Ok(Some((max as u64, secs(inactive), min_uses as u32, secs(valid))))
 }
 
 impl Builder<'_> {

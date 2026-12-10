@@ -123,8 +123,8 @@ macro_rules! level {
             pub of: std::marker::PhantomData<K>,
         }
 
-        impl<K: kind::Kind + Default> LevelOf<K> {
-            pub fn nginx() -> LevelOf<K> {
+        impl LevelOf<kind::Plain> {
+            pub fn nginx() -> LevelOf<kind::Plain> {
                 LevelOf { $($( $name: $default, )?)* ..LevelOf::default() }
             }
         }
@@ -166,7 +166,7 @@ pub struct SslToOf<K: kind::Kind> {
     pub verify: bool,
     pub trusted_certificate: Option<PathBuf>,
     pub crl: Option<PathBuf>,
-    pub verify_depth: usize,
+    pub verify_depth: K::Size,
     pub name: Option<Template>,
     pub server_name: bool,
     pub protocols: [bool; 2],
@@ -200,7 +200,7 @@ pub struct ServerOf<K: kind::Kind> {
     pub defaults: Vec<K::Addr>,
     pub defaults_at: Vec<(K::Addr, String)>,
     pub backlogs: Vec<(K::Addr, i32)>,
-    pub buffers: Vec<(K::Addr, [Option<usize>; 2])>,
+    pub buffers: Vec<(K::Addr, [Option<K::Size>; 2])>,
     pub ipv6only_off: Vec<K::Addr>,
     pub reuseport: Vec<(K::Addr, bool)>,
     pub sockopts: Vec<(K::Addr, SockOpts)>,
@@ -237,7 +237,7 @@ pub struct ConfigOf<K: kind::Kind> {
     pub notice_logs: K::MainLogs,
     pub warn_logs: K::MainLogs,
     pub logs: K::LogPaths,
-    pub connections: usize,
+    pub connections: K::Size,
     pub workers: usize,
     pub quic_bpf: bool,
     pub transparent: bool,
@@ -661,9 +661,9 @@ pub struct MailLevel {
     pub real_ip_from: Option<Vec<crate::geo::Net>>,
     pub resolver: Option<usize>,
     pub resolver_timeout: Duration,
-    pub client_buffer: usize,
-    pub imap_client_buffer: usize,
-    pub proxy_buffer: usize,
+    pub client_buffer: u64,
+    pub imap_client_buffer: u64,
+    pub proxy_buffer: u64,
     pub auth_http_timeout: Duration,
     pub greeting_delay: Duration,
     pub password_file: Option<PathBuf>,
@@ -678,7 +678,7 @@ pub struct MailLevel {
     pub dhparam: Option<PathBuf>,
     pub curves: Option<String>,
     pub ticket_keys: Vec<PathBuf>,
-    pub depth: usize,
+    pub depth: u64,
 }
 
 impl Default for MailLevel {
@@ -852,7 +852,7 @@ pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut
                 match e.name.as_str() {
                     "worker_connections" => {
                         let n = Some(&e.args[0]).filter(|v| v.bytes().all(|c| c.is_ascii_digit())).and_then(|v| v.parse().ok());
-                        config.connections = n.filter(|&n| n <= isize::MAX as usize).ok_or_else(|| format!("invalid number \"{}\" in {}", e.args[0], e.at))?;
+                        config.connections = n.filter(|&n: &u64| n <= i64::MAX as u64).ok_or_else(|| format!("invalid number \"{}\" in {}", e.args[0], e.at))?;
                     }
                     "multi_accept" | "accept_mutex" => { flag(e).map_err(|m| format!("{m} in {}", e.at))?; }
                     "accept_mutex_delay" => { millis(&e.args[0]).map_err(|m| format!("\"{}\" directive {m} in {}", e.name, e.at))?; }
@@ -1240,7 +1240,7 @@ pub fn once(before: &[Directive], d: &Directive) -> Result<(), String> {
 pub enum Kind { Prefix, Exact, Named, Regex }
 
 pub struct LogParameters {
-    buffer: Option<(usize, Option<Duration>)>,
+    buffer: Option<(u64, Option<Duration>)>,
     gzip: Option<u32>,
     condition: Option<String>,
 }

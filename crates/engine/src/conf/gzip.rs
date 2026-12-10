@@ -60,12 +60,12 @@ impl Builder<'_> {
                 let bits = (9..=top).find(|b| n == 1 << b).ok_or_else(|| at(format!("\"{}\" directive must be {sizes}", d.name)))? as u8;
                 if d.name == "gzip_window" { level.gzip_window = bits } else { level.gzip_hash = bits - 8 }
             }
-            "postpone_gzipping" => level.postpone_gzipping = size(&d.args[0]).map_err(|_| invalid())? as usize,
+            "postpone_gzipping" => level.postpone_gzipping = size(&d.args[0]).map_err(|_| invalid())?,
             "gzip_buffers" | "gunzip_buffers" => {
                 let n = Some(&d.args[0]).filter(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit())).and_then(|v| v.parse::<u64>().ok()).filter(|n| *n > 0);
                 let (Some(n), Ok(s)) = (n, size(&d.args[1])) else { return Err(invalid()) };
                 if s == 0 { return Err(invalid()) }
-                if d.name == "gzip_buffers" { level.gzip_buffers = (n.min(usize::MAX as u64) as usize, s as usize); }
+                if d.name == "gzip_buffers" { level.gzip_buffers = (n, s); }
             }
             "gzip_no_buffer" => level.gzip_no_buffer = flag(d).map_err(at)?,
             "gzip_http_version" => level.gzip_http_11 = ["1.0", "1.1"].iter().position(|v| *v == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\"", d.args[0])))? == 1,
@@ -82,9 +82,9 @@ macro_rules! gzip_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($r
     pub gunzip: bool,
     pub gzip_vary: bool,
     pub gzip_min_length: u64 = 20,
-    pub postpone_gzipping: usize,
+    pub postpone_gzipping: K::Size,
     pub gzip_no_buffer: bool,
-    pub gzip_buffers: (usize, usize),
+    pub gzip_buffers: (K::Size, K::Size),
     pub gzip_comp_level: u32,
     pub gzip_window: u8,
     pub gzip_hash: u8,

@@ -37,7 +37,7 @@ fn configured(load: &ClientLoad) -> Result<Arc<rustls::ClientConfig>, String> {
         Some((cert, key)) => crate::tls::client((true, true, [true, true]), Some((cert.as_path(), key.as_path(), password)), None).map(drop),
         None => Ok(()),
     };
-    let (plan, verify) = planned(load, certificate, || verify.then(|| crate::tls::verify(trusted.as_deref(), crl.as_deref(), *depth)).transpose())?;
+    let (plan, verify) = planned(load, certificate, || verify.then(|| crate::tls::verify(trusted.as_deref(), crl.as_deref(), *depth as usize)).transpose())?;
     let cert = plan.files.as_ref().map(|(c, k)| (c.as_path(), k.as_path(), password));
     let commanded = crate::tls::Commanded { suites: plan.suites, groups: plan.groups, no_tickets: plan.no_tickets, ktls: plan.ktls };
     crate::tls::client_suites((load.reuse, load.server_name, plan.protocols), commanded, cert, verify)
@@ -45,8 +45,8 @@ fn configured(load: &ClientLoad) -> Result<Arc<rustls::ClientConfig>, String> {
 
 pub(super) fn built_options(options: ServerOptions, zones: &super::plain_build::BuiltSessionZones) -> crate::tls::Options {
     let s = options.sessions;
-    let sessions = crate::tls::Sessions { tickets: s.tickets, cache: s.cache, builtin: s.builtin, zone: s.zone.and_then(|name| zones.get(&name).cloned()), timeout: s.timeout, early_data: s.early_data };
-    crate::tls::Options { verify: options.verify, sessions, compress: options.compress, ciphers: options.ciphers, protocols: options.protocols, prefer: options.prefer, curves: options.curves, crl: options.crl, depth: options.depth, ocsp: options.ocsp, ticket_keys: options.ticket_keys, stapling: options.stapling, client_ca: options.client_ca, tls13: None, ktls: false }
+    let sessions = crate::tls::Sessions { tickets: s.tickets, cache: s.cache, builtin: s.builtin as usize, zone: s.zone.and_then(|name| zones.get(&name).cloned()), timeout: s.timeout, early_data: s.early_data };
+    crate::tls::Options { verify: options.verify, sessions, compress: options.compress, ciphers: options.ciphers, protocols: options.protocols, prefer: options.prefer, curves: options.curves, crl: options.crl, depth: options.depth as usize, ocsp: options.ocsp, ticket_keys: options.ticket_keys, stapling: options.stapling, client_ca: options.client_ca, tls13: None, ktls: false }
 }
 
 fn commanded_server(load: ServerLoad, commands: &[(String, String)], strict: bool, dhparam: Option<PathBuf>, cache: Option<usize>, names: &crate::vars::Names, built: &Built) -> Result<Option<crate::tls::ServerTls>, String> {
