@@ -199,8 +199,8 @@ jobs:
           url = f"https://github.com/{os.environ['GH_REPO']}/releases/download/{os.environ['TAG']}"
           if os.path.exists(f"dist/{wasm}"):
               print()
-              print(f"{wasm} is the npm package @shinagawa-web/twinx-engine for browsers and node (the configuration parser and "
-                    "directive tables, built for WebAssembly); it is not on npm. Fetch and verify it:")
+              print(f"{wasm} is the npm package @shinagawa-web/twinx-engine for browsers and node (the configuration parser, the "
+                    "directive and variable tables, and the checks of `twinx check` and `twinx explain`, built for WebAssembly); it is not on npm. Fetch and verify it:")
               print()
               print("```sh")
               print(f"curl -LO {url}/{wasm}")
@@ -209,8 +209,8 @@ jobs:
               print(f"npm install ./{wasm}")
               print("```")
               print()
-              print("The package is an ES module and must be initialised once before any call (v0.10.0 was for node only and is "
-                    "loaded with require, without this step). In a page that serves the package's files next to it:")
+              print("The package is an ES module and must be initialised once before any call. "
+                    "In a page that serves the package's files next to it:")
               print()
               print("```html")
               print('<script type="module">')
