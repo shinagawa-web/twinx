@@ -22,6 +22,7 @@ use tokio::net::TcpStream;
 use crate::conf::Config;
 use crate::stream::Stream;
 use crate::tls_names::{cipher, curve};
+use crate::vars::Render;
 
 const HANDSHAKE: Duration = Duration::from_secs(60);
 
@@ -448,7 +449,7 @@ pub struct ServerTls {
     pub(crate) ktls: bool,
 }
 
-pub const BUILTIN: usize = 20480;
+pub use crate::conf::{BUILTIN, Stapling};
 
 pub type SessionZone = Arc<std::sync::OnceLock<&'static crate::shm::Zone>>;
 
@@ -464,7 +465,8 @@ pub struct Sessions {
 
 impl Default for Sessions {
     fn default() -> Sessions {
-        Sessions { tickets: true, cache: false, builtin: BUILTIN, zone: None, timeout: 300, early_data: false }
+        let plain = crate::conf::SessionOptions::default();
+        Sessions { tickets: plain.tickets, cache: plain.cache, builtin: plain.builtin, zone: None, timeout: plain.timeout, early_data: plain.early_data }
     }
 }
 
@@ -636,13 +638,6 @@ impl rustls::server::ResolvesServerCert for Fixed {
     fn resolve(&self, hello: rustls::server::ClientHello) -> Option<Arc<rustls::sign::CertifiedKey>> {
         self.choose(hello.signature_schemes())
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct Stapling {
-    pub verify: bool,
-    pub responder: Option<String>,
-    pub file: Option<PathBuf>,
 }
 
 #[derive(Debug)]

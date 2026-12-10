@@ -5,12 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use x509_parser::prelude::*;
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct Ocsp {
-    pub leaf: bool,
-    pub responder: Option<String>,
-    pub cache: Option<String>,
-}
+pub use crate::conf::Ocsp;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Status {

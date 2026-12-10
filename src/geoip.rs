@@ -4,18 +4,12 @@ use std::sync::OnceLock;
 
 use crate::config::Directive;
 use crate::geo::Net;
+pub use crate::plain::vars::GEOIP as VARIABLES;
 use crate::vars::Request;
 
 const COUNTRY_BEGIN: u32 = 16_776_960;
 const LARGE_COUNTRY_BEGIN: u32 = 16_515_072;
 const RECORD: usize = 50;
-
-pub const VARIABLES: [&str; 16] = [
-    "geoip_country_code", "geoip_country_code3", "geoip_country_name", "geoip_org",
-    "geoip_city_continent_code", "geoip_city_country_code", "geoip_city_country_code3", "geoip_city_country_name",
-    "geoip_region", "geoip_region_name", "geoip_city", "geoip_postal_code",
-    "geoip_latitude", "geoip_longitude", "geoip_dma_code", "geoip_area_code",
-];
 
 struct Country { code: Vec<u8>, code3: Vec<u8>, continent: Vec<u8>, name: Vec<u8>, utf8: Vec<u8> }
 
@@ -297,7 +291,7 @@ mod tests {
 
     #[test]
     fn configuration_is_parsed_into_its_own_conf() {
-        let at = |name: &str, args: &[&str]| Directive { name: name.to_string(), args: args.iter().map(ToString::to_string).collect(), block: None, at: "t:1".to_string() };
+        let at = |name: &str, args: &[&str]| Directive { name: name.to_string(), args: args.iter().map(ToString::to_string).collect(), block: None, at: "t:1".to_string(), end: "t:1".to_string() };
         let http = parse(&crate::disk::Disk, &[at("geoip_proxy", &["10.0.0.0/8"]), at("geoip_proxy_recursive", &["on"])]).unwrap();
         assert_eq!((http.proxies.len(), http.recursive), (1, true));
         let stream = parse(&crate::disk::Disk, &[at("geoip_proxy", &["192.0.2.0/24"])]).unwrap();

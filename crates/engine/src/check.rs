@@ -140,7 +140,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     fn d(name: &str, args: &[&str], block: Option<Vec<Directive>>, line: usize) -> Directive {
-        Directive { name: name.into(), args: args.iter().map(|a| a.to_string()).collect(), block, at: format!("t.conf:{line}") }
+        Directive { name: name.into(), args: args.iter().map(|a| a.to_string()).collect(), block, at: format!("t.conf:{line}"), end: format!("t.conf:{line}") }
     }
 
     #[test]

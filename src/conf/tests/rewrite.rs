@@ -1,4 +1,5 @@
 use super::*;
+use crate::vars::Render;
 
 #[test]
 fn names_of_captures() {

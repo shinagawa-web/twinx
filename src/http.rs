@@ -15,7 +15,7 @@ use tokio::task::JoinHandle;
 use crate::body::{Body, Buffers, Came, Sizes};
 use crate::coding::Coder;
 use crate::conf::{Condition, Config, CookieFlags, CookiePattern, CookieRewrite, Fallback, Flag, Level, Match, Op, Proxy, Rewrite, Server, ServerName, TryFiles};
-use crate::vars::{Part, Template};
+use crate::vars::{Evaluate, Part, Render, Template};
 use crate::expires;
 use crate::shm::{Counted, Phase, Stat};
 use crate::upstream::{Addr, Conn, Held, Peer, Upstream};

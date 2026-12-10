@@ -8,7 +8,7 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 
 use crate::conf::Level;
-use crate::vars::{Escape, Request, Sent, Template};
+use crate::vars::{Escape, Render, Request, Sent, Template};
 
 #[derive(Debug)]
 pub struct Format {

@@ -6,6 +6,8 @@ use std::time::Instant;
 
 use chrono::{DateTime, Local};
 
+pub use crate::plain::vars::{add_captures, add_set, add_user, builtin_in, changeable, nginx_has, Names, Part, Template, Var};
+
 #[derive(Debug, Default)]
 pub struct Shared {
     pub number: u64,
@@ -215,24 +217,6 @@ impl Rate {
 }
 
 #[derive(Default)]
-pub struct Names {
-    pub geos: crate::geo::Declared,
-    pub maps: crate::map::Declared,
-    pub splits: crate::split::Names,
-    pub captures: Vec<String>,
-    pub user: Vec<String>,
-    pub unprovided: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    pub files: std::sync::atomic::AtomicBool,
-    pub analyzing: bool,
-}
-
-impl Names {
-    pub fn files_used(&self) -> bool {
-        self.files.load(std::sync::atomic::Ordering::Relaxed)
-    }
-}
-
-#[derive(Default)]
 pub struct Tables {
     pub names: Names,
     pub set: Vec<String>,
@@ -241,19 +225,6 @@ pub struct Tables {
 
 impl std::fmt::Debug for Tables {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Tables") }
-}
-
-pub fn add_captures(names: &mut Names, re: &regex::Regex) {
-    for name in re.capture_names().flatten() { if !names.captures.iter().any(|c| c == name) { names.captures.push(name.to_string()) } }
-}
-
-pub fn add_user(user: &mut Vec<String>, name: &str) {
-    if !user.iter().any(|u| u == name) { user.push(name.to_string()) }
-}
-
-pub fn add_set(set: &mut Vec<String>, user: &[String], captures: &[String], name: &str) {
-    let declared = user.iter().chain(captures).any(|u| u == name);
-    if !declared && !set.iter().any(|n| n == name) { set.push(name.to_string()); }
 }
 
 fn uninitialized(r: &Request, name: &str) {
@@ -265,34 +236,6 @@ fn uninitialized(r: &Request, name: &str) {
     }
     let Some(logs) = r.shared.uninitialized.lock().unwrap().clone() else { return };
     crate::http::log_to(&logs, r, "warn", &format!("using uninitialized \"{name}\" variable"), "");
-}
-
-pub fn nginx_has(name: &str, protocol: &str) -> bool {
-    crate::nginx_variables::NGINX_VARIABLES.iter().filter(|v| v.protocol == protocol)
-        .any(|v| if v.prefix { name.starts_with(v.name) } else { v.name == name })
-}
-
-fn unknown(analyzing: bool, names: Option<&Names>, name: &str) -> Result<Var, String> {
-    if !analyzing || !nginx_has(name, "http") { return Err(format!("unknown \"{name}\" variable")); }
-    if let Some(names) = names {
-        let mut unprovided = names.unprovided.lock().unwrap();
-        if !unprovided.iter().any(|n| n == name) { unprovided.push(name.to_string()) }
-    }
-    Ok(Var::Unprovided(name.to_string()))
-}
-
-pub fn builtin_in(names: &Names, name: &str) -> bool {
-    !matches!(Var::named_in(names, name), None | Some(Var::User(_)))
-}
-
-pub fn changeable(names: &Names, name: &str) -> bool {
-    Var::named_in(names, name).is_some_and(|v| matches!(v, Var::Args | Var::LimitRate | Var::ProxyHost | Var::ProxyPort | Var::Set(..)) || kept(&v))
-}
-
-fn kept(var: &Var) -> bool {
-    matches!(var, Var::Geo(_) | Var::Geoip(_) | Var::Map(_) | Var::Split(_) | Var::SslProtocol | Var::SslServerName | Var::SslSessionReused | Var::SslClientVerify | Var::SslClientSDn
-        | Var::SslSessionId | Var::SslCipher | Var::SslCiphers | Var::SslCurve | Var::SslCurves | Var::SslSigalg | Var::SslClientSigalg
-        | Var::SslAlpnProtocol | Var::SslNone | Var::SslEarlyData | Var::SslClient(_))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -351,124 +294,13 @@ impl Now {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum Var {
-    Uri,
-    RequestMethod,
-    Status,
-    RequestLength,
-    RequestTime,
-    BytesSent,
-    BodyBytesSent,
-    Pipe,
-    Msec,
-    TimeIso8601,
-    TimeLocal,
-    Date(bool),
-    RemoteAddr,
-    RemotePort,
-    BinaryRemoteAddr,
-    ServerAddr,
-    ServerPort,
-    RemoteUser,
-    Request,
-    Host,
-    RequestUri,
-    Args,
-    RequestBody,
-    RequestBodyFile,
-    ContentLength,
-    Connection,
-    ConnectionRequests,
-    ConnectionTime,
-    RequestPort,
-    IsRequestPort,
-    UpstreamAddr,
-    UpstreamStatus,
-    UpstreamCacheStatus,
-    UpstreamTime(usize),
-    UpstreamBytes(usize),
-    ProxyHost,
-    ProxyPort,
-    ProxyAddXForwardedFor,
-    Pid,
-    ServerName,
-    Scheme,
-    Https,
-    Http2,
-    ServerProtocol,
-    SslProtocol,
-    SslServerName,
-    SslSessionReused,
-    SslClientVerify,
-    SslClientSDn,
-    SslSessionId,
-    SslCipher,
-    SslCiphers,
-    SslCurve,
-    SslSigalg,
-    SslClientSigalg,
-    SslCurves,
-    SslAlpnProtocol,
-    DocumentRoot,
-    InvalidReferer,
-    Browser(bool),
-    Msie,
-    SecureLink,
-    SecureLinkExpires,
-    UidGot,
-    UidSet,
-    UidReset,
-    SliceRange,
-    FastcgiScriptName,
-    FastcgiPathInfo,
-    RealpathRoot,
-    RequestFilename,
-    RequestId,
-    IsArgs,
-    NginxVersion,
-    Hostname,
-    TcpInfo(u8),
-    RequestCompletion,
-    ProxyProtocolTlv(String),
-    SslNone,
-    SslEarlyData,
-    SslClient(&'static str),
-    LimitRate,
-    Capture(String),
-    User(String),
-    Arg(String),
-    Http(String),
-    Cookie(String),
-    SentHttp(String),
-    SentTrailer(String),
-    UpstreamHttp(String),
-    UpstreamCookie(String),
-    UpstreamTrailer(String),
-    GzipRatio,
-    LimitReq,
-    LimitConn,
-    Stat(crate::shm::Stat),
-    ProxyProtocol(bool, bool),
-    RealipRemote(bool),
-    Geo(std::sync::Arc<crate::geo::Geo>),
-    Geoip(&'static str),
-    Map(crate::map::Slot),
-    Split(crate::split::Slot),
-    Set(String, Box<Var>),
-    Unprovided(String),
+pub trait Evaluate: Sized {
+    fn requested(r: &Request, name: &str) -> Option<Self>;
+    fn value(&self, r: &Request, s: &Sent, now: &Now) -> Option<Vec<u8>>;
 }
 
-impl Var {
-    pub(crate) fn named(name: &str) -> Option<Var> {
-        Var::lookup(None, name)
-    }
-
-    pub(crate) fn named_in(names: &Names, name: &str) -> Option<Var> {
-        Var::lookup(Some(names), name)
-    }
-
-    pub(crate) fn requested(r: &Request, name: &str) -> Option<Var> {
+impl Evaluate for Var {
+    fn requested(r: &Request, name: &str) -> Option<Var> {
         let tables = r.shared.tables.lock().unwrap().clone();
         match tables {
             Some(t) => Var::named_in(&t.names, name),
@@ -476,59 +308,7 @@ impl Var {
         }
     }
 
-    fn lookup(names: Option<&Names>, name: &str) -> Option<Var> {
-        let known = [
-            ("uri", Var::Uri), ("status", Var::Status), ("request_length", Var::RequestLength),
-            ("request_time", Var::RequestTime), ("bytes_sent", Var::BytesSent),
-            ("body_bytes_sent", Var::BodyBytesSent), ("pipe", Var::Pipe), ("msec", Var::Msec),
-            ("time_iso8601", Var::TimeIso8601), ("time_local", Var::TimeLocal), ("date_gmt", Var::Date(true)), ("date_local", Var::Date(false)),
-            ("remote_addr", Var::RemoteAddr), ("remote_port", Var::RemotePort), ("binary_remote_addr", Var::BinaryRemoteAddr),
-            ("server_addr", Var::ServerAddr), ("server_port", Var::ServerPort), ("remote_user", Var::RemoteUser), ("request", Var::Request), ("host", Var::Host),
-            ("request_uri", Var::RequestUri), ("args", Var::Args), ("request_body", Var::RequestBody), ("request_body_file", Var::RequestBodyFile),
-            ("connection", Var::Connection), ("connection_requests", Var::ConnectionRequests), ("connection_time", Var::ConnectionTime),
-            ("request_port", Var::RequestPort), ("is_request_port", Var::IsRequestPort), ("upstream_addr", Var::UpstreamAddr), ("upstream_status", Var::UpstreamStatus), ("upstream_cache_status", Var::UpstreamCacheStatus), ("pid", Var::Pid),
-            ("upstream_connect_time", Var::UpstreamTime(0)), ("upstream_header_time", Var::UpstreamTime(1)), ("upstream_response_time", Var::UpstreamTime(2)),
-            ("upstream_response_length", Var::UpstreamBytes(0)), ("upstream_bytes_received", Var::UpstreamBytes(1)), ("upstream_bytes_sent", Var::UpstreamBytes(2)),
-            ("proxy_host", Var::ProxyHost), ("proxy_port", Var::ProxyPort), ("proxy_add_x_forwarded_for", Var::ProxyAddXForwardedFor),
-            ("server_name", Var::ServerName), ("scheme", Var::Scheme), ("https", Var::Https), ("http2", Var::Http2), ("server_protocol", Var::ServerProtocol), ("request_method", Var::RequestMethod), ("limit_rate", Var::LimitRate),
-            ("ssl_protocol", Var::SslProtocol), ("ssl_server_name", Var::SslServerName), ("ssl_session_reused", Var::SslSessionReused),
-            ("ssl_client_verify", Var::SslClientVerify), ("ssl_client_s_dn", Var::SslClientSDn),
-            ("ssl_session_id", Var::SslSessionId), ("ssl_cipher", Var::SslCipher), ("ssl_ciphers", Var::SslCiphers),
-            ("ssl_curve", Var::SslCurve), ("ssl_curves", Var::SslCurves), ("ssl_sigalg", Var::SslSigalg), ("ssl_client_sigalg", Var::SslClientSigalg),
-            ("ssl_alpn_protocol", Var::SslAlpnProtocol), ("ssl_early_data", Var::SslEarlyData), ("ssl_ech_status", Var::SslNone), ("ssl_ech_outer_server_name", Var::SslNone),
-            ("ssl_client_serial", Var::SslClient("serial")), ("ssl_client_fingerprint", Var::SslClient("fingerprint")),
-            ("ssl_client_i_dn", Var::SslClient("i_dn")), ("ssl_client_s_dn_legacy", Var::SslClient("s_dn_legacy")), ("ssl_client_i_dn_legacy", Var::SslClient("i_dn_legacy")),
-            ("ssl_client_v_start", Var::SslClient("v_start")), ("ssl_client_v_end", Var::SslClient("v_end")), ("ssl_client_v_remain", Var::SslClient("v_remain")),
-            ("ssl_client_raw_cert", Var::SslClient("raw_cert")), ("ssl_client_cert", Var::SslClient("cert")), ("ssl_client_escaped_cert", Var::SslClient("escaped_cert")),
-            ("document_uri", Var::Uri), ("query_string", Var::Args), ("is_args", Var::IsArgs),
-            ("document_root", Var::DocumentRoot), ("fastcgi_script_name", Var::FastcgiScriptName), ("fastcgi_path_info", Var::FastcgiPathInfo), ("realpath_root", Var::RealpathRoot), ("request_filename", Var::RequestFilename),
-            ("request_id", Var::RequestId), ("invalid_referer", Var::InvalidReferer), ("modern_browser", Var::Browser(true)), ("ancient_browser", Var::Browser(false)), ("msie", Var::Msie), ("secure_link", Var::SecureLink), ("secure_link_expires", Var::SecureLinkExpires), ("uid_got", Var::UidGot), ("uid_set", Var::UidSet), ("slice_range", Var::SliceRange), ("nginx_version", Var::NginxVersion), ("hostname", Var::Hostname), ("request_completion", Var::RequestCompletion), ("gzip_ratio", Var::GzipRatio), ("limit_req_status", Var::LimitReq), ("limit_conn_status", Var::LimitConn),
-            ("connections_active", Var::Stat(crate::shm::Stat::Active)), ("connections_reading", Var::Stat(crate::shm::Stat::Reading)),
-            ("connections_writing", Var::Stat(crate::shm::Stat::Writing)), ("connections_waiting", Var::Stat(crate::shm::Stat::Waiting)),
-            ("tcpinfo_rtt", Var::TcpInfo(0)), ("tcpinfo_rttvar", Var::TcpInfo(1)), ("tcpinfo_snd_cwnd", Var::TcpInfo(2)), ("tcpinfo_rcv_space", Var::TcpInfo(3)),
-            ("proxy_protocol_addr", Var::ProxyProtocol(false, false)), ("proxy_protocol_port", Var::ProxyProtocol(false, true)), ("proxy_protocol_server_addr", Var::ProxyProtocol(true, false)),
-            ("proxy_protocol_server_port", Var::ProxyProtocol(true, true)), ("realip_remote_addr", Var::RealipRemote(false)), ("realip_remote_port", Var::RealipRemote(true)),
-            ("content_length", Var::ContentLength), ("content_type", Var::Http("content-type".into())),
-        ];
-        let prefixed: [(&str, fn(String) -> Var, bool); 9] = [
-            ("http_", Var::Http, true), ("sent_http_", Var::SentHttp, true), ("sent_trailer_", Var::SentTrailer, true),
-            ("upstream_http_", Var::UpstreamHttp, true), ("arg_", Var::Arg, false), ("cookie_", Var::Cookie, false),
-            ("upstream_cookie_", Var::UpstreamCookie, false), ("upstream_trailer_", Var::UpstreamTrailer, true), ("proxy_protocol_tlv_", Var::ProxyProtocolTlv, false),
-        ];
-        let found = prefixed.into_iter().find_map(|(p, var, dashes)| name.strip_prefix(p).map(|n| var(if dashes { n.replace('_', "-") } else { n.to_string() })));
-        let is_prefixed = found.is_some();
-        let capture = || names.is_some_and(|n| n.captures.iter().any(|c| c == name)).then(|| Var::Capture(name.to_string()));
-        let declared = || names.is_some_and(|n| n.user.iter().any(|u| u == name));
-        let user = || (name.bytes().all(|c| c.is_ascii_digit()) || declared()).then(|| Var::User(name.to_string()));
-        let var = found.or_else(|| known.into_iter().find(|(n, _)| *n == name).map(|(_, v)| v)).or_else(|| crate::geoip::VARIABLES.into_iter().find(|v| *v == name).map(Var::Geoip)).or_else(|| names.and_then(|n| crate::geo::find_in(&n.geos, name)).map(Var::Geo))
-            .or_else(|| names.and_then(|n| crate::map::find_in(&n.maps, name)).map(Var::Map))
-            .or_else(|| names.and_then(|n| crate::split::find_in(&n.splits, name)).map(Var::Split)).or_else(capture).or_else(user).or_else(|| (name == "uid_reset").then_some(Var::UidReset));
-        let var = var.map(|v| if (kept(&v) || is_prefixed) && declared() { Var::Set(name.to_string(), Box::new(v)) } else { v });
-        if matches!(var, Some(Var::DocumentRoot | Var::RealpathRoot | Var::RequestFilename | Var::FastcgiScriptName | Var::FastcgiPathInfo)) && let Some(names) = names { names.files.store(true, std::sync::atomic::Ordering::Relaxed); }
-        var
-    }
-
-    pub fn value(&self, r: &Request, s: &Sent, now: &Now) -> Option<Vec<u8>> {
+    fn value(&self, r: &Request, s: &Sent, now: &Now) -> Option<Vec<u8>> {
         Some(bytes(match self {
             Var::Uri | Var::RequestMethod if r.method.is_empty() => return None,
             Var::Uri => r.uri.clone(),
@@ -644,10 +424,10 @@ impl Var {
             Var::UpstreamHttp(name) => joined(if s.upstream.is_empty() { &r.upstream } else { &s.upstream }, name, ", ")?,
             Var::UpstreamCookie(name) => set_cookie(if s.upstream.is_empty() { &r.upstream } else { &s.upstream }, name)?,
             Var::UpstreamTrailer(name) => joined(&r.shared.trailers.lock().unwrap(), name, ", ")?,
-            Var::Geo(geo) => geo.cached(r, s),
+            Var::Geo(geo) => crate::geo::cached(geo, r, s),
             Var::Geoip(name) => return crate::geoip::value(name, r),
-            Var::Map(map) => map.value(r, s)?,
-            Var::Split(split) => split.value(r, s)?,
+            Var::Map(map) => crate::map::value(map, r, s)?,
+            Var::Split(split) => crate::split::value(split, r, s)?,
             Var::Set(name, var) => match r.shared.vars.lock().unwrap().iter().find(|v| v.0 == *name) { Some(v) => v.1.clone(), None => return var.value(r, s, now) },
         }.as_str()))
     }
@@ -760,41 +540,32 @@ pub fn decode_base64(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-pub type Part = crate::template::Part<Var>;
-
-pub type Template = crate::template::Template<Var>;
-
 pub use crate::template::Escape;
 pub(crate) use crate::template::{escape_default, escape_json};
 
-impl Template {
-    pub fn parse(s: &str) -> Result<Template, String> {
-        Template::parse_with(s, |name| Var::named(name).map_or_else(|| unknown(false, None, name), Ok))
+pub trait Render: Sized {
+    fn requested(r: &Request, s: &str) -> Result<Self, String>;
+    fn value(&self, r: &Request, s: &Sent) -> Cow<'_, str>;
+    fn render(&self, r: &Request, s: &Sent) -> String;
+    fn log_line(&self, r: &Request, s: &Sent, escape: Escape) -> Vec<u8>;
+}
+
+impl Render for Template {
+    fn requested(r: &Request, s: &str) -> Result<Template, String> {
+        Template::parse_with(s, |name| Var::requested(r, name).ok_or_else(|| format!("unknown \"{name}\" variable")))
     }
 
-    pub fn parse_named(names: &Names, s: &str) -> Result<Template, String> {
-        Template::parse_with(s, |name| Var::named_in(names, name).map_or_else(|| unknown(names.analyzing, None, name), Ok))
-    }
-
-    pub fn requested(r: &Request, s: &str) -> Result<Template, String> {
-        Template::parse_with(s, |name| Var::requested(r, name).map_or_else(|| unknown(false, None, name), Ok))
-    }
-
-    pub fn parse_in(names: &Names, s: &str) -> Result<Template, String> {
-        Template::parse_with(s, |name| Var::named_in(names, name).map_or_else(|| unknown(names.analyzing, Some(names), name), Ok))
-    }
-
-    pub fn value(&self, r: &Request, s: &Sent) -> Cow<'_, str> {
+    fn value(&self, r: &Request, s: &Sent) -> Cow<'_, str> {
         self.fixed().map_or_else(|| Cow::Owned(self.render(r, s)), Cow::Borrowed)
     }
 
-    pub fn render(&self, r: &Request, s: &Sent) -> String {
+    fn render(&self, r: &Request, s: &Sent) -> String {
         let now = Now::default();
         let value = |v: &Var| v.value(r, s, &now).map(|v| text(&v)).unwrap_or_default();
         self.0.iter().map(|p| match p { Part::Text(t) => t.clone(), Part::Var(v) => value(v) }).collect()
     }
 
-    pub fn log_line(&self, r: &Request, s: &Sent, escape: Escape) -> Vec<u8> {
+    fn log_line(&self, r: &Request, s: &Sent, escape: Escape) -> Vec<u8> {
         let (now, mut out) = (Now::default(), Vec::new());
         for part in &self.0 {
             let value = match part { Part::Text(t) => { out.extend_from_slice(t.as_bytes()); continue } Part::Var(v) => v.value(r, s, &now) };

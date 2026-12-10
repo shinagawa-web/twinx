@@ -42,6 +42,7 @@ mod mail;
 mod stream_proxy;
 mod mp4;
 mod ofc;
+mod plain;
 #[allow(dead_code)]
 mod pkcs11;
 mod ocsp;
@@ -747,8 +748,8 @@ fn analyze(file: &Path) -> (Result<(usize, bool, conf::Config), conf::Refused>, 
     let wrapped = !main.iter().any(|d| d.name == "http" || d.name == "events");
     if wrapped {
         let at = format!("{}:1", file.display());
-        let http = config::Directive { name: "http".into(), args: Vec::new(), block: Some(main), at: at.clone() };
-        main = vec![config::Directive { name: "events".into(), args: Vec::new(), block: Some(Vec::new()), at }, http];
+        let http = config::Directive { name: "http".into(), args: Vec::new(), block: Some(main), at: at.clone(), end: at.clone() };
+        main = vec![config::Directive { name: "events".into(), args: Vec::new(), block: Some(Vec::new()), at: at.clone(), end: at }, http];
     }
     let (config, notes) = conf::analyze(&main, dir, &host::Os, notes.into_vec());
     (config.map(|config| (files, wrapped, config)), notes)

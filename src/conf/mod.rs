@@ -32,6 +32,8 @@ use log::{log_cache_params, log_escape, log_level, log_parameters, syslog};
 #[macro_use]
 mod proxy;
 use proxy::proxy_pass_slashes;
+mod tls_load;
+pub use tls_load::{BUILTIN, Ocsp, SessionOptions, Stapling};
 #[macro_use]
 mod ssl;
 use ssl::{certified, small_ssl_buffer, verify_client};
@@ -1022,6 +1024,7 @@ impl Default for MailLevel {
 
 #[cfg(test)]
 pub fn build(main: &[Directive], prefix: &Path) -> Result<Config, String> {
+    tests::checks_as_it_replays(main, prefix, &crate::host::Os, Vec::new());
     build_with(main, prefix, &crate::host::Os)
 }
 
@@ -1037,11 +1040,40 @@ pub fn analyze(main: &[Directive], prefix: &Path, host: &dyn Host, read: Vec<cra
     let unprovided: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
     let mut notes = read;
     let built = build_levels(main, prefix, host, &unprovided, Some(&mut notes));
-    for name in std::mem::take(&mut *unprovided.lock().unwrap()) {
+    note_unprovided(main, std::mem::take(&mut *unprovided.lock().unwrap()), &mut notes);
+    (built, notes)
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Checked {
+    pub ignored: Vec<String>,
+    pub warnings: Vec<String>,
+    pub conflicts: Vec<(String, String)>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn check(main: &[Directive], prefix: &Path, host: &dyn Host, mut notes: Vec<crate::config::Note>) -> (Result<Checked, Refused>, Vec<crate::config::Note>) {
+    let Read { config, journal, unprovided, mut obsolete, error, .. } = match read(main, prefix, host, Some(&mut notes)) {
+        Ok(read) => read,
+        Err(refused) => return (Err(refused), notes),
+    };
+    note_unprovided(main, unprovided, &mut notes);
+    let ReadConfig { ignored, mut warnings, conflicts, .. } = config;
+    let checked = match journal::check(journal, error, host.files()) {
+        Ok(()) => Ok(Checked { ignored, warnings, conflicts }),
+        Err(error) => {
+            warnings.append(&mut obsolete);
+            Err(Refused { error, warnings })
+        }
+    };
+    (checked, notes)
+}
+
+fn note_unprovided(main: &[Directive], names: Vec<String>, notes: &mut Vec<crate::config::Note>) {
+    for name in names {
         let at = first_use(main, &name).or_else(|| main.first().map(|d| d.at.as_str())).unwrap_or_default().to_string();
         notes.push(crate::config::Note { at, what: format!("the value of ${name} is not known: twinx does not provide it") });
     }
-    (built, notes)
 }
 
 fn first_use<'a>(block: &'a [Directive], name: &str) -> Option<&'a str> {
@@ -1332,7 +1364,7 @@ fn skip_unimplemented(block: &[Directive], ctx: Option<Context>, skips: &mut Ski
         }
         let inner_ctx = ctx.and_then(|c| inner_context(c, &d.name));
         let inner = d.block.as_deref().filter(|_| !DATA_BLOCKS.contains(&d.name.as_str())).map(|b| skip_unimplemented(b, inner_ctx, skips, user, notes)).transpose()?;
-        out.push(Directive { name: d.name.clone(), args: d.args.clone(), block: inner.or_else(|| d.block.clone()), at: d.at.clone() });
+        out.push(Directive { name: d.name.clone(), args: d.args.clone(), block: inner.or_else(|| d.block.clone()), at: d.at.clone(), end: d.end.clone() });
     }
     if !kept.is_empty() { skips.insert(out.as_ptr() as usize, kept); }
     Ok(out)
@@ -1755,15 +1787,7 @@ pub fn bytes_regex(p: &str, caseless: bool) -> Result<regex::bytes::Regex, regex
 
 pub const GZIP_PROXIED: [(&str, u16); 9] = [("off", 1 << 1), ("expired", 1 << 2), ("no-cache", 1 << 3), ("no-store", 1 << 4), ("private", 1 << 5), ("no_last_modified", 1 << 6), ("no_etag", 1 << 7), ("auth", 1 << 8), ("any", 1 << 9)];
 
-pub(crate) fn pcre(p: &str) -> String {
-    let (mut out, mut rest) = (String::new(), p);
-    while let Some(i) = rest.find("\\Q") {
-        let (quoted, next) = rest[i + 2..].split_once("\\E").unwrap_or((&rest[i + 2..], ""));
-        out += &format!("{}{}", &rest[..i], regex::escape(quoted));
-        rest = next;
-    }
-    out + rest
-}
+pub(crate) use crate::plain::pattern::pcre;
 
 pub(crate) fn flag(d: &Directive) -> Result<bool, String> {
     let (value, name) = (&d.args[0], &d.name);
