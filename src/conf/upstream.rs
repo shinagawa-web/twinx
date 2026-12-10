@@ -87,7 +87,7 @@ impl HttpUpstream {
         (upstream.name, upstream.keepalive, upstream.balance) = (self.name, self.keepalive, self.balance);
         upstream.resolving = self.resolving.into_iter().map(|(r, _)| r).collect();
         upstream.resolver = self.resolver.and_then(|(id, timeout)| resolvers.get(&id).map(|r| (Arc::clone(r), timeout)));
-        (upstream.sticky_route, upstream.sticky_cookie, upstream.sticky_learn) = (self.sticky_route, self.sticky_cookie, self.sticky_learn.map(|l| Arc::new(l.build())));
+        (upstream.sticky_route, upstream.sticky_cookie, upstream.sticky_learn) = (self.sticky_route, self.sticky_cookie, self.sticky_learn.map(|l| Arc::new(crate::upstream::Learn::new(l))));
         upstream
     }
 }
