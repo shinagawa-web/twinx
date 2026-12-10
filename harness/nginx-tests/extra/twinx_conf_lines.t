@@ -54,7 +54,7 @@ my @cases = (
 	['cache path used twice, both lines',
 		"events { }\nhttp {\n    proxy_cache_path c\n        keys_zone=a:1m;\n"
 		. "    proxy_cache_path\n        c\n        keys_zone=b:1m;\n}\n",
-		"the same path name \"$d/c\" used in $f:4 and in $f:7 in $f:7"],
+		"the same path name \"$d/c\" used in $f:4 and in $f:7"],
 );
 
 $t->plan(scalar @cases);
