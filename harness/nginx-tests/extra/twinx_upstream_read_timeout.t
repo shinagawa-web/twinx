@@ -21,7 +21,8 @@ my $t = Test::Nginx->new()->has(qw/http proxy fastcgi scgi uwsgi memcached cache
 
 my $step = 0.8;
 my $ok = qr/^HTTP\/1\.1 200 .*ok(\x0d\x0a0\x0d\x0a\x0d\x0a)?$/s;
-my $late = qr/^HTTP\/1\.1 504 /;
+my $late = qr/^HTTP\/1\.1 504 .*X-Status: 504\x0d/s;
+my $next = qr/^HTTP\/1\.1 200 .*X-Status: 504, 200\x0d.*ok/s;
 my $head = 'reading response header from upstream';
 
 my @protocols = qw/proxy fastcgi scgi uwsgi memcached/;
@@ -43,8 +44,8 @@ my @rows = map { my $p = $_; map { [ $p, '', @$_ ] } @plain, $p eq 'memcached' ?
 	@protocols;
 
 push @rows, (
-	[ 'proxy', 'next', 'next server', 'mute', [], $ok, 1.5, 6, $head ],
-	[ 'fastcgi', 'next', 'next server', 'mute', [], $ok, 1.5, 6, $head ],
+	[ 'proxy', 'next', 'next server', 'mute', [], $next, 1.5, 6, $head ],
+	[ 'fastcgi', 'next', 'next server', 'mute', [], $next, 1.5, 6, $head ],
 	[ 'fastcgi', 'cache', 'slow body, cached', 'body', [], $ok, 3, 8 ],
 	[ 'proxy', 'upgrade', 'upgraded, silent client', 'push', [],
 		qr/^HTTP\/1\.1 101 .*ppppok$/s, 3, 8 ],
@@ -116,6 +117,8 @@ http {
         server_name  localhost;
 
         set \$memcached_key \$uri;
+
+        add_header X-Status \$upstream_status always;
 
 $locations    }
 }
