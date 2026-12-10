@@ -1,4 +1,5 @@
 use super::*;
+use super::building::{AccessLog, Cache, Resolver};
 use super::plain::{Limits, Resolvers};
 
 pub(super) type BuiltAccessLogs = HashMap<usize, Vec<Arc<AccessLog>>>;

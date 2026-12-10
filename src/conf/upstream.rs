@@ -108,7 +108,10 @@ pub(super) fn apply_hash(up: &mut HttpUpstream, names: &crate::vars::Names, args
     let key = Template::parse_in(names, &args[0]).map_err(|e| format!("{e} in {at}"))?;
     if !used { return Ok(()) }
     up.balance = match args.get(1) {
-        Some(_) => Balance::Consistent(key, crate::stream_proxy::chash_points(up.peers.iter().enumerate().filter(|(_, p)| !p.backup).map(|(i, p)| (i, &*p.name, p.weight as u64)))),
+        Some(_) => {
+            let points = twinx_engine::stream_upstream::chash_points(up.peers.iter().enumerate().filter(|(_, p)| !p.backup).map(|(i, p)| (i, &*p.name, p.weight as u64)));
+            Balance::Consistent(key, if up.zones.is_empty() { points? } else { points.unwrap_or_default() })
+        }
         None => Balance::Hash(key),
     };
     Ok(())

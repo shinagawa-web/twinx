@@ -440,9 +440,9 @@ fn a_stream_upstream_block_is_read_into_plain_data() {
     assert_eq!(plain.resolver_timeout, Some(Duration::from_secs(2)));
     assert_eq!(zones.get("z"), Some(&(1 << 20)));
     let mut before = crate::stream_proxy::Group::new("u".into(), plain.peers.iter().cloned().map(crate::stream_proxy::built).collect());
-    before.balance = crate::stream_proxy::Balance::Consistent(key.clone(), crate::stream_proxy::points(&plain.peers));
+    before.balance = crate::stream_proxy::Balance::Consistent(key.clone(), crate::stream_proxy::points(&plain.peers).unwrap());
     before.resolving = plain.resolving.iter().map(|(r, _)| crate::stream_proxy::built_resolving(r.clone())).collect();
-    assert_eq!(format!("{:?}", plain.build(&Default::default())), format!("{before:?}"));
+    assert_eq!(format!("{:?}", crate::conf::stream_build::built_group(plain, &Default::default())), format!("{before:?}"));
     let empty = parse("upstream u {\nzone z 1m;\n}", Path::new("t.conf")).unwrap();
     assert_eq!(stream_upstream_block(&crate::host::Os, &empty[0], &[], &mut zones, &mut crate::config::Notes::default(), &mut |_| Ok(())).unwrap_err(), "no servers are inside upstream in t.conf:3");
     let clash = parse("upstream v {\nserver 127.0.0.1:1;\nzone z 2m;\n}", Path::new("t.conf")).unwrap();
@@ -463,10 +463,10 @@ fn stream_plain_level_values_are_inherited_by_servers_and_applied_as_before() {
     }).collect();
     assert_eq!(levels.iter().map(|l| (l.timeout, l.connect_timeout, l.nodelay)).collect::<Vec<_>>(), [(Duration::from_secs(7), Duration::from_secs(2), false), (Duration::from_secs(5), Duration::from_secs(2), false)]);
     let mut after = crate::stream_proxy::Server::default();
-    levels[0].clone().apply(&mut after, &[]);
+    crate::conf::stream_build::apply(levels[0].clone(), &mut after, &[]);
     let before = crate::stream_proxy::Server { timeout: Duration::from_secs(7), connect_timeout: Duration::from_secs(2), nodelay: false, ret: Some(vec![crate::stream_proxy::Piece::Text("a".into())]), ..crate::stream_proxy::Server::default() };
     assert_eq!(format!("{after:?}"), format!("{before:?}"));
-    assert_eq!(format!("{:?}", { let mut s = crate::stream_proxy::Server::default(); StreamLevel::default().apply(&mut s, &[]); s }), format!("{:?}", crate::stream_proxy::Server::default()));
+    assert_eq!(format!("{:?}", { let mut s = crate::stream_proxy::Server::default(); crate::conf::stream_build::apply(StreamLevel::default(), &mut s, &[]); s }), format!("{:?}", crate::stream_proxy::Server::default()));
     let c = build_text("stream { proxy_timeout 5s; proxy_connect_timeout 2s; tcp_nodelay off; server { listen 9000; proxy_timeout 7s; return a; } server { listen 9001; return b; } }").unwrap();
     assert_eq!(c.stream.iter().map(|s| (s.timeout, s.connect_timeout, s.nodelay)).collect::<Vec<_>>(), [(Duration::from_secs(7), Duration::from_secs(2), false), (Duration::from_secs(5), Duration::from_secs(2), false)]);
 }
@@ -479,7 +479,7 @@ fn stream_tls_and_proxy_tls_level_values_are_inherited_by_servers_and_applied_as
     let mut level = StreamLevel { ret: Some(vec![crate::stream_proxy::Piece::Text("a".into())]), ..StreamLevel::default() };
     (level.tls.prefer, level.proxy_tls.ciphers) = (true, Some("HIGH".into()));
     let mut after = crate::stream_proxy::Server::default();
-    level.apply(&mut after, &[]);
+    crate::conf::stream_build::apply(level, &mut after, &[]);
     let before = crate::stream_proxy::Server { prefer: true, proxy_ssl_ciphers: Some("HIGH".into()), ret: Some(vec![crate::stream_proxy::Piece::Text("a".into())]), ..crate::stream_proxy::Server::default() };
     assert_eq!(format!("{after:?}"), format!("{before:?}"));
 }
@@ -494,7 +494,7 @@ fn stream_session_timeout_and_shared_session_cache_are_inherited_by_servers_and_
     let mut level = StreamLevel { ret: Some(vec![crate::stream_proxy::Piece::Text("a".into())]), ..StreamLevel::default() };
     (level.tls.session_timeout, level.tls.session_cache, level.tls.stapling.1.verify) = (120, StreamSessionCache { on: true, builtin: 100, shared: Some(("ST".into(), 1 << 20)) }, true);
     let mut after = crate::stream_proxy::Server::default();
-    level.apply(&mut after, &[]);
+    crate::conf::stream_build::apply(level, &mut after, &[]);
     let mut before = crate::stream_proxy::Server { ret: Some(vec![crate::stream_proxy::Piece::Text("a".into())]), ..crate::stream_proxy::Server::default() };
     (before.sessions.cache, before.sessions.builtin, before.sessions.timeout, before.stapling.1.verify) = (true, 100, 120, true);
     assert_eq!(format!("{after:?}"), format!("{before:?}"));
@@ -512,7 +512,7 @@ fn stream_allow_and_limit_conn_are_inherited_by_servers_and_applied_as_before() 
     let top = StreamLevel { access: vec![(crate::geo::net("127.0.0.1"), true)], conn_limits: vec![crate::limit::ConnPlain { zone: "c".into(), max: 2 }], ..StreamLevel::default() };
     let level = StreamLevel { ret: Some(vec![crate::stream_proxy::Piece::Text("a".into())]), ..top.clone() };
     let mut after = crate::stream_proxy::Server::default();
-    level.apply(&mut after, &zones);
+    crate::conf::stream_build::apply(level, &mut after, &zones);
     let before = crate::stream_proxy::Server { access: vec![(crate::geo::net("127.0.0.1"), true)], conn_limits: crate::limit::built_conn(&[crate::limit::conn_plain(&args, &[], has).unwrap()], &zones), ret: Some(vec![crate::stream_proxy::Piece::Text("a".into())]), ..crate::stream_proxy::Server::default() };
     assert_eq!(format!("{after:?}"), format!("{before:?}"));
 }
@@ -694,4 +694,14 @@ fn a_stream_level_error_comes_before_a_geoip_error_and_keeps_no_maps() {
     };
     assert!(failed(text).ends_with("in t.conf:2"));
     assert_eq!(failed(&text.replace("proxy_timeout x;", "")), "GeoIP_open(\"/nonexistent/GeoIP.dat\") failed in t.conf:1");
+}
+
+#[test]
+fn a_consistent_hash_whose_points_do_not_fit_into_memory_is_refused_without_a_zone() {
+    let conf = |zone: &str| format!("http {{ upstream u {{ {zone} hash $uri consistent; server 127.0.0.1:1 weight=100000000000000; }} server {{ location / {{ proxy_pass http://u; }} }} }}");
+    let stream = |zone: &str| format!("stream {{ upstream u {{ {zone} hash $remote_addr consistent; server 127.0.0.1:1 weight=100000000000000; }} server {{ listen 127.0.0.1:9000; proxy_pass u; }} }}");
+    for (refused, accepted) in [(conf(""), conf("zone huge_http 1m;")), (stream(""), stream("zone huge_stream 1m;"))] {
+        assert_eq!(build_text(&refused).map(drop), Err("malloc(256000000000000008) failed (12: Cannot allocate memory)".into()));
+        assert_eq!(build_text(&accepted).map(drop), Ok(()));
+    }
 }

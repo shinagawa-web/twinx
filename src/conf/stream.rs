@@ -139,7 +139,7 @@ pub(super) fn stream_peer(host: &dyn Host, args: &[String]) -> Result<Result<(tw
         let host = &args[0];
         if !resolve { return Err(format!("service upstream \"{host}\" requires \"resolve\" parameter")) }
         if host.parse::<SocketAddr>().is_ok() || !host.starts_with('[') && host.matches(':').count() == 1 { return Err(format!("service upstream \"{host}\" may not have port")) }
-        if host.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>().is_ok() { return Err(format!("service upstream \"{host}\" requires domain name")) }
+        if host.trim_start_matches('[').trim_end_matches(']').parse::<core::net::IpAddr>().is_ok() { return Err(format!("service upstream \"{host}\" requires domain name")) }
         let name = if service.starts_with('_') { format!("{service}.{host}") } else { format!("_{service}._tcp.{host}") };
         return Ok(Ok((peer, Some((host.clone(), 0, Some(name))))))
     }
@@ -392,7 +392,7 @@ pub(super) fn stream_level_plain(host: &dyn Host, p: &mut StreamLevel, d: &Direc
 
 #[derive(Debug, Default)]
 pub(super) struct StreamLogs {
-    pub formats: HashMap<String, crate::stream_proxy::Format>,
+    pub formats: HashMap<String, twinx_engine::piece::Format>,
     pub access: Vec<super::log::AccessPlain<Vec<twinx_engine::piece::Piece>>>,
 }
 
@@ -527,6 +527,7 @@ pub(super) fn stream_upstream_block(host: &dyn Host, d: &Directive, names: &[Str
         }
     }
     if upstream.peers.is_empty() && upstream.resolving.is_empty() && !notes.analyzing() && !inner.iter().any(|e| e.name == "server") { return Err(format!("no servers are inside upstream in {}", d.end)) }
+    if let (None, twinx_engine::stream_upstream::Balance::Consistent(_, points)) = (&upstream.zone, &mut upstream.balance) { *points = twinx_engine::stream_upstream::points(&upstream.peers)? }
     Ok(upstream)
 }
 
@@ -559,7 +560,7 @@ impl Builder<'_> {
         }
         for d in block.iter().filter(|d| d.name == "server").flat_map(|d| d.block.iter().flatten()).filter(|e| e.name == "set" && e.args.len() == 2) {
             let name = d.args[0].strip_prefix('$').filter(|n| !n.is_empty()).ok_or_else(|| format!("invalid variable name \"{}\" in {}", d.args[0], d.at))?;
-            if twinx_engine::piece::VARIABLES.contains(&name.to_ascii_lowercase().as_str()) || crate::geoip::VARIABLES.iter().any(|v| v.eq_ignore_ascii_case(name)) { return Err(format!("the duplicate \"{name}\" variable in {}", d.at)) }
+            if twinx_engine::piece::VARIABLES.contains(&name.to_ascii_lowercase().as_str()) || twinx_engine::vars::GEOIP.iter().any(|v| v.eq_ignore_ascii_case(name)) { return Err(format!("the duplicate \"{name}\" variable in {}", d.at)) }
             self.stream_maps.push(name.to_string());
         }
         self.stream_maps.iter_mut().for_each(|n| n.make_ascii_lowercase());
@@ -851,7 +852,7 @@ impl Builder<'_> {
                     let escape = d.args[1].strip_prefix("escape=").map(|e| log_escape(e).map_err(at)).transpose()?;
                     let line = &d.args[1 + escape.is_some() as usize..].concat();
                     match twinx_engine::piece::template_with(line, &self.stream_maps) {
-                        Ok(line) => { self.stream_logs.formats.insert(d.args[0].clone(), crate::stream_proxy::Format { line, escape: escape.unwrap_or(Escape::Default) }); }
+                        Ok(line) => { self.stream_logs.formats.insert(d.args[0].clone(), twinx_engine::piece::Format { line, escape: escape.unwrap_or(Escape::Default) }); }
                         Err(name) => self.unimplemented_stream(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
                     }
                 }

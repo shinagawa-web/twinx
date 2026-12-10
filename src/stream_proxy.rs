@@ -10,7 +10,7 @@ use tokio::net::TcpStream;
 
 use twinx_engine::addr::Socket;
 pub use twinx_engine::piece::{Format, Piece, template_with};
-pub use twinx_engine::stream_upstream::{Balance, Maps, Peer, Resolving, chash_points, points};
+pub use twinx_engine::stream_upstream::{Balance, Maps, Peer, Resolving, chash_points, missing_points, points};
 
 use crate::vars::Escape;
 
@@ -116,7 +116,7 @@ impl Group {
             peers.extend(found.iter().map(|&(addr, weight, backup)| Peer { name: addr.to_string(), addr, weight, backup, ..r.peer.clone() }));
         }
         let mut group = Group::new(self.name.clone(), peers);
-        group.balance = match &self.balance { Balance::Consistent(key, _) => Balance::Consistent(key.clone(), points(&group.peers)), b => b.clone() };
+        group.balance = match &self.balance { Balance::Consistent(key, _) => Balance::Consistent(key.clone(), points(&group.peers).unwrap_or_default()), b => b.clone() };
         group
     }
 
@@ -194,6 +194,11 @@ impl Group {
 
     pub fn key(&self) -> Option<&[Piece]> {
         match &self.balance { Balance::RoundRobin | Balance::LeastConn => None, Balance::Random(_) => Some(&[]), Balance::Hash(k) | Balance::Consistent(k, _) => Some(k) }
+    }
+
+    fn missing_points(&self) -> Option<String> {
+        let Balance::Consistent(_, points) = &self.balance else { return None };
+        missing_points(points, self.peers.iter().filter(|p| !p.backup).map(|p| p.weight))
     }
 
     pub fn hashing(&self, key: Vec<u8>) -> Hashing {
@@ -1046,6 +1051,7 @@ fn ssl_name(name: &str) -> &str {
 
 const INFO: usize = 1;
 const ERROR: usize = 4;
+const EMERG: usize = 7;
 
 fn tcp_up(s: TcpStream, server: &Server) -> Up {
     let _ = s.set_nodelay(true);
@@ -1068,6 +1074,11 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
         }
     };
     let group = group.map(|g| g.now());
+    if let Some(e) = group.as_ref().and_then(|g| g.missing_points()) {
+        session.error(&server.error_log, EMERG, &e, true);
+        session.status.set(500);
+        return None
+    }
     let mut hashing = group.as_ref().and_then(|g| Some(g.hashing(session.eval(g.key()?, &crate::vars::Now::default()))));
     let mut tried = Vec::new();
     let first = Instant::now();
@@ -1914,7 +1925,7 @@ mod tests {
         let peer = |port: u16, down| Peer { name: format!("127.0.0.1:{port}"), addr: SocketAddr::from(([127, 0, 0, 1], port)), weight: 1, down, backup: false, max_fails: 1, fail_timeout: Duration::from_secs(10), max_conns: 0 };
         let group = |peers, consistent| {
             let mut g = Group::new("h".into(), peers);
-            g.balance = if consistent { Balance::Consistent(Vec::new(), points(&g.peers)) } else { Balance::Hash(Vec::new()) };
+            g.balance = if consistent { Balance::Consistent(Vec::new(), points(&g.peers).unwrap()) } else { Balance::Hash(Vec::new()) };
             g
         };
         let pick = |g: &Group, key: &str, tried: &[usize]| g.pick_hashed(tried, &mut g.hashing(key.into()));

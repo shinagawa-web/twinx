@@ -118,9 +118,14 @@ fn proxy_cache_zones() {
     for (text, message, at) in [
         ("http {\nserver {\nproxy_cache Z;\n}\n}", "\"proxy_cache\" zone \"Z\" is unknown", 3),
         ("http {\nserver {\nsecure_link_secret s;\nsecure_link $arg_h; }\n}", "\"secure_link_secret\" cannot be mixed with \"secure_link\" and \"secure_link_md5\"", 3),
+        ("http {\nproxy_cache Z;\nserver {\nlocation / { proxy_cache off; } }\n}", "\"proxy_cache\" zone \"Z\" is unknown", 2),
     ] {
         assert_eq!(build_text(text).unwrap_err(), format!("{message} in t.conf:5"));
         assert_eq!(analyzed_text(text).0.unwrap_err(), format!("{message} in t.conf:{at}"));
+    }
+    for text in ["http {\nproxy_cache Z;\n}", "http {\nproxy_cache Z;\nserver { proxy_cache off; } }"] {
+        assert_eq!(build_text(text).unwrap_err(), "zero size shared memory zone \"Z\"");
+        assert_eq!(analyzed_text(text).0.unwrap_err(), "zero size shared memory zone \"Z\" in t.conf:2");
     }
     assert_eq!(build_text("http { proxy_cache_path c levels=1; }").unwrap_err(), "\"proxy_cache_path\" must have \"keys_zone\" parameter in t.conf:1");
 }

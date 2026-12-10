@@ -228,10 +228,10 @@ impl Builder<'_> {
             return Err(Err(format!("unknown log format \"{name}\"")));
         }
         let LogParameters { buffer, gzip, condition } = log_parameters(args).map_err(Err)?;
-        let template = |v: &str| crate::stream_proxy::template_with(v, &self.stream_maps).map_err(Ok);
+        let template = |v: &str| twinx_engine::piece::template_with(v, &self.stream_maps).map_err(Ok);
         let condition = condition.map(|c| template(&c)).transpose()?;
         let path = template(&self.path(&args[0]).to_string_lossy())?;
-        let literal = path.iter().all(|p| matches!(p, crate::stream_proxy::Piece::Text(_)));
+        let literal = path.iter().all(|p| matches!(p, twinx_engine::piece::Piece::Text(_)));
         let target = if let Some(params) = args[0].strip_prefix("syslog:") {
             TargetPlain::Log(self.syslog_log(params, true, at).map_err(Err)?)
         } else if literal {

@@ -256,7 +256,7 @@ impl Upstream {
         let mut up = Upstream::new(peers);
         (up.name, up.sticky_route, up.sticky_cookie, up.sticky_learn, up.keepalive) = (self.name.clone(), self.sticky_route.clone(), self.sticky_cookie.clone(), self.sticky_learn.clone(), self.keepalive.clone());
         up.balance = match &self.balance {
-            Balance::Consistent(key, _) => Balance::Consistent(key.clone(), crate::stream_proxy::chash_points(up.peers.iter().enumerate().filter(|(_, p)| !p.backup).map(|(i, p)| (i, &*p.name, p.weight as u64)))),
+            Balance::Consistent(key, _) => Balance::Consistent(key.clone(), crate::stream_proxy::chash_points(up.peers.iter().enumerate().filter(|(_, p)| !p.backup).map(|(i, p)| (i, &*p.name, p.weight as u64))).unwrap_or_default()),
             b => b.clone(),
         };
         up
@@ -378,6 +378,11 @@ impl Upstream {
             tried[b] = true;
             Some(b)
         })
+    }
+
+    pub fn missing_points(&self) -> Option<String> {
+        let Balance::Consistent(_, points) = &self.balance else { return None };
+        crate::stream_proxy::missing_points(points, self.peers.iter().filter(|p| !p.backup).map(|p| p.weight as u64))
     }
 
     pub fn hashed(&self, client: IpAddr, headers: &[(String, String)], key: impl Fn(&Template) -> String) -> Hashed {
@@ -607,7 +612,7 @@ mod tests {
 
     #[test]
     fn a_hash_key_keeps_its_peer_and_rehashes_past_a_tried_or_failed_one() {
-        let points = |u: &Upstream| crate::stream_proxy::chash_points(u.peers.iter().enumerate().map(|(i, p)| (i, &*p.name, p.weight as u64)));
+        let points = |u: &Upstream| crate::stream_proxy::chash_points(u.peers.iter().enumerate().map(|(i, p)| (i, &*p.name, p.weight as u64))).unwrap();
         for consistent in [false, true] {
             let mut u = peers(3, 1);
             let key = Template::parse("k").unwrap();
@@ -627,7 +632,7 @@ mod tests {
 
     #[test]
     fn consistent_hash_moves_only_the_keys_of_a_removed_peer() {
-        let up = |n: usize| { let mut u = peers(n, 1); let p = crate::stream_proxy::chash_points(u.peers.iter().enumerate().map(|(i, p)| (i, &*p.name, 1))); u.balance = Balance::Consistent(Template::default(), p); u };
+        let up = |n: usize| { let mut u = peers(n, 1); let p = crate::stream_proxy::chash_points(u.peers.iter().enumerate().map(|(i, p)| (i, &*p.name, 1))).unwrap(); u.balance = Balance::Consistent(Template::default(), p); u };
         let (three, two) = (up(3), up(2));
         let addr = |u: &Upstream, k: usize| { let i = u.choose(&mut vec![false; u.peers.len()], &mut u.hashed([127, 0, 0, 1].into(), &[], |_| k.to_string())).unwrap(); u.peers[i].addr.clone() };
         assert!((0..50).all(|k| { let a = addr(&three, k); a == three.peers[2].addr || a == addr(&two, k) }));

@@ -4,6 +4,7 @@ impl Builder<'_> {
     pub(super) fn server(&mut self, block: &[Directive], parent: &ReadLevel, at: &str) -> Result<ReadServer, String> {
         let mut s = ReadServer { listen: Vec::new(), names: Vec::new(), name: "".into(), level: parent.clone(), locations: Vec::new(), children: Vec::new(), ssl: Vec::new(), tls: Default::default(), defaults: Vec::new(), defaults_at: Vec::new(), backlogs: Vec::new(), buffers: Vec::new(), ipv6only_off: Vec::new(), sockopts: Vec::new(), reuseport: Vec::new(), http2: Vec::new(), proxy_protocol: Vec::new(), sockets: Vec::new(), binds: Vec::new(), named: false, at: String::new(), tables: Default::default() };
         self.level(block, SRV, &mut s.level)?;
+        self.inherited_zones_check(&s.level)?;
         let mut listens = Vec::new();
         for d in block {
             match d.name.as_str() {
@@ -109,7 +110,7 @@ impl Builder<'_> {
             let at = block.iter().rev().find(|d| d.name == "ssl_early_data" || d.name == "ssl_session_ticket_key").map_or(at, |d| d.at.as_str());
             if self.analysis { self.note(at, what) } else { return Err(format!("{what} in {at}")) }
         }
-        let options = ssl::ServerOptions { verify: l.ssl_verify_client > 0, sessions: l.ssl_sessions.clone(), compress: l.ssl_certificate_compression, ciphers: l.ssl_ciphers.as_ref().map(|c| c.0.clone()), protocols: l.ssl_protocols, prefer: l.ssl_prefer_server_ciphers, curves: l.ssl_ecdh_curve.clone(), crl: l.ssl_crl.clone(), depth: l.ssl_verify_depth, ocsp: l.ssl_ocsp.map(|leaf| crate::ocsp::Ocsp { leaf, responder: l.ssl_ocsp_responder.clone(), cache: l.ssl_ocsp_cache.clone() }), ticket_keys: l.ssl_session_ticket_key.clone(), stapling: l.ssl_stapling.then(|| crate::tls::Stapling { verify: l.ssl_stapling_verify, responder: l.ssl_stapling_responder.clone(), file: l.ssl_stapling_file.clone() }), client_ca: l.ssl_client_certificate.clone() };
+        let options = ssl::ServerOptions { verify: l.ssl_verify_client > 0, sessions: l.ssl_sessions.clone(), compress: l.ssl_certificate_compression, ciphers: l.ssl_ciphers.as_ref().map(|c| c.0.clone()), protocols: l.ssl_protocols, prefer: l.ssl_prefer_server_ciphers, curves: l.ssl_ecdh_curve.clone(), crl: l.ssl_crl.clone(), depth: l.ssl_verify_depth, ocsp: l.ssl_ocsp.map(|leaf| twinx_engine::tls::Ocsp { leaf, responder: l.ssl_ocsp_responder.clone(), cache: l.ssl_ocsp_cache.clone() }), ticket_keys: l.ssl_session_ticket_key.clone(), stapling: l.ssl_stapling.then(|| twinx_engine::tls::Stapling { verify: l.ssl_stapling_verify, responder: l.ssl_stapling_responder.clone(), file: l.ssl_stapling_file.clone() }), client_ca: l.ssl_client_certificate.clone() };
         let strict = !l.ssl_certificate.is_empty() || l.ssl_reject_handshake;
         if self.analysis {
             if let Err(e) = conf_commands("ssl_conf_command", &l.ssl_conf_command, &mut { l.ssl_protocols }) { if strict { return Err(e) } }
@@ -212,8 +213,10 @@ impl Builder<'_> {
         if let Some(domain) = domain { level.proxy_cookie_domain = domain; }
         if let Some(path) = path { level.proxy_cookie_path = path; }
         if secure_link.iter().any(Option::is_some) {
-            if let [variable, md5, Some(d)] = secure_link {
-                if variable.is_some() || md5.is_some() { return Err(self.at_http_end("\"secure_link_secret\" cannot be mixed with \"secure_link\" and \"secure_link_md5\"".into(), d)); }
+            let mut secure_link = secure_link;
+            if let [variable, md5, Some(d)] = secure_link && (variable.is_some() || md5.is_some()) {
+                if ctx != HTTP { return Err(self.at_http_end("\"secure_link_secret\" cannot be mixed with \"secure_link\" and \"secure_link_md5\"".into(), &d.at)); }
+                secure_link[2] = None;
             }
             let [variable, md5, secret] = secure_link.map(|d| d.map(|d| &d.args[0]));
             let template = |t: Option<&String>| t.map(|t| self.template(t)).transpose();

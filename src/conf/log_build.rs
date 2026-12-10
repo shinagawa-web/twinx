@@ -1,6 +1,7 @@
 use std::fs::{File, OpenOptions};
 
 use super::*;
+use super::building::{AccessLog, Cache, Target};
 use super::log::{AccessPlain, ErrorPlain, Load, LogCachePlain, LogPlain, Open, TargetPlain};
 
 fn connect(addr: SocketAddr) -> Option<File> {
@@ -60,23 +61,21 @@ pub(super) fn log_cache_of((max, inactive, min_uses, valid): LogCachePlain) -> A
     Arc::new(Cache::new(max, inactive, min_uses, valid))
 }
 
-impl Load {
-    pub(super) fn run(self, logs: &[Arc<crate::log::Log>]) -> Result<(), String> {
-        let analyzing = self.analysis;
-        let file = match self.open {
-            Open::Stderr => {
-                use std::os::fd::AsFd;
-                std::io::stderr().as_fd().try_clone_to_owned().map(File::from).map_err(|e| format!("dup() failed ({e})"))
-            }
-            Open::Path(path) => {
-                let target = if analyzing { Path::new("/dev/null") } else { path.as_path() };
-                OpenOptions::new().create(true).append(true).open(target).map_err(|e| format!("open() \"{}\" failed ({e})", path.display()))
-            }
-            Open::Syslog(_, _) if analyzing => File::open("/dev/null").map_err(|e| e.to_string()),
-            Open::Syslog(addr, server) => addr.and_then(connect).ok_or_else(|| format!("host not found in \"{server}\"")),
-        };
-        let file = file.map_err(|e| format!("{e} in {}", self.at))?;
-        if let Some(log) = logs.get(self.log) { let _ = log.file.set(file); }
-        Ok(())
-    }
+pub(super) fn run(load: Load, logs: &[Arc<crate::log::Log>]) -> Result<(), String> {
+    let analyzing = load.analysis;
+    let file = match load.open {
+        Open::Stderr => {
+            use std::os::fd::AsFd;
+            std::io::stderr().as_fd().try_clone_to_owned().map(File::from).map_err(|e| format!("dup() failed ({e})"))
+        }
+        Open::Path(path) => {
+            let target = if analyzing { Path::new("/dev/null") } else { path.as_path() };
+            OpenOptions::new().create(true).append(true).open(target).map_err(|e| format!("open() \"{}\" failed ({e})", path.display()))
+        }
+        Open::Syslog(_, _) if analyzing => File::open("/dev/null").map_err(|e| e.to_string()),
+        Open::Syslog(addr, server) => addr.and_then(connect).ok_or_else(|| format!("host not found in \"{server}\"")),
+    };
+    let file = file.map_err(|e| format!("{e} in {}", load.at))?;
+    if let Some(log) = logs.get(load.log) { let _ = log.file.set(file); }
+    Ok(())
 }

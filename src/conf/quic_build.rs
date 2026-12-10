@@ -11,10 +11,8 @@ pub(super) fn host_key(key: Option<Box<[u8]>>) -> HostKey {
     built
 }
 
-impl Load {
-    pub(super) fn run_into(self, files: &dyn crate::config::Files, keys: &BuiltKeys) -> Result<(), String> {
-        let key = self.read(files)?;
-        if let Some(built) = keys.get(&self.id) { let _ = built.set(key); }
-        Ok(())
-    }
+pub(super) fn run(load: Load, files: &dyn crate::config::Files, keys: &BuiltKeys) -> Result<(), String> {
+    let key = load.read(files)?;
+    if let Some(built) = keys.get(&load.id) { let _ = built.set(key); }
+    Ok(())
 }
