@@ -18,6 +18,16 @@ pub fn check(main: &[Directive]) -> Checked {
     Checked { error, notes: notes.into_vec().into_iter().map(|n| (n.at, n.what)).collect() }
 }
 
+pub fn first_refusal(block: &[Directive], ctx: Context) -> Option<String> {
+    block.iter().find_map(|d| {
+        let refusal = nginx_refusal(&d.name, Some(ctx), d.args.len(), Some(d.block.is_some()));
+        refusal.map(|r| format!("{} in {}", r.text(&d.name), d.at)).or_else(|| {
+            let inner = d.block.as_deref().filter(|_| !DATA_BLOCKS.contains(&d.name.as_str()))?;
+            first_refusal(inner, inner_context(ctx, &d.name)?)
+        })
+    })
+}
+
 pub fn inner_context(ctx: Context, name: &str) -> Option<Context> {
     use Context::*;
     Some(match (ctx, name) {
@@ -126,6 +136,8 @@ fn check_read(block: &[Directive], ctx: Option<Context>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{Files, read_up_to_error};
+    use std::path::{Path, PathBuf};
 
     fn d(name: &str, args: &[&str], block: Option<Vec<Directive>>, line: usize) -> Directive {
         Directive { name: name.into(), args: args.iter().map(|a| a.to_string()).collect(), block, at: format!("t.conf:{line}") }
@@ -142,6 +154,56 @@ mod tests {
     fn a_directive_in_the_wrong_place_is_refused_with_its_line() {
         let tree = [d("events", &[], Some(vec![]), 1), d("http", &[], Some(vec![d("proxy_timeout", &["1s"], None, 3)]), 2)];
         assert_eq!(check(&tree).error.as_deref(), Some("\"proxy_timeout\" directive is not allowed here in t.conf:3"));
+    }
+
+    struct Included(&'static str);
+
+    impl Files for Included {
+        fn read(&self, path: &Path) -> Result<(Vec<u8>, impl Sized), String> {
+            if path == Path::new("/c/a.conf") { Ok((self.0.as_bytes().to_vec(), ())) } else { Err(format!("open() \"{}\" failed", path.display())) }
+        }
+
+        fn glob(&self, _: &Path) -> Option<Vec<PathBuf>> {
+            None
+        }
+    }
+
+    fn reported(text: &str, included: &'static str) -> String {
+        let (parsed, error) = read_up_to_error(text, Path::new("t"), Path::new("/c"), &Included(included));
+        first_refusal(&parsed.directives, Context::Main).or(error).unwrap()
+    }
+
+    #[test]
+    fn a_refused_directive_comes_before_a_later_syntax_error() {
+        for (text, want) in [
+            ("events { }\nnosuch\n 1\n;\nhttp {\n", "unknown directive \"nosuch\" in t:4"),
+            ("nosuch {\n error_log \"a;\n", "unknown directive \"nosuch\" in t:1"),
+            ("http {\n server {\n  listen 80;\n server {\n }\n}\n", "\"server\" directive is not allowed here in t:4"),
+            ("http {\n upstream u {\n  server a;\n server {\n }\n}\n", "directive \"server\" is not terminated by \";\" in t:4"),
+            ("events;\nhttp {\n", "directive \"events\" has no opening \"{\" in t:1"),
+            ("http {\n sendfile on off;\n nosuch;\n", "invalid number of arguments in \"sendfile\" directive in t:2"),
+            ("nosuch;\nerror_log \"a;\n", "unknown directive \"nosuch\" in t:1"),
+            ("nosuch;\ninclude missing.conf;\n", "unknown directive \"nosuch\" in t:1"),
+        ] {
+            assert_eq!(reported(text, ""), want, "{text}");
+        }
+        assert_eq!(reported("http {\n include a.conf;\n}\n", "server {\n nosuch;\n ;\n"), "unknown directive \"nosuch\" in /c/a.conf:2");
+    }
+
+    #[test]
+    fn a_syntax_error_stays_when_nothing_before_it_is_refused() {
+        for (text, want) in [
+            ("http {\n server {\n  listen 127.0.0.1:8080 ssl;\n }\n", "unexpected end of file, expecting \"}\" in t:5"),
+            ("http {\n upstream u {\n", "unexpected end of file, expecting \"}\" in t:3"),
+            ("http {\n map $uri $a {\n  nosuch 1;\n", "unexpected end of file, expecting \"}\" in t:4"),
+            ("events { };\nerror_log \"a;\n", "unexpected \";\" in t:1"),
+            ("events { };\nnosuch;\n", "unexpected \";\" in t:1"),
+            ("nosuch 1\n", "unexpected end of file, expecting \";\" or \"}\" in t:2"),
+            ("include missing.conf;\nnosuch;\n", "open() \"/c/missing.conf\" failed in t:1"),
+        ] {
+            assert_eq!(reported(text, ""), want, "{text}");
+        }
+        assert_eq!(reported("include a.conf;\nerror_log \"a;\n", "\n;\n"), "unexpected \";\" in /c/a.conf:2");
     }
 
     #[test]
