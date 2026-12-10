@@ -36,7 +36,7 @@ pub(super) enum Event {
     Refused { at: String, message: String },
 }
 
-type Groups<'a> = (&'a upstream::BuiltUpstreams, &'a [Arc<crate::stream_proxy::Group>]);
+type Groups<'a> = (&'a upstream_build::BuiltUpstreams, &'a [Arc<crate::stream_proxy::Group>]);
 
 impl Load {
     fn run(self, names: &crate::vars::Names, built: &mut ssl::Built, zones: &cache::BuiltCacheZones, groups: Groups<'_>) -> Result<(), String> {

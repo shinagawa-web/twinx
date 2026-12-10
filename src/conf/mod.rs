@@ -53,7 +53,7 @@ use crate::tls_names::{conf_command_file, conf_commands, protocols, protocols_at
 #[cfg(test)]
 use ssl::{server_conf_commands, ssl_to};
 mod upstream;
-use upstream::{build_upstreams, http_upstream};
+use upstream::http_upstream;
 #[cfg(test)]
 use upstream::peer;
 mod main;
@@ -101,6 +101,8 @@ mod journal;
 mod zone;
 mod plain;
 mod build;
+mod upstream_build;
+use upstream_build::build_upstreams;
 mod log_build;
 
 const MAIN: u16 = 1;
