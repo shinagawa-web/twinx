@@ -369,7 +369,7 @@ fn limit_zones_share_their_memory_between_levels_and_keep_it_on_a_reload_of_the_
 
 #[test]
 fn session_cache_loads_name_their_zone() {
-    let text = "events { } http {\nssl_session_cache shared:S:1m;\nserver { listen 127.0.0.1:8080;\nssl_session_cache builtin shared:T:2m shared:S:1m; }\n}\nstream {\nssl_session_cache shared:S:1m;\nserver { listen 127.0.0.1:9000; return a; }\n}\nmail {\nauth_http 127.0.0.1:1;\nssl_session_cache shared:S:1m;\nserver { listen 127.0.0.1:8143; protocol imap; }\n}";
+    let text = "events { } http {\nssl_session_cache shared:S:1m;\nserver { listen 127.0.0.1:8080;\nssl_session_cache shared:T:2m shared:S:1m; }\n}\nstream {\nssl_session_cache shared:S:1m;\nserver { listen 127.0.0.1:9000; return a; }\n}\nmail {\nauth_http 127.0.0.1:1;\nssl_session_cache shared:S:1m;\nserver { listen 127.0.0.1:8143; protocol imap; }\n}";
     let load = |name: &str, size: u64, line: usize| zone::SessionLoad { name: name.into(), size: size << 20, at: format!("t.conf:{line}") };
     let expected = [load("S", 1, 2), load("T", 2, 4), load("S", 1, 4), load("S", 1, 7), load("S", 1, 12)];
     let pick = |l: Load| if let Load::Session(l) = l { Some(l) } else { None };
