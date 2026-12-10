@@ -34,7 +34,7 @@ my @rows = (
 		"error connect() to unix:$d/left.sock failed (111: Connection refused)" ],
 	[ 'closed port', $closed, 'error connect() failed (111: Connection refused)' ],
 	[ 'broadcast address', $broadcast,
-		"crit connect() to $broadcast failed (13: Permission denied)" ],
+		"error connect() to $broadcast failed (101: Network is unreachable)" ],
 );
 
 my @modules = qw/proxy fastcgi scgi uwsgi grpc memcached/;
