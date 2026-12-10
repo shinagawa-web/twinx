@@ -33,10 +33,6 @@ for (const [path, text, native] of natives) {
 }
 report("configurations of the test files are answered differently");
 assert.ok(natives.length > 2000 && refused > 50, `${natives.length} configurations, ${refused} refused`);
-const tally = {};
-for (const [, , n] of natives) { const m = n.error ? n.error.message.replace(/"[^"]*"/g, "Q").slice(0, 90) : n.refused ? "refused by a note" : "accepted"; tally[m] = (tally[m] ?? 0) + 1; }
-for (const [m, c] of Object.entries(tally).sort((a, b) => b[1] - a[1]).slice(0, 14)) console.log(`TRIAL ${c} ${m}`);
-for (const [p, , n] of natives.slice(0, 96)) if (n.error) console.log(`TRIAL ${p} ${JSON.stringify(n.error.message.slice(-160))}`);
 console.log(`answers: ${natives.length} configurations of the test files, ${refused} refused, the same as native, in ${seconds(start)} s`);
 
 const around = {
