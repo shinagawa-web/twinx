@@ -297,7 +297,7 @@ mod tests {
 
     #[test]
     fn configuration_is_parsed_into_its_own_conf() {
-        let at = |name: &str, args: &[&str]| Directive { name: name.to_string(), args: args.iter().map(ToString::to_string).collect(), block: None, at: "t:1".to_string() };
+        let at = |name: &str, args: &[&str]| Directive { name: name.to_string(), args: args.iter().map(ToString::to_string).collect(), block: None, at: "t:1".to_string(), end: "t:1".to_string() };
         let http = parse(&crate::disk::Disk, &[at("geoip_proxy", &["10.0.0.0/8"]), at("geoip_proxy_recursive", &["on"])]).unwrap();
         assert_eq!((http.proxies.len(), http.recursive), (1, true));
         let stream = parse(&crate::disk::Disk, &[at("geoip_proxy", &["192.0.2.0/24"])]).unwrap();

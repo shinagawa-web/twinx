@@ -137,7 +137,7 @@ fn stream_split_clients_is_read_into_the_maps_of_every_server() {
     assert_eq!((splits[0].0.as_str(), &splits[0].1), ("variant", &vec![crate::stream_proxy::Piece::Var("connection".into())]));
     assert_eq!(splits[0].2.iter().map(|p| p.1.as_str()).collect::<Vec<_>>(), ["first", "second", "third"]);
     assert_eq!(build_text("stream { split_clients $connection v { * a; } server { listen 9000; return 1; } }").unwrap_err(), "invalid variable name \"v\" in t.conf:1");
-    assert_eq!(build_text("stream { split_clients $connection $v { 60% a; 50% b; } server { listen 9000; return 1; } }").unwrap_err(), "\"split_clients\" directive percent total is greater than 100% in t.conf:1");
+    assert_eq!(build_text("stream { split_clients $connection $v {\n60% a;\n50% b;\n} server { listen 9000; return 1; } }").unwrap_err(), "percent total is greater than 100% in t.conf:4");
 }
 
 #[test]
@@ -442,7 +442,7 @@ fn a_stream_upstream_block_is_read_into_plain_data() {
     before.resolving = plain.resolving.iter().map(|(r, _)| r.clone()).collect();
     assert_eq!(format!("{:?}", plain.build(&Default::default())), format!("{before:?}"));
     let empty = parse("upstream u {\nzone z 1m;\n}", Path::new("t.conf")).unwrap();
-    assert_eq!(stream_upstream_block(&crate::host::Os, &empty[0], &[], &mut zones, &mut crate::config::Notes::default(), &mut |_| Ok(())).unwrap_err(), "no servers are inside upstream in t.conf:1");
+    assert_eq!(stream_upstream_block(&crate::host::Os, &empty[0], &[], &mut zones, &mut crate::config::Notes::default(), &mut |_| Ok(())).unwrap_err(), "no servers are inside upstream in t.conf:3");
     let clash = parse("upstream v {\nserver 127.0.0.1:1;\nzone z 2m;\n}", Path::new("t.conf")).unwrap();
     assert_eq!(stream_upstream_block(&crate::host::Os, &clash[0], &[], &mut zones, &mut crate::config::Notes::default(), &mut |_| Ok(())).unwrap_err(), "the size 2097152 of shared memory zone \"z\" conflicts with already declared size 1048576 in t.conf:3");
 }

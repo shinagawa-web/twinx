@@ -35,6 +35,7 @@ pub struct Directive {
     pub args: Vec<String>,
     pub block: Option<Vec<Directive>>,
     pub at: String,
+    pub end: String,
 }
 
 fn tokenize(b: &[u8], limit: usize, out: &mut Vec<(Tok, usize)>) -> Result<(), (String, usize)> {
@@ -264,6 +265,7 @@ fn fill(text: &[u8], limit: usize, file: &Path, dir: &Path, files: &impl Files, 
                     name: first.0,
                     args: words.drain(..).map(|w| w.0).collect(),
                     block: (tok == Tok::Open).then(Vec::new),
+                    end: here.clone(),
                     at: here,
                 };
                 stack.last_mut().unwrap().push(d);
@@ -272,7 +274,9 @@ fn fill(text: &[u8], limit: usize, file: &Path, dir: &Path, files: &impl Files, 
             Tok::Close => {
                 if stack.len() == 1 || !words.is_empty() { return Err(format!("unexpected \"}}\" in {}", at(line))); }
                 let inner = stack.pop().unwrap();
-                stack.last_mut().unwrap().last_mut().unwrap().block = Some(inner);
+                let d = stack.last_mut().unwrap().last_mut().unwrap();
+                d.block = Some(inner);
+                if line_of == LineOf::LastToken { d.end = at(line); }
             }
         }
     }
@@ -464,6 +468,8 @@ mod tests {
         };
         assert_eq!(lines(read(text, main, &files).unwrap()), ["/c/main.conf:1", "/c/main.conf:3", "/c/a.conf:2"]);
         assert_eq!(lines(read_as_nginx(text, main, dir, &files).unwrap()), ["/c/main.conf:2", "/c/main.conf:6", "/c/a.conf:4"]);
+        assert_eq!(read(text, main, &files).unwrap().directives[0].end, "/c/main.conf:1");
+        assert_eq!(read_as_nginx(text, main, dir, &files).unwrap().directives[0].end, "/c/main.conf:10");
         for (text, message) in [
             ("include\nmissing.conf\n;\n", "open() \"/c/missing.conf\" failed (2: No such file or directory)"),
             ("include\na\nb;\n", "invalid number of arguments in \"include\" directive"),

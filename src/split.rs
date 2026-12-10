@@ -44,7 +44,7 @@ pub fn declare<'a>(names: &mut crate::vars::Names, block: &'a [Directive]) -> Re
 
 pub fn define(names: &crate::vars::Names, declared: Declared) -> Result<(), String> {
     for (d, slot) in declared {
-        let _ = slot.set(parse(names, &d.args[0], d.block.as_deref().unwrap_or_default(), &d.at)?);
+        let _ = slot.set(parse(names, &d.args[0], d.block.as_deref().unwrap_or_default(), &d.at, &d.end)?);
     }
     Ok(())
 }
@@ -58,18 +58,18 @@ fn percent(s: &str) -> Option<u32> {
     Some(value as u32)
 }
 
-fn parse(names: &crate::vars::Names, source: &str, block: &[Directive], at: &str) -> Result<Split, String> {
+fn parse(names: &crate::vars::Names, source: &str, block: &[Directive], at: &str, end: &str) -> Result<Split, String> {
     let source = Template::parse_in(names, source).map_err(|e| format!("{e} in {at}"))?;
-    Ok(Split { source, parts: parts(block, at)? })
+    Ok(Split { source, parts: parts(block, end)? })
 }
 
-pub fn parts(block: &[Directive], at: &str) -> Result<Vec<(u32, String)>, String> {
+pub fn parts(block: &[Directive], end: &str) -> Result<Vec<(u32, String)>, String> {
     let (mut parts, mut sum, mut last) = (Vec::new(), 0u32, 0u32);
     for d in block {
         let share = if d.name == "*" { Some(0) } else { percent(&d.name) };
         let share = share.filter(|_| d.args.len() == 1 && d.block.is_none()).ok_or_else(|| format!("invalid percent value \"{}\" in {}", d.name, d.at))?;
         sum = sum.wrapping_add(share);
-        if sum > 10000 { return Err(format!("\"split_clients\" directive percent total is greater than 100% in {at}")) }
+        if sum > 10000 { return Err(format!("percent total is greater than 100% in {end}")) }
         if share != 0 { last = last.wrapping_add((u64::from(share) * 0xffff_ffff / 10000) as u32) }
         parts.push((if share == 0 { 0 } else { last }, d.args[0].clone()));
     }
@@ -158,7 +158,7 @@ mod tests {
         assert_eq!(splits("split_clients $args split_x { * a; }").unwrap_err(), "invalid variable name \"split_x\" in t:1");
         assert_eq!(splits("split_clients $args $split_x { 10% a b; }").unwrap_err(), "invalid percent value \"10%\" in t:1");
         assert_eq!(splits("split_clients $args $split_x { 0% a; }").unwrap_err(), "invalid percent value \"0%\" in t:1");
-        assert_eq!(splits("split_clients $args $split_x { 60% a; 50% b; }").unwrap_err(), "\"split_clients\" directive percent total is greater than 100% in t:1");
+        assert_eq!(splits("split_clients $args $split_x {\n60% a;\n50% b;\n}").unwrap_err(), "percent total is greater than 100% in t:4");
         assert!(splits("split_clients $split_unknown_var $split_x { * a; }").is_err());
     }
 }

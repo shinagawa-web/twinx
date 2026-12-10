@@ -631,7 +631,7 @@ pub(super) fn stream_upstream_block(host: &dyn Host, d: &Directive, names: &[Str
             Err(m) => return Err(format!("{m} in {}", e.at)),
         }
     }
-    if upstream.peers.is_empty() && upstream.resolving.is_empty() && !notes.analyzing() && !inner.iter().any(|e| e.name == "server") { return Err(format!("no servers are inside upstream in {}", d.at)) }
+    if upstream.peers.is_empty() && upstream.resolving.is_empty() && !notes.analyzing() && !inner.iter().any(|e| e.name == "server") { return Err(format!("no servers are inside upstream in {}", d.end)) }
     Ok(upstream)
 }
 
@@ -680,7 +680,7 @@ impl Builder<'_> {
         }
         for d in splits {
             let name = d.args[1].strip_prefix('$').filter(|n| !n.is_empty()).ok_or_else(|| format!("invalid variable name \"{}\" in {}", d.args[1], d.at))?;
-            let parts = crate::split::parts(d.block.as_deref().unwrap_or_default(), &d.at)?;
+            let parts = crate::split::parts(d.block.as_deref().unwrap_or_default(), &d.end)?;
             match crate::stream_proxy::template_with(&d.args[0], &self.stream_maps) {
                 Ok(source) => parsed.2.push((name.to_ascii_lowercase(), source, parts)),
                 Err(n) => self.unimplemented_stream(&d.at, format!("the value of ${n} is not known: twinx does not provide it"))?,

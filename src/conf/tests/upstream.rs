@@ -173,7 +173,7 @@ fn an_http_upstream_block_is_read_into_plain_data() {
     before.resolving = plain.resolving.iter().map(|(r, _)| r.clone()).collect();
     assert_eq!(format!("{:?}", plain.build(&Default::default())), format!("{before:?}"));
     let empty = parse("upstream u {\nzone z;\n}", Path::new("t.conf")).unwrap();
-    assert_eq!(http_upstream(&crate::host::Os, &empty[0], &mut crate::config::Notes::default()).unwrap_err(), "no servers are inside upstream in t.conf:1");
+    assert_eq!(http_upstream(&crate::host::Os, &empty[0], &mut crate::config::Notes::default()).unwrap_err(), "no servers are inside upstream in t.conf:3");
     let small = parse("upstream u {\nserver 127.0.0.1:1;\nzone z 1k;\n}", Path::new("t.conf")).unwrap();
     assert_eq!(http_upstream(&crate::host::Os, &small[0], &mut crate::config::Notes::default()).unwrap_err(), "zone \"z\" is too small in t.conf:3");
 }
