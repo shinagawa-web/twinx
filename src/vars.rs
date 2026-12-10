@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use chrono::{DateTime, Local};
 
-pub use twinx_engine::vars::{add_captures, add_set, add_user, builtin_in, changeable, nginx_has, Names, Part, Template, Var};
+pub use twinx_engine::vars::{add_set, add_user, builtin_in, changeable, nginx_has, Names, Part, Template, Var};
 
 #[derive(Debug, Default)]
 pub struct Shared {

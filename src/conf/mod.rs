@@ -31,7 +31,9 @@ use crate::upstream::{Addr, Balance, Keepalive, Peer, Upstream};
 use crate::vars::{Escape, Part, Template};
 
 mod stream;
-use stream::{check_stream_variables, named_captures, stream_peer, stream_reads, stream_unimplemented, stream_upstream};
+use stream::check_stream_variables;
+#[cfg(test)]
+use stream::stream_upstream;
 #[macro_use]
 mod backends;
 use backends::fastcgi_traps;
@@ -40,7 +42,7 @@ mod cache;
 use cache::cache_path;
 #[macro_use]
 mod log;
-use log::{log_cache_params, log_escape, log_level, log_parameters, syslog};
+use log::{log_cache_params, log_escape, log_level};
 #[macro_use]
 mod proxy;
 use proxy::proxy_pass_slashes;
@@ -101,13 +103,13 @@ mod journal;
 mod zone;
 mod plain;
 mod build;
-mod journal_build;
-mod plain_build;
-mod zone_build;
 mod cache_build;
+mod journal_build;
+mod log_build;
+mod plain_build;
 mod upstream_build;
 use upstream_build::build_upstreams;
-mod log_build;
+mod zone_build;
 
 const MAIN: u16 = 1;
 const EVENTS: u16 = 2;
