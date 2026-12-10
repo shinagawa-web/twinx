@@ -128,6 +128,7 @@ pub struct Request {
     pub body_file: Option<PathBuf>,
     pub upstream_addr: Option<String>,
     pub upstream_status: Option<String>,
+    pub upstream_past: Option<Box<[String; 6]>>,
     pub upstream: Vec<(String, String)>,
     pub captures: Vec<(String, String)>,
     pub shared: std::sync::Arc<Shared>,
@@ -140,7 +141,7 @@ impl Request {
         Request {
             method: String::new(), uri: String::new(), target: String::new(), line: String::new(), headers: Vec::new(), host: None,
             server_name: "".into(), peer, local, started: crate::clock::Stamp::now(), pipelined: false, connected: now, requests: 0, length: 0,
-            body: Vec::new(), body_file: None, upstream_addr: None, upstream_status: None, upstream: Vec::new(), captures: Vec::new(),
+            body: Vec::new(), body_file: None, upstream_addr: None, upstream_status: None, upstream_past: None, upstream: Vec::new(), captures: Vec::new(),
             shared: Default::default(), ssl,
         }
     }
@@ -152,6 +153,15 @@ impl Request {
     }
 
     pub fn rewritten(&self) -> bool { self.shared.rewritten.load(std::sync::atomic::Ordering::Relaxed) }
+
+    pub fn keep_states(&mut self, now: &Sent) {
+        let past = self.upstream_past.take();
+        let text = |i: usize, now: Option<String>| after(past.as_ref().map(|p| p[i].as_str()), now).unwrap_or_default();
+        let states = [0, 1, 2, 3, 4, 5].map(|i| text(i, if i < 3 { now.times(i) } else { now.lengths(i - 3) }));
+        self.upstream_addr = after(self.upstream_addr.as_deref(), now.upstream_addr.clone());
+        self.upstream_status = after(self.upstream_status.as_deref(), now.upstream_status.clone());
+        self.upstream_past = Some(Box::new(states));
+    }
 
     pub fn internal(&self) -> bool { self.shared.internal.load(std::sync::atomic::Ordering::Relaxed) }
 
@@ -303,6 +313,24 @@ pub struct Sent {
     pub proxy_host: Option<String>,
     pub complete: bool,
     pub connection: Option<&'static str>,
+}
+
+impl Sent {
+    fn times(&self, i: usize) -> Option<String> {
+        let time = |t: &[Option<u128>; 3]| t[i].map_or("-".to_string(), |ms| format!("{}.{:03}", ms / 1000, ms % 1000));
+        Some(self.upstream_time.as_ref()?.iter().map(time).collect::<Vec<_>>().join(", "))
+    }
+
+    fn lengths(&self, i: usize) -> Option<String> {
+        Some(self.upstream_bytes.as_ref()?.iter().map(|b| b[i].to_string()).collect::<Vec<_>>().join(", "))
+    }
+}
+
+fn after(past: Option<&str>, now: Option<String>) -> Option<String> {
+    match (past, now) {
+        (Some(past), Some(now)) => Some(format!("{past} : {now}")),
+        (past, now) => now.or_else(|| past.map(str::to_string)),
+    }
 }
 
 #[derive(Debug, Default)]
@@ -595,14 +623,11 @@ impl Var {
                 let found = r.shared.vars.lock().unwrap().iter().find(|v| v.0 == *name).map(|v| v.1.clone());
                 found.or_else(|| { uninitialized(r, name); None })?
             }
-            Var::UpstreamAddr => s.upstream_addr.clone().or_else(|| r.upstream_addr.clone())?,
-            Var::UpstreamStatus => s.upstream_status.clone().or_else(|| r.upstream_status.clone())?,
+            Var::UpstreamAddr => after(r.upstream_addr.as_deref(), s.upstream_addr.clone())?,
+            Var::UpstreamStatus => after(r.upstream_status.as_deref(), s.upstream_status.clone())?,
             Var::UpstreamCacheStatus => r.shared.cache_status.lock().unwrap().map(str::to_string)?,
-            Var::UpstreamBytes(i) => s.upstream_bytes.as_ref()?.iter().map(|b| b[*i].to_string()).collect::<Vec<_>>().join(", "),
-            Var::UpstreamTime(i) => {
-                let time = |t: &[Option<u128>; 3]| t[*i].map_or("-".to_string(), |ms| format!("{}.{:03}", ms / 1000, ms % 1000));
-                s.upstream_time.as_ref()?.iter().map(time).collect::<Vec<_>>().join(", ")
-            }
+            Var::UpstreamBytes(i) => after(r.upstream_past.as_ref().map(|p| p[3 + *i].as_str()), s.lengths(*i))?,
+            Var::UpstreamTime(i) => after(r.upstream_past.as_ref().map(|p| p[*i].as_str()), s.times(*i))?,
             Var::ProxyHost => s.proxy_host.clone()?,
             Var::ProxyPort => s.proxy_host.as_ref()?.rsplit_once(':').map_or("80", |(_, p)| p).to_string(),
             Var::ProxyAddXForwardedFor => joined(&r.headers, "x-forwarded-for", ", ").map_or_else(|| r.peer.ip().to_string(), |x| format!("{x}, {}", r.peer.ip())),
@@ -878,7 +903,7 @@ pub(crate) mod tests {
             body: b"xy".to_vec(),
             body_file: None,
             upstream_addr: None,
-            upstream_status: None,
+            upstream_status: None, upstream_past: None,
             upstream: Vec::new(),
             captures: Vec::new(),
             shared: Default::default(),
@@ -1039,10 +1064,10 @@ pub(crate) mod tests {
         assert_eq!(Template::parse("[$https][$http2][$server_protocol]").unwrap().render(&r, &Sent::default()), "[][h2c][HTTP/2.0]");
         r.line = "GET /a".into();
         assert_eq!(Template::parse("[$http2][$server_protocol]").unwrap().render(&r, &Sent::default()), "[][]");
-        assert_eq!(t.render(&r, &Sent { upstream_addr: Some("b".into()), ..Sent::default() }), format!("{}|b", std::process::id()));
+        assert_eq!(t.render(&r, &Sent { upstream_addr: Some("b".into()), ..Sent::default() }), format!("{}|a : b", std::process::id()));
         r.upstream_status = Some("404, 404".into());
         assert_eq!(Template::parse("x${upstream_status}x").unwrap().render(&r, &Sent::default()), "x404, 404x");
-        assert_eq!(Template::parse("$upstream_status").unwrap().render(&r, &Sent { upstream_status: Some("200".into()), ..Sent::default() }), "200");
+        assert_eq!(Template::parse("$upstream_status").unwrap().render(&r, &Sent { upstream_status: Some("200".into()), ..Sent::default() }), "404, 404 : 200");
         let t = Template::parse("$upstream_response_time|$limit_rate").unwrap();
         assert_eq!(t.log_line(&r, &Sent::default(), Escape::Default), b"-|0");
         r.shared.limit_rate.set(5);

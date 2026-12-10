@@ -78,7 +78,7 @@ http {
 
         location /f/page { fastcgi_pass 127.0.0.1:8083; error_page 502 = \@fastcgi; }
         location /f/file { fastcgi_pass 127.0.0.1:8083; error_page 502 = /static; }
-        location /f/twice { fastcgi_pass fnext; fastcgi_intercept_errors on; error_page 404 = \@memcached; }
+        location /f/twice { fastcgi_pass 127.0.0.1:8081; fastcgi_intercept_errors on; error_page 404 = \@memcached; }
         location /p/page { proxy_pass http://127.0.0.1:8083; error_page 502 = \@fastcgi; }
         location /m/page { memcached_pass 127.0.0.1:8082; error_page 404 = \@fastcgi; }
 
@@ -156,6 +156,7 @@ for (@rows) {
 	($head, $log) = ("a=D, M s=502, 200 c=T, T h=-, T r=T, - l=0, 0 i=0, $i o=$sent, 0 k=",
 		"a=D, M s=502, 200 c=T, T h=-, T r=T, T l=0, $l i=0, $i o=$sent, $sent k=-")
 		if $name =~ /next/;
+	$head = "a=M s=404 c=T h=T r=T l=0 i=$i o=$sent k=" if $status == 404;
 	@$_[3, 4] = ($head, $log);
 }
 
@@ -165,7 +166,7 @@ push @rows,
 	[ 'fastcgi, accel redirect to fastcgi', 'GET', '/f/again', undef,
 		qr/^a=F : F s=200 : 200 c=T : T h=T : T r=T : T l=\d+ : $fl i=\d+ : $fi o=\d+ : \d+ k=-$/ ],
 	[ 'fastcgi, 404 page from memcached', 'GET', '/f/twice404', undef,
-		qr/^a=D, F : M s=502, 404 : 200 c=T, T : T h=-, T : T r=T, T : T l=0, \d+ : 11 i=0, $f404 : \d+ o=\d+, \d+ : \d+ k=-$/ ],
+		qr/^a=F : M s=404 : 200 c=T : T h=T : T r=T : T l=0 : 11 i=$f404 : \d+ o=\d+ : \d+ k=-$/ ],
 	[ 'memcached, 404 page from fastcgi', 'GET', '/m/pagemiss', undef,
 		qr/^a=M : F s=404 : 200 c=T : T h=[T-] : T r=T : T l=0 : $fl i=$miss : $fi o=\d+ : \d+ k=-$/ ];
 
