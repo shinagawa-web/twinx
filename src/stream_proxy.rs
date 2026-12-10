@@ -709,7 +709,7 @@ fn named<'a>(servers: &'a [Arc<Server>], name: &str, steps: &Steps) -> Result<Op
     if let Some(found) = by_name(servers, &name) { return Ok(Some((found, Vec::new()))) }
     for (s, r) in servers.iter().flat_map(|s| s.name_regexes.iter().map(move |r| (s, r))) {
         let Some(c) = r.captures(&name, steps)? else { continue };
-        let named = r.names().enumerate().filter_map(|(i, n)| Some((n?.to_ascii_lowercase(), crate::vars::bytes(&c.get(i)))));
+        let named = r.names().enumerate().filter_map(|(i, n)| Some((n?.to_string(), crate::vars::bytes(&c.get(i)))));
         let numbered = (0..c.count()).map(|i| (i.to_string(), crate::vars::bytes(&c.get(i))));
         return Ok(Some((s, numbered.chain(named).collect())));
     }

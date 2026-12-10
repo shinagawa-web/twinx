@@ -14,8 +14,9 @@ pub const REWRITE_DIRECTIVES: &[Spec] = &[
 
 pub fn set(b: &Builder<'_>, args: &[String], at: &str) -> Result<ReadOp, String> {
     let names = &b.names;
-    let name = args[0].strip_prefix('$').ok_or_else(|| format!("invalid variable name \"{}\"", args[0]))?;
-    if crate::vars::builtin_in(names, name) && !crate::vars::changeable(names, name) { return Err(format!("the duplicate \"{name}\" variable")); }
+    let written = args[0].strip_prefix('$').ok_or_else(|| format!("invalid variable name \"{}\"", args[0]))?;
+    let name = &*crate::template::lowered(written);
+    if crate::vars::builtin_in(names, name) && !crate::vars::changeable(names, name) { return Err(format!("the duplicate \"{written}\" variable")); }
     if matches!(name, "proxy_host" | "proxy_port") {
         let what = format!("\"set\" of the \"${name}\" variable is not implemented by twinx");
         if !b.analysis { return Err(what); }

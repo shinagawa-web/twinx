@@ -738,10 +738,13 @@ pub fn note_unprovided(main: &[Directive], names: Vec<String>, notes: &mut Vec<c
 
 pub fn first_use<'a>(block: &'a [Directive], name: &str) -> Option<&'a str> {
     let ends = |r: &str| !r.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
-    let uses = |a: &str| a.match_indices('$').any(|(i, _)| match a[i + 1..].strip_prefix('{') {
-        Some(b) => b.strip_prefix(name).is_some_and(|r| r.starts_with('}')),
-        None => a[i + 1..].strip_prefix(name).is_some_and(ends),
-    });
+    let uses = |a: &str| {
+        let a = a.to_ascii_lowercase();
+        a.match_indices('$').any(|(i, _)| match a[i + 1..].strip_prefix('{') {
+            Some(b) => b.strip_prefix(name).is_some_and(|r| r.starts_with('}')),
+            None => a[i + 1..].strip_prefix(name).is_some_and(ends),
+        })
+    };
     block.iter().find_map(|d| if d.args.iter().any(|a| uses(a)) { Some(d.at.as_str()) } else { d.block.as_deref().and_then(|b| first_use(b, name)) })
 }
 
