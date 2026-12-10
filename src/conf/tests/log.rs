@@ -116,13 +116,16 @@ fn a_later_reading_error_wins_over_a_failing_log_open() {
 
 #[test]
 fn access_log_is_built_from_its_plain_value() {
-    let text = "http { log_format f $uri; access_log logs/$host.log f if=$arg_a; access_log off; server { listen 127.0.0.1:8080; } }";
+    let text = "http { log_format f $uri; access_log logs/$host.log f if=$arg_a; server { listen 127.0.0.1:8080; } }";
     let (a, b) = (build_text(text).unwrap(), build_text(text).unwrap());
     let logs = &a.servers[0].level.access_log;
     assert_eq!(logs.len(), 1);
     assert!(matches!(logs[0].target, crate::log::Target::Path(_)) && logs[0].condition.is_some());
     assert_eq!(format!("{logs:?}"), format!("{:?}", b.servers[0].level.access_log));
-    assert!(build_text("http { access_log off; server { listen 127.0.0.1:8080; } }").unwrap().servers[0].level.access_log.is_empty());
+    for logs in ["access_log off;", "access_log logs/$host.log f if=$arg_a; access_log off;", "access_log off; access_log logs/$host.log f if=$arg_a;", "access_log off; access_log off;"] {
+        let c = build_text(&format!("http {{ log_format f $uri; {logs} server {{ listen 127.0.0.1:8080; }} }}")).unwrap();
+        assert!(c.servers[0].level.access_log.is_empty(), "{logs}");
+    }
     assert!(build_text("http { access_log logs/a.log nope; }").unwrap_err().contains("unknown log format \"nope\" in t.conf:1"));
 }
 
@@ -184,6 +187,54 @@ fn installed_access_logs_follow_http_server_locations_ifs_and_limit_except() {
     let t_ifs = if_levels(&t.level);
     assert!(t_ifs.len() == 1 && same_access(&t.level, t_ifs[0]) && same_access(&t.level, d));
     assert!(build_text("http { server { if ($arg_x) { access_log x.log; } } }").unwrap_err().contains("\"access_log\" directive is not allowed here"));
+}
+
+#[test]
+fn access_log_off_wins_in_its_block_and_is_inherited_with_it() {
+    let text = "http { access_log h.log; \
+        server { listen 127.0.0.1:8080; access_log off; access_log s.log; location /a { } location /b { access_log b.log; } \
+            location /c { if ($arg_x) { access_log i.log; access_log off; } limit_except GET { access_log off; access_log l.log; } access_log c.log; } } \
+        server { listen 127.0.0.1:8081; } }";
+    let checks = |c: &Config| {
+        let names = |level: &Level| access_names(c, level);
+        let (s, l) = (&c.servers[0], &c.servers[0].locations);
+        assert!(names(&s.level).is_empty() && names(&l[0].level).is_empty());
+        assert_eq!((names(&l[1].level), names(&l[2].level), names(&c.servers[1].level)), (vec!["b.log".to_string()], vec!["c.log".to_string()], vec!["h.log".to_string()]));
+        assert!(names(if_levels(&l[2].level)[0]).is_empty() && names(&*l[2].level.limit_except.as_ref().unwrap().1).is_empty());
+        let mut files: Vec<_> = c.logs.iter().map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        files.sort();
+        assert_eq!(files, ["b.log", "c.log", "h.log", "i.log", "l.log", "s.log"]);
+    };
+    checks(&build_text(text).unwrap());
+    let (built, notes) = analyzed(text);
+    checks(&built.unwrap());
+    assert_eq!(notes, Vec::<String>::new());
+}
+
+#[test]
+fn access_log_off_takes_no_parameter() {
+    for (text, parameter) in [
+        ("http {\naccess_log off combined;\n}", "combined"),
+        ("http { server { location / {\naccess_log off if=$arg_a x;\n} } }", "if=$arg_a"),
+        ("http { server { location / { if ($arg_x) {\naccess_log off off;\n} } } }", "off"),
+        ("http { server { location / { limit_except GET {\naccess_log off x;\n} } } }", "x"),
+        ("stream { log_format f $remote_addr;\naccess_log off f;\n}", "f"),
+        ("stream { server { listen 127.0.0.1:9000; return a;\naccess_log off buffer=4k;\n} }", "buffer=4k"),
+    ] {
+        let e = format!("invalid parameter \"{parameter}\" in t.conf:2");
+        assert_eq!(build_text(text).unwrap_err(), e);
+        assert_eq!(analyzed(text).0.unwrap_err(), e);
+    }
+}
+
+#[test]
+fn stream_access_log_off_wins_in_its_block() {
+    let text = "stream { log_format f $remote_addr; access_log off; access_log t.log f; server { listen 127.0.0.1:9000; return a; } \
+        server { listen 127.0.0.1:9001; access_log a.log f; return a; } server { listen 127.0.0.1:9002; access_log b.log f; access_log off; return a; } }";
+    for c in [build_text(text).unwrap(), analyzed(text).0.unwrap()] {
+        assert_eq!(c.stream.iter().map(|s| s.logs.len()).collect::<Vec<_>>(), [0, 1, 0]);
+        assert_eq!(c.logs.len(), 3);
+    }
 }
 
 #[test]
