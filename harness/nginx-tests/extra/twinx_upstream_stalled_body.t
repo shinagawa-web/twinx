@@ -74,7 +74,7 @@ $t->waitforsocket('127.0.0.1:' . port($_)) for 8081, 8082;
 
 my @sockets = map { http("GET $_->[1] HTTP/1.1\x0d\x0aHost: localhost\x0d\x0aConnection: close\x0d\x0a\x0d\x0a",
 	start => 1) } @rows;
-my @got = map { http_end($_) } @sockets;
+my @got = map { http('', socket => $_) } @sockets;
 
 $t->stop();
 my $log = $t->read_file('error.log');
