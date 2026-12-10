@@ -79,11 +79,10 @@ fn tokenize(b: &[u8], limit: usize, out: &mut Vec<(Tok, usize)>) -> Result<(), (
             _ => {
                 let (start, first, mut raw, mut var) = (i, line, Vec::new(), false);
                 while i < b.len() && !b" \t\r\n;".contains(&b[i]) {
-                    let opens = b[i] == b'{' && i > start && b[i - 1] == b'$';
-                    if !var && !opens && b[i] == b'{' { break; }
+                    if b[i] == b'{' && !var { break; }
+                    var = matches!(b[i], b'$' | b'{');
                     if b[i] == b'\\' && i + 1 < b.len() { raw.push(b[i]); i += 1; }
                     line += (b[i] == b'\n') as usize;
-                    var = (var && b[i] != b'}') || opens;
                     raw.push(b[i]);
                     i += 1;
                 }
@@ -612,6 +611,21 @@ mod tests {
         let d = p("a {b c};}\nd;").unwrap();
         assert_eq!(d[0].block.as_ref().unwrap()[0].args, ["c}"]);
         assert_eq!((d[1].name.as_str(), d[1].at.as_str()), ("d", "t.conf:2"));
+    }
+
+    #[test]
+    fn an_opening_brace_stays_in_an_unquoted_word_only_right_after_a_dollar() {
+        for word in ["${v}", "x${v}y", "${v}${w}", "$${v}", "${", "x${", "${{", "x${{v}", r"$\{", r"${v\{w}", r"x\{2}"] {
+            assert_eq!(args(&format!("a {word};")), [word]);
+            assert_eq!(args(&format!("a {word} {{ }}")), [word]);
+        }
+        assert_eq!(args(r"a x\\${v};"), [r"x\${v}"]);
+        for word in ["$v", "${v}", "${v", "x${v", "${{v", r"\$", r"x\$", r"$\{", r"^/\d"] {
+            assert_eq!(args(&format!("a {word}{{ }}")), [word]);
+        }
+        for word in ["${v{w}", r"\${v}", r"^/\d{2}$", "$", "${{"] {
+            assert_eq!(args(&format!("a \"{word}\" '{word}'{{ }}")), [word, word]);
+        }
     }
 
     #[test]
