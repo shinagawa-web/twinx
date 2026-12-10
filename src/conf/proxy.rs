@@ -84,7 +84,7 @@ pub(super) fn proxy_pass_slashes(block: &[Directive]) -> Vec<(String, String)> {
     fn uri(pass: &str) -> Option<&str> {
         let lower = pass.to_ascii_lowercase();
         let rest = &pass[["http://", "https://"].iter().find(|s| lower.starts_with(*s))?.len()..];
-        if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case("unix:") { return rest[5..].find(':').map(|i| &rest[5 + i + 1..]) }
+        if rest.get(..5).is_some_and(|r| r.eq_ignore_ascii_case("unix:")) { return rest[5..].find(':').map(|i| &rest[5 + i + 1..]) }
         rest.find('/').map(|i| &rest[i..])
     }
     fn walk(block: &[Directive], out: &mut Vec<(String, String)>) {
