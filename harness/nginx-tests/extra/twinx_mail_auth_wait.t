@@ -75,6 +75,7 @@ my %internal = (imap => '* BAD internal server error',
 	pop3 => '-ERR internal server error',
 	smtp => '451 4.3.2 Internal server error');
 
+my $digest = 'd' x 32;
 my $in = 'client logged in';
 my $done = 'proxied session done';
 my $auth = 'auth http server 127.0.0.1:' . port(8080);
@@ -126,9 +127,9 @@ push @cases, (
 		asks => ['U secret 1', 'X changed 1'], got => 'a01 OK X changed' },
 	{ name => 'cram-md5, WAIT and OK', protocol => 'cram', wait => 1,
 		answers => [$wait, answer('OK', 'Auth-Pass: secret', to('cram'))],
-		asks => ['U digest 1', 'U  1'] },
+		asks => ["U $digest 1", 'U  1'] },
 	{ name => 'cram-md5, no password', protocol => 'cram',
-		answers => [$ok{cram}], asks => ['U digest 1'], got => $internal{cram},
+		answers => [$ok{cram}], asks => ["U $digest 1"], got => $internal{cram},
 		log => ["$auth did not send password$state"] },
 	{ name => 'command during the wait', wait => 1, does => 'talk',
 		answers => [$wait, $ok{imap}], got => "a01 OK U secret${n}echo a02 NOOP" },
@@ -218,7 +219,7 @@ for my $i (0 .. $#cases) {
 		@{$cases[$i]{log}}), "$name, log");
 }
 
-unlike($log, qr/secret|changed|wrong|c2VjcmV0/, 'no password in the log');
+unlike($log, qr/secret|changed|wrong|c2VjcmV0|\Q$digest\E/, 'no password in the log');
 
 sub answer {
 	my ($status, @headers) = @_;
@@ -254,7 +255,7 @@ sub logs_in {
 
 	my @says = $protocol eq 'imap' ? ("a01 LOGIN $login $pass")
 		: $protocol eq 'cram' ? ('a01 AUTHENTICATE CRAM-MD5',
-			encode_base64("$login digest", ''))
+			encode_base64("$login $digest", ''))
 		: $protocol eq 'pop3' ? ("USER $login", "PASS $pass")
 		: $protocol eq 'smtp' ? ('HELO example.com',
 			'AUTH PLAIN ' . encode_base64("\0$login\0$pass", ''))
