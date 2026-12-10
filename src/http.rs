@@ -1215,6 +1215,7 @@ struct Cut { length: Option<usize>, malformed: bool, failed: Option<String> }
 #[derive(Debug)]
 struct Raw { came: Arc<std::sync::atomic::AtomicU64>, before: u64, start: Instant }
 
+#[derive(Debug)]
 struct Rest { conn: Conn, answer: Vec<u8>, end: usize, length: Option<usize>, chunked: bool, rate: u64, started: Instant, wait: Option<Duration>, keep: bool, home: Option<(Arc<Upstream>, Addr, usize)>, held: Option<Held>, trailers: Option<Trailers>, slot: Option<crate::h2::Slot>, sizes: Result<Sizes, usize>, coder: Option<Box<Coder>>, to: Option<(&'static str, Addr, String)>, store: Option<Box<Store>>, raw: Option<Raw> }
 
 #[derive(Debug)]
@@ -10608,7 +10609,8 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
                     o.write_all(more).await.unwrap();
                     drop(o);
                 };
-                let (done, ()) = tokio::join!(stream_stdin(&mut u, &mut client, &mut to, 100, (Duration::from_secs(5), &Cell::new(0))), writes);
+                let count = Cell::new(0);
+                let (done, ()) = tokio::join!(stream_stdin(&mut u, &mut client, &mut to, 100, (Duration::from_secs(5), &count)), writes);
                 drop(to);
                 let mut got = Vec::new();
                 up.read_to_end(&mut got).await.unwrap();
