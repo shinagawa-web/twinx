@@ -411,7 +411,7 @@ pub struct StreamRead {
     pub level: StreamLevel,
 }
 
-pub fn stream_server(host: &dyn Host, d: &Directive, defaults: &[Socket], ignored: &mut Vec<String>, analysis: bool) -> Result<StreamServer, String> {
+pub fn stream_server(host: &dyn Host, d: &Directive, defaults: &HashSet<Socket>, ignored: &mut Vec<String>, analysis: bool) -> Result<StreamServer, String> {
     let inner = d.block.as_deref().unwrap_or_default();
     let mut server = StreamServer::default();
     let mut seen: Vec<(Socket, bool)> = Vec::new();
@@ -613,7 +613,7 @@ impl Builder<'_> {
         let mut zones: HashMap<String, u64> = HashMap::new();
         for d in block.iter().filter(|d| d.name == "upstream" && stream_reads(d, STREAM)) {
             self.check(d, STREAM)?;
-            if self.stream_groups.iter().any(|g| g.name.eq_ignore_ascii_case(&d.args[0])) { return Err(format!("duplicate upstream \"{}\" in {}", d.args[0], d.at)) }
+            if self.stream_group_names.contains_key(&d.args[0].to_ascii_lowercase()) { return Err(format!("duplicate upstream \"{}\" in {}", d.args[0], d.at)) }
             let (host, names) = (self.host, self.stream_maps.clone());
             let mut resolver = None;
             let mut notes = self.notes();
@@ -633,6 +633,7 @@ impl Builder<'_> {
                 plain.resolver = Some((resolver, resolver_timeout));
             }
             if plain.zone.is_some() { self.record_stream_group(GroupLoad::Zone { group: plain.name.clone(), at: d.at.clone() }) }
+            self.stream_group_names.insert(plain.name.to_ascii_lowercase(), plain.name.clone());
             self.stream_groups.push(plain);
         }
         if let Some(name) = zones.iter().find(|(_, size)| **size == 0).map(|z| z.0) { return Err(format!("zero size shared memory zone \"{name}\"")) }
@@ -647,11 +648,12 @@ impl Builder<'_> {
         self.stream_tables = parsed;
         let mut servers: Vec<StreamRead> = Vec::new();
         let mut ats = Vec::new();
-        for d in block.iter().filter(|d| d.name == "server" && stream_reads(d, STREAM)) {
+        let mut defaults: HashSet<Socket> = HashSet::new();
+        self.later = Later::of(block);
+        for (i, d) in block.iter().enumerate().filter(|(_, d)| d.name == "server" && stream_reads(d, STREAM)) {
             let inner = d.block.as_deref().unwrap_or_default();
-            self.later = later_upstreams(block, d);
+            self.later.after = i;
             let mut level = self.stream_level(inner, SSRV, Context::StreamServer, top.clone())?;
-            let defaults: Vec<Socket> = servers.iter().flat_map(|s| s.server.defaults.iter().cloned()).collect();
             inner.iter().filter(|e| e.name == "listen").for_each(|e| self.note_host(e, &e.args[0]));
             let plain = stream_server(self.host, d, &defaults, &mut self.ignored, self.analysis)?;
             if plain.listen.is_empty() && plain.udp_listen.is_empty() { continue }
@@ -688,15 +690,15 @@ impl Builder<'_> {
                     }
                 }
             }
+            defaults.extend(plain.defaults.iter().cloned());
             servers.push(StreamRead { server: plain, level });
             ats.push(&d.at);
         }
-        let ssl: Vec<Socket> = servers.iter().flat_map(|s| s.server.ssl_listen.clone()).collect();
-        for addr in &ssl {
-            let on: Vec<_> = servers.iter().zip(&ats).filter(|(s, _)| s.server.listen.contains(addr)).collect();
-            let default = on.iter().find(|(s, _)| s.server.defaults.contains(addr)).unwrap_or(&on[0]);
-            let mut on = on.iter().copied();
-            let Some(default) = Some(*default).filter(|(s, _)| s.level.tls.certificates.is_empty()) else { continue };
+        let listening: HashMap<&Socket, Vec<usize>> = by_address(servers.iter().map(|s| &s.server.listen[..])).into_iter().collect();
+        for (addr, _) in by_address(servers.iter().map(|s| &s.server.ssl_listen[..])) {
+            let mut on = listening[addr].iter().map(|&i| (&servers[i], &ats[i]));
+            let default = on.clone().find(|(s, _)| s.server.defaults.contains(addr)).or_else(|| on.clone().next());
+            let Some(default) = default.filter(|(s, _)| s.level.tls.certificates.is_empty()) else { continue };
             if let Some((_, at)) = if default.0.level.tls.reject_handshake { on.find(|(s, _)| s.level.tls.certificates.is_empty() && !s.level.tls.reject_handshake) } else { Some(default) } {
                 self.stream_tls(ssl::Load::Refused { error: format!("no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in {at}") });
                 break
@@ -738,9 +740,9 @@ impl Builder<'_> {
                 },
                 "proxy_pass" => {
                     p.pass_name = Some(d.args[0].clone());
-                    match self.stream_groups.iter().find(|g| g.name.eq_ignore_ascii_case(&d.args[0])) {
-                        Some(group) => p.pass_group = Some(group.name.clone()),
-                        None if d.args[0].rsplit_once(':').is_some_and(|(name, _)| self.stream_groups.iter().any(|g| g.name.eq_ignore_ascii_case(name))) => {
+                    match self.stream_group_names.get(&d.args[0].to_ascii_lowercase()) {
+                        Some(group) => p.pass_group = Some(group.clone()),
+                        None if d.args[0].rsplit_once(':').is_some_and(|(name, _)| self.stream_group_names.contains_key(&name.to_ascii_lowercase())) => {
                             let (name, port) = d.args[0].rsplit_once(':').unwrap_or_default();
                             return Err(at(port_refused(self.written(name), port)));
                         }

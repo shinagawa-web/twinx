@@ -513,6 +513,7 @@ struct Session<'a> {
     picked: RefCell<Option<(Arc<Group>, usize)>>,
     resumed: RefCell<Option<(Arc<Group>, usize)>>,
     held: RefCell<Option<Held>>,
+    owner: RefCell<Option<Arc<Server>>>,
 }
 
 impl<'a> Session<'a> {
@@ -521,7 +522,7 @@ impl<'a> Session<'a> {
     }
 
     fn new(maps: &'a Maps<crate::geoip::Conf>, (listen, peer, local): (SocketAddr, SocketAddr, SocketAddr), udp: bool) -> Session<'a> {
-        Session { remote: peer, peer, local, proxied: None, number: crate::shm::connection_number(), start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), tries: RefCell::default(), evaluating: RefCell::default(), listen, upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default(), udp, picked: RefCell::default(), resumed: RefCell::default(), held: RefCell::default() }
+        Session { remote: peer, peer, local, proxied: None, number: crate::shm::connection_number(), start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), tries: RefCell::default(), evaluating: RefCell::default(), listen, upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default(), udp, picked: RefCell::default(), resumed: RefCell::default(), held: RefCell::default(), owner: RefCell::default() }
     }
 }
 
@@ -625,7 +626,7 @@ impl Session<'_> {
                     _ if let Some((_, source, parts)) = split => crate::split::pick(parts, crate::split::murmur2(&self.eval(source, now))).as_bytes().to_vec(),
                     (Some(map), _) => {
                         let key = self.eval(&map.source, now);
-                        match map.lookup(&String::from_utf8_lossy(&key), &mut |failed| self.error(&self.error_log, ALERT, &failed.0, true)) {
+                        match map.lookup(&String::from_utf8_lossy(&key), &mut |failed| if let Some(s) = &*self.owner.borrow() { self.error(&s.error_log, ALERT, &failed.0, true) }) {
                             Some((v, captures)) => {
                                 if !captures.is_empty() { *self.captures.borrow_mut() = captures.into_iter().map(|(n, c)| (n, crate::vars::bytes(&c))).collect() }
                                 self.eval(v, now)
@@ -740,6 +741,7 @@ pub async fn serve_in(config: Arc<crate::conf::Config>, client: TcpStream, addrs
 async fn serve_with(servers: Vec<Arc<Server>>, config: Option<Arc<crate::conf::Config>>, client: TcpStream, (addr, peer, local): (SocketAddr, SocketAddr, SocketAddr)) {
     let Some(first) = servers.first() else { return };
     let mut session = Session::new(&first.maps, (addr, peer, local), false);
+    *session.owner.borrow_mut() = Some(first.clone());
     session.error(&first.error_log, INFO, &format!("client {} connected to {}", crate::unix::show(&peer), crate::unix::show(&addr)), false);
     let mut server = first.clone();
     let (mut client, end) = session_with(&servers, config.as_deref(), &mut server, client, addr, &mut session).await;
@@ -1216,6 +1218,7 @@ pub async fn serve_udp(config: Arc<crate::conf::Config>, datagrams: Datagrams, (
     servers.sort_by_key(|s| !s.defaults.contains(&addr));
     let Some(server) = servers.first() else { return };
     let session = Session::new(&server.maps, (addr, peer, local), true);
+    *session.owner.borrow_mut() = Some(server.clone());
     let _busy = crate::http::Busy::new();
     session.error(&server.error_log, INFO, &format!("udp client {} connected to {}", crate::unix::show(&peer), crate::unix::show(&addr)), false);
     udp_session(server, &session, datagrams).await;
@@ -1663,7 +1666,7 @@ mod tests {
 
     fn session<'a>(maps: &'a Maps<crate::geoip::Conf>) -> Session<'a> {
         let at = |s: &str| s.parse::<SocketAddr>().unwrap();
-        Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), tries: RefCell::default(), evaluating: RefCell::default(), listen: at("127.0.0.1:9000"), upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default(), udp: false, picked: RefCell::default(), resumed: RefCell::default(), held: RefCell::default() }
+        Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), tries: RefCell::default(), evaluating: RefCell::default(), listen: at("127.0.0.1:9000"), upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default(), udp: false, picked: RefCell::default(), resumed: RefCell::default(), held: RefCell::default(), owner: RefCell::default() }
     }
 
     #[test]

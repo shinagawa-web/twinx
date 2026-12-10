@@ -135,10 +135,12 @@ pub fn ocsp_zone(value: &str) -> Result<Option<(String, u64)>, String> {
 pub fn certified(b: &Builder<'_>, servers: &[ReadServer], at: &[&str]) -> Result<(), String> {
     let mut noted = std::collections::HashSet::new();
     let has = |s: &ReadServer| !s.level.ssl_certificate.is_empty();
-    for addr in servers.iter().flat_map(|s| &s.ssl) {
-        let on: Vec<usize> = (0..servers.len()).filter(|&i| servers[i].listen.contains(addr)).collect();
-        let default = on.iter().copied().find(|&i| servers[i].defaults.contains(addr)).unwrap_or(on[0]);
-        let missing = if has(&servers[default]) { None } else if !servers[default].level.ssl_reject_handshake { Some(default) } else { on.into_iter().find(|&i| !has(&servers[i]) && !servers[i].level.ssl_reject_handshake) };
+    let listening: HashMap<&Socket, Vec<usize>> = by_address(servers.iter().map(|s| &s.listen[..])).into_iter().collect();
+    let defaults: HashMap<&Socket, Vec<usize>> = by_address(servers.iter().map(|s| &s.defaults[..])).into_iter().collect();
+    for (addr, _) in by_address(servers.iter().map(|s| &s.ssl[..])) {
+        let on = &listening[addr];
+        let default = defaults.get(addr).map_or(on[0], |d| d[0]);
+        let missing = if has(&servers[default]) { None } else if !servers[default].level.ssl_reject_handshake { Some(default) } else { on.iter().copied().find(|&i| !has(&servers[i]) && !servers[i].level.ssl_reject_handshake) };
         let Some(i) = missing else { continue };
         let what = "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive";
         if !b.analysis { return Err(format!("{what} in {}", at[i])) }
