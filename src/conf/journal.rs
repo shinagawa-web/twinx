@@ -82,7 +82,7 @@ fn replay_in(journal: Vec<Event>, read: Result<(), String>, names: &crate::vars:
 
 fn merged(load: &Load) -> u8 {
     match load {
-        Load::Tls(ssl::Load::StreamClient { .. }) => 0,
+        Load::Tls(ssl::Load::StreamClient { .. } | ssl::Load::Refused { proxy: true, .. }) => 0,
         Load::Tls(ssl::Load::Client { .. }) => 2,
         _ => 1,
     }

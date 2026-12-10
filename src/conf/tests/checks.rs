@@ -256,3 +256,13 @@ fn the_engine_check_gives_the_directive_level_error_and_unread_directive_notes_o
     }
     assert!(compared > 20, "{compared}");
 }
+
+#[test]
+fn an_unknown_directive_is_named_as_nginx_does_in_every_block() {
+    for text in ["http {\nnosuch 1; }", "http { upstream u { server 127.0.0.1:1;\nnosuch 1; } }", "http { server { listen 127.0.0.1:8080;\nnosuch 1; } }", "stream {\nnosuch 1; }", "stream { upstream u { server 127.0.0.1:1;\nnosuch 1; } }", "stream { server { listen 127.0.0.1:9000; return a;\nnosuch 1; } }", "mail {\nnosuch 1; }", "mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:8143; protocol imap;\nnosuch 1; } }"] {
+        assert_eq!(build_text(text).unwrap_err(), "unknown directive \"nosuch\" in t.conf:2", "{text}");
+    }
+    let (built, notes) = analyzed("stream { upstream u { server 127.0.0.1:1;\nnosuch 1; } }");
+    assert!(built.is_ok(), "{built:?}");
+    assert_eq!(notes, ["t.conf:2: unknown directive \"nosuch\", perhaps from a third-party module"]);
+}

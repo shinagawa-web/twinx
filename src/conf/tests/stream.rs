@@ -108,7 +108,7 @@ fn stream_ssl_client_verification_is_read_and_checked() {
     let s = &c.stream[0];
     assert_eq!((s.verify, s.verify_depth, s.ocsp, s.ocsp_responder.as_deref(), s.ocsp_cache.as_deref()), (1, 2, Some(true), Some("http://127.0.0.1:1"), None));
     assert!(s.client_certificate.as_ref().is_some_and(|p| p.ends_with("ca.crt")));
-    let refused = |text: &str| build_text(&format!("stream {{ server {{ listen 127.0.0.1:9000 ssl; return 1; ssl_certificate c.crt; ssl_certificate_key c.key; {text} }} }}")).unwrap_err();
+    let refused = |text: &str| build_text(&format!("stream {{ server {{ listen 127.0.0.1:9000 ssl; return 1; ssl_reject_handshake on; {text} }} }}")).unwrap_err();
     assert_eq!(refused("ssl_verify_client on;"), "no ssl_client_certificate or ssl_trusted_certificate for ssl_verify_client");
     assert_eq!(refused("ssl_verify_client optional_no_ca; ssl_ocsp on;"), "\"ssl_ocsp\" is incompatible with \"ssl_verify_client optional_no_ca\"");
     assert_eq!(refused("ssl_verify_client optional_no_ca; ssl_ocsp_responder https://a; ssl_ocsp_cache off; ssl_ocsp yes;"), "invalid value \"yes\" in \"ssl_ocsp\" directive, it must be \"on\", \"off\" or \"leaf\" in t.conf:1");

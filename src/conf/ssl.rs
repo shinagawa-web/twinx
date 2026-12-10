@@ -418,6 +418,8 @@ mod tests {
 pub(super) enum Load {
     Dhparam(PathBuf),
     Ciphers { list: String, protocols: [bool; 2], at: String },
+    Refused { proxy: bool, error: String },
+    Commands { commands: Vec<(String, String)>, protocols: [bool; 2] },
     Server { load: Box<ServerLoad>, commands: Vec<(String, String)>, strict: bool, dhparam: Option<PathBuf>, cache: Option<usize> },
     Client { load: Box<ClientLoad>, id: usize, after: Option<usize> },
     OcspZone { name: String, size: u64, at: String },
@@ -433,7 +435,24 @@ pub(super) struct StreamLoad {
     pub(super) cache: Option<usize>,
     pub(super) commands: Vec<(String, String)>,
     pub(super) dhparam: Option<PathBuf>,
+    pub(super) conflict: Option<(Conflict, String)>,
     pub(super) server: ServerLoad,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+pub(super) enum Conflict {
+    Verify,
+    Ocsp,
+    Stapling,
+}
+
+impl ServerLoad {
+    fn before(mut self, conflict: Conflict) -> ServerLoad {
+        (self.options.stapling, self.options.compress) = (None, false);
+        if conflict < Conflict::Stapling { (self.options.curves, self.options.ticket_keys) = (None, Vec::new()) }
+        if conflict < Conflict::Ocsp { (self.trust, self.options.verify, self.options.crl) = (Vec::new(), false, None) }
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -676,8 +695,10 @@ impl Load {
             Load::Dhparam(file) => crate::tls::dhparam(&file),
             Load::Ciphers { list, protocols, at } => match crate::tls::server_ciphers(&list, protocols) {
                 Err(e) if e.ends_with("is not implemented by twinx") => Err(format!("{e} in {at}")),
-                _ => Ok(()),
+                checked => checked.map(|_| ()),
             },
+            Load::Refused { error, .. } => Err(error),
+            Load::Commands { commands, mut protocols } => conf_commands("ssl_conf_command", &commands, &mut protocols).map(|_| ()),
             Load::Server { load, commands, strict, dhparam, cache } => {
                 let built = commanded_server(*load, &commands, strict, dhparam, cache, names, built_tls)?;
                 built_tls.servers.push(built);
@@ -710,7 +731,11 @@ impl Load {
             }
             Load::StreamCiphers { list, protocols, at } => crate::tls::server_ciphers(&list, protocols).map(|_| ()).map_err(|e| format!("{e} in {at}")),
             Load::Stream(l) => {
-                let StreamLoad { index, alpn, cache, commands, dhparam, server } = *l;
+                let StreamLoad { index, alpn, cache, commands, dhparam, conflict, server } = *l;
+                if let Some((conflict, error)) = conflict {
+                    commanded_server(server.before(conflict), &[], true, dhparam.filter(|_| conflict == Conflict::Stapling), cache, names, built_tls)?;
+                    return Err(error)
+                }
                 if let Some(tls) = commanded_server(server, &commands, true, dhparam, cache, names, built_tls)? { built_tls.stream.push((index, Arc::new(tls.with_alpns(alpn)))) }
                 Ok(())
             }
