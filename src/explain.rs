@@ -783,6 +783,20 @@ mod tests {
     }
 
     #[test]
+    fn looks_for_a_file_as_serving_does_with_and_without_open_file_cache() {
+        let dir = std::env::temp_dir().join(format!("twinx-explain-ofc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a"), "a").unwrap();
+        for cache in ["", "open_file_cache max=10;"] {
+            let conf = format!("server {{ listen 127.0.0.1:8080; root {}; {cache}\nlocation / {{\ntry_files $uri =404;\n}}\n}}", dir.display());
+            let tried = |url: &str| explained(&conf, "GET", url, &[])[2].clone();
+            assert_eq!(tried("http://a:8080/a"), format!("try_files t:5 $uri =404 -> /a (file {}/a)", dir.display()));
+            assert_eq!(tried("http://a:8080/b"), "try_files t:5 $uri =404 -> =404 (fallback)");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn adds_fastcgi_index_to_a_directory_uri() {
         let conf = "location / {\nfastcgi_index index.php;\nfastcgi_param SCRIPT_NAME $fastcgi_script_name;\nfastcgi_pass unix:/run/php.sock;\n}";
         assert_eq!(fastcgi_of(conf, "http://a:8080/d/", &[]), ["fastcgi t:7 unix:/run/php.sock", "fastcgi_param t:6 SCRIPT_NAME: /d/index.php"]);
