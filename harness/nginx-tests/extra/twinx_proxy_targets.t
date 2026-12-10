@@ -221,7 +221,6 @@ start($t, <<'END' . join('', map { location(@$_) } @logged) . "    }\n");
     scgi_read_timeout       1s;
     uwsgi_read_timeout      1s;
     grpc_read_timeout       1s;
-    grpc_send_timeout       1s;
     memcached_read_timeout  1s;
 
     upstream none {
