@@ -288,7 +288,7 @@ impl Builder<'_> {
     }
 
     pub(super) fn stream_access_log(&mut self, args: &[String], at: &str) -> Result<Option<usize>, Result<String, String>> {
-        let Some(name) = args.get(1) else { return Err(Err("invalid number of arguments in \"access_log\" directive".into())) };
+        let Some(name) = args.get(1) else { return Err(Err("log format is not specified".into())) };
         if !self.stream_logs.formats.contains_key(name) {
             if self.analysis { return Ok(None) }
             return Err(Err(format!("unknown log format \"{name}\"")));
