@@ -1,6 +1,6 @@
 # twinx check
 
-`twinx check <file>` reads an nginx configuration the way nginx 1.30.6 does, and says what twinx would leave out of it. It has no side effects: it creates, resolves and loads nothing the configuration names, such as log files, temporary directories, host names or certificates. A file with no `http` or `events` block, such as a site file of `conf.d`, is read as what an `http` block holds. `twinx check` is in twinx since v0.7.0; the [README](../README.md#installing) says how to install it.
+`twinx check <file>` reads an nginx configuration the way nginx 1.30.6 does, and says what twinx would leave out of it. It has no side effects: it creates, resolves and loads nothing the configuration names, such as log files, temporary directories, host names or certificates. A file with no `http`, `events`, `stream` or `mail` block, such as a site file of `conf.d`, is read as what an `http` block holds, or as what a `server` block holds if it has only locations and other directives of a server. `twinx check` is in twinx since v0.7.0; the [README](../README.md#installing) says how to install it.
 
 ## What it reports
 
