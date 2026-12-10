@@ -266,6 +266,16 @@ pub fn bytes(s: &str) -> Vec<u8> {
     out
 }
 
+pub fn text(b: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(b) { return s.to_string() }
+    let mut out = String::with_capacity(b.len());
+    for chunk in b.utf8_chunks() {
+        out.push_str(chunk.valid());
+        out.extend(chunk.invalid().iter().filter_map(|&c| char::from_u32(0x10FF00 + c as u32)));
+    }
+    out
+}
+
 pub fn plain(utf8: &[u8]) -> bool {
     !utf8.contains(&0xf4)
 }

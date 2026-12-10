@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 
 use crate::conf::{Condition, Fallback, LevelMethods, Match, ServerName};
 use crate::http::{Pass, Script, Stop};
@@ -213,27 +213,16 @@ fn url(u: &str) -> Result<(&str, &str, u16, String), String> {
     Ok((authority, host, port, target))
 }
 
-fn listen<'a>(config: &'a ReadConfig, host: &str, port: u16) -> Result<(&'a Socket, SocketAddr), String> {
-    let on: Vec<(&Socket, SocketAddr)> = config.servers.iter().flat_map(|s| &s.listen).map(|a| (a, crate::unix::of(a))).filter(|(_, a)| a.port() == port).collect();
-    let ip = host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().ok();
-    let exact = ip.and_then(|ip| on.iter().find(|(_, a)| a.ip() == ip));
-    exact.or_else(|| on.iter().find(|(_, a)| a.ip().is_unspecified())).or_else(|| on.first()).copied().ok_or_else(|| format!("no server listens on port {port}"))
-}
-
 pub fn explain(Accepted { config, passes }: &Accepted, ask: &Ask) -> Result<Vec<String>, String> {
     let (authority, host, port, target) = url(&ask.url)?;
-    let (on, listen) = listen(config, host, port)?;
+    let on = twinx_engine::explain::listen(config, host, port)?;
     let names = crate::vars::Names { user: config.user_variables.clone(), captures: config.capture_variables.clone(), ..Default::default() };
-    let given_host = ask.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("host"));
-    let mut head = format!("{} {target} HTTP/1.1\r\n", ask.method);
-    if !given_host { head += &format!("Host: {authority}\r\n") }
-    ask.headers.iter().for_each(|(n, v)| head += &format!("{n}: {v}\r\n"));
-    head += "\r\n";
-    let (server, location, mut r) = crate::http::route(config, on, listen, &head).map_err(|status| format!("the request is answered with status {status}"))?;
+    let head = twinx_engine::explain::head(&ask.method, &target, authority, &ask.headers);
+    let (server, location, mut r) = crate::http::route(config, on, crate::unix::of(on), &head).map_err(|status| format!("the request is answered with status {status}"))?;
     if config.servers.iter().any(|s| s.ssl.contains(on)) { r.ssl = Some(Default::default()) }
     let mut location = location.map(|i| &server.locations[i]);
     let mut lines = vec![server_line(server)];
-    lines.extend(default_line(config, on, listen, r.host.as_deref()));
+    lines.extend(default_line(config, on, r.host.as_deref()));
     lines.push(location_line(location));
     let mut to = std::borrow::Cow::Owned(r);
     let (mut ended, mut moved) = (false, false);
@@ -484,15 +473,15 @@ fn later(v: &Var, r: &crate::vars::Request) -> bool {
         | Var::ProxyHost | Var::ProxyPort | Var::RequestFilename | Var::RealpathRoot | Var::Set(..))
 }
 
-fn default_line(config: &ReadConfig, on: &Socket, listen: SocketAddr, host: Option<&str>) -> Option<String> {
+fn default_line(config: &ReadConfig, on: &Socket, host: Option<&str>) -> Option<String> {
     if route::named(config, on, host).is_some() { return None }
     let server = route::default_server(config, on);
-    let by = server.defaults_at.iter().find(|(a, _)| a == on).map_or_else(|| format!("implicit {listen} (the first server there)"), |(_, at)| format!("{at} {listen}"));
+    let by = server.defaults_at.iter().find(|(a, _)| a == on).map_or_else(|| format!("implicit {on} (the first server there)"), |(_, at)| format!("{at} {on}"));
     Some(format!("default_server {by}: no server_name matched \"{}\"", host.unwrap_or_default()))
 }
 
 fn server_line(s: &ReadServer) -> String {
-    let listen: Vec<String> = s.listen.iter().map(|a| format!("{}{}", crate::unix::of(a), if s.defaults.contains(a) { " default_server" } else { "" })).collect();
+    let listen: Vec<String> = s.listen.iter().map(|a| format!("{a}{}", if s.defaults.contains(a) { " default_server" } else { "" })).collect();
     let mut names: Vec<String> = s.names.iter().map(|n| match n {
         ServerName::Exact(n) if n.is_empty() => "\"\"".to_string(),
         ServerName::Exact(n) => n.clone(),
@@ -507,6 +496,7 @@ fn server_line(s: &ReadServer) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::SocketAddr;
 
     fn accepted(text: &str) -> Result<Accepted, String> {
         let main = crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap();
@@ -602,6 +592,13 @@ mod tests {
         let conf = "server { listen 8080; server_name a; }\nserver { listen 127.0.0.2:8080; server_name a; }";
         assert_eq!(server_at(conf, "http://127.0.0.2:8080/", &["Host: a"]), "t:4");
         assert_eq!(server_at(conf, "http://a:8080/", &[]), "t:3");
+    }
+
+    #[test]
+    fn says_the_path_of_a_unix_socket() {
+        let conf = "server { listen unix:/tmp/a.sock default_server; listen 127.0.0.1:8080; server_name a; }";
+        assert_eq!(explained_all(conf, "GET", "http://a:8080/", &[])[0], "server t:3 listen unix:/tmp/a.sock default_server 127.0.0.1:8080 server_name a");
+        assert_eq!(explained_all(conf, "GET", "http://b:0/", &[])[1], "default_server t:3 unix:/tmp/a.sock: no server_name matched \"b\"");
     }
 
     #[test]
