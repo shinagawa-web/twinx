@@ -36,13 +36,17 @@ pub type Declared<'a> = Vec<(&'a Directive, Arc<OnceLock<Split>>, Parts)>;
 pub fn declare<'a>(names: &mut crate::vars::Names, block: &'a [Directive]) -> Result<Declared<'a>, String> {
     let mut declared = Vec::new();
     for d in block.iter().filter(|d| d.name == "split_clients") {
-        let name = d.args[1].strip_prefix('$').filter(|n| !n.is_empty()).ok_or_else(|| format!("invalid variable name \"{}\" in {}", d.args[1], d.at))?;
-        let parts = parts(d.block.as_deref().unwrap_or_default(), &d.end)?;
+        let (name, parts) = read(d)?;
         let slot = Arc::new(OnceLock::new());
         names.splits.push((name.to_string(), slot.clone()));
         declared.push((d, slot, parts));
     }
     Ok(declared)
+}
+
+pub fn read(d: &Directive) -> Result<(&str, Parts), String> {
+    let name = d.args[1].strip_prefix('$').filter(|n| !n.is_empty()).ok_or_else(|| format!("invalid variable name \"{}\" in {}", d.args[1], d.at))?;
+    Ok((name, parts(d.block.as_deref().unwrap_or_default(), &d.end)?))
 }
 
 pub fn define(names: &crate::vars::Names, declared: Declared) -> Result<(), String> {
