@@ -1,4 +1,4 @@
-use twinx_engine::{browser, charset, lua_directives, nginx_directives, nginx_variables, referer, tls_names};
+use twinx_engine::{browser, charset, lua_directives, nginx_directives, nginx_variables, referer, report, tls_names};
 
 mod auth;
 mod autoindex;
@@ -743,23 +743,27 @@ fn check(list: &[String]) -> i32 {
     if list.first().is_some_and(|a| a == "-h" || a == "--help") { to_stdout(&format!("{CHECK_USAGE}\n")); return 0 }
     let [file] = list else { to_stderr(&format!("{}\nrun \"twinx check -h\" for more\n", CHECK_USAGE.lines().next().unwrap_or_default())); return 2 };
     let file = PathBuf::from(file);
-    let (read, notes) = analyze(&file, conf::check);
-    if let Ok((files, wrapped, _)) = &read {
-        let included = files - 1;
+    let report = match read_main(&file) {
+        Ok(text) => report::check(&text, &file, &disk::Disk, &host::Os),
+        Err(e) => { to_stderr(&format!("twinx: {e}\n")); return 1 }
+    };
+    if report.error.is_none() {
+        let included = report.included;
         to_stdout(&format!("read {} and {included} included file{}\n", file.display(), if included == 1 { "" } else { "s" }));
-        if *wrapped { to_stdout("read as what an http block holds: it has no http or events block\n") }
+        if report.wrapped { to_stdout("read as what an http block holds: it has no http or events block\n") }
     }
-    notes.iter().for_each(|n| to_stdout(&format!("{n}\n")));
-    warnings(&read).iter().for_each(|w| to_stdout(&format!("{w}\n")));
-    let refused = notes.iter().any(|n| n.what.starts_with("unknown directive \"") || n.what.ends_with("\" is Lua (lua-nginx-module), which twinx does not run"));
-    read.map_or_else(|e| { to_stderr(&format!("twinx: {e}\n")); 1 }, |_| i32::from(refused))
+    report.notes.iter().for_each(|n| to_stdout(&format!("{n}\n")));
+    warnings(&report).iter().for_each(|w| to_stdout(&format!("{w}\n")));
+    if let Some(e) = &report.error { to_stderr(&format!("twinx: {e}\n")) }
+    i32::from(report.refused)
 }
 
-fn warnings(read: &Result<(usize, bool, conf::Checked), conf::Refused>) -> Vec<String> {
-    match read {
-        Ok((_, _, checked)) => checked.ignored.iter().chain(&checked.warnings).map(|w| format!("warning: {w}")).chain(checked.conflicts.iter().map(|(at, w)| format!("warning: {w} in {at}"))).collect(),
-        Err(r) => r.warnings.iter().map(|w| format!("warning: {w}")).collect(),
-    }
+fn read_main(file: &Path) -> Result<Vec<u8>, String> {
+    std::fs::read(file).map_err(|e| spool::failed("open()", file, &e))
+}
+
+fn warnings(report: &report::Report) -> Vec<String> {
+    report.ignored.iter().chain(&report.warnings).chain(&report.conflicts).map(|w| format!("warning: {w}")).collect()
 }
 
 fn explain(list: &[String]) -> i32 {
@@ -767,30 +771,11 @@ fn explain(list: &[String]) -> i32 {
     if list.len() < 3 { to_stderr(&format!("{}\n", explain::missing())); return 2 }
     let file = PathBuf::from(&list[0]);
     let ask = match explain::ask(&list[1..]) { Ok(a) => a, Err(e) => { to_stderr(&format!("twinx: {e}\n")); return 2 } };
-    let (read, _) = analyze(&file, conf::analyze);
-    match read.map_err(|r| r.error).and_then(|(_, _, config)| explain::explain(&config, &ask)) {
+    let read = read_main(&file).and_then(|text| report::analyze(&text, &file, &disk::Disk, &host::Os, conf::analyze).answer.map_err(|r| r.error));
+    match read.and_then(|config| explain::explain(&config, &ask)) {
         Ok(lines) => { lines.iter().for_each(|l| to_stdout(&format!("{l}\n"))); 0 }
         Err(e) => { to_stderr(&format!("twinx: {e}\n")); 1 }
     }
-}
-
-type Analyzed<T> = (Result<T, conf::Refused>, Vec<config::Note>);
-
-fn analyze<T>(file: &Path, read: impl FnOnce(&[config::Directive], &Path, &dyn host::Host, Vec<config::Note>) -> Analyzed<T>) -> Analyzed<(usize, bool, T)> {
-    let text = match std::fs::read(file) { Ok(t) => t, Err(e) => return (Err(spool::failed("open()", file, &e).into()), Vec::new()) };
-    let dir = file.parent().unwrap_or(Path::new(""));
-    let mut notes = config::Notes::taking();
-    let parsed = match config::read_noting(&text, file, dir, &disk::Disk, &mut notes) { Ok(p) => p, Err(e) => return (Err(e.into()), notes.into_vec()) };
-    let files = 1 + parsed.read.len();
-    let mut main = parsed.directives;
-    let wrapped = !main.iter().any(|d| d.name == "http" || d.name == "events");
-    if wrapped {
-        let at = format!("{}:1", file.display());
-        let http = config::Directive { name: "http".into(), args: Vec::new(), block: Some(main), at: at.clone(), end: at.clone() };
-        main = vec![config::Directive { name: "events".into(), args: Vec::new(), block: Some(Vec::new()), at: at.clone(), end: at }, http];
-    }
-    let (answer, notes) = read(&main, dir, &host::Os, notes.into_vec());
-    (answer.map(|answer| (files, wrapped, answer)), notes)
 }
 
 fn test(a: &Args) -> i32 {
@@ -1172,7 +1157,7 @@ mod tests {
         let checked = |name: &str, text: &str| {
             let file = dir.join(name);
             std::fs::write(&file, text).unwrap();
-            let notes: Vec<String> = analyze(&file, conf::check).1.iter().map(|n| n.to_string()).collect();
+            let notes: Vec<String> = report::check(text.as_bytes(), &file, &disk::Disk, &host::Os).notes.iter().map(|n| n.to_string()).collect();
             (check(&[file.display().to_string()]), notes, file.display().to_string())
         };
         let (status, notes, file) = checked("typo.conf", "server {\nlisten 127.0.0.1:8080;\nlocation / {\nproxy_pas http://127.0.0.1:8081;\n}\n}\n");
@@ -1197,8 +1182,8 @@ mod tests {
         let checked = |name: &str, text: &str| {
             let file = dir.join(name);
             std::fs::write(&file, text).unwrap();
-            let (read, _) = analyze(&file, conf::check);
-            (warnings(&read), read.err().map(|r| r.error), file.display().to_string())
+            let report = report::check(text.as_bytes(), &file, &disk::Disk, &host::Os);
+            (warnings(&report), report.error.map(|e| e.to_string()), file.display().to_string())
         };
         let deprecated = "warning: the \"listen ... http2\" directive is deprecated, use the \"http2\" directive instead in";
         let (lines, err, file) = checked("loads.conf", "server {\nlisten 127.0.0.1:8080 http2;\n}\n");

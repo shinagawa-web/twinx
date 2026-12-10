@@ -1256,4 +1256,4 @@ pub fn unresolved(name: &str, analysis: bool) -> Option<&str> {
 pub type Resolving = Option<(String, u16, Option<String>)>;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

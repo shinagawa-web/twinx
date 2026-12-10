@@ -12,7 +12,7 @@ use crate::vars::Template;
 use twinx_engine::addr::Socket;
 use twinx_engine::pass::{PassGroup, PlainPass};
 use twinx_engine::conf::*;
-pub use twinx_engine::conf::{BUILTIN, COOKIE_FLAGS, Checked, Condition, CookieFlags, CookiePattern, CookieRewrite, Fallback, Flag, GZIP_PROXIED, LEVELS, LISTEN_BACKLOG, Listening, Match, Ocsp, Refused, Rewrite, ServerName, SessionOptions, SockOpts, Stapling, TryFiles, User, Written, check, host_port, local_addr, size, unix_url};
+pub use twinx_engine::conf::{BUILTIN, COOKIE_FLAGS, Condition, CookieFlags, CookiePattern, CookieRewrite, Fallback, Flag, GZIP_PROXIED, LEVELS, LISTEN_BACKLOG, Listening, Match, Ocsp, Refused, Rewrite, ServerName, SessionOptions, SockOpts, Stapling, TryFiles, User, Written, host_port, local_addr, size, unix_url};
 
 mod build;
 mod building;

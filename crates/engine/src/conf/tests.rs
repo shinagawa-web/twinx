@@ -1,6 +1,8 @@
 use super::*;
 
-struct Literals;
+pub(crate) struct Literals;
+
+static NO_FILES: crate::config::tests::Mem = crate::config::tests::Mem(Vec::new());
 
 impl Host for Literals {
     fn root(&self) -> bool { false }
@@ -15,7 +17,7 @@ impl Host for Literals {
     }
     fn addrinfo(&self, name: &str) -> Vec<IpAddr> { name.parse().into_iter().collect() }
     fn trial_map(&self, _: usize) -> Result<Box<dyn core::any::Any>, String> { panic!("trial_map") }
-    fn files(&self) -> &dyn crate::config::Files { panic!("files") }
+    fn files(&self) -> &dyn crate::config::Files { &NO_FILES }
 }
 
 #[test]

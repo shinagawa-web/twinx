@@ -33,6 +33,7 @@ pub mod pattern;
 pub mod piece;
 pub mod referer;
 pub mod refused;
+pub mod report;
 pub mod resolver;
 pub mod rewrite;
 pub mod secure_link;
