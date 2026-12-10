@@ -5,11 +5,6 @@ pub(super) const MIRROR_DIRECTIVES: &[Spec] = &[
     ("mirror_request_body", HSL, 1, 1, false),
 ];
 
-macro_rules! mirror_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
-    pub mirror: Vec<String>,
-    pub mirror_request_body: bool = true,
-} } }
-
 impl Builder<'_> {
     pub(super) fn mirror_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
         let Pending { mirrors, .. } = p;

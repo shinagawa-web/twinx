@@ -19,15 +19,6 @@ pub(super) const SSI_NOTES: &[(&str, &str, &str)] = &[
     ),
 ];
 
-macro_rules! ssi_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
-    pub ssi: bool,
-    pub ssi_types: Vec<String>,
-    pub ssi_last_modified: bool,
-    pub ssi_silent_errors: bool,
-    pub ssi_value_length: usize = 256,
-    pub ssi_ignore_recycled_buffers: bool,
-} } }
-
 impl Builder<'_> {
     pub(super) fn ssi_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, _p: &mut Pending) -> Result<bool, String> {
         let at = |e: String| format!("{e} in {}", d.at);

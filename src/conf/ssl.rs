@@ -100,40 +100,6 @@ pub(super) const SSL_NOTES: &[(&str, &str, &str)] = &[
     ),
 ];
 
-macro_rules! ssl_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
-    pub ssl_certificate: Vec<PathBuf>,
-    pub ssl_certificate_key: Vec<PathBuf>,
-    pub ssl_certificate_compression: bool,
-    pub ssl_ciphers: Option<(String, String)>,
-    pub ssl_protocols: [bool; 2] = [true, true],
-    pub ssl_prefer_server_ciphers: bool,
-    pub ssl_reject_handshake: bool,
-    pub ssl_ecdh_curve: Option<String>,
-    pub ssl_session_ticket_key: Vec<PathBuf>,
-    pub ssl_conf_command: Vec<(String, String)>,
-    pub ssl_sessions: ssl::SessionOptions,
-    pub ssl_certificate_cache: K::CertCache,
-    pub ssl_certificate_cache_id: Option<usize>,
-    pub ssl_password_file: Option<PathBuf>,
-    pub ssl_verify_client: u8,
-    pub ssl_trusted_certificate: Option<PathBuf>,
-    pub ssl_dhparam: Option<PathBuf>,
-    pub ssl_buffer_size: Option<(u64, String)>,
-    pub ssl_client_certificate: Option<PathBuf>,
-    pub ssl_crl: Option<PathBuf>,
-    pub ssl_verify_depth: usize = 1,
-    pub ssl_ocsp: Option<bool>,
-    pub ssl_ocsp_responder: Option<String>,
-    pub ssl_ocsp_cache: Option<String>,
-    pub ssl_stapling: bool,
-    pub ssl_stapling_file: Option<PathBuf>,
-    pub ssl_stapling_responder: Option<String>,
-    pub ssl_stapling_verify: bool,
-    pub proxy_ssl: SslToOf<K>,
-    pub grpc_ssl: SslToOf<K>,
-    pub uwsgi_ssl: SslToOf<K>,
-} } }
-
 pub(super) fn verify_client(value: &str) -> Result<u8, String> {
     let i = ["off", "on", "optional", "optional_no_ca"].iter().position(|v| *v == value);
     i.map(|i| i as u8).ok_or_else(|| format!("invalid value \"{value}\" in \"ssl_verify_client\" directive, it must be \"on\", \"off\", \"optional\" or \"optional_no_ca\""))

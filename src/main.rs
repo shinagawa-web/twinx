@@ -64,6 +64,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use conf::ConfigMethods;
 use libc::{SIGCHLD, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2, SIGWINCH, c_int, pid_t, sigset_t};
 
 const CONFIGURE: &str = "--with-http_ssl_module --with-http_v2_module --with-http_v3_module \

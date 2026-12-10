@@ -10,6 +10,8 @@ use crate::limit::Fill;
 use crate::nginx_directives::Context;
 use twinx_engine::addr::{Socket, socket_addrs};
 pub use twinx_engine::addr::{addresses, host_port, local_addr, unix_url};
+pub use twinx_engine::conf::{ConfigOf, LevelOf, LocationOf, OpOf, ServerOf, SslToOf};
+use twinx_engine::conf::Skips;
 pub use twinx_engine::cookie::{COOKIE_FLAGS, CookieFlags, CookiePattern, CookieRewrite};
 use twinx_engine::cookie::{cookie_flags, cookie_rewrite};
 use twinx_engine::directive_checks::{Refusal, nginx_has, nginx_takes};
@@ -44,21 +46,16 @@ use stream::check_stream_variables;
 #[cfg(test)]
 use stream::stream_upstream;
 mod stream_build;
-#[macro_use]
 mod backends;
 use backends::fastcgi_traps;
-#[macro_use]
 mod cache;
 use cache::cache_path;
-#[macro_use]
 mod log;
 use log::{log_cache_params, log_escape, log_level};
-#[macro_use]
 mod proxy;
 use proxy::proxy_pass_slashes;
 mod tls_load;
 pub use tls_load::{BUILTIN, Ocsp, SessionOptions, Stapling};
-#[macro_use]
 mod ssl;
 use ssl::{certified, small_ssl_buffer, verify_client};
 use crate::tls_names::{conf_command_file, conf_commands, protocols, protocols_at};
@@ -75,7 +72,6 @@ mod main;
 use main::{cpu_affinity, default_user, load_module, thread_pools, transparent, user};
 #[cfg(test)]
 use main::account;
-#[macro_use]
 mod location;
 use location::{nested, same_locations};
 mod hash;
@@ -84,31 +80,19 @@ mod analysis;
 use analysis::{conflicting_names, dropped_arrays, location_order, skipped_try_files};
 #[cfg(test)]
 use analysis::regex_sample;
-#[macro_use]
 mod rewrite;
-#[macro_use]
 mod access;
 use access::{access_net, real_ip_from};
-#[macro_use]
 mod http;
-#[macro_use]
 mod gzip;
-#[macro_use]
 mod http2;
-#[macro_use]
 mod quic;
 mod quic_build;
-#[macro_use]
 mod ssi;
-#[macro_use]
 mod filter;
-#[macro_use]
 mod charset;
-#[macro_use]
 mod dav;
-#[macro_use]
 mod mirror;
-#[macro_use]
 mod media;
 mod mail;
 mod mail_build;
@@ -118,6 +102,8 @@ mod journal;
 mod zone;
 mod plain;
 mod build;
+mod methods;
+pub use methods::{ConfigMethods, LevelMethods, SslToMethods};
 mod cache_build;
 mod journal_build;
 mod log_build;
@@ -492,102 +478,18 @@ fn build_passes(passes: HashMap<usize, PlainPass>, groups: &HashMap<String, Arc<
 }
 
 #[derive(Debug, Clone)]
-pub enum OpOf<K: kind::Kind> {
-    Rewrite(Rewrite),
-    Return(u16, Template, String),
-    Break,
-    Set(String, Template),
-    If(Condition, Vec<OpOf<K>>, Arc<LevelOf<K>>, Written),
-}
-
-#[derive(Debug, Clone)]
 pub enum CacheZone {
     Fixed(Arc<crate::cache::Zone>),
     Named(Template, &'static str, Arc<HashMap<String, Arc<crate::cache::Zone>>>),
 }
 
-impl Level {
-    pub fn gzip_deflate(&self) -> (u32, u8, u8) {
-        (self.gzip_comp_level.max(1), if self.gzip_window == 0 { 15 } else { self.gzip_window }, if self.gzip_hash == 0 { 8 } else { self.gzip_hash })
-    }
-
-    pub fn skipped_here<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Skipped> {
-        self.skipped[self.skipped.len() - self.skipped_own..].iter().filter(move |s| s.name == name)
-    }
-
-    pub fn skipped_inherited<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Skipped> {
-        self.skipped.iter().filter(move |s| s.name == name)
-    }
-}
-
-impl<K: kind::Kind> LevelOf<K> {
-    fn take_skipped(&mut self, block: &[Directive], table: &Skips) {
-        let own = table.get(&(block.as_ptr() as usize)).cloned().unwrap_or_default();
-        self.skipped.retain(|s| !own.iter().any(|o| o.name == s.name));
-        self.skipped_own = own.len();
-        self.skipped.extend(own);
-    }
-}
-
-type Skips = HashMap<usize, Vec<Skipped>>;
-
 pub mod kind {
-    use std::fmt::Debug;
     use std::sync::Arc;
 
-    pub trait Kind {
-        type Addr: Debug + Clone + PartialEq;
-        type LimitReq: std::fmt::Debug + Clone + Default;
-        type LimitConn: std::fmt::Debug + Clone + Default;
-        type AccessLog: std::fmt::Debug + Clone + Default;
-        type ErrorLog: std::fmt::Debug + Clone + Default;
-        type QuicHostKey: std::fmt::Debug + Clone + Default;
-        type Resolver: std::fmt::Debug + Clone + Default;
-        type LogCache: Debug + Clone + Default;
-        type FileCache: Debug + Clone + Default;
-        type CacheZone: Debug + Clone + Default;
-        type Proxy: Debug + Clone + Default;
-        type CertCache: Debug + Clone + Default;
-        type ClientTls: Debug + Clone + Default;
-        type ServerTls: Debug + Default;
-        type Tables: Debug + Default;
-        type MainLogs: Debug + Default;
-        type LogPaths: Debug + Default;
-        type Mail: Debug + Default;
-        type Stream: Debug + Default;
-        type Upstreams: Debug + Default;
-        type Caches: Debug + Default;
-    }
-
-    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-    pub struct Plain;
+    pub use twinx_engine::conf::kind::{Kind, Plain};
 
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
     pub struct Runtime;
-
-    impl Kind for Plain {
-        type Addr = twinx_engine::addr::Socket;
-        type LimitReq = ();
-        type LimitConn = ();
-        type AccessLog = ();
-        type ErrorLog = ();
-        type QuicHostKey = ();
-        type Resolver = ();
-        type LogCache = ();
-        type FileCache = ();
-        type CacheZone = ();
-        type Proxy = ();
-        type CertCache = ();
-        type ClientTls = ();
-        type ServerTls = ();
-        type Tables = ();
-        type MainLogs = ();
-        type LogPaths = ();
-        type Mail = ();
-        type Stream = ();
-        type Upstreams = ();
-        type Caches = ();
-    }
 
     impl Kind for Runtime {
         type Addr = std::net::SocketAddr;
@@ -636,152 +538,7 @@ type ReadLocation = LocationOf<Reading>;
 type ReadServer = ServerOf<Reading>;
 type ReadConfig = ConfigOf<Reading>;
 
-macro_rules! level {
-    ([$next:ident $($rest:ident)*] $($fields:tt)*) => { $next! { [$($rest)*] $($fields)* } };
-    ([] $( $(#[$attr:meta])* $vis:vis $name:ident : $ty:ty $(= $default:expr)? , )*) => {
-        #[derive(Debug, Clone, Default)]
-        pub struct LevelOf<K: kind::Kind> {
-            $( $(#[$attr])* $vis $name: $ty, )*
-            pub of: std::marker::PhantomData<K>,
-        }
-
-        impl<K: kind::Kind + Default> LevelOf<K> {
-            pub fn nginx() -> LevelOf<K> {
-                LevelOf { $($( $name: $default, )?)* ..LevelOf::default() }
-            }
-        }
-
-        impl build::Build<Level> for LevelOf<kind::Plain> {
-            fn build(self, levels: &mut build::Levels) -> Level {
-                Level { $( $name: build::Build::build(self.$name, levels), )* of: std::marker::PhantomData }
-            }
-        }
-    };
-}
-
-level! {
-    [gzip_level http2_level quic_level ssi_level filter_level charset_level dav_level mirror_level media_level rewrite_level log_level ssl_level access_level location_level http_level proxy_level cache_level backends_level]
-    pub skipped: Vec<Skipped>,
-    pub skipped_own: usize,
-    pub script: Vec<OpOf<K>>,
-    pub limit_except: Option<(Vec<String>, Arc<LevelOf<K>>, Written)>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct SslToOf<K: kind::Kind> {
-    pub session_reuse: bool,
-    pub certificate: Option<Template>,
-    pub certificate_text: String,
-    pub certificate_key: Option<Template>,
-    pub password_file: Option<PathBuf>,
-    pub certificate_vars: Option<(Template, Template, PathBuf)>,
-    pub certificate_cache_id: Option<usize>,
-    pub certificate_cache: K::CertCache,
-    pub verify: bool,
-    pub trusted_certificate: Option<PathBuf>,
-    pub crl: Option<PathBuf>,
-    pub verify_depth: usize,
-    pub name: Option<Template>,
-    pub server_name: bool,
-    pub protocols: [bool; 2],
-    pub ciphers: Option<String>,
-    pub conf_commands: Vec<(String, String)>,
-    pub tls_id: Option<usize>,
-    pub tls: K::ClientTls,
-}
-
-#[derive(Debug)]
-pub struct LocationOf<K: kind::Kind> {
-    pub kind: Match,
-    pub path: String,
-    pub level: LevelOf<K>,
-    pub auto_redirect: bool,
-    pub children: Vec<usize>,
-    pub at: String,
-    pub args: Vec<String>,
-}
-
-#[derive(Debug)]
-pub struct ServerOf<K: kind::Kind> {
-    pub listen: Vec<K::Addr>,
-    pub names: Vec<ServerName>,
-    pub name: Arc<str>,
-    pub level: LevelOf<K>,
-    pub locations: Vec<LocationOf<K>>,
-    pub children: Vec<usize>,
-    pub ssl: Vec<K::Addr>,
-    pub tls: K::ServerTls,
-    pub defaults: Vec<K::Addr>,
-    pub defaults_at: Vec<(K::Addr, String)>,
-    pub backlogs: Vec<(K::Addr, i32)>,
-    pub buffers: Vec<(K::Addr, [Option<usize>; 2])>,
-    pub ipv6only_off: Vec<K::Addr>,
-    pub reuseport: Vec<(K::Addr, bool)>,
-    pub sockopts: Vec<(K::Addr, SockOpts)>,
-    pub http2: Vec<K::Addr>,
-    pub proxy_protocol: Vec<K::Addr>,
-    pub sockets: Vec<(K::Addr, bool)>,
-    pub binds: Vec<K::Addr>,
-    pub named: bool,
-    pub at: String,
-    pub tables: K::Tables,
-}
-
 const TLS_FILES: &[&str] = &["ssl_certificate", "ssl_certificate_key", "ssl_password_file", "ssl_trusted_certificate", "ssl_client_certificate", "ssl_crl", "ssl_stapling_file", "ssl_dhparam", "ssl_session_ticket_key", "proxy_ssl_certificate", "proxy_ssl_certificate_key", "proxy_ssl_password_file", "proxy_ssl_trusted_certificate", "proxy_ssl_crl", "grpc_ssl_certificate", "grpc_ssl_certificate_key", "grpc_ssl_password_file", "grpc_ssl_trusted_certificate", "grpc_ssl_crl", "uwsgi_ssl_certificate", "uwsgi_ssl_certificate_key", "uwsgi_ssl_password_file", "uwsgi_ssl_trusted_certificate", "uwsgi_ssl_crl"];
-
-#[derive(Debug)]
-pub struct ConfigOf<K: kind::Kind> {
-    pub daemon: bool,
-    pub pid: PathBuf,
-    pub lock_file: PathBuf,
-    pub rlimit_nofile: Option<u64>,
-    pub rlimit_core: Option<u64>,
-    pub priority: i32,
-    pub cpu_affinity: Option<(bool, Vec<Vec<usize>>)>,
-    pub master_process: bool,
-    pub shutdown_timeout: Option<Duration>,
-    pub timer_resolution: Duration,
-    pub working_directory: Option<PathBuf>,
-    pub env: Vec<String>,
-    pub user: Option<User>,
-    pub warnings: Vec<String>,
-    pub ignored: Vec<String>,
-    pub conflicts: Vec<(String, String)>,
-    pub emerg_logs: K::MainLogs,
-    pub alert_logs: K::MainLogs,
-    pub crit_logs: K::MainLogs,
-    pub notice_logs: K::MainLogs,
-    pub warn_logs: K::MainLogs,
-    pub logs: K::LogPaths,
-    pub connections: usize,
-    pub workers: usize,
-    pub quic_bpf: bool,
-    pub transparent: bool,
-    pub temp_paths: Vec<PathBuf>,
-    pub servers: Vec<ServerOf<K>>,
-    pub mail: K::Mail,
-    pub stream: K::Stream,
-    pub upstreams: K::Upstreams,
-    pub caches: K::Caches,
-    pub user_variables: Vec<String>,
-    pub capture_variables: Vec<String>,
-}
-
-impl Config {
-    pub fn environment(&self, current: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
-        let current: Vec<_> = current.into_iter().collect();
-        let tz = !self.env.iter().any(|e| e == "TZ" || e.starts_with("TZ="));
-        let mut out: Vec<(std::ffi::OsString, std::ffi::OsString)> = Vec::new();
-        for e in self.env.iter().map(String::as_str).chain(tz.then_some("TZ")) {
-            let entry = match e.split_once('=') {
-                Some((name, value)) => Some((name.into(), value.into())),
-                None => current.iter().find(|(k, _)| k == e).cloned(),
-            };
-            if let Some(entry) = entry.filter(|(k, _)| !out.iter().any(|(o, _)| o == k)) { out.push(entry) }
-        }
-        out
-    }
-}
 
 struct Builder<'a> {
     prefix: &'a Path,
@@ -1491,15 +1248,6 @@ pub(super) fn later_upstreams(block: &[Directive], server: &Directive) -> Vec<St
 
 pub(crate) fn port_refused(name: &str, port: &str) -> String {
     format!("upstream \"{name}\" may not have port {}", port.parse::<u16>().map_or_else(|_| port.to_string(), |p| p.to_string()))
-}
-
-impl Config {
-    pub fn worker_cpus(&self, n: usize) -> Option<Vec<usize>> {
-        let (auto, masks) = self.cpu_affinity.as_ref()?;
-        let last = masks.last()?;
-        if !auto { return Some(masks.get(n).unwrap_or(last).clone()) }
-        (!last.is_empty()).then(|| vec![last[n % last.len()]])
-    }
 }
 
 fn once(before: &[Directive], d: &Directive) -> Result<(), String> {

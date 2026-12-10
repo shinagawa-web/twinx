@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use libc::pid_t;
 
+use crate::conf::ConfigMethods;
+
 const VAR: &str = "NGINX";
 
 #[derive(Default)]

@@ -22,12 +22,6 @@ pub(super) fn client_slots(count: usize) -> Vec<ClientSlot> {
     (0..count).map(|_| ClientSlot::default()).collect()
 }
 
-impl SslTo {
-    pub fn client(&self) -> Option<&Arc<rustls::ClientConfig>> {
-        self.tls.as_ref()?.get()
-    }
-}
-
 fn client(load: &ClientLoad) -> Result<Option<Arc<rustls::ClientConfig>>, String> {
     match configured(load) {
         Ok(tls) => Ok(Some(tls)),
