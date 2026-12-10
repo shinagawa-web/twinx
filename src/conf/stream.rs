@@ -792,7 +792,7 @@ impl Builder<'_> {
 
     pub(super) fn stream_level(&mut self, block: &[Directive], ctx: u16, context: Context, mut p: StreamLevel) -> Result<StreamLevel, String> {
         let mut access: Option<Vec<(Option<crate::geo::Net>, bool)>> = None;
-        let mut logs: Option<Vec<usize>> = None;
+        let mut logs: Option<super::log::AccessList> = None;
         let mut errors: Option<Vec<super::log::ErrorPlain>> = None;
         let mut conns: Option<(Vec<Vec<String>>, Vec<crate::limit::ConnPlain>)> = None;
         let (mut certificates, mut keys): (Option<Vec<PathBuf>>, Option<Vec<PathBuf>>) = (None, None);
@@ -952,8 +952,9 @@ impl Builder<'_> {
                         Err(name) => self.unimplemented_stream(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
                     }
                 }
+                "access_log" if super::log::access_off(&d.args).map_err(at)? => logs.get_or_insert_default().off = true,
                 "access_log" => match self.stream_access_log(&d.args, &d.at) {
-                    Ok(log) => logs.get_or_insert_default().extend(log),
+                    Ok(log) => logs.get_or_insert_default().list.extend(log),
                     Err(Ok(name)) => self.unimplemented_stream(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
                     Err(Err(m)) => return Err(at(m)),
                 },
@@ -962,7 +963,7 @@ impl Builder<'_> {
         }
         if let Some(access) = access { p.access = access }
         if let Some((_, conns)) = conns { p.conn_limits = conns }
-        if let Some(logs) = logs { p.access_log = logs }
+        if let Some(logs) = logs { p.access_log = logs.written() }
         if let Some(errors) = errors { p.error_log = errors }
         if let Some(certificates) = certificates { p.tls.certificates = certificates }
         if let Some(keys) = keys { p.tls.keys = keys }
