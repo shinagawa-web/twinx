@@ -75,10 +75,34 @@ $t->plan(@cases + 1);
 is(refused($t, $_->[1]), "invalid number of arguments in \"$_->[2]\" "
 	. "directive in $f:$_->[3]", $_->[0]) for @cases;
 
-like(refused($t, "events { }\nhttp {\n    upstream あああ {\n"
-	. "        server 127.0.0.1:8081;\n    }\n    server {\n"
-	. "        location /a/ {\n            proxy_pass http://あああ;\n"
-	. "        }\n    }\n}\n"), qr/test is successful/,
+$t->write_file_expand('named.conf', <<'EOF');
+
+%%TEST_GLOBALS%%
+
+events {
+}
+
+http {
+    %%TEST_GLOBALS_HTTP%%
+
+    upstream あああ {
+        server 127.0.0.1:8081;
+    }
+
+    server {
+        listen 127.0.0.1:8080;
+
+        location /a/ {
+            proxy_pass http://あああ;
+        }
+    }
+}
+
+EOF
+
+my $d = $t->testdir();
+like(`$Test::Nginx::NGINX -p $d/ -c named.conf -e test.log -t 2>&1`,
+	qr/test is successful/,
 	'proxy_pass to a group whose name is not ASCII');
 
 sub refused {
