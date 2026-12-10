@@ -1,6 +1,7 @@
 no ";" before "}"	3	unexpected "}"	events {\n    worker_connections 64\n}\n
 no ";" before "}", CRLF	3	unexpected "}"	events {\r\n    worker_connections 64\r\n}\r\n
 no ";" between a quoted word and "}"	2	unexpected "}"	events {\n    worker_connections "64"}\n
+no ";" between a word and "}"	3	unexpected end of file, expecting ";" or "}"	events {\n    worker_connections 64}\n
 no ";" at the end of the file	3	unexpected end of file, expecting ";" or "}"	events { }\nworker_processes 1\n
 no ";" at the end of the file, no last newline	2	unexpected end of file, expecting ";" or "}"	events { }\nworker_processes 1
 no ";" at the end of the file, in a block	3	unexpected end of file, expecting ";" or "}"	events {\n    worker_connections 64\n
@@ -14,6 +15,10 @@ block not closed, "}" in a comment	2	unexpected end of file, expecting "}"	event
 block not closed, comment without a newline	2	unexpected end of file, expecting "}"	events {\n# end
 "}" first in the file	1	unexpected "}"	}\n
 "}" too many	3	unexpected "}"	events {\n}\n}\n
+"}" too many, after a word with "}"	3	unexpected "}"	events { }\nerror_log error}.log;\n}\n
+"}" too many, after a word ending in "}"	3	unexpected "}"	events { }\nerror_log error.log};\n}\n
+"}" too many, after an escaped newline in a word	4	unexpected "}"	events { }\nerror_log error\\n.log;\n}\n
+"}" too many, after an escaped newline first in a word	4	unexpected "}"	events { }\nerror_log \\nerror.log;\n}\n
 "{" first in the file	1	unexpected "{"	{\n}\n
 "{" without a name in a block	2	unexpected "{"	events {\n    {\n    }\n}\n
 "{" twice	1	unexpected "{"	events {{\n}\n
