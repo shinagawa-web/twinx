@@ -33,6 +33,7 @@ use crate::vars::{Escape, Part, Template};
 
 mod stream;
 use stream::{check_stream_variables, named_captures, stream_peer, stream_reads, stream_unimplemented, stream_upstream};
+mod stream_build;
 #[macro_use]
 mod backends;
 use backends::fastcgi_traps;
@@ -1081,9 +1082,9 @@ fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<Strin
     let access_logs: plain::BuiltAccessLogs = access_logs.into_iter().map(|(id, l)| (id, l.into_iter().map(|i| Arc::clone(&access[i])).collect())).collect();
     let error_logs: plain::BuiltErrorLogs = error_logs.into_iter().map(|(id, l)| (id, logs.errors(&l))).collect();
     config.mail = mail_build::build_servers(mail, &logs, &resolvers);
-    let stream_groups = stream::build_groups(stream_groups, &resolvers);
+    let stream_groups = stream_build::build_groups(stream_groups, &resolvers);
     let stream_clients = ssl_build::client_slots(stream_clients);
-    config.stream = stream::build_servers(stream, &limit_zones.stream_conn, (stream_logs, &logs), stream_maps, &stream_groups, (&cert_caches, &session_zones, &stream_clients, &resolvers));
+    config.stream = stream_build::build_servers(stream, &limit_zones.stream_conn, (stream_logs, &logs), stream_maps, &stream_groups, (&cert_caches, &session_zones, &stream_clients, &resolvers));
     plain::install(&mut config.servers, plain::Shared { passes: &passes, limits: &limits, access_logs: &access_logs, error_logs: &error_logs, quic_keys: &quic_keys, cert_caches: &cert_caches, resolvers: &resolvers, zones: &zones, names: &names, files: HashMap::new(), logs: HashMap::new(), caches: HashMap::new() });
     let clients = ssl_build::client_slots(clients);
     plain::install_clients(&mut config.servers, &clients, &cert_caches);

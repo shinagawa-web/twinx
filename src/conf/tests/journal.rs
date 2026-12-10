@@ -1,6 +1,6 @@
 use super::*;
 use super::super::journal::{replay, Block, Event, Load, Phase};
-use super::super::{log, main, quic, ssl, stream, upstream, zone};
+use super::super::{log, main, quic, ssl, stream, stream_build, upstream, zone};
 
 #[test]
 fn replay_stops_at_the_first_failing_load() {
@@ -451,7 +451,7 @@ fn stream_upstream_loads_name_their_group() {
 
 #[test]
 fn a_stream_upstream_load_fills_only_the_group_it_names() {
-    let groups = stream::build_groups(read_stream_groups(None).stream_groups, &Default::default());
+    let groups = stream_build::build_groups(read_stream_groups(None).stream_groups, &Default::default());
     let filled = || groups.iter().map(|g| stream_group_filled(g)).collect::<Vec<_>>();
     assert_eq!(filled(), [(false, false), (false, false), (false, false)]);
     stream::GroupLoad::Zone { group: "plain".into(), at: "t.conf:15".into() }.run(&groups).unwrap();
