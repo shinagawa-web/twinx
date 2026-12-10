@@ -88,7 +88,6 @@ mod mail;
 mod http_block;
 mod server;
 mod journal;
-mod shm;
 mod zone;
 mod plain;
 
@@ -904,8 +903,8 @@ struct Builder<'a> {
     location_no_uri: bool,
     listens: HashMap<(SocketAddr, bool), (bool, bool)>,
     ssl_zones: HashMap<String, u64>,
-    limit_zones: Vec<crate::limit::Zone>,
-    conn_zones: Vec<crate::limit::ConnZone>,
+    limit_zones: Vec<crate::limit::ReqZonePlain>,
+    conn_zones: Vec<crate::limit::ConnZonePlain>,
     ignored: Vec<String>,
     obsolete: Vec<String>,
     stream_logs: stream::StreamLogs,
@@ -913,7 +912,7 @@ struct Builder<'a> {
     stream_tables: crate::stream_proxy::Maps,
     stream_groups: Vec<stream::StreamUpstream>,
     thread_pools: Vec<String>,
-    stream_conn_zones: Vec<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>,
+    stream_conn_zones: Vec<crate::limit::ConnZonePlain<Vec<crate::stream_proxy::Piece>>>,
     streams: Vec<stream::StreamRead>,
     mails: Vec<mail::MailRead>,
     resolvers: plain::Resolvers,
@@ -967,6 +966,7 @@ struct MailLevel {
     ciphers: Option<(String, String)>,
     prefer: bool,
     sessions: crate::tls::Sessions,
+    session_zone: Option<String>,
     conf_commands: Vec<(String, String)>,
     compress: bool,
     crl: Option<PathBuf>,
@@ -978,7 +978,7 @@ struct MailLevel {
 
 impl Default for MailLevel {
     fn default() -> MailLevel {
-        MailLevel { server_name: None, timeout: Duration::from_secs(60), auth_http: None, protocol: None, capabilities: [None, None, None], auth: [None; 3], starttls: None, certificates: Vec::new(), keys: Vec::new(), verify: 0, client_certificate: None, trusted_certificate: None, pass_client_cert: false, max_errors: 5, proxy_timeout: Duration::from_secs(24 * 3600), pass_error_message: false, error_log: None, proxy_protocol: false, smtp_auth: false, xclient: true, auth_http_headers: None, real_ip_from: None, resolver: None, resolver_timeout: Duration::from_secs(30), client_buffer: 4096, imap_client_buffer: 4096, proxy_buffer: 4096, auth_http_timeout: Duration::from_secs(60), greeting_delay: Duration::ZERO, password_file: None, protocols: [true, true], ciphers: None, prefer: false, sessions: crate::tls::Sessions::default(), conf_commands: Vec::new(), compress: false, crl: None, dhparam: None, curves: None, ticket_keys: Vec::new(), depth: 1 }
+        MailLevel { server_name: None, timeout: Duration::from_secs(60), auth_http: None, protocol: None, capabilities: [None, None, None], auth: [None; 3], starttls: None, certificates: Vec::new(), keys: Vec::new(), verify: 0, client_certificate: None, trusted_certificate: None, pass_client_cert: false, max_errors: 5, proxy_timeout: Duration::from_secs(24 * 3600), pass_error_message: false, error_log: None, proxy_protocol: false, smtp_auth: false, xclient: true, auth_http_headers: None, real_ip_from: None, resolver: None, resolver_timeout: Duration::from_secs(30), client_buffer: 4096, imap_client_buffer: 4096, proxy_buffer: 4096, auth_http_timeout: Duration::from_secs(60), greeting_delay: Duration::ZERO, password_file: None, protocols: [true, true], ciphers: None, prefer: false, sessions: crate::tls::Sessions::default(), session_zone: None, conf_commands: Vec::new(), compress: false, crl: None, dhparam: None, curves: None, ticket_keys: Vec::new(), depth: 1 }
     }
 }
 
@@ -1049,10 +1049,11 @@ struct Read {
     access_logs: plain::AccessLogs,
     error_logs: plain::ErrorLogs,
     cert_caches: plain::CertCaches,
+    session_zones: HashMap<String, u64>,
     zones: cache::CacheZones,
     stream: Vec<stream::StreamRead>,
     mail: Vec<mail::MailRead>,
-    stream_conn_zones: Vec<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>,
+    stream_conn_zones: Vec<crate::limit::ConnZonePlain<Vec<crate::stream_proxy::Piece>>>,
     stream_logs: stream::StreamLogs,
     stream_maps: crate::stream_proxy::Maps,
     stream_groups: Vec<stream::StreamUpstream>,
@@ -1084,11 +1085,11 @@ fn read(main: &[Directive], prefix: &Path, host: &dyn Host, kept: Option<&mut Ve
     config.capture_variables = b.names.captures.clone();
     hand(kept, b.notes.take());
     let unprovided = std::mem::take(&mut *b.names.unprovided.lock().unwrap());
-    Ok(Read { config, journal: std::mem::take(&mut b.journal), names: std::mem::take(&mut b.names), set: std::mem::take(&mut b.set), geoip: std::mem::take(&mut b.geoip), unprovided, obsolete: std::mem::take(&mut b.obsolete), error, plain: plain::plain_servers(main), quic_keys: std::mem::take(&mut b.quic_keys), resolvers: std::mem::take(&mut b.resolvers), passes: std::mem::take(&mut b.passes), upstreams: std::mem::take(&mut b.upstreams), implicit: b.implicit.take(), limits: std::mem::take(&mut b.limits), limit_zones: (std::mem::take(&mut b.limit_zones), std::mem::take(&mut b.conn_zones)), access_logs: std::mem::take(&mut b.access_logs), error_logs: std::mem::take(&mut b.error_logs), cert_caches: std::mem::take(&mut b.cert_caches), zones: std::mem::take(&mut b.zones), stream: std::mem::take(&mut b.streams), mail: std::mem::take(&mut b.mails), stream_conn_zones: std::mem::take(&mut b.stream_conn_zones), stream_logs: std::mem::take(&mut b.stream_logs), stream_maps: std::mem::take(&mut b.stream_tables), stream_groups: std::mem::take(&mut b.stream_groups) })
+    Ok(Read { config, journal: std::mem::take(&mut b.journal), names: std::mem::take(&mut b.names), set: std::mem::take(&mut b.set), geoip: std::mem::take(&mut b.geoip), unprovided, obsolete: std::mem::take(&mut b.obsolete), error, plain: plain::plain_servers(main), quic_keys: std::mem::take(&mut b.quic_keys), resolvers: std::mem::take(&mut b.resolvers), passes: std::mem::take(&mut b.passes), upstreams: std::mem::take(&mut b.upstreams), implicit: b.implicit.take(), limits: std::mem::take(&mut b.limits), limit_zones: (std::mem::take(&mut b.limit_zones), std::mem::take(&mut b.conn_zones)), access_logs: std::mem::take(&mut b.access_logs), error_logs: std::mem::take(&mut b.error_logs), cert_caches: std::mem::take(&mut b.cert_caches), session_zones: std::mem::take(&mut b.ssl_zones), zones: std::mem::take(&mut b.zones), stream: std::mem::take(&mut b.streams), mail: std::mem::take(&mut b.mails), stream_conn_zones: std::mem::take(&mut b.stream_conn_zones), stream_logs: std::mem::take(&mut b.stream_logs), stream_maps: std::mem::take(&mut b.stream_tables), stream_groups: std::mem::take(&mut b.stream_groups) })
 }
 
 fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Result<Config, Refused> {
-    let Read { mut config, journal, mut names, set, geoip, unprovided: read_unprovided, mut obsolete, error, plain, quic_keys, resolvers, passes, upstreams, implicit, limits, limit_zones, access_logs, error_logs, cert_caches, zones, stream, mail, stream_conn_zones, stream_logs, stream_maps, stream_groups } = read;
+    let Read { mut config, journal, mut names, set, geoip, unprovided: read_unprovided, mut obsolete, error, plain, quic_keys, resolvers, passes, upstreams, implicit, limits, limit_zones, access_logs, error_logs, cert_caches, session_zones, zones, stream, mail, stream_conn_zones, stream_logs, stream_maps, stream_groups } = read;
     let resolvers = plain::build_resolvers(resolvers);
     let groups = build_upstreams(upstreams, &resolvers);
     config.upstreams = groups.values().cloned().collect();
@@ -1098,16 +1099,18 @@ fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<Strin
         for name in read_unprovided { if !kept.contains(&name) { kept.push(name) } }
     }
     names.unprovided = Arc::clone(unprovided);
-    let limits = plain::build_limits(limits, limit_zones);
+    let limit_zones = crate::limit::Zones { req: crate::limit::build_zones(limit_zones.0), conn: crate::limit::build_conn_zones(limit_zones.1), stream_conn: crate::limit::build_conn_zones(stream_conn_zones) };
+    let limits = plain::build_limits(limits, &limit_zones);
     let cert_caches: plain::BuiltCertCaches = cert_caches.into_iter().map(|(id, p)| (id, p.map(ssl::cert_cache_of))).collect();
+    let session_zones: plain::BuiltSessionZones = session_zones.into_keys().map(|name| (name, Default::default())).collect();
     let quic_keys: quic::BuiltKeys = quic_keys.into_iter().map(|(id, (_, key))| (id, quic::host_key(key))).collect();
     let zones = Arc::new(cache::cache_zones_of(&zones));
     config.caches = zones.values().cloned().collect();
     config.mail = mail::build_servers(mail, &resolvers);
     let stream_groups = stream::build_groups(stream_groups, &resolvers);
-    config.stream = stream::build_servers(stream, stream_conn_zones, stream_logs, stream_maps, &stream_groups, (&cert_caches, &resolvers));
-    plain::install(&mut config.servers, &plain, (&quic_keys, &cert_caches, &resolvers), (&passes, &limits, &access_logs, &error_logs), Arc::clone(&zones), &names);
-    let (filled, built) = journal::replay_names(journal, error, &names, ssl::Built::with_cert_caches(cert_caches).with_quic_keys(quic_keys), &zones, (&groups, &stream_groups));
+    config.stream = stream::build_servers(stream, &limit_zones.stream_conn, stream_logs, stream_maps, &stream_groups, (&cert_caches, &session_zones, &resolvers));
+    plain::install(&mut config.servers, &plain, (&quic_keys, &cert_caches, &session_zones, &resolvers), (&passes, &limits, &access_logs, &error_logs), Arc::clone(&zones), &names);
+    let (filled, built) = journal::replay_names(journal, error, &names, ssl::Built::with_cert_caches(cert_caches).with_quic_keys(quic_keys).with_limit_zones(limit_zones).with_session_zones(session_zones), &zones, (&groups, &stream_groups));
     built.install(&mut config);
     match filled {
         Ok(()) => {

@@ -74,17 +74,17 @@ pub(super) fn access_net(arg: &str) -> Result<Option<crate::geo::Net>, String> {
 }
 
 impl Builder<'_> {
-    pub(super) fn plain_limit_req(args: &[Vec<String>], zones: &[crate::limit::Zone]) -> Result<Vec<crate::limit::ReqPlain>, String> {
+    pub(super) fn plain_limit_req(args: &[Vec<String>], zones: &[crate::limit::ReqZonePlain]) -> Result<Vec<crate::limit::ReqPlain>, String> {
         args.iter().try_fold(Vec::new(), |mut limits, a| {
-            let limit = crate::limit::req_plain(a, &limits, |n| zones.iter().any(|z| z.name() == n))?;
+            let limit = crate::limit::req_plain(a, &limits, |n| zones.iter().any(|z| z.name == n))?;
             limits.push(limit);
             Ok(limits)
         })
     }
 
-    pub(super) fn plain_limit_conn(args: &[Vec<String>], zones: &[crate::limit::ConnZone]) -> Result<Vec<crate::limit::ConnPlain>, String> {
+    pub(super) fn plain_limit_conn(args: &[Vec<String>], zones: &[crate::limit::ConnZonePlain]) -> Result<Vec<crate::limit::ConnPlain>, String> {
         args.iter().try_fold(Vec::new(), |mut limits, a| {
-            let limit = crate::limit::conn_plain(a, &limits, |n| zones.iter().any(|z| z.name() == n))?;
+            let limit = crate::limit::conn_plain(a, &limits, |n| zones.iter().any(|z| z.name == n))?;
             limits.push(limit);
             Ok(limits)
         })
