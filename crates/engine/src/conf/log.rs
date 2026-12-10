@@ -59,8 +59,8 @@ pub fn log_parameters(args: &[String]) -> Result<LogParameters, String> {
     let (mut buffer, mut flush, mut gzip, mut condition) = (None, None, None, None);
     for a in args.iter().skip(2) {
         match a.split_once('=').unwrap_or((a, "")) {
-            ("buffer", v) => buffer = Some(size(v).map_err(|_| format!("invalid buffer size \"{v}\""))?).filter(|s| *s > 0),
-            ("flush", v) => flush = Some(millis(v).map_err(|_| format!("invalid flush time \"{v}\""))?),
+            ("buffer", v) => buffer = Some(size(v).ok().filter(|s| *s > 0).ok_or_else(|| format!("invalid buffer size \"{v}\""))?),
+            ("flush", v) => flush = Some(millis(v).ok().filter(|t| !t.is_zero()).ok_or_else(|| format!("invalid flush time \"{v}\""))?),
             ("gzip", v) => gzip = Some(if v.is_empty() { 1 } else { v.parse().ok().filter(|l| (1..=9).contains(l)).ok_or_else(|| format!("invalid compression level \"{v}\""))? }),
             ("if", v) => condition = Some(v.to_string()),
             _ => return Err(format!("invalid parameter \"{a}\"")),
