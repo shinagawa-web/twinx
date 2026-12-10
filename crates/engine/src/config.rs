@@ -512,7 +512,10 @@ pub(crate) mod tests {
         let table = include_str!("../../../harness/nginx-tests/extra/twinx_conf_syntax.tsv");
         assert!(!table.is_empty());
         for row in table.lines() {
-            let [name, line, message, input] = row.split('\t').collect::<Vec<_>>()[..] else { panic!("not four columns: {row}") };
+            let ([name, line, message, input] | [name, line, message, input, "ci"]) = row.split('\t').collect::<Vec<_>>()[..]
+            else {
+                panic!("not four columns and an optional ci: {row}")
+            };
             let input = repeats(input).replace("\\n", "\n").replace("\\r", "\r");
             assert_eq!(p(&input), Err(format!("{message} in t.conf:{line}")), "{name}");
         }

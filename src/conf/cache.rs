@@ -244,7 +244,7 @@ pub(super) fn cache_zones_of(zones: &CacheZones) -> BuiltCacheZones {
 }
 
 pub(super) fn temp_levels(args: &[String]) -> Option<Vec<usize>> {
-    let levels: Vec<usize> = args.iter().map(|a| a.parse().ok().filter(|&n| n > 0 && a.bytes().all(|c| c.is_ascii_digit()))).collect::<Option<_>>()?;
+    let levels: Vec<usize> = args.iter().map(|a| a.parse().ok().filter(|n| (1..=10).contains(n) && a.bytes().all(|c| c.is_ascii_digit()))).collect::<Option<_>>()?;
     (levels.iter().sum::<usize>() <= 10).then_some(levels)
 }
 
@@ -376,7 +376,7 @@ impl Builder<'_> {
             }
             "client_body_temp_path" => {
                 level.body_temp_path = self.path(&d.args[0]);
-                level.body_temp_levels = temp_levels(&d.args[1..]).ok_or_else(|| at("invalid value".into()))?;
+                level.body_temp_levels = temp_levels(&d.args[1..]).ok_or_else(invalid)?;
                 self.temp_path(&d.args[0], &level.body_temp_levels, Some(&d.at))?;
             }
             "fastcgi_temp_file_write_size" => level.fastcgi_temp_file_write_size = Some(size(&d.args[0]).map_err(|_| invalid())? as usize),

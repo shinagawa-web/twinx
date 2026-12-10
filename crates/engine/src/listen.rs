@@ -1,6 +1,32 @@
-use super::*;
+use core::net::{IpAddr, SocketAddr};
 
-pub(super) fn so_keepalive(value: &str, earlier: Option<(bool, [u32; 3])>) -> Option<(bool, [u32; 3])> {
+use crate::addr::{Socket, host_port, socket_addrs};
+use crate::host::Host;
+use crate::units::{atoi, seconds, size};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SockOpts {
+    pub keepalive: Option<(bool, [u32; 3])>,
+    pub deferred: bool,
+    pub fastopen: Option<i32>,
+    pub multipath: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Listening {
+    pub backlog: Option<i32>,
+    pub buffers: [Option<usize>; 2],
+    pub ipv6only_off: bool,
+    pub reuseport: bool,
+    pub opts: SockOpts,
+}
+
+pub const LISTEN_WORDS: &[&str] = &["default_server", "default", "ssl", "http2", "quic", "proxy_protocol", "deferred", "bind", "reuseport", "multipath"];
+pub const LISTEN_VALUES: &[&str] = &["fastopen", "backlog", "rcvbuf", "sndbuf", "accept_filter", "ipv6only", "so_keepalive"];
+
+pub const LISTEN_BACKLOG: i32 = 511;
+
+pub fn so_keepalive(value: &str, earlier: Option<(bool, [u32; 3])>) -> Option<(bool, [u32; 3])> {
     let [old_idle, old_intvl, old_cnt] = earlier.map_or([0; 3], |(_, p)| p);
     if value == "on" || value == "off" { return Some((value == "on", [old_idle, old_intvl, old_cnt])) }
     let mut parts = value.splitn(3, ':');
@@ -13,7 +39,7 @@ pub(super) fn so_keepalive(value: &str, earlier: Option<(bool, [u32; 3])>) -> Op
     }
 }
 
-pub(super) fn listening(args: &[String], at: &str, allowed: &[&str]) -> Result<Listening, String> {
+pub fn listening(args: &[String], at: &str, allowed: &[&str]) -> Result<Listening, String> {
     let mut l = Listening::default();
     for a in args {
         let (name, value) = a.split_once('=').map_or((a.as_str(), None), |(n, v)| (n, Some(v)));
@@ -39,7 +65,7 @@ pub(super) fn listening(args: &[String], at: &str, allowed: &[&str]) -> Result<L
     Ok(l)
 }
 
-pub(super) fn listen_ports(host: &dyn Host, arg: &str, analysis: bool) -> Result<Vec<Socket>, String> {
+pub fn listen_ports(host: &dyn Host, arg: &str, analysis: bool) -> Result<Vec<Socket>, String> {
     if let Some(socket) = Socket::unix(arg) { return Ok(vec![socket]) }
     let at = arg.rfind([':', ']']).map_or(0, |i| i + 1);
     let Some((from, to)) = arg[at..].split_once('-').filter(|_| arg[at..].bytes().all(|b| b.is_ascii_digit() || b == b'-')) else {
@@ -53,7 +79,7 @@ pub(super) fn listen_ports(host: &dyn Host, arg: &str, analysis: bool) -> Result
     (from..=to).map(|p| listen_addr(host, &if name.is_empty() { p.to_string() } else { format!("{name}:{p}") }, analysis).map(Socket::from)).collect()
 }
 
-pub(super) fn listen_addr(host: &dyn Host, arg: &str, analysis: bool) -> Result<SocketAddr, String> {
+pub fn listen_addr(host: &dyn Host, arg: &str, analysis: bool) -> Result<SocketAddr, String> {
     let any = arg.strip_prefix('*').filter(|rest| rest.is_empty() || rest.starts_with(':'));
     let addr = any.map_or_else(|| arg.to_string(), |rest| format!("0.0.0.0{rest}"));
     if let Some((_, port)) = host_port(&addr, 80).filter(|_| analysis && listen_name(&addr).is_some()) {
@@ -62,7 +88,7 @@ pub(super) fn listen_addr(host: &dyn Host, arg: &str, analysis: bool) -> Result<
     listen(host, &addr).map_err(|_| format!("host not found in \"{arg}\" of the \"listen\" directive"))
 }
 
-pub(super) fn listen_name(arg: &str) -> Option<&str> {
+pub fn listen_name(arg: &str) -> Option<&str> {
     if arg.starts_with("unix:") { return None }
     let host = match arg.rsplit_once(':') {
         Some((host, port)) if !port.contains(']') => host,
@@ -73,8 +99,29 @@ pub(super) fn listen_name(arg: &str) -> Option<&str> {
     (!host.is_empty() && host != "*" && host.parse::<IpAddr>().is_err()).then_some(host)
 }
 
-pub(super) fn listen(host: &dyn Host, arg: &str) -> Result<SocketAddr, String> {
+pub fn listen(host: &dyn Host, arg: &str) -> Result<SocketAddr, String> {
     let with_port = if arg.contains(':') { arg.to_string() } else if arg.parse::<u16>().is_ok() { format!("0.0.0.0:{arg}") } else { format!("{arg}:80") };
     let addr = socket_addrs(host, &with_port).ok().and_then(|a| a.into_iter().next());
     addr.ok_or_else(|| format!("host not found in \"{arg}\" of the \"listen\" directive"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keepalive_values() {
+        assert_eq!(so_keepalive("::5", None), Some((true, [0, 0, 5])));
+        for bad in ["::", "0:0:0", "x", "1s:1s:x"] { assert_eq!(so_keepalive(bad, None), None, "{bad}"); }
+    }
+
+    #[test]
+    fn names_to_resolve() {
+        assert_eq!(listen_name("unix:/tmp/d.sock"), None);
+        assert_eq!(listen_name("*:80"), None);
+        assert_eq!(listen_name("8000-8010"), None);
+        assert_eq!(listen_name("[::1]"), None);
+        assert_eq!(listen_name("localhost"), Some("localhost"));
+        assert_eq!(listen_name("localhost:8000-8010"), Some("localhost"));
+    }
 }

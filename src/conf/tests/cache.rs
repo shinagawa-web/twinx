@@ -456,3 +456,12 @@ fn every_level_and_the_config_share_one_cache_zone_arc() {
     let Some(CacheZone::Named(_, _, zones)) = &s.locations[0].level.proxy_cache else { panic!("not named") };
     assert!(Arc::ptr_eq(&cached("proxy"), &zones["Z"]) && Arc::ptr_eq(&cached("uwsgi"), &zones["U"]));
 }
+
+#[test]
+fn temp_path_levels_that_do_not_fit_are_refused() {
+    let levels = |l: &str| build_text(&format!("http {{ proxy_temp_path temp {l}; }}")).map(drop);
+    for l in ["9223372036854775808 9223372036854775808", "18446744073709551615 2", "11", "5 6", "0"] {
+        assert_eq!(levels(l), Err("\"proxy_temp_path\" directive invalid value in t.conf:1".into()), "{l}");
+    }
+    assert_eq!(levels("1 2 3"), Ok(()));
+}
