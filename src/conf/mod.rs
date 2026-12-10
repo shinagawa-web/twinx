@@ -34,6 +34,7 @@ mod stream;
 use stream::check_stream_variables;
 #[cfg(test)]
 use stream::stream_upstream;
+mod stream_build;
 #[macro_use]
 mod backends;
 use backends::fastcgi_traps;
@@ -53,7 +54,10 @@ mod ssl;
 use ssl::{certified, small_ssl_buffer, verify_client};
 use crate::tls_names::{conf_command_file, conf_commands, protocols, protocols_at};
 #[cfg(test)]
-use ssl::{server_conf_commands, ssl_to};
+use ssl::ssl_to;
+mod ssl_build;
+#[cfg(test)]
+use ssl_build::server_conf_commands;
 mod upstream;
 use upstream::http_upstream;
 #[cfg(test)]
@@ -84,6 +88,7 @@ mod gzip;
 mod http2;
 #[macro_use]
 mod quic;
+mod quic_build;
 #[macro_use]
 mod ssi;
 #[macro_use]
@@ -97,6 +102,7 @@ mod mirror;
 #[macro_use]
 mod media;
 mod mail;
+mod mail_build;
 mod http_block;
 mod server;
 mod journal;
@@ -635,7 +641,7 @@ pub mod kind {
         type CacheZone = Option<super::CacheZone>;
         type Proxy = Option<Arc<super::Proxy>>;
         type CertCache = Option<Arc<crate::tls::CertCache>>;
-        type ClientTls = Option<super::ssl::ClientSlot>;
+        type ClientTls = Option<super::ssl_build::ClientSlot>;
         type ServerTls = Option<crate::tls::ServerTls>;
         type Tables = Arc<crate::vars::Tables>;
         type MainLogs = Vec<Arc<crate::log::Log>>;
@@ -867,6 +873,7 @@ struct Builder<'a> {
     journal: Vec<journal::Event>,
     geoip: Option<crate::geoip::Conf>,
     later: Vec<String>,
+    raised_at_http_end: Option<(String, String)>,
 }
 
 #[derive(Clone)]
@@ -904,7 +911,7 @@ struct MailLevel {
     protocols: [bool; 2],
     ciphers: Option<(String, String)>,
     prefer: bool,
-    sessions: crate::tls::Sessions,
+    sessions: SessionOptions,
     session_zone: Option<String>,
     conf_commands: Vec<(String, String)>,
     compress: bool,
@@ -917,7 +924,7 @@ struct MailLevel {
 
 impl Default for MailLevel {
     fn default() -> MailLevel {
-        MailLevel { server_name: None, timeout: Duration::from_secs(60), auth_http: None, protocol: None, capabilities: [None, None, None], auth: [None; 3], starttls: None, certificates: Vec::new(), keys: Vec::new(), verify: 0, client_certificate: None, trusted_certificate: None, pass_client_cert: false, max_errors: 5, proxy_timeout: Duration::from_secs(24 * 3600), pass_error_message: false, error_log: None, proxy_protocol: false, smtp_auth: false, xclient: true, auth_http_headers: None, real_ip_from: None, resolver: None, resolver_timeout: Duration::from_secs(30), client_buffer: 4096, imap_client_buffer: 4096, proxy_buffer: 4096, auth_http_timeout: Duration::from_secs(60), greeting_delay: Duration::ZERO, password_file: None, protocols: [true, true], ciphers: None, prefer: false, sessions: crate::tls::Sessions::default(), session_zone: None, conf_commands: Vec::new(), compress: false, crl: None, dhparam: None, curves: None, ticket_keys: Vec::new(), depth: 1 }
+        MailLevel { server_name: None, timeout: Duration::from_secs(60), auth_http: None, protocol: None, capabilities: [None, None, None], auth: [None; 3], starttls: None, certificates: Vec::new(), keys: Vec::new(), verify: 0, client_certificate: None, trusted_certificate: None, pass_client_cert: false, max_errors: 5, proxy_timeout: Duration::from_secs(24 * 3600), pass_error_message: false, error_log: None, proxy_protocol: false, smtp_auth: false, xclient: true, auth_http_headers: None, real_ip_from: None, resolver: None, resolver_timeout: Duration::from_secs(30), client_buffer: 4096, imap_client_buffer: 4096, proxy_buffer: 4096, auth_http_timeout: Duration::from_secs(60), greeting_delay: Duration::ZERO, password_file: None, protocols: [true, true], ciphers: None, prefer: false, sessions: SessionOptions::default(), session_zone: None, conf_commands: Vec::new(), compress: false, crl: None, dhparam: None, curves: None, ticket_keys: Vec::new(), depth: 1 }
     }
 }
 
@@ -1049,7 +1056,7 @@ fn read(main: &[Directive], prefix: &Path, host: &dyn Host, kept: Option<&mut Ve
     };
     let combined = Format { line: Template::parse_in(&crate::vars::Names { analyzing: analysis, ..Default::default() }, COMBINED)?, escape: Escape::Default };
     let formats = HashMap::from([("combined".to_string(), combined)]);
-    let mut b = Builder { prefix, host, analysis, unread, notes: std::cell::RefCell::new(notes), formats, logs: Default::default(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_logs: Default::default(), stream_maps: Vec::new(), stream_tables: Default::default(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), mails: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), clients: Vec::new(), stream_clients: 0, names: crate::vars::Names { user, analyzing: analysis, ..Default::default() }, set: Vec::new(), skips, geoip: None, journal: Vec::new(), thread_pools, later: Vec::new() };
+    let mut b = Builder { prefix, host, analysis, unread, notes: std::cell::RefCell::new(notes), formats, logs: Default::default(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_logs: Default::default(), stream_maps: Vec::new(), stream_tables: Default::default(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), mails: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), clients: Vec::new(), stream_clients: 0, names: crate::vars::Names { user, analyzing: analysis, ..Default::default() }, set: Vec::new(), skips, geoip: None, journal: Vec::new(), thread_pools, later: Vec::new(), raised_at_http_end: None };
     let mut config = ReadConfig { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Default::default(), alert_logs: Default::default(), crit_logs: Default::default(), notice_logs: Default::default(), warn_logs: Default::default(), logs: Default::default(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), mail: Default::default(), stream: Default::default(), upstreams: Default::default(), caches: Default::default(), user_variables: Vec::new(), capture_variables: Vec::new() };
     let error = fill(main, prefix, &mut b, &mut config);
     config.user_variables = b.names.user.clone();
@@ -1073,9 +1080,9 @@ fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<Strin
     names.unprovided = Arc::clone(unprovided);
     let limit_zones = crate::limit::Zones { req: crate::limit::build_zones(limit_zones.0), conn: crate::limit::build_conn_zones(limit_zones.1), stream_conn: crate::limit::build_conn_zones(stream_conn_zones) };
     let limits = plain_build::build_limits(limits, &limit_zones);
-    let cert_caches: plain_build::BuiltCertCaches = cert_caches.into_iter().map(|(id, p)| (id, p.map(ssl::cert_cache_of))).collect();
+    let cert_caches: plain_build::BuiltCertCaches = cert_caches.into_iter().map(|(id, p)| (id, p.map(ssl_build::cert_cache_of))).collect();
     let session_zones: plain_build::BuiltSessionZones = session_zones.into_keys().map(|name| (name, Default::default())).collect();
-    let quic_keys: quic::BuiltKeys = quic_keys.into_iter().map(|(id, (_, key))| (id, quic::host_key(key))).collect();
+    let quic_keys: quic_build::BuiltKeys = quic_keys.into_iter().map(|(id, (_, key))| (id, quic_build::host_key(key))).collect();
     let zones = Arc::new(cache_build::cache_zones_of(&zones));
     config.caches = zones.values().cloned().collect();
     let logs = log_build::build_logs(list);
@@ -1083,14 +1090,14 @@ fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<Strin
     let access = logs.access(access, formats);
     let access_logs: plain_build::BuiltAccessLogs = access_logs.into_iter().map(|(id, l)| (id, l.into_iter().map(|i| Arc::clone(&access[i])).collect())).collect();
     let error_logs: plain_build::BuiltErrorLogs = error_logs.into_iter().map(|(id, l)| (id, logs.errors(&l))).collect();
-    config.mail = mail::build_servers(mail, &logs, &resolvers);
-    let stream_groups = stream::build_groups(stream_groups, &resolvers);
-    let stream_clients = ssl::client_slots(stream_clients);
-    config.stream = stream::build_servers(stream, &limit_zones.stream_conn, (stream_logs, &logs), stream_maps, &stream_groups, (&cert_caches, &session_zones, &stream_clients, &resolvers));
+    config.mail = mail_build::build_servers(mail, &logs, &resolvers);
+    let stream_groups = stream_build::build_groups(stream_groups, &resolvers);
+    let stream_clients = ssl_build::client_slots(stream_clients);
+    config.stream = stream_build::build_servers(stream, &limit_zones.stream_conn, (stream_logs, &logs), stream_maps, &stream_groups, (&cert_caches, &session_zones, &stream_clients, &resolvers));
     plain_build::install(&mut config.servers, plain_build::Shared { passes: &passes, limits: &limits, access_logs: &access_logs, error_logs: &error_logs, quic_keys: &quic_keys, cert_caches: &cert_caches, resolvers: &resolvers, zones: &zones, names: &names, files: HashMap::new(), logs: HashMap::new(), caches: HashMap::new() });
-    let clients = ssl::client_slots(clients);
+    let clients = ssl_build::client_slots(clients);
     plain_build::install_clients(&mut config.servers, &clients, &cert_caches);
-    let (filled, built) = journal_build::replay_names(journal, error, &names, ssl::Built::with_cert_caches(cert_caches).with_quic_keys(quic_keys).with_limit_zones(limit_zones).with_session_zones(session_zones).with_clients(clients, stream_clients).with_logs(logs.files), &zones, (&groups, &stream_groups));
+    let (filled, built) = journal_build::replay_names(journal, error, &names, ssl_build::Built::with_cert_caches(cert_caches).with_quic_keys(quic_keys).with_limit_zones(limit_zones).with_session_zones(session_zones).with_clients(clients, stream_clients).with_logs(logs.files), &zones, (&groups, &stream_groups));
     built.install(&mut config);
     match filled {
         Ok(()) => {
@@ -1175,7 +1182,11 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Rea
             "http" => {
                 let block = d.block.as_deref().unwrap_or_default();
                 let errors = main.iter().rfind(|d| d.name == "error_log").map(|d| std::ptr::from_ref(d) as usize);
-                config.servers = b.http(block, errors).map_err(|e| hash_error_first(b.host, block, e))?;
+                let servers = b.http(block, &d.end, errors).map_err(|e| hash_error_first(b.host, block, e));
+                config.servers = servers.map_err(|e| match b.raised_at_http_end.take() {
+                    Some((raised, message)) if raised == e && !b.analysis => format!("{message} in {}", d.end),
+                    _ => e,
+                })?;
                 b.journal.push(journal::Event::End(journal::Block::Http));
                 config.ignored = std::mem::take(&mut b.ignored);
                 config.warnings.append(&mut b.obsolete);
@@ -1409,6 +1420,12 @@ impl Builder<'_> {
         s.tls_id = Some(id);
         let phase = if matches!(checked, Some(Ok(_))) { journal::Phase::Directive } else { journal::Phase::BlockEnd(journal::Block::Http) };
         self.journal.push(journal::Event::Load(phase, journal::Load::Tls(ssl::Load::Client { load: Box::new(load), id, after })));
+    }
+
+    fn at_http_end(&mut self, message: String, d: &Directive) -> String {
+        let raised = format!("{message} in {}", d.at);
+        self.raised_at_http_end = Some((raised.clone(), message));
+        raised
     }
 
     fn template(&self, s: &str) -> Result<Template, String> {

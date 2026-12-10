@@ -47,7 +47,7 @@ fn memcached_directives() {
 #[test]
 fn uwsgi_buffers_keep_to_each_other_as_nginx_checks_them() {
     let pass = |set: &str| build_text(&format!("http {{ server {{ location / {{ uwsgi_pass 127.0.0.1:1; {set} }} }} }}"));
-    assert_eq!(pass("uwsgi_buffers 1 4k;").unwrap_err(), "there must be at least 2 \"uwsgi_buffers\"");
+    assert_eq!(pass("uwsgi_buffers 1 4k;").unwrap_err(), "there must be at least 2 \"uwsgi_buffers\" in t.conf:1");
     assert!(pass("uwsgi_buffers 2 4k; uwsgi_busy_buffers_size 4k;").is_ok());
     assert!(pass("uwsgi_buffer_size 16k;").unwrap_err().contains("\"uwsgi_busy_buffers_size\" must be less than"));
     assert!(pass("uwsgi_buffers 4 4k; uwsgi_busy_buffers_size 2k;").unwrap_err().contains("\"uwsgi_busy_buffers_size\" must be equal to or greater"));
@@ -63,7 +63,7 @@ fn uwsgi_buffers_keep_to_each_other_as_nginx_checks_them() {
 #[test]
 fn scgi_buffers_keep_to_each_other_as_nginx_checks_them() {
     let pass = |set: &str| build_text(&format!("http {{ server {{ location / {{ scgi_pass 127.0.0.1:1; {set} }} }} }}"));
-    assert_eq!(pass("scgi_buffers 1 4k;").unwrap_err(), "there must be at least 2 \"scgi_buffers\"");
+    assert_eq!(pass("scgi_buffers 1 4k;").unwrap_err(), "there must be at least 2 \"scgi_buffers\" in t.conf:1");
     assert!(pass("scgi_buffers 2 4k; scgi_busy_buffers_size 4k;").is_ok());
     assert!(pass("scgi_buffer_size 16k;").unwrap_err().contains("\"scgi_busy_buffers_size\" must be less than"));
     assert!(pass("scgi_buffers 4 4k; scgi_temp_file_write_size 2k;").unwrap_err().contains("\"scgi_temp_file_write_size\" must be equal to or greater"));

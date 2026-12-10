@@ -75,7 +75,10 @@ fn header_buffers() {
     assert_eq!(e, "\"large_client_header_buffers\" directive invalid value in t.conf:1");
     assert!(build_text("http { connection_pool_size 1x; }").is_err());
     let e = build_text("http { connection_pool_size 16k; server { large_client_header_buffers 4 16k; } server { } }").unwrap_err();
-    assert_eq!(e, "the \"large_client_header_buffers\" size must be equal to or greater than \"connection_pool_size\"");
+    assert_eq!(e, "the \"large_client_header_buffers\" size must be equal to or greater than \"connection_pool_size\" in t.conf:1");
+    let text = "http {\nserver {\nconnection_pool_size 16k;\nlarge_client_header_buffers 4 8k;\n}\n}";
+    assert_eq!(build_text(text).unwrap_err(), "the \"large_client_header_buffers\" size must be equal to or greater than \"connection_pool_size\" in t.conf:6");
+    assert_eq!(analyzed(text).0.unwrap_err(), "the \"large_client_header_buffers\" size must be equal to or greater than \"connection_pool_size\"");
     assert!(build_text("http { connection_pool_size 16k; large_client_header_buffers 4 16k; server { } }").is_ok());
 }
 
@@ -284,10 +287,10 @@ fn quic_host_key_reads_its_path_and_checked_bytes() {
     };
     assert_eq!(keys(None), vec![(dir.join("host.key"), Some("k".repeat(32).into_bytes().into_boxed_slice()))]);
     assert_eq!(keys(Some(&mut Vec::new())), vec![(dir.join("host.key"), None)]);
-    let key = crate::conf::quic::host_key(None);
+    let key = crate::conf::quic_build::host_key(None);
     crate::conf::quic::Load { path: dir.join("host.key"), at: "t.conf:1".into(), id: 7 }.run_into(&crate::disk::Disk, &HashMap::from([(7, key.clone())])).unwrap();
     assert_eq!(key.get().map(|k| &k[..]), Some("k".repeat(32).as_bytes()));
-    assert!(crate::conf::quic::host_key(None).get().is_none());
+    assert!(crate::conf::quic_build::host_key(None).get().is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

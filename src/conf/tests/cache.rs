@@ -115,6 +115,13 @@ fn proxy_cache_zones() {
     assert_eq!((max(0), max(1), Level::default().proxy_cache_max_range_offset), (Some(1024), Some(0), None));
     assert!(build_text("http { proxy_cache_max_range_offset x; }").is_err());
     assert_eq!(build_text("http { server { proxy_cache Z; } }").unwrap_err(), "\"proxy_cache\" zone \"Z\" is unknown in t.conf:1");
+    for (text, message, at) in [
+        ("http {\nserver {\nproxy_cache Z;\n}\n}", "\"proxy_cache\" zone \"Z\" is unknown", 3),
+        ("http {\nserver {\nsecure_link_secret s;\nsecure_link $arg_h; }\n}", "\"secure_link_secret\" cannot be mixed with \"secure_link\" and \"secure_link_md5\"", 3),
+    ] {
+        assert_eq!(build_text(text).unwrap_err(), format!("{message} in t.conf:5"));
+        assert_eq!(analyzed_text(text).0.unwrap_err(), format!("{message} in t.conf:{at}"));
+    }
     assert_eq!(build_text("http { proxy_cache_path c levels=1; }").unwrap_err(), "\"proxy_cache_path\" must have \"keys_zone\" parameter in t.conf:1");
 }
 
@@ -175,7 +182,7 @@ fn levels_of_temporary_files() {
         ("client_body_temp_path proxy_temp;\nserver { }", default("proxy_temp", 1)),
         ("\nproxy_temp_path client_body_temp 1; server { }", default("client_body_temp", 2)),
         ("server { proxy_buffers 1 4k; }\nserver { proxy_temp_path client_body_temp 1; }", default("client_body_temp", 2)),
-        ("server { proxy_buffers 1 4k; }\nserver { client_body_temp_path proxy_temp; }", "there must be at least 2 \"proxy_buffers\"".into()),
+        ("server { proxy_buffers 1 4k; }\nserver { client_body_temp_path proxy_temp; }", "there must be at least 2 \"proxy_buffers\" in t.conf:2".into()),
     ] {
         assert_eq!(build_text(&format!("http {{ {http} }}")).err(), Some(want), "{http}");
     }
