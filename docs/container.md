@@ -59,8 +59,8 @@ docker exec web twinx -s reload
 Since v0.7.0 the image has `twinx check` and `twinx explain` ([check.md](check.md), [explain.md](explain.md)), so they can be run on a configuration on your machine without installing twinx:
 
 ```
-docker run --rm --entrypoint twinx -v "$PWD/site.conf:/site.conf:ro" ghcr.io/shinagawa-web/twinx:v0.11.0 check /site.conf
-docker run --rm --entrypoint twinx -v "$PWD/site.conf:/site.conf:ro" ghcr.io/shinagawa-web/twinx:v0.11.0 explain /site.conf GET http://example.com/
+docker run --rm --entrypoint twinx -v "$PWD/site.conf:/site.conf:ro" ghcr.io/shinagawa-web/twinx:v0.12.0 check /site.conf
+docker run --rm --entrypoint twinx -v "$PWD/site.conf:/site.conf:ro" ghcr.io/shinagawa-web/twinx:v0.12.0 explain /site.conf GET http://example.com/
 ```
 
 `--entrypoint twinx` runs twinx without `/docker-entrypoint.sh`. The entrypoint runs its scripts for any command that starts with `twinx`, so without it the output would begin with the entrypoint's setup lines, and it would edit `default.conf` first.
@@ -68,7 +68,7 @@ docker run --rm --entrypoint twinx -v "$PWD/site.conf:/site.conf:ro" ghcr.io/shi
 File names in the output are the paths inside the container, such as `/site.conf:9`. To have them as on your machine, mount the directory and run from it with `-w`:
 
 ```
-docker run --rm --entrypoint twinx -v "$PWD:/work:ro" -w /work ghcr.io/shinagawa-web/twinx:v0.11.0 check site.conf
+docker run --rm --entrypoint twinx -v "$PWD:/work:ro" -w /work ghcr.io/shinagawa-web/twinx:v0.12.0 check site.conf
 ```
 
 which prints `site.conf:9`.
