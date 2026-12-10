@@ -109,7 +109,7 @@ like(refused($t, 'stream', "server { $listen return a; "
 	. 'access_log a.log m; } include stream_formats.conf; log_format m x;'),
 	qr/unknown log format "m" in /, 'stream format after an include');
 
-like(refused($t, 'http', "log_format m x; server { $listen "
+like(refused($t, 'http', "access_log b.log; log_format m x; server { $listen "
 	. 'access_log a.log M; } log_format M y;'),
 	qr/test is successful/, 'first match before');
 like(refused($t, 'stream', "log_format m x; server { $listen return a; "
