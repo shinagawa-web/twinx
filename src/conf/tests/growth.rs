@@ -40,6 +40,13 @@ fn times() {
             let built = build_refusing(&main, &dir, &crate::host::Os).map(|_| ()).map_err(|r| r.error);
             let building = start.elapsed();
             out.push_str(&format!("TIMES {name} | {n} | {} KB | parse {parsed:.2?} | read {reading:.2?} | check {checking:.2?} {checked:?} | read+build {building:.2?} {built:?}\n", text.len() / 1024));
+            if name == "many listens" {
+                let config = build_refusing(&main, &dir, &crate::host::Os).map_err(|r| r.error).unwrap();
+                let start = Instant::now();
+                let opened = crate::http::bind(&config, &[], |_| ()).map(|l| l.len());
+                let opening = start.elapsed();
+                out.push_str(&format!("TIMES bind {n} | {opening:.2?} {opened:?}\n"));
+            }
             let _ = std::io::stderr().write_all(std::mem::take(&mut out).as_bytes());
         }
     }

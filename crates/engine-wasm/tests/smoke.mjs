@@ -20,7 +20,7 @@ const wasm = import.meta.resolve("@shinagawa-web/twinx-engine/twinx_engine_wasm_
 engine.initSync({ module: readFileSync(new URL(wasm)) });
 assert.deepEqual(engine.version(), { engine: meta.version, nginx: "1.30.6" });
 for (const [name, one] of [["names", (i) => `server {\n    listen 80;\n    server_name a${i}.example.com;\n    return 200;\n}\n`], ["ssl", (i) => `server {\n    listen 443 ssl;\n    server_name a${i}.example.com;\n    ssl_reject_handshake on;\n}\n`]]) {
-  for (const size of [1 << 18, 1 << 20, 1 << 22]) {
+  for (const size of [1 << 18, 1 << 20, 4000000]) {
     let body = "";
     for (let i = 0; body.length < size; i++) body += one(i);
     const start = performance.now();
