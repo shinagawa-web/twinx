@@ -61,7 +61,7 @@ impl Shared<'_> {
         level.access_log = level.access_log_id.and_then(|id| self.access_logs.get(&id).cloned()).unwrap_or_default();
         level.error_log = level.error_log_id.and_then(|id| self.error_logs.get(&id).cloned()).unwrap_or_default();
         level.open_file_cache = level.open_file_cache_params.map(|(id, params)| Arc::clone(self.files.entry(id).or_insert_with(|| cache::file_cache_of(params))));
-        level.log_cache = level.open_log_file_cache.map(|(id, params)| Arc::clone(self.logs.entry(id).or_insert_with(|| log::log_cache_of(params))));
+        level.log_cache = level.open_log_file_cache.map(|(id, params)| Arc::clone(self.logs.entry(id).or_insert_with(|| log_build::log_cache_of(params))));
         level.quic_host_key = level.quic_host_key_id.and_then(|id| self.quic_keys.get(&id).cloned());
         level.resolver = level.resolver_id.and_then(|id| self.resolvers.get(&id).cloned());
         level.proxy_cache = self.zone(&level.proxy_cache_name, "proxy_cache");

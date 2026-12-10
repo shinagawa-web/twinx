@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -102,6 +101,7 @@ mod journal;
 mod zone;
 mod plain;
 mod build;
+mod log_build;
 
 const MAIN: u16 = 1;
 const EVENTS: u16 = 2;
@@ -1070,7 +1070,7 @@ fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<Strin
     let quic_keys: quic::BuiltKeys = quic_keys.into_iter().map(|(id, (_, key))| (id, quic::host_key(key))).collect();
     let zones = Arc::new(cache::cache_zones_of(&zones));
     config.caches = zones.values().cloned().collect();
-    let logs = log::build_logs(list);
+    let logs = log_build::build_logs(list);
     logs.install_main(&mut config, paths, &main_logs);
     let access = logs.access(access, formats);
     let access_logs: plain::BuiltAccessLogs = access_logs.into_iter().map(|(id, l)| (id, l.into_iter().map(|i| Arc::clone(&access[i])).collect())).collect();
