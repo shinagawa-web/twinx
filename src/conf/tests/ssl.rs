@@ -155,12 +155,12 @@ fn ssl_certificates_of_a_level_replace_those_inherited() {
 
 #[test]
 fn proxy_ssl_certificate_cache() {
-    assert!(crate::conf::ssl::cert_cache("proxy_ssl_certificate_cache", &["off".into()]).unwrap().is_none());
-    assert!(crate::conf::ssl::cert_cache("proxy_ssl_certificate_cache", &["max=4".into(), "inactive=1s".into(), "valid=2s".into()]).unwrap().is_some());
-    assert_eq!(crate::conf::ssl::cert_cache("proxy_ssl_certificate_cache", &["valid=2s".into()]).unwrap_err(), "\"proxy_ssl_certificate_cache\" must have the \"max\" parameter");
-    assert_eq!(crate::conf::ssl::cert_cache("ssl_certificate_cache", &[]).unwrap_err(), "\"ssl_certificate_cache\" must have the \"max\" parameter");
-    assert_eq!(crate::conf::ssl::cert_cache("proxy_ssl_certificate_cache", &["max=0".into()]).unwrap_err(), "invalid parameter \"max=0\"");
-    assert_eq!(crate::conf::ssl::cert_cache("proxy_ssl_certificate_cache", &["size=1".into()]).unwrap_err(), "invalid parameter \"size=1\"");
+    assert!(crate::conf::ssl::cert_cache_params("proxy_ssl_certificate_cache", &["off".into()]).unwrap().is_none());
+    assert_eq!(crate::conf::ssl::cert_cache_params("proxy_ssl_certificate_cache", &["max=4".into(), "inactive=1s".into(), "valid=2s".into()]), Ok(Some([4, 1, 2])));
+    assert_eq!(crate::conf::ssl::cert_cache_params("proxy_ssl_certificate_cache", &["valid=2s".into()]).unwrap_err(), "\"proxy_ssl_certificate_cache\" must have the \"max\" parameter");
+    assert_eq!(crate::conf::ssl::cert_cache_params("ssl_certificate_cache", &[]).unwrap_err(), "\"ssl_certificate_cache\" must have the \"max\" parameter");
+    assert_eq!(crate::conf::ssl::cert_cache_params("proxy_ssl_certificate_cache", &["max=0".into()]).unwrap_err(), "invalid parameter \"max=0\"");
+    assert_eq!(crate::conf::ssl::cert_cache_params("proxy_ssl_certificate_cache", &["size=1".into()]).unwrap_err(), "invalid parameter \"size=1\"");
     let c = build_text("http { server { listen 127.0.0.1:8080; proxy_ssl_certificate $arg_c.crt; proxy_ssl_certificate_key k.key; location / { } } }").unwrap();
     assert!(c.servers[0].level.proxy_ssl.certificate_vars.is_some());
     let c = build_text("http { server { listen 127.0.0.1:8080; proxy_ssl_certificate \"\"; proxy_ssl_certificate_key \"\"; location / { } } }").unwrap();
@@ -462,8 +462,8 @@ fn ssl_sessions_are_built_from_their_plain_value() {
 fn certificate_caches_are_built_from_their_plain_values() {
     let c = build_text("http { ssl_certificate_cache max=3 inactive=20s valid=1m; proxy_ssl_certificate_cache max=5; server { listen 127.0.0.1:8080; } server { listen 127.0.0.1:8081; ssl_certificate_cache off; } }").unwrap();
     let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-    assert_eq!(format!("{:?}", c.servers[0].level.ssl_certificate_cache), format!("{:?}", crate::conf::ssl::cert_cache("ssl_certificate_cache", &args(&["max=3", "inactive=20s", "valid=1m"])).unwrap()));
-    assert_eq!(format!("{:?}", c.servers[0].level.proxy_ssl.certificate_cache), format!("{:?}", crate::conf::ssl::cert_cache("proxy_ssl_certificate_cache", &args(&["max=5"])).unwrap()));
+    assert_eq!(format!("{:?}", c.servers[0].level.ssl_certificate_cache), format!("{:?}", crate::conf::ssl::cert_cache_params("ssl_certificate_cache", &args(&["max=3", "inactive=20s", "valid=1m"])).unwrap().map(crate::conf::ssl::cert_cache_of)));
+    assert_eq!(format!("{:?}", c.servers[0].level.proxy_ssl.certificate_cache), format!("{:?}", crate::conf::ssl::cert_cache_params("proxy_ssl_certificate_cache", &args(&["max=5"])).unwrap().map(crate::conf::ssl::cert_cache_of)));
     assert!(c.servers[1].level.ssl_certificate_cache.is_none());
     assert_eq!(build_text("http { ssl_certificate_cache inactive=1s; }").unwrap_err(), "\"ssl_certificate_cache\" must have the \"max\" parameter in t.conf:1");
     assert_eq!(build_text("http { proxy_ssl_certificate_cache max=x; }").unwrap_err(), "invalid parameter \"max=x\" in t.conf:1");
@@ -501,4 +501,44 @@ fn ssl_certificate_cache_reads_plain_parameters() {
     assert_eq!(crate::conf::ssl::cert_cache_params("ssl_certificate_cache", &["max=9".into()]), Ok(Some([9, 10, 60])));
     assert_eq!(crate::conf::ssl::cert_cache_params("ssl_certificate_cache", &["off".into()]), Ok(None));
     assert_eq!(crate::conf::ssl::cert_cache_params("ssl_certificate_cache", &["valid=2s".into()]).unwrap_err(), "\"ssl_certificate_cache\" must have the \"max\" parameter");
+}
+
+#[test]
+fn client_certificate_caches_are_read_plain_by_directive_and_built_once() {
+    let text = "events { } http { proxy_ssl_certificate_cache max=3; grpc_ssl_certificate_cache max=3; uwsgi_ssl_certificate_cache max=5 valid=1s inactive=2s; server { listen 127.0.0.1:8080; if ($arg_s) { return 204; } location /a { proxy_ssl_server_name on; if ($arg_x) { return 204; } limit_except GET { deny all; } location /a/b { } } } server { listen 127.0.0.1:8081; proxy_ssl_certificate_cache max=3; location /c { } location /d { proxy_ssl_certificate_cache off; location /d/e { } } } }";
+    let main = parse(text, Path::new("t.conf")).unwrap();
+    for analysis in [false, true] {
+        let mut notes = Vec::new();
+        let read = super::super::read(&main, Path::new("/p"), &crate::host::Os, analysis.then_some(&mut notes)).unwrap_or_else(|r| panic!("{}", r.error));
+        let http = &read.config.servers[0].level;
+        assert_eq!([&http.proxy_ssl, &http.grpc_ssl, &http.uwsgi_ssl].map(|s| read.cert_caches[&s.certificate_cache_id.unwrap()]), [Some([3, 10, 60]), Some([3, 10, 60]), Some([5, 2, 1])]);
+        assert_eq!(read.cert_caches.len(), 5);
+        assert!(read.config.servers.iter().flat_map(|s| std::iter::once(&s.level).chain(s.locations.iter().map(|l| &l.level))).all(|l| [&l.proxy_ssl, &l.grpc_ssl, &l.uwsgi_ssl].iter().all(|s| s.certificate_cache_id.is_some() && s.certificate_cache.is_none())));
+        let c = super::super::build_read(read, &Default::default()).unwrap_or_else(|r| panic!("{}", r.error));
+        let caches = |l: &Level| [&l.proxy_ssl, &l.grpc_ssl, &l.uwsgi_ssl].map(|s| s.certificate_cache.clone().unwrap());
+        let first_if = |l: &Level| match l.script.iter().find(|op| matches!(op, Op::If(..))) { Some(Op::If(_, _, inner, _)) => inner.clone(), _ => panic!("no if") };
+        let (s, t) = (&c.servers[0], &c.servers[1]);
+        let http = caches(&s.level);
+        let limited = &s.locations[0].level.limit_except.as_ref().unwrap().1;
+        for l in [&*first_if(&s.level), &s.locations[0].level, &s.locations[1].level, &*first_if(&s.locations[0].level), &**limited] {
+            assert!(http.iter().zip(&caches(l)).all(|(a, b)| Arc::ptr_eq(a, b)));
+        }
+        let own = caches(&t.level);
+        assert!(!Arc::ptr_eq(&http[0], &http[1]) && !Arc::ptr_eq(&http[0], &own[0]) && Arc::ptr_eq(&http[1], &own[1]) && Arc::ptr_eq(&http[2], &own[2]));
+        assert!(Arc::ptr_eq(&own[0], &caches(&t.locations[0].level)[0]));
+        assert!(t.locations[1..].iter().all(|l| l.level.proxy_ssl.certificate_cache.is_none() && l.level.grpc_ssl.certificate_cache.is_some()));
+    }
+}
+
+#[test]
+fn client_certificate_cache_errors_keep_their_text_and_place() {
+    for module in ["proxy", "grpc", "uwsgi"] {
+        let text = |args: &str| format!("http {{\n{module}_ssl_certificate_cache {args};\n{module}_ssl_verify_depth x;\n}}");
+        let missing = format!("\"{module}_ssl_certificate_cache\" must have the \"max\" parameter in t.conf:2");
+        let next = format!("invalid value \"x\" in \"{module}_ssl_verify_depth\" directive in t.conf:3");
+        for (args, error) in [("valid=1s", missing.as_str()), ("max=0", "invalid parameter \"max=0\" in t.conf:2"), ("max=1", next.as_str()), ("off", next.as_str())] {
+            assert_eq!(build_text(&text(args)).unwrap_err(), error);
+            assert_eq!(analyzed_text(&text(args)).0.unwrap_err(), error);
+        }
+    }
 }

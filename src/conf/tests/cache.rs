@@ -353,7 +353,7 @@ fn plain_levels_convert_to_the_runtime_levels() {
     let zone = |p: &Option<(usize, String)>| format!("{:?}", p.as_ref().map(|p| p.1.as_str()).filter(|a| *a != "off").map(|a| { let tag = match a { "Z" => "proxy", "F" => "fastcgi", "S" => "scgi", _ => "uwsgi" }; CacheZone::Fixed(c.caches.iter().find(|z| z.tag == tag).unwrap().clone()) }));
     let resolver = |p: &Option<(usize, Vec<String>)>| format!("{:?}", p.as_ref().map(|p| crate::resolver::Params::parse(&p.1, "", &mut crate::config::Notes::default()).map(|p| Arc::new(crate::resolver::Resolver::new(p)))).transpose().unwrap());
     let key = |p: &Option<(usize, std::path::PathBuf)>| format!("{:?}", p.as_ref().map(|(_, path)| crate::conf::quic::host_key(Some(crate::conf::quic::Load { path: dir.join(path), at: String::new(), id: 0 }.read().unwrap()))));
-    let certs = |p: &Option<(usize, Vec<String>)>| format!("{:?}", p.as_ref().map(|p| crate::conf::ssl::cert_cache("ssl_certificate_cache", &p.1)).transpose().map(Option::flatten).unwrap());
+    let certs = |p: &Option<(usize, Vec<String>)>| format!("{:?}", p.as_ref().and_then(|p| crate::conf::ssl::cert_cache_params("ssl_certificate_cache", &p.1).unwrap()).map(crate::conf::ssl::cert_cache_of));
     assert_eq!(plain.len(), c.servers.len());
     for (p, s) in plain.iter().zip(&c.servers) {
         assert_eq!(p.locations.len(), s.locations.len());

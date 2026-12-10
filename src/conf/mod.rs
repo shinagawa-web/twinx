@@ -720,6 +720,7 @@ pub struct SslTo {
     pub certificate_key: Option<Template>,
     pub password_file: Option<PathBuf>,
     pub certificate_vars: Option<(Template, Template, PathBuf)>,
+    pub certificate_cache_id: Option<usize>,
     pub certificate_cache: Option<Arc<crate::tls::CertCache>>,
     pub verify: bool,
     pub trusted_certificate: Option<PathBuf>,
@@ -1123,7 +1124,7 @@ fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<Strin
     config.stream = stream::build_servers(stream, &limit_zones.stream_conn, (stream_logs, &logs), stream_maps, &stream_groups, (&cert_caches, &session_zones, &stream_clients, &resolvers));
     plain::install(&mut config.servers, &plain, (&quic_keys, &cert_caches, &session_zones, &resolvers), (&passes, &limits, &access_logs, &error_logs), Arc::clone(&zones), &names);
     let clients = ssl::client_slots(clients);
-    plain::install_clients(&mut config.servers, &clients);
+    plain::install_clients(&mut config.servers, &clients, &cert_caches);
     let (filled, built) = journal::replay_names(journal, error, &names, ssl::Built::with_cert_caches(cert_caches).with_quic_keys(quic_keys).with_limit_zones(limit_zones).with_session_zones(session_zones).with_clients(clients, stream_clients).with_logs(logs.files), &zones, (&groups, &stream_groups));
     built.install(&mut config);
     match filled {
@@ -1389,7 +1390,6 @@ impl Builder<'_> {
             "session_reuse" => s.session_reuse = flag(d)?,
             "certificate" => s.certificate = Some(self.template(a)?),
             "certificate_key" => s.certificate_key = Some(self.template(a)?),
-            "certificate_cache" => s.certificate_cache = self.runtime_cert_cache(&d.name, &Some(d.args.clone()))?,
             "password_file" => s.password_file = Some(self.path(a)),
             "verify" => s.verify = flag(d)?,
             "trusted_certificate" => s.trusted_certificate = Some(self.path(a)),
@@ -1399,7 +1399,8 @@ impl Builder<'_> {
             "protocols" => s.protocols = protocols(&d.args)?,
             "ciphers" => s.ciphers = Some(a.clone()),
             "conf_command" => s.conf_commands.push((a.clone(), if conf_command_file(a) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() })),
-            _ => s.name = Some(self.template(a)?),
+            "name" => s.name = Some(self.template(a)?),
+            _ => {}
         }
         Ok(())
     }
