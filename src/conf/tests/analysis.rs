@@ -444,7 +444,7 @@ fn analysis_loads_no_proxy_certificate() {
     let text = "http { server { location / { proxy_pass https://127.0.0.1:8443; proxy_ssl_certificate no.crt; proxy_ssl_certificate_key no.key;\nproxy_ssl_password_file p; proxy_ssl_verify on; proxy_ssl_trusted_certificate ca.crt; proxy_ssl_crl crl.pem; } } }";
     assert!(build_text(text).is_err());
     let (built, notes) = analyzed(text);
-    assert!(built.unwrap().servers[0].locations[0].level.proxy_ssl.client().is_some());
+    assert!(built.unwrap().servers[0].locations[0].level.proxy_ssl.client().is_none());
     assert_eq!(notes, [
         "t.conf:1: proxy_ssl_certificate \"no.crt\" not loaded", "t.conf:1: proxy_ssl_certificate_key \"no.key\" not loaded",
         "t.conf:2: proxy_ssl_password_file \"p\" not loaded", "t.conf:2: proxy_ssl_trusted_certificate \"ca.crt\" not loaded", "t.conf:2: proxy_ssl_crl \"crl.pem\" not loaded",

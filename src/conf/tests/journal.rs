@@ -517,16 +517,17 @@ fn client_tls_loads_name_the_slot_they_fill_and_the_one_they_follow() {
 
 #[test]
 fn levels_share_the_client_tls_they_inherit() {
-    for config in [build_text(CLIENTS).unwrap(), analyzed(CLIENTS).0.unwrap()] {
-        let (server, locations) = (&config.servers[0].level, &config.servers[0].locations);
-        let shared = server.proxy_ssl.client().unwrap();
-        for to in [&server.grpc_ssl, &server.uwsgi_ssl, &locations[0].level.proxy_ssl, &locations[1].level.grpc_ssl, &locations[2].level.grpc_ssl, &locations[3].level.proxy_ssl] { assert!(Arc::ptr_eq(to.client().unwrap(), shared)) }
-        let level = &locations[1].level;
-        let own = level.proxy_ssl.client().unwrap();
-        assert!(!Arc::ptr_eq(own, shared) && own.enable_sni && !shared.enable_sni);
-        let inner = level.script.iter().find_map(|op| if let Op::If(_, _, inner, _) = op { Some(inner) } else { None }).unwrap();
-        for to in [&inner.proxy_ssl, &level.limit_except.as_ref().unwrap().1.proxy_ssl] { assert!(Arc::ptr_eq(to.client().unwrap(), own)) }
-    }
+    let config = build_text(CLIENTS).unwrap();
+    let (server, locations) = (&config.servers[0].level, &config.servers[0].locations);
+    let shared = server.proxy_ssl.client().unwrap();
+    for to in [&server.grpc_ssl, &server.uwsgi_ssl, &locations[0].level.proxy_ssl, &locations[1].level.grpc_ssl, &locations[2].level.grpc_ssl, &locations[3].level.proxy_ssl] { assert!(Arc::ptr_eq(to.client().unwrap(), shared)) }
+    let level = &locations[1].level;
+    let own = level.proxy_ssl.client().unwrap();
+    assert!(!Arc::ptr_eq(own, shared) && own.enable_sni && !shared.enable_sni);
+    let inner = level.script.iter().find_map(|op| if let Op::If(_, _, inner, _) = op { Some(inner) } else { None }).unwrap();
+    for to in [&inner.proxy_ssl, &level.limit_except.as_ref().unwrap().1.proxy_ssl] { assert!(Arc::ptr_eq(to.client().unwrap(), own)) }
+    let config = analyzed(CLIENTS).0.unwrap();
+    assert!(config.servers[0].level.proxy_ssl.client().is_none() && config.servers[0].locations.iter().all(|l| l.level.proxy_ssl.client().is_none()));
 }
 
 #[test]
@@ -741,6 +742,27 @@ fn client_tls_settings_are_checked_in_the_order_of_nginx_in_both_modes() {
                 assert_eq!((&build_text(&text).unwrap_err(), &analyzed(&text).0.unwrap_err()), (error, error), "{text}");
             }
             let off = proxied(text, place, &settings, module).replace(on, off);
+            assert!(build_text(&off).is_ok() && analyzed(&off).0.is_ok(), "{off}");
+        }
+    }
+}
+
+#[test]
+fn client_tls_names_are_checked_alike_in_both_modes() {
+    for (module, text, [on, off]) in PROXIED {
+        let refused = |what: &str| format!("\"{what}\" in \"{module}_ssl_conf_command\" is not implemented by twinx");
+        for (setting, error) in [
+            ("protocols TLSv1", "unexpected error: no usable cipher suites configured".to_string()),
+            ("conf_command MaxProtocol TLSv1.1", "unexpected error: no usable cipher suites configured".to_string()),
+            ("ciphers AES128-SHA", format!("\"{module}_ssl_ciphers\" value \"AES128-SHA\" is not implemented by twinx")),
+            ("conf_command Groups X448", "SSL_CONF_cmd(\"Groups\", \"X448\") failed".to_string()),
+            ("conf_command Ciphersuites TLS_NOTHING", "SSL_CONF_cmd(\"Ciphersuites\", \"TLS_NOTHING\") failed".to_string()),
+            ("conf_command Ciphersuites TLS_AES_128_CCM_SHA256", refused("Ciphersuites TLS_AES_128_CCM_SHA256")),
+            ("conf_command CipherString AES128-SHA", refused("CipherString AES128-SHA")),
+        ] {
+            let text = proxied(text, "@inner", &[setting], module);
+            assert_eq!((&build_text(&text).unwrap_err(), &analyzed(&text).0.unwrap_err()), (&error, &error), "{text}");
+            let off = text.replace(on, off);
             assert!(build_text(&off).is_ok() && analyzed(&off).0.is_ok(), "{off}");
         }
     }

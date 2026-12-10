@@ -747,7 +747,7 @@ impl Builder<'_> {
                 self.stream_tls(ssl::Load::Refused { error: format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", cert.strip_prefix(self.prefix).unwrap_or(cert).display()) });
             }
             if let Some((list, at)) = level.tls.ciphers.as_ref().filter(|_| used) {
-                match self.analysis.then(|| crate::tls::unimplemented_ciphers(list, level.tls.protocols)).flatten() {
+                match self.analysis.then(|| crate::tls_names::unimplemented_ciphers(list, level.tls.protocols)).flatten() {
                     Some(e) => self.note(at, e),
                     None => self.stream_tls(ssl::Load::StreamCiphers { list: list.clone(), protocols: level.tls.protocols, at: at.clone() }),
                 }

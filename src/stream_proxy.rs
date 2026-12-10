@@ -964,7 +964,7 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
                     session.ssl_reused.set(s.get_ref().1.handshake_kind() == Some(rustls::HandshakeKind::Resumed));
                     *session.ssl_server_name.borrow_mut() = s.get_ref().1.server_name().map(str::to_string);
                     *session.ssl_protocol.borrow_mut() = s.get_ref().1.protocol_version().map(|v| format!("{v:?}").replace('_', "."));
-                    *session.ssl_cipher.borrow_mut() = s.get_ref().1.negotiated_cipher_suite().map(|c| crate::tls::cipher(u16::from(c.suite())));
+                    *session.ssl_cipher.borrow_mut() = s.get_ref().1.negotiated_cipher_suite().map(|c| crate::tls_names::cipher(u16::from(c.suite())));
                     *session.ssl_alpn.borrow_mut() = Some(String::from_utf8_lossy(s.get_ref().1.alpn_protocol().unwrap_or_default()).into_owned());
                 }
                 let owner = if chosen.tls.is_some() { &chosen } else { &servers[0] };

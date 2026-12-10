@@ -34,7 +34,8 @@ mod proxy;
 use proxy::proxy_pass_slashes;
 #[macro_use]
 mod ssl;
-use ssl::{certified, conf_command_file, conf_commands, protocols, protocols_at, small_ssl_buffer, verify_client};
+use ssl::{certified, small_ssl_buffer, verify_client};
+use crate::tls_names::{conf_command_file, conf_commands, protocols, protocols_at};
 #[cfg(test)]
 use ssl::{server_conf_commands, ssl_to};
 mod upstream;
@@ -1473,8 +1474,8 @@ impl Builder<'_> {
         let keyless = s.certificate.as_ref().filter(|c| !c.0.is_empty() && s.certificate_key.is_none()).map(|_| s.certificate_text.clone());
         let load = ssl::ClientLoad { commands: s.conf_commands.clone(), protocols: s.protocols, fixed, keyless, password: s.password_file.clone(), verify: (s.verify, s.trusted_certificate.clone(), s.crl.clone(), s.verify_depth), ciphers: s.ciphers.clone(), reuse: s.session_reuse, server_name: s.server_name, used, module: module.to_string(), analyzing: self.analysis };
         let id = self.clients.len();
-        let checked = self.analysis.then(|| ssl::client(&load));
-        self.clients.push(matches!(checked, Some(Ok(Some(_)))));
+        let checked = self.analysis.then(|| ssl::check_client(&load));
+        self.clients.push(matches!(checked, Some(Ok(true))));
         s.tls_id = Some(id);
         let phase = if matches!(checked, Some(Ok(_))) { journal::Phase::Directive } else { journal::Phase::BlockEnd(journal::Block::Http) };
         self.journal.push(journal::Event::Load(phase, journal::Load::Tls(ssl::Load::Client { load: Box::new(load), id, after })));
@@ -1762,17 +1763,6 @@ pub(crate) fn pcre(p: &str) -> String {
         rest = next;
     }
     out + rest
-}
-
-#[derive(Debug, Default)]
-struct Commanded {
-    files: [Vec<PathBuf>; 2],
-    tickets: Option<bool>,
-    prefer: Option<bool>,
-    ciphers: Option<String>,
-    tls13: Option<Vec<rustls::SupportedCipherSuite>>,
-    groups: Option<String>,
-    ktls: Option<bool>,
 }
 
 pub(crate) fn flag(d: &Directive) -> Result<bool, String> {
