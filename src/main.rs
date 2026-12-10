@@ -100,8 +100,10 @@ const CHECK_USAGE: &str = "usage: twinx check <file>
 Reads <file> as nginx 1.30.6 would, without creating, resolving or loading
 anything it names. It stops where nginx would refuse the configuration, with
 nginx's own message, and otherwise says what it read and lists, one line each
-with the file and line, what twinx leaves out. A file without an http or events
-block is read as what an http block holds, as a site file of conf.d is.
+with the file and line, what twinx leaves out. A file without an http,
+events, stream or mail block is read as what an http block holds, as a site
+file of conf.d is, or as what a server block holds if it has only locations and
+other directives of a server.
 
 The exit status is 0 when it reads to the end, 1 when nginx would refuse the
 configuration or the file cannot be read, and 2 when it is not given one file.";
@@ -750,7 +752,7 @@ fn check(list: &[String]) -> i32 {
     if report.error.is_none() {
         let included = report.included;
         to_stdout(&format!("read {} and {included} included file{}\n", file.display(), if included == 1 { "" } else { "s" }));
-        if report.wrapped { to_stdout("read as what an http block holds: it has no http or events block\n") }
+        if let Some(block) = report.wrapped { to_stdout(&format!("{}\n", report::read_inside(block))) }
     }
     report.notes.iter().for_each(|n| to_stdout(&format!("{n}\n")));
     warnings(&report).iter().for_each(|w| to_stdout(&format!("{w}\n")));

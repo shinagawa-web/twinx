@@ -9,12 +9,29 @@ pub fn unimplemented_note(name: &str) -> String {
         format!("unknown directive \"{name}\"")
     } else if LUA_DIRECTIVES.iter().any(|l| l.0 == name) {
         format!("\"{name}\" is Lua (lua-nginx-module), which twinx does not run")
+    } else if let Some(what) = removed(name) {
+        format!("unknown directive \"{name}\"; {what}")
     } else if let Some(close) = close_match(name) {
         format!("unknown directive \"{name}\"; did you mean \"{close}\"?")
     } else {
         format!("unknown directive \"{name}\", perhaps from a third-party module")
     }
 }
+
+fn removed(name: &str) -> Option<&'static str> {
+    if name.starts_with("spdy_") { return Some("SPDY was removed in nginx 1.9.5, \"http2 on\" replaces it") }
+    REMOVED.iter().find(|r| r.0 == name).map(|r| r.1)
+}
+
+const REMOVED: &[(&str, &str)] = &[
+    ("ssl", "it was removed in nginx 1.25.1, \"listen ... ssl\" replaces it"),
+    ("limit_zone", "it was removed in nginx 1.7.6, \"limit_conn_zone\" replaces it"),
+    ("secure_link_expires", "it was removed in nginx 0.8.51"),
+    ("optimize_server_names", "it was removed in nginx 0.7.1"),
+    ("open_file_cache_retest", "it was renamed to \"open_file_cache_valid\" in nginx 0.6.23"),
+    ("proxy_redirect_errors", "it was renamed to \"proxy_intercept_errors\" in nginx 0.3.50"),
+    ("fastcgi_redirect_errors", "it was renamed to \"fastcgi_intercept_errors\" in nginx 0.3.50"),
+];
 
 pub fn not_implemented(name: &str) -> String {
     let lacks = |n: &&str| name == *n || n.strip_suffix('*').is_some_and(|start| name.starts_with(start));
@@ -89,6 +106,14 @@ mod tests {
         assert_eq!(unimplemented_note("foo_bar"), "unknown directive \"foo_bar\", perhaps from a third-party module");
         assert_eq!(unimplemented_note("xslt_stylesheet"), "\"xslt_stylesheet\" directive is not supported by twinx: it needs libxslt");
         assert_eq!(unimplemented_note("image_filter_buffer"), "\"image_filter_buffer\" directive is not supported by twinx: it needs libgd");
+    }
+
+    #[test]
+    fn notes_for_directives_removed_from_nginx() {
+        assert_eq!(unimplemented_note("ssl"), "unknown directive \"ssl\"; it was removed in nginx 1.25.1, \"listen ... ssl\" replaces it");
+        assert_eq!(unimplemented_note("spdy_headers_comp"), "unknown directive \"spdy_headers_comp\"; SPDY was removed in nginx 1.9.5, \"http2 on\" replaces it");
+        assert_eq!(unimplemented_note("limit_zone"), "unknown directive \"limit_zone\"; it was removed in nginx 1.7.6, \"limit_conn_zone\" replaces it");
+        assert!(REMOVED.iter().all(|r| !nginx_has(r.0)));
     }
 
     #[test]
