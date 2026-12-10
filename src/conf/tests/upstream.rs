@@ -11,16 +11,6 @@ fn implicit_upstreams() {
 
 #[test]
 fn locations_and_peers() {
-    assert!(matches!(location(&["=".into(), "/".into()]).unwrap().0, Match::Exact));
-    assert!(matches!(location(&["^~".into(), "/i/".into()]).unwrap().0, Match::NoRegex));
-    assert!(matches!(location(&["/".into()]).unwrap().0, Match::Prefix));
-    let Match::Regex(re) = location(&["~*".into(), "\\.GIF$".into()]).unwrap().0 else { panic!() };
-    assert!(re.is_match(b"/a.gif") && re.is_match(b"/a.gif\n") && !re.is_match(b"/a.gif\n\n"));
-    let re = bytes_regex("^/[$]a.b$", false).unwrap();
-    assert!(re.is_match(b"/$a\xffb") && !re.is_match("/$a\u{e9}b".as_bytes()));
-    assert!(bytes_regex("^/[]$]$", false).unwrap().is_match(b"/$\n") && bytes_regex("^/[^]]\\$", false).unwrap().is_match(b"/a$"));
-    assert_eq!(location(&["!".into(), "/".into()]).unwrap_err(), "invalid location modifier \"!\"");
-    assert!(location(&["~".into(), "(".into()]).is_err());
     let p = peer(&crate::host::Os, &["127.0.0.1:1".into(), "max_fails=3".into(), "fail_timeout=5s".into()], false).unwrap();
     assert_eq!((p.max_fails, p.fail_timeout, p.weight, p.backup), (3, 5, 1, false));
     assert!(peer(&crate::host::Os, &["127.0.0.1:1".into(), "down".into()], false).unwrap().down);

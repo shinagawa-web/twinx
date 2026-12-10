@@ -1,13 +1,13 @@
-no ";" before "}"	3	unexpected "}"	events {\n    worker_connections 64\n}\n
+no ";" before "}"	3	unexpected "}"	events {\n    worker_connections 64\n}\n	ci
 no ";" before "}", CRLF	3	unexpected "}"	events {\r\n    worker_connections 64\r\n}\r\n
 no ";" between a quoted word and "}"	2	unexpected "}"	events {\n    worker_connections "64"}\n
 no ";" between a word and "}"	3	unexpected end of file, expecting ";" or "}"	events {\n    worker_connections 64}\n
-no ";" at the end of the file	3	unexpected end of file, expecting ";" or "}"	events { }\nworker_processes 1\n
+no ";" at the end of the file	3	unexpected end of file, expecting ";" or "}"	events { }\nworker_processes 1\n	ci
 no ";" at the end of the file, no last newline	2	unexpected end of file, expecting ";" or "}"	events { }\nworker_processes 1
 no ";" at the end of the file, in a block	3	unexpected end of file, expecting ";" or "}"	events {\n    worker_connections 64\n
 no ";" at the end of the file, after a quoted word	2	unexpected end of file, expecting ";" or "}"	events { }\nworker_processes "1"
 ";" in a comment	3	unexpected end of file, expecting ";" or "}"	events { }\nworker_processes 1 # ;\n
-block not closed	2	unexpected end of file, expecting "}"	http {\n
+block not closed	2	unexpected end of file, expecting "}"	http {\n	ci
 block not closed, no last newline	1	unexpected end of file, expecting "}"	http {
 block not closed, empty lines at the end	5	unexpected end of file, expecting "}"	events {\n    worker_connections 64;\n\n\n
 block not closed, an inner one closed	5	unexpected end of file, expecting "}"	events { }\nhttp {\n    server {\n    }\n
@@ -15,14 +15,14 @@ block not closed, "}" in a comment	2	unexpected end of file, expecting "}"	event
 block not closed, comment without a newline	2	unexpected end of file, expecting "}"	events {\n# end
 comment of 4096 bytes at the end of the file	2	unexpected end of file, expecting "}"	events {\n#<x*4095>
 "}" first in the file	1	unexpected "}"	}\n
-"}" too many	3	unexpected "}"	events {\n}\n}\n
+"}" too many	3	unexpected "}"	events {\n}\n}\n	ci
 "}" too many, after a word with "}"	3	unexpected "}"	events { }\nerror_log error}.log;\n}\n
 "}" too many, after a word ending in "}"	3	unexpected "}"	events { }\nerror_log error.log};\n}\n
 "}" too many, after an escaped newline in a word	4	unexpected "}"	events { }\nerror_log error\\n.log;\n}\n
 "}" too many, after an escaped newline first in a word	4	unexpected "}"	events { }\nerror_log \\nerror.log;\n}\n
 "{" first in the file	1	unexpected "{"	{\n}\n
 "{" without a name in a block	2	unexpected "{"	events {\n    {\n    }\n}\n
-"{" twice	1	unexpected "{"	events {{\n}\n
+"{" twice	1	unexpected "{"	events {{\n}\n	ci
 "{" after a word with "$" before "{"	3	unexpected end of file, expecting "}"	http {\n    upstream u${ {\n
 "{" after a word of "$" and "{"	3	unexpected end of file, expecting "}"	http {\n    upstream ${ {\n
 "{" after a word with "$$" before "{"	3	unexpected end of file, expecting "}"	http {\n    upstream u$${ {\n
@@ -40,10 +40,10 @@ comment of 4096 bytes at the end of the file	2	unexpected end of file, expecting
 "{" after a word with "${a\{"	3	unexpected end of file, expecting "}"	http {\n    upstream u${a\{ {\n
 "{" after a quoted word with "${a{"	3	unexpected end of file, expecting "}"	http {\n    upstream "u${a{" {\n
 "{" twice, the first after a quoted word ending in "$"	2	unexpected "{"	http {\n    upstream "u$"{ {\n
-";" alone	2	unexpected ";"	events { }\n;\n
+";" alone	2	unexpected ";"	events { }\n;\n	ci
 ";" twice	1	unexpected ";"	worker_processes 1;;\nevents { }\n
 ";" after "}"	2	unexpected ";"	events {\n};\n
-double quote not closed	3	unexpected end of file, expecting ";" or "}"	events { }\nerror_log "error.log;\n
+double quote not closed	3	unexpected end of file, expecting ";" or "}"	events { }\nerror_log "error.log;\n	ci
 single quote not closed	3	unexpected end of file, expecting ";" or "}"	events { }\nerror_log 'error.log;\n
 quote not closed, no last newline	1	unexpected end of file, expecting ";" or "}"	"events
 quote not closed, 4096 bytes to the end of the file	2	unexpected end of file, expecting ";" or "}"	events { }\nerror_log "<x*4096>
@@ -52,12 +52,12 @@ quote not closed in a long file	2	too long parameter, probably missing terminati
 quote closed by the other one	2	unexpected end of file, expecting ";" or "}"	error_log "error.log';\n
 closing quote escaped	2	unexpected end of file, expecting ";" or "}"	error_log "error.log\";\n
 quote closed by one on the next line	2	unexpected "n"	error_log "error.log;\npid "nginx.pid";\n
-text after a double quote	1	unexpected "x"	error_log "error.log"x;\n
+text after a double quote	1	unexpected "x"	error_log "error.log"x;\n	ci
 text after a single quote	1	unexpected "x"	error_log 'error.log'x;\n
 quote after a quote	1	unexpected "'"	error_log "error"'.log';\n
 "#" after a quote	1	unexpected "#"	error_log "error.log"# log\n;\n
 word of 4095 bytes, then ";"	3	unexpected "}"	events { }\nerror_log <x*4095>;\n}\n
-word of 4096 bytes, then ";"	2	too long parameter "xxxxxxxxxx..." started	events { }\nerror_log <x*4096>;\n
+word of 4096 bytes, then ";"	2	too long parameter "xxxxxxxxxx..." started	events { }\nerror_log <x*4096>;\n	ci
 word of 4094 bytes, then a space	3	unexpected "}"	events { }\nerror_log <x*4094> ;\n}\n
 word of 4095 bytes, then a space	2	too long parameter "xxxxxxxxxx..." started	events { }\nerror_log <x*4095> ;\n
 word of 4096 bytes at the end of the file	2	unexpected end of file, expecting ";" or "}"	events { }\nerror_log <x*4096>
@@ -69,7 +69,7 @@ quoted word of 4095 bytes, then ";"	2	too long parameter "xxxxxxxxxx..." started
 quoted word of 4093 bytes, then a space	3	unexpected "}"	events { }\nerror_log "<x*4093>" ;\n}\n
 quoted word of 4094 bytes, then a space	2	too long parameter "xxxxxxxxxx..." started	events { }\nerror_log "<x*4094>" ;\n
 quoted word of 4094 bytes, then text	2	unexpected "x"	events { }\nerror_log "<x*4094>"x;\n
-quoted word of 4096 bytes	2	too long parameter, probably missing terminating """ character	events { }\nerror_log "<x*4096>";\n
+quoted word of 4096 bytes	2	too long parameter, probably missing terminating """ character	events { }\nerror_log "<x*4096>";\n	ci
 single-quoted word of 4096 bytes	2	too long parameter, probably missing terminating "'" character	events { }\nerror_log '<x*4096>';\n
 quoted word of 4094 bytes with escapes	3	unexpected "}"	events { }\nerror_log "<\"*2047>";\n}\n
 quoted word of 4096 bytes with escapes	2	too long parameter, probably missing terminating """ character	events { }\nerror_log "<\"*2048>";\n

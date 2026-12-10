@@ -14,8 +14,8 @@ fn body_files_and_no_limit() {
     let l = &c.servers[0].level;
     assert_eq!((l.max_body, l.body_in_file_only, l.body_clean, l.body_temp_levels.as_slice()), (u64::MAX, true, true, &[1, 2][..]));
     assert_eq!(build_text("http { client_body_in_file_only yes; }").unwrap_err(), "invalid value \"yes\" in t.conf:1");
-    assert_eq!(build_text("http { client_body_temp_path /t 0; }").unwrap_err(), "invalid value in t.conf:1");
-    assert_eq!(build_text("http { client_body_temp_path /t 5 6; }").unwrap_err(), "invalid value in t.conf:1");
+    assert_eq!(build_text("http { client_body_temp_path /t 0; }").unwrap_err(), "\"client_body_temp_path\" directive invalid value in t.conf:1");
+    assert_eq!(build_text("http { client_body_temp_path /t 5 6; }").unwrap_err(), "\"client_body_temp_path\" directive invalid value in t.conf:1");
 }
 
 #[test]

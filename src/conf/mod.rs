@@ -9,10 +9,23 @@ use crate::config::Directive;
 use crate::host::Host;
 use crate::limit::Fill;
 use crate::nginx_directives::Context;
-use twinx_engine::addr::Socket;
+use twinx_engine::addr::{Socket, socket_addrs};
+pub use twinx_engine::addr::{addresses, host_port, local_addr, unix_url};
+pub use twinx_engine::cookie::{COOKIE_FLAGS, CookieFlags, CookiePattern, CookieRewrite};
+use twinx_engine::cookie::{cookie_flags, cookie_rewrite};
 use twinx_engine::directive_checks::{Refusal, nginx_has, nginx_takes};
 use twinx_engine::directive_notes::not_implemented;
 use twinx_engine::check::{DATA_BLOCKS, defined_variable, inner_context, note_inside, note_unread};
+pub use twinx_engine::listen::{LISTEN_BACKLOG, Listening, SockOpts};
+use twinx_engine::listen::{LISTEN_VALUES, LISTEN_WORDS, listen, listen_addr, listen_name, listen_ports, listening, so_keepalive};
+pub use twinx_engine::location::{ErrorPage, Fallback, Match, TryFiles};
+use twinx_engine::location::{error_page, location, try_files};
+use twinx_engine::pattern::{capture_names, pcre};
+pub use twinx_engine::rewrite::{Condition, Flag, Rewrite};
+use twinx_engine::rewrite::{condition, ret, rewrite};
+pub use twinx_engine::server_name::ServerName;
+use twinx_engine::server_name::{regex_captures, server_name};
+pub use twinx_engine::written::{Skipped, Written};
 use crate::log::{AccessLog, Cache, Format, Target};
 use crate::resolver::Resolver;
 use crate::upstream::{Addr, Balance, Keepalive, Peer, Upstream};
@@ -26,8 +39,6 @@ use backends::fastcgi_traps;
 #[macro_use]
 mod cache;
 use cache::cache_path;
-mod listen;
-use listen::{listen, listen_addr, listen_name, listen_ports, listening, so_keepalive};
 #[macro_use]
 mod log;
 use log::{log_cache_params, log_escape, log_level, log_parameters, syslog};
@@ -52,10 +63,7 @@ use main::{cpu_affinity, default_user, load_module, thread_pools, transparent, u
 use main::account;
 #[macro_use]
 mod location;
-use location::{location, nested, same_locations};
-pub(crate) use location::server_name;
-#[cfg(test)]
-use location::{error_page, try_files};
+use location::{nested, same_locations};
 mod hash;
 use hash::{block_server_names, hash_error_first, hash_init, level_hashes, numbers_and_maps, server_names_hash, variables_hash, wildcard_init};
 mod analysis;
@@ -64,8 +72,6 @@ use analysis::{conflicting_names, dropped_arrays, location_order, skipped_try_fi
 use analysis::regex_sample;
 #[macro_use]
 mod rewrite;
-#[cfg(test)]
-use rewrite::{condition, rewrite};
 #[macro_use]
 mod access;
 use access::{access_net, real_ip_from};
@@ -492,31 +498,6 @@ impl PassFacts {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PassModule { Proxy, Grpc, Uwsgi, Scgi, Fastcgi, Memcached }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct ErrorPage {
-    pub codes: Vec<u16>,
-    pub status: Option<u16>,
-    pub url: Template,
-}
-
-#[derive(Debug, Clone)]
-pub struct Rewrite {
-    pub regex: regex::Regex,
-    pub url: Template,
-    pub status: u16,
-    pub add_args: bool,
-    pub redirect: bool,
-    pub flag: Flag,
-    pub written: Written,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Flag {
-    Next,
-    Last,
-    Break,
-}
-
 #[derive(Debug, Clone)]
 pub enum OpOf<K: kind::Kind> {
     Rewrite(Rewrite),
@@ -527,52 +508,9 @@ pub enum OpOf<K: kind::Kind> {
 }
 
 #[derive(Debug, Clone)]
-pub enum Condition {
-    Var(Template),
-    Equal(Template, Template, bool),
-    Match(Template, regex::Regex, bool),
-    File(Template, char, bool),
-}
-
-#[derive(Debug, Clone)]
-pub struct CookieRewrite {
-    pub pattern: CookiePattern,
-    pub replacement: Template,
-}
-
-#[derive(Debug, Clone)]
-pub enum CookiePattern {
-    Text(Template),
-    Regex(regex::Regex),
-}
-
-#[derive(Debug, Clone)]
-pub struct CookieFlags {
-    pub cookie: CookiePattern,
-    pub flags: Vec<Template>,
-}
-
-pub const COOKIE_FLAGS: [&str; 8] = ["secure", "httponly", "nosecure", "nohttponly", "samesite=none", "samesite=lax", "samesite=strict", "nosamesite"];
-
-#[derive(Debug, Clone)]
 pub enum CacheZone {
     Fixed(Arc<crate::cache::Zone>),
     Named(Template, &'static str, Arc<HashMap<String, Arc<crate::cache::Zone>>>),
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct Written {
-    pub value: String,
-    pub at: String,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Skipped {
-    pub name: String,
-    pub args: Vec<String>,
-    pub file: String,
-    pub line: usize,
-    pub level: &'static str,
 }
 
 impl Level {
@@ -778,29 +716,6 @@ pub struct SslToOf<K: kind::Kind> {
 }
 
 #[derive(Debug)]
-pub struct TryFiles {
-    pub files: Vec<(Template, bool)>,
-    pub fallback: Fallback,
-    pub at: String,
-    pub written: String,
-}
-
-#[derive(Debug, PartialEq)]
-pub enum Fallback {
-    Status(u16),
-    Uri(Template),
-}
-
-#[derive(Debug)]
-pub enum Match {
-    Exact,
-    Prefix,
-    NoRegex,
-    Regex(regex::bytes::Regex),
-    Named,
-}
-
-#[derive(Debug)]
 pub struct LocationOf<K: kind::Kind> {
     pub kind: Match,
     pub path: String,
@@ -809,14 +724,6 @@ pub struct LocationOf<K: kind::Kind> {
     pub children: Vec<usize>,
     pub at: String,
     pub args: Vec<String>,
-}
-
-#[derive(Debug, Clone)]
-pub enum ServerName {
-    Exact(String),
-    Leading(String),
-    Trailing(String),
-    Regex(regex::Regex),
 }
 
 #[derive(Debug)]
@@ -846,27 +753,6 @@ pub struct ServerOf<K: kind::Kind> {
 }
 
 const TLS_FILES: &[&str] = &["ssl_certificate", "ssl_certificate_key", "ssl_password_file", "ssl_trusted_certificate", "ssl_client_certificate", "ssl_crl", "ssl_stapling_file", "ssl_dhparam", "ssl_session_ticket_key", "proxy_ssl_certificate", "proxy_ssl_certificate_key", "proxy_ssl_password_file", "proxy_ssl_trusted_certificate", "proxy_ssl_crl", "grpc_ssl_certificate", "grpc_ssl_certificate_key", "grpc_ssl_password_file", "grpc_ssl_trusted_certificate", "grpc_ssl_crl", "uwsgi_ssl_certificate", "uwsgi_ssl_certificate_key", "uwsgi_ssl_password_file", "uwsgi_ssl_trusted_certificate", "uwsgi_ssl_crl"];
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct SockOpts {
-    pub keepalive: Option<(bool, [u32; 3])>,
-    pub deferred: bool,
-    pub fastopen: Option<i32>,
-    pub multipath: bool,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct Listening {
-    pub backlog: Option<i32>,
-    pub buffers: [Option<usize>; 2],
-    pub ipv6only_off: bool,
-    pub reuseport: bool,
-    pub opts: SockOpts,
-}
-
-const LISTEN_WORDS: &[&str] = &["default_server", "default", "ssl", "http2", "quic", "proxy_protocol", "deferred", "bind", "reuseport", "multipath"];
-const LISTEN_VALUES: &[&str] = &["fastopen", "backlog", "rcvbuf", "sndbuf", "accept_filter", "ipv6only", "so_keepalive"];
-
-pub const LISTEN_BACKLOG: i32 = 511;
 
 #[derive(Debug)]
 pub struct ConfigOf<K: kind::Kind> {
@@ -1651,27 +1537,6 @@ fn once(before: &[Directive], d: &Directive) -> Result<(), String> {
 #[derive(Clone, Copy, PartialEq)]
 enum Kind { Prefix, Exact, Named, Regex }
 
-pub fn unix_url(rest: &str) -> Option<(&str, Option<String>)> {
-    let path = rest.get(..5).filter(|p| p.eq_ignore_ascii_case("unix:")).map(|_| &rest[5..])?;
-    Some(path.split_once(':').map_or((path, None), |(p, uri)| (p, Some(uri.to_string()))))
-}
-
-pub use twinx_engine::addr::host_port;
-
-pub fn addresses(host: &dyn Host, name: &str, port: u16) -> Vec<SocketAddr> {
-    if let Ok(ip) = name.parse::<IpAddr>() { return vec![SocketAddr::new(ip, port)]; }
-    let mut ips = host.addrinfo(name);
-    ips.sort_by_key(|ip| ip.is_ipv6());
-    ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect()
-}
-
-pub(super) fn socket_addrs(host: &dyn Host, s: &str) -> std::io::Result<Vec<SocketAddr>> {
-    if let Ok(addr) = s.parse::<SocketAddr>() { return Ok(vec![addr]) }
-    let invalid = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, m.to_string());
-    let (name, port) = s.rsplit_once(':').ok_or_else(|| invalid("invalid socket address"))?;
-    host.resolve(name, port.parse().map_err(|_| invalid("invalid port value"))?)
-}
-
 fn proxy_bind(names: &crate::vars::Names, args: &[String]) -> Result<Option<(Template, bool)>, String> {
     if args.len() == 1 && args[0] == "off" { return Ok(None); }
     if let Some(a) = args.get(1).filter(|a| *a != "transparent") { return Err(format!("invalid parameter \"{a}\"")); }
@@ -1679,11 +1544,6 @@ fn proxy_bind(names: &crate::vars::Names, args: &[String]) -> Result<Option<(Tem
     let literal = address.0.iter().all(|p| matches!(p, Part::Text(_)));
     if literal && local_addr(&args[0]).is_none() { return Err(format!("invalid address \"{}\"", args[0])); }
     Ok(Some((address, args.len() == 2)))
-}
-
-pub fn local_addr(s: &str) -> Option<SocketAddr> {
-    let ip = |a: &str| a.parse::<std::net::IpAddr>().ok().map(|ip| SocketAddr::new(ip, 0));
-    ip(s).or_else(|| s.strip_prefix('[')?.strip_suffix(']').and_then(ip)).or_else(|| s.parse().ok())
 }
 
 struct LogParameters {
@@ -1694,10 +1554,6 @@ struct LogParameters {
 
 fn text(t: &Template) -> Option<String> {
     t.0.iter().map(|p| match p { Part::Text(t) => Some(t.as_str()), Part::Var(_) => None }).collect()
-}
-
-fn seconds(s: &str) -> Result<Duration, String> {
-    crate::expires::parse_time(s).filter(|t| *t >= 0).map(|t| Duration::from_secs(t as u64)).ok_or_else(|| "invalid value".to_string())
 }
 
 #[derive(Default)]
@@ -1740,32 +1596,7 @@ impl HashKeys {
     }
 }
 
-fn capture_names(p: &str) -> Vec<&str> {
-    let starts = p.match_indices("(?<").map(|(i, _)| i + 3).chain(p.match_indices("(?P<").map(|(i, _)| i + 4));
-    let name = |i: usize| p[i..].split_once('>').map(|(n, _)| n).filter(|n| n.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && n.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'));
-    starts.filter_map(name).collect()
-}
-
-pub fn bytes_regex(p: &str, caseless: bool) -> Result<regex::bytes::Regex, regex::Error> {
-    let (p, mut out, mut class, mut escaped) = (pcre(p), String::new(), false, false);
-    for c in p.chars() {
-        let opened = class && (out.ends_with('[') || out.ends_with("[^"));
-        match c {
-            _ if escaped => escaped = false,
-            '\\' => escaped = true,
-            '[' => class = true,
-            ']' if !opened => class = false,
-            '$' if !class => { out += "(?:\\n?\\z)"; continue }
-            _ => {}
-        }
-        out.push(c);
-    }
-    regex::bytes::Regex::new(&format!("(?{}-u){out}", if caseless { "i" } else { "" }))
-}
-
 pub const GZIP_PROXIED: [(&str, u16); 9] = [("off", 1 << 1), ("expired", 1 << 2), ("no-cache", 1 << 3), ("no-store", 1 << 4), ("private", 1 << 5), ("no_last_modified", 1 << 6), ("no_etag", 1 << 7), ("auth", 1 << 8), ("any", 1 << 9)];
-
-pub(crate) use twinx_engine::pattern::pcre;
 
 fn size_value(names: &crate::vars::Names, s: &str) -> Result<Template, String> {
     let t = Template::parse_in(names, s)?;
@@ -1789,12 +1620,8 @@ pub(crate) fn page_size() -> u64 {
     crate::host::Os.page_size()
 }
 
-fn atoi(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<i64>().is_ok()
-}
-
 pub use twinx_engine::units::{millis, size};
-use twinx_engine::units::{flag, offset, scaled};
+use twinx_engine::units::{atoi, flag, offset, scaled, seconds};
 
 fn pool_size(name: &str, n: u64) -> Result<u64, String> {
     match name {

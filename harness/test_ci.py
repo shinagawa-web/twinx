@@ -575,6 +575,17 @@ class ExtraImage(unittest.TestCase):
         self.assertIn(mount, runs[0][0])
         self.assertFalse([a for a in runs[1][0] if ".tsv" in a])
 
+    def test_only_twinx_is_told_to_run_marked_rows_and_only_when_asked(self):
+        runs = []
+        done = mock.Mock(stdout="1..1\nok 1\n", stderr="", returncode=0)
+        with mock.patch.object(run_tests.subprocess, "run", side_effect=lambda *a, **k: runs.append(a) or done), \
+                mock.patch.dict(os.environ, {"NGINX_TESTS_ROWS": "ci"}):
+            run_tests.run_file("tag", "twinx_a.t", Path("/bin/twinx"))
+            run_tests.run_file("tag", "twinx_a.t", None)
+            del os.environ["NGINX_TESTS_ROWS"]
+            run_tests.run_file("tag", "twinx_a.t", Path("/bin/twinx"))
+        self.assertEqual(["NGINX_TESTS_ROWS=ci" in run[0] for run in runs], [True, False, False])
+
     def test_root_files_run_as_root_with_bpf_and_every_other_limit_kept(self):
         runs = []
         done = mock.Mock(stdout="1..1\nok 1\n", stderr="", returncode=0)

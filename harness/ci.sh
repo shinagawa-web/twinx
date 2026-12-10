@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 export NGINX_TESTS_JOBS=24
+export NGINX_TESTS_ROWS=ci
 
 HARNESS=$(cd "$(dirname "$0")" && pwd)
 IMAGE=$(python3 -c "import sys; sys.path.insert(0, '$HARNESS'); import run_tests; print(run_tests.RUST_IMAGE)")

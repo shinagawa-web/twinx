@@ -170,12 +170,6 @@ fn proxy_bind_values() {
     assert_eq!(c.stream.iter().map(|s| s.bind.clone()).collect::<Vec<_>>(), [Some((vec![crate::stream_proxy::Piece::Text("127.0.0.2".into())], false)), None, Some((vec![crate::stream_proxy::Piece::Var("remote_addr".into())], true))]);
     assert_eq!(build_text("stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; proxy_bind localhost; } }").unwrap_err(), "invalid address \"localhost\" in t.conf:1");
     assert_eq!(build_text("stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; proxy_bind 127.0.0.1 x; } }").unwrap_err(), "invalid parameter \"x\" in t.conf:1");
-    assert_eq!(local_addr("127.0.0.2"), Some("127.0.0.2:0".parse().unwrap()));
-    assert_eq!(local_addr("127.0.0.2:8000"), Some("127.0.0.2:8000".parse().unwrap()));
-    assert_eq!(local_addr("::1"), Some("[::1]:0".parse().unwrap()));
-    assert_eq!(local_addr("[::1]"), Some("[::1]:0".parse().unwrap()));
-    assert_eq!(local_addr("[::1]:81"), Some("[::1]:81".parse().unwrap()));
-    assert_eq!(local_addr("127.0.0.1:x"), None);
 }
 
 #[test]
