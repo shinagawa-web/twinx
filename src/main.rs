@@ -721,13 +721,16 @@ async fn next_signal(fd: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>) -> (c_
 }
 
 fn main() {
-    let list: Vec<String> = std::env::args().skip(1).collect();
+    command(&std::env::args().skip(1).collect::<Vec<String>>())
+}
+
+fn command(list: &[String]) {
     if list.first().is_some_and(|c| c == "check") { std::process::exit(check(&list[1..])) }
     if list.first().is_some_and(|c| c == "explain") { std::process::exit(explain(&list[1..])) }
-    let a = args(&list).unwrap_or_else(|e| { eprintln!("twinx: {e}"); std::process::exit(1) });
-    if a.help { println!("{USAGE}"); return }
+    let a = args(list).unwrap_or_else(|e| { to_stderr(&format!("twinx: {e}\n")); std::process::exit(1) });
+    if a.help { to_stdout(&format!("{USAGE}\n")); return }
     if a.version {
-        eprintln!("twinx version: {}\n{TLS_LIBRARY}\nconfigure arguments: {CONFIGURE}", http::NAME);
+        to_stderr(&format!("twinx version: {}\n{TLS_LIBRARY}\nconfigure arguments: {CONFIGURE}\n", http::NAME));
         if !a.test { return }
     }
     if a.test { std::process::exit(test(&a)) }
@@ -736,19 +739,19 @@ fn main() {
 }
 
 fn check(list: &[String]) -> i32 {
-    if list.first().is_some_and(|a| a == "-h" || a == "--help") { println!("{CHECK_USAGE}"); return 0 }
-    let [file] = list else { eprintln!("{}\nrun \"twinx check -h\" for more", CHECK_USAGE.lines().next().unwrap_or_default()); return 2 };
+    if list.first().is_some_and(|a| a == "-h" || a == "--help") { to_stdout(&format!("{CHECK_USAGE}\n")); return 0 }
+    let [file] = list else { to_stderr(&format!("{}\nrun \"twinx check -h\" for more\n", CHECK_USAGE.lines().next().unwrap_or_default())); return 2 };
     let file = PathBuf::from(file);
     let (read, notes) = analyze(&file, conf::check);
     if let Ok((files, wrapped, _)) = &read {
         let included = files - 1;
-        println!("read {} and {included} included file{}", file.display(), if included == 1 { "" } else { "s" });
-        if *wrapped { println!("read as what an http block holds: it has no http or events block") }
+        to_stdout(&format!("read {} and {included} included file{}\n", file.display(), if included == 1 { "" } else { "s" }));
+        if *wrapped { to_stdout("read as what an http block holds: it has no http or events block\n") }
     }
-    notes.iter().for_each(|n| println!("{n}"));
-    warnings(&read).iter().for_each(|w| println!("{w}"));
+    notes.iter().for_each(|n| to_stdout(&format!("{n}\n")));
+    warnings(&read).iter().for_each(|w| to_stdout(&format!("{w}\n")));
     let refused = notes.iter().any(|n| n.what.starts_with("unknown directive \"") || n.what.ends_with("\" is Lua (lua-nginx-module), which twinx does not run"));
-    read.map_or_else(|e| { eprintln!("twinx: {e}"); 1 }, |_| i32::from(refused))
+    read.map_or_else(|e| { to_stderr(&format!("twinx: {e}\n")); 1 }, |_| i32::from(refused))
 }
 
 fn warnings(read: &Result<(usize, bool, conf::Checked), conf::Refused>) -> Vec<String> {
@@ -759,14 +762,14 @@ fn warnings(read: &Result<(usize, bool, conf::Checked), conf::Refused>) -> Vec<S
 }
 
 fn explain(list: &[String]) -> i32 {
-    if list.first().is_some_and(|a| a == "-h" || a == "--help") { println!("{}", explain::USAGE); return 0 }
-    if list.len() < 3 { eprintln!("{}", explain::missing()); return 2 }
+    if list.first().is_some_and(|a| a == "-h" || a == "--help") { to_stdout(&format!("{}\n", explain::USAGE)); return 0 }
+    if list.len() < 3 { to_stderr(&format!("{}\n", explain::missing())); return 2 }
     let file = PathBuf::from(&list[0]);
-    let ask = match explain::ask(&list[1..]) { Ok(a) => a, Err(e) => { eprintln!("twinx: {e}"); return 2 } };
+    let ask = match explain::ask(&list[1..]) { Ok(a) => a, Err(e) => { to_stderr(&format!("twinx: {e}\n")); return 2 } };
     let (read, _) = analyze(&file, conf::analyze);
     match read.map_err(|r| r.error).and_then(|(_, _, config)| explain::explain(&config, &ask)) {
-        Ok(lines) => { lines.iter().for_each(|l| println!("{l}")); 0 }
-        Err(e) => { eprintln!("twinx: {e}"); 1 }
+        Ok(lines) => { lines.iter().for_each(|l| to_stdout(&format!("{l}\n"))); 0 }
+        Err(e) => { to_stderr(&format!("twinx: {e}\n")); 1 }
     }
 }
 
@@ -792,7 +795,7 @@ fn analyze<T>(file: &Path, read: impl FnOnce(&[config::Directive], &Path, &dyn h
 fn test(a: &Args) -> i32 {
     let file = a.prefix.join(&a.conf);
     let checked = load_read(a).and_then(|(config, read)| {
-        if !a.quiet { eprintln!("twinx: the configuration file {} syntax is ok", file.display()) }
+        if !a.quiet { to_stderr(&format!("twinx: the configuration file {} syntax is ok\n", file.display())) }
         OpenOptions::new().create(true).write(true).open(&config.pid).map_err(|e| spool::failed("open()", &config.pid, &e))?;
         Ok(read)
     });
@@ -800,11 +803,11 @@ fn test(a: &Args) -> i32 {
         Ok(files) => files,
         Err(e) => {
             emerg(&e, Some(&a.prefix.join(&a.error_log)));
-            eprintln!("twinx: configuration file {} test failed", file.display());
+            to_stderr(&format!("twinx: configuration file {} test failed\n", file.display()));
             return 1
         }
     };
-    if !a.quiet { eprintln!("twinx: configuration file {} test is successful", file.display()) }
+    if !a.quiet { to_stderr(&format!("twinx: configuration file {} test is successful\n", file.display())) }
     if a.dump {
         let mut out = std::io::stdout().lock();
         let mut seen = std::collections::HashSet::new();
@@ -875,6 +878,10 @@ fn report(level: &str, msg: &str, log: Option<&Path>) {
     let file = log.and_then(|p| OpenOptions::new().create(true).append(true).open(p).ok());
     let _ = file.map(|mut f| f.write_all(line.as_bytes()));
     to_stderr(&format!("twinx: [{level}] {msg}\n"));
+}
+
+fn to_stdout(text: &str) {
+    let _ = std::io::stdout().write_all(text.as_bytes());
 }
 
 fn to_stderr(text: &str) {
@@ -1033,6 +1040,51 @@ mod tests {
             assert_eq!(s.logged("[emerg]"), 1, "{mode}: {}", s.log());
             s.stop();
         }
+    }
+
+    #[test]
+    fn a_command_keeps_its_exit_code_when_stdout_and_stderr_are_closed_pipes() {
+        const COMMAND: &str = "TWINX_TEST_COMMAND";
+        if let Ok(list) = std::env::var(COMMAND) {
+            use std::os::fd::AsRawFd;
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            for fd in [1, 2] { assert_eq!(unsafe { libc::dup2(writer.as_raw_fd(), fd) }, fd) }
+            command(&list.split('\n').map(String::from).collect::<Vec<_>>());
+            std::process::exit(0)
+        }
+        let dir = std::env::temp_dir().join(format!("twinx-closed-pipes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("good.conf"), "pid t.pid; events { } http { access_log off; }\n").unwrap();
+        std::fs::write(dir.join("bad.conf"), "pid t.pid; events { } http { limit_conn_zone; }\n").unwrap();
+        let at = dir.to_str().unwrap();
+        let (good, bad) = (format!("{at}/good.conf"), format!("{at}/bad.conf"));
+        let options = |first: &[&str], conf: &str| [first, &["-p", at, "-e", "error.log", "-c", conf][..]].concat().join("\n");
+        let cases = [
+            (options(&["-t"], "good.conf"), 0),
+            (options(&["-t"], "bad.conf"), 1),
+            (options(&["-T"], "good.conf"), 0),
+            (options(&["-T"], "bad.conf"), 1),
+            (options(&["-s", "reload"], "good.conf"), 1),
+            (options(&["-s", "reload"], "bad.conf"), 1),
+            (format!("check\n{good}"), 0),
+            (format!("check\n{bad}"), 1),
+            ("check".into(), 2),
+            ("check\n-h".into(), 0),
+            (format!("explain\n{good}"), 2),
+            (format!("explain\n{bad}\nGET\nhttp://localhost/"), 1),
+            ("explain\n-h".into(), 0),
+            ("-h".into(), 0),
+            ("-V".into(), 0),
+            ("-x".into(), 1),
+        ];
+        let name = format!("{}::a_command_keeps_its_exit_code_when_stdout_and_stderr_are_closed_pipes", module_path!().split_once("::").unwrap().1);
+        for (list, code) in cases {
+            let status = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", &name, "--test-threads=1", "--nocapture"])
+                .env(COMMAND, &list).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().unwrap();
+            assert_eq!(status.code(), Some(code), "{list:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
