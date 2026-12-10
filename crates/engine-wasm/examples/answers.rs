@@ -41,6 +41,17 @@ fn expanded(conf: &str) -> String {
     out
 }
 
+const PATTERNS: [&str; 16] = ["(", "[", "a{2,1}", "\\p{Greek}", "\\p{Nope}", "(?<a>x)(?<a>y)", "(?=x)", "(?!x)y", "x++", "\\1", "*a", "(?i)\u{e9}", "\\w{100}", "(\\w{1000}){1000}", "^/(?<id>\\d+)$", "[[:alpha:]&&[^a]]"];
+
+const PLACES: [&str; 6] = [
+    "http { server { location ~ \"@\" { } } }",
+    "http { server { server_name \"~@\"; } }",
+    "http { map $uri $m { \"~*@\" 1; } }",
+    "http { server { rewrite \"@\" /b; } }",
+    "http { server { if ($uri ~ \"@\") { return 403; } } }",
+    "stream { server { listen 127.0.0.1:9000; server_name \"~@\"; return x; } }",
+];
+
 fn main() {
     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
     let most = |args: Args| match args {
@@ -53,13 +64,17 @@ fn main() {
     let twinx = TWINX_DIRECTIVES.iter().flat_map(|d| d.1.iter().map(|c| (d.0, format!("{c:?}"), if d.3 == MANY { d.2 + 1 } else { d.3 }, d.4)));
     let commands: Vec<String> = nginx.chain(twinx).map(|(name, context, most, block)| format!("[{},{},{most},{block}]", quote(name), quote(&context))).collect();
     writeln!(out, "[{}]", commands.join(",")).unwrap();
+    let mut answer = |from: &str, text: &str| {
+        let conf = quote(text);
+        writeln!(out, "[{},{conf},{}]", quote(from), check_json(&format!("{{{}:{conf}}}", quote(MAIN)), MAIN)).unwrap();
+    };
+    for pattern in PATTERNS {
+        for place in PLACES { answer(pattern, &format!("events {{ }}\n{}\n", place.replace('@', &pattern.replace('\\', "\\\\")))) }
+    }
     let mut paths: Vec<String> = std::env::args().skip(1).collect();
     paths.sort();
     for path in paths {
         let text = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
-        for conf in configurations(&text) {
-            let conf = quote(&expanded(&conf));
-            writeln!(out, "[{},{conf},{}]", quote(&path), check_json(&format!("{{{}:{conf}}}", quote(MAIN)), MAIN)).unwrap();
-        }
+        for conf in configurations(&text) { answer(&path, &expanded(&conf)) }
     }
 }

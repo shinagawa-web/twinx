@@ -29,4 +29,4 @@ The check sees only the given files. It has no DNS, users or groups, and it does
 
 ## Limits
 
-Blocks can be nested 32 deep, includes 128 deep, and the text read through all includes can be 4 MiB. Beyond that the answer is an error. A large configuration can take seconds, so a page should call `check` in a worker.
+Blocks can be nested 32 deep, includes 128 deep, and the text read through all includes can be 4 MiB. Beyond that the answer is an error. A check blocks its thread: a typical configuration takes about a millisecond, 1 MB of `server` blocks about 5 seconds and 4 MB about a minute. A page that takes any text should call `check` in a worker.
