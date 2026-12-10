@@ -395,9 +395,20 @@ sub auth_daemon {
 		while ($request !~ /\r\n\r\n/) {
 			$s->sysread($request, 4096, length $request) or last;
 		}
-		$s->syswrite($answers->[$1]) if $request =~ /^Auth-User: user(\d+)\r$/m;
+		my ($case) = $request =~ /^Auth-User: user(\d+)\r$/m;
+		$s->syswrite($answers->[$case]) if defined $case;
+		passes_event_loop() if defined $case && $answers->[$case] !~ /\n\r?\n$/;
 		close $s;
 	}
+}
+
+sub passes_event_loop {
+	my $s = IO::Socket::INET->new(Proto => 'tcp',
+		PeerAddr => '127.0.0.1:' . port(8080))
+		or die "Can't connect to http: $!\n";
+
+	$s->syswrite("GET /auth HTTP/1.0$n$n");
+	die "No answer from http\n" if line($s) eq '';
 }
 
 sub backend_daemon {
