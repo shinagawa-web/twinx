@@ -104,6 +104,13 @@ pub fn not_looked_up<'a>(host: &dyn Host, arg: &'a str) -> Option<&'a str> {
     listen_name(arg).filter(|name| stand_in(host, name).is_some())
 }
 
+pub fn shown(host: &dyn Host, arg: &str, addr: &Socket) -> String {
+    match (not_looked_up(host, arg), addr) {
+        (Some(name), Socket::Inet(a)) => format!("{name}:{}", a.port()),
+        _ => addr.to_string(),
+    }
+}
+
 pub fn unchecked_host(name: &str, directive: &str) -> String {
     format!("not checked: host \"{name}\" in \"{directive}\" cannot be looked up here")
 }

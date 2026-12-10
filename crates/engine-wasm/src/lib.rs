@@ -1,14 +1,69 @@
+use core::net::{IpAddr, SocketAddr};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use twinx_engine::check;
 use twinx_engine::config::{self, Directive, Files};
+use twinx_engine::host::Host;
 use twinx_engine::nginx_directives::{Args, Context, NGINX_DIRECTIVES};
 use twinx_engine::nginx_variables::NGINX_VARIABLES;
+use twinx_engine::report::{self, Said};
 use wasm_bindgen::prelude::*;
 
 pub const NGINX_VERSION: &str = "1.30.6";
+
+#[wasm_bindgen(typescript_custom_section)]
+const TYPES: &str = r#"
+export type Files = Record<string, string>;
+
+export interface Place {
+  file: string | null;
+  line: number | null;
+}
+
+export interface Message extends Place {
+  message: string;
+}
+
+export interface Directive {
+  name: string;
+  args: string[];
+  block: Directive[] | null;
+  at: Place;
+}
+
+export type ParseAnswer = { directives: Directive[] } | { error: Message };
+
+export interface CheckAnswer {
+  error: Message | null;
+  notes: Message[];
+  warnings: Message[];
+  ignored: Message[];
+  conflicts: Message[];
+  refused: boolean;
+  wrapped: boolean;
+}
+
+export interface NginxDirective {
+  name: string;
+  module: string;
+  contexts: string[];
+  args: string;
+  block: boolean;
+}
+
+export interface NginxVariable {
+  name: string;
+  protocol: string;
+  module: string;
+  prefix: boolean;
+}
+
+export interface Version {
+  engine: string;
+  nginx: string;
+}
+"#;
 
 #[wasm_bindgen]
 extern "C" {
@@ -18,43 +73,50 @@ extern "C" {
     fn json_parse(text: &str) -> JsValue;
 }
 
-#[wasm_bindgen]
-pub fn parse(files: JsValue, main: &str) -> JsValue {
+#[wasm_bindgen(unchecked_return_type = "ParseAnswer")]
+pub fn parse(#[wasm_bindgen(unchecked_param_type = "Files")] files: JsValue, main: &str) -> JsValue {
     let text = json_stringify(&files).as_string().unwrap_or_default();
     json_parse(&parse_json(&text, main))
 }
 
-#[wasm_bindgen]
-pub fn check(files: JsValue, main: &str) -> JsValue {
+#[wasm_bindgen(unchecked_return_type = "CheckAnswer")]
+pub fn check(#[wasm_bindgen(unchecked_param_type = "Files")] files: JsValue, main: &str) -> JsValue {
     let text = json_stringify(&files).as_string().unwrap_or_default();
     json_parse(&check_json(&text, main))
 }
 
-#[wasm_bindgen]
+#[wasm_bindgen(unchecked_return_type = "NginxDirective[]")]
 pub fn directives() -> JsValue {
     json_parse(&directives_json())
 }
 
-#[wasm_bindgen]
+#[wasm_bindgen(unchecked_return_type = "NginxVariable[]")]
 pub fn variables() -> JsValue {
     json_parse(&variables_json())
 }
 
-#[wasm_bindgen]
+#[wasm_bindgen(unchecked_return_type = "Version")]
 pub fn version() -> JsValue {
     json_parse(&version_json())
 }
 
 pub const MAX_OPEN_FILES: usize = 128;
 
+pub const MAX_NESTED: usize = 32;
+
+pub const MAX_TEXT: usize = 4 << 20;
+
+const READ_COST: usize = 64;
+
 pub struct MapFiles {
     files: BTreeMap<String, String>,
     open: Cell<usize>,
+    left: Cell<usize>,
 }
 
 impl MapFiles {
     pub fn new(files: BTreeMap<String, String>) -> MapFiles {
-        MapFiles { files, open: Cell::new(0) }
+        MapFiles { files, open: Cell::new(0), left: Cell::new(MAX_TEXT) }
     }
 }
 
@@ -79,8 +141,12 @@ impl Files for MapFiles {
         let key = path.to_string_lossy();
         let open = OpenFile::open(&self.open).ok_or_else(|| format!("open() \"{key}\" {}", config::TOO_MANY_OPEN))?;
         match self.files.get(key.as_ref()) {
-            Some(text) => Ok((text.clone().into_bytes(), open)),
-            None => Err(format!("open() \"{key}\" failed (2: No such file or directory)")),
+            Some(text) => {
+                let left = self.left.get().checked_sub(text.len().saturating_add(READ_COST)).ok_or_else(|| format!("the configuration with \"{key}\" {}", config::TOO_LARGE))?;
+                self.left.set(left);
+                Ok((text.clone().into_bytes(), open))
+            }
+            None => Err(format!("file \"{key}\" was not given")),
         }
     }
 
@@ -94,6 +160,27 @@ impl Files for MapFiles {
         let pattern = pattern.to_str()?;
         Some(self.files.keys().filter(|p| glob_match(pattern, p)).map(PathBuf::from).collect())
     }
+
+    fn complete(&self) -> bool { false }
+
+    fn deepest(&self) -> usize { MAX_NESTED }
+}
+
+pub struct Page<'a>(pub &'a MapFiles);
+
+impl Host for Page<'_> {
+    fn asks_system(&self) -> bool { false }
+    fn root(&self) -> bool { true }
+    fn cpus(&self) -> usize { 1 }
+    fn page_size(&self) -> u64 { 4096 }
+    fn cacheline(&self) -> u64 { 64 }
+    fn hostname(&self) -> Option<String> { None }
+    fn user(&self, _: &str) -> std::io::Result<u32> { Err(std::io::ErrorKind::Unsupported.into()) }
+    fn group(&self, _: &str) -> std::io::Result<u32> { Err(std::io::ErrorKind::Unsupported.into()) }
+    fn resolve(&self, _: &str, _: u16) -> std::io::Result<Vec<SocketAddr>> { Err(std::io::ErrorKind::Unsupported.into()) }
+    fn addrinfo(&self, _: &str) -> Vec<IpAddr> { Vec::new() }
+    fn trial_map(&self, _: usize) -> Result<Box<dyn core::any::Any>, String> { Ok(Box::new(())) }
+    fn files(&self) -> &dyn Files { self.0 }
 }
 
 pub fn glob_match(pattern: &str, path: &str) -> bool {
@@ -107,17 +194,35 @@ pub fn glob_match(pattern: &str, path: &str) -> bool {
 }
 
 fn name_match(p: &[char], s: &[char]) -> bool {
-    match p.first() {
-        None => s.is_empty(),
-        Some('*') => (0..=s.len()).any(|i| name_match(&p[1..], &s[i..])),
-        Some('?') => !s.is_empty() && name_match(&p[1..], &s[1..]),
-        Some('[') => match class(&p[1..]) {
-            Some((matches, rest)) => !s.is_empty() && matches(s[0]) && name_match(rest, &s[1..]),
-            None => s.first() == Some(&'[') && name_match(&p[1..], &s[1..]),
-        },
-        Some('\\') if p.len() > 1 => s.first() == Some(&p[1]) && name_match(&p[2..], &s[1..]),
-        Some(c) => s.first() == Some(c) && name_match(&p[1..], &s[1..]),
+    let (mut i, mut k, mut star) = (0, 0, None);
+    loop {
+        if p.get(i) == Some(&'*') {
+            star = Some((i + 1, k));
+            i += 1;
+            continue;
+        }
+        if i == p.len() && k == s.len() { return true; }
+        if let Some(next) = s.get(k).and_then(|&c| one_match(&p[i..], c)) {
+            (i, k) = (i + next, k + 1);
+            continue;
+        }
+        let Some((after, from)) = star.filter(|&(_, from)| from < s.len()) else { return false };
+        star = Some((after, from + 1));
+        (i, k) = (after, from + 1);
     }
+}
+
+fn one_match(p: &[char], c: char) -> Option<usize> {
+    let (ok, used) = match p.first()? {
+        '?' => (true, 1),
+        '[' => match class(&p[1..]) {
+            Some((matches, rest)) => (matches(c), p.len() - rest.len()),
+            None => (c == '[', 1),
+        },
+        '\\' if p.len() > 1 => (c == p[1], 2),
+        &own => (c == own, 1),
+    };
+    ok.then_some(used)
 }
 
 type Class<'a> = (Box<dyn Fn(char) -> bool + 'a>, &'a [char]);
@@ -302,20 +407,39 @@ fn parse_files(files_json: &str, main: &str) -> Result<Vec<Directive>, String> {
     config::parse(&text, Path::new(main), &files)
 }
 
+fn said_json(said: &Said) -> String {
+    let (file, line) = said.at.as_ref().map_or((None, None), |(file, line)| (Some(file.as_str()), usize::try_from(*line).ok()));
+    format!("{{\"message\":{},{}}}", quote(&said.message), at_json(file, line))
+}
+
+fn check_files(files_json: &str, main: &str) -> Result<report::Report, String> {
+    let map = read_files(files_json).ok_or("files must be an object that maps paths to text")?;
+    let files = MapFiles::new(map);
+    let (text, _open) = files.read(Path::new(main))?;
+    Ok(report::check(&text, Path::new(main), &files, &Page(&files)))
+}
+
 pub fn check_json(files_json: &str, main: &str) -> String {
-    let checked = match parse_files(files_json, main) {
-        Ok(list) => check::check(&list),
-        Err(e) => check::Checked { error: Some(e), notes: Vec::new() },
-    };
-    let notes: Vec<String> = checked
+    let report = check_files(files_json, main).unwrap_or_else(|e| report::Report { included: 0, wrapped: false, error: Some(Said { message: e, at: None }), notes: Vec::new(), ignored: Vec::new(), warnings: Vec::new(), conflicts: Vec::new(), refused: true });
+    let notes: Vec<String> = report
         .notes
         .iter()
-        .map(|(at, note)| {
-            let (file, line) = split_at(at);
-            format!("{{\"message\":{},{}}}", quote(note), at_json(file, line))
+        .map(|n| {
+            let (file, line) = split_at(&n.at);
+            format!("{{\"message\":{},{}}}", quote(&n.what), at_json(file, line))
         })
         .collect();
-    format!("{{\"error\":{},\"notes\":[{}]}}", checked.error.as_deref().map_or("null".into(), error_body), notes.join(","))
+    let list = |said: &[Said]| said.iter().map(said_json).collect::<Vec<_>>().join(",");
+    format!(
+        "{{\"error\":{},\"notes\":[{}],\"warnings\":[{}],\"ignored\":[{}],\"conflicts\":[{}],\"refused\":{},\"wrapped\":{}}}",
+        report.error.as_ref().map_or("null".into(), said_json),
+        notes.join(","),
+        list(&report.warnings),
+        list(&report.ignored),
+        list(&report.conflicts),
+        report.refused,
+        report.wrapped
+    )
 }
 
 pub fn parse_json(files_json: &str, main: &str) -> String {
@@ -406,6 +530,10 @@ pub fn version_json() -> String {
 mod tests {
     use super::*;
 
+    fn answer(error: &str, notes: &str, refused: bool) -> String {
+        format!(r#"{{"error":{error},"notes":[{notes}],"warnings":[],"ignored":[],"conflicts":[],"refused":{refused},"wrapped":false}}"#)
+    }
+
     fn files(list: &[&str]) -> MapFiles {
         MapFiles::new(list.iter().map(|p| (p.to_string(), String::new())).collect())
     }
@@ -414,7 +542,7 @@ mod tests {
     fn a_directive_over_several_lines_is_given_the_line_of_its_first_word() {
         let conf = "{\"m\":\"http\\n{\\n listen\\n 80\\n ;\\n}\\n\"}";
         assert_eq!(parse_json(conf, "m"), "{\"directives\":[{\"name\":\"http\",\"args\":[],\"block\":[{\"name\":\"listen\",\"args\":[\"80\"],\"block\":null,\"at\":{\"file\":\"m\",\"line\":3}}],\"at\":{\"file\":\"m\",\"line\":1}}]}");
-        assert_eq!(check_json(conf, "m"), "{\"error\":{\"message\":\"\\\"listen\\\" directive is not allowed here\",\"file\":\"m\",\"line\":3},\"notes\":[]}");
+        assert_eq!(check_json(conf, "m"), answer(r#"{"message":"\"listen\" directive is not allowed here","file":"m","line":3}"#, "", true));
     }
 
     fn glob(f: &MapFiles, pattern: &str) -> Vec<String> {
@@ -460,10 +588,10 @@ mod tests {
     }
 
     #[test]
-    fn reading_a_missing_path_fails_like_open() {
+    fn a_path_outside_the_given_files_is_not_given() {
         let f = files(&["a.conf"]);
         assert!(f.read(Path::new("a.conf")).is_ok());
-        assert_eq!(f.read(Path::new("b.conf")).err().unwrap(), "open() \"b.conf\" failed (2: No such file or directory)");
+        assert_eq!(f.read(Path::new("b.conf")).err().unwrap(), "file \"b.conf\" was not given");
     }
 
     fn object(list: &[(String, String)]) -> String {
@@ -500,24 +628,24 @@ mod tests {
         for (json, opened, file, line) in loops {
             let error = format!(r#"{{"message":"open() \"{opened}\" failed (24: Too many open files)","file":"{file}","line":{line}}}"#);
             assert_eq!(parse_json(&json, "nginx.conf"), format!(r#"{{"error":{error}}}"#));
-            assert_eq!(check_json(&json, "nginx.conf"), format!(r#"{{"error":{error},"notes":[]}}"#));
-            assert_eq!(checked("events { }\n"), r#"{"error":null,"notes":[]}"#);
+            assert_eq!(check_json(&json, "nginx.conf"), answer(&error, "", true));
+            assert_eq!(checked("events { }\n"), answer("null", "", false));
         }
     }
 
     #[test]
     fn a_chain_of_includes_reads_up_to_the_limit() {
         for n in [1, 10, MAX_OPEN_FILES] {
-            assert_eq!(check_json(&chain(n), "f0.conf"), r#"{"error":null,"notes":[]}"#);
+            assert_eq!(check_json(&chain(n), "f0.conf"), answer("null", "", false));
         }
         assert!(check_json(&chain(MAX_OPEN_FILES + 1), "f0.conf").contains("(24: Too many open files)"));
     }
 
     #[test]
     fn many_files_side_by_side_are_not_limited() {
-        let mut list: Vec<(String, String)> = (0..MAX_OPEN_FILES * 4).map(|i| (format!("conf.d/{i}.conf"), "server { }\n".to_string())).collect();
-        list.push(("nginx.conf".into(), "events { }\nhttp {\ninclude conf.d/*.conf;\n}\n".into()));
-        assert_eq!(check_json(&object(&list), "nginx.conf"), r#"{"error":null,"notes":[]}"#);
+        let mut list: Vec<(String, String)> = (0..MAX_OPEN_FILES * 4).map(|i| (format!("conf.d/{i}.conf"), format!("server {{ listen 127.0.0.1:{}; }}\n", 1000 + i))).collect();
+        list.push(("nginx.conf".into(), "events { worker_connections 1024; }\nhttp {\ninclude conf.d/*.conf;\n}\n".into()));
+        assert_eq!(check_json(&object(&list), "nginx.conf"), answer("null", "", false));
     }
 
     #[test]
@@ -549,11 +677,11 @@ mod tests {
         let json = r#"{"nginx.conf":"events {}\ninclude missing.conf;\n"}"#;
         assert_eq!(
             parse_json(json, "nginx.conf"),
-            r#"{"error":{"message":"open() \"missing.conf\" failed (2: No such file or directory)","file":"nginx.conf","line":2}}"#
+            r#"{"error":{"message":"file \"missing.conf\" was not given","file":"nginx.conf","line":2}}"#
         );
         assert_eq!(
             parse_json("{}", "nginx.conf"),
-            r#"{"error":{"message":"open() \"nginx.conf\" failed (2: No such file or directory)","file":null,"line":null}}"#
+            r#"{"error":{"message":"file \"nginx.conf\" was not given","file":null,"line":null}}"#
         );
     }
 
@@ -565,53 +693,101 @@ mod tests {
     fn check_gives_the_first_refusal_twinx_check_gives() {
         assert_eq!(
             checked("events { }\nhttp {\nproxy_timeout 1s;\n}"),
-            r#"{"error":{"message":"\"proxy_timeout\" directive is not allowed here","file":"t.conf","line":3},"notes":[]}"#
+            answer(r#"{"message":"\"proxy_timeout\" directive is not allowed here","file":"t.conf","line":3}"#, "", true)
         );
         assert_eq!(
             checked("events { }\nstream {\nserver {\nlisten 1;\nuserid_p3p x;\n}\n}"),
-            r#"{"error":{"message":"\"userid_p3p\" directive is not allowed here","file":"t.conf","line":5},"notes":[]}"#
+            answer(r#"{"message":"\"userid_p3p\" directive is not allowed here","file":"t.conf","line":5}"#, "", true)
         );
         assert_eq!(
             checked("events { }\nmail {\nserver {\nlisten 1;\nprotocol;\n}\n}"),
-            r#"{"error":{"message":"invalid number of arguments in \"protocol\" directive","file":"t.conf","line":5},"notes":[]}"#
+            answer(r#"{"message":"invalid number of arguments in \"protocol\" directive","file":"t.conf","line":5}"#, "", true)
         );
         assert_eq!(
             checked("events { }\nstream {\nserver {\nlisten 1;\nproxy_timeout;\n}\n}"),
-            r#"{"error":{"message":"invalid number of arguments in \"proxy_timeout\" directive","file":"t.conf","line":5},"notes":[]}"#
+            answer(r#"{"message":"invalid number of arguments in \"proxy_timeout\" directive","file":"t.conf","line":5}"#, "", true)
         );
         assert_eq!(
             checked("events { }\nhttp {\nserver {\nlocation / {\nmap $a $b { }\n}\n}\n}"),
-            r#"{"error":{"message":"\"map\" directive is not allowed here","file":"t.conf","line":5},"notes":[]}"#
+            answer(r#"{"message":"\"map\" directive is not allowed here","file":"t.conf","line":5}"#, "", true)
         );
     }
 
     #[test]
     fn check_notes_what_twinx_does_not_implement_in_order() {
-        let text = "http {\nmore_set_headers \"X: y\";\nserver {\nlisten 127.0.0.1:8080;\nmodsecurity on;\nlocation / {\ncontent_by_lua_block { ngx.say(\"}\") }\naccess_by_lua_file x.lua;\n}\nlocation /p { proxy_pass http://late.invalid; }\n}\n}\n";
+        let text = "events { } http {\nmore_set_headers \"X: y\";\nserver {\nlisten 127.0.0.1:8080;\nmodsecurity on;\nlocation / {\ncontent_by_lua_block { ngx.say(\"}\") }\naccess_by_lua_file x.lua;\n}\nlocation /p { proxy_pass http://late.invalid; }\n}\n}\n";
         assert_eq!(
             checked(text),
-            concat!(
-                r#"{"error":null,"notes":["#,
+            answer("null", concat!(
                 r#"{"message":"unknown directive \"more_set_headers\", perhaps from a third-party module","file":"t.conf","line":2},"#,
                 r#"{"message":"unknown directive \"modsecurity\", perhaps from a third-party module","file":"t.conf","line":5},"#,
                 r#"{"message":"\"content_by_lua_block\" is Lua (lua-nginx-module), which twinx does not run","file":"t.conf","line":7},"#,
-                r#"{"message":"\"access_by_lua_file\" is Lua (lua-nginx-module), which twinx does not run","file":"t.conf","line":8}"#,
-                r#"]}"#
-            )
+                r#"{"message":"\"access_by_lua_file\" is Lua (lua-nginx-module), which twinx does not run","file":"t.conf","line":8},"#,
+                r#"{"message":"host \"late.invalid\" not resolved","file":"t.conf","line":10}"#
+            ), true)
         );
         let text = "events { }\nstream {\nssl_ech_file x;\nserver {\nlisten 127.0.0.1:9000;\nproxy_pass 127.0.0.1:9001;\n}\n}\nmail {\nauth_http 127.0.0.1:9002;\nserver {\nlisten 127.0.0.1:2525;\nprotocol smtp;\n}\n}\nhttp { server { listen 127.0.0.1:8080; } }\n";
         assert_eq!(
             checked(text),
-            r#"{"error":null,"notes":[{"message":"\"ssl_ech_file\" directive is not supported by twinx: it needs ECH keys","file":"t.conf","line":3}]}"#
+            answer("null", r#"{"message":"\"ssl_ech_file\" directive is not supported by twinx: it needs ECH keys","file":"t.conf","line":3}"#, false)
         );
     }
 
     #[test]
-    fn check_passes_parse_errors_through() {
+    fn an_include_that_was_not_given_is_a_note() {
         assert_eq!(
-            check_json(r#"{"nginx.conf":"events {}\ninclude missing.conf;\n"}"#, "nginx.conf"),
-            r#"{"error":{"message":"open() \"missing.conf\" failed (2: No such file or directory)","file":"nginx.conf","line":2},"notes":[]}"#
+            check_json(r#"{"nginx.conf":"events {}\ninclude missing.conf;\ninclude conf.d/*;\n"}"#, "nginx.conf"),
+            answer("null", concat!(
+                r#"{"message":"include \"missing.conf\" not read: file \"missing.conf\" was not given","file":"nginx.conf","line":2},"#,
+                r#"{"message":"include \"conf.d/*\" not read: no matching file was given","file":"nginx.conf","line":3}"#
+            ), false)
         );
+        assert_eq!(check_json("{}", "a.conf"), answer(r#"{"message":"file \"a.conf\" was not given","file":null,"line":null}"#, "", true));
+    }
+
+    #[test]
+    fn warnings_ignored_parameters_and_conflicts_have_their_own_fields() {
+        let text = "server {\nlisten a.example:80 http2 accept_filter=x;\nserver_name n;\n}\nserver {\nlisten a.example:80;\nserver_name n;\n}\n";
+        assert_eq!(checked(text), concat!(
+            r#"{"error":null,"notes":[{"message":"host \"a.example\" not resolved","file":"t.conf","line":2},{"message":"host \"a.example\" not resolved","file":"t.conf","line":6}],"#,
+            r#""warnings":[{"message":"the \"listen ... http2\" directive is deprecated, use the \"http2\" directive instead","file":"t.conf","line":2}],"#,
+            r#""ignored":[{"message":"accept filters \"accept_filter=x\" are not supported on this platform, ignored","file":"t.conf","line":2}],"#,
+            r#""conflicts":[{"message":"conflicting server name \"n\" on a.example:80, ignored","file":"t.conf","line":5}],"refused":false,"wrapped":true}"#
+        ));
+    }
+
+    #[test]
+    fn a_duplicate_of_a_name_shows_the_name() {
+        for (text, message) in [
+            ("http { server { listen a.example:80; listen a.example:80; } }", "a duplicate listen a.example:80"),
+            ("http { server { listen a.example:80 bind; } server { listen a.example:80 bind; } }", "duplicate listen options for a.example:80"),
+            ("http { server { listen a.example default_server; } server { listen a.example default_server; } }", "a duplicate default server for a.example:80"),
+            ("stream { server { listen a.example:53; listen a.example:53; return x; } }", "duplicate \"a.example:53\" address and port pair"),
+            ("stream { server { listen a.example:53 default_server; return x; } server { listen a.example:53 default_server; return x; } }", "a duplicate default server for a.example:53"),
+            ("mail { auth_http 127.0.0.1:1; server { listen a.example:25; } server { listen a.example:25; } }", "duplicate \"a.example:25\" address and port pair"),
+        ] {
+            let got = checked(&format!("events {{ }} {text}"));
+            assert!(got.starts_with(&format!(r#"{{"error":{{"message":{},"file":"t.conf","line":1}}"#, quote(message))), "{got}");
+        }
+    }
+
+    #[test]
+    fn deep_nesting_and_multiplied_includes_are_errors() {
+        let nested = |n: usize| format!("{}{}", "a {\n".repeat(n), "}\n".repeat(n));
+        assert!(checked(&format!("events {{ }}\n{}", nested(MAX_NESTED))).starts_with(r#"{"error":null"#));
+        let deep = r#"{"error":{"message":"blocks are nested too deeply to be read here""#;
+        for n in [MAX_NESTED + 1, 100_000] { assert!(checked(&nested(n)).starts_with(deep)); }
+        let halves = object(&[("m".into(), "a {\n".repeat(MAX_NESTED - 1) + "include b;\n" + &"}\n".repeat(MAX_NESTED - 1)), ("b".into(), nested(2))]);
+        assert!(check_json(&halves, "m").starts_with(deep));
+        let text = |i: usize| if i == 40 { "a;\n".to_string() } else { format!("include f{};\ninclude f{};\n", i + 1, i + 1) };
+        let doubling = object(&(0..=40).map(|i| (format!("f{i}"), text(i))).collect::<Vec<_>>());
+        assert!(check_json(&doubling, "f0").contains("is too large to be read here"));
+    }
+
+    #[test]
+    fn many_stars_match_quickly() {
+        assert!(!glob_match(&format!("{}b", "*a".repeat(1000)), &"a".repeat(4000)));
+        assert!(glob_match(&"*a".repeat(1000), &"a".repeat(4000)) && glob_match("a**", "a") && !glob_match("a?*", "a"));
     }
 
     #[test]

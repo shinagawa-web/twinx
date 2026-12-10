@@ -1,6 +1,6 @@
 use super::*;
 
-pub fn conflicting_names(block: &[Directive], servers: &[ReadServer]) -> Vec<(String, String)> {
+pub fn conflicting_names(host: &dyn Host, block: &[Directive], servers: &[ReadServer]) -> Vec<(String, String)> {
     let blocks: Vec<&Directive> = block.iter().filter(|d| d.name == "server").collect();
     let names: Vec<Vec<String>> = blocks.iter().map(|d| {
         let given: Vec<&Directive> = d.block.iter().flatten().filter(|d| d.name == "server_name").collect();
@@ -15,6 +15,10 @@ pub fn conflicting_names(block: &[Directive], servers: &[ReadServer]) -> Vec<(St
     };
     let mut sockets: Vec<&(Socket, bool)> = Vec::new();
     for a in servers.iter().flat_map(|s| &s.sockets) { if !sockets.contains(&a) { sockets.push(a) } }
+    let written = |d: &Directive, addr: &Socket| {
+        let names = |l: &&Directive| l.name == "listen" && matches!((not_looked_up(host, &l.args[0]).and_then(|n| crate::addr::stand_in(host, n)), addr), (Some(ip), Socket::Inet(a)) if a.ip() == ip);
+        d.block.iter().flatten().find(names).map_or_else(|| addr.to_string(), |l| shown(host, &l.args[0], addr))
+    };
     let mut conflicts = Vec::new();
     for socket in sockets {
         let (addr, mut taken) = (&socket.0, HashMap::<(u8, String), usize>::new());
@@ -22,7 +26,7 @@ pub fn conflicting_names(block: &[Directive], servers: &[ReadServer]) -> Vec<(St
             for n in &names[i] {
                 let keys = keys(n);
                 if keys.iter().any(|k| taken.get(k).is_some_and(|&j| j != i)) {
-                    conflicts.push((blocks[i].at.clone(), format!("conflicting server name \"{n}\" on {addr}, ignored")));
+                    conflicts.push((blocks[i].at.clone(), format!("conflicting server name \"{n}\" on {}, ignored", written(blocks[i], addr))));
                     continue;
                 }
                 keys.into_iter().for_each(|k| { taken.entry(k).or_insert(i); });

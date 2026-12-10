@@ -1,5 +1,25 @@
 use crate::host::Host;
 
+const DENSE_BUCKETS: u64 = 1 << 16;
+
+enum Buckets {
+    Dense(Vec<u64>),
+    Sparse(std::collections::HashMap<u64, u64>, u64),
+}
+
+impl Buckets {
+    fn new(size: u64, start: u64) -> Buckets {
+        if size <= DENSE_BUCKETS { Buckets::Dense(vec![start; size as usize]) } else { Buckets::Sparse(Default::default(), start) }
+    }
+
+    fn at(&mut self, i: u64) -> &mut u64 {
+        match self {
+            Buckets::Dense(all) => &mut all[i as usize],
+            Buckets::Sparse(used, start) => used.entry(i).or_insert(*start),
+        }
+    }
+}
+
 pub fn hash_init(host: &dyn Host, name: &str, keys: &[Option<&str>], max: u64, bucket: u64) -> Result<Option<String>, String> {
     let mut warnings = Vec::new();
     hash_init_into(host, name, keys, max, bucket, &mut warnings)?;
@@ -21,8 +41,8 @@ pub fn hash_init_into(host: &dyn Host, name: &str, keys: &[Option<&str>], max: u
     let mut start = (nelts / (room / 16).max(1)).max(1);
     if max > 10000 && nelts > 0 && max / nelts < 100 { start = max - 1000 }
     let fits = |size: u64| {
-        let mut test = vec![0u64; size as usize];
-        hashed.iter().all(|&(k, e)| { let b = &mut test[(k % size) as usize]; *b += e; *b <= room })
+        let mut test = Buckets::new(size, 0);
+        hashed.iter().all(|&(k, e)| { let b = test.at(k % size); *b += e; *b <= room })
     };
     let size = match (start..=max).find(|&s| fits(s)) {
         Some(size) => size,
@@ -31,9 +51,9 @@ pub fn hash_init_into(host: &dyn Host, name: &str, keys: &[Option<&str>], max: u
             max
         }
     };
-    let mut test = vec![8u64; size as usize];
+    let mut test = Buckets::new(size, 8);
     for &(k, e) in &hashed {
-        let b = &mut test[(k % size) as usize];
+        let b = test.at(k % size);
         *b += e;
         if *b > 65536 - line { return Err(format!("could not build {name}, you should increase {name}_max_size: {max}")) }
     }

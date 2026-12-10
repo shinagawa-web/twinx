@@ -16,7 +16,7 @@ pub use crate::gzip::GZIP_PROXIED;
 use crate::host::Host;
 use crate::inherit::inherited;
 pub use crate::inherit::Inherit;
-use crate::listen::{LISTEN_VALUES, LISTEN_WORDS, listen, listen_addr, listen_name, listen_ports, listening, not_looked_up, so_keepalive, unchecked_host};
+use crate::listen::{LISTEN_VALUES, LISTEN_WORDS, listen, listen_addr, listen_name, listen_ports, listening, not_looked_up, shown, so_keepalive, unchecked_host};
 pub use crate::listen::{LISTEN_BACKLOG, Listening, SockOpts};
 use crate::location::{error_page, location, try_files};
 pub use crate::location::{ErrorPage, Fallback, Match, TryFiles};
@@ -881,7 +881,7 @@ pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut
                 b.journal.push(journal::Event::End(journal::Block::Http));
                 config.ignored = std::mem::take(&mut b.ignored);
                 config.warnings.append(&mut b.obsolete);
-                config.conflicts = conflicting_names(block, &config.servers);
+                config.conflicts = conflicting_names(b.host, block, &config.servers);
                 config.warnings.extend(numbers_and_maps(b.host, block)?);
                 config.warnings.extend(level_hashes(b.host, block)?);
                 variables_hash(b.host, block, false, &mut config.warnings)?;

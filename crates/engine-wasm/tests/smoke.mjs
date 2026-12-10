@@ -60,20 +60,23 @@ assert.deepEqual(engine.parse({ "nginx.conf": "http {\n" }, "nginx.conf").error,
   line: 2,
 });
 
+const clean = { error: null, notes: [], warnings: [], ignored: [], conflicts: [], refused: false, wrapped: false };
 assert.deepEqual(engine.check({ "t.conf": "events { }\nhttp {\nproxy_timeout 1s;\n}" }, "t.conf"), {
+  ...clean,
   error: { message: "\"proxy_timeout\" directive is not allowed here", file: "t.conf", line: 3 },
-  notes: [],
+  refused: true,
 });
 assert.deepEqual(
   engine.check(
     {
-      "nginx.conf": "http {\n    include conf.d/*.conf;\n}\n",
+      "nginx.conf": "events {} http {\n    include conf.d/*.conf;\n}\n",
       "conf.d/site.conf": "more_set_headers \"X: y\";\nserver {\n    listen 127.0.0.1:8080;\n    location / {\n        access_by_lua_file x.lua;\n    }\n}\n",
     },
     "nginx.conf",
   ),
   {
-    error: null,
+    ...clean,
+    refused: true,
     notes: [
       { message: "unknown directive \"more_set_headers\", perhaps from a third-party module", file: "conf.d/site.conf", line: 1 },
       { message: "\"access_by_lua_file\" is Lua (lua-nginx-module), which twinx does not run", file: "conf.d/site.conf", line: 5 },
@@ -84,8 +87,8 @@ assert.deepEqual(
 const looping = { "nginx.conf": "\ninclude nginx.conf;\ninclude nginx.conf;\n" };
 const tooMany = { message: "open() \"nginx.conf\" failed (24: Too many open files)", file: "nginx.conf", line: 2 };
 assert.deepEqual(engine.parse(looping, "nginx.conf"), { error: tooMany });
-assert.deepEqual(engine.check(looping, "nginx.conf"), { error: tooMany, notes: [] });
-assert.deepEqual(engine.check({ "nginx.conf": "events { }\n" }, "nginx.conf"), { error: null, notes: [] });
+assert.deepEqual(engine.check(looping, "nginx.conf"), { ...clean, error: tooMany, refused: true });
+assert.deepEqual(engine.check({ "nginx.conf": "events { }\n" }, "nginx.conf"), clean);
 
 const directives = engine.directives();
 const contexts = (name, module) => directives.find((d) => d.name === name && d.module === module).contexts;

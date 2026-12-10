@@ -2,6 +2,8 @@ use std::path::{Path, PathBuf};
 
 pub const TOO_MANY_OPEN: &str = "failed (24: Too many open files)";
 
+pub const TOO_LARGE: &str = "is too large to be read here";
+
 const FILE_BUFFER: usize = 4096;
 
 pub trait Files {
@@ -9,6 +11,7 @@ pub trait Files {
     fn bytes(&self, path: &Path, limit: Option<u64>) -> Result<Vec<u8>, Unread>;
     fn glob(&self, pattern: &Path) -> Option<Vec<PathBuf>>;
     fn complete(&self) -> bool { true }
+    fn deepest(&self) -> usize { usize::MAX }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -223,20 +226,20 @@ enum LineOf {
 
 fn read_lines(text: &[u8], file: &Path, dir: &Path, files: &impl Files, line_of: LineOf, notes: &mut Notes) -> (Parsed, Option<String>) {
     let mut parsed = Parsed::default();
-    let error = walk(text, FILE_BUFFER, file, dir, files, line_of, &mut parsed.directives, &mut parsed.read, notes).err();
+    let error = walk(text, FILE_BUFFER, 0, file, dir, files, line_of, &mut parsed.directives, &mut parsed.read, notes).err();
     (parsed, error)
 }
 
 pub fn read_parameter(text: &str, dir: &Path, files: &impl Files) -> (Parsed, Option<String>) {
     let mut parsed = Parsed::default();
-    let error = walk(text.as_bytes(), usize::MAX, Path::new("command line"), dir, files, LineOf::LastToken, &mut parsed.directives, &mut parsed.read, &mut Notes::default()).err();
+    let error = walk(text.as_bytes(), usize::MAX, 0, Path::new("command line"), dir, files, LineOf::LastToken, &mut parsed.directives, &mut parsed.read, &mut Notes::default()).err();
     (parsed, error)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn walk(text: &[u8], limit: usize, file: &Path, dir: &Path, files: &impl Files, line_of: LineOf, out: &mut Vec<Directive>, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<(), String> {
+fn walk(text: &[u8], limit: usize, depth: usize, file: &Path, dir: &Path, files: &impl Files, line_of: LineOf, out: &mut Vec<Directive>, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<(), String> {
     let mut stack: Vec<Vec<Directive>> = vec![Vec::new()];
-    let result = fill(text, limit, file, dir, files, line_of, &mut stack, read, notes);
+    let result = fill(text, limit, depth, file, dir, files, line_of, &mut stack, read, notes);
     while let Some(inner) = stack.pop() {
         match stack.last_mut() {
             Some(outer) => outer.last_mut().unwrap().block = Some(inner),
@@ -247,7 +250,7 @@ fn walk(text: &[u8], limit: usize, file: &Path, dir: &Path, files: &impl Files, 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fill(text: &[u8], limit: usize, file: &Path, dir: &Path, files: &impl Files, line_of: LineOf, stack: &mut Vec<Vec<Directive>>, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<(), String> {
+fn fill(text: &[u8], limit: usize, depth: usize, file: &Path, dir: &Path, files: &impl Files, line_of: LineOf, stack: &mut Vec<Vec<Directive>>, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<(), String> {
     let at = |line: usize| format!("{}:{}", file.display(), line);
     let mut toks = Vec::new();
     let split = tokenize(text, limit, &mut toks).map_err(|(msg, line)| format!("{msg} in {}", at(line)));
@@ -264,9 +267,10 @@ fn fill(text: &[u8], limit: usize, file: &Path, dir: &Path, files: &impl Files, 
                 if first.0 == "include" {
                     if tok == Tok::Open { return Err(format!("directive \"include\" is not terminated by \";\" in {here}")); }
                     if words.len() != 1 { return Err(format!("invalid number of arguments in \"include\" directive in {here}")); }
-                    include(&words.pop().unwrap().0, dir, &here, files, line_of, stack.last_mut().unwrap(), read, notes)?;
+                    include(&words.pop().unwrap().0, depth + stack.len() - 1, dir, &here, files, line_of, stack.last_mut().unwrap(), read, notes)?;
                     continue;
                 }
+                if tok == Tok::Open && depth + stack.len() > files.deepest() { return Err(format!("blocks are nested too deeply to be read here in {here}")); }
                 let d = Directive {
                     name: first.0,
                     args: words.drain(..).map(|w| w.0).collect(),
@@ -327,7 +331,7 @@ impl Notes {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn include(name: &str, dir: &Path, at: &str, source: &impl Files, line_of: LineOf, out: &mut Vec<Directive>, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<(), String> {
+fn include(name: &str, depth: usize, dir: &Path, at: &str, source: &impl Files, line_of: LineOf, out: &mut Vec<Directive>, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<(), String> {
     let path = dir.join(name);
     let files = if path.to_string_lossy().contains(['*', '?', '[']) {
         match source.glob(&path) {
@@ -340,11 +344,11 @@ fn include(name: &str, dir: &Path, at: &str, source: &impl Files, line_of: LineO
     for file in files {
         let (text, _open) = match source.read(&file) {
             Ok(read) => read,
-            Err(e) if notes.analyzing() && !e.ends_with(TOO_MANY_OPEN) => { notes.note(at, format!("include \"{}\" not read: {e}", file.display())); continue }
+            Err(e) if notes.analyzing() && !e.ends_with(TOO_MANY_OPEN) && !e.ends_with(TOO_LARGE) => { notes.note(at, format!("include \"{}\" not read: {e}", file.display())); continue }
             Err(e) => return Err(format!("{e} in {at}")),
         };
         read.push((file.clone(), text.clone()));
-        walk(&text, FILE_BUFFER, &file, dir, source, line_of, out, read, notes)?;
+        walk(&text, FILE_BUFFER, depth, &file, dir, source, line_of, out, read, notes)?;
     }
     Ok(())
 }
