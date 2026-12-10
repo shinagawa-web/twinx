@@ -120,8 +120,11 @@ sub refused {
 	my ($t, $block, $lines) = @_;
 	my $d = $t->testdir();
 
+	my $globals = $block eq 'http'
+		? '%%TEST_GLOBALS_HTTP%%' : '%%TEST_GLOBALS_STREAM%%';
+
 	$t->write_file_expand('test.conf',
-		"%%TEST_GLOBALS%%\nevents { }\n$block { $lines }\n");
+		"%%TEST_GLOBALS%%\nevents { }\n$block {\n$globals\n$lines }\n");
 
 	my $pid = fork();
 	die "Unable to fork(): $!\n" unless defined $pid;
