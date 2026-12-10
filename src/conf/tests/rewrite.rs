@@ -114,3 +114,13 @@ fn user_names_same_on_reload_and_in_parallel_and_gone_without_the_set() {
         assert!(without.unwrap_err().contains(&format!("unknown \"{name}\" variable")));
     }
 }
+
+#[test]
+fn if_and_limit_except_hold_levels_of_their_own_kind() {
+    let inner: Arc<LevelOf<kind::Plain>> = Arc::default();
+    let op = OpOf::If(Condition::Var(Template::default()), vec![OpOf::Break], Arc::clone(&inner), Written::default());
+    let level = LevelOf::<kind::Plain> { script: vec![op], limit_except: Some((Vec::new(), Arc::clone(&inner), Written::default())), ..Default::default() };
+    let copy = level.clone();
+    assert!(matches!(&copy.script[..], [OpOf::If(_, body, l, _)] if matches!(body[..], [OpOf::Break]) && Arc::ptr_eq(l, &inner)));
+    assert!(Arc::ptr_eq(&copy.limit_except.unwrap().1, &inner));
+}
