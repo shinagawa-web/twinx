@@ -46,14 +46,14 @@ my @cases;
 for my $m (qw/proxy fastcgi scgi uwsgi/) {
 	for my $kind (@kinds) {
 		my ($name, $set, $message) = @$kind;
-		push @cases, ["$m, $name, in location", location("${m}_$set;"), sprintf($message, $m) . " in $f:10"];
+		push @cases, ["$m, $name, in location", in_location("${m}_$set;"), sprintf($message, $m) . " in $f:10"];
 	}
-	push @cases, ["$m, one buffer, in http", http("${m}_buffers 1 4k;"), sprintf($two, $m) . " in $f:8"];
-	push @cases, ["$m, one buffer, in server", server("${m}_buffers 1 4k;"), sprintf($two, $m) . " in $f:8"];
+	push @cases, ["$m, one buffer, in http", in_http("${m}_buffers 1 4k;"), sprintf($two, $m) . " in $f:8"];
+	push @cases, ["$m, one buffer, in server", in_server("${m}_buffers 1 4k;"), sprintf($two, $m) . " in $f:8"];
 }
 
 push @cases, (
-	['proxy, one buffer, in an included file', location('include buffers.conf;'),
+	['proxy, one buffer, in an included file', in_location('include buffers.conf;'),
 		sprintf($two, 'proxy') . " in $f:10"],
 	['proxy, one buffer, http in an included file', "events { }\ninclude http.conf;\n\n",
 		sprintf($two, 'proxy') . " in $d/http.conf:7"],
@@ -62,25 +62,25 @@ push @cases, (
 		sprintf($two, 'proxy') . " in $f:5"],
 	['proxy, one buffer, all on one line', "events { }\nhttp { server { proxy_buffers 1 4k; } }\n",
 		sprintf($two, 'proxy') . " in $f:2"],
-	['large pool, in http', http('connection_pool_size 16k;'), "$pool in $f:8"],
-	['large pool, in server', server('connection_pool_size 16k;'), "$pool in $f:8"],
-	['small header buffers, in server', server('large_client_header_buffers 4 256;'), "$pool in $f:8"],
-	['large pool, in an included file', server('include pool.conf;'), "$pool in $f:8"],
+	['large pool, in http', in_http('connection_pool_size 16k;'), "$pool in $f:8"],
+	['large pool, in server', in_server('connection_pool_size 16k;'), "$pool in $f:8"],
+	['small header buffers, in server', in_server('large_client_header_buffers 4 256;'), "$pool in $f:8"],
+	['large pool, in an included file', in_server('include pool.conf;'), "$pool in $f:8"],
 );
 
 $t->plan(scalar @cases);
 
 is(refused($t, $_->[1]), $_->[2], $_->[0]) for @cases;
 
-sub http {
+sub in_http {
 	return "events { }\nhttp {\n    $_[0]\n    server {\n        listen 127.0.0.1:8080;\n    }\n\n}\n\n";
 }
 
-sub server {
+sub in_server {
 	return "events { }\nhttp {\n    server {\n        listen 127.0.0.1:8080;\n        $_[0]\n    }\n\n}\n\n";
 }
 
-sub location {
+sub in_location {
 	return "events { }\nhttp {\n    server {\n        listen 127.0.0.1:8080;\n        location / {\n"
 		. "            $_[0]\n        }\n    }\n\n}\n\n";
 }
