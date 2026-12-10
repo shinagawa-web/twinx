@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use crate::tls_names::conf_commands;
-pub use twinx_engine::tls::{BUILTIN, Ocsp, SessionOptions, Stapling};
+pub use crate::tls::{BUILTIN, Ocsp, SessionOptions, Stapling};
 
 pub enum Load {
     Dhparam(PathBuf),
