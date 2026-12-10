@@ -14,7 +14,10 @@ use tokio::task::JoinHandle;
 
 use crate::body::{Body, Buffers, Came, Sizes};
 use crate::coding::Coder;
-use crate::conf::{Condition, Config, CookieFlags, CookiePattern, CookieRewrite, Fallback, Flag, Level, LevelMethods, Match, Op, Proxy, Rewrite, Server, ServerName, SslToMethods, TryFiles};
+use crate::conf::{Condition, Config, CookieFlags, CookiePattern, CookieRewrite, Fallback, Flag, Level, LevelMethods, Match, Op, Proxy, Rewrite, Server, SslToMethods, TryFiles};
+use crate::conf::kind::{Kind, Runtime};
+use twinx_engine::conf::{ConfigOf, LevelOf, ServerOf};
+use twinx_engine::route;
 use crate::vars::{Evaluate, Part, Render, Template};
 use crate::expires;
 use crate::shm::{Counted, Phase, Stat};
@@ -5238,7 +5241,7 @@ fn http11(line: &str) -> bool {
     line.rsplit(' ').next().and_then(|v| http_version(v).ok()).is_some_and(|v| v.1 >= 1)
 }
 
-fn parse(r: &mut Request, head: &[u8], level: &Level, h2: bool) -> Result<(), u16> {
+fn parse<K: Kind>(r: &mut Request, head: &[u8], level: &LevelOf<K>, h2: bool) -> Result<(), u16> {
     let text = std::str::from_utf8(head).map_or_else(|_| Cow::Owned(crate::vars::text(head)), Cow::Borrowed);
     let mut lines = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l));
     r.line = lines.next().unwrap_or_default().to_string();
@@ -5289,7 +5292,7 @@ fn parse(r: &mut Request, head: &[u8], level: &Level, h2: bool) -> Result<(), u1
     Ok(())
 }
 
-fn header_line<'a>(line: &'a str, level: &Level) -> Result<Option<(&'a str, &'a str)>, u16> {
+fn header_line<'a, K: Kind>(line: &'a str, level: &LevelOf<K>) -> Result<Option<(&'a str, &'a str)>, u16> {
     let (name, value) = line.split_once(':').ok_or(400u16)?;
     if name.is_empty() || name.bytes().any(|c| c <= 0x20 || c == 0x7f) || value.bytes().any(|c| c == b'\r' || c == 0) { return Err(400); }
     let valid = name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || (c == b'_' && level.underscores_in_headers));
@@ -5346,61 +5349,35 @@ fn name_captures(r: &mut Request, captures: Vec<(String, String)>) {
 }
 
 pub fn server<'a>(config: &'a Config, listen: SocketAddr, host: Option<&str>) -> (&'a Server, Vec<(String, String)>) {
-    named(config, listen, host).map_or_else(|| (default_server(config, listen), Vec::new()), |(s, _, c)| (s, c))
+    route::server(config, &listen, host)
 }
 
-pub fn named<'a>(config: &'a Config, listen: SocketAddr, host: Option<&str>) -> Option<(&'a Server, &'a ServerName, Vec<(String, String)>)> {
-    name_search(config.servers.iter().filter(|s| s.listen.contains(&listen)).map(|s| (s, &s.names[..])), host)
-}
-
-pub fn name_search<'a, T: Copy>(on: impl Iterator<Item = (T, &'a [ServerName])> + Clone, host: Option<&str>) -> Option<(T, &'a ServerName, Vec<(String, String)>)> {
-    let on = || on.clone();
-    let host = host.unwrap_or_default();
-    let mut best: Option<(u8, std::cmp::Reverse<usize>, T, &ServerName)> = None;
-    for (s, n) in on().flat_map(|(s, names)| names.iter().map(move |n| (s, n))) {
-        let found = match n {
-            ServerName::Exact(name) => (name == host).then_some((0, 0)),
-            ServerName::Leading(suffix) => (host.len() > suffix.len() && host.ends_with(suffix.as_str())).then_some((1, suffix.len())),
-            ServerName::Trailing(prefix) => (host.len() > prefix.len() && host.starts_with(prefix.as_str())).then_some((2, prefix.len())),
-            ServerName::Regex(_) => None,
-        };
-        let found = found.map(|(rank, len)| (rank, std::cmp::Reverse(len), s, n));
-        if found.as_ref().is_some_and(|f| best.as_ref().is_none_or(|b| (f.0, f.1) < (b.0, b.1))) { best = found; }
-    }
-    if let Some((_, _, s, n)) = best { return Some((s, n, Vec::new())); }
-    on().flat_map(|(s, names)| names.iter().map(move |n| (s, n))).find_map(|(s, n)| match n {
-        ServerName::Regex(re) => re.captures(host).map(|c| (s, n, re.capture_names().enumerate().flat_map(|(i, name)| { let v = c.get(i).map_or("", |m| m.as_str()); [Some(i.to_string()), name.map(String::from)].into_iter().flatten().map(move |n| (n, v.to_string())) }).collect())),
-        _ => None,
-    })
-}
-
-pub fn route<'a>(config: &'a Config, listen: SocketAddr, head: &str) -> Result<(&'a Server, Option<usize>, Request), u16> {
-    let default = default_server(config, listen);
+pub fn route<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr, local: SocketAddr, head: &str) -> Result<(&'a ServerOf<K>, Option<usize>, Request), u16> {
+    let default = route::default_server(config, listen);
     let mut r = Request {
         method: String::new(), uri: String::new(), target: String::new(), line: String::new(), headers: Vec::new(), host: None,
-        server_name: default.name.clone(), peer: SocketAddr::from(([127, 0, 0, 1], 1)), local: listen, started: crate::clock::Stamp::now(),
+        server_name: default.name.clone(), peer: SocketAddr::from(([127, 0, 0, 1], 1)), local, started: crate::clock::Stamp::now(),
         pipelined: false, connected: Instant::now(), requests: 1, length: head.len(), body: Vec::new(), body_file: None,
         upstream_past: None, upstream: Vec::new(), captures: Vec::new(), shared: Default::default(), ssl: None,
     };
     parse(&mut r, head.as_bytes(), &default.level, false)?;
-    let (server, captures) = server(config, listen, r.host.as_deref());
+    let (server, captures) = route::server(config, listen, r.host.as_deref());
     name_captures(&mut r, captures);
     r.server_name = server.name.clone();
-    let mut search = Search { found: None, regex: None };
-    search.level(&server.locations, &server.children, &r.uri);
-    if let Some(Match::Regex(re)) = search.regex.map(|i| &server.locations[i].kind) {
-        if let Some(caps) = re.captures(&crate::vars::bytes(&r.uri)) { r.set_byte_captures(re, &caps); }
-    }
-    Ok((server, search.found, r))
+    let found = relocated(server, &r);
+    Ok((server, found, r))
 }
 
-pub fn relocated(server: &Server, r: &Request) -> Option<usize> {
-    let mut search = Search { found: None, regex: None };
-    search.level(&server.locations, &server.children, &r.uri);
-    if let Some(Match::Regex(re)) = search.regex.map(|i| &server.locations[i].kind) {
-        if let Some(caps) = re.captures(&crate::vars::bytes(&r.uri)) { r.set_byte_captures(re, &caps); }
+pub fn relocated<K: Kind>(server: &ServerOf<K>, r: &Request) -> Option<usize> {
+    let (_, found, regex) = route::search(server, &r.uri);
+    location_captures(server, regex, r, &r.uri);
+    found
+}
+
+fn location_captures<K: Kind>(server: &ServerOf<K>, regex: Option<usize>, r: &Request, uri: &str) {
+    if let Some(Match::Regex(re)) = regex.map(|i| &server.locations[i].kind) {
+        if let Some(caps) = re.captures(&crate::vars::bytes(uri)) { r.set_byte_captures(re, &caps); }
     }
-    search.found
 }
 
 pub fn http2(config: &Config, listen: SocketAddr, server: &Server) -> bool {
@@ -5408,8 +5385,7 @@ pub fn http2(config: &Config, listen: SocketAddr, server: &Server) -> bool {
 }
 
 pub fn default_server(config: &Config, listen: SocketAddr) -> &Server {
-    let on = || config.servers.iter().filter(|s| s.listen.contains(&listen));
-    on().find(|s| s.defaults.contains(&listen)).or_else(|| on().next()).unwrap_or(&config.servers[0])
+    route::default_server(config, &listen)
 }
 
 fn head_from(config: &Config, listen: SocketAddr, number: u64, connected: Instant) -> Instant {
@@ -5441,70 +5417,17 @@ fn keepalive(r: &Request) -> bool {
     said.unwrap_or(http11)
 }
 
-type Found<'a> = (&'a str, &'a Level, bool);
+type Found<'a> = route::Found<'a, Runtime>;
 
 fn located<'a>(server: &'a Server, r: &Request, uri: &str) -> Found<'a> {
-    let (found, regex) = search(server, uri);
-    if let Some(Match::Regex(re)) = regex.map(|i| &server.locations[i].kind) {
-        if let Some(caps) = re.captures(&crate::vars::bytes(uri)) { r.set_byte_captures(re, &caps); }
-    }
-    (found.0, limited(found.1, r).unwrap_or(found.1), found.2)
-}
-
-pub fn limited<'a>(level: &'a Level, r: &Request) -> Option<&'a Level> {
-    level.limit_except.as_ref().filter(|(methods, ..)| !methods.contains(&r.method)).map(|(_, l, _)| &**l)
+    let (found, _, regex) = route::search(server, uri);
+    location_captures(server, regex, r, uri);
+    (found.0, route::limited(found.1, &r.method).unwrap_or(found.1), found.2)
 }
 
 #[cfg(test)]
 fn location<'a>(server: &'a Server, uri: &str) -> Found<'a> {
-    search(server, uri).0
-}
-
-fn search<'a>(server: &'a Server, uri: &str) -> (Found<'a>, Option<usize>) {
-    let mut search = Search { found: None, regex: None };
-    let redirect = search.level(&server.locations, &server.children, uri) == Ended::Redirect;
-    let found = search.found.map_or(("", &server.level, false), |i| (server.locations[i].path.as_str(), &server.locations[i].level, redirect));
-    (found, search.regex)
-}
-
-#[derive(PartialEq)]
-enum Ended { Exact, Redirect, Other }
-
-struct Search { found: Option<usize>, regex: Option<usize> }
-
-impl Search {
-    fn level(&mut self, locs: &[crate::conf::Location], inside: &[usize], uri: &str) -> Ended {
-        let (mut equal, mut redirect, mut longest) = (false, None, None::<usize>);
-        for &i in inside {
-            let l = &locs[i];
-            if l.path == uri {
-                if matches!(l.kind, Match::Exact) {
-                    self.found = Some(i);
-                    return Ended::Exact;
-                }
-                equal |= !matches!(l.kind, Match::Regex(_));
-            }
-            if redirect.is_none() && l.auto_redirect && !uri.is_empty() && l.path.strip_prefix(uri) == Some("/") { redirect = Some(i); }
-            let prefix = matches!(l.kind, Match::Prefix | Match::NoRegex) && uri.starts_with(l.path.as_str());
-            if prefix && longest.is_none_or(|j| l.path.len() >= locs[j].path.len()) { longest = Some(i); }
-        }
-        if let Some(i) = redirect.filter(|_| !equal) {
-            self.found = Some(i);
-            return Ended::Redirect;
-        }
-        let mut noregex = false;
-        if let Some(i) = longest {
-            self.found = Some(i);
-            noregex = matches!(locs[i].kind, Match::NoRegex);
-            let step = self.level(locs, &locs[i].children, uri);
-            if step != Ended::Other { return step; }
-        }
-        if noregex { return Ended::Other; }
-        let Some(&i) = inside.iter().find(|&&i| matches!(&locs[i].kind, Match::Regex(re) if re.is_match(&crate::vars::bytes(uri)))) else { return Ended::Other };
-        (self.found, self.regex) = (Some(i), Some(i));
-        self.level(locs, &locs[i].children, uri);
-        Ended::Exact
-    }
+    route::search(server, uri).0
 }
 
 fn page(status: u16) -> String {
