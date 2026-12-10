@@ -449,3 +449,39 @@ events { } http { gzip_buffers 4294967296 4294967296; server { listen 127.0.0.1:
 events { } http { server_names_hash_max_size 4294967297; server { listen 127.0.0.1:8080; } }	
 events { } http { server_names_hash_max_size 9223372036854775807; server { listen 127.0.0.1:8080; } }	
 events { } http { server_names_hash_max_size 9223372036854775808; server { listen 127.0.0.1:8080; } }	"server_names_hash_max_size" directive invalid number
+events { } http { upstream u { server 127.0.0.1:8081 fail_timeout=0; } }	
+events { } http { upstream u { server 127.0.0.1:8081 fail_timeout=5; } }	
+events { } http { upstream u { server 127.0.0.1:8081 fail_timeout=5s; } }	
+events { } http { upstream u { server 127.0.0.1:8081 fail_timeout=5m; } }	
+events { } http { upstream u { server 127.0.0.1:8081 fail_timeout=1h; } }	
+events { } http { upstream u { server 127.0.0.1:8081 fail_timeout=1d; } }	
+events { } http { upstream u { server 127.0.0.1:8081 fail_timeout=1m30s; } }	
+events { } http { upstream u { server 127.0.0.1:8081 fail_timeout=9223372036854775807; } }	
+events { } http { upstream u { server 127.0.0.1:8081 fail_timeout=106751991167300d; } }	
+events { } http { upstream u { server 127.0.0.1:8081 fail_timeout=5ss; } }	invalid parameter "fail_timeout=5ss"
+events { } http { upstream u { server 127.0.0.1:8081 fail_timeout=5ms; } }	invalid parameter "fail_timeout=5ms"
+events { } http { upstream u { server 127.0.0.1:8081 fail_timeout=30s1m; } }	invalid parameter "fail_timeout=30s1m"
+events { } http { upstream u { server 127.0.0.1:8081 fail_timeout=1m1m; } }	invalid parameter "fail_timeout=1m1m"
+events { } http { upstream u { server 127.0.0.1:8081 fail_timeout=9223372036854775808; } }	invalid parameter "fail_timeout=9223372036854775808"
+events { } http { upstream u { server 127.0.0.1:8081 fail_timeout=106751991167301d; } }	invalid parameter "fail_timeout=106751991167301d"
+events { } http { upstream u { server 127.0.0.1:8081 weight=5s; } }	invalid parameter "weight=5s"
+events { } http { upstream u { server 127.0.0.1:8081 max_fails=3s; } }	invalid parameter "max_fails=3s"
+events { } http { upstream u { server 127.0.0.1:8081 max_conns=2s; } }	invalid parameter "max_conns=2s"
+events { } stream { upstream u { server 127.0.0.1:8081 fail_timeout=0; } }	
+events { } stream { upstream u { server 127.0.0.1:8081 fail_timeout=5; } }	
+events { } stream { upstream u { server 127.0.0.1:8081 fail_timeout=5s; } }	
+events { } stream { upstream u { server 127.0.0.1:8081 fail_timeout=5m; } }	
+events { } stream { upstream u { server 127.0.0.1:8081 fail_timeout=1h; } }	
+events { } stream { upstream u { server 127.0.0.1:8081 fail_timeout=1d; } }	
+events { } stream { upstream u { server 127.0.0.1:8081 fail_timeout=1m30s; } }	
+events { } stream { upstream u { server 127.0.0.1:8081 fail_timeout=9223372036854775807; } }	
+events { } stream { upstream u { server 127.0.0.1:8081 fail_timeout=106751991167300d; } }	
+events { } stream { upstream u { server 127.0.0.1:8081 fail_timeout=5ss; } }	invalid parameter "fail_timeout=5ss"
+events { } stream { upstream u { server 127.0.0.1:8081 fail_timeout=5ms; } }	invalid parameter "fail_timeout=5ms"
+events { } stream { upstream u { server 127.0.0.1:8081 fail_timeout=30s1m; } }	invalid parameter "fail_timeout=30s1m"
+events { } stream { upstream u { server 127.0.0.1:8081 fail_timeout=1m1m; } }	invalid parameter "fail_timeout=1m1m"
+events { } stream { upstream u { server 127.0.0.1:8081 fail_timeout=9223372036854775808; } }	invalid parameter "fail_timeout=9223372036854775808"
+events { } stream { upstream u { server 127.0.0.1:8081 fail_timeout=106751991167301d; } }	invalid parameter "fail_timeout=106751991167301d"
+events { } stream { upstream u { server 127.0.0.1:8081 weight=5s; } }	invalid parameter "weight=5s"
+events { } stream { upstream u { server 127.0.0.1:8081 max_fails=3s; } }	invalid parameter "max_fails=3s"
+events { } stream { upstream u { server 127.0.0.1:8081 max_conns=2s; } }	invalid parameter "max_conns=2s"
