@@ -16,7 +16,8 @@ fn cached(map: &Map, r: &Request, s: &Sent) -> String {
     if let Some(v) = r.shared.geo.lock().unwrap().iter().find(|v| v.0 == key && !map.volatile) { return v.1.clone() }
     if EVALUATING.with_borrow(|e| e.contains(&key)) { return String::new() }
     EVALUATING.with_borrow_mut(|e| e.push(key));
-    let value = map.lookup(&map.source.render(r, s), &r.shared.steps, &mut |failed| crate::vars::regex_failed(r, &failed)).map(|(t, captures)| {
+    let own = Default::default();
+    let value = map.lookup(&map.source.render(r, s), if map.volatile { &own } else { &r.shared.steps }, &mut |failed| crate::vars::regex_failed(r, &failed)).map(|(t, captures)| {
         if !captures.is_empty() { r.clear_captures() }
         captures.into_iter().for_each(|(name, value)| r.set_var(&name, value));
         t.render(r, s)

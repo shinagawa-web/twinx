@@ -1,6 +1,6 @@
 use std::cmp::Reverse;
 
-use crate::backtrack::Steps;
+use crate::backtrack::{Spans, Steps};
 use crate::conf::kind::Kind;
 use crate::conf::{ConfigOf, LevelOf, LocationOf, ServerOf};
 use crate::location::Match;
@@ -56,7 +56,9 @@ pub fn limited<'a, K: Kind>(level: &'a LevelOf<K>, method: &str) -> Option<&'a L
     level.limit_except.as_ref().filter(|(methods, ..)| !methods.iter().any(|m| m == method)).map(|(_, l, _)| &**l)
 }
 
-pub fn search<'a, K: Kind>(server: &'a ServerOf<K>, uri: &str, steps: &Steps) -> (Found<'a, K>, Option<usize>, Option<usize>, Option<Failed>) {
+pub type Hit = (usize, Option<Spans>);
+
+pub fn search<'a, K: Kind>(server: &'a ServerOf<K>, uri: &str, steps: &Steps) -> (Found<'a, K>, Option<usize>, Option<Hit>, Option<Failed>) {
     let mut search = Search { steps, found: None, regex: None, failed: None };
     let redirect = search.level(&server.locations, &server.children, uri) == Ended::Redirect;
     let found = search.found.map_or(("", &server.level, false), |i| (server.locations[i].path.as_str(), &server.locations[i].level, redirect));
@@ -66,7 +68,7 @@ pub fn search<'a, K: Kind>(server: &'a ServerOf<K>, uri: &str, steps: &Steps) ->
 #[derive(PartialEq)]
 enum Ended { Exact, Redirect, Other }
 
-struct Search<'a> { steps: &'a Steps, found: Option<usize>, regex: Option<usize>, failed: Option<Failed> }
+struct Search<'a> { steps: &'a Steps, found: Option<usize>, regex: Option<Hit>, failed: Option<Failed> }
 
 impl Search<'_> {
     fn level<K: Kind>(&mut self, locs: &[LocationOf<K>], inside: &[usize], uri: &str) -> Ended {
@@ -98,12 +100,12 @@ impl Search<'_> {
         if noregex { return Ended::Other; }
         for &i in inside {
             let Match::Regex(re) = &locs[i].kind else { continue };
-            match re.is_match(&bytes(uri), self.steps) {
-                Ok(false) => continue,
-                Ok(true) => {}
+            let spans = match re.search(&bytes(uri), self.steps) {
+                Ok(None) => continue,
+                Ok(Some(spans)) => spans,
                 Err(failed) => { self.failed = Some(failed); return Ended::Other }
-            }
-            (self.found, self.regex, self.failed) = (Some(i), Some(i), None);
+            };
+            (self.found, self.regex, self.failed) = (Some(i), Some((i, spans)), None);
             self.level(locs, &locs[i].children, uri);
             return if self.failed.is_some() { Ended::Other } else { Ended::Exact };
         }

@@ -565,8 +565,15 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         requests += 1;
         let mut phase = Phase::default();
         let default = config.servers.iter().find(|s| s.listen.contains(&listen)).unwrap_or(&config.servers[0]);
-        let steps = Steps::default();
-        let buffers = |host: Option<&str>| server(config, listen, host, &steps).0.level.large_header_buffers;
+        let known = std::sync::Mutex::new(None::<Box<(String, (usize, usize))>>);
+        let buffers = |host: Option<&str>| {
+            let mut known = known.lock().unwrap();
+            if let Some(k) = known.as_ref().filter(|k| Some(&*k.0) == host) { return k.1 }
+            let steps = Steps::default();
+            let found = server(config, listen, host, &steps).0.level.large_header_buffers;
+            if let Some(host) = host.filter(|_| steps.left() < twinx_engine::backtrack::STEPS) { *known = Some(Box::new((host.to_string(), found))) }
+            found
+        };
         let mut timed_out = None;
         let (end, overflowed, mut room) = loop {
             if !buf.is_empty() && !(requests == 1 && crate::h2::PREFACE.starts_with(&buf[..buf.len().min(crate::h2::PREFACE.len())])) { phase.reading() }
@@ -645,7 +652,6 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
             shared: spare.take().unwrap_or_else(|| Arc::new(crate::vars::Shared { number: peer.1, fd: stream.tcp().map(std::os::fd::AsRawFd::as_raw_fd), nodelay: AtomicBool::new(nodelay), held: origin.as_ref().map(|o| o.held.clone()).unwrap_or_default(), ..Default::default() })),
             ssl: ssl.clone(),
         };
-        r.shared.steps.set(steps.left());
         let _ = r.shared.config.set(config.clone());
         let parsed = parse(&mut r, &buf[..end], &default.level, matches!(stream, Stream::Pipe(_)));
         phase.writing();
@@ -5377,10 +5383,9 @@ pub fn relocated<K: Kind>(server: &ServerOf<K>, r: &Request) -> Result<Option<us
     Ok(found)
 }
 
-fn location_captures<K: Kind>(server: &ServerOf<K>, regex: Option<usize>, r: &Request, uri: &str) {
-    if let Some(Match::Regex(re)) = regex.map(|i| &server.locations[i].kind) {
-        if let Ok(Some(caps)) = re.captures(&crate::vars::bytes(uri), &r.shared.steps) { r.set_byte_captures(re, &caps); }
-    }
+fn location_captures<K: Kind>(server: &ServerOf<K>, regex: Option<route::Hit>, r: &Request, uri: &str) {
+    let Some((i, spans)) = regex else { return };
+    if let Match::Regex(re) = &server.locations[i].kind && let Some(caps) = re.found(&crate::vars::bytes(uri), spans) { r.set_byte_captures(re, &caps) }
 }
 
 pub fn http2(config: &Config, listen: SocketAddr, server: &Server) -> bool {

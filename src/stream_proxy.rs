@@ -628,7 +628,7 @@ impl Session<'_> {
                     _ if let Some((_, source, parts)) = split => crate::split::pick(parts, crate::split::murmur2(&self.eval(source, now))).as_bytes().to_vec(),
                     (Some(map), _) => {
                         let key = self.eval(&map.source, now);
-                        match map.lookup(&String::from_utf8_lossy(&key), &self.steps, &mut |failed| if let Some(s) = &*self.owner.borrow() { self.error(&s.error_log, ALERT, &failed.0, true) }) {
+                        match map.lookup(&String::from_utf8_lossy(&key), &Default::default(), &mut |failed| if let Some(s) = &*self.owner.borrow() { self.error(&s.error_log, ALERT, &failed.0, true) }) {
                             Some((v, captures)) => {
                                 if !captures.is_empty() { *self.captures.borrow_mut() = captures.into_iter().map(|(n, c)| (n, if crate::vars::plain(c.as_bytes()) { c.into_bytes() } else { crate::vars::bytes(&c) })).collect() }
                                 self.eval(v, now)

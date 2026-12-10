@@ -128,6 +128,14 @@ impl BytesRegex {
         match self { BytesRegex::Plain(re) => Ok(re.is_match(s)), BytesRegex::Back(b) => Ok(find(b, s, steps)?.is_some()) }
     }
 
+    pub fn search(&self, s: &[u8], steps: &Steps) -> Result<Option<Option<Spans>>, Failed> {
+        match self { BytesRegex::Plain(re) => Ok(re.is_match(s).then_some(None)), BytesRegex::Back(b) => Ok(find(b, s, steps)?.map(Some)) }
+    }
+
+    pub fn found<'s>(&self, s: &'s [u8], spans: Option<Spans>) -> Option<BytesCaptures<'s>> {
+        match self { BytesRegex::Plain(re) => re.captures(s).map(BytesCaptures::Plain), BytesRegex::Back(_) => spans.map(|spans| BytesCaptures::Back(s, spans)) }
+    }
+
     pub fn captures<'s>(&self, s: &'s [u8], steps: &Steps) -> Result<Option<BytesCaptures<'s>>, Failed> {
         match self {
             BytesRegex::Plain(re) => Ok(re.captures(s).map(BytesCaptures::Plain)),

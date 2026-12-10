@@ -68,7 +68,7 @@ pub struct Files {
 
 impl Files {
     fn fastcgi_split(&self, r: &Request) -> (String, String) {
-        let (mut script, path_info) = match self.fastcgi_split.as_ref().map_or(Ok(None), |re| re.captures(&r.uri, &r.shared.steps)) {
+        let (mut script, path_info) = match self.fastcgi_split.as_ref().map_or(Ok(None), |re| re.captures(&r.uri, &Default::default())) {
             Ok(Some(c)) if c.count() >= 3 => (c.get(1).into_owned(), c.get(2).into_owned()),
             Err(failed) => { regex_failed(r, &failed); return Default::default() }
             _ => (r.uri.clone(), String::new()),
@@ -372,7 +372,7 @@ impl Evaluate for Var {
             Var::InvalidReferer => {
                 let referers = r.shared.referers.lock().unwrap().clone();
                 let referer = r.headers.iter().find(|h| h.0.eq_ignore_ascii_case("referer")).map(|h| h.1.as_str());
-                if referers.is_none_or(|v| v.valid(referer, &r.shared.steps, &mut |failed| regex_failed(r, &failed))) { String::new() } else { "1".to_string() }
+                if referers.is_none_or(|v| v.valid(referer, &Default::default(), &mut |failed| regex_failed(r, &failed))) { String::new() } else { "1".to_string() }
             }
             Var::Browser(modern) => {
                 let browser = r.shared.browser.lock().unwrap().clone();
