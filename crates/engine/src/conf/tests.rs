@@ -1,6 +1,6 @@
 use super::*;
 
-struct Literals;
+pub(crate) struct Literals;
 
 impl Host for Literals {
     fn root(&self) -> bool { false }
