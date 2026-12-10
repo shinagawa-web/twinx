@@ -29,11 +29,13 @@ The check sees only the given files. It has no DNS, users or groups, and it does
 
 Some things can be missing only because the file that has them was not given. They are an error in a main file, and a note when `wrapped` is `true` or an `include` that was not read could hold them:
 
-- the `ssl_certificate` of a `listen ... ssl` or of `starttls`, and in mail its key
+- the `ssl_certificate` of a `listen ... ssl` or of `starttls`, and the key of an `ssl_certificate` (in mail only where TLS is on)
 - the log format an `access_log` names
-- in stream, the servers of an `upstream`, and the `upstream` that a `proxy_pass` without a port names
+- the servers of an `upstream`, in http and in stream
+- the zone of a `proxy_cache`, `fastcgi_cache`, `scgi_cache` or `uwsgi_cache`
+- in stream, the `upstream` that a `proxy_pass` without a port names
 
-A missing certificate in http or stream also stays a note when a server listens on a host name and the default server depends on its address.
+A missing certificate in http or stream also stays a note when a server listens on a host name and the default server depends on its address, or when its address also has a `quic` listen (in stream, a `udp` one) and a server on that address has a certificate or `ssl_reject_handshake`.
 
 Give all the files a pattern such as `conf.d/*.conf` matches. With some of them given the `include` counts as read, and a setting in a missing one can make the answer wrong.
 

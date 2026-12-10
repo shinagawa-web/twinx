@@ -306,6 +306,7 @@ fn fill(text: &[u8], limit: usize, depth: usize, file: &Path, dir: &Path, files:
 pub enum NoteKind {
     Plain,
     Unread { inside: Option<Context> },
+    Partial { inside: Context },
     Refused { error: String },
 }
 
@@ -362,7 +363,10 @@ impl Notes {
 
     fn enter(&mut self, block: &str) {
         if !self.analyzing() { return }
-        let inner = self.inside().and_then(|c| inner_context(c, block));
+        let inner = match self.inside() {
+            Some(Context::Main) => inner_context(Context::Main, block).or_else(|| inner_context(Context::Http, block)),
+            around => around.and_then(|c| inner_context(c, block)),
+        };
         self.blocks.push(inner)
     }
 

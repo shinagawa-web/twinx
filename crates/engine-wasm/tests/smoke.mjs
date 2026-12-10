@@ -93,6 +93,12 @@ const partly = engine.check({ "nginx.conf": "events { }\nhttp {\n    server {\n 
 assert.deepEqual([partly.error, partly.refused, partly.notes.at(-1)], [null, false, noCertificate]);
 const wrapped = engine.check({ "site.conf": "server {\n    listen 443 ssl;\n}\n" }, "site.conf");
 assert.deepEqual(wrapped, { ...clean, notes: [{ ...noCertificate, file: "site.conf", line: 1 }], wrapped: true });
+const quic = engine.check({ "nginx.conf": "events { }\nhttp {\n    server {\n        listen 443 ssl;\n        listen 443 quic;\n    }\n}\n" }, "nginx.conf");
+assert.deepEqual([quic.error, quic.refused], [noCertificate, true]);
+const serverless = engine.check({ "nginx.conf": "events { }\nhttp {\n    upstream u {\n        include servers.conf;\n    }\n}\n" }, "nginx.conf");
+assert.deepEqual([serverless.error, serverless.refused, serverless.notes.some((n) => n.message === "no servers are inside upstream")], [null, false, true]);
+const cached = engine.check({ "site.conf": "server {\n    listen 80;\n    proxy_cache one;\n}\n" }, "site.conf");
+assert.deepEqual([cached.error, cached.refused, cached.notes], [null, false, [{ message: "\"proxy_cache\" zone \"one\" is unknown", file: "site.conf", line: 3 }]]);
 
 const site = { "nginx.conf": "events { }\nhttp {\n    include conf.d/*.conf;\n}\n", "conf.d/site.conf": "server {\n    listen 80 default_server;\n    root /srv;\n    location ~ \\.php$ {\n        return 403;\n    }\n}\n" };
 const denied = { name: "return", value: "403", file: "conf.d/site.conf", line: 5 };
