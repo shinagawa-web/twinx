@@ -69,7 +69,8 @@ fn odd() -> Vec<String> {
     odd
 }
 
-fn panics((name, ctx, most, block): (&str, Context, usize, bool), odd: &[String], dir: &Path) -> Option<String> {
+fn panics((name, ctx, most, block): (&str, Context, usize, bool), odd: &[String], dir: &Path) -> Vec<String> {
+    let mut slow = Vec::new();
     for n in 0..=most.min(4) + 1 {
         let taken = twinx_engine::directive_checks::nginx_takes(name, Some(ctx), n);
         for (i, value) in odd.iter().enumerate() {
@@ -79,19 +80,21 @@ fn panics((name, ctx, most, block): (&str, Context, usize, bool), odd: &[String]
                 let args: Vec<String> = (0..n).map(|k| usual.filter(|_| k + 1 < n).map_or_else(|| value.clone(), String::from)).collect();
                 let inner = block.then(|| if i % 2 == 0 { Vec::new() } else { vec![directive(value, Vec::new(), None), directive(value, vec![value.clone()], None)] });
                 let main = placed(ctx, directive(name, args.clone(), inner));
-                let run = std::panic::AssertUnwindSafe(|| {
-                    twinx_engine::check::check(&main);
-                    drop(check(&main, dir, &Offline, Vec::new()));
-                });
+                let begun = std::time::Instant::now();
+                twinx_engine::check::check(&main);
+                let engine = begun.elapsed();
+                let run = std::panic::AssertUnwindSafe(|| drop(check(&main, dir, &Offline, Vec::new())));
                 if let Err(e) = std::panic::catch_unwind(run) {
                     let why = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
                     let args: Vec<String> = args.iter().map(|a| a.chars().take(30).collect()).collect();
-                    return Some(format!("{name} {args:?} in {ctx:?}: {}", why.chars().take(200).collect::<String>()))
+                    return vec![format!("PANIC {name} {args:?} in {ctx:?}: {}", why.chars().take(200).collect::<String>())]
                 }
+                let all = begun.elapsed();
+                slow.push(format!("{:09} {:09} {name} {:?} {ctx:?}", all.as_micros(), engine.as_micros(), args.iter().map(|a| a.chars().take(30).collect::<String>()).collect::<Vec<_>>()));
             }
         }
     }
-    None
+    slow
 }
 
 #[test]
@@ -104,11 +107,18 @@ fn no_directive_panics_on_odd_arguments() {
     let failed: Vec<String> = std::thread::scope(|s| {
         let running: Vec<_> = (0..threads).map(|t| {
             let (all, odd, dir) = (&all, &odd, &dir);
-            s.spawn(move || all.iter().skip(t).step_by(threads).filter_map(|&c| panics(c, odd, dir)).collect::<Vec<_>>())
+            s.spawn(move || all.iter().skip(t).step_by(threads).flat_map(|&c| panics(c, odd, dir)).collect::<Vec<_>>())
         }).collect();
         running.into_iter().flat_map(|r| r.join().unwrap()).collect()
     });
-    assert!(failed.is_empty(), "{} panics\n{}", failed.len(), failed.join("\n"));
+    let mut failed = failed;
+    failed.sort_by(|a, b| b.cmp(a));
+    let part = |l: &String, n: usize| l.split(' ').nth(n).and_then(|t| t.parse::<u64>().ok()).unwrap_or(0);
+    let mut names: HashMap<&str, u64> = HashMap::new();
+    for l in &failed { *names.entry(l.split(' ').nth(2).unwrap_or("")).or_default() += part(l, 0) }
+    let mut names: Vec<_> = names.into_iter().collect();
+    names.sort_by_key(|n| std::cmp::Reverse(n.1));
+    panic!("TIMES {} calls, all {} us, engine {} us, median {}\n{}\n{:?}", failed.len(), failed.iter().map(|l| part(l, 0)).sum::<u64>(), failed.iter().map(|l| part(l, 1)).sum::<u64>(), failed[failed.len() / 2], failed[..60].join("\n"), &names[..40]);
 }
 
 #[test]
