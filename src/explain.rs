@@ -399,8 +399,8 @@ fn fastcgi_lines(names: &crate::vars::Names, level: &ReadLevel, r: &crate::vars:
     let Some(pass) = level.skipped_here("fastcgi_pass").next() else { return Vec::new() };
     let mut lines = vec![format!("fastcgi {}:{} {}", pass.file, pass.line, pass.args.join(" "))];
     let split = level.skipped_inherited("fastcgi_split_path_info").last().and_then(|s| twinx_engine::pattern::Regex::new(s.args.first()?, false).ok());
-    let (mut script, path_info) = match split.as_ref().and_then(|re| re.captures(&r.uri).unwrap_or_default()) {
-        Some(c) if c.len() >= 3 => (c[1].clone(), c[2].clone()),
+    let (mut script, path_info) = match split.as_ref().and_then(|re| re.captures(&r.uri, &r.shared.steps).unwrap_or_default()) {
+        Some(c) if c.count() >= 3 => (c.get(1).into_owned(), c.get(2).into_owned()),
         _ => (r.uri.clone(), String::new()),
     };
     if script.ends_with('/') && let Some(index) = level.skipped_inherited("fastcgi_index").last().and_then(|s| s.args.first()) {
@@ -474,7 +474,7 @@ fn later(v: &Var, r: &crate::vars::Request) -> bool {
 }
 
 fn default_line(config: &ReadConfig, on: &Socket, host: Option<&str>) -> Option<String> {
-    if !matches!(route::named(config, on, host), Ok(None)) { return None }
+    if !matches!(route::named(config, on, host, &Default::default()), Ok(None)) { return None }
     let server = route::default_server(config, on);
     let by = server.defaults_at.iter().find(|(a, _)| a == on).map_or_else(|| format!("implicit {on} (the first server there)"), |(_, at)| format!("{at} {on}"));
     Some(format!("default_server {by}: no server_name matched \"{}\"", host.unwrap_or_default()))

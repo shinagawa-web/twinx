@@ -9,6 +9,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use twinx_engine::addr::Socket;
+use twinx_engine::backtrack::Steps;
 pub use twinx_engine::piece::{Format, Piece, template_with};
 pub use twinx_engine::stream_upstream::{Balance, Maps, Peer, Resolving, chash_points, missing_points, points};
 
@@ -514,6 +515,7 @@ struct Session<'a> {
     resumed: RefCell<Option<(Arc<Group>, usize)>>,
     held: RefCell<Option<Held>>,
     owner: RefCell<Option<Arc<Server>>>,
+    steps: Steps,
 }
 
 impl<'a> Session<'a> {
@@ -522,7 +524,7 @@ impl<'a> Session<'a> {
     }
 
     fn new(maps: &'a Maps<crate::geoip::Conf>, (listen, peer, local): (SocketAddr, SocketAddr, SocketAddr), udp: bool) -> Session<'a> {
-        Session { remote: peer, peer, local, proxied: None, number: crate::shm::connection_number(), start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), tries: RefCell::default(), evaluating: RefCell::default(), listen, upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default(), udp, picked: RefCell::default(), resumed: RefCell::default(), held: RefCell::default(), owner: RefCell::default() }
+        Session { remote: peer, peer, local, proxied: None, number: crate::shm::connection_number(), start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), tries: RefCell::default(), evaluating: RefCell::default(), listen, upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default(), udp, picked: RefCell::default(), resumed: RefCell::default(), held: RefCell::default(), owner: RefCell::default(), steps: Steps::default() }
     }
 }
 
@@ -626,9 +628,9 @@ impl Session<'_> {
                     _ if let Some((_, source, parts)) = split => crate::split::pick(parts, crate::split::murmur2(&self.eval(source, now))).as_bytes().to_vec(),
                     (Some(map), _) => {
                         let key = self.eval(&map.source, now);
-                        match map.lookup(&String::from_utf8_lossy(&key), &mut |failed| if let Some(s) = &*self.owner.borrow() { self.error(&s.error_log, ALERT, &failed.0, true) }) {
+                        match map.lookup(&String::from_utf8_lossy(&key), &self.steps, &mut |failed| if let Some(s) = &*self.owner.borrow() { self.error(&s.error_log, ALERT, &failed.0, true) }) {
                             Some((v, captures)) => {
-                                if !captures.is_empty() { *self.captures.borrow_mut() = captures.into_iter().map(|(n, c)| (n, crate::vars::bytes(&c))).collect() }
+                                if !captures.is_empty() { *self.captures.borrow_mut() = captures.into_iter().map(|(n, c)| (n, if crate::vars::plain(c.as_bytes()) { c.into_bytes() } else { crate::vars::bytes(&c) })).collect() }
                                 self.eval(v, now)
                             }
                             None => Vec::new(),
@@ -702,13 +704,13 @@ pub fn pass_addr(value: &str) -> Option<SocketAddr> {
 
 type Captures = Vec<(String, Vec<u8>)>;
 
-fn named<'a>(servers: &'a [Arc<Server>], name: &str) -> Result<Option<(&'a Arc<Server>, Captures)>, twinx_engine::pattern::Failed> {
+fn named<'a>(servers: &'a [Arc<Server>], name: &str, steps: &Steps) -> Result<Option<(&'a Arc<Server>, Captures)>, twinx_engine::pattern::Failed> {
     let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
     if let Some(found) = by_name(servers, &name) { return Ok(Some((found, Vec::new()))) }
     for (s, r) in servers.iter().flat_map(|s| s.name_regexes.iter().map(move |r| (s, r))) {
-        let Some(c) = r.captures(&name)? else { continue };
-        let named = r.named().into_iter().map(|(i, n)| (n.to_ascii_lowercase(), crate::vars::bytes(&c[i])));
-        let numbered = c.iter().enumerate().map(|(i, v)| (i.to_string(), crate::vars::bytes(v)));
+        let Some(c) = r.captures(&name, steps)? else { continue };
+        let named = r.names().enumerate().filter_map(|(i, n)| Some((n?.to_ascii_lowercase(), crate::vars::bytes(&c.get(i)))));
+        let numbered = (0..c.count()).map(|i| (i.to_string(), crate::vars::bytes(&c.get(i))));
         return Ok(Some((s, numbered.chain(named).collect())));
     }
     Ok(None)
@@ -849,7 +851,7 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
     }
     let mut client = if server.ssl_listen.contains(&addr) {
         let choose = |name: Option<&str>| {
-            let found = match name.map_or(Ok(None), |n| named(servers, n)) {
+            let found = match name.map_or(Ok(None), |n| named(servers, n, &session.steps)) {
                 Ok(found) => found,
                 Err(failed) => { session.error(&server.error_log, ALERT, &format!("{} while SSL handshaking", failed.0), true); return None }
             };
@@ -917,7 +919,7 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
         read = got;
         let name = hello.as_ref().and_then(|h| h.server_name.clone()).filter(|n| !n.is_empty());
         *session.preread.borrow_mut() = hello;
-        let found = match name.map_or(Ok(None), |n| named(servers, &n)) {
+        let found = match name.map_or(Ok(None), |n| named(servers, &n, &session.steps)) {
             Ok(found) => found,
             Err(failed) => {
                 session.error(&server.error_log, ALERT, &failed.0, true);
@@ -1423,7 +1425,7 @@ mod tests {
     fn a_server_is_named_exactly_then_by_the_longest_wildcard() {
         let server = |names: &[&str]| Arc::new(Server { names: names.iter().map(|n| n.to_string()).collect(), ..Server::default() });
         let servers = [server(&["default"]), server(&["*.example.com", "www.*"]), server(&["*.b.example.com", "a.example.com"]), server(&[".example.org"])];
-        let found = |name: &str| named(&servers, name).unwrap().map(|(s, _)| servers.iter().position(|t| Arc::ptr_eq(s, t)).unwrap());
+        let found = |name: &str| named(&servers, name, &Steps::default()).unwrap().map(|(s, _)| servers.iter().position(|t| Arc::ptr_eq(s, t)).unwrap());
         assert_eq!([found("Default."), found("a.example.com"), found("x.b.example.com"), found("c.example.com"), found("www.x.net"), found("example.org"), found("x.example.org"), found("other")], [Some(0), Some(2), Some(2), Some(1), Some(1), Some(3), Some(3), None]);
         assert_eq!(pass_addr("127.0.0.1:8080"), Some("127.0.0.1:8080".parse().unwrap()));
         assert_eq!(pass_addr("unix:/tmp/s"), Some(crate::unix::addr(std::path::Path::new("/tmp/s"))));
@@ -1666,7 +1668,7 @@ mod tests {
 
     fn session<'a>(maps: &'a Maps<crate::geoip::Conf>) -> Session<'a> {
         let at = |s: &str| s.parse::<SocketAddr>().unwrap();
-        Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), tries: RefCell::default(), evaluating: RefCell::default(), listen: at("127.0.0.1:9000"), upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default(), udp: false, picked: RefCell::default(), resumed: RefCell::default(), held: RefCell::default(), owner: RefCell::default() }
+        Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), tries: RefCell::default(), evaluating: RefCell::default(), listen: at("127.0.0.1:9000"), upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default(), udp: false, picked: RefCell::default(), resumed: RefCell::default(), held: RefCell::default(), owner: RefCell::default(), steps: Steps::default() }
     }
 
     #[test]
@@ -2038,11 +2040,11 @@ mod tests {
     fn a_server_is_named_by_a_regex_last_with_its_captures() {
         let regex = |r: &str| twinx_engine::pattern::Regex::new(r, true).unwrap();
         let servers = [Arc::new(Server { names: vec!["*.example.com".into()], ..Server::default() }), Arc::new(Server { name_regexes: vec![regex("^EXAMPLE\\.COM$"), regex("^(?P<name>[a-z]+)\\.example\\.net$")], ..Server::default() })];
-        assert!(named(&servers, "a.example.com").unwrap().is_some_and(|(s, c)| Arc::ptr_eq(s, &servers[0]) && c.is_empty()));
-        assert!(named(&servers, "Example.com").unwrap().is_some_and(|(s, _)| Arc::ptr_eq(s, &servers[1])));
-        let (_, captures) = named(&servers, "BLAH.example.net").unwrap().unwrap();
+        assert!(named(&servers, "a.example.com", &Steps::default()).unwrap().is_some_and(|(s, c)| Arc::ptr_eq(s, &servers[0]) && c.is_empty()));
+        assert!(named(&servers, "Example.com", &Steps::default()).unwrap().is_some_and(|(s, _)| Arc::ptr_eq(s, &servers[1])));
+        let (_, captures) = named(&servers, "BLAH.example.net", &Steps::default()).unwrap().unwrap();
         assert!(captures.contains(&("name".into(), b"blah".to_vec())) && captures.contains(&("1".into(), b"blah".to_vec())));
-        assert!(named(&servers, "other").unwrap().is_none());
+        assert!(named(&servers, "other", &Steps::default()).unwrap().is_none());
     }
 
     #[test]

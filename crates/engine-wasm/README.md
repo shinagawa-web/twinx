@@ -52,4 +52,6 @@ The location is the one for the URI as received. `explain` follows no rewrite an
 
 ## Limits
 
-Blocks can be nested 32 deep, includes 128 deep, and the text read through all includes can be 4 MiB. Beyond that the answer is an error. A check blocks its thread: a typical configuration takes about a millisecond, 1 MB of `server` blocks about 5 seconds and 4 MB about a minute. A page that takes any text should call `check` in a worker.
+Blocks can be nested 32 deep, includes 128 deep, and the text read through all includes can be 4 MiB. Beyond that the answer is an error. A check blocks its thread: a typical configuration takes about a millisecond, 1 MB of `server` blocks 0.25 to 0.35 seconds and 4 MB about a second. A page that takes any text should call `check` in a worker.
+
+Regular expressions are read as nginx's PCRE2 reads them, with look-around, backreferences, atomic groups and possessive quantifiers. These are valid in nginx but an error here: conditional groups `(?(1)...)`, recursion and subpattern calls, verbs such as `(*UTF8)`, `\p`, `\X` and `\C`, the flags `J`, `U` and `n` in patterns that need look-around or the like, and look-behind of variable length.

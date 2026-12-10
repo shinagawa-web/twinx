@@ -2,6 +2,20 @@ const DEEPEST: usize = 250;
 const LARGEST: usize = 1 << 16;
 const UNSET: u32 = u32::MAX;
 pub const STEPS: usize = 1_000_000;
+pub const LEAST: usize = 20_000;
+
+#[derive(Debug)]
+pub struct Steps(std::sync::atomic::AtomicUsize);
+
+impl Default for Steps {
+    fn default() -> Steps { Steps(STEPS.into()) }
+}
+
+impl Steps {
+    pub fn left(&self) -> usize { self.0.load(std::sync::atomic::Ordering::Relaxed) }
+
+    pub fn set(&self, left: usize) { self.0.store(left, std::sync::atomic::Ordering::Relaxed) }
+}
 
 type Set = [u64; 4];
 
@@ -674,11 +688,18 @@ impl Backtrack {
 
     pub fn names(&self) -> &[Option<String>] { &self.names }
 
-    pub fn find(&self, text: &[u8]) -> Result<Option<Spans>, Exhausted> { self.find_within(text, STEPS) }
-
-    pub fn find_within(&self, text: &[u8], steps: usize) -> Result<Option<Spans>, Exhausted> {
+    pub fn find(&self, text: &[u8], steps: &Steps) -> Result<Option<Spans>, Exhausted> {
         if text.len() >= UNSET as usize { return Err(Exhausted) }
-        let mut m = Matcher { ops: &self.ops, text, slots: vec![UNSET; self.slots], stack: Vec::new(), steps };
+        let left = steps.left();
+        let given = left.max(LEAST);
+        let mut m = Matcher { ops: &self.ops, text, slots: vec![UNSET; self.slots], stack: Vec::new(), steps: given };
+        let found = self.search(&mut m);
+        steps.set(if found.is_err() { 0 } else { left.saturating_sub(given - m.steps) });
+        found
+    }
+
+    fn search(&self, m: &mut Matcher) -> Result<Option<Spans>, Exhausted> {
+        let text = m.text;
         for start in 0..=text.len() {
             match self.from {
                 Begin::Text if start > 0 => break,
@@ -824,7 +845,7 @@ mod tests {
     fn found(pattern: &str, text: &str) -> Option<Vec<String>> {
         let (caseless, pattern) = pattern.strip_prefix('*').map_or((false, pattern), |p| (true, p));
         let re = Backtrack::new(pattern, caseless).unwrap_or_else(|e| panic!("{}", e.shown(pattern)));
-        let spans = re.find(text.as_bytes()).unwrap_or_else(|_| panic!("{pattern} on {text}"))?;
+        let spans = re.find(text.as_bytes(), &Steps::default()).unwrap_or_else(|_| panic!("{pattern} on {text}"))?;
         Some(spans.into_iter().map(|s| s.map_or("-".to_string(), |s| String::from_utf8_lossy(&text.as_bytes()[s]).into_owned())).collect())
     }
 
@@ -888,7 +909,7 @@ mod tests {
             let (ours, theirs) = (Backtrack::new(p, false).unwrap(), regex::bytes::Regex::new(p).unwrap());
             for t in &texts {
                 let expected = theirs.find(t.as_bytes()).map(|m| m.range());
-                assert_eq!(ours.find(t.as_bytes()).unwrap().and_then(|s| s[0].clone()), expected, "{p} on {t}");
+                assert_eq!(ours.find(t.as_bytes(), &Steps::default()).unwrap().and_then(|s| s[0].clone()), expected, "{p} on {t}");
             }
         }
     }
@@ -921,14 +942,25 @@ mod tests {
         for (pattern, text) in cases {
             let re = Backtrack::new(pattern, false).unwrap();
             let before = std::time::Instant::now();
-            let got = re.find(text.as_bytes());
+            let got = re.find(text.as_bytes(), &Steps::default());
             let took = before.elapsed();
             println!("backtrack {pattern} on {} bytes: {took:?} {}", text.len(), if got.is_err() { "limit" } else { "ended" });
             assert!(got.as_ref().is_ok_and(Option::is_none) || got.is_err(), "{pattern}");
             slowest = slowest.max(took);
         }
         assert!(slowest < std::time::Duration::from_secs(2), "{slowest:?}");
-        assert_eq!(Backtrack::new("^(a+)+(?!b)$", false).unwrap().find(format!("{long}!").as_bytes()), Err(Exhausted));
-        assert!(Backtrack::new("/\\.(?!well-known)", false).unwrap().find("/a".repeat(16000).as_bytes()).unwrap().is_none());
+        assert_eq!(Backtrack::new("^(a+)+(?!b)$", false).unwrap().find(format!("{long}!").as_bytes(), &Steps::default()), Err(Exhausted));
+        assert!(Backtrack::new("/\\.(?!well-known)", false).unwrap().find("/a".repeat(16000).as_bytes(), &Steps::default()).unwrap().is_none());
+    }
+
+    #[test]
+    fn the_matches_of_a_request_share_the_steps() {
+        let (steps, plain, bad) = (Steps::default(), Backtrack::new("/\\.(?!well-known)", false).unwrap(), Backtrack::new("^(a+)+(?!b)$", false).unwrap());
+        assert!(plain.find(&b"/a".repeat(4000), &steps).unwrap().is_none());
+        assert!((STEPS - 20_000..STEPS - 8000).contains(&steps.left()), "{}", steps.left());
+        assert_eq!(bad.find(format!("{}!", "a".repeat(60)).as_bytes(), &steps), Err(Exhausted));
+        assert_eq!(steps.left(), 0);
+        assert!(plain.find(&b"/a".repeat(4000), &steps).unwrap().is_none() && plain.find(b"/.git", &steps).unwrap().is_some());
+        assert_eq!(plain.find(&b"/a".repeat(16000), &steps), Err(Exhausted));
     }
 }

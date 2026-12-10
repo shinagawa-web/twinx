@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
+use crate::backtrack::Steps;
 use crate::config::Directive;
 use crate::pattern::{Failed, Regex};
 use crate::vars::{Names, Template};
@@ -86,7 +87,7 @@ pub fn parse<T>(source: &str, block: &[Directive], template: &dyn Fn(&str) -> Re
 }
 
 impl<T> Map<T> {
-    pub fn lookup(&self, key: &str, failed: &mut dyn FnMut(Failed)) -> Option<(&T, Vec<(String, String)>)> {
+    pub fn lookup(&self, key: &str, steps: &Steps, failed: &mut dyn FnMut(Failed)) -> Option<(&T, Vec<(String, String)>)> {
         let low = key.to_ascii_lowercase();
         let name = if self.hostnames { low.strip_suffix('.').unwrap_or(&low) } else { &low };
         let exact = self.exact.iter().find(|e| e.0 == name).map(|e| &e.1);
@@ -94,9 +95,10 @@ impl<T> Map<T> {
         let tail = || self.tails.iter().filter(|t| name.len() > t.0.len() && name.starts_with(t.0.as_str())).max_by_key(|t| t.0.len()).map(|t| &t.1);
         let regex = || {
             for (re, value) in &self.regexes {
-                let caps = match re.captures(key) { Ok(Some(caps)) => caps, Ok(None) => continue, Err(f) => { failed(f); return None } };
-                let named = re.named().into_iter().map(|(i, n)| (n.to_ascii_lowercase(), caps[i].clone()));
-                return Some((value, caps.iter().enumerate().map(|(i, c)| (i.to_string(), c.clone())).chain(named).collect()));
+                let caps = match re.captures(key, steps) { Ok(Some(caps)) => caps, Ok(None) => continue, Err(f) => { failed(f); return None } };
+                let text = |i: usize| caps.get(i).into_owned();
+                let named = re.names().enumerate().filter_map(|(i, n)| Some((n?.to_ascii_lowercase(), text(i))));
+                return Some((value, (0..caps.count()).map(|i| (i.to_string(), text(i))).chain(named).collect()));
             }
             None
         };

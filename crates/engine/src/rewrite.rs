@@ -73,7 +73,7 @@ mod tests {
     #[test]
     fn rewrites() {
         let r = rewrite(&Default::default(), &["^/a".into(), "http://e/?".into(), "permanent".into()]).unwrap();
-        assert_eq!((r.status, r.add_args, r.regex.is_match("/ab").unwrap()), (301, false, true));
+        assert_eq!((r.status, r.add_args, r.regex.is_match("/ab", &Default::default()).unwrap()), (301, false, true));
         let r = rewrite(&Default::default(), &["^".into(), "/x".into(), "redirect".into()]).unwrap();
         assert_eq!((r.status, r.add_args), (302, true));
         let r = rewrite(&Default::default(), &["^".into(), "/x".into()]).unwrap();

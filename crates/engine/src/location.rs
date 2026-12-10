@@ -81,7 +81,7 @@ mod tests {
         assert!(matches!(location(&["^~".into(), "/i/".into()]).unwrap().0, Match::NoRegex));
         assert!(matches!(location(&["/".into()]).unwrap().0, Match::Prefix));
         let Match::Regex(re) = location(&["~*".into(), "\\.GIF$".into()]).unwrap().0 else { panic!() };
-        assert!(re.is_match(b"/a.gif").unwrap() && re.is_match(b"/a.gif\n").unwrap() && !re.is_match(b"/a.gif\n\n").unwrap());
+        assert!(re.is_match(b"/a.gif", &Default::default()).unwrap() && re.is_match(b"/a.gif\n", &Default::default()).unwrap() && !re.is_match(b"/a.gif\n\n", &Default::default()).unwrap());
         assert_eq!(location(&["!".into(), "/".into()]).unwrap_err(), "invalid location modifier \"!\"");
         assert!(location(&["~".into(), "(".into()]).is_err());
         assert!(matches!(location(&["@named".into()]).unwrap().0, Match::Named));

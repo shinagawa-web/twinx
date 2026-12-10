@@ -19,7 +19,7 @@ impl Names {
 }
 
 pub fn add_captures(names: &mut Names, re: &crate::pattern::Regex) {
-    for (_, name) in re.named() { if !names.captures.iter().any(|c| c == name) { names.captures.push(name.to_string()) } }
+    for name in re.names().flatten() { if !names.captures.iter().any(|c| c == name) { names.captures.push(name.to_string()) } }
 }
 
 pub fn add_user(user: &mut Vec<String>, name: &str) {

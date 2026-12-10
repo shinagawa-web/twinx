@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use chrono::{DateTime, Local};
 
-use twinx_engine::pattern::{BytesRegex, Failed, Regex};
+use twinx_engine::pattern::{BytesCaptures, BytesRegex, Captures, Failed, Regex};
 pub use twinx_engine::vars::{add_set, add_user, builtin_in, bytes, changeable, nginx_has, plain, text, Names, Part, Template, Var};
 
 #[derive(Debug, Default)]
@@ -32,6 +32,7 @@ pub struct Shared {
     pub nodelay: std::sync::atomic::AtomicBool,
     pub rewritten: std::sync::atomic::AtomicBool,
     pub unlocated: std::sync::atomic::AtomicBool,
+    pub steps: twinx_engine::backtrack::Steps,
     pub internal: std::sync::atomic::AtomicBool,
     pub body_read: std::sync::atomic::AtomicBool,
     pub timedout: std::sync::atomic::AtomicBool,
@@ -67,8 +68,8 @@ pub struct Files {
 
 impl Files {
     fn fastcgi_split(&self, r: &Request) -> (String, String) {
-        let (mut script, path_info) = match self.fastcgi_split.as_ref().map_or(Ok(None), |re| re.captures(&r.uri)) {
-            Ok(Some(mut c)) if c.len() >= 3 => (std::mem::take(&mut c[1]), std::mem::take(&mut c[2])),
+        let (mut script, path_info) = match self.fastcgi_split.as_ref().map_or(Ok(None), |re| re.captures(&r.uri, &r.shared.steps)) {
+            Ok(Some(c)) if c.count() >= 3 => (c.get(1).into_owned(), c.get(2).into_owned()),
             Err(failed) => { regex_failed(r, &failed); return Default::default() }
             _ => (r.uri.clone(), String::new()),
         };
@@ -188,21 +189,22 @@ impl Request {
         vars.push((name.to_string(), value));
     }
 
-    pub fn set_captures(&self, re: &Regex, caps: Vec<String>) {
+    pub fn set_captures(&self, re: &Regex, caps: &Captures) {
         self.clear_captures();
-        let named: Vec<_> = re.named().into_iter().map(|(i, name)| (name, caps[i].clone())).collect();
-        caps.into_iter().enumerate().for_each(|(i, value)| self.set_var(&i.to_string(), value));
-        named.into_iter().for_each(|(name, value)| self.set_var(name, value));
+        let value = |i: usize| caps.get(i).into_owned();
+        (0..caps.count()).for_each(|i| self.set_var(&i.to_string(), value(i)));
+        re.names().enumerate().for_each(|(i, name)| if let Some(name) = name { self.set_var(name, value(i)) });
     }
 
     pub fn clear_captures(&self) {
         self.shared.vars.lock().unwrap().retain(|v| !v.0.bytes().all(|c| c.is_ascii_digit()));
     }
 
-    pub fn set_byte_captures(&self, re: &BytesRegex, caps: &[Vec<u8>]) {
+    pub fn set_byte_captures(&self, re: &BytesRegex, caps: &BytesCaptures) {
         self.clear_captures();
-        caps.iter().enumerate().for_each(|(i, value)| self.set_var(&i.to_string(), text(value)));
-        re.named().into_iter().for_each(|(i, name)| self.set_var(name, text(&caps[i])));
+        let value = |i: usize| text(caps.get(i));
+        (0..caps.count()).for_each(|i| self.set_var(&i.to_string(), value(i)));
+        re.names().enumerate().for_each(|(i, name)| if let Some(name) = name { self.set_var(name, value(i)) });
     }
 }
 
@@ -370,7 +372,7 @@ impl Evaluate for Var {
             Var::InvalidReferer => {
                 let referers = r.shared.referers.lock().unwrap().clone();
                 let referer = r.headers.iter().find(|h| h.0.eq_ignore_ascii_case("referer")).map(|h| h.1.as_str());
-                if referers.is_none_or(|v| v.valid(referer, &mut |failed| regex_failed(r, &failed))) { String::new() } else { "1".to_string() }
+                if referers.is_none_or(|v| v.valid(referer, &r.shared.steps, &mut |failed| regex_failed(r, &failed))) { String::new() } else { "1".to_string() }
             }
             Var::Browser(modern) => {
                 let browser = r.shared.browser.lock().unwrap().clone();

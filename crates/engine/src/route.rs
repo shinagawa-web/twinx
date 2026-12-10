@@ -1,5 +1,6 @@
 use std::cmp::Reverse;
 
+use crate::backtrack::Steps;
 use crate::conf::kind::Kind;
 use crate::conf::{ConfigOf, LevelOf, LocationOf, ServerOf};
 use crate::location::Match;
@@ -11,18 +12,18 @@ pub type Captures = Vec<(String, String)>;
 
 pub type Found<'a, K> = (&'a str, &'a LevelOf<K>, bool);
 
-pub fn server<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr, host: Option<&str>) -> (&'a ServerOf<K>, Captures, Option<Failed>) {
-    match named(config, listen, host) {
+pub fn server<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr, host: Option<&str>, steps: &Steps) -> (&'a ServerOf<K>, Captures, Option<Failed>) {
+    match named(config, listen, host, steps) {
         Ok(Some((s, _, c))) => (s, c, None),
         found => (default_server(config, listen), Vec::new(), found.err()),
     }
 }
 
-pub fn named<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr, host: Option<&str>) -> Result<Option<(&'a ServerOf<K>, &'a ServerName, Captures)>, Failed> {
-    name_search(config.servers.iter().filter(|s| s.listen.contains(listen)).map(|s| (s, &s.names[..])), host)
+pub fn named<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr, host: Option<&str>, steps: &Steps) -> Result<Option<(&'a ServerOf<K>, &'a ServerName, Captures)>, Failed> {
+    name_search(config.servers.iter().filter(|s| s.listen.contains(listen)).map(|s| (s, &s.names[..])), host, steps)
 }
 
-pub fn name_search<'a, T: Copy>(on: impl Iterator<Item = (T, &'a [ServerName])> + Clone, host: Option<&str>) -> Result<Option<(T, &'a ServerName, Captures)>, Failed> {
+pub fn name_search<'a, T: Copy>(on: impl Iterator<Item = (T, &'a [ServerName])> + Clone, host: Option<&str>, steps: &Steps) -> Result<Option<(T, &'a ServerName, Captures)>, Failed> {
     let on = || on.clone();
     let host = host.unwrap_or_default();
     let mut best: Option<(u8, Reverse<usize>, T, &ServerName)> = None;
@@ -39,10 +40,9 @@ pub fn name_search<'a, T: Copy>(on: impl Iterator<Item = (T, &'a [ServerName])> 
     if let Some((_, _, s, n)) = best { return Ok(Some((s, n, Vec::new()))); }
     for (s, n) in on().flat_map(|(s, names)| names.iter().map(move |n| (s, n))) {
         let ServerName::Regex(re) = n else { continue };
-        let Some(c) = re.captures(host)? else { continue };
-        let named = re.named();
-        let of = |i: usize| named.iter().filter(move |n| n.0 == i).map(|n| n.1.to_string());
-        return Ok(Some((s, n, c.iter().enumerate().flat_map(|(i, v)| std::iter::once(i.to_string()).chain(of(i)).map(move |n| (n, v.clone()))).collect())));
+        let Some(c) = re.captures(host, steps)? else { continue };
+        let captures = re.names().enumerate().flat_map(|(i, name)| { let v = c.get(i); [Some(i.to_string()), name.map(String::from)].into_iter().flatten().map(move |n| (n, v.to_string())) }).collect();
+        return Ok(Some((s, n, captures)));
     }
     Ok(None)
 }
@@ -56,8 +56,8 @@ pub fn limited<'a, K: Kind>(level: &'a LevelOf<K>, method: &str) -> Option<&'a L
     level.limit_except.as_ref().filter(|(methods, ..)| !methods.iter().any(|m| m == method)).map(|(_, l, _)| &**l)
 }
 
-pub fn search<'a, K: Kind>(server: &'a ServerOf<K>, uri: &str) -> (Found<'a, K>, Option<usize>, Option<usize>, Option<Failed>) {
-    let mut search = Search { found: None, regex: None, failed: None };
+pub fn search<'a, K: Kind>(server: &'a ServerOf<K>, uri: &str, steps: &Steps) -> (Found<'a, K>, Option<usize>, Option<usize>, Option<Failed>) {
+    let mut search = Search { steps, found: None, regex: None, failed: None };
     let redirect = search.level(&server.locations, &server.children, uri) == Ended::Redirect;
     let found = search.found.map_or(("", &server.level, false), |i| (server.locations[i].path.as_str(), &server.locations[i].level, redirect));
     (found, search.found, search.regex, search.failed)
@@ -66,9 +66,9 @@ pub fn search<'a, K: Kind>(server: &'a ServerOf<K>, uri: &str) -> (Found<'a, K>,
 #[derive(PartialEq)]
 enum Ended { Exact, Redirect, Other }
 
-struct Search { found: Option<usize>, regex: Option<usize>, failed: Option<Failed> }
+struct Search<'a> { steps: &'a Steps, found: Option<usize>, regex: Option<usize>, failed: Option<Failed> }
 
-impl Search {
+impl Search<'_> {
     fn level<K: Kind>(&mut self, locs: &[LocationOf<K>], inside: &[usize], uri: &str) -> Ended {
         let (mut equal, mut redirect, mut longest) = (false, None, None::<usize>);
         for &i in inside {
@@ -98,7 +98,7 @@ impl Search {
         if noregex { return Ended::Other; }
         for &i in inside {
             let Match::Regex(re) = &locs[i].kind else { continue };
-            match re.is_match(&bytes(uri)) {
+            match re.is_match(&bytes(uri), self.steps) {
                 Ok(false) => continue,
                 Ok(true) => {}
                 Err(failed) => { self.failed = Some(failed); return Ended::Other }
@@ -130,24 +130,24 @@ mod tests {
     fn a_server_is_chosen_from_what_was_read() {
         let config = read("server { listen 127.0.0.1:80; listen unix:/a.sock; server_name a *.b; }\nserver { listen 127.0.0.1:80 default_server; server_name b.* ~^(?<n>c)\\d$; }");
         let (inet, unix) = (Socket::Inet("127.0.0.1:80".parse().unwrap()), Socket::unix("unix:/a.sock").unwrap());
-        let at = |on: &Socket, host: &str| server(&config, on, Some(host)).0.at.clone();
+        let at = |on: &Socket, host: &str| server(&config, on, Some(host), &Default::default()).0.at.clone();
         assert_eq!(["a", "x.b", "b.x", "c1", "other"].map(|h| at(&inet, h)), ["t:3", "t:3", "t:4", "t:4", "t:4"]);
         assert_eq!(at(&unix, "b.x"), "t:3");
-        assert_eq!(server(&config, &inet, Some("c1")).1, [("0", "c1"), ("1", "c"), ("n", "c")].map(|(n, v)| (n.to_string(), v.to_string())));
-        assert!(matches!(named(&config, &inet, None), Ok(None)));
+        assert_eq!(server(&config, &inet, Some("c1"), &Default::default()).1, [("0", "c1"), ("1", "c"), ("n", "c")].map(|(n, v)| (n.to_string(), v.to_string())));
+        assert!(matches!(named(&config, &inet, None, &Default::default()), Ok(None)));
     }
 
     #[test]
     fn a_location_is_chosen_from_what_was_read() {
         let config = read("server {\nlisten 127.0.0.1:80;\nlocation = /x { }\nlocation /p/ { proxy_pass http://127.0.0.1:81; }\nlocation ^~ /n/ { limit_except GET { deny all; } }\nlocation ~ \\.php$ { }\n}");
         let s = &config.servers[0];
-        let found = |uri: &str| { let ((path, _, redirect), i, regex, _) = search(s, uri); (path, redirect, i.is_some(), regex.is_some()) };
+        let found = |uri: &str| { let ((path, _, redirect), i, regex, _) = search(s, uri, &Default::default()); (path, redirect, i.is_some(), regex.is_some()) };
         assert_eq!(found("/x"), ("/x", false, true, false));
         assert_eq!(found("/p"), ("/p/", true, true, false));
         assert_eq!(found("/p/a.php"), ("\\.php$", false, true, true));
         assert_eq!(found("/n/a.php"), ("/n/", false, true, false));
         assert_eq!(found("/y"), ("", false, false, false));
-        let level = search(s, "/n/").0.1;
+        let level = search(s, "/n/", &Default::default()).0.1;
         assert!(limited(level, "POST").is_some() && limited(level, "GET").is_none() && limited(level, "HEAD").is_none());
     }
 
@@ -156,10 +156,10 @@ mod tests {
         let config = read("server {\nlisten 127.0.0.1:80;\nserver_name ~^(a+)+(?!b)$;\nlocation /p/ { location ~ ^/p/(a+)+(?!b)$ { } }\nlocation /q/ { location ~ ^/q/(a+)+(?!b)$ { } }\nlocation ~ ^/q { }\n}");
         let bad = format!("{}!", "a".repeat(60));
         let (s, inet) = (&config.servers[0], Socket::Inet("127.0.0.1:80".parse().unwrap()));
-        let found = |uri: &str| { let ((path, _, _), _, _, failed) = search(s, uri); (path, failed.is_some()) };
+        let found = |uri: &str| { let ((path, _, _), _, _, failed) = search(s, uri, &Default::default()); (path, failed.is_some()) };
         assert_eq!(found(&format!("/p/{bad}")), ("/p/", true));
         assert_eq!(found(&format!("/q/{bad}")), ("^/q", false));
         assert_eq!(found("/p/aa"), ("^/p/(a+)+(?!b)$", false));
-        assert!(server(&config, &inet, Some(&bad)).2.is_some() && server(&config, &inet, Some("aa")).2.is_none());
+        assert!(server(&config, &inet, Some(&bad), &Default::default()).2.is_some() && server(&config, &inet, Some("aa"), &Default::default()).2.is_none());
     }
 }

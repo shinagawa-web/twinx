@@ -44,7 +44,7 @@ mod tests {
         assert_eq!(server_name("a*").unwrap_err(), "invalid server name or wildcard \"a*\"");
         assert_eq!(server_name("~").unwrap_err(), "empty regex in server name \"~\"");
         let found = server_name("~^(?<who>.+)\\.a$").unwrap();
-        assert!(matches!(&found[..], [ServerName::Regex(re)] if re.is_match("X.A").unwrap()));
+        assert!(matches!(&found[..], [ServerName::Regex(re)] if re.is_match("X.A", &Default::default()).unwrap()));
         let mut names = Names::default();
         regex_captures(&mut names, &found);
         assert_eq!(names.captures, ["who"]);

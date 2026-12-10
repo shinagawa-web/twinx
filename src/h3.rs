@@ -404,7 +404,7 @@ impl Crypto {
         let Some(fallback) = &self.fallback else { return Ok(&self.default) };
         let name = crate::tls::hello_name(hello).map(|n| n.strip_suffix('.').unwrap_or(&n).to_ascii_lowercase());
         let on = self.servers.iter().map(|c| (c, &c.names[..]));
-        let found = twinx_engine::route::name_search(on, name.as_deref());
+        let found = twinx_engine::route::name_search(on, name.as_deref(), &Default::default());
         let found = found.map_err(|failed| quinn_proto::TransportError { code: quinn_proto::TransportErrorCode::crypto(0x50), frame: None, reason: failed.0 })?;
         let server = found.map_or(fallback, |(c, _, _)| c);
         if server.reject {

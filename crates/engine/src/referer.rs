@@ -1,3 +1,4 @@
+use crate::backtrack::Steps;
 use crate::pattern::{Failed, Regex};
 use crate::server_name::{ServerName, server_name};
 
@@ -54,7 +55,7 @@ impl Referers {
         exact.map(|(_, u)| u).or_else(head).or_else(tail)
     }
 
-    pub fn valid(&self, referer: Option<&str>, failed: &mut dyn FnMut(Failed)) -> bool {
+    pub fn valid(&self, referer: Option<&str>, steps: &Steps, failed: &mut dyn FnMut(Failed)) -> bool {
         let Some(referer) = referer else { return self.none };
         let rest = (referer.len() >= "http://i.ru".len()).then(|| strip_scheme(referer)).flatten();
         let Some(rest) = rest else { return self.blocked };
@@ -66,7 +67,7 @@ impl Referers {
             let path = &rest[rest[end..].find('/').map_or(rest.len(), |at| end + at)..];
             return path.as_bytes().starts_with(uri.as_bytes());
         }
-        let mut valid = |re: &Regex, s: &str| re.is_match(s).unwrap_or_else(|f| { failed(f); true });
+        let mut valid = |re: &Regex, s: &str| re.is_match(s, steps).unwrap_or_else(|f| { failed(f); true });
         self.name_regexes.iter().any(|re| valid(re, &host)) || self.regexes.iter().any(|re| valid(re, rest))
     }
 }
@@ -90,22 +91,22 @@ mod tests {
     fn hosts_wildcards_and_uris() {
         let r = referers("*.example.com www.example.* .example.net a.org/uri");
         for ok in ["http://x.example.com", "https://a.b.example.com:80/", "http://www.example.zz", "http://example.net", "http://x.example.net", "http://a.org/urii", "http://A.org:8/uri"] {
-            assert!(r.valid(Some(ok), &mut |_| {}), "{ok}");
+            assert!(r.valid(Some(ok), &Default::default(), &mut |_| {}), "{ok}");
         }
         for bad in ["http://example.com", "http://a.org/ur", "http://a.org/URI", "a.org/uri", "http://www.example", "ftp://x.example.com"] {
-            assert!(!r.valid(Some(bad), &mut |_| {}), "{bad}");
+            assert!(!r.valid(Some(bad), &Default::default(), &mut |_| {}), "{bad}");
         }
-        assert!(!r.valid(None, &mut |_| {}));
-        assert!(referers("none").valid(None, &mut |_| {}) && !referers("none").valid(Some(""), &mut |_| {}));
-        assert!(referers("blocked x").valid(Some("foobar"), &mut |_| {}) && !referers("blocked x").valid(Some("http://y.org"), &mut |_| {}));
+        assert!(!r.valid(None, &Default::default(), &mut |_| {}));
+        assert!(referers("none").valid(None, &Default::default(), &mut |_| {}) && !referers("none").valid(Some(""), &Default::default(), &mut |_| {}));
+        assert!(referers("blocked x").valid(Some("foobar"), &Default::default(), &mut |_| {}) && !referers("blocked x").valid(Some("http://y.org"), &Default::default(), &mut |_| {}));
     }
 
     #[test]
     fn regexes_and_server_names() {
         let mut r = referers("~exa(?-i)mple ~/u$ server_names");
         r.add_server_names(&server_name("~^ba").unwrap().into_iter().chain(server_name("loc").unwrap()).collect::<Vec<_>>());
-        for ok in ["http://EXAmple.org", "http://x.org/u", "http://BAr/x", "http://LOC:1"] { assert!(r.valid(Some(ok), &mut |_| {}), "{ok}"); }
-        for bad in ["http://exaMple.org", "http://foobar", "loc", &format!("http://{}", "e".repeat(257))] { assert!(!r.valid(Some(bad), &mut |_| {}), "{bad}"); }
+        for ok in ["http://EXAmple.org", "http://x.org/u", "http://BAr/x", "http://LOC:1"] { assert!(r.valid(Some(ok), &Default::default(), &mut |_| {}), "{ok}"); }
+        for bad in ["http://exaMple.org", "http://foobar", "loc", &format!("http://{}", "e".repeat(257))] { assert!(!r.valid(Some(bad), &Default::default(), &mut |_| {}), "{bad}"); }
         assert!(Referers::parse(&mut crate::vars::Names::default(), &["ex*ample".to_string()]).unwrap_err().contains("invalid hostname or wildcard \"ex*ample\""));
     }
 }

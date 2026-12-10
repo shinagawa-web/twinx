@@ -19,6 +19,7 @@ use crate::conf::{Condition, Config, CookieFlags, CookiePattern, CookieRewrite, 
 use crate::conf::kind::{Kind, Plain, Runtime};
 use twinx_engine::conf::{ConfigOf, LevelOf, OpOf, ServerOf};
 use twinx_engine::pass::PlainPass;
+use twinx_engine::backtrack::Steps;
 use twinx_engine::pattern::Failed;
 use twinx_engine::request::{Head, decode, http11, valid_host};
 use twinx_engine::route;
@@ -564,7 +565,8 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         requests += 1;
         let mut phase = Phase::default();
         let default = config.servers.iter().find(|s| s.listen.contains(&listen)).unwrap_or(&config.servers[0]);
-        let buffers = |host: Option<&str>| server(config, listen, host).0.level.large_header_buffers;
+        let steps = Steps::default();
+        let buffers = |host: Option<&str>| server(config, listen, host, &steps).0.level.large_header_buffers;
         let mut timed_out = None;
         let (end, overflowed, mut room) = loop {
             if !buf.is_empty() && !(requests == 1 && crate::h2::PREFACE.starts_with(&buf[..buf.len().min(crate::h2::PREFACE.len())])) { phase.reading() }
@@ -643,6 +645,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
             shared: spare.take().unwrap_or_else(|| Arc::new(crate::vars::Shared { number: peer.1, fd: stream.tcp().map(std::os::fd::AsRawFd::as_raw_fd), nodelay: AtomicBool::new(nodelay), held: origin.as_ref().map(|o| o.held.clone()).unwrap_or_default(), ..Default::default() })),
             ssl: ssl.clone(),
         };
+        r.shared.steps.set(steps.left());
         let _ = r.shared.config.set(config.clone());
         let parsed = parse(&mut r, &buf[..end], &default.level, matches!(stream, Stream::Pipe(_)));
         phase.writing();
@@ -654,7 +657,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
             let action = if line_read { "request headers" } else if pipelined { "pipelined request line" } else { "request line" };
             log_at(&default.level, &r, "info", &format!("client timed out (110: Connection timed out) while reading client {action}"), "");
         }
-        let (server, captures, failed) = server(config, listen, r.host.as_deref());
+        let (server, captures, failed) = server(config, listen, r.host.as_deref(), &r.shared.steps);
         name_captures(&mut r, captures);
         let parsed = if let Some(failed) = failed.filter(|_| parsed.is_ok()) { log_at(&server.level, &r, "alert", &failed.0, ""); Err(CLOSED) } else { parsed };
         let parsed = parsed.and_then(|()| if r.headers.len().saturating_sub(origin.as_ref().map_or(0, |o| o.made)) > server.level.max_headers { Err(400) } else { Ok(()) });
@@ -1521,7 +1524,7 @@ pub(crate) fn script<'a, K: Run>(to: &mut Cow<'_, Request>, ops: &'a [OpOf<K>], 
             OpOf::Rewrite(rw) => rw,
         };
         let notice = |to: &Request, msg: String| if s.level.rewrite_log { K::log_at(s.level, to, "notice", &msg) };
-        let caps = match rw.regex.captures(&to.uri) {
+        let caps = match rw.regex.captures(&to.uri, &to.shared.steps) {
             Ok(caps) => caps,
             Err(failed) => { K::log_at(s.level, to, "alert", &failed.0); return Stop::Answer(Box::new(special(500))) }
         };
@@ -1531,7 +1534,7 @@ pub(crate) fn script<'a, K: Run>(to: &mut Cow<'_, Request>, ops: &'a [OpOf<K>], 
             continue
         };
         notice(to, format!("\"{}\" matches \"{}\"", rw.regex.as_str(), to.uri));
-        to.set_captures(&rw.regex, caps);
+        to.set_captures(&rw.regex, &caps);
         let (uri, new_args) = replacement(rw, to);
         let uri = if rw.redirect { unescape_redirect(&uri) } else { uri };
         let old = &args(to).get(1..).unwrap_or_default().to_string();
@@ -1869,7 +1872,7 @@ async fn ssi_body(server: &Server, level: &Level, r: &Request, body: Vec<u8>, va
             crate::ssi::Piece::Invalid if !state.output => Ok(()),
             crate::ssi::Piece::Invalid => Err(()),
             crate::ssi::Piece::Command(name, params) if ["if", "elif", "else", "endif"].contains(&name.as_str()) => state.apply(&name, &params, |e| {
-                let (matched, captures) = crate::ssi::test(e, |n| ssi_variable(server, r, vars, n, &timefmt))?;
+                let (matched, captures) = crate::ssi::test(e, &r.shared.steps, |n| ssi_variable(server, r, vars, n, &timefmt))?;
                 if matched { vars.borrow_mut().extend(captures) }
                 Ok(matched)
             }),
@@ -3800,8 +3803,8 @@ pub fn holds<K: Kind>(r: &Request, cond: &Condition, level: &LevelOf<K>) -> Resu
     Ok(match cond {
         Condition::Var(var) => !matches!(value(var).as_str(), "" | "0"),
         Condition::Equal(var, to, not) => (value(var) == value(to)) != *not,
-        Condition::Match(var, re, not) => match re.captures(&value(var))? {
-            Some(c) => { r.set_captures(re, c); !*not }
+        Condition::Match(var, re, not) => match re.captures(&value(var), &r.shared.steps)? {
+            Some(c) => { r.set_captures(re, &c); !*not }
             None => { r.clear_captures(); *not }
         },
         Condition::File(path, test, not) => {
@@ -4342,7 +4345,7 @@ fn gzip_ok(r: &Request, level: &Level, resp: Option<&Response>) -> bool {
     let ua = header(r, "user-agent");
     if !accepts || level.gzip_disable_msie6 && ua.is_some_and(|ua| browser(ua).0) { return false; }
     if !(http11(&r.line) || multiplexed(&r.line) || !level.gzip_http_11) { return false; }
-    let disabled = || ua.is_some_and(|ua| level.gzip_disable.iter().any(|re| re.is_match(ua).unwrap_or_else(|failed| { log_at(level, r, "alert", &failed.0, ""); true })));
+    let disabled = || ua.is_some_and(|ua| level.gzip_disable.iter().any(|re| re.is_match(ua, &r.shared.steps).unwrap_or_else(|failed| { log_at(level, r, "alert", &failed.0, ""); true })));
     if header(r, "via").is_none() { return !disabled(); }
     let p = |name: &str| crate::conf::GZIP_PROXIED.iter().find(|m| m.0 == name).is_some_and(|m| level.gzip_proxied & m.1 != 0);
     if p("off") { return false; }
@@ -4824,7 +4827,7 @@ fn rewrite_cookie(r: &Request, cookie: &str, level: &Level) -> Result<Option<Str
 
 fn cookie_flags(r: &Request, rules: &[CookieFlags], level: &Level, attrs: &mut Vec<(String, Option<String>)>) -> Result<bool, Failed> {
     let (sent, name) = (Sent::default(), attrs[0].0.clone());
-    let matches = |rule: &CookieFlags| Ok(match &rule.cookie { CookiePattern::Regex(re) => re.captures(&name)?.map(|c| r.set_captures(re, c)).is_some(), CookiePattern::Text(t) => t.render(r, &sent).eq_ignore_ascii_case(&name) });
+    let matches = |rule: &CookieFlags| Ok(match &rule.cookie { CookiePattern::Regex(re) => re.captures(&name, &r.shared.steps)?.map(|c| r.set_captures(re, &c)).is_some(), CookiePattern::Text(t) => t.render(r, &sent).eq_ignore_ascii_case(&name) });
     let mut found = None;
     for rule in rules { if matches(rule)? { found = Some(rule); break } }
     let Some(rule) = found else { return Ok(false) };
@@ -4847,8 +4850,8 @@ fn cookie_value(r: &Request, level: &Level, rw: &CookieRewrite, value: &str, dom
     let replacement = || rw.replacement.render(r, &Sent::default());
     match &rw.pattern {
         CookiePattern::Regex(re) => {
-            let caps = re.captures(value).unwrap_or_else(|failed| { log_at(level, r, "alert", &failed.0, ""); None });
-            r.set_captures(re, caps?);
+            let caps = re.captures(value, &r.shared.steps).unwrap_or_else(|failed| { log_at(level, r, "alert", &failed.0, ""); None });
+            r.set_captures(re, &caps?);
             Some(replacement())
         }
         CookiePattern::Text(p) if domain => {
@@ -5346,8 +5349,8 @@ fn name_captures(r: &mut Request, captures: Vec<(String, String)>) {
     r.captures = named;
 }
 
-pub fn server<'a>(config: &'a Config, listen: SocketAddr, host: Option<&str>) -> (&'a Server, Vec<(String, String)>, Option<Failed>) {
-    route::server(config, &listen, host)
+pub fn server<'a>(config: &'a Config, listen: SocketAddr, host: Option<&str>, steps: &Steps) -> (&'a Server, Vec<(String, String)>, Option<Failed>) {
+    route::server(config, &listen, host, steps)
 }
 
 pub fn route<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr, local: SocketAddr, head: &str) -> Result<(&'a ServerOf<K>, Option<usize>, Request), u16> {
@@ -5359,24 +5362,24 @@ pub fn route<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr, local: Sock
         upstream_past: None, upstream: Vec::new(), captures: Vec::new(), shared: Default::default(), ssl: None,
     };
     parse(&mut r, head.as_bytes(), &default.level, false)?;
-    let (server, captures, failed) = route::server(config, listen, r.host.as_deref());
+    let (server, captures, failed) = route::server(config, listen, r.host.as_deref(), &r.shared.steps);
     if failed.is_some() { return Err(500) }
     name_captures(&mut r, captures);
     r.server_name = server.name.clone();
-    if route::search(server, &r.uri).3.is_some() { return Err(500) }
+    if route::search(server, &r.uri, &r.shared.steps).3.is_some() { return Err(500) }
     let found = relocated(server, &r);
     Ok((server, found, r))
 }
 
 pub fn relocated<K: Kind>(server: &ServerOf<K>, r: &Request) -> Option<usize> {
-    let (_, found, regex, _) = route::search(server, &r.uri);
+    let (_, found, regex, _) = route::search(server, &r.uri, &r.shared.steps);
     location_captures(server, regex, r, &r.uri);
     found
 }
 
 fn location_captures<K: Kind>(server: &ServerOf<K>, regex: Option<usize>, r: &Request, uri: &str) {
     if let Some(Match::Regex(re)) = regex.map(|i| &server.locations[i].kind) {
-        if let Ok(Some(caps)) = re.captures(&crate::vars::bytes(uri)) { r.set_byte_captures(re, &caps); }
+        if let Ok(Some(caps)) = re.captures(&crate::vars::bytes(uri), &r.shared.steps) { r.set_byte_captures(re, &caps); }
     }
 }
 
@@ -5395,7 +5398,7 @@ fn head_from(config: &Config, listen: SocketAddr, number: u64, connected: Instan
 
 fn header_timeout(config: &Config, listen: SocketAddr, ssl: Option<&crate::tls::Session>, default: &Server, requests: u64) -> Duration {
     let sni = ssl.map(|s| s.server_name.trim_end_matches('.').to_ascii_lowercase()).filter(|n| !n.is_empty() && requests > 1);
-    sni.map_or(default, |n| server(config, listen, Some(&n)).0).level.client_header_timeout
+    sni.map_or(default, |n| server(config, listen, Some(&n), &Default::default()).0).level.client_header_timeout
 }
 
 fn keepalive(r: &Request) -> bool {
@@ -5408,7 +5411,7 @@ fn keepalive(r: &Request) -> bool {
 type Found<'a> = route::Found<'a, Runtime>;
 
 fn located<'a>(server: &'a Server, r: &Request, uri: &str) -> Found<'a> {
-    let (found, _, regex, failed) = route::search(server, uri);
+    let (found, _, regex, failed) = route::search(server, uri, &r.shared.steps);
     location_captures(server, regex, r, uri);
     r.shared.unlocated.store(failed.is_some(), std::sync::atomic::Ordering::Relaxed);
     if let Some(failed) = failed { log_at(found.1, r, "alert", &failed.0, ""); }
@@ -5417,7 +5420,7 @@ fn located<'a>(server: &'a Server, r: &Request, uri: &str) -> Found<'a> {
 
 #[cfg(test)]
 fn location<'a>(server: &'a Server, uri: &str) -> Found<'a> {
-    route::search(server, uri).0
+    route::search(server, uri, &Default::default()).0
 }
 
 fn page(status: u16) -> String {
@@ -5571,7 +5574,7 @@ pub(crate) mod tests {
     fn a_background_update_keeps_the_captures_and_variables() {
         let r = crate::vars::tests::request();
         let re = twinx_engine::pattern::Regex::new("/(reg)(?P<name>exp)", false).unwrap();
-        r.set_captures(&re, re.captures("/regexp.html").unwrap().unwrap());
+        r.set_captures(&re, &re.captures("/regexp.html", &Default::default()).unwrap().unwrap());
         r.set_var("v", "1".to_string());
         let u = updater(&r);
         assert!(u.shared.updater && !Arc::ptr_eq(&u.shared, &r.shared));
@@ -6438,7 +6441,7 @@ pub(crate) mod tests {
         let open = vec![(a.1, a.0), (b.1, b.0)];
         assert_eq!(bind(&config, &open, |_| {}).unwrap().iter().map(|l| l.1).collect::<Vec<_>>(), [a.0, b.0]);
         assert_eq!((&*default_server(&config, a.0).name, &*default_server(&config, b.0).name), ("one", "two"));
-        assert_eq!(&*server(&config, b.0, Some("other")).0.name, "two");
+        assert_eq!(&*server(&config, b.0, Some("other"), &Default::default()).0.name, "two");
     }
 
     #[test]
@@ -7294,7 +7297,7 @@ pub(crate) mod tests {
     fn speaks_http2_where_the_address_or_the_server_says_so() {
         let text = "events {} http { server { listen 127.0.0.1:8080; server_name one; } server { listen 127.0.0.1:8080 http2; server_name two; } server { listen 127.0.0.1:8081; server_name three; } server { listen 127.0.0.1:8081; server_name four; http2 on; } }";
         let config = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
-        let on = |addr: &str, name: &str| http2(&config, addr.parse().unwrap(), server(&config, addr.parse().unwrap(), Some(name)).0);
+        let on = |addr: &str, name: &str| http2(&config, addr.parse().unwrap(), server(&config, addr.parse().unwrap(), Some(name), &Default::default()).0);
         assert!(on("127.0.0.1:8080", "one") && on("127.0.0.1:8080", "two"));
         assert!(!on("127.0.0.1:8081", "three") && on("127.0.0.1:8081", "four"));
     }
@@ -10170,11 +10173,11 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
                     server { listen 127.0.0.1:8080; server_name \"~^(?P<n1>[a-z]+)\\Q.h\\E$\"; } }";
         let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let listen = "127.0.0.1:8080".parse().unwrap();
-        let name = |host: Option<&str>| server(&config, listen, host).0.name.clone();
+        let name = |host: Option<&str>| server(&config, listen, host, &Default::default()).0.name.clone();
         let cases = [(Some("zz"), "a"), (None, ""), (Some("y.b.c"), "*.b.c"), (Some("y.x.b.c"), "*.x.b.c"), (Some("d.e"), "*.x.b.c"), (Some("y.d.e"), "*.x.b.c"),
                      (Some("f.z"), "f.*"), (Some("f.g.z"), "f.*"), (Some("xyz.h"), "~^(?P<n1>[a-z]+)\\Q.h\\E$"), (Some("xyzah"), "a")];
         for (host, expected) in cases { assert_eq!(&*name(host), expected, "{host:?}"); }
-        let captures = server(&config, listen, Some("xyz.h")).1;
+        let captures = server(&config, listen, Some("xyz.h"), &Default::default()).1;
         assert_eq!(captures, [("0", "xyz.h"), ("1", "xyz"), ("n1", "xyz")].map(|(n, v)| (n.to_string(), v.to_string())));
         let (_, mut r) = request("GET / HTTP/1.0\n\n");
         name_captures(&mut r, captures);
@@ -10192,8 +10195,8 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
                     server { listen 127.0.0.1:8080; server_name b; } }";
         let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let listen = "127.0.0.1:8080".parse().unwrap();
-        assert_eq!(&*server(&config, listen, Some("b")).0.name, "b");
-        assert_eq!(&*server(&config, listen, Some("c")).0.name, "a");
+        assert_eq!(&*server(&config, listen, Some("b"), &Default::default()).0.name, "b");
+        assert_eq!(&*server(&config, listen, Some("c"), &Default::default()).0.name, "a");
         let s = &config.servers[0];
         assert_eq!((location(s, "/p").0, location(s, "/p").2), ("/p/", true));
         assert_eq!((location(s, "/p/x").0, location(s, "/p/x").2), ("/p/", false));

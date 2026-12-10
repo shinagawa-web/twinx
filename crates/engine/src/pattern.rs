@@ -1,6 +1,7 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 
-use crate::backtrack::{Backtrack, Spans};
+use crate::backtrack::{Backtrack, Spans, Steps};
 use crate::vars::{bytes, text};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -31,8 +32,58 @@ fn choose<T>(plain: Result<T, regex::Error>, p: &str, caseless: bool, back: impl
     }
 }
 
-fn find(b: &Backtrack, subject: &[u8]) -> Result<Option<Spans>, Failed> {
-    b.find(subject).map_err(|_| Failed(format!("pcre2_match() failed: -47 on \"{}\" using \"{}\"", text(subject), b.as_str())))
+fn find(b: &Backtrack, subject: &[u8], steps: &Steps) -> Result<Option<Spans>, Failed> {
+    b.find(subject, steps).map_err(|_| Failed(format!("pcre2_match() failed: -47 on \"{}\" using \"{}\"", text(subject), b.as_str())))
+}
+
+pub enum Names<'r> {
+    Plain(regex::CaptureNames<'r>),
+    Bytes(regex::bytes::CaptureNames<'r>),
+    Back(std::slice::Iter<'r, Option<String>>),
+}
+
+impl<'r> Iterator for Names<'r> {
+    type Item = Option<&'r str>;
+
+    fn next(&mut self) -> Option<Option<&'r str>> {
+        match self { Names::Plain(n) => n.next(), Names::Bytes(n) => n.next(), Names::Back(n) => n.next().map(Option::as_deref) }
+    }
+}
+
+pub enum Captures<'s> {
+    Plain(regex::Captures<'s>),
+    Back(Vec<u8>, Spans),
+}
+
+impl Captures<'_> {
+    pub fn count(&self) -> usize {
+        match self { Captures::Plain(c) => c.len(), Captures::Back(_, spans) => spans.len() }
+    }
+
+    pub fn get(&self, i: usize) -> Cow<'_, str> {
+        match self {
+            Captures::Plain(c) => Cow::Borrowed(c.get(i).map_or("", |m| m.as_str())),
+            Captures::Back(s, spans) => spans.get(i).cloned().flatten().map_or(Cow::Borrowed(""), |g| Cow::Owned(text(&s[g]))),
+        }
+    }
+}
+
+pub enum BytesCaptures<'s> {
+    Plain(regex::bytes::Captures<'s>),
+    Back(&'s [u8], Spans),
+}
+
+impl BytesCaptures<'_> {
+    pub fn count(&self) -> usize {
+        match self { BytesCaptures::Plain(c) => c.len(), BytesCaptures::Back(_, spans) => spans.len() }
+    }
+
+    pub fn get(&self, i: usize) -> &[u8] {
+        match self {
+            BytesCaptures::Plain(c) => c.get(i).map_or(&b""[..], |m| m.as_bytes()),
+            BytesCaptures::Back(s, spans) => spans.get(i).cloned().flatten().map_or(&b""[..], |g| &s[g]),
+        }
+    }
 }
 
 impl Regex {
@@ -48,21 +99,18 @@ impl Regex {
         match self { Regex::Plain(re) => re.captures_len(), Regex::Back(b) => b.names().len() }
     }
 
-    pub fn named(&self) -> Vec<(usize, &str)> {
-        match self {
-            Regex::Plain(re) => re.capture_names().enumerate().filter_map(|(i, n)| Some((i, n?))).collect(),
-            Regex::Back(b) => named(b),
-        }
+    pub fn names(&self) -> Names<'_> {
+        match self { Regex::Plain(re) => Names::Plain(re.capture_names()), Regex::Back(b) => Names::Back(b.names().iter()) }
     }
 
-    pub fn is_match(&self, s: &str) -> Result<bool, Failed> {
-        match self { Regex::Plain(re) => Ok(re.is_match(s)), Regex::Back(b) => Ok(find(b, &bytes(s))?.is_some()) }
+    pub fn is_match(&self, s: &str, steps: &Steps) -> Result<bool, Failed> {
+        match self { Regex::Plain(re) => Ok(re.is_match(s)), Regex::Back(b) => Ok(find(b, &bytes(s), steps)?.is_some()) }
     }
 
-    pub fn captures(&self, s: &str) -> Result<Option<Vec<String>>, Failed> {
+    pub fn captures<'s>(&self, s: &'s str, steps: &Steps) -> Result<Option<Captures<'s>>, Failed> {
         match self {
-            Regex::Plain(re) => Ok(re.captures(s).map(|c| c.iter().map(|m| m.map_or("", |m| m.as_str()).to_string()).collect())),
-            Regex::Back(b) => { let s = bytes(s); Ok(find(b, &s)?.map(|spans| spans.into_iter().map(|g| g.map_or_else(String::new, |g| text(&s[g]))).collect())) }
+            Regex::Plain(re) => Ok(re.captures(s).map(Captures::Plain)),
+            Regex::Back(b) => { let s = bytes(s); Ok(find(b, &s, steps)?.map(|spans| Captures::Back(s, spans))) }
         }
     }
 }
@@ -72,27 +120,20 @@ impl BytesRegex {
         choose(regex::bytes::Regex::new(p).map(BytesRegex::Plain), p, false, BytesRegex::Back)
     }
 
-    pub fn named(&self) -> Vec<(usize, &str)> {
+    pub fn names(&self) -> Names<'_> {
+        match self { BytesRegex::Plain(re) => Names::Bytes(re.capture_names()), BytesRegex::Back(b) => Names::Back(b.names().iter()) }
+    }
+
+    pub fn is_match(&self, s: &[u8], steps: &Steps) -> Result<bool, Failed> {
+        match self { BytesRegex::Plain(re) => Ok(re.is_match(s)), BytesRegex::Back(b) => Ok(find(b, s, steps)?.is_some()) }
+    }
+
+    pub fn captures<'s>(&self, s: &'s [u8], steps: &Steps) -> Result<Option<BytesCaptures<'s>>, Failed> {
         match self {
-            BytesRegex::Plain(re) => re.capture_names().enumerate().filter_map(|(i, n)| Some((i, n?))).collect(),
-            BytesRegex::Back(b) => named(b),
+            BytesRegex::Plain(re) => Ok(re.captures(s).map(BytesCaptures::Plain)),
+            BytesRegex::Back(b) => Ok(find(b, s, steps)?.map(|spans| BytesCaptures::Back(s, spans))),
         }
     }
-
-    pub fn is_match(&self, s: &[u8]) -> Result<bool, Failed> {
-        match self { BytesRegex::Plain(re) => Ok(re.is_match(s)), BytesRegex::Back(b) => Ok(find(b, s)?.is_some()) }
-    }
-
-    pub fn captures(&self, s: &[u8]) -> Result<Option<Vec<Vec<u8>>>, Failed> {
-        match self {
-            BytesRegex::Plain(re) => Ok(re.captures(s).map(|c| c.iter().map(|m| m.map_or(&b""[..], |m| m.as_bytes()).to_vec()).collect())),
-            BytesRegex::Back(b) => Ok(find(b, s)?.map(|spans| spans.into_iter().map(|g| g.map_or_else(Vec::new, |g| s[g].to_vec())).collect())),
-        }
-    }
-}
-
-fn named(b: &Backtrack) -> Vec<(usize, &str)> {
-    b.names().iter().enumerate().filter_map(|(i, n)| Some((i, n.as_deref()?))).collect()
 }
 
 pub fn pcre(p: &str) -> String {
@@ -149,23 +190,24 @@ mod tests {
     fn captures_keep_bytes_that_are_not_utf8() {
         let re = Regex::new("^/(?<n>.)(.)(?!x)", false).unwrap();
         let subject = text(b"/\xe9\xff");
-        assert_eq!((re.named(), re.groups()), (vec![(1, "n")], 3));
-        assert_eq!(re.captures(&subject).unwrap().unwrap().iter().map(|c| bytes(c)).collect::<Vec<_>>(), [&b"/\xe9\xff"[..], b"\xe9", b"\xff"]);
-        assert_eq!(re.captures("/ax").unwrap(), Some(vec!["/ax".to_string(), "a".into(), "x".into()]));
-        assert_eq!(re.captures("/axx").unwrap(), None);
+        let all = |s: &str| re.captures(s, &Steps::default()).unwrap().map(|c| (0..c.count()).map(|i| bytes(&c.get(i))).collect::<Vec<_>>());
+        assert_eq!((re.names().collect::<Vec<_>>(), re.groups()), (vec![None, Some("n"), None], 3));
+        assert_eq!(all(&subject).unwrap(), [&b"/\xe9\xff"[..], b"\xe9", b"\xff"]);
+        assert_eq!(all("/ax").unwrap(), [&b"/ax"[..], b"a", b"x"]);
+        assert_eq!(all("/axx"), None);
     }
 
     #[test]
     fn a_match_over_the_limit_fails() {
         let re = Regex::new("^(a+)+(?!b)$", false).unwrap();
         let subject = format!("{}!", "a".repeat(100));
-        assert_eq!(re.is_match(&subject).unwrap_err().0, format!("pcre2_match() failed: -47 on \"{subject}\" using \"^(a+)+(?!b)$\""));
+        assert_eq!(re.is_match(&subject, &Steps::default()).unwrap_err().0, format!("pcre2_match() failed: -47 on \"{subject}\" using \"^(a+)+(?!b)$\""));
     }
 
     #[test]
     fn bytes_and_the_last_newline() {
         let re = bytes_regex("^/[$]a.b$", false).unwrap();
-        assert!(re.is_match(b"/$a\xffb").unwrap() && !re.is_match("/$a\u{e9}b".as_bytes()).unwrap());
-        assert!(bytes_regex("^/[]$]$", false).unwrap().is_match(b"/$\n").unwrap() && bytes_regex("^/[^]]\\$", false).unwrap().is_match(b"/a$").unwrap());
+        assert!(re.is_match(b"/$a\xffb", &Steps::default()).unwrap() && !re.is_match("/$a\u{e9}b".as_bytes(), &Steps::default()).unwrap());
+        assert!(bytes_regex("^/[]$]$", false).unwrap().is_match(b"/$\n", &Steps::default()).unwrap() && bytes_regex("^/[^]]\\$", false).unwrap().is_match(b"/a$", &Steps::default()).unwrap());
     }
 }
