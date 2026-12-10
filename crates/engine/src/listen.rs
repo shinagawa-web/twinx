@@ -1,6 +1,6 @@
 use core::net::{IpAddr, SocketAddr};
 
-use crate::addr::{Socket, host_port, socket_addrs};
+use crate::addr::{Socket, host_port, socket_addrs, stand_in};
 use crate::host::Host;
 use crate::units::{atoi, seconds, size};
 
@@ -83,7 +83,8 @@ pub fn listen_addr(host: &dyn Host, arg: &str, analysis: bool) -> Result<SocketA
     let any = arg.strip_prefix('*').filter(|rest| rest.is_empty() || rest.starts_with(':'));
     let addr = any.map_or_else(|| arg.to_string(), |rest| format!("0.0.0.0{rest}"));
     if let Some((_, port)) = host_port(&addr, 80).filter(|_| analysis && listen_name(&addr).is_some()) {
-        return Ok(SocketAddr::from(([0, 0, 0, 0], port)));
+        let ip = listen_name(&addr).and_then(|name| stand_in(host, name)).unwrap_or(IpAddr::from([0, 0, 0, 0]));
+        return Ok(SocketAddr::new(ip, port));
     }
     listen(host, &addr).map_err(|_| format!("host not found in \"{arg}\" of the \"listen\" directive"))
 }
@@ -97,6 +98,14 @@ pub fn listen_name(arg: &str) -> Option<&str> {
     };
     let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
     (!host.is_empty() && host != "*" && host.parse::<IpAddr>().is_err()).then_some(host)
+}
+
+pub fn not_looked_up<'a>(host: &dyn Host, arg: &'a str) -> Option<&'a str> {
+    listen_name(arg).filter(|name| stand_in(host, name).is_some())
+}
+
+pub fn unchecked_host(name: &str, directive: &str) -> String {
+    format!("not checked: host \"{name}\" in \"{directive}\" cannot be looked up here")
 }
 
 pub fn listen(host: &dyn Host, arg: &str) -> Result<SocketAddr, String> {

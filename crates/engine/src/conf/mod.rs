@@ -16,7 +16,7 @@ pub use crate::gzip::GZIP_PROXIED;
 use crate::host::Host;
 use crate::inherit::inherited;
 pub use crate::inherit::Inherit;
-use crate::listen::{LISTEN_VALUES, LISTEN_WORDS, listen, listen_addr, listen_name, listen_ports, listening, so_keepalive};
+use crate::listen::{LISTEN_VALUES, LISTEN_WORDS, listen, listen_addr, listen_name, listen_ports, listening, not_looked_up, so_keepalive, unchecked_host};
 pub use crate::listen::{LISTEN_BACKLOG, Listening, SockOpts};
 use crate::location::{error_page, location, try_files};
 pub use crate::location::{ErrorPage, Fallback, Match, TryFiles};
@@ -89,7 +89,7 @@ pub mod tls_load;
 pub mod upstream;
 pub mod zone;
 
-use access::{access_net, real_ip_from};
+use access::access_net;
 use analysis::{conflicting_names, dropped_arrays, location_order, skipped_try_files};
 use backends::fastcgi_traps;
 use cache::cache_path;
@@ -701,7 +701,7 @@ pub fn check(main: &[Directive], prefix: &Path, host: &dyn Host, mut notes: Vec<
     };
     note_unprovided(main, unprovided, &mut notes);
     let ReadConfig { ignored, mut warnings, conflicts, .. } = config;
-    let checked = match journal::check(journal, error, host) {
+    let checked = match journal::check(journal, error, host, &mut notes) {
         Ok(()) => Ok(Checked { ignored, warnings, conflicts }),
         Err(error) => {
             warnings.append(&mut obsolete);
@@ -840,7 +840,8 @@ pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut
             "worker_shutdown_timeout" => config.shutdown_timeout = Some(millis(&d.args[0]).map_err(|e| format!("{e} in {}", d.at))?),
             "working_directory" => config.working_directory = Some(d.args[0].clone().into()),
             "env" => config.env.push(d.args[0].clone()),
-            "user" if b.analysis => {}
+            "user" if b.analysis && b.host.asks_system() => {}
+            "user" if b.analysis => b.note(&d.at, format!("not checked: user \"{}\" and group \"{}\" cannot be looked up here", d.args[0], d.args.get(1).unwrap_or(&d.args[0]))),
             "user" => config.user = Some(user(b.host, d)?),
             "error_log" => {
                 let level = log_level(&d.args, &d.at)?;
@@ -920,9 +921,13 @@ pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut
     udp.sort();
     udp.dedup();
     listening.extend(udp);
+    if b.analysis && !b.host.asks_system() { listening.retain(|s| !matches!(s, Socket::Inet(SocketAddr::V4(a)) if a.ip().octets()[0] == 0 && !a.ip().is_unspecified())) }
     if config.connections < listening.len() + 1 { return Err(format!("{} worker_connections are not enough for {} listening sockets", config.connections, listening.len())); }
     config.temp_paths = std::mem::take(&mut b.temp_paths).into_iter().map(|t| t.0).collect();
-    if let Some((false, masks)) = &config.cpu_affinity && masks.len() != 1 && masks.len() != config.workers {
+    let unknown = main.iter().find(|d| d.name == "worker_processes" && d.args == ["auto"]).filter(|_| b.analysis && !b.host.asks_system());
+    if let Some((false, masks)) = &config.cpu_affinity && masks.len() != 1 && let Some(d) = unknown {
+        b.note(&d.at, "not checked: the number of \"worker_cpu_affinity\" masks, the number of CPUs is not known here".into());
+    } else if let Some((false, masks)) = &config.cpu_affinity && masks.len() != 1 && masks.len() != config.workers {
         config.warnings.push("the number of \"worker_processes\" is not equal to the number of \"worker_cpu_affinity\" masks, using last mask for remaining worker processes".into());
     }
     Ok(())
@@ -1073,6 +1078,10 @@ impl Builder<'_> {
         self.notes.borrow_mut().note(at, what)
     }
 
+    fn note_host(&self, d: &Directive, arg: &str) {
+        if let Some(name) = not_looked_up(self.host, arg) { self.note(&d.at, unchecked_host(name, &d.name)) }
+    }
+
     fn notes(&self) -> crate::config::Notes {
         if self.analysis { crate::config::Notes::taking() } else { crate::config::Notes::default() }
     }
@@ -1165,6 +1174,7 @@ impl Builder<'_> {
 
     fn record_pass(&mut self, module: PassModule, d: &Directive) -> Result<PlainPass, String> {
         let plain = self.pass(module, &d.args[0])?;
+        if !self.host.asks_system() && module != PassModule::Proxy && let Some(name) = self.unresolved_name(&plain) { self.note(&d.at, unchecked_host(&name, &d.name)) }
         self.passes.insert(std::ptr::from_ref(d) as usize, plain.clone());
         Ok(plain)
     }
@@ -1190,7 +1200,7 @@ impl Builder<'_> {
             let key = format!("{}:{port}", name.to_ascii_lowercase());
             let mut implicit = self.implicit.borrow_mut();
             if implicit.contains_key(&key) { return Ok(PassGroup::Implicit(key)); }
-            let addrs = match unresolved(name, self.analysis) {
+            let addrs = match unresolved(name, self.analysis).or_else(|| crate::addr::stand_in(self.host, name).map(|_| name)) {
                 Some(name) => vec![Addr::Name(name.into(), port)],
                 None => addresses(self.host, name, port).into_iter().map(Addr::from).collect(),
             };

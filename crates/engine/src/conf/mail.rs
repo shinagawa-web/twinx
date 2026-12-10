@@ -89,6 +89,7 @@ impl Builder<'_> {
         for d in block.iter().filter(|d| d.name == "server") {
             let inner = d.block.as_deref().unwrap_or_default();
             let l = self.mail_level(inner, MSRV, top.clone())?;
+            inner.iter().filter(|e| e.name == "listen").for_each(|e| self.note_host(e, &e.args[0]));
             let (server, ssl_at) = mail_server(self.host, d, &l, &mut seen, self.analysis)?;
             let protocol = server.protocol;
             let error_log = l.error_log.clone().unwrap_or_else(|| self.errors.clone());
@@ -140,6 +141,7 @@ impl Builder<'_> {
                     if !self.analysis && listen(self.host, host).is_err() {
                         return Err(at(format!("host not found in auth_http \"{}\"", d.args[0])));
                     }
+                    self.note_host(d, host);
                     l.auth_http = Some(d.args[0].clone());
                 }
                 "protocol" => l.protocol = Some(Protocol::named(&d.args[0]).ok_or_else(|| at(format!("unknown protocol \"{}\"", d.args[0])))?),
@@ -206,7 +208,7 @@ impl Builder<'_> {
                 }
                 "set_real_ip_from" => {
                     if !real_set { l.real_ip_from = Some(Vec::new()); real_set = true; }
-                    l.real_ip_from.get_or_insert_default().extend(real_ip_from(self.host, &d.args[0]).map_err(at)?);
+                    l.real_ip_from.get_or_insert_default().extend(self.real_ip_from(d)?);
                 }
                 _ => {}
             }

@@ -41,6 +41,13 @@ pub fn unix_url(rest: &str) -> Option<(&str, Option<String>)> {
     Some(path.split_once(':').map_or((path, None), |(p, uri)| (p, Some(uri.to_string()))))
 }
 
+pub fn stand_in(host: &dyn Host, name: &str) -> Option<IpAddr> {
+    if host.asks_system() || name.is_empty() || name.contains([':', '/', ' ']) || name.parse::<IpAddr>().is_ok() { return None }
+    let hash = name.bytes().fold(0x811c_9dc5_u32, |h, b| (h ^ u32::from(b.to_ascii_lowercase())).wrapping_mul(0x0100_0193));
+    let [_, a, b, c] = hash.to_be_bytes();
+    Some(IpAddr::from([0, a, b, c.max(1)]))
+}
+
 pub fn addresses(host: &dyn Host, name: &str, port: u16) -> Vec<SocketAddr> {
     if let Ok(ip) = name.parse::<IpAddr>() { return vec![SocketAddr::new(ip, port)]; }
     let mut ips = host.addrinfo(name);
@@ -52,7 +59,9 @@ pub fn socket_addrs(host: &dyn Host, s: &str) -> std::io::Result<Vec<SocketAddr>
     if let Ok(addr) = s.parse::<SocketAddr>() { return Ok(vec![addr]) }
     let invalid = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, m.to_string());
     let (name, port) = s.rsplit_once(':').ok_or_else(|| invalid("invalid socket address"))?;
-    host.resolve(name, port.parse().map_err(|_| invalid("invalid port value"))?)
+    let port = port.parse().map_err(|_| invalid("invalid port value"))?;
+    if let Some(ip) = stand_in(host, name) { return Ok(vec![SocketAddr::new(ip, port)]) }
+    host.resolve(name, port)
 }
 
 pub fn local_addr(s: &str) -> Option<SocketAddr> {

@@ -102,7 +102,10 @@ impl Builder<'_> {
             }
         }
         block.iter().filter(|d| d.name.starts_with("geoip_") || ["geo", "map", "split_clients"].contains(&d.name.as_str())).try_for_each(|d| self.check(d, HTTP))?;
-        self.geoip = Some(crate::geoip::parse(self.host.files(), block)?);
+        let mut notes = self.notes();
+        let geoip = crate::geoip::parse(self.host.files(), block, &mut notes);
+        self.keep(notes);
+        self.geoip = Some(geoip?);
         for d in block.iter().filter(|d| d.name == "geo") {
             let (name, geo) = crate::geo::parse_in(&self.names, &d.args, d.block.as_deref().unwrap_or_default(), &d.at, false)?;
             crate::geo::declare(&mut self.names.geos, name, geo);

@@ -13,6 +13,6 @@ pub(super) fn host_key(key: Option<Box<[u8]>>) -> HostKey {
 
 pub(super) fn run(load: Load, files: &dyn crate::config::Files, keys: &BuiltKeys) -> Result<(), String> {
     let key = load.read(files)?;
-    if let Some(built) = keys.get(&load.id) { let _ = built.set(key); }
+    if let Some((built, key)) = keys.get(&load.id).zip(key) { let _ = built.set(key); }
     Ok(())
 }

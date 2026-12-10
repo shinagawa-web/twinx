@@ -37,23 +37,24 @@ pub enum Event {
 }
 
 impl Load {
-    fn check(self, trials: &mut zone::Trials<'_>) -> Result<(), String> {
+    fn check(self, trials: &mut zone::Trials<'_>, notes: &mut Vec<crate::config::Note>) -> Result<(), String> {
+        let mut missing = |directive: &str, path: &Path, at: String| notes.push(crate::config::Note { at, what: crate::config::not_given(directive, path) });
         match self {
             Load::Tls(ssl::Load::OcspZone { name, size, at }) => trials.ocsp(name, size, &at),
             Load::Tls(l) => l.check(),
             Load::Cache(l) => trials.cache(l),
             Load::Limit(l) => trials.limit(l),
             Load::Session(l) => trials.session(l),
-            Load::File(l) => l.read(trials.files()).map(drop),
-            Load::Module(l) => l.run(trials.files()),
+            Load::File(l) => l.read(trials.files()).map(|key| if key.is_none() { missing("quic_host_key", &l.path, l.at) }),
+            Load::Module(l) => l.run(trials.files()).map(|given| if !given { missing("load_module", &l.path, l.at) }),
             Load::Log(_) | Load::Upstream(_) | Load::StreamGroup(_) => Ok(()),
         }
     }
 }
 
-pub fn check(journal: Vec<Event>, read: Result<(), String>, host: &dyn Host) -> Result<(), String> {
+pub fn check(journal: Vec<Event>, read: Result<(), String>, host: &dyn Host, notes: &mut Vec<crate::config::Note>) -> Result<(), String> {
     let mut trials = zone::Trials::new(host);
-    walk(journal, read, |load| load.check(&mut trials))
+    walk(journal, read, |load| load.check(&mut trials, notes))
 }
 
 pub fn walk(journal: Vec<Event>, read: Result<(), String>, mut run: impl FnMut(Load) -> Result<(), String>) -> Result<(), String> {

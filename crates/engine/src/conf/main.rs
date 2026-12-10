@@ -73,7 +73,7 @@ pub fn load_module(files: &dyn crate::config::Files, before: &[Directive], d: &D
         return Err(format!("\"load_module\" directive is specified too late in {}", d.at));
     }
     let load = Load { path: prefix.join(&d.args[0]), at: d.at.clone() };
-    if analysis { journal.push(super::journal::Event::Load(super::journal::Phase::Directive, super::journal::Load::Module(load))) } else { load.run(files)? }
+    if analysis { journal.push(super::journal::Event::Load(super::journal::Phase::Directive, super::journal::Load::Module(load))) } else { load.run(files)?; }
     if before.iter().any(|b| b.name == "load_module" && file(&b.args[0]) == name) {
         return Err(format!("module \"{}\" is already loaded in {}", name.trim_end_matches(".so"), d.at));
     }
@@ -86,14 +86,15 @@ pub struct Load {
 }
 
 impl Load {
-    pub fn run(self, files: &dyn crate::config::Files) -> Result<(), String> {
+    pub fn run(&self, files: &dyn crate::config::Files) -> Result<bool, String> {
         use crate::config::Unread;
         let header = match files.bytes(&self.path, Some(64)) {
+            Err(Unread::NotGiven) => Ok(false),
             Err(Unread::Open(_, text)) => Err(format!("cannot open shared object file: {text}")),
             Err(Unread::Read(_, text)) => Err(format!("cannot read file data: {text}")),
             Ok(head) if head.len() < 64 => Err("file too short".to_string()),
             Ok(head) if !head.starts_with(b"\x7fELF") => Err("invalid ELF header".to_string()),
-            Ok(_) => Ok(()),
+            Ok(_) => Ok(true),
         };
         header.map_err(|e| {
             let full = self.path.display();
