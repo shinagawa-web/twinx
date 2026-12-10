@@ -522,7 +522,8 @@ impl<'a> Context<'a> {
     fn text(&self, text: &[u8], action: &str) -> Vec<u8> {
         let Client { number, peer, addr, .. } = self.client;
         let starttls = if self.starttls { " using starttls" } else { "" };
-        let mut line = [format!("*{number} ").as_bytes(), text, format!(" while {action}, client: {}{starttls}, server: {addr}", peer.ip()).as_bytes()].concat();
+        let action = if action.is_empty() { String::new() } else { format!(" while {action}") };
+        let mut line = [format!("*{number} ").as_bytes(), text, format!("{action}, client: {}{starttls}, server: {addr}", peer.ip()).as_bytes()].concat();
         if !self.login.is_empty() { line.extend([b", login: \"", self.login, b"\""].concat()) }
         if let Some(up) = self.upstream { line.extend(format!(", upstream: {}:{}", up.ip(), up.port()).into_bytes()) }
         line
@@ -866,20 +867,24 @@ async fn imap_login(of: Context<'_>, tag: &[u8], addr: SocketAddr, passwd: &[u8]
     Ok((up.io, reply))
 }
 
-async fn proxy(server: &Server, mut client: Io, mut up: Io) {
+async fn proxy(of: Context<'_>, addr: SocketAddr, mut client: Io, (mut up, reply): (Io, Vec<u8>)) -> Result<(), Closed> {
+    let of = Context { upstream: Some(addr), ..of };
+    of.log("info", "client logged in", "");
+    client.send(&reply).await?;
     let pending = client.rest();
-    if up.send(&pending).await.is_err() { return }
+    if up.send(&pending).await.is_err() { return Ok(()) }
     let pending = up.rest();
-    if client.send(&pending).await.is_err() { return }
+    if client.send(&pending).await.is_err() { return Ok(()) }
     let (mut a, mut b) = ([0u8; BUFFER], [0u8; BUFFER]);
     loop {
-        let moved = tokio::time::timeout(server.proxy_timeout, async {
+        let moved = tokio::time::timeout(of.server.proxy_timeout, async {
+            let done = || { of.log("info", "proxied session done", ""); false };
             tokio::select! {
-                r = client.stream.read(&mut a) => match r { Ok(n @ 1..) => up.stream.write_all(&a[..n]).await.is_ok(), _ => false },
-                r = up.stream.read(&mut b) => match r { Ok(n @ 1..) => client.stream.write_all(&b[..n]).await.is_ok(), _ => false },
+                r = client.stream.read(&mut a) => match r { Ok(n @ 1..) => up.stream.write_all(&a[..n]).await.is_ok(), _ => done() },
+                r = up.stream.read(&mut b) => match r { Ok(n @ 1..) => client.stream.write_all(&b[..n]).await.is_ok(), _ => done() },
             }
         }).await;
-        if moved != Ok(true) { return }
+        if moved != Ok(true) { return Ok(()) }
     }
 }
 
@@ -940,8 +945,9 @@ async fn imap(server: &Server, mut io: Io, salt: &str, client: &Client) -> Resul
             }
             Auth::Error | Auth::Wait(_) => { let _ = io.send(INTERNAL).await; return Ok(()) }
             Auth::Ok { addr, login, passwd } => {
-                match imap_login(Context::new(server, client, &login, io.ssl.is_some()), &tag, addr, &passwd.unwrap_or_default()).await {
-                    Ok((up, reply)) => { io.send(&reply).await?; proxy(server, io, up).await; }
+                let of = Context::new(server, client, &login, io.ssl.is_some());
+                match imap_login(of, &tag, addr, &passwd.unwrap_or_default()).await {
+                    Ok(up) => proxy(of, addr, io, up).await?,
                     Err(refusal) => { let _ = io.send(refusal.as_deref().unwrap_or(INTERNAL)).await; }
                 }
                 return Ok(())
@@ -996,8 +1002,9 @@ async fn pop3(server: &Server, mut io: Io, salt: &str, client: &Client) -> Resul
             }
             Auth::Error | Auth::Wait(_) => { let _ = io.send(POP3_INTERNAL).await; return Ok(()) }
             Auth::Ok { addr, login, passwd } => {
-                match pop3_login(Context::new(server, client, &login, io.ssl.is_some()), addr, &passwd.unwrap_or_default()).await {
-                    Ok((up, reply)) => { io.send(&reply).await?; proxy(server, io, up).await; }
+                let of = Context::new(server, client, &login, io.ssl.is_some());
+                match pop3_login(of, addr, &passwd.unwrap_or_default()).await {
+                    Ok(up) => proxy(of, addr, io, up).await?,
                     Err(refusal) => { let _ = io.send(refusal.as_deref().unwrap_or(POP3_INTERNAL)).await; }
                 }
                 return Ok(())
@@ -1086,8 +1093,9 @@ async fn login(server: &Server, mut io: Io, c: Credentials, (salt, attempt, clie
         }
         Auth::Error | Auth::Wait(_) => { let _ = io.send(SMTP_INTERNAL).await; Ok(None) }
         Auth::Ok { addr, login, passwd } => {
-            match smtp_login(Context::new(server, client, &login, io.ssl.is_some()), addr, state, (passwd.as_deref(), c.method == "none")).await {
-                Ok((up, reply)) => { io.send(&reply).await?; proxy(server, io, up).await; }
+            let of = Context::new(server, client, &login, io.ssl.is_some());
+            match smtp_login(of, addr, state, (passwd.as_deref(), c.method == "none")).await {
+                Ok(up) => proxy(of, addr, io, up).await?,
                 Err(refusal) => { let _ = io.send(refusal.as_deref().unwrap_or(SMTP_INTERNAL)).await; }
             }
             Ok(None)
@@ -1503,6 +1511,7 @@ mod tests {
         let mut s = server(Protocol::Smtp, &[], PLAIN, Starttls::On);
         let c = client(None);
         let text = |of: Context<'_>| String::from_utf8(of.text(b"failed", "waiting")).unwrap();
+        assert_eq!(Context::new(&s, &c, b"u", false).text(b"client logged in", ""), b"*7 client logged in, client: 127.0.0.2, server: 0.0.0.0:8025, login: \"u\"");
         assert_eq!(text(Context::new(&s, &c, b"", false)), "*7 failed while waiting, client: 127.0.0.2, server: 0.0.0.0:8025");
         let up = Some("[::1]:25".parse().unwrap());
         assert_eq!(text(Context { upstream: up, ..Context::new(&s, &c, b"u", true) }), "*7 failed while waiting, client: 127.0.0.2 using starttls, server: 0.0.0.0:8025, login: \"u\", upstream: ::1:25");
