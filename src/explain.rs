@@ -232,8 +232,11 @@ pub fn explain(Accepted { config, passes }: &Accepted, ask: &Ask) -> Result<Vec<
         lines.extend(s.said.take().unwrap_or_default());
         ended = !matches!(stop, Stop::No | Stop::Yes);
         if !ended && s.moved {
-            location = crate::http::relocated(server, &to).map(|i| &server.locations[i]);
-            lines.push(location_line(location));
+            location = match crate::http::relocated(server, &to) {
+                Ok(found) => found.map(|i| &server.locations[i]),
+                Err(failed) => { lines.push(format!("{} status=500", failed.0)); ended = true; None }
+            };
+            if !ended { lines.push(location_line(location)) }
         }
     }
     let mut level = None;
@@ -255,7 +258,10 @@ pub fn explain(Accepted { config, passes }: &Accepted, ask: &Ask) -> Result<Vec<
             if ended || !s.changed { break }
             cycles += 1;
             if cycles > 10 { lines.push("rewrite cycles status=500".into()); ended = true; break }
-            location = crate::http::relocated(server, &to).map(|i| &server.locations[i]);
+            location = match crate::http::relocated(server, &to) {
+                Ok(found) => found.map(|i| &server.locations[i]),
+                Err(failed) => { lines.push(format!("{} status=500", failed.0)); ended = true; break }
+            };
             lines.push(location_line(location));
             level = None;
         }
@@ -289,7 +295,10 @@ pub fn explain(Accepted { config, passes }: &Accepted, ask: &Ask) -> Result<Vec<
             Some(named) => Some(named),
             None => {
                 to.to_mut().redirect(target.split('?').next().unwrap_or_default().to_string(), target.clone());
-                crate::http::relocated(server, &to).map(|i| &server.locations[i])
+                match crate::http::relocated(server, &to) {
+                    Ok(found) => found.map(|i| &server.locations[i]),
+                    Err(failed) => { lines.push(format!("{} status=500", failed.0)); ended = true; break 'search }
+                }
             }
         };
         lines.push(location_line(location));
@@ -398,9 +407,9 @@ fn proxy_header_lines(level: &ReadLevel, r: &crate::vars::Request, host: Option<
 fn fastcgi_lines(names: &crate::vars::Names, level: &ReadLevel, r: &crate::vars::Request) -> Vec<String> {
     let Some(pass) = level.skipped_here("fastcgi_pass").next() else { return Vec::new() };
     let mut lines = vec![format!("fastcgi {}:{} {}", pass.file, pass.line, pass.args.join(" "))];
-    let split = level.skipped_inherited("fastcgi_split_path_info").last().and_then(|s| regex::Regex::new(s.args.first()?).ok());
-    let (mut script, path_info) = match split.as_ref().and_then(|re| re.captures(&r.uri)) {
-        Some(c) if c.len() >= 3 => (c.get(1).map_or("", |m| m.as_str()).to_string(), c.get(2).map_or("", |m| m.as_str()).to_string()),
+    let split = level.skipped_inherited("fastcgi_split_path_info").last().and_then(|s| twinx_engine::pattern::Regex::new(s.args.first()?, false).ok());
+    let (mut script, path_info) = match split.as_ref().and_then(|re| re.captures(&r.uri, &Default::default()).unwrap_or_default()) {
+        Some(c) if c.count() >= 3 => (c.get(1).into_owned(), c.get(2).into_owned()),
         _ => (r.uri.clone(), String::new()),
     };
     if script.ends_with('/') && let Some(index) = level.skipped_inherited("fastcgi_index").last().and_then(|s| s.args.first()) {
@@ -474,7 +483,7 @@ fn later(v: &Var, r: &crate::vars::Request) -> bool {
 }
 
 fn default_line(config: &ReadConfig, on: &Socket, host: Option<&str>) -> Option<String> {
-    if route::named(config, on, host).is_some() { return None }
+    if !matches!(route::named(config, on, host, &Default::default()), Ok(None)) { return None }
     let server = route::default_server(config, on);
     let by = server.defaults_at.iter().find(|(a, _)| a == on).map_or_else(|| format!("implicit {on} (the first server there)"), |(_, at)| format!("{at} {on}"));
     Some(format!("default_server {by}: no server_name matched \"{}\"", host.unwrap_or_default()))
@@ -669,6 +678,9 @@ mod tests {
         assert_eq!(script_of(conf, "http://a:8080/a/z"), ["location t:4 /a/", "rewrite t:5 /a/z -> /b/z (last)", "location t:7 /b/", "upstream t:8 http://127.0.0.1:9000", "uri t:8 /b/z"]);
         let looped = "server { listen 127.0.0.1:8080;\nlocation / {\nrewrite ^ /x last;\n}\n}";
         assert_eq!(explained(looped, "GET", "http://a:8080/", &[]).last().unwrap(), "rewrite cycles status=500");
+        let limited = "server { listen 127.0.0.1:8080;\nlocation /a/ {\nrewrite ^/a/(.*)$ /b/$1 last;\n}\nlocation /b/ {\n}\nlocation ~ ^/b/(a+)+\\1$ {\n}\n}";
+        let bad = format!("{}!", "a".repeat(60));
+        assert_eq!(explained(limited, "GET", &format!("http://a:8080/a/{bad}"), &[]).last().unwrap(), &format!("pcre2_match() failed: -47 on \"/b/{bad}\" using \"^/b/(a+)+\\1$\" status=500"));
     }
 
     #[test]

@@ -18,8 +18,8 @@ impl Names {
     }
 }
 
-pub fn add_captures(names: &mut Names, re: &regex::Regex) {
-    for name in re.capture_names().flatten() { if !names.captures.iter().any(|c| c == name) { names.captures.push(name.to_string()) } }
+pub fn add_captures(names: &mut Names, re: &crate::pattern::Regex) {
+    for name in re.names().flatten() { if !names.captures.iter().any(|c| c == name) { names.captures.push(name.to_string()) } }
 }
 
 pub fn add_user(user: &mut Vec<String>, name: &str) {

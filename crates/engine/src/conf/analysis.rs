@@ -87,7 +87,7 @@ pub fn location_order(block: &[Directive]) -> Vec<(String, String)> {
     for server in block.iter().filter(|d| d.name == "server") {
         let locations: Vec<(&Directive, Match, String)> = server.block.iter().flatten().filter(|d| d.name == "location")
             .filter_map(|d| location(&d.args).ok().map(|(kind, path)| (d, kind, path))).collect();
-        let regexes: Vec<(&Directive, &regex::bytes::Regex, &String)> = locations.iter()
+        let regexes: Vec<(&Directive, &BytesRegex, &String)> = locations.iter()
             .filter_map(|(d, kind, path)| if let Match::Regex(re) = kind { Some((*d, re, path)) } else { None }).collect();
         let name = |d: &Directive| d.args.join(" ");
         let (mut every, mut same) = (None, [HashMap::<&str, usize>::new(), HashMap::new()]);
@@ -111,11 +111,11 @@ pub fn location_order(block: &[Directive]) -> Vec<(String, String)> {
             let found = samples.iter().find_map(|s| {
                 [format!("{path}a{s}"), format!("{path}{s}"), s.clone(), path.clone()].into_iter().find(|u| {
                     u.starts_with(path.as_str()) && !u.contains("//") && u.bytes().all(|c| c.is_ascii_graphic() && !b"?#%".contains(&c))
-                        && !longer(u) && !exacts.contains(u.as_str()) && regexes.iter().any(|(_, re, _)| re.is_match(u.as_bytes()))
+                        && !longer(u) && !exacts.contains(u.as_str()) && regexes.iter().any(|(_, re, _)| re.is_match(u.as_bytes(), &Default::default()) == Ok(true))
                 })
             });
             if let Some(uri) = found {
-                let (r, _, _) = regexes.iter().find(|(_, re, _)| re.is_match(uri.as_bytes())).unwrap();
+                let (r, _, _) = regexes.iter().find(|(_, re, _)| re.is_match(uri.as_bytes(), &Default::default()) == Ok(true)).unwrap();
                 out.push((d.at.clone(), format!("location \"{}\" of {} answers \"{uri}\" instead of location \"{path}\": nginx tries the regexes before a prefix without \"^~\"", name(r), r.at)));
             }
         }

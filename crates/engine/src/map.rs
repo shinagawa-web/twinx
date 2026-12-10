@@ -1,7 +1,9 @@
 use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
+use crate::backtrack::Steps;
 use crate::config::Directive;
+use crate::pattern::{Failed, Regex};
 use crate::vars::{Names, Template};
 
 pub struct Map<T = Template> {
@@ -12,7 +14,7 @@ pub struct Map<T = Template> {
     exact: Vec<(String, T)>,
     heads: Vec<(String, bool, T)>,
     tails: Vec<(String, T)>,
-    regexes: Vec<(regex::Regex, T)>,
+    regexes: Vec<(Regex, T)>,
 }
 
 #[derive(Clone)]
@@ -66,7 +68,7 @@ pub fn parse<T>(source: &str, block: &[Directive], template: &dyn Fn(&str) -> Re
         if d.name == "default" { map.default.get_or_insert(value); continue }
         if let Some(re) = key.strip_prefix('~') {
             let (caseless, re) = re.strip_prefix('*').map_or((false, re), |re| (true, re));
-            let regex = regex::Regex::new(&format!("{}{}", if caseless { "(?i)" } else { "" }, crate::pattern::pcre(re))).map_err(|e| format!("invalid regular expression \"{re}\": {e} in {at}"))?;
+            let regex = Regex::new(re, caseless).map_err(|e| format!("{e} in {at}"))?;
             map.regexes.push((regex, value));
             continue
         }
@@ -85,18 +87,21 @@ pub fn parse<T>(source: &str, block: &[Directive], template: &dyn Fn(&str) -> Re
 }
 
 impl<T> Map<T> {
-    pub fn lookup(&self, key: &str) -> Option<(&T, Vec<(String, String)>)> {
+    pub fn lookup(&self, key: &str, steps: &Steps, failed: &mut dyn FnMut(Failed)) -> Option<(&T, Vec<(String, String)>)> {
         let low = key.to_ascii_lowercase();
         let name = if self.hostnames { low.strip_suffix('.').unwrap_or(&low) } else { &low };
         let exact = self.exact.iter().find(|e| e.0 == name).map(|e| &e.1);
         let head = || self.heads.iter().filter(|h| name.strip_suffix(h.0.as_str()).is_some_and(|rest| rest.ends_with('.') || h.1 && rest.is_empty())).max_by_key(|h| h.0.len()).map(|h| &h.2);
         let tail = || self.tails.iter().filter(|t| name.len() > t.0.len() && name.starts_with(t.0.as_str())).max_by_key(|t| t.0.len()).map(|t| &t.1);
-        let regex = || self.regexes.iter().find_map(|e| {
-            let caps = e.0.captures(key)?;
-            let text = |i: usize| caps.get(i).map_or("", |m| m.as_str()).to_string();
-            let named = e.0.capture_names().enumerate().filter_map(|(i, n)| Some((n?.to_ascii_lowercase(), text(i))));
-            Some((&e.1, (0..caps.len()).map(|i| (i.to_string(), text(i))).chain(named).collect()))
-        });
+        let regex = || {
+            for (re, value) in &self.regexes {
+                let caps = match re.captures(key, steps) { Ok(Some(caps)) => caps, Ok(None) => continue, Err(f) => { failed(f); return None } };
+                let text = |i: usize| caps.get(i).into_owned();
+                let named = re.names().enumerate().filter_map(|(i, n)| Some((n?.to_ascii_lowercase(), text(i))));
+                return Some((value, (0..caps.count()).map(|i| (i.to_string(), text(i))).chain(named).collect()));
+            }
+            None
+        };
         exact.or_else(head).or_else(tail).map(|v| (v, Vec::new())).or_else(regex).or_else(|| self.default.as_ref().map(|v| (v, Vec::new())))
     }
 }

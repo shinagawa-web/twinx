@@ -1,10 +1,10 @@
-use crate::pattern::pcre;
+use crate::pattern::Regex;
 use crate::vars::{Names, Template};
 use crate::written::Written;
 
 #[derive(Debug, Clone)]
 pub struct Rewrite {
-    pub regex: regex::Regex,
+    pub regex: Regex,
     pub url: Template,
     pub status: u16,
     pub add_args: bool,
@@ -24,13 +24,13 @@ pub enum Flag {
 pub enum Condition {
     Var(Template),
     Equal(Template, Template, bool),
-    Match(Template, regex::Regex, bool),
+    Match(Template, Regex, bool),
     File(Template, char, bool),
 }
 
 pub fn rewrite(names: &Names, args: &[String]) -> Result<Rewrite, String> {
     if args[1].is_empty() { return Err("empty replacement".into()); }
-    let regex = regex::Regex::new(&args[0]).map_err(|e| format!("invalid regular expression \"{}\": {e}", args[0]))?;
+    let regex = Regex::new(&args[0], false)?;
     let flag = args.get(2).map_or("", |f| f.as_str());
     if !["", "last", "break", "redirect", "permanent"].contains(&flag) { return Err(format!("invalid parameter \"{flag}\"")); }
     let (url, add_args) = args[1].strip_suffix('?').map_or((args[1].as_str(), true), |u| (u, false));
@@ -58,7 +58,7 @@ pub fn condition(names: &Names, args: &[String]) -> Result<Condition, String> {
         [var] if var.starts_with('$') => Ok(Condition::Var(Template::parse_in(names, var)?)),
         [var, op @ ("=" | "!="), value] if var.starts_with('$') => Ok(Condition::Equal(Template::parse_in(names, var)?, Template::parse_in(names, value)?, op == "!=")),
         [var, op @ ("~" | "~*" | "!~" | "!~*"), re] if var.starts_with('$') => {
-            let regex = regex::Regex::new(&format!("{}{}", if op.ends_with('*') { "(?i)" } else { "" }, pcre(re))).map_err(|e| format!("invalid regular expression \"{re}\": {e}"))?;
+            let regex = Regex::new(re, op.ends_with('*'))?;
             Ok(Condition::Match(Template::parse_in(names, var)?, regex, op.starts_with('!')))
         }
         [op @ ("-f" | "-d" | "-e" | "-x" | "!-f" | "!-d" | "!-e" | "!-x"), path] => Ok(Condition::File(Template::parse_in(names, path)?, op.chars().last().unwrap_or_default(), op.starts_with('!'))), _ => Err(invalid),
@@ -73,7 +73,7 @@ mod tests {
     #[test]
     fn rewrites() {
         let r = rewrite(&Default::default(), &["^/a".into(), "http://e/?".into(), "permanent".into()]).unwrap();
-        assert_eq!((r.status, r.add_args, r.regex.is_match("/ab")), (301, false, true));
+        assert_eq!((r.status, r.add_args, r.regex.is_match("/ab", &Default::default()).unwrap()), (301, false, true));
         let r = rewrite(&Default::default(), &["^".into(), "/x".into(), "redirect".into()]).unwrap();
         assert_eq!((r.status, r.add_args), (302, true));
         let r = rewrite(&Default::default(), &["^".into(), "/x".into()]).unwrap();

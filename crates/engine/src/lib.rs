@@ -1,5 +1,6 @@
 pub mod addr;
 pub mod autoindex;
+pub mod backtrack;
 pub mod browser;
 pub mod cache;
 pub mod charset;

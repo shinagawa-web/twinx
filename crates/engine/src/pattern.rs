@@ -1,21 +1,175 @@
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use crate::backtrack::{Backtrack, Spans, Steps};
+use crate::vars::{bytes, text};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Failed(pub String);
+
+#[derive(Debug, Clone)]
+pub enum Regex {
+    Plain(regex::Regex),
+    Back(Arc<Backtrack>),
+}
+
+#[derive(Debug, Clone)]
+pub enum BytesRegex {
+    Plain(regex::bytes::Regex),
+    Back(Arc<Backtrack>),
+}
+
+fn choose<T>(plain: Result<T, regex::Error>, p: &str, caseless: bool, back: impl Fn(Arc<Backtrack>) -> T) -> Result<T, String> {
+    let plain = match plain {
+        Ok(plain) if !["*+", "++", "?+", "}+"].iter().any(|q| p.contains(q)) => return Ok(plain),
+        plain => plain,
+    };
+    match (plain, Backtrack::new(p, caseless)) {
+        (Ok(plain), Ok(b)) if !b.possessive => Ok(plain),
+        (_, Ok(b)) => Ok(back(Arc::new(b))),
+        (Ok(plain), Err(_)) => Ok(plain),
+        (Err(_), Err(e)) => Err(e.shown(p)),
+    }
+}
+
+fn find(b: &Backtrack, subject: &[u8], steps: &Steps) -> Result<Option<Spans>, Failed> {
+    b.find(subject, steps).map_err(|_| Failed(format!("pcre2_match() failed: -47 on \"{}\" using \"{}\"", text(subject), b.as_str())))
+}
+
+pub enum Names<'r> {
+    Plain(regex::CaptureNames<'r>),
+    Bytes(regex::bytes::CaptureNames<'r>),
+    Back(std::slice::Iter<'r, Option<String>>),
+}
+
+impl<'r> Iterator for Names<'r> {
+    type Item = Option<&'r str>;
+
+    fn next(&mut self) -> Option<Option<&'r str>> {
+        match self { Names::Plain(n) => n.next(), Names::Bytes(n) => n.next(), Names::Back(n) => n.next().map(Option::as_deref) }
+    }
+}
+
+pub enum Captures<'s> {
+    Plain(regex::Captures<'s>),
+    Back(Vec<u8>, Spans),
+}
+
+impl Captures<'_> {
+    pub fn count(&self) -> usize {
+        match self { Captures::Plain(c) => c.len(), Captures::Back(_, spans) => spans.len() }
+    }
+
+    pub fn get(&self, i: usize) -> Cow<'_, str> {
+        match self {
+            Captures::Plain(c) => Cow::Borrowed(c.get(i).map_or("", |m| m.as_str())),
+            Captures::Back(s, spans) => spans.get(i).cloned().flatten().map_or(Cow::Borrowed(""), |g| Cow::Owned(text(&s[g]))),
+        }
+    }
+}
+
+pub enum BytesCaptures<'s> {
+    Plain(regex::bytes::Captures<'s>),
+    Back(&'s [u8], Spans),
+}
+
+impl BytesCaptures<'_> {
+    pub fn count(&self) -> usize {
+        match self { BytesCaptures::Plain(c) => c.len(), BytesCaptures::Back(_, spans) => spans.len() }
+    }
+
+    pub fn get(&self, i: usize) -> &[u8] {
+        match self {
+            BytesCaptures::Plain(c) => c.get(i).map_or(&b""[..], |m| m.as_bytes()),
+            BytesCaptures::Back(s, spans) => spans.get(i).cloned().flatten().map_or(&b""[..], |g| &s[g]),
+        }
+    }
+}
+
+impl Regex {
+    pub fn new(p: &str, caseless: bool) -> Result<Regex, String> {
+        choose(regex::Regex::new(&format!("{}{}", if caseless { "(?i)" } else { "" }, pcre(p))).map(Regex::Plain), p, caseless, Regex::Back)
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self { Regex::Plain(re) => re.as_str(), Regex::Back(b) => b.as_str() }
+    }
+
+    pub fn groups(&self) -> usize {
+        match self { Regex::Plain(re) => re.captures_len(), Regex::Back(b) => b.names().len() }
+    }
+
+    pub fn names(&self) -> Names<'_> {
+        match self { Regex::Plain(re) => Names::Plain(re.capture_names()), Regex::Back(b) => Names::Back(b.names().iter()) }
+    }
+
+    pub fn is_match(&self, s: &str, steps: &Steps) -> Result<bool, Failed> {
+        match self { Regex::Plain(re) => Ok(re.is_match(s)), Regex::Back(b) => Ok(find(b, &bytes(s), steps)?.is_some()) }
+    }
+
+    pub fn captures<'s>(&self, s: &'s str, steps: &Steps) -> Result<Option<Captures<'s>>, Failed> {
+        match self {
+            Regex::Plain(re) => Ok(re.captures(s).map(Captures::Plain)),
+            Regex::Back(b) => { let s = bytes(s); Ok(find(b, &s, steps)?.map(|spans| Captures::Back(s, spans))) }
+        }
+    }
+}
+
+impl BytesRegex {
+    pub fn as_written(p: &str) -> Result<BytesRegex, String> {
+        choose(regex::bytes::Regex::new(p).map(BytesRegex::Plain), p, false, BytesRegex::Back)
+    }
+
+    pub fn names(&self) -> Names<'_> {
+        match self { BytesRegex::Plain(re) => Names::Bytes(re.capture_names()), BytesRegex::Back(b) => Names::Back(b.names().iter()) }
+    }
+
+    pub fn is_match(&self, s: &[u8], steps: &Steps) -> Result<bool, Failed> {
+        match self { BytesRegex::Plain(re) => Ok(re.is_match(s)), BytesRegex::Back(b) => Ok(find(b, s, steps)?.is_some()) }
+    }
+
+    pub fn search(&self, s: &[u8], steps: &Steps) -> Result<Option<Option<Spans>>, Failed> {
+        match self { BytesRegex::Plain(re) => Ok(re.is_match(s).then_some(None)), BytesRegex::Back(b) => Ok(find(b, s, steps)?.map(Some)) }
+    }
+
+    pub fn found<'s>(&self, s: &'s [u8], spans: Option<Spans>) -> Option<BytesCaptures<'s>> {
+        match self { BytesRegex::Plain(re) => re.captures(s).map(BytesCaptures::Plain), BytesRegex::Back(_) => spans.map(|spans| BytesCaptures::Back(s, spans)) }
+    }
+
+    pub fn captures<'s>(&self, s: &'s [u8], steps: &Steps) -> Result<Option<BytesCaptures<'s>>, Failed> {
+        match self {
+            BytesRegex::Plain(re) => Ok(re.captures(s).map(BytesCaptures::Plain)),
+            BytesRegex::Back(b) => Ok(find(b, s, steps)?.map(|spans| BytesCaptures::Back(s, spans))),
+        }
+    }
+}
+
 pub fn pcre(p: &str) -> String {
     let (mut out, mut rest) = (String::new(), p);
-    while let Some(i) = rest.find("\\Q") {
-        let (quoted, next) = rest[i + 2..].split_once("\\E").unwrap_or((&rest[i + 2..], ""));
-        out += &format!("{}{}", &rest[..i], regex::escape(quoted));
-        rest = next;
+    while let Some(i) = rest.find('\\') {
+        let after = &rest[i + 1..];
+        if let Some(quote) = after.strip_prefix('Q') {
+            let (quoted, next) = quote.split_once("\\E").unwrap_or((quote, ""));
+            out += &rest[..i];
+            out += &regex::escape(quoted);
+            rest = next;
+        } else {
+            let end = i + 1 + after.chars().next().map_or(0, char::len_utf8);
+            out += &rest[..end];
+            rest = &rest[end..];
+        }
     }
     out + rest
 }
 
 pub fn capture_names(p: &str) -> Vec<&str> {
-    let starts = p.match_indices("(?<").map(|(i, _)| i + 3).chain(p.match_indices("(?P<").map(|(i, _)| i + 4));
-    let name = |i: usize| p[i..].split_once('>').map(|(n, _)| n).filter(|n| n.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && n.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'));
+    let starts = p.match_indices("(?<").map(|(i, _)| i + 3).chain(p.match_indices("(?P<").map(|(i, _)| i + 4)).map(|i| (i, '>')).chain(p.match_indices("(?'").map(|(i, _)| (i + 3, '\'')));
+    let name = |(i, end): (usize, char)| p[i..].split_once(end).map(|(n, _)| n).filter(|n| n.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && n.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'));
     starts.filter_map(name).collect()
 }
 
-pub fn bytes_regex(p: &str, caseless: bool) -> Result<regex::bytes::Regex, regex::Error> {
-    let (p, mut out, mut class, mut escaped) = (pcre(p), String::new(), false, false);
+pub fn bytes_regex(p: &str, caseless: bool) -> Result<BytesRegex, String> {
+    let (written, p, mut out, mut class, mut escaped) = (p, pcre(p), String::new(), false, false);
     for c in p.chars() {
         let opened = class && (out.ends_with('[') || out.ends_with("[^"));
         match c {
@@ -28,7 +182,7 @@ pub fn bytes_regex(p: &str, caseless: bool) -> Result<regex::bytes::Regex, regex
         }
         out.push(c);
     }
-    regex::bytes::Regex::new(&format!("(?{}-u){out}", if caseless { "i" } else { "" }))
+    choose(regex::bytes::Regex::new(&format!("(?{}-u){out}", if caseless { "i" } else { "" })).map(BytesRegex::Plain), written, caseless, BytesRegex::Back)
 }
 
 #[cfg(test)]
@@ -38,12 +192,43 @@ mod tests {
     #[test]
     fn names_of_captures() {
         assert_eq!(capture_names("^/(?<a>x)(?P<b_1>y)(?<=z)(?<1c>w)(?<d"), ["a", "b_1"]);
+        assert_eq!(capture_names("(?'a'x)(?'b"), ["a"]);
+    }
+
+    #[test]
+    fn only_what_the_regex_crate_cannot_run_is_backtracked() {
+        for p in ["^/a(b+)$", "[*+]", "[a++]", "\\Qa++\\E"] { assert!(matches!(Regex::new(p, true).unwrap(), Regex::Plain(_)) && matches!(bytes_regex(p, false).unwrap(), BytesRegex::Plain(_)), "{p}"); }
+        for p in ["/(?!a)", "(a)\\1", "a++b", "(?>a)", "(?'n'a)", "a{X}"] { assert!(matches!(Regex::new(p, true).unwrap(), Regex::Back(_)) && matches!(bytes_regex(p, false).unwrap(), BytesRegex::Back(_)), "{p}"); }
+        assert_eq!(Regex::new("/(?!a)(", false).unwrap_err(), "pcre2_compile() failed: missing closing parenthesis in \"/(?!a)(\"");
+    }
+
+    #[test]
+    fn quotes_start_only_at_an_unescaped_q() {
+        assert_eq!(pcre("a\\\\Qb.\\Q.(\\E+\\d\\\\\\Q.\\\\"), "a\\\\Qb.\\.\\(+\\d\\\\\\.\\\\\\\\");
+    }
+
+    #[test]
+    fn captures_keep_bytes_that_are_not_utf8() {
+        let re = Regex::new("^/(?<n>.)(.)(?!x)", false).unwrap();
+        let subject = text(b"/\xe9\xff");
+        let all = |s: &str| re.captures(s, &Steps::default()).unwrap().map(|c| (0..c.count()).map(|i| bytes(&c.get(i))).collect::<Vec<_>>());
+        assert_eq!((re.names().collect::<Vec<_>>(), re.groups()), (vec![None, Some("n"), None], 3));
+        assert_eq!(all(&subject).unwrap(), [&b"/\xe9\xff"[..], b"\xe9", b"\xff"]);
+        assert_eq!(all("/ax").unwrap(), [&b"/ax"[..], b"a", b"x"]);
+        assert_eq!(all("/axx"), None);
+    }
+
+    #[test]
+    fn a_match_over_the_limit_fails() {
+        let re = Regex::new("^(a+)+\\1$", false).unwrap();
+        let subject = format!("{}!", "a".repeat(100));
+        assert_eq!(re.is_match(&subject, &Steps::default()).unwrap_err().0, format!("pcre2_match() failed: -47 on \"{subject}\" using \"^(a+)+\\1$\""));
     }
 
     #[test]
     fn bytes_and_the_last_newline() {
         let re = bytes_regex("^/[$]a.b$", false).unwrap();
-        assert!(re.is_match(b"/$a\xffb") && !re.is_match("/$a\u{e9}b".as_bytes()));
-        assert!(bytes_regex("^/[]$]$", false).unwrap().is_match(b"/$\n") && bytes_regex("^/[^]]\\$", false).unwrap().is_match(b"/a$"));
+        assert!(re.is_match(b"/$a\xffb", &Steps::default()).unwrap() && !re.is_match("/$a\u{e9}b".as_bytes(), &Steps::default()).unwrap());
+        assert!(bytes_regex("^/[]$]$", false).unwrap().is_match(b"/$\n", &Steps::default()).unwrap() && bytes_regex("^/[^]]\\$", false).unwrap().is_match(b"/a$", &Steps::default()).unwrap());
     }
 }

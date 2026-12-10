@@ -1301,6 +1301,7 @@ fn client_hello(msg: &[u8]) -> Result<Option<Hello>, ()> {
 }
 
 const UNRECOGNIZED_NAME: [u8; 7] = [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x70];
+const INTERNAL_ERROR: [u8; 7] = [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x50];
 
 async fn read_hello(tcp: &mut TcpStream) -> Option<rustls::server::Accepted> {
     let (mut acceptor, mut buf, mut came) = (rustls::server::Acceptor::default(), Vec::new(), Vec::new());
@@ -1358,7 +1359,12 @@ async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, (listen, client):
     let sent = sni(&came);
     let chosen = sent.as_deref().map(|n| n.strip_suffix('.').unwrap_or(n).to_ascii_lowercase());
     let name = hello.server_name().map(str::to_string).or_else(|| chosen.clone()).unwrap_or_default();
-    let server = crate::http::server(config, listen, chosen.as_deref().or(hello.server_name())).0;
+    let (server, _, failed) = crate::http::server(config, listen, chosen.as_deref().or(hello.server_name()), &Default::default());
+    if let Some(failed) = failed {
+        crate::http::log_connection(&server.level.error_log, "alert", &format!("{} while SSL handshaking", failed.0), client, listen);
+        let _ = tcp.write_all(&INTERNAL_ERROR).await;
+        return None
+    }
     if server.level.ssl_reject_handshake { let _ = tcp.write_all(&UNRECOGNIZED_NAME).await; return None }
     let tls = server.tls.as_ref().or(crate::http::default_server(config, listen).tls.as_ref())?;
     let ciphers = hello.cipher_suites().iter().map(|c| cipher(u16::from(*c))).collect::<Vec<_>>().join(":");

@@ -46,7 +46,7 @@ impl Builder<'_> {
                 let regexes = disables.get_or_insert_default();
                 for a in &d.args {
                     if a == "msie6" { level.gzip_disable_msie6 = true; continue; }
-                    regexes.push(regex::Regex::new(&format!("(?i){}", pcre(a))).map_err(|e| at(format!("pcre2_compile() failed: {e} in \"{a}\"")))?);
+                    regexes.push(Regex::new(a, true).map_err(at)?);
                 }
             }
             "gzip_min_length" => level.gzip_min_length = size(&d.args[0]).map_err(at)?,
@@ -90,6 +90,6 @@ macro_rules! gzip_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($r
     pub gzip_hash: u8,
     pub gzip_http_11: bool = true,
     pub gzip_proxied: u16 = GZIP_PROXIED[0].1,
-    pub gzip_disable: Vec<regex::Regex>,
+    pub gzip_disable: Vec<Regex>,
     pub gzip_disable_msie6: bool,
 } } }

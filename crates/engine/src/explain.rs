@@ -64,9 +64,11 @@ pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>
     let to = Head { method: &mut method, uri: &mut uri, target: &mut target, line: &mut line, headers: &mut headers, host: &mut host };
     let head = head(&ask.method, &ask.target, &ask.authority, &ask.headers);
     if let Err(status) = parse(to, head.as_bytes(), &route::default_server(config, on).level, false) { return Ok(Err(status)) }
-    let found = route::named(config, on, host.as_deref());
+    let steps = Default::default();
+    let Ok(found) = route::named(config, on, host.as_deref(), &steps) else { return Ok(Err(500)) };
     let server = found.as_ref().map_or_else(|| route::default_server(config, on), |f| f.0);
-    let ((_, _, adds_slash), found_location, _) = route::search(server, &uri);
+    let ((_, _, adds_slash), found_location, _, failed) = route::search(server, &uri, &steps);
+    if failed.is_some() { return Ok(Err(500)) }
     let location = found_location.map(|i| &server.locations[i]);
     let level = location.map_or(&server.level, |l| route::limited(&l.level, &method).unwrap_or(&l.level));
     Ok(Ok(Chosen { on, server, named: found.map(|f| f.1), location, level, adds_slash, uri }))

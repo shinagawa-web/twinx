@@ -111,7 +111,7 @@ pub fn date(gmt: bool, format: &str) -> Option<Vec<u8>> {
 
 pub type Captures = Vec<(String, Vec<u8>)>;
 
-pub fn test(expr: &str, lookup: impl Fn(&str) -> Option<Vec<u8>>) -> Result<(bool, Captures), ()> {
+pub fn test(expr: &str, steps: &twinx_engine::backtrack::Steps, lookup: impl Fn(&str) -> Option<Vec<u8>>) -> Result<(bool, Captures), ()> {
     let expr = expr.trim_start_matches([' ', '\t']);
     let end = expr.find([' ', '\t', '=', '!']).unwrap_or(expr.len());
     if end == 0 { return Err(()) }
@@ -123,12 +123,11 @@ pub fn test(expr: &str, lookup: impl Fn(&str) -> Option<Vec<u8>>) -> Result<(boo
     let (matched, captures) = match right.strip_prefix('/').and_then(|r| r.strip_suffix('/')) {
         Some(pattern) => {
             let pattern = String::from_utf8(expand(pattern, &lookup, false)?).map_err(|_| ())?;
-            let re = regex::bytes::Regex::new(&pattern).map_err(|_| ())?;
-            match re.captures(&left) {
+            let re = twinx_engine::pattern::BytesRegex::as_written(&pattern).map_err(|_| ())?;
+            match re.captures(&left, steps).map_err(|_| ())? {
                 Some(c) => {
-                    let value = |m: Option<regex::bytes::Match>| m.map_or_else(Vec::new, |m| m.as_bytes().to_vec());
-                    let numbered = (0..c.len()).map(|i| (i.to_string(), value(c.get(i))));
-                    let named = re.capture_names().flatten().map(|n| (n.to_string(), value(c.name(n))));
+                    let numbered = (0..c.count()).map(|i| (i.to_string(), c.get(i).to_vec()));
+                    let named = re.names().enumerate().filter_map(|(i, n)| Some((n?.to_string(), c.get(i).to_vec())));
                     (true, numbered.chain(named).collect())
                 }
                 None => (false, Vec::new()),
@@ -197,16 +196,17 @@ mod tests {
     #[test]
     fn tests_expressions() {
         let lookup = |n: &str| match n { "a" => Some(b"xreeegx".to_vec()), "b" => Some(b"eq".to_vec()), _ => None };
-        assert_eq!(test("$a", lookup), Ok((true, vec![])));
-        assert_eq!(test("$c", lookup), Ok((false, vec![])));
-        assert_eq!(test("$b = eq", lookup).unwrap().0, true);
-        assert_eq!(test("e$b != $b", lookup).unwrap().0, true);
-        assert_eq!(test("$b=e", lookup).unwrap().0, false);
-        assert_eq!(test("$a != /re+g$/", lookup).unwrap().0, true);
-        let (matched, captures) = test("$a = /(r)(?P<n>e+)/", lookup).unwrap();
+        assert_eq!(test("$a", &Default::default(), lookup), Ok((true, vec![])));
+        assert_eq!(test("$c", &Default::default(), lookup), Ok((false, vec![])));
+        assert_eq!(test("$b = eq", &Default::default(), lookup).unwrap().0, true);
+        assert_eq!(test("e$b != $b", &Default::default(), lookup).unwrap().0, true);
+        assert_eq!(test("$b=e", &Default::default(), lookup).unwrap().0, false);
+        assert_eq!(test("$a != /re+g$/", &Default::default(), lookup).unwrap().0, true);
+        let (matched, captures) = test("$a = /(r)(?P<n>e+)/", &Default::default(), lookup).unwrap();
         assert!(matched);
         assert_eq!(captures, [("0".to_string(), b"reee".to_vec()), ("1".into(), b"r".to_vec()), ("2".into(), b"eee".to_vec()), ("n".into(), b"eee".to_vec())]);
-        assert!(test("", lookup).is_err() && test("$a ~ b", lookup).is_err() && test("$a = /(/", lookup).is_err());
+        assert!(test("", &Default::default(), lookup).is_err() && test("$a ~ b", &Default::default(), lookup).is_err() && test("$a = /(/", &Default::default(), lookup).is_err());
+        assert_eq!(test("$a = /(e)\\1(?!e)/", &Default::default(), lookup).unwrap().1[0].1, b"ee");
     }
 
     #[test]

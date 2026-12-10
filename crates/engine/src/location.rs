@@ -1,4 +1,4 @@
-use crate::pattern::bytes_regex;
+use crate::pattern::{BytesRegex, bytes_regex};
 use crate::vars::{Names, Template};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -27,7 +27,7 @@ pub enum Match {
     Exact,
     Prefix,
     NoRegex,
-    Regex(regex::bytes::Regex),
+    Regex(BytesRegex),
     Named,
 }
 
@@ -47,7 +47,7 @@ pub fn try_files(names: &Names, args: &[String]) -> Result<TryFiles, String> {
 pub fn location(args: &[String]) -> Result<(Match, String), String> {
     let (modifier, path) = if args.len() == 2 { (args[0].as_str(), &args[1]) } else { ("", &args[0]) };
     let kind = match modifier {
-        "~" | "~*" => Match::Regex(bytes_regex(path, modifier == "~*").map_err(|e| format!("invalid regular expression \"{path}\": {e}"))?),
+        "~" | "~*" => Match::Regex(bytes_regex(path, modifier == "~*")?),
         _ => {
             let plain = [("", Match::Prefix), ("=", Match::Exact), ("^~", Match::NoRegex)].into_iter().find(|k| k.0 == modifier);
             let kind = plain.ok_or_else(|| format!("invalid location modifier \"{modifier}\""))?.1;
@@ -81,7 +81,7 @@ mod tests {
         assert!(matches!(location(&["^~".into(), "/i/".into()]).unwrap().0, Match::NoRegex));
         assert!(matches!(location(&["/".into()]).unwrap().0, Match::Prefix));
         let Match::Regex(re) = location(&["~*".into(), "\\.GIF$".into()]).unwrap().0 else { panic!() };
-        assert!(re.is_match(b"/a.gif") && re.is_match(b"/a.gif\n") && !re.is_match(b"/a.gif\n\n"));
+        assert!(re.is_match(b"/a.gif", &Default::default()).unwrap() && re.is_match(b"/a.gif\n", &Default::default()).unwrap() && !re.is_match(b"/a.gif\n\n", &Default::default()).unwrap());
         assert_eq!(location(&["!".into(), "/".into()]).unwrap_err(), "invalid location modifier \"!\"");
         assert!(location(&["~".into(), "(".into()]).is_err());
         assert!(matches!(location(&["@named".into()]).unwrap().0, Match::Named));
