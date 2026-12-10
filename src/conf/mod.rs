@@ -1052,7 +1052,6 @@ pub struct Checked {
     pub conflicts: Vec<(String, String)>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn check(main: &[Directive], prefix: &Path, host: &dyn Host, mut notes: Vec<crate::config::Note>) -> (Result<Checked, Refused>, Vec<crate::config::Note>) {
     let Read { config, journal, unprovided, mut obsolete, error, .. } = match read(main, prefix, host, Some(&mut notes)) {
         Ok(read) => read,

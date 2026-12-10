@@ -705,7 +705,7 @@ fn check(list: &[String]) -> i32 {
     if list.first().is_some_and(|a| a == "-h" || a == "--help") { println!("{CHECK_USAGE}"); return 0 }
     let [file] = list else { eprintln!("{}\nrun \"twinx check -h\" for more", CHECK_USAGE.lines().next().unwrap_or_default()); return 2 };
     let file = PathBuf::from(file);
-    let (read, notes) = analyze(&file);
+    let (read, notes) = analyze(&file, conf::check);
     if let Ok((files, wrapped, _)) = &read {
         let included = files - 1;
         println!("read {} and {included} included file{}", file.display(), if included == 1 { "" } else { "s" });
@@ -717,9 +717,9 @@ fn check(list: &[String]) -> i32 {
     read.map_or_else(|e| { eprintln!("twinx: {e}"); 1 }, |_| i32::from(refused))
 }
 
-fn warnings(read: &Result<(usize, bool, conf::Config), conf::Refused>) -> Vec<String> {
+fn warnings(read: &Result<(usize, bool, conf::Checked), conf::Refused>) -> Vec<String> {
     match read {
-        Ok((_, _, config)) => config.ignored.iter().chain(&config.warnings).map(|w| format!("warning: {w}")).chain(config.conflicts.iter().map(|(at, w)| format!("warning: {w} in {at}"))).collect(),
+        Ok((_, _, checked)) => checked.ignored.iter().chain(&checked.warnings).map(|w| format!("warning: {w}")).chain(checked.conflicts.iter().map(|(at, w)| format!("warning: {w} in {at}"))).collect(),
         Err(r) => r.warnings.iter().map(|w| format!("warning: {w}")).collect(),
     }
 }
@@ -729,14 +729,16 @@ fn explain(list: &[String]) -> i32 {
     if list.len() < 3 { eprintln!("{}", explain::missing()); return 2 }
     let file = PathBuf::from(&list[0]);
     let ask = match explain::ask(&list[1..]) { Ok(a) => a, Err(e) => { eprintln!("twinx: {e}"); return 2 } };
-    let (read, _) = analyze(&file);
+    let (read, _) = analyze(&file, conf::analyze);
     match read.map_err(|r| r.error).and_then(|(_, _, config)| explain::explain(&config, &ask)) {
         Ok(lines) => { lines.iter().for_each(|l| println!("{l}")); 0 }
         Err(e) => { eprintln!("twinx: {e}"); 1 }
     }
 }
 
-fn analyze(file: &Path) -> (Result<(usize, bool, conf::Config), conf::Refused>, Vec<config::Note>) {
+type Analyzed<T> = (Result<T, conf::Refused>, Vec<config::Note>);
+
+fn analyze<T>(file: &Path, read: impl FnOnce(&[config::Directive], &Path, &dyn host::Host, Vec<config::Note>) -> Analyzed<T>) -> Analyzed<(usize, bool, T)> {
     let text = match std::fs::read(file) { Ok(t) => t, Err(e) => return (Err(spool::failed("open()", file, &e).into()), Vec::new()) };
     let dir = file.parent().unwrap_or(Path::new(""));
     let mut notes = config::Notes::taking();
@@ -749,8 +751,8 @@ fn analyze(file: &Path) -> (Result<(usize, bool, conf::Config), conf::Refused>, 
         let http = config::Directive { name: "http".into(), args: Vec::new(), block: Some(main), at: at.clone(), end: at.clone() };
         main = vec![config::Directive { name: "events".into(), args: Vec::new(), block: Some(Vec::new()), at: at.clone(), end: at }, http];
     }
-    let (config, notes) = conf::analyze(&main, dir, &host::Os, notes.into_vec());
-    (config.map(|config| (files, wrapped, config)), notes)
+    let (answer, notes) = read(&main, dir, &host::Os, notes.into_vec());
+    (answer.map(|answer| (files, wrapped, answer)), notes)
 }
 
 fn test(a: &Args) -> i32 {
@@ -918,7 +920,7 @@ mod tests {
         let checked = |name: &str, text: &str| {
             let file = dir.join(name);
             std::fs::write(&file, text).unwrap();
-            let notes: Vec<String> = analyze(&file).1.iter().map(|n| n.to_string()).collect();
+            let notes: Vec<String> = analyze(&file, conf::check).1.iter().map(|n| n.to_string()).collect();
             (check(&[file.display().to_string()]), notes, file.display().to_string())
         };
         let (status, notes, file) = checked("typo.conf", "server {\nlisten 127.0.0.1:8080;\nlocation / {\nproxy_pas http://127.0.0.1:8081;\n}\n}\n");
@@ -943,7 +945,7 @@ mod tests {
         let checked = |name: &str, text: &str| {
             let file = dir.join(name);
             std::fs::write(&file, text).unwrap();
-            let (read, _) = analyze(&file);
+            let (read, _) = analyze(&file, conf::check);
             (warnings(&read), read.err().map(|r| r.error), file.display().to_string())
         };
         let deprecated = "warning: the \"listen ... http2\" directive is deprecated, use the \"http2\" directive instead in";

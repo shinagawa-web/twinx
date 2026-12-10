@@ -35,12 +35,14 @@ fn build_text(text: &str) -> Result<Config, String> {
     build(&parse(&format!("{events}{text}"), Path::new("t.conf")).unwrap(), &dir)
 }
 
-pub(super) fn checks_as_it_replays(main: &[Directive], prefix: &Path, host: &dyn Host, notes: Vec<crate::config::Note>) {
+pub(super) fn checks_as_it_replays(main: &[Directive], prefix: &Path, host: &dyn Host, notes: Vec<crate::config::Note>) -> bool {
     let (mut replayed, unprovided) = (notes.clone(), Default::default());
     let built = read(main, prefix, host, Some(&mut replayed)).and_then(|read| build_read(read, &unprovided));
     note_unprovided(main, std::mem::take(&mut *unprovided.lock().unwrap()), &mut replayed);
     let built = built.map(|c| Checked { ignored: c.ignored, warnings: c.warnings, conflicts: c.conflicts });
+    let accepted = built.is_ok();
     assert_eq!(check(main, prefix, host, notes), (built, replayed));
+    accepted
 }
 
 fn refuse_text(text: &str) -> Refused {
