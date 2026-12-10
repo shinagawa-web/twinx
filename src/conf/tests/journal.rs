@@ -574,3 +574,46 @@ fn stream_servers_share_the_client_tls_they_inherit() {
         assert!(client(2).unwrap().enable_sni && !client(0).unwrap().enable_sni && client(3).is_none());
     }
 }
+
+const SERVER_TLS: &str = "ssl_certificate c.crt; ssl_certificate_key c.key; ssl_password_file p; ssl_protocols TLSv1.2; ssl_ciphers HIGH; ssl_prefer_server_ciphers on; ssl_ecdh_curve X25519; ssl_session_cache shared:d10d:1m; ssl_session_timeout 7s; ssl_session_tickets off; ssl_session_ticket_key t.key; ssl_verify_client on; ssl_verify_depth 3; ssl_client_certificate ca.crt; ssl_crl crl.pem; ssl_conf_command Ciphersuites TLS_AES_128_GCM_SHA256; ssl_conf_command Options KTLS; ssl_conf_command Certificate d.crt; ssl_conf_command PrivateKey d.key;";
+
+fn server_loads(text: &str) -> Vec<ssl::Load> {
+    let main = parse(text, Path::new("t.conf")).unwrap();
+    let read = super::super::read(&main, Path::new("/p"), &crate::host::Os, None).unwrap_or_else(|r| panic!("{}", r.error));
+    assert_eq!(read.error, Ok(()));
+    read.journal.into_iter().filter_map(|e| match e { Event::Load(Phase::BlockEnd(_), Load::Tls(l)) => Some(l), _ => None }).collect()
+}
+
+#[test]
+fn server_tls_loads_hold_plain_options_in_http_stream_and_mail() {
+    let path = |name: &str| Path::new("/p").join(name);
+    let command = |name: &str, value: &str| (name.to_string(), value.to_string());
+    let commands = [command("Ciphersuites", "TLS_AES_128_GCM_SHA256"), command("Options", "KTLS"), command("Certificate", "/p/d.crt"), command("PrivateKey", "/p/d.key")];
+    let sessions = ssl::SessionOptions { tickets: false, cache: true, builtin: crate::tls::BUILTIN, zone: Some("d10d".into()), timeout: 7, early_data: false };
+    let options = ssl::ServerOptions { verify: true, sessions, compress: false, ciphers: Some("HIGH".into()), protocols: [true, false], prefer: true, curves: Some("X25519".into()), crl: Some(path("crl.pem")), depth: 3, ocsp: None, ticket_keys: vec![path("t.key")], stapling: None, client_ca: Some(path("ca.crt")) };
+    let expected = ssl::ServerLoad { files: vec![(path("c.crt"), path("c.key"))], passwords: Some(path("p")), named: None, trust: vec![path("ca.crt")], options };
+
+    let http = server_loads(&format!("events {{ }} http {{ server {{ listen 127.0.0.1:8443 ssl; {SERVER_TLS} }} }}"));
+    let http: Vec<_> = http.into_iter().filter_map(|l| match l { ssl::Load::Server { load, commands, .. } => Some((*load, commands)), _ => None }).collect();
+    assert_eq!(http, [(ssl::ServerLoad { named: Some(PathBuf::from("/p")), ..expected.clone() }, commands.to_vec())]);
+
+    let stream = server_loads(&format!("events {{ }} stream {{ server {{ listen 127.0.0.1:8443 ssl; return a; {SERVER_TLS} }} }}"));
+    let stream: Vec<_> = stream.into_iter().filter_map(|l| match l { ssl::Load::Stream(l) => Some((l.server, l.commands)), _ => None }).collect();
+    assert_eq!(stream, [(ssl::ServerLoad { named: None, ..expected.clone() }, commands.to_vec())]);
+
+    let mail = server_loads(&format!("events {{ }} mail {{ auth_http 127.0.0.1:80; server {{ listen 127.0.0.1:8993 ssl; protocol imap; {SERVER_TLS} }} }}"));
+    let mail: Vec<_> = mail.into_iter().filter_map(|l| match l { ssl::Load::Mail(l) => Some((l.server, l.commands, l.ciphers)), _ => None }).collect();
+    let plain = ssl::ServerLoad { options: ssl::ServerOptions { ciphers: None, ..expected.options.clone() }, ..expected };
+    assert_eq!(mail, [(plain, commands.to_vec(), Some(("HIGH".to_string(), "t.conf:1".to_string())))]);
+}
+
+#[test]
+fn plain_server_options_build_the_session_zone_they_name() {
+    let sessions = ssl::SessionOptions::of(&crate::tls::Sessions::default(), Some("d10d".into()));
+    let options = ssl::ServerOptions { verify: false, sessions, compress: false, ciphers: None, protocols: [true, true], prefer: false, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None };
+    let zones = HashMap::from([("d10d".to_string(), crate::tls::SessionZone::default()), ("other".to_string(), crate::tls::SessionZone::default())]);
+    let built = options.clone().build(&zones);
+    assert!(built.sessions.zone.is_some_and(|z| Arc::ptr_eq(&z, &zones["d10d"])));
+    assert!(built.sessions.tickets && !built.sessions.cache && built.sessions.timeout == 300 && built.tls13.is_none() && !built.ktls);
+    assert!(options.build(&HashMap::new()).sessions.zone.is_none());
+}

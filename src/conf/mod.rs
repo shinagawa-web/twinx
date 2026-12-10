@@ -34,9 +34,9 @@ mod proxy;
 use proxy::proxy_pass_slashes;
 #[macro_use]
 mod ssl;
-use ssl::{certified, conf_command_file, conf_commands, protocols, protocols_at, server_conf_commands, small_ssl_buffer, verify_client};
+use ssl::{certified, conf_command_file, conf_commands, protocols, protocols_at, small_ssl_buffer, verify_client};
 #[cfg(test)]
-use ssl::ssl_to;
+use ssl::{server_conf_commands, ssl_to};
 mod upstream;
 use upstream::{build_upstreams, http_upstream};
 #[cfg(test)]
