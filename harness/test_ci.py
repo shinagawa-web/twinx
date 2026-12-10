@@ -563,6 +563,18 @@ class ExtraImage(unittest.TestCase):
             self.assertIn("net.ipv4.tcp_fastopen=3", command)
             self.assertEqual(command[command.index("net.ipv4.tcp_fastopen=3") - 1], "--sysctl")
 
+    def test_the_table_of_a_file_is_mounted_beside_it(self):
+        (self.checkout / "twinx_a.tsv").write_text("a")
+        runs = []
+        done = mock.Mock(stdout="1..1\nok 1\n", stderr="", returncode=0)
+        with mock.patch.object(run_tests, "EXTRA_DIR", self.checkout), \
+                mock.patch.object(run_tests.subprocess, "run", side_effect=lambda *a, **k: runs.append(a) or done):
+            run_tests.run_file("tag", "twinx_a.t", None, source=self.extra / "twinx_a.t")
+            run_tests.run_file("tag", "twinx_b.t", None, source=self.extra / "twinx_b.t")
+        mount = f"{self.checkout}/twinx_a.tsv:/nginx-tests/twinx_a.tsv:ro"
+        self.assertIn(mount, runs[0][0])
+        self.assertFalse([a for a in runs[1][0] if ".tsv" in a])
+
     def test_root_files_run_as_root_with_bpf_and_every_other_limit_kept(self):
         runs = []
         done = mock.Mock(stdout="1..1\nok 1\n", stderr="", returncode=0)

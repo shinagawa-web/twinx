@@ -201,8 +201,9 @@ fn walk(text: &[u8], file: &Path, dir: &Path, files: &impl Files, read: &mut Vec
             }
         }
     }
-    let line = text.split_inclusive(|&c| c == b'\n').count().max(1);
-    if !words.is_empty() || stack.len() > 1 { return Err(format!("unexpected end of file, expecting \";\" or \"}}\" in {}", at(line))); }
+    let end = at(1 + text.iter().filter(|&&c| c == b'\n').count());
+    if !words.is_empty() { return Err(format!("unexpected end of file, expecting \";\" or \"}}\" in {end}")); }
+    if stack.len() > 1 { return Err(format!("unexpected end of file, expecting \"}}\" in {end}")); }
     Ok(stack.pop().unwrap())
 }
 
@@ -396,12 +397,77 @@ mod tests {
     }
 
     #[test]
-    fn errors() {
-        assert_eq!(p("a;\n}").unwrap_err(), "unexpected \"}\" in t.conf:2");
-        assert_eq!(p("a {").unwrap_err(), "unexpected end of file, expecting \";\" or \"}\" in t.conf:1");
-        assert_eq!(p(";").unwrap_err(), "unexpected \";\" in t.conf:1");
-        assert_eq!(p("a \"b\"c;").unwrap_err(), "unexpected \"c\" in t.conf:1");
-        assert_eq!(p("if ($a = \"b\") { }").unwrap()[0].args, ["($a", "=", "b", ")"]);
+    fn syntax_errors_match_the_table_checked_on_nginx() {
+        let table = include_str!("../../../harness/nginx-tests/extra/twinx_conf_syntax.tsv");
+        assert!(!table.is_empty());
+        for row in table.lines() {
+            let [name, line, message, input] = row.split('\t').collect::<Vec<_>>()[..] else { panic!("not four columns: {row}") };
+            let input = input.replace("\\n", "\n").replace("\\r", "\r");
+            assert_eq!(p(&input), Err(format!("{message} in t.conf:{line}")), "{name}");
+        }
+    }
+
+    fn args(text: &str) -> Vec<String> {
+        let d = p(text).unwrap();
+        assert_eq!((d.len(), d[0].name.as_str()), (1, "a"), "{text:?}");
+        d[0].args.clone()
+    }
+
+    #[test]
+    fn quoted_words_keep_spaces_and_special_characters() {
+        assert_eq!(args("a \"x y\" 'x y';"), ["x y", "x y"]);
+        assert_eq!(args("a \"it's\" 'say \"x\"';"), ["it's", "say \"x\""]);
+        assert_eq!(args("a \"; { } #\" '; { } #';"), ["; { } #", "; { } #"]);
+        assert_eq!(args("'a' b;"), ["b"]);
+        assert_eq!(args("a b\"c\" d'e;"), ["b\"c\"", "d'e"]);
+        assert_eq!(args("a ($a = \"b\") { }"), ["($a", "=", "b", ")"]);
+    }
+
+    #[test]
+    fn empty_arguments_are_words() {
+        assert_eq!(args("a \"\" '';"), ["", ""]);
+        assert_eq!(args("a b \"\" c;"), ["b", "", "c"]);
+    }
+
+    #[test]
+    fn escapes_are_read_in_and_out_of_quotes() {
+        for (text, want) in [
+            (r"x\ty", "x\ty"),
+            (r"x\ry", "x\ry"),
+            (r"x\ny", "x\ny"),
+            (r"x\'y", "x'y"),
+            (r#"x\"y"#, "x\"y"),
+            (r"x\\y", r"x\y"),
+            (r"x\\ny", r"x\ny"),
+            (r"x\.y\d", r"x\.y\d"),
+            (r"\'x", "'x"),
+        ] {
+            for quote in ["", "\"", "'"] {
+                assert_eq!(args(&format!("a {quote}{text}{quote};")), [want], "{quote}{text}{quote}");
+            }
+        }
+        assert_eq!(args(r"a x\ y \;z;"), [r"x\ y", r"\;z"]);
+    }
+
+    #[test]
+    fn a_sharp_starts_a_comment_only_where_a_word_can_start() {
+        assert_eq!(args("a b#c \"d # e\" '#f' g # h;\n i;"), ["b#c", "d # e", "#f", "g", "i"]);
+        assert_eq!(args("# x {\na b;# y }\n#"), ["b"]);
+    }
+
+    #[test]
+    fn crlf_ends_words_and_lines() {
+        let d = p("a b\r\n  c;\r\n# x\r\nd \"e\"\r\n;\r\n").unwrap();
+        let got: Vec<(&str, Vec<String>)> = d.iter().map(|d| (d.name.as_str(), d.args.clone())).collect();
+        assert_eq!(got, [("a", vec!["b".to_string(), "c".to_string()]), ("d", vec!["e".to_string()])]);
+        assert_eq!(d[1].at, "t.conf:4");
+    }
+
+    #[test]
+    fn a_newline_in_quotes_stays_in_the_word_and_counts_as_a_line() {
+        let d = p("a \"b\nc\" 'd\r\ne';\nf;").unwrap();
+        assert_eq!(d[0].args, ["b\nc", "d\r\ne"]);
+        assert_eq!((d[1].name.as_str(), d[1].at.as_str()), ("f", "t.conf:4"));
     }
 
     #[test]
