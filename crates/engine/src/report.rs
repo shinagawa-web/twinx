@@ -186,7 +186,7 @@ mod tests {
             ("http {\nserver {\ninclude missing.conf;\naccess_log a.log main;\n}\n}", "unknown log format \"main\"", 4),
             ("stream {\nserver {\nlisten 9000;\nreturn a;\naccess_log a.log main;\n}\n}", "unknown log format \"main\"", 5),
             ("stream {\ninclude missing.conf;\nupstream u {\n}\n}", "no servers are inside upstream", 3),
-            ("stream {\nserver {\nlisten 9000;\nproxy_pass nosuch;\n}\n}", "\"proxy_pass\" to the upstream \"nosuch\" is not implemented by twinx", 4),
+            ("stream {\nserver {\nlisten 9000;\nproxy_pass nosuch;\n}\n}", "no port in upstream \"nosuch\"", 4),
         ] {
             let report = checked(&format!("{text}\nevents {{ }}\n"), vec![("/c/site.conf", "server {\nlisten 443 ssl;\n}\n")]);
             let file = if text.contains("site.conf") { "/c/site.conf" } else { "/c/t.conf" };
@@ -208,13 +208,30 @@ mod tests {
             ("stream {\nserver {\nlisten 443 ssl;\nreturn a;\ninclude missing.conf;\n}\n}", NO_CERTIFICATE),
             ("stream {\ninclude missing.conf;\nserver {\nlisten 9000;\nreturn a;\naccess_log a.log main;\n}\n}", "unknown log format \"main\""),
             ("stream {\nupstream u {\ninclude missing.conf;\n}\n}", "no servers are inside upstream"),
-            ("stream {\ninclude missing.conf;\nserver {\nlisten 9000;\nproxy_pass nosuch;\n}\n}", "\"proxy_pass\" to the upstream \"nosuch\" is not implemented by twinx"),
+            ("stream {\ninclude missing.conf;\nserver {\nlisten 9000;\nproxy_pass nosuch;\n}\n}", "no port in upstream \"nosuch\""),
             ("stream {\nserver {\nlisten 9000;\nproxy_pass a.example:9001;\n}\n}", "host not found in upstream \"a.example:9001\""),
+            ("stream {\nserver {\nlisten 9000;\nproxy_pass UNIX:/tmp/s;\n}\n}", "invalid port in upstream \"UNIX:/tmp/s\""),
+            ("stream {\nlog_format tls '$ssl_curve';\nserver {\nlisten 9000;\nreturn a;\naccess_log a.log TLS;\n}\n}", "the value of $ssl_curve is not known: twinx does not provide it"),
+            ("stream {\nserver {\nlisten 443 ssl;\nreturn a;\nssl_certificate a.crt;\nssl_certificate_key a.key;\n}\nserver {\nlisten 443 udp default_server;\nlisten 443 ssl;\nserver_name b;\nreturn a;\n}\n}", NO_CERTIFICATE),
+            ("events { }\nhttp {\nserver {\nlisten 443 quic;\nssl_reject_handshake on;\n}\nserver {\nlisten 443 ssl;\nssl_certificate a.crt;\nssl_certificate_key a.key;\n}\nserver {\nlisten 443 ssl;\nserver_name b;\n}\n}", NO_CERTIFICATE),
             ("mail {\nauth_http 127.0.0.1:1;\ninclude missing.conf;\nserver {\nlisten 993 ssl;\n}\n}", NO_CERTIFICATE),
             ("mail {\nauth_http 127.0.0.1:1;\nserver {\nlisten 993 ssl;\nssl_certificate a.crt;\ninclude missing.conf;\n}\n}", "no \"ssl_certificate_key\" is defined for certificate \"/c/a.crt\""),
         ] {
             let report = checked(text, vec![("/c/given.conf", "include missing.conf;\n")]);
             assert_eq!((report.refused, &report.error, noted(&report)), (false, &None, vec![what]), "{text}");
+        }
+    }
+
+    #[test]
+    fn log_formats_are_found_without_case() {
+        for text in [
+            "events { }\nhttp {\nlog_format Main '$uri';\naccess_log a.log main;\naccess_log b.log COMBINED;\n}",
+            "events { }\nhttp {\nlog_format main '$uri $ssl_curve $ssl_sigalg';\naccess_log a.log Main;\n}",
+            "stream {\nlog_format Main '$status';\naccess_log a.log main;\n}",
+        ] {
+            let report = checked(text, Vec::new());
+            assert_eq!((report.refused, &report.error), (false, &None), "{text}");
+            assert!(!noted(&report).iter().any(|n| n.starts_with("unknown log format")), "{text}");
         }
     }
 

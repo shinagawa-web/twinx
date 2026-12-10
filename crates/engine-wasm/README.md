@@ -27,7 +27,15 @@ const answer = check({ "nginx.conf": text, "conf.d/site.conf": site }, "nginx.co
 
 The check sees only the given files. It has no DNS, users or groups, and it does not try to allocate shared memory zones. A file, host name or user it would need becomes a note that starts with `not checked:`, `include "..." not read:` or `host "..." not resolved`, not an error.
 
-A missing `ssl_certificate` for `listen ... ssl` or an unknown log format is an error in a main file, and only a note when an `include` that was not read could hold it or when `wrapped` is `true`. `explain` answers for such a file and gives it as a note.
+Some things can be missing only because the file that has them was not given. They are an error in a main file, and a note when `wrapped` is `true` or an `include` that was not read could hold them:
+
+- the `ssl_certificate` of a `listen ... ssl` or of `starttls`, and in mail its key
+- the log format an `access_log` names
+- in stream, the servers of an `upstream`, and the `upstream` that a `proxy_pass` without a port names
+
+A missing certificate in http or stream also stays a note when a server listens on a host name and the default server depends on its address.
+
+Give all the files a pattern such as `conf.d/*.conf` matches. With some of them given the `include` counts as read, and a setting in a missing one can make the answer wrong.
 
 ## The answer of `explain`
 

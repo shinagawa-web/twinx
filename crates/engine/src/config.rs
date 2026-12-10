@@ -1,5 +1,8 @@
 use std::path::{Path, PathBuf};
 
+use crate::check::inner_context;
+use crate::nginx_directives::Context;
+
 pub const TOO_MANY_OPEN: &str = "failed (24: Too many open files)";
 
 pub const TOO_LARGE: &str = "is too large to be read here";
@@ -302,7 +305,7 @@ fn fill(text: &[u8], limit: usize, depth: usize, file: &Path, dir: &Path, files:
 #[derive(Debug, Clone, PartialEq)]
 pub enum NoteKind {
     Plain,
-    Unread { inside: String },
+    Unread { inside: Option<Context> },
     Refused { error: String },
 }
 
@@ -328,7 +331,7 @@ impl std::fmt::Display for Note {
 #[derive(Debug, Default)]
 pub struct Notes {
     list: Option<Vec<Note>>,
-    blocks: Vec<String>,
+    blocks: Vec<Option<Context>>,
 }
 
 impl Notes {
@@ -349,12 +352,18 @@ impl Notes {
     }
 
     fn unread(&mut self, at: &str, what: String) {
-        let inside = self.blocks.join("/");
+        let inside = self.inside();
         self.push(Note { kind: NoteKind::Unread { inside }, ..Note::new(at, what) })
     }
 
+    fn inside(&self) -> Option<Context> {
+        self.blocks.last().copied().unwrap_or(Some(Context::Main))
+    }
+
     fn enter(&mut self, block: &str) {
-        if self.analyzing() { self.blocks.push(block.to_string()) }
+        if !self.analyzing() { return }
+        let inner = self.inside().and_then(|c| inner_context(c, block));
+        self.blocks.push(inner)
     }
 
     fn leave(&mut self) {

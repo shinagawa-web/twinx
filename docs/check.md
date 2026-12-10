@@ -12,7 +12,13 @@ It stops where nginx would refuse the configuration, with nginx's own message on
 - variables whose value is not known (`the value of $upstream_cache_etag is not known: twinx does not provide it`)
 - files it did not load (`ssl_certificate "/etc/ssl/site.crt" not loaded`) and host names it did not resolve
 
-A `listen ... ssl` with no `ssl_certificate` and an unknown log format are refused as nginx refuses them when the file is a main file. They are only listed, and do not change the exit status, when what is missing can stand in a file that was not read: the file was read as the inside of `http` or `server`, or an `include` in a block that could hold it was not read.
+Some things can be missing only because they stand in a file that was not read. In a main file they are refused as nginx refuses them:
+
+- a `listen ... ssl` or `starttls` with no `ssl_certificate`, and in mail one with no `ssl_certificate_key`
+- an `access_log` with an unknown log format
+- in stream, an `upstream` with no servers, and a `proxy_pass` to a name with no port that is not an `upstream`
+
+They are only listed, and do not change the exit status, when the file was read as the inside of `http` or `server`, or when an `include` in a block that could hold what is missing was not read. A missing certificate in http or stream is also only listed when a server listens on a host name and the default server depends on its address.
 
 It also prints nginx's warnings, such as a server name that two servers have on the same address.
 

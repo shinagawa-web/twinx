@@ -168,6 +168,7 @@ impl Builder<'_> {
                 if self.formats.contains_key(&d.args[0]) { return Err(at(format!("duplicate \"log_format\" name \"{}\"", d.args[0]))); }
                 let escape = d.args[1].strip_prefix("escape=").map(|e| log_escape(e).map_err(at)).transpose()?;
                 let line = self.template(&d.args[1 + escape.is_some() as usize..].concat()).map_err(at)?;
+                self.format_names.entry(d.args[0].to_ascii_lowercase()).or_insert_with(|| d.args[0].clone());
                 self.formats.insert(d.args[0].clone(), Format { line, escape: escape.unwrap_or(Escape::Default) });
             }
             "access_log" => {
@@ -227,12 +228,13 @@ impl Builder<'_> {
 
     pub fn stream_access_log(&mut self, args: &[String], at: &str) -> Result<Option<usize>, Result<String, String>> {
         let Some(name) = args.get(1) else { return Err(Err("log format is not specified".into())) };
-        if !self.stream_logs.formats.contains_key(name) {
+        let Some(format) = self.stream_logs.names.get(&name.to_ascii_lowercase()).cloned() else {
             let what = format!("unknown log format \"{name}\"");
             if !self.analysis { return Err(Err(what)) }
-            self.note_refusal(at, what.clone(), what, self.all_read(&["stream"]));
+            self.note_refusal(at, what.clone(), what, self.all_read(&[Context::Stream]));
             return Ok(None);
-        }
+        };
+        if !self.stream_logs.formats.contains_key(&format) { return Ok(None) }
         let LogParameters { buffer, gzip, condition } = log_parameters(args).map_err(Err)?;
         let template = |v: &str| crate::piece::template_with(v, &self.stream_maps).map_err(Ok);
         let condition = condition.map(|c| template(&c)).transpose()?;
@@ -246,25 +248,26 @@ impl Builder<'_> {
             TargetPlain::Path(path)
         };
         self.logs.buffer(&args[0], target.log(), buffer, gzip).map_err(Err)?;
-        self.stream_logs.access.push(AccessPlain { target, format: name.clone(), condition, gzip });
+        self.stream_logs.access.push(AccessPlain { target, format, condition, gzip });
         Ok(Some(self.stream_logs.access.len() - 1))
     }
 
     fn access_log(&mut self, args: &[String], at: &str) -> Result<usize, String> {
-        let mut name = args.get(1).map_or("combined", |n| n.as_str());
-        if !self.formats.contains_key(name) {
+        let name = args.get(1).map_or("combined", |n| n.as_str());
+        let known = self.format_names.get(&name.to_ascii_lowercase()).cloned();
+        if known.is_none() {
             let what = format!("unknown log format \"{name}\"");
             if !self.analysis { return Err(what) }
-            self.note_refusal(at, format!("{what}, read as \"combined\""), what, self.all_read(&["http"]));
-            name = "combined";
+            self.note_refusal(at, format!("{what}, read as \"combined\""), what, self.all_read(&[Context::Http]));
         }
+        let format = known.unwrap_or_else(|| "combined".to_string());
         let LogParameters { buffer, gzip, condition } = log_parameters(args)?;
         let condition = condition.map(|c| self.template(&c)).transpose()?;
         let path = self.template(&self.path(&args[0]).to_string_lossy())?;
         let literal = path.0.iter().all(|p| matches!(p, Part::Text(_)));
         let target = if let Some(params) = args[0].strip_prefix("syslog:") { TargetPlain::Log(self.syslog_log(params, true, at)?) } else if literal { TargetPlain::Log(self.log_file(&args[0], at)) } else { TargetPlain::Path(path) };
         self.logs.buffer(&args[0], target.log(), buffer, gzip)?;
-        self.logs.access.push(AccessPlain { target, format: name.to_string(), condition, gzip });
+        self.logs.access.push(AccessPlain { target, format, condition, gzip });
         Ok(self.logs.access.len() - 1)
     }
 }

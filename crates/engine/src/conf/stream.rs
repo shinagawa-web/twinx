@@ -402,6 +402,7 @@ pub fn stream_level_plain(host: &dyn Host, p: &mut StreamLevel, d: &Directive, m
 #[derive(Debug, Default)]
 pub struct StreamLogs {
     pub formats: HashMap<String, crate::piece::Format>,
+    pub names: HashMap<String, String>,
     pub access: Vec<super::log::AccessPlain<Vec<crate::piece::Piece>>>,
 }
 
@@ -629,7 +630,7 @@ impl Builder<'_> {
             let mut plain = plain?;
             if self.analysis && !d.block.iter().flatten().any(|e| e.name == "server") {
                 let what = "no servers are inside upstream";
-                self.note_refusal(&d.end, what.into(), what.into(), self.all_read(&["stream/upstream"]));
+                self.note_refusal(&d.end, what.into(), what.into(), self.all_read(&[Context::StreamUpstream]));
             }
             if let Some((_, at)) = plain.resolving.first() {
                 block.iter().filter(|r| ["resolver", "resolver_timeout"].contains(&r.name.as_str())).try_for_each(|r| self.check(r, STREAM))?;
@@ -706,7 +707,8 @@ impl Builder<'_> {
             ats.push(&d.at);
         }
         let one_default = !ssl::listens_on_a_name(block) || !servers.iter().any(|s| !s.level.tls.certificates.is_empty() || s.level.tls.reject_handshake);
-        let certain = one_default && self.all_read(&["stream", "stream/server"]);
+        let udp: HashSet<&Socket> = servers.iter().flat_map(|s| &s.server.udp_listen).collect();
+        let certain = one_default && self.all_read(&[Context::Stream, Context::StreamServer]);
         let listening: HashMap<&Socket, Vec<usize>> = by_address(servers.iter().map(|s| &s.server.listen[..])).into_iter().collect();
         for (addr, _) in by_address(servers.iter().map(|s| &s.server.ssl_listen[..])) {
             let mut on = listening[addr].iter().map(|&i| (&servers[i], &ats[i]));
@@ -714,7 +716,7 @@ impl Builder<'_> {
             let Some(default) = default.filter(|(s, _)| s.level.tls.certificates.is_empty()) else { continue };
             if let Some((_, at)) = if default.0.level.tls.reject_handshake { on.find(|(s, _)| s.level.tls.certificates.is_empty() && !s.level.tls.reject_handshake) } else { Some(default) } {
                 let what = "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive";
-                if self.analysis && !certain { self.note(at, what.into()) } else { self.stream_tls(ssl::Load::Refused { error: format!("{what} in {at}") }) }
+                if self.analysis && (!certain || udp.contains(addr)) { self.note(at, what.into()) } else { self.stream_tls(ssl::Load::Refused { error: format!("{what} in {at}") }) }
                 break
             }
         }
@@ -763,10 +765,11 @@ impl Builder<'_> {
                         }
                         None => match stream_upstream(self.host, &d.args[0]) {
                             Ok(addr) => { self.note_host(d, &d.args[0]); p.pass = Some(addr) }
-                            Err(m) if self.analysis => {
-                                let certain = !m.starts_with("host not found") && self.all_read(&["stream"]);
-                                self.note_refusal(&d.at, m.clone(), m, certain)
+                            Err(m) if self.analysis && m.ends_with("is not implemented by twinx") => {
+                                let what = format!("no port in upstream \"{}\"", d.args[0]);
+                                self.note_refusal(&d.at, what.clone(), what, self.all_read(&[Context::Stream]))
                             }
+                            Err(m) if self.analysis => self.note(&d.at, m),
                             Err(m) => return Err(at(m)),
                         },
                     }
@@ -883,6 +886,7 @@ impl Builder<'_> {
                     if self.stream_logs.formats.contains_key(&d.args[0]) { return Err(at(format!("duplicate \"log_format\" name \"{}\"", d.args[0]))); }
                     let escape = d.args[1].strip_prefix("escape=").map(|e| log_escape(e).map_err(at)).transpose()?;
                     let line = &d.args[1 + escape.is_some() as usize..].concat();
+                    self.stream_logs.names.entry(d.args[0].to_ascii_lowercase()).or_insert_with(|| d.args[0].clone());
                     match crate::piece::template_with(line, &self.stream_maps) {
                         Ok(line) => { self.stream_logs.formats.insert(d.args[0].clone(), crate::piece::Format { line, escape: escape.unwrap_or(Escape::Default) }); }
                         Err(name) => self.unimplemented_stream(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,

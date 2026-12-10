@@ -84,7 +84,7 @@ impl Builder<'_> {
     pub fn mail(&mut self, block: &[Directive]) -> Result<Vec<MailRead>, String> {
         use crate::mail::Starttls;
         let top = self.mail_level(block, MAIL, MailLevel::default())?;
-        let all_read = self.all_read(&["mail", "mail/server"]);
+        let all_read = self.all_read(&[Context::Mail, Context::MailServer]);
         let mut servers = Vec::new();
         let mut seen: Vec<SocketAddr> = Vec::new();
         for d in block.iter().filter(|d| d.name == "server") {

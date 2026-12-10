@@ -127,6 +127,9 @@ fn access_log_is_built_from_its_plain_value() {
         assert!(c.servers[0].level.access_log.is_empty(), "{logs}");
     }
     assert!(build_text("http { access_log logs/a.log nope; }").unwrap_err().contains("unknown log format \"nope\" in t.conf:1"));
+    let found = |name: &str| format!("{:?}", build_text(&format!("http {{ log_format Main $uri; log_format main $host; log_format Combined $uri; access_log logs/$host.log {name}; server {{ listen 127.0.0.1:8080; }} }}")).unwrap().servers[0].level.access_log[0].format);
+    assert_eq!((found("main"), found("MAIN"), found("Combined")), (found("Main"), found("Main"), found("combined")));
+    assert_ne!(found("main"), found("combined"));
 }
 
 #[test]

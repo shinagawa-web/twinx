@@ -142,7 +142,8 @@ pub fn certified(b: &Builder<'_>, block: &[Directive], servers: &[ReadServer]) -
     let mut noted = std::collections::HashSet::new();
     let has = |s: &ReadServer| !s.level.ssl_certificate.is_empty();
     let one_default = !listens_on_a_name(block) || !servers.iter().any(|s| has(s) || s.level.ssl_reject_handshake);
-    let certain = one_default && b.all_read(&["http", "http/server"]);
+    let quic: HashSet<&Socket> = servers.iter().flat_map(|s| &s.sockets).filter(|s| s.1).map(|s| &s.0).collect();
+    let certain = one_default && b.all_read(&[Context::Http, Context::HttpServer]);
     let listening: HashMap<&Socket, Vec<usize>> = by_address(servers.iter().map(|s| &s.listen[..])).into_iter().collect();
     let defaults: HashMap<&Socket, Vec<usize>> = by_address(servers.iter().map(|s| &s.defaults[..])).into_iter().collect();
     for (addr, _) in by_address(servers.iter().map(|s| &s.ssl[..])) {
@@ -152,7 +153,7 @@ pub fn certified(b: &Builder<'_>, block: &[Directive], servers: &[ReadServer]) -
         let Some(i) = missing else { continue };
         let what = "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive";
         if !b.analysis { return Err(format!("{what} in {}", at[i])) }
-        if noted.insert(i) { b.note_refusal(at[i], what.into(), what.into(), certain) }
+        if noted.insert(i) { b.note_refusal(at[i], what.into(), what.into(), certain && !quic.contains(addr)) }
     }
     Ok(())
 }
