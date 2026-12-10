@@ -4,7 +4,13 @@ use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use crate::config::Unread;
+
 pub struct Disk;
+
+fn reason(e: &std::io::Error) -> (i32, String) {
+    (e.raw_os_error().unwrap_or(0), e.to_string().split(" (os error").next().unwrap_or_default().to_string())
+}
 
 impl crate::config::Files for Disk {
     fn read(&self, path: &Path) -> Result<(Vec<u8>, impl Sized), String> {
@@ -12,6 +18,14 @@ impl crate::config::Files for Disk {
         let mut text = Vec::new();
         f.read_to_end(&mut text).map_err(|e| crate::spool::failed("read()", path, &e))?;
         Ok((text, f))
+    }
+
+    fn bytes(&self, path: &Path, limit: Option<u64>) -> Result<Vec<u8>, Unread> {
+        let mut f = File::open(path).map_err(|e| { let (code, text) = reason(&e); Unread::Open(code, text) })?;
+        let mut bytes = Vec::new();
+        let read = match limit { Some(n) => f.take(n).read_to_end(&mut bytes), None => f.read_to_end(&mut bytes) };
+        read.map_err(|e| { let (code, text) = reason(&e); Unread::Read(code, text) })?;
+        Ok(bytes)
     }
 
     fn glob(&self, pattern: &Path) -> Option<Vec<PathBuf>> {

@@ -207,10 +207,11 @@ impl Host for LargePages {
     fn page_size(&self) -> u64 { 1 << 20 }
     fn cacheline(&self) -> u64 { crate::host::Os.cacheline() }
     fn hostname(&self) -> Option<String> { crate::host::Os.hostname() }
-    fn user(&self, name: &str) -> std::io::Result<libc::uid_t> { crate::host::Os.user(name) }
-    fn group(&self, name: &str) -> std::io::Result<libc::gid_t> { crate::host::Os.group(name) }
+    fn user(&self, name: &str) -> std::io::Result<u32> { crate::host::Os.user(name) }
+    fn group(&self, name: &str) -> std::io::Result<u32> { crate::host::Os.group(name) }
     fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> { crate::host::Os.resolve(host, port) }
     fn addrinfo(&self, name: &str) -> Vec<IpAddr> { crate::host::Os.addrinfo(name) }
+    fn files(&self) -> &dyn crate::config::Files { &crate::disk::Disk }
 }
 
 const LEARN: &str = "events { }\nhttp {\nupstream u {\nserver 127.0.0.1:8081;\nsticky learn create=$cookie_a lookup=$cookie_b zone=d10c_learn:8191k timeout=2 header;\n}\n}";

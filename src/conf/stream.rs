@@ -332,12 +332,17 @@ pub(super) fn stream_conn_plain<Z: AsRef<str>>(args: &[Vec<String>], zones: &[Z]
     })
 }
 
-pub(super) fn stream_level_plain(p: &mut StreamLevel, d: &Directive, maps: &[String], obsolete: &mut Vec<String>, notes: &mut crate::config::Notes) -> Result<bool, String> {
+fn pass_to(host: &dyn Host, arg: &str) -> Option<SocketAddr> {
+    if let Some(path) = arg.strip_prefix("unix:") { return Some(crate::unix::addr(Path::new(path))) }
+    socket_addrs(host, arg).ok()?.into_iter().next()
+}
+
+pub(super) fn stream_level_plain(host: &dyn Host, p: &mut StreamLevel, d: &Directive, maps: &[String], obsolete: &mut Vec<String>, notes: &mut crate::config::Notes) -> Result<bool, String> {
     let at = |m: String| format!("{m} in {}", d.at);
     match d.name.as_str() {
         "pass" => match crate::stream_proxy::template_with(&d.args[0], maps) {
             Ok(pieces) if pieces.iter().any(|p| matches!(p, crate::stream_proxy::Piece::Var(_))) => p.pass_to = Some(pieces),
-            Ok(_) => match crate::stream_proxy::pass_addr(&d.args[0]) {
+            Ok(_) => match pass_to(host, &d.args[0]) {
                 Some(addr) => p.pass_to = Some(vec![crate::stream_proxy::Piece::Text(crate::unix::show(&addr))]),
                 None => return Err(at(format!("invalid address \"{}\"", d.args[0]))),
             },
@@ -727,7 +732,7 @@ impl Builder<'_> {
         if let Some(name) = zones.iter().find(|(_, size)| **size == 0).map(|z| z.0) { return Err(format!("zero size shared memory zone \"{name}\"")) }
         let remembering: Vec<_> = self.stream_groups.iter().filter(|g| !g.resolving.is_empty()).filter_map(|g| g.zone.as_ref().map(|(zone, _)| GroupLoad::Resolve { group: g.name.clone(), zone: zone.clone(), size: zones[zone] })).collect();
         for load in remembering { self.record_stream_group(load) }
-        let geoip = crate::geoip::parse(&block.iter().filter(|d| d.name.starts_with("geoip_") && stream_reads(d, STREAM)).cloned().collect::<Vec<_>>());
+        let geoip = crate::geoip::parse(self.host.files(), &block.iter().filter(|d| d.name.starts_with("geoip_") && stream_reads(d, STREAM)).cloned().collect::<Vec<_>>());
         let plain = StreamLevel { error_log: self.errors.clone(), ..StreamLevel::default() };
         let top = self.stream_level(block, STREAM, Context::Stream, plain)?;
         parsed.3 = Some(geoip?);
@@ -813,7 +818,7 @@ impl Builder<'_> {
             self.check(d, ctx)?;
             once(&block[..i], d)?;
             let mut notes = self.notes();
-            let read = stream_level_plain(&mut p, d, &self.stream_maps, &mut self.obsolete, &mut notes);
+            let read = stream_level_plain(self.host, &mut p, d, &self.stream_maps, &mut self.obsolete, &mut notes);
             self.keep(notes);
             if read? { continue }
             let at = |m: String| format!("{m} in {}", d.at);
