@@ -1,8 +1,7 @@
-use twinx_engine::{lua_directives, nginx_directives, nginx_variables};
+use twinx_engine::{browser, charset, lua_directives, nginx_directives, nginx_variables, tls_names};
 
 mod auth;
 mod autoindex;
-mod charset;
 mod body;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]
@@ -16,7 +15,6 @@ mod dav;
 mod disk;
 mod expires;
 mod fastcgi;
-mod browser;
 mod referer;
 mod scgi;
 mod secure_link;
@@ -54,7 +52,6 @@ mod stream;
 mod stream_udp;
 mod symlinks;
 mod tls;
-mod tls_names;
 mod unix;
 mod upgrade;
 mod upstream;

@@ -1,21 +1,7 @@
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
-pub enum Format {
-    #[default]
-    Html,
-    Xml,
-    Json,
-    Jsonp,
-}
-
-impl Format {
-    pub fn parse(value: &str) -> Result<Format, String> {
-        let found = [("html", Format::Html), ("xml", Format::Xml), ("json", Format::Json), ("jsonp", Format::Jsonp)].into_iter().find(|f| f.0 == value);
-        found.map(|f| f.1).ok_or_else(|| format!("invalid value \"{value}\""))
-    }
-}
+pub use twinx_engine::autoindex::*;
 
 struct Entry {
     name: Vec<u8>,
@@ -177,12 +163,6 @@ mod tests {
         let body = String::from_utf8(html(&[entry("d", true, 0), entry("f", false, 50000)], b"/", Html { exact_size: false, offset: 9 * 3600, ..EXACT })).unwrap();
         assert!(body.contains(&format!("<a href=\"d/\">d/</a>{} 01-Jan-1971 09:00       -\r\n", " ".repeat(48))));
         assert!(body.contains(&format!("<a href=\"f\">f</a>{} 01-Jan-1971 09:00     49K\r\n", " ".repeat(49))));
-    }
-
-    #[test]
-    fn formats() {
-        assert_eq!(Format::parse("jsonp"), Ok(Format::Jsonp));
-        assert_eq!(Format::parse("JSON").unwrap_err(), "invalid value \"JSON\"");
     }
 
     #[test]
