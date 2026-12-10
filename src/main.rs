@@ -1027,8 +1027,10 @@ mod tests {
             s.reload("", "new.log", "location /a/ { proxy_pass http://127.0.0.1:1/b; } location / { return 200 three; }");
             s.until("warned", |s| s.logged("[warn]") == 1);
             s.until("loaded", |s| s.dir.join("new.log").exists());
-            let answer = if mode == "on" { "three" } else { "one" };
-            s.until("answered", |s| s.get().ends_with(answer));
+            match mode {
+                "on" => s.until("answered", |s| s.get().ends_with("three")),
+                _ => s.until("retired", |s| s.connect().is_ok_and(|c| Served::answer(c, "").ends_with(" 512 worker_connections are not enough\n"))),
+            }
             assert_eq!(s.logged("[emerg]"), 1, "{mode}: {}", s.log());
             s.stop();
         }
