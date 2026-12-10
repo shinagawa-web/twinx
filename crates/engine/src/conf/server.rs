@@ -5,7 +5,7 @@ impl Builder<'_> {
         let mut s = ReadServer { listen: Vec::new(), names: Vec::new(), name: "".into(), level: parent.clone(), locations: Vec::new(), children: Vec::new(), ssl: Vec::new(), tls: Default::default(), defaults: Vec::new(), defaults_at: Vec::new(), backlogs: Vec::new(), buffers: Vec::new(), ipv6only_off: Vec::new(), sockopts: Vec::new(), reuseport: Vec::new(), http2: Vec::new(), proxy_protocol: Vec::new(), sockets: Vec::new(), binds: Vec::new(), named: false, at: String::new(), tables: Default::default() };
         self.level(block, SRV, &mut s.level)?;
         self.inherited_zones_check(&s.level)?;
-        let mut listens = Vec::new();
+        let (mut listens, mut listed) = (Vec::new(), HashSet::new());
         for d in block {
             match d.name.as_str() {
                 "listen" => {
@@ -26,7 +26,7 @@ impl Builder<'_> {
                     let default = d.args[1..].iter().any(|a| a == "default_server" || a == "default");
                     for a in &addrs {
                         let socket = (a.clone(), quic);
-                        if listens.contains(&socket) { return Err(format!("a duplicate listen {} in {}", shown(self.host, &d.args[0], a), d.at)); }
+                        if !listed.insert(socket.clone()) { return Err(format!("a duplicate listen {} in {}", shown(self.host, &d.args[0], a), d.at)); }
                         listens.push(socket.clone());
                         let given = self.listens.entry(socket).or_default();
                         if options && given.1 { return Err(format!("duplicate listen options for {} in {}", shown(self.host, &d.args[0], a), d.at)); }

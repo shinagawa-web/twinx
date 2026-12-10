@@ -2,12 +2,12 @@ use super::*;
 
 pub struct Trials<'a> {
     host: &'a dyn Host,
-    held: Vec<(&'static str, String, u64, Box<dyn std::any::Any>)>,
+    held: HashMap<(&'static str, String, u64), Box<dyn std::any::Any>>,
 }
 
 impl Trials<'_> {
     pub fn new(host: &dyn Host) -> Trials<'_> {
-        Trials { host, held: Vec::new() }
+        Trials { host, held: HashMap::new() }
     }
 
     pub fn files(&self) -> &dyn crate::config::Files {
@@ -15,8 +15,7 @@ impl Trials<'_> {
     }
 
     fn hold(&mut self, kind: &'static str, name: String, size: u64, memory: u64) -> Result<(), String> {
-        if self.held.iter().any(|h| h.0 == kind && h.1 == name && h.2 == size) { return Ok(()) }
-        self.held.push((kind, name, size, self.host.trial_map(memory)?));
+        if let std::collections::hash_map::Entry::Vacant(free) = self.held.entry((kind, name, size)) { free.insert(self.host.trial_map(memory)?); }
         Ok(())
     }
 

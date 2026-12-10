@@ -1,5 +1,5 @@
 use core::net::{IpAddr, SocketAddr};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -90,7 +90,7 @@ pub mod upstream;
 pub mod zone;
 
 use access::access_net;
-use analysis::{conflicting_names, dropped_arrays, location_order, skipped_try_files};
+use analysis::{by_address, conflicting_names, dropped_arrays, location_order, skipped_try_files};
 use backends::fastcgi_traps;
 use cache::cache_path;
 use hash::{block_server_names, hash_error_first, level_hashes, numbers_and_maps, server_names_hash, variables_hash};
@@ -596,6 +596,7 @@ pub struct Builder<'a> {
     formats: HashMap<String, Format>,
     logs: log::Logs,
     upstreams: HashMap<String, upstream::HttpUpstream>,
+    upstream_names: HashMap<String, String>,
     zones: cache::CacheZones,
     implicit: std::cell::RefCell<Resolved>,
     errors: Vec<log::ErrorPlain>,
@@ -612,6 +613,7 @@ pub struct Builder<'a> {
     stream_maps: Vec<String>,
     stream_tables: crate::stream_upstream::Maps<crate::geoip::Conf>,
     stream_groups: Vec<stream::StreamUpstream>,
+    stream_group_names: HashMap<String, String>,
     thread_pools: Vec<String>,
     stream_conn_zones: Vec<crate::limit::ConnZonePlain<Vec<crate::piece::Piece>>>,
     streams: Vec<stream::StreamRead>,
@@ -630,7 +632,7 @@ pub struct Builder<'a> {
     skips: Skips,
     journal: Vec<journal::Event>,
     geoip: Option<crate::geoip::Conf>,
-    later: Vec<String>,
+    later: Later,
     raised_at_http_end: Option<(String, String)>,
     unknown_zones: Vec<cache::UnknownZone>,
 }
@@ -797,7 +799,7 @@ pub fn read(main: &[Directive], prefix: &Path, host: &dyn Host, kept: Option<&mu
     };
     let combined = Format { line: Template::parse_in(&crate::vars::Names { analyzing: analysis, ..Default::default() }, COMBINED)?, escape: Escape::Default };
     let formats = HashMap::from([("combined".to_string(), combined)]);
-    let mut b = Builder { prefix, host, analysis, unread, notes: std::cell::RefCell::new(notes), formats, logs: Default::default(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_logs: Default::default(), stream_maps: Vec::new(), stream_tables: Default::default(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), mails: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), clients: Vec::new(), stream_clients: 0, names: crate::vars::Names { user, analyzing: analysis, ..Default::default() }, set: Vec::new(), skips, geoip: None, journal: Vec::new(), thread_pools, later: Vec::new(), raised_at_http_end: None, unknown_zones: Vec::new() };
+    let mut b = Builder { prefix, host, analysis, unread, notes: std::cell::RefCell::new(notes), formats, logs: Default::default(), upstreams: HashMap::new(), upstream_names: HashMap::new(), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_logs: Default::default(), stream_maps: Vec::new(), stream_tables: Default::default(), stream_groups: Vec::new(), stream_group_names: HashMap::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), mails: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), clients: Vec::new(), stream_clients: 0, names: crate::vars::Names { user, analyzing: analysis, ..Default::default() }, set: Vec::new(), skips, geoip: None, journal: Vec::new(), thread_pools, later: Later::default(), raised_at_http_end: None, unknown_zones: Vec::new() };
     let mut config = ReadConfig { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Default::default(), alert_logs: Default::default(), crit_logs: Default::default(), notice_logs: Default::default(), warn_logs: Default::default(), logs: Default::default(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), mail: Default::default(), stream: Default::default(), upstreams: Default::default(), caches: Default::default(), user_variables: Vec::new(), capture_variables: Vec::new() };
     let error = fill(main, prefix, &mut b, &mut config);
     config.user_variables = b.names.user.clone();
@@ -1226,11 +1228,11 @@ impl Builder<'_> {
     }
 
     fn written<'a>(&'a self, name: &'a str) -> &'a str {
-        self.later.iter().find(|u| u.eq_ignore_ascii_case(name)).map_or(name, String::as_str)
+        self.later.upstreams.get(&name.to_ascii_lowercase()).filter(|u| u.0 > self.later.after).map_or(name, |u| u.1.as_str())
     }
 
     fn group(&self, host: &str) -> Result<Option<String>, String> {
-        let named = |name: &str| self.upstreams.keys().find(|u| u.eq_ignore_ascii_case(name)).cloned();
+        let named = |name: &str| self.upstream_names.get(&name.to_ascii_lowercase()).cloned();
         if let Some(up) = named(host) { return Ok(Some(up)) }
         match host.rsplit_once(':') {
             Some((name, port)) if named(name).is_some() => Err(port_refused(self.written(name), port)),
@@ -1239,8 +1241,17 @@ impl Builder<'_> {
     }
 }
 
-pub fn later_upstreams(block: &[Directive], server: &Directive) -> Vec<String> {
-    block.iter().skip_while(|d| !std::ptr::eq(*d, server)).filter(|d| d.name == "upstream").filter_map(|d| d.args.first().cloned()).collect()
+#[derive(Default)]
+pub struct Later {
+    upstreams: HashMap<String, (usize, String)>,
+    after: usize,
+}
+
+impl Later {
+    fn of(block: &[Directive]) -> Later {
+        let upstreams = block.iter().enumerate().filter(|(_, d)| d.name == "upstream").filter_map(|(i, d)| d.args.first().map(|name| (name.to_ascii_lowercase(), (i, name.clone())))).collect();
+        Later { upstreams, after: 0 }
+    }
 }
 
 pub fn port_refused(name: &str, port: &str) -> String {

@@ -49,11 +49,8 @@ pub fn server_names_hash(host: &dyn Host, block: &[Directive], names: &[Vec<Stri
     let last = |name: &str| block.iter().rfind(|d| d.name == name);
     let bucket = hash_bucket(host, last("server_names_hash_bucket_size"), host.cacheline())?;
     let max = last("server_names_hash_max_size").map(hash_number).transpose()?.unwrap_or(512);
-    let mut all: Vec<&(Socket, bool)> = Vec::new();
-    for a in sockets.iter().flatten() { if !all.contains(&a) { all.push(a) } }
     let mut warnings = Vec::new();
-    for socket in all {
-        let on: Vec<usize> = (0..sockets.len()).filter(|&i| sockets[i].contains(socket)).collect();
+    for (_, on) in by_address(sockets.iter().map(|s| &s[..])) {
         if on.len() < 2 { continue }
         let mut keys = HashKeys::default();
         for n in on.iter().flat_map(|&i| &names[i]) { keys.add(n, true) }
@@ -299,6 +296,7 @@ pub fn variables_hash(host: &dyn Host, block: &[Directive], stream: bool, warnin
     let mut defined = Vec::new();
     made(block, &mut defined);
     let mut keys: Vec<Option<&str>> = (if stream { STREAM_VARIABLES } else { HTTP_VARIABLES }).to_vec();
-    for n in &defined { if !keys.contains(&Some(n.as_str())) { keys.push(Some(n.as_str())) } }
+    let mut seen: HashSet<Option<&str>> = keys.iter().copied().collect();
+    for n in &defined { if seen.insert(Some(n.as_str())) { keys.push(Some(n.as_str())) } }
     hash_init_into(host, "variables_hash", &keys, max, bucket, warnings)
 }

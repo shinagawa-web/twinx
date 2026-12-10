@@ -14,7 +14,7 @@ pub struct Proxy {
     pub uri: Option<String>,
     pub url: Option<Template>,
     pub grpc: bool,
-    pub groups: HashMap<String, Arc<Upstream>>,
+    pub groups: Arc<HashMap<String, Arc<Upstream>>>,
     pub implicit: Implicit,
 }
 
@@ -31,6 +31,7 @@ pub(super) fn build_implicit(resolved: Resolved) -> Implicit {
 
 pub(super) fn build_passes(passes: HashMap<usize, PlainPass>, groups: &HashMap<String, Arc<Upstream>>, implicit: &Implicit) -> HashMap<usize, Arc<Proxy>> {
     let implicit_groups = implicit.lock().unwrap().clone();
+    let every = Arc::new(groups.clone());
     passes.into_iter().map(|(id, p)| {
         let upstream = match &p.group {
             PassGroup::Named(name) => groups.get(name).cloned(),
@@ -39,7 +40,7 @@ pub(super) fn build_passes(passes: HashMap<usize, PlainPass>, groups: &HashMap<S
             PassGroup::Variable => None,
         };
         let upstream = upstream.unwrap_or_else(|| Arc::new(Upstream::new(Vec::new())));
-        let (groups, implicit) = if p.group == PassGroup::Variable { (groups.clone(), implicit.clone()) } else { (HashMap::new(), Implicit::default()) };
+        let (groups, implicit) = if p.group == PassGroup::Variable { (Arc::clone(&every), implicit.clone()) } else { Default::default() };
         (id, Arc::new(Proxy { host: p.host, ssl: p.ssl, upstream, uri: p.uri, url: p.url, grpc: p.grpc, groups, implicit }))
     }).collect()
 }

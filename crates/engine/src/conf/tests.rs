@@ -22,7 +22,7 @@ impl Host for Literals {
 
 #[test]
 fn passes_are_recorded_by_directive() {
-    let mut b = Builder { prefix: Path::new("/p"), host: &Literals, analysis: false, unread: false, notes: Default::default(), formats: HashMap::new(), logs: Default::default(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: "/l/".into(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_logs: Default::default(), stream_maps: Vec::new(), stream_tables: Default::default(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), mails: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), clients: Vec::new(), stream_clients: 0, names: crate::vars::Names::default(), set: Vec::new(), skips: Skips::new(), geoip: None, journal: Vec::new(), thread_pools: Vec::new(), later: Vec::new(), raised_at_http_end: None, unknown_zones: Vec::new() };
+    let mut b = Builder { prefix: Path::new("/p"), host: &Literals, analysis: false, unread: false, notes: Default::default(), formats: HashMap::new(), logs: Default::default(), upstreams: HashMap::new(), upstream_names: HashMap::from([("grp".into(), "grp".into())]), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: "/l/".into(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_logs: Default::default(), stream_maps: Vec::new(), stream_tables: Default::default(), stream_groups: Vec::new(), stream_group_names: HashMap::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), mails: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), clients: Vec::new(), stream_clients: 0, names: crate::vars::Names::default(), set: Vec::new(), skips: Skips::new(), geoip: None, journal: Vec::new(), thread_pools: Vec::new(), later: Later::default(), raised_at_http_end: None, unknown_zones: Vec::new() };
     b.upstreams.insert("grp".into(), upstream::HttpUpstream::default());
     let directive = |target: &str| Directive { name: "x_pass".into(), args: vec![target.to_string()], block: None, at: "t.conf:1".into(), end: "t.conf:1".into() };
     let targets = [(PassModule::Proxy, "http://grp/a"), (PassModule::Proxy, "https://127.0.0.1:8081"), (PassModule::Proxy, "http://unix:/tmp/s:/x"), (PassModule::Proxy, "http://$host"), (PassModule::Grpc, "grpcs://127.0.0.1:8082"), (PassModule::Grpc, "$host"), (PassModule::Uwsgi, "suwsgi://127.0.0.1:8083"), (PassModule::Scgi, "127.0.0.1:8084"), (PassModule::Fastcgi, "127.0.0.1:9000"), (PassModule::Memcached, "127.0.0.1:11211")];
@@ -148,4 +148,31 @@ fn an_include_without_a_given_file_is_a_note() {
     let (checked, notes) = checked_alone("events { }\ninclude conf.d/*.conf;\ninclude a.conf;\n");
     assert!(checked.is_ok());
     assert_eq!(notes, ["t.conf:2: include \"/p/conf.d/*.conf\" not read: no matching file was given", "t.conf:3: include \"/p/a.conf\" not read: \"/p/a.conf\" was not given"]);
+}
+
+struct Counted<'a>(usize, &'a std::cell::Cell<usize>);
+
+impl PartialEq for Counted<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.1.set(self.1.get() + 1);
+        self.0 == other.0
+    }
+}
+
+impl Eq for Counted<'_> {}
+
+impl std::hash::Hash for Counted<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state)
+    }
+}
+
+#[test]
+fn servers_are_grouped_by_address_without_comparing_all_pairs() {
+    let (n, compared) = (4000, std::cell::Cell::new(0));
+    let servers: Vec<Vec<Counted>> = (0..n).map(|i| [i, n, i].map(|a| Counted(a, &compared)).into()).collect();
+    let grouped: Vec<(usize, Vec<usize>)> = by_address(servers.iter().map(|s| &s[..])).into_iter().map(|(a, on)| (a.0, on)).collect();
+    assert!(compared.get() < 100 * n, "{} comparisons for {n} servers", compared.get());
+    assert_eq!(grouped[..3], [(0, vec![0]), (n, (0..n).collect()), (1, vec![1])]);
+    assert_eq!(grouped.len(), n + 1);
 }

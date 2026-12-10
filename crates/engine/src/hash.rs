@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use crate::host::Host;
 
 pub fn hash_init(host: &dyn Host, name: &str, keys: &[Option<&str>], max: u64, bucket: u64) -> Result<Option<String>, String> {
@@ -75,25 +77,25 @@ fn wildcard_init(host: &dyn Host, name: &str, names: &[Vec<u8>], max: u64, bucke
 }
 
 #[derive(Default)]
-pub struct HashKeys { pub exact: Vec<String>, pub head: Vec<Vec<u8>>, pub tail: Vec<Vec<u8>> }
+pub struct HashKeys { pub exact: Vec<String>, pub head: Vec<Vec<u8>>, pub tail: Vec<Vec<u8>>, seen: [HashSet<String>; 3] }
 
 impl HashKeys {
     pub fn add(&mut self, key: &str, wildcard: bool) {
         let key = key.to_ascii_lowercase();
         let reversed = |s: &str| s.split('.').rev().collect::<Vec<_>>().join(".");
         let (head, k) = if wildcard && key.len() > 1 && key.starts_with('.') {
-            if !self.exact.contains(&key[1..].to_string()) { self.exact.push(key[1..].to_string()) }
+            if self.seen[0].insert(key[1..].to_string()) { self.exact.push(key[1..].to_string()) }
             (true, reversed(&key[1..]))
         } else if wildcard && key.len() > 2 && key.starts_with("*.") {
             (true, reversed(&key[2..]) + ".")
         } else if wildcard && key.len() > 2 && key.ends_with(".*") {
             (false, key[..key.len() - 2].to_string())
         } else {
-            if !self.exact.contains(&key) { self.exact.push(key) }
+            if self.seen[0].insert(key.clone()) { self.exact.push(key) }
             return
         };
-        let list = if head { &mut self.head } else { &mut self.tail };
-        if !list.contains(&k.as_bytes().to_vec()) { list.push(k.into_bytes()) }
+        let (list, seen) = if head { (&mut self.head, 1) } else { (&mut self.tail, 2) };
+        if self.seen[seen].insert(k.clone()) { list.push(k.into_bytes()) }
     }
 
     pub fn is_empty(&self) -> bool { self.exact.is_empty() && self.head.is_empty() && self.tail.is_empty() }
