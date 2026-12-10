@@ -134,6 +134,14 @@ pub(super) struct CacheZonePlain {
     pub(super) tag: &'static str,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct UnknownZone {
+    id: usize,
+    directive: String,
+    name: String,
+    at: String,
+}
+
 pub(super) type CacheZones = HashMap<String, CacheZonePlain>;
 
 pub(super) fn temp_levels(args: &[String]) -> Option<Vec<usize>> {
@@ -162,17 +170,34 @@ pub(super) fn file_cache_params(args: &[String]) -> Result<Option<(usize, u64)>,
 }
 
 impl Builder<'_> {
-    fn cache_zone_check(&mut self, d: &Directive) -> Result<(), String> {
+    fn cache_zone_check(&mut self, d: &Directive, ctx: u16) -> Result<(), String> {
         let (directive, a) = (&d.name, &d.args[0]);
         if self.template(a).map_err(|e| format!("{e} in {}", d.at))?.fixed().is_none() || a == "off" { return Ok(()) }
         match self.zones.get(a) {
-            None => Err(self.at_http_end(format!("\"{directive}\" zone \"{a}\" is unknown"), d)),
+            None if ctx == HTTP => {
+                self.unknown_zones.push(UnknownZone { id: std::ptr::from_ref(d) as usize, directive: directive.clone(), name: a.clone(), at: d.at.clone() });
+                Ok(())
+            }
+            None => Err(self.at_http_end(format!("\"{directive}\" zone \"{a}\" is unknown"), &d.at)),
             Some(z) if z.tag != super::http_block::cache_tag(directive) => Err(format!("the shared memory zone \"{a}\" is already declared for a different use in {}", d.at)),
             Some(_) => Ok(()),
         }
     }
 
-    pub(super) fn cache_directive(&mut self, block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, _p: &mut Pending) -> Result<bool, String> {
+    pub(super) fn inherited_zones_check(&mut self, level: &ReadLevel) -> Result<(), String> {
+        let used = [&level.proxy_cache_name, &level.fastcgi_cache_name, &level.uwsgi_cache_name, &level.scgi_cache_name];
+        let unknown = used.into_iter().flatten().find_map(|(id, _)| self.unknown_zones.iter().find(|z| z.id == *id));
+        let Some(UnknownZone { directive, name, at, .. }) = unknown.cloned() else { return Ok(()) };
+        Err(self.at_http_end(format!("\"{directive}\" zone \"{name}\" is unknown"), &at))
+    }
+
+    pub(super) fn unused_zones_check(&self) -> Result<(), String> {
+        let Some(UnknownZone { name, at, .. }) = self.unknown_zones.first() else { return Ok(()) };
+        let message = format!("zero size shared memory zone \"{name}\"");
+        Err(if self.analysis { format!("{message} in {at}") } else { message })
+    }
+
+    pub(super) fn cache_directive(&mut self, block: &[Directive], _i: usize, d: &Directive, ctx: u16, level: &mut ReadLevel, _p: &mut Pending) -> Result<bool, String> {
         let at = |e: String| format!("{e} in {}", d.at);
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));
         match d.name.as_str() {
@@ -189,7 +214,7 @@ impl Builder<'_> {
             }
             "proxy_temp_file_write_size" => level.proxy_temp_file_write_size = Some(size(&d.args[0]).map_err(|_| invalid())? as usize),
             "proxy_cache" | "fastcgi_cache" | "scgi_cache" | "uwsgi_cache" => {
-                self.cache_zone_check(d)?;
+                self.cache_zone_check(d, ctx)?;
                 *match d.name.as_str() { "proxy_cache" => &mut level.proxy_cache_name, "scgi_cache" => &mut level.scgi_cache_name, "uwsgi_cache" => &mut level.uwsgi_cache_name, _ => &mut level.fastcgi_cache_name } = Some((std::ptr::from_ref(d) as usize, d.args[0].clone()));
             }
             "proxy_cache_valid" | "fastcgi_cache_valid" | "scgi_cache_valid" | "uwsgi_cache_valid" => {

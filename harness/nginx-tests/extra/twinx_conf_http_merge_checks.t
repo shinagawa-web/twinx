@@ -4,6 +4,7 @@ use warnings;
 use strict;
 
 use Test::More;
+use Digest::MD5 qw/ md5_base64 md5_hex /;
 
 BEGIN { use FindBin; chdir($FindBin::Bin); }
 
@@ -69,7 +70,7 @@ for my $m (qw/proxy fastcgi scgi uwsgi/) {
 			server("location / {\n${cache}location /a {\nproxy_cache off;\n}\n}\n"), $unknown];
 }
 
-$t->plan(scalar @cases);
+$t->plan(3 + @cases);
 
 for (@cases) {
 	my ($name, $text, $expected) = @$_;
@@ -77,6 +78,46 @@ for (@cases) {
 	$expected .= " in $f:$end" if $expected =~ /is unknown$|^\Q$mixed\E$/;
 	is($said, $expected, $name);
 }
+
+$t->write_file_expand('nginx.conf', <<'EOC');
+
+%%TEST_GLOBALS%%
+
+daemon off;
+
+events {
+}
+
+http {
+    %%TEST_GLOBALS_HTTP%%
+
+    secure_link $arg_h;
+    secure_link_md5 $uri;
+    secure_link_secret s;
+
+    server {
+        listen       127.0.0.1:8080;
+        server_name  localhost;
+
+        location / {
+            return 200 "link=$secure_link;";
+        }
+
+        location /p/ {
+            secure_link_secret t;
+            return 200 "link=$secure_link;";
+        }
+    }
+}
+
+EOC
+
+$t->run();
+
+(my $hash = md5_base64('/a')) =~ tr{+/}{-_};
+like(http_get("/a?h=$hash"), qr/link=1;/, 'secure_link from http is used');
+like(http_get('/q/' . md5_hex('as') . '/a'), qr/link=;/, 'secure_link_secret from http is not used');
+like(http_get('/p/' . md5_hex('at') . '/a'), qr/link=a;/, 'secure_link_secret in a location');
 
 sub server {
 	my ($text) = @_;
