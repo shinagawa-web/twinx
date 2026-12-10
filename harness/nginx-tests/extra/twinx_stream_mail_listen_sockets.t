@@ -192,7 +192,7 @@ sub fastopen {
 	my $to = pack_sockaddr_in(port($port), inet_aton('127.0.0.1'));
 	for (1 .. 2) {
 		socket(my $s, PF_INET, SOCK_STREAM, 0) or return -1;
-		defined send($s, $data, 0x20000000, $to) or return -1;
+		defined send($s, $data, 0x20000000, $to) or $!{ECONNRESET} or return -1;
 		local $SIG{ALRM} = sub { die "timeout\n" };
 		eval {
 			alarm(3);
