@@ -15,7 +15,7 @@ select STDOUT; $| = 1;
 
 use POSIX qw/ WNOHANG /;
 
-my $t = Test::Nginx->new()->has(qw/http/)->plan(34);
+my $t = Test::Nginx->new()->has(qw/http/)->plan(37);
 
 $t->write_file_expand('nginx.conf', <<'END');
 
@@ -145,6 +145,17 @@ like($err, qr/^\w+: configuration file \Q$d\E\/bad\.conf test failed$/m,
 like($err, qr/^\w+: configuration file \Q$d\E\/bad\.conf test failed$/m,
 	'-t -q, error, test failed');
 unlike($err, qr/syntax is ok/, '-t -q, error, no syntax message');
+
+$t->write_file('long.conf', 'env ' . 'x' x 4096 . ";\n");
+
+($code, $out, $err) = nginx('-c', 'nginx.conf', '-t', '-q', '-g',
+	'env ' . 'x' x 5000 . "; env '" . 'x' x 5000 . "'; #" . 'x' x 5000);
+is($code, 0, '-g, long parameters, exit code');
+is($err, '', '-g, long parameters, no messages');
+
+($code, $out, $err) = nginx('-c', 'nginx.conf', '-t', '-g', 'include long.conf;');
+like($err, qr/\[emerg\] too long parameter "xxxxxxxxxx\.\.\." started in \Q$d\E\/long\.conf:1$/m,
+	'-g, long parameter in an included file');
 
 $t->write_file('nginx.pid', "abc\n");
 ($code, $out, $err) = nginx('-c', 'nginx.conf', '-s', 'reload');

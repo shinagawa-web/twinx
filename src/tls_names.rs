@@ -1,0 +1,344 @@
+use std::path::PathBuf;
+
+use crate::config::Directive;
+
+pub const SUITES: &[u16] = &[0x1302, 0x1301, 0x1303, 0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8];
+
+const TLS12: &[u16] = &[0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc02b, 0xc02f];
+
+pub const GROUPS: &[(u16, &str, Option<&str>)] = &[(0x001d, "X25519", None), (0x0017, "secp256r1", Some("P-256")), (0x0018, "secp384r1", Some("P-384"))];
+
+const CIPHERS: &[(u16, &str)] = &[
+    (0x1301, "TLS_AES_128_GCM_SHA256"), (0x1302, "TLS_AES_256_GCM_SHA384"), (0x1303, "TLS_CHACHA20_POLY1305_SHA256"),
+    (0x1304, "TLS_AES_128_CCM_SHA256"), (0x1305, "TLS_AES_128_CCM_8_SHA256"),
+    (0xc02b, "ECDHE-ECDSA-AES128-GCM-SHA256"), (0xc02c, "ECDHE-ECDSA-AES256-GCM-SHA384"), (0xc02f, "ECDHE-RSA-AES128-GCM-SHA256"),
+    (0xc030, "ECDHE-RSA-AES256-GCM-SHA384"), (0xcca8, "ECDHE-RSA-CHACHA20-POLY1305"), (0xcca9, "ECDHE-ECDSA-CHACHA20-POLY1305"),
+    (0xccaa, "DHE-RSA-CHACHA20-POLY1305"), (0x009e, "DHE-RSA-AES128-GCM-SHA256"), (0x009f, "DHE-RSA-AES256-GCM-SHA384"),
+    (0xc023, "ECDHE-ECDSA-AES128-SHA256"), (0xc024, "ECDHE-ECDSA-AES256-SHA384"), (0xc027, "ECDHE-RSA-AES128-SHA256"),
+    (0xc028, "ECDHE-RSA-AES256-SHA384"), (0x0067, "DHE-RSA-AES128-SHA256"), (0x006b, "DHE-RSA-AES256-SHA256"),
+    (0xc009, "ECDHE-ECDSA-AES128-SHA"), (0xc00a, "ECDHE-ECDSA-AES256-SHA"), (0xc013, "ECDHE-RSA-AES128-SHA"),
+    (0xc014, "ECDHE-RSA-AES256-SHA"), (0x0033, "DHE-RSA-AES128-SHA"), (0x0039, "DHE-RSA-AES256-SHA"),
+    (0x009c, "AES128-GCM-SHA256"), (0x009d, "AES256-GCM-SHA384"), (0x003c, "AES128-SHA256"), (0x003d, "AES256-SHA256"),
+    (0x002f, "AES128-SHA"), (0x0035, "AES256-SHA"), (0xc0ad, "ECDHE-ECDSA-AES256-CCM"), (0xc0ac, "ECDHE-ECDSA-AES128-CCM"),
+    (0xc09f, "DHE-RSA-AES256-CCM"), (0xc09e, "DHE-RSA-AES128-CCM"), (0xc09d, "AES256-CCM"), (0xc09c, "AES128-CCM"),
+    (0x00ff, "TLS_EMPTY_RENEGOTIATION_INFO_SCSV"), (0x5600, "TLS_FALLBACK_SCSV"),
+];
+
+const CURVES: &[(u16, &str)] = &[
+    (0x0017, "prime256v1"), (0x0018, "secp384r1"), (0x0019, "secp521r1"), (0x001d, "X25519"), (0x001e, "X448"),
+    (0x0100, "ffdhe2048"), (0x0101, "ffdhe3072"), (0x0102, "ffdhe4096"), (0x0103, "ffdhe6144"), (0x0104, "ffdhe8192"),
+];
+
+const CIPHER_ALIASES: &[(&str, u8)] = &[
+    ("ALL", 0x3f), ("HIGH", 0x3f), ("ECDH", 0x3f), ("ECDHE", 0x3f), ("EECDH", 0x3f), ("kECDHE", 0x3f), ("kEECDH", 0x3f), ("TLSv1.2", 0x3f),
+    ("aRSA", 0x2a), ("aECDSA", 0x15), ("ECDSA", 0x15), ("AES", 0x33), ("AESGCM", 0x33), ("AES256", 0x03), ("AES128", 0x30), ("CHACHA20", 0x0c), ("FIPS", 0x33),
+    ("aNULL", 0), ("eNULL", 0), ("NULL", 0), ("COMPLEMENTOFALL", 0), ("COMPLEMENTOFDEFAULT", 0), ("ADH", 0), ("AECDH", 0),
+    ("MD5", 0), ("SHA1", 0), ("SHA", 0), ("SHA256", 0), ("SHA384", 0),
+    ("CAMELLIA", 0), ("CAMELLIA128", 0), ("CAMELLIA256", 0), ("ARIA", 0), ("ARIAGCM", 0), ("ARIA128", 0), ("ARIA256", 0), ("AESCCM", 0), ("AESCCM8", 0),
+    ("MEDIUM", 0), ("SSLv3", 0), ("TLSv1", 0), ("TLSv1.0", 0),
+    ("RSA", 0), ("kRSA", 0), ("DH", 0), ("DHE", 0), ("EDH", 0), ("kDHE", 0), ("kEDH", 0), ("DSS", 0), ("aDSS", 0),
+    ("PSK", 0), ("kPSK", 0), ("aPSK", 0), ("kRSAPSK", 0), ("kECDHEPSK", 0), ("kDHEPSK", 0), ("SRP", 0), ("kSRP", 0), ("aSRP", 0),
+];
+
+const OTHER_CIPHER_NAMES: &[&str] = &[
+    "CAMELLIA128-SHA", "CAMELLIA256-SHA", "CAMELLIA128-SHA256", "CAMELLIA256-SHA256",
+    "ECDHE-ECDSA-CAMELLIA128-SHA256", "ECDHE-ECDSA-CAMELLIA256-SHA384", "ECDHE-RSA-CAMELLIA128-SHA256", "ECDHE-RSA-CAMELLIA256-SHA384",
+    "ARIA128-GCM-SHA256", "ARIA256-GCM-SHA384", "ECDHE-ECDSA-ARIA128-GCM-SHA256", "ECDHE-ECDSA-ARIA256-GCM-SHA384",
+    "ECDHE-ARIA128-GCM-SHA256", "ECDHE-ARIA256-GCM-SHA384", "DHE-RSA-ARIA128-GCM-SHA256", "DHE-RSA-ARIA256-GCM-SHA384",
+    "AES128-CCM8", "AES256-CCM8", "ECDHE-ECDSA-AES128-CCM8", "ECDHE-ECDSA-AES256-CCM8", "DHE-RSA-AES128-CCM8", "DHE-RSA-AES256-CCM8",
+];
+
+pub fn cipher(id: u16) -> String {
+    CIPHERS.iter().find(|c| c.0 == id).map_or_else(|| format!("0x{id:04x}"), |c| c.1.to_string())
+}
+
+pub fn curve(id: u16) -> String {
+    CURVES.iter().find(|c| c.0 == id).map_or_else(|| format!("0x{id:04x}"), |c| c.1.to_string())
+}
+
+pub fn tls13(id: u16) -> bool {
+    id >> 8 == 0x13
+}
+
+fn tls13_suites() -> impl Iterator<Item = u16> {
+    SUITES.iter().copied().filter(|&id| tls13(id))
+}
+
+pub fn ciphers(list: &str) -> Result<Vec<u16>, String> {
+    tls12_ciphers(list)?.map(|tls12| tls13_suites().chain(tls12).collect())
+}
+
+fn tls12_ciphers(list: &str) -> Result<Result<Vec<u16>, String>, String> {
+    let refuse = || format!("\"ssl_ciphers\" value \"{list}\" is not implemented by twinx");
+    let mut order: Vec<(usize, bool)> = (0..TLS12.len()).map(|i| (i, false)).collect();
+    let named = |part: &str| CIPHERS.iter().any(|c| c.1 == part && !tls13(c.0) && !part.ends_with("_SCSV")) || OTHER_CIPHER_NAMES.contains(&part);
+    let dhe = |part: &str| ["DH", "DHE", "EDH", "kDHE", "kEDH"].contains(&part) || (named(part) && part.starts_with("DHE-"));
+    let mut only_dhe: Option<bool> = None;
+    let (rest, mut known) = match list.strip_prefix("DEFAULT") {
+        Some(rest) => { order.iter_mut().for_each(|e| e.1 = true); (rest.strip_prefix(':').unwrap_or(rest), true) }
+        None => (list, false),
+    };
+    for word in rest.split([':', ' ', ';', ',']).filter(|w| !w.is_empty()) {
+        let (op, body) = match word.as_bytes()[0] { b @ (b'!' | b'-' | b'+') => (b, &word[1..]), _ => (b'=', word) };
+        let set = if word == "@STRENGTH" {
+            Some(0x3f)
+        } else if body.starts_with('@') || body == "DEFAULT" || body.starts_with("SUITEB") {
+            return Err(refuse());
+        } else {
+            body.split('+').map(|part| match TLS12.iter().position(|&id| cipher(id) == part) {
+                Some(i) => Some(1u8 << i),
+                None if named(part) => Some(0),
+                None => CIPHER_ALIASES.iter().find(|a| a.0 == part).map(|a| a.1),
+            }).try_fold(0x3fu8, |set, part| Some(set & part?))
+        };
+        let Some(set) = set else { continue };
+        if op == b'=' && set == 0 && word != "@STRENGTH" {
+            if body.split('+').any(dhe) { only_dhe = Some(only_dhe.unwrap_or(true)) } else { only_dhe = Some(false) }
+        }
+        let has = |e: &(usize, bool)| set & (1 << e.0) != 0;
+        let (picked, others): (Vec<(usize, bool)>, Vec<_>) = match (word, op) {
+            ("@STRENGTH", _) => order.iter().copied().partition(|e| e.1),
+            (_, b'!') => { order.retain(|e| !has(e)); continue }
+            (_, b'=') => order.iter().copied().partition(|e| has(e) && !e.1),
+            _ => order.iter().copied().partition(|e| has(e) && e.1),
+        };
+        known |= op == b'=' && word != "@STRENGTH";
+        order = match (word, op) {
+            ("@STRENGTH", _) => { let mut picked = picked; picked.sort_by_key(|e| std::cmp::Reverse(!cipher(TLS12[e.0]).contains("AES128"))); others.into_iter().chain(picked).collect() }
+            (_, b'-') => picked.into_iter().map(|e| (e.0, false)).chain(others).collect(),
+            (_, b'+') => others.into_iter().chain(picked).collect(),
+            _ => others.into_iter().chain(picked.into_iter().map(|e| (e.0, true))).collect(),
+        };
+    }
+    let tls12: Vec<u16> = order.iter().filter(|e| e.1).map(|e| TLS12[e.0]).collect();
+    if tls12.is_empty() && !known { return Err(format!("SSL_CTX_set_cipher_list(\"{list}\") failed")) }
+    if tls12.is_empty() { return Ok(Err(if only_dhe == Some(true) { DHE_ONLY.to_string() } else { refuse() })) }
+    Ok(Ok(tls12))
+}
+
+pub const DHE_ONLY: &str = "\"ssl_ciphers\" allowing only DHE cipher suites is not implemented by twinx";
+
+pub fn server_ciphers(list: &str, protocols: [bool; 2]) -> Result<Vec<u16>, String> {
+    match tls12_ciphers(list)? {
+        Ok(tls12) => Ok(tls13_suites().chain(tls12).collect()),
+        Err(_) if protocols[1] => Ok(tls13_suites().collect()),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn unimplemented_ciphers(list: &str, protocols: [bool; 2]) -> Option<String> {
+    server_ciphers(list, protocols).err().filter(|e| e.ends_with("is not implemented by twinx"))
+}
+
+pub fn ciphersuites(list: &str) -> Result<Vec<u16>, String> {
+    let mut suites = Vec::new();
+    for name in list.split(':').filter(|n| !n.is_empty()) {
+        let Some(id) = CIPHERS.iter().find(|c| c.1 == name && tls13(c.0)).map(|c| c.0) else { continue };
+        if !SUITES.contains(&id) { return Err(format!("the TLS 1.3 suite \"{name}\" is not implemented by twinx")) }
+        if !suites.contains(&id) { suites.push(id) }
+    }
+    if suites.is_empty() && !list.is_empty() { return Err(format!("no TLS 1.3 suite in \"{list}\"")) }
+    Ok(suites)
+}
+
+pub fn with_tls13(suites: Vec<u16>, commanded: Option<&[u16]>) -> Vec<u16> {
+    let Some(commanded) = commanded else { return suites };
+    commanded.iter().copied().chain(suites.into_iter().filter(|&id| !tls13(id))).collect()
+}
+
+pub fn curves(list: &str) -> Result<Vec<u16>, String> {
+    if list == "auto" { return Ok(GROUPS.iter().map(|g| g.0).collect()) }
+    let named = |n: &str| GROUPS.iter().find(|g| curve(g.0).eq_ignore_ascii_case(n) || g.1.eq_ignore_ascii_case(n) || g.2 == Some(n)).map(|g| g.0);
+    list.split(':').map(|n| named(n).ok_or_else(|| format!("SSL_CTX_set1_curves_list(\"{list}\") failed"))).collect()
+}
+
+const PROTOCOLS: [&str; 6] = ["SSLv2", "SSLv3", "TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3"];
+
+pub fn usable(protocols: [bool; 2]) -> Result<(), String> {
+    if protocols == [false, false] { Err("unexpected error: no usable cipher suites configured".into()) } else { Ok(()) }
+}
+
+pub fn protocols(args: &[String]) -> Result<[bool; 2], String> {
+    if let Some(a) = args.iter().find(|a| !PROTOCOLS.iter().any(|p| p.eq_ignore_ascii_case(a))) { return Err(format!("invalid value \"{a}\"")) }
+    Ok(["TLSv1.2", "TLSv1.3"].map(|p| args.iter().any(|a| a.eq_ignore_ascii_case(p))))
+}
+
+pub fn protocols_at(before: &[Directive], d: &Directive, warnings: &mut Vec<String>) -> Result<[bool; 2], String> {
+    protocols(&d.args)?;
+    let mut set = [false; 6];
+    for a in before.iter().filter(|b| b.name == d.name).flat_map(|b| &b.args) {
+        if let Some(k) = PROTOCOLS.iter().position(|p| p.eq_ignore_ascii_case(a)) { set[k] = true }
+    }
+    for a in &d.args {
+        let k = PROTOCOLS.iter().position(|p| p.eq_ignore_ascii_case(a)).unwrap_or_default();
+        if set[k] { warnings.push(format!("duplicate value \"{a}\" in {}", d.at)) }
+        set[k] = true;
+    }
+    Ok([set[4], set[5]])
+}
+
+#[derive(Debug, Default)]
+pub struct Commanded {
+    pub files: [Vec<PathBuf>; 2],
+    pub tickets: Option<bool>,
+    pub prefer: Option<bool>,
+    pub ciphers: Option<String>,
+    pub tls13: Option<Vec<u16>>,
+    pub groups: Option<String>,
+    pub ktls: Option<bool>,
+}
+
+const SSL_CONF_COMMANDS: &[&str] = &[
+    "SignatureAlgorithms", "ClientSignatureAlgorithms", "Curves", "Groups", "ECDHParameters", "CipherString", "Ciphersuites",
+    "Protocol", "MinProtocol", "MaxProtocol", "Options", "VerifyMode", "Certificate", "PrivateKey", "ServerInfoFile",
+    "ChainCAPath", "ChainCAFile", "ChainCAStore", "VerifyCAPath", "VerifyCAFile", "VerifyCAStore", "RequestCAFile", "ClientCAFile",
+    "RequestCAPath", "ClientCAPath", "RequestCAStore", "ClientCAStore", "DHParameters", "RecordPadding", "NumTickets",
+];
+
+const SSL_OPTIONS: &[&str] = &[
+    "SessionTicket", "EmptyFragments", "Bugs", "Compression", "ServerPreference", "NoResumptionOnRenegotiation", "DHSingle", "ECDHSingle",
+    "UnsafeLegacyRenegotiation", "UnsafeLegacyServerConnect", "NoRenegotiation", "AllowNoDHEKEX", "PreferNoDHEKEX", "PrioritizeChaCha",
+    "MiddleboxCompat", "AntiReplay", "ExtendedMasterSecret", "CANames", "KTLS", "KTLSTxZerocopySendfile", "IgnoreUnexpectedEOF",
+    "EncryptThenMac", "NoTxCertificateCompression", "NoRxCertificateCompression",
+];
+
+const SSL_VERSIONS: &[&str] = &["SSLv3", "TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3"];
+
+pub fn conf_command_file(name: &str) -> bool {
+    ["Certificate", "PrivateKey"].iter().any(|n| n.eq_ignore_ascii_case(name))
+}
+
+pub fn conf_commands(directive: &str, commands: &[(String, String)], protocols: &mut [bool; 2]) -> Result<Commanded, String> {
+    let mut done = Commanded::default();
+    let (mut mask, mut bounds) = (*protocols, [0, SSL_VERSIONS.len() - 1]);
+    for (name, value) in commands {
+        let failed = || format!("SSL_CONF_cmd(\"{name}\", \"{value}\") failed");
+        let refused = |what: String| format!("{what} in \"{directive}\" is not implemented by twinx");
+        let Some(command) = SSL_CONF_COMMANDS.iter().copied().find(|c| c.eq_ignore_ascii_case(name)) else { return Err(failed()) };
+        let list = |names: &[&'static str]| value.split(',').map(str::trim).map(|o| {
+            let (on, word) = o.strip_prefix('-').map_or((true, o.strip_prefix('+').unwrap_or(o)), |o| (false, o));
+            names.iter().copied().find(|n| n.eq_ignore_ascii_case(word)).map(|n| (on, n)).ok_or_else(failed)
+        }).collect::<Result<Vec<_>, _>>();
+        match command {
+            "Certificate" | "PrivateKey" => done.files[usize::from(command == "PrivateKey")].push(PathBuf::from(value)),
+            "Options" => for (on, option) in list(SSL_OPTIONS)? {
+                match (option, on) {
+                    ("SessionTicket", _) => done.tickets = Some(on),
+                    ("ServerPreference", _) => done.prefer = Some(on),
+                    ("KTLS", _) => done.ktls = Some(on),
+                    ("Compression", false) => {}
+                    _ => return Err(refused(format!("\"{command} {}{option}\"", if on { "" } else { "-" }))),
+                }
+            },
+            "Protocol" => for (on, protocol) in list(&["ALL", "SSLv2", "SSLv3", "TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3", "DTLSv1", "DTLSv1.2"])? {
+                match protocol {
+                    "ALL" if !on => mask = [false, false],
+                    "TLSv1.2" => mask[0] = on,
+                    "TLSv1.3" => mask[1] = on,
+                    _ if !on || protocol == "SSLv2" => {}
+                    _ => return Err(refused(format!("\"{command} {protocol}\""))),
+                }
+            },
+            "MinProtocol" | "MaxProtocol" => {
+                let max = command == "MaxProtocol";
+                bounds[usize::from(max)] = match SSL_VERSIONS.iter().position(|v| v == value) {
+                    Some(i) => i,
+                    None if value == "None" => if max { SSL_VERSIONS.len() - 1 } else { 0 },
+                    None => return Err(failed()),
+                };
+            }
+            "CipherString" => match ciphers(value) {
+                Ok(_) => done.ciphers = Some(value.clone()),
+                Err(e) if e.ends_with("is not implemented by twinx") => return Err(refused(format!("\"{command} {value}\""))),
+                Err(_) => return Err(failed()),
+            },
+            "Ciphersuites" => match ciphersuites(value) {
+                Ok(suites) => done.tls13 = Some(suites),
+                Err(e) if e.ends_with("is not implemented by twinx") => return Err(refused(format!("\"{command} {value}\""))),
+                Err(_) => return Err(failed()),
+            },
+            "Groups" | "Curves" => match curves(value) {
+                Ok(_) => done.groups = Some(value.clone()),
+                Err(_) => return Err(failed()),
+            },
+            _ => return Err(refused(format!("\"{command}\""))),
+        }
+    }
+    if done.tls13.as_ref().is_some_and(Vec::is_empty) { (mask[1], done.tls13) = (false, None); }
+    let within = |v: &str| SSL_VERSIONS.iter().position(|s| *s == v).is_some_and(|i| bounds[0] <= i && i <= bounds[1]);
+    *protocols = [mask[0] && within("TLSv1.2"), mask[1] && within("TLSv1.3")];
+    Ok(done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn takes_the_cipher_suites_of_ssl_ciphers() {
+        let names = |list: &str| ciphers(list).map(|s| s.iter().map(|&id| cipher(id)).collect::<Vec<_>>());
+        assert_eq!(names("DEFAULT:ECCdraft").unwrap().len(), SUITES.len());
+        let one = names("ECDHE-RSA-AES128-GCM-SHA256 unknown").unwrap();
+        assert_eq!(one.iter().filter(|n| !n.starts_with("TLS_")).collect::<Vec<_>>(), ["ECDHE-RSA-AES128-GCM-SHA256"]);
+        assert!(one.iter().any(|n| n.starts_with("TLS_")));
+        assert_eq!(names("ECCdraft").unwrap_err(), "SSL_CTX_set_cipher_list(\"ECCdraft\") failed");
+    }
+
+    #[test]
+    fn carries_out_the_openssl_cipher_list() {
+        let tls12 = |list: &str| ciphers(list).map(|s| s.iter().filter(|&&id| !tls13(id)).map(|&id| cipher(id).replace("ECDHE-", "")).collect::<Vec<_>>().join(":"));
+        let all = "ECDSA-AES256-GCM-SHA384:RSA-AES256-GCM-SHA384:ECDSA-CHACHA20-POLY1305:RSA-CHACHA20-POLY1305:ECDSA-AES128-GCM-SHA256:RSA-AES128-GCM-SHA256";
+        for list in ["HIGH:!aNULL:!MD5", "DEFAULT", "DEFAULT:ECCdraft", "ALL", "EECDH+AESGCM:EECDH+CHACHA20:EECDH"] {
+            assert_eq!(tls12(list).unwrap().split(':').count(), 6, "{list}");
+        }
+        assert_eq!(tls12("HIGH:!aNULL:!MD5").unwrap(), all);
+        assert_eq!(tls12("HIGH:!ECDHE-RSA-AES128-GCM-SHA256").unwrap(), all.replace(":RSA-AES128-GCM-SHA256", ""));
+        assert_eq!(tls12("ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384").unwrap(), "RSA-AES128-GCM-SHA256:RSA-AES256-GCM-SHA384");
+        assert_eq!(tls12("ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:@STRENGTH").unwrap(), "RSA-AES256-GCM-SHA384:RSA-AES128-GCM-SHA256");
+        assert_eq!(tls12("aRSA:+AES256").unwrap(), "RSA-CHACHA20-POLY1305:RSA-AES128-GCM-SHA256:RSA-AES256-GCM-SHA384");
+        assert_eq!(tls12("aRSA:-AES128:AES128").unwrap(), "RSA-AES256-GCM-SHA384:RSA-CHACHA20-POLY1305:RSA-AES128-GCM-SHA256:ECDSA-AES128-GCM-SHA256");
+        assert_eq!(tls12("aRSA:!AES128:AES128").unwrap(), "RSA-AES256-GCM-SHA384:RSA-CHACHA20-POLY1305");
+        assert_eq!(tls12("ECDHE-RSA-AES128-GCM-SHA256:DHE-RSA-AES128-GCM-SHA256:AES128-SHA").unwrap(), "RSA-AES128-GCM-SHA256");
+        for list in ["DHE", "kDHE:EDH", "DHE-RSA-AES128-GCM-SHA256", "DHE-RSA-AES128-GCM-SHA256:DHE-RSA-CHACHA20-POLY1305", "DHE+AESGCM", "EDH:unknown"] {
+            assert_eq!(ciphers(list).unwrap_err(), DHE_ONLY, "{list}");
+            assert_eq!(server_ciphers(list, [true, false]).unwrap_err(), DHE_ONLY, "{list}");
+            assert!(server_ciphers(list, [true, true]).unwrap().iter().all(|&id| tls13(id)), "{list}");
+        }
+        assert_eq!(tls12("DHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256").unwrap(), "RSA-AES128-GCM-SHA256");
+        let refused = |list: &str| format!("\"ssl_ciphers\" value \"{list}\" is not implemented by twinx");
+        for list in ["DHE:RSA", "HIGH:!ECDH", "HIGH:!ECDHE", "aNULL", "AES128-GCM-SHA256", "ECDHE-RSA-AES128-SHA", "AES128-SHA:CAMELLIA128-SHA", "ECDHE-RSA-AES128-SHA256+aRSA", "DHE-RSA-AES128-GCM-SHA256:AES128-SHA", "ARIA128-GCM-SHA256", "ECDHE-ECDSA-AES128-CCM8"] {
+            assert_eq!(tls12(list).unwrap_err(), refused(list));
+            assert_eq!(server_ciphers(list, [true, false]).unwrap_err(), refused(list));
+            let left = server_ciphers(list, [true, true]).unwrap();
+            assert!(!left.is_empty() && left.iter().all(|&id| tls13(id)), "{list}");
+        }
+        for list in ["HIGH:@SECLEVEL=0", "HIGH:DEFAULT", "SUITEB128"] {
+            assert_eq!(tls12(list).unwrap_err(), refused(list));
+            assert_eq!(server_ciphers(list, [true, true]).unwrap_err(), refused(list));
+        }
+        assert_eq!(tls12("EECDH+AESGCM:EECDH+CHACHA20:EECDH").unwrap(), "ECDSA-AES256-GCM-SHA384:RSA-AES256-GCM-SHA384:ECDSA-AES128-GCM-SHA256:RSA-AES128-GCM-SHA256:ECDSA-CHACHA20-POLY1305:RSA-CHACHA20-POLY1305");
+        assert_eq!(tls12("AES128:AES256").unwrap(), "ECDSA-AES128-GCM-SHA256:RSA-AES128-GCM-SHA256:ECDSA-AES256-GCM-SHA384:RSA-AES256-GCM-SHA384");
+        assert_eq!(tls12("CHACHA20:AES:@STRENGTH").unwrap(), "ECDSA-CHACHA20-POLY1305:RSA-CHACHA20-POLY1305:ECDSA-AES256-GCM-SHA384:RSA-AES256-GCM-SHA384:ECDSA-AES128-GCM-SHA256:RSA-AES128-GCM-SHA256");
+        assert_eq!(tls12("ECDHE-RSA-AES128-GCM-SHA256:HIGH").unwrap(), "RSA-AES128-GCM-SHA256:ECDSA-AES256-GCM-SHA384:RSA-AES256-GCM-SHA384:ECDSA-CHACHA20-POLY1305:RSA-CHACHA20-POLY1305:ECDSA-AES128-GCM-SHA256");
+        assert_eq!(tls12("DEFAULT:+AES256:-ECDSA").unwrap(), "RSA-CHACHA20-POLY1305:RSA-AES128-GCM-SHA256:RSA-AES256-GCM-SHA384");
+        assert_eq!(tls12("AES128+aRSA:ECDHE-ECDSA-AES256-GCM-SHA384").unwrap(), "RSA-AES128-GCM-SHA256:ECDSA-AES256-GCM-SHA384");
+        assert_eq!(tls12("ECDH:!AES").unwrap(), "ECDSA-CHACHA20-POLY1305:RSA-CHACHA20-POLY1305");
+        assert_eq!(tls12("FIPS").unwrap(), "ECDSA-AES256-GCM-SHA384:RSA-AES256-GCM-SHA384:ECDSA-AES128-GCM-SHA256:RSA-AES128-GCM-SHA256");
+        for list in ["RC4", "AEAD", "NOSUCH-CIPHER", "TLS_EMPTY_RENEGOTIATION_INFO_SCSV", "AES128-GCM-SHA257"] {
+            assert_eq!(tls12(list).unwrap_err(), format!("SSL_CTX_set_cipher_list(\"{list}\") failed"));
+            assert_eq!(server_ciphers(list, [true, true]).unwrap_err(), format!("SSL_CTX_set_cipher_list(\"{list}\") failed"));
+        }
+        assert_eq!(tls12("1").unwrap_err(), "SSL_CTX_set_cipher_list(\"1\") failed");
+        assert_eq!(tls12("@STRENGTH").unwrap_err(), "SSL_CTX_set_cipher_list(\"@STRENGTH\") failed");
+    }
+
+    #[test]
+    fn names_and_takes_curves_as_openssl() {
+        assert_eq!((curve(0x0017), curve(0x001d), curve(0x11ec)), ("prime256v1".into(), "X25519".into(), "0x11ec".into()));
+        let names = |l: &str| curves(l).map(|g| g.iter().map(|&id| curve(id)).collect::<Vec<_>>().join(":"));
+        assert_eq!(names("prime256v1").unwrap(), "prime256v1");
+        assert_eq!(names("x25519:P-384:secp256r1").unwrap(), "X25519:secp384r1:prime256v1");
+        assert_eq!(names("auto").unwrap(), "X25519:prime256v1:secp384r1");
+        assert_eq!(names("prime256v1:nope").unwrap_err(), "SSL_CTX_set1_curves_list(\"prime256v1:nope\") failed");
+    }
+}

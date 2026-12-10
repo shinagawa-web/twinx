@@ -453,10 +453,10 @@ fn stream_plain_level_values_are_inherited_by_servers_and_applied_as_before() {
     let block = parse("proxy_timeout 5s;\nproxy_connect_timeout 2s;\ntcp_nodelay off;\nserver {\nlisten 9000;\nproxy_timeout 7s;\nreturn a;\n}\nserver {\nlisten 9001;\nreturn b;\n}", Path::new("t.conf")).unwrap();
     let mut obsolete = Vec::new();
     let mut top = StreamLevel::default();
-    for d in block.iter().filter(|d| d.name != "server") { assert!(stream_level_plain(&mut top, d, &[], &mut obsolete, &mut crate::config::Notes::default()).unwrap()) }
+    for d in block.iter().filter(|d| d.name != "server") { assert!(stream_level_plain(&crate::host::Os, &mut top, d, &[], &mut obsolete, &mut crate::config::Notes::default()).unwrap()) }
     let levels: Vec<StreamLevel> = block.iter().filter(|d| d.name == "server").map(|d| {
         let mut level = top.clone();
-        for e in d.block.as_deref().unwrap_or_default().iter().filter(|e| e.name != "listen") { assert!(stream_level_plain(&mut level, e, &[], &mut obsolete, &mut crate::config::Notes::default()).unwrap()) }
+        for e in d.block.as_deref().unwrap_or_default().iter().filter(|e| e.name != "listen") { assert!(stream_level_plain(&crate::host::Os, &mut level, e, &[], &mut obsolete, &mut crate::config::Notes::default()).unwrap()) }
         level
     }).collect();
     assert_eq!(levels.iter().map(|l| (l.timeout, l.connect_timeout, l.nodelay)).collect::<Vec<_>>(), [(Duration::from_secs(7), Duration::from_secs(2), false), (Duration::from_secs(5), Duration::from_secs(2), false)]);

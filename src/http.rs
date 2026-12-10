@@ -601,8 +601,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
             length: origin.as_ref().map_or(end, |o| o.length),
             body: Vec::new(),
             body_file: None,
-            upstream_addr: None,
-            upstream_status: None, upstream_past: None,
+            upstream_past: None,
             upstream: Vec::new(),
             captures: Vec::new(),
             shared: spare.take().unwrap_or_else(|| Arc::new(crate::vars::Shared { number: peer.1, fd: stream.tcp().map(std::os::fd::AsRawFd::as_raw_fd), nodelay: AtomicBool::new(nodelay), held: origin.as_ref().map(|o| o.held.clone()).unwrap_or_default(), ..Default::default() })),
@@ -1709,7 +1708,7 @@ fn subrequest_of(to: &Request, uri: &str, target: &str) -> Request {
     let shared = crate::vars::Shared { number: to.shared.number, fd: to.shared.fd, limit_req: to.shared.limit_req.clone(), limit_conn: to.shared.limit_conn.clone(), id: to.shared.id.clone(), ..Default::default() };
     shared.unparsed.get_or_init(|| to.request_uri().to_string());
     let sub = Request {
-        method: "GET".into(), uri: uri.to_string(), target: target.to_string(), length: 0, body: Vec::new(), body_file: None, upstream_addr: None, upstream_status: None, upstream_past: None,
+        method: "GET".into(), uri: uri.to_string(), target: target.to_string(), length: 0, body: Vec::new(), body_file: None, upstream_past: None,
         upstream: Vec::new(), captures: Vec::new(), shared: std::sync::Arc::new(shared), ..to.clone()
     };
     sub.set_internal();
@@ -2825,7 +2824,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
             break;
         }
         let mut to = Box::new(from.clone());
-        if let Some(last) = &last { (to.upstream_addr, to.upstream_status, to.upstream_past) = (last.upstream_addr.clone(), last.upstream_status.clone(), last.upstream_past.clone()); }
+        if let Some(last) = &last { to.upstream_past.clone_from(&last.upstream_past); }
         pass_states(&mut resp, &mut to);
         to.upstream = std::mem::take(&mut resp.upstream);
         if named.is_none() {
@@ -5378,7 +5377,7 @@ pub fn route<'a>(config: &'a Config, listen: SocketAddr, head: &str) -> Result<(
         method: String::new(), uri: String::new(), target: String::new(), line: String::new(), headers: Vec::new(), host: None,
         server_name: default.name.clone(), peer: SocketAddr::from(([127, 0, 0, 1], 1)), local: listen, started: crate::clock::Stamp::now(),
         pipelined: false, connected: Instant::now(), requests: 1, length: head.len(), body: Vec::new(), body_file: None,
-        upstream_addr: None, upstream_status: None, upstream_past: None, upstream: Vec::new(), captures: Vec::new(), shared: Default::default(), ssl: None,
+        upstream_past: None, upstream: Vec::new(), captures: Vec::new(), shared: Default::default(), ssl: None,
     };
     parse(&mut r, head.as_bytes(), &default.level, false)?;
     let (server, captures) = server(config, listen, r.host.as_deref());
@@ -5753,10 +5752,10 @@ pub(crate) mod tests {
         block_on(async {
             let Stream::Tcp(stream) = pair().await.0 else { unreachable!() };
             let addr = "127.0.0.1:80".parse().unwrap();
-            let future = serving(Arc::new(config), stream, false, (addr, addr, (addr, 0)), Busy);
-            let size = size_of_val(&future);
+            let future = std::mem::ManuallyDrop::new(serving(Arc::new(config), stream, false, (addr, addr, (addr, 0)), Busy));
+            let size = size_of_val(&*future);
             assert!(size < 4096, "{size} bytes");
-            let wrapped = std::mem::ManuallyDrop::new(crate::clock::Ticking::new(future));
+            let wrapped = std::mem::ManuallyDrop::new(crate::clock::Ticking::new(std::mem::ManuallyDrop::into_inner(future)));
             let spawned = size_of_val(&*wrapped);
             assert!(spawned <= size + 16, "{spawned} bytes spawned for a {size} byte connection");
         });
@@ -6657,8 +6656,7 @@ pub(crate) mod tests {
             length: 0,
             body: Vec::new(),
             body_file: None,
-            upstream_addr: None,
-            upstream_status: None, upstream_past: None,
+            upstream_past: None,
             upstream: Vec::new(),
             captures: Vec::new(),
             shared: Default::default(),

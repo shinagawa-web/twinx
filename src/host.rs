@@ -1,14 +1,4 @@
-pub trait Host {
-    fn root(&self) -> bool;
-    fn cpus(&self) -> usize;
-    fn page_size(&self) -> u64;
-    fn cacheline(&self) -> u64;
-    fn hostname(&self) -> Option<String>;
-    fn user(&self, name: &str) -> std::io::Result<libc::uid_t>;
-    fn group(&self, name: &str) -> std::io::Result<libc::gid_t>;
-    fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>>;
-    fn addrinfo(&self, name: &str) -> Vec<std::net::IpAddr>;
-}
+pub use twinx_engine::host::Host;
 
 pub struct Os;
 
@@ -38,14 +28,14 @@ impl Host for Os {
         (unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0).then(|| String::from_utf8_lossy(buf.split(|&b| b == 0).next().unwrap_or_default()).into_owned())
     }
 
-    fn user(&self, name: &str) -> std::io::Result<libc::uid_t> {
+    fn user(&self, name: &str) -> std::io::Result<u32> {
         let name = std::ffi::CString::new(name).map_err(|_| std::io::Error::last_os_error())?;
         let pwd = unsafe { *libc::__errno_location() = 0; libc::getpwnam(name.as_ptr()) };
         if pwd.is_null() { return Err(std::io::Error::last_os_error()) }
         Ok(unsafe { (*pwd).pw_uid })
     }
 
-    fn group(&self, name: &str) -> std::io::Result<libc::gid_t> {
+    fn group(&self, name: &str) -> std::io::Result<u32> {
         let name = std::ffi::CString::new(name).map_err(|_| std::io::Error::last_os_error())?;
         let grp = unsafe { *libc::__errno_location() = 0; libc::getgrnam(name.as_ptr()) };
         if grp.is_null() { return Err(std::io::Error::last_os_error()) }
@@ -72,5 +62,9 @@ impl Host for Os {
         }
         unsafe { libc::freeaddrinfo(list) };
         ips
+    }
+
+    fn files(&self) -> &dyn crate::config::Files {
+        &crate::disk::Disk
     }
 }

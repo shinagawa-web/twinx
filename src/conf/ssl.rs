@@ -162,108 +162,6 @@ pub(super) fn cert_cache_params(name: &str, args: &[String]) -> Result<Option<[u
     Ok(Some([max, inactive, valid]))
 }
 
-pub(super) fn protocols(args: &[String]) -> Result<[bool; 2], String> {
-    if let Some(a) = args.iter().find(|a| !["SSLv2", "SSLv3", "TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3"].iter().any(|p| p.eq_ignore_ascii_case(a))) { return Err(format!("invalid value \"{a}\"")) }
-    Ok(["TLSv1.2", "TLSv1.3"].map(|p| args.iter().any(|a| a.eq_ignore_ascii_case(p))))
-}
-
-pub(super) fn protocols_at(before: &[Directive], d: &Directive, warnings: &mut Vec<String>) -> Result<[bool; 2], String> {
-    const NAMES: [&str; 6] = ["SSLv2", "SSLv3", "TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3"];
-    protocols(&d.args)?;
-    let mut set = [false; 6];
-    for a in before.iter().filter(|b| b.name == d.name).flat_map(|b| &b.args) {
-        if let Some(k) = NAMES.iter().position(|p| p.eq_ignore_ascii_case(a)) { set[k] = true }
-    }
-    for a in &d.args {
-        let k = NAMES.iter().position(|p| p.eq_ignore_ascii_case(a)).unwrap_or_default();
-        if set[k] { warnings.push(format!("duplicate value \"{a}\" in {}", d.at)) }
-        set[k] = true;
-    }
-    Ok([set[4], set[5]])
-}
-
-const SSL_CONF_COMMANDS: &[&str] = &[
-    "SignatureAlgorithms", "ClientSignatureAlgorithms", "Curves", "Groups", "ECDHParameters", "CipherString", "Ciphersuites",
-    "Protocol", "MinProtocol", "MaxProtocol", "Options", "VerifyMode", "Certificate", "PrivateKey", "ServerInfoFile",
-    "ChainCAPath", "ChainCAFile", "ChainCAStore", "VerifyCAPath", "VerifyCAFile", "VerifyCAStore", "RequestCAFile", "ClientCAFile",
-    "RequestCAPath", "ClientCAPath", "RequestCAStore", "ClientCAStore", "DHParameters", "RecordPadding", "NumTickets",
-];
-
-const SSL_OPTIONS: &[&str] = &[
-    "SessionTicket", "EmptyFragments", "Bugs", "Compression", "ServerPreference", "NoResumptionOnRenegotiation", "DHSingle", "ECDHSingle",
-    "UnsafeLegacyRenegotiation", "UnsafeLegacyServerConnect", "NoRenegotiation", "AllowNoDHEKEX", "PreferNoDHEKEX", "PrioritizeChaCha",
-    "MiddleboxCompat", "AntiReplay", "ExtendedMasterSecret", "CANames", "KTLS", "KTLSTxZerocopySendfile", "IgnoreUnexpectedEOF",
-    "EncryptThenMac", "NoTxCertificateCompression", "NoRxCertificateCompression",
-];
-
-const SSL_VERSIONS: &[&str] = &["SSLv3", "TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3"];
-
-pub(super) fn conf_command_file(name: &str) -> bool {
-    ["Certificate", "PrivateKey"].iter().any(|n| n.eq_ignore_ascii_case(name))
-}
-
-pub(super) fn conf_commands(directive: &str, commands: &[(String, String)], protocols: &mut [bool; 2]) -> Result<Commanded, String> {
-    let mut done = Commanded::default();
-    let (mut mask, mut bounds) = (*protocols, [0, SSL_VERSIONS.len() - 1]);
-    for (name, value) in commands {
-        let failed = || format!("SSL_CONF_cmd(\"{name}\", \"{value}\") failed");
-        let refused = |what: String| format!("{what} in \"{directive}\" is not implemented by twinx");
-        let Some(command) = SSL_CONF_COMMANDS.iter().copied().find(|c| c.eq_ignore_ascii_case(name)) else { return Err(failed()) };
-        let list = |names: &[&'static str]| value.split(',').map(str::trim).map(|o| {
-            let (on, word) = o.strip_prefix('-').map_or((true, o.strip_prefix('+').unwrap_or(o)), |o| (false, o));
-            names.iter().copied().find(|n| n.eq_ignore_ascii_case(word)).map(|n| (on, n)).ok_or_else(failed)
-        }).collect::<Result<Vec<_>, _>>();
-        match command {
-            "Certificate" | "PrivateKey" => done.files[usize::from(command == "PrivateKey")].push(PathBuf::from(value)),
-            "Options" => for (on, option) in list(SSL_OPTIONS)? {
-                match (option, on) {
-                    ("SessionTicket", _) => done.tickets = Some(on),
-                    ("ServerPreference", _) => done.prefer = Some(on),
-                    ("KTLS", _) => done.ktls = Some(on),
-                    ("Compression", false) => {}
-                    _ => return Err(refused(format!("\"{command} {}{option}\"", if on { "" } else { "-" }))),
-                }
-            },
-            "Protocol" => for (on, protocol) in list(&["ALL", "SSLv2", "SSLv3", "TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3", "DTLSv1", "DTLSv1.2"])? {
-                match protocol {
-                    "ALL" if !on => mask = [false, false],
-                    "TLSv1.2" => mask[0] = on,
-                    "TLSv1.3" => mask[1] = on,
-                    _ if !on || protocol == "SSLv2" => {}
-                    _ => return Err(refused(format!("\"{command} {protocol}\""))),
-                }
-            },
-            "MinProtocol" | "MaxProtocol" => {
-                let max = command == "MaxProtocol";
-                bounds[usize::from(max)] = match SSL_VERSIONS.iter().position(|v| v == value) {
-                    Some(i) => i,
-                    None if value == "None" => if max { SSL_VERSIONS.len() - 1 } else { 0 },
-                    None => return Err(failed()),
-                };
-            }
-            "CipherString" => match crate::tls::ciphers(value) {
-                Ok(_) => done.ciphers = Some(value.clone()),
-                Err(e) if e.ends_with("is not implemented by twinx") => return Err(refused(format!("\"{command} {value}\""))),
-                Err(_) => return Err(failed()),
-            },
-            "Ciphersuites" => match crate::tls::ciphersuites(value) {
-                Ok(suites) => done.tls13 = Some(suites),
-                Err(e) if e.ends_with("is not implemented by twinx") => return Err(refused(format!("\"{command} {value}\""))),
-                Err(_) => return Err(failed()),
-            },
-            "Groups" | "Curves" => match crate::tls::curves(value) {
-                Ok(_) => done.groups = Some(value.clone()),
-                Err(_) => return Err(failed()),
-            },
-            _ => return Err(refused(format!("\"{command}\""))),
-        }
-    }
-    if done.tls13.as_ref().is_some_and(Vec::is_empty) { (mask[1], done.tls13) = (false, None); }
-    let within = |v: &str| SSL_VERSIONS.iter().position(|s| *s == v).is_some_and(|i| bounds[0] <= i && i <= bounds[1]);
-    *protocols = [mask[0] && within("TLSv1.2"), mask[1] && within("TLSv1.3")];
-    Ok(done)
-}
-
 pub(super) fn server_conf_commands(directive: &str, commands: &[(String, String)], options: &mut crate::tls::Options) -> Result<[Vec<PathBuf>; 2], String> {
     let done = conf_commands(directive, commands, &mut options.protocols)?;
     if let Some(on) = done.tickets { options.sessions.tickets = on }
@@ -454,9 +352,11 @@ pub(super) struct StreamClientLoad {
     pub(super) analyzing: bool,
 }
 
-fn stream_client(load: StreamClientLoad) -> Result<Arc<rustls::ClientConfig>, String> {
-    let StreamClientLoad { commands, protocols, fixed, keyless, password, verify, ciphers, reuse, server_name, analyzing } = load;
-    configured(&ClientLoad { commands, protocols, fixed, keyless, password, verify, ciphers, reuse, server_name, used: true, module: "proxy".into(), analyzing })
+impl From<StreamClientLoad> for ClientLoad {
+    fn from(load: StreamClientLoad) -> ClientLoad {
+        let StreamClientLoad { commands, protocols, fixed, keyless, password, verify, ciphers, reuse, server_name, analyzing } = load;
+        ClientLoad { commands, protocols, fixed, keyless, password, verify, ciphers, reuse, server_name, used: true, module: "proxy".into(), analyzing }
+    }
 }
 
 pub(super) struct MailLoad {
@@ -495,7 +395,7 @@ impl SslTo {
     }
 }
 
-pub(super) fn client(load: &ClientLoad) -> Result<Option<Arc<rustls::ClientConfig>>, String> {
+fn client(load: &ClientLoad) -> Result<Option<Arc<rustls::ClientConfig>>, String> {
     match configured(load) {
         Ok(tls) => Ok(Some(tls)),
         Err(e) if load.used => Err(e),
@@ -503,30 +403,58 @@ pub(super) fn client(load: &ClientLoad) -> Result<Option<Arc<rustls::ClientConfi
     }
 }
 
-fn configured(load: &ClientLoad) -> Result<Arc<rustls::ClientConfig>, String> {
-    let ClientLoad { commands, protocols, fixed, keyless, password, verify: (verify, trusted, crl, depth), ciphers, reuse, server_name, used: _, module, analyzing } = load;
-    let replaced = commands.iter().any(|c| c.0.eq_ignore_ascii_case("CipherString"));
-    let suites = match ciphers.as_deref().map(crate::tls::ciphers).transpose() {
+pub(super) fn check_client(load: &ClientLoad) -> Result<bool, String> {
+    match planned(load, || Ok(()), || Ok(())) {
+        Ok(_) => Ok(true),
+        Err(e) if load.used => Err(e),
+        Err(_) => Ok(false),
+    }
+}
+
+struct ClientPlan {
+    protocols: [bool; 2],
+    suites: Option<Vec<u16>>,
+    groups: Option<Vec<u16>>,
+    files: Option<(PathBuf, PathBuf)>,
+    no_tickets: bool,
+    ktls: bool,
+}
+
+fn planned<V>(load: &ClientLoad, certificate: impl FnOnce() -> Result<(), String>, trusted: impl FnOnce() -> Result<V, String>) -> Result<(ClientPlan, V), String> {
+    let module = &load.module;
+    let replaced = load.commands.iter().any(|c| c.0.eq_ignore_ascii_case("CipherString"));
+    let suites = match load.ciphers.as_deref().map(crate::tls_names::ciphers).transpose() {
         Err(e) if replaced && e.ends_with("is not implemented by twinx") => None,
         suites => suites.map_err(|e| e.replace("\"ssl_ciphers\"", &format!("\"{module}_ssl_ciphers\"")))?,
     };
-    if let Some(cert) = keyless { return Err(format!("no \"{module}_ssl_certificate_key\" is defined for certificate \"{cert}\"")) }
-    if let Some((cert, key)) = fixed.as_ref().filter(|_| !analyzing && (*verify || !commands.is_empty())) {
-        crate::tls::client((true, true, [true, true]), Some((cert.as_path(), key.as_path(), password.as_deref())), None)?;
-    }
-    if *verify && trusted.is_none() { return Err(format!("no {module}_ssl_trusted_certificate for {module}_ssl_verify")) }
-    let verify = (*verify && !analyzing).then(|| crate::tls::verify(trusted.as_deref(), crl.as_deref(), *depth)).transpose()?;
-    let mut protocols = *protocols;
-    let done = conf_commands(&format!("{module}_ssl_conf_command"), commands, &mut protocols)?;
-    let fixed = match (done.files[0].last().cloned(), done.files[1].last().cloned()) {
-        (None, None) => fixed.clone(),
-        (c, k) => fixed.clone().map(|(fc, fk)| (c.clone().unwrap_or(fc), k.clone().unwrap_or(fk))).or(c.zip(k)),
+    if let Some(cert) = &load.keyless { return Err(format!("no \"{module}_ssl_certificate_key\" is defined for certificate \"{cert}\"")) }
+    certificate()?;
+    if load.verify.0 && load.verify.1.is_none() { return Err(format!("no {module}_ssl_trusted_certificate for {module}_ssl_verify")) }
+    let trusted = trusted()?;
+    let mut protocols = load.protocols;
+    let done = conf_commands(&format!("{module}_ssl_conf_command"), &load.commands, &mut protocols)?;
+    let files = match (done.files[0].last().cloned(), done.files[1].last().cloned()) {
+        (None, None) => load.fixed.clone(),
+        (c, k) => load.fixed.clone().map(|(fc, fk)| (c.clone().unwrap_or(fc), k.clone().unwrap_or(fk))).or(c.zip(k)),
     };
-    let cert = fixed.as_ref().filter(|_| !analyzing).map(|(c, k)| (c.as_path(), k.as_path(), password.as_deref()));
-    let suites = done.ciphers.as_deref().map(crate::tls::ciphers).transpose()?.or(suites);
-    let suites = suites.or_else(|| done.tls13.is_some().then(|| rustls::crypto::ring::DEFAULT_CIPHER_SUITES.to_vec())).map(|all| crate::tls::with_tls13(all, done.tls13.as_deref()));
-    let commanded = crate::tls::Commanded { suites, groups: done.groups, no_tickets: done.tickets == Some(false), ktls: done.ktls == Some(true) };
-    crate::tls::client_suites((*reuse, *server_name, protocols), commanded, cert, verify)
+    let suites = done.ciphers.as_deref().map(crate::tls_names::ciphers).transpose()?.or(suites);
+    let suites = suites.or_else(|| done.tls13.is_some().then(|| crate::tls_names::SUITES.to_vec())).map(|all| crate::tls_names::with_tls13(all, done.tls13.as_deref()));
+    let groups = done.groups.as_deref().map(crate::tls_names::curves).transpose()?;
+    crate::tls_names::usable(protocols)?;
+    Ok((ClientPlan { protocols, suites, groups, files, no_tickets: done.tickets == Some(false), ktls: done.ktls == Some(true) }, trusted))
+}
+
+fn configured(load: &ClientLoad) -> Result<Arc<rustls::ClientConfig>, String> {
+    let (verify, trusted, crl, depth) = &load.verify;
+    let password = load.password.as_deref();
+    let certificate = || match load.fixed.as_ref().filter(|_| *verify || !load.commands.is_empty()) {
+        Some((cert, key)) => crate::tls::client((true, true, [true, true]), Some((cert.as_path(), key.as_path(), password)), None).map(drop),
+        None => Ok(()),
+    };
+    let (plan, verify) = planned(load, certificate, || verify.then(|| crate::tls::verify(trusted.as_deref(), crl.as_deref(), *depth)).transpose())?;
+    let cert = plan.files.as_ref().map(|(c, k)| (c.as_path(), k.as_path(), password));
+    let commanded = crate::tls::Commanded { suites: plan.suites, groups: plan.groups, no_tickets: plan.no_tickets, ktls: plan.ktls };
+    crate::tls::client_suites((load.reuse, load.server_name, plan.protocols), commanded, cert, verify)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -682,7 +610,7 @@ impl Load {
     pub(super) fn run_into(self, names: &crate::vars::Names, built_tls: &mut Built) -> Result<(), String> {
         match self {
             Load::Dhparam(file) => crate::tls::dhparam(&file),
-            Load::Ciphers { list, protocols, at } => match crate::tls::server_ciphers(&list, protocols) {
+            Load::Ciphers { list, protocols, at } => match crate::tls_names::server_ciphers(&list, protocols) {
                 Err(e) if e.ends_with("is not implemented by twinx") => Err(format!("{e} in {at}")),
                 checked => checked.map(|_| ()),
             },
@@ -693,6 +621,7 @@ impl Load {
                 built_tls.servers.push(built);
                 Ok(())
             }
+            Load::Client { load, .. } if load.analyzing => check_client(&load).map(drop),
             Load::Client { load, id, after } => {
                 let built = match after.and_then(|a| built_tls.clients.get(a)).and_then(|a| a.get()) {
                     Some(config) => Some(config.clone()),
@@ -707,7 +636,7 @@ impl Load {
                 let ServerLoad { mut files, passwords, trust, options, .. } = server;
                 let mut options = options.build(&built_tls.session_zones);
                 if let Some((list, at)) = ciphers {
-                    crate::tls::server_ciphers(&list, options.protocols).map_err(|e| format!("{e} in {at}"))?;
+                    crate::tls_names::server_ciphers(&list, options.protocols).map_err(|e| format!("{e} in {at}"))?;
                     options.ciphers = Some(list);
                 }
                 let extra = server_conf_commands("ssl_conf_command", &commands, &mut options)?;
@@ -718,7 +647,7 @@ impl Load {
                 built_tls.mail.push((index, Arc::new(tls)));
                 Ok(())
             }
-            Load::StreamCiphers { list, protocols, at } => crate::tls::server_ciphers(&list, protocols).map(|_| ()).map_err(|e| format!("{e} in {at}")),
+            Load::StreamCiphers { list, protocols, at } => crate::tls_names::server_ciphers(&list, protocols).map(|_| ()).map_err(|e| format!("{e} in {at}")),
             Load::Stream(l) => {
                 let StreamLoad { index, alpn, cache, commands, dhparam, conflict, server } = *l;
                 if let Some((conflict, error)) = conflict {
@@ -728,10 +657,11 @@ impl Load {
                 if let Some(tls) = commanded_server(server, &commands, true, dhparam, cache, names, built_tls)? { built_tls.stream.push((index, Arc::new(tls.with_alpns(alpn)))) }
                 Ok(())
             }
+            Load::StreamClient { load, .. } if load.analyzing => check_client(&(*load).into()).map(drop),
             Load::StreamClient { load, id } => {
                 let slot = built_tls.stream_clients.get(id);
                 if slot.is_some_and(|s| s.get().is_some()) { return Ok(()) }
-                let config = stream_client(*load)?;
+                let config = configured(&(*load).into())?;
                 if let Some(slot) = slot { let _ = slot.set(config); }
                 Ok(())
             }

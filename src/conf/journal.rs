@@ -48,8 +48,8 @@ impl Load {
             Load::Session(l) => l.run(built.session_zones()),
             Load::Upstream(l) => l.run(groups.0),
             Load::StreamGroup(l) => l.run(groups.1),
-            Load::File(l) => l.run_into(built.quic_keys()),
-            Load::Module(l) => l.run(),
+            Load::File(l) => l.run_into(&crate::disk::Disk, built.quic_keys()),
+            Load::Module(l) => l.run(&crate::disk::Disk),
         }
     }
 }
