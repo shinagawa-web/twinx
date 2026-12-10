@@ -190,7 +190,7 @@ fn runtime_proxy_field_keeps_its_type() {
 #[test]
 fn passes_are_built_and_recorded_by_directive() {
     let mut b = Builder { prefix: Path::new("/p"), host: &crate::host::Os, analysis: false, unread: false, notes: Default::default(), formats: HashMap::new(), logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: "/l/".into(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_logs: Default::default(), stream_maps: Vec::new(), stream_tables: Default::default(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), mails: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), names: crate::vars::Names::default(), set: Vec::new(), skips: Skips::new(), geoip: None, journal: Vec::new(), thread_pools: Vec::new(), later: Vec::new() };
-    b.upstreams.insert("grp".into(), Arc::new(Upstream::new(Vec::new())));
+    b.upstreams.insert("grp".into(), crate::conf::upstream::HttpUpstream::default());
     let directive = |target: &str| Directive { name: "x_pass".into(), args: vec![target.to_string()], block: None, at: "t.conf:1".into() };
     let targets = [(PassModule::Proxy, "http://grp/a"), (PassModule::Proxy, "https://127.0.0.1:8081"), (PassModule::Proxy, "http://unix:/tmp/s:/x"), (PassModule::Proxy, "http://$host"), (PassModule::Grpc, "grpcs://127.0.0.1:8082"), (PassModule::Grpc, "$host"), (PassModule::Uwsgi, "suwsgi://127.0.0.1:8083"), (PassModule::Scgi, "127.0.0.1:8084"), (PassModule::Fastcgi, "127.0.0.1:9000"), (PassModule::Memcached, "127.0.0.1:11211")];
     let mut groups = Vec::new();
@@ -201,7 +201,7 @@ fn passes_are_built_and_recorded_by_directive() {
         assert_eq!(format!("{built:?}"), format!("{old:?}"));
         let id = std::ptr::from_ref(&d) as usize;
         groups.push(b.passes[&id].group.clone());
-        let rebuilt = build_passes(HashMap::from([(id, b.passes[&id].clone())]), &b.upstreams, &build_implicit(b.implicit.borrow().clone()));
+        let rebuilt = build_passes(HashMap::from([(id, b.passes[&id].clone())]), &build_upstreams(b.upstreams.clone()), &build_implicit(b.implicit.borrow().clone()));
         let (r, o) = (&rebuilt[&id], old.as_ref().unwrap());
         assert_eq!(format!("{:?}", (&r.host, r.ssl, &r.uri, &r.url, r.grpc)), format!("{:?}", (&o.host, o.ssl, &o.uri, &o.url, o.grpc)));
         assert_eq!(format!("{:?}", b.default_redirect(&PassFacts::of(&built.unwrap()))), format!("{:?}", b.default_redirect(&PassFacts::of(&old.unwrap()))));

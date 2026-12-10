@@ -133,7 +133,7 @@ pub struct Learn {
     pub zone: (String, u64),
     pub timeout: u64,
     pub header: bool,
-    pub memory: Arc<OnceLock<&'static crate::shm::Zone>>,
+    pub memory: OnceLock<&'static crate::shm::Zone>,
 }
 
 impl PartialEq for Learn {
@@ -173,7 +173,7 @@ impl Learn {
         if lookup.is_empty() { return Err("\"sticky\" directive \"lookup\" parameter is not specified".into()) }
         if create.is_empty() { return Err("\"sticky\" directive \"create\" parameter is not specified".into()) }
         let zone = zone.ok_or("\"sticky\" directive \"zone\" parameter is not specified")?;
-        Ok(Learn { lookup, create, zone, timeout: timeout.unwrap_or(600_000), header, memory: Arc::default() })
+        Ok(Learn { lookup, create, zone, timeout: timeout.unwrap_or(600_000), header, memory: OnceLock::new() })
     }
 
     pub fn server(&self, session: &str) -> Option<String> {
@@ -333,10 +333,10 @@ pub struct Upstream {
     pub balance: Balance,
     pub resolving: Vec<Resolving>,
     pub resolver: Option<(Arc<crate::resolver::Resolver>, Duration)>,
-    pub memory: Arc<OnceLock<&'static crate::shm::Zone>>,
+    pub memory: OnceLock<&'static crate::shm::Zone>,
     resolved: RwLock<Option<Arc<Upstream>>>,
     state: Mutex<Vec<State>>,
-    zone: Arc<OnceLock<Zone>>,
+    zone: OnceLock<Zone>,
     cache: Mutex<Cache>,
 }
 
@@ -389,7 +389,7 @@ fn now() -> u64 {
 impl Upstream {
     pub fn new(peers: Vec<Peer>) -> Upstream {
         let state = peers.iter().map(|p| State { effective: p.weight, ..State::default() }).collect();
-        Upstream { name: String::new(), sticky_route: Vec::new(), sticky_cookie: None, sticky_learn: None, peers, keepalive: None, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, memory: Arc::default(), resolved: RwLock::default(), state: Mutex::new(state), zone: Arc::default(), cache: Mutex::default() }
+        Upstream { name: String::new(), sticky_route: Vec::new(), sticky_cookie: None, sticky_learn: None, peers, keepalive: None, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, memory: OnceLock::new(), resolved: RwLock::default(), state: Mutex::new(state), zone: OnceLock::new(), cache: Mutex::default() }
     }
 
     pub fn now(self: &Arc<Self>) -> Arc<Upstream> {
@@ -472,21 +472,15 @@ impl Upstream {
     }
 
     pub fn share(&self) -> Result<(), String> {
-        (self.sharing())()
-    }
-
-    pub fn sharing(&self) -> crate::limit::Load {
-        let (slot, state) = (Arc::clone(&self.zone), self.state.lock().unwrap().clone());
-        Box::new(move || {
-            if state.is_empty() { return Ok(()) }
-            let p = crate::shm::zeroed(8 + state.len() * size_of::<State>())?;
-            unsafe {
-                let states = p.cast::<u8>().add(8).cast::<State>();
-                std::ptr::copy_nonoverlapping(state.as_ptr(), states, state.len());
-                let _ = slot.set(Zone(&*p.cast::<AtomicU32>(), states));
-            }
-            Ok(())
-        })
+        let state = self.state.lock().unwrap();
+        if state.is_empty() { return Ok(()) }
+        let p = crate::shm::zeroed(8 + state.len() * size_of::<State>())?;
+        unsafe {
+            let states = p.cast::<u8>().add(8).cast::<State>();
+            std::ptr::copy_nonoverlapping(state.as_ptr(), states, state.len());
+            let _ = self.zone.set(Zone(&*p.cast::<AtomicU32>(), states));
+        }
+        Ok(())
     }
 
     fn lock(&self) -> Locked<'_> {
