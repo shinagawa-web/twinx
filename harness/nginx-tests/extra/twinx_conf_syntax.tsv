@@ -1,0 +1,32 @@
+no ";" before "}"	3	unexpected "}"	events {\n    worker_connections 64\n}\n
+no ";" before "}", CRLF	3	unexpected "}"	events {\r\n    worker_connections 64\r\n}\r\n
+no ";" between a quoted word and "}"	2	unexpected "}"	events {\n    worker_connections "64"}\n
+no ";" at the end of the file	3	unexpected end of file, expecting ";" or "}"	events { }\nworker_processes 1\n
+no ";" at the end of the file, no last newline	2	unexpected end of file, expecting ";" or "}"	events { }\nworker_processes 1
+no ";" at the end of the file, in a block	3	unexpected end of file, expecting ";" or "}"	events {\n    worker_connections 64\n
+no ";" at the end of the file, after a quoted word	2	unexpected end of file, expecting ";" or "}"	events { }\nworker_processes "1"
+";" in a comment	3	unexpected end of file, expecting ";" or "}"	events { }\nworker_processes 1 # ;\n
+block not closed	2	unexpected end of file, expecting "}"	http {\n
+block not closed, no last newline	1	unexpected end of file, expecting "}"	http {
+block not closed, empty lines at the end	5	unexpected end of file, expecting "}"	events {\n    worker_connections 64;\n\n\n
+block not closed, an inner one closed	5	unexpected end of file, expecting "}"	events { }\nhttp {\n    server {\n    }\n
+block not closed, "}" in a comment	2	unexpected end of file, expecting "}"	events { # }\n
+block not closed, comment without a newline	2	unexpected end of file, expecting "}"	events {\n# end
+"}" first in the file	1	unexpected "}"	}\n
+"}" too many	3	unexpected "}"	events {\n}\n}\n
+"{" first in the file	1	unexpected "{"	{\n}\n
+"{" without a name in a block	2	unexpected "{"	events {\n    {\n    }\n}\n
+"{" twice	1	unexpected "{"	events {{\n}\n
+";" alone	2	unexpected ";"	events { }\n;\n
+";" twice	1	unexpected ";"	worker_processes 1;;\nevents { }\n
+";" after "}"	2	unexpected ";"	events {\n};\n
+double quote not closed	3	unexpected end of file, expecting ";" or "}"	events { }\nerror_log "error.log;\n
+single quote not closed	3	unexpected end of file, expecting ";" or "}"	events { }\nerror_log 'error.log;\n
+quote not closed, no last newline	1	unexpected end of file, expecting ";" or "}"	"events
+quote closed by the other one	2	unexpected end of file, expecting ";" or "}"	error_log "error.log';\n
+closing quote escaped	2	unexpected end of file, expecting ";" or "}"	error_log "error.log\";\n
+quote closed by one on the next line	2	unexpected "n"	error_log "error.log;\npid "nginx.pid";\n
+text after a double quote	1	unexpected "x"	error_log "error.log"x;\n
+text after a single quote	1	unexpected "x"	error_log 'error.log'x;\n
+quote after a quote	1	unexpected "'"	error_log "error"'.log';\n
+"#" after a quote	1	unexpected "#"	error_log "error.log"# log\n;\n

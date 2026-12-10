@@ -55,9 +55,9 @@ assert.deepEqual(tree, {
 });
 
 assert.deepEqual(engine.parse({ "nginx.conf": "http {\n" }, "nginx.conf").error, {
-  message: "unexpected end of file, expecting \";\" or \"}\"",
+  message: "unexpected end of file, expecting \"}\"",
   file: "nginx.conf",
-  line: 1,
+  line: 2,
 });
 
 assert.deepEqual(engine.check({ "t.conf": "events { }\nhttp {\nproxy_timeout 1s;\n}" }, "t.conf"), {
