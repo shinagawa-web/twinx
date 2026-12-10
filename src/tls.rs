@@ -1699,6 +1699,15 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
+    fn files_are_read_after_a_panic_that_held_the_list() {
+        assert!(std::panic::catch_unwind(|| { let _held = holding(); panic!("held") }).is_err());
+        let path = std::env::temp_dir().join(format!("twinx-held-{}", std::process::id()));
+        std::fs::write(&path, "a").unwrap();
+        assert_eq!(super::read(&path, true).unwrap(), b"a");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn reads_the_cipher_suites_of_hellos() {
         let mut client = vec![1, 0, 0, 0, 3, 3];
         client.extend_from_slice(&[0; 32]);
