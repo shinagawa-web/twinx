@@ -4,6 +4,10 @@ pub(super) trait Build<T> {
     fn build(self, levels: &mut Levels) -> T;
 }
 
+fn each<P: Build<R>, R>(plain: Vec<P>, levels: &mut Levels) -> Vec<R> {
+    plain.into_iter().map(|p| Build::<R>::build(p, levels)).collect()
+}
+
 #[derive(Default)]
 pub(super) struct Levels(HashMap<*const LevelOf<kind::Plain>, (Arc<LevelOf<kind::Plain>>, Arc<Level>)>);
 
@@ -53,7 +57,7 @@ impl Build<Op> for OpOf<kind::Plain> {
 
 impl Build<Vec<Op>> for Vec<OpOf<kind::Plain>> {
     fn build(self, levels: &mut Levels) -> Vec<Op> {
-        self.into_iter().map(|op| Build::<Op>::build(op, levels)).collect()
+        each(self, levels)
     }
 }
 
@@ -67,5 +71,26 @@ impl Build<SslTo> for SslToOf<kind::Plain> {
     fn build(self, levels: &mut Levels) -> SslTo {
         let SslToOf { session_reuse, certificate, certificate_text, certificate_key, password_file, certificate_vars, certificate_cache_id, certificate_cache, verify, trusted_certificate, crl, verify_depth, name, server_name, protocols, ciphers, conf_commands, tls_id, tls } = self;
         SslTo { session_reuse, certificate, certificate_text, certificate_key, password_file, certificate_vars, certificate_cache_id, certificate_cache: certificate_cache.build(levels), verify, trusted_certificate, crl, verify_depth, name, server_name, protocols, ciphers, conf_commands, tls_id, tls: tls.build(levels) }
+    }
+}
+
+impl Build<Location> for LocationOf<kind::Plain> {
+    fn build(self, levels: &mut Levels) -> Location {
+        let LocationOf { kind, path, level, auto_redirect, children, at, args } = self;
+        Location { kind, path, level: level.build(levels), auto_redirect, children, at, args }
+    }
+}
+
+impl Build<Server> for ServerOf<kind::Plain> {
+    fn build(self, levels: &mut Levels) -> Server {
+        let ServerOf { listen, names, name, level, locations, children, ssl, tls: (), defaults, defaults_at, backlogs, buffers, ipv6only_off, reuseport, sockopts, http2, proxy_protocol, sockets, binds, named, at, tables: () } = self;
+        Server { listen, names, name, level: level.build(levels), locations: each(locations, levels), children, ssl, tls: Default::default(), defaults, defaults_at, backlogs, buffers, ipv6only_off, reuseport, sockopts, http2, proxy_protocol, sockets, binds, named, at, tables: Default::default() }
+    }
+}
+
+impl Build<Config> for ConfigOf<kind::Plain> {
+    fn build(self, levels: &mut Levels) -> Config {
+        let ConfigOf { daemon, pid, lock_file, rlimit_nofile, rlimit_core, priority, cpu_affinity, master_process, shutdown_timeout, timer_resolution, working_directory, env, user, warnings, ignored, conflicts, emerg_logs: (), alert_logs: (), crit_logs: (), notice_logs: (), warn_logs: (), logs: (), connections, workers, quic_bpf, transparent, temp_paths, servers, mail: (), stream: (), upstreams: (), caches: (), user_variables, capture_variables } = self;
+        Config { daemon, pid, lock_file, rlimit_nofile, rlimit_core, priority, cpu_affinity, master_process, shutdown_timeout, timer_resolution, working_directory, env, user, warnings, ignored, conflicts, emerg_logs: Default::default(), alert_logs: Default::default(), crit_logs: Default::default(), notice_logs: Default::default(), warn_logs: Default::default(), logs: Default::default(), connections, workers, quic_bpf, transparent, temp_paths, servers: each(servers, levels), mail: Default::default(), stream: Default::default(), upstreams: Default::default(), caches: Default::default(), user_variables, capture_variables }
     }
 }

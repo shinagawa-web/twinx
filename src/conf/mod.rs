@@ -90,7 +90,6 @@ mod server;
 mod journal;
 mod zone;
 mod plain;
-#[allow(dead_code)]
 mod build;
 
 const MAIN: u16 = 1;
@@ -641,7 +640,6 @@ pub mod kind {
         type Caches: Debug + Default;
     }
 
-    #[allow(dead_code)]
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
     pub struct Plain;
 
@@ -709,7 +707,7 @@ pub type Location = LocationOf<kind::Runtime>;
 pub type Server = ServerOf<kind::Runtime>;
 pub type Config = ConfigOf<kind::Runtime>;
 
-type Reading = kind::Runtime;
+type Reading = kind::Plain;
 type ReadLevel = LevelOf<Reading>;
 type ReadOp = OpOf<Reading>;
 type ReadSslTo = SslToOf<Reading>;
@@ -1131,7 +1129,8 @@ fn read(main: &[Directive], prefix: &Path, host: &dyn Host, kept: Option<&mut Ve
 }
 
 fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Result<Config, Refused> {
-    let Read { mut config, journal, mut names, set, geoip, unprovided: read_unprovided, mut obsolete, error, quic_keys, resolvers, passes, upstreams, implicit, limits, limit_zones, formats, logs: log::Logs { list, paths, main: main_logs, access }, access_logs, error_logs, cert_caches, clients, stream_clients, session_zones, zones, stream, mail, stream_conn_zones, stream_logs, stream_maps, stream_groups } = read;
+    let Read { config, journal, mut names, set, geoip, unprovided: read_unprovided, mut obsolete, error, quic_keys, resolvers, passes, upstreams, implicit, limits, limit_zones, formats, logs: log::Logs { list, paths, main: main_logs, access }, access_logs, error_logs, cert_caches, clients, stream_clients, session_zones, zones, stream, mail, stream_conn_zones, stream_logs, stream_maps, stream_groups } = read;
+    let mut config: Config = build::Build::build(config, &mut build::Levels::default());
     let resolvers = plain::build_resolvers(resolvers);
     let groups = build_upstreams(upstreams, &resolvers);
     config.upstreams = groups.values().cloned().collect();
