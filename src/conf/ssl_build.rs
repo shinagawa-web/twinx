@@ -43,17 +43,15 @@ fn configured(load: &ClientLoad) -> Result<Arc<rustls::ClientConfig>, String> {
     crate::tls::client_suites((load.reuse, load.server_name, plan.protocols), commanded, cert, verify)
 }
 
-impl ServerOptions {
-    pub(super) fn build(self, zones: &super::plain_build::BuiltSessionZones) -> crate::tls::Options {
-        let s = self.sessions;
-        let sessions = crate::tls::Sessions { tickets: s.tickets, cache: s.cache, builtin: s.builtin, zone: s.zone.and_then(|name| zones.get(&name).cloned()), timeout: s.timeout, early_data: s.early_data };
-        crate::tls::Options { verify: self.verify, sessions, compress: self.compress, ciphers: self.ciphers, protocols: self.protocols, prefer: self.prefer, curves: self.curves, crl: self.crl, depth: self.depth, ocsp: self.ocsp, ticket_keys: self.ticket_keys, stapling: self.stapling, client_ca: self.client_ca, tls13: None, ktls: false }
-    }
+pub(super) fn built_options(options: ServerOptions, zones: &super::plain_build::BuiltSessionZones) -> crate::tls::Options {
+    let s = options.sessions;
+    let sessions = crate::tls::Sessions { tickets: s.tickets, cache: s.cache, builtin: s.builtin, zone: s.zone.and_then(|name| zones.get(&name).cloned()), timeout: s.timeout, early_data: s.early_data };
+    crate::tls::Options { verify: options.verify, sessions, compress: options.compress, ciphers: options.ciphers, protocols: options.protocols, prefer: options.prefer, curves: options.curves, crl: options.crl, depth: options.depth, ocsp: options.ocsp, ticket_keys: options.ticket_keys, stapling: options.stapling, client_ca: options.client_ca, tls13: None, ktls: false }
 }
 
 fn commanded_server(load: ServerLoad, commands: &[(String, String)], strict: bool, dhparam: Option<PathBuf>, cache: Option<usize>, names: &crate::vars::Names, built: &Built) -> Result<Option<crate::tls::ServerTls>, String> {
     let ServerLoad { mut files, passwords, named, trust, options } = load;
-    let mut options = options.build(&built.session_zones);
+    let mut options = built_options(options, &built.session_zones);
     let named = named.map(|prefix| (cache.and_then(|id| built.cert_caches.get(&id).cloned().flatten()), prefix));
     let plain = options.clone();
     let extra = match server_conf_commands("ssl_conf_command", commands, &mut options) {
@@ -144,59 +142,57 @@ impl Built {
     }
 }
 
-impl Load {
-    pub(super) fn run_into(self, names: &crate::vars::Names, built_tls: &mut Built) -> Result<(), String> {
-        match self {
-            Load::Ciphers { .. } | Load::StreamCiphers { .. } | Load::Refused { .. } | Load::Commands { .. } => self.check(),
-            Load::Client { ref load, .. } if load.analyzing => self.check(),
-            Load::StreamClient { ref load, .. } if load.analyzing => self.check(),
-            Load::Dhparam(file) => crate::tls::dhparam(&file),
-            Load::Server { load, commands, strict, dhparam, cache } => {
-                let built = commanded_server(*load, &commands, strict, dhparam, cache, names, built_tls)?;
-                built_tls.servers.push(built);
-                Ok(())
+pub(super) fn run(plain: Load, names: &crate::vars::Names, built_tls: &mut Built) -> Result<(), String> {
+    match plain {
+        Load::Ciphers { .. } | Load::StreamCiphers { .. } | Load::Refused { .. } | Load::Commands { .. } => plain.check(),
+        Load::Client { ref load, .. } if load.analyzing => plain.check(),
+        Load::StreamClient { ref load, .. } if load.analyzing => plain.check(),
+        Load::Dhparam(file) => crate::tls::dhparam(&file),
+        Load::Server { load, commands, strict, dhparam, cache } => {
+            let built = commanded_server(*load, &commands, strict, dhparam, cache, names, built_tls)?;
+            built_tls.servers.push(built);
+            Ok(())
+        }
+        Load::Client { load, id, after } => {
+            let built = match after.and_then(|a| built_tls.clients.get(a)).and_then(|a| a.get()) {
+                Some(config) => Some(config.clone()),
+                None => client(&load)?,
+            };
+            if let Some((slot, config)) = built_tls.clients.get(id).zip(built) { let _ = slot.set(config); }
+            Ok(())
+        }
+        Load::OcspZone { name, size, at } => crate::ocsp::zone(&name, size).map_err(|e| format!("{e} in {at}")),
+        Load::Mail(l) => {
+            let MailLoad { index, ciphers, commands, alpn, server } = *l;
+            let ServerLoad { mut files, passwords, trust, options, .. } = server;
+            let mut options = built_options(options, &built_tls.session_zones);
+            if let Some((list, at)) = ciphers {
+                crate::tls_names::server_ciphers(&list, options.protocols).map_err(|e| format!("{e} in {at}"))?;
+                options.ciphers = Some(list);
             }
-            Load::Client { load, id, after } => {
-                let built = match after.and_then(|a| built_tls.clients.get(a)).and_then(|a| a.get()) {
-                    Some(config) => Some(config.clone()),
-                    None => client(&load)?,
-                };
-                if let Some((slot, config)) = built_tls.clients.get(id).zip(built) { let _ = slot.set(config); }
-                Ok(())
+            let extra = server_conf_commands("ssl_conf_command", &commands, &mut options)?;
+            files.extend(extra[0].iter().cloned().zip(extra[1].iter().cloned()));
+            let files: Vec<(&Path, &Path)> = files.iter().map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
+            let trust: Vec<&Path> = trust.iter().map(PathBuf::as_path).collect();
+            let tls = crate::tls::server((&files, passwords.as_deref()), None, &trust, options)?.with_alpn(alpn);
+            built_tls.mail.push((index, Arc::new(tls)));
+            Ok(())
+        }
+        Load::Stream(l) => {
+            let StreamLoad { index, alpn, cache, commands, dhparam, conflict, server } = *l;
+            if let Some((conflict, error)) = conflict {
+                commanded_server(server.before(conflict), &[], true, dhparam.filter(|_| conflict == Conflict::Stapling), cache, names, built_tls)?;
+                return Err(error)
             }
-            Load::OcspZone { name, size, at } => crate::ocsp::zone(&name, size).map_err(|e| format!("{e} in {at}")),
-            Load::Mail(l) => {
-                let MailLoad { index, ciphers, commands, alpn, server } = *l;
-                let ServerLoad { mut files, passwords, trust, options, .. } = server;
-                let mut options = options.build(&built_tls.session_zones);
-                if let Some((list, at)) = ciphers {
-                    crate::tls_names::server_ciphers(&list, options.protocols).map_err(|e| format!("{e} in {at}"))?;
-                    options.ciphers = Some(list);
-                }
-                let extra = server_conf_commands("ssl_conf_command", &commands, &mut options)?;
-                files.extend(extra[0].iter().cloned().zip(extra[1].iter().cloned()));
-                let files: Vec<(&Path, &Path)> = files.iter().map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
-                let trust: Vec<&Path> = trust.iter().map(PathBuf::as_path).collect();
-                let tls = crate::tls::server((&files, passwords.as_deref()), None, &trust, options)?.with_alpn(alpn);
-                built_tls.mail.push((index, Arc::new(tls)));
-                Ok(())
-            }
-            Load::Stream(l) => {
-                let StreamLoad { index, alpn, cache, commands, dhparam, conflict, server } = *l;
-                if let Some((conflict, error)) = conflict {
-                    commanded_server(server.before(conflict), &[], true, dhparam.filter(|_| conflict == Conflict::Stapling), cache, names, built_tls)?;
-                    return Err(error)
-                }
-                if let Some(tls) = commanded_server(server, &commands, true, dhparam, cache, names, built_tls)? { built_tls.stream.push((index, Arc::new(tls.with_alpns(alpn)))) }
-                Ok(())
-            }
-            Load::StreamClient { load, id } => {
-                let slot = built_tls.stream_clients.get(id);
-                if slot.is_some_and(|s| s.get().is_some()) { return Ok(()) }
-                let config = configured(&(*load).into())?;
-                if let Some(slot) = slot { let _ = slot.set(config); }
-                Ok(())
-            }
+            if let Some(tls) = commanded_server(server, &commands, true, dhparam, cache, names, built_tls)? { built_tls.stream.push((index, Arc::new(tls.with_alpns(alpn)))) }
+            Ok(())
+        }
+        Load::StreamClient { load, id } => {
+            let slot = built_tls.stream_clients.get(id);
+            if slot.is_some_and(|s| s.get().is_some()) { return Ok(()) }
+            let config = configured(&(*load).into())?;
+            if let Some(slot) = slot { let _ = slot.set(config); }
+            Ok(())
         }
     }
 }

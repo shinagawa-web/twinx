@@ -269,13 +269,13 @@ fn an_http_upstream_load_fills_only_the_group_it_names() {
     let groups = super::super::build_upstreams(HashMap::from([("u".to_string(), plain.clone()), ("v".to_string(), plain)]), &Default::default());
     let filled = |name: &str| (format!("{:?}", groups[name]).contains("zone: OnceLock(Zone("), groups[name].memory.get().is_some(), groups[name].sticky_learn.as_ref().unwrap().memory.get().is_some());
     assert_eq!((filled("u"), filled("v")), ((false, false, false), (false, false, false)));
-    upstream::Load::Zone { group: "u".into(), at: "t.conf:4".into() }.run(&groups).unwrap();
+    upstream_build::run(upstream::Load::Zone { group: "u".into(), at: "t.conf:4".into() }, &groups).unwrap();
     assert_eq!(filled("u"), (true, false, false));
-    upstream::Load::Resolve { group: "u".into(), zone: "d7a_u".into(), size: 1 << 20 }.run(&groups).unwrap();
+    upstream_build::run(upstream::Load::Resolve { group: "u".into(), zone: "d7a_u".into(), size: 1 << 20 }, &groups).unwrap();
     assert_eq!(filled("u"), (true, true, false));
-    upstream::Load::Learn { group: "u".into(), at: "t.conf:8".into() }.run(&groups).unwrap();
+    upstream_build::run(upstream::Load::Learn { group: "u".into(), at: "t.conf:8".into() }, &groups).unwrap();
     assert_eq!((filled("u"), filled("v")), ((true, true, true), (false, false, false)));
-    assert_eq!(upstream::Load::Zone { group: "none".into(), at: "t.conf:4".into() }.run(&groups), Ok(()));
+    assert_eq!(upstream_build::run(upstream::Load::Zone { group: "none".into(), at: "t.conf:4".into() }, &groups), Ok(()));
 }
 
 #[test]
@@ -455,11 +455,11 @@ fn a_stream_upstream_load_fills_only_the_group_it_names() {
     let groups = stream_build::build_groups(read_stream_groups(None).stream_groups, &Default::default());
     let filled = || groups.iter().map(|g| stream_group_filled(g)).collect::<Vec<_>>();
     assert_eq!(filled(), [(false, false), (false, false), (false, false)]);
-    stream::GroupLoad::Zone { group: "plain".into(), at: "t.conf:15".into() }.run(&groups).unwrap();
+    stream_build::run(stream::GroupLoad::Zone { group: "plain".into(), at: "t.conf:15".into() }, &groups).unwrap();
     assert_eq!(filled(), [(false, false), (true, false), (false, false)]);
-    stream::GroupLoad::Resolve { group: "Late".into(), zone: "d9e_late".into(), size: 1 << 20 }.run(&groups).unwrap();
+    stream_build::run(stream::GroupLoad::Resolve { group: "Late".into(), zone: "d9e_late".into(), size: 1 << 20 }, &groups).unwrap();
     assert_eq!(filled(), [(false, true), (true, false), (false, false)]);
-    assert_eq!(stream::GroupLoad::Zone { group: "none".into(), at: "t.conf:9".into() }.run(&groups), Ok(()));
+    assert_eq!(stream_build::run(stream::GroupLoad::Zone { group: "none".into(), at: "t.conf:9".into() }, &groups), Ok(()));
 }
 
 #[test]
@@ -619,10 +619,10 @@ fn plain_server_options_build_the_session_zone_they_name() {
     let sessions = ssl::SessionOptions { zone: Some("d10d".into()), ..Default::default() };
     let options = ssl::ServerOptions { verify: false, sessions, compress: false, ciphers: None, protocols: [true, true], prefer: false, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None };
     let zones = HashMap::from([("d10d".to_string(), crate::tls::SessionZone::default()), ("other".to_string(), crate::tls::SessionZone::default())]);
-    let built = options.clone().build(&zones);
+    let built = ssl_build::built_options(options.clone(), &zones);
     assert!(built.sessions.zone.is_some_and(|z| Arc::ptr_eq(&z, &zones["d10d"])));
     assert!(built.sessions.tickets && !built.sessions.cache && built.sessions.timeout == 300 && built.tls13.is_none() && !built.ktls);
-    assert!(options.build(&HashMap::new()).sessions.zone.is_none());
+    assert!(ssl_build::built_options(options, &HashMap::new()).sessions.zone.is_none());
 }
 
 const STREAM_CERT: &str = "ssl_certificate /nonexistent/twinx-journal/s.crt; ssl_certificate_key /nonexistent/twinx-journal/s.key;";
