@@ -60,15 +60,20 @@ fn commands() -> Vec<(&'static str, Context, usize, bool)> {
 }
 
 fn odd() -> Vec<String> {
-    let mut odd: Vec<String> = ["", "$", "${", "${a", "-1", "99999999999999999999", "18446744073709551615", "9223372036854775807s", "あ", "http://あああ", "unix:", "[", ":", "=", "~", "$uri", "zone=a:", "/"].map(String::from).to_vec();
+    let mut odd: Vec<String> = [
+        "", "$", "${", "${a", "$uri", "$あ", "-1", "0", "99999999999999999999", "18446744073709551615", "9223372036854775807", "9223372036854775807s", "99999999999999999d", "1-あ", "@99h99m", "@あ", "あ", "あ%", "あ=あ", "あ:あ",
+        "[", "[::1", "[あ]:1", "127.0.0.1:99999", ":", "=", "~", "~(", "~*あ", "^~あ", "*.", ".", "/", "unix:", "unix:あ:あ", "http://", "http://あああ", "http://unix:あ", "http://[あ",
+        "zone=a:", "zone=a:99999999999999m", "keys_zone=a:99999999999999m", "levels=あ", "rate=99999999999999999999r/s", "burst=18446744073709551615", "shared:", "shared:a:99999999999999m", "syslog:", "syslog:server=あ",
+    ].map(String::from).to_vec();
     odd.push("x".repeat(5000));
     odd
 }
 
 fn panics((name, ctx, most, block): (&str, Context, usize, bool), odd: &[String], dir: &Path) -> Option<String> {
     for n in 0..=most.min(4) + 1 {
+        let taken = twinx_engine::directive_checks::nginx_takes(name, Some(ctx), n);
         for (i, value) in odd.iter().enumerate() {
-            if n == 0 && i > 0 { break }
+            if n == 0 && i > 0 || i > 1 && !taken { break }
             for usual in [None, Some("$a"), Some("1")] {
                 if n < 2 && usual.is_some() { break }
                 let args: Vec<String> = (0..n).map(|k| usual.filter(|_| k + 1 < n).map_or_else(|| value.clone(), String::from)).collect();
@@ -104,4 +109,13 @@ fn no_directive_panics_on_odd_arguments() {
         running.into_iter().flat_map(|r| r.join().unwrap()).collect()
     });
     assert!(failed.is_empty(), "{} panics\n{}", failed.len(), failed.join("\n"));
+}
+
+#[test]
+fn directives_read_ahead_are_refused_in_order() {
+    let refused = |text: &str| build_text(text).err().unwrap_or_default();
+    assert_eq!(refused("ssl_object_cache_inheritable;"), "invalid number of arguments in \"ssl_object_cache_inheritable\" directive in t.conf:1");
+    assert!(build_text("http { server { location /a/ { proxy_pass http://127.0.0.1:1/あああ; } } }").is_ok());
+    let conf = parse("events { } http { server { location /a/ { proxy_pass http://あああ; } } }", Path::new("t.conf")).unwrap();
+    assert!(check(&conf, &std::env::temp_dir(), &Offline, Vec::new()).0.is_ok());
 }

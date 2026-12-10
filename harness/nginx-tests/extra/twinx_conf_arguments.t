@@ -15,7 +15,7 @@ select STDOUT; $| = 1;
 
 my $t = Test::Nginx->new()->has(qw/http limit_conn limit_req stream/)
 	->has(qw/geo map split_clients stream_geo stream_map/)
-	->has(qw/stream_split_clients/);
+	->has(qw/stream_split_clients http_ssl proxy/);
 my $f = $t->testdir() . '/test.conf';
 
 $t->write_file('error.log', '');
@@ -66,10 +66,20 @@ for (
 		. "events { }\n$block {\n    $name;\n}\n", $name, 3];
 }
 
-$t->plan(scalar @cases);
+push @cases, ['"ssl_object_cache_inheritable" in main',
+	"ssl_object_cache_inheritable;\nevents { }\n",
+	'ssl_object_cache_inheritable', 1];
+
+$t->plan(@cases + 1);
 
 is(refused($t, $_->[1]), "invalid number of arguments in \"$_->[2]\" "
 	. "directive in $f:$_->[3]", $_->[0]) for @cases;
+
+like(refused($t, "events { }\nhttp {\n    upstream あああ {\n"
+	. "        server 127.0.0.1:8081;\n    }\n    server {\n"
+	. "        location /a/ {\n            proxy_pass http://あああ;\n"
+	. "        }\n    }\n}\n"), qr/test is successful/,
+	'proxy_pass to a group whose name is not ASCII');
 
 sub refused {
 	my ($t, $conf) = @_;
