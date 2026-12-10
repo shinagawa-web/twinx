@@ -40,7 +40,6 @@ pub(super) fn checks_as_it_replays(main: &[Directive], prefix: &Path, host: &dyn
     let built = read(main, prefix, host, Some(&mut replayed)).and_then(|read| build_read(read, &unprovided));
     note_unprovided(main, std::mem::take(&mut *unprovided.lock().unwrap()), &mut replayed);
     let built = built.map(|c| Checked { ignored: c.ignored, warnings: c.warnings, conflicts: c.conflicts });
-    if built.as_ref().is_err_and(|r| r.error.starts_with("mmap(")) { return }
     assert_eq!(check(main, prefix, host, notes), (built, replayed));
 }
 

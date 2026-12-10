@@ -53,12 +53,16 @@ impl Load {
         }
     }
 
-    fn check(self, files: &dyn crate::config::Files) -> Result<(), String> {
+    fn check(self, trials: &mut zone::Trials<'_>) -> Result<(), String> {
         match self {
+            Load::Tls(ssl::Load::OcspZone { name, size, at }) => trials.ocsp(name, size, &at),
             Load::Tls(l) => l.check(),
-            Load::File(l) => l.read(files).map(drop),
-            Load::Module(l) => l.run(files),
-            Load::Log(_) | Load::Cache(_) | Load::Limit(_) | Load::Session(_) | Load::Upstream(_) | Load::StreamGroup(_) => Ok(()),
+            Load::Cache(l) => trials.cache(l),
+            Load::Limit(l) => trials.limit(l),
+            Load::Session(l) => trials.session(l),
+            Load::File(l) => l.read(trials.files()).map(drop),
+            Load::Module(l) => l.run(trials.files()),
+            Load::Log(_) | Load::Upstream(_) | Load::StreamGroup(_) => Ok(()),
         }
     }
 }
@@ -71,8 +75,9 @@ fn replay_in(journal: Vec<Event>, read: Result<(), String>, names: &crate::vars:
     walk(journal, read, |load| load.run(names, built, zones, groups))
 }
 
-pub(super) fn check(journal: Vec<Event>, read: Result<(), String>, files: &dyn crate::config::Files) -> Result<(), String> {
-    walk(journal, read, |load| load.check(files))
+pub(super) fn check(journal: Vec<Event>, read: Result<(), String>, host: &dyn Host) -> Result<(), String> {
+    let mut trials = zone::Trials::new(host);
+    walk(journal, read, |load| load.check(&mut trials))
 }
 
 fn walk(journal: Vec<Event>, read: Result<(), String>, mut run: impl FnMut(Load) -> Result<(), String>) -> Result<(), String> {

@@ -38,12 +38,17 @@ unsafe impl Send for Zone {}
 
 static ZONES: Mutex<Vec<(String, u64, Zone)>> = Mutex::new(Vec::new());
 
+pub fn memory(size: u64) -> usize {
+    let size = usize::try_from(size).unwrap_or(usize::MAX);
+    size - size % size_of::<Entry>()
+}
+
 pub fn zone(name: &str, size: u64) -> Result<(), String> {
     let mut zones = ZONES.lock().unwrap();
     if zones.iter().any(|z| z.0 == name && z.1 == size) { return Ok(()) }
     let head = crate::shm::shared(Head { lock: AtomicBool::new(false), stored: AtomicU64::new(0) })?;
-    let n = usize::try_from(size).unwrap_or(usize::MAX) / size_of::<Entry>();
-    let entries = crate::shm::zeroed(n * size_of::<Entry>())?.cast::<Entry>();
+    let entries = crate::shm::zeroed(memory(size))?.cast::<Entry>();
+    let n = memory(size) / size_of::<Entry>();
     zones.retain(|z| z.0 != name);
     zones.push((name.to_string(), size, Zone { head, entries, n }));
     Ok(())

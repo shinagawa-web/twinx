@@ -23,6 +23,20 @@ pub fn zeroed(size: usize) -> Result<*mut libc::c_void, String> {
     Ok(p)
 }
 
+pub struct Trial(*mut libc::c_void, usize);
+
+impl Trial {
+    pub fn new(size: usize) -> Result<Trial, String> {
+        Ok(Trial(zeroed(size)?, size.max(1)))
+    }
+}
+
+impl Drop for Trial {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.0, self.1) };
+    }
+}
+
 fn fresh() -> Counters {
     Counters { connections: AtomicU64::new(1), temp_numbers: AtomicU64::new(0), stats: Default::default() }
 }

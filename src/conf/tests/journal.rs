@@ -207,6 +207,7 @@ impl Host for Unasked {
     fn group(&self, _: &str) -> std::io::Result<u32> { panic!("group") }
     fn resolve(&self, _: &str, _: u16) -> std::io::Result<Vec<std::net::SocketAddr>> { panic!("resolve") }
     fn addrinfo(&self, _: &str) -> Vec<std::net::IpAddr> { panic!("addrinfo") }
+    fn trial_map(&self, _: usize) -> Result<Box<dyn std::any::Any>, String> { panic!("trial_map") }
     fn files(&self) -> &dyn crate::config::Files { panic!("files") }
 }
 
@@ -833,4 +834,71 @@ fn proxy_settings_are_checked_before_those_of_uwsgi_and_grpc() {
         let error = format!("no {first}_ssl_trusted_certificate for {first}_ssl_verify");
         assert_eq!((build_text(&text).unwrap_err(), analyzed(&text).0.unwrap_err()), (error.clone(), error));
     }
+}
+
+struct Mapping {
+    sizes: std::cell::RefCell<Vec<usize>>,
+    held: std::rc::Rc<std::cell::Cell<usize>>,
+    most: usize,
+}
+
+struct Held(std::rc::Rc<std::cell::Cell<usize>>);
+
+impl Drop for Held {
+    fn drop(&mut self) { self.0.set(self.0.get() - 1) }
+}
+
+impl Host for Mapping {
+    fn root(&self) -> bool { crate::host::Os.root() }
+    fn cpus(&self) -> usize { crate::host::Os.cpus() }
+    fn page_size(&self) -> u64 { 4096 }
+    fn cacheline(&self) -> u64 { crate::host::Os.cacheline() }
+    fn hostname(&self) -> Option<String> { crate::host::Os.hostname() }
+    fn user(&self, name: &str) -> std::io::Result<u32> { crate::host::Os.user(name) }
+    fn group(&self, name: &str) -> std::io::Result<u32> { crate::host::Os.group(name) }
+    fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> { crate::host::Os.resolve(host, port) }
+    fn addrinfo(&self, name: &str) -> Vec<std::net::IpAddr> { crate::host::Os.addrinfo(name) }
+    fn trial_map(&self, size: usize) -> Result<Box<dyn std::any::Any>, String> {
+        if self.held.get() == self.most { return Err("full".into()) }
+        self.sizes.borrow_mut().push(size);
+        self.held.set(self.held.get() + 1);
+        Ok(Box::new(Held(self.held.clone())))
+    }
+    fn files(&self) -> &dyn crate::config::Files { &crate::disk::Disk }
+}
+
+#[test]
+fn a_check_maps_each_zone_once_and_holds_them_together_until_it_ends() {
+    let text = "events { }\nhttp {\nssl_ocsp_cache shared:c_o:1m;\nssl_session_cache shared:c_s:1m;\nlimit_req_zone $uri zone=c_l:2m rate=1r/s;\nproxy_cache_path c_cache keys_zone=c_k:3m;\nserver { listen 127.0.0.1:8080; ssl_session_cache shared:c_s:1m; }\n}\nstream {\nlimit_conn_zone $remote_addr zone=c_l:4m;\n}";
+    let main = parse(text, Path::new("t.conf")).unwrap();
+    let checked = |most: usize| {
+        let host = Mapping { sizes: Default::default(), held: Default::default(), most };
+        let error = check(&main, &std::env::temp_dir(), &host, Vec::new()).0.err().map(|r| r.error);
+        assert_eq!(host.held.get(), 0);
+        (host.sizes.take(), error)
+    };
+    let (mut sizes, error) = checked(usize::MAX);
+    assert_eq!(error, None);
+    sizes.sort();
+    let mut expected = [crate::ocsp::memory(1 << 20), 1 << 20, 2 << 20, crate::cache::memory(3 << 20, 4096), 4 << 20];
+    expected.sort();
+    assert_eq!(sizes, expected);
+    assert_eq!(checked(0), (Vec::new(), Some("full in t.conf:3".to_string())));
+    let (sizes, error) = checked(4);
+    assert!(sizes.len() == 4 && error.is_some_and(|e| e.starts_with("full")));
+}
+
+#[test]
+fn a_trial_map_fails_as_a_zone_does_and_leaves_no_memory() {
+    let size = (37 << 20) + 5 * 4096;
+    let mapped = || std::fs::read_to_string("/proc/self/maps").unwrap().lines().filter(|l| {
+        let (from, to) = l.split(' ').next().unwrap().split_once('-').unwrap();
+        usize::from_str_radix(to, 16).unwrap() - usize::from_str_radix(from, 16).unwrap() == size
+    }).count();
+    let trial = crate::host::Os.trial_map(size).unwrap();
+    assert_eq!(mapped(), 1);
+    drop(trial);
+    assert_eq!(mapped(), 0);
+    let huge = 1_000_000_000u64 << 20;
+    assert_eq!(crate::host::Os.trial_map(huge as usize).err(), crate::shm::zone("c_huge", huge).err());
 }

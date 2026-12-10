@@ -211,6 +211,7 @@ impl Host for LargePages {
     fn group(&self, name: &str) -> std::io::Result<u32> { crate::host::Os.group(name) }
     fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> { crate::host::Os.resolve(host, port) }
     fn addrinfo(&self, name: &str) -> Vec<IpAddr> { crate::host::Os.addrinfo(name) }
+    fn trial_map(&self, size: usize) -> Result<Box<dyn std::any::Any>, String> { crate::host::Os.trial_map(size) }
     fn files(&self) -> &dyn crate::config::Files { &crate::disk::Disk }
 }
 

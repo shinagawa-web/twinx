@@ -1,5 +1,43 @@
 use super::*;
 
+pub(super) struct Trials<'a> {
+    host: &'a dyn Host,
+    held: Vec<(&'static str, String, u64, Box<dyn std::any::Any>)>,
+}
+
+impl Trials<'_> {
+    pub(super) fn new(host: &dyn Host) -> Trials<'_> {
+        Trials { host, held: Vec::new() }
+    }
+
+    pub(super) fn files(&self) -> &dyn crate::config::Files {
+        self.host.files()
+    }
+
+    fn hold(&mut self, kind: &'static str, name: String, size: u64, memory: usize) -> Result<(), String> {
+        if self.held.iter().any(|h| h.0 == kind && h.1 == name && h.2 == size) { return Ok(()) }
+        self.held.push((kind, name, size, self.host.trial_map(memory)?));
+        Ok(())
+    }
+
+    pub(super) fn cache(&mut self, load: CacheLoad) -> Result<(), String> {
+        let memory = crate::cache::memory(load.size, self.host.page_size());
+        self.hold("cache", load.name, load.size, memory)
+    }
+
+    pub(super) fn session(&mut self, load: SessionLoad) -> Result<(), String> {
+        self.hold("shm", load.name, load.size, load.size as usize).map_err(|e| format!("{e} in {}", load.at))
+    }
+
+    pub(super) fn limit(&mut self, load: crate::limit::ZoneLoad) -> Result<(), String> {
+        self.hold("shm", load.name(), load.size, load.size as usize).map_err(|e| format!("{e} in {}", load.at))
+    }
+
+    pub(super) fn ocsp(&mut self, name: String, size: u64, at: &str) -> Result<(), String> {
+        self.hold("ocsp", name, size, crate::ocsp::memory(size)).map_err(|e| format!("{e} in {at}"))
+    }
+}
+
 pub(super) struct CacheLoad {
     pub(super) name: String,
     pub(super) size: u64,

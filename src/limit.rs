@@ -112,9 +112,13 @@ pub struct Zones {
 }
 
 impl ZoneLoad {
-    fn memory(&self) -> Result<&'static crate::shm::Zone, String> {
+    pub fn name(&self) -> String {
         let tag = match self.kind { Kind::Req => "limit_req", Kind::Conn => "limit_conn", Kind::StreamConn => "stream limit_conn" };
-        crate::shm::zone(&format!("{tag} {}", self.zone), self.size).map_err(|e| format!("{e} in {}", self.at))
+        format!("{tag} {}", self.zone)
+    }
+
+    fn memory(&self) -> Result<&'static crate::shm::Zone, String> {
+        crate::shm::zone(&self.name(), self.size).map_err(|e| format!("{e} in {}", self.at))
     }
 
     pub fn run(self, zones: &Zones) -> Result<(), String> {

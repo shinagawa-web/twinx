@@ -186,6 +186,14 @@ fn capacity(size: u64, page: u64) -> usize {
     usize::try_from((pages.saturating_sub(1) * (page / 128)).saturating_sub(1)).unwrap_or(usize::MAX).max(1)
 }
 
+fn slots(size: u64, page: u64) -> usize {
+    capacity(size, page).saturating_mul(2)
+}
+
+pub fn memory(size: u64, page: u64) -> usize {
+    size_of::<Head>().saturating_add(slots(size, page).saturating_mul(size_of::<Slot>()))
+}
+
 fn digest(key: &str) -> [u8; 16] {
     use md5::Digest;
     md5::Md5::digest(key.as_bytes()).into()
@@ -201,9 +209,9 @@ impl Keys {
     }
 
     fn new(size: u64) -> Result<Keys, String> {
-        let capacity = capacity(size, crate::conf::page_size());
-        let n = capacity.saturating_mul(2);
-        let memory = crate::shm::zeroed(size_of::<Head>().saturating_add(n.saturating_mul(size_of::<Slot>())))?;
+        let page = crate::conf::page_size();
+        let (capacity, n) = (capacity(size, page), slots(size, page));
+        let memory = crate::shm::zeroed(memory(size, page))?;
         let slots = unsafe { memory.cast::<u8>().add(size_of::<Head>()) }.cast();
         Ok(Keys { lock: crate::shm::shared(AtomicBool::new(false))?, head: memory.cast(), slots, n, capacity })
     }

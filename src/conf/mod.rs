@@ -1059,7 +1059,7 @@ pub fn check(main: &[Directive], prefix: &Path, host: &dyn Host, mut notes: Vec<
     };
     note_unprovided(main, unprovided, &mut notes);
     let ReadConfig { ignored, mut warnings, conflicts, .. } = config;
-    let checked = match journal::check(journal, error, host.files()) {
+    let checked = match journal::check(journal, error, host) {
         Ok(()) => Ok(Checked { ignored, warnings, conflicts }),
         Err(error) => {
             warnings.append(&mut obsolete);
