@@ -619,7 +619,7 @@ fn auth_response(head: &[u8], c: &Credentials, smtp: bool) -> Auth {
             "auth-port" => port = Some(value.to_string()),
             "auth-user" => login = value.as_bytes().to_vec(),
             "auth-pass" => passwd = value.as_bytes().to_vec(),
-            "auth-wait" => match value.parse() { Ok(n) => wait = n, Err(_) => return Auth::Error },
+            "auth-wait" => wait = value.parse::<i64>().ok().filter(|_| value.bytes().all(|b| b.is_ascii_digit())).map_or(wait, i64::unsigned_abs),
             "auth-error-code" => code = value.as_bytes().to_vec(),
             _ => {}
         }
@@ -673,21 +673,68 @@ impl Backend<'_> {
         match e {
             Closed::Broken("recv()", e) => self.of.broken("recv()", &e, READING),
             Closed::Broken(call, e) => self.of.broken(call, &e, self.action),
-            Closed::Timeout => self.of.log("info", "upstream timed out (110: Connection timed out)", if self.io.pos < self.io.buf.len() { READING } else { self.action }),
+            Closed::Timeout => self.of.log("info", "upstream timed out (110: Connection timed out)", self.action),
             Closed::Eof | Closed::Error | Closed::TooLong => {}
         }
     }
 
-    async fn line(&mut self) -> Option<Vec<u8>> {
-        let line = tokio::time::timeout_at(self.deadline, self.io.line()).await.unwrap_or(Err(Closed::Timeout)).map_err(|e| self.failed(e)).ok()?;
-        self.action = READING;
-        Some(line)
+    async fn response(&mut self, answer: impl Fn(&[u8]) -> Answer) -> Result<Vec<u8>, Refusal> {
+        let mut got = Vec::new();
+        loop {
+            let start = got.len();
+            got.resize(self.io.limit, 0);
+            let n = match tokio::time::timeout_at(self.deadline, self.io.stream.read(&mut got[start..])).await {
+                Ok(Ok(0)) => return Err(None),
+                Ok(Ok(n)) => n,
+                Ok(Err(e)) => { self.failed(Closed::Broken("recv()", e)); return Err(None) }
+                Err(_) => { self.failed(Closed::Timeout); return Err(None) }
+            };
+            got.truncate(start + n);
+            self.action = READING;
+            if got.len() < 4 || !got.ends_with(b"\r\n") { continue }
+            match answer(&got) {
+                Answer::Good => return Ok(got),
+                Answer::More => {}
+                Answer::Bad => return Err(Some(got).filter(|_| self.of.server.pass_error_message)),
+            }
+        }
     }
 
     async fn send(&mut self, action: &'static str, data: &[u8]) -> Option<()> {
         self.action = action;
         self.io.send(data).await.map_err(|e| self.failed(e)).ok()
     }
+
+    async fn ask(&mut self, action: &'static str, data: &[u8], answer: impl Fn(&[u8]) -> Answer) -> Result<Vec<u8>, Refusal> {
+        self.send(action, data).await.ok_or(None)?;
+        self.response(answer).await
+    }
+}
+
+type Refusal = Option<Vec<u8>>;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Answer { Good, More, Bad }
+
+fn starts(with: &'static [u8]) -> impl Fn(&[u8]) -> Answer {
+    move |got| if got.starts_with(with) { Answer::Good } else { Answer::Bad }
+}
+
+fn imap_done(tag: &[u8], got: &[u8]) -> Answer {
+    let mut rest = got;
+    if got.starts_with(b"* ") {
+        rest = got.windows(2).position(|w| w == b"\r\n").map_or(&got[got.len()..], |i| &got[i + 2..]);
+        if rest.len() < 4 { return Answer::More }
+    }
+    if rest.strip_prefix(tag).is_some_and(|r| r.starts_with(b"OK")) { Answer::Good } else { Answer::Bad }
+}
+
+fn smtp_answer(codes: &[&str], got: &[u8]) -> Answer {
+    if got[3] == b'-' {
+        let last = got.len().checked_sub(7).and_then(|end| (1..=end).rev().find(|&i| got[i..].starts_with(b"\r\n")));
+        if last.is_none_or(|i| got.get(i + 5) == Some(&b'-')) { return Answer::More }
+    }
+    if codes.is_empty() || codes.iter().any(|c| got.starts_with(c.as_bytes())) { Answer::Good } else { Answer::Bad }
 }
 
 async fn upstream(of: Context<'_>, addr: SocketAddr) -> Option<Backend<'_>> {
@@ -704,23 +751,13 @@ async fn upstream(of: Context<'_>, addr: SocketAddr) -> Option<Backend<'_>> {
     Some(up)
 }
 
-async fn imap_login(of: Context<'_>, tag: &[u8], addr: SocketAddr, passwd: &[u8]) -> Option<(Io, Vec<u8>)> {
-    let mut up = upstream(of, addr).await?;
-    if !up.line().await?.starts_with(b"* OK") { return None }
-    up.send("sending LOGIN command to upstream", &[tag, format!("LOGIN {{{}}}\r\n", of.login.len()).as_bytes()].concat()).await?;
-    if !up.line().await?.starts_with(b"+") { return None }
-    up.send(SENDING_USER, &[of.login, format!(" {{{}}}\r\n", passwd.len()).as_bytes()].concat()).await?;
-    if !up.line().await?.starts_with(b"+") { return None }
-    up.send(SENDING_PASSWORD, &[passwd, b"\r\n"].concat()).await?;
-    let mut reply = Vec::new();
-    loop {
-        let line = up.line().await?;
-        reply.extend_from_slice(&line);
-        reply.extend_from_slice(b"\r\n");
-        if let Some(rest) = line.strip_prefix(tag) {
-            return rest.starts_with(b"OK").then_some((up.io, reply))
-        }
-    }
+async fn imap_login(of: Context<'_>, tag: &[u8], addr: SocketAddr, passwd: &[u8]) -> Result<(Io, Vec<u8>), Refusal> {
+    let mut up = upstream(of, addr).await.ok_or(None)?;
+    up.response(starts(b"* OK")).await?;
+    up.ask("sending LOGIN command to upstream", &[tag, format!("LOGIN {{{}}}\r\n", of.login.len()).as_bytes()].concat(), starts(b"+")).await?;
+    up.ask(SENDING_USER, &[of.login, format!(" {{{}}}\r\n", passwd.len()).as_bytes()].concat(), starts(b"+")).await?;
+    let reply = up.ask(SENDING_PASSWORD, &[passwd, b"\r\n"].concat(), |got| imap_done(tag, got)).await?;
+    Ok((up.io, reply))
 }
 
 async fn proxy(server: &Server, mut client: Io, mut up: Io) {
@@ -798,24 +835,22 @@ async fn imap(server: &Server, mut io: Io, salt: &str, client: &Client, log: &dy
             }
             Auth::Error => { let _ = io.send(INTERNAL).await; return Ok(()) }
             Auth::Ok { addr, login, passwd } => {
-                let Some((up, reply)) = imap_login(Context::new(server, client, &login, io.ssl.is_some()), &tag, addr, &passwd).await else { let _ = io.send(INTERNAL).await; return Ok(()) };
-                io.send(&reply).await?;
-                proxy(server, io, up).await;
+                match imap_login(Context::new(server, client, &login, io.ssl.is_some()), &tag, addr, &passwd).await {
+                    Ok((up, reply)) => { io.send(&reply).await?; proxy(server, io, up).await; }
+                    Err(refusal) => { let _ = io.send(refusal.as_deref().unwrap_or(INTERNAL)).await; }
+                }
                 return Ok(())
             }
         }
     }
 }
 
-async fn pop3_login(of: Context<'_>, addr: SocketAddr, passwd: &[u8]) -> Option<(Option<Io>, Vec<u8>)> {
-    let mut up = upstream(of, addr).await?;
-    if !up.line().await?.starts_with(b"+OK") { return None }
-    up.send(SENDING_USER, &[b"USER ", of.login, b"\r\n"].concat()).await?;
-    if !up.line().await?.starts_with(b"+OK") { return None }
-    up.send(SENDING_PASSWORD, &[b"PASS ", passwd, b"\r\n"].concat()).await?;
-    let line = up.line().await?;
-    let reply = [line.as_slice(), b"\r\n"].concat();
-    Some((line.starts_with(b"+OK").then_some(up.io), reply))
+async fn pop3_login(of: Context<'_>, addr: SocketAddr, passwd: &[u8]) -> Result<(Io, Vec<u8>), Refusal> {
+    let mut up = upstream(of, addr).await.ok_or(None)?;
+    up.response(starts(b"+OK")).await?;
+    up.ask(SENDING_USER, &[b"USER ", of.login, b"\r\n"].concat(), starts(b"+OK")).await?;
+    let reply = up.ask(SENDING_PASSWORD, &[b"PASS ", passwd, b"\r\n"].concat(), starts(b"+OK")).await?;
+    Ok((up.io, reply))
 }
 
 async fn pop3(server: &Server, mut io: Io, salt: &str, client: &Client, log: &dyn Fn(&str)) -> Result<(), Closed> {
@@ -858,9 +893,8 @@ async fn pop3(server: &Server, mut io: Io, salt: &str, client: &Client, log: &dy
             Auth::Error => { let _ = io.send(POP3_INTERNAL).await; return Ok(()) }
             Auth::Ok { addr, login, passwd } => {
                 match pop3_login(Context::new(server, client, &login, io.ssl.is_some()), addr, &passwd).await {
-                    Some((Some(up), reply)) => { io.send(&reply).await?; proxy(server, io, up).await; }
-                    Some((None, reply)) if server.pass_error_message => { let _ = io.send(&reply).await; }
-                    _ => { let _ = io.send(POP3_INTERNAL).await; }
+                    Ok((up, reply)) => { io.send(&reply).await?; proxy(server, io, up).await; }
+                    Err(refusal) => { let _ = io.send(refusal.as_deref().unwrap_or(POP3_INTERNAL)).await; }
                 }
                 return Ok(())
             }
@@ -952,28 +986,11 @@ async fn login(server: &Server, mut io: Io, c: Credentials, (salt, attempt, clie
             let passwd = Some(passwd).filter(|p| c.method != "external" || !p.is_empty());
             match smtp_login(Context::new(server, client, &login, io.ssl.is_some()), addr, state, (passwd.as_deref(), c.method == "none")).await {
                 Ok((up, reply)) => { io.send(&reply).await?; proxy(server, io, up).await; }
-                Err(Some(reply)) if server.pass_error_message => { let _ = io.send(&reply).await; }
-                Err(_) => { let _ = io.send(SMTP_INTERNAL).await; }
+                Err(refusal) => { let _ = io.send(refusal.as_deref().unwrap_or(SMTP_INTERNAL)).await; }
             }
             Ok(None)
         }
     }
-}
-
-async fn smtp_reply(up: &mut Backend<'_>) -> Option<Vec<u8>> {
-    let mut reply = Vec::new();
-    loop {
-        let line = up.line().await?;
-        reply.extend_from_slice(&line);
-        reply.extend_from_slice(b"\r\n");
-        if line.get(3) != Some(&b'-') { return Some(reply) }
-    }
-}
-
-async fn exchange(up: &mut Backend<'_>, (action, line): (&'static str, &[u8]), codes: &[&str]) -> Result<Vec<u8>, Option<Vec<u8>>> {
-    if !line.is_empty() { up.send(action, line).await.ok_or(None)? }
-    let reply = smtp_reply(up).await.ok_or(None)?;
-    if codes.is_empty() || codes.iter().any(|c| reply.starts_with(c.as_bytes())) { Ok(reply) } else { Err(Some(reply)) }
 }
 
 fn xtext(value: &[u8]) -> String {
@@ -990,24 +1007,24 @@ fn xclient(server: &Server, client: &Client, login: &[u8]) -> Vec<u8> {
     format!("XCLIENT ADDR={v6}{}{login} NAME={}\r\n", client.peer.ip(), client.host).into_bytes()
 }
 
-async fn smtp_login(of: Context<'_>, addr: SocketAddr, state: &Smtp, (passwd, none): (Option<&[u8]>, bool)) -> Result<(Io, Vec<u8>), Option<Vec<u8>>> {
+async fn smtp_login(of: Context<'_>, addr: SocketAddr, state: &Smtp, (passwd, none): (Option<&[u8]>, bool)) -> Result<(Io, Vec<u8>), Refusal> {
     let Context { server, client, login, .. } = of;
     let mut up = upstream(of, addr).await.ok_or(None)?;
-    exchange(&mut up, (CONNECTING, b""), &["220"]).await?;
-    exchange(&mut up, ("sending HELO/EHLO to upstream", &hello(state.esmtp || server.xclient, server.name.as_bytes())), &["250"]).await?;
+    up.response(|got| smtp_answer(&["220"], got)).await?;
+    up.ask("sending HELO/EHLO to upstream", &hello(state.esmtp || server.xclient, server.name.as_bytes()), |got| smtp_answer(&["250"], got)).await?;
     if server.xclient {
-        exchange(&mut up, ("sending XCLIENT to upstream", &xclient(server, client, login)), &["220", "250"]).await?;
-        if !state.helo.is_empty() { exchange(&mut up, ("sending client HELO/EHLO to upstream", &hello(state.esmtp, &state.helo)), &["250"]).await?; }
+        up.ask("sending XCLIENT to upstream", &xclient(server, client, login), |got| smtp_answer(&["220", "250"], got)).await?;
+        if !state.helo.is_empty() { up.ask("sending client HELO/EHLO to upstream", &hello(state.esmtp, &state.helo), |got| smtp_answer(&["250"], got)).await?; }
     }
     if none {
-        exchange(&mut up, ("sending MAIL FROM to upstream", &[state.from.as_slice(), b"\r\n"].concat()), &["250"]).await?;
-        let reply = exchange(&mut up, ("sending RCPT TO to upstream", &[state.to.as_slice(), b"\r\n"].concat()), &[]).await?;
+        up.ask("sending MAIL FROM to upstream", &[state.from.as_slice(), b"\r\n"].concat(), |got| smtp_answer(&["250"], got)).await?;
+        let reply = up.ask("sending RCPT TO to upstream", &[state.to.as_slice(), b"\r\n"].concat(), |got| smtp_answer(&[], got)).await?;
         return Ok((up.io, reply))
     }
     if server.smtp_auth {
         let passwd = passwd.ok_or(None)?;
         let plain = crate::tls::base64(&[b"\0", login, b"\0", passwd].concat());
-        exchange(&mut up, ("sending AUTH to upstream", format!("AUTH PLAIN {plain}\r\n").as_bytes()), &["235"]).await?;
+        up.ask("sending AUTH to upstream", format!("AUTH PLAIN {plain}\r\n").as_bytes(), |got| smtp_answer(&["235"], got)).await?;
     }
     Ok((up.io, b"235 2.0.0 OK\r\n".to_vec()))
 }
@@ -1214,6 +1231,9 @@ mod tests {
         let ok = auth_response(b"HTTP/1.1 204 No Content\r\nAuth-Status: OK\r\nAuth-Server: 127.0.0.1\r\nAuth-Port: 8144\r\nAuth-Pass: secret\r\n\r\n", &c, false);
         assert_eq!(ok, Auth::Ok { addr: "127.0.0.1:8144".parse().unwrap(), login: b"a b%".to_vec(), passwd: b"secret".to_vec() });
         assert_eq!(auth_response(b"HTTP/1.0 200 OK\r\nAuth-Status: Invalid login\r\nAuth-Wait: 1\r\n\r\n", &c, false), Auth::Fail { message: b"Invalid login".to_vec(), wait: 1, code: Vec::new() });
+        for wait in ["x", "-1", "+1", "", "99999999999999999999"] {
+            assert_eq!(auth_response(format!("HTTP/1.0 200 OK\r\nAuth-Status: No\r\nAuth-Wait: {wait}\r\n\r\n").as_bytes(), &c, false), Auth::Fail { message: b"No".to_vec(), wait: 0, code: Vec::new() });
+        }
         assert_eq!(auth_response(b"HTTP/1.0 200 OK\r\nAuth-Status: OK\r\nAuth-Server: host\r\nAuth-Port: 1\r\n\r\n", &c, false), Auth::Error);
         assert_eq!(auth_response(b"200 OK\r\n\r\n", &c, false), Auth::Error);
         let external = Credentials { login: b"u".to_vec(), passwd: Vec::new(), method: "external" };
@@ -1269,11 +1289,29 @@ mod tests {
                 assert_eq!(seen, b"USER u\r\nPASS p\r\n");
             }
         });
-        let s = server(Protocol::Pop3, &[], PLAIN, Starttls::Off);
-        let (up, reply) = pop3_login(Context::new(&s, &client(None), b"u", false), addr, b"p").await.unwrap();
-        assert_eq!((up.is_some(), reply), (true, b"+OK pass ok\r\n".to_vec()));
-        let (up, reply) = pop3_login(Context::new(&s, &client(None), b"u", false), addr, b"p").await.unwrap();
-        assert_eq!((up.is_some(), reply), (false, b"-ERR bad\r\n".to_vec()));
+        let mut s = server(Protocol::Pop3, &[], PLAIN, Starttls::Off);
+        s.pass_error_message = true;
+        let (_, reply) = pop3_login(Context::new(&s, &client(None), b"u", false), addr, b"p").await.map_err(|_| "refused").unwrap();
+        assert_eq!(reply, b"+OK pass ok\r\n");
+        assert_eq!(pop3_login(Context::new(&s, &client(None), b"u", false), addr, b"p").await.err(), Some(Some(b"-ERR bad\r\n".to_vec())));
+    }
+
+    #[test]
+    fn backend_answers_are_taken_whole() {
+        assert_eq!((starts(b"* OK")(b"* OK a\r\n* b\r\n"), starts(b"+OK")(b"-ERR\r\n")), (Answer::Good, Answer::Bad));
+        for (got, answer) in [
+            ("a1 OK in\r\n", Answer::Good), ("a1 NO\r\n", Answer::Bad), ("b2 OK\r\n", Answer::Bad),
+            ("* CAPABILITY\r\n", Answer::More), ("* CAPABILITY\r\na1 OK\r\n", Answer::Good), ("* CAPABILITY\r\na1 NO\r\n", Answer::Bad),
+        ] {
+            assert_eq!(imap_done(b"a1 ", got.as_bytes()), answer, "{got}");
+        }
+        for (got, answer) in [
+            ("250 ok\r\n", Answer::Good), ("550 no\r\n", Answer::Bad), ("250-a\r\n", Answer::More), ("250-a\r\n250-b\r\n", Answer::More),
+            ("250-a\r\n250 b\r\n", Answer::Good), ("250-a\r\n250\r\n", Answer::Good), ("550-a\r\n550 b\r\n", Answer::Bad),
+        ] {
+            assert_eq!(smtp_answer(&["250"], got.as_bytes()), answer, "{got}");
+        }
+        assert_eq!(smtp_answer(&[], b"550 no\r\n"), Answer::Good);
     }
 
     #[tokio::test]
@@ -1383,7 +1421,7 @@ mod tests {
     #[tokio::test]
     async fn smtp_without_auth_sends_the_envelope_and_passes_the_last_reply() {
         let mut s = server(Protocol::Smtp, &[], NONE, Starttls::Off);
-        s.xclient = false;
+        (s.xclient, s.pass_error_message) = (false, true);
         let (addr, seen) = smtp_backend(&["220 ready\r\n", "250 hi\r\n", "250 from ok\r\n", "550 no\r\n"]).await;
         let state = Smtp { from: b"MAIL FROM:<a@b>".to_vec(), to: b"RCPT TO:<c@d>".to_vec(), ..Smtp::default() };
         let (_, reply) = smtp_login(Context::new(&s, &client(None), b"", false), addr, &state, (Some(b""), true)).await.unwrap();
