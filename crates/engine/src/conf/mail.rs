@@ -160,7 +160,7 @@ impl Builder<'_> {
                 }
                 "ssl_certificate_key" => {
                     if !certs_set[1] { l.keys.clear(); certs_set[1] = true; }
-                    l.keys.push(twinx_engine::tls::key_path(self.prefix, &d.args[0]));
+                    l.keys.push(crate::tls::key_path(self.prefix, &d.args[0]));
                 }
                 "ssl_verify_client" => l.verify = verify_client(&d.args[0]).map_err(at)?,
                 "ssl_client_certificate" => l.client_certificate = Some(self.path(&d.args[0])),

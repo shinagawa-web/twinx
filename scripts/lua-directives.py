@@ -8,7 +8,7 @@ import tempfile
 
 TAG = "v0.10.31"
 REPO = "https://github.com/openresty/lua-nginx-module"
-OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "lua_directives.rs")
+OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "crates", "engine", "src", "lua_directives.rs")
 
 ARRAY = re.compile(r"static\s+ngx_command_t\s+\w+\[\]\s*=\s*\{")
 ENTRY = re.compile(r'\{\s*ngx_string\("([^"]+)"\),\s*([^,]+),', re.S)

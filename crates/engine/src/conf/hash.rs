@@ -1,5 +1,5 @@
 use super::*;
-use twinx_engine::hash::{HashKeys, hash_init, hash_init_into};
+use crate::hash::{HashKeys, hash_init, hash_init_into};
 
 fn hash_number(d: &Directive) -> Result<u64, String> {
     let arg = d.args.first().map_or("", String::as_str);

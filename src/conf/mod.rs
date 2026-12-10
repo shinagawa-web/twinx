@@ -11,10 +11,8 @@ use crate::upstream::Peer;
 use crate::vars::Template;
 use twinx_engine::addr::Socket;
 use twinx_engine::pass::{PassGroup, PlainPass};
-
-mod read;
-use read::*;
-pub use read::{BUILTIN, COOKIE_FLAGS, Checked, Condition, CookieFlags, CookiePattern, CookieRewrite, Fallback, Flag, GZIP_PROXIED, LEVELS, LISTEN_BACKLOG, Listening, Match, Ocsp, Refused, Rewrite, ServerName, SessionOptions, SockOpts, Stapling, TryFiles, User, Written, check, host_port, local_addr, size, unix_url};
+use twinx_engine::conf::*;
+pub use twinx_engine::conf::{BUILTIN, COOKIE_FLAGS, Checked, Condition, CookieFlags, CookiePattern, CookieRewrite, Fallback, Flag, GZIP_PROXIED, LEVELS, LISTEN_BACKLOG, Listening, Match, Ocsp, Refused, Rewrite, ServerName, SessionOptions, SockOpts, Stapling, TryFiles, User, Written, check, host_port, local_addr, size, unix_url};
 
 mod build;
 mod building;
@@ -29,7 +27,7 @@ mod ssl_build;
 mod stream_build;
 mod upstream_build;
 mod zone_build;
-pub use building::{CacheZone, Config, Implicit, Level, Location, Op, Proxy, Server, SslTo, analyze, build_refusing, build_with, kind};
+pub use building::{CacheZone, Config, Level, Location, Op, Proxy, Server, SslTo, analyze, build_refusing, build_with, kind};
 pub(crate) use building::page_size;
 pub use methods::{ConfigMethods, LevelMethods, SslToMethods};
 #[cfg(test)]
