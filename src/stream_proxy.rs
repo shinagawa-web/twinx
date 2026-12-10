@@ -96,8 +96,7 @@ pub struct Group {
     pub balance: Balance,
     pub resolving: Vec<Resolving>,
     pub resolver: Option<(Arc<crate::resolver::Resolver>, Duration)>,
-    pub zone: Option<String>,
-    pub memory: Arc<std::sync::OnceLock<&'static crate::shm::Zone>>,
+    pub memory: std::sync::OnceLock<&'static crate::shm::Zone>,
     resolved: std::sync::RwLock<Option<Arc<Group>>>,
     sessions: Box<[Arc<rustls::client::ClientSessionMemoryCache>]>,
     current: std::sync::Mutex<Vec<i64>>,
@@ -106,7 +105,7 @@ pub struct Group {
 }
 
 #[derive(Debug)]
-struct Conns(Box<[AtomicU64]>, Arc<std::sync::OnceLock<&'static [AtomicU64]>>);
+struct Conns(Box<[AtomicU64]>, std::sync::OnceLock<&'static [AtomicU64]>);
 
 impl std::ops::Deref for Conns {
     type Target = [AtomicU64];
@@ -177,9 +176,9 @@ impl Group {
     pub fn new(name: String, peers: Vec<Peer>) -> Group {
         let current = std::sync::Mutex::new(vec![0; peers.len()]);
         let failed = std::sync::Mutex::new(vec![Failed::default(); peers.len()]);
-        let conns = Conns(peers.iter().map(|_| AtomicU64::new(0)).collect(), Arc::default());
+        let conns = Conns(peers.iter().map(|_| AtomicU64::new(0)).collect(), std::sync::OnceLock::new());
         let sessions = peers.iter().map(|_| Arc::new(rustls::client::ClientSessionMemoryCache::new(1))).collect();
-        Group { name, peers, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, zone: None, memory: Arc::default(), resolved: std::sync::RwLock::default(), sessions, current, conns, failed }
+        Group { name, peers, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, memory: std::sync::OnceLock::new(), resolved: std::sync::RwLock::default(), sessions, current, conns, failed }
     }
 
     pub fn now(self: &Arc<Self>) -> Arc<Group> {
@@ -258,16 +257,10 @@ impl Group {
     }
 
     pub fn share(&self) -> Result<(), String> {
-        (self.sharing())()
-    }
-
-    pub fn sharing(&self) -> crate::limit::Load {
-        let (slot, len) = (Arc::clone(&self.conns.1), self.peers.len());
-        Box::new(move || {
-            let p = crate::shm::zeroed(len * size_of::<AtomicU64>())?;
-            let _ = slot.set(unsafe { std::slice::from_raw_parts(p.cast::<AtomicU64>(), len) });
-            Ok(())
-        })
+        let len = self.peers.len();
+        let p = crate::shm::zeroed(len * size_of::<AtomicU64>())?;
+        let _ = self.conns.1.set(unsafe { std::slice::from_raw_parts(p.cast::<AtomicU64>(), len) });
+        Ok(())
     }
 
     fn counts(&self) -> Vec<u64> {

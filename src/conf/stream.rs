@@ -185,6 +185,7 @@ pub(super) struct StreamLevel {
     pub responses: Option<usize>,
     pub pass: Option<SocketAddr>,
     pub pass_name: Option<String>,
+    pub pass_group: Option<String>,
     pub pass_var: Option<Vec<crate::stream_proxy::Piece>>,
     pub pass_to: Option<Vec<crate::stream_proxy::Piece>>,
     pub ret: Option<Vec<crate::stream_proxy::Piece>>,
@@ -299,7 +300,7 @@ impl Default for StreamProxyTls {
 
 impl Default for StreamLevel {
     fn default() -> StreamLevel {
-        StreamLevel { requests: 0, responses: None, pass: None, pass_name: None, pass_var: None, pass_to: None, ret: None, bind: None, proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), preread_timeout: Duration::from_secs(30), proxy_protocol_timeout: Duration::from_secs(30), ssl_handshake_timeout: Duration::from_secs(60), resolver_timeout: Duration::from_secs(30), download_rate: Vec::new(), upload_rate: Vec::new(), conn_dry_run: false, conn_log_level: 4, server_name: String::new(), names: Vec::new(), name_regexes: Vec::new(), preread: false, preread_buffer: 16384, half_close: false, buffer: 16384, nodelay: true, socket_keepalive: false, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, tls: StreamTls::default(), proxy_tls: StreamProxyTls::default(), sets: Vec::new(), real_ip_from: Vec::new(), access: Vec::new(), conn_limits: Vec::new(), error_log: Vec::new(), access_log: Vec::new(), open_log_file_cache: None, resolver: None }
+        StreamLevel { requests: 0, responses: None, pass: None, pass_name: None, pass_group: None, pass_var: None, pass_to: None, ret: None, bind: None, proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), preread_timeout: Duration::from_secs(30), proxy_protocol_timeout: Duration::from_secs(30), ssl_handshake_timeout: Duration::from_secs(60), resolver_timeout: Duration::from_secs(30), download_rate: Vec::new(), upload_rate: Vec::new(), conn_dry_run: false, conn_log_level: 4, server_name: String::new(), names: Vec::new(), name_regexes: Vec::new(), preread: false, preread_buffer: 16384, half_close: false, buffer: 16384, nodelay: true, socket_keepalive: false, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, tls: StreamTls::default(), proxy_tls: StreamProxyTls::default(), sets: Vec::new(), real_ip_from: Vec::new(), access: Vec::new(), conn_limits: Vec::new(), error_log: Vec::new(), access_log: Vec::new(), open_log_file_cache: None, resolver: None }
     }
 }
 
@@ -441,7 +442,7 @@ pub(super) struct StreamRead {
     pub runtime: StreamRuntime,
 }
 
-pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: Vec<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>, logs: StreamLogs, maps: crate::stream_proxy::Maps, cert_caches: &super::plain::BuiltCertCaches) -> Vec<Arc<crate::stream_proxy::Server>> {
+pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: Vec<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>, logs: StreamLogs, maps: crate::stream_proxy::Maps, groups: &BuiltGroups, cert_caches: &super::plain::BuiltCertCaches) -> Vec<Arc<crate::stream_proxy::Server>> {
     let conn_zones: Vec<Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>> = conn_zones.into_iter().map(Arc::new).collect();
     let logs = logs.build();
     let maps = Arc::new(maps);
@@ -450,6 +451,8 @@ pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: Vec<crate::limit:
     read.into_iter().map(|StreamRead { mut server, level, mut runtime }| {
         runtime.level.logs = level.access_log.iter().map(|&i| Arc::clone(&logs[i])).collect();
         runtime.level.maps = Arc::clone(&maps);
+        runtime.level.group = level.pass_group.as_deref().and_then(|name| named_group(groups, name)).cloned();
+        if level.pass_var.is_some() { runtime.level.groups = Arc::clone(groups) }
         server.ssl_listen = server.listen.iter().filter(|a| ssl.contains(a)).copied().collect();
         server.proxy_protocol_listen = server.listen.iter().filter(|a| proxied.contains(a)).copied().collect();
         Arc::new(server.build(level, runtime, (&conn_zones, cert_caches)))
@@ -508,6 +511,7 @@ pub(super) struct StreamUpstream {
     pub balance: crate::stream_proxy::Balance,
     pub zone: Option<(String, u64)>,
     pub resolver_timeout: Option<Duration>,
+    pub resolver: Option<(Arc<Resolver>, Duration)>,
 }
 
 impl StreamUpstream {
@@ -517,8 +521,37 @@ impl StreamUpstream {
         let mut group = crate::stream_proxy::Group::new(self.name, self.peers);
         group.balance = balance;
         group.resolving = self.resolving.into_iter().map(|(r, _)| r).collect();
-        group.zone = self.zone.map(|z| z.0).filter(|_| !group.resolving.is_empty());
+        group.resolver = self.resolver;
         group
+    }
+}
+
+pub(super) type BuiltGroups = Arc<Vec<Arc<crate::stream_proxy::Group>>>;
+
+pub(super) fn build_groups(groups: Vec<StreamUpstream>) -> BuiltGroups {
+    Arc::new(groups.into_iter().map(|plain| Arc::new(plain.build())).collect())
+}
+
+fn named_group<'a>(groups: &'a [Arc<crate::stream_proxy::Group>], name: &str) -> Option<&'a Arc<crate::stream_proxy::Group>> {
+    groups.iter().find(|g| g.name == name)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum GroupLoad {
+    Zone { group: String, at: String },
+    Resolve { group: String, zone: String, size: u64 },
+}
+
+impl GroupLoad {
+    pub(super) fn run(self, groups: &[Arc<crate::stream_proxy::Group>]) -> Result<(), String> {
+        match self {
+            GroupLoad::Zone { group, at } => named_group(groups, &group).map_or(Ok(()), |g| g.share().map_err(|m| format!("{m} in {at}"))),
+            GroupLoad::Resolve { group, zone, size } => {
+                let Some(g) = named_group(groups, &group) else { return Ok(()) };
+                let _ = g.memory.set(crate::shm::zone(&format!("stream upstream {zone}"), size).map_err(|m| format!("{m} for zone \"{zone}\""))?);
+                Ok(())
+            }
+        }
     }
 }
 
@@ -596,6 +629,11 @@ pub(super) fn stream_upstream_block(host: &dyn Host, d: &Directive, names: &[Str
 }
 
 impl Builder<'_> {
+    fn record_stream_group(&mut self, load: GroupLoad) {
+        if self.analysis { return }
+        self.journal.push(journal::Event::Load(journal::Phase::CycleEnd, journal::Load::StreamGroup(load)));
+    }
+
     pub(super) fn stream(&mut self, block: &[Directive]) -> Result<Vec<StreamRead>, String> {
         check_stream_variables(block)?;
         let maps: Vec<&Directive> = block.iter().filter(|d| d.name == "map" && stream_reads(d, STREAM)).collect();
@@ -665,8 +703,7 @@ impl Builder<'_> {
             let mut notes = self.notes();
             let plain = stream_upstream_block(host, d, &names, &mut zones, &mut notes, &mut |e| { resolver = Some(self.resolver(e)?); Ok(()) });
             self.keep(notes);
-            let plain = plain?;
-            let mut stream_resolver = None;
+            let mut plain = plain?;
             if let Some((_, at)) = plain.resolving.first() {
                 if plain.zone.is_none() { return Err(format!("resolving names at run time requires upstream \"{}\" in {at} to be in shared memory", d.args[0])) }
                 let resolver = match resolver {
@@ -676,25 +713,14 @@ impl Builder<'_> {
                 let mut resolver_timeout = plain.resolver_timeout.unwrap_or(Duration::from_secs(30));
                 if let Some(t) = block.iter().rfind(|r| r.name == "resolver_timeout").filter(|_| plain.resolver_timeout.is_none()) { resolver_timeout = millis(&t.args[0]).map_err(|m| format!("{m} in {}", t.at))? }
                 let Some(resolver) = resolver else { return Err(format!("no resolver defined to resolve names at run time in upstream \"{}\" in {at}", d.args[0])) };
-                stream_resolver = Some((resolver, resolver_timeout));
+                plain.resolver = Some((resolver, resolver_timeout));
             }
-            let shared = plain.zone.is_some();
-            let mut group = plain.build();
-            if shared && !self.analysis {
-                let (load, at) = (group.sharing(), d.at.clone());
-                self.record_shm()(Box::new(move || load().map_err(|m| format!("{m} in {at}"))));
-            }
-            group.resolver = stream_resolver;
-            self.stream_groups.push(Arc::new(group));
+            if plain.zone.is_some() { self.record_stream_group(GroupLoad::Zone { group: plain.name.clone(), at: d.at.clone() }) }
+            self.stream_groups.push(plain);
         }
         if let Some(name) = zones.iter().find(|(_, size)| **size == 0).map(|z| z.0) { return Err(format!("zero size shared memory zone \"{name}\"")) }
-        let remembering: Vec<_> = self.stream_groups.iter().filter(|_| !self.analysis).filter_map(|g| g.zone.as_ref().and_then(|z| zones.get_key_value(z)).map(|(name, size)| (Arc::clone(&g.memory), name.clone(), *size))).collect();
-        for (slot, name, size) in remembering {
-            self.record_shm()(Box::new(move || {
-                let _ = slot.set(crate::shm::zone(&format!("stream upstream {name}"), size).map_err(|m| format!("{m} for zone \"{name}\""))?);
-                Ok(())
-            }));
-        }
+        let remembering: Vec<_> = self.stream_groups.iter().filter(|g| !g.resolving.is_empty()).filter_map(|g| g.zone.as_ref().map(|(zone, _)| GroupLoad::Resolve { group: g.name.clone(), zone: zone.clone(), size: zones[zone] })).collect();
+        for load in remembering { self.record_stream_group(load) }
         let geoip = crate::geoip::parse(&block.iter().filter(|d| d.name.starts_with("geoip_") && stream_reads(d, STREAM)).cloned().collect::<Vec<_>>());
         let top = crate::stream_proxy::Server { error_log: self.errors.clone(), ..crate::stream_proxy::Server::default() };
         let (top, top_plain) = self.stream_level(block, STREAM, Context::Stream, top, StreamLevel::default())?;
@@ -786,13 +812,13 @@ impl Builder<'_> {
             let at = |m: String| format!("{m} in {}", d.at);
             match d.name.as_str() {
                 "proxy_pass" if d.args[0].contains('$') => match crate::stream_proxy::template_with(&d.args[0], &self.stream_maps) {
-                    Ok(pieces) => { p.pass_var = Some(pieces); s.groups = Arc::new(self.stream_groups.clone()) }
+                    Ok(pieces) => p.pass_var = Some(pieces),
                     Err(name) => self.unimplemented_stream(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
                 },
                 "proxy_pass" => {
                     p.pass_name = Some(d.args[0].clone());
                     match self.stream_groups.iter().find(|g| g.name.eq_ignore_ascii_case(&d.args[0])) {
-                        Some(group) => s.group = Some(group.clone()),
+                        Some(group) => p.pass_group = Some(group.name.clone()),
                         None if d.args[0].rsplit_once(':').is_some_and(|(name, _)| self.stream_groups.iter().any(|g| g.name.eq_ignore_ascii_case(name))) => {
                             let (name, port) = d.args[0].rsplit_once(':').unwrap_or_default();
                             return Err(at(port_refused(self.written(name), port)));
