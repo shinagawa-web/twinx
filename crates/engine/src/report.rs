@@ -195,6 +195,11 @@ mod tests {
             ("stream {\nserver {\nlisten 9000;\nreturn a;\naccess_log a.log main;\n}\n}", "unknown log format \"main\"", 5),
             ("stream {\ninclude missing.conf;\nupstream u {\n}\n}", "no servers are inside upstream", 3),
             ("stream {\nserver {\nlisten 9000;\nproxy_pass nosuch;\n}\n}", "no port in upstream \"nosuch\"", 4),
+            ("http {\nserver {\nlisten 443 ssl;\nlisten 443 quic;\n}\n}", NO_CERTIFICATE, 2),
+            ("stream {\nserver {\nlisten 443 ssl;\nlisten 443 udp;\nreturn a;\n}\n}", NO_CERTIFICATE, 2),
+            ("http {\ninclude missing.conf;\nupstream u {\n}\n}", "no servers are inside upstream", 3),
+            ("http {\ninclude missing.conf;\nupstream u {\nserver 127.0.0.1:1 backup;\n}\n}", "no servers in upstream \"u\"", 3),
+            ("http {\nserver {\nlisten 80;\nproxy_cache z;\nlocation / {\ninclude missing.conf;\n}\n}\n}", "\"proxy_cache\" zone \"z\" is unknown", 4),
         ] {
             let report = checked(&format!("{text}\nevents {{ }}\n"), vec![("/c/site.conf", "server {\nlisten 443 ssl;\n}\n")]);
             let file = if text.contains("site.conf") { "/c/site.conf" } else { "/c/t.conf" };
@@ -224,10 +229,44 @@ mod tests {
             ("events { }\nhttp {\nserver {\nlisten 443 quic;\nssl_reject_handshake on;\n}\nserver {\nlisten 443 ssl;\nssl_certificate a.crt;\nssl_certificate_key a.key;\n}\nserver {\nlisten 443 ssl;\nserver_name b;\n}\n}", NO_CERTIFICATE),
             ("mail {\nauth_http 127.0.0.1:1;\ninclude missing.conf;\nserver {\nlisten 993 ssl;\n}\n}", NO_CERTIFICATE),
             ("mail {\nauth_http 127.0.0.1:1;\nserver {\nlisten 993 ssl;\nssl_certificate a.crt;\ninclude missing.conf;\n}\n}", "no \"ssl_certificate_key\" is defined for certificate \"/c/a.crt\""),
+            ("events { }\nhttp {\nupstream u {\ninclude missing.conf;\n}\n}", "no servers are inside upstream"),
+            ("upstream u {\nserver 127.0.0.1:1 backup;\ninclude missing.conf;\n}", "no servers in upstream \"u\""),
+            ("events { }\nhttp {\ninclude missing.conf;\nserver {\nlisten 80;\nproxy_cache z;\n}\n}", "\"proxy_cache\" zone \"z\" is unknown"),
+            ("events { }\nhttp {\ninclude missing.conf;\nfastcgi_cache z;\nserver {\nlisten 80;\n}\n}", "\"fastcgi_cache\" zone \"z\" is unknown"),
+            ("listen 80;\nscgi_cache z;\nlocation / {\n}", "\"scgi_cache\" zone \"z\" is unknown"),
+            ("uwsgi_cache z;\nserver {\nlisten 80;\n}", "\"uwsgi_cache\" zone \"z\" is unknown"),
         ] {
             let report = checked(text, vec![("/c/given.conf", "include missing.conf;\n")]);
             assert_eq!((report.refused, &report.error, noted(&report)), (false, &None, vec![what]), "{text}");
         }
+    }
+
+    #[test]
+    fn a_certificate_key_is_missing_for_sure_only_when_no_unread_file_can_hold_it() {
+        let what = "no \"ssl_certificate_key\" is defined for certificate \"a.crt\"";
+        for (text, at) in [
+            ("events { }\nhttp {\nserver {\nlisten 443 ssl;\nssl_certificate a.crt;\nlocation / {\ninclude missing.conf;\n}\n}\n}", None),
+            ("stream {\nserver {\nlisten 443 ssl;\nreturn a;\nssl_certificate a.crt;\n}\n}", None),
+            ("events { }\nhttp {\ninclude missing.conf;\nserver {\nlisten 443 ssl;\nssl_certificate a.crt;\n}\n}", Some("/c/t.conf:6")),
+            ("events { }\nhttp {\nssl_certificate a.crt;\nserver {\nlisten 443 ssl;\ninclude missing.conf;\n}\nserver {\nlisten 8443 ssl;\n}\n}", Some("/c/t.conf:3")),
+            ("listen 443 ssl;\nssl_certificate a.crt;\nlocation / {\n}", Some("/c/t.conf:2")),
+            ("stream {\ninclude missing.conf;\nserver {\nlisten 443 ssl;\nreturn a;\nssl_certificate a.crt;\n}\n}", Some("/c/t.conf:6")),
+        ] {
+            let report = checked(text, Vec::new());
+            let notes: Vec<String> = report.notes.iter().filter(|n| n.what == what).map(|n| n.at.clone()).collect();
+            match at {
+                None => assert_eq!((report.refused, report.error.map(|e| e.message), notes), (true, Some(what.to_string()), Vec::new()), "{text}"),
+                Some(at) => assert_eq!((report.refused, report.error, notes), (false, None, vec![at.to_string()]), "{text}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_certain_missing_certificate_in_stream_is_refused_after_an_uncertain_one() {
+        let text = "stream {\nserver {\nlisten 443 ssl;\nreturn a;\nssl_certificate a.crt;\nssl_certificate_key a.key;\n}\nserver {\nlisten 443 udp default_server;\nlisten 443 ssl;\nserver_name b;\nreturn a;\n}\nserver {\nlisten 8443 ssl;\nreturn a;\n}\n}";
+        let report = checked(text, Vec::new());
+        assert_eq!((report.refused, report.error), (true, Some(said(NO_CERTIFICATE, "/c/t.conf", 14))));
+        assert_eq!(report.notes.iter().filter(|n| n.what == NO_CERTIFICATE).map(|n| n.at.as_str()).collect::<Vec<_>>(), ["/c/t.conf:8"]);
     }
 
     #[test]

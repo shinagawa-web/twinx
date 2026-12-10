@@ -674,7 +674,7 @@ impl Builder<'_> {
             let used = certified || level.tls.reject_handshake;
             if let Some(cert) = level.tls.certificates.last().filter(|_| level.tls.keys.len() < level.tls.certificates.len()) {
                 if self.analysis && !self.all_read(&[Context::Stream, Context::StreamServer]) {
-                    ssl::note_keyless(self, [block, inner], (level.tls.certificates.len() - 1, cert), &mut inherited)
+                    ssl::note_keyless(self, [block, inner], (level.tls.certificates.len() - 1, cert.as_path()), &mut inherited)
                 } else {
                     self.stream_tls(ssl::Load::Refused { error: format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", cert.strip_prefix(self.prefix).unwrap_or(cert).display()) })
                 }

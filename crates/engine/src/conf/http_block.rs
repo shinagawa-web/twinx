@@ -151,7 +151,7 @@ impl Builder<'_> {
             let mut inherited = false;
             for (s, d) in servers.iter().zip(block.iter().filter(|d| d.name == "server")) {
                 let n = s.level.ssl_certificate_key.len();
-                if let Some(cert) = s.level.ssl_certificate.get(n) { ssl::note_keyless(self, [block, d.block.as_deref().unwrap_or_default()], (n, cert), &mut inherited) }
+                if let Some(cert) = s.level.ssl_certificate.get(n) { ssl::note_keyless(self, [block, d.block.as_deref().unwrap_or_default()], (n, cert.as_path()), &mut inherited) }
             }
         }
         certified(self, block, &servers)?;
