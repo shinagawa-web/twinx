@@ -37,7 +37,7 @@ my @plain = (
 my @upload = (
 	[ 'slow upload', 'good', [ qw/a b c d LAST/ ], $ok, 3, 8 ],
 	[ 'slow upload, no answer', 'mute', [ qw/a b c LAST/ ], $late, 3.9, 8, $head ],
-	[ 'answer during the upload', 'early', [ qw/a b LAST/ ], $ok, 0, 8 ],
+	[ 'answer during the upload', 'early', [ qw/a LAST/ ], $ok, 0, 8 ],
 );
 
 my @rows = map { my $p = $_; map { [ $p, '', @$_ ] } @plain, $p eq 'memcached' ? () : @upload }
@@ -126,7 +126,7 @@ $locations    }
 END
 
 my @daemons = ((map { [ port($port{$_}), $_, '' ] } @protocols),
-	[ port(8086), 'proxy', 'early' ], [ port(8087), 'fastcgi', 'early' ]);
+	[ port(8086), 'proxy', 'once' ], [ port(8087), 'fastcgi', 'once' ]);
 
 $t->run_daemon(\&daemon, @$_, $step) for @daemons;
 $t->plan(2 * @requests + grep { $_->[7] } @requests)->run();
@@ -275,7 +275,8 @@ sub answer {
 		$c->syswrite($piece) or return;
 	}
 
-	drain($c, \$got, undef, 3);
+	drain($c, \$got, qr/LAST/, 1.2) if $mode eq 'early';
+	drain($c, \$got, undef, 0.3);
 }
 
 sub drain {
