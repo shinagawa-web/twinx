@@ -89,7 +89,7 @@ like(said($t, "server { $first $cert $cipher } server { $second }"),
 	$bad_cipher, 'a cipher wins over a later server without certificate');
 
 my $reject = 'ssl_reject_handshake on;';
-my $plain = 'listen 127.0.0.1:8443 ssl;';
+my $plain = 'listen 127.0.0.1:8446 ssl;';
 
 like(said($t, "server { $first $reject }", "server { $plain $reject }"),
 	qr/test is successful/, 'ssl_reject_handshake without certificate');
@@ -159,6 +159,7 @@ stream {
 }
 
 http {
+    %%TEST_GLOBALS_HTTP%%
     $http
 }
 EOF

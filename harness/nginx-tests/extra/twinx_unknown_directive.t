@@ -45,6 +45,7 @@ events {
     # events
 }
 http {
+    %%TEST_GLOBALS_HTTP%%
     # http
     upstream u {
         server 127.0.0.1:8081;
