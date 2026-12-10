@@ -2198,7 +2198,7 @@ async fn send_within(to: &mut Stream, mut data: &[u8], wait: Duration) -> std::i
     Ok(())
 }
 
-async fn stream_stdin(u: &mut Unread, client: &mut Stream, to: &mut Stream, max: u64) -> std::io::Result<()> {
+async fn stream_stdin(u: &mut Unread, client: &mut Stream, to: &mut Stream, max: u64, send: Duration) -> std::io::Result<()> {
     let (mut buf, wait) = (vec![0u8; 16384], u.wait);
     if let Some((raw, sent)) = &mut u.chunked {
         loop {
@@ -2206,7 +2206,7 @@ async fn stream_stdin(u: &mut Unread, client: &mut Stream, to: &mut Stream, max:
             let mut out = Vec::new();
             crate::fastcgi::stdin(&data[*sent..], used.is_some(), &mut out);
             *sent = data.len();
-            tokio::io::AsyncWriteExt::write_all(to, &out).await?;
+            send_within(to, &out, send).await?;
             if let Some(used) = used { u.rest = raw.split_off(used); u.chunked = None; return Ok(()) }
             let Some(got) = within(wait, client.read(&mut buf)).await else { u.cut = true; return Err(std::io::ErrorKind::TimedOut.into()) };
             let got = got?;
@@ -2220,16 +2220,16 @@ async fn stream_stdin(u: &mut Unread, client: &mut Stream, to: &mut Stream, max:
         let got = tokio::select! {
             biased;
             got = within(wait, client.read(&mut buf[..u.left.clamp(1, 16384) as usize])) => match got { Some(got) => got?, None => { u.cut = true; return Err(std::io::ErrorKind::TimedOut.into()) } },
-            () = std::future::ready(()), if waiting => { tokio::io::AsyncWriteExt::write_all(to, &std::mem::take(&mut out)).await?; continue }
+            () = std::future::ready(()), if waiting => { send_within(to, &std::mem::take(&mut out), send).await?; continue }
         };
         if got == 0 && u.left == 0 { break }
         if got == 0 || u.left == 0 { return Err(std::io::ErrorKind::InvalidData.into()) }
         u.left -= got as u64;
         crate::fastcgi::stdin(&buf[..got], u.left == 0 && !streamed, &mut out);
-        if u.left > 0 || !streamed { tokio::io::AsyncWriteExt::write_all(to, &std::mem::take(&mut out)).await? }
+        if u.left > 0 || !streamed { send_within(to, &std::mem::take(&mut out), send).await? }
     }
     crate::fastcgi::stdin(&[], streamed, &mut out);
-    tokio::io::AsyncWriteExt::write_all(to, &out).await
+    send_within(to, &out, send).await
 }
 
 fn header_params(headers: &[(String, String)], hidden: &[&str]) -> Vec<(String, Vec<u8>)> {
@@ -2364,26 +2364,29 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
                 return gave(if late { 504 } else { 502 }, &addrs)
             }
         } };
-        let (mut buf, mut out, mut chunk, mut caught, mut headed, mut big) = (Vec::new(), Vec::new(), vec![0; 16384], false, false, false);
+        let (mut buf, mut out, mut chunk, mut caught, mut headed, mut big, mut late) = (Vec::new(), Vec::new(), vec![0; 16384], false, false, false, false);
         let (started, mut received) = (Instant::now(), 0usize);
         let read = async {
             send_within(&mut s.stream, &req, level.fastcgi_send_timeout).await?;
-            if let (Some(u), Some(c)) = (unread.as_mut().filter(|_| streams), feeding.as_deref_mut()) { stream_stdin(u, c, &mut s.stream, level.max_body).await? }
+            if let (Some(u), Some(c)) = (unread.as_mut().filter(|_| streams), feeding.as_deref_mut()) { stream_stdin(u, c, &mut s.stream, level.max_body, level.fastcgi_send_timeout).await? }
+            let mut asked = Instant::now();
             loop {
                 while let Some((kind, content, total)) = crate::fastcgi::next(&buf) {
                     if kind == crate::fastcgi::STDOUT { out.extend_from_slice(&buf[content.clone()]); }
                     if kind == crate::fastcgi::STDERR { log_at(level, r, "error", &format!("FastCGI sent in stderr: \"{}\" while reading response header from upstream", String::from_utf8_lossy(&buf[content.clone()]).trim_end()), &url); }
                     caught = kind == crate::fastcgi::STDERR && level.fastcgi_catch_stderr.iter().any(|c| buf[content.clone()].windows(c.len()).any(|w| w == c.as_bytes()));
-                    if caught { return Ok(false) }
+                    if caught { return Ok::<bool, std::io::Error>(false) }
                     buf.drain(..total);
                     if kind == crate::fastcgi::END_REQUEST { return Ok(true) }
                 }
                 let head = crate::fastcgi::head(&out);
                 big = head.as_ref().map_or(out.len(), |h| h.1) + 8 > level.fastcgi_buffer_size;
                 if big { return Ok(false) }
+                if head.is_some() { asked = Instant::now(); }
                 headed = head.is_some_and(|h| pipes || unbuffered(&h.0));
                 if headed { return Ok(false) }
-                let n = s.stream.read(&mut chunk).await?;
+                let Some(n) = crate::stream::within(Some(level.fastcgi_read_timeout.saturating_sub(asked.elapsed())), s.stream.read(&mut chunk)).await else { late = true; return Ok(false) };
+                let n = n?;
                 if n == 0 { return Ok(false) }
                 buf.extend_from_slice(&chunk[..n]);
                 received += n;
@@ -2391,8 +2394,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
             }
         };
         let gone = async { match watching { Some(c) => crate::stream::gone(c).await, None => std::future::pending().await } };
-        let read = tokio::time::timeout(level.fastcgi_read_timeout, read);
-        let Some(read) = (tokio::select! { biased; () = gone => None, read = read => Some(read) }) else {
+        let Some(ended) = (tokio::select! { biased; () = gone => None, ended = read => Some(ended) }) else {
             if let Some(why) = watching.and_then(|c| client_gone(c, READING_HEAD)) { log_at(level, r, "info", &why, &url) }
             return Response { status: 499, upstream_addr: Some(addrs.join(", ")), ..Response::default() };
         };
@@ -2400,7 +2402,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
             r.shared.timedout.store(true, Ordering::Relaxed);
             return Response { status: 408, upstream_addr: Some(addrs.join(", ")), ..Response::default() };
         }
-        let Ok(ended): Result<std::io::Result<bool>, _> = read else { log_at(level, r, "error", &format!("{TIMED_OUT} while {READING_HEAD}"), &format!("fastcgi://{}", up.peers[i].addr)); timed = true; disabled(true); fail("timeout"); if next("timeout", true) { continue } return gave(504, &addrs) };
+        if late { log_at(level, r, "error", &format!("{TIMED_OUT} while {READING_HEAD}"), &format!("fastcgi://{}", up.peers[i].addr)); timed = true; disabled(true); fail("timeout"); if next("timeout", true) { continue } return gave(504, &addrs) }
         if ended.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::TimedOut) { log_at(level, r, "error", &format!("{TIMED_OUT} while {SENDING}"), &format!("fastcgi://{}", up.peers[i].addr)); timed = true; disabled(true); fail("timeout"); if next("timeout", true) { continue } return gave(504, &addrs) }
         let big = big || crate::fastcgi::head(&out).is_some_and(|h| h.1 + 8 > level.fastcgi_buffer_size);
         let head = crate::fastcgi::head(&out).filter(|_| ended.is_ok() && !caught && !big);
@@ -2520,8 +2522,11 @@ async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
         }
         let (mut buf, mut chunk) = (Vec::new(), vec![0; 16384]);
         let read = async {
+            let mut asked = Instant::now();
             loop {
-                let (head_length, wanted) = match crate::memcached::head(&buf, &key) {
+                let head = crate::memcached::head(&buf, &key);
+                if head.is_some() { asked = Instant::now(); }
+                let (head_length, wanted) = match head {
                     Some(crate::memcached::Head::Value { at, .. }) if r.method == "HEAD" => (at, at),
                     Some(crate::memcached::Head::Value { length, at, .. }) => (at, at + length + crate::memcached::TRAILER.len()),
                     Some(crate::memcached::Head::NotFound { at }) => (at, 0),
@@ -2529,17 +2534,18 @@ async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
                     None => (buf.len() + 1, usize::MAX),
                 };
                 if head_length > level.memcached_buffer_size { return Err(std::io::Error::other(BIG_HEADER)) }
-                if buf.len() >= wanted { return Ok(true) }
-                let n = s.stream.read(&mut chunk).await?;
-                if n == 0 { return Ok::<bool, std::io::Error>(false) }
+                if buf.len() >= wanted { return Ok(Some(true)) }
+                let Some(n) = crate::stream::within(Some(read_timeout.saturating_sub(asked.elapsed())), s.stream.read(&mut chunk)).await else { return Ok(None) };
+                let n = n?;
+                if n == 0 { return Ok::<Option<bool>, std::io::Error>(Some(false)) }
                 buf.extend_from_slice(&chunk[..n]);
             }
         };
-        let ended = match tokio::time::timeout(read_timeout, read).await {
-            Ok(Err(e)) if e.to_string() == BIG_HEADER => { log_at(level, r, "error", &format!("{BIG_HEADER} while {READING_HEAD}"), &url); disabled(true); if more && next("invalid_response") { continue } return special(502) }
-            Ok(Ok(ended)) => ended,
-            Ok(Err(_)) => false,
-            Err(_) => { log_at(level, r, "error", &format!("{TIMED_OUT} while {READING_HEAD}"), &format!("memcached://{addr}")); timed = true; disabled(true); if more && next("timeout") { continue } return special(504) }
+        let ended = match read.await {
+            Err(e) if e.to_string() == BIG_HEADER => { log_at(level, r, "error", &format!("{BIG_HEADER} while {READING_HEAD}"), &url); disabled(true); if more && next("invalid_response") { continue } return special(502) }
+            Ok(Some(ended)) => ended,
+            Err(_) => false,
+            Ok(None) => { log_at(level, r, "error", &format!("{TIMED_OUT} while {READING_HEAD}"), &format!("memcached://{addr}")); timed = true; disabled(true); if more && next("timeout") { continue } return special(504) }
         };
         match crate::memcached::head(&buf, &key) {
             None => { log_at(level, r, "error", "upstream prematurely closed connection while reading response header from upstream", &url); disabled(true); if more && next("error") { continue } return special(502) }
@@ -2934,19 +2940,35 @@ fn decimal(space: &mut [u8; 20], mut n: u64) -> &str {
 }
 
 async fn tunnel(client: &mut Stream, mut up: Stream, ahead: &[u8], (read, send): (Option<Duration>, Option<Duration>)) -> usize {
-    let mut passed = 0;
+    let (mut passed, last) = (0, std::cell::Cell::new(Some(Instant::now())));
     {
         let ((mut from_client, mut to_client), (mut from_up, mut to_up)) = (tokio::io::split(&mut *client), tokio::io::split(&mut up));
         let upward = async {
             let mut buf = vec![0u8; 16384];
             if !write_all(&mut to_up, ahead, None).await { return }
-            while let Some(Ok(n @ 1..)) = within(read, from_client.read(&mut buf)).await { if !write_all(&mut to_up, &buf[..n], None).await { return } }
+            while let Ok(n @ 1..) = from_client.read(&mut buf).await {
+                if last.get().is_some() { last.set(Some(Instant::now())); }
+                if !write_all(&mut to_up, &buf[..n], None).await { return }
+            }
         };
         let downward = async {
             let mut buf = vec![0u8; 16384];
-            while let Some(Ok(n @ 1..)) = within(read, from_up.read(&mut buf)).await { if !write_all(&mut to_client, &buf[..n], send).await { return } passed += n; }
+            while let Ok(n @ 1..) = from_up.read(&mut buf).await {
+                last.set(None);
+                if !write_all(&mut to_client, &buf[..n], send).await { return }
+                passed += n;
+                last.set(Some(Instant::now()));
+            }
         };
-        tokio::select! { () = upward => {} () = downward => {} }
+        let silent = async {
+            let Some(time) = read else { return std::future::pending().await };
+            loop {
+                let left = last.get().map_or(time, |at| time.saturating_sub(at.elapsed()));
+                if left.is_zero() { return }
+                tokio::time::sleep(left).await;
+            }
+        };
+        tokio::select! { () = upward => {} () = downward => {} () = silent => {} }
     }
     client.close();
     up.close();
@@ -4780,7 +4802,7 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
         let state = conn.slot.as_ref().map(|slot| { let e = slot.lock().unwrap(); (e.sent, e.moved) });
         let left = |from: Instant, time: Option<Duration>| time.map(|t| t.saturating_sub(from.elapsed()));
         match state {
-            None => (wait, READING_HEAD),
+            None => (left(passed, wait), READING_HEAD),
             Some((Some(at), _)) => (left(at, wait), READING_HEAD),
             Some((None, moved)) => (left(moved.map_or(passed, |m| m.max(passed)), send), SENDING),
         }
@@ -10462,7 +10484,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let ((mut client, mut out), (mut to, mut up)) = (pair().await, pair().await);
             out.write_all(b"c\r\n3\r\nabc\r\n0\r\n\r\nNEXT").await.unwrap();
             let mut u = Unread { left: 0, chunked: Some((b"2\r\nxy\r\n2\r\nz".to_vec(), 3)), rest: Vec::new(), cut: false, wait: None };
-            stream_stdin(&mut u, &mut client, &mut to, 100).await.unwrap();
+            stream_stdin(&mut u, &mut client, &mut to, 100, Duration::from_secs(5)).await.unwrap();
             drop(to);
             let mut got = Vec::new();
             up.read_to_end(&mut got).await.unwrap();
@@ -10470,7 +10492,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             crate::fastcgi::stdin(b"cabc", true, &mut want);
             assert_eq!((got, u.rest.as_slice(), u.chunked.is_none()), (want, &b"NEXT"[..], true));
             let mut u = Unread { left: 0, chunked: Some((b"zz\r\n".to_vec(), 0)), rest: Vec::new(), cut: false, wait: None };
-            assert!(stream_stdin(&mut u, &mut client, &mut pair().await.0, 100).await.is_err());
+            assert!(stream_stdin(&mut u, &mut client, &mut pair().await.0, 100, Duration::from_secs(5)).await.is_err());
         });
     }
 
@@ -10489,7 +10511,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
                     o.write_all(more).await.unwrap();
                     drop(o);
                 };
-                let (done, ()) = tokio::join!(stream_stdin(&mut u, &mut client, &mut to, 100), writes);
+                let (done, ()) = tokio::join!(stream_stdin(&mut u, &mut client, &mut to, 100, Duration::from_secs(5)), writes);
                 drop(to);
                 let mut got = Vec::new();
                 up.read_to_end(&mut got).await.unwrap();
