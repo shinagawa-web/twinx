@@ -38,7 +38,7 @@ pub enum Event {
 
 impl Load {
     fn check(self, trials: &mut zone::Trials<'_>, notes: &mut Vec<crate::config::Note>) -> Result<(), String> {
-        let mut missing = |directive: &str, path: &Path, at: String| notes.push(crate::config::Note { at, what: crate::config::not_given(directive, path) });
+        let mut missing = |directive: &str, path: &Path, at: String| notes.push(crate::config::Note::new(at, crate::config::not_given(directive, path)));
         match self {
             Load::Tls(ssl::Load::OcspZone { name, size, at }) => trials.ocsp(name, size, &at),
             Load::Tls(l) => l.check(),

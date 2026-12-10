@@ -143,7 +143,7 @@ impl Builder<'_> {
         let analysis = self.analysis;
         let at_end = |e: String| if analysis { e } else { format!("{e} in {end}") };
         if servers.iter().any(|s| s.level.large_header_buffers.1 < s.level.connection_pool) { return Err(at_end("the \"large_client_header_buffers\" size must be equal to or greater than \"connection_pool_size\"".into())) }
-        certified(self, &servers, &block.iter().filter(|d| d.name == "server").map(|d| d.at.as_str()).collect::<Vec<_>>())?;
+        certified(self, block, &servers)?;
         let tls: HashSet<&Socket> = servers.iter().flat_map(|s| &s.ssl).collect();
         servers.iter().filter(|s| s.listen.iter().any(|a| tls.contains(a))).try_for_each(|s| small_ssl_buffer(self, &s.level))?;
         let given = |block: &[Directive], name| block.iter().any(|d| d.name == name);

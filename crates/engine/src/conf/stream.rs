@@ -627,6 +627,10 @@ impl Builder<'_> {
             let plain = stream_upstream_block(host, d, &names, &mut zones, &mut notes, &mut |e| { resolver = Some(self.resolver(e)?); Ok(()) });
             self.keep(notes);
             let mut plain = plain?;
+            if self.analysis && !d.block.iter().flatten().any(|e| e.name == "server") {
+                let what = "no servers are inside upstream";
+                self.note_refusal(&d.end, what.into(), what.into(), self.all_read(&["stream/upstream"]));
+            }
             if let Some((_, at)) = plain.resolving.first() {
                 block.iter().filter(|r| ["resolver", "resolver_timeout"].contains(&r.name.as_str())).try_for_each(|r| self.check(r, STREAM))?;
                 if plain.zone.is_none() { return Err(format!("resolving names at run time requires upstream \"{}\" in {at} to be in shared memory", d.args[0])) }
@@ -701,13 +705,16 @@ impl Builder<'_> {
             servers.push(StreamRead { server: plain, level });
             ats.push(&d.at);
         }
+        let one_default = !ssl::listens_on_a_name(block) || !servers.iter().any(|s| !s.level.tls.certificates.is_empty() || s.level.tls.reject_handshake);
+        let certain = one_default && self.all_read(&["stream", "stream/server"]);
         let listening: HashMap<&Socket, Vec<usize>> = by_address(servers.iter().map(|s| &s.server.listen[..])).into_iter().collect();
         for (addr, _) in by_address(servers.iter().map(|s| &s.server.ssl_listen[..])) {
             let mut on = listening[addr].iter().map(|&i| (&servers[i], &ats[i]));
             let default = on.clone().find(|(s, _)| s.server.defaults.contains(addr)).or_else(|| on.clone().next());
             let Some(default) = default.filter(|(s, _)| s.level.tls.certificates.is_empty()) else { continue };
             if let Some((_, at)) = if default.0.level.tls.reject_handshake { on.find(|(s, _)| s.level.tls.certificates.is_empty() && !s.level.tls.reject_handshake) } else { Some(default) } {
-                self.stream_tls(ssl::Load::Refused { error: format!("no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in {at}") });
+                let what = "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive";
+                if self.analysis && !certain { self.note(at, what.into()) } else { self.stream_tls(ssl::Load::Refused { error: format!("{what} in {at}") }) }
                 break
             }
         }

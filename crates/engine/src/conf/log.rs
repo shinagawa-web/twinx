@@ -228,8 +228,10 @@ impl Builder<'_> {
     pub fn stream_access_log(&mut self, args: &[String], at: &str) -> Result<Option<usize>, Result<String, String>> {
         let Some(name) = args.get(1) else { return Err(Err("log format is not specified".into())) };
         if !self.stream_logs.formats.contains_key(name) {
-            if self.analysis { return Ok(None) }
-            return Err(Err(format!("unknown log format \"{name}\"")));
+            let what = format!("unknown log format \"{name}\"");
+            if !self.analysis { return Err(Err(what)) }
+            self.note_refusal(at, what.clone(), what, self.all_read(&["stream"]));
+            return Ok(None);
         }
         let LogParameters { buffer, gzip, condition } = log_parameters(args).map_err(Err)?;
         let template = |v: &str| crate::piece::template_with(v, &self.stream_maps).map_err(Ok);
@@ -251,8 +253,9 @@ impl Builder<'_> {
     fn access_log(&mut self, args: &[String], at: &str) -> Result<usize, String> {
         let mut name = args.get(1).map_or("combined", |n| n.as_str());
         if !self.formats.contains_key(name) {
-            if !self.analysis { return Err(format!("unknown log format \"{name}\"")) }
-            self.note(at, format!("unknown log format \"{name}\", read as \"combined\""));
+            let what = format!("unknown log format \"{name}\"");
+            if !self.analysis { return Err(what) }
+            self.note_refusal(at, format!("{what}, read as \"combined\""), what, self.all_read(&["http"]));
             name = "combined";
         }
         let LogParameters { buffer, gzip, condition } = log_parameters(args)?;

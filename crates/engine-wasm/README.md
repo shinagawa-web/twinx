@@ -27,6 +27,8 @@ const answer = check({ "nginx.conf": text, "conf.d/site.conf": site }, "nginx.co
 
 The check sees only the given files. It has no DNS, users or groups, and it does not try to allocate shared memory zones. A file, host name or user it would need becomes a note that starts with `not checked:`, `include "..." not read:` or `host "..." not resolved`, not an error.
 
+A missing `ssl_certificate` for `listen ... ssl` or an unknown log format is an error in a main file, and only a note when an `include` that was not read could hold it or when `wrapped` is `true`. `explain` answers for such a file and gives it as a note.
+
 ## The answer of `explain`
 
 `explain(files, main, request)` says which server and location take a request, why, and the settings in force there.

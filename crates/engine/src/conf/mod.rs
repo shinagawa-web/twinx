@@ -7,7 +7,7 @@ use std::time::Duration;
 use crate::addr::{Socket, socket_addrs, url_error};
 pub use crate::addr::{addresses, host_port, local_addr, unix_url};
 use crate::check::{DATA_BLOCKS, defined_variable, inner_context, note_inside, note_unread};
-use crate::config::Directive;
+use crate::config::{Directive, Note, NoteKind};
 use crate::cookie::{cookie_flags, cookie_rewrite};
 pub use crate::cookie::{COOKIE_FLAGS, CookieFlags, CookiePattern, CookieRewrite};
 use crate::directive_checks::{Refusal, nginx_has, nginx_takes};
@@ -596,7 +596,7 @@ pub struct Builder<'a> {
     prefix: &'a Path,
     host: &'a dyn Host,
     analysis: bool,
-    unread: bool,
+    unread: Vec<String>,
     notes: std::cell::RefCell<crate::config::Notes>,
     formats: HashMap<String, Format>,
     logs: log::Logs,
@@ -731,7 +731,7 @@ pub fn accept(main: &[Directive], prefix: &Path, host: &dyn Host, mut notes: Vec
 pub fn note_unprovided(main: &[Directive], names: Vec<String>, notes: &mut Vec<crate::config::Note>) {
     for name in names {
         let at = first_use(main, &name).or_else(|| main.first().map(|d| d.at.as_str())).unwrap_or_default().to_string();
-        notes.push(crate::config::Note { at, what: format!("the value of ${name} is not known: twinx does not provide it") });
+        notes.push(crate::config::Note::new(at, format!("the value of ${name} is not known: twinx does not provide it")));
     }
 }
 
@@ -745,7 +745,7 @@ pub fn first_use<'a>(block: &'a [Directive], name: &str) -> Option<&'a str> {
 }
 
 pub fn unread_includes(notes: &[crate::config::Note]) -> bool {
-    notes.iter().any(|n| n.what.starts_with("include \"") && n.what.contains("\" not read: "))
+    notes.iter().any(|n| matches!(n.kind, NoteKind::Unread { .. }))
 }
 
 pub fn hand(kept: Option<&mut Vec<crate::config::Note>>, notes: crate::config::Notes) {
@@ -790,7 +790,7 @@ pub fn read(main: &[Directive], prefix: &Path, host: &dyn Host, kept: Option<&mu
     let mut skips = Skips::new();
     let mut user = Vec::new();
     let analysis = kept.is_some();
-    let unread = kept.as_deref().is_some_and(|n| unread_includes(n));
+    let unread = kept.as_deref().into_iter().flatten().filter_map(|n| if let NoteKind::Unread { inside } = &n.kind { Some(inside.clone()) } else { None }).collect();
     let mut notes = if analysis { crate::config::Notes::taking() } else { crate::config::Notes::default() };
     let main = if analysis {
         match skip_unimplemented(main, Some(Context::Main), &mut skips, &mut user, &mut notes) {
@@ -909,7 +909,7 @@ pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut
                 config.conflicts.extend(proxy_pass_slashes(block));
                 if b.analysis { config.conflicts.extend(location_order(block)) }
                 config.conflicts.extend(skipped_try_files(block));
-                if b.analysis { let mut notes = b.notes(); config.conflicts.extend(fastcgi_traps(block, &b.skips, b.unread, &mut notes)); b.keep(notes) }
+                if b.analysis { let mut notes = b.notes(); config.conflicts.extend(fastcgi_traps(block, &b.skips, !b.unread.is_empty(), &mut notes)); b.keep(notes) }
             }
             "mail" => {
                 b.mails = b.mail(d.block.as_deref().unwrap_or_default())?;
@@ -1106,7 +1106,16 @@ impl Builder<'_> {
     }
 
     fn keep(&self, notes: crate::config::Notes) {
-        for n in notes.into_vec() { self.note(&n.at, n.what) }
+        for n in notes.into_vec() { self.notes.borrow_mut().push(n) }
+    }
+
+    fn all_read(&self, blocks: &[&str]) -> bool {
+        !self.unread.iter().any(|inside| blocks.contains(&inside.as_str()))
+    }
+
+    fn note_refusal(&self, at: &str, what: String, error: String, certain: bool) {
+        let kind = if certain { NoteKind::Refused { error } } else { NoteKind::Plain };
+        self.notes.borrow_mut().push(Note { kind, ..Note::new(at, what) })
     }
 
     fn resolver_noting(&self, args: &[String], at: &str) -> Result<crate::resolver::Params, String> {

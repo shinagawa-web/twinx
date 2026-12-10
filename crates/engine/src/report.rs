@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use crate::conf;
-use crate::config::{Directive, Files, Note, Notes, read_noting};
+use crate::config::{Directive, Files, Note, NoteKind, Notes, read_noting};
 use crate::directive_checks::{nginx_command, nginx_has};
 use crate::host::Host;
 use crate::nginx_directives::Context;
@@ -55,12 +55,16 @@ pub struct Analysis<T> {
 pub fn check(text: &[u8], file: &Path, files: &impl Files, host: &dyn Host) -> Report {
     let Analysis { included, wrapped, answer, mut notes } = analyze(text, file, files, host, conf::check);
     let said = |list: Vec<String>| list.into_iter().map(Said::from).collect::<Vec<_>>();
-    let (error, ignored, warnings, conflicts) = match answer {
+    let (mut error, ignored, warnings, conflicts) = match answer {
         Ok(c) => (None, said(c.ignored), said(c.warnings), c.conflicts.into_iter().map(|(at, what)| Said::from(format!("{what} in {at}"))).collect()),
         Err(r) => (Some(Said::from(r.error)), Vec::new(), said(r.warnings), Vec::new()),
     };
     if let Some(block) = wrapped && error.as_ref().is_some_and(|e| e.message.ends_with("\" directive is not allowed here")) {
-        notes.insert(0, Note { at: format!("{}:1", file.display()), what: read_inside(block) });
+        notes.insert(0, Note::new(format!("{}:1", file.display()), read_inside(block)));
+    }
+    if wrapped.is_none() && error.is_none() && let Some(i) = notes.iter().position(|n| matches!(n.kind, NoteKind::Refused { .. })) {
+        let Note { at, kind, .. } = notes.remove(i);
+        if let NoteKind::Refused { error: e } = kind { error = Some(Said::from(format!("{e} in {at}"))) }
     }
     let refused = error.is_some() || notes.iter().any(refuses);
     Report { included, wrapped, error, notes, ignored, warnings, conflicts, refused }
@@ -125,7 +129,7 @@ mod tests {
         assert_eq!(checked("events { }\nhttp {\ninclude a.conf;\n}\n", vec![("/c/a.conf", site)]), Report { included: 1, wrapped: None, ..clean });
         let refused = checked("server {\nlisten 127.0.0.1:8080;\n}\nproxy_timeout 1s;\n", Vec::new());
         assert_eq!((refused.wrapped, refused.refused, refused.error), (Some("http"), true, Some(said("\"proxy_timeout\" directive is not allowed here", "/c/t.conf", 4))));
-        assert_eq!(refused.notes, [Note { at: "/c/t.conf:1".into(), what: "read as the inside of \"http\": the file has no http, events, stream or mail block".into() }]);
+        assert_eq!(refused.notes, [Note::new("/c/t.conf:1", "read as the inside of \"http\": the file has no http, events, stream or mail block")]);
     }
 
     #[test]
@@ -158,9 +162,65 @@ mod tests {
             ("include missing.conf;", "include \"/c/missing.conf\" not read: open() \"/c/missing.conf\" failed (2: No such file or directory)", false),
         ] {
             let report = checked(&format!("server {{\nlisten 127.0.0.1:8080;\n{line}\n}}\n"), Vec::new());
-            assert_eq!(report.notes, [Note { at: "/c/t.conf:3".into(), what: what.into() }]);
+            assert_eq!(report.notes.iter().map(Note::to_string).collect::<Vec<_>>(), [format!("/c/t.conf:3: {what}")]);
             assert_eq!((report.error, report.refused), (None, refused), "{line}");
         }
+    }
+
+    const NO_CERTIFICATE: &str = "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive";
+
+    fn noted(report: &Report) -> Vec<&str> {
+        report.notes.iter().map(|n| n.what.as_str()).filter(|n| !n.starts_with("include \"") && !n.contains("\" not loaded") && !n.contains("\" not resolved")).collect()
+    }
+
+    #[test]
+    fn what_no_unseen_file_can_complete_is_refused() {
+        for (text, message, line) in [
+            ("http {\nserver {\nlisten 443 ssl;\n}\n}", NO_CERTIFICATE, 2),
+            ("http {\nserver {\nlisten a.example:443 ssl;\n}\n}", NO_CERTIFICATE, 2),
+            ("http {\ninclude site.conf;\n}", NO_CERTIFICATE, 1),
+            ("include missing.conf;\nhttp {\nserver {\nlisten 443 ssl;\nlocation / {\ninclude missing.conf;\n}\n}\n}", NO_CERTIFICATE, 3),
+            ("http {\ninclude missing.conf;\n}\nstream {\nserver {\nlisten 443 ssl;\nreturn a;\n}\n}", NO_CERTIFICATE, 5),
+            ("stream {\ninclude missing.conf;\n}\nmail {\nauth_http 127.0.0.1:1;\nserver {\nlisten 993 ssl;\n}\n}", NO_CERTIFICATE, 7),
+            ("mail {\nauth_http 127.0.0.1:1;\nserver {\nlisten 993 ssl;\nssl_certificate a.crt;\n}\n}", "no \"ssl_certificate_key\" is defined for certificate \"/c/a.crt\"", 5),
+            ("http {\nserver {\ninclude missing.conf;\naccess_log a.log main;\n}\n}", "unknown log format \"main\"", 4),
+            ("stream {\nserver {\nlisten 9000;\nreturn a;\naccess_log a.log main;\n}\n}", "unknown log format \"main\"", 5),
+            ("stream {\ninclude missing.conf;\nupstream u {\n}\n}", "no servers are inside upstream", 3),
+        ] {
+            let report = checked(&format!("{text}\nevents {{ }}\n"), vec![("/c/site.conf", "server {\nlisten 443 ssl;\n}\n")]);
+            let file = if text.contains("site.conf") { "/c/site.conf" } else { "/c/t.conf" };
+            assert_eq!((report.refused, &report.error, noted(&report)), (true, &Some(said(message, file, line)), Vec::new()), "{text}");
+        }
+    }
+
+    #[test]
+    fn what_an_unseen_file_or_name_can_complete_is_a_note() {
+        for (text, what) in [
+            ("server {\nlisten 443 ssl;\n}", NO_CERTIFICATE),
+            ("listen 443 ssl;\nlocation / {\n}", NO_CERTIFICATE),
+            ("server {\nlisten 80;\naccess_log a.log main;\n}", "unknown log format \"main\", read as \"combined\""),
+            ("events { }\nhttp {\ninclude missing.conf;\nserver {\nlisten 443 ssl;\n}\n}", NO_CERTIFICATE),
+            ("events { }\nhttp {\nserver {\nlisten 443 ssl;\ninclude missing.conf;\n}\n}", NO_CERTIFICATE),
+            ("events { }\nhttp {\ninclude given.conf;\nserver {\nlisten 443 ssl;\n}\n}", NO_CERTIFICATE),
+            ("events { }\nhttp {\nserver {\nlisten a.example:443;\n}\nserver {\nlisten 443 ssl;\nssl_certificate a.crt;\nssl_certificate_key a.key;\n}\n}", NO_CERTIFICATE),
+            ("events { }\nhttp {\ninclude missing.conf;\naccess_log a.log main;\n}", "unknown log format \"main\", read as \"combined\""),
+            ("stream {\nserver {\nlisten 443 ssl;\nreturn a;\ninclude missing.conf;\n}\n}", NO_CERTIFICATE),
+            ("stream {\ninclude missing.conf;\nserver {\nlisten 9000;\nreturn a;\naccess_log a.log main;\n}\n}", "unknown log format \"main\""),
+            ("stream {\nupstream u {\ninclude missing.conf;\n}\n}", "no servers are inside upstream"),
+            ("mail {\nauth_http 127.0.0.1:1;\ninclude missing.conf;\nserver {\nlisten 993 ssl;\n}\n}", NO_CERTIFICATE),
+            ("mail {\nauth_http 127.0.0.1:1;\nserver {\nlisten 993 ssl;\nssl_certificate a.crt;\ninclude missing.conf;\n}\n}", "no \"ssl_certificate_key\" is defined for certificate \"/c/a.crt\""),
+        ] {
+            let report = checked(text, vec![("/c/given.conf", "include missing.conf;\n")]);
+            assert_eq!((report.refused, &report.error, noted(&report)), (false, &None, vec![what]), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_configuration_that_is_refused_for_its_certificate_is_still_accepted_to_explain() {
+        let text = b"events { }\nhttp {\nserver {\nlisten 443 ssl;\n}\n}\n";
+        let analysis = analyze(text, Path::new("/c/t.conf"), &Mem(Vec::new()), &Literals, conf::accept);
+        assert_eq!(analysis.answer.map(|a| a.config.servers.len()).map_err(|r| r.error), Ok(1));
+        assert_eq!(analysis.notes.iter().map(Note::to_string).collect::<Vec<_>>(), [format!("/c/t.conf:3: {NO_CERTIFICATE}")]);
     }
 
     #[test]
