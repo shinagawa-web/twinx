@@ -16,8 +16,8 @@ select STDOUT; $| = 1;
 use POSIX qw/ WNOHANG /;
 
 my $t = Test::Nginx->new()
-	->has(qw/http stream stream_ssl stream_map stream_return/)
-	->has_daemon('openssl')->plan(13);
+	->has(qw/http http_ssl stream stream_ssl stream_map stream_return/)
+	->has_daemon('openssl')->plan(20);
 
 my $d = $t->testdir();
 
@@ -87,6 +87,24 @@ like(said($t, "server { $first $cert $cipher }"
 	$bad_cipher, 'a cipher wins over a missing key in a later server');
 like(said($t, "server { $first $cert $cipher } server { $second }"),
 	$bad_cipher, 'a cipher wins over a later server without certificate');
+
+my $reject = 'ssl_reject_handshake on;';
+my $plain = 'listen 127.0.0.1:8443 ssl;';
+
+like(said($t, "server { $first $reject }", "server { $plain $reject }"),
+	qr/test is successful/, 'ssl_reject_handshake without certificate');
+like(said($t, "server { $first $reject $cipher }"),
+	$bad_cipher, 'a cipher is checked without certificate');
+like(said($t, "server { $first $reject $command }"),
+	$bad_command, 'a command is applied without certificate');
+like(said($t, "server { $first $reject $command ssl_dhparam missing.dh; }"),
+	qr/missing\.dh/, 'dhparam loads before a command without certificate');
+like(said($t, '', "server { $plain $reject $cipher }"),
+	$bad_cipher, 'a cipher is checked without certificate in http');
+like(said($t, '', "server { $plain $reject $command }"),
+	$bad_command, 'a command is applied without certificate in http');
+like(said($t, '', "server { $plain $missing $cipher }"),
+	$bad_cipher, 'a cipher is checked before the certificate in http');
 
 sub said {
 	my ($t, $stream, $http) = @_;

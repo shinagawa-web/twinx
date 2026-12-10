@@ -418,6 +418,7 @@ mod tests {
 pub(super) enum Load {
     Dhparam(PathBuf),
     Ciphers { list: String, protocols: [bool; 2], at: String },
+    Commands { commands: Vec<(String, String)>, protocols: [bool; 2] },
     Server { load: Box<ServerLoad>, commands: Vec<(String, String)>, strict: bool, dhparam: Option<PathBuf>, cache: Option<usize> },
     Client { load: Box<ClientLoad>, id: usize, after: Option<usize> },
     OcspZone { name: String, size: u64, at: String },
@@ -676,8 +677,9 @@ impl Load {
             Load::Dhparam(file) => crate::tls::dhparam(&file),
             Load::Ciphers { list, protocols, at } => match crate::tls::server_ciphers(&list, protocols) {
                 Err(e) if e.ends_with("is not implemented by twinx") => Err(format!("{e} in {at}")),
-                _ => Ok(()),
+                checked => checked.map(|_| ()),
             },
+            Load::Commands { commands, mut protocols } => conf_commands("ssl_conf_command", &commands, &mut protocols).map(|_| ()),
             Load::Server { load, commands, strict, dhparam, cache } => {
                 let built = commanded_server(*load, &commands, strict, dhparam, cache, names, built_tls)?;
                 built_tls.servers.push(built);

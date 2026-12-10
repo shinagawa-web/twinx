@@ -669,3 +669,21 @@ fn ocsp_cache_zones_are_recorded_at_their_directive_in_both_modes() {
         for e in [build_text(&text).unwrap_err(), analyzed(&text).0.unwrap_err()] { assert!(e.starts_with("mmap(MAP_ANON|MAP_SHARED, ") && e.ends_with(" in t.conf:2"), "{e}") }
     }
 }
+
+#[test]
+fn ciphers_and_commands_are_checked_without_a_certificate_when_handshakes_are_rejected() {
+    for (block, end, cipher) in [("http", "", "SSL_CTX_set_cipher_list(\"NOSUCH-CIPHER\") failed"), ("stream", "return a;", "SSL_CTX_set_cipher_list(\"NOSUCH-CIPHER\") failed in t.conf:1")] {
+        let text = |tls: &str| format!("{block} {{ server {{ listen 127.0.0.1:8443 ssl; {end} ssl_reject_handshake on; {tls} }} }}");
+        for (tls, error) in [("ssl_ciphers NOSUCH-CIPHER;", cipher), ("ssl_conf_command NoSuchCommand 1;", "SSL_CONF_cmd(\"NoSuchCommand\", \"1\") failed"), ("ssl_conf_command NoSuchCommand 1; ssl_ciphers NOSUCH-CIPHER;", cipher)] {
+            assert_eq!(build_text(&text(tls)).unwrap_err(), error, "{block} {tls}");
+        }
+        assert_eq!(analyzed(&text("ssl_ciphers NOSUCH-CIPHER;")).0.unwrap_err(), cipher);
+        assert_eq!(analyzed(&text("ssl_conf_command NoSuchCommand 1;")).0.unwrap_err(), "SSL_CONF_cmd(\"NoSuchCommand\", \"1\") failed");
+        let (built, notes) = analyzed(&text("ssl_protocols TLSv1.2; ssl_ciphers AES128-SHA;"));
+        assert!(built.is_ok(), "{built:?}");
+        assert_eq!(notes, ["t.conf:1: \"ssl_ciphers\" value \"AES128-SHA\" is not implemented by twinx"]);
+        assert!(build_text(&text("ssl_ciphers HIGH; ssl_conf_command Options KTLS;")).is_ok());
+        let off = text("ssl_ciphers NOSUCH-CIPHER; ssl_conf_command NoSuchCommand 1;").replace(" ssl;", ";").replace("ssl_reject_handshake on;", "");
+        assert!(build_text(&off).is_ok() && analyzed(&off).0.is_ok());
+    }
+}

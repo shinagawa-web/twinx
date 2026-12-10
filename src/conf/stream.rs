@@ -747,12 +747,19 @@ impl Builder<'_> {
             let plain = stream_server(self.host, d, &defaults, &mut self.ignored, self.analysis)?;
             if plain.listen.is_empty() && plain.udp_listen.is_empty() { continue }
             let certified = !level.tls.certificates.is_empty();
+            let used = certified || level.tls.reject_handshake;
             if certified && !self.analysis {
                 if level.tls.keys.len() < level.tls.certificates.len() { return Err(self.merge_error(block, format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", level.tls.certificates[level.tls.keys.len()].display()))) }
-                if let Some((list, at)) = &level.tls.ciphers { self.stream_tls(ssl::Load::StreamCiphers { list: list.clone(), protocols: level.tls.protocols, at: at.clone() }) }
+            }
+            if let Some((list, at)) = level.tls.ciphers.as_ref().filter(|_| used) {
+                match self.analysis.then(|| crate::tls::unimplemented_ciphers(list, level.tls.protocols)).flatten() {
+                    Some(e) => self.note(at, e),
+                    None => self.stream_tls(ssl::Load::StreamCiphers { list: list.clone(), protocols: level.tls.protocols, at: at.clone() }),
+                }
             }
             stream_tls_conflicts(&level.tls).map_err(|e| self.merge_error(block, e))?;
-            if certified && !self.analysis {
+            if used && self.analysis { self.stream_tls(ssl::Load::Commands { commands: level.tls.conf_commands.clone(), protocols: level.tls.protocols }) }
+            if used && !self.analysis {
                 let ocsp = level.tls.ocsp.map(|leaf| crate::ocsp::Ocsp { leaf, responder: level.tls.ocsp_responder.clone(), cache: level.tls.ocsp_cache.clone() });
                 let options = ssl::ServerOptions { verify: level.tls.verify > 0, sessions: ssl::SessionOptions { tickets: level.tls.tickets, cache: level.tls.session_cache.on, builtin: level.tls.session_cache.builtin, zone: level.tls.session_cache.shared.as_ref().map(|s| s.0.clone()), timeout: level.tls.session_timeout, early_data: false }, compress: level.tls.compress, ciphers: level.tls.ciphers.as_ref().map(|c| c.0.clone()), protocols: level.tls.protocols, prefer: level.tls.prefer, curves: level.tls.curves.clone(), crl: level.tls.crl.clone(), depth: level.tls.verify_depth, ocsp, ticket_keys: level.tls.ticket_keys.clone(), stapling: level.tls.stapling.0.then(|| level.tls.stapling.1.clone()), client_ca: level.tls.client_certificate.clone() };
                 let client_ca = level.tls.client_certificate.as_ref().filter(|_| level.tls.verify > 0);
@@ -762,13 +769,12 @@ impl Builder<'_> {
                 let named: Vec<(PathBuf, PathBuf)> = files.iter().cloned().chain(commanded("Certificate").into_iter().zip(commanded("PrivateKey"))).collect();
                 let server = ssl::ServerLoad { files, passwords: level.tls.password_file.clone(), named: Some(self.prefix.to_path_buf()), trust, options };
                 self.stream_tls(ssl::Load::Stream(Box::new(ssl::StreamLoad { index: servers.len(), alpn: level.tls.alpn.clone(), cache: level.tls.certificate_cache, commands: level.tls.conf_commands.clone(), dhparam: level.tls.dhparam.clone(), server })));
-                if named.iter().any(|(c, k)| [c, k].iter().any(|p| p.to_string_lossy().contains('$'))) {
+                if certified && named.iter().any(|(c, k)| [c, k].iter().any(|p| p.to_string_lossy().contains('$'))) {
                     let template = |p: &Path| crate::stream_proxy::template_with(&p.to_string_lossy(), &self.stream_maps).map_err(|n| format!("the value of ${n} is not known: twinx does not provide it in {}", d.at));
                     let pieces = named.iter().map(|(c, k)| Ok((template(c)?, template(k)?))).collect::<Result<Vec<_>, String>>();
                     level.cert_vars = Some((pieces.map_err(|e| self.merge_error(block, e))?, self.prefix.to_path_buf()));
                 }
             }
-            if let Some(file) = level.tls.dhparam.as_ref().filter(|_| !certified && level.tls.reject_handshake && !self.analysis) { self.stream_tls(ssl::Load::Dhparam(file.clone())) }
             servers.push(StreamRead { server: plain, level });
             ats.push(&d.at);
         }
