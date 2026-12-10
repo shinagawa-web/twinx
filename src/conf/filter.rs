@@ -20,7 +20,7 @@ macro_rules! filter_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$(
 } } }
 
 impl Builder<'_> {
-    pub(super) fn filter_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut Level, p: &mut Pending) -> Result<bool, String> {
+    pub(super) fn filter_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
         let Pending { subs, .. } = p;
         let at = |e: String| format!("{e} in {}", d.at);
         match d.name.as_str() {

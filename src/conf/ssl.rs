@@ -282,9 +282,9 @@ pub(super) fn ocsp_zone(value: &str) -> Result<Option<(String, u64)>, String> {
     Ok(Some((name.to_string(), size(n)?)))
 }
 
-pub(super) fn certified(b: &Builder<'_>, servers: &[Server], at: &[&str]) -> Result<(), String> {
+pub(super) fn certified(b: &Builder<'_>, servers: &[ReadServer], at: &[&str]) -> Result<(), String> {
     let mut noted = std::collections::HashSet::new();
-    let has = |s: &Server| !s.level.ssl_certificate.is_empty();
+    let has = |s: &ReadServer| !s.level.ssl_certificate.is_empty();
     for addr in servers.iter().flat_map(|s| &s.ssl) {
         let on: Vec<usize> = (0..servers.len()).filter(|&i| servers[i].listen.contains(addr)).collect();
         let default = on.iter().copied().find(|&i| servers[i].defaults.contains(addr)).unwrap_or(on[0]);
@@ -297,7 +297,7 @@ pub(super) fn certified(b: &Builder<'_>, servers: &[Server], at: &[&str]) -> Res
     Ok(())
 }
 
-pub(super) fn small_ssl_buffer(b: &Builder<'_>, l: &Level) -> Result<(), String> {
+pub(super) fn small_ssl_buffer(b: &Builder<'_>, l: &ReadLevel) -> Result<(), String> {
     let Some((_, at)) = l.ssl_buffer_size.as_ref().filter(|b| b.0 == 0) else { return Ok(()) };
     let what = "\"ssl_buffer_size\" 0 is not implemented by twinx".to_string();
     if b.analysis { b.note(at, what) } else { return Err(format!("{what} in {at}")) }
@@ -311,7 +311,7 @@ impl Builder<'_> {
         Ok(id)
     }
 
-    pub(super) fn runtime_ssl_to(&self, plain: &[Vec<String>], at: &str, mut to: SslTo) -> Result<SslTo, String> {
+    pub(super) fn runtime_ssl_to(&self, plain: &[Vec<String>], at: &str, mut to: ReadSslTo) -> Result<ReadSslTo, String> {
         for entry in plain {
             let Some((name, args)) = entry.split_first() else { continue };
             let Some((_, rest)) = ssl_to(name) else { continue };
@@ -321,7 +321,7 @@ impl Builder<'_> {
         Ok(to)
     }
 
-    pub(super) fn ssl_directive(&mut self, block: &[Directive], i: usize, d: &Directive, _ctx: u16, level: &mut Level, p: &mut Pending) -> Result<bool, String> {
+    pub(super) fn ssl_directive(&mut self, block: &[Directive], i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
         let Pending { certs, commands, ticket_keys, own_tls, own_commands, .. } = p;
         let at = |e: String| format!("{e} in {}", d.at);
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));

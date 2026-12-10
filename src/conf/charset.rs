@@ -17,7 +17,7 @@ macro_rules! charset_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$
 } } }
 
 impl Builder<'_> {
-    pub(super) fn charset_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut Level, _p: &mut Pending) -> Result<bool, String> {
+    pub(super) fn charset_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, _p: &mut Pending) -> Result<bool, String> {
         let at = |e: String| format!("{e} in {}", d.at);
         match d.name.as_str() {
             "charset" => level.charset = (d.args[0] != "off").then(|| self.template(&d.args[0])).transpose().map_err(at)?,

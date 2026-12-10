@@ -1,8 +1,8 @@
 use super::*;
 
 impl Builder<'_> {
-    pub(super) fn server(&mut self, block: &[Directive], parent: &Level, at: &str) -> Result<Server, String> {
-        let mut s = Server { listen: Vec::new(), names: Vec::new(), name: "".into(), level: parent.clone(), locations: Vec::new(), children: Vec::new(), ssl: Vec::new(), tls: None, defaults: Vec::new(), defaults_at: Vec::new(), backlogs: Vec::new(), buffers: Vec::new(), ipv6only_off: Vec::new(), sockopts: Vec::new(), reuseport: Vec::new(), http2: Vec::new(), proxy_protocol: Vec::new(), sockets: Vec::new(), binds: Vec::new(), named: false, at: String::new(), tables: Default::default() };
+    pub(super) fn server(&mut self, block: &[Directive], parent: &ReadLevel, at: &str) -> Result<ReadServer, String> {
+        let mut s = ReadServer { listen: Vec::new(), names: Vec::new(), name: "".into(), level: parent.clone(), locations: Vec::new(), children: Vec::new(), ssl: Vec::new(), tls: Default::default(), defaults: Vec::new(), defaults_at: Vec::new(), backlogs: Vec::new(), buffers: Vec::new(), ipv6only_off: Vec::new(), sockopts: Vec::new(), reuseport: Vec::new(), http2: Vec::new(), proxy_protocol: Vec::new(), sockets: Vec::new(), binds: Vec::new(), named: false, at: String::new(), tables: Default::default() };
         self.level(block, SRV, &mut s.level)?;
         let mut listens = Vec::new();
         for d in block {
@@ -128,10 +128,10 @@ impl Builder<'_> {
         Ok(s)
     }
 
-    pub(super) fn locations(&mut self, block: &[Directive], around: Option<(Kind, &str)>, parent: &Level, out: &mut Vec<Location>) -> Result<Vec<usize>, String> {
+    pub(super) fn locations(&mut self, block: &[Directive], around: Option<(Kind, &str)>, parent: &ReadLevel, out: &mut Vec<ReadLocation>) -> Result<Vec<usize>, String> {
         let mut children = Vec::new();
         for d in block.iter().filter(|d| d.name == "location") {
-            let mut level = Level { proxy_id: None, pass_facts: None, grpc: false, scgi: false, fastcgi_id: None, memcached_id: None, stub_status: false, empty_gif: false, mp4: false, flv: false, try_files: None, script: Vec::new(), limit_except: None, ..parent.clone() };
+            let mut level = ReadLevel { proxy_id: None, pass_facts: None, grpc: false, scgi: false, fastcgi_id: None, memcached_id: None, stub_status: false, empty_gif: false, mp4: false, flv: false, try_files: None, script: Vec::new(), limit_except: None, ..parent.clone() };
             let inner = d.block.as_deref().unwrap_or_default();
             let (kind, path) = location(&d.args).map_err(|e| format!("{e} in {}", d.at))?;
             nested(&kind, &path, around).map_err(|e| format!("{e} in {}", d.at))?;
@@ -143,14 +143,14 @@ impl Builder<'_> {
             let name = path.clone();
             let around = match &kind { Match::Exact => Kind::Exact, Match::Named => Kind::Named, Match::Regex(_) => Kind::Regex, _ => Kind::Prefix };
             let index = out.len();
-            out.push(Location { kind, path, level: level.clone(), auto_redirect, children: Vec::new(), at: d.at.clone(), args: d.args.clone() });
+            out.push(ReadLocation { kind, path, level: level.clone(), auto_redirect, children: Vec::new(), at: d.at.clone(), args: d.args.clone() });
             out[index].children = self.locations(inner, Some((around, &name)), &level, out)?;
             children.push(index);
         }
         Ok(children)
     }
 
-    pub(super) fn level(&mut self, block: &[Directive], ctx: u16, level: &mut Level) -> Result<(), String> {
+    pub(super) fn level(&mut self, block: &[Directive], ctx: u16, level: &mut ReadLevel) -> Result<(), String> {
         if self.analysis { level.take_skipped(block, &self.skips) }
         let mut limit = None;
         let mut p = Pending::default();
@@ -231,12 +231,12 @@ impl Builder<'_> {
             level.proxy_redirect = level.pass_facts.as_ref().and_then(|p| self.default_redirect(p)).map(|r| vec![r]).or(Some(Vec::new()));
         }
         for (i, d) in ifs {
-            let mut inner = Level { script: Vec::new(), ..level.clone() };
+            let mut inner = ReadLevel { script: Vec::new(), ..level.clone() };
             self.level(d.block.as_deref().unwrap_or_default(), if ctx == SRV { SIF } else { LIF }, &mut inner)?;
-            if let Op::If(_, body, to, _) = &mut level.script[i] { (*body, *to) = (std::mem::take(&mut inner.script), Arc::new(inner)); }
+            if let ReadOp::If(_, body, to, _) = &mut level.script[i] { (*body, *to) = (std::mem::take(&mut inner.script), Arc::new(inner)); }
         }
         if let Some((methods, d)) = limit {
-            let mut inner = Level { script: Vec::new(), ..level.clone() };
+            let mut inner = ReadLevel { script: Vec::new(), ..level.clone() };
             self.level(d.block.as_deref().unwrap_or_default(), LMT, &mut inner)?;
             level.limit_except = Some((methods, Arc::new(inner), Written { value: d.args.join(" "), at: d.at.clone() }));
         }
