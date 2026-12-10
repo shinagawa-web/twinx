@@ -425,7 +425,7 @@ pub(super) enum Load {
     OcspZone { name: String, size: u64, at: String },
     Mail(Box<MailLoad>),
     Stream(Box<StreamLoad>),
-    StreamClient(Box<StreamClientLoad>, Arc<std::sync::OnceLock<Arc<rustls::ClientConfig>>>),
+    StreamClient { load: Box<StreamClientLoad>, id: usize },
 }
 
 pub(super) struct StreamLoad {
@@ -435,6 +435,7 @@ pub(super) struct StreamLoad {
     pub(super) server: ServerLoad,
 }
 
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct StreamClientLoad {
     pub(super) commands: Vec<(String, String)>,
     pub(super) protocols: [bool; 2],
@@ -541,6 +542,7 @@ pub(super) struct Built {
     limit_zones: crate::limit::Zones,
     session_zones: super::plain::BuiltSessionZones,
     clients: Vec<ClientSlot>,
+    stream_clients: Vec<ClientSlot>,
     servers: Vec<Option<crate::tls::ServerTls>>,
     mail: Vec<(usize, Arc<crate::tls::ServerTls>)>,
     stream: Vec<(usize, Arc<crate::tls::ServerTls>)>,
@@ -567,8 +569,8 @@ impl Built {
         Built { session_zones, ..self }
     }
 
-    pub(super) fn with_clients(self, clients: Vec<ClientSlot>) -> Built {
-        Built { clients, ..self }
+    pub(super) fn with_clients(self, clients: Vec<ClientSlot>, stream_clients: Vec<ClientSlot>) -> Built {
+        Built { clients, stream_clients, ..self }
     }
 
     pub(super) fn session_zones(&self) -> &super::plain::BuiltSessionZones {
@@ -666,8 +668,9 @@ impl Load {
                 built_tls.stream.push((index, Arc::new(tls)));
                 Ok(())
             }
-            Load::StreamClient(load, slot) => {
-                let _ = slot.set(stream_client(*load)?);
+            Load::StreamClient { load, id } => {
+                let config = stream_client(*load)?;
+                if let Some(slot) = built_tls.stream_clients.get(id) { let _ = slot.set(config); }
                 Ok(())
             }
         }

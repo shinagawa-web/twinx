@@ -548,3 +548,29 @@ fn analysis_refuses_a_client_tls_setting_where_it_is_read() {
     assert_eq!(build_text(text).unwrap_err(), BOGUS);
     assert_eq!(build_text(&text.replace("log_not_found bogus;", "")).unwrap_err(), failed);
 }
+
+const STREAM_CLIENTS: &str = "events { } stream { proxy_ssl on; server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; } server { listen 127.0.0.1:9001; proxy_pass 127.0.0.1:1; } server { listen 127.0.0.1:9002; proxy_pass 127.0.0.1:1; proxy_ssl_server_name on; proxy_ssl_session_reuse off; proxy_ssl_ciphers HIGH; } server { listen 127.0.0.1:9003; proxy_pass 127.0.0.1:1; proxy_ssl off; } }";
+
+#[test]
+fn stream_client_tls_loads_name_the_slot_they_fill() {
+    let main = parse(STREAM_CLIENTS, Path::new("t.conf")).unwrap();
+    for analyzing in [false, true] {
+        let mut notes = Vec::new();
+        let read = super::super::read(&main, Path::new("/p"), &crate::host::Os, analyzing.then_some(&mut notes)).unwrap_or_else(|r| panic!("{}", r.error));
+        assert_eq!((&read.error, read.stream_clients), (&Ok(()), 2));
+        assert_eq!(read.stream.iter().map(|r| r.level.proxy_tls.slot).collect::<Vec<_>>(), [Some(0), Some(0), Some(1), None]);
+        let loads: Vec<_> = read.journal.into_iter().filter_map(|e| match e { Event::Load(phase, Load::Tls(ssl::Load::StreamClient { load, id })) => Some((phase, *load, id)), _ => None }).collect();
+        let plain = ssl::StreamClientLoad { commands: Vec::new(), protocols: [true, true], fixed: None, password: None, verify: (false, None, None, 1), ciphers: None, reuse: true, server_name: false, analyzing };
+        let own = ssl::StreamClientLoad { ciphers: Some("HIGH".into()), reuse: false, server_name: true, ..plain.clone() };
+        assert_eq!(loads, [(Phase::BlockEnd(Block::Stream), plain, 0), (Phase::BlockEnd(Block::Stream), own, 1)]);
+    }
+}
+
+#[test]
+fn stream_servers_share_the_client_tls_they_inherit() {
+    for config in [build_text(STREAM_CLIENTS).unwrap(), analyzed(STREAM_CLIENTS).0.unwrap()] {
+        let client = |i: usize| config.stream[i].proxy_ssl.as_ref().map(|s| s.get().unwrap());
+        assert!(Arc::ptr_eq(client(0).unwrap(), client(1).unwrap()) && !Arc::ptr_eq(client(0).unwrap(), client(2).unwrap()));
+        assert!(client(2).unwrap().enable_sni && !client(0).unwrap().enable_sni && client(3).is_none());
+    }
+}
