@@ -100,6 +100,7 @@ mod mirror;
 #[macro_use]
 mod media;
 mod mail;
+mod mail_build;
 mod http_block;
 mod server;
 mod journal;
@@ -1079,7 +1080,7 @@ fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<Strin
     let access = logs.access(access, formats);
     let access_logs: plain::BuiltAccessLogs = access_logs.into_iter().map(|(id, l)| (id, l.into_iter().map(|i| Arc::clone(&access[i])).collect())).collect();
     let error_logs: plain::BuiltErrorLogs = error_logs.into_iter().map(|(id, l)| (id, logs.errors(&l))).collect();
-    config.mail = mail::build_servers(mail, &logs, &resolvers);
+    config.mail = mail_build::build_servers(mail, &logs, &resolvers);
     let stream_groups = stream::build_groups(stream_groups, &resolvers);
     let stream_clients = ssl_build::client_slots(stream_clients);
     config.stream = stream::build_servers(stream, &limit_zones.stream_conn, (stream_logs, &logs), stream_maps, &stream_groups, (&cert_caches, &session_zones, &stream_clients, &resolvers));
