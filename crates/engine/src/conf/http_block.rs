@@ -21,6 +21,10 @@ impl Builder<'_> {
             let plain = http_upstream(self.host, d, &mut notes);
             self.keep(notes);
             let mut plain = plain?;
+            if let Some((what, at)) = super::upstream::serverless(&plain, d).filter(|_| self.analysis) {
+                if self.all_read(&[Context::HttpUpstream]) { return Err(format!("{what} in {at}")) }
+                self.note(at, what)
+            }
             let resolving_at = plain.resolving.first().map(|r| r.1.clone());
             let (zones, sticky, hash) = (plain.zones.clone(), plain.sticky.clone(), plain.hash.clone());
             for (zone, size, at) in zones {
@@ -143,6 +147,13 @@ impl Builder<'_> {
         let analysis = self.analysis;
         let at_end = |e: String| if analysis { e } else { format!("{e} in {end}") };
         if servers.iter().any(|s| s.level.large_header_buffers.1 < s.level.connection_pool) { return Err(at_end("the \"large_client_header_buffers\" size must be equal to or greater than \"connection_pool_size\"".into())) }
+        if analysis {
+            let mut inherited = false;
+            for (s, d) in servers.iter().zip(block.iter().filter(|d| d.name == "server")) {
+                let n = s.level.ssl_certificate_key.len();
+                if let Some(cert) = s.level.ssl_certificate.get(n) { ssl::note_keyless(self, [block, d.block.as_deref().unwrap_or_default()], (n, cert), &mut inherited) }
+            }
+        }
         certified(self, block, &servers)?;
         let tls: HashSet<&Socket> = servers.iter().flat_map(|s| &s.ssl).collect();
         servers.iter().filter(|s| s.listen.iter().any(|a| tls.contains(a))).try_for_each(|s| small_ssl_buffer(self, &s.level))?;

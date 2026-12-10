@@ -661,6 +661,7 @@ impl Builder<'_> {
         let mut servers: Vec<StreamRead> = Vec::new();
         let mut ats = Vec::new();
         let mut defaults: HashSet<Socket> = HashSet::new();
+        let mut inherited = false;
         self.later = Later::of(block);
         for (i, d) in block.iter().enumerate().filter(|(_, d)| d.name == "server" && stream_reads(d, STREAM)) {
             let inner = d.block.as_deref().unwrap_or_default();
@@ -672,7 +673,11 @@ impl Builder<'_> {
             let certified = !level.tls.certificates.is_empty();
             let used = certified || level.tls.reject_handshake;
             if let Some(cert) = level.tls.certificates.last().filter(|_| level.tls.keys.len() < level.tls.certificates.len()) {
-                self.stream_tls(ssl::Load::Refused { error: format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", cert.strip_prefix(self.prefix).unwrap_or(cert).display()) });
+                if self.analysis && !self.all_read(&[Context::Stream, Context::StreamServer]) {
+                    ssl::note_keyless(self, [block, inner], (level.tls.certificates.len() - 1, cert), &mut inherited)
+                } else {
+                    self.stream_tls(ssl::Load::Refused { error: format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", cert.strip_prefix(self.prefix).unwrap_or(cert).display()) })
+                }
             }
             if let Some((list, at)) = level.tls.ciphers.as_ref().filter(|_| used) {
                 match self.analysis.then(|| crate::tls_names::unimplemented_ciphers(list, level.tls.protocols)).flatten() {
@@ -706,20 +711,29 @@ impl Builder<'_> {
             servers.push(StreamRead { server: plain, level });
             ats.push(&d.at);
         }
-        let one_default = !ssl::listens_on_a_name(block) || !servers.iter().any(|s| !s.level.tls.certificates.is_empty() || s.level.tls.reject_handshake);
+        let certified = |s: &StreamRead| !s.level.tls.certificates.is_empty();
+        let tls = |s: &StreamRead| certified(s) || s.level.tls.reject_handshake;
+        let one_default = !ssl::listens_on_a_name(block) || !servers.iter().any(tls);
         let udp: HashSet<&Socket> = servers.iter().flat_map(|s| &s.server.udp_listen).collect();
         let certain = one_default && self.all_read(&[Context::Stream, Context::StreamServer]);
         let listening: HashMap<&Socket, Vec<usize>> = by_address(servers.iter().map(|s| &s.server.listen[..])).into_iter().collect();
+        let marked: HashMap<&Socket, Vec<usize>> = by_address(servers.iter().map(|s| &s.server.defaults[..])).into_iter().collect();
+        let what = "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive";
+        let (mut unsure, mut refused) = (Vec::new(), None);
         for (addr, _) in by_address(servers.iter().map(|s| &s.server.ssl_listen[..])) {
-            let mut on = listening[addr].iter().map(|&i| (&servers[i], &ats[i]));
-            let default = on.clone().find(|(s, _)| s.server.defaults.contains(addr)).or_else(|| on.clone().next());
-            let Some(default) = default.filter(|(s, _)| s.level.tls.certificates.is_empty()) else { continue };
-            if let Some((_, at)) = if default.0.level.tls.reject_handshake { on.find(|(s, _)| s.level.tls.certificates.is_empty() && !s.level.tls.reject_handshake) } else { Some(default) } {
-                let what = "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive";
-                if self.analysis && (!certain || udp.contains(addr)) { self.note(at, what.into()) } else { self.stream_tls(ssl::Load::Refused { error: format!("{what} in {at}") }) }
+            let on = &listening[addr];
+            let default = marked.get(addr).and_then(|m| m.iter().copied().find(|i| on.binary_search(i).is_ok())).unwrap_or(on[0]);
+            if certified(&servers[default]) { continue }
+            let Some(i) = (if tls(&servers[default]) { on.iter().copied().find(|&i| !tls(&servers[i])) } else { Some(default) }) else { continue };
+            if !self.analysis || certain && !(udp.contains(addr) && on.iter().any(|&i| tls(&servers[i]))) {
+                refused = Some(i);
                 break
             }
+            unsure.push(i)
         }
+        let mut noted: HashSet<usize> = refused.into_iter().collect();
+        for i in unsure { if noted.insert(i) { self.note(ats[i], what.into()) } }
+        if let Some(i) = refused { self.stream_tls(ssl::Load::Refused { error: format!("{what} in {}", ats[i]) }) }
         Ok(servers)
     }
 

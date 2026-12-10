@@ -103,7 +103,15 @@ pub fn analyze<T>(text: &[u8], file: &Path, files: &impl Files, host: &dyn Host,
             None => main.push(block("events", Vec::new())),
         }
     }
-    let (answer, notes) = read(&main, dir, host, notes.into_vec());
+    let mut notes = notes.into_vec();
+    let partial: &[Context] = match wrapped {
+        Some("server") => &[Context::Http, Context::HttpServer],
+        Some(_) => &[Context::Http],
+        None => &[],
+    };
+    notes.extend(partial.iter().map(|&inside| Note { kind: NoteKind::Partial { inside }, ..Note::new("", "") }));
+    let (answer, mut notes) = read(&main, dir, host, notes);
+    notes.retain(|n| !matches!(n.kind, NoteKind::Partial { .. }));
     Analysis { included, wrapped, answer, notes }
 }
 

@@ -125,6 +125,11 @@ pub fn apply_hash(host: &dyn Host, up: &mut HttpUpstream, names: &crate::vars::N
     Ok(())
 }
 
+pub fn serverless<'a>(upstream: &HttpUpstream, d: &'a Directive) -> Option<(String, &'a str)> {
+    if !upstream.resolving.is_empty() || upstream.peers.iter().any(|p| !p.backup) { return None }
+    Some(if upstream.peers.is_empty() { ("no servers are inside upstream".into(), &d.end) } else { (format!("no servers in upstream \"{}\"", d.args[0]), &d.at) })
+}
+
 pub fn http_upstream(host: &dyn Host, d: &Directive, notes: &mut crate::config::Notes) -> Result<HttpUpstream, String> {
     let block = d.block.as_deref().unwrap_or_default();
     let mut upstream = HttpUpstream { name: d.args[0].clone(), ..HttpUpstream::default() };
@@ -139,8 +144,7 @@ pub fn http_upstream(host: &dyn Host, d: &Directive, notes: &mut crate::config::
             }
         }
     }
-    if upstream.peers.is_empty() && upstream.resolving.is_empty() { return Err(format!("no servers are inside upstream in {}", d.end)); }
-    if upstream.resolving.is_empty() && upstream.peers.iter().all(|p| p.backup) { return Err(format!("no servers in upstream \"{}\" in {}", d.args[0], d.at)); }
+    if let Some((what, at)) = serverless(&upstream, d).filter(|_| !notes.analyzing()) { return Err(format!("{what} in {at}")) }
     upstream.keepalive = upstream_keepalive(block)?;
     let balancing = block.iter().rfind(|d| matches!(d.name.as_str(), "ip_hash" | "hash" | "least_conn" | "random"));
     upstream.balance = match balancing.map(|d| (d.name.as_str(), d)) { Some(("ip_hash", _)) => Balance::IpHash, Some(("least_conn", _)) => Balance::LeastConn, Some(("random", _)) => Balance::Random(block.iter().any(|r| r.name == "random" && !r.args.is_empty())), _ => Balance::RoundRobin };

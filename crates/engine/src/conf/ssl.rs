@@ -137,24 +137,37 @@ pub fn listens_on_a_name(block: &[Directive]) -> bool {
     inner.filter(|d| d.name == "listen").any(|d| d.args.first().is_some_and(|a| listen_name(a).is_some()))
 }
 
+pub fn note_keyless(b: &Builder<'_>, [outer, inner]: [&[Directive]; 2], (n, cert): (usize, &Path), inherited: &mut bool) {
+    let given = |block: &[Directive]| block.iter().filter(|d| d.name == "ssl_certificate").nth(n).map(|d| d.at.clone());
+    let at = match given(inner) {
+        Some(at) => at,
+        None if std::mem::replace(inherited, true) => return,
+        None => given(outer).unwrap_or_default(),
+    };
+    b.note(&at, format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", cert.strip_prefix(b.prefix).unwrap_or(cert).display()))
+}
+
 pub fn certified(b: &Builder<'_>, block: &[Directive], servers: &[ReadServer]) -> Result<(), String> {
     let at: Vec<&str> = block.iter().filter(|d| d.name == "server").map(|d| d.at.as_str()).collect();
-    let mut noted = std::collections::HashSet::new();
     let has = |s: &ReadServer| !s.level.ssl_certificate.is_empty();
-    let one_default = !listens_on_a_name(block) || !servers.iter().any(|s| has(s) || s.level.ssl_reject_handshake);
+    let tls = |s: &ReadServer| has(s) || s.level.ssl_reject_handshake;
+    let one_default = !listens_on_a_name(block) || !servers.iter().any(tls);
     let quic: HashSet<&Socket> = servers.iter().flat_map(|s| &s.sockets).filter(|s| s.1).map(|s| &s.0).collect();
     let certain = one_default && b.all_read(&[Context::Http, Context::HttpServer]);
     let listening: HashMap<&Socket, Vec<usize>> = by_address(servers.iter().map(|s| &s.listen[..])).into_iter().collect();
     let defaults: HashMap<&Socket, Vec<usize>> = by_address(servers.iter().map(|s| &s.defaults[..])).into_iter().collect();
+    let what = "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive";
+    let (mut found, mut places): (Vec<(usize, bool)>, HashMap<usize, usize>) = (Vec::new(), HashMap::new());
     for (addr, _) in by_address(servers.iter().map(|s| &s.ssl[..])) {
         let on = &listening[addr];
         let default = defaults.get(addr).map_or(on[0], |d| d[0]);
-        let missing = if has(&servers[default]) { None } else if !servers[default].level.ssl_reject_handshake { Some(default) } else { on.iter().copied().find(|&i| !has(&servers[i]) && !servers[i].level.ssl_reject_handshake) };
+        let missing = if has(&servers[default]) { None } else if !servers[default].level.ssl_reject_handshake { Some(default) } else { on.iter().copied().find(|&i| !tls(&servers[i])) };
         let Some(i) = missing else { continue };
-        let what = "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive";
         if !b.analysis { return Err(format!("{what} in {}", at[i])) }
-        if noted.insert(i) { b.note_refusal(at[i], what.into(), what.into(), certain && !quic.contains(addr)) }
+        let place = *places.entry(i).or_insert_with(|| { found.push((i, false)); found.len() - 1 });
+        found[place].1 |= certain && !(quic.contains(addr) && on.iter().any(|&i| tls(&servers[i])));
     }
+    for (i, sure) in found { b.note_refusal(at[i], what.into(), what.into(), sure) }
     Ok(())
 }
 

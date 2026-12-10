@@ -170,12 +170,20 @@ pub fn file_cache_params(args: &[String]) -> Result<Option<(u64, u64)>, String> 
 }
 
 impl Builder<'_> {
+    fn zone_may_be_unread(&self) -> bool {
+        self.analysis && !self.all_read(&[Context::Http])
+    }
+
     fn cache_zone_check(&mut self, d: &Directive, ctx: u16) -> Result<(), String> {
         let (directive, a) = (&d.name, &d.args[0]);
         if self.template(a).map_err(|e| format!("{e} in {}", d.at))?.fixed().is_none() || a == "off" { return Ok(()) }
         match self.zones.get(a) {
             None if ctx == HTTP => {
                 self.unknown_zones.push(UnknownZone { id: std::ptr::from_ref(d) as usize, directive: directive.clone(), name: a.clone(), at: d.at.clone() });
+                Ok(())
+            }
+            None if self.zone_may_be_unread() => {
+                self.note(&d.at, format!("\"{directive}\" zone \"{a}\" is unknown"));
                 Ok(())
             }
             None => Err(self.at_http_end(format!("\"{directive}\" zone \"{a}\" is unknown"), &d.at)),
@@ -185,6 +193,7 @@ impl Builder<'_> {
     }
 
     pub fn inherited_zones_check(&mut self, level: &ReadLevel) -> Result<(), String> {
+        if self.zone_may_be_unread() { return Ok(()) }
         let used = [&level.proxy_cache_name, &level.fastcgi_cache_name, &level.uwsgi_cache_name, &level.scgi_cache_name];
         let unknown = used.into_iter().flatten().find_map(|(id, _)| self.unknown_zones.iter().find(|z| z.id == *id));
         let Some(UnknownZone { directive, name, at, .. }) = unknown.cloned() else { return Ok(()) };
@@ -192,6 +201,10 @@ impl Builder<'_> {
     }
 
     pub fn unused_zones_check(&self) -> Result<(), String> {
+        if self.zone_may_be_unread() {
+            for UnknownZone { directive, name, at, .. } in &self.unknown_zones { self.note(at, format!("\"{directive}\" zone \"{name}\" is unknown")) }
+            return Ok(())
+        }
         let Some(UnknownZone { name, at, .. }) = self.unknown_zones.first() else { return Ok(()) };
         let message = format!("zero size shared memory zone \"{name}\"");
         Err(if self.analysis { format!("{message} in {at}") } else { message })
