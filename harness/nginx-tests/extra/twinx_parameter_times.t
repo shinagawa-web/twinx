@@ -14,8 +14,7 @@ select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
 my $t = Test::Nginx->new()->has(qw/http proxy cache stream/);
-my $d = $t->testdir();
-my $f = "$d/test.conf";
+my $f = $t->testdir() . "/test.conf";
 
 my $max = '9223372036854775807';
 my @accepted = ('0', '5', '5s', '5m', '1h', '1d', '1m30s', '1m30', $max,
@@ -48,19 +47,19 @@ $t->write_file('error.log', '');
 
 for my $block ('http', 'stream') {
 	for my $value (@accepted) {
-		like(tested(upstream($block, "fail_timeout=$value")),
+		like(tested($t, upstream($block, "fail_timeout=$value")),
 			qr/test is successful/, "$block fail_timeout=$value");
 	}
 
 	for my $param ((map { "fail_timeout=$_" } @refused), @counts) {
-		is(refused(upstream($block, $param)),
+		is(refused($t, upstream($block, $param)),
 			"invalid parameter \"$param\" in $f:5", "$block $param");
 	}
 }
 
 for my $case (@others) {
 	my ($directive, $error) = @$case;
-	is(refused("pid test.pid;\nevents { }\nhttp {\n    $directive;\n}\n"),
+	is(refused($t, "pid test.pid;\nevents { }\nhttp {\n    $directive;\n}\n"),
 		"$error in $f:4", $directive);
 }
 
@@ -72,13 +71,15 @@ sub upstream {
 }
 
 sub tested {
-	my ($conf) = @_;
+	my ($t, $conf) = @_;
+	my $d = $t->testdir();
+
 	$t->write_file_expand('test.conf', $conf);
 	return `$Test::Nginx::NGINX -p $d/ -c test.conf -e test.log -t 2>&1`;
 }
 
 sub refused {
-	my ($conf) = @_;
-	my $err = tested($conf);
+	my ($t, $conf) = @_;
+	my $err = tested($t, $conf);
 	return $err =~ /\[emerg\] (?:\d+#\d+: )?(.*)$/m ? $1 : $err;
 }
