@@ -1211,7 +1211,7 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Rea
             "worker_processes" if d.args[0] == "auto" => config.workers = b.host.cpus(),
             "worker_processes" => config.workers = d.args[0].parse::<u32>().map_err(|_| format!("invalid value \"{}\" in \"worker_processes\" directive in {}", d.args[0], d.at))? as usize,
             "worker_cpu_affinity" => config.cpu_affinity = Some(cpu_affinity(b.host, d)?),
-            "load_module" => load_module(&main[..i], d, prefix, &mut b.journal, b.analysis)?,
+            "load_module" => load_module(b.host.files(), &main[..i], d, prefix, &mut b.journal, b.analysis)?,
             "quic_bpf" => config.quic_bpf = flag(d).map_err(|e| format!("{e} in {}", d.at))?,
             "timer_resolution" => config.timer_resolution = millis(&d.args[0]).map_err(|e| format!("\"timer_resolution\" directive {e} in {}", d.at))?,
             "worker_shutdown_timeout" => config.shutdown_timeout = Some(millis(&d.args[0]).map_err(|e| format!("{e} in {}", d.at))?),

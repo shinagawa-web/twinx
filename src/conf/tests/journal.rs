@@ -207,6 +207,7 @@ impl Host for Unasked {
     fn group(&self, _: &str) -> std::io::Result<u32> { panic!("group") }
     fn resolve(&self, _: &str, _: u16) -> std::io::Result<Vec<std::net::SocketAddr>> { panic!("resolve") }
     fn addrinfo(&self, _: &str) -> Vec<std::net::IpAddr> { panic!("addrinfo") }
+    fn files(&self) -> &dyn crate::config::Files { panic!("files") }
 }
 
 #[test]

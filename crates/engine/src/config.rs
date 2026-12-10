@@ -3,8 +3,20 @@ use std::path::{Path, PathBuf};
 pub const TOO_MANY_OPEN: &str = "failed (24: Too many open files)";
 
 pub trait Files {
-    fn read(&self, path: &Path) -> Result<(Vec<u8>, impl Sized), String>;
+    fn read(&self, path: &Path) -> Result<(Vec<u8>, impl Sized), String> where Self: Sized;
+    fn bytes(&self, path: &Path, limit: Option<u64>) -> Result<Vec<u8>, Unread>;
     fn glob(&self, pattern: &Path) -> Option<Vec<PathBuf>>;
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Unread {
+    Open(i32, String),
+    Read(i32, String),
+}
+
+pub fn first(mut bytes: Vec<u8>, limit: Option<u64>) -> Vec<u8> {
+    if let Some(limit) = limit.and_then(|n| usize::try_from(n).ok()) { bytes.truncate(limit) }
+    bytes
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -290,6 +302,10 @@ mod tests {
             text.map(|t| (t, ())).ok_or_else(|| format!("open() \"{}\" failed (2: No such file or directory)", path.display()))
         }
 
+        fn bytes(&self, path: &Path, limit: Option<u64>) -> Result<Vec<u8>, Unread> {
+            self.read(path).map(|(text, _)| first(text, limit)).map_err(|_| Unread::Open(2, "No such file or directory".into()))
+        }
+
         fn glob(&self, pattern: &Path) -> Option<Vec<PathBuf>> {
             let (head, tail) = pattern.to_str()?.split_once('*')?;
             let mut out: Vec<PathBuf> = self.0.iter().map(|(p, _)| *p).filter(|p| p.len() >= head.len() + tail.len() && p.starts_with(head) && p.ends_with(tail)).map(PathBuf::from).collect();
@@ -341,6 +357,10 @@ mod tests {
             if std::rc::Rc::strong_count(&self.open) > self.limit { return Err(format!("open() \"{}\" failed (24: Too many open files)", path.display())) }
             let (text, _) = self.files.read(path)?;
             Ok((text, self.open.clone()))
+        }
+
+        fn bytes(&self, path: &Path, limit: Option<u64>) -> Result<Vec<u8>, Unread> {
+            self.files.bytes(path, limit)
         }
 
         fn glob(&self, pattern: &Path) -> Option<Vec<PathBuf>> {

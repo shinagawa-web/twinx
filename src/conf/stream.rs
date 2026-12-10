@@ -732,7 +732,7 @@ impl Builder<'_> {
         if let Some(name) = zones.iter().find(|(_, size)| **size == 0).map(|z| z.0) { return Err(format!("zero size shared memory zone \"{name}\"")) }
         let remembering: Vec<_> = self.stream_groups.iter().filter(|g| !g.resolving.is_empty()).filter_map(|g| g.zone.as_ref().map(|(zone, _)| GroupLoad::Resolve { group: g.name.clone(), zone: zone.clone(), size: zones[zone] })).collect();
         for load in remembering { self.record_stream_group(load) }
-        let geoip = crate::geoip::parse(&block.iter().filter(|d| d.name.starts_with("geoip_") && stream_reads(d, STREAM)).cloned().collect::<Vec<_>>());
+        let geoip = crate::geoip::parse(self.host.files(), &block.iter().filter(|d| d.name.starts_with("geoip_") && stream_reads(d, STREAM)).cloned().collect::<Vec<_>>());
         let plain = StreamLevel { error_log: self.errors.clone(), ..StreamLevel::default() };
         let top = self.stream_level(block, STREAM, Context::Stream, plain)?;
         parsed.3 = Some(geoip?);

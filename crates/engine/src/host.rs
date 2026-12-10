@@ -10,4 +10,5 @@ pub trait Host {
     fn group(&self, name: &str) -> std::io::Result<u32>;
     fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>>;
     fn addrinfo(&self, name: &str) -> Vec<IpAddr>;
+    fn files(&self) -> &dyn crate::config::Files;
 }

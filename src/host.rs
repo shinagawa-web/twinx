@@ -63,4 +63,8 @@ impl Host for Os {
         unsafe { libc::freeaddrinfo(list) };
         ips
     }
+
+    fn files(&self) -> &dyn crate::config::Files {
+        &crate::disk::Disk
+    }
 }

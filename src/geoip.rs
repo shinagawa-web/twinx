@@ -147,22 +147,22 @@ fn v4(addr: u128) -> u32 {
 #[derive(Default)]
 pub struct Conf { country: Option<Db>, city: Option<Db>, org: Option<Db>, proxies: Vec<Net>, recursive: bool }
 
-fn open(d: &Directive, kinds: &[u8], what: &str) -> Result<Db, String> {
+fn open(files: &dyn crate::config::Files, d: &Directive, kinds: &[u8], what: &str) -> Result<Db, String> {
     let path = &d.args[0];
-    let data = std::fs::read(Path::new(path)).map_err(|_| format!("GeoIP_open(\"{path}\") failed in {}", d.at))?;
+    let data = files.bytes(Path::new(path), None).map_err(|_| format!("GeoIP_open(\"{path}\") failed in {}", d.at))?;
     let utf8 = match d.args.get(1).map(String::as_str) { None => false, Some("utf8") => true, Some(p) => return Err(format!("invalid parameter \"{p}\" in {}", d.at)) };
     let db = Db::new(data, utf8);
     if !kinds.contains(&db.kind) { return Err(format!("invalid GeoIP {what}database \"{path}\" type:{} in {}", db.kind, d.at)) }
     Ok(db)
 }
 
-pub fn parse(block: &[Directive]) -> Result<Conf, String> {
+pub fn parse(files: &dyn crate::config::Files, block: &[Directive]) -> Result<Conf, String> {
     let mut conf = Conf::default();
     for d in block {
         match d.name.as_str() {
-            "geoip_country" => conf.country = Some(open(d, &[1, 12], "")?),
-            "geoip_city" => conf.city = Some(open(d, &[6, 2, 31, 30], "City ")?),
-            "geoip_org" => conf.org = Some(open(d, &[4, 5, 11, 9, 22, 23, 24, 21], "")?),
+            "geoip_country" => conf.country = Some(open(files, d, &[1, 12], "")?),
+            "geoip_city" => conf.city = Some(open(files, d, &[6, 2, 31, 30], "City ")?),
+            "geoip_org" => conf.org = Some(open(files, d, &[4, 5, 11, 9, 22, 23, 24, 21], "")?),
             "geoip_proxy" => {
                 let net = if d.args[0] == "255.255.255.255" { crate::geo::net("255.255.255.255/32") } else { crate::geo::net(&d.args[0]) };
                 conf.proxies.push(net.ok_or_else(|| format!("invalid network \"{}\" in {}", d.args[0], d.at))?);
@@ -298,9 +298,9 @@ mod tests {
     #[test]
     fn configuration_is_parsed_into_its_own_conf() {
         let at = |name: &str, args: &[&str]| Directive { name: name.to_string(), args: args.iter().map(ToString::to_string).collect(), block: None, at: "t:1".to_string() };
-        let http = parse(&[at("geoip_proxy", &["10.0.0.0/8"]), at("geoip_proxy_recursive", &["on"])]).unwrap();
+        let http = parse(&crate::disk::Disk, &[at("geoip_proxy", &["10.0.0.0/8"]), at("geoip_proxy_recursive", &["on"])]).unwrap();
         assert_eq!((http.proxies.len(), http.recursive), (1, true));
-        let stream = parse(&[at("geoip_proxy", &["192.0.2.0/24"])]).unwrap();
+        let stream = parse(&crate::disk::Disk, &[at("geoip_proxy", &["192.0.2.0/24"])]).unwrap();
         assert_eq!((stream.proxies.len(), stream.recursive), (1, false));
         assert!(parse(&[at("geoip_proxy", &["bad"])]).is_err());
         assert!(parse(&[at("geoip_country", &["/nonexistent/GeoIP.dat"])]).is_err());
