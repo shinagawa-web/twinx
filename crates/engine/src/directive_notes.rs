@@ -35,7 +35,7 @@ pub fn close_match(name: &str) -> Option<&'static str> {
     let most = if name.len() <= 6 { 1 } else { 2 };
     NGINX_DIRECTIVES.iter()
         .map(|d| d.name)
-        .filter(|n| !NOT_BUILT.contains(n))
+        .filter(|n| n.len().abs_diff(name.len()) <= most && !NOT_BUILT.contains(n))
         .map(|n| (edit_distance(name, n), n))
         .filter(|&(d, _)| d <= most)
         .min_by_key(|&(d, _)| d)

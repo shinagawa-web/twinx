@@ -169,6 +169,11 @@ unsafe impl Sync for Keys {}
 
 static TABLES: Mutex<Vec<(String, Keys)>> = Mutex::new(Vec::new());
 
+#[cfg(test)]
+pub fn holding() -> impl Sized {
+    TABLES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn digest(key: &str) -> [u8; 16] {
     use md5::Digest;
     md5::Md5::digest(key.as_bytes()).into()
@@ -176,7 +181,7 @@ fn digest(key: &str) -> [u8; 16] {
 
 impl Keys {
     fn shared(dir: &std::path::Path, name: &str, size: u64) -> Result<Keys, String> {
-        let (id, mut tables) = (format!("{name}:{size}:{}", dir.display()), TABLES.lock().unwrap());
+        let (id, mut tables) = (format!("{name}:{size}:{}", dir.display()), TABLES.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         if let Some(t) = tables.iter().find(|t| t.0 == id) { return Ok(t.1) }
         let keys = Keys::new(size)?;
         tables.push((id, keys));

@@ -41,8 +41,13 @@ unsafe impl Send for Zone {}
 
 static ZONES: Mutex<Vec<(String, u64, Zone)>> = Mutex::new(Vec::new());
 
+#[cfg(test)]
+pub fn holding() -> impl Sized {
+    ZONES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 pub fn zone(name: &str, size: u64) -> Result<(), String> {
-    let mut zones = ZONES.lock().unwrap();
+    let mut zones = ZONES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if zones.iter().any(|z| z.0 == name && z.1 == size) { return Ok(()) }
     let head = crate::shm::shared(Head { lock: AtomicBool::new(false), stored: AtomicU64::new(0) })?;
     let entries = crate::shm::zeroed(memory(size))?.cast::<Entry>();
@@ -54,7 +59,7 @@ pub fn zone(name: &str, size: u64) -> Result<(), String> {
 
 impl Zone {
     fn find(name: &str) -> Option<Zone> {
-        ZONES.lock().unwrap().iter().find(|z| z.0 == name).map(|z| z.2)
+        ZONES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|z| z.0 == name).map(|z| z.2)
     }
 
     fn locked<R>(&self, f: impl FnOnce(&mut [Entry]) -> R) -> R {

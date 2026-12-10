@@ -5,7 +5,7 @@ use crate::vars::Template;
 
 pub struct Split {
     pub source: Template,
-    parts: Vec<(u32, String)>,
+    parts: Parts,
 }
 
 #[derive(Clone)]
@@ -29,22 +29,30 @@ pub fn find_in(names: &Names, name: &str) -> Option<Slot> {
     names.iter().rfind(|s| s.0 == name).map(|s| Slot(s.1.clone()))
 }
 
-pub type Declared<'a> = Vec<(&'a Directive, Arc<OnceLock<Split>>)>;
+pub type Parts = Vec<(u32, String)>;
+
+pub type Declared<'a> = Vec<(&'a Directive, Arc<OnceLock<Split>>, Parts)>;
 
 pub fn declare<'a>(names: &mut crate::vars::Names, block: &'a [Directive]) -> Result<Declared<'a>, String> {
     let mut declared = Vec::new();
     for d in block.iter().filter(|d| d.name == "split_clients") {
-        let name = d.args[1].strip_prefix('$').filter(|n| !n.is_empty()).ok_or_else(|| format!("invalid variable name \"{}\" in {}", d.args[1], d.at))?;
+        let (name, parts) = read(d)?;
         let slot = Arc::new(OnceLock::new());
         names.splits.push((name.to_string(), slot.clone()));
-        declared.push((d, slot));
+        declared.push((d, slot, parts));
     }
     Ok(declared)
 }
 
+pub fn read(d: &Directive) -> Result<(&str, Parts), String> {
+    let name = d.args[1].strip_prefix('$').filter(|n| !n.is_empty()).ok_or_else(|| format!("invalid variable name \"{}\" in {}", d.args[1], d.at))?;
+    Ok((name, parts(d.block.as_deref().unwrap_or_default(), &d.end)?))
+}
+
 pub fn define(names: &crate::vars::Names, declared: Declared) -> Result<(), String> {
-    for (d, slot) in declared {
-        let _ = slot.set(parse(names, &d.args[0], d.block.as_deref().unwrap_or_default(), &d.at, &d.end)?);
+    for (d, slot, parts) in declared {
+        let source = Template::parse_in(names, &d.args[0]).map_err(|e| format!("{e} in {}", d.at))?;
+        let _ = slot.set(Split { source, parts });
     }
     Ok(())
 }
@@ -58,20 +66,22 @@ fn percent(s: &str) -> Option<u32> {
     Some(value as u32)
 }
 
-fn parse(names: &crate::vars::Names, source: &str, block: &[Directive], at: &str, end: &str) -> Result<Split, String> {
-    let source = Template::parse_in(names, source).map_err(|e| format!("{e} in {at}"))?;
-    Ok(Split { source, parts: parts(block, end)? })
+fn share(d: &Directive) -> Result<(u32, String), String> {
+    if d.block.is_some() { return Err(format!("unexpected \"{{\" in {}", d.at)) }
+    let share = if d.name == "*" { Some(0) } else { percent(&d.name) };
+    share.zip(d.args.first().cloned()).ok_or_else(|| format!("invalid percent value \"{}\" in {}", d.name, d.at))
 }
 
-pub fn parts(block: &[Directive], end: &str) -> Result<Vec<(u32, String)>, String> {
-    let (mut parts, mut sum, mut last) = (Vec::new(), 0u32, 0u32);
-    for d in block {
-        let share = if d.name == "*" { Some(0) } else { percent(&d.name) };
-        let share = share.filter(|_| d.args.len() == 1 && d.block.is_none()).ok_or_else(|| format!("invalid percent value \"{}\" in {}", d.name, d.at))?;
-        sum = sum.wrapping_add(share);
+pub fn parts(block: &[Directive], end: &str) -> Result<Parts, String> {
+    let mut parts = block.iter().map(share).collect::<Result<Parts, String>>()?;
+    let (mut sum, mut last) = (0u32, 0u32);
+    for (share, _) in &mut parts {
+        sum = if *share == 0 { 10000 } else { sum.wrapping_add(*share) };
         if sum > 10000 { return Err(format!("percent total is greater than 100% in {end}")) }
-        if share != 0 { last = last.wrapping_add((u64::from(share) * 0xffff_ffff / 10000) as u32) }
-        parts.push((if share == 0 { 0 } else { last }, d.args[0].clone()));
+        if *share != 0 {
+            last = last.wrapping_add((u64::from(*share) * 0xffff_ffff / 10000) as u32);
+            *share = last;
+        }
     }
     Ok(parts)
 }

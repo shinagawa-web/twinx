@@ -541,11 +541,12 @@ impl Builder<'_> {
     }
 
     pub(super) fn stream(&mut self, block: &[Directive]) -> Result<Vec<StreamRead>, String> {
-        check_stream_variables(block)?;
+        let splits: Vec<&Directive> = block.iter().filter(|d| d.name == "split_clients" && stream_reads(d, STREAM)).collect();
+        let refused_split = || splits.iter().find_map(|d| self.check(d, STREAM).and_then(|()| crate::split::read(d).map(drop)).err());
+        check_stream_variables(block).map_err(|e| refused_split().unwrap_or(e))?;
         block.iter().filter(|d| (d.name.starts_with("geoip_") || ["geo", "map", "split_clients"].contains(&d.name.as_str())) && stream_reads(d, STREAM)).try_for_each(|d| self.check(d, STREAM))?;
         let maps: Vec<&Directive> = block.iter().filter(|d| d.name == "map" && stream_reads(d, STREAM)).collect();
         let geos: Vec<&Directive> = block.iter().filter(|d| d.name == "geo" && stream_reads(d, STREAM)).collect();
-        let splits: Vec<&Directive> = block.iter().filter(|d| d.name == "split_clients" && stream_reads(d, STREAM)).collect();
         let geo_names = geos.iter().filter_map(|d| d.args.last()?.strip_prefix('$'));
         let split_names = splits.iter().filter_map(|d| d.args.get(1)?.strip_prefix('$'));
         self.stream_maps = maps.iter().filter_map(|d| d.args.get(1)?.strip_prefix('$')).chain(geo_names).chain(split_names).map(str::to_ascii_lowercase).collect();
@@ -575,8 +576,7 @@ impl Builder<'_> {
             parsed.1.push((name.to_ascii_lowercase(), source, geo));
         }
         for d in splits {
-            let name = d.args[1].strip_prefix('$').filter(|n| !n.is_empty()).ok_or_else(|| format!("invalid variable name \"{}\" in {}", d.args[1], d.at))?;
-            let parts = crate::split::parts(d.block.as_deref().unwrap_or_default(), &d.end)?;
+            let (name, parts) = crate::split::read(d)?;
             match twinx_engine::piece::template_with(&d.args[0], &self.stream_maps) {
                 Ok(source) => parsed.2.push((name.to_ascii_lowercase(), source, parts)),
                 Err(n) => self.unimplemented_stream(&d.at, format!("the value of ${n} is not known: twinx does not provide it"))?,
