@@ -8,20 +8,13 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+use twinx_engine::addr::Socket;
 pub use twinx_engine::piece::{template_with, Piece, VARIABLES};
+pub use twinx_engine::stream_upstream::{Balance, Maps, Peer, Resolving, chash_points, points};
 
 use crate::vars::Escape;
 
 const BUFFER: usize = 16384;
-
-#[derive(Default)]
-pub struct Maps(pub Vec<(String, crate::map::Map<Vec<Piece>>)>, pub Vec<(String, Option<Vec<Piece>>, crate::geo::Geo)>, pub Vec<(String, Vec<Piece>, Vec<(u32, String)>)>, pub Option<crate::geoip::Conf>);
-
-impl std::fmt::Debug for Maps {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_list().entries(self.0.iter().map(|m| &m.0).chain(self.1.iter().map(|g| &g.0)).chain(self.2.iter().map(|g| &g.0))).finish()
-    }
-}
 
 #[derive(Debug)]
 pub enum Target {
@@ -44,37 +37,13 @@ pub struct AccessLog {
     pub buffer: Option<Arc<crate::log::Buffer>>,
 }
 
-#[derive(Debug, Clone)]
-pub struct Peer<A = SocketAddr> {
-    pub name: String,
-    pub addr: A,
-    pub weight: u64,
-    pub down: bool,
-    pub backup: bool,
-    pub max_fails: u64,
-    pub fail_timeout: Duration,
-    pub max_conns: u64,
+pub fn built(peer: Peer<Socket>) -> Peer {
+    let Peer { name, addr, weight, down, backup, max_fails, fail_timeout, max_conns } = peer;
+    Peer { name, addr: crate::unix::of(&addr), weight, down, backup, max_fails, fail_timeout, max_conns }
 }
 
-#[derive(Debug, Clone)]
-pub struct Resolving<A = SocketAddr> {
-    pub peer: Peer<A>,
-    pub host: String,
-    pub port: u16,
-    pub service: Option<String>,
-}
-
-impl Peer<twinx_engine::addr::Socket> {
-    pub fn built(self) -> Peer {
-        let Peer { name, addr, weight, down, backup, max_fails, fail_timeout, max_conns } = self;
-        Peer { name, addr: crate::unix::of(&addr), weight, down, backup, max_fails, fail_timeout, max_conns }
-    }
-}
-
-impl Resolving<twinx_engine::addr::Socket> {
-    pub fn built(self) -> Resolving {
-        Resolving { peer: self.peer.built(), host: self.host, port: self.port, service: self.service }
-    }
+pub fn built_resolving(r: Resolving<Socket>) -> Resolving {
+    Resolving { peer: built(r.peer), host: r.host, port: r.port, service: r.service }
 }
 
 type Found = (SocketAddr, u64, bool);
@@ -84,16 +53,6 @@ fn same(a: &[Found], b: &[Found]) -> bool {
     a.sort();
     b.sort();
     a == b
-}
-
-#[derive(Debug, Default, Clone)]
-pub enum Balance {
-    #[default]
-    RoundRobin,
-    LeastConn,
-    Hash(Vec<Piece>),
-    Consistent(Vec<Piece>, Vec<(u32, usize)>),
-    Random(bool),
 }
 
 #[derive(Debug)]
@@ -135,41 +94,6 @@ pub struct Hashing {
     hash: u64,
     rehash: u64,
     tries: u32,
-}
-
-pub fn points<A>(peers: &[Peer<A>]) -> Vec<(u32, usize)> {
-    chash_points(peers.iter().enumerate().filter(|(_, p)| !p.backup).map(|(i, p)| (i, p.name.as_str(), p.weight)))
-}
-
-pub fn chash_points<'a>(peers: impl Iterator<Item = (usize, &'a str, u64)>) -> Vec<(u32, usize)> {
-    let mut points = Vec::new();
-    for (i, name, weight) in peers {
-        let name = name.as_bytes();
-        let (host, port) = match name.get(..5).filter(|s| s.eq_ignore_ascii_case(b"unix:")) {
-            Some(_) => (&name[5..], &b""[..]),
-            None => {
-                let digits = name.iter().rev().take_while(|c| c.is_ascii_digit()).count();
-                match name.len().checked_sub(digits + 1).filter(|&colon| name[colon] == b':') {
-                    Some(colon) => (&name[..colon], &name[colon + 1..]),
-                    None => (name, &b""[..]),
-                }
-            }
-        };
-        let mut base = crc32fast::Hasher::new();
-        base.update(host);
-        base.update(&[0]);
-        base.update(port);
-        let mut prev = 0u32;
-        for _ in 0..weight.saturating_mul(160) {
-            let mut h = base.clone();
-            h.update(&prev.to_ne_bytes());
-            prev = h.finalize();
-            points.push((prev, i));
-        }
-    }
-    points.sort_by_key(|p| p.0);
-    points.dedup_by_key(|p| p.0);
-    points
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -464,7 +388,7 @@ pub struct Server {
     pub connect_timeout: Duration,
     pub timeout: Duration,
     pub access: Vec<(Option<crate::geo::Net>, bool)>,
-    pub maps: Arc<Maps>,
+    pub maps: Arc<Maps<crate::geoip::Conf>>,
     pub logs: Vec<Arc<AccessLog>>,
     pub log_cache: Option<Arc<crate::log::Cache>>,
     pub download_rate: Vec<Piece>,
@@ -566,7 +490,7 @@ struct Session<'a> {
     proxied: Option<crate::proxy_protocol::Proxied>,
     number: u64,
     start: Instant,
-    maps: &'a Maps,
+    maps: &'a Maps<crate::geoip::Conf>,
     traffic: Traffic,
     upstream: RefCell<Upstream>,
     tries: RefCell<Vec<Upstream>>,
@@ -597,7 +521,7 @@ impl<'a> Session<'a> {
         if let Some((group, i)) = self.picked.borrow_mut().take() { group.free(i, failure) }
     }
 
-    fn new(maps: &'a Maps, (listen, peer, local): (SocketAddr, SocketAddr, SocketAddr), udp: bool) -> Session<'a> {
+    fn new(maps: &'a Maps<crate::geoip::Conf>, (listen, peer, local): (SocketAddr, SocketAddr, SocketAddr), udp: bool) -> Session<'a> {
         Session { remote: peer, peer, local, proxied: None, number: crate::shm::connection_number(), start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), tries: RefCell::default(), evaluating: RefCell::default(), listen, upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default(), udp, picked: RefCell::default(), resumed: RefCell::default(), held: RefCell::default() }
     }
 }
@@ -1718,7 +1642,7 @@ mod tests {
         assert!(!denied(&[], at("10.0.0.2:1")));
     }
 
-    fn session<'a>(maps: &'a Maps) -> Session<'a> {
+    fn session<'a>(maps: &'a Maps<crate::geoip::Conf>) -> Session<'a> {
         let at = |s: &str| s.parse::<SocketAddr>().unwrap();
         Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), tries: RefCell::default(), evaluating: RefCell::default(), listen: at("127.0.0.1:9000"), upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default(), udp: false, picked: RefCell::default(), resumed: RefCell::default(), held: RefCell::default() }
     }
