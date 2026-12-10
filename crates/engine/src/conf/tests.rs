@@ -44,3 +44,12 @@ fn passes_are_recorded_by_directive() {
         assert_eq!(b.record_pass(module, &directive(target)).unwrap_err(), error);
     }
 }
+
+#[test]
+fn configured_numbers_have_the_limits_of_64_bits() {
+    for row in include_str!("../../tests/numbers.tsv").lines() {
+        let (text, error) = row.split_once('\t').unwrap();
+        let report = crate::report::check(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals);
+        assert_eq!(report.error.map_or(String::new(), |e| e.message), error, "{text}");
+    }
+}
