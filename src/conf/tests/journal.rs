@@ -687,3 +687,30 @@ fn ciphers_and_commands_are_checked_without_a_certificate_when_handshakes_are_re
         assert!(build_text(&off).is_ok() && analyzed(&off).0.is_ok());
     }
 }
+
+#[test]
+fn stream_tls_conflicts_are_reported_when_stream_ends_in_both_modes() {
+    let tls = "listen 127.0.0.1:8443 ssl; return a; ssl_reject_handshake on;";
+    let proxy = "listen 127.0.0.1:8443; proxy_pass 127.0.0.1:1; proxy_ssl on; proxy_ssl_verify on;";
+    for (server, error) in [
+        ("listen 127.0.0.1:8443 ssl; return a; ssl_certificate c.crt;".to_string(), "no \"ssl_certificate_key\" is defined for certificate \"c.crt\""),
+        ("listen 127.0.0.1:8443 ssl; return a;".to_string(), "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in t.conf:1"),
+        (format!("{tls} ssl_verify_client on;"), "no ssl_client_certificate or ssl_trusted_certificate for ssl_verify_client"),
+        (format!("{tls} ssl_verify_client optional_no_ca; ssl_ocsp on;"), "\"ssl_ocsp\" is incompatible with \"ssl_verify_client optional_no_ca\""),
+        (format!("{tls} ssl_stapling on; ssl_certificate_compression on;"), "\"ssl_stapling\" is incompatible with \"ssl_certificate_compression\""),
+        (proxy.to_string(), "no proxy_ssl_trusted_certificate for proxy_ssl_verify"),
+    ] {
+        let alone = format!("stream {{ server {{ {server} }} }} http {{ log_not_found bogus; }}");
+        let later = format!("stream {{ server {{ {server} }} server {{ listen 127.0.0.1:8082; return a; tcp_nodelay bogus; }} }}");
+        for (alone, later) in [(build_text(&alone), build_text(&later)), (analyzed(&alone).0, analyzed(&later).0)] {
+            assert_eq!(alone.unwrap_err(), error);
+            assert!(later.unwrap_err().contains("\"bogus\" in \"tcp_nodelay\""), "{server}");
+        }
+    }
+}
+
+#[test]
+fn a_failing_stream_certificate_wins_over_a_missing_ca_in_the_same_server() {
+    let e = build_text(&format!("stream {{ server {{ listen 127.0.0.1:8443 ssl; return a; {STREAM_CERT} ssl_verify_client on; }} }}")).unwrap_err();
+    assert!(e.contains("/nonexistent/twinx-journal/s.crt"), "{e}");
+}

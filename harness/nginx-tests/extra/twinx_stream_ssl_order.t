@@ -17,7 +17,7 @@ use POSIX qw/ WNOHANG /;
 
 my $t = Test::Nginx->new()
 	->has(qw/http http_ssl stream stream_ssl stream_map stream_return/)
-	->has_daemon('openssl')->plan(20);
+	->has_daemon('openssl')->plan(32);
 
 my $d = $t->testdir();
 
@@ -105,6 +105,43 @@ like(said($t, '', "server { $plain $reject $command }"),
 	$bad_command, 'a command is applied without certificate in http');
 like(said($t, '', "server { $plain $missing $cipher }"),
 	$bad_cipher, 'a cipher is checked before the certificate in http');
+
+my $verify = 'ssl_verify_client on;';
+my $no_key = 'ssl_certificate cert.pem;';
+my $stapling = 'ssl_stapling on; ssl_certificate_compression on;';
+my $ocsp = 'ssl_verify_client optional_no_ca; ssl_ocsp on;';
+my $proxy = 'listen 127.0.0.1:8445; proxy_pass 127.0.0.1:8081;'
+	. ' proxy_ssl on; proxy_ssl_verify on;';
+
+my $bad_key = qr/no "ssl_certificate_key" is defined for certificate "cert\.pem"/;
+my $bad_ca = qr/no ssl_client_certificate or ssl_trusted_certificate for/;
+my $bad_proxy = qr/no proxy_ssl_trusted_certificate for proxy_ssl_verify/;
+
+like(said($t, "server { $first $no_key }"), $bad_key, 'a missing key');
+
+for (['a missing key', "$first $no_key"],
+	['a missing CA', "$first $cert $verify"],
+	['an ssl_ocsp conflict', "$first $cert $ocsp"],
+	['a stapling conflict', "$first $cert $stapling"],
+	['a missing proxy CA', $proxy])
+{
+	my ($name, $server) = @$_;
+	like(said($t, "server { $server } server { $second $cert $flag }"),
+		$bad_flag, "a reading error in a later server wins over $name");
+}
+
+like(said($t, "server { $first $missing $verify }"),
+	$bad_cert, 'a certificate loads before a missing CA is found');
+like(said($t, "server { $first $cert $verify $command }"),
+	$bad_ca, 'a missing CA wins over a command');
+like(said($t, "server { $first $cert $ocsp ssl_trusted_certificate missing.ca; }"),
+	qr/missing\.ca/, 'a trusted certificate loads before an ssl_ocsp conflict');
+like(said($t, "server { $first $reject $verify }"),
+	$bad_ca, 'a missing CA without certificate');
+like(said($t, "server { $first } server { $second $missing }"),
+	$bad_cert, 'a certificate wins over an earlier server without one');
+like(said($t, "server { $first $missing } server { $proxy }"),
+	$bad_proxy, 'a missing proxy CA wins over a certificate');
 
 sub said {
 	my ($t, $stream, $http) = @_;

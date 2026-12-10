@@ -425,14 +425,11 @@ impl StreamLogs {
     }
 }
 
-fn stream_tls_conflicts(tls: &StreamTls) -> Result<(), String> {
-    if !tls.certificates.is_empty() {
-        if [1, 2].contains(&tls.verify) && tls.client_certificate.is_none() && tls.trusted_certificate.is_none() { return Err("no ssl_client_certificate or ssl_trusted_certificate for ssl_verify_client".into()) }
-        if tls.ocsp.is_some() && tls.verify == 3 { return Err("\"ssl_ocsp\" is incompatible with \"ssl_verify_client optional_no_ca\"".into()) }
-        if let Some(url) = tls.ocsp_responder.as_ref().filter(|u| tls.ocsp.is_some() && !u.starts_with("http://")) { return Err(format!("invalid URL prefix in OCSP responder \"{url}\" in resolver")) }
-    }
-    if (!tls.certificates.is_empty() || tls.reject_handshake) && tls.stapling.0 && tls.compress { return Err("\"ssl_stapling\" is incompatible with \"ssl_certificate_compression\"".into()) }
-    Ok(())
+fn stream_tls_conflict(tls: &StreamTls) -> Option<(ssl::Conflict, String)> {
+    if [1, 2].contains(&tls.verify) && tls.client_certificate.is_none() && tls.trusted_certificate.is_none() { return Some((ssl::Conflict::Verify, "no ssl_client_certificate or ssl_trusted_certificate for ssl_verify_client".into())) }
+    if tls.ocsp.is_some() && tls.verify == 3 { return Some((ssl::Conflict::Ocsp, "\"ssl_ocsp\" is incompatible with \"ssl_verify_client optional_no_ca\"".into())) }
+    if let Some(url) = tls.ocsp_responder.as_ref().filter(|u| tls.ocsp.is_some() && !u.starts_with("http://")) { return Some((ssl::Conflict::Ocsp, format!("invalid URL prefix in OCSP responder \"{url}\" in resolver"))) }
+    (tls.stapling.0 && tls.compress).then(|| (ssl::Conflict::Stapling, "\"ssl_stapling\" is incompatible with \"ssl_certificate_compression\"".into()))
 }
 
 pub(super) struct StreamRead {
@@ -642,13 +639,6 @@ impl Builder<'_> {
         self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Stream), journal::Load::Tls(load)));
     }
 
-    fn merge_error(&mut self, block: &[Directive], e: String) -> String {
-        if self.analysis { return e }
-        if let Err(early) = numbers_and_maps(self.host, block) { return early }
-        self.journal.push(journal::Event::End(journal::Block::Stream));
-        e
-    }
-
     pub(super) fn stream(&mut self, block: &[Directive]) -> Result<Vec<StreamRead>, String> {
         check_stream_variables(block)?;
         let maps: Vec<&Directive> = block.iter().filter(|d| d.name == "map" && stream_reads(d, STREAM)).collect();
@@ -752,8 +742,8 @@ impl Builder<'_> {
             if plain.listen.is_empty() && plain.udp_listen.is_empty() { continue }
             let certified = !level.tls.certificates.is_empty();
             let used = certified || level.tls.reject_handshake;
-            if certified && !self.analysis {
-                if level.tls.keys.len() < level.tls.certificates.len() { return Err(self.merge_error(block, format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", level.tls.certificates[level.tls.keys.len()].display()))) }
+            if let Some(cert) = level.tls.certificates.last().filter(|_| level.tls.keys.len() < level.tls.certificates.len()) {
+                self.stream_tls(ssl::Load::Refused { proxy: false, error: format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", cert.strip_prefix(self.prefix).unwrap_or(cert).display()) });
             }
             if let Some((list, at)) = level.tls.ciphers.as_ref().filter(|_| used) {
                 match self.analysis.then(|| crate::tls::unimplemented_ciphers(list, level.tls.protocols)).flatten() {
@@ -761,7 +751,8 @@ impl Builder<'_> {
                     None => self.stream_tls(ssl::Load::StreamCiphers { list: list.clone(), protocols: level.tls.protocols, at: at.clone() }),
                 }
             }
-            stream_tls_conflicts(&level.tls).map_err(|e| self.merge_error(block, e))?;
+            let conflict = stream_tls_conflict(&level.tls).filter(|_| used);
+            if let Some((_, error)) = conflict.clone().filter(|_| self.analysis) { self.stream_tls(ssl::Load::Refused { proxy: false, error }) }
             if used && self.analysis { self.stream_tls(ssl::Load::Commands { commands: level.tls.conf_commands.clone(), protocols: level.tls.protocols }) }
             if used && !self.analysis {
                 let ocsp = level.tls.ocsp.map(|leaf| crate::ocsp::Ocsp { leaf, responder: level.tls.ocsp_responder.clone(), cache: level.tls.ocsp_cache.clone() });
@@ -772,11 +763,14 @@ impl Builder<'_> {
                 let commanded = |name: &str| level.tls.conf_commands.iter().filter(|c| c.0.eq_ignore_ascii_case(name)).map(|c| PathBuf::from(&c.1)).collect::<Vec<_>>();
                 let named: Vec<(PathBuf, PathBuf)> = files.iter().cloned().chain(commanded("Certificate").into_iter().zip(commanded("PrivateKey"))).collect();
                 let server = ssl::ServerLoad { files, passwords: level.tls.password_file.clone(), named: Some(self.prefix.to_path_buf()), trust, options };
-                self.stream_tls(ssl::Load::Stream(Box::new(ssl::StreamLoad { index: servers.len(), alpn: level.tls.alpn.clone(), cache: level.tls.certificate_cache, commands: level.tls.conf_commands.clone(), dhparam: level.tls.dhparam.clone(), server })));
+                self.stream_tls(ssl::Load::Stream(Box::new(ssl::StreamLoad { index: servers.len(), alpn: level.tls.alpn.clone(), cache: level.tls.certificate_cache, commands: level.tls.conf_commands.clone(), dhparam: level.tls.dhparam.clone(), conflict, server })));
                 if certified && named.iter().any(|(c, k)| [c, k].iter().any(|p| p.to_string_lossy().contains('$'))) {
                     let template = |p: &Path| crate::stream_proxy::template_with(&p.to_string_lossy(), &self.stream_maps).map_err(|n| format!("the value of ${n} is not known: twinx does not provide it in {}", d.at));
                     let pieces = named.iter().map(|(c, k)| Ok((template(c)?, template(k)?))).collect::<Result<Vec<_>, String>>();
-                    level.cert_vars = Some((pieces.map_err(|e| self.merge_error(block, e))?, self.prefix.to_path_buf()));
+                    match pieces {
+                        Ok(pieces) => level.cert_vars = Some((pieces, self.prefix.to_path_buf())),
+                        Err(error) => self.stream_tls(ssl::Load::Refused { proxy: false, error }),
+                    }
                 }
             }
             servers.push(StreamRead { server: plain, level });
@@ -789,7 +783,8 @@ impl Builder<'_> {
             let mut on = on.iter().copied();
             let Some(default) = Some(*default).filter(|(s, _)| s.level.tls.certificates.is_empty()) else { continue };
             if let Some((_, at)) = if default.0.level.tls.reject_handshake { on.find(|(s, _)| s.level.tls.certificates.is_empty() && !s.level.tls.reject_handshake) } else { Some(default) } {
-                return Err(self.merge_error(block, format!("no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in {at}")))
+                self.stream_tls(ssl::Load::Refused { proxy: false, error: format!("no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in {at}") });
+                break
             }
         }
         Ok(servers)
@@ -974,6 +969,7 @@ impl Builder<'_> {
         if let Some(commands) = commands { p.proxy_tls.commands = commands }
         if let Some(commands) = ssl_commands { p.tls.conf_commands = commands }
         if let Some(keys) = ticket_keys { p.tls.ticket_keys = keys }
+        let unverified = ctx == SSRV && proxy_ssl.unwrap_or(p.proxy_tls.slot.is_some()) && p.proxy_tls.verify.0 && p.proxy_tls.verify.1.is_none();
         if let Some(on) = proxy_ssl {
             let literal = |p: &[crate::stream_proxy::Piece]| p.iter().map(|p| match p { crate::stream_proxy::Piece::Text(t) => Some(t.as_str()), _ => None }).collect::<Option<String>>();
             let names = p.proxy_tls.files.0.clone().zip(p.proxy_tls.files.1.clone()).filter(|(c, _)| !c.is_empty());
@@ -981,6 +977,7 @@ impl Builder<'_> {
             p.proxy_tls.vars = names.filter(|_| fixed.is_none()).map(|(c, k)| (c, k, self.prefix.to_path_buf()));
             if on {
                 let load = ssl::StreamClientLoad { commands: p.proxy_tls.commands.clone(), protocols: p.proxy_tls.protocols, fixed, password: p.proxy_tls.files.2.clone(), verify: p.proxy_tls.verify.clone(), ciphers: p.proxy_tls.ciphers.clone(), reuse: p.proxy_tls.reuse, server_name: p.proxy_tls.server_name, analyzing: self.analysis };
+                let load = if unverified { ssl::StreamClientLoad { commands: Vec::new(), verify: (false, None, None, 1), ..load } } else { load };
                 let id = self.stream_clients;
                 self.stream_clients += 1;
                 self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Stream), journal::Load::Tls(ssl::Load::StreamClient { load: Box::new(load), id })));
@@ -989,7 +986,7 @@ impl Builder<'_> {
                 p.proxy_tls.slot = None;
             }
         }
-        if ctx == SSRV && p.proxy_tls.slot.is_some() && p.proxy_tls.verify.0 && p.proxy_tls.verify.1.is_none() { return Err("no proxy_ssl_trusted_certificate for proxy_ssl_verify".into()) }
+        if unverified { self.stream_tls(ssl::Load::Refused { proxy: true, error: "no proxy_ssl_trusted_certificate for proxy_ssl_verify".into() }) }
         Ok(p)
     }
 
