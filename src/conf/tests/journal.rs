@@ -489,3 +489,88 @@ fn failing_stream_upstream_zones_keep_their_errors_and_order() {
     let e = build_text(&format!("stream {{\nresolver 127.0.0.1:5353;\n{groups}server {{ listen 127.0.0.1:9000;\nproxy_pass U:81; }}\n}}")).unwrap_err();
     assert_eq!(e, "upstream \"U\" may not have port 81 in t.conf:12");
 }
+
+fn client_loads(text: &str, notes: Option<&mut Vec<crate::config::Note>>) -> Vec<(Phase, ssl::ClientLoad, usize, Option<usize>)> {
+    let main = parse(text, Path::new("t.conf")).unwrap();
+    let read = super::super::read(&main, Path::new("/p"), &crate::host::Os, notes).unwrap_or_else(|r| panic!("{}", r.error));
+    assert_eq!(read.error, Ok(()));
+    read.journal.into_iter().filter_map(|e| match e { Event::Load(phase, Load::Tls(ssl::Load::Client { load, id, after })) => Some((phase, *load, id, after)), _ => None }).collect()
+}
+
+const CLIENTS: &str = "events { } http { server { listen 127.0.0.1:8080; location /a { proxy_pass https://127.0.0.1:8081; } location /b { proxy_pass https://127.0.0.1:8081; proxy_ssl_server_name on; proxy_ssl_ciphers HIGH; if ($arg_a) { proxy_pass https://127.0.0.1:8082; } limit_except GET { proxy_pass https://127.0.0.1:8083; } } location /c { grpc_pass grpcs://127.0.0.1:8081; } location /d { } } }";
+
+#[test]
+fn client_tls_loads_name_the_slot_they_fill_and_the_one_they_follow() {
+    let plain = |module: &str, analyzing| ssl::ClientLoad { commands: Vec::new(), protocols: [true, true], fixed: None, password: None, verify: (false, None, None, 1), ciphers: None, reuse: true, server_name: false, used: true, module: module.into(), analyzing };
+    let own = |analyzing| ssl::ClientLoad { ciphers: Some("HIGH".into()), server_name: true, ..plain("proxy", analyzing) };
+    let end = Phase::BlockEnd(Block::Http);
+    assert_eq!(client_loads(CLIENTS, None), [
+        (end, plain("proxy", false), 0, None), (end, plain("proxy", false), 1, Some(0)), (end, own(false), 2, None),
+        (end, own(false), 3, Some(2)), (end, own(false), 4, Some(2)), (end, plain("grpc", false), 5, Some(0)),
+    ]);
+    assert_eq!(client_loads(CLIENTS, Some(&mut Vec::new())), [(Phase::Directive, plain("proxy", true), 0, None), (Phase::Directive, own(true), 1, None)]);
+    let text = "events { } http { server { listen 127.0.0.1:8080; location / { proxy_ssl_certificate c.crt; proxy_ssl_certificate_key c.key; proxy_ssl_password_file p; proxy_ssl_verify on; proxy_ssl_trusted_certificate ca.crt; proxy_ssl_crl crl.pem; proxy_ssl_verify_depth 3; proxy_ssl_protocols TLSv1.3; proxy_ssl_session_reuse off; proxy_ssl_conf_command Options -SessionTicket; } } }";
+    let path = |name: &str| Path::new("/p").join(name);
+    let expected = ssl::ClientLoad { commands: vec![("Options".into(), "-SessionTicket".into())], protocols: [false, true], fixed: Some((path("c.crt"), path("c.key"))), password: Some(path("p")), verify: (true, Some(path("ca.crt")), Some(path("crl.pem")), 3), reuse: false, used: false, ..plain("proxy", false) };
+    assert_eq!(client_loads(text, None)[1..], [(end, expected, 1, None)]);
+}
+
+#[test]
+fn levels_share_the_client_tls_they_inherit() {
+    for config in [build_text(CLIENTS).unwrap(), analyzed(CLIENTS).0.unwrap()] {
+        let (server, locations) = (&config.servers[0].level, &config.servers[0].locations);
+        let shared = server.proxy_ssl.client().unwrap();
+        for to in [&server.grpc_ssl, &server.uwsgi_ssl, &locations[0].level.proxy_ssl, &locations[1].level.grpc_ssl, &locations[2].level.grpc_ssl, &locations[3].level.proxy_ssl] { assert!(Arc::ptr_eq(to.client().unwrap(), shared)) }
+        let level = &locations[1].level;
+        let own = level.proxy_ssl.client().unwrap();
+        assert!(!Arc::ptr_eq(own, shared) && own.enable_sni && !shared.enable_sni);
+        let inner = level.script.iter().find_map(|op| if let Op::If(_, _, inner, _) = op { Some(inner) } else { None }).unwrap();
+        for to in [&inner.proxy_ssl, &level.limit_except.as_ref().unwrap().1.proxy_ssl] { assert!(Arc::ptr_eq(to.client().unwrap(), own)) }
+    }
+}
+
+#[test]
+fn a_client_tls_load_is_built_again_when_the_one_it_follows_left_its_slot_empty() {
+    let text = |pass: &str| format!("events {{ }} http {{ server {{ listen 127.0.0.1:8080; proxy_ssl_certificate /nonexistent/twinx-journal/c.crt; proxy_ssl_certificate_key /nonexistent/twinx-journal/c.key; location / {{ {pass} }} }} }}");
+    let config = build_text(&text("")).unwrap();
+    assert!(config.servers[0].level.proxy_ssl.client().is_none() && config.servers[0].locations[0].level.proxy_ssl.client().is_none());
+    let loads = client_loads(&text("proxy_pass https://127.0.0.1:8081;"), None);
+    assert_eq!(loads.iter().map(|l| (l.1.used, l.2, l.3)).collect::<Vec<_>>(), [(true, 0, None), (false, 1, None), (true, 2, Some(1))]);
+    let e = build_text(&text("proxy_pass https://127.0.0.1:8081;")).unwrap_err();
+    assert!(e.contains("/nonexistent/twinx-journal/c.crt"), "{e}");
+}
+
+#[test]
+fn analysis_refuses_a_client_tls_setting_where_it_is_read() {
+    let text = "http { server { listen 127.0.0.1:8080; location / { proxy_pass https://127.0.0.1:8081; proxy_ssl_conf_command NumTickets 1; } location /b { log_not_found bogus; } } }";
+    let failed = "\"NumTickets\" in \"proxy_ssl_conf_command\" is not implemented by twinx";
+    assert_eq!(analyzed(text).0.unwrap_err(), failed);
+    assert_eq!(build_text(text).unwrap_err(), BOGUS);
+    assert_eq!(build_text(&text.replace("log_not_found bogus;", "")).unwrap_err(), failed);
+}
+
+const STREAM_CLIENTS: &str = "events { } stream { proxy_ssl on; server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; } server { listen 127.0.0.1:9001; proxy_pass 127.0.0.1:1; } server { listen 127.0.0.1:9002; proxy_pass 127.0.0.1:1; proxy_ssl_server_name on; proxy_ssl_session_reuse off; proxy_ssl_ciphers HIGH; } server { listen 127.0.0.1:9003; proxy_pass 127.0.0.1:1; proxy_ssl off; } }";
+
+#[test]
+fn stream_client_tls_loads_name_the_slot_they_fill() {
+    let main = parse(STREAM_CLIENTS, Path::new("t.conf")).unwrap();
+    for analyzing in [false, true] {
+        let mut notes = Vec::new();
+        let read = super::super::read(&main, Path::new("/p"), &crate::host::Os, analyzing.then_some(&mut notes)).unwrap_or_else(|r| panic!("{}", r.error));
+        assert_eq!((&read.error, read.stream_clients), (&Ok(()), 2));
+        assert_eq!(read.stream.iter().map(|r| r.level.proxy_tls.slot).collect::<Vec<_>>(), [Some(0), Some(0), Some(1), None]);
+        let loads: Vec<_> = read.journal.into_iter().filter_map(|e| match e { Event::Load(phase, Load::Tls(ssl::Load::StreamClient { load, id })) => Some((phase, *load, id)), _ => None }).collect();
+        let plain = ssl::StreamClientLoad { commands: Vec::new(), protocols: [true, true], fixed: None, password: None, verify: (false, None, None, 1), ciphers: None, reuse: true, server_name: false, analyzing };
+        let own = ssl::StreamClientLoad { ciphers: Some("HIGH".into()), reuse: false, server_name: true, ..plain.clone() };
+        assert_eq!(loads, [(Phase::BlockEnd(Block::Stream), plain, 0), (Phase::BlockEnd(Block::Stream), own, 1)]);
+    }
+}
+
+#[test]
+fn stream_servers_share_the_client_tls_they_inherit() {
+    for config in [build_text(STREAM_CLIENTS).unwrap(), analyzed(STREAM_CLIENTS).0.unwrap()] {
+        let client = |i: usize| config.stream[i].proxy_ssl.as_ref().map(|s| s.get().unwrap());
+        assert!(Arc::ptr_eq(client(0).unwrap(), client(1).unwrap()) && !Arc::ptr_eq(client(0).unwrap(), client(2).unwrap()));
+        assert!(client(2).unwrap().enable_sni && !client(0).unwrap().enable_sni && client(3).is_none());
+    }
+}

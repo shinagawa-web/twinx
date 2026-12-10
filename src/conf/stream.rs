@@ -279,7 +279,7 @@ impl Default for StreamTls {
 
 #[derive(Debug, Clone)]
 pub(super) struct StreamProxyTls {
-    pub slot: Option<Arc<std::sync::OnceLock<Arc<rustls::ClientConfig>>>>,
+    pub slot: Option<usize>,
     pub reuse: bool,
     pub files: (Option<Vec<crate::stream_proxy::Piece>>, Option<Vec<crate::stream_proxy::Piece>>, Option<PathBuf>),
     pub vars: Option<(Vec<crate::stream_proxy::Piece>, Vec<crate::stream_proxy::Piece>, PathBuf)>,
@@ -320,7 +320,7 @@ impl StreamLevel {
         (s.alpn, s.reject_handshake, s.compress, s.dhparam, s.curves, s.ticket_keys, s.sessions.tickets) = (t.alpn, t.reject_handshake, t.compress, t.dhparam, t.curves, t.ticket_keys, t.tickets);
         (s.stapling, s.sessions.cache, s.sessions.builtin, s.sessions.timeout) = (t.stapling, t.session_cache.on, t.session_cache.builtin, t.session_timeout);
         let x = self.proxy_tls;
-        (s.proxy_ssl, s.proxy_ssl_reuse, s.proxy_ssl_files, s.proxy_ssl_vars, s.proxy_ssl_commands) = (x.slot, x.reuse, x.files, x.vars, x.commands);
+        (s.proxy_ssl_reuse, s.proxy_ssl_files, s.proxy_ssl_vars, s.proxy_ssl_commands) = (x.reuse, x.files, x.vars, x.commands);
         (s.proxy_ssl_server_name, s.proxy_ssl_protocols, s.proxy_ssl_ciphers, s.proxy_ssl_name, s.proxy_ssl_verify) = (x.server_name, x.protocols, x.ciphers, x.name, x.verify);
     }
 }
@@ -441,7 +441,7 @@ pub(super) struct StreamRead {
     pub runtime: StreamRuntime,
 }
 
-pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: &[Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>], logs: StreamLogs, maps: crate::stream_proxy::Maps, groups: &BuiltGroups, (cert_caches, session_zones): (&super::plain::BuiltCertCaches, &super::plain::BuiltSessionZones)) -> Vec<Arc<crate::stream_proxy::Server>> {
+pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: &[Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>], logs: StreamLogs, maps: crate::stream_proxy::Maps, groups: &BuiltGroups, (cert_caches, session_zones, clients): (&super::plain::BuiltCertCaches, &super::plain::BuiltSessionZones, &[ssl::ClientSlot])) -> Vec<Arc<crate::stream_proxy::Server>> {
     let logs = logs.build();
     let maps = Arc::new(maps);
     let ssl: Vec<SocketAddr> = read.iter().flat_map(|r| r.server.ssl_listen.clone()).collect();
@@ -453,15 +453,16 @@ pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: &[Arc<crate::limi
         if level.pass_var.is_some() { runtime.level.groups = Arc::clone(groups) }
         server.ssl_listen = server.listen.iter().filter(|a| ssl.contains(a)).copied().collect();
         server.proxy_protocol_listen = server.listen.iter().filter(|a| proxied.contains(a)).copied().collect();
-        Arc::new(server.build(level, runtime, (conn_zones, cert_caches, session_zones)))
+        Arc::new(server.build(level, runtime, (conn_zones, cert_caches, session_zones, clients)))
     }).collect()
 }
 
 impl StreamServer {
-    pub(super) fn build(self, plain: StreamLevel, runtime: StreamRuntime, (conn_zones, cert_caches, session_zones): (&[Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>], &super::plain::BuiltCertCaches, &super::plain::BuiltSessionZones)) -> crate::stream_proxy::Server {
+    pub(super) fn build(self, plain: StreamLevel, runtime: StreamRuntime, (conn_zones, cert_caches, session_zones, clients): (&[Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>], &super::plain::BuiltCertCaches, &super::plain::BuiltSessionZones, &[ssl::ClientSlot])) -> crate::stream_proxy::Server {
         let mut server = runtime.level;
         let cache = |id: Option<usize>| id.and_then(|id| cert_caches.get(&id).cloned().flatten());
         (server.certificate_cache, server.proxy_ssl_cache) = (cache(plain.tls.certificate_cache), cache(plain.proxy_tls.cache));
+        server.proxy_ssl = plain.proxy_tls.slot.and_then(|id| clients.get(id).cloned());
         server.sessions.zone = plain.tls.session_cache.shared.as_ref().and_then(|(name, _)| session_zones.get(name).cloned());
         plain.apply(&mut server, conn_zones);
         (server.listen, server.sockets, server.udp_listen, server.udp_sockets) = (self.listen, self.sockets, self.udp_listen, self.udp_sockets);
@@ -976,9 +977,10 @@ impl Builder<'_> {
             p.proxy_tls.vars = names.filter(|_| fixed.is_none()).map(|(c, k)| (c, k, self.prefix.to_path_buf()));
             if on {
                 let load = ssl::StreamClientLoad { commands: p.proxy_tls.commands.clone(), protocols: p.proxy_tls.protocols, fixed, password: p.proxy_tls.files.2.clone(), verify: p.proxy_tls.verify.clone(), ciphers: p.proxy_tls.ciphers.clone(), reuse: p.proxy_tls.reuse, server_name: p.proxy_tls.server_name, analyzing: self.analysis };
-                let slot = Arc::new(std::sync::OnceLock::new());
-                self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Stream), journal::Load::Tls(ssl::Load::StreamClient(Box::new(load), slot.clone()))));
-                p.proxy_tls.slot = Some(slot);
+                let id = self.stream_clients;
+                self.stream_clients += 1;
+                self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Stream), journal::Load::Tls(ssl::Load::StreamClient { load: Box::new(load), id })));
+                p.proxy_tls.slot = Some(id);
             } else {
                 p.proxy_tls.slot = None;
             }
