@@ -192,7 +192,7 @@ for my $n (0 .. $#rows) {
 	my (undef, $line) = split /\|/, $log[$n];
 
 	if (!defined $head) {
-		like(plain($line, \%name), $log, "$name, log");
+		like(plain($line, \%name), $log, "$name, log " . plain($line, \%name));
 		next;
 	}
 

@@ -2399,14 +2399,16 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     let (mut out, headers, at, url, streamed) = loop {
         let Some(i) = up.choose(&mut tried, &mut hashed).filter(|_| tries > 0) else {
             if tries > 0 && !up.name.is_empty() { seen.begin(up.name.clone()); seen.end(Some(502)); }
-            if timed { fail("timeout") }
-            return gave(if timed { 504 } else { 502 }, &seen)
+            let late = timed && tries == 0;
+            if late { fail("timeout") }
+            return gave(if late { 504 } else { 502 }, &seen)
         };
         let (url, _held) = (format!("fastcgi://{}", up.peers[i].addr.with_uri("")), up.held(i));
         seen.begin(up.peers[i].addr.to_string());
         tries -= 1;
         let disabled = |failed| if up.done(i, failed) { log_at(level, r, "warn", &format!("upstream server temporarily disabled while {READING_HEAD}"), &url) };
         let taken = up.take_for(&up.peers[i].addr, tag, false).filter(|_| level.fastcgi_keep_conn);
+        let kept = taken.is_some();
         let socket = bind.filter(|_| taken.is_none()).and_then(|b| if let Addr::Inet(a) = &up.peers[i].addr { Some(bound(a, b)) } else { None });
         if socket.as_ref().is_some_and(Option::is_none) { return gave(500, &seen) }
         let mut s = match taken { Some(c) => c, None => match connect_within(&up.peers[i].addr, socket.flatten(), level, level.fastcgi_connect_timeout).await {
@@ -2416,7 +2418,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
                 match e { NoAnswer::Unconnected(severity, m) => log_at(level, r, severity, &m, &url), _ => log_at(level, r, "error", &format!("{TIMED_OUT} while {CONNECTING}"), &format!("fastcgi://{}", up.peers[i].addr)) }
                 disabled(true);
                 let cause = if late { "timeout" } else { "error" };
-                timed |= late;
+                timed = late;
                 seen.end(Some(if late { 504 } else { 502 }));
                 fail(cause);
                 if next(cause, false) { continue }
@@ -2473,7 +2475,15 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         let big = big || crate::fastcgi::head(&out).is_some_and(|h| h.1 + 8 > level.fastcgi_buffer_size);
         let head = crate::fastcgi::head(&out).filter(|_| ended.is_ok() && !caught && !big);
         if big { log_at(level, r, "error", "upstream sent too big header while reading response header from upstream", &url) }
-        else if head.is_none() && !caught { log_at(level, r, "error", "upstream prematurely closed FastCGI stdout while reading response header from upstream", &url) }
+        else if head.is_none() && !caught {
+            let why = match &ended {
+                Ok(true) => "upstream prematurely closed FastCGI stdout".to_string(),
+                Err(e) if e.raw_os_error().is_some() => read_failed(if e.kind() == std::io::ErrorKind::BrokenPipe { "writev" } else { "recv" }, e),
+                _ => PREMATURE.to_string(),
+            };
+            let action = if why.starts_with("writev") { SENDING } else { READING_HEAD };
+            log_at(level, r, "error", &format!("{why} while {action}"), &url);
+        }
         let status = head.as_ref().map(|h| crate::fastcgi::status(&h.0));
         seen.end(Some(status.unwrap_or(502)));
         if status.is_some() { seen.head_at(headed_at); }
@@ -2483,6 +2493,8 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         let Some((headers, at)) = head else {
             let cause = if big || caught || matches!(ended, Ok(true)) { "invalid_header" } else { "error" };
             fail(cause);
+            timed = false;
+            if kept && cause == "error" { tries += 1; }
             if next(cause, true) { continue }
             return gave(502, &seen)
         };
@@ -2569,7 +2581,7 @@ async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
     loop {
         let Some(i) = up.choose(&mut tried, &mut hashed).filter(|_| tries > 0) else {
             if tries > 0 && !up.name.is_empty() { seen.begin(up.name.clone()); seen.end(Some(502)); }
-            return seen.on(special(if timed { 504 } else { 502 }))
+            return seen.on(special(if timed && tries == 0 { 504 } else { 502 }))
         };
         seen.begin(up.peers[i].addr.to_string());
         let (addr, _held) = (up.peers[i].addr.clone(), up.held(i));
@@ -2578,6 +2590,7 @@ async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
         let more = tries > 0;
         let disabled = |failed| if up.done(i, failed) { log_at(level, r, "warn", &format!("upstream server temporarily disabled while {READING_HEAD}"), &url) };
         let taken = up.take_for(&addr, tag, false);
+        let kept = taken.is_some();
         let socket = bind.filter(|_| taken.is_none()).and_then(|b| if let Addr::Inet(a) = &addr { Some(bound(a, b)) } else { None });
         if socket.as_ref().is_some_and(Option::is_none) { return special(500) }
         let mut s = match taken {
@@ -2588,7 +2601,7 @@ async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
                     let late = matches!(e, NoAnswer::TimedOut(_));
                     match e { NoAnswer::Unconnected(severity, m) => log_at(level, r, severity, &m, &url), _ => log_at(level, r, "error", &format!("{TIMED_OUT} while {CONNECTING}"), &format!("memcached://{addr}")) }
                     disabled(true);
-                    timed |= late;
+                    timed = late;
                     seen.end(Some(if late { 504 } else { 502 }));
                     if more && next(if late { "timeout" } else { "error" }) { continue }
                     return seen.on(special(if late { 504 } else { 502 }))
@@ -2635,7 +2648,7 @@ async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
             Ok(None) => { log_at(level, r, "error", &format!("{TIMED_OUT} while {READING_HEAD}"), &format!("memcached://{addr}")); timed = true; seen.end(Some(504)); disabled(true); if more && next("timeout") { continue } return seen.on(special(504)) }
         };
         match crate::memcached::head(&buf, &key) {
-            None => { log_at(level, r, "error", "upstream prematurely closed connection while reading response header from upstream", &url); disabled(true); if more && next("error") { continue } return seen.on(special(502)) }
+            None => { log_at(level, r, "error", "upstream prematurely closed connection while reading response header from upstream", &url); disabled(true); tries += usize::from(kept); if (more || kept) && next("error") { continue } return seen.on(special(502)) }
             Some(crate::memcached::Head::Invalid(e)) => { log_at(level, r, "error", &e, &url); disabled(true); if more && next("invalid_response") { continue } return seen.on(special(502)) }
             Some(crate::memcached::Head::NotFound { at }) => {
                 log_at(level, r, "info", &format!("key: \"{}\" was not found by memcached while {READING_HEAD}", String::from_utf8_lossy(&key)), &url);
