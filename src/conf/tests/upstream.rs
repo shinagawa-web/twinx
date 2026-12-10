@@ -171,7 +171,7 @@ fn an_http_upstream_block_is_read_into_plain_data() {
     let mut before = Upstream::new(plain.peers.clone());
     (before.name, before.keepalive, before.balance) = ("u".into(), plain.keepalive.clone(), Balance::LeastConn);
     before.resolving = plain.resolving.iter().map(|(r, _)| r.clone()).collect();
-    assert_eq!(format!("{:?}", plain.build()), format!("{before:?}"));
+    assert_eq!(format!("{:?}", plain.build(&Default::default())), format!("{before:?}"));
     let empty = parse("upstream u {\nzone z;\n}", Path::new("t.conf")).unwrap();
     assert_eq!(http_upstream(&crate::host::Os, &empty[0], &mut crate::config::Notes::default()).unwrap_err(), "no servers are inside upstream in t.conf:1");
     let small = parse("upstream u {\nserver 127.0.0.1:1;\nzone z 1k;\n}", Path::new("t.conf")).unwrap();
@@ -190,7 +190,7 @@ fn sticky_and_hash_are_read_into_plain_data() {
     let mut applied = plain.clone();
     apply_sticky(&mut applied, &names, &plain.sticky[0].0, &plain.sticky[0].1).unwrap();
     apply_hash(&mut applied, &names, &plain.hash[0].0, &plain.hash[0].1, plain.hash[0].2).unwrap();
-    let built = applied.build();
+    let built = applied.build(&Default::default());
     let mut before = Upstream::new(plain.peers.clone());
     (before.name, before.keepalive) = ("u".into(), plain.keepalive.clone());
     before.sticky_cookie = Some(crate::upstream::StickyCookie::parse(&names, &args(&["srv", "expires=max"])).unwrap());

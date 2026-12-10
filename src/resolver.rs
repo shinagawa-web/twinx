@@ -16,6 +16,13 @@ const AAAA: u16 = 28;
 const PTR: u16 = 12;
 const SRV: u16 = 33;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Params {
+    servers: Vec<SocketAddr>,
+    valid: Option<Duration>,
+    types: Vec<u16>,
+}
+
 #[derive(Debug)]
 pub struct Resolver {
     servers: Vec<SocketAddr>,
@@ -91,12 +98,8 @@ type Record = (u16, u16, u16, String);
 
 pub type Service = (SocketAddr, u16, u16);
 
-impl Resolver {
-    pub fn parse(args: &[String], at: &str) -> Result<Resolver, String> {
-        Resolver::parse_noting(args, at, &mut crate::config::Notes::default())
-    }
-
-    pub fn parse_noting(args: &[String], at: &str, notes: &mut crate::config::Notes) -> Result<Resolver, String> {
+impl Params {
+    pub fn parse(args: &[String], at: &str, notes: &mut crate::config::Notes) -> Result<Params, String> {
         let (mut servers, mut valid, mut types) = (Vec::new(), None, vec![A, AAAA]);
         for a in args {
             if let Some((qtype, on)) = a.strip_prefix("ipv4=").map(|v| (A, v)).or_else(|| a.strip_prefix("ipv6=").map(|v| (AAAA, v))) {
@@ -121,7 +124,13 @@ impl Resolver {
             servers.push(addr);
         }
         if types.is_empty() { return Err("\"ipv4\" and \"ipv6\" cannot both be \"off\"".into()); }
-        Ok(Resolver { servers, valid, types, next: AtomicUsize::new(0), cache: Mutex::new(HashMap::new()), names: Mutex::new(HashMap::new()), asking: Mutex::new(HashMap::new()), services: Mutex::new(HashMap::new()), asking_services: Mutex::new(HashMap::new()) })
+        Ok(Params { servers, valid, types })
+    }
+}
+
+impl Resolver {
+    pub fn new(Params { servers, valid, types }: Params) -> Resolver {
+        Resolver { servers, valid, types, next: AtomicUsize::new(0), cache: Mutex::new(HashMap::new()), names: Mutex::new(HashMap::new()), asking: Mutex::new(HashMap::new()), services: Mutex::new(HashMap::new()), asking_services: Mutex::new(HashMap::new()) }
     }
 
     pub async fn resolve(&self, name: &str, timeout: Duration) -> Option<Vec<IpAddr>> {
@@ -435,14 +444,18 @@ mod tests {
         assert_eq!(name(&[1, b'A', 0xc0, 4, 0], 0), Some(("a".into(), 4)));
     }
 
+    fn checked(args: &[String]) -> Result<Params, String> {
+        Params::parse(args, "", &mut crate::config::Notes::default())
+    }
+
     #[test]
     fn parses_the_directive() {
-        let r = Resolver::parse(&["127.0.0.1:5353".into(), "127.0.0.2".into(), "valid=5s".into()], "").unwrap();
+        let r = checked(&["127.0.0.1:5353".into(), "127.0.0.2".into(), "valid=5s".into()]).unwrap();
         assert_eq!((r.servers[1].port(), r.valid), (53, Some(Duration::from_secs(5))));
-        assert_eq!(Resolver::parse(&["valid=x".into()], "").unwrap_err(), "invalid parameter: valid=x");
-        assert_eq!(Resolver::parse(&["a b".into()], "").unwrap_err(), "host not found in resolver \"a b\"");
+        assert_eq!(checked(&["valid=x".into()]).unwrap_err(), "invalid parameter: valid=x");
+        assert_eq!(checked(&["a b".into()]).unwrap_err(), "host not found in resolver \"a b\"");
         assert_eq!(r.types, vec![A, AAAA]);
-        let parse = |a: &[&str]| Resolver::parse(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>(), "").map(|r| r.types);
+        let parse = |a: &[&str]| checked(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>()).map(|r| r.types);
         assert_eq!(parse(&["ipv4=off"]), Ok(vec![AAAA]));
         assert_eq!(parse(&["ipv6=off"]), Ok(vec![A]));
         assert_eq!(parse(&["ipv6=on", "ipv4=on"]), Ok(vec![A, AAAA]));
@@ -469,7 +482,7 @@ mod tests {
         let addr = server.local_addr().unwrap();
         let mut args = vec![addr.to_string()];
         args.extend(params.iter().map(|p| p.to_string()));
-        let r = Resolver::parse(&args, "").unwrap();
+        let r = Resolver::new(checked(&args).unwrap());
         std::thread::spawn(move || {
             let mut buf = [0u8; 512];
             while let Ok((n @ 1.., from)) = server.recv_from(&mut buf) {
@@ -576,7 +589,7 @@ mod tests {
         let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = server.local_addr().unwrap();
         let count = std::sync::Arc::new(AtomicUsize::new(0));
-        let r = Resolver::parse(&[addr.to_string()], "").unwrap();
+        let r = Resolver::new(checked(&[addr.to_string()]).unwrap());
         let counter = count.clone();
         std::thread::spawn(move || {
             let mut buf = [0u8; 512];

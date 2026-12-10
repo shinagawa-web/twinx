@@ -201,7 +201,7 @@ fn passes_are_built_and_recorded_by_directive() {
         assert_eq!(format!("{built:?}"), format!("{old:?}"));
         let id = std::ptr::from_ref(&d) as usize;
         groups.push(b.passes[&id].group.clone());
-        let rebuilt = build_passes(HashMap::from([(id, b.passes[&id].clone())]), &build_upstreams(b.upstreams.clone()), &build_implicit(b.implicit.borrow().clone()));
+        let rebuilt = build_passes(HashMap::from([(id, b.passes[&id].clone())]), &build_upstreams(b.upstreams.clone(), &Default::default()), &build_implicit(b.implicit.borrow().clone()));
         let (r, o) = (&rebuilt[&id], old.as_ref().unwrap());
         assert_eq!(format!("{:?}", (&r.host, r.ssl, &r.uri, &r.url, r.grpc)), format!("{:?}", (&o.host, o.ssl, &o.uri, &o.url, o.grpc)));
         assert_eq!(format!("{:?}", b.default_redirect(&PassFacts::of(&built.unwrap()))), format!("{:?}", b.default_redirect(&PassFacts::of(&old.unwrap()))));

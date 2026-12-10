@@ -43,6 +43,14 @@ pub(super) fn build_limits((reqs, conns): Limits, (req_zones, conn_zones): Limit
     (reqs.into_iter().map(|(id, p)| (id, crate::limit::built(&p, &req_zones))).collect(), conns.into_iter().map(|(id, p)| (id, crate::limit::built_conn(&p, &conn_zones))).collect())
 }
 
+pub(super) type Resolvers = HashMap<usize, crate::resolver::Params>;
+
+pub(super) type BuiltResolvers = HashMap<usize, Arc<Resolver>>;
+
+pub(super) fn build_resolvers(resolvers: Resolvers) -> BuiltResolvers {
+    resolvers.into_iter().map(|(id, params)| (id, Arc::new(Resolver::new(params)))).collect()
+}
+
 pub(super) fn plain_servers(main: &[Directive]) -> Vec<PlainServer> {
     let mut servers = Vec::new();
     for http in main.iter().filter(|d| d.name == "http") {
@@ -65,11 +73,10 @@ pub(super) fn plain_servers(main: &[Directive]) -> Vec<PlainServer> {
 
 type Shared = (<kind::Runtime as kind::Kind>::FileCache, <kind::Runtime as kind::Kind>::LogCache, <kind::Runtime as kind::Kind>::QuicHostKey, <kind::Runtime as kind::Kind>::Resolver, [<kind::Runtime as kind::Kind>::CacheZone; 4], <kind::Runtime as kind::Kind>::CertCache);
 
-pub(super) fn install(servers: &mut [Server], plain: &[PlainServer], (quic_keys, cert_caches): (&HashMap<usize, quic::HostKey>, &BuiltCertCaches), (passes, limits, access_logs, error_logs): (&HashMap<usize, Arc<Proxy>>, &BuiltLimits, &AccessLogs, &ErrorLogs), zones: Arc<HashMap<String, Arc<crate::cache::Zone>>>, names: &crate::vars::Names) {
-    let (mut files, mut logs, mut resolvers, mut caches) = (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
-    let resolver = resolver_for(names.analyzing);
+pub(super) fn install(servers: &mut [Server], plain: &[PlainServer], (quic_keys, cert_caches, resolvers): (&HashMap<usize, quic::HostKey>, &BuiltCertCaches, &BuiltResolvers), (passes, limits, access_logs, error_logs): (&HashMap<usize, Arc<Proxy>>, &BuiltLimits, &AccessLogs, &ErrorLogs), zones: Arc<HashMap<String, Arc<crate::cache::Zone>>>, names: &crate::vars::Names) {
+    let (mut files, mut logs, mut caches) = (HashMap::new(), HashMap::new(), HashMap::new());
     let mut zone = |p: &<kind::Plain as kind::Kind>::CacheZone, directive: &str| p.as_ref().and_then(|(id, a)| caches.entry(*id).or_insert_with(|| cache::cache_zone(names, &zones, directive, a).ok().flatten()).clone());
-    let mut shared = |p: &LevelOf<kind::Plain>| (built(&mut files, &p.open_file_cache, cache::file_cache), built(&mut logs, &p.log_cache, log_cache), p.quic_host_key.as_ref().and_then(|(id, _)| quic_keys.get(id).cloned()), built(&mut resolvers, &p.resolver, resolver), [zone(&p.proxy_cache, "proxy_cache"), zone(&p.fastcgi_cache, "fastcgi_cache"), zone(&p.scgi_cache, "scgi_cache"), zone(&p.uwsgi_cache, "uwsgi_cache")], p.ssl_certificate_cache.as_ref().and_then(|(id, _)| cert_caches.get(id).cloned().flatten()));
+    let mut shared = |p: &LevelOf<kind::Plain>| (built(&mut files, &p.open_file_cache, cache::file_cache), built(&mut logs, &p.log_cache, log_cache), p.quic_host_key.as_ref().and_then(|(id, _)| quic_keys.get(id).cloned()), p.resolver.as_ref().and_then(|(id, _)| resolvers.get(id).cloned()), [zone(&p.proxy_cache, "proxy_cache"), zone(&p.fastcgi_cache, "fastcgi_cache"), zone(&p.scgi_cache, "scgi_cache"), zone(&p.uwsgi_cache, "uwsgi_cache")], p.ssl_certificate_cache.as_ref().and_then(|(id, _)| cert_caches.get(id).cloned().flatten()));
     for (s, p) in servers.iter_mut().zip(plain) {
         set_shared(&mut s.level, &shared(&p.level));
         set_nearest(&mut s.level, p.nearest, (limits, access_logs, error_logs));
@@ -87,20 +94,8 @@ pub(super) fn install(servers: &mut [Server], plain: &[PlainServer], (quic_keys,
     }
 }
 
-pub(super) fn built<T: Clone>(values: &mut HashMap<usize, Option<T>>, plain: &Option<(usize, Vec<String>)>, make: fn(&[String]) -> Result<Option<T>, String>) -> Option<T> {
+fn built<T: Clone>(values: &mut HashMap<usize, Option<T>>, plain: &Option<(usize, Vec<String>)>, make: fn(&[String]) -> Result<Option<T>, String>) -> Option<T> {
     plain.as_ref().and_then(|(id, args)| values.entry(*id).or_insert_with(|| make(args).ok().flatten()).clone())
-}
-
-pub(super) fn resolver_for(analyzing: bool) -> fn(&[String]) -> Result<Option<Arc<Resolver>>, String> {
-    if analyzing { analyzed_resolver } else { resolver }
-}
-
-fn resolver(args: &[String]) -> Result<Option<Arc<Resolver>>, String> {
-    Resolver::parse(args, "").map(|r| Some(Arc::new(r)))
-}
-
-fn analyzed_resolver(args: &[String]) -> Result<Option<Arc<Resolver>>, String> {
-    Resolver::parse_noting(args, "", &mut crate::config::Notes::taking()).map(|r| Some(Arc::new(r)))
 }
 
 fn set_shared(level: &mut Level, value: &Shared) {

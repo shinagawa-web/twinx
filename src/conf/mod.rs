@@ -916,7 +916,7 @@ struct Builder<'a> {
     stream_conn_zones: Vec<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>,
     streams: Vec<stream::StreamRead>,
     mails: Vec<mail::MailRead>,
-    resolvers: HashMap<usize, Arc<Resolver>>,
+    resolvers: plain::Resolvers,
     quic_keys: quic::PlainKeys,
     passes: HashMap<usize, PlainPass>,
     limits: plain::Limits,
@@ -955,7 +955,7 @@ struct MailLevel {
     xclient: bool,
     auth_http_headers: Option<String>,
     real_ip_from: Option<Vec<crate::geo::Net>>,
-    resolver: Option<(usize, Vec<String>)>,
+    resolver: Option<usize>,
     resolver_timeout: Duration,
     client_buffer: usize,
     imap_client_buffer: usize,
@@ -1040,6 +1040,7 @@ struct Read {
     error: Result<(), String>,
     plain: Vec<plain::PlainServer>,
     quic_keys: quic::PlainKeys,
+    resolvers: plain::Resolvers,
     passes: HashMap<usize, PlainPass>,
     upstreams: HashMap<String, upstream::HttpUpstream>,
     implicit: Resolved,
@@ -1083,12 +1084,13 @@ fn read(main: &[Directive], prefix: &Path, host: &dyn Host, kept: Option<&mut Ve
     config.capture_variables = b.names.captures.clone();
     hand(kept, b.notes.take());
     let unprovided = std::mem::take(&mut *b.names.unprovided.lock().unwrap());
-    Ok(Read { config, journal: std::mem::take(&mut b.journal), names: std::mem::take(&mut b.names), set: std::mem::take(&mut b.set), geoip: std::mem::take(&mut b.geoip), unprovided, obsolete: std::mem::take(&mut b.obsolete), error, plain: plain::plain_servers(main), quic_keys: std::mem::take(&mut b.quic_keys), passes: std::mem::take(&mut b.passes), upstreams: std::mem::take(&mut b.upstreams), implicit: b.implicit.take(), limits: std::mem::take(&mut b.limits), limit_zones: (std::mem::take(&mut b.limit_zones), std::mem::take(&mut b.conn_zones)), access_logs: std::mem::take(&mut b.access_logs), error_logs: std::mem::take(&mut b.error_logs), cert_caches: std::mem::take(&mut b.cert_caches), zones: std::mem::take(&mut b.zones), stream: std::mem::take(&mut b.streams), mail: std::mem::take(&mut b.mails), stream_conn_zones: std::mem::take(&mut b.stream_conn_zones), stream_logs: std::mem::take(&mut b.stream_logs), stream_maps: std::mem::take(&mut b.stream_tables), stream_groups: std::mem::take(&mut b.stream_groups) })
+    Ok(Read { config, journal: std::mem::take(&mut b.journal), names: std::mem::take(&mut b.names), set: std::mem::take(&mut b.set), geoip: std::mem::take(&mut b.geoip), unprovided, obsolete: std::mem::take(&mut b.obsolete), error, plain: plain::plain_servers(main), quic_keys: std::mem::take(&mut b.quic_keys), resolvers: std::mem::take(&mut b.resolvers), passes: std::mem::take(&mut b.passes), upstreams: std::mem::take(&mut b.upstreams), implicit: b.implicit.take(), limits: std::mem::take(&mut b.limits), limit_zones: (std::mem::take(&mut b.limit_zones), std::mem::take(&mut b.conn_zones)), access_logs: std::mem::take(&mut b.access_logs), error_logs: std::mem::take(&mut b.error_logs), cert_caches: std::mem::take(&mut b.cert_caches), zones: std::mem::take(&mut b.zones), stream: std::mem::take(&mut b.streams), mail: std::mem::take(&mut b.mails), stream_conn_zones: std::mem::take(&mut b.stream_conn_zones), stream_logs: std::mem::take(&mut b.stream_logs), stream_maps: std::mem::take(&mut b.stream_tables), stream_groups: std::mem::take(&mut b.stream_groups) })
 }
 
 fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Result<Config, Refused> {
-    let Read { mut config, journal, mut names, set, geoip, unprovided: read_unprovided, mut obsolete, error, plain, quic_keys, passes, upstreams, implicit, limits, limit_zones, access_logs, error_logs, cert_caches, zones, stream, mail, stream_conn_zones, stream_logs, stream_maps, stream_groups } = read;
-    let groups = build_upstreams(upstreams);
+    let Read { mut config, journal, mut names, set, geoip, unprovided: read_unprovided, mut obsolete, error, plain, quic_keys, resolvers, passes, upstreams, implicit, limits, limit_zones, access_logs, error_logs, cert_caches, zones, stream, mail, stream_conn_zones, stream_logs, stream_maps, stream_groups } = read;
+    let resolvers = plain::build_resolvers(resolvers);
+    let groups = build_upstreams(upstreams, &resolvers);
     config.upstreams = groups.values().cloned().collect();
     let passes = build_passes(passes, &groups, &build_implicit(implicit));
     {
@@ -1101,10 +1103,10 @@ fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<Strin
     let quic_keys: quic::BuiltKeys = quic_keys.into_iter().map(|(id, (_, key))| (id, quic::host_key(key))).collect();
     let zones = Arc::new(cache::cache_zones_of(&zones));
     config.caches = zones.values().cloned().collect();
-    config.mail = mail::build_servers(mail, names.analyzing);
-    let stream_groups = stream::build_groups(stream_groups);
-    config.stream = stream::build_servers(stream, stream_conn_zones, stream_logs, stream_maps, &stream_groups, &cert_caches);
-    plain::install(&mut config.servers, &plain, (&quic_keys, &cert_caches), (&passes, &limits, &access_logs, &error_logs), Arc::clone(&zones), &names);
+    config.mail = mail::build_servers(mail, &resolvers);
+    let stream_groups = stream::build_groups(stream_groups, &resolvers);
+    config.stream = stream::build_servers(stream, stream_conn_zones, stream_logs, stream_maps, &stream_groups, (&cert_caches, &resolvers));
+    plain::install(&mut config.servers, &plain, (&quic_keys, &cert_caches, &resolvers), (&passes, &limits, &access_logs, &error_logs), Arc::clone(&zones), &names);
     let (filled, built) = journal::replay_names(journal, error, &names, ssl::Built::with_cert_caches(cert_caches).with_quic_keys(quic_keys), &zones, (&groups, &stream_groups));
     built.install(&mut config);
     match filled {
@@ -1358,12 +1360,12 @@ struct Pending<'d> {
 }
 
 impl Builder<'_> {
-    fn resolver(&mut self, d: &Directive) -> Result<Arc<Resolver>, String> {
-        let key = std::ptr::from_ref(d) as usize;
-        if let Some(r) = self.resolvers.get(&key) { return Ok(r.clone()) }
-        let r = Arc::new(self.resolver_noting(&d.args, &d.at)?);
-        self.resolvers.insert(key, r.clone());
-        Ok(r)
+    fn resolver(&mut self, d: &Directive) -> Result<usize, String> {
+        let id = std::ptr::from_ref(d) as usize;
+        if self.resolvers.contains_key(&id) { return Ok(id) }
+        let params = self.resolver_noting(&d.args, &d.at)?;
+        self.resolvers.insert(id, params);
+        Ok(id)
     }
 
     fn check(&self, d: &Directive, ctx: u16) -> Result<(), String> {
@@ -1403,9 +1405,9 @@ impl Builder<'_> {
         for n in notes.into_vec() { self.note(&n.at, n.what) }
     }
 
-    fn resolver_noting(&self, args: &[String], at: &str) -> Result<Resolver, String> {
+    fn resolver_noting(&self, args: &[String], at: &str) -> Result<crate::resolver::Params, String> {
         let mut notes = self.notes();
-        let r = Resolver::parse_noting(args, at, &mut notes);
+        let r = crate::resolver::Params::parse(args, at, &mut notes);
         self.keep(notes);
         r
     }

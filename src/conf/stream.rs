@@ -224,8 +224,7 @@ pub(super) struct StreamLevel {
     pub access_log: Vec<usize>,
     #[allow(dead_code)]
     pub open_log_file_cache: Option<Vec<String>>,
-    #[allow(dead_code)]
-    pub resolver: Option<Vec<String>>,
+    pub resolver: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -442,7 +441,7 @@ pub(super) struct StreamRead {
     pub runtime: StreamRuntime,
 }
 
-pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: Vec<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>, logs: StreamLogs, maps: crate::stream_proxy::Maps, groups: &BuiltGroups, cert_caches: &super::plain::BuiltCertCaches) -> Vec<Arc<crate::stream_proxy::Server>> {
+pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: Vec<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>, logs: StreamLogs, maps: crate::stream_proxy::Maps, groups: &BuiltGroups, (cert_caches, resolvers): (&super::plain::BuiltCertCaches, &super::plain::BuiltResolvers)) -> Vec<Arc<crate::stream_proxy::Server>> {
     let conn_zones: Vec<Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>> = conn_zones.into_iter().map(Arc::new).collect();
     let logs = logs.build();
     let maps = Arc::new(maps);
@@ -451,6 +450,7 @@ pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: Vec<crate::limit:
     read.into_iter().map(|StreamRead { mut server, level, mut runtime }| {
         runtime.level.logs = level.access_log.iter().map(|&i| Arc::clone(&logs[i])).collect();
         runtime.level.maps = Arc::clone(&maps);
+        runtime.level.resolver = level.resolver.and_then(|id| resolvers.get(&id).cloned());
         runtime.level.group = level.pass_group.as_deref().and_then(|name| named_group(groups, name)).cloned();
         if level.pass_var.is_some() { runtime.level.groups = Arc::clone(groups) }
         server.ssl_listen = server.listen.iter().filter(|a| ssl.contains(a)).copied().collect();
@@ -511,25 +511,25 @@ pub(super) struct StreamUpstream {
     pub balance: crate::stream_proxy::Balance,
     pub zone: Option<(String, u64)>,
     pub resolver_timeout: Option<Duration>,
-    pub resolver: Option<(Arc<Resolver>, Duration)>,
+    pub resolver: Option<(usize, Duration)>,
 }
 
 impl StreamUpstream {
-    pub(super) fn build(self) -> crate::stream_proxy::Group {
+    pub(super) fn build(self, resolvers: &super::plain::BuiltResolvers) -> crate::stream_proxy::Group {
         let mut balance = self.balance;
         if let crate::stream_proxy::Balance::Consistent(_, points) = &mut balance { *points = crate::stream_proxy::points(&self.peers) }
         let mut group = crate::stream_proxy::Group::new(self.name, self.peers);
         group.balance = balance;
         group.resolving = self.resolving.into_iter().map(|(r, _)| r).collect();
-        group.resolver = self.resolver;
+        group.resolver = self.resolver.and_then(|(id, timeout)| resolvers.get(&id).map(|r| (Arc::clone(r), timeout)));
         group
     }
 }
 
 pub(super) type BuiltGroups = Arc<Vec<Arc<crate::stream_proxy::Group>>>;
 
-pub(super) fn build_groups(groups: Vec<StreamUpstream>) -> BuiltGroups {
-    Arc::new(groups.into_iter().map(|plain| Arc::new(plain.build())).collect())
+pub(super) fn build_groups(groups: Vec<StreamUpstream>, resolvers: &super::plain::BuiltResolvers) -> BuiltGroups {
+    Arc::new(groups.into_iter().map(|plain| Arc::new(plain.build(resolvers))).collect())
 }
 
 fn named_group<'a>(groups: &'a [Arc<crate::stream_proxy::Group>], name: &str) -> Option<&'a Arc<crate::stream_proxy::Group>> {
@@ -861,8 +861,8 @@ impl Builder<'_> {
                 "proxy_ssl_ciphers" => { p.proxy_tls.ciphers = Some(d.args[0].clone()); proxy_ssl.get_or_insert(p.proxy_tls.slot.is_some()); }
                 "server_names_hash_bucket_size" | "server_names_hash_max_size" | "variables_hash_bucket_size" | "variables_hash_max_size"
                 | "map_hash_bucket_size" | "map_hash_max_size" => {}
-                "resolver" if d.args == ["off"] => (s.resolver, p.resolver) = (None, Some(d.args.clone())),
-                "resolver" => (s.resolver, p.resolver) = (Some(self.resolver(d).map_err(at)?), Some(d.args.clone())),
+                "resolver" if d.args == ["off"] => p.resolver = None,
+                "resolver" => p.resolver = Some(self.resolver(d).map_err(at)?),
                 "proxy_ssl_verify" | "proxy_ssl_trusted_certificate" | "proxy_ssl_crl" | "proxy_ssl_verify_depth" => {
                     let v = &mut p.proxy_tls.verify;
                     match d.name.as_str() {
