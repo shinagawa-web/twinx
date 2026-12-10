@@ -856,8 +856,8 @@ fn log(logs: &[Arc<crate::log::Log>], level: &str, msg: &str) {
 fn bind(config: &conf::Config, open: &[(TcpListener, SocketAddr)], stderr: bool) -> Result<Vec<(TcpListener, SocketAddr)>, String> {
     guarded("opening the listening sockets", || http::bind(config, open, |failed| match failed {
         Some(e) => {
-            if stderr { eprintln!("twinx: [emerg] {e}") }
             log(&config.emerg_logs, "emerg", e);
+            if stderr { to_stderr(&format!("twinx: [emerg] {e}\n")) }
         }
         None => {
             log(&config.notice_logs, "notice", "try again to bind() after 500ms");
@@ -871,11 +871,15 @@ fn emerg(msg: &str, log: Option<&Path>) {
 }
 
 fn report(level: &str, msg: &str, log: Option<&Path>) {
-    eprintln!("twinx: [{level}] {msg}");
     let time = crate::clock::local().format("%Y/%m/%d %H:%M:%S");
     let line = format!("{time} [{level}] {}#0: {msg}\n", std::process::id());
     let file = log.and_then(|p| OpenOptions::new().create(true).append(true).open(p).ok());
     let _ = file.map(|mut f| f.write_all(line.as_bytes()));
+    to_stderr(&format!("twinx: [{level}] {msg}\n"));
+}
+
+fn to_stderr(text: &str) {
+    let _ = std::io::stderr().write_all(text.as_bytes());
 }
 
 #[cfg(test)]
