@@ -321,7 +321,10 @@ pub fn stream_level_plain(host: &dyn Host, p: &mut StreamLevel, d: &Directive, m
         "pass" => match crate::piece::template_with(&d.args[0], maps) {
             Ok(pieces) if pieces.iter().any(|p| matches!(p, crate::piece::Piece::Var(_))) => p.pass_to = Some(pieces),
             Ok(_) => match pass_to(host, &d.args[0]) {
-                Some(addr) => p.pass_to = Some(vec![crate::piece::Piece::Text(addr.to_string())]),
+                Some(addr) => {
+                    if let Some(name) = not_looked_up(host, &d.args[0]) { notes.note(&d.at, unchecked_host(name, &d.name)) }
+                    p.pass_to = Some(vec![crate::piece::Piece::Text(addr.to_string())]);
+                }
                 None => return Err(at(format!("invalid address \"{}\"", d.args[0]))),
             },
             Err(name) => stream_unimplemented(notes, &d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
@@ -520,7 +523,10 @@ pub fn stream_upstream_block(host: &dyn Host, d: &Directive, names: &[String], z
         }
         check_directive(e, SUPS)?;
         match stream_peer(host, &e.args) {
-            Ok(Ok((p, None))) => upstream.peers.push(p),
+            Ok(Ok((p, None))) => {
+                if let Some(name) = not_looked_up(host, &e.args[0]) { notes.note(&e.at, unchecked_host(name, &e.name)) }
+                upstream.peers.push(p)
+            }
             Ok(Ok((peer, Some((name, port, service))))) => upstream.resolving.push((crate::stream_upstream::Resolving { peer, host: name, port, service }, e.at.clone())),
             Ok(Err(m)) => stream_unimplemented(notes, &e.at, m)?,
             Err(m) => return Err(format!("{m} in {}", e.at)),
@@ -630,7 +636,9 @@ impl Builder<'_> {
         if let Some(name) = zones.iter().find(|(_, size)| **size == 0).map(|z| z.0) { return Err(format!("zero size shared memory zone \"{name}\"")) }
         let remembering: Vec<_> = self.stream_groups.iter().filter(|g| !g.resolving.is_empty()).filter_map(|g| g.zone.as_ref().map(|(zone, _)| GroupLoad::Resolve { group: g.name.clone(), zone: zone.clone(), size: zones[zone] })).collect();
         for load in remembering { self.record_stream_group(load) }
-        let geoip = crate::geoip::parse(self.host.files(), &block.iter().filter(|d| d.name.starts_with("geoip_") && stream_reads(d, STREAM)).cloned().collect::<Vec<_>>());
+        let mut notes = self.notes();
+        let geoip = crate::geoip::parse(self.host.files(), &block.iter().filter(|d| d.name.starts_with("geoip_") && stream_reads(d, STREAM)).cloned().collect::<Vec<_>>(), &mut notes);
+        self.keep(notes);
         let plain = StreamLevel { error_log: self.errors.clone(), ..StreamLevel::default() };
         let top = self.stream_level(block, STREAM, Context::Stream, plain)?;
         parsed.3 = Some(geoip?);
@@ -642,6 +650,7 @@ impl Builder<'_> {
             self.later = later_upstreams(block, d);
             let mut level = self.stream_level(inner, SSRV, Context::StreamServer, top.clone())?;
             let defaults: Vec<Socket> = servers.iter().flat_map(|s| s.server.defaults.iter().cloned()).collect();
+            inner.iter().filter(|e| e.name == "listen").for_each(|e| self.note_host(e, &e.args[0]));
             let plain = stream_server(self.host, d, &defaults, &mut self.ignored, self.analysis)?;
             if plain.listen.is_empty() && plain.udp_listen.is_empty() { continue }
             let certified = !level.tls.certificates.is_empty();
@@ -734,7 +743,7 @@ impl Builder<'_> {
                             return Err(at(port_refused(self.written(name), port)));
                         }
                         None => match stream_upstream(self.host, &d.args[0]) {
-                            Ok(addr) => p.pass = Some(addr),
+                            Ok(addr) => { self.note_host(d, &d.args[0]); p.pass = Some(addr) }
                             Err(m) => self.unimplemented_stream(&d.at, m)?,
                         },
                     }
@@ -837,7 +846,7 @@ impl Builder<'_> {
                     Ok(pieces) => p.sets.push((d.args[0][1..].to_ascii_lowercase(), pieces)),
                     Err(name) => self.unimplemented_stream(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
                 },
-                "set_real_ip_from" => p.real_ip_from.extend(real_ip_from(self.host, &d.args[0]).map_err(at)?),
+                "set_real_ip_from" => p.real_ip_from.extend(self.real_ip_from(d)?),
                 "allow" | "deny" => access.get_or_insert_default().push((access_net(&d.args[0]).map_err(at)?, d.name == "allow")),
                 "map" | "geo" | "limit_conn_zone" => {}
                 "limit_conn" => {
