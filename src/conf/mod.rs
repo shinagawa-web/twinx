@@ -1332,7 +1332,7 @@ fn skip_unimplemented(block: &[Directive], ctx: Option<Context>, skips: &mut Ski
         }
         let inner_ctx = ctx.and_then(|c| inner_context(c, &d.name));
         let inner = d.block.as_deref().filter(|_| !DATA_BLOCKS.contains(&d.name.as_str())).map(|b| skip_unimplemented(b, inner_ctx, skips, user, notes)).transpose()?;
-        out.push(Directive { name: d.name.clone(), args: d.args.clone(), block: inner.or_else(|| d.block.clone()), at: d.at.clone() });
+        out.push(Directive { name: d.name.clone(), args: d.args.clone(), block: inner.or_else(|| d.block.clone()), at: d.at.clone(), end: d.end.clone() });
     }
     if !kept.is_empty() { skips.insert(out.as_ptr() as usize, kept); }
     Ok(out)
