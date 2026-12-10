@@ -615,7 +615,7 @@ fn server_tls_loads_hold_plain_options_in_http_stream_and_mail() {
 
 #[test]
 fn plain_server_options_build_the_session_zone_they_name() {
-    let sessions = ssl::SessionOptions::of(&crate::tls::Sessions::default(), Some("d10d".into()));
+    let sessions = ssl::SessionOptions { zone: Some("d10d".into()), ..Default::default() };
     let options = ssl::ServerOptions { verify: false, sessions, compress: false, ciphers: None, protocols: [true, true], prefer: false, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None };
     let zones = HashMap::from([("d10d".to_string(), crate::tls::SessionZone::default()), ("other".to_string(), crate::tls::SessionZone::default())]);
     let built = options.clone().build(&zones);

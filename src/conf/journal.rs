@@ -39,7 +39,7 @@ pub(super) enum Event {
 type Groups<'a> = (&'a upstream::BuiltUpstreams, &'a [Arc<crate::stream_proxy::Group>]);
 
 impl Load {
-    fn run(self, names: &crate::vars::Names, built: &mut ssl::Built, zones: &cache::BuiltCacheZones, groups: Groups<'_>) -> Result<(), String> {
+    fn run(self, names: &crate::vars::Names, built: &mut ssl_build::Built, zones: &cache::BuiltCacheZones, groups: Groups<'_>) -> Result<(), String> {
         match self {
             Load::Log(l) => l.run(built.logs()),
             Load::Tls(l) => l.run_into(names, built),
@@ -68,10 +68,10 @@ impl Load {
 }
 
 pub(super) fn replay(journal: Vec<Event>, read: Result<(), String>) -> Result<(), String> {
-    replay_in(journal, read, &crate::vars::Names::default(), &mut ssl::Built::default(), &HashMap::new(), (&HashMap::new(), &[]))
+    replay_in(journal, read, &crate::vars::Names::default(), &mut ssl_build::Built::default(), &HashMap::new(), (&HashMap::new(), &[]))
 }
 
-fn replay_in(journal: Vec<Event>, read: Result<(), String>, names: &crate::vars::Names, built: &mut ssl::Built, zones: &cache::BuiltCacheZones, groups: Groups<'_>) -> Result<(), String> {
+fn replay_in(journal: Vec<Event>, read: Result<(), String>, names: &crate::vars::Names, built: &mut ssl_build::Built, zones: &cache::BuiltCacheZones, groups: Groups<'_>) -> Result<(), String> {
     walk(journal, read, |load| load.run(names, built, zones, groups))
 }
 
@@ -114,7 +114,7 @@ fn merged(load: &Load) -> u8 {
     }
 }
 
-pub(super) fn replay_names(journal: Vec<Event>, read: Result<(), String>, names: &crate::vars::Names, mut built: ssl::Built, zones: &cache::BuiltCacheZones, groups: Groups<'_>) -> (Result<(), String>, ssl::Built) {
+pub(super) fn replay_names(journal: Vec<Event>, read: Result<(), String>, names: &crate::vars::Names, mut built: ssl_build::Built, zones: &cache::BuiltCacheZones, groups: Groups<'_>) -> (Result<(), String>, ssl_build::Built) {
     let result = replay_in(journal, read, names, &mut built, zones, groups);
     (result, built)
 }

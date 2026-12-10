@@ -443,7 +443,7 @@ pub(super) struct StreamRead {
     pub level: StreamLevel,
 }
 
-pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: &[Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>], (logs, files): (StreamLogs, &super::log::BuiltLogs), maps: crate::stream_proxy::Maps<crate::geoip::Conf>, groups: &BuiltGroups, (cert_caches, session_zones, clients, resolvers): (&super::plain::BuiltCertCaches, &super::plain::BuiltSessionZones, &[ssl::ClientSlot], &super::plain::BuiltResolvers)) -> Vec<Arc<crate::stream_proxy::Server>> {
+pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: &[Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>], (logs, files): (StreamLogs, &super::log::BuiltLogs), maps: crate::stream_proxy::Maps<crate::geoip::Conf>, groups: &BuiltGroups, (cert_caches, session_zones, clients, resolvers): (&super::plain::BuiltCertCaches, &super::plain::BuiltSessionZones, &[ssl_build::ClientSlot], &super::plain::BuiltResolvers)) -> Vec<Arc<crate::stream_proxy::Server>> {
     let logs = logs.build(files);
     let maps = Arc::new(maps);
     let ssl: Vec<Socket> = read.iter().flat_map(|r| r.server.ssl_listen.clone()).collect();
@@ -468,7 +468,7 @@ pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: &[Arc<crate::limi
 }
 
 impl StreamServer {
-    fn build(self, plain: StreamLevel, server: &mut crate::stream_proxy::Server, (conn_zones, cert_caches, session_zones, clients): (&[Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>], &super::plain::BuiltCertCaches, &super::plain::BuiltSessionZones, &[ssl::ClientSlot])) {
+    fn build(self, plain: StreamLevel, server: &mut crate::stream_proxy::Server, (conn_zones, cert_caches, session_zones, clients): (&[Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>], &super::plain::BuiltCertCaches, &super::plain::BuiltSessionZones, &[ssl_build::ClientSlot])) {
         let cache = |id: Option<usize>| id.and_then(|id| cert_caches.get(&id).cloned().flatten());
         (server.certificate_cache, server.proxy_ssl_cache) = (cache(plain.tls.certificate_cache), cache(plain.proxy_tls.cache));
         server.proxy_ssl = plain.proxy_tls.slot.and_then(|id| clients.get(id).cloned());
