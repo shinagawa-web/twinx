@@ -258,6 +258,17 @@ jobs:
             exit 1
           fi
 
+      - name: Temporary comparison with PCRE2
+        run: |
+          rustup toolchain install --profile minimal
+          cp crates/engine/src/backtrack.rs "$RUNNER_TEMP/new.rs"
+          cp tmpdiff/old.rs crates/engine/src/backtrack.rs
+          cargo build -p twinx-engine --release --locked --example diff && target/release/examples/diff time | sed 's/^/OLD/' || true
+          cp "$RUNNER_TEMP/new.rs" crates/engine/src/backtrack.rs
+          cargo build -p twinx-engine --release --locked --example diff || exit 0
+          target/release/examples/diff time || true
+          for seed in 31 32 33; do python3 -I tmpdiff/gen.py libpcre2-8.so.0 $seed 25000 target/release/examples/diff first || true; done
+
       - name: Build twinx-engine for wasm32-unknown-unknown
         if: steps.changed.outputs.build == 'true'
         run: |
