@@ -3,6 +3,7 @@ use super::*;
 mod access;
 mod analysis;
 mod backends;
+mod build;
 mod cache;
 mod checks;
 mod http;
