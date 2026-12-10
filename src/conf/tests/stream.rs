@@ -440,7 +440,6 @@ fn a_stream_upstream_block_is_read_into_plain_data() {
     let mut before = crate::stream_proxy::Group::new("u".into(), plain.peers.clone());
     before.balance = crate::stream_proxy::Balance::Consistent(key.clone(), crate::stream_proxy::points(&plain.peers));
     before.resolving = plain.resolving.iter().map(|(r, _)| r.clone()).collect();
-    before.zone = Some("z".into());
     assert_eq!(format!("{:?}", plain.build()), format!("{before:?}"));
     let empty = parse("upstream u {\nzone z 1m;\n}", Path::new("t.conf")).unwrap();
     assert_eq!(stream_upstream_block(&crate::host::Os, &empty[0], &[], &mut zones, &mut crate::config::Notes::default(), &mut |_| Ok(())).unwrap_err(), "no servers are inside upstream in t.conf:1");
