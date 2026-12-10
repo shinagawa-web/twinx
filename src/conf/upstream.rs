@@ -109,7 +109,7 @@ pub(super) fn apply_hash(up: &mut HttpUpstream, names: &crate::vars::Names, args
     if !used { return Ok(()) }
     up.balance = match args.get(1) {
         Some(_) => {
-            let points = crate::stream_proxy::chash_points(up.peers.iter().enumerate().filter(|(_, p)| !p.backup).map(|(i, p)| (i, &*p.name, p.weight as u64)));
+            let points = twinx_engine::stream_upstream::chash_points(up.peers.iter().enumerate().filter(|(_, p)| !p.backup).map(|(i, p)| (i, &*p.name, p.weight as u64)));
             Balance::Consistent(key, if up.zones.is_empty() { points? } else { points.unwrap_or_default() })
         }
         None => Balance::Hash(key),

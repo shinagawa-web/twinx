@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use chrono::{DateTime, Local};
 
-pub use twinx_engine::vars::{add_set, add_user, builtin_in, changeable, nginx_has, Names, Part, Template, Var};
+pub use twinx_engine::vars::{add_set, add_user, builtin_in, bytes, changeable, nginx_has, plain, Names, Part, Template, Var};
 
 #[derive(Debug, Default)]
 pub struct Shared {
@@ -451,19 +451,6 @@ pub fn text(b: &[u8]) -> String {
         out.extend(chunk.invalid().iter().filter_map(|&c| char::from_u32(0x10FF00 + c as u32)));
     }
     out
-}
-
-pub fn bytes(s: &str) -> Vec<u8> {
-    if plain(s.as_bytes()) { return s.as_bytes().to_vec() }
-    let mut out = Vec::with_capacity(s.len());
-    for c in s.chars() {
-        match c as u32 { n @ 0x10FF00.. => out.push(n as u8), _ => out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()) }
-    }
-    out
-}
-
-pub fn plain(utf8: &[u8]) -> bool {
-    !utf8.contains(&0xf4)
 }
 
 pub fn header(r: &Request, name: &str) -> Option<String> {
