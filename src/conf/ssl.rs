@@ -422,6 +422,7 @@ pub(super) enum Load {
     Client { load: Box<ClientLoad>, id: usize, after: Option<usize> },
     OcspZone { name: String, size: u64, at: String },
     Mail(Box<MailLoad>),
+    StreamCiphers { list: String, protocols: [bool; 2], at: String },
     Stream(Box<StreamLoad>),
     StreamClient { load: Box<StreamClientLoad>, id: usize },
 }
@@ -431,6 +432,7 @@ pub(super) struct StreamLoad {
     pub(super) alpn: Vec<Vec<u8>>,
     pub(super) cache: Option<usize>,
     pub(super) commands: Vec<(String, String)>,
+    pub(super) dhparam: Option<PathBuf>,
     pub(super) server: ServerLoad,
 }
 
@@ -575,6 +577,33 @@ pub(super) struct ServerLoad {
     pub(super) options: ServerOptions,
 }
 
+fn commanded_server(load: ServerLoad, commands: &[(String, String)], strict: bool, dhparam: Option<PathBuf>, cache: Option<usize>, names: &crate::vars::Names, built: &Built) -> Result<Option<crate::tls::ServerTls>, String> {
+    let ServerLoad { mut files, passwords, named, trust, options } = load;
+    let mut options = options.build(&built.session_zones);
+    let named = named.map(|prefix| (cache.and_then(|id| built.cert_caches.get(&id).cloned().flatten()), prefix));
+    let plain = options.clone();
+    let extra = match server_conf_commands("ssl_conf_command", commands, &mut options) {
+        Err(_) if !strict => Ok([Vec::new(), Vec::new()]),
+        r => r,
+    };
+    let trust: Vec<&Path> = trust.iter().map(PathBuf::as_path).collect();
+    let variable = |files: &[(PathBuf, PathBuf)]| files.iter().any(|(cert, key)| [cert, key].iter().any(|p| p.to_string_lossy().contains('$')));
+    let later = !extra.as_ref().is_ok_and(|e| e[0].is_empty());
+    if later && !files.is_empty() && !variable(&files) {
+        let first: Vec<(&Path, &Path)> = files.iter().map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
+        crate::tls::server((&first, passwords.as_deref()), None, &trust, plain)?;
+    }
+    if let Some(file) = dhparam.as_ref().filter(|_| later) { crate::tls::dhparam(file)? }
+    let extra = extra?;
+    files.extend(extra[0].iter().cloned().zip(extra[1].iter().cloned()));
+    let named = named.filter(|_| variable(&files));
+    let files: Vec<(&Path, &Path)> = files.iter().map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
+    let named = named.as_ref().map(|(cache, prefix)| (cache.clone(), prefix.as_path(), names));
+    let tls = (!files.is_empty()).then(|| crate::tls::server((&files, passwords.as_deref()), named, &trust, options)).transpose()?;
+    if let Some(file) = dhparam.filter(|_| !later) { crate::tls::dhparam(&file)? }
+    Ok(tls)
+}
+
 #[derive(Default)]
 pub(super) struct Built {
     cert_caches: super::plain::BuiltCertCaches,
@@ -654,29 +683,7 @@ impl Load {
                 _ => Ok(()),
             },
             Load::Server { load, commands, strict, dhparam, cache } => {
-                let ServerLoad { mut files, passwords, named, trust, options } = *load;
-                let mut options = options.build(&built_tls.session_zones);
-                let named = named.map(|prefix| (cache.and_then(|id| built_tls.cert_caches.get(&id).cloned().flatten()), prefix));
-                let plain = options.clone();
-                let extra = match server_conf_commands("ssl_conf_command", &commands, &mut options) {
-                    Err(_) if !strict => Ok([Vec::new(), Vec::new()]),
-                    r => r,
-                };
-                let trust: Vec<&Path> = trust.iter().map(PathBuf::as_path).collect();
-                let variable = |files: &[(PathBuf, PathBuf)]| files.iter().any(|(cert, key)| [cert, key].iter().any(|p| p.to_string_lossy().contains('$')));
-                let later = !extra.as_ref().is_ok_and(|e| e[0].is_empty());
-                if later && !files.is_empty() && !variable(&files) {
-                    let first: Vec<(&Path, &Path)> = files.iter().map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
-                    crate::tls::server((&first, passwords.as_deref()), None, &trust, plain)?;
-                }
-                if let Some(file) = dhparam.as_ref().filter(|_| later) { crate::tls::dhparam(file)? }
-                let extra = extra?;
-                files.extend(extra[0].iter().cloned().zip(extra[1].iter().cloned()));
-                let named = named.filter(|_| variable(&files));
-                let files: Vec<(&Path, &Path)> = files.iter().map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
-                let named = named.as_ref().map(|(cache, prefix)| (cache.clone(), prefix.as_path(), names));
-                let built = (!files.is_empty()).then(|| crate::tls::server((&files, passwords.as_deref()), named, &trust, options)).transpose()?;
-                if let Some(file) = dhparam.filter(|_| !later) { crate::tls::dhparam(&file)? }
+                let built = commanded_server(*load, &commands, strict, dhparam, cache, names, built_tls)?;
                 built_tls.servers.push(built);
                 Ok(())
             }
@@ -705,18 +712,10 @@ impl Load {
                 built_tls.mail.push((index, Arc::new(tls)));
                 Ok(())
             }
+            Load::StreamCiphers { list, protocols, at } => crate::tls::server_ciphers(&list, protocols).map(|_| ()).map_err(|e| format!("{e} in {at}")),
             Load::Stream(l) => {
-                let StreamLoad { index, alpn, cache, commands, server } = *l;
-                let ServerLoad { mut files, passwords, named, trust, options } = server;
-                let mut options = options.build(&built_tls.session_zones);
-                let extra = server_conf_commands("ssl_conf_command", &commands, &mut options)?;
-                files.extend(extra[0].iter().cloned().zip(extra[1].iter().cloned()));
-                let named = named.map(|prefix| (cache.and_then(|id| built_tls.cert_caches.get(&id).cloned().flatten()), prefix));
-                let files: Vec<(&Path, &Path)> = files.iter().map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
-                let trust: Vec<&Path> = trust.iter().map(PathBuf::as_path).collect();
-                let named = named.as_ref().map(|(cache, prefix)| (cache.clone(), prefix.as_path(), names));
-                let tls = crate::tls::server((&files, passwords.as_deref()), named, &trust, options)?.with_alpns(alpn);
-                built_tls.stream.push((index, Arc::new(tls)));
+                let StreamLoad { index, alpn, cache, commands, dhparam, server } = *l;
+                if let Some(tls) = commanded_server(server, &commands, true, dhparam, cache, names, built_tls)? { built_tls.stream.push((index, Arc::new(tls.with_alpns(alpn)))) }
                 Ok(())
             }
             Load::StreamClient { load, id } => {

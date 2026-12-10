@@ -1,0 +1,128 @@
+#!/usr/bin/perl
+
+use warnings;
+use strict;
+
+use Test::More;
+
+BEGIN { use FindBin; chdir($FindBin::Bin); }
+
+use lib 'lib';
+use Test::Nginx;
+
+select STDERR; $| = 1;
+select STDOUT; $| = 1;
+
+use POSIX qw/ WNOHANG /;
+
+my $t = Test::Nginx->new()
+	->has(qw/http stream stream_ssl stream_map stream_return/)
+	->has_daemon('openssl')->plan(13);
+
+my $d = $t->testdir();
+
+$t->write_file('openssl.conf', <<EOF);
+[ req ]
+default_bits = 2048
+encrypt_key = no
+distinguished_name = req_distinguished_name
+[ req_distinguished_name ]
+EOF
+
+system('openssl req -x509 -new '
+	. "-config $d/openssl.conf -subj /CN=localhost/ "
+	. "-out $d/cert.pem -keyout $d/cert.key "
+	. ">>$d/openssl.out 2>&1") == 0
+	or die "Can't create certificate: $!\n";
+
+$t->write_file('error.log', '');
+
+my $first = 'listen 127.0.0.1:8443 ssl; return a;';
+my $second = 'listen 127.0.0.1:8444 ssl; return a;';
+my $cert = 'ssl_certificate cert.pem; ssl_certificate_key cert.key;';
+my $missing = 'ssl_certificate missing.pem; ssl_certificate_key missing.key;';
+my $cipher = 'ssl_ciphers NOSUCH-CIPHER;';
+my $command = 'ssl_conf_command NoSuchCommand 1;';
+
+my $bad_cipher = qr/SSL_CTX_set_cipher_list\("NOSUCH-CIPHER"\) failed/;
+my $bad_command = qr/SSL_CONF_cmd\("NoSuchCommand", "1"\) failed/;
+my $bad_cert = qr/cannot load certificate "[^"]*missing\.pem"/;
+
+like(said($t, "server { $first $cert } server { $second $cert }"),
+	qr/test is successful/, 'no error');
+
+like(said($t, "server { $first $cert $cipher }"
+	. " server { $second $cert order_unknown; }"),
+	qr/unknown directive "order_unknown"/,
+	'a reading error in a later server wins over a cipher');
+like(said($t, "server { $first $cert $command }"
+	. " server { $second $cert order_unknown; }"),
+	qr/unknown directive "order_unknown"/,
+	'a reading error in a later server wins over a command');
+like(said($t, "server { $first $cert $cipher } map_hash_max_size bad;"),
+	qr/"map_hash_max_size" directive invalid number/,
+	'a wrong hash size wins over a cipher');
+
+like(said($t, "server { $first $cert $cipher }", 'order_unknown;'),
+	$bad_cipher, 'a cipher is checked when stream ends');
+
+like(said($t, "server { $first $missing $cipher }"),
+	$bad_cipher, 'a cipher is checked before the certificate');
+like(said($t, "server { $first $cert $cipher ssl_verify_client on; }"),
+	$bad_cipher, 'a cipher is checked before ssl_verify_client');
+like(said($t, "server { $first $missing $command }"),
+	$bad_cert, 'a certificate loads before a command is applied');
+like(said($t, "server { $first $cert $command ssl_dhparam missing.dh; }"),
+	qr/missing\.dh/, 'dhparam loads before a command is applied');
+
+like(said($t, "server { $first $missing } server { $second $cert $cipher }"),
+	$bad_cert, 'a certificate wins over a cipher in a later server');
+like(said($t, "server { $first $cert $command }"
+	. " server { $second $cert $cipher }"),
+	$bad_command, 'a command wins over a cipher in a later server');
+like(said($t, "server { $first $cert $cipher }"
+	. " server { $second ssl_certificate cert.pem; }"),
+	$bad_cipher, 'a cipher wins over a missing key in a later server');
+like(said($t, "server { $first $cert $cipher } server { $second }"),
+	$bad_cipher, 'a cipher wins over a later server without certificate');
+
+sub said {
+	my ($t, $stream, $http) = @_;
+	my $d = $t->testdir();
+	$http = '' unless defined $http;
+
+	$t->write_file_expand('test.conf', <<"EOF");
+%%TEST_GLOBALS%%
+
+events {
+}
+
+stream {
+    $stream
+}
+
+http {
+    $http
+}
+EOF
+
+	my $pid = fork();
+	die "Unable to fork(): $!\n" unless defined $pid;
+
+	if ($pid == 0) {
+		open STDOUT, '>', '/dev/null';
+		open STDERR, '>', "$d/test.err";
+		exec($Test::Nginx::NGINX, '-p', "$d/", '-c', 'test.conf',
+			'-e', 'test.log', '-t')
+			or POSIX::_exit(1);
+	}
+
+	for (1 .. 500) {
+		last if waitpid($pid, WNOHANG) != 0;
+		select undef, undef, undef, 0.01;
+	}
+
+	unlink "$d/nginx.pid";
+
+	return $t->read_file('test.err');
+}

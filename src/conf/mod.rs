@@ -1234,8 +1234,9 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Con
             "stream" => {
                 let block = d.block.as_deref().unwrap_or_default();
                 b.streams = b.stream(block).map_err(|e| hash_error_first(b.host, block, e))?;
-                b.journal.push(journal::Event::End(journal::Block::Stream));
-                config.warnings.extend(numbers_and_maps(b.host, block)?);
+                let hashes = numbers_and_maps(b.host, block);
+                if b.analysis || hashes.is_ok() { b.journal.push(journal::Event::End(journal::Block::Stream)) }
+                config.warnings.extend(hashes?);
                 variables_hash(b.host, block, true, &mut config.warnings)?;
                 let names: Vec<Vec<String>> = b.streams.iter()
                     .map(|s| if s.level.names.is_empty() && s.level.name_regexes.is_empty() { vec![String::new()] } else { s.level.names.clone() }).collect();

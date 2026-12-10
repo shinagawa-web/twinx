@@ -599,7 +599,7 @@ fn server_tls_loads_hold_plain_options_in_http_stream_and_mail() {
 
     let stream = server_loads(&format!("events {{ }} stream {{ server {{ listen 127.0.0.1:8443 ssl; return a; {SERVER_TLS} }} }}"));
     let stream: Vec<_> = stream.into_iter().filter_map(|l| match l { ssl::Load::Stream(l) => Some((l.server, l.commands)), _ => None }).collect();
-    assert_eq!(stream, [(ssl::ServerLoad { named: None, ..expected.clone() }, commands.to_vec())]);
+    assert_eq!(stream, [(ssl::ServerLoad { named: Some(PathBuf::from("/p")), ..expected.clone() }, commands.to_vec())]);
 
     let mail = server_loads(&format!("events {{ }} mail {{ auth_http 127.0.0.1:80; server {{ listen 127.0.0.1:8993 ssl; protocol imap; {SERVER_TLS} }} }}"));
     let mail: Vec<_> = mail.into_iter().filter_map(|l| match l { ssl::Load::Mail(l) => Some((l.server, l.commands, l.ciphers)), _ => None }).collect();
@@ -616,4 +616,39 @@ fn plain_server_options_build_the_session_zone_they_name() {
     assert!(built.sessions.zone.is_some_and(|z| Arc::ptr_eq(&z, &zones["d10d"])));
     assert!(built.sessions.tickets && !built.sessions.cache && built.sessions.timeout == 300 && built.tls13.is_none() && !built.ktls);
     assert!(options.build(&HashMap::new()).sessions.zone.is_none());
+}
+
+const STREAM_CERT: &str = "ssl_certificate /nonexistent/twinx-journal/s.crt; ssl_certificate_key /nonexistent/twinx-journal/s.key;";
+
+#[test]
+fn a_wrong_stream_cipher_is_reported_when_stream_ends() {
+    let cipher = format!("server {{ listen 127.0.0.1:8443 ssl; return a; {STREAM_CERT} ssl_verify_client on;\nssl_ciphers NOSUCH-CIPHER; }}");
+    let wrong = "SSL_CTX_set_cipher_list(\"NOSUCH-CIPHER\") failed in t.conf:2";
+    let fails = |rest: &str| build_text(&format!("stream {{ {cipher} {rest}")).unwrap_err();
+    assert_eq!(fails("}"), wrong);
+    let e = fails("server { listen 127.0.0.1:8082 ipv6only=bad; return a; } }");
+    assert!(e.contains("ipv6only"), "{e}");
+    let good = cipher.replace("ssl_verify_client on;", "");
+    let fails = |rest: &str| build_text(&format!("stream {{ {good} {rest}")).unwrap_err();
+    for rest in ["}", "server { listen 127.0.0.1:8444 ssl; return a; ssl_certificate c.crt; } }", "server { listen 127.0.0.1:8444 ssl; return a; } }", "} http { log_not_found bogus; }"] { assert_eq!(fails(rest), wrong, "{rest}") }
+    assert_eq!(fails("\nmap_hash_max_size bad; }"), "\"map_hash_max_size\" directive invalid number in t.conf:3");
+}
+
+#[test]
+fn a_failing_stream_certificate_wins_over_a_stream_conf_command_and_a_later_cipher() {
+    for rest in ["ssl_conf_command NumTickets 1; }", "} server { listen 127.0.0.1:8444 ssl; return a; ssl_certificate c.crt; ssl_certificate_key c.key; ssl_ciphers NOSUCH-CIPHER; }"] {
+        let e = build_text(&format!("stream {{ server {{ listen 127.0.0.1:8443 ssl; return a; {STREAM_CERT} {rest} }}")).unwrap_err();
+        assert!(e.contains("/nonexistent/twinx-journal/s.crt"), "{e}");
+    }
+}
+
+#[test]
+fn a_wrong_stream_conf_command_is_refused_with_certificates_in_variables() {
+    let variable = "listen 127.0.0.1:8443 ssl; return a; ssl_certificate $ssl_server_name.crt; ssl_certificate_key $ssl_server_name.key;";
+    for (command, error) in [("Protocol TLSv1.4", "SSL_CONF_cmd(\"Protocol\", \"TLSv1.4\") failed"), ("NumTickets 1", "\"NumTickets\" in \"ssl_conf_command\" is not implemented by twinx")] {
+        assert_eq!(build_text(&format!("stream {{ server {{ {variable} ssl_conf_command {command}; }} }}")).unwrap_err(), error);
+    }
+    let c = build_text(&format!("stream {{ server {{ {variable} ssl_conf_command certificate d.crt; ssl_conf_command privatekey d.key; }} }}")).unwrap();
+    assert_eq!(c.stream[0].cert_vars.as_ref().unwrap().0.len(), 2);
+    assert!(c.stream[0].tls.is_some());
 }
