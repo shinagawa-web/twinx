@@ -157,12 +157,16 @@ fn load(a: &Args) -> Result<conf::Config, String> {
 fn load_read(a: &Args) -> Result<(conf::Config, Vec<(PathBuf, Vec<u8>)>), String> {
     let file = a.prefix.join(&a.conf);
     let text = std::fs::read(&file).map_err(|e| format!("open() \"{}\" failed ({e})", file.display()))?;
-    let globals = config::read_in(&a.globals, Path::new("command line"), file.parent().unwrap_or(Path::new("")), &disk::Disk)?;
-    let parsed = config::read(&text, &file, &disk::Disk)?;
+    let dir = file.parent().unwrap_or(Path::new(""));
+    let refused = |main: &[config::Directive], error: String| twinx_engine::check::first_refusal(main, nginx_directives::Context::Main).unwrap_or(error);
+    let (globals, error) = config::read_up_to_error(&a.globals, Path::new("command line"), dir, &disk::Disk);
+    let mut main = globals.directives;
+    if let Some(e) = error { return Err(refused(&main, e)) }
+    let (parsed, error) = config::read_up_to_error(&text, &file, dir, &disk::Disk);
+    main.extend(parsed.directives);
+    if let Some(e) = error { return Err(refused(&main, e)) }
     let mut read = vec![(file.clone(), text)];
     read.extend(globals.read.into_iter().chain(parsed.read));
-    let mut main = globals.directives;
-    main.extend(parsed.directives);
     if !main.iter().any(|d| d.name == "error_log") { main.extend(config::parse(&format!("error_log \"{}\" error;", a.error_log.display()), &file, &disk::Disk)?); }
     let config = conf::build_refusing(&main, &a.prefix, &host::Os).map_err(|r| { r.warnings.iter().for_each(|w| report("warn", w, Some(&a.prefix.join(&a.error_log)))); r.error })?;
     config.ignored.iter().for_each(|w| report("emerg", w, Some(&a.prefix.join(&a.error_log))));
