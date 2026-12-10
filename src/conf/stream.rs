@@ -734,7 +734,7 @@ impl Builder<'_> {
                     let pieces = files.iter().map(|(c, k)| Ok((template(c)?, template(k)?))).collect::<Result<Vec<_>, String>>()?;
                     server.cert_vars = Some((pieces, self.prefix.to_path_buf()));
                 }
-                let named = variable.then(|| (None, self.prefix.to_path_buf()));
+                let named = variable.then(|| self.prefix.to_path_buf());
                 let load = ssl::StreamLoad { index: servers.len(), alpn: level.tls.alpn.clone(), cache: level.tls.certificate_cache, server: ssl::ServerLoad { files, passwords: level.tls.password_file.clone(), named, trust, session_zone: level.tls.session_cache.shared.as_ref().map(|s| s.0.clone()), options } };
                 self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Stream), journal::Load::Tls(ssl::Load::Stream(Box::new(load)))));
             }

@@ -514,7 +514,7 @@ fn client(load: ClientLoad) -> Result<Option<Arc<rustls::ClientConfig>>, String>
 pub(super) struct ServerLoad {
     pub(super) files: Vec<(PathBuf, PathBuf)>,
     pub(super) passwords: Option<PathBuf>,
-    pub(super) named: Option<(Option<Arc<crate::tls::CertCache>>, PathBuf)>,
+    pub(super) named: Option<PathBuf>,
     pub(super) trust: Vec<PathBuf>,
     pub(super) session_zone: Option<String>,
     pub(super) options: crate::tls::Options,
@@ -586,7 +586,7 @@ impl Load {
             Load::Server { load, commands, strict, dhparam, cache } => {
                 let ServerLoad { mut files, passwords, named, trust, session_zone, mut options } = *load;
                 options.sessions.zone = session_zone.and_then(|name| built_tls.session_zones.get(&name).cloned());
-                let named = named.map(|(_, prefix)| (cache.and_then(|id| built_tls.cert_caches.get(&id).cloned().flatten()), prefix));
+                let named = named.map(|prefix| (cache.and_then(|id| built_tls.cert_caches.get(&id).cloned().flatten()), prefix));
                 let plain = options.clone();
                 let extra = match server_conf_commands("ssl_conf_command", &commands, &mut options) {
                     Err(_) if !strict => Ok([Vec::new(), Vec::new()]),
@@ -639,7 +639,7 @@ impl Load {
                 let StreamLoad { index, alpn, cache, server } = *l;
                 let ServerLoad { files, passwords, named, trust, session_zone, mut options } = server;
                 options.sessions.zone = session_zone.and_then(|name| built_tls.session_zones.get(&name).cloned());
-                let named = named.map(|(_, prefix)| (cache.and_then(|id| built_tls.cert_caches.get(&id).cloned().flatten()), prefix));
+                let named = named.map(|prefix| (cache.and_then(|id| built_tls.cert_caches.get(&id).cloned().flatten()), prefix));
                 let files: Vec<(&Path, &Path)> = files.iter().map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
                 let trust: Vec<&Path> = trust.iter().map(PathBuf::as_path).collect();
                 let named = named.as_ref().map(|(cache, prefix)| (cache.clone(), prefix.as_path(), names));

@@ -115,7 +115,7 @@ impl Builder<'_> {
             if let Err(e) = server_conf_commands("ssl_conf_command", &l.ssl_conf_command, &mut options) { if strict { return Err(e) } }
         } else {
             let files: Vec<(PathBuf, PathBuf)> = l.ssl_certificate.iter().zip(&l.ssl_certificate_key).map(|(cert, key)| (cert.clone(), key.clone())).collect();
-            let load = ssl::ServerLoad { passwords: l.ssl_password_file.clone(), named: Some((None, self.prefix.to_path_buf())), trust: trust.iter().map(|p| p.to_path_buf()).collect(), session_zone: l.ssl_session_zone.clone(), options, files };
+            let load = ssl::ServerLoad { passwords: l.ssl_password_file.clone(), named: Some(self.prefix.to_path_buf()), trust: trust.iter().map(|p| p.to_path_buf()).collect(), session_zone: l.ssl_session_zone.clone(), options, files };
             let load = ssl::Load::Server { load: Box::new(load), commands: l.ssl_conf_command.clone(), strict, dhparam: l.ssl_dhparam.clone().filter(|_| strict), cache: l.ssl_certificate_cache_id };
             self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::Tls(load)));
         }
