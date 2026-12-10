@@ -156,7 +156,7 @@ fn limit_req_and_limit_conn_are_built_from_their_plain_values() {
     let conn_zones = crate::limit::declare_conn_plain(&block, &names, 0, &mut |_: crate::limit::ZoneLoad| {}).unwrap();
     let req = Builder::plain_limit_req(&[strings(&["zone=a", "burst=5", "nodelay"]), strings(&["zone=b", "delay=2"])], &req_zones).unwrap();
     let conn = Builder::plain_limit_conn(&[strings(&["c", "3"]), strings(&["d", "4"])], &conn_zones).unwrap();
-    let (reqs, conns) = crate::conf::plain::build_limits((std::collections::HashMap::from([(7, req)]), std::collections::HashMap::from([(7, conn)])), &crate::limit::Zones { req: crate::limit::build_zones(req_zones), conn: crate::limit::build_conn_zones(conn_zones), ..Default::default() });
+    let (reqs, conns) = crate::conf::plain_build::build_limits((std::collections::HashMap::from([(7, req)]), std::collections::HashMap::from([(7, conn)])), &crate::limit::Zones { req: crate::limit::build_zones(req_zones), conn: crate::limit::build_conn_zones(conn_zones), ..Default::default() });
     assert_eq!(reqs[&7].iter().map(|l| l.zone().name.as_str()).collect::<Vec<_>>(), ["a", "b"]);
     let req_text = format!("{:?}", reqs[&7]);
     assert!(req_text.contains("rate: 1000, ") && req_text.contains("}, burst: 5000, delay: 18446744073709551615 }") && req_text.contains("rate: 2000, ") && req_text.contains("}, burst: 0, delay: 2000 }"), "{req_text}");
