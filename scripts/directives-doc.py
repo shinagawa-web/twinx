@@ -5,7 +5,7 @@ It reads two tables from the source: NGINX_DIRECTIVES in
 crates/engine/src/nginx_directives.rs, every directive nginx has with its module and
 contexts, and DIRECTIVES, what twinx accepts when serving with the contexts
 it accepts each in: the `<AREA>_DIRECTIVES` table of each area in
-src/conf/<area>.rs and MOD_DIRECTIVES in src/conf/mod.rs. A directive of an nginx module is
+<area>.rs and MOD_DIRECTIVES, in src/conf/ or crates/engine/src/conf/. A directive of an nginx module is
 accepted when twinx has a directive of that name in one of the module's
 contexts for it, so "server" of ngx_stream_upstream_module is not
 accepted although "server" of ngx_http_upstream_module is.
@@ -29,17 +29,16 @@ from collections import defaultdict
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 NGINX = os.path.join(ROOT, "crates", "engine", "src", "nginx_directives.rs")
-CONF = os.path.join(ROOT, "src", "conf", "mod.rs")
-CONF_DIR = os.path.join(ROOT, "src", "conf")
-TABLE = re.compile(r"^(?:pub\(super\) )?const \w+_DIRECTIVES: &\[Spec\] = &\[\n(.*?)^\];", re.M | re.S)
-NOTES = re.compile(r"^(?:pub\(super\) )?const \w+_NOTES: &\[\(&str, &str, &str\)\] = &\[\n(.*?)^\];", re.M | re.S)
+CONF_DIRS = [os.path.join(ROOT, "src", "conf"), os.path.join(ROOT, "crates", "engine", "src", "conf")]
+TABLE = re.compile(r"^(?:pub(?:\(\w+\))? )?const \w+_DIRECTIVES: &\[Spec\] = &\[\n(.*?)^\];", re.M | re.S)
+NOTES = re.compile(r"^(?:pub(?:\(\w+\))? )?const \w+_NOTES: &\[\(&str, &str, &str\)\] = &\[\n(.*?)^\];", re.M | re.S)
 OUT = os.path.join(ROOT, "docs", "directives.md")
 
 # Directives the configuration parser reads itself (crates/engine/src/config.rs), wherever they are.
 PARSER = {"include"}
 
-# The nginx context of each single context flag of src/conf/mod.rs (a const of one number). The
-# flags made of others (HSL, MSM, SSM, ...) are read from src/conf/mod.rs.
+# The nginx context of each single context flag of the conf files (a const of one number). The
+# flags made of others (HSL, MSM, SSM, ...) are read from the same files.
 FLAGS = {
     "MAIN": "Main",
     "EVENTS": "Events",
@@ -66,13 +65,22 @@ def nginx_directives():
     return [(n, m, set(re.findall(r"Context::(\w+)", c))) for n, m, c in entries]
 
 
+def conf_texts():
+    """The text of each Rust file of src/conf/ and crates/engine/src/conf/."""
+    for folder in CONF_DIRS:
+        for file in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+            if file.endswith(".rs"):
+                yield open(os.path.join(folder, file)).read()
+
+
 def twinx_directives():
     """The nginx contexts twinx accepts each of its directives in."""
-    text = open(CONF).read()
-    consts = dict(re.findall(r"^const (\w+): u16 = ([^;]+);", text, re.M))
+    consts = {}
+    for text in conf_texts():
+        consts.update(re.findall(r"^(?:pub(?:\(\w+\))? )?const (\w+): u16 = ([^;]+);", text, re.M))
 
     def mask(expr):
-        """The bits of a flag expression such as `HSL | LIF`, by the consts of src/conf/mod.rs."""
+        """The bits of a flag expression such as `HSL | LIF`, by the consts of the conf files."""
         out = 0
         for term in (t.strip() for t in expr.split("|")):
             out |= int(term, 0) if term[0].isdigit() else mask(consts[term])
@@ -81,7 +89,7 @@ def twinx_directives():
     single = {name: mask(expr) for name, expr in consts.items() if expr.strip()[0].isdigit()}
     unknown = sorted(set(single) - set(FLAGS))
     if unknown:
-        raise SystemExit(f"src/conf/mod.rs has context flags with no nginx context here: {unknown}")
+        raise SystemExit(f"the conf files have context flags with no nginx context here: {unknown}")
 
     def contexts(expr):
         bits = mask(expr)
@@ -95,21 +103,19 @@ def twinx_directives():
 
 
 def tables():
-    """The text of each table of directive rows in src/conf/: MOD_DIRECTIVES and each area's."""
-    for file in sorted(os.listdir(CONF_DIR)):
-        if file.endswith(".rs"):
-            yield from TABLE.findall(open(os.path.join(CONF_DIR, file)).read())
+    """The text of each table of directive rows: MOD_DIRECTIVES and each area's."""
+    for text in conf_texts():
+        yield from TABLE.findall(text)
 
 
 def marked():
     """(option, reason) of each no-op, validated and differing option of the `<AREA>_NOTES` tables, by kind."""
     out = {"no-op": [], "validated": [], "differs": []}
-    for file in sorted(os.listdir(CONF_DIR)):
-        if file.endswith(".rs"):
-            for notes in NOTES.findall(open(os.path.join(CONF_DIR, file)).read()):
-                strings = [re.sub(r"\\(.)", r"\1", s) for s in re.findall(r'"((?:[^"\\]|\\.)*)"', notes)]
-                for kind, option, reason in zip(strings[0::3], strings[1::3], strings[2::3]):
-                    out[kind].append((option, reason))
+    for text in conf_texts():
+        for notes in NOTES.findall(text):
+            strings = [re.sub(r"\\(.)", r"\1", s) for s in re.findall(r'"((?:[^"\\]|\\.)*)"', notes)]
+            for kind, option, reason in zip(strings[0::3], strings[1::3], strings[2::3]):
+                out[kind].append((option, reason))
     return {kind: sorted(entries) for kind, entries in out.items()}
 
 

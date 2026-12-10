@@ -249,7 +249,11 @@ jobs:
       - name: Refuse the server's system crates in the engine
         if: steps.changed.outputs.build == 'true'
         run: |
-          if grep -rnE 'std::fs|std::net|std::process|libc|tokio|rustls' crates/engine/src crates/engine/Cargo.toml crates/engine-wasm/src crates/engine-wasm/Cargo.toml; then
+          used='std::(fs|net|process)|std::\{[^;]*\b(fs|net|process)\b|\b(libc|\w*tokio\w*|\w*rustls\w*)::|(^|[;{}]) *(pub(\([a-z: ]+\))? +)?use +(::)?\{?(libc|\w*tokio|\w*rustls)|\bextern +crate\b'
+          found=0
+          grep -rnE "$used" crates/engine/src crates/engine-wasm/src && found=1
+          grep -nE 'libc|tokio|rustls' crates/engine/Cargo.toml crates/engine-wasm/Cargo.toml && found=1
+          if [ "$found" = 1 ]; then
             echo "ci: twinx-engine must not use the file system, sockets, processes, libc, tokio or rustls" >&2
             exit 1
           fi
