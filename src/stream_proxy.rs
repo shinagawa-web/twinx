@@ -8,17 +8,11 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+pub use twinx_engine::piece::{template_with, Piece, VARIABLES};
+
 use crate::vars::Escape;
 
 const BUFFER: usize = 16384;
-
-pub const VARIABLES: &[&str] = &["remote_addr", "remote_port", "binary_remote_addr", "server_addr", "server_port", "proxy_protocol_addr", "proxy_protocol_port", "proxy_protocol_server_addr", "proxy_protocol_server_port", "realip_remote_addr", "realip_remote_port", "connection", "nginx_version", "hostname", "pid", "msec", "time_local", "time_iso8601", "bytes_received", "bytes_sent", "session_time", "upstream_addr", "upstream_bytes_sent", "upstream_bytes_received", "upstream_connect_time", "upstream_first_byte_time", "upstream_session_time", "limit_conn_status", "status", "ssl_session_reused", "ssl_session_id", "ssl_cipher", "ssl_server_name", "server_name", "ssl_alpn_protocol", "ssl_protocol", "ssl_client_verify", "ssl_client_cert", "ssl_client_raw_cert", "ssl_client_escaped_cert", "ssl_client_s_dn", "ssl_client_i_dn", "ssl_client_serial", "ssl_client_fingerprint", "ssl_client_v_start", "ssl_client_v_end", "ssl_client_v_remain", "ssl_preread_server_name", "ssl_preread_alpn_protocols", "ssl_preread_protocol", "protocol"];
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum Piece {
-    Text(String),
-    Var(String),
-}
 
 #[derive(Default)]
 pub struct Maps(pub Vec<(String, crate::map::Map<Vec<Piece>>)>, pub Vec<(String, Option<Vec<Piece>>, crate::geo::Geo)>, pub Vec<(String, Vec<Piece>, Vec<(u32, String)>)>, pub Option<crate::geoip::Conf>);
@@ -533,28 +527,6 @@ impl Default for Server {
     fn default() -> Server {
         Server { listen: Vec::new(), sockets: Vec::new(), udp_listen: Vec::new(), udp_sockets: Vec::new(), binds: Vec::new(), requests: 0, responses: None, proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), log_cache: None, download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), defaults: Vec::new(), certificates: Vec::new(), keys: Vec::new(), password_file: None, certificate_cache: None, protocols: [true, true], ciphers: None, prefer: false, conf_commands: Vec::new(), verify: 0, verify_depth: 1, client_certificate: None, trusted_certificate: None, crl: None, ocsp: None, ocsp_responder: None, ocsp_cache: None, alpn: Vec::new(), cert_vars: None, tls: None, preread: false, reject_handshake: false, stapling: Default::default(), preread_buffer: 16384, preread_timeout: Duration::from_secs(30), proxy_protocol_timeout: Duration::from_secs(30), ssl_handshake_timeout: Duration::from_secs(60), pass_to: None, bind: None, pass_var: None, groups: Arc::default(), half_close: false, buffer: BUFFER, nodelay: true, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, proxy_ssl: None, proxy_ssl_reuse: true, proxy_ssl_files: (None, None, None), proxy_ssl_vars: None, proxy_ssl_cache: None, proxy_ssl_commands: Vec::new(), proxy_ssl_server_name: false, proxy_ssl_protocols: [true, true], proxy_ssl_ciphers: None, socket_keepalive: false, proxy_ssl_name: None, pass_name: None, proxy_ssl_verify: (false, None, None, 1), resolver: None, resolver_timeout: Duration::from_secs(30), name_regexes: Vec::new(), server_name: String::new(), sessions: crate::tls::Sessions::default(), compress: false, dhparam: None, curves: None, ticket_keys: Vec::new(), sets: Vec::new() }
     }
-}
-
-pub fn template_with(value: &str, maps: &[String]) -> Result<Vec<Piece>, String> {
-    let (mut pieces, mut rest) = (Vec::new(), value);
-    while let Some(i) = rest.find('$') {
-        if i > 0 { pieces.push(Piece::Text(rest[..i].into())) }
-        let after = &rest[i + 1..];
-        let (name, next) = match after.strip_prefix('{') {
-            Some(inner) => match inner.find('}') { Some(j) => (&inner[..j], &inner[j + 1..]), None => (inner, "") },
-            None => {
-                let j = if after.starts_with(|c: char| c.is_ascii_digit()) { 1 } else { after.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(after.len()) };
-                (&after[..j], &after[j..])
-            }
-        };
-        let lower = name.to_ascii_lowercase();
-        let capture = !lower.is_empty() && lower.bytes().all(|c| c.is_ascii_digit());
-        if !capture && !VARIABLES.contains(&lower.as_str()) && !crate::geoip::VARIABLES.iter().any(|v| *v == lower) && !maps.contains(&lower) && !lower.starts_with("proxy_protocol_tlv_") { return Err(lower) }
-        pieces.push(Piece::Var(lower));
-        rest = next;
-    }
-    if !rest.is_empty() { pieces.push(Piece::Text(rest.into())) }
-    Ok(pieces)
 }
 
 #[derive(Default)]
