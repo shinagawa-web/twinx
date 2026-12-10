@@ -52,6 +52,15 @@ impl Load {
             Load::Module(l) => l.run(&crate::disk::Disk),
         }
     }
+
+    fn check(self, files: &dyn crate::config::Files) -> Result<(), String> {
+        match self {
+            Load::Tls(l) => l.check(),
+            Load::File(l) => l.read(files).map(drop),
+            Load::Module(l) => l.run(files),
+            Load::Log(_) | Load::Cache(_) | Load::Limit(_) | Load::Session(_) | Load::Upstream(_) | Load::StreamGroup(_) => Ok(()),
+        }
+    }
 }
 
 pub(super) fn replay(journal: Vec<Event>, read: Result<(), String>) -> Result<(), String> {
@@ -59,25 +68,33 @@ pub(super) fn replay(journal: Vec<Event>, read: Result<(), String>) -> Result<()
 }
 
 fn replay_in(journal: Vec<Event>, read: Result<(), String>, names: &crate::vars::Names, built: &mut ssl::Built, zones: &cache::BuiltCacheZones, groups: Groups<'_>) -> Result<(), String> {
+    walk(journal, read, |load| load.run(names, built, zones, groups))
+}
+
+pub(super) fn check(journal: Vec<Event>, read: Result<(), String>, files: &dyn crate::config::Files) -> Result<(), String> {
+    walk(journal, read, |load| load.check(files))
+}
+
+fn walk(journal: Vec<Event>, read: Result<(), String>, mut run: impl FnMut(Load) -> Result<(), String>) -> Result<(), String> {
     let mut last = Vec::new();
     let mut open: Vec<(Block, Load)> = Vec::new();
     for event in journal {
         match event {
             Event::Load(Phase::CycleEnd, load) => last.push(load),
             Event::Load(Phase::BlockEnd(block), load) => open.push((block, load)),
-            Event::Load(Phase::Directive, load) => load.run(names, built, zones, groups)?,
+            Event::Load(Phase::Directive, load) => run(load)?,
             Event::End(block) => {
                 let (mut ended, rest): (Vec<_>, Vec<_>) = open.into_iter().partition(|(b, _)| *b == block);
                 open = rest;
                 ended.sort_by_key(|(_, load)| merged(load));
-                ended.into_iter().try_for_each(|(_, load)| load.run(names, built, zones, groups))?;
+                ended.into_iter().try_for_each(|(_, load)| run(load))?;
             }
             Event::Refused { at, message } => return Err(format!("{message} in {at}")),
         }
     }
     read?;
     last.sort_by_key(|load| !matches!(load, Load::Log(_)));
-    last.into_iter().try_for_each(|load| load.run(names, built, zones, groups))
+    last.into_iter().try_for_each(run)
 }
 
 fn merged(load: &Load) -> u8 {
