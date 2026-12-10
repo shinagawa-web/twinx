@@ -3,6 +3,7 @@ use std::net::{IpAddr, SocketAddr};
 use crate::conf::{Condition, Config, Fallback, Level, LevelMethods, Location, Match, Proxy, Server, ServerName};
 use crate::http::{Script, Stop};
 use crate::vars::{Part, Render, Sent, Var};
+use twinx_engine::route;
 
 pub const USAGE: &str = "usage: twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...]
 
@@ -224,7 +225,7 @@ pub fn explain(config: &Config, ask: &Ask) -> Result<Vec<String>, String> {
     if !given_host { head += &format!("Host: {authority}\r\n") }
     ask.headers.iter().for_each(|(n, v)| head += &format!("{n}: {v}\r\n"));
     head += "\r\n";
-    let (server, location, mut r) = crate::http::route(config, listen, &head).map_err(|status| format!("the request is answered with status {status}"))?;
+    let (server, location, mut r) = crate::http::route(config, &listen, listen, &head).map_err(|status| format!("the request is answered with status {status}"))?;
     if config.servers.iter().any(|s| s.ssl.contains(&listen)) { r.ssl = Some(Default::default()) }
     let mut location = location.map(|i| &server.locations[i]);
     let mut lines = vec![server_line(server)];
@@ -247,7 +248,7 @@ pub fn explain(config: &Config, ask: &Ask) -> Result<Vec<String>, String> {
     let mut tried = false;
     'search: loop {
         while let (Some(l), false) = (location, ended) {
-            let limited = crate::http::limited(&l.level, &to);
+            let limited = route::limited(&l.level, &to.method);
             if let Some((_, _, w)) = &l.level.limit_except {
                 lines.push(format!("limit_except {} ({}) {}", w.at, w.value, if limited.is_some() { "applies" } else { "not applied" }));
             }
@@ -480,8 +481,8 @@ fn later(v: &Var, r: &crate::vars::Request) -> bool {
 }
 
 fn default_line(config: &Config, listen: SocketAddr, host: Option<&str>) -> Option<String> {
-    if crate::http::named(config, listen, host).is_some() { return None }
-    let server = crate::http::default_server(config, listen);
+    if route::named(config, &listen, host).is_some() { return None }
+    let server = route::default_server(config, &listen);
     let by = server.defaults_at.iter().find(|(a, _)| *a == listen).map_or_else(|| format!("implicit {listen} (the first server there)"), |(_, at)| format!("{at} {listen}"));
     Some(format!("default_server {by}: no server_name matched \"{}\"", host.unwrap_or_default()))
 }
@@ -603,6 +604,21 @@ mod tests {
         assert_eq!(location_of(conf, "http://a:8080/o/a"), "location t:10 /o/");
         assert_eq!(location_of(conf, "http://a:8080/%70/./q//a"), "location t:7 /p/q/");
         assert_eq!(location_of("location = /x { }", "http://a:8080/y"), "location none");
+    }
+
+    #[test]
+    fn routes_what_was_read_as_what_was_built() {
+        let text = "events { }\nhttp {\nserver { listen 127.0.0.1:8080; server_name a; location / { } location ~ ^/(?<x>r)(.) { } }\nserver { listen 127.0.0.1:8080; server_name ~^(?<n>b)\\d$; merge_slashes off; location = /x { } location /p/ { } }\n}";
+        let main = crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap();
+        let read = twinx_engine::conf::read(&main, &std::env::temp_dir(), &crate::host::Os, None).unwrap_or_else(|r| panic!("{}", r.error)).config;
+        let built = crate::conf::build(&main, &std::env::temp_dir()).unwrap();
+        let local: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        for (host, uri) in [("a", "/rs"), ("a", "//rs"), ("a", "/"), ("b1", "/x"), ("b1", "//p/"), ("b1", "/p"), ("other", "/rs?q"), ("other", "/../x")] {
+            let head = format!("GET {uri} HTTP/1.1\r\nHost: {host}\r\n\r\n");
+            let seen = |at: &str, found: Option<usize>, r: crate::vars::Request| (at.to_string(), found, r.uri.clone(), r.captures.clone(), r.shared.vars.lock().unwrap().clone());
+            let plain = crate::http::route(&read, &local.into(), local, &head).map(|(s, i, r)| seen(&s.at, i, r));
+            assert_eq!(plain, crate::http::route(&built, &local, local, &head).map(|(s, i, r)| seen(&s.at, i, r)), "{host} {uri}");
+        }
     }
 
     fn proxied(conf: &str, url: &str) -> Vec<String> {

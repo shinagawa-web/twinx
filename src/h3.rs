@@ -403,7 +403,7 @@ impl Crypto {
         let Some(fallback) = &self.fallback else { return Ok(&self.default) };
         let name = crate::tls::hello_name(hello).map(|n| n.strip_suffix('.').unwrap_or(&n).to_ascii_lowercase());
         let on = self.servers.iter().map(|c| (c, &c.names[..]));
-        let server = crate::http::name_search(on, name.as_deref()).map_or(fallback, |(c, _, _)| c);
+        let server = twinx_engine::route::name_search(on, name.as_deref()).map_or(fallback, |(c, _, _)| c);
         if server.reject {
             return Err(quinn_proto::TransportError { code: quinn_proto::TransportErrorCode::crypto(0x70), frame: None, reason: "unrecognized name".into() });
         }
