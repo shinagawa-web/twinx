@@ -10,6 +10,7 @@ impl Builder<'_> {
         let (mut upstream_zones, mut remembering): (HashMap<String, u64>, Vec<(String, String)>) = (HashMap::new(), Vec::new());
         let http = block;
         for d in block.iter().filter(|d| d.name == "upstream") {
+            self.check(d, HTTP)?;
             let block = d.block.as_deref().unwrap_or_default();
             if self.upstreams.keys().any(|u| u.eq_ignore_ascii_case(&d.args[0])) { return Err(format!("duplicate upstream \"{}\" in {}", d.args[0], d.at)); }
             block.iter().enumerate().try_for_each(|(i, s)| self.check(s, UPS).and_then(|()| once(&block[..i], s)))?;
@@ -100,6 +101,7 @@ impl Builder<'_> {
                 declare(d.block.as_deref().unwrap_or_default(), set, names);
             }
         }
+        block.iter().filter(|d| d.name.starts_with("geoip_") || ["geo", "map", "split_clients"].contains(&d.name.as_str())).try_for_each(|d| self.check(d, HTTP))?;
         self.geoip = Some(crate::geoip::parse(self.host.files(), block)?);
         for d in block.iter().filter(|d| d.name == "geo") {
             let (name, geo) = crate::geo::parse_in(&self.names, &d.args, d.block.as_deref().unwrap_or_default(), &d.at, false)?;

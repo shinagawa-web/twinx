@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use crate::config::Directive;
 use crate::host::Host;
+use crate::limit::Fill;
 use crate::nginx_directives::Context;
 use twinx_engine::directive_checks::{Refusal, nginx_has, nginx_takes};
 use twinx_engine::directive_notes::not_implemented;
@@ -1820,9 +1821,8 @@ fn atoi(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<i64>().is_ok()
 }
 
-pub fn size(s: &str) -> Result<u64, String> {
-    scaled(s, &[("", 1), ("k", 1 << 10), ("K", 1 << 10), ("m", 1 << 20), ("M", 1 << 20)])
-}
+pub use twinx_engine::units::size;
+use twinx_engine::units::{offset, scaled};
 
 fn pool_size(name: &str, n: u64) -> Result<u64, String> {
     match name {
@@ -1830,16 +1830,6 @@ fn pool_size(name: &str, n: u64) -> Result<u64, String> {
         "request_pool_size" | "connection_pool_size" | "http2_pool_size" if n % 16 != 0 => Err("the pool size must be a multiple of 16".into()),
         _ => Ok(n),
     }
-}
-
-fn offset(s: &str) -> Result<u64, String> {
-    scaled(s, &[("", 1), ("k", 1 << 10), ("K", 1 << 10), ("m", 1 << 20), ("M", 1 << 20), ("g", 1 << 30), ("G", 1 << 30)])
-}
-
-fn scaled(s: &str, units: &[(&str, u64)]) -> Result<u64, String> {
-    let (digits, unit) = s.find(|c: char| !c.is_ascii_digit()).map_or((s, ""), |i| s.split_at(i));
-    let scale = units.iter().find(|u| u.0 == unit);
-    digits.parse::<u64>().ok().zip(scale).and_then(|(n, (_, scale))| n.checked_mul(*scale)).filter(|&n| n <= i64::MAX as u64).ok_or_else(|| format!("\"{s}\" is invalid"))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

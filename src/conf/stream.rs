@@ -647,6 +647,7 @@ impl Builder<'_> {
 
     pub(super) fn stream(&mut self, block: &[Directive]) -> Result<Vec<StreamRead>, String> {
         check_stream_variables(block)?;
+        block.iter().filter(|d| (d.name.starts_with("geoip_") || ["geo", "map", "split_clients"].contains(&d.name.as_str())) && stream_reads(d, STREAM)).try_for_each(|d| self.check(d, STREAM))?;
         let maps: Vec<&Directive> = block.iter().filter(|d| d.name == "map" && stream_reads(d, STREAM)).collect();
         let geos: Vec<&Directive> = block.iter().filter(|d| d.name == "geo" && stream_reads(d, STREAM)).collect();
         let splits: Vec<&Directive> = block.iter().filter(|d| d.name == "split_clients" && stream_reads(d, STREAM)).collect();

@@ -13,7 +13,9 @@ use Test::Nginx;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http limit_conn limit_req stream/);
+my $t = Test::Nginx->new()->has(qw/http limit_conn limit_req stream/)
+	->has(qw/geo map split_clients stream_geo stream_map/)
+	->has(qw/stream_split_clients/);
 my $f = $t->testdir() . '/test.conf';
 
 $t->write_file('error.log', '');
@@ -36,11 +38,32 @@ for (
 		"events { }\n$block {\n    $name$args;\n}\n", $name, 3];
 }
 for my $block (qw/ http stream /) {
+	push @cases, ["\"$_->[0]$_->[1]\" in $block",
+		"events { }\n$block {\n    $_->[0]$_->[1] {\n        $_->[2];\n"
+		. "    }\n}\n", $_->[0], 3]
+		for ['geo', '', 'default 0'],
+			['map', '', 'default 0'],
+			['map', ' $remote_addr', 'default 0'],
+			['split_clients', '', '* a'],
+			['split_clients', ' $remote_addr', '* a'],
+			['upstream', '', 'server 127.0.0.1:8081'];
 	push @cases, ["\"$_\" without arguments before an upstream in $block",
 		"events { }\n$block {\n"
 		. ($_ eq 'resolver' ? '' : "    resolver 127.0.0.1:8080;\n")
 		. "    $_;\n$upstream}\n", $_, $_ eq 'resolver' ? 3 : 4]
 		for qw/ resolver resolver_timeout /;
+}
+
+for (
+	['http', 'geoip_country'], ['http', 'geoip_city'],
+	['http', 'geoip_org'], ['http', 'geoip_proxy'],
+	['stream', 'geoip_country'], ['stream', 'geoip_city'],
+	['stream', 'geoip_org'],
+) {
+	my ($block, $name) = @$_;
+	push @cases, ["\"$name\" in $block",
+		"load_module /usr/lib/nginx/modules/ngx_${block}_geoip_module.so; "
+		. "events { }\n$block {\n    $name;\n}\n", $name, 3];
 }
 
 $t->plan(scalar @cases);
