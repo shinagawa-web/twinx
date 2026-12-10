@@ -16,6 +16,12 @@ impl Socket {
     }
 }
 
+impl Socket {
+    pub fn is_stand_in(&self) -> bool {
+        matches!(self, Socket::Inet(SocketAddr::V4(a)) if a.ip().octets()[0] == 0 && !a.ip().is_unspecified())
+    }
+}
+
 impl From<SocketAddr> for Socket {
     fn from(a: SocketAddr) -> Socket {
         Socket::Inet(a)
