@@ -652,3 +652,20 @@ fn a_wrong_stream_conf_command_is_refused_with_certificates_in_variables() {
     assert_eq!(c.stream[0].cert_vars.as_ref().unwrap().0.len(), 2);
     assert!(c.stream[0].tls.is_some());
 }
+
+#[test]
+fn ocsp_cache_zones_are_recorded_at_their_directive_in_both_modes() {
+    for text in ["events { } http {\nssl_ocsp_cache shared:d10d:1m; server { listen 127.0.0.1:8080; } }", "events { } stream {\nssl_ocsp_cache shared:d10d:1m; server { listen 127.0.0.1:9000; return a; } }"] {
+        let main = parse(text, Path::new("t.conf")).unwrap();
+        for analyzing in [false, true] {
+            let mut notes = Vec::new();
+            let read = super::super::read(&main, Path::new("/p"), &crate::host::Os, analyzing.then_some(&mut notes)).unwrap_or_else(|r| panic!("{}", r.error));
+            let zones: Vec<_> = read.journal.into_iter().filter_map(|e| match e { Event::Load(phase, Load::Tls(ssl::Load::OcspZone { name, size, at })) => Some((phase, name, size, at)), _ => None }).collect();
+            assert_eq!(zones, [(Phase::Directive, "d10d".to_string(), 1 << 20, "t.conf:2".to_string())]);
+        }
+    }
+    for block in ["http", "stream"] {
+        let text = format!("{block} {{\nssl_ocsp_cache shared:huge:1000000000m;\n}}");
+        for e in [build_text(&text).unwrap_err(), analyzed(&text).0.unwrap_err()] { assert!(e.starts_with("mmap(MAP_ANON|MAP_SHARED, ") && e.ends_with(" in t.conf:2"), "{e}") }
+    }
+}
