@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Part<V> {
     Text(String),
@@ -6,6 +8,10 @@ pub enum Part<V> {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Template<V>(pub Vec<Part<V>>);
+
+pub fn lowered(name: &str) -> Cow<'_, str> {
+    if name.bytes().any(|c| c.is_ascii_uppercase()) { Cow::Owned(name.to_ascii_lowercase()) } else { Cow::Borrowed(name) }
+}
 
 impl<V> Default for Template<V> {
     fn default() -> Template<V> { Template(Vec::new()) }
@@ -24,7 +30,7 @@ impl<V> Template<V> {
             let len = if body.starts_with(|c: char| c.is_ascii_digit()) { 1 } else { body.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(body.len()) };
             let name = &body[..len];
             if name.is_empty() || (braced && !body[len..].starts_with('}')) { return Err(format!("invalid variable name in \"{s}\"")); }
-            let var = resolve(name)?;
+            let var = resolve(&lowered(name))?;
             parts.extend((!text.is_empty()).then(|| Part::Text(std::mem::take(&mut text))));
             parts.push(Part::Var(var));
             rest = &body[len + braced as usize..];
@@ -72,6 +78,7 @@ mod tests {
         assert_eq!(Template::<String>::parse_with("${x", |n| Ok(n.to_string())), Err("invalid variable name in \"${x\"".to_string()));
         assert_eq!(Template::<String>::parse_with("a$", |n| Ok(n.to_string())), Err("invalid variable name in \"a$\"".to_string()));
         assert_eq!(Template::<String>::parse_with("$x", |n| Err(format!("unknown \"{n}\" variable"))), Err("unknown \"x\" variable".to_string()));
+        assert_eq!(Template::parse_with("$Ab${X_Y}", |n| Ok(n.to_string())).unwrap().0, [Part::Var("ab".to_string()), Part::Var("x_y".to_string())]);
         assert_eq!(Template::<String>::default().fixed(), Some(""));
         assert_eq!(Template::<String>::parse_with("plain", |n| Ok(n.to_string())).unwrap().fixed(), Some("plain"));
     }

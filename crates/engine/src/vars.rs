@@ -1,3 +1,4 @@
+use crate::template::lowered;
 use crate::{geo, map, split};
 
 #[derive(Default)]
@@ -23,10 +24,12 @@ pub fn add_captures(names: &mut Names, re: &crate::pattern::Regex) {
 }
 
 pub fn add_user(user: &mut Vec<String>, name: &str) {
+    let name = &*lowered(name);
     if !user.iter().any(|u| u == name) { user.push(name.to_string()) }
 }
 
 pub fn add_set(set: &mut Vec<String>, user: &[String], captures: &[String], name: &str) {
+    let name = &*lowered(name);
     let declared = user.iter().chain(captures).any(|u| u == name);
     if !declared && !set.iter().any(|n| n == name) { set.push(name.to_string()); }
 }

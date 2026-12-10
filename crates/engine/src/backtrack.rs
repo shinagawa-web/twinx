@@ -760,7 +760,7 @@ pub struct Backtrack {
     pattern: String,
     ops: Vec<Op>,
     slots: usize,
-    names: Vec<Option<String>>,
+    names: std::sync::Arc<[Option<String>]>,
     from: Begin,
     first: Option<Box<Set>>,
     marks: Vec<Mark>,
@@ -799,7 +799,8 @@ impl Backtrack {
         }
         let start = first(&node);
         let mut names = vec![None; groups + 1];
-        for (name, group) in named { names[group] = Some(name) }
+        for (name, group) in &named { names[*group] = Some(name.as_str()) }
+        let names = crate::pattern::variable_names(names.into_iter());
         Ok(Backtrack { pattern: pattern.to_string(), ops, slots, names, from: begins(&node, same), first: (!start.1).then(|| Box::new(start.0)), marks, marked, rows, inner, same, remember_after: REMEMBER_AFTER, possessive })
     }
 

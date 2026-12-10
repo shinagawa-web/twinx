@@ -38,15 +38,15 @@ pub fn declare<'a>(names: &mut crate::vars::Names, block: &'a [Directive]) -> Re
     for d in block.iter().filter(|d| d.name == "split_clients") {
         let (name, parts) = read(d)?;
         let slot = Arc::new(OnceLock::new());
-        names.splits.push((name.to_string(), slot.clone()));
+        names.splits.push((name, slot.clone()));
         declared.push((d, slot, parts));
     }
     Ok(declared)
 }
 
-pub fn read(d: &Directive) -> Result<(&str, Parts), String> {
+pub fn read(d: &Directive) -> Result<(String, Parts), String> {
     let name = d.args[1].strip_prefix('$').filter(|n| !n.is_empty()).ok_or_else(|| format!("invalid variable name \"{}\" in {}", d.args[1], d.at))?;
-    Ok((name, parts(d.block.as_deref().unwrap_or_default(), &d.end)?))
+    Ok((name.to_ascii_lowercase(), parts(d.block.as_deref().unwrap_or_default(), &d.end)?))
 }
 
 pub fn define(names: &crate::vars::Names, declared: Declared) -> Result<(), String> {

@@ -102,7 +102,7 @@ pub fn parse_in(names: &Names, args: &[String], block: &[Directive], at: &str, s
         }
     }
     if let Kind::Nets(nets) = &mut geo.kind { *nets = given.into_iter().flatten().collect() }
-    Ok((name.to_string(), geo))
+    Ok((name.to_ascii_lowercase(), geo))
 }
 
 pub fn addr(text: &str) -> u128 {

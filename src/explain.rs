@@ -456,7 +456,7 @@ fn evaluate(value: &str, known: &dyn Fn(&str) -> Option<String>) -> Option<Strin
         let body = if braced { &after[1..] } else { after };
         let len = if body.starts_with(|c: char| c.is_ascii_digit()) { 1 } else { body.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(body.len()) };
         if len == 0 || (braced && !body[len..].starts_with('}')) { return None }
-        out.push_str(&known(&body[..len])?);
+        out.push_str(&known(&twinx_engine::template::lowered(&body[..len]))?);
         rest = &body[len + braced as usize..];
     }
     out.push_str(rest);

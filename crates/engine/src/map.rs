@@ -44,7 +44,7 @@ pub fn declare(names: &mut Names, block: &[Directive]) -> Result<(), String> {
     for d in &maps {
         let name = d.args[1].strip_prefix('$').filter(|n| !n.is_empty()).ok_or_else(|| format!("invalid variable name \"{}\" in {}", d.args[1], d.at))?;
         let slot = Arc::new(OnceLock::new());
-        names.maps.push((name.to_string(), slot.clone()));
+        names.maps.push((name.to_ascii_lowercase(), slot.clone()));
         slots.push(slot);
     }
     let names = &*names;
@@ -97,7 +97,7 @@ impl<T> Map<T> {
             for (re, value) in &self.regexes {
                 let caps = match re.captures(key, steps) { Ok(Some(caps)) => caps, Ok(None) => continue, Err(f) => { failed(f); return None } };
                 let text = |i: usize| caps.get(i).into_owned();
-                let named = re.names().enumerate().filter_map(|(i, n)| Some((n?.to_ascii_lowercase(), text(i))));
+                let named = re.names().enumerate().filter_map(|(i, n)| Some((n?.to_string(), text(i))));
                 return Some((value, (0..caps.count()).map(|i| (i.to_string(), text(i))).chain(named).collect()));
             }
             None

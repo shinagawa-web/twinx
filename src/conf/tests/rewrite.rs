@@ -58,6 +58,21 @@ fn map_and_split_variables_resolve_in_later_directives_across_a_reload() {
 }
 
 #[test]
+fn variable_names_are_read_in_any_case() {
+    let r = crate::vars::tests::request();
+    let body = |http: &str, server: &str, text: &str| build_text(&format!("http {{ {http} server {{ {server} return 200 \"{text}\"; }} }}")).map(|c| c.servers[0].level.script.iter().find_map(|s| if let Op::Return(_, t, _) = s { Some(t.render(&r, &crate::vars::Sent::default())) } else { None }).unwrap());
+    assert_eq!(body("map $URI $CaseMap { default m; } geo $CaseGeo { default g; } split_clients $Uri $CaseSplit { * s; }", "", "$casemap$CASEGEO${caseSplit}").unwrap(), "mgs");
+    assert_eq!(body("", "", "$URI$Request_Method"), body("", "", "$uri$request_method"));
+    let c = build_text("http { server { set $CaseSet 1; set $caseset 2; location ~ ^/(?<CaseName>a) { return 200 $casename; } location /b { auth_request_set $CaseAuth 1; return 200 $CASEAUTH; } } }").unwrap();
+    assert_eq!(c.servers[0].tables.set, ["caseset"]);
+    assert!(c.servers[0].level.script.iter().all(|s| matches!(s, Op::Set(n, _) if n == "caseset")));
+    assert!(body("", "", "$CaseNope").unwrap_err().starts_with("unknown \"casenope\" variable"));
+    assert!(body("", "set $Uri 1;", "").unwrap_err().starts_with("the duplicate \"Uri\" variable"));
+    assert!(build_text("http { server { return $Scheme://a/; } }").unwrap_err().starts_with("invalid return code \"$Scheme://a/\""));
+    assert_eq!(build_text("stream { server { listen 9000; return $CaseNope; } }").unwrap_err(), "unknown \"casenope\" variable in t.conf:1");
+}
+
+#[test]
 fn set_names_same_on_reload_and_in_parallel() {
     let built = || build_text("http { server {\nlocation /x { set $set_twice $uri; set $set_twice $args; return 200 $set_twice; }\n} }").map(|_| ());
     let first = built();
