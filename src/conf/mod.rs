@@ -1098,7 +1098,7 @@ fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<Strin
 }
 
 fn inheritable(main: &[Directive]) -> Result<bool, String> {
-    main.iter().find(|d| d.name == "ssl_object_cache_inheritable").map_or(Ok(true), |d| flag(d).map_err(|e| format!("{e} in {}", d.at)))
+    main.iter().find(|d| d.name == "ssl_object_cache_inheritable" && !d.args.is_empty()).map_or(Ok(true), |d| flag(d).map_err(|e| format!("{e} in {}", d.at)))
 }
 
 fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut ReadConfig) -> Result<(), String> {
