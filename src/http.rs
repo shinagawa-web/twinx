@@ -3116,7 +3116,7 @@ impl Incoming<'_> {
         let part = if self.intake.rate > 0 { self.buffers.at_once() } else { self.buffers.room() }.min(size);
         self.buf.clear();
         let got = if waits {
-            read_piece(&mut from.conn.stream, &mut self.buf, part, (&mut self.intake, *self.read), from.wait).await
+            read_piece(&mut from.conn.stream, &mut self.buf, part, (&mut self.intake, *self.read), from.wait, from.slot.as_ref()).await
         } else {
             match at_once(read_more(&mut from.conn.stream, &mut self.buf, part)).await { Some(got) => got, None => return false }
         };
@@ -4758,7 +4758,6 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
     let ended = conn.slot.as_ref().map(|slot| slot.lock().unwrap().ended.clone());
     let s = &mut conn.stream;
     let (wait, send) = (Some(level.proxy_read_timeout).filter(|t| !t.is_zero()), Some(level.proxy_send_timeout).filter(|t| !t.is_zero()));
-    let unsent = || conn.slot.as_ref().and_then(|slot| { let e = slot.lock().unwrap(); (!e.sent).then(|| e.moved.unwrap_or(start)) });
     let mut answer = Vec::new();
     bytes[2] = send_with(s, req, file, send).await?;
     let mut cut = false;
@@ -4767,6 +4766,16 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
         bytes[2] += pass_body(u, client.as_deref_mut().ok_or(Other(String::new()))?, max, (s, send), answered.as_ref().map(Answered::Tcp).or(ended.map(Answered::Ended))).await?;
         cut = u.cut;
     }
+    let passed = Instant::now();
+    let timer = || {
+        let state = conn.slot.as_ref().map(|slot| { let e = slot.lock().unwrap(); (e.sent, e.moved) });
+        let left = |from: Instant, time: Option<Duration>| time.map(|t| t.saturating_sub(from.elapsed()));
+        match state {
+            None => (wait, READING_HEAD),
+            Some((Some(at), _)) => (left(at, wait), READING_HEAD),
+            Some((None, moved)) => (left(moved.map_or(passed, |m| m.max(passed)), send), SENDING),
+        }
+    };
     let (head, end, status) = loop {
         let end = loop {
             let buf = &answer[..answer.len().min(level.proxy_buffer_size)];
@@ -4783,9 +4792,11 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
                     return Err(Gone(client.as_deref().filter(|_| gone).and_then(|c| client_gone(c, action)).unwrap_or_default()))
                 }
                 n = async { loop {
-                    let last = unsent();
-                    let time = match (last, send) { (Some(at), Some(t)) => Some(t.saturating_sub(at.elapsed())), (Some(_), None) => None, (None, _) => wait };
-                    match within(time, read_more(s, &mut answer, room)).await { None if last.is_some() && unsent() != last => {} None => break Err(if last.is_some() { SENDING } else { READING_HEAD }), Some(n) => break Ok(n) }
+                    let (left, action) = timer();
+                    let time = if action == SENDING { left.into_iter().chain(wait).min() } else { left };
+                    if let Some(n) = within(time, read_more(s, &mut answer, room)).await { break Ok(n) }
+                    let (left, action) = timer();
+                    if conn.slot.is_none() || left.is_some_and(|t| t.is_zero()) { break Err(action) }
                 } } => match n.map_err(TimedOut)? {
                     Ok(0) => return Err(Closed(format!("{PREMATURE} while {READING_HEAD}"))),
                     Ok(_) => {}
@@ -4878,7 +4889,7 @@ async fn read_body(s: &mut Stream, after: &[u8], length: Option<usize>, chunked:
     let (mut body, mut data, mut read) = (Body::new(length.filter(|_| slot.is_none()).map(|n| n as u64), chunked), Vec::new(), after.len());
     let mut came = body.take(after, &mut data);
     while came == Came::More {
-        let n = match read_piece(s, &mut chunk, 4096, (&mut intake, read), wait).await {
+        let n = match read_piece(s, &mut chunk, 4096, (&mut intake, read), wait, slot).await {
             Ok(n) => n,
             Err(e) => { (failed, why) = (true, read_failed("readv", &e)); break }
         };
@@ -4924,10 +4935,16 @@ impl Intake {
     }
 }
 
-async fn read_piece(s: &mut Stream, buf: &mut Vec<u8>, max: usize, (intake, read): (&mut Intake, usize), wait: Option<Duration>) -> std::io::Result<usize> {
+async fn read_piece(s: &mut Stream, buf: &mut Vec<u8>, max: usize, (intake, read): (&mut Intake, usize), wait: Option<Duration>, slot: Option<&crate::h2::Slot>) -> std::io::Result<usize> {
     let limit = intake.limit(read).await.min(max);
     buf.clear();
-    let got = within(wait, read_more(s, buf, limit)).await.unwrap_or_else(|| Err(std::io::ErrorKind::TimedOut.into()));
+    let mut left = wait;
+    let got = loop {
+        if let Some(got) = within(left, read_more(s, buf, limit)).await { break got }
+        let heard = slot.and_then(|slot| slot.lock().unwrap().heard);
+        left = wait.zip(heard).map(|(t, at)| t.saturating_sub(at.elapsed())).filter(|t| !t.is_zero());
+        if left.is_none() { break Err(std::io::ErrorKind::TimedOut.into()) }
+    };
     if let Ok(n) = got { intake.took(n); }
     got
 }
