@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn conflicting_names(block: &[Directive], servers: &[Server]) -> Vec<(String, String)> {
+pub(super) fn conflicting_names(block: &[Directive], servers: &[ReadServer]) -> Vec<(String, String)> {
     let blocks: Vec<&Directive> = block.iter().filter(|d| d.name == "server").collect();
     let names: Vec<Vec<String>> = blocks.iter().map(|d| {
         let given: Vec<&Directive> = d.block.iter().flatten().filter(|d| d.name == "server_name").collect();

@@ -15,7 +15,7 @@ macro_rules! dav_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($re
 } } }
 
 impl Builder<'_> {
-    pub(super) fn dav_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut Level, _p: &mut Pending) -> Result<bool, String> {
+    pub(super) fn dav_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, _p: &mut Pending) -> Result<bool, String> {
         let at = |e: String| format!("{e} in {}", d.at);
         match d.name.as_str() {
             "dav_methods" => level.dav_methods = d.args.iter().try_fold(0, |m, a| {

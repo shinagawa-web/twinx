@@ -1,11 +1,11 @@
 use super::*;
 
 impl Builder<'_> {
-    pub(super) fn http(&mut self, block: &[Directive], error_log_id: Option<usize>) -> Result<Vec<Server>, String> {
+    pub(super) fn http(&mut self, block: &[Directive], error_log_id: Option<usize>) -> Result<Vec<ReadServer>, String> {
         let (temp, proxy_temp, fastcgi_temp, scgi_temp, uwsgi_temp) = (self.path("client_body_temp"), self.path("proxy_temp"), self.path("fastcgi_temp"), self.path("scgi_temp"), self.path("uwsgi_temp"));
-        let mut ssl = SslTo { session_reuse: true, verify_depth: 1, protocols: [true, true], ..SslTo::default() };
+        let mut ssl = ReadSslTo { session_reuse: true, verify_depth: 1, protocols: [true, true], ..ReadSslTo::default() };
         self.ssl_to_tls(&mut ssl, true, "proxy", true);
-        let mut level = Level { root: self.path("html"), proxy_temp_path: proxy_temp, index: vec![self.template("index.html")?], body_temp_path: temp, proxy_ssl: ssl.clone(), grpc_ssl: ssl.clone(), uwsgi_ssl: ssl, fastcgi_temp_path: fastcgi_temp, scgi_temp_path: scgi_temp, uwsgi_temp_path: uwsgi_temp, error_log_id, ..Level::nginx() };
+        let mut level = ReadLevel { root: self.path("html"), proxy_temp_path: proxy_temp, index: vec![self.template("index.html")?], body_temp_path: temp, proxy_ssl: ssl.clone(), grpc_ssl: ssl.clone(), uwsgi_ssl: ssl, fastcgi_temp_path: fastcgi_temp, scgi_temp_path: scgi_temp, uwsgi_temp_path: uwsgi_temp, error_log_id, ..ReadLevel::nginx() };
         let (mut hashes, mut stickies) = (Vec::new(), Vec::new());
         let (mut upstream_zones, mut remembering): (HashMap<String, u64>, Vec<(String, String)>) = (HashMap::new(), Vec::new());
         let http = block;
@@ -77,7 +77,7 @@ impl Builder<'_> {
             self.check(d, HTTP)?;
             let ((name, size), levels, inactive, limits, manager) = cache_path(self.host, &d.args[1..]).map_err(|e| format!("{e} in {}", d.at))?;
             let path = self.path(d.args[0].strip_suffix('/').unwrap_or(&d.args[0]));
-            if let Some((_, first)) = cache_paths.iter().find(|p| p.0 == path) { return Err(format!("the same path name \"{}\" used in {first} and in {at} in {at}", path.display(), at = d.at)); }
+            if let Some((_, first)) = cache_paths.iter().find(|p| p.0 == path) { return Err(format!("the same path name \"{}\" used in {first} and in {}", path.display(), d.at)); }
             let tag = cache_tag(&d.name);
             if self.zones.get(&name).is_some_and(|z| z.tag != tag) { return Err(format!("the shared memory zone \"{name}\" is already declared for a different use in {}", d.at)); }
             if self.zones.contains_key(&name) { return Err(format!("duplicate zone \"{name}\" in {}", d.at)); }
@@ -129,7 +129,7 @@ impl Builder<'_> {
         (self.limit_zones, self.conn_zones) = (req?, conn?);
         self.level(block, HTTP, &mut level)?;
         let servers = block.iter().filter(|d| d.name == "server");
-        let servers: Vec<Server> = servers.map(|d| { self.later = later_upstreams(block, d); self.server(d.block.as_deref().unwrap_or_default(), &level, &d.at).map(|s| Server { at: d.at.clone(), ..s }) }).collect::<Result<_, _>>()?;
+        let servers: Vec<ReadServer> = servers.map(|d| { self.later = later_upstreams(block, d); self.server(d.block.as_deref().unwrap_or_default(), &level, &d.at).map(|s| ReadServer { at: d.at.clone(), ..s }) }).collect::<Result<_, _>>()?;
         self.later.clear();
         if servers.iter().any(|s| s.level.large_header_buffers.1 < s.level.connection_pool) { return Err("the \"large_client_header_buffers\" size must be equal to or greater than \"connection_pool_size\"".into()) }
         certified(self, &servers, &block.iter().filter(|d| d.name == "server").map(|d| d.at.as_str()).collect::<Vec<_>>())?;
