@@ -763,7 +763,11 @@ impl Builder<'_> {
                         }
                         None => match stream_upstream(self.host, &d.args[0]) {
                             Ok(addr) => { self.note_host(d, &d.args[0]); p.pass = Some(addr) }
-                            Err(m) => self.unimplemented_stream(&d.at, m)?,
+                            Err(m) if self.analysis => {
+                                let certain = !m.starts_with("host not found") && self.all_read(&["stream"]);
+                                self.note_refusal(&d.at, m.clone(), m, certain)
+                            }
+                            Err(m) => return Err(at(m)),
                         },
                     }
                 }

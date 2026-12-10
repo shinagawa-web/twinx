@@ -186,6 +186,7 @@ mod tests {
             ("http {\nserver {\ninclude missing.conf;\naccess_log a.log main;\n}\n}", "unknown log format \"main\"", 4),
             ("stream {\nserver {\nlisten 9000;\nreturn a;\naccess_log a.log main;\n}\n}", "unknown log format \"main\"", 5),
             ("stream {\ninclude missing.conf;\nupstream u {\n}\n}", "no servers are inside upstream", 3),
+            ("stream {\nserver {\nlisten 9000;\nproxy_pass nosuch;\n}\n}", "\"proxy_pass\" to the upstream \"nosuch\" is not implemented by twinx", 4),
         ] {
             let report = checked(&format!("{text}\nevents {{ }}\n"), vec![("/c/site.conf", "server {\nlisten 443 ssl;\n}\n")]);
             let file = if text.contains("site.conf") { "/c/site.conf" } else { "/c/t.conf" };
@@ -207,6 +208,8 @@ mod tests {
             ("stream {\nserver {\nlisten 443 ssl;\nreturn a;\ninclude missing.conf;\n}\n}", NO_CERTIFICATE),
             ("stream {\ninclude missing.conf;\nserver {\nlisten 9000;\nreturn a;\naccess_log a.log main;\n}\n}", "unknown log format \"main\""),
             ("stream {\nupstream u {\ninclude missing.conf;\n}\n}", "no servers are inside upstream"),
+            ("stream {\ninclude missing.conf;\nserver {\nlisten 9000;\nproxy_pass nosuch;\n}\n}", "\"proxy_pass\" to the upstream \"nosuch\" is not implemented by twinx"),
+            ("stream {\nserver {\nlisten 9000;\nproxy_pass a.example:9001;\n}\n}", "host not found in upstream \"a.example:9001\""),
             ("mail {\nauth_http 127.0.0.1:1;\ninclude missing.conf;\nserver {\nlisten 993 ssl;\n}\n}", NO_CERTIFICATE),
             ("mail {\nauth_http 127.0.0.1:1;\nserver {\nlisten 993 ssl;\nssl_certificate a.crt;\ninclude missing.conf;\n}\n}", "no \"ssl_certificate_key\" is defined for certificate \"/c/a.crt\""),
         ] {
