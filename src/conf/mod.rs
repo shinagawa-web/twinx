@@ -917,8 +917,8 @@ impl Config {
 #[derive(Debug)]
 pub struct User {
     pub name: std::ffi::CString,
-    pub uid: libc::uid_t,
-    pub gid: libc::gid_t,
+    pub uid: u32,
+    pub gid: u32,
 }
 
 struct Builder<'a> {

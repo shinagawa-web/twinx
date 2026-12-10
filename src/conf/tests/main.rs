@@ -73,10 +73,10 @@ impl Host for Fake {
     fn page_size(&self) -> u64 { 4096 }
     fn cacheline(&self) -> u64 { 64 }
     fn hostname(&self) -> Option<String> { Some("Fake".into()) }
-    fn user(&self, name: &str) -> std::io::Result<libc::uid_t> {
+    fn user(&self, name: &str) -> std::io::Result<u32> {
         match name { "www" => Ok(33), "nobody" => Ok(65534), _ => Err(std::io::Error::from_raw_os_error(0)) }
     }
-    fn group(&self, name: &str) -> std::io::Result<libc::gid_t> {
+    fn group(&self, name: &str) -> std::io::Result<u32> {
         match name { "www" => Ok(34), "nogroup" => Ok(65534), _ => Err(std::io::Error::from_raw_os_error(0)) }
     }
     fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
@@ -103,6 +103,25 @@ fn host_lookups() {
     assert_eq!((u.name.as_c_str(), u.uid, u.gid), (c"nobody", 65534, 65534));
     assert_eq!(build_fake("worker_processes auto;").unwrap().workers, 6);
     assert_eq!(build_fake("worker_cpu_affinity auto;").unwrap().worker_cpus(7), Some(vec![1]));
+}
+
+#[test]
+fn reading_http_stream_and_mail_takes_machine_facts_from_the_host_only() {
+    let text = "events { }\nuser www;\nworker_processes auto;\nerror_log syslog:server=backend;\nhttp { upstream u { server backend:8081; } server { listen backend:8080; location / { proxy_pass http://u; } location /b { proxy_pass http://backend:8082; } } }\nstream { upstream s { server backend:9001; } server { listen backend:9000; pass backend:9002; } server { listen backend:9003; proxy_pass s; } }\nmail { auth_http backend:81/auth; server { listen backend:25; } server { listen backend:26; protocol smtp; server_name mx; } }";
+    let main = parse(text, Path::new("t.conf")).unwrap();
+    let read = super::super::read(&main, Path::new("/p"), &Fake, None).unwrap_or_else(|r| panic!("{}", r.error));
+    let addr = |port: u16| SocketAddr::from(([10, 0, 0, 1], port));
+    let pass = || Some(vec![crate::stream_proxy::Piece::Text("10.0.0.1:9002".into())]);
+    assert_eq!(read.error, Ok(()));
+    assert_eq!((read.config.workers, read.config.user.as_ref().map(|u| (u.uid, u.gid))), (6, Some((33, 34))));
+    assert_eq!(read.logs.list.iter().filter_map(|l| l.syslog.as_ref()?.hostname.as_deref()).collect::<Vec<_>>(), ["fake"]);
+    assert_eq!((&read.config.servers[0].listen, &read.upstreams["u"].peers[0].addr), (&vec![addr(8080)], &Addr::Inet(addr(8081))));
+    assert_eq!(read.implicit.values().map(|(_, a)| a.clone()).collect::<Vec<_>>(), [[Addr::Inet(addr(8082)), Addr::Inet("[::2]:8082".parse().unwrap())]]);
+    assert_eq!((&read.stream[0].server.listen, &read.stream[0].level.pass_to, read.stream_groups[0].peers[0].addr), (&vec![addr(9000)], &pass(), addr(9001)));
+    assert_eq!(read.mail.iter().map(|m| (m.server.name.as_str(), m.server.listen.clone(), m.server.auth_http.as_ref().map(|a| a.addr))).collect::<Vec<_>>(), [("fake", vec![addr(25)], Some(addr(81))), ("mx", vec![addr(26)], Some(addr(81)))]);
+    let analyzed = super::super::read(&main, Path::new("/p"), &Fake, Some(&mut Vec::new())).unwrap_or_else(|r| panic!("{}", r.error));
+    assert_eq!(analyzed.error, Ok(()));
+    assert_eq!((analyzed.mail[0].server.name.as_str(), &analyzed.stream[0].level.pass_to), ("fake", &pass()));
 }
 
 #[test]
