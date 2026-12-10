@@ -627,7 +627,15 @@ pub mod kind {
         type Proxy: Debug + Clone + Default;
         type SslSessions: Debug + Clone + Default;
         type CertCache: Debug + Clone + Default;
-        type SslTo: Debug + Clone + Default;
+        type ClientTls: Debug + Clone + Default;
+        type ServerTls: Debug + Default;
+        type Tables: Debug + Default;
+        type MainLogs: Debug + Default;
+        type LogPaths: Debug + Default;
+        type Mail: Debug + Default;
+        type Stream: Debug + Default;
+        type Upstreams: Debug + Default;
+        type Caches: Debug + Default;
     }
 
     #[allow(dead_code)]
@@ -649,8 +657,16 @@ pub mod kind {
         type CacheZone = Option<(usize, String)>;
         type Proxy = Option<usize>;
         type SslSessions = Vec<Vec<String>>;
-        type CertCache = Option<(usize, Vec<String>)>;
-        type SslTo = Vec<Vec<String>>;
+        type CertCache = ();
+        type ClientTls = ();
+        type ServerTls = ();
+        type Tables = ();
+        type MainLogs = ();
+        type LogPaths = ();
+        type Mail = ();
+        type Stream = ();
+        type Upstreams = ();
+        type Caches = ();
     }
 
     impl Kind for Runtime {
@@ -666,7 +682,15 @@ pub mod kind {
         type Proxy = Option<Arc<super::Proxy>>;
         type SslSessions = crate::tls::Sessions;
         type CertCache = Option<Arc<crate::tls::CertCache>>;
-        type SslTo = super::SslTo;
+        type ClientTls = Option<super::ssl::ClientSlot>;
+        type ServerTls = Option<crate::tls::ServerTls>;
+        type Tables = Arc<crate::vars::Tables>;
+        type MainLogs = Vec<Arc<crate::log::Log>>;
+        type LogPaths = Vec<(std::path::PathBuf, Arc<crate::log::Log>)>;
+        type Mail = Vec<Arc<crate::mail::Server>>;
+        type Stream = Vec<Arc<crate::stream_proxy::Server>>;
+        type Upstreams = Vec<Arc<crate::upstream::Upstream>>;
+        type Caches = Vec<Arc<crate::cache::Zone>>;
     }
 
     const _: fn(Vec<crate::limit::Limit>) -> <Runtime as Kind>::LimitReq = |v| v;
@@ -679,6 +703,7 @@ pub mod kind {
 
 pub type Level = LevelOf<kind::Runtime>;
 pub type Op = OpOf<kind::Runtime>;
+pub type SslTo = SslToOf<kind::Runtime>;
 pub type Location = LocationOf<kind::Runtime>;
 pub type Server = ServerOf<kind::Runtime>;
 pub type Config = ConfigOf<kind::Runtime>;
@@ -709,14 +734,15 @@ level! {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct SslTo {
+pub struct SslToOf<K: kind::Kind> {
     pub session_reuse: bool,
     pub certificate: Option<Template>,
+    pub certificate_text: String,
     pub certificate_key: Option<Template>,
     pub password_file: Option<PathBuf>,
     pub certificate_vars: Option<(Template, Template, PathBuf)>,
     pub certificate_cache_id: Option<usize>,
-    pub certificate_cache: Option<Arc<crate::tls::CertCache>>,
+    pub certificate_cache: K::CertCache,
     pub verify: bool,
     pub trusted_certificate: Option<PathBuf>,
     pub crl: Option<PathBuf>,
@@ -727,7 +753,7 @@ pub struct SslTo {
     pub ciphers: Option<String>,
     pub conf_commands: Vec<(String, String)>,
     pub tls_id: Option<usize>,
-    pub tls: Option<ssl::ClientSlot>,
+    pub tls: K::ClientTls,
 }
 
 #[derive(Debug)]
@@ -781,7 +807,7 @@ pub struct ServerOf<K: kind::Kind> {
     pub locations: Vec<LocationOf<K>>,
     pub children: Vec<usize>,
     pub ssl: Vec<SocketAddr>,
-    pub tls: Option<crate::tls::ServerTls>,
+    pub tls: K::ServerTls,
     pub defaults: Vec<SocketAddr>,
     pub defaults_at: Vec<(SocketAddr, String)>,
     pub backlogs: Vec<(SocketAddr, i32)>,
@@ -795,7 +821,7 @@ pub struct ServerOf<K: kind::Kind> {
     pub binds: Vec<SocketAddr>,
     pub named: bool,
     pub at: String,
-    pub tables: Arc<crate::vars::Tables>,
+    pub tables: K::Tables,
 }
 
 const TLS_FILES: &[&str] = &["ssl_certificate", "ssl_certificate_key", "ssl_password_file", "ssl_trusted_certificate", "ssl_client_certificate", "ssl_crl", "ssl_stapling_file", "ssl_dhparam", "ssl_session_ticket_key", "proxy_ssl_certificate", "proxy_ssl_certificate_key", "proxy_ssl_password_file", "proxy_ssl_trusted_certificate", "proxy_ssl_crl", "grpc_ssl_certificate", "grpc_ssl_certificate_key", "grpc_ssl_password_file", "grpc_ssl_trusted_certificate", "grpc_ssl_crl", "uwsgi_ssl_certificate", "uwsgi_ssl_certificate_key", "uwsgi_ssl_password_file", "uwsgi_ssl_trusted_certificate", "uwsgi_ssl_crl"];
@@ -839,22 +865,22 @@ pub struct ConfigOf<K: kind::Kind> {
     pub warnings: Vec<String>,
     pub ignored: Vec<String>,
     pub conflicts: Vec<(String, String)>,
-    pub emerg_logs: Vec<Arc<crate::log::Log>>,
-    pub alert_logs: Vec<Arc<crate::log::Log>>,
-    pub crit_logs: Vec<Arc<crate::log::Log>>,
-    pub notice_logs: Vec<Arc<crate::log::Log>>,
-    pub warn_logs: Vec<Arc<crate::log::Log>>,
-    pub logs: Vec<(PathBuf, Arc<crate::log::Log>)>,
+    pub emerg_logs: K::MainLogs,
+    pub alert_logs: K::MainLogs,
+    pub crit_logs: K::MainLogs,
+    pub notice_logs: K::MainLogs,
+    pub warn_logs: K::MainLogs,
+    pub logs: K::LogPaths,
     pub connections: usize,
     pub workers: usize,
     pub quic_bpf: bool,
     pub transparent: bool,
     pub temp_paths: Vec<PathBuf>,
     pub servers: Vec<ServerOf<K>>,
-    pub mail: Vec<Arc<crate::mail::Server>>,
-    pub stream: Vec<Arc<crate::stream_proxy::Server>>,
-    pub upstreams: Vec<Arc<Upstream>>,
-    pub caches: Vec<Arc<crate::cache::Zone>>,
+    pub mail: K::Mail,
+    pub stream: K::Stream,
+    pub upstreams: K::Upstreams,
+    pub caches: K::Caches,
     pub user_variables: Vec<String>,
     pub capture_variables: Vec<String>,
 }
@@ -1384,12 +1410,12 @@ impl Builder<'_> {
         let a = &d.args[0];
         match rest {
             "session_reuse" => s.session_reuse = flag(d)?,
-            "certificate" => s.certificate = Some(self.template(a)?),
+            "certificate" => (s.certificate, s.certificate_text) = (Some(self.template(a)?), a.clone()),
             "certificate_key" => s.certificate_key = Some(self.template(a)?),
             "password_file" => s.password_file = Some(self.path(a)),
             "verify" => s.verify = flag(d)?,
-            "trusted_certificate" => s.trusted_certificate = Some(self.path(a)),
-            "crl" => s.crl = Some(self.path(a)),
+            "trusted_certificate" => s.trusted_certificate = (!a.is_empty()).then(|| self.path(a)),
+            "crl" => s.crl = (!a.is_empty()).then(|| self.path(a)),
             "verify_depth" => s.verify_depth = a.parse().map_err(|_| format!("invalid value \"{a}\" in \"{}\" directive", d.name))?,
             "server_name" => s.server_name = flag(d)?,
             "protocols" => s.protocols = protocols(&d.args)?,
@@ -1424,19 +1450,20 @@ impl Builder<'_> {
         if self.analysis { self.note(at, what); Ok(()) } else { Err(format!("{what} in {at}")) }
     }
 
-    fn ssl_to_tls(&mut self, s: &mut SslTo, used: bool, module: &str, own: bool) -> Result<(), String> {
+    fn ssl_to_tls(&mut self, s: &mut SslTo, used: bool, module: &str, own: bool) {
         let after = s.tls_id.filter(|_| !own);
-        if after.is_some_and(|id| self.clients[id]) { return Ok(()) }
+        if after.is_some_and(|id| self.clients[id]) { return }
         let names = s.certificate.clone().zip(s.certificate_key.clone()).filter(|(c, _)| !c.0.is_empty());
         let fixed = names.as_ref().and_then(|(c, k)| text(c).zip(text(k))).map(|(c, k)| (self.path(&c), crate::tls::key_path(self.prefix, &k)));
         s.certificate_vars = names.filter(|_| fixed.is_none()).map(|(c, k)| (c, k, self.prefix.to_path_buf()));
-        let load = ssl::ClientLoad { commands: s.conf_commands.clone(), protocols: s.protocols, fixed, password: s.password_file.clone(), verify: (s.verify, s.trusted_certificate.clone(), s.crl.clone(), s.verify_depth), ciphers: s.ciphers.clone(), reuse: s.session_reuse, server_name: s.server_name, used, module: module.to_string(), analyzing: self.analysis };
+        let keyless = s.certificate.as_ref().filter(|c| !c.0.is_empty() && s.certificate_key.is_none()).map(|_| s.certificate_text.clone());
+        let load = ssl::ClientLoad { commands: s.conf_commands.clone(), protocols: s.protocols, fixed, keyless, password: s.password_file.clone(), verify: (s.verify, s.trusted_certificate.clone(), s.crl.clone(), s.verify_depth), ciphers: s.ciphers.clone(), reuse: s.session_reuse, server_name: s.server_name, used, module: module.to_string(), analyzing: self.analysis };
         let id = self.clients.len();
-        self.clients.push(self.analysis && ssl::client(&load)?.is_some());
+        let checked = self.analysis.then(|| ssl::client(&load));
+        self.clients.push(matches!(checked, Some(Ok(Some(_)))));
         s.tls_id = Some(id);
-        let phase = if self.analysis { journal::Phase::Directive } else { journal::Phase::BlockEnd(journal::Block::Http) };
+        let phase = if matches!(checked, Some(Ok(_))) { journal::Phase::Directive } else { journal::Phase::BlockEnd(journal::Block::Http) };
         self.journal.push(journal::Event::Load(phase, journal::Load::Tls(ssl::Load::Client { load: Box::new(load), id, after })));
-        Ok(())
     }
 
     fn template(&self, s: &str) -> Result<Template, String> {

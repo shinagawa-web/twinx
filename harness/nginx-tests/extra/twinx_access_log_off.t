@@ -27,7 +27,7 @@ my @refused = (
 );
 
 my $t = Test::Nginx->new()->has(qw/http rewrite stream stream_return/)
-	->plan(35);
+	->plan(40);
 
 $t->write_file_expand('nginx.conf', <<'EOF');
 
@@ -256,6 +256,19 @@ like($err, qr/\[emerg\] .*open\(\) "\Q$d\E\/none\/a\.log" failed/,
 	"access_log $d/none/b.log test; access_log off;");
 like($err, qr/\[emerg\] .*open\(\) "\Q$d\E\/none\/b\.log" failed/,
 	'failing file beside off in stream');
+
+for my $case (
+	['stream', 'access_log a.log;', 'log format is not specified'],
+	['stream server', 'access_log a.log;', 'log format is not specified'],
+	['stream server', 'access_log $remote_addr.log;', 'log format is not specified'],
+	['stream server', 'access_log a.log buffer=4k;', 'unknown log format "buffer=4k"'],
+	['stream server', 'access_log a.log if=$status;', 'unknown log format "if=$status"'],
+) {
+	my ($place, $line, $message) = @$case;
+	my ($err, $at) = said($t, $place, $line);
+	like($err, qr/\[emerg\] (?:\d+#\d+: )?\Q$message\E in \Q$d\E\/test\.conf:$at$/m,
+		"$line in $place");
+}
 
 sub logged {
 	my ($t, $name) = @_;

@@ -411,8 +411,7 @@ fn runtime_ssl_fields_keep_their_types() {
     let _: &Option<Arc<crate::tls::CertCache>> = &level.ssl_certificate_cache;
     let _: [&SslTo; 3] = [&level.proxy_ssl, &level.grpc_ssl, &level.uwsgi_ssl];
     let _: Vec<Vec<String>> = <kind::Plain as kind::Kind>::SslSessions::default();
-    let _: Option<(usize, Vec<String>)> = <kind::Plain as kind::Kind>::CertCache::default();
-    let _: Vec<Vec<String>> = <kind::Plain as kind::Kind>::SslTo::default();
+    let _: fn(LevelOf<kind::Plain>) -> [SslToOf<kind::Plain>; 3] = |l| [l.proxy_ssl, l.grpc_ssl, l.uwsgi_ssl];
     assert_eq!(size_of::<LevelOf<kind::Runtime>>(), size_of::<Level>());
     assert!(size_of::<LevelOf<kind::Plain>>() <= size_of::<Level>());
 }
@@ -541,4 +540,11 @@ fn client_certificate_cache_errors_keep_their_text_and_place() {
             assert_eq!(analyzed_text(&text(args)).0.unwrap_err(), error);
         }
     }
+}
+
+#[test]
+fn plain_servers_and_configs_hold_no_runtime_values() {
+    let _: fn(ServerOf<kind::Plain>) -> [(); 4] = |s| [s.tls, s.tables, s.level.proxy_ssl.tls, s.level.proxy_ssl.certificate_cache];
+    let _: fn(ConfigOf<kind::Plain>) -> [(); 6] = |c| [c.emerg_logs, c.alert_logs, c.crit_logs, c.notice_logs, c.warn_logs, c.logs];
+    let _: fn(ConfigOf<kind::Plain>) -> [(); 4] = |c| [c.mail, c.stream, c.upstreams, c.caches];
 }

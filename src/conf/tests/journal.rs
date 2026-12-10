@@ -501,7 +501,7 @@ const CLIENTS: &str = "events { } http { server { listen 127.0.0.1:8080; locatio
 
 #[test]
 fn client_tls_loads_name_the_slot_they_fill_and_the_one_they_follow() {
-    let plain = |module: &str, analyzing| ssl::ClientLoad { commands: Vec::new(), protocols: [true, true], fixed: None, password: None, verify: (false, None, None, 1), ciphers: None, reuse: true, server_name: false, used: true, module: module.into(), analyzing };
+    let plain = |module: &str, analyzing| ssl::ClientLoad { commands: Vec::new(), protocols: [true, true], fixed: None, keyless: None, password: None, verify: (false, None, None, 1), ciphers: None, reuse: true, server_name: false, used: true, module: module.into(), analyzing };
     let own = |analyzing| ssl::ClientLoad { ciphers: Some("HIGH".into()), server_name: true, ..plain("proxy", analyzing) };
     let end = Phase::BlockEnd(Block::Http);
     assert_eq!(client_loads(CLIENTS, None), [
@@ -541,12 +541,14 @@ fn a_client_tls_load_is_built_again_when_the_one_it_follows_left_its_slot_empty(
 }
 
 #[test]
-fn analysis_refuses_a_client_tls_setting_where_it_is_read() {
+fn a_client_tls_setting_is_refused_when_http_ends_in_both_modes() {
     let text = "http { server { listen 127.0.0.1:8080; location / { proxy_pass https://127.0.0.1:8081; proxy_ssl_conf_command NumTickets 1; } location /b { log_not_found bogus; } } }";
     let failed = "\"NumTickets\" in \"proxy_ssl_conf_command\" is not implemented by twinx";
-    assert_eq!(analyzed(text).0.unwrap_err(), failed);
-    assert_eq!(build_text(text).unwrap_err(), BOGUS);
-    assert_eq!(build_text(&text.replace("log_not_found bogus;", "")).unwrap_err(), failed);
+    let alone = text.replace("log_not_found bogus;", "");
+    for (both, alone) in [(build_text(text), build_text(&alone)), (analyzed(text).0, analyzed(&alone).0)] {
+        assert_eq!(both.unwrap_err(), BOGUS);
+        assert_eq!(alone.unwrap_err(), failed);
+    }
 }
 
 const STREAM_CLIENTS: &str = "events { } stream { proxy_ssl on; server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; } server { listen 127.0.0.1:9001; proxy_pass 127.0.0.1:1; } server { listen 127.0.0.1:9002; proxy_pass 127.0.0.1:1; proxy_ssl_server_name on; proxy_ssl_session_reuse off; proxy_ssl_ciphers HIGH; } server { listen 127.0.0.1:9003; proxy_pass 127.0.0.1:1; proxy_ssl off; } }";
@@ -560,9 +562,9 @@ fn stream_client_tls_loads_name_the_slot_they_fill() {
         assert_eq!((&read.error, read.stream_clients), (&Ok(()), 2));
         assert_eq!(read.stream.iter().map(|r| r.level.proxy_tls.slot).collect::<Vec<_>>(), [Some(0), Some(0), Some(1), None]);
         let loads: Vec<_> = read.journal.into_iter().filter_map(|e| match e { Event::Load(phase, Load::Tls(ssl::Load::StreamClient { load, id })) => Some((phase, *load, id)), _ => None }).collect();
-        let plain = ssl::StreamClientLoad { commands: Vec::new(), protocols: [true, true], fixed: None, password: None, verify: (false, None, None, 1), ciphers: None, reuse: true, server_name: false, analyzing };
+        let plain = ssl::StreamClientLoad { commands: Vec::new(), protocols: [true, true], fixed: None, keyless: None, password: None, verify: (false, None, None, 1), ciphers: None, reuse: true, server_name: false, analyzing };
         let own = ssl::StreamClientLoad { ciphers: Some("HIGH".into()), reuse: false, server_name: true, ..plain.clone() };
-        assert_eq!(loads, [(Phase::BlockEnd(Block::Stream), plain, 0), (Phase::BlockEnd(Block::Stream), own, 1)]);
+        assert_eq!(loads, [(Phase::BlockEnd(Block::Stream), plain.clone(), 0), (Phase::BlockEnd(Block::Stream), plain, 0), (Phase::BlockEnd(Block::Stream), own, 1)]);
     }
 }
 
@@ -713,4 +715,98 @@ fn stream_tls_conflicts_are_reported_when_stream_ends_in_both_modes() {
 fn a_failing_stream_certificate_wins_over_a_missing_ca_in_the_same_server() {
     let e = build_text(&format!("stream {{ server {{ listen 127.0.0.1:8443 ssl; return a; {STREAM_CERT} ssl_verify_client on; }} }}")).unwrap_err();
     assert!(e.contains("/nonexistent/twinx-journal/s.crt"), "{e}");
+}
+
+const PROXIED: [(&str, &str, [&str; 2]); 4] = [
+    ("proxy", "stream { @outer server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; proxy_ssl on; @inner } }", ["proxy_ssl on;", ""]),
+    ("proxy", "http { server { listen 127.0.0.1:8080; @outer location / { proxy_pass https://127.0.0.1:1; @inner } } }", ["https:", "http:"]),
+    ("grpc", "http { server { listen 127.0.0.1:8080; @outer location / { grpc_pass grpcs://127.0.0.1:1; @inner } } }", ["grpcs:", "grpc:"]),
+    ("uwsgi", "http { server { listen 127.0.0.1:8080; @outer location / { uwsgi_pass suwsgi://127.0.0.1:1; @inner } } }", ["suwsgi:", "uwsgi:"]),
+];
+
+fn proxied(text: &str, place: &str, settings: &[&str], module: &str) -> String {
+    let settings: String = settings.iter().map(|s| format!("{module}_ssl_{s}; ")).collect();
+    text.replace(place, &settings).replace("@outer", "").replace("@inner", "")
+}
+
+#[test]
+fn client_tls_settings_are_checked_in_the_order_of_nginx_in_both_modes() {
+    let settings = ["conf_command NoSuchCommand 1", "verify on", "certificate c.crt", "ciphers NOSUCH-CIPHER"];
+    for (module, text, [on, off]) in PROXIED {
+        let errors = ["SSL_CONF_cmd(\"NoSuchCommand\", \"1\") failed".to_string(), format!("no {module}_ssl_trusted_certificate for {module}_ssl_verify"),
+            format!("no \"{module}_ssl_certificate_key\" is defined for certificate \"c.crt\""), "SSL_CTX_set_cipher_list(\"NOSUCH-CIPHER\") failed".to_string()];
+        for place in ["@outer", "@inner"] {
+            for (n, error) in errors.iter().enumerate() {
+                let text = proxied(text, place, &settings[..=n], module);
+                assert_eq!((&build_text(&text).unwrap_err(), &analyzed(&text).0.unwrap_err()), (error, error), "{text}");
+            }
+            let off = proxied(text, place, &settings, module).replace(on, off);
+            assert!(build_text(&off).is_ok() && analyzed(&off).0.is_ok(), "{off}");
+        }
+    }
+}
+
+#[test]
+fn a_client_certificate_in_a_variable_needs_a_key_too() {
+    for (module, text, _) in PROXIED {
+        let name = if text.starts_with("stream") { "$ssl_server_name.crt" } else { "$host.crt" };
+        let alone = proxied(text, "@inner", &[&format!("certificate {name}")], module);
+        let error = format!("no \"{module}_ssl_certificate_key\" is defined for certificate \"{name}\"");
+        assert_eq!((build_text(&alone).unwrap_err(), analyzed(&alone).0.unwrap_err()), (error.clone(), error));
+        for settings in [vec![format!("certificate {name}"), "certificate_key c.key".to_string()], vec!["certificate \"\"".to_string()], vec!["certificate_key c.key".to_string()]] {
+            let settings: Vec<&str> = settings.iter().map(String::as_str).collect();
+            let text = proxied(text, "@inner", &settings, module);
+            assert!(build_text(&text).is_ok() && analyzed(&text).0.is_ok(), "{text}");
+        }
+    }
+}
+
+#[test]
+fn client_files_load_in_the_order_of_nginx() {
+    let dir = "/nonexistent/twinx-journal";
+    let (cert, key, ca) = (format!("certificate {dir}/c.crt"), format!("certificate_key {dir}/c.key"), format!("trusted_certificate {dir}/ca.crt"));
+    for (module, text, _) in PROXIED {
+        let refused = |settings: &[&str]| build_text(&proxied(text, "@outer", settings, module)).unwrap_err();
+        for rest in [vec!["verify on"], vec!["verify on", &ca], vec!["conf_command NoSuchCommand 1"]] {
+            let settings: Vec<&str> = [cert.as_str(), key.as_str()].into_iter().chain(rest).collect();
+            assert!(refused(&settings).contains("/c.crt"), "{settings:?}");
+        }
+        assert!(refused(&["verify on", &ca, "conf_command NoSuchCommand 1"]).contains("/ca.crt"));
+        assert!(refused(&["verify on", "trusted_certificate \"\""]).ends_with(&format!("no {module}_ssl_trusted_certificate for {module}_ssl_verify")));
+    }
+}
+
+#[test]
+fn client_tls_settings_of_a_level_without_a_pass_are_not_checked() {
+    let dir = "/nonexistent/twinx-journal";
+    for text in [
+        format!("stream {{ proxy_ssl on; proxy_ssl_certificate c.crt; proxy_ssl_verify on; proxy_ssl_trusted_certificate {dir}/ca.crt; server {{ listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; proxy_ssl off; }} }}"),
+        format!("stream {{ proxy_ssl on; proxy_ssl_verify on; proxy_ssl_trusted_certificate {dir}/ca.crt; server {{ listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; proxy_ssl_verify off; }} }}"),
+        format!("http {{ server {{ listen 127.0.0.1:8080; proxy_ssl_verify on; proxy_ssl_trusted_certificate {dir}/ca.crt; location / {{ proxy_pass http://127.0.0.1:1; }} }} }}"),
+        "http { server { listen 127.0.0.1:8080; proxy_ssl_ciphers NOSUCH-CIPHER; location / { set $p 127.0.0.1:1; scgi_pass $p; } } }".to_string(),
+    ] {
+        assert_eq!(build_text(&text).err(), None, "{text}");
+        assert_eq!(analyzed(&text).0.err(), None, "{text}");
+    }
+}
+
+#[test]
+fn a_pass_with_variables_checks_its_client_tls_settings() {
+    for (module, pass) in [("proxy", "proxy_pass http://$host;"), ("grpc", "grpc_pass $host;"), ("uwsgi", "uwsgi_pass $host;")] {
+        let text = |settings: &str| format!("http {{ server {{ listen 127.0.0.1:8080; location / {{ {pass} {settings} }} }} }}");
+        let wrong = text(&format!("{module}_ssl_ciphers NOSUCH-CIPHER;"));
+        for e in [build_text(&wrong).unwrap_err(), analyzed(&wrong).0.unwrap_err()] { assert_eq!(e, "SSL_CTX_set_cipher_list(\"NOSUCH-CIPHER\") failed") }
+        assert!(build_text(&text("")).is_ok());
+    }
+}
+
+#[test]
+fn proxy_settings_are_checked_before_those_of_uwsgi_and_grpc() {
+    let location = |module: &str, pass: &str| format!("location /{module} {{ {module}_pass {pass}://127.0.0.1:1; {module}_ssl_verify on; }}");
+    let (grpc, uwsgi, proxy) = (location("grpc", "grpcs"), location("uwsgi", "suwsgi"), location("proxy", "https"));
+    for (locations, first) in [(format!("{grpc} {uwsgi} {proxy}"), "proxy"), (format!("{grpc} {uwsgi}"), "uwsgi"), (grpc.clone(), "grpc")] {
+        let text = format!("http {{ server {{ listen 127.0.0.1:8080; {locations} }} }}");
+        let error = format!("no {first}_ssl_trusted_certificate for {first}_ssl_verify");
+        assert_eq!((build_text(&text).unwrap_err(), analyzed(&text).0.unwrap_err()), (error.clone(), error));
+    }
 }
