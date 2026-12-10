@@ -262,7 +262,7 @@ impl Parser<'_> {
             else { self.alternatives(false)? };
         if !self.eat(")") { return self.err("missing closing parenthesis") }
         self.flags = outer;
-        Ok(Some(node))
+        Ok(Some(if matches!(node, Node::Assert(_) | Node::Keep) { Node::Concat(vec![node]) } else { node }))
     }
 
     fn set_flags(&mut self) -> Parsed<bool> {
@@ -869,10 +869,13 @@ impl Matcher<'_> {
         if let (Some(memory), true) = (&mut self.memory, most > 64) {
             let run = &mut memory.runs[self.re.marked[after] as usize];
             if (run.0 as usize..=run.1 as usize).contains(&pos) { return Ok(most.min(run.1 as usize - pos)) }
-            let n = scan(text.len() - pos);
-            *run = (pos as u32, (pos + n) as u32);
+            let known = (run.0 as usize).clamp(pos, text.len());
+            let (from, to) = if run.0 <= run.1 && known > pos { (known - pos, run.1 as usize - pos) } else { (text.len() - pos, text.len() - pos) };
+            let n = scan(from);
+            let reached = if n == from { to } else { n };
+            *run = (pos as u32, (pos + reached) as u32);
             self.spend(n / 4)?;
-            return Ok(most.min(n));
+            return Ok(most.min(reached));
         }
         let n = scan(most);
         self.spend(n / 4)?;
@@ -1111,7 +1114,7 @@ mod tests {
         assert!(refused(&"(".repeat(9999)).contains("parentheses are too deeply nested"));
         assert!(refused("\\p{L}(?!a)").contains("\\p is not supported by twinx"));
         for p in ["\\", "(?", "(?<", "(?<n", "[", "[[:", "[a-", "[\\", "\\x{", "\\g", "\\g{", "\\k", "\\c", "(?P", "(?i", "(?#", "a{2,1}", "a{99999}", "(*UTF8)a", "(?R)", "(?(1)a)", "\\g+", "\\g{-9}", "\\g0", "[\\w-.]", "[[:digit:]-a]", "[a-\\d]", "\\b+a", "^*a", "\\K*", "(?=\\Ka)a", "(?<!a\\K)", "\\N{x}", "(a)\\2{0}"] { assert!(Backtrack::new(p, false).is_err(), "{p}"); }
-        for p in ["", "|", "()", "(?i)", "\\Q", "\\E", "a{", "a{,", "a{,2}", "(?#x)", "(?=a)*", "[\\w-]", "\\N{2}", "[]]", "[\\Q]\\E]"] { assert!(Backtrack::new(p, false).is_ok(), "{p}"); }
+        for p in ["", "|", "()", "(?i)", "\\Q", "\\E", "a{", "a{,", "a{,2}", "(?#x)", "(?=a)*", "(?:^)*", "(?i:\\b){2}", "[\\w-]", "\\N{2}", "[]]", "[\\Q]\\E]"] { assert!(Backtrack::new(p, false).is_ok(), "{p}"); }
     }
 
     #[test]
