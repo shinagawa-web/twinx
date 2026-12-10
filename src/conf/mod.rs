@@ -1167,7 +1167,7 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Rea
             "http" => {
                 let block = d.block.as_deref().unwrap_or_default();
                 let errors = main.iter().rfind(|d| d.name == "error_log").map(|d| std::ptr::from_ref(d) as usize);
-                config.servers = b.http(block, errors).map_err(|e| hash_error_first(b.host, block, e))?;
+                config.servers = b.http(block, &d.end, errors).map_err(|e| hash_error_first(b.host, block, e))?;
                 b.journal.push(journal::Event::End(journal::Block::Http));
                 config.ignored = std::mem::take(&mut b.ignored);
                 config.warnings.append(&mut b.obsolete);

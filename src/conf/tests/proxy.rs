@@ -126,12 +126,16 @@ fn checks_merged_proxy_buffers() {
         ("server { proxy_max_temp_file_size 1; proxy_temp_file_write_size 1; proxy_busy_buffers_size 1; }", BUSY),
         ("server { proxy_max_temp_file_size 1; proxy_temp_file_write_size 1; proxy_busy_buffers_size 1m; }", ALL),
         ("server { proxy_max_temp_file_size 1; proxy_temp_file_write_size 1; }", WRITE),
-        ("server { proxy_buffers 1 4k; } server { proxy_buffers 0 4k; }", "\"proxy_buffers\" directive invalid value in t.conf:1"),
+        ("server { proxy_buffers 1 4k; } server { proxy_buffers 0 4k; }", "\"proxy_buffers\" directive invalid value"),
     ] {
-        assert_eq!(build_text(&format!("http {{ {http} }}")).err().as_deref(), Some(want), "{http}");
+        let want = format!("{want} in t.conf:1");
+        assert_eq!(build_text(&format!("http {{ {http} }}")).err().as_ref(), Some(&want), "{http}");
         let (http, want) = (http.replace("proxy_", "fastcgi_"), want.replace("proxy_", "fastcgi_"));
         assert_eq!(build_text(&format!("http {{ {http} }}")).err(), Some(want), "{http}");
     }
+    let text = "http {\nserver {\nlocation / {\nproxy_buffers 1 4k;\n}\n}\n}";
+    assert_eq!(build_text(text).unwrap_err(), format!("{TWO} in t.conf:7"));
+    assert_eq!(analyzed(text).0.unwrap_err(), TWO);
     for http in ["proxy_buffers 1 4k;", "proxy_buffers 1 4k; server { proxy_buffers 3 4k; }", "proxy_buffer_size 0; server { }", "server { proxy_buffers 2 8k; proxy_busy_buffers_size 8k; proxy_temp_file_write_size 8k; proxy_max_temp_file_size 8k; }"] {
         assert!(build_text(&format!("http {{ {http} }}")).is_ok(), "{http}");
     }
