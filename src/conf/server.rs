@@ -131,7 +131,7 @@ impl Builder<'_> {
     pub(super) fn locations(&mut self, block: &[Directive], around: Option<(Kind, &str)>, parent: &Level, out: &mut Vec<Location>) -> Result<Vec<usize>, String> {
         let mut children = Vec::new();
         for d in block.iter().filter(|d| d.name == "location") {
-            let mut level = Level { proxy: None, pass_facts: None, grpc: false, scgi: false, fastcgi: None, memcached: None, stub_status: false, empty_gif: false, mp4: false, flv: false, try_files: None, script: Vec::new(), limit_except: None, ..parent.clone() };
+            let mut level = Level { proxy_id: None, pass_facts: None, grpc: false, scgi: false, fastcgi_id: None, memcached_id: None, stub_status: false, empty_gif: false, mp4: false, flv: false, try_files: None, script: Vec::new(), limit_except: None, ..parent.clone() };
             let inner = d.block.as_deref().unwrap_or_default();
             let (kind, path) = location(&d.args).map_err(|e| format!("{e} in {}", d.at))?;
             nested(&kind, &path, around).map_err(|e| format!("{e} in {}", d.at))?;

@@ -113,7 +113,9 @@ pub(super) const BACKENDS_DIRECTIVES: &[Spec] = &[
 
 macro_rules! backends_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
     pub fastcgi: K::Proxy,
+    pub fastcgi_id: Option<usize>,
     pub memcached: K::Proxy,
+    pub memcached_id: Option<usize>,
     pub memcached_gzip_flag: u32,
     pub memcached_next_upstream: Vec<String> = vec!["error".into(), "timeout".into()],
     pub memcached_bind: Option<(Template, bool)>,
@@ -249,16 +251,19 @@ impl Builder<'_> {
             "grpc_pass" => {
                 let proxy = self.record_pass(PassModule::Grpc, d).map_err(at)?;
                 level.pass_facts = Some(PassFacts::of(&proxy));
+                level.proxy_id = Some(std::ptr::from_ref(d) as usize);
                 (*own_proxy, level.grpc, level.uwsgi, level.scgi) = (true, true, false, false);
             }
             "uwsgi_pass" => {
                 let proxy = self.record_pass(PassModule::Uwsgi, d).map_err(at)?;
                 level.pass_facts = Some(PassFacts::of(&proxy));
+                level.proxy_id = Some(std::ptr::from_ref(d) as usize);
                 (*own_proxy, level.grpc, level.uwsgi, level.scgi) = (true, false, true, false);
             }
             "scgi_pass" => {
                 let proxy = self.record_pass(PassModule::Scgi, d).map_err(at)?;
                 level.pass_facts = Some(PassFacts::of(&proxy));
+                level.proxy_id = Some(std::ptr::from_ref(d) as usize);
                 (*own_proxy, level.grpc, level.uwsgi, level.scgi) = (true, false, false, true);
             }
             "scgi_param" => {
@@ -349,13 +354,17 @@ impl Builder<'_> {
             }
             "fastcgi_pass" => {
                 self.record_pass(PassModule::Fastcgi, d).map_err(at)?;
+                level.fastcgi_id = Some(std::ptr::from_ref(d) as usize);
                 let (file, line) = d.at.rsplit_once(':').map_or((d.at.as_str(), 0), |(f, l)| (f, l.parse().unwrap_or(0)));
                 let kept = Skipped { name: d.name.clone(), args: d.args.clone(), file: file.into(), line, level: if ctx == LIF { "if" } else { "location" } };
                 self.skips.entry(block.as_ptr() as usize).or_default().push(kept.clone());
                 level.skipped.push(kept);
                 level.skipped_own += 1;
             }
-            "memcached_pass" => { self.record_pass(PassModule::Memcached, d).map_err(at)?; }
+            "memcached_pass" => {
+                self.record_pass(PassModule::Memcached, d).map_err(at)?;
+                level.memcached_id = Some(std::ptr::from_ref(d) as usize);
+            }
             "memcached_bind" => level.memcached_bind = proxy_bind(&self.names, &d.args).map_err(at)?,
             "memcached_socket_keepalive" => level.memcached_socket_keepalive = flag(d).map_err(at)?,
             "memcached_buffer_size" => level.memcached_buffer_size = size(&d.args[0]).map_err(|_| invalid())? as usize,
