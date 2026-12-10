@@ -405,32 +405,61 @@ def extra_run_files(harness=HARNESS):
     return [name for name in running(states(harness)) if name.startswith("twinx_")]
 
 
-def nginx_summary(out):
-    rows, passing = [], 0
-    for name in sorted(out["files"]):
-        result = out["files"][name]
-        if result.get("skip_all"):
-            rows.append(f"| {name} | 0 / 0 | skipped whole: {result['skip_all']} |")
-            continue
-        found = {int(key.split()[0]): state for key, state in (result.get("tests") or {}).items()}
-        total = result.get("planned") or len(found)
-        numbers = sorted(set(range(1, total + 1)) | set(found))
-        failing = [f"{n} (skip)" if found.get(n) == "skip" else str(n) for n in numbers if found.get(n) != "ok"]
-        ok = sum(1 for n in numbers if found.get(n) == "ok")
-        if total and not failing and result.get("exit") == 0:
-            passing += 1
-            continue
-        if not total:
-            failing.append("no subtest ran")
-        if result.get("exit") is None:
-            failing.append("timed out")
-        if not failing:
-            failing.append(f"exit {result.get('exit')}")
-        rows.append(f"| {name} | {ok} / {total} | {', '.join(failing)} |")
-    lines = [f"## Extra tests on nginx\n\n{passing} of {len(out['files'])} files pass every subtest on nginx."]
-    if rows:
-        lines.append("\nFiles whose subtests nginx does not all pass:\n\n| file | ok / total | not ok |\n|---|---|---|")
-        lines.extend(rows)
+def nginx_failure(result, record):
+    import ci
+    if result.get("skip_all"):
+        return None
+    if result.get("exit") is None:
+        return "timed out"
+    tests = result.get("tests") or {}
+    if not tests:
+        return None if record.get("did_not_run") else f"no subtest ran, exit {result['exit']}"
+    found = {int(key.split()[0]): state for key, state in tests.items()}
+    bad = set(range(1, (result.get("planned") or 0) + 1)) - set(found)
+    if result["exit"] != 0:
+        bad |= {n for n, state in found.items() if state == "not ok"}
+    bad -= {int(key.split()[0]) for key in record.get("subtests", {})}
+    reasons = [f"not ok: {', '.join(map(str, sorted(bad)))}"] if bad else []
+    if ci.unexplained_exit(result) and result["exit"] != record.get("exit"):
+        reasons.append(f"exit {result['exit']}")
+    return "; ".join(reasons) or None
+
+
+def nginx_failures(out, records=None):
+    records = nginx_records() if records is None else records
+    return {name: why for name, result in sorted(out["files"].items())
+            if (why := nginx_failure(result, records.get(name, {})))}
+
+
+def nginx_summary(out, records=None):
+    failing = nginx_failures(out, records)
+    failed, others, whole = [], [], 0
+    for name, result in sorted(out["files"].items()):
+        states = [state for _, state in sorted((int(key.split()[0]), state)
+                                               for key, state in (result.get("tests") or {}).items())]
+        total = result.get("planned") or len(states)
+        row = f"| {name} | {states.count('ok')} / {total} |"
+        if name in failing:
+            failed.append(f"{row} {failing[name]} |")
+        elif result.get("skip_all"):
+            others.append(f"{row} skipped whole: {result['skip_all']} |")
+        elif not states:
+            others.append(f"{row} known not to run on nginx |")
+        elif result["exit"] == 0 and states.count("ok") == total:
+            whole += 1
+        else:
+            kinds = [f"{states.count('skip')} skipped"] if "skip" in states else []
+            if "not ok" in states:
+                kinds.append(f"{states.count('not ok')} {'TODO' if result['exit'] == 0 else 'known not to pass'}")
+            others.append(f"{row} {', '.join(kinds) or 'known not to pass'} |")
+    lines = [f"## Extra tests on nginx\n\n{len(failed)} of {len(out['files'])} files fail on nginx; "
+             f"{whole} pass every subtest."]
+    if failed:
+        lines.append("\nFiles that fail:\n\n| file | ok / total | why |\n|---|---|---|")
+        lines.extend(failed)
+    if others:
+        lines.append("\nFiles that do not fail but do not pass every subtest:\n\n| file | ok / total | why |\n|---|---|---|")
+        lines.extend(others)
     return "\n".join(lines) + "\n"
 
 

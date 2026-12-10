@@ -43,7 +43,7 @@ jobs:
           [ "${#files[@]}" -gt 0 ] || { echo "no extra tests to run" >&2; exit 1; }
           python3 harness/run_tests.py --nginx --out "$RUNNER_TEMP/nginx-extra/results.json" "${files[@]}"
 
-      - name: Summary
+      - name: Write the summary and fail if a file fails on nginx
         if: always()
         run: |
           [ -f "$RUNNER_TEMP/nginx-extra/results.json" ] || exit 0
@@ -51,7 +51,10 @@ jobs:
           import json, sys
           sys.path.insert(0, sys.argv[1])
           import run_tests
-          print(run_tests.nginx_summary(json.load(open(sys.argv[2]))))' \
+          out = json.load(open(sys.argv[2]))
+          print(run_tests.nginx_summary(out))
+          failing = run_tests.nginx_failures(out)
+          sys.exit("\n".join(f"{name} fails on nginx: {why}" for name, why in failing.items()) or 0)' \
             "$PWD/harness" "$RUNNER_TEMP/nginx-extra/results.json" >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v7

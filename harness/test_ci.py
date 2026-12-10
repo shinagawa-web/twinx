@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 import zipfile
 from pathlib import Path
@@ -1504,20 +1505,67 @@ class TestStates(unittest.TestCase):
                         ("out/twinx_c.reason", "why\n")])
             self.assertEqual(run_tests.extra_run_files(tmp), ["twinx_a.t", "twinx_b.t"])
 
-    def test_nginx_summary_lists_the_files_nginx_does_not_all_pass(self):
-        out = {"files": {
-            "twinx_pass.t": {"planned": 2, "skip_all": None, "tests": {"1 a": "ok", "2 b": "ok"}, "exit": 0},
-            "twinx_fail.t": {"planned": 4, "skip_all": None, "exit": 0,
-                             "tests": {"1 a": "ok", "2 b": "not ok", "3 c": "skip"}},
-            "twinx_whole.t": {"planned": 0, "skip_all": "no FCGI", "tests": {}, "exit": 0},
-            "twinx_hung.t": {"planned": None, "skip_all": None, "tests": {}, "exit": None},
-        }}
-        text = run_tests.nginx_summary(out)
-        self.assertIn("1 of 4 files pass every subtest on nginx.", text)
-        self.assertIn("| twinx_fail.t | 1 / 4 | 2, 3 (skip), 4 |", text)
-        self.assertIn("| twinx_whole.t | 0 / 0 | skipped whole: no FCGI |", text)
-        self.assertIn("| twinx_hung.t | 0 / 0 | no subtest ran, timed out |", text)
+    NGINX_OUT = {"files": {
+        "twinx_pass.t": {"planned": 2, "skip_all": None, "tests": {"1 a": "ok", "2 b": "ok"}, "exit": 0},
+        "twinx_todo.t": {"planned": 3, "skip_all": None, "exit": 0,
+                         "tests": {"1 a": "ok", "2 b": "not ok", "3 c": "skip"}},
+        "twinx_whole.t": {"planned": 0, "skip_all": "no FCGI", "tests": {}, "exit": 0},
+        "twinx_fail.t": {"planned": 4, "skip_all": None, "exit": 2,
+                         "tests": {"1 a": "ok", "2 b": "not ok", "3 c": "skip"}},
+        "twinx_died.t": {"planned": 2, "skip_all": None, "tests": {"1 a": "ok", "2 b": "ok"}, "exit": 255},
+        "twinx_dead.t": {"planned": None, "skip_all": None, "tests": {}, "exit": 255},
+        "twinx_hung.t": {"planned": None, "skip_all": None, "tests": {}, "exit": None},
+    }}
+
+    def test_nginx_failures_are_not_skips_or_todo(self):
+        self.assertEqual(run_tests.nginx_failures(self.NGINX_OUT, {}), {
+            "twinx_fail.t": "not ok: 2, 4",
+            "twinx_died.t": "exit 255",
+            "twinx_dead.t": "no subtest ran, exit 255",
+            "twinx_hung.t": "timed out",
+        })
+
+    def test_nginx_failures_leave_out_what_is_recorded(self):
+        records = {"twinx_fail.t": {"subtests": {"2 b": "not ok", "4 d": "not ok"}},
+                   "twinx_died.t": {"exit": 255}, "twinx_dead.t": {"did_not_run": "why"},
+                   "twinx_hung.t": {"did_not_run": "why"}}
+        self.assertEqual(run_tests.nginx_failures(self.NGINX_OUT, records), {"twinx_hung.t": "timed out"})
+        records["twinx_fail.t"] = {"subtests": {"4 d": "not ok"}}
+        records["twinx_died.t"] = {"exit": 1}
+        self.assertEqual(run_tests.nginx_failures(self.NGINX_OUT, records), {
+            "twinx_fail.t": "not ok: 2", "twinx_died.t": "exit 255", "twinx_hung.t": "timed out"})
+
+    def test_nginx_summary_names_the_failing_files_apart(self):
+        text = run_tests.nginx_summary(self.NGINX_OUT, {"twinx_dead.t": {"did_not_run": "why"}})
+        self.assertIn("3 of 7 files fail on nginx; 1 pass every subtest.", text)
+        failed, others = text.split("Files that do not fail but do not pass every subtest:")
+        self.assertIn("| twinx_fail.t | 1 / 4 | not ok: 2, 4 |", failed)
+        self.assertIn("| twinx_died.t | 2 / 2 | exit 255 |", failed)
+        self.assertIn("| twinx_hung.t | 0 / 0 | timed out |", failed)
+        self.assertIn("| twinx_todo.t | 1 / 3 | 1 skipped, 1 TODO |", others)
+        self.assertIn("| twinx_whole.t | 0 / 0 | skipped whole: no FCGI |", others)
+        self.assertIn("| twinx_dead.t | 0 / 0 | known not to run on nginx |", others)
         self.assertNotIn("twinx_pass.t", text)
+
+    def test_the_extra_run_fails_after_the_summary_and_still_uploads(self):
+        workflow = (run_tests.REPO / ".github" / "workflows" / "nginx-extra.yml").read_text()
+        step = workflow.split("- name: Write the summary and fail if a file fails on nginx\n")[1]
+        script, upload = step.split("- uses: actions/upload-artifact")
+        self.assertIn("if: always()", script)
+        self.assertIn("if: always()", upload)
+        self.assertLess(script.index("nginx_summary"), script.index("sys.exit"))
+        script = textwrap.dedent(script.split("run: |\n")[1])
+        for names, status in ((["twinx_pass.t", "twinx_todo.t", "twinx_whole.t"], 0), (list(self.NGINX_OUT["files"]), 1)):
+            with self.subTest(names=names), tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / "nginx-extra").mkdir()
+                files = {name: self.NGINX_OUT["files"][name] for name in names}
+                (Path(tmp) / "nginx-extra" / "results.json").write_text(json.dumps({"files": files}))
+                summary = Path(tmp) / "summary"
+                run = subprocess.run(["bash", "-e", "-c", script], cwd=run_tests.REPO, capture_output=True, text=True,
+                                     env=dict(os.environ, RUNNER_TEMP=tmp, GITHUB_STEP_SUMMARY=str(summary)))
+                self.assertEqual(run.returncode, status, run.stderr)
+                self.assertIn("## Extra tests on nginx", summary.read_text())
+                self.assertEqual("twinx_died.t fails on nginx: exit 255" in run.stderr, status == 1)
 
     def test_unknown_keys_are_refused(self):
         for toml in ('judged = []\npendng = ["a.t"]\n', 'judged = []\n[outs]\n"a.t" = "why"\n'):
