@@ -707,6 +707,8 @@ def run_file(tag, name, binary, check_configs=False, source=None, keep=None, roo
                     "-v", f"{checks_dir}:/checks", "-e", f"TEST_NGINX_BINARY={CHECK_BINARY}"]
     else:
         command += ["-v", f"{binary}:{TWINX_BINARY}:ro", "-e", f"TEST_NGINX_BINARY={TWINX_BINARY}"]
+    if binary is not None and (rows := os.environ.get("NGINX_TESTS_ROWS")):
+        command += ["-e", f"NGINX_TESTS_ROWS={rows}"]
     run = ["timeout", str(TIMEOUT), "perl", "tap.pl", name]
     if keep is not None:
         workdir = Path(tempfile.mkdtemp(prefix="twinx-testdir-", dir=testdir_root()))
