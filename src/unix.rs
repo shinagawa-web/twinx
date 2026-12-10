@@ -7,7 +7,7 @@ const PREFIX: [u16; 4] = [0x100, 0, 0, 0];
 
 static PATHS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-pub const PEER: SocketAddr = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::new(0x100, 0, 0, 0, 0, 0, 0, 0), 0, 0, 0));
+pub const PEER: SocketAddr = SocketAddr::V6(SocketAddrV6::new(crate::geo::UNIX, 0, 0, 0));
 
 pub fn addr(path: &Path) -> SocketAddr {
     let mut paths = PATHS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

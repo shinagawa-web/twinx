@@ -1,7 +1,7 @@
 use std::sync::{Arc, OnceLock};
 
 use crate::config::Directive;
-use crate::vars::{Request, Sent, Template};
+use crate::vars::{Render, Request, Sent, Template};
 
 #[derive(Debug)]
 pub struct ReqZonePlain {

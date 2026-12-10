@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
 
-use crate::vars::{Request, Sent, Template};
+use crate::vars::{Render, Request, Sent, Template};
 
 const MAX_EXPIRES: i64 = 2145916555;
 
