@@ -266,3 +266,85 @@ fn an_unknown_directive_is_named_as_nginx_does_in_every_block() {
     assert!(built.is_ok(), "{built:?}");
     assert_eq!(notes, ["t.conf:2: unknown directive \"nosuch\", perhaps from a third-party module"]);
 }
+
+fn confs(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        let Some((_, rest)) = line.split_once("<<") else { continue };
+        let end = rest.trim_start_matches(['\'', '"']).split(|c: char| !c.is_ascii_uppercase()).next().unwrap_or_default();
+        if end.is_empty() { continue }
+        found.push(lines.by_ref().take_while(|l| *l != end).map(|l| format!("{l}\n")).collect());
+    }
+    for (at, _) in text.match_indices("'events {") {
+        let (mut conf, mut chars) = (String::new(), text[at + 1..].chars());
+        while let Some(c) = chars.next().filter(|&c| c != '\'') {
+            match (c, chars.clone().next()) {
+                ('\\', Some(next @ ('\\' | '\''))) => { conf.push(next); chars.next(); }
+                _ => conf.push(c),
+            }
+        }
+        found.push(conf);
+    }
+    found
+}
+
+fn expanded(conf: &str, dir: &Path) -> String {
+    let mut out = String::new();
+    let mut parts = conf.split("%%");
+    out.push_str(parts.next().unwrap_or_default());
+    while let Some(name) = parts.next() {
+        if name == "TESTDIR" { out.push_str(&dir.display().to_string()) }
+        if let Some(port) = name.strip_prefix("PORT_") { out.push_str(port.trim_end_matches("_UDP")) }
+        out.push_str(parts.next().unwrap_or_default());
+    }
+    out
+}
+
+#[test]
+fn every_configuration_of_the_test_files_is_checked_as_it_replays() {
+    let dir = analysis_dir("test-files");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (mut accepted, mut refused) = (0, 0);
+    for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/harness/nginx-tests/extra")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "t") { continue }
+        let text = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
+        for conf in confs(&text).iter().filter(|c| c.contains("events")) {
+            let mut notes = crate::config::Notes::taking();
+            let Ok(parsed) = crate::config::read_noting(&expanded(conf, &dir), &path, &dir, &crate::disk::Disk, &mut notes) else { continue };
+            let count = if checks_as_it_replays(&parsed.directives, &dir, &crate::host::Os, notes.into_vec()) { &mut accepted } else { &mut refused };
+            *count += 1;
+        }
+    }
+    assert!(accepted > 2000 && refused > 50, "{accepted} accepted, {refused} refused");
+}
+
+#[test]
+fn a_check_leaves_no_memory_file_descriptor_or_thread() {
+    const CHILD: &str = "TWINX_TEST_CHECK_LEAVES_NOTHING";
+    if std::env::var_os(CHILD).is_none() {
+        let name = concat!(module_path!(), "::a_check_leaves_no_memory_file_descriptor_or_thread").split_once("::").unwrap().1;
+        let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name, "--test-threads=1"]).env(CHILD, "1").output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}{}", String::from_utf8_lossy(&out.stderr));
+        return
+    }
+    let dir = std::env::temp_dir().join(format!("twinx-leaves-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let left = || {
+        let names = |of: &Path| { let mut names: Vec<_> = std::fs::read_dir(of).unwrap().map(|e| e.unwrap().file_name()).collect(); names.sort(); names };
+        let shared = std::fs::read_to_string("/proc/self/maps").unwrap().lines().filter(|l| l.split(' ').nth(1).is_some_and(|p| p.ends_with('s'))).count();
+        (shared, names(Path::new("/proc/self/fd")).len(), names(Path::new("/proc/self/task")), names(&dir))
+    };
+    let zones = "ssl_ocsp_cache shared:o:1m; ssl_session_cache shared:s:1m; limit_req_zone $uri zone=l:1m rate=1r/s; limit_conn_zone $uri zone=l:1m; proxy_cache_path cache keys_zone=k:1m; open_file_cache max=10;";
+    let text = |end: &str| format!("error_log e.log; pid p.pid; thread_pool t threads=2; events {{ }} http {{ {zones} access_log a.log combined buffer=4k flush=1s; resolver 127.0.0.1:5353; upstream u {{ zone u 1m; server 127.0.0.1:1; }} server {{ listen 127.0.0.1:8080; location / {{ proxy_pass https://u; proxy_cache k; }} }} {end} }} stream {{ limit_conn_zone $remote_addr zone=l:1m; server {{ listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; proxy_ssl on; }} }}");
+    let before = left();
+    for (end, error) in [("", None), ("log_not_found bogus;", Some("invalid value \"bogus\"")), ("limit_req_zone $uri zone=huge:1000000000m rate=1r/s;", Some("mmap("))] {
+        let main = parse(&text(end), Path::new("t.conf")).unwrap();
+        let refused = check(&main, &dir, &crate::host::Os, Vec::new()).0.err().map(|r| r.error);
+        assert!(match error { None => refused.is_none(), Some(e) => refused.as_ref().is_some_and(|r| r.starts_with(e)) }, "{refused:?}");
+        assert_eq!(left(), before);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
