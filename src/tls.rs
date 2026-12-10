@@ -793,6 +793,10 @@ pub fn server_ciphers(list: &str, protocols: [bool; 2]) -> Result<Vec<rustls::Su
     }
 }
 
+pub fn unimplemented_ciphers(list: &str, protocols: [bool; 2]) -> Option<String> {
+    server_ciphers(list, protocols).err().filter(|e| e.ends_with("is not implemented by twinx"))
+}
+
 pub fn ciphersuites(list: &str) -> Result<Vec<rustls::SupportedCipherSuite>, String> {
     let all = rustls::crypto::ring::ALL_CIPHER_SUITES;
     let mut suites = Vec::new();

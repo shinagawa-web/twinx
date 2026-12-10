@@ -669,3 +669,48 @@ fn ocsp_cache_zones_are_recorded_at_their_directive_in_both_modes() {
         for e in [build_text(&text).unwrap_err(), analyzed(&text).0.unwrap_err()] { assert!(e.starts_with("mmap(MAP_ANON|MAP_SHARED, ") && e.ends_with(" in t.conf:2"), "{e}") }
     }
 }
+
+#[test]
+fn ciphers_and_commands_are_checked_without_a_certificate_when_handshakes_are_rejected() {
+    for (block, end, cipher) in [("http", "", "SSL_CTX_set_cipher_list(\"NOSUCH-CIPHER\") failed"), ("stream", "return a;", "SSL_CTX_set_cipher_list(\"NOSUCH-CIPHER\") failed in t.conf:1")] {
+        let text = |tls: &str| format!("{block} {{ server {{ listen 127.0.0.1:8443 ssl; {end} ssl_reject_handshake on; {tls} }} }}");
+        for (tls, error) in [("ssl_ciphers NOSUCH-CIPHER;", cipher), ("ssl_conf_command NoSuchCommand 1;", "SSL_CONF_cmd(\"NoSuchCommand\", \"1\") failed"), ("ssl_conf_command NoSuchCommand 1; ssl_ciphers NOSUCH-CIPHER;", cipher)] {
+            assert_eq!(build_text(&text(tls)).unwrap_err(), error, "{block} {tls}");
+        }
+        assert_eq!(analyzed(&text("ssl_ciphers NOSUCH-CIPHER;")).0.unwrap_err(), cipher);
+        assert_eq!(analyzed(&text("ssl_conf_command NoSuchCommand 1;")).0.unwrap_err(), "SSL_CONF_cmd(\"NoSuchCommand\", \"1\") failed");
+        let (built, notes) = analyzed(&text("ssl_protocols TLSv1.2; ssl_ciphers AES128-SHA;"));
+        assert!(built.is_ok(), "{built:?}");
+        assert_eq!(notes, ["t.conf:1: \"ssl_ciphers\" value \"AES128-SHA\" is not implemented by twinx"]);
+        assert!(build_text(&text("ssl_ciphers HIGH; ssl_conf_command Options KTLS;")).is_ok());
+        let off = text("ssl_ciphers NOSUCH-CIPHER; ssl_conf_command NoSuchCommand 1;").replace(" ssl;", ";").replace("ssl_reject_handshake on;", "");
+        assert!(build_text(&off).is_ok() && analyzed(&off).0.is_ok());
+    }
+}
+
+#[test]
+fn stream_tls_conflicts_are_reported_when_stream_ends_in_both_modes() {
+    let tls = "listen 127.0.0.1:8443 ssl; return a; ssl_reject_handshake on;";
+    let proxy = "listen 127.0.0.1:8443; proxy_pass 127.0.0.1:1; proxy_ssl on; proxy_ssl_verify on;";
+    for (server, error) in [
+        ("listen 127.0.0.1:8443 ssl; return a; ssl_certificate c.crt;".to_string(), "no \"ssl_certificate_key\" is defined for certificate \"c.crt\""),
+        ("listen 127.0.0.1:8443 ssl; return a;".to_string(), "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in t.conf:1"),
+        (format!("{tls} ssl_verify_client on;"), "no ssl_client_certificate or ssl_trusted_certificate for ssl_verify_client"),
+        (format!("{tls} ssl_verify_client optional_no_ca; ssl_ocsp on;"), "\"ssl_ocsp\" is incompatible with \"ssl_verify_client optional_no_ca\""),
+        (format!("{tls} ssl_stapling on; ssl_certificate_compression on;"), "\"ssl_stapling\" is incompatible with \"ssl_certificate_compression\""),
+        (proxy.to_string(), "no proxy_ssl_trusted_certificate for proxy_ssl_verify"),
+    ] {
+        let alone = format!("stream {{ server {{ {server} }} }} http {{ log_not_found bogus; }}");
+        let later = format!("stream {{ server {{ {server} }} server {{ listen 127.0.0.1:8082; return a; tcp_nodelay bogus; }} }}");
+        for (alone, later) in [(build_text(&alone), build_text(&later)), (analyzed(&alone).0, analyzed(&later).0)] {
+            assert_eq!(alone.unwrap_err(), error);
+            assert!(later.unwrap_err().contains("\"bogus\" in \"tcp_nodelay\""), "{server}");
+        }
+    }
+}
+
+#[test]
+fn a_failing_stream_certificate_wins_over_a_missing_ca_in_the_same_server() {
+    let e = build_text(&format!("stream {{ server {{ listen 127.0.0.1:8443 ssl; return a; {STREAM_CERT} ssl_verify_client on; }} }}")).unwrap_err();
+    assert!(e.contains("/nonexistent/twinx-journal/s.crt"), "{e}");
+}
