@@ -73,6 +73,8 @@ fn secure_link_secret_replaces_and_is_replaced_by_secure_link() {
     let d = build_text("http { server { listen 127.0.0.1:8080; location /b { secure_link_secret s; location /b/d { secure_link $arg_x; } } } }").unwrap();
     let inner: Vec<_> = d.servers[0].locations.iter().map(|l| link(&l.level)).collect();
     assert!(inner.contains(&Some((true, false, false))));
+    let e = build_text("http { secure_link $arg_h; secure_link_secret s; server { listen 127.0.0.1:8080; } server { listen 127.0.0.1:8081; secure_link_secret t; } }").unwrap();
+    assert_eq!([link(&e.servers[0].level), link(&e.servers[1].level)], [Some((true, false, false)), Some((false, false, true))]);
     assert!(build_text("http { server { listen 127.0.0.1:8080; location / { secure_link $arg_h; secure_link_secret s; } } }").unwrap_err().contains("cannot be mixed"));
 }
 
