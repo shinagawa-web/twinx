@@ -113,6 +113,10 @@ fn errors() {
     assert_eq!(e, "the duplicate \"remote_addr\" variable in t.conf:1");
     let e = build_text("http { access_log a.log nope; }").unwrap_err();
     assert_eq!(e, "unknown log format \"nope\" in t.conf:1");
+    let e = build_text("http { server { access_log a.log m; } log_format m $uri; }").unwrap_err();
+    assert_eq!(e, "unknown log format \"m\" in t.conf:1");
+    let e = build_text("stream { server { listen 127.0.0.1:9000; return a; access_log a.log m; } log_format m $status; }").unwrap_err();
+    assert_eq!(e, "unknown log format \"m\" in t.conf:1");
     let e = build_text("http { server { location / { limit_except GET NOPE { } } } }").unwrap_err();
     assert_eq!(e, "invalid method \"NOPE\" in t.conf:1");
 }

@@ -193,6 +193,10 @@ mod tests {
             ("mail {\nauth_http 127.0.0.1:1;\nserver {\nlisten 993 ssl;\nssl_certificate a.crt;\n}\n}", "no \"ssl_certificate_key\" is defined for certificate \"/c/a.crt\"", 5),
             ("http {\nserver {\ninclude missing.conf;\naccess_log a.log main;\n}\n}", "unknown log format \"main\"", 4),
             ("stream {\nserver {\nlisten 9000;\nreturn a;\naccess_log a.log main;\n}\n}", "unknown log format \"main\"", 5),
+            ("http {\nserver {\nlisten 80;\naccess_log a.log m;\n}\nlog_format m '$status';\n}", "unknown log format \"m\"", 4),
+            ("http {\nserver {\nlisten 80;\nlocation / {\naccess_log a.log m;\n}\n}\nlog_format M '$status';\n}", "unknown log format \"m\"", 5),
+            ("http {\nserver {\nlisten 80;\naccess_log a.log m;\n}\ninclude formats.conf;\n}", "unknown log format \"m\"", 4),
+            ("stream {\nserver {\nlisten 9000;\nreturn a;\naccess_log a.log m;\n}\nlog_format m '$status';\n}", "unknown log format \"m\"", 5),
             ("stream {\ninclude missing.conf;\nupstream u {\n}\n}", "no servers are inside upstream", 3),
             ("stream {\nserver {\nlisten 9000;\nproxy_pass nosuch;\n}\n}", "no port in upstream \"nosuch\"", 4),
             ("http {\nserver {\nlisten 443 ssl;\nlisten 443 quic;\n}\n}", NO_CERTIFICATE, 2),
@@ -201,7 +205,7 @@ mod tests {
             ("http {\ninclude missing.conf;\nupstream u {\nserver 127.0.0.1:1 backup;\n}\n}", "no servers in upstream \"u\"", 3),
             ("http {\nserver {\nlisten 80;\nproxy_cache z;\nlocation / {\ninclude missing.conf;\n}\n}\n}", "\"proxy_cache\" zone \"z\" is unknown", 4),
         ] {
-            let report = checked(&format!("{text}\nevents {{ }}\n"), vec![("/c/site.conf", "server {\nlisten 443 ssl;\n}\n")]);
+            let report = checked(&format!("{text}\nevents {{ }}\n"), vec![("/c/site.conf", "server {\nlisten 443 ssl;\n}\n"), ("/c/formats.conf", "log_format m '$status';\n")]);
             let file = if text.contains("site.conf") { "/c/site.conf" } else { "/c/t.conf" };
             assert_eq!((report.refused, &report.error, noted(&report)), (true, &Some(said(message, file, line)), Vec::new()), "{text}");
         }
@@ -220,6 +224,9 @@ mod tests {
             ("events { }\nhttp {\ninclude missing.conf;\naccess_log a.log main;\n}", "unknown log format \"main\", read as \"combined\""),
             ("stream {\nserver {\nlisten 443 ssl;\nreturn a;\ninclude missing.conf;\n}\n}", NO_CERTIFICATE),
             ("stream {\ninclude missing.conf;\nserver {\nlisten 9000;\nreturn a;\naccess_log a.log main;\n}\n}", "unknown log format \"main\""),
+            ("server {\nlisten 80;\naccess_log a.log m;\n}\nlog_format m '$status';", "unknown log format \"m\", read as \"combined\""),
+            ("events { }\nhttp {\ninclude missing.conf;\nserver {\nlisten 80;\naccess_log a.log m;\n}\nlog_format m '$status';\n}", "unknown log format \"m\", read as \"combined\""),
+            ("stream {\ninclude missing.conf;\nserver {\nlisten 9000;\nreturn a;\naccess_log a.log m;\n}\nlog_format m '$status';\n}", "unknown log format \"m\""),
             ("stream {\nupstream u {\ninclude missing.conf;\n}\n}", "no servers are inside upstream"),
             ("stream {\ninclude missing.conf;\nserver {\nlisten 9000;\nproxy_pass nosuch;\n}\n}", "no port in upstream \"nosuch\""),
             ("stream {\nserver {\nlisten 9000;\nproxy_pass a.example:9001;\n}\n}", "host not found in upstream \"a.example:9001\""),
@@ -277,6 +284,19 @@ mod tests {
             "stream {\nlog_format Main '$status';\naccess_log a.log main;\n}",
         ] {
             let report = checked(text, Vec::new());
+            assert_eq!((report.refused, &report.error), (false, &None), "{text}");
+            assert!(!noted(&report).iter().any(|n| n.starts_with("unknown log format")), "{text}");
+        }
+    }
+
+    #[test]
+    fn only_log_formats_before_the_access_log_count() {
+        for text in [
+            "events { }\nhttp {\ninclude formats.conf;\nlog_format Early '$uri';\nserver {\nlisten 80;\naccess_log a.log M;\naccess_log b.log early;\naccess_log c.log combined;\n}\nlog_format early '$status';\nlog_format Combined '$status';\n}",
+            "stream {\nserver {\nlisten 9000;\nreturn a;\n}\nlog_format m '$status';\n}\nevents { }\nhttp {\nlog_format m '$uri';\naccess_log a.log m;\nserver {\nlisten 80;\naccess_log b.log m;\n}\n}",
+            "stream {\ninclude formats.conf;\nserver {\nlisten 9000;\nreturn a;\naccess_log a.log M;\n}\nlog_format M '$status';\n}",
+        ] {
+            let report = checked(text, vec![("/c/formats.conf", "log_format m '$status';\n")]);
             assert_eq!((report.refused, &report.error), (false, &None), "{text}");
             assert!(!noted(&report).iter().any(|n| n.starts_with("unknown log format")), "{text}");
         }

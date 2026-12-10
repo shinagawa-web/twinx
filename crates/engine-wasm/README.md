@@ -30,7 +30,7 @@ The check sees only the given files. It has no DNS, users or groups, and it does
 Some things can be missing only because the file that has them was not given. They are an error in a main file, and a note when `wrapped` is `true` or an `include` that was not read could hold them:
 
 - the `ssl_certificate` of a `listen ... ssl` or of `starttls`, and the key of an `ssl_certificate` (in mail only where TLS is on)
-- the log format an `access_log` names
+- the log format an `access_log` names, which counts only where a `log_format` defines it before the `access_log`
 - the servers of an `upstream`, in http and in stream
 - the zone of a `proxy_cache`, `fastcgi_cache`, `scgi_cache` or `uwsgi_cache`
 - in stream, the `upstream` that a `proxy_pass` without a port names

@@ -228,7 +228,7 @@ impl Builder<'_> {
 
     pub fn stream_access_log(&mut self, args: &[String], at: &str) -> Result<Option<usize>, Result<String, String>> {
         let Some(name) = args.get(1) else { return Err(Err("log format is not specified".into())) };
-        let Some(format) = self.stream_logs.names.get(&name.to_ascii_lowercase()).cloned() else {
+        let Some(format) = self.stream_logs.names.get(&name.to_ascii_lowercase()).cloned().filter(|_| !self.format_later(name)) else {
             let what = format!("unknown log format \"{name}\"");
             if !self.analysis { return Err(Err(what)) }
             self.note_refusal(at, what.clone(), what, self.all_read(&[Context::Stream]));
@@ -254,7 +254,7 @@ impl Builder<'_> {
 
     fn access_log(&mut self, args: &[String], at: &str) -> Result<usize, String> {
         let name = args.get(1).map_or("combined", |n| n.as_str());
-        let known = self.format_names.get(&name.to_ascii_lowercase()).cloned();
+        let known = self.format_names.get(&name.to_ascii_lowercase()).cloned().filter(|f| f == "combined" || !self.format_later(name));
         if known.is_none() {
             let what = format!("unknown log format \"{name}\"");
             if !self.analysis { return Err(what) }

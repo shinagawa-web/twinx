@@ -711,6 +711,7 @@ impl Builder<'_> {
             servers.push(StreamRead { server: plain, level });
             ats.push(&d.at);
         }
+        self.later = Later::default();
         let certified = |s: &StreamRead| !s.level.tls.certificates.is_empty();
         let tls = |s: &StreamRead| certified(s) || s.level.tls.reject_handshake;
         let one_default = !ssl::listens_on_a_name(block) || !servers.iter().any(tls);
