@@ -129,9 +129,9 @@ macro_rules! ssl_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($re
     pub ssl_stapling_file: Option<PathBuf>,
     pub ssl_stapling_responder: Option<String>,
     pub ssl_stapling_verify: bool,
-    pub proxy_ssl: K::SslTo,
-    pub grpc_ssl: K::SslTo,
-    pub uwsgi_ssl: K::SslTo,
+    pub proxy_ssl: SslToOf<K>,
+    pub grpc_ssl: SslToOf<K>,
+    pub uwsgi_ssl: SslToOf<K>,
 } } }
 
 pub(super) fn verify_client(value: &str) -> Result<u8, String> {
@@ -329,7 +329,7 @@ impl Builder<'_> {
         Ok(id)
     }
 
-    pub(super) fn runtime_ssl_to(&self, plain: &<kind::Plain as kind::Kind>::SslTo, at: &str, mut to: <kind::Runtime as kind::Kind>::SslTo) -> Result<<kind::Runtime as kind::Kind>::SslTo, String> {
+    pub(super) fn runtime_ssl_to(&self, plain: &[Vec<String>], at: &str, mut to: SslTo) -> Result<SslTo, String> {
         for entry in plain {
             let Some((name, args)) = entry.split_first() else { continue };
             let Some((_, rest)) = ssl_to(name) else { continue };
@@ -389,7 +389,7 @@ impl Builder<'_> {
                 match rest {
                     "protocols" => to.protocols = protocols_at(&block[..i], d, &mut self.obsolete).map_err(at)?,
                     "certificate_cache" => to.certificate_cache_id = Some(self.record_cert_cache(d).map_err(at)?),
-                    _ => *to = self.runtime_ssl_to(&vec![std::iter::once(d.name.clone()).chain(d.args.iter().cloned()).collect()], &d.at, to.clone())?,
+                    _ => *to = self.runtime_ssl_to(&[std::iter::once(d.name.clone()).chain(d.args.iter().cloned()).collect()], &d.at, to.clone())?,
                 }
                 own_tls[module] = true;
             }
