@@ -95,7 +95,7 @@ fn lua_block(b: &[u8], mut i: usize, line: &mut usize) -> Result<usize, (String,
                 i += 2;
                 match long_bracket(b, i) {
                     Some(n) => i = long_end(b, i + n + 2, n, line),
-                    None => while i + 1 < b.len() && b[i + 1] != b'\n' { i += 1; },
+                    None => while i < b.len() && b[i] != b'\n' { i += 1; },
                 }
             }
             b'[' => if let Some(n) = long_bracket(b, i) { i = long_end(b, i + n + 2, n, line) },
@@ -424,6 +424,26 @@ mod tests {
             let d = lua(text);
             assert_eq!(d[0].args, [text], "{text:?}");
             assert_eq!(d[1].name, "return", "{text:?}");
+        }
+    }
+
+    #[test]
+    fn lua_comments_end_where_lua_ends_them() {
+        for (text, at) in [
+            ("a_by_lua_block {\n--\n}\nb;\n", "t.conf:4"),
+            ("a_by_lua_block {\n--\n f()\n}\nb;\n", "t.conf:5"),
+            ("a_by_lua_block {\n--\n--\n\n}\nb;\n", "t.conf:6"),
+            ("a_by_lua_block {\r\n--\r\n}\r\nb;\r\n", "t.conf:4"),
+            ("a_by_lua_block {\n-- }\n}\nb;\n", "t.conf:4"),
+            ("a_by_lua_block {\n--[[ }\n]]\n--[==[ ]] }\n]=] }\n]==]\n}\nb;\n", "t.conf:8"),
+        ] {
+            let d = p(text).unwrap();
+            assert_eq!((d.len(), d[1].name.as_str(), d[1].at.as_str()), (2, "b", at), "{text:?}");
+        }
+        assert_eq!(p("a_by_lua_block {\n--\n f()\n}\n;\n").unwrap_err(), "unexpected \";\" in t.conf:5");
+        for (text, at) in [("a_by_lua_block {\n--", " in t.conf:2"), ("a_by_lua_block {\n--\n f()", " in t.conf:3")] {
+            let e = p(text).unwrap_err();
+            assert!(e.ends_with(at), "{text:?}: {e}");
         }
     }
 
