@@ -257,6 +257,25 @@ mod tests {
     }
 
     #[test]
+    fn a_mail_server_without_tls_needs_no_certificate_key() {
+        for text in [
+            "mail {\nauth_http 127.0.0.1:1;\nssl_certificate a.crt;\nserver {\nlisten 143;\nprotocol imap;\n}\n}",
+            "mail {\nauth_http 127.0.0.1:1;\nserver {\nlisten 143;\nprotocol imap;\nstarttls off;\nssl_certificate a.crt;\n}\n}",
+            "mail {\nauth_http 127.0.0.1:1;\nstarttls on;\nssl_certificate a.crt;\nserver {\nlisten 143;\nprotocol imap;\nstarttls off;\nssl_verify_client on;\n}\n}",
+        ] {
+            let report = checked(text, Vec::new());
+            assert_eq!((report.refused, &report.error, noted(&report)), (false, &None, Vec::<&str>::new()), "{text}");
+        }
+        for text in [
+            "mail {\nauth_http 127.0.0.1:1;\nssl_certificate a.crt;\nserver {\nlisten 143;\nprotocol imap;\nstarttls on;\n}\n}",
+            "mail {\nauth_http 127.0.0.1:1;\nssl_certificate a.crt;\nssl_verify_client on;\nserver {\nlisten 993 ssl;\nprotocol imap;\n}\n}",
+        ] {
+            let report = checked(text, Vec::new());
+            assert_eq!((report.refused, &report.error), (true, &Some(said("no \"ssl_certificate_key\" is defined for certificate \"/c/a.crt\"", "/c/t.conf", 3))), "{text}");
+        }
+    }
+
+    #[test]
     fn a_certificate_key_is_missing_for_sure_only_when_no_unread_file_can_hold_it() {
         let what = "no \"ssl_certificate_key\" is defined for certificate \"a.crt\"";
         for (text, at) in [

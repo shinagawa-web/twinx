@@ -62,6 +62,29 @@ fn mail_servers_are_refused_as_nginx_refuses_them() {
 }
 
 #[test]
+fn mail_servers_without_tls_skip_the_tls_checks_as_nginx_does() {
+    let skipped = "ssl_dhparam nosuch.pem; ssl_ciphers NOPE; ssl_ecdh_curve nosuch; ssl_verify_client on; ssl_client_certificate nosuch.crt; ssl_trusted_certificate nosuch.crt; ssl_crl nosuch.crl; ssl_session_ticket_key nosuch.key; ssl_conf_command Protocol TLSv1.4;";
+    for text in [
+        "mail { auth_http 127.0.0.1:80; ssl_certificate a.pem; server { listen 127.0.0.1:8143; protocol imap; } }".to_string(),
+        "mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:8143; protocol imap; ssl_certificate a.pem; } }".to_string(),
+        "mail { auth_http 127.0.0.1:80; starttls on; ssl_certificate a.pem; server { listen 127.0.0.1:8143; protocol imap; starttls off; } }".to_string(),
+        format!("mail {{ auth_http 127.0.0.1:80; ssl_certificate a.pem; {skipped} server {{ listen 127.0.0.1:8143; protocol imap; }} }}"),
+        format!("mail {{ auth_http 127.0.0.1:80; server {{ listen 127.0.0.1:8025; protocol smtp; ssl_certificate a.pem; ssl_certificate_key a.key; {skipped} }} }}"),
+    ] {
+        assert!(build_text(&text).is_ok(), "{text}");
+    }
+    for text in [
+        "mail { auth_http 127.0.0.1:80; ssl_certificate a.pem; server { listen 127.0.0.1:8993 ssl; protocol imap; } }",
+        "mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:8143; protocol imap; starttls on; ssl_certificate a.pem; } }",
+        "mail { auth_http 127.0.0.1:80; starttls only; server { listen 127.0.0.1:8143; protocol imap; ssl_certificate a.pem; } }",
+        "mail { auth_http 127.0.0.1:80; ssl_certificate a.pem; ssl_verify_client on; server { listen 127.0.0.1:8993 ssl; protocol imap; } }",
+    ] {
+        let e = build_text(text).unwrap_err();
+        assert!(e.starts_with("no \"ssl_certificate_key\" is defined for certificate \"") && e.ends_with("a.pem\" in t.conf:1"), "{text}: {e}");
+    }
+}
+
+#[test]
 fn mail_ssl_options_are_read_and_checked_as_nginx_does() {
     let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
