@@ -54,20 +54,20 @@ my @cases = (
 
 $t->plan(scalar @cases);
 
-for (@cases) { my $got = said($t, $_->[1]); (my $n = $got) =~ s/[\n#]/ | /g; is($got, $_->[2], "$_->[0] GOT $n"); }
+is(said($t, $_->[1]), $_->[2], $_->[0]) for @cases;
 
 sub http_conf {
 	my (@listens) = @_;
 	my $n = 0;
 	my $servers = join '', map { $n++; "    server {\n        $_\n        server_name s$n;\n    }\n" } @listens;
-	return "events { }\nhttp {\n$servers}\n";
+	return "events { }\nhttp {\n$servers}\n%%TEST_GLOBALS%%\n";
 }
 
 sub stream_conf {
 	my (@listens) = @_;
 	my $n = 0;
 	my $servers = join '', map { $n++; "    server {\n        $_\n        server_name s$n;\n        return x;\n    }\n" } @listens;
-	return "events { }\nstream {\n$servers}\n";
+	return "events { }\nstream {\n$servers}\n%%TEST_GLOBALS%%\n";
 }
 
 sub said {
