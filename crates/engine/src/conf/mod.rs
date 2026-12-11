@@ -719,7 +719,7 @@ pub fn check_loading(main: &[Directive], prefix: &Path, host: &dyn Host, notes: 
     let logged = main.iter().filter(|d| d.name == "error_log").any(|d| log_level(&d.args, &d.at).is_ok_and(|l| l.is_some_and(|l| l <= 3)));
     let accepted = accepted.map(|mut a| {
         let limit = host.open_files().filter(|_| logged);
-        a.config.warnings.extend(limit.and_then(|limit| analysis::open_files(a.config.connections, a.config.rlimit_nofile, limit)));
+        a.config.conflicts.extend(limit.and_then(|limit| analysis::open_files(a.config.connections, a.config.rlimit_nofile, limit)).map(|w| (String::new(), w)));
         a
     });
     checked((accepted, notes))

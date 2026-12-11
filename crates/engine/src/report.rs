@@ -64,7 +64,7 @@ fn reported(analysis: Analysis<conf::Checked>, file: &Path) -> Report {
     let Analysis { included, wrapped, answer, mut notes } = analysis;
     let said = |list: Vec<String>| list.into_iter().map(Said::from).collect::<Vec<_>>();
     let (mut error, ignored, warnings, conflicts) = match answer {
-        Ok(c) => (None, said(c.ignored), said(c.warnings), c.conflicts.into_iter().map(|(at, what)| Said::from(format!("{what} in {at}"))).collect()),
+        Ok(c) => (None, said(c.ignored), said(c.warnings), c.conflicts.into_iter().map(|(at, what)| Said::from(if at.is_empty() { what } else { format!("{what} in {at}") })).collect()),
         Err(r) => (Some(Said::from(r.error)), Vec::new(), said(r.warnings), Vec::new()),
     };
     if let Some(block) = wrapped && error.as_ref().is_some_and(|e| e.message.ends_with("\" directive is not allowed here")) {
