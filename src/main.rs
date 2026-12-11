@@ -99,14 +99,14 @@ const CHECK_USAGE: &str = "usage: twinx check [--offline] <file>
 
 Reads <file> as nginx 1.30.6 would, loads the certificates, keys and other
 TLS files that nginx -t loads at start and resolves the host names of listen,
-upstream servers and the *_pass directives as it does, without creating
-anything it names, such as log files, temporary directories or shared memory.
-It stops where nginx would refuse the configuration, with nginx's own message,
-and otherwise says what it read and lists, one line each with the file and
-line, what twinx leaves out. A file without an http, events, stream or mail
-block is read as what an http block holds, as a site file of conf.d is, or as
-what a server block holds if it has only locations and other directives of a
-server.
+upstream servers, the *_pass directives, auth_http and syslog servers as it
+does, without creating anything it names, such as log files, temporary
+directories or shared memory. It stops where nginx would refuse the
+configuration, with nginx's own message, and otherwise says what it read and
+lists, one line each with the file and line, what twinx leaves out. A file
+without an http, events, stream or mail block is read as what an http block
+holds, as a site file of conf.d is, or as what a server block holds if it has
+only locations and other directives of a server.
 
   --offline      load no TLS file and resolve none of these names; in http,
                  the files and the names of listen, upstream servers and

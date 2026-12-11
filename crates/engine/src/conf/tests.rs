@@ -154,6 +154,12 @@ fn loading_resolves_the_names_that_offline_leaves() {
         ("stream {\nserver {\nlisten 127.0.0.1:8081;\nproxy_pass f.invalid:9000;\n}\n}\n", "host not found in upstream \"f.invalid\"", 4, 0),
         ("stream {\nserver {\nlisten e.invalid:8081;\nreturn x;\n}\n}\n", "host not found in \"e.invalid:8081\" of the \"listen\" directive", 3, 0),
         ("server {\nlisten g.invalid:8080-8090;\n}\n", "host not found in \"g.invalid:8080-8090\" of the \"listen\" directive", 2, 1),
+        ("mail {\nauth_http 127.0.0.1:1;\nserver {\nlisten h.invalid:8143;\nprotocol imap;\n}\n}\n", "host not found in \"h.invalid:8143\" of the \"listen\" directive", 4, 0),
+        ("mail {\nauth_http http://i.invalid:9000/auth;\nserver {\nlisten 127.0.0.1:8143;\nprotocol imap;\n}\n}\n", "host not found in auth_http \"i.invalid:9000/auth\"", 2, 0),
+        ("server {\nlisten 127.0.0.1:8080;\naccess_log syslog:server=j.invalid:5140;\n}\n", "host not found in syslog server \"j.invalid:5140\"", 3, 0),
+        ("events { }\nerror_log syslog:server=k.invalid,tag=t;\n", "host not found in syslog server \"k.invalid\"", 2, 0),
+        ("stream {\nlog_format s '$status';\nserver {\nlisten 127.0.0.1:8081;\nreturn x;\naccess_log syslog:server=l.invalid s;\n}\n}\n", "host not found in syslog server \"l.invalid\"", 6, 0),
+        ("mail {\nauth_http 127.0.0.1:1;\nerror_log syslog:server=m.invalid;\nserver {\nlisten 127.0.0.1:8143;\nprotocol imap;\n}\n}\n", "host not found in syslog server \"m.invalid\"", 3, 0),
     ];
     for (text, error, line, noted) in cases {
         let offline = crate::report::check(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals);

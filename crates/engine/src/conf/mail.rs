@@ -91,7 +91,7 @@ impl Builder<'_> {
             let inner = d.block.as_deref().unwrap_or_default();
             let l = self.mail_level(inner, MSRV, top.clone())?;
             inner.iter().filter(|e| e.name == "listen").for_each(|e| self.note_host(e, &e.args[0]));
-            let (server, ssl_at) = mail_server(self.host, d, &l, &mut seen, self.analysis)?;
+            let (server, ssl_at) = mail_server(self.host, d, &l, &mut seen, self.names_noted())?;
             let protocol = server.protocol;
             let error_log = l.error_log.clone().unwrap_or_else(|| self.errors.clone());
             let starttls = l.starttls.as_ref().filter(|s| s.0 != Starttls::Off).map(|s| ("starttls", &s.1));
@@ -149,7 +149,7 @@ impl Builder<'_> {
                     let url = d.args[0].strip_prefix("http://").unwrap_or(&d.args[0]);
                     if let Some(e) = url_error(url, true, false) { return Err(at(format!("{e} in auth_http \"{url}\""))) }
                     let host = url.split('/').next().unwrap_or_default();
-                    if !self.analysis && listen(self.host, host).is_err() {
+                    if !self.names_noted() && listen(self.host, host).is_err() {
                         return Err(at(format!("host not found in auth_http \"{url}\"")));
                     }
                     self.note_host(d, host);

@@ -15,7 +15,7 @@ select STDOUT; $| = 1;
 
 use POSIX qw/ WNOHANG /;
 
-my $t = Test::Nginx->new()->has(qw/http proxy fastcgi stream stream_return/);
+my $t = Test::Nginx->new()->has(qw/http proxy fastcgi stream stream_return mail imap/);
 
 my $twinx = $Test::Nginx::NGINX =~ m!(^|/)twinx$!;
 
@@ -45,6 +45,36 @@ my @cases = (
 	'listen port range', 'g.invalid',
 	'http { %%TEST_GLOBALS_HTTP%% server { listen g.invalid:8080-8090; } }',
 	'host not found in "g.invalid:8080-8090" of the "listen" directive',
+	'mail listen', 'h.invalid',
+	'mail { auth_http 127.0.0.1:8084/auth; server {'
+	. "\nlisten h.invalid:8143; protocol imap; } }",
+	'host not found in "h.invalid:8143" of the "listen" directive',
+	'auth_http', 'i.invalid',
+	"mail {\nauth_http http://i.invalid:9000/auth;"
+	. ' server { listen 127.0.0.1:8143; protocol imap; } }',
+	'host not found in auth_http "i.invalid:9000/auth"',
+	'http access_log syslog', 'j.invalid',
+	'http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080;'
+	. "\naccess_log syslog:server=j.invalid:5140; } }",
+	'host not found in syslog server "j.invalid:5140"',
+	'error_log syslog', 'k.invalid',
+	'error_log syslog:server=k.invalid,tag=t;',
+	'host not found in syslog server "k.invalid"',
+	'stream access_log syslog', 'l.invalid',
+	'stream { %%TEST_GLOBALS_STREAM%% log_format s $status;'
+	. ' server { listen 127.0.0.1:8081; return 1;'
+	. "\naccess_log syslog:server=l.invalid s; } }",
+	'host not found in syslog server "l.invalid"',
+	'mail error_log syslog', 'm.invalid',
+	'mail { auth_http 127.0.0.1:8084/auth;'
+	. "\nerror_log syslog:server=m.invalid;"
+	. ' server { listen 127.0.0.1:8143; protocol imap; } }',
+	'host not found in syslog server "m.invalid"',
+	'localhost in mail and syslog', undef,
+	'error_log syslog:server=localhost;'
+	. ' mail { auth_http localhost:8084/auth; server { listen localhost:8143;'
+	. ' protocol imap; } }',
+	'ok',
 	'localhost', undef,
 	'http { %%TEST_GLOBALS_HTTP%% upstream u { server localhost:8082; }'
 	. ' server { listen localhost:8080; location / { proxy_pass http://u; }'

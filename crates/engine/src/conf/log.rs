@@ -209,7 +209,7 @@ impl Builder<'_> {
     }
 
     fn syslog_log(&mut self, params: &str, access: bool, at: &str) -> Result<usize, String> {
-        let (syslog, open) = syslog(self.host, params, access, self.analysis)?;
+        let (syslog, open) = syslog(self.host, params, access, self.names_noted())?;
         if let Open::Syslog(_, server) = &open && let Some(name) = not_looked_up(self.host, server) { self.note(at, unchecked_host(name, "syslog:server")) }
         Ok(self.add_log(open, Some(syslog), at))
     }
