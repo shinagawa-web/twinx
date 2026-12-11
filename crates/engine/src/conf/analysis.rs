@@ -45,6 +45,28 @@ pub fn conflicting_names(host: &dyn Host, block: &[Directive], servers: &[ReadSe
     conflicts
 }
 
+pub fn missing_cache_keys(block: &[Directive], end: &str) -> Vec<String> {
+    fn walk(kind: &str, block: &[Directive], cache: bool, key: bool, merged: bool, count: &mut usize) {
+        let named = |suffix: &str| format!("{kind}_{suffix}");
+        let (cache_name, key_name, store_name) = (named("cache"), named("cache_key"), named("store"));
+        let stored = merged && block.iter().any(|d| d.name == store_name && d.args.first().is_some_and(|a| a != "off"));
+        let cache = !stored && block.iter().find(|d| d.name == cache_name).map_or(cache, |d| d.args.first().is_some_and(|a| a != "off"));
+        let key = key || block.iter().any(|d| d.name == key_name);
+        if merged && cache && !key { *count += 1 }
+        let inner: &[&str] = if merged { &["location", "if", "limit_except"] } else { &["server"] };
+        for d in block.iter().filter(|d| inner.contains(&d.name.as_str())) {
+            walk(kind, d.block.as_deref().unwrap_or_default(), cache, key, true, count);
+        }
+    }
+    let mut out = Vec::new();
+    for kind in ["fastcgi", "uwsgi", "scgi"] {
+        let mut count = 0;
+        walk(kind, block, false, false, false, &mut count);
+        out.extend(std::iter::repeat_n(format!("no \"{kind}_cache_key\" for \"{kind}_cache\" in {end}"), count));
+    }
+    out
+}
+
 const ARRAYS: [&str; 7] = ["add_header", "add_trailer", "proxy_set_header", "grpc_set_header", "fastcgi_param", "scgi_param", "uwsgi_param"];
 
 pub fn dropped_arrays(block: &[Directive]) -> Vec<(String, String)> {
