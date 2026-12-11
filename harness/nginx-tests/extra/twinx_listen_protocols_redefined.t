@@ -62,6 +62,9 @@ my @cases = (
 	['http implicit listen between two proxy_protocol listens',
 		http_conf("listen $implicit proxy_protocol;", "", "listen $implicit proxy_protocol;"),
 		"$redefined 0.0.0.0:$implicit in $f:12\n$ok"],
+	['http implicit listen after a protocol change, warned at the closing brace',
+		http_conf("listen $implicit proxy_protocol;", "listen $implicit proxy_protocol http2;", ""),
+		"$deprecated in $f:8\n$redefined 0.0.0.0:$implicit in $f:14\n$ok"],
 );
 
 $t->plan(scalar @cases);
@@ -93,5 +96,3 @@ sub said {
 	push @lines, $1 if $err =~ /(test is successful)/;
 	return @lines ? join("\n", @lines) : $err;
 }
-
-###############################################################################

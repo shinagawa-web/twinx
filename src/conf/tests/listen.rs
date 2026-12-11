@@ -155,4 +155,7 @@ fn listens_on_one_address_that_redefine_protocol_options_are_warned() {
     let port = if crate::host::Host::root(&crate::host::Os) { 80 } else { 8000 };
     let text = format!("http {{ server {{\nlisten {port} proxy_protocol; server_name a; }}\nserver {{ server_name b; }}\nserver {{ listen {port} proxy_protocol; server_name c; }} }}");
     assert_eq!(build_text(&text).unwrap().warnings, [warned(4, &format!("0.0.0.0:{port}"))]);
+    let text = format!("http {{ server {{\nlisten {port} proxy_protocol; server_name a; }}\nserver {{ listen {port} proxy_protocol http2; server_name b; }}\nserver {{ server_name c;\n}} }}");
+    let deprecated = "the \"listen ... http2\" directive is deprecated, use the \"http2\" directive instead in t.conf:3".to_string();
+    assert_eq!(build_text(&text).unwrap().warnings, [deprecated, warned(5, &format!("0.0.0.0:{port}"))]);
 }

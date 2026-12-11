@@ -142,7 +142,7 @@ impl Builder<'_> {
         self.level(block, HTTP, &mut level)?;
         self.later = Later::of(block);
         let servers = block.iter().enumerate().filter(|(_, d)| d.name == "server");
-        let servers: Vec<ReadServer> = servers.map(|(i, d)| { self.later.after = i; self.server(d.block.as_deref().unwrap_or_default(), &level, &d.at).map(|s| ReadServer { at: d.at.clone(), ..s }) }).collect::<Result<_, _>>()?;
+        let servers: Vec<ReadServer> = servers.map(|(i, d)| { self.later.after = i; self.server(d.block.as_deref().unwrap_or_default(), &level, &d.at, &d.end).map(|s| ReadServer { at: d.at.clone(), ..s }) }).collect::<Result<_, _>>()?;
         self.later = Later::default();
         let analysis = self.analysis;
         let at_end = |e: String| if analysis { e } else { format!("{e} in {end}") };

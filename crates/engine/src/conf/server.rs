@@ -1,7 +1,7 @@
 use super::*;
 
 impl Builder<'_> {
-    pub fn server(&mut self, block: &[Directive], parent: &ReadLevel, at: &str) -> Result<ReadServer, String> {
+    pub fn server(&mut self, block: &[Directive], parent: &ReadLevel, at: &str, end: &str) -> Result<ReadServer, String> {
         let mut s = ReadServer { listen: Vec::new(), names: Vec::new(), name: "".into(), level: parent.clone(), locations: Vec::new(), children: Vec::new(), ssl: Vec::new(), tls: Default::default(), defaults: Vec::new(), defaults_at: Vec::new(), backlogs: Vec::new(), buffers: Vec::new(), ipv6only_off: Vec::new(), sockopts: Vec::new(), reuseport: Vec::new(), http2: Vec::new(), proxy_protocol: Vec::new(), sockets: Vec::new(), binds: Vec::new(), named: false, at: String::new(), tables: Default::default() };
         self.level(block, SRV, &mut s.level)?;
         self.inherited_zones_check(&s.level)?;
@@ -89,10 +89,11 @@ impl Builder<'_> {
                 _ => {}
             }
         }
+        let mut implicit_warning = None;
         if s.listen.is_empty() {
             s.listen.push(SocketAddr::from(([0, 0, 0, 0], 80)).into());
             let implicit = Socket::from(SocketAddr::from(([0, 0, 0, 0], if self.host.root() { 80 } else { 8000 })));
-            self.listens.entry((implicit.clone(), false)).or_default().protocols(implicit.to_string(), 0, false);
+            implicit_warning = self.listens.entry((implicit.clone(), false)).or_default().protocols(implicit.to_string(), 0, false).map(|w| format!("{w} in {end}"));
         }
         s.sockets = if listens.is_empty() { vec![(s.listen[0].clone(), false)] } else { listens };
         let l = &s.level;
@@ -131,6 +132,7 @@ impl Builder<'_> {
         let level = s.level.clone();
         s.children = self.locations(block, None, &level, &mut s.locations)?;
         s.named = s.locations.iter().any(|l| matches!(l.kind, Match::Named));
+        self.obsolete.extend(implicit_warning);
         let names = s.names.clone();
         for level in std::iter::once(&mut s.level).chain(s.locations.iter_mut().map(|l| &mut l.level)) {
             if let Some(referers) = level.referers.as_mut().filter(|r| r.server_names) { std::sync::Arc::make_mut(referers).add_server_names(&names); }
