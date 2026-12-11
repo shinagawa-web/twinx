@@ -1129,6 +1129,10 @@ impl Builder<'_> {
         self.analysis && !self.loading
     }
 
+    fn pass_names_noted(&self) -> bool {
+        self.names_noted() || self.analysis && !self.all_read(&[Context::Http])
+    }
+
     fn note_host(&self, d: &Directive, arg: &str) {
         if let Some(name) = not_looked_up(self.host, arg) { self.note(&d.at, unchecked_host(name, &d.name)) }
     }
@@ -1263,7 +1267,7 @@ impl Builder<'_> {
             let key = format!("{}:{port}", name.to_ascii_lowercase());
             let mut implicit = self.implicit.borrow_mut();
             if implicit.contains_key(&key) { return Ok(PassGroup::Implicit(key)); }
-            let addrs = match unresolved(name, self.names_noted()).or_else(|| crate::addr::stand_in(self.host, name).map(|_| name)) {
+            let addrs = match unresolved(name, self.pass_names_noted()).or_else(|| crate::addr::stand_in(self.host, name).map(|_| name)) {
                 Some(name) => vec![Addr::Name(name.into(), port)],
                 None => addresses(self.host, name, port).into_iter().map(Addr::from).collect(),
             };

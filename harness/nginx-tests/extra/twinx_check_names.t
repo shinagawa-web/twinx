@@ -38,6 +38,13 @@ my @cases = (
 	'stream listen', 'e.invalid',
 	'stream { %%TEST_GLOBALS_STREAM%% server { listen e.invalid:8081; return 1; } }',
 	'host not found in "e.invalid:8081" of the "listen" directive',
+	'stream proxy_pass', 'f.invalid',
+	'stream { %%TEST_GLOBALS_STREAM%% server { listen 127.0.0.1:8081;'
+	. "\nproxy_pass f.invalid:9000; } }",
+	'host not found in upstream "f.invalid"',
+	'listen port range', 'g.invalid',
+	'http { %%TEST_GLOBALS_HTTP%% server { listen g.invalid:8080-8090; } }',
+	'host not found in "g.invalid:8080-8090" of the "listen" directive',
 	'localhost', undef,
 	'http { %%TEST_GLOBALS_HTTP%% upstream u { server localhost:8082; }'
 	. ' server { listen localhost:8080; location / { proxy_pass http://u; }'
@@ -47,6 +54,8 @@ my @cases = (
 	'ok',
 );
 
+my %offline_resolved = ('stream proxy_pass' => 1);
+
 my @ways = $twinx ? ('-t', 'check', 'check --offline') : ('-t');
 
 $t->plan(@cases / 4 * @ways);
@@ -55,7 +64,9 @@ for (my $i = 0; $i < @cases; $i += 4) {
 	my ($name, $needle, $block, $want) = @cases[$i .. $i + 3];
 	for my $way (@ways) {
 		my ($got, $line) = said($t, $block, $way, $needle);
-		if ($way eq 'check --offline' || !defined $needle) {
+		if (!defined $needle
+			|| $way eq 'check --offline' && !$offline_resolved{$name})
+		{
 			is($got, 'ok', "$way, $name");
 		} else {
 			is($got, "$want at $line", "$way, $name");

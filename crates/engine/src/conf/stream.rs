@@ -163,7 +163,7 @@ pub fn stream_upstream(host: &dyn Host, arg: &str) -> Result<Socket, String> {
     if arg.contains('$') || arg.starts_with("unix:") { return Err(format!("\"proxy_pass\" to \"{arg}\" is not implemented by twinx")) }
     let port = arg.rsplit_once(':').filter(|(host, _)| !host.is_empty() && (!host.starts_with('[') || host.ends_with(']'))).map(|p| p.1);
     match port {
-        Some(p) if p.parse::<u16>().is_ok_and(|p| p > 0) => socket_addrs(host, arg).ok().and_then(|a| a.into_iter().next()).map(Socket::from).ok_or_else(|| format!("host not found in upstream \"{arg}\"")),
+        Some(p) if p.parse::<u16>().is_ok_and(|p| p > 0) => socket_addrs(host, arg).ok().and_then(|a| a.into_iter().next()).map(Socket::from).ok_or_else(|| format!("host not found in upstream \"{}\"", crate::addr::host_port(arg, 0).map_or(arg, |(name, _)| name))),
         Some(_) => Err(format!("invalid port in upstream \"{arg}\"")),
         None => Err(format!("\"proxy_pass\" to the upstream \"{arg}\" is not implemented by twinx")),
     }
@@ -715,7 +715,7 @@ impl Builder<'_> {
         self.later = Later::default();
         let certified = |s: &StreamRead| !s.level.tls.certificates.is_empty();
         let tls = |s: &StreamRead| certified(s) || s.level.tls.reject_handshake;
-        let one_default = !ssl::listens_on_a_name(block) || !servers.iter().any(tls);
+        let one_default = !self.names_noted() || !ssl::listens_on_a_name(block) || !servers.iter().any(tls);
         let udp: HashSet<&Socket> = servers.iter().flat_map(|s| &s.server.udp_listen).collect();
         let certain = one_default && self.all_read(&[Context::Stream, Context::StreamServer]);
         let listening: HashMap<&Socket, Vec<usize>> = by_address(servers.iter().map(|s| &s.server.listen[..])).into_iter().collect();

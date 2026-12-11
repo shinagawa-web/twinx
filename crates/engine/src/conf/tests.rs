@@ -152,6 +152,7 @@ fn loading_resolves_the_names_that_offline_leaves() {
         ("server {\nlisten 127.0.0.1:8080;\nlocation / {\nproxy_pass http://c.invalid:8081/x;\n}\n}\n", "host not found in upstream \"c.invalid\"", 4, 1),
         ("server {\nlisten 127.0.0.1:8080;\nlocation / {\nfastcgi_pass d.invalid:9000;\n}\n}\n", "host not found in upstream \"d.invalid\"", 4, 0),
         ("stream {\nserver {\nlisten e.invalid:8081;\nreturn x;\n}\n}\n", "host not found in \"e.invalid:8081\" of the \"listen\" directive", 3, 0),
+        ("server {\nlisten g.invalid:8080-8090;\n}\n", "host not found in \"g.invalid:8080-8090\" of the \"listen\" directive", 2, 1),
     ];
     for (text, error, line, noted) in cases {
         let offline = crate::report::check(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals);

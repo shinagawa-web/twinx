@@ -65,6 +65,16 @@ fn default_user() {
     assert_eq!(account(&crate::host::Os, "nobody", "nosuchgroup", "").unwrap_err(), "getgrnam(\"nosuchgroup\") failed");
 }
 
+#[test]
+fn loading_settles_the_default_server_of_a_listened_name() {
+    let text = "events { }\nhttp {\nserver {\nlisten backend:8443 ssl;\n}\nserver {\nlisten 10.0.0.1:9443 ssl;\nssl_reject_handshake on;\n}\n}\n";
+    let what = "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive";
+    let offline = twinx_engine::report::check(text.as_bytes(), Path::new("/c/t.conf"), &FakeFiles, &Fake);
+    assert_eq!((offline.error, offline.notes.iter().any(|n| n.what == what)), (None, true));
+    let loading = twinx_engine::report::check_loading(text.as_bytes(), Path::new("/c/t.conf"), &FakeFiles, &Fake, &mut |_: twinx_engine::conf::ssl::Load| Ok(()));
+    assert_eq!(loading.error.map(|e| (e.message, e.at)), Some((what.to_string(), Some(("/c/t.conf".to_string(), 3)))));
+}
+
 struct Fake;
 
 impl Host for Fake {
@@ -158,7 +168,7 @@ fn name_lookups_go_through_host() {
     assert_eq!(listen(&Fake, "backend"), Ok("10.0.0.1:80".parse().unwrap()));
     assert_eq!(listen(&Fake, "missing:82").unwrap_err(), "host not found in \"missing:82\" of the \"listen\" directive");
     assert_eq!(stream_upstream(&Fake, "backend:83"), Ok(Socket::Inet("10.0.0.1:83".parse().unwrap())));
-    assert_eq!(stream_upstream(&Fake, "missing:83").unwrap_err(), "host not found in upstream \"missing:83\"");
+    assert_eq!(stream_upstream(&Fake, "missing:83").unwrap_err(), "host not found in upstream \"missing\"");
     assert_eq!(real_ip_from(&Fake, "backend"), Ok(vec![crate::geo::net("10.0.0.1").unwrap(), crate::geo::net("10.0.0.2").unwrap()]));
     assert_eq!(real_ip_from(&Fake, "missing").unwrap_err(), "host not found in set_real_ip_from \"missing\"");
     assert_eq!(build_fake("http { server { listen missing:80; } }").unwrap_err(), "host not found in \"missing:80\" of the \"listen\" directive in t.conf:1");

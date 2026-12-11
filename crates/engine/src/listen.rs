@@ -77,7 +77,9 @@ pub fn listen_ports(host: &dyn Host, arg: &str, analysis: bool) -> Result<Vec<So
     let (from, to) = port(from).zip(port(to)).ok_or_else(|| format!("invalid port in \"{arg}\" of the \"listen\" directive"))?;
     let name = arg[..at].strip_suffix(':').unwrap_or(&arg[..at]);
     (from <= to).then_some(()).ok_or_else(|| format!("invalid port range in \"{arg}\" of the \"listen\" directive"))?;
-    (from..=to).map(|p| listen_addr(host, &if name.is_empty() { p.to_string() } else { format!("{name}:{p}") }, analysis).map(Socket::from)).collect()
+    let first = if name.is_empty() { from.to_string() } else { format!("{name}:{from}") };
+    let addr = listen_addr(host, &first, analysis).map_err(|e| e.replace(&format!("\"{first}\""), &format!("\"{arg}\"")))?;
+    Ok((from..=to).map(|p| { let mut a = addr; a.set_port(p); Socket::from(a) }).collect())
 }
 
 pub fn listen_addr(host: &dyn Host, arg: &str, analysis: bool) -> Result<SocketAddr, String> {

@@ -103,12 +103,16 @@ upstream servers and the *_pass directives as it does, without creating
 anything it names, such as log files, temporary directories or shared memory.
 It stops where nginx would refuse the configuration, with nginx's own message,
 and otherwise says what it read and lists, one line each with the file and
-line, what twinx leaves out. A file without an http, events, stream or mail block is read as what an
-http block holds, as a site file of conf.d is, or as what a server block holds
-if it has only locations and other directives of a server.
+line, what twinx leaves out. A file without an http, events, stream or mail
+block is read as what an http block holds, as a site file of conf.d is, or as
+what a server block holds if it has only locations and other directives of a
+server.
 
   --offline      load no TLS file and resolve none of these names; in http,
-                 each is listed as not loaded or not resolved
+                 the files and the names of listen, upstream servers and
+                 proxy_pass are listed as not loaded or not resolved; names
+                 in stream upstreams, stream proxy_pass and pass, and
+                 set_real_ip_from are still resolved
 
 The exit status is 0 when it reads to the end, 1 when nginx would refuse the
 configuration or the file cannot be read, and 2 when it is not given one file.";
