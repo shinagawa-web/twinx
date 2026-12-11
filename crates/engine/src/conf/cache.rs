@@ -244,9 +244,7 @@ impl Builder<'_> {
             "proxy_cache_min_uses" | "fastcgi_cache_min_uses" | "scgi_cache_min_uses" | "uwsgi_cache_min_uses" => *match d.name.as_str() { "proxy_cache_min_uses" => &mut level.proxy_cache_min_uses, "scgi_cache_min_uses" => &mut level.scgi_cache_min_uses, "uwsgi_cache_min_uses" => &mut level.uwsgi_cache_min_uses, _ => &mut level.fastcgi_cache_min_uses } = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
             "proxy_cache_max_range_offset" => level.proxy_cache_max_range_offset = Some(offset(&d.args[0]).map_err(|_| invalid())?),
             "proxy_cache_use_stale" => {
-                const VALUES: &[&str] = &["error", "timeout", "invalid_header", "updating", "http_500", "http_502", "http_503", "http_504", "http_403", "http_404", "http_429", "non_idempotent", "off"];
-                if let Some(a) = d.args.iter().find(|a| !VALUES.contains(&a.as_str())) { return Err(at(format!("invalid value \"{a}\""))); }
-                level.proxy_cache_use_stale = if d.args.iter().any(|a| a == "off") { Vec::new() } else { d.args.clone() };
+                level.proxy_cache_use_stale = bitmask::chosen(&d.name, &d.args).map_err(at)?;
             }
             "proxy_no_cache" | "proxy_cache_bypass" | "fastcgi_no_cache" | "fastcgi_cache_bypass" | "scgi_no_cache" | "scgi_cache_bypass" | "uwsgi_no_cache" | "uwsgi_cache_bypass" => {
                 let names = &self.names;
@@ -280,9 +278,7 @@ impl Builder<'_> {
             "uwsgi_cache_lock_age" => level.uwsgi_cache_lock_age = millis(&d.args[0]).map_err(at)?,
             "uwsgi_cache_max_range_offset" => level.uwsgi_cache_max_range_offset = Some(offset(&d.args[0]).map_err(|_| invalid())?),
             "fastcgi_cache_use_stale" | "scgi_cache_use_stale" | "uwsgi_cache_use_stale" => {
-                const VALUES: &[&str] = &["error", "timeout", "invalid_header", "updating", "http_500", "http_503", "http_403", "http_404", "http_429", "non_idempotent", "off"];
-                if let Some(a) = d.args.iter().find(|a| !VALUES.contains(&a.as_str())) { return Err(at(format!("invalid value \"{a}\""))); }
-                *match d.name.as_str() { "scgi_cache_use_stale" => &mut level.scgi_cache_use_stale, "uwsgi_cache_use_stale" => &mut level.uwsgi_cache_use_stale, _ => &mut level.fastcgi_cache_use_stale } = if d.args.iter().any(|a| a == "off") { Vec::new() } else { d.args.clone() };
+                *match d.name.as_str() { "scgi_cache_use_stale" => &mut level.scgi_cache_use_stale, "uwsgi_cache_use_stale" => &mut level.uwsgi_cache_use_stale, _ => &mut level.fastcgi_cache_use_stale } = bitmask::chosen(&d.name, &d.args).map_err(at)?;
             }
             "proxy_max_temp_file_size" => level.proxy_max_temp_file_size = size(&d.args[0]).map_err(|_| invalid())?,
             "proxy_temp_path" => {

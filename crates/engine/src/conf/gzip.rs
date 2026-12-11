@@ -42,9 +42,7 @@ impl Builder<'_> {
                 level.gzip_types = d.args.iter().map(|t| t.to_ascii_lowercase()).collect();
             }
             "gzip_vary" => level.gzip_vary = flag(d).map_err(at)?,
-            "gzip_proxied" => level.gzip_proxied = d.args.iter().try_fold(0, |mask, a| {
-                GZIP_PROXIED.iter().find(|m| m.0 == a).map(|m| mask | m.1).ok_or_else(|| at(format!("invalid value \"{a}\"")))
-            })?,
+            "gzip_proxied" => level.gzip_proxied = bitmask::mask(&d.name, &d.args).map_err(at)? as u16,
             "gzip_disable" => {
                 let regexes = disables.get_or_insert_default();
                 for a in &d.args {
