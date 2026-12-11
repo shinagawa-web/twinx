@@ -21,7 +21,6 @@ my $t = Test::Nginx->new()
 my $twinx = $Test::Nginx::NGINX =~ m!(^|/)twinx$!;
 
 $t->write_file('error.log', '');
-mkdir $t->testdir() . '/logs';
 
 my $absolute = 'only the last index in "index" directive should be absolute';
 my $redefined = 'load balancing method redefined';
@@ -112,9 +111,7 @@ $t->plan(@cases * @ways);
 for my $case (@cases) {
 	my ($name, $conf, $want) = @$case;
 	for my $way (@ways) {
-		my $got = said($t, $conf, $way);
-		(my $shown = $got) =~ s/\n/ | /g;
-		is($got, join("\n", @$want, 'ok'), "$way, $name: $shown");
+		is(said($t, $conf, $way), join("\n", @$want, 'ok'), "$way, $name");
 	}
 }
 
@@ -125,7 +122,7 @@ sub said {
 	$t->write_file('test.conf', $conf);
 
 	my $out = $way eq '-t'
-		? `$Test::Nginx::NGINX -p $d/ -c test.conf -e test.log -t 2>&1`
+		? `$Test::Nginx::NGINX -p $d/ -c test.conf -e test.log -g 'pid nginx.pid;' -t 2>&1`
 		: `$Test::Nginx::NGINX check $d/test.conf 2>&1`;
 	my $passed = $? == 0;
 	$out =~ s/\Q$d\E\/?/D\//g;
