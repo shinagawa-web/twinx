@@ -143,9 +143,7 @@ impl Builder<'_> {
             "proxy_pass_request_headers" => level.proxy_pass_request_headers = flag(d).map_err(at)?,
             "proxy_pass_request_body" => level.proxy_pass_request_body = flag(d).map_err(at)?,
             "proxy_next_upstream" => {
-                const VALUES: &[&str] = &["error", "timeout", "invalid_header", "http_500", "http_502", "http_503", "http_504", "http_403", "http_404", "http_429", "non_idempotent", "updating", "off"];
-                if let Some(a) = d.args.iter().find(|a| !VALUES.contains(&a.as_str())) { return Err(at(format!("invalid value \"{a}\""))); }
-                level.proxy_next_upstream = if d.args.iter().any(|a| a == "off") { Vec::new() } else { d.args.clone() };
+                level.proxy_next_upstream = bitmask::chosen(&d.name, &d.args).map_err(at)?;
             }
             "proxy_next_upstream_tries" => level.proxy_next_upstream_tries = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
             "proxy_next_upstream_timeout" => level.proxy_next_upstream_timeout = millis(&d.args[0]).map_err(at)?,

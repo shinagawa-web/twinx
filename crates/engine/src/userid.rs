@@ -49,7 +49,7 @@ impl Userid {
             },
             _ => {
                 (self.secure, self.httponly, self.samesite) = (false, false, None);
-                for a in args {
+                for a in crate::conf::bitmask::values(name, args)? {
                     match a.as_str() {
                         "off" => {}
                         "secure" => self.secure = true,

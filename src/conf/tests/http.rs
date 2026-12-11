@@ -334,3 +334,24 @@ fn bitmask_values_given_twice_warn_as_nginx_does() {
     assert_eq!(c.warnings, [dup("error")]);
     assert_eq!(refuse_text("http { dav_methods put put bad; }"), Refused { error: "invalid value \"bad\" in t.conf:1".to_string(), warnings: vec![dup("put")] });
 }
+
+#[test]
+fn bitmask_values_are_read_without_case_as_nginx_does() {
+    let read = |lines: &str| build_text(&format!("http {{ server {{ listen 127.0.0.1:8080; location / {{ {lines} }} }} }}")).map(|c| c.servers[0].locations[0].level.clone()).unwrap();
+    let lines = "proxy_next_upstream Error HTTP_502 Non_Idempotent; fastcgi_next_upstream TIMEOUT Updating; grpc_next_upstream Http_429 Invalid_Header; memcached_next_upstream Not_Found Invalid_Response; scgi_next_upstream Updating HTTP_404; uwsgi_next_upstream UPDATING; proxy_cache_use_stale Updating HTTP_504; fastcgi_cache_use_stale Error; scgi_cache_use_stale Timeout; uwsgi_cache_use_stale Invalid_Header; gzip_proxied Expired No-Cache AUTH; keepalive_disable MSIE6 Safari; userid_flags Secure HttpOnly SameSite=Lax;";
+    let (upper, lower) = (read(lines), read(&lines.to_ascii_lowercase()));
+    assert_eq!(upper.proxy_next_upstream, ["error", "http_502", "non_idempotent"]);
+    assert_eq!(upper.scgi_next_upstream.0, ["updating", "http_404"]);
+    assert_eq!(upper.uwsgi_next_upstream.0, ["updating"]);
+    assert_eq!((&upper.proxy_next_upstream, &upper.fastcgi_next_upstream, &upper.grpc_next_upstream, &upper.memcached_next_upstream, &upper.scgi_next_upstream, &upper.uwsgi_next_upstream), (&lower.proxy_next_upstream, &lower.fastcgi_next_upstream, &lower.grpc_next_upstream, &lower.memcached_next_upstream, &lower.scgi_next_upstream, &lower.uwsgi_next_upstream));
+    assert_eq!((&upper.proxy_cache_use_stale, &upper.fastcgi_cache_use_stale, &upper.scgi_cache_use_stale, &upper.uwsgi_cache_use_stale), (&lower.proxy_cache_use_stale, &lower.fastcgi_cache_use_stale, &lower.scgi_cache_use_stale, &lower.uwsgi_cache_use_stale));
+    assert_eq!((upper.gzip_proxied, upper.keepalive_disable_msie6, upper.keepalive_disable_safari, &upper.userid), (lower.gzip_proxied, true, true, &lower.userid));
+    assert_eq!(upper.gzip_proxied, read("gzip_proxied expired no-cache auth;").gzip_proxied);
+    assert!(upper.userid.secure && upper.userid.httponly && upper.userid.samesite == Some("lax"));
+    let off = read("proxy_next_upstream OFF; scgi_next_upstream Off; proxy_cache_use_stale oFF;");
+    assert!(off.proxy_next_upstream.is_empty() && off.scgi_next_upstream.0.is_empty() && off.proxy_cache_use_stale.is_empty());
+    for line in ["keepalive_disable MSIE7;", "proxy_next_upstream Updated;", "gzip_proxied No_Cache;", "userid_flags SameSite;", "grpc_next_upstream Updating;", "memcached_next_upstream HTTP_404;"] {
+        let bad = line.split_whitespace().nth(1).unwrap().trim_end_matches(';');
+        assert_eq!(build_text(&format!("http {{\n{line}\n}}")).unwrap_err(), format!("invalid value \"{bad}\" in t.conf:2"), "{line}");
+    }
+}

@@ -228,9 +228,8 @@ impl Builder<'_> {
                 if let Some(header) = header { level.keepalive_header = Some(header as u64); }
             }
             "keepalive_disable" => {
-                let unknown = d.args.iter().find(|a| !["none", "msie6", "safari"].contains(&a.as_str()));
-                if let Some(a) = unknown { return Err(at(format!("invalid value \"{a}\""))); }
-                (level.keepalive_disable_msie6, level.keepalive_disable_safari) = (d.args.iter().any(|a| a == "msie6"), d.args.iter().any(|a| a == "safari"));
+                let values = bitmask::values(&d.name, &d.args).map_err(at)?;
+                (level.keepalive_disable_msie6, level.keepalive_disable_safari) = (values.iter().any(|a| a == "msie6"), values.iter().any(|a| a == "safari"));
             }
             "etag" => level.etag = flag(d).map_err(at)?,
             "reset_timedout_connection" => level.reset_timedout_connection = flag(d).map_err(at)?,

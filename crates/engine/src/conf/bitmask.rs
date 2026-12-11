@@ -72,6 +72,21 @@ pub fn bitmask_at(before: &[Directive], d: &Directive, masks: &[(&str, u32)], wa
     Ok(set)
 }
 
+pub fn values(name: &str, args: &[String]) -> Result<Vec<String>, String> {
+    let masks = masks(name).unwrap_or_default();
+    args.iter().map(|a| masks.iter().find(|m| m.0.eq_ignore_ascii_case(a)).map(|m| m.0.to_string()).ok_or_else(|| format!("invalid value \"{a}\""))).collect()
+}
+
+pub fn mask(name: &str, args: &[String]) -> Result<u32, String> {
+    let masks = masks(name).unwrap_or_default();
+    args.iter().try_fold(0, |set, a| masks.iter().find(|m| m.0.eq_ignore_ascii_case(a)).map(|m| set | m.1).ok_or_else(|| format!("invalid value \"{a}\"")))
+}
+
+pub fn chosen(name: &str, args: &[String]) -> Result<Vec<String>, String> {
+    let values = values(name, args)?;
+    Ok(if values.iter().any(|v| v == "off") { Vec::new() } else { values })
+}
+
 pub fn duplicate_values(before: &[Directive], d: &Directive, warnings: &mut Vec<String>) {
     if let Some(masks) = masks(&d.name) { let _ = bitmask_at(before, d, masks, warnings); }
 }
