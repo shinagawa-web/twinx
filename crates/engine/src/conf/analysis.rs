@@ -11,7 +11,12 @@ pub fn by_address<'a, T: std::hash::Hash + Eq + 'a>(lists: impl Iterator<Item = 
     out
 }
 
-pub fn conflicting_names(host: &dyn Host, block: &[Directive], servers: &[ReadServer]) -> Vec<(String, String)> {
+pub fn open_files(connections: u64, rlimit_nofile: Option<u64>, limit: u64) -> Option<String> {
+    (connections > limit && rlimit_nofile.is_none_or(|n| connections > n))
+        .then(|| format!("{connections} worker_connections exceed open file resource limit: {}", rlimit_nofile.unwrap_or(limit)))
+}
+
+pub fn conflicting_names(host: &dyn Host, block: &[Directive], sockets: &[Vec<(Socket, bool)>]) -> Vec<(String, String)> {
     let blocks: Vec<&Directive> = block.iter().filter(|d| d.name == "server").collect();
     let names: Vec<Vec<String>> = blocks.iter().map(|d| {
         let given: Vec<&Directive> = d.block.iter().flatten().filter(|d| d.name == "server_name").collect();
@@ -29,7 +34,7 @@ pub fn conflicting_names(host: &dyn Host, block: &[Directive], servers: &[ReadSe
         d.block.iter().flatten().find(names).map_or_else(|| addr.to_string(), |l| shown(host, &l.args[0], addr))
     };
     let mut conflicts = Vec::new();
-    for (socket, on) in by_address(servers.iter().map(|s| &s.sockets[..])) {
+    for (socket, on) in by_address(sockets.iter().map(|s| &s[..])) {
         let (addr, mut taken) = (&socket.0, HashMap::<(u8, String), usize>::new());
         for i in on {
             for n in &names[i] {
