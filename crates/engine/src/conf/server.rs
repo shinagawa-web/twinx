@@ -80,7 +80,13 @@ impl Builder<'_> {
                 }
                 "server_name" => {
                     if s.names.is_empty() { s.name = d.args[0].strip_prefix('.').unwrap_or(&d.args[0]).into(); }
-                    for n in &d.args { let found = server_name(n).map_err(|e| format!("{e} in {}", d.at))?; regex_captures(&mut self.names, &found); s.names.extend(found); }
+                    for n in &d.args {
+                        let found = server_name(n);
+                        if n.contains('/') && !found.as_ref().is_err_and(|e| e.ends_with("is invalid")) { self.obsolete.push(format!("server name \"{n}\" has suspicious symbols in {}", d.at)) }
+                        let found = found.map_err(|e| format!("{e} in {}", d.at))?;
+                        regex_captures(&mut self.names, &found);
+                        s.names.extend(found);
+                    }
                 }
                 _ => {}
             }

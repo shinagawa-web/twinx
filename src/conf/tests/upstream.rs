@@ -139,6 +139,16 @@ fn servers_resolved_at_run_time() {
 }
 
 #[test]
+fn a_second_balancing_method_in_one_upstream_is_warned_about_as_nginx_does() {
+    let warned = |block: &str| build_text(&format!("http {{ upstream u {{ server 127.0.0.1:1;\n{block} }} }}")).unwrap().warnings;
+    assert!(warned("hash $uri; keepalive 2; zone z 1m;").is_empty());
+    assert_eq!(warned("ip_hash;\nleast_conn;\nrandom;\nhash $uri;"), ["load balancing method redefined in t.conf:3", "load balancing method redefined in t.conf:4", "load balancing method redefined in t.conf:5"]);
+    assert_eq!(warned("sticky cookie srv_id;\nhash $uri;"), ["load balancing method redefined in t.conf:3"]);
+    let c = build_text("stream { upstream u { server 127.0.0.1:1; hash $remote_addr;\nleast_conn;\nrandom; } server { listen 9000; proxy_pass u; } }").unwrap();
+    assert_eq!(c.warnings, ["load balancing method redefined in t.conf:2", "load balancing method redefined in t.conf:3"]);
+}
+
+#[test]
 fn every_mode_of_sticky_is_implemented() {
     let (built, notes) = analyzed("http { upstream u { server 127.0.0.1:1 route=a; sticky learn create=$cookie_a lookup=$cookie_b zone=z:1m; } upstream v { server 127.0.0.1:1 route=a; sticky route $arg_r; } }");
     assert!(built.is_ok(), "{built:?}");

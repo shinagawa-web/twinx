@@ -337,6 +337,7 @@ pub fn stream_level_plain(host: &dyn Host, p: &mut StreamLevel, d: &Directive, m
         },
         "server_name" => {
             for n in &d.args {
+                if n.contains('/') { obsolete.push(format!("server name \"{n}\" has suspicious symbols in {}", d.at)) }
                 if p.server_name.is_empty() && p.names.is_empty() && p.name_regexes.is_empty() { p.server_name = n.strip_prefix('.').unwrap_or(n).to_string() }
                 if let Some(re) = n.strip_prefix('~') {
                     if re.is_empty() { return Err(at(format!("empty regex in server name \"{n}\""))) }
@@ -624,6 +625,7 @@ impl Builder<'_> {
             if self.stream_group_names.contains_key(&d.args[0].to_ascii_lowercase()) { return Err(format!("duplicate upstream \"{}\" in {}", d.args[0], d.at)) }
             let (host, names) = (self.host, self.stream_maps.clone());
             let mut resolver = None;
+            self.obsolete.extend(super::upstream::balancing_redefined(d.block.as_deref().unwrap_or_default(), true));
             let mut notes = self.notes();
             let plain = stream_upstream_block(host, d, &names, &mut zones, &mut notes, &mut |e| { resolver = Some(self.resolver(e)?); Ok(()) });
             self.keep(notes);
