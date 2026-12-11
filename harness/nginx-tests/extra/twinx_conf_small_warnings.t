@@ -112,7 +112,9 @@ $t->plan(@cases * @ways);
 for my $case (@cases) {
 	my ($name, $conf, $want) = @$case;
 	for my $way (@ways) {
-		is(said($t, $conf, $way), join("\n", @$want, 'ok'), "$way, $name");
+		my $got = said($t, $conf, $way);
+		(my $shown = $got) =~ s/\n/ | /g;
+		is($got, join("\n", @$want, 'ok'), "$way, $name: $shown");
 	}
 }
 
