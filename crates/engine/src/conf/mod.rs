@@ -611,7 +611,7 @@ pub struct Builder<'a> {
     temp_paths: Vec<(PathBuf, Vec<usize>, Option<String>)>,
     location: String,
     location_no_uri: bool,
-    listens: HashMap<(Socket, bool), (bool, bool)>,
+    listens: HashMap<(Socket, bool), crate::listen::Listened>,
     ssl_zones: HashMap<String, u64>,
     limit_zones: Vec<crate::limit::ReqZonePlain>,
     conn_zones: Vec<crate::limit::ConnZonePlain>,
