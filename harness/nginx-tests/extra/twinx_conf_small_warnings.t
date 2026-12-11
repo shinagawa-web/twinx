@@ -20,6 +20,9 @@ my $t = Test::Nginx->new()
 
 my $twinx = $Test::Nginx::NGINX =~ m!(^|/)twinx$!;
 
+$t->write_file('error.log', '');
+mkdir $t->testdir() . '/logs';
+
 my $absolute = 'only the last index in "index" directive should be absolute';
 my $redefined = 'load balancing method redefined';
 
