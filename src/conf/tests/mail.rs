@@ -172,3 +172,10 @@ fn mail_servers_are_built_from_the_read_plain_servers() {
     assert!(Arc::ptr_eq(&a.resolver.as_ref().unwrap().0, &b.resolver.as_ref().unwrap().0));
     assert!(Arc::ptr_eq(&a.error_log[0].0, &b.error_log[0].0) && a.error_log[0].0.file.get().is_some());
 }
+
+#[test]
+fn mail_auth_values_given_twice_warn_as_nginx_does() {
+    let dup = |v: &str| format!("duplicate value \"{v}\" in t.conf:1");
+    let c = build_text("mail { imap_auth plain login; imap_auth PLAIN; pop3_auth apop apop; smtp_auth none cram-md5 none; }").unwrap();
+    assert_eq!(c.warnings, [dup("PLAIN"), dup("apop"), dup("none")]);
+}

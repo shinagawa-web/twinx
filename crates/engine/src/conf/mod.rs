@@ -42,6 +42,7 @@ pub use crate::written::{Skipped, Written};
 pub mod kind;
 #[macro_use]
 pub mod backends;
+pub mod bitmask;
 #[macro_use]
 pub mod cache;
 #[macro_use]
@@ -90,6 +91,7 @@ pub mod upstream;
 pub mod zone;
 
 use access::access_net;
+use bitmask::duplicate_values;
 use analysis::{by_address, conflicting_names, dropped_arrays, location_order, missing_cache_keys, skipped_try_files};
 use backends::fastcgi_traps;
 use cache::cache_path;

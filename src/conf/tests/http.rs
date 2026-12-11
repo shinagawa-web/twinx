@@ -316,3 +316,21 @@ fn quic_host_key_is_built_from_its_plain_value() {
     assert_eq!(built("server { quic_host_key none.key; }").unwrap_err(), format!("open() \"{}\" failed (2: No such file or directory) in t.conf:1", dir.join("none.key").display()));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bitmask_values_given_twice_warn_as_nginx_does() {
+    let dup = |v: &str| format!("duplicate value \"{v}\" in t.conf:1");
+    let c = build_text("http { gzip_proxied expired expired; keepalive_disable msie6; keepalive_disable safari msie6; server { location / { proxy_next_upstream error timeout error; fastcgi_next_upstream http_500; fastcgi_next_upstream http_500; proxy_ignore_headers Expires; proxy_ignore_headers expires; dav_methods put PUT; userid_flags samesite=strict samesite=lax; memcached_next_upstream not_found off not_found; } } }").unwrap();
+    assert_eq!(c.warnings, [dup("expired"), dup("msie6"), dup("error"), dup("http_500"), dup("expires"), dup("PUT"), dup("samesite=lax"), dup("not_found")]);
+    for m in ["proxy", "fastcgi", "scgi", "uwsgi"] {
+        let c = build_text(&format!("http {{ {m}_cache_methods GET HEAD; {m}_cache_methods head; server {{ {m}_cache_use_stale error; {m}_cache_use_stale updating error; {m}_ignore_headers Vary Vary; }} }}")).unwrap();
+        assert_eq!(c.warnings, [dup("head"), dup("error"), dup("Vary")], "{m}");
+        let c = build_text(&format!("http {{ {m}_next_upstream error; server {{ {m}_next_upstream error; location / {{ {m}_next_upstream timeout; }} }} }}")).unwrap();
+        assert!(c.warnings.is_empty(), "{m}");
+    }
+    let c = build_text("http { grpc_next_upstream off off; grpc_ignore_headers Set-Cookie set-cookie; }").unwrap();
+    assert_eq!(c.warnings, [dup("off"), dup("set-cookie")]);
+    let c = build_text("http { server { location / { proxy_next_upstream error; location /a { proxy_next_upstream error error; } } } }").unwrap();
+    assert_eq!(c.warnings, [dup("error")]);
+    assert_eq!(refuse_text("http { dav_methods put put bad; }"), Refused { error: "invalid value \"bad\" in t.conf:1".to_string(), warnings: vec![dup("put")] });
+}

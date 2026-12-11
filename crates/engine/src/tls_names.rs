@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use crate::conf::bitmask::bitmask_at;
 use crate::config::Directive;
 
 pub const SUITES: &[u16] = &[0x1302, 0x1301, 0x1303, 0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8];
@@ -164,17 +165,9 @@ pub fn protocols(args: &[String]) -> Result<[bool; 2], String> {
 }
 
 pub fn protocols_at(before: &[Directive], d: &Directive, warnings: &mut Vec<String>) -> Result<[bool; 2], String> {
-    protocols(&d.args)?;
-    let mut set = [false; 6];
-    for a in before.iter().filter(|b| b.name == d.name).flat_map(|b| &b.args) {
-        if let Some(k) = PROTOCOLS.iter().position(|p| p.eq_ignore_ascii_case(a)) { set[k] = true }
-    }
-    for a in &d.args {
-        let k = PROTOCOLS.iter().position(|p| p.eq_ignore_ascii_case(a)).unwrap_or_default();
-        if set[k] { warnings.push(format!("duplicate value \"{a}\" in {}", d.at)) }
-        set[k] = true;
-    }
-    Ok([set[4], set[5]])
+    let masks: [(&str, u32); 6] = std::array::from_fn(|k| (PROTOCOLS[k], 1 << k));
+    let set = bitmask_at(before, d, &masks, warnings)?;
+    Ok([set & (1 << 4) != 0, set & (1 << 5) != 0])
 }
 
 #[derive(Debug, Default)]

@@ -176,6 +176,7 @@ impl Builder<'_> {
         for (i, d) in block.iter().enumerate() {
             self.check(d, ctx)?;
             once(&block[..i], d)?;
+            duplicate_values(&block[..i], d, &mut self.obsolete);
             let j = joined.get(&i).unwrap_or(d);
             if self.analysis && !self.loading {
                 let named = |name: &str| conf_command_file(name);
