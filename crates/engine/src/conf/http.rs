@@ -159,8 +159,8 @@ impl Builder<'_> {
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));
         match d.name.as_str() {
             "absolute_redirect" => level.absolute_redirect = flag(d).map_err(at)?,
-            "server_tokens" => level.server_tokens = d.args[0] == "build" || flag(d).map_err(|_| at(format!("invalid value \"{}\" in \"server_tokens\" directive, it must be \"on\", \"off\" or \"build\"", d.args[0])))?,
-            "lingering_close" => level.lingering_close = [("off", None), ("on", Some(false)), ("always", Some(true))].into_iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"lingering_close\" directive, it must be \"off\", \"on\" or \"always\"", d.args[0])))?.1,
+            "server_tokens" => level.server_tokens = crate::units::word(&d.args[0], &[("off", false), ("on", true), ("build", true)]).map_err(at)?,
+            "lingering_close" => level.lingering_close = crate::units::word(&d.args[0], &[("off", None), ("on", Some(false)), ("always", Some(true))]).map_err(at)?,
             "lingering_time" => level.lingering_time = millis(&d.args[0]).map_err(at)?,
             "lingering_timeout" => level.lingering_timeout = millis(&d.args[0]).map_err(at)?,
             "keepalive_min_timeout" => level.keepalive_min_timeout = millis(&d.args[0]).map_err(at)?,
@@ -171,7 +171,7 @@ impl Builder<'_> {
             "add_trailer" => trailers.get_or_insert_default().push(add_header(&self.names, &d.args, &d.at).map_err(at)?),
             "add_header_inherit" | "add_trailer_inherit" => {
                 const VALUES: [(&str, Inherit); 3] = [("on", Inherit::On), ("off", Inherit::Off), ("merge", Inherit::Merge)];
-                let value = VALUES.iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"{}\" directive, it must be \"on\", \"off\" or \"merge\"", d.args[0], d.name)))?.1;
+                let value = crate::units::word(&d.args[0], &VALUES).map_err(at)?;
                 level.add_inherit[usize::from(d.name == "add_trailer_inherit")] = value;
             }
             "client_max_body_size" => level.max_body = Some(offset(&d.args[0]).map_err(at)?).filter(|&n| n > 0).unwrap_or(u64::MAX),
@@ -194,7 +194,7 @@ impl Builder<'_> {
             "client_body_buffer_size" => level.body_buffer = size(&d.args[0]).map_err(at)?,
             "max_ranges" => level.max_ranges = Some(d.args[0].parse().map_err(|_| at("invalid number".into()))?),
             "client_body_in_file_only" => {
-                let value = ["off", "on", "clean"].iter().position(|v| v.eq_ignore_ascii_case(&d.args[0])).ok_or_else(|| at(format!("invalid value \"{}\"", d.args[0])))?;
+                let value = crate::units::word(&d.args[0], &[("off", 0), ("on", 1), ("clean", 2)]).map_err(at)?;
                 (level.body_in_file_only, level.body_clean) = (value > 0, value == 2);
             }
             "resolver" => {
@@ -277,7 +277,7 @@ impl Builder<'_> {
             "output_buffers" => { d.args[0].parse::<u64>().ok().filter(|&n| n > 0 && atoi(&d.args[0])).zip(size(&d.args[1]).ok().filter(|&n| n > 0)).ok_or_else(invalid)?; }
             "client_header_timeout" => level.client_header_timeout = millis(&d.args[0]).map_err(at)?,
             "client_body_timeout" => level.client_body_timeout = millis(&d.args[0]).map_err(at)?,
-            "if_modified_since" => level.if_modified_since = [("off", None), ("exact", Some(false)), ("before", Some(true))].into_iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"if_modified_since\" directive, it must be \"off\", \"exact\" or \"before\"", d.args[0])))?.1,
+            "if_modified_since" => level.if_modified_since = crate::units::word(&d.args[0], &[("off", None), ("exact", Some(false)), ("before", Some(true))]).map_err(at)?,
             _ => return Ok(false),
         }
         Ok(true)

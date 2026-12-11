@@ -28,10 +28,7 @@ impl Userid {
     pub fn directive(&mut self, name: &str, args: &[String]) -> Result<(), String> {
         let value = args[0].as_str();
         match name {
-            "userid" => self.enable = match value {
-                "off" => Enable::Off, "log" => Enable::Log, "v1" => Enable::V1, "on" => Enable::On,
-                _ => return Err(format!("invalid value \"{value}\"")),
-            },
+            "userid" => self.enable = crate::units::word(value, &[("off", Enable::Off), ("on", Enable::On), ("v1", Enable::V1), ("log", Enable::Log)])?,
             "userid_service" => self.service = Some(value.parse().map_err(|_| "\"userid_service\" directive invalid number".to_string())?),
             "userid_name" => self.name = value.to_string(),
             "userid_domain" => self.domain = if value == "none" { String::new() } else { format!("; domain={value}") },

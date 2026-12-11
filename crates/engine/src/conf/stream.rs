@@ -394,7 +394,7 @@ pub fn stream_level_plain(host: &dyn Host, p: &mut StreamLevel, d: &Directive, m
             if d.name == "proxy_download_rate" { p.download_rate = rate } else { p.upload_rate = rate }
         }
         "limit_conn_dry_run" => p.conn_dry_run = flag(d).map_err(at)?,
-        "limit_conn_log_level" => p.conn_log_level = LEVELS[1..5].iter().position(|l| *l == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\"", d.args[0])))? + 1,
+        "limit_conn_log_level" => p.conn_log_level = crate::units::word(&d.args[0], &[("info", 1), ("notice", 2), ("warn", 3), ("error", 4)]).map_err(at)?,
         _ => return Ok(false),
     }
     Ok(true)
@@ -874,7 +874,7 @@ impl Builder<'_> {
                 "ssl_client_certificate" => p.tls.client_certificate = Some(self.path(&d.args[0])),
                 "ssl_trusted_certificate" => p.tls.trusted_certificate = Some(self.path(&d.args[0])),
                 "ssl_crl" => p.tls.crl = Some(self.path(&d.args[0])),
-                "ssl_ocsp" => p.tls.ocsp = [("off", None), ("on", Some(false)), ("leaf", Some(true))].into_iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"ssl_ocsp\" directive, it must be \"on\", \"off\" or \"leaf\"", d.args[0])))?.1,
+                "ssl_ocsp" => p.tls.ocsp = crate::units::word(&d.args[0], &[("off", None), ("on", Some(false)), ("leaf", Some(true))]).map_err(at)?,
                 "ssl_ocsp_responder" => p.tls.ocsp_responder = Some(d.args[0].clone()),
                 "ssl_ocsp_cache" => {
                     let zone = ssl::ocsp_zone(&d.args[0]).map_err(at)?;

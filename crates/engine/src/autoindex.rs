@@ -9,8 +9,7 @@ pub enum Format {
 
 impl Format {
     pub fn parse(value: &str) -> Result<Format, String> {
-        let found = [("html", Format::Html), ("xml", Format::Xml), ("json", Format::Json), ("jsonp", Format::Jsonp)].into_iter().find(|f| f.0 == value);
-        found.map(|f| f.1).ok_or_else(|| format!("invalid value \"{value}\""))
+        crate::units::word(value, &[("html", Format::Html), ("xml", Format::Xml), ("json", Format::Json), ("jsonp", Format::Jsonp)])
     }
 }
 

@@ -34,7 +34,7 @@ impl Builder<'_> {
         let at = |e: String| format!("{e} in {}", d.at);
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));
         match d.name.as_str() {
-            "gzip_static" => level.gzip_static = [("off", None), ("on", Some(false)), ("always", Some(true))].into_iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"gzip_static\" directive, it must be \"on\", \"off\" or \"always\"", d.args[0])))?.1,
+            "gzip_static" => level.gzip_static = crate::units::word(&d.args[0], &[("off", None), ("on", Some(false)), ("always", Some(true))]).map_err(at)?,
             "gunzip" => level.gunzip = flag(d).map_err(at)?,
             "gzip" => level.gzip = flag(d).map_err(at)?,
             "gzip_types" => {

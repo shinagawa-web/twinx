@@ -24,6 +24,10 @@ pub fn flag(d: &Directive) -> Result<bool, String> {
     found.ok_or_else(|| format!("invalid value \"{value}\" in \"{name}\" directive, it must be \"on\" or \"off\""))
 }
 
+pub fn word<T: Copy>(value: &str, words: &[(&str, T)]) -> Result<T, String> {
+    words.iter().find(|w| w.0.eq_ignore_ascii_case(value)).map(|w| w.1).ok_or_else(|| format!("invalid value \"{value}\""))
+}
+
 pub fn seconds(s: &str) -> Result<Duration, String> {
     crate::expires::parse_time(s).filter(|t| *t >= 0).map(|t| Duration::from_secs(t as u64)).ok_or_else(|| "invalid value".to_string())
 }

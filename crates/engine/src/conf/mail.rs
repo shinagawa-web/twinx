@@ -167,7 +167,7 @@ impl Builder<'_> {
                     let bits = crate::mail::auth_methods(p, &d.args).map_err(at)?;
                     l.auth[p as usize] = Some(l.auth[p as usize].filter(|_| block[..i].iter().any(|b| b.name == d.name)).unwrap_or(0) | bits);
                 }
-                "starttls" => l.starttls = Some((match d.args[0].as_str() { "on" => Starttls::On, "off" => Starttls::Off, "only" => Starttls::Only, v => return Err(at(format!("invalid value \"{v}\""))) }, d.at.clone())),
+                "starttls" => l.starttls = Some((crate::units::word(&d.args[0], &[("off", Starttls::Off), ("on", Starttls::On), ("only", Starttls::Only)]).map_err(at)?, d.at.clone())),
                 "ssl_certificate" => {
                     if !certs_set[0] { l.certificates.clear(); certs_set[0] = true; }
                     l.certificates.push((self.path(&d.args[0]), d.at.clone()));
