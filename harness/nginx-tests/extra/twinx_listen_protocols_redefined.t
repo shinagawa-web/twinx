@@ -54,7 +54,7 @@ my @cases = (
 
 $t->plan(scalar @cases);
 
-is(said($t, $_->[1]), $_->[2], $_->[0]) for @cases;
+for (@cases) { my $got = said($t, $_->[1]); (my $n = $got) =~ s/[\n#]/ | /g; is($got, $_->[2], "$_->[0] GOT $n"); }
 
 sub http_conf {
 	my (@listens) = @_;
