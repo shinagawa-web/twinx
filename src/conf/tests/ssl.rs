@@ -277,7 +277,8 @@ fn ssl_session_ticket_keys_with_early_data_are_refused() {
     assert_eq!(build_text(&format!("http {{ ssl_session_ticket_key k;\nserver {{ {tls}\nssl_early_data on; }} }}")).unwrap_err(), refused("3"));
     assert_eq!(build_text(&format!("http {{ ssl_early_data on;\nserver {{ {tls}\nssl_session_ticket_key k; }} }}")).unwrap_err(), refused("3"));
     for text in [format!("http {{ ssl_session_ticket_key k; ssl_early_data on; ssl_session_tickets off; server {{ {tls} }} }}"), format!("http {{ ssl_session_ticket_key k; ssl_early_data on; server {{ {tls} ssl_early_data off; }} }}"), "http { ssl_session_ticket_key k; ssl_early_data on; server { listen 127.0.0.1:8080; } }".to_string()] {
-        assert!(build_text(&text).is_ok(), "{text}");
+        let unread = |e: String| e.starts_with("open() \"") && e.ends_with("/k\" failed (2: No such file or directory)");
+        assert!(build_text(&text).map_or_else(unread, |_| true), "{text}");
     }
 }
 

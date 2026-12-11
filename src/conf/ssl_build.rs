@@ -67,7 +67,7 @@ fn commanded_server(load: ServerLoad, commands: &[(String, String)], strict: boo
     }
     if let Some(file) = dhparam.as_ref().filter(|_| later) { crate::tls::dhparam(file)? }
     let extra = extra?;
-    crate::tls::conf_command_files(&extra)?;
+    if strict && !variable(&files) { crate::tls::conf_command_files(&extra)? }
     files.extend(extra[0].iter().cloned().zip(extra[1].iter().cloned()));
     let named = named.filter(|_| variable(&files));
     let files: Vec<(&Path, &Path)> = files.iter().map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
