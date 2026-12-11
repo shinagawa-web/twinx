@@ -237,7 +237,7 @@ mod tests {
             ("stream {\ninclude missing.conf;\nserver {\nlisten 9000;\nreturn a;\naccess_log a.log m;\n}\nlog_format m '$status';\n}", "unknown log format \"m\""),
             ("stream {\nupstream u {\ninclude missing.conf;\n}\n}", "no servers are inside upstream"),
             ("stream {\ninclude missing.conf;\nserver {\nlisten 9000;\nproxy_pass nosuch;\n}\n}", "no port in upstream \"nosuch\""),
-            ("stream {\nserver {\nlisten 9000;\nproxy_pass a.example:9001;\n}\n}", "host not found in upstream \"a.example:9001\""),
+            ("stream {\nserver {\nlisten 9000;\nproxy_pass a.example:9001;\n}\n}", "host not found in upstream \"a.example\""),
             ("stream {\nserver {\nlisten 9000;\nproxy_pass UNIX:/tmp/s;\n}\n}", "invalid port in upstream \"UNIX:/tmp/s\""),
             ("stream {\nlog_format tls '$ssl_curve';\nserver {\nlisten 9000;\nreturn a;\naccess_log a.log TLS;\n}\n}", "the value of $ssl_curve is not known: twinx does not provide it"),
             ("stream {\nserver {\nlisten 443 ssl;\nreturn a;\nssl_certificate a.crt;\nssl_certificate_key a.key;\n}\nserver {\nlisten 443 udp default_server;\nlisten 443 ssl;\nserver_name b;\nreturn a;\n}\n}", NO_CERTIFICATE),
@@ -254,6 +254,21 @@ mod tests {
             let report = checked(text, vec![("/c/given.conf", "include missing.conf;\n")]);
             assert_eq!((report.refused, &report.error, noted(&report)), (false, &None, vec![what]), "{text}");
         }
+    }
+
+    #[test]
+    fn a_pass_to_a_name_that_an_unseen_upstream_can_hold_is_a_note_when_loading() {
+        let loading = |text: &str| check_loading(text.as_bytes(), Path::new("/c/t.conf"), &Mem(Vec::new()), &Literals, &mut |_: conf::ssl::Load| Ok(()));
+        for text in [
+            "server {\nlisten 80;\nlocation / {\nproxy_pass http://backend;\n}\n}",
+            "location / {\nfastcgi_pass backend:9000;\n}",
+            "events { }\nhttp {\ninclude missing.conf;\nserver {\nlisten 80;\nlocation / {\nproxy_pass http://backend;\n}\n}\n}",
+        ] {
+            let report = loading(text);
+            assert_eq!((report.refused, report.error), (false, None), "{text}");
+        }
+        let report = loading("events { }\nhttp {\nserver {\nlisten 80;\nlocation / {\nproxy_pass http://backend;\n}\n}\n}");
+        assert_eq!((report.refused, report.error), (true, Some(said("host not found in upstream \"backend\"", "/c/t.conf", 6))));
     }
 
     #[test]

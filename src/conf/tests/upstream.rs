@@ -158,7 +158,7 @@ fn resolver_timeout_millis() {
 fn an_http_upstream_block_is_read_into_plain_data() {
     use crate::conf::upstream::http_upstream;
     let block = parse("upstream u {\nzone z 1m;\nleast_conn;\nkeepalive 4;\nserver 127.0.0.1:8081 weight=2;\nserver 127.0.0.1:8082 backup;\nserver example.net:80 resolve;\n}", Path::new("t.conf")).unwrap();
-    let plain = http_upstream(&crate::host::Os, &block[0], &mut crate::config::Notes::default()).unwrap();
+    let plain = http_upstream(&crate::host::Os, &block[0], &mut crate::config::Notes::default(), false).unwrap();
     assert_eq!(plain.name, "u");
     assert_eq!(plain.peers.iter().map(|p| (p.addr.to_string(), p.weight, p.backup)).collect::<Vec<_>>(), [("127.0.0.1:8081".to_string(), 2, false), ("127.0.0.1:8082".to_string(), 1, true)]);
     assert_eq!(plain.resolving.iter().map(|(r, at)| (r.host.as_str(), r.port, at.as_str())).collect::<Vec<_>>(), [("example.net", 80, "t.conf:7")]);
@@ -170,16 +170,16 @@ fn an_http_upstream_block_is_read_into_plain_data() {
     before.resolving = plain.resolving.iter().map(|(r, _)| r.clone()).collect();
     assert_eq!(format!("{:?}", crate::conf::upstream_build::built(plain, &Default::default())), format!("{before:?}"));
     let empty = parse("upstream u {\nzone z;\n}", Path::new("t.conf")).unwrap();
-    assert_eq!(http_upstream(&crate::host::Os, &empty[0], &mut crate::config::Notes::default()).unwrap_err(), "no servers are inside upstream in t.conf:3");
+    assert_eq!(http_upstream(&crate::host::Os, &empty[0], &mut crate::config::Notes::default(), false).unwrap_err(), "no servers are inside upstream in t.conf:3");
     let small = parse("upstream u {\nserver 127.0.0.1:1;\nzone z 1k;\n}", Path::new("t.conf")).unwrap();
-    assert_eq!(http_upstream(&crate::host::Os, &small[0], &mut crate::config::Notes::default()).unwrap_err(), "zone \"z\" is too small in t.conf:3");
+    assert_eq!(http_upstream(&crate::host::Os, &small[0], &mut crate::config::Notes::default(), false).unwrap_err(), "zone \"z\" is too small in t.conf:3");
 }
 
 #[test]
 fn sticky_and_hash_are_read_into_plain_data() {
     use crate::conf::upstream::{apply_hash, apply_sticky, http_upstream};
     let block = parse("upstream u {\nserver 127.0.0.1:8081;\nserver 127.0.0.1:8082 weight=3;\nhash $request_uri consistent;\nsticky cookie srv expires=max;\n}", Path::new("t.conf")).unwrap();
-    let plain = http_upstream(&crate::host::Os, &block[0], &mut crate::config::Notes::default()).unwrap();
+    let plain = http_upstream(&crate::host::Os, &block[0], &mut crate::config::Notes::default(), false).unwrap();
     let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     assert_eq!(plain.hash, [(args(&["$request_uri", "consistent"]), "t.conf:4".to_string(), true)]);
     assert_eq!(plain.sticky, [(args(&["cookie", "srv", "expires=max"]), "t.conf:5".to_string())]);

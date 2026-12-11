@@ -65,6 +65,16 @@ fn default_user() {
     assert_eq!(account(&crate::host::Os, "nobody", "nosuchgroup", "").unwrap_err(), "getgrnam(\"nosuchgroup\") failed");
 }
 
+#[test]
+fn loading_settles_the_default_server_of_a_listened_name() {
+    let text = "events { }\nhttp {\nserver {\nlisten backend:8443 ssl;\n}\nserver {\nlisten 10.0.0.1:9443 ssl;\nssl_reject_handshake on;\n}\n}\n";
+    let what = "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive";
+    let offline = twinx_engine::report::check(text.as_bytes(), Path::new("/c/t.conf"), &FakeFiles, &Fake);
+    assert_eq!((offline.error, offline.notes.iter().any(|n| n.what == what)), (None, true));
+    let loading = twinx_engine::report::check_loading(text.as_bytes(), Path::new("/c/t.conf"), &FakeFiles, &Fake, &mut |_: twinx_engine::conf::ssl::Load| Ok(()));
+    assert_eq!(loading.error.map(|e| (e.message, e.at)), Some((what.to_string(), Some(("/c/t.conf".to_string(), 3)))));
+}
+
 struct Fake;
 
 impl Host for Fake {

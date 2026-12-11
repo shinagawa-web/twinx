@@ -151,7 +151,7 @@ pub fn certified(b: &Builder<'_>, block: &[Directive], servers: &[ReadServer]) -
     let at: Vec<&str> = block.iter().filter(|d| d.name == "server").map(|d| d.at.as_str()).collect();
     let has = |s: &ReadServer| !s.level.ssl_certificate.is_empty();
     let tls = |s: &ReadServer| has(s) || s.level.ssl_reject_handshake;
-    let one_default = !listens_on_a_name(block) || !servers.iter().any(tls);
+    let one_default = !b.names_noted() || !listens_on_a_name(block) || !servers.iter().any(tls);
     let quic: HashSet<&Socket> = servers.iter().flat_map(|s| &s.sockets).filter(|s| s.1).map(|s| &s.0).collect();
     let certain = one_default && b.all_read(&[Context::Http, Context::HttpServer]);
     let listening: HashMap<&Socket, Vec<usize>> = by_address(servers.iter().map(|s| &s.listen[..])).into_iter().collect();

@@ -1,6 +1,6 @@
 # twinx
 
-If you run nginx, twinx gives you two commands for your configuration. `twinx check` reads it the way nginx 1.30.6 does and lists what nginx would refuse and what twinx would leave out. `twinx explain` says where a request would go: which server and location take it, and what is sent upstream. Neither creates anything: `twinx check` loads the certificates and keys that nginx loads at start, and `twinx check --offline` and `twinx explain` do not.
+If you run nginx, twinx gives you two commands for your configuration. `twinx check` reads it the way nginx 1.30.6 does and lists what nginx would refuse and what twinx would leave out. `twinx explain` says where a request would go: which server and location take it, and what is sent upstream. Neither creates anything: `twinx check` loads the certificates and keys that nginx loads at start and resolves the host names it resolves there, and `twinx check --offline` and `twinx explain` do not.
 
 ## What twinx is
 
@@ -68,7 +68,7 @@ $ echo $?
 1
 ```
 
-The exit status is 0 when it reads to the end with no unknown directive and no Lua, 1 when the configuration has an unknown directive (a misspelled one comes with `did you mean "proxy_pass"?`) or a Lua directive, as `nginx -t` refuses both, when nginx would refuse it in another way, or when the file cannot be read, and 2 when it is not given one file. `twinx check --offline <file>` loads no certificate, key or other TLS file and, in http, lists them as not loaded, for a configuration checked away from the server it is for. More in [docs/check.md](docs/check.md).
+The exit status is 0 when it reads to the end with no unknown directive and no Lua, 1 when the configuration has an unknown directive (a misspelled one comes with `did you mean "proxy_pass"?`) or a Lua directive, as `nginx -t` refuses both, when nginx would refuse it in another way, or when the file cannot be read, and 2 when it is not given one file. `twinx check --offline <file>` loads no certificate, key or other TLS file and resolves no host name of `listen`, http `upstream` servers or the http `*_pass` directives; in http it lists the files, and the names of `listen`, `upstream` servers and `proxy_pass`, as not loaded or not resolved. Names of stream upstreams, stream `proxy_pass` and `pass`, and `set_real_ip_from` are still resolved. It is meant for a configuration checked away from the server it is for. More in [docs/check.md](docs/check.md).
 
 ## Explaining a request
 

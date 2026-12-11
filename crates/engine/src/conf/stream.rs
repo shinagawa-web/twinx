@@ -668,7 +668,8 @@ impl Builder<'_> {
             self.later.after = i;
             let mut level = self.stream_level(inner, SSRV, Context::StreamServer, top.clone())?;
             inner.iter().filter(|e| e.name == "listen").for_each(|e| self.note_host(e, &e.args[0]));
-            let plain = stream_server(self.host, d, &defaults, &mut self.ignored, self.analysis)?;
+            let noted = self.names_noted();
+            let plain = stream_server(self.host, d, &defaults, &mut self.ignored, noted)?;
             if plain.listen.is_empty() && plain.udp_listen.is_empty() { continue }
             let certified = !level.tls.certificates.is_empty();
             let used = certified || level.tls.reject_handshake;
@@ -714,7 +715,7 @@ impl Builder<'_> {
         self.later = Later::default();
         let certified = |s: &StreamRead| !s.level.tls.certificates.is_empty();
         let tls = |s: &StreamRead| certified(s) || s.level.tls.reject_handshake;
-        let one_default = !ssl::listens_on_a_name(block) || !servers.iter().any(tls);
+        let one_default = !self.names_noted() || !ssl::listens_on_a_name(block) || !servers.iter().any(tls);
         let udp: HashSet<&Socket> = servers.iter().flat_map(|s| &s.server.udp_listen).collect();
         let certain = one_default && self.all_read(&[Context::Stream, Context::StreamServer]);
         let listening: HashMap<&Socket, Vec<usize>> = by_address(servers.iter().map(|s| &s.server.listen[..])).into_iter().collect();
@@ -778,13 +779,13 @@ impl Builder<'_> {
                             let (name, port) = d.args[0].rsplit_once(':').unwrap_or_default();
                             return Err(at(port_refused(self.written(name), port)));
                         }
-                        None => match stream_upstream(self.host, &d.args[0]) {
+                        None => match stream_upstream(self.host, &d.args[0]).map_err(|m| if m.starts_with("host not found") { format!("host not found in upstream \"{}\"", host_port(&d.args[0], 0).map_or(d.args[0].as_str(), |(name, _)| name)) } else { m }) {
                             Ok(addr) => { self.note_host(d, &d.args[0]); p.pass = Some(addr) }
                             Err(m) if self.analysis && m.ends_with("is not implemented by twinx") => {
                                 let what = format!("no port in upstream \"{}\"", d.args[0]);
                                 self.note_refusal(&d.at, what.clone(), what, self.all_read(&[Context::Stream]))
                             }
-                            Err(m) if self.analysis => self.note(&d.at, m),
+                            Err(m) if self.names_noted() => self.note(&d.at, m),
                             Err(m) => return Err(at(m)),
                         },
                     }

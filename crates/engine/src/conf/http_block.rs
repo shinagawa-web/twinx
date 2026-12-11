@@ -18,7 +18,7 @@ impl Builder<'_> {
                 if s.name == "resolver" { self.resolver_noting(&s.args, &s.at).map_err(|e| format!("{e} in {}", s.at))?; } else { millis(&s.args[0]).map_err(|e| format!("{e} in {}", s.at))?; }
             }
             let mut notes = self.notes();
-            let plain = http_upstream(self.host, d, &mut notes);
+            let plain = http_upstream(self.host, d, &mut notes, self.names_noted());
             self.keep(notes);
             let mut plain = plain?;
             if let Some((what, at)) = super::upstream::serverless(&plain, d).filter(|_| self.analysis) {
