@@ -68,7 +68,12 @@ impl Builder<'_> {
                 let types = types.get_or_insert_default();
                 for t in d.block.as_deref().unwrap_or_default() {
                     if t.block.is_some() { return Err(format!("unexpected \"{{\" in {}", t.at)); }
-                    types.extend(t.args.iter().map(|ext| (ext.to_ascii_lowercase(), t.name.clone())));
+                    for ext in &t.args {
+                        let ext = ext.to_ascii_lowercase();
+                        if let Some(old) = types.insert(ext.clone(), t.name.clone()) {
+                            self.obsolete.push(format!("duplicate extension \"{ext}\", content type: \"{}\", previous content type: \"{old}\" in {}", t.name, t.at));
+                        }
+                    }
                 }
             }
             _ => return Ok(false),

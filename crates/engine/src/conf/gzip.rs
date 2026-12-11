@@ -29,7 +29,7 @@ pub const GZIP_NOTES: &[(&str, &str, &str)] = &[
 ];
 
 impl Builder<'_> {
-    pub fn gzip_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
+    pub fn gzip_directive(&mut self, block: &[Directive], i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
         let Pending { disables, .. } = p;
         let at = |e: String| format!("{e} in {}", d.at);
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));
@@ -37,7 +37,10 @@ impl Builder<'_> {
             "gzip_static" => level.gzip_static = [("off", None), ("on", Some(false)), ("always", Some(true))].into_iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"gzip_static\" directive, it must be \"on\", \"off\" or \"always\"", d.args[0])))?.1,
             "gunzip" => level.gunzip = flag(d).map_err(at)?,
             "gzip" => level.gzip = flag(d).map_err(at)?,
-            "gzip_types" => level.gzip_types = d.args.iter().map(|t| t.to_ascii_lowercase()).collect(),
+            "gzip_types" => {
+                self.obsolete.extend(super::filter::duplicate_types("text/html", block, i));
+                level.gzip_types = d.args.iter().map(|t| t.to_ascii_lowercase()).collect();
+            }
             "gzip_vary" => level.gzip_vary = flag(d).map_err(at)?,
             "gzip_proxied" => level.gzip_proxied = d.args.iter().try_fold(0, |mask, a| {
                 GZIP_PROXIED.iter().find(|m| m.0 == a).map(|m| mask | m.1).ok_or_else(|| at(format!("invalid value \"{a}\"")))

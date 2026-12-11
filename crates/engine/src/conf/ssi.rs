@@ -20,7 +20,7 @@ pub const SSI_NOTES: &[(&str, &str, &str)] = &[
 ];
 
 impl Builder<'_> {
-    pub fn ssi_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, _p: &mut Pending) -> Result<bool, String> {
+    pub fn ssi_directive(&mut self, block: &[Directive], i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, _p: &mut Pending) -> Result<bool, String> {
         let at = |e: String| format!("{e} in {}", d.at);
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));
         match d.name.as_str() {
@@ -28,7 +28,10 @@ impl Builder<'_> {
                 level.ssi = flag(d).map_err(at)?;
                 if level.ssi { self.names.files.store(true, std::sync::atomic::Ordering::Relaxed) }
             }
-            "ssi_types" => level.ssi_types = d.args.iter().map(|t| t.to_ascii_lowercase()).collect(),
+            "ssi_types" => {
+                self.obsolete.extend(super::filter::duplicate_types("text/html", block, i));
+                level.ssi_types = d.args.iter().map(|t| t.to_ascii_lowercase()).collect();
+            }
             "ssi_last_modified" => level.ssi_last_modified = flag(d).map_err(at)?,
             "ssi_silent_errors" => level.ssi_silent_errors = flag(d).map_err(at)?,
             "ssi_value_length" => level.ssi_value_length = size(&d.args[0]).map_err(|_| invalid())?,
