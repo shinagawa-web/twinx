@@ -98,7 +98,30 @@ fn types() {
     assert_eq!(get(&s.level, "htm"), Some((110, Some("text/html".into()))));
     assert_eq!(get(&s.locations[0].level, "htm"), Some((0, None)));
     assert_eq!(get(&s.locations[1].level, "x"), Some((2, Some("c/d".into()))));
+    assert_eq!(c.warnings, [format!("duplicate extension \"x\", content type: \"c/d\", previous content type: \"a/b\" in t.conf:{}", 1 + mime.matches('\n').count())]);
+    assert_eq!(build_text(&format!("http {{ {mime} }}")).unwrap().warnings, Vec::<String>::new());
     assert_eq!(build_text("http { types { a/b { } } }").unwrap_err(), "unexpected \"{\" in t.conf:1");
+    let c = build_text("http { types { a/b x; c/d X x; }\ntypes { e/f x; } server { location / { types { a/b x; } } } }").unwrap();
+    assert_eq!(c.warnings, [
+        "duplicate extension \"x\", content type: \"c/d\", previous content type: \"a/b\" in t.conf:1",
+        "duplicate extension \"x\", content type: \"c/d\", previous content type: \"c/d\" in t.conf:1",
+        "duplicate extension \"x\", content type: \"e/f\", previous content type: \"c/d\" in t.conf:2",
+    ]);
+    assert_eq!(c.servers[0].level.types.as_ref().and_then(|t| t.get("x").cloned()), Some("e/f".into()));
+}
+
+#[test]
+fn duplicate_mime_types() {
+    let c = build_text("http { gzip_types text/html Text/CSS;\ngzip_types text/css a/b a/b; ssi_types a/b *; ssi_types a/b;\nserver { charset_types TEXT/HTML; location / { sub_filter_types x/y x/y * x/y; addition_types * text/html; } } }").unwrap();
+    assert_eq!(c.warnings, [
+        "duplicate MIME type \"text/html\" in t.conf:1",
+        "duplicate MIME type \"text/css\" in t.conf:2",
+        "duplicate MIME type \"a/b\" in t.conf:2",
+        "duplicate MIME type \"text/html\" in t.conf:3",
+        "duplicate MIME type \"x/y\" in t.conf:3",
+    ]);
+    let c = build_text("http { gzip_types text/css text/plain; ssi_types *; sub_filter_types text/xml; addition_types a/b; charset_types text/xml; }").unwrap();
+    assert_eq!(c.warnings, Vec::<String>::new());
 }
 
 #[test]
