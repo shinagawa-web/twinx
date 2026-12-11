@@ -17,6 +17,7 @@ impl Builder<'_> {
             for s in block.iter().filter(|s| s.name == "resolver" || s.name == "resolver_timeout") {
                 if s.name == "resolver" { self.resolver_noting(&s.args, &s.at).map_err(|e| format!("{e} in {}", s.at))?; } else { millis(&s.args[0]).map_err(|e| format!("{e} in {}", s.at))?; }
             }
+            self.obsolete.extend(super::upstream::balancing_redefined(block, false));
             let mut notes = self.notes();
             let plain = http_upstream(self.host, d, &mut notes, self.names_noted());
             self.keep(notes);

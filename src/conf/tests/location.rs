@@ -90,6 +90,16 @@ fn file_reading_directives() {
 }
 
 #[test]
+fn an_absolute_index_before_the_last_one_is_warned_about_as_nginx_does() {
+    let c = build_text("events { } http { index /a.html b.html /c.html; server {\nindex a.html /b.html; location / {\nindex /a /b /c; } } }").unwrap();
+    assert_eq!(c.warnings, [
+        "only the last index in \"index\" directive should be absolute in t.conf:1",
+        "only the last index in \"index\" directive should be absolute in t.conf:3",
+        "only the last index in \"index\" directive should be absolute in t.conf:3",
+    ]);
+}
+
+#[test]
 fn types() {
     let mime = include_str!("../../../conf/mime.types");
     let c = build_text(&format!("http {{ {mime} server {{ location /a {{ types {{ }} }} location /b {{ types {{ a/b X; }} types {{ c/d x y; }} }} }} }}")).unwrap();
@@ -162,6 +172,14 @@ fn types_referer_and_map_hashes() {
     let c = build_text("http { map_hash_max_size 1; map $uri $m { a 1; b 2; c 3; d 4; e 5; f 6; g 7; ~h 8; default 0; } server { } }").unwrap();
     assert_eq!(c.warnings, ["could not build optimal map_hash, you should increase either map_hash_max_size: 1 or map_hash_bucket_size: 64; ignoring map_hash_bucket_size"]);
     assert!(build_text("http { map_hash_max_size 1; map $uri $m { a 1; ~b 2; default 0; } server { } }").unwrap().warnings.is_empty());
+}
+
+#[test]
+fn a_server_name_with_a_slash_is_warned_about_as_nginx_does() {
+    let c = build_text("events { } http { server { server_name a.example/x\n~^/b$ c.example; } }").unwrap();
+    assert_eq!(c.warnings, ["server name \"a.example/x\" has suspicious symbols in t.conf:2", "server name \"~^/b$\" has suspicious symbols in t.conf:2"]);
+    let c = build_text("stream { server { listen 9000; proxy_pass 127.0.0.1:1;\nserver_name a.example/x b.example; } }").unwrap();
+    assert_eq!(c.warnings, ["server name \"a.example/x\" has suspicious symbols in t.conf:2"]);
 }
 
 #[test]
