@@ -686,9 +686,9 @@ impl Builder<'_> {
                 }
             }
             let conflict = stream_tls_conflict(&level.tls).filter(|_| used);
-            if let Some((_, error)) = conflict.clone().filter(|_| self.analysis) { self.stream_tls(ssl::Load::Refused { error }) }
-            if used && self.analysis { self.stream_tls(ssl::Load::Commands { commands: level.tls.conf_commands.clone(), protocols: level.tls.protocols }) }
-            if used && !self.analysis {
+            if let Some((_, error)) = conflict.clone().filter(|_| self.analysis && !self.loading) { self.stream_tls(ssl::Load::Refused { error }) }
+            if used && self.analysis && !self.loading { self.stream_tls(ssl::Load::Commands { commands: level.tls.conf_commands.clone(), protocols: level.tls.protocols }) }
+            if used && (!self.analysis || self.loading) {
                 let ocsp = level.tls.ocsp.map(|leaf| Ocsp { leaf, responder: level.tls.ocsp_responder.clone(), cache: level.tls.ocsp_cache.clone() });
                 let options = ssl::ServerOptions { verify: level.tls.verify > 0, sessions: ssl::SessionOptions { tickets: level.tls.tickets, cache: level.tls.session_cache.on, builtin: level.tls.session_cache.builtin, zone: level.tls.session_cache.shared.as_ref().map(|s| s.0.clone()), timeout: level.tls.session_timeout, early_data: false }, compress: level.tls.compress, ciphers: level.tls.ciphers.as_ref().map(|c| c.0.clone()), protocols: level.tls.protocols, prefer: level.tls.prefer, curves: level.tls.curves.clone(), crl: level.tls.crl.clone(), depth: level.tls.verify_depth, ocsp, ticket_keys: level.tls.ticket_keys.clone(), stapling: level.tls.stapling.0.then(|| level.tls.stapling.1.clone()), client_ca: level.tls.client_certificate.clone() };
                 let client_ca = level.tls.client_certificate.as_ref().filter(|_| level.tls.verify > 0);
@@ -698,7 +698,7 @@ impl Builder<'_> {
                 let named: Vec<(PathBuf, PathBuf)> = files.iter().cloned().chain(commanded("Certificate").into_iter().zip(commanded("PrivateKey"))).collect();
                 let server = ssl::ServerLoad { files, passwords: level.tls.password_file.clone(), named: Some(self.prefix.to_path_buf()), trust, options };
                 self.stream_tls(ssl::Load::Stream(Box::new(ssl::StreamLoad { index: servers.len(), alpn: level.tls.alpn.clone(), cache: level.tls.certificate_cache, commands: level.tls.conf_commands.clone(), dhparam: level.tls.dhparam.clone(), conflict, server })));
-                if certified && named.iter().any(|(c, k)| [c, k].iter().any(|p| p.to_string_lossy().contains('$'))) {
+                if certified && !self.analysis && named.iter().any(|(c, k)| [c, k].iter().any(|p| p.to_string_lossy().contains('$'))) {
                     let template = |p: &Path| crate::piece::template_with(&p.to_string_lossy(), &self.stream_maps).map_err(|n| format!("the value of ${n} is not known: twinx does not provide it in {}", d.at));
                     let pieces = named.iter().map(|(c, k)| Ok((template(c)?, template(k)?))).collect::<Result<Vec<_>, String>>();
                     match pieces {
@@ -936,7 +936,7 @@ impl Builder<'_> {
         if let Some(id) = p.proxy_tls.slot.filter(|_| ctx == SSRV) {
             let x = &p.proxy_tls;
             let keyless = x.files.0.as_ref().filter(|c| !c.is_empty() && x.files.1.is_none()).map(|_| x.certificate.clone());
-            let load = ssl::StreamClientLoad { commands: x.commands.clone(), protocols: x.protocols, fixed, keyless, password: x.files.2.clone(), verify: x.verify.clone(), ciphers: x.ciphers.clone(), reuse: x.reuse, server_name: x.server_name, analyzing: self.analysis };
+            let load = ssl::StreamClientLoad { commands: x.commands.clone(), protocols: x.protocols, fixed, keyless, password: x.files.2.clone(), verify: x.verify.clone(), ciphers: x.ciphers.clone(), reuse: x.reuse, server_name: x.server_name, analyzing: self.analysis && !self.loading };
             self.stream_tls(ssl::Load::StreamClient { load: Box::new(load), id });
         }
         Ok(p)
