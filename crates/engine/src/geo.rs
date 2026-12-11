@@ -66,6 +66,11 @@ pub fn net(s: &str) -> Option<Net> {
     Some(Net { addr: mapped(ip) & mask, len })
 }
 
+pub fn low_bits(s: &str, at: &str) -> Option<String> {
+    let ip = s.split_once('/').map_or(s, |(a, _)| a).parse::<IpAddr>().ok()?;
+    net(s).filter(|n| n.addr != mapped(ip)).map(|_| format!("low address bits of {s} are meaningless in {at}"))
+}
+
 fn v4(s: &str) -> Option<u128> {
     s.parse::<Ipv4Addr>().ok().map(|a| mapped(IpAddr::V4(a)))
 }

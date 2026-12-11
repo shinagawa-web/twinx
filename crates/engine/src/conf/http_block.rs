@@ -108,7 +108,7 @@ impl Builder<'_> {
         }
         block.iter().filter(|d| d.name.starts_with("geoip_") || ["geo", "map", "split_clients"].contains(&d.name.as_str())).try_for_each(|d| self.check(d, HTTP))?;
         let mut notes = self.notes();
-        let geoip = crate::geoip::parse(self.host.files(), block, &mut notes);
+        let geoip = crate::geoip::parse(self.host.files(), block, &mut notes, &mut self.obsolete);
         self.keep(notes);
         self.geoip = Some(geoip?);
         for d in block.iter().filter(|d| d.name == "geo") {

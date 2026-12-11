@@ -652,7 +652,7 @@ impl Builder<'_> {
         let remembering: Vec<_> = self.stream_groups.iter().filter(|g| !g.resolving.is_empty()).filter_map(|g| g.zone.as_ref().map(|(zone, _)| GroupLoad::Resolve { group: g.name.clone(), zone: zone.clone(), size: zones[zone] })).collect();
         for load in remembering { self.record_stream_group(load) }
         let mut notes = self.notes();
-        let geoip = crate::geoip::parse(self.host.files(), &block.iter().filter(|d| d.name.starts_with("geoip_") && stream_reads(d, STREAM)).cloned().collect::<Vec<_>>(), &mut notes);
+        let geoip = crate::geoip::parse(self.host.files(), &block.iter().filter(|d| d.name.starts_with("geoip_") && stream_reads(d, STREAM)).cloned().collect::<Vec<_>>(), &mut notes, &mut self.obsolete);
         self.keep(notes);
         let plain = StreamLevel { error_log: self.errors.clone(), ..StreamLevel::default() };
         let top = self.stream_level(block, STREAM, Context::Stream, plain)?;
@@ -889,7 +889,10 @@ impl Builder<'_> {
                     Err(name) => self.unimplemented_stream(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
                 },
                 "set_real_ip_from" => p.real_ip_from.extend(self.real_ip_from(d)?),
-                "allow" | "deny" => access.get_or_insert_default().push((access_net(&d.args[0]).map_err(at)?, d.name == "allow")),
+                "allow" | "deny" => {
+                    access.get_or_insert_default().push((access_net(&d.args[0]).map_err(at)?, d.name == "allow"));
+                    self.obsolete.extend(crate::geo::low_bits(&d.args[0], &d.at));
+                }
                 "map" | "geo" | "limit_conn_zone" => {}
                 "limit_conn" => {
                     let l = conns.get_or_insert_default();
