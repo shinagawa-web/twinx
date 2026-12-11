@@ -21,8 +21,8 @@ impl Net {
 
 #[derive(Debug, PartialEq)]
 enum Kind {
-    Nets(Vec<(Net, String)>),
-    Ranges(Vec<(u128, u128, String)>),
+    Nets(Vec<(bool, Net, String)>),
+    Ranges(Vec<(u128, u128, Arc<str>)>),
 }
 
 #[derive(Debug, PartialEq)]
@@ -106,7 +106,7 @@ impl Nets {
     }
 }
 
-type Chunks = std::collections::BTreeMap<u32, Vec<(u32, u32, String)>>;
+type Chunks = std::collections::BTreeMap<u32, Vec<(u32, u32, Arc<str>)>>;
 
 fn chunks(start: u32, end: u32) -> impl Iterator<Item = (u32, u32, u32)> {
     let mut n = Some(start);
@@ -119,6 +119,7 @@ fn chunks(start: u32, end: u32) -> impl Iterator<Item = (u32, u32, u32)> {
 }
 
 fn add_range(all: &mut Chunks, (start, end): (u32, u32), value: &str, net: &str, at: &str, warnings: &mut Vec<String>) -> Result<(), String> {
+    let shared: Arc<str> = value.into();
     for (h, s, e) in chunks(start, end) {
         let a = all.entry(h).or_default();
         let mut i = a.len();
@@ -128,27 +129,27 @@ fn add_range(all: &mut Chunks, (start, end): (u32, u32), value: &str, net: &str,
             let (rs, re) = (a[i].0, a[i].1);
             if e < rs { continue }
             if s > re {
-                a.insert(i + 1, (s, e, value.to_string()));
+                a.insert(i + 1, (s, e, shared.clone()));
             } else if s == rs && e == re {
                 warnings.push(format!("duplicate range \"{net}\", value: \"{value}\", old value: \"{}\" in {at}", a[i].2));
-                a[i].2 = value.to_string();
+                a[i].2 = shared.clone();
             } else if s > rs && e < re {
                 let old = a[i].2.clone();
-                a.insert(i + 1, (s, e, value.to_string()));
+                a.insert(i + 1, (s, e, shared.clone()));
                 a.insert(i + 2, (e + 1, re, old));
                 a[i].1 = s - 1;
             } else if s == rs && e < re {
-                a.insert(i, (s, e, value.to_string()));
+                a.insert(i, (s, e, shared.clone()));
                 a[i + 1].0 = e + 1;
             } else if s > rs && e == re {
-                a.insert(i + 1, (s, e, value.to_string()));
+                a.insert(i + 1, (s, e, shared.clone()));
                 a[i].1 = s - 1;
             } else {
                 return Err(format!("range \"{net}\" overlaps \"{}.{}.{}.{}-{}.{}.{}.{}\" in {at}", h >> 8, h & 0xff, rs >> 8, rs & 0xff, h >> 8, h & 0xff, re >> 8, re & 0xff));
             }
             break true
         };
-        if !placed { a.insert(0, (s, e, value.to_string())) }
+        if !placed { a.insert(0, (s, e, shared.clone())) }
     }
     Ok(())
 }
@@ -203,9 +204,16 @@ pub fn parse_in(names: &Names, args: &[String], block: &[Directive], at: &str, s
     }
     let base = |h: u32, low: u32| mapped(IpAddr::V4(Ipv4Addr::from(h << 16 | low)));
     geo.kind = if ranges {
-        Kind::Ranges(all.into_iter().flat_map(|(h, a)| a.into_iter().map(move |(s, e, v)| (base(h, s), base(h, e), v))).collect())
+        let mut merged: Vec<(u128, u128, Arc<str>)> = Vec::new();
+        for (start, end, v) in all.into_iter().flat_map(|(h, a)| a.into_iter().map(move |(s, e, v)| (base(h, s), base(h, e), v))) {
+            match merged.last_mut() {
+                Some(last) if last.1 + 1 == start && last.2 == v => last.1 = end,
+                _ => merged.push((start, end, v)),
+            }
+        }
+        Kind::Ranges(merged)
     } else {
-        Kind::Nets(nets.given.into_iter().flatten().map(|(k, v)| (k.1, v)).collect())
+        Kind::Nets(nets.given.into_iter().flatten().map(|((v6, n), v)| (v6, n, v)).collect())
     };
     Ok((name.to_ascii_lowercase(), geo))
 }
@@ -234,10 +242,13 @@ pub fn forwarded(mut addr: u128, mut xff: &str, proxies: &[Net], recursive: bool
 impl Geo {
     pub fn lookup(&self, addr: u128) -> String {
         let found = match &self.kind {
-            Kind::Nets(nets) => nets.iter().rev().filter(|e| e.0.holds(addr)).max_by_key(|e| e.0.len).map(|e| e.1.clone()),
+            Kind::Nets(nets) => {
+                let v6 = addr >> 32 != 0xffff;
+                nets.iter().filter(|e| e.0 == v6 && e.1.holds(addr)).max_by_key(|e| e.1.len).map(|e| e.2.clone())
+            }
             Kind::Ranges(ranges) => {
                 let addr = if addr >> 32 == 0xffff { addr } else { self::addr("") };
-                ranges.iter().rev().find(|e| e.0 <= addr && addr <= e.1).map(|e| e.2.clone())
+                ranges.get(ranges.partition_point(|e| e.1 < addr)).filter(|e| e.0 <= addr).map(|e| e.2.to_string())
             }
         };
         found.or_else(|| self.default.clone()).unwrap_or_default()

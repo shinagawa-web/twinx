@@ -92,6 +92,24 @@ mod tests {
     }
 
     #[test]
+    fn clients_look_only_at_networks_of_their_own_family() {
+        let g = geo(&["$g"], "::ffff:0.0.0.0/96 b; 0.0.0.0/0 a;").unwrap();
+        assert_eq!([at(&g, "192.0.2.1"), at(&g, "::ffff:192.0.2.1"), at(&g, "::ffff:0:1"), at(&g, "2001:db8::1")], ["a", "a", "a", ""]);
+        let g = geo(&["$g"], "default x; delete 0.0.0.0/0;").unwrap();
+        assert_eq!([at(&g, "192.0.2.1"), at(&g, "2001:db8::1")], ["", "x"]);
+        let g = geo(&["$g"], "::/0 six;").unwrap();
+        assert_eq!([at(&g, "192.0.2.1"), at(&g, "2001:db8::1")], ["", "six"]);
+    }
+
+    #[test]
+    fn wide_and_split_ranges_are_found_by_search() {
+        let g = geo(&["$g"], "ranges; 0.0.0.0-255.255.255.255 any;").unwrap();
+        assert_eq!([at(&g, "0.0.0.0"), at(&g, "10.1.2.3"), at(&g, "255.255.255.255"), at(&g, "2001:db8::1")], ["any", "any", "any", "any"]);
+        let g = geo(&["$g"], "ranges; default d; 10.0.0.0-10.255.255.255 a; 10.1.0.0-10.1.0.255 b;").unwrap();
+        assert_eq!([at(&g, "9.255.255.255"), at(&g, "10.0.0.1"), at(&g, "10.1.0.5"), at(&g, "10.1.1.0"), at(&g, "10.255.255.255"), at(&g, "11.0.0.0")], ["d", "a", "b", "a", "a", "d"]);
+    }
+
+    #[test]
     fn duplicate_and_missing_ranges_warn_as_nginx_does() {
         let (g, warnings) = warned("ranges;\ndefault a;\ndefault b;\n10.0.0.0-10.0.255.255 x;\n10.0.0.0-10.0.255.255 y;\n10.1.0.0-10.2.255.255 z;\n10.1.0.0-10.2.255.255 q;\ndelete 10.3.0.0-10.3.0.255;\ndelete 10.0.0.0-10.0.0.255;\n10.0.0.0-10.0.0.255 r;");
         assert_eq!(warnings, [
