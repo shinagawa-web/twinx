@@ -38,7 +38,7 @@ fn mail_servers_are_refused_as_nginx_refuses_them() {
     assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_session_cache shared:x; }"), "invalid session cache \"shared:x\" in t.conf:1");
     assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_session_cache shared:MAILSSL:1m; server { listen 127.0.0.1:8993; ssl_session_cache shared:MAILSSL:2m; } }"), "the size 2097152 of shared memory zone \"MAILSSL\" conflicts with already declared size 1048576 in t.conf:1");
     assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_session_tickets maybe; }"), "invalid value \"maybe\" in \"ssl_session_tickets\" directive, it must be \"on\" or \"off\" in t.conf:1");
-    assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_verify_client maybe; }"), "invalid value \"maybe\" in \"ssl_verify_client\" directive, it must be \"on\", \"off\", \"optional\" or \"optional_no_ca\" in t.conf:1");
+    assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_verify_client maybe; }"), "invalid value \"maybe\" in t.conf:1");
     assert_eq!(err("mail { auth_http 127.0.0.1:80; max_errors x; }"), "invalid number in t.conf:1");
     assert_eq!(build_text("mail { auth_http 127.0.0.1:80; max_errors 2; server { listen 127.0.0.1:8025; protocol smtp; } }").unwrap().mail[0].max_errors, 2);
     assert_eq!(err("mail { auth_http 127.0.0.1:80; auth_http_pass_client_cert maybe; }"), "invalid value \"maybe\" in \"auth_http_pass_client_cert\" directive, it must be \"on\" or \"off\" in t.conf:1");

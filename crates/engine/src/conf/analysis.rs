@@ -80,12 +80,7 @@ pub fn dropped_arrays(block: &[Directive]) -> Vec<(String, String)> {
     fn walk(kind: &str, block: &[Directive], around: &[(String, &Directive)], mode: Mode, out: &mut Vec<(String, String)>) {
         let key = |d: &Directive| if kind.ends_with("_param") { d.args[0].clone() } else { d.args[0].to_lowercase() };
         let inherit = format!("{kind}_inherit");
-        let mode = match block.iter().rev().find(|d| d.name == inherit).map(|d| d.args[0].as_str()) {
-            Some("off") => Mode::Off,
-            Some("merge") => Mode::Merge,
-            Some("on") => Mode::On,
-            _ => mode,
-        };
+        let mode = block.iter().rev().find(|d| d.name == inherit).and_then(|d| crate::units::word(&d.args[0], &[("on", Mode::On), ("off", Mode::Off), ("merge", Mode::Merge)]).ok()).unwrap_or(mode);
         let own: Vec<(String, &Directive)> = block.iter().filter(|d| d.name == kind && !d.args.is_empty()).map(|d| (key(d), d)).collect();
         let here: Vec<(String, &Directive)> = match (mode, own.is_empty()) {
             (Mode::Merge, _) => around.iter().cloned().chain(own).collect(),

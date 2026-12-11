@@ -127,7 +127,7 @@ impl Builder<'_> {
             "proxy_force_ranges" => level.proxy_force_ranges = flag(d).map_err(at)?,
             "proxy_request_buffering" => level.proxy_request_buffering = flag(d).map_err(at)?,
             "proxy_http_version" => {
-                let version = ["1.0", "1.1", "2"].iter().position(|v| *v == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"proxy_http_version\" directive, it must be \"1.0\", \"1.1\" or \"2\"", d.args[0])))?;
+                let version = crate::units::word(&d.args[0], &[("1.0", 0), ("1.1", 1), ("2", 2)]).map_err(at)?;
                 (level.proxy_http_11, level.proxy_h2) = (version > 0, version == 2);
             }
             "proxy_bind" => level.proxy_bind = proxy_bind(&self.names, &d.args).map_err(at)?,

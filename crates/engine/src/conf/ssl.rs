@@ -101,8 +101,7 @@ pub const SSL_NOTES: &[(&str, &str, &str)] = &[
 ];
 
 pub fn verify_client(value: &str) -> Result<u8, String> {
-    let i = ["off", "on", "optional", "optional_no_ca"].iter().position(|v| *v == value);
-    i.map(|i| i as u8).ok_or_else(|| format!("invalid value \"{value}\" in \"ssl_verify_client\" directive, it must be \"on\", \"off\", \"optional\" or \"optional_no_ca\""))
+    crate::units::word(value, &[("off", 0), ("on", 1), ("optional", 2), ("optional_no_ca", 3)])
 }
 
 pub fn ssl_to(name: &str) -> Option<(usize, &str)> {
@@ -218,7 +217,7 @@ impl Builder<'_> {
             "ssl_early_data" => level.ssl_sessions.early_data = flag(d).map_err(at)?,
             "ssl_password_file" => level.ssl_password_file = Some(self.path(&d.args[0])),
             "ssl_verify_client" => level.ssl_verify_client = verify_client(&d.args[0]).map_err(at)?,
-            "ssl_ocsp" => level.ssl_ocsp = [("off", None), ("on", Some(false)), ("leaf", Some(true))].into_iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"ssl_ocsp\" directive, it must be \"on\", \"off\" or \"leaf\"", d.args[0])))?.1,
+            "ssl_ocsp" => level.ssl_ocsp = crate::units::word(&d.args[0], &[("off", None), ("on", Some(false)), ("leaf", Some(true))]).map_err(at)?,
             "ssl_ocsp_responder" | "ssl_stapling_responder" => {
                 let url = Some(d.args[0].clone());
                 if d.name == "ssl_ocsp_responder" { level.ssl_ocsp_responder = url } else { level.ssl_stapling_responder = url }

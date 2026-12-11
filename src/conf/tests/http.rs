@@ -30,7 +30,7 @@ fn headers_inherited() {
     let [m, o, n] = [0, 1, 2].map(|i| names(&c.servers[0].locations[i].level));
     assert_eq!((m.0.as_str(), m.1.as_str(), o.0.as_str(), o.1.as_str(), n.0.as_str(), n.1.as_str()), ("AB", "U", "", "T", "B", "T"));
     assert_eq!(c.servers[0].locations[0].level.add_inherit, [Inherit::Merge, Inherit::On]);
-    assert_eq!(build_text("http { add_header_inherit yes; }").unwrap_err(), "invalid value \"yes\" in \"add_header_inherit\" directive, it must be \"on\", \"off\" or \"merge\" in t.conf:1");
+    assert_eq!(build_text("http { add_header_inherit yes; }").unwrap_err(), "invalid value \"yes\" in t.conf:1");
 }
 
 #[test]
@@ -96,7 +96,7 @@ fn lingering_close() {
     let l = &c.servers[0].locations;
     assert_eq!((l[0].level.lingering_close, l[1].level.lingering_close, c.servers[1].level.lingering_close), (Some(false), Some(true), None));
     assert_eq!(build_text("http { server { } }").unwrap().servers[0].level.lingering_close, Some(false));
-    assert_eq!(build_text("http { lingering_close yes; }").unwrap_err(), "invalid value \"yes\" in \"lingering_close\" directive, it must be \"off\", \"on\" or \"always\" in t.conf:1");
+    assert_eq!(build_text("http { lingering_close yes; }").unwrap_err(), "invalid value \"yes\" in t.conf:1");
 }
 
 #[test]
@@ -354,4 +354,21 @@ fn bitmask_values_are_read_without_case_as_nginx_does() {
         let bad = line.split_whitespace().nth(1).unwrap().trim_end_matches(';');
         assert_eq!(build_text(&format!("http {{\n{line}\n}}")).unwrap_err(), format!("invalid value \"{bad}\" in t.conf:2"), "{line}");
     }
+}
+
+#[test]
+fn flag_and_enum_values_are_read_without_case_as_nginx_does() {
+    let read = |lines: &str| build_text(&format!("http {{ server {{ listen 127.0.0.1:8080; location / {{ {lines} }} }} }}")).map(|c| c.servers[0].locations[0].level.clone()).unwrap();
+    let lines = "sendfile ON; gzip On; gzip_static Always; proxy_buffering OFF; server_tokens OFF; lingering_close ALWAYS; if_modified_since Before; add_header_inherit Merge; add_trailer_inherit OFF; satisfy Any; limit_req_log_level Notice; limit_conn_log_level WARN; autoindex_format JSONP; userid V1; client_body_in_file_only Clean; proxy_http_version 1.0;";
+    let (upper, lower) = (read(lines), read(&lines.to_ascii_lowercase()));
+    let fields = |l: &Level| (l.sendfile, l.gzip, l.gzip_static, l.proxy_buffering, l.server_tokens, l.lingering_close, l.if_modified_since, l.satisfy_any, l.limit_req_log_level, l.limit_conn_log_level, l.body_in_file_only, l.body_clean);
+    assert_eq!(fields(&upper), (true, true, Some(true), false, false, Some(true), Some(true), true, 2, 3, true, true));
+    assert_eq!((upper.proxy_http_11, lower.proxy_http_11), (false, false));
+    assert_eq!(fields(&upper), fields(&lower));
+    assert_eq!((&upper.add_inherit, &upper.autoindex_format, &upper.userid), (&lower.add_inherit, &lower.autoindex_format, &lower.userid));
+    assert_ne!(upper.add_inherit, read("").add_inherit);
+    assert_ne!(upper.autoindex_format, read("").autoindex_format);
+    assert_eq!(build_text("http { sendfile Yes; }").unwrap_err(), "invalid value \"Yes\" in \"sendfile\" directive, it must be \"on\" or \"off\" in t.conf:1");
+    assert_eq!(build_text("http { satisfy Some; }").unwrap_err(), "invalid value \"Some\" in t.conf:1");
+    assert_eq!(build_text("http { server_tokens Built; }").unwrap_err(), "invalid value \"Built\" in t.conf:1");
 }
