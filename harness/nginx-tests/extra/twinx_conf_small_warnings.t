@@ -21,6 +21,7 @@ my $t = Test::Nginx->new()
 my $twinx = $Test::Nginx::NGINX =~ m!(^|/)twinx$!;
 
 $t->write_file('error.log', '');
+mkdir $t->testdir() . '/logs';
 
 my $absolute = 'only the last index in "index" directive should be absolute';
 my $redefined = 'load balancing method redefined';
@@ -111,7 +112,9 @@ $t->plan(@cases * @ways);
 for my $case (@cases) {
 	my ($name, $conf, $want) = @$case;
 	for my $way (@ways) {
-		is(said($t, $conf, $way), join("\n", @$want, 'ok'), "$way, $name");
+		my $got = said($t, $conf, $way);
+		(my $shown = $got) =~ s/\n/ | /g;
+		is($got, join("\n", @$want, 'ok'), "$way, $name: $shown");
 	}
 }
 
