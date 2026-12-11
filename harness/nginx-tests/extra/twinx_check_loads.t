@@ -50,16 +50,35 @@ sub failed {
 	return $said;
 }
 
+my $all = [qw/ http stream mail /];
+my $tls = [qw/ http stream /];
+
 my @cases = (
-	'loaded', 'ssl_certificate cert.pem; ssl_certificate_key cert.key;', 'ok',
-	'missing certificate', 'ssl_certificate nosuch.pem; ssl_certificate_key cert.key;',
+	'loaded', $all, 'ssl_certificate cert.pem; ssl_certificate_key cert.key;', 'ok',
+	'missing certificate', $all, 'ssl_certificate nosuch.pem; ssl_certificate_key cert.key;',
 	'emerg cannot load certificate "D/nosuch.pem": ' . failed($missing, 'nosuch.pem'),
-	'missing key', 'ssl_certificate cert.pem; ssl_certificate_key nosuch.key;',
+	'missing key', $all, 'ssl_certificate cert.pem; ssl_certificate_key nosuch.key;',
 	'emerg cannot load certificate key "D/nosuch.key": ' . failed($missing, 'nosuch.key'),
+	'missing client CA', $all, 'ssl_certificate cert.pem; ssl_certificate_key cert.key;'
+	. ' ssl_verify_client on; ssl_client_certificate nosuch.crt;',
+	'emerg cannot load certificate "D/nosuch.crt": ' . failed($missing, 'nosuch.crt'),
+	'missing CRL', $all, 'ssl_certificate cert.pem; ssl_certificate_key cert.key;'
+	. ' ssl_verify_client on; ssl_client_certificate cert.pem; ssl_crl nosuch.crl;',
+	'emerg cannot load CRL "D/nosuch.crl": ' . failed($missing, 'nosuch.crl'),
+	'missing stapling file', $tls, 'ssl_certificate cert.pem; ssl_certificate_key cert.key;'
+	. ' ssl_stapling on; ssl_stapling_file nosuch.der;',
+	'emerg BIO_new_file("D/nosuch.der") failed (SSL: error:80000002:system library::'
+	. 'No such file or directory:calling fopen(D/nosuch.der, rb)'
+	. ' error:10000080:BIO routines::no such file)',
+	'missing ssl_conf_command certificate', $all, 'ssl_certificate cert.pem; ssl_certificate_key cert.key;'
+	. ' ssl_conf_command Certificate nosuch.pem;',
+	qr{^emerg \QSSL_CONF_cmd("Certificate", "D/nosuch.pem") failed (SSL: error:80000002:system library::No such file or directory:calling fopen(D/nosuch.pem, r)\E},
+	'rejecting with a missing ticket key', $tls, 'ssl_reject_handshake on; ssl_session_ticket_key nosuch.key;',
+	'emerg open() "D/nosuch.key" failed (2: No such file or directory)',
 );
 
 push @cases,
-	'unreadable key', 'ssl_certificate cert.pem; ssl_certificate_key locked.key;',
+	'unreadable key', $all, 'ssl_certificate cert.pem; ssl_certificate_key locked.key;',
 	'emerg cannot load certificate key "D/locked.key": ' . failed($denied, 'locked.key')
 	if $> != 0;
 
@@ -70,19 +89,39 @@ my %blocks = (
 		. ' listen 127.0.0.1:8993 ssl; protocol imap; CONF } }',
 );
 
+my $plain_mail = 'mail { auth_http 127.0.0.1:8080/mail/auth;'
+	. ' ssl_certificate nosuch.pem; ssl_certificate_key nosuch.key;'
+	. ' server { listen 127.0.0.1:8143; protocol imap; } }';
+
 my @ways = $twinx ? ('-t', 'check', 'check --offline') : ('-t');
 
-$t->plan(@cases / 3 * 3 * @ways);
+my $runs = 0;
+for (my $i = 0; $i < @cases; $i += 4) {
+	$runs += @{$cases[$i + 1]};
+}
+
+$t->plan(($runs + 1) * @ways);
 
 for my $module ('http', 'stream', 'mail') {
-	for (my $i = 0; $i < @cases; $i += 3) {
-		my ($name, $conf, $want) = @cases[$i .. $i + 2];
+	for (my $i = 0; $i < @cases; $i += 4) {
+		my ($name, $modules, $conf, $want) = @cases[$i .. $i + 3];
+		next unless grep { $_ eq $module } @$modules;
 		(my $block = $blocks{$module}) =~ s/CONF/$conf/;
 		for my $way (@ways) {
-			my $expected = $way eq 'check --offline' ? 'ok' : $want;
-			is(said($t, $block, $way), $expected, "$module $way, $name");
+			my $got = said($t, $block, $way);
+			if ($way eq 'check --offline') {
+				is($got, 'ok', "$module $way, $name");
+			} elsif (ref $want) {
+				like($got, $want, "$module $way, $name");
+			} else {
+				is($got, $want, "$module $way, $name");
+			}
 		}
 	}
+}
+
+for my $way (@ways) {
+	is(said($t, $plain_mail, $way), 'ok', "mail $way, certificates without TLS are not loaded");
 }
 
 sub said {

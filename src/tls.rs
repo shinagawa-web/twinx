@@ -93,12 +93,38 @@ fn bio_failed(path: &Path, e: &std::io::Error) -> String {
 }
 
 fn fopen_failed(path: &Path, e: &std::io::Error) -> Option<String> {
+    fopen_failed_in(path, "r", e)
+}
+
+fn fopen_failed_in(path: &Path, mode: &str, e: &std::io::Error) -> Option<String> {
     let f = path.display();
     match e.kind() {
-        std::io::ErrorKind::NotFound => Some(format!("error:80000002:system library::No such file or directory:calling fopen({f}, r) error:10000080:BIO routines::no such file")),
-        std::io::ErrorKind::PermissionDenied => Some(format!("error:8000000D:system library::Permission denied:calling fopen({f}, r) error:10080002:BIO routines::system lib")),
+        std::io::ErrorKind::NotFound => Some(format!("error:80000002:system library::No such file or directory:calling fopen({f}, {mode}) error:10000080:BIO routines::no such file")),
+        std::io::ErrorKind::PermissionDenied => Some(format!("error:8000000D:system library::Permission denied:calling fopen({f}, {mode}) error:10080002:BIO routines::system lib")),
         _ => None,
     }
+}
+
+pub fn conf_command_files(files: &[Vec<PathBuf>; 2]) -> Result<(), String> {
+    for (command, list) in ["Certificate", "PrivateKey"].into_iter().zip(files) {
+        for file in list {
+            if let Err(e) = std::fs::File::open(file) {
+                let ssl = fopen_failed(file, &e).map_or_else(String::new, |ssl| format!(" (SSL: {ssl})"));
+                return Err(format!("SSL_CONF_cmd(\"{command}\", \"{}\") failed{ssl}", file.display()))
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn certless(trust: &[&Path], options: &Options) -> Result<(), String> {
+    if options.verify { ca_names(options.client_ca.as_deref())?; }
+    trust.iter().try_for_each(|p| trusted(p).map(drop))?;
+    options.crl.as_deref().map(crls).transpose().map(drop)
+}
+
+pub fn certless_tickets(options: &Options) -> Result<(), String> {
+    options.ticket_keys.iter().try_for_each(|f| TicketKey::load(f).map(drop))
 }
 
 fn private_key(key: &Path, passwords: Option<&Path>, kept: bool) -> Result<(Key, bool), String> {
@@ -214,13 +240,13 @@ impl CertCache {
 }
 
 fn trusted(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
-    let pem = read(path, true).map_err(|_| format!("cannot load certificate \"{}\": BIO_new_file() failed", path.display()))?;
+    let pem = read(path, true).map_err(|e| format!("cannot load certificate \"{}\": {}", path.display(), bio_failed(path, &e)))?;
     let certs = certificates(&pem).filter(|c| !c.is_empty());
     certs.ok_or_else(|| format!("cannot load certificate \"{}\": PEM_read_bio_X509_AUX() failed", path.display()))
 }
 
 fn crls(path: &Path) -> Result<Arc<[Crl]>, String> {
-    let pem = read(path, true).map_err(|_| format!("cannot load CRL \"{}\": BIO_new_file() failed", path.display()))?;
+    let pem = read(path, true).map_err(|e| format!("cannot load CRL \"{}\": {}", path.display(), bio_failed(path, &e)))?;
     let crls: Option<Vec<Crl>> = CertificateRevocationListDer::pem_slice_iter(&pem).map(|c| c.ok().and_then(|c| Crl::load(&c))).collect();
     crls.filter(|c| !c.is_empty()).map(Arc::from).ok_or_else(|| format!("cannot load CRL \"{}\": PEM_read_bio_X509_CRL() failed", path.display()))
 }
@@ -572,7 +598,7 @@ struct TicketKey {
 
 impl TicketKey {
     fn load(file: &Path) -> Result<TicketKey, String> {
-        let data = std::fs::read(file).map_err(|e| format!("open() \"{}\" failed ({e})", file.display()))?;
+        let data = std::fs::read(file).map_err(|e| crate::spool::failed("open()", file, &e))?;
         let (alg, key) = match data.len() { 48 => (&ring::aead::AES_128_GCM, &data[16..32]), 80 => (&ring::aead::AES_256_GCM, &data[48..]), _ => return Err(format!("\"{}\" must be 48 or 80 bytes", file.display())) };
         Ok(TicketKey { name: data[..16].try_into().map_err(|_| "short")?, key: ring::aead::LessSafeKey::new(ring::aead::UnboundKey::new(alg, key).map_err(|_| "bad key")?) })
     }
@@ -671,7 +697,10 @@ struct Staple {
 impl Staple {
     fn new(key: &rustls::sign::CertifiedKey, stapling: &Stapling, trusted: &[CertificateDer<'static>]) -> Result<Option<Arc<Staple>>, String> {
         if let Some(file) = &stapling.file {
-            let response = std::fs::read(file).map_err(|e| format!("BIO_new_file(\"{}\") failed ({e})", file.display()))?;
+            let response = std::fs::read(file).map_err(|e| match fopen_failed_in(file, "rb", &e) {
+                Some(ssl) => format!("BIO_new_file(\"{}\") failed (SSL: {ssl})", file.display()),
+                None => format!("BIO_new_file(\"{}\") failed", file.display()),
+            })?;
             let stapled = Arc::new(rustls::sign::CertifiedKey { ocsp: Some(response), ..key.clone() });
             return Ok(Some(Arc::new(Staple { source: None, verify: false, state: Mutex::new((Some((stapled, i64::MAX)), i64::MAX, false)) })));
         }
@@ -2020,7 +2049,8 @@ zj0EAwIDSQAwRgIhAKrH2gSMjnYnNwAuqh5X34wyu2L1YI9k8XkzT+cGx1t6AiEA
         assert_eq!(v.check(&der(END), &[der(INT)], &name("int")).unwrap_err().to_string(), "unexpected error: upstream SSL certificate does not match \"int\"");
         assert!(v.check(&der(END), &[der(INT)], &name("127.0.0.1")).is_err());
         assert!(verify(None, Some(&dir.join("none")), 1).unwrap_err().starts_with("cannot load CRL \""));
-        assert!(verify(Some(&dir.join("none")), None, 1).unwrap_err().ends_with("\": BIO_new_file() failed"));
+        let none = dir.join("none").display().to_string();
+        assert!(verify(Some(&dir.join("none")), None, 1).unwrap_err().ends_with(&format!("\": BIO_new_file() failed (SSL: error:80000002:system library::No such file or directory:calling fopen({none}, r) error:10000080:BIO routines::no such file)")));
         std::fs::write(dir.join("empty"), "").unwrap();
         std::fs::write(dir.join("broken"), "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n").unwrap();
         std::fs::write(dir.join("broken.crl"), "-----BEGIN X509 CRL-----\nAAAA\n-----END X509 CRL-----\n").unwrap();

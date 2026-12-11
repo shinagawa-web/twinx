@@ -108,7 +108,7 @@ impl Builder<'_> {
                 if !self.analysis { return Err(format!("{what} in {at}")) }
                 if ssl_at.is_some() || starttls.is_some() { self.note_refusal(at, what.clone(), what, all_read) }
             }
-            if !l.certificates.is_empty() && (!self.analysis || self.loading) {
+            if !l.certificates.is_empty() && (ssl_at.is_some() || starttls.is_some()) && (!self.analysis || self.loading) {
                 let keys = &l.keys;
                 let files: Vec<(PathBuf, PathBuf)> = l.certificates.iter().zip(keys).map(|(c, k)| (c.0.clone(), k.clone())).collect();
                 let client_ca = l.client_certificate.as_ref().filter(|_| l.verify > 0);

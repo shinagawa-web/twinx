@@ -1169,7 +1169,7 @@ impl Builder<'_> {
         let checked = self.analysis.then(|| ssl::check_client(&load));
         self.clients.push(matches!(checked, Some(Ok(true))));
         s.tls_id = Some(id);
-        let phase = if matches!(checked, Some(Ok(_))) { journal::Phase::Directive } else { journal::Phase::BlockEnd(journal::Block::Http) };
+        let phase = if matches!(checked, Some(Ok(_))) && !self.loading { journal::Phase::Directive } else { journal::Phase::BlockEnd(journal::Block::Http) };
         self.journal.push(journal::Event::Load(phase, journal::Load::Tls(ssl::Load::Client { load: Box::new(load), id, after })));
     }
 

@@ -106,7 +106,7 @@ out. A file without an http, events, stream or mail block is read as what an
 http block holds, as a site file of conf.d is, or as what a server block holds
 if it has only locations and other directives of a server.
 
-  --offline      load no TLS file and list each as not loaded instead
+  --offline      load no TLS file; in http, each is listed as not loaded
 
 The exit status is 0 when it reads to the end, 1 when nginx would refuse the
 configuration or the file cannot be read, and 2 when it is not given one file.";
@@ -750,6 +750,7 @@ fn check(list: &[String]) -> i32 {
         Some((first, rest)) if first == "--offline" => (true, rest),
         _ => (false, list),
     };
+    if list.first().is_some_and(|a| a == "-h" || a == "--help") { to_stdout(&format!("{CHECK_USAGE}\n")); return 0 }
     let [file] = list else { to_stderr(&format!("{}\nrun \"twinx check -h\" for more\n", CHECK_USAGE.lines().next().unwrap_or_default())); return 2 };
     let file = PathBuf::from(file);
     let report = match read_main(&file) {
@@ -1219,7 +1220,15 @@ mod tests {
             let denied = format!("cannot load certificate key \"{d}/locked.key\": BIO_new_file() failed (SSL: error:8000000D:system library::Permission denied:calling fopen({d}/locked.key, r) error:10080002:BIO routines::system lib)");
             assert_eq!(checked("locked.conf", text, false), (1, Some(denied), Vec::new()));
         }
+        let plain_mail = "mail {\nauth_http 127.0.0.1:1;\nssl_certificate none.pem;\nssl_certificate_key none.key;\nserver {\nlisten 127.0.0.1:8143;\nprotocol imap;\n}\n}\n";
+        assert_eq!(checked("plain-mail.conf", plain_mail, false), (0, None, Vec::new()));
+        let rejecting = "server {\nlisten 127.0.0.1:8443 ssl default_server;\nssl_reject_handshake on;\nssl_session_ticket_key none.key;\n}\n";
+        assert_eq!(checked("rejecting.conf", rejecting, false), (1, Some(format!("open() \"{d}/none.key\" failed (2: No such file or directory)")), Vec::new()));
+        let ordered = "server {\nlisten 127.0.0.1:8443 ssl;\nssl_certificate none.pem;\nssl_certificate_key k.pem;\n}\nserver {\nlisten 127.0.0.1:8444;\nlocation / {\nproxy_pass https://127.0.0.1:8445;\nproxy_ssl_certificate none2.pem;\nproxy_ssl_certificate_key k.pem;\n}\n}\n";
+        let (status, error, _) = checked("ordered.conf", ordered, false);
+        assert_eq!((status, error), (1, Some(format!("cannot load certificate \"{d}/none.pem\": {}", missing("none.pem")))));
         assert_eq!(check(&strings(&["--offline"])), 2);
+        assert_eq!(check(&strings(&["--offline", "-h"])), 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
