@@ -20,6 +20,7 @@ mod tests {
     #[test]
     fn formats() {
         assert_eq!(Format::parse("jsonp"), Ok(Format::Jsonp));
-        assert_eq!(Format::parse("JSON").unwrap_err(), "invalid value \"JSON\"");
+        assert_eq!(Format::parse("JSON"), Ok(Format::Json));
+        assert_eq!(Format::parse("Jsonx").unwrap_err(), "invalid value \"Jsonx\"");
     }
 }
