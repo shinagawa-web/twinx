@@ -80,7 +80,7 @@ fn family(ctx: Context) -> Context {
 fn served(main: &[Directive], dir: &Path) {
     let Ok(mut read) = read(main, dir, &Offline, None) else { return };
     let journal = std::mem::take(&mut read.journal);
-    drop(crate::conf::journal::check(journal, read.error.clone(), &Offline, &mut Vec::new()));
+    drop(crate::conf::journal::check(journal, read.error.clone(), &Offline, &mut Vec::new(), None));
     drop(build_read(read, &Default::default()));
 }
 

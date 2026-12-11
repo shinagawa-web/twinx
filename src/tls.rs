@@ -81,8 +81,24 @@ fn certificates(pem: &[u8]) -> Option<Vec<CertificateDer<'static>>> {
 }
 
 fn chain(cert: &Path, kept: bool) -> Result<Vec<CertificateDer<'static>>, String> {
-    let chain = read(cert, kept).ok().and_then(|pem| certificates(&pem)).filter(|c| !c.is_empty());
-    chain.ok_or_else(|| format!("cannot load certificate \"{}\"", cert.display()))
+    let pem = read(cert, kept).map_err(|e| format!("cannot load certificate \"{}\": {}", cert.display(), bio_failed(cert, &e)))?;
+    certificates(&pem).filter(|c| !c.is_empty()).ok_or_else(|| format!("cannot load certificate \"{}\"", cert.display()))
+}
+
+fn bio_failed(path: &Path, e: &std::io::Error) -> String {
+    match fopen_failed(path, e) {
+        Some(ssl) => format!("BIO_new_file() failed (SSL: {ssl})"),
+        None => "BIO_new_file() failed".to_string(),
+    }
+}
+
+fn fopen_failed(path: &Path, e: &std::io::Error) -> Option<String> {
+    let f = path.display();
+    match e.kind() {
+        std::io::ErrorKind::NotFound => Some(format!("error:80000002:system library::No such file or directory:calling fopen({f}, r) error:10000080:BIO routines::no such file")),
+        std::io::ErrorKind::PermissionDenied => Some(format!("error:8000000D:system library::Permission denied:calling fopen({f}, r) error:10080002:BIO routines::system lib")),
+        _ => None,
+    }
 }
 
 fn private_key(key: &Path, passwords: Option<&Path>, kept: bool) -> Result<(Key, bool), String> {
@@ -96,7 +112,9 @@ fn private_key(key: &Path, passwords: Option<&Path>, kept: bool) -> Result<(Key,
         return Ok((Key::Signing(Arc::new(signing)), asked));
     }
     let passwords = passwords.unwrap_or_default();
-    let text = String::from_utf8(read(&stored(key), kept).unwrap_or_default()).unwrap_or_default();
+    let path = stored(key);
+    let text = read(&path, kept).map_err(|e| format!("cannot load certificate key \"{}\": {}", key.display(), bio_failed(&path, &e)))?;
+    let text = String::from_utf8(text).unwrap_or_default();
     let encrypted = pkcs8::der::Document::from_pem(&text).ok().filter(|(label, _)| *label == "ENCRYPTED PRIVATE KEY").map(|(_, doc)| doc);
     let decrypt = |doc: &pkcs8::der::Document| passwords.lines().find_map(|p| pkcs8::EncryptedPrivateKeyInfoRef::try_from(doc.as_bytes()).ok()?.decrypt(p).ok());
     let found = match &encrypted { Some(doc) => decrypt(doc).map(|d| PrivateKeyDer::Pkcs8(d.as_bytes().to_vec().into())), None => PrivateKeyDer::from_pem_slice(text.as_bytes()).ok() };
@@ -934,14 +952,9 @@ fn name(name: &x509_parser::x509::X509Name, legacy: bool) -> String {
 }
 
 pub fn dhparam(file: &Path) -> Result<(), String> {
-    let text = std::fs::read(file).map_err(|e| {
-        let f = file.display();
-        let ssl = match e.kind() {
-            std::io::ErrorKind::NotFound => format!("error:80000002:system library::No such file or directory:calling fopen({f}, r) error:10000080:BIO routines::no such file"),
-            std::io::ErrorKind::PermissionDenied => format!("error:8000000D:system library::Permission denied:calling fopen({f}, r) error:10080002:BIO routines::system lib"),
-            _ => return format!("BIO_new_file(\"{f}\") failed"),
-        };
-        format!("BIO_new_file(\"{f}\") failed (SSL: {ssl})")
+    let text = std::fs::read(file).map_err(|e| match fopen_failed(file, &e) {
+        Some(ssl) => format!("BIO_new_file(\"{}\") failed (SSL: {ssl})", file.display()),
+        None => format!("BIO_new_file(\"{}\") failed", file.display()),
     })?;
     let text = String::from_utf8_lossy(&text);
     let read = |e: &str| format!("PEM_read_bio_DHparams(\"{}\") failed (SSL: {e})", file.display());
@@ -2035,7 +2048,8 @@ zj0EAwIDSQAwRgIhAKrH2gSMjnYnNwAuqh5X34wyu2L1YI9k8XkzT+cGx1t6AiEA
     fn loads_certificates() {
         let dir = dir();
         assert_eq!(load(&dir.join("c.pem"), &dir.join("k.pem"), None, false).unwrap().0.len(), 1);
-        assert_eq!(load(&dir.join("none"), &dir.join("k.pem"), None, false).unwrap_err(), format!("cannot load certificate \"{}\"", dir.join("none").display()));
+        let none = dir.join("none");
+        assert_eq!(load(&none, &dir.join("k.pem"), None, false).unwrap_err(), format!("cannot load certificate \"{0}\": BIO_new_file() failed (SSL: error:80000002:system library::No such file or directory:calling fopen({0}, r) error:10000080:BIO routines::no such file)", none.display()));
         assert_eq!(load(&dir.join("c.pem"), &dir.join("c.pem"), None, false).unwrap_err(), format!("cannot load certificate key \"{}\"", dir.join("c.pem").display()));
         assert!(load(&dir.join("c.pem"), &dir.join("k.pem"), Some(&dir.join("none")), false).unwrap_err().starts_with("open() "));
         assert_eq!(trusted(&dir.join("c.pem")).unwrap().len(), 1);

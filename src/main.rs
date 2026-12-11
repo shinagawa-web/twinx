@@ -74,7 +74,7 @@ const CONFIGURE: &str = "--with-http_ssl_module --with-http_v2_module --with-htt
 const TLS_LIBRARY: &str = "built with TLS by rustls, compatible with OpenSSL 3.5.7\nTLS SNI support enabled";
 
 const USAGE: &str = "usage: twinx [-h] [-v|-V] [-t|-T] [-q] [-s signal] [-p prefix] [-c filename] [-e filename] [-g directives]
-       twinx check <file>
+       twinx check [--offline] <file>
        twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...]
 
 Commands:
@@ -95,15 +95,18 @@ Options, as nginx's:
 
 Run \"twinx check -h\" or \"twinx explain -h\" for more.";
 
-const CHECK_USAGE: &str = "usage: twinx check <file>
+const CHECK_USAGE: &str = "usage: twinx check [--offline] <file>
 
-Reads <file> as nginx 1.30.6 would, without creating, resolving or loading
-anything it names. It stops where nginx would refuse the configuration, with
-nginx's own message, and otherwise says what it read and lists, one line each
-with the file and line, what twinx leaves out. A file without an http,
-events, stream or mail block is read as what an http block holds, as a site
-file of conf.d is, or as what a server block holds if it has only locations and
-other directives of a server.
+Reads <file> as nginx 1.30.6 would, and loads the certificates, keys and other
+TLS files that nginx -t loads at start, without creating anything it names,
+such as log files, temporary directories or shared memory. It stops where nginx
+would refuse the configuration, with nginx's own message, and otherwise says
+what it read and lists, one line each with the file and line, what twinx leaves
+out. A file without an http, events, stream or mail block is read as what an
+http block holds, as a site file of conf.d is, or as what a server block holds
+if it has only locations and other directives of a server.
+
+  --offline      load no TLS file and list each as not loaded instead
 
 The exit status is 0 when it reads to the end, 1 when nginx would refuse the
 configuration or the file cannot be read, and 2 when it is not given one file.";
@@ -743,10 +746,15 @@ fn command(list: &[String]) {
 
 fn check(list: &[String]) -> i32 {
     if list.first().is_some_and(|a| a == "-h" || a == "--help") { to_stdout(&format!("{CHECK_USAGE}\n")); return 0 }
+    let (offline, list) = match list.split_first() {
+        Some((first, rest)) if first == "--offline" => (true, rest),
+        _ => (false, list),
+    };
     let [file] = list else { to_stderr(&format!("{}\nrun \"twinx check -h\" for more\n", CHECK_USAGE.lines().next().unwrap_or_default())); return 2 };
     let file = PathBuf::from(file);
     let report = match read_main(&file) {
-        Ok(text) => report::check(&text, &file, &disk::Disk, &host::Os),
+        Ok(text) if offline => report::check(&text, &file, &disk::Disk, &host::Os),
+        Ok(text) => conf::check_loading(&text, &file, &disk::Disk, &host::Os),
         Err(e) => { to_stderr(&format!("twinx: {e}\n")); return 1 }
     };
     if report.error.is_none() {
@@ -1131,7 +1139,7 @@ mod tests {
         assert!(args(&strings(&["-V"])).unwrap().version);
         assert!(["-h", "-?", "--help"].iter().all(|h| args(&strings(&[h])).unwrap().help));
         assert!(!args(&strings(&["-t"])).unwrap().help);
-        assert!(USAGE.contains("\n       twinx check <file>\n") && USAGE.contains("\n       twinx explain <config> "));
+        assert!(USAGE.contains("\n       twinx check [--offline] <file>\n") && USAGE.contains("\n       twinx explain <config> "));
         let a = args(&strings(&["-T", "-q", "-s", "reopen"])).unwrap();
         assert_eq!((a.test, a.dump, a.quiet, a.signal), (true, true, true, Some(SIGUSR1)));
         assert_eq!(args(&strings(&["-s", "x"])).unwrap_err(), "invalid option: \"-s x\"");
@@ -1174,6 +1182,44 @@ mod tests {
         let (status, notes, _) = checked("clean.conf", "server {\nlisten 127.0.0.1:8080;\nlocation / {\nproxy_pass http://127.0.0.1:8081;\n}\n}\n");
         assert_eq!(notes, Vec::<String>::new());
         assert_eq!(status, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn check_loads_certificates_and_keys_unless_offline() {
+        let dir = std::env::temp_dir().join(format!("twinx-check-loads-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("c.pem"), crate::tls::tests::CERT).unwrap();
+        std::fs::write(dir.join("k.pem"), crate::tls::tests::KEY).unwrap();
+        let d = dir.display().to_string();
+        let missing = |f: &str| format!("BIO_new_file() failed (SSL: error:80000002:system library::No such file or directory:calling fopen({d}/{f}, r) error:10000080:BIO routines::no such file)");
+        let checked = |name: &str, text: &str, offline: bool| {
+            let file = dir.join(name);
+            std::fs::write(&file, text).unwrap();
+            let report = if offline { report::check(text.as_bytes(), &file, &disk::Disk, &host::Os) } else { conf::check_loading(text.as_bytes(), &file, &disk::Disk, &host::Os) };
+            let args: Vec<String> = offline.then(|| "--offline".to_string()).into_iter().chain([file.display().to_string()]).collect();
+            (check(&args), report.error.map(|e| e.to_string()), report.notes.iter().map(|n| n.what.clone()).collect::<Vec<_>>())
+        };
+        let good = "server {\nlisten 127.0.0.1:8443 ssl;\nssl_certificate c.pem;\nssl_certificate_key k.pem;\n}\n";
+        assert_eq!(checked("good.conf", good, false), (0, None, Vec::new()));
+        assert_eq!(checked("good.conf", good, true), (0, None, vec!["ssl_certificate \"c.pem\" not loaded".to_string(), "ssl_certificate_key \"k.pem\" not loaded".to_string()]));
+        for (name, text, error) in [
+            ("http.conf", "server {\nlisten 127.0.0.1:8443 ssl;\nssl_certificate none.pem;\nssl_certificate_key k.pem;\n}\n", format!("cannot load certificate \"{d}/none.pem\": {}", missing("none.pem"))),
+            ("stream.conf", "stream {\nserver {\nlisten 127.0.0.1:8443 ssl;\nreturn x;\nssl_certificate c.pem;\nssl_certificate_key none.key;\n}\n}\n", format!("cannot load certificate key \"{d}/none.key\": {}", missing("none.key"))),
+            ("mail.conf", "mail {\nserver {\nlisten 127.0.0.1:8993 ssl;\nprotocol imap;\nauth_http 127.0.0.1:1;\nssl_certificate none.pem;\nssl_certificate_key k.pem;\n}\n}\n", format!("cannot load certificate \"{d}/none.pem\": {}", missing("none.pem"))),
+        ] {
+            assert_eq!(checked(name, text, false), (1, Some(error), Vec::new()), "{name}");
+            let (status, error, _) = checked(name, text, true);
+            assert_eq!((status, error), (0, None), "{name}");
+        }
+        if unsafe { libc::geteuid() } != 0 {
+            std::fs::write(dir.join("locked.key"), crate::tls::tests::KEY).unwrap();
+            std::fs::set_permissions(dir.join("locked.key"), <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o000)).unwrap();
+            let text = "server {\nlisten 127.0.0.1:8443 ssl;\nssl_certificate c.pem;\nssl_certificate_key locked.key;\n}\n";
+            let denied = format!("cannot load certificate key \"{d}/locked.key\": BIO_new_file() failed (SSL: error:8000000D:system library::Permission denied:calling fopen({d}/locked.key, r) error:10080002:BIO routines::system lib)");
+            assert_eq!(checked("locked.conf", text, false), (1, Some(denied), Vec::new()));
+        }
+        assert_eq!(check(&strings(&["--offline"])), 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
