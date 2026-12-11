@@ -266,8 +266,13 @@ mod tests {
             let report = checked(text, Vec::new());
             assert_eq!((report.refused, &report.error, noted(&report)), (false, &None, Vec::<&str>::new()), "{text}");
         }
-        let report = checked("mail {\nauth_http 127.0.0.1:1;\nssl_certificate a.crt;\nserver {\nlisten 143;\nprotocol imap;\nstarttls on;\n}\n}", Vec::new());
-        assert_eq!((report.refused, &report.error), (true, &Some(said("no \"ssl_certificate_key\" is defined for certificate \"/c/a.crt\"", "/c/t.conf", 3))));
+        for text in [
+            "mail {\nauth_http 127.0.0.1:1;\nssl_certificate a.crt;\nserver {\nlisten 143;\nprotocol imap;\nstarttls on;\n}\n}",
+            "mail {\nauth_http 127.0.0.1:1;\nssl_certificate a.crt;\nssl_verify_client on;\nserver {\nlisten 993 ssl;\nprotocol imap;\n}\n}",
+        ] {
+            let report = checked(text, Vec::new());
+            assert_eq!((report.refused, &report.error), (true, &Some(said("no \"ssl_certificate_key\" is defined for certificate \"/c/a.crt\"", "/c/t.conf", 3))), "{text}");
+        }
     }
 
     #[test]
