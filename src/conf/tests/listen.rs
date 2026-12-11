@@ -130,3 +130,32 @@ fn listen_star_is_any_address() {
     let c = build_text("http { server { listen *:8080; } server { listen 8080; server_name b; } }").unwrap();
     assert_eq!(c.servers[0].listen, c.servers[1].listen);
 }
+
+#[test]
+fn listens_on_one_address_that_redefine_protocol_options_are_warned() {
+    let warned = |at: u32, addr: &str| format!("protocol options redefined for {addr} in t.conf:{at}");
+    let deprecated = "the \"listen ... http2\" directive is deprecated, use the \"http2\" directive instead in t.conf:3".to_string();
+    for (text, warnings) in [
+        ("http { server {\nlisten 127.0.0.1:8080 proxy_protocol; server_name a; }\nserver { listen 127.0.0.1:8080; server_name b; }\nserver { listen 127.0.0.1:8080 proxy_protocol; server_name c; } }", vec![warned(4, "127.0.0.1:8080")]),
+        ("http { server {\nlisten 127.0.0.1:8080 proxy_protocol; server_name a; }\nserver { listen 127.0.0.1:8080 backlog=10; server_name b; } }", vec![warned(3, "127.0.0.1:8080")]),
+        ("http { server {\nlisten 127.0.0.1:8080 backlog=10; server_name a; }\nserver { listen 127.0.0.1:8080 http2; server_name b; } }", vec![deprecated, warned(3, "127.0.0.1:8080")]),
+        ("http { server {\nlisten 127.0.0.1:8080; server_name a; }\nserver { listen 127.0.0.1:8080 proxy_protocol; server_name b; }\nserver { listen 127.0.0.1:8080 proxy_protocol; server_name c; } }", vec![warned(4, "127.0.0.1:8080")]),
+        ("http { server {\nlisten 127.0.0.1:8080; server_name a; }\nserver { listen 127.0.0.1:8080 proxy_protocol; server_name b; } }", vec![]),
+        ("http { server {\nlisten 127.0.0.1:8080 proxy_protocol; server_name a; }\nserver { listen 127.0.0.1:8080; server_name b; } }", vec![]),
+        ("http { server {\nlisten 127.0.0.1:8080 proxy_protocol; server_name a; }\nserver { listen 127.0.0.1:8081; server_name b; } }", vec![]),
+        ("stream { server {\nlisten 127.0.0.1:9000 proxy_protocol; server_name a; return 1; }\nserver { listen 127.0.0.1:9000 backlog=10; server_name b; return 1; } }", vec![warned(3, "127.0.0.1:9000")]),
+        ("stream { server {\nlisten 127.0.0.1:9000 proxy_protocol; server_name a; return 1; }\nserver { listen 127.0.0.1:9000; server_name b; return 1; }\nserver { listen 127.0.0.1:9000 proxy_protocol; server_name c; return 1; } }", vec![warned(4, "127.0.0.1:9000")]),
+        ("stream { server {\nlisten 127.0.0.1:9000 proxy_protocol; server_name a; return 1; }\nserver { listen 127.0.0.1:9000 udp; server_name b; return 1; } }", vec![]),
+        ("stream { server {\nlisten 127.0.0.1:9000 backlog=10; server_name a; return 1; }\nserver { listen 127.0.0.1:9000 proxy_protocol; server_name b; return 1; } }", vec![warned(3, "127.0.0.1:9000")]),
+    ] {
+        assert_eq!(build_text(text).unwrap().warnings, warnings, "{text}");
+    }
+    let refused = refuse_text("stream { server {\nlisten 127.0.0.1:9000 proxy_protocol; listen 127.0.0.1:9001 default_server; server_name a; return 1; }\nserver { listen 127.0.0.1:9000 backlog=10; listen 127.0.0.1:9001 default_server; server_name b; return 1; } }");
+    assert_eq!(refused, Refused { error: "a duplicate default server for 127.0.0.1:9001 in t.conf:3".into(), warnings: vec![warned(3, "127.0.0.1:9000")] });
+    let port = if crate::host::Host::root(&crate::host::Os) { 80 } else { 8000 };
+    let text = format!("http {{ server {{\nlisten {port} proxy_protocol; server_name a; }}\nserver {{ server_name b; }}\nserver {{ listen {port} proxy_protocol; server_name c; }} }}");
+    assert_eq!(build_text(&text).unwrap().warnings, [warned(4, &format!("0.0.0.0:{port}"))]);
+    let text = format!("http {{ server {{\nlisten {port} proxy_protocol; server_name a; }}\nserver {{ listen {port} proxy_protocol http2; server_name b; }}\nserver {{ server_name c;\n}} }}");
+    let deprecated = "the \"listen ... http2\" directive is deprecated, use the \"http2\" directive instead in t.conf:3".to_string();
+    assert_eq!(build_text(&text).unwrap().warnings, [deprecated, warned(5, &format!("0.0.0.0:{port}"))]);
+}

@@ -108,6 +108,43 @@ pub fn not_looked_up<'a>(host: &dyn Host, arg: &'a str) -> Option<&'a str> {
     listen_name(arg).filter(|name| stand_in(host, name).is_some())
 }
 
+#[derive(Debug, Default)]
+pub struct Listened {
+    pub default: bool,
+    pub set: bool,
+    text: String,
+    options: u8,
+    protocols: Option<u8>,
+    changed: bool,
+}
+
+impl Listened {
+    pub fn protocols(&mut self, text: String, options: u8, set: bool) -> Option<String> {
+        if self.text.is_empty() {
+            (self.text, self.options) = (text, options);
+            return None;
+        }
+        if set { self.text = text }
+        let prev = self.options;
+        let unlike = self.protocols.is_some_and(|p| p != options);
+        let redefined = if options | prev != prev {
+            let warn = (self.set && !set) || self.changed || options | prev != options;
+            (self.protocols, self.changed) = (Some(prev), true);
+            warn
+        } else if options | prev != options {
+            let warn = set || unlike;
+            (self.protocols, self.changed) = (Some(options), true);
+            warn
+        } else {
+            let warn = (set && self.changed) || unlike;
+            self.protocols = Some(options);
+            warn
+        };
+        self.options |= options;
+        redefined.then(|| format!("protocol options redefined for {}", self.text))
+    }
+}
+
 pub fn shown(host: &dyn Host, arg: &str, addr: &Socket) -> String {
     match (not_looked_up(host, arg), addr) {
         (Some(name), Socket::Inet(a)) => format!("{name}:{}", a.port()),
