@@ -705,3 +705,15 @@ fn a_consistent_hash_whose_points_do_not_fit_into_memory_is_refused_without_a_zo
         assert_eq!(build_text(&accepted).map(drop), Ok(()));
     }
 }
+
+#[test]
+fn geo_duplicates_and_deletes_warn_in_http_and_stream() {
+    let text = "http { geo $a { default x;\ndefault y; } server { listen 127.0.0.1:8080; } }\nstream { geo $b { delete 10.0.0.0/24;\n10.0.0.1/8 z; } geo $c { ranges;\ndelete 10.0.0.0-10.0.0.1; } server { listen 127.0.0.1:9000; return x; } }";
+    assert_eq!(build_text(text).unwrap().warnings, [
+        "duplicate network \"default\", value: \"y\", old value: \"x\" in t.conf:2",
+        "duplicate network \"default\", value: \"y\", old value: \"x\" in t.conf:2",
+        "no network \"10.0.0.0/24\" to delete in t.conf:3",
+        "low address bits of 10.0.0.1/8 are meaningless in t.conf:4",
+        "no address range \"10.0.0.0-10.0.0.1\" to delete in t.conf:5",
+    ]);
+}

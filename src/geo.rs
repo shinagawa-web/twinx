@@ -59,9 +59,68 @@ mod tests {
 
     #[test]
     fn ranges() {
-        let g = geo(&["$g"], "ranges; default d; 127.0.0.0-127.0.0.255 a; 127.0.0.1-127.0.0.2 b; delete 127.0.0.2-127.0.0.2;").unwrap();
-        assert_eq!([at(&g, "127.0.0.0"), at(&g, "127.0.0.1"), at(&g, "127.0.0.2"), at(&g, "127.0.1.0")], ["a", "b", "d", "d"]);
+        let g = geo(&["$g"], "ranges; default d; 127.0.0.0-127.0.0.255 a; 127.0.0.1-127.0.0.2 b; 127.0.0.5-127.0.0.5 c; delete 127.0.0.5-127.0.0.5; delete 127.0.0.2-127.0.0.2;").unwrap();
+        assert_eq!([at(&g, "127.0.0.0"), at(&g, "127.0.0.1"), at(&g, "127.0.0.2"), at(&g, "127.0.0.5"), at(&g, "127.0.0.6"), at(&g, "127.0.1.0")], ["a", "b", "b", "d", "a", "d"]);
         assert_eq!(geo(&["$g"], "ranges; 2.0.0.0-1.0.0.0 x;").unwrap_err(), "invalid range \"2.0.0.0-1.0.0.0\" in t:1");
+        assert_eq!(geo(&["$g"], "ranges; 10.0.0.10-10.0.0.20 a; 10.0.0.0-10.0.0.15 b;").unwrap_err(), "range \"10.0.0.0-10.0.0.15\" overlaps \"10.0.0.10-10.0.0.20\" in t:1");
+    }
+
+    fn warned(text: &str) -> (Geo, Vec<String>) {
+        let block = crate::config::parse(&format!("geo {{\n{text}\n}}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap().remove(0).block.unwrap();
+        let mut warnings = Vec::new();
+        let g = parse_in(&crate::vars::Names::default(), &["$g".to_string()], &block, "t:1", false, &mut warnings).unwrap().1;
+        (g, warnings)
+    }
+
+    #[test]
+    fn duplicate_and_missing_networks_warn_as_nginx_does() {
+        let (g, warnings) = warned("default a;\ndefault b;\n10.0.0.0/8 x;\n10.0.0.0/16 y;\n10.0.0.0/8 z;\n10.1.2.3/16 w;\ndelete 192.168.0.0/16;\n::1/128 six;\n::1 seven;\ndelete 10.0.0.1/16;\nproxy 10.0.0.1/8;");
+        assert_eq!(warnings, [
+            "duplicate network \"default\", value: \"b\", old value: \"a\" in t:3",
+            "duplicate network \"default\", value: \"b\", old value: \"a\" in t:3",
+            "duplicate network \"10.0.0.0/8\", value: \"z\", old value: \"y\" in t:6",
+            "low address bits of 10.1.2.3/16 are meaningless in t:7",
+            "no network \"192.168.0.0/16\" to delete in t:8",
+            "duplicate network \"::1\", value: \"seven\", old value: \"six\" in t:10",
+            "low address bits of 10.0.0.1/16 are meaningless in t:11",
+            "low address bits of 10.0.0.1/8 are meaningless in t:12",
+        ]);
+        assert_eq!([at(&g, "10.0.5.5"), at(&g, "10.1.0.1"), at(&g, "192.0.2.1"), at(&g, "::2"), at(&g, "::1")], ["z", "w", "b", "b", "seven"]);
+        let (g, warnings) = warned("0.0.0.0/0 x;\ndefault d;");
+        assert_eq!(warnings, ["duplicate network \"default\", value: \"d\", old value: \"x\" in t:3"]);
+        assert_eq!([at(&g, "192.0.2.1"), at(&g, "::2")], ["d", "d"]);
+    }
+
+    #[test]
+    fn clients_look_only_at_networks_of_their_own_family() {
+        let g = geo(&["$g"], "::ffff:0.0.0.0/96 b; 0.0.0.0/0 a;").unwrap();
+        assert_eq!([at(&g, "192.0.2.1"), at(&g, "::ffff:192.0.2.1"), at(&g, "::ffff:0:1"), at(&g, "2001:db8::1")], ["a", "a", "a", ""]);
+        let g = geo(&["$g"], "default x; delete 0.0.0.0/0;").unwrap();
+        assert_eq!([at(&g, "192.0.2.1"), at(&g, "2001:db8::1")], ["", "x"]);
+        let g = geo(&["$g"], "::/0 six;").unwrap();
+        assert_eq!([at(&g, "192.0.2.1"), at(&g, "2001:db8::1")], ["", "six"]);
+    }
+
+    #[test]
+    fn wide_and_split_ranges_are_found_by_search() {
+        let g = geo(&["$g"], "ranges; default d; 0.0.0.0-255.255.255.254 any;").unwrap();
+        assert_eq!([at(&g, "0.0.0.0"), at(&g, "10.1.2.3"), at(&g, "255.255.255.254"), at(&g, "255.255.255.255"), at(&g, "2001:db8::1")], ["any", "any", "any", "d", "d"]);
+        let g = geo(&["$g"], "ranges; default d; 10.0.0.0-10.255.255.255 a; 10.1.0.0-10.1.0.255 b;").unwrap();
+        assert_eq!([at(&g, "9.255.255.255"), at(&g, "10.0.0.1"), at(&g, "10.1.0.5"), at(&g, "10.1.1.0"), at(&g, "10.255.255.255"), at(&g, "11.0.0.0")], ["d", "a", "b", "a", "a", "d"]);
+    }
+
+    #[test]
+    fn duplicate_and_missing_ranges_warn_as_nginx_does() {
+        let (g, warnings) = warned("ranges;\ndefault a;\ndefault b;\n10.0.0.0-10.0.255.255 x;\n10.0.0.0-10.0.255.255 y;\n10.1.0.0-10.2.255.255 z;\n10.1.0.0-10.2.255.255 q;\ndelete 10.3.0.0-10.3.0.255;\ndelete 10.0.0.0-10.0.0.255;\n10.0.0.0-10.0.0.255 r;");
+        assert_eq!(warnings, [
+            "duplicate default geo range value: \"b\", old value: \"a\" in t:4",
+            "duplicate range \"10.0.0.0-10.0.255.255\", value: \"y\", old value: \"x\" in t:6",
+            "duplicate range \"10.1.0.0-10.2.255.255\", value: \"q\", old value: \"z\" in t:8",
+            "duplicate range \"10.1.0.0-10.2.255.255\", value: \"q\", old value: \"z\" in t:8",
+            "no address range \"10.3.0.0-10.3.0.255\" to delete in t:9",
+            "no address range \"10.0.0.0-10.0.0.255\" to delete in t:10",
+        ]);
+        assert_eq!([at(&g, "10.0.0.5"), at(&g, "10.0.1.0"), at(&g, "10.2.0.0"), at(&g, "10.3.0.0")], ["r", "y", "q", "b"]);
     }
 
     #[test]
@@ -76,8 +135,7 @@ mod tests {
         assert_eq!((value(&g, &r, &Sent::default()), at(&g, "10.0.0.1")), ("none".into(), "d".into()));
         let g = geo(&["$g"], "ranges; 0.0.0.0-255.255.255.254 test; default none;").unwrap();
         assert_eq!([at(&g, &unix), at(&g, "::1"), at(&g, "10.0.0.1")], ["none", "none", "test"]);
-        let g = geo(&["$g"], "ranges; 255.255.255.0-255.255.255.255 top; default d;").unwrap();
-        assert_eq!([at(&g, &unix), at(&g, "::1")], ["top", "top"]);
+        assert_eq!(geo(&["$g"], "ranges; 255.255.255.0-255.255.255.255 top;").unwrap_err(), "invalid range \"255.255.255.0-255.255.255.255\" in t:1");
     }
 
     #[test]
