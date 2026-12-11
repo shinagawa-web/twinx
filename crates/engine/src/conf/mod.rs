@@ -90,7 +90,7 @@ pub mod upstream;
 pub mod zone;
 
 use access::access_net;
-use analysis::{by_address, conflicting_names, dropped_arrays, location_order, skipped_try_files};
+use analysis::{by_address, conflicting_names, dropped_arrays, location_order, missing_cache_keys, skipped_try_files};
 use backends::fastcgi_traps;
 use cache::cache_path;
 use hash::{block_server_names, hash_error_first, level_hashes, numbers_and_maps, server_names_hash, variables_hash};
@@ -929,6 +929,7 @@ pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut
                 config.conflicts = conflicting_names(b.host, block, &config.servers);
                 config.warnings.extend(numbers_and_maps(b.host, block)?);
                 config.warnings.extend(level_hashes(b.host, block)?);
+                config.warnings.extend(missing_cache_keys(block, &d.end));
                 variables_hash(b.host, block, false, &mut config.warnings)?;
                 let names: Vec<Vec<String>> = block.iter().filter(|d| d.name == "server").map(block_server_names).collect();
                 let sockets: Vec<Vec<(Socket, bool)>> = config.servers.iter().map(|s| s.sockets.clone()).collect();
