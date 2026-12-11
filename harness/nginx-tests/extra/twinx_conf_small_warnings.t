@@ -22,6 +22,7 @@ my $twinx = $Test::Nginx::NGINX =~ m!(^|/)twinx$!;
 
 $t->write_file('error.log', '');
 mkdir $t->testdir() . '/logs';
+$t->write_file_expand('temp.conf', "%%TEST_GLOBALS_HTTP%%\n");
 
 my $absolute = 'only the last index in "index" directive should be absolute';
 my $redefined = 'load balancing method redefined';
@@ -29,7 +30,7 @@ my $redefined = 'load balancing method redefined';
 my @cases = (
 	['absolute index before the last one', <<'EOF',
 events { }
-http {
+http { include temp.conf;
     server {
         listen 127.0.0.1:8080;
         index /a.html b.html /c.html;
@@ -42,7 +43,7 @@ EOF
 		["$absolute in D/test.conf:5", "$absolute in D/test.conf:7"]],
 	['absolute index as the last one', <<'EOF',
 events { }
-http {
+http { include temp.conf;
     server {
         listen 127.0.0.1:8080;
         index a.html /index.html;
@@ -52,7 +53,7 @@ EOF
 		[]],
 	['http server name with a slash', <<'EOF',
 events { }
-http {
+http { include temp.conf;
     server {
         listen 127.0.0.1:8080;
         server_name a.example/x ~^/b$ c.example;
@@ -112,9 +113,7 @@ $t->plan(@cases * @ways);
 for my $case (@cases) {
 	my ($name, $conf, $want) = @$case;
 	for my $way (@ways) {
-		my $got = said($t, $conf, $way);
-		(my $shown = $got) =~ s/\n/ | /g;
-		is($got, join("\n", @$want, 'ok'), "$way, $name: $shown");
+		is(said($t, $conf, $way), join("\n", @$want, 'ok'), "$way, $name");
 	}
 }
 
