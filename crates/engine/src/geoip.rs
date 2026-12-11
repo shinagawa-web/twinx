@@ -53,7 +53,7 @@ fn open(files: &dyn Files, d: &Directive, kinds: &[u8], what: &str, notes: &mut 
     Ok(Some(db))
 }
 
-pub fn parse(files: &dyn Files, block: &[Directive], notes: &mut Notes) -> Result<Conf, String> {
+pub fn parse(files: &dyn Files, block: &[Directive], notes: &mut Notes, warnings: &mut Vec<String>) -> Result<Conf, String> {
     let mut conf = Conf::default();
     for d in block {
         match d.name.as_str() {
@@ -63,6 +63,7 @@ pub fn parse(files: &dyn Files, block: &[Directive], notes: &mut Notes) -> Resul
             "geoip_proxy" => {
                 let net = if d.args[0] == "255.255.255.255" { crate::geo::net("255.255.255.255/32") } else { crate::geo::net(&d.args[0]) };
                 conf.proxies.push(net.ok_or_else(|| format!("invalid network \"{}\" in {}", d.args[0], d.at))?);
+                warnings.extend(crate::geo::low_bits(&d.args[0], &d.at));
             }
             "geoip_proxy_recursive" => conf.recursive = crate::units::flag(d)?,
             _ => {}
@@ -79,7 +80,7 @@ mod tests {
     #[test]
     fn configuration_is_parsed_into_its_own_conf() {
         let at = |name: &str, args: &[&str]| Directive { name: name.to_string(), args: args.iter().map(ToString::to_string).collect(), block: None, at: "t:1".to_string(), end: "t:1".to_string() };
-        let parse = |files: &Mem, block: &[Directive]| super::parse(files, block, &mut Notes::default());
+        let parse = |files: &Mem, block: &[Directive]| super::parse(files, block, &mut Notes::default(), &mut Vec::new());
         let http = parse(&Mem(Vec::new()), &[at("geoip_proxy", &["10.0.0.0/8"]), at("geoip_proxy_recursive", &["on"])]).unwrap();
         assert_eq!((http.proxies.len(), http.recursive), (1, true));
         let stream = parse(&Mem(Vec::new()), &[at("geoip_proxy", &["192.0.2.0/24"])]).unwrap();

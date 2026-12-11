@@ -53,13 +53,15 @@ pub fn access_net(arg: &str) -> Result<Option<crate::geo::Net>, String> {
 }
 
 impl Builder<'_> {
-    pub fn real_ip_from(&self, d: &Directive) -> Result<Vec<crate::geo::Net>, String> {
+    pub fn real_ip_from(&mut self, d: &Directive) -> Result<Vec<crate::geo::Net>, String> {
         let arg = &d.args[0];
         if self.analysis && crate::geo::net(arg).is_none() && crate::addr::stand_in(self.host, arg).is_some() {
             self.note(&d.at, unchecked_host(arg, &d.name));
             return Ok(Vec::new())
         }
-        real_ip_from(self.host, arg).map_err(|e| format!("{e} in {}", d.at))
+        let nets = real_ip_from(self.host, arg).map_err(|e| format!("{e} in {}", d.at))?;
+        self.obsolete.extend(crate::geo::low_bits(arg, &d.at));
+        Ok(nets)
     }
 
     pub fn plain_limit_req(args: &[Vec<String>], zones: &[crate::limit::ReqZonePlain]) -> Result<Vec<crate::limit::ReqPlain>, String> {
@@ -109,6 +111,7 @@ impl Builder<'_> {
             "limit_conn_dry_run" => level.limit_conn_dry_run = flag(d).map_err(at)?,
             "allow" | "deny" => {
                 access.get_or_insert_default().push((access_net(&d.args[0]).map_err(at)?, d.name == "allow"));
+                self.obsolete.extend(crate::geo::low_bits(&d.args[0], &d.at));
             }
             "satisfy" => level.satisfy_any = ["all", "any"].iter().position(|v| *v == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"satisfy\" directive, it must be \"all\" or \"any\"", d.args[0])))? == 1,
             "set_real_ip_from" => real_from.get_or_insert_default().extend(self.real_ip_from(d)?),
