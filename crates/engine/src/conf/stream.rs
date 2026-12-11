@@ -163,7 +163,7 @@ pub fn stream_upstream(host: &dyn Host, arg: &str) -> Result<Socket, String> {
     if arg.contains('$') || arg.starts_with("unix:") { return Err(format!("\"proxy_pass\" to \"{arg}\" is not implemented by twinx")) }
     let port = arg.rsplit_once(':').filter(|(host, _)| !host.is_empty() && (!host.starts_with('[') || host.ends_with(']'))).map(|p| p.1);
     match port {
-        Some(p) if p.parse::<u16>().is_ok_and(|p| p > 0) => socket_addrs(host, arg).ok().and_then(|a| a.into_iter().next()).map(Socket::from).ok_or_else(|| format!("host not found in upstream \"{}\"", crate::addr::host_port(arg, 0).map_or(arg, |(name, _)| name))),
+        Some(p) if p.parse::<u16>().is_ok_and(|p| p > 0) => socket_addrs(host, arg).ok().and_then(|a| a.into_iter().next()).map(Socket::from).ok_or_else(|| format!("host not found in upstream \"{arg}\"")),
         Some(_) => Err(format!("invalid port in upstream \"{arg}\"")),
         None => Err(format!("\"proxy_pass\" to the upstream \"{arg}\" is not implemented by twinx")),
     }
@@ -779,13 +779,13 @@ impl Builder<'_> {
                             let (name, port) = d.args[0].rsplit_once(':').unwrap_or_default();
                             return Err(at(port_refused(self.written(name), port)));
                         }
-                        None => match stream_upstream(self.host, &d.args[0]) {
+                        None => match stream_upstream(self.host, &d.args[0]).map_err(|m| if m.starts_with("host not found") { format!("host not found in upstream \"{}\"", host_port(&d.args[0], 0).map_or(d.args[0].as_str(), |(name, _)| name)) } else { m }) {
                             Ok(addr) => { self.note_host(d, &d.args[0]); p.pass = Some(addr) }
                             Err(m) if self.analysis && m.ends_with("is not implemented by twinx") => {
                                 let what = format!("no port in upstream \"{}\"", d.args[0]);
                                 self.note_refusal(&d.at, what.clone(), what, self.all_read(&[Context::Stream]))
                             }
-                            Err(m) if self.analysis => self.note(&d.at, m),
+                            Err(m) if self.names_noted() => self.note(&d.at, m),
                             Err(m) => return Err(at(m)),
                         },
                     }

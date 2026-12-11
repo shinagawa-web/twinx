@@ -149,8 +149,9 @@ fn loading_resolves_the_names_that_offline_leaves() {
     let cases = [
         ("server {\nlisten a.invalid:8080;\n}\n", "host not found in \"a.invalid:8080\" of the \"listen\" directive", 2, 1),
         ("upstream u {\nserver b.invalid;\n}\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\nproxy_pass http://u;\n}\n}\n", "host not found in upstream \"b.invalid\"", 2, 1),
-        ("server {\nlisten 127.0.0.1:8080;\nlocation / {\nproxy_pass http://c.invalid:8081/x;\n}\n}\n", "host not found in upstream \"c.invalid\"", 4, 1),
-        ("server {\nlisten 127.0.0.1:8080;\nlocation / {\nfastcgi_pass d.invalid:9000;\n}\n}\n", "host not found in upstream \"d.invalid\"", 4, 0),
+        ("events { }\nhttp {\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\nproxy_pass http://c.invalid:8081/x;\n}\n}\n}\n", "host not found in upstream \"c.invalid\"", 6, 1),
+        ("events { }\nhttp {\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\nfastcgi_pass d.invalid:9000;\n}\n}\n}\n", "host not found in upstream \"d.invalid\"", 6, 0),
+        ("stream {\nserver {\nlisten 127.0.0.1:8081;\nproxy_pass f.invalid:9000;\n}\n}\n", "host not found in upstream \"f.invalid\"", 4, 0),
         ("stream {\nserver {\nlisten e.invalid:8081;\nreturn x;\n}\n}\n", "host not found in \"e.invalid:8081\" of the \"listen\" directive", 3, 0),
         ("server {\nlisten g.invalid:8080-8090;\n}\n", "host not found in \"g.invalid:8080-8090\" of the \"listen\" directive", 2, 1),
     ];

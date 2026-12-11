@@ -54,8 +54,6 @@ my @cases = (
 	'ok',
 );
 
-my %offline_resolved = ('stream proxy_pass' => 1);
-
 my @ways = $twinx ? ('-t', 'check', 'check --offline') : ('-t');
 
 $t->plan(@cases / 4 * @ways);
@@ -64,9 +62,7 @@ for (my $i = 0; $i < @cases; $i += 4) {
 	my ($name, $needle, $block, $want) = @cases[$i .. $i + 3];
 	for my $way (@ways) {
 		my ($got, $line) = said($t, $block, $way, $needle);
-		if (!defined $needle
-			|| $way eq 'check --offline' && !$offline_resolved{$name})
-		{
+		if ($way eq 'check --offline' || !defined $needle) {
 			is($got, 'ok', "$way, $name");
 		} else {
 			is($got, "$want at $line", "$way, $name");
