@@ -103,8 +103,8 @@ mod tests {
 
     #[test]
     fn wide_and_split_ranges_are_found_by_search() {
-        let g = geo(&["$g"], "ranges; 0.0.0.0-255.255.255.255 any;").unwrap();
-        assert_eq!([at(&g, "0.0.0.0"), at(&g, "10.1.2.3"), at(&g, "255.255.255.255"), at(&g, "2001:db8::1")], ["any", "any", "any", "any"]);
+        let g = geo(&["$g"], "ranges; default d; 0.0.0.0-255.255.255.254 any;").unwrap();
+        assert_eq!([at(&g, "0.0.0.0"), at(&g, "10.1.2.3"), at(&g, "255.255.255.254"), at(&g, "255.255.255.255"), at(&g, "2001:db8::1")], ["any", "any", "any", "d", "d"]);
         let g = geo(&["$g"], "ranges; default d; 10.0.0.0-10.255.255.255 a; 10.1.0.0-10.1.0.255 b;").unwrap();
         assert_eq!([at(&g, "9.255.255.255"), at(&g, "10.0.0.1"), at(&g, "10.1.0.5"), at(&g, "10.1.1.0"), at(&g, "10.255.255.255"), at(&g, "11.0.0.0")], ["d", "a", "b", "a", "a", "d"]);
     }
@@ -135,8 +135,7 @@ mod tests {
         assert_eq!((value(&g, &r, &Sent::default()), at(&g, "10.0.0.1")), ("none".into(), "d".into()));
         let g = geo(&["$g"], "ranges; 0.0.0.0-255.255.255.254 test; default none;").unwrap();
         assert_eq!([at(&g, &unix), at(&g, "::1"), at(&g, "10.0.0.1")], ["none", "none", "test"]);
-        let g = geo(&["$g"], "ranges; 255.255.255.0-255.255.255.255 top; default d;").unwrap();
-        assert_eq!([at(&g, &unix), at(&g, "::1")], ["top", "top"]);
+        assert_eq!(geo(&["$g"], "ranges; 255.255.255.0-255.255.255.255 top;").unwrap_err(), "invalid range \"255.255.255.0-255.255.255.255\" in t:1");
     }
 
     #[test]

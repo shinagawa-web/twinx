@@ -43,7 +43,8 @@ http {
 
     geo $arg_ip $wide {
         ranges;
-        0.0.0.0-255.255.255.255   any;
+        default                   none;
+        0.0.0.0-255.255.255.254   any;
     }
 
     geo $arg_ip $split {
@@ -73,5 +74,5 @@ like(http_get('/?ip=::ffff:10.1.0.5'), qr/^m=a;d=;s=;w=any;p=b;$/m,
 	'IPv4-mapped client is an IPv4 client');
 like(http_get('/?ip=10.1.1.0'), qr/^m=a;d=;s=;w=any;p=a;$/m,
 	'range around a split range');
-like(http_get('/?ip=2001:db8::1'), qr/^m=;d=x;s=six;w=any;p=d;$/m,
+like(http_get('/?ip=2001:db8::1'), qr/^m=;d=x;s=six;w=none;p=d;$/m,
 	'IPv6 client looks only at IPv6 networks');

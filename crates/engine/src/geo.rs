@@ -72,7 +72,7 @@ pub fn low_bits(s: &str, at: &str) -> Option<String> {
 }
 
 fn v4(s: &str) -> Option<u32> {
-    s.parse::<Ipv4Addr>().ok().map(u32::from)
+    s.parse::<Ipv4Addr>().ok().map(u32::from).filter(|a| *a != u32::MAX)
 }
 
 type Key = (bool, Net);
