@@ -668,7 +668,8 @@ impl Builder<'_> {
             self.later.after = i;
             let mut level = self.stream_level(inner, SSRV, Context::StreamServer, top.clone())?;
             inner.iter().filter(|e| e.name == "listen").for_each(|e| self.note_host(e, &e.args[0]));
-            let plain = stream_server(self.host, d, &defaults, &mut self.ignored, self.analysis)?;
+            let noted = self.names_noted();
+            let plain = stream_server(self.host, d, &defaults, &mut self.ignored, noted)?;
             if plain.listen.is_empty() && plain.udp_listen.is_empty() { continue }
             let certified = !level.tls.certificates.is_empty();
             let used = certified || level.tls.reject_handshake;

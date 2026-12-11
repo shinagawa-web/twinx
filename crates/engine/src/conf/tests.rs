@@ -144,6 +144,26 @@ fn a_name_that_is_not_looked_up_causes_no_false_error_and_hides_none() {
 }
 
 #[test]
+fn loading_resolves_the_names_that_offline_leaves() {
+    let said = |r: crate::report::Report| (r.error.map(|e| (e.message, e.at.map_or(0, |a| a.1))), r.notes.iter().filter(|n| n.what.ends_with("\" not resolved")).count());
+    let cases = [
+        ("server {\nlisten a.invalid:8080;\n}\n", "host not found in \"a.invalid:8080\" of the \"listen\" directive", 2, 1),
+        ("upstream u {\nserver b.invalid;\n}\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\nproxy_pass http://u;\n}\n}\n", "host not found in upstream \"b.invalid\"", 2, 1),
+        ("server {\nlisten 127.0.0.1:8080;\nlocation / {\nproxy_pass http://c.invalid:8081/x;\n}\n}\n", "host not found in upstream \"c.invalid\"", 4, 1),
+        ("server {\nlisten 127.0.0.1:8080;\nlocation / {\nfastcgi_pass d.invalid:9000;\n}\n}\n", "host not found in upstream \"d.invalid\"", 4, 0),
+        ("stream {\nserver {\nlisten e.invalid:8081;\nreturn x;\n}\n}\n", "host not found in \"e.invalid:8081\" of the \"listen\" directive", 3, 0),
+    ];
+    for (text, error, line, noted) in cases {
+        let offline = crate::report::check(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals);
+        assert_eq!(said(offline), (None, noted), "{text}");
+        let loading = crate::report::check_loading(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals, &mut |_: ssl::Load| Ok(()));
+        assert_eq!(said(loading), (Some((error.to_string(), line)), 0), "{text}");
+    }
+    let resolved = "upstream u {\nserver 127.0.0.1:1;\n}\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\nproxy_pass http://u;\n}\nlocation /f {\nfastcgi_pass 127.0.0.1:9000;\n}\n}\n";
+    assert_eq!(said(crate::report::check_loading(resolved.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals, &mut |_: ssl::Load| Ok(()))), (None, 0));
+}
+
+#[test]
 fn an_include_without_a_given_file_is_a_note() {
     let (checked, notes) = checked_alone("events { }\ninclude conf.d/*.conf;\ninclude a.conf;\n");
     assert!(checked.is_ok());

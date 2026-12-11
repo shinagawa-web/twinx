@@ -130,11 +130,11 @@ pub fn serverless<'a>(upstream: &HttpUpstream, d: &'a Directive) -> Option<(Stri
     Some(if upstream.peers.is_empty() { ("no servers are inside upstream".into(), d.end.as_str()) } else { (format!("no servers in upstream \"{}\"", d.args[0]), d.at.as_str()) })
 }
 
-pub fn http_upstream(host: &dyn Host, d: &Directive, notes: &mut crate::config::Notes) -> Result<HttpUpstream, String> {
+pub fn http_upstream(host: &dyn Host, d: &Directive, notes: &mut crate::config::Notes, names_noted: bool) -> Result<HttpUpstream, String> {
     let block = d.block.as_deref().unwrap_or_default();
     let mut upstream = HttpUpstream { name: d.args[0].clone(), ..HttpUpstream::default() };
     for (i, s) in block.iter().enumerate().filter(|(_, s)| s.name == "server") {
-        let (found, p) = http_peer(host, &s.args, notes.analyzing()).map_err(|e| format!("{e} in {}", s.at))?;
+        let (found, p) = http_peer(host, &s.args, names_noted).map_err(|e| format!("{e} in {}", s.at))?;
         if p.backup && block[..i].iter().any(|b| b.name == "hash" || b.name == "random") { return Err(format!("balancing method does not support parameter \"backup\" in {}", s.at)) }
         match found {
             Some((host, port, service)) => upstream.resolving.push((crate::upstream::Resolving { peer: p, host, port, service }, s.at.clone())),
