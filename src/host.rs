@@ -11,6 +11,12 @@ impl Host for Os {
         unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as usize
     }
 
+    #[allow(clippy::unnecessary_cast)]
+    fn open_files(&self) -> Option<u64> {
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        (unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0).then_some(limit.rlim_cur as u64)
+    }
+
     fn page_size(&self) -> u64 {
         unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 }
     }

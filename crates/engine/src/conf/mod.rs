@@ -717,7 +717,14 @@ pub fn check(main: &[Directive], prefix: &Path, host: &dyn Host, notes: Vec<crat
 }
 
 pub fn check_loading(main: &[Directive], prefix: &Path, host: &dyn Host, notes: Vec<crate::config::Note>, tls: journal::TlsLoader<'_>) -> (Result<Checked, Refused>, Vec<crate::config::Note>) {
-    checked(accept_in(main, prefix, host, notes, Some(tls)))
+    let (accepted, notes) = accept_in(main, prefix, host, notes, Some(tls));
+    let logged = main.iter().filter(|d| d.name == "error_log").any(|d| log_level(&d.args, &d.at).is_ok_and(|l| l.is_some_and(|l| l <= 3)));
+    let accepted = accepted.map(|mut a| {
+        let limit = host.open_files().filter(|_| logged);
+        a.config.conflicts.extend(limit.and_then(|limit| analysis::open_files(a.config.connections, a.config.rlimit_nofile, limit)).map(|w| (String::new(), w)));
+        a
+    });
+    checked((accepted, notes))
 }
 
 fn checked((accepted, notes): (Result<Accepted, Refused>, Vec<crate::config::Note>)) -> (Result<Checked, Refused>, Vec<crate::config::Note>) {
@@ -928,13 +935,13 @@ pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut
                 b.journal.push(journal::Event::End(journal::Block::Http));
                 config.ignored = std::mem::take(&mut b.ignored);
                 config.warnings.append(&mut b.obsolete);
-                config.conflicts = conflicting_names(b.host, block, &config.servers);
+                let sockets: Vec<Vec<(Socket, bool)>> = config.servers.iter().map(|s| s.sockets.clone()).collect();
+                config.conflicts.extend(conflicting_names(b.host, block, &sockets));
                 config.warnings.extend(numbers_and_maps(b.host, block)?);
                 config.warnings.extend(level_hashes(b.host, block)?);
                 config.warnings.extend(missing_cache_keys(block, &d.end));
                 variables_hash(b.host, block, false, &mut config.warnings)?;
                 let names: Vec<Vec<String>> = block.iter().filter(|d| d.name == "server").map(block_server_names).collect();
-                let sockets: Vec<Vec<(Socket, bool)>> = config.servers.iter().map(|s| s.sockets.clone()).collect();
                 config.warnings.extend(server_names_hash(b.host, block, &names, &sockets)?);
                 config.conflicts.extend(dropped_arrays(block));
                 config.conflicts.extend(proxy_pass_slashes(block));
@@ -958,6 +965,7 @@ pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut
                     .map(|s| if s.level.names.is_empty() && s.level.name_regexes.is_empty() { vec![String::new()] } else { s.level.names.clone() }).collect();
                 let sockets: Vec<Vec<(Socket, bool)>> = b.streams.iter()
                     .map(|s| s.server.listen.iter().map(|a| (a.clone(), false)).chain(s.server.udp_listen.iter().map(|a| (a.clone(), true))).collect()).collect();
+                config.conflicts.extend(conflicting_names(b.host, block, &sockets));
                 config.warnings.extend(server_names_hash(b.host, block, &names, &sockets)?);
                 config.warnings.append(&mut b.obsolete);
             }
