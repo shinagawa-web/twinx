@@ -60,7 +60,7 @@ sub http_conf {
 	my (@listens) = @_;
 	my $n = 0;
 	my $servers = join '', map { $n++; "    server {\n        $_\n        server_name s$n;\n    }\n" } @listens;
-	return "events { }\nhttp {\n$servers}\n%%TEST_GLOBALS%%\n";
+	return "events { }\nhttp {\n$servers%%TEST_GLOBALS_HTTP%%\n}\n%%TEST_GLOBALS%%\n";
 }
 
 sub stream_conf {
