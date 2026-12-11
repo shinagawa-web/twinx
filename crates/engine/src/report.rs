@@ -53,7 +53,15 @@ pub struct Analysis<T> {
 }
 
 pub fn check(text: &[u8], file: &Path, files: &impl Files, host: &dyn Host) -> Report {
-    let Analysis { included, wrapped, answer, mut notes } = analyze(text, file, files, host, conf::check);
+    reported(analyze(text, file, files, host, conf::check), file)
+}
+
+pub fn check_loading(text: &[u8], file: &Path, files: &impl Files, host: &dyn Host, tls: conf::journal::TlsLoader<'_>) -> Report {
+    reported(analyze(text, file, files, host, |main, dir, host, notes| conf::check_loading(main, dir, host, notes, tls)), file)
+}
+
+fn reported(analysis: Analysis<conf::Checked>, file: &Path) -> Report {
+    let Analysis { included, wrapped, answer, mut notes } = analysis;
     let said = |list: Vec<String>| list.into_iter().map(Said::from).collect::<Vec<_>>();
     let (mut error, ignored, warnings, conflicts) = match answer {
         Ok(c) => (None, said(c.ignored), said(c.warnings), c.conflicts.into_iter().map(|(at, what)| Said::from(format!("{what} in {at}"))).collect()),

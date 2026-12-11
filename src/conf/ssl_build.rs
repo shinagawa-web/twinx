@@ -67,12 +67,17 @@ fn commanded_server(load: ServerLoad, commands: &[(String, String)], strict: boo
     }
     if let Some(file) = dhparam.as_ref().filter(|_| later) { crate::tls::dhparam(file)? }
     let extra = extra?;
+    if strict && !variable(&files) { crate::tls::conf_command_files(&extra)? }
     files.extend(extra[0].iter().cloned().zip(extra[1].iter().cloned()));
     let named = named.filter(|_| variable(&files));
     let files: Vec<(&Path, &Path)> = files.iter().map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
     let named = named.as_ref().map(|(cache, prefix)| (cache.clone(), prefix.as_path(), names));
+    let certless = files.is_empty() && strict;
+    if certless { crate::tls::certless(&trust, &options)? }
+    let tickets = if certless { crate::tls::certless_tickets(&options) } else { Ok(()) };
     let tls = (!files.is_empty()).then(|| crate::tls::server((&files, passwords.as_deref()), named, &trust, options)).transpose()?;
     if let Some(file) = dhparam.filter(|_| !later) { crate::tls::dhparam(&file)? }
+    tickets?;
     Ok(tls)
 }
 
@@ -171,6 +176,7 @@ pub(super) fn run(plain: Load, names: &crate::vars::Names, built_tls: &mut Built
                 options.ciphers = Some(list);
             }
             let extra = server_conf_commands("ssl_conf_command", &commands, &mut options)?;
+            crate::tls::conf_command_files(&extra)?;
             files.extend(extra[0].iter().cloned().zip(extra[1].iter().cloned()));
             let files: Vec<(&Path, &Path)> = files.iter().map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
             let trust: Vec<&Path> = trust.iter().map(PathBuf::as_path).collect();

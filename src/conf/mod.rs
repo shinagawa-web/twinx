@@ -39,6 +39,12 @@ use ssl_build::server_conf_commands;
 #[cfg(test)]
 use upstream_build::build_upstreams;
 
+pub fn check_loading(text: &[u8], file: &Path, files: &impl twinx_engine::config::Files, host: &dyn Host) -> twinx_engine::report::Report {
+    let names = crate::vars::Names::default();
+    let mut built = ssl_build::Built::default();
+    twinx_engine::report::check_loading(text, file, files, host, &mut |load| ssl_build::run(load, &names, &mut built))
+}
+
 #[cfg(test)]
 pub fn build(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     tests::checks_as_it_replays(main, prefix, &crate::host::Os, Vec::new());

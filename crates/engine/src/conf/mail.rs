@@ -108,7 +108,7 @@ impl Builder<'_> {
                 if !self.analysis { return Err(format!("{what} in {at}")) }
                 if ssl_at.is_some() || starttls.is_some() { self.note_refusal(at, what.clone(), what, all_read) }
             }
-            if !l.certificates.is_empty() && !self.analysis {
+            if !l.certificates.is_empty() && (ssl_at.is_some() || starttls.is_some()) && (!self.analysis || self.loading) {
                 let keys = &l.keys;
                 let files: Vec<(PathBuf, PathBuf)> = l.certificates.iter().zip(keys).map(|(c, k)| (c.0.clone(), k.clone())).collect();
                 let client_ca = l.client_certificate.as_ref().filter(|_| l.verify > 0);
@@ -118,7 +118,7 @@ impl Builder<'_> {
                 let load = ssl::MailLoad { index: servers.len(), ciphers: l.ciphers.clone(), commands: l.conf_commands.clone(), alpn: protocol.alpn(), server };
                 self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Mail), journal::Load::Tls(ssl::Load::Mail(Box::new(load)))));
             }
-            if let Some(file) = l.dhparam.as_ref().filter(|_| ssl_at.is_some() || starttls.is_some()).filter(|_| !self.analysis) {
+            if let Some(file) = l.dhparam.as_ref().filter(|_| ssl_at.is_some() || starttls.is_some()).filter(|_| !self.analysis || self.loading) {
                 self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Mail), journal::Load::Tls(ssl::Load::Dhparam(file.clone()))));
             }
             servers.push(MailRead { server, error_log });

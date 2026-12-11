@@ -596,6 +596,7 @@ pub struct Builder<'a> {
     prefix: &'a Path,
     host: &'a dyn Host,
     analysis: bool,
+    loading: bool,
     unread: Vec<Option<Context>>,
     partial: Vec<Context>,
     notes: std::cell::RefCell<crate::config::Notes>,
@@ -710,17 +711,28 @@ pub struct Accepted {
 }
 
 pub fn check(main: &[Directive], prefix: &Path, host: &dyn Host, notes: Vec<crate::config::Note>) -> (Result<Checked, Refused>, Vec<crate::config::Note>) {
-    let (accepted, notes) = accept(main, prefix, host, notes);
+    checked(accept(main, prefix, host, notes))
+}
+
+pub fn check_loading(main: &[Directive], prefix: &Path, host: &dyn Host, notes: Vec<crate::config::Note>, tls: journal::TlsLoader<'_>) -> (Result<Checked, Refused>, Vec<crate::config::Note>) {
+    checked(accept_in(main, prefix, host, notes, Some(tls)))
+}
+
+fn checked((accepted, notes): (Result<Accepted, Refused>, Vec<crate::config::Note>)) -> (Result<Checked, Refused>, Vec<crate::config::Note>) {
     (accepted.map(|Accepted { config: ReadConfig { ignored, warnings, conflicts, .. }, .. }| Checked { ignored, warnings, conflicts }), notes)
 }
 
-pub fn accept(main: &[Directive], prefix: &Path, host: &dyn Host, mut notes: Vec<crate::config::Note>) -> (Result<Accepted, Refused>, Vec<crate::config::Note>) {
-    let Read { mut config, journal, passes, unprovided, mut obsolete, error, .. } = match read(main, prefix, host, Some(&mut notes)) {
+pub fn accept(main: &[Directive], prefix: &Path, host: &dyn Host, notes: Vec<crate::config::Note>) -> (Result<Accepted, Refused>, Vec<crate::config::Note>) {
+    accept_in(main, prefix, host, notes, None)
+}
+
+fn accept_in(main: &[Directive], prefix: &Path, host: &dyn Host, mut notes: Vec<crate::config::Note>, tls: Option<journal::TlsLoader<'_>>) -> (Result<Accepted, Refused>, Vec<crate::config::Note>) {
+    let Read { mut config, journal, passes, unprovided, mut obsolete, error, .. } = match read_in(main, prefix, host, Some(&mut notes), tls.is_some()) {
         Ok(read) => read,
         Err(refused) => return (Err(refused), notes),
     };
     note_unprovided(main, unprovided, &mut notes);
-    let accepted = match journal::check(journal, error, host, &mut notes) {
+    let accepted = match journal::check(journal, error, host, &mut notes, tls) {
         Ok(()) => Ok(Accepted { config, passes }),
         Err(error) => {
             config.warnings.append(&mut obsolete);
@@ -791,6 +803,10 @@ pub struct Read {
 }
 
 pub fn read(main: &[Directive], prefix: &Path, host: &dyn Host, kept: Option<&mut Vec<crate::config::Note>>) -> Result<Read, Refused> {
+    read_in(main, prefix, host, kept, false)
+}
+
+fn read_in(main: &[Directive], prefix: &Path, host: &dyn Host, kept: Option<&mut Vec<crate::config::Note>>, loading: bool) -> Result<Read, Refused> {
     let skipped;
     let mut skips = Skips::new();
     let mut user = Vec::new();
@@ -816,7 +832,7 @@ pub fn read(main: &[Directive], prefix: &Path, host: &dyn Host, kept: Option<&mu
     };
     let combined = Format { line: Template::parse_in(&crate::vars::Names { analyzing: analysis, ..Default::default() }, COMBINED)?, escape: Escape::Default };
     let formats = HashMap::from([("combined".to_string(), combined)]);
-    let mut b = Builder { prefix, host, analysis, unread, partial, notes: std::cell::RefCell::new(notes), formats, format_names: HashMap::from([("combined".to_string(), "combined".to_string())]), logs: Default::default(), upstreams: HashMap::new(), upstream_names: HashMap::new(), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_logs: Default::default(), stream_maps: Vec::new(), stream_tables: Default::default(), stream_groups: Vec::new(), stream_group_names: HashMap::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), mails: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), clients: Vec::new(), stream_clients: 0, names: crate::vars::Names { user, analyzing: analysis, ..Default::default() }, set: Vec::new(), skips, geoip: None, journal: Vec::new(), thread_pools, later: Later::default(), raised_at_http_end: None, unknown_zones: Vec::new() };
+    let mut b = Builder { prefix, host, analysis, loading, unread, partial, notes: std::cell::RefCell::new(notes), formats, format_names: HashMap::from([("combined".to_string(), "combined".to_string())]), logs: Default::default(), upstreams: HashMap::new(), upstream_names: HashMap::new(), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_logs: Default::default(), stream_maps: Vec::new(), stream_tables: Default::default(), stream_groups: Vec::new(), stream_group_names: HashMap::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), mails: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), clients: Vec::new(), stream_clients: 0, names: crate::vars::Names { user, analyzing: analysis, ..Default::default() }, set: Vec::new(), skips, geoip: None, journal: Vec::new(), thread_pools, later: Later::default(), raised_at_http_end: None, unknown_zones: Vec::new() };
     let mut config = ReadConfig { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Default::default(), alert_logs: Default::default(), crit_logs: Default::default(), notice_logs: Default::default(), warn_logs: Default::default(), logs: Default::default(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), mail: Default::default(), stream: Default::default(), upstreams: Default::default(), caches: Default::default(), user_variables: Vec::new(), capture_variables: Vec::new() };
     let error = fill(main, prefix, &mut b, &mut config);
     config.user_variables = b.names.user.clone();
@@ -1148,12 +1164,12 @@ impl Builder<'_> {
         let fixed = names.as_ref().and_then(|(c, k)| text(c).zip(text(k))).map(|(c, k)| (self.path(&c), crate::tls::key_path(self.prefix, &k)));
         s.certificate_vars = names.filter(|_| fixed.is_none()).map(|(c, k)| (c, k, self.prefix.to_path_buf()));
         let keyless = s.certificate.as_ref().filter(|c| !c.0.is_empty() && s.certificate_key.is_none()).map(|_| s.certificate_text.clone());
-        let load = ssl::ClientLoad { commands: s.conf_commands.clone(), protocols: s.protocols, fixed, keyless, password: s.password_file.clone(), verify: (s.verify, s.trusted_certificate.clone(), s.crl.clone(), s.verify_depth), ciphers: s.ciphers.clone(), reuse: s.session_reuse, server_name: s.server_name, used, module: module.to_string(), analyzing: self.analysis };
+        let load = ssl::ClientLoad { commands: s.conf_commands.clone(), protocols: s.protocols, fixed, keyless, password: s.password_file.clone(), verify: (s.verify, s.trusted_certificate.clone(), s.crl.clone(), s.verify_depth), ciphers: s.ciphers.clone(), reuse: s.session_reuse, server_name: s.server_name, used, module: module.to_string(), analyzing: self.analysis && !self.loading };
         let id = self.clients.len();
         let checked = self.analysis.then(|| ssl::check_client(&load));
         self.clients.push(matches!(checked, Some(Ok(true))));
         s.tls_id = Some(id);
-        let phase = if matches!(checked, Some(Ok(_))) { journal::Phase::Directive } else { journal::Phase::BlockEnd(journal::Block::Http) };
+        let phase = if matches!(checked, Some(Ok(_))) && !self.loading { journal::Phase::Directive } else { journal::Phase::BlockEnd(journal::Block::Http) };
         self.journal.push(journal::Event::Load(phase, journal::Load::Tls(ssl::Load::Client { load: Box::new(load), id, after })));
     }
 

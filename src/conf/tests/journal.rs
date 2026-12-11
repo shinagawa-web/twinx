@@ -102,7 +102,7 @@ fn a_reading_error_later_in_http_wins_over_a_failing_proxy_trusted_certificate()
     let e = build_text("http { server { listen 127.0.0.1:8080; location / { proxy_pass https://127.0.0.1:8081; proxy_ssl_verify on; proxy_ssl_trusted_certificate /nonexistent/twinx-journal/ca.crt; } } server { listen 127.0.0.1:8082; log_not_found bogus; } }").unwrap_err();
     assert_eq!(e, BOGUS);
     let e = build_text("http { server { listen 127.0.0.1:8080; location / { proxy_pass https://127.0.0.1:8081; proxy_ssl_verify on; proxy_ssl_trusted_certificate /nonexistent/twinx-journal/ca.crt; } } }").unwrap_err();
-    assert_eq!(e, "cannot load certificate \"/nonexistent/twinx-journal/ca.crt\": BIO_new_file() failed");
+    assert_eq!(e, "cannot load certificate \"/nonexistent/twinx-journal/ca.crt\": BIO_new_file() failed (SSL: error:80000002:system library::No such file or directory:calling fopen(/nonexistent/twinx-journal/ca.crt, r) error:10000080:BIO routines::no such file)");
 }
 
 #[test]

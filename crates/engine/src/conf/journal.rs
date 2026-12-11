@@ -29,6 +29,8 @@ pub enum Load {
     Module(main::Load),
 }
 
+pub type TlsLoader<'a> = &'a mut dyn FnMut(ssl::Load) -> Result<(), String>;
+
 #[allow(dead_code)]
 pub enum Event {
     Load(Phase, Load),
@@ -37,11 +39,14 @@ pub enum Event {
 }
 
 impl Load {
-    fn check(self, trials: &mut zone::Trials<'_>, notes: &mut Vec<crate::config::Note>) -> Result<(), String> {
+    fn check(self, trials: &mut zone::Trials<'_>, notes: &mut Vec<crate::config::Note>, tls: &mut Option<TlsLoader<'_>>) -> Result<(), String> {
         let mut missing = |directive: &str, path: &Path, at: String| notes.push(crate::config::Note::new(at, crate::config::not_given(directive, path)));
         match self {
             Load::Tls(ssl::Load::OcspZone { name, size, at }) => trials.ocsp(name, size, &at),
-            Load::Tls(l) => l.check(),
+            Load::Tls(l) => match tls {
+                Some(load) => load(l),
+                None => l.check(),
+            },
             Load::Cache(l) => trials.cache(l),
             Load::Limit(l) => trials.limit(l),
             Load::Session(l) => trials.session(l),
@@ -52,9 +57,9 @@ impl Load {
     }
 }
 
-pub fn check(journal: Vec<Event>, read: Result<(), String>, host: &dyn Host, notes: &mut Vec<crate::config::Note>) -> Result<(), String> {
+pub fn check(journal: Vec<Event>, read: Result<(), String>, host: &dyn Host, notes: &mut Vec<crate::config::Note>, mut tls: Option<TlsLoader<'_>>) -> Result<(), String> {
     let mut trials = zone::Trials::new(host);
-    walk(journal, read, |load| load.check(&mut trials, notes))
+    walk(journal, read, |load| load.check(&mut trials, notes, &mut tls))
 }
 
 pub fn walk(journal: Vec<Event>, read: Result<(), String>, mut run: impl FnMut(Load) -> Result<(), String>) -> Result<(), String> {

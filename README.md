@@ -1,6 +1,6 @@
 # twinx
 
-If you run nginx, twinx gives you two commands for your configuration. `twinx check` reads it the way nginx 1.30.6 does and lists what nginx would refuse and what twinx would leave out. `twinx explain` says where a request would go: which server and location take it, and what is sent upstream. Neither has side effects.
+If you run nginx, twinx gives you two commands for your configuration. `twinx check` reads it the way nginx 1.30.6 does and lists what nginx would refuse and what twinx would leave out. `twinx explain` says where a request would go: which server and location take it, and what is sent upstream. Neither creates anything: `twinx check` loads the certificates and keys that nginx loads at start, and `twinx check --offline` and `twinx explain` do not.
 
 ## What twinx is
 
@@ -35,7 +35,7 @@ docker run --rm --entrypoint twinx -v "$PWD/site.conf:/site.conf:ro" ghcr.io/shi
 
 ## Checking a configuration
 
-`twinx check <file>` stops where nginx would refuse the configuration, with nginx's own message, and otherwise lists, one line each with the file and line, what twinx leaves out. For this `site.conf`:
+`twinx check <file>` stops where nginx would refuse the configuration, with nginx's own message, also when a certificate or key it names cannot be loaded, and otherwise lists, one line each with the file and line, what twinx leaves out. For this `site.conf`:
 
 ```
 server {
@@ -68,7 +68,7 @@ $ echo $?
 1
 ```
 
-The exit status is 0 when it reads to the end with no unknown directive and no Lua, 1 when the configuration has an unknown directive (a misspelled one comes with `did you mean "proxy_pass"?`) or a Lua directive, as `nginx -t` refuses both, when nginx would refuse it in another way, or when the file cannot be read, and 2 when it is not given one file. More in [docs/check.md](docs/check.md).
+The exit status is 0 when it reads to the end with no unknown directive and no Lua, 1 when the configuration has an unknown directive (a misspelled one comes with `did you mean "proxy_pass"?`) or a Lua directive, as `nginx -t` refuses both, when nginx would refuse it in another way, or when the file cannot be read, and 2 when it is not given one file. `twinx check --offline <file>` loads no certificate, key or other TLS file and, in http, lists them as not loaded, for a configuration checked away from the server it is for. More in [docs/check.md](docs/check.md).
 
 ## Explaining a request
 
