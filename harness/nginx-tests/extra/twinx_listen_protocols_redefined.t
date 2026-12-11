@@ -25,45 +25,45 @@ my $deprecated = 'the "listen ... http2" directive is deprecated, use the "http2
 
 my @cases = (
 	['http proxy_protocol, then without, then again',
-		http("listen 127.0.0.1:8080 proxy_protocol;", "listen 127.0.0.1:8080;", "listen 127.0.0.1:8080 proxy_protocol;"),
+		http_conf("listen 127.0.0.1:8080 proxy_protocol;", "listen 127.0.0.1:8080;", "listen 127.0.0.1:8080 proxy_protocol;"),
 		"$redefined 127.0.0.1:8080 in $f:12\n$ok"],
 	['http proxy_protocol, then without and with backlog',
-		http("listen 127.0.0.1:8080 proxy_protocol;", "listen 127.0.0.1:8080 backlog=10;"),
+		http_conf("listen 127.0.0.1:8080 proxy_protocol;", "listen 127.0.0.1:8080 backlog=10;"),
 		"$redefined 127.0.0.1:8080 in $f:8\n$ok"],
 	['http backlog, then http2 without options',
-		http("listen 127.0.0.1:8080 backlog=10;", "listen 127.0.0.1:8080 http2;"),
+		http_conf("listen 127.0.0.1:8080 backlog=10;", "listen 127.0.0.1:8080 http2;"),
 		"$deprecated in $f:8\n$redefined 127.0.0.1:8080 in $f:8\n$ok"],
 	['http plain, then proxy_protocol twice',
-		http("listen 127.0.0.1:8080;", "listen 127.0.0.1:8080 proxy_protocol;", "listen 127.0.0.1:8080 proxy_protocol;"),
+		http_conf("listen 127.0.0.1:8080;", "listen 127.0.0.1:8080 proxy_protocol;", "listen 127.0.0.1:8080 proxy_protocol;"),
 		"$redefined 127.0.0.1:8080 in $f:12\n$ok"],
 	['http plain, then proxy_protocol',
-		http("listen 127.0.0.1:8080;", "listen 127.0.0.1:8080 proxy_protocol;"), $ok],
+		http_conf("listen 127.0.0.1:8080;", "listen 127.0.0.1:8080 proxy_protocol;"), $ok],
 	['http proxy_protocol, then plain',
-		http("listen 127.0.0.1:8080 proxy_protocol;", "listen 127.0.0.1:8080;"), $ok],
+		http_conf("listen 127.0.0.1:8080 proxy_protocol;", "listen 127.0.0.1:8080;"), $ok],
 	['http proxy_protocol and plain on two ports',
-		http("listen 127.0.0.1:8080 proxy_protocol;", "listen 127.0.0.1:8081;"), $ok],
+		http_conf("listen 127.0.0.1:8080 proxy_protocol;", "listen 127.0.0.1:8081;"), $ok],
 	['stream proxy_protocol, then without and with backlog',
-		stream("listen 127.0.0.1:8090 proxy_protocol;", "listen 127.0.0.1:8090 backlog=10;"),
+		stream_conf("listen 127.0.0.1:8090 proxy_protocol;", "listen 127.0.0.1:8090 backlog=10;"),
 		"$redefined 127.0.0.1:8090 in $f:9\n$ok"],
 	['stream proxy_protocol, then without, then again',
-		stream("listen 127.0.0.1:8090 proxy_protocol;", "listen 127.0.0.1:8090;", "listen 127.0.0.1:8090 proxy_protocol;"),
+		stream_conf("listen 127.0.0.1:8090 proxy_protocol;", "listen 127.0.0.1:8090;", "listen 127.0.0.1:8090 proxy_protocol;"),
 		"$redefined 127.0.0.1:8090 in $f:14\n$ok"],
 	['stream proxy_protocol, then udp on the same port',
-		stream("listen 127.0.0.1:8090 proxy_protocol;", "listen 127.0.0.1:8090 udp;"), $ok],
+		stream_conf("listen 127.0.0.1:8090 proxy_protocol;", "listen 127.0.0.1:8090 udp;"), $ok],
 );
 
 $t->plan(scalar @cases);
 
 is(said($t, $_->[1]), $_->[2], $_->[0]) for @cases;
 
-sub http {
+sub http_conf {
 	my (@listens) = @_;
 	my $n = 0;
 	my $servers = join '', map { $n++; "    server {\n        $_\n        server_name s$n;\n    }\n" } @listens;
 	return "events { }\nhttp {\n$servers}\n";
 }
 
-sub stream {
+sub stream_conf {
 	my (@listens) = @_;
 	my $n = 0;
 	my $servers = join '', map { $n++; "    server {\n        $_\n        server_name s$n;\n        return x;\n    }\n" } @listens;
