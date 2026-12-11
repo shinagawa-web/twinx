@@ -146,7 +146,13 @@ fn listens_on_one_address_that_redefine_protocol_options_are_warned() {
         ("stream { server {\nlisten 127.0.0.1:9000 proxy_protocol; server_name a; return 1; }\nserver { listen 127.0.0.1:9000 backlog=10; server_name b; return 1; } }", vec![warned(3, "127.0.0.1:9000")]),
         ("stream { server {\nlisten 127.0.0.1:9000 proxy_protocol; server_name a; return 1; }\nserver { listen 127.0.0.1:9000; server_name b; return 1; }\nserver { listen 127.0.0.1:9000 proxy_protocol; server_name c; return 1; } }", vec![warned(4, "127.0.0.1:9000")]),
         ("stream { server {\nlisten 127.0.0.1:9000 proxy_protocol; server_name a; return 1; }\nserver { listen 127.0.0.1:9000 udp; server_name b; return 1; } }", vec![]),
+        ("stream { server {\nlisten 127.0.0.1:9000 backlog=10; server_name a; return 1; }\nserver { listen 127.0.0.1:9000 proxy_protocol; server_name b; return 1; } }", vec![warned(3, "127.0.0.1:9000")]),
     ] {
         assert_eq!(build_text(text).unwrap().warnings, warnings, "{text}");
     }
+    let refused = refuse_text("stream { server {\nlisten 127.0.0.1:9000 proxy_protocol; listen 127.0.0.1:9001 default_server; server_name a; return 1; }\nserver { listen 127.0.0.1:9000 backlog=10; listen 127.0.0.1:9001 default_server; server_name b; return 1; } }");
+    assert_eq!(refused, Refused { error: "a duplicate default server for 127.0.0.1:9001 in t.conf:3".into(), warnings: vec![warned(3, "127.0.0.1:9000")] });
+    let port = if crate::host::Host::root(&crate::host::Os) { 80 } else { 8000 };
+    let text = format!("http {{ server {{\nlisten {port} proxy_protocol; server_name a; }}\nserver {{ server_name b; }}\nserver {{ listen {port} proxy_protocol; server_name c; }} }}");
+    assert_eq!(build_text(&text).unwrap().warnings, [warned(4, &format!("0.0.0.0:{port}"))]);
 }

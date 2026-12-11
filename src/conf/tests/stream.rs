@@ -412,15 +412,15 @@ fn a_stream_server_block_is_read_into_plain_data() {
     use crate::conf::stream::stream_server;
     let block = parse("server {\nlisten 127.0.0.1:9000 ssl default_server;\nlisten 127.0.0.1:9001 udp reuseport;\nlisten 127.0.0.1:9002 proxy_protocol accept_filter=dataready;\nreturn 1;\n}", Path::new("t.conf")).unwrap();
     let mut ignored = Vec::new();
-    let server = stream_server(&crate::host::Os, &block[0], &Default::default(), &mut Default::default(), &mut ignored, false).unwrap();
+    let server = stream_server(&crate::host::Os, &block[0], &Default::default(), &mut Default::default(), &mut Vec::new(), &mut ignored, false).unwrap();
     let [a, b, c] = [9000, 9001, 9002].map(|port| Socket::from(SocketAddr::from(([127, 0, 0, 1], port))));
     assert_eq!((server.listen.clone(), server.udp_listen.clone(), server.ssl_listen.clone(), server.proxy_protocol_listen.clone(), server.defaults.clone()), (vec![a.clone(), c.clone()], vec![b.clone()], vec![a.clone()], vec![c.clone()], vec![a.clone()]));
     assert_eq!(server.binds, [(b, true), (c, false)]);
     assert_eq!((server.sockets.len(), server.udp_sockets.len()), (0, 1));
     assert_eq!(ignored, ["accept filters \"accept_filter=dataready\" are not supported on this platform, ignored in t.conf:4"]);
-    assert_eq!(stream_server(&crate::host::Os, &block[0], &[a].into(), &mut Default::default(), &mut ignored, false).unwrap_err(), "a duplicate default server for 127.0.0.1:9000 in t.conf:2");
+    assert_eq!(stream_server(&crate::host::Os, &block[0], &[a].into(), &mut Default::default(), &mut Vec::new(), &mut ignored, false).unwrap_err(), "a duplicate default server for 127.0.0.1:9000 in t.conf:2");
     let empty = parse("server {\nreturn 1;\n}", Path::new("t.conf")).unwrap();
-    assert_eq!(stream_server(&crate::host::Os, &empty[0], &Default::default(), &mut Default::default(), &mut ignored, false).unwrap_err(), "no \"listen\" is defined for server in t.conf:1");
+    assert_eq!(stream_server(&crate::host::Os, &empty[0], &Default::default(), &mut Default::default(), &mut Vec::new(), &mut ignored, false).unwrap_err(), "no \"listen\" is defined for server in t.conf:1");
 }
 
 #[test]

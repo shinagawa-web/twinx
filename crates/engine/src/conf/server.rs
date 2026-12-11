@@ -89,7 +89,11 @@ impl Builder<'_> {
                 _ => {}
             }
         }
-        if s.listen.is_empty() { s.listen.push(SocketAddr::from(([0, 0, 0, 0], 80)).into()); }
+        if s.listen.is_empty() {
+            s.listen.push(SocketAddr::from(([0, 0, 0, 0], 80)).into());
+            let implicit = Socket::from(SocketAddr::from(([0, 0, 0, 0], if self.host.root() { 80 } else { 8000 })));
+            self.listens.entry((implicit.clone(), false)).or_default().protocols(implicit.to_string(), 0, false);
+        }
         s.sockets = if listens.is_empty() { vec![(s.listen[0].clone(), false)] } else { listens };
         let l = &s.level;
         if let Some(cert) = l.ssl_certificate.get(l.ssl_certificate_key.len()).filter(|_| !self.analysis || self.all_read(&[Context::Http, Context::HttpServer])) {

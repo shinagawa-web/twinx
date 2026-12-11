@@ -179,7 +179,6 @@ pub struct StreamServer {
     pub proxy_protocol_listen: Vec<Socket>,
     pub ssl_listen: Vec<Socket>,
     pub defaults: Vec<Socket>,
-    pub redefined: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -419,7 +418,7 @@ pub struct StreamRead {
     pub level: StreamLevel,
 }
 
-pub fn stream_server(host: &dyn Host, d: &Directive, defaults: &HashSet<Socket>, listened: &mut HashMap<(Socket, bool), crate::listen::Listened>, ignored: &mut Vec<String>, analysis: bool) -> Result<StreamServer, String> {
+pub fn stream_server(host: &dyn Host, d: &Directive, defaults: &HashSet<Socket>, listened: &mut HashMap<(Socket, bool), crate::listen::Listened>, obsolete: &mut Vec<String>, ignored: &mut Vec<String>, analysis: bool) -> Result<StreamServer, String> {
     let inner = d.block.as_deref().unwrap_or_default();
     let mut server = StreamServer::default();
     let mut seen: Vec<(Socket, bool)> = Vec::new();
@@ -448,7 +447,9 @@ pub fn stream_server(host: &dyn Host, d: &Directive, defaults: &HashSet<Socket>,
             server.defaults.push(addr.clone());
         }
         let protocols = u8::from(has("proxy_protocol")) | (u8::from(has("ssl")) << 1);
-        server.redefined.extend(listened.entry(socket).or_default().protocols(shown(host, &e.args[0], &addr), protocols, set).map(|w| format!("{w} in {}", e.at)));
+        let given = listened.entry(socket).or_default();
+        given.set |= set;
+        obsolete.extend(given.protocols(shown(host, &e.args[0], &addr), protocols, set).map(|w| format!("{w} in {}", e.at)));
     }
     if !inner.iter().any(|e| e.name == "listen") { return Err(format!("no \"listen\" is defined for server in {}", d.at)) }
     Ok(server)
@@ -674,8 +675,7 @@ impl Builder<'_> {
             let mut level = self.stream_level(inner, SSRV, Context::StreamServer, top.clone())?;
             inner.iter().filter(|e| e.name == "listen").for_each(|e| self.note_host(e, &e.args[0]));
             let noted = self.names_noted();
-            let mut plain = stream_server(self.host, d, &defaults, &mut listened, &mut self.ignored, noted)?;
-            self.obsolete.append(&mut plain.redefined);
+            let plain = stream_server(self.host, d, &defaults, &mut listened, &mut self.obsolete, &mut self.ignored, noted)?;
             if plain.listen.is_empty() && plain.udp_listen.is_empty() { continue }
             let certified = !level.tls.certificates.is_empty();
             let used = certified || level.tls.reject_handshake;

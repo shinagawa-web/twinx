@@ -21,6 +21,7 @@ $t->write_file('error.log', '');
 
 my $ok = 'test is successful';
 my $redefined = 'protocol options redefined for';
+my $implicit = $> == 0 ? 80 : 8000;
 my $deprecated = 'the "listen ... http2" directive is deprecated, use the "http2" directive instead';
 
 my @cases = (
@@ -50,6 +51,17 @@ my @cases = (
 		"$redefined 127.0.0.1:8090 in $f:14\n$ok"],
 	['stream proxy_protocol, then udp on the same port',
 		stream_conf("listen 127.0.0.1:8090 proxy_protocol;", "listen 127.0.0.1:8090 udp;"), $ok],
+	['stream backlog, then proxy_protocol without options',
+		stream_conf("listen 127.0.0.1:8090 backlog=10;", "listen 127.0.0.1:8090 proxy_protocol;"),
+		"$redefined 127.0.0.1:8090 in $f:9\n$ok"],
+	['stream warning kept before a refusal of the same server',
+		stream_conf("listen 127.0.0.1:8090 proxy_protocol; listen 127.0.0.1:8091 default_server;",
+			"listen 127.0.0.1:8090 backlog=10; listen 127.0.0.1:8091 default_server;"),
+		"$redefined 127.0.0.1:8090 in $f:9\n"
+		. "a duplicate default server for 127.0.0.1:8091 in $f:9"],
+	['http implicit listen between two proxy_protocol listens',
+		http_conf("listen $implicit proxy_protocol;", "", "listen $implicit proxy_protocol;"),
+		"$redefined 0.0.0.0:$implicit in $f:12\n$ok"],
 );
 
 $t->plan(scalar @cases);
@@ -77,7 +89,7 @@ sub said {
 	$t->write_file_expand('test.conf', $conf);
 
 	my $err = `$Test::Nginx::NGINX -p $d/ -c test.conf -e test.log -t 2>&1`;
-	my @lines = $err =~ /\[warn\] (?:\d+#\d+: )?(.*)$/mg;
+	my @lines = $err =~ /\[(?:warn|emerg)\] (?:\d+#\d+: )?(.*)$/mg;
 	push @lines, $1 if $err =~ /(test is successful)/;
 	return @lines ? join("\n", @lines) : $err;
 }
