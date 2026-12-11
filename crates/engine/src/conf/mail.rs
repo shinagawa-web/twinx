@@ -101,12 +101,12 @@ impl Builder<'_> {
                     if !self.analysis || all_read { return Err(format!("{what} in {at}")) }
                     self.note(at, what);
                 }
+                if let Some((cert, at)) = l.certificates.get(l.keys.len()) {
+                    let what = format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", cert.display());
+                    if !self.analysis { return Err(format!("{what} in {at}")) }
+                    self.note_refusal(at, what.clone(), what, all_read)
+                }
                 if [1, 2].contains(&l.verify) && l.client_certificate.is_none() && l.trusted_certificate.is_none() { return Err("no ssl_client_certificate or ssl_trusted_certificate for ssl_verify_client".into()) }
-            }
-            if let Some((cert, at)) = l.certificates.get(l.keys.len()) {
-                let what = format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", cert.display());
-                if !self.analysis { return Err(format!("{what} in {at}")) }
-                if ssl_at.is_some() || starttls.is_some() { self.note_refusal(at, what.clone(), what, all_read) }
             }
             if !l.certificates.is_empty() && (ssl_at.is_some() || starttls.is_some()) && (!self.analysis || self.loading) {
                 let keys = &l.keys;
