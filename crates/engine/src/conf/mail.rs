@@ -133,6 +133,7 @@ impl Builder<'_> {
         for (i, d) in block.iter().enumerate() {
             self.check(d, ctx)?;
             once_in(&block[..i], d, &["server_name"])?;
+            duplicate_values(&block[..i], d, &mut self.obsolete);
             let at = |m: String| format!("{m} in {}", d.at);
             let protocol = |n: &str| Protocol::named(n.split('_').next().unwrap_or_default());
             match d.name.as_str() {
