@@ -18,7 +18,7 @@ my $t = Test::Nginx->new()->has(qw/http gzip ssi sub addition charset/)
 
 my $d = $t->testdir();
 
-$t->write_file('mime.conf', <<'EOF');
+$t->write_file_expand('mime.conf', <<'EOF');
 gzip_types text/html Text/CSS;
 gzip_types text/css a/b a/b;
 ssi_types a/b *;
@@ -37,6 +37,7 @@ server {
     location / {
         sub_filter_types x/y x/y * x/y;
         addition_types * text/html;
+        root %%TESTDIR%%;
     }
 }
 EOF
@@ -65,8 +66,6 @@ events {
 
 http {
     %%TEST_GLOBALS_HTTP%%
-
-    root %%TESTDIR%%;
 
     include mime.conf;
 }
