@@ -359,14 +359,15 @@ pub fn accept(config: Arc<Config>, listeners: &[(TcpListener, SocketAddr)], work
             };
             crate::shm::count(Stat::Handled);
             if let Some(server) = config.mail.iter().find(|s| s.listen.contains(&addr)) {
-                let local = if addr.ip().is_unspecified() { stream.local_addr().unwrap_or(addr) } else { addr };
+                let local = if addr.ip().is_unspecified() { stream.local_addr().map_or(addr, |a| SocketAddr::new(a.ip(), addr.port())) } else { addr };
                 let (server, addr) = config.mail.iter().find(|s| local != addr && s.listen.contains(&local)).map_or((server, addr), |s| (s, local));
                 crate::clock::spawn_local(SEAT.scope(seat, crate::mail::serve(server.clone(), stream, (peer, addr, number()))));
                 continue
             }
             if config.stream.iter().any(|s| s.listen.contains(&addr)) {
                 let local = if addr.ip().is_unspecified() { stream.local_addr().unwrap_or(addr) } else { addr };
-                let addr = if local != addr && config.stream.iter().any(|s| s.listen.contains(&local)) { local } else { addr };
+                let found = SocketAddr::new(local.ip(), addr.port());
+                let addr = if found != addr && config.stream.iter().any(|s| s.listen.contains(&found)) { found } else { addr };
                 crate::clock::spawn_local(SEAT.scope(seat, crate::stream_proxy::serve_in(config.clone(), stream, (addr, peer, local))));
                 continue
             }

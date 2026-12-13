@@ -428,7 +428,7 @@ pub fn stream_server(host: &dyn Host, d: &Directive, defaults: &HashSet<Socket>,
         let udp = e.args[1..].iter().any(|p| p == "udp");
         let addr = match Socket::unix(&e.args[0]) {
             Some(socket) => socket,
-            None => listen_addr(host, &e.args[0], analysis).map_err(|m| format!("{m} in {}", e.at))?.into(),
+            None => listen_addr(host, &e.args[0], analysis, 0).map_err(|m| format!("{m} in {}", e.at))?.into(),
         };
         let params = listening(&e.args[1..], &e.at, &["default_server", "udp", "bind", "fastopen=", "backlog=", "rcvbuf=", "sndbuf=", "accept_filter=", "deferred", "ipv6only=", "reuseport", "multipath", "ssl", "so_keepalive=", "proxy_protocol"])?;
         let has = |w: &str| e.args[1..].iter().any(|a| a == w);

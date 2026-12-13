@@ -70,7 +70,7 @@ pub fn listen_ports(host: &dyn Host, arg: &str, analysis: bool) -> Result<Vec<So
     if let Some(e) = url_error(arg, false, true) { return Err(format!("{e} in \"{arg}\" of the \"listen\" directive")) }
     let at = arg.rfind([':', ']']).map_or(0, |i| i + 1);
     let Some((from, to)) = arg[at..].split_once('-').filter(|_| arg[at..].bytes().all(|b| b.is_ascii_digit() || b == b'-')) else {
-        let addr = listen_addr(host, arg, analysis)?;
+        let addr = listen_addr(host, arg, analysis, 80)?;
         return if addr.port() == 0 { Err(format!("invalid port in \"{arg}\" of the \"listen\" directive")) } else { Ok(vec![addr.into()]) };
     };
     let port = |p: &str| p.parse::<u16>().ok().filter(|p| *p > 0);
@@ -78,19 +78,19 @@ pub fn listen_ports(host: &dyn Host, arg: &str, analysis: bool) -> Result<Vec<So
     let name = arg[..at].strip_suffix(':').unwrap_or(&arg[..at]);
     (from <= to).then_some(()).ok_or_else(|| format!("invalid port range in \"{arg}\" of the \"listen\" directive"))?;
     let first = if name.is_empty() { from.to_string() } else { format!("{name}:{from}") };
-    let addr = listen_addr(host, &first, analysis).map_err(|e| e.replace(&format!("\"{first}\""), &format!("\"{arg}\"")))?;
+    let addr = listen_addr(host, &first, analysis, 80).map_err(|e| e.replace(&format!("\"{first}\""), &format!("\"{arg}\"")))?;
     Ok((from..=to).map(|p| { let mut a = addr; a.set_port(p); Socket::from(a) }).collect())
 }
 
-pub fn listen_addr(host: &dyn Host, arg: &str, analysis: bool) -> Result<SocketAddr, String> {
+pub fn listen_addr(host: &dyn Host, arg: &str, analysis: bool, default_port: u16) -> Result<SocketAddr, String> {
     if let Some(e) = url_error(arg, false, true) { return Err(format!("{e} in \"{arg}\" of the \"listen\" directive")) }
     let any = arg.strip_prefix('*').filter(|rest| rest.is_empty() || rest.starts_with(':'));
     let addr = any.map_or_else(|| arg.to_string(), |rest| format!("0.0.0.0{rest}"));
-    if let Some((_, port)) = host_port(&addr, 80).filter(|_| analysis && listen_name(&addr).is_some()) {
+    if let Some((_, port)) = host_port(&addr, default_port).filter(|_| analysis && listen_name(&addr).is_some()) {
         let ip = listen_name(&addr).and_then(|name| stand_in(host, name)).unwrap_or(IpAddr::from([0, 0, 0, 0]));
         return Ok(SocketAddr::new(ip, port));
     }
-    listen(host, &addr).map_err(|_| format!("host not found in \"{arg}\" of the \"listen\" directive"))
+    listen_on(host, &addr, default_port).map_err(|_| format!("host not found in \"{arg}\" of the \"listen\" directive"))
 }
 
 pub fn listen_name(arg: &str) -> Option<&str> {
@@ -157,7 +157,11 @@ pub fn unchecked_host(name: &str, directive: &str) -> String {
 }
 
 pub fn listen(host: &dyn Host, arg: &str) -> Result<SocketAddr, String> {
-    let with_port = if arg.parse::<u16>().is_ok() { format!("0.0.0.0:{arg}") } else if arg.contains(':') && !arg.ends_with(']') { arg.to_string() } else { format!("{arg}:80") };
+    listen_on(host, arg, 80)
+}
+
+fn listen_on(host: &dyn Host, arg: &str, default_port: u16) -> Result<SocketAddr, String> {
+    let with_port = if arg.parse::<u16>().is_ok() { format!("0.0.0.0:{arg}") } else if arg.contains(':') && !arg.ends_with(']') { arg.to_string() } else { format!("{arg}:{default_port}") };
     let addr = socket_addrs(host, &with_port).ok().and_then(|a| a.into_iter().next());
     addr.ok_or_else(|| format!("host not found in \"{arg}\" of the \"listen\" directive"))
 }

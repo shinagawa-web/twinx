@@ -721,3 +721,10 @@ fn geo_duplicates_and_deletes_warn_in_http_and_stream() {
         "no address range \"10.0.0.0-10.0.0.1\" to delete in t.conf:5",
     ]);
 }
+
+#[test]
+fn stream_listen_without_a_port_gets_port_zero() {
+    let c = build_text("stream { server { listen 127.0.0.1; listen [::1]; return 1; } server { listen *; listen 127.0.0.2 udp; return 1; } }").unwrap();
+    let ports = |s: &Arc<crate::stream_proxy::Server>| s.listen.iter().chain(&s.udp_listen).map(|a| a.to_string()).collect::<Vec<_>>();
+    assert_eq!(c.stream.iter().map(ports).collect::<Vec<_>>(), [vec!["127.0.0.1:0", "[::1]:0"], vec!["0.0.0.0:0", "127.0.0.2:0"]]);
+}

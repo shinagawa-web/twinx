@@ -179,3 +179,11 @@ fn mail_auth_values_given_twice_warn_as_nginx_does() {
     let c = build_text("mail { imap_auth plain login; imap_auth PLAIN; pop3_auth apop apop; smtp_auth none cram-md5 none; }").unwrap();
     assert_eq!(c.warnings, [dup("PLAIN"), dup("apop"), dup("none")]);
 }
+
+#[test]
+fn mail_listen_without_a_port_gets_port_zero_and_guesses_no_protocol() {
+    let c = build_text("mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1; listen [::1]; protocol imap; } }").unwrap();
+    assert_eq!(c.mail[0].listen.iter().map(|a| a.to_string()).collect::<Vec<_>>(), ["127.0.0.1:0", "[::1]:0"]);
+    assert_eq!(build_text("mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1; } }").unwrap_err(), "unknown mail protocol for server in t.conf:1");
+    assert_eq!(build_text("mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1; protocol smtp; } server { listen 127.0.0.1; protocol smtp; } }").unwrap_err(), "duplicate \"127.0.0.1:0\" address and port pair in t.conf:1");
+}
