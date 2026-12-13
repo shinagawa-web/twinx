@@ -180,7 +180,7 @@ fn reading_http_stream_and_mail_takes_machine_facts_from_the_host_only() {
     assert_eq!((&read.config.servers[0].listen, &read.upstreams["u"].peers[0].addr), (&vec![addr(8080).into()], &Addr::Inet(addr(8081))));
     assert_eq!(read.implicit.values().map(|(_, a)| a.clone()).collect::<Vec<_>>(), [[Addr::Inet(addr(8082)), Addr::Inet("[::2]:8082".parse().unwrap())]]);
     assert_eq!((&read.stream[0].server.listen, &read.stream[0].level.pass_to, &read.stream_groups[0].peers[0].addr), (&vec![addr(9000).into()], &pass(), &addr(9001).into()));
-    assert_eq!(read.mail.iter().map(|m| (m.server.name.as_str(), m.server.listen.clone(), m.server.auth_http.as_ref().map(|a| a.addr))).collect::<Vec<_>>(), [("fake", vec![addr(25)], Some(addr(81))), ("mx", vec![addr(26)], Some(addr(81)))]);
+    assert_eq!(read.mail.iter().map(|m| (m.server.name.as_str(), m.server.listen.clone(), m.server.auth_http.as_ref().map(|a| crate::unix::of(&a.addr)))).collect::<Vec<_>>(), [("fake", vec![addr(25)], Some(addr(81))), ("mx", vec![addr(26)], Some(addr(81)))]);
     let analyzed = super::super::read(&main, Path::new("/p"), &Fake, Some(&mut Vec::new())).unwrap_or_else(|r| panic!("{}", r.error));
     assert_eq!(analyzed.error, Ok(()));
     assert_eq!((analyzed.mail[0].server.name.as_str(), &analyzed.stream[0].level.pass_to), ("fake", &pass()));
