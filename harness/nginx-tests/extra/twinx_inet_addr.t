@@ -56,15 +56,16 @@ http {
         }
 
         location /access {
+            root    %%TESTDIR%%;
             allow   192.168.010.0/24;
             deny    all;
-            return  200 allowed;
         }
     }
 }
 
 END
 
+$t->write_file('access', 'allowed');
 $t->run();
 
 like(http_get('/geo?a=010.0.0.3'), qr/\r\n\r\nzeros no$/, 'geo range with leading zeros');
