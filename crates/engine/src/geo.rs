@@ -1,4 +1,4 @@
-use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -53,32 +53,129 @@ pub fn mapped(ip: IpAddr) -> u128 {
     match ip { IpAddr::V4(a) => u128::from(a.to_ipv6_mapped()), IpAddr::V6(a) => u128::from(a) }
 }
 
+pub fn inet_addr(s: &str) -> Option<u32> {
+    let (mut addr, mut octet, mut dots) = (0u32, 0u32, 0usize);
+    for c in s.bytes() {
+        match c {
+            b'0'..=b'9' => {
+                octet = octet * 10 + u32::from(c - b'0');
+                if octet > 255 { return None }
+            }
+            b'.' => (addr, octet, dots) = ((addr << 8) + octet, 0, dots + 1),
+            _ => return None,
+        }
+    }
+    (dots == 3).then(|| (addr << 8) + octet).filter(|a| *a != u32::MAX)
+}
+
+pub fn inet6_addr(s: &str) -> Option<Ipv6Addr> {
+    let p = s.as_bytes();
+    let p = if p.first() == Some(&b':') { &p[1..] } else if p.is_empty() { return None } else { p };
+    let mut out = [0u8; 16];
+    let (mut at, mut zero, mut digit, mut nibbles, mut word, mut n) = (0usize, None, None, 0, 0u32, 8usize);
+    let mut i = 0;
+    while i < p.len() {
+        let c = p[i];
+        i += 1;
+        if c == b':' {
+            if nibbles > 0 {
+                digit = Some(i);
+                out[at..at + 2].copy_from_slice(&(word as u16).to_be_bytes());
+                at += 2;
+                n -= 1;
+                if n > 0 {
+                    (nibbles, word) = (0, 0);
+                    continue
+                }
+            } else if zero.is_none() {
+                (digit, zero) = (Some(i), Some(at));
+                continue
+            }
+            return None
+        }
+        if c == b'.' && nibbles > 0 {
+            let d = digit.filter(|_| n >= 2)?;
+            word = inet_addr(std::str::from_utf8(&p[d..]).ok()?)?;
+            out[at..at + 2].copy_from_slice(&((word >> 16) as u16).to_be_bytes());
+            at += 2;
+            n -= 1;
+            break
+        }
+        nibbles += 1;
+        if nibbles > 4 { return None }
+        word = word * 16 + char::from(c).to_digit(16)?;
+    }
+    if nibbles == 0 && zero.is_none() { return None }
+    out[at..at + 2].copy_from_slice(&(word as u16).to_be_bytes());
+    at += 2;
+    n -= 1;
+    match (n, zero) {
+        (0, None) => {}
+        (1.., Some(z)) => {
+            out.copy_within(z..at, z + n * 2);
+            out[z..z + n * 2].fill(0);
+        }
+        _ => return None,
+    }
+    Some(Ipv6Addr::from(out))
+}
+
+pub fn parse_addr(s: &str) -> Option<IpAddr> {
+    inet_addr(s).map(|a| IpAddr::V4(a.into())).or_else(|| inet6_addr(s).map(IpAddr::V6))
+}
+
+fn atoi(s: &str) -> Option<i64> {
+    s.bytes().all(|b| b.is_ascii_digit()).then(|| s.parse().ok()).flatten()
+}
+
+fn parse_addr_port(s: &str) -> Option<IpAddr> {
+    if let Some(ip) = parse_addr(s) { return Some(ip) }
+    let (host, port) = match s.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((host, "")) => return parse_addr(host),
+            Some((host, port)) => (host, port.strip_prefix(':')?),
+            None => return None,
+        },
+        None => s.split_once(':')?,
+    };
+    atoi(port).filter(|p| (1..=65535).contains(p))?;
+    parse_addr(host)
+}
+
 pub fn ip(s: &str) -> Option<u128> {
-    s.parse::<IpAddr>().or_else(|_| s.parse::<SocketAddr>().map(|a| a.ip())).ok().map(mapped)
+    parse_addr(s).map(mapped)
 }
 
 pub fn net(s: &str) -> Option<Net> {
     let (addr, len) = s.split_once('/').map_or((s, None), |(a, l)| (a, Some(l)));
-    let ip = addr.parse::<IpAddr>().ok()?;
+    let ip = parse_addr(addr)?;
     let (max, extra) = if ip.is_ipv4() { (32, 96) } else { (128, 0) };
-    let len = len.map_or(Some(max), |l| l.parse::<u32>().ok().filter(|n| *n <= max))? + extra;
+    let len = len.map_or(Some(max), |l| atoi(l).filter(|n| *n <= i64::from(max)).map(|n| n as u32))? + extra;
     let mask = if len == 0 { 0 } else { u128::MAX << (128 - len) };
     Some(Net { addr: mapped(ip) & mask, len })
 }
 
+pub fn host_net(ip: IpAddr) -> Net {
+    Net { addr: mapped(ip), len: 128 }
+}
+
+pub fn cidr(s: &str) -> Option<Net> {
+    if s == "255.255.255.255" { Some(host_net(IpAddr::V4(Ipv4Addr::BROADCAST))) } else { net(s) }
+}
+
 pub fn low_bits(s: &str, at: &str) -> Option<String> {
-    let ip = s.split_once('/').map_or(s, |(a, _)| a).parse::<IpAddr>().ok()?;
+    let ip = parse_addr(s.split_once('/').map_or(s, |(a, _)| a))?;
     net(s).filter(|n| n.addr != mapped(ip)).map(|_| format!("low address bits of {s} are meaningless in {at}"))
 }
 
 fn v4(s: &str) -> Option<u32> {
-    s.parse::<Ipv4Addr>().ok().map(u32::from).filter(|a| *a != u32::MAX)
+    inet_addr(s)
 }
 
 type Key = (bool, Net);
 
 fn cidr_key(s: &str, at: &str) -> Result<Key, String> {
-    let n = net(s).ok_or_else(|| format!("invalid network \"{s}\" in {at}"))?;
+    let n = cidr(s).ok_or_else(|| format!("invalid network \"{s}\" in {at}"))?;
     Ok((s.split_once('/').map_or(s, |(a, _)| a).contains(':'), n))
 }
 
@@ -178,7 +275,7 @@ pub fn parse_in(names: &Names, args: &[String], block: &[Directive], at: &str, s
         if d.args.len() != 1 || d.block.is_some() { return Err(format!("invalid number of the geo parameters in {at}")) }
         let (key, value) = (d.name.as_str(), &d.args[0]);
         if key == "proxy" && !stream {
-            geo.proxies.push(net(value).ok_or_else(|| format!("invalid network \"{value}\" in {at}"))?);
+            geo.proxies.push(cidr(value).ok_or_else(|| format!("invalid network \"{value}\" in {at}"))?);
             warnings.extend(low_bits(value, at));
             continue
         }
@@ -231,7 +328,7 @@ pub fn forwarded(mut addr: u128, mut xff: &str, proxies: &[Net], recursive: bool
     while proxies.iter().any(|p| p.holds(addr)) {
         let list = xff.trim_end_matches([' ', ',']);
         let (head, last) = list.rfind([' ', ',']).map_or(("", list), |i| (&list[..i], &list[i + 1..]));
-        let Some(next) = ip(last) else { break };
+        let Some(next) = parse_addr_port(last).map(mapped) else { break };
         addr = next;
         if !recursive || head.is_empty() { break }
         xff = head;

@@ -40,7 +40,7 @@ pub fn real_ip_from(host: &dyn Host, arg: &str) -> Result<Vec<crate::geo::Net>, 
     let not_found = || format!("host not found in set_real_ip_from \"{arg}\"");
     if arg.contains('/') { return Err(not_found()) }
     let addrs = host.resolve(arg, 0).map_err(|_| not_found())?;
-    let nets: Vec<_> = addrs.into_iter().filter_map(|a| crate::geo::net(&a.ip().to_string())).collect();
+    let nets: Vec<_> = addrs.into_iter().map(|a| crate::geo::host_net(a.ip())).collect();
     if nets.is_empty() { Err(not_found()) } else { Ok(nets) }
 }
 
