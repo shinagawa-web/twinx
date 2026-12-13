@@ -83,6 +83,7 @@ fn listen_port_ranges() {
 fn listen_forms() {
     assert_eq!(listen(&crate::host::Os, "8080").unwrap(), "0.0.0.0:8080".parse().unwrap());
     assert_eq!(listen(&crate::host::Os, "127.0.0.1").unwrap(), "127.0.0.1:80".parse().unwrap());
+    assert_eq!(listen(&crate::host::Os, "[::1]").unwrap(), "[::1]:80".parse().unwrap());
 }
 
 #[test]

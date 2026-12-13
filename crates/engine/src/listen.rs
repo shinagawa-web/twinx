@@ -157,7 +157,7 @@ pub fn unchecked_host(name: &str, directive: &str) -> String {
 }
 
 pub fn listen(host: &dyn Host, arg: &str) -> Result<SocketAddr, String> {
-    let with_port = if arg.contains(':') { arg.to_string() } else if arg.parse::<u16>().is_ok() { format!("0.0.0.0:{arg}") } else { format!("{arg}:80") };
+    let with_port = if arg.parse::<u16>().is_ok() { format!("0.0.0.0:{arg}") } else if arg.contains(':') && !arg.ends_with(']') { arg.to_string() } else { format!("{arg}:80") };
     let addr = socket_addrs(host, &with_port).ok().and_then(|a| a.into_iter().next());
     addr.ok_or_else(|| format!("host not found in \"{arg}\" of the \"listen\" directive"))
 }

@@ -150,9 +150,11 @@ impl Builder<'_> {
                     let url = d.args[0].strip_prefix("http://").unwrap_or(&d.args[0]);
                     if let Some(e) = url_error(url, true, false) { return Err(at(format!("{e} in auth_http \"{url}\""))) }
                     let host = url.split('/').next().unwrap_or_default();
-                    if !self.names_noted() && listen(self.host, host).is_err() {
+                    let unix = unix_url(url).is_some();
+                    if !self.names_noted() && !(self.analysis && unix) && listen(self.host, host).is_err() {
                         return Err(at(format!("host not found in auth_http \"{url}\"")));
                     }
+                    if unix { self.note(&d.at, format!("auth_http \"{url}\" on a unix socket is not implemented by twinx")) }
                     self.note_host(d, host);
                     l.auth_http = Some(d.args[0].clone());
                 }

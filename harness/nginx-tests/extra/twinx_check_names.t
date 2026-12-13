@@ -75,6 +75,10 @@ my @cases = (
 	. ' mail { auth_http localhost:8084/auth; server { listen localhost:8143;'
 	. ' protocol imap; } }',
 	'ok',
+	'auth_http IPv6 without port', undef,
+	'mail { auth_http http://[::1]/auth;'
+	. ' server { listen 127.0.0.1:8143; protocol imap; } }',
+	'ok',
 	'localhost', undef,
 	'http { %%TEST_GLOBALS_HTTP%% upstream u { server localhost:8082; }'
 	. ' server { listen localhost:8080; location / { proxy_pass http://u; }'
@@ -84,9 +88,20 @@ my @cases = (
 	'ok',
 );
 
-my @ways = $twinx ? ('-t', 'check', 'check --offline') : ('-t');
+my @unix = (
+	'syslog unix socket',
+	'error_log syslog:server=unix:/dev/log;'
+	. ' http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080;'
+	. ' access_log syslog:server=unix:/var/run/log.sock; } }',
+	'auth_http unix socket',
+	'mail { auth_http unix:/run/auth.sock:/auth;'
+	. ' server { listen 127.0.0.1:8143; protocol imap; } }',
+);
 
-$t->plan(@cases / 4 * @ways);
+my @ways = $twinx ? ('-t', 'check', 'check --offline') : ('-t');
+my @checks = $twinx ? ('check', 'check --offline') : ('-t');
+
+$t->plan(@cases / 4 * @ways + @unix / 2 * @checks);
 
 for (my $i = 0; $i < @cases; $i += 4) {
 	my ($name, $needle, $block, $want) = @cases[$i .. $i + 3];
@@ -97,6 +112,14 @@ for (my $i = 0; $i < @cases; $i += 4) {
 		} else {
 			is($got, "$want at $line", "$way, $name");
 		}
+	}
+}
+
+for (my $i = 0; $i < @unix; $i += 2) {
+	my ($name, $block) = @unix[$i .. $i + 1];
+	for my $way (@checks) {
+		my ($got) = said($t, $block, $way, undef);
+		is($got, 'ok', "$way, $name");
 	}
 }
 
