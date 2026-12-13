@@ -63,6 +63,11 @@ mod tests {
         assert_eq!([at(&g, "127.0.0.0"), at(&g, "127.0.0.1"), at(&g, "127.0.0.2"), at(&g, "127.0.0.5"), at(&g, "127.0.0.6"), at(&g, "127.0.1.0")], ["a", "b", "b", "d", "a", "d"]);
         assert_eq!(geo(&["$g"], "ranges; 2.0.0.0-1.0.0.0 x;").unwrap_err(), "invalid range \"2.0.0.0-1.0.0.0\" in t:1");
         assert_eq!(geo(&["$g"], "ranges; 10.0.0.10-10.0.0.20 a; 10.0.0.0-10.0.0.15 b;").unwrap_err(), "range \"10.0.0.0-10.0.0.15\" overlaps \"10.0.0.10-10.0.0.20\" in t:1");
+        for text in ["10.0.0.0/8 a; ranges;", "default d; ranges;", "delete 10.0.0.0/8; ranges;"] {
+            assert_eq!(geo(&["$g"], text).unwrap_err(), "the \"ranges\" directive must be the first directive inside \"geo\" block in t:1", "{text}");
+        }
+        let g = geo(&["$g"], "proxy 10.0.0.0/8; volatile; proxy_recursive; ranges; ranges; default d; 127.0.0.1-127.0.0.2 a;").unwrap();
+        assert_eq!([at(&g, "127.0.0.1"), at(&g, "127.0.0.3")], ["a", "d"]);
     }
 
     fn warned(text: &str) -> (Geo, Vec<String>) {
@@ -159,5 +164,44 @@ mod tests {
         assert_eq!(forwarded(lo, "junk", &proxies, true), lo);
         assert_eq!(forwarded(a, "10.0.0.1", &proxies, true), a);
         assert_eq!(forwarded(lo, "127.0.0.1:80", &proxies, false), lo);
+        assert_eq!([forwarded(lo, "010.0.0.1", &proxies, false), forwarded(lo, "10.0.0.1:080", &proxies, false), forwarded(lo, "10.0.0.1:0", &proxies, false), forwarded(lo, "10.0.0.1:+80", &proxies, false)], [b, b, lo, lo]);
+        assert_eq!([forwarded(lo, "[::1]:80", &proxies, false), forwarded(lo, "[::1]", &proxies, false), forwarded(lo, "[::1]x", &proxies, false)], [ip("::1").unwrap(), ip("::1").unwrap(), lo]);
+        assert_eq!(forwarded(lo, "255.255.255.255", &proxies, false), lo);
+    }
+
+    #[test]
+    fn forwarded_addresses_trust_proxies_of_the_client_family_only() {
+        let (lo, six, b) = (ip("127.0.0.1").unwrap(), ip("::1").unwrap(), ip("10.0.0.1").unwrap());
+        for p in ["::/0", "::ffff:127.0.0.0/104", "::ffff:0:0/96"] {
+            assert_eq!(forwarded(lo, "10.0.0.1", &[net(p).unwrap()], false), lo, "{p}");
+        }
+        assert_eq!([forwarded(six, "10.0.0.1", &[net("::/0").unwrap()], false), forwarded(lo, "10.0.0.1", &[net("0.0.0.0/0").unwrap()], false), forwarded(six, "10.0.0.1", &[net("0.0.0.0/0").unwrap()], false)], [b, b, six]);
+        let g = geo(&["$g"], "proxy ::/0; 10.0.0.0/8 ten; default d;").unwrap();
+        let mut r = crate::vars::tests::request();
+        r.peer = std::net::SocketAddr::new([127, 0, 0, 1].into(), 1);
+        r.headers.push(("X-Forwarded-For".into(), "10.1.1.1".into()));
+        assert_eq!(value(&g, &r, &Sent::default()), "d");
+        let g = geo(&["$g"], "proxy 10.0.0.0/8; 10.0.0.0/8 in; default d;").unwrap();
+        r.peer = std::net::SocketAddr::new([10, 0, 0, 1].into(), 1);
+        r.headers = vec![("X-Forwarded-For".into(), "255.255.255.255".into())];
+        assert_eq!(value(&g, &r, &Sent::default()), "in");
+    }
+
+    #[test]
+    fn addresses_and_prefix_lengths_parse_as_nginx_does() {
+        assert_eq!([inet_addr("010.0.0.1"), inet_addr("192.168.01.1"), inet_addr("1..2.3"), inet_addr(".1.2.3"), inet_addr("1.2.3.")], [Some(0x0a00_0001), Some(0xc0a8_0101), Some(0x0100_0203), Some(0x0001_0203), Some(0x0102_0300)]);
+        assert_eq!([inet_addr("255.255.255.255"), inet_addr("1.2.3.256"), inet_addr("1.2.3"), inet_addr("1.2.3.4.5"), inet_addr(""), inet_addr("1.2.3.4 ")], [None; 6]);
+        assert_eq!([net("192.168.01.1/24"), net("10.0.0.1/08"), net("010.0.0.1")], [net("192.168.1.0/24"), net("10.0.0.0/8"), net("10.0.0.1/32")]);
+        assert_eq!([net("10.0.0.1/+8"), net("10.0.0.1/"), net("10.0.0.1/33"), net("10.0.0.1/ 8"), net("255.255.255.255"), net("255.255.255.255/32"), net("::/129"), net("::/+0")], [None; 8]);
+        assert_eq!(cidr("255.255.255.255"), Some(host_net(std::net::IpAddr::from([255, 255, 255, 255]))));
+        for a in ["::", "::1", "1::", "2001:db8::1", "1:2:3:4:5:6:7:8", "::ffff:192.0.2.1", "fe80::1:2", "FE80::A"] { assert_eq!(inet6_addr(a), Some(a.parse().unwrap()), "{a}") }
+        assert_eq!([inet6_addr("::ffff:010.0.0.1"), inet6_addr(":1::"), inet6_addr("::ffff:1..2.3")], [Some("::ffff:10.0.0.1".parse().unwrap()), Some("1::".parse().unwrap()), Some("::ffff:1.0.2.3".parse().unwrap())]);
+        for a in ["", ":", "1:2:3:4:5:6:7:8:9", "1::2::3", "12345::", "1:2:3:4:5:6:7", "g::", "1.2.3.4", "::255.255.255.255"] { assert_eq!(inet6_addr(a), None, "{a}") }
+        assert_eq!(low_bits("192.168.01.1/24", "t:1").as_deref(), Some("low address bits of 192.168.01.1/24 are meaningless in t:1"));
+        let g = geo(&["$g"], "ranges; default d; 010.0.0.1-10.0.0.5 a; 1..2.3-1.0.2.5 b;").unwrap();
+        assert_eq!([at(&g, "10.0.0.3"), at(&g, "1.0.2.4"), at(&g, "10.0.0.6")], ["a", "b", "d"]);
+        let g = geo(&["$g"], "default d; 192.168.01.0/24 a; 255.255.255.255 b;").unwrap();
+        assert_eq!([at(&g, "192.168.1.9"), at(&g, "10.0.0.1")], ["a", "d"]);
+        assert_eq!(geo(&["$g"], "10.0.0.0/+8 a;").unwrap_err(), "invalid network \"10.0.0.0/+8\" in t:1");
     }
 }

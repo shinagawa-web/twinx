@@ -337,6 +337,7 @@ pub fn stream_level_plain(host: &dyn Host, p: &mut StreamLevel, d: &Directive, m
         },
         "server_name" => {
             for n in &d.args {
+                if let Some(e) = crate::server_name::invalid(n) { return Err(at(e)) }
                 if n.contains('/') { obsolete.push(format!("server name \"{n}\" has suspicious symbols in {}", d.at)) }
                 if p.server_name.is_empty() && p.names.is_empty() && p.name_regexes.is_empty() { p.server_name = n.strip_prefix('.').unwrap_or(n).to_string() }
                 if let Some(re) = n.strip_prefix('~') {
@@ -437,8 +438,9 @@ pub fn stream_server(host: &dyn Host, d: &Directive, defaults: &HashSet<Socket>,
         if params != Listening::default() { if udp { server.udp_sockets.push((addr.clone(), params)) } else { server.sockets.push((addr.clone(), params)) } }
         let socket = (addr.clone(), udp);
         if seen.contains(&socket) { return Err(format!("duplicate \"{}\" address and port pair in {}", shown(host, &e.args[0], &addr), e.at)) }
-        if udp { server.udp_listen.push(addr.clone()) } else { server.listen.push(addr.clone()) }
         let set = e.args[1..].iter().any(|p| !["default_server", "udp", "ssl", "proxy_protocol"].contains(&p.as_str()));
+        if set && listened.get(&socket).is_some_and(|g| g.set) { return Err(format!("duplicate listen options for {} in {}", shown(host, &e.args[0], &addr), e.at)) }
+        if udp { server.udp_listen.push(addr.clone()) } else { server.listen.push(addr.clone()) }
         if set { server.binds.push(socket.clone()) }
         seen.push(socket.clone());
         if has("proxy_protocol") { server.proxy_protocol_listen.push(addr.clone()) }

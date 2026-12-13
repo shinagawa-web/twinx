@@ -85,6 +85,12 @@ pub fn url_error(url: &str, uri_part: bool, listen: bool) -> Option<&'static str
     host.is_empty().then_some("no host")
 }
 
+pub fn unix_error(url: &str, uri_part: bool) -> Option<&'static str> {
+    let path = url.get(..5).filter(|p| p.eq_ignore_ascii_case("unix:")).map(|_| &url[5..])?;
+    let path = if uri_part { path.split_once(':').map_or(path, |(p, _)| p) } else { path };
+    if path.is_empty() { Some("no path in the unix domain socket") } else if path.len() >= 108 { Some("too long path in the unix domain socket") } else { None }
+}
+
 pub fn unix_url(rest: &str) -> Option<(&str, Option<String>)> {
     let path = rest.get(..5).filter(|p| p.eq_ignore_ascii_case("unix:")).map(|_| &rest[5..])?;
     Some(path.split_once(':').map_or((path, None), |(p, uri)| (p, Some(uri.to_string()))))
@@ -147,6 +153,17 @@ mod tests {
             ("a:80-x", Some("invalid port")), ("[::]:81-x", Some("invalid port")), ("a/b", Some("invalid host")), ("80", None), ("80-81", None), ("80-x", None), ("x-80", None), ("a:80-81", None), ("*", None),
         ] {
             assert_eq!(url_error(url, false, true), want, "{url}");
+        }
+    }
+
+    #[test]
+    fn unix_paths_are_refused_as_nginx_refuses_them() {
+        let long = format!("unix:/{}", "a".repeat(107));
+        for (url, uri_part, want) in [
+            ("unix:", false, Some("no path in the unix domain socket")), ("UNIX:", false, Some("no path in the unix domain socket")), ("unix::/a", true, Some("no path in the unix domain socket")),
+            (&long[..long.len() - 1], false, None), (&long, false, Some("too long path in the unix domain socket")), ("unix:/a:/b", true, None), ("unix:/a", false, None), ("a:80", false, None),
+        ] {
+            assert_eq!(unix_error(url, uri_part), want, "{url}");
         }
     }
 

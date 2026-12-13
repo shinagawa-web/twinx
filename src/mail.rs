@@ -1081,7 +1081,7 @@ pub async fn serve(server: Arc<Server>, mut tcp: TcpStream, (peer, addr, number)
             _ => return,
         }
     } else { None };
-    let trusted = server.real_ip_from.iter().any(|n| n.holds(crate::geo::mapped(peer.ip())));
+    let trusted = server.real_ip_from.iter().any(|n| n.matches(crate::geo::mapped(peer.ip())));
     let peer = proxied.as_ref().and_then(|p| p.src).filter(|_| trusted).unwrap_or(peer);
     let mut client = Client { number, peer, local, addr, proxied, host: String::new() };
     let state = |what: &str| info(&server, &format!("*{number} {what} while in auth state, client: {}, server: {addr}", peer.ip()));

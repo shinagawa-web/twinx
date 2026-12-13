@@ -99,14 +99,14 @@ const CHECK_USAGE: &str = "usage: twinx check [--offline] <file>
 
 Reads <file> as nginx 1.30.6 would, loads the certificates, keys and other
 TLS files that nginx -t loads at start and resolves the host names of listen,
-upstream servers and the *_pass directives as it does, without creating
-anything it names, such as log files, temporary directories or shared memory.
-It stops where nginx would refuse the configuration, with nginx's own message,
-and otherwise says what it read and lists, one line each with the file and
-line, what twinx leaves out. A file without an http, events, stream or mail
-block is read as what an http block holds, as a site file of conf.d is, or as
-what a server block holds if it has only locations and other directives of a
-server.
+upstream servers, the *_pass directives, auth_http and syslog servers as it
+does, without creating anything it names, such as log files, temporary
+directories or shared memory. It stops where nginx would refuse the
+configuration, with nginx's own message, and otherwise says what it read and
+lists, one line each with the file and line, what twinx leaves out. A file
+without an http, events, stream or mail block is read as what an http block
+holds, as a site file of conf.d is, or as what a server block holds if it has
+only locations and other directives of a server.
 
   --offline      load no TLS file and resolve none of these names; in http,
                  the files and the names of listen, upstream servers and
@@ -791,7 +791,7 @@ fn explain(list: &[String]) -> i32 {
     if list.len() < 3 { to_stderr(&format!("{}\n", explain::missing())); return 2 }
     let file = PathBuf::from(&list[0]);
     let ask = match explain::ask(&list[1..]) { Ok(a) => a, Err(e) => { to_stderr(&format!("twinx: {e}\n")); return 2 } };
-    let read = read_main(&file).and_then(|text| report::analyze(&text, &file, &disk::Disk, &host::Os, twinx_engine::conf::accept).answer.map_err(|r| r.error));
+    let read = read_main(&file).and_then(|text| report::analyze(&text, &file, &disk::Disk, &host::AsRoot, twinx_engine::conf::accept).answer.map_err(|r| r.error));
     match read.and_then(|accepted| explain::explain(&accepted, &ask)) {
         Ok(lines) => { lines.iter().for_each(|l| to_stdout(&format!("{l}\n"))); 0 }
         Err(e) => { to_stderr(&format!("twinx: {e}\n")); 1 }

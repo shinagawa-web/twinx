@@ -61,8 +61,7 @@ pub fn parse(files: &dyn Files, block: &[Directive], notes: &mut Notes, warnings
             "geoip_city" => conf.city = open(files, d, &[6, 2, 31, 30], "City ", notes)?,
             "geoip_org" => conf.org = open(files, d, &[4, 5, 11, 9, 22, 23, 24, 21], "", notes)?,
             "geoip_proxy" => {
-                let net = if d.args[0] == "255.255.255.255" { crate::geo::net("255.255.255.255/32") } else { crate::geo::net(&d.args[0]) };
-                conf.proxies.push(net.ok_or_else(|| format!("invalid network \"{}\" in {}", d.args[0], d.at))?);
+                conf.proxies.push(crate::geo::cidr(&d.args[0]).ok_or_else(|| format!("invalid network \"{}\" in {}", d.args[0], d.at))?);
                 warnings.extend(crate::geo::low_bits(&d.args[0], &d.at));
             }
             "geoip_proxy_recursive" => conf.recursive = crate::units::flag(d)?,

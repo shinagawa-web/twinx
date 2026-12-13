@@ -944,6 +944,7 @@ mod tests {
             ("http { server { listen a.example default_server; } server { listen a.example default_server; } }", "a duplicate default server for a.example:80"),
             ("stream { server { listen a.example:53; listen a.example:53; return x; } }", "duplicate \"a.example:53\" address and port pair"),
             ("stream { server { listen a.example:53 default_server; return x; } server { listen a.example:53 default_server; return x; } }", "a duplicate default server for a.example:53"),
+            ("stream { server { listen a.example:53 bind default_server; return x; } server { listen a.example:53 backlog=5 default_server; return x; } }", "duplicate listen options for a.example:53"),
             ("mail { auth_http 127.0.0.1:1; server { listen a.example:25; } server { listen a.example:25; } }", "duplicate \"a.example:25\" address and port pair"),
         ] {
             let got = checked(&format!("events {{ }} {text}"));

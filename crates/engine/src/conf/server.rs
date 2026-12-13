@@ -97,8 +97,8 @@ impl Builder<'_> {
         }
         let mut implicit_warning = None;
         if s.listen.is_empty() {
-            s.listen.push(SocketAddr::from(([0, 0, 0, 0], 80)).into());
             let implicit = Socket::from(SocketAddr::from(([0, 0, 0, 0], if self.host.root() { 80 } else { 8000 })));
+            s.listen.push(implicit.clone());
             implicit_warning = self.listens.entry((implicit.clone(), false)).or_default().protocols(implicit.to_string(), 0, false).map(|w| format!("{w} in {end}"));
         }
         s.sockets = if listens.is_empty() { vec![(s.listen[0].clone(), false)] } else { listens };

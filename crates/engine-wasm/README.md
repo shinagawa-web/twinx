@@ -49,6 +49,8 @@ const answer = explain(files, "nginx.conf", { scheme: "http", host: "example.com
 
 `port` (the port of the scheme when left out) and `headers` (an object of strings) are optional. The scheme only gives the port. A `Host` header takes the place of `host` in the choice of the server name.
 
+`check` and `explain` read the configuration as nginx run as root does: a server without `listen` listens on `*:80`.
+
 | Field | Holds |
 |---|---|
 | `error` | the first error of the configuration, as in `check`, or what is wrong with the request, such as a port no server listens on; or `null` |

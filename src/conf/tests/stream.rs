@@ -240,6 +240,8 @@ fn stream_next_upstream_is_on_by_default_and_set_per_server() {
     let c = build_text("stream { server_names_hash_bucket_size 64; server { listen 9000; server_name .a.example.com b; server_name ~^(?<x>c)$; return $x$server_name; } server { listen 9000; server_name ~^C$; return $server_name; } }").unwrap();
     assert!(c.stream[0].server_name == "a.example.com" && c.stream[0].names.len() == 2 && c.stream[0].name_regexes.len() == 1 && c.stream[1].server_name == "~^C$");
     assert!(build_text("stream { server { listen 9000; server_name ~; return x; } }").unwrap_err().starts_with("empty regex in server name"));
+    assert_eq!(build_text("stream { server { listen 9000; server_name a/b */x; return x; } }").unwrap_err(), "server name \"*/x\" is invalid in t.conf:1");
+    assert_eq!(build_text("stream { server { listen 9000; server_name .; return x; } }").unwrap_err(), "server name \".\" is invalid in t.conf:1");
     let c = build_text("stream { resolver 127.0.0.1:5353; resolver_timeout 5s; server { listen 9000; proxy_pass 127.0.0.1:1; } server { listen 9001; proxy_pass 127.0.0.1:1; resolver off; } }").unwrap();
     assert!(c.stream[0].resolver.is_some() && c.stream[0].resolver_timeout == Duration::from_secs(5) && c.stream[1].resolver.is_none());
     assert!(build_text("stream { server { listen 9000; proxy_pass 127.0.0.1:1; resolver_timeout x; } }").is_err());
@@ -301,6 +303,8 @@ fn stream_servers_share_addresses_by_name_and_pass_connections_to_listening_port
     assert_eq!((&c.stream[0].defaults, &c.stream[1].defaults), (&vec![], &vec!["127.0.0.1:9000".parse().unwrap()]));
     assert_eq!(c.stream[1].proxy_protocol_listen, ["127.0.0.1:9001".parse().unwrap()]);
     assert_eq!(err("stream { server { listen 127.0.0.1:9000 default_server; return 1; }\nserver { listen 127.0.0.1:9000 default_server; server_name b; return 1; } }"), "a duplicate default server for 127.0.0.1:9000 in t.conf:2");
+    assert_eq!(err("stream { server { listen 127.0.0.1:9000 backlog=10 default_server; return 1; }\nserver { listen 127.0.0.1:9000 bind default_server; server_name b; return 1; } }"), "duplicate listen options for 127.0.0.1:9000 in t.conf:2");
+    assert!(build_text("stream { server { listen 127.0.0.1:9000 backlog=10; return 1; } server { listen 127.0.0.1:9000; listen 127.0.0.1:9000 udp bind; server_name b; return 1; } server { listen 127.0.0.1:9000 udp; server_name c; return 1; } }").is_ok());
     assert_eq!(err("stream { server { listen 127.0.0.1:9000 ssl; ssl_reject_handshake on; return 1; }\nserver { listen 127.0.0.1:9000 default_server; server_name b; return 1; } }"), "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in t.conf:2");
     let c = build_text("stream { server { listen 127.0.0.1:9000 ssl; ssl_reject_handshake on; return 1; }\nserver { listen 127.0.0.1:9000; server_name v; ssl_reject_handshake on; return 1; } }").unwrap();
     assert!(c.stream.iter().all(|s| s.reject_handshake && s.tls.is_none()));

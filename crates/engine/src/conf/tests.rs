@@ -21,6 +21,14 @@ impl Host for Literals {
 }
 
 #[test]
+fn a_server_without_listen_takes_port_8000_when_not_root() {
+    let main = crate::config::parse("events { }\nhttp { server { return 200; } }\n", Path::new("t.conf"), &NO_FILES).unwrap();
+    let read = read(&main, Path::new("/p"), &Literals, None).unwrap_or_else(|r| panic!("{}", r.error)).config;
+    let addr = Socket::from(SocketAddr::from(([0, 0, 0, 0], 8000)));
+    assert_eq!((read.servers[0].listen.clone(), read.servers[0].sockets.clone()), (vec![addr.clone()], vec![(addr, false)]));
+}
+
+#[test]
 fn passes_are_recorded_by_directive() {
     let mut b = Builder { prefix: Path::new("/p"), host: &Literals, analysis: false, loading: false, unread: Vec::new(), partial: Vec::new(), notes: Default::default(), formats: HashMap::new(), format_names: HashMap::new(), logs: Default::default(), upstreams: HashMap::new(), upstream_names: HashMap::from([("grp".into(), "grp".into())]), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: "/l/".into(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_logs: Default::default(), stream_maps: Vec::new(), stream_tables: Default::default(), stream_groups: Vec::new(), stream_group_names: HashMap::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), mails: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), clients: Vec::new(), stream_clients: 0, names: crate::vars::Names::default(), set: Vec::new(), skips: Skips::new(), geoip: None, journal: Vec::new(), thread_pools: Vec::new(), later: Later::default(), raised_at_http_end: None, unknown_zones: Vec::new() };
     b.upstreams.insert("grp".into(), upstream::HttpUpstream::default());
@@ -154,6 +162,12 @@ fn loading_resolves_the_names_that_offline_leaves() {
         ("stream {\nserver {\nlisten 127.0.0.1:8081;\nproxy_pass f.invalid:9000;\n}\n}\n", "host not found in upstream \"f.invalid\"", 4, 0),
         ("stream {\nserver {\nlisten e.invalid:8081;\nreturn x;\n}\n}\n", "host not found in \"e.invalid:8081\" of the \"listen\" directive", 3, 0),
         ("server {\nlisten g.invalid:8080-8090;\n}\n", "host not found in \"g.invalid:8080-8090\" of the \"listen\" directive", 2, 1),
+        ("mail {\nauth_http 127.0.0.1:1;\nserver {\nlisten h.invalid:8143;\nprotocol imap;\n}\n}\n", "host not found in \"h.invalid:8143\" of the \"listen\" directive", 4, 0),
+        ("mail {\nauth_http http://i.invalid:9000/auth;\nserver {\nlisten 127.0.0.1:8143;\nprotocol imap;\n}\n}\n", "host not found in auth_http \"i.invalid:9000/auth\"", 2, 0),
+        ("server {\nlisten 127.0.0.1:8080;\naccess_log syslog:server=j.invalid:5140;\n}\n", "host not found in syslog server \"j.invalid:5140\"", 3, 0),
+        ("events { }\nerror_log syslog:server=k.invalid,tag=t;\n", "host not found in syslog server \"k.invalid\"", 2, 0),
+        ("stream {\nlog_format s '$status';\nserver {\nlisten 127.0.0.1:8081;\nreturn x;\naccess_log syslog:server=l.invalid s;\n}\n}\n", "host not found in syslog server \"l.invalid\"", 6, 0),
+        ("mail {\nauth_http 127.0.0.1:1;\nerror_log syslog:server=m.invalid;\nserver {\nlisten 127.0.0.1:8143;\nprotocol imap;\n}\n}\n", "host not found in syslog server \"m.invalid\"", 3, 0),
     ];
     for (text, error, line, noted) in cases {
         let offline = crate::report::check(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals);
@@ -163,6 +177,33 @@ fn loading_resolves_the_names_that_offline_leaves() {
     }
     let resolved = "upstream u {\nserver 127.0.0.1:1;\n}\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\nproxy_pass http://u;\n}\nlocation /f {\nfastcgi_pass 127.0.0.1:9000;\n}\n}\n";
     assert_eq!(said(crate::report::check_loading(resolved.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals, &mut |_: ssl::Load| Ok(()))), (None, 0));
+    let unix = [
+        ("events { }\nerror_log syslog:server=unix:/dev/log;\n", "t.conf:2: syslog server \"unix:/dev/log\" on a unix socket is not implemented by twinx"),
+        ("server {\nlisten 127.0.0.1:8080;\naccess_log syslog:server=UNIX:/var/run/log.sock;\n}\n", "t.conf:3: syslog server \"UNIX:/var/run/log.sock\" on a unix socket is not implemented by twinx"),
+        ("mail {\nauth_http unix:/run/auth.sock:/auth;\nserver {\nlisten 127.0.0.1:8143;\nprotocol imap;\n}\n}\n", "t.conf:2: auth_http \"unix:/run/auth.sock:/auth\" on a unix socket is not implemented by twinx"),
+    ];
+    for (text, note) in unix {
+        let offline = crate::report::check(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals);
+        let loading = crate::report::check_loading(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals, &mut |_: ssl::Load| Ok(()));
+        for r in [offline, loading] {
+            assert_eq!(r.error.map(|e| e.message), None, "{text}");
+            assert!(r.notes.iter().any(|n| n.to_string() == note), "{text}");
+        }
+    }
+    let long = format!("/{}", "a".repeat(107));
+    let refused = [
+        ("events { }\nerror_log syslog:server=unix:;\n".to_string(), "no path in the unix domain socket in syslog server \"unix:\"".to_string(), 2),
+        (format!("events {{ }}\nerror_log syslog:server=unix:{long};\n"), format!("too long path in the unix domain socket in syslog server \"unix:{long}\""), 2),
+        ("mail {\nauth_http unix:;\nserver {\nlisten 127.0.0.1:8143;\nprotocol imap;\n}\n}\n".to_string(), "no path in the unix domain socket in auth_http \"unix:\"".to_string(), 2),
+        (format!("mail {{\nauth_http unix:{long}:/auth;\nserver {{\nlisten 127.0.0.1:8143;\nprotocol imap;\n}}\n}}\n"), format!("too long path in the unix domain socket in auth_http \"unix:{long}:/auth\""), 2),
+    ];
+    for (text, error, line) in refused {
+        let offline = crate::report::check(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals);
+        let loading = crate::report::check_loading(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals, &mut |_: ssl::Load| Ok(()));
+        for r in [offline, loading] { assert_eq!(said(r).0, Some((error.clone(), line)), "{text}"); }
+    }
+    let ipv6 = "mail {\nauth_http http://[::1]/auth;\nserver {\nlisten 127.0.0.1:8143;\nprotocol imap;\n}\n}\n";
+    assert_eq!(said(crate::report::check_loading(ipv6.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals, &mut |_: ssl::Load| Ok(()))), (None, 0));
 }
 
 #[test]
