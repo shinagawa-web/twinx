@@ -11,11 +11,16 @@ pub const UNIX: Ipv6Addr = Ipv6Addr::new(0x100, 0, 0, 0, 0, 0, 0, 0);
 pub struct Net {
     addr: u128,
     len: u32,
+    v6: bool,
 }
 
 impl Net {
     pub fn holds(&self, addr: u128) -> bool {
         self.len == 0 || (self.addr ^ addr) >> (128 - self.len) == 0
+    }
+
+    pub fn matches(&self, addr: u128) -> bool {
+        self.v6 != (addr >> 32 == 0xffff) && self.holds(addr)
     }
 }
 
@@ -42,7 +47,7 @@ pub fn find_in(declared: &Declared, name: &str) -> Option<Arc<Geo>> {
 }
 
 pub fn unix() -> Net {
-    Net { addr: mapped(IpAddr::V6(UNIX)), len: 64 }
+    Net { addr: mapped(IpAddr::V6(UNIX)), len: 64, v6: true }
 }
 
 pub fn takes(rule: Option<&Net>, addr: u128) -> bool {
@@ -152,11 +157,11 @@ pub fn net(s: &str) -> Option<Net> {
     let (max, extra) = if ip.is_ipv4() { (32, 96) } else { (128, 0) };
     let len = len.map_or(Some(max), |l| atoi(l).filter(|n| *n <= i64::from(max)).map(|n| n as u32))? + extra;
     let mask = if len == 0 { 0 } else { u128::MAX << (128 - len) };
-    Some(Net { addr: mapped(ip) & mask, len })
+    Some(Net { addr: mapped(ip) & mask, len, v6: ip.is_ipv6() })
 }
 
 pub fn host_net(ip: IpAddr) -> Net {
-    Net { addr: mapped(ip), len: 128 }
+    Net { addr: mapped(ip), len: 128, v6: ip.is_ipv6() }
 }
 
 pub fn cidr(s: &str) -> Option<Net> {
@@ -266,12 +271,17 @@ pub fn parse(args: &[String], block: &[Directive], at: &str, stream: bool) -> Re
 pub fn parse_in(names: &Names, args: &[String], block: &[Directive], at: &str, stream: bool, warnings: &mut Vec<String>) -> Result<(String, Geo), String> {
     let name = args.last().and_then(|a| a.strip_prefix('$')).ok_or_else(|| format!("invalid variable name \"{}\" in {at}", args.last().map_or("", |a| a.as_str())))?;
     let source = args.get(..args.len() - 1).and_then(|a| a.first()).map(|a| Template::parse_in(names, a)).transpose().map_err(|e| format!("{e} in {at}"))?;
-    let ranges = block.iter().any(|d| d.name == "ranges" && d.args.is_empty());
+    let (mut ranges, mut tree) = (false, false);
     let mut geo = Geo { source, proxies: Vec::new(), recursive: false, volatile: false, default: None, kind: Kind::Nets(Vec::new()) };
     let (mut nets, mut all) = (Nets::default(), Chunks::new());
     for d in block {
         let at = &d.at;
-        if d.args.is_empty() && (d.name == "ranges" || !stream && matches!(d.name.as_str(), "proxy_recursive" | "volatile")) { geo.recursive |= d.name == "proxy_recursive"; geo.volatile |= d.name == "volatile"; continue }
+        if d.args.is_empty() && d.name == "ranges" {
+            if tree { return Err(format!("the \"ranges\" directive must be the first directive inside \"geo\" block in {at}")) }
+            ranges = true;
+            continue
+        }
+        if d.args.is_empty() && (d.name == "volatile" || !stream && d.name == "proxy_recursive") { geo.recursive |= d.name == "proxy_recursive"; geo.volatile |= d.name == "volatile"; continue }
         if d.args.len() != 1 || d.block.is_some() { return Err(format!("invalid number of the geo parameters in {at}")) }
         let (key, value) = (d.name.as_str(), &d.args[0]);
         if key == "proxy" && !stream {
@@ -284,9 +294,10 @@ pub fn parse_in(names: &Names, args: &[String], block: &[Directive], at: &str, s
             geo.default = Some(value.clone());
             continue
         }
+        tree |= !ranges;
         if key == "default" {
-            nets.add((false, Net { addr: mapped(IpAddr::V4(Ipv4Addr::UNSPECIFIED)), len: 96 }), value, key, at, warnings);
-            nets.add((true, Net { addr: 0, len: 0 }), value, key, at, warnings);
+            nets.add((false, Net { addr: mapped(IpAddr::V4(Ipv4Addr::UNSPECIFIED)), len: 96, v6: false }), value, key, at, warnings);
+            nets.add((true, Net { addr: 0, len: 0, v6: true }), value, key, at, warnings);
             continue
         }
         let (target, delete) = if key == "delete" { (value.as_str(), true) } else { (key, false) };
@@ -325,7 +336,7 @@ pub fn declare(declared: &mut Declared, name: String, geo: Geo) {
 }
 
 pub fn forwarded(mut addr: u128, mut xff: &str, proxies: &[Net], recursive: bool) -> u128 {
-    while proxies.iter().any(|p| p.holds(addr)) {
+    while proxies.iter().any(|p| p.matches(addr)) {
         let list = xff.trim_end_matches([' ', ',']);
         let (head, last) = list.rfind([' ', ',']).map_or(("", list), |i| (&list[..i], &list[i + 1..]));
         let Some(next) = parse_addr_port(last).map(mapped) else { break };

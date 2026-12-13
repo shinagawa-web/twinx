@@ -195,6 +195,7 @@ fn name_lookups_go_through_host() {
     assert_eq!(stream_upstream(&Fake, "missing:83").unwrap_err(), "host not found in upstream \"missing:83\"");
     assert_eq!(real_ip_from(&Fake, "backend"), Ok(vec![crate::geo::net("10.0.0.1").unwrap(), crate::geo::net("10.0.0.2").unwrap()]));
     assert_eq!(real_ip_from(&Fake, "missing").unwrap_err(), "host not found in set_real_ip_from \"missing\"");
+    assert_eq!(real_ip_from(&Fake, "255.255.255.255"), Ok(vec![crate::geo::host_net([255, 255, 255, 255].into())]));
     assert_eq!(build_fake("http { server { listen missing:80; } }").unwrap_err(), "host not found in \"missing:80\" of the \"listen\" directive in t.conf:1");
     assert!(build_fake("http { server { listen 80; location / { proxy_pass http://missing; } } }").unwrap_err().starts_with("host not found in upstream \"missing\""));
     assert!(build_fake("http { server { listen 80; location / { proxy_pass http://backend:8080; } } }").is_ok());

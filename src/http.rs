@@ -1624,7 +1624,7 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
 fn realip(level: &Level, to: &mut Cow<'_, Request>) {
     if level.real_ip_from.is_empty() && to.shared.realip.get().is_none() { return }
     let peer = to.shared.realip.get().map_or(to.peer, |a| a.0);
-    let trusted = level.real_ip_from.iter().any(|n| n.holds(crate::geo::mapped(peer.ip())));
+    let trusted = level.real_ip_from.iter().any(|n| n.matches(crate::geo::mapped(peer.ip())));
     let found = match to.shared.realip.get() {
         Some(a) => Some(a.1),
         None if level.real_ip_header.eq_ignore_ascii_case("proxy_protocol") => crate::proxy_protocol::of(to.shared.number).and_then(|p| p.src).filter(|_| trusted),
