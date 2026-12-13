@@ -159,12 +159,3 @@ fn listens_on_one_address_that_redefine_protocol_options_are_warned() {
     let deprecated = "the \"listen ... http2\" directive is deprecated, use the \"http2\" directive instead in t.conf:3".to_string();
     assert_eq!(build_text(&text).unwrap().warnings, [deprecated, warned(5, &format!("0.0.0.0:{port}"))]);
 }
-
-#[test]
-fn a_server_without_listen_takes_port_80_as_root_and_8000_otherwise() {
-    let port = if crate::host::Host::root(&crate::host::Os) { 80 } else { 8000 };
-    let c = build_text("events {} http { server { return 200; } }").unwrap();
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    assert_eq!(c.servers[0].sockets, vec![(addr, false)]);
-    assert_eq!(c.servers[0].listen, vec![addr]);
-}

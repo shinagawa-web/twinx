@@ -98,6 +98,14 @@ fn check_loading_warns_of_worker_connections_over_the_open_file_limit() {
     assert!(offline.warnings.is_empty() && offline.conflicts.is_empty());
 }
 
+#[test]
+fn a_server_without_listen_takes_port_80_as_root() {
+    let main = crate::config::parse("events { }\nhttp { server { return 200; } }\n", Path::new("/c/t.conf"), &crate::disk::Disk).unwrap();
+    let read = twinx_engine::conf::read(&main, Path::new("/c"), &Fake, None).unwrap_or_else(|r| panic!("{}", r.error)).config;
+    let addr = twinx_engine::addr::Socket::from(SocketAddr::from(([0, 0, 0, 0], 80)));
+    assert_eq!((read.servers[0].listen.clone(), read.servers[0].sockets.clone()), (vec![addr.clone()], vec![(addr, false)]));
+}
+
 struct Fake;
 
 impl Host for Fake {

@@ -21,6 +21,14 @@ impl Host for Literals {
 }
 
 #[test]
+fn a_server_without_listen_takes_port_8000_when_not_root() {
+    let main = crate::config::parse("events { }\nhttp { server { return 200; } }\n", Path::new("t.conf"), &NO_FILES).unwrap();
+    let read = read(&main, Path::new("/p"), &Literals, None).unwrap_or_else(|r| panic!("{}", r.error)).config;
+    let addr = Socket::from(SocketAddr::from(([0, 0, 0, 0], 8000)));
+    assert_eq!((read.servers[0].listen.clone(), read.servers[0].sockets.clone()), (vec![addr.clone()], vec![(addr, false)]));
+}
+
+#[test]
 fn passes_are_recorded_by_directive() {
     let mut b = Builder { prefix: Path::new("/p"), host: &Literals, analysis: false, loading: false, unread: Vec::new(), partial: Vec::new(), notes: Default::default(), formats: HashMap::new(), format_names: HashMap::new(), logs: Default::default(), upstreams: HashMap::new(), upstream_names: HashMap::from([("grp".into(), "grp".into())]), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: "/l/".into(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_logs: Default::default(), stream_maps: Vec::new(), stream_tables: Default::default(), stream_groups: Vec::new(), stream_group_names: HashMap::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), mails: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), clients: Vec::new(), stream_clients: 0, names: crate::vars::Names::default(), set: Vec::new(), skips: Skips::new(), geoip: None, journal: Vec::new(), thread_pools: Vec::new(), later: Later::default(), raised_at_http_end: None, unknown_zones: Vec::new() };
     b.upstreams.insert("grp".into(), upstream::HttpUpstream::default());

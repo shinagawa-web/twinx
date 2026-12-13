@@ -4,7 +4,7 @@
 
 ## Choosing the server
 
-The server is chosen by the port of `<URL>` and by its host, or by a `Host` header given with `-H`. The address is the host of `<URL>` when it is an IP address a server listens on, else the wildcard address on that port, else the first address on that port.
+The server is chosen by the port of `<URL>` and by its host, or by a `Host` header given with `-H`. The address is the host of `<URL>` when it is an IP address a server listens on, else the wildcard address on that port, else the first address on that port. The configuration is read as nginx run as root reads it, whoever runs `twinx explain`: a server without `listen` listens on `*:80`, where nginx run by another user takes `*:8000`.
 
 ## Output format
 

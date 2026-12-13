@@ -119,7 +119,9 @@ another check decides.
 The server is chosen by the port of <URL> and by its host, or by a Host header
 given with -H. The address is the host of <URL> when it is an IP address a
 server listens on, else the wildcard address on that port, else the first
-address on that port.
+address on that port. The configuration is read as nginx run as root reads
+it, whoever runs twinx explain: a server without listen listens on *:80,
+where nginx run by another user takes *:8000.
 
 FILE:LINE is the proxy_pass directive. URL is its scheme and host, with the
 name of an upstream block or the address as written, or as its variables give
@@ -504,8 +506,8 @@ mod tests {
     fn accepted(text: &str) -> Result<Accepted, String> {
         let main = crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap();
         let dir = std::env::temp_dir();
-        let built = crate::conf::analyze(&main, &dir, &crate::host::Os, Vec::new()).0.map_err(|r| r.error);
-        let accepted = twinx_engine::conf::accept(&main, &dir, &crate::host::Os, Vec::new()).0.map_err(|r| r.error);
+        let built = crate::conf::analyze(&main, &dir, &crate::host::AsRoot, Vec::new()).0.map_err(|r| r.error);
+        let accepted = twinx_engine::conf::accept(&main, &dir, &crate::host::AsRoot, Vec::new()).0.map_err(|r| r.error);
         assert_eq!(accepted.as_ref().err(), built.as_ref().err());
         accepted
     }
@@ -563,6 +565,11 @@ mod tests {
         assert_eq!(server_at(conf, "http://a:8081/", &[]), "t:5");
         assert_eq!(server_at(conf, "http://127.0.0.1:8080/", &["Host: B"]), "t:4");
         assert_eq!(server_at(conf, "http://other:8080/", &[]), "t:3");
+    }
+
+    #[test]
+    fn reads_a_server_without_listen_as_nginx_run_as_root() {
+        assert_eq!(explained("server { server_name a.example; return 200; }", "GET", "http://a.example/", &[])[0], "server t:3 listen 0.0.0.0:80 server_name a.example");
     }
 
     #[test]
