@@ -18,7 +18,7 @@ select STDOUT; $| = 1;
 
 my $t = Test::Nginx->new()
 	->has(qw/http access auth_basic auth_request realip rewrite unix/)
-	->has(qw/stream stream_access stream_realip stream_return/)->plan(59);
+	->has(qw/stream stream_access stream_realip stream_return/)->plan(60);
 
 $t->write_file_expand('nginx.conf', <<'END');
 
@@ -153,6 +153,11 @@ http {
         location /deny6 {
             deny ::/0;
         }
+
+        location /unixonly {
+            allow unix:;
+            deny all;
+        }
     }
 
     server {
@@ -278,6 +283,8 @@ is(status(['127.0.0.1', 8087], '/deny6', '::ffff:192.0.2.9'), 403,
 	'deny ::/0 takes an IPv4-mapped forwarded address');
 is(status(['127.0.0.1', 8087], '/deny6', '192.0.2.9'), 404,
 	'deny ::/0 leaves an IPv4 forwarded address');
+is(status(['127.0.0.1', 8087], '/unixonly', 'ff00::1'), 403,
+	'allow unix: does not take a forwarded IPv6 address');
 is(body(['127.0.0.1', 8088], '127.0.0.1', '/addr'), '127.0.0.1',
 	'realip from an IPv4-mapped client to its own IPv4 address');
 is(body(['127.0.0.1', 8088], '10.1.1.1', '/addr'), '10.1.1.1',

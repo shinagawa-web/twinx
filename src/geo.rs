@@ -188,6 +188,10 @@ mod tests {
         assert_eq!(forwarded_from(lo, "::ffff:192.0.2.9", &[net("127.0.0.1").unwrap()], false), Some("::ffff:192.0.2.9".parse().unwrap()));
         assert_eq!(forwarded_from("::ffff:10.0.0.1".parse().unwrap(), "10.0.0.1", &[net("10.0.0.0/8").unwrap()], false), Some("10.0.0.1".parse().unwrap()));
         assert_eq!(forwarded_from(lo, "junk", &[net("127.0.0.1").unwrap()], false), None);
+        assert_eq!(forwarded_from(lo, "ff00::1", &[net("127.0.0.1").unwrap()], false), None);
+        assert_eq!(forwarded_from(lo, "10.0.0.1, ff00::1", &[net("127.0.0.1").unwrap()], true), None);
+        assert_eq!(forwarded_from(lo, "ff00::1, 10.0.0.1", &[net("127.0.0.1").unwrap(), net("10.0.0.0/8").unwrap()], true), Some("10.0.0.1".parse().unwrap()));
+        assert!(stand_in(crate::unix::PEER.ip()) && stand_in("ff00::1".parse().unwrap()) && !stand_in("100::1".parse().unwrap()) && !stand_in("ff02::1".parse().unwrap()));
         assert_eq!(forwarded_from(lo, "10.0.0.1", &[net("10.0.0.0/8").unwrap()], false), None);
     }
 

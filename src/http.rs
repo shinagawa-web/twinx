@@ -1627,7 +1627,7 @@ fn realip(level: &Level, to: &mut Cow<'_, Request>) {
     let trusted = level.real_ip_from.iter().any(|n| n.matches(crate::geo::mapped(peer.ip())));
     let found = match to.shared.realip.get() {
         Some(a) => Some(a.1),
-        None if level.real_ip_header.eq_ignore_ascii_case("proxy_protocol") => crate::proxy_protocol::of(to.shared.number).and_then(|p| p.src).filter(|_| trusted),
+        None if level.real_ip_header.eq_ignore_ascii_case("proxy_protocol") => crate::proxy_protocol::of(to.shared.number).and_then(|p| p.src).filter(|a| trusted && !crate::geo::stand_in(a.ip())),
         None => crate::vars::header(to, &level.real_ip_header).and_then(|xff| crate::geo::forwarded_from(peer.ip(), &xff, &level.real_ip_from, level.real_ip_recursive)).map(|ip| SocketAddr::new(ip, 0)),
     };
     let Some(addr) = found else { return };

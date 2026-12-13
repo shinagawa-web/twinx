@@ -61,6 +61,10 @@ pub fn unix() -> Net {
     Net { addr: mapped(IpAddr::V6(UNIX)), len: 64, family: Family::Unix }
 }
 
+pub fn stand_in(ip: IpAddr) -> bool {
+    unix().holds(mapped(ip))
+}
+
 pub fn denied(rules: &[(Option<Net>, bool)], ip: IpAddr) -> bool {
     verdict(rules, ip) == Some(false)
 }
@@ -365,7 +369,7 @@ pub fn forwarded_from(mut ip: IpAddr, mut xff: &str, proxies: &[Net], recursive:
     while proxies.iter().any(|p| p.matches(mapped(ip))) {
         let list = xff.trim_end_matches([' ', ',']);
         let (head, last) = list.rfind([' ', ',']).map_or(("", list), |i| (&list[..i], &list[i + 1..]));
-        let Some(next) = parse_addr_port(last) else { break };
+        let Some(next) = parse_addr_port(last).filter(|a| !stand_in(*a)) else { break };
         (ip, found) = (next, Some(next));
         if !recursive || head.is_empty() { break }
         xff = head;

@@ -826,7 +826,7 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
             _ => return (Some(crate::stream::Stream::Tcp(tcp)), End::Done),
         };
         let trusted = server.real_ip_from.iter().any(|n| n.matches(crate::geo::mapped(session.peer.ip())));
-        if let Some(src) = proxied.src.filter(|_| trusted) { session.remote = src }
+        if let Some(src) = proxied.src.filter(|a| trusted && !crate::geo::stand_in(a.ip())) { session.remote = src }
         session.proxied = Some(proxied);
     }
     for (name, value) in &server.sets {
