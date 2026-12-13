@@ -115,12 +115,31 @@ pub fn request(id: &[u8]) -> Vec<u8> {
     der(0x30, &der(0x30, &der(0x30, &der(0x30, id))))
 }
 
-pub fn stapled(chain: &[rustls::pki_types::CertificateDer], trusted: &[rustls::pki_types::CertificateDer], responder_url: Option<&str>) -> Option<(String, Vec<u8>, Vec<u8>, Vec<u8>)> {
-    let cert = X509Certificate::from_der(chain.first()?).ok()?.1;
+pub type Source = (String, Vec<u8>, Vec<u8>, Vec<u8>);
+
+pub fn stapled(chain: &[rustls::pki_types::CertificateDer], trusted: &[rustls::pki_types::CertificateDer], responder_url: Option<&str>, host: &dyn twinx_engine::host::Host) -> Result<Option<Source>, String> {
+    let Some((_, cert)) = chain.first().and_then(|d| X509Certificate::from_der(d).ok()) else { return Ok(None) };
     let issued = |d: &&rustls::pki_types::CertificateDer| X509Certificate::from_der(d).is_ok_and(|(_, c)| c.subject().as_raw() == cert.issuer().as_raw() && cert.verify_signature(Some(c.public_key())).is_ok());
-    let issuer_der = chain[1..].iter().chain(trusted).find(issued)?;
-    let id = cert_id(&cert, &X509Certificate::from_der(issuer_der).ok()?.1);
-    Some((responder_url.map(str::to_string).or_else(|| responder(&cert))?, request(&id), id, issuer_der.to_vec()))
+    let issuer_der = chain[1..].iter().chain(trusted).find(issued).ok_or_else(|| "issuer certificate not found for certificate".to_string())?;
+    let Ok((_, issuer)) = X509Certificate::from_der(issuer_der) else { return Ok(None) };
+    let url = responder_url.filter(|u| !u.is_empty()).map(str::to_string).or_else(|| responder(&cert)).ok_or_else(|| "no OCSP responder URL in the certificate".to_string())?;
+    if let Some(e) = responder_error(&url, host) { return Err(e) }
+    let id = cert_id(&cert, &issuer);
+    Ok(Some((url, request(&id), id, issuer_der.to_vec())))
+}
+
+fn responder_error(url: &str, host: &dyn twinx_engine::host::Host) -> Option<String> {
+    let rest = url.get(..7).filter(|p| p.eq_ignore_ascii_case("http://")).map(|_| &url[7..]).filter(|r| !r.is_empty());
+    let Some(rest) = rest else { return Some(format!("invalid URL prefix in OCSP responder \"{url}\" in the certificate")) };
+    let error = twinx_engine::addr::url_error(rest, true, false).or_else(|| unresolved(rest, host).then_some("host not found"));
+    error.map(|e| format!("{e} in OCSP responder \"{rest}\" in the certificate"))
+}
+
+fn unresolved(rest: &str, host: &dyn twinx_engine::host::Host) -> bool {
+    if rest.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("unix:")) || rest.starts_with('[') { return false }
+    let end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let name = rest[..end].split(':').next().unwrap_or_default();
+    name.parse::<std::net::Ipv4Addr>().is_err() && twinx_engine::addr::addresses(host, name, 80).is_empty()
 }
 
 pub fn staple(url: &str, (request, id, issuer): (&[u8], &[u8], &[u8]), check: bool, now: i64) -> Option<(Vec<u8>, Option<i64>)> {
@@ -165,9 +184,13 @@ fn responder(cert: &X509Certificate) -> Option<String> {
     cert.extensions().iter().find_map(|e| match e.parsed_extension() { ParsedExtension::AuthorityInfoAccess(a) => a.accessdescs.iter().find_map(ocsp), _ => None })
 }
 
+fn split(url: &str) -> Option<(&str, &str)> {
+    let rest = url.get(..7).filter(|p| p.eq_ignore_ascii_case("http://")).map(|_| &url[7..])?;
+    Some(rest.split_at(rest.find('/').unwrap_or(rest.len())))
+}
+
 fn fetch(url: &str, request: &[u8]) -> Option<Vec<u8>> {
-    let rest = url.strip_prefix("http://")?;
-    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let (host, path) = split(url)?;
     let addr = host.parse::<SocketAddr>().ok().or_else(|| host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().ok().map(|ip| SocketAddr::new(ip, 80)))?;
     let slash = if path.ends_with('/') { "" } else { "/" };
     let mut s = TcpStream::connect_timeout(&addr, TIMEOUT).ok()?;
@@ -243,6 +266,9 @@ mod tests {
         assert_eq!(&id[..13], &[0x30, id.len() as u8 - 2, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00]);
         assert!(verify(b"\x30\x03\x0a\x01\x01", &id, &certs[1], 0, true).is_none());
         assert!(fetch("https://127.0.0.1/", b"").is_none());
+        assert_eq!(split("HTTP://127.0.0.1:8081/ocsp"), Some(("127.0.0.1:8081", "/ocsp")));
+        assert_eq!(split("Http://127.0.0.1"), Some(("127.0.0.1", "")));
+        assert_eq!(split("https://127.0.0.1/"), None);
     }
 
     #[test]
@@ -251,9 +277,19 @@ mod tests {
         let ders: Vec<_> = rustls::pki_types::CertificateDer::pem_slice_iter(text.as_bytes()).map(|c| c.unwrap()).collect();
         let certs: Vec<X509Certificate> = ders.iter().map(|d| X509Certificate::from_der(d).unwrap().1).collect();
         let id = cert_id(&certs[0], &certs[1]);
-        assert_eq!(stapled(&ders, &[], None), Some(("http://127.0.0.1:1".to_string(), request(&id), id.clone(), ders[1].to_vec())));
-        assert_eq!(stapled(&ders[..1], &ders[1..], Some("http://127.0.0.1:2/")).unwrap().0, "http://127.0.0.1:2/");
-        assert!(stapled(&ders[..1], &[], None).is_none());
+        let os = crate::host::Os;
+        assert_eq!(stapled(&ders, &[], None, &os), Ok(Some(("http://127.0.0.1:1".to_string(), request(&id), id.clone(), ders[1].to_vec()))));
+        assert_eq!(stapled(&ders[..1], &ders[1..], Some("http://127.0.0.1:2/"), &os).unwrap().unwrap().0, "http://127.0.0.1:2/");
+        assert_eq!(stapled(&ders, &[], Some(""), &os).unwrap().unwrap().0, "http://127.0.0.1:1");
+        assert_eq!(stapled(&ders[..1], &[], None, &os), Err("issuer certificate not found for certificate".into()));
+        assert_eq!(stapled(&ders[..1], &[], Some("https://127.0.0.1/"), &os), Err("issuer certificate not found for certificate".into()));
+        let declined = |url: &str| stapled(&ders, &[], Some(url), &os).unwrap_err();
+        assert_eq!(declined("https://127.0.0.1/"), "invalid URL prefix in OCSP responder \"https://127.0.0.1/\" in the certificate");
+        assert_eq!(declined("http://"), "invalid URL prefix in OCSP responder \"http://\" in the certificate");
+        assert_eq!(declined("http://127.0.0.1:0/"), "invalid port in OCSP responder \"127.0.0.1:0/\" in the certificate");
+        assert_eq!(declined("http:///ocsp"), "no host in OCSP responder \"/ocsp\" in the certificate");
+        assert_eq!(declined("http://[x]/"), "invalid IPv6 address in OCSP responder \"[x]/\" in the certificate");
+        assert_eq!(stapled(&ders, &[], Some("HTTP://127.0.0.1:2"), &os).unwrap().unwrap().0, "HTTP://127.0.0.1:2");
         assert!(staple("http://127.0.0.1:1", (&request(&id), &id, &ders[1]), true, 0).is_none());
     }
 }

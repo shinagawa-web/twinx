@@ -18,7 +18,7 @@ fn mail_buffers_and_the_auth_http_timeout_are_inherited_by_servers() {
 fn mail_servers_are_refused_as_nginx_refuses_them() {
     let err = |t: &str| build_text(t).unwrap_err();
     let c = build_text("mail { server { listen 127.0.0.1:8025; protocol imap; auth_http 127.0.0.1:81; auth_http 127.0.0.1:82; } }").unwrap();
-    assert_eq!(c.mail[0].auth_http.as_ref().map(|a| a.addr.port()), Some(82));
+    assert_eq!(c.mail[0].auth_http.as_ref().map(|a| crate::unix::of(&a.addr).port()), Some(82));
     assert_eq!(err("mail { server { listen 127.0.0.1:8025; protocol smtp; } }"), "no \"auth_http\" is defined for server in t.conf:1");
     assert_eq!(err("mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:8025; } }"), "unknown mail protocol for server in t.conf:1");
     assert_eq!(err("mail { auth_http 127.0.0.1:80; server { protocol smtp; } }"), "no \"listen\" is defined for server in t.conf:1");
@@ -141,7 +141,7 @@ fn a_mail_server_block_is_read_into_plain_data() {
     assert_eq!(seen, [a, b]);
     assert_eq!(ssl_at.as_deref(), Some("t.conf:2"));
     assert_eq!((server.protocol, server.name.as_str(), server.starttls, server.max_errors, server.imap_client_buffer), (Protocol::Imap, "mx", Starttls::Only, 3, 8192));
-    assert_eq!(server.auth_http.map(|h| (h.addr.port(), h.uri)), Some((80, "/auth".to_string())));
+    assert_eq!(server.auth_http.map(|h| (crate::unix::of(&h.addr).port(), h.uri)), Some((80, "/auth".to_string())));
     assert_eq!(mail_server(&crate::host::Os, &block[0], &level, &mut seen, false).unwrap_err(), "duplicate \"127.0.0.1:8993\" address and port pair in t.conf:2");
 }
 
@@ -165,7 +165,7 @@ fn mail_servers_are_built_from_the_read_plain_servers() {
     assert_eq!((&a.listen, &a.ssl, &a.proxy_protocol, a.protocol, a.starttls), (&vec![addr(8025)], &Vec::new(), &Vec::new(), Protocol::Smtp, Starttls::Off));
     assert_eq!((&b.listen, &b.ssl, &b.proxy_protocol, b.protocol, b.starttls), (&vec![addr(8993), addr(8143)], &vec![addr(8993)], &vec![addr(8143)], Protocol::Imap, Starttls::Off));
     assert!(a.tls.is_none() && b.tls.is_some());
-    let auth = |s: &crate::mail::Server| s.auth_http.as_ref().map(|h| (h.addr, h.uri.clone()));
+    let auth = |s: &crate::mail::Server| s.auth_http.as_ref().map(|h| (crate::unix::of(&h.addr), h.uri.clone()));
     assert_eq!((auth(a), auth(b)), (Some((addr(80), "/auth".to_string())), Some((addr(81), "/other".to_string()))));
     let timeouts = |s: &crate::mail::Server| [s.timeout, s.proxy_timeout, s.auth_http_timeout, s.resolver.as_ref().unwrap().1].map(|t| t.as_secs());
     assert_eq!((timeouts(a), timeouts(b)), ([5, 7, 60, 30], [6, 86400, 2, 3]));

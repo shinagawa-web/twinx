@@ -547,3 +547,28 @@ fn plain_servers_and_configs_hold_no_runtime_values() {
     let _: fn(ConfigOf<kind::Plain>) -> [(); 6] = |c| [c.emerg_logs, c.alert_logs, c.crit_logs, c.notice_logs, c.warn_logs, c.logs];
     let _: fn(ConfigOf<kind::Plain>) -> [(); 4] = |c| [c.mail, c.stream, c.upstreams, c.caches];
 }
+
+#[test]
+fn ssl_stapling_warns_of_each_certificate_it_cannot_staple() {
+    let dir = std::env::temp_dir().join(format!("twinx-stapling-warn-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("c.pem"), crate::tls::tests::CERT).unwrap();
+    std::fs::write(dir.join("k.pem"), crate::tls::tests::KEY).unwrap();
+    let files = format!("ssl_certificate {0}/c.pem; ssl_certificate_key {0}/k.pem;", dir.display());
+    let warning = format!("\"ssl_stapling\" ignored, issuer certificate not found for certificate \"{}/c.pem\"", dir.display());
+    let c = build_text(&format!("http {{ {files} ssl_stapling on; server {{ listen 127.0.0.1:8443 ssl; }} server {{ listen 127.0.0.1:8444 ssl; ssl_stapling off; }} }} stream {{ server {{ listen 127.0.0.1:9443 ssl; {files} ssl_stapling on; return a; }} }}")).unwrap();
+    assert_eq!(c.warnings.iter().filter(|w| w.starts_with("\"ssl_stapling\"")).collect::<Vec<_>>(), [&warning, &warning]);
+    let c = build_text(&format!("http {{ {files} ssl_stapling on; ssl_stapling_responder https://a; server {{ listen 127.0.0.1:8443 ssl; }} }}")).unwrap();
+    assert_eq!(c.warnings, [warning.clone()]);
+    let text = format!("events {{ }} http {{ ssl_stapling on; server {{ listen 127.0.0.1:8443 ssl; {files} }} server {{ listen 127.0.0.1:8444 ssl; ssl_certificate {0}/none.pem; ssl_certificate_key {0}/k.pem; }} }}", dir.display());
+    let refused = crate::conf::build_refusing(&parse(&text, Path::new("t.conf")).unwrap(), &dir, &crate::host::Os).unwrap_err();
+    assert!(refused.error.starts_with("cannot load certificate"), "{}", refused.error);
+    assert_eq!(refused.warnings, [warning.clone()]);
+    let text = format!("events {{ }} http {{ server {{ listen 127.0.0.1:8443 ssl; {files} ssl_stapling on; ssl_conf_command Certificate {0}/none.pem; ssl_conf_command PrivateKey {0}/k.pem; }} }}", dir.display());
+    let refused = crate::conf::build_refusing(&parse(&text, Path::new("t.conf")).unwrap(), &dir, &crate::host::Os).unwrap_err();
+    assert!(refused.error.contains("none.pem"), "{}", refused.error);
+    assert_eq!(refused.warnings, [warning.clone()]);
+    let text = format!("events {{ }} http {{ server {{ listen 127.0.0.1:8443 ssl; {files} ssl_stapling on; ssl_protocols TLSv1.1; }} }}");
+    assert_eq!(crate::conf::build_refusing(&parse(&text, Path::new("t.conf")).unwrap(), &dir, &crate::host::Os).map(|c| c.warnings).unwrap_or_else(|r| r.warnings), [warning]);
+    std::fs::remove_dir_all(dir).unwrap();
+}

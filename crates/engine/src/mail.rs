@@ -1,5 +1,3 @@
-use core::net::SocketAddr;
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Protocol { Imap, Pop3, Smtp }
 
@@ -56,7 +54,7 @@ pub enum Starttls { #[default] Off, On, Only }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AuthHttp {
-    pub addr: SocketAddr,
+    pub addr: crate::addr::Socket,
     pub host: String,
     pub uri: String,
 }
@@ -64,6 +62,7 @@ pub struct AuthHttp {
 impl AuthHttp {
     pub fn parse(url: &str) -> Option<(String, String)> {
         let rest = url.strip_prefix("http://").unwrap_or(url);
+        if let Some((path, uri)) = crate::addr::unix_url(rest) { return (!path.is_empty()).then(|| (format!("unix:{path}"), uri.filter(|u| !u.is_empty()).unwrap_or_else(|| "/".into()))) }
         let (host, uri) = rest.find('/').map_or((rest, "/"), |i| (&rest[..i], &rest[i..]));
         (!host.is_empty()).then(|| (host.to_string(), uri.to_string()))
     }

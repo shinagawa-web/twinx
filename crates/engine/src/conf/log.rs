@@ -14,7 +14,7 @@ pub const LOG_DIRECTIVES: &[Spec] = &[
 
 const FACILITIES: &[&str] = &["kern", "user", "mail", "daemon", "auth", "intern", "lpr", "news", "uucp", "clock", "authpriv", "ftp", "ntp", "audit", "alert", "cron", "local0", "local1", "local2", "local3", "local4", "local5", "local6", "local7"];
 
-pub fn syslog(host: &dyn Host, params: &str, access: bool, analysis: bool, noted: bool) -> Result<(crate::log::Syslog, Open), String> {
+pub fn syslog(host: &dyn Host, params: &str, access: bool, noted: bool) -> Result<(crate::log::Syslog, Open), String> {
     let mut s = crate::log::Syslog { facility: 23, severity: access.then_some(6), tag: "nginx".into(), hostname: host.hostname().map(|h| h.to_lowercase()) };
     let mut server = None;
     for p in params.split_terminator(',') {
@@ -34,7 +34,7 @@ pub fn syslog(host: &dyn Host, params: &str, access: bool, analysis: bool, noted
     }
     let server = server.ok_or("no syslog server specified")?;
     let named = if server.rsplit_once(':').is_some_and(|(h, _)| !h.contains(':') || h.ends_with(']')) { server.to_string() } else { format!("{server}:514") };
-    let skipped = noted || analysis && unix_url(server).is_some();
+    let skipped = noted || unix_url(server).is_some();
     let addr = if skipped { None } else { socket_addrs(host, &named).ok().and_then(|a| a.into_iter().next()) };
     if addr.is_none() && !skipped { return Err(format!("host not found in syslog server \"{server}\"")) }
     Ok((s, Open::Syslog(addr, server.to_string())))
@@ -210,9 +210,8 @@ impl Builder<'_> {
     }
 
     fn syslog_log(&mut self, params: &str, access: bool, at: &str) -> Result<usize, String> {
-        let (syslog, open) = syslog(self.host, params, access, self.analysis, self.names_noted())?;
+        let (syslog, open) = syslog(self.host, params, access, self.names_noted())?;
         if let Open::Syslog(_, server) = &open && let Some(name) = not_looked_up(self.host, server) { self.note(at, unchecked_host(name, "syslog:server")) }
-        if let Open::Syslog(_, server) = &open && unix_url(server).is_some() { self.note(at, format!("syslog server \"{server}\" on a unix socket is not implemented by twinx")) }
         Ok(self.add_log(open, Some(syslog), at))
     }
 

@@ -64,8 +64,10 @@ pub fn mail_server(host: &dyn Host, d: &Directive, l: &MailLevel, seen: &mut Vec
     let capabilities = l.capabilities[i].clone().unwrap_or_else(|| protocol.default_capabilities());
     let name = l.server_name.clone().unwrap_or_else(|| host.hostname().unwrap_or_default().to_lowercase());
     let auth = l.auth[i].unwrap_or_else(|| protocol.default_auth());
-    let auth_http = l.auth_http.as_deref().and_then(crate::mail::AuthHttp::parse).filter(|_| !analysis)
-        .and_then(|(host_name, uri)| self::listen(host, &host_name).ok().map(|addr| crate::mail::AuthHttp { addr, host: host_name, uri }));
+    let auth_http = l.auth_http.as_deref().and_then(crate::mail::AuthHttp::parse).filter(|_| !analysis).and_then(|(host_name, uri)| match crate::addr::Socket::unix(&host_name) {
+        Some(addr) => Some(crate::mail::AuthHttp { addr, host: "localhost".into(), uri }),
+        None => self::listen(host, &host_name).ok().map(|addr| crate::mail::AuthHttp { addr: addr.into(), host: host_name, uri }),
+    });
     let server = MailServer {
         listen, sockets, binds, protocol, name, capabilities, auth,
         starttls: l.starttls.as_ref().map_or(Starttls::Off, |s| s.0),
@@ -151,10 +153,9 @@ impl Builder<'_> {
                     if let Some(e) = url_error(url, true, false).or_else(|| crate::addr::unix_error(url, true)) { return Err(at(format!("{e} in auth_http \"{url}\""))) }
                     let host = url.split('/').next().unwrap_or_default();
                     let unix = unix_url(url).is_some();
-                    if !self.names_noted() && !(self.analysis && unix) && listen(self.host, host).is_err() {
+                    if !self.names_noted() && !unix && listen(self.host, host).is_err() {
                         return Err(at(format!("host not found in auth_http \"{url}\"")));
                     }
-                    if unix { self.note(&d.at, format!("auth_http \"{url}\" on a unix socket is not implemented by twinx")) }
                     self.note_host(d, host);
                     l.auth_http = Some(d.args[0].clone());
                 }

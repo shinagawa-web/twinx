@@ -1245,6 +1245,15 @@ mod tests {
         let ordered = "server {\nlisten 127.0.0.1:8443 ssl;\nssl_certificate none.pem;\nssl_certificate_key k.pem;\n}\nserver {\nlisten 127.0.0.1:8444;\nlocation / {\nproxy_pass https://127.0.0.1:8445;\nproxy_ssl_certificate none2.pem;\nproxy_ssl_certificate_key k.pem;\n}\n}\n";
         let (status, error, _) = checked("ordered.conf", ordered, false);
         assert_eq!((status, error), (1, Some(format!("cannot load certificate \"{d}/none.pem\": {}", missing("none.pem")))));
+        let stapled = "server {\nlisten 127.0.0.1:8443 ssl;\nssl_certificate c.pem;\nssl_certificate_key k.pem;\nssl_stapling on;\n}\n";
+        std::fs::write(dir.join("stapled.conf"), stapled).unwrap();
+        let warned = |offline: bool| {
+            let file = dir.join("stapled.conf");
+            let report = if offline { report::check(stapled.as_bytes(), &file, &disk::Disk, &host::Os) } else { conf::check_loading(stapled.as_bytes(), &file, &disk::Disk, &host::Os) };
+            warnings(&report)
+        };
+        assert_eq!(warned(false), [format!("warning: \"ssl_stapling\" ignored, issuer certificate not found for certificate \"{d}/c.pem\"")]);
+        assert_eq!(warned(true), Vec::<String>::new());
         assert_eq!(check(&strings(&["--offline"])), 2);
         assert_eq!(check(&strings(&["--offline", "-h"])), 0);
         std::fs::remove_dir_all(&dir).unwrap();

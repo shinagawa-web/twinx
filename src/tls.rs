@@ -508,6 +508,7 @@ pub struct ServerTls {
     ocsp: Option<crate::ocsp::Ocsp>,
     #[allow(dead_code)]
     pub(crate) ktls: bool,
+    pub(crate) warnings: Vec<String>,
 }
 
 pub use crate::conf::{BUILTIN, Stapling};
@@ -678,14 +679,21 @@ struct Fixed(Vec<Arc<rustls::sign::CertifiedKey>>, Vec<Option<Arc<Staple>>>);
 
 impl Fixed {
     fn new(keys: Vec<Arc<rustls::sign::CertifiedKey>>) -> Fixed {
-        let mut kept: Vec<Arc<rustls::sign::CertifiedKey>> = Vec::new();
+        Fixed::stapled(keys, Vec::new())
+    }
+
+    fn stapled(keys: Vec<Arc<rustls::sign::CertifiedKey>>, staples: Vec<Option<Arc<Staple>>>) -> Fixed {
+        let mut kept: Vec<(Arc<rustls::sign::CertifiedKey>, Option<Arc<Staple>>)> = Vec::new();
+        let mut staples = staples.into_iter();
         for key in keys {
-            match kept.iter_mut().find(|k| k.key.algorithm() == key.key.algorithm()) {
-                Some(k) => *k = key,
-                None => kept.push(key),
+            let pair = (key, staples.next().flatten());
+            match kept.iter_mut().find(|k| k.0.key.algorithm() == pair.0.key.algorithm()) {
+                Some(k) => *k = pair,
+                None => kept.push(pair),
             }
         }
-        Fixed(kept, Vec::new())
+        let (keys, staples) = kept.into_iter().unzip();
+        Fixed(keys, staples)
     }
 
     fn choose(&self, schemes: &[SignatureScheme]) -> Option<Arc<rustls::sign::CertifiedKey>> {
@@ -703,13 +711,13 @@ impl rustls::server::ResolvesServerCert for Fixed {
 
 #[derive(Debug)]
 struct Staple {
-    source: Option<(String, Vec<u8>, Vec<u8>, Vec<u8>)>,
+    source: Option<crate::ocsp::Source>,
     verify: bool,
     state: Mutex<(Option<(Arc<rustls::sign::CertifiedKey>, i64)>, i64, bool)>,
 }
 
 impl Staple {
-    fn new(key: &rustls::sign::CertifiedKey, stapling: &Stapling, trusted: &[CertificateDer<'static>]) -> Result<Option<Arc<Staple>>, String> {
+    fn new(key: &rustls::sign::CertifiedKey, stapling: &Stapling, trusted: &[CertificateDer<'static>], name: &Path, warnings: &mut Vec<String>) -> Result<Option<Arc<Staple>>, String> {
         if let Some(file) = &stapling.file {
             let response = std::fs::read(file).map_err(|e| match fopen_failed_in(file, "rb", &e) {
                 Some(ssl) => format!("BIO_new_file(\"{}\") failed (SSL: {ssl})", file.display()),
@@ -718,8 +726,10 @@ impl Staple {
             let stapled = Arc::new(rustls::sign::CertifiedKey { ocsp: Some(response), ..key.clone() });
             return Ok(Some(Arc::new(Staple { source: None, verify: false, state: Mutex::new((Some((stapled, i64::MAX)), i64::MAX, false)) })));
         }
-        let source = crate::ocsp::stapled(&key.cert, trusted, stapling.responder.as_deref());
-        if let Some(url) = source.as_ref().map(|s| &s.0).filter(|u| !u.starts_with("http://")) { return Err(format!("invalid URL prefix in OCSP responder \"{url}\" in resolver")) }
+        let source = crate::ocsp::stapled(&key.cert, trusted, stapling.responder.as_deref(), &crate::host::Os).unwrap_or_else(|e| {
+            warnings.push(format!("\"ssl_stapling\" ignored, {e} \"{}\"", name.display()));
+            None
+        });
         Ok(source.map(|source| Arc::new(Staple { source: Some(source), verify: stapling.verify, state: Mutex::new((None, 0, false)) })))
     }
 
@@ -860,12 +870,17 @@ pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Path>), named: Opt
     let ciphers = crate::tls_names::with_tls13(ciphers.unwrap_or_else(|| crate::tls_names::SUITES.to_vec()), options.tls13.as_deref());
     let suites = CryptoProvider { cipher_suites: suites(&ciphers), kx_groups: groups(&curves), ..(*provider()).clone() };
     let versions: Vec<_> = [&rustls::version::TLS12, &rustls::version::TLS13].into_iter().zip(options.protocols).filter_map(|(v, on)| on.then_some(v)).collect();
+    let loaded = fixed.clone();
     let (versions, fixed) = if versions.is_empty() { (vec![&rustls::version::TLS13], Vec::new()) } else { (versions, fixed) };
     let builder = ServerConfig::builder_with_provider(Arc::new(suites)).with_protocol_versions(&versions).map_err(|e| e.to_string())?;
     let cas = if options.verify { ca_names(options.client_ca.as_deref())? } else { Vec::new() };
     let builder = if options.verify { builder.with_client_cert_verifier(Arc::new(AnyClient(provider().signature_verification_algorithms, cas.clone()))) } else { builder.with_no_client_auth() };
-    let mut fixed = Fixed::new(fixed);
-    if let Some(stapling) = &options.stapling { fixed.1 = fixed.0.iter().map(|k| Staple::new(k, stapling, &trusted)).collect::<Result<_, _>>()?; }
+    let mut warnings = Vec::new();
+    let staples = match &options.stapling {
+        Some(stapling) => loaded.iter().zip(files).map(|(k, (cert, _))| Staple::new(k, stapling, &trusted, cert, &mut warnings)).collect::<Result<_, _>>()?,
+        None => Vec::new(),
+    };
+    let fixed = Fixed::stapled(fixed, staples);
     let names: Vec<&Path> = files.iter().filter(|_| named.is_some()).map(|(c, _)| *c).collect();
     let context = context(&fixed.0, &names, &cas);
     let mut config = builder.with_cert_resolver(Arc::new(fixed));
@@ -884,7 +899,7 @@ pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Path>), named: Opt
     if sessions.early_data { config.max_early_data_size = 16384; }
     config.enable_secret_extraction = options.ktls;
     if options.ktls { config.key_log = Arc::new(crate::ktls::TrafficLog); }
-    Ok(ServerTls { config: Arc::new(config), trusted, crls: options.crl.as_deref().map(crls).transpose()?, depth: options.depth, named, ocsp: options.ocsp, ktls: options.ktls })
+    Ok(ServerTls { config: Arc::new(config), trusted, crls: options.crl.as_deref().map(crls).transpose()?, depth: options.depth, named, ocsp: options.ocsp, ktls: options.ktls, warnings })
 }
 
 impl ServerTls {
@@ -2156,11 +2171,14 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         std::fs::write(dir.join("resp.der"), b"response").unwrap();
         let key = certified(vec![der(CERT)], Key::Der(PrivateKeyDer::from_pem_slice(KEY.as_bytes()).unwrap())).unwrap();
         let stapling = |file: Option<&str>, responder: Option<&str>| Stapling { verify: false, responder: responder.map(str::to_string), file: file.map(|f| dir.join(f)) };
-        let filed = Staple::new(&key, &stapling(Some("resp.der"), None), &[]).unwrap().unwrap();
+        let mut warnings = Vec::new();
+        let filed = Staple::new(&key, &stapling(Some("resp.der"), None), &[], Path::new("c.crt"), &mut warnings).unwrap().unwrap();
         let fixed = Fixed(vec![key.clone()], vec![Some(filed)]);
         assert_eq!(fixed.choose(&[]).unwrap().ocsp.as_deref(), Some(&b"response"[..]));
-        assert!(Staple::new(&key, &stapling(Some("none"), None), &[]).unwrap_err().starts_with("BIO_new_file("));
-        assert!(Staple::new(&key, &stapling(None, Some("http://127.0.0.1:1/")), &[]).unwrap().is_none());
+        assert!(Staple::new(&key, &stapling(Some("none"), None), &[], Path::new("c.crt"), &mut warnings).unwrap_err().starts_with("BIO_new_file("));
+        assert!(warnings.is_empty());
+        assert!(Staple::new(&key, &stapling(None, Some("http://127.0.0.1:1/")), &[], Path::new("/p/c.crt"), &mut warnings).unwrap().is_none());
+        assert_eq!(warnings, ["\"ssl_stapling\" ignored, issuer certificate not found for certificate \"/p/c.crt\""]);
         let fetched = Arc::new(Staple { source: Some(("http://127.0.0.1:1/".into(), Vec::new(), Vec::new(), Vec::new())), verify: false, state: Mutex::new((None, 0, false)) });
         assert!(fetched.key(&key).ocsp.is_none());
         while fetched.state.lock().unwrap().2 { std::thread::yield_now(); }

@@ -178,16 +178,16 @@ fn loading_resolves_the_names_that_offline_leaves() {
     let resolved = "upstream u {\nserver 127.0.0.1:1;\n}\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\nproxy_pass http://u;\n}\nlocation /f {\nfastcgi_pass 127.0.0.1:9000;\n}\n}\n";
     assert_eq!(said(crate::report::check_loading(resolved.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals, &mut |_: ssl::Load| Ok(()))), (None, 0));
     let unix = [
-        ("events { }\nerror_log syslog:server=unix:/dev/log;\n", "t.conf:2: syslog server \"unix:/dev/log\" on a unix socket is not implemented by twinx"),
-        ("server {\nlisten 127.0.0.1:8080;\naccess_log syslog:server=UNIX:/var/run/log.sock;\n}\n", "t.conf:3: syslog server \"UNIX:/var/run/log.sock\" on a unix socket is not implemented by twinx"),
-        ("mail {\nauth_http unix:/run/auth.sock:/auth;\nserver {\nlisten 127.0.0.1:8143;\nprotocol imap;\n}\n}\n", "t.conf:2: auth_http \"unix:/run/auth.sock:/auth\" on a unix socket is not implemented by twinx"),
+        "events { }\nerror_log syslog:server=unix:/dev/log;\n",
+        "server {\nlisten 127.0.0.1:8080;\naccess_log syslog:server=UNIX:/var/run/log.sock;\n}\n",
+        "mail {\nauth_http unix:/run/auth.sock:/auth;\nserver {\nlisten 127.0.0.1:8143;\nprotocol imap;\n}\n}\n",
     ];
-    for (text, note) in unix {
+    for text in unix {
         let offline = crate::report::check(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals);
         let loading = crate::report::check_loading(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals, &mut |_: ssl::Load| Ok(()));
         for r in [offline, loading] {
             assert_eq!(r.error.map(|e| e.message), None, "{text}");
-            assert!(r.notes.iter().any(|n| n.to_string() == note), "{text}");
+            assert!(!r.notes.iter().any(|n| n.to_string().contains("unix")), "{text}");
         }
     }
     let long = format!("/{}", "a".repeat(107));

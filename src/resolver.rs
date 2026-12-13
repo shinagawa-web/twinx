@@ -121,7 +121,7 @@ impl Resolver {
         let failed = (None, after(self.valid.unwrap_or(EMPTY)));
         let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
         let cached = self.services.lock().unwrap().get(&name).filter(|(_, until)| *until > Instant::now()).cloned();
-        let (mut records, until) = match cached {
+        let (mut records, mut until) = match cached {
             Some(found) => found,
             None => match shared(&self.asking_services, &name, Instant::now() + timeout, || self.ask_service(&name, timeout)).await.flatten() {
                 Some(found) => {
@@ -136,7 +136,7 @@ impl Resolver {
         let mut found = Vec::new();
         for (_, _, _, target) in &records {
             let target = target.to_ascii_lowercase();
-            found.push(if queried(&target) { self.lookup(&target, Instant::now() + timeout, 0).await.map(|(a, _)| a) } else { None });
+            found.push(if queried(&target) { self.lookup(&target, Instant::now() + timeout, 0).await.map(|(a, u)| { if !a.is_empty() { until = until.min(u) } a }) } else { None });
         }
         if found.iter().all(|f| f.as_ref().is_none_or(Vec::is_empty)) {
             return (found.iter().any(Option::is_some).then(Vec::new), until)

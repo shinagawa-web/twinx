@@ -825,7 +825,7 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
             }
             _ => return (Some(crate::stream::Stream::Tcp(tcp)), End::Done),
         };
-        let trusted = server.real_ip_from.iter().any(|n| n.holds(crate::geo::mapped(session.peer.ip())));
+        let trusted = server.real_ip_from.iter().any(|n| n.matches(crate::geo::mapped(session.peer.ip())));
         if let Some(src) = proxied.src.filter(|_| trusted) { session.remote = src }
         session.proxied = Some(proxied);
     }
@@ -1703,7 +1703,7 @@ mod tests {
             crate::geo::parse(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), &block, "t:0", true).unwrap().1
         };
         let port = crate::map::parse("$server_port", &crate::config::parse("9000 192.0.2.1;", std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &|v| Ok(template_with(v, &names).unwrap())).unwrap();
-        let peer = geo(&["$peer"], "default d; 127.0.0.0/8 lo; 255.255.255.255 none;");
+        let peer = geo(&["$peer"], "volatile; default d; 127.0.0.0/8 lo; 255.255.255.255 none;");
         let from = geo(&["$from"], "ranges; default d; 192.0.2.0-192.0.2.255 test;");
         let maps = Maps(vec![("port".into(), port)], vec![("peer".into(), None, peer), ("from".into(), Some(template_with("$port", &names).unwrap()), from)], Vec::new(), None);
         let mut s = session(&maps);
@@ -1714,6 +1714,8 @@ mod tests {
         assert_eq!(get(&s, "peer"), "none");
         let block = crate::config::parse("proxy 127.0.0.1;", std::path::Path::new("t"), &crate::disk::Disk).unwrap();
         assert_eq!(crate::geo::parse(&["$g".to_string()], &block, "t:0", true).unwrap_err(), "invalid network \"proxy\" in t:1");
+        let block = crate::config::parse("default d;\nranges;", std::path::Path::new("t"), &crate::disk::Disk).unwrap();
+        assert_eq!(crate::geo::parse(&["$g".to_string()], &block, "t:0", true).unwrap_err(), "the \"ranges\" directive must be the first directive inside \"geo\" block in t:2");
     }
 
     #[test]

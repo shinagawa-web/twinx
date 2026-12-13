@@ -19,7 +19,7 @@ pub(super) struct BuiltLogs {
 pub(super) fn build_logs(list: Vec<LogPlain>) -> BuiltLogs {
     let mut built = BuiltLogs::default();
     for LogPlain { syslog, buffer } in list {
-        let file = Arc::new(crate::log::Log { file: std::sync::OnceLock::new(), syslog });
+        let file = Arc::new(crate::log::Log { file: std::sync::OnceLock::new(), syslog, unix: std::sync::OnceLock::new() });
         built.buffers.push(buffer.map(|(size, flush, gzip)| Arc::new(crate::log::Buffer::new(file.clone(), size as usize, flush, gzip))));
         built.files.push(file);
     }
@@ -73,6 +73,12 @@ pub(super) fn run(load: Load, logs: &[Arc<crate::log::Log>]) -> Result<(), Strin
             OpenOptions::new().create(true).append(true).open(target).map_err(|e| format!("open() \"{}\" failed ({e})", path.display()))
         }
         Open::Syslog(_, _) if analyzing => File::open("/dev/null").map_err(|e| e.to_string()),
+        Open::Syslog(_, server) if twinx_engine::addr::unix_url(&server).is_some() => {
+            let path = twinx_engine::addr::unix_url(&server).map_or("", |(p, _)| p);
+            let socket = std::os::unix::net::UnixDatagram::unbound().and_then(|s| s.set_nonblocking(true).map(|()| s)).map_err(|e| format!("socket() failed ({e}) in {}", load.at))?;
+            if let Some(log) = logs.get(load.log) { let _ = log.unix.set((socket, std::path::PathBuf::from(path))); }
+            return Ok(())
+        }
         Open::Syslog(addr, server) => addr.and_then(connect).ok_or_else(|| format!("host not found in \"{server}\"")),
     };
     let file = file.map_err(|e| format!("{e} in {}", load.at))?;

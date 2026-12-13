@@ -49,7 +49,7 @@ pub(super) fn built_options(options: ServerOptions, zones: &super::plain_build::
     crate::tls::Options { verify: options.verify, sessions, compress: options.compress, ciphers: options.ciphers, protocols: options.protocols, prefer: options.prefer, curves: options.curves, crl: options.crl, depth: options.depth as usize, ocsp: options.ocsp, ticket_keys: options.ticket_keys, stapling: options.stapling, client_ca: options.client_ca, tls13: None, ktls: false }
 }
 
-fn commanded_server(load: ServerLoad, commands: &[(String, String)], strict: bool, dhparam: Option<PathBuf>, cache: Option<usize>, names: &crate::vars::Names, built: &Built) -> Result<Option<crate::tls::ServerTls>, String> {
+fn commanded_server(load: ServerLoad, commands: &[(String, String)], strict: bool, dhparam: Option<PathBuf>, cache: Option<usize>, names: &crate::vars::Names, built: &mut Built) -> Result<Option<crate::tls::ServerTls>, String> {
     let ServerLoad { mut files, passwords, named, trust, options } = load;
     let mut options = built_options(options, &built.session_zones);
     let named = named.map(|prefix| (cache.and_then(|id| built.cert_caches.get(&id).cloned().flatten()), prefix));
@@ -61,11 +61,14 @@ fn commanded_server(load: ServerLoad, commands: &[(String, String)], strict: boo
     let trust: Vec<&Path> = trust.iter().map(PathBuf::as_path).collect();
     let variable = |files: &[(PathBuf, PathBuf)]| files.iter().any(|(cert, key)| [cert, key].iter().any(|p| p.to_string_lossy().contains('$')));
     let later = !extra.as_ref().is_ok_and(|e| e[0].is_empty());
+    let mut said = None;
     if later && !files.is_empty() && !variable(&files) {
         let first: Vec<(&Path, &Path)> = files.iter().map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
-        crate::tls::server((&first, passwords.as_deref()), None, &trust, plain)?;
+        said = Some(crate::tls::server((&first, passwords.as_deref()), None, &trust, plain)?.warnings);
     }
     if let Some(file) = dhparam.as_ref().filter(|_| later) { crate::tls::dhparam(file)? }
+    let first = said.is_some();
+    if let Some(mut said) = said { built.warnings.append(&mut said) }
     let extra = extra?;
     if strict && !variable(&files) { crate::tls::conf_command_files(&extra)? }
     files.extend(extra[0].iter().cloned().zip(extra[1].iter().cloned()));
@@ -75,8 +78,9 @@ fn commanded_server(load: ServerLoad, commands: &[(String, String)], strict: boo
     let certless = files.is_empty() && strict;
     if certless { crate::tls::certless(&trust, &options)? }
     let tickets = if certless { crate::tls::certless_tickets(&options) } else { Ok(()) };
-    let tls = (!files.is_empty()).then(|| crate::tls::server((&files, passwords.as_deref()), named, &trust, options)).transpose()?;
+    let mut tls = (!files.is_empty()).then(|| crate::tls::server((&files, passwords.as_deref()), named, &trust, options)).transpose()?;
     if let Some(file) = dhparam.filter(|_| !later) { crate::tls::dhparam(&file)? }
+    if let Some(tls) = tls.as_mut().filter(|_| !first) { built.warnings.append(&mut tls.warnings) }
     tickets?;
     Ok(tls)
 }
@@ -93,6 +97,7 @@ pub(super) struct Built {
     servers: Vec<Option<crate::tls::ServerTls>>,
     mail: Vec<(usize, Arc<crate::tls::ServerTls>)>,
     stream: Vec<(usize, Arc<crate::tls::ServerTls>)>,
+    warnings: Vec<String>,
 }
 
 impl Built {
@@ -134,6 +139,10 @@ impl Built {
 
     pub(super) fn quic_keys(&self) -> &super::quic_build::BuiltKeys {
         &self.quic_keys
+    }
+
+    pub(super) fn take_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.warnings)
     }
 
     pub(super) fn install(self, config: &mut Config) {
