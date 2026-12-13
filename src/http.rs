@@ -1691,8 +1691,7 @@ async fn delayed(delay: Duration, client: Option<&Stream>) -> bool {
 }
 
 pub fn denied<K: Kind>(level: &LevelOf<K>, ip: std::net::IpAddr) -> bool {
-    let ip = crate::geo::mapped(ip);
-    level.access.iter().find(|(net, _)| crate::geo::takes(net.as_ref(), ip)).is_some_and(|(_, allow)| !*allow)
+    crate::geo::denied(&level.access, ip)
 }
 
 async fn access(server: &Server, level: &Level, to: &mut Cow<'_, Request>) -> Option<Box<Response>> {

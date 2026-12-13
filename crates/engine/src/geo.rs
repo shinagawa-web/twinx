@@ -8,10 +8,17 @@ use crate::vars::{Names, Template};
 pub const UNIX: Ipv6Addr = Ipv6Addr::new(0x100, 0, 0, 0, 0, 0, 0, 0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Family {
+    V4,
+    V6,
+    Unix,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Net {
     addr: u128,
     len: u32,
-    v6: bool,
+    family: Family,
 }
 
 impl Net {
@@ -20,8 +27,12 @@ impl Net {
     }
 
     pub fn matches(&self, addr: u128) -> bool {
-        self.v6 != (addr >> 32 == 0xffff) && self.holds(addr)
+        self.family == family_of(addr) && (self.family == Family::Unix || self.holds(addr))
     }
+}
+
+fn family_of(addr: u128) -> Family {
+    if unix().holds(addr) { Family::Unix } else if addr >> 32 == 0xffff { Family::V4 } else { Family::V6 }
 }
 
 #[derive(Debug, PartialEq)]
@@ -47,11 +58,17 @@ pub fn find_in(declared: &Declared, name: &str) -> Option<Arc<Geo>> {
 }
 
 pub fn unix() -> Net {
-    Net { addr: mapped(IpAddr::V6(UNIX)), len: 64, v6: true }
+    Net { addr: mapped(IpAddr::V6(UNIX)), len: 64, family: Family::Unix }
 }
 
-pub fn takes(rule: Option<&Net>, addr: u128) -> bool {
-    rule.is_none_or(|n| n.holds(addr) && (*n == unix()) == unix().holds(addr))
+pub fn denied(rules: &[(Option<Net>, bool)], ip: IpAddr) -> bool {
+    let addr = mapped(ip);
+    let listed = |f: Family| rules.iter().any(|(n, _)| n.is_none_or(|n| n.family == f));
+    let family = match (family_of(addr), ip) {
+        (Family::V4, IpAddr::V6(_)) if !listed(Family::V4) => Family::V6,
+        (f, _) => f,
+    };
+    rules.iter().filter(|(n, _)| n.is_none_or(|n| n.family == family)).find(|(n, _)| n.is_none_or(|n| family == Family::Unix || n.holds(addr))).is_some_and(|(_, allow)| !*allow)
 }
 
 pub fn mapped(ip: IpAddr) -> u128 {
@@ -157,11 +174,11 @@ pub fn net(s: &str) -> Option<Net> {
     let (max, extra) = if ip.is_ipv4() { (32, 96) } else { (128, 0) };
     let len = len.map_or(Some(max), |l| atoi(l).filter(|n| *n <= i64::from(max)).map(|n| n as u32))? + extra;
     let mask = if len == 0 { 0 } else { u128::MAX << (128 - len) };
-    Some(Net { addr: mapped(ip) & mask, len, v6: ip.is_ipv6() })
+    Some(Net { addr: mapped(ip) & mask, len, family: if ip.is_ipv6() { Family::V6 } else { Family::V4 } })
 }
 
 pub fn host_net(ip: IpAddr) -> Net {
-    Net { addr: mapped(ip), len: 128, v6: ip.is_ipv6() }
+    Net { addr: mapped(ip), len: 128, family: if ip.is_ipv6() { Family::V6 } else { Family::V4 } }
 }
 
 pub fn cidr(s: &str) -> Option<Net> {
@@ -296,8 +313,8 @@ pub fn parse_in(names: &Names, args: &[String], block: &[Directive], at: &str, s
         }
         tree |= !ranges;
         if key == "default" {
-            nets.add((false, Net { addr: mapped(IpAddr::V4(Ipv4Addr::UNSPECIFIED)), len: 96, v6: false }), value, key, at, warnings);
-            nets.add((true, Net { addr: 0, len: 0, v6: true }), value, key, at, warnings);
+            nets.add((false, Net { addr: mapped(IpAddr::V4(Ipv4Addr::UNSPECIFIED)), len: 96, family: Family::V4 }), value, key, at, warnings);
+            nets.add((true, Net { addr: 0, len: 0, family: Family::V6 }), value, key, at, warnings);
             continue
         }
         let (target, delete) = if key == "delete" { (value.as_str(), true) } else { (key, false) };

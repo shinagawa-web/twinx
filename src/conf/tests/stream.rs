@@ -317,7 +317,7 @@ fn stream_servers_share_addresses_by_name_and_pass_connections_to_listening_port
 fn stream_access_rules_are_inherited_unless_a_server_has_its_own() {
     let c = build_text("stream { deny 10.0.0.0/8; server { listen 127.0.0.1:9000; return x; } server { listen 127.0.0.1:9001; return x; allow unix:; deny all; } }").unwrap();
     assert_eq!(c.stream[0].access, [(crate::geo::net("10.0.0.0/8"), false)]);
-    assert_eq!(c.stream[1].access, [(crate::geo::net("100::/64"), true), (None, false)]);
+    assert_eq!(c.stream[1].access, [(Some(crate::geo::unix()), true), (None, false)]);
     assert_eq!(build_text("stream { server { listen 127.0.0.1:9000; return x; allow 1.2.3; } }").unwrap_err(), "invalid parameter \"1.2.3\" in t.conf:1");
 }
 

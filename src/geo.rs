@@ -145,12 +145,41 @@ mod tests {
 
     #[test]
     fn rules_take_unix_clients_only_as_all_or_unix() {
-        let (unix, six, lo) = (mapped(crate::unix::PEER.ip()), ip("::1").unwrap(), ip("127.0.0.1").unwrap());
-        assert!(takes(None, unix) && takes(None, six) && takes(None, lo));
-        assert!(takes(Some(&super::unix()), unix) && !takes(Some(&super::unix()), six) && !takes(Some(&super::unix()), lo));
-        let any6 = net("::/0").unwrap();
-        assert!(!takes(Some(&any6), unix) && takes(Some(&any6), six));
-        assert!(takes(Some(&net("127.0.0.1").unwrap()), lo) && !takes(Some(&net("127.0.0.1").unwrap()), unix));
+        let (unix, six, lo) = (crate::unix::PEER.ip(), "::1".parse().unwrap(), "127.0.0.1".parse().unwrap());
+        let deny = |n: Option<Net>| [(n, false)];
+        assert!(denied(&deny(None), unix) && denied(&deny(None), six) && denied(&deny(None), lo));
+        assert!(denied(&deny(Some(super::unix())), unix) && !denied(&deny(Some(super::unix())), six) && !denied(&deny(Some(super::unix())), lo));
+        assert!(!denied(&deny(net("::/0")), unix) && denied(&deny(net("::/0")), six));
+        assert!(!denied(&deny(net("100::/64")), unix) && !denied(&deny(net("100::")), unix));
+        assert!(denied(&deny(net("127.0.0.1")), lo) && !denied(&deny(net("127.0.0.1")), unix));
+    }
+
+    #[test]
+    fn rules_of_one_address_family_leave_the_others_alone() {
+        let rules = |r: &[(&str, bool)]| r.iter().map(|(n, a)| (if *n == "all" { None } else { Some(net(n).unwrap()) }, *a)).collect::<Vec<_>>();
+        let (v4, v6, v4m, unix): (std::net::IpAddr, std::net::IpAddr, std::net::IpAddr, std::net::IpAddr) = ("192.0.2.1".parse().unwrap(), "2001:db8::1".parse().unwrap(), "::ffff:192.0.2.1".parse().unwrap(), crate::unix::PEER.ip());
+        let only6 = rules(&[("::/0", true), ("all", false)]);
+        assert_eq!([v4, v6, v4m, unix].map(|a| denied(&only6, a)), [true, false, true, true]);
+        let deny6 = rules(&[("::/0", false)]);
+        assert_eq!([v4, v6, v4m, unix].map(|a| denied(&deny6, a)), [false, true, true, false]);
+        let deny4 = rules(&[("0.0.0.0/0", false)]);
+        assert_eq!([v4, v6, v4m, unix].map(|a| denied(&deny4, a)), [true, false, true, false]);
+        let mixed = rules(&[("10.0.0.0/8", true), ("::/0", false)]);
+        assert_eq!([v4, v6, v4m, unix].map(|a| denied(&mixed, a)), [false, true, false, false]);
+        let mapped6 = rules(&[("::ffff:192.0.2.1", false)]);
+        assert_eq!([v4, v6, v4m].map(|a| denied(&mapped6, a)), [false, false, true]);
+        let unix_first = vec![(Some(super::unix()), true), (None, false)];
+        assert_eq!([v4, v6, v4m, unix].map(|a| denied(&unix_first, a)), [true, true, true, false]);
+    }
+
+    #[test]
+    fn a_unix_client_is_trusted_only_by_unix() {
+        let unix = mapped(crate::unix::PEER.ip());
+        assert!(super::unix().matches(unix) && !super::unix().matches(ip("::1").unwrap()) && !super::unix().matches(ip("127.0.0.1").unwrap()));
+        for n in ["::/0", "100::/8", "100::", "0.0.0.0/0"] { assert!(!net(n).unwrap().matches(unix), "{n}") }
+        assert!(net("::/0").unwrap().matches(ip("::1").unwrap()) && !net("::/0").unwrap().matches(ip("127.0.0.1").unwrap()));
+        assert_eq!(forwarded(unix, "10.1.1.1", &[net("::/0").unwrap()], false), unix);
+        assert_eq!(forwarded(unix, "10.1.1.1", &[super::unix()], false), ip("10.1.1.1").unwrap());
     }
 
     #[test]

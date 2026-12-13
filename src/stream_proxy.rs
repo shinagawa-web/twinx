@@ -1323,8 +1323,7 @@ async fn udp_session(server: &Server, session: &Session<'_>, mut d: Datagrams) {
 }
 
 fn denied(access: &[(Option<crate::geo::Net>, bool)], remote: SocketAddr) -> bool {
-    let ip = crate::geo::mapped(remote.ip());
-    access.iter().find(|(net, _)| crate::geo::takes(net.as_ref(), ip)).is_some_and(|(_, allow)| !*allow)
+    crate::geo::denied(access, remote.ip())
 }
 
 struct Pace {
@@ -1651,9 +1650,10 @@ mod tests {
     fn the_first_rule_that_holds_the_client_decides() {
         let rules = |r: &[(&str, bool)]| r.iter().map(|(n, a)| (crate::geo::net(n), *a)).collect::<Vec<_>>();
         let at = |s: &str| s.parse::<SocketAddr>().unwrap();
-        let unix = rules(&[("100::/64", false)]);
+        let unix = vec![(Some(crate::geo::unix()), false)];
         assert!(denied(&unix, crate::unix::PEER));
         assert!(!denied(&unix, at("[::1]:1")));
+        assert!(!denied(&rules(&[("100::/64", false)]), crate::unix::PEER));
         let inet = rules(&[("127.0.0.1", false)]);
         assert!(denied(&inet, at("127.0.0.1:1")));
         assert!(denied(&inet, at("[::ffff:127.0.0.1]:1")));
@@ -2097,7 +2097,7 @@ mod tests {
             let listener = crate::unix::bind(&path, 16).unwrap();
             let answer = |trusted: bool| {
                 let ret = Some(template_with("$remote_addr:$proxy_protocol_addr:$realip_remote_addr:$server_port", &[]).unwrap());
-                let real_ip_from = if trusted { crate::geo::net("100::").into_iter().collect() } else { Vec::new() };
+                let real_ip_from = if trusted { vec![crate::geo::unix()] } else { Vec::new() };
                 Arc::new(Server { listen: vec![addr], proxy_protocol_listen: vec![addr], ret, real_ip_from, ..Server::default() })
             };
             for (trusted, expected) in [(false, "unix::10.0.0.1:unix::"), (true, "10.0.0.1:10.0.0.1:unix::")] {

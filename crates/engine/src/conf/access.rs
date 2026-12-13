@@ -35,7 +35,7 @@ pub const ACCESS_DIRECTIVES: &[Spec] = &[
 use super::rewrite::set;
 
 pub fn real_ip_from(host: &dyn Host, arg: &str) -> Result<Vec<crate::geo::Net>, String> {
-    if arg == "unix:" { return Ok(crate::geo::net(&crate::geo::UNIX.to_string()).into_iter().collect()) }
+    if arg == "unix:" { return Ok(vec![crate::geo::unix()]) }
     if let Some(net) = crate::geo::net(arg) { return Ok(vec![net]) }
     let not_found = || format!("host not found in set_real_ip_from \"{arg}\"");
     if arg.contains('/') { return Err(not_found()) }
