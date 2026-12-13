@@ -98,10 +98,28 @@ my @unix = (
 	. ' server { listen 127.0.0.1:8143; protocol imap; } }',
 );
 
+my $long = '/' . ('a' x 107);
+
+my @refused = (
+	'syslog empty unix path', 'server=unix:;',
+	"\nerror_log syslog:server=unix:;",
+	'no path in the unix domain socket in syslog server "unix:"',
+	'syslog long unix path', 'server=unix:/',
+	"\nerror_log syslog:server=unix:$long;",
+	"too long path in the unix domain socket in syslog server \"unix:$long\"",
+	'auth_http empty unix path', 'auth_http unix:;',
+	"mail {\nauth_http unix:; server { listen 127.0.0.1:8143; protocol imap; } }",
+	'no path in the unix domain socket in auth_http "unix:"',
+	'auth_http long unix path', 'auth_http unix:/',
+	"mail {\nauth_http unix:$long:/auth;"
+	. ' server { listen 127.0.0.1:8143; protocol imap; } }',
+	"too long path in the unix domain socket in auth_http \"unix:$long:/auth\"",
+);
+
 my @ways = $twinx ? ('-t', 'check', 'check --offline') : ('-t');
 my @checks = $twinx ? ('check', 'check --offline') : ('-t');
 
-$t->plan(@cases / 4 * @ways + @unix / 2 * @checks);
+$t->plan(@cases / 4 * @ways + @unix / 2 * @checks + @refused / 4 * @ways);
 
 for (my $i = 0; $i < @cases; $i += 4) {
 	my ($name, $needle, $block, $want) = @cases[$i .. $i + 3];
@@ -120,6 +138,14 @@ for (my $i = 0; $i < @unix; $i += 2) {
 	for my $way (@checks) {
 		my ($got) = said($t, $block, $way, undef);
 		is($got, 'ok', "$way, $name");
+	}
+}
+
+for (my $i = 0; $i < @refused; $i += 4) {
+	my ($name, $needle, $block, $want) = @refused[$i .. $i + 3];
+	for my $way (@ways) {
+		my ($got, $line) = said($t, $block, $way, $needle);
+		is($got, "$want at $line", "$way, $name");
 	}
 }
 

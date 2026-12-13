@@ -148,7 +148,7 @@ impl Builder<'_> {
                 }
                 "auth_http" => {
                     let url = d.args[0].strip_prefix("http://").unwrap_or(&d.args[0]);
-                    if let Some(e) = url_error(url, true, false) { return Err(at(format!("{e} in auth_http \"{url}\""))) }
+                    if let Some(e) = url_error(url, true, false).or_else(|| crate::addr::unix_error(url, true)) { return Err(at(format!("{e} in auth_http \"{url}\""))) }
                     let host = url.split('/').next().unwrap_or_default();
                     let unix = unix_url(url).is_some();
                     if !self.names_noted() && !(self.analysis && unix) && listen(self.host, host).is_err() {

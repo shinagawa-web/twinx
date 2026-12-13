@@ -21,7 +21,7 @@ pub fn syslog(host: &dyn Host, params: &str, access: bool, analysis: bool, noted
         let (name, value) = p.split_once('=').unwrap_or((p, ""));
         match name {
             "server" => {
-                if let Some(e) = crate::addr::url_error(value, false, false) { return Err(format!("{e} in syslog server \"{value}\"")) }
+                if let Some(e) = crate::addr::url_error(value, false, false).or_else(|| crate::addr::unix_error(value, false)) { return Err(format!("{e} in syslog server \"{value}\"")) }
                 server = Some(value);
             }
             "facility" => s.facility = FACILITIES.iter().position(|f| *f == value).ok_or_else(|| format!("unknown syslog facility \"{value}\""))?,

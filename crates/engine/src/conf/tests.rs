@@ -182,6 +182,18 @@ fn loading_resolves_the_names_that_offline_leaves() {
             assert!(r.notes.iter().any(|n| n.to_string() == note), "{text}");
         }
     }
+    let long = format!("/{}", "a".repeat(107));
+    let refused = [
+        ("events { }\nerror_log syslog:server=unix:;\n".to_string(), "no path in the unix domain socket in syslog server \"unix:\"".to_string(), 2),
+        (format!("events {{ }}\nerror_log syslog:server=unix:{long};\n"), format!("too long path in the unix domain socket in syslog server \"unix:{long}\""), 2),
+        ("mail {\nauth_http unix:;\nserver {\nlisten 127.0.0.1:8143;\nprotocol imap;\n}\n}\n".to_string(), "no path in the unix domain socket in auth_http \"unix:\"".to_string(), 2),
+        (format!("mail {{\nauth_http unix:{long}:/auth;\nserver {{\nlisten 127.0.0.1:8143;\nprotocol imap;\n}}\n}}\n"), format!("too long path in the unix domain socket in auth_http \"unix:{long}:/auth\""), 2),
+    ];
+    for (text, error, line) in refused {
+        let offline = crate::report::check(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals);
+        let loading = crate::report::check_loading(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals, &mut |_: ssl::Load| Ok(()));
+        for r in [offline, loading] { assert_eq!(said(r).0, Some((error.clone(), line)), "{text}"); }
+    }
     let ipv6 = "mail {\nauth_http http://[::1]/auth;\nserver {\nlisten 127.0.0.1:8143;\nprotocol imap;\n}\n}\n";
     assert_eq!(said(crate::report::check_loading(ipv6.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals, &mut |_: ssl::Load| Ok(()))), (None, 0));
 }
