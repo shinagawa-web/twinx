@@ -13,8 +13,12 @@ pub fn regex_captures(names: &mut Names, found: &[ServerName]) {
     for n in found { if let ServerName::Regex(re) = n { add_captures(names, re) } }
 }
 
+pub fn invalid(n: &str) -> Option<String> {
+    (n.starts_with('*') && (n.len() < 3 || !n[1..].starts_with('.')) || n == ".").then(|| format!("server name \"{n}\" is invalid"))
+}
+
 pub fn server_name(n: &str) -> Result<Vec<ServerName>, String> {
-    if n.starts_with('*') && (n.len() < 3 || !n[1..].starts_with('.')) || n == "." { return Err(format!("server name \"{n}\" is invalid")); }
+    if let Some(e) = invalid(n) { return Err(e); }
     if n == "~" { return Err(format!("empty regex in server name \"{n}\"")); }
     let star = n.matches('*').count();
     if !n.starts_with('~') && (star > 1 || star == 1 && !(n.len() > 1 && n.starts_with('.') || n.len() > 2 && (n.starts_with("*.") || n.ends_with(".*")))) { return Err(format!("invalid server name or wildcard \"{n}\"")); }
@@ -43,6 +47,8 @@ mod tests {
         assert_eq!(named(".a"), "[Exact(\"a\"), Leading(\".a\")]");
         assert_eq!(server_name("a*").unwrap_err(), "invalid server name or wildcard \"a*\"");
         assert_eq!(server_name("~").unwrap_err(), "empty regex in server name \"~\"");
+        for n in ["*/x", "*", "*.", "*a.b", "."] { assert_eq!(invalid(n), Some(format!("server name \"{n}\" is invalid"))) }
+        for n in ["*.a", ".a", "a/b", "~*", ""] { assert_eq!(invalid(n), None) }
         let found = server_name("~^(?<who>.+)\\.a$").unwrap();
         assert!(matches!(&found[..], [ServerName::Regex(re)] if re.is_match("X.A", &Default::default()).unwrap()));
         let mut names = Names::default();
