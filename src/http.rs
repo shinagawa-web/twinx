@@ -1628,7 +1628,7 @@ fn realip(level: &Level, to: &mut Cow<'_, Request>) {
     let found = match to.shared.realip.get() {
         Some(a) => Some(a.1),
         None if level.real_ip_header.eq_ignore_ascii_case("proxy_protocol") => crate::proxy_protocol::of(to.shared.number).and_then(|p| p.src).filter(|_| trusted),
-        None => crate::vars::header(to, &level.real_ip_header).map(|xff| std::net::Ipv6Addr::from(crate::geo::forwarded(crate::geo::mapped(peer.ip()), &xff, &level.real_ip_from, level.real_ip_recursive))).map(|ip| SocketAddr::new(ip.to_ipv4_mapped().map_or(IpAddr::V6(ip), IpAddr::V4), 0)).filter(|a| a.ip() != peer.ip()),
+        None => crate::vars::header(to, &level.real_ip_header).map(|xff| crate::geo::forwarded(crate::geo::mapped(peer.ip()), &xff, &level.real_ip_from, level.real_ip_recursive)).filter(|a| *a != crate::geo::mapped(peer.ip())).map(std::net::Ipv6Addr::from).map(|ip| SocketAddr::new(ip.to_ipv4_mapped().map_or(IpAddr::V6(ip), IpAddr::V4), 0)),
     };
     let Some(addr) = found else { return };
     let _ = to.shared.realip.set((peer, addr));
@@ -5573,6 +5573,15 @@ pub(crate) mod tests {
         let mut to = Cow::Borrowed(&r);
         realip(&untrusted, &mut to);
         assert!(matches!(to, Cow::Borrowed(_)) && to.shared.realip.get().is_none());
+        let six = Level { real_ip_from: vec![crate::geo::net("::/0").unwrap()], real_ip_header: "X-Forwarded-For".into(), ..Level::default() };
+        for (peer, expected) in [("[::ffff:127.0.0.1]:1234".parse().unwrap(), None), (crate::unix::PEER, None), ("[::1]:1234".parse().unwrap(), Some("10.1.1.1:0"))] {
+            let mut r = crate::vars::tests::request();
+            r.headers = vec![("X-Forwarded-For".into(), "10.1.1.1".into())];
+            r.peer = peer;
+            let mut to = Cow::Borrowed(&r);
+            realip(&six, &mut to);
+            assert_eq!(to.shared.realip.get().map(|a| a.1.to_string()), expected.map(String::from), "{peer}");
+        }
     }
 
     #[test]
