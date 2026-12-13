@@ -150,7 +150,9 @@ mod tests {
         assert!(denied(&deny(None), unix) && denied(&deny(None), six) && denied(&deny(None), lo));
         assert!(denied(&deny(Some(super::unix())), unix) && !denied(&deny(Some(super::unix())), six) && !denied(&deny(Some(super::unix())), lo));
         assert!(!denied(&deny(net("::/0")), unix) && denied(&deny(net("::/0")), six));
-        assert!(!denied(&deny(net("100::/64")), unix) && !denied(&deny(net("100::")), unix));
+        assert!(!denied(&deny(net("ff00::/64")), unix) && !denied(&deny(net("ff00::")), unix) && !denied(&deny(net("ff00::/8")), unix));
+        let real: std::net::IpAddr = "100::5".parse().unwrap();
+        assert!(denied(&deny(net("100::/64")), real) && !denied(&deny(Some(super::unix())), real));
         assert!(denied(&deny(net("127.0.0.1")), lo) && !denied(&deny(net("127.0.0.1")), unix));
     }
 
@@ -168,6 +170,8 @@ mod tests {
         assert_eq!([v4, v6, v4m, unix].map(|a| denied(&mixed, a)), [false, true, false, false]);
         let mapped6 = rules(&[("::ffff:192.0.2.1", false)]);
         assert_eq!([v4, v6, v4m].map(|a| denied(&mapped6, a)), [false, false, true]);
+        assert_eq!([v4, v6, v4m, unix].map(|a| verdict(&mixed, a)), [None, Some(false), None, None]);
+        assert_eq!(verdict(&rules(&[("10.0.0.0/8", true)]), "10.0.0.1".parse().unwrap()), Some(true));
         let unix_first = vec![(Some(super::unix()), true), (None, false)];
         assert_eq!([v4, v6, v4m, unix].map(|a| denied(&unix_first, a)), [true, true, true, false]);
     }
@@ -176,10 +180,15 @@ mod tests {
     fn a_unix_client_is_trusted_only_by_unix() {
         let unix = mapped(crate::unix::PEER.ip());
         assert!(super::unix().matches(unix) && !super::unix().matches(ip("::1").unwrap()) && !super::unix().matches(ip("127.0.0.1").unwrap()));
-        for n in ["::/0", "100::/8", "100::", "0.0.0.0/0"] { assert!(!net(n).unwrap().matches(unix), "{n}") }
+        for n in ["::/0", "ff00::/8", "ff00::", "0.0.0.0/0"] { assert!(!net(n).unwrap().matches(unix), "{n}") }
         assert!(net("::/0").unwrap().matches(ip("::1").unwrap()) && !net("::/0").unwrap().matches(ip("127.0.0.1").unwrap()));
         assert_eq!(forwarded(unix, "10.1.1.1", &[net("::/0").unwrap()], false), unix);
         assert_eq!(forwarded(unix, "10.1.1.1", &[super::unix()], false), ip("10.1.1.1").unwrap());
+        let lo: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        assert_eq!(forwarded_from(lo, "::ffff:192.0.2.9", &[net("127.0.0.1").unwrap()], false), Some("::ffff:192.0.2.9".parse().unwrap()));
+        assert_eq!(forwarded_from("::ffff:10.0.0.1".parse().unwrap(), "10.0.0.1", &[net("10.0.0.0/8").unwrap()], false), Some("10.0.0.1".parse().unwrap()));
+        assert_eq!(forwarded_from(lo, "junk", &[net("127.0.0.1").unwrap()], false), None);
+        assert_eq!(forwarded_from(lo, "10.0.0.1", &[net("10.0.0.0/8").unwrap()], false), None);
     }
 
     #[test]

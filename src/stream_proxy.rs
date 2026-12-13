@@ -1653,7 +1653,8 @@ mod tests {
         let unix = vec![(Some(crate::geo::unix()), false)];
         assert!(denied(&unix, crate::unix::PEER));
         assert!(!denied(&unix, at("[::1]:1")));
-        assert!(!denied(&rules(&[("100::/64", false)]), crate::unix::PEER));
+        assert!(!denied(&rules(&[("ff00::/64", false)]), crate::unix::PEER));
+        assert!(denied(&rules(&[("100::/64", false)]), at("[100::5]:1")) && !denied(&unix, at("[100::5]:1")));
         let inet = rules(&[("127.0.0.1", false)]);
         assert!(denied(&inet, at("127.0.0.1:1")));
         assert!(denied(&inet, at("[::ffff:127.0.0.1]:1")));

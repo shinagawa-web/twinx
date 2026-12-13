@@ -3,7 +3,7 @@ use std::os::fd::{FromRawFd, IntoRawFd};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-const PREFIX: [u16; 4] = [0x100, 0, 0, 0];
+const PREFIX: [u16; 4] = [0xff00, 0, 0, 0];
 
 static PATHS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 

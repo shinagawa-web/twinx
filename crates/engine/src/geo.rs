@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::config::Directive;
 use crate::vars::{Names, Template};
 
-pub const UNIX: Ipv6Addr = Ipv6Addr::new(0x100, 0, 0, 0, 0, 0, 0, 0);
+pub const UNIX: Ipv6Addr = Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Family {
@@ -62,13 +62,17 @@ pub fn unix() -> Net {
 }
 
 pub fn denied(rules: &[(Option<Net>, bool)], ip: IpAddr) -> bool {
+    verdict(rules, ip) == Some(false)
+}
+
+pub fn verdict(rules: &[(Option<Net>, bool)], ip: IpAddr) -> Option<bool> {
     let addr = mapped(ip);
     let listed = |f: Family| rules.iter().any(|(n, _)| n.is_none_or(|n| n.family == f));
     let family = match (family_of(addr), ip) {
         (Family::V4, IpAddr::V6(_)) if !listed(Family::V4) => Family::V6,
         (f, _) => f,
     };
-    rules.iter().filter(|(n, _)| n.is_none_or(|n| n.family == family)).find(|(n, _)| n.is_none_or(|n| family == Family::Unix || n.holds(addr))).is_some_and(|(_, allow)| !*allow)
+    rules.iter().filter(|(n, _)| n.is_none_or(|n| n.family == family)).find(|(n, _)| n.is_none_or(|n| family == Family::Unix || n.holds(addr))).map(|(_, allow)| *allow)
 }
 
 pub fn mapped(ip: IpAddr) -> u128 {
@@ -352,16 +356,21 @@ pub fn declare(declared: &mut Declared, name: String, geo: Geo) {
     declared.push((name, Arc::new(geo)));
 }
 
-pub fn forwarded(mut addr: u128, mut xff: &str, proxies: &[Net], recursive: bool) -> u128 {
-    while proxies.iter().any(|p| p.matches(addr)) {
+pub fn forwarded(addr: u128, xff: &str, proxies: &[Net], recursive: bool) -> u128 {
+    forwarded_from(IpAddr::V6(Ipv6Addr::from(addr)), xff, proxies, recursive).map_or(addr, mapped)
+}
+
+pub fn forwarded_from(mut ip: IpAddr, mut xff: &str, proxies: &[Net], recursive: bool) -> Option<IpAddr> {
+    let mut found = None;
+    while proxies.iter().any(|p| p.matches(mapped(ip))) {
         let list = xff.trim_end_matches([' ', ',']);
         let (head, last) = list.rfind([' ', ',']).map_or(("", list), |i| (&list[..i], &list[i + 1..]));
-        let Some(next) = parse_addr_port(last).map(mapped) else { break };
-        addr = next;
+        let Some(next) = parse_addr_port(last) else { break };
+        (ip, found) = (next, Some(next));
         if !recursive || head.is_empty() { break }
         xff = head;
     }
-    addr
+    found
 }
 
 impl Geo {

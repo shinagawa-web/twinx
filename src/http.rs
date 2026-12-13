@@ -1628,7 +1628,7 @@ fn realip(level: &Level, to: &mut Cow<'_, Request>) {
     let found = match to.shared.realip.get() {
         Some(a) => Some(a.1),
         None if level.real_ip_header.eq_ignore_ascii_case("proxy_protocol") => crate::proxy_protocol::of(to.shared.number).and_then(|p| p.src).filter(|_| trusted),
-        None => crate::vars::header(to, &level.real_ip_header).map(|xff| crate::geo::forwarded(crate::geo::mapped(peer.ip()), &xff, &level.real_ip_from, level.real_ip_recursive)).filter(|a| *a != crate::geo::mapped(peer.ip())).map(std::net::Ipv6Addr::from).map(|ip| SocketAddr::new(ip.to_ipv4_mapped().map_or(IpAddr::V6(ip), IpAddr::V4), 0)),
+        None => crate::vars::header(to, &level.real_ip_header).and_then(|xff| crate::geo::forwarded_from(peer.ip(), &xff, &level.real_ip_from, level.real_ip_recursive)).map(|ip| SocketAddr::new(ip, 0)),
     };
     let Some(addr) = found else { return };
     let _ = to.shared.realip.set((peer, addr));
@@ -1698,7 +1698,7 @@ async fn access(server: &Server, level: &Level, to: &mut Cow<'_, Request>) -> Op
     let mut kept: Option<Box<Response>> = None;
     for step in 0..3 {
         let (on, resp) = match step {
-            0 => (!level.access.is_empty(), access_rules(level, to)),
+            0 => { let verdict = crate::geo::verdict(&level.access, to.peer.ip()); (verdict.is_some(), access_rules(level, to, verdict)) }
             1 => (level.auth_basic.as_ref().is_some_and(|t| t.render(to, &Sent::default()) != "off") && level.auth_basic_user_file.is_some(), auth_basic(level, to)),
             _ => (level.auth_request.is_some(), Box::pin(auth_request(server, level, to)).await),
         };
@@ -1712,8 +1712,8 @@ async fn access(server: &Server, level: &Level, to: &mut Cow<'_, Request>) -> Op
     kept
 }
 
-fn access_rules(level: &Level, r: &Request) -> Option<Box<Response>> {
-    if !denied(level, r.peer.ip()) { return None }
+fn access_rules(level: &Level, r: &Request, verdict: Option<bool>) -> Option<Box<Response>> {
+    if verdict != Some(false) { return None }
     if !level.satisfy_any { error_log(level, r, "access forbidden by rule"); }
     Some(Box::new(special(403)))
 }
@@ -5574,13 +5574,21 @@ pub(crate) mod tests {
         realip(&untrusted, &mut to);
         assert!(matches!(to, Cow::Borrowed(_)) && to.shared.realip.get().is_none());
         let six = Level { real_ip_from: vec![crate::geo::net("::/0").unwrap()], real_ip_header: "X-Forwarded-For".into(), ..Level::default() };
-        for (peer, expected) in [("[::ffff:127.0.0.1]:1234".parse().unwrap(), None), (crate::unix::PEER, None), ("[::1]:1234".parse().unwrap(), Some("10.1.1.1:0"))] {
+        let ten = Level { real_ip_from: vec![crate::geo::net("10.0.0.0/8").unwrap()], real_ip_header: "X-Forwarded-For".into(), ..Level::default() };
+        let cases = [
+            (&six, "[::ffff:127.0.0.1]:1234", "10.1.1.1", None),
+            (&six, "[::1]:1234", "10.1.1.1", Some("10.1.1.1:0")),
+            (&ten, "10.0.0.2:1234", "::ffff:192.0.2.9", Some("[::ffff:192.0.2.9]:0")),
+            (&ten, "[::ffff:10.0.0.1]:1234", "10.0.0.1", Some("10.0.0.1:0")),
+        ];
+        for (level, peer, xff, expected) in cases.into_iter().map(|(l, p, x, e)| (l, p.parse().unwrap(), x, e)).chain([(&six, crate::unix::PEER, "10.1.1.1", None)]) {
             let mut r = crate::vars::tests::request();
-            r.headers = vec![("X-Forwarded-For".into(), "10.1.1.1".into())];
+            r.headers = vec![("X-Forwarded-For".into(), xff.into())];
             r.peer = peer;
             let mut to = Cow::Borrowed(&r);
-            realip(&six, &mut to);
-            assert_eq!(to.shared.realip.get().map(|a| a.1.to_string()), expected.map(String::from), "{peer}");
+            realip(level, &mut to);
+            assert_eq!(to.shared.realip.get().map(|a| a.1.to_string()), expected.map(String::from), "{peer} {xff}");
+            if let Some(e) = expected { assert_eq!(to.peer.to_string(), e) }
         }
     }
 
