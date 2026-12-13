@@ -111,7 +111,7 @@ fn stream_ssl_client_verification_is_read_and_checked() {
     let refused = |text: &str| build_text(&format!("stream {{ server {{ listen 127.0.0.1:9000 ssl; return 1; ssl_reject_handshake on; {text} }} }}")).unwrap_err();
     assert_eq!(refused("ssl_verify_client on;"), "no ssl_client_certificate or ssl_trusted_certificate for ssl_verify_client");
     assert_eq!(refused("ssl_verify_client optional_no_ca; ssl_ocsp on;"), "\"ssl_ocsp\" is incompatible with \"ssl_verify_client optional_no_ca\"");
-    assert_eq!(refused("ssl_verify_client optional_no_ca; ssl_ocsp_responder https://a; ssl_ocsp_cache off; ssl_ocsp yes;"), "invalid value \"yes\" in \"ssl_ocsp\" directive, it must be \"on\", \"off\" or \"leaf\" in t.conf:1");
+    assert_eq!(refused("ssl_verify_client optional_no_ca; ssl_ocsp_responder https://a; ssl_ocsp_cache off; ssl_ocsp yes;"), "invalid value \"yes\" in t.conf:1");
 }
 
 #[test]
@@ -412,15 +412,15 @@ fn a_stream_server_block_is_read_into_plain_data() {
     use crate::conf::stream::stream_server;
     let block = parse("server {\nlisten 127.0.0.1:9000 ssl default_server;\nlisten 127.0.0.1:9001 udp reuseport;\nlisten 127.0.0.1:9002 proxy_protocol accept_filter=dataready;\nreturn 1;\n}", Path::new("t.conf")).unwrap();
     let mut ignored = Vec::new();
-    let server = stream_server(&crate::host::Os, &block[0], &Default::default(), &mut ignored, false).unwrap();
+    let server = stream_server(&crate::host::Os, &block[0], &Default::default(), &mut Default::default(), &mut Vec::new(), &mut ignored, false).unwrap();
     let [a, b, c] = [9000, 9001, 9002].map(|port| Socket::from(SocketAddr::from(([127, 0, 0, 1], port))));
     assert_eq!((server.listen.clone(), server.udp_listen.clone(), server.ssl_listen.clone(), server.proxy_protocol_listen.clone(), server.defaults.clone()), (vec![a.clone(), c.clone()], vec![b.clone()], vec![a.clone()], vec![c.clone()], vec![a.clone()]));
     assert_eq!(server.binds, [(b, true), (c, false)]);
     assert_eq!((server.sockets.len(), server.udp_sockets.len()), (0, 1));
     assert_eq!(ignored, ["accept filters \"accept_filter=dataready\" are not supported on this platform, ignored in t.conf:4"]);
-    assert_eq!(stream_server(&crate::host::Os, &block[0], &[a].into(), &mut ignored, false).unwrap_err(), "a duplicate default server for 127.0.0.1:9000 in t.conf:2");
+    assert_eq!(stream_server(&crate::host::Os, &block[0], &[a].into(), &mut Default::default(), &mut Vec::new(), &mut ignored, false).unwrap_err(), "a duplicate default server for 127.0.0.1:9000 in t.conf:2");
     let empty = parse("server {\nreturn 1;\n}", Path::new("t.conf")).unwrap();
-    assert_eq!(stream_server(&crate::host::Os, &empty[0], &Default::default(), &mut ignored, false).unwrap_err(), "no \"listen\" is defined for server in t.conf:1");
+    assert_eq!(stream_server(&crate::host::Os, &empty[0], &Default::default(), &mut Default::default(), &mut Vec::new(), &mut ignored, false).unwrap_err(), "no \"listen\" is defined for server in t.conf:1");
 }
 
 #[test]
@@ -704,4 +704,16 @@ fn a_consistent_hash_whose_points_do_not_fit_into_memory_is_refused_without_a_zo
         assert_eq!(build_text(&refused).map(drop), Err("malloc(256000000000000008) failed (12: Cannot allocate memory)".into()));
         assert_eq!(build_text(&accepted).map(drop), Ok(()));
     }
+}
+
+#[test]
+fn geo_duplicates_and_deletes_warn_in_http_and_stream() {
+    let text = "http { geo $a { default x;\ndefault y; } server { listen 127.0.0.1:8080; } }\nstream { geo $b { delete 10.0.0.0/24;\n10.0.0.1/8 z; } geo $c { ranges;\ndelete 10.0.0.0-10.0.0.1; } server { listen 127.0.0.1:9000; return x; } }";
+    assert_eq!(build_text(text).unwrap().warnings, [
+        "duplicate network \"default\", value: \"y\", old value: \"x\" in t.conf:2",
+        "duplicate network \"default\", value: \"y\", old value: \"x\" in t.conf:2",
+        "no network \"10.0.0.0/24\" to delete in t.conf:3",
+        "low address bits of 10.0.0.1/8 are meaningless in t.conf:4",
+        "no address range \"10.0.0.0-10.0.0.1\" to delete in t.conf:5",
+    ]);
 }

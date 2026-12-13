@@ -227,9 +227,7 @@ impl Builder<'_> {
             "fastcgi_request_buffering" => level.fastcgi_request_buffering = flag(d).map_err(at)?,
             "fastcgi_intercept_errors" => level.fastcgi_intercept_errors = flag(d).map_err(at)?,
             "fastcgi_next_upstream" => {
-                const VALUES: &[&str] = &["error", "timeout", "invalid_header", "http_500", "http_503", "http_403", "http_404", "http_429", "non_idempotent", "updating", "off"];
-                if let Some(a) = d.args.iter().find(|a| !VALUES.contains(&a.as_str())) { return Err(at(format!("invalid value \"{a}\""))); }
-                level.fastcgi_next_upstream = if d.args.iter().any(|a| a == "off") { Vec::new() } else { d.args.clone() };
+                level.fastcgi_next_upstream = bitmask::chosen(&d.name, &d.args).map_err(at)?;
             }
             "fastcgi_param" => {
                 if let Some(a) = d.args.get(2).filter(|a| *a != "if_not_empty") { return Err(format!("invalid parameter \"{a}\" in {}", d.at)); }
@@ -279,19 +277,13 @@ impl Builder<'_> {
             "memcached_next_upstream_timeout" => level.memcached_next_upstream_timeout = millis(&d.args[0]).map_err(at)?,
             "memcached_gzip_flag" => level.memcached_gzip_flag = d.args[0].parse().map_err(|_| invalid())?,
             "memcached_next_upstream" => {
-                const VALUES: &[&str] = &["error", "timeout", "invalid_response", "not_found", "off"];
-                if let Some(a) = d.args.iter().find(|a| !VALUES.contains(&a.as_str())) { return Err(at(format!("invalid value \"{a}\""))); }
-                level.memcached_next_upstream = if d.args.iter().any(|a| a == "off") { Vec::new() } else { d.args.clone() };
+                level.memcached_next_upstream = bitmask::chosen(&d.name, &d.args).map_err(at)?;
             }
             "grpc_next_upstream" => {
-                const VALUES: &[&str] = &["error", "timeout", "invalid_header", "http_500", "http_502", "http_503", "http_504", "http_403", "http_404", "http_429", "non_idempotent", "off"];
-                if let Some(a) = d.args.iter().find(|a| !VALUES.contains(&a.as_str())) { return Err(at(format!("invalid value \"{a}\""))); }
-                level.grpc_next_upstream.0 = if d.args.iter().any(|a| a == "off") { Vec::new() } else { d.args.clone() };
+                level.grpc_next_upstream.0 = bitmask::chosen(&d.name, &d.args).map_err(at)?;
             }
             "scgi_next_upstream" | "uwsgi_next_upstream" => {
-                const VALUES: &[&str] = &["error", "timeout", "invalid_header", "http_500", "http_503", "http_403", "http_404", "http_429", "non_idempotent", "off"];
-                if let Some(a) = d.args.iter().find(|a| !VALUES.contains(&a.as_str())) { return Err(at(format!("invalid value \"{a}\""))); }
-                (if d.name == "uwsgi_next_upstream" { &mut level.uwsgi_next_upstream } else { &mut level.scgi_next_upstream }).0 = if d.args.iter().any(|a| a == "off") { Vec::new() } else { d.args.clone() };
+                (if d.name == "uwsgi_next_upstream" { &mut level.uwsgi_next_upstream } else { &mut level.scgi_next_upstream }).0 = bitmask::chosen(&d.name, &d.args).map_err(at)?;
             }
             "uwsgi_next_upstream_tries" => level.uwsgi_next_upstream.1 = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
             "uwsgi_next_upstream_timeout" => level.uwsgi_next_upstream.2 = millis(&d.args[0]).map_err(at)?,

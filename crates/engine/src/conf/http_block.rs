@@ -17,6 +17,7 @@ impl Builder<'_> {
             for s in block.iter().filter(|s| s.name == "resolver" || s.name == "resolver_timeout") {
                 if s.name == "resolver" { self.resolver_noting(&s.args, &s.at).map_err(|e| format!("{e} in {}", s.at))?; } else { millis(&s.args[0]).map_err(|e| format!("{e} in {}", s.at))?; }
             }
+            self.obsolete.extend(super::upstream::balancing_redefined(block, false));
             let mut notes = self.notes();
             let plain = http_upstream(self.host, d, &mut notes, self.names_noted());
             self.keep(notes);
@@ -108,11 +109,11 @@ impl Builder<'_> {
         }
         block.iter().filter(|d| d.name.starts_with("geoip_") || ["geo", "map", "split_clients"].contains(&d.name.as_str())).try_for_each(|d| self.check(d, HTTP))?;
         let mut notes = self.notes();
-        let geoip = crate::geoip::parse(self.host.files(), block, &mut notes);
+        let geoip = crate::geoip::parse(self.host.files(), block, &mut notes, &mut self.obsolete);
         self.keep(notes);
         self.geoip = Some(geoip?);
         for d in block.iter().filter(|d| d.name == "geo") {
-            let (name, geo) = crate::geo::parse_in(&self.names, &d.args, d.block.as_deref().unwrap_or_default(), &d.at, false)?;
+            let (name, geo) = crate::geo::parse_in(&self.names, &d.args, d.block.as_deref().unwrap_or_default(), &d.at, false, &mut self.obsolete)?;
             crate::geo::declare(&mut self.names.geos, name, geo);
         }
         declare(block, &mut self.set, &mut self.names);
@@ -142,7 +143,7 @@ impl Builder<'_> {
         self.level(block, HTTP, &mut level)?;
         self.later = Later::of(block);
         let servers = block.iter().enumerate().filter(|(_, d)| d.name == "server");
-        let servers: Vec<ReadServer> = servers.map(|(i, d)| { self.later.after = i; self.server(d.block.as_deref().unwrap_or_default(), &level, &d.at).map(|s| ReadServer { at: d.at.clone(), ..s }) }).collect::<Result<_, _>>()?;
+        let servers: Vec<ReadServer> = servers.map(|(i, d)| { self.later.after = i; self.server(d.block.as_deref().unwrap_or_default(), &level, &d.at, &d.end).map(|s| ReadServer { at: d.at.clone(), ..s }) }).collect::<Result<_, _>>()?;
         self.later = Later::default();
         let analysis = self.analysis;
         let at_end = |e: String| if analysis { e } else { format!("{e} in {end}") };

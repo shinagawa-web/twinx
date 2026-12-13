@@ -116,6 +116,21 @@ fn real_ip_settings() {
 }
 
 #[test]
+fn low_address_bits_are_meaningless_but_accepted() {
+    let text = "http { geoip_proxy 10.0.0.1/8; geoip_proxy 10.0.0.0/8; geoip_proxy 255.255.255.255;\nset_real_ip_from 192.168.1.1/24; set_real_ip_from 10.0.0.0/8;\n\
+        server { listen 127.0.0.1:8080; allow 10.1.2.3/16; deny 2001:db8::1/32; allow 127.0.0.1; deny all;\nlocation / { allow unix:; deny ::/0; } } }\n\
+        mail { auth_http 127.0.0.1:80; set_real_ip_from 10.0.0.1/8;\nserver { listen 127.0.0.1:8025; protocol smtp; set_real_ip_from ::1/64; set_real_ip_from ::1; } }\n\
+        stream { set_real_ip_from 10.0.0.1/8;\nserver { listen 127.0.0.1:9000; allow 192.168.1.1/24; deny 0.0.0.0/0; return x; } }";
+    let warning = |arg: &str, line: u32| format!("low address bits of {arg} are meaningless in t.conf:{line}");
+    assert_eq!(build_text(text).unwrap().warnings, [
+        warning("10.0.0.1/8", 1), warning("192.168.1.1/24", 2), warning("10.1.2.3/16", 3), warning("2001:db8::1/32", 3),
+        warning("10.0.0.1/8", 5), warning("::1/64", 6), warning("10.0.0.1/8", 7), warning("192.168.1.1/24", 8),
+    ]);
+    assert_eq!(crate::geo::low_bits("::ffff:10.0.0.1/104", "t:1"), Some(warning("::ffff:10.0.0.1/104", 1).replace("t.conf", "t")));
+    assert_eq!([crate::geo::low_bits("10.0.0.1/32", "t:1"), crate::geo::low_bits("10.0.0.1", "t:1"), crate::geo::low_bits("10.0.0.1/33", "t:1"), crate::geo::low_bits("x/8", "t:1")], [None, None, None, None]);
+}
+
+#[test]
 fn limit_req_zone_key_names_a_map_of_the_same_build() {
     fn built(i: usize) -> Result<usize, String> {
         let text = format!("http {{ limit_req_zone $map_key_{i} zone=map_key_{i}:1m rate=1r/s; map $uri $map_key_{i} {{ default k; }} server {{ location / {{ limit_req zone=map_key_{i}; }} }} }}");

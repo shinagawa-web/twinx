@@ -30,7 +30,7 @@ fn headers_inherited() {
     let [m, o, n] = [0, 1, 2].map(|i| names(&c.servers[0].locations[i].level));
     assert_eq!((m.0.as_str(), m.1.as_str(), o.0.as_str(), o.1.as_str(), n.0.as_str(), n.1.as_str()), ("AB", "U", "", "T", "B", "T"));
     assert_eq!(c.servers[0].locations[0].level.add_inherit, [Inherit::Merge, Inherit::On]);
-    assert_eq!(build_text("http { add_header_inherit yes; }").unwrap_err(), "invalid value \"yes\" in \"add_header_inherit\" directive, it must be \"on\", \"off\" or \"merge\" in t.conf:1");
+    assert_eq!(build_text("http { add_header_inherit yes; }").unwrap_err(), "invalid value \"yes\" in t.conf:1");
 }
 
 #[test]
@@ -96,7 +96,7 @@ fn lingering_close() {
     let l = &c.servers[0].locations;
     assert_eq!((l[0].level.lingering_close, l[1].level.lingering_close, c.servers[1].level.lingering_close), (Some(false), Some(true), None));
     assert_eq!(build_text("http { server { } }").unwrap().servers[0].level.lingering_close, Some(false));
-    assert_eq!(build_text("http { lingering_close yes; }").unwrap_err(), "invalid value \"yes\" in \"lingering_close\" directive, it must be \"off\", \"on\" or \"always\" in t.conf:1");
+    assert_eq!(build_text("http { lingering_close yes; }").unwrap_err(), "invalid value \"yes\" in t.conf:1");
 }
 
 #[test]
@@ -315,4 +315,60 @@ fn quic_host_key_is_built_from_its_plain_value() {
     assert!(built("server { listen 127.0.0.1:8080; }").unwrap().servers[0].level.quic_host_key.is_none());
     assert_eq!(built("server { quic_host_key none.key; }").unwrap_err(), format!("open() \"{}\" failed (2: No such file or directory) in t.conf:1", dir.join("none.key").display()));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bitmask_values_given_twice_warn_as_nginx_does() {
+    let dup = |v: &str| format!("duplicate value \"{v}\" in t.conf:1");
+    let c = build_text("http { gzip_proxied expired expired; keepalive_disable msie6; keepalive_disable safari msie6; server { location / { proxy_next_upstream error timeout error; fastcgi_next_upstream http_500; fastcgi_next_upstream http_500; proxy_ignore_headers Expires; proxy_ignore_headers expires; dav_methods put PUT; userid_flags samesite=strict samesite=lax; memcached_next_upstream not_found off not_found; } } }").unwrap();
+    assert_eq!(c.warnings, [dup("expired"), dup("msie6"), dup("error"), dup("http_500"), dup("expires"), dup("PUT"), dup("samesite=lax"), dup("not_found")]);
+    for m in ["proxy", "fastcgi", "scgi", "uwsgi"] {
+        let c = build_text(&format!("http {{ {m}_cache_methods GET HEAD; {m}_cache_methods head; server {{ {m}_cache_use_stale error; {m}_cache_use_stale updating error; {m}_ignore_headers Vary Vary; }} }}")).unwrap();
+        assert_eq!(c.warnings, [dup("head"), dup("error"), dup("Vary")], "{m}");
+        let c = build_text(&format!("http {{ {m}_next_upstream error; server {{ {m}_next_upstream error; location / {{ {m}_next_upstream timeout; }} }} }}")).unwrap();
+        assert!(c.warnings.is_empty(), "{m}");
+    }
+    let c = build_text("http { grpc_next_upstream off off; grpc_ignore_headers Set-Cookie set-cookie; }").unwrap();
+    assert_eq!(c.warnings, [dup("off"), dup("set-cookie")]);
+    let c = build_text("http { server { location / { proxy_next_upstream error; location /a { proxy_next_upstream error error; } } } }").unwrap();
+    assert_eq!(c.warnings, [dup("error")]);
+    assert_eq!(refuse_text("http { dav_methods put put bad; }"), Refused { error: "invalid value \"bad\" in t.conf:1".to_string(), warnings: vec![dup("put")] });
+}
+
+#[test]
+fn bitmask_values_are_read_without_case_as_nginx_does() {
+    let read = |lines: &str| build_text(&format!("http {{ server {{ listen 127.0.0.1:8080; location / {{ {lines} }} }} }}")).map(|c| c.servers[0].locations[0].level.clone()).unwrap();
+    let lines = "proxy_next_upstream Error HTTP_502 Non_Idempotent; fastcgi_next_upstream TIMEOUT Updating; grpc_next_upstream Http_429 Invalid_Header; memcached_next_upstream Not_Found Invalid_Response; scgi_next_upstream Updating HTTP_404; uwsgi_next_upstream UPDATING; proxy_cache_use_stale Updating HTTP_504; fastcgi_cache_use_stale Error; scgi_cache_use_stale Timeout; uwsgi_cache_use_stale Invalid_Header; gzip_proxied Expired No-Cache AUTH; keepalive_disable MSIE6 Safari; userid_flags Secure HttpOnly SameSite=Lax;";
+    let (upper, lower) = (read(lines), read(&lines.to_ascii_lowercase()));
+    assert_eq!(upper.proxy_next_upstream, ["error", "http_502", "non_idempotent"]);
+    assert_eq!(upper.scgi_next_upstream.0, ["updating", "http_404"]);
+    assert_eq!(upper.uwsgi_next_upstream.0, ["updating"]);
+    assert_eq!((&upper.proxy_next_upstream, &upper.fastcgi_next_upstream, &upper.grpc_next_upstream, &upper.memcached_next_upstream, &upper.scgi_next_upstream, &upper.uwsgi_next_upstream), (&lower.proxy_next_upstream, &lower.fastcgi_next_upstream, &lower.grpc_next_upstream, &lower.memcached_next_upstream, &lower.scgi_next_upstream, &lower.uwsgi_next_upstream));
+    assert_eq!((&upper.proxy_cache_use_stale, &upper.fastcgi_cache_use_stale, &upper.scgi_cache_use_stale, &upper.uwsgi_cache_use_stale), (&lower.proxy_cache_use_stale, &lower.fastcgi_cache_use_stale, &lower.scgi_cache_use_stale, &lower.uwsgi_cache_use_stale));
+    assert_eq!((upper.gzip_proxied, upper.keepalive_disable_msie6, upper.keepalive_disable_safari, &upper.userid), (lower.gzip_proxied, true, true, &lower.userid));
+    assert_eq!(upper.gzip_proxied, read("gzip_proxied expired no-cache auth;").gzip_proxied);
+    assert!(upper.userid.secure && upper.userid.httponly && upper.userid.samesite == Some("lax"));
+    let off = read("proxy_next_upstream OFF; scgi_next_upstream Off; proxy_cache_use_stale oFF;");
+    assert!(off.proxy_next_upstream.is_empty() && off.scgi_next_upstream.0.is_empty() && off.proxy_cache_use_stale.is_empty());
+    for line in ["keepalive_disable MSIE7;", "proxy_next_upstream Updated;", "gzip_proxied No_Cache;", "userid_flags SameSite;", "grpc_next_upstream Updating;", "memcached_next_upstream HTTP_404;"] {
+        let bad = line.split_whitespace().nth(1).unwrap().trim_end_matches(';');
+        assert_eq!(build_text(&format!("http {{\n{line}\n}}")).unwrap_err(), format!("invalid value \"{bad}\" in t.conf:2"), "{line}");
+    }
+}
+
+#[test]
+fn flag_and_enum_values_are_read_without_case_as_nginx_does() {
+    let read = |lines: &str| build_text(&format!("http {{ server {{ listen 127.0.0.1:8080; location / {{ {lines} }} }} }}")).map(|c| c.servers[0].locations[0].level.clone()).unwrap();
+    let lines = "sendfile ON; gzip On; gzip_static Always; proxy_buffering OFF; server_tokens OFF; lingering_close ALWAYS; if_modified_since Before; add_header_inherit Merge; add_trailer_inherit OFF; satisfy Any; limit_req_log_level Notice; limit_conn_log_level WARN; autoindex_format JSONP; userid V1; client_body_in_file_only Clean; proxy_http_version 1.0;";
+    let (upper, lower) = (read(lines), read(&lines.to_ascii_lowercase()));
+    let fields = |l: &Level| (l.sendfile, l.gzip, l.gzip_static, l.proxy_buffering, l.server_tokens, l.lingering_close, l.if_modified_since, l.satisfy_any, l.limit_req_log_level, l.limit_conn_log_level, l.body_in_file_only, l.body_clean);
+    assert_eq!(fields(&upper), (true, true, Some(true), false, false, Some(true), Some(true), true, 2, 3, true, true));
+    assert_eq!((upper.proxy_http_11, lower.proxy_http_11), (false, false));
+    assert_eq!(fields(&upper), fields(&lower));
+    assert_eq!((&upper.add_inherit, &upper.autoindex_format, &upper.userid), (&lower.add_inherit, &lower.autoindex_format, &lower.userid));
+    assert_ne!(upper.add_inherit, read("").add_inherit);
+    assert_ne!(upper.autoindex_format, read("").autoindex_format);
+    assert_eq!(build_text("http { sendfile Yes; }").unwrap_err(), "invalid value \"Yes\" in \"sendfile\" directive, it must be \"on\" or \"off\" in t.conf:1");
+    assert_eq!(build_text("http { satisfy Some; }").unwrap_err(), "invalid value \"Some\" in t.conf:1");
+    assert_eq!(build_text("http { server_tokens Built; }").unwrap_err(), "invalid value \"Built\" in t.conf:1");
 }

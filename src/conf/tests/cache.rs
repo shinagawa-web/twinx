@@ -104,6 +104,12 @@ fn proxy_cache_zones() {
     assert!(build_text("http { fastcgi_connect_timeout x; }").is_err());
     assert_eq!(build_text("http { fastcgi_bind localhost; }").unwrap_err(), "invalid address \"localhost\" in t.conf:1");
     assert_eq!(build_text("events { } http { server { location / {\nfastcgi_send_lowat 1k; } } }").unwrap().warnings, ["\"fastcgi_send_lowat\" is not supported, ignored in t.conf:2"]);
+    let text = "http { fastcgi_cache_path c1 keys_zone=fc:1m; uwsgi_cache_path c2 keys_zone=uc:1m; scgi_cache_path c3 keys_zone=sc:1m; scgi_cache sc;\n\
+        server { listen 127.0.0.1:8080; fastcgi_cache fc; location / { uwsgi_cache uc; if ($arg_a) { return 404; } } location /k { fastcgi_cache_key $uri; scgi_cache off; } location /s { fastcgi_store on; limit_except GET { deny all; } } }\n\
+        server { listen 127.0.0.1:8081; scgi_cache_key $uri; location / { limit_except GET { deny all; } } }\n}";
+    let missing = |kind: &str, n: usize| std::iter::repeat_n(format!("no \"{kind}_cache_key\" for \"{kind}_cache\" in t.conf:4"), n);
+    assert_eq!(build_text(text).unwrap().warnings, missing("fastcgi", 3).chain(missing("uwsgi", 2)).chain(missing("scgi", 5)).collect::<Vec<_>>());
+    assert_eq!(build_text("http { fastcgi_cache_path c keys_zone=fc:1m; fastcgi_cache fc; fastcgi_cache_key $uri; server { location / { } } }").unwrap().warnings, Vec::<String>::new());
     let c = build_text("http { proxy_cache_background_update on; proxy_ignore_headers Expires Set-Cookie; proxy_ignore_headers X-Accel-Expires; server { location / { proxy_ignore_headers vary; } } }").unwrap();
     let (http, l) = (&c.servers[0].level, &c.servers[0].locations[0].level);
     assert_eq!((http.proxy_cache_background_update, http.proxy_ignore_headers.clone()), (true, vec!["expires".to_string(), "set-cookie".into(), "x-accel-expires".into()]));

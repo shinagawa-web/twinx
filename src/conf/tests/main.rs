@@ -75,9 +75,33 @@ fn loading_settles_the_default_server_of_a_listened_name() {
     assert_eq!(loading.error.map(|e| (e.message, e.at)), Some((what.to_string(), Some(("/c/t.conf".to_string(), 3)))));
 }
 
+#[test]
+fn check_loading_warns_of_worker_connections_over_the_open_file_limit() {
+    let warned = |text: &str| -> Vec<String> {
+        let report = twinx_engine::report::check_loading(text.as_bytes(), Path::new("/c/t.conf"), &FakeFiles, &Fake, &mut |_: twinx_engine::conf::ssl::Load| Ok(()));
+        report.warnings.into_iter().chain(report.conflicts).map(|w| w.message).collect()
+    };
+    assert_eq!(warned("error_log stderr warn;\nevents { worker_connections 2048; }\n"), ["2048 worker_connections exceed open file resource limit: 1024"]);
+    assert_eq!(warned("error_log stderr notice;\nworker_rlimit_nofile 1000;\nevents { worker_connections 2048; }\n"), ["2048 worker_connections exceed open file resource limit: 1000"]);
+    assert!(warned("error_log stderr warn;\nworker_rlimit_nofile 4096;\nevents { worker_connections 2048; }\n").is_empty());
+    assert!(warned("error_log stderr;\nevents { worker_connections 2048; }\n").is_empty());
+    assert!(warned("events { worker_connections 2048; }\n").is_empty());
+    assert!(warned("error_log stderr warn;\nevents { worker_connections 1024; }\n").is_empty());
+    let text = "error_log stderr warn;\nevents { worker_connections 2048; }\nhttp {\nserver { listen 8080; }\nserver { listen 8080; }\n}\n";
+    let report = twinx_engine::report::check_loading(text.as_bytes(), Path::new("/c/t.conf"), &FakeFiles, &Fake, &mut |_: twinx_engine::conf::ssl::Load| Ok(()));
+    let conflicts: Vec<(String, Option<(String, u64)>)> = report.conflicts.into_iter().map(|w| (w.message, w.at)).collect();
+    assert_eq!(conflicts, [
+        ("conflicting server name \"\" on 0.0.0.0:8080, ignored".to_string(), Some(("/c/t.conf".to_string(), 5))),
+        ("2048 worker_connections exceed open file resource limit: 1024".to_string(), None),
+    ]);
+    let offline = twinx_engine::report::check(b"error_log stderr warn;\nevents { worker_connections 2048; }\n", Path::new("/c/t.conf"), &FakeFiles, &Fake);
+    assert!(offline.warnings.is_empty() && offline.conflicts.is_empty());
+}
+
 struct Fake;
 
 impl Host for Fake {
+    fn open_files(&self) -> Option<u64> { Some(1024) }
     fn root(&self) -> bool { true }
     fn cpus(&self) -> usize { 6 }
     fn page_size(&self) -> u64 { 4096 }

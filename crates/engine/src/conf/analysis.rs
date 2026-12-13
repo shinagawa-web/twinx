@@ -11,7 +11,12 @@ pub fn by_address<'a, T: std::hash::Hash + Eq + 'a>(lists: impl Iterator<Item = 
     out
 }
 
-pub fn conflicting_names(host: &dyn Host, block: &[Directive], servers: &[ReadServer]) -> Vec<(String, String)> {
+pub fn open_files(connections: u64, rlimit_nofile: Option<u64>, limit: u64) -> Option<String> {
+    (connections > limit && rlimit_nofile.is_none_or(|n| connections > n))
+        .then(|| format!("{connections} worker_connections exceed open file resource limit: {}", rlimit_nofile.unwrap_or(limit)))
+}
+
+pub fn conflicting_names(host: &dyn Host, block: &[Directive], sockets: &[Vec<(Socket, bool)>]) -> Vec<(String, String)> {
     let blocks: Vec<&Directive> = block.iter().filter(|d| d.name == "server").collect();
     let names: Vec<Vec<String>> = blocks.iter().map(|d| {
         let given: Vec<&Directive> = d.block.iter().flatten().filter(|d| d.name == "server_name").collect();
@@ -29,7 +34,7 @@ pub fn conflicting_names(host: &dyn Host, block: &[Directive], servers: &[ReadSe
         d.block.iter().flatten().find(names).map_or_else(|| addr.to_string(), |l| shown(host, &l.args[0], addr))
     };
     let mut conflicts = Vec::new();
-    for (socket, on) in by_address(servers.iter().map(|s| &s.sockets[..])) {
+    for (socket, on) in by_address(sockets.iter().map(|s| &s[..])) {
         let (addr, mut taken) = (&socket.0, HashMap::<(u8, String), usize>::new());
         for i in on {
             for n in &names[i] {
@@ -45,6 +50,28 @@ pub fn conflicting_names(host: &dyn Host, block: &[Directive], servers: &[ReadSe
     conflicts
 }
 
+pub fn missing_cache_keys(block: &[Directive], end: &str) -> Vec<String> {
+    fn walk(kind: &str, block: &[Directive], cache: bool, key: bool, merged: bool, count: &mut usize) {
+        let named = |suffix: &str| format!("{kind}_{suffix}");
+        let (cache_name, key_name, store_name) = (named("cache"), named("cache_key"), named("store"));
+        let stored = merged && block.iter().any(|d| d.name == store_name && d.args.first().is_some_and(|a| a != "off"));
+        let cache = !stored && block.iter().find(|d| d.name == cache_name).map_or(cache, |d| d.args.first().is_some_and(|a| a != "off"));
+        let key = key || block.iter().any(|d| d.name == key_name);
+        if merged && cache && !key { *count += 1 }
+        let inner: &[&str] = if merged { &["location", "if", "limit_except"] } else { &["server"] };
+        for d in block.iter().filter(|d| inner.contains(&d.name.as_str())) {
+            walk(kind, d.block.as_deref().unwrap_or_default(), cache, key, true, count);
+        }
+    }
+    let mut out = Vec::new();
+    for kind in ["fastcgi", "uwsgi", "scgi"] {
+        let mut count = 0;
+        walk(kind, block, false, false, false, &mut count);
+        out.extend(std::iter::repeat_n(format!("no \"{kind}_cache_key\" for \"{kind}_cache\" in {end}"), count));
+    }
+    out
+}
+
 const ARRAYS: [&str; 7] = ["add_header", "add_trailer", "proxy_set_header", "grpc_set_header", "fastcgi_param", "scgi_param", "uwsgi_param"];
 
 pub fn dropped_arrays(block: &[Directive]) -> Vec<(String, String)> {
@@ -53,12 +80,7 @@ pub fn dropped_arrays(block: &[Directive]) -> Vec<(String, String)> {
     fn walk(kind: &str, block: &[Directive], around: &[(String, &Directive)], mode: Mode, out: &mut Vec<(String, String)>) {
         let key = |d: &Directive| if kind.ends_with("_param") { d.args[0].clone() } else { d.args[0].to_lowercase() };
         let inherit = format!("{kind}_inherit");
-        let mode = match block.iter().rev().find(|d| d.name == inherit).map(|d| d.args[0].as_str()) {
-            Some("off") => Mode::Off,
-            Some("merge") => Mode::Merge,
-            Some("on") => Mode::On,
-            _ => mode,
-        };
+        let mode = block.iter().rev().find(|d| d.name == inherit).and_then(|d| crate::units::word(&d.args[0], &[("on", Mode::On), ("off", Mode::Off), ("merge", Mode::Merge)]).ok()).unwrap_or(mode);
         let own: Vec<(String, &Directive)> = block.iter().filter(|d| d.name == kind && !d.args.is_empty()).map(|d| (key(d), d)).collect();
         let here: Vec<(String, &Directive)> = match (mode, own.is_empty()) {
             (Mode::Merge, _) => around.iter().cloned().chain(own).collect(),

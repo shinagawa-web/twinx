@@ -337,6 +337,7 @@ pub fn stream_level_plain(host: &dyn Host, p: &mut StreamLevel, d: &Directive, m
         },
         "server_name" => {
             for n in &d.args {
+                if n.contains('/') { obsolete.push(format!("server name \"{n}\" has suspicious symbols in {}", d.at)) }
                 if p.server_name.is_empty() && p.names.is_empty() && p.name_regexes.is_empty() { p.server_name = n.strip_prefix('.').unwrap_or(n).to_string() }
                 if let Some(re) = n.strip_prefix('~') {
                     if re.is_empty() { return Err(at(format!("empty regex in server name \"{n}\""))) }
@@ -393,7 +394,7 @@ pub fn stream_level_plain(host: &dyn Host, p: &mut StreamLevel, d: &Directive, m
             if d.name == "proxy_download_rate" { p.download_rate = rate } else { p.upload_rate = rate }
         }
         "limit_conn_dry_run" => p.conn_dry_run = flag(d).map_err(at)?,
-        "limit_conn_log_level" => p.conn_log_level = LEVELS[1..5].iter().position(|l| *l == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\"", d.args[0])))? + 1,
+        "limit_conn_log_level" => p.conn_log_level = crate::units::word(&d.args[0], &[("info", 1), ("notice", 2), ("warn", 3), ("error", 4)]).map_err(at)?,
         _ => return Ok(false),
     }
     Ok(true)
@@ -418,7 +419,7 @@ pub struct StreamRead {
     pub level: StreamLevel,
 }
 
-pub fn stream_server(host: &dyn Host, d: &Directive, defaults: &HashSet<Socket>, ignored: &mut Vec<String>, analysis: bool) -> Result<StreamServer, String> {
+pub fn stream_server(host: &dyn Host, d: &Directive, defaults: &HashSet<Socket>, listened: &mut HashMap<(Socket, bool), crate::listen::Listened>, obsolete: &mut Vec<String>, ignored: &mut Vec<String>, analysis: bool) -> Result<StreamServer, String> {
     let inner = d.block.as_deref().unwrap_or_default();
     let mut server = StreamServer::default();
     let mut seen: Vec<(Socket, bool)> = Vec::new();
@@ -437,14 +438,19 @@ pub fn stream_server(host: &dyn Host, d: &Directive, defaults: &HashSet<Socket>,
         let socket = (addr.clone(), udp);
         if seen.contains(&socket) { return Err(format!("duplicate \"{}\" address and port pair in {}", shown(host, &e.args[0], &addr), e.at)) }
         if udp { server.udp_listen.push(addr.clone()) } else { server.listen.push(addr.clone()) }
-        if e.args[1..].iter().any(|p| !["default_server", "udp", "ssl", "proxy_protocol"].contains(&p.as_str())) { server.binds.push(socket.clone()) }
-        seen.push(socket);
+        let set = e.args[1..].iter().any(|p| !["default_server", "udp", "ssl", "proxy_protocol"].contains(&p.as_str()));
+        if set { server.binds.push(socket.clone()) }
+        seen.push(socket.clone());
         if has("proxy_protocol") { server.proxy_protocol_listen.push(addr.clone()) }
         if has("ssl") { server.ssl_listen.push(addr.clone()) }
         if has("default_server") {
             if defaults.contains(&addr) { return Err(format!("a duplicate default server for {} in {}", shown(host, &e.args[0], &addr), e.at)) }
-            server.defaults.push(addr);
+            server.defaults.push(addr.clone());
         }
+        let protocols = u8::from(has("proxy_protocol")) | (u8::from(has("ssl")) << 1);
+        let given = listened.entry(socket).or_default();
+        given.set |= set;
+        obsolete.extend(given.protocols(shown(host, &e.args[0], &addr), protocols, set).map(|w| format!("{w} in {}", e.at)));
     }
     if !inner.iter().any(|e| e.name == "listen") { return Err(format!("no \"listen\" is defined for server in {}", d.at)) }
     Ok(server)
@@ -582,7 +588,7 @@ impl Builder<'_> {
         self.stream_maps.iter_mut().for_each(|n| n.make_ascii_lowercase());
         let mut parsed = crate::stream_upstream::Maps::default();
         for d in geos {
-            let (name, geo) = crate::geo::parse_in(&self.names, &d.args[d.args.len() - 1..], d.block.as_deref().unwrap_or_default(), &d.at, true)?;
+            let (name, geo) = crate::geo::parse_in(&self.names, &d.args[d.args.len() - 1..], d.block.as_deref().unwrap_or_default(), &d.at, true, &mut self.obsolete)?;
             let source = match d.args.len() {
                 2 => match crate::piece::template_with(&d.args[0], &self.stream_maps) {
                     Ok(pieces) => Some(pieces),
@@ -624,6 +630,7 @@ impl Builder<'_> {
             if self.stream_group_names.contains_key(&d.args[0].to_ascii_lowercase()) { return Err(format!("duplicate upstream \"{}\" in {}", d.args[0], d.at)) }
             let (host, names) = (self.host, self.stream_maps.clone());
             let mut resolver = None;
+            self.obsolete.extend(super::upstream::balancing_redefined(d.block.as_deref().unwrap_or_default(), true));
             let mut notes = self.notes();
             let plain = stream_upstream_block(host, d, &names, &mut zones, &mut notes, &mut |e| { resolver = Some(self.resolver(e)?); Ok(()) });
             self.keep(notes);
@@ -652,7 +659,7 @@ impl Builder<'_> {
         let remembering: Vec<_> = self.stream_groups.iter().filter(|g| !g.resolving.is_empty()).filter_map(|g| g.zone.as_ref().map(|(zone, _)| GroupLoad::Resolve { group: g.name.clone(), zone: zone.clone(), size: zones[zone] })).collect();
         for load in remembering { self.record_stream_group(load) }
         let mut notes = self.notes();
-        let geoip = crate::geoip::parse(self.host.files(), &block.iter().filter(|d| d.name.starts_with("geoip_") && stream_reads(d, STREAM)).cloned().collect::<Vec<_>>(), &mut notes);
+        let geoip = crate::geoip::parse(self.host.files(), &block.iter().filter(|d| d.name.starts_with("geoip_") && stream_reads(d, STREAM)).cloned().collect::<Vec<_>>(), &mut notes, &mut self.obsolete);
         self.keep(notes);
         let plain = StreamLevel { error_log: self.errors.clone(), ..StreamLevel::default() };
         let top = self.stream_level(block, STREAM, Context::Stream, plain)?;
@@ -661,6 +668,7 @@ impl Builder<'_> {
         let mut servers: Vec<StreamRead> = Vec::new();
         let mut ats = Vec::new();
         let mut defaults: HashSet<Socket> = HashSet::new();
+        let mut listened = HashMap::new();
         let mut inherited = false;
         self.later = Later::of(block);
         for (i, d) in block.iter().enumerate().filter(|(_, d)| d.name == "server" && stream_reads(d, STREAM)) {
@@ -669,7 +677,7 @@ impl Builder<'_> {
             let mut level = self.stream_level(inner, SSRV, Context::StreamServer, top.clone())?;
             inner.iter().filter(|e| e.name == "listen").for_each(|e| self.note_host(e, &e.args[0]));
             let noted = self.names_noted();
-            let plain = stream_server(self.host, d, &defaults, &mut self.ignored, noted)?;
+            let plain = stream_server(self.host, d, &defaults, &mut listened, &mut self.obsolete, &mut self.ignored, noted)?;
             if plain.listen.is_empty() && plain.udp_listen.is_empty() { continue }
             let certified = !level.tls.certificates.is_empty();
             let used = certified || level.tls.reject_handshake;
@@ -866,7 +874,7 @@ impl Builder<'_> {
                 "ssl_client_certificate" => p.tls.client_certificate = Some(self.path(&d.args[0])),
                 "ssl_trusted_certificate" => p.tls.trusted_certificate = Some(self.path(&d.args[0])),
                 "ssl_crl" => p.tls.crl = Some(self.path(&d.args[0])),
-                "ssl_ocsp" => p.tls.ocsp = [("off", None), ("on", Some(false)), ("leaf", Some(true))].into_iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"ssl_ocsp\" directive, it must be \"on\", \"off\" or \"leaf\"", d.args[0])))?.1,
+                "ssl_ocsp" => p.tls.ocsp = crate::units::word(&d.args[0], &[("off", None), ("on", Some(false)), ("leaf", Some(true))]).map_err(at)?,
                 "ssl_ocsp_responder" => p.tls.ocsp_responder = Some(d.args[0].clone()),
                 "ssl_ocsp_cache" => {
                     let zone = ssl::ocsp_zone(&d.args[0]).map_err(at)?;
@@ -889,7 +897,10 @@ impl Builder<'_> {
                     Err(name) => self.unimplemented_stream(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
                 },
                 "set_real_ip_from" => p.real_ip_from.extend(self.real_ip_from(d)?),
-                "allow" | "deny" => access.get_or_insert_default().push((access_net(&d.args[0]).map_err(at)?, d.name == "allow")),
+                "allow" | "deny" => {
+                    access.get_or_insert_default().push((access_net(&d.args[0]).map_err(at)?, d.name == "allow"));
+                    self.obsolete.extend(crate::geo::low_bits(&d.args[0], &d.at));
+                }
                 "map" | "geo" | "limit_conn_zone" => {}
                 "limit_conn" => {
                     let l = conns.get_or_insert_default();

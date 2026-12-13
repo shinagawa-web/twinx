@@ -143,6 +143,33 @@ fn conflicting_server_names() {
 }
 
 #[test]
+fn conflicting_stream_server_names() {
+    let conflicts = |text: &str| build_text(text).unwrap().conflicts;
+    let warning = |at: &str, name: &str, addr: &str| (format!("t.conf:{at}"), format!("conflicting server name \"{name}\" on {addr}, ignored"));
+    assert_eq!(conflicts("stream {\nserver { listen 8080; return a; }\nserver { listen 8080; return b; }\n}"), [warning("3", "", "0.0.0.0:8080")]);
+    assert_eq!(conflicts("stream {\nserver { listen 8080; server_name A.example.com; return a; }\nserver { listen 8080; server_name a.example.com b; return b; }\n}"),
+        [warning("3", "a.example.com", "0.0.0.0:8080")]);
+    assert_eq!(conflicts("stream {\nserver { listen 8080; server_name *.example.com; return a; }\nserver { listen 8080; server_name .example.com; return b; }\n}"),
+        [warning("3", ".example.com", "0.0.0.0:8080")]);
+    assert!(conflicts("stream {\nserver { listen 8080; server_name a; return a; }\nserver { listen 8080; server_name b; return b; }\n}").is_empty());
+    assert!(conflicts("stream {\nserver { listen 8080; return a; }\nserver { listen 8080 udp; return b; }\n}").is_empty());
+    assert!(conflicts("stream {\nserver { listen 8080; server_name ~^a; return a; }\nserver { listen 8080; server_name ~^a; return b; }\n}").is_empty());
+    assert_eq!(conflicts("stream {\nserver { listen 8080; return a; }\nserver { listen 8080; return b; }\n}\nhttp {\nserver { listen 8081; }\nserver { listen 8081; }\n}"),
+        [warning("3", "", "0.0.0.0:8080"), warning("7", "", "0.0.0.0:8081")]);
+}
+
+#[test]
+fn worker_connections_over_the_open_file_limit() {
+    use twinx_engine::conf::analysis::open_files;
+    assert_eq!(open_files(2048, None, 1024).as_deref(), Some("2048 worker_connections exceed open file resource limit: 1024"));
+    assert_eq!(open_files(2048, Some(1000), 1024).as_deref(), Some("2048 worker_connections exceed open file resource limit: 1000"));
+    assert_eq!(open_files(2048, Some(4096), 1024), None);
+    assert_eq!(open_files(2048, Some(2048), 1024), None);
+    assert_eq!(open_files(1024, None, 1024), None);
+    assert_eq!(open_files(512, Some(100), 1024), None);
+}
+
+#[test]
 fn analysis_knows_a_variable_from_a_skipped_directive() {
     let text = "http {\nmap $http_upgrade $skipped_map_upgrade { default upgrade; '' close; }\ngeo $skipped_geo_inner { default 0; 10.0.0.0/8 1; }\nperl_set $skipped_split 'sub { }';\nserver {\nlisten 127.0.0.1:8080;\nif ($skipped_geo_inner) { return 403; }\nlocation / {\nproxy_set_header Connection $skipped_map_upgrade;\nadd_header X-Variant $skipped_split;\nproxy_pass http://127.0.0.1:8081;\n}\n}\n}\n";
     let (built, notes) = analyzed(text);

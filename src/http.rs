@@ -7331,7 +7331,7 @@ pub(crate) mod tests {
         let b = get("/b");
         assert!(b.contains("Server: twinx\r\n") && b.contains("<center>twinx</center>"), "{b}");
         let refused = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", "http { server_tokens x; }"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap_err();
-        assert_eq!(refused, "invalid value \"x\" in \"server_tokens\" directive, it must be \"on\", \"off\" or \"build\" in t:1");
+        assert_eq!(refused, "invalid value \"x\" in t:1");
     }
 
     #[test]
@@ -10388,7 +10388,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(["/a", "/b", "/c", "/d", "/e", "/f", "/g", "/h"].map(status), [404, 403, 403, 401, 404, 403, 500, 403]);
         assert!(s.locations[3].level.satisfy_any && !s.locations[5].level.satisfy_any);
         assert!(crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", "http { allow 1.2.3; }"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap_err().starts_with("invalid parameter \"1.2.3\""));
-        assert!(crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", "http { satisfy some; }"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap_err().starts_with("invalid value \"some\" in \"satisfy\" directive"));
+        assert!(crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", "http { satisfy some; }"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap_err().starts_with("invalid value \"some\" in t:"));
     }
 
     #[test]

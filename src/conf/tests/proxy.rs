@@ -15,7 +15,7 @@ fn proxy_request_buffering() {
     let c = build_text("http { proxy_pass_trailers on; server { location /a { proxy_pass_trailers off; } location /b { } } }").unwrap();
     let v: Vec<_> = c.servers[0].locations.iter().map(|l| l.level.proxy_pass_trailers).collect();
     assert_eq!(v, [false, true]);
-    assert!(build_text("http { proxy_http_version 3; }").unwrap_err().starts_with("invalid value \"3\" in \"proxy_http_version\" directive, it must be \"1.0\", \"1.1\" or \"2\""));
+    assert!(build_text("http { proxy_http_version 3; }").unwrap_err().starts_with("invalid value \"3\" in t.conf:1"));
 }
 
 #[test]
@@ -161,7 +161,7 @@ fn gzip_and_proxy_headers() {
     let names = |l: &Level| l.proxy_set_header.iter().map(|h| h.0.clone()).collect::<Vec<_>>();
     assert_eq!((names(a), names(b)), (vec!["Y".to_string(), "Z".to_string()], vec!["X".to_string()]));
     let e = build_text("http { gzip_static yes; }").unwrap_err();
-    assert_eq!(e, "invalid value \"yes\" in \"gzip_static\" directive, it must be \"on\", \"off\" or \"always\" in t.conf:1");
+    assert_eq!(e, "invalid value \"yes\" in t.conf:1");
     assert_eq!(build_text("http { gzip_http_version 2; }").unwrap_err(), "invalid value \"2\" in t.conf:1");
 }
 

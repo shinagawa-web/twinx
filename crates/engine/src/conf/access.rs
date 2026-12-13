@@ -53,13 +53,15 @@ pub fn access_net(arg: &str) -> Result<Option<crate::geo::Net>, String> {
 }
 
 impl Builder<'_> {
-    pub fn real_ip_from(&self, d: &Directive) -> Result<Vec<crate::geo::Net>, String> {
+    pub fn real_ip_from(&mut self, d: &Directive) -> Result<Vec<crate::geo::Net>, String> {
         let arg = &d.args[0];
         if self.analysis && crate::geo::net(arg).is_none() && crate::addr::stand_in(self.host, arg).is_some() {
             self.note(&d.at, unchecked_host(arg, &d.name));
             return Ok(Vec::new())
         }
-        real_ip_from(self.host, arg).map_err(|e| format!("{e} in {}", d.at))
+        let nets = real_ip_from(self.host, arg).map_err(|e| format!("{e} in {}", d.at))?;
+        self.obsolete.extend(crate::geo::low_bits(arg, &d.at));
+        Ok(nets)
     }
 
     pub fn plain_limit_req(args: &[Vec<String>], zones: &[crate::limit::ReqZonePlain]) -> Result<Vec<crate::limit::ReqPlain>, String> {
@@ -95,7 +97,7 @@ impl Builder<'_> {
                 self.limits.0.insert(std::ptr::from_ref(d) as usize, checked);
                 level.limit_req_id = Some(std::ptr::from_ref(d) as usize);
             }
-            "limit_req_log_level" => level.limit_req_log_level = LEVELS[1..5].iter().position(|l| *l == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\"", d.args[0])))? + 1,
+            "limit_req_log_level" => level.limit_req_log_level = crate::units::word(&d.args[0], &[("info", 1), ("notice", 2), ("warn", 3), ("error", 4)]).map_err(at)?,
             "limit_req_status" => level.limit_req_status = d.args[0].parse().ok().filter(|s| (400..600).contains(s)).ok_or_else(|| at("value must be between 400 and 599".into()))?,
             "limit_req_dry_run" => level.limit_req_dry_run = flag(d).map_err(at)?,
             "limit_conn" => {
@@ -104,13 +106,14 @@ impl Builder<'_> {
                 self.limits.1.insert(std::ptr::from_ref(d) as usize, checked);
                 level.limit_conn_id = Some(std::ptr::from_ref(d) as usize);
             }
-            "limit_conn_log_level" => level.limit_conn_log_level = LEVELS[1..5].iter().position(|l| *l == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\"", d.args[0])))? + 1,
+            "limit_conn_log_level" => level.limit_conn_log_level = crate::units::word(&d.args[0], &[("info", 1), ("notice", 2), ("warn", 3), ("error", 4)]).map_err(at)?,
             "limit_conn_status" => level.limit_conn_status = d.args[0].parse().ok().filter(|s| (400..600).contains(s)).ok_or_else(|| at("value must be between 400 and 599".into()))?,
             "limit_conn_dry_run" => level.limit_conn_dry_run = flag(d).map_err(at)?,
             "allow" | "deny" => {
                 access.get_or_insert_default().push((access_net(&d.args[0]).map_err(at)?, d.name == "allow"));
+                self.obsolete.extend(crate::geo::low_bits(&d.args[0], &d.at));
             }
-            "satisfy" => level.satisfy_any = ["all", "any"].iter().position(|v| *v == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"satisfy\" directive, it must be \"all\" or \"any\"", d.args[0])))? == 1,
+            "satisfy" => level.satisfy_any = crate::units::word(&d.args[0], &[("all", false), ("any", true)]).map_err(at)?,
             "set_real_ip_from" => real_from.get_or_insert_default().extend(self.real_ip_from(d)?),
             "real_ip_header" => level.real_ip_header = d.args[0].clone(),
             "real_ip_recursive" => level.real_ip_recursive = flag(d).map_err(at)?,

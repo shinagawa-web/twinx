@@ -125,6 +125,17 @@ pub fn apply_hash(host: &dyn Host, up: &mut HttpUpstream, names: &crate::vars::N
     Ok(())
 }
 
+pub fn balancing_redefined(block: &[Directive], stream: bool) -> Vec<String> {
+    let methods: &[&str] = if stream { &["hash", "least_conn", "random"] } else { &["ip_hash", "hash", "least_conn", "random", "sticky"] };
+    let mut set = false;
+    let mut warnings = Vec::new();
+    for d in block.iter().filter(|d| methods.contains(&d.name.as_str())) {
+        if set && d.name != "sticky" { warnings.push(format!("load balancing method redefined in {}", d.at)) }
+        set = true;
+    }
+    warnings
+}
+
 pub fn serverless<'a>(upstream: &HttpUpstream, d: &'a Directive) -> Option<(String, &'a str)> {
     if !upstream.resolving.is_empty() || upstream.peers.iter().any(|p| !p.backup) { return None }
     Some(if upstream.peers.is_empty() { ("no servers are inside upstream".into(), d.end.as_str()) } else { (format!("no servers in upstream \"{}\"", d.args[0]), d.at.as_str()) })

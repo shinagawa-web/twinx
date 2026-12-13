@@ -55,7 +55,12 @@ impl Builder<'_> {
             "recursive_error_pages" => level.recursive_error_pages = flag(d).map_err(at)?,
             "error_page" => pages.get_or_insert_default().push(error_page(&self.names, &d.args).map_err(at)?),
             "index" => {
-                level.index = d.args.iter().map(|a| self.template(a)).collect::<Result<_, _>>().map_err(at)?;
+                let mut index = Vec::new();
+                for (k, a) in d.args.iter().enumerate() {
+                    if a.starts_with('/') && k + 1 < d.args.len() { self.obsolete.push(format!("only the last index in \"index\" directive should be absolute in {}", d.at)) }
+                    index.push(self.template(a).map_err(at)?);
+                }
+                level.index = index;
                 level.index_written = Some(Written { value: d.args.join(" "), at: d.at.clone() });
             }
             "default_type" => level.default_type = d.args[0].clone(),
@@ -63,7 +68,12 @@ impl Builder<'_> {
                 let types = types.get_or_insert_default();
                 for t in d.block.as_deref().unwrap_or_default() {
                     if t.block.is_some() { return Err(format!("unexpected \"{{\" in {}", t.at)); }
-                    types.extend(t.args.iter().map(|ext| (ext.to_ascii_lowercase(), t.name.clone())));
+                    for ext in &t.args {
+                        let ext = ext.to_ascii_lowercase();
+                        if let Some(old) = types.insert(ext.clone(), t.name.clone()) {
+                            self.obsolete.push(format!("duplicate extension \"{ext}\", content type: \"{}\", previous content type: \"{old}\" in {}", t.name, t.at));
+                        }
+                    }
                 }
             }
             _ => return Ok(false),

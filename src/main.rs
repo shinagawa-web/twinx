@@ -343,6 +343,7 @@ fn run(a: &Args) -> Result<(), String> {
     })?;
     if let Some(i) = &inherited { h3::inherit(&i.datagram); stream_udp::inherit(&i.datagram) }
     let mut listeners = bind(&config, inherited.as_ref().map_or(&[][..], |i| &i.stream), true)?;
+    open_files(&config, true);
     bpf::build(&config, &h3::sockets()).map_err(|(level, msg)| {
         report(level, &msg, Some(&a.prefix.join(&a.error_log)));
         "ngx_quic_bpf_module failed to initialize, check limits".to_string()
@@ -421,6 +422,7 @@ fn run(a: &Args) -> Result<(), String> {
             c.lock_file = config.lock_file.clone();
             Arc::new(c)
         }).and_then(|c| Ok((c.clone(), bind(&c, &listeners, false)?))).map_err(|e| emerg(&e, Some(&a.prefix.join(&a.error_log)))) else { continue };
+        open_files(&new, false);
         if let Err((level, msg)) = guarded("grouping the QUIC sockets", || Ok(bpf::build(&new, &h3::sockets()))).unwrap_or_else(|e| Err(("emerg", e))) {
             log(if level == "emerg" { &new.emerg_logs } else { &new.alert_logs }, level, &msg);
             log(&new.emerg_logs, "emerg", bpf::RELOAD_FAILED);
@@ -641,6 +643,7 @@ fn reconfigure(a: &Args, config: &conf::Config, listeners: &[(TcpListener, Socke
         Ok(new) => new,
         Err(e) => return log(&config.emerg_logs, "emerg", &e),
     };
+    open_files(&new, false);
     http::retire(new.connections);
     let open: std::collections::HashSet<SocketAddr> = listeners.iter().map(|l| l.1).chain(kept.iter().filter_map(|k| k.local_addr().ok())).collect();
     let fresh: Vec<SocketAddr> = new.servers.iter().flat_map(|s| &s.sockets).filter(|s| !s.1 && !crate::unix::is(&s.0)).map(|s| s.0).filter(|s| !open.contains(s)).collect();
@@ -800,6 +803,7 @@ fn test(a: &Args) -> i32 {
     let checked = load_read(a).and_then(|(config, read)| {
         if !a.quiet { to_stderr(&format!("twinx: the configuration file {} syntax is ok\n", file.display())) }
         OpenOptions::new().create(true).write(true).open(&config.pid).map_err(|e| spool::failed("open()", &config.pid, &e))?;
+        open_files(&config, true);
         Ok(read)
     });
     let files = match checked {
@@ -869,6 +873,14 @@ fn bind(config: &conf::Config, open: &[(TcpListener, SocketAddr)], stderr: bool)
             std::thread::sleep(Duration::from_millis(500));
         }
     }))
+}
+
+fn open_files(config: &conf::Config, stderr: bool) {
+    if config.warn_logs.is_empty() { return }
+    let limit = host::Host::open_files(&host::Os);
+    let Some(warning) = limit.and_then(|limit| twinx_engine::conf::analysis::open_files(config.connections as u64, config.rlimit_nofile, limit)) else { return };
+    log(&config.warn_logs, "warn", &warning);
+    if stderr { to_stderr(&format!("twinx: [warn] {warning}\n")) }
 }
 
 fn emerg(msg: &str, log: Option<&Path>) {
