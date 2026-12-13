@@ -42,13 +42,27 @@ fn load(cert: &Path, key: &Path, passwords: Option<&Path>, kept: bool) -> Result
     Ok((chain(cert, kept)?, private_key(key, passwords, kept)?.0))
 }
 
-pub static INHERITABLE: AtomicBool = AtomicBool::new(true);
-
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(not(test))]
+static CURRENT: (AtomicBool, AtomicU64) = (AtomicBool::new(true), AtomicU64::new(0));
+
+#[cfg(test)]
+thread_local! { static CURRENT: (AtomicBool, AtomicU64) = const { (AtomicBool::new(true), AtomicU64::new(0)) } }
+
+#[cfg(not(test))]
+fn current<T>(f: impl FnOnce(&(AtomicBool, AtomicU64)) -> T) -> T {
+    f(&CURRENT)
+}
+
+#[cfg(test)]
+fn current<T>(f: impl FnOnce(&(AtomicBool, AtomicU64)) -> T) -> T {
+    CURRENT.with(f)
+}
+
 pub fn new_configuration(inheritable: bool) {
-    INHERITABLE.store(inheritable, Ordering::Relaxed);
-    GENERATION.fetch_add(1, Ordering::Relaxed);
+    let generation = GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
+    current(|c| { c.0.store(inheritable, Ordering::Relaxed); c.1.store(generation, Ordering::Relaxed) });
 }
 
 static LOADED: Mutex<Vec<(PathBuf, (i64, u64), u64, Vec<u8>)>> = Mutex::new(Vec::new());
@@ -59,9 +73,9 @@ pub fn holding() -> impl Sized {
 }
 
 fn read(path: &Path, kept: bool) -> std::io::Result<Vec<u8>> {
-    let (generation, mut loaded) = (GENERATION.load(Ordering::Relaxed), LOADED.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    let ((inheritable, generation), mut loaded) = (current(|c| (c.0.load(Ordering::Relaxed), c.1.load(Ordering::Relaxed))), LOADED.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
     if let Some(old) = loaded.iter().find(|l| kept && l.0 == path && l.2 == generation) { return Ok(old.3.clone()) }
-    let (meta, inherit) = (file(path), kept && INHERITABLE.load(Ordering::Relaxed));
+    let (meta, inherit) = (file(path), kept && inheritable);
     if let Some(old) = loaded.iter_mut().find(|l| inherit && l.0 == path && Some(l.1) == meta) { old.2 = generation; return Ok(old.3.clone()) }
     let data = std::fs::read(path)?;
     if let Some(meta) = meta.filter(|_| kept) { loaded.retain(|l| l.0 != path); loaded.push((path.to_path_buf(), meta, generation, data.clone())); }
