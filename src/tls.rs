@@ -870,13 +870,14 @@ pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Path>), named: Opt
     let ciphers = crate::tls_names::with_tls13(ciphers.unwrap_or_else(|| crate::tls_names::SUITES.to_vec()), options.tls13.as_deref());
     let suites = CryptoProvider { cipher_suites: suites(&ciphers), kx_groups: groups(&curves), ..(*provider()).clone() };
     let versions: Vec<_> = [&rustls::version::TLS12, &rustls::version::TLS13].into_iter().zip(options.protocols).filter_map(|(v, on)| on.then_some(v)).collect();
+    let loaded = fixed.clone();
     let (versions, fixed) = if versions.is_empty() { (vec![&rustls::version::TLS13], Vec::new()) } else { (versions, fixed) };
     let builder = ServerConfig::builder_with_provider(Arc::new(suites)).with_protocol_versions(&versions).map_err(|e| e.to_string())?;
     let cas = if options.verify { ca_names(options.client_ca.as_deref())? } else { Vec::new() };
     let builder = if options.verify { builder.with_client_cert_verifier(Arc::new(AnyClient(provider().signature_verification_algorithms, cas.clone()))) } else { builder.with_no_client_auth() };
     let mut warnings = Vec::new();
     let staples = match &options.stapling {
-        Some(stapling) => fixed.iter().zip(files).map(|(k, (cert, _))| Staple::new(k, stapling, &trusted, cert, &mut warnings)).collect::<Result<_, _>>()?,
+        Some(stapling) => loaded.iter().zip(files).map(|(k, (cert, _))| Staple::new(k, stapling, &trusted, cert, &mut warnings)).collect::<Result<_, _>>()?,
         None => Vec::new(),
     };
     let fixed = Fixed::stapled(fixed, staples);

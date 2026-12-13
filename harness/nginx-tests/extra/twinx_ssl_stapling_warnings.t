@@ -14,6 +14,7 @@ select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
 use POSIX qw/ WNOHANG /;
+use IO::Socket::INET;
 
 my $t = Test::Nginx->new()->has(qw/http http_ssl stream stream_ssl/)
 	->has_daemon('openssl');
@@ -81,12 +82,12 @@ my @cases = (
 	[$ignored . 'issuer certificate not found for certificate "D/ocsp.crt"'],
 	'no issuer before the responder', 'http',
 	'ssl_certificate plain.crt; ssl_certificate_key plain.key;'
-	. ' ssl_stapling on; ssl_stapling_responder https://127.0.0.1:8081/;',
+	. ' ssl_stapling on; ssl_stapling_responder https://127.0.0.1:1/;',
 	[$ignored . 'issuer certificate not found for certificate "D/plain.crt"'],
 	'responder with an invalid prefix', 'http',
-	"$ocsp ssl_stapling on; ssl_stapling_responder https://127.0.0.1:8081/;",
+	"$ocsp ssl_stapling on; ssl_stapling_responder https://127.0.0.1:1/;",
 	[$ignored . 'invalid URL prefix in OCSP responder'
-		. ' "https://127.0.0.1:8081/" in the certificate "D/ocsp-chain.crt"'],
+		. ' "https://127.0.0.1:1/" in the certificate "D/ocsp-chain.crt"'],
 	'responder host not found', 'http',
 	"$ocsp ssl_stapling on;"
 	. ' ssl_stapling_responder http://nonexistent.invalid:8081/ocsp;',
@@ -123,7 +124,7 @@ my %blocks = (
 
 my @ways = $twinx ? ('-t', 'check', 'check --offline') : ('-t');
 
-$t->plan(@cases / 4 * @ways * 2);
+$t->plan(@cases / 4 * @ways * 2 + @ways * 2 + 2);
 
 for (my $i = 0; $i < @cases; $i += 4) {
 	my ($name, $module, $conf, $want) = @cases[$i .. $i + 3];
@@ -133,6 +134,93 @@ for (my $i = 0; $i < @cases; $i += 4) {
 		is($status, 0, "$way, $name, accepted");
 		my @expected = $way eq 'check --offline' ? () : @$want;
 		is(join("\n", @warned), join("\n", @expected), "$way, $name, warnings");
+	}
+}
+
+my $commanded = 'ssl_certificate ocsp.crt; ssl_certificate_key ocsp.key;'
+	. ' ssl_stapling on; ssl_conf_command Certificate nosuch.pem;'
+	. ' ssl_conf_command PrivateKey ocsp.key;';
+(my $refused = $blocks{http}) =~ s/CONF/$commanded/;
+for my $way (@ways) {
+	my ($status, @warned) = said($t, $refused, $way);
+	my $offline = $way eq 'check --offline';
+	is($status ? 'refused' : 'accepted', $offline ? 'accepted' : 'refused',
+		"$way, ssl_conf_command after stapling");
+	is(join("\n", @warned), $offline ? '' : $ignored
+		. 'issuer certificate not found for certificate "D/ocsp.crt"',
+		"$way, ssl_conf_command after stapling, warning kept");
+}
+
+$t->write_file_expand('nginx.conf', <<'EOF');
+
+%%TEST_GLOBALS%%
+
+daemon off;
+
+events {
+}
+
+http {
+    %%TEST_GLOBALS_HTTP%%
+
+    server {
+        listen 127.0.0.1:8443 ssl;
+        server_name localhost;
+
+        ssl_certificate ocsp-chain.crt;
+        ssl_certificate_key ocsp.key;
+        ssl_stapling on;
+        ssl_stapling_responder HTTP://127.0.0.1:8081/ocsp;
+    }
+}
+
+EOF
+
+$t->run_daemon(\&responder, port(8081), $d);
+$t->waitforsocket('127.0.0.1:' . port(8081));
+$t->run();
+
+system('openssl s_client -connect 127.0.0.1:' . port(8443)
+	. " -servername localhost -status </dev/null >>$d/s_client.out 2>&1");
+
+my $asked = '';
+for (1 .. 50) {
+	$asked = -e "$d/ocsp.req" ? $t->read_file('ocsp.req') : '';
+	last if $asked;
+	select undef, undef, undef, 0.1;
+}
+
+like($asked, qr{^GET /ocsp/\S+ HTTP/1\.0\x0d?$}m,
+	'responder with an uppercase scheme is asked');
+like($asked, qr{^Host: 127\.0\.0\.1}mi, 'responder asked with its host');
+
+sub responder {
+	my ($port, $d) = @_;
+
+	my $server = IO::Socket::INET->new(
+		Proto => 'tcp',
+		LocalAddr => "127.0.0.1:$port",
+		Listen => 5,
+		Reuse => 1
+	)
+		or die "Can't create listening socket: $!\n";
+
+	local $SIG{PIPE} = 'IGNORE';
+
+	while (my $client = $server->accept()) {
+		$client->autoflush(1);
+		my $request = '';
+		while (my $line = <$client>) {
+			$request .= $line;
+			last if $line =~ /^\x0d?\x0a?$/;
+		}
+		if (open my $fh, '>>', "$d/ocsp.req") {
+			print $fh $request;
+			close $fh;
+		}
+		print $client "HTTP/1.0 404 Not Found\x0d\x0a"
+			. "Connection: close\x0d\x0a\x0d\x0a";
+		close $client;
 	}
 }
 

@@ -184,9 +184,13 @@ fn responder(cert: &X509Certificate) -> Option<String> {
     cert.extensions().iter().find_map(|e| match e.parsed_extension() { ParsedExtension::AuthorityInfoAccess(a) => a.accessdescs.iter().find_map(ocsp), _ => None })
 }
 
+fn split(url: &str) -> Option<(&str, &str)> {
+    let rest = url.get(..7).filter(|p| p.eq_ignore_ascii_case("http://")).map(|_| &url[7..])?;
+    Some(rest.split_at(rest.find('/').unwrap_or(rest.len())))
+}
+
 fn fetch(url: &str, request: &[u8]) -> Option<Vec<u8>> {
-    let rest = url.strip_prefix("http://")?;
-    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let (host, path) = split(url)?;
     let addr = host.parse::<SocketAddr>().ok().or_else(|| host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().ok().map(|ip| SocketAddr::new(ip, 80)))?;
     let slash = if path.ends_with('/') { "" } else { "/" };
     let mut s = TcpStream::connect_timeout(&addr, TIMEOUT).ok()?;
@@ -262,6 +266,9 @@ mod tests {
         assert_eq!(&id[..13], &[0x30, id.len() as u8 - 2, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00]);
         assert!(verify(b"\x30\x03\x0a\x01\x01", &id, &certs[1], 0, true).is_none());
         assert!(fetch("https://127.0.0.1/", b"").is_none());
+        assert_eq!(split("HTTP://127.0.0.1:8081/ocsp"), Some(("127.0.0.1:8081", "/ocsp")));
+        assert_eq!(split("Http://127.0.0.1"), Some(("127.0.0.1", "")));
+        assert_eq!(split("https://127.0.0.1/"), None);
     }
 
     #[test]
