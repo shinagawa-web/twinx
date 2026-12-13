@@ -475,7 +475,7 @@ impl<'a> Context<'a> {
         self.log("error", format!("{call} failed {}", crate::http::os_error(e)), action);
     }
 
-    fn unconnected(&self, addr: SocketAddr, e: &std::io::Error, action: &str, (call, next): (&str, &str)) {
+    fn unconnected(&self, addr: impl std::fmt::Display, e: &std::io::Error, action: &str, (call, next): (&str, &str)) {
         let (severity, at_once) = crate::http::connect_error(false, e);
         if !at_once { return self.broken(call, e, next) }
         self.log(severity, format!("connect() to {addr} failed {}", crate::http::os_error(e)), action);
@@ -638,6 +638,32 @@ fn digits(value: &[u8]) -> Option<i64> {
     std::str::from_utf8(value).ok().filter(|v| v.bytes().all(|b| b.is_ascii_digit()))?.parse().ok()
 }
 
+enum AuthConn {
+    Tcp(TcpStream),
+    Unix(tokio::net::UnixStream),
+}
+
+impl AuthConn {
+    async fn connect(addr: &twinx_engine::addr::Socket) -> std::io::Result<AuthConn> {
+        match addr {
+            twinx_engine::addr::Socket::Inet(a) => TcpStream::connect(*a).await.map(AuthConn::Tcp),
+            twinx_engine::addr::Socket::Unix(path) => tokio::net::UnixStream::connect(path).await.map(AuthConn::Unix),
+        }
+    }
+
+    async fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
+        match self { AuthConn::Tcp(s) => s.write_all(data).await, AuthConn::Unix(s) => s.write_all(data).await }
+    }
+
+    async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self { AuthConn::Tcp(s) => s.read(buf).await, AuthConn::Unix(s) => s.read(buf).await }
+    }
+
+    fn try_read(&self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self { AuthConn::Tcp(s) => s.try_read(buf), AuthConn::Unix(s) => s.try_read(buf) }
+    }
+}
+
 async fn auth_http(server: &Server, c: &Credentials, asked: (&str, u32, &Client), ssl: Option<&crate::tls::Session>, smtp: Option<&Smtp>) -> Auth {
     let (mut changed, mut waiting) = (None, false);
     loop {
@@ -659,7 +685,7 @@ async fn auth_ask(server: &Server, c: &Credentials, (salt, attempt, client): (&s
     let of = Context::new(server, client, &c.login, ssl.is_some());
     let lost = |e: std::io::Error| of.broken("recv()", &e, HTTP_AUTH);
     let ask = async {
-        let mut tcp = TcpStream::connect(a.addr).await.map_err(|e| of.unconnected(a.addr, &e, HTTP_AUTH, ("recv()", HTTP_AUTH))).ok()?;
+        let mut tcp = AuthConn::connect(&a.addr).await.map_err(|e| of.unconnected(&a.addr, &e, HTTP_AUTH, ("recv()", HTTP_AUTH))).ok()?;
         tcp.write_all(&auth_request(server, a, c, (salt, attempt, client), ssl, smtp)).await.map_err(lost).ok()?;
         let mut head = Vec::new();
         let mut chunk = [0u8; AUTH_ANSWER];
@@ -1276,8 +1302,10 @@ mod tests {
     fn auth_http_asks_with_escaped_credentials_and_reads_the_answer() {
         assert_eq!(AuthHttp::parse("http://127.0.0.1:8080/mail/auth"), Some(("127.0.0.1:8080".into(), "/mail/auth".into())));
         assert_eq!(AuthHttp::parse("127.0.0.1"), Some(("127.0.0.1".into(), "/".into())));
+        assert_eq!(AuthHttp::parse("unix:/run/auth.sock:/mail/auth"), Some(("unix:/run/auth.sock".into(), "/mail/auth".into())));
+        assert_eq!(AuthHttp::parse("http://unix:/run/auth.sock"), Some(("unix:/run/auth.sock".into(), "/".into())));
         let s = server(Protocol::Imap, &[], PLAIN, Starttls::Off);
-        let a = AuthHttp { addr: "127.0.0.1:8080".parse().unwrap(), host: "127.0.0.1:8080".into(), uri: "/auth".into() };
+        let a = AuthHttp { addr: "127.0.0.1:8080".parse::<SocketAddr>().unwrap().into(), host: "127.0.0.1:8080".into(), uri: "/auth".into() };
         let c = Credentials { login: b"a b%".to_vec(), passwd: b"te\\\"st".to_vec(), method: "cram-md5" };
         assert_eq!(String::from_utf8(auth_request(&s, &a, &c, ("<1.2@mx>", 1, &client(None)), None, None)).unwrap(),
             "GET /auth HTTP/1.0\r\nHost: 127.0.0.1:8080\r\nAuth-Method: cram-md5\r\nAuth-User: a%20b%25\r\nAuth-Pass: te\\\"st\r\nAuth-Salt: <1.2@mx>\r\nAuth-Protocol: imap\r\nAuth-Login-Attempt: 1\r\nClient-IP: 127.0.0.2\r\n\r\n");
@@ -1412,7 +1440,7 @@ mod tests {
     fn smtp_asks_auth_http_with_the_client_host_the_proxy_protocol_and_the_envelope() {
         let mut s = server(Protocol::Smtp, &[], PLAIN | NONE, Starttls::Off);
         s.auth_http_headers = "X-Type: proxy\r\n".into();
-        let a = AuthHttp { addr: "127.0.0.1:8080".parse().unwrap(), host: "localhost".into(), uri: "/a".into() };
+        let a = AuthHttp { addr: "127.0.0.1:8080".parse::<SocketAddr>().unwrap().into(), host: "localhost".into(), uri: "/a".into() };
         let none = Credentials { login: Vec::new(), passwd: Vec::new(), method: "none" };
         let src = Some("192.0.2.1:123".parse().unwrap());
         let proxied = crate::proxy_protocol::Proxied { src, dst: Some("192.0.2.2:5678".parse().unwrap()), tlvs: Vec::new() };

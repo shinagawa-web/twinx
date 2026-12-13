@@ -16,12 +16,13 @@ use crate::vars::{Render, Request, Sent, Template};
 pub struct Log {
     pub file: std::sync::OnceLock<File>,
     pub syslog: Option<Syslog>,
+    pub unix: std::sync::OnceLock<(std::os::unix::net::UnixDatagram, PathBuf)>,
 }
 
 #[cfg(test)]
 impl Log {
     pub fn file(file: File) -> Log {
-        Log { file: file.into(), syslog: None }
+        Log { file: file.into(), syslog: None, unix: std::sync::OnceLock::new() }
     }
 }
 
@@ -36,6 +37,7 @@ fn message(syslog: &Syslog, line: &[u8]) -> Vec<u8> {
 
 impl Log {
     pub fn write_all(&self, line: &[u8]) -> std::io::Result<()> {
+        if let (Some((socket, path)), Some(s)) = (self.unix.get(), &self.syslog) { return socket.send_to(&message(s, line), path).map(drop) }
         let Some(mut file) = self.file.get() else { return Ok(()) };
         match &self.syslog {
             Some(s) => file.write(&message(s, line)).map(drop),
@@ -210,7 +212,7 @@ mod tests {
         let out = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         out.connect(socket.local_addr().unwrap()).unwrap();
         let syslog = |severity, hostname: Option<&str>| Syslog { facility: 1, severity, tag: "t".into(), hostname: hostname.map(str::to_string) };
-        let log = Log { file: File::from(std::os::fd::OwnedFd::from(out.try_clone().unwrap())).into(), syslog: Some(syslog(None, Some("h"))) };
+        let log = Log { file: File::from(std::os::fd::OwnedFd::from(out.try_clone().unwrap())).into(), syslog: Some(syslog(None, Some("h"))), unix: std::sync::OnceLock::new() };
         let mut buf = [0u8; 512];
         for (line, pri) in [("2026/12/03 01:00:00 [warn] 1#0: x\n", "<12>"), ("2026/12/03 01:00:00 [bogus] 1#0: x\n", "<11>"), ("short", "<11>")] {
             log.write_all(line.as_bytes()).unwrap();
