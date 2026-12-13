@@ -42,7 +42,9 @@ use upstream_build::build_upstreams;
 pub fn check_loading(text: &[u8], file: &Path, files: &impl twinx_engine::config::Files, host: &dyn Host) -> twinx_engine::report::Report {
     let names = crate::vars::Names::default();
     let mut built = ssl_build::Built::default();
-    twinx_engine::report::check_loading(text, file, files, host, &mut |load| ssl_build::run(load, &names, &mut built))
+    let mut report = twinx_engine::report::check_loading(text, file, files, host, &mut |load| ssl_build::run(load, &names, &mut built));
+    report.warnings.extend(built.take_warnings().into_iter().map(twinx_engine::report::Said::from));
+    report
 }
 
 #[cfg(test)]

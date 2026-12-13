@@ -61,9 +61,10 @@ fn commanded_server(load: ServerLoad, commands: &[(String, String)], strict: boo
     let trust: Vec<&Path> = trust.iter().map(PathBuf::as_path).collect();
     let variable = |files: &[(PathBuf, PathBuf)]| files.iter().any(|(cert, key)| [cert, key].iter().any(|p| p.to_string_lossy().contains('$')));
     let later = !extra.as_ref().is_ok_and(|e| e[0].is_empty());
+    let mut said = None;
     if later && !files.is_empty() && !variable(&files) {
         let first: Vec<(&Path, &Path)> = files.iter().map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
-        crate::tls::server((&first, passwords.as_deref()), None, &trust, plain)?;
+        said = Some(crate::tls::server((&first, passwords.as_deref()), None, &trust, plain)?.warnings);
     }
     if let Some(file) = dhparam.as_ref().filter(|_| later) { crate::tls::dhparam(file)? }
     let extra = extra?;
@@ -75,7 +76,8 @@ fn commanded_server(load: ServerLoad, commands: &[(String, String)], strict: boo
     let certless = files.is_empty() && strict;
     if certless { crate::tls::certless(&trust, &options)? }
     let tickets = if certless { crate::tls::certless_tickets(&options) } else { Ok(()) };
-    let tls = (!files.is_empty()).then(|| crate::tls::server((&files, passwords.as_deref()), named, &trust, options)).transpose()?;
+    let mut tls = (!files.is_empty()).then(|| crate::tls::server((&files, passwords.as_deref()), named, &trust, options)).transpose()?;
+    if let Some((tls, said)) = tls.as_mut().zip(said) { tls.warnings = said }
     if let Some(file) = dhparam.filter(|_| !later) { crate::tls::dhparam(&file)? }
     tickets?;
     Ok(tls)
@@ -93,6 +95,7 @@ pub(super) struct Built {
     servers: Vec<Option<crate::tls::ServerTls>>,
     mail: Vec<(usize, Arc<crate::tls::ServerTls>)>,
     stream: Vec<(usize, Arc<crate::tls::ServerTls>)>,
+    warnings: Vec<String>,
 }
 
 impl Built {
@@ -136,6 +139,10 @@ impl Built {
         &self.quic_keys
     }
 
+    pub(super) fn take_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.warnings)
+    }
+
     pub(super) fn install(self, config: &mut Config) {
         for (server, tls) in config.servers.iter_mut().zip(self.servers) { server.tls = tls; }
         for (index, tls) in self.mail {
@@ -154,7 +161,8 @@ pub(super) fn run(plain: Load, names: &crate::vars::Names, built_tls: &mut Built
         Load::StreamClient { ref load, .. } if load.analyzing => plain.check(),
         Load::Dhparam(file) => crate::tls::dhparam(&file),
         Load::Server { load, commands, strict, dhparam, cache } => {
-            let built = commanded_server(*load, &commands, strict, dhparam, cache, names, built_tls)?;
+            let mut built = commanded_server(*load, &commands, strict, dhparam, cache, names, built_tls)?;
+            if let Some(tls) = built.as_mut() { built_tls.warnings.append(&mut tls.warnings) }
             built_tls.servers.push(built);
             Ok(())
         }
@@ -190,7 +198,10 @@ pub(super) fn run(plain: Load, names: &crate::vars::Names, built_tls: &mut Built
                 commanded_server(server.before(conflict), &[], true, dhparam.filter(|_| conflict == Conflict::Stapling), cache, names, built_tls)?;
                 return Err(error)
             }
-            if let Some(tls) = commanded_server(server, &commands, true, dhparam, cache, names, built_tls)? { built_tls.stream.push((index, Arc::new(tls.with_alpns(alpn)))) }
+            if let Some(mut tls) = commanded_server(server, &commands, true, dhparam, cache, names, built_tls)? {
+                built_tls.warnings.append(&mut tls.warnings);
+                built_tls.stream.push((index, Arc::new(tls.with_alpns(alpn))))
+            }
             Ok(())
         }
         Load::StreamClient { load, id } => {
