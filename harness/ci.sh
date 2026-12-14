@@ -8,7 +8,7 @@ IMAGE=$(python3 -c "import sys; sys.path.insert(0, '$HARNESS'); import run_tests
 CI_TESTS_IMAGE=python@sha256:d1f53c761efb83cc3c238a8ee02e85384c7482f2b282fcbc817e5a38e3d55cd7
 TWINX_PROFILE=ci
 TWINX_UNIT_PROFILE=unit
-TWINX_UNIT_THREADS=8
+TWINX_UNIT_THREADS=16
 OUT="$CI_DIR/out"
 mkdir -p "$OUT" "$CI_DIR/cargo"
 cd "$TWINX_REPO"
@@ -247,8 +247,8 @@ unit() {
   fi
   local tree="$CI_DIR/pr" test=skipped ci_tests=failure
   copy_tree "$tree"
-  docker pull -q "$CI_TESTS_IMAGE" >/dev/null 2>&1 &
   docker pull -q "$IMAGE" >/dev/null
+  docker pull -q "$CI_TESTS_IMAGE" >/dev/null 2>&1 &
   if [ -f "$tree/Cargo.toml" ]; then
     fetch "$tree" && compile_unit_tests "$tree" || test=failure
   fi
