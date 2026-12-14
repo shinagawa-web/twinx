@@ -124,12 +124,28 @@ jobs:
             echo "this tree has no crates/engine-wasm or no packaging action; no wasm package for this release"
           fi
 
+      - name: Refuse the server's system crates in the engine
+        if: steps.present.outputs.build == 'true'
+        run: |
+          used='std::(fs|net|process)|std::\{[^;]*\b(fs|net|process)\b|\b(libc|\w*tokio\w*|\w*rustls\w*)::|(^|[;{}]) *(pub(\([a-z: ]+\))? +)?use +(::)?\{?(libc|\w*tokio|\w*rustls)|\bextern +crate\b'
+          found=0
+          grep -rnE "$used" crates/engine/src crates/engine-wasm/src && found=1
+          grep -nE 'libc|tokio|rustls' crates/engine/Cargo.toml crates/engine-wasm/Cargo.toml && found=1
+          if [ "$found" = 1 ]; then
+            echo "release: twinx-engine must not use the file system, sockets, processes, libc, tokio or rustls" >&2
+            exit 1
+          fi
+
       - name: Build twinx-engine-wasm for wasm32-unknown-unknown
         if: steps.present.outputs.build == 'true'
         run: |
           rustup toolchain install --profile minimal
           rustup target add wasm32-unknown-unknown
           cargo build -p twinx-engine-wasm --target wasm32-unknown-unknown --release --locked
+
+      - name: Test twinx-engine-wasm on the host
+        if: steps.present.outputs.build == 'true'
+        run: cargo test -p twinx-engine-wasm --locked
 
       - name: Package twinx-engine-wasm and test the .tgz in node and Chrome
         id: package
