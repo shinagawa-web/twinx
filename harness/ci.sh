@@ -243,6 +243,7 @@ pr() {
   local tree="$CI_DIR/pr" binary="$CI_DIR/pr-twinx" build=skipped test=skipped
   copy_tree "$tree"
   if [ -n "${SHARD:-}" ] && [ -f "$tree/Cargo.toml" ] && built_covers "$tree"; then
+    pkill -f "docker pull -q $IMAGE" || true
     rm -f "$binary"
     cp "$tree/target/$TWINX_PROFILE/twinx" "$binary"
     build=success
