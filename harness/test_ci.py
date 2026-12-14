@@ -1817,6 +1817,46 @@ class KeepTestdir(unittest.TestCase):
 
 
 
+class BuiltCoversTest(unittest.TestCase):
+    def covers(self, change):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            repo, ci_dir, deps = tmp / "repo", tmp / "ci", tmp / "deps"
+            tree = ci_dir / "pr"
+            for d in (repo / "src", repo / "docs", tree / "target/fast", deps):
+                d.mkdir(parents=True)
+            git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            (repo / "src/main.rs").write_text("fn main() {}\n")
+            (repo / "src/table.tsv").write_text("a\n")
+            (repo / "docs/a.txt").write_text("a\n")
+            subprocess.run(git + ["add", "-A"], check=True)
+            subprocess.run(git + ["commit", "-qm", "main"], check=True)
+            built = subprocess.run(git + ["rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout
+            (deps / "built-from").write_text(built)
+            change(repo)
+            (tree / "target/fast/twinx").write_text("bin\n")
+            (tree / "target/fast/twinx.d").write_text(
+                f"{tree}/target/fast/twinx: {tree}/src/main.rs {tree}/src/../src/table.tsv /cargo/x.rs\n")
+            script = "\n".join(["set -euo pipefail", "TWINX_PROFILE=fast",
+                                BuildCopyTest.function("built_covers"), BuildCopyTest.function("no_link_on"),
+                                'built_covers "$CI_DIR/pr"'])
+            env = {**os.environ, "CI_DIR": str(ci_dir), "DEPS": str(deps), "TWINX_REPO": str(repo)}
+            return subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True).returncode == 0
+
+    def test_a_file_outside_the_build_is_covered(self):
+        self.assertTrue(self.covers(lambda repo: (repo / "docs/a.txt").write_text("b\n")))
+
+    def test_an_included_file_is_not_covered(self):
+        self.assertFalse(self.covers(lambda repo: (repo / "src/table.tsv").write_text("b\n")))
+
+    def test_a_new_rust_file_is_not_covered(self):
+        self.assertFalse(self.covers(lambda repo: (repo / "src/new.rs").write_text("\n")))
+
+    def test_a_manifest_is_not_covered(self):
+        self.assertFalse(self.covers(lambda repo: (repo / "Cargo.toml").write_text("\n")))
+
+
 class VendoredPatchTests(unittest.TestCase):
     def test_every_test_named_for_the_vendored_patches_exists_in_twinx(self):
         repo = Path(__file__).resolve().parent.parent

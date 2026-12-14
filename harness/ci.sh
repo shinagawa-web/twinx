@@ -128,6 +128,39 @@ manifests() {
   done)
 }
 
+built_covers() {
+  local tree=$1 built
+  [ -n "${DEPS:-}" ] && [ -f "$DEPS/built-from" ] || return 1
+  no_link_on "$tree" target "$TWINX_PROFILE" twinx || return 1
+  no_link_on "$tree" target "$TWINX_PROFILE" twinx.d || return 1
+  [ -f "$tree/target/$TWINX_PROFILE/twinx" ] && [ -f "$tree/target/$TWINX_PROFILE/twinx.d" ] || return 1
+  built=$(cat "$DEPS/built-from")
+  git -C "$TWINX_REPO" rev-parse -q --verify "$built^{commit}" >/dev/null || return 1
+  { git -C "$TWINX_REPO" diff --no-renames --name-only -z "$built" -- &&
+    git -C "$TWINX_REPO" ls-files -z --others --exclude-standard; } > "$CI_DIR/covers-changed" || return 1
+  python3 -I -c '
+import os, re, sys
+tree, depinfo, changed = sys.argv[1], sys.argv[2], sys.argv[3]
+names = [n for n in open(changed, "rb").read().decode("utf-8", "surrogateescape").split("\0") if n]
+inputs = set()
+for line in open(depinfo, encoding="utf-8", errors="surrogateescape"):
+    _, sep, deps = line.partition(": ")
+    for dep in re.split(r"(?<!\\) ", deps.strip()) if sep else []:
+        dep = os.path.normpath(os.path.join(tree, dep.replace("\\ ", " ")))
+        if dep.startswith(tree + "/"):
+            inputs.add(dep[len(tree) + 1:])
+if "src/main.rs" not in inputs:
+    sys.exit("ci: main'"'"'s dep-info names no src/main.rs; cargo runs")
+rust = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "rust-toolchain", "build.rs", "config.toml")
+for name in names:
+    if (name in inputs or name.endswith(".rs") or os.path.basename(name) in rust
+            or name.startswith((".cargo/", "vendor/", "target/"))
+            or os.path.islink(os.path.join(tree, name))):
+        sys.exit(f"ci: {name} may change the build; cargo runs")
+print(f"ci: none of {len(names)} changed files is an input of main'"'"'s build; cargo not run")' \
+    "$tree" "$tree/target/$TWINX_PROFILE/twinx.d" "$CI_DIR/covers-changed"
+}
+
 same_as_main() {
   local status=0
   python3 "$HARNESS/same_as_main.py" --base "$BASE" || status=$?
@@ -209,8 +242,12 @@ pr() {
 
   local tree="$CI_DIR/pr" binary="$CI_DIR/pr-twinx" build=skipped test=skipped
   copy_tree "$tree"
-  await_job rust-image
-  if [ -f "$tree/Cargo.toml" ]; then
+  if [ -n "${SHARD:-}" ] && [ -f "$tree/Cargo.toml" ] && built_covers "$tree"; then
+    rm -f "$binary"
+    cp "$tree/target/$TWINX_PROFILE/twinx" "$binary"
+    build=success
+  elif [ -f "$tree/Cargo.toml" ]; then
+    await_job rust-image
     if build "$tree" "$binary"; then
       build=success
     else
