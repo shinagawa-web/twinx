@@ -500,7 +500,11 @@ impl Connection {
         let Some((_, first, block, _)) = &mut self.block else { return Ok(()) };
         *first |= flags;
         block.extend_from_slice(p);
-        if flags & END_HEADERS != 0 { self.headers_done() } else { Ok(()) }
+        if flags & END_HEADERS != 0 { return self.headers_done() }
+        match self.table.clone().block(block, usize::MAX, self.limits, Some(&mut false)) {
+            Err(code) if code != AGAIN => self.headers_done().and(Err(code)),
+            _ => Ok(()),
+        }
     }
 
     fn headers(&mut self, flags: u8, sid: u32, p: &[u8]) -> Result<(), u32> {
@@ -2583,6 +2587,23 @@ mod tests {
         assert_eq!(c.read(&mut buf), Ok(()));
         buf = vec![0, 0, 6, HEADERS, END_HEADERS, 0, 0, 0, 3, 0x42, 0xff, 0xff, 0xff, 0xff];
         assert_eq!((c.read(&mut buf), c.last_sid), (Err(COMPRESSION_ERROR), 3));
+    }
+
+    #[test]
+    fn header_limits_before_end_headers() {
+        let field = |len: usize, value: bool| { let mut f = vec![0x00, 0x03, b'x', b'-', b'a']; write_integer(&mut f, 0, 7, len); if value { f.resize(f.len() + len, b'a'); } f };
+        let mut c = connection();
+        let mut buf = Vec::new();
+        frame(&mut buf, HEADERS, 0, 1, &[0x82, 0x86, 0x84]);
+        frame(&mut buf, CONTINUATION, 0, 1, &field(9000, false));
+        assert_eq!(c.read(&mut buf), Err(ENHANCE_YOUR_CALM));
+        let mut c = connection();
+        let mut buf = Vec::new();
+        frame(&mut buf, HEADERS, 0, 1, &[0x82, 0x86, 0x84]);
+        (0..4).for_each(|_| frame(&mut buf, CONTINUATION, 0, 1, &field(8000, true)));
+        assert_eq!(c.read(&mut buf), Ok(()));
+        frame(&mut buf, CONTINUATION, 0, 1, &field(8000, true));
+        assert_eq!(c.read(&mut buf), Err(ENHANCE_YOUR_CALM));
     }
 
     #[test]
