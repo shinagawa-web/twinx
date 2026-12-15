@@ -51,7 +51,7 @@ is(block(0x4, 4, 900), 'GOAWAY 11',
 	'fields over the limit in continuation frames');
 is(block(0x0, 4, 900), 'GOAWAY 11',
 	'fields over the limit before the end of the header block');
-is(block(0x0, 4, 1100), 'GOAWAY 11',
+is(block(0x0, 1, 1100), 'GOAWAY 11',
 	'field over the buffer size before the end of the header block');
 
 sub block {
