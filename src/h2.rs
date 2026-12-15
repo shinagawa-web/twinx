@@ -251,6 +251,35 @@ impl Table {
     }
 }
 
+fn squeeze(block: &mut Vec<u8>, limit: usize) {
+    let (mut at, mut runs, mut run) = (0, Vec::new(), None::<(usize, usize, usize, usize)>);
+    'scan: while at < block.len() {
+        let start = at;
+        let bits = match block[at] { 0x80.. => 7, 0x40.. => 6, 0x20.. => 5, _ => 4 };
+        let Ok(index) = integer(block, &mut at, bits, usize::MAX) else { break };
+        if bits == 5 {
+            if index > limit { break }
+            let (first, min) = run.map_or((start, index), |r| (r.0, r.2.min(index)));
+            run = Some((first, at, min, index));
+            continue;
+        }
+        runs.extend(run.take());
+        let strings = if bits == 7 { 0 } else if index == 0 { 2 } else { 1 };
+        for _ in 0..strings {
+            if at >= block.len() { break 'scan }
+            let Ok(len) = integer(block, &mut at, 7, usize::MAX) else { break 'scan };
+            at += len;
+        }
+    }
+    runs.extend(run);
+    for (first, end, min, last) in runs.into_iter().rev() {
+        let mut out = Vec::with_capacity(8);
+        if min != last { write_integer(&mut out, 0x20, 5, min); }
+        write_integer(&mut out, 0x20, 5, last);
+        if out.len() < end - first { block.splice(first..end, out); }
+    }
+}
+
 fn drops(name: &[u8], value: &[u8], seen: &mut [bool; 4]) -> bool {
     let Some(own) = name.strip_prefix(b":") else { return refused(name, value) };
     let Some(i) = [&b"method"[..], b"scheme", b"path", b"authority"].iter().position(|p| *p == own) else { return true };
@@ -497,9 +526,11 @@ impl Connection {
     }
 
     fn header_block(&mut self, flags: u8, p: &[u8]) -> Result<(), u32> {
+        let limit = self.table.limit;
         let Some((_, first, block, _)) = &mut self.block else { return Ok(()) };
         *first |= flags;
         block.extend_from_slice(p);
+        squeeze(block, limit);
         if flags & END_HEADERS != 0 { return self.headers_done() }
         match self.table.clone().block(block, usize::MAX, self.limits, Some(&mut false)) {
             Err(code) if code != AGAIN => self.headers_done().and(Err(code)),
@@ -2183,9 +2214,9 @@ mod tests {
     #[test]
     fn late_streams_are_reset() {
         let mut c = connection();
-        c.expire(Some(9));
+        c.expire(Some(7));
         assert_eq!(frames_in(&c.out).iter().map(|f| (f.0, f.2, f.3.clone())).collect::<Vec<_>>(), [(RST_STREAM, 9, PROTOCOL_ERROR.to_be_bytes().to_vec())]);
-        assert_eq!(c.dropped, Some(9));
+        assert_eq!(c.dropped, Some(7));
         let ago = Instant::now() - Duration::from_secs(2);
         c.send_timeout = Some(Duration::from_secs(1));
         c.streams.insert(1, Open { body: Some(tokio::sync::mpsc::unbounded_channel().0), heard: Some(ago), body_timeout: Duration::from_secs(1), ..Open::default() });
@@ -2604,6 +2635,19 @@ mod tests {
         assert_eq!(c.read(&mut buf), Ok(()));
         frame(&mut buf, CONTINUATION, 0, 1, &field(8000, true));
         assert_eq!(c.read(&mut buf), Err(ENHANCE_YOUR_CALM));
+    }
+
+    #[test]
+    fn size_updates_before_end_headers() {
+        let mut c = connection();
+        let mut buf = Vec::new();
+        frame(&mut buf, HEADERS, 0, 1, &[0x82, 0x86, 0x84, 0x3f, 0xe1, 0x1f, 0x20]);
+        (0..64).for_each(|_| frame(&mut buf, CONTINUATION, 0, 1, &[0x20, 0x3f, 0xe1, 0x1f].repeat(250)));
+        assert_eq!(c.read(&mut buf), Ok(()));
+        assert_eq!(c.block.as_ref().map(|b| b.2.len()), Some(7));
+        frame(&mut buf, CONTINUATION, END_HEADERS, 1, &[0x41, 0x09, b'l', b'o', b'c', b'a', b'l', b'h', b'o', b's', b't', 0x20]);
+        assert_eq!(c.read(&mut buf), Ok(()));
+        assert!(c.block.is_none() && c.streams[&1].head.is_some());
     }
 
     #[test]

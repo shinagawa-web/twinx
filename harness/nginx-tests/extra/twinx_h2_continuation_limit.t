@@ -14,7 +14,7 @@ use Test::Nginx::HTTP2;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http http_v2/)->plan(4);
+my $t = Test::Nginx->new()->has(qw/http http_v2/)->plan(5);
 
 $t->write_file_expand('nginx.conf', <<'EOF');
 
@@ -53,6 +53,7 @@ is(block(0x0, 4, 900), 'GOAWAY 11',
 	'fields over the limit before the end of the header block');
 is(block(0x0, 1, 1100), 'GOAWAY 11',
 	'field over the buffer size before the end of the header block');
+is(updates(), 200, 'table size updates past the limit in continuation frames');
 
 sub block {
 	my ($last, $n, $len) = @_;
@@ -64,6 +65,21 @@ sub block {
 		$buf .= frame(0x9, $i == $n ? $last : 0x0,
 			Test::Nginx::HTTP2::hpack($s, "x-$i", 'a' x $len, mode => 2));
 	}
+
+	return answer($s, $buf);
+}
+
+sub updates {
+	my $s = Test::Nginx::HTTP2->new();
+	my $buf = frame(0x1, 0x1, "\x82\x86\x84\x41\x09localhost");
+	$buf .= frame(0x9, 0x0, "\x20\x3f\xe1\x1f" x 250) for 1 .. 4;
+	$buf .= frame(0x9, 0x4, "\x20");
+
+	return answer($s, $buf);
+}
+
+sub answer {
+	my ($s, $buf) = @_;
 
 	$s->raw_write($buf);
 
