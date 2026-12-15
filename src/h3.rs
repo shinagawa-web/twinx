@@ -649,10 +649,12 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
     let conn = &session.conn;
     let sid = u64::from(recv.id());
     let mut buf = Vec::new();
-    let mut scan = Scan { at: 0, limit: session.limits.1 };
-    let block = loop {
+    let (number_of, size) = session.limits;
+    let mut scan = Scan { at: 0, limit: size, left: number_of * size };
+    let (block, over) = loop {
         match read_checked(&mut recv, &mut buf, Some(&mut scan)).await {
-            Some(Ok((HEADERS, block))) => break block,
+            Some(Ok((HEADERS, block))) => break (block, false),
+            Some(Err(Broken::Large)) => break (Vec::new(), true),
             Some(Ok((DATA, _))) => return conn.close(FRAME_UNEXPECTED.into(), b""),
             Some(Ok(_)) => {}
             Some(Err(Broken::Reset)) => {
@@ -667,17 +669,18 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
             None => return,
         }
     };
-    let fields = match session.fields(&block, sid, &mut recv).await {
-        Ok(Some(fields)) => fields,
-        Ok(None) => Vec::new(),
-        Err(code) => {
-            let _ = send.reset(code.into());
-            return session.cancel(sid);
+    let fields = if over { Vec::new() } else {
+        match session.fields(&block, sid, &mut recv).await {
+            Ok(Some(fields)) => fields,
+            Ok(None) => Vec::new(),
+            Err(code) => {
+                let _ = send.reset(code.into());
+                return session.cancel(sid);
+            }
         }
     };
     let ended = fields.is_empty() || buf.is_empty() && finished(&mut recv, &mut buf).await;
-    let (number_of, size) = session.limits;
-    let large = fields.iter().try_fold(number_of * size, |left, (n, v)| left.checked_sub(n.len() + v.len())).is_none();
+    let large = over || fields.iter().try_fold(number_of * size, |left, (n, v)| left.checked_sub(n.len() + v.len())).is_none();
     let head = if large || fields.is_empty() { None } else { crate::h2::request(fields.iter().map(|(n, v)| (&n[..], &v[..])), ended, b"HTTP/3.0") };
     let (request, made, chunked) = match head {
         Some((mut head, length, made)) => {
@@ -788,52 +791,54 @@ async fn finished(recv: &mut RecvStream, buf: &mut Vec<u8>) -> bool {
     }
 }
 
-enum Broken { Reset, Bad, Field(u32) }
+enum Broken { Reset, Bad, Field(u32), Large }
 
-struct Scan { at: usize, limit: usize }
+struct Scan { at: usize, limit: usize, left: usize }
 
 impl Scan {
-    fn check(&mut self, payload: &[u8]) -> Result<(), u32> {
+    fn check(&mut self, payload: &[u8]) -> Result<(), Option<u32>> {
         if self.at == 0 {
             let mut at = 0;
             match prefixed(payload, &mut at, 8).and_then(|_| prefixed(payload, &mut at, 7)) {
                 Ok(_) => self.at = at,
                 Err(Short::More) => return Ok(()),
-                Err(Short::Bad(code)) => return Err(code),
+                Err(Short::Bad(code)) => return Err(Some(code)),
             }
         }
         loop {
             let mut at = self.at;
             match line(payload, &mut at, self.limit) {
-                Ok(()) => self.at = at,
+                Ok(len) => {
+                    self.at = at;
+                    self.left = self.left.checked_sub(len).ok_or(None::<u32>)?;
+                }
                 Err(Short::More) => return Ok(()),
-                Err(Short::Bad(code)) => return Err(code),
+                Err(Short::Bad(code)) => return Err(Some(code)),
             }
         }
     }
 }
 
-fn line(buf: &[u8], at: &mut usize, limit: usize) -> Result<(), Short> {
+fn line(buf: &[u8], at: &mut usize, limit: usize) -> Result<usize, Short> {
+    let fixed = |index: u64| STATIC.get(usize::try_from(index).unwrap_or(usize::MAX)).ok_or(Short::Bad(DECOMPRESSION_FAILED));
     let first = *buf.get(*at).ok_or(Short::More)?;
-    if first & 0x80 != 0 { return prefixed(buf, at, 6).map(drop) }
-    if first & 0x40 != 0 {
-        prefixed(buf, at, 4)?;
+    if first & 0x80 != 0 {
+        let index = prefixed(buf, at, 6)?;
+        return if first & 0x40 != 0 { fixed(index).map(|(n, v)| n.len() + v.len()) } else { Ok(0) };
+    }
+    let name = if first & 0x40 != 0 {
+        let index = prefixed(buf, at, 4)?;
+        if first & 0x10 != 0 { fixed(index)?.0.len() } else { 0 }
     } else if first & 0x20 != 0 {
-        skip(buf, at, 3, limit)?;
+        string(buf, at, 3, limit)?.len()
     } else if first & 0x10 != 0 {
-        return prefixed(buf, at, 4).map(drop);
+        prefixed(buf, at, 4)?;
+        return Ok(0);
     } else {
         prefixed(buf, at, 3)?;
-    }
-    skip(buf, at, 7, limit)
-}
-
-fn skip(buf: &[u8], at: &mut usize, bits: u8, limit: usize) -> Result<(), Short> {
-    let len = usize::try_from(prefixed(buf, at, bits)?).unwrap_or(usize::MAX);
-    if len > limit { return Err(Short::Bad(EXCESSIVE_LOAD)) }
-    if buf.len() - *at < len { return Err(Short::More) }
-    *at += len;
-    Ok(())
+        0
+    };
+    Ok(name + string(buf, at, 7, limit)?.len())
 }
 
 async fn read_frame(recv: &mut RecvStream, buf: &mut Vec<u8>) -> Option<Result<(u64, Vec<u8>), Broken>> {
@@ -851,7 +856,7 @@ async fn read_checked(recv: &mut RecvStream, buf: &mut Vec<u8>, mut scan: Option
                 return Some(Ok((kind, payload)));
             }
             if kind == HEADERS && let Some(scan) = scan.as_deref_mut() && let Err(code) = scan.check(&buf[at..]) {
-                return Some(Err(Broken::Field(code)));
+                return Some(Err(code.map_or(Broken::Large, Broken::Field)));
             }
         }
         match recv.read_chunk(usize::MAX, true).await {
@@ -1720,14 +1725,18 @@ mod tests {
         assert!(decode(&table, &[0x00, 0x00, 0x51, 0x05, b'/']).is_err());
         assert_eq!(table.fields(&[0x23, b'x', b'-', b'a', 0x01, b'b'], 0, 0, 2).unwrap_err(), EXCESSIVE_LOAD);
         let partial = [0x00, 0x00, 0xd1, 0x23, b'x', b'-', b'a', 0x7f, 0xd9, 0x03, b'v'];
-        assert_eq!(Scan { at: 0, limit: 512 }.check(&partial), Err(EXCESSIVE_LOAD));
-        assert_eq!(Scan { at: 0, limit: 1024 }.check(&partial), Ok(()));
-        let mut scan = Scan { at: 0, limit: 512 };
+        assert_eq!(Scan { at: 0, limit: 512, left: usize::MAX }.check(&partial), Err(Some(EXCESSIVE_LOAD)));
+        assert_eq!(Scan { at: 0, limit: 1024, left: usize::MAX }.check(&partial), Ok(()));
+        let mut scan = Scan { at: 0, limit: 512, left: usize::MAX };
         assert_eq!(scan.check(&partial[..3]), Ok(()));
         assert_eq!(scan.at, 3);
         assert_eq!(scan.check(&partial[..7]), Ok(()));
-        assert_eq!(scan.check(&partial), Err(EXCESSIVE_LOAD));
-        assert_eq!(Scan { at: 0, limit: 2 }.check(&[0x00, 0x00, 0x23, b'x', b'-', b'a']), Err(EXCESSIVE_LOAD));
+        assert_eq!(scan.check(&partial), Err(Some(EXCESSIVE_LOAD)));
+        assert_eq!(Scan { at: 0, limit: 2, left: usize::MAX }.check(&[0x00, 0x00, 0x23, b'x', b'-', b'a']), Err(Some(EXCESSIVE_LOAD)));
+        let many = [0x00, 0x00, 0xd1, 0xd1, 0x23, b'x', b'-', b'a', 0x01, b'b', 0x23, b'x', b'-'];
+        assert_eq!(Scan { at: 0, limit: 512, left: 24 }.check(&many), Ok(()));
+        assert_eq!(Scan { at: 0, limit: 512, left: 23 }.check(&many), Err(None));
+        assert_eq!(Scan { at: 0, limit: 512, left: usize::MAX }.check(&[0x00, 0x00, 0xff, 0x40]), Err(Some(DECOMPRESSION_FAILED)));
         let answer = encode(103, &[(b"Link", b"</a>")]);
         assert_eq!(decode(&table, &answer).unwrap(), [(b":status".to_vec(), b"103".to_vec()), (b"link".to_vec(), b"</a>".to_vec())]);
         let long = encode(200, &[(b"x-a-long-name", &[b'v'; 200])]);

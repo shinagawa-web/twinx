@@ -15,7 +15,7 @@ select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
 my $t = Test::Nginx->new()->has(qw/http http_v3 rewrite cryptx/)
-	->has_daemon('openssl')->plan(3)
+	->has_daemon('openssl')->plan(4)
 	->write_file_expand('nginx.conf', <<'EOF');
 
 %%TEST_GLOBALS%%
@@ -91,3 +91,27 @@ my ($headers) = grep { $_->{type} eq 'HEADERS' } @$frames;
 
 is($headers && $headers->{headers}{':status'}, 200,
 	'large declared HEADERS length - next request');
+
+$s = Test::Nginx::HTTP3->new();
+
+$fields = pack("CC", 0, 0)
+	. Test::Nginx::HTTP3::qpack($s, ':method', 'GET')
+	. Test::Nginx::HTTP3::qpack($s, ':scheme', 'http')
+	. Test::Nginx::HTTP3::qpack($s, ':path', '/')
+	. Test::Nginx::HTTP3::qpack($s, ':authority', 'localhost');
+$fields .= Test::Nginx::HTTP3::qpack($s, "x-h$_", 'v' x 100) for 10 .. 39;
+
+$frame = pack("C", 1)
+	. Test::Nginx::HTTP3::build_int(1000000)
+	. $fields;
+
+for (my $off = 0; $off < length($frame); $off += 900) {
+	$s->raw_write($s->build_stream(substr($frame, $off, 900),
+		start => 1, sid => 0, offset => $off));
+}
+
+$frames = $s->read(all => [{ sid => 0, fin => 1 }]);
+($headers) = grep { $_->{type} eq 'HEADERS' } @$frames;
+
+is($headers && $headers->{headers}{':status'}, 494,
+	'many small fields past the total - 494');
