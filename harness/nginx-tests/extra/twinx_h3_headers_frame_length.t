@@ -15,7 +15,7 @@ select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
 my $t = Test::Nginx->new()->has(qw/http http_v3 rewrite cryptx/)
-	->has_daemon('openssl')->plan(4)
+	->has_daemon('openssl')->plan(5)
 	->write_file_expand('nginx.conf', <<'EOF');
 
 %%TEST_GLOBALS%%
@@ -115,3 +115,25 @@ $frames = $s->read(all => [{ sid => 0, fin => 1 }]);
 
 is($headers && $headers->{headers}{':status'}, 400,
 	'many small fields past the total - header too large');
+
+$s = Test::Nginx::HTTP3->new();
+$s->insert_literal('x-forwarded-groups', 'staff,' x 30);
+
+$fields = pack("CC", 2, 0)
+	. Test::Nginx::HTTP3::qpack($s, ':method', 'GET')
+	. Test::Nginx::HTTP3::qpack($s, ':scheme', 'http')
+	. Test::Nginx::HTTP3::qpack($s, ':path', '/')
+	. Test::Nginx::HTTP3::qpack($s, ':authority', 'localhost')
+	. pack("C", 0x80) x 15;
+
+$frame = pack("C", 1)
+	. Test::Nginx::HTTP3::build_int(1000000)
+	. $fields;
+
+$s->raw_write($s->build_stream($frame, start => 1));
+
+$frames = $s->read(all => [{ sid => 0, fin => 1 }]);
+($headers) = grep { $_->{type} eq 'HEADERS' } @$frames;
+
+is($headers && $headers->{headers}{':status'}, 400,
+	'dynamic table references past the total - header too large');

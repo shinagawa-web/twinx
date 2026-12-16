@@ -650,7 +650,7 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
     let sid = u64::from(recv.id());
     let mut buf = Vec::new();
     let (number_of, size) = session.limits;
-    let mut scan = Scan { at: 0, limit: size, left: number_of * size };
+    let mut scan = Scan::new(&session.table, size, number_of * size);
     let (block, over) = loop {
         match read_checked(&mut recv, &mut buf, Some(&mut scan)).await {
             Some(Ok((HEADERS, block))) => break (block, false),
@@ -666,6 +666,17 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
                 let _ = send.reset(code.into());
                 return session.cancel(sid);
             }
+            Some(Err(Broken::Blocked(required))) => match session.wait(required, &mut recv).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    let _ = send.reset(NO_ERROR.into());
+                    return session.cancel(sid);
+                }
+                Err(code) => {
+                    let _ = send.reset(code.into());
+                    return session.cancel(sid);
+                }
+            },
             None => return,
         }
     };
@@ -791,52 +802,67 @@ async fn finished(recv: &mut RecvStream, buf: &mut Vec<u8>) -> bool {
     }
 }
 
-enum Broken { Reset, Bad, Field(u32), Large }
+#[derive(Debug, PartialEq)]
+enum Broken { Reset, Bad, Field(u32), Large, Blocked(u64) }
 
-struct Scan { at: usize, limit: usize, left: usize }
+struct Scan<'a> { at: usize, limit: usize, left: usize, prefix: Option<(u64, u64)>, table: &'a RefCell<Table> }
 
-impl Scan {
-    fn check(&mut self, payload: &[u8]) -> Result<(), Option<u32>> {
-        if self.at == 0 {
-            let mut at = 0;
-            match prefixed(payload, &mut at, 8).and_then(|_| prefixed(payload, &mut at, 7)) {
-                Ok(_) => self.at = at,
-                Err(Short::More) => return Ok(()),
-                Err(Short::Bad(code)) => return Err(Some(code)),
+impl<'a> Scan<'a> {
+    fn new(table: &'a RefCell<Table>, limit: usize, left: usize) -> Self {
+        Scan { at: 0, limit, left, prefix: None, table }
+    }
+
+    fn check(&mut self, payload: &[u8]) -> Result<(), Broken> {
+        let table = self.table.borrow();
+        let (required, base) = match self.prefix {
+            Some(prefix) => prefix,
+            None => {
+                let mut at = 0;
+                match prefixed(payload, &mut at, 8).and_then(|_| prefixed(payload, &mut at, 7)) {
+                    Ok(_) => {}
+                    Err(Short::More) => return Ok(()),
+                    Err(Short::Bad(code)) => return Err(Broken::Field(code)),
+                }
+                let (required, base, at) = table.prefix(payload).map_err(Broken::Field)?;
+                self.at = at;
+                *self.prefix.insert((required, base))
             }
-        }
+        };
+        if required > table.inserted() { return Err(Broken::Blocked(required)) }
         loop {
             let mut at = self.at;
-            match line(payload, &mut at, self.limit) {
+            match line(payload, &mut at, self.limit, &table, base) {
                 Ok(len) => {
                     self.at = at;
-                    self.left = self.left.checked_sub(len).ok_or(None::<u32>)?;
+                    self.left = self.left.checked_sub(len).ok_or(Broken::Large)?;
                 }
                 Err(Short::More) => return Ok(()),
-                Err(Short::Bad(code)) => return Err(Some(code)),
+                Err(Short::Bad(code)) => return Err(Broken::Field(code)),
             }
         }
     }
 }
 
-fn line(buf: &[u8], at: &mut usize, limit: usize) -> Result<usize, Short> {
-    let fixed = |index: u64| STATIC.get(usize::try_from(index).unwrap_or(usize::MAX)).ok_or(Short::Bad(DECOMPRESSION_FAILED));
+fn line(buf: &[u8], at: &mut usize, limit: usize, table: &Table, base: u64) -> Result<usize, Short> {
+    let fixed = |index: u64| STATIC.get(usize::try_from(index).unwrap_or(usize::MAX)).map(|(n, v)| (n.len(), v.len())).ok_or(Short::Bad(DECOMPRESSION_FAILED));
+    let field = |index: Option<u64>| index.and_then(|i| table.get(i)).map(|(n, v)| (n.len(), v.len())).ok_or(Short::Bad(DECOMPRESSION_FAILED));
+    let before = |index: u64| base.checked_sub(index).and_then(|i| i.checked_sub(1));
     let first = *buf.get(*at).ok_or(Short::More)?;
     if first & 0x80 != 0 {
         let index = prefixed(buf, at, 6)?;
-        return if first & 0x40 != 0 { fixed(index).map(|(n, v)| n.len() + v.len()) } else { Ok(0) };
+        let (name, value) = if first & 0x40 != 0 { fixed(index)? } else { field(before(index))? };
+        return Ok(name + value);
     }
     let name = if first & 0x40 != 0 {
         let index = prefixed(buf, at, 4)?;
-        if first & 0x10 != 0 { fixed(index)?.0.len() } else { 0 }
+        if first & 0x10 != 0 { fixed(index)?.0 } else { field(before(index))?.0 }
     } else if first & 0x20 != 0 {
         string(buf, at, 3, limit)?.len()
     } else if first & 0x10 != 0 {
-        prefixed(buf, at, 4)?;
-        return Ok(0);
+        let (name, value) = field(base.checked_add(prefixed(buf, at, 4)?))?;
+        return Ok(name + value);
     } else {
-        prefixed(buf, at, 3)?;
-        0
+        field(base.checked_add(prefixed(buf, at, 3)?))?.0
     };
     Ok(name + string(buf, at, 7, limit)?.len())
 }
@@ -845,7 +871,7 @@ async fn read_frame(recv: &mut RecvStream, buf: &mut Vec<u8>) -> Option<Result<(
     read_checked(recv, buf, None).await
 }
 
-async fn read_checked(recv: &mut RecvStream, buf: &mut Vec<u8>, mut scan: Option<&mut Scan>) -> Option<Result<(u64, Vec<u8>), Broken>> {
+async fn read_checked(recv: &mut RecvStream, buf: &mut Vec<u8>, mut scan: Option<&mut Scan<'_>>) -> Option<Result<(u64, Vec<u8>), Broken>> {
     loop {
         let mut at = 0;
         if let Some((kind, len)) = read_varint(buf, &mut at).zip(read_varint(buf, &mut at)) {
@@ -855,8 +881,8 @@ async fn read_checked(recv: &mut RecvStream, buf: &mut Vec<u8>, mut scan: Option
                 buf.drain(..at + len);
                 return Some(Ok((kind, payload)));
             }
-            if kind == HEADERS && let Some(scan) = scan.as_deref_mut() && let Err(code) = scan.check(&buf[at..]) {
-                return Some(Err(code.map_or(Broken::Large, Broken::Field)));
+            if kind == HEADERS && let Some(scan) = scan.as_deref_mut() && let Err(broken) = scan.check(&buf[at..]) {
+                return Some(Err(broken));
             }
         }
         match recv.read_chunk(usize::MAX, true).await {
@@ -939,28 +965,31 @@ impl Session {
         self.grew.notify_waiters();
     }
 
+    async fn wait(&self, required: u64, recv: &mut RecvStream) -> Result<bool, u32> {
+        if required <= self.table.borrow().inserted() { return Ok(true) }
+        if self.blocked.get() == MAX_BLOCKED_STREAMS {
+            self.conn.close(DECOMPRESSION_FAILED.into(), b"too many blocked streams");
+            return Err(DECOMPRESSION_FAILED);
+        }
+        self.blocked.set(self.blocked.get() + 1);
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        let mut open = true;
+        let waited = loop {
+            let grew = self.grew.notified();
+            if required <= self.table.borrow().inserted() { break Ok(true) }
+            tokio::select! {
+                () = grew => {}
+                reset = recv.received_reset(), if open => if reset.is_ok_and(|r| r.is_some()) { break Ok(false) } else { open = false },
+                () = tokio::time::sleep_until(deadline) => break Err(GENERAL_PROTOCOL_ERROR),
+            }
+        };
+        self.blocked.set(self.blocked.get() - 1);
+        waited
+    }
+
     async fn fields(&self, block: &[u8], sid: u64, recv: &mut RecvStream) -> Result<Option<Fields>, u32> {
         let (required, base, at) = self.table.borrow().prefix(block)?;
-        if required > self.table.borrow().inserted() {
-            if self.blocked.get() == MAX_BLOCKED_STREAMS {
-                self.conn.close(DECOMPRESSION_FAILED.into(), b"too many blocked streams");
-                return Err(DECOMPRESSION_FAILED);
-            }
-            self.blocked.set(self.blocked.get() + 1);
-            let deadline = tokio::time::Instant::now() + self.timeout;
-            let mut open = true;
-            let waited = loop {
-                let grew = self.grew.notified();
-                if required <= self.table.borrow().inserted() { break Ok(true) }
-                tokio::select! {
-                    () = grew => {}
-                    reset = recv.received_reset(), if open => if reset.is_ok_and(|r| r.is_some()) { break Ok(false) } else { open = false },
-                    () = tokio::time::sleep_until(deadline) => break Err(GENERAL_PROTOCOL_ERROR),
-                }
-            };
-            self.blocked.set(self.blocked.get() - 1);
-            if !waited? { return Ok(None) }
-        }
+        if !self.wait(required, recv).await? { return Ok(None) }
         let fields = self.table.borrow().fields(block, at, base, self.limits.1)?;
         if required > 0 {
             let mut out = Vec::new();
@@ -1724,19 +1753,20 @@ mod tests {
         assert!(decode(&table, &[0x00, 0x00, 0x10]).is_err());
         assert!(decode(&table, &[0x00, 0x00, 0x51, 0x05, b'/']).is_err());
         assert_eq!(table.fields(&[0x23, b'x', b'-', b'a', 0x01, b'b'], 0, 0, 2).unwrap_err(), EXCESSIVE_LOAD);
+        let empty = RefCell::new(Table::default());
         let partial = [0x00, 0x00, 0xd1, 0x23, b'x', b'-', b'a', 0x7f, 0xd9, 0x03, b'v'];
-        assert_eq!(Scan { at: 0, limit: 512, left: usize::MAX }.check(&partial), Err(Some(EXCESSIVE_LOAD)));
-        assert_eq!(Scan { at: 0, limit: 1024, left: usize::MAX }.check(&partial), Ok(()));
-        let mut scan = Scan { at: 0, limit: 512, left: usize::MAX };
+        assert_eq!(Scan::new(&empty, 512, usize::MAX).check(&partial), Err(Broken::Field(EXCESSIVE_LOAD)));
+        assert_eq!(Scan::new(&empty, 1024, usize::MAX).check(&partial), Ok(()));
+        let mut scan = Scan::new(&empty, 512, usize::MAX);
         assert_eq!(scan.check(&partial[..3]), Ok(()));
         assert_eq!(scan.at, 3);
         assert_eq!(scan.check(&partial[..7]), Ok(()));
-        assert_eq!(scan.check(&partial), Err(Some(EXCESSIVE_LOAD)));
-        assert_eq!(Scan { at: 0, limit: 2, left: usize::MAX }.check(&[0x00, 0x00, 0x23, b'x', b'-', b'a']), Err(Some(EXCESSIVE_LOAD)));
+        assert_eq!(scan.check(&partial), Err(Broken::Field(EXCESSIVE_LOAD)));
+        assert_eq!(Scan::new(&empty, 2, usize::MAX).check(&[0x00, 0x00, 0x23, b'x', b'-', b'a']), Err(Broken::Field(EXCESSIVE_LOAD)));
         let many = [0x00, 0x00, 0xd1, 0xd1, 0x23, b'x', b'-', b'a', 0x01, b'b', 0x23, b'x', b'-'];
-        assert_eq!(Scan { at: 0, limit: 512, left: 24 }.check(&many), Ok(()));
-        assert_eq!(Scan { at: 0, limit: 512, left: 23 }.check(&many), Err(None));
-        assert_eq!(Scan { at: 0, limit: 512, left: usize::MAX }.check(&[0x00, 0x00, 0xff, 0x40]), Err(Some(DECOMPRESSION_FAILED)));
+        assert_eq!(Scan::new(&empty, 512, 24).check(&many), Ok(()));
+        assert_eq!(Scan::new(&empty, 512, 23).check(&many), Err(Broken::Large));
+        assert_eq!(Scan::new(&empty, 512, usize::MAX).check(&[0x00, 0x00, 0xff, 0x40]), Err(Broken::Field(DECOMPRESSION_FAILED)));
         let answer = encode(103, &[(b"Link", b"</a>")]);
         assert_eq!(decode(&table, &answer).unwrap(), [(b":status".to_vec(), b"103".to_vec()), (b"link".to_vec(), b"</a>".to_vec())]);
         let long = encode(200, &[(b"x-a-long-name", &[b'v'; 200])]);
@@ -1797,6 +1827,20 @@ mod tests {
         assert_eq!(decode(&table, &[0x03, 0x00, 0x82]), Err(DECOMPRESSION_FAILED));
         assert_eq!(decode(&table, &[0x03, 0x82]), Err(DECOMPRESSION_FAILED));
         assert_eq!(table.prefix(&[0x05, 0x00]), Ok((4, 4, 2)));
+        let shared = RefCell::new(table);
+        let refs = [0x03, 0x00, 0x80, 0x81, 0x80];
+        assert_eq!(Scan::new(&shared, 512, 12).check(&refs), Ok(()));
+        assert_eq!(Scan::new(&shared, 512, 11).check(&refs), Err(Broken::Large));
+        let post = [0x03, 0x81, 0x11, 0x00, 0x01, b'd', 0x10];
+        assert_eq!(Scan::new(&shared, 512, 12).check(&post), Ok(()));
+        assert_eq!(Scan::new(&shared, 512, 11).check(&post), Err(Broken::Large));
+        assert_eq!(Scan::new(&shared, 512, usize::MAX).check(&[0x03, 0x00, 0x82]), Err(Broken::Field(DECOMPRESSION_FAILED)));
+        let mut blocked = Scan::new(&shared, 512, 4);
+        assert_eq!(blocked.check(&[0x05, 0x00, 0x80]), Err(Broken::Blocked(4)));
+        instruct(&mut shared.borrow_mut(), &[0x43, b'x', b'-', b'c', 0x01, b'd', 0x43, b'x', b'-', b'd', 0x01, b'e']).unwrap();
+        assert_eq!(blocked.check(&[0x05, 0x00, 0x80]), Ok(()));
+        assert_eq!(blocked.check(&[0x05, 0x00, 0x80, 0x81]), Err(Broken::Large));
+        let mut table = shared.into_inner();
         table.evict(34);
         assert_eq!(decode(&table, &[0x03, 0x00, 0x81]), Err(DECOMPRESSION_FAILED));
     }
