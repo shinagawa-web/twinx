@@ -21,7 +21,7 @@ if [ "${1:-}" = --in-vm ]; then
     local name=$1 start=$SECONDS
     shift
     echo "pre-push: $name"
-    if "$@"; then
+    if "$@" 9>&-; then
       summary+=("PASS  $name ($((SECONDS - start)) s)")
     else
       summary+=("FAIL  $name ($((SECONDS - start)) s)")
@@ -51,7 +51,7 @@ if [ "${1:-}" = --clean ]; then
 fi
 
 cd "$root"
-git fetch -q origin main
+git fetch -q origin main 2>/dev/null || { sleep 1; git fetch -q origin main; } || echo "pre-push: git fetch failed; using the local origin/main"
 base=$(git merge-base origin/main HEAD)
 engine="" rootpkg="" other=""
 while IFS= read -r f; do
