@@ -113,5 +113,5 @@ for (my $off = 0; $off < length($frame); $off += 900) {
 $frames = $s->read(all => [{ sid => 0, fin => 1 }]);
 ($headers) = grep { $_->{type} eq 'HEADERS' } @$frames;
 
-is($headers && $headers->{headers}{':status'}, 494,
-	'many small fields past the total - 494');
+is($headers && $headers->{headers}{':status'}, 400,
+	'many small fields past the total - header too large');
