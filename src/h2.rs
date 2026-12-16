@@ -2214,9 +2214,9 @@ mod tests {
     #[test]
     fn late_streams_are_reset() {
         let mut c = connection();
-        c.expire(Some(7));
+        c.expire(Some(9));
         assert_eq!(frames_in(&c.out).iter().map(|f| (f.0, f.2, f.3.clone())).collect::<Vec<_>>(), [(RST_STREAM, 9, PROTOCOL_ERROR.to_be_bytes().to_vec())]);
-        assert_eq!(c.dropped, Some(7));
+        assert_eq!(c.dropped, Some(9));
         let ago = Instant::now() - Duration::from_secs(2);
         c.send_timeout = Some(Duration::from_secs(1));
         c.streams.insert(1, Open { body: Some(tokio::sync::mpsc::unbounded_channel().0), heard: Some(ago), body_timeout: Duration::from_secs(1), ..Open::default() });
