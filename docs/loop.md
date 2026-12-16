@@ -21,6 +21,7 @@ A file fails when a subtest that passes on nginx does not pass on twinx; the las
 Every change reaches main through a pull request that the `ci` check passes; main's ruleset (`main requires ci`) refuses a direct push. The check runs on `pull_request` with the workflow and harness of the pull request's head commit, so a pull request that changes CI is judged by its own change; branches must be pushed to this repository, as a pull request from a fork fails.
 
 - Name the branch as you like; its name does not change how CI runs it.
+- Run `scripts/pre-push.sh` before every push and fix what it reports. It runs `cargo check --all-targets` and the unit tests of the crates the branch changes, in its own VM copy and target dir, at most two builds at once. `scripts/pre-push.sh --clean` removes that copy when the work is done.
 - Open the pull request against main with squash auto-merge turned on, so it merges as soon as CI passes.
 - When CI fails, it comments the reasons on the pull request (as `github-actions[bot]`; see above). Fix them and push to the same branch; CI runs again.
 - When the branch conflicts with main, rebase it on a fresh `origin/main` (`git fetch origin main`, `git rebase origin/main`, then push with `--force-with-lease`); not when it is only behind.

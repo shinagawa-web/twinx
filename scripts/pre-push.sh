@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+
+if [ "${1:-}" = --in-vm ]; then
+  shift
+  slots=~/.pre-push-slots
+  mkdir -p "$slots"
+  waited=""
+  while :; do
+    for n in 1 2; do
+      exec 9>"$slots/$n.lock"
+      if flock -n 9; then break 2; fi
+    done
+    [ -n "$waited" ] || { echo "pre-push: both build slots are taken, waiting"; waited=1; }
+    sleep 2
+  done
+  summary=()
+  status=0
+  step() {
+    local name=$1 start=$SECONDS
+    shift
+    echo "pre-push: $name"
+    if "$@"; then
+      summary+=("PASS  $name ($((SECONDS - start)) s)")
+    else
+      summary+=("FAIL  $name ($((SECONDS - start)) s)")
+      status=1
+    fi
+  }
+  step "cargo check --all-targets" cargo check --all-targets
+  if [ "$status" -eq 0 ] && [ "$1" != none ]; then
+    if [ "$1" = all ]; then
+      step "cargo test" cargo test
+    else
+      step "cargo test -p $1" cargo test -p "$1"
+    fi
+  fi
+  echo
+  printf '%s\n' "${summary[@]}"
+  [ "$status" -eq 0 ] && echo "pre-push: passed" || echo "pre-push: FAILED"
+  exit "$status"
+fi
+
+dir=${VM_DIR:-pre-push-$(basename "$root" | tr -c 'A-Za-z0-9._\n-' '-')}
+
+if [ "${1:-}" = --clean ]; then
+  limactl shell "${VM:-twinx}" -- sh -c 'rm -rf ~/"$1"' sh "$dir"
+  echo "pre-push: removed ~/$dir in the VM"
+  exit 0
+fi
+
+cd "$root"
+git fetch -q origin main
+base=$(git merge-base origin/main HEAD)
+engine="" rootpkg="" other=""
+while IFS= read -r f; do
+  case "$f" in
+    crates/engine/*) engine=1 ;;
+    src/* | tests/* | benches/* | examples/* | build.rs) rootpkg=1 ;;
+    Cargo.toml | Cargo.lock | vendor/* | crates/* | .cargo/*) other=1 ;;
+  esac
+done < <({ git diff --name-only "$base"; git ls-files -o --exclude-standard; } | sort -u)
+
+if [ -z "$engine$rootpkg$other" ]; then
+  echo "pre-push: no Rust changes against origin/main; nothing to check"
+  exit 0
+fi
+if [ -n "$other" ] || { [ -n "$engine" ] && [ -n "$rootpkg" ]; }; then
+  tests=all
+elif [ -n "$engine" ]; then
+  tests=twinx-engine
+else
+  tests=twinx
+fi
+
+start=$SECONDS
+set +e
+if [ "$(uname -s)" = Linux ]; then
+  bash "$root/scripts/pre-push.sh" --in-vm "$tests"
+else
+  VM_DIR=$dir "$root/scripts/run.sh" bash scripts/pre-push.sh --in-vm "$tests"
+fi
+rc=$?
+set -e
+echo "pre-push: $((SECONDS - start)) s in all"
+exit "$rc"
