@@ -102,6 +102,10 @@ foreach my $pair (['good', 'root'], ['other', 'alien']) {
 
 $t->plan(12)->run();
 
+my %clients = map {
+	$_ => { cert => $t->read_file("$_.crt"), key => $t->read_file("$_.key") }
+} qw/good other/;
+
 my $none = qr/No required SSL certificate was sent/;
 my $bad = qr/The SSL certificate error/;
 
@@ -116,10 +120,7 @@ check(8981, 'good', 200, qr/^verify:SUCCESS$/,
 sub check {
 	my ($port, $name, $status, $body, $text) = @_;
 
-	local $Test::Nginx::HTTP3::Client = {
-		cert => $name && $t->read_file("$name.crt"),
-		key => $name && $t->read_file("$name.key"),
-	};
+	local $Test::Nginx::HTTP3::Client = $name && $clients{$name};
 
 	my ($got, $data);
 	if (my $s = Test::Nginx::HTTP3->new($port)) {
