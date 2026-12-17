@@ -70,10 +70,10 @@ pub fn atofp(s: &str, point: usize) -> Option<i64> {
     Some(value)
 }
 
-fn g32(b: &[u8], at: usize) -> u32 { u32::from_be_bytes(b[at..at + 4].try_into().unwrap_or_default()) }
-fn g64(b: &[u8], at: usize) -> u64 { u64::from_be_bytes(b[at..at + 8].try_into().unwrap_or_default()) }
-fn s32(b: &mut [u8], at: usize, v: u32) { b[at..at + 4].copy_from_slice(&v.to_be_bytes()) }
-fn s64(b: &mut [u8], at: usize, v: u64) { b[at..at + 8].copy_from_slice(&v.to_be_bytes()) }
+fn g32(b: &[u8], at: usize) -> u32 { b.get(at..at.saturating_add(4)).and_then(|s| s.try_into().ok()).map_or(0, u32::from_be_bytes) }
+fn g64(b: &[u8], at: usize) -> u64 { b.get(at..at.saturating_add(8)).and_then(|s| s.try_into().ok()).map_or(0, u64::from_be_bytes) }
+fn s32(b: &mut [u8], at: usize, v: u32) { if let Some(s) = b.get_mut(at..at.saturating_add(4)) { s.copy_from_slice(&v.to_be_bytes()) } }
+fn s64(b: &mut [u8], at: usize, v: u64) { if let Some(s) = b.get_mut(at..at.saturating_add(8)) { s.copy_from_slice(&v.to_be_bytes()) } }
 
 fn atom(name: &[u8; 4], size: u64, data: &[u8]) -> Vec<u8> {
     let mut a = Vec::with_capacity(8 + data.len());
@@ -190,18 +190,20 @@ impl Mp4<'_> {
     fn read_atom(&mut self, level: Level, data_size: u64) -> Step {
         let end = self.offset + data_size;
         while self.offset < end {
+            if end - self.offset < 4 { return Err(self.err("mp4 atom is truncated")) }
             self.read(4)?;
             let (mut size, mut header) = (u64::from(g32(&self.buf, self.pos)), 8);
             if size == 0 { return Ok(Flow::Done) }
             if size < 8 {
                 if size != 1 { return Err(self.err(&format!("mp4 atom is too small:{size}"))) }
+                if end - self.offset < 16 { return Err(self.err("mp4 atom is truncated")) }
                 self.read(16)?;
                 (size, header) = (g64(&self.buf, self.pos + 8), 16);
                 if size < 16 { return Err(self.err(&format!("mp4 atom is too small:{size}"))) }
             }
-            self.read(8)?;
-            let name: [u8; 4] = self.buf[self.pos + 4..self.pos + 8].try_into().unwrap_or_default();
             if size > i64::MAX as u64 - self.offset || self.offset + size > end { return Err(self.err(&format!("mp4 atom too large:{size}"))) }
+            self.read(8)?;
+            let name: [u8; 4] = self.buf.get(self.pos + 4..self.pos + 8).and_then(|s| s.try_into().ok()).unwrap_or_default();
             let data = size - header;
             let handled = match (level, &name) {
                 (Level::Top, b"ftyp" | b"moov" | b"mdat") | (Level::Moov, b"mvhd" | b"trak" | b"cmov") | (Level::Trak, b"tkhd" | b"mdia") | (Level::Mdia, b"mdhd" | b"hdlr" | b"minf") => true,
@@ -830,7 +832,9 @@ mod tests {
         full(name, &b)
     }
 
-    fn movie(samples: u32) -> Vec<u8> {
+    fn movie(samples: u32) -> Vec<u8> { movie_with(samples, &[], &[]) }
+
+    fn movie_with(samples: u32, stbl_tail: &[u8], moov_tail: &[u8]) -> Vec<u8> {
         let ftyp = full(b"ftyp", b"isom\0\0\0\0");
         let mdat_at = ftyp.len() as u32 + 8;
         let mut mvhd = vec![0u8; 100];
@@ -849,11 +853,12 @@ mod tests {
             table(b"stsc", &[], &[1, 2, 1], 3),
             table(b"stsz", &[0], &vec![10; samples as usize], 1),
             table(b"stco", &[], &(0..chunks).map(|c| mdat_at + c * 20).collect::<Vec<_>>(), 1),
+            stbl_tail.to_vec(),
         ].concat();
         let minf = [full(b"vmhd", &[0; 12]), full(b"stbl", &stbl)].concat();
         let mdia = [full(b"mdhd", &mdhd), full(b"hdlr", &[0; 25]), full(b"minf", &minf)].concat();
         let trak = [full(b"tkhd", &tkhd), full(b"mdia", &mdia)].concat();
-        let moov = [full(b"mvhd", &mvhd), full(b"trak", &trak)].concat();
+        let moov = [full(b"mvhd", &mvhd), full(b"trak", &trak), moov_tail.to_vec()].concat();
         let data: Vec<u8> = (0..samples * 10).map(|i| (i / 10) as u8).collect();
         [ftyp, full(b"mdat", &data), full(b"moov", &moov)].concat()
     }
@@ -921,5 +926,18 @@ mod tests {
     fn a_start_beyond_the_file_is_refused() {
         assert_eq!(cut_of(&movie(4), 5000, 0), Err("\"t.mp4\" mp4 start time exceeds file duration".into()));
         assert_eq!(cut_of(b"\0\0\0\x04mdat", 1000, 0), Err("\"t.mp4\" mp4 atom is too small:4".into()));
+    }
+
+    #[test]
+    fn an_atom_header_cut_by_its_parent_end_is_refused() {
+        let truncated = Err("\"t.mp4\" mp4 atom is truncated".to_string());
+        for tail in [&b"\0"[..], b"\0\0", b"\0\0\0"] {
+            assert_eq!(cut_of(&movie_with(4, tail, &[]), 1000, 0), truncated);
+            assert_eq!(cut_of(&movie_with(4, &[], tail), 1000, 1000), truncated);
+            assert_eq!(cut_of(&movie_with(4, tail, &[]), 0, 1000), truncated);
+        }
+        assert_eq!(cut_of(&movie_with(4, &[], b"\0\0\0\x01mdat\0\0\0\0"), 1000, 0), truncated);
+        assert_eq!(cut_of(&movie_with(4, &[], b"\0\0\0\x10free\0\0\0\0"), 1000, 0), Err("\"t.mp4\" mp4 atom too large:16".into()));
+        assert!(cut_of(&movie_with(4, &[], b"\0\0\0\x08free"), 1000, 0).unwrap().is_some());
     }
 }
