@@ -775,9 +775,8 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
         failed = failed.or(read.err());
         if let Some(code) = failed.filter(|_| !c.streams.values().any(|s| s.at_once)) {
             frame(&mut c.out, GOAWAY, 0, 0, &[c.last_sid.to_be_bytes(), code.to_be_bytes()].concat());
-            let _ = stream.write_all(&c.out).await;
-            let _ = stream.shutdown().await;
-            return;
+            if !write_all(&mut stream, &c.out, send).await { return }
+            return crate::http::close(&mut stream, lingers).await;
         }
         let out = std::mem::take(&mut c.out);
         if !out.is_empty() && !write_all(&mut stream, &out, send).await { return }
