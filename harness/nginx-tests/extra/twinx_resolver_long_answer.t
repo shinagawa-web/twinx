@@ -55,9 +55,9 @@ http {
 
 END
 
-$t->run_daemon(\&dns_daemon, port(8981, udp => 1), $t);
+$t->run_daemon(\&dns_daemon, port(8981), $t);
 $t->run();
-$t->waitforfile($t->testdir . '/' . port(8981, udp => 1));
+$t->waitforfile($t->testdir . '/' . port(8981));
 
 like(http_get('/name/h64l1.example.com'), qr/SEE-THIS$/, '64 pointers, 1-byte labels');
 like(http_get('/name/h64l63.example.com'), qr/SEE-THIS$/, '64 pointers, 63-byte labels');
@@ -119,14 +119,7 @@ sub dns_daemon {
 	)
 		or die "Can't create listening socket: $!\n";
 
-	my $tcp = IO::Socket::INET->new(
-		Proto => 'tcp',
-		LocalHost => '127.0.0.1',
-		LocalPort => $port,
-		Listen => 5,
-		Reuse => 1
-	)
-		or die "Can't create listening socket: $!\n";
+	my $tcp = port(8981, socket => 1);
 
 	open my $fh, '>', $t->testdir() . '/' . $port;
 	close $fh;
