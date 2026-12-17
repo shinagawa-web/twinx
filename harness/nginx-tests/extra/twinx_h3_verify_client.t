@@ -263,6 +263,10 @@ sub handshake {
 
 	$self->{tlsm}{cf} = $finished;
 
+	$self->{rms_prk} = hkdf_expand_label("tls13 res master", $hash, $hlen,
+		$self->{ms_prk},
+		Crypt::Digest::digest_data($hash, $server . $client . $finished));
+
 	$self->raw_write(build_crypto($client . $finished), 2);
 }
 
