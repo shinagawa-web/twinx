@@ -572,7 +572,7 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
     frame(&mut settings, SETTINGS, &values);
     if control.write_all(&settings).await.is_err() { return }
     let level = &crate::http::default_server(&config, listen).level;
-    let session = Rc::new(Session { table: RefCell::new(Table::default()), grew: Notify::new(), decoder: RefCell::new(None), blocked: Cell::new(0), limits: level.large_header_buffers, timeout: level.client_header_timeout, conn: conn.clone() });
+    let session = Rc::new(Session { table: RefCell::new(Table::default()), grew: Notify::new(), decoder: RefCell::new(None), blocked: Cell::new(0), limits: level.large_header_buffers, headers: level.max_headers, timeout: level.client_header_timeout, conn: conn.clone() });
     let (peers, uni_session) = (conn.clone(), session.clone());
     crate::clock::spawn_local(async move {
         while let Ok(uni) = peers.accept_uni().await {
@@ -655,7 +655,7 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
     let sid = u64::from(recv.id());
     let mut buf = Vec::new();
     let (number_of, size) = session.limits;
-    let mut scan = Scan::new(&session.table, size, number_of * size);
+    let mut scan = Scan::new(&session.table, size, number_of * size, session.headers);
     let (block, over) = loop {
         match read_checked(&mut recv, &mut buf, Some(&mut scan)).await {
             Some(Ok((HEADERS, block))) => break (block, false),
@@ -696,7 +696,7 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
         }
     };
     let ended = fields.is_empty() || buf.is_empty() && finished(&mut recv, &mut buf).await;
-    let large = over || fields.iter().try_fold(number_of * size, |left, (n, v)| left.checked_sub(n.len() + v.len())).is_none();
+    let large = over || fields.iter().try_fold(number_of * size, |left, (n, v)| left.checked_sub(n.len() + v.len())).is_none() || fields.iter().filter(|(n, _)| header(n)).count() > session.headers;
     let head = if large || fields.is_empty() { None } else { crate::h2::request(fields.iter().map(|(n, v)| (&n[..], &v[..])), ended, b"HTTP/3.0") };
     let (request, made, chunked) = match head {
         Some((mut head, length, made)) => {
@@ -810,11 +810,11 @@ async fn finished(recv: &mut RecvStream, buf: &mut Vec<u8>) -> bool {
 #[derive(Debug, PartialEq)]
 enum Broken { Reset, Bad, Field(u32), Large, Blocked(u64) }
 
-struct Scan<'a> { at: usize, limit: usize, left: usize, prefix: Option<(u64, u64)>, table: &'a RefCell<Table> }
+struct Scan<'a> { at: usize, limit: usize, left: usize, headers: usize, prefix: Option<(u64, u64)>, table: &'a RefCell<Table> }
 
 impl<'a> Scan<'a> {
-    fn new(table: &'a RefCell<Table>, limit: usize, left: usize) -> Self {
-        Scan { at: 0, limit, left, prefix: None, table }
+    fn new(table: &'a RefCell<Table>, limit: usize, left: usize, headers: usize) -> Self {
+        Scan { at: 0, limit, left, headers, prefix: None, table }
     }
 
     fn check(&mut self, payload: &[u8]) -> Result<(), Broken> {
@@ -837,9 +837,10 @@ impl<'a> Scan<'a> {
         loop {
             let mut at = self.at;
             match line(payload, &mut at, self.limit, &table, base) {
-                Ok(len) => {
+                Ok((len, header)) => {
                     self.at = at;
                     self.left = self.left.checked_sub(len).ok_or(Broken::Large)?;
+                    if header { self.headers = self.headers.checked_sub(1).ok_or(Broken::Large)? }
                 }
                 Err(Short::More) => return Ok(()),
                 Err(Short::Bad(code)) => return Err(Broken::Field(code)),
@@ -848,28 +849,34 @@ impl<'a> Scan<'a> {
     }
 }
 
-fn line(buf: &[u8], at: &mut usize, limit: usize, table: &Table, base: u64) -> Result<usize, Short> {
-    let fixed = |index: u64| STATIC.get(usize::try_from(index).unwrap_or(usize::MAX)).map(|(n, v)| (n.len(), v.len())).ok_or(Short::Bad(DECOMPRESSION_FAILED));
-    let field = |index: Option<u64>| index.and_then(|i| table.get(i)).map(|(n, v)| (n.len(), v.len())).ok_or(Short::Bad(DECOMPRESSION_FAILED));
+fn line(buf: &[u8], at: &mut usize, limit: usize, table: &Table, base: u64) -> Result<(usize, bool), Short> {
+    let fixed = |index: u64| STATIC.get(usize::try_from(index).unwrap_or(usize::MAX)).map(|(n, v)| (n.as_bytes(), v.len())).ok_or(Short::Bad(DECOMPRESSION_FAILED));
+    let field = |index: Option<u64>| index.and_then(|i| table.get(i)).map(|(n, v)| (&n[..], v.len())).ok_or(Short::Bad(DECOMPRESSION_FAILED));
     let before = |index: u64| base.checked_sub(index).and_then(|i| i.checked_sub(1));
     let first = *buf.get(*at).ok_or(Short::More)?;
     if first & 0x80 != 0 {
         let index = prefixed(buf, at, 6)?;
         let (name, value) = if first & 0x40 != 0 { fixed(index)? } else { field(before(index))? };
-        return Ok(name + value);
+        return Ok((name.len() + value, header(name)));
     }
+    let literal;
     let name = if first & 0x40 != 0 {
         let index = prefixed(buf, at, 4)?;
         if first & 0x10 != 0 { fixed(index)?.0 } else { field(before(index))?.0 }
     } else if first & 0x20 != 0 {
-        string(buf, at, 3, limit)?.len()
+        literal = string(buf, at, 3, limit)?;
+        &literal[..]
     } else if first & 0x10 != 0 {
         let (name, value) = field(base.checked_add(prefixed(buf, at, 4)?))?;
-        return Ok(name + value);
+        return Ok((name.len() + value, header(name)));
     } else {
         field(base.checked_add(prefixed(buf, at, 3)?))?.0
     };
-    Ok(name + string(buf, at, 7, limit)?.len())
+    Ok((name.len() + string(buf, at, 7, limit)?.len(), header(name)))
+}
+
+fn header(name: &[u8]) -> bool {
+    !name.starts_with(b":") && name != b"cookie"
 }
 
 async fn read_frame(recv: &mut RecvStream, buf: &mut Vec<u8>) -> Option<Result<(u64, Vec<u8>), Broken>> {
@@ -928,6 +935,7 @@ struct Session {
     decoder: RefCell<Option<mpsc::UnboundedSender<Vec<u8>>>>,
     blocked: Cell<usize>,
     limits: (usize, usize),
+    headers: usize,
     timeout: std::time::Duration,
     conn: Connection,
 }
@@ -1760,18 +1768,24 @@ mod tests {
         assert_eq!(table.fields(&[0x23, b'x', b'-', b'a', 0x01, b'b'], 0, 0, 2).unwrap_err(), EXCESSIVE_LOAD);
         let empty = RefCell::new(Table::default());
         let partial = [0x00, 0x00, 0xd1, 0x23, b'x', b'-', b'a', 0x7f, 0xd9, 0x03, b'v'];
-        assert_eq!(Scan::new(&empty, 512, usize::MAX).check(&partial), Err(Broken::Field(EXCESSIVE_LOAD)));
-        assert_eq!(Scan::new(&empty, 1024, usize::MAX).check(&partial), Ok(()));
-        let mut scan = Scan::new(&empty, 512, usize::MAX);
+        assert_eq!(Scan::new(&empty, 512, usize::MAX, usize::MAX).check(&partial), Err(Broken::Field(EXCESSIVE_LOAD)));
+        assert_eq!(Scan::new(&empty, 1024, usize::MAX, usize::MAX).check(&partial), Ok(()));
+        let mut scan = Scan::new(&empty, 512, usize::MAX, usize::MAX);
         assert_eq!(scan.check(&partial[..3]), Ok(()));
         assert_eq!(scan.at, 3);
         assert_eq!(scan.check(&partial[..7]), Ok(()));
         assert_eq!(scan.check(&partial), Err(Broken::Field(EXCESSIVE_LOAD)));
-        assert_eq!(Scan::new(&empty, 2, usize::MAX).check(&[0x00, 0x00, 0x23, b'x', b'-', b'a']), Err(Broken::Field(EXCESSIVE_LOAD)));
+        assert_eq!(Scan::new(&empty, 2, usize::MAX, usize::MAX).check(&[0x00, 0x00, 0x23, b'x', b'-', b'a']), Err(Broken::Field(EXCESSIVE_LOAD)));
         let many = [0x00, 0x00, 0xd1, 0xd1, 0x23, b'x', b'-', b'a', 0x01, b'b', 0x23, b'x', b'-'];
-        assert_eq!(Scan::new(&empty, 512, 24).check(&many), Ok(()));
-        assert_eq!(Scan::new(&empty, 512, 23).check(&many), Err(Broken::Large));
-        assert_eq!(Scan::new(&empty, 512, usize::MAX).check(&[0x00, 0x00, 0xff, 0x40]), Err(Broken::Field(DECOMPRESSION_FAILED)));
+        assert_eq!(Scan::new(&empty, 512, 24, usize::MAX).check(&many), Ok(()));
+        assert_eq!(Scan::new(&empty, 512, 23, usize::MAX).check(&many), Err(Broken::Large));
+        assert_eq!(Scan::new(&empty, 512, usize::MAX, usize::MAX).check(&[0x00, 0x00, 0xff, 0x40]), Err(Broken::Field(DECOMPRESSION_FAILED)));
+        let blank = [0x00, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00];
+        assert_eq!(Scan::new(&empty, 512, 0, 3).check(&blank), Ok(()));
+        assert_eq!(Scan::new(&empty, 512, 0, 2).check(&blank), Err(Broken::Large));
+        let named = [0x00, 0x00, 0xd1, 0xc5, 0xc5, 0x23, b'x', b'-', b'a', 0x00];
+        assert_eq!(Scan::new(&empty, 512, usize::MAX, 1).check(&named), Ok(()));
+        assert_eq!(Scan::new(&empty, 512, usize::MAX, 0).check(&named), Err(Broken::Large));
         let answer = encode(103, &[(b"Link", b"</a>")]);
         assert_eq!(decode(&table, &answer).unwrap(), [(b":status".to_vec(), b"103".to_vec()), (b"link".to_vec(), b"</a>".to_vec())]);
         let long = encode(200, &[(b"x-a-long-name", &[b'v'; 200])]);
@@ -1834,13 +1848,13 @@ mod tests {
         assert_eq!(table.prefix(&[0x05, 0x00]), Ok((4, 4, 2)));
         let shared = RefCell::new(table);
         let refs = [0x03, 0x00, 0x80, 0x81, 0x80];
-        assert_eq!(Scan::new(&shared, 512, 12).check(&refs), Ok(()));
-        assert_eq!(Scan::new(&shared, 512, 11).check(&refs), Err(Broken::Large));
+        assert_eq!(Scan::new(&shared, 512, 12, usize::MAX).check(&refs), Ok(()));
+        assert_eq!(Scan::new(&shared, 512, 11, usize::MAX).check(&refs), Err(Broken::Large));
         let post = [0x03, 0x81, 0x11, 0x00, 0x01, b'd', 0x10];
-        assert_eq!(Scan::new(&shared, 512, 12).check(&post), Ok(()));
-        assert_eq!(Scan::new(&shared, 512, 11).check(&post), Err(Broken::Large));
-        assert_eq!(Scan::new(&shared, 512, usize::MAX).check(&[0x03, 0x00, 0x82]), Err(Broken::Field(DECOMPRESSION_FAILED)));
-        let mut blocked = Scan::new(&shared, 512, 4);
+        assert_eq!(Scan::new(&shared, 512, 12, usize::MAX).check(&post), Ok(()));
+        assert_eq!(Scan::new(&shared, 512, 11, usize::MAX).check(&post), Err(Broken::Large));
+        assert_eq!(Scan::new(&shared, 512, usize::MAX, usize::MAX).check(&[0x03, 0x00, 0x82]), Err(Broken::Field(DECOMPRESSION_FAILED)));
+        let mut blocked = Scan::new(&shared, 512, 4, usize::MAX);
         assert_eq!(blocked.check(&[0x05, 0x00, 0x80]), Err(Broken::Blocked(4)));
         instruct(&mut shared.borrow_mut(), &[0x43, b'x', b'-', b'c', 0x01, b'd', 0x43, b'x', b'-', b'd', 0x01, b'e']).unwrap();
         assert_eq!(blocked.check(&[0x05, 0x00, 0x80]), Ok(()));
