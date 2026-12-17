@@ -1122,8 +1122,7 @@ pub async fn accept(tcp: TcpStream, config: &Config, listen: SocketAddr, client:
     let (stream, tls, mut session, most) = taken?;
     (session.sigalg, session.client_sigalg) = (sigalg(server), sigalg(client));
     let chain = stream.get_ref().1.peer_certificates().map(<[_]>::to_vec).unwrap_or_default();
-    session.verify = chain_verified(chain.clone(), tls).await?;
-    (session.subject, session.cert) = (chain.first().and_then(|c| subject(c)), chain.first().cloned());
+    peer(&mut session, chain, tls).await?;
     Some((kernel(stream, tls.ktls, most)?, session))
 }
 
@@ -1164,6 +1163,12 @@ async fn record_exact(accepted: rustls::server::Accepted, mut tcp: TcpStream, co
     conn.set_resumption_data(&id[..]);
     handshake_records(&mut tcp, &mut conn).await?;
     tokio_rustls::TlsAcceptor::from(config).accept_with(tcp, |c| *c = conn).await.ok()
+}
+
+pub async fn peer(session: &mut Session, chain: Vec<CertificateDer<'static>>, tls: &ServerTls) -> Option<()> {
+    session.verify = chain_verified(chain.clone(), tls).await?;
+    (session.subject, session.cert) = (chain.first().and_then(|c| subject(c)), chain.first().cloned());
+    Some(())
 }
 
 async fn chain_verified(chain: Vec<CertificateDer<'static>>, tls: &ServerTls) -> Option<String> {
