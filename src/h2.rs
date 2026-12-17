@@ -54,7 +54,7 @@ pub(crate) enum Ended { Whole(Fields), Cut }
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Part { pub hints: Vec<Vec<u8>>, pub head: Option<(Vec<u8>, bool)>, pub data: Vec<u8>, pub ended: Option<Ended> }
 pub(crate) type Encode = fn(u16, &[(&[u8], &[u8])]) -> Vec<u8>;
-enum Told { Reading(Reading, Duration, usize, bool), Answer(Part) }
+enum Told { Reading(Reading, Duration, usize, bool), Answer(Part), Taken }
 
 static STATIC: [(&str, &str); 61] = [
     (":authority", ""), (":method", "GET"), (":method", "POST"), (":path", "/"),
@@ -392,7 +392,7 @@ fn frame(out: &mut Vec<u8>, kind: u8, flags: u8, sid: u32, payload: &[u8]) {
 struct Open {
     send: i64, recv: i64, head: Option<(Vec<u8>, bool, usize)>, ended: bool, reading: Option<Reading>,
     body: Option<UnboundedSender<Vec<u8>>>, taker: Option<UnboundedReceiver<Vec<u8>>>,
-    declared: Option<u64>, got: u64, chunked: bool, bad: bool,
+    declared: Option<u64>, got: u64, chunked: bool, bad: bool, pending: VecDeque<i64>, queued: i64,
     answer: Option<Vec<u8>>, sent: usize, end: Option<Ended>, closed: bool, taken: Option<watch::Sender<usize>>, untold: usize,
     number: u64, exchange: u32, block: usize,
     early: Option<bool>,
@@ -593,31 +593,42 @@ impl Connection {
         (s.ended, s.got) = (flags & END_STREAM != 0, s.got + data.len() as u64);
         if s.ended && s.reading.is_none() { s.early = Some(false); }
         if !s.bad && s.reading != Some(Reading::Discarded) && s.declared.is_some_and(|n| s.got > n || s.ended && s.got < n) {
-            if let Some(body) = s.body.as_ref().filter(|_| s.declared == Some(s.got - data.len() as u64)) { let _ = body.send(data.to_vec()); }
+            if let Some(body) = s.body.as_ref().filter(|_| s.declared == Some(s.got - data.len() as u64)) { let _ = body.send(data.to_vec()); s.pending.push_back(size); s.queued += size; }
             (s.bad, s.body, s.exchange) = (true, None, s.exchange + 1);
             self.bad.push(sid);
         }
         let mut part = if s.chunked && !data.is_empty() { [format!("{:x}\r\n", data.len()).as_bytes(), data, b"\r\n"].concat() } else { data.to_vec() };
         if s.chunked && s.ended { part.extend_from_slice(b"0\r\n\r\n"); }
-        if let Some(body) = &s.body { let _ = body.send(part); }
+        let queued = s.body.as_ref().is_some_and(|body| body.send(part).is_ok());
+        if queued { s.pending.push_back(size); s.queued += size; } else { (s.pending, s.queued) = (VecDeque::new(), 0); }
         if s.ended { s.body = None; return Ok(()) }
-        match s.reading {
-            Some(Reading::Buffered) => {
-                s.recv -= size;
-                if s.recv < MAX_WINDOW / 4 { frame(&mut self.out, WINDOW_UPDATE, 0, sid, &((MAX_WINDOW - s.recv) as u32).to_be_bytes()); s.recv = MAX_WINDOW; }
-            }
-            Some(Reading::Unbuffered) if size > 0 => frame(&mut self.out, WINDOW_UPDATE, 0, sid, &(size as u32).to_be_bytes()),
-            _ => {}
-        }
+        if matches!(s.reading, Some(Reading::Buffered | Reading::Unbuffered)) { s.recv -= size; }
+        if !queued { self.credit(sid); }
         Ok(())
     }
+
+    fn taken(&mut self, sid: u32) {
+        let Some(s) = self.streams.get_mut(&sid) else { return };
+        s.queued -= s.pending.pop_front().unwrap_or(0);
+        self.credit(sid);
+    }
+
+    fn credit(&mut self, sid: u32) {
+        let Some(s) = self.streams.get_mut(&sid) else { return };
+        let more = match s.reading { Some(Reading::Buffered) if s.recv < MAX_WINDOW / 4 => MAX_WINDOW / 4, Some(Reading::Unbuffered) => 1, _ => return };
+        let grant = Self::target(s) - s.queued - s.recv;
+        if !s.ended && grant >= more { frame(&mut self.out, WINDOW_UPDATE, 0, sid, &(grant as u32).to_be_bytes()); s.recv += grant; }
+    }
+
+    fn target(s: &Open) -> i64 { if s.reading == Some(Reading::Buffered) { MAX_WINDOW } else { PREREAD } }
 
     fn reading(&mut self, sid: u32, reading: Reading, at_once: bool) {
         let Some(s) = self.streams.get_mut(&sid) else { return };
         s.reading = Some(reading);
         if s.recv < 0 && !(reading == Reading::Buffered && at_once) { return self.rst(sid, FLOW_CONTROL_ERROR) }
         match s.early.take() { Some(_) if reading == Reading::Discarded => s.ended = false, Some(true) => return self.rst(sid, STREAM_CLOSED), _ => {} }
-        let to = match reading { Reading::Buffered => MAX_WINDOW, Reading::Unbuffered => PREREAD, Reading::Discarded => return };
+        if reading == Reading::Discarded { return }
+        let to = Self::target(s) - s.queued;
         if !s.ended && s.recv < to { frame(&mut self.out, WINDOW_UPDATE, 0, sid, &((to - s.recv).min(MAX_WINDOW) as u32).to_be_bytes()); s.recv = to.min(s.recv + MAX_WINDOW); }
     }
 
@@ -686,6 +697,7 @@ impl Connection {
                 self.reading(sid, r, at_once)
             }
             Told::Answer(part) => self.answer(sid, part),
+            Told::Taken => self.taken(sid),
         }
     }
 
@@ -763,8 +775,10 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
             let origin = Origin { connected: c.started, number: s.number, made, length: s.block, reading: Some(Box::new(move |r, timeout, chunk, at_once| { let _ = told.send((sid, number, Told::Reading(r, timeout, chunk, at_once))); })), held: s.held.clone(), refuse: None };
             let (taken, sent) = watch::channel(0);
             s.taken = Some(taken);
+            let taken = tx.clone();
+            let taken = move || { let _ = taken.send((sid, number, Told::Taken)); };
             let tell = move |part| { let _ = tx.send((sid, number, Told::Answer(part))); };
-            crate::clock::spawn_local(exchange(config, (request, header_block), taker, addrs, origin, tell, sent));
+            crate::clock::spawn_local(exchanging(config, (request, header_block), (taker, taken), addrs, origin, tell, sent));
         }
         c.send_data();
         let started = c.block.as_ref().map(|b| b.0).or_else(|| buf.get(..9).filter(|h| preface && h[3] == HEADERS).map(|h| u32::from_be_bytes([h[5], h[6], h[7], h[8]]) & 0x7fff_ffff));
@@ -1144,7 +1158,11 @@ impl Reply {
     }
 }
 
-pub(crate) async fn exchange(config: Arc<Config>, (request, encode): (Vec<u8>, Encode), body: Option<UnboundedReceiver<Vec<u8>>>, (listen, local, peer, ssl): Addrs, origin: Origin, tell: impl Fn(Part), mut sent: watch::Receiver<usize>) {
+pub(crate) async fn exchange(config: Arc<Config>, request: (Vec<u8>, Encode), body: Option<UnboundedReceiver<Vec<u8>>>, addrs: Addrs, origin: Origin, tell: impl Fn(Part), sent: watch::Receiver<usize>) {
+    exchanging(config, request, (body, || {}), addrs, origin, tell, sent).await;
+}
+
+async fn exchanging(config: Arc<Config>, (request, encode): (Vec<u8>, Encode), (body, taken): (Option<UnboundedReceiver<Vec<u8>>>, impl Fn()), (listen, local, peer, ssl): Addrs, origin: Origin, tell: impl Fn(Part), mut sent: watch::Receiver<usize>) {
     let ((ours, end), (reads, reader)) = (tokio::io::duplex(WAITING + 16384), watch::channel(()));
     let theirs = Stream::Pipe(Pipe { end, reader: Some(Box::new(reader)), failed: None });
     let connection = Box::pin(crate::http::connection(&config, theirs, (listen, local, peer, ssl), Busy::new(), Some(Box::new(origin)), Vec::new()));
@@ -1155,6 +1173,7 @@ pub(crate) async fn exchange(config: Arc<Config>, (request, encode): (Vec<u8>, E
         let mut body = body;
         while let Some(part) = match body.as_mut() { Some(b) => b.recv().await, None => None } {
             if to.write_all(&part).await.is_err() { return }
+            taken();
         }
         let _ = to.shutdown().await;
     };
@@ -2778,18 +2797,36 @@ mod tests {
         let mut c = connection();
         open(&mut c);
         c.reading(1, Reading::Buffered, true);
-        assert_eq!(c.out, [&[0, 0, 4, WINDOW_UPDATE, 0, 0, 0, 0, 1][..], &((MAX_WINDOW - PREREAD + 1000) as u32).to_be_bytes()].concat());
-        c.streams.get_mut(&1).unwrap().recv = MAX_WINDOW / 4 + 10;
+        assert_eq!(c.out, [&[0, 0, 4, WINDOW_UPDATE, 0, 0, 0, 0, 1][..], &((MAX_WINDOW - PREREAD) as u32).to_be_bytes()].concat());
         c.out.clear();
-        assert_eq!(c.data(0, 1, &[0; 20]), Ok(()));
+        c.taken(1);
+        assert!(c.out.is_empty());
+        c.streams.get_mut(&1).unwrap().recv = MAX_WINDOW / 4 + 10;
+        assert_eq!((c.data(0, 1, &[0; 20]), c.data(0, 1, &[0; 1 << 14])), (Ok(()), Ok(())));
+        assert!(c.out.is_empty());
+        c.taken(1);
         assert_eq!(&c.out[9..], &((MAX_WINDOW - MAX_WINDOW / 4 + 10) as u32).to_be_bytes());
+        c.out.clear();
+        c.taken(1);
+        assert!(c.out.is_empty());
         let mut c = connection();
         open(&mut c);
         c.reading(1, Reading::Unbuffered, true);
+        assert!(c.out.is_empty());
+        c.taken(1);
         assert_eq!(&c.out[9..], &1000u32.to_be_bytes());
         c.out.clear();
         assert_eq!(c.data(0, 1, &[0; 7]), Ok(()));
-        assert_eq!(&c.out[9..], &7u32.to_be_bytes());
+        assert_eq!((c.out.is_empty(), c.streams[&1].recv), (true, PREREAD - 7));
+        assert_eq!(c.data(0, 1, &vec![0; PREREAD as usize]), Ok(()));
+        assert!(c.streams.is_empty() && c.out.ends_with(&FLOW_CONTROL_ERROR.to_be_bytes()));
+        let mut c = connection();
+        open(&mut c);
+        c.streams.get_mut(&1).unwrap().taker = None;
+        c.reading(1, Reading::Unbuffered, true);
+        c.out.clear();
+        assert_eq!(c.data(0, 1, &[0; 7]), Ok(()));
+        assert_eq!(&c.out[9..], &1007u32.to_be_bytes());
         let mut c = connection();
         open(&mut c);
         c.reading(1, Reading::Discarded, true);
