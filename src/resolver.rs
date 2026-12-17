@@ -301,6 +301,15 @@ fn name(msg: &[u8], mut at: usize) -> Option<(String, usize)> {
     }
 }
 
+fn skip(msg: &[u8], mut at: usize) -> Option<usize> {
+    loop {
+        let len = *msg.get(at)? as usize;
+        if len & 0xc0 != 0 { return Some(at + 2) }
+        if len == 0 { return Some(at + 1) }
+        at += 1 + len;
+    }
+}
+
 fn decode(msg: &[u8], id: u16, asked: &str, qtype: u16) -> Reply {
     answer(msg, id, asked, qtype).unwrap_or(Reply::Ignore)
 }
@@ -316,23 +325,24 @@ fn answer(msg: &[u8], id: u16, asked: &str, qtype: u16) -> Option<Reply> {
     if rcode != 0 { return Some(Reply::Failed); }
     if flags & 0x0200 != 0 { return Some(Reply::Truncated); }
     if qtype == PTR { return Some(pointer(msg, at + 4, word(6)?)) }
-    let (mut at, mut addrs, mut cname, mut ttl) = (at + 4, Vec::new(), None, u32::MAX);
+    let (mut at, mut addrs, mut alias, mut ttl) = (at + 4, Vec::new(), None, u32::MAX);
     let mut records = Vec::new();
     for _ in 0..word(6)? {
-        let (_, next) = name(msg, at)?;
+        let next = skip(msg, at)?;
         let (kind, len) = (word(next)?, word(next + 8)? as usize);
         let rdata = msg.get(next + 10..next + 10 + len)?;
         let record_ttl = u32::from_be_bytes(msg.get(next + 4..next + 8)?.try_into().ok()?);
         match kind {
             A if qtype == A => addrs.push(IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(rdata).ok()?))),
             AAAA if qtype == AAAA => addrs.push(IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(rdata).ok()?))),
-            5 => cname = Some(name(msg, next + 10)?.0),
+            5 => alias = Some(next + 10),
             SRV if qtype == SRV && len >= 7 => records.push((word(next + 10)?, word(next + 12)?.max(1), word(next + 14)?, name(msg, next + 16)?.0)),
             _ => {}
         }
         ttl = if [qtype, 5].contains(&kind) { ttl.min(record_ttl) } else { ttl };
         at = next + 10 + len;
     }
+    let cname = match alias { Some(at) => Some(name(msg, at)?.0), None => None };
     if qtype == SRV { return Some(Reply::Services(records, cname, ttl)) }
     Some(Reply::Found(addrs, cname, ttl))
 }
@@ -340,7 +350,7 @@ fn answer(msg: &[u8], id: u16, asked: &str, qtype: u16) -> Option<Reply> {
 fn pointer(msg: &[u8], mut at: usize, count: u16) -> Reply {
     let word = |at: usize| msg.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
     for _ in 0..count {
-        let Some((_, next)) = name(msg, at) else { return Reply::Failed };
+        let Some(next) = skip(msg, at) else { return Reply::Failed };
         let (Some(kind), Some(len), Some(ttl)) = (word(next), word(next + 8), msg.get(next + 4..next + 8)) else { return Reply::Failed };
         if kind == PTR {
             let found = (len > 0).then(|| name(msg, next + 10)).flatten();
@@ -405,6 +415,39 @@ mod tests {
         assert_eq!(decode(&reply(0x8180, &[(39, 60, &[1, b'h', 0])]), 7, "a.b", PTR), Reply::Failed);
         assert_eq!(arpa("127.0.0.1".parse().unwrap()), "1.0.0.127.in-addr.arpa");
         assert!(arpa("::1".parse().unwrap()).starts_with("1.0.0.0.") && arpa("::1".parse().unwrap()).ends_with(".0.ip6.arpa"));
+    }
+
+    fn chained(hops: usize, label: usize) -> Vec<u8> {
+        let mut m = reply(0x8180, &[]);
+        let run_at = m.len();
+        let room = 0x3fff - run_at - 64 - 2 * hops;
+        let mut run = Vec::new();
+        while run.len() + 1 + label < room { run.push(label as u8); run.extend(std::iter::repeat_n(b'a', label)); }
+        let record = |owner: &[u8], kind: u16, rdata: &[u8]| [owner, &kind.to_be_bytes(), &[0, 1, 0, 0, 0, 60], &(rdata.len() as u16).to_be_bytes(), rdata].concat();
+        let ptr = |at: usize| (0xc000 | at as u16).to_be_bytes();
+        m.extend(record(&[&run[..], &[0]].concat(), 16, &[0]));
+        let chain_at = m.len() + 12;
+        let mut chain = ptr(run_at).to_vec();
+        for i in 1..hops - 1 { chain.extend(ptr(chain_at + 2 * (i - 1))); }
+        let last = chain_at + chain.len() - 2;
+        m.extend(record(&ptr(run_at), 65280, &chain));
+        let found = record(&ptr(12), 1, &[127, 0, 0, 1]);
+        let filler = record(&ptr(last), 65280, &[]);
+        let count = (65535 - m.len() - found.len()) / filler.len();
+        for _ in 0..count { m.extend_from_slice(&filler); }
+        m.extend(found);
+        m[6..8].copy_from_slice(&((2 + count + 1) as u16).to_be_bytes());
+        m
+    }
+
+    #[test]
+    fn decodes_a_long_answer_of_compressed_names_quickly() {
+        for (hops, label) in [(64, 1), (64, 63), (128, 1), (128, 63)] {
+            let msg = chained(hops, label);
+            let started = Instant::now();
+            assert_eq!(decode(&msg, 7, "a.b", A), Reply::Found(vec!["127.0.0.1".parse().unwrap()], None, 60), "{hops} hops, {label}-byte labels");
+            assert!(started.elapsed() < Duration::from_millis(50), "{hops} hops, {label}-byte labels took {:?}", started.elapsed());
+        }
     }
 
     #[test]
