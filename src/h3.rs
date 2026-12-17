@@ -653,11 +653,11 @@ fn goaway(next: u64) -> Vec<u8> {
 async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStream), addrs: crate::h2::Addrs, session: &Session, (connected, number): (Instant, u64)) {
     let conn = &session.conn;
     let sid = u64::from(recv.id());
-    let mut buf = Vec::new();
+    let mut frames = Frames::default();
     let (number_of, size) = session.limits;
     let mut scan = Scan::new(&session.table, size, number_of * size, session.headers);
     let (block, over) = loop {
-        match read_checked(&mut recv, &mut buf, Some(&mut scan)).await {
+        match read_checked(&mut recv, &mut frames, Some(&mut scan), true).await {
             Some(Ok((HEADERS, block))) => break (block, false),
             Some(Err(Broken::Large)) => break (Vec::new(), true),
             Some(Ok((DATA, _))) => return conn.close(FRAME_UNEXPECTED.into(), b""),
@@ -695,7 +695,7 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
             }
         }
     };
-    let ended = fields.is_empty() || buf.is_empty() && finished(&mut recv, &mut buf).await;
+    let ended = fields.is_empty() || frames.idle() && finished(&mut recv, &mut frames.buf).await;
     let large = over || fields.iter().try_fold(number_of * size, |left, (n, v)| left.checked_sub(n.len() + v.len())).is_none() || fields.iter().filter(|(n, _)| header(n)).count() > session.headers;
     let head = if large || fields.is_empty() { None } else { crate::h2::request(fields.iter().map(|(n, v)| (&n[..], &v[..])), ended, b"HTTP/3.0") };
     let (request, made, chunked) = match head {
@@ -709,10 +709,15 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
     };
     let (body, taker) = if ended { (None, None) } else { let (tx, rx) = mpsc::unbounded_channel(); (Some(tx), Some(rx)) };
     let declared: Option<u64> = fields.iter().find(|f| f.0 == b"content-length").and_then(|f| std::str::from_utf8(&f.1).ok()?.parse().ok());
-    let origin = |made, refuse| Origin { connected, number, made, length: block.len(), reading: None, held: Arc::default(), refuse };
+    let (timing, told) = (Rc::new(Cell::new(None)), Rc::new(Notify::new()));
+    let tell = |timing: &Rc<Cell<Option<std::time::Duration>>>, told: &Rc<Notify>| {
+        let (timing, told) = (timing.clone(), told.clone());
+        Box::new(move |r, timeout, _, _| if r != crate::http::Reading::Discarded { timing.set(Some(timeout)); told.notify_one(); }) as Box<dyn FnOnce(crate::http::Reading, std::time::Duration, usize, bool)>
+    };
+    let origin = |made, refuse| Origin { connected, number, made, length: block.len(), reading: Some(tell(&timing, &told)), held: Arc::default(), refuse };
     let (tx, mut rx) = mpsc::unbounded_channel::<Part>();
     let (taken, sent) = watch::channel(0);
-    let (reset, cancelled) = tokio::sync::oneshot::channel::<()>();
+    let (reset, cancelled) = tokio::sync::oneshot::channel::<u32>();
     let (wrong, bad) = tokio::sync::oneshot::channel::<()>();
     let (answered, done) = tokio::sync::oneshot::channel::<()>();
     let (current, started) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(false)));
@@ -730,19 +735,30 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
             () = first => {}
         }
     };
+    let (timing, told) = (timing.clone(), told.clone());
     let reading = async move {
         let Some(body) = body else { return };
-        let (mut done, mut got) = (done, 0u64);
+        let (mut done, mut got, mut heard) = (done, 0u64, Instant::now());
         loop {
+            let late = timing.get().map(|timeout| tokio::time::Instant::from_std(heard + timeout));
             let frame = tokio::select! {
                 biased;
-                frame = read_frame(&mut recv, &mut buf) => frame,
+                frame = read_frame(&mut recv, &mut frames) => frame,
                 _ = &mut done => {
                     let _ = recv.stop(NO_ERROR.into());
                     return session.cancel(sid);
                 }
+                () = told.notified(), if late.is_none() => { heard = Instant::now(); continue }
+                () = tokio::time::sleep_until(late.unwrap_or_else(tokio::time::Instant::now)), if late.is_some() => {
+                    let _ = recv.stop(GENERAL_PROTOCOL_ERROR.into());
+                    session.cancel(sid);
+                    let _ = reset.send(GENERAL_PROTOCOL_ERROR);
+                    return;
+                }
             };
+            heard = Instant::now();
             match frame {
+                Some(Ok((DATA, data))) if data.is_empty() => {}
                 Some(Ok((DATA, data))) => {
                     got += data.len() as u64;
                     if declared.is_some_and(|n| got > n) { refused.set(1); let _ = wrong.send(()); return }
@@ -751,7 +767,7 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
                 Some(Ok(_)) => {}
                 Some(Err(Broken::Reset)) => {
                     session.cancel(sid);
-                    let _ = reset.send(());
+                    let _ = reset.send(NO_ERROR);
                     return;
                 }
                 Some(Err(_)) => return,
@@ -767,7 +783,7 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
             let part = tokio::select! {
                 part = rx.recv() => part,
                 gone = &mut cancelled, if watching => match gone {
-                    Ok(()) => { let _ = send.reset(NO_ERROR.into()); return }
+                    Ok(code) => { let _ = send.reset(code.into()); return }
                     Err(_) => { watching = false; continue }
                 },
                 _ = send.stopped() => return,
@@ -810,11 +826,11 @@ async fn finished(recv: &mut RecvStream, buf: &mut Vec<u8>) -> bool {
 #[derive(Debug, PartialEq)]
 enum Broken { Reset, Bad, Field(u32), Large, Blocked(u64) }
 
-struct Scan<'a> { at: usize, limit: usize, left: usize, headers: usize, prefix: Option<(u64, u64)>, table: &'a RefCell<Table> }
+struct Scan<'a> { at: usize, limit: usize, left: usize, whole: usize, headers: usize, prefix: Option<(u64, u64)>, table: &'a RefCell<Table> }
 
 impl<'a> Scan<'a> {
     fn new(table: &'a RefCell<Table>, limit: usize, left: usize, headers: usize) -> Self {
-        Scan { at: 0, limit, left, headers, prefix: None, table }
+        Scan { at: 0, limit, left, whole: left, headers, prefix: None, table }
     }
 
     fn check(&mut self, payload: &[u8]) -> Result<(), Broken> {
@@ -879,27 +895,55 @@ fn header(name: &[u8]) -> bool {
     !name.starts_with(b":") && name != b"cookie"
 }
 
-async fn read_frame(recv: &mut RecvStream, buf: &mut Vec<u8>) -> Option<Result<(u64, Vec<u8>), Broken>> {
-    read_checked(recv, buf, None).await
+#[derive(Default)]
+struct Frames { buf: Vec<u8>, data: u64, skip: u64 }
+
+impl Frames {
+    fn next(&mut self, scan: &mut Option<&mut Scan<'_>>, heads: bool) -> Option<Result<(u64, Vec<u8>), Broken>> {
+        let skipped = usize::try_from(self.skip).unwrap_or(usize::MAX).min(self.buf.len());
+        self.buf.drain(..skipped);
+        self.skip -= skipped as u64;
+        if self.skip > 0 { return None }
+        if self.data > 0 {
+            if self.buf.is_empty() { return None }
+            let piece = usize::try_from(self.data).unwrap_or(usize::MAX).min(self.buf.len());
+            self.data -= piece as u64;
+            return Some(Ok((DATA, self.buf.drain(..piece).collect())));
+        }
+        let mut at = 0;
+        let (kind, len) = read_varint(&self.buf, &mut at).zip(read_varint(&self.buf, &mut at))?;
+        if kind != HEADERS || !heads {
+            self.buf.drain(..at);
+            if kind == DATA { self.data = len } else { self.skip = len }
+            return Some(Ok((kind, Vec::new())));
+        }
+        if let Some(scan) = scan.as_deref_mut() && len > scan.whole as u64 { return Some(Err(Broken::Large)) }
+        let len = usize::try_from(len).ok()?;
+        if self.buf.len() >= at + len {
+            self.buf.drain(..at);
+            return Some(Ok((kind, self.buf.drain(..len).collect())));
+        }
+        if let Some(scan) = scan.as_deref_mut() && let Err(broken) = scan.check(&self.buf[at..]) {
+            return Some(Err(broken));
+        }
+        None
+    }
+
+    fn idle(&self) -> bool {
+        self.buf.is_empty() && self.data == 0 && self.skip == 0
+    }
 }
 
-async fn read_checked(recv: &mut RecvStream, buf: &mut Vec<u8>, mut scan: Option<&mut Scan<'_>>) -> Option<Result<(u64, Vec<u8>), Broken>> {
+async fn read_frame(recv: &mut RecvStream, frames: &mut Frames) -> Option<Result<(u64, Vec<u8>), Broken>> {
+    read_checked(recv, frames, None, false).await
+}
+
+async fn read_checked(recv: &mut RecvStream, frames: &mut Frames, mut scan: Option<&mut Scan<'_>>, heads: bool) -> Option<Result<(u64, Vec<u8>), Broken>> {
     loop {
-        let mut at = 0;
-        if let Some((kind, len)) = read_varint(buf, &mut at).zip(read_varint(buf, &mut at)) {
-            let len = usize::try_from(len).ok()?;
-            if buf.len() >= at + len {
-                let payload = buf[at..at + len].to_vec();
-                buf.drain(..at + len);
-                return Some(Ok((kind, payload)));
-            }
-            if kind == HEADERS && let Some(scan) = scan.as_deref_mut() && let Err(broken) = scan.check(&buf[at..]) {
-                return Some(Err(broken));
-            }
-        }
+        if let Some(next) = frames.next(&mut scan, heads) { return Some(next) }
         match recv.read_chunk(usize::MAX, true).await {
-            Ok(Some(chunk)) => buf.extend_from_slice(&chunk.bytes),
-            Ok(None) if buf.is_empty() => return None,
+            Ok(Some(chunk)) => frames.buf.extend_from_slice(&chunk.bytes),
+            Ok(None) if frames.idle() => return None,
             Err(quinn::ReadError::Reset(_)) => return Some(Err(Broken::Reset)),
             _ => return Some(Err(Broken::Bad)),
         }
@@ -1596,8 +1640,8 @@ mod tests {
     }
 
     async fn status(recv: &mut RecvStream) -> Option<String> {
-        let mut buf = Vec::new();
-        let Some(Ok((HEADERS, block))) = read_frame(recv, &mut buf).await else { return None };
+        let mut frames = Frames::default();
+        let Some(Ok((HEADERS, block))) = read_checked(recv, &mut frames, None, true).await else { return None };
         let fields = decode(&Table::default(), &block).ok()?;
         fields.into_iter().find(|f| f.0 == b":status").map(|f| String::from_utf8(f.1).unwrap())
     }
@@ -1728,6 +1772,66 @@ mod tests {
             let reset = tokio::time::timeout(std::time::Duration::from_secs(5), recv.read_chunk(usize::MAX, true)).await;
             let reset = matches!(reset, Ok(Err(quinn::ReadError::Reset(code))) if u64::from(code) == u64::from(NO_ERROR));
             *seen.borrow_mut() = Some((reset, conn.close_reason().is_none()));
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(*got.borrow(), Some((true, true)));
+    }
+
+    #[test]
+    fn frames_are_skipped_or_streamed_before_they_are_whole() {
+        let empty = RefCell::new(Table::default());
+        let mut frames = Frames::default();
+        varint(&mut frames.buf, 0x21);
+        varint(&mut frames.buf, (1 << 62) - 1);
+        frames.buf.extend_from_slice(b"junk");
+        assert_eq!(frames.next(&mut None, true), Some(Ok((0x21, Vec::new()))));
+        assert_eq!(frames.next(&mut None, true), None);
+        assert!(frames.buf.is_empty());
+        assert_eq!(frames.skip, (1 << 62) - 5);
+        let mut frames = Frames::default();
+        varint(&mut frames.buf, DATA);
+        varint(&mut frames.buf, (1 << 62) - 1);
+        frames.buf.extend_from_slice(b"abc");
+        assert_eq!(frames.next(&mut None, false), Some(Ok((DATA, Vec::new()))));
+        assert_eq!(frames.next(&mut None, false), Some(Ok((DATA, b"abc".to_vec()))));
+        assert_eq!(frames.next(&mut None, false), None);
+        frames.buf.extend_from_slice(b"de");
+        assert_eq!(frames.next(&mut None, false), Some(Ok((DATA, b"de".to_vec()))));
+        assert_eq!(frames.data, (1 << 62) - 6);
+        let mut frames = Frames::default();
+        varint(&mut frames.buf, HEADERS);
+        varint(&mut frames.buf, 4);
+        frames.buf.extend_from_slice(&[0, 0]);
+        assert_eq!(frames.next(&mut None, false), Some(Ok((HEADERS, Vec::new()))));
+        assert_eq!(frames.next(&mut None, false), None);
+        assert_eq!(frames.skip, 2);
+        let mut frames = Frames::default();
+        varint(&mut frames.buf, HEADERS);
+        varint(&mut frames.buf, 25);
+        let mut scan = Scan::new(&empty, 512, 24, usize::MAX);
+        assert_eq!(frames.next(&mut Some(&mut scan), true), Some(Err(Broken::Large)));
+        let mut frames = Frames::default();
+        frame(&mut frames.buf, HEADERS, &[0, 0, 0xd1]);
+        let mut scan = Scan::new(&empty, 512, 24, usize::MAX);
+        assert_eq!(frames.next(&mut Some(&mut scan), true), Some(Ok((HEADERS, vec![0, 0, 0xd1]))));
+        assert!(frames.idle());
+    }
+
+    #[test]
+    fn a_body_that_stops_arriving_is_reset_after_client_body_timeout() {
+        let (upstream, _held) = crate::http::tests::listening(|_, s, held: &Arc<Mutex<Vec<std::net::TcpStream>>>| held.lock().unwrap().push(s));
+        let dir = std::env::temp_dir().join(format!("twinx-h3-body-timeout-{}", std::process::id()));
+        let got = Rc::new(RefCell::new(None));
+        let seen = got.clone();
+        over_quic(configured(&dir, &format!("client_body_timeout 1s; location / {{ proxy_pass http://{upstream}; }}")), |conn| async move {
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            let mut out = head("/", &[("content-length", "10")]);
+            frame(&mut out, DATA, b"TEST");
+            send.write_all(&out).await.unwrap();
+            let started = Instant::now();
+            let reset = tokio::time::timeout(std::time::Duration::from_secs(10), recv.read_chunk(usize::MAX, true)).await;
+            let reset = matches!(reset, Ok(Err(quinn::ReadError::Reset(code))) if u64::from(code) == u64::from(GENERAL_PROTOCOL_ERROR));
+            *seen.borrow_mut() = Some((reset, started.elapsed() >= std::time::Duration::from_millis(900)));
         });
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(*got.borrow(), Some((true, true)));
