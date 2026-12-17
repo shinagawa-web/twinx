@@ -2816,8 +2816,13 @@ async fn try_files(tf: &TryFiles, level: &Level, r: &Request, prefix: &str, clie
     }
     match &tf.fallback {
         Fallback::Status(code) => special(*code),
-        Fallback::Uri(uri) => Response { internal: Some(Box::new((uri.render(r, &Sent::default()), None))), ..Response::default() },
+        Fallback::Uri(uri) => Response { internal: Some(Box::new((try_files_name(uri, r), None))), ..Response::default() },
     }
+}
+
+pub(crate) fn try_files_name(t: &Template, r: &Request) -> String {
+    t.render(r, &Sent::default());
+    t.render(r, &Sent::default())
 }
 
 pub(crate) fn try_files_dir<K: Kind>(level: &LevelOf<K>, r: &Request) -> PathBuf {
@@ -2826,7 +2831,7 @@ pub(crate) fn try_files_dir<K: Kind>(level: &LevelOf<K>, r: &Request) -> PathBuf
 
 pub(crate) fn tried_file<K: Run>(tf: &TryFiles, level: &LevelOf<K>, r: &Request) -> Option<(String, PathBuf)> {
     tf.files.iter().find_map(|(name, dir)| {
-        let name = name.render(r, &Sent::default());
+        let name = try_files_name(name, r);
         let rest = level.alias.as_ref().and(level.alias_len).and_then(|n| name.strip_prefix(r.uri.get(..n)?)).unwrap_or(&name);
         let path = os_path(&format!("{}{rest}", try_files_dir(level, r).display()));
         K::tested(level, r, &path).is_ok_and(|m| m.is_dir() == *dir).then(|| (name.to_string(), path))

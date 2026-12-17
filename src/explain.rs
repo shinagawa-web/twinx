@@ -287,7 +287,7 @@ pub fn explain(Accepted { config, passes }: &Accepted, ask: &Ask) -> Result<Vec<
         } else {
             match &tf.fallback {
                 Fallback::Status(code) => { lines.push(format!("{head} ={code} (fallback)")); ended = true; break }
-                Fallback::Uri(t) => { let target = t.render(&to, &Sent::default()); lines.push(format!("{head} {target} (fallback)")); target }
+                Fallback::Uri(t) => { let target = crate::http::try_files_name(t, &to); lines.push(format!("{head} {target} (fallback)")); target }
             }
         };
         cycles += 1;
