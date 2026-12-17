@@ -2478,7 +2478,6 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     let rate = crate::conf::size(&level.fastcgi_limit_rate.render(r, &Sent::default())).unwrap_or(0);
     let watch = !level.fastcgi_ignore_client_abort && stored.is_none();
     let (mut feeding, watching) = if streams { (client.as_deref_mut(), None) } else { (None, client.as_deref().filter(|_| watch)) };
-    let pipes = stored.is_none() && r.method != "HEAD";
     let mut stalled;
     let (mut out, headers, at, url, streamed) = loop {
         let Some(i) = up.choose(&mut tried, &mut hashed).filter(|_| tries > 0) else {
@@ -2511,7 +2510,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         } };
         let (mut buf, mut out, mut chunk, mut caught, mut headed, mut big, mut late) = (Vec::new(), Vec::new(), vec![0; 16384], false, false, false, false);
         seen.mark(0);
-        let (started, mut received, wrote) = (Instant::now(), 0usize, Cell::new(0));
+        let (started, mut received, mut emptied, wrote) = (Instant::now(), 0usize, 0usize, Cell::new(0));
         let (mut drained, mut parts, mut headed_at) = (0, Vec::new(), None);
         let read = async {
             send_within(&mut s.stream, &req, level.fastcgi_send_timeout, &wrote).await?;
@@ -2528,13 +2527,15 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
                     buf.drain(..total);
                     if kind == crate::fastcgi::END_REQUEST { return Ok(true) }
                 }
+                if out.is_empty() && buf.is_empty() { emptied = received; }
                 let head = crate::fastcgi::head(&out);
-                big = head.as_ref().map_or(out.len(), |h| h.1) + 8 > level.fastcgi_buffer_size;
+                let room = header_room(level.fastcgi_buffer_size, received - emptied, chunk.len());
+                big = head.as_ref().map_or(out.len(), |h| h.1) + 8 > level.fastcgi_buffer_size || head.is_none() && room == 0;
                 if big { return Ok(false) }
                 if head.is_some() { asked = Instant::now(); headed_at.get_or_insert(asked); }
-                headed = head.is_some_and(|h| pipes || unbuffered(&h.0));
-                if headed { return Ok(false) }
-                let Some(n) = crate::stream::within(Some(level.fastcgi_read_timeout.saturating_sub(asked.elapsed())), s.stream.read(&mut chunk)).await else { late = true; return Ok(false) };
+                headed = head.as_ref().is_some_and(|h| r.method != "HEAD" || stored.is_some() || unbuffered(&h.0));
+                if head.is_some() { return Ok(false) }
+                let Some(n) = crate::stream::within(Some(level.fastcgi_read_timeout.saturating_sub(asked.elapsed())), s.stream.read(&mut chunk[..room])).await else { late = true; return Ok(false) };
                 let n = n?;
                 if n == 0 { return Ok(false) }
                 buf.extend_from_slice(&chunk[..n]);
@@ -2618,10 +2619,26 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         crate::clock::spawn_local(fastcgi_stdout(conn, buf, mine, level.fastcgi_read_timeout, (home, stderr), (failed.clone(), buffered), raw.came.clone()));
         let sizes = fastcgi_sizes(level, buffered);
         out.append(&mut body);
-        let rest = Rest { conn: Conn::new(Stream::Pipe(Pipe { end: theirs, reader: None, failed: Some(failed) }), Instant::now()), answer: out, end: at, length, chunked: false, rate: if buffered { rate } else { 0 }, started: crate::clock::tick_instant(), wait: None, keep: false, home: None, held: None, trailers: None, slot: None, sizes, coder: None, to: Some(("fastcgi", addr, String::new())), store: None, raw: Some(raw) };
+        let now = crate::clock::seconds();
+        let valid = crate::cache::said(&headers, &level.fastcgi_ignore_headers, now).and_then(|(until, updating)| until.or_else(|| crate::cache::validity(&level.fastcgi_cache_valid, status).map(|t| now.saturating_add(t.as_secs() as i64))).map(|u| (u, updating)));
+        let store = match stored.filter(|_| buffered).zip(valid) {
+            Some((z, (until, updating))) => {
+                let temp = match z.use_temp.then(|| z.temp_open((level.fastcgi_temp_path.as_path(), level.fastcgi_temp_levels.as_slice()))) {
+                    Some(Err(msg)) => {
+                        log_at(level, r, "crit", &msg, "");
+                        return seen.on(Response { fastcgi: true, logged: Some(status), ..special(444) });
+                    }
+                    Some(Ok(t)) => t,
+                    None => None,
+                };
+                Some(Box::new(Store { file: None, zone: Some(z.clone()), keys: (key.to_string(), key.to_string()), head: (status, ctype.clone(), kept.clone()), told: (length, None, headers.clone()), times: (until, updating, crate::cache::stale_if_error(&headers, &level.fastcgi_ignore_headers)), vary: (Vec::new(), r.headers.clone()), raw: Vec::new(), lock: None, temp }))
+            }
+            None => None,
+        };
+        let rest = Rest { conn: Conn::new(Stream::Pipe(Pipe { end: theirs, reader: None, failed: Some(failed) }), Instant::now()), answer: out, end: at, length, chunked: false, rate: if buffered { rate } else { 0 }, started: crate::clock::tick_instant(), wait: None, keep: false, home: None, held: None, trailers: None, slot: None, sizes, coder: None, to: Some(("fastcgi", addr, String::new())), store, raw: Some(raw) };
         return seen.on(Response { status, ctype: ctype.map(Into::into), headers: kept, upstream: headers, rest: Some(Box::new(rest)), unbuffered: !buffered, fastcgi: true, ..Response::default() });
     }
-    let short = length.filter(|n| *n > body.len());
+    let short = length.filter(|n| *n > body.len() && r.method != "HEAD");
     if stalled && r.method != "HEAD" { log_at(level, r, "error", &format!("{TIMED_OUT} while reading upstream"), &url); }
     match length {
         Some(n) if body.len() > n => { body.truncate(n); log_at(level, r, "warn", &format!("{MORE} while reading upstream"), &url) }
@@ -2774,6 +2791,10 @@ async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
             }
         }
     }
+}
+
+fn header_room(size: usize, held: usize, chunk: usize) -> usize {
+    size.saturating_sub(held).min(chunk)
 }
 
 fn fastcgi_sizes(level: &Level, buffered: bool) -> Result<Sizes, usize> {
@@ -6071,6 +6092,14 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn fastcgi_header_reads_stop_at_the_buffer_size() {
+        assert_eq!(header_room(4096, 0, 16384), 4096);
+        assert_eq!(header_room(4096, 4000, 16384), 96);
+        assert_eq!(header_room(4096, 4096, 16384), 0);
+        assert_eq!(header_room(65536, 100, 16384), 16384);
+    }
+
+    #[test]
     fn fastcgi_stdout_is_passed_on_until_the_request_ends() {
         let mut records = Vec::new();
         crate::fastcgi::record(crate::fastcgi::STDOUT, b"ab", &mut records);
@@ -7039,7 +7068,7 @@ pub(crate) mod tests {
             }
             let mut out = Vec::new();
             crate::fastcgi::record(crate::fastcgi::STDOUT, format!("Content-Type: text/plain\nX-Big: {}\n\n", "h".repeat(2000)).as_bytes(), &mut out);
-            crate::fastcgi::record(crate::fastcgi::STDOUT, &[b'x'; 10000], &mut out);
+            crate::fastcgi::record(crate::fastcgi::STDOUT, &[b'x'; 30000], &mut out);
             crate::fastcgi::record(crate::fastcgi::END_REQUEST, &[0; 8], &mut out);
             s.write_all(&out).unwrap();
         });
