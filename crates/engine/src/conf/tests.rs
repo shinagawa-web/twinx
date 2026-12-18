@@ -433,3 +433,19 @@ fn json_set_source_and_path_keys_follow_nginx_1_31() {
     let n = with(at_minor("1.31"), || checked_alone(&http("json_set $v $arg_data a;")).1);
     assert!(n.iter().any(|n| n.contains("\"json_set\" is accepted by nginx; twinx's server does not run it")), "{n:?}");
 }
+
+#[test]
+fn stream_proxy_ssl_alpn_is_checked_from_1_31() {
+    use crate::nginx_version::with;
+    let stream = |line: &str| format!("events {{}} stream {{ server {{ listen 8080; proxy_pass 127.0.0.1:1; proxy_ssl on; {line} }} }}");
+    let error = |minor: &str, conf: &str| with(at_minor(minor), || checked_alone(conf).0.err());
+    let notes = |minor: &str, conf: &str| with(at_minor(minor), || checked_alone(conf).1);
+    let long = "a".repeat(256);
+    assert_eq!(error("1.31", &stream("proxy_ssl_alpn h2 http/1.1;")), None);
+    assert!(notes("1.31", &stream("proxy_ssl_alpn h2;")).iter().any(|n| n.contains("twinx's server does not send it")));
+    assert_eq!(error("1.31", &stream(&format!("proxy_ssl_alpn {};", "a".repeat(255)))), None);
+    assert_eq!(error("1.31", &stream(&format!("proxy_ssl_alpn h2 {long};"))), Some("\"proxy_ssl_alpn\" directive protocol too long in t.conf:1".into()));
+    assert_eq!(error("1.31", &stream(&format!("proxy_ssl_alpn ${long};"))).filter(|e| e.contains("too long")), None);
+    assert_eq!(error("1.31", &stream("proxy_ssl_alpn h2; proxy_ssl_alpn h2;")), Some("\"proxy_ssl_alpn\" directive is duplicate in t.conf:1".into()));
+    assert_eq!(error("1.30", &stream("proxy_ssl_alpn h2;")), Some("unknown directive \"proxy_ssl_alpn\" in t.conf:1".into()));
+}

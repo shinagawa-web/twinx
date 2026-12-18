@@ -352,6 +352,7 @@ pub const MOD_DIRECTIVES: &[Spec] = &[
     ("proxy_ssl_conf_command", SSM, 2, 2, false),
     ("proxy_ssl_server_name", SSM, 1, 1, false),
     ("proxy_ssl_name", SSM, 1, 1, false),
+    ("proxy_ssl_alpn", SSM, 1, usize::MAX, false),
     ("proxy_ssl_verify", SSM, 1, 1, false),
     ("proxy_ssl_ciphers", SSM, 1, 1, false),
     ("proxy_ssl_protocols", SSM, 1, usize::MAX, false),
