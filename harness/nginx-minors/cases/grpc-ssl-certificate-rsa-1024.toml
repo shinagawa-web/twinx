@@ -1,0 +1,48 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        location / {
+            grpc_pass grpcs://127.0.0.1:8443;
+            grpc_ssl_certificate /etc/nginx/case/grpc-ssl-certificate-rsa-1024/cert.pem;
+            grpc_ssl_certificate_key /etc/nginx/case/grpc-ssl-certificate-rsa-1024/key.pem;
+        }
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/grpc-ssl-certificate-rsa-1024/cert.pem" = '''
+-----BEGIN CERTIFICATE-----
+MIIB5TCCAU6gAwIBAgIUNavvW2v4z4Syq9WsyQgvBw0E4AMwDQYJKoZIhvcNAQEL
+BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIxODExMTA0NVoYDzIxMjYx
+MTI0MTExMDQ1WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwgZ8wDQYJKoZIhvcNAQEB
+BQADgY0AMIGJAoGBALXOVRrClx0ZUf4sTYewW3PM+g3lFlUOLQnF1ei84hjkpL+U
+Q/f0cNYC3aUhdeqomQTg1TfxezVDVyIfsgWMKV0KSDRe3oBhrwW4NkIEEuIvQI6+
+xLnY470PCNTo6HUZ48j33mqVcfCXHlwhDxJWHmkDvjirKChOldfAsKIFR8hLAgMB
+AAGjMjAwMB0GA1UdDgQWBBQe8iLYXvHmcdCl1DVF7CYRUR+o3DAPBgNVHRMBAf8E
+BTADAQH/MA0GCSqGSIb3DQEBCwUAA4GBAHc1cFJ0nFxy+wma9HPe+J6nFV8iPdcI
+m538D4AmKzc+DqLeFi9zC8w4MBQ7qZf3sr9aZDTru2qjW2GsNZCq3cGO13IY46ee
+oERrjXBTQA/UE8Q8PXrnJeD0D04PuZSmh0ZXrrCuFFpHBM/SUZNBkwR07i9JO5dG
+fLjMz4De7oBg
+-----END CERTIFICATE-----
+'''
+"/etc/nginx/case/grpc-ssl-certificate-rsa-1024/key.pem" = '''
+-----BEGIN PRIVATE KEY-----
+MIICeAIBADANBgkqhkiG9w0BAQEFAASCAmIwggJeAgEAAoGBALXOVRrClx0ZUf4s
+TYewW3PM+g3lFlUOLQnF1ei84hjkpL+UQ/f0cNYC3aUhdeqomQTg1TfxezVDVyIf
+sgWMKV0KSDRe3oBhrwW4NkIEEuIvQI6+xLnY470PCNTo6HUZ48j33mqVcfCXHlwh
+DxJWHmkDvjirKChOldfAsKIFR8hLAgMBAAECgYEAqDDS8Ke2jtf+z4qCyxWu9Sla
+54HYsCUmK1VXeDFNZcQYWZe7bWc4//O0wvB6mvUQYr/w4QlId1TuBgaWdaVeGUIw
+tZCocTPlcdpHTVVn3bRcnT2NcV62funIkp1CTRsdgSnjPcpZQpmZpqu4mPO7LDvI
+L8MCL07ccZAmLLA8nakCQQDiDJZJXnvzjq7qL9sNFLeM7IWkl/7bEs67s2Kt4/o0
++yXpnWUyfF977B9voD04hA22PFB0vhcMCEM7XCxfKy/3AkEAzeUNBZX3R7qyz+UW
+ztdXUZ2e+/B/ihW7e37F/bRQ84hV32vvRovmxEXXLkaLMD132taBPF0plLAxkPsK
+3ee9TQJAJuur5K4UAXeLvl7HBJWQlP8Uc6aIBwhR+BeG4hHivsSPXo3vIqYvepLJ
+Rtr8L4LtKXdxEui35yZ1DP9t1GUHOQJBAJBeWCgfhFk+Vt0hFEIKioaG0BB2DOfE
+30XzmV6QjeaFJTlY1FkSBch/9CbVfglgQGco20t5Q4unk8nFzVPVh00CQQDIk0gt
+21pglsfx+5ukxB756ceGJ3EcHZx0TsO/btGD0XFOg7uXW6FLvN6yvDsGbxzgF0Yk
+ik/f3hlfgPRcVtrJ
+-----END PRIVATE KEY-----
+'''
