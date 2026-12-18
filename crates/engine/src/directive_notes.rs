@@ -1,6 +1,5 @@
 use crate::directive_checks::{NOT_BUILT, nginx_has};
 use crate::lua_directives::LUA_DIRECTIVES;
-use crate::nginx_directives::NGINX_DIRECTIVES;
 
 pub fn unimplemented_note(name: &str) -> String {
     if nginx_has(name) {
@@ -50,7 +49,7 @@ const LACKS: &[(&[&str], &str)] = &[
 
 pub fn close_match(name: &str) -> Option<&'static str> {
     let most = if name.len() <= 6 { 1 } else { 2 };
-    NGINX_DIRECTIVES.iter()
+    crate::nginx_version::directives().iter()
         .map(|d| d.name)
         .filter(|n| n.len().abs_diff(name.len()) <= most && !NOT_BUILT.contains(n))
         .map(|n| (edit_distance(name, n), n))

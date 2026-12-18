@@ -1,4 +1,5 @@
-use crate::nginx_directives::{Args, Context, Directive, NGINX_DIRECTIVES};
+use crate::nginx_directives::{Args, Context, Directive};
+use crate::nginx_version::directives;
 
 pub const NOT_BUILT: &[&str] = &[
     "acceptex_read", "degradation", "degrade", "devpoll_changes", "devpoll_events", "eventport_events", "iocp_threads",
@@ -6,11 +7,11 @@ pub const NOT_BUILT: &[&str] = &[
 ];
 
 pub fn nginx_has(name: &str) -> bool {
-    !NOT_BUILT.contains(&name) && NGINX_DIRECTIVES.binary_search_by(|d| d.name.cmp(name)).is_ok()
+    !NOT_BUILT.contains(&name) && directives().binary_search_by(|d| d.name.cmp(name)).is_ok()
 }
 
 pub fn nginx_named(name: &str) -> impl Iterator<Item = &'static Directive> + '_ {
-    NGINX_DIRECTIVES.iter().filter(move |d| d.name == name && !NOT_BUILT.contains(&name))
+    directives().iter().filter(move |d| d.name == name && !NOT_BUILT.contains(&name))
 }
 
 pub fn takes(args: Args, n: usize) -> bool {
@@ -79,6 +80,7 @@ pub fn nginx_refusal(name: &str, ctx: Option<Context>, n: usize, block: Option<b
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nginx_version::VERSIONS;
 
     #[test]
     fn takes_follows_nginx_argument_types() {
@@ -119,10 +121,12 @@ mod tests {
 
     #[test]
     fn same_named_commands_never_share_a_context() {
-        for (i, a) in NGINX_DIRECTIVES.iter().enumerate() {
-            for b in NGINX_DIRECTIVES[i + 1..].iter().take_while(|b| b.name == a.name) {
-                assert!(!a.contexts.iter().any(|c| *c == Context::Any || b.contexts.contains(c)), "{}", a.name);
-                assert!(!b.contexts.contains(&Context::Any), "{}", a.name);
+        for all in VERSIONS.iter().map(|v| v.directives) {
+            for (i, a) in all.iter().enumerate() {
+                for b in all[i + 1..].iter().take_while(|b| b.name == a.name) {
+                    assert!(!a.contexts.iter().any(|c| *c == Context::Any || b.contexts.contains(c)), "{}", a.name);
+                    assert!(!b.contexts.contains(&Context::Any), "{}", a.name);
+                }
             }
         }
     }

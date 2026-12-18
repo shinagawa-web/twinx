@@ -28,6 +28,7 @@ pub mod mail;
 pub mod map;
 pub mod nginx_directives;
 pub mod nginx_variables;
+pub mod nginx_version;
 pub mod ocsp;
 pub mod ofc;
 pub mod pass;

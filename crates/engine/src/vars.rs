@@ -35,7 +35,7 @@ pub fn add_set(set: &mut Vec<String>, user: &[String], captures: &[String], name
 }
 
 pub fn nginx_has(name: &str, protocol: &str) -> bool {
-    crate::nginx_variables::NGINX_VARIABLES.iter().filter(|v| v.protocol == protocol)
+    crate::nginx_version::variables().iter().filter(|v| v.protocol == protocol)
         .any(|v| if v.prefix { name.starts_with(v.name) } else { v.name == name })
 }
 

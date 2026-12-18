@@ -10,6 +10,7 @@ use twinx_engine::explain::{self, Ask, Chosen, Setting};
 use twinx_engine::host::Host;
 use twinx_engine::nginx_directives::{Args, Context, NGINX_DIRECTIVES};
 use twinx_engine::nginx_variables::NGINX_VARIABLES;
+use twinx_engine::nginx_version::{self, NginxVersion};
 use twinx_engine::report::{self, Analysis, Said};
 use wasm_bindgen::prelude::*;
 
@@ -117,22 +118,22 @@ extern "C" {
 }
 
 #[wasm_bindgen(unchecked_return_type = "ParseAnswer")]
-pub fn parse(#[wasm_bindgen(unchecked_param_type = "Files")] files: JsValue, main: &str) -> JsValue {
+pub fn parse(#[wasm_bindgen(unchecked_param_type = "Files")] files: JsValue, main: &str, nginx: Option<String>) -> JsValue {
     let text = json_stringify(&files).as_string().unwrap_or_default();
-    json_parse(&parse_json(&text, main))
+    json_parse(&at_nginx(nginx.as_deref(), || parse_json(&text, main)))
 }
 
 #[wasm_bindgen(unchecked_return_type = "CheckAnswer")]
-pub fn check(#[wasm_bindgen(unchecked_param_type = "Files")] files: JsValue, main: &str) -> JsValue {
+pub fn check(#[wasm_bindgen(unchecked_param_type = "Files")] files: JsValue, main: &str, nginx: Option<String>) -> JsValue {
     let text = json_stringify(&files).as_string().unwrap_or_default();
-    json_parse(&check_json(&text, main))
+    json_parse(&at_nginx(nginx.as_deref(), || check_json(&text, main)))
 }
 
 #[wasm_bindgen(unchecked_return_type = "ExplainAnswer")]
-pub fn explain(#[wasm_bindgen(unchecked_param_type = "Files")] files: JsValue, main: &str, #[wasm_bindgen(unchecked_param_type = "ExplainRequest")] request: JsValue) -> JsValue {
+pub fn explain(#[wasm_bindgen(unchecked_param_type = "Files")] files: JsValue, main: &str, #[wasm_bindgen(unchecked_param_type = "ExplainRequest")] request: JsValue, nginx: Option<String>) -> JsValue {
     let text = json_stringify(&files).as_string().unwrap_or_default();
     let request = json_stringify_any(&request).ok().and_then(|v| v.as_string()).unwrap_or_default();
-    json_parse(&explain_json(&text, main, &request))
+    json_parse(&at_nginx(nginx.as_deref(), || explain_json(&text, main, &request)))
 }
 
 #[wasm_bindgen(unchecked_return_type = "NginxDirective[]")]
@@ -668,6 +669,13 @@ pub fn variables_json() -> String {
     format!("[{}]", rows.join(","))
 }
 
+pub fn at_nginx(version: Option<&str>, answer: impl FnOnce() -> String) -> String {
+    match version.map(NginxVersion::find).transpose() {
+        Ok(chosen) => nginx_version::with(chosen, answer),
+        Err(e) => error_json(&e),
+    }
+}
+
 pub fn engine_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
@@ -987,5 +995,16 @@ mod tests {
         assert!(json.contains(r#"{"name":"worker_processes","module":"ngx_core_module","contexts":["main"],"#));
         assert!(json.contains(r#"{"name":"include","module":"ngx_conf_module","contexts":["any"],"#));
         assert!(!json.contains("Http"));
+    }
+
+    #[test]
+    fn answers_follow_the_given_nginx_version() {
+        let conf = r#"{"m":"events { }\nhttp {\nserver {\nssl on;\n}\n}"}"#;
+        let refused = answer("null", r#"{"message":"unknown directive \"ssl\"; it was removed in nginx 1.25.1, \"listen ... ssl\" replaces it","file":"m","line":4}"#, true);
+        assert_eq!(at_nginx(None, || check_json(conf, "m")), refused);
+        assert_eq!(at_nginx(Some("1.30"), || check_json(conf, "m")), refused);
+        assert_eq!(at_nginx(Some("1.18"), || check_json(conf, "m")), answer("null", r#"{"message":"\"ssl\" directive is not implemented by twinx","file":"m","line":4}"#, false));
+        assert_eq!(at_nginx(Some("1.99"), || check_json(conf, "m")), r#"{"error":{"message":"unknown nginx version \"1.99\"","file":null,"line":null}}"#);
+        assert_eq!(version_json(), format!(r#"{{"engine":"{}","nginx":"1.30.6"}}"#, engine_version()));
     }
 }

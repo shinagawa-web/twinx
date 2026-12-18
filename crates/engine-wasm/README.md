@@ -11,6 +11,12 @@ const answer = check({ "nginx.conf": text, "conf.d/site.conf": site }, "nginx.co
 
 `files` maps paths to text, and the second argument names the main file. `include` is looked up in `files`, relative to the directory of the main file.
 
+`parse`, `check` and `explain` take an nginx version as an optional last argument, such as `"1.22"` (a patch number is ignored), from 1.18 to 1.31. It decides which directives and variables exist, where they are allowed and how many arguments they take. Left out, or `"1.30"`, it is nginx 1.30.6, the version `version()` names; any other value answers with an `error` such as `unknown nginx version "1.99"`.
+
+```js
+const old = check({ "nginx.conf": text }, "nginx.conf", "1.18");
+```
+
 ## The answer of `check`
 
 | Field | Holds |
