@@ -9,8 +9,15 @@ pub fn twinx_has(name: &str) -> bool {
 }
 
 pub fn in_version(name: &str) -> bool {
-    (name != "ssl" || crate::nginx_version::before("1.25")) && (!name.starts_with("spdy_") || crate::nginx_version::before("1.19"))
+    match name {
+        "ssl" => crate::nginx_version::before("1.25"),
+        _ if name.starts_with("spdy_") => crate::nginx_version::before("1.19"),
+        _ if SINCE_1_31.contains(&name) => crate::nginx_version::since("1.31"),
+        _ => true,
+    }
 }
+
+pub const SINCE_1_31: &[&str] = &["least_time"];
 
 pub const TWINX_DIRECTIVES: &[TwinxDirective] = &[
     ("daemon", &[Main], 1, 1, false),
@@ -130,6 +137,7 @@ pub const TWINX_DIRECTIVES: &[TwinxDirective] = &[
     ("hash", &[HttpUpstream, StreamUpstream], 1, 2, false),
     ("sticky", &[HttpUpstream], 2, MANY, false),
     ("least_conn", &[HttpUpstream, StreamUpstream], 0, 0, false),
+    ("least_time", &[HttpUpstream, StreamUpstream], 1, 2, false),
     ("random", &[HttpUpstream, StreamUpstream], 0, 2, false),
     ("zone", &[HttpUpstream, StreamUpstream], 1, 2, false),
     ("listen", &[HttpServer], 1, MANY, false),

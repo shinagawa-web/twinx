@@ -489,6 +489,7 @@ pub enum GroupLoad {
 
 pub fn stream_upstream_block(host: &dyn Host, d: &Directive, names: &[String], zones: &mut HashMap<String, u64>, notes: &mut crate::config::Notes, resolver: &mut dyn FnMut(&Directive) -> Result<(), String>) -> Result<StreamUpstream, String> {
     let inner = d.block.as_deref().unwrap_or_default();
+    super::upstream::least_time(inner, true, notes)?;
     let mut upstream = StreamUpstream { name: d.args[0].clone(), ..StreamUpstream::default() };
     let mut hashed = false;
     for (i, e) in inner.iter().enumerate() {

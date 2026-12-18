@@ -336,3 +336,26 @@ fn proxy_protocol_v2_is_a_value_from_1_31() {
     assert_eq!(with(at_minor("1.31"), || pp("OFF")), Ok(false));
     assert_eq!(with(at_minor("1.31"), || pp("v1")), Err("invalid value \"v1\"".into()));
 }
+
+#[test]
+fn least_time_is_checked_from_1_31() {
+    use crate::nginx_version::with;
+    let http = |line: &str| format!("events {{}} http {{ upstream u {{ {line} server 127.0.0.1:1; }} server {{ listen 8080; location / {{ proxy_pass http://u; }} }} }}");
+    let stream = |line: &str| format!("events {{}} stream {{ upstream u {{ {line} server 127.0.0.1:1; }} server {{ listen 8080; proxy_pass u; }} }}");
+    let error = |minor: &str, conf: &str| with(at_minor(minor), || checked_alone(conf).0.err());
+    let notes = |minor: &str, conf: &str| with(at_minor(minor), || checked_alone(conf).1);
+    let warnings = |minor: &str, conf: &str| with(at_minor(minor), || checked_alone(conf).0.map(|c| c.warnings).unwrap_or_default());
+    let n = notes("1.31", &http("least_time header;"));
+    assert!(n.iter().any(|n| n.contains("twinx's server does not run it")), "{n:?}");
+    assert_eq!(error("1.31", &http("least_time header;")), None);
+    assert_eq!(error("1.31", &http("least_time last_byte inflight;")), None);
+    assert_eq!(error("1.31", &http("least_time connect;")), Some("invalid value \"connect\" in t.conf:1".into()));
+    assert_eq!(error("1.31", &http("least_time header always;")), Some("invalid parameter \"always\" in t.conf:1".into()));
+    assert_eq!(error("1.31", &http("least_time header; least_time header;")), Some("\"least_time\" directive is duplicate in t.conf:1".into()));
+    assert!(warnings("1.31", &http("least_conn; least_time header;")).iter().any(|n| n.contains("load balancing method redefined")));
+    assert!(warnings("1.31", &stream("least_conn; least_time connect;")).iter().any(|n| n.contains("load balancing method redefined")));
+    assert_eq!(error("1.30", &http("least_time connect;")), Some("unknown directive \"least_time\" in t.conf:1".into()));
+    assert_eq!(error("1.31", &stream("least_time first_byte inflight;")), None);
+    assert_eq!(error("1.31", &stream("least_time header;")), Some("invalid value \"header\" in t.conf:1".into()));
+    assert_eq!(error("1.30", &stream("least_time header;")), Some("unknown directive \"least_time\" in t.conf:1".into()));
+}

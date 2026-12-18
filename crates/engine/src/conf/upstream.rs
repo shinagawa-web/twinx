@@ -128,13 +128,30 @@ pub fn apply_hash(host: &dyn Host, up: &mut HttpUpstream, names: &crate::vars::N
 
 pub fn balancing_redefined(block: &[Directive], stream: bool) -> Vec<String> {
     let methods: &[&str] = if stream { &["hash", "least_conn", "random"] } else { &["ip_hash", "hash", "least_conn", "random", "sticky"] };
+    let least_time = crate::nginx_version::since("1.31");
     let mut set = false;
     let mut warnings = Vec::new();
-    for d in block.iter().filter(|d| methods.contains(&d.name.as_str())) {
+    for d in block.iter().filter(|d| methods.contains(&d.name.as_str()) || least_time && d.name == "least_time") {
         if set && d.name != "sticky" { warnings.push(format!("load balancing method redefined in {}", d.at)) }
         set = true;
     }
     warnings
+}
+
+pub fn least_time(block: &[Directive], stream: bool, notes: &mut crate::config::Notes) -> Result<(), String> {
+    if !crate::nginx_version::since("1.31") {
+        return block.iter().find(|d| d.name == "least_time").map_or(Ok(()), |d| Err(format!("unknown directive \"least_time\" in {}", d.at)))
+    }
+    let modes: &[&str] = if stream { &["connect", "first_byte", "last_byte"] } else { &["header", "last_byte"] };
+    let mut seen = false;
+    for d in block.iter().filter(|d| d.name == "least_time") {
+        if let Some(a) = d.args.get(1).filter(|a| *a != "inflight") { return Err(format!("invalid parameter \"{a}\" in {}", d.at)) }
+        if seen { return Err(format!("\"least_time\" directive is duplicate in {}", d.at)) }
+        if let Some(a) = d.args.first().filter(|a| !modes.contains(&a.as_str())) { return Err(format!("invalid value \"{a}\" in {}", d.at)) }
+        seen = true;
+        notes.note(&d.at, "\"least_time\" is accepted by nginx; twinx's server does not run it".into());
+    }
+    Ok(())
 }
 
 pub fn serverless<'a>(upstream: &HttpUpstream, d: &'a Directive) -> Option<(String, &'a str)> {
@@ -145,6 +162,7 @@ pub fn serverless<'a>(upstream: &HttpUpstream, d: &'a Directive) -> Option<(Stri
 pub fn http_upstream(host: &dyn Host, d: &Directive, notes: &mut crate::config::Notes, names_noted: bool) -> Result<HttpUpstream, String> {
     let block = d.block.as_deref().unwrap_or_default();
     let mut upstream = HttpUpstream { name: d.args[0].clone(), ..HttpUpstream::default() };
+    least_time(block, false, notes)?;
     for (i, s) in block.iter().enumerate().filter(|(_, s)| s.name == "server") {
         let (found, p) = http_peer(host, &s.args, names_noted).map_err(|e| format!("{e} in {}", s.at))?;
         if p.backup && block[..i].iter().any(|b| b.name == "hash" || b.name == "random") { return Err(format!("balancing method does not support parameter \"backup\" in {}", s.at)) }
