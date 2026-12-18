@@ -543,7 +543,7 @@ pub(crate) struct Origin {
     pub number: u64,
     pub made: usize,
     pub length: usize,
-    pub reading: Option<Box<dyn FnOnce(Reading, Duration, usize, bool)>>,
+    pub reading: Option<Box<dyn FnOnce(Reading, Duration, usize, bool) -> Option<Box<dyn FnOnce()>>>>,
     pub held: Arc<std::sync::Mutex<Vec<crate::limit::Held>>>,
     pub refuse: Option<u16>,
 }
@@ -679,7 +679,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         let expect = header(&r, "expect").is_some_and(|e| e.eq_ignore_ascii_case("100-continue"));
         if framing.is_ok() && expect && http11(&r.line) { write_all(&mut stream, b"HTTP/1.1 100 Continue\r\n\r\n", send_timeout(level)).await; }
         let reading = if !(reads_body(level, &server.level.script) || r.method == "PUT" && level.dav_methods & 1 != 0) { Reading::Discarded } else if !mirrored(level) && (level.proxy.is_some() && (level.grpc || streams_body(level, (level.scgi || level.uwsgi) && matches!(framing, Ok(None)))) || level.fastcgi.is_some() && !level.fastcgi_request_buffering) { Reading::Unbuffered } else { Reading::Buffered };
-        if framing.is_ok() { if let Some(tell) = origin.as_mut().and_then(|o| o.reading.take()) { tell(reading, level.client_body_timeout, level.http2_chunk_size, level.limit_req.is_empty() && level.auth_request.is_none()); } }
+        let mut widen = framing.as_ref().ok().and_then(|_| origin.as_mut()?.reading.take()).and_then(|tell| tell(reading, level.client_body_timeout, level.http2_chunk_size, level.limit_req.is_empty() && level.auth_request.is_none()));
         let discarded = origin.is_some() && reading == Reading::Discarded;
         let late = origin.is_none() && reading == Reading::Discarded;
         let limited = framing.is_ok_and(|n| origin.is_some() && matches!(take_body(&buf, n, level.max_body), Ok(None))) && preaccess(server, found, &r, &stream).await;
@@ -710,6 +710,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
                 Ok(())
             }
             Ok(length) => {
+                if let Some(widen) = widen.take() { widen(); }
                 room = if origin.is_some() { u32::MAX } else {
                     let room = room as usize;
                     u32::try_from(in_memory(level.body_buffer, length.is_none(), buf.len().min(room), room)).unwrap_or(u32::MAX)

@@ -54,7 +54,7 @@ pub(crate) enum Ended { Whole(Fields), Cut }
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Part { pub hints: Vec<Vec<u8>>, pub head: Option<(Vec<u8>, bool)>, pub data: Vec<u8>, pub ended: Option<Ended> }
 pub(crate) type Encode = fn(u16, &[(&[u8], &[u8])]) -> Vec<u8>;
-enum Told { Reading(Reading, Duration, usize, bool), Answer(Part), Taken }
+enum Told { Reading(Reading, Duration, usize, bool), Widen, Answer(Part), Taken }
 
 static STATIC: [(&str, &str); 61] = [
     (":authority", ""), (":method", "GET"), (":method", "POST"), (":path", "/"),
@@ -397,6 +397,7 @@ struct Open {
     number: u64, exchange: u32, block: usize,
     early: Option<bool>,
     at_once: bool,
+    widened: bool,
     chunk: usize,
     body_timeout: Duration,
     heard: Option<Instant>,
@@ -620,14 +621,20 @@ impl Connection {
         if !s.ended && grant >= more { frame(&mut self.out, WINDOW_UPDATE, 0, sid, &(grant as u32).to_be_bytes()); s.recv += grant; }
     }
 
-    fn target(s: &Open) -> i64 { if s.reading == Some(Reading::Buffered) { MAX_WINDOW } else { PREREAD } }
+    fn target(s: &Open) -> i64 { if s.reading == Some(Reading::Buffered) && s.widened { MAX_WINDOW } else { PREREAD } }
 
     fn reading(&mut self, sid: u32, reading: Reading, at_once: bool) {
         let Some(s) = self.streams.get_mut(&sid) else { return };
         s.reading = Some(reading);
         if s.recv < 0 && !(reading == Reading::Buffered && at_once) { return self.rst(sid, FLOW_CONTROL_ERROR) }
         match s.early.take() { Some(_) if reading == Reading::Discarded => s.ended = false, Some(true) => return self.rst(sid, STREAM_CLOSED), _ => {} }
-        if reading == Reading::Discarded { return }
+        if reading == Reading::Discarded || reading == Reading::Buffered && !at_once { return }
+        self.widen(sid);
+    }
+
+    fn widen(&mut self, sid: u32) {
+        let Some(s) = self.streams.get_mut(&sid).filter(|s| s.reading.is_some_and(|r| r != Reading::Discarded) && !s.widened) else { return };
+        s.widened = true;
         let to = Self::target(s) - s.queued;
         if !s.ended && s.recv < to { frame(&mut self.out, WINDOW_UPDATE, 0, sid, &((to - s.recv).min(MAX_WINDOW) as u32).to_be_bytes()); s.recv = to.min(s.recv + MAX_WINDOW); }
     }
@@ -696,6 +703,7 @@ impl Connection {
                 if let Some(s) = self.streams.get_mut(&sid) { (s.chunk, s.body_timeout, s.heard) = (chunk, timeout, (!s.ended && r != Reading::Discarded).then(Instant::now)); }
                 self.reading(sid, r, at_once)
             }
+            Told::Widen => self.widen(sid),
             Told::Answer(part) => self.answer(sid, part),
             Told::Taken => self.taken(sid),
         }
@@ -772,7 +780,7 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
             };
             let (tx, config, addrs, number) = (tx.clone(), config.clone(), addrs.clone(), s.exchange);
             let told = tx.clone();
-            let origin = Origin { connected: c.started, number: s.number, made, length: s.block, reading: Some(Box::new(move |r, timeout, chunk, at_once| { let _ = told.send((sid, number, Told::Reading(r, timeout, chunk, at_once))); })), held: s.held.clone(), refuse: None };
+            let origin = Origin { connected: c.started, number: s.number, made, length: s.block, reading: Some(Box::new(move |r, timeout, chunk, at_once| { let _ = told.send((sid, number, Told::Reading(r, timeout, chunk, at_once))); Some(Box::new(move || { let _ = told.send((sid, number, Told::Widen)); }) as Box<dyn FnOnce()>) })), held: s.held.clone(), refuse: None };
             let (taken, sent) = watch::channel(0);
             s.taken = Some(taken);
             let taken = tx.clone();
@@ -2835,6 +2843,30 @@ mod tests {
         c.answer(1, Part { hints: Vec::new(), head: Some((header_block(204, &[], false), false)), data: Vec::new(), ended: Some(Ended::Whole(Vec::new())) });
         c.send_data();
         assert!(c.out.ends_with(&[0, 0, 4, RST_STREAM, 0, 0, 0, 0, 1, 0, 0, 0, 0]) && c.streams.is_empty());
+    }
+
+    #[test]
+    fn buffered_body_windows_open_when_the_body_is_read() {
+        let open = || {
+            let mut c = connection();
+            let mut buf = Vec::new();
+            frame(&mut buf, HEADERS, END_HEADERS, 1, &[0x83, 0x86, 0x84, 0x41, 0x01, b'h']);
+            frame(&mut buf, DATA, 0, 1, &[0; 1000]);
+            assert_eq!(c.read(&mut buf), Ok(()));
+            c.out.clear();
+            c.reading(1, Reading::Buffered, false);
+            assert!(c.out.is_empty());
+            c
+        };
+        let mut c = open();
+        c.hold((1, 0, Told::Widen));
+        assert_eq!(c.out, [&[0, 0, 4, WINDOW_UPDATE, 0, 0, 0, 0, 1][..], &((MAX_WINDOW - PREREAD) as u32).to_be_bytes()].concat());
+        c.out.clear();
+        c.hold((1, 0, Told::Widen));
+        assert!(c.out.is_empty());
+        let mut c = open();
+        assert_eq!(c.data(0, 1, &vec![0; PREREAD as usize]), Ok(()));
+        assert!(c.streams.is_empty() && c.out.ends_with(&FLOW_CONTROL_ERROR.to_be_bytes()));
     }
 
     #[test]
