@@ -1265,33 +1265,84 @@ struct Raw { came: Arc<std::sync::atomic::AtomicU64>, before: u64, start: Instan
 struct Rest { conn: Conn, answer: Vec<u8>, end: usize, length: Option<usize>, chunked: bool, rate: u64, started: Instant, wait: Option<Duration>, keep: bool, home: Option<(Arc<Upstream>, Addr, usize)>, held: Option<Held>, trailers: Option<Trailers>, slot: Option<crate::h2::Slot>, sizes: Result<Sizes, usize>, coder: Option<Box<Coder>>, to: Option<(&'static str, Addr, String)>, store: Option<Box<Store>>, raw: Option<Raw> }
 
 #[derive(Debug)]
-struct Store { file: Option<Box<StoreFile>>, zone: Option<Arc<crate::cache::Zone>>, keys: (String, String), head: (u16, Option<String>, Vec<(String, String)>), told: (Option<usize>, Option<String>, Vec<(String, String)>), times: (i64, i64, i64), vary: (Vec<String>, Vec<(String, String)>), raw: Vec<u8>, lock: Option<crate::cache::Held>, temp: Option<crate::cache::Temp> }
+struct Store { file: Option<Box<StoreFile>>, zone: Option<Arc<crate::cache::Zone>>, keys: (String, String), head: (u16, Option<String>, Vec<(String, String)>), told: (Option<usize>, Option<String>, Vec<(String, String)>), times: (i64, i64, i64), vary: (Vec<String>, Vec<(String, String)>), raw: Kept, lock: Option<crate::cache::Held>, temp: Option<crate::cache::Temp> }
+
+#[derive(Debug, Default)]
+struct Kept { body: Option<Body>, data: Vec<u8>, file: Option<Spooled>, seen: usize, failed: bool, ended: bool }
+
+#[derive(Debug)]
+struct Spooled(std::fs::File, Option<PathBuf>);
+
+impl Drop for Spooled {
+    fn drop(&mut self) {
+        if let Some(path) = self.1.take() { let _ = std::fs::remove_file(path); }
+    }
+}
 
 #[derive(Debug)]
 struct StoreFile { path: PathBuf, temp: (PathBuf, Vec<usize>), access: u32, mtime: Option<i64> }
 
 impl StoreFile {
-    fn put(&self, body: &[u8]) -> std::io::Result<()> {
-        let (mut file, temp) = crate::spool::open_new(&self.temp.0, &self.temp.1).map_err(std::io::Error::other)?;
-        let written = file.write_all(body).and_then(|()| { drop(file); crate::dav::chmod(&temp, self.access) })
+    fn open(&self) -> std::io::Result<Spooled> {
+        crate::spool::open_new(&self.temp.0, &self.temp.1).map(|(file, temp)| Spooled(file, Some(temp))).map_err(std::io::Error::other)
+    }
+
+    fn place(&self, spooled: Spooled) -> std::io::Result<()> {
+        let mut spooled = spooled;
+        let temp = spooled.1.take().unwrap_or_default();
+        drop(spooled);
+        let placed = crate::dav::chmod(&temp, self.access)
             .and_then(|()| { if let Some(t) = self.mtime { let _ = crate::dav::set_mtime(&temp, t); } crate::dav::rename(&temp, &self.path, self.access, true).map_err(|e| e.1) });
-        if written.is_err() { let _ = std::fs::remove_file(&temp); }
-        written
+        if placed.is_err() { let _ = std::fs::remove_file(&temp); }
+        placed
+    }
+}
+
+impl Kept {
+    fn take(&mut self, piece: &[u8], to: Option<&StoreFile>) -> Came {
+        self.seen += piece.len();
+        let Some(body) = self.body.as_mut() else { return Came::More };
+        let came = body.take(piece, &mut self.data);
+        self.ended |= came != Came::More;
+        let Some(to) = to.filter(|_| !self.failed && !self.data.is_empty()) else { return came };
+        if self.file.is_none() {
+            match to.open() { Ok(f) => self.file = Some(f), Err(_) => self.failed = true }
+        }
+        if let Some(f) = self.file.as_mut() { self.failed |= f.0.write_all(&self.data).is_err(); }
+        self.data.clear();
+        came
+    }
+
+    fn more(&self) -> bool {
+        self.body.is_some() && !self.ended
+    }
+
+    fn cut(&self, failed: bool) -> bool {
+        self.body.as_ref().is_none_or(|b| b.cut(failed))
     }
 }
 
 impl Store {
     fn file(file: StoreFile) -> Self {
-        Store { file: Some(Box::new(file)), zone: None, keys: Default::default(), head: Default::default(), told: Default::default(), times: Default::default(), vary: Default::default(), raw: Vec::new(), lock: None, temp: None }
+        Store { file: Some(Box::new(file)), zone: None, keys: Default::default(), head: Default::default(), told: Default::default(), times: Default::default(), vary: Default::default(), raw: Kept::default(), lock: None, temp: None }
     }
 
-    fn put(self, body: Vec<u8>) {
+    fn put_body(mut self, body: Vec<u8>) {
+        self.raw.body = Some(Body::new(None, false));
+        self.keep(&body);
+        self.put();
+    }
+
+    fn put(mut self) {
         if let Some(f) = &self.file {
-            let _ = f.put(&body);
+            if self.raw.failed { return }
+            let spooled = match self.raw.file.take() { Some(s) => Ok(s), None => f.open() };
+            let _ = spooled.and_then(|s| f.place(s));
             return;
         }
         let Some(zone) = &self.zone else { return };
         let (status, ctype, headers) = self.head;
+        let body = std::mem::take(&mut self.raw.data);
         let _ = zone.put((&self.keys.0, &self.keys.1), (status, ctype, headers, body), self.told, self.times, (self.vary.0, &self.vary.1), self.temp);
         drop(self.lock);
     }
@@ -1330,7 +1381,7 @@ async fn finish_keeping(resp: &mut Response, (level, r): (&Level, &Request), kee
         resp.unknown_length |= any && rest.length.is_none();
     }
     if resp.cut.is_none() && (resp.proxied || resp.fastcgi) && rest.sizes.is_ok() && rest.slot.is_none() { hold(resp, (level, r), (&rest.url(), rest.length)); }
-    if let Some(store) = rest.store.take().filter(|_| resp.cut.is_none()) { store.put(resp.body.clone()); }
+    if let Some(store) = rest.store.take().filter(|_| resp.cut.is_none()) { store.put_body(resp.body.clone()); }
     note(resp, &rest, read);
     if !why.is_empty() { log_at(level, r, "error", &why, &rest.url()); }
     rest.give_back(ended, resp.cut.is_none());
@@ -1406,13 +1457,40 @@ impl Rest {
 
 impl Drop for Rest {
     fn drop(&mut self) {
-        let Some(store) = self.store.take() else { return };
-        let (mut conn, came) = (self.taken(), [&self.answer[self.end..], &store.raw[..]].concat());
-        let (length, chunked, rate, wait, slot) = (self.length, self.chunked, self.rate, self.wait, self.slot.clone());
+        if self.store.is_none() { return }
+        self.keep(&[]);
+        let Some(mut store) = self.store.take() else { return };
+        let mut conn = self.taken();
+        let (rate, wait, slot) = (self.rate, self.wait, self.slot.clone());
         crate::clock::spawn_local(async move {
-            let (body, _, _, cut, _) = read_body(&mut conn.stream, &came, (length, chunked, true), rate, wait, slot.as_ref()).await;
-            if cut.is_none() { store.put(body); }
+            let (mut intake, mut chunk, mut failed) = (Intake::new(rate, store.raw.seen), Vec::new(), false);
+            while store.raw.more() {
+                match read_piece(&mut conn.stream, &mut chunk, 4096, (&mut intake, store.raw.seen), wait, slot.as_ref()).await {
+                    Ok(0) => { failed = slot.as_ref().is_some_and(|s| ended_over_h2(s).0); break }
+                    Ok(n) => { store.keep(&chunk[..n]); }
+                    Err(_) => { failed = true; break }
+                }
+            }
+            if !store.raw.cut(failed) { store.put(); }
         });
+    }
+}
+
+impl Store {
+    fn keep(&mut self, piece: &[u8]) -> Came {
+        self.raw.take(piece, self.file.as_deref())
+    }
+}
+
+impl Rest {
+    fn keep(&mut self, piece: &[u8]) -> Came {
+        let length = self.length.filter(|_| self.slot.is_none()).map(|n| n as u64);
+        let Some(store) = self.store.as_mut() else { return Came::More };
+        if store.raw.body.is_none() {
+            store.raw.body = Some(Body::new(length, self.chunked));
+            store.keep(&self.answer[self.end..]);
+        }
+        store.keep(piece)
     }
 }
 
@@ -2396,7 +2474,7 @@ fn fastcgi_store(level: &Level, r: &Request, prefix: &str, resp: &mut Response) 
     let path = to.as_ref().map_or_else(|| file_path(level, r, prefix), |t| os_path(&t.render(r, &Sent::default())));
     let mtime = resp.upstream.iter().find(|h| h.0.eq_ignore_ascii_case("last-modified")).and_then(|h| expires::http_time(&h.1));
     let store = Store::file(StoreFile { path, temp: (level.fastcgi_temp_path.clone(), level.fastcgi_temp_levels.clone()), access: level.fastcgi_store_access, mtime });
-    if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put(resp.body.clone()); }
+    if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put_body(resp.body.clone()); }
 }
 
 fn fastcgi_hit(e: crate::cache::Entry) -> Response {
@@ -3380,7 +3458,7 @@ impl Incoming<'_> {
         if let Err(e) = &got { self.why = read_failed(if self.unbuffered { "recv" } else { "readv" }, e); }
         let n = got.unwrap_or(0);
         *self.read += n;
-        if let Some(store) = from.store.as_mut() { store.raw.extend_from_slice(&part[..n]); }
+        if from.store.is_some() { from.keep(&part[..n]); }
         self.buffers.take(&part[..n]);
         self.came = true;
         if let Some(slot) = from.slot.as_ref().filter(|_| self.ended && !self.failed) { (self.failed, self.malformed) = ended_over_h2(slot); }
@@ -3407,11 +3485,8 @@ impl Incoming<'_> {
         let (level, r) = self.of;
         let kept = self.buffers.trailers();
         if !kept.is_empty() { *r.shared.trailers.lock().unwrap() = kept.into_iter().filter(|(n, _)| !hidden(&level.proxy_hide_header, &level.proxy_pass_header, n)).collect(); }
-        if let Some(store) = from.store.take().filter(|_| self.resp.cut.is_none()) {
-            let mut body = Vec::new();
-            Body::new(from.length.filter(|_| from.slot.is_none()).map(|n| n as u64), from.chunked).take(&[&from.answer[from.end..], &store.raw[..]].concat(), &mut body);
-            store.put(body);
-        }
+        if self.resp.cut.is_none() { from.keep(&[]); }
+        if let Some(store) = from.store.take().filter(|_| self.resp.cut.is_none()) { store.put(); }
         note(self.resp, from, *self.read);
         self.log();
         if let Some(rest) = self.rest.take() { rest.give_back(self.buffers.came() == Came::Whole { followed: false }, self.resp.cut.is_none()); }
@@ -4748,13 +4823,13 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
             Some(Ok(t)) => t,
             None => None,
         };
-        let store = Store { file: None, zone: Some(zone.clone()), keys: (main, key), head: (resp.status, kept.0, kept.1), told: (length, line, resp.upstream.clone()), times: (valid.0, valid.1, crate::cache::stale_if_error(&resp.upstream, &level.proxy_ignore_headers)), vary: (vary.unwrap_or_default(), r.headers.clone()), raw: Vec::new(), lock, temp };
-        if unsatisfiable {} else if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put(resp.body.clone()); }
+        let store = Store { file: None, zone: Some(zone.clone()), keys: (main, key), head: (resp.status, kept.0, kept.1), told: (length, line, resp.upstream.clone()), times: (valid.0, valid.1, crate::cache::stale_if_error(&resp.upstream, &level.proxy_ignore_headers)), vary: (vary.unwrap_or_default(), r.headers.clone()), raw: Kept::default(), lock, temp };
+        if unsatisfiable {} else if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put_body(resp.body.clone()); }
     } else if let Some(to) = level.proxy_store.as_ref().filter(|_| cache.is_none() && r.method == "GET" && resp.status == 200 && !resp.unbuffered && !resp.generated) {
         let path = to.as_ref().map_or_else(|| file_path(level, r, prefix), |t| os_path(&t.render(r, &Sent::default())));
         let mtime = resp.upstream.iter().find(|h| h.0.eq_ignore_ascii_case("last-modified")).and_then(|h| expires::http_time(&h.1));
         let store = Store::file(StoreFile { path, temp: (level.proxy_temp_path.clone(), level.proxy_temp_levels.clone()), access: level.proxy_store_access, mtime });
-        if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put(resp.body.clone()); }
+        if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put_body(resp.body.clone()); }
     }
     if level.proxy_force_ranges && !resp.ranges {
         if resp.status == 200 && header(r, "range").is_some() { finish(&mut resp, (level, r)).await; }
@@ -5583,7 +5658,13 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("temp")).unwrap();
         let file = StoreFile { path: dir.join("a/b/f.html"), temp: (dir.join("temp"), vec![1]), access: 0o640, mtime: Some(1_000_000_000) };
-        Store::file(file).put(b"body".to_vec());
+        let mut store = Store::file(file);
+        store.raw.body = Some(Body::new(None, true));
+        store.keep(b"2\r\nbo\r\n");
+        assert!(std::fs::read_dir(dir.join("temp")).unwrap().flatten().any(|d| std::fs::read_dir(d.path()).unwrap().next().is_some()));
+        store.keep(b"2\r\ndy\r\n0\r\n\r\n");
+        assert!(!store.raw.more() && store.raw.data.is_empty());
+        store.put();
         let meta = std::fs::metadata(dir.join("a/b/f.html")).unwrap();
         assert_eq!(std::fs::read(dir.join("a/b/f.html")).unwrap(), b"body");
         assert_eq!(std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777, 0o640);
