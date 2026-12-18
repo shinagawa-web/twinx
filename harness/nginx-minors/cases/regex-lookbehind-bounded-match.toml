@@ -1,0 +1,38 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        location ~ "(?<=x(ab|c))d$" {
+            return 200 "alternation";
+        }
+        location ~ "(?<=x[a-z]{1,3})y$" {
+            return 200 "range";
+        }
+        location / {
+            return 200 "root";
+        }
+    }
+}
+'''
+
+[[request]]
+path = "/xabd"
+
+[[request]]
+path = "/xcd"
+
+[[request]]
+path = "/xbd"
+
+[[request]]
+path = "/xabcd"
+
+[[request]]
+path = "/xay"
+
+[[request]]
+path = "/xabcy"
+
+[[request]]
+path = "/xabcdy"
