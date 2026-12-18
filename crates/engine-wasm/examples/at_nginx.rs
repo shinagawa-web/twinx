@@ -3,7 +3,7 @@ use std::fs;
 use std::process::ExitCode;
 
 use twinx_engine::nginx_version::VERSIONS;
-use twinx_engine_wasm::{at_nginx, check_failed, check_json, explain_failed, explain_json};
+use twinx_engine_wasm::{at_nginx, check_failed, check_json_with, explain_failed, explain_json};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -17,7 +17,7 @@ fn main() -> ExitCode {
         Some("check") if args.len() > 2 => {
             for path in &args[2..] {
                 let Some(files) = read(path) else { return ExitCode::FAILURE };
-                println!("{path}\t{}", at_nginx(Some(&args[1]), check_failed, || check_json(&files, "nginx.conf")));
+                println!("{path}\t{}", at_nginx(Some(&args[1]), check_failed, || check_json_with(&files, "nginx.conf", true)));
             }
             ExitCode::SUCCESS
         }

@@ -19,6 +19,12 @@ const answer = check({ "nginx.conf": text, "conf.d/site.conf": site }, "nginx.co
 const old = check({ "nginx.conf": text }, "nginx.conf", "1.18");
 ```
 
+`check` takes `true` as a fourth argument when `files` holds every file the configuration can name. A certificate or key that is not in `files` is then missing, as for `nginx -t`, and not a note that it could not be checked.
+
+```js
+const strict = check({ "nginx.conf": text }, "nginx.conf", undefined, true);
+```
+
 ## The answer of `check`
 
 | Field | Holds |

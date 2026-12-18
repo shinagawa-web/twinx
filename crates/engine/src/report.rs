@@ -183,6 +183,8 @@ mod tests {
         }
     }
 
+    const CERT: &str = "-----BEGIN CERTIFICATE-----\nMAMCAQE=\n-----END CERTIFICATE-----\n";
+    const KEY: &str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIA==\n-----END PRIVATE KEY-----\n";
     const NO_CERTIFICATE: &str = "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive";
 
     fn noted(report: &Report) -> Vec<&str> {
@@ -251,7 +253,7 @@ mod tests {
             ("listen 80;\nscgi_cache z;\nlocation / {\n}", "\"scgi_cache\" zone \"z\" is unknown"),
             ("uwsgi_cache z;\nserver {\nlisten 80;\n}", "\"uwsgi_cache\" zone \"z\" is unknown"),
         ] {
-            let report = checked(text, vec![("/c/given.conf", "include missing.conf;\n")]);
+            let report = checked(text, vec![("/c/given.conf", "include missing.conf;\n"), ("/c/a.crt", CERT), ("/c/a.key", KEY)]);
             assert_eq!((report.refused, &report.error, noted(&report)), (false, &None, vec![what]), "{text}");
         }
     }
@@ -369,7 +371,7 @@ mod tests {
     }
 
     fn checked_at(minor: &str, text: &str) -> Report {
-        crate::nginx_version::with(crate::nginx_version::NginxVersion::find(minor).ok(), || checked(text, Vec::new()))
+        crate::nginx_version::with(crate::nginx_version::NginxVersion::find(minor).ok(), || checked(text, vec![("/c/a.crt", CERT), ("/c/a.key", KEY)]))
     }
 
     #[test]
