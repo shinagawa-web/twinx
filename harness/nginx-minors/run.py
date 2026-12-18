@@ -23,7 +23,11 @@ NGINX_LOOP = (
 )
 NGINX_VERSION = "nginx -V 2>&1; ldd \"$(command -v nginx)\" 2>&1 | grep -i -e pcre -e libc.so; dpkg-query -W libpcre2-8-0 libpcre3 2>&1; getent ahosts localhost 2>&1"
 CASE_KEYS = {"binary", "conf", "differs", "files", "reason", "request"}
-REQUEST_KEYS = {"method", "path", "host", "headers", "differs", "reason"}
+REQUEST_KEYS = {"method", "path", "host", "headers", "version", "differs", "reason"}
+NETWORK = "twinx-minors"
+SUBNET = "172.30.0.0/24"
+ADDR = "172.30.0.10"
+VARIABLE = re.compile(r"\$(?:\{(\w+)\}|([1-9])|(\w+))")
 
 
 def nginx_message(output):
@@ -83,7 +87,7 @@ def load(path):
             sys.exit(f"{path.name}: file {name} must be an absolute path other than {sorted(CERTS)}")
     for r in data.get("request", []):
         unknown = set(r) - REQUEST_KEYS
-        if unknown or "path" not in r:
+        if unknown or "path" not in r or r.get("version", "1.1") not in ("1.0", "1.1"):
             sys.exit(f"{path.name}: a request needs path, may have {sorted(REQUEST_KEYS - {'path'})}; unknown keys {sorted(unknown)}")
     return data
 
@@ -100,14 +104,18 @@ def make_certs(work):
 
 def request_bytes(r):
     method = r.get("method", "GET")
-    head = f"{method} {r['path']} HTTP/1.1\r\nHost: {r.get('host', 'localhost')}\r\n"
+    head = f"{method} {r['path']} HTTP/{r.get('version', '1.1')}\r\n"
+    if r.get("host", "localhost") is not False:
+        head += f"Host: {r.get('host', 'localhost')}\r\n"
     head += "".join(f"{n}: {v}\r\n" for n, v in r.get("headers", {}).items())
     return (head + "Connection: close\r\n\r\n").encode("utf-8", "surrogateescape")
 
 
 def request_json(r):
-    headers = {"Host": r.get("host", "localhost"), **r.get("headers", {}), "Connection": "close"}
-    return json.dumps({"scheme": "http", "host": "127.0.0.1", "port": 8080, "method": r.get("method", "GET"), "path": r["path"], "headers": headers})
+    host = r.get("host", "localhost")
+    headers = {**({} if host is False else {"Host": host}), **r.get("headers", {}), "Connection": "close"}
+    return json.dumps({"scheme": "http", "host": ADDR, "port": 8080, "method": r.get("method", "GET"), "path": r["path"], "headers": headers,
+                       "version": "HTTP/" + r.get("version", "1.1"), "host_header": host is not False})
 
 
 def wait_port(ip, up):
@@ -139,21 +147,56 @@ def send(ip, data):
     status = int(parts[1])
     if status == 200:
         return "body " + body.decode("utf-8", "replace")
+    if 300 <= status < 400:
+        location = next((line.split(b":", 1)[1].strip().decode("utf-8", "replace") for line in head.split(b"\r\n")[1:] if line.lower().startswith(b"location:")), None)
+        return f"status {status} location {location}"
     return f"status {status}"
 
 
-def twinx_answer(answer, conf):
+def pcre(pattern):
+    return re.sub(r"\(\?<(\w+)>", r"(?P<\1>", pattern)
+
+
+def captures(answer, r):
+    named, numbered = {}, {}
+    host = re.sub(r":[^:\]]*$", "", str(r.get("host") or "").lower())
+    name = (answer.get("server") or {}).get("name") or ""
+    if name.startswith("~"):
+        m = re.search(pcre(name[1:]), host)
+        if m:
+            named.update(m.groupdict())
+            numbered = dict(enumerate(m.groups(), 1))
+    args = (answer.get("location") or {}).get("args") or []
+    if len(args) == 2 and args[0] in ("~", "~*"):
+        m = re.search(pcre(args[1]), r["path"].split("?", 1)[0], re.I if args[0] == "~*" else 0)
+        if m:
+            named.update(m.groupdict())
+            numbered = dict(enumerate(m.groups(), 1))
+
+    def value(m):
+        if m.group(2):
+            return numbered.get(int(m.group(2))) or ""
+        key = m.group(1) or m.group(3)
+        return named[key] if key in named else m.group(0)
+    return value
+
+
+def twinx_answer(answer, conf, r):
     if answer.get("error"):
         return "error " + answer["error"]["message"]
     if answer.get("status") is not None:
         return f"status {answer['status']}"
+    if (answer.get("location") or {}).get("adds_slash"):
+        path, _, query = r["path"].partition("?")
+        host = r.get("host", "localhost")
+        return f"status 301 location http://{host}:8080{path}/{'?' + query if query else ''}"
     lines = conf.splitlines()
     chosen = answer.get("location") or answer.get("server") or {}
     line = chosen.get("line")
     for text in lines[line - 1 if line else 0:]:
         m = RETURN.search(text)
         if m:
-            return "body " + m.group(1)
+            return "body " + VARIABLE.sub(captures(answer, r), m.group(1))
     return f"chosen line {line} without return 200"
 
 
@@ -195,13 +238,14 @@ def main():
     failures = []
     beyond = []
     started = time.monotonic()
+    subprocess.run(["docker", "network", "rm", NETWORK], capture_output=True)
+    subprocess.run(["docker", "network", "create", "--subnet", SUBNET, NETWORK], check=True, capture_output=True)
     for minor, tag in versions:
         image = "nginx:" + tag.removeprefix("release-")
-        cid = subprocess.run(["docker", "run", "-d", "--rm", "-v", f"{root}:/cases", "-v", f"{work / 'certs'}:/certs:ro", image, "sleep", "3600"],
+        cid = subprocess.run(["docker", "run", "-d", "--rm", "--network", NETWORK, "--ip", ADDR, "-v", f"{root}:/cases", "-v", f"{work / 'certs'}:/certs:ro", image, "sleep", "3600"],
                              check=True, capture_output=True, text=True).stdout.strip()
         try:
-            ip = subprocess.run(["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", cid],
-                                check=True, capture_output=True, text=True).stdout.strip()
+            ip = ADDR
             built = subprocess.run(["docker", "exec", cid, "sh", "-c", NGINX_VERSION], capture_output=True, text=True).stdout
             print(f"== nginx -V at {minor} ({image})\n{built.rstrip()}")
             subprocess.run(["docker", "exec", cid, "sh", "-c", NGINX_LOOP, "sh", minor], check=True)
@@ -252,10 +296,10 @@ def main():
                 explained = [json.loads(line.split("\t", 1)[1]) for line in out.splitlines()]
                 for i, (r, answer) in enumerate(zip(requests, explained)):
                     got = send(ip, request_bytes(r))
-                    said = twinx_answer(answer, data["conf"])
+                    said = twinx_answer(answer, data["conf"], r)
                     why = got != said
                     expected = minor in r.get("differs", [])
-                    label = f"{name} request {i + 1} ({r.get('method', 'GET')} {r['path']!r} Host {r.get('host', 'localhost')!r})"
+                    label = f"{name} request {i + 1} ({r.get('method', 'GET')} {r['path']!r} HTTP/{r.get('version', '1.1')} Host {r.get('host', 'localhost')!r})"
                     if why and not expected:
                         failures.append(f"{label} at {minor} ({image}): nginx {got}, twinx {said}")
                     elif expected and not why:

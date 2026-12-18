@@ -429,7 +429,7 @@ fn a_page_chooses_the_server_and_location_the_command_line_explains() {
                 let authority = format!("{host}:{port}");
                 let line = crate::explain::explain(&accepted, &crate::explain::Ask { method: method.into(), url: format!("http://{authority}{target}"), headers: Vec::new() })
                     .map(|lines| (lines[0].split(' ').nth(1).unwrap_or_default().to_string(), lines.iter().find(|l| l.starts_with("location ")).cloned().unwrap_or_default()));
-                let ask = twinx_engine::explain::Ask { method: method.into(), host: host.into(), authority, port, target: target.into(), headers: Vec::new() };
+                let ask = twinx_engine::explain::Ask { method: method.into(), host: host.into(), authority, port, target: target.into(), headers: Vec::new(), version: "HTTP/1.1".into(), host_header: true };
                 let page = twinx_engine::explain::choose(&accepted.config, &ask).and_then(|c| c.map_err(|status| format!("the request is answered with status {status}")))
                     .map(|c| (c.server.at.clone(), c.location.map_or("location none".to_string(), |l| format!("location {} {}", l.at, l.args.join(" ")))));
                 if line == page { same += 1; located += usize::from(page.is_ok_and(|p| p.1 != "location none")) } else { failed.push(format!("{} {method} {host} {target}\n{line:?}\n{page:?}\n{conf}", path.display())) }

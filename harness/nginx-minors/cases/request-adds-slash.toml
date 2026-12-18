@@ -1,0 +1,40 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        server_name example.com;
+        location /app/ {
+            proxy_pass http://127.0.0.1:9;
+        }
+        location /docs/ {
+            proxy_pass http://127.0.0.1:9;
+        }
+        location = /docs {
+            return 200 "exact docs";
+        }
+        location /static/ {
+            return 200 "static";
+        }
+        location / {
+            return 200 "root";
+        }
+    }
+}
+'''
+
+[[request]]
+path = "/app"
+host = "example.com"
+
+[[request]]
+path = "/app?page=2"
+host = "example.com"
+
+[[request]]
+path = "/docs"
+host = "example.com"
+
+[[request]]
+path = "/static"
+host = "example.com"

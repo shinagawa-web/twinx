@@ -15,9 +15,10 @@ pub fn listen<'a>(config: &'a ReadConfig, host: &str, port: u16) -> Result<&'a S
     exact.or_else(|| on().find(|a| at(a, &|own| own.is_unspecified()))).or_else(|| on().next()).ok_or_else(|| format!("no server listens on port {port}"))
 }
 
-pub fn head(method: &str, target: &str, authority: &str, headers: &[(String, String)]) -> String {
-    let mut head = format!("{method} {target} HTTP/1.1\r\n");
-    if !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("host")) { head += &format!("Host: {authority}\r\n") }
+pub fn head(ask: &Ask) -> String {
+    let Ask { method, target, authority, headers, version, .. } = ask;
+    let mut head = format!("{method} {target} {version}\r\n");
+    if ask.host_header && !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("host")) { head += &format!("Host: {authority}\r\n") }
     headers.iter().for_each(|(n, v)| head += &format!("{n}: {v}\r\n"));
     head + "\r\n"
 }
@@ -39,6 +40,8 @@ pub struct Ask {
     pub port: u16,
     pub target: String,
     pub headers: Vec<(String, String)>,
+    pub version: String,
+    pub host_header: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -64,7 +67,7 @@ pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>
     let on = listen(config, &ask.host, ask.port)?;
     let (mut method, mut uri, mut target, mut line, mut headers, mut host) = Default::default();
     let to = Head { method: &mut method, uri: &mut uri, target: &mut target, line: &mut line, headers: &mut headers, host: &mut host };
-    let head = head(&ask.method, &ask.target, &ask.authority, &ask.headers);
+    let head = head(ask);
     if let Err(status) = parse(to, head.as_bytes(), &route::default_server(config, on).level, false) { return Ok(Err(status)) }
     let steps = Default::default();
     let Ok(found) = route::named(config, on, host.as_deref(), &steps) else { return Ok(Err(500)) };
@@ -173,7 +176,7 @@ mod tests {
     }
 
     fn ask(host: &str, method: &str, target: &str) -> Ask {
-        Ask { method: method.into(), host: host.into(), authority: host.into(), port: 80, target: target.into(), headers: Vec::new() }
+        Ask { method: method.into(), host: host.into(), authority: host.into(), port: 80, target: target.into(), headers: Vec::new(), version: "HTTP/1.1".into(), host_header: true }
     }
 
     #[test]

@@ -1,0 +1,32 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080 default_server;
+        server_name example.com;
+        return 200 "wildcard";
+    }
+    server {
+        listen 172.30.0.10:8080;
+        server_name api.example.com;
+        return 200 "address api";
+    }
+    server {
+        listen 172.30.0.10:8080;
+        server_name app.example.com;
+        return 200 "address app";
+    }
+}
+'''
+
+[[request]]
+path = "/"
+host = "example.com"
+
+[[request]]
+path = "/"
+host = "app.example.com"
+
+[[request]]
+path = "/"
+host = "api.example.com"

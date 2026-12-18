@@ -1,0 +1,37 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080 default_server;
+        return 200 "default";
+    }
+    server {
+        listen 8080;
+        server_name "";
+        return 200 "empty name";
+    }
+    server {
+        listen 8080;
+        server_name example.com;
+        return 200 "named";
+    }
+}
+'''
+
+[[request]]
+path = "/"
+version = "1.0"
+host = false
+
+[[request]]
+path = "/"
+host = false
+
+[[request]]
+path = "/"
+version = "1.0"
+host = "example.com"
+
+[[request]]
+path = "/"
+host = ""

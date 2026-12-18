@@ -1,0 +1,43 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080 default_server;
+        return 200 "default";
+    }
+    server {
+        listen 8080;
+        server_name ~^(?<tenant>[a-z]+)\.shop\.example\.com$;
+        location ~ ^/orders/(\d+)$ {
+            return 200 "order $1 for $tenant";
+        }
+        location ~ ^/(?<section>[a-z]+)/ {
+            return 200 "section $section of ${tenant}";
+        }
+        location / {
+            return 200 "shop $tenant";
+        }
+    }
+    server {
+        listen 8080;
+        server_name ~^www\.(.+)$;
+        return 200 "redirect to $1";
+    }
+}
+'''
+
+[[request]]
+path = "/orders/42"
+host = "acme.shop.example.com"
+
+[[request]]
+path = "/help/faq"
+host = "acme.shop.example.com"
+
+[[request]]
+path = "/"
+host = "Acme.Shop.Example.com"
+
+[[request]]
+path = "/"
+host = "www.example.org"
