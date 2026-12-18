@@ -61,13 +61,13 @@ fn legacy(key: &[u8]) -> Option<(String, usize, Vec<u8>, Vec<u8>)> {
     let name = lines.find_map(|l| l.strip_prefix("-----BEGIN ").and_then(|l| l.strip_suffix("-----")).filter(|n| n.ends_with(" PRIVATE KEY")))?.to_string();
     if lines.next()? != "Proc-Type: 4,ENCRYPTED" { return None }
     let (cipher, iv) = lines.next()?.strip_prefix("DEK-Info: ")?.split_once(',')?;
-    let size = match cipher { "AES-128-CBC" => 16, "AES-192-CBC" => 24, "AES-256-CBC" => 32, _ => return None };
+    let (size, block) = match cipher { "AES-128-CBC" => (16, 16), "AES-192-CBC" => (24, 16), "AES-256-CBC" => (32, 16), "DES-EDE3-CBC" => (24, 8), _ => return None };
     let iv = (0..iv.len()).step_by(2).map(|i| iv.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect::<Option<Vec<u8>>>()?;
-    if iv.len() != 16 { return None }
+    if iv.len() != block { return None }
     let end = format!("-----END {name}-----");
     let body: Vec<u8> = lines.take_while(|l| *l != end).flat_map(|l| l.bytes().filter(|b| !b.is_ascii_whitespace())).collect();
     let body = crate::tls_files::base64(&body)?;
-    (!body.is_empty() && body.len() % 16 == 0).then_some((name, size, iv, body))
+    (!body.is_empty() && body.len() % block == 0).then_some((name, size, iv, body))
 }
 
 fn bytes_to_key(password: &[u8], salt: &[u8], size: usize) -> Vec<u8> {
@@ -85,9 +85,10 @@ fn bytes_to_key(password: &[u8], salt: &[u8], size: usize) -> Vec<u8> {
 fn unpadded(size: usize, key: &[u8], iv: &[u8], body: &[u8]) -> Option<Vec<u8>> {
     use cbc::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
     let mut buf = body.to_vec();
-    match size {
-        16 => cbc::Decryptor::<aes::Aes128>::new_from_slices(key, iv).ok()?.decrypt_padded::<Pkcs7>(&mut buf).ok().map(<[u8]>::to_vec),
-        24 => cbc::Decryptor::<aes::Aes192>::new_from_slices(key, iv).ok()?.decrypt_padded::<Pkcs7>(&mut buf).ok().map(<[u8]>::to_vec),
+    match (size, iv.len()) {
+        (24, 8) => cbc::Decryptor::<des::TdesEde3>::new_from_slices(key, iv).ok()?.decrypt_padded::<Pkcs7>(&mut buf).ok().map(<[u8]>::to_vec),
+        (16, _) => cbc::Decryptor::<aes::Aes128>::new_from_slices(key, iv).ok()?.decrypt_padded::<Pkcs7>(&mut buf).ok().map(<[u8]>::to_vec),
+        (24, _) => cbc::Decryptor::<aes::Aes192>::new_from_slices(key, iv).ok()?.decrypt_padded::<Pkcs7>(&mut buf).ok().map(<[u8]>::to_vec),
         _ => cbc::Decryptor::<aes::Aes256>::new_from_slices(key, iv).ok()?.decrypt_padded::<Pkcs7>(&mut buf).ok().map(<[u8]>::to_vec),
     }
 }
@@ -571,6 +572,53 @@ DYixKiFCsSOAXMsCuq6MlRc714UPIZo6FMDWo3dJpMYp+6O36aJ7ltKut2a5ddem
 f0geqh59IjqcUxvabB/FgjSS/OlSDawuAWK5RrB3wP+VbYt+YgGZ53FZO6/ylBVx
 -----END RSA PRIVATE KEY-----
 ";
+
+    const RSA_KEY_DES3_SECRET: &str = "-----BEGIN RSA PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: DES-EDE3-CBC,714C67FA8CC571E7
+
+qnskOV4yFQrX9Udq+VJh4RP0J/bZsmXllsLjlTjEz7/+Z2EwlcH0IDQxKu5VFEaX
+VWkz+gW9eD3PB2rozwzgrLdgxyyTDnKyD5r4H2oGk3KAJgNTQQDrC1QI+8yry5Lo
+yhaPcMNxeS8uyyWQaZHXH6jERo1BVpibRV4OjD2HE+7Oh2XWFobpBDa3ELWm0s55
+1f/+OzvSPb4XHj4dYlfzmIIifEldyYvryZRKd6cWM1/YdhFr4ukK9AJd7Ko1bZWh
+NYLMDhewUqB8vvh1bEgzYZdyeWD6sV6pNfPT8gNR6hpLT05aLgjLqdGS5vhDe930
+nY8OxYoprVNRgGW/COV7PZYlzMs67oz6wZcSK2/KHC0K+8zEZ3KMH5XXz3mHENAN
+6bRAtEzTrvCw4OxUCdcjVGypWEpnnRPst+TFawv53x94oQ3/oJsGKExfcn+UPLjR
+IL6vlX0SiZr0gf8pyOwOc1kfyrbGqd1mK/LSIjtcdpKuerNDCggFBZsvkn9AlArT
+6bY1Yqf3cLRFBU7i6OETxkkhSbFoyPFwKKB7MjVf/UdzsvKdi7xmWkyZizQQzzT/
+ReY+R9WwDTUbYxBLmnEylLrYGsS0KML2nwXzcWpovC4KBQMrADEbOcFgy1Nki+Li
+VIT+RQvEoIlQ1oRdhbYvXpR+5dSBgIaRC31PavH3X+QbyfDHBF3FpA7c3CWGpMuZ
+wslB74myYQj5dQTcIfOs9qEr2Ubup7GyvfC39xFVgjGHJVguvDq6gCopcA4m/z3G
+Rh2lEQYgYzFizkapA2ZlPswlvIoh1UiDzQiYVNqdSmPOnzf/rb5yLw==
+-----END RSA PRIVATE KEY-----
+";
+    const RSA_OTHER_DES3_SECRET: &str = "-----BEGIN RSA PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: DES-EDE3-CBC,46E2B902046FFA50
+
+DNCae5q+RmLWm6Y+EZMzkozwotzRZeQWmdrUWQY7CQy8O80RX7F6ydL8YtGYpCkY
+3ldbPqFmciD+ZprYdaWdsyHX8LNPFRBJyOXAGs1HXkQbaC8cKv6uE1ZZqAge23rX
+MFmkXh/sLlrsDe/UXFlR8Q0EyyFj/IDU2P9wVfdp8w1dYCIcYE85LTHp+PKZfDlb
+imQk72iHr2uSbqGHi/REfK70a0HGqXmBiiLuEn1QRscFwpjYvg8ns5S1MfPdbVIf
+XVvW0aQ3n+kfyMUhLSEusRKaLOAEQMxWLIt3v8SqwYdDAWMoLa9uJLhXD2kCnc7B
+/Gb4pU+hoPBIym0T9dOsUtgmCeQ5BcAFCgdaJqi1CJsrSq+aeKJEgX2S3UT5kt2k
+SFyJmRYrYFPo+XDUnOgL8GDjpP/yDdg2KQDsQ4H4A4f8MaABzPsFEoStEUEVaI8j
+T53iNomcicM00Op512A2PqXw24NRhlsIG4J+hl663j+BZbCmvFi3R2Gt7F3WBZjF
+RTUzX7mcXcIrFog5QC9oz9VOxwlq00o/DxRKU96MYfiKMPyBuhdDAfP9XFV9tbif
+dC2em8lVHykYzywiHtpHKk6ofMo3o3UiHzMHNAtb8w1RdszTXKbZ+VQ47ANagEvx
+PN7GimX2cEg3wsQJGV90bMM8CeZ+UBmFelMMErAy/sTE3nxJQsQwrWdKWx/9gzrv
+T9LMFJpKjZQaq6w/lwJcjCqb9HNn0ohmH2B6W64wTkY+eHqYQul1M6PampewDKpg
+58B+yb3KKTAPsS4BPYa8u9s10cLORf5LJBePSSExWrQv02dWEIrzdA==
+-----END RSA PRIVATE KEY-----
+";
+
+    #[test]
+    fn a_des3_legacy_key_is_decrypted_with_each_line() {
+        assert_eq!(tried("1.31", RSA_KEY_DES3_SECRET, "wrong-secret\nsecret\n"), None);
+        assert_eq!(tried("1.31", RSA_KEY_DES3_SECRET, "wrong-secret\nanother\n"), Some("error:1C800064:Provider routines::bad decrypt error:04800065:PEM routines::bad decrypt"));
+        assert_eq!(compared_after_decrypting("1.31", RSA_CERT, RSA_KEY_DES3_SECRET), None);
+        assert_eq!(compared_after_decrypting("1.24", RSA_CERT, RSA_OTHER_DES3_SECRET), OLD);
+    }
 
     fn compared_after_decrypting(minor: &str, cert: &str, key: &str) -> Option<&'static str> {
         at_nginx(minor, || {

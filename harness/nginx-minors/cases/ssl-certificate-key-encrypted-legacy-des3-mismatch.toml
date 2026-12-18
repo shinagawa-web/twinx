@@ -1,0 +1,51 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /etc/nginx/case/ssl-certificate-key-encrypted-legacy-des3-mismatch/cert.pem;
+        ssl_certificate_key /etc/nginx/case/ssl-certificate-key-encrypted-legacy-des3-mismatch/key.pem;
+        ssl_password_file /etc/nginx/case/ssl-certificate-key-encrypted-legacy-des3-mismatch/passwords;
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/ssl-certificate-key-encrypted-legacy-des3-mismatch/key.pem" = '''
+-----BEGIN RSA PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: DES-EDE3-CBC,46E2B902046FFA50
+
+DNCae5q+RmLWm6Y+EZMzkozwotzRZeQWmdrUWQY7CQy8O80RX7F6ydL8YtGYpCkY
+3ldbPqFmciD+ZprYdaWdsyHX8LNPFRBJyOXAGs1HXkQbaC8cKv6uE1ZZqAge23rX
+MFmkXh/sLlrsDe/UXFlR8Q0EyyFj/IDU2P9wVfdp8w1dYCIcYE85LTHp+PKZfDlb
+imQk72iHr2uSbqGHi/REfK70a0HGqXmBiiLuEn1QRscFwpjYvg8ns5S1MfPdbVIf
+XVvW0aQ3n+kfyMUhLSEusRKaLOAEQMxWLIt3v8SqwYdDAWMoLa9uJLhXD2kCnc7B
+/Gb4pU+hoPBIym0T9dOsUtgmCeQ5BcAFCgdaJqi1CJsrSq+aeKJEgX2S3UT5kt2k
+SFyJmRYrYFPo+XDUnOgL8GDjpP/yDdg2KQDsQ4H4A4f8MaABzPsFEoStEUEVaI8j
+T53iNomcicM00Op512A2PqXw24NRhlsIG4J+hl663j+BZbCmvFi3R2Gt7F3WBZjF
+RTUzX7mcXcIrFog5QC9oz9VOxwlq00o/DxRKU96MYfiKMPyBuhdDAfP9XFV9tbif
+dC2em8lVHykYzywiHtpHKk6ofMo3o3UiHzMHNAtb8w1RdszTXKbZ+VQ47ANagEvx
+PN7GimX2cEg3wsQJGV90bMM8CeZ+UBmFelMMErAy/sTE3nxJQsQwrWdKWx/9gzrv
+T9LMFJpKjZQaq6w/lwJcjCqb9HNn0ohmH2B6W64wTkY+eHqYQul1M6PampewDKpg
+58B+yb3KKTAPsS4BPYa8u9s10cLORf5LJBePSSExWrQv02dWEIrzdA==
+-----END RSA PRIVATE KEY-----
+'''
+"/etc/nginx/case/ssl-certificate-key-encrypted-legacy-des3-mismatch/cert.pem" = '''
+-----BEGIN CERTIFICATE-----
+MIIB4zCCAUygAwIBAgIUA2Csrh++OUAYCC2Znhumw29INJAwDQYJKoZIhvcNAQEL
+BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIxODA4NDg0N1oXDTM2MTIx
+NTA4NDg0N1owFDESMBAGA1UEAwwJbG9jYWxob3N0MIGfMA0GCSqGSIb3DQEBAQUA
+A4GNADCBiQKBgQDu9bocQ4hu3IP2PMTvfU1hsEFTLic0PULmffEKEJ4ptDegGlDa
+fyE5xOLbwnUHGDKcUvc7g5EP4YQ4atV/m+yo+0Gx46vnArj1+O1HKQV/Nw0x31mO
+SdJOGtIdED2VBBUTwaLXuUaLNXr1nORKx3zpFUaegBkqiKE2IybFDBgZRQIDAQAB
+ozIwMDAdBgNVHQ4EFgQUsBXJd0q0ZNV6HEAI5ebgetDNja0wDwYDVR0TAQH/BAUw
+AwEB/zANBgkqhkiG9w0BAQsFAAOBgQCii81cy1Ic4DTQJg032A/uV5hdZCNoj+M3
+hi+ALIOqbjNTz9Q4bPg4Vkng7kwM5cnXMyOam8dXqkSGe+BtAguObB1Oi3f0FgZ7
+VcfAhILQl64Bzv0+rJPbONiDORFWpKk2P8v/abMVxTrBu72naymdOBasXnsQFX5K
+Ha0iDeHrTA==
+-----END CERTIFICATE-----
+'''
+"/etc/nginx/case/ssl-certificate-key-encrypted-legacy-des3-mismatch/passwords" = '''
+secret
+'''
