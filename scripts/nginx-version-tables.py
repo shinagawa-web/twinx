@@ -13,6 +13,7 @@ REPO = "https://github.com/nginx/nginx"
 VERSIONS = "https://raw.githubusercontent.com/shinagawa-web/tested-nginx/main/data/versions.json"
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "..", "crates", "engine", "src", "nginx_versions")
+DEFAULT_MINOR = "1.30"
 TAG_RE = re.compile(r"refs/tags/release-(\d+)\.(\d+)\.(\d+)$")
 
 
@@ -38,6 +39,8 @@ def main():
     minors = a.minors or json.load(urllib.request.urlopen(VERSIONS))
     tags = latest_tags()
     for minor in minors:
+        if minor == DEFAULT_MINOR:
+            continue
         if minor not in tags:
             sys.exit(f"nginx-version-tables: no release tag for {minor}")
         tag = tags[minor]

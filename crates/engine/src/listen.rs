@@ -39,12 +39,16 @@ pub fn so_keepalive(value: &str, earlier: Option<(bool, [u32; 3])>) -> Option<(b
     }
 }
 
+fn invalid_parameter(a: &str, at: &str) -> String {
+    if crate::nginx_version::before("1.25") { format!("the invalid \"{a}\" parameter in {at}") } else { format!("invalid parameter \"{a}\" in {at}") }
+}
+
 pub fn listening(args: &[String], at: &str, allowed: &[&str]) -> Result<Listening, String> {
     let mut l = Listening::default();
     for a in args {
         let (name, value) = a.split_once('=').map_or((a.as_str(), None), |(n, v)| (n, Some(v)));
         let key = if value.is_some() { format!("{name}=") } else { name.to_string() };
-        if !allowed.contains(&key.as_str()) { return Err(format!("invalid parameter \"{a}\" in {at}")) }
+        if !allowed.contains(&key.as_str()) { return Err(invalid_parameter(a, at)) }
         let invalid = || format!("invalid {name} \"{a}\" in {at}");
         match (name, value) {
             ("backlog", Some(v)) => l.backlog = Some(v.parse::<i32>().ok().filter(|n| *n != 0 && atoi(v)).ok_or_else(invalid)?),
@@ -55,7 +59,7 @@ pub fn listening(args: &[String], at: &str, allowed: &[&str]) -> Result<Listenin
             ("ipv6only", Some("on")) => l.ipv6only_off = false,
             ("ipv6only", Some("off")) => l.ipv6only_off = true,
             ("ipv6only", Some(v)) if v.starts_with('o') => return Err(format!("invalid ipv6only flags \"{v}\" in {at}")),
-            ("ipv6only", Some(_)) => return Err(format!("invalid parameter \"{a}\" in {at}")),
+            ("ipv6only", Some(_)) => return Err(invalid_parameter(a, at)),
             ("deferred", None) => l.opts.deferred = true,
             ("multipath", None) => l.opts.multipath = true,
             ("reuseport", None) => l.reuseport = true,
