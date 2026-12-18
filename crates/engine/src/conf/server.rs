@@ -143,6 +143,8 @@ impl Builder<'_> {
                 }
             }
             if strict {
+                let cas = [(Kind::Client, client_ca), (Kind::Trusted, l.ssl_trusted_certificate.as_ref()), (Kind::Crl, l.ssl_crl.as_ref())];
+                files.extend(cas.into_iter().filter_map(|(kind, path)| path.map(|p| (kind, p.clone(), given(kind.directive())))));
                 files.extend(l.ssl_dhparam.iter().map(|f| (Kind::Dhparam, f.clone(), given("ssl_dhparam"))));
                 files.extend(l.ssl_session_ticket_key.iter().map(|f| (Kind::TicketKey, f.clone(), given("ssl_session_ticket_key"))));
                 files.extend(l.ssl_stapling_file.iter().filter(|_| l.ssl_stapling).map(|f| (Kind::Stapling, f.clone(), given("ssl_stapling_file"))));

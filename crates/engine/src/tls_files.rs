@@ -11,10 +11,13 @@ pub enum Kind {
     TicketKey,
     Dhparam,
     Stapling,
+    Client,
+    Trusted,
+    Crl,
 }
 
 impl Kind {
-    fn directive(self) -> &'static str {
+    pub fn directive(self) -> &'static str {
         match self {
             Kind::Certificate => "ssl_certificate",
             Kind::Key => "ssl_certificate_key",
@@ -22,7 +25,40 @@ impl Kind {
             Kind::TicketKey => "ssl_session_ticket_key",
             Kind::Dhparam => "ssl_dhparam",
             Kind::Stapling => "ssl_stapling_file",
+            Kind::Client => "ssl_client_certificate",
+            Kind::Trusted => "ssl_trusted_certificate",
+            Kind::Crl => "ssl_crl",
         }
+    }
+
+    fn lookup(self, shown: &str) -> String {
+        match self {
+            Kind::Crl => format!("X509_LOOKUP_load_file(\"{shown}\") failed"),
+            _ => format!("SSL_CTX_load_verify_locations(\"{shown}\") failed"),
+        }
+    }
+
+    fn ca_missing(self, shown: &str) -> String {
+        if since("1.27") {
+            let what = if self == Kind::Crl { "CRL" } else { "certificate" };
+            return format!("cannot load {what} \"{shown}\": BIO_new_file() failed (SSL: {})", no_such_file(shown));
+        }
+        let lib = if since("1.25") { "error:05880002:x509 certificate routines::system lib" } else { "error:0B084002:x509 certificate routines:X509_load_cert_crl_file:system lib" };
+        format!("{} (SSL: {} {lib})", self.lookup(shown), no_such_file(shown))
+    }
+
+    fn ca_read(self, shown: &str, bytes: &[u8]) -> Option<String> {
+        if !since("1.27") { return cert_crl_file(bytes).map(|e| format!("{}{e}", self.lookup(shown))) }
+        if self != Kind::Crl { return pem(Kind::Certificate, bytes).map(|e| format!("cannot load certificate \"{shown}\": PEM_read_bio_X509_AUX() failed (SSL: {e})")) }
+        let e = match blocks(bytes).into_iter().find(|(name, _)| name == "X509 CRL") {
+            None => "error:0480006C:PEM routines::no start line:Expecting: X509 CRL".to_string(),
+            Some((_, body)) => match base64(&body) {
+                None => bad_base64(),
+                Some(der) if der_too_long(&der) => format!("{} error:0488000D:PEM routines::ASN1 lib", too_long_head("X509_CRL")),
+                Some(_) => return None,
+            },
+        };
+        Some(format!("cannot load CRL \"{shown}\": PEM_read_bio_X509_CRL() failed (SSL: {e})"))
     }
 
     fn what(self) -> &'static str {
@@ -60,6 +96,7 @@ impl Load {
         for (kind, path, at) in &self.files {
             let given = match kind {
                 Kind::Certificate | Kind::Key => self.pem_file(*kind, path, files)?,
+                Kind::Client | Kind::Trusted | Kind::Crl => ca_file(*kind, path, files)?,
                 _ => read(*kind, path, at, files)?,
             };
             if !given { unread.push((kind.directive(), path.clone(), at.clone())) }
@@ -83,6 +120,19 @@ impl Load {
             Some(e) => Err(format!("cannot load {} \"{shown}\": {} failed (SSL: {e})", kind.what(), kind.reader())),
             None => Ok(true),
         }
+    }
+}
+
+fn ca_file(kind: Kind, path: &Path, files: &dyn Files) -> Result<bool, String> {
+    let shown = path.display().to_string();
+    let bytes = match files.bytes(path, None) {
+        Ok(bytes) => bytes,
+        Err(e) if matches!(e, Unread::Open(2, _)) || e == Unread::NotGiven && files.whole() => return Err(kind.ca_missing(&shown)),
+        Err(_) => return Ok(false),
+    };
+    match kind.ca_read(&shown, &bytes) {
+        Some(e) => Err(e),
+        None => Ok(true),
     }
 }
 
@@ -140,12 +190,56 @@ fn bad_base64() -> String {
     if since("1.25") { "error:04800064:PEM routines::bad base64 decode".into() } else { "error:09091064:PEM routines:PEM_read_bio_ex:bad base64 decode".into() }
 }
 
-fn too_long() -> String {
+fn too_long_head(kind: &str) -> String {
     if since("1.25") {
-        "error:0680009B:asn1 encoding routines::too long error:06800066:asn1 encoding routines::bad object header error:0688010A:asn1 encoding routines::nested asn1 error:Type=X509 error:0488000D:PEM routines::ASN1 lib".into()
+        format!("error:0680009B:asn1 encoding routines::too long error:06800066:asn1 encoding routines::bad object header error:0688010A:asn1 encoding routines::nested asn1 error:Type={kind}")
     } else {
-        "error:0D07209B:asn1 encoding routines:ASN1_get_object:too long error:0D068066:asn1 encoding routines:asn1_check_tlen:bad object header error:0D07803A:asn1 encoding routines:asn1_item_embed_d2i:nested asn1 error:Type=X509 error:0906700D:PEM routines:PEM_ASN1_read_bio:ASN1 lib".into()
+        format!("error:0D07209B:asn1 encoding routines:ASN1_get_object:too long error:0D068066:asn1 encoding routines:asn1_check_tlen:bad object header error:0D07803A:asn1 encoding routines:asn1_item_embed_d2i:nested asn1 error:Type={kind}")
     }
+}
+
+fn too_long() -> String {
+    let tail = if since("1.25") { "error:0488000D:PEM routines::ASN1 lib" } else { "error:0906700D:PEM routines:PEM_ASN1_read_bio:ASN1 lib" };
+    format!("{} {tail}", too_long_head("X509"))
+}
+
+fn cert_crl_file(bytes: &[u8]) -> Option<String> {
+    let mut found = false;
+    for (name, body) in blocks(bytes) {
+        let kind = match name.as_str() {
+            "X509 CRL" => "X509_CRL",
+            n if Kind::Certificate.named(n) => "X509",
+            _ => continue,
+        };
+        match base64(&body) {
+            None => return Some(String::new()),
+            Some(der) if der_too_long(&der) => {
+                let tail = if since("1.25") { "error:0488000D:PEM routines::ASN1 lib error:05880009:x509 certificate routines::PEM lib" } else { "error:0907400D:PEM routines:PEM_X509_INFO_read_bio:ASN1 lib error:0B084009:x509 certificate routines:X509_load_cert_crl_file:PEM lib" };
+                return Some(format!(" (SSL: {} {tail})", too_long_head(kind)));
+            }
+            Some(_) => found = true,
+        }
+    }
+    if found { return None }
+    Some(if since("1.25") { " (SSL: error:05800088:x509 certificate routines::no certificate or crl found)".into() } else { " (SSL: error:0B084088:x509 certificate routines:X509_load_cert_crl_file:no certificate or crl found)".into() })
+}
+
+fn blocks(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut lines = text.lines().map(|l| l.trim_end_matches('\r'));
+    let mut found = Vec::new();
+    while let Some(line) = lines.next() {
+        let Some(name) = line.strip_prefix("-----BEGIN ").and_then(|l| l.strip_suffix("-----")) else { continue };
+        let end = format!("-----END {name}-----");
+        let mut body = Vec::new();
+        for line in lines.by_ref() {
+            if line == end { break }
+            if line.contains(':') { continue }
+            body.extend(line.bytes().filter(|b| !b.is_ascii_whitespace()));
+        }
+        found.push((name.to_string(), body));
+    }
+    found
 }
 
 fn pem(kind: Kind, bytes: &[u8]) -> Option<String> {
@@ -241,6 +335,43 @@ mod tests {
         assert_eq!(said("1.28", Kind::Key, CERT), Some("error:1E08010C:DECODER routines::unsupported:No supported data to decode. Input type: PEM".into()));
         assert_eq!(said("1.28", Kind::Key, KEY), None);
         assert_eq!(said("1.24", Kind::Key, "-----BEGIN RSA PRIVATE KEY-----\nAA==\n-----END RSA PRIVATE KEY-----\n"), None);
+    }
+
+    const CRL: &str = "-----BEGIN X509 CRL-----\nMAMCAQE=\n-----END X509 CRL-----\n";
+    const BROKEN_CRL: &str = "-----BEGIN X509 CRL-----\nMIIBszCBnAIBATANBgkqhkiG9w0BAQsFADA=\n-----END X509 CRL-----\n";
+
+    fn ca(minor: &str, ca: Ca, text: &str) -> Option<String> {
+        at_nginx(minor, || ca.read("/c/ca.pem", text.as_bytes()))
+    }
+
+    #[test]
+    fn ca_files_read_as_nginx_words_them_per_minor() {
+        assert_eq!(ca("1.24", Ca::Trusted, "not a certificate\n"), Some("SSL_CTX_load_verify_locations(\"/c/ca.pem\") failed (SSL: error:0B084088:x509 certificate routines:X509_load_cert_crl_file:no certificate or crl found)".into()));
+        assert_eq!(ca("1.25", Ca::Client, KEY), Some("SSL_CTX_load_verify_locations(\"/c/ca.pem\") failed (SSL: error:05800088:x509 certificate routines::no certificate or crl found)".into()));
+        assert_eq!(ca("1.26", Ca::Trusted, CERT), None);
+        assert_eq!(ca("1.27", Ca::Trusted, "not a certificate\n"), Some("cannot load certificate \"/c/ca.pem\": PEM_read_bio_X509_AUX() failed (SSL: error:0480006C:PEM routines::no start line:Expecting: TRUSTED CERTIFICATE)".into()));
+        assert_eq!(ca("1.28", Ca::Client, ""), Some("cannot load certificate \"/c/ca.pem\": PEM_read_bio_X509_AUX() failed (SSL: error:0480006C:PEM routines::no start line:Expecting: TRUSTED CERTIFICATE)".into()));
+        assert_eq!(ca("1.28", Ca::Client, CERT), None);
+    }
+
+    #[test]
+    fn crls_read_as_nginx_words_them_per_minor() {
+        assert_eq!(ca("1.24", Ca::Crl, "not a certificate revocation list\n"), Some("X509_LOOKUP_load_file(\"/c/ca.pem\") failed (SSL: error:0B084088:x509 certificate routines:X509_load_cert_crl_file:no certificate or crl found)".into()));
+        assert_eq!(ca("1.25", Ca::Crl, ""), Some("X509_LOOKUP_load_file(\"/c/ca.pem\") failed (SSL: error:05800088:x509 certificate routines::no certificate or crl found)".into()));
+        assert_eq!(ca("1.26", Ca::Crl, CERT), None);
+        assert_eq!(ca("1.27", Ca::Crl, CERT), Some("cannot load CRL \"/c/ca.pem\": PEM_read_bio_X509_CRL() failed (SSL: error:0480006C:PEM routines::no start line:Expecting: X509 CRL)".into()));
+        assert_eq!(ca("1.28", Ca::Crl, CRL), None);
+        assert_eq!(ca("1.24", Ca::Crl, BROKEN_CRL), Some("X509_LOOKUP_load_file(\"/c/ca.pem\") failed (SSL: error:0D07209B:asn1 encoding routines:ASN1_get_object:too long error:0D068066:asn1 encoding routines:asn1_check_tlen:bad object header error:0D07803A:asn1 encoding routines:asn1_item_embed_d2i:nested asn1 error:Type=X509_CRL error:0907400D:PEM routines:PEM_X509_INFO_read_bio:ASN1 lib error:0B084009:x509 certificate routines:X509_load_cert_crl_file:PEM lib)".into()));
+        assert_eq!(ca("1.26", Ca::Crl, BROKEN_CRL), Some("X509_LOOKUP_load_file(\"/c/ca.pem\") failed (SSL: error:0680009B:asn1 encoding routines::too long error:06800066:asn1 encoding routines::bad object header error:0688010A:asn1 encoding routines::nested asn1 error:Type=X509_CRL error:0488000D:PEM routines::ASN1 lib error:05880009:x509 certificate routines::PEM lib)".into()));
+        assert_eq!(ca("1.28", Ca::Crl, BROKEN_CRL), Some("cannot load CRL \"/c/ca.pem\": PEM_read_bio_X509_CRL() failed (SSL: error:0680009B:asn1 encoding routines::too long error:06800066:asn1 encoding routines::bad object header error:0688010A:asn1 encoding routines::nested asn1 error:Type=X509_CRL error:0488000D:PEM routines::ASN1 lib)".into()));
+    }
+
+    #[test]
+    fn missing_ca_files_word_the_loader_per_minor() {
+        assert_eq!(at_nginx("1.24", || Ca::Crl.missing("/c/m.pem")), "X509_LOOKUP_load_file(\"/c/m.pem\") failed (SSL: error:02001002:system library:fopen:No such file or directory:fopen('/c/m.pem','r') error:2006D080:BIO routines:BIO_new_file:no such file error:0B084002:x509 certificate routines:X509_load_cert_crl_file:system lib)");
+        assert_eq!(at_nginx("1.25", || Ca::Client.missing("/c/m.pem")), "SSL_CTX_load_verify_locations(\"/c/m.pem\") failed (SSL: error:80000002:system library::No such file or directory:calling fopen(/c/m.pem, r) error:10000080:BIO routines::no such file error:05880002:x509 certificate routines::system lib)");
+        assert_eq!(at_nginx("1.27", || Ca::Trusted.missing("/c/m.pem")), "cannot load certificate \"/c/m.pem\": BIO_new_file() failed (SSL: error:80000002:system library::No such file or directory:calling fopen(/c/m.pem, r) error:10000080:BIO routines::no such file)");
+        assert_eq!(at_nginx("1.28", || Ca::Crl.missing("/c/m.pem")), "cannot load CRL \"/c/m.pem\": BIO_new_file() failed (SSL: error:80000002:system library::No such file or directory:calling fopen(/c/m.pem, r) error:10000080:BIO routines::no such file)");
     }
 
     #[test]
