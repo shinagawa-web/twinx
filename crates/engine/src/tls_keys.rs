@@ -11,15 +11,93 @@ enum Public<'a> {
     Point(&'static [u8], &'a [u8]),
 }
 
-pub fn encrypted(key: &[u8]) -> bool {
-    block(key, |name| name == "ENCRYPTED PRIVATE KEY").is_some_and(|(name, _)| name == "ENCRYPTED PRIVATE KEY")
+pub fn no_password(key: &[u8]) -> Option<&'static str> {
+    if block(key, |name| name == "ENCRYPTED PRIVATE KEY").is_some_and(|(name, _)| name == "ENCRYPTED PRIVATE KEY") {
+        return Some(if since("1.25") {
+            "error:1400006B:UI routines::processing error:while reading strings error:0480006D:PEM routines::problems getting password error:07880109:common libcrypto routines::interrupted or cancelled error:07880109:common libcrypto routines::interrupted or cancelled error:1C80009F:Provider routines::unable to get passphrase error:1400006B:UI routines::processing error:while reading strings error:0480006D:PEM routines::problems getting password error:07880109:common libcrypto routines::interrupted or cancelled error:04800068:PEM routines::bad password read"
+        } else {
+            "error:2807106B:UI routines:UI_process:processing error:while reading strings error:0906406D:PEM routines:PEM_def_callback:problems getting password error:0907B068:PEM routines:PEM_read_bio_PrivateKey:bad password read"
+        })
+    }
+    legacy_encrypted(key).then(|| if since("1.25") {
+        "error:1400006B:UI routines::processing error:while reading strings error:0480006D:PEM routines::problems getting password error:07880109:common libcrypto routines::interrupted or cancelled error:07880109:common libcrypto routines::interrupted or cancelled error:04800068:PEM routines::bad password read"
+    } else {
+        "error:2807106B:UI routines:UI_process:processing error:while reading strings error:0906406D:PEM routines:PEM_def_callback:problems getting password error:0906A068:PEM routines:PEM_do_header:bad password read"
+    })
 }
 
-pub fn no_password() -> &'static str {
+fn legacy_encrypted(key: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(key);
+    let mut lines = text.lines().map(|l| l.trim_end_matches('\r'));
+    lines.find(|l| l.strip_prefix("-----BEGIN ").and_then(|l| l.strip_suffix("-----")).is_some_and(|n| n.ends_with(" PRIVATE KEY"))).is_some() && lines.next() == Some("Proc-Type: 4,ENCRYPTED")
+}
+
+pub fn password_lines(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut lines: Vec<Vec<u8>> = bytes.split(|&b| b == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l).to_vec()).filter(|l| !l.is_empty()).collect();
+    if lines.is_empty() { lines.push(Vec::new()) }
+    lines
+}
+
+pub fn wrong_password(key: &[u8], passwords: &[Vec<u8>]) -> Option<&'static str> {
+    if let Some((_, der)) = block(key, |name| name == "ENCRYPTED PRIVATE KEY") {
+        let info = pkcs8::EncryptedPrivateKeyInfoRef::try_from(der.as_slice()).ok()?;
+        let refused = |password: &Vec<u8>| matches!(info.decrypt(password), Err(pkcs8::Error::EncryptedPrivateKey(pkcs8::pkcs5::Error::DecryptFailed)));
+        return passwords.iter().all(refused).then(bad_decrypt)
+    }
+    let (size, iv, body) = legacy(key)?;
+    passwords.iter().all(|password| !unpadded(size, &bytes_to_key(password, &iv[..8], size), &iv, &body)).then(legacy_bad_decrypt)
+}
+
+fn legacy(key: &[u8]) -> Option<(usize, Vec<u8>, Vec<u8>)> {
+    let text = String::from_utf8_lossy(key);
+    let mut lines = text.lines().map(|l| l.trim_end_matches('\r'));
+    let name = lines.find_map(|l| l.strip_prefix("-----BEGIN ").and_then(|l| l.strip_suffix("-----")).filter(|n| n.ends_with(" PRIVATE KEY")))?.to_string();
+    if lines.next()? != "Proc-Type: 4,ENCRYPTED" { return None }
+    let (cipher, iv) = lines.next()?.strip_prefix("DEK-Info: ")?.split_once(',')?;
+    let size = match cipher { "AES-128-CBC" => 16, "AES-192-CBC" => 24, "AES-256-CBC" => 32, _ => return None };
+    let iv = (0..iv.len()).step_by(2).map(|i| iv.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect::<Option<Vec<u8>>>()?;
+    if iv.len() != 16 { return None }
+    let end = format!("-----END {name}-----");
+    let body: Vec<u8> = lines.take_while(|l| *l != end).flat_map(|l| l.bytes().filter(|b| !b.is_ascii_whitespace())).collect();
+    let body = crate::tls_files::base64(&body)?;
+    (!body.is_empty() && body.len() % 16 == 0).then_some((size, iv, body))
+}
+
+fn bytes_to_key(password: &[u8], salt: &[u8], size: usize) -> Vec<u8> {
+    use md5::Digest;
+    let mut key = Vec::new();
+    let mut last = Vec::new();
+    while key.len() < size {
+        last = md5::Md5::new().chain_update(&last).chain_update(password).chain_update(salt).finalize().to_vec();
+        key.extend_from_slice(&last);
+    }
+    key.truncate(size);
+    key
+}
+
+fn unpadded(size: usize, key: &[u8], iv: &[u8], body: &[u8]) -> bool {
+    use cbc::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
+    let mut buf = body.to_vec();
+    match size {
+        16 => cbc::Decryptor::<aes::Aes128>::new_from_slices(key, iv).is_ok_and(|d| d.decrypt_padded::<Pkcs7>(&mut buf).is_ok()),
+        24 => cbc::Decryptor::<aes::Aes192>::new_from_slices(key, iv).is_ok_and(|d| d.decrypt_padded::<Pkcs7>(&mut buf).is_ok()),
+        _ => cbc::Decryptor::<aes::Aes256>::new_from_slices(key, iv).is_ok_and(|d| d.decrypt_padded::<Pkcs7>(&mut buf).is_ok()),
+    }
+}
+
+fn legacy_bad_decrypt() -> &'static str {
     if since("1.25") {
-        "error:1400006B:UI routines::processing error:while reading strings error:0480006D:PEM routines::problems getting password error:07880109:common libcrypto routines::interrupted or cancelled error:07880109:common libcrypto routines::interrupted or cancelled error:1C80009F:Provider routines::unable to get passphrase error:1400006B:UI routines::processing error:while reading strings error:0480006D:PEM routines::problems getting password error:07880109:common libcrypto routines::interrupted or cancelled error:04800068:PEM routines::bad password read"
+        "error:1C800064:Provider routines::bad decrypt error:04800065:PEM routines::bad decrypt"
     } else {
-        "error:2807106B:UI routines:UI_process:processing error:while reading strings error:0906406D:PEM routines:PEM_def_callback:problems getting password error:0907B068:PEM routines:PEM_read_bio_PrivateKey:bad password read"
+        "error:06065064:digital envelope routines:EVP_DecryptFinal_ex:bad decrypt error:0906A065:PEM routines:PEM_do_header:bad decrypt"
+    }
+}
+
+fn bad_decrypt() -> &'static str {
+    if since("1.25") {
+        "error:1C800064:Provider routines::bad decrypt error:11800074:PKCS12 routines::pkcs12 cipherfinal error:maybe wrong password error:1C800064:Provider routines::bad decrypt error:11800074:PKCS12 routines::pkcs12 cipherfinal error:maybe wrong password"
+    } else {
+        "error:06065064:digital envelope routines:EVP_DecryptFinal_ex:bad decrypt error:23077074:PKCS12 routines:PKCS12_pbe_crypt:pkcs12 cipherfinal error error:2306A075:PKCS12 routines:PKCS12_item_decrypt_d2i:pkcs12 pbe crypt error error:0907B00D:PEM routines:PEM_read_bio_PrivateKey:ASN1 lib"
     }
 }
 
@@ -322,7 +400,7 @@ MC4CAQAwBQYDK2VwBCIEIHIUh9l5qb28I852+3Dp6OUK3Z9dmDuTy3WogwIriSJQ
         use crate::tls_files::{Kind, Load};
         let files = Given(vec![("/c/rsa.crt", RSA_CERT), ("/c/rsa.key", RSA_KEY), ("/c/ec.crt", EC_CERT), ("/c/ec.key", EC_KEY), ("/c/other.key", RSA_OTHER), ("/c/enc.key", "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMAA=\n-----END ENCRYPTED PRIVATE KEY-----\n")]);
         let files_given = pairs.iter().flat_map(|(c, k)| [(Kind::Certificate, c.into(), "t.conf:3".to_string()), (Kind::Key, k.into(), "t.conf:4".to_string())]).collect();
-        at_nginx("1.28", || Load { prefix: "/p".into(), files: files_given, passwords }.check(&files).map(|_| ()))
+        at_nginx("1.28", || Load { prefix: "/p".into(), files: files_given, passwords: passwords.then(|| "/c/passwords".into()) }.check(&files).map(|_| ()))
     }
 
     #[test]
@@ -337,9 +415,64 @@ MC4CAQAwBQYDK2VwBCIEIHIUh9l5qb28I852+3Dp6OUK3Z9dmDuTy3WogwIriSJQ
 
     #[test]
     fn an_encrypted_key_without_passwords_is_worded_per_minor() {
-        assert!(encrypted(b"-----BEGIN ENCRYPTED PRIVATE KEY-----\nMAA=\n-----END ENCRYPTED PRIVATE KEY-----\n"));
-        assert!(!encrypted(RSA_KEY.as_bytes()));
-        assert!(at_nginx("1.24", no_password).ends_with("PEM_read_bio_PrivateKey:bad password read"));
-        assert!(at_nginx("1.25", no_password).ends_with("error:04800068:PEM routines::bad password read"));
+        let pkcs8 = b"-----BEGIN ENCRYPTED PRIVATE KEY-----\nMAA=\n-----END ENCRYPTED PRIVATE KEY-----\n";
+        assert_eq!(no_password(RSA_KEY.as_bytes()), None);
+        assert!(at_nginx("1.24", || no_password(pkcs8)).unwrap().ends_with("PEM_read_bio_PrivateKey:bad password read"));
+        assert!(at_nginx("1.25", || no_password(pkcs8)).unwrap().ends_with("error:04800068:PEM routines::bad password read"));
+        assert!(at_nginx("1.24", || no_password(LEGACY_SECRET.as_bytes())).unwrap().ends_with("PEM_do_header:bad password read"));
+        assert!(at_nginx("1.25", || no_password(LEGACY_SECRET.as_bytes())).unwrap().ends_with("interrupted or cancelled error:04800068:PEM routines::bad password read"));
+    }
+
+    const PKCS8_SECRET: &str = "-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIHsMFcGCSqGSIb3DQEFDTBKMCkGCSqGSIb3DQEFDDAcBAii1oWvlqPxXQICCAAw
+DAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEFCXKT9A2mrf18XpJhZ2zyQEgZAk
+6s33HXalGVYSsy1ugjoKwKPjAJD/VlKrLThfnIhs9eh4maK54UjfN2OdonLDPeBZ
+Ke8RlwscrqoqbVaLCA6Bbn7DiQHvVH92FmgIyZfx8B8eUwDarZb2BmheCtIXzvra
+nhDsEq0uMASo1D9IrTzsuP2Kr2BEznMFDbQWVi7d+lQXzApZsMP0NcmIES32/+Q=
+-----END ENCRYPTED PRIVATE KEY-----
+";
+
+    const LEGACY_SECRET: &str = "-----BEGIN EC PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: AES-128-CBC,65FAF78BC4AA68C763C19BFB82807583
+
+kbJaM495e+AkOQYvc3PfWYZvgtmRF2isdEk+X35hQU/BlrUsKlls6GvCM7wpOPqM
+Li/QTEeUHY8HChFNDicB+XZU4WXD0qCe8suLdhHh4jsbWOVm5GglBqelYRDNzQ7C
+W1AyTGfKg9f/Qkd0VER+ufH1wb9cvl7hLxU2Y8yMoKc=
+-----END EC PRIVATE KEY-----
+";
+
+    fn tried(minor: &str, key: &str, file: &str) -> Option<&'static str> {
+        at_nginx(minor, || wrong_password(key.as_bytes(), &password_lines(file.as_bytes())))
+    }
+
+    #[test]
+    fn password_lines_skip_empty_lines_and_carriage_returns() {
+        assert_eq!(password_lines(b"one\r\n\ntwo"), vec![b"one".to_vec(), b"two".to_vec()]);
+        assert_eq!(password_lines(b"\n\n"), vec![Vec::<u8>::new()]);
+    }
+
+    #[test]
+    fn a_pkcs8_key_is_accepted_when_any_line_decrypts_it() {
+        assert_eq!(tried("1.31", PKCS8_SECRET, "secret\n"), None);
+        assert_eq!(tried("1.31", PKCS8_SECRET, "wrong-secret\nsecret\n"), None);
+    }
+
+    #[test]
+    fn a_pkcs8_key_no_line_decrypts_is_refused_per_minor() {
+        assert!(tried("1.24", PKCS8_SECRET, "wrong-secret\nanother\n").unwrap().starts_with("error:06065064:digital envelope routines:EVP_DecryptFinal_ex:bad decrypt"));
+        assert!(tried("1.25", PKCS8_SECRET, "wrong-secret\n").unwrap().ends_with("pkcs12 cipherfinal error:maybe wrong password"));
+    }
+
+    #[test]
+    fn a_legacy_pem_key_is_decrypted_with_each_line() {
+        assert_eq!(tried("1.31", LEGACY_SECRET, "wrong-secret\nsecret\n"), None);
+        assert_eq!(tried("1.31", LEGACY_SECRET, "wrong-secret\n"), Some("error:1C800064:Provider routines::bad decrypt error:04800065:PEM routines::bad decrypt"));
+        assert!(tried("1.18", LEGACY_SECRET, "wrong-secret\n").unwrap().ends_with("PEM_do_header:bad decrypt"));
+    }
+
+    #[test]
+    fn a_plain_key_is_not_tried() {
+        assert_eq!(tried("1.31", "-----BEGIN PRIVATE KEY-----\nMAA=\n-----END PRIVATE KEY-----\n", "secret\n"), None);
     }
 }

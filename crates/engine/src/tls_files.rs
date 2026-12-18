@@ -88,16 +88,17 @@ const PASSWORD_BUFFER: usize = 4096;
 pub struct Load {
     pub prefix: PathBuf,
     pub files: Vec<(Kind, PathBuf, String)>,
-    pub passwords: bool,
+    pub passwords: Option<PathBuf>,
 }
 
 impl Load {
     pub fn check(&self, files: &dyn Files) -> Result<Vec<(&'static str, PathBuf, String)>, String> {
         let mut unread = Vec::new();
         let mut cert = None;
+        let lines = self.passwords.as_ref().and_then(|p| files.bytes(p, None).ok()).map(|b| crate::tls_keys::password_lines(&b));
         for (kind, path, at) in &self.files {
             let given = match kind {
-                Kind::Certificate | Kind::Key => self.pem_file(*kind, path, files, &mut cert)?,
+                Kind::Certificate | Kind::Key => self.pem_file(*kind, path, files, &mut cert, lines.as_deref())?,
                 Kind::Client | Kind::Trusted | Kind::Crl => ca_file(*kind, path, files)?,
                 _ => read(*kind, path, at, files)?,
             };
@@ -106,7 +107,7 @@ impl Load {
         Ok(unread)
     }
 
-    fn pem_file(&self, kind: Kind, path: &Path, files: &dyn Files, cert: &mut Option<Vec<u8>>) -> Result<bool, String> {
+    fn pem_file(&self, kind: Kind, path: &Path, files: &dyn Files, cert: &mut Option<Vec<u8>>, lines: Option<&[Vec<u8>]>) -> Result<bool, String> {
         let given = path.strip_prefix(&self.prefix).ok().and_then(Path::to_str).and_then(|p| p.strip_prefix("data:"));
         let shown = match given { Some(data) => format!("data:{data}"), None => path.display().to_string() };
         if kind == Kind::Certificate { *cert = None }
@@ -124,7 +125,8 @@ impl Load {
             *cert = Some(bytes);
             return Ok(true);
         }
-        if !self.passwords && crate::tls_keys::encrypted(&bytes) { return Err(format!("cannot load {} \"{shown}\": {} failed (SSL: {})", kind.what(), kind.reader(), crate::tls_keys::no_password())) }
+        if self.passwords.is_none() && let Some(e) = crate::tls_keys::no_password(&bytes) { return Err(format!("cannot load {} \"{shown}\": {} failed (SSL: {e})", kind.what(), kind.reader())) }
+        if let Some(lines) = lines && let Some(e) = crate::tls_keys::wrong_password(&bytes, lines) { return Err(format!("cannot load {} \"{shown}\": {} failed (SSL: {e})", kind.what(), kind.reader())) }
         if let Some(e) = cert.take().and_then(|c| crate::tls_keys::mismatch(&c, &bytes)) { return Err(format!("SSL_CTX_use_PrivateKey(\"{shown}\") failed (SSL: {e})")) }
         Ok(true)
     }
