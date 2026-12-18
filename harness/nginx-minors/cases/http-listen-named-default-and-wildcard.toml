@@ -1,0 +1,12 @@
+differs = ["1.18", "1.19", "1.20", "1.21", "1.22"]
+conf = '''
+events { }
+http {
+    server {
+        listen localhost:8080 default_server;
+    }
+    server {
+        listen *:8080 default_server;
+    }
+}
+'''

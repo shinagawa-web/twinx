@@ -20,7 +20,7 @@ NGINX_LOOP = (
     'echo $? > "${d}nginx-$1.rc"; '
     'done'
 )
-NGINX_VERSION = "nginx -V 2>&1; ldd \"$(command -v nginx)\" 2>&1 | grep -i -e pcre -e libc.so; dpkg-query -W libpcre2-8-0 libpcre3 2>&1"
+NGINX_VERSION = "nginx -V 2>&1; ldd \"$(command -v nginx)\" 2>&1 | grep -i -e pcre -e libc.so; dpkg-query -W libpcre2-8-0 libpcre3 2>&1; getent ahosts localhost 2>&1"
 CASE_KEYS = {"binary", "conf", "differs", "files", "request"}
 REQUEST_KEYS = {"method", "path", "host", "headers", "differs"}
 

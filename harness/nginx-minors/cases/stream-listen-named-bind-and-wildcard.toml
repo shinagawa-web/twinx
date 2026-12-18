@@ -1,0 +1,14 @@
+differs = ["1.18", "1.19", "1.20", "1.21", "1.22"]
+conf = '''
+events { }
+stream {
+    server {
+        listen localhost:9000 bind;
+        return a;
+    }
+    server {
+        listen *:9000 bind;
+        return b;
+    }
+}
+'''
