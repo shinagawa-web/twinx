@@ -29,9 +29,19 @@ impl Load {
             Load::Commands { commands, mut protocols } => conf_commands("ssl_conf_command", &commands, &mut protocols).map(drop),
             Load::Client { load, .. } => check_client(&load).map(drop),
             Load::StreamClient { load, .. } => check_client(&(*load).into()).map(drop),
-            Load::Dhparam(_) | Load::Server { .. } | Load::Mail(_) | Load::Stream(_) | Load::OcspZone { .. } => Ok(()),
+            Load::Server { load, .. } => curves(&load),
+            Load::Stream(load) => curves(&load.server),
+            Load::Mail(load) => {
+                if let Some((list, _)) = &load.ciphers { crate::tls_names::server_ciphers(list, load.server.options.protocols).map(drop).or_else(|e| if e.ends_with("is not implemented by twinx") { Ok(()) } else { Err(e) })? }
+                curves(&load.server)
+            }
+            Load::Dhparam(_) | Load::OcspZone { .. } => Ok(()),
         }
     }
+}
+
+fn curves(load: &ServerLoad) -> Result<(), String> {
+    load.options.curves.as_deref().map_or(Ok(()), crate::tls_names::server_curves)
 }
 
 pub struct StreamLoad {

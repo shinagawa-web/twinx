@@ -155,7 +155,28 @@ pub fn with_tls13(suites: Vec<u16>, commanded: Option<&[u16]>) -> Vec<u16> {
 pub fn curves(list: &str) -> Result<Vec<u16>, String> {
     if list == "auto" { return Ok(GROUPS.iter().map(|g| g.0).collect()) }
     let named = |n: &str| GROUPS.iter().find(|g| curve(g.0).eq_ignore_ascii_case(n) || g.1.eq_ignore_ascii_case(n) || g.2 == Some(n)).map(|g| g.0);
-    list.split(':').map(|n| named(n).ok_or_else(|| format!("SSL_CTX_set1_curves_list(\"{list}\") failed"))).collect()
+    list.split(':').map(|n| named(n).ok_or_else(|| {
+        let queue = if crate::nginx_version::since("1.25") && crate::nginx_version::before("1.28") { format!(" (SSL: error:0A080106:SSL routines::passed invalid argument:group '{n}' cannot be set)") } else { String::new() };
+        format!("SSL_CTX_set1_curves_list(\"{list}\") failed{queue}")
+    })).collect()
+}
+
+const OPENSSL_GROUPS: &[&str] = &[
+    "sect163k1", "sect163r1", "sect163r2", "sect193r1", "sect193r2", "sect233k1", "sect233r1", "sect239k1", "sect283k1", "sect283r1",
+    "sect409k1", "sect409r1", "sect571k1", "sect571r1", "secp160k1", "secp160r1", "secp160r2", "secp192k1", "secp224k1", "secp224r1",
+    "secp256k1", "secp256r1", "prime192v1", "prime256v1", "secp384r1", "secp521r1", "brainpoolP256r1", "brainpoolP384r1", "brainpoolP512r1",
+    "brainpoolP256r1tls13", "brainpoolP384r1tls13", "brainpoolP512r1tls13", "X25519", "X448", "ffdhe2048", "ffdhe3072", "ffdhe4096",
+    "ffdhe6144", "ffdhe8192", "P-192", "P-224", "P-256", "P-384", "P-521", "K-163", "K-233", "K-283", "K-409", "K-571", "B-163", "B-233",
+    "B-283", "B-409", "B-571", "MLKEM512", "MLKEM768", "MLKEM1024", "X25519MLKEM768", "SecP256r1MLKEM768", "SecP384r1MLKEM1024",
+    "X448MLKEM1024", "SM2", "curveSM2", "curveSM2MLKEM768",
+];
+
+pub fn server_curves(list: &str) -> Result<(), String> {
+    if list == "auto" { return Ok(()) }
+    match list.split(':').find(|n| !OPENSSL_GROUPS.iter().any(|g| g.eq_ignore_ascii_case(n))) {
+        Some(_) => curves(list).map(drop),
+        None => Ok(()),
+    }
 }
 
 const PROTOCOLS: [&str; 6] = ["SSLv2", "SSLv3", "TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3"];
@@ -206,6 +227,11 @@ const SSL_OPTIONS: &[&str] = &[
 
 const SSL_VERSIONS: &[&str] = &["SSLv3", "TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3"];
 
+fn conf_command_failed(name: &str, value: &str, reason: &str, code: &str) -> String {
+    let queue = if crate::nginx_version::since("1.25") { format!("error:0A000{code}:SSL routines::{reason}") } else { format!("error:1414E{code}:SSL routines:SSL_CONF_cmd:{reason}") };
+    format!("SSL_CONF_cmd(\"{name}\", \"{value}\") failed (SSL: {queue})")
+}
+
 pub fn conf_command_file(name: &str) -> bool {
     ["Certificate", "PrivateKey"].iter().any(|n| n.eq_ignore_ascii_case(name))
 }
@@ -214,9 +240,9 @@ pub fn conf_commands(directive: &str, commands: &[(String, String)], protocols: 
     let mut done = Commanded::default();
     let (mut mask, mut bounds) = (*protocols, [0, SSL_VERSIONS.len() - 1]);
     for (name, value) in commands {
-        let failed = || format!("SSL_CONF_cmd(\"{name}\", \"{value}\") failed");
+        let failed = || conf_command_failed(name, value, &format!("bad value:cmd={name}, value={value}"), "180");
         let refused = |what: String| format!("{what} in \"{directive}\" is not implemented by twinx");
-        let Some(command) = SSL_CONF_COMMANDS.iter().copied().find(|c| c.eq_ignore_ascii_case(name)) else { return Err(failed()) };
+        let Some(command) = SSL_CONF_COMMANDS.iter().copied().find(|c| c.eq_ignore_ascii_case(name)) else { return Err(conf_command_failed(name, value, &format!("unknown cmd name:cmd={name}"), "182")) };
         let list = |names: &[&'static str]| value.split(',').map(str::trim).map(|o| {
             let (on, word) = o.strip_prefix('-').map_or((true, o.strip_prefix('+').unwrap_or(o)), |o| (false, o));
             names.iter().copied().find(|n| n.eq_ignore_ascii_case(word)).map(|n| (on, n)).ok_or_else(failed)
@@ -351,5 +377,26 @@ mod tests {
         assert_eq!(names("x25519:P-384:secp256r1").unwrap(), "X25519:secp384r1:prime256v1");
         assert_eq!(names("auto").unwrap(), "X25519:prime256v1:secp384r1");
         assert_eq!(names("prime256v1:nope").unwrap_err(), "SSL_CTX_set1_curves_list(\"prime256v1:nope\") failed");
+    }
+
+    #[test]
+    fn refuses_unknown_curves_with_the_queue_of_openssl_3_0_to_3_4() {
+        use crate::nginx_version::{with, NginxVersion};
+        let at = |minor: &str, list: &str| with(Some(NginxVersion::find(minor).unwrap()), || server_curves(list));
+        assert_eq!(at("1.24", "brainpoolP512r1x"), Err("SSL_CTX_set1_curves_list(\"brainpoolP512r1x\") failed".to_string()));
+        assert_eq!(at("1.25", "prime256v1:brainpoolP512r1x"), Err("SSL_CTX_set1_curves_list(\"prime256v1:brainpoolP512r1x\") failed (SSL: error:0A080106:SSL routines::passed invalid argument:group 'brainpoolP512r1x' cannot be set)".to_string()));
+        assert_eq!(at("1.27", "nope"), Err("SSL_CTX_set1_curves_list(\"nope\") failed (SSL: error:0A080106:SSL routines::passed invalid argument:group 'nope' cannot be set)".to_string()));
+        assert_eq!(at("1.28", "nope"), Err("SSL_CTX_set1_curves_list(\"nope\") failed".to_string()));
+        assert_eq!(at("1.31", "secp521r1:X448:brainpoolP512r1"), Ok(()));
+    }
+
+    #[test]
+    fn conf_command_failures_carry_the_openssl_queue() {
+        use crate::nginx_version::{with, NginxVersion};
+        let at = |minor: &str, name: &str, value: &str| with(Some(NginxVersion::find(minor).unwrap()), || conf_commands("ssl_conf_command", &[(name.to_string(), value.to_string())], &mut [true, true]).map(drop));
+        assert_eq!(at("1.19", "NoSuchCommand", "on"), Err("SSL_CONF_cmd(\"NoSuchCommand\", \"on\") failed (SSL: error:1414E182:SSL routines:SSL_CONF_cmd:unknown cmd name:cmd=NoSuchCommand)".to_string()));
+        assert_eq!(at("1.24", "Options", "NoSuchOption"), Err("SSL_CONF_cmd(\"Options\", \"NoSuchOption\") failed (SSL: error:1414E180:SSL routines:SSL_CONF_cmd:bad value:cmd=Options, value=NoSuchOption)".to_string()));
+        assert_eq!(at("1.25", "NoSuchCommand", "on"), Err("SSL_CONF_cmd(\"NoSuchCommand\", \"on\") failed (SSL: error:0A000182:SSL routines::unknown cmd name:cmd=NoSuchCommand)".to_string()));
+        assert_eq!(at("1.31", "MinProtocol", "TLSv9"), Err("SSL_CONF_cmd(\"MinProtocol\", \"TLSv9\") failed (SSL: error:0A000180:SSL routines::bad value:cmd=MinProtocol, value=TLSv9)".to_string()));
     }
 }
