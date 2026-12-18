@@ -109,6 +109,19 @@ pub const BACKENDS_DIRECTIVES: &[Spec] = &[
     ("uwsgi_pass_request_body", HSL, 1, 1, false),
     ("uwsgi_modifier1", HSL, 1, 1, false),
     ("uwsgi_modifier2", HSL, 1, 1, false),
+    ("tunnel_pass", SRV | LOC | LIF, 0, 1, false),
+    ("tunnel_bind", HSL, 1, 2, false),
+    ("tunnel_buffer_size", HSL, 1, 1, false),
+    ("tunnel_connect_timeout", HSL, 1, 1, false),
+    ("tunnel_next_upstream", HSL, 1, usize::MAX, false),
+    ("tunnel_next_upstream_timeout", HSL, 1, 1, false),
+    ("tunnel_next_upstream_tries", HSL, 1, 1, false),
+    ("tunnel_read_timeout", HSL, 1, 1, false),
+    ("tunnel_send_lowat", HSL, 1, 1, false),
+    ("tunnel_send_timeout", HSL, 1, 1, false),
+    ("tunnel_socket_keepalive", HSL, 1, 1, false),
+    ("tunnel_socket_rcvbuf", HSL, 1, 1, false),
+    ("tunnel_socket_sndbuf", HSL, 1, 1, false),
 ];
 
 pub fn fastcgi_traps(block: &[Directive], skips: &Skips, unread: bool, notes: &mut crate::config::Notes) -> Vec<(String, String)> {
@@ -320,7 +333,19 @@ impl Builder<'_> {
                 let all = block.iter().filter(|v| v.name == d.name).flat_map(|v| v.args.iter().map(move |a| (a, &v.at)));
                 *match d.name.as_str() { "proxy_ignore_headers" => &mut level.proxy_ignore_headers, "fastcgi_ignore_headers" => &mut level.fastcgi_ignore_headers, "scgi_ignore_headers" => &mut level.scgi_ignore_headers, "uwsgi_ignore_headers" => &mut level.uwsgi_ignore_headers, _ => &mut level.grpc_ignore_headers } = all.map(|(a, at)| Some(a.to_ascii_lowercase()).filter(|l| VALUES.contains(&l.as_str())).ok_or_else(|| format!("invalid value \"{a}\" in {at}"))).collect::<Result<_, _>>()?;
             }
-            "fastcgi_send_lowat" | "proxy_send_lowat" => {
+            "tunnel_pass" => self.note(&d.at, "\"tunnel_pass\" is accepted by nginx; twinx's server does not open tunnels for CONNECT requests".into()),
+            "tunnel_bind" | "tunnel_buffer_size" | "tunnel_connect_timeout" | "tunnel_next_upstream" | "tunnel_next_upstream_timeout" | "tunnel_next_upstream_tries" | "tunnel_read_timeout" | "tunnel_send_timeout" | "tunnel_socket_keepalive" | "tunnel_socket_rcvbuf" | "tunnel_socket_sndbuf" => {
+                match d.name.as_str() {
+                    "tunnel_bind" => { proxy_bind(&self.names, &d.args).map_err(at)?; }
+                    "tunnel_buffer_size" | "tunnel_socket_rcvbuf" | "tunnel_socket_sndbuf" => { size(&d.args[0]).map_err(|_| invalid())?; }
+                    "tunnel_next_upstream" => { bitmask::chosen(&d.name, &d.args).map_err(at)?; }
+                    "tunnel_next_upstream_tries" => { d.args[0].parse::<usize>().map_err(|_| at("invalid number".into()))?; }
+                    "tunnel_socket_keepalive" => { flag(d).map_err(at)?; }
+                    _ => { millis(&d.args[0]).map_err(at)?; }
+                }
+                self.note(&d.at, format!("\"{}\" is accepted by nginx; twinx's server does not use it", d.name));
+            }
+            "fastcgi_send_lowat" | "proxy_send_lowat" | "tunnel_send_lowat" => {
                 size(&d.args[0]).map_err(|_| invalid())?;
                 self.obsolete.push(format!("\"{}\" is not supported, ignored in {}", d.name, d.at));
             }

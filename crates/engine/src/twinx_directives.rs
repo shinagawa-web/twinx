@@ -16,7 +16,10 @@ pub fn in_version(name: &str) -> bool {
     }
 }
 
-pub const SINCE_1_31: &[&str] = &["least_time", "proxy_ssl_alpn"];
+pub const SINCE_1_31: &[&str] = &[
+    "least_time", "proxy_ssl_alpn", "tunnel_pass", "tunnel_bind", "tunnel_buffer_size", "tunnel_connect_timeout", "tunnel_next_upstream", "tunnel_next_upstream_timeout",
+    "tunnel_next_upstream_tries", "tunnel_read_timeout", "tunnel_send_lowat", "tunnel_send_timeout", "tunnel_socket_keepalive", "tunnel_socket_rcvbuf", "tunnel_socket_sndbuf",
+];
 
 pub const TWINX_DIRECTIVES: &[TwinxDirective] = &[
     ("daemon", &[Main], 1, 1, false),
@@ -292,6 +295,19 @@ pub const TWINX_DIRECTIVES: &[TwinxDirective] = &[
     ("fastcgi_buffering", &[Http, HttpServer, HttpLocation], 1, 1, false),
     ("fastcgi_force_ranges", &[Http, HttpServer, HttpLocation], 1, 1, false),
     ("grpc_pass", &[HttpLocation, HttpLocationIf], 1, 1, false),
+    ("tunnel_pass", &[HttpServer, HttpLocation, HttpLocationIf], 0, 1, false),
+    ("tunnel_bind", &[Http, HttpServer, HttpLocation], 1, 2, false),
+    ("tunnel_buffer_size", &[Http, HttpServer, HttpLocation], 1, 1, false),
+    ("tunnel_connect_timeout", &[Http, HttpServer, HttpLocation], 1, 1, false),
+    ("tunnel_next_upstream", &[Http, HttpServer, HttpLocation], 1, MANY, false),
+    ("tunnel_next_upstream_timeout", &[Http, HttpServer, HttpLocation], 1, 1, false),
+    ("tunnel_next_upstream_tries", &[Http, HttpServer, HttpLocation], 1, 1, false),
+    ("tunnel_read_timeout", &[Http, HttpServer, HttpLocation], 1, 1, false),
+    ("tunnel_send_lowat", &[Http, HttpServer, HttpLocation], 1, 1, false),
+    ("tunnel_send_timeout", &[Http, HttpServer, HttpLocation], 1, 1, false),
+    ("tunnel_socket_keepalive", &[Http, HttpServer, HttpLocation], 1, 1, false),
+    ("tunnel_socket_rcvbuf", &[Http, HttpServer, HttpLocation], 1, 1, false),
+    ("tunnel_socket_sndbuf", &[Http, HttpServer, HttpLocation], 1, 1, false),
     ("grpc_set_header", &[Http, HttpServer, HttpLocation], 2, 2, false),
     ("grpc_buffer_size", &[Http, HttpServer, HttpLocation], 1, 1, false),
     ("grpc_connect_timeout", &[Http, HttpServer, HttpLocation], 1, 1, false),
