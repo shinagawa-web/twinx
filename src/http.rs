@@ -1313,10 +1313,19 @@ impl Trailers {
     }
 }
 
-async fn finish(resp: &mut Response, (level, r): (&Level, &Request)) {
+async fn finish(resp: &mut Response, at: (&Level, &Request)) {
+    finish_keeping(resp, at, true).await;
+}
+
+async fn finish_discarding(resp: &mut Response, at: (&Level, &Request)) {
+    finish_keeping(resp, at, false).await;
+}
+
+async fn finish_keeping(resp: &mut Response, (level, r): (&Level, &Request), keep: bool) {
     let Some(mut rest) = resp.rest.take() else { return };
     let (read, ended, why);
-    (resp.body, read, ended, resp.cut, why) = read_body(&mut rest.conn.stream, &rest.answer[rest.end..], rest.length, rest.chunked, rest.rate, rest.wait, rest.slot.as_ref()).await;
+    let keep = keep || rest.store.is_some();
+    (resp.body, read, ended, resp.cut, why) = read_body(&mut rest.conn.stream, &rest.answer[rest.end..], (rest.length, rest.chunked, keep), rest.rate, rest.wait, rest.slot.as_ref()).await;
     if let Some(t) = rest.trailers.as_ref().filter(|_| resp.cut.is_none()) {
         let any = t.take(&mut rest.conn.stream, Some(rest.wait.unwrap_or_default())).await;
         resp.unknown_length |= any && rest.length.is_none();
@@ -1402,7 +1411,7 @@ impl Drop for Rest {
         let (mut conn, came) = (self.taken(), [&self.answer[self.end..], &store.raw[..]].concat());
         let (length, chunked, rate, wait, slot) = (self.length, self.chunked, self.rate, self.wait, self.slot.clone());
         crate::clock::spawn_local(async move {
-            let (body, _, _, cut, _) = read_body(&mut conn.stream, &came, length, chunked, rate, wait, slot.as_ref()).await;
+            let (body, _, _, cut, _) = read_body(&mut conn.stream, &came, (length, chunked, true), rate, wait, slot.as_ref()).await;
             if cut.is_none() { store.put(body); }
         });
     }
@@ -1777,7 +1786,7 @@ fn mirror(server: &Server, level: &Level, r: &Request) {
             let server = &config.servers[at];
             let method = sub.method.clone();
             let (mut resp, at, done) = run_subrequest(server, &method, sub).await;
-            finish(&mut resp, (at, &done)).await;
+            finish_discarding(&mut resp, (at, &done)).await;
         });
         r.shared.mirrors.lock().unwrap().push(handle);
     }
@@ -5178,11 +5187,12 @@ fn upstream_header(line: &str) -> Option<(&str, &str)> {
     (!invalid).then(|| (name, value.trim_matches(' ')))
 }
 
-async fn read_body(s: &mut Stream, after: &[u8], length: Option<usize>, chunked: bool, rate: u64, wait: Option<Duration>, slot: Option<&crate::h2::Slot>) -> (Vec<u8>, usize, bool, Option<Box<Cut>>, String) {
+async fn read_body(s: &mut Stream, after: &[u8], (length, chunked, keep): (Option<usize>, bool, bool), rate: u64, wait: Option<Duration>, slot: Option<&crate::h2::Slot>) -> (Vec<u8>, usize, bool, Option<Box<Cut>>, String) {
     let (mut intake, mut chunk, mut failed, mut malformed, mut why) = (Intake::new(rate, after.len()), Vec::new(), false, false, PREMATURE.to_string());
-    let (mut body, mut data, mut read) = (Body::new(length.filter(|_| slot.is_none()).map(|n| n as u64), chunked), Vec::new(), after.len());
+    let (mut body, mut data, mut read, mut got) = (Body::new(length.filter(|_| slot.is_none()).map(|n| n as u64), chunked), Vec::new(), after.len(), false);
     let mut came = body.take(after, &mut data);
     while came == Came::More {
+        if !keep { got |= !data.is_empty(); data.clear(); }
         let n = match read_piece(s, &mut chunk, 4096, (&mut intake, read), wait, slot).await {
             Ok(n) => n,
             Err(e) => { (failed, why) = (true, read_failed("readv", &e)); break }
@@ -5192,12 +5202,13 @@ async fn read_body(s: &mut Stream, after: &[u8], length: Option<usize>, chunked:
                 (failed, malformed) = ended_over_h2(slot);
                 if malformed { why = failed_over_h2(slot); }
             }
-            malformed &= data.is_empty();
+            malformed &= data.is_empty() && !got;
             break;
         }
         read += n;
         came = body.take(&chunk[..n], &mut data);
     }
+    if !keep { data.clear(); }
     let cut = body.cut(failed).then(|| Box::new(Cut { length, malformed: malformed || came == Came::Malformed, failed: None }));
     if came == Came::Malformed { why = "upstream sent invalid chunked response".to_string(); }
     let why = if cut.is_none() || why.is_empty() { String::new() } else { format!("{why} while reading upstream") };
@@ -5675,6 +5686,37 @@ pub(crate) mod tests {
 
     pub(crate) fn at_once<T: Send>(cases: impl IntoIterator<Item = T>, each: impl Fn(T) + Sync) {
         thread::scope(|s| cases.into_iter().for_each(|case| drop(s.spawn(|| each(case)))));
+    }
+
+    #[test]
+    fn a_discarded_upstream_body_is_read_to_the_end_without_being_kept() {
+        let total = 300_000;
+        let read = |keep: bool, chunked: bool| block_on(async move {
+            let (mine, theirs) = tokio::io::duplex(65536);
+            let writer = tokio::task::spawn_local(async move {
+                let mut mine = mine;
+                let piece = vec![b'x'; 10_000];
+                for _ in 0..total / piece.len() {
+                    if chunked { mine.write_all(format!("{:x}\r\n", piece.len()).as_bytes()).await.unwrap(); }
+                    mine.write_all(&piece).await.unwrap();
+                    if chunked { mine.write_all(b"\r\n").await.unwrap(); }
+                }
+                if chunked { mine.write_all(b"0\r\n\r\n").await.unwrap(); }
+                mine
+            });
+            let mut s = Stream::Pipe(theirs.into());
+            let length = (!chunked).then_some(total);
+            let got = read_body(&mut s, b"", (length, chunked, keep), 0, None, None).await;
+            drop(writer.await.unwrap());
+            (got.0.len(), got.0.capacity(), got.2, got.3.is_none())
+        });
+        for chunked in [false, true] {
+            let (len, _, ended, whole) = read(true, chunked);
+            assert_eq!((len, ended, whole), (total, true, true));
+            let (len, capacity, ended, whole) = read(false, chunked);
+            assert_eq!((len, ended, whole), (0, true, true));
+            assert!(capacity <= 8192, "{capacity}");
+        }
     }
 
     #[test]
