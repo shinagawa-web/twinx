@@ -1,0 +1,9 @@
+conf = '''
+events { }
+stream {
+    server {
+        listen 9000 fastopen=5;
+        return a;
+    }
+}
+'''
