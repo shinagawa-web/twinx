@@ -17,7 +17,7 @@ pub fn nested(kind: &Match, path: &str, around: Option<(Kind, &str)>) -> Result<
     if outer == Kind::Exact { return Err(format!("location \"{path}\" cannot be inside the exact location \"{name}\"")); }
     if outer == Kind::Named { return Err(format!("location \"{path}\" cannot be inside the named location \"{name}\"")); }
     if matches!(kind, Match::Named) { return Err(format!("named location \"{path}\" can be on the server level only")); }
-    if !matches!(kind, Match::Regex(_)) && !path.starts_with(name) { return Err(format!("location \"{path}\" is outside location \"{name}\"")); }
+    if !matches!(kind, Match::Regex(_) | Match::Predicate(_)) && outer != Kind::Predicate && !path.starts_with(name) { return Err(format!("location \"{path}\" is outside location \"{name}\"")); }
     Ok(())
 }
 
@@ -25,7 +25,7 @@ pub fn same_locations(block: &[Directive]) -> Result<(), String> {
     let mut seen = std::collections::HashSet::new();
     for d in block.iter().filter(|d| d.name == "location") {
         let key = match &d.args[..] {
-            [p] if !p.starts_with(['@', '~']) => (false, p),
+            [p] if !p.starts_with(['@', '~']) && !(p.starts_with('$') && crate::nginx_version::since("1.31")) => (false, p),
             [m, p] if m == "=" || m == "^~" => (m == "=", p), _ => continue,
         };
         if !seen.insert(key) { return Err(format!("duplicate location \"{}\" in {}", key.1, d.at)); }

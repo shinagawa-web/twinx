@@ -1,0 +1,14 @@
+conf = '''
+events { }
+http {
+    map $arg_beta $beta {
+        1 1;
+    }
+    server {
+        listen 8080;
+        location $beta {
+            proxy_pass http://127.0.0.1:8081/beta/;
+        }
+    }
+}
+'''
