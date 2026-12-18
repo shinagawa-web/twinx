@@ -229,20 +229,20 @@ enum LineOf {
 
 fn read_lines(text: &[u8], file: &Path, dir: &Path, files: &impl Files, line_of: LineOf, notes: &mut Notes) -> (Parsed, Option<String>) {
     let mut parsed = Parsed::default();
-    let error = walk(text, FILE_BUFFER, 0, file, dir, files, line_of, &mut parsed.directives, &mut parsed.read, notes).err();
+    let error = walk(text, FILE_BUFFER, 0, false, file, dir, files, line_of, &mut parsed.directives, &mut parsed.read, notes).err();
     (parsed, error)
 }
 
 pub fn read_parameter(text: &str, dir: &Path, files: &impl Files) -> (Parsed, Option<String>) {
     let mut parsed = Parsed::default();
-    let error = walk(text.as_bytes(), usize::MAX, 0, Path::new("command line"), dir, files, LineOf::LastToken, &mut parsed.directives, &mut parsed.read, &mut Notes::default()).err();
+    let error = walk(text.as_bytes(), usize::MAX, 0, false, Path::new("command line"), dir, files, LineOf::LastToken, &mut parsed.directives, &mut parsed.read, &mut Notes::default()).err();
     (parsed, error)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn walk(text: &[u8], limit: usize, depth: usize, file: &Path, dir: &Path, files: &impl Files, line_of: LineOf, out: &mut Vec<Directive>, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<(), String> {
+fn walk(text: &[u8], limit: usize, depth: usize, geo: bool, file: &Path, dir: &Path, files: &impl Files, line_of: LineOf, out: &mut Vec<Directive>, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<(), String> {
     let mut stack: Vec<Vec<Directive>> = vec![Vec::new()];
-    let result = fill(text, limit, depth, file, dir, files, line_of, &mut stack, read, notes);
+    let result = fill(text, limit, depth, geo, file, dir, files, line_of, &mut stack, read, notes);
     while let Some(inner) = stack.pop() {
         match stack.last_mut() {
             Some(outer) => outer.last_mut().unwrap().block = Some(inner),
@@ -253,7 +253,7 @@ fn walk(text: &[u8], limit: usize, depth: usize, file: &Path, dir: &Path, files:
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fill(text: &[u8], limit: usize, depth: usize, file: &Path, dir: &Path, files: &impl Files, line_of: LineOf, stack: &mut Vec<Vec<Directive>>, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<(), String> {
+fn fill(text: &[u8], limit: usize, depth: usize, geo: bool, file: &Path, dir: &Path, files: &impl Files, line_of: LineOf, stack: &mut Vec<Vec<Directive>>, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<(), String> {
     let at = |line: usize| format!("{}:{}", file.display(), line);
     let mut toks = Vec::new();
     let split = tokenize(text, limit, &mut toks).map_err(|(msg, line)| format!("{msg} in {}", at(line)));
@@ -270,7 +270,8 @@ fn fill(text: &[u8], limit: usize, depth: usize, file: &Path, dir: &Path, files:
                 if first.0 == "include" {
                     if tok == Tok::Open { return Err(format!("directive \"include\" is not terminated by \";\" in {here}")); }
                     if words.len() != 1 { return Err(format!("invalid number of arguments in \"include\" directive in {here}")); }
-                    include(&words.pop().unwrap().0, depth + stack.len() - 1, dir, &here, files, line_of, stack.last_mut().unwrap(), read, notes)?;
+                    let in_geo = match stack.len() { 1 => geo, n => stack[n - 2].last().is_some_and(|d| d.name == "geo") };
+                    include(&words.pop().unwrap().0, depth + stack.len() - 1, in_geo, dir, &here, files, line_of, stack.last_mut().unwrap(), read, notes)?;
                     continue;
                 }
                 if tok == Tok::Open && depth + stack.len() > files.deepest() { return Err(format!("blocks are nested too deeply to be read here in {here}")); }
@@ -380,9 +381,9 @@ impl Notes {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn include(name: &str, depth: usize, dir: &Path, at: &str, source: &impl Files, line_of: LineOf, out: &mut Vec<Directive>, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<(), String> {
+fn include(name: &str, depth: usize, geo: bool, dir: &Path, at: &str, source: &impl Files, line_of: LineOf, out: &mut Vec<Directive>, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<(), String> {
     let path = dir.join(name);
-    let files = if path.to_string_lossy().contains(['*', '?', '[']) {
+    let files = if path.to_string_lossy().contains(['*', '?', '[']) && !(geo && crate::nginx_version::before("1.29")) {
         match source.glob(&path) {
             Some(files) if files.is_empty() && notes.analyzing() && !source.complete() => { notes.unread(at, format!("include \"{}\" not read: no matching file was given", path.display())); files }
             Some(files) => files,
@@ -397,7 +398,7 @@ fn include(name: &str, depth: usize, dir: &Path, at: &str, source: &impl Files, 
             Err(e) => return Err(format!("{e} in {at}")),
         };
         read.push((file.clone(), text.clone()));
-        walk(&text, FILE_BUFFER, depth, &file, dir, source, line_of, out, read, notes)?;
+        walk(&text, FILE_BUFFER, depth, geo, &file, dir, source, line_of, out, read, notes)?;
     }
     Ok(())
 }
@@ -428,6 +429,18 @@ pub(crate) mod tests {
 
     fn p(text: &str) -> Result<Vec<Directive>, String> {
         parse(text, Path::new("t.conf"), &Mem(Vec::new()))
+    }
+
+    #[test]
+    fn a_geo_include_glob_is_one_file_name_before_1_29() {
+        use crate::nginx_version::{NginxVersion, with};
+        let files = Mem(vec![("/c/geo/a.conf", "10.0.0.0/8 1;\n")]);
+        let text = "http {\n geo $g {\n  include geo/*.conf;\n }\n include geo/*.conf;\n}\n";
+        let at = |minor| with(NginxVersion::find(minor).ok(), || parse(text, Path::new("/c/main.conf"), &files));
+        assert_eq!(at("1.28").unwrap_err(), "open() \"/c/geo/*.conf\" failed (2: No such file or directory) in /c/main.conf:3");
+        let d = at("1.29").unwrap();
+        let http = d[0].block.as_ref().unwrap();
+        assert_eq!((http[0].block.as_ref().unwrap()[0].name.as_str(), http[1].name.as_str()), ("10.0.0.0/8", "10.0.0.0/8"));
     }
 
     #[test]
