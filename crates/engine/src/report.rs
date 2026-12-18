@@ -373,6 +373,16 @@ mod tests {
     }
 
     #[test]
+    fn quic_needs_tls13_in_ssl_protocols() {
+        let quic = |protocols: &str| format!("server {{\nlisten 127.0.0.1:8443 quic;\nssl_certificate a.crt;\nssl_certificate_key a.key;\nssl_protocols {protocols};\n}}\n");
+        let refused = Some(said("\"ssl_protocols\" must enable TLSv1.3 for the \"listen ... quic\" directive", "/c/t.conf", 1));
+        assert_eq!(checked_at("1.25", &quic("TLSv1.2")).error, refused);
+        assert_eq!(checked_at("1.31", &quic("TLSv1.2")).error, refused);
+        assert_eq!(checked_at("1.25", &quic("TLSv1.2 TLSv1.3")).error, None);
+        assert_eq!(checked_at("1.24", &quic("TLSv1.2")).error, Some(said("invalid parameter \"quic\"", "/c/t.conf", 2)));
+    }
+
+    #[test]
     fn listen_parameters_follow_the_chosen_version() {
         let spdy = "server {\nlisten 127.0.0.1:8080 spdy;\n}\n";
         assert_eq!(checked_at("1.18", spdy).warnings, [said("invalid parameter \"spdy\": ngx_http_spdy_module was superseded by ngx_http_v2_module", "/c/t.conf", 2)]);

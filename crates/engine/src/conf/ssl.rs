@@ -1,4 +1,5 @@
 use super::*;
+use crate::nginx_version::since;
 pub use super::tls_load::*;
 
 pub const SSL_DIRECTIVES: &[Spec] = &[
@@ -173,6 +174,20 @@ pub fn certified(b: &Builder<'_>, block: &[Directive], servers: &[ReadServer]) -
         found[place].1 |= certain && !(quic.contains(addr) && on.iter().any(|&i| tls(&servers[i])));
     }
     for (i, sure) in found { b.note_refusal(at[i], what.into(), what.into(), sure) }
+    if since("1.25") { quic_protocols(b, &at, servers, certain)?; }
+    Ok(())
+}
+
+fn quic_protocols(b: &Builder<'_>, at: &[&str], servers: &[ReadServer], certain: bool) -> Result<(), String> {
+    let what = "\"ssl_protocols\" must enable TLSv1.3 for the \"listen ... quic\" directive";
+    let on_quic = by_address(servers.iter().map(|s| &s.sockets[..])).into_iter().filter(|(socket, _)| socket.1);
+    for ((addr, _), on) in on_quic {
+        let default = on.iter().copied().find(|&i| servers[i].defaults.contains(addr)).unwrap_or(on[0]);
+        let level = &servers[default].level;
+        if level.ssl_certificate.is_empty() || level.ssl_protocols[1] { continue }
+        if !b.analysis { return Err(format!("{what} in {}", at[default])) }
+        b.note_refusal(at[default], what.into(), what.into(), certain);
+    }
     Ok(())
 }
 
