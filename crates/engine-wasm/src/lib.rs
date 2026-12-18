@@ -8,9 +8,8 @@ use twinx_engine::conf;
 use twinx_engine::config::{self, Directive, Files, Note};
 use twinx_engine::explain::{self, Ask, Chosen, Setting};
 use twinx_engine::host::Host;
-use twinx_engine::nginx_directives::{Args, Context, NGINX_DIRECTIVES};
-use twinx_engine::nginx_variables::NGINX_VARIABLES;
-use twinx_engine::nginx_version::{self, NginxVersion};
+use twinx_engine::nginx_directives::{Args, Context};
+use twinx_engine::nginx_version::{self, NginxVersion, VERSIONS};
 use twinx_engine::report::{self, Analysis, Said};
 use wasm_bindgen::prelude::*;
 
@@ -101,9 +100,16 @@ export interface NginxVariable {
   prefix: boolean;
 }
 
+export interface NginxMinor {
+  minor: string;
+  tag: string;
+}
+
 export interface Version {
   engine: string;
   nginx: string;
+  versions: NginxMinor[];
+  default: string;
 }
 "#;
 
@@ -120,30 +126,30 @@ extern "C" {
 #[wasm_bindgen(unchecked_return_type = "ParseAnswer")]
 pub fn parse(#[wasm_bindgen(unchecked_param_type = "Files")] files: JsValue, main: &str, nginx: Option<String>) -> JsValue {
     let text = json_stringify(&files).as_string().unwrap_or_default();
-    json_parse(&at_nginx(nginx.as_deref(), || parse_json(&text, main)))
+    json_parse(&at_nginx(nginx.as_deref(), |e| error_json(&e), || parse_json(&text, main)))
 }
 
 #[wasm_bindgen(unchecked_return_type = "CheckAnswer")]
 pub fn check(#[wasm_bindgen(unchecked_param_type = "Files")] files: JsValue, main: &str, nginx: Option<String>) -> JsValue {
     let text = json_stringify(&files).as_string().unwrap_or_default();
-    json_parse(&at_nginx(nginx.as_deref(), || check_json(&text, main)))
+    json_parse(&at_nginx(nginx.as_deref(), check_failed, || check_json(&text, main)))
 }
 
 #[wasm_bindgen(unchecked_return_type = "ExplainAnswer")]
 pub fn explain(#[wasm_bindgen(unchecked_param_type = "Files")] files: JsValue, main: &str, #[wasm_bindgen(unchecked_param_type = "ExplainRequest")] request: JsValue, nginx: Option<String>) -> JsValue {
     let text = json_stringify(&files).as_string().unwrap_or_default();
     let request = json_stringify_any(&request).ok().and_then(|v| v.as_string()).unwrap_or_default();
-    json_parse(&at_nginx(nginx.as_deref(), || explain_json(&text, main, &request)))
+    json_parse(&at_nginx(nginx.as_deref(), explain_failed, || explain_json(&text, main, &request)))
 }
 
 #[wasm_bindgen(unchecked_return_type = "NginxDirective[]")]
-pub fn directives() -> JsValue {
-    json_parse(&directives_json())
+pub fn directives(nginx: Option<String>) -> JsValue {
+    json_parse(&at_nginx(nginx.as_deref(), no_rows, directives_json))
 }
 
 #[wasm_bindgen(unchecked_return_type = "NginxVariable[]")]
-pub fn variables() -> JsValue {
-    json_parse(&variables_json())
+pub fn variables(nginx: Option<String>) -> JsValue {
+    json_parse(&at_nginx(nginx.as_deref(), no_rows, variables_json))
 }
 
 #[wasm_bindgen(unchecked_return_type = "Version")]
@@ -550,8 +556,19 @@ fn check_files(files_json: &str, main: &str) -> Result<report::Report, String> {
     Ok(report::check(&text, Path::new(main), &files, &Page(&files)))
 }
 
+fn failed_report(message: String) -> report::Report {
+    report::Report { included: 0, wrapped: None, error: Some(Said { message, at: None }), notes: Vec::new(), ignored: Vec::new(), warnings: Vec::new(), conflicts: Vec::new(), refused: true }
+}
+
+pub fn check_failed(message: String) -> String {
+    report_json(&failed_report(message))
+}
+
 pub fn check_json(files_json: &str, main: &str) -> String {
-    let report = check_files(files_json, main).unwrap_or_else(|e| report::Report { included: 0, wrapped: None, error: Some(Said { message: e, at: None }), notes: Vec::new(), ignored: Vec::new(), warnings: Vec::new(), conflicts: Vec::new(), refused: true });
+    report_json(&check_files(files_json, main).unwrap_or_else(failed_report))
+}
+
+fn report_json(report: &report::Report) -> String {
     let notes: Vec<String> = report.notes.iter().map(note_json).collect();
     let list = |said: &[Said]| said.iter().map(said_json).collect::<Vec<_>>().join(",");
     format!(
@@ -599,19 +616,25 @@ fn chosen_json(c: &Chosen<'_>) -> String {
 
 const NOTHING: &str = "\"server\":null,\"location\":null,\"settings\":[]";
 
-pub fn explain_json(files_json: &str, main: &str, request_json: &str) -> String {
-    let answer = |error: Option<&Said>, notes: &[Note], status: Option<u16>, chosen: &str, open: &[Setting], differs: bool| format!(
+fn answer(error: Option<&Said>, notes: &[Note], status: Option<u16>, chosen: &str, open: &[Setting], differs: bool) -> String {
+    format!(
         "{{\"error\":{},\"notes\":[{}],\"status\":{},{chosen},\"not_evaluated\":[{}],\"may_differ\":{differs}}}",
         error.map_or("null".into(), said_json),
         notes.iter().map(note_json).collect::<Vec<_>>().join(","),
         status.map_or("null".into(), |s| s.to_string()),
         settings_json(open)
-    );
-    let failed = |message: String, notes: &[Note]| answer(Some(&Said { message, at: None }), notes, None, NOTHING, &[], false);
-    let ask = match read_request(request_json) { Ok(ask) => ask, Err(e) => return failed(e, &[]) };
-    let Some(map) = read_files(files_json) else { return failed(NOT_FILES.into(), &[]) };
+    )
+}
+
+pub fn explain_failed(message: String) -> String {
+    answer(Some(&Said { message, at: None }), &[], None, NOTHING, &[], false)
+}
+
+pub fn explain_json(files_json: &str, main: &str, request_json: &str) -> String {
+    let ask = match read_request(request_json) { Ok(ask) => ask, Err(e) => return explain_failed(e) };
+    let Some(map) = read_files(files_json) else { return explain_failed(NOT_FILES.into()) };
     let files = MapFiles::new(map);
-    let (text, _open) = match files.read(Path::new(main)) { Ok(read) => read, Err(e) => return failed(e, &[]) };
+    let (text, _open) = match files.read(Path::new(main)) { Ok(read) => read, Err(e) => return explain_failed(e) };
     let Analysis { answer: accepted, notes, .. } = report::analyze(&text, Path::new(main), &files, &Page(&files), conf::accept);
     let accepted = match accepted { Ok(a) => a, Err(refused) => return answer(Some(&Said::from(refused.error)), &notes, None, NOTHING, &[], false) };
     let unread = conf::unread_includes(&notes);
@@ -669,7 +692,7 @@ pub fn context_name(context: Context) -> &'static str {
 }
 
 pub fn directives_json() -> String {
-    let rows: Vec<String> = NGINX_DIRECTIVES
+    let rows: Vec<String> = nginx_version::directives()
         .iter()
         .map(|d| {
             let contexts: Vec<String> = d.contexts.iter().map(|&c| quote(context_name(c))).collect();
@@ -687,7 +710,7 @@ pub fn directives_json() -> String {
 }
 
 pub fn variables_json() -> String {
-    let rows: Vec<String> = NGINX_VARIABLES
+    let rows: Vec<String> = nginx_version::variables()
         .iter()
         .map(|v| {
             format!(
@@ -702,11 +725,15 @@ pub fn variables_json() -> String {
     format!("[{}]", rows.join(","))
 }
 
-pub fn at_nginx(version: Option<&str>, answer: impl FnOnce() -> String) -> String {
+pub fn at_nginx(version: Option<&str>, failed: impl FnOnce(String) -> String, answer: impl FnOnce() -> String) -> String {
     match version.map(NginxVersion::find).transpose() {
         Ok(chosen) => nginx_version::with(chosen, answer),
-        Err(e) => error_json(&e),
+        Err(e) => failed(e),
     }
+}
+
+fn no_rows(_: String) -> String {
+    "[]".into()
 }
 
 pub fn engine_version() -> &'static str {
@@ -714,7 +741,14 @@ pub fn engine_version() -> &'static str {
 }
 
 pub fn version_json() -> String {
-    format!("{{\"engine\":{},\"nginx\":{}}}", quote(engine_version()), quote(NGINX_VERSION))
+    let versions: Vec<String> = VERSIONS.iter().map(|v| format!("{{\"minor\":{},\"tag\":{}}}", quote(v.minor), quote(v.tag))).collect();
+    format!(
+        "{{\"engine\":{},\"nginx\":{},\"versions\":[{}],\"default\":{}}}",
+        quote(engine_version()),
+        quote(NGINX_VERSION),
+        versions.join(","),
+        quote(nginx_version::DEFAULT.minor)
+    )
 }
 
 #[cfg(test)]
@@ -1030,7 +1064,7 @@ mod tests {
         let root = include_str!("../../../Cargo.toml");
         let workspace = root.split("[workspace.package]").nth(1).and_then(|s| s.lines().find_map(|l| l.strip_prefix("version = \"")?.strip_suffix('"')));
         assert_eq!(Some(engine_version()), workspace);
-        assert!(version_json().ends_with(r#","nginx":"1.30.6"}"#));
+        assert!(version_json().contains(r#","nginx":"1.30.6","versions":["#));
     }
 
     #[test]
@@ -1047,10 +1081,48 @@ mod tests {
     fn answers_follow_the_given_nginx_version() {
         let conf = r#"{"m":"events { }\nhttp {\nserver {\nssl on;\n}\n}"}"#;
         let refused = answer("null", r#"{"message":"unknown directive \"ssl\"; it was removed in nginx 1.25.1, \"listen ... ssl\" replaces it","file":"m","line":4}"#, true);
-        assert_eq!(at_nginx(None, || check_json(conf, "m")), refused);
-        assert_eq!(at_nginx(Some("1.30"), || check_json(conf, "m")), refused);
-        assert_eq!(at_nginx(Some("1.18"), || check_json(conf, "m")), answer("null", r#"{"message":"\"ssl\" directive is not implemented by twinx","file":"m","line":4}"#, false));
-        assert_eq!(at_nginx(Some("1.99"), || check_json(conf, "m")), r#"{"error":{"message":"unknown nginx version \"1.99\"","file":null,"line":null}}"#);
-        assert_eq!(version_json(), format!(r#"{{"engine":"{}","nginx":"1.30.6"}}"#, engine_version()));
+        assert_eq!(at_nginx(None, check_failed, || check_json(conf, "m")), refused);
+        assert_eq!(at_nginx(Some("1.30"), check_failed, || check_json(conf, "m")), refused);
+        assert_eq!(at_nginx(Some("1.18"), check_failed, || check_json(conf, "m")), answer("null", r#"{"message":"\"ssl\" directive is not implemented by twinx","file":"m","line":4}"#, false));
+    }
+
+    const UNKNOWN: &str = r#"{"message":"unknown nginx version \"1.99\"","file":null,"line":null}"#;
+
+    #[test]
+    fn check_at_an_unknown_nginx_version_is_a_refused_answer() {
+        let conf = r#"{"m":"events { }"}"#;
+        assert_eq!(at_nginx(Some("1.99"), check_failed, || check_json(conf, "m")), answer(UNKNOWN, "", true));
+    }
+
+    #[test]
+    fn explain_at_an_unknown_nginx_version_is_an_answer_without_a_server() {
+        let conf = r#"{"m":"events { }\nhttp {\nserver {\nlisten 80;\n}\n}"}"#;
+        let request = r#"{"scheme":"http","host":"a","method":"GET","path":"/"}"#;
+        assert_eq!(
+            at_nginx(Some("1.99"), explain_failed, || explain_json(conf, "m", request)),
+            format!(r#"{{"error":{UNKNOWN},"notes":[],"status":null,"server":null,"location":null,"settings":[],"not_evaluated":[],"may_differ":false}}"#)
+        );
+        let rest = r#","notes":[],"status":null,"server":null,"location":null,"settings":[],"not_evaluated":[],"may_differ":false}"#;
+        assert!(explain_json(conf, "m", "{}").ends_with(rest));
+    }
+
+    #[test]
+    fn the_version_lists_every_nginx_minor_with_its_tag_and_the_default() {
+        let minors: Vec<String> = VERSIONS.iter().map(|v| format!(r#"{{"minor":"{}","tag":"{}"}}"#, v.minor, v.tag)).collect();
+        assert_eq!(version_json(), format!(r#"{{"engine":"{}","nginx":"1.30.6","versions":[{}],"default":"1.30"}}"#, engine_version(), minors.join(",")));
+        assert!(version_json().contains(r#""versions":[{"minor":"1.18","tag":"release-1.18.0"},{"minor":"1.19","#));
+        assert!(version_json().contains(r#"{"minor":"1.30","tag":"release-1.30.6"},{"minor":"1.31","#));
+    }
+
+    #[test]
+    fn directives_and_variables_follow_the_given_nginx_version() {
+        let directives = |v: Option<&str>| at_nginx(v, no_rows, directives_json);
+        let variables = |v: Option<&str>| at_nginx(v, no_rows, variables_json);
+        assert!(directives(None).contains(r#"{"name":"early_hints","#));
+        assert!(!directives(Some("1.18")).contains(r#""early_hints""#));
+        assert!(variables(None).contains(r#"{"name":"connection_time","#));
+        assert!(!variables(Some("1.18")).contains(r#""connection_time""#));
+        assert_eq!(directives(Some("1.99")), "[]");
+        assert_eq!(variables(Some("1.99")), "[]");
     }
 }

@@ -11,7 +11,9 @@ const answer = check({ "nginx.conf": text, "conf.d/site.conf": site }, "nginx.co
 
 `files` maps paths to text, and the second argument names the main file. A file that is not text, such as a MaxMind database, can be given as a `Uint8Array` or an array of byte values. `include` is looked up in `files`, relative to the directory of the main file.
 
-`parse`, `check` and `explain` take an nginx version as an optional last argument, such as `"1.22"` (a patch number is ignored), from 1.18 to 1.31. It decides which directives and variables exist, where they are allowed and how many arguments they take. Left out, or `"1.30"`, it is nginx 1.30.6, the version `version()` names; any other value answers with an `error` such as `unknown nginx version "1.99"`.
+`parse`, `check`, `explain`, `directives` and `variables` take an nginx version as an optional last argument, such as `"1.22"` (a patch number is ignored), from 1.18 to 1.31. It decides which directives and variables exist, where they are allowed and how many arguments they take. Left out, or `"1.30"`, it is nginx 1.30.6, the version `version()` names. Any other value is an error such as `unknown nginx version "1.99"`: `parse` answers `{ error }`, `check` an answer with that `error`, empty lists and `refused: true`, `explain` an answer with that `error` and no server, and `directives` and `variables` an empty list.
+
+`version()` answers `engine`, the version of this package; `nginx`, the default nginx version; `versions`, each nginx minor that can be given, in order, with `minor` (such as `"1.22"`) and `tag`, the nginx release it is read as (such as `"release-1.22.1"`); and `default`, the minor used when none is given.
 
 ```js
 const old = check({ "nginx.conf": text }, "nginx.conf", "1.18");

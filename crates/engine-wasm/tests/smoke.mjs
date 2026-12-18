@@ -18,7 +18,10 @@ for (const path of [meta.main, meta.types, meta.exports["."].types]) assert.ok(i
 
 const wasm = import.meta.resolve("@shinagawa-web/twinx-engine/twinx_engine_wasm_bg.wasm");
 engine.initSync({ module: readFileSync(new URL(wasm)) });
-assert.deepEqual(engine.version(), { engine: meta.version, nginx: "1.30.6" });
+const version = engine.version();
+assert.deepEqual({ engine: version.engine, nginx: version.nginx, default: version.default }, { engine: meta.version, nginx: "1.30.6", default: "1.30" });
+assert.deepEqual(version.versions[0], { minor: "1.18", tag: "release-1.18.0" });
+assert.ok(!engine.directives("1.18").some((d) => d.name === "early_hints") && engine.directives().some((d) => d.name === "early_hints"));
 
 const tree = engine.parse(
   {
