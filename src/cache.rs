@@ -455,6 +455,23 @@ impl Zone {
         let _ = owner_dirs(file.parent().unwrap_or(dir)).and_then(|()| write_numbered(&file, &encode(key, e))).and_then(|temp| std::fs::rename(&temp, &file).inspect_err(|_| { let _ = std::fs::remove_file(&temp); }));
     }
 
+    fn rewrite(&self, key: &str, e: &Entry) {
+        let Some(dir) = &self.dir else { return };
+        let file = self.file(dir, key);
+        let Ok(old) = std::fs::File::open(&file) else { return };
+        let Some((at, len)) = body_at(&old, key) else { return };
+        let mut head = encode(key, e);
+        let end = head.len();
+        head[end - 8..].copy_from_slice(&len.to_le_bytes());
+        let _ = write_numbered(&file, &head).and_then(|temp| {
+            let done = std::fs::OpenOptions::new().append(true).open(&temp)
+                .and_then(|mut to| { std::io::Seek::seek(&mut &old, std::io::SeekFrom::Start(at))?; copied(&old, &mut to, len) })
+                .and_then(|()| std::fs::rename(&temp, &file));
+            if done.is_err() { let _ = std::fs::remove_file(&temp); }
+            done
+        });
+    }
+
     fn save_through(&self, key: &str, e: &Entry, mut temp: Temp) -> Result<(), String> {
         let Some(dir) = &self.dir else { return Ok(()) };
         let file = self.file(dir, key);
@@ -489,11 +506,14 @@ impl Zone {
     }
 
     pub fn renew(&self, key: &str, (until, updating): (i64, i64), vary: Option<(Vec<String>, &[(String, String)])>) {
-        let mut entries = self.entries.lock().unwrap();
-        let Some(e) = entries.get_mut(key) else { return };
-        (e.until, e.updating) = (until, updating);
-        if let Some((names, request)) = vary { e.variant = variant(&names, request); e.vary = names; }
-        self.save(key, e);
+        let e = {
+            let mut entries = self.entries.lock().unwrap();
+            let Some(e) = entries.get_mut(key) else { return };
+            (e.until, e.updating) = (until, updating);
+            if let Some((names, request)) = vary { e.variant = variant(&names, request); e.vary = names; }
+            Entry { body: Arc::default(), ..e.clone() }
+        };
+        self.rewrite(key, &e);
     }
 
     pub fn temp_open(&self, (temp_dir, levels): (&std::path::Path, &[usize])) -> Result<Option<Temp>, String> {
@@ -577,6 +597,32 @@ fn write_numbered(file: &std::path::Path, data: &[u8]) -> std::io::Result<std::p
             Err(e) => return Err(e),
         }
     }
+}
+
+fn body_at(f: &std::fs::File, key: &str) -> Option<(u64, u64)> {
+    let mut r = std::io::BufReader::new(f);
+    let word = |r: &mut std::io::BufReader<&std::fs::File>| { let mut b = [0; 8]; r.read_exact(&mut b).ok().map(|()| u64::from_le_bytes(b)) };
+    let count = word(&mut r).filter(|&n| n >= 13)?;
+    let mut at = 8u64;
+    for i in 0..count {
+        let n = word(&mut r)?;
+        if i == 0 {
+            let mut k = vec![0; usize::try_from(n).ok().filter(|&n| n == key.len())?];
+            r.read_exact(&mut k).ok()?;
+            if k != key.as_bytes() { return None }
+        } else {
+            r.seek_relative(i64::try_from(n).ok()?).ok()?;
+        }
+        at = at.checked_add(n.checked_add(8)?)?;
+    }
+    let len = word(&mut r)?;
+    at = at.checked_add(8)?;
+    (at.checked_add(len)? == f.metadata().ok()?.len()).then_some((at, len))
+}
+
+fn copied(from: impl Read, to: &mut impl std::io::Write, len: u64) -> std::io::Result<()> {
+    let n = std::io::copy(&mut from.take(len), to)?;
+    if n == len { Ok(()) } else { Err(std::io::ErrorKind::UnexpectedEof.into()) }
 }
 
 fn owner_dirs(dir: &std::path::Path) -> std::io::Result<()> {
@@ -837,6 +883,46 @@ mod tests {
         std::fs::remove_file(again.file(&dir, "k")).unwrap();
         assert!(again.stale("k").is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renewed_body_copied_from_the_file() {
+        let dir = std::env::temp_dir().join(format!("twinx-cache-renew-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let z = Zone::at(dir.clone(), &[1, 2], ("r", 1 << 20), 600, (u64::MAX, 0), (Manager::default(), Manager::default(), false)).unwrap();
+        let now = crate::clock::seconds();
+        let body: Vec<u8> = (0..(3 << 20) + 7).map(|i: usize| (i * 31 % 251) as u8).collect();
+        let headers = h(&[("ETag", "\"x\"")]);
+        z.put(("k", "k"), (200, Some("text/plain".into()), headers.clone(), body.clone()), (Some(body.len()), None, Vec::new()), (now - 10, 0, 0), (Vec::new(), &[]), None);
+        z.entries.lock().unwrap().get_mut("k").unwrap().body = Arc::default();
+        z.renew("k", (now + 60, 5), Some((vec!["foo".into()], &h(&[("Foo", "1")]))));
+        let file = z.file(&dir, "k");
+        let (key, e) = decode(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!((key.as_str(), e.until, e.updating, e.variant.as_str(), e.headers, e.length), ("k", now + 60, 5, "foo:1\n", headers, Some(body.len())));
+        assert!(*e.body == body);
+        assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
+        std::fs::write(&file, b"garbage").unwrap();
+        z.renew("k", (now + 90, 0), None);
+        assert_eq!(std::fs::read(&file).unwrap(), b"garbage");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn body_copied_in_pieces() {
+        struct Reads<'a>(&'a [u8], usize);
+        impl Read for Reads<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> { self.1 = self.1.max(buf.len()); self.0.read(buf) }
+        }
+        struct Sink(Vec<u8>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> { self.0.extend_from_slice(buf); Ok(buf.len()) }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let body: Vec<u8> = (0..(1 << 20) + 3).map(|i: usize| i as u8).collect();
+        let (mut from, mut to) = (Reads(&body, 0), Sink(Vec::new()));
+        copied(&mut from, &mut to, body.len() as u64).unwrap();
+        assert!(to.0 == body && from.1 <= 64 << 10);
+        assert!(copied(&body[..10], &mut Sink(Vec::new()), 11).is_err());
     }
 
     #[test]
