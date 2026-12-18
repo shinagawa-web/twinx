@@ -77,6 +77,7 @@ pub fn parts(block: &[Directive], end: &str) -> Result<Parts, String> {
     let (mut sum, mut last) = (0u32, 0u32);
     for (share, _) in &mut parts {
         sum = if *share == 0 { 10000 } else { sum.wrapping_add(*share) };
+        if sum == 10000 && crate::nginx_version::since("1.31") { *share = 0 }
         if sum > 10000 { return Err(format!("percent total is greater than 100% in {end}")) }
         if *share != 0 {
             last = last.wrapping_add((u64::from(*share) * 0xffff_ffff / 10000) as u32);
@@ -120,5 +121,16 @@ mod tests {
     fn percents() {
         assert_eq!(["51.2%", "10%", "0.015%", "100%", "1.%", ".5%"].map(percent), [Some(5120), Some(1000), Some(1), Some(10000), Some(100), Some(50)]);
         assert_eq!(["0%", "%", "5", "1.2.3%", "x%", "99999999999999999999%"].map(percent), [None; 6]);
+    }
+
+    #[test]
+    fn full_total_catches_all_since_1_31() {
+        let part = |name: &str, value: &str| Directive { name: name.into(), args: vec![value.into()], block: None, at: String::new(), end: String::new() };
+        let block = [part("50%", "a"), part("50%", "b")];
+        let at = |minor| crate::nginx_version::with(crate::nginx_version::NginxVersion::find(minor).ok(), || parts(&block, "end").unwrap());
+        let (old, new) = (at("1.30"), at("1.31"));
+        assert_eq!(pick(&old, u32::MAX), "");
+        assert_eq!(pick(&new, u32::MAX), "b");
+        assert_eq!(new[1].0, 0);
     }
 }
