@@ -374,12 +374,12 @@ mod tests {
 
     #[test]
     fn quic_needs_tls13_in_ssl_protocols() {
-        let quic = |protocols: &str| format!("server {{\nlisten 127.0.0.1:8443 quic;\nssl_certificate a.crt;\nssl_certificate_key a.key;\nssl_protocols {protocols};\n}}\n");
-        let refused = Some(said("\"ssl_protocols\" must enable TLSv1.3 for the \"listen ... quic\" directive", "/c/t.conf", 1));
+        let quic = |protocols: &str| format!("events {{ }}\nhttp {{\nserver {{\nlisten 127.0.0.1:8443 quic;\nssl_certificate a.crt;\nssl_certificate_key a.key;\nssl_protocols {protocols};\n}}\n}}\n");
+        let refused = Some(said("\"ssl_protocols\" must enable TLSv1.3 for the \"listen ... quic\" directive", "/c/t.conf", 3));
         assert_eq!(checked_at("1.25", &quic("TLSv1.2")).error, refused);
         assert_eq!(checked_at("1.31", &quic("TLSv1.2")).error, refused);
         assert_eq!(checked_at("1.25", &quic("TLSv1.2 TLSv1.3")).error, None);
-        assert_eq!(checked_at("1.24", &quic("TLSv1.2")).error, Some(said("invalid parameter \"quic\"", "/c/t.conf", 2)));
+        assert_eq!(checked_at("1.24", &quic("TLSv1.2")).error, Some(said("invalid parameter \"quic\"", "/c/t.conf", 4)));
     }
 
     #[test]
