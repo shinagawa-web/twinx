@@ -1225,15 +1225,15 @@ mod tests {
         };
         let good = "server {\nlisten 127.0.0.1:8443 ssl;\nssl_certificate c.pem;\nssl_certificate_key k.pem;\n}\n";
         assert_eq!(checked("good.conf", good, false), (0, None, Vec::new()));
-        assert_eq!(checked("good.conf", good, true), (0, None, Vec::new()));
+        assert_eq!(checked("good.conf", good, true), (0, None, vec!["ssl_certificate \"c.pem\" not loaded".to_string(), "ssl_certificate_key \"k.pem\" not loaded".to_string()]));
         for (name, text, error) in [
             ("http.conf", "server {\nlisten 127.0.0.1:8443 ssl;\nssl_certificate none.pem;\nssl_certificate_key k.pem;\n}\n", format!("cannot load certificate \"{d}/none.pem\": {}", missing("none.pem"))),
             ("stream.conf", "stream {\nserver {\nlisten 127.0.0.1:8443 ssl;\nreturn x;\nssl_certificate c.pem;\nssl_certificate_key none.key;\n}\n}\n", format!("cannot load certificate key \"{d}/none.key\": {}", missing("none.key"))),
             ("mail.conf", "mail {\nserver {\nlisten 127.0.0.1:8993 ssl;\nprotocol imap;\nauth_http 127.0.0.1:1;\nssl_certificate none.pem;\nssl_certificate_key k.pem;\n}\n}\n", format!("cannot load certificate \"{d}/none.pem\": {}", missing("none.pem"))),
         ] {
-            assert_eq!(checked(name, text, false), (1, Some(error.clone()), Vec::new()), "{name}");
-            let (status, offline, _) = checked(name, text, true);
-            assert_eq!((status, offline), if name == "http.conf" { (1, Some(error)) } else { (0, None) }, "{name}");
+            assert_eq!(checked(name, text, false), (1, Some(error), Vec::new()), "{name}");
+            let (status, error, _) = checked(name, text, true);
+            assert_eq!((status, error), (0, None), "{name}");
         }
         if unsafe { libc::geteuid() } != 0 {
             std::fs::write(dir.join("locked.key"), crate::tls::tests::KEY).unwrap();
