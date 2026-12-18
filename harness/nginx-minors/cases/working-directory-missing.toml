@@ -1,0 +1,10 @@
+conf = '''
+working_directory /etc/nginx/case/missing;
+events { }
+http {
+    server {
+        listen 8080;
+        return 200 "ok";
+    }
+}
+'''

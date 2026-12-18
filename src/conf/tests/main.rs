@@ -146,6 +146,26 @@ impl crate::config::Files for FakeFiles {
         Ok(crate::config::first(bytes, limit))
     }
     fn glob(&self, _: &Path) -> Option<Vec<PathBuf>> { None }
+    fn is_dir(&self, path: &Path) -> Result<bool, crate::config::Unread> {
+        match path.to_str() {
+            Some("/fake/directory") => Ok(true),
+            Some("/fake/host.key") => Ok(false),
+            _ => Err(crate::config::Unread::Open(2, "No such file or directory".into())),
+        }
+    }
+}
+
+#[test]
+fn working_directory_must_be_a_directory_from_1_31() {
+    let error = |minor: &str, dir: &str| {
+        let text = format!("working_directory {dir};\nevents {{ }}\n");
+        twinx_engine::nginx_version::with(twinx_engine::nginx_version::NginxVersion::find(minor).ok(), || twinx_engine::report::check(text.as_bytes(), Path::new("/c/t.conf"), &FakeFiles, &Fake).error.map(|e| e.message))
+    };
+    assert_eq!(error("1.31", "/fake/host.key"), Some("\"/fake/host.key\" is not a directory".into()));
+    assert_eq!(error("1.31", "/fake/none"), Some("stat() \"/fake/none\" failed (2: No such file or directory)".into()));
+    assert_eq!(error("1.31", "/fake/directory"), None);
+    assert_eq!(error("1.30", "/fake/host.key"), None);
+    assert_eq!(error("1.30", "/fake/none"), None);
 }
 
 fn build_fake(text: &str) -> Result<Config, String> {

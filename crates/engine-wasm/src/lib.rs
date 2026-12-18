@@ -214,6 +214,12 @@ impl Files for MapFiles {
         Some(self.files.keys().filter(|p| glob_match(pattern, p)).map(PathBuf::from).collect())
     }
 
+    fn is_dir(&self, path: &Path) -> Result<bool, config::Unread> {
+        let key = path.to_string_lossy();
+        let under = format!("{}/", key.trim_end_matches('/'));
+        if self.files.contains_key(key.as_ref()) { Ok(false) } else if self.files.keys().any(|k| k.starts_with(&under)) { Ok(true) } else { Err(config::Unread::NotGiven) }
+    }
+
     fn complete(&self) -> bool { false }
 
     fn deepest(&self) -> usize { MAX_NESTED }

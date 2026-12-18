@@ -39,6 +39,13 @@ impl Db {
 #[derive(Default)]
 pub struct Conf { pub country: Option<Db>, pub city: Option<Db>, pub org: Option<Db>, pub proxies: Vec<Net>, pub recursive: bool }
 
+const METADATA_MARKER: &[u8] = b"\xab\xcd\xefMaxMind.com";
+const METADATA_SEARCH: usize = 128 * 1024;
+
+fn maxmind(data: &[u8]) -> bool {
+    data[data.len().saturating_sub(METADATA_SEARCH)..].windows(METADATA_MARKER.len()).any(|w| w == METADATA_MARKER)
+}
+
 fn open(files: &dyn Files, d: &Directive, kinds: &[u8], what: &str, notes: &mut Notes) -> Result<Option<Db>, String> {
     let path = &d.args[0];
     let data = match files.bytes(Path::new(path), None) {
@@ -48,6 +55,7 @@ fn open(files: &dyn Files, d: &Directive, kinds: &[u8], what: &str, notes: &mut 
     };
     let utf8 = match d.args.get(1).map(String::as_str) { None => false, Some("utf8") => true, Some(p) => return Err(format!("invalid parameter \"{p}\" in {}", d.at)) };
     let Some(data) = data else { return Ok(None) };
+    if crate::nginx_version::since("1.31") && maxmind(&data) { return Ok(Some(Db { data, kind: 0, segments: 0, length: 0, utf8: true })) }
     let db = Db::new(data, utf8);
     if !kinds.contains(&db.kind) { return Err(format!("invalid GeoIP {what}database \"{path}\" type:{} in {}", db.kind, d.at)) }
     Ok(Some(db))
@@ -76,6 +84,14 @@ mod tests {
     use super::*;
     use crate::config::tests::Mem;
 
+    struct Bytes(Vec<u8>);
+
+    impl Files for Bytes {
+        fn read(&self, _: &Path) -> Result<(Vec<u8>, impl Sized), String> { Ok((self.0.clone(), ())) }
+        fn bytes(&self, _: &Path, _: Option<u64>) -> Result<Vec<u8>, Unread> { Ok(self.0.clone()) }
+        fn glob(&self, _: &Path) -> Option<Vec<std::path::PathBuf>> { None }
+    }
+
     #[test]
     fn configuration_is_parsed_into_its_own_conf() {
         let at = |name: &str, args: &[&str]| Directive { name: name.to_string(), args: args.iter().map(ToString::to_string).collect(), block: None, at: "t:1".to_string(), end: "t:1".to_string() };
@@ -86,6 +102,21 @@ mod tests {
         assert_eq!((stream.proxies.len(), stream.recursive), (1, false));
         assert!(parse(&Mem(Vec::new()), &[at("geoip_proxy", &["bad"])]).is_err());
         assert!(parse(&Mem(Vec::new()), &[at("geoip_country", &["/nonexistent/GeoIP.dat"])]).is_err());
+    }
+
+    #[test]
+    fn maxmind_databases_are_accepted_from_1_31() {
+        let at = |name: &str| Directive { name: name.to_string(), args: vec!["/g.mmdb".to_string()], block: None, at: "t:1".to_string(), end: "t:1".to_string() };
+        let mut mmdb = vec![0; 64];
+        mmdb.extend(METADATA_MARKER);
+        mmdb.extend([0xe0]);
+        let files = Bytes(mmdb);
+        let at_minor = |minor| crate::nginx_version::NginxVersion::find(minor).ok();
+        let city = |minor| crate::nginx_version::with(at_minor(minor), || super::parse(&files, &[at("geoip_city")], &mut Notes::default(), &mut Vec::new()).map(|c| c.city.map(|db| db.kind)));
+        assert_eq!(city("1.31"), Ok(Some(0)));
+        assert_eq!(city("1.30"), Err("invalid GeoIP City database \"/g.mmdb\" type:1 in t:1".to_string()));
+        let country = crate::nginx_version::with(at_minor("1.31"), || super::parse(&files, &[at("geoip_country")], &mut Notes::default(), &mut Vec::new()).map(|c| c.country.is_some()));
+        assert_eq!(country, Ok(true));
     }
 
     #[test]

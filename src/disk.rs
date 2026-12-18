@@ -28,6 +28,10 @@ impl crate::config::Files for Disk {
         Ok(bytes)
     }
 
+    fn is_dir(&self, path: &Path) -> Result<bool, Unread> {
+        std::fs::metadata(path).map(|m| m.is_dir()).map_err(|e| { let (code, text) = reason(&e); Unread::Open(code, text) })
+    }
+
     fn glob(&self, pattern: &Path) -> Option<Vec<PathBuf>> {
         let c = CString::new(pattern.as_os_str().as_bytes()).ok()?;
         unsafe {

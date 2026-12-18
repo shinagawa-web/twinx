@@ -13,6 +13,7 @@ pub trait Files {
     fn read(&self, path: &Path) -> Result<(Vec<u8>, impl Sized), String> where Self: Sized;
     fn bytes(&self, path: &Path, limit: Option<u64>) -> Result<Vec<u8>, Unread>;
     fn glob(&self, pattern: &Path) -> Option<Vec<PathBuf>>;
+    fn is_dir(&self, _: &Path) -> Result<bool, Unread> { Err(Unread::NotGiven) }
     fn complete(&self) -> bool { true }
     fn deepest(&self) -> usize { usize::MAX }
 }

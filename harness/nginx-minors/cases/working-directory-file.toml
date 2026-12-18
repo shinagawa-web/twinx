@@ -1,0 +1,15 @@
+conf = '''
+working_directory /etc/nginx/case/server.conf;
+events { }
+http {
+    server {
+        listen 8080;
+        return 200 "ok";
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/server.conf" = '''
+server { }
+'''

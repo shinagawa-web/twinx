@@ -7,7 +7,7 @@ use std::time::Duration;
 use crate::addr::{Socket, socket_addrs, url_error};
 pub use crate::addr::{addresses, host_port, local_addr, unix_url};
 use crate::check::{DATA_BLOCKS, defined_variable, inner_context, note_inside, note_unread};
-use crate::config::{Directive, Note, NoteKind};
+use crate::config::{Directive, Note, NoteKind, Unread};
 use crate::cookie::{cookie_flags, cookie_rewrite};
 pub use crate::cookie::{COOKIE_FLAGS, CookieFlags, CookiePattern, CookieRewrite};
 use crate::directive_checks::{Refusal, nginx_has, nginx_takes};
@@ -856,6 +856,17 @@ pub fn inheritable(main: &[Directive]) -> Result<bool, String> {
     main.iter().find(|d| d.name == "ssl_object_cache_inheritable" && !d.args.is_empty()).map_or(Ok(true), |d| flag(d).map_err(|e| format!("{e} in {}", d.at)))
 }
 
+fn working_directory(b: &Builder<'_>, d: &Directive, prefix: &Path) -> Result<PathBuf, String> {
+    let path = prefix.join(&d.args[0]);
+    match b.host.files().is_dir(&path) {
+        Ok(true) => {}
+        Ok(false) => return Err(format!("\"{}\" is not a directory", path.display())),
+        Err(Unread::NotGiven) => if b.analysis { b.note(&d.at, crate::config::not_given(&d.name, &path)) },
+        Err(Unread::Open(code, text) | Unread::Read(code, text)) => return Err(format!("stat() \"{}\" failed ({code}: {text})", path.display())),
+    }
+    Ok(path)
+}
+
 pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut ReadConfig) -> Result<(), String> {
     inheritable(main)?;
     for d in main.iter().filter(|d| d.name == "error_log") {
@@ -898,6 +909,7 @@ pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut
             "quic_bpf" => config.quic_bpf = flag(d).map_err(|e| format!("{e} in {}", d.at))?,
             "timer_resolution" => config.timer_resolution = millis(&d.args[0]).map_err(|e| format!("\"timer_resolution\" directive {e} in {}", d.at))?,
             "worker_shutdown_timeout" => config.shutdown_timeout = Some(millis(&d.args[0]).map_err(|e| format!("{e} in {}", d.at))?),
+            "working_directory" if crate::nginx_version::since("1.31") => config.working_directory = Some(working_directory(b, d, prefix)?),
             "working_directory" => config.working_directory = Some(d.args[0].clone().into()),
             "env" => config.env.push(d.args[0].clone()),
             "user" if b.analysis && b.host.asks_system() => {}
