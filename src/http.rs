@@ -5693,7 +5693,7 @@ pub(crate) mod tests {
         let total = 300_000;
         let read = |keep: bool, chunked: bool| block_on(async move {
             let (mine, theirs) = tokio::io::duplex(65536);
-            let writer = tokio::task::spawn_local(async move {
+            let writer = crate::clock::spawn_local(async move {
                 let mut mine = mine;
                 let piece = vec![b'x'; 10_000];
                 for _ in 0..total / piece.len() {
