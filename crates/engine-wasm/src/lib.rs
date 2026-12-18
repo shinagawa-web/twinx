@@ -1034,6 +1034,27 @@ mod tests {
     }
 
     #[test]
+    fn stream_trusted_certificates_and_crls_are_read_without_verify_from_1_27() {
+        let conf = |verify: &str| format!(r#"{{"nginx.conf":"events {{}}\nstream {{\nserver {{\nlisten 9443 ssl;\nssl_certificate a.crt;\nssl_certificate_key a.key;\n{verify}ssl_trusted_certificate ca.pem;\nssl_crl crl.pem;\nproxy_pass 127.0.0.1:9001;\n}}\n}}\n","ca.pem":"not a certificate","crl.pem":"not a certificate revocation list"}}"#);
+        let at = |minor: &str, verify: &str| at_nginx(Some(minor), check_failed, || check_json_with(&conf(verify), "nginx.conf", false));
+        assert!(at("1.26", "").contains(r#""refused":false"#));
+        assert!(at("1.27", "").contains("cannot load certificate"));
+        assert!(at("1.26", "ssl_verify_client optional_no_ca;\n").contains("SSL_CTX_load_verify_locations("));
+        assert!(at("1.27", "ssl_verify_client optional_no_ca;\n").contains("cannot load certificate"));
+    }
+
+    #[test]
+    fn stream_client_certificates_are_read_only_with_verify() {
+        let conf = |verify: &str| format!(r#"{{"nginx.conf":"events {{}}\nstream {{\nserver {{\nlisten 9443 ssl;\nssl_certificate a.crt;\nssl_certificate_key a.key;\n{verify}ssl_client_certificate ca.pem;\nproxy_pass 127.0.0.1:9001;\n}}\n}}\n","ca.pem":"not a certificate"}}"#);
+        let at = |minor: &str, verify: &str| at_nginx(Some(minor), check_failed, || check_json_with(&conf(verify), "nginx.conf", false));
+        for minor in ["1.26", "1.27"] {
+            assert!(at(minor, "").contains(r#""refused":false"#), "{minor}");
+        }
+        assert!(at("1.26", "ssl_verify_client on;\n").contains("SSL_CTX_load_verify_locations("));
+        assert!(at("1.27", "ssl_verify_client on;\n").contains("cannot load certificate"));
+    }
+
+    #[test]
     fn stream_certificates_are_read_without_listen_ssl_from_1_25() {
         let conf = |listen: &str| format!(r#"{{"nginx.conf":"events {{}}\nstream {{\nserver {{\nlisten {listen};\nssl_certificate a.crt;\nssl_certificate_key a.key;\nproxy_pass 127.0.0.1:9001;\n}}\n}}\n"}}"#);
         let at = |minor: &str, listen: &str| at_nginx(Some(minor), check_failed, || check_json_with(&conf(listen), "nginx.conf", true));

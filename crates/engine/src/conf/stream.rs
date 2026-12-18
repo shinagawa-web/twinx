@@ -739,6 +739,9 @@ impl Builder<'_> {
                         files.extend([(Kind::Certificate, cert.clone(), given("ssl_certificate")), (Kind::Key, key.clone(), given("ssl_certificate_key"))]);
                     }
                 }
+                let trust_files = tls.verify > 0 || crate::nginx_version::since("1.27");
+                let cas = [(Kind::Client, tls.client_certificate.as_ref().filter(|_| tls.verify > 0)), (Kind::Trusted, tls.trusted_certificate.as_ref().filter(|_| trust_files)), (Kind::Crl, tls.crl.as_ref().filter(|_| trust_files))];
+                files.extend(cas.into_iter().filter_map(|(kind, path)| path.map(|p| (kind, p.clone(), given(kind.directive())))));
                 files.extend(tls.dhparam.iter().map(|f| (Kind::Dhparam, f.clone(), given("ssl_dhparam"))));
                 files.extend(tls.ticket_keys.iter().filter(|_| tls.tickets).map(|f| (Kind::TicketKey, f.clone(), given("ssl_session_ticket_key"))));
                 files.extend(tls.stapling.1.file.iter().filter(|_| tls.stapling.0).map(|f| (Kind::Stapling, f.clone(), given("ssl_stapling_file"))));

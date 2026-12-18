@@ -1,0 +1,19 @@
+conf = '''
+events { }
+stream {
+    server {
+        listen 9443 ssl;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        ssl_client_certificate /certs/cert.pem;
+        ssl_verify_client on;
+        ssl_crl /etc/nginx/case/stream-ssl-crl-not-pem/crl.pem;
+        proxy_pass 127.0.0.1:9000;
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/stream-ssl-crl-not-pem/crl.pem" = '''
+not a certificate revocation list
+'''
