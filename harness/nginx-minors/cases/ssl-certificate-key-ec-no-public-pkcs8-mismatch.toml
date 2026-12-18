@@ -1,0 +1,30 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /etc/nginx/case/ssl-certificate-key-ec-no-public-pkcs8-mismatch/cert.pem;
+        ssl_certificate_key /etc/nginx/case/ssl-certificate-key-ec-no-public-pkcs8-mismatch/key.pem;
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/ssl-certificate-key-ec-no-public-pkcs8-mismatch/cert.pem" = '''
+-----BEGIN CERTIFICATE-----
+MIIBXDCCAQKgAwIBAgIUXgTFvIR8df8yn0YlG3xyybFB5KQwCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIxODEwNDQxOVoXDTM2MTIxNTEw
+NDQxOVowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0D
+AQcDQgAEARer9AacBkSqiFsZ0OLGTPKLkn5xk94Rwib8KkD0a0Heo9c3LwrANb+v
+A8hnBrReKllsCsq9FspkQ2ISme+KFqMyMDAwHQYDVR0OBBYEFGZcB0KmII7gad1o
+gQtE95gjhfIWMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIhAJxG
+j0rxc5GaMw3vUCaxP46+W+7VTp/plHSdeqiWxflVAiBIleLe6Nd8Tt8m7OfsDBMn
++5I2oMZumlNkjnYzV/tg6A==
+-----END CERTIFICATE-----
+'''
+"/etc/nginx/case/ssl-certificate-key-ec-no-public-pkcs8-mismatch/key.pem" = '''
+-----BEGIN PRIVATE KEY-----
+MEECAQAwEwYHKoZIzj0CAQYIKoZIzj0DAQcEJzAlAgEBBCD9gx6t4TCVHMU8VO3z
+xKwIC4d7s8hUssRVGBGKZwzlpg==
+-----END PRIVATE KEY-----
+'''

@@ -892,6 +892,24 @@ WqqItTTxGh2JdiknB5Be6LuQ0OBErMhfpI1GwTa3KnI=
         }
     }
 
+    const EC_PKCS8_NO_PUBLIC: &str = "-----BEGIN PRIVATE KEY-----
+MEECAQAwEwYHKoZIzj0CAQYIKoZIzj0DAQcEJzAlAgEBBCAjkq0hujDLwFwPdZcy
+iKbo9VGM7sbtb/5HlM14Qj1EDA==
+-----END PRIVATE KEY-----
+";
+    const EC_OTHER_PKCS8_NO_PUBLIC: &str = "-----BEGIN PRIVATE KEY-----
+MEECAQAwEwYHKoZIzj0CAQYIKoZIzj0DAQcEJzAlAgEBBCD9gx6t4TCVHMU8VO3z
+xKwIC4d7s8hUssRVGBGKZwzlpg==
+-----END PRIVATE KEY-----
+";
+
+    #[test]
+    fn pkcs8_ec_keys_without_the_public_point_are_derived_from_the_scalar() {
+        assert_eq!(compared("1.31", EC_LEGACY_CERT, EC_PKCS8_NO_PUBLIC), None);
+        assert_eq!(compared("1.31", EC_LEGACY_CERT, EC_OTHER_PKCS8_NO_PUBLIC), NEW);
+        assert_eq!(compared("1.24", EC_LEGACY_CERT, EC_OTHER_PKCS8_NO_PUBLIC), OLD);
+    }
+
     #[test]
     fn a_plain_key_is_not_tried() {
         assert_eq!(tried("1.31", "-----BEGIN PRIVATE KEY-----\nMAA=\n-----END PRIVATE KEY-----\n", "secret\n"), None);
