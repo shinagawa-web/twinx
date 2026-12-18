@@ -59,8 +59,8 @@ fn stream_used<'a>(block: &'a [Directive], out: &mut Vec<(&'a str, &'a str)>) {
         let args: Vec<&str> = match d.name.as_str() {
             "set" => a.get(1).into_iter().map(String::as_str).collect(),
             "map" | "split_clients" | "return" | "pass" | "limit_conn_zone" | "hash" | "proxy_pass" | "ssl_certificate"
-            | "ssl_certificate_key" | "proxy_ssl_certificate" | "proxy_ssl_certificate_key" | "proxy_ssl_name"
-            | "proxy_upload_rate" | "proxy_download_rate" => a.first().into_iter().map(String::as_str).collect(),
+            | "ssl_certificate_key" | "proxy_ssl_name" | "proxy_upload_rate" | "proxy_download_rate" => a.first().into_iter().map(String::as_str).collect(),
+            "proxy_ssl_certificate" | "proxy_ssl_certificate_key" if crate::nginx_version::since("1.21") => a.first().into_iter().map(String::as_str).collect(),
             "proxy_bind" => a.first().filter(|v| *v != "off").into_iter().map(String::as_str).collect(),
             "geo" if a.len() == 2 => {
                 if let Some(name) = a[0].strip_prefix('$') { out.push((name, &d.at)); }
@@ -700,10 +700,11 @@ impl Builder<'_> {
             if let Some((_, error)) = conflict.clone().filter(|_| self.analysis && !self.loading) { self.stream_tls(ssl::Load::Refused { error }) }
             if used && self.analysis && !self.loading { self.stream_tls(ssl::Load::Commands { commands: level.tls.conf_commands.clone(), protocols: level.tls.protocols }) }
             if used && (!self.analysis || self.loading) {
+                let trust_files = level.tls.verify > 0 || crate::nginx_version::since("1.27");
                 let ocsp = level.tls.ocsp.map(|leaf| Ocsp { leaf, responder: level.tls.ocsp_responder.clone(), cache: level.tls.ocsp_cache.clone() });
-                let options = ssl::ServerOptions { verify: level.tls.verify > 0, sessions: ssl::SessionOptions { tickets: level.tls.tickets, cache: level.tls.session_cache.on, builtin: level.tls.session_cache.builtin, zone: level.tls.session_cache.shared.as_ref().map(|s| s.0.clone()), timeout: level.tls.session_timeout, early_data: false }, compress: level.tls.compress, ciphers: level.tls.ciphers.as_ref().map(|c| c.0.clone()), protocols: level.tls.protocols, prefer: level.tls.prefer, curves: level.tls.curves.clone(), crl: level.tls.crl.clone(), depth: level.tls.verify_depth, ocsp, ticket_keys: level.tls.ticket_keys.clone(), stapling: level.tls.stapling.0.then(|| level.tls.stapling.1.clone()), client_ca: level.tls.client_certificate.clone() };
+                let options = ssl::ServerOptions { verify: level.tls.verify > 0, sessions: ssl::SessionOptions { tickets: level.tls.tickets, cache: level.tls.session_cache.on, builtin: level.tls.session_cache.builtin, zone: level.tls.session_cache.shared.as_ref().map(|s| s.0.clone()), timeout: level.tls.session_timeout, early_data: false }, compress: level.tls.compress, ciphers: level.tls.ciphers.as_ref().map(|c| c.0.clone()), protocols: level.tls.protocols, prefer: level.tls.prefer, curves: level.tls.curves.clone(), crl: level.tls.crl.clone().filter(|_| trust_files), depth: level.tls.verify_depth, ocsp, ticket_keys: level.tls.ticket_keys.clone(), stapling: level.tls.stapling.0.then(|| level.tls.stapling.1.clone()), client_ca: level.tls.client_certificate.clone() };
                 let client_ca = level.tls.client_certificate.as_ref().filter(|_| level.tls.verify > 0);
-                let trust: Vec<PathBuf> = [level.tls.trusted_certificate.as_ref(), client_ca].into_iter().flatten().cloned().collect();
+                let trust: Vec<PathBuf> = [level.tls.trusted_certificate.as_ref().filter(|_| trust_files), client_ca].into_iter().flatten().cloned().collect();
                 let files: Vec<(PathBuf, PathBuf)> = level.tls.certificates.iter().zip(&level.tls.keys).map(|(c, k)| (c.clone(), k.clone())).collect();
                 let commanded = |name: &str| level.tls.conf_commands.iter().filter(|c| c.0.eq_ignore_ascii_case(name)).map(|c| PathBuf::from(&c.1)).collect::<Vec<_>>();
                 let named: Vec<(PathBuf, PathBuf)> = files.iter().cloned().chain(commanded("Certificate").into_iter().zip(commanded("PrivateKey"))).collect();
@@ -810,7 +811,8 @@ impl Builder<'_> {
                 "proxy_ssl" => proxy_ssl = Some(flag(d).map_err(at)?),
                 "proxy_ssl_session_reuse" => { p.proxy_tls.reuse = flag(d).map_err(at)?; proxy_ssl.get_or_insert(p.proxy_tls.slot.is_some()); }
                 "proxy_ssl_certificate" | "proxy_ssl_certificate_key" => {
-                    let pieces = match crate::piece::template_with(&d.args[0], &self.stream_maps) {
+                    let literal = crate::nginx_version::before("1.21").then(|| Ok(vec![crate::piece::Piece::Text(d.args[0].clone())]));
+                    let pieces = match literal.unwrap_or_else(|| crate::piece::template_with(&d.args[0], &self.stream_maps)) {
                         Ok(pieces) => pieces,
                         Err(name) => { self.unimplemented_stream(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?; vec![crate::piece::Piece::Text(d.args[0].clone())] }
                     };

@@ -1115,8 +1115,8 @@ impl Builder<'_> {
         let a = &d.args[0];
         match rest {
             "session_reuse" => s.session_reuse = flag(d)?,
-            "certificate" => (s.certificate, s.certificate_text) = (Some(self.template(a)?), a.clone()),
-            "certificate_key" => s.certificate_key = Some(self.template(a)?),
+            "certificate" => (s.certificate, s.certificate_text) = (Some(self.file_template(a)?), a.clone()),
+            "certificate_key" => s.certificate_key = Some(self.file_template(a)?),
             "password_file" => s.password_file = Some(self.path(a)),
             "verify" => s.verify = flag(d)?,
             "trusted_certificate" => s.trusted_certificate = (!a.is_empty()).then(|| self.path(a)),
@@ -1200,6 +1200,10 @@ impl Builder<'_> {
 
     fn template(&self, s: &str) -> Result<Template, String> {
         Template::parse_in(&self.names, s)
+    }
+
+    fn file_template(&self, s: &str) -> Result<Template, String> {
+        if crate::nginx_version::before("1.21") { Ok(Template::new(vec![Part::Text(s.to_string())])) } else { self.template(s) }
     }
 
     fn path(&self, p: &str) -> PathBuf {

@@ -280,6 +280,15 @@ fn upstream_keepalive_0_is_accepted_from_1_29() {
 }
 
 #[test]
+fn proxy_ssl_certificate_takes_variables_from_1_21() {
+    use crate::nginx_version::with;
+    let conf = "events {} http { server { listen 8080; location / { proxy_pass https://127.0.0.1:9; proxy_ssl_certificate $nope; proxy_ssl_certificate_key k.pem; } } }";
+    let error = |minor: &str| with(at_minor(minor), || checked_alone(conf).0.err());
+    assert_eq!(error("1.20"), None);
+    assert!(error("1.21").is_some_and(|e| e.contains("nope")));
+}
+
+#[test]
 fn predicate_locations_are_read_from_1_31() {
     use crate::nginx_version::with;
     let conf = |inner: &str| format!("events {{}} http {{ map $arg_a $p {{ 1 1; }} server {{ listen 8080; {inner} }} }}");
