@@ -374,15 +374,15 @@ mod tests {
 
     #[test]
     fn single_lines_follow_the_chosen_minor() {
-        let charset = "http {\ncharset_map utf-8 koi8-r { }\n}\n";
+        let charset = "events { }\nhttp {\ncharset_map utf-8 koi8-r { }\n}\n";
         assert_eq!(checked_at("1.29", charset).error, None);
-        assert_eq!(checked_at("1.30", charset).error, Some(said("\"charset_map\" with \"utf-8\" charset should be given in the second column", "/c/t.conf", 2)));
-        let recv = "http {\nhttp2_recv_buffer_size 32;\n}\n";
-        assert_eq!(checked_at("1.24", recv).error, Some(said("\"http2_recv_buffer_size\" directive value is too small", "/c/t.conf", 2)));
+        assert_eq!(checked_at("1.30", charset).error, Some(said("\"charset_map\" with \"utf-8\" charset should be given in the second column", "/c/t.conf", 3)));
+        let recv = "events { }\nhttp {\nhttp2_recv_buffer_size 32;\n}\n";
+        assert_eq!(checked_at("1.24", recv).error, Some(said("\"http2_recv_buffer_size\" directive value is too small", "/c/t.conf", 3)));
         assert_eq!(checked_at("1.25", recv).error, None);
-        assert_eq!(checked_at("1.25", "http {\nhttp2_recv_buffer_size 16;\n}\n").error, Some(said("\"http2_recv_buffer_size\" directive value is too small", "/c/t.conf", 2)));
-        let both_off = "http {\nresolver 127.0.0.1 ipv4=off ipv6=off;\n}\n";
-        assert_eq!(checked_at("1.23", both_off).error, Some(said("\"ipv4\" and \"ipv6\" cannot both be \"off\"", "/c/t.conf", 2)));
+        assert_eq!(checked_at("1.25", "events { }\nhttp {\nhttp2_recv_buffer_size 16;\n}\n").error, Some(said("\"http2_recv_buffer_size\" directive value is too small", "/c/t.conf", 3)));
+        let both_off = "events { }\nhttp {\nresolver 127.0.0.1 ipv4=off ipv6=off;\n}\n";
+        assert_eq!(checked_at("1.23", both_off).error, Some(said("\"ipv4\" and \"ipv6\" cannot both be \"off\"", "/c/t.conf", 3)));
         assert_ne!(checked_at("1.22", both_off).error.map(|e| e.message), Some("\"ipv4\" and \"ipv6\" cannot both be \"off\"".into()));
     }
 
