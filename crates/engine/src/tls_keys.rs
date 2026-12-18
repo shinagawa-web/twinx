@@ -5,6 +5,8 @@ const EC: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
 const ED25519: &[u8] = &[0x2b, 0x65, 0x70];
 const ED448: &[u8] = &[0x2b, 0x65, 0x71];
 const DSA: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x38, 0x04, 0x01];
+const X25519: &[u8] = &[0x2b, 0x65, 0x6e];
+const X448: &[u8] = &[0x2b, 0x65, 0x6f];
 const P256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
 const P384: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
 const P521: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x23];
@@ -44,26 +46,78 @@ pub fn password_lines(bytes: &[u8]) -> Vec<Vec<u8>> {
     lines
 }
 
-pub fn decrypted(key: &[u8], passwords: &[Vec<u8>]) -> Result<Option<(String, Vec<u8>)>, &'static str> {
+pub fn decrypted(key: &[u8], passwords: &[Vec<u8>]) -> Result<Option<(String, Vec<u8>)>, std::borrow::Cow<'static, str>> {
     if let Some((_, der)) = block(key, |name| name == "ENCRYPTED PRIVATE KEY") {
         let Ok(info) = pkcs8::EncryptedPrivateKeyInfoRef::try_from(der.as_slice()) else { return Ok(None) };
         let mut refused = true;
         for password in passwords {
-            match info.decrypt(password) {
-                Ok(plain) => return Ok(Some(("PRIVATE KEY".to_string(), plain.as_bytes().to_vec()))),
-                Err(pkcs8::Error::EncryptedPrivateKey(pkcs8::pkcs5::Error::DecryptFailed)) => {}
+            match info.encryption_algorithm.decrypt(password, info.encrypted_data.as_bytes()) {
+                Ok(plain) if crate::tls_files::der_too_long(&plain) => return Err(broken_pkcs8().into()),
+                Ok(plain) if pkcs8::SecretDocument::try_from(plain.as_slice()).is_ok() => return Ok(Some(("PRIVATE KEY".to_string(), plain))),
+                Ok(_) => refused = false,
+                Err(pkcs8::pkcs5::Error::DecryptFailed) => {}
                 Err(_) => refused = false,
             }
         }
-        return if refused { Err(bad_decrypt()) } else { Ok(None) }
+        return if refused { Err(bad_decrypt().into()) } else { Ok(None) }
     }
     match legacy_cipher(key).as_deref() {
-        Some("IDEA-CBC") => return Err(if since("1.25") { "error:04800072:PEM routines::unsupported encryption" } else { "error:0906B072:PEM routines:PEM_get_EVP_CIPHER_INFO:unsupported encryption" }),
-        Some("DES-CBC" | "SEED-CBC") if since("1.25") => return Err("error:1E08010C:DECODER routines::unsupported:No supported data to decode. Input type: PEM"),
+        Some("IDEA-CBC") => return Err(unsupported_encryption().into()),
+        Some(name) if !openssl_cipher(name) => return Err(unsupported_encryption().into()),
+        Some("DES-CBC" | "SEED-CBC") if since("1.25") => return Err("error:1E08010C:DECODER routines::unsupported:No supported data to decode. Input type: PEM".into()),
         _ => {}
     }
     let Some((name, cipher, iv, body)) = legacy(key) else { return Ok(None) };
-    passwords.iter().find_map(|password| unpadded(cipher, &bytes_to_key(password, &iv[..8], cipher.size), &iv, &body)).map(|plain| Some((name, plain))).ok_or_else(legacy_bad_decrypt)
+    let plain = passwords.iter().find_map(|password| unpadded(cipher, &bytes_to_key(password, &iv[..8], cipher.size), &iv, &body)).ok_or(legacy_bad_decrypt())?;
+    if let Some(e) = crate::tls_files::key_der_error(&name, &plain) { return Err(e.into()) }
+    Ok(Some((name, plain)))
+}
+
+fn unsupported_encryption() -> &'static str {
+    if since("1.25") { "error:04800072:PEM routines::unsupported encryption" } else { "error:0906B072:PEM routines:PEM_get_EVP_CIPHER_INFO:unsupported encryption" }
+}
+
+fn broken_pkcs8() -> &'static str {
+    if since("1.25") {
+        "error:1E08010C:DECODER routines::unsupported:No supported data to decode. Input type: PEM error:0680009B:asn1 encoding routines::too long error:06800066:asn1 encoding routines::bad object header error:0688010A:asn1 encoding routines::nested asn1 error:Type=PKCS8_PRIV_KEY_INFO error:11800065:PKCS12 routines::decode error"
+    } else {
+        "error:0D07209B:asn1 encoding routines:ASN1_get_object:too long error:0D068066:asn1 encoding routines:asn1_check_tlen:bad object header error:0D07803A:asn1 encoding routines:asn1_item_embed_d2i:nested asn1 error:Type=PKCS8_PRIV_KEY_INFO error:2306A065:PKCS12 routines:PKCS12_item_decrypt_d2i:decode error error:0907B00D:PEM routines:PEM_read_bio_PrivateKey:ASN1 lib"
+    }
+}
+
+fn openssl_cipher(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    let mode = ["-CBC", "-CFB", "-CFB1", "-CFB8", "-OFB", "-ECB", "-CTR"].iter().find_map(|m| name.strip_suffix(m));
+    let base = mode.unwrap_or(&name);
+    matches!(base, "AES-128" | "AES-192" | "AES-256" | "AES128" | "AES192" | "AES256" | "CAMELLIA-128" | "CAMELLIA-192" | "CAMELLIA-256" | "CAMELLIA128" | "CAMELLIA192" | "CAMELLIA256" | "ARIA-128" | "ARIA-192" | "ARIA-256" | "ARIA128" | "ARIA192" | "ARIA256"
+        | "DES" | "DES-EDE" | "DES-EDE3" | "DES3" | "DESX" | "IDEA" | "SEED" | "BF" | "BLOWFISH" | "CAST5" | "CAST" | "RC2" | "RC2-40" | "RC2-64" | "RC4" | "RC4-40" | "SM4" | "CHACHA20")
+        || matches!(name.as_str(), "RC4-HMAC-MD5" | "ID-AES128-WRAP" | "ID-AES192-WRAP" | "ID-AES256-WRAP")
+}
+
+pub fn unknown_certificate(cert: &[u8]) -> Option<&'static str> {
+    let (_, der) = block(cert, |name| ["TRUSTED CERTIFICATE", "CERTIFICATE", "X509 CERTIFICATE"].contains(&name))?;
+    let cert = sequence(&der)?;
+    let (0x30, tbs) = *cert.first()? else { return None };
+    let tbs = items(tbs)?;
+    let skip = usize::from(tbs.first()?.0 == 0xa0);
+    let (0x30, spki) = *tbs.get(skip + 5)? else { return None };
+    let (0x30, alg) = *items(spki)?.first()? else { return None };
+    key_exchange_only(alg).then(|| if since("1.25") { "error:0A0000F7:SSL routines::unknown certificate type" } else { "error:140BF0F7:SSL routines:ssl_set_cert:unknown certificate type" })
+}
+
+pub fn plain_key(key: &[u8]) -> Option<(String, Vec<u8>)> {
+    block(key, |name| name == "PRIVATE KEY")
+}
+
+pub fn unknown_key(name: &str, der: &[u8]) -> Option<&'static str> {
+    if name != "PRIVATE KEY" { return None }
+    let fields = sequence(der)?;
+    let [(0x02, _), (0x30, alg), ..] = fields.as_slice() else { return None };
+    key_exchange_only(alg).then(|| if since("1.25") { "error:0A0000F7:SSL routines::unknown certificate type" } else { "error:140C10F7:SSL routines:ssl_set_pkey:unknown certificate type" })
+}
+
+fn key_exchange_only(alg: &[u8]) -> bool {
+    items(alg).and_then(|i| i.first().copied()).is_some_and(|(tag, oid)| tag == 0x06 && [X25519, X448].contains(&oid))
 }
 
 fn legacy_cipher(key: &[u8]) -> Option<String> {
@@ -808,7 +862,72 @@ W1AyTGfKg9f/Qkd0VER+ufH1wb9cvl7hLxU2Y8yMoKc=
 ";
 
     fn tried(minor: &str, key: &str, file: &str) -> Option<&'static str> {
-        at_nginx(minor, || decrypted(key.as_bytes(), &password_lines(file.as_bytes())).err())
+        at_nginx(minor, || decrypted(key.as_bytes(), &password_lines(file.as_bytes())).err().map(|e| &*Box::leak(e.into_owned().into_boxed_str())))
+    }
+
+    const PKCS8_BROKEN_CONTENT: &str = "-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIGrMFcGCSqGSIb3DQEFDTBKMCkGCSqGSIb3DQEFDDAcBAi0+A01KxxA5wICCAAw
+DAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEJnSbPChSdtED6qpoVFunT0EUBS1
+S31zy9wJlzXvpkEryjQMa3YG4LnNE+38yu6ksseTo802tbq/yxLwMo9GEpcLlng0
+WjZ9DfsAbE0dIYzyUFOsQKmjXLjWJsB+ufuBL61i
+-----END ENCRYPTED PRIVATE KEY-----
+";
+
+    const LEGACY_BROKEN_CONTENT: &str = "-----BEGIN RSA PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: AES-128-CBC,4883FE6085847D170C0FD113816739BA
+
+Ww6w4W1cRCRKaZxoVDjYXaNeTW8FxXJhXNSfh6xdA65xqCHd6WrdICMCpJm89Rih
+Rhgy14IsbZC/sok7aAeBllgZpaTtT78QQQGSaTOqIks=
+-----END RSA PRIVATE KEY-----
+";
+
+    #[test]
+    fn broken_content_behind_the_right_password_is_refused_per_minor() {
+        assert_eq!(tried("1.24", PKCS8_BROKEN_CONTENT, "correct horse\n"), Some("error:0D07209B:asn1 encoding routines:ASN1_get_object:too long error:0D068066:asn1 encoding routines:asn1_check_tlen:bad object header error:0D07803A:asn1 encoding routines:asn1_item_embed_d2i:nested asn1 error:Type=PKCS8_PRIV_KEY_INFO error:2306A065:PKCS12 routines:PKCS12_item_decrypt_d2i:decode error error:0907B00D:PEM routines:PEM_read_bio_PrivateKey:ASN1 lib"));
+        assert_eq!(tried("1.25", PKCS8_BROKEN_CONTENT, "correct horse\n"), Some("error:1E08010C:DECODER routines::unsupported:No supported data to decode. Input type: PEM error:0680009B:asn1 encoding routines::too long error:06800066:asn1 encoding routines::bad object header error:0688010A:asn1 encoding routines::nested asn1 error:Type=PKCS8_PRIV_KEY_INFO error:11800065:PKCS12 routines::decode error"));
+        assert_eq!(tried("1.24", LEGACY_BROKEN_CONTENT, "correct horse\n"), Some("error:0D07209B:asn1 encoding routines:ASN1_get_object:too long error:0D068066:asn1 encoding routines:asn1_check_tlen:bad object header error:0D07803A:asn1 encoding routines:asn1_item_embed_d2i:nested asn1 error:Type=RSAPrivateKey error:04093004:rsa routines:old_rsa_priv_decode:RSA lib error:0D07209B:asn1 encoding routines:ASN1_get_object:too long error:0D068066:asn1 encoding routines:asn1_check_tlen:bad object header error:0D07803A:asn1 encoding routines:asn1_item_embed_d2i:nested asn1 error:Type=PKCS8_PRIV_KEY_INFO error:0907B00D:PEM routines:PEM_read_bio_PrivateKey:ASN1 lib"));
+        assert_eq!(tried("1.25", LEGACY_BROKEN_CONTENT, "correct horse\n"), Some("error:1E08010C:DECODER routines::unsupported:No supported data to decode. Input type: PEM error:0680009B:asn1 encoding routines::too long error:06800066:asn1 encoding routines::bad object header error:0688010A:asn1 encoding routines::nested asn1 error:Type=RSAPrivateKey error:0680009B:asn1 encoding routines::too long error:06800066:asn1 encoding routines::bad object header error:0688010A:asn1 encoding routines::nested asn1 error:Type=PKCS8_PRIV_KEY_INFO"));
+    }
+
+    #[test]
+    fn an_unknown_dek_info_cipher_is_unsupported_per_minor() {
+        let unknown = LEGACY_BROKEN_CONTENT.replace("AES-128-CBC", "FOO-128-CBC");
+        assert_eq!(tried("1.24", &unknown, "correct horse\n"), Some("error:0906B072:PEM routines:PEM_get_EVP_CIPHER_INFO:unsupported encryption"));
+        assert_eq!(tried("1.25", &unknown, "correct horse\n"), Some("error:04800072:PEM routines::unsupported encryption"));
+        assert_eq!(tried("1.25", &LEGACY_BROKEN_CONTENT.replace("AES-128-CBC", "BF-CBC"), "correct horse\n"), None);
+    }
+
+    const X25519_CERT: &str = "-----BEGIN CERTIFICATE-----
+MIIB/TCB5qADAgECAhQWPVw7r3qxvYa/tI70dzVX9BuXBDANBgkqhkiG9w0BAQsF
+ADAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwHhcNMjYxMjE4MTEyNDE1WhcNMzYxMjE1
+MTEyNDE1WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwKjAFBgMrZW4DIQCfls0Dy+94
+xHxIvmBrLBATzMuTsjh7dIdLDpvQSC6dPKNCMEAwHQYDVR0OBBYEFM5QlE6JVgmC
+hUVrA6D0KL+6NHzPMB8GA1UdIwQYMBaAFKsyLuZUW1Sh4A7GFNB4zTImB4SpMA0G
+CSqGSIb3DQEBCwUAA4IBAQAqSOICvF2x0JYIGgPgxANqeBr1XNWMJCPu+QXqVHUd
+spQYWxVwIk2wpmHP2F3A52SbHwT30+X5AyoUOGJNjBONVpEAEx7XjReII7alMi3n
+pJmoGC5RiYVeq1d7aUFbeNFYkAY86TsVlNW9ABwfKasxY/xNa5JtR4fZObX5VNFZ
+8CJrQ7E7zb0HQeqwAdpDaNoSdoFiZO/KuUPSa5cGf5RMX2cKeCNwHIJ7u6KhQcec
+T60aSKM6qe/g+hRUBSUPBRr82p7EpJD9cuwo2zpZ2O1ayS7mI/WY+ZrOP++dW7jx
+Rlk8SAwB05WL15/IFAQtiYSORtKZDATI0xKf4awKH9sg
+-----END CERTIFICATE-----
+";
+
+    const X25519_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MC4CAQAwBQYDK2VuBCIEIACDvELmYyZ44MZ0i56v76ZWsarRo0X6JwVzDOlZjNBU
+-----END PRIVATE KEY-----
+";
+
+    #[test]
+    fn x25519_certificates_and_keys_are_of_an_unknown_type_per_minor() {
+        assert_eq!(at_nginx("1.24", || unknown_certificate(X25519_CERT.as_bytes())), Some("error:140BF0F7:SSL routines:ssl_set_cert:unknown certificate type"));
+        assert_eq!(at_nginx("1.25", || unknown_certificate(X25519_CERT.as_bytes())), Some("error:0A0000F7:SSL routines::unknown certificate type"));
+        assert_eq!(unknown_certificate(RSA_2048.as_bytes()), None);
+        let (name, der) = plain_key(X25519_KEY.as_bytes()).unwrap();
+        assert_eq!(at_nginx("1.24", || unknown_key(&name, &der)), Some("error:140C10F7:SSL routines:ssl_set_pkey:unknown certificate type"));
+        assert_eq!(at_nginx("1.25", || unknown_key(&name, &der)), Some("error:0A0000F7:SSL routines::unknown certificate type"));
+        let (name, der) = plain_key(RSA_2048_KEY.as_bytes()).unwrap();
+        assert_eq!(unknown_key(&name, &der), None);
     }
 
     #[test]
