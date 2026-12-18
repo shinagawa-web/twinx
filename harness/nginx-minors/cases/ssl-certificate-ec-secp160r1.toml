@@ -1,0 +1,30 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /etc/nginx/case/ssl-certificate-ec-secp160r1/cert.pem;
+        ssl_certificate_key /etc/nginx/case/ssl-certificate-ec-secp160r1/key.pem;
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/ssl-certificate-ec-secp160r1/cert.pem" = '''
+-----BEGIN CERTIFICATE-----
+MIIBKzCB6aADAgECAhQC/BCrc4i/rBA2f/oxOsOVqi9JWzAKBggqhkjOPQQDAjAU
+MRIwEAYDVQQDDAlsb2NhbGhvc3QwIBcNMjYxMjE4MTA0MTI1WhgPMjEyNjExMjQx
+MDQxMjVaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDA+MBAGByqGSM49AgEGBSuBBAAI
+AyoABEJbci+yadtwFuRgHsDaG4omvb+LuNG7s/EyC6lbSbfLde+zDNRd+y+jMjAw
+MB0GA1UdDgQWBBQx5XSG53JwU8mKV1pT/P76pasYLDAPBgNVHRMBAf8EBTADAQH/
+MAoGCCqGSM49BAMCAzEAMC4CFQClWCvkU7Hkks5do/Vfs4HHICTi2wIVAJjD8zHj
+J2JbXrWNC1zysVXeCzzY
+-----END CERTIFICATE-----
+'''
+"/etc/nginx/case/ssl-certificate-ec-secp160r1/key.pem" = '''
+-----BEGIN PRIVATE KEY-----
+MGECAQAwEAYHKoZIzj0CAQYFK4EEAAgESjBIAgEBBBUAKbaom06Rlcgth6yKmR42
+/0Ow0PWhLAMqAARCW3IvsmnbcBbkYB7A2huKJr2/i7jRu7PxMgupW0m3y3XvswzU
+Xfsv
+-----END PRIVATE KEY-----
+'''

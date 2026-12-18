@@ -1,0 +1,20 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        ssl_dhparam /etc/nginx/case/ssl-dhparam-1024/dhparam.pem;
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/ssl-dhparam-1024/dhparam.pem" = '''
+-----BEGIN DH PARAMETERS-----
+MIGLAoGBANkD3Et9FlFaMeT0j8Rx3mfz7RtJ5Aq/lRBCe3fn8Ja8S8Clw5AEz+22
+uHqeIr/LVbXLqPnBq4D5mq3zO8Wb3IB4xfsoBxb3uZmowm6XRVnE98z60Ib8eWQd
+NU3rLZ9cuP6WPNZHSePm5JEGNOHzibnezt8rbQZolR6maKXujitXAgECAgIArw==
+-----END DH PARAMETERS-----
+'''

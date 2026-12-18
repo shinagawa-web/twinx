@@ -1,0 +1,30 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /etc/nginx/case/ssl-certificate-ec-p192/cert.pem;
+        ssl_certificate_key /etc/nginx/case/ssl-certificate-ec-p192/key.pem;
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/ssl-certificate-ec-p192/cert.pem" = '''
+-----BEGIN CERTIFICATE-----
+MIIBPDCB9KADAgECAhRtUkXBrUeZRVTwCZrpfNrln/AFDDAKBggqhkjOPQQDAjAU
+MRIwEAYDVQQDDAlsb2NhbGhvc3QwIBcNMjYxMjE4MTA0MTI1WhgPMjEyNjExMjQx
+MDQxMjVaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBJMBMGByqGSM49AgEGCCqGSM49
+AwEBAzIABN3KBtUfqkg86Rpoe0PLl36WIUdxg0IzeciPsrizzfMSqq9rN+Av6W0o
+LvBvG59fCKMyMDAwHQYDVR0OBBYEFDGj3c0+JMSnGymmTxM67oTwPmRNMA8GA1Ud
+EwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDNwAwNAIYOJ3IJUPrVMMyRLIxR1duFJjI
+X/XXKTVdAhhZEauefNZD8FXjgUZ7Y8dLcKsDhKw+knY=
+-----END CERTIFICATE-----
+'''
+"/etc/nginx/case/ssl-certificate-ec-p192/key.pem" = '''
+-----BEGIN PRIVATE KEY-----
+MG8CAQAwEwYHKoZIzj0CAQYIKoZIzj0DAQEEVTBTAgEBBBiU3Tl8eBPdGcLc0XqI
+F8Zy4m7F/yX9kN+hNAMyAATdygbVH6pIPOkaaHtDy5d+liFHcYNCM3nIj7K4s83z
+EqqvazfgL+ltKC7wbxufXwg=
+-----END PRIVATE KEY-----
+'''

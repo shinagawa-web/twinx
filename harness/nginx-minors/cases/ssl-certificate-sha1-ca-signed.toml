@@ -1,0 +1,62 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /etc/nginx/case/ssl-certificate-sha1-ca-signed/cert.pem;
+        ssl_certificate_key /etc/nginx/case/ssl-certificate-sha1-ca-signed/key.pem;
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/ssl-certificate-sha1-ca-signed/cert.pem" = '''
+-----BEGIN CERTIFICATE-----
+MIIC8zCCAdugAwIBAgIUXnwWFfkfgitMBKofV+yj/rC4cfYwDQYJKoZIhvcNAQEF
+BQAwDTELMAkGA1UEAwwCY2EwIBcNMjYxMjE4MTA0MTI1WhgPMjEyNjExMjQxMDQx
+MjVaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDCCASIwDQYJKoZIhvcNAQEBBQADggEP
+ADCCAQoCggEBALV4q/CHDoHh4SBnFz8RXIK/cPwKtX7KYe4mxK/f94SQawCvxRt/
+2ck6JqyCy176OjFLkxkc9fCJCdXj1wE2LI4EfM7iZgUCNYR6SUAr2mbuCdilxrOR
+d3lGOB1Anv4HUHJEO2Z13Mv9hEcycZDhazox0o3s0HIkjvrz4kvBcDZXwvlPJE+N
+puw59X77e8nI8TdArDzOEjn9bInuTlLLOP5RiBBTYdvbcw2or8XC8WEYdM3JhfUP
+59mWoEOO0z6p+6tc37bYe0IWsKXJRbsc2S1cjMiK7COGIaba+LrOWVNB1AO5wGAx
+lim0sxytZyIsxgWMaJN9yP6K9y5MhsLP8ccCAwEAAaNCMEAwHQYDVR0OBBYEFFaH
+c4yi+/rfQRW52g8rg1rbwSQkMB8GA1UdIwQYMBaAFHU8tKjiMB+Un4WK3qGF0Wgz
+w1OHMA0GCSqGSIb3DQEBBQUAA4IBAQAPgkWnLQxyt3H0ivIBabKgIq1VCqPJu4wY
+KdqcLspPoVDXfWl8WH/Q30ED6v+gkUXfcEwpxGwNEQifJuPxxRrgME2JzelTSdaU
+wVM5iLRq6rmHaGZ/zETG0pHig2DWQo2bCdBmEWbpduDcPOFG68Sdo7NUtks15UHU
+SJnQxo2n4SzcR7w0AIM80TaHa9dQmxfRPzmBaqySJF38c0vAUqX8cQ3V4wFbwb9Q
+pjLeTpuyIwR4JsV8iltMm5LZ7VMcTYq9A3ZYvezZmMqNZiLQeZcXOvLibOfLBtNh
+whkZfdqRCjVZLinNSaZb4wpD1oB2Dg4wlvFwoDY6S7PxWAt52ic1
+-----END CERTIFICATE-----
+'''
+"/etc/nginx/case/ssl-certificate-sha1-ca-signed/key.pem" = '''
+-----BEGIN PRIVATE KEY-----
+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC1eKvwhw6B4eEg
+Zxc/EVyCv3D8CrV+ymHuJsSv3/eEkGsAr8Ubf9nJOiasgste+joxS5MZHPXwiQnV
+49cBNiyOBHzO4mYFAjWEeklAK9pm7gnYpcazkXd5RjgdQJ7+B1ByRDtmddzL/YRH
+MnGQ4Ws6MdKN7NByJI768+JLwXA2V8L5TyRPjabsOfV++3vJyPE3QKw8zhI5/WyJ
+7k5Syzj+UYgQU2Hb23MNqK/FwvFhGHTNyYX1D+fZlqBDjtM+qfurXN+22HtCFrCl
+yUW7HNktXIzIiuwjhiGm2vi6zllTQdQDucBgMZYptLMcrWciLMYFjGiTfcj+ivcu
+TIbCz/HHAgMBAAECggEACh3TjAGjc+cpOzq0B46Ktzk/7bUVIB/dLL8ZiOp17Hx2
+kp+538oVVIv62vQhrUZK1zOs3CIKreGd3EAq3MTt3+7tHEVvxYi1fhCpI7wuHT3Y
+66x2Ms2BuQ+KkkrncibrO6uFGjWo3PBhnux3e0mtxh0/7SyOBEb4d5IABBQhEs5i
+c8eMUmYR+JizWoViUgKAOzDCXOTBwnHYP4o8a+xmwaCp197zCaBrZt8t0IeoIp8n
+xg04gi21BQwD5/aS7bLoWBXCcPUP+1W/8u88t+qcP77SbPtaWMHo/CKt55/zXAxg
+6TCCBqVJU9N6eNMsUU4A+RVIf67IHlfwUCk5jsSxZQKBgQD1E0ZqBLYdkXBGDynH
+RZrCNr+/C7Co+GpZq4N+h0SSxOghmaTsP7OSUBQqons3eH8ludI46AMIL9behJqX
+CeTvJRwZcSz9JgSugPXPh2UvUP6JJ7hjIuPJK7RUOzHz1fAvPZqq3o/Oqa+RHC02
+WP4JTPQD8c/ZvMVmmqfm23yTQwKBgQC9j5FkSRAOlKdI1s4bj7grT1UzAXWDYMiG
+AGb15t2X5JkMvKAr7R/aWAIhlsrQsmEnwRvfifg5Z5nIQ5ACB3IwObrDoRxYI5Ys
+1qZuYOOw18XPgpFY5E7XKf+lWmEDbUqRx70cgKoDrqFMKagV2HhlaHPYkH4gOhhX
+W5WmPtNFLQKBgDXK6kzBBfxNfRhTobb0pzhz7fiQJ1GfXTCbffxa0olooQ8m+1VD
+0jWOUC7fhS4yy63LMMJ+4pN8dKxY7Nm0OUTon1dSSS6zlpl7AvlvXZ1aKNSQHF/e
+O6NfbXCDob5EujiUTAuvWF9jTX8LcT0ZoYEHHBR1kkrXrXiM/8eja5+jAoGBAIF5
++rkhHpKW/txFvGoe9JDAk1VPfdDK3qyIwcrccic5wUBt5omaYdNloa8HrGh4LtxU
+jpFVT/MFzIh5fXelVl2SUPsmpJGfXQgrZWqnS16TQ03FxTmOWDunODLdVL5efDyu
+zYEWcQoq0YmQOnsRbMr3WYlmyH+CrvWcXM88wlnRAoGALjpgR3eNjAffKG0MVga+
+AICcGKpwF5SoALqqOZzadhUfQNFB7ftgymrybSfKFJ4olB6PwE9WvIzbdHs7pRC5
+qxZBis3bVGhsBD3qghOdpbKYJlXHLx7XfuPERdksntuDvkedNrWsyi3xJikjG+xr
+/HZ9wc34yRAVWpmmWFd9DoI=
+-----END PRIVATE KEY-----
+'''

@@ -1,0 +1,45 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /etc/nginx/case/ssl-certificate-rsa-1024/cert.pem;
+        ssl_certificate_key /etc/nginx/case/ssl-certificate-rsa-1024/key.pem;
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/ssl-certificate-rsa-1024/cert.pem" = '''
+-----BEGIN CERTIFICATE-----
+MIIB5TCCAU6gAwIBAgIUP7axmrWbh+C2fURB2DN1w5JXJ50wDQYJKoZIhvcNAQEL
+BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIxODEwNDEyNVoYDzIxMjYx
+MTI0MTA0MTI1WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwgZ8wDQYJKoZIhvcNAQEB
+BQADgY0AMIGJAoGBALooHXEGiUDibqfZZZt/MRtGLeMtTHoBDodbjY0yWY0zUFRl
+YStIHN6pioZnVtQsd5bkkTbJk3USlpsU5guWZ8qzc7GGWvzi7bGiXmSWaWwF3Jqh
+3zd6NqpUGBnWXSBpQkSjhwtMyD/LHaC81sugkkJDAvzCvIFML+Uv/54DTV01AgMB
+AAGjMjAwMB0GA1UdDgQWBBRuMoLTbghSbMP3Fpl+Oe538cogOTAPBgNVHRMBAf8E
+BTADAQH/MA0GCSqGSIb3DQEBCwUAA4GBAJED2rW4E27Us+2hdJsYZKz0hzOxbrZ/
+2wYnIi0KLTxjrbseVFHG2zeZb6bw54k95r+HAtsnPl01TBZ8EB4plUaO580lKi5i
+aBcCTR1RO4E1S4FS0GZ1WBYdghJ2g4F6ZtqsT+Pv3R0ry5SBGh5/Gr41gLU2XGXe
+HXfQTnRTYQHB
+-----END CERTIFICATE-----
+'''
+"/etc/nginx/case/ssl-certificate-rsa-1024/key.pem" = '''
+-----BEGIN PRIVATE KEY-----
+MIICeAIBADANBgkqhkiG9w0BAQEFAASCAmIwggJeAgEAAoGBALooHXEGiUDibqfZ
+ZZt/MRtGLeMtTHoBDodbjY0yWY0zUFRlYStIHN6pioZnVtQsd5bkkTbJk3USlpsU
+5guWZ8qzc7GGWvzi7bGiXmSWaWwF3Jqh3zd6NqpUGBnWXSBpQkSjhwtMyD/LHaC8
+1sugkkJDAvzCvIFML+Uv/54DTV01AgMBAAECgYEAkjMbHD8z4D91BGHaSMsVuAPf
+2gEjhNX7oRaoDvIyHpDkT8PnEmTqN30TjAbwzGW37kvIOC0Ln/BfU6CQIx2WmOWP
+dd3eb3K6gq4uxsGQtbPCLyABiiAg6g3eh0pOSQ+CopV3DQGt1KgKNN7GyoKUaoY+
+AF7Unb1foH6m2RXSiakCQQDq+DuL03fs3Jo4hoxrpagvRGCsUHwKAD/0c6cZcLqD
+d1ManN8nQbXhqD8M6Pmh6avirMGoUS4yludtADP/RmpXAkEAytFzRCtmCde6F5Rl
+OLQw11JFWSObP+6VWmCSAkehTix/oo0mj/hTtVvkNseQyrAfRWf+f6aFBE2W7DGZ
+zOZVUwJBAKy5rYwr94x23iePQMohDHEyop4IzCXN6TWZjsx0wabCoKR/jMse0sT/
+GNo0qM0NKP2IYROKGZu2soi+DXsqGCECQQC7C17aR4vbF/CvPlP7b3J7oYwDIStU
+Upu6tcTyBU1l4vPy3Wnq7IGGiDB3tKR7yOGOCNJUtyWFSmkdesD0jpexAkB/WtL5
+HMG0fhOynr4Ka7okaqYNKX8vPAzibSZWtpzI8we3beRX7KHAL5SpIUAUmLHcTAuE
+L7dgWPKNcCYI0q97
+-----END PRIVATE KEY-----
+'''
