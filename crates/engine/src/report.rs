@@ -383,7 +383,8 @@ mod tests {
         assert_eq!(checked_at("1.25", "events { }\nhttp {\nhttp2_recv_buffer_size 16;\n}\n").error, Some(said("\"http2_recv_buffer_size\" directive value is too small", "/c/t.conf", 3)));
         let both_off = "events { }\nhttp {\nresolver 127.0.0.1 ipv4=off ipv6=off;\n}\n";
         assert_eq!(checked_at("1.23", both_off).error, Some(said("\"ipv4\" and \"ipv6\" cannot both be \"off\"", "/c/t.conf", 3)));
-        assert_ne!(checked_at("1.22", both_off).error.map(|e| e.message), Some("\"ipv4\" and \"ipv6\" cannot both be \"off\"".into()));
+        assert_eq!(checked_at("1.22", both_off).error, Some(said("host not found in resolver \"ipv4=off\"", "/c/t.conf", 3)));
+        assert_eq!(checked_at("1.22", "events { }\nhttp {\nresolver ns.example.com;\n}\n").error, None);
     }
 
     #[test]
@@ -431,6 +432,9 @@ mod tests {
         assert_eq!(checked_at("1.24", &udp).error, Some(said("\"listen\" directive \"backlog\" parameter is incompatible with \"udp\"", "/c/t.conf", 3)));
         assert_eq!(checked_at("1.25", &udp).error, Some(said("\"listen\" directive \"fastopen\" parameter is incompatible with \"udp\"", "/c/t.conf", 3)));
         let mail = |p: &str| format!("mail {{\nauth_http 127.0.0.1:1;\nserver {{\nlisten 127.0.0.1:2525 {p};\nprotocol smtp;\n}}\n}}\n");
+        let v2 = "mail {\nauth_http 127.0.0.1:1;\nserver {\nlisten 127.0.0.1:2525;\nprotocol smtp;\nproxy_protocol v2;\n}\n}\n";
+        assert_eq!(checked_at("1.18", v2).error, Some(said("\"proxy_protocol\" directive is not allowed here", "/c/t.conf", 6)));
+        assert_eq!(checked_at("1.19", v2).error, Some(said("invalid value \"v2\" in \"proxy_protocol\" directive, it must be \"on\" or \"off\"", "/c/t.conf", 6)));
         for (p, before, minor) in [("proxy_protocol", "1.18", "1.19"), ("multipath", "1.28", "1.29")] {
             assert_eq!(checked_at(before, &mail(p)).error, Some(said(&message(p, before), "/c/t.conf", 4)), "{p}");
             assert_eq!(checked_at(minor, &mail(p)).error, None, "{p}");

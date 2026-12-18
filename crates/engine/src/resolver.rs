@@ -29,7 +29,7 @@ impl Params {
             if let Some(e) = crate::addr::url_error(a, false, false) { return Err(format!("{e} in resolver \"{a}\"")) }
             let addr = match a.parse().or_else(|_| format!("{a}:53").parse()) {
                 Ok(addr) => addr,
-                Err(_) if notes.analyzing() && crate::addr::host_port(a, 53).is_some() => {
+                Err(_) if notes.analyzing() && crate::addr::host_port(a, 53).is_some_and(|(name, _)| name.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))) => {
                     notes.note(at, format!("host \"{a}\" not resolved"));
                     continue;
                 }

@@ -1,5 +1,5 @@
 use crate::config::{Directive, Notes};
-use crate::directive_checks::{Refusal, nginx_has, nginx_refusal, nginx_takes};
+use crate::directive_checks::{Refusal, nginx_command, nginx_has, nginx_refusal, nginx_takes};
 use crate::directive_notes::{not_implemented, unimplemented_note};
 use crate::nginx_directives::Context;
 use crate::twinx_directives::{TWINX_DIRECTIVES, in_version, twinx_has};
@@ -78,7 +78,7 @@ pub fn check_directive(d: &Directive, ctx: Context) -> Result<(), String> {
             false => refuse(Refusal::Unknown),
         };
     };
-    if !contexts.contains(&ctx) { return refuse(Refusal::NotAllowed); }
+    if !contexts.contains(&ctx) || (nginx_has(&d.name) && nginx_command(&d.name, ctx).is_none()) { return refuse(Refusal::NotAllowed); }
     if d.block.is_some() != block { return refuse(if block { Refusal::NoOpening } else { Refusal::NotTerminated }); }
     if n < min || n > max || !nginx_takes(&d.name, Some(ctx), n) { return refuse(Refusal::Arguments); }
     Ok(())
