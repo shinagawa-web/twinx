@@ -1,0 +1,11 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        location ~ "(?<=a{1,256})b" {
+            return 200 "x";
+        }
+    }
+}
+'''
