@@ -96,6 +96,12 @@ fn analyzed(text: &str) -> (Result<Config, String>, Vec<String>) {
     (built, notes.iter().map(|n| n.to_string()).collect())
 }
 
+fn tls_files_in(dir: &Path, name: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join(format!("{name}.crt")), crate::tls::tests::CERT).unwrap();
+    std::fs::write(dir.join(format!("{name}.key")), crate::tls::tests::KEY).unwrap();
+}
+
 fn analysis_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id())).join(name);
     let _ = std::fs::remove_dir_all(&dir);

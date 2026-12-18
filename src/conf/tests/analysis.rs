@@ -133,7 +133,8 @@ fn conflicting_server_names() {
     assert!(conflicts("server { listen 8080; server_name a; }\nserver { listen 8080; server_name b; }").is_empty());
     assert!(conflicts("server { listen 8080; server_name ~^a; }\nserver { listen 8080; server_name ~^a; }").is_empty());
     assert!(conflicts("server { listen 8080; server_name a a; }").is_empty());
-    let tls = "ssl_certificate t.crt; ssl_certificate_key t.key;";
+    let tls = "ssl_certificate quic.crt; ssl_certificate_key quic.key;";
+    tls_files_in(&std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id())), "quic");
     let quic = |servers: &str| analyzed_text(&format!("http {{ {tls}\n{servers}\n}}")).0.unwrap().conflicts;
     assert!(quic("server { listen 443 ssl; server_name a; }\nserver { listen 443 quic; server_name a; }").is_empty());
     assert_eq!(quic("server { listen 443 quic; server_name a; }\nserver { listen 443 quic; server_name a; }"), [warning("3", "a", "0.0.0.0:443")]);
@@ -452,12 +453,16 @@ fn analysis_looks_up_no_user() {
 
 #[test]
 fn analysis_loads_no_certificate() {
-    let text = "http { ssl_certificate no.crt; server { listen 127.0.0.1:8443 ssl; ssl_certificate_key no.key; ssl_verify_client on; ssl_client_certificate ca.crt; ssl_crl crl.pem; ssl_trusted_certificate t.crt;\nssl_password_file p; ssl_session_ticket_key k; ssl_stapling on; ssl_stapling_file s.der; ssl_conf_command Certificate c.crt; ssl_conf_command PrivateKey c.key; ssl_conf_command Options -SessionTicket; } }";
+    let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
+    tls_files_in(&dir, "given");
+    let missing = "http { ssl_certificate no.crt; server { listen 127.0.0.1:8443 ssl; ssl_certificate_key given.key; } }";
+    let refused = analyzed(missing).0.unwrap_err();
+    assert!(refused.starts_with(&format!("cannot load certificate \"{}\": BIO_new_file() failed (SSL: ", dir.join("no.crt").display())), "{refused}");
+    let text = "http { ssl_certificate given.crt; server { listen 127.0.0.1:8443 ssl; ssl_certificate_key given.key; ssl_verify_client on; ssl_client_certificate ca.crt; ssl_crl crl.pem; ssl_trusted_certificate t.crt;\nssl_password_file p; ssl_session_ticket_key k; ssl_stapling on; ssl_stapling_file s.der; ssl_conf_command Certificate c.crt; ssl_conf_command PrivateKey c.key; ssl_conf_command Options -SessionTicket; } }";
     assert!(build_text(text).is_err());
     let (built, notes) = analyzed(text);
     assert!(built.unwrap().servers[0].tls.is_none());
     assert_eq!(notes, [
-        "t.conf:1: ssl_certificate \"no.crt\" not loaded", "t.conf:1: ssl_certificate_key \"no.key\" not loaded",
         "t.conf:1: ssl_client_certificate \"ca.crt\" not loaded", "t.conf:1: ssl_crl \"crl.pem\" not loaded", "t.conf:1: ssl_trusted_certificate \"t.crt\" not loaded",
         "t.conf:2: ssl_password_file \"p\" not loaded", "t.conf:2: ssl_session_ticket_key \"k\" not loaded", "t.conf:2: ssl_stapling_file \"s.der\" not loaded",
         "t.conf:2: ssl_conf_command \"c.crt\" not loaded", "t.conf:2: ssl_conf_command \"c.key\" not loaded",
@@ -530,7 +535,11 @@ fn analysis_notes_a_host_name_in_resolver() {
 fn analysis_reads_to_the_end_and_creates_nothing() {
     let dir = analysis_dir("nothing");
     let d = dir.display();
-    let text = format!("user nobody;\nerror_log {d}/logs/error.log;\nhttp {{\ninclude {d}/conf.d/*.conf;\ninclude {d}/mime.types;\nresolver resolver.invalid;\nupstream app {{ server app.invalid:8080; }}\nserver {{\nlisten site.invalid:443 ssl;\nssl_certificate {d}/tls/site.crt;\nssl_certificate_key {d}/tls/site.key;\naccess_log {d}/logs/access.log main;\nlocation / {{ proxy_pass http://app; }}\nlocation /api {{ proxy_pass https://api.invalid:8443; proxy_ssl_verify on; proxy_ssl_trusted_certificate {d}/tls/ca.crt; }}\n}}\n}}\n");
+    let tls = analysis_dir("nothing-tls");
+    std::fs::create_dir_all(&tls).unwrap();
+    tls_files_in(&tls, "site");
+    let t = tls.display();
+    let text = format!("user nobody;\nerror_log {d}/logs/error.log;\nhttp {{\ninclude {d}/conf.d/*.conf;\ninclude {d}/mime.types;\nresolver resolver.invalid;\nupstream app {{ server app.invalid:8080; }}\nserver {{\nlisten site.invalid:443 ssl;\nssl_certificate {t}/site.crt;\nssl_certificate_key {t}/site.key;\naccess_log {d}/logs/access.log main;\nlocation / {{ proxy_pass http://app; }}\nlocation /api {{ proxy_pass https://api.invalid:8443; proxy_ssl_verify on; proxy_ssl_trusted_certificate {d}/tls/ca.crt; }}\n}}\n}}\n");
     assert!(parse(&text, Path::new("t.conf")).unwrap_err().contains("mime.types\" failed"));
     let (built, notes) = analyzed_in(&format!("events {{ }} {text}"), Path::new("t.conf"), &dir);
     let config = built.unwrap();
@@ -541,8 +550,6 @@ fn analysis_reads_to_the_end_and_creates_nothing() {
         format!("t.conf:5: include \"{d}/mime.types\" not read: open() \"{d}/mime.types\" failed (2: No such file or directory)"),
         "t.conf:7: host \"app.invalid\" not resolved".into(),
         "t.conf:6: host \"resolver.invalid\" not resolved".into(),
-        format!("t.conf:10: ssl_certificate \"{d}/tls/site.crt\" not loaded"),
-        format!("t.conf:11: ssl_certificate_key \"{d}/tls/site.key\" not loaded"),
         "t.conf:12: unknown log format \"main\", read as \"combined\"".into(),
         "t.conf:9: host \"site.invalid\" not resolved".into(),
         "t.conf:14: host \"api.invalid\" not resolved".into(),

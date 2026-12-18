@@ -389,7 +389,7 @@ fn a_page_is_answered_as_the_command_line_except_for_what_it_cannot_look_at() {
     let dir = analysis_dir("page");
     std::fs::create_dir_all(&dir).unwrap();
     let system = |e: &str| ["GeoIP_open(", "dlopen(", "open(", "host not found in "].iter().any(|s| e.starts_with(s));
-    let (mut same, mut looked, mut failed) = (0, 0, Vec::new());
+    let (mut same, mut looked, mut unloaded, mut failed) = (0, 0, 0, Vec::new());
     for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/harness/nginx-tests/extra")).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().is_none_or(|e| e != "t") { continue }
@@ -400,14 +400,16 @@ fn a_page_is_answered_as_the_command_line_except_for_what_it_cannot_look_at() {
             let notes = notes.into_vec();
             let answer = |host: &dyn Host| {
                 let (checked, notes) = check(&parsed.directives, &dir, host, notes.clone());
-                (checked, notes.into_iter().filter(|n| !n.what.starts_with("not checked: ") && !system(&n.what)).collect::<Vec<_>>())
+                let unseen: Vec<String> = notes.iter().filter_map(|n| n.what.strip_prefix("not checked: file \"")?.split('"').next().map(str::to_string)).collect();
+                ((checked, notes.into_iter().filter(|n| !n.what.starts_with("not checked: ") && !system(&n.what)).collect::<Vec<_>>()), unseen)
             };
-            let (os, page) = (answer(&crate::host::Os), answer(&Page));
-            if os == page { same += 1 } else if os.0.as_ref().is_err_and(|r| system(&r.error)) { looked += 1 } else { failed.push(format!("{}\n{os:?}\n{page:?}\n{conf}", path.display())) }
+            let ((os, _), (page, unseen)) = (answer(&crate::host::Os), answer(&Page));
+            let unopened = |e: &str| unseen.iter().any(|p| ["certificate", "certificate key"].iter().any(|what| e.starts_with(&format!("cannot load {what} \"{p}\": BIO_new_file() failed"))));
+            if os == page { same += 1 } else if os.0.as_ref().is_err_and(|r| system(&r.error)) { looked += 1 } else if os.0.as_ref().is_err_and(|r| unopened(&r.error)) { unloaded += 1 } else { failed.push(format!("{}\n{os:?}\n{page:?}\n{conf}", path.display())) }
         }
     }
     assert!(failed.is_empty(), "{} differ\n{}", failed.len(), failed.iter().take(10).cloned().collect::<Vec<_>>().join("\n"));
-    assert!(same > 2000 && looked < 100, "{same} same, {looked} looked up");
+    assert!(same > 2000 && looked < 100, "{same} same, {looked} looked up, {unloaded} with a certificate file not given");
 }
 
 #[test]

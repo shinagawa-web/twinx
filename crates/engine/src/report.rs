@@ -129,8 +129,25 @@ mod tests {
     use crate::conf::tests::Literals;
     use crate::config::tests::Mem;
 
+    struct Holding<'a>(&'a Mem);
+
+    impl crate::host::Host for Holding<'_> {
+        fn root(&self) -> bool { Literals.root() }
+        fn cpus(&self) -> usize { Literals.cpus() }
+        fn page_size(&self) -> u64 { Literals.page_size() }
+        fn cacheline(&self) -> u64 { Literals.cacheline() }
+        fn hostname(&self) -> Option<String> { Literals.hostname() }
+        fn user(&self, name: &str) -> std::io::Result<u32> { Literals.user(name) }
+        fn group(&self, name: &str) -> std::io::Result<u32> { Literals.group(name) }
+        fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> { Literals.resolve(host, port) }
+        fn addrinfo(&self, name: &str) -> Vec<std::net::IpAddr> { Literals.addrinfo(name) }
+        fn trial_map(&self, size: u64) -> Result<Box<dyn core::any::Any>, String> { Literals.trial_map(size) }
+        fn files(&self) -> &dyn crate::config::Files { self.0 }
+    }
+
     fn checked(text: &str, files: Vec<(&'static str, &'static str)>) -> Report {
-        check(text.as_bytes(), Path::new("/c/t.conf"), &Mem(files), &Literals)
+        let files = Mem(files);
+        check(text.as_bytes(), Path::new("/c/t.conf"), &files, &Holding(&files))
     }
 
     fn said(message: &str, file: &str, line: u64) -> Said {
