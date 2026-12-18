@@ -1,0 +1,11 @@
+conf = '''
+events { }
+stream {
+    server {
+        listen 9443 ssl;
+        ssl_certificate /etc/nginx/case/stream-ssl-certificate-missing/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        proxy_pass 127.0.0.1:9000;
+    }
+}
+'''

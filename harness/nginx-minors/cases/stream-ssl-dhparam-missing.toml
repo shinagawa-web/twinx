@@ -1,0 +1,12 @@
+conf = '''
+events { }
+stream {
+    server {
+        listen 9443 ssl;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        ssl_dhparam /etc/nginx/case/stream-ssl-dhparam-missing/dhparam.pem;
+        proxy_pass 127.0.0.1:9000;
+    }
+}
+'''
