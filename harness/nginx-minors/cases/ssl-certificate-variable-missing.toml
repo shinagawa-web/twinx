@@ -1,0 +1,10 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /etc/nginx/case/ssl-certificate-variable-missing/$ssl_server_name.pem;
+        ssl_certificate_key /etc/nginx/case/ssl-certificate-variable-missing/$ssl_server_name.key;
+    }
+}
+'''

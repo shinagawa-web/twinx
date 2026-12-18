@@ -1,0 +1,10 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate data:not-a-certificate;
+        ssl_certificate_key /certs/key.pem;
+    }
+}
+'''

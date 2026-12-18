@@ -1,0 +1,17 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /etc/nginx/case/ssl-certificate-key-rsa-broken-der/key.pem;
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/ssl-certificate-key-rsa-broken-der/key.pem" = '''
+-----BEGIN RSA PRIVATE KEY-----
+MIIBszCBnAIBATANBgkqhkiG9w0BAQsFADA=
+-----END RSA PRIVATE KEY-----
+'''

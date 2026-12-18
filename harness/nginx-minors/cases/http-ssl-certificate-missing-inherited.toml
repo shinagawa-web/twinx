@@ -1,0 +1,10 @@
+conf = '''
+events { }
+http {
+    ssl_certificate /etc/nginx/case/http-ssl-certificate-missing-inherited/cert.pem;
+    ssl_certificate_key /certs/key.pem;
+    server {
+        listen 8443 ssl;
+    }
+}
+'''

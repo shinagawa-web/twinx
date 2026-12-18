@@ -1,0 +1,24 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        ssl_certificate /etc/nginx/case/ssl-certificate-second-pair-not-pem/ec.pem;
+        ssl_certificate_key /etc/nginx/case/ssl-certificate-second-pair-not-pem/ec.key;
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/ssl-certificate-second-pair-not-pem/ec.pem" = '''
+not a certificate
+'''
+"/etc/nginx/case/ssl-certificate-second-pair-not-pem/ec.key" = '''
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgEbi2o64Pjj0zKDx5
+uOntaflr5SLLbZF/AuNifHWVzoahRANCAAQwgY0D774RWvYKyOq8MQ8PKDQf0UNW
+hB+tqeJHoH5Zb3X9eLHDSHQLgrZnygHS3UWhVs8/41VRGX7SUEd1Xshz
+-----END PRIVATE KEY-----
+'''

@@ -1,0 +1,33 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        ssl_certificate /etc/nginx/case/ssl-certificate-second-pair-valid/ec.pem;
+        ssl_certificate_key /etc/nginx/case/ssl-certificate-second-pair-valid/ec.key;
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/ssl-certificate-second-pair-valid/ec.pem" = '''
+-----BEGIN CERTIFICATE-----
+MIIBXjCCAQSgAwIBAgIUf8+rQlGspCotF41lTR2fLxynPR4wCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJZS5leGFtcGxlMCAXDTI2MTIxODExMTMxMloYDzIxMjYxMTI0
+MTExMzEyWjAUMRIwEAYDVQQDDAllLmV4YW1wbGUwWTATBgcqhkjOPQIBBggqhkjO
+PQMBBwNCAAQwgY0D774RWvYKyOq8MQ8PKDQf0UNWhB+tqeJHoH5Zb3X9eLHDSHQL
+grZnygHS3UWhVs8/41VRGX7SUEd1XshzozIwMDAdBgNVHQ4EFgQU5RIdYsoyHS6D
+tLeqOgvBmRSRimAwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNIADBFAiBp
+R81OLMlPQI5t7ZR5LGk06al4ZbqIz6hjTSuMcBs7IwIhAPBcHGRH5tnfPSLBCuh7
+pa+oc0F0LJnNUGF1UvuHgpWD
+-----END CERTIFICATE-----
+'''
+"/etc/nginx/case/ssl-certificate-second-pair-valid/ec.key" = '''
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgEbi2o64Pjj0zKDx5
+uOntaflr5SLLbZF/AuNifHWVzoahRANCAAQwgY0D774RWvYKyOq8MQ8PKDQf0UNW
+hB+tqeJHoH5Zb3X9eLHDSHQLgrZnygHS3UWhVs8/41VRGX7SUEd1Xshz
+-----END PRIVATE KEY-----
+'''
