@@ -1,0 +1,33 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /etc/nginx/case/ssl-certificate-key-ec-no-public-p521-mismatch/cert.pem;
+        ssl_certificate_key /etc/nginx/case/ssl-certificate-key-ec-no-public-p521-mismatch/key.pem;
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/ssl-certificate-key-ec-no-public-p521-mismatch/cert.pem" = '''
+-----BEGIN CERTIFICATE-----
+MIIB4zCCAUWgAwIBAgIUJYLhDBnjEwllLqMQkovRNst9xX4wCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIxODEwNDIxMFoXDTM2MTIxNTEw
+NDIxMFowFDESMBAGA1UEAwwJbG9jYWxob3N0MIGbMBAGByqGSM49AgEGBSuBBAAj
+A4GGAAQA/e3YPWeeLJ6wjEi+ZYPHRRfu323Xp/BiozLX0IsUyAjTjZgbhvn1OzUm
+jTCmps94Y64tHZripz/d9/MRe9FUhyEB9lnuVkTCh2Nv57UYNVwbjL8CVlN629BG
+Ze0+xETpcfjk0JMxfikTcOg0WlWBwVDfmTwAO6EkwrUcpUbmspzLzVijMjAwMB0G
+A1UdDgQWBBTiJ3UCxWaJbe9IUiXFCjRTC6+/ljAPBgNVHRMBAf8EBTADAQH/MAoG
+CCqGSM49BAMCA4GLADCBhwJCAP6qNIFvcpCVKpPPjGBSBwwAmSWSMJaDw0ELIcmT
+BunUoxKVkES6mEV9H6ulkl3rzcgqjwZazxuuLeuy7nuIz/pTAkEJBFu+5Y49ettZ
+4I3HIAOpaRqNZZ5JszOv8cqQD0bvB+JcW0epRt3jwzTLnZEHHRG65YO3D8/maB/k
+5r+NsM/0JQ==
+-----END CERTIFICATE-----
+'''
+"/etc/nginx/case/ssl-certificate-key-ec-no-public-p521-mismatch/key.pem" = '''
+-----BEGIN EC PRIVATE KEY-----
+MFACAQEEQgBRVXAzPqrSVyTTlMLIJRnxI9jZWyfaTjGH/RriWj7ZmmVOIO/F9iYs
+vX/o4YzKigHr0r5DOGgcyOltkfgQL993IaAHBgUrgQQAIw==
+-----END EC PRIVATE KEY-----
+'''

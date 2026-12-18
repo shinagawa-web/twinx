@@ -1,0 +1,31 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /etc/nginx/case/ssl-certificate-key-ec-no-public-p384/cert.pem;
+        ssl_certificate_key /etc/nginx/case/ssl-certificate-key-ec-no-public-p384/key.pem;
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/ssl-certificate-key-ec-no-public-p384/cert.pem" = '''
+-----BEGIN CERTIFICATE-----
+MIIBmTCCAR+gAwIBAgIUEl+EanZMKySYHchuXk9V10EmFIgwCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIxODEwNDIxMFoXDTM2MTIxNTEw
+NDIxMFowFDESMBAGA1UEAwwJbG9jYWxob3N0MHYwEAYHKoZIzj0CAQYFK4EEACID
+YgAEcSgTIQi/oDx0MSpL9nQ8hSV17j7tUvbcWU2VbxH+X+xo5yULjcOtrCe/How8
+9gAOBhmeTOs+0CI2TxEjzd/ENIUcSbEVD1GEn4ArjTYdw6SLW2L70FpSqkwEWTLJ
+kjaNozIwMDAdBgNVHQ4EFgQUfwUAvLuWi92qrRv6Xv0vxcwrEMYwDwYDVR0TAQH/
+BAUwAwEB/zAKBggqhkjOPQQDAgNoADBlAjEAkBK4ohw9iawPuQXCY+nNBpf9UXb0
+hwedybYC7a7VnZSDqsv0h4zrHd0NhcLEBkHbAjBwOnWTO+799LMC9WC9hltaDJgR
+GgU17VBD6nEolA+tOflBfLefbGHMuZxNUuIU16w=
+-----END CERTIFICATE-----
+'''
+"/etc/nginx/case/ssl-certificate-key-ec-no-public-p384/key.pem" = '''
+-----BEGIN EC PRIVATE KEY-----
+MD4CAQEEMLyjflzYXC5y0k8/83rqAR1FP+qr0xinJHVcQzUsP3LkmrTWMya5ePUc
+LC83Ymydr6AHBgUrgQQAIg==
+-----END EC PRIVATE KEY-----
+'''

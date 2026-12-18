@@ -1,0 +1,35 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /etc/nginx/case/ssl-certificate-key-ec-explicit-no-public/cert.pem;
+        ssl_certificate_key /etc/nginx/case/ssl-certificate-key-ec-explicit-no-public/key.pem;
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/ssl-certificate-key-ec-explicit-no-public/cert.pem" = '''
+-----BEGIN CERTIFICATE-----
+MIIBXDCCAQKgAwIBAgIUXgTFvIR8df8yn0YlG3xyybFB5KQwCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIxODEwNDQxOVoXDTM2MTIxNTEw
+NDQxOVowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0D
+AQcDQgAEARer9AacBkSqiFsZ0OLGTPKLkn5xk94Rwib8KkD0a0Heo9c3LwrANb+v
+A8hnBrReKllsCsq9FspkQ2ISme+KFqMyMDAwHQYDVR0OBBYEFGZcB0KmII7gad1o
+gQtE95gjhfIWMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIhAJxG
+j0rxc5GaMw3vUCaxP46+W+7VTp/plHSdeqiWxflVAiBIleLe6Nd8Tt8m7OfsDBMn
++5I2oMZumlNkjnYzV/tg6A==
+-----END CERTIFICATE-----
+'''
+"/etc/nginx/case/ssl-certificate-key-ec-explicit-no-public/key.pem" = '''
+-----BEGIN EC PRIVATE KEY-----
+MIIBIgIBAQQgI5KtIbowy8BcD3WXMoim6PVRjO7G7W/+R5TNeEI9RAyggfowgfcC
+AQEwLAYHKoZIzj0BAQIhAP////8AAAABAAAAAAAAAAAAAAAA////////////////
+MFsEIP////8AAAABAAAAAAAAAAAAAAAA///////////////8BCBaxjXYqjqT57Pr
+vVV2mIa8ZR0GsMxTsPY7zjw+J9JgSwMVAMSdNgiG5wSTamZ44ROdJreBn36QBEEE
+axfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpZP40Li/hp/m47n60p8D54W
+K84zV2sxXs7LtkBoN79R9QIhAP////8AAAAA//////////+85vqtpxeehPO5ysL8
+YyVRAgEB
+-----END EC PRIVATE KEY-----
+'''

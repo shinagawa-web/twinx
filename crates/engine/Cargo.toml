@@ -10,5 +10,8 @@ cbc = "0.2"
 des = "0.9"
 ed25519-dalek = { version = "2", default-features = false }
 md5 = { package = "md-5", version = "0.10", default-features = false }
+p256 = { version = "0.14", default-features = false, features = ["arithmetic"] }
+p384 = { version = "0.14", default-features = false, features = ["arithmetic"] }
+p521 = { version = "0.14", default-features = false, features = ["arithmetic"] }
 pkcs8 = { version = "0.11.0", default-features = false, features = ["encryption"] }
 regex = { version = "1.13.2", default-features = false, features = ["std", "unicode-case", "unicode-gencat", "unicode-perl"] }
