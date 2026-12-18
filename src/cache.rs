@@ -23,6 +23,15 @@ pub struct Entry {
     variant: String,
     stamp: Option<(u64, i64, i64, u64)>,
     at: u64,
+    pub source: Option<Arc<Source>>,
+}
+
+#[derive(Debug)]
+pub struct Source {
+    pub file: std::fs::File,
+    pub path: std::path::PathBuf,
+    pub start: u64,
+    pub len: u64,
 }
 
 impl Entry {
@@ -442,6 +451,7 @@ impl Zone {
         entries.get(key)
     }
 
+    #[cfg(test)]
     fn filled(&self, key: &str, e: Entry) -> Option<Entry> {
         let (Some(dir), Some(stamp)) = (&self.dir, e.stamp) else { return Some(e) };
         let mut f = std::fs::File::open(self.file(dir, key)).ok()?;
@@ -496,14 +506,36 @@ impl Zone {
         moved.map_err(|err| crate::spool::failed("rename()", &temp.1, &err))
     }
 
+    #[cfg(test)]
     pub fn get(&self, key: &str) -> Option<Entry> {
         let e = self.kept(&mut self.entries.lock().unwrap(), key).filter(|e| e.until >= crate::clock::seconds()).cloned()?;
         self.filled(key, e)
     }
 
+    #[cfg(test)]
     pub fn stale(&self, key: &str) -> Option<Entry> {
         let e = self.kept(&mut self.entries.lock().unwrap(), key).cloned()?;
         self.filled(key, e)
+    }
+
+    pub fn get_open(&self, key: &str) -> Option<Entry> {
+        let e = self.kept(&mut self.entries.lock().unwrap(), key).filter(|e| e.until >= crate::clock::seconds()).cloned()?;
+        self.opened(key, e)
+    }
+
+    pub fn stale_open(&self, key: &str) -> Option<Entry> {
+        let e = self.kept(&mut self.entries.lock().unwrap(), key).cloned()?;
+        self.opened(key, e)
+    }
+
+    fn opened(&self, key: &str, e: Entry) -> Option<Entry> {
+        let (Some(dir), Some(stamp)) = (&self.dir, e.stamp) else { return Some(e) };
+        let path = self.file(dir, key);
+        let file = std::fs::File::open(&path).ok()?;
+        if stamped(&file) != Some(stamp) { return None }
+        let len = stamp.3.checked_sub(e.at)?;
+        let start = e.at;
+        Some(Entry { source: Some(Arc::new(Source { file, path, start, len })), ..e })
     }
 
     pub fn refresh(&self, key: &str) -> Option<Refresh<'_>> {
@@ -538,7 +570,7 @@ impl Zone {
     pub fn put(&self, (key, at): (&str, &str), (status, ctype, headers, body): (u16, Option<String>, Vec<(String, String)>, Vec<u8>), (length, line, upstream): (Option<usize>, Option<String>, Vec<(String, String)>), (until, updating, error): (i64, i64, i64), (vary, request): (Vec<String>, &[(String, String)]), temp: Option<Temp>) -> Option<String> {
         let variant = variant(&vary, request);
         let key = if at == key || (!vary.is_empty() && at == format!("{key}\n{variant}")) { at } else { key };
-        let e = Entry { status, ctype, headers, body: Arc::new(body), length, line, upstream, until, updating, error, vary, variant, stamp: None, at: 0 };
+        let e = Entry { status, ctype, headers, body: Arc::new(body), length, line, upstream, until, updating, error, vary, variant, stamp: None, at: 0, source: None };
         match temp {
             Some(temp) => if let Err(msg) = self.save_through(key, &e, temp) { return Some(msg) },
             None => self.save(key, &e),
@@ -720,7 +752,7 @@ fn entry(strings: Vec<String>, body: Arc<Vec<u8>>) -> Option<(String, Entry)> {
     let mut headers: Vec<(String, String)> = strings[13..].chunks_exact(2).map(|h| (h[0].clone(), h[1].clone())).collect();
     let upstream = headers.split_off(count.parse::<usize>().ok()?.min(headers.len()));
     let vary = vary.split(',').filter(|n| !n.is_empty()).map(str::to_string).collect();
-    Some((key, Entry { status: status.parse().ok()?, ctype: (typed == "true").then_some(ctype), headers, body, length: length.parse().ok(), line: (lined == "true").then_some(line), upstream, until: until.parse().ok()?, updating: updating.parse().ok()?, error: error.parse().ok()?, vary, variant, stamp: None, at: 0 }))
+    Some((key, Entry { status: status.parse().ok()?, ctype: (typed == "true").then_some(ctype), headers, body, length: length.parse().ok(), line: (lined == "true").then_some(line), upstream, until: until.parse().ok()?, updating: updating.parse().ok()?, error: error.parse().ok()?, vary, variant, stamp: None, at: 0, source: None }))
 }
 
 pub fn validity(valid: &[(Option<u16>, Duration)], status: u16) -> Option<Duration> {
@@ -826,7 +858,7 @@ mod tests {
 
     #[test]
     fn conditions_of_what_is_kept() {
-        let entry = |status, headers: &[(&str, &str)]| Entry { status, ctype: None, headers: h(headers), body: Arc::default(), length: None, line: None, upstream: Vec::new(), until: 0, updating: 0, error: 0, vary: Vec::new(), variant: String::new(), stamp: None, at: 0 };
+        let entry = |status, headers: &[(&str, &str)]| Entry { status, ctype: None, headers: h(headers), body: Arc::default(), length: None, line: None, upstream: Vec::new(), until: 0, updating: 0, error: 0, vary: Vec::new(), variant: String::new(), stamp: None, at: 0, source: None };
         let both = [("Last-Modified", "Mon, 02 Mar 2015 17:20:58 GMT"), ("ETag", "\"x\"")];
         assert_eq!(entry(200, &both).conditions(), [("If-Modified-Since", "Mon, 02 Mar 2015 17:20:58 GMT".to_string()), ("If-None-Match", "\"x\"".to_string())]);
         assert_eq!(entry(206, &both[1..]).conditions(), [("If-None-Match", "\"x\"".to_string())]);
@@ -993,6 +1025,25 @@ mod tests {
         assert!(located(Counted(std::fs::File::open(&path).unwrap(), 0), "j", size).is_none());
         assert!(*z.get("k").unwrap().body == body);
         assert!(z.entries.lock().unwrap().get("k").unwrap().body.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hits_open_the_file_at_the_body() {
+        let dir = std::env::temp_dir().join(format!("twinx-cache-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let z = Zone::at(dir.clone(), &[1, 2], ("open", 1 << 20), 600, (u64::MAX, 0), (Manager::default(), Manager::default(), false)).unwrap();
+        let body: Vec<u8> = (0..1 << 20).map(|i: usize| (i % 251) as u8).collect();
+        z.put(("k", "k"), (200, None, Vec::new(), body.clone()), (Some(body.len()), None, Vec::new()), (crate::clock::seconds() - 1, 0, 0), (Vec::new(), &[]), None);
+        z.entries.lock().unwrap().clear();
+        assert!(z.get_open("k").is_none());
+        let e = z.stale_open("k").unwrap();
+        let source = e.source.as_ref().unwrap();
+        assert!(e.body.is_empty() && source.len == body.len() as u64);
+        let mut read = vec![0; body.len()];
+        std::os::unix::fs::FileExt::read_exact_at(&source.file, &mut read, source.start).unwrap();
+        assert!(read == body && source.path == z.file(&dir, "k"));
+        assert!(z.entries.lock().unwrap().get("k").unwrap().source.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
