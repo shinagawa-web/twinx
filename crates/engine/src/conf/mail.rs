@@ -102,7 +102,20 @@ impl Builder<'_> {
             let protocol = server.protocol;
             let error_log = l.error_log.clone().unwrap_or_else(|| self.errors.clone());
             let starttls = l.starttls.as_ref().filter(|s| s.0 != Starttls::Off).map(|s| ("starttls", &s.1));
-            if let Some((mode, at)) = ssl_at.as_ref().map(|at| ("listen ... ssl", at)).or(starttls) {
+            let ssl_on = l.ssl_on.as_ref().filter(|s| s.0).map(|s| ("ssl", &s.1));
+            if let Some(at) = ssl_on.filter(|_| ssl_at.is_none()).map(|s| s.1) {
+                let keyless = l.certificates.get(l.keys.len()).map(|c| c.0.strip_prefix(self.prefix).unwrap_or(&c.0).display().to_string());
+                let what = match keyless {
+                    _ if l.certificates.is_empty() => Some("no \"ssl_certificate\" is defined for the \"ssl\" directive".to_string()),
+                    _ if l.keys.is_empty() => Some("no \"ssl_certificate_key\" is defined for the \"ssl\" directive".to_string()),
+                    Some(cert) => Some(format!("no \"ssl_certificate_key\" is defined for certificate \"{cert}\" and the \"ssl\" directive")),
+                    None => None,
+                };
+                if let Some(what) = what {
+                    if all_read { return Err(format!("{what} in {at}")) }
+                    self.note(at, what);
+                }
+            } else if let Some((mode, at)) = ssl_at.as_ref().map(|at| ("listen ... ssl", at)).or(starttls) {
                 if l.certificates.is_empty() {
                     let what = format!("no \"ssl_certificate\" is defined for the \"{mode}\" directive");
                     if !self.analysis || all_read { return Err(format!("{what} in {at}")) }
@@ -116,7 +129,7 @@ impl Builder<'_> {
                 }
                 if let Some(e) = keyless.is_none().then(|| super::ssl::verify_client_missing_ca(l.verify, l.client_certificate.is_some(), l.trusted_certificate.is_some())).flatten() { return Err(e.into()) }
             }
-            if !l.certificates.is_empty() && (ssl_at.is_some() || starttls.is_some()) && (!self.analysis || self.loading) {
+            if !l.certificates.is_empty() && (ssl_at.is_some() || starttls.is_some() || ssl_on.is_some()) && (!self.analysis || self.loading) {
                 let keys = &l.keys;
                 let files: Vec<(PathBuf, PathBuf)> = l.certificates.iter().zip(keys).map(|(c, k)| (c.0.clone(), k.clone())).collect();
                 let client_ca = l.client_certificate.as_ref().filter(|_| l.verify > 0);
@@ -126,7 +139,7 @@ impl Builder<'_> {
                 let load = ssl::MailLoad { index: servers.len(), ciphers: l.ciphers.clone(), commands: l.conf_commands.clone(), alpn: protocol.alpn(), server };
                 self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Mail), journal::Load::Tls(ssl::Load::Mail(Box::new(load)))));
             }
-            if let Some(file) = l.dhparam.as_ref().filter(|_| ssl_at.is_some() || starttls.is_some()).filter(|_| !self.analysis || self.loading) {
+            if let Some(file) = l.dhparam.as_ref().filter(|_| ssl_at.is_some() || starttls.is_some() || ssl_on.is_some()).filter(|_| !self.analysis || self.loading) {
                 self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Mail), journal::Load::Tls(ssl::Load::Dhparam(file.clone()))));
             }
             servers.push(MailRead { server, error_log });
@@ -175,8 +188,16 @@ impl Builder<'_> {
                     let bits = crate::mail::auth_methods(p, &d.args).map_err(at)?;
                     l.auth[p as usize] = Some(l.auth[p as usize].filter(|_| block[..i].iter().any(|b| b.name == d.name)).unwrap_or(0) | bits);
                 }
-                "ssl" => self.deprecated_ssl(d, true)?,
-                "starttls" => l.starttls = Some((crate::units::word(&d.args[0], &[("off", Starttls::Off), ("on", Starttls::On), ("only", Starttls::Only)]).map_err(at)?, d.at.clone())),
+                "ssl" => {
+                    let on = self.deprecated_ssl(d)?;
+                    if on && block[..i].iter().rfind(|b| b.name == "starttls").is_some_and(|b| !b.args[0].eq_ignore_ascii_case("off")) { return Err(at("\"starttls\" directive conflicts with \"ssl on\"".into())) }
+                    l.ssl_on = Some((on, d.at.clone()));
+                }
+                "starttls" => {
+                    let mode = crate::units::word(&d.args[0], &[("off", Starttls::Off), ("on", Starttls::On), ("only", Starttls::Only)]).map_err(at)?;
+                    if mode != Starttls::Off && block[..i].iter().rfind(|b| b.name == "ssl").is_some_and(|b| b.args[0].eq_ignore_ascii_case("on")) { return Err(at("\"ssl\" directive conflicts with \"starttls\"".into())) }
+                    l.starttls = Some((mode, d.at.clone()));
+                }
                 "ssl_certificate" => {
                     if !certs_set[0] { l.certificates.clear(); certs_set[0] = true; }
                     l.certificates.push((self.path(&d.args[0]), d.at.clone()));
