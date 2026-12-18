@@ -15,6 +15,7 @@ fn run(load: Load, names: &crate::vars::Names, built: &mut ssl_build::Built, zon
         Load::StreamGroup(l) => stream_build::run(l, groups.1),
         Load::File(l) => quic_build::run(l, &crate::disk::Disk, built.quic_keys()),
         Load::Module(l) => l.run(&crate::disk::Disk).map(drop),
+        Load::Certificates(l) => l.check(&crate::disk::Disk).map(drop),
     }
 }
 
