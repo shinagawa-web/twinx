@@ -712,7 +712,7 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
     let (timing, told) = (Rc::new(Cell::new(None)), Rc::new(Notify::new()));
     let tell = |timing: &Rc<Cell<Option<std::time::Duration>>>, told: &Rc<Notify>| {
         let (timing, told) = (timing.clone(), told.clone());
-        Box::new(move |r, timeout, _, _| if r != crate::http::Reading::Discarded { timing.set(Some(timeout)); told.notify_one(); }) as Box<dyn FnOnce(crate::http::Reading, std::time::Duration, usize, bool)>
+        Box::new(move |r, timeout, _, _| { if r != crate::http::Reading::Discarded { timing.set(Some(timeout)); told.notify_one(); } None }) as Box<dyn FnOnce(crate::http::Reading, std::time::Duration, usize, bool) -> Option<Box<dyn FnOnce()>>>
     };
     let origin = |made, refuse| Origin { connected, number, made, length: block.len(), reading: Some(tell(&timing, &told)), held: Arc::default(), refuse };
     let (tx, mut rx) = mpsc::unbounded_channel::<Part>();
