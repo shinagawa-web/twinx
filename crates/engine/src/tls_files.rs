@@ -123,6 +123,7 @@ impl Load {
         };
         if let Some(e) = pem(kind, &bytes) { return Err(format!("cannot load {} \"{shown}\": {} failed (SSL: {e})", kind.what(), kind.reader())) }
         if kind == Kind::Certificate {
+            if let Some(e) = chain(&bytes) { return Err(format!("cannot load {} \"{shown}\": PEM_read_bio_X509() failed (SSL: {e})", kind.what())) }
             if let Some((call, e)) = crate::tls_keys::weak_certificate(&bytes) { return Err(format!("{call}(\"{shown}\") failed (SSL: {e})")) }
             *cert = Some(bytes);
             return Ok(true);
@@ -166,6 +167,7 @@ fn read(kind: Kind, path: &Path, at: &str, files: &dyn Files) -> Result<bool, St
         Kind::Password if data.split(|&b| b == b'\n').any(|line| line.len() >= PASSWORD_BUFFER) => Err(format!("too long line in \"{p}\" in {at}")),
         Kind::TicketKey if data.len() != 48 && data.len() != 80 => Err(format!("\"{p}\" must be 48 or 80 bytes in {at}")),
         Kind::Dhparam if !dh_block(&data) => Err(format!("PEM_read_bio_DHparams(\"{p}\") failed (SSL: {}) in {at}", if since("1.25") { "error:0480006C:PEM routines::no start line:Expecting: DH PARAMETERS" } else { "error:0909006C:PEM routines:get_name:no start line:Expecting: DH PARAMETERS" })),
+        Kind::Dhparam if let Some(e) = dh_der(&data) => Err(format!("PEM_read_bio_DHparams(\"{p}\") failed (SSL: {e}) in {at}")),
         Kind::Dhparam => match crate::tls_keys::weak_dhparam(&data) {
             Some(e) => Err(format!("SSL_CTX_set_tmp_dh(\"{p}\") failed (SSL: {e}) in {at}")),
             None => Ok(true),
@@ -185,6 +187,33 @@ fn fopen(path: &Path, mode: &str, code: i32) -> String {
 
 fn dh_block(data: &[u8]) -> bool {
     String::from_utf8_lossy(data).split("-----BEGIN ").skip(1).any(|b| b.split_once("-----").is_some_and(|(label, _)| label == "DH PARAMETERS" || label == "X9.42 DH PARAMETERS"))
+}
+
+fn dh_der(data: &[u8]) -> Option<String> {
+    let (_, body) = blocks(data).into_iter().find(|(name, _)| name == "DH PARAMETERS")?;
+    let der = base64(&body)?;
+    if !der_too_long(&der) { return None }
+    let tail = if since("1.25") { "error:0488000D:PEM routines::ASN1 lib" } else { "error:0908D00D:PEM routines:PEM_read_bio_DHparams:ASN1 lib" };
+    Some(format!("{} {tail}", too_long_head("DHparams")))
+}
+
+fn key_der(name: &str, body: &[u8], headers: bool) -> Option<String> {
+    let inner = match name {
+        "PRIVATE KEY" => None,
+        "RSA PRIVATE KEY" => Some(("RSAPrivateKey", "error:04093004:rsa routines:old_rsa_priv_decode:RSA lib")),
+        "EC PRIVATE KEY" => Some(("EC_PRIVATEKEY", "error:10092010:elliptic curve routines:d2i_ECPrivateKey:EC lib error:100DE08E:elliptic curve routines:old_ec_priv_decode:decode error")),
+        _ => return None,
+    };
+    if headers { return None }
+    let der = base64(body)?;
+    if !der_too_long(&der) { return None }
+    let pkcs8 = too_long_head("PKCS8_PRIV_KEY_INFO");
+    if since("1.25") {
+        let inner = inner.map(|(t, _)| format!("{} ", too_long_head(t))).unwrap_or_default();
+        return Some(format!("{} {inner}{pkcs8}", no_start_line(Kind::Key)));
+    }
+    let inner = inner.map(|(t, lib)| format!("{} {lib} ", too_long_head(t))).unwrap_or_default();
+    Some(format!("{inner}{pkcs8} error:0907B00D:PEM routines:PEM_read_bio_PrivateKey:ASN1 lib"))
 }
 
 fn no_such_file(path: &str) -> String {
@@ -272,16 +301,26 @@ fn pem(kind: Kind, bytes: &[u8]) -> Option<String> {
         let Some(name) = line.strip_prefix("-----BEGIN ").and_then(|l| l.strip_suffix("-----")) else { continue };
         if kind.named(name) { break name.to_string() }
     };
-    if kind == Kind::Key { return None }
     let end = format!("-----END {name}-----");
     let mut body = Vec::new();
+    let mut headers = false;
     for line in lines.by_ref() {
         if line == end { break }
-        if line.contains(':') { continue }
+        if line.contains(':') { headers = true; continue }
         body.extend(line.bytes().filter(|b| !b.is_ascii_whitespace()));
     }
+    if kind == Kind::Key { return key_der(&name, &body, headers) }
     let Some(der) = base64(&body) else { return Some(bad_base64()) };
     if der_too_long(&der) { return Some(too_long()) }
+    None
+}
+
+fn chain(bytes: &[u8]) -> Option<String> {
+    for (name, body) in blocks(bytes).into_iter().filter(|(name, _)| Kind::Certificate.named(name)).skip(1) {
+        if name == "TRUSTED CERTIFICATE" { continue }
+        let Some(der) = base64(&body) else { return Some(bad_base64()) };
+        if der_too_long(&der) { return Some(too_long()) }
+    }
     None
 }
 
