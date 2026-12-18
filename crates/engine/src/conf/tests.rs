@@ -449,3 +449,32 @@ fn stream_proxy_ssl_alpn_is_checked_from_1_31() {
     assert_eq!(error("1.31", &stream("proxy_ssl_alpn h2; proxy_ssl_alpn h2;")), Some("\"proxy_ssl_alpn\" directive is duplicate in t.conf:1".into()));
     assert_eq!(error("1.30", &stream("proxy_ssl_alpn h2;")), Some("unknown directive \"proxy_ssl_alpn\" in t.conf:1".into()));
 }
+
+#[test]
+fn tunnel_is_checked_from_1_31() {
+    use crate::nginx_version::with;
+    let http = |line: &str| format!("events {{}} http {{ resolver 127.0.0.1; server {{ listen 8080; {line} }} }}");
+    let error = |minor: &str, conf: &str| with(at_minor(minor), || checked_alone(conf).0.err());
+    let notes = |minor: &str, conf: &str| with(at_minor(minor), || checked_alone(conf).1);
+    let warnings = |minor: &str, conf: &str| with(at_minor(minor), || checked_alone(conf).0.map(|c| c.warnings).unwrap_or_default());
+    assert_eq!(error("1.31", &http("tunnel_pass;")), None);
+    assert!(notes("1.31", &http("tunnel_pass;")).iter().any(|n| n.contains("twinx's server does not open tunnels")));
+    assert_eq!(error("1.31", &http("location / { tunnel_pass 127.0.0.1:3128; }")), None);
+    assert_eq!(error("1.31", &http("location / { if ($host) { tunnel_pass $host:443; } }")), None);
+    assert_eq!(error("1.31", &http("tunnel_pass; tunnel_pass;")), Some("\"tunnel_pass\" directive is duplicate in t.conf:1".into()));
+    assert_eq!(error("1.31", &http("tunnel_pass a b;")), Some("invalid number of arguments in \"tunnel_pass\" directive in t.conf:1".into()));
+    assert_eq!(error("1.31", &http("tunnel_connect_timeout 5s; tunnel_read_timeout 1m; tunnel_send_timeout 30s; tunnel_next_upstream_timeout 0;")), None);
+    assert_eq!(error("1.31", &http("tunnel_connect_timeout 5s; tunnel_connect_timeout 5s;")), Some("\"tunnel_connect_timeout\" directive is duplicate in t.conf:1".into()));
+    assert!(error("1.31", &http("tunnel_read_timeout soon;")).is_some());
+    assert_eq!(error("1.31", &http("tunnel_next_upstream error timeout; tunnel_next_upstream off;")), None);
+    assert_eq!(error("1.31", &http("tunnel_next_upstream http_502;")), Some("invalid value \"http_502\" in t.conf:1".into()));
+    assert_eq!(error("1.31", &http("tunnel_next_upstream_tries x;")), Some("invalid number in t.conf:1".into()));
+    assert_eq!(error("1.31", &http("tunnel_buffer_size 0;")), Some("\"tunnel_buffer_size\" directive value must be nonzero in t.conf:1".into()));
+    assert_eq!(error("1.31", &http("tunnel_buffer_size 8k; tunnel_socket_rcvbuf 64k; tunnel_socket_sndbuf 64k; tunnel_socket_keepalive on; tunnel_bind 127.0.0.1;")), None);
+    assert!(error("1.31", &http("tunnel_socket_keepalive maybe;")).is_some());
+    assert!(warnings("1.31", &http("tunnel_send_lowat 4k;")).iter().any(|w| w.contains("\"tunnel_send_lowat\" is not supported, ignored")));
+    assert_eq!(error("1.31", &http("location / { tunnel_bind 127.0.0.1 transparent; }")), None);
+    assert_eq!(error("1.31", &format!("events {{}} http {{ tunnel_pass; server {{ listen 8080; }} }}")), Some("\"tunnel_pass\" directive is not allowed here in t.conf:1".into()));
+    assert_eq!(error("1.30", &http("tunnel_pass;")), Some("unknown directive \"tunnel_pass\" in t.conf:1".into()));
+    assert_eq!(error("1.30", &http("tunnel_buffer_size 8k;")), Some("unknown directive \"tunnel_buffer_size\" in t.conf:1".into()));
+}

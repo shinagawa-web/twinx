@@ -1,0 +1,13 @@
+conf = '''
+events { }
+http {
+    resolver 127.0.0.1;
+    server {
+        listen 8080;
+        tunnel_connect_timeout 10s;
+        tunnel_next_upstream error timeout;
+        tunnel_pass;
+        tunnel_pass $host:443;
+    }
+}
+'''
