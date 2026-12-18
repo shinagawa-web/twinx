@@ -13,7 +13,7 @@ use Test::Nginx;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http proxy slice map/)->plan(10);
+my $t = Test::Nginx->new()->has(qw/http proxy slice map/)->plan(9);
 
 $t->write_file_expand('nginx.conf', <<'END');
 
@@ -82,8 +82,7 @@ $r = range('/media/t.bin', 'bytes=17-');
 like($r, qr/\x0d\x0a\x0d\x0ahij$/, 'range in last slice');
 
 $r = http_get('/changing/t.bin');
-like($r, qr/^HTTP\/1\.1 200 /, 'etag change status');
-like($r, qr/\x0d\x0a\x0d\x0a0123$/, 'etag change sends first slice only');
+is($r, '', 'etag change sends nothing');
 
 $t->stop();
 
