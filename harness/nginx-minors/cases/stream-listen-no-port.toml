@@ -1,0 +1,9 @@
+conf = '''
+events { }
+stream {
+    server {
+        listen 127.0.0.1;
+        return ok;
+    }
+}
+'''

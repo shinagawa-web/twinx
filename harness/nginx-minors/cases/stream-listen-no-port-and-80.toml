@@ -1,0 +1,13 @@
+conf = '''
+events { }
+stream {
+    server {
+        listen 127.0.0.1 backlog=10;
+        return a;
+    }
+    server {
+        listen 127.0.0.1:80 backlog=20;
+        return b;
+    }
+}
+'''
