@@ -18,7 +18,7 @@ pub const NGINX_VERSION: &str = "1.30.6";
 
 #[wasm_bindgen(typescript_custom_section)]
 const TYPES: &str = r#"
-export type Files = Record<string, string>;
+export type Files = Record<string, string | Uint8Array | number[]>;
 
 export interface Place {
   file: string | null;
@@ -159,16 +159,16 @@ pub const MAX_TEXT: usize = 4 << 20;
 
 const READ_COST: usize = 64;
 
-const NOT_FILES: &str = "files must be an object that maps paths to text";
+const NOT_FILES: &str = "files must be an object that maps paths to text or bytes";
 
 pub struct MapFiles {
-    files: BTreeMap<String, String>,
+    files: BTreeMap<String, Vec<u8>>,
     open: Cell<usize>,
     left: Cell<usize>,
 }
 
 impl MapFiles {
-    pub fn new(files: BTreeMap<String, String>) -> MapFiles {
+    pub fn new(files: BTreeMap<String, Vec<u8>>) -> MapFiles {
         MapFiles { files, open: Cell::new(0), left: Cell::new(MAX_TEXT) }
     }
 }
@@ -197,7 +197,7 @@ impl Files for MapFiles {
             Some(text) => {
                 let left = self.left.get().checked_sub(text.len().saturating_add(READ_COST)).ok_or_else(|| format!("the configuration with \"{key}\" {}", config::TOO_LARGE))?;
                 self.left.set(left);
-                Ok((text.clone().into_bytes(), open))
+                Ok((text.clone(), open))
             }
             None => Err(format!("file \"{key}\" was not given")),
         }
@@ -206,7 +206,7 @@ impl Files for MapFiles {
     fn bytes(&self, path: &Path, limit: Option<u64>) -> Result<Vec<u8>, config::Unread> {
         let _open = OpenFile::open(&self.open).ok_or_else(|| config::Unread::Open(24, "Too many open files".into()))?;
         let text = self.files.get(path.to_string_lossy().as_ref()).ok_or_else(|| match self.is_dir(path) { Ok(true) => config::Unread::Read(21, "Is a directory".into()), _ => config::Unread::NotGiven })?;
-        Ok(config::first(text.clone().into_bytes(), limit))
+        Ok(config::first(text.clone(), limit))
     }
 
     fn glob(&self, pattern: &Path) -> Option<Vec<PathBuf>> {
@@ -309,10 +309,10 @@ fn class(p: &[char]) -> Option<Class<'_>> {
     Some((Box::new(matches), &p[end + 1..]))
 }
 
-pub fn read_files(json: &str) -> Option<BTreeMap<String, String>> {
+pub fn read_files(json: &str) -> Option<BTreeMap<String, Vec<u8>>> {
     let mut r = Reader { s: json.chars().collect(), i: 0 };
     let mut out = BTreeMap::new();
-    r.object(|r, k| { out.insert(k, r.string()?); Some(()) })?;
+    r.object(|r, k| { out.insert(k, r.content()?); Some(()) })?;
     (r.i == r.s.len()).then_some(out)
 }
 
@@ -390,6 +390,33 @@ impl Reader {
         let digits: String = self.s[self.i..].iter().take_while(|c| c.is_ascii_digit()).collect();
         self.i += digits.len();
         digits.parse().ok()
+    }
+
+    fn byte(&mut self) -> Option<u8> {
+        u8::try_from(self.number()?).ok()
+    }
+
+    fn content(&mut self) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        match self.s.get(self.i)? {
+            '"' => return Some(self.string()?.into_bytes()),
+            '[' => {
+                self.i += 1;
+                self.skip_ws();
+                if self.eat(']').is_none() {
+                    loop {
+                        self.skip_ws();
+                        out.push(self.byte()?);
+                        self.skip_ws();
+                        if self.eat(',').is_some() { continue; }
+                        self.eat(']')?;
+                        break;
+                    }
+                }
+            }
+            _ => self.object(|r, k| { (k == out.len().to_string()).then_some(())?; out.push(r.byte()?); Some(()) })?,
+        }
+        Some(out)
     }
 
     fn hex4(&mut self) -> Option<u32> {
@@ -699,7 +726,7 @@ mod tests {
     }
 
     fn files(list: &[&str]) -> MapFiles {
-        MapFiles::new(list.iter().map(|p| (p.to_string(), String::new())).collect())
+        MapFiles::new(list.iter().map(|p| (p.to_string(), Vec::new())).collect())
     }
 
     #[test]
@@ -845,12 +872,25 @@ mod tests {
     #[test]
     fn the_files_object_is_read_with_escapes() {
         let m = read_files(r#"{"a.conf":"x \"q\"\né😀","b":""}"#).unwrap();
-        assert_eq!(m["a.conf"], "x \"q\"\n\u{e9}\u{1f600}");
-        assert_eq!(m["b"], "");
+        assert_eq!(m["a.conf"], "x \"q\"\n\u{e9}\u{1f600}".as_bytes());
+        assert_eq!(m["b"], b"");
         assert_eq!(read_files("{}").unwrap().len(), 0);
         assert!(read_files(r#"{"a":1}"#).is_none());
         assert!(read_files("[]").is_none());
         assert!(read_files("").is_none());
+    }
+
+    #[test]
+    fn a_file_may_be_given_as_bytes() {
+        let m = read_files(r#"{"a":[0, 255,1],"b":{"0":171,"1":205},"c":[],"d":{}}"#).unwrap();
+        assert_eq!(m["a"], [0, 255, 1]);
+        assert_eq!(m["b"], [171, 205]);
+        assert!(m["c"].is_empty() && m["d"].is_empty());
+        assert!(read_files(r#"{"a":[256]}"#).is_none());
+        assert!(read_files(r#"{"a":[1,]}"#).is_none());
+        assert!(read_files(r#"{"a":{"1":1}}"#).is_none());
+        assert!(read_files(r#"{"a":{"0":"x"}}"#).is_none());
+        assert!(read_files(r#"{"a":true}"#).is_none());
     }
 
     #[test]

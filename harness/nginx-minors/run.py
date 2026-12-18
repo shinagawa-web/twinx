@@ -145,6 +145,7 @@ def main():
             target = d / "root" / path.lstrip("/")
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(bytes.fromhex(hexed))
+            files[path] = list(bytes.fromhex(hexed))
         (work / f"{name}.json").write_text(json.dumps(files))
         for i, r in enumerate(data.get("request", [])):
             (work / f"{name}.request{i}.json").write_text(request_json(r))
