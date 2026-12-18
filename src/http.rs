@@ -2373,14 +2373,30 @@ async fn drain_slices(level: &Level, r: &Request, resp: &mut Response) {
 }
 
 async fn gather_slices(level: &Level, r: &Request, resp: &mut Response) {
+    held_slices(level, r, resp, u64::MAX).await;
+}
+
+async fn held_slices(level: &Level, r: &Request, resp: &mut Response, held: u64) {
     let Some(mut s) = resp.slices.take() else { return };
-    while s.next < s.end {
+    while s.next < s.end && (resp.body.len() as u64) < held {
         match next_slice(level, r, &mut s).await {
             Ok(piece) => resp.body.extend_from_slice(&piece),
             Err(()) => { *resp = special(444); return }
         }
     }
-    resp.told = None;
+    if s.next < s.end { resp.slices = Some(s) } else { resp.told = None }
+}
+
+async fn sent_slices(stream: &mut Stream, mut s: Box<Slices>, chunked: bool, pace: &mut Pace, (level, r): (&Level, &Request), (written, cut): (&mut bool, &mut bool)) -> (usize, usize) {
+    let (mut bytes, mut data) = (0, 0);
+    while s.next < s.end && *written {
+        let Ok(piece) = next_slice(level, r, &mut s).await else { *cut = true; break };
+        let (mut size, mut tail) = (Vec::new(), Vec::new());
+        in_chunk(chunked, piece.len(), &mut size, &mut tail);
+        *written = send_watched(stream, &[&size, &piece, &tail], pace, send_timeout(level)).await;
+        (bytes, data) = (bytes + size.len() + piece.len() + tail.len(), data + piece.len());
+    }
+    (bytes, data)
 }
 
 fn grpc_level<'a>(level: &'a Level, r: &Request) -> Cow<'a, Level> {
@@ -3129,7 +3145,10 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     let recharsets = resp.ctype.as_deref().and_then(|t| overriding(level, r, &resp.upstream).unwrap_or_else(|| destination(level, r, t))).is_some();
     let gzipped = |resp: &Response| resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && h.1.eq_ignore_ascii_case("gzip"));
     let plain = [200, 206].contains(&resp.status) && !adding && subbing.is_none() && !including && !recharsets && !gzips(level, &resp) && !(level.gunzip && gzipped(&resp));
-    if resp.slices.is_some() && !(plain && (resp.status == 206 || header(r, "range").is_none())) { gather_slices(level, r, &mut resp).await; }
+    if resp.slices.is_some() {
+        let held = if plain && (resp.status == 206 || header(r, "range").is_none()) { level.postpone_output } else { u64::MAX };
+        Box::pin(held_slices(level, r, &mut resp, held)).await;
+    }
     let unbuffered = resp.rest.as_ref().is_some_and(|rest| rest.sizes.is_err());
     let streamed_sub = subbing.is_some() && !adding && !including && unbuffered && streams(r, &resp) && !encoded && !recharsets && !gzips(level, &resp);
     if (adding || subbing.is_some() && !streamed_sub || including) && r.method != "HEAD" {
@@ -3298,15 +3317,11 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         let mut pace = pace;
         written = send_watched(stream, &[&out, &resp.bytes()[..body_len], &tail], &mut pace, send_timeout(level)).await;
         data = body_len;
-        if let Some(mut s) = slices.filter(|_| written) {
-            while s.next < s.end && written {
-                let Ok(piece) = next_slice(level, r, &mut s).await else { cut = true; break };
-                let (mut size, mut tail) = (Vec::new(), Vec::new());
-                in_chunk(chunked, piece.len(), &mut size, &mut tail);
-                written = send_watched(stream, &[&size, &piece, &tail], &mut pace, send_timeout(level)).await;
-                (bytes, body, data) = (bytes + size.len() + piece.len() + tail.len(), body + piece.len(), data + piece.len());
-            }
-            cut |= written && data as u64 != s.window.1 - s.window.0;
+        if let Some(s) = slices.filter(|_| written) {
+            let window = s.window.1 - s.window.0;
+            let (more, piece) = Box::pin(sent_slices(stream, s, chunked, &mut pace, (level, r), (&mut written, &mut cut))).await;
+            (bytes, body, data) = (bytes + more, body + piece, data + piece);
+            cut |= written && data as u64 != window;
             if written && !cut && chunked {
                 let mut tail = Vec::new();
                 trailers = ending(&resp, &mut tail);
@@ -10446,6 +10461,39 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let start = |h: &str| slice_start(&request(&format!("GET / HTTP/1.1\n{h}\n\n")).1);
         assert_eq!([start("Range: bytes=5-9"), start("Range: BYTES= 7-"), start("Range: bytes=-3"), start("Range: bytes=1-2,4-5")], [5, 7, 0, 0]);
         assert_eq!([start("Range: bytes=5-9\nIf-Range: \"x\""), start("Range: items=5-9"), start("X: y"), start("Range: bytes=99999999999999999999-")], [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn a_bad_second_slice_sends_nothing_while_output_is_postponed() {
+        let _busy = serving_on();
+        for (directive, head) in [("", false), ("postpone_output 0;", true)] {
+            block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let upstream = crate::clock::spawn_local(async move {
+                    for status in ["206 Partial Content", "200 OK"] {
+                        let (mut conn, _) = listener.accept().await.unwrap();
+                        let mut seen = Vec::new();
+                        while !seen.ends_with(b"\r\n\r\n") {
+                            let mut byte = [0; 1];
+                            if conn.read(&mut byte).await.unwrap() == 0 { break }
+                            seen.push(byte[0]);
+                        }
+                        let answer = format!("HTTP/1.1 {status}\r\nContent-Range: bytes 0-1/100\r\nContent-Length: 2\r\nConnection: close\r\n\r\nfo");
+                        conn.write_all(answer.as_bytes()).await.unwrap();
+                    }
+                });
+                let (mut client, task) = served(&format!("{directive} location / {{ slice 2; proxy_pass http://127.0.0.1:{port}; proxy_set_header Range $slice_range; }}")).await;
+                client.write_all(b"GET /f HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").await.unwrap();
+                let mut got = Vec::new();
+                let _ = client.read_to_end(&mut got).await;
+                assert_eq!(got.starts_with(b"HTTP/1.1 200 "), head, "{directive}: {:?}", String::from_utf8_lossy(&got));
+                assert!(head || got.is_empty(), "{directive}: {:?}", String::from_utf8_lossy(&got));
+                within(Some(Duration::from_secs(2)), upstream).await.unwrap().unwrap();
+                drop(client);
+                within(Some(Duration::from_secs(2)), task).await.unwrap().unwrap();
+            });
+        }
     }
 
     #[test]
