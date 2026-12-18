@@ -340,38 +340,38 @@ mod tests {
     const CRL: &str = "-----BEGIN X509 CRL-----\nMAMCAQE=\n-----END X509 CRL-----\n";
     const BROKEN_CRL: &str = "-----BEGIN X509 CRL-----\nMIIBszCBnAIBATANBgkqhkiG9w0BAQsFADA=\n-----END X509 CRL-----\n";
 
-    fn ca(minor: &str, ca: Ca, text: &str) -> Option<String> {
-        at_nginx(minor, || ca.read("/c/ca.pem", text.as_bytes()))
+    fn ca(minor: &str, ca: Kind, text: &str) -> Option<String> {
+        at_nginx(minor, || ca.ca_read("/c/ca.pem", text.as_bytes()))
     }
 
     #[test]
     fn ca_files_read_as_nginx_words_them_per_minor() {
-        assert_eq!(ca("1.24", Ca::Trusted, "not a certificate\n"), Some("SSL_CTX_load_verify_locations(\"/c/ca.pem\") failed (SSL: error:0B084088:x509 certificate routines:X509_load_cert_crl_file:no certificate or crl found)".into()));
-        assert_eq!(ca("1.25", Ca::Client, KEY), Some("SSL_CTX_load_verify_locations(\"/c/ca.pem\") failed (SSL: error:05800088:x509 certificate routines::no certificate or crl found)".into()));
-        assert_eq!(ca("1.26", Ca::Trusted, CERT), None);
-        assert_eq!(ca("1.27", Ca::Trusted, "not a certificate\n"), Some("cannot load certificate \"/c/ca.pem\": PEM_read_bio_X509_AUX() failed (SSL: error:0480006C:PEM routines::no start line:Expecting: TRUSTED CERTIFICATE)".into()));
-        assert_eq!(ca("1.28", Ca::Client, ""), Some("cannot load certificate \"/c/ca.pem\": PEM_read_bio_X509_AUX() failed (SSL: error:0480006C:PEM routines::no start line:Expecting: TRUSTED CERTIFICATE)".into()));
-        assert_eq!(ca("1.28", Ca::Client, CERT), None);
+        assert_eq!(ca("1.24", Kind::Trusted, "not a certificate\n"), Some("SSL_CTX_load_verify_locations(\"/c/ca.pem\") failed (SSL: error:0B084088:x509 certificate routines:X509_load_cert_crl_file:no certificate or crl found)".into()));
+        assert_eq!(ca("1.25", Kind::Client, KEY), Some("SSL_CTX_load_verify_locations(\"/c/ca.pem\") failed (SSL: error:05800088:x509 certificate routines::no certificate or crl found)".into()));
+        assert_eq!(ca("1.26", Kind::Trusted, CERT), None);
+        assert_eq!(ca("1.27", Kind::Trusted, "not a certificate\n"), Some("cannot load certificate \"/c/ca.pem\": PEM_read_bio_X509_AUX() failed (SSL: error:0480006C:PEM routines::no start line:Expecting: TRUSTED CERTIFICATE)".into()));
+        assert_eq!(ca("1.28", Kind::Client, ""), Some("cannot load certificate \"/c/ca.pem\": PEM_read_bio_X509_AUX() failed (SSL: error:0480006C:PEM routines::no start line:Expecting: TRUSTED CERTIFICATE)".into()));
+        assert_eq!(ca("1.28", Kind::Client, CERT), None);
     }
 
     #[test]
     fn crls_read_as_nginx_words_them_per_minor() {
-        assert_eq!(ca("1.24", Ca::Crl, "not a certificate revocation list\n"), Some("X509_LOOKUP_load_file(\"/c/ca.pem\") failed (SSL: error:0B084088:x509 certificate routines:X509_load_cert_crl_file:no certificate or crl found)".into()));
-        assert_eq!(ca("1.25", Ca::Crl, ""), Some("X509_LOOKUP_load_file(\"/c/ca.pem\") failed (SSL: error:05800088:x509 certificate routines::no certificate or crl found)".into()));
-        assert_eq!(ca("1.26", Ca::Crl, CERT), None);
-        assert_eq!(ca("1.27", Ca::Crl, CERT), Some("cannot load CRL \"/c/ca.pem\": PEM_read_bio_X509_CRL() failed (SSL: error:0480006C:PEM routines::no start line:Expecting: X509 CRL)".into()));
-        assert_eq!(ca("1.28", Ca::Crl, CRL), None);
-        assert_eq!(ca("1.24", Ca::Crl, BROKEN_CRL), Some("X509_LOOKUP_load_file(\"/c/ca.pem\") failed (SSL: error:0D07209B:asn1 encoding routines:ASN1_get_object:too long error:0D068066:asn1 encoding routines:asn1_check_tlen:bad object header error:0D07803A:asn1 encoding routines:asn1_item_embed_d2i:nested asn1 error:Type=X509_CRL error:0907400D:PEM routines:PEM_X509_INFO_read_bio:ASN1 lib error:0B084009:x509 certificate routines:X509_load_cert_crl_file:PEM lib)".into()));
-        assert_eq!(ca("1.26", Ca::Crl, BROKEN_CRL), Some("X509_LOOKUP_load_file(\"/c/ca.pem\") failed (SSL: error:0680009B:asn1 encoding routines::too long error:06800066:asn1 encoding routines::bad object header error:0688010A:asn1 encoding routines::nested asn1 error:Type=X509_CRL error:0488000D:PEM routines::ASN1 lib error:05880009:x509 certificate routines::PEM lib)".into()));
-        assert_eq!(ca("1.28", Ca::Crl, BROKEN_CRL), Some("cannot load CRL \"/c/ca.pem\": PEM_read_bio_X509_CRL() failed (SSL: error:0680009B:asn1 encoding routines::too long error:06800066:asn1 encoding routines::bad object header error:0688010A:asn1 encoding routines::nested asn1 error:Type=X509_CRL error:0488000D:PEM routines::ASN1 lib)".into()));
+        assert_eq!(ca("1.24", Kind::Crl, "not a certificate revocation list\n"), Some("X509_LOOKUP_load_file(\"/c/ca.pem\") failed (SSL: error:0B084088:x509 certificate routines:X509_load_cert_crl_file:no certificate or crl found)".into()));
+        assert_eq!(ca("1.25", Kind::Crl, ""), Some("X509_LOOKUP_load_file(\"/c/ca.pem\") failed (SSL: error:05800088:x509 certificate routines::no certificate or crl found)".into()));
+        assert_eq!(ca("1.26", Kind::Crl, CERT), None);
+        assert_eq!(ca("1.27", Kind::Crl, CERT), Some("cannot load CRL \"/c/ca.pem\": PEM_read_bio_X509_CRL() failed (SSL: error:0480006C:PEM routines::no start line:Expecting: X509 CRL)".into()));
+        assert_eq!(ca("1.28", Kind::Crl, CRL), None);
+        assert_eq!(ca("1.24", Kind::Crl, BROKEN_CRL), Some("X509_LOOKUP_load_file(\"/c/ca.pem\") failed (SSL: error:0D07209B:asn1 encoding routines:ASN1_get_object:too long error:0D068066:asn1 encoding routines:asn1_check_tlen:bad object header error:0D07803A:asn1 encoding routines:asn1_item_embed_d2i:nested asn1 error:Type=X509_CRL error:0907400D:PEM routines:PEM_X509_INFO_read_bio:ASN1 lib error:0B084009:x509 certificate routines:X509_load_cert_crl_file:PEM lib)".into()));
+        assert_eq!(ca("1.26", Kind::Crl, BROKEN_CRL), Some("X509_LOOKUP_load_file(\"/c/ca.pem\") failed (SSL: error:0680009B:asn1 encoding routines::too long error:06800066:asn1 encoding routines::bad object header error:0688010A:asn1 encoding routines::nested asn1 error:Type=X509_CRL error:0488000D:PEM routines::ASN1 lib error:05880009:x509 certificate routines::PEM lib)".into()));
+        assert_eq!(ca("1.28", Kind::Crl, BROKEN_CRL), Some("cannot load CRL \"/c/ca.pem\": PEM_read_bio_X509_CRL() failed (SSL: error:0680009B:asn1 encoding routines::too long error:06800066:asn1 encoding routines::bad object header error:0688010A:asn1 encoding routines::nested asn1 error:Type=X509_CRL error:0488000D:PEM routines::ASN1 lib)".into()));
     }
 
     #[test]
     fn missing_ca_files_word_the_loader_per_minor() {
-        assert_eq!(at_nginx("1.24", || Ca::Crl.missing("/c/m.pem")), "X509_LOOKUP_load_file(\"/c/m.pem\") failed (SSL: error:02001002:system library:fopen:No such file or directory:fopen('/c/m.pem','r') error:2006D080:BIO routines:BIO_new_file:no such file error:0B084002:x509 certificate routines:X509_load_cert_crl_file:system lib)");
-        assert_eq!(at_nginx("1.25", || Ca::Client.missing("/c/m.pem")), "SSL_CTX_load_verify_locations(\"/c/m.pem\") failed (SSL: error:80000002:system library::No such file or directory:calling fopen(/c/m.pem, r) error:10000080:BIO routines::no such file error:05880002:x509 certificate routines::system lib)");
-        assert_eq!(at_nginx("1.27", || Ca::Trusted.missing("/c/m.pem")), "cannot load certificate \"/c/m.pem\": BIO_new_file() failed (SSL: error:80000002:system library::No such file or directory:calling fopen(/c/m.pem, r) error:10000080:BIO routines::no such file)");
-        assert_eq!(at_nginx("1.28", || Ca::Crl.missing("/c/m.pem")), "cannot load CRL \"/c/m.pem\": BIO_new_file() failed (SSL: error:80000002:system library::No such file or directory:calling fopen(/c/m.pem, r) error:10000080:BIO routines::no such file)");
+        assert_eq!(at_nginx("1.24", || Kind::Crl.ca_missing("/c/m.pem")), "X509_LOOKUP_load_file(\"/c/m.pem\") failed (SSL: error:02001002:system library:fopen:No such file or directory:fopen('/c/m.pem','r') error:2006D080:BIO routines:BIO_new_file:no such file error:0B084002:x509 certificate routines:X509_load_cert_crl_file:system lib)");
+        assert_eq!(at_nginx("1.25", || Kind::Client.ca_missing("/c/m.pem")), "SSL_CTX_load_verify_locations(\"/c/m.pem\") failed (SSL: error:80000002:system library::No such file or directory:calling fopen(/c/m.pem, r) error:10000080:BIO routines::no such file error:05880002:x509 certificate routines::system lib)");
+        assert_eq!(at_nginx("1.27", || Kind::Trusted.ca_missing("/c/m.pem")), "cannot load certificate \"/c/m.pem\": BIO_new_file() failed (SSL: error:80000002:system library::No such file or directory:calling fopen(/c/m.pem, r) error:10000080:BIO routines::no such file)");
+        assert_eq!(at_nginx("1.28", || Kind::Crl.ca_missing("/c/m.pem")), "cannot load CRL \"/c/m.pem\": BIO_new_file() failed (SSL: error:80000002:system library::No such file or directory:calling fopen(/c/m.pem, r) error:10000080:BIO routines::no such file)");
     }
 
     #[test]
