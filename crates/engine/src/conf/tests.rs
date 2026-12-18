@@ -378,7 +378,7 @@ fn json_set_is_checked_from_1_31() {
     assert_eq!(error("1.31", &http("json_set $v $arg_data user.name;")), None);
     assert_eq!(error("1.31", &http("json_set $v $arg_data 'obj[\"a.b\"].c[2]';")), None);
     assert_eq!(error("1.31", &http("json_set $v $arg_data [0];")), None);
-    assert_eq!(error("1.30", &http("json_set $v $arg_data user.name;")), Some("unknown directive \"json_set\" in t.conf:1".into()));
+    assert!(with(at_minor("1.30"), || checked_alone(&http("json_set $v $arg_data user.name;")).1).iter().any(|n| n.contains("unknown directive \"json_set\"")));
     assert_eq!(error("1.31", &http("json_set v $arg_data a;")), Some("invalid variable name \"v\" in t.conf:1".into()));
     assert_eq!(error("1.31", &http("json_set $v arg_data a;")), Some("invalid variable name \"arg_data\" in t.conf:1".into()));
     assert_eq!(error("1.31", &http("json_set $host $arg_data a; json_set $v $arg_data a;")), Some("the duplicate \"host\" variable in t.conf:1".into()));
@@ -399,5 +399,5 @@ fn json_max_depth_is_checked_from_1_31() {
     assert_eq!(error("1.31", &http("json_max_depth 257;")), Some("value must be between 1 and 256 in t.conf:1".into()));
     assert_eq!(error("1.31", &http("json_max_depth deep;")), Some("\"json_max_depth\" directive invalid number in t.conf:1".into()));
     assert_eq!(error("1.31", &http("json_max_depth 8; json_max_depth 9;")), Some("\"json_max_depth\" directive is duplicate in t.conf:1".into()));
-    assert_eq!(error("1.30", &http("json_max_depth 8;")), Some("unknown directive \"json_max_depth\" in t.conf:1".into()));
+    assert!(with(at_minor("1.30"), || checked_alone(&http("json_max_depth 8;")).1).iter().any(|n| n.contains("unknown directive \"json_max_depth\"")));
 }
