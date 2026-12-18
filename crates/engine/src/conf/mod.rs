@@ -1341,7 +1341,20 @@ pub fn once(before: &[Directive], d: &Directive) -> Result<(), String> {
     once_in(before, d, &[])
 }
 
+const NONZERO_SIZES: &[&str] = &[
+    "client_body_buffer_size", "client_header_buffer_size", "fastcgi_buffer_size", "grpc_buffer_size", "http3_stream_buffer_size",
+    "memcached_buffer_size", "mp4_buffer_size", "mp4_max_buffer_size", "preread_buffer_size", "proxy_buffer", "proxy_buffer_size",
+    "scgi_buffer_size", "ssl_buffer_size", "subrequest_output_buffer_size", "tunnel_buffer_size", "uwsgi_buffer_size",
+];
+
 pub fn once_in(before: &[Directive], d: &Directive, single: &[&str]) -> Result<(), String> {
+    duplicate(before, d, single)?;
+    let zero = NONZERO_SIZES.contains(&d.name.as_str()) && d.args.first().is_some_and(|a| size(a) == Ok(0));
+    if zero && crate::nginx_version::since("1.31") { return Err(format!("\"{}\" directive value must be nonzero in {}", d.name, d.at)) }
+    Ok(())
+}
+
+fn duplicate(before: &[Directive], d: &Directive, single: &[&str]) -> Result<(), String> {
     let off = crate::nginx_version::since("1.19") && (d.name == "proxy_redirect" || d.name.starts_with("proxy_cookie_")) && before.iter().any(|b| b.name == d.name && b.args == ["off"]);
     if !off && REPEATED.contains(&d.name.as_str()) && !single.contains(&d.name.as_str()) { return Ok(()) }
     if d.name.starts_with("map_hash_") && before.iter().any(|b| b.name == "map") { return Err(format!("\"{}\" directive is duplicate in {}", d.name, d.at)) }

@@ -1,0 +1,10 @@
+conf = '''
+events { }
+stream {
+    server {
+        listen 9000;
+        preread_buffer_size 0;
+        proxy_pass 127.0.0.1:9001;
+    }
+}
+'''
