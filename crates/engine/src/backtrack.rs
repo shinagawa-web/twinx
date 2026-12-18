@@ -8,6 +8,7 @@ const REMEMBER_AFTER: usize = 4096;
 const STEPS_PER_OP: usize = 4;
 const REMEMBERED: usize = 1 << 19;
 const ENDS: usize = 1 << 20;
+const LONGEST_VARYING_BEHIND: usize = 255;
 
 #[derive(Debug)]
 pub struct Steps(std::sync::atomic::AtomicUsize);
@@ -329,13 +330,16 @@ impl Parser<'_> {
         self.looks -= 1;
         if !ahead {
             let all = match &body { Node::Alt(all) => &all[..], one => std::slice::from_ref(one) };
-            if all.iter().any(|n| width(n).is_none()) {
+            let varying = all.iter().filter(|n| width(n).is_none());
+            let reason = if !crate::nginx_version::since("1.28") { varying.clone().next().map(|_| "lookbehind assertion is not fixed length") }
+                else if varying.clone().any(|n| longest(n).is_none()) { Some("length of lookbehind assertion is not limited") }
+                else if varying.clone().any(|n| longest(n).is_some_and(|n| n > LONGEST_VARYING_BEHIND)) { Some("branch too long in variable-length lookbehind assertion") }
+                else { None };
+            if let Some(reason) = reason {
                 let at = if crate::nginx_version::since("1.21") { start } else { self.at.min(self.p.len()) };
-                let reason = if !crate::nginx_version::since("1.28") { "lookbehind assertion is not fixed length" }
-                    else if all.iter().any(|n| longest(n).is_none()) { "length of lookbehind assertion is not limited" }
-                    else { "a lookbehind assertion of varying length is not supported by twinx" };
                 return Err(Invalid { reason: reason.into(), at });
             }
+            if varying.clone().next().is_some() { self.same = true }
         }
         Ok(Node::Look { ahead, negative, body: Box::new(body), plain: before == self.groups })
     }
@@ -566,6 +570,17 @@ fn width(node: &Node) -> Option<usize> {
     found.filter(|n| *n <= 65535)
 }
 
+fn shortest(node: &Node) -> usize {
+    match node {
+        Node::Set(_) => 1,
+        Node::Assert(_) | Node::Keep | Node::Look { .. } | Node::Same { .. } => 0,
+        Node::Concat(all) => all.iter().map(shortest).fold(0, usize::saturating_add),
+        Node::Alt(all) => all.iter().map(shortest).min().unwrap_or_default(),
+        Node::Capture(_, body) | Node::Atomic { body, .. } => shortest(body),
+        Node::Repeat { body, min, .. } => shortest(body).saturating_mul(*min),
+    }
+}
+
 fn longest(node: &Node) -> Option<usize> {
     match node {
         Node::Set(_) => Some(1),
@@ -649,6 +664,8 @@ enum Op {
     Assert(Assert),
     Same { group: u32, caseless: bool },
     Behind(u32),
+    Back { least: u32, most: u32, slot: u32 },
+    Here(u32),
     Look { negative: bool, end: u32, plain: bool },
     Atomic { end: u32, plain: bool },
     Done,
@@ -688,7 +705,7 @@ impl Compiler<'_> {
                     self.push(Op::Word(word))?;
                 }
             }
-            Node::Alt(all) => self.either(all, |_, _| Ok(()))?,
+            Node::Alt(all) => self.either(all, |c, one| c.emit(one))?,
             Node::Capture(group, body) => {
                 let opened = ((self.groups + 1) * 2 + group) as u32;
                 self.push(Op::Save(opened))?;
@@ -722,12 +739,11 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    fn either(&mut self, all: &[Node], before: impl Fn(&mut Self, &Node) -> Parsed<()>) -> Parsed<()> {
+    fn either(&mut self, all: &[Node], each: impl Fn(&mut Self, &Node) -> Parsed<()>) -> Parsed<()> {
         let mut jumps = Vec::new();
         for (i, one) in all.iter().enumerate() {
             let split = if i + 1 < all.len() { self.mark(); Some(self.push(Op::Done)?) } else { None };
-            before(self, one)?;
-            self.emit(one)?;
+            each(self, one)?;
             if let Some(split) = split {
                 jumps.push(self.push(Op::Done)?);
                 self.ops[split] = Op::Split { first: split as u32 + 1, second: self.here() };
@@ -742,7 +758,16 @@ impl Compiler<'_> {
         let begin = self.push(Op::Done)?;
         if behind {
             let all = match body { Node::Alt(all) => &all[..], one => std::slice::from_ref(one) };
-            self.either(all, |c, one| c.push(Op::Behind(width(one).unwrap_or_default() as u32)).map(drop))?;
+            let slot = self.slots as u32;
+            self.slots += 1;
+            self.either(all, |c, one| match width(one) {
+                Some(n) => { c.push(Op::Behind(n as u32))?; c.emit(one) }
+                None => {
+                    c.push(Op::Back { least: shortest(one) as u32, most: longest(one).unwrap_or_default() as u32, slot })?;
+                    c.emit(one)?;
+                    c.push(Op::Here(slot)).map(drop)
+                }
+            })?;
         } else { self.emit(body)? }
         self.push(Op::Done)?;
         self.ops[begin] = op(self.here());
@@ -1145,6 +1170,13 @@ impl Matcher<'_> {
                 Op::Assert(a) => self.holds(*a, pos).then_some((pc + 1, pos)),
                 Op::Same { group, caseless } => self.same(*group, *caseless, pos)?.map(|pos| (pc + 1, pos)),
                 Op::Behind(n) => pos.checked_sub(*n as usize).map(|pos| (pc + 1, pos)),
+                Op::Back { least, most, slot } => pos.checked_sub(*least as usize).map(|last| {
+                    let first = pos.saturating_sub(*most as usize);
+                    self.save(*slot, pos as u32);
+                    for from in (first + 1..=last).rev() { self.stack.push(Frame::Branch { pc: pc as u32 + 1, pos: from as u32 }) }
+                    (pc + 1, first)
+                }),
+                Op::Here(slot) => (self.slots[*slot as usize] == pos as u32).then_some((pc + 1, pos)),
                 Op::Look { negative, end, plain } => {
                     let before = self.stack.len();
                     let found = self.run(pc + 1, pos, loose || *negative || *plain)?.is_some();
@@ -1290,9 +1322,43 @@ mod tests {
                 "pcre2_compile() failed: lookbehind assertion is not fixed length in \"(?<=a(b|cd))e\" at \"(?<=a(b|cd))e\"".to_string(),
             ]), "{minor}");
         }
-        let (escape, [unbounded, _]) = at("1.28");
+        let (escape, unbounded) = crate::nginx_version::with(crate::nginx_version::NginxVersion::find("1.28").ok(), || (Backtrack::new("\\i", false).map(drop).map_err(|e| e.shown("\\i")), refused("(?<=a+)b")));
         assert_eq!(escape, Err("pcre2_compile() failed: unrecognized character follows \\ in \"\\i\" at \"i\"".to_string()));
         assert_eq!(unbounded, "pcre2_compile() failed: length of lookbehind assertion is not limited in \"(?<=a+)b\" at \"(?<=a+)b\"");
+    }
+
+    #[test]
+    fn matches_a_bounded_varying_lookbehind_from_1_28() {
+        let at = |minor, pattern: &str, text: &str| crate::nginx_version::with(crate::nginx_version::NginxVersion::find(minor).ok(), || {
+            Backtrack::new(pattern, false).map_err(|e| e.shown(pattern)).map(|re| re.find(text.as_bytes(), &Steps::default()).unwrap().map(|spans| spans.into_iter().map(|s| s.map_or("-".to_string(), |s| text[s].to_string())).collect::<Vec<_>>()))
+        });
+        for (pattern, text, expected) in [
+            ("(?<=a(b|cd))e", "abe", Some(&["e", "b"][..])),
+            ("(?<=a(b|cd))e", "acde", Some(&["e", "cd"])),
+            ("(?<=a(b|cd))e", "ace", None),
+            ("(?<=a(b|cd))e", "be", None),
+            ("(?<=a(b|cd))e", "e", None),
+            ("^/x(?<=/a?x)y", "/xy", Some(&["/xy"])),
+            ("(?<=\\d{1,3})x", "1234x", Some(&["x"])),
+            ("(?<=(\\d{1,3}))x", "1234x", Some(&["x", "234"])),
+            ("(?<=^\\d{1,3})x", "1234x", None),
+            ("(?<=^\\d{1,3})x", "123x", Some(&["x"])),
+            ("(?<!a(b|cd))e", "acde", None),
+            ("(?<!a(b|cd))e", "xcde", Some(&["e", "-"])),
+            ("(?<=ab|c?d)e", "de", Some(&["e"])),
+            ("(?<=ab|c?d)e", "abe", Some(&["e"])),
+            ("(?<=ab|c?d)e", "bde", Some(&["e"])),
+            ("(?<=ab|c?d)e", "be", None),
+        ] {
+            let found = at("1.28", pattern, text);
+            assert_eq!(found, Ok(expected.map(|e| e.iter().map(|s| s.to_string()).collect())), "{pattern} on {text}");
+            assert!(at("1.27", pattern, text).is_err_and(|e| e.contains("lookbehind assertion is not fixed length")), "{pattern} at 1.27");
+        }
+        let long = format!("(?<=a{{0,{}}})b", LONGEST_VARYING_BEHIND);
+        assert!(at("1.28", &long, "ab").is_ok());
+        let longer = format!("(?<=a{{0,{}}})b", LONGEST_VARYING_BEHIND + 1);
+        assert_eq!(at("1.28", &longer, "ab"), Err(format!("pcre2_compile() failed: branch too long in variable-length lookbehind assertion in \"{longer}\" at \"{longer}\"")));
+        assert_eq!(at("1.28", "(?<=a+)b", "ab"), Err("pcre2_compile() failed: length of lookbehind assertion is not limited in \"(?<=a+)b\" at \"(?<=a+)b\"".to_string()));
     }
 
     #[test]
