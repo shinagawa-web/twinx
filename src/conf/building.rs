@@ -99,6 +99,7 @@ pub type Location = LocationOf<kind::Runtime>;
 pub type Server = ServerOf<kind::Runtime>;
 pub type Config = ConfigOf<kind::Runtime>;
 
+#[cfg(test)]
 pub fn build_with(main: &[Directive], prefix: &Path, host: &dyn Host) -> Result<Config, String> {
     build_refusing(main, prefix, host).map_err(|r| r.error)
 }

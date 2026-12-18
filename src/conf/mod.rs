@@ -27,7 +27,9 @@ mod ssl_build;
 mod stream_build;
 mod upstream_build;
 mod zone_build;
-pub use building::{CacheZone, Config, Level, Location, Op, Proxy, Server, SslTo, build_refusing, build_with, kind};
+pub use building::{CacheZone, Config, Level, Location, Op, Proxy, Server, SslTo, build_refusing, kind};
+#[cfg(test)]
+pub use building::build_with;
 #[cfg(test)]
 pub use building::analyze;
 pub(crate) use building::page_size;

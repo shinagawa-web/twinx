@@ -10,7 +10,9 @@ use tokio::net::TcpStream;
 
 use twinx_engine::addr::Socket;
 use twinx_engine::backtrack::Steps;
-pub use twinx_engine::piece::{Format, Piece, template_with};
+pub use twinx_engine::piece::{Format, Piece};
+#[cfg(test)]
+pub use twinx_engine::piece::template_with;
 pub use twinx_engine::stream_upstream::{Balance, Maps, Peer, Resolving, chash_points, missing_points, points};
 
 use crate::vars::Escape;

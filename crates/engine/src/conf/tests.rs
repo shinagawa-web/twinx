@@ -423,7 +423,7 @@ fn json_set_source_and_path_keys_follow_nginx_1_31() {
     use crate::nginx_version::with;
     let http = |lines: &str| format!("events {{}} http {{ {lines} server {{ listen 8080; return 200 $v; }} }}");
     let error = |conf: &str| with(at_minor("1.31"), || checked_alone(conf).0.err());
-    assert_eq!(error(&http("json_set $v $nosuch a;")), Some("unknown \"nosuch\" variable in t.conf:1".into()));
+    assert_eq!(error(&http("json_set $v $nosuch a;")), Some("unknown \"nosuch\" variable".into()));
     assert_eq!(error(&http("map $uri $body { default x; } json_set $v $body a;")), None);
     assert_eq!(error(&http("json_set $w $arg_data a; json_set $v $w b;")), None);
     assert_eq!(error(&http(r#"json_set $v $arg_data '["\ud83d\ude00"]';"#)), None);

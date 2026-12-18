@@ -1,4 +1,6 @@
-use twinx_engine::{browser, charset, lua_directives, nginx_directives, nginx_variables, referer, report, tls_names};
+use twinx_engine::{browser, charset, nginx_directives, referer, report, tls_names};
+#[cfg(test)]
+use twinx_engine::{lua_directives, nginx_variables};
 
 mod auth;
 mod autoindex;

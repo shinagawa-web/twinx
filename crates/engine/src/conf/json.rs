@@ -95,7 +95,7 @@ pub fn json_sources(kept: &[super::Skipped], names: &crate::vars::Names) -> Resu
     if !crate::nginx_version::since("1.31") { return Ok(()) }
     for s in kept.iter().filter(|s| s.name == "json_set" && s.args.len() == 3) {
         let Some(source) = s.args[1].strip_prefix('$') else { continue };
-        crate::vars::var_in(names, &crate::template::lowered(source)).map_err(|e| format!("{e} in {}:{}", s.file, s.line))?;
+        crate::vars::var_in(names, &crate::template::lowered(source))?;
     }
     Ok(())
 }
