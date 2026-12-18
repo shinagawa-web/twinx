@@ -38,6 +38,29 @@ impl NginxVersion {
         };
         VERSIONS.iter().find(|v| v.minor == minor).ok_or_else(|| format!("unknown nginx version \"{version}\""))
     }
+
+    pub fn number(&self) -> (u32, u32) {
+        let (major, minor) = self.minor.split_once('.').unwrap();
+        (major.parse().unwrap(), minor.parse().unwrap())
+    }
+}
+
+#[track_caller]
+fn known(minor: &str) -> (u32, u32) {
+    match VERSIONS.iter().find(|v| v.minor == minor) {
+        Some(v) => v.number(),
+        None => panic!("unknown nginx minor \"{minor}\""),
+    }
+}
+
+#[track_caller]
+pub fn since(minor: &str) -> bool {
+    chosen().number() >= known(minor)
+}
+
+#[track_caller]
+pub fn before(minor: &str) -> bool {
+    !since(minor)
 }
 
 thread_local! {
@@ -113,6 +136,36 @@ mod tests {
         let added = VERSIONS.last().unwrap().variables.iter().find(|v| !v.prefix && !VERSIONS[0].variables.iter().any(|o| o.name == v.name)).unwrap();
         assert!(!with(at("1.18"), || vars::nginx_has(added.name, added.protocol)));
         assert!(with(at("1.31"), || vars::nginx_has(added.name, added.protocol)));
+    }
+
+    #[test]
+    fn versions_are_in_order() {
+        assert!(VERSIONS.windows(2).all(|w| w[0].number() < w[1].number()));
+        assert_eq!(VERSIONS[0].number(), (1, 18));
+        assert_eq!(VERSIONS[13].number(), (1, 31));
+        assert!(NginxVersion::find("1.9").is_err());
+    }
+
+    #[test]
+    fn since_and_before_follow_the_chosen_version() {
+        assert_eq!(chosen().minor, "1.30");
+        assert!(since("1.30") && !before("1.30") && before("1.31") && !since("1.31") && since("1.18"));
+        assert!(with(at("1.24"), || before("1.25") && !since("1.25") && since("1.24") && !before("1.24")));
+        assert!(with(at("1.25"), || since("1.25") && !before("1.25") && before("1.26")));
+        assert!(with(at("1.18"), || since("1.18") && !before("1.18") && before("1.19")));
+        assert!(with(at("1.31"), || since("1.31") && !before("1.31")));
+        for v in VERSIONS {
+            for w in VERSIONS {
+                assert_eq!(with(Some(v), || since(w.minor)), v.number() >= w.number(), "{} {}", v.minor, w.minor);
+                assert_eq!(with(Some(v), || before(w.minor)), v.number() < w.number(), "{} {}", v.minor, w.minor);
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "unknown nginx minor \"1.250\"")]
+    fn unknown_minor_panics() {
+        since("1.250");
     }
 
     #[test]
