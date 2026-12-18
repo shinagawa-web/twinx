@@ -1,4 +1,4 @@
-use crate::nginx_version::since;
+use crate::nginx_version::{before, since};
 
 const RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
 const EC: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
@@ -341,6 +341,79 @@ fn ed25519_public(private: &[u8]) -> Option<Vec<u8>> {
     Some(ed25519_dalek::SigningKey::from_bytes(seed).verifying_key().to_bytes().to_vec())
 }
 
+const SECURITY_BITS: usize = 112;
+const WEAK_SIGNATURES: [&[u8]; 7] = [
+    &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x02],
+    &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x03],
+    &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x04],
+    &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x05],
+    &[0x2b, 0x0e, 0x03, 0x02, 0x1d],
+    &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x01],
+    &[0x2a, 0x86, 0x48, 0xce, 0x38, 0x04, 0x03],
+];
+
+fn modulus_bits(n: &[u8]) -> usize {
+    n.first().map_or(0, |&top| n.len() * 8 - top.leading_zeros() as usize)
+}
+
+fn modulus_strong(bits: usize) -> bool {
+    bits >= 2048
+}
+
+fn key_strong(der: &[u8]) -> Option<bool> {
+    Some(match certificate_key(der)?.0 {
+        Public::Rsa(n, _) => modulus_strong(modulus_bits(n)),
+        Public::Point(EC, point) => {
+            let field = match point.first()? { 0x04 => (point.len() - 1) / 2, _ => point.len() - 1 };
+            field * 8 >= 2 * SECURITY_BITS
+        }
+        Public::Point(..) | Public::Scalar(..) => true,
+    })
+}
+
+fn digest_strong(der: &[u8]) -> Option<bool> {
+    let cert = sequence(der)?;
+    let [(0x30, tbs), (0x30, alg), ..] = cert.as_slice() else { return None };
+    let tbs = items(tbs)?;
+    let skip = usize::from(tbs.first()?.0 == 0xa0);
+    let (issuer, subject) = (tbs.get(skip + 2)?, tbs.get(skip + 4)?);
+    if issuer == subject { return Some(true) }
+    let (0x06, oid) = *items(alg)?.first()? else { return None };
+    Some(!WEAK_SIGNATURES.contains(&oid))
+}
+
+fn digest_checked() -> bool {
+    before("1.31")
+}
+
+pub fn weak_certificate(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    let mut certs = crate::tls_files::certificates(bytes).into_iter();
+    let leaf = certs.next()?;
+    if key_strong(&leaf) == Some(false) {
+        return Some(("SSL_CTX_use_certificate", if since("1.25") { "error:0A00018F:SSL routines::ee key too small" } else { "error:140AB18F:SSL routines:SSL_CTX_use_certificate:ee key too small" }));
+    }
+    if digest_checked() && digest_strong(&leaf) == Some(false) {
+        return Some(("SSL_CTX_use_certificate", if since("1.25") { "error:0A00018E:SSL routines::ca md too weak" } else { "error:140AB18E:SSL routines:SSL_CTX_use_certificate:ca md too weak" }));
+    }
+    for ca in certs {
+        if key_strong(&ca) == Some(false) {
+            return Some(("SSL_CTX_set0_chain", if since("1.25") { "error:0A00018D:SSL routines::ca key too small" } else { "error:1415418D:SSL routines:ssl_cert_set0_chain:ca key too small" }));
+        }
+        if digest_checked() && digest_strong(&ca) == Some(false) {
+            return Some(("SSL_CTX_set0_chain", if since("1.25") { "error:0A00018E:SSL routines::ca md too weak" } else { "error:1415418E:SSL routines:ssl_cert_set0_chain:ca md too weak" }));
+        }
+    }
+    None
+}
+
+pub fn weak_dhparam(bytes: &[u8]) -> Option<&'static str> {
+    if before("1.20") { return None }
+    let (_, der) = block(bytes, |name| name == "DH PARAMETERS" || name == "X9.42 DH PARAMETERS")?;
+    let fields = sequence(&der)?;
+    let [(0x02, p), ..] = fields.as_slice() else { return None };
+    (!modulus_strong(modulus_bits(integer(p)))).then(|| if since("1.25") { "error:0A00018A:SSL routines::dh key too small" } else { "error:1408518A:SSL routines:ssl3_ctx_ctrl:dh key too small" })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -609,7 +682,7 @@ OfAYpYz4EPd/tye6KhptveyRzV3hvozxjH3+R9QHlA8=
 
     fn loaded(pairs: &[(&str, &str)], passwords: bool) -> Result<(), String> {
         use crate::tls_files::{Kind, Load};
-        let files = Given(vec![("/c/rsa.crt", RSA_CERT), ("/c/rsa.key", RSA_KEY), ("/c/ec.crt", EC_CERT), ("/c/ec.key", EC_KEY), ("/c/other.key", RSA_OTHER), ("/c/enc.key", "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMAA=\n-----END ENCRYPTED PRIVATE KEY-----\n")]);
+        let files = Given(vec![("/c/rsa.crt", RSA_2048), ("/c/rsa.key", RSA_2048_KEY), ("/c/ec.crt", EC_CERT), ("/c/ec.key", EC_KEY), ("/c/other.key", RSA_2048_OTHER), ("/c/enc.key", "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMAA=\n-----END ENCRYPTED PRIVATE KEY-----\n")]);
         let files_given = pairs.iter().flat_map(|(c, k)| [(Kind::Certificate, c.into(), "t.conf:3".to_string()), (Kind::Key, k.into(), "t.conf:4".to_string())]).collect();
         at_nginx("1.28", || Load { prefix: "/p".into(), module: "", files: files_given, passwords: passwords.then(|| "/c/passwords".into()) }.check(&files).map(|_| ()))
     }
@@ -913,5 +986,204 @@ xKwIC4d7s8hUssRVGBGKZwzlpg==
     #[test]
     fn a_plain_key_is_not_tried() {
         assert_eq!(tried("1.31", "-----BEGIN PRIVATE KEY-----\nMAA=\n-----END PRIVATE KEY-----\n", "secret\n"), None);
+    }
+
+    const RSA_2048: &str = "-----BEGIN CERTIFICATE-----
+MIIC6jCCAdKgAwIBAgIUJps/aX5weG57GHJcIqg+7Z8WjhUwDQYJKoZIhvcNAQEL
+BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIxODEwNTA1NFoYDzIxMjYx
+MTI0MTA1MDU0WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwggEiMA0GCSqGSIb3DQEB
+AQUAA4IBDwAwggEKAoIBAQC9yHY8iRb0BL+VKdD7C9cJJSzPv8P8VXrZJCzGhONU
+BxzwsJyRlbHxi/6yFZSrkpW/sbr5qeszMtiUK5Bsl4hJuwGS2MyrgTDr4EQapwgs
+m/bwQzaR4j3nCzGQ4jMFViWuZwfXBoxPSNoi+LoL9IDuJ1mteclzH3IZJS78Najc
+uQLMRXbieRNzU5GAYRlL6/GSJqzJ5181jvMgvgCtE2IBns/4ZRe8mW5/oKmxlR9/
+8LdXlr/rsz1cq1Ob/D2pFyseL+Pwm1dVSi9xJ09G3EypBN7HnLMxdW+JePaKf7i9
+AjDzfojp4GClJwgwVh/q8nWkufglsDr4wztMvskMCD8zAgMBAAGjMjAwMB0GA1Ud
+DgQWBBQJkdfMZrq/lN7FNCFtdi+j+LT7QDAPBgNVHRMBAf8EBTADAQH/MA0GCSqG
+SIb3DQEBCwUAA4IBAQCL3nGB25fyXPPxT4NL51xqL92NZKFQYSEgdVWoMrJrHyCp
+mFZeBgNgKh4ivua4T+XuxYTGajDg+CNFx8dlLgNslfh8baTtDpOF/e7e5RdDEu11
+6r2vuuI2xmlLpZqBat4VSD9mrXPjb1RbLusUKAIlz7L237NmbAC24auMHwQ+naAF
+Az2/5fJZ02kFllqWp783D+l72tTl/XaKAAS5DH0QjLWlTbB21fk3EuWXVBeEwYUW
+7vV8yGDXlmEXYTU60I+OtRoK2pskl8+R8T6K76JhxP7XkFaYO9QcOsZA9n9bgTYS
+smFJjStxaoIa6gzgWUf0u1yWyayRyh5c5zqHXbdi
+-----END CERTIFICATE-----
+";
+    const RSA_2048_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC9yHY8iRb0BL+V
+KdD7C9cJJSzPv8P8VXrZJCzGhONUBxzwsJyRlbHxi/6yFZSrkpW/sbr5qeszMtiU
+K5Bsl4hJuwGS2MyrgTDr4EQapwgsm/bwQzaR4j3nCzGQ4jMFViWuZwfXBoxPSNoi
++LoL9IDuJ1mteclzH3IZJS78NajcuQLMRXbieRNzU5GAYRlL6/GSJqzJ5181jvMg
+vgCtE2IBns/4ZRe8mW5/oKmxlR9/8LdXlr/rsz1cq1Ob/D2pFyseL+Pwm1dVSi9x
+J09G3EypBN7HnLMxdW+JePaKf7i9AjDzfojp4GClJwgwVh/q8nWkufglsDr4wztM
+vskMCD8zAgMBAAECggEAOSMoTdNsQK1JTMxZKawH4q35jtaKV+cYZFWa0W3iz0KQ
++PoDOWWbPEDMvqr2pq0sPplw1IfO0wxE3l87TSZWFvShZae1/xCXPPy5JFkTgfK2
+5uElhchaoLvjAV7Iw5uLHrXQS3GiPqCNZCgEQ2Mqigj429ylxO47uMxUGATDwSfB
+r4G6y4xor3J42vdal3+0p5gY+7e1G57/kALJXX38d4HL/MxBseaoSM10b3tOxS6f
+3HcAaVLu3gYZJ8M9Azfzhh9wfr8PDxeoxSMZfjYR9MlQmaawkYQCDYyA1Q9oocOo
+rgiKx/XXEfw/1W8vgruay5PlzueSZeS24pXGmN18oQKBgQDe7BGjHH3qWzJRZEXy
+siMvQwa9LAs0pc/DPqL6xhUkSz8/TKy88wETDzmN+w/dmxKZpkMCULFS+8bL/Vhd
+LznyfL47MZl9BvZ8jvBylApxjvmnRxvgoiTrmmi7WDvYiYDqMcbV2no3kDJluSBm
+ln4rKPoS/H92PDrHsfDfV3JBcQKBgQDZ8ZHmxwQzYolhQQQMhhxqqZLAvf0ppicF
+Bz8+NUOGhNifs1U/u8x13LejT3RSiLEOEfna2IczPm7PSuxrlTBdfYFMZCO7UiUl
+5G9EX69Ndf2Z/eyMBxnEv0wJ7MHwqeFwC6tc9G4TFFDSI1r5dsU0wv8gvg4YwNoh
+BKD61h+44wKBgDIHYN3uYwPZe61wh5I0EFlm/XgvDkS+gaYbxI/rLIt8p7EZEBtH
+nhIc9Jm8oo7lYoNBIQDAA0vQXYkiTlZ7ZtHY1QiL1RqOGXtSyPut5boekEDOYJ9F
+RGvrt110K9oo4dmtWiZcZdlabzUNGwxq8d3V0Gm6aRCr67UtZhV5lpbBAoGAMGfz
+G+rACBmuoacrGwz+asJXEfAgtotsxzUg2tRBtzLyWiYenRU9CECJmQAgueQaTyG2
++OB2xu7q9aeScyKjp2Akw67KMOTB03S1Md5+tRmrxfQcAc3h70z9uoaXXLielaBB
+41d2y04L1WB86EN08Y8N01vjDaRnzkWU66F7UjkCgYEAlgmVoOIag3WaXNPp8zn7
+cWk8f9MxauAeRhD4VAbemdikiFakPP67bzap8HsvtpxNH0gwb03kc1IYFLD7I46F
+bo+PUIzNH2HkmTVEc8vVFGRWepPDyBgc3zwavVAKtQ/Lmk49cSK78xzbnqpRlXiV
+2EDj1Sru333qkliEHFZKt/o=
+-----END PRIVATE KEY-----
+";
+    const RSA_2048_OTHER: &str = "-----BEGIN PRIVATE KEY-----
+MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCl9lA8G1wuoe2Y
+hYROPjmzGaVcPLCnLK5cXr7GOpU1+SXs5SGQBHUR3xeHvQ4y/w895qq+45iGrsnI
+w2sbVayh8uGAH8gHpk1MS+Yd6Bx+Gu++DEc4m4vIHaA4At3kXFlg9aniTkN5lFpQ
+m3y1WvTm+eE2i4EfKeJdHXnWhGYoB8wOBNNq56HlDx3U1Z5skHlXpyOR4W/aIbEB
+Bd2bEM22mL9z6qFrZEhgRgI13jEC1RzOz4TGO/EWPiiGrkCb2V32I8wv5jxmo9zd
+vVUXRGWeueQkFuwE1CKnWbBl8UxPig+zeJ3Jh3gIZazNLEDEcJp0j2kCEmZIApTI
++He0EN8xAgMBAAECggEAEN+7Pu9Dt0CSyyMJJZjtTizVe6w2hFrWRBFEiZxfeyhA
+v0Y5PD69xfJGPtB9svjsrG0pb2Tt50S6grl+yH3Uoncyzw98K63wlkkxxZjp27cC
+qPKv450qEE/V0FgXRj6O/l0f96DgOqp3J9K1Um2j8J+Xss9qkpf0OmYysvlNdzSQ
+kgCxJpHW1LV3QOZssT/gQHTuWETXFCvBrzo2IX9UbdZj6H0V6FOmtdqKO9nNAtib
+PrVB7LUL6QXiENGxrWrJXdR3d37Qk5NozRiZNDk/f0wGebf75mU24NTYAysCVV7y
+jwbWbOPk7WHNp3cW+yOqpcj2hCu9OP5v4TgXck4OeQKBgQDmUBO/AYQ7JrrWtmlZ
+M+oWzQpdW+YnwM/wotcTtYuxRqF8FVGtpB/2GCzxYhm+q23+rAHdBg21niUA5YfS
+V7tthBROrSRuRiqvTLEtPMzF1ZwCSCfI9F5r5HSjwv/NrJfHlumttnztFcuh/nBQ
+scMnRCUTHTO4s72MS+iy36/m6QKBgQC4eONQpvR/y6xXICAwC7YmrAK7PoIebaVM
+jfX0B4M9sTGd7/I/KiGLx714t1/aFNZhXxjWCsgf5CjYdZ3CmxlQMg+YGSCwC1CM
+w4dwsqIqKM7TI9xdX+CFxUNsBU86MCiwwZdM8YhJE8vk7P1C/w3e3DJd4Ul8o4yq
+VjsQw40ZCQKBgAhbW3wQyAWFcD4ePFBaS+Ir6nZcwUsr+d+XaQp0Ce+SyoVAGMie
+LfK2CdtwXdLHUaRuBVtJvvGaHWmc6oK9YDWnFz2LlsjRjvbxZ3Rmwl9jUtfaWmc2
+Rr7PeVP/3VxPKOq7FRuShZHsuojUPKsQ6C3ikR3Sb3ACRZxznKvw5ecRAoGBAKZD
+br32fE/ihoZQUjJ7m8TnK98Py78ZG+8P1CoJy2QDHLE43qHHm0yczkzLGf044rAI
+Qh5IwW7c+WN/Pp1zpTD+rcdsfmWtDQCSCrSsjDRra14p6CfQjlCDJu1pK6tKVKJb
+Gb8jwq36xb6jSvDjaOEAnfS3ZMCNt+6eocXOOpHhAoGBAIR+Z43zT3zwQODE7gQt
+N/fTst1bpNyyc+xKOzeXQime2y08cZlesL5hSf279iVNmtvTNpKTYHwazYuxW1Rw
+wGFv0KPt4S7bxRHYTV4sLshrL1ePQembBzidedI2VoC/xDgOF3lANlaXM4C6c6tP
+o9AHjK8f/ktSMxHDQkCqXjMh
+-----END PRIVATE KEY-----
+";
+    const RSA_1536: &str = "-----BEGIN CERTIFICATE-----
+MIICZTCCAY6gAwIBAgIUMTRm0IyWxwPbIH5y1DpN/S3QEP8wDQYJKoZIhvcNAQEL
+BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIxODEwNDkyN1oYDzIxMjYx
+MTI0MTA0OTI3WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3Qwgd8wDQYJKoZIhvcNAQEB
+BQADgc0AMIHJAoHBAMNORiOANWpIwvRZ3ribvGevoCrSlyKykmUupshWRu0BxL0b
+6gb3FXBD/1xtmPXMZnaGvWFeE7yd5saVTOT1qaCz0x2Cx4dFUbMzmfFkoRlRmVJ6
+WcUpKfRwKv0bjPmwMWjfwfplHynQElKGAel+1LE5iC8WSxWdfPAcY5iiuVQfUUj9
+THTNsgif2+hE5MGj5SzcdpqfY+eZy7Fp9FMJx7McxDkqwEhPnbyaHe+TwqK3uBHp
+kem45h1D68tM0Yj+HQIDAQABozIwMDAdBgNVHQ4EFgQUJHHS/jSoLA9aXshWWvgC
+JHDia0AwDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOBwQBih9euBpNi
+Ho4syTzdMopkWOlgASrFxQiKtkvfgQpTUazoI9hjRdN/7hYRGYC9ClApDedHUTrA
+IlzDTP8Cmzn2Bg9zSbWH10umKsl0mS8Ud+noNEuPeyWG1gbOewv8SFXDD4GW4lbh
+8RhW/Lbmn3CXL6c5SeGoi+4YCgkCWfZhfySaFSRB6OVGEfspCOxSCk+VY3ow+nF1
+AMqglse1FXFlbQJMwE4A7WqeDKUKd8crRxjbH/Qamkb6wfOdKnJnBro=
+-----END CERTIFICATE-----
+";
+    const P224: &str = "-----BEGIN CERTIFICATE-----
+MIIBSTCB+aADAgECAhQeHwJ1VmrdoNZpW1ClM3VLp77FaTAKBggqhkjOPQQDAjAU
+MRIwEAYDVQQDDAlsb2NhbGhvc3QwIBcNMjYxMjE4MTA0OTI3WhgPMjEyNjExMjQx
+MDQ5MjdaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBOMBAGByqGSM49AgEGBSuBBAAh
+AzoABNj2r3/l5bT8crtnCALqsNgIF49VwGbbo5UgfD9hUNyhzGTV8VL/UNTLcFuS
+/6m/wnxCzh8V8N2PozIwMDAdBgNVHQ4EFgQUGxkLsvNxtUvCEMJJMKld5QAzwdgw
+DwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgM/ADA8Ahxd3tn3e/RtkR0krdkj
+YpdBJaf26SKQChM96ptDAhxkx2hgPVOq8WT+VD4ivyjDKGHufjncfq5atYWK
+-----END CERTIFICATE-----
+";
+    const CA_SHA1_SELF: &str = "-----BEGIN CERTIFICATE-----
+MIIBTTCB9aADAgECAhQN/tbDi582ZN1S83lI9MjlnchwJDAJBgcqhkjOPQQBMA0x
+CzAJBgNVBAMMAmNhMCAXDTI2MTIxODEwNDkyN1oYDzIxMjYxMTI0MTA0OTI3WjAN
+MQswCQYDVQQDDAJjYTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABDsd1/l2jFYe
+gDb41bUXEyQQeb7NyI6oNCk3iC+X96rhBhkgqx37C0x0z1gbQSi0yau3SE/F+MCQ
+hM9DgNGuv3ejMjAwMB0GA1UdDgQWBBSmDFgxb+fYMTn0yarzAXCkNnx95TAPBgNV
+HRMBAf8EBTADAQH/MAkGByqGSM49BAEDSAAwRQIhAKa5fIqaOtzFQ9x7OvQBnSD8
+nfnJX0n3ndV7spIh0VcJAiAshm5kHyaMhOLRmAewYHCoYouOuoQ52DcAAtVGPdiY
+Zw==
+-----END CERTIFICATE-----
+";
+    const LEAF_SHA1: &str = "-----BEGIN CERTIFICATE-----
+MIIBZTCCAQygAwIBAgIUfprOWftVqP3bZKYapedrXW3dGFMwCQYHKoZIzj0EATAN
+MQswCQYDVQQDDAJjYTAgFw0yNjEyMTgxMDQ5MjdaGA8yMTI2MTEyNDEwNDkyN1ow
+FDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE
+AKY2rh9BSoFdI1bkK/1/ecaWq5kcArnCf2mqQqYqRRqVzB0HH62azlqdOuqD4kQV
+cHNzlCFY0NUgYwDfuEdBDKNCMEAwHQYDVR0OBBYEFITPkLf7AhfPl8Miw86NF+sU
+OR7hMB8GA1UdIwQYMBaAFKYMWDFv59gxOfTJqvMBcKQ2fH3lMAkGByqGSM49BAED
+SAAwRQIgOYvJXukLgvDbQOsF19drbEXJ3Cd1MnaoyjJRmx72/bwCIQCUMkuBwYrv
+inAI5QTQ6cb9xGlqGxzV1ZIxp2wZU0ZX0g==
+-----END CERTIFICATE-----
+";
+    const LEAF_SHA224: &str = "-----BEGIN CERTIFICATE-----
+MIIBZjCCAQ2gAwIBAgIUfprOWftVqP3bZKYapedrXW3dGFQwCgYIKoZIzj0EAwEw
+DTELMAkGA1UEAwwCY2EwIBcNMjYxMjE4MTA0OTI3WhgPMjEyNjExMjQxMDQ5Mjda
+MBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IA
+BACmNq4fQUqBXSNW5Cv9f3nGlquZHAK5wn9pqkKmKkUalcwdBx+tms5anTrqg+JE
+FXBzc5QhWNDVIGMA37hHQQyjQjBAMB0GA1UdDgQWBBSEz5C3+wIXz5fDIsPOjRfr
+FDke4TAfBgNVHSMEGDAWgBSmDFgxb+fYMTn0yarzAXCkNnx95TAKBggqhkjOPQQD
+AQNHADBEAiA1eHz2b8HHi26MpReSPaA8ELxnGw3L3Ne+8ZJRNmr1PgIgOPivdThl
++MI+MlFCDkX32Mp+SfbFoCy9cH0NBHuQubg=
+-----END CERTIFICATE-----
+";
+    const DH_1024: &str = "-----BEGIN DH PARAMETERS-----
+MIGLAoGBANkD3Et9FlFaMeT0j8Rx3mfz7RtJ5Aq/lRBCe3fn8Ja8S8Clw5AEz+22
+uHqeIr/LVbXLqPnBq4D5mq3zO8Wb3IB4xfsoBxb3uZmowm6XRVnE98z60Ib8eWQd
+NU3rLZ9cuP6WPNZHSePm5JEGNOHzibnezt8rbQZolR6maKXujitXAgECAgIArw==
+-----END DH PARAMETERS-----
+";
+    const DH_2048: &str = "-----BEGIN X9.42 DH PARAMETERS-----
+MIICKAKCAQEAgEmeQ0Eg3TcsjLK/hqxhQVvYeUZYYk9Su3iTuVxt+dNWIzJcR8BL
+8oDPjJpp2H8LLi6jdGnKE2EsDI2iNLDwcFVveUqtD0AwzdZl97mb6FF2EbGbmXYH
+zpnIcb/D5dLkIgPIyqfr/UarNgOxEQqieMyM6W+cQfsEWdSb8G3iajXewIO9HatG
+gpEFUBvmwzM21ObjUwmgHLQz4/c66pjwJJ041DvhWziuTWF6uGpBR+l0/ASQGj1C
+1Tw2A9LIYGHLzvhb/T8PvQl33mMwVFMD13ZNhNpIxzCgRia3bYbIS18LqX3iXp9x
+7DPM83qmSwaCznSEi/E8K2ofOaQzNTqZ2QKCAQBEFZFslXkURe+rD3l2RbyK+fa3
+AYQc/2ekNhyyEqTUGEYQaFvSFw9LCKWznBtZ+VCByOVISxryl2N+u2RGY77cBTJs
+Fx+e5Mhb7OF062/u9FNobjD4cgY+pKJDgzVuRjqxn6jpq+bniYhRm82ayVDq/27z
+8fqQlqLUiC2T3Kk6hCr+fdpBInsdZ4i7aCvC/qyftGrv527fEYYOoy1i3Z4QNSP+
+dI8e5r/INbaue38TQIhEBpfRQLrni3EbZpLVtmRlMGVKjISkVXfAtxPcfbzUYIst
+TXQM37ceFF9MoBMcfNbSc7Q/PW42zaQyX+yV2nK4m/S47PhFQes2BM2JGNiFAh0A
+uTVqgpAt/O/jPUfy/iaQEUKslkZtougwbttp+w==
+-----END X9.42 DH PARAMETERS-----
+";
+
+    fn weak(minor: &str, pem: &str) -> Option<(&'static str, &'static str)> {
+        at_nginx(minor, || weak_certificate(pem.as_bytes()))
+    }
+
+    #[test]
+    fn a_leaf_key_under_112_bits_is_too_small() {
+        assert_eq!(weak("1.19", RSA_1536), Some(("SSL_CTX_use_certificate", "error:140AB18F:SSL routines:SSL_CTX_use_certificate:ee key too small")));
+        assert_eq!(weak("1.31", RSA_1536), Some(("SSL_CTX_use_certificate", "error:0A00018F:SSL routines::ee key too small")));
+        assert_eq!(weak("1.24", RSA_CERT), Some(("SSL_CTX_use_certificate", "error:140AB18F:SSL routines:SSL_CTX_use_certificate:ee key too small")));
+        assert_eq!(weak("1.25", P224), None);
+    }
+
+    #[test]
+    fn a_sha1_signature_by_a_ca_is_too_weak_before_1_31() {
+        assert_eq!(weak("1.24", LEAF_SHA1), Some(("SSL_CTX_use_certificate", "error:140AB18E:SSL routines:SSL_CTX_use_certificate:ca md too weak")));
+        assert_eq!(weak("1.30", LEAF_SHA1), Some(("SSL_CTX_use_certificate", "error:0A00018E:SSL routines::ca md too weak")));
+        assert_eq!(weak("1.31", LEAF_SHA1), None);
+        assert_eq!(weak("1.30", LEAF_SHA224), None);
+        assert_eq!(weak("1.30", CA_SHA1_SELF), None);
+    }
+
+    #[test]
+    fn chain_certificates_are_checked_as_cas() {
+        let chain = format!("{LEAF_SHA224}{LEAF_SHA1}");
+        assert_eq!(weak("1.20", &chain), Some(("SSL_CTX_set0_chain", "error:1415418E:SSL routines:ssl_cert_set0_chain:ca md too weak")));
+        assert_eq!(weak("1.31", &chain), None);
+        let chain = format!("{LEAF_SHA224}{RSA_1536}");
+        assert_eq!(weak("1.25", &chain), Some(("SSL_CTX_set0_chain", "error:0A00018D:SSL routines::ca key too small")));
+        assert_eq!(weak("1.30", &format!("{LEAF_SHA224}{CA_SHA1_SELF}")), None);
+    }
+
+    #[test]
+    fn a_dhparam_under_2048_bits_is_too_small_from_1_20() {
+        let dh = |minor, pem: &str| at_nginx(minor, || weak_dhparam(pem.as_bytes()));
+        assert_eq!(dh("1.19", DH_1024), None);
+        assert_eq!(dh("1.20", DH_1024), Some("error:1408518A:SSL routines:ssl3_ctx_ctrl:dh key too small"));
+        assert_eq!(dh("1.24", DH_1024), Some("error:1408518A:SSL routines:ssl3_ctx_ctrl:dh key too small"));
+        assert_eq!(dh("1.25", DH_1024), Some("error:0A00018A:SSL routines::dh key too small"));
+        assert_eq!(dh("1.31", DH_2048), None);
     }
 }

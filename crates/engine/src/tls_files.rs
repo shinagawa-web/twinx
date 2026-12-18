@@ -123,6 +123,7 @@ impl Load {
         };
         if let Some(e) = pem(kind, &bytes) { return Err(format!("cannot load {} \"{shown}\": {} failed (SSL: {e})", kind.what(), kind.reader())) }
         if kind == Kind::Certificate {
+            if self.module.is_empty() && let Some((call, e)) = crate::tls_keys::weak_certificate(&bytes) { return Err(format!("{call}(\"{shown}\") failed (SSL: {e})")) }
             *cert = Some(bytes);
             return Ok(true);
         }
@@ -165,6 +166,10 @@ fn read(kind: Kind, path: &Path, at: &str, files: &dyn Files) -> Result<bool, St
         Kind::Password if data.split(|&b| b == b'\n').any(|line| line.len() >= PASSWORD_BUFFER) => Err(format!("too long line in \"{p}\" in {at}")),
         Kind::TicketKey if data.len() != 48 && data.len() != 80 => Err(format!("\"{p}\" must be 48 or 80 bytes in {at}")),
         Kind::Dhparam if !dh_block(&data) => Err(format!("PEM_read_bio_DHparams(\"{p}\") failed (SSL: {}) in {at}", if since("1.25") { "error:0480006C:PEM routines::no start line:Expecting: DH PARAMETERS" } else { "error:0909006C:PEM routines:get_name:no start line:Expecting: DH PARAMETERS" })),
+        Kind::Dhparam => match crate::tls_keys::weak_dhparam(&data) {
+            Some(e) => Err(format!("SSL_CTX_set_tmp_dh(\"{p}\") failed (SSL: {e}) in {at}")),
+            None => Ok(true),
+        },
         _ => Ok(true),
     }
 }
@@ -235,6 +240,10 @@ fn cert_crl_file(bytes: &[u8]) -> Option<String> {
     }
     if found { return None }
     Some(if since("1.25") { " (SSL: error:05800088:x509 certificate routines::no certificate or crl found)".into() } else { " (SSL: error:0B084088:x509 certificate routines:X509_load_cert_crl_file:no certificate or crl found)".into() })
+}
+
+pub(crate) fn certificates(bytes: &[u8]) -> Vec<Vec<u8>> {
+    blocks(bytes).into_iter().filter(|(name, _)| ["TRUSTED CERTIFICATE", "CERTIFICATE", "X509 CERTIFICATE"].contains(&name.as_str())).filter_map(|(_, body)| base64(&body)).collect()
 }
 
 fn blocks(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
