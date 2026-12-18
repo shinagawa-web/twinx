@@ -94,6 +94,7 @@ fn merged(block: &Block, load: &Load) -> u8 {
     };
     match load {
         Load::Tls(ssl::Load::StreamClient { .. }) => 0,
+        Load::TlsFiles(l) if *block == Block::Stream && l.module == "proxy_" => 0,
         Load::Tls(ssl::Load::Client { load, .. }) => module(&load.module),
         Load::TlsFiles(l) if *block == Block::Http && !l.module.is_empty() => module(l.module.trim_end_matches('_')),
         _ => 1,

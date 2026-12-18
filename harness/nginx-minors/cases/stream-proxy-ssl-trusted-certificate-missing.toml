@@ -1,0 +1,12 @@
+conf = '''
+events { }
+stream {
+    server {
+        listen 8080;
+        proxy_pass 127.0.0.1:8443;
+        proxy_ssl on;
+        proxy_ssl_verify on;
+        proxy_ssl_trusted_certificate /etc/nginx/case/stream-proxy-ssl-trusted-certificate-missing/ca.pem;
+    }
+}
+'''

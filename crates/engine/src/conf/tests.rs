@@ -106,6 +106,8 @@ fn what_a_caller_without_files_or_dns_cannot_check_is_a_note() {
         ("http { geoip_country /g/c.dat; }", file("geoip_country", "/g/c.dat")),
         ("http { server { location / { proxy_ssl_password_file /t/passwords; } } }", file("proxy_ssl_password_file", "/t/passwords")),
         ("http { server { location / { grpc_pass grpcs://127.0.0.1:9000; grpc_ssl_verify on; grpc_ssl_trusted_certificate /t/ca.pem; } } }", file("grpc_ssl_trusted_certificate", "/t/ca.pem")),
+        ("stream { proxy_ssl_password_file /t/passwords; }", file("proxy_ssl_password_file", "/t/passwords")),
+        ("stream { server { listen 5432; proxy_pass 127.0.0.1:5433; proxy_ssl on; proxy_ssl_verify on; proxy_ssl_trusted_certificate /t/ca.pem; } }", file("proxy_ssl_trusted_certificate", "/t/ca.pem")),
         ("http { geoip_city /g/c.dat utf8; }", file("geoip_city", "/g/c.dat")),
         ("http { geoip_org /g/o.dat; }", file("geoip_org", "/g/o.dat")),
         ("stream { geoip_country /g/c.dat; }", file("geoip_country", "/g/c.dat")),
@@ -279,6 +281,29 @@ fn upstream_keepalive_0_is_accepted_from_1_29() {
     let block = [crate::config::Directive { name: "keepalive".into(), args: vec!["0".into()], block: None, at: "t.conf:3".into(), end: String::new() }];
     assert_eq!(with(at_minor("1.28"), || upstream::upstream_keepalive(&block).map(|k| k.is_some())), Err("invalid value \"0\" in \"keepalive\" directive in t.conf:3".into()));
     assert_eq!(with(at_minor("1.29"), || upstream::upstream_keepalive(&block).map(|k| k.is_some())), Ok(false));
+}
+
+#[test]
+fn stream_proxy_ssl_files_are_read_with_proxy_ssl_on_in_nginx_order_at_every_edge_minor() {
+    use crate::nginx_version::with;
+    let file = |directive: &str, path: &str| format!("t.conf:1: not checked: file \"{path}\" in \"{directive}\" was not given");
+    let unchecked = |minor: &str, server: &str| {
+        let (checked, notes) = with(at_minor(minor), || checked_alone(&format!("events {{ }} stream {{ server {{ listen 5432; proxy_pass 127.0.0.1:5433; {server} }} }}")));
+        (checked.err(), notes.into_iter().filter(|n| n.contains(": not checked: ")).collect::<Vec<_>>())
+    };
+    let pair = "proxy_ssl_certificate /t/c.pem; proxy_ssl_certificate_key /t/c.key;";
+    let cas = "proxy_ssl_verify on; proxy_ssl_trusted_certificate /t/ca.pem; proxy_ssl_crl /t/crl.pem;";
+    let both = vec![file("proxy_ssl_certificate", "/t/c.pem"), file("proxy_ssl_certificate_key", "/t/c.key")];
+    let all = [both.clone(), vec![file("proxy_ssl_trusted_certificate", "/t/ca.pem"), file("proxy_ssl_crl", "/t/crl.pem")]].concat();
+    for minor in ["1.18", "1.20", "1.21", "1.31"] {
+        assert_eq!(unchecked(minor, &format!("proxy_ssl on; {pair} {cas}")), (None, all.clone()), "{minor}");
+        assert_eq!(unchecked(minor, &format!("{pair} {cas}")), (None, Vec::new()), "{minor}");
+        assert_eq!(unchecked(minor, &format!("proxy_ssl on; {pair} proxy_ssl_trusted_certificate /t/ca.pem;")), (None, both.clone()), "{minor}");
+        let early = ["1.18", "1.20"].contains(&minor);
+        let (error, notes) = unchecked(minor, &format!("proxy_ssl on; proxy_ssl_ciphers NOSUCH-CIPHER; {pair}"));
+        assert!(error.as_deref().is_some_and(|e| e.contains("NOSUCH-CIPHER")), "{minor}: {error:?}");
+        assert_eq!(notes, if early { both.clone() } else { Vec::new() }, "{minor}");
+    }
 }
 
 #[test]

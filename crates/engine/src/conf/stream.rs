@@ -292,11 +292,12 @@ pub struct StreamProxyTls {
     pub ciphers: Option<String>,
     pub name: Option<Vec<crate::piece::Piece>>,
     pub verify: (bool, Option<PathBuf>, Option<PathBuf>, u64),
+    pub file_at: [String; 4],
 }
 
 impl Default for StreamProxyTls {
     fn default() -> StreamProxyTls {
-        StreamProxyTls { slot: None, reuse: true, files: (None, None, None), certificate: String::new(), vars: None, cache: None, commands: Vec::new(), server_name: false, protocols: crate::tls_names::default_protocols(), ciphers: None, name: None, verify: (false, None, None, 1) }
+        StreamProxyTls { slot: None, reuse: true, files: (None, None, None), certificate: String::new(), vars: None, cache: None, commands: Vec::new(), server_name: false, protocols: crate::tls_names::default_protocols(), ciphers: None, name: None, verify: (false, None, None, 1), file_at: Default::default() }
     }
 }
 
@@ -575,6 +576,32 @@ impl Builder<'_> {
 
     fn stream_tls_files(&mut self, load: crate::tls_files::Load) {
         self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Stream), journal::Load::TlsFiles(load)));
+    }
+
+    fn stream_proxy_files(&self, x: &StreamProxyTls, fixed: Option<(PathBuf, PathBuf)>, load: &ssl::StreamClientLoad) -> [[Option<crate::tls_files::Load>; 2]; 2] {
+        use crate::tls_files::Kind;
+        if !self.analysis || self.loading || self.host.files().complete() { return Default::default() }
+        let certificate: Vec<(Kind, PathBuf, String)> = fixed.into_iter().flat_map(|(c, k)| [(Kind::Certificate, c, x.file_at[0].clone()), (Kind::Key, k, x.file_at[1].clone())]).collect();
+        let cas: Vec<(Kind, PathBuf, String)> = if x.verify.0 && x.verify.1.is_some() {
+            [(Kind::Trusted, x.verify.1.clone(), &x.file_at[2]), (Kind::Crl, x.verify.2.clone(), &x.file_at[3])].into_iter().filter_map(|(kind, path, at)| path.map(|p| (kind, p, at.clone()))).collect()
+        } else { Vec::new() };
+        let [certificate, cas] = [certificate, cas].map(|files| (!files.is_empty()).then(|| crate::tls_files::Load { prefix: self.prefix.to_path_buf(), module: "proxy_", files, passwords: x.files.2.clone() }));
+        let client: ssl::ClientLoad = load.clone().into();
+        let reached = match ssl::planned(&client, || Ok(()), || Ok(())) {
+            Ok(_) => 2,
+            Err(_) => match ssl::planned(&client, || Err(String::new()), || Err::<(), _>(String::new())) {
+                Err(e) if e.is_empty() => match ssl::planned(&client, || Ok(()), || Err::<(), _>(String::new())) {
+                    Err(e) if e.is_empty() => 2,
+                    _ => 1,
+                },
+                _ => 0,
+            },
+        };
+        match reached {
+            2 => [[certificate, cas], [None, None]],
+            1 => [[certificate, None], [cas, None]],
+            _ => [[None, None], [certificate, cas]],
+        }
     }
 
     fn stream_tls(&mut self, load: ssl::Load) {
@@ -871,10 +898,17 @@ impl Builder<'_> {
                         Ok(pieces) => pieces,
                         Err(name) => { self.unimplemented_stream(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?; vec![crate::piece::Piece::Text(d.args[0].clone())] }
                     };
-                    if d.name == "proxy_ssl_certificate" { (p.proxy_tls.files.0, p.proxy_tls.certificate) = (Some(pieces), d.args[0].clone()) } else { p.proxy_tls.files.1 = Some(pieces) }
+                    if d.name == "proxy_ssl_certificate" { (p.proxy_tls.files.0, p.proxy_tls.certificate, p.proxy_tls.file_at[0]) = (Some(pieces), d.args[0].clone(), d.at.clone()) } else { (p.proxy_tls.files.1, p.proxy_tls.file_at[1]) = (Some(pieces), d.at.clone()) }
                     proxy_ssl.get_or_insert(p.proxy_tls.slot.is_some());
                 }
-                "proxy_ssl_password_file" => { p.proxy_tls.files.2 = Some(self.path(&d.args[0])); proxy_ssl.get_or_insert(p.proxy_tls.slot.is_some()); }
+                "proxy_ssl_password_file" => {
+                    p.proxy_tls.files.2 = Some(self.path(&d.args[0]));
+                    proxy_ssl.get_or_insert(p.proxy_tls.slot.is_some());
+                    if self.analysis && !self.loading && !self.host.files().complete() {
+                        let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), module: "proxy_", files: vec![(crate::tls_files::Kind::Password, self.path(&d.args[0]), d.at.clone())], passwords: None };
+                        self.journal.push(journal::Event::Load(journal::Phase::Directive, journal::Load::TlsFiles(load)));
+                    }
+                }
                 "proxy_ssl_certificate_cache" => {
                     let id = std::ptr::from_ref(d) as usize;
                     self.cert_caches.insert(id, ssl::cert_cache_params(&d.name, &d.args).map_err(at)?);
@@ -891,8 +925,8 @@ impl Builder<'_> {
                     let v = &mut p.proxy_tls.verify;
                     match d.name.as_str() {
                         "proxy_ssl_verify" => v.0 = flag(d).map_err(at)?,
-                        "proxy_ssl_trusted_certificate" => v.1 = (!d.args[0].is_empty()).then(|| self.path(&d.args[0])),
-                        "proxy_ssl_crl" => v.2 = (!d.args[0].is_empty()).then(|| self.path(&d.args[0])),
+                        "proxy_ssl_trusted_certificate" => (v.1, p.proxy_tls.file_at[2]) = ((!d.args[0].is_empty()).then(|| self.path(&d.args[0])), d.at.clone()),
+                        "proxy_ssl_crl" => (v.2, p.proxy_tls.file_at[3]) = ((!d.args[0].is_empty()).then(|| self.path(&d.args[0])), d.at.clone()),
                         _ => v.3 = d.args[0].parse().map_err(|_| at(format!("invalid value \"{}\" in \"{}\" directive", d.args[0], d.name)))?,
                     }
                     proxy_ssl.get_or_insert(p.proxy_tls.slot.is_some());
@@ -1019,8 +1053,11 @@ impl Builder<'_> {
         if let Some(id) = p.proxy_tls.slot.filter(|_| ctx == SSRV) {
             let x = &p.proxy_tls;
             let keyless = x.files.0.as_ref().filter(|c| !c.is_empty() && x.files.1.is_none()).map(|_| x.certificate.clone());
-            let load = ssl::StreamClientLoad { commands: x.commands.clone(), protocols: x.protocols, fixed, keyless, password: x.files.2.clone(), verify: x.verify.clone(), ciphers: x.ciphers.clone(), reuse: x.reuse, server_name: x.server_name, analyzing: self.analysis && !self.loading };
+            let load = ssl::StreamClientLoad { commands: x.commands.clone(), protocols: x.protocols, fixed: fixed.clone(), keyless, password: x.files.2.clone(), verify: x.verify.clone(), ciphers: x.ciphers.clone(), reuse: x.reuse, server_name: x.server_name, analyzing: self.analysis && !self.loading };
+            let [before, after] = self.stream_proxy_files(x, fixed, &load);
+            for files in before.into_iter().flatten() { self.stream_tls_files(files) }
             self.stream_tls(ssl::Load::StreamClient { load: Box::new(load), id });
+            for files in after.into_iter().flatten() { self.stream_tls_files(files) }
         }
         Ok(p)
     }
