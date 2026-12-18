@@ -1067,7 +1067,11 @@ pub(crate) struct Response {
     status_line: Option<Box<Box<[u8]>>>,
     pool_missing: Option<String>,
     logged: Option<u16>,
+    slices: Option<Box<Slices>>,
 }
+
+#[derive(Debug)]
+struct Slices { prefix: String, next: u64, end: u64, window: (u64, u64), etag: Option<String> }
 
 impl Response {
     fn len(&self) -> usize {
@@ -1894,6 +1898,7 @@ fn mirror(server: &Server, level: &Level, r: &Request) {
             let method = sub.method.clone();
             let (mut resp, at, done) = run_subrequest(server, &method, sub).await;
             finish_discarding(&mut resp, (at, &done)).await;
+            drain_slices(at, &done, &mut resp).await;
         });
         r.shared.mirrors.lock().unwrap().push(handle);
     }
@@ -1934,6 +1939,7 @@ async fn sub_body(server: &Server, r: &Request, (uri, target): (&str, &str), var
 async fn sub_answer(server: &Server, r: &Request, (uri, target): (&str, &str), vars: &RefCell<crate::ssi::Vars>, in_memory: bool) -> (Result<Vec<u8>, Failure>, bool, usize) {
     let (mut resp, at, done) = subrequest_at(server, r, uri, target).await;
     let limit = at.subrequest_output_buffer_size;
+    gather_slices(at, &done, &mut resp).await;
     if let Some(name) = resp.pool_missing.take().filter(|_| [200, 206].contains(&resp.status)) {
         error_log(at, &done, &format!("thread pool \"{name}\" not found"));
         return (Err(None), false, limit);
@@ -2321,27 +2327,60 @@ async fn sliced(level: &Level, r: &Request, prefix: &str) -> Response {
         Some((_, Err(()))) => return first,
         _ => None,
     };
-    let (mut at, mut body) = (start, first.bytes().to_vec());
-    let end = wanted.map_or(complete, |w| w.1);
-    if let Some((from, _)) = wanted.filter(|w| next + size <= w.0) { (next, at) = (size * (from / size), size * (from / size)); body.clear(); }
-    while next < end && r.method != "HEAD" {
-        let mut sub = subrequest_of(r, &r.uri, &r.target);
-        sub.method.clone_from(&r.method);
-        let resp = slice_at(level, &sub, prefix, next).await;
-        let Ok((done, _)) = slice_checked(level, r, &resp, (next, etag.as_deref())) else { return special(444) };
-        body.extend_from_slice(resp.bytes());
-        next = done;
+    let got = first.cached.take().map_or_else(|| std::mem::take(&mut first.body), |c| c.to_vec());
+    if r.method == "HEAD" {
+        first.body = got;
+        return first
     }
-    first.cached = None;
-    match wanted {
-        Some((from, to)) if r.method != "HEAD" => {
-            first.body = body.get((from - at) as usize..(to - at) as usize).unwrap_or_default().to_vec();
-            first.headers.push(("Content-Range".into(), format!("bytes {from}-{}/{complete}", to - 1)));
-            (first.status, first.ranges) = (206, false);
-        }
-        _ => first.body = body,
+    let end = wanted.map_or(complete, |w| w.1);
+    let mut at = start;
+    if let Some((from, _)) = wanted.filter(|w| next + size <= w.0) { (next, at) = (size * (from / size), size * (from / size)); }
+    let window = wanted.unwrap_or((at, end));
+    first.body = if at == start { windowed(got, start, window) } else { Vec::new() };
+    if let Some((from, to)) = wanted {
+        first.headers.push(("Content-Range".into(), format!("bytes {from}-{}/{complete}", to - 1)));
+        (first.status, first.ranges) = (206, false);
+    }
+    if next < end {
+        first.told = Some(Some((window.1 - window.0) as usize));
+        first.slices = Some(Box::new(Slices { prefix: prefix.to_string(), next, end, window, etag }));
     }
     first
+}
+
+fn windowed(mut got: Vec<u8>, at: u64, (lo, hi): (u64, u64)) -> Vec<u8> {
+    let len = got.len() as u64;
+    let (from, to) = (lo.saturating_sub(at).min(len) as usize, hi.saturating_sub(at).min(len) as usize);
+    got.truncate(to.max(from));
+    got.drain(..from);
+    got
+}
+
+async fn next_slice(level: &Level, r: &Request, s: &mut Slices) -> Result<Vec<u8>, ()> {
+    let mut sub = subrequest_of(r, &r.uri, &r.target);
+    sub.method.clone_from(&r.method);
+    let at = s.next;
+    let mut resp = slice_at(level, &sub, &s.prefix, at).await;
+    (s.next, _) = slice_checked(level, r, &resp, (at, s.etag.as_deref()))?;
+    let got = resp.cached.take().map_or_else(|| std::mem::take(&mut resp.body), |c| c.to_vec());
+    let piece = windowed(got, at, s.window);
+    if piece.len() as u64 == s.next.min(s.window.1).saturating_sub(at.max(s.window.0)) { Ok(piece) } else { Err(()) }
+}
+
+async fn drain_slices(level: &Level, r: &Request, resp: &mut Response) {
+    let Some(mut s) = resp.slices.take() else { return };
+    while s.next < s.end && next_slice(level, r, &mut s).await.is_ok() {}
+}
+
+async fn gather_slices(level: &Level, r: &Request, resp: &mut Response) {
+    let Some(mut s) = resp.slices.take() else { return };
+    while s.next < s.end {
+        match next_slice(level, r, &mut s).await {
+            Ok(piece) => resp.body.extend_from_slice(&piece),
+            Err(()) => { *resp = special(444); return }
+        }
+    }
+    resp.told = None;
 }
 
 fn grpc_level<'a>(level: &'a Level, r: &Request) -> Cow<'a, Level> {
@@ -3088,13 +3127,16 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     let (adding, mut subbing, including) = (adds(level, &resp), subs(level, r, &resp), ssis(level, &resp));
     let encoded = resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && !h.1.is_empty());
     let recharsets = resp.ctype.as_deref().and_then(|t| overriding(level, r, &resp.upstream).unwrap_or_else(|| destination(level, r, t))).is_some();
+    let gzipped = |resp: &Response| resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && h.1.eq_ignore_ascii_case("gzip"));
+    let plain = [200, 206].contains(&resp.status) && !adding && subbing.is_none() && !including && !recharsets && !gzips(level, &resp) && !(level.gunzip && gzipped(&resp));
+    if resp.slices.is_some() && !(plain && (resp.status == 206 || header(r, "range").is_none())) { gather_slices(level, r, &mut resp).await; }
     let unbuffered = resp.rest.as_ref().is_some_and(|rest| rest.sizes.is_err());
     let streamed_sub = subbing.is_some() && !adding && !including && unbuffered && streams(r, &resp) && !encoded && !recharsets && !gzips(level, &resp);
     if (adding || subbing.is_some() && !streamed_sub || including) && r.method != "HEAD" {
         finish(&mut resp, (level, r)).await;
         load(r, level, &mut resp);
     }
-    let gzipped = resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && h.1.eq_ignore_ascii_case("gzip"));
+    let gzipped = gzipped(&resp);
     let streams = streams(r, &resp);
     if level.gunzip && gzipped {
         resp.vary = true;
@@ -3239,7 +3281,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         let rate = if resp.unbuffered { 0 } else { r.shared.limit_rate.get().unwrap_or_else(|| size(&level.limit_rate)) };
         Pace::new(rate, size(&level.limit_rate_after), r.started.sec)
     };
-    let (written, mut bytes, mut body, trailers, data);
+    let (mut written, mut bytes, mut body, mut trailers, mut data);
     if let Some(rest) = resp.rest.take() {
         (written, (bytes, data), trailers) = Box::pin(pass(stream, rest, &mut resp, (&out, chunked), pace, (level, r), ending)).await;
         (body, cut) = (bytes.saturating_sub(head_len), resp.cut.is_some());
@@ -3250,10 +3292,28 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     } else {
         let mut tail = Vec::new();
         if chunked && body_len > 0 { tail.extend_from_slice(b"\r\n"); }
-        trailers = if chunked && !cut { ending(&resp, &mut tail) } else { Vec::new() };
+        let slices = resp.slices.take().filter(|_| r.method != "HEAD" && !silent && !headed && !cut);
+        trailers = if chunked && !cut && slices.is_none() { ending(&resp, &mut tail) } else { Vec::new() };
         (bytes, body) = (out.len() + body_len + tail.len(), body_len + if cut { out.len() - head_len + tail.len() } else { 0 });
-        written = send_watched(stream, &[&out, &resp.bytes()[..body_len], &tail], &mut { pace }, send_timeout(level)).await;
+        let mut pace = pace;
+        written = send_watched(stream, &[&out, &resp.bytes()[..body_len], &tail], &mut pace, send_timeout(level)).await;
         data = body_len;
+        if let Some(mut s) = slices.filter(|_| written) {
+            while s.next < s.end && written {
+                let Ok(piece) = next_slice(level, r, &mut s).await else { cut = true; break };
+                let (mut size, mut tail) = (Vec::new(), Vec::new());
+                in_chunk(chunked, piece.len(), &mut size, &mut tail);
+                written = send_watched(stream, &[&size, &piece, &tail], &mut pace, send_timeout(level)).await;
+                (bytes, body, data) = (bytes + size.len() + piece.len() + tail.len(), body + piece.len(), data + piece.len());
+            }
+            cut |= written && data as u64 != s.window.1 - s.window.0;
+            if written && !cut && chunked {
+                let mut tail = Vec::new();
+                trailers = ending(&resp, &mut tail);
+                written = send_watched(stream, &[&tail], &mut pace, send_timeout(level)).await;
+                bytes += tail.len();
+            }
+        }
     }
     if h2 { (bytes, body) = (bytes.min(head_len).saturating_sub("Transfer-Encoding: chunked\r\n".len()) + data + trailers.iter().map(|(n, v)| n.len() + v.len() + 4).sum::<usize>(), data); }
     if let Some(up) = resp.tunnel.take().filter(|_| written) {
@@ -3345,7 +3405,8 @@ async fn post_action(server: &Server, r: &Request, level: &Level, client: Option
     if named.is_none() { to.redirect(url.split('?').next().unwrap_or_default().to_string(), url.clone()); }
     to.set_internal();
     let found = named.map_or_else(|| located(server, &to, &to.uri), |l| (l.path.as_str(), &l.level, false));
-    answer(server, &to, Ok(()), found, client).await;
+    let (mut resp, at, last) = answer(server, &to, Ok(()), found, client).await;
+    drain_slices(at, last.as_deref().unwrap_or(&to), &mut resp).await;
 }
 
 fn not_modified(r: &Request, level: &Level, resp: &mut Response) {
@@ -10385,6 +10446,17 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let start = |h: &str| slice_start(&request(&format!("GET / HTTP/1.1\n{h}\n\n")).1);
         assert_eq!([start("Range: bytes=5-9"), start("Range: BYTES= 7-"), start("Range: bytes=-3"), start("Range: bytes=1-2,4-5")], [5, 7, 0, 0]);
         assert_eq!([start("Range: bytes=5-9\nIf-Range: \"x\""), start("Range: items=5-9"), start("X: y"), start("Range: bytes=99999999999999999999-")], [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn slice_pieces_keep_only_the_asked_window() {
+        let piece = |at, window| windowed(b"0123".to_vec(), at, window);
+        assert_eq!(piece(0, (0, 20)), b"0123");
+        assert_eq!(piece(4, (6, 14)), b"23");
+        assert_eq!(piece(12, (6, 14)), b"01");
+        assert_eq!(piece(8, (9, 10)), b"1");
+        assert_eq!(piece(16, (6, 14)), b"");
+        assert_eq!(piece(0, (6, 14)), b"");
     }
 
     #[test]
