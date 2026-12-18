@@ -2,6 +2,7 @@ use std::borrow::Cow;
 
 use crate::conf::LevelOf;
 use crate::conf::kind::Kind;
+use crate::nginx_version;
 use crate::vars::text;
 
 pub struct Head<'a> {
@@ -47,6 +48,7 @@ pub fn parse<K: Kind>(to: Head<'_>, head: &[u8], level: &LevelOf<K>, h2: bool) -
         Some((_, rest)) => {
             let (authority, path) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
             *to.host = Some(valid_host(authority).ok_or(400u16)?);
+            if path.starts_with('?') && nginx_version::before("1.19") { return Err(400); }
             if path.starts_with('/') { path.to_string() } else { format!("/{path}") }
         }
         _ => target.to_string(),
@@ -122,13 +124,115 @@ pub fn dots(path: &str) -> Option<String> {
 }
 
 pub fn valid_host(h: &str) -> Option<String> {
-    let (host, port) = if h.starts_with('[') { h.split_at(h.find(']')? + 1) } else { h.split_at(h.find(':').unwrap_or(h.len())) };
-    let port = if port.is_empty() { "" } else { port.strip_prefix(':')? };
-    let port_ok = port.is_empty() || (port.len() <= 5 && port.bytes().all(|c| c.is_ascii_digit()) && port.parse::<u32>().ok()? <= 65535);
-    let literal = host.starts_with('[');
-    let bad = |c: u8| c <= 0x20 || c == 0x7f || b"/\\@?#".contains(&c) || (!literal && (c == b'[' || c == b']'));
-    let ok = port_ok && !host.bytes().any(bad) && !host.contains("..") && !host.ends_with("].");
-    let host = host.strip_suffix('.').unwrap_or(host);
-    let ok = ok && !host.is_empty();
-    ok.then(|| host.to_ascii_lowercase())
+    let b = h.as_bytes();
+    let (mut len, dot) = if nginx_version::since("1.29") { host_end(b)? } else { host_end_before_1_29(b)? };
+    if len > 0 && dot == len - 1 { len -= 1; }
+    (len > 0).then(|| h[..len].to_ascii_lowercase())
+}
+
+fn host_end(b: &[u8]) -> Option<(usize, usize)> {
+    #[derive(PartialEq)]
+    enum State { Start, Host, Literal, End, Port }
+    let (mut len, mut dot, mut port, mut state) = (b.len(), b.len(), 0u32, State::Start);
+    let allowed = |c: u8| c.is_ascii_alphanumeric() || b"-_~!$&'()*+,;=".contains(&c);
+    for (i, &c) in b.iter().enumerate() {
+        match state {
+            State::Start if c == b'[' => state = State::Literal,
+            State::Start | State::Host => {
+                state = State::Host;
+                match c {
+                    b':' => { len = i; state = State::Port }
+                    b'.' => { if dot.wrapping_add(1) == i { return None } dot = i }
+                    b'%' => {}
+                    _ if allowed(c) => {}
+                    _ => return None,
+                }
+            }
+            State::Literal => match c {
+                b':' => {}
+                b']' => { len = i + 1; state = State::End }
+                b'.' => { if dot.wrapping_add(1) == i { return None } dot = i }
+                _ if allowed(c) => {}
+                _ => return None,
+            },
+            State::End if c == b':' => state = State::Port,
+            State::Port if c.is_ascii_digit() => {
+                port = port * 10 + u32::from(c - b'0');
+                if port > 65535 { return None }
+            }
+            State::End | State::Port => return None,
+        }
+    }
+    (state != State::Literal).then_some((len, dot))
+}
+
+fn host_end_before_1_29(b: &[u8]) -> Option<(usize, usize)> {
+    #[derive(PartialEq)]
+    enum State { Usual, Literal, Rest }
+    let (mut len, mut dot, mut state) = (b.len(), b.len(), State::Usual);
+    for (i, &c) in b.iter().enumerate() {
+        match c {
+            b'.' => { if dot.wrapping_add(1) == i { return None } dot = i }
+            b':' if state == State::Usual => { len = i; state = State::Rest }
+            b'[' if i == 0 => state = State::Literal,
+            b']' if state == State::Literal => { len = i + 1; state = State::Rest }
+            b'\0' | b'/' => return None,
+            _ if (c <= 0x20 || c == 0x7f) && nginx_version::since("1.21") => return None,
+            _ => {}
+        }
+    }
+    Some((len, dot))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nginx_version::{NginxVersion, with};
+
+    fn at<R>(minor: &str, f: impl FnOnce() -> R) -> R {
+        with(Some(NginxVersion::find(minor).unwrap()), f)
+    }
+
+    #[test]
+    fn host_control_bytes_refused_from_1_21() {
+        for bad in ["a\x01b", "a b", "a\x7fb"] {
+            assert_eq!(at("1.20", || valid_host(bad)), Some(bad.to_string()), "{bad:?}");
+            assert_eq!(at("1.21", || valid_host(bad)), None, "{bad:?}");
+        }
+        assert_eq!(at("1.20", || valid_host("a\0b")), None);
+        assert_eq!(at("1.20", || valid_host("a/b")), None);
+        assert_eq!(at("1.20", || valid_host("a..b")), None);
+    }
+
+    #[test]
+    fn host_grammar_and_port_checked_from_1_29() {
+        for bad in ["u@a", "a?b", "a#b", "a\\b", "x[::1]", "[::1].", "a:1:2", "a:1.2", "a:123456", "a:65536", "a:x"] {
+            assert!(at("1.28", || valid_host(bad)).is_some(), "{bad:?}");
+            assert_eq!(at("1.29", || valid_host(bad)), None, "{bad:?}");
+        }
+        assert_eq!(at("1.28", || valid_host("[::1")), Some("[::1".into()));
+        assert_eq!(at("1.29", || valid_host("[::1")), None);
+        assert_eq!(at("1.28", || valid_host("A.b:99999")), Some("a.b".into()));
+        assert_eq!(at("1.29", || valid_host("a:65535")), Some("a".into()));
+        assert_eq!(at("1.29", || valid_host("A.b.:")), Some("a.b".into()));
+        assert_eq!(at("1.29", || valid_host("[::1]:80")), Some("[::1]".into()));
+        assert_eq!(at("1.29", || valid_host("a%2eb")), Some("a%2eb".into()));
+        for minor in ["1.18", "1.28", "1.29"] {
+            for bad in ["", ".", "a..", "a/b"] {
+                assert_eq!(at(minor, || valid_host(bad)), None, "{minor} {bad:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn absolute_form_with_empty_path_and_query_accepted_from_1_19() {
+        let run = || {
+            let (mut method, mut uri, mut target, mut line, mut headers, mut host) = Default::default();
+            let to = Head { method: &mut method, uri: &mut uri, target: &mut target, line: &mut line, headers: &mut headers, host: &mut host };
+            let level = crate::conf::LevelOf::<crate::conf::kind::Plain>::default();
+            parse(to, b"GET http://a?x HTTP/1.0\r\n\r\n", &level, false).map(|()| (uri, target, host))
+        };
+        assert_eq!(at("1.18", run), Err(400));
+        assert_eq!(at("1.19", run), Ok(("/".to_string(), "/?x".to_string(), Some("a".to_string()))));
+    }
 }
