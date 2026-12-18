@@ -330,6 +330,7 @@ fn pkcs8_key(der: &[u8]) -> Option<Public<'_>> {
         other => match rest.iter().find(|(tag, _)| *tag == 0x81) {
             Some((_, public)) => Some(Public::Point(other, bits(public)?.into())),
             None if other == ED25519 => Some(Public::Point(ED25519, ed25519_public(private)?.into())),
+            None if other == ED448 => Some(Public::Point(ED448, ed448_public(private)?.into())),
             None => None,
         },
     }
@@ -412,6 +413,12 @@ pub fn weak_dhparam(bytes: &[u8]) -> Option<&'static str> {
     let fields = sequence(&der)?;
     let [(0x02, p), ..] = fields.as_slice() else { return None };
     (!modulus_strong(modulus_bits(integer(p)))).then(|| if since("1.25") { "error:0A00018A:SSL routines::dh key too small" } else { "error:1408518A:SSL routines:ssl3_ctx_ctrl:dh key too small" })
+}
+
+fn ed448_public(private: &[u8]) -> Option<Vec<u8>> {
+    let (0x04, seed, _) = tlv(private)? else { return None };
+    let seed = ed448_goldilocks::SecretKey::try_from(seed).ok()?;
+    Some(ed448_goldilocks::SigningKey::from(&seed).verifying_key().to_bytes().to_vec())
 }
 
 #[cfg(test)]
@@ -525,6 +532,28 @@ QW+wC2QBkgpCQz0tiQp6WcjKm7XKOF5IomVXodudYbYpDZmut5/t5DtG+/C5DQo=
 ";
     const ED_KEY: &str = "-----BEGIN PRIVATE KEY-----
 MC4CAQAwBQYDK2VwBCIEIHIUh9l5qb28I852+3Dp6OUK3Z9dmDuTy3WogwIriSJQ
+-----END PRIVATE KEY-----
+";
+
+    const ED448_CERT: &str = "-----BEGIN CERTIFICATE-----
+MIIBZjCB56ADAgECAhQM9x8h5wABJmG6OgjM3FcRnKxZfTAFBgMrZXEwFDESMBAG
+A1UEAwwJbG9jYWxob3N0MB4XDTI2MTIxODExMDM0NloXDTM2MTIxNTExMDM0Nlow
+FDESMBAGA1UEAwwJbG9jYWxob3N0MEMwBQYDK2VxAzoAvpTZQ3mGVZsb97mTxFwW
+HGsGSo8ATAAXYV6jzKNIp0ZK7FcWAofkuSTi0H9LWNPQjKgJYEaSU4kAozIwMDAd
+BgNVHQ4EFgQUzU275knG0F5dBAFyImnWsmiKOdcwDwYDVR0TAQH/BAUwAwEB/zAF
+BgMrZXEDcwCtXsWEAPkFqEB6vwcYzA/vGlyAmss9QcIKn6qIa8JHJZeB6GPqqjOH
+8sntP3g5GqaNjA49LXAuOABnMrW/kKzSSRQSxuLPlqPBFA7yjOQfRbTwJl8Xi2og
++lpOfo0p+cmMc77Jiob0nSe485c3Qft4DgA=
+-----END CERTIFICATE-----
+";
+    const ED448_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MEcCAQAwBQYDK2VxBDsEOSsYnimM224o4SWh6fJ1B7kSPtaXbKlxoErod4OBxQlz
+3lbIYCic5gylkg+KFhsye0HTEuiyQhN1rw==
+-----END PRIVATE KEY-----
+";
+    const ED448_OTHER_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MEcCAQAwBQYDK2VxBDsEOeA3vGGae4qp681bU530cRwG5S4XvuLfbnQ8dPKK7uB0
+lGw+DqrIZ9Kj5jSagXEKKOfPw4P/fHIhVA==
 -----END PRIVATE KEY-----
 ";
 
@@ -654,6 +683,14 @@ OfAYpYz4EPd/tye6KhptveyRzV3hvozxjH3+R9QHlA8=
         assert_eq!(compared("1.24", ED_SEEDED_CERT, ED_OTHER_SEED), OLD);
         assert_eq!(compared("1.28", ED_SEEDED_CERT, ED_OTHER_SEED), NEW);
         assert_eq!(compared("1.28", RSA_CERT, ED_SEED), None);
+    }
+
+    #[test]
+    fn ed448_keys_without_the_public_key_are_derived_from_the_seed() {
+        assert_eq!(compared("1.24", ED448_CERT, ED448_KEY), None);
+        assert_eq!(compared("1.24", ED448_CERT, ED448_OTHER_KEY), OLD);
+        assert_eq!(compared("1.28", ED448_CERT, ED448_OTHER_KEY), NEW);
+        assert_eq!(compared("1.28", RSA_CERT, ED448_KEY), None);
     }
 
     #[test]
@@ -1156,6 +1193,7 @@ uTVqgpAt/O/jPUfy/iaQEUKslkZtougwbttp+w==
         assert_eq!(weak("1.31", RSA_1536), Some(("SSL_CTX_use_certificate", "error:0A00018F:SSL routines::ee key too small")));
         assert_eq!(weak("1.24", RSA_CERT), Some(("SSL_CTX_use_certificate", "error:140AB18F:SSL routines:SSL_CTX_use_certificate:ee key too small")));
         assert_eq!(weak("1.25", P224), None);
+        assert_eq!(weak("1.25", ED448_CERT), None);
     }
 
     #[test]

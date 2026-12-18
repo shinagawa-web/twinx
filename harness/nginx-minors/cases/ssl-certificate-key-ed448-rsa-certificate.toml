@@ -1,0 +1,18 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /etc/nginx/case/ssl-certificate-key-ed448-rsa-certificate/key.pem;
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/ssl-certificate-key-ed448-rsa-certificate/key.pem" = '''
+-----BEGIN PRIVATE KEY-----
+MEcCAQAwBQYDK2VxBDsEOSsYnimM224o4SWh6fJ1B7kSPtaXbKlxoErod4OBxQlz
+3lbIYCic5gylkg+KFhsye0HTEuiyQhN1rw==
+-----END PRIVATE KEY-----
+'''

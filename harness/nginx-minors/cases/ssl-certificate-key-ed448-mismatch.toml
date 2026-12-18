@@ -1,0 +1,30 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /etc/nginx/case/ssl-certificate-key-ed448-mismatch/cert.pem;
+        ssl_certificate_key /etc/nginx/case/ssl-certificate-key-ed448-mismatch/key.pem;
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/ssl-certificate-key-ed448-mismatch/cert.pem" = '''
+-----BEGIN CERTIFICATE-----
+MIIBZjCB56ADAgECAhQM9x8h5wABJmG6OgjM3FcRnKxZfTAFBgMrZXEwFDESMBAG
+A1UEAwwJbG9jYWxob3N0MB4XDTI2MTIxODExMDM0NloXDTM2MTIxNTExMDM0Nlow
+FDESMBAGA1UEAwwJbG9jYWxob3N0MEMwBQYDK2VxAzoAvpTZQ3mGVZsb97mTxFwW
+HGsGSo8ATAAXYV6jzKNIp0ZK7FcWAofkuSTi0H9LWNPQjKgJYEaSU4kAozIwMDAd
+BgNVHQ4EFgQUzU275knG0F5dBAFyImnWsmiKOdcwDwYDVR0TAQH/BAUwAwEB/zAF
+BgMrZXEDcwCtXsWEAPkFqEB6vwcYzA/vGlyAmss9QcIKn6qIa8JHJZeB6GPqqjOH
+8sntP3g5GqaNjA49LXAuOABnMrW/kKzSSRQSxuLPlqPBFA7yjOQfRbTwJl8Xi2og
++lpOfo0p+cmMc77Jiob0nSe485c3Qft4DgA=
+-----END CERTIFICATE-----
+'''
+"/etc/nginx/case/ssl-certificate-key-ed448-mismatch/key.pem" = '''
+-----BEGIN PRIVATE KEY-----
+MEcCAQAwBQYDK2VxBDsEOeA3vGGae4qp681bU530cRwG5S4XvuLfbnQ8dPKK7uB0
+lGw+DqrIZ9Kj5jSagXEKKOfPw4P/fHIhVA==
+-----END PRIVATE KEY-----
+'''

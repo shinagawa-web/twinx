@@ -11,6 +11,7 @@ camellia = "0.2"
 cbc = "0.2"
 des = "0.9"
 ed25519-dalek = { version = "2", default-features = false }
+ed448-goldilocks = { version = "=0.14.0-pre.15", default-features = false, features = ["signing"] }
 md5 = { package = "md-5", version = "0.10", default-features = false }
 p256 = { version = "0.14", default-features = false, features = ["arithmetic"] }
 p384 = { version = "0.14", default-features = false, features = ["arithmetic"] }
