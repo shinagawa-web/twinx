@@ -1,0 +1,74 @@
+name: bench-releases
+
+on:
+  workflow_dispatch:
+    inputs:
+      first:
+        description: A twinx release tag, measured as the base
+        default: v0.6.0
+      second:
+        description: Another twinx release tag; the latest release when empty
+        required: false
+      rounds:
+        description: Rounds of every scenario for each binary, alternating which goes first
+        default: "3"
+      seconds:
+        description: Seconds of load in each scenario of a round
+        default: "8"
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install wrk and nginx for the upstream
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q wrk nginx
+          sudo systemctl stop nginx || true
+
+      - name: Download both release binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FIRST: ${{ inputs.first }}
+          SECOND: ${{ inputs.second }}
+        run: |
+          [ -n "$SECOND" ] || SECOND=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName -q .tagName)
+          version='^v[0-9]+\.[0-9]+\.[0-9]+$'
+          for tag in "$FIRST" "$SECOND"; do
+            [[ "$tag" =~ $version ]] || { echo "not a version tag: $tag"; exit 2; }
+            mkdir -p "bin/$tag"
+            gh release download "$tag" -R "$GITHUB_REPOSITORY" -D "bin/$tag" -p "twinx-$tag-x86_64-linux-gnu" -p SHA256SUMS
+            (cd "bin/$tag" && sha256sum --check --ignore-missing SHA256SUMS)
+            chmod +x "bin/$tag/twinx-$tag-x86_64-linux-gnu"
+          done
+          echo "FIRST=$FIRST" >> "$GITHUB_ENV"
+          echo "SECOND=$SECOND" >> "$GITHUB_ENV"
+
+      - name: Measure
+        env:
+          ROUNDS: ${{ inputs.rounds }}
+          SECONDS_EACH: ${{ inputs.seconds }}
+        run: |
+          [[ "$ROUNDS" =~ ^[1-9][0-9]?$ && "$SECONDS_EACH" =~ ^[1-9][0-9]?$ ]] || { echo "rounds and seconds take 1 to 99"; exit 2; }
+          mkdir -p "$RUNNER_TEMP/bench"
+          WORK=$RUNNER_TEMP/bench bench/run.sh \
+            "$FIRST=$PWD/bin/$FIRST/twinx-$FIRST-x86_64-linux-gnu" \
+            "$SECOND=$PWD/bin/$SECOND/twinx-$SECOND-x86_64-linux-gnu" \
+            "$ROUNDS" "$SECONDS_EACH" | tee summary.md
+          sed -n '/^## /,$p' summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: bench-releases
+          path: |
+            ${{ runner.temp }}/bench/results.jsonl
+            ${{ runner.temp }}/bench/logs/

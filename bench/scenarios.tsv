@@ -1,0 +1,4 @@
+static 1 KiB, keepalive	64	/small.html	
+static 1 MiB, keepalive	16	/1m.bin	
+proxy_pass, upstream keepalive	64	/proxy/	
+static 1 KiB, new connection each	64	/small.html	Connection: close
