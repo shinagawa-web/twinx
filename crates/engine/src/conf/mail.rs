@@ -129,6 +129,19 @@ impl Builder<'_> {
                 }
                 if let Some(e) = keyless.is_none().then(|| super::ssl::verify_client_missing_ca(l.verify, l.client_certificate.is_some(), l.trusted_certificate.is_some())).flatten() { return Err(e.into()) }
             }
+            let triggered = ssl_at.is_some() || starttls.is_some() || ssl_on.is_some();
+            if triggered && self.analysis && !self.loading && !self.host.files().complete() && !l.certificates.is_empty() && l.keys.len() >= l.certificates.len() {
+                use crate::tls_files::Kind;
+                let given = |name: &str| inner.iter().rfind(|e| e.name == name).or_else(|| block.iter().rfind(|e| e.name == name)).map_or(d.at.as_str(), |e| e.at.as_str()).to_string();
+                let mut files = Vec::new();
+                for ((cert, _), key) in l.certificates.iter().zip(&l.keys) {
+                    files.extend([(Kind::Certificate, cert.clone(), given("ssl_certificate")), (Kind::Key, key.clone(), given("ssl_certificate_key"))]);
+                }
+                files.extend(l.dhparam.iter().map(|f| (Kind::Dhparam, f.clone(), given("ssl_dhparam"))));
+                files.extend(l.ticket_keys.iter().map(|f| (Kind::TicketKey, f.clone(), given("ssl_session_ticket_key"))));
+                let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), files };
+                self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Mail), journal::Load::TlsFiles(load)));
+            }
             if !l.certificates.is_empty() && (ssl_at.is_some() || starttls.is_some() || ssl_on.is_some()) && (!self.analysis || self.loading) {
                 let keys = &l.keys;
                 let files: Vec<(PathBuf, PathBuf)> = l.certificates.iter().zip(keys).map(|(c, k)| (c.0.clone(), k.clone())).collect();
@@ -208,7 +221,13 @@ impl Builder<'_> {
                 }
                 "ssl_verify_client" => l.verify = verify_client(&d.args[0]).map_err(at)?,
                 "ssl_client_certificate" => l.client_certificate = Some(self.path(&d.args[0])),
-                "ssl_password_file" => l.password_file = Some(self.path(&d.args[0])),
+                "ssl_password_file" => {
+                    l.password_file = Some(self.path(&d.args[0]));
+                    if self.analysis && !self.loading && !self.host.files().complete() {
+                        let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), files: vec![(crate::tls_files::Kind::Password, self.path(&d.args[0]), d.at.clone())] };
+                        self.journal.push(journal::Event::Load(journal::Phase::Directive, journal::Load::TlsFiles(load)));
+                    }
+                }
                 "ssl_protocols" => l.protocols = protocols_at(&block[..i], d, &mut self.obsolete).map_err(at)?,
                 "ssl_ciphers" => l.ciphers = Some((d.args[0].clone(), d.at.clone())),
                 "ssl_prefer_server_ciphers" => l.prefer = flag(d).map_err(at)?,

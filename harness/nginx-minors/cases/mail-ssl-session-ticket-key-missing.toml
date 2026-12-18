@@ -1,0 +1,14 @@
+conf = '''
+events { }
+mail {
+    auth_http 127.0.0.1:9000;
+    server {
+        listen 1993 ssl;
+        protocol imap;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        ssl_session_tickets off;
+        ssl_session_ticket_key /etc/nginx/case/mail-ssl-session-ticket-key-missing/ticket.key;
+    }
+}
+'''
