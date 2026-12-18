@@ -1,4 +1,3 @@
-differs = ["1.18"]
 conf = '''
 events { }
 http {
