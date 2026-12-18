@@ -219,7 +219,7 @@ fn stream_next_upstream_is_on_by_default_and_set_per_server() {
     let c = build_text("stream { upstream u { server 127.0.0.1:9002; } proxy_next_upstream_tries 2; server { listen 9000; proxy_pass u; proxy_next_upstream off; proxy_next_upstream_timeout 3s; } server { listen 9001; proxy_pass u; } }").unwrap();
     let next = |i: usize| (c.stream[i].next_upstream, c.stream[i].next_upstream_tries, c.stream[i].next_upstream_timeout);
     assert_eq!((next(0), next(1)), ((false, 2, Duration::from_secs(3)), (true, 2, Duration::ZERO)));
-    assert!(build_text("stream { server { listen 9000; proxy_pass 127.0.0.1:1; proxy_next_upstream_tries x; } }").unwrap_err().starts_with("invalid number"));
+    assert!(build_text("stream { server { listen 9000; proxy_pass 127.0.0.1:1; proxy_next_upstream_tries x; } }").unwrap_err().starts_with("\"proxy_next_upstream_tries\" directive invalid number"));
     let c = build_text("stream { proxy_ssl on; server { listen 9000; proxy_pass 127.0.0.1:1; } server { listen 9001; proxy_pass 127.0.0.1:1; proxy_ssl off; } }").unwrap();
     assert_eq!((c.stream[0].proxy_ssl.is_some(), c.stream[1].proxy_ssl.is_some()), (true, false));
     let c = build_text("stream { proxy_ssl on; proxy_ssl_session_reuse off; ssl_session_cache builtin; server { listen 9000; proxy_pass 127.0.0.1:1; } server { listen 9001; proxy_pass 127.0.0.1:1; proxy_ssl_session_reuse on; ssl_session_cache off; } }").unwrap();

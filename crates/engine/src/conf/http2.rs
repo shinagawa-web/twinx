@@ -77,7 +77,7 @@ impl Builder<'_> {
             }
             "http2_chunk_size" => level.http2_chunk_size = Some(size(&d.args[0]).map_err(at)?).filter(|&n| n > 0).ok_or_else(|| at("the http2 chunk size cannot be zero".into()))?,
             "http2_body_preread_size" => level.http2_body_preread_size = size(&d.args[0]).map_err(at)?.try_into().ok().filter(|&n| n < 1 << 31).ok_or_else(|| at("value is too large".into()))?,
-            "http2_max_concurrent_streams" => level.http2_max_concurrent_streams = crate::units::num(&d.args[0]).map_err(|()| at("invalid number".into()))?,
+            "http2_max_concurrent_streams" => level.http2_max_concurrent_streams = crate::units::num(&d.args[0]).map_err(|()| at(format!("\"{}\" directive invalid number", d.name)))?,
             n if n.starts_with("spdy_") => self.obsolete.push(format!("invalid directive \"{n}\": ngx_http_spdy_module was superseded by ngx_http_v2_module in {}", d.at)),
             _ => return Ok(false),
         }

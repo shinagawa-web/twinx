@@ -57,10 +57,10 @@ fn create(of: &Userid, r: &Request, ctx: &mut Ctx) {
     });
     let now = crate::clock::seconds() as u32;
     ctx.set = Some(if of.enable == Enable::V1 {
-        [of.service.unwrap_or(0), now, start, V1.fetch_add(0x100, Ordering::Relaxed)]
+        [of.service.unwrap_or(0) as u32, now, start, V1.fetch_add(0x100, Ordering::Relaxed)]
     } else {
         let service = match (of.service, r.local.ip()) {
-            (Some(s), _) => s.to_be(),
+            (Some(s), _) => (s as u32).to_be(),
             (None, _) if crate::unix::is(&r.local) => 0,
             (None, std::net::IpAddr::V4(a)) => u32::from_ne_bytes(a.octets()),
             (None, std::net::IpAddr::V6(a)) => u32::from_ne_bytes(a.octets()[12..].try_into().unwrap()),

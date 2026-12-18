@@ -12,9 +12,3 @@ http {
     }
 }
 '''
-
-[[request]]
-path = "/pick"
-
-[[request]]
-path = "/other"

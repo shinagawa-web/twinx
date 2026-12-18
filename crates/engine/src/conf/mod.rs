@@ -669,7 +669,7 @@ pub struct MailLevel {
     pub client_certificate: Option<PathBuf>,
     pub trusted_certificate: Option<PathBuf>,
     pub pass_client_cert: bool,
-    pub max_errors: u32,
+    pub max_errors: u64,
     pub proxy_timeout: Duration,
     pub pass_error_message: bool,
     pub error_log: Option<Vec<log::ErrorPlain>>,
@@ -903,7 +903,7 @@ pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut
             "debug_points" if ["stop", "abort"].iter().any(|v| v.eq_ignore_ascii_case(&d.args[0])) => {}
             "debug_points" => return Err(format!("invalid value \"{}\" in {}", d.args[0], d.at)),
             "pcre_jit" => _ = flag(d).map_err(|e| format!("{e} in {}", d.at))?,
-            "worker_rlimit_nofile" => config.rlimit_nofile = Some(crate::units::num(&d.args[0]).map_err(|()| format!("invalid number in {}", d.at))?),
+            "worker_rlimit_nofile" => config.rlimit_nofile = Some(crate::units::num(&d.args[0]).map_err(|()| format!("\"{}\" directive invalid number in {}", d.name, d.at))?),
             "worker_processes" if d.args[0] == "auto" => config.workers = b.host.cpus(),
             "worker_processes" => config.workers = d.args[0].parse::<u32>().map_err(|_| format!("invalid value \"{}\" in \"worker_processes\" directive in {}", d.args[0], d.at))? as usize,
             "worker_cpu_affinity" => {

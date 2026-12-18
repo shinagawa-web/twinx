@@ -241,7 +241,7 @@ impl Builder<'_> {
             "proxy_cache_lock" => level.proxy_cache_lock = flag(d).map_err(at)?,
             "proxy_cache_lock_timeout" => level.proxy_cache_lock_timeout = millis(&d.args[0]).map_err(at)?,
             "proxy_cache_lock_age" => level.proxy_cache_lock_age = millis(&d.args[0]).map_err(at)?,
-            "proxy_cache_min_uses" | "fastcgi_cache_min_uses" | "scgi_cache_min_uses" | "uwsgi_cache_min_uses" => *match d.name.as_str() { "proxy_cache_min_uses" => &mut level.proxy_cache_min_uses, "scgi_cache_min_uses" => &mut level.scgi_cache_min_uses, "uwsgi_cache_min_uses" => &mut level.uwsgi_cache_min_uses, _ => &mut level.fastcgi_cache_min_uses } = crate::units::num(&d.args[0]).map_err(|()| at("invalid number".into()))?,
+            "proxy_cache_min_uses" | "fastcgi_cache_min_uses" | "scgi_cache_min_uses" | "uwsgi_cache_min_uses" => *match d.name.as_str() { "proxy_cache_min_uses" => &mut level.proxy_cache_min_uses, "scgi_cache_min_uses" => &mut level.scgi_cache_min_uses, "uwsgi_cache_min_uses" => &mut level.uwsgi_cache_min_uses, _ => &mut level.fastcgi_cache_min_uses } = crate::units::num(&d.args[0]).map_err(|()| at(format!("\"{}\" directive invalid number", d.name)))?,
             "proxy_cache_max_range_offset" => level.proxy_cache_max_range_offset = Some(offset(&d.args[0]).map_err(|_| invalid())?),
             "proxy_cache_use_stale" => {
                 level.proxy_cache_use_stale = bitmask::chosen(&d.name, &d.args).map_err(at)?;

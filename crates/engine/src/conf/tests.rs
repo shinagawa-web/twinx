@@ -29,6 +29,13 @@ fn a_server_without_listen_takes_port_8000_when_not_root() {
 }
 
 #[test]
+fn the_last_stream_geo_map_or_split_clients_defines_a_name() {
+    let main = crate::config::parse("events { }\nstream { geo $Pick { default geo; } map $remote_addr $pick { default map; } split_clients $remote_addr $other { * split; } geo $OTHER { default geo; } map $remote_addr $other { default map; } server { listen 5432; return $pick$other; } }\n", Path::new("t.conf"), &NO_FILES).unwrap();
+    let read = read(&main, Path::new("/p"), &Literals, None).unwrap_or_else(|r| panic!("{}", r.error));
+    assert_eq!(format!("{:?}", read.stream_maps), r#"["pick", "other"]"#);
+}
+
+#[test]
 fn passes_are_recorded_by_directive() {
     let mut b = Builder { prefix: Path::new("/p"), host: &Literals, analysis: false, loading: false, unread: Vec::new(), partial: Vec::new(), notes: Default::default(), formats: HashMap::new(), format_names: HashMap::new(), logs: Default::default(), upstreams: HashMap::new(), upstream_names: HashMap::from([("grp".into(), "grp".into())]), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: "/l/".into(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_logs: Default::default(), stream_maps: Vec::new(), stream_tables: Default::default(), stream_groups: Vec::new(), stream_group_names: HashMap::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), mails: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), clients: Vec::new(), stream_clients: 0, names: crate::vars::Names::default(), set: Vec::new(), skips: Skips::new(), geoip: None, journal: Vec::new(), thread_pools: Vec::new(), later: Later::default(), raised_at_http_end: None, unknown_zones: Vec::new(), ssl_on_in_http: false };
     b.upstreams.insert("grp".into(), upstream::HttpUpstream::default());
@@ -495,7 +502,7 @@ fn tunnel_is_checked_from_1_31() {
     assert!(error("1.31", &http("tunnel_read_timeout soon;")).is_some());
     assert_eq!(error("1.31", &http("tunnel_next_upstream error timeout; tunnel_next_upstream off;")), None);
     assert_eq!(error("1.31", &http("tunnel_next_upstream http_502;")), Some("invalid value \"http_502\" in t.conf:1".into()));
-    assert_eq!(error("1.31", &http("tunnel_next_upstream_tries x;")), Some("invalid number in t.conf:1".into()));
+    assert_eq!(error("1.31", &http("tunnel_next_upstream_tries x;")), Some("\"tunnel_next_upstream_tries\" directive invalid number in t.conf:1".into()));
     assert_eq!(error("1.31", &http("tunnel_buffer_size 0;")), Some("\"tunnel_buffer_size\" directive value must be nonzero in t.conf:1".into()));
     assert_eq!(error("1.31", &http("tunnel_buffer_size 8k; tunnel_socket_rcvbuf 64k; tunnel_socket_sndbuf 64k; tunnel_socket_keepalive on; tunnel_bind 127.0.0.1;")), None);
     assert!(error("1.31", &http("tunnel_socket_keepalive maybe;")).is_some());

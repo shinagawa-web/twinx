@@ -367,8 +367,8 @@ fn http3_and_quic_options_are_inherited_by_servers() {
     assert!(!build_text("http { server { } }").unwrap().servers[0].level.quic_gso);
     for (conf, err) in [
         ("http3 yes;", "invalid value \"yes\" in \"http3\" directive, it must be \"on\" or \"off\" in t.conf:1"),
-        ("http3_max_concurrent_streams x;", "invalid number in t.conf:1"),
-        ("quic_active_connection_id_limit x;", "invalid number in t.conf:1"),
+        ("http3_max_concurrent_streams x;", "\"http3_max_concurrent_streams\" directive invalid number in t.conf:1"),
+        ("quic_active_connection_id_limit x;", "\"quic_active_connection_id_limit\" directive invalid number in t.conf:1"),
         ("quic_gso on; quic_gso on;", "\"quic_gso\" directive is duplicate in t.conf:1"),
         ("quic_gso yes;", "invalid value \"yes\" in \"quic_gso\" directive, it must be \"on\" or \"off\" in t.conf:1"),
         ("server { location / { http3_hq on; } }", "\"http3_hq\" directive is not allowed here in t.conf:1"),

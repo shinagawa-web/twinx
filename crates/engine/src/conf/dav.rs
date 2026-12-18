@@ -17,7 +17,7 @@ impl Builder<'_> {
             })?,
             "dav_access" => level.dav_access = crate::dav::access(&d.args).map_err(at)?,
             "create_full_put_path" => level.create_full_put_path = flag(d).map_err(at)?,
-            "min_delete_depth" => level.min_delete_depth = crate::units::num(&d.args[0]).map_err(|()| at(format!("invalid number \"{}\"", d.args[0])))?,
+            "min_delete_depth" => level.min_delete_depth = crate::units::num(&d.args[0]).map_err(|()| at(format!("\"{}\" directive invalid number", d.name)))?,
             _ => return Ok(false),
         }
         Ok(true)

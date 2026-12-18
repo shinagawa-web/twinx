@@ -1,0 +1,11 @@
+conf = '''
+events { }
+mail {
+    auth_http 127.0.0.1:1;
+    max_errors 9223372036854775808;
+    server {
+        listen 2525;
+        protocol smtp;
+    }
+}
+'''

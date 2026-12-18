@@ -203,7 +203,7 @@ impl Builder<'_> {
             "fastcgi_ignore_client_abort" => level.fastcgi_ignore_client_abort = flag(d).map_err(at)?,
             "fastcgi_bind" => level.fastcgi_bind = proxy_bind(&self.names, &d.args).map_err(at)?,
             "grpc_bind" => level.grpc_bind = proxy_bind(&self.names, &d.args).map_err(at)?,
-            "fastcgi_next_upstream_tries" => level.fastcgi_next_upstream_tries = crate::units::num(&d.args[0]).map_err(|()| at("invalid number".into()))?,
+            "fastcgi_next_upstream_tries" => level.fastcgi_next_upstream_tries = crate::units::num(&d.args[0]).map_err(|()| at(format!("\"{}\" directive invalid number", d.name)))?,
             "fastcgi_next_upstream_timeout" => level.fastcgi_next_upstream_timeout = millis(&d.args[0]).map_err(at)?,
             "fastcgi_send_timeout" => level.fastcgi_send_timeout = millis(&d.args[0]).map_err(at)?,
             "fastcgi_connect_timeout" => level.fastcgi_connect_timeout = millis(&d.args[0]).map_err(at)?,
@@ -286,7 +286,7 @@ impl Builder<'_> {
             "memcached_connect_timeout" => level.memcached_timeouts[0] = millis(&d.args[0]).map_err(at)?,
             "memcached_send_timeout" => level.memcached_timeouts[1] = millis(&d.args[0]).map_err(at)?,
             "memcached_read_timeout" => level.memcached_timeouts[2] = millis(&d.args[0]).map_err(at)?,
-            "memcached_next_upstream_tries" => level.memcached_next_upstream_tries = crate::units::num(&d.args[0]).map_err(|()| at("invalid number".into()))?,
+            "memcached_next_upstream_tries" => level.memcached_next_upstream_tries = crate::units::num(&d.args[0]).map_err(|()| at(format!("\"{}\" directive invalid number", d.name)))?,
             "memcached_next_upstream_timeout" => level.memcached_next_upstream_timeout = millis(&d.args[0]).map_err(at)?,
             "memcached_gzip_flag" => level.memcached_gzip_flag = d.args[0].parse().map_err(|_| invalid())?,
             "memcached_next_upstream" => {
@@ -298,17 +298,17 @@ impl Builder<'_> {
             "scgi_next_upstream" | "uwsgi_next_upstream" => {
                 (if d.name == "uwsgi_next_upstream" { &mut level.uwsgi_next_upstream } else { &mut level.scgi_next_upstream }).0 = bitmask::chosen(&d.name, &d.args).map_err(at)?;
             }
-            "uwsgi_next_upstream_tries" => level.uwsgi_next_upstream.1 = crate::units::num(&d.args[0]).map_err(|()| at("invalid number".into()))?,
+            "uwsgi_next_upstream_tries" => level.uwsgi_next_upstream.1 = crate::units::num(&d.args[0]).map_err(|()| at(format!("\"{}\" directive invalid number", d.name)))?,
             "uwsgi_next_upstream_timeout" => level.uwsgi_next_upstream.2 = millis(&d.args[0]).map_err(at)?,
             "uwsgi_bind" => level.uwsgi_bind = proxy_bind(&self.names, &d.args).map_err(at)?,
             "uwsgi_socket_keepalive" => level.uwsgi_socket_keepalive = flag(d).map_err(at)?,
             "uwsgi_connect_timeout" | "uwsgi_read_timeout" | "uwsgi_send_timeout" => level.uwsgi_timeouts[["uwsgi_connect_timeout", "uwsgi_read_timeout", "uwsgi_send_timeout"].iter().position(|n| *n == d.name).unwrap_or(0)] = millis(&d.args[0]).map_err(at)?,
-            "scgi_next_upstream_tries" => level.scgi_next_upstream.1 = crate::units::num(&d.args[0]).map_err(|()| at("invalid number".into()))?,
+            "scgi_next_upstream_tries" => level.scgi_next_upstream.1 = crate::units::num(&d.args[0]).map_err(|()| at(format!("\"{}\" directive invalid number", d.name)))?,
             "scgi_next_upstream_timeout" => level.scgi_next_upstream.2 = millis(&d.args[0]).map_err(at)?,
             "scgi_bind" => level.scgi_bind = proxy_bind(&self.names, &d.args).map_err(at)?,
             "scgi_socket_keepalive" => level.scgi_socket_keepalive = flag(d).map_err(at)?,
             "scgi_connect_timeout" | "scgi_read_timeout" | "scgi_send_timeout" => level.scgi_timeouts[["scgi_connect_timeout", "scgi_read_timeout", "scgi_send_timeout"].iter().position(|n| *n == d.name).unwrap_or(0)] = millis(&d.args[0]).map_err(at)?,
-            "grpc_next_upstream_tries" => level.grpc_next_upstream.1 = crate::units::num(&d.args[0]).map_err(|()| at("invalid number".into()))?,
+            "grpc_next_upstream_tries" => level.grpc_next_upstream.1 = crate::units::num(&d.args[0]).map_err(|()| at(format!("\"{}\" directive invalid number", d.name)))?,
             "grpc_next_upstream_timeout" => level.grpc_next_upstream.2 = millis(&d.args[0]).map_err(at)?,
             "grpc_intercept_errors" => level.grpc_intercept_errors = flag(d).map_err(at)?,
             "fastcgi_hide_header" => fastcgi_hidden.get_or_insert_default().push(d.args[0].to_ascii_lowercase()),
@@ -339,7 +339,7 @@ impl Builder<'_> {
                     "tunnel_bind" => { proxy_bind(&self.names, &d.args).map_err(at)?; }
                     "tunnel_buffer_size" | "tunnel_socket_rcvbuf" | "tunnel_socket_sndbuf" => { size(&d.args[0]).map_err(|_| invalid())?; }
                     "tunnel_next_upstream" => { bitmask::chosen(&d.name, &d.args).map_err(at)?; }
-                    "tunnel_next_upstream_tries" => { crate::units::num(&d.args[0]).map_err(|()| at("invalid number".into()))?; }
+                    "tunnel_next_upstream_tries" => { crate::units::num(&d.args[0]).map_err(|()| at(format!("\"{}\" directive invalid number", d.name)))?; }
                     "tunnel_socket_keepalive" => { flag(d).map_err(at)?; }
                     _ => { millis(&d.args[0]).map_err(at)?; }
                 }

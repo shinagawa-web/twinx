@@ -6,7 +6,7 @@ pub enum Enable { #[default] Off, Log, V1, On }
 #[derive(Debug, Clone, PartialEq)]
 pub struct Userid {
     pub enable: Enable,
-    pub service: Option<u32>,
+    pub service: Option<u64>,
     pub name: String,
     pub domain: String,
     pub path: String,
@@ -29,7 +29,7 @@ impl Userid {
         let value = args[0].as_str();
         match name {
             "userid" => self.enable = crate::units::word(value, &[("off", Enable::Off), ("on", Enable::On), ("v1", Enable::V1), ("log", Enable::Log)])?,
-            "userid_service" => self.service = Some(value.parse().map_err(|_| "\"userid_service\" directive invalid number".to_string())?),
+            "userid_service" => self.service = Some(crate::units::num(value).map_err(|()| "\"userid_service\" directive invalid number".to_string())?),
             "userid_name" => self.name = value.to_string(),
             "userid_domain" => self.domain = if value == "none" { String::new() } else { format!("; domain={value}") },
             "userid_path" => self.path = format!("; path={value}"),

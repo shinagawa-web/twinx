@@ -13,7 +13,7 @@ pub struct MailServer {
     pub ssl: Vec<SocketAddr>,
     pub verify: u8,
     pub pass_client_cert: bool,
-    pub max_errors: u32,
+    pub max_errors: u64,
     pub timeout: Duration,
     pub proxy_timeout: Duration,
     pub auth_http: Option<crate::mail::AuthHttp>,
@@ -263,7 +263,7 @@ impl Builder<'_> {
                 "ssl_verify_depth" => l.depth = Some(&d.args[0]).filter(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit())).and_then(|v| v.parse::<i64>().ok()).and_then(|n| u64::try_from(n).ok()).ok_or_else(|| at(format!("\"{}\" directive invalid number", d.name)))?,
                 "proxy" => { flag(d).map_err(at)?; }
                 "auth_http_pass_client_cert" => l.pass_client_cert = flag(d).map_err(at)?,
-                "max_errors" => l.max_errors = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
+                "max_errors" => l.max_errors = crate::units::num(&d.args[0]).map_err(|()| at(format!("\"{}\" directive invalid number", d.name)))?,
                 "proxy_protocol" => l.proxy_protocol = crate::units::proxy_protocol(d).map_err(at)?,
                 "proxy_smtp_auth" => l.smtp_auth = flag(d).map_err(at)?,
                 "resolver" if d.args == ["off"] => l.resolver = None,

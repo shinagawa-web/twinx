@@ -1,0 +1,13 @@
+conf = '''
+events { }
+stream {
+    geo $Pick { default geo; }
+    map $remote_addr $pick { default map; }
+    split_clients $remote_addr $other { * split; }
+    geo $OTHER { default geo; }
+    server {
+        listen 8080;
+        return "$pick $other";
+    }
+}
+'''

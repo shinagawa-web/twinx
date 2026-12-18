@@ -36,7 +36,7 @@ fn main_context_directives_are_taken() {
 fn worker_rlimit_nofile() {
     assert_eq!(build_text("worker_rlimit_nofile 32; http { }").unwrap().rlimit_nofile, Some(32));
     assert_eq!(build_text("http { }").unwrap().rlimit_nofile, None);
-    assert_eq!(build_text("worker_rlimit_nofile x;").unwrap_err(), "invalid number in t.conf:1");
+    assert_eq!(build_text("worker_rlimit_nofile x;").unwrap_err(), "\"worker_rlimit_nofile\" directive invalid number in t.conf:1");
 }
 
 #[test]

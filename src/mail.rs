@@ -25,7 +25,7 @@ pub struct Server {
     pub ssl: Vec<SocketAddr>,
     pub verify: u8,
     pub pass_client_cert: bool,
-    pub max_errors: u32,
+    pub max_errors: u64,
     pub timeout: Duration,
     pub proxy_timeout: Duration,
     pub error_log: Vec<(Arc<crate::log::Log>, usize)>,
@@ -849,7 +849,7 @@ async fn proxy(of: Context<'_>, addr: SocketAddr, mut client: Io, (mut up, reply
 
 const INTERNAL: &[u8] = b"* BAD internal server error\r\n";
 
-fn too_many(server: &Server, errors: &mut u32) -> bool {
+fn too_many(server: &Server, errors: &mut u64) -> bool {
     *errors += 1;
     let over = *errors >= server.max_errors;
     if over { info(server, "client sent too many invalid commands") }

@@ -38,7 +38,7 @@ fn max_headers() {
     let c = build_text("http { max_headers 5; server { } server { max_headers 7; } }").unwrap();
     assert_eq!((c.servers[0].level.max_headers, c.servers[1].level.max_headers), (5, 7));
     assert_eq!(build_text("http { server { } }").unwrap().servers[0].level.max_headers, 1000);
-    assert_eq!(build_text("http { max_headers x; }").unwrap_err(), "invalid number in t.conf:1");
+    assert_eq!(build_text("http { max_headers x; }").unwrap_err(), "\"max_headers\" directive invalid number in t.conf:1");
 }
 
 #[test]
@@ -58,7 +58,7 @@ fn keepalive_settings() {
     assert_eq!((a.keepalive_requests, a.keepalive_timeout, a.keepalive_header, a.keepalive_time), (2, Duration::from_secs(30), Some(9), Duration::from_secs(1)));
     assert_eq!((a.keepalive_disable_msie6, a.keepalive_disable_safari, b.keepalive_disable_msie6, b.keepalive_disable_safari), (false, false, true, true));
     assert_eq!((s.level.keepalive_time, s.level.keepalive_disable_msie6), (Duration::from_secs(3600), true));
-    assert_eq!(build_text("http { keepalive_requests x; }").unwrap_err(), "invalid number in t.conf:1");
+    assert_eq!(build_text("http { keepalive_requests x; }").unwrap_err(), "\"keepalive_requests\" directive invalid number in t.conf:1");
     assert_eq!(build_text("http { keepalive_timeout 1x; }").unwrap_err(), "\"keepalive_timeout\" directive invalid value in t.conf:1");
     let ms = |value: &str| build_text(&format!("http {{ keepalive_timeout {value}; server {{ }} }}")).map(|c| (c.servers[0].level.keepalive_timeout, c.servers[0].level.keepalive_header));
     assert_eq!(ms("500ms"), Ok((Duration::from_millis(500), None)));

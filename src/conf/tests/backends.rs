@@ -10,7 +10,7 @@ fn memcached_options_are_inherited() {
     let l = &d.servers[0].level;
     assert_eq!((l.memcached_buffer_size, l.memcached_timeouts, l.memcached_next_upstream_tries, l.memcached_socket_keepalive), (4096, [Duration::from_secs(60); 3], 0, false));
     assert_eq!(build_text("http { memcached_buffer_size x; }").unwrap_err(), "\"memcached_buffer_size\" directive invalid value in t.conf:1");
-    assert_eq!(build_text("http { memcached_next_upstream_tries x; }").unwrap_err(), "invalid number in t.conf:1");
+    assert_eq!(build_text("http { memcached_next_upstream_tries x; }").unwrap_err(), "\"memcached_next_upstream_tries\" directive invalid number in t.conf:1");
 }
 
 #[test]

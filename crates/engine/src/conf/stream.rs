@@ -365,7 +365,7 @@ pub fn stream_level_plain(host: &dyn Host, p: &mut StreamLevel, d: &Directive, m
         "proxy_next_upstream" => p.next_upstream = flag(d).map_err(at)?,
         "proxy_socket_keepalive" => p.socket_keepalive = flag(d).map_err(at)?,
         "resolver_timeout" => p.resolver_timeout = millis(&d.args[0]).map_err(at)?,
-        "proxy_next_upstream_tries" => p.next_upstream_tries = crate::units::num(&d.args[0]).map_err(|()| at("invalid number".into()))?,
+        "proxy_next_upstream_tries" => p.next_upstream_tries = crate::units::num(&d.args[0]).map_err(|()| at(format!("\"{}\" directive invalid number", d.name)))?,
         "proxy_next_upstream_timeout" => p.next_upstream_timeout = millis(&d.args[0]).map_err(at)?,
         "proxy_bind" => {
             if d.args.len() == 1 && d.args[0] == "off" { p.bind = None; return Ok(true) }
@@ -385,8 +385,8 @@ pub fn stream_level_plain(host: &dyn Host, p: &mut StreamLevel, d: &Directive, m
         },
         "proxy_protocol" => p.proxy_protocol = crate::units::proxy_protocol(d).map_err(at)?,
         "proxy_timeout" => p.timeout = millis(&d.args[0]).map_err(at)?,
-        "proxy_requests" => p.requests = crate::units::num(&d.args[0]).map_err(|()| at("invalid number".into()))?,
-        "proxy_responses" => p.responses = Some(crate::units::num(&d.args[0]).map_err(|()| at("invalid number".into()))?),
+        "proxy_requests" => p.requests = crate::units::num(&d.args[0]).map_err(|()| at(format!("\"{}\" directive invalid number", d.name)))?,
+        "proxy_responses" => p.responses = Some(crate::units::num(&d.args[0]).map_err(|()| at(format!("\"{}\" directive invalid number", d.name)))?),
         "proxy_connect_timeout" => p.connect_timeout = millis(&d.args[0]).map_err(at)?,
         "proxy_download_rate" | "proxy_upload_rate" => {
             let rate = match crate::piece::template_with(&d.args[0], maps) {
@@ -632,6 +632,9 @@ impl Builder<'_> {
         }
         self.stream_maps.iter_mut().for_each(|n| n.make_ascii_lowercase());
         let mut parsed = crate::stream_upstream::Maps::default();
+        let defined = |d: &Directive| match d.name.as_str() { "geo" => d.args.last(), "map" | "split_clients" => d.args.get(1), _ => None }.and_then(|a| a.strip_prefix('$')).map(str::to_ascii_lowercase);
+        let definers: Vec<&Directive> = block.iter().filter(|d| ["geo", "map", "split_clients"].contains(&d.name.as_str()) && stream_reads(d, STREAM)).collect();
+        let last = |d: &Directive| defined(d).is_none_or(|n| definers.iter().rfind(|e| defined(e).as_deref() == Some(n.as_str())).is_none_or(|e| std::ptr::eq(*e, d)));
         for d in geos {
             let (name, geo) = crate::geo::parse_in(&self.names, &d.args[d.args.len() - 1..], d.block.as_deref().unwrap_or_default(), &d.at, true, &mut self.obsolete)?;
             let source = match d.args.len() {
@@ -641,12 +644,12 @@ impl Builder<'_> {
                 },
                 _ => None,
             };
-            parsed.1.push((name, source, geo));
+            if last(d) { parsed.1.push((name, source, geo)) }
         }
         for d in splits {
             let (name, parts) = crate::split::read(d)?;
             match crate::piece::template_with(&d.args[0], &self.stream_maps) {
-                Ok(source) => parsed.2.push((name, source, parts)),
+                Ok(source) => if last(d) { parsed.2.push((name, source, parts)) },
                 Err(n) => self.unimplemented_stream(&d.at, format!("the value of ${n} is not known: twinx does not provide it"))?,
             }
         }
@@ -656,7 +659,7 @@ impl Builder<'_> {
             let unknown = std::cell::RefCell::new(None);
             let template = |v: &str| crate::piece::template_with(v, &names).map_err(|n| { unknown.borrow_mut().get_or_insert(n); String::new() });
             match crate::map::parse(&d.args[0], d.block.as_deref().unwrap_or_default(), &template) {
-                Ok(map) => parsed.0.push((name.to_ascii_lowercase(), map)),
+                Ok(map) => if last(d) { parsed.0.push((name.to_ascii_lowercase(), map)) },
                 Err(_) if let Some(n) = unknown.take() => self.unimplemented_stream(&d.at, format!("the value of ${n} is not known: twinx does not provide it"))?,
                 Err(e) => return Err(if e.contains(" in ") { e } else { format!("{e} in {}", d.at) }),
             }
