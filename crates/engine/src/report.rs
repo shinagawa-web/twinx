@@ -201,7 +201,7 @@ mod tests {
     }
 
     const CERT: &str = "-----BEGIN CERTIFICATE-----\nMAMCAQE=\n-----END CERTIFICATE-----\n";
-    const KEY: &str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIA==\n-----END PRIVATE KEY-----\n";
+    const KEY: &str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIOmISslSmDgyD0kbQPv/fvEM/0TDsalj7YHlTgstZ97S\n-----END PRIVATE KEY-----\n";
     const NO_CERTIFICATE: &str = "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive";
 
     fn noted(report: &Report) -> Vec<&str> {

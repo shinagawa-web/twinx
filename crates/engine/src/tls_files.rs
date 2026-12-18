@@ -373,7 +373,7 @@ mod tests {
         at_nginx(minor, || pem(kind, text.as_bytes()))
     }
 
-    const KEY: &str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIA==\n-----END PRIVATE KEY-----\n";
+    const KEY: &str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIOmISslSmDgyD0kbQPv/fvEM/0TDsalj7YHlTgstZ97S\n-----END PRIVATE KEY-----\n";
     const CERT: &str = "-----BEGIN CERTIFICATE-----\nMAMCAQE=\n-----END CERTIFICATE-----\n";
 
     #[test]
@@ -396,6 +396,18 @@ mod tests {
         assert_eq!(said("1.28", Kind::Key, CERT), Some("error:1E08010C:DECODER routines::unsupported:No supported data to decode. Input type: PEM".into()));
         assert_eq!(said("1.28", Kind::Key, KEY), None);
         assert_eq!(said("1.24", Kind::Key, "-----BEGIN RSA PRIVATE KEY-----\nAA==\n-----END RSA PRIVATE KEY-----\n"), None);
+        let broken = "-----BEGIN PRIVATE KEY-----\nMIIBszCBnAIBATANBgkqhkiG9w0BAQsFADA=\n-----END PRIVATE KEY-----\n";
+        assert_eq!(said("1.24", Kind::Key, broken), Some(format!("{} error:0907B00D:PEM routines:PEM_read_bio_PrivateKey:ASN1 lib", at_nginx("1.24", || too_long_head("PKCS8_PRIV_KEY_INFO")))));
+        assert_eq!(said("1.25", Kind::Key, &broken.replace("PRIVATE KEY", "EC PRIVATE KEY")), Some(at_nginx("1.25", || format!("{} {} {}", no_start_line(Kind::Key), too_long_head("EC_PRIVATEKEY"), too_long_head("PKCS8_PRIV_KEY_INFO")))));
+    }
+
+    #[test]
+    fn chains_and_dhparams_refuse_broken_der() {
+        let broken = "-----BEGIN CERTIFICATE-----\nMIIBszCBnAIBATANBgkqhkiG9w0BAQsFADA=\n-----END CERTIFICATE-----\n";
+        assert_eq!(chain(format!("{CERT}{CERT}").as_bytes()), None);
+        assert_eq!(at_nginx("1.25", || chain(format!("{CERT}{broken}").as_bytes())), Some(at_nginx("1.25", too_long)));
+        assert_eq!(at_nginx("1.24", || chain(format!("{CERT}junk\n-----BEGIN CERTIFICATE-----\n!!\n-----END CERTIFICATE-----\n").as_bytes())), Some(at_nginx("1.24", bad_base64)));
+        assert_eq!(at_nginx("1.25", || dh_der(broken.replace("CERTIFICATE", "DH PARAMETERS").as_bytes())), Some(at_nginx("1.25", || format!("{} error:0488000D:PEM routines::ASN1 lib", too_long_head("DHparams")))));
     }
 
     const CRL: &str = "-----BEGIN X509 CRL-----\nMAMCAQE=\n-----END X509 CRL-----\n";
