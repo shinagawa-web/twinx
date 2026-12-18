@@ -1,0 +1,312 @@
+use crate::nginx_version::since;
+
+const RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+const EC: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+const ED25519: &[u8] = &[0x2b, 0x65, 0x70];
+const ED448: &[u8] = &[0x2b, 0x65, 0x71];
+
+#[derive(Debug, PartialEq, Eq)]
+enum Public<'a> {
+    Rsa(&'a [u8], &'a [u8]),
+    Point(&'static [u8], &'a [u8]),
+}
+
+pub fn encrypted(key: &[u8]) -> bool {
+    block(key, |name| name == "ENCRYPTED PRIVATE KEY").is_some_and(|(name, _)| name == "ENCRYPTED PRIVATE KEY")
+}
+
+pub fn no_password() -> &'static str {
+    if since("1.25") {
+        "error:1400006B:UI routines::processing error:while reading strings error:0480006D:PEM routines::problems getting password error:07880109:common libcrypto routines::interrupted or cancelled error:07880109:common libcrypto routines::interrupted or cancelled error:1C80009F:Provider routines::unable to get passphrase error:1400006B:UI routines::processing error:while reading strings error:0480006D:PEM routines::problems getting password error:07880109:common libcrypto routines::interrupted or cancelled error:04800068:PEM routines::bad password read"
+    } else {
+        "error:2807106B:UI routines:UI_process:processing error:while reading strings error:0906406D:PEM routines:PEM_def_callback:problems getting password error:0907B068:PEM routines:PEM_read_bio_PrivateKey:bad password read"
+    }
+}
+
+pub fn mismatch(cert: &[u8], key: &[u8]) -> Option<&'static str> {
+    let (_, cert) = block(cert, |name| ["TRUSTED CERTIFICATE", "CERTIFICATE", "X509 CERTIFICATE"].contains(&name))?;
+    let (name, key) = block(key, |name| name == "PRIVATE KEY" || name.ends_with(" PRIVATE KEY"))?;
+    let theirs = certificate_key(&cert)?;
+    let ours = match name.as_str() {
+        "PRIVATE KEY" => pkcs8_key(&key)?,
+        "RSA PRIVATE KEY" => rsa_key(&key)?,
+        "EC PRIVATE KEY" => Public::Point(EC, ec_point(&key)?),
+        _ => return None,
+    };
+    let differs = match (&theirs, &ours) {
+        (Public::Rsa(n, e), Public::Rsa(m, f)) => n != m || e != f,
+        (Public::Point(a, p), Public::Point(b, q)) if a == b && p.len() == q.len() && p.first() == q.first() => p != q,
+        _ => return None,
+    };
+    differs.then(|| if since("1.25") { "error:05800074:x509 certificate routines::key values mismatch" } else { "error:0B080074:x509 certificate routines:X509_check_private_key:key values mismatch" })
+}
+
+fn block(bytes: &[u8], wanted: impl Fn(&str) -> bool) -> Option<(String, Vec<u8>)> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut lines = text.lines().map(|l| l.trim_end_matches('\r'));
+    let name = loop {
+        let line = lines.next()?;
+        let Some(name) = line.strip_prefix("-----BEGIN ").and_then(|l| l.strip_suffix("-----")) else { continue };
+        if wanted(name) { break name.to_string() }
+    };
+    let end = format!("-----END {name}-----");
+    let mut body = Vec::new();
+    for line in lines {
+        if line == end { break }
+        if line.contains(':') { return None }
+        body.extend(line.bytes().filter(|b| !b.is_ascii_whitespace()));
+    }
+    Some((name, crate::tls_files::base64(&body)?))
+}
+
+fn tlv(d: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = d.split_first()?;
+    let (&first, rest) = rest.split_first()?;
+    let (len, rest) = if first & 0x80 == 0 {
+        (usize::from(first), rest)
+    } else {
+        let n = usize::from(first & 0x7f);
+        if n == 0 || n > 4 || rest.len() < n { return None }
+        (rest[..n].iter().fold(0usize, |a, &b| a << 8 | usize::from(b)), &rest[n..])
+    };
+    if rest.len() < len { return None }
+    Some((tag, &rest[..len], &rest[len..]))
+}
+
+fn items(mut d: &[u8]) -> Option<Vec<(u8, &[u8])>> {
+    let mut out = Vec::new();
+    while !d.is_empty() {
+        let (tag, content, rest) = tlv(d)?;
+        out.push((tag, content));
+        d = rest;
+    }
+    Some(out)
+}
+
+fn sequence(d: &[u8]) -> Option<Vec<(u8, &[u8])>> {
+    match tlv(d)? {
+        (0x30, content, _) => items(content),
+        _ => None,
+    }
+}
+
+fn integer(d: &[u8]) -> &[u8] {
+    let start = d.iter().position(|&b| b != 0).unwrap_or(d.len());
+    &d[start..]
+}
+
+fn algorithm(d: &[u8]) -> Option<&'static [u8]> {
+    let (tag, oid) = *items(d)?.first()?;
+    if tag != 0x06 { return None }
+    [RSA, EC, ED25519, ED448].into_iter().find(|known| *known == oid)
+}
+
+fn bits(d: &[u8]) -> Option<&[u8]> {
+    match d.split_first()? {
+        (0, rest) => Some(rest),
+        _ => None,
+    }
+}
+
+fn rsa_public(d: &[u8]) -> Option<Public<'_>> {
+    let fields = sequence(d)?;
+    match fields.as_slice() {
+        [(0x02, n), (0x02, e), ..] => Some(Public::Rsa(integer(n), integer(e))),
+        _ => None,
+    }
+}
+
+fn certificate_key(der: &[u8]) -> Option<Public<'_>> {
+    let cert = sequence(der)?;
+    let (0x30, tbs) = *cert.first()? else { return None };
+    let tbs = items(tbs)?;
+    let skip = usize::from(tbs.first()?.0 == 0xa0);
+    let (0x30, spki) = *tbs.get(skip + 5)? else { return None };
+    let spki = items(spki)?;
+    let [(0x30, alg), (0x03, key)] = spki.as_slice() else { return None };
+    let key = bits(key)?;
+    match algorithm(alg)? {
+        RSA => rsa_public(key),
+        other => Some(Public::Point(other, key)),
+    }
+}
+
+fn rsa_key(der: &[u8]) -> Option<Public<'_>> {
+    let fields = sequence(der)?;
+    match fields.as_slice() {
+        [(0x02, _), (0x02, n), (0x02, e), ..] => Some(Public::Rsa(integer(n), integer(e))),
+        _ => None,
+    }
+}
+
+fn ec_point(der: &[u8]) -> Option<&[u8]> {
+    let fields = sequence(der)?;
+    let (_, public) = fields.iter().find(|(tag, _)| *tag == 0xa1)?;
+    match tlv(public)? {
+        (0x03, key, _) => bits(key),
+        _ => None,
+    }
+}
+
+fn pkcs8_key(der: &[u8]) -> Option<Public<'_>> {
+    let fields = sequence(der)?;
+    let [(0x02, _), (0x30, alg), (0x04, private), rest @ ..] = fields.as_slice() else { return None };
+    match algorithm(alg)? {
+        RSA => rsa_key(private),
+        EC => Some(Public::Point(EC, ec_point(private)?)),
+        other => {
+            let (_, public) = rest.iter().find(|(tag, _)| *tag == 0x81)?;
+            Some(Public::Point(other, bits(public)?))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nginx_version::{NginxVersion, with};
+
+    fn at_nginx<R>(minor: &str, f: impl FnOnce() -> R) -> R {
+        with(Some(NginxVersion::find(minor).unwrap()), f)
+    }
+
+    fn compared(minor: &str, cert: &str, key: &str) -> Option<&'static str> {
+        at_nginx(minor, || mismatch(cert.as_bytes(), key.as_bytes()))
+    }
+
+    const RSA_CERT: &str = "-----BEGIN CERTIFICATE-----
+MIIB4zCCAUygAwIBAgIUA2Csrh++OUAYCC2Znhumw29INJAwDQYJKoZIhvcNAQEL
+BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIxODA4NDg0N1oXDTM2MTIx
+NTA4NDg0N1owFDESMBAGA1UEAwwJbG9jYWxob3N0MIGfMA0GCSqGSIb3DQEBAQUA
+A4GNADCBiQKBgQDu9bocQ4hu3IP2PMTvfU1hsEFTLic0PULmffEKEJ4ptDegGlDa
+fyE5xOLbwnUHGDKcUvc7g5EP4YQ4atV/m+yo+0Gx46vnArj1+O1HKQV/Nw0x31mO
+SdJOGtIdED2VBBUTwaLXuUaLNXr1nORKx3zpFUaegBkqiKE2IybFDBgZRQIDAQAB
+ozIwMDAdBgNVHQ4EFgQUsBXJd0q0ZNV6HEAI5ebgetDNja0wDwYDVR0TAQH/BAUw
+AwEB/zANBgkqhkiG9w0BAQsFAAOBgQCii81cy1Ic4DTQJg032A/uV5hdZCNoj+M3
+hi+ALIOqbjNTz9Q4bPg4Vkng7kwM5cnXMyOam8dXqkSGe+BtAguObB1Oi3f0FgZ7
+VcfAhILQl64Bzv0+rJPbONiDORFWpKk2P8v/abMVxTrBu72naymdOBasXnsQFX5K
+Ha0iDeHrTA==
+-----END CERTIFICATE-----
+";
+    const RSA_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MIICeAIBADANBgkqhkiG9w0BAQEFAASCAmIwggJeAgEAAoGBAO71uhxDiG7cg/Y8
+xO99TWGwQVMuJzQ9QuZ98QoQnim0N6AaUNp/ITnE4tvCdQcYMpxS9zuDkQ/hhDhq
+1X+b7Kj7QbHjq+cCuPX47UcpBX83DTHfWY5J0k4a0h0QPZUEFRPBote5Ros1evWc
+5ErHfOkVRp6AGSqIoTYjJsUMGBlFAgMBAAECgYEAjmbTXOqF0IMLBN+cAJgsWA3g
+MACuDjx/tLnSvcu/ZVznVTq5eiwOkc2Z35pXgT3TU0NB4C58cPlUgQZxapVyBu66
+dfS6cgZNTujbKlZIeF6hKUJofqs7eppbsM83RlacpUBfkOmy3Spnyll8o3Bf8vI6
+geN/RrhjtH7sBYe7DaECQQD7CeGDXPFcjFT/D8K5Ds+Ykts7DePxKpym6BEPOwsx
+aNfojTxbMkOxqd/yetMY3sTZV+tzUMEtS7enOGoTwE/pAkEA8667+es9+8+2WbC2
+rxg/yTSdefWX0vYQa6+b9l1BBNSm5S+U+YrRfIIjt6wrlIHXlJcolBmrs2BDs9w8
+GSwg/QJBANT8jiO40GK4AUkh4xDFWyZUusIAx/sOLziAvjCQ5K84B68bXTD2lW5/
+9SwyPzXjk1nfeTkuM6etjRTIDV/SkzkCQQCKJNfZ8Zt9Ap8Mr5qRHr0icpqHxkvg
+w7BBbBeNjgZLF8bZjKT25tSlsh1PheJa2VT+nsbZVsg482zOLR9A4fx9AkB5D1mH
+EmPwzT6HyNqVuAlmlQ9EhC2ECcUY66om0bqDxwVL/FRjhPCvmbG5TeXTLyZYT3Pz
+D6ahHttWWHtqo8Ga
+-----END PRIVATE KEY-----
+";
+    const RSA_PKCS1: &str = "-----BEGIN RSA PRIVATE KEY-----
+MIICXgIBAAKBgQDu9bocQ4hu3IP2PMTvfU1hsEFTLic0PULmffEKEJ4ptDegGlDa
+fyE5xOLbwnUHGDKcUvc7g5EP4YQ4atV/m+yo+0Gx46vnArj1+O1HKQV/Nw0x31mO
+SdJOGtIdED2VBBUTwaLXuUaLNXr1nORKx3zpFUaegBkqiKE2IybFDBgZRQIDAQAB
+AoGBAI5m01zqhdCDCwTfnACYLFgN4DAArg48f7S50r3Lv2Vc51U6uXosDpHNmd+a
+V4E901NDQeAufHD5VIEGcWqVcgbuunX0unIGTU7o2ypWSHheoSlCaH6rO3qaW7DP
+N0ZWnKVAX5Dpst0qZ8pZfKNwX/LyOoHjf0a4Y7R+7AWHuw2hAkEA+wnhg1zxXIxU
+/w/CuQ7PmJLbOw3j8SqcpugRDzsLMWjX6I08WzJDsanf8nrTGN7E2Vfrc1DBLUu3
+pzhqE8BP6QJBAPOuu/nrPfvPtlmwtq8YP8k0nXn1l9L2EGuvm/ZdQQTUpuUvlPmK
+0XyCI7esK5SB15SXKJQZq7NgQ7PcPBksIP0CQQDU/I4juNBiuAFJIeMQxVsmVLrC
+AMf7Di84gL4wkOSvOAevG10w9pVuf/UsMj8145NZ33k5LjOnrY0UyA1f0pM5AkEA
+iiTX2fGbfQKfDK+akR69InKah8ZL4MOwQWwXjY4GSxfG2Yyk9ubUpbIdT4XiWtlU
+/p7G2VbIOPNszi0fQOH8fQJAeQ9ZhxJj8M0+h8jalbgJZpUPRIQthAnFGOuqJtG6
+g8cFS/xUY4Twr5mxuU3l0y8mWE9z8w+moR7bVlh7aqPBmg==
+-----END RSA PRIVATE KEY-----
+";
+    const RSA_OTHER: &str = "-----BEGIN PRIVATE KEY-----
+MIICdgIBADANBgkqhkiG9w0BAQEFAASCAmAwggJcAgEAAoGBAPOsdBE6MjEX3JIn
+vZL8ZxkgcDbx+x+dSp25fjqY1VH8cnRf+TyKIuOkmkEeqyAqfR6bqEadqxshjJFz
+0AczKj43NovMA+xdwtf19dEm7Yy2EwmvrnABBgzPnOUPOTLIy+q+5CNGAKJoBY3W
+q/578vmQnLY5OXsB6Xar/0qWufYhAgMBAAECgYAxLuHOiFyRJCvVJEhTXrbAj5eW
+v4jcfLcO1t3vneGQxs+jRavc2FTqddLcyf/oYisW/nwcpL5gn4jr4uBeU6l2uHxc
+9r4ENSuitx9NgluPj/4NP+n/YB4GDkL5gucSZsDGE0QwMdSeGDmAA87Xa3U32am4
+JpUUjj3Sb6lQHAdUQQJBAP+AFn3OEqpebQ5c5ehKiolQ1YeAo+YcMXpqhwGBBJEz
+MIpKcdlxLQRTM9CJfQvPldFJj9O9RPS5GVZl9Vsvip0CQQD0JnHW3ImsRf8/zrUt
+5SiAkGdxWO3knvUux9p+uqHpgRnO1ni4QM9TSxR7qutyhpE1qBzedKQ4pfCK3Orr
+qbBVAkAzfwSJfLRkZD3EzFKGXCfJ/2HaOsJOCdarHrdxRSi/fzrEVLbXpaj2GzLx
+UBTFAaTnltUHTzmLvZbuxAQMyes9AkAJII7M632yFQPPzNh1GMYE2GElmZ97Fn4v
++4StjCiVZCAk3Vux96pIgNwJK4CVzXYMPXam0lF5VKrDZjLaEIPpAkEArqCMyE/Q
+ljDwNmnb/hD3xX+EcYwQ+WN4bO8GqYwsszdNlVY71ACkNICd6JmbI4pP8DUdxDmW
+LkPPWcZ3lyBWzg==
+-----END PRIVATE KEY-----
+";
+    const EC_CERT: &str = "-----BEGIN CERTIFICATE-----
+MIIBXTCCAQKgAwIBAgIUS7t/ZCWFU+y/6HuX5SNrhfrz4qowCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIxODA4NDg0N1oXDTM2MTIxNTA4
+NDg0N1owFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0D
+AQcDQgAEARer9AacBkSqiFsZ0OLGTPKLkn5xk94Rwib8KkD0a0Heo9c3LwrANb+v
+A8hnBrReKllsCsq9FspkQ2ISme+KFqMyMDAwHQYDVR0OBBYEFGZcB0KmII7gad1o
+gQtE95gjhfIWMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAIz2
+vNrLmepyoqtw6gvIca7szpC9k7zXnipCAnmuEGMGAiEAnf2B2dYRFbzPzr8l+pO+
+sWgskBj14BRu1PBBGTmarPM=
+-----END CERTIFICATE-----
+";
+    const EC_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgI5KtIbowy8BcD3WX
+Moim6PVRjO7G7W/+R5TNeEI9RAyhRANCAAQBF6v0BpwGRKqIWxnQ4sZM8ouSfnGT
+3hHCJvwqQPRrQd6j1zcvCsA1v68DyGcGtF4qWWwKyr0WymRDYhKZ74oW
+-----END PRIVATE KEY-----
+";
+    const EC_OTHER: &str = "-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEIP2DHq3hMJUcxTxU7fPErAgLh3uzyFSyxFUYEYpnDOWmoAoGCCqGSM49
+AwEHoUQDQgAEFwETZSWid3XGJ+HMFcmyq0BV2qHla5Dosf41ghT0p1TfYDF+Ozfj
+C0vLFBtMcESEh3WQFK/Im3JLug4TmZI7EA==
+-----END EC PRIVATE KEY-----
+";
+    const ED_CERT: &str = "-----BEGIN CERTIFICATE-----
+MIIBGzCBzqADAgECAhQNXZWefLrGxAuF4TowK5j/qsxvrjAFBgMrZXAwFDESMBAG
+A1UEAwwJbG9jYWxob3N0MB4XDTI2MTIxODA4NDg0N1oXDTM2MTIxNTA4NDg0N1ow
+FDESMBAGA1UEAwwJbG9jYWxob3N0MCowBQYDK2VwAyEAXhK0lO5+/6hqOvcIRCBT
+vYeSZv4sPK2n1Trbz0ao5nOjMjAwMB0GA1UdDgQWBBQU1bEehPahTTMe5ysl72Gf
+65q77DAPBgNVHRMBAf8EBTADAQH/MAUGAytlcANBADt2YzALLSAtn3OQM+r/Z/me
+QW+wC2QBkgpCQz0tiQp6WcjKm7XKOF5IomVXodudYbYpDZmut5/t5DtG+/C5DQo=
+-----END CERTIFICATE-----
+";
+    const ED_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MC4CAQAwBQYDK2VwBCIEIHIUh9l5qb28I852+3Dp6OUK3Z9dmDuTy3WogwIriSJQ
+-----END PRIVATE KEY-----
+";
+
+    const OLD: Option<&str> = Some("error:0B080074:x509 certificate routines:X509_check_private_key:key values mismatch");
+    const NEW: Option<&str> = Some("error:05800074:x509 certificate routines::key values mismatch");
+
+    #[test]
+    fn rsa_keys_are_compared_with_the_certificate_per_minor() {
+        assert_eq!(compared("1.24", RSA_CERT, RSA_KEY), None);
+        assert_eq!(compared("1.28", RSA_CERT, RSA_PKCS1), None);
+        assert_eq!(compared("1.24", RSA_CERT, RSA_OTHER), OLD);
+        assert_eq!(compared("1.25", RSA_CERT, RSA_OTHER), NEW);
+        assert_eq!(compared("1.31", RSA_CERT, RSA_OTHER), NEW);
+    }
+
+    #[test]
+    fn ec_keys_are_compared_by_their_public_point() {
+        assert_eq!(compared("1.24", EC_CERT, EC_KEY), None);
+        assert_eq!(compared("1.24", EC_CERT, EC_OTHER), OLD);
+        assert_eq!(compared("1.27", EC_CERT, EC_OTHER), NEW);
+    }
+
+    #[test]
+    fn keys_of_another_type_or_without_a_public_part_are_not_decided() {
+        assert_eq!(compared("1.28", RSA_CERT, EC_KEY), None);
+        assert_eq!(compared("1.28", EC_CERT, RSA_KEY), None);
+        assert_eq!(compared("1.28", ED_CERT, ED_KEY), None);
+        assert_eq!(compared("1.28", RSA_CERT, ED_KEY), None);
+    }
+
+    #[test]
+    fn an_encrypted_key_without_passwords_is_worded_per_minor() {
+        assert!(encrypted(b"-----BEGIN ENCRYPTED PRIVATE KEY-----\nMAA=\n-----END ENCRYPTED PRIVATE KEY-----\n"));
+        assert!(!encrypted(RSA_KEY.as_bytes()));
+        assert!(at_nginx("1.24", no_password).ends_with("PEM_read_bio_PrivateKey:bad password read"));
+        assert!(at_nginx("1.25", no_password).ends_with("error:04800068:PEM routines::bad password read"));
+    }
+}

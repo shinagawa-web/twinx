@@ -275,7 +275,7 @@ impl Builder<'_> {
             "ssl_password_file" => {
                 level.ssl_password_file = Some(self.path(&d.args[0]));
                 if self.analysis && !self.loading && !self.host.files().complete() {
-                    let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), files: vec![(crate::tls_files::Kind::Password, self.path(&d.args[0]), d.at.clone())] };
+                    let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), files: vec![(crate::tls_files::Kind::Password, self.path(&d.args[0]), d.at.clone())], passwords: true };
                     self.journal.push(super::journal::Event::Load(super::journal::Phase::Directive, super::journal::Load::TlsFiles(load)));
                 }
             }

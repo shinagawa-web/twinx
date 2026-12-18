@@ -88,14 +88,16 @@ const PASSWORD_BUFFER: usize = 4096;
 pub struct Load {
     pub prefix: PathBuf,
     pub files: Vec<(Kind, PathBuf, String)>,
+    pub passwords: bool,
 }
 
 impl Load {
     pub fn check(&self, files: &dyn Files) -> Result<Vec<(&'static str, PathBuf, String)>, String> {
         let mut unread = Vec::new();
+        let mut cert = None;
         for (kind, path, at) in &self.files {
             let given = match kind {
-                Kind::Certificate | Kind::Key => self.pem_file(*kind, path, files)?,
+                Kind::Certificate | Kind::Key => self.pem_file(*kind, path, files, &mut cert)?,
                 Kind::Client | Kind::Trusted | Kind::Crl => ca_file(*kind, path, files)?,
                 _ => read(*kind, path, at, files)?,
             };
@@ -104,9 +106,10 @@ impl Load {
         Ok(unread)
     }
 
-    fn pem_file(&self, kind: Kind, path: &Path, files: &dyn Files) -> Result<bool, String> {
+    fn pem_file(&self, kind: Kind, path: &Path, files: &dyn Files, cert: &mut Option<Vec<u8>>) -> Result<bool, String> {
         let given = path.strip_prefix(&self.prefix).ok().and_then(Path::to_str).and_then(|p| p.strip_prefix("data:"));
         let shown = match given { Some(data) => format!("data:{data}"), None => path.display().to_string() };
+        if kind == Kind::Certificate { *cert = None }
         if given.is_none() && path.to_str().is_some_and(|p| p.starts_with("engine:") || p.starts_with("store:")) { return Ok(true) }
         let bytes = match given {
             Some(data) => data.as_bytes().to_vec(),
@@ -116,10 +119,14 @@ impl Load {
                 Err(_) => return Ok(false),
             },
         };
-        match pem(kind, &bytes) {
-            Some(e) => Err(format!("cannot load {} \"{shown}\": {} failed (SSL: {e})", kind.what(), kind.reader())),
-            None => Ok(true),
+        if let Some(e) = pem(kind, &bytes) { return Err(format!("cannot load {} \"{shown}\": {} failed (SSL: {e})", kind.what(), kind.reader())) }
+        if kind == Kind::Certificate {
+            *cert = Some(bytes);
+            return Ok(true);
         }
+        if !self.passwords && crate::tls_keys::encrypted(&bytes) { return Err(format!("cannot load {} \"{shown}\": {} failed (SSL: {})", kind.what(), kind.reader(), crate::tls_keys::no_password())) }
+        if let Some(e) = cert.take().and_then(|c| crate::tls_keys::mismatch(&c, &bytes)) { return Err(format!("SSL_CTX_use_PrivateKey(\"{shown}\") failed (SSL: {e})")) }
+        Ok(true)
     }
 }
 
@@ -263,7 +270,7 @@ fn pem(kind: Kind, bytes: &[u8]) -> Option<String> {
     None
 }
 
-fn base64(body: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn base64(body: &[u8]) -> Option<Vec<u8>> {
     let value = |c: u8| match c {
         b'A'..=b'Z' => Some(c - b'A'),
         b'a'..=b'z' => Some(c - b'a' + 26),

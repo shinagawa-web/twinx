@@ -49,6 +49,7 @@ pub mod symlinks;
 pub mod template;
 pub mod tls;
 pub mod tls_files;
+pub mod tls_keys;
 pub mod tls_names;
 pub mod twinx_directives;
 pub mod units;
