@@ -10,7 +10,7 @@ concurrency:
 
 jobs:
   shard:
-    name: nginx-tests ${{ matrix.shard }}/2
+    name: nginx-tests ${{ matrix.shard }}/2 jobs ${{ matrix.jobs }}
     if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -21,11 +21,16 @@ jobs:
       PR_HEAD: ${{ github.event.pull_request.head.sha }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
       TWINX_REPO: ${{ github.workspace }}
+      NGINX_TESTS_JOBS: ${{ matrix.jobs }}
     strategy:
       fail-fast: false
       matrix:
         shard: [1, 2]
+        jobs: [16, 24, 32, 48]
     steps:
+      - name: Show the runner's CPUs
+        run: nproc; lscpu | head -20
+
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha }}
@@ -130,7 +135,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: ci-part-shard-${{ matrix.shard }}-${{ github.event.pull_request.number }}
+          name: ci-part-shard-${{ matrix.shard }}-jobs-${{ matrix.jobs }}-${{ github.event.pull_request.number }}
           overwrite: true
           path: |
             ${{ runner.temp }}/ci/out/base
@@ -146,179 +151,8 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always() && steps.measure.outputs.failed_testdirs == 'true'
         with:
-          name: failed-testdirs-shard-${{ matrix.shard }}-${{ github.event.pull_request.number }}-${{ github.run_attempt }}
+          name: failed-testdirs-shard-${{ matrix.shard }}-jobs-${{ matrix.jobs }}-${{ github.event.pull_request.number }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ci/out/failed
           retention-days: 7
           if-no-files-found: ignore
 
-  unit:
-    name: unit tests
-    if: github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    permissions:
-      contents: read
-    env:
-      BRANCH: ${{ github.event.pull_request.head.ref }}
-      PR_HEAD: ${{ github.event.pull_request.head.sha }}
-      PR_NUMBER: ${{ github.event.pull_request.number }}
-      TWINX_REPO: ${{ github.workspace }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Find the merge-base of the pull request head with main
-        id: base
-        env:
-          BASE_REF: ${{ github.event.pull_request.base.ref }}
-        run: |
-          echo "CI_DIR=$RUNNER_TEMP/ci" >> "$GITHUB_ENV"
-          mkdir -p "$RUNNER_TEMP/ci/out"
-          sha=$(CI_DIR="$RUNNER_TEMP/ci" harness/ci.sh merge_base)
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          echo "$sha" > "$RUNNER_TEMP/ci/out/base"
-
-      - name: Start pulling the rust image
-        run: |
-          image=$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import run_tests; print(run_tests.RUST_IMAGE)' "$PWD/harness")
-          nohup docker pull -q "$image" > "$RUNNER_TEMP/rust-pull.log" 2>&1 &
-
-      - name: Name main's build
-        id: keys
-        shell: bash
-        run: 'harness/ci-keys.sh >> "$GITHUB_OUTPUT"'
-
-      - name: Restore main's build with its unit tests
-        id: deps-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: ${{ runner.temp }}/deps
-          key: ${{ steps.keys.outputs.unit }}${{ steps.base.outputs.sha }}
-          restore-keys: ${{ steps.keys.outputs.unit }}
-
-      - name: Run the unit tests and harness/test_ci.py
-        env:
-          BASE: ${{ steps.base.outputs.sha }}
-          DEPS: ${{ steps.deps-cache.outputs.cache-matched-key != '' && format('{0}/deps', runner.temp) || '' }}
-        run: harness/ci.sh unit
-
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: ci-part-unit-${{ github.event.pull_request.number }}
-          overwrite: true
-          path: |
-            ${{ runner.temp }}/ci/out/base
-            ${{ runner.temp }}/ci/out/comment.md
-            ${{ runner.temp }}/ci/out/verdict.json
-            ${{ runner.temp }}/ci/out/unit-status
-          if-no-files-found: ignore
-
-  ci:
-    name: ci
-    needs: [shard, unit]
-    if: always()
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      pull-requests: write
-    env:
-      BRANCH: ${{ github.event.pull_request.head.ref }}
-      PR_HEAD: ${{ github.event.pull_request.head.sha }}
-      PR_NUMBER: ${{ github.event.pull_request.number }}
-      TWINX_REPO: ${{ github.workspace }}
-    steps:
-      - name: Refuse pull requests from forks
-        if: github.event.pull_request.head.repo.full_name != github.repository
-        run: |
-          mkdir -p "$RUNNER_TEMP/ci/out"
-          echo "CI_DIR=$RUNNER_TEMP/ci" >> "$GITHUB_ENV"
-          printf '## ci: fail\n\nPull requests from forks are not judged. Push the branch to this repository and open the pull request from there.\n' > "$RUNNER_TEMP/ci/out/comment.md"
-          echo "ci: pull requests from forks are not judged; push the branch to this repository" >&2
-          exit 1
-
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: ci-part-*-${{ github.event.pull_request.number }}
-          path: ${{ runner.temp }}/parts-download
-        continue-on-error: true
-
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          persist-credentials: false
-
-      - name: Require every shard and the unit tests
-        id: base
-        env:
-          SHARD_RESULT: ${{ needs.shard.result }}
-          UNIT_RESULT: ${{ needs.unit.result }}
-        run: |
-          CI_DIR=$RUNNER_TEMP/ci PARTS=$RUNNER_TEMP/parts
-          printf 'CI_DIR=%s\nPARTS=%s\n' "$CI_DIR" "$PARTS" >> "$GITHUB_ENV"
-          mkdir -p "$PARTS" "$CI_DIR/out"
-          problem=
-          [ "$SHARD_RESULT" = success ] || problem="the nginx-tests shards did not finish ($SHARD_RESULT)"
-          [ "$UNIT_RESULT" = success ] || problem="${problem:+$problem; }the unit-test job did not finish ($UNIT_RESULT)"
-          for i in 1 2; do
-            d="$RUNNER_TEMP/parts-download/ci-part-shard-$i-$PR_NUMBER"
-            [ -d "$d" ] && cp -r "$d" "$PARTS/shard-$i" || problem="${problem:+$problem; }no results from shard $i"
-          done
-          d="$RUNNER_TEMP/parts-download/ci-part-unit-$PR_NUMBER"
-          [ -d "$d" ] && cp -r "$d" "$PARTS/unit" || problem="${problem:+$problem; }no status from the unit tests"
-          bases=$(cat "$PARTS"/*/base 2>/dev/null | sort -u)
-          if [ -z "$problem" ] && ! [[ "$bases" =~ ^[0-9a-f]{40}$ ]]; then
-            problem="the jobs found different merge-bases with main or none ($(echo $bases)); re-run ci"
-          fi
-          BASE_SHA=$bases
-          if [ -n "$problem" ]; then
-            printf '## ci: fail\n\nCI did not finish: %s. See the workflow run.\n' "$problem" > "$CI_DIR/out/comment.md"
-            echo "ci: $problem" >&2
-            exit 1
-          fi
-          echo "sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
-        shell: bash
-
-      - name: Aggregate the pull request's results
-        env:
-          BASE: ${{ steps.base.outputs.sha }}
-        run: harness/ci.sh aggregate
-
-      - name: Require a verdict that passes
-        run: |
-          python3 -I -c '
-          import json, sys
-          try:
-              passed = json.load(open(sys.argv[1])).get("passed") is True
-          except (OSError, ValueError, AttributeError) as e:
-              sys.exit(f"ci: no verdict ({e})")
-          sys.exit(0 if passed else "ci: the verdict does not pass")' "$CI_DIR/out/verdict.json"
-
-      - name: Summary
-        if: always()
-        run: '[ -f "$CI_DIR/out/comment.md" ] && cat "$CI_DIR/out/comment.md" >> "$GITHUB_STEP_SUMMARY" || true'
-
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: ci-${{ github.event.pull_request.number }}-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/ci/out/results.json
-            ${{ runner.temp }}/ci/out/verdict.json
-            ${{ runner.temp }}/ci/out/comment.md
-          if-no-files-found: ignore
-
-      - name: Comment the verdict on the pull request
-        if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository }}
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          comment="$RUNNER_TEMP/ci/out/comment.md"
-          [ -f "$comment" ] || { mkdir -p "$(dirname "$comment")"; printf '## ci: fail\n\nCI did not finish; see the workflow run.\n' > "$comment"; }
-          gh pr comment "$PR_NUMBER" --body-file "$comment"

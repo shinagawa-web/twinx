@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-export NGINX_TESTS_JOBS=24
+export NGINX_TESTS_JOBS=${NGINX_TESTS_JOBS:-24}
 export NGINX_TESTS_ROWS=ci
 
 HARNESS=$(cd "$(dirname "$0")" && pwd)
