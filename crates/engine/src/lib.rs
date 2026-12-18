@@ -42,6 +42,7 @@ pub mod resolver;
 pub mod rewrite;
 pub mod route;
 pub mod secure_link;
+pub mod seed;
 pub mod server_name;
 pub mod split;
 pub mod stream_upstream;

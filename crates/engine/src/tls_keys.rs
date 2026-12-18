@@ -73,7 +73,7 @@ fn legacy_cipher(key: &[u8]) -> Option<String> {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Family { Aes, Des, Tdes, Camellia, Aria }
+enum Family { Aes, Des, Tdes, Camellia, Aria, Seed }
 
 #[derive(Clone, Copy)]
 struct Cipher { family: Family, size: usize, block: usize }
@@ -84,6 +84,7 @@ fn cipher(name: &str) -> Option<Cipher> {
         "DES-EDE3-CBC" => (Family::Tdes, 24), "DES-CBC" => (Family::Des, 8),
         "CAMELLIA-128-CBC" => (Family::Camellia, 16), "CAMELLIA-192-CBC" => (Family::Camellia, 24), "CAMELLIA-256-CBC" => (Family::Camellia, 32),
         "ARIA-128-CBC" => (Family::Aria, 16), "ARIA-192-CBC" => (Family::Aria, 24), "ARIA-256-CBC" => (Family::Aria, 32),
+        "SEED-CBC" => (Family::Seed, 16),
         _ => return None,
     };
     Some(Cipher { family, size, block: if matches!(family, Family::Des | Family::Tdes) { 8 } else { 16 } })
@@ -130,6 +131,7 @@ fn unpadded(cipher: Cipher, key: &[u8], iv: &[u8], body: &[u8]) -> Option<Vec<u8
         (Family::Aria, 16) => cbc_decrypted::<aria::Aria128>(key, iv, body),
         (Family::Aria, 24) => cbc_decrypted::<aria::Aria192>(key, iv, body),
         (Family::Aria, _) => cbc_decrypted::<aria::Aria256>(key, iv, body),
+        (Family::Seed, _) => crate::seed::cbc_decrypted(key, iv, body),
     }
 }
 
@@ -807,6 +809,8 @@ T9LMFJpKjZQaq6w/lwJcjCqb9HNn0ohmH2B6W64wTkY+eHqYQul1M6PampewDKpg
         assert_eq!(tried("1.25", EC_DES_SECRET, "secret"), decoder);
         assert_eq!(tried("1.31", EC_SEED_SECRET, "secret"), decoder);
         assert_eq!(tried("1.24", EC_SEED_SECRET, "secret"), None);
+        assert_eq!(tried("1.24", EC_SEED_SECRET, "wrong-secret"), Some("error:06065064:digital envelope routines:EVP_DecryptFinal_ex:bad decrypt error:0906A065:PEM routines:PEM_do_header:bad decrypt"));
+        assert_eq!(compared_after_decrypting("1.24", EC_LEGACY_CERT, EC_SEED_SECRET), None);
         assert_eq!(tried("1.18", EC_IDEA_SECRET, "secret"), Some("error:0906B072:PEM routines:PEM_get_EVP_CIPHER_INFO:unsupported encryption"));
         assert_eq!(tried("1.28", EC_IDEA_SECRET, "secret"), Some("error:04800072:PEM routines::unsupported encryption"));
     }
