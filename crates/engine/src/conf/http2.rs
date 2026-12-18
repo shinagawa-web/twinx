@@ -17,6 +17,14 @@ pub const HTTP2_DIRECTIVES: &[Spec] = &[
     ("http2_chunk_size", HSL, 1, 1, false),
     ("http2_body_preread_size", HTTP | SRV, 1, 1, false),
     ("http2_max_concurrent_streams", HTTP | SRV, 1, 1, false),
+    ("spdy_chunk_size", HSL, 1, 1, false),
+    ("spdy_headers_comp", HTTP | SRV, 1, 1, false),
+    ("spdy_keepalive_timeout", HTTP | SRV, 1, 1, false),
+    ("spdy_max_concurrent_streams", HTTP | SRV, 1, 1, false),
+    ("spdy_pool_size", HTTP | SRV, 1, 1, false),
+    ("spdy_recv_buffer_size", HTTP, 1, 1, false),
+    ("spdy_recv_timeout", HTTP | SRV, 1, 1, false),
+    ("spdy_streams_index_size", HTTP | SRV, 1, 1, false),
 ];
 
 #[allow(dead_code)]
@@ -70,6 +78,7 @@ impl Builder<'_> {
             "http2_chunk_size" => level.http2_chunk_size = Some(size(&d.args[0]).map_err(at)?).filter(|&n| n > 0).ok_or_else(|| at("the http2 chunk size cannot be zero".into()))?,
             "http2_body_preread_size" => level.http2_body_preread_size = size(&d.args[0]).map_err(at)?.try_into().ok().filter(|&n| n < 1 << 31).ok_or_else(|| at("value is too large".into()))?,
             "http2_max_concurrent_streams" => level.http2_max_concurrent_streams = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
+            n if n.starts_with("spdy_") => self.obsolete.push(format!("invalid directive \"{n}\": ngx_http_spdy_module was superseded by ngx_http_v2_module in {}", d.at)),
             _ => return Ok(false),
         }
         Ok(true)

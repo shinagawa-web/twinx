@@ -397,6 +397,15 @@ mod tests {
     }
 
     #[test]
+    fn spdy_directives_warn_before_1_19() {
+        let spdy = "events { }\nhttp {\nspdy_headers_comp 1;\nserver {\nlisten 127.0.0.1:8080;\nspdy_chunk_size 8k;\n}\n}\n";
+        assert_eq!(checked_at("1.18", spdy).warnings, [said("invalid directive \"spdy_headers_comp\": ngx_http_spdy_module was superseded by ngx_http_v2_module", "/c/t.conf", 3), said("invalid directive \"spdy_chunk_size\": ngx_http_spdy_module was superseded by ngx_http_v2_module", "/c/t.conf", 6)]);
+        assert_eq!(checked_at("1.18", spdy).error, None);
+        assert_eq!(checked_at("1.19", spdy).error, Some(said("unknown directive \"spdy_headers_comp\"", "/c/t.conf", 3)));
+        assert_eq!(checked_at("1.18", "events { }\nhttp {\nserver {\nspdy_recv_buffer_size 1k;\n}\n}\n").error, Some(said("\"spdy_recv_buffer_size\" directive is not allowed here", "/c/t.conf", 4)));
+    }
+
+    #[test]
     fn listen_parameters_follow_the_chosen_version() {
         let spdy = "server {\nlisten 127.0.0.1:8080 spdy;\n}\n";
         assert_eq!(checked_at("1.18", spdy).warnings, [said("invalid parameter \"spdy\": ngx_http_spdy_module was superseded by ngx_http_v2_module", "/c/t.conf", 2)]);

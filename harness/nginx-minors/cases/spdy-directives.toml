@@ -1,0 +1,10 @@
+conf = '''
+events { }
+http {
+    spdy_headers_comp 1;
+    server {
+        listen 8080;
+        spdy_chunk_size 8k;
+    }
+}
+'''

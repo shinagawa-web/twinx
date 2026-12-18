@@ -9,7 +9,7 @@ pub fn twinx_has(name: &str) -> bool {
 }
 
 pub fn in_version(name: &str) -> bool {
-    name != "ssl" || crate::nginx_version::before("1.25")
+    (name != "ssl" || crate::nginx_version::before("1.25")) && (!name.starts_with("spdy_") || crate::nginx_version::before("1.19"))
 }
 
 pub const TWINX_DIRECTIVES: &[TwinxDirective] = &[
@@ -563,6 +563,14 @@ pub const TWINX_DIRECTIVES: &[TwinxDirective] = &[
     ("http2_chunk_size", &[Http, HttpServer, HttpLocation], 1, 1, false),
     ("http2_body_preread_size", &[Http, HttpServer], 1, 1, false),
     ("http2_max_concurrent_streams", &[Http, HttpServer], 1, 1, false),
+    ("spdy_chunk_size", &[Http, HttpServer, HttpLocation], 1, 1, false),
+    ("spdy_headers_comp", &[Http, HttpServer], 1, 1, false),
+    ("spdy_keepalive_timeout", &[Http, HttpServer], 1, 1, false),
+    ("spdy_max_concurrent_streams", &[Http, HttpServer], 1, 1, false),
+    ("spdy_pool_size", &[Http, HttpServer], 1, 1, false),
+    ("spdy_recv_buffer_size", &[Http], 1, 1, false),
+    ("spdy_recv_timeout", &[Http, HttpServer], 1, 1, false),
+    ("spdy_streams_index_size", &[Http, HttpServer], 1, 1, false),
     ("index", &[Http, HttpServer, HttpLocation], 1, MANY, false),
     ("try_files", &[HttpServer, HttpLocation], 2, MANY, false),
     ("root", &[Http, HttpServer, HttpLocation, HttpLocationIf], 1, 1, false),
