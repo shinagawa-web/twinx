@@ -1,0 +1,15 @@
+conf = '''
+events { }
+stream {
+    server {
+        listen 9000;
+        server_name db.example.com;
+        return ok;
+    }
+    server {
+        listen 9000;
+        server_name db.example.com;
+        return ok;
+    }
+}
+'''
