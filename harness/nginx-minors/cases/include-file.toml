@@ -1,0 +1,16 @@
+conf = '''
+events { }
+http {
+    include /etc/nginx/case/server.conf;
+}
+'''
+
+[files]
+"/etc/nginx/case/server.conf" = '''
+server {
+    listen 8080;
+    location / {
+        return 200 "included";
+    }
+}
+'''

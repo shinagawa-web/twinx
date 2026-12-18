@@ -1,20 +1,27 @@
 import json
 import pathlib
 import re
+import socket
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 
 HERE = pathlib.Path(__file__).resolve().parent
 CASES = HERE / "cases"
+CERTS = {"/certs/cert.pem": "cert.pem", "/certs/key.pem": "key.pem"}
 EMERG = re.compile(r"\[emerg\] (.*?)(?: in /cases/[^ ]+:\d+)?$")
+RETURN = re.compile(r'return\s+200\s+"([^"]*)"')
 NGINX_LOOP = (
     'for d in /cases/*/; do '
+    'if [ -d "${d}root" ]; then cp -r "${d}root/." /; fi; '
     'nginx -t -c "${d}nginx.conf" > "${d}nginx-$1.out" 2>&1; '
     'echo $? > "${d}nginx-$1.rc"; '
     'done'
 )
+CASE_KEYS = {"conf", "differs", "files", "request"}
+REQUEST_KEYS = {"method", "path", "host", "headers", "differs"}
 
 
 def nginx_message(output):
@@ -25,55 +32,182 @@ def nginx_message(output):
     return None
 
 
+def load(path):
+    data = tomllib.loads(path.read_text())
+    unknown = set(data) - CASE_KEYS
+    if unknown or "conf" not in data:
+        sys.exit(f"{path.name}: needs conf, may have {sorted(CASE_KEYS - {'conf'})}; unknown keys {sorted(unknown)}")
+    for name in data.get("files", {}):
+        if not name.startswith("/") or name in CERTS:
+            sys.exit(f"{path.name}: file {name} must be an absolute path other than {sorted(CERTS)}")
+    for r in data.get("request", []):
+        unknown = set(r) - REQUEST_KEYS
+        if unknown or "path" not in r:
+            sys.exit(f"{path.name}: a request needs path, may have {sorted(REQUEST_KEYS - {'path'})}; unknown keys {sorted(unknown)}")
+    return data
+
+
+def make_certs(work):
+    certs = work / "certs"
+    certs.mkdir()
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=localhost",
+                    "-keyout", str(certs / "key.pem"), "-out", str(certs / "cert.pem")], check=True, capture_output=True)
+    for f in certs.iterdir():
+        f.chmod(0o644)
+    return {path: (certs / name).read_text() for path, name in CERTS.items()}
+
+
+def request_bytes(r):
+    method = r.get("method", "GET")
+    head = f"{method} {r['path']} HTTP/1.1\r\nHost: {r.get('host', 'localhost')}\r\n"
+    head += "".join(f"{n}: {v}\r\n" for n, v in r.get("headers", {}).items())
+    return (head + "Connection: close\r\n\r\n").encode("utf-8", "surrogateescape")
+
+
+def request_json(r):
+    headers = {"Host": r.get("host", "localhost"), **r.get("headers", {}), "Connection": "close"}
+    return json.dumps({"scheme": "http", "host": "127.0.0.1", "port": 8080, "method": r.get("method", "GET"), "path": r["path"], "headers": headers})
+
+
+def wait_port(ip, up):
+    for _ in range(50):
+        try:
+            socket.create_connection((ip, 8080), timeout=0.2).close()
+            if up:
+                return True
+        except OSError:
+            if not up:
+                return True
+        time.sleep(0.1)
+    return False
+
+
+def send(ip, data):
+    with socket.create_connection((ip, 8080), timeout=3) as s:
+        s.sendall(data)
+        out = b""
+        try:
+            while chunk := s.recv(65536):
+                out += chunk
+        except (TimeoutError, ConnectionResetError):
+            pass
+    head, _, body = out.partition(b"\r\n\r\n")
+    parts = head.split(b" ", 2)
+    if len(parts) < 2 or not parts[1].isdigit():
+        return f"no answer {out[:60]!r}"
+    status = int(parts[1])
+    if status == 200:
+        return "body " + body.decode("utf-8", "replace")
+    return f"status {status}"
+
+
+def twinx_answer(answer, conf):
+    if answer.get("error"):
+        return "error " + answer["error"]["message"]
+    if answer.get("status") is not None:
+        return f"status {answer['status']}"
+    lines = conf.splitlines()
+    chosen = answer.get("location") or answer.get("server") or {}
+    line = chosen.get("line")
+    for text in lines[line - 1 if line else 0:]:
+        m = RETURN.search(text)
+        if m:
+            return "body " + m.group(1)
+    return f"chosen line {line} without return 200"
+
+
 def main():
     binary = sys.argv[1]
     only = set(sys.argv[2:])
     versions = [line.split() for line in subprocess.run([binary, "versions"], check=True, capture_output=True, text=True).stdout.splitlines()]
     if only:
         versions = [v for v in versions if v[0] in only]
-    cases = {}
-    for path in sorted(CASES.glob("*.toml")):
-        data = tomllib.loads(path.read_text())
-        unknown = set(data) - {"conf", "differs"}
-        if unknown or "conf" not in data:
-            sys.exit(f"{path.name}: needs conf, may have differs; unknown keys {sorted(unknown)}")
-        cases[path.stem] = data
+    cases = {path.stem: load(path) for path in sorted(CASES.glob("*.toml"))}
     work = pathlib.Path(tempfile.mkdtemp())
-    work.chmod(0o777)
+    work.chmod(0o755)
+    certs = make_certs(work)
+    root = work / "cases"
+    root.mkdir()
+    root.chmod(0o777)
     for name, data in cases.items():
-        (work / name).mkdir()
-        (work / name).chmod(0o777)
-        (work / name / "nginx.conf").write_text(data["conf"])
+        d = root / name
+        d.mkdir()
+        d.chmod(0o777)
+        (d / "nginx.conf").write_text(data["conf"])
+        files = {"nginx.conf": data["conf"], **certs}
+        for path, text in data.get("files", {}).items():
+            target = d / "root" / path.lstrip("/")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text)
+            files[path] = text
+        (work / f"{name}.json").write_text(json.dumps(files))
+        for i, r in enumerate(data.get("request", [])):
+            (work / f"{name}.request{i}.json").write_text(request_json(r))
     failures = []
+    started = time.monotonic()
     for minor, tag in versions:
         image = "nginx:" + tag.removeprefix("release-")
-        subprocess.run(["docker", "run", "--rm", "-v", f"{work}:/cases", image, "sh", "-c", NGINX_LOOP, "sh", minor], check=True)
-        out = subprocess.run([binary, "check", minor] + [str(work / n / "nginx.conf") for n in cases], check=True, capture_output=True, text=True).stdout
-        twinx = {pathlib.Path(line.split("\t", 1)[0]).parent.name: json.loads(line.split("\t", 1)[1]) for line in out.splitlines()}
-        for name, data in cases.items():
-            nginx_out = (work / name / f"nginx-{minor}.out").read_text()
-            nginx_ok = (work / name / f"nginx-{minor}.rc").read_text().strip() == "0"
-            answer = twinx[name]
-            twinx_ok = not answer["refused"]
-            nginx_said = nginx_message(nginx_out)
-            twinx_said = (answer.get("error") or {}).get("message")
-            if nginx_ok != twinx_ok:
-                why = f"nginx {'accepts' if nginx_ok else 'refuses'}, twinx {'accepts' if twinx_ok else 'refuses'}"
-            elif not nginx_ok and twinx_said and twinx_said != nginx_said:
-                why = "both refuse with different messages"
-            else:
-                why = None
-            expected = minor in data.get("differs", [])
-            if why and not expected:
-                failures.append(f"{name} at {minor} ({image}): {why}\n  nginx: {nginx_said or nginx_out.strip()}\n  twinx: {twinx_said}")
-            elif expected and not why:
-                failures.append(f"{name} at {minor} ({image}): nginx and twinx agree now; remove {minor} from differs")
-            said = next((line.split("] ", 1)[-1] for line in nginx_out.splitlines() if "[warn]" in line or "[emerg]" in line), "")
-            print(f"{'DIFF' if why else 'same'}{' (expected)' if why and expected else ''}  {minor}  {name}  {said}".rstrip())
+        cid = subprocess.run(["docker", "run", "-d", "--rm", "-v", f"{root}:/cases", "-v", f"{work / 'certs'}:/certs:ro", image, "sleep", "3600"],
+                             check=True, capture_output=True, text=True).stdout.strip()
+        try:
+            ip = subprocess.run(["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", cid],
+                                check=True, capture_output=True, text=True).stdout.strip()
+            subprocess.run(["docker", "exec", cid, "sh", "-c", NGINX_LOOP, "sh", minor], check=True)
+            out = subprocess.run([binary, "check", minor] + [str(work / f"{n}.json") for n in cases], check=True, capture_output=True, text=True).stdout
+            twinx = {pathlib.Path(line.split("\t", 1)[0]).stem: json.loads(line.split("\t", 1)[1]) for line in out.splitlines()}
+            for name, data in cases.items():
+                nginx_out = (root / name / f"nginx-{minor}.out").read_text()
+                nginx_ok = (root / name / f"nginx-{minor}.rc").read_text().strip() == "0"
+                answer = twinx[name]
+                twinx_ok = not answer["refused"]
+                nginx_said = nginx_message(nginx_out)
+                twinx_said = (answer.get("error") or {}).get("message")
+                if nginx_ok != twinx_ok:
+                    why = f"nginx {'accepts' if nginx_ok else 'refuses'}, twinx {'accepts' if twinx_ok else 'refuses'}"
+                elif not nginx_ok and twinx_said and twinx_said != nginx_said:
+                    why = "both refuse with different messages"
+                else:
+                    why = None
+                expected = minor in data.get("differs", [])
+                if why and not expected:
+                    failures.append(f"{name} at {minor} ({image}): {why}\n  nginx: {nginx_said or nginx_out.strip()}\n  twinx: {twinx_said}")
+                elif expected and not why:
+                    failures.append(f"{name} at {minor} ({image}): nginx and twinx agree now; remove {minor} from differs")
+                said = next((line.split("] ", 1)[-1] for line in nginx_out.splitlines() if "[warn]" in line or "[emerg]" in line), "")
+                print(f"{'DIFF' if why else 'same'}{' (expected)' if why and expected else ''}  {minor}  {name}  {said}".rstrip())
+                requests = data.get("request", [])
+                if not requests:
+                    continue
+                if not nginx_ok:
+                    failures.append(f"{name} at {minor} ({image}): nginx -t refuses, requests not sent")
+                    continue
+                conf = f"/cases/{name}/nginx.conf"
+                subprocess.run(["docker", "exec", cid, "sh", "-c", f'if [ -d /cases/{name}/root ]; then cp -r /cases/{name}/root/. /; fi; nginx -c {conf}'], check=True)
+                if not wait_port(ip, True):
+                    failures.append(f"{name} at {minor} ({image}): nginx did not listen on 8080")
+                    continue
+                out = subprocess.run([binary, "explain", minor, str(work / f"{name}.json")] + [str(work / f"{name}.request{i}.json") for i in range(len(requests))],
+                                     check=True, capture_output=True, text=True).stdout
+                explained = [json.loads(line.split("\t", 1)[1]) for line in out.splitlines()]
+                for i, (r, answer) in enumerate(zip(requests, explained)):
+                    got = send(ip, request_bytes(r))
+                    said = twinx_answer(answer, data["conf"])
+                    why = got != said
+                    expected = minor in r.get("differs", [])
+                    label = f"{name} request {i + 1} ({r.get('method', 'GET')} {r['path']!r} Host {r.get('host', 'localhost')!r})"
+                    if why and not expected:
+                        failures.append(f"{label} at {minor} ({image}): nginx {got}, twinx {said}")
+                    elif expected and not why:
+                        failures.append(f"{label} at {minor} ({image}): nginx and twinx agree now; remove {minor} from differs")
+                    print(f"{'DIFF' if why else 'same'}{' (expected)' if why and expected else ''}  {minor}  {label}  nginx {got}  twinx {said}")
+                subprocess.run(["docker", "exec", cid, "nginx", "-c", conf, "-s", "stop"], check=True, capture_output=True)
+                wait_port(ip, False)
+        finally:
+            subprocess.run(["docker", "rm", "-f", cid], capture_output=True)
     if failures:
         print("\n" + "\n".join(failures))
         sys.exit(1)
-    print(f"\n{len(cases)} cases agree with nginx at {len(versions)} minors")
+    print(f"\n{len(cases)} cases agree with nginx at {len(versions)} minors in {time.monotonic() - started:.0f} s")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,36 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080 default_server;
+        return 200 "default";
+    }
+    server {
+        listen 8080;
+        server_name example.com;
+        location / {
+            return 200 "named";
+        }
+    }
+}
+'''
+
+[[request]]
+path = "/"
+host = "example.com"
+
+[[request]]
+path = "/"
+host = "a\u0001b"
+
+[[request]]
+path = "/"
+host = "a@b"
+
+[[request]]
+path = "/"
+host = "example.com:x"
+
+[[request]]
+path = "http://example.com?x"
+host = "example.com"

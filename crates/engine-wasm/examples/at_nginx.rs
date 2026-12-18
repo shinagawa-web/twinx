@@ -3,7 +3,7 @@ use std::fs;
 use std::process::ExitCode;
 
 use twinx_engine::nginx_version::VERSIONS;
-use twinx_engine_wasm::{at_nginx, check_json, quote};
+use twinx_engine_wasm::{at_nginx, check_json, explain_json};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -16,21 +16,26 @@ fn main() -> ExitCode {
         }
         Some("check") if args.len() > 2 => {
             for path in &args[2..] {
-                let text = match fs::read_to_string(path) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        eprintln!("at_nginx: {path}: {e}");
-                        return ExitCode::FAILURE;
-                    }
-                };
-                let files = format!("{{\"nginx.conf\":{}}}", quote(&text));
+                let Some(files) = read(path) else { return ExitCode::FAILURE };
                 println!("{path}\t{}", at_nginx(Some(&args[1]), || check_json(&files, "nginx.conf")));
             }
             ExitCode::SUCCESS
         }
+        Some("explain") if args.len() > 3 => {
+            let Some(files) = read(&args[2]) else { return ExitCode::FAILURE };
+            for path in &args[3..] {
+                let Some(request) = read(path) else { return ExitCode::FAILURE };
+                println!("{path}\t{}", at_nginx(Some(&args[1]), || explain_json(&files, "nginx.conf", &request)));
+            }
+            ExitCode::SUCCESS
+        }
         _ => {
-            eprintln!("usage: at_nginx versions | at_nginx check <minor> <nginx.conf>...");
+            eprintln!("usage: at_nginx versions | at_nginx check <minor> <files.json>... | at_nginx explain <minor> <files.json> <request.json>...");
             ExitCode::FAILURE
         }
     }
+}
+
+fn read(path: &str) -> Option<String> {
+    fs::read_to_string(path).map_err(|e| eprintln!("at_nginx: {path}: {e}")).ok()
 }
