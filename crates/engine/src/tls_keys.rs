@@ -8,7 +8,7 @@ const ED448: &[u8] = &[0x2b, 0x65, 0x71];
 #[derive(Debug, PartialEq, Eq)]
 enum Public<'a> {
     Rsa(&'a [u8], &'a [u8]),
-    Point(&'static [u8], &'a [u8]),
+    Point(&'static [u8], std::borrow::Cow<'a, [u8]>),
 }
 
 pub fn no_password(key: &[u8]) -> Option<&'static str> {
@@ -108,12 +108,12 @@ pub fn mismatch(cert: &[u8], key: &[u8]) -> Option<&'static str> {
     let ours = match name.as_str() {
         "PRIVATE KEY" => pkcs8_key(&key)?,
         "RSA PRIVATE KEY" => rsa_key(&key)?,
-        "EC PRIVATE KEY" => Public::Point(EC, ec_point(&key)?),
+        "EC PRIVATE KEY" => Public::Point(EC, ec_point(&key)?.into()),
         _ => return None,
     };
     let differs = match (&theirs, &ours) {
         (Public::Rsa(n, e), Public::Rsa(m, f)) => n != m || e != f,
-        (Public::Point(a, p), Public::Point(b, q)) if a == b && p.len() == q.len() && p.first() == q.first() => p != q,
+        (Public::Point(a, p), Public::Point(b, q)) if a == b && p.len() == q.len() && (*a != EC || p.first() == q.first()) => p != q,
         _ => return None,
     };
     differs.then(|| if since("1.25") { "error:05800074:x509 certificate routines::key values mismatch" } else { "error:0B080074:x509 certificate routines:X509_check_private_key:key values mismatch" })
@@ -205,7 +205,7 @@ fn certificate_key(der: &[u8]) -> Option<Public<'_>> {
     let key = bits(key)?;
     match algorithm(alg)? {
         RSA => rsa_public(key),
-        other => Some(Public::Point(other, key)),
+        other => Some(Public::Point(other, key.into())),
     }
 }
 
@@ -231,12 +231,19 @@ fn pkcs8_key(der: &[u8]) -> Option<Public<'_>> {
     let [(0x02, _), (0x30, alg), (0x04, private), rest @ ..] = fields.as_slice() else { return None };
     match algorithm(alg)? {
         RSA => rsa_key(private),
-        EC => Some(Public::Point(EC, ec_point(private)?)),
-        other => {
-            let (_, public) = rest.iter().find(|(tag, _)| *tag == 0x81)?;
-            Some(Public::Point(other, bits(public)?))
-        }
+        EC => Some(Public::Point(EC, ec_point(private)?.into())),
+        other => match rest.iter().find(|(tag, _)| *tag == 0x81) {
+            Some((_, public)) => Some(Public::Point(other, bits(public)?.into())),
+            None if other == ED25519 => Some(Public::Point(ED25519, ed25519_public(private)?.into())),
+            None => None,
+        },
     }
+}
+
+fn ed25519_public(private: &[u8]) -> Option<Vec<u8>> {
+    let (0x04, seed, _) = tlv(private)? else { return None };
+    let seed: &[u8; 32] = seed.try_into().ok()?;
+    Some(ed25519_dalek::SigningKey::from_bytes(seed).verifying_key().to_bytes().to_vec())
 }
 
 #[cfg(test)]
@@ -353,6 +360,23 @@ MC4CAQAwBQYDK2VwBCIEIHIUh9l5qb28I852+3Dp6OUK3Z9dmDuTy3WogwIriSJQ
 -----END PRIVATE KEY-----
 ";
 
+    const ED_SEEDED_CERT: &str = "-----BEGIN CERTIFICATE-----
+MIIBGzCBzqADAgECAhQJl9ZuWkkkHsRIQnUQRWmwGNB1HTAFBgMrZXAwFDESMBAG
+A1UEAwwJbG9jYWxob3N0MB4XDTI2MTIxODA5MDM1NFoXDTM2MTIxNTA5MDM1NFow
+FDESMBAGA1UEAwwJbG9jYWxob3N0MCowBQYDK2VwAyEAFsdWzozKHtGIUyDQiKV+
+V7LKNS1pPdDHTigS0L4ggkOjMjAwMB0GA1UdDgQWBBSzjAjk66CMdEJkRL05qSpj
+Qd7HJjAPBgNVHRMBAf8EBTADAQH/MAUGAytlcANBAPiQVEesqAtBmIYYULIOzCFK
+CaxymVz383aPXKbKWiGv42nhmlQMUb8PDdExipi3j0IzQteeoFeTjN6TE/TOmA8=
+-----END CERTIFICATE-----
+";
+    const ED_SEED: &str = "-----BEGIN PRIVATE KEY-----
+MC4CAQAwBQYDK2VwBCIEIN7DIa1RcX//73Co4jCD8JXYrCVvK/oAslATR4TMr0cF
+-----END PRIVATE KEY-----
+";
+    const ED_OTHER_SEED: &str = "-----BEGIN PRIVATE KEY-----
+MC4CAQAwBQYDK2VwBCIEICKwfP/pusuLxsI79QFycsqsoRqx33egqimt/zTISC48
+-----END PRIVATE KEY-----
+";
     const OLD: Option<&str> = Some("error:0B080074:x509 certificate routines:X509_check_private_key:key values mismatch");
     const NEW: Option<&str> = Some("error:05800074:x509 certificate routines::key values mismatch");
 
@@ -370,6 +394,14 @@ MC4CAQAwBQYDK2VwBCIEIHIUh9l5qb28I852+3Dp6OUK3Z9dmDuTy3WogwIriSJQ
         assert_eq!(compared("1.24", EC_CERT, EC_KEY), None);
         assert_eq!(compared("1.24", EC_CERT, EC_OTHER), OLD);
         assert_eq!(compared("1.27", EC_CERT, EC_OTHER), NEW);
+    }
+
+    #[test]
+    fn ed25519_keys_without_the_public_key_are_derived_from_the_seed() {
+        assert_eq!(compared("1.24", ED_SEEDED_CERT, ED_SEED), None);
+        assert_eq!(compared("1.24", ED_SEEDED_CERT, ED_OTHER_SEED), OLD);
+        assert_eq!(compared("1.28", ED_SEEDED_CERT, ED_OTHER_SEED), NEW);
+        assert_eq!(compared("1.28", RSA_CERT, ED_SEED), None);
     }
 
     #[test]

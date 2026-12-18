@@ -1,0 +1,27 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /etc/nginx/case/ssl-certificate-key-ed25519-mismatch/cert.pem;
+        ssl_certificate_key /etc/nginx/case/ssl-certificate-key-ed25519-mismatch/key.pem;
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/ssl-certificate-key-ed25519-mismatch/cert.pem" = '''
+-----BEGIN CERTIFICATE-----
+MIIBGzCBzqADAgECAhQJl9ZuWkkkHsRIQnUQRWmwGNB1HTAFBgMrZXAwFDESMBAG
+A1UEAwwJbG9jYWxob3N0MB4XDTI2MTIxODA5MDM1NFoXDTM2MTIxNTA5MDM1NFow
+FDESMBAGA1UEAwwJbG9jYWxob3N0MCowBQYDK2VwAyEAFsdWzozKHtGIUyDQiKV+
+V7LKNS1pPdDHTigS0L4ggkOjMjAwMB0GA1UdDgQWBBSzjAjk66CMdEJkRL05qSpj
+Qd7HJjAPBgNVHRMBAf8EBTADAQH/MAUGAytlcANBAPiQVEesqAtBmIYYULIOzCFK
+CaxymVz383aPXKbKWiGv42nhmlQMUb8PDdExipi3j0IzQteeoFeTjN6TE/TOmA8=
+-----END CERTIFICATE-----
+'''
+"/etc/nginx/case/ssl-certificate-key-ed25519-mismatch/key.pem" = '''
+-----BEGIN PRIVATE KEY-----
+MC4CAQAwBQYDK2VwBCIEICKwfP/pusuLxsI79QFycsqsoRqx33egqimt/zTISC48
+-----END PRIVATE KEY-----
+'''
