@@ -419,6 +419,7 @@ pub const MOD_DIRECTIVES: &[Spec] = &[
     ("hash", UPS | SUPS, 1, 2, false),
     ("sticky", UPS, 2, usize::MAX, false),
     ("least_conn", UPS | SUPS, 0, 0, false),
+    ("least_time", UPS | SUPS, 1, 2, false),
     ("random", UPS | SUPS, 0, 2, false),
     ("zone", UPS | SUPS, 1, 2, false),
     ("listen", SRV, 1, usize::MAX, false),
