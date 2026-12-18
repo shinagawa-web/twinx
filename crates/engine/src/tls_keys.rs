@@ -302,6 +302,39 @@ MC4CAQAwBQYDK2VwBCIEIHIUh9l5qb28I852+3Dp6OUK3Z9dmDuTy3WogwIriSJQ
         assert_eq!(compared("1.28", RSA_CERT, ED_KEY), None);
     }
 
+    struct Given(Vec<(&'static str, &'static str)>);
+
+    impl crate::config::Files for Given {
+        fn read(&self, path: &std::path::Path) -> Result<(Vec<u8>, impl Sized), String> {
+            self.bytes(path, None).map(|d| (d, ())).map_err(|_| "missing".to_string())
+        }
+
+        fn bytes(&self, path: &std::path::Path, _: Option<u64>) -> Result<Vec<u8>, crate::config::Unread> {
+            self.0.iter().find(|(p, _)| std::path::Path::new(p) == path).map(|(_, d)| d.as_bytes().to_vec()).ok_or(crate::config::Unread::Open(2, "No such file or directory".into()))
+        }
+
+        fn glob(&self, _: &std::path::Path) -> Option<Vec<std::path::PathBuf>> {
+            None
+        }
+    }
+
+    fn loaded(pairs: &[(&str, &str)], passwords: bool) -> Result<(), String> {
+        use crate::tls_files::{Kind, Load};
+        let files = Given(vec![("/c/rsa.crt", RSA_CERT), ("/c/rsa.key", RSA_KEY), ("/c/ec.crt", EC_CERT), ("/c/ec.key", EC_KEY), ("/c/other.key", RSA_OTHER), ("/c/enc.key", "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMAA=\n-----END ENCRYPTED PRIVATE KEY-----\n")]);
+        let files_given = pairs.iter().flat_map(|(c, k)| [(Kind::Certificate, c.into(), "t.conf:3".to_string()), (Kind::Key, k.into(), "t.conf:4".to_string())]).collect();
+        at_nginx("1.28", || Load { prefix: "/p".into(), files: files_given, passwords }.check(&files).map(|_| ()))
+    }
+
+    #[test]
+    fn the_nth_key_is_compared_with_the_nth_certificate() {
+        assert_eq!(loaded(&[("/c/rsa.crt", "/c/rsa.key"), ("/c/ec.crt", "/c/ec.key")], false), Ok(()));
+        assert_eq!(loaded(&[("/c/rsa.crt", "/c/ec.key"), ("/c/ec.crt", "/c/rsa.key")], false), Ok(()));
+        assert_eq!(loaded(&[("/c/ec.crt", "/c/ec.key"), ("/c/rsa.crt", "/c/rsa.key"), ("/c/ec.crt", "/c/ec.key")], false), Ok(()));
+        assert_eq!(loaded(&[("/c/ec.crt", "/c/ec.key"), ("/c/rsa.crt", "/c/other.key")], false), Err("SSL_CTX_use_PrivateKey(\"/c/other.key\") failed (SSL: error:05800074:x509 certificate routines::key values mismatch)".into()));
+        assert_eq!(loaded(&[("/c/rsa.crt", "/c/enc.key")], false).unwrap_err().split(" failed").next(), Some("cannot load certificate key \"/c/enc.key\": PEM_read_bio_PrivateKey()"));
+        assert_eq!(loaded(&[("/c/rsa.crt", "/c/enc.key")], true), Ok(()));
+    }
+
     #[test]
     fn an_encrypted_key_without_passwords_is_worded_per_minor() {
         assert!(encrypted(b"-----BEGIN ENCRYPTED PRIVATE KEY-----\nMAA=\n-----END ENCRYPTED PRIVATE KEY-----\n"));
