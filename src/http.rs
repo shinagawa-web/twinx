@@ -576,12 +576,12 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
             found
         };
         let mut timed_out = None;
-        let mut scan = Scan::default();
+        let mut scan = Box::<Scan>::default();
         let (end, overflowed, mut room) = loop {
             if !buf.is_empty() && !(requests == 1 && crate::h2::PREFACE.starts_with(&buf[..buf.len().min(crate::h2::PREFACE.len())])) { phase.reading() }
             let empty = buf.iter().take_while(|&&c| c == b'\r' || c == b'\n').count();
             buf.drain(..empty);
-            if empty > 0 { scan = Scan::default() }
+            if empty > 0 { *scan = Scan::default() }
             let end = head_end(&buf);
             let max = match (overflow(&buf[..end.unwrap_or(buf.len())], default.level.header_buffer, &mut scan, buffers), end) {
                 (Err((status, at)), _) => break (at, Some(status), 0),
@@ -684,6 +684,15 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         let mut widen = framing.as_ref().ok().and_then(|_| origin.as_mut()?.reading.take()).and_then(|tell| tell(reading, level.client_body_timeout, level.http2_chunk_size, level.limit_req.is_empty() && level.auth_request.is_none()));
         let discarded = origin.is_some() && reading == Reading::Discarded;
         let late = origin.is_none() && reading == Reading::Discarded;
+        if reading == Reading::Unbuffered {
+            let buffer = usize::try_from(level.body_buffer).unwrap_or(usize::MAX);
+            let want = match framing {
+                Ok(Some(n)) => usize::try_from(n).unwrap_or(usize::MAX).min(buf.len().saturating_add(buffer)),
+                Ok(None) if matches!(dechunk(&buf, level.max_body), Ok(None)) => buf.len().saturating_add(buffer),
+                _ => 0,
+            };
+            while let Some(left) = want.checked_sub(buf.len()).filter(|&n| n > 0) { if crate::stream::read_ready(&mut stream, &mut buf, left) == 0 { break } }
+        }
         let limited = framing.is_ok_and(|n| origin.is_some() && matches!(take_body(&buf, n, level.max_body), Ok(None))) && preaccess(server, found, &r, &stream).await;
         let between = (!matches!(stream, Stream::Pipe(_))).then_some(level.client_body_timeout);
         let parsed = match framing {
@@ -6549,6 +6558,37 @@ pub(crate) mod tests {
                 within(Some(Duration::from_secs(2)), task).await.unwrap().unwrap();
             });
         }
+    }
+
+    #[test]
+    fn an_unbuffered_body_past_the_header_buffer_reaches_the_request_body() {
+        let _busy = serving_on();
+        block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let body = "0123456789".repeat(128);
+            let upstream = crate::clock::spawn_local(async move {
+                let (mut conn, _) = listener.accept().await.unwrap();
+                let mut seen = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !seen.windows(4).position(|w| w == b"\r\n\r\n").is_some_and(|at| seen.len() >= at + 4 + 1280) {
+                    let n = conn.read(&mut chunk).await.unwrap();
+                    if n == 0 { break }
+                    seen.extend_from_slice(&chunk[..n]);
+                }
+                conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                seen
+            });
+            let (mut client, task) = served(&format!("client_header_buffer_size 1k; proxy_request_buffering off; location / {{ add_header X-Body $request_body; proxy_pass http://127.0.0.1:{port}; }}")).await;
+            client.write_all(format!("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 1280\r\n\r\n{body}").as_bytes()).await.unwrap();
+            let mut got = Vec::new();
+            within(Some(Duration::from_secs(5)), client.read_to_end(&mut got)).await.unwrap().unwrap();
+            let got = String::from_utf8_lossy(&got);
+            assert!(got.contains(&format!("X-Body: {body}\r\n")), "{got}");
+            let seen = within(Some(Duration::from_secs(2)), upstream).await.unwrap().unwrap();
+            assert!(seen.ends_with(body.as_bytes()));
+            within(Some(Duration::from_secs(2)), task).await.unwrap().unwrap();
+        });
     }
 
     #[test]

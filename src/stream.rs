@@ -147,6 +147,13 @@ pub async fn read_until<S: AsyncRead + Unpin>(s: &mut S, buf: &mut Vec<u8>, max:
     reset_until(timer, deadline, lend(s, buf, max.max(1))).await.and_then(Result::ok).unwrap_or(0)
 }
 
+pub fn read_ready<S: AsyncRead + Unpin>(s: &mut S, buf: &mut Vec<u8>, max: usize) -> usize {
+    match std::pin::pin!(lend(s, buf, max.max(1))).poll(&mut Context::from_waker(std::task::Waker::noop())) {
+        Poll::Ready(Ok(n)) => n,
+        _ => 0,
+    }
+}
+
 fn lend<'a, S: AsyncRead + Unpin>(s: &'a mut S, buf: &'a mut Vec<u8>, max: usize) -> impl Future<Output = std::io::Result<usize>> + 'a {
     std::future::poll_fn(move |cx| {
         let lent = buf.capacity() == 0;
@@ -467,6 +474,20 @@ mod tests {
             assert_eq!(buf, b"xGET /");
             assert_eq!(read_until(&mut s, &mut buf, usize::MAX, &mut timer, || None).await, 10);
             assert_eq!(buf, b"xGET /0123456789");
+        });
+    }
+
+    #[test]
+    fn read_ready_takes_what_came_with_the_head_without_waiting() {
+        block_on(async {
+            let (mut s, mut other) = pair().await;
+            other.write_all(b"GET / HTTP/1.1\r\nContent-Length: 6\r\n\r\nbody").await.unwrap();
+            let (mut buf, mut timer) = (Vec::new(), None);
+            assert_eq!(read_until(&mut s, &mut buf, 37, &mut timer, || None).await, 37);
+            assert_eq!(read_ready(&mut s, &mut buf, 2), 2);
+            assert_eq!(read_ready(&mut s, &mut buf, 6), 2);
+            assert_eq!(read_ready(&mut s, &mut buf, 6), 0);
+            assert_eq!(buf, b"GET / HTTP/1.1\r\nContent-Length: 6\r\n\r\nbody");
         });
     }
 }
