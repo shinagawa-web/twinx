@@ -59,11 +59,11 @@ ci_tests() {
 }
 
 compile_unit_tests() {
-  cargo_in "$1" none test --profile "$TWINX_UNIT_PROFILE" --offline --no-run
+  cargo_in "$1" none test --workspace --profile "$TWINX_UNIT_PROFILE" --offline --no-run
 }
 
 unit_tests() {
-  cargo_in "$1" none test --profile "$TWINX_UNIT_PROFILE" --offline \
+  cargo_in "$1" none test --workspace --profile "$TWINX_UNIT_PROFILE" --offline \
     -- --test-threads="$TWINX_UNIT_THREADS"
 }
 

@@ -28,12 +28,14 @@ if [ "${1:-}" = --in-vm ]; then
       status=1
     fi
   }
-  step "cargo check --all-targets" cargo check --all-targets
+  step "cargo check --workspace --all-targets" cargo check --workspace --all-targets
   if [ "$status" -eq 0 ] && [ "$1" != none ]; then
     if [ "$1" = all ]; then
-      step "cargo test" cargo test
+      step "cargo test --workspace" cargo test --workspace
     else
-      step "cargo test -p $1" cargo test -p "$1"
+      packages=()
+      for p in "$@"; do packages+=(-p "$p"); done
+      step "cargo test ${packages[*]}" cargo test "${packages[@]}"
     fi
   fi
   echo
@@ -53,33 +55,35 @@ fi
 cd "$root"
 git fetch -q origin main 2>/dev/null || { sleep 1; git fetch -q origin main; } || echo "pre-push: git fetch failed; using the local origin/main"
 base=$(git merge-base origin/main HEAD)
-engine="" rootpkg="" other=""
+engine="" wasm="" rootpkg="" other=""
 while IFS= read -r f; do
   case "$f" in
     crates/engine/*) engine=1 ;;
+    crates/engine-wasm/*) wasm=1 ;;
     src/* | tests/* | benches/* | examples/* | build.rs) rootpkg=1 ;;
     Cargo.toml | Cargo.lock | vendor/* | crates/* | .cargo/*) other=1 ;;
   esac
 done < <({ git diff --name-only "$base"; git ls-files -o --exclude-standard; } | sort -u)
 
-if [ -z "$engine$rootpkg$other" ]; then
+if [ -z "$engine$wasm$rootpkg$other" ]; then
   echo "pre-push: no Rust changes against origin/main; nothing to check"
   exit 0
 fi
 if [ -n "$other" ] || { [ -n "$engine" ] && [ -n "$rootpkg" ]; }; then
-  tests=all
-elif [ -n "$engine" ]; then
-  tests=twinx-engine
+  tests=(all)
 else
-  tests=twinx
+  tests=()
+  [ -z "$rootpkg" ] || tests+=(twinx)
+  [ -z "$engine" ] || tests+=(twinx-engine)
+  [ -z "$engine$wasm" ] || tests+=(twinx-engine-wasm)
 fi
 
 start=$SECONDS
 set +e
 if [ "$(uname -s)" = Linux ]; then
-  bash "$root/scripts/pre-push.sh" --in-vm "$tests"
+  bash "$root/scripts/pre-push.sh" --in-vm "${tests[@]}"
 else
-  VM_DIR=$dir "$root/scripts/run.sh" bash scripts/pre-push.sh --in-vm "$tests"
+  VM_DIR=$dir "$root/scripts/run.sh" bash scripts/pre-push.sh --in-vm "${tests[@]}"
 fi
 rc=$?
 set -e

@@ -1080,10 +1080,10 @@ mod tests {
     #[test]
     fn answers_follow_the_given_nginx_version() {
         let conf = r#"{"m":"events { }\nhttp {\nserver {\nssl on;\n}\n}"}"#;
-        let refused = answer("null", r#"{"message":"unknown directive \"ssl\"; it was removed in nginx 1.25.1, \"listen ... ssl\" replaces it","file":"m","line":4}"#, true);
+        let refused = answer(r#"{"message":"unknown directive \"ssl\"","file":"m","line":4}"#, "", true);
         assert_eq!(at_nginx(None, check_failed, || check_json(conf, "m")), refused);
         assert_eq!(at_nginx(Some("1.30"), check_failed, || check_json(conf, "m")), refused);
-        assert_eq!(at_nginx(Some("1.18"), check_failed, || check_json(conf, "m")), answer("null", r#"{"message":"\"ssl\" directive is not implemented by twinx","file":"m","line":4}"#, false));
+        assert_eq!(at_nginx(Some("1.18"), check_failed, || check_json(conf, "m")), r#"{"error":{"message":"\"ssl on\" is not implemented by twinx, use \"listen ... ssl\"","file":"m","line":4},"notes":[],"warnings":[{"message":"the \"ssl\" directive is deprecated, use the \"listen ... ssl\" directive instead","file":"m","line":4}],"ignored":[],"conflicts":[],"refused":true,"wrapped":false}"#);
     }
 
     const UNKNOWN: &str = r#"{"message":"unknown nginx version \"1.99\"","file":null,"line":null}"#;
