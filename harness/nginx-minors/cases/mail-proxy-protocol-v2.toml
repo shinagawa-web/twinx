@@ -1,0 +1,11 @@
+conf = '''
+events { }
+mail {
+    auth_http 127.0.0.1:8081/auth;
+    server {
+        listen 8025;
+        protocol smtp;
+        proxy_protocol v2;
+    }
+}
+'''

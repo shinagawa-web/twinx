@@ -212,7 +212,7 @@ impl Builder<'_> {
                 "proxy" => { flag(d).map_err(at)?; }
                 "auth_http_pass_client_cert" => l.pass_client_cert = flag(d).map_err(at)?,
                 "max_errors" => l.max_errors = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
-                "proxy_protocol" => l.proxy_protocol = flag(d).map_err(at)?,
+                "proxy_protocol" => l.proxy_protocol = crate::units::proxy_protocol(d).map_err(at)?,
                 "proxy_smtp_auth" => l.smtp_auth = flag(d).map_err(at)?,
                 "resolver" if d.args == ["off"] => l.resolver = None,
                 "resolver" => l.resolver = Some(self.resolver(d).map_err(at)?),

@@ -382,7 +382,7 @@ pub fn stream_level_plain(host: &dyn Host, p: &mut StreamLevel, d: &Directive, m
             Ok(pieces) => p.ret = Some(pieces),
             Err(name) => stream_unimplemented(notes, &d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
         },
-        "proxy_protocol" => p.proxy_protocol = flag(d).map_err(at)?,
+        "proxy_protocol" => p.proxy_protocol = crate::units::proxy_protocol(d).map_err(at)?,
         "proxy_timeout" => p.timeout = millis(&d.args[0]).map_err(at)?,
         "proxy_requests" => p.requests = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
         "proxy_responses" => p.responses = Some(d.args[0].parse().map_err(|_| at("invalid number".into()))?),

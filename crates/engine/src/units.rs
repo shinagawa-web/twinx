@@ -24,6 +24,11 @@ pub fn flag(d: &Directive) -> Result<bool, String> {
     found.ok_or_else(|| format!("invalid value \"{value}\" in \"{name}\" directive, it must be \"on\" or \"off\""))
 }
 
+pub fn proxy_protocol(d: &Directive) -> Result<bool, String> {
+    if crate::nginx_version::before("1.31") { return flag(d) }
+    word(&d.args[0], &[("off", false), ("on", true), ("v2", true)])
+}
+
 pub fn word<T: Copy>(value: &str, words: &[(&str, T)]) -> Result<T, String> {
     words.iter().find(|w| w.0.eq_ignore_ascii_case(value)).map(|w| w.1).ok_or_else(|| format!("invalid value \"{value}\""))
 }

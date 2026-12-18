@@ -325,3 +325,14 @@ fn buffer_sizes_refuse_0_from_1_31() {
     assert_eq!(error("1.31", &stream("preread_buffer_size 0;")), Some("\"preread_buffer_size\" directive value must be nonzero in t.conf:1".into()));
     assert_eq!(error("1.31", &stream("proxy_buffer_size 0;")), Some("\"proxy_buffer_size\" directive value must be nonzero in t.conf:1".into()));
 }
+
+#[test]
+fn proxy_protocol_v2_is_a_value_from_1_31() {
+    use crate::nginx_version::with;
+    let pp = |value: &str| crate::units::proxy_protocol(&crate::config::Directive { name: "proxy_protocol".into(), args: vec![value.into()], block: None, at: "t.conf:3".into(), end: String::new() });
+    assert_eq!(with(at_minor("1.30"), || pp("v2")), Err("invalid value \"v2\" in \"proxy_protocol\" directive, it must be \"on\" or \"off\"".into()));
+    assert_eq!(with(at_minor("1.30"), || pp("on")), Ok(true));
+    assert_eq!(with(at_minor("1.31"), || pp("v2")), Ok(true));
+    assert_eq!(with(at_minor("1.31"), || pp("OFF")), Ok(false));
+    assert_eq!(with(at_minor("1.31"), || pp("v1")), Err("invalid value \"v1\"".into()));
+}
