@@ -151,7 +151,8 @@ pub struct Keepalive {
 
 impl Default for Keepalive {
     fn default() -> Keepalive {
-        Keepalive { max: 32, local: true, requests: 1000, time: Duration::from_secs(3600), timeout: Duration::from_secs(60) }
+        let since = crate::nginx_version::since;
+        Keepalive { max: if since("1.29") { 32 } else { 0 }, local: since("1.29"), requests: if since("1.19") { 1000 } else { 100 }, time: Duration::from_secs(3600), timeout: Duration::from_secs(60) }
     }
 }
 

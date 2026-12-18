@@ -174,7 +174,7 @@ macro_rules! proxy_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($
     pub proxy_pass_request_headers: bool = true,
     pub proxy_pass_request_body: bool = true,
     pub proxy_request_buffering: bool = true,
-    pub proxy_http_11: bool = true,
+    pub proxy_http_11: bool = crate::nginx_version::since("1.29"),
     pub proxy_h2: bool,
     pub proxy_pass_trailers: bool,
     pub proxy_buffer_size: K::Size = 4 << 10,

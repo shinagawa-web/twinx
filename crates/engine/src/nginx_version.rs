@@ -169,6 +169,46 @@ mod tests {
     }
 
     #[test]
+    fn keepalive_requests_default_is_1000_from_1_19() {
+        use crate::conf::LevelOf;
+        assert_eq!(with(at("1.18"), || LevelOf::nginx().keepalive_requests), 100);
+        assert_eq!(with(at("1.19"), || LevelOf::nginx().keepalive_requests), 1000);
+        assert_eq!(LevelOf::nginx().keepalive_requests, 1000);
+    }
+
+    #[test]
+    fn upstream_keepalive_requests_default_is_1000_from_1_19() {
+        let block = [crate::config::Directive { name: "keepalive".into(), args: vec!["8".into()], block: None, at: String::new(), end: String::new() }];
+        let requests = || crate::conf::upstream::upstream_keepalive(&block).unwrap().unwrap().requests;
+        assert_eq!(with(at("1.18"), requests), 100);
+        assert_eq!(with(at("1.19"), requests), 1000);
+    }
+
+    #[test]
+    fn sendfile_max_chunk_default_is_2m_from_1_21() {
+        use crate::conf::LevelOf;
+        assert_eq!(with(at("1.20"), || LevelOf::nginx().sendfile_max_chunk), 0);
+        assert_eq!(with(at("1.21"), || LevelOf::nginx().sendfile_max_chunk), 2 << 20);
+        assert_eq!(LevelOf::nginx().sendfile_max_chunk, 2 << 20);
+    }
+
+    #[test]
+    fn proxy_http_version_default_is_1_1_from_1_29() {
+        use crate::conf::LevelOf;
+        assert!(!with(at("1.28"), || LevelOf::nginx().proxy_http_11));
+        assert!(with(at("1.29"), || LevelOf::nginx().proxy_http_11));
+        assert!(LevelOf::nginx().proxy_http_11);
+    }
+
+    #[test]
+    fn upstreams_keep_32_connections_by_default_from_1_29() {
+        let keepalive = || crate::conf::upstream::upstream_keepalive(&[]).unwrap().map(|k| (k.max, k.local));
+        assert_eq!(with(at("1.28"), keepalive), None);
+        assert_eq!(with(at("1.29"), keepalive), Some((32, true)));
+        assert_eq!(keepalive(), Some((32, true)));
+    }
+
+    #[test]
     fn chosen_version_is_restored() {
         with(at("1.18"), || assert_eq!(chosen().minor, "1.18"));
         assert_eq!(chosen().minor, "1.30");
