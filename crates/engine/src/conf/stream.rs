@@ -127,8 +127,8 @@ pub fn stream_peer(host: &dyn Host, args: &[String]) -> Result<Result<(crate::st
             "fail_timeout" => peer.fail_timeout = seconds(value).map_err(|_| format!("invalid parameter \"{a}\""))?,
             "down" if value.is_empty() => peer.down = true,
             "backup" if value.is_empty() => peer.backup = true,
-            "resolve" if value.is_empty() => resolve = true,
-            "service" if a.contains('=') => {
+            "resolve" if value.is_empty() && crate::nginx_version::since("1.27") => resolve = true,
+            "service" if a.contains('=') && crate::nginx_version::since("1.27") => {
                 if value.is_empty() { return Err("service is empty".into()) }
                 service = Some(value.to_string())
             }

@@ -239,3 +239,42 @@ fn servers_are_grouped_by_address_without_comparing_all_pairs() {
     assert_eq!(grouped[..3], [(0, vec![0]), (n, (0..n).collect()), (1, vec![1])]);
     assert_eq!(grouped.len(), n + 1);
 }
+
+fn at_minor(minor: &str) -> Option<&'static crate::nginx_version::NginxVersion> {
+    Some(crate::nginx_version::NginxVersion::find(minor).unwrap())
+}
+
+fn args(line: &str) -> Vec<String> {
+    line.split(' ').map(String::from).collect()
+}
+
+#[test]
+fn upstream_server_resolve_and_service_are_parameters_from_1_27() {
+    use crate::nginx_version::with;
+    let http = |line: &str| upstream::http_peer(&Literals, &args(line), true).map(|(r, _)| r.is_some());
+    let stream = |line: &str| stream::stream_peer(&Literals, &args(line)).map(|r| r.is_ok());
+    assert_eq!(with(at_minor("1.26"), || http("backend.example:80 resolve")), Err("invalid parameter \"resolve\"".into()));
+    assert_eq!(with(at_minor("1.26"), || http("backend.example service=http resolve")), Err("invalid parameter \"service=http\"".into()));
+    assert_eq!(with(at_minor("1.27"), || http("backend.example:80 resolve")), Ok(true));
+    assert_eq!(with(at_minor("1.26"), || stream("backend.example:80 resolve").map(|_| ())), Err("invalid parameter \"resolve\"".into()));
+    assert_eq!(with(at_minor("1.26"), || stream("backend.example service=http resolve").map(|_| ())), Err("invalid parameter \"service=http\"".into()));
+    assert!(with(at_minor("1.27"), || stream("backend.example:80 resolve")).is_ok());
+}
+
+#[test]
+fn upstream_server_drain_and_route_are_parameters_from_1_29() {
+    use crate::nginx_version::with;
+    let peer = |line: &str| upstream::peer(&Literals, &args(line), true).map(|p| (p.drain, p.route));
+    assert_eq!(with(at_minor("1.28"), || peer("127.0.0.1:80 drain")), Err("invalid parameter \"drain\"".into()));
+    assert_eq!(with(at_minor("1.28"), || peer("127.0.0.1:80 route=a")), Err("invalid parameter \"route=a\"".into()));
+    assert_eq!(with(at_minor("1.29"), || peer("127.0.0.1:80 drain")), Ok((true, None)));
+    assert_eq!(with(at_minor("1.29"), || peer("127.0.0.1:80 route=a")), Ok((false, Some("a".into()))));
+}
+
+#[test]
+fn upstream_keepalive_0_is_accepted_from_1_29() {
+    use crate::nginx_version::with;
+    let block = [crate::config::Directive { name: "keepalive".into(), args: vec!["0".into()], block: None, at: "t.conf:3".into(), end: String::new() }];
+    assert_eq!(with(at_minor("1.28"), || upstream::upstream_keepalive(&block).map(|k| k.is_some())), Err("invalid value \"0\" in \"keepalive\" directive in t.conf:3".into()));
+    assert_eq!(with(at_minor("1.29"), || upstream::upstream_keepalive(&block).map(|k| k.is_some())), Ok(false));
+}

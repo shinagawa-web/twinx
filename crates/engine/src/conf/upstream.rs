@@ -11,8 +11,8 @@ pub fn peer(host: &dyn Host, args: &[String], analysis: bool) -> Result<Peer, St
     let (mut values, mut backup, mut down, mut drain, mut route) = ([("weight", 1u64), ("max_fails", 1), ("fail_timeout", 10), ("max_conns", 0)], false, false, false, None);
     for a in &args[1..] {
         if a == "backup" { backup = true; continue; }
-        if let Some(r) = a.strip_prefix("route=") { route = Some(r.to_string()); continue; }
-        if a == "down" || a == "drain" { (down, drain) = (true, a == "drain"); continue; }
+        if let Some(r) = a.strip_prefix("route=").filter(|_| crate::nginx_version::since("1.29")) { route = Some(r.to_string()); continue; }
+        if a == "down" || a == "drain" && crate::nginx_version::since("1.29") { (down, drain) = (true, a == "drain"); continue; }
         let invalid = || format!("invalid parameter \"{a}\"");
         let (name, value) = a.split_once('=').ok_or_else(invalid)?;
         let slot = values.iter_mut().find(|v| v.0 == name).ok_or_else(invalid)?;
@@ -24,6 +24,7 @@ pub fn peer(host: &dyn Host, args: &[String], analysis: bool) -> Result<Peer, St
 }
 
 pub fn http_peer(resolver: &dyn Host, args: &[String], analysis: bool) -> Result<(Resolving, Peer), String> {
+    if crate::nginx_version::before("1.27") { return Ok((None, peer(resolver, args, analysis)?)) }
     let (resolve, service) = (args[1..].iter().any(|a| a == "resolve"), args[1..].iter().find_map(|a| a.strip_prefix("service=")));
     let rest = || args[1..].iter().filter(|a| *a != "resolve" && !a.starts_with("service="));
     let host = &args[0];
@@ -56,7 +57,7 @@ pub fn upstream_keepalive(block: &[Directive]) -> Result<Option<Keepalive>, Stri
         let time = || millis(&d.args[0]).map_err(|e| directive(&e));
         match d.name.as_str() {
             "keepalive" => {
-                k.max = d.args[0].parse().map_err(|_| at(format!("invalid value \"{}\" in \"keepalive\" directive", d.args[0])))?;
+                k.max = d.args[0].parse().ok().filter(|&n| n > 0 || crate::nginx_version::since("1.29")).ok_or_else(|| at(format!("invalid value \"{}\" in \"keepalive\" directive", d.args[0])))?;
                 if let Some(a) = d.args.get(1).filter(|a| *a != "local") { return Err(at(format!("invalid parameter \"{a}\""))); }
                 k.local = d.args.len() > 1;
             }
