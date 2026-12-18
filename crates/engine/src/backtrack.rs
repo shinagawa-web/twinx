@@ -50,8 +50,23 @@ pub struct Invalid { reason: String, at: usize }
 
 impl Invalid {
     pub fn shown(&self, pattern: &str) -> String {
-        let rest = pattern.get(self.at..).filter(|r| !r.is_empty()).map(|r| format!(" at \"{r}\"")).unwrap_or_default();
-        format!("pcre2_compile() failed: {} in \"{pattern}\"{rest}", self.reason)
+        let (library, reason, at) = if crate::nginx_version::since("1.21") { ("pcre2", self.reason.as_str(), self.at) } else { ("pcre", self.pcre(), self.pcre_at()) };
+        let rest = pattern.get(at..).filter(|r| !r.is_empty()).map(|r| format!(" at \"{r}\"")).unwrap_or_default();
+        format!("{library}_compile() failed: {reason} in \"{pattern}\"{rest}")
+    }
+
+    fn pcre(&self) -> &str {
+        match self.reason.as_str() {
+            "missing closing parenthesis" => "missing )",
+            "unmatched closing parenthesis" => "unmatched parentheses",
+            "quantifier does not follow a repeatable item" => "nothing to repeat",
+            "two named subpatterns have the same name (PCRE2_DUPNAMES not set)" => "two named subpatterns have the same name",
+            reason => reason,
+        }
+    }
+
+    fn pcre_at(&self) -> usize {
+        if self.reason.starts_with("two named subpatterns") { self.at.saturating_sub(1) } else { self.at }
     }
 }
 
@@ -1218,6 +1233,25 @@ mod tests {
                 assert_eq!(cut(ours.find(t.as_bytes(), &Steps::default()).unwrap()), cut(expected), "{p} on {t}");
             }
         }
+    }
+
+    #[test]
+    fn refuses_with_the_words_of_pcre_before_nginx_1_21() {
+        let at = |minor| crate::nginx_version::with(crate::nginx_version::NginxVersion::find(minor).ok(), || ["a(", "a)b", "*a", "[a", "(?<n>a)(?<n>b)"].map(refused));
+        assert_eq!(at("1.20"), [
+            "pcre_compile() failed: missing ) in \"a(\"",
+            "pcre_compile() failed: unmatched parentheses in \"a)b\" at \")b\"",
+            "pcre_compile() failed: nothing to repeat in \"*a\" at \"*a\"",
+            "pcre_compile() failed: missing terminating ] for character class in \"[a\"",
+            "pcre_compile() failed: two named subpatterns have the same name in \"(?<n>a)(?<n>b)\" at \">b)\"",
+        ]);
+        assert_eq!(at("1.21"), [
+            "pcre2_compile() failed: missing closing parenthesis in \"a(\"",
+            "pcre2_compile() failed: unmatched closing parenthesis in \"a)b\" at \")b\"",
+            "pcre2_compile() failed: quantifier does not follow a repeatable item in \"*a\" at \"*a\"",
+            "pcre2_compile() failed: missing terminating ] for character class in \"[a\"",
+            "pcre2_compile() failed: two named subpatterns have the same name (PCRE2_DUPNAMES not set) in \"(?<n>a)(?<n>b)\" at \"b)\"",
+        ]);
     }
 
     #[test]
