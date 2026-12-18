@@ -431,7 +431,6 @@ pub fn stream_server(host: &dyn Host, d: &Directive, defaults: &HashSet<Socket>,
             Some(socket) => socket,
             None => listen_addr(host, &e.args[0], analysis, 0).map_err(|m| format!("{m} in {}", e.at))?.into(),
         };
-        let since = crate::nginx_version::since;
         let allowed: Vec<&str> = ["udp", "bind", "backlog=", "rcvbuf=", "sndbuf=", "ipv6only=", "reuseport", "ssl", "so_keepalive=", "proxy_protocol"].into_iter()
             .chain(since("1.21").then_some("fastopen="))
             .chain(since("1.25").then_some(["default_server", "accept_filter=", "deferred"]).into_iter().flatten())
