@@ -1,0 +1,17 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /etc/nginx/case/ssl-certificate-key-broken-base64/key.pem;
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/ssl-certificate-key-broken-base64/key.pem" = '''
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMG!!!!not*base64@@@@ByqGSM49AgEGCCqGSM49AwEH
+-----END PRIVATE KEY-----
+'''

@@ -1,0 +1,36 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /etc/nginx/case/ssl-certificate-key-two-keys-second-matches/cert.pem;
+        ssl_certificate_key /etc/nginx/case/ssl-certificate-key-two-keys-second-matches/key.pem;
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/ssl-certificate-key-two-keys-second-matches/cert.pem" = '''
+-----BEGIN CERTIFICATE-----
+MIIBXTCCAQSgAwIBAgIUYN1bkXg3QY+eN/VkypGDgx1RfSMwCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIxODExNDcyMVoYDzIxMjYxMTI0
+MTE0NzIxWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO
+PQMBBwNCAATBx3hBxMZu3IikzByP1DGSN9NsWVPN1gPlyNI0YJpePydjb0ibZ2Zs
+ktrzIZWu5qOHFR4gpCX2Zfz/EKDMd4QyozIwMDAdBgNVHQ4EFgQUbAIhEZXJYqCj
+TY7/CaTQae2at1UwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNHADBEAiBK
+8pq+KsUkDfxiPRiIYavc7dr6mjNGGRYq6igrsDeBAAIgPjktCJgDoSm00eQypd0g
+l7sfFvtm5Rgy+hXxPtOvz+s=
+-----END CERTIFICATE-----
+'''
+"/etc/nginx/case/ssl-certificate-key-two-keys-second-matches/key.pem" = '''
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgoMIxy7s7ybKW+65g
+orovtAbugOsUuH+rhDNSRbyT7y+hRANCAASodC1LdRn0eBoT2ZqXtvuWVh0OLtpq
+hRdbCUDUV9XzzZGovmMfVFOpanXNcsONuY0nXAwFZ2xY42FQBCJYYeX3
+-----END PRIVATE KEY-----
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgeoZ+l0I555xhTnjd
+LPhmsSnU/bA17C42CZgXnRT/cm+hRANCAATBx3hBxMZu3IikzByP1DGSN9NsWVPN
+1gPlyNI0YJpePydjb0ibZ2ZsktrzIZWu5qOHFR4gpCX2Zfz/EKDMd4Qy
+-----END PRIVATE KEY-----
+'''
