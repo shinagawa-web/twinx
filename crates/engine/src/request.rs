@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use crate::conf::LevelOf;
 use crate::conf::kind::Kind;
-use crate::nginx_version;
+use crate::nginx_version::{before, since};
 use crate::vars::text;
 
 pub struct Head<'a> {
@@ -19,11 +19,14 @@ pub fn parse<K: Kind>(to: Head<'_>, head: &[u8], level: &LevelOf<K>, h2: bool) -
     let mut lines = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l));
     *to.line = lines.next().unwrap_or_default().to_string();
     let mut words = to.line.split(' ').filter(|w| !w.is_empty());
-    let (method, target, version) = match [(); 4].map(|()| words.next()) { [Some(m), Some(t), Some(v), None] => (m, t, v), [Some(m @ "GET"), Some(t), None, _] => (m, t, ""), _ => return Err(400) };
+    let (method, target, version) = if before("1.21") { space_in_uri(&to.line).ok_or(400u16)? } else {
+        match [(); 4].map(|()| words.next()) { [Some(m), Some(t), Some(v), None] => (m, t, v), [Some(m @ "GET"), Some(t), None, _] => (m, t, ""), _ => return Err(400) }
+    };
+    let connect = method == "CONNECT" && (h2 || since("1.29"));
     *to.method = method.to_string();
     let valid_method = method.bytes().all(|c| c.is_ascii_uppercase() || c == b'_' || c == b'-');
     if !valid_method { return Err(400); }
-    if method != "CONNECT" && !target.starts_with(|c: char| c == '/' || c.is_ascii_alphabetic()) { return Err(400); }
+    if !connect && !target.starts_with(|c: char| c == '/' || c.is_ascii_alphabetic()) { return Err(400); }
     if !(h2 && ["HTTP/2.0", "HTTP/3.0"].contains(&version) || version.is_empty()) { http_version(version)?; }
     for line in lines.filter(|l| !l.is_empty()) {
         let Some((name, value)) = header_line(line, level)? else { continue };
@@ -40,15 +43,15 @@ pub fn parse<K: Kind>(to: Head<'_>, head: &[u8], level: &LevelOf<K>, h2: bool) -
     let host = hosts.next();
     if hosts.next().is_some() || (host.is_none() && http11(&*to.line)) { return Err(400); }
     *to.host = host.map(|h| valid_host(h).ok_or(400u16)).transpose()?;
-    if method == "CONNECT" { return Err(if !h2 && (target.starts_with('/') || !target.contains(':')) { 400 } else { 405 }); }
-    if target.bytes().any(|c| c < 0x20 || c == 0x7f) { return Err(400); }
+    if connect { return Err(if !h2 && (target.starts_with('/') || !target.contains(':')) { 400 } else { 405 }); }
+    if target.bytes().any(|c| c == 0 || c == b'\r' || since("1.21") && (c < 0x20 || c == 0x7f)) { return Err(400); }
     let target = target.split('#').next().unwrap_or_default();
     if h2 && !target.starts_with('/') { return Err(400); }
     let path = match (!target.starts_with('/')).then(|| target.split_once("://")).flatten() {
         Some((_, rest)) => {
             let (authority, path) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
             *to.host = Some(valid_host(authority).ok_or(400u16)?);
-            if path.starts_with('?') && nginx_version::before("1.19") { return Err(400); }
+            if path.starts_with('?') && before("1.19") { return Err(400); }
             if path.starts_with('/') { path.to_string() } else { format!("/{path}") }
         }
         _ => target.to_string(),
@@ -62,8 +65,23 @@ pub fn parse<K: Kind>(to: Head<'_>, head: &[u8], level: &LevelOf<K>, h2: bool) -
     if dot { uri = dots(&uri).ok_or(400u16)?.into(); }
     *to.uri = uri.into_owned();
     *to.target = path;
-    if method == "TRACE" { return Err(405); }
+    if method == "TRACE" || method == "CONNECT" && since("1.21") { return Err(405); }
     Ok(())
+}
+
+fn space_in_uri(line: &str) -> Option<(&str, &str, &str)> {
+    let (method, rest) = line.trim_start_matches(' ').split_once(' ')?;
+    let rest = rest.trim_start_matches(' ');
+    let mut from = 0;
+    let (target, after) = loop {
+        let Some(p) = rest[from..].find(' ') else { break (rest, "") };
+        let after = rest[from + p..].trim_start_matches(' ');
+        if after.is_empty() || after.starts_with('H') { break (&rest[..from + p], after) }
+        from = rest.len() - after.len();
+    };
+    let version = after.trim_end_matches(' ');
+    if target.is_empty() || version.contains(' ') || version.is_empty() && method != "GET" { return None }
+    Some((method, target, version))
 }
 
 fn header_line<'a, K: Kind>(line: &'a str, level: &LevelOf<K>) -> Result<Option<(&'a str, &'a str)>, u16> {
@@ -125,7 +143,7 @@ pub fn dots(path: &str) -> Option<String> {
 
 pub fn valid_host(h: &str) -> Option<String> {
     let b = h.as_bytes();
-    let (mut len, dot) = if nginx_version::since("1.29") { host_end(b)? } else { host_end_before_1_29(b)? };
+    let (mut len, dot) = if since("1.29") { host_end(b)? } else { host_end_before_1_29(b)? };
     if len > 0 && dot == len - 1 { len -= 1; }
     (len > 0).then(|| h[..len].to_ascii_lowercase())
 }
@@ -177,7 +195,7 @@ fn host_end_before_1_29(b: &[u8]) -> Option<(usize, usize)> {
             b'[' if i == 0 => state = State::Literal,
             b']' if state == State::Literal => { len = i + 1; state = State::Rest }
             b'\0' | b'/' => return None,
-            _ if (c <= 0x20 || c == 0x7f) && nginx_version::since("1.21") => return None,
+            _ if (c <= 0x20 || c == 0x7f) && since("1.21") => return None,
             _ => {}
         }
     }
@@ -234,5 +252,14 @@ mod tests {
         };
         assert_eq!(at("1.18", run), Err(400));
         assert_eq!(at("1.19", run), Ok(("/".to_string(), "/?x".to_string(), Some("a".to_string()))));
+    }
+
+    #[test]
+    fn space_in_uri_before_1_21() {
+        assert_eq!(space_in_uri("GET /a b HTTP/1.1"), Some(("GET", "/a b", "HTTP/1.1")));
+        assert_eq!(space_in_uri("GET /a  b"), Some(("GET", "/a  b", "")));
+        assert_eq!(space_in_uri("GET /a HTTP/1.0"), Some(("GET", "/a", "HTTP/1.0")));
+        assert_eq!(space_in_uri("GET /a Hb HTTP/1.1"), None);
+        assert_eq!(space_in_uri("POST /a b"), None);
     }
 }
