@@ -835,60 +835,57 @@ fn dechunk(buf: &[u8], max: u64) -> Result<Option<(Vec<u8>, usize)>, u16> {
     decode_chunked(buf, max).map(|(body, used)| used.map(|used| (body, used)))
 }
 
-fn chunk_line(buf: &[u8], at: usize) -> Result<Option<(String, usize)>, u16> {
-    let Some(n) = buf[at..].iter().position(|&c| c == b'\r' || c == b'\n') else { return Ok(None) };
-    let next = buf.get(at + n + 1).copied();
-    if buf[at + n] == b'\n' || next.is_some_and(|c| c != b'\n') { return Err(400) }
-    Ok(next.map(|_| (String::from_utf8_lossy(&buf[at..at + n]).to_string(), at + n + 2)))
-}
-
 fn decode_chunked(buf: &[u8], max: u64) -> Result<(Vec<u8>, Option<usize>), u16> {
-    let (mut body, mut at) = (Vec::new(), 0);
-    loop {
-        let Some((size, next)) = chunk_line(buf, at)? else { return Ok((body, None)) };
-        let size = chunk_size(&size).ok_or(400u16)?;
-        at = next;
-        if size == 0 { break; }
-        if (body.len() as u64).saturating_add(size) > max { return Err(413); }
-        let end = at + size as usize;
-        let after = buf.get(end..).unwrap_or_default();
-        if after.is_empty() || after == b"\r" { body.extend_from_slice(&buf[at..end.min(buf.len())]); return Ok((body, None)); }
-        if !after.starts_with(b"\r\n") { return Err(400) }
-        body.extend_from_slice(&buf[at..end]);
-        at = end + 2;
-    }
-    loop {
-        let Some((trailer, next)) = chunk_line(buf, at)? else { return Ok((body, None)) };
-        at = next;
-        if trailer.is_empty() { return Ok((body, Some(at))); }
-    }
+    let (body, used, ended) = chunks(buf, &mut Dechunk::default(), 0, max)?;
+    Ok((body, ended.then_some(used)))
 }
 
-fn chunks(buf: &[u8], mut left: u64, had: u64, max: u64) -> Result<(Vec<u8>, usize, u64, bool), u16> {
-    let (mut body, mut at) = (Vec::new(), 0);
-    loop {
-        let n = left.saturating_sub(2).min((buf.len() - at) as u64) as usize;
-        body.extend_from_slice(&buf[at..at + n]);
-        (at, left) = (at + n, left - n as u64);
-        if left > 2 { return Ok((body, at, left, false)) }
-        let (crlf, got) = (&b"\r\n"[2 - left as usize..], &buf[at..]);
-        let k = crlf.len().min(got.len());
-        if crlf[..k] != got[..k] { return Err(400) }
-        (at, left) = (at + k, left - k as u64);
-        if left > 0 { return Ok((body, at, left, false)) }
-        let Some((size, next)) = chunk_line(buf, at)? else { return Ok((body, at, 0, false)) };
-        let size = chunk_size(&size).ok_or(400u16)?;
-        if size == 0 { return Ok(match decode_chunked(&buf[at..], 0)? { (_, Some(n)) => (body, at + n, 0, true), _ => (body, at, 0, false) }) }
-        if (had + body.len() as u64).saturating_add(size) > max { return Err(413); }
-        (at, left) = (next, size + 2);
-    }
-}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ChunkPart { #[default] Start, Size, Extension, ExtensionLf, Data, AfterData, AfterDataLf, LastExtension, LastExtensionLf, Trailer, TrailerLf, TrailerHeader, TrailerHeaderLf }
 
-fn chunk_size(line: &str) -> Option<u64> {
-    let digits = line.find(|c: char| !c.is_ascii_hexdigit()).unwrap_or(line.len());
-    let (hex, rest) = line.split_at(digits);
-    let extension = rest.is_empty() || rest.starts_with([';', ' ', '\t']);
-    (digits > 0 && extension).then(|| u64::from_str_radix(hex, 16).ok()).flatten().filter(|&n| n <= i64::MAX as u64 / 16)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Dechunk { part: ChunkPart, size: u64 }
+
+fn chunks(buf: &[u8], d: &mut Dechunk, had: u64, max: u64) -> Result<(Vec<u8>, usize, bool), u16> {
+    let (mut body, mut at) = (Vec::new(), 0);
+    while at < buf.len() {
+        if d.part == ChunkPart::Data {
+            let n = d.size.min((buf.len() - at) as u64) as usize;
+            body.extend_from_slice(&buf[at..at + n]);
+            (at, d.size) = (at + n, d.size - n as u64);
+            if d.size == 0 { d.part = ChunkPart::AfterData; }
+            continue;
+        }
+        let c = buf[at];
+        at += 1;
+        let hex = (c as char).to_digit(16).map(u64::from);
+        d.part = match (d.part, c) {
+            (ChunkPart::Start, _) => { d.size = hex.ok_or(400u16)?; ChunkPart::Size }
+            (ChunkPart::Size, _) if d.size > i64::MAX as u64 / 16 => return Err(400),
+            (ChunkPart::Size, _) if hex.is_some() => { d.size = d.size * 16 + hex.unwrap_or(0); ChunkPart::Size }
+            (ChunkPart::Size, b'\r') if d.size == 0 => ChunkPart::LastExtensionLf,
+            (ChunkPart::Size, b';' | b' ' | b'\t') if d.size == 0 => ChunkPart::LastExtension,
+            (ChunkPart::Size, b'\r') => ChunkPart::ExtensionLf,
+            (ChunkPart::Size, b';' | b' ' | b'\t') => ChunkPart::Extension,
+            (ChunkPart::Extension, b'\r') => ChunkPart::ExtensionLf,
+            (ChunkPart::LastExtension, b'\r') => ChunkPart::LastExtensionLf,
+            (ChunkPart::TrailerHeader, b'\r') => ChunkPart::TrailerHeaderLf,
+            (ChunkPart::Extension | ChunkPart::LastExtension | ChunkPart::Trailer | ChunkPart::TrailerHeader, b'\n') => return Err(400),
+            (p @ (ChunkPart::Extension | ChunkPart::LastExtension | ChunkPart::TrailerHeader), _) => p,
+            (ChunkPart::ExtensionLf, b'\n') => {
+                if (had + body.len() as u64).saturating_add(d.size) > max { return Err(413); }
+                ChunkPart::Data
+            }
+            (ChunkPart::AfterData, b'\r') => ChunkPart::AfterDataLf,
+            (ChunkPart::AfterDataLf, b'\n') => ChunkPart::Start,
+            (ChunkPart::LastExtensionLf, b'\n') | (ChunkPart::TrailerHeaderLf, b'\n') => ChunkPart::Trailer,
+            (ChunkPart::Trailer, b'\r') => ChunkPart::TrailerLf,
+            (ChunkPart::Trailer, _) => ChunkPart::TrailerHeader,
+            (ChunkPart::TrailerLf, b'\n') => { *d = Dechunk::default(); return Ok((body, at, true)) }
+            _ => return Err(400),
+        };
+    }
+    Ok((body, at, false))
 }
 
 pub(crate) fn lingering(level: &Level) -> (Duration, Duration) {
@@ -949,6 +946,7 @@ struct Spill {
     length: u64,
     left: u64,
     chunked: Option<u64>,
+    dechunk: Dechunk,
 }
 
 impl Spill {
@@ -958,7 +956,7 @@ impl Spill {
             Err(e) => { error_log(level, r, &e); (None, PathBuf::new()) }
         };
         let n = length.unwrap_or(0);
-        Spill { path, file, length: n, left: n, chunked: length.is_none().then_some(0) }
+        Spill { path, file, length: n, left: n, chunked: length.is_none().then_some(0), dechunk: Dechunk::default() }
     }
 
     fn write(&mut self, r: &Request, level: &Level, buf: &mut Vec<u8>) -> Result<bool, u16> {
@@ -969,10 +967,10 @@ impl Spill {
             self.left -= n as u64;
             return Ok(self.left == 0);
         };
-        let (body, used, left, ended) = chunks(buf, self.left, had, level.max_body)?;
+        let (body, used, ended) = chunks(buf, &mut self.dechunk, had, level.max_body)?;
         self.put(r, level, &body);
         buf.drain(..used);
-        (self.length, self.left, self.chunked) = (self.length + used as u64, left, Some(had + body.len() as u64));
+        (self.length, self.chunked) = (self.length + used as u64, Some(had + body.len() as u64));
         Ok(ended)
     }
 
@@ -5274,11 +5272,11 @@ pub fn bound(peer: &SocketAddr, (local, transparent): (SocketAddr, bool)) -> Opt
 pub struct Unread { left: u64, chunked: Option<Chunked>, rest: Vec<u8>, cut: bool, wait: Option<Duration> }
 
 #[derive(Debug)]
-pub struct Chunked { tail: Vec<u8>, left: u64, had: u64 }
+pub struct Chunked { tail: Vec<u8>, dechunk: Dechunk, had: u64 }
 
 impl Chunked {
     fn new(tail: Vec<u8>) -> Chunked {
-        Chunked { tail, left: 0, had: 0 }
+        Chunked { tail, dechunk: Dechunk::default(), had: 0 }
     }
 
     fn after(raw: Vec<u8>, max: u64) -> (Vec<u8>, Chunked) {
@@ -5288,9 +5286,9 @@ impl Chunked {
     }
 
     fn decode(&mut self, max: u64) -> Result<(Vec<u8>, bool), u16> {
-        let (body, used, left, ended) = chunks(&self.tail, self.left, self.had, max)?;
+        let (body, used, ended) = chunks(&self.tail, &mut self.dechunk, self.had, max)?;
         self.tail.drain(..used);
-        (self.left, self.had) = (left, self.had + body.len() as u64);
+        self.had += body.len() as u64;
         Ok((body, ended))
     }
 }
@@ -10071,10 +10069,13 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!((buf.as_slice(), s.length), (&b"GET"[..], 31));
         s.done(&mut r).unwrap();
         assert_eq!(std::fs::read(r.body_file.unwrap()).unwrap(), b"abcdefgh");
-        assert_eq!(chunks(b"3\r\nabcX", 0, 0, 100), Err(400));
-        assert_eq!(chunks(b"\rX", 2, 0, 100), Err(400));
-        assert_eq!(chunks(b"c\r\n", 0, 90, 100), Err(413));
-        assert_eq!(chunks(b"bc\r\n2\r\nd", 4, 1, 100), Ok((b"bcd".to_vec(), 8, 3, false)));
+        let data = |size: u64| Dechunk { part: ChunkPart::Data, size };
+        assert_eq!(chunks(b"3\r\nabcX", &mut Dechunk::default(), 0, 100), Err(400));
+        assert_eq!(chunks(b"\rX", &mut Dechunk { part: ChunkPart::AfterData, size: 0 }, 0, 100), Err(400));
+        assert_eq!(chunks(b"c\r\n", &mut Dechunk::default(), 90, 100), Err(413));
+        let mut d = data(2);
+        assert_eq!(chunks(b"bc\r\n2\r\nd", &mut d, 1, 100), Ok((b"bcd".to_vec(), 8, false)));
+        assert_eq!(d, data(1));
     }
 
     #[test]
@@ -10177,6 +10178,10 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
 
     #[test]
     fn chunk_sizes() {
+        let chunk_size = |line: &str| {
+            let mut d = Dechunk::default();
+            chunks(format!("{line}\r\n").as_bytes(), &mut d, 0, u64::MAX).ok().map(|_| if d.part == ChunkPart::Trailer { 0 } else { d.size })
+        };
         assert_eq!((chunk_size("a"), chunk_size("00"), chunk_size("5;x=1"), chunk_size("5 ")), (Some(10), Some(0), Some(5), Some(5)));
         assert_eq!((chunk_size("7ffffffffffffff"), chunk_size("07ffffffffffffff"), chunk_size("800000000000000")), (Some(i64::MAX as u64 / 16), Some(i64::MAX as u64 / 16), None));
         assert_eq!((chunk_size("7fffffffffffffff"), chunk_size("10000000000000000")), (None, None));
@@ -10712,8 +10717,48 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         for bad in [&b"3\nabc\r\n0\r\n\r\n"[..], b"3\r\nabc\n0\r\n\r\n", b"3\r\nabc\r\n0\r\n\n", b"3;a\rb\r\nabc\r\n0\r\n\r\n", b"3\r\nabc\r\n0\r\nA: b\rc\r\n\r\n", b"3\r\nabc\rx"] {
             assert_eq!(decode_chunked(bad, 100), Err(400), "{:?}", String::from_utf8_lossy(bad));
         }
-        assert_eq!(chunk_line(b"a\r\nb", 0), Ok(Some(("a".to_string(), 3))));
-        assert_eq!(chunk_line(b"a\r", 0), Ok(None));
+        assert_eq!(decode_chunked(b"1\r\nb\r\n0\r\n\r", 100), Ok((b"b".to_vec(), None)));
+    }
+
+    #[test]
+    fn chunk_extensions_and_trailers_are_skipped_as_they_come() {
+        let (mut c, long) = (Chunked::new(b"3;".to_vec()), vec![b'x'; 4096]);
+        for _ in 0..256 {
+            c.tail.extend_from_slice(&long);
+            assert_eq!(c.decode(100), Ok((Vec::new(), false)));
+            assert!(c.tail.is_empty());
+        }
+        c.tail.extend_from_slice(b"\r\nabc\r\n0;");
+        assert_eq!(c.decode(100), Ok((b"abc".to_vec(), false)));
+        for _ in 0..256 {
+            c.tail.extend_from_slice(&long);
+            assert_eq!(c.decode(100), Ok((Vec::new(), false)));
+        }
+        c.tail.extend_from_slice(b"\r\n");
+        for _ in 0..256 {
+            c.tail.extend_from_slice(b"X-Trailer: ");
+            c.tail.extend_from_slice(&long);
+            c.tail.extend_from_slice(b"\r\n");
+            assert_eq!(c.decode(100), Ok((Vec::new(), false)));
+            assert!(c.tail.is_empty());
+        }
+        c.tail.extend_from_slice(b"\r\nGET");
+        assert_eq!((c.decode(100), c.tail.as_slice(), c.had), (Ok((Vec::new(), true)), &b"GET"[..], 3));
+        let dir = std::env::temp_dir().join(format!("twinx-spill-extension-{}", std::process::id()));
+        let level = Level { body_buffer: 4, body_temp_path: dir, max_body: 100, ..Level::default() };
+        let (_, mut r) = request("POST / HTTP/1.1\nHost: a\nTransfer-Encoding: chunked\n\n");
+        let (mut s, mut buf) = (Spill::open(&r, &level, None), b"2;".to_vec());
+        for _ in 0..256 {
+            buf.extend_from_slice(&long);
+            assert_eq!(s.write(&r, &level, &mut buf), Ok(false));
+            assert!(buf.is_empty());
+        }
+        buf.extend_from_slice(b"\r\nab\r\n0\r\nA: b\r\n\r\n");
+        assert_eq!(s.write(&r, &level, &mut buf), Ok(true));
+        s.done(&mut r).unwrap();
+        assert_eq!(std::fs::read(r.body_file.unwrap()).unwrap(), b"ab");
+        let mut c = Chunked::new(b"3;a\nb".to_vec());
+        assert_eq!(c.decode(100), Err(400));
     }
 
     #[test]

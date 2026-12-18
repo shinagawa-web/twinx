@@ -216,16 +216,10 @@ mod tests {
 """
 
 
-def render(entries, table_only=False):
-    out = ["&[\n"] if table_only else [HEADER]
+def render(entries):
+    out = [HEADER]
     for name, module, contexts, args, block in entries:
         ctx = ", ".join(f"Context::{c}" for c in contexts)
-        if table_only:
-            out.append(
-                f"    Directive {{ name: \"{name}\", module: \"{module}\", contexts: &[{ctx}], "
-                f"args: {args}, block: {'true' if block else 'false'} }},\n"
-            )
-            continue
         out.append(
             "    Directive {\n"
             f"        name: \"{name}\",\n"
@@ -235,25 +229,22 @@ def render(entries, table_only=False):
             f"        block: {'true' if block else 'false'},\n"
             "    },\n"
         )
-    out.append("]\n" if table_only else TESTS)
+    out.append(TESTS)
     return "".join(out)
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--source")
-    ap.add_argument("--tag", default=TAG)
-    ap.add_argument("--out", default=OUT)
-    ap.add_argument("--table-only", action="store_true")
     a = ap.parse_args()
     if a.source:
         entries = parse(a.source)
     else:
         with tempfile.TemporaryDirectory() as tmp:
-            subprocess.run(["git", "-c", "advice.detachedHead=false", "clone", "-q", "--depth", "1", "--branch", a.tag, REPO, tmp], check=True)
+            subprocess.run(["git", "-c", "advice.detachedHead=false", "clone", "-q", "--depth", "1", "--branch", TAG, REPO, tmp], check=True)
             entries = parse(tmp)
-    with open(a.out, "w") as f:
-        f.write(render(entries, a.table_only))
+    with open(OUT, "w") as f:
+        f.write(render(entries))
     modules = {e[1] for e in entries}
     names = {e[0] for e in entries}
     print(f"{len(entries)} entries, {len(names)} directives, {len(modules)} modules", file=sys.stderr)

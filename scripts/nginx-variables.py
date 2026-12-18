@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 
-import argparse
 import os
 import re
 import subprocess
@@ -79,8 +78,8 @@ def variables(src):
     return sorted(found)
 
 
-def render(vars, table_only=False):
-    lines = ["&["] if table_only else [
+def render(vars):
+    lines = [
         "pub struct NginxVariable {",
         "    pub name: &'static str,",
         "    pub protocol: &'static str,",
@@ -95,31 +94,23 @@ def render(vars, table_only=False):
             f'    NginxVariable {{ name: "{name}", protocol: "{protocol}", '
             f'module: "{module}", prefix: {"true" if prefix else "false"} }},'
         )
-    lines.append("]" if table_only else "];")
+    lines.append("];")
     return "\n".join(lines) + "\n"
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("source", nargs="?")
-    ap.add_argument("--source", dest="source_opt")
-    ap.add_argument("--tag", default=TAG)
-    ap.add_argument("--out", default=OUT)
-    ap.add_argument("--table-only", action="store_true")
-    a = ap.parse_args()
-    source = a.source_opt or a.source
-    if source:
-        vars = variables(source)
+    if len(sys.argv) > 1:
+        vars = variables(sys.argv[1])
     else:
         with tempfile.TemporaryDirectory() as tmp:
             src = os.path.join(tmp, "nginx")
             subprocess.run(
-                ["git", "-c", "advice.detachedHead=false", "clone", "--quiet", "--depth", "1", "--branch", a.tag, REPO, src],
+                ["git", "-c", "advice.detachedHead=false", "clone", "--quiet", "--depth", "1", "--branch", TAG, REPO, src],
                 check=True,
             )
             vars = variables(src)
-    with open(a.out, "w", encoding="utf-8") as fh:
-        fh.write(render(vars, a.table_only))
+    with open(OUT, "w", encoding="utf-8") as fh:
+        fh.write(render(vars))
     counts = {}
     for _, protocol, module, _ in vars:
         counts[(protocol, module)] = counts.get((protocol, module), 0) + 1
