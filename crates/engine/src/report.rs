@@ -249,7 +249,7 @@ mod tests {
             ("events { }\nhttp {\ninclude missing.conf;\nserver {\nlisten 443 ssl;\n}\n}", NO_CERTIFICATE),
             ("events { }\nhttp {\nserver {\nlisten 443 ssl;\ninclude missing.conf;\n}\n}", NO_CERTIFICATE),
             ("events { }\nhttp {\ninclude given.conf;\nserver {\nlisten 443 ssl;\n}\n}", NO_CERTIFICATE),
-            ("events { }\nhttp {\nserver {\nlisten a.example:443;\n}\nserver {\nlisten 443 ssl;\nssl_certificate a.crt;\nssl_certificate_key a.key;\n}\n}", NO_CERTIFICATE),
+            ("events { }\nhttp {\nserver {\nlisten a.example:443 ssl;\n}\nserver {\nlisten a.example:443 ssl;\nssl_certificate a.crt;\nssl_certificate_key a.key;\n}\n}", NO_CERTIFICATE),
             ("events { }\nhttp {\ninclude missing.conf;\naccess_log a.log main;\n}", "unknown log format \"main\", read as \"combined\""),
             ("stream {\nserver {\nlisten 443 ssl;\nreturn a;\ninclude missing.conf;\n}\n}", NO_CERTIFICATE),
             ("stream {\ninclude missing.conf;\nserver {\nlisten 9000;\nreturn a;\naccess_log a.log main;\n}\n}", "unknown log format \"main\""),

@@ -101,7 +101,12 @@ pub fn unix_url(rest: &str) -> Option<(&str, Option<String>)> {
 }
 
 pub fn stand_in(host: &dyn Host, name: &str) -> Option<IpAddr> {
-    if host.asks_system() || name.is_empty() || name.contains([':', '/', ' ']) || name.parse::<IpAddr>().is_ok() { return None }
+    if host.asks_system() { return None }
+    name_stand_in(name)
+}
+
+pub fn name_stand_in(name: &str) -> Option<IpAddr> {
+    if name.is_empty() || name.contains([':', '/', ' ']) || name.parse::<IpAddr>().is_ok() { return None }
     let hash = name.bytes().fold(0x811c_9dc5_u32, |h, b| (h ^ u32::from(b.to_ascii_lowercase())).wrapping_mul(0x0100_0193));
     let [_, a, b, c] = hash.to_be_bytes();
     Some(IpAddr::from([0, a, b, c.max(1)]))

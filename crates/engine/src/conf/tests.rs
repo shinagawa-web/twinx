@@ -555,3 +555,62 @@ fn a_bad_size_or_time_value_names_the_directive_as_nginx_does() {
     assert_eq!(error("events {} stream { server { listen 9000; proxy_timeout 1.5s; proxy_pass 127.0.0.1:1; } }"), invalid("proxy_timeout"));
     assert_eq!(error("events {} mail { server { listen 2525; protocol smtp; smtp_client_buffer 4q; } }"), invalid("smtp_client_buffer"));
 }
+
+struct Resolving;
+
+impl Host for Resolving {
+    fn root(&self) -> bool { false }
+    fn cpus(&self) -> usize { 1 }
+    fn page_size(&self) -> u64 { 4096 }
+    fn cacheline(&self) -> u64 { 64 }
+    fn hostname(&self) -> Option<String> { None }
+    fn user(&self, _: &str) -> std::io::Result<u32> { panic!("user") }
+    fn group(&self, _: &str) -> std::io::Result<u32> { panic!("group") }
+    fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+        let ips: &[[u8; 4]] = match host {
+            "twice.example" => &[[127, 0, 0, 1], [127, 0, 0, 1]],
+            "both.example" => &[[127, 0, 0, 1], [127, 0, 0, 2]],
+            _ => return Literals.resolve(host, port),
+        };
+        Ok(ips.iter().map(|ip| SocketAddr::new(IpAddr::from(*ip), port)).collect())
+    }
+    fn addrinfo(&self, name: &str) -> Vec<IpAddr> { Literals.addrinfo(name) }
+    fn trial_map(&self, _: u64) -> Result<Box<dyn core::any::Any>, String> { panic!("trial_map") }
+    fn files(&self) -> &dyn crate::config::Files { &NO_FILES }
+}
+
+#[test]
+fn listen_takes_every_resolved_address_and_drops_repeats_from_1_23() {
+    use crate::nginx_version::with;
+    let ports = |arg: &str| crate::listen::listen_ports(&Resolving, arg, false).map(|a| a.iter().map(ToString::to_string).collect::<Vec<_>>());
+    assert_eq!(with(at_minor("1.22"), || ports("twice.example:8080")), Ok(vec!["127.0.0.1:8080".to_string(), "127.0.0.1:8080".to_string()]));
+    assert_eq!(with(at_minor("1.23"), || ports("twice.example:8080")), Ok(vec!["127.0.0.1:8080".to_string()]));
+    for minor in ["1.22", "1.23"] {
+        assert_eq!(with(at_minor(minor), || ports("both.example:8080")), Ok(vec!["127.0.0.1:8080".to_string(), "127.0.0.2:8080".to_string()]), "{minor}");
+        assert_eq!(with(at_minor(minor), || ports("both.example:80-81")).map(|a| a.len()), Ok(4), "{minor}");
+    }
+    let stream = |arg: &str| {
+        let d = crate::config::Directive { name: "server".into(), args: Vec::new(), block: Some(vec![
+            crate::config::Directive { name: "listen".into(), args: vec![arg.into()], block: None, at: "t.conf:2".into(), end: String::new() },
+        ]), at: "t.conf:1".into(), end: String::new() };
+        stream::stream_server(&Resolving, &d, &HashSet::new(), &mut HashMap::new(), &mut Vec::new(), &mut Vec::new(), false).map(|s| s.listen.len())
+    };
+    assert_eq!(with(at_minor("1.22"), || stream("twice.example:9000")), Err("duplicate \"127.0.0.1:9000\" address and port pair in t.conf:2".into()));
+    assert_eq!(with(at_minor("1.23"), || stream("twice.example:9000")), Ok(1));
+    assert_eq!(with(at_minor("1.22"), || stream("both.example:9000")), Ok(2));
+}
+
+#[test]
+fn offline_names_do_not_share_one_wildcard_address() {
+    let error = |text: &str| crate::report::check(format!("{text}\nevents {{ }}\n").as_bytes(), Path::new("t.conf"), &NO_FILES, &Resolving).error.map(|e| e.message);
+    for text in [
+        "stream { server { listen a.example:53 bind; return x; } server { listen b.example:53 bind; return x; } }",
+        "stream { server { listen a.example:53 default_server; return x; } server { listen 53 default_server; return x; } }",
+        "http { server { listen a.example:80 backlog=10; } server { listen b.example:80 backlog=10; } }",
+        "http { server { listen a.example:80 default_server; } server { listen 80 default_server; } }",
+        "mail { auth_http 127.0.0.1:9000; server { listen a.example:25; listen 25; } }",
+    ] {
+        assert_eq!(error(text), None, "{text}");
+    }
+    assert_eq!(error("http { server { listen a.example:80; listen a.example:80; } }").map(|e| e.split(" in ").next().unwrap_or_default().to_string()), Some("a duplicate listen a.example:80".into()));
+}

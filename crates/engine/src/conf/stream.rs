@@ -429,9 +429,9 @@ pub fn stream_server(host: &dyn Host, d: &Directive, defaults: &HashSet<Socket>,
     for e in inner.iter().filter(|e| e.name == "listen") {
         let udp = e.args[1..].iter().any(|p| p == "udp");
         crate::listen::listen_url(&e.args[0]).map_err(|m| format!("{m} in {}", e.at))?;
-        let addr = match Socket::unix(&e.args[0]) {
-            Some(socket) => socket,
-            None => listen_addr(host, &e.args[0], analysis, 0).map_err(|m| crate::units::at(e, m))?.into(),
+        let addrs: Vec<Socket> = match Socket::unix(&e.args[0]) {
+            Some(socket) => vec![socket],
+            None => listen_addr(host, &e.args[0], analysis, 0).map_err(|m| crate::units::at(e, m))?.into_iter().map(Socket::from).collect(),
         };
         let allowed: Vec<&str> = ["udp", "bind", "backlog=", "rcvbuf=", "sndbuf=", "ipv6only=", "reuseport", "ssl", "so_keepalive=", "proxy_protocol"].into_iter()
             .chain(since("1.21").then_some("fastopen="))
@@ -447,25 +447,27 @@ pub fn stream_server(host: &dyn Host, d: &Directive, defaults: &HashSet<Socket>,
         };
         if let Some((p, _)) = clashes.iter().find(|c| udp && c.1) { return Err(format!("\"listen\" directive \"{p}\" parameter is incompatible with \"udp\" in {}", e.at)) }
         for a in e.args[1..].iter().filter(|a| a.starts_with("accept_filter=")) { ignored.push(format!("accept filters \"{a}\" are not supported on this platform, ignored in {}", e.at)) }
-        if params != Listening::default() { if udp { server.udp_sockets.push((addr.clone(), params)) } else { server.sockets.push((addr.clone(), params)) } }
-        let socket = (addr.clone(), udp);
-        if seen.contains(&socket) && since("1.25") { return Err(format!("a duplicate listen {} in {}", shown(host, &e.args[0], &addr), e.at)) }
-        if seen.contains(&socket) || before("1.25") && listened.contains_key(&socket) { return Err(format!("duplicate \"{}\" address and port pair in {}", shown(host, &e.args[0], &addr), e.at)) }
-        let set = e.args[1..].iter().any(|p| !["default_server", "udp", "ssl", "proxy_protocol"].contains(&p.as_str()));
-        if set && listened.get(&socket).is_some_and(|g| g.set) { return Err(format!("duplicate listen options for {} in {}", shown(host, &e.args[0], &addr), e.at)) }
-        if udp { server.udp_listen.push(addr.clone()) } else { server.listen.push(addr.clone()) }
-        if set { server.binds.push(socket.clone()) }
-        seen.push(socket.clone());
-        if has("proxy_protocol") { server.proxy_protocol_listen.push(addr.clone()) }
-        if has("ssl") { server.ssl_listen.push(addr.clone()) }
-        if has("default_server") {
-            if defaults.contains(&addr) { return Err(format!("a duplicate default server for {} in {}", shown(host, &e.args[0], &addr), e.at)) }
-            server.defaults.push(addr.clone());
+        for addr in addrs {
+            if params != Listening::default() { if udp { server.udp_sockets.push((addr.clone(), params)) } else { server.sockets.push((addr.clone(), params)) } }
+            let socket = (addr.clone(), udp);
+            if seen.contains(&socket) && since("1.25") { return Err(format!("a duplicate listen {} in {}", shown(host, &e.args[0], &addr), e.at)) }
+            if seen.contains(&socket) || before("1.25") && listened.contains_key(&socket) { return Err(format!("duplicate \"{}\" address and port pair in {}", shown(host, &e.args[0], &addr), e.at)) }
+            let set = e.args[1..].iter().any(|p| !["default_server", "udp", "ssl", "proxy_protocol"].contains(&p.as_str()));
+            if set && listened.get(&socket).is_some_and(|g| g.set) { return Err(format!("duplicate listen options for {} in {}", shown(host, &e.args[0], &addr), e.at)) }
+            if udp { server.udp_listen.push(addr.clone()) } else { server.listen.push(addr.clone()) }
+            if set { server.binds.push(socket.clone()) }
+            seen.push(socket.clone());
+            if has("proxy_protocol") { server.proxy_protocol_listen.push(addr.clone()) }
+            if has("ssl") { server.ssl_listen.push(addr.clone()) }
+            if has("default_server") {
+                if defaults.contains(&addr) { return Err(format!("a duplicate default server for {} in {}", shown(host, &e.args[0], &addr), e.at)) }
+                server.defaults.push(addr.clone());
+            }
+            let protocols = u8::from(has("proxy_protocol")) | (u8::from(has("ssl")) << 1);
+            let given = listened.entry(socket).or_default();
+            given.set |= set;
+            obsolete.extend(given.protocols(shown(host, &e.args[0], &addr), protocols, set).filter(|_| since("1.25")).map(|w| crate::units::at(e, w)));
         }
-        let protocols = u8::from(has("proxy_protocol")) | (u8::from(has("ssl")) << 1);
-        let given = listened.entry(socket).or_default();
-        given.set |= set;
-        obsolete.extend(given.protocols(shown(host, &e.args[0], &addr), protocols, set).filter(|_| since("1.25")).map(|w| crate::units::at(e, w)));
     }
     if !inner.iter().any(|e| e.name == "listen") { return Err(format!("no \"listen\" is defined for server in {}", d.at)) }
     Ok(server)

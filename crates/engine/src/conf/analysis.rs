@@ -32,7 +32,7 @@ pub fn conflicting_names(host: &dyn Host, block: &[Directive], sockets: &[Vec<(S
         else { vec![(0, n.to_string())] }
     };
     let written = |d: &Directive, addr: &Socket| {
-        let names = |l: &&Directive| l.name == "listen" && matches!((not_looked_up(host, &l.args[0]).and_then(|n| crate::addr::stand_in(host, n)), addr), (Some(ip), Socket::Inet(a)) if a.ip() == ip);
+        let names = |l: &&Directive| l.name == "listen" && crate::listen::stood_in(&l.args[0], addr).is_some();
         d.block.iter().flatten().find(names).map_or_else(|| addr.to_string(), |l| shown(host, &l.args[0], addr))
     };
     let mut conflicts = Vec::new();

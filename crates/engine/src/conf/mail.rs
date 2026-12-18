@@ -46,21 +46,23 @@ pub fn mail_server(host: &dyn Host, d: &Directive, l: &MailLevel, seen: &mut Vec
     let (mut ssl, mut ssl_at, mut proxy_protocol) = (Vec::new(), None, Vec::new());
     let (mut sockets, mut binds) = (Vec::new(), Vec::new());
     for e in inner.iter().filter(|e| e.name == "listen") {
-        let addr = listen_addr(host, &e.args[0], analysis, 0).map_err(|m| crate::units::at(e, m))?;
+        let addrs = listen_addr(host, &e.args[0], analysis, 0).map_err(|m| crate::units::at(e, m))?;
         let since = crate::nginx_version::since;
         let allowed: Vec<&str> = ["bind", "ssl", "backlog=", "rcvbuf=", "sndbuf=", "ipv6only=", "so_keepalive="].into_iter()
             .chain(since("1.19").then_some("proxy_protocol"))
             .chain(since("1.29").then_some("multipath"))
             .collect();
         let params = listening(&e.args[1..], &e.at, &allowed)?;
-        if seen.contains(&addr) { return Err(format!("duplicate \"{}\" address and port pair in {}", shown(host, &e.args[0], &addr.into()), e.at)) }
-        seen.push(addr);
-        if params != Listening::default() { sockets.push((addr, params)) }
-        if e.args[1..].iter().any(|p| p != "ssl" && p != "proxy_protocol") { binds.push(addr) }
-        listen.push(addr);
-        if e.args[1..].iter().any(|p| p == "ssl") { ssl.push(addr); ssl_at.get_or_insert_with(|| e.at.clone()); }
-        if e.args[1..].iter().any(|p| p == "proxy_protocol") { proxy_protocol.push(addr) }
-        if guessed.is_none() { guessed = Protocol::by_port(addr.port()) }
+        for addr in addrs {
+            if seen.contains(&addr) { return Err(format!("duplicate \"{}\" address and port pair in {}", shown(host, &e.args[0], &addr.into()), e.at)) }
+            seen.push(addr);
+            if params != Listening::default() { sockets.push((addr, params)) }
+            if e.args[1..].iter().any(|p| p != "ssl" && p != "proxy_protocol") { binds.push(addr) }
+            listen.push(addr);
+            if e.args[1..].iter().any(|p| p == "ssl") { ssl.push(addr); ssl_at.get_or_insert_with(|| e.at.clone()); }
+            if e.args[1..].iter().any(|p| p == "proxy_protocol") { proxy_protocol.push(addr) }
+            if guessed.is_none() { guessed = Protocol::by_port(addr.port()) }
+        }
     }
     if listen.is_empty() { return Err(format!("no \"listen\" is defined for server in {}", d.at)) }
     let protocol = l.protocol.or(guessed).ok_or_else(|| format!("unknown mail protocol for server in {}", d.at))?;
