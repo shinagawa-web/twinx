@@ -60,8 +60,8 @@ pub fn decrypted(key: &[u8], passwords: &[Vec<u8>]) -> Result<Option<(String, Ve
         Some("DES-CBC" | "SEED-CBC") if since("1.25") => return Err("error:1E08010C:DECODER routines::unsupported:No supported data to decode. Input type: PEM"),
         _ => {}
     }
-    let Some((name, size, iv, body)) = legacy(key) else { return Ok(None) };
-    passwords.iter().find_map(|password| unpadded(size, &bytes_to_key(password, &iv[..8], size), &iv, &body)).map(|plain| Some((name, plain))).ok_or_else(legacy_bad_decrypt)
+    let Some((name, cipher, iv, body)) = legacy(key) else { return Ok(None) };
+    passwords.iter().find_map(|password| unpadded(cipher, &bytes_to_key(password, &iv[..8], cipher.size), &iv, &body)).map(|plain| Some((name, plain))).ok_or_else(legacy_bad_decrypt)
 }
 
 fn legacy_cipher(key: &[u8]) -> Option<String> {
@@ -72,19 +72,37 @@ fn legacy_cipher(key: &[u8]) -> Option<String> {
     Some(lines.next()?.strip_prefix("DEK-Info: ")?.split_once(',')?.0.to_string())
 }
 
-fn legacy(key: &[u8]) -> Option<(String, usize, Vec<u8>, Vec<u8>)> {
+#[derive(Clone, Copy, PartialEq)]
+enum Family { Aes, Des, Tdes, Camellia, Aria }
+
+#[derive(Clone, Copy)]
+struct Cipher { family: Family, size: usize, block: usize }
+
+fn cipher(name: &str) -> Option<Cipher> {
+    let (family, size) = match name {
+        "AES-128-CBC" => (Family::Aes, 16), "AES-192-CBC" => (Family::Aes, 24), "AES-256-CBC" => (Family::Aes, 32),
+        "DES-EDE3-CBC" => (Family::Tdes, 24), "DES-CBC" => (Family::Des, 8),
+        "CAMELLIA-128-CBC" => (Family::Camellia, 16), "CAMELLIA-192-CBC" => (Family::Camellia, 24), "CAMELLIA-256-CBC" => (Family::Camellia, 32),
+        "ARIA-128-CBC" => (Family::Aria, 16), "ARIA-192-CBC" => (Family::Aria, 24), "ARIA-256-CBC" => (Family::Aria, 32),
+        _ => return None,
+    };
+    Some(Cipher { family, size, block: if matches!(family, Family::Des | Family::Tdes) { 8 } else { 16 } })
+}
+
+fn legacy(key: &[u8]) -> Option<(String, Cipher, Vec<u8>, Vec<u8>)> {
     let text = String::from_utf8_lossy(key);
     let mut lines = text.lines().map(|l| l.trim_end_matches('\r'));
     let name = lines.find_map(|l| l.strip_prefix("-----BEGIN ").and_then(|l| l.strip_suffix("-----")).filter(|n| n.ends_with(" PRIVATE KEY")))?.to_string();
     if lines.next()? != "Proc-Type: 4,ENCRYPTED" { return None }
-    let (cipher, iv) = lines.next()?.strip_prefix("DEK-Info: ")?.split_once(',')?;
-    let (size, block) = match cipher { "AES-128-CBC" => (16, 16), "AES-192-CBC" => (24, 16), "AES-256-CBC" => (32, 16), "DES-EDE3-CBC" => (24, 8), "DES-CBC" => (8, 8), _ => return None };
+    let (name_of_cipher, iv) = lines.next()?.strip_prefix("DEK-Info: ")?.split_once(',')?;
+    let cipher = cipher(name_of_cipher)?;
+    let block = cipher.block;
     let iv = (0..iv.len()).step_by(2).map(|i| iv.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect::<Option<Vec<u8>>>()?;
     if iv.len() != block { return None }
     let end = format!("-----END {name}-----");
     let body: Vec<u8> = lines.take_while(|l| *l != end).flat_map(|l| l.bytes().filter(|b| !b.is_ascii_whitespace())).collect();
     let body = crate::tls_files::base64(&body)?;
-    (!body.is_empty() && body.len() % block == 0).then_some((name, size, iv, body))
+    (!body.is_empty() && body.len() % block == 0).then_some((name, cipher, iv, body))
 }
 
 fn bytes_to_key(password: &[u8], salt: &[u8], size: usize) -> Vec<u8> {
@@ -99,16 +117,29 @@ fn bytes_to_key(password: &[u8], salt: &[u8], size: usize) -> Vec<u8> {
     key
 }
 
-fn unpadded(size: usize, key: &[u8], iv: &[u8], body: &[u8]) -> Option<Vec<u8>> {
+fn unpadded(cipher: Cipher, key: &[u8], iv: &[u8], body: &[u8]) -> Option<Vec<u8>> {
+    match (cipher.family, cipher.size) {
+        (Family::Des, _) => cbc_decrypted::<des::Des>(key, iv, body),
+        (Family::Tdes, _) => cbc_decrypted::<des::TdesEde3>(key, iv, body),
+        (Family::Aes, 16) => cbc_decrypted::<aes::Aes128>(key, iv, body),
+        (Family::Aes, 24) => cbc_decrypted::<aes::Aes192>(key, iv, body),
+        (Family::Aes, _) => cbc_decrypted::<aes::Aes256>(key, iv, body),
+        (Family::Camellia, 16) => cbc_decrypted::<camellia::Camellia128>(key, iv, body),
+        (Family::Camellia, 24) => cbc_decrypted::<camellia::Camellia192>(key, iv, body),
+        (Family::Camellia, _) => cbc_decrypted::<camellia::Camellia256>(key, iv, body),
+        (Family::Aria, 16) => cbc_decrypted::<aria::Aria128>(key, iv, body),
+        (Family::Aria, 24) => cbc_decrypted::<aria::Aria192>(key, iv, body),
+        (Family::Aria, _) => cbc_decrypted::<aria::Aria256>(key, iv, body),
+    }
+}
+
+fn cbc_decrypted<C>(key: &[u8], iv: &[u8], body: &[u8]) -> Option<Vec<u8>>
+where
+    C: cbc::cipher::BlockCipherDecrypt + cbc::cipher::KeyInit,
+{
     use cbc::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
     let mut buf = body.to_vec();
-    match (size, iv.len()) {
-        (8, 8) => cbc::Decryptor::<des::Des>::new_from_slices(key, iv).ok()?.decrypt_padded::<Pkcs7>(&mut buf).ok().map(<[u8]>::to_vec),
-        (24, 8) => cbc::Decryptor::<des::TdesEde3>::new_from_slices(key, iv).ok()?.decrypt_padded::<Pkcs7>(&mut buf).ok().map(<[u8]>::to_vec),
-        (16, _) => cbc::Decryptor::<aes::Aes128>::new_from_slices(key, iv).ok()?.decrypt_padded::<Pkcs7>(&mut buf).ok().map(<[u8]>::to_vec),
-        (24, _) => cbc::Decryptor::<aes::Aes192>::new_from_slices(key, iv).ok()?.decrypt_padded::<Pkcs7>(&mut buf).ok().map(<[u8]>::to_vec),
-        _ => cbc::Decryptor::<aes::Aes256>::new_from_slices(key, iv).ok()?.decrypt_padded::<Pkcs7>(&mut buf).ok().map(<[u8]>::to_vec),
-    }
+    cbc::Decryptor::<C>::new_from_slices(key, iv).ok()?.decrypt_padded::<Pkcs7>(&mut buf).ok().map(<[u8]>::to_vec)
 }
 
 fn legacy_bad_decrypt() -> &'static str {
@@ -778,6 +809,83 @@ T9LMFJpKjZQaq6w/lwJcjCqb9HNn0ohmH2B6W64wTkY+eHqYQul1M6PampewDKpg
         assert_eq!(tried("1.24", EC_SEED_SECRET, "secret"), None);
         assert_eq!(tried("1.18", EC_IDEA_SECRET, "secret"), Some("error:0906B072:PEM routines:PEM_get_EVP_CIPHER_INFO:unsupported encryption"));
         assert_eq!(tried("1.28", EC_IDEA_SECRET, "secret"), Some("error:04800072:PEM routines::unsupported encryption"));
+    }
+
+    const EC_LEGACY_CERT: &str = "-----BEGIN CERTIFICATE-----
+MIIBXDCCAQKgAwIBAgIUXgTFvIR8df8yn0YlG3xyybFB5KQwCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIxODEwNDQxOVoXDTM2MTIxNTEw
+NDQxOVowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0D
+AQcDQgAEARer9AacBkSqiFsZ0OLGTPKLkn5xk94Rwib8KkD0a0Heo9c3LwrANb+v
+A8hnBrReKllsCsq9FspkQ2ISme+KFqMyMDAwHQYDVR0OBBYEFGZcB0KmII7gad1o
+gQtE95gjhfIWMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIhAJxG
+j0rxc5GaMw3vUCaxP46+W+7VTp/plHSdeqiWxflVAiBIleLe6Nd8Tt8m7OfsDBMn
++5I2oMZumlNkjnYzV/tg6A==
+-----END CERTIFICATE-----
+";
+    const EC_CAMELLIA_128_SECRET: &str = "-----BEGIN EC PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: CAMELLIA-128-CBC,257A0DDC48312E203829A865608664A6
+
+ggBGVFpagF9x6Wi19Q0/iGL4ZmkIGYWJjPQywLhLgaResbvt2E1E7jzEv2AYhtEE
+ggnMYuz3nYuh5gMsF036c6VjepiCSR1LJk7dvl+Coq9LnH6SnZJur15mQ9Opiz/Y
+IfRMMdHJfSQV2EATEWKIdF/ucnEEbEI8/Be5uT7Du68=
+-----END EC PRIVATE KEY-----
+";
+    const EC_CAMELLIA_192_SECRET: &str = "-----BEGIN EC PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: CAMELLIA-192-CBC,A3709DE12EB2EF54210D4E179A6D3AB4
+
+c/7hZXiH0i7TRI3J7lY+Eehjz8n7AnB6CQvsAJYc3yPnc9LKDQBIPOlQ5tsnj+B9
+0pRC7vr/E6rHEFeIexf7LhCK7EqFu1k6rVcLq0buc/WoDvIj8ccMvK5H6DlrOHrt
+u1Awn1XrnSwmXq1ZeOGZoLKh+CTkHPZ/w5iFl5wQhP4=
+-----END EC PRIVATE KEY-----
+";
+    const EC_CAMELLIA_256_SECRET: &str = "-----BEGIN EC PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: CAMELLIA-256-CBC,D10297E53198FABD8C97C5BC0455E01E
+
+arKkxd73hgoVg83HhJ5HEwDTooZ6eQmeSfO1r41Bh4wiOp2MsqAoD5cvfnXUne04
+iJCmjcD36C6L31kCtaKRZmHsxET0mT2sJCZvk23r3SGH2AVHeavQp6PxTUv2QhqE
+dErCMGh9JU5GaNe9xXMDyjfoAT/2WFoHjghEGchmNNE=
+-----END EC PRIVATE KEY-----
+";
+    const EC_ARIA_128_SECRET: &str = "-----BEGIN EC PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: ARIA-128-CBC,0AD20FF00656B8C46BC3871784BDFF2C
+
+N4HpiwhEag+W3KgJNhXyrYZ9GKptHP78PoCuANv168e9+raVz4TR+bVaCBN5Eeil
+MZ8Ex5vO4/wbRbuhcCqsImM9304B1c2x5n53ulHGVxiVadaBa+4SLFaS+eYTU/xF
+2QOVcM/O10m9tJGw/3Z4saqyodFucmpOwXJGwbuDH1M=
+-----END EC PRIVATE KEY-----
+";
+    const EC_ARIA_192_SECRET: &str = "-----BEGIN EC PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: ARIA-192-CBC,4AF6AA5189B6307E6CB083FA653F3B9E
+
+2R/hPhJq0iyr6EsxQHCHLM8UBhmIrLrLSXkHsLBUnuaZZ1OQulRu4dehSkH0MK3n
+u36091GkeWo4r7A/K+palR/2WJJus75wcBbCoXcTTNXvclHVRsrrLBIsZH3vGeGL
+4HWScbHuhUYiBeW7q6f/81GQ5OXmEk+7JLF2cXWrzvQ=
+-----END EC PRIVATE KEY-----
+";
+    const EC_ARIA_256_SECRET: &str = "-----BEGIN EC PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: ARIA-256-CBC,D94832C6F44261A322089A980C8CA244
+
+JKyEjJydaS+A70yFdS9qCIJYE833ZNp+1U5E5AO40IIajGxKz6/yeY7cDXpNpPcK
+P4DMxgsrtjd6OTI8YH8Y2ZtVeswC0euPlY0P1AAX5C6NHyssTACTy4khY4TLTzoL
+WqqItTTxGh2JdiknB5Be6LuQ0OBErMhfpI1GwTa3KnI=
+-----END EC PRIVATE KEY-----
+";
+
+    #[test]
+    fn legacy_camellia_and_aria_keys_are_decrypted_and_compared() {
+        for key in [EC_CAMELLIA_128_SECRET, EC_CAMELLIA_192_SECRET, EC_CAMELLIA_256_SECRET, EC_ARIA_128_SECRET, EC_ARIA_192_SECRET, EC_ARIA_256_SECRET] {
+            assert_eq!(tried("1.31", key, "wrong-secret\nsecret\n"), None);
+            assert_eq!(tried("1.31", key, "wrong-secret\n"), Some("error:1C800064:Provider routines::bad decrypt error:04800065:PEM routines::bad decrypt"));
+            assert!(tried("1.18", key, "wrong-secret\n").unwrap().ends_with("PEM_do_header:bad decrypt"));
+            assert_eq!(compared_after_decrypting("1.31", EC_LEGACY_CERT, key), None);
+            assert_eq!(compared_after_decrypting("1.24", RSA_CERT, key), None);
+        }
     }
 
     #[test]
