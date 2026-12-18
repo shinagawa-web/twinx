@@ -4,6 +4,7 @@ const RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
 const EC: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
 const ED25519: &[u8] = &[0x2b, 0x65, 0x70];
 const ED448: &[u8] = &[0x2b, 0x65, 0x71];
+const DSA: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x38, 0x04, 0x01];
 const P256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
 const P384: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
 const P521: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x23];
@@ -13,6 +14,7 @@ enum Public<'a> {
     Rsa(&'a [u8], &'a [u8]),
     Point(&'static [u8], std::borrow::Cow<'a, [u8]>),
     Scalar(Option<&'a [u8]>, &'a [u8]),
+    Dsa(std::borrow::Cow<'a, [u8]>, usize),
 }
 
 pub fn no_password(key: &[u8]) -> Option<&'static str> {
@@ -172,10 +174,12 @@ pub fn mismatched(cert: &[u8], name: &str, key: &[u8]) -> Option<&'static str> {
         "PRIVATE KEY" => pkcs8_key(key)?,
         "RSA PRIVATE KEY" => rsa_key(key)?,
         "EC PRIVATE KEY" => ec_key(key, None)?,
+        "DSA PRIVATE KEY" => dsa_key(key)?,
         _ => return None,
     };
     let differs = match (&theirs, &ours) {
         (Public::Rsa(n, e), Public::Rsa(m, f)) => n != m || e != f,
+        (Public::Dsa(y, _), Public::Dsa(z, _)) => y != z,
         (Public::Point(EC, p), Public::Scalar(named, d)) if named.is_none_or(|named| Some(named) == curve) => {
             *p != ec_public(curve?, d, matches!(p.first(), Some(2 | 3)))?
         }
@@ -242,7 +246,7 @@ fn integer(d: &[u8]) -> &[u8] {
 fn algorithm(d: &[u8]) -> Option<&'static [u8]> {
     let (tag, oid) = *items(d)?.first()?;
     if tag != 0x06 { return None }
-    [RSA, EC, ED25519, ED448].into_iter().find(|known| *known == oid)
+    [RSA, EC, ED25519, ED448, DSA].into_iter().find(|known| *known == oid)
 }
 
 fn bits(d: &[u8]) -> Option<&[u8]> {
@@ -275,6 +279,11 @@ fn certificate_key(der: &[u8]) -> Option<(Public<'_>, Option<&[u8]>)> {
     };
     let public = match algorithm(alg)? {
         RSA => rsa_public(key)?,
+        DSA => {
+            let [(0x02, p), ..] = dsa_params(alg)?[..] else { return None };
+            let (0x02, y, _) = tlv(key)? else { return None };
+            Public::Dsa(integer(y).into(), modulus_bits(integer(p)))
+        }
         other => Public::Point(other, key.into()),
     };
     Some((public, curve))
@@ -286,6 +295,39 @@ fn rsa_key(der: &[u8]) -> Option<Public<'_>> {
         [(0x02, _), (0x02, n), (0x02, e), ..] => Some(Public::Rsa(integer(n), integer(e))),
         _ => None,
     }
+}
+
+fn dsa_params(alg: &[u8]) -> Option<Vec<(u8, &[u8])>> {
+    let (0x30, params) = *items(alg)?.get(1)? else { return None };
+    items(params)
+}
+
+fn dsa_key(der: &[u8]) -> Option<Public<'_>> {
+    let fields = sequence(der)?;
+    match fields.as_slice() {
+        [(0x02, _), (0x02, p), (0x02, _), (0x02, _), (0x02, y), (0x02, _), ..] => Some(Public::Dsa(integer(y).into(), modulus_bits(integer(p)))),
+        _ => None,
+    }
+}
+
+fn dsa_pkcs8_key<'a>(alg: &'a [u8], private: &'a [u8]) -> Option<Public<'a>> {
+    use crypto_bigint::{BoxedUint, Odd, modular::{BoxedMontyForm, BoxedMontyParams}};
+    let [(0x02, p), (0x02, _), (0x02, g)] = dsa_params(alg)?[..] else { return None };
+    let (0x02, x, _) = tlv(private)? else { return None };
+    let (p, g, x) = (integer(p), integer(g), integer(x));
+    let precision = u32::try_from(p.len().max(g.len()) * 8).ok()?.next_multiple_of(64);
+    let modulus = Option::<Odd<BoxedUint>>::from(Odd::new(BoxedUint::from_be_slice(p, precision).ok()?))?;
+    let params = BoxedMontyParams::new(modulus);
+    let base = BoxedMontyForm::new(BoxedUint::from_be_slice(g, precision).ok()?, &params);
+    let exponent = BoxedUint::from_be_slice_vartime(x);
+    let y = base.pow(&exponent).retrieve().to_be_bytes();
+    Some(Public::Dsa(integer(&y).to_vec().into(), modulus_bits(p)))
+}
+
+pub fn dsa_pkcs8_broken(der: &[u8]) -> bool {
+    let Some(fields) = sequence(der) else { return false };
+    let [(0x02, _), (0x30, alg), (0x04, private), ..] = fields.as_slice() else { return false };
+    algorithm(alg) == Some(DSA) && !matches!(tlv(private), Some((0x02, _, [])))
 }
 
 fn ec_key<'a>(der: &'a [u8], named: Option<&'a [u8]>) -> Option<Public<'a>> {
@@ -320,6 +362,7 @@ fn pkcs8_key(der: &[u8]) -> Option<Public<'_>> {
     let [(0x02, _), (0x30, alg), (0x04, private), rest @ ..] = fields.as_slice() else { return None };
     match algorithm(alg)? {
         RSA => rsa_key(private),
+        DSA => dsa_pkcs8_key(alg, private),
         EC => {
             let named = match items(alg)?.get(1) {
                 Some((0x06, oid)) => Some(*oid),
@@ -364,6 +407,7 @@ fn modulus_strong(bits: usize) -> bool {
 fn key_strong(der: &[u8]) -> Option<bool> {
     Some(match certificate_key(der)?.0 {
         Public::Rsa(n, _) => modulus_strong(modulus_bits(n)),
+        Public::Dsa(_, bits) => modulus_strong(bits),
         Public::Point(EC, point) => {
             let field = match point.first()? { 0x04 => (point.len() - 1) / 2, _ => point.len() - 1 };
             field * 8 >= 2 * SECURITY_BITS
@@ -1223,5 +1267,135 @@ uTVqgpAt/O/jPUfy/iaQEUKslkZtougwbttp+w==
         assert_eq!(dh("1.24", DH_1024), Some("error:1408518A:SSL routines:ssl3_ctx_ctrl:dh key too small"));
         assert_eq!(dh("1.25", DH_1024), Some("error:0A00018A:SSL routines::dh key too small"));
         assert_eq!(dh("1.31", DH_2048), None);
+    }
+
+    const DSA_CERT: &str = "-----BEGIN CERTIFICATE-----
+MIIEQTCCA++gAwIBAgIUKCOqxjuE7H6g77lRXOyZibIF4/4wCwYJYIZIAWUDBAMC
+MBQxEjAQBgNVBAMMCWxvY2FsaG9zdDAeFw0yNjEyMTgxMTI0MTVaFw0zNjEyMTUx
+MTI0MTVaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDCCA0MwggI2BgcqhkjOOAQBMIIC
+KQKCAQEA4bwjyAPtpX4Sw28Sn5ueuGh7lHaFucWyDeBnifa4xAAA94rlK7o89PPP
+ab0MR5W+rhzb4I9fACnOX8oUysrd1U/BbxTsZ1TFvgw1GvHTt2qgCX4z9hYLVZXf
+1s5joi/1GikQPoToHAs3qldK+zvlI5/yUY3ffT/o+BhiJoh+zHCpBsgezfK1wnSQ
+ZmyDxaJoTjHDU2p7cf6mc905Pp2KdytPWm8c1rKTJzBbLiuFFTEB4//50+jQfKzw
+PprAMvH4EEFqnPlNuYqTFctolfC+tBrQ2Fh0pCUx9PcihueOOaSU0tcZQiY/CS4j
+iU4ddYB3KHx1OJ9gOgmX+QerzyKepQIdAPl65vcRZKa+d+fAS/TUhxMx8H83kIPa
+Ku/yqF8CggEBAIpolVC0YdnpcnUMiLg44wTVddU068Y6lELz1hrN8rh002PuxZIJ
+ccijxejTJZSdqJxO34IC6U6bJESNWcDjzBtOTbjkihvXvbpTcSyEw2qs6HJ27PLU
+5f5xrny62MPh4AzaX4fCtS+NPeClvit8VvQ4zZdsffzXf1LpoREDPZvijBg6XBBB
+2f1vjMSOXZsGM6DvPgUFvQozk655L7V2xZlCAa/w3KuDHJ92ukmQFwoAO16FQlNs
+haRnz8AmPHLvtGJLA1UEJfdwx5IFdttChs+UwXy0tpzfPSUyP04fTX6DXBG7c3CU
+bpxdHZ2m4m0zv0dupsTx6kcFkF1u3D9KhqQDggEFAAKCAQBbCvwRSZ5yyIsNLEko
+jHDNMi8zwQnrhikKkQDH3jVhHVCglmTBKGucWZNBXySszOa0PtyEnd75vQ6hnNxw
++zDqdUDaRLGG9/habokycSvx0xBU2RIw3gVdEAWP9ZRyBUsSIoZO3+qQ3ESYRqwi
+f8vTEmyWNxkkvhAy2HgfXUlpsTkesPOYQTmVN+/CwkEDSintv3IC3qy53gU5kpxU
+IKzhk5PjqZ9nUPtFg2MBTAJhPFQwu76KW4nBmKAYlifrsozHYLwvdDGNLYENE8ID
+uHkwF13+gWoMh/2qCqq9CNHZxfRq9P5sTLV85l4Mi6Xod0plkB+bw5VhEyZSLLyf
+YJLAozIwMDAdBgNVHQ4EFgQUeud1VK7GJ+LOGJl71pI6hy2tZ/cwDwYDVR0TAQH/
+BAUwAwEB/zALBglghkgBZQMEAwIDPwAwPAIcATGhP918PY07t7MIHENvUMeLjIBk
+hqVddrvp8AIcL4q0u5wH1zESmXTKo6n9CCRrJaHGtZq7xkYx5Q==
+-----END CERTIFICATE-----
+";
+
+    const DSA_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MIICXQIBADCCAjYGByqGSM44BAEwggIpAoIBAQDhvCPIA+2lfhLDbxKfm564aHuU
+doW5xbIN4GeJ9rjEAAD3iuUrujz0889pvQxHlb6uHNvgj18AKc5fyhTKyt3VT8Fv
+FOxnVMW+DDUa8dO3aqAJfjP2FgtVld/WzmOiL/UaKRA+hOgcCzeqV0r7O+Ujn/JR
+jd99P+j4GGImiH7McKkGyB7N8rXCdJBmbIPFomhOMcNTantx/qZz3Tk+nYp3K09a
+bxzWspMnMFsuK4UVMQHj//nT6NB8rPA+msAy8fgQQWqc+U25ipMVy2iV8L60GtDY
+WHSkJTH09yKG5445pJTS1xlCJj8JLiOJTh11gHcofHU4n2A6CZf5B6vPIp6lAh0A
++Xrm9xFkpr5358BL9NSHEzHwfzeQg9oq7/KoXwKCAQEAimiVULRh2elydQyIuDjj
+BNV11TTrxjqUQvPWGs3yuHTTY+7FkglxyKPF6NMllJ2onE7fggLpTpskRI1ZwOPM
+G05NuOSKG9e9ulNxLITDaqzocnbs8tTl/nGufLrYw+HgDNpfh8K1L4094KW+K3xW
+9DjNl2x9/Nd/UumhEQM9m+KMGDpcEEHZ/W+MxI5dmwYzoO8+BQW9CjOTrnkvtXbF
+mUIBr/Dcq4Mcn3a6SZAXCgA7XoVCU2yFpGfPwCY8cu+0YksDVQQl93DHkgV220KG
+z5TBfLS2nN89JTI/Th9NfoNcEbtzcJRunF0dnabibTO/R26mxPHqRwWQXW7cP0qG
+pAQeAhx1uRWWZdmD43mWIEL2M00IGEuEUJUGoPzsSAsE
+-----END PRIVATE KEY-----
+";
+
+    const DSA_TRADITIONAL_KEY: &str = "-----BEGIN DSA PRIVATE KEY-----
+MIIDTgIBAAKCAQEA4bwjyAPtpX4Sw28Sn5ueuGh7lHaFucWyDeBnifa4xAAA94rl
+K7o89PPPab0MR5W+rhzb4I9fACnOX8oUysrd1U/BbxTsZ1TFvgw1GvHTt2qgCX4z
+9hYLVZXf1s5joi/1GikQPoToHAs3qldK+zvlI5/yUY3ffT/o+BhiJoh+zHCpBsge
+zfK1wnSQZmyDxaJoTjHDU2p7cf6mc905Pp2KdytPWm8c1rKTJzBbLiuFFTEB4//5
+0+jQfKzwPprAMvH4EEFqnPlNuYqTFctolfC+tBrQ2Fh0pCUx9PcihueOOaSU0tcZ
+QiY/CS4jiU4ddYB3KHx1OJ9gOgmX+QerzyKepQIdAPl65vcRZKa+d+fAS/TUhxMx
+8H83kIPaKu/yqF8CggEBAIpolVC0YdnpcnUMiLg44wTVddU068Y6lELz1hrN8rh0
+02PuxZIJccijxejTJZSdqJxO34IC6U6bJESNWcDjzBtOTbjkihvXvbpTcSyEw2qs
+6HJ27PLU5f5xrny62MPh4AzaX4fCtS+NPeClvit8VvQ4zZdsffzXf1LpoREDPZvi
+jBg6XBBB2f1vjMSOXZsGM6DvPgUFvQozk655L7V2xZlCAa/w3KuDHJ92ukmQFwoA
+O16FQlNshaRnz8AmPHLvtGJLA1UEJfdwx5IFdttChs+UwXy0tpzfPSUyP04fTX6D
+XBG7c3CUbpxdHZ2m4m0zv0dupsTx6kcFkF1u3D9KhqQCggEAWwr8EUmecsiLDSxJ
+KIxwzTIvM8EJ64YpCpEAx941YR1QoJZkwShrnFmTQV8krMzmtD7chJ3e+b0OoZzc
+cPsw6nVA2kSxhvf4Wm6JMnEr8dMQVNkSMN4FXRAFj/WUcgVLEiKGTt/qkNxEmEas
+In/L0xJsljcZJL4QMth4H11JabE5HrDzmEE5lTfvwsJBA0op7b9yAt6sud4FOZKc
+VCCs4ZOT46mfZ1D7RYNjAUwCYTxUMLu+iluJwZigGJYn67KMx2C8L3QxjS2BDRPC
+A7h5MBdd/oFqDIf9qgqqvQjR2cX0avT+bEy1fOZeDIul6HdKZZAfm8OVYRMmUiy8
+n2CSwAIcdbkVlmXZg+N5liBC9jNNCBhLhFCVBqD87EgLBA==
+-----END DSA PRIVATE KEY-----
+";
+
+    const DSA_OTHER_CERT: &str = "-----BEGIN CERTIFICATE-----
+MIIEQjCCA++gAwIBAgIURZN6e0efglM1mjIEDmwZM0UNl9swCwYJYIZIAWUDBAMC
+MBQxEjAQBgNVBAMMCWxvY2FsaG9zdDAeFw0yNjEyMTgxMTI0MTVaFw0zNjEyMTUx
+MTI0MTVaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDCCA0MwggI2BgcqhkjOOAQBMIIC
+KQKCAQEA4bwjyAPtpX4Sw28Sn5ueuGh7lHaFucWyDeBnifa4xAAA94rlK7o89PPP
+ab0MR5W+rhzb4I9fACnOX8oUysrd1U/BbxTsZ1TFvgw1GvHTt2qgCX4z9hYLVZXf
+1s5joi/1GikQPoToHAs3qldK+zvlI5/yUY3ffT/o+BhiJoh+zHCpBsgezfK1wnSQ
+ZmyDxaJoTjHDU2p7cf6mc905Pp2KdytPWm8c1rKTJzBbLiuFFTEB4//50+jQfKzw
+PprAMvH4EEFqnPlNuYqTFctolfC+tBrQ2Fh0pCUx9PcihueOOaSU0tcZQiY/CS4j
+iU4ddYB3KHx1OJ9gOgmX+QerzyKepQIdAPl65vcRZKa+d+fAS/TUhxMx8H83kIPa
+Ku/yqF8CggEBAIpolVC0YdnpcnUMiLg44wTVddU068Y6lELz1hrN8rh002PuxZIJ
+ccijxejTJZSdqJxO34IC6U6bJESNWcDjzBtOTbjkihvXvbpTcSyEw2qs6HJ27PLU
+5f5xrny62MPh4AzaX4fCtS+NPeClvit8VvQ4zZdsffzXf1LpoREDPZvijBg6XBBB
+2f1vjMSOXZsGM6DvPgUFvQozk655L7V2xZlCAa/w3KuDHJ92ukmQFwoAO16FQlNs
+haRnz8AmPHLvtGJLA1UEJfdwx5IFdttChs+UwXy0tpzfPSUyP04fTX6DXBG7c3CU
+bpxdHZ2m4m0zv0dupsTx6kcFkF1u3D9KhqQDggEFAAKCAQAFVA3BJBvV2mNqxh2L
+uNRc7NnsZuaZs/IRq48K9Rt0dP9duea2XUBCecFhLzwgE/bAmjtJqCkKBzn1CSq5
+UUHSwSzJcuQ9VzlQtjGWKt2WA4anzpF2KzweqHT+/ybhgpaquIhgD7EvjPiaU76H
+SRevxz6CvI4yTUF1+oXdKCTOaVAoHpQ9HehN/K1d2Kw4XCJH0cE2a+a2z1wFosVq
+YKRg5xZVFJKL4hDRm4r4RpbzugOKM3pgEbOtQM2oGhLay0dFVd9qfNo2NzKM6pWa
+P63/aXKxW/ZD3ni/jPB8/SVjJnHc5AJIjsK0kCzcSUXyUVLjUbymZw0cORY7gnKm
+mk9zozIwMDAdBgNVHQ4EFgQUJ33HFwSIb4md5n9f247r/WdoMEYwDwYDVR0TAQH/
+BAUwAwEB/zALBglghkgBZQMEAwIDQAAwPQIcN2fBXIBndSq85rlNiNSDuW0+qYa1
+iTgpZgZIggIdAJimI4p5Zb4q5rR9ZPqB2/u/rxf5VLXkv+SpBoM=
+-----END CERTIFICATE-----
+";
+
+    const DSA_1024_CERT: &str = "-----BEGIN CERTIFICATE-----
+MIICvjCCAmugAwIBAgIUbMB98CBG4DZ5yBJ3akrnnGZqcUAwCwYJYIZIAWUDBAMC
+MBQxEjAQBgNVBAMMCWxvY2FsaG9zdDAeFw0yNjEyMTgxMTI0MTVaFw0zNjEyMTUx
+MTI0MTVaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDCCAb8wggEzBgcqhkjOOAQBMIIB
+JgKBgQC+cMRlxBsY1e/ZNX0tWB8lyE14kB55Np95sgbUjUtRG+vl8cmhItLMkNd/
+lTWqFjPbYMXpmCIX6UWv31SngiMUrxY0uu5/LdR4CLGt3PAb2WiEfeFOBkF0vtiy
+2gTNVzNormv4H04Eg7hIbce9LWV+1SRgxlwaA9SDNEHgzX59aQIdAI4spDzY/Yro
+7JCCAfzRU93yv8JJG4etv380h9kCgYBAINlYo3lTYx+mUmWOIxbXVYBakGOvwm4m
+VFYMzdsfMVmtW8Oa++WVoFJmaP1mqoJw79d8dnBvU4TmIi9hJ5ctCvybx+T6UOzX
+qUpQ1UaQFreaKC10QhIsHpxVznZfDPsCi7XDLMEx3ZEp1DZa7tyrarTMyJinRnBZ
+JvoJIS1sggOBhQACgYEAi5Pp/Mb5K6Q9k4Cq8z+VI7FVAKCU2KJHTS/pNJHQDdKB
+X2If3Nji4MGXJEc2J7Ec/w51+csqRoIZgaECk9skRnsFu2aeH/kBipSOgW7fbsLW
+5vTyEfv3lRo2uOs18AjxzuKySs7UMwoK6LKg4zoc06CEZtXB+dtbaZG3ea9gMnqj
+MjAwMB0GA1UdDgQWBBR7NNHxqTxwrNcZeg5Yf3X6aEn3wTAPBgNVHRMBAf8EBTAD
+AQH/MAsGCWCGSAFlAwQDAgNAADA9AhxzG7oJXzT2WdHkzOZMLc24o5lPdcoOU19Q
+YG9wAh0Ahx6VdEbF7HExeh9VFdnyxi3G+6RW2MWEqQcxEg==
+-----END CERTIFICATE-----
+";
+
+    #[test]
+    fn dsa_keys_are_compared_by_their_public_value() {
+        for minor in ["1.24", "1.25"] {
+            assert_eq!(compared(minor, DSA_CERT, DSA_KEY), None);
+            assert_eq!(compared(minor, DSA_CERT, DSA_TRADITIONAL_KEY), None);
+            assert_eq!(compared(minor, RSA_CERT, DSA_KEY), None);
+        }
+        assert_eq!(compared("1.24", DSA_OTHER_CERT, DSA_KEY), Some("error:0B080074:x509 certificate routines:X509_check_private_key:key values mismatch"));
+        assert_eq!(compared("1.25", DSA_OTHER_CERT, DSA_KEY), Some("error:05800074:x509 certificate routines::key values mismatch"));
+    }
+
+    #[test]
+    fn a_dsa_leaf_key_under_2048_bits_is_too_small() {
+        assert_eq!(weak("1.24", DSA_1024_CERT), Some(("SSL_CTX_use_certificate", "error:140AB18F:SSL routines:SSL_CTX_use_certificate:ee key too small")));
+        assert_eq!(weak("1.25", DSA_1024_CERT), Some(("SSL_CTX_use_certificate", "error:0A00018F:SSL routines::ee key too small")));
+        assert_eq!(weak("1.25", DSA_CERT), None);
     }
 }

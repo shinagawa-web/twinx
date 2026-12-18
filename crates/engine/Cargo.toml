@@ -9,6 +9,7 @@ aes = "0.9"
 aria = "0.2"
 camellia = "0.2"
 cbc = "0.2"
+crypto-bigint = { version = "0.7", default-features = false, features = ["alloc"] }
 des = "0.9"
 ed25519-dalek = { version = "2", default-features = false }
 ed448-goldilocks = { version = "=0.14.0-pre.15", default-features = false, features = ["signing"] }

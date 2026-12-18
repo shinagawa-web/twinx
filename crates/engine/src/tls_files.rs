@@ -200,20 +200,29 @@ fn dh_der(data: &[u8]) -> Option<String> {
 fn key_der(name: &str, body: &[u8], headers: bool) -> Option<String> {
     let inner = match name {
         "PRIVATE KEY" => None,
-        "RSA PRIVATE KEY" => Some(("RSAPrivateKey", "error:04093004:rsa routines:old_rsa_priv_decode:RSA lib")),
-        "EC PRIVATE KEY" => Some(("EC_PRIVATEKEY", "error:10092010:elliptic curve routines:d2i_ECPrivateKey:EC lib error:100DE08E:elliptic curve routines:old_ec_priv_decode:decode error")),
+        "RSA PRIVATE KEY" => Some(("RSAPrivateKey", "error:04093004:rsa routines:old_rsa_priv_decode:RSA lib", "")),
+        "EC PRIVATE KEY" => Some(("EC_PRIVATEKEY", "error:10092010:elliptic curve routines:d2i_ECPrivateKey:EC lib error:100DE08E:elliptic curve routines:old_ec_priv_decode:decode error", "")),
+        "DSA PRIVATE KEY" => Some(("DSA", "error:0A07A00A:dsa routines:old_dsa_priv_decode:DSA lib", "error:0508000A:dsa routines::DSA lib ")),
         _ => return None,
     };
     if headers { return None }
     let der = base64(body)?;
+    if inner.is_none() && crate::tls_keys::dsa_pkcs8_broken(&der) { return Some(dsa_decode_error()) }
     if !der_too_long(&der) { return None }
     let pkcs8 = too_long_head("PKCS8_PRIV_KEY_INFO");
     if since("1.25") {
-        let inner = inner.map(|(t, _)| format!("{} ", too_long_head(t))).unwrap_or_default();
+        let inner = inner.map(|(t, _, lib)| format!("{} {lib}", too_long_head(t))).unwrap_or_default();
         return Some(format!("{} {inner}{pkcs8}", no_start_line(Kind::Key)));
     }
-    let inner = inner.map(|(t, lib)| format!("{} {lib} ", too_long_head(t))).unwrap_or_default();
+    let inner = inner.map(|(t, lib, _)| format!("{} {lib} ", too_long_head(t))).unwrap_or_default();
     Some(format!("{inner}{pkcs8} error:0907B00D:PEM routines:PEM_read_bio_PrivateKey:ASN1 lib"))
+}
+
+fn dsa_decode_error() -> String {
+    if since("1.25") {
+        return format!("{} error:068000A8:asn1 encoding routines::wrong tag error:0688010A:asn1 encoding routines::nested asn1 error error:05000068:dsa routines::decode error error:03000091:digital envelope routines::private key decode error", no_start_line(Kind::Key));
+    }
+    "error:0D0680A8:asn1 encoding routines:asn1_check_tlen:wrong tag error:0D06C03A:asn1 encoding routines:asn1_d2i_ex_primitive:nested asn1 error error:0A073068:dsa routines:dsa_priv_decode:decode error error:0606F091:digital envelope routines:EVP_PKCS82PKEY:private key decode error error:0907B00D:PEM routines:PEM_read_bio_PrivateKey:ASN1 lib".into()
 }
 
 fn no_such_file(path: &str) -> String {
@@ -399,6 +408,33 @@ mod tests {
         let broken = "-----BEGIN PRIVATE KEY-----\nMIIBszCBnAIBATANBgkqhkiG9w0BAQsFADA=\n-----END PRIVATE KEY-----\n";
         assert_eq!(said("1.24", Kind::Key, broken), Some(format!("{} error:0907B00D:PEM routines:PEM_read_bio_PrivateKey:ASN1 lib", at_nginx("1.24", || too_long_head("PKCS8_PRIV_KEY_INFO")))));
         assert_eq!(said("1.25", Kind::Key, &broken.replace("PRIVATE KEY", "EC PRIVATE KEY")), Some(at_nginx("1.25", || format!("{} {} {}", no_start_line(Kind::Key), too_long_head("EC_PRIVATEKEY"), too_long_head("PKCS8_PRIV_KEY_INFO")))));
+    }
+
+    const DSA_PKCS8_BROKEN: &str = "-----BEGIN PRIVATE KEY-----
+MIICXQIBADCCAjYGByqGSM44BAEwggIpAoIBAQDhvCPIA+2lfhLDbxKfm564aHuU
+doW5xbIN4GeJ9rjEAAD3iuUrujz0889pvQxHlb6uHNvgj18AKc5fyhTKyt3VT8Fv
+FOxnVMW+DDUa8dO3aqAJfjP2FgtVld/WzmOiL/UaKRA+hOgcCzeqV0r7O+Ujn/JR
+jd99P+j4GGImiH7McKkGyB7N8rXCdJBmbIPFomhOMcNTantx/qZz3Tk+nYp3K09a
+bxzWspMnMFsuK4UVMQHj//nT6NB8rPA+msAy8fgQQWqc+U25ipMVy2iV8L60GtDY
+WHSkJTH09yKG5445pJTS1xlCJj8JLiOJTh11gHcofHU4n2A6CZf5B6vPIp6lAh0A
++Xrm9xFkpr5358BL9NSHEzHwfzeQg9oq7/KoXwKCAQEAimiVULRh2elydQyIuDjj
+BNV11TTrxjqUQvPWGs3yuHTTY+7FkglxyKPF6NMllJ2onE7fggLpTpskRI1ZwOPM
+G05NuOSKG9e9ulNxLITDaqzocnbs8tTl/nGufLrYw+HgDNpfh8K1L4094KW+K3xW
+9DjNl2x9/Nd/UumhEQM9m+KMGDpcEEHZ/W+MxI5dmwYzoO8+BQW9CjOTrnkvtXbF
+mUIBr/Dcq4Mcn3a6SZAXCgA7XoVCU2yFpGfPwCY8cu+0YksDVQQl93DHkgV220KG
+z5TBfLS2nN89JTI/Th9NfoNcEbtzcJRunF0dnabibTO/R26mxPHqRwWQXW7cP0qG
+pAQeBBx1uRWWZdmD43mWIEL2M00IGEuEUJUGoPzsSAsE
+-----END PRIVATE KEY-----
+";
+
+    #[test]
+    fn dsa_keys_with_broken_der_are_worded_per_minor() {
+        let broken = "-----BEGIN DSA PRIVATE KEY-----\nMIIBszCBnAIBATANBgkqhkiG9w0BAQsFADA=\n-----END DSA PRIVATE KEY-----\n";
+        assert_eq!(said("1.24", Kind::Key, broken), Some(at_nginx("1.24", || format!("{} error:0A07A00A:dsa routines:old_dsa_priv_decode:DSA lib {} error:0907B00D:PEM routines:PEM_read_bio_PrivateKey:ASN1 lib", too_long_head("DSA"), too_long_head("PKCS8_PRIV_KEY_INFO")))));
+        assert_eq!(said("1.25", Kind::Key, broken), Some(at_nginx("1.25", || format!("{} {} error:0508000A:dsa routines::DSA lib {}", no_start_line(Kind::Key), too_long_head("DSA"), too_long_head("PKCS8_PRIV_KEY_INFO")))));
+        assert_eq!(said("1.24", Kind::Key, DSA_PKCS8_BROKEN), Some("error:0D0680A8:asn1 encoding routines:asn1_check_tlen:wrong tag error:0D06C03A:asn1 encoding routines:asn1_d2i_ex_primitive:nested asn1 error error:0A073068:dsa routines:dsa_priv_decode:decode error error:0606F091:digital envelope routines:EVP_PKCS82PKEY:private key decode error error:0907B00D:PEM routines:PEM_read_bio_PrivateKey:ASN1 lib".into()));
+        assert_eq!(said("1.25", Kind::Key, DSA_PKCS8_BROKEN), Some("error:1E08010C:DECODER routines::unsupported:No supported data to decode. Input type: PEM error:068000A8:asn1 encoding routines::wrong tag error:0688010A:asn1 encoding routines::nested asn1 error error:05000068:dsa routines::decode error error:03000091:digital envelope routines::private key decode error".into()));
+        assert_eq!(said("1.25", Kind::Key, &DSA_PKCS8_BROKEN.replace("pAQeBBx", "pAQeAhx")), None);
     }
 
     #[test]
