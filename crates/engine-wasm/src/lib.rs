@@ -216,7 +216,7 @@ impl Files for MapFiles {
 
     fn bytes(&self, path: &Path, limit: Option<u64>) -> Result<Vec<u8>, config::Unread> {
         let _open = OpenFile::open(&self.open).ok_or_else(|| config::Unread::Open(24, "Too many open files".into()))?;
-        let text = self.files.get(path.to_string_lossy().as_ref()).ok_or_else(|| match self.is_dir(path) { Ok(true) => config::Unread::Read(21, "Is a directory".into()), _ if self.whole => config::Unread::Open(2, "No such file or directory".into()), _ => config::Unread::NotGiven })?;
+        let text = self.files.get(path.to_string_lossy().as_ref()).ok_or_else(|| match self.is_dir(path) { Ok(true) => config::Unread::Read(21, "Is a directory".into()), _ => config::Unread::NotGiven })?;
         Ok(config::first(text.clone(), limit))
     }
 
@@ -232,6 +232,8 @@ impl Files for MapFiles {
     }
 
     fn complete(&self) -> bool { false }
+
+    fn whole(&self) -> bool { self.whole }
 
     fn deepest(&self) -> usize { MAX_NESTED }
 }
@@ -1020,6 +1022,15 @@ mod tests {
             ), false)
         );
         assert_eq!(check_json("{}", "a.conf"), answer(r#"{"message":"file \"a.conf\" was not given","file":null,"line":null}"#, "", true));
+    }
+
+    #[test]
+    fn a_whole_map_makes_only_certificates_and_keys_missing() {
+        let module = r#"{"nginx.conf":"load_module modules/ngx_http_geoip_module.so;\nevents {}\n"}"#;
+        assert!(check_json_with(module, "nginx.conf", true).contains(r#""refused":false"#));
+        let tls = r#"{"nginx.conf":"events {}\nhttp {\nserver {\nlisten 443 ssl;\nssl_certificate a.crt;\nssl_certificate_key a.key;\n}\n}\n"}"#;
+        assert!(check_json_with(tls, "nginx.conf", true).contains("BIO_new_file() failed"));
+        assert!(check_json_with(tls, "nginx.conf", false).contains(r#""refused":false"#));
     }
 
     #[test]

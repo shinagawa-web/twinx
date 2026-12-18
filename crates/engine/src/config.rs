@@ -15,6 +15,7 @@ pub trait Files {
     fn glob(&self, pattern: &Path) -> Option<Vec<PathBuf>>;
     fn is_dir(&self, _: &Path) -> Result<bool, Unread> { Err(Unread::NotGiven) }
     fn complete(&self) -> bool { true }
+    fn whole(&self) -> bool { false }
     fn deepest(&self) -> usize { usize::MAX }
 }
 

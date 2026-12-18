@@ -57,7 +57,7 @@ impl Load {
                     Some(data) => data.as_bytes().to_vec(),
                     None => match files.bytes(path, None) {
                         Ok(bytes) => bytes,
-                        Err(Unread::Open(2, _)) => return Err(format!("cannot load {} \"{shown}\": BIO_new_file() failed (SSL: {})", kind.what(), no_such_file(&shown))),
+                        Err(e) if matches!(e, Unread::Open(2, _)) || e == Unread::NotGiven && files.whole() => return Err(format!("cannot load {} \"{shown}\": BIO_new_file() failed (SSL: {})", kind.what(), no_such_file(&shown))),
                         Err(_) => { unread.push((kind.directive(), path.clone(), at.clone())); continue }
                     },
                 };
