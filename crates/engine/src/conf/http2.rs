@@ -1,4 +1,5 @@
 use super::*;
+use crate::nginx_version::before;
 
 pub const HTTP2_DIRECTIVES: &[Spec] = &[
     ("http2", HTTP | SRV, 1, 1, false),
@@ -48,7 +49,14 @@ impl Builder<'_> {
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));
         match d.name.as_str() {
             "http2" => level.http2 = flag(d).map_err(at)?,
-            "http2_max_field_size" | "http2_max_header_size" | "http2_max_requests" | "http2_idle_timeout" | "http2_recv_timeout" => {
+            "http2_max_field_size" | "http2_max_header_size" => if before("1.19") { size(&d.args[0]).map_err(|_| invalid())?; } else { self.obsolete.push(format!("the \"{}\" directive is obsolete, use the \"large_client_header_buffers\" directive instead in {}", d.name, d.at)) },
+            "http2_max_requests" | "http2_idle_timeout" | "http2_recv_timeout" if before("1.19") => {
+                if d.name == "http2_max_requests" { d.args[0].parse::<u64>().ok().filter(|_| atoi(&d.args[0])).ok_or_else(|| at(format!("\"{}\" directive invalid number", d.name)))?; } else { seconds(&d.args[0]).map_err(|_| invalid())?; }
+            }
+            "http2_push_preload" if before("1.25") => { flag(d).map_err(at)?; }
+            "http2_max_concurrent_pushes" if before("1.25") => { d.args[0].parse::<u64>().ok().filter(|_| atoi(&d.args[0])).ok_or_else(|| at(format!("\"{}\" directive invalid number", d.name)))?; }
+            "http2_push" if before("1.25") => {}
+            "http2_max_requests" | "http2_idle_timeout" | "http2_recv_timeout" => {
                 let instead = match d.name.as_str() { "http2_max_requests" => "keepalive_requests", "http2_idle_timeout" => "keepalive_timeout", "http2_recv_timeout" => "client_header_timeout", _ => "large_client_header_buffers" };
                 self.obsolete.push(format!("the \"{}\" directive is obsolete, use the \"{instead}\" directive instead in {}", d.name, d.at));
             }

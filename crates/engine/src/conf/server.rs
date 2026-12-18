@@ -1,4 +1,5 @@
 use super::*;
+use crate::nginx_version::{before, since};
 
 impl Builder<'_> {
     pub fn server(&mut self, block: &[Directive], parent: &ReadLevel, at: &str, end: &str) -> Result<ReadServer, String> {
@@ -15,9 +16,12 @@ impl Builder<'_> {
                     }
                     let quic = d.args[1..].iter().any(|a| a == "quic");
                     let valued = |a: &String| a.split_once('=').is_some_and(|(name, _)| LISTEN_VALUES.contains(&name));
-                    let bad = d.args[1..].iter().position(|a| !LISTEN_WORDS.contains(&a.as_str()) && !valued(a));
-                    let http2 = d.args[1..].iter().take(bad.map_or(usize::MAX, |i| i + 1)).filter(|a| *a == "http2").count();
-                    self.obsolete.extend(std::iter::repeat_n(format!("the \"listen ... http2\" directive is deprecated, use the \"http2\" directive instead in {}", d.at), http2));
+                    let word = |a: &str| LISTEN_WORDS.contains(&a) && (a != "quic" || since("1.25")) && (a != "multipath" || since("1.29")) || a == "spdy" && before("1.19");
+                    let bad = d.args[1..].iter().position(|a| !word(a) && !valued(a));
+                    for a in d.args[1..].iter().take(bad.map_or(usize::MAX, |i| i + 1)) {
+                        if a == "http2" && since("1.25") { self.obsolete.push(format!("the \"listen ... http2\" directive is deprecated, use the \"http2\" directive instead in {}", d.at)) }
+                        if a == "spdy" && before("1.19") { self.obsolete.push(format!("invalid parameter \"spdy\": ngx_http_spdy_module was superseded by ngx_http_v2_module in {}", d.at)) }
+                    }
                     if let Some(i) = bad { return Err(format!("invalid parameter \"{}\" in {}", d.args[1 + i], d.at)); }
                     if let Some(a) = d.args[1..].iter().find(|a| a.starts_with("accept_filter=")) {
                         self.ignored.push(format!("accept filters \"{a}\" are not supported on this platform, ignored in {}", d.at));
@@ -80,7 +84,7 @@ impl Builder<'_> {
                     }
                     if !ipv6only { s.ipv6only_off.extend_from_slice(&addrs); }
                     s.listen.extend(addrs);
-                    self.obsolete.append(&mut redefined);
+                    if since("1.23") { self.obsolete.append(&mut redefined) }
                 }
                 "server_name" => {
                     if s.names.is_empty() { s.name = d.args[0].strip_prefix('.').unwrap_or(&d.args[0]).into(); }
@@ -99,7 +103,7 @@ impl Builder<'_> {
         if s.listen.is_empty() {
             let implicit = Socket::from(SocketAddr::from(([0, 0, 0, 0], if self.host.root() { 80 } else { 8000 })));
             s.listen.push(implicit.clone());
-            implicit_warning = self.listens.entry((implicit.clone(), false)).or_default().protocols(implicit.to_string(), 0, false).map(|w| format!("{w} in {end}"));
+            implicit_warning = self.listens.entry((implicit.clone(), false)).or_default().protocols(implicit.to_string(), 0, false).filter(|_| since("1.23")).map(|w| format!("{w} in {end}"));
         }
         s.sockets = if listens.is_empty() { vec![(s.listen[0].clone(), false)] } else { listens };
         let l = &s.level;

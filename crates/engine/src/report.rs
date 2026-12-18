@@ -368,6 +368,43 @@ mod tests {
         assert!(!report.refused);
     }
 
+    fn checked_at(minor: &str, text: &str) -> Report {
+        crate::nginx_version::with(crate::nginx_version::NginxVersion::find(minor).ok(), || checked(text, Vec::new()))
+    }
+
+    #[test]
+    fn listen_parameters_follow_the_chosen_version() {
+        let spdy = "server {\nlisten 127.0.0.1:8080 spdy;\n}\n";
+        assert_eq!(checked_at("1.18", spdy).warnings, [said("invalid parameter \"spdy\": ngx_http_spdy_module was superseded by ngx_http_v2_module", "/c/t.conf", 2)]);
+        assert_eq!(checked_at("1.18", spdy).error, None);
+        assert_eq!(checked_at("1.19", spdy).error, Some(said("invalid parameter \"spdy\"", "/c/t.conf", 2)));
+        let http2 = "server {\nlisten 127.0.0.1:8080 http2;\n}\n";
+        assert_eq!(checked_at("1.24", http2).warnings, []);
+        assert_eq!(checked_at("1.25", http2).warnings, [said("the \"listen ... http2\" directive is deprecated, use the \"http2\" directive instead", "/c/t.conf", 2)]);
+        let quic = "server {\nlisten 127.0.0.1:8443 quic ssl;\n}\n";
+        assert_eq!(checked_at("1.24", quic).error, Some(said("invalid parameter \"quic\"", "/c/t.conf", 2)));
+        assert_eq!(checked_at("1.25", quic).error, Some(said("\"listen\" directive \"ssl\" parameter is incompatible with \"quic\"", "/c/t.conf", 2)));
+        let multipath = "server {\nlisten 127.0.0.1:8080 multipath;\n}\n";
+        assert_eq!(checked_at("1.28", multipath).error, Some(said("invalid parameter \"multipath\"", "/c/t.conf", 2)));
+        assert_eq!(checked_at("1.29", multipath).error, None);
+        let redefined = "server {\nlisten 127.0.0.1:8080 proxy_protocol;\n}\nserver {\nlisten 127.0.0.1:8080;\n}\n";
+        assert_eq!(checked_at("1.22", redefined).warnings, []);
+        assert_eq!(checked_at("1.23", redefined).warnings, [said("protocol options redefined for 127.0.0.1:8080", "/c/t.conf", 5)]);
+    }
+
+    #[test]
+    fn obsolete_http2_directives_follow_the_chosen_version() {
+        let push = "server {\nlisten 127.0.0.1:8080;\nhttp2_push_preload on;\nhttp2_max_concurrent_pushes 10;\nhttp2_push /a.css;\n}\n";
+        assert_eq!((checked_at("1.24", push).warnings, checked_at("1.24", push).error), (Vec::new(), None));
+        assert_eq!(checked_at("1.25", push).warnings.len(), 3);
+        assert_eq!(checked_at("1.25", push).warnings[0], said("the \"http2_push_preload\" directive is obsolete, ignored", "/c/t.conf", 3));
+        assert_eq!(checked_at("1.24", "server {\nhttp2_max_concurrent_pushes x;\n}\n").error, Some(said("\"http2_max_concurrent_pushes\" directive invalid number", "/c/t.conf", 2)));
+        let field = "server {\nlisten 127.0.0.1:8080;\nhttp2_max_field_size 8k;\nhttp2_max_requests 100;\nhttp2_idle_timeout 3m;\n}\n";
+        assert_eq!((checked_at("1.18", field).warnings, checked_at("1.18", field).error), (Vec::new(), None));
+        assert_eq!(checked_at("1.19", field).warnings[0], said("the \"http2_max_field_size\" directive is obsolete, use the \"large_client_header_buffers\" directive instead", "/c/t.conf", 3));
+        assert_eq!(checked_at("1.19", field).warnings.len(), 3);
+    }
+
     #[test]
     fn warnings_before_an_error_are_kept() {
         let report = checked("server {\nlisten 127.0.0.1:8080 http2;\n}\nserver {\nlisten 127.0.0.1:8081 quic ssl;\n}\n", Vec::new());
