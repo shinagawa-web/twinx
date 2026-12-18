@@ -3,15 +3,21 @@ name: bench-profile
 on:
   workflow_dispatch:
     inputs:
-      ref:
+      first:
         description: Git ref or tag of twinx to build and profile
         default: main
+      second:
+        description: Another ref or tag profiled on the same runner; only first is profiled when empty
+        required: false
       scenario:
         description: A scenario name from bench/scenarios.tsv
         default: static 1 KiB, keepalive
       seconds:
         description: Seconds of load while perf records
         default: "15"
+      rounds:
+        description: Rounds for each ref, alternating which goes first
+        default: "2"
 
 permissions:
   contents: read
@@ -19,21 +25,37 @@ permissions:
 jobs:
   profile:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 100
     env:
-      REF: ${{ inputs.ref }}
+      FIRST: ${{ inputs.first }}
+      SECOND: ${{ inputs.second }}
       SCENARIO: ${{ inputs.scenario }}
       SECONDS_EACH: ${{ inputs.seconds }}
+      ROUNDS: ${{ inputs.rounds }}
     steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.ref }}
-          persist-credentials: false
+      - name: Check inputs
+        run: |
+          [[ "$SECONDS_EACH" =~ ^[1-9][0-9]?$ ]] || { echo "seconds takes 1 to 99"; exit 2; }
+          [[ "$ROUNDS" =~ ^[1-9]$ ]] || { echo "rounds takes 1 to 9"; exit 2; }
+          [ -n "$FIRST" ] || { echo "first is required"; exit 2; }
 
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           path: workflow-src
+          persist-credentials: false
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.first }}
+          path: first
+          persist-credentials: false
+
+      - uses: actions/checkout@v7
+        if: inputs.second != ''
+        with:
+          ref: ${{ inputs.second }}
+          path: second
           persist-credentials: false
 
       - name: Install wrk, nginx for the upstream and perf
@@ -47,39 +69,82 @@ jobs:
           perf --version
           git clone -q --depth 1 https://github.com/brendangregg/FlameGraph.git "$RUNNER_TEMP/FlameGraph"
 
+      - name: Pick the perf event
+        run: |
+          probe=$RUNNER_TEMP/probe.data
+          event=
+          for want in cycles task-clock; do
+            rm -f "$probe"
+            perf record -e "$want" -F 999 -g -o "$probe" -- sleep 0.2 > /dev/null 2>&1 || continue
+            got=$(perf evlist -i "$probe" 2>/dev/null | head -n 1)
+            echo "asked for $want, recorded ${got:-nothing}"
+            if [ "${got%%:*}" = "$want" ]; then event=$want; break; fi
+          done
+          rm -f "$probe"
+          if [ -z "$event" ]; then
+            echo "::error::perf can record neither cycles nor task-clock on this runner"
+            exit 1
+          fi
+          echo "EVENT=$event" >> "$GITHUB_ENV"
+          echo "perf event: $event"
+
+      - uses: actions/cache/restore@v6
+        id: cargo-cache
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: bench-profile-cargo-${{ hashFiles('first/Cargo.lock', 'second/Cargo.lock') }}
+          restore-keys: bench-profile-cargo-
+
       - name: Build twinx with debug symbols and frame pointers
         env:
           CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
           CARGO_PROFILE_RELEASE_STRIP: none
           RUSTFLAGS: -C force-frame-pointers=yes
         run: |
-          cargo build --release --locked --bin twinx
-          echo "TWINX=$PWD/target/release/twinx" >> "$GITHUB_ENV"
-          echo "BUILT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          for slot in first second; do
+            [ -d "$slot" ] || continue
+            (cd "$slot" && cargo build --release --locked --bin twinx)
+            echo "BUILT_$slot=$(git -C "$slot" rev-parse HEAD)" >> "$GITHUB_ENV"
+          done
 
-      - name: Run the scenario and record a profile
+      - uses: actions/cache/save@v6
+        if: steps.cargo-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+      - name: Run the scenario under perf for each ref and round
         run: |
-          [[ "$SECONDS_EACH" =~ ^[1-9][0-9]?$ ]] || { echo "seconds takes 1 to 99"; exit 2; }
-          bench=$PWD/bench
-          [ -f "$bench/scenarios.tsv" ] || bench=$PWD/workflow-src/bench
-          echo "bench files from $bench"
-          row=$(awk -F'\t' -v s="$SCENARIO" '$1 == s' "$bench/scenarios.tsv")
-          [ -n "$row" ] || { echo "no scenario named: $SCENARIO"; cut -f1 "$bench/scenarios.tsv"; exit 2; }
-          IFS=$'\t' read -r _ connections path header <<<"$row"
-
-          work=$RUNNER_TEMP/bench
           out=$RUNNER_TEMP/profile
+          work=$RUNNER_TEMP/bench
           mkdir -p "$work/html" "$work/logs" "$work/conf" "$out"
           head -c 1024 /dev/urandom | base64 -w 0 | head -c 1024 > "$work/html/small.html"
           head -c $((1024 * 1024)) /dev/urandom > "$work/html/1m.bin"
-          sed "s|@PREFIX@|$work|g" "$bench/twinx.conf" > "$work/conf/twinx.conf"
-          sed "s|@PREFIX@|$work|g" "$bench/upstream.conf" > "$work/conf/upstream.conf"
 
           cpus=$(nproc)
           server_cpu=0
           upstream_cpu=1
           load_cpus=2-$((cpus - 1))
           [ "$cpus" -ge 4 ] || { upstream_cpu=0; load_cpus=1-$((cpus - 1)); }
+
+          slots=(first)
+          [ -d second ] && slots+=(second)
+          declare -A refs=([first]="$FIRST" [second]="$SECOND")
+
+          bench_dir() {
+            if [ -f "$PWD/$1/bench/scenarios.tsv" ]; then echo "$PWD/$1/bench"; else echo "$PWD/workflow-src/bench"; fi
+          }
+          for slot in "${slots[@]}"; do
+            bench=$(bench_dir "$slot")
+            awk -F'\t' -v s="$SCENARIO" '$1 == s' "$bench/scenarios.tsv" | grep -q . || {
+              echo "no scenario named \"$SCENARIO\" in ${bench#"$PWD"/}"; cut -f1 "$bench/scenarios.tsv"; exit 2; }
+          done
 
           wait_port() {
             for _ in $(seq 100); do
@@ -89,51 +154,84 @@ jobs:
             echo "nothing answers on port $1" >&2
             return 1
           }
+          wait_closed() {
+            for _ in $(seq 50); do curl -s -o /dev/null "http://127.0.0.1:$1/" || return 0; sleep 0.1; done
+          }
 
-          taskset -c "$upstream_cpu" nginx -p "$work/" -c "$work/conf/upstream.conf" -e "$work/logs/upstream-error.log" &
-          upstream=$!
-          taskset -c "$server_cpu" "$TWINX" -p "$work/" -c "$work/conf/twinx.conf" -e "$work/logs/error.log" &
-          server=$!
-          trap 'kill $server $upstream 2>/dev/null || true' EXIT
-          wait_port 8081
-          wait_port 8080
-          curl -sf -o /dev/null "http://127.0.0.1:8080$path"
+          measure() {
+            local slot=$1 round=$2
+            local ref=${refs[$slot]} bench dir row connections path header
+            bench=$(bench_dir "$slot")
+            dir=$out/$slot/round-$round
+            mkdir -p "$dir"
+            row=$(awk -F'\t' -v s="$SCENARIO" '$1 == s' "$bench/scenarios.tsv")
+            IFS=$'\t' read -r _ connections path header <<<"$row"
+            sed "s|@PREFIX@|$work|g" "$bench/twinx.conf" > "$work/conf/twinx.conf"
+            sed "s|@PREFIX@|$work|g" "$bench/upstream.conf" > "$work/conf/upstream.conf"
 
-          workers=$(pgrep -P "$server" | paste -sd, -)
-          pids=$server${workers:+,$workers}
-          echo "master $server, workers ${workers:-none}"
+            taskset -c "$upstream_cpu" nginx -p "$work/" -c "$work/conf/upstream.conf" -e "$work/logs/upstream-error.log" &
+            local upstream=$!
+            taskset -c "$server_cpu" "$PWD/$slot/target/release/twinx" -p "$work/" -c "$work/conf/twinx.conf" -e "$work/logs/error-$slot.log" &
+            local server=$!
+            wait_port 8081
+            wait_port 8080
+            curl -sf -o /dev/null "http://127.0.0.1:8080$path"
 
-          threads=$((connections < 2 ? connections : 2))
-          args=(-t "$threads" -c "$connections" -d "$((SECONDS_EACH + 2))s" --timeout 5s -s "$PWD/workflow-src/perf/lib/report.lua")
-          [ -z "$header" ] || args+=(-H "$header")
-          taskset -c "$load_cpus" wrk "${args[@]}" "http://127.0.0.1:8080$path" > "$out/wrk.txt" &
-          load=$!
-          sleep 1
-          perf record -F 999 -g -p "$pids" -o "$out/perf.data" -- sleep "$SECONDS_EACH"
-          wait "$load"
-          cat "$out/wrk.txt"
+            local workers pids
+            workers=$(pgrep -P "$server" | paste -sd, -)
+            pids=$server${workers:+,$workers}
+            echo "round $round, $ref: master $server, workers ${workers:-none}, bench files from ${bench#"$PWD"/}"
 
-          perf report -i "$out/perf.data" --stdio --no-children 2>/dev/null | head -n 300 > "$out/report.txt"
-          perf report -i "$out/perf.data" --stdio --no-children -g none --sort dso,symbol --percent-limit 0 2>/dev/null > "$out/symbols.txt"
-          perf script -i "$out/perf.data" 2>/dev/null > "$out/perf.script"
-          "$RUNNER_TEMP/FlameGraph/stackcollapse-perf.pl" "$out/perf.script" > "$out/folded.txt"
-          "$RUNNER_TEMP/FlameGraph/flamegraph.pl" --title "twinx $REF: $SCENARIO" "$out/folded.txt" > "$out/flamegraph.svg"
-          rm "$out/perf.script"
+            local threads=$((connections < 2 ? connections : 2))
+            local args=(-t "$threads" -c "$connections" -d "$((SECONDS_EACH + 2))s" --timeout 5s -s "$PWD/workflow-src/perf/lib/report.lua")
+            [ -z "$header" ] || args+=(-H "$header")
+            taskset -c "$load_cpus" wrk "${args[@]}" "http://127.0.0.1:8080$path" > "$dir/wrk.txt" &
+            local load=$!
+            sleep 1
+            perf record -e "$EVENT" -F 999 -g -p "$pids" -o "$dir/perf.data" -- sleep "$SECONDS_EACH"
+            wait "$load"
+            cat "$dir/wrk.txt"
+
+            kill "$server" "$upstream" 2>/dev/null || true
+            wait "$server" "$upstream" 2>/dev/null || true
+            wait_closed 8080
+            wait_closed 8081
+
+            perf evlist -i "$dir/perf.data" 2>/dev/null | head -n 1 > "$dir/event.txt"
+            perf report -i "$dir/perf.data" --stdio --no-children 2>/dev/null | head -n 300 > "$dir/report.txt"
+            perf report -i "$dir/perf.data" --stdio --no-children -g none --sort dso,symbol --percent-limit 0 2>/dev/null > "$dir/symbols.txt"
+            perf script -i "$dir/perf.data" 2>/dev/null > "$dir/perf.script"
+            "$RUNNER_TEMP/FlameGraph/stackcollapse-perf.pl" "$dir/perf.script" > "$dir/folded.txt"
+            "$RUNNER_TEMP/FlameGraph/flamegraph.pl" --title "twinx $ref round $round: $SCENARIO" "$dir/folded.txt" > "$dir/flamegraph.svg"
+            rm "$dir/perf.script" "$dir/perf.data"
+          }
+
+          for round in $(seq "$ROUNDS"); do
+            if [ $((round % 2)) -eq 1 ]; then order=("${slots[@]}"); else order=(); for ((i = ${#slots[@]} - 1; i >= 0; i--)); do order+=("${slots[i]}"); done; fi
+            for slot in "${order[@]}"; do
+              measure "$slot" "$round"
+            done
+          done
+
+          pairs=()
+          for slot in "${slots[@]}"; do
+            pairs+=("$slot=${refs[$slot]}")
+          done
 
           {
-            echo "## twinx $REF ($BUILT): $SCENARIO"
+            title=$FIRST
+            [ ! -d second ] || title+=" vs $SECOND"
+            echo "## twinx $title: $SCENARIO"
             echo
-            echo "Load: $connections connections, ${SECONDS_EACH}s recorded on $(nproc) CPUs; bench files from ${bench#"$PWD"/}."
+            echo "perf event: **$EVENT** on $(nproc) CPUs ($(lscpu | sed -n 's/^Model name: *//p'))."
+            echo "${SECONDS_EACH}s recorded per round, $ROUNDS rounds, order alternating per round."
             echo
-            echo '```'
-            grep -v '^{' "$out/wrk.txt"
-            echo '```'
+            for slot in "${slots[@]}"; do
+              built=BUILT_$slot
+              echo "- ${refs[$slot]}: ${!built}, bench files from $(bench_dir "$slot" | sed "s|^$PWD/||"), recorded events: $(cat "$out/$slot"/round-*/event.txt | sort -u | paste -sd' ' -)"
+            done
             echo
-            echo "### Top 30 symbols by self time"
-            echo
-            echo '```'
-            grep -E '^ +[0-9.]+%' "$out/symbols.txt" | head -n 30
-            echo '```'
+            python3 workflow-src/bench/profile_summary.py "$out" "${pairs[@]}"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v7
@@ -141,9 +239,5 @@ jobs:
         with:
           name: bench-profile
           path: |
-            ${{ runner.temp }}/profile/wrk.txt
-            ${{ runner.temp }}/profile/report.txt
-            ${{ runner.temp }}/profile/symbols.txt
-            ${{ runner.temp }}/profile/folded.txt
-            ${{ runner.temp }}/profile/flamegraph.svg
+            ${{ runner.temp }}/profile/
             ${{ runner.temp }}/bench/logs/
