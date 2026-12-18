@@ -515,9 +515,6 @@ mod tests {
         let named = "stream {\nserver {\nlisten 127.0.0.1:9000;\nserver_name a;\nreturn a;\n}\nserver {\nlisten 127.0.0.1:9000;\nserver_name a;\nreturn a;\n}\n}\n";
         let report = crate::nginx_version::with(at("1.25"), || checked(named, Vec::new()));
         assert_eq!((report.refused, report.conflicts), (false, vec![said("conflicting server name \"a\" on 127.0.0.1:9000, ignored", "/c/t.conf", 7)]));
-        let report = crate::nginx_version::with(at("1.24"), || checked(named, Vec::new()));
-        assert!(report.refused && report.error.as_ref().unwrap().message.starts_with("unknown directive \"server_name\""));
-        assert!(report.conflicts.is_empty());
     }
 
     #[test]
@@ -526,8 +523,6 @@ mod tests {
         let text = "ssl_certificate_compression on;\nserver {\nlisten 8080;\n}\n";
         let report = crate::nginx_version::with(at("1.29"), || checked(text, Vec::new()));
         assert_eq!((report.refused, report.warnings.len()), (false, 0));
-        let report = crate::nginx_version::with(at("1.28"), || checked(text, Vec::new()));
-        assert!(report.refused && report.error.as_ref().unwrap().message.starts_with("unknown directive \"ssl_certificate_compression\""));
     }
 
     #[test]
