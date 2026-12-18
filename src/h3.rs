@@ -826,11 +826,11 @@ async fn finished(recv: &mut RecvStream, buf: &mut Vec<u8>) -> bool {
 #[derive(Debug, PartialEq)]
 enum Broken { Reset, Bad, Field(u32), Large, Blocked(u64) }
 
-struct Scan<'a> { at: usize, limit: usize, left: usize, whole: usize, headers: usize, prefix: Option<(u64, u64)>, table: &'a RefCell<Table> }
+struct Scan<'a> { at: usize, limit: usize, left: usize, headers: usize, prefix: Option<(u64, u64)>, table: &'a RefCell<Table> }
 
 impl<'a> Scan<'a> {
     fn new(table: &'a RefCell<Table>, limit: usize, left: usize, headers: usize) -> Self {
-        Scan { at: 0, limit, left, whole: left, headers, prefix: None, table }
+        Scan { at: 0, limit, left, headers, prefix: None, table }
     }
 
     fn check(&mut self, payload: &[u8]) -> Result<(), Broken> {
@@ -917,7 +917,6 @@ impl Frames {
             if kind == DATA { self.data = len } else { self.skip = len }
             return Some(Ok((kind, Vec::new())));
         }
-        if let Some(scan) = scan.as_deref_mut() && len > scan.whole as u64 { return Some(Err(Broken::Large)) }
         let len = usize::try_from(len).ok()?;
         if self.buf.len() >= at + len {
             self.buf.drain(..at);
@@ -1807,9 +1806,14 @@ mod tests {
         assert_eq!(frames.skip, 2);
         let mut frames = Frames::default();
         varint(&mut frames.buf, HEADERS);
-        varint(&mut frames.buf, 25);
+        varint(&mut frames.buf, 1_000_000);
+        frames.buf.extend_from_slice(&[0, 0, 0xd1]);
         let mut scan = Scan::new(&empty, 512, 24, usize::MAX);
-        assert_eq!(frames.next(&mut Some(&mut scan), true), Some(Err(Broken::Large)));
+        assert_eq!(frames.next(&mut Some(&mut scan), true), None);
+        frames.buf.push(0x26);
+        frames.buf.extend_from_slice(b"x-long");
+        frames.buf.extend_from_slice(&[0x7f, 0xd9, 0x03]);
+        assert_eq!(frames.next(&mut Some(&mut scan), true), Some(Err(Broken::Field(EXCESSIVE_LOAD))));
         let mut frames = Frames::default();
         frame(&mut frames.buf, HEADERS, &[0, 0, 0xd1]);
         let mut scan = Scan::new(&empty, 512, 24, usize::MAX);
