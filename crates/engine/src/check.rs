@@ -1,5 +1,5 @@
 use crate::config::{Directive, Notes};
-use crate::directive_checks::{Refusal, nginx_command, nginx_has, nginx_refusal, nginx_takes};
+use crate::directive_checks::{NOT_BUILT, Refusal, nginx_command, nginx_has, nginx_refusal, nginx_takes};
 use crate::directive_notes::{not_implemented, unimplemented_note};
 use crate::nginx_directives::Context;
 use crate::twinx_directives::{TWINX_DIRECTIVES, in_version, twinx_has};
@@ -61,8 +61,13 @@ pub fn defined_variable(d: &Directive) -> Option<&str> {
 pub fn refuse_unread(d: &Directive, ctx: Option<Context>) -> Result<(), String> {
     match nginx_refusal(&d.name, ctx, d.args.len(), None) {
         Some(r @ (Refusal::NotAllowed | Refusal::Arguments)) => Err(format!("{} in {}", r.text(&d.name), d.at)),
+        Some(r @ Refusal::Unknown) if in_another_minor(&d.name) => Err(format!("{} in {}", r.text(&d.name), d.at)),
         _ => Ok(()),
     }
+}
+
+pub fn in_another_minor(name: &str) -> bool {
+    !NOT_BUILT.contains(&name) && crate::nginx_version::VERSIONS.iter().any(|v| v.directives.iter().any(|d| d.name == name))
 }
 
 pub fn check_directive(d: &Directive, ctx: Context) -> Result<(), String> {
@@ -78,6 +83,7 @@ pub fn check_directive(d: &Directive, ctx: Context) -> Result<(), String> {
             false => refuse(Refusal::Unknown),
         };
     };
+    if in_another_minor(&d.name) && let Some(r @ (Refusal::Unknown | Refusal::NotAllowed)) = nginx_refusal(&d.name, Some(ctx), n, None) { return refuse(r); }
     if !contexts.contains(&ctx) || (nginx_has(&d.name) && nginx_command(&d.name, ctx).is_none()) { return refuse(Refusal::NotAllowed); }
     if d.block.is_some() != block { return refuse(if block { Refusal::NoOpening } else { Refusal::NotTerminated }); }
     if n < min || n > max || !nginx_takes(&d.name, Some(ctx), n) { return refuse(Refusal::Arguments); }

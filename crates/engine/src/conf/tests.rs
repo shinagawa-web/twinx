@@ -378,7 +378,7 @@ fn json_set_is_checked_from_1_31() {
     assert_eq!(error("1.31", &http("json_set $v $arg_data user.name;")), None);
     assert_eq!(error("1.31", &http("json_set $v $arg_data 'obj[\"a.b\"].c[2]';")), None);
     assert_eq!(error("1.31", &http("json_set $v $arg_data [0];")), None);
-    assert!(with(at_minor("1.30"), || checked_alone(&http("json_set $v $arg_data user.name;")).1).iter().any(|n| n.contains("unknown directive \"json_set\"")));
+    assert_eq!(error("1.30", &http("json_set $v $arg_data user.name;")), Some("unknown directive \"json_set\" in t.conf:1".into()));
     assert_eq!(error("1.31", &http("json_set v $arg_data a;")), Some("invalid variable name \"v\" in t.conf:1".into()));
     assert_eq!(error("1.31", &http("json_set $v arg_data a;")), Some("invalid variable name \"arg_data\" in t.conf:1".into()));
     assert_eq!(error("1.31", &http("json_set $host $arg_data a; json_set $v $arg_data a;")), Some("the duplicate \"host\" variable in t.conf:1".into()));
@@ -399,5 +399,17 @@ fn json_max_depth_is_checked_from_1_31() {
     assert_eq!(error("1.31", &http("json_max_depth 257;")), Some("value must be between 1 and 256 in t.conf:1".into()));
     assert_eq!(error("1.31", &http("json_max_depth deep;")), Some("\"json_max_depth\" directive invalid number in t.conf:1".into()));
     assert_eq!(error("1.31", &http("json_max_depth 8; json_max_depth 9;")), Some("\"json_max_depth\" directive is duplicate in t.conf:1".into()));
-    assert!(with(at_minor("1.30"), || checked_alone(&http("json_max_depth 8;")).1).iter().any(|n| n.contains("unknown directive \"json_max_depth\"")));
+    assert_eq!(error("1.30", &http("json_max_depth 8;")), Some("unknown directive \"json_max_depth\" in t.conf:1".into()));
+}
+
+#[test]
+fn a_directive_the_chosen_minor_lacks_is_refused_as_its_nginx_refuses() {
+    use crate::nginx_version::with;
+    let error = |minor: &str, conf: &str| with(at_minor(minor), || checked_alone(conf).0.err());
+    let http = |line: &str| format!("events {{}} http {{ server {{ listen 8080; {line} return 204; }} }}");
+    let stream = |line: &str| format!("events {{}} stream {{ server {{ listen 8080; {line} proxy_pass 127.0.0.1:8081; }} }}");
+    assert_eq!(error("1.28", &http("ssl_certificate_compression on;")), Some("unknown directive \"ssl_certificate_compression\" in t.conf:1".into()));
+    assert_eq!(error("1.18", &http("ssl_ocsp on;")), Some("unknown directive \"ssl_ocsp\" in t.conf:1".into()));
+    assert_eq!(error("1.24", &stream("server_name a.example;")), Some("\"server_name\" directive is not allowed here in t.conf:1".into()));
+    assert_eq!(error("1.25", &stream("server_name a.example;")), None);
 }
