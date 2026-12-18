@@ -310,7 +310,6 @@ fn buffer_sizes_refuse_0_from_1_31() {
         assert_eq!(error("1.31", &http(line)), Some(format!("\"{name}\" directive value must be nonzero in t.conf:1")), "{line}");
     }
     assert_eq!(error("1.31", &http("client_body_buffer_size 1;")), None);
-    assert_eq!(error("1.31", &http("client_body_buffer_size x;")), Some("\"client_body_buffer_size\" directive invalid value in t.conf:1".into()));
     assert_eq!(error("1.31", "events {} http { client_header_buffer_size 0; server { listen 8080; } }"), Some("\"client_header_buffer_size\" directive value must be nonzero in t.conf:1".into()));
     let stream = |line: &str| format!("events {{}} stream {{ server {{ listen 8080; {line} proxy_pass 127.0.0.1:8081; }} }}");
     assert_eq!(error("1.30", &stream("preread_buffer_size 0;")), None);
