@@ -423,9 +423,9 @@ mod tests {
 
     #[test]
     fn cache_path_min_free_and_empty_store_follow_the_chosen_version() {
-        let min_free = "proxy_cache_path /tmp/c keys_zone=c:1m min_free=1m;\n";
-        assert_eq!(checked_at("1.18", min_free).error, Some(said("invalid parameter \"min_free=1m\"", "/c/t.conf", 1)));
-        assert_eq!(checked_at("1.19", min_free).error, None);
+        let min_free = |minor| crate::nginx_version::with(crate::nginx_version::NginxVersion::find(minor).ok(), || crate::conf::cache::cache_path(&crate::conf::tests::Literals, &["/tmp/c".into(), "keys_zone=c:1m".into(), "min_free=1m".into()]).err());
+        assert_eq!(min_free("1.18"), Some("invalid parameter \"min_free=1m\"".to_string()));
+        assert_eq!(min_free("1.19"), None);
         let store = "server {\nlocation / {\nproxy_store \"\";\n}\n}\n";
         assert_eq!(checked_at("1.26", store).error, None);
         assert_eq!(checked_at("1.27", store).error, Some(said("empty path", "/c/t.conf", 3)));
