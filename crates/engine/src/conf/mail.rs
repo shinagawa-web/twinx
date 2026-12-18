@@ -103,6 +103,7 @@ impl Builder<'_> {
             let error_log = l.error_log.clone().unwrap_or_else(|| self.errors.clone());
             let starttls = l.starttls.as_ref().filter(|s| s.0 != Starttls::Off).map(|s| ("starttls", &s.1));
             let ssl_on = l.ssl_on.as_ref().filter(|s| s.0).map(|s| ("ssl", &s.1));
+            let mut missing_ca = None;
             if let Some(at) = ssl_on.filter(|_| ssl_at.is_none()).map(|s| s.1) {
                 let keyless = l.certificates.get(l.keys.len()).map(|c| c.0.strip_prefix(self.prefix).unwrap_or(&c.0).display().to_string());
                 let what = match keyless {
@@ -127,16 +128,27 @@ impl Builder<'_> {
                     if !self.analysis { return Err(format!("{what} in {at}")) }
                     self.note_refusal(at, what.clone(), what, all_read)
                 }
-                if let Some(e) = keyless.is_none().then(|| super::ssl::verify_client_missing_ca(l.verify, l.client_certificate.is_some(), l.trusted_certificate.is_some())).flatten() { return Err(e.into()) }
+                missing_ca = keyless.is_none().then(|| super::ssl::verify_client_missing_ca(l.verify, l.client_certificate.is_some(), l.trusted_certificate.is_some())).flatten();
             }
             let triggered = ssl_at.is_some() || starttls.is_some() || ssl_on.is_some();
-            if triggered && self.analysis && !self.loading && !self.host.files().complete() && !l.certificates.is_empty() && l.keys.len() >= l.certificates.len() {
+            let read = triggered && self.analysis && !self.loading && !self.host.files().complete() && !l.certificates.is_empty() && l.keys.len() >= l.certificates.len();
+            if let Some(e) = missing_ca.filter(|_| !read) { return Err(e.into()) }
+            if read {
                 use crate::tls_files::Kind;
                 let given = |name: &str| inner.iter().rfind(|e| e.name == name).or_else(|| block.iter().rfind(|e| e.name == name)).map_or(d.at.as_str(), |e| e.at.as_str()).to_string();
                 let mut files = Vec::new();
                 for ((cert, _), key) in l.certificates.iter().zip(&l.keys) {
                     files.extend([(Kind::Certificate, cert.clone(), given("ssl_certificate")), (Kind::Key, key.clone(), given("ssl_certificate_key"))]);
                 }
+                if let Some(e) = missing_ca {
+                    let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), files };
+                    self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Mail), journal::Load::TlsFiles(load)));
+                    self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Mail), journal::Load::Tls(ssl::Load::Refused { error: e.into() })));
+                    servers.push(MailRead { server, error_log });
+                    continue;
+                }
+                let cas = [(Kind::Client, l.client_certificate.as_ref()), (Kind::Trusted, l.trusted_certificate.as_ref()), (Kind::Crl, l.crl.as_ref())];
+                files.extend(cas.into_iter().filter(|_| l.verify > 0).filter_map(|(kind, path)| path.map(|p| (kind, p.clone(), given(kind.directive())))));
                 files.extend(l.dhparam.iter().map(|f| (Kind::Dhparam, f.clone(), given("ssl_dhparam"))));
                 files.extend(l.ticket_keys.iter().map(|f| (Kind::TicketKey, f.clone(), given("ssl_session_ticket_key"))));
                 let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), files };
