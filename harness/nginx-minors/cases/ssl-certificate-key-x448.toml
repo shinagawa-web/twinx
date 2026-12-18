@@ -1,0 +1,34 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /etc/nginx/case/ssl-certificate-key-x448/cert.pem;
+        ssl_certificate_key /etc/nginx/case/ssl-certificate-key-x448/key.pem;
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/ssl-certificate-key-x448/cert.pem" = '''
+-----BEGIN CERTIFICATE-----
+MIICFTCB/qADAgECAhRtJjIAXJPvslqOhzKbGOtVCAV4UTANBgkqhkiG9w0BAQsF
+ADAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwHhcNMjYxMjE4MTEyNDE1WhcNMzYxMjE1
+MTEyNDE1WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwQjAFBgMrZW8DOQCuR/W1ha6B
+1JiKS0+YX9YVNxvvjNvNWbW5+8lRMuuKF+FgAOpFpoPMSgFaJvlsGg5LU3ZWuca9
+BqNCMEAwHQYDVR0OBBYEFG42eYm4Mg6QL/328rz7ZESuFZvuMB8GA1UdIwQYMBaA
+FKsyLuZUW1Sh4A7GFNB4zTImB4SpMA0GCSqGSIb3DQEBCwUAA4IBAQB5zrE+7jdn
+P1eEhqsESq2xqYZ/XxXapOB6Q7PsScq3XWCRnYUyzj9snb3FWgl/t0VYsrSi4XHI
+4dCJjWbi/6aojEpe4cBfGF71gnC+hPo1IPFE+sQS4wk1ncG67s+KMwuXZ3XYobc4
+g6gCHwf4iWQKbCKRm+8jtjB3Qn53O05/K9zkxZNKdU5RIUwTn5+eLWkDeSYJIE1j
+OMH8cDlmhQUnfh3U9YGS3TlTtVppvLMEiJdbRO97fp4FnRiJshi86XCM6HQbN113
+Vv/2IkkCwGcCpPiM7HP03vOanqNRcza2Yc14TM0O3TSEu1PwfkR5iwuJbr9Zeyco
+heyu2QBY35cE
+-----END CERTIFICATE-----
+'''
+"/etc/nginx/case/ssl-certificate-key-x448/key.pem" = '''
+-----BEGIN PRIVATE KEY-----
+MEYCAQAwBQYDK2VvBDoEOEiXL1zT3pGb2fYuBtHYpMavu+XgU/0qgAE5AxScd9BP
+jTZK9M2khZfiVfaleq3PJrJvBLT/VLGx
+-----END PRIVATE KEY-----
+'''

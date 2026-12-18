@@ -1,0 +1,42 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /etc/nginx/case/ssl-certificate-key-rsa-pss-rsa-certificate/key.pem;
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/ssl-certificate-key-rsa-pss-rsa-certificate/key.pem" = '''
+-----BEGIN PRIVATE KEY-----
+MIIEuwIBADALBgkqhkiG9w0BAQoEggSnMIIEowIBAAKCAQEAlhXz1nFGTzZP8u9B
+BfeAEYwbVkYW/ose4scDmXDdxod21Mk8ONkW4Es6DVDRfBgsNHBfPWEvdgMl23uF
+B2nHG46HxkMraU/feuGTqYANzaAKsehBZKDz7ZYKidS0siHVZxfA5gXlQIfsaCqk
+56uO1r0Z0CMwRyHMkyMnNP+rYiQKgsNGVWT5flZl9G9teVDSZssYYxn21YOYeb7U
+nhkaB/OmIKlU/VCRa5AsooAi72fg3LuMwLQQnnegcA4Orn+AibmI6Sdd+F+60UVf
+FotK6m3kn4BK/jY6M1dNZL8LtYgeWVsn5y96K2wsacJDO7XAnC6f/cfrAea7sBiS
+wf/UbwIDAQABAoIBADorrgOKid6/xUL6WnBumjOy4xGQPu9PipwI2KtLJJoC/RrC
+GFZMReKPJaPtlBQN5mw4taE7nsKVu8GS4V+bLvHOT2+Xrya1L4AYGDxVBoSRKDQG
+Ofo/q+uFAPak+5gjJuw7N6ev10gopodFJ/8m7kjqqCuUx+x5/Cl3MYYIJiv2Bbr/
+DjVyCR7UiG0p6FErNhnliwn16QEkFwxbknlLM8D9DQW4dwjCDom9e2L25yMryMya
+iaK5jFNA2YUqVh6JDmAW5TSJseUQNb4fJqNBIpe+K3GBVycj5hlcwUWf2rc72AF9
+aETlxOOkQPckTtK6nG291lMhMLW0Z89eu+GlldkCgYEA07hyTzrCMFttfihmsGU7
+nLO1C1tORVORyZR3QxOi8C0jJeQuDyp0D0s0v4udkQjtPTj0PBl1euuF6k910Ys4
+fuUk2SvEY3jb6rRT1SAH/qFFPr3+g+cUZ7l92jePbR7FAHf01RxfzLoaSwlPMZUk
+7Gg+jij6chaepeSIMKVpSf0CgYEAtXmSHA5ojB0Ed5Z5dcNpFDpxHpT0FnY7ihip
+rD1gJuPJQSXr2a5JQCpqRS9Kt+9rWcWMNpaK9TvOa1se/lSzJd+BkzGM9eUNmyNQ
+aKZh3A34l7GgfWcabq12SvM0O2B26XWrCjwzybAoKPWQ3vdemMwttUg8Gptjrz1+
+gwYRfdsCgYAqYNsQnNRN1Z8fB3s2h6zc+uOcOFR8b/PYg40zsfSFWqOUbA4EHx1I
+Cmeuh4WsiDrkbEgG15m6VvZhJjKRFOrkC33KsoYG2yQ54Ip/OIAhKaqwmlsdj913
+vZtBWKmuz9/i7h/loF5UnlOw/VYKuK3BXERZND6dI4Xx8sKH6jQfCQKBgFk87edU
+An8b6c1wtkt9ixeCYYvbTWgaPc77r7vd9oFJM/cQUbkaZjTiZp2c0s4+MnjTls5l
+GvHatfe+uC/ysKGoFcyu6hUkzJsEM48yeh6+1AasNzJTWAEi1W+nxoCIQBEvZqtC
+zWiZcjYqA1JRLDhQ9w0U91FSJiPPRn3hpwpPAoGBAKVgUc3IUrctMq28Lnl19G9/
+tB+UJxxH3jvmlAe/tocegJqju0is0jRY9gB8pp9QZuo9NzhwFFvDvuc8UIhBmYdx
+8GmKFpFJV2yib6ytOO6bRB6FzTzjYEW1iv69PkToXUmjWqHc8DwK8Ptk3ob89qq4
+zCFXLLcWRCSSxYmlK7Y2
+-----END PRIVATE KEY-----
+'''

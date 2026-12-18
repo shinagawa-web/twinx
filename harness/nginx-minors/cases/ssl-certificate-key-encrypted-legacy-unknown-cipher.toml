@@ -1,0 +1,25 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /etc/nginx/case/ssl-certificate-key-encrypted-legacy-unknown-cipher/key.pem;
+        ssl_password_file /etc/nginx/case/ssl-certificate-key-encrypted-legacy-unknown-cipher/passwords;
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/ssl-certificate-key-encrypted-legacy-unknown-cipher/key.pem" = '''
+-----BEGIN RSA PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: FOO-128-CBC,4883FE6085847D170C0FD113816739BA
+
+Ww6w4W1cRCRKaZxoVDjYXaNeTW8FxXJhXNSfh6xdA65xqCHd6WrdICMCpJm89Rih
+Rhgy14IsbZC/sok7aAeBllgZpaTtT78QQQGSaTOqIks=
+-----END RSA PRIVATE KEY-----
+'''
+"/etc/nginx/case/ssl-certificate-key-encrypted-legacy-unknown-cipher/passwords" = '''
+correct horse
+'''

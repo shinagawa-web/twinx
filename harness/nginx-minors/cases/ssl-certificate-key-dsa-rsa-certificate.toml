@@ -1,0 +1,29 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /etc/nginx/case/ssl-certificate-key-dsa-rsa-certificate/key.pem;
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/ssl-certificate-key-dsa-rsa-certificate/key.pem" = '''
+-----BEGIN PRIVATE KEY-----
+MIICXQIBADCCAjYGByqGSM44BAEwggIpAoIBAQDhvCPIA+2lfhLDbxKfm564aHuU
+doW5xbIN4GeJ9rjEAAD3iuUrujz0889pvQxHlb6uHNvgj18AKc5fyhTKyt3VT8Fv
+FOxnVMW+DDUa8dO3aqAJfjP2FgtVld/WzmOiL/UaKRA+hOgcCzeqV0r7O+Ujn/JR
+jd99P+j4GGImiH7McKkGyB7N8rXCdJBmbIPFomhOMcNTantx/qZz3Tk+nYp3K09a
+bxzWspMnMFsuK4UVMQHj//nT6NB8rPA+msAy8fgQQWqc+U25ipMVy2iV8L60GtDY
+WHSkJTH09yKG5445pJTS1xlCJj8JLiOJTh11gHcofHU4n2A6CZf5B6vPIp6lAh0A
++Xrm9xFkpr5358BL9NSHEzHwfzeQg9oq7/KoXwKCAQEAimiVULRh2elydQyIuDjj
+BNV11TTrxjqUQvPWGs3yuHTTY+7FkglxyKPF6NMllJ2onE7fggLpTpskRI1ZwOPM
+G05NuOSKG9e9ulNxLITDaqzocnbs8tTl/nGufLrYw+HgDNpfh8K1L4094KW+K3xW
+9DjNl2x9/Nd/UumhEQM9m+KMGDpcEEHZ/W+MxI5dmwYzoO8+BQW9CjOTrnkvtXbF
+mUIBr/Dcq4Mcn3a6SZAXCgA7XoVCU2yFpGfPwCY8cu+0YksDVQQl93DHkgV220KG
+z5TBfLS2nN89JTI/Th9NfoNcEbtzcJRunF0dnabibTO/R26mxPHqRwWQXW7cP0qG
+pAQeAhx1uRWWZdmD43mWIEL2M00IGEuEUJUGoPzsSAsE
+-----END PRIVATE KEY-----
+'''

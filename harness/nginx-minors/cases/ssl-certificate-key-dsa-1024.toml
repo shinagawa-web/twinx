@@ -1,0 +1,43 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /etc/nginx/case/ssl-certificate-key-dsa-1024/cert.pem;
+        ssl_certificate_key /etc/nginx/case/ssl-certificate-key-dsa-1024/key.pem;
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/ssl-certificate-key-dsa-1024/cert.pem" = '''
+-----BEGIN CERTIFICATE-----
+MIICvjCCAmugAwIBAgIUbMB98CBG4DZ5yBJ3akrnnGZqcUAwCwYJYIZIAWUDBAMC
+MBQxEjAQBgNVBAMMCWxvY2FsaG9zdDAeFw0yNjEyMTgxMTI0MTVaFw0zNjEyMTUx
+MTI0MTVaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDCCAb8wggEzBgcqhkjOOAQBMIIB
+JgKBgQC+cMRlxBsY1e/ZNX0tWB8lyE14kB55Np95sgbUjUtRG+vl8cmhItLMkNd/
+lTWqFjPbYMXpmCIX6UWv31SngiMUrxY0uu5/LdR4CLGt3PAb2WiEfeFOBkF0vtiy
+2gTNVzNormv4H04Eg7hIbce9LWV+1SRgxlwaA9SDNEHgzX59aQIdAI4spDzY/Yro
+7JCCAfzRU93yv8JJG4etv380h9kCgYBAINlYo3lTYx+mUmWOIxbXVYBakGOvwm4m
+VFYMzdsfMVmtW8Oa++WVoFJmaP1mqoJw79d8dnBvU4TmIi9hJ5ctCvybx+T6UOzX
+qUpQ1UaQFreaKC10QhIsHpxVznZfDPsCi7XDLMEx3ZEp1DZa7tyrarTMyJinRnBZ
+JvoJIS1sggOBhQACgYEAi5Pp/Mb5K6Q9k4Cq8z+VI7FVAKCU2KJHTS/pNJHQDdKB
+X2If3Nji4MGXJEc2J7Ec/w51+csqRoIZgaECk9skRnsFu2aeH/kBipSOgW7fbsLW
+5vTyEfv3lRo2uOs18AjxzuKySs7UMwoK6LKg4zoc06CEZtXB+dtbaZG3ea9gMnqj
+MjAwMB0GA1UdDgQWBBR7NNHxqTxwrNcZeg5Yf3X6aEn3wTAPBgNVHRMBAf8EBTAD
+AQH/MAsGCWCGSAFlAwQDAgNAADA9AhxzG7oJXzT2WdHkzOZMLc24o5lPdcoOU19Q
+YG9wAh0Ahx6VdEbF7HExeh9VFdnyxi3G+6RW2MWEqQcxEg==
+-----END CERTIFICATE-----
+'''
+"/etc/nginx/case/ssl-certificate-key-dsa-1024/key.pem" = '''
+-----BEGIN PRIVATE KEY-----
+MIIBWgIBADCCATMGByqGSM44BAEwggEmAoGBAL5wxGXEGxjV79k1fS1YHyXITXiQ
+Hnk2n3myBtSNS1Eb6+XxyaEi0syQ13+VNaoWM9tgxemYIhfpRa/fVKeCIxSvFjS6
+7n8t1HgIsa3c8BvZaIR94U4GQXS+2LLaBM1XM2iua/gfTgSDuEhtx70tZX7VJGDG
+XBoD1IM0QeDNfn1pAh0AjiykPNj9iujskIIB/NFT3fK/wkkbh62/fzSH2QKBgEAg
+2VijeVNjH6ZSZY4jFtdVgFqQY6/CbiZUVgzN2x8xWa1bw5r75ZWgUmZo/WaqgnDv
+13x2cG9ThOYiL2Enly0K/JvH5PpQ7NepSlDVRpAWt5ooLXRCEiwenFXOdl8M+wKL
+tcMswTHdkSnUNlru3KtqtMzImKdGcFkm+gkhLWyCBB4CHF+gSV3jaDmjOhfYjul7
+iOZAY5fHtNj9cwSpYh0=
+-----END PRIVATE KEY-----
+'''

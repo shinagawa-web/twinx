@@ -1,0 +1,24 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /etc/nginx/case/ssl-certificate-key-encrypted-broken-content/key.pem;
+        ssl_password_file /etc/nginx/case/ssl-certificate-key-encrypted-broken-content/passwords;
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/ssl-certificate-key-encrypted-broken-content/key.pem" = '''
+-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIGrMFcGCSqGSIb3DQEFDTBKMCkGCSqGSIb3DQEFDDAcBAi0+A01KxxA5wICCAAw
+DAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEJnSbPChSdtED6qpoVFunT0EUBS1
+S31zy9wJlzXvpkEryjQMa3YG4LnNE+38yu6ksseTo802tbq/yxLwMo9GEpcLlng0
+WjZ9DfsAbE0dIYzyUFOsQKmjXLjWJsB+ufuBL61i
+-----END ENCRYPTED PRIVATE KEY-----
+'''
+"/etc/nginx/case/ssl-certificate-key-encrypted-broken-content/passwords" = '''
+correct horse
+'''
