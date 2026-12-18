@@ -133,6 +133,13 @@ impl Builder<'_> {
         let strict = !l.ssl_certificate.is_empty() || l.ssl_reject_handshake;
         if self.analysis && !self.loading {
             if let Err(e) = conf_commands("ssl_conf_command", &l.ssl_conf_command, &mut { l.ssl_protocols }) { if strict { return Err(e) } }
+            let files = l.ssl_certificate.iter().chain(&l.ssl_certificate_key);
+            if !l.ssl_certificate.is_empty() && !files.clone().any(|f| f.to_string_lossy().contains('$')) {
+                let pairs = l.ssl_certificate.iter().cloned().zip(l.ssl_certificate_key.iter().cloned()).collect();
+                let given = |name: &str| block.iter().rfind(|d| d.name == name).map_or(at, |d| d.at.as_str()).to_string();
+                let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), pairs, at: [given("ssl_certificate"), given("ssl_certificate_key")] };
+                self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::Certificates(load)));
+            }
         } else {
             let files: Vec<(PathBuf, PathBuf)> = l.ssl_certificate.iter().zip(&l.ssl_certificate_key).map(|(cert, key)| (cert.clone(), key.clone())).collect();
             let load = ssl::ServerLoad { passwords: l.ssl_password_file.clone(), named: Some(self.prefix.to_path_buf()), trust: trust.iter().map(|p| p.to_path_buf()).collect(), options, files };
@@ -185,7 +192,7 @@ impl Builder<'_> {
             let j = joined.get(&i).unwrap_or(d);
             if self.analysis && !self.loading {
                 let named = |name: &str| conf_command_file(name);
-                let file = if d.name.ends_with("ssl_conf_command") { d.args.get(1).filter(|_| named(&d.args[0])) } else { d.args.first().filter(|_| TLS_FILES.contains(&d.name.as_str())) };
+                let file = if d.name.ends_with("ssl_conf_command") { d.args.get(1).filter(|_| named(&d.args[0])) } else { d.args.first().filter(|_| TLS_FILES.contains(&d.name.as_str()) && !(ctx & (HTTP | SRV) != 0 && matches!(d.name.as_str(), "ssl_certificate" | "ssl_certificate_key"))) };
                 if let Some(file) = file.filter(|f| !f.contains('$')) { self.note(&d.at, format!("{} \"{file}\" not loaded", d.name)) }
             }
             let at = |e: String| format!("{e} in {}", d.at);
