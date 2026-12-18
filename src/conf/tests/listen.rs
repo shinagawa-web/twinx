@@ -88,10 +88,10 @@ fn listen_forms() {
 
 #[test]
 fn listen_quic_is_a_socket_of_its_own() {
-    let (built, notes) = analyzed("http {\nserver {\nlisten 8443;\nlisten 8443 quic;\nserver_name a;\n}\n}\n");
+    let (built, notes) = analyzed("http {\nserver {\nlisten 8443;\nlisten 8443 quic;\nssl_reject_handshake on;\nserver_name a;\n}\n}\n");
     assert!(notes.is_empty());
     assert_eq!(built.unwrap().servers[0].sockets, [("0.0.0.0:8443".parse().unwrap(), false), ("0.0.0.0:8443".parse().unwrap(), true)]);
-    assert_eq!(build_text("http { server { listen 8443 quic; } }").unwrap().servers[0].sockets, [("0.0.0.0:8443".parse().unwrap(), true)]);
+    assert_eq!(build_text("http { server { listen 8443 quic; ssl_reject_handshake on; } }").unwrap().servers[0].sockets, [("0.0.0.0:8443".parse().unwrap(), true)]);
 }
 
 #[test]

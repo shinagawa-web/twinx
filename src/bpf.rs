@@ -574,7 +574,7 @@ mod tests {
         let a: SocketAddr = "127.0.0.1:8443".parse().unwrap();
         let b: SocketAddr = "127.0.0.1:8444".parse().unwrap();
         let c: SocketAddr = "127.0.0.1:8445".parse().unwrap();
-        let http = format!("events {{ }} http {{ server {{ listen {a} quic reuseport; listen {b} quic; listen {c} reuseport; }} }}");
+        let http = format!("events {{ }} http {{ server {{ ssl_reject_handshake on; listen {a} quic reuseport; listen {b} quic; listen {c} reuseport; }} }}");
         let sockets = [(3, a), (4, a), (5, b), (6, a)];
         let on = config(&format!("worker_processes 3; quic_bpf on; {http}"));
         assert!(on.quic_bpf);
@@ -593,7 +593,7 @@ mod tests {
         if unsafe { libc::geteuid() } == 0 { return }
         let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = sock.local_addr().unwrap();
-        let on = config(&format!("quic_bpf on; events {{ }} http {{ server {{ listen {addr} quic reuseport; }} }}"));
+        let on = config(&format!("quic_bpf on; events {{ }} http {{ server {{ ssl_reject_handshake on; listen {addr} quic reuseport; }} }}"));
         assert_eq!(build(&on, &[(sock.as_raw_fd(), addr)]), Err(("alert", "failed to create BPF map (1: Operation not permitted)".to_string())));
         assert!(GROUPS.lock().unwrap().is_empty());
     }
@@ -603,7 +603,7 @@ mod tests {
         let a: SocketAddr = "127.0.0.1:8443".parse().unwrap();
         let b: SocketAddr = "127.0.0.1:8444".parse().unwrap();
         let gone: SocketAddr = "127.0.0.1:8446".parse().unwrap();
-        let http = format!("events {{ }} http {{ server {{ listen {a} quic reuseport; listen {b} quic reuseport; }} }}");
+        let http = format!("events {{ }} http {{ server {{ ssl_reject_handshake on; listen {a} quic reuseport; listen {b} quic reuseport; }} }}");
         let sockets = [(7, a), (8, a), (9, b), (10, b)];
         let on = config(&format!("worker_processes 2; quic_bpf on; {http}"));
         let off = config(&format!("worker_processes 2; quic_bpf off; {http}"));
@@ -618,7 +618,7 @@ mod tests {
     fn reload_adds_the_new_sockets_to_a_duplicate_of_the_old_map() {
         let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = sock.local_addr().unwrap();
-        let off = config(&format!("quic_bpf off; events {{ }} http {{ server {{ listen {addr} quic reuseport; }} }}"));
+        let off = config(&format!("quic_bpf off; events {{ }} http {{ server {{ ssl_reject_handshake on; listen {addr} quic reuseport; }} }}"));
         let fake = OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
         let fake_fd = fake.as_raw_fd();
         let fake_counts = OwnedFd::from(std::fs::File::open("/dev/null").unwrap());

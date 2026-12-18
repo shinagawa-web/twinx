@@ -1261,7 +1261,7 @@ mod tests {
     fn binds_a_quic_socket_for_each_worker_with_reuseport() {
         let addr = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let bound = |conf: &str, option: &str| {
-            let text = format!("{conf} events {{ }} http {{ server {{ listen {addr} quic {option}; }} }}");
+            let text = format!("{conf} events {{ }} http {{ server {{ ssl_reject_handshake on; listen {addr} quic {option}; }} }}");
             let config = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
             let sockets = open(&config, &[], &[]).unwrap();
             let reuse: Vec<bool> = sockets.iter().map(|s| socket2::SockRef::from(&s.0).reuse_port().unwrap()).collect();
@@ -1280,7 +1280,7 @@ mod tests {
     fn reload_opens_fresh_sockets_for_bpf_grouped_addresses_and_keeps_the_others() {
         let grouped = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let plain = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-        let text = format!("worker_processes 2; quic_bpf on; events {{ }} http {{ server {{ listen {grouped} quic reuseport; listen {plain} quic; }} }}");
+        let text = format!("worker_processes 2; quic_bpf on; events {{ }} http {{ server {{ ssl_reject_handshake on; listen {grouped} quic reuseport; listen {plain} quic; }} }}");
         let config = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let inode = |s: &UdpSocket| {
             let mut st: libc::stat = unsafe { std::mem::zeroed() };
