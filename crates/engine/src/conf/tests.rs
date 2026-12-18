@@ -412,6 +412,10 @@ fn a_directive_the_chosen_minor_lacks_is_refused_as_its_nginx_refuses() {
     assert_eq!(error("1.18", &http("ssl_ocsp on;")), Some("unknown directive \"ssl_ocsp\" in t.conf:1".into()));
     assert_eq!(error("1.24", &stream("server_name a.example;")), Some("\"server_name\" directive is not allowed here in t.conf:1".into()));
     assert_eq!(error("1.25", &stream("server_name a.example;")), None);
+    assert_eq!(error("1.30", &http("tunnel_pass;")), Some("unknown directive \"tunnel_pass\" in t.conf:1".into()));
+    let (result, notes) = with(at_minor("1.31"), || checked_alone(&http("tunnel_pass;")));
+    assert_eq!(result.err(), None);
+    assert!(notes.iter().any(|n| n.contains("\"tunnel_pass\"")), "{notes:?}");
 }
 
 #[test]
