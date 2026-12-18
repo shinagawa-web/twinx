@@ -322,13 +322,20 @@ impl Parser<'_> {
     }
 
     fn look(&mut self, ahead: bool, negative: bool) -> Parsed<Node> {
+        let start = self.at.saturating_sub(4);
         self.looks += 1;
         let before = self.groups;
         let body = self.alternatives(false)?;
         self.looks -= 1;
         if !ahead {
             let all = match &body { Node::Alt(all) => &all[..], one => std::slice::from_ref(one) };
-            if all.iter().any(|n| width(n).is_none()) { return self.err("lookbehind assertion is not fixed length") }
+            if all.iter().any(|n| width(n).is_none()) {
+                let at = if crate::nginx_version::since("1.21") { start } else { self.at.min(self.p.len()) };
+                let reason = if !crate::nginx_version::since("1.28") { "lookbehind assertion is not fixed length" }
+                    else if all.iter().any(|n| longest(n).is_none()) { "length of lookbehind assertion is not limited" }
+                    else { "a lookbehind assertion of varying length is not supported by twinx" };
+                return Err(Invalid { reason: reason.into(), at });
+            }
         }
         Ok(Node::Look { ahead, negative, body: Box::new(body), plain: before == self.groups })
     }
@@ -464,7 +471,8 @@ impl Parser<'_> {
                 Err(c.to_ascii_uppercase() ^ 64)
             }
             b'p' | b'P' | b'X' | b'C' => { self.at -= 1; return self.err(format!("\\{} is not supported by twinx", c as char)) }
-            c if c.is_ascii_alphanumeric() => return self.err("unrecognized character follows \\"),
+            c if c.is_ascii_alphabetic() && !crate::nginx_version::since("1.21") && !b"LlUu".contains(&c) => Err(c),
+            c if c.is_ascii_alphanumeric() => { self.at -= 1; return self.err("unrecognized character follows \\") }
             c => Err(c),
         })
     }
@@ -556,6 +564,18 @@ fn width(node: &Node) -> Option<usize> {
         Node::Repeat { .. } | Node::Same { .. } => None,
     };
     found.filter(|n| *n <= 65535)
+}
+
+fn longest(node: &Node) -> Option<usize> {
+    match node {
+        Node::Set(_) => Some(1),
+        Node::Assert(_) | Node::Keep | Node::Look { .. } => Some(0),
+        Node::Concat(all) => all.iter().try_fold(0usize, |n, one| n.checked_add(longest(one)?)),
+        Node::Alt(all) => all.iter().try_fold(0usize, |n, one| Some(n.max(longest(one)?))),
+        Node::Capture(_, body) | Node::Atomic { body, .. } => longest(body),
+        Node::Repeat { body, max: Some(max), .. } => longest(body)?.checked_mul(*max),
+        Node::Repeat { .. } | Node::Same { .. } => None,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1255,13 +1275,34 @@ mod tests {
     }
 
     #[test]
+    fn lookbehind_and_unknown_escape_follow_the_nginx_minor() {
+        let at = |minor| crate::nginx_version::with(crate::nginx_version::NginxVersion::find(minor).ok(), || {
+            let escape = Backtrack::new("\\i", false).map(drop).map_err(|e| e.shown("\\i"));
+            (escape, ["(?<=a+)b", "(?<=a(b|cd))e"].map(refused))
+        });
+        assert_eq!(at("1.20"), (Ok(()), [
+            "pcre_compile() failed: lookbehind assertion is not fixed length in \"(?<=a+)b\" at \")b\"".to_string(),
+            "pcre_compile() failed: lookbehind assertion is not fixed length in \"(?<=a(b|cd))e\" at \")e\"".to_string(),
+        ]));
+        for minor in ["1.21", "1.27"] {
+            assert_eq!(at(minor), (Err("pcre2_compile() failed: unrecognized character follows \\ in \"\\i\" at \"i\"".to_string()), [
+                "pcre2_compile() failed: lookbehind assertion is not fixed length in \"(?<=a+)b\" at \"(?<=a+)b\"".to_string(),
+                "pcre2_compile() failed: lookbehind assertion is not fixed length in \"(?<=a(b|cd))e\" at \"(?<=a(b|cd))e\"".to_string(),
+            ]), "{minor}");
+        }
+        let (escape, [unbounded, _]) = at("1.28");
+        assert_eq!(escape, Err("pcre2_compile() failed: unrecognized character follows \\ in \"\\i\" at \"i\"".to_string()));
+        assert_eq!(unbounded, "pcre2_compile() failed: length of lookbehind assertion is not limited in \"(?<=a+)b\" at \"(?<=a+)b\"");
+    }
+
+    #[test]
     fn refuses_with_the_words_of_pcre2() {
         assert_eq!(refused("a("), "pcre2_compile() failed: missing closing parenthesis in \"a(\"");
         assert_eq!(refused("a)b"), "pcre2_compile() failed: unmatched closing parenthesis in \"a)b\" at \")b\"");
         assert_eq!(refused("*a"), "pcre2_compile() failed: quantifier does not follow a repeatable item in \"*a\" at \"*a\"");
         assert_eq!(refused("[a"), "pcre2_compile() failed: missing terminating ] for character class in \"[a\"");
         assert_eq!(refused("(a)\\2"), "pcre2_compile() failed: reference to non-existent subpattern in \"(a)\\2\"");
-        assert!(refused("(?<=a+)b").contains("lookbehind assertion is not fixed length"));
+        assert!(refused("(?<=a+)b").contains("length of lookbehind assertion is not limited"));
         assert!(refused("(?:(?:(?:ab){999}){999}){999}").contains("regular expression is too large"));
         assert!(refused("(?:(?:(?:){9999}){9999}){9999}").contains("regular expression is too large"));
         assert!(refused(&"(".repeat(9999)).contains("parentheses are too deeply nested"));
