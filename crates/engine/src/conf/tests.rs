@@ -478,3 +478,19 @@ fn tunnel_is_checked_from_1_31() {
     assert_eq!(error("1.30", &http("tunnel_pass;")), Some("unknown directive \"tunnel_pass\" in t.conf:1".into()));
     assert_eq!(error("1.30", &http("tunnel_buffer_size 8k;")), Some("unknown directive \"tunnel_buffer_size\" in t.conf:1".into()));
 }
+
+#[test]
+fn stream_listen_ssl_is_checked_per_server_before_1_25() {
+    use crate::nginx_version::with;
+    let conf = |inner: &str| format!("events {{}} stream {{ server {{\nlisten 9443 ssl;\n{inner}\nreturn x;\n}} }}");
+    let error = |minor: &str, inner: &str| with(at_minor(minor), || checked_alone(&conf(inner)).0.err());
+    let listen = "the \"listen ... ssl\" directive in t.conf:2";
+    assert_eq!(error("1.24", ""), Some(format!("no \"ssl_certificate\" is defined for {listen}")));
+    assert_eq!(error("1.24", "ssl_certificate c.pem;"), Some(format!("no \"ssl_certificate_key\" is defined for {listen}")));
+    assert_eq!(error("1.24", "ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_certificate d.pem;"), Some(format!("no \"ssl_certificate_key\" is defined for certificate \"d.pem\" and {listen}")));
+    assert_eq!(error("1.25", "ssl_certificate c.pem;"), Some("no \"ssl_certificate_key\" is defined for certificate \"c.pem\"".into()));
+    assert_eq!(error("1.25", ""), Some("no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in t.conf:1".into()));
+    let plain = "events {} stream { server { listen 9000; ssl_certificate c.pem; return x; } }";
+    assert_eq!(with(at_minor("1.24"), || checked_alone(plain).0.err()), None);
+    assert!(with(at_minor("1.25"), || checked_alone(plain).0.err()).is_some());
+}

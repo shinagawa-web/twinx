@@ -1040,7 +1040,7 @@ pub fn dhparam(file: &Path) -> Result<(), String> {
     let Some(ints) = ints else { return Err(read("error:0488000D:PEM routines::ASN1 lib")) };
     let l = bits(ints[0]);
     let n = if x942 { ints.get(2).map(|q| bits(q)) } else { ints.get(2).map(|v| v.iter().fold(0usize, |n, b| n << 8 | usize::from(*b))).filter(|&v| v > 0) };
-    if dh_security_bits(l, n) < 112 {
+    if dh_security_bits(l, n) < 112 && twinx_engine::nginx_version::since("1.20") {
         return Err(format!("SSL_CTX_set_tmp_dh(\"{}\") failed (SSL: error:0A00018A:SSL routines::dh key too small)", file.display()));
     }
     Ok(())
@@ -2910,6 +2910,9 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(check("a", &pem("DH PARAMETERS", &der(&[2048, 2]))), Ok(()));
         assert_eq!(check("b", &pem("DH PARAMETERS", &der(&[1024, 2]))).unwrap_err(), small);
         assert_eq!(check("c", &pem("DH PARAMETERS", &der(&[2047, 2]))).unwrap_err(), small);
+        let at = |minor: &str| twinx_engine::nginx_version::NginxVersion::find(minor).ok();
+        assert_eq!(twinx_engine::nginx_version::with(at("1.19"), || check("b", &pem("DH PARAMETERS", &der(&[1024, 2])))), Ok(()));
+        assert_eq!(twinx_engine::nginx_version::with(at("1.20"), || check("b", &pem("DH PARAMETERS", &der(&[1024, 2])))).unwrap_err(), small);
         assert_eq!(check("d", &pem("X9.42 DH PARAMETERS", &der(&[2048, 2048, 224]))), Ok(()));
         assert_eq!(check("e", &pem("X9.42 DH PARAMETERS", &der(&[1024, 1024, 160]))).unwrap_err(), small);
         assert_eq!(check("f", &pem("X9.42 DH PARAMETERS", &der(&[2048, 2048, 200]))).unwrap_err(), small);

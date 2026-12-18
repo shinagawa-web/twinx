@@ -695,8 +695,21 @@ impl Builder<'_> {
             let plain = stream_server(self.host, d, &defaults, &mut listened, &mut self.obsolete, &mut self.ignored, noted)?;
             if plain.listen.is_empty() && plain.udp_listen.is_empty() { continue }
             let certified = !level.tls.certificates.is_empty();
-            let used = certified || level.tls.reject_handshake;
-            if let Some(cert) = level.tls.certificates.last().filter(|_| level.tls.keys.len() < level.tls.certificates.len()) {
+            let mut used = certified || level.tls.reject_handshake;
+            let keyless = level.tls.certificates.last().filter(|_| level.tls.keys.len() < level.tls.certificates.len()).map(|c| c.strip_prefix(self.prefix).unwrap_or(c).display().to_string());
+            if before("1.25") {
+                let listen_ssl = inner.iter().filter(|e| e.name == "listen" && e.args.iter().skip(1).any(|a| a == "ssl")).last();
+                let missing = match (certified, level.tls.keys.is_empty(), &keyless) {
+                    (false, _, _) => Some("no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive".to_string()),
+                    (true, true, _) => Some("no \"ssl_certificate_key\" is defined for the \"listen ... ssl\" directive".to_string()),
+                    (true, false, Some(cert)) => Some(format!("no \"ssl_certificate_key\" is defined for certificate \"{cert}\" and the \"listen ... ssl\" directive")),
+                    (true, false, None) => None,
+                };
+                used = listen_ssl.is_some() && missing.is_none();
+                if let Some((e, what)) = listen_ssl.zip(missing) {
+                    if self.analysis && !self.all_read(&[Context::Stream, Context::StreamServer]) { self.note(&e.at, what) } else { self.stream_tls(ssl::Load::Refused { error: format!("{what} in {}", e.at) }) }
+                }
+            } else if let Some(cert) = level.tls.certificates.last().filter(|_| level.tls.keys.len() < level.tls.certificates.len()) {
                 if self.analysis && !self.all_read(&[Context::Stream, Context::StreamServer]) {
                     ssl::note_keyless(self, [block, inner], (level.tls.certificates.len() - 1, cert.as_path()), &mut inherited)
                 } else {
@@ -739,6 +752,7 @@ impl Builder<'_> {
         }
         self.later = Later::default();
         if let Some(at) = unhandled { return Err(format!("no handler for server in {at}")) }
+        if before("1.25") { return Ok(servers) }
         let certified = |s: &StreamRead| !s.level.tls.certificates.is_empty();
         let tls = |s: &StreamRead| certified(s) || s.level.tls.reject_handshake;
         let one_default = !self.names_noted() || !ssl::listens_on_a_name(block) || !servers.iter().any(tls);

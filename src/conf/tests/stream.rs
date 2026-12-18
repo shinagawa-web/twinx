@@ -728,3 +728,13 @@ fn stream_listen_without_a_port_gets_port_zero() {
     let ports = |s: &Arc<crate::stream_proxy::Server>| s.listen.iter().chain(&s.udp_listen).map(|a| a.to_string()).collect::<Vec<_>>();
     assert_eq!(c.stream.iter().map(ports).collect::<Vec<_>>(), [vec!["127.0.0.1:0", "[::1]:0"], vec!["0.0.0.0:0", "127.0.0.2:0"]]);
 }
+
+#[test]
+fn stream_trusted_certificate_and_crl_load_without_verify_from_1_27() {
+    use twinx_engine::nginx_version::{with, NginxVersion};
+    let text = |extra: &str| format!("stream {{ server {{ listen 127.0.0.1:9000 ssl; return 1; ssl_reject_handshake on; {extra} }} }}");
+    for extra in ["ssl_trusted_certificate nosuch.crt;", "ssl_crl nosuch.pem;"] {
+        assert!(with(NginxVersion::find("1.26").ok(), || build_text(&text(extra))).is_ok(), "{extra}");
+        assert!(with(NginxVersion::find("1.27").ok(), || build_text(&text(extra))).is_err(), "{extra}");
+    }
+}

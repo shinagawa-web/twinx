@@ -1,0 +1,10 @@
+conf = '''
+events { }
+stream {
+    server {
+        listen 9000;
+        ssl_certificate /certs/cert.pem;
+        return ok;
+    }
+}
+'''
