@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 
 #[derive(Debug)]
@@ -140,19 +140,23 @@ async fn reset_until<F: Future>(timer: &mut Option<Pin<Box<tokio::time::Sleep>>>
 }
 
 pub async fn read_into<S: AsyncRead + Unpin>(s: &mut S, buf: &mut Vec<u8>, time: Option<Duration>) -> usize {
-    until(|| time.and_then(|t| Instant::now().checked_add(t)), lend(s, buf)).await.and_then(Result::ok).unwrap_or(0)
+    until(|| time.and_then(|t| Instant::now().checked_add(t)), lend(s, buf, usize::MAX)).await.and_then(Result::ok).unwrap_or(0)
 }
 
-pub async fn read_until<S: AsyncRead + Unpin>(s: &mut S, buf: &mut Vec<u8>, timer: &mut Option<Pin<Box<tokio::time::Sleep>>>, deadline: impl Fn() -> Option<Instant>) -> usize {
-    reset_until(timer, deadline, lend(s, buf)).await.and_then(Result::ok).unwrap_or(0)
+pub async fn read_until<S: AsyncRead + Unpin>(s: &mut S, buf: &mut Vec<u8>, max: usize, timer: &mut Option<Pin<Box<tokio::time::Sleep>>>, deadline: impl Fn() -> Option<Instant>) -> usize {
+    reset_until(timer, deadline, lend(s, buf, max.max(1))).await.and_then(Result::ok).unwrap_or(0)
 }
 
-fn lend<'a, S: AsyncRead + Unpin>(s: &'a mut S, buf: &'a mut Vec<u8>) -> impl Future<Output = std::io::Result<usize>> + 'a {
+fn lend<'a, S: AsyncRead + Unpin>(s: &'a mut S, buf: &'a mut Vec<u8>, max: usize) -> impl Future<Output = std::io::Result<usize>> + 'a {
     std::future::poll_fn(move |cx| {
         let lent = buf.capacity() == 0;
         if lent { *buf = buffer(); }
-        buf.reserve(4096);
-        let read = std::pin::pin!(s.read_buf(buf)).poll(cx);
+        buf.reserve(max.min(4096));
+        let spare = buf.spare_capacity_mut();
+        let room = spare.len().min(max);
+        let mut spare = ReadBuf::uninit(&mut spare[..room]);
+        let read = Pin::new(&mut *s).poll_read(cx, &mut spare).map_ok(|()| spare.filled().len());
+        if let Poll::Ready(Ok(n)) = read { unsafe { buf.set_len(buf.len() + n) } }
         if lent && read.is_pending() { recycle(std::mem::take(buf)); }
         read
     })
@@ -315,6 +319,7 @@ pub fn block_on<F: Future>(f: F) -> F::Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt;
 
     async fn pair() -> (TcpStream, TcpStream) {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -448,6 +453,20 @@ mod tests {
             drop(other);
             buf.clear();
             assert_eq!(read_into(&mut s, &mut buf, Some(Duration::from_secs(1))).await, 0);
+        });
+    }
+
+    #[test]
+    fn read_until_takes_at_most_the_room_given() {
+        block_on(async {
+            let (mut s, mut other) = pair().await;
+            other.write_all(b"GET /0123456789").await.unwrap();
+            let (mut buf, mut timer) = (b"x".to_vec(), None);
+            assert_eq!(read_until(&mut s, &mut buf, 4, &mut timer, || None).await, 4);
+            assert_eq!(read_until(&mut s, &mut buf, 0, &mut timer, || None).await, 1);
+            assert_eq!(buf, b"xGET /");
+            assert_eq!(read_until(&mut s, &mut buf, usize::MAX, &mut timer, || None).await, 10);
+            assert_eq!(buf, b"xGET /0123456789");
         });
     }
 }

@@ -576,17 +576,19 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
             found
         };
         let mut timed_out = None;
+        let mut scan = Scan::default();
         let (end, overflowed, mut room) = loop {
             if !buf.is_empty() && !(requests == 1 && crate::h2::PREFACE.starts_with(&buf[..buf.len().min(crate::h2::PREFACE.len())])) { phase.reading() }
             let empty = buf.iter().take_while(|&&c| c == b'\r' || c == b'\n').count();
             buf.drain(..empty);
+            if empty > 0 { scan = Scan::default() }
             let end = head_end(&buf);
-            match (overflow(&buf[..end.unwrap_or(buf.len())], default.level.header_buffer, buffers), end) {
+            let max = match (overflow(&buf[..end.unwrap_or(buf.len())], default.level.header_buffer, &mut scan, buffers), end) {
                 (Err((status, at)), _) => break (at, Some(status), 0),
                 (Ok(limit), Some(end)) => break (end, None, u32::try_from(limit.saturating_sub(end)).unwrap_or(u32::MAX)),
                 (Ok(_), None) if bad_method(&buf) => break (buf.len(), None, 0),
-                (Ok(_), None) => {}
-            }
+                (Ok(limit), None) => limit.saturating_sub(buf.len()),
+            };
             let first = buf.is_empty();
             let wait = idle.filter(|_| first);
             let kept = wait.is_some() && !matches!(stream, Stream::Pipe(_));
@@ -594,7 +596,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
             let early = match held {
                 Some(m) => {
                     let (_busy, _waiting) = (Busy::new(), Counted::new(Stat::Waiting));
-                    tokio::time::timeout(m, read_until(&mut stream, &mut buf, &mut timer, || None)).await.ok()
+                    tokio::time::timeout(m, read_until(&mut stream, &mut buf, max, &mut timer, || None)).await.ok()
                 }
                 None => None,
             };
@@ -605,7 +607,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
                 let place = SEAT.try_with(|s| s.0.clone()).ok().filter(|_| first && !matches!(stream, Stream::Pipe(_)));
                 place.iter().for_each(|p| Seat::waiting(p, true));
                 let waiting = (first && !matches!(stream, Stream::Pipe(_))).then(|| Counted::new(Stat::Waiting));
-                let read = read_until(&mut stream, &mut buf, &mut timer, || head_by.or_else(|| wait.and_then(|t| crate::clock::coarse().checked_add(t))));
+                let read = read_until(&mut stream, &mut buf, max, &mut timer, || head_by.or_else(|| wait.and_then(|t| crate::clock::coarse().checked_add(t))));
                 let shut = async { if kept { shut().await } else { std::future::pending().await } };
                 let got = match &place { Some(p) => tokio::select! { n = read => n, () = p.close.notified() => 0, () = shut => 0 }, None => tokio::select! { n = read => n, () = shut => 0 } };
                 place.iter().for_each(|p| Seat::waiting(p, false));
@@ -794,26 +796,39 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
     }
 }
 
-fn overflow(head: &[u8], first: usize, buffers: impl Fn(Option<&str>) -> (usize, usize)) -> Result<usize, (u16, usize)> {
-    if head.len() < first { return Ok(first) }
-    let (mut start, mut cap, mut used, mut host) = (0, first, 0, None);
-    let mut line = 0;
-    while line < head.len() {
-        let end = head[line..].iter().position(|&c| c == b'\n').map(|i| line + i + 1);
-        if end.unwrap_or(head.len()) <= start + cap && (end.is_some() || head.len() < start + cap) {
-            let text = &head[line..end.unwrap_or(head.len())];
-            if let Some(colon) = text.iter().position(|&c| c == b':').filter(|_| line > 0) {
+#[derive(Default)]
+struct Scan {
+    start: usize,
+    cap: usize,
+    used: usize,
+    host: Option<String>,
+    line: usize,
+    searched: usize,
+}
+
+fn overflow(head: &[u8], first: usize, scan: &mut Scan, buffers: impl Fn(Option<&str>) -> (usize, usize)) -> Result<usize, (u16, usize)> {
+    let Scan { start, cap, used, host, line, searched } = scan;
+    if *cap == 0 { *cap = first }
+    while *line < head.len() {
+        let from = (*searched).max(*line);
+        let end = line_end(&head[from..]).map(|i| from + i);
+        if end.is_none() { *searched = head.len() }
+        if end.unwrap_or(head.len()) <= *start + *cap && (end.is_some() || head.len() < *start + *cap) {
+            let Some(end) = end else { return Ok(*start + *cap) };
+            let text = &head[*line..end];
+            if let Some(colon) = text.iter().position(|&c| c == b':').filter(|_| *line > 0) {
                 if text[..colon].eq_ignore_ascii_case(b"host") {
-                    host = valid_host(String::from_utf8_lossy(&text[colon + 1..]).trim_matches([' ', '\t', '\r', '\n']));
+                    *host = valid_host(String::from_utf8_lossy(&text[colon + 1..]).trim_matches([' ', '\t', '\r', '\n']));
                 }
             }
-            match end { Some(end) => { line = end; continue } None => return Ok(start + cap) }
+            *line = end;
+            continue;
         }
         let (number, size) = buffers(host.as_deref());
-        if start + cap - line >= size || used >= number { return Err((if line == 0 { 414 } else { 494 }, line)); }
-        (start, cap, used) = (line, size, used + 1);
+        if *start + *cap - *line >= size || *used >= number { return Err((if *line == 0 { 414 } else { 494 }, *line)); }
+        (*start, *cap, *used) = (*line, size, *used + 1);
     }
-    Ok(start + cap)
+    Ok(*start + *cap)
 }
 
 fn framing(r: &Request) -> Result<Option<u64>, u16> {
@@ -5972,14 +5987,22 @@ pub(crate) mod tests {
     #[test]
     fn header_buffers_overflow() {
         let four = |_: Option<&str>| (4, 16);
-        assert_eq!(overflow(b"GET / HTTP/1.0\r\nA: b\r\n\r\n", 8, four), Ok(32));
-        assert_eq!(overflow(b"GET /12345678901 HTTP/1.0\r\n", 8, four), Err((414, 0)));
-        assert_eq!(overflow(b"GET / HTTP/1.0\r\nX: 123456789012345\r\n", 32, four), Err((494, 16)));
-        assert_eq!(overflow(b"GET / HTTP/1.0\r\nX: 12", 32, four), Ok(32));
+        assert_eq!(overflow(b"GET / HTTP/1.0\r\nA: b\r\n\r\n", 8, &mut Scan::default(), four), Ok(32));
+        assert_eq!(overflow(b"GET /12345678901 HTTP/1.0\r\n", 8, &mut Scan::default(), four), Err((414, 0)));
+        assert_eq!(overflow(b"GET / HTTP/1.0\r\nX: 123456789012345\r\n", 32, &mut Scan::default(), four), Err((494, 16)));
+        assert_eq!(overflow(b"GET / HTTP/1.0\r\nX: 12", 32, &mut Scan::default(), four), Ok(32));
         let one = |_: Option<&str>| (1, 16);
-        assert_eq!(overflow(b"GET / HTTP/1.0\r\nA: 1234567\r\nB: 1234567\r\n", 8, one), Err((494, 16)));
+        assert_eq!(overflow(b"GET / HTTP/1.0\r\nA: 1234567\r\nB: 1234567\r\n", 8, &mut Scan::default(), one), Err((494, 16)));
         let by_host = |h: Option<&str>| if h == Some("big") { (4, 64) } else { (4, 16) };
-        assert_eq!(overflow(b"GET / HTTP/1.0\r\nHost: big\r\nX: 123456789012345\r\n", 8, by_host), Ok(91));
+        assert_eq!(overflow(b"GET / HTTP/1.0\r\nHost: big\r\nX: 123456789012345\r\n", 8, &mut Scan::default(), by_host), Ok(91));
+        for (head, first) in [(&b"GET / HTTP/1.0\r\nHost: big\r\nX: 123456789012345\r\nY: 1234567890123456789012345678901234567890"[..], 8), (b"GET /12345678901 HTTP/1.0\r\n", 8), (b"GET / HTTP/1.0\r\nA: 1234567\r\nB: 1234567\r\n", 8)] {
+            let mut scan = Scan::default();
+            for n in 0..=head.len() {
+                let (fresh, kept) = (overflow(&head[..n], first, &mut Scan::default(), by_host), overflow(&head[..n], first, &mut scan, by_host));
+                assert_eq!(kept, fresh, "{n}");
+                if fresh.is_err() { break }
+            }
+        }
         let page = String::from_utf8(special(494).body).unwrap();
         assert_eq!(special(494).status, 400);
         assert!(page.starts_with("<html>\r\n<head><title>400 Request Header Or Cookie Too Large</title></head>\r\n<body>\r\n\
