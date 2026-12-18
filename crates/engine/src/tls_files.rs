@@ -75,7 +75,7 @@ impl Load {
             Some(data) => data.as_bytes().to_vec(),
             None => match files.bytes(path, None) {
                 Ok(bytes) => bytes,
-                Err(Unread::Open(2, _)) => return Err(format!("cannot load {} \"{shown}\": BIO_new_file() failed (SSL: {})", kind.what(), no_such_file(&shown))),
+                Err(e) if matches!(e, Unread::Open(2, _)) || e == Unread::NotGiven && files.whole() => return Err(format!("cannot load {} \"{shown}\": BIO_new_file() failed (SSL: {})", kind.what(), no_such_file(&shown))),
                 Err(_) => return Ok(false),
             },
         };
@@ -88,7 +88,7 @@ impl Load {
 
 fn read(kind: Kind, path: &Path, at: &str, files: &dyn Files) -> Result<bool, String> {
     let p = path.display();
-    let data = match files.bytes(path, None) {
+    let data = match files.bytes(path, None).map_err(|e| if e == Unread::NotGiven && files.whole() { Unread::Open(2, "No such file or directory".into()) } else { e }) {
         Ok(data) => data,
         Err(Unread::NotGiven) => return Ok(false),
         Err(Unread::Open(code, text)) => return Err(match kind {
@@ -131,8 +131,8 @@ fn no_start_line(kind: Kind) -> String {
     match (kind, since("1.25")) {
         (Kind::Certificate, false) => "error:0909006C:PEM routines:get_name:no start line:Expecting: TRUSTED CERTIFICATE".into(),
         (Kind::Certificate, true) => "error:0480006C:PEM routines::no start line:Expecting: TRUSTED CERTIFICATE".into(),
-        (Kind::Key, false) => "error:0909006C:PEM routines:get_name:no start line:Expecting: ANY PRIVATE KEY".into(),
-        (Kind::Key, true) => "error:1E08010C:DECODER routines::unsupported:No supported data to decode. Input type: PEM".into(),
+        (_, false) => "error:0909006C:PEM routines:get_name:no start line:Expecting: ANY PRIVATE KEY".into(),
+        (_, true) => "error:1E08010C:DECODER routines::unsupported:No supported data to decode. Input type: PEM".into(),
     }
 }
 

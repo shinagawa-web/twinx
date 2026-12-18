@@ -203,7 +203,7 @@ impl Builder<'_> {
             let j = joined.get(&i).unwrap_or(d);
             if self.analysis && !self.loading {
                 let named = |name: &str| conf_command_file(name);
-                let file = if d.name.ends_with("ssl_conf_command") { d.args.get(1).filter(|_| named(&d.args[0])) } else { d.args.first().filter(|_| TLS_FILES.contains(&d.name.as_str()) && (self.host.files().complete() || !(ctx & (HTTP | SRV) != 0 && matches!(d.name.as_str(), "ssl_certificate" | "ssl_certificate_key")))) };
+                let file = if d.name.ends_with("ssl_conf_command") { d.args.get(1).filter(|_| named(&d.args[0])) } else { d.args.first().filter(|_| TLS_FILES.contains(&d.name.as_str()) && (self.host.files().complete() || !(ctx & (HTTP | SRV) != 0 && matches!(d.name.as_str(), "ssl_certificate" | "ssl_certificate_key" | "ssl_password_file" | "ssl_session_ticket_key" | "ssl_dhparam" | "ssl_stapling_file")))) };
                 if let Some(file) = file.filter(|f| !f.contains('$')) { self.note(&d.at, format!("{} \"{file}\" not loaded", d.name)) }
             }
             let at = |e: String| format!("{e} in {}", d.at);
