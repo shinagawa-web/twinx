@@ -154,6 +154,13 @@ impl Builder<'_> {
                 let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), module: "", files, passwords: l.password_file.clone() };
                 self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Mail), journal::Load::TlsFiles(load)));
             }
+            if !l.certificates.is_empty() && (ssl_at.is_some() || starttls.is_some() || ssl_on.is_some()) && self.analysis && !self.loading {
+                let ciphers = l.ciphers.as_ref().map(|c| crate::tls_names::server_ciphers(&c.0, l.protocols).map(drop)).filter(|r| r.as_ref().is_err_and(|e| !e.ends_with("is not implemented by twinx")));
+                let curves = l.curves.as_deref().map(crate::tls_names::server_curves);
+                if let Some(Err(error)) = ciphers.into_iter().chain(curves).find(Result::is_err) {
+                    self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Mail), journal::Load::Tls(ssl::Load::Refused { error })));
+                }
+            }
             if !l.certificates.is_empty() && (ssl_at.is_some() || starttls.is_some() || ssl_on.is_some()) && (!self.analysis || self.loading) {
                 let keys = &l.keys;
                 let files: Vec<(PathBuf, PathBuf)> = l.certificates.iter().zip(keys).map(|(c, k)| (c.0.clone(), k.clone())).collect();
