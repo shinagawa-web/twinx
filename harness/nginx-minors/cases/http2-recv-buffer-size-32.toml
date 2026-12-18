@@ -1,0 +1,10 @@
+conf = '''
+events { }
+http {
+    http2_recv_buffer_size 32;
+    server {
+        listen 8080;
+        return 204;
+    }
+}
+'''

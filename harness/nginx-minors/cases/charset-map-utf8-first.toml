@@ -1,0 +1,10 @@
+conf = '''
+events { }
+http {
+    charset_map utf-8 koi8-r { }
+    server {
+        listen 8080;
+        return 204;
+    }
+}
+'''

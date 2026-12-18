@@ -1,0 +1,10 @@
+conf = '''
+events { }
+http {
+    resolver 127.0.0.1 ipv4=off ipv6=off;
+    server {
+        listen 8080;
+        return 204;
+    }
+}
+'''

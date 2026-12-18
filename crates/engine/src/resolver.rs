@@ -15,7 +15,7 @@ impl Params {
     pub fn parse(args: &[String], at: &str, notes: &mut crate::config::Notes) -> Result<Params, String> {
         let (mut servers, mut valid, mut types) = (Vec::new(), None, vec![A, AAAA]);
         for a in args {
-            if let Some((qtype, on)) = a.strip_prefix("ipv4=").map(|v| (A, v)).or_else(|| a.strip_prefix("ipv6=").map(|v| (AAAA, v))) {
+            if let Some((qtype, on)) = a.strip_prefix("ipv4=").filter(|_| crate::nginx_version::since("1.23")).map(|v| (A, v)).or_else(|| a.strip_prefix("ipv6=").map(|v| (AAAA, v))) {
                 types.retain(|t| *t != qtype);
                 match on { "on" => types.push(qtype), "off" => {}, _ => return Err(format!("invalid parameter: {a}")) }
                 types.sort();

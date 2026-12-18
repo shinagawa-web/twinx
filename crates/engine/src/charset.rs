@@ -17,7 +17,7 @@ fn hex(s: &str) -> Option<u8> {
 pub fn map(args: &[String], block: &[Directive], maps: &[Map]) -> Result<Map, String> {
     let (from, to) = (&args[0], &args[1]);
     if from.eq_ignore_ascii_case(to) { return Err(format!("\"charset_map\" between the same charsets \"{from}\" and \"{to}\"")) }
-    if from.eq_ignore_ascii_case("utf-8") { return Err("\"charset_map\" with \"utf-8\" charset should be given in the second column".into()) }
+    if from.eq_ignore_ascii_case("utf-8") && crate::nginx_version::since("1.30") { return Err("\"charset_map\" with \"utf-8\" charset should be given in the second column".into()) }
     if to.eq_ignore_ascii_case("utf-8") { return Err("\"charset_map\" to \"utf-8\" is not implemented by twinx".into()) }
     if maps.iter().any(|m| m.between(from, to) || m.between(to, from)) { return Err(format!("duplicate \"charset_map\" between \"{from}\" and \"{to}\"")) }
     let plain: [u8; 256] = std::array::from_fn(|i| if i < 128 { i as u8 } else { b'?' });

@@ -1,5 +1,5 @@
 use super::*;
-use crate::nginx_version::before;
+use crate::nginx_version::{before, since};
 
 pub const HTTP2_DIRECTIVES: &[Spec] = &[
     ("http2", HTTP | SRV, 1, 1, false),
@@ -62,7 +62,7 @@ impl Builder<'_> {
             }
             "http2_push" | "http2_push_preload" | "http2_max_concurrent_pushes" => self.obsolete.push(format!("the \"{}\" directive is obsolete, ignored in {}", d.name, d.at)),
             "http2_pool_size" => { pool_size(&d.name, size(&d.args[0]).map_err(|_| invalid())?).map_err(at)?; }
-            "http2_recv_buffer_size" => if size(&d.args[0]).map_err(|_| invalid())? <= 16 { return Err(at(format!("\"{}\" directive value is too small", d.name))) },
+            "http2_recv_buffer_size" => if size(&d.args[0]).map_err(|_| invalid())? <= if since("1.25") { 16 } else { 32 } { return Err(at(format!("\"{}\" directive value is too small", d.name))) },
             "http2_streams_index_size" => {
                 let n: u64 = d.args[0].parse().ok().filter(|_| atoi(&d.args[0])).ok_or_else(|| at(format!("\"{}\" directive invalid number", d.name)))?;
                 if !n.is_power_of_two() { return Err(at(format!("\"{}\" directive must be a power of two", d.name))) }
