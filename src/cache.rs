@@ -692,6 +692,29 @@ fn decode(b: &[u8]) -> Option<(String, Entry)> {
     let mut field = || { let n = u64::from_le_bytes(b.get(at..at + 8)?.try_into().ok()?) as usize; let f = b.get(at + 8..(at + 8).checked_add(n)?)?; at += 8 + n; Some(f) };
     let strings = (0..count).map(|_| field().and_then(|f| String::from_utf8(f.to_vec()).ok())).collect::<Option<Vec<String>>>()?;
     let body = Arc::new(field()?.to_vec());
+    entry(strings, body)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn head(r: &mut impl Read) -> Option<(String, Entry, u64, u64)> {
+    fn number(r: &mut impl Read) -> Option<u64> { let mut n = [0; 8]; r.read_exact(&mut n).ok().map(|()| u64::from_le_bytes(n)) }
+    let count = number(r)?;
+    let mut at = 8u64;
+    let mut strings = Vec::new();
+    for _ in 0..count {
+        let n = number(r)?;
+        let mut f = Vec::new();
+        r.by_ref().take(n).read_to_end(&mut f).ok()?;
+        if f.len() as u64 != n { return None }
+        strings.push(String::from_utf8(f).ok()?);
+        at = at.checked_add(8)?.checked_add(n)?;
+    }
+    let length = number(r)?;
+    let (key, e) = entry(strings, Arc::default())?;
+    Some((key, e, at.checked_add(8)?, length))
+}
+
+fn entry(strings: Vec<String>, body: Arc<Vec<u8>>) -> Option<(String, Entry)> {
     let [key, status, until, updating, error, vary, variant, typed, ctype, length, lined, line, count] = <[String; 13]>::try_from(strings.get(..13)?.to_vec()).ok()?;
     let mut headers: Vec<(String, String)> = strings[13..].chunks_exact(2).map(|h| (h[0].clone(), h[1].clone())).collect();
     let upstream = headers.split_off(count.parse::<usize>().ok()?.min(headers.len()));
@@ -871,6 +894,11 @@ mod tests {
         assert_eq!(again.get("n").map(|e| (e.line, e.upstream)), Some((Some("404 Gone".into()), h(&[("X-A", "a"), ("X-A", "b")]))));
         assert_eq!(e.length, None);
         assert!(decode(&encode("k", &e)[..20]).is_none());
+        let whole = encode("k", &e);
+        let (key, read, at, length) = head(&mut whole.as_slice()).unwrap();
+        assert_eq!((key.as_str(), at, length, read.body.len()), ("k", whole.len() as u64 - 4, 4, 0));
+        assert_eq!(&whole[at as usize..], b"body");
+        assert!(head(&mut &whole[..20]).is_none());
         let file = dir.join("1/3a/7b8b965ad4bca0e41ab51de7b31363a1");
         assert!(file.is_file() && again.file(&dir, "n") == file);
         std::fs::write(&file, b"garbage").unwrap();
@@ -904,6 +932,34 @@ mod tests {
         std::fs::write(&file, b"garbage").unwrap();
         z.renew("k", (now + 90, 0), None);
         assert_eq!(std::fs::read(&file).unwrap(), b"garbage");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn head_leaves_the_body_unread() {
+        struct Counted(std::fs::File, u64);
+        impl Read for Counted {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.read(buf)?;
+                self.1 += n as u64;
+                Ok(n)
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("twinx-cache-head-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let z = Zone::at(dir.clone(), &[1, 2], ("head", 1 << 20), 600, (u64::MAX, 0), (Manager::default(), Manager::default(), false)).unwrap();
+        let valid = (crate::clock::seconds() + 60, 5, 7);
+        let body = vec![b'x'; 8 << 20];
+        let headers = h(&[("ETag", "\"x\""), ("Vary", "Foo")]);
+        z.put(("k", "k"), (200, Some("text/plain".into()), headers.clone(), body.clone()), (Some(body.len()), None, h(&[("X-A", "a")])), valid, (vec!["foo".into()], &h(&[("Foo", "1")])), None);
+        let path = z.file(&dir, "k");
+        let size = std::fs::metadata(&path).unwrap().len();
+        let mut file = Counted(std::fs::File::open(&path).unwrap(), 0);
+        let (key, e, at, length) = head(&mut file).unwrap();
+        assert_eq!((key.as_str(), length, at + length, file.1), ("k", body.len() as u64, size, at));
+        assert!(at < 4096 && e.body.is_empty());
+        assert_eq!((e.status, e.ctype.as_deref(), e.headers, e.upstream, e.length), (200, Some("text/plain"), headers, h(&[("X-A", "a")]), Some(body.len())));
+        assert_eq!((e.until, e.updating, e.error, e.vary, e.variant.as_str()), (valid.0, 5, 7, vec!["foo".to_string()], "foo:1\n"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
