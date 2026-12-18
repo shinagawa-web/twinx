@@ -22,6 +22,7 @@ pub struct Entry {
     vary: Vec<String>,
     variant: String,
     stamp: Option<(u64, i64, i64, u64)>,
+    at: u64,
 }
 
 impl Entry {
@@ -433,13 +434,23 @@ impl Zone {
         let md5 = digest(key);
         if !self.keys().locked(|t| !t.head.warm || t.find(&md5).is_some_and(|i| t.slots[i].exists)) { entries.remove(key); return None }
         let file = std::fs::File::open(self.file(dir, key)).ok();
-        let stamp = file.as_ref().and_then(|f| f.metadata().ok()).map(|m| (m.ino(), m.mtime(), m.mtime_nsec(), m.len()));
+        let stamp = file.as_ref().and_then(stamped);
         if stamp.is_none() || entries.get(key).and_then(|e| e.stamp) != stamp {
             entries.remove(key);
-            let read = file.and_then(|mut f| { let mut b = Vec::new(); f.read_to_end(&mut b).ok().map(|_| b) });
-            if let Some((k, e)) = read.and_then(|b| decode(&b)).filter(|(k, _)| k == key) { entries.insert(k, Entry { stamp, ..e }); self.record(key); }
+            if let (Some(f), Some(s)) = (file, stamp) && let Some((e, at, _)) = located(&f, key, s.3) { entries.insert(key.to_string(), Entry { stamp, at, ..e }); self.record(key); }
         }
         entries.get(key)
+    }
+
+    fn filled(&self, key: &str, e: Entry) -> Option<Entry> {
+        let (Some(dir), Some(stamp)) = (&self.dir, e.stamp) else { return Some(e) };
+        let mut f = std::fs::File::open(self.file(dir, key)).ok()?;
+        if stamped(&f) != Some(stamp) { return None }
+        std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(e.at)).ok()?;
+        let len = stamp.3.checked_sub(e.at)?;
+        let mut body = Vec::new();
+        f.take(len).read_to_end(&mut body).ok()?;
+        (body.len() as u64 == len).then(|| Entry { body: Arc::new(body), ..e })
     }
 
     pub fn resolve(&self, key: &str, request: &[(String, String)]) -> String {
@@ -459,7 +470,7 @@ impl Zone {
         let Some(dir) = &self.dir else { return };
         let file = self.file(dir, key);
         let Ok(old) = std::fs::File::open(&file) else { return };
-        let Some((at, len)) = body_at(&old, key) else { return };
+        let Some((_, at, len)) = old.metadata().ok().and_then(|m| located(&old, key, m.len())) else { return };
         let mut head = encode(key, e);
         let end = head.len();
         head[end - 8..].copy_from_slice(&len.to_le_bytes());
@@ -486,11 +497,13 @@ impl Zone {
     }
 
     pub fn get(&self, key: &str) -> Option<Entry> {
-        self.kept(&mut self.entries.lock().unwrap(), key).filter(|e| e.until >= crate::clock::seconds()).cloned()
+        let e = self.kept(&mut self.entries.lock().unwrap(), key).filter(|e| e.until >= crate::clock::seconds()).cloned()?;
+        self.filled(key, e)
     }
 
     pub fn stale(&self, key: &str) -> Option<Entry> {
-        self.kept(&mut self.entries.lock().unwrap(), key).cloned()
+        let e = self.kept(&mut self.entries.lock().unwrap(), key).cloned()?;
+        self.filled(key, e)
     }
 
     pub fn refresh(&self, key: &str) -> Option<Refresh<'_>> {
@@ -525,7 +538,7 @@ impl Zone {
     pub fn put(&self, (key, at): (&str, &str), (status, ctype, headers, body): (u16, Option<String>, Vec<(String, String)>, Vec<u8>), (length, line, upstream): (Option<usize>, Option<String>, Vec<(String, String)>), (until, updating, error): (i64, i64, i64), (vary, request): (Vec<String>, &[(String, String)]), temp: Option<Temp>) -> Option<String> {
         let variant = variant(&vary, request);
         let key = if at == key || (!vary.is_empty() && at == format!("{key}\n{variant}")) { at } else { key };
-        let e = Entry { status, ctype, headers, body: Arc::new(body), length, line, upstream, until, updating, error, vary, variant, stamp: None };
+        let e = Entry { status, ctype, headers, body: Arc::new(body), length, line, upstream, until, updating, error, vary, variant, stamp: None, at: 0 };
         match temp {
             Some(temp) => if let Err(msg) = self.save_through(key, &e, temp) { return Some(msg) },
             None => self.save(key, &e),
@@ -599,25 +612,13 @@ fn write_numbered(file: &std::path::Path, data: &[u8]) -> std::io::Result<std::p
     }
 }
 
-fn body_at(f: &std::fs::File, key: &str) -> Option<(u64, u64)> {
-    let mut r = std::io::BufReader::new(f);
-    let word = |r: &mut std::io::BufReader<&std::fs::File>| { let mut b = [0; 8]; r.read_exact(&mut b).ok().map(|()| u64::from_le_bytes(b)) };
-    let count = word(&mut r).filter(|&n| n >= 13)?;
-    let mut at = 8u64;
-    for i in 0..count {
-        let n = word(&mut r)?;
-        if i == 0 {
-            let mut k = vec![0; usize::try_from(n).ok().filter(|&n| n == key.len())?];
-            r.read_exact(&mut k).ok()?;
-            if k != key.as_bytes() { return None }
-        } else {
-            r.seek_relative(i64::try_from(n).ok()?).ok()?;
-        }
-        at = at.checked_add(n.checked_add(8)?)?;
-    }
-    let len = word(&mut r)?;
-    at = at.checked_add(8)?;
-    (at.checked_add(len)? == f.metadata().ok()?.len()).then_some((at, len))
+fn stamped(f: &std::fs::File) -> Option<(u64, i64, i64, u64)> {
+    f.metadata().ok().map(|m| (m.ino(), m.mtime(), m.mtime_nsec(), m.len()))
+}
+
+fn located(f: impl Read, key: &str, size: u64) -> Option<(Entry, u64, u64)> {
+    let (k, e, at, len) = head(&mut std::io::BufReader::new(f))?;
+    (k == key && at.checked_add(len)? == size).then_some((e, at, len))
 }
 
 fn copied(from: impl Read, to: &mut impl std::io::Write, len: u64) -> std::io::Result<()> {
@@ -686,6 +687,7 @@ fn encode(key: &str, e: &Entry) -> Vec<u8> {
     out
 }
 
+#[cfg(test)]
 fn decode(b: &[u8]) -> Option<(String, Entry)> {
     let count = u64::from_le_bytes(b.get(..8)?.try_into().ok()?) as usize;
     let mut at = 8;
@@ -695,7 +697,6 @@ fn decode(b: &[u8]) -> Option<(String, Entry)> {
     entry(strings, body)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn head(r: &mut impl Read) -> Option<(String, Entry, u64, u64)> {
     fn number(r: &mut impl Read) -> Option<u64> { let mut n = [0; 8]; r.read_exact(&mut n).ok().map(|()| u64::from_le_bytes(n)) }
     let count = number(r)?;
@@ -719,7 +720,7 @@ fn entry(strings: Vec<String>, body: Arc<Vec<u8>>) -> Option<(String, Entry)> {
     let mut headers: Vec<(String, String)> = strings[13..].chunks_exact(2).map(|h| (h[0].clone(), h[1].clone())).collect();
     let upstream = headers.split_off(count.parse::<usize>().ok()?.min(headers.len()));
     let vary = vary.split(',').filter(|n| !n.is_empty()).map(str::to_string).collect();
-    Some((key, Entry { status: status.parse().ok()?, ctype: (typed == "true").then_some(ctype), headers, body, length: length.parse().ok(), line: (lined == "true").then_some(line), upstream, until: until.parse().ok()?, updating: updating.parse().ok()?, error: error.parse().ok()?, vary, variant, stamp: None }))
+    Some((key, Entry { status: status.parse().ok()?, ctype: (typed == "true").then_some(ctype), headers, body, length: length.parse().ok(), line: (lined == "true").then_some(line), upstream, until: until.parse().ok()?, updating: updating.parse().ok()?, error: error.parse().ok()?, vary, variant, stamp: None, at: 0 }))
 }
 
 pub fn validity(valid: &[(Option<u16>, Duration)], status: u16) -> Option<Duration> {
@@ -825,7 +826,7 @@ mod tests {
 
     #[test]
     fn conditions_of_what_is_kept() {
-        let entry = |status, headers: &[(&str, &str)]| Entry { status, ctype: None, headers: h(headers), body: Arc::default(), length: None, line: None, upstream: Vec::new(), until: 0, updating: 0, error: 0, vary: Vec::new(), variant: String::new(), stamp: None };
+        let entry = |status, headers: &[(&str, &str)]| Entry { status, ctype: None, headers: h(headers), body: Arc::default(), length: None, line: None, upstream: Vec::new(), until: 0, updating: 0, error: 0, vary: Vec::new(), variant: String::new(), stamp: None, at: 0 };
         let both = [("Last-Modified", "Mon, 02 Mar 2015 17:20:58 GMT"), ("ETag", "\"x\"")];
         assert_eq!(entry(200, &both).conditions(), [("If-Modified-Since", "Mon, 02 Mar 2015 17:20:58 GMT".to_string()), ("If-None-Match", "\"x\"".to_string())]);
         assert_eq!(entry(206, &both[1..]).conditions(), [("If-None-Match", "\"x\"".to_string())]);
@@ -960,6 +961,38 @@ mod tests {
         assert!(at < 4096 && e.body.is_empty());
         assert_eq!((e.status, e.ctype.as_deref(), e.headers, e.upstream, e.length), (200, Some("text/plain"), headers, h(&[("X-A", "a")]), Some(body.len())));
         assert_eq!((e.until, e.updating, e.error, e.vary, e.variant.as_str()), (valid.0, 5, 7, vec!["foo".to_string()], "foo:1\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_reads_only_the_head() {
+        struct Counted(std::fs::File, u64);
+        impl Read for Counted {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.read(buf)?;
+                self.1 += n as u64;
+                Ok(n)
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("twinx-cache-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let z = Zone::at(dir.clone(), &[1, 2], ("resolve", 1 << 20), 600, (u64::MAX, 0), (Manager::default(), Manager::default(), false)).unwrap();
+        let valid = (crate::clock::seconds() + 60, 0, 0);
+        let body: Vec<u8> = (0..8 << 20).map(|i: usize| (i % 251) as u8).collect();
+        z.put(("k", "k"), (200, None, h(&[("Vary", "Foo")]), body.clone()), (Some(body.len()), None, Vec::new()), valid, (vec!["foo".into()], &h(&[("Foo", "1")])), None);
+        z.entries.lock().unwrap().clear();
+        assert_eq!(z.resolve("k", &h(&[("Foo", "2")])), "k\nfoo:2\n");
+        assert_eq!(z.resolve("k", &h(&[("Foo", "1")])), "k");
+        assert!(z.entries.lock().unwrap().get("k").unwrap().body.is_empty());
+        let path = z.file(&dir, "k");
+        let size = std::fs::metadata(&path).unwrap().len();
+        let mut file = Counted(std::fs::File::open(&path).unwrap(), 0);
+        let (_, at, len) = located(&mut file, "k", size).unwrap();
+        assert!(len == body.len() as u64 && file.1 <= at + 8192);
+        assert!(located(Counted(std::fs::File::open(&path).unwrap(), 0), "k", size - 1).is_none());
+        assert!(located(Counted(std::fs::File::open(&path).unwrap(), 0), "j", size).is_none());
+        assert!(*z.get("k").unwrap().body == body);
+        assert!(z.entries.lock().unwrap().get("k").unwrap().body.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
