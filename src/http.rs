@@ -1373,6 +1373,7 @@ async fn finish_discarding(resp: &mut Response, at: (&Level, &Request)) {
 
 async fn finish_keeping(resp: &mut Response, (level, r): (&Level, &Request), keep: bool) {
     let Some(mut rest) = resp.rest.take() else { return };
+    if !keep && rest.store.is_some() { return store_discarding(resp, rest, (level, r)).await }
     let (read, ended, why);
     let keep = keep || rest.store.is_some();
     (resp.body, read, ended, resp.cut, why) = read_body(&mut rest.conn.stream, &rest.answer[rest.end..], (rest.length, rest.chunked, keep), rest.rate, rest.wait, rest.slot.as_ref()).await;
@@ -1385,6 +1386,31 @@ async fn finish_keeping(resp: &mut Response, (level, r): (&Level, &Request), kee
     note(resp, &rest, read);
     if !why.is_empty() { log_at(level, r, "error", &why, &rest.url()); }
     rest.give_back(ended, resp.cut.is_none());
+}
+
+async fn store_discarding(resp: &mut Response, mut rest: Box<Rest>, (level, r): (&Level, &Request)) {
+    let mut read = rest.answer.len() - rest.end;
+    let (mut intake, mut chunk, mut failed, mut why) = (Intake::new(rest.rate, read), Vec::new(), false, PREMATURE.to_string());
+    let mut came = rest.keep(&[]);
+    while came == Came::More {
+        match read_piece(&mut rest.conn.stream, &mut chunk, 4096, (&mut intake, read), rest.wait, rest.slot.as_ref()).await {
+            Ok(0) => {
+                if let Some(slot) = rest.slot.as_ref() { (failed, _) = ended_over_h2(slot); }
+                break;
+            }
+            Ok(n) => { read += n; came = rest.keep(&chunk[..n]); }
+            Err(e) => { (failed, why) = (true, read_failed("readv", &e)); break }
+        }
+    }
+    let store = rest.store.take();
+    let cut = store.as_ref().is_none_or(|s| s.raw.cut(failed));
+    resp.cut = cut.then(|| Box::new(Cut { length: rest.length, malformed: came == Came::Malformed, failed: None }));
+    if let Some(t) = rest.trailers.as_ref().filter(|_| !cut) { t.take(&mut rest.conn.stream, Some(rest.wait.unwrap_or_default())).await; }
+    if let Some(store) = store.filter(|_| !cut) { store.put(); }
+    note(resp, &rest, read);
+    if came == Came::Malformed { why = "upstream sent invalid chunked response".to_string(); }
+    if cut && !why.is_empty() { log_at(level, r, "error", &format!("{why} while reading upstream"), &rest.url()); }
+    rest.give_back(came == Came::Whole { followed: false }, !cut);
 }
 
 fn hold(resp: &mut Response, (level, r): (&Level, &Request), (url, length): (&str, Option<usize>)) {
@@ -4814,7 +4840,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let said = cache.filter(|_| cacheable).and_then(|_| crate::cache::said(&resp.upstream, &level.proxy_ignore_headers, now));
     let valid = said.and_then(|(until, updating)| until.or_else(|| crate::cache::validity(&level.proxy_cache_valid, resp.status).map(|t| now.saturating_add(t.as_secs() as i64))).map(|u| (u, updating)));
     if let Some(((zone, valid), kept)) = cache.zip(valid).zip(kept).filter(|_| !precondition_fails(r, &resp)) {
-        if header(r, "range").is_some() || r.shared.updater { finish(&mut resp, (level, r)).await; }
+        if header(r, "range").is_some() { finish(&mut resp, (level, r)).await; }
         let length = resp.upstream.iter().find(|h| h.0.eq_ignore_ascii_case("content-length")).and_then(|h| h.1.parse().ok());
         if has_header(&resp, "accept-ranges") { allow_ranges(&mut resp, true, length.is_some()); }
         resp.unknown_length |= length.is_none();
@@ -4837,6 +4863,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         let store = Store::file(StoreFile { path, temp: (level.proxy_temp_path.clone(), level.proxy_temp_levels.clone()), access: level.proxy_store_access, mtime });
         if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put_body(resp.body.clone()); }
     }
+    if r.shared.updater { finish_discarding(&mut resp, (level, r)).await; }
     if level.proxy_force_ranges && !resp.ranges {
         if resp.status == 200 && header(r, "range").is_some() { finish(&mut resp, (level, r)).await; }
         allow_ranges(&mut resp, true, true);
@@ -5655,6 +5682,33 @@ pub(crate) mod tests {
         let mut kept = Response { body: body.clone(), proxied: true, ..Response::default() };
         hold(&mut kept, (&Level { proxy_max_temp_file_size: 0, ..unwritable }, &r), ("", None));
         assert!(kept.cut.is_none() && kept.body == body);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_discarded_body_with_a_store_goes_to_the_store_as_it_streams() {
+        let dir = std::env::temp_dir().join(format!("twinx-store-discard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("temp")).unwrap();
+        let total = 300_000;
+        let r = request("GET / HTTP/1.1\n\n").1;
+        let (len, capacity, cut) = block_on(async {
+            let (mine, theirs) = tokio::io::duplex(65536);
+            let writer = crate::clock::spawn_local(async move {
+                let mut mine = mine;
+                for _ in 0..total / 10_000 - 1 { mine.write_all(&[b'x'; 10_000]).await.unwrap(); }
+                mine.write_all(&[b'x'; 9_996]).await.unwrap();
+                mine
+            });
+            let store = Store::file(StoreFile { path: dir.join("f"), temp: (dir.join("temp"), vec![1]), access: 0o600, mtime: None });
+            let rest = Rest { conn: Conn::new(Stream::Pipe(theirs.into()), Instant::now()), answer: b"HTTP/1.1 200 OK\r\n\r\nxxxx".to_vec(), end: 19, length: Some(total), chunked: false, rate: 0, started: Instant::now(), wait: None, keep: false, home: None, held: None, trailers: None, slot: None, sizes: Err(4096), coder: None, to: None, store: Some(Box::new(store)), raw: None };
+            let mut resp = Response { rest: Some(Box::new(rest)), proxied: true, ..Response::default() };
+            finish_discarding(&mut resp, (&Level::default(), &r)).await;
+            drop(writer.await.unwrap());
+            (resp.body.len(), resp.body.capacity(), resp.cut.is_some())
+        });
+        assert_eq!((len, capacity, cut), (0, 0, false));
+        assert_eq!(std::fs::read(dir.join("f")).unwrap(), vec![b'x'; total]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
