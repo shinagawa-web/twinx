@@ -1144,10 +1144,25 @@ fn from_cache(body: Arc<Vec<u8>>, source: Option<Arc<crate::cache::Source>>) -> 
 }
 
 fn load(r: &Request, level: &Level, resp: &mut Response) {
-    let Some(file) = resp.file.take() else { return };
+    let Some(mut file) = resp.file.take() else { return };
     let mut body = Vec::with_capacity(file.len as usize);
-    if (0..file.len).step_by(1 << 30).all(|at| file.read_spare(at, &mut body, (file.len - at).min(1 << 30) as usize, (r, level))) { resp.body = body; return }
-    resp.cut = Some(Box::new(Cut { length: None, malformed: true, failed: None }));
+    let read = (0..file.len).step_by(1 << 30).all(|at| file.read_spare(at, &mut body, (file.len - at).min(1 << 30) as usize, (r, level)));
+    let coded = match file.coder.as_mut() { Some(coder) if read => code_whole(coder, &body), _ => Some(body) };
+    match coded.filter(|_| read) {
+        Some(body) => resp.body = body,
+        None => resp.cut = Some(Box::new(Cut { length: None, malformed: true, failed: None })),
+    }
+}
+
+fn code_whole(coder: &mut Coder, data: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let all = coder.code(data, false, false).ok()?;
+        if all { coder.end().ok()?; }
+        out.extend_from_slice(coder.ready());
+        coder.written();
+        if all { return Some(out) }
+    }
 }
 
 async fn send_file<E: FnOnce(&Response, &mut Vec<u8>) -> Vec<(String, String)>>(stream: &mut Stream, mut file: Box<FileBody>, resp: &Response, (mut head, chunked): (&[u8], bool), mut pace: Pace, asked: (&Request, &Level), ending: E) -> (bool, (usize, usize), Vec<(String, String)>) {
@@ -10156,6 +10171,21 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let mut resp = Response { ranges: false, ..file() };
         range(&request("GET / HTTP/1.0\nRange: bytes=1-2\n\n").1, &Level::default(), &mut resp);
         assert_eq!(resp.status, 200);
+    }
+
+    #[test]
+    fn ranges_of_a_recoded_file_are_recoded() {
+        let path = std::env::temp_dir().join(format!("twinx-recoded-range-{}", std::process::id()));
+        std::fs::write(&path, b"X000XXXXXXX001XXXXXX").unwrap();
+        let mut table: [u8; 256] = std::array::from_fn(|i| i as u8);
+        table[usize::from(b'X')] = b'Y';
+        let coder = Some(Box::new(Coder::recode(&table)));
+        let file = Some(Box::new(FileBody { file: std::fs::File::open(&path).unwrap(), path: path.clone(), start: 0, len: 20, coder, directio: 0 }));
+        let mut resp = Response { status: 200, ranges: true, file, ..Response::default() };
+        range(&request("GET / HTTP/1.0\nRange: bytes=0-9, 10-19\n\n").1, &Level::default(), &mut resp);
+        let body = String::from_utf8_lossy(&resp.body).into_owned();
+        assert!(resp.status == 206 && body.contains("\r\n\r\nY000YYYYYY\r\n") && body.contains("\r\n\r\nY001YYYYYY\r\n"), "{body}");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
