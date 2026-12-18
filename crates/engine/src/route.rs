@@ -6,7 +6,7 @@ use crate::conf::{ConfigOf, LevelOf, LocationOf, ServerOf};
 use crate::location::Match;
 use crate::pattern::Failed;
 use crate::server_name::ServerName;
-use crate::vars::bytes;
+use crate::vars::{Template, bytes};
 
 pub type Captures = Vec<(String, String)>;
 
@@ -58,17 +58,23 @@ pub fn limited<'a, K: Kind>(level: &'a LevelOf<K>, method: &str) -> Option<&'a L
 
 pub type Hit = (usize, Option<Spans>);
 
+pub type Test<'t> = &'t dyn Fn(usize, &Template) -> Option<bool>;
+
 pub fn search<'a, K: Kind>(server: &'a ServerOf<K>, uri: &str, steps: &Steps) -> (Found<'a, K>, Option<usize>, Option<Hit>, Option<Failed>) {
-    let mut search = Search { steps, found: None, regex: None, failed: None };
+    search_with(server, uri, steps, &|_, _| Some(false))
+}
+
+pub fn search_with<'a, K: Kind>(server: &'a ServerOf<K>, uri: &str, steps: &Steps, test: Test) -> (Found<'a, K>, Option<usize>, Option<Hit>, Option<Failed>) {
+    let mut search = Search { steps, test, found: None, regex: None, failed: None };
     let redirect = search.level(&server.locations, &server.children, uri) == Ended::Redirect;
     let found = search.found.map_or(("", &server.level, false), |i| (server.locations[i].path.as_str(), &server.locations[i].level, redirect));
     (found, search.found, search.regex, search.failed)
 }
 
 #[derive(PartialEq)]
-enum Ended { Exact, Redirect, Other }
+enum Ended { Exact, Redirect, Error, Other }
 
-struct Search<'a> { steps: &'a Steps, found: Option<usize>, regex: Option<Hit>, failed: Option<Failed> }
+struct Search<'a> { steps: &'a Steps, test: Test<'a>, found: Option<usize>, regex: Option<Hit>, failed: Option<Failed> }
 
 impl Search<'_> {
     fn level<K: Kind>(&mut self, locs: &[LocationOf<K>], inside: &[usize], uri: &str) -> Ended {
@@ -106,8 +112,19 @@ impl Search<'_> {
                 Err(failed) => { self.failed = Some(failed); return Ended::Other }
             };
             (self.found, self.regex, self.failed) = (Some(i), Some((i, spans)), None);
-            self.level(locs, &locs[i].children, uri);
-            return if self.failed.is_some() { Ended::Other } else { Ended::Exact };
+            let step = self.level(locs, &locs[i].children, uri);
+            return if step == Ended::Error { step } else if self.failed.is_some() { Ended::Other } else { Ended::Exact };
+        }
+        for &i in inside {
+            let Match::Predicate(t) = &locs[i].kind else { continue };
+            match (self.test)(i, t) {
+                Some(false) => continue,
+                Some(true) => {}
+                None => { self.failed = Some(Failed(format!("location \"{}\" could not be evaluated", locs[i].path))); return Ended::Error }
+            }
+            (self.found, self.failed) = (Some(i), None);
+            let step = self.level(locs, &locs[i].children, uri);
+            return if matches!(step, Ended::Error | Ended::Redirect) || self.failed.is_some() { step } else { Ended::Exact };
         }
         Ended::Other
     }
@@ -163,5 +180,21 @@ mod tests {
         assert_eq!(found(&format!("/q/{bad}")), ("^/q", false));
         assert_eq!(found("/p/aa"), ("^/p/(a+)+\\1$", false));
         assert!(server(&config, &inet, Some(&bad), &Default::default()).2.is_some() && server(&config, &inet, Some("aa"), &Default::default()).2.is_none());
+    }
+
+    #[test]
+    fn a_predicate_location_is_chosen_after_prefix_and_regex_on_nginx_1_31() {
+        let version = Some(crate::nginx_version::NginxVersion::find("1.31").unwrap());
+        let config = crate::nginx_version::with(version, || read("server {\nlisten 127.0.0.1:80;\nlocation / { }\nlocation ^~ /n/ { }\nlocation ~ \\.php$ { }\nlocation $arg_a { }\nlocation $arg_b { location /p/ { } }\n}"));
+        let s = &config.servers[0];
+        let names = |i: usize| s.locations[i].path.clone();
+        let found = |uri: &str, on: &[&str]| { let ((path, _, _), _, _, failed) = search_with(s, uri, &Default::default(), &|i, _| Some(on.contains(&names(i).as_str()))); (path.to_string(), failed.is_some()) };
+        assert_eq!(found("/x", &["$arg_a", "$arg_b"]), ("$arg_a".into(), false));
+        assert_eq!(found("/p/x", &["$arg_b"]), ("/p/".into(), false));
+        assert_eq!(found("/x", &[]), ("/".into(), false));
+        assert_eq!(found("/n/x", &["$arg_a"]), ("/n/".into(), false));
+        assert_eq!(found("/a.php", &["$arg_a"]), ("\\.php$".into(), false));
+        let ((_, _, _), _, _, failed) = search_with(s, "/x", &Default::default(), &|_, _| None);
+        assert!(failed.is_some());
     }
 }

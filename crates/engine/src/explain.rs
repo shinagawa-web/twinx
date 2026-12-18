@@ -56,6 +56,7 @@ pub struct Chosen<'a> {
     pub level: &'a ReadLevel,
     pub adds_slash: bool,
     pub uri: String,
+    pub predicates: Vec<&'a ReadLocation>,
 }
 
 pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>, u16>, String> {
@@ -67,11 +68,13 @@ pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>
     let steps = Default::default();
     let Ok(found) = route::named(config, on, host.as_deref(), &steps) else { return Ok(Err(500)) };
     let server = found.as_ref().map_or_else(|| route::default_server(config, on), |f| f.0);
-    let ((_, _, adds_slash), found_location, _, failed) = route::search(server, &uri, &steps);
+    let tried = std::cell::RefCell::new(Vec::new());
+    let ((_, _, adds_slash), found_location, _, failed) = route::search_with(server, &uri, &steps, &|i, _| { tried.borrow_mut().push(i); Some(false) });
     if failed.is_some() { return Ok(Err(500)) }
+    let predicates = tried.into_inner().into_iter().map(|i| &server.locations[i]).collect();
     let location = found_location.map(|i| &server.locations[i]);
     let level = location.map_or(&server.level, |l| route::limited(&l.level, &method).unwrap_or(&l.level));
-    Ok(Ok(Chosen { on, server, named: found.map(|f| f.1), location, level, adds_slash, uri }))
+    Ok(Ok(Chosen { on, server, named: found.map(|f| f.1), location, level, adds_slash, uri, predicates }))
 }
 
 impl Chosen<'_> {
@@ -123,7 +126,8 @@ impl Chosen<'_> {
 
     pub fn not_evaluated(&self) -> Vec<Setting> {
         let l = self.level;
-        let mut out = script(&self.server.level);
+        let mut out: Vec<Setting> = self.predicates.iter().map(|l| Setting { name: "location", value: l.path.clone(), at: Some(l.at.clone()) }).collect();
+        out.extend(script(&self.server.level));
         if self.adds_slash { return out }
         if self.location.is_some() { out.extend(script(l)) }
         out.extend(l.try_files.iter().map(|t| Setting { name: "try_files", value: t.written.clone(), at: Some(t.at.clone()) }));
@@ -195,6 +199,17 @@ mod tests {
         assert!(said(post.settings()).contains(&"t:9 limit_except GET".to_string()) && said(post.settings()).contains(&"t:10 proxy_pass http://127.0.0.1:81".to_string()), "{:?}", post.settings());
         let dir = choose(&a.config, &ask("a", "GET", "/d/x")).unwrap().ok().unwrap();
         assert_eq!(said(dir.not_evaluated()), ["t:7 rewrite ^/o /n"]);
+    }
+
+    #[test]
+    fn says_which_predicate_locations_are_not_evaluated_on_nginx_1_31() {
+        let http = "server { listen 80; set $p 1; location / { } location = /e { } location ^~ /n/ { } location ~ \\.php$ { } location $p { } location $arg_q { } }";
+        let chosen = |minor: &str, target: &str| crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find(minor).unwrap()), || { let a = accepted(http); let c = choose(&a.config, &ask("a", "GET", target)).unwrap().ok().unwrap(); (c.location.map(location_reason), c.not_evaluated().into_iter().filter(|s| s.name == "location").map(|s| s.value).collect::<Vec<_>>()) });
+        assert_eq!(chosen("1.31", "/x"), (Some("prefix"), vec!["$p".to_string(), "$arg_q".to_string()]));
+        assert_eq!(chosen("1.31", "/e"), (Some("exact"), Vec::new()));
+        assert_eq!(chosen("1.31", "/n/x"), (Some("prefix_no_regex"), Vec::new()));
+        assert_eq!(chosen("1.31", "/a.php"), (Some("regex"), Vec::new()));
+        assert_eq!(chosen("1.30", "/x"), (Some("prefix"), Vec::new()));
     }
 
     #[test]
