@@ -154,12 +154,13 @@ pub fn add_header(names: &crate::vars::Names, args: &[String], at: &str) -> Resu
 }
 
 impl Builder<'_> {
-    pub fn deprecated_ssl(&mut self, d: &Directive) -> Result<(), String> {
+    pub fn deprecated_ssl(&mut self, d: &Directive, mail: bool) -> Result<(), String> {
         let at = |e: String| format!("{e} in {}", d.at);
         let on = flag(d).map_err(at)?;
         self.obsolete.push(at("the \"ssl\" directive is deprecated, use the \"listen ... ssl\" directive instead".into()));
         match on {
-            true => Err(at("\"ssl on\" is not implemented by twinx, use \"listen ... ssl\"".into())),
+            true if !self.analysis || mail => Err(at("\"ssl on\" is not implemented by twinx, use \"listen ... ssl\"".into())),
+            true => Ok(self.note(&d.at, "\"ssl on\" is accepted by nginx; twinx's server does not run it".into())),
             false => Ok(()),
         }
     }
@@ -169,7 +170,7 @@ impl Builder<'_> {
         let at = |e: String| format!("{e} in {}", d.at);
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));
         match d.name.as_str() {
-            "ssl" => self.deprecated_ssl(d)?,
+            "ssl" => self.deprecated_ssl(d, false)?,
             "absolute_redirect" => level.absolute_redirect = flag(d).map_err(at)?,
             "server_tokens" => level.server_tokens = crate::units::word(&d.args[0], &[("off", false), ("on", true), ("build", true)]).map_err(at)?,
             "lingering_close" => level.lingering_close = crate::units::word(&d.args[0], &[("off", None), ("on", Some(false)), ("always", Some(true))]).map_err(at)?,

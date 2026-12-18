@@ -1083,7 +1083,10 @@ mod tests {
         let refused = answer(r#"{"message":"unknown directive \"ssl\"","file":"m","line":4}"#, "", true);
         assert_eq!(at_nginx(None, check_failed, || check_json(conf, "m")), refused);
         assert_eq!(at_nginx(Some("1.30"), check_failed, || check_json(conf, "m")), refused);
-        assert_eq!(at_nginx(Some("1.18"), check_failed, || check_json(conf, "m")), r#"{"error":{"message":"\"ssl on\" is not implemented by twinx, use \"listen ... ssl\"","file":"m","line":4},"notes":[],"warnings":[{"message":"the \"ssl\" directive is deprecated, use the \"listen ... ssl\" directive instead","file":"m","line":4}],"ignored":[],"conflicts":[],"refused":true,"wrapped":false}"#);
+        let old = at_nginx(Some("1.18"), check_failed, || check_json(conf, "m"));
+        assert!(old.starts_with(r#"{"error":{"message":"no \"ssl_certificate\" is defined for the \"ssl\" directive","file":"m","line":4}"#), "{old}");
+        assert!(old.contains(r#""warnings":[{"message":"the \"ssl\" directive is deprecated, use the \"listen ... ssl\" directive instead","file":"m","line":4}]"#), "{old}");
+        assert!(old.contains(r#""refused":true"#), "{old}");
     }
 
     const UNKNOWN: &str = r#"{"message":"unknown nginx version \"1.99\"","file":null,"line":null}"#;

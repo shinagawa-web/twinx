@@ -498,7 +498,18 @@ mod tests {
             assert!(report.refused && report.error.as_ref().unwrap().message.starts_with("unknown directive \"ssl\""), "{text}");
         }
         let report = crate::nginx_version::with(at("1.18"), || checked("server {\nlisten 8080;\nssl on;\n}\n", Vec::new()));
-        assert_eq!(report.warnings, [said(deprecated, "/c/t.conf", 3)]);
+        assert_eq!((report.refused, &report.error, &report.warnings), (false, &None, &vec![said(deprecated, "/c/t.conf", 3)]));
+        assert!(report.notes.iter().any(|n| n.at == "/c/t.conf:3" && n.what == "no \"ssl_certificate\" is defined for the \"ssl\" directive"), "{:?}", report.notes);
+        let full = |text: &str| crate::nginx_version::with(at("1.18"), || checked(&format!("events {{}}\nhttp {{\n{text}}}\n"), Vec::new()));
+        let report = full("server {\nlisten 8080;\nssl on;\n}\n");
+        assert_eq!(report.warnings, [said(deprecated, "/c/t.conf", 5)]);
+        assert_eq!(report.error, Some(said("no \"ssl_certificate\" is defined for the \"ssl\" directive", "/c/t.conf", 5)));
+        let report = full("ssl on;\nssl_certificate /certs/cert.pem;\nserver {\nlisten 8080;\n}\n");
+        assert_eq!(report.error, Some(said("no \"ssl_certificate_key\" is defined for the \"ssl\" directive", "/c/t.conf", 3)));
+        let report = full("server {\nlisten 8080;\nssl on;\nssl_certificate /certs/cert.pem;\nssl_certificate_key /certs/key.pem;\n}\n");
+        assert_eq!((report.refused, &report.error, &report.warnings), (false, &None, &vec![said(deprecated, "/c/t.conf", 5)]));
+        assert!(report.notes.iter().any(|n| n.at == "/c/t.conf:5" && n.what == "\"ssl on\" is accepted by nginx; twinx's server does not run it"), "{:?}", report.notes);
+        let report = crate::nginx_version::with(at("1.18"), || checked("mail {\nauth_http 127.0.0.1:1;\nssl on;\nserver {\nlisten 143;\nprotocol imap;\n}\n}\n", Vec::new()));
         assert!(report.refused);
         let report = crate::nginx_version::with(at("1.18"), || checked("server {\nlisten 8080;\nssl maybe;\n}\n", Vec::new()));
         assert_eq!(report.error, Some(said("invalid value \"maybe\" in \"ssl\" directive, it must be \"on\" or \"off\"", "/c/t.conf", 3)));

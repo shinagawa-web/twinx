@@ -107,7 +107,8 @@ impl Builder<'_> {
         }
         s.sockets = if listens.is_empty() { vec![(s.listen[0].clone(), false)] } else { listens };
         let l = &s.level;
-        if let Some(cert) = l.ssl_certificate.get(l.ssl_certificate_key.len()).filter(|_| !self.analysis || self.all_read(&[Context::Http, Context::HttpServer])) {
+        let ssl_on = ssl::last_ssl(block).map_or(self.ssl_on_in_http, |d| ssl::ssl_on(Some(d)));
+        if let Some(cert) = l.ssl_certificate.get(l.ssl_certificate_key.len()).filter(|_| !ssl_on && (!self.analysis || self.all_read(&[Context::Http, Context::HttpServer]))) {
             return Err(format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", cert.strip_prefix(self.prefix).unwrap_or(cert).display()));
         }
         if !l.ssl_certificate.is_empty() || l.ssl_reject_handshake {

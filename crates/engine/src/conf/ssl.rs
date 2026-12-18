@@ -153,6 +153,33 @@ pub fn note_keyless(b: &Builder<'_>, [outer, inner]: [&[Directive]; 2], (n, cert
     b.note(&at, format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", cert.strip_prefix(b.prefix).unwrap_or(cert).display()))
 }
 
+pub fn last_ssl(block: &[Directive]) -> Option<&Directive> {
+    block.iter().rfind(|d| d.name == "ssl")
+}
+
+pub fn ssl_on(d: Option<&Directive>) -> bool {
+    d.is_some_and(|d| d.args[0].eq_ignore_ascii_case("on"))
+}
+
+pub fn ssl_on_certified(b: &Builder<'_>, block: &[Directive], servers: &[ReadServer]) -> Result<(), String> {
+    if since("1.25") { return Ok(()) }
+    let outer = last_ssl(block);
+    let certain = b.all_read(&[Context::Http, Context::HttpServer]);
+    for (s, d) in servers.iter().zip(block.iter().filter(|d| d.name == "server")) {
+        let Some(on) = last_ssl(d.block.as_deref().unwrap_or_default()).or(outer).filter(|d| ssl_on(Some(d))) else { continue };
+        let (certs, keys) = (&s.level.ssl_certificate, s.level.ssl_certificate_key.len());
+        let what = match certs.get(keys) {
+            _ if certs.is_empty() => "no \"ssl_certificate\" is defined for the \"ssl\" directive".to_string(),
+            _ if keys == 0 => "no \"ssl_certificate_key\" is defined for the \"ssl\" directive".to_string(),
+            Some(cert) => format!("no \"ssl_certificate_key\" is defined for certificate \"{}\" and the \"ssl\" directive", cert.strip_prefix(b.prefix).unwrap_or(cert).display()),
+            None => continue,
+        };
+        if certain { return Err(format!("{what} in {}", on.at)) }
+        b.note(&on.at, what);
+    }
+    Ok(())
+}
+
 pub fn certified(b: &Builder<'_>, block: &[Directive], servers: &[ReadServer]) -> Result<(), String> {
     let at: Vec<&str> = block.iter().filter(|d| d.name == "server").map(|d| d.at.as_str()).collect();
     let has = |s: &ReadServer| !s.level.ssl_certificate.is_empty();
