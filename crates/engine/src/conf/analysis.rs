@@ -16,7 +16,7 @@ pub fn open_files(connections: u64, rlimit_nofile: Option<u64>, limit: u64) -> O
         .then(|| format!("{connections} worker_connections exceed open file resource limit: {}", rlimit_nofile.unwrap_or(limit)))
 }
 
-pub fn conflicting_names(host: &dyn Host, block: &[Directive], sockets: &[Vec<(Socket, bool)>]) -> Vec<(String, String)> {
+pub fn conflicting_names(host: &dyn Host, block: &[Directive], sockets: &[Vec<(Socket, bool)>]) -> Result<Vec<(String, String)>, String> {
     let blocks: Vec<&Directive> = block.iter().filter(|d| d.name == "server").collect();
     let names: Vec<Vec<String>> = blocks.iter().map(|d| {
         let given: Vec<&Directive> = d.block.iter().flatten().filter(|d| d.name == "server_name").collect();
@@ -38,6 +38,7 @@ pub fn conflicting_names(host: &dyn Host, block: &[Directive], sockets: &[Vec<(S
         let (addr, mut taken) = (&socket.0, HashMap::<(u8, String), usize>::new());
         for i in on {
             for n in &names[i] {
+                if crate::server_name::hash_declined(n) { return Err(format!("invalid server name or wildcard \"{n}\" on {}", written(blocks[i], addr))) }
                 let keys = keys(n);
                 if keys.iter().any(|k| taken.get(k).is_some_and(|&j| j != i)) {
                     conflicts.push((blocks[i].at.clone(), format!("conflicting server name \"{n}\" on {}, ignored", written(blocks[i], addr))));
@@ -47,7 +48,7 @@ pub fn conflicting_names(host: &dyn Host, block: &[Directive], sockets: &[Vec<(S
             }
         }
     }
-    conflicts
+    Ok(conflicts)
 }
 
 pub fn missing_cache_keys(block: &[Directive], end: &str) -> Vec<String> {

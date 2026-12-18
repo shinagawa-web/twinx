@@ -575,6 +575,17 @@ mod tests {
     }
 
     #[test]
+    fn stream_wildcards_nginx_cannot_hash_are_refused_on_the_address() {
+        for minor in ["1.25", "1.31"] {
+            for name in ["db*.example.com", "*.db.*", "db..example.com"] {
+                let text = format!("stream {{\nserver {{\nlisten 127.0.0.1:9000;\nserver_name a {name};\nreturn a;\n}}\n}}\n");
+                let report = checked_at(minor, &text);
+                assert_eq!(report.error, Some(Said { message: format!("invalid server name or wildcard \"{name}\" on 127.0.0.1:9000"), at: None }), "{minor} {name}");
+            }
+        }
+    }
+
+    #[test]
     fn certificate_compression_needs_no_platform_warning_from_1_29() {
         let at = |minor| Some(crate::nginx_version::NginxVersion::find(minor).unwrap());
         let text = "ssl_certificate_compression on;\nserver {\nlisten 8080;\n}\n";

@@ -17,6 +17,11 @@ pub fn invalid(n: &str) -> Option<String> {
     (n.starts_with('*') && (n.len() < 3 || !n[1..].starts_with('.')) || n == ".").then(|| format!("server name \"{n}\" is invalid"))
 }
 
+pub fn hash_declined(n: &str) -> bool {
+    let star = n.matches('*').count();
+    star > 1 || n.contains("..") || n.contains('\0') || star == 1 && !(n.len() > 1 && n.starts_with('.') || n.len() > 2 && (n.starts_with("*.") || n.ends_with(".*")))
+}
+
 pub fn server_name(n: &str) -> Result<Vec<ServerName>, String> {
     if let Some(e) = invalid(n) { return Err(e); }
     if n == "~" { return Err(format!("empty regex in server name \"{n}\"")); }
@@ -46,6 +51,8 @@ mod tests {
         assert_eq!(named("a.*"), "[Trailing(\"a.\")]");
         assert_eq!(named(".a"), "[Exact(\"a\"), Leading(\".a\")]");
         assert_eq!(server_name("a*").unwrap_err(), "invalid server name or wildcard \"a*\"");
+        assert!(["a*b", "*.a.*", "a..b", "a*"].iter().all(|n| hash_declined(n)));
+        assert!(!["*.a", ".a", "a.*", "a.b", ""].iter().any(|n| hash_declined(n)));
         assert_eq!(server_name("~").unwrap_err(), "empty regex in server name \"~\"");
         for n in ["*/x", "*", "*.", "*a.b", "."] { assert_eq!(invalid(n), Some(format!("server name \"{n}\" is invalid"))) }
         for n in ["*.a", ".a", "a/b", "~*", ""] { assert_eq!(invalid(n), None) }
