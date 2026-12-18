@@ -359,3 +359,13 @@ fn least_time_is_checked_from_1_31() {
     assert_eq!(error("1.31", &stream("least_time header;")), Some("invalid value \"header\" in t.conf:1".into()));
     assert_eq!(error("1.30", &stream("least_time header;")), Some("unknown directive \"least_time\" in t.conf:1".into()));
 }
+
+#[test]
+fn quic_listen_needs_a_certificate_from_1_25() {
+    use crate::nginx_version::with;
+    let checked = |minor: &str, inner: &str| with(at_minor(minor), || checked_alone(&format!("events {{}} http {{ server {{ listen 8443 quic; {inner} }} }}")));
+    let what = "no \"ssl_certificate\" is defined for the \"listen ... quic\" directive";
+    assert_eq!(checked("1.24", "").0.err(), Some("invalid parameter \"quic\" in t.conf:1".into()));
+    assert!(checked("1.25", "").1.iter().any(|n| n.contains(what)));
+    assert!(!checked("1.30", "ssl_reject_handshake on;").1.iter().any(|n| n.contains(what)));
+}
