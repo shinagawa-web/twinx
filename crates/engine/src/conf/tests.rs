@@ -348,3 +348,35 @@ fn least_time_is_checked_from_1_31() {
     assert_eq!(error("1.31", &stream("least_time header;")), Some("invalid value \"header\" in t.conf:1".into()));
     assert_eq!(error("1.30", &stream("least_time header;")), Some("unknown directive \"least_time\" in t.conf:1".into()));
 }
+
+#[test]
+fn json_set_is_checked_from_1_31() {
+    use crate::nginx_version::with;
+    let http = |lines: &str| format!("events {{}} http {{ {lines} server {{ listen 8080; return 200 $v; }} }}");
+    let error = |minor: &str, conf: &str| with(at_minor(minor), || checked_alone(conf).0.err());
+    assert_eq!(error("1.31", &http("json_set $v $arg_data user.name;")), None);
+    assert_eq!(error("1.31", &http("json_set $v $arg_data 'obj[\"a.b\"].c[2]';")), None);
+    assert_eq!(error("1.31", &http("json_set $v $arg_data [0];")), None);
+    assert_eq!(error("1.30", &http("json_set $v $arg_data user.name;")), Some("unknown directive \"json_set\" in t.conf:1".into()));
+    assert_eq!(error("1.31", &http("json_set v $arg_data a;")), Some("invalid variable name \"v\" in t.conf:1".into()));
+    assert_eq!(error("1.31", &http("json_set $v arg_data a;")), Some("invalid variable name \"arg_data\" in t.conf:1".into()));
+    assert_eq!(error("1.31", &http("json_set $host $arg_data a; json_set $v $arg_data a;")), Some("the duplicate \"host\" variable in t.conf:1".into()));
+    assert_eq!(error("1.31", &http("json_set $v $arg_data a; json_set $V $arg_data b;")), Some("json_set variable \"V\" is already defined in t.conf:1".into()));
+    assert_eq!(error("1.31", &http("json_set $v $arg_data '';")), Some("empty json_set path in t.conf:1".into()));
+    for bad in ["a..b", ".a", "a[x]", "a[0", "a.", "a[\"b\"]c", "a[\"\\q\"]", "$a"] {
+        assert_eq!(error("1.31", &http(&format!("json_set $v $arg_data '{bad}';"))), Some(format!("invalid json_set path \"{bad}\" in t.conf:1")), "{bad}");
+    }
+}
+
+#[test]
+fn json_max_depth_is_checked_from_1_31() {
+    use crate::nginx_version::with;
+    let http = |lines: &str| format!("events {{}} http {{ {lines} server {{ listen 8080; return 204; }} }}");
+    let error = |minor: &str, conf: &str| with(at_minor(minor), || checked_alone(conf).0.err());
+    assert_eq!(error("1.31", &http("json_max_depth 256;")), None);
+    assert_eq!(error("1.31", &http("json_max_depth 0;")), Some("value must be between 1 and 256 in t.conf:1".into()));
+    assert_eq!(error("1.31", &http("json_max_depth 257;")), Some("value must be between 1 and 256 in t.conf:1".into()));
+    assert_eq!(error("1.31", &http("json_max_depth deep;")), Some("\"json_max_depth\" directive invalid number in t.conf:1".into()));
+    assert_eq!(error("1.31", &http("json_max_depth 8; json_max_depth 9;")), Some("\"json_max_depth\" directive is duplicate in t.conf:1".into()));
+    assert_eq!(error("1.30", &http("json_max_depth 8;")), Some("unknown directive \"json_max_depth\" in t.conf:1".into()));
+}

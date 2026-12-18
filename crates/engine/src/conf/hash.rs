@@ -277,7 +277,7 @@ pub fn variables_hash(host: &dyn Host, block: &[Directive], stream: bool, warnin
     fn made(block: &[Directive], out: &mut Vec<String>) {
         for d in block {
             let name = match d.name.as_str() {
-                "set" | "auth_request_set" | "perl_set" | "js_set" => d.args.first(),
+                "set" | "auth_request_set" | "perl_set" | "js_set" | "json_set" => d.args.first(),
                 "map" | "split_clients" => d.args.get(1),
                 "geo" => d.args.last(),
                 _ => None,
