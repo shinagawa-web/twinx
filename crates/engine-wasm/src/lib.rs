@@ -205,7 +205,7 @@ impl Files for MapFiles {
 
     fn bytes(&self, path: &Path, limit: Option<u64>) -> Result<Vec<u8>, config::Unread> {
         let _open = OpenFile::open(&self.open).ok_or_else(|| config::Unread::Open(24, "Too many open files".into()))?;
-        let text = self.files.get(path.to_string_lossy().as_ref()).ok_or(config::Unread::NotGiven)?;
+        let text = self.files.get(path.to_string_lossy().as_ref()).ok_or_else(|| match self.is_dir(path) { Ok(true) => config::Unread::Read(21, "Is a directory".into()), _ => config::Unread::NotGiven })?;
         Ok(config::first(text.clone().into_bytes(), limit))
     }
 

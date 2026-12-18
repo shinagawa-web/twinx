@@ -260,9 +260,22 @@ fn trusted(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
 }
 
 fn crls(path: &Path) -> Result<Arc<[Crl]>, String> {
-    let pem = read(path, true).map_err(|e| format!("cannot load CRL \"{}\": {}", path.display(), bio_failed(path, &e)))?;
+    let lookup = twinx_engine::nginx_version::before("1.27");
+    let failed = |why: String| if lookup { format!("X509_LOOKUP_load_file(\"{}\") failed{why}", path.display()) } else { format!("cannot load CRL \"{}\": {why}", path.display()) };
+    let pem = read(path, true).map_err(|e| if lookup { failed(fopen_failed(path, &e).map(|ssl| format!(" (SSL: {ssl})")).unwrap_or_default()) } else { failed(bio_failed(path, &e)) })?;
     let crls: Option<Vec<Crl>> = CertificateRevocationListDer::pem_slice_iter(&pem).map(|c| c.ok().and_then(|c| Crl::load(&c))).collect();
-    crls.filter(|c| !c.is_empty()).map(Arc::from).ok_or_else(|| format!("cannot load CRL \"{}\": PEM_read_bio_X509_CRL() failed", path.display()))
+    let found = CertificateRevocationListDer::pem_slice_iter(&pem).next().is_some();
+    crls.filter(|c| !c.is_empty()).map(Arc::from).ok_or_else(|| failed(crl_queue(lookup, found)))
+}
+
+fn crl_queue(lookup: bool, found: bool) -> String {
+    match (lookup, found) {
+        (false, false) => "PEM_read_bio_X509_CRL() failed (SSL: error:0480006C:PEM routines::no start line:Expecting: X509 CRL)".to_string(),
+        (false, true) => "PEM_read_bio_X509_CRL() failed".to_string(),
+        (true, false) if twinx_engine::nginx_version::before("1.25") => " (SSL: error:0B084088:x509 certificate routines:X509_load_cert_crl_file:no certificate or crl found)".to_string(),
+        (true, false) => " (SSL: error:05800088:x509 certificate routines::no certificate or crl found)".to_string(),
+        (true, true) => String::new(),
+    }
 }
 
 #[derive(Debug)]
@@ -2091,9 +2104,17 @@ zj0EAwIDSQAwRgIhAKrH2gSMjnYnNwAuqh5X34wyu2L1YI9k8XkzT+cGx1t6AiEA
         for file in ["empty", "broken", "chain.crl"] {
             assert_eq!(verify(Some(&dir.join(file)), None, 1).unwrap_err(), format!("cannot load certificate \"{}\": PEM_read_bio_X509_AUX() failed", dir.join(file).display()));
         }
-        for file in ["empty", "broken.crl", "root.crt"] {
-            assert_eq!(verify(None, Some(&dir.join(file)), 1).unwrap_err(), format!("cannot load CRL \"{}\": PEM_read_bio_X509_CRL() failed", dir.join(file).display()));
+        for file in ["empty", "root.crt"] {
+            assert_eq!(verify(None, Some(&dir.join(file)), 1).unwrap_err(), format!("cannot load CRL \"{}\": PEM_read_bio_X509_CRL() failed (SSL: error:0480006C:PEM routines::no start line:Expecting: X509 CRL)", dir.join(file).display()));
         }
+        assert_eq!(verify(None, Some(&dir.join("broken.crl")), 1).unwrap_err(), format!("cannot load CRL \"{}\": PEM_read_bio_X509_CRL() failed", dir.join("broken.crl").display()));
+        let at = |minor: &str, file: &str| twinx_engine::nginx_version::with(twinx_engine::nginx_version::NginxVersion::find(minor).ok(), || verify(None, Some(&dir.join(file)), 1).unwrap_err());
+        let lookup = |file: &str| format!("X509_LOOKUP_load_file(\"{}\") failed", dir.join(file).display());
+        assert_eq!(at("1.27", "empty"), format!("cannot load CRL \"{}\": PEM_read_bio_X509_CRL() failed (SSL: error:0480006C:PEM routines::no start line:Expecting: X509 CRL)", dir.join("empty").display()));
+        assert_eq!(at("1.26", "empty"), format!("{} (SSL: error:05800088:x509 certificate routines::no certificate or crl found)", lookup("empty")));
+        assert_eq!(at("1.25", "empty"), format!("{} (SSL: error:05800088:x509 certificate routines::no certificate or crl found)", lookup("empty")));
+        assert_eq!(at("1.24", "empty"), format!("{} (SSL: error:0B084088:x509 certificate routines:X509_load_cert_crl_file:no certificate or crl found)", lookup("empty")));
+        assert_eq!(at("1.26", "broken.crl"), lookup("broken.crl"));
         assert!(verify(None, None, 1).unwrap().check(&der(END), &[der(INT)], &name("end")).is_err());
     }
 

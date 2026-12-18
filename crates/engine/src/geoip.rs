@@ -52,6 +52,7 @@ fn open(files: &dyn Files, d: &Directive, kinds: &[u8], what: &str, notes: &mut 
         Ok(data) => Some(data),
         Err(Unread::NotGiven) if notes.analyzing() => { notes.note(&d.at, crate::config::not_given(&d.name, Path::new(path))); None }
         Err(Unread::Open(code @ (2 | 20), text)) if crate::nginx_version::since("1.31") => return Err(format!("stat() \"{path}\" failed ({code}: {text}) in {}", d.at)),
+        Err(Unread::Read(..)) if crate::nginx_version::since("1.31") => return Err(format!("MMDB_open(\"{path}\") failed: An attempt to read data from the MaxMind DB file failed in {}", d.at)),
         Err(_) => return Err(format!("GeoIP_open(\"{path}\") failed in {}", d.at)),
     };
     let utf8 = match d.args.get(1).map(String::as_str) { None => false, Some("utf8") => true, Some(p) => return Err(format!("invalid parameter \"{p}\" in {}", d.at)) };
@@ -132,6 +133,20 @@ mod tests {
         let country = |minor| crate::nginx_version::with(crate::nginx_version::NginxVersion::find(minor).ok(), || super::parse(&Missing, std::slice::from_ref(&at), &mut Notes::default(), &mut Vec::new()).map(|_| ()));
         assert_eq!(country("1.30"), Err("GeoIP_open(\"/g.dat\") failed in t:1".to_string()));
         assert_eq!(country("1.31"), Err("stat() \"/g.dat\" failed (2: No such file or directory) in t:1".to_string()));
+    }
+
+    #[test]
+    fn a_directory_fails_mmdb_open_from_1_31() {
+        struct Directory;
+        impl Files for Directory {
+            fn read(&self, _: &Path) -> Result<(Vec<u8>, impl Sized), String> { Err::<(Vec<u8>, ()), _>(String::new()) }
+            fn bytes(&self, _: &Path, _: Option<u64>) -> Result<Vec<u8>, Unread> { Err(Unread::Read(21, "Is a directory".to_string())) }
+            fn glob(&self, _: &Path) -> Option<Vec<std::path::PathBuf>> { None }
+        }
+        let at = Directive { name: "geoip_country".to_string(), args: vec!["/g".to_string()], block: None, at: "t:1".to_string(), end: "t:1".to_string() };
+        let country = |minor| crate::nginx_version::with(crate::nginx_version::NginxVersion::find(minor).ok(), || super::parse(&Directory, std::slice::from_ref(&at), &mut Notes::default(), &mut Vec::new()).map(|_| ()));
+        assert_eq!(country("1.30"), Err("GeoIP_open(\"/g\") failed in t:1".to_string()));
+        assert_eq!(country("1.31"), Err("MMDB_open(\"/g\") failed: An attempt to read data from the MaxMind DB file failed in t:1".to_string()));
     }
 
     #[test]
