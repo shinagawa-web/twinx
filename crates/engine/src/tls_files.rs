@@ -212,7 +212,7 @@ fn cert_crl_file(bytes: &[u8]) -> Option<String> {
             _ => continue,
         };
         match base64(&body) {
-            None => return Some(String::new()),
+            None => return Some(format!(" (SSL: {} {})", bad_base64(), if since("1.25") { "error:05880009:x509 certificate routines::PEM lib" } else { "error:0B084009:x509 certificate routines:X509_load_cert_crl_file:PEM lib" })),
             Some(der) if der_too_long(&der) => {
                 let tail = if since("1.25") { "error:0488000D:PEM routines::ASN1 lib error:05880009:x509 certificate routines::PEM lib" } else { "error:0907400D:PEM routines:PEM_X509_INFO_read_bio:ASN1 lib error:0B084009:x509 certificate routines:X509_load_cert_crl_file:PEM lib" };
                 return Some(format!(" (SSL: {} {tail})", too_long_head(kind)));
@@ -349,6 +349,9 @@ mod tests {
         assert_eq!(ca("1.24", Kind::Trusted, "not a certificate\n"), Some("SSL_CTX_load_verify_locations(\"/c/ca.pem\") failed (SSL: error:0B084088:x509 certificate routines:X509_load_cert_crl_file:no certificate or crl found)".into()));
         assert_eq!(ca("1.25", Kind::Client, KEY), Some("SSL_CTX_load_verify_locations(\"/c/ca.pem\") failed (SSL: error:05800088:x509 certificate routines::no certificate or crl found)".into()));
         assert_eq!(ca("1.26", Kind::Trusted, CERT), None);
+        let broken = "-----BEGIN CERTIFICATE-----\nMIIC!!!!not*base64\n-----END CERTIFICATE-----\n";
+        assert_eq!(ca("1.24", Kind::Trusted, broken), Some("SSL_CTX_load_verify_locations(\"/c/ca.pem\") failed (SSL: error:09091064:PEM routines:PEM_read_bio_ex:bad base64 decode error:0B084009:x509 certificate routines:X509_load_cert_crl_file:PEM lib)".into()));
+        assert_eq!(ca("1.25", Kind::Trusted, broken), Some("SSL_CTX_load_verify_locations(\"/c/ca.pem\") failed (SSL: error:04800064:PEM routines::bad base64 decode error:05880009:x509 certificate routines::PEM lib)".into()));
         assert_eq!(ca("1.27", Kind::Trusted, "not a certificate\n"), Some("cannot load certificate \"/c/ca.pem\": PEM_read_bio_X509_AUX() failed (SSL: error:0480006C:PEM routines::no start line:Expecting: TRUSTED CERTIFICATE)".into()));
         assert_eq!(ca("1.28", Kind::Client, ""), Some("cannot load certificate \"/c/ca.pem\": PEM_read_bio_X509_AUX() failed (SSL: error:0480006C:PEM routines::no start line:Expecting: TRUSTED CERTIFICATE)".into()));
         assert_eq!(ca("1.28", Kind::Client, CERT), None);
