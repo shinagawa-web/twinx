@@ -1,0 +1,9 @@
+differs = ["1.18"]
+conf = '''
+events { }
+http {
+    server {
+        listen 8080 spdy;
+    }
+}
+'''

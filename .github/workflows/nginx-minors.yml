@@ -1,0 +1,35 @@
+name: nginx-minors
+
+on:
+  push:
+    branches: [main, per-minor-harness]
+    paths:
+      - crates/engine/**
+      - crates/engine-wasm/**
+      - harness/nginx-minors/**
+      - Cargo.lock
+      - rust-toolchain.toml
+      - .github/workflows/nginx-minors.yml
+  workflow_dispatch:
+
+concurrency:
+  group: nginx-minors-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Build the engine at a chosen nginx minor
+        run: cargo build --locked -p twinx-engine-wasm --example at_nginx
+
+      - name: Compare nginx -t with twinx check at every minor
+        run: python3 -I harness/nginx-minors/run.py target/debug/examples/at_nginx

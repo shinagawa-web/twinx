@@ -1,0 +1,12 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        server_name example.com;
+        location / {
+            return 200 "ok";
+        }
+    }
+}
+'''
