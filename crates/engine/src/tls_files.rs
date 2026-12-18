@@ -112,7 +112,8 @@ impl Load {
         let given = path.strip_prefix(&self.prefix).ok().and_then(Path::to_str).and_then(|p| p.strip_prefix("data:"));
         let shown = match given { Some(data) => format!("data:{data}"), None => path.display().to_string() };
         if kind == Kind::Certificate { *cert = None }
-        if given.is_none() && path.to_str().is_some_and(|p| p.starts_with("engine:") || p.starts_with("store:")) { return Ok(true) }
+        if given.is_none() && let Some(name) = path.to_str().filter(|p| p.starts_with("engine:")) { return engine_key(name) }
+        if given.is_none() && let Some(name) = path.to_str().filter(|p| p.starts_with("store:")) { return store_key(name, files) }
         let bytes = match given {
             Some(data) => data.as_bytes().to_vec(),
             None => match files.bytes(path, None) {
@@ -137,6 +138,24 @@ impl Load {
         if let Some(e) = plain.clone().or_else(|| crate::tls_keys::plain_key(&bytes)).and_then(|(name, key)| crate::tls_keys::unknown_key(&name, &key)) { return Err(format!("SSL_CTX_use_PrivateKey(\"{shown}\") failed (SSL: {e})")) }
         if let Some(e) = cert.take().and_then(|c| match &plain { Some((name, key)) => crate::tls_keys::mismatched(&c, name, key), None => crate::tls_keys::mismatch(&c, &bytes) }) { return Err(format!("SSL_CTX_use_PrivateKey(\"{shown}\") failed (SSL: {e})")) }
         Ok(true)
+    }
+}
+
+fn engine_key(name: &str) -> Result<bool, String> {
+    let Some((id, _)) = name["engine:".len()..].split_once(':') else { return Err(format!("cannot load certificate key \"{name}\": invalid syntax")) };
+    if !id.is_empty() { return Ok(true) }
+    let shown = if since("1.27") { name } else { "engine:" };
+    let e = if since("1.25") { "error:13000074:engine routines::no such engine:id=" } else { "error:2606A074:engine routines:ENGINE_by_id:no such engine:id=" };
+    Err(format!("cannot load certificate key \"{shown}\": ENGINE_by_id() failed (SSL: {e})"))
+}
+
+fn store_key(name: &str, files: &dyn Files) -> Result<bool, String> {
+    let Some(file) = name.strip_prefix("store:file:") else { return Ok(true) };
+    match files.bytes(Path::new(file), None) {
+        Ok(bytes) if blocks(&bytes).iter().any(|(label, _)| label.ends_with("PRIVATE KEY")) => Ok(true),
+        Ok(_) => Err(format!("cannot load certificate key \"{name}\": OSSL_STORE_load() failed")),
+        Err(e) if matches!(e, Unread::Open(2, _)) || e == Unread::NotGiven && files.whole() => Err(format!("cannot load certificate key \"{name}\": OSSL_STORE_open() failed (SSL: error:80000002:system library::No such file or directory:calling stat(file:{file}) error:80000002:system library::No such file or directory:calling stat({file}))")),
+        Err(_) => Ok(false),
     }
 }
 
@@ -202,7 +221,7 @@ fn dh_der(data: &[u8]) -> Option<String> {
 fn key_der(name: &str, body: &[u8], headers: bool) -> Option<String> {
     if !["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY", "DSA PRIVATE KEY", "ENCRYPTED PRIVATE KEY"].contains(&name) { return None }
     if headers { return None }
-    let der = base64(body)?;
+    let Some(der) = base64(body) else { return Some(if since("1.25") { no_start_line(Kind::Key) } else { bad_base64() }) };
     if name == "ENCRYPTED PRIVATE KEY" {
         if !der_too_long(&der) { return None }
         let sig = too_long_head("X509_SIG");
@@ -525,6 +544,33 @@ pAQeBBx1uRWWZdmD43mWIEL2M00IGEuEUJUGoPzsSAsE
         fn glob(&self, _: &Path) -> Option<Vec<PathBuf>> {
             None
         }
+    }
+
+    #[test]
+    fn keys_with_broken_base64_are_refused_per_openssl() {
+        let broken = "-----BEGIN PRIVATE KEY-----\nMIGH!!!!not*base64\n-----END PRIVATE KEY-----\n";
+        assert_eq!(said("1.24", Kind::Key, broken), Some("error:09091064:PEM routines:PEM_read_bio_ex:bad base64 decode".into()));
+        assert_eq!(said("1.25", Kind::Key, broken), Some("error:1E08010C:DECODER routines::unsupported:No supported data to decode. Input type: PEM".into()));
+    }
+
+    #[test]
+    fn engine_keys_need_an_engine_id_and_a_key_id() {
+        for minor in ["1.18", "1.31"] {
+            assert_eq!(at_nginx(minor, || engine_key("engine:pkcs11")).unwrap_err(), "cannot load certificate key \"engine:pkcs11\": invalid syntax");
+            assert_eq!(at_nginx(minor, || engine_key("engine:pkcs11:id_00")), Ok(true));
+        }
+        assert_eq!(at_nginx("1.24", || engine_key("engine::k")).unwrap_err(), "cannot load certificate key \"engine:\": ENGINE_by_id() failed (SSL: error:2606A074:engine routines:ENGINE_by_id:no such engine:id=)");
+        assert_eq!(at_nginx("1.26", || engine_key("engine::k")).unwrap_err(), "cannot load certificate key \"engine:\": ENGINE_by_id() failed (SSL: error:13000074:engine routines::no such engine:id=)");
+        assert_eq!(at_nginx("1.27", || engine_key("engine::k")).unwrap_err(), "cannot load certificate key \"engine::k\": ENGINE_by_id() failed (SSL: error:13000074:engine routines::no such engine:id=)");
+    }
+
+    #[test]
+    fn store_file_keys_need_the_file_and_a_key_in_it() {
+        let files = Given([(PathBuf::from("/c/k.pem"), KEY.as_bytes().to_vec()), (PathBuf::from("/c/c.pem"), CERT.as_bytes().to_vec())].into_iter().collect());
+        assert_eq!(store_key("store:file:/c/k.pem", &files), Ok(true));
+        assert_eq!(store_key("store:pkcs11:object=k", &files), Ok(true));
+        assert_eq!(store_key("store:file:/c/c.pem", &files).unwrap_err(), "cannot load certificate key \"store:file:/c/c.pem\": OSSL_STORE_load() failed");
+        assert_eq!(store_key("store:file:/c/none.pem", &files).unwrap_err(), "cannot load certificate key \"store:file:/c/none.pem\": OSSL_STORE_open() failed (SSL: error:80000002:system library::No such file or directory:calling stat(file:/c/none.pem) error:80000002:system library::No such file or directory:calling stat(/c/none.pem))");
     }
 
     fn read_at(minor: &str, kind: Kind, data: Option<&[u8]>) -> Result<bool, String> {
