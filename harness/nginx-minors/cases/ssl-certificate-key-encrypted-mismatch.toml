@@ -1,0 +1,58 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /etc/nginx/case/ssl-certificate-key-encrypted-mismatch/cert.pem;
+        ssl_certificate_key /etc/nginx/case/ssl-certificate-key-encrypted-mismatch/key.pem;
+        ssl_password_file /etc/nginx/case/ssl-certificate-key-encrypted-mismatch/passwords;
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/ssl-certificate-key-encrypted-mismatch/key.pem" = '''
+-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIIC5TBfBgkqhkiG9w0BBQ0wUjAxBgkqhkiG9w0BBQwwJAQQU0a6afAorzAb/lXF
+YJbheQICCAAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEGcWclAjelcobsnO
+26/VHugEggKAUBQQMBY5B1nxYzZRly6yXV0n6beu+b3kkcMK8LLp/QAbPAAmoDX7
+6LKzjt4Q9tBT7kgtITaNgjn3xegeSjWdvwORnBWXDFL3AD7Dkpy5pjZt1goL1ybN
+LdtbeOcqUPeeookyVBohD4MC7zCo+OREaOMRxKtHEV2J/nJsgZQHYN1ANE8xrnIO
+4JPfA246xs45apr1LaIBTfhlm0dBaHF9NO9/pjFWNZw9GvGjv/NMIA9KoH9EwMSz
+sXi8R2efrsGxUqceA/VfqVSxH3897/4eAEUP2u3IY+TruscrFKG0NCAqhSww/9ZK
++PZofqLxXDUj49jAWWM71SgedV7OYDpPjIcNzebYH4qNYM6pN9DDNSArr25eZUuy
+EiyGvDmis1AhPN6o62Al+8j1i7mXzVgyw3h3j+x+++Wgd0IhDDAJsnRxK+5ge1DW
+y/FO/FvTImj/wVc92mG36/MLdQ9fFQbx1EML1wGgBpH4bYOeXqB3CUxf1+nt9bwg
+Qrqq3UshPnzLQNubwoOhWkKIW9+/L5aBii0enzs++R9c+AundtZBUMAkTMOZmxSG
+/FxYuNljdTeMW4/n5Pd2tn4EBkW3/JyfDTMFiqI6q1ndwQ508RUC2xqXytz9WjQE
+nu7E5qkV4CH13K2cL4FDQh5UrkSG1iev3TRe/Wy7DgkBkTR7RR04FYdeUHc+C36V
+D20vRTQNyTbCKv1kRLWHoaWnxhJq8i81gDtcrDqXPQWYSLMXsgMmark0Wxxc8wqv
+uXN/+0fNyVyGLy2i1b7EU2LUNkC9f8tjA8AgpsF9uPJvBv+yfamIrTosoYk9a4Xp
+MbQYNLWtUUGLxd+eWCSviMaO/fJmlmNSiA==
+-----END ENCRYPTED PRIVATE KEY-----
+'''
+"/etc/nginx/case/ssl-certificate-key-encrypted-mismatch/cert.pem" = '''
+-----BEGIN CERTIFICATE-----
+MIIDCzCCAfOgAwIBAgIUM8TVzeliMTIzTFdV55YdEH0ljZcwDQYJKoZIhvcNAQEL
+BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIxODA4NTYxNFoYDzIxMjYx
+MTI0MDg1NjE0WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwggEiMA0GCSqGSIb3DQEB
+AQUAA4IBDwAwggEKAoIBAQCOfAhM9f462nzNGwO0TUIUbCep46ASZJjEkL1B99Cq
+fbmZ3WJVTBTZDGvFC9XNwd0Bj1P8xXjPbPmfAcXUni9XLi3T4GtPECLMe6jFpWwd
+LQz+iJv3dLx6gB9epcBgBKc9IlahU5AQNFOH8An/TaWJl/MLNcQSHtqJE3AviZqr
+i9itx3MHYx7BMhb1W+4zG1j3e4mdSn9+GFInWVYk5ymp0IxeyfFZFv/7tddHOtqf
+SQWXP4mHG+aRhBPkf2LGKMjJAfAePPl0YvzoMqb7fo0ETShsyK852gomd9KYQpxS
+SxgzdFfNW5jTgp8onAK5ifelsmftmkgIm1ksFhZ4MIKbAgMBAAGjUzBRMB0GA1Ud
+DgQWBBQsKBRQ0JSdsrM7KLCvnuni29R5fTAfBgNVHSMEGDAWgBQsKBRQ0JSdsrM7
+KLCvnuni29R5fTAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBAQBm
+zqzv2tyF9WgiL7pu4XVzl/QJO/K6Tfc17jZiAN7J2a0FyByQv7s1JGtTSG5pTX0i
+ZFnyKg+GyWsiPerqs9uoeps7lGQapqFm0CR76JYg8jAwqFr+lfrtzt8Raks4ybOK
+qznI1uDiE1e/rVXuB6mPFMKcTfE6YBKX15i7Jo/3hsLIM7lq9v1E15t5QwqmG2oM
+odXuJDT3KFNBO7UfEZXbe2r7yMASSHe3Ii33y4o8O9jYD+mHjVCElH2vmpI/3nIU
+WjrFdkK54AOiF5J2dMo9ZbVHCk0FiPsqs0cUy+X1RouBkaYH8CQ1e9ncaTV69zoA
+kuV2nWXtBf1Gu0GlI60i
+-----END CERTIFICATE-----
+'''
+"/etc/nginx/case/ssl-certificate-key-encrypted-mismatch/passwords" = '''
+wrong-secret
+secret
+'''

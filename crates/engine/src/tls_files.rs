@@ -126,8 +126,11 @@ impl Load {
             return Ok(true);
         }
         if self.passwords.is_none() && let Some(e) = crate::tls_keys::no_password(&bytes) { return Err(format!("cannot load {} \"{shown}\": {} failed (SSL: {e})", kind.what(), kind.reader())) }
-        if let Some(lines) = lines && let Some(e) = crate::tls_keys::wrong_password(&bytes, lines) { return Err(format!("cannot load {} \"{shown}\": {} failed (SSL: {e})", kind.what(), kind.reader())) }
-        if let Some(e) = cert.take().and_then(|c| crate::tls_keys::mismatch(&c, &bytes)) { return Err(format!("SSL_CTX_use_PrivateKey(\"{shown}\") failed (SSL: {e})")) }
+        let plain = match lines {
+            Some(lines) => crate::tls_keys::decrypted(&bytes, lines).map_err(|e| format!("cannot load {} \"{shown}\": {} failed (SSL: {e})", kind.what(), kind.reader()))?,
+            None => None,
+        };
+        if let Some(e) = cert.take().and_then(|c| match &plain { Some((name, key)) => crate::tls_keys::mismatched(&c, name, key), None => crate::tls_keys::mismatch(&c, &bytes) }) { return Err(format!("SSL_CTX_use_PrivateKey(\"{shown}\") failed (SSL: {e})")) }
         Ok(true)
     }
 }
