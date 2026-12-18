@@ -2519,7 +2519,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         } };
         let (mut buf, mut out, mut chunk, mut caught, mut headed, mut big, mut late) = (Vec::new(), Vec::new(), vec![0; 16384], false, false, false, false);
         seen.mark(0);
-        let (started, mut received, wrote) = (Instant::now(), 0usize, Cell::new(0));
+        let (mut received, mut emptied, mut body_from, wrote) = (0usize, 0usize, None, Cell::new(0));
         let (mut drained, mut parts, mut headed_at) = (0, Vec::new(), None);
         let read = async {
             send_within(&mut s.stream, &req, level.fastcgi_send_timeout, &wrote).await?;
@@ -2536,18 +2536,20 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
                     buf.drain(..total);
                     if kind == crate::fastcgi::END_REQUEST { return Ok(true) }
                 }
+                if out.is_empty() && buf.is_empty() { emptied = received; }
                 let head = crate::fastcgi::head(&out);
-                big = head.as_ref().map_or(out.len(), |h| h.1) + 8 > level.fastcgi_buffer_size;
+                let room = if head.is_some() { chunk.len() } else { header_room(level.fastcgi_buffer_size, received - emptied, chunk.len()) };
+                big = head.as_ref().map_or(out.len(), |h| h.1) + 8 > level.fastcgi_buffer_size || room == 0;
                 if big { return Ok(false) }
-                if head.is_some() { asked = Instant::now(); headed_at.get_or_insert(asked); }
-                headed = head.is_some_and(|h| pipes || unbuffered(&h.0));
+                if let Some(h) = &head { asked = Instant::now(); headed_at.get_or_insert(asked); body_from.get_or_insert((asked, parts.iter().rev().find(|p| p.0 < h.1).map_or(0, |p| p.1 + h.1 - p.0))); }
+                headed = head.as_ref().is_some_and(|h| pipes || unbuffered(&h.0));
                 if headed { return Ok(false) }
-                let Some(n) = crate::stream::within(Some(level.fastcgi_read_timeout.saturating_sub(asked.elapsed())), s.stream.read(&mut chunk)).await else { late = true; return Ok(false) };
+                let Some(n) = crate::stream::within(Some(level.fastcgi_read_timeout.saturating_sub(asked.elapsed())), s.stream.read(&mut chunk[..room])).await else { late = true; return Ok(false) };
                 let n = n?;
                 if n == 0 { return Ok(false) }
                 buf.extend_from_slice(&chunk[..n]);
                 received += n;
-                if rate > 0 { tokio::time::sleep_until((started + Duration::from_millis((received as u64).saturating_mul(1000) / rate)).into()).await }
+                if let Some((from, header)) = body_from.filter(|_| rate > 0) { tokio::time::sleep_until((from + Duration::from_millis((received.saturating_sub(header) as u64).saturating_mul(1000) / rate)).into()).await }
             }
         };
         let gone = async { match watching { Some(c) => crate::stream::gone(c).await, None => std::future::pending().await } };
@@ -2782,6 +2784,10 @@ async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
             }
         }
     }
+}
+
+fn header_room(size: usize, held: usize, chunk: usize) -> usize {
+    size.saturating_sub(held).min(chunk)
 }
 
 fn fastcgi_sizes(level: &Level, buffered: bool) -> Result<Sizes, usize> {
@@ -5836,7 +5842,7 @@ pub(crate) mod tests {
     }
 
     fn exchanged_bytes(s: &Server, target: &str) -> Vec<u8> {
-        block_on(async {
+        block_on(crate::clock::Ticking::new(async {
             let (mut stream, mut out) = pair().await;
             let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n"));
             exchange(&mut stream, s, &r, Ok(()), location(s, &r.uri), "127.0.0.1:8080".parse().unwrap(), &[]).await;
@@ -5844,7 +5850,7 @@ pub(crate) mod tests {
             let mut got = Vec::new();
             out.read_to_end(&mut got).await.unwrap();
             got
-        })
+        }))
     }
 
     #[test]
@@ -6130,6 +6136,14 @@ pub(crate) mod tests {
             let sent = pass_body(&mut u, &mut from, 100, (&mut tokio::io::sink(), None), Some(Answered::Ended(ended))).await;
             assert!(sent.is_ok() && u.cut);
         });
+    }
+
+    #[test]
+    fn fastcgi_header_reads_stop_at_the_buffer_size() {
+        assert_eq!(header_room(4096, 0, 16384), 4096);
+        assert_eq!(header_room(4096, 4000, 16384), 96);
+        assert_eq!(header_room(4096, 4096, 16384), 0);
+        assert_eq!(header_room(65536, 100, 16384), 16384);
     }
 
     #[test]
