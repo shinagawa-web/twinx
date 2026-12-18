@@ -50,7 +50,7 @@ pub fn inner_context(ctx: Context, name: &str) -> Option<Context> {
 
 pub fn defined_variable(d: &Directive) -> Option<&str> {
     let arg = match d.name.as_str() {
-        "perl_set" | "js_set" | "set_by_lua" | "set_by_lua_block" | "set_by_lua_file" => d.args.first(),
+        "perl_set" | "js_set" | "json_set" | "set_by_lua" | "set_by_lua_block" | "set_by_lua_file" => d.args.first(),
         _ => None,
     }?;
     let name = arg.strip_prefix('$')?;
