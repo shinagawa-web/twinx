@@ -155,6 +155,10 @@ pub fn curves(list: &str) -> Result<Vec<u16>, String> {
 
 const PROTOCOLS: [&str; 6] = ["SSLv2", "SSLv3", "TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3"];
 
+pub fn default_protocols() -> [bool; 2] {
+    [true, crate::nginx_version::since("1.23")]
+}
+
 pub fn usable(protocols: [bool; 2]) -> Result<(), String> {
     if protocols == [false, false] { Err("unexpected error: no usable cipher suites configured".into()) } else { Ok(()) }
 }
@@ -275,6 +279,15 @@ mod tests {
         assert_eq!(one.iter().filter(|n| !n.starts_with("TLS_")).collect::<Vec<_>>(), ["ECDHE-RSA-AES128-GCM-SHA256"]);
         assert!(one.iter().any(|n| n.starts_with("TLS_")));
         assert_eq!(names("ECCdraft").unwrap_err(), "SSL_CTX_set_cipher_list(\"ECCdraft\") failed");
+    }
+
+    #[test]
+    fn default_protocols_follow_the_chosen_minor() {
+        let at = |minor: &str| crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find(minor).unwrap()), default_protocols);
+        assert_eq!(at("1.22"), [true, false]);
+        assert_eq!(at("1.23"), [true, true]);
+        assert_eq!(at("1.27"), [true, true]);
+        assert_eq!(default_protocols(), [true, true]);
     }
 
     #[test]

@@ -3,7 +3,7 @@ use super::*;
 impl Builder<'_> {
     pub fn http(&mut self, block: &[Directive], end: &str, error_log_id: Option<usize>) -> Result<Vec<ReadServer>, String> {
         let (temp, proxy_temp, fastcgi_temp, scgi_temp, uwsgi_temp) = (self.path("client_body_temp"), self.path("proxy_temp"), self.path("fastcgi_temp"), self.path("scgi_temp"), self.path("uwsgi_temp"));
-        let mut ssl = ReadSslTo { session_reuse: true, verify_depth: 1, protocols: [true, true], ..ReadSslTo::default() };
+        let mut ssl = ReadSslTo { session_reuse: true, verify_depth: 1, protocols: crate::tls_names::default_protocols(), ..ReadSslTo::default() };
         self.ssl_to_tls(&mut ssl, true, "proxy", true);
         let mut level = ReadLevel { root: self.path("html"), proxy_temp_path: proxy_temp, index: vec![self.template("index.html")?], body_temp_path: temp, proxy_ssl: ssl.clone(), grpc_ssl: ssl.clone(), uwsgi_ssl: ssl, fastcgi_temp_path: fastcgi_temp, scgi_temp_path: scgi_temp, uwsgi_temp_path: uwsgi_temp, error_log_id, ..ReadLevel::nginx() };
         let (mut hashes, mut stickies) = (Vec::new(), Vec::new());

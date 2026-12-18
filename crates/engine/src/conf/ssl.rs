@@ -283,7 +283,7 @@ macro_rules! ssl_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($re
     pub ssl_certificate_key: Vec<PathBuf>,
     pub ssl_certificate_compression: bool,
     pub ssl_ciphers: Option<(String, String)>,
-    pub ssl_protocols: [bool; 2] = [true, true],
+    pub ssl_protocols: [bool; 2] = crate::tls_names::default_protocols(),
     pub ssl_prefer_server_ciphers: bool,
     pub ssl_reject_handshake: bool,
     pub ssl_ecdh_curve: Option<String>,

@@ -274,7 +274,7 @@ impl Default for StreamSessionCache {
 
 impl Default for StreamTls {
     fn default() -> StreamTls {
-        StreamTls { certificates: Vec::new(), keys: Vec::new(), password_file: None, certificate_cache: None, protocols: [true, true], ciphers: None, prefer: false, conf_commands: Vec::new(), verify: 0, verify_depth: 1, client_certificate: None, trusted_certificate: None, crl: None, ocsp: None, ocsp_responder: None, ocsp_cache: None, alpn: Vec::new(), reject_handshake: false, compress: false, dhparam: None, curves: None, ticket_keys: Vec::new(), tickets: SessionOptions::default().tickets, stapling: (false, Stapling::default()), session_cache: StreamSessionCache::default(), session_timeout: SessionOptions::default().timeout }
+        StreamTls { certificates: Vec::new(), keys: Vec::new(), password_file: None, certificate_cache: None, protocols: crate::tls_names::default_protocols(), ciphers: None, prefer: false, conf_commands: Vec::new(), verify: 0, verify_depth: 1, client_certificate: None, trusted_certificate: None, crl: None, ocsp: None, ocsp_responder: None, ocsp_cache: None, alpn: Vec::new(), reject_handshake: false, compress: false, dhparam: None, curves: None, ticket_keys: Vec::new(), tickets: SessionOptions::default().tickets, stapling: (false, Stapling::default()), session_cache: StreamSessionCache::default(), session_timeout: SessionOptions::default().timeout }
     }
 }
 
@@ -296,7 +296,7 @@ pub struct StreamProxyTls {
 
 impl Default for StreamProxyTls {
     fn default() -> StreamProxyTls {
-        StreamProxyTls { slot: None, reuse: true, files: (None, None, None), certificate: String::new(), vars: None, cache: None, commands: Vec::new(), server_name: false, protocols: [true, true], ciphers: None, name: None, verify: (false, None, None, 1) }
+        StreamProxyTls { slot: None, reuse: true, files: (None, None, None), certificate: String::new(), vars: None, cache: None, commands: Vec::new(), server_name: false, protocols: crate::tls_names::default_protocols(), ciphers: None, name: None, verify: (false, None, None, 1) }
     }
 }
 
