@@ -1,0 +1,10 @@
+conf = '''
+events { }
+http {
+    json_set $reaction $arg_data 'reactions["\ud83d"]';
+    server {
+        listen 8080;
+        return 200 "$reaction";
+    }
+}
+'''

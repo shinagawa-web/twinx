@@ -33,6 +33,7 @@ const REMOVED: &[(&str, &str)] = &[
 ];
 
 pub fn not_implemented(name: &str) -> String {
+    if ["json_set", "json_max_depth"].contains(&name) { return format!("\"{name}\" is accepted by nginx; twinx's server does not run it") }
     let lacks = |n: &&str| name == *n || n.strip_suffix('*').is_some_and(|start| name.starts_with(start));
     match LACKS.iter().find(|l| l.0.iter().any(lacks)) {
         Some((_, needs)) => format!("\"{name}\" directive is not supported by twinx: it needs {needs}"),
@@ -104,6 +105,8 @@ mod tests {
         assert_eq!(unimplemented_note("proxy_pas"), "unknown directive \"proxy_pas\"; did you mean \"proxy_pass\"?");
         assert_eq!(unimplemented_note("foo_bar"), "unknown directive \"foo_bar\", perhaps from a third-party module");
         assert_eq!(unimplemented_note("xslt_stylesheet"), "\"xslt_stylesheet\" directive is not supported by twinx: it needs libxslt");
+        let v131 = Some(crate::nginx_version::NginxVersion::find("1.31").unwrap());
+        assert_eq!(crate::nginx_version::with(v131, || unimplemented_note("json_set")), "\"json_set\" is accepted by nginx; twinx's server does not run it");
         assert_eq!(unimplemented_note("image_filter_buffer"), "\"image_filter_buffer\" directive is not supported by twinx: it needs libgd");
     }
 

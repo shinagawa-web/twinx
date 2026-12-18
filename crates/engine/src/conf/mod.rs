@@ -947,6 +947,7 @@ pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut
                     Some((raised, message)) if raised == e && !b.analysis => format!("{message} in {}", d.end),
                     _ => e,
                 })?;
+                json::json_sources(b.skips.get(&(block.as_ptr() as usize)).map_or(&[][..], Vec::as_slice), &b.names)?;
                 b.journal.push(journal::Event::End(journal::Block::Http));
                 config.ignored = std::mem::take(&mut b.ignored);
                 config.warnings.append(&mut b.obsolete);

@@ -61,13 +61,19 @@ fn path(path: &str) -> Result<(), String> {
 }
 
 fn unescapes(key: &[u8]) -> bool {
+    let hex = |i: usize| key.get(i..i + 4).filter(|h| h.iter().all(u8::is_ascii_hexdigit)).and_then(|h| u32::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok());
     let mut i = 0;
     while i < key.len() {
         match key[i] {
             b'"' => return false,
+            c if c < 0x20 => return false,
             b'\\' => match key.get(i + 1) {
                 Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => i += 1,
-                Some(b'u') if key.get(i + 2..i + 6).is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit)) => i += 5,
+                Some(b'u') => match hex(i + 2) {
+                    Some(0xD800..=0xDBFF) if key.get(i + 6..i + 8) == Some(&b"\\u"[..]) && matches!(hex(i + 8), Some(0xDC00..=0xDFFF)) => i += 11,
+                    Some(0xD800..=0xDFFF) | None => return false,
+                    Some(_) => i += 5,
+                },
                 _ => return false,
             },
             _ => {}
@@ -82,5 +88,14 @@ fn max_depth(block: &[Directive], i: usize) -> Result<(), String> {
     let v = &block[i].args[0];
     if !crate::units::atoi(v) { return Err("\"json_max_depth\" directive invalid number".into()) }
     if !(1..=256).contains(&v.parse::<i64>().unwrap_or(0)) { return Err("value must be between 1 and 256".into()) }
+    Ok(())
+}
+
+pub fn json_sources(kept: &[super::Skipped], names: &crate::vars::Names) -> Result<(), String> {
+    if !crate::nginx_version::since("1.31") { return Ok(()) }
+    for s in kept.iter().filter(|s| s.name == "json_set" && s.args.len() == 3) {
+        let Some(source) = s.args[1].strip_prefix('$') else { continue };
+        crate::vars::var_in(names, &crate::template::lowered(source)).map_err(|e| format!("{e} in {}:{}", s.file, s.line))?;
+    }
     Ok(())
 }

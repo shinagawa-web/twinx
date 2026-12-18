@@ -413,3 +413,19 @@ fn a_directive_the_chosen_minor_lacks_is_refused_as_its_nginx_refuses() {
     assert_eq!(error("1.24", &stream("server_name a.example;")), Some("\"server_name\" directive is not allowed here in t.conf:1".into()));
     assert_eq!(error("1.25", &stream("server_name a.example;")), None);
 }
+
+#[test]
+fn json_set_source_and_path_keys_follow_nginx_1_31() {
+    use crate::nginx_version::with;
+    let http = |lines: &str| format!("events {{}} http {{ {lines} server {{ listen 8080; return 200 $v; }} }}");
+    let error = |conf: &str| with(at_minor("1.31"), || checked_alone(conf).0.err());
+    assert_eq!(error(&http("json_set $v $nosuch a;")), Some("unknown \"nosuch\" variable in t.conf:1".into()));
+    assert_eq!(error(&http("map $uri $body { default x; } json_set $v $body a;")), None);
+    assert_eq!(error(&http("json_set $w $arg_data a; json_set $v $w b;")), None);
+    assert_eq!(error(&http(r#"json_set $v $arg_data '["\ud83d\ude00"]';"#)), None);
+    assert_eq!(error(&http(r#"json_set $v $arg_data '["\ud83d"]';"#)), Some(r#"invalid json_set path "["\ud83d"]" in t.conf:1"#.into()));
+    assert_eq!(error(&http(r#"json_set $v $arg_data '["\ude00"]';"#)), Some(r#"invalid json_set path "["\ude00"]" in t.conf:1"#.into()));
+    assert_eq!(error(&http(r#"json_set $v $arg_data '["\ud83d\u0041"]';"#)), Some(r#"invalid json_set path "["\ud83d\u0041"]" in t.conf:1"#.into()));
+    let n = with(at_minor("1.31"), || checked_alone(&http("json_set $v $arg_data a;")).1);
+    assert!(n.iter().any(|n| n.contains("\"json_set\" is accepted by nginx; twinx's server does not run it")), "{n:?}");
+}

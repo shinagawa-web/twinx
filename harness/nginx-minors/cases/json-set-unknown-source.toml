@@ -1,0 +1,10 @@
+conf = '''
+events { }
+http {
+    json_set $user_name $request_payload user.name;
+    server {
+        listen 8080;
+        return 200 "$user_name";
+    }
+}
+'''
