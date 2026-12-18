@@ -306,7 +306,7 @@ pub fn parse_in(names: &Names, args: &[String], block: &[Directive], at: &str, s
             ranges = true;
             continue
         }
-        if d.args.is_empty() && (d.name == "volatile" || !stream && d.name == "proxy_recursive") { geo.recursive |= d.name == "proxy_recursive"; geo.volatile |= d.name == "volatile"; continue }
+        if d.args.is_empty() && (d.name == "volatile" && crate::nginx_version::since("1.29") || !stream && d.name == "proxy_recursive") { geo.recursive |= d.name == "proxy_recursive"; geo.volatile |= d.name == "volatile"; continue }
         if d.args.len() != 1 || d.block.is_some() { return Err(format!("invalid number of the geo parameters in {at}")) }
         let (key, value) = (d.name.as_str(), &d.args[0]);
         if key == "proxy" && !stream {

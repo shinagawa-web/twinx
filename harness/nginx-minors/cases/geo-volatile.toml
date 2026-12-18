@@ -1,0 +1,14 @@
+conf = '''
+events { }
+http {
+    geo $client_group {
+        volatile;
+        default other;
+        10.0.0.0/8 internal;
+    }
+    server {
+        listen 8080;
+        return 200 $client_group;
+    }
+}
+'''

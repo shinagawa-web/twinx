@@ -416,6 +416,17 @@ mod tests {
     }
 
     #[test]
+    fn geo_volatile_follows_the_chosen_minor() {
+        let at = |minor| Some(crate::nginx_version::NginxVersion::find(minor).unwrap());
+        for text in ["geo $g {\nvolatile;\n}\nserver {\nlisten 8080;\n}\n", "stream {\ngeo $g {\nvolatile;\n}\nserver {\nlisten 9000;\nreturn $g;\n}\n}\n"] {
+            let report = crate::nginx_version::with(at("1.29"), || checked(text, Vec::new()));
+            assert_eq!((report.refused, &report.error), (false, &None), "{text}");
+            let report = crate::nginx_version::with(at("1.28"), || checked(text, Vec::new()));
+            assert_eq!(report.error.map(|e| e.message).as_deref(), Some("invalid number of the geo parameters"), "{text}");
+        }
+    }
+
+    #[test]
     fn warnings_before_an_error_are_kept() {
         let report = checked("server {\nlisten 127.0.0.1:8080 http2;\n}\nserver {\nlisten 127.0.0.1:8081 quic ssl;\n}\n", Vec::new());
         assert_eq!(report.warnings, [said("the \"listen ... http2\" directive is deprecated, use the \"http2\" directive instead", "/c/t.conf", 2)]);
