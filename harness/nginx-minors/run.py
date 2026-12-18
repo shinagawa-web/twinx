@@ -20,6 +20,7 @@ NGINX_LOOP = (
     'echo $? > "${d}nginx-$1.rc"; '
     'done'
 )
+NGINX_VERSION = "nginx -V 2>&1; ldd \"$(command -v nginx)\" 2>&1 | grep -i -e pcre -e libc.so"
 CASE_KEYS = {"conf", "differs", "files", "request"}
 REQUEST_KEYS = {"method", "path", "host", "headers", "differs"}
 
@@ -152,6 +153,8 @@ def main():
         try:
             ip = subprocess.run(["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", cid],
                                 check=True, capture_output=True, text=True).stdout.strip()
+            built = subprocess.run(["docker", "exec", cid, "sh", "-c", NGINX_VERSION], capture_output=True, text=True).stdout
+            print(f"== nginx -V at {minor} ({image})\n{built.rstrip()}")
             subprocess.run(["docker", "exec", cid, "sh", "-c", NGINX_LOOP, "sh", minor], check=True)
             out = subprocess.run([binary, "check", minor] + [str(work / f"{n}.json") for n in cases], check=True, capture_output=True, text=True).stdout
             twinx = {pathlib.Path(line.split("\t", 1)[0]).stem: json.loads(line.split("\t", 1)[1]) for line in out.splitlines()}
