@@ -156,7 +156,7 @@ impl Builder<'_> {
             let mut level = ReadLevel { proxy_id: None, pass_facts: None, grpc: false, scgi: false, fastcgi_id: None, memcached_id: None, stub_status: false, empty_gif: false, mp4: false, flv: false, try_files: None, script: Vec::new(), limit_except: None, ..parent.clone() };
             let inner = d.block.as_deref().unwrap_or_default();
             let (mut kind, path) = location(&d.args).map_err(|e| format!("{e} in {}", d.at))?;
-            if let Match::Predicate(t) = &mut kind { *t = Template(vec![Part::Var(crate::vars::var_in(&self.names, &path[1..]).map_err(|e| format!("{e} in {}", d.at))?)]); }
+            if let Match::Predicate(t) = &mut kind { *t = crate::template::Template(vec![Part::Var(crate::vars::var_in(&self.names, &path[1..]).map_err(|e| format!("{e} in {}", d.at))?)]); }
             nested(&kind, &path, around).map_err(|e| format!("{e} in {}", d.at))?;
             self.location = d.args.last().cloned().unwrap_or_default();
             self.location_no_uri = matches!(kind, Match::Regex(_) | Match::Named | Match::Predicate(_));

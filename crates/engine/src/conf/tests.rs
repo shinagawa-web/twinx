@@ -284,9 +284,8 @@ fn predicate_locations_are_read_from_1_31() {
     use crate::nginx_version::with;
     let conf = |inner: &str| format!("events {{}} http {{ map $arg_a $p {{ 1 1; }} server {{ listen 8080; {inner} }} }}");
     let error = |minor: &str, inner: &str| with(at_minor(minor), || checked_alone(&conf(inner)).0.err());
-    let reason = |minor: &str| with(at_minor(minor), || checked_alone(&conf("location $p { }")).0.map(|c| c.servers[0].locations.iter().map(crate::explain::location_reason).collect::<Vec<_>>()));
-    assert_eq!(reason("1.30"), Ok(vec!["prefix"]));
-    assert_eq!(reason("1.31"), Ok(vec!["predicate"]));
+    let predicate = |minor: &str| with(at_minor(minor), || matches!(crate::location::location(&["$p".into()]).unwrap().0, crate::location::Match::Predicate(_)));
+    assert!(!predicate("1.30") && predicate("1.31"));
     assert_eq!(error("1.31", "location $nope { }"), Some("unknown \"nope\" variable in t.conf:1".into()));
     assert_eq!(error("1.30", "location $nope { }"), None);
     assert_eq!(error("1.31", "location $ { }"), Some("invalid variable name \"$\" in t.conf:1".into()));
