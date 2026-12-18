@@ -112,9 +112,14 @@ fn tls12_ciphers(list: &str) -> Result<Result<Vec<u16>, String>, String> {
         };
     }
     let tls12: Vec<u16> = order.iter().filter(|e| e.1).map(|e| TLS12[e.0]).collect();
-    if tls12.is_empty() && !known { return Err(format!("SSL_CTX_set_cipher_list(\"{list}\") failed")) }
+    if tls12.is_empty() && !known { return Err(no_cipher_match(list)) }
     if tls12.is_empty() { return Ok(Err(if only_dhe == Some(true) { DHE_ONLY.to_string() } else { refuse() })) }
     Ok(Ok(tls12))
+}
+
+fn no_cipher_match(list: &str) -> String {
+    let queue = if crate::nginx_version::since("1.25") { "error:0A0000B9:SSL routines::no cipher match" } else { "error:1410D0B9:SSL routines:SSL_CTX_set_cipher_list:no cipher match" };
+    format!("SSL_CTX_set_cipher_list(\"{list}\") failed (SSL: {queue})")
 }
 
 pub const DHE_ONLY: &str = "\"ssl_ciphers\" allowing only DHE cipher suites is not implemented by twinx";
@@ -278,7 +283,7 @@ mod tests {
         let one = names("ECDHE-RSA-AES128-GCM-SHA256 unknown").unwrap();
         assert_eq!(one.iter().filter(|n| !n.starts_with("TLS_")).collect::<Vec<_>>(), ["ECDHE-RSA-AES128-GCM-SHA256"]);
         assert!(one.iter().any(|n| n.starts_with("TLS_")));
-        assert_eq!(names("ECCdraft").unwrap_err(), "SSL_CTX_set_cipher_list(\"ECCdraft\") failed");
+        assert_eq!(names("ECCdraft").unwrap_err(), "SSL_CTX_set_cipher_list(\"ECCdraft\") failed (SSL: error:0A0000B9:SSL routines::no cipher match)");
     }
 
     #[test]
@@ -331,11 +336,11 @@ mod tests {
         assert_eq!(tls12("ECDH:!AES").unwrap(), "ECDSA-CHACHA20-POLY1305:RSA-CHACHA20-POLY1305");
         assert_eq!(tls12("FIPS").unwrap(), "ECDSA-AES256-GCM-SHA384:RSA-AES256-GCM-SHA384:ECDSA-AES128-GCM-SHA256:RSA-AES128-GCM-SHA256");
         for list in ["RC4", "AEAD", "NOSUCH-CIPHER", "TLS_EMPTY_RENEGOTIATION_INFO_SCSV", "AES128-GCM-SHA257"] {
-            assert_eq!(tls12(list).unwrap_err(), format!("SSL_CTX_set_cipher_list(\"{list}\") failed"));
-            assert_eq!(server_ciphers(list, [true, true]).unwrap_err(), format!("SSL_CTX_set_cipher_list(\"{list}\") failed"));
+            assert_eq!(tls12(list).unwrap_err(), format!("SSL_CTX_set_cipher_list(\"{list}\") failed (SSL: error:0A0000B9:SSL routines::no cipher match)"));
+            assert_eq!(server_ciphers(list, [true, true]).unwrap_err(), format!("SSL_CTX_set_cipher_list(\"{list}\") failed (SSL: error:0A0000B9:SSL routines::no cipher match)"));
         }
-        assert_eq!(tls12("1").unwrap_err(), "SSL_CTX_set_cipher_list(\"1\") failed");
-        assert_eq!(tls12("@STRENGTH").unwrap_err(), "SSL_CTX_set_cipher_list(\"@STRENGTH\") failed");
+        assert_eq!(tls12("1").unwrap_err(), "SSL_CTX_set_cipher_list(\"1\") failed (SSL: error:0A0000B9:SSL routines::no cipher match)");
+        assert_eq!(tls12("@STRENGTH").unwrap_err(), "SSL_CTX_set_cipher_list(\"@STRENGTH\") failed (SSL: error:0A0000B9:SSL routines::no cipher match)");
     }
 
     #[test]

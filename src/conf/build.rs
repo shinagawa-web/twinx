@@ -107,8 +107,8 @@ impl Build<Option<(Vec<String>, Arc<Level>, Written)>> for Option<(Vec<String>, 
 
 impl Build<SslTo> for SslToOf<kind::Plain> {
     fn build(self, levels: &mut Levels) -> SslTo {
-        let SslToOf { session_reuse, certificate, certificate_text, certificate_key, password_file, certificate_vars, certificate_cache_id, certificate_cache, verify, trusted_certificate, crl, verify_depth, name, server_name, protocols, ciphers, conf_commands, tls_id, tls } = self;
-        SslTo { session_reuse, certificate, certificate_text, certificate_key, password_file, certificate_vars, certificate_cache_id, certificate_cache: certificate_cache.build(levels), verify, trusted_certificate, crl, verify_depth: verify_depth as usize, name, server_name, protocols, ciphers, conf_commands, tls_id, tls: tls.build(levels) }
+        let SslToOf { session_reuse, certificate, certificate_text, certificate_key, password_file, certificate_vars, certificate_cache_id, certificate_cache, verify, trusted_certificate, crl, verify_depth, name, server_name, protocols, ciphers, conf_commands, tls_id, tls, file_at } = self;
+        SslTo { session_reuse, certificate, certificate_text, certificate_key, password_file, certificate_vars, certificate_cache_id, certificate_cache: certificate_cache.build(levels), verify, trusted_certificate, crl, verify_depth: verify_depth as usize, name, server_name, protocols, ciphers, conf_commands, tls_id, tls: tls.build(levels), file_at }
     }
 }
 

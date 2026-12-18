@@ -149,7 +149,7 @@ impl Builder<'_> {
             }
             if let Some(e) = missing_ca {
                 if !files.is_empty() {
-                    let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), files: std::mem::take(&mut files), passwords: l.ssl_password_file.clone() };
+                    let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), module: "", files: std::mem::take(&mut files), passwords: l.ssl_password_file.clone() };
                     self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::TlsFiles(load)));
                 }
                 self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::Tls(ssl::Load::Refused { error: e.into() })));
@@ -161,7 +161,7 @@ impl Builder<'_> {
                 files.extend(l.ssl_stapling_file.iter().filter(|_| l.ssl_stapling).map(|f| (Kind::Stapling, f.clone(), given("ssl_stapling_file"))));
             }
             if !self.host.files().complete() && !files.is_empty() {
-                let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), files, passwords: l.ssl_password_file.clone() };
+                let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), module: "", files, passwords: l.ssl_password_file.clone() };
                 self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::TlsFiles(load)));
             }
         } else {
@@ -216,7 +216,7 @@ impl Builder<'_> {
             let j = joined.get(&i).unwrap_or(d);
             if self.analysis && !self.loading {
                 let named = |name: &str| conf_command_file(name);
-                let file = if d.name.ends_with("ssl_conf_command") { d.args.get(1).filter(|_| named(&d.args[0])) } else { d.args.first().filter(|_| TLS_FILES.contains(&d.name.as_str()) && (self.host.files().complete() || !(ctx & (HTTP | SRV) != 0 && matches!(d.name.as_str(), "ssl_certificate" | "ssl_certificate_key" | "ssl_password_file" | "ssl_session_ticket_key" | "ssl_dhparam" | "ssl_stapling_file")))) };
+                let file = if d.name.ends_with("ssl_conf_command") { d.args.get(1).filter(|_| named(&d.args[0])) } else { d.args.first().filter(|_| TLS_FILES.contains(&d.name.as_str()) && (self.host.files().complete() || !(ctx & (HTTP | SRV) != 0 && matches!(d.name.as_str(), "ssl_certificate" | "ssl_certificate_key" | "ssl_password_file" | "ssl_session_ticket_key" | "ssl_dhparam" | "ssl_stapling_file") || ssl::ssl_to(&d.name).is_some()))) };
                 if let Some(file) = file.filter(|f| !f.contains('$')) { self.note(&d.at, format!("{} \"{file}\" not loaded", d.name)) }
             }
             let at = |e: String| format!("{e} in {}", d.at);

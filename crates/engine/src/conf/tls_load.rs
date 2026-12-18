@@ -125,12 +125,18 @@ pub struct ClientPlan {
 pub fn planned<V>(load: &ClientLoad, certificate: impl FnOnce() -> Result<(), String>, trusted: impl FnOnce() -> Result<V, String>) -> Result<(ClientPlan, V), String> {
     let module = &load.module;
     let replaced = load.commands.iter().any(|c| c.0.eq_ignore_ascii_case("CipherString"));
+    let mut certificate = Some(certificate);
+    let mut certificates = || -> Result<(), String> {
+        if let Some(cert) = &load.keyless { return Err(format!("no \"{module}_ssl_certificate_key\" is defined for certificate \"{cert}\"")) }
+        certificate.take().map_or(Ok(()), |c| c())
+    };
+    let early = crate::nginx_version::before("1.21");
+    if early { certificates()? }
     let suites = match load.ciphers.as_deref().map(crate::tls_names::ciphers).transpose() {
         Err(e) if replaced && e.ends_with("is not implemented by twinx") => None,
         suites => suites.map_err(|e| e.replace("\"ssl_ciphers\"", &format!("\"{module}_ssl_ciphers\"")))?,
     };
-    if let Some(cert) = &load.keyless { return Err(format!("no \"{module}_ssl_certificate_key\" is defined for certificate \"{cert}\"")) }
-    certificate()?;
+    if !early { certificates()? }
     if load.verify.0 && load.verify.1.is_none() { return Err(format!("no {module}_ssl_trusted_certificate for {module}_ssl_verify")) }
     let trusted = trusted()?;
     let mut protocols = load.protocols;
@@ -170,4 +176,25 @@ pub struct ServerLoad {
     pub named: Option<PathBuf>,
     pub trust: Vec<PathBuf>,
     pub options: ServerOptions,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nginx_version::{with, NginxVersion};
+
+    #[test]
+    fn a_missing_key_is_found_before_the_ciphers_until_1_21() {
+        let load = ClientLoad { commands: Vec::new(), protocols: [true, true], fixed: None, keyless: Some("c.crt".into()), password: None, verify: (false, None, None, 1), ciphers: Some("ECCdraft".into()), reuse: true, server_name: false, used: true, module: "proxy".into(), analyzing: true };
+        let keyless = "no \"proxy_ssl_certificate_key\" is defined for certificate \"c.crt\"";
+        for (minor, want) in [
+            ("1.18", keyless),
+            ("1.20", keyless),
+            ("1.21", "SSL_CTX_set_cipher_list(\"ECCdraft\") failed (SSL: error:1410D0B9:SSL routines:SSL_CTX_set_cipher_list:no cipher match)"),
+            ("1.31", "SSL_CTX_set_cipher_list(\"ECCdraft\") failed (SSL: error:0A0000B9:SSL routines::no cipher match)"),
+        ] {
+            let got = with(Some(NginxVersion::find(minor).unwrap()), || check_client(&load));
+            assert_eq!(got, Err(want.to_string()), "{minor}");
+        }
+    }
 }

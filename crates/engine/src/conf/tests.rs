@@ -104,6 +104,8 @@ fn what_a_caller_without_files_or_dns_cannot_check_is_a_note() {
         ("load_module modules/a.so;", file("load_module", "/p/modules/a.so")),
         ("http { server { quic_host_key /k/host.key; } }", file("quic_host_key", "/k/host.key")),
         ("http { geoip_country /g/c.dat; }", file("geoip_country", "/g/c.dat")),
+        ("http { server { location / { proxy_ssl_password_file /t/passwords; } } }", file("proxy_ssl_password_file", "/t/passwords")),
+        ("http { server { location / { grpc_pass grpcs://127.0.0.1:9000; grpc_ssl_verify on; grpc_ssl_trusted_certificate /t/ca.pem; } } }", file("grpc_ssl_trusted_certificate", "/t/ca.pem")),
         ("http { geoip_city /g/c.dat utf8; }", file("geoip_city", "/g/c.dat")),
         ("http { geoip_org /g/o.dat; }", file("geoip_org", "/g/o.dat")),
         ("stream { geoip_country /g/c.dat; }", file("geoip_country", "/g/c.dat")),

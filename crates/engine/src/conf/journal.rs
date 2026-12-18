@@ -52,7 +52,7 @@ impl Load {
             Load::Limit(l) => trials.limit(l),
             Load::Session(l) => trials.session(l),
             Load::File(l) => l.read(trials.files()).map(|key| if key.is_none() { missing("quic_host_key", &l.path, l.at) }),
-            Load::TlsFiles(l) => l.check(trials.files()).map(|unread| for (directive, path, at) in unread { missing(directive, &path, at) }),
+            Load::TlsFiles(l) => l.check(trials.files()).map(|unread| for (directive, path, at) in unread { missing(&directive, &path, at) }),
             Load::Module(l) => l.run(trials.files()).map(|given| if !given { missing("load_module", &l.path, l.at) }),
             Load::Log(_) | Load::Upstream(_) | Load::StreamGroup(_) => Ok(()),
         }
@@ -75,7 +75,7 @@ pub fn walk(journal: Vec<Event>, read: Result<(), String>, mut run: impl FnMut(L
             Event::End(block) => {
                 let (mut ended, rest): (Vec<_>, Vec<_>) = open.into_iter().partition(|(b, _)| *b == block);
                 open = rest;
-                ended.sort_by_key(|(_, load)| merged(load));
+                ended.sort_by_key(|(b, load)| merged(b, load));
                 ended.into_iter().try_for_each(|(_, load)| run(load))?;
             }
             Event::Refused { at, message } => return Err(format!("{message} in {at}")),
@@ -86,14 +86,16 @@ pub fn walk(journal: Vec<Event>, read: Result<(), String>, mut run: impl FnMut(L
     last.into_iter().try_for_each(run)
 }
 
-fn merged(load: &Load) -> u8 {
+fn merged(block: &Block, load: &Load) -> u8 {
+    let module = |name: &str| match name {
+        "uwsgi" => 3,
+        "grpc" => 4,
+        _ => 2,
+    };
     match load {
         Load::Tls(ssl::Load::StreamClient { .. }) => 0,
-        Load::Tls(ssl::Load::Client { load, .. }) => match load.module.as_str() {
-            "uwsgi" => 3,
-            "grpc" => 4,
-            _ => 2,
-        },
+        Load::Tls(ssl::Load::Client { load, .. }) => module(&load.module),
+        Load::TlsFiles(l) if *block == Block::Http && !l.module.is_empty() => module(l.module.trim_end_matches('_')),
         _ => 1,
     }
 }

@@ -141,7 +141,7 @@ impl Builder<'_> {
                     files.extend([(Kind::Certificate, cert.clone(), given("ssl_certificate")), (Kind::Key, key.clone(), given("ssl_certificate_key"))]);
                 }
                 if let Some(e) = missing_ca {
-                    let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), files, passwords: l.password_file.clone() };
+                    let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), module: "", files, passwords: l.password_file.clone() };
                     self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Mail), journal::Load::TlsFiles(load)));
                     self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Mail), journal::Load::Tls(ssl::Load::Refused { error: e.into() })));
                     servers.push(MailRead { server, error_log });
@@ -151,7 +151,7 @@ impl Builder<'_> {
                 files.extend(cas.into_iter().filter(|_| l.verify > 0).filter_map(|(kind, path)| path.map(|p| (kind, p.clone(), given(kind.directive())))));
                 files.extend(l.dhparam.iter().map(|f| (Kind::Dhparam, f.clone(), given("ssl_dhparam"))));
                 files.extend(l.ticket_keys.iter().map(|f| (Kind::TicketKey, f.clone(), given("ssl_session_ticket_key"))));
-                let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), files, passwords: l.password_file.clone() };
+                let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), module: "", files, passwords: l.password_file.clone() };
                 self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Mail), journal::Load::TlsFiles(load)));
             }
             if !l.certificates.is_empty() && (ssl_at.is_some() || starttls.is_some() || ssl_on.is_some()) && (!self.analysis || self.loading) {
@@ -236,7 +236,7 @@ impl Builder<'_> {
                 "ssl_password_file" => {
                     l.password_file = Some(self.path(&d.args[0]));
                     if self.analysis && !self.loading && !self.host.files().complete() {
-                        let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), files: vec![(crate::tls_files::Kind::Password, self.path(&d.args[0]), d.at.clone())], passwords: None };
+                        let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), module: "", files: vec![(crate::tls_files::Kind::Password, self.path(&d.args[0]), d.at.clone())], passwords: None };
                         self.journal.push(journal::Event::Load(journal::Phase::Directive, journal::Load::TlsFiles(load)));
                     }
                 }

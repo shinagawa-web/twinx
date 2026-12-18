@@ -161,6 +161,7 @@ pub struct SslToOf<K: kind::Kind> {
     pub session_reuse: bool,
     pub certificate: Option<Template>,
     pub certificate_text: String,
+    pub file_at: [String; 4],
     pub certificate_key: Option<Template>,
     pub password_file: Option<PathBuf>,
     pub certificate_vars: Option<(Template, Template, PathBuf)>,
@@ -639,7 +640,7 @@ pub struct Builder<'a> {
     access_logs: plain::AccessLogs,
     error_logs: plain::ErrorLogs,
     cert_caches: plain::CertCaches,
-    clients: Vec<bool>,
+    clients: Vec<[bool; 2]>,
     stream_clients: usize,
     names: crate::vars::Names,
     set: Vec<String>,
@@ -1135,12 +1136,12 @@ impl Builder<'_> {
         let a = &d.args[0];
         match rest {
             "session_reuse" => s.session_reuse = flag(d)?,
-            "certificate" => (s.certificate, s.certificate_text) = (Some(self.file_template(a)?), a.clone()),
-            "certificate_key" => s.certificate_key = Some(self.file_template(a)?),
+            "certificate" => (s.certificate, s.certificate_text, s.file_at[0]) = (Some(self.file_template(a)?), a.clone(), d.at.clone()),
+            "certificate_key" => (s.certificate_key, s.file_at[1]) = (Some(self.file_template(a)?), d.at.clone()),
             "password_file" => s.password_file = Some(self.path(a)),
             "verify" => s.verify = flag(d)?,
-            "trusted_certificate" => s.trusted_certificate = (!a.is_empty()).then(|| self.path(a)),
-            "crl" => s.crl = (!a.is_empty()).then(|| self.path(a)),
+            "trusted_certificate" => (s.trusted_certificate, s.file_at[2]) = ((!a.is_empty()).then(|| self.path(a)), d.at.clone()),
+            "crl" => (s.crl, s.file_at[3]) = ((!a.is_empty()).then(|| self.path(a)), d.at.clone()),
             "verify_depth" => s.verify_depth = a.parse().map_err(|_| format!("invalid value \"{a}\" in \"{}\" directive", d.name))?,
             "server_name" => s.server_name = flag(d)?,
             "protocols" => s.protocols = protocols(&d.args)?,
@@ -1198,7 +1199,14 @@ impl Builder<'_> {
 
     fn ssl_to_tls(&mut self, s: &mut ReadSslTo, used: bool, module: &str, own: bool) {
         let after = s.tls_id.filter(|_| !own);
-        if after.is_some_and(|id| self.clients[id]) { return }
+        if let Some(id) = after.filter(|id| self.clients[*id][0]) {
+            if used && !self.clients[id][1] {
+                self.clients[id][1] = true;
+                let files = self.client_files(s, module);
+                for load in files.into_iter().flatten() { self.push_files(load) }
+            }
+            return
+        }
         let names = s.certificate.clone().zip(s.certificate_key.clone()).filter(|(c, _)| !c.0.is_empty());
         let fixed = names.as_ref().and_then(|(c, k)| text(c).zip(text(k))).map(|(c, k)| (self.path(&c), crate::tls::key_path(self.prefix, &k)));
         s.certificate_vars = names.filter(|_| fixed.is_none()).map(|(c, k)| (c, k, self.prefix.to_path_buf()));
@@ -1206,10 +1214,46 @@ impl Builder<'_> {
         let load = ssl::ClientLoad { commands: s.conf_commands.clone(), protocols: s.protocols, fixed, keyless, password: s.password_file.clone(), verify: (s.verify, s.trusted_certificate.clone(), s.crl.clone(), s.verify_depth), ciphers: s.ciphers.clone(), reuse: s.session_reuse, server_name: s.server_name, used, module: module.to_string(), analyzing: self.analysis && !self.loading };
         let id = self.clients.len();
         let checked = self.analysis.then(|| ssl::check_client(&load));
-        self.clients.push(matches!(checked, Some(Ok(true))));
+        self.clients.push([matches!(checked, Some(Ok(true))), used]);
         s.tls_id = Some(id);
         let phase = if matches!(checked, Some(Ok(_))) && !self.loading { journal::Phase::Directive } else { journal::Phase::BlockEnd(journal::Block::Http) };
+        let [certificate, cas] = if used { self.client_files(s, module) } else { [None, None] };
+        let reached = match checked {
+            Some(Err(_)) => match ssl::planned(&load, || Err(String::new()), || Err::<(), _>(String::new())) {
+                Err(e) if e.is_empty() => match ssl::planned(&load, || Ok(()), || Err::<(), _>(String::new())) {
+                    Err(e) if e.is_empty() => 2,
+                    _ => 1,
+                },
+                _ => 0,
+            },
+            _ => 2,
+        };
+        let first = reached >= 1 || !crate::nginx_version::since("1.21");
+        let (before, after_files) = match (first, reached == 2) {
+            (true, true) => ([certificate, cas], [None, None]),
+            (true, false) => ([certificate, None], [cas, None]),
+            _ => ([None, None], [certificate, cas]),
+        };
+        for load in before.into_iter().flatten() { self.push_files(load) }
         self.journal.push(journal::Event::Load(phase, journal::Load::Tls(ssl::Load::Client { load: Box::new(load), id, after })));
+        for load in after_files.into_iter().flatten() { self.push_files(load) }
+    }
+
+    fn push_files(&mut self, load: crate::tls_files::Load) {
+        self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::TlsFiles(load)));
+    }
+
+    fn client_files(&self, s: &ReadSslTo, module: &str) -> [Option<crate::tls_files::Load>; 2] {
+        use crate::tls_files::Kind;
+        if !self.analysis || self.loading || self.host.files().complete() { return [None, None] }
+        let names = s.certificate.as_ref().zip(s.certificate_key.as_ref()).filter(|(c, _)| !c.0.is_empty());
+        let fixed = names.and_then(|(c, k)| text(c).zip(text(k))).map(|(c, k)| (self.path(&c), crate::tls::key_path(self.prefix, &k)));
+        let certificate: Vec<(Kind, PathBuf, String)> = fixed.into_iter().flat_map(|(c, k)| [(Kind::Certificate, c, s.file_at[0].clone()), (Kind::Key, k, s.file_at[1].clone())]).collect();
+        let cas: Vec<(Kind, PathBuf, String)> = if s.verify && s.trusted_certificate.is_some() {
+            [(Kind::Trusted, s.trusted_certificate.clone(), &s.file_at[2]), (Kind::Crl, s.crl.clone(), &s.file_at[3])].into_iter().filter_map(|(kind, path, at)| path.map(|p| (kind, p, at.clone()))).collect()
+        } else { Vec::new() };
+        let module = match module { "grpc" => "grpc_", "uwsgi" => "uwsgi_", _ => "proxy_" };
+        [certificate, cas].map(|files| (!files.is_empty()).then(|| crate::tls_files::Load { prefix: self.prefix.to_path_buf(), module, files, passwords: s.password_file.clone() }))
     }
 
     fn at_http_end(&mut self, message: String, at: &str) -> String {

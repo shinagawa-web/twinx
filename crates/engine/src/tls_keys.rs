@@ -578,7 +578,7 @@ OfAYpYz4EPd/tye6KhptveyRzV3hvozxjH3+R9QHlA8=
         use crate::tls_files::{Kind, Load};
         let files = Given(vec![("/c/rsa.crt", RSA_CERT), ("/c/rsa.key", RSA_KEY), ("/c/ec.crt", EC_CERT), ("/c/ec.key", EC_KEY), ("/c/other.key", RSA_OTHER), ("/c/enc.key", "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMAA=\n-----END ENCRYPTED PRIVATE KEY-----\n")]);
         let files_given = pairs.iter().flat_map(|(c, k)| [(Kind::Certificate, c.into(), "t.conf:3".to_string()), (Kind::Key, k.into(), "t.conf:4".to_string())]).collect();
-        at_nginx("1.28", || Load { prefix: "/p".into(), files: files_given, passwords: passwords.then(|| "/c/passwords".into()) }.check(&files).map(|_| ()))
+        at_nginx("1.28", || Load { prefix: "/p".into(), module: "", files: files_given, passwords: passwords.then(|| "/c/passwords".into()) }.check(&files).map(|_| ()))
     }
 
     #[test]

@@ -87,12 +87,13 @@ const PASSWORD_BUFFER: usize = 4096;
 
 pub struct Load {
     pub prefix: PathBuf,
+    pub module: &'static str,
     pub files: Vec<(Kind, PathBuf, String)>,
     pub passwords: Option<PathBuf>,
 }
 
 impl Load {
-    pub fn check(&self, files: &dyn Files) -> Result<Vec<(&'static str, PathBuf, String)>, String> {
+    pub fn check(&self, files: &dyn Files) -> Result<Vec<(String, PathBuf, String)>, String> {
         let mut unread = Vec::new();
         let mut cert = None;
         let lines = self.passwords.as_ref().and_then(|p| files.bytes(p, None).ok()).map(|b| crate::tls_keys::password_lines(&b));
@@ -102,7 +103,7 @@ impl Load {
                 Kind::Client | Kind::Trusted | Kind::Crl => ca_file(*kind, path, files)?,
                 _ => read(*kind, path, at, files)?,
             };
-            if !given { unread.push((kind.directive(), path.clone(), at.clone())) }
+            if !given { unread.push((format!("{}{}", self.module, kind.directive()), path.clone(), at.clone())) }
         }
         Ok(unread)
     }

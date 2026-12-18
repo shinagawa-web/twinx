@@ -275,7 +275,7 @@ impl Builder<'_> {
             "ssl_password_file" => {
                 level.ssl_password_file = Some(self.path(&d.args[0]));
                 if self.analysis && !self.loading && !self.host.files().complete() {
-                    let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), files: vec![(crate::tls_files::Kind::Password, self.path(&d.args[0]), d.at.clone())], passwords: None };
+                    let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), module: "", files: vec![(crate::tls_files::Kind::Password, self.path(&d.args[0]), d.at.clone())], passwords: None };
                     self.journal.push(super::journal::Event::Load(super::journal::Phase::Directive, super::journal::Load::TlsFiles(load)));
                 }
             }
@@ -311,6 +311,10 @@ impl Builder<'_> {
                     "protocols" => to.protocols = protocols_at(&block[..i], d, &mut self.obsolete).map_err(at)?,
                     "certificate_cache" => to.certificate_cache_id = Some(self.record_cert_cache(d).map_err(at)?),
                     _ => *to = self.runtime_ssl_to(&[std::iter::once(d.name.clone()).chain(d.args.iter().cloned()).collect()], &d.at, to.clone())?,
+                }
+                if rest == "password_file" && self.analysis && !self.loading && !self.host.files().complete() {
+                    let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), module: ["proxy_", "grpc_", "uwsgi_"][module], files: vec![(crate::tls_files::Kind::Password, self.path(&d.args[0]), d.at.clone())], passwords: None };
+                    self.journal.push(super::journal::Event::Load(super::journal::Phase::Directive, super::journal::Load::TlsFiles(load)));
                 }
                 own_tls[module] = true;
             }

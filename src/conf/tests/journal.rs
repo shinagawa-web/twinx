@@ -630,7 +630,7 @@ const STREAM_CERT: &str = "ssl_certificate /nonexistent/twinx-journal/s.crt; ssl
 #[test]
 fn a_wrong_stream_cipher_is_reported_when_stream_ends() {
     let cipher = format!("server {{ listen 127.0.0.1:8443 ssl; return a; {STREAM_CERT} ssl_verify_client on;\nssl_ciphers NOSUCH-CIPHER; }}");
-    let wrong = "SSL_CTX_set_cipher_list(\"NOSUCH-CIPHER\") failed in t.conf:2";
+    let wrong = "SSL_CTX_set_cipher_list(\"NOSUCH-CIPHER\") failed (SSL: error:0A0000B9:SSL routines::no cipher match) in t.conf:2";
     let fails = |rest: &str| build_text(&format!("stream {{ {cipher} {rest}")).unwrap_err();
     assert_eq!(fails("}"), wrong);
     let good = cipher.replace("ssl_verify_client on;", "");
@@ -679,7 +679,7 @@ fn ocsp_cache_zones_are_recorded_at_their_directive_in_both_modes() {
 
 #[test]
 fn ciphers_and_commands_are_checked_without_a_certificate_when_handshakes_are_rejected() {
-    for (block, end, cipher) in [("http", "", "SSL_CTX_set_cipher_list(\"NOSUCH-CIPHER\") failed"), ("stream", "return a;", "SSL_CTX_set_cipher_list(\"NOSUCH-CIPHER\") failed in t.conf:1")] {
+    for (block, end, cipher) in [("http", "", "SSL_CTX_set_cipher_list(\"NOSUCH-CIPHER\") failed (SSL: error:0A0000B9:SSL routines::no cipher match)"), ("stream", "return a;", "SSL_CTX_set_cipher_list(\"NOSUCH-CIPHER\") failed (SSL: error:0A0000B9:SSL routines::no cipher match) in t.conf:1")] {
         let text = |tls: &str| format!("{block} {{ server {{ listen 127.0.0.1:8443 ssl; {end} ssl_reject_handshake on; {tls} }} }}");
         for (tls, error) in [("ssl_ciphers NOSUCH-CIPHER;", cipher), ("ssl_conf_command NoSuchCommand 1;", "SSL_CONF_cmd(\"NoSuchCommand\", \"1\") failed"), ("ssl_conf_command NoSuchCommand 1; ssl_ciphers NOSUCH-CIPHER;", cipher)] {
             assert_eq!(build_text(&text(tls)).unwrap_err(), error, "{block} {tls}");
@@ -739,7 +739,7 @@ fn client_tls_settings_are_checked_in_the_order_of_nginx_in_both_modes() {
     let settings = ["conf_command NoSuchCommand 1", "verify on", "certificate c.crt", "ciphers NOSUCH-CIPHER"];
     for (module, text, [on, off]) in PROXIED {
         let errors = ["SSL_CONF_cmd(\"NoSuchCommand\", \"1\") failed".to_string(), format!("no {module}_ssl_trusted_certificate for {module}_ssl_verify"),
-            format!("no \"{module}_ssl_certificate_key\" is defined for certificate \"c.crt\""), "SSL_CTX_set_cipher_list(\"NOSUCH-CIPHER\") failed".to_string()];
+            format!("no \"{module}_ssl_certificate_key\" is defined for certificate \"c.crt\""), "SSL_CTX_set_cipher_list(\"NOSUCH-CIPHER\") failed (SSL: error:0A0000B9:SSL routines::no cipher match)".to_string()];
         for place in ["@outer", "@inner"] {
             for (n, error) in errors.iter().enumerate() {
                 let text = proxied(text, place, &settings[..=n], module);
@@ -821,7 +821,7 @@ fn a_pass_with_variables_checks_its_client_tls_settings() {
     for (module, pass) in [("proxy", "proxy_pass http://$host;"), ("grpc", "grpc_pass $host;"), ("uwsgi", "uwsgi_pass $host;")] {
         let text = |settings: &str| format!("http {{ server {{ listen 127.0.0.1:8080; location / {{ {pass} {settings} }} }} }}");
         let wrong = text(&format!("{module}_ssl_ciphers NOSUCH-CIPHER;"));
-        for e in [build_text(&wrong).unwrap_err(), analyzed(&wrong).0.unwrap_err()] { assert_eq!(e, "SSL_CTX_set_cipher_list(\"NOSUCH-CIPHER\") failed") }
+        for e in [build_text(&wrong).unwrap_err(), analyzed(&wrong).0.unwrap_err()] { assert_eq!(e, "SSL_CTX_set_cipher_list(\"NOSUCH-CIPHER\") failed (SSL: error:0A0000B9:SSL routines::no cipher match)") }
         assert!(build_text(&text("")).is_ok());
     }
 }

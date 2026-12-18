@@ -1,0 +1,13 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        location / {
+            proxy_pass http://127.0.0.1:8081;
+            proxy_ssl_certificate /etc/nginx/case/proxy-ssl-certificate-missing-plain-http/client.pem;
+            proxy_ssl_certificate_key /etc/nginx/case/proxy-ssl-certificate-missing-plain-http/client.key;
+        }
+    }
+}
+'''
