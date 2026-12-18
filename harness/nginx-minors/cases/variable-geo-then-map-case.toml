@@ -1,0 +1,20 @@
+conf = '''
+events { }
+http {
+    geo $Pick { default geo; }
+    map $uri $pick { default map; }
+    split_clients $uri $other { * split; }
+    geo $OTHER { default geo; }
+    server {
+        listen 8080;
+        location /pick { return 200 "$pick"; }
+        location /other { return 200 "$other"; }
+    }
+}
+'''
+
+[[request]]
+path = "/pick"
+
+[[request]]
+path = "/other"

@@ -41,6 +41,10 @@ pub fn atoi(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<i64>().is_ok()
 }
 
+pub fn num(s: &str) -> Result<u64, ()> {
+    s.parse().ok().filter(|_| atoi(s)).ok_or(())
+}
+
 pub fn millis(s: &str) -> Result<Duration, String> {
     let (b, mut i, mut total, mut value, mut valid, mut step, mut unit) = (s.as_bytes(), 0, 0i64, 0i64, false, 0, false);
     while i < b.len() {

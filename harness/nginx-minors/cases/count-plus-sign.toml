@@ -1,0 +1,9 @@
+conf = '''
+events { }
+http {
+    keepalive_requests +100;
+    server {
+        listen 8080;
+    }
+}
+'''

@@ -6,6 +6,7 @@ pub struct Names {
     pub geos: geo::Declared,
     pub maps: map::Declared,
     pub splits: split::Names,
+    pub defined: Vec<(String, &'static str)>,
     pub captures: Vec<String>,
     pub user: Vec<String>,
     pub unprovided: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
@@ -238,9 +239,11 @@ impl Var {
         let capture = || names.is_some_and(|n| n.captures.iter().any(|c| c == name)).then(|| Var::Capture(name.to_string()));
         let declared = || names.is_some_and(|n| n.user.iter().any(|u| u == name));
         let user = || (name.bytes().all(|c| c.is_ascii_digit()) || declared()).then(|| Var::User(name.to_string()));
-        let var = found.or_else(|| known.into_iter().find(|(n, _)| *n == name).map(|(_, v)| v)).or_else(|| GEOIP.into_iter().find(|v| *v == name).map(Var::Geoip)).or_else(|| names.and_then(|n| geo::find_in(&n.geos, name)).map(Var::Geo))
-            .or_else(|| names.and_then(|n| map::find_in(&n.maps, name)).map(Var::Map))
-            .or_else(|| names.and_then(|n| split::find_in(&n.splits, name)).map(Var::Split)).or_else(capture).or_else(user).or_else(|| (name == "uid_reset").then_some(Var::UidReset));
+        let last = names.and_then(|n| n.defined.iter().rfind(|d| d.0 == name)).map(|d| d.1);
+        let defines = |kind: &str| last.is_none_or(|l| l == kind);
+        let var = found.or_else(|| known.into_iter().find(|(n, _)| *n == name).map(|(_, v)| v)).or_else(|| GEOIP.into_iter().find(|v| *v == name).map(Var::Geoip)).or_else(|| names.filter(|_| defines("geo")).and_then(|n| geo::find_in(&n.geos, name)).map(Var::Geo))
+            .or_else(|| names.filter(|_| defines("map")).and_then(|n| map::find_in(&n.maps, name)).map(Var::Map))
+            .or_else(|| names.filter(|_| defines("split_clients")).and_then(|n| split::find_in(&n.splits, name)).map(Var::Split)).or_else(capture).or_else(user).or_else(|| (name == "uid_reset").then_some(Var::UidReset));
         let var = var.map(|v| if (kept(&v) || is_prefixed) && declared() { Var::Set(name.to_string(), Box::new(v)) } else { v });
         if matches!(var, Some(Var::DocumentRoot | Var::RealpathRoot | Var::RequestFilename | Var::FastcgiScriptName | Var::FastcgiPathInfo)) && let Some(names) = names { names.files.store(true, std::sync::atomic::Ordering::Relaxed); }
         var
@@ -286,4 +289,20 @@ pub fn text(b: &[u8]) -> String {
 
 pub fn plain(utf8: &[u8]) -> bool {
     !utf8.contains(&0xf4)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_last_of_geo_map_and_split_clients_defines_a_name() {
+        let mut names = Names::default();
+        names.maps.push(("x".into(), std::sync::Arc::new(std::sync::OnceLock::new())));
+        assert!(matches!(Var::named_in(&names, "x"), Some(Var::Map(_))));
+        names.defined = vec![("x".into(), "map"), ("x".into(), "split_clients")];
+        assert!(!matches!(Var::named_in(&names, "x"), Some(Var::Map(_))));
+        names.defined.push(("x".into(), "map"));
+        assert!(matches!(Var::named_in(&names, "x"), Some(Var::Map(_))));
+    }
 }

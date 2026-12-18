@@ -903,7 +903,7 @@ pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut
             "debug_points" if ["stop", "abort"].iter().any(|v| v.eq_ignore_ascii_case(&d.args[0])) => {}
             "debug_points" => return Err(format!("invalid value \"{}\" in {}", d.args[0], d.at)),
             "pcre_jit" => _ = flag(d).map_err(|e| format!("{e} in {}", d.at))?,
-            "worker_rlimit_nofile" => config.rlimit_nofile = Some(d.args[0].parse().map_err(|_| format!("invalid number in {}", d.at))?),
+            "worker_rlimit_nofile" => config.rlimit_nofile = Some(crate::units::num(&d.args[0]).map_err(|()| format!("invalid number in {}", d.at))?),
             "worker_processes" if d.args[0] == "auto" => config.workers = b.host.cpus(),
             "worker_processes" => config.workers = d.args[0].parse::<u32>().map_err(|_| format!("invalid value \"{}\" in \"worker_processes\" directive in {}", d.args[0], d.at))? as usize,
             "worker_cpu_affinity" => {

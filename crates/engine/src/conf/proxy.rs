@@ -153,7 +153,7 @@ impl Builder<'_> {
             "proxy_next_upstream" => {
                 level.proxy_next_upstream = bitmask::chosen(&d.name, &d.args).map_err(at)?;
             }
-            "proxy_next_upstream_tries" => level.proxy_next_upstream_tries = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
+            "proxy_next_upstream_tries" => level.proxy_next_upstream_tries = crate::units::num(&d.args[0]).map_err(|()| at("invalid number".into()))?,
             "proxy_next_upstream_timeout" => level.proxy_next_upstream_timeout = millis(&d.args[0]).map_err(at)?,
             "proxy_hide_header" => hidden.get_or_insert_default().push(d.args[0].to_ascii_lowercase()),
             "proxy_pass_header" => passed.get_or_insert_default().push(d.args[0].to_ascii_lowercase()),

@@ -1,0 +1,13 @@
+conf = '''
+events { }
+http {
+    keepalive_requests 9223372036854775807;
+    server {
+        listen 8080;
+        location / {
+            proxy_next_upstream_tries 9223372036854775807;
+            proxy_pass http://127.0.0.1:9000;
+        }
+    }
+}
+'''

@@ -365,7 +365,7 @@ pub fn stream_level_plain(host: &dyn Host, p: &mut StreamLevel, d: &Directive, m
         "proxy_next_upstream" => p.next_upstream = flag(d).map_err(at)?,
         "proxy_socket_keepalive" => p.socket_keepalive = flag(d).map_err(at)?,
         "resolver_timeout" => p.resolver_timeout = millis(&d.args[0]).map_err(at)?,
-        "proxy_next_upstream_tries" => p.next_upstream_tries = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
+        "proxy_next_upstream_tries" => p.next_upstream_tries = crate::units::num(&d.args[0]).map_err(|()| at("invalid number".into()))?,
         "proxy_next_upstream_timeout" => p.next_upstream_timeout = millis(&d.args[0]).map_err(at)?,
         "proxy_bind" => {
             if d.args.len() == 1 && d.args[0] == "off" { p.bind = None; return Ok(true) }
@@ -385,8 +385,8 @@ pub fn stream_level_plain(host: &dyn Host, p: &mut StreamLevel, d: &Directive, m
         },
         "proxy_protocol" => p.proxy_protocol = crate::units::proxy_protocol(d).map_err(at)?,
         "proxy_timeout" => p.timeout = millis(&d.args[0]).map_err(at)?,
-        "proxy_requests" => p.requests = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
-        "proxy_responses" => p.responses = Some(d.args[0].parse().map_err(|_| at("invalid number".into()))?),
+        "proxy_requests" => p.requests = crate::units::num(&d.args[0]).map_err(|()| at("invalid number".into()))?,
+        "proxy_responses" => p.responses = Some(crate::units::num(&d.args[0]).map_err(|()| at("invalid number".into()))?),
         "proxy_connect_timeout" => p.connect_timeout = millis(&d.args[0]).map_err(at)?,
         "proxy_download_rate" | "proxy_upload_rate" => {
             let rate = match crate::piece::template_with(&d.args[0], maps) {

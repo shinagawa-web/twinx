@@ -199,13 +199,13 @@ impl Builder<'_> {
                     _ => level.connection_pool = bytes,
                 }
             }
-            "max_headers" => level.max_headers = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
+            "max_headers" => level.max_headers = crate::units::num(&d.args[0]).map_err(|()| at("invalid number".into()))?,
             "ignore_invalid_headers" => level.ignore_invalid_headers = flag(d).map_err(at)?,
             "underscores_in_headers" => level.underscores_in_headers = flag(d).map_err(at)?,
             "merge_slashes" => level.merge_slashes = flag(d).map_err(at)?,
             "chunked_transfer_encoding" => level.chunked = flag(d).map_err(at)?,
             "client_body_buffer_size" => level.body_buffer = size(&d.args[0]).map_err(at)?,
-            "max_ranges" => level.max_ranges = Some(d.args[0].parse().map_err(|_| at("invalid number".into()))?),
+            "max_ranges" => level.max_ranges = Some(crate::units::num(&d.args[0]).map_err(|()| at("invalid number".into()))?),
             "client_body_in_file_only" => {
                 let value = crate::units::word(&d.args[0], &[("off", 0), ("on", 1), ("clean", 2)]).map_err(at)?;
                 (level.body_in_file_only, level.body_clean) = (value > 0, value == 2);
@@ -232,7 +232,7 @@ impl Builder<'_> {
                 if mode == crate::symlinks::OFF && set.1.is_some() { return Err(at("\"from=\" cannot be used with \"off\" parameter".into())) }
                 level.disable_symlinks = (mode, set.1);
             }
-            "keepalive_requests" => level.keepalive_requests = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
+            "keepalive_requests" => level.keepalive_requests = crate::units::num(&d.args[0]).map_err(|()| at("invalid number".into()))?,
             "keepalive_time" => level.keepalive_time = millis(&d.args[0]).map_err(|_| at(format!("\"{}\" directive invalid value", d.name)))?,
             "keepalive_timeout" => {
                 let timeout = millis(&d.args[0]).map_err(|_| invalid())?;

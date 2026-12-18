@@ -61,7 +61,7 @@ pub fn upstream_keepalive(block: &[Directive]) -> Result<Option<Keepalive>, Stri
                 if let Some(a) = d.args.get(1).filter(|a| *a != "local") { return Err(at(format!("invalid parameter \"{a}\""))); }
                 k.local = d.args.len() > 1;
             }
-            "keepalive_requests" => k.requests = d.args[0].parse().map_err(|_| directive("invalid number"))?,
+            "keepalive_requests" => k.requests = crate::units::num(&d.args[0]).map_err(|()| directive("invalid number"))?,
             "keepalive_time" => k.time = time()?,
             _ => k.timeout = time()?,
         }
