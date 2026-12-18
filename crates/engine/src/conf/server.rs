@@ -134,12 +134,22 @@ impl Builder<'_> {
         let strict = !l.ssl_certificate.is_empty() || l.ssl_reject_handshake;
         if self.analysis && !self.loading {
             if let Err(e) = conf_commands("ssl_conf_command", &l.ssl_conf_command, &mut { l.ssl_protocols }) { if strict { return Err(e) } }
-            let files = l.ssl_certificate.iter().chain(&l.ssl_certificate_key);
-            if !self.host.files().complete() && !l.ssl_certificate.is_empty() && !files.clone().any(|f| f.to_string_lossy().contains('$')) {
-                let pairs = l.ssl_certificate.iter().cloned().zip(l.ssl_certificate_key.iter().cloned()).collect();
-                let given = |name: &str| block.iter().rfind(|d| d.name == name).map_or(at, |d| d.at.as_str()).to_string();
-                let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), pairs, at: [given("ssl_certificate"), given("ssl_certificate_key")] };
-                self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::Certificates(load)));
+            use crate::tls_files::Kind;
+            let given = |name: &str| block.iter().rfind(|d| d.name == name).map_or(at, |d| d.at.as_str()).to_string();
+            let mut files = Vec::new();
+            if !l.ssl_certificate.iter().chain(&l.ssl_certificate_key).any(|f| f.to_string_lossy().contains('$')) {
+                for (cert, key) in l.ssl_certificate.iter().zip(&l.ssl_certificate_key) {
+                    files.extend([(Kind::Certificate, cert.clone(), given("ssl_certificate")), (Kind::Key, key.clone(), given("ssl_certificate_key"))]);
+                }
+            }
+            if strict {
+                files.extend(l.ssl_dhparam.iter().map(|f| (Kind::Dhparam, f.clone(), given("ssl_dhparam"))));
+                files.extend(l.ssl_session_ticket_key.iter().map(|f| (Kind::TicketKey, f.clone(), given("ssl_session_ticket_key"))));
+                files.extend(l.ssl_stapling_file.iter().filter(|_| l.ssl_stapling).map(|f| (Kind::Stapling, f.clone(), given("ssl_stapling_file"))));
+            }
+            if !self.host.files().complete() && !files.is_empty() {
+                let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), files };
+                self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::TlsFiles(load)));
             }
         } else {
             let files: Vec<(PathBuf, PathBuf)> = l.ssl_certificate.iter().zip(&l.ssl_certificate_key).map(|(cert, key)| (cert.clone(), key.clone())).collect();

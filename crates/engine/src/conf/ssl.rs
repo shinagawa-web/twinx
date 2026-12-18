@@ -272,7 +272,13 @@ impl Builder<'_> {
             "ssl_session_tickets" => level.ssl_sessions.tickets = flag(d).map_err(at)?,
             "ssl_session_timeout" => level.ssl_sessions.timeout = seconds(&d.args[0]).map_err(|_| invalid())?.as_secs(),
             "ssl_early_data" => level.ssl_sessions.early_data = flag(d).map_err(at)?,
-            "ssl_password_file" => level.ssl_password_file = Some(self.path(&d.args[0])),
+            "ssl_password_file" => {
+                level.ssl_password_file = Some(self.path(&d.args[0]));
+                if self.analysis && !self.loading {
+                    let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), files: vec![(crate::tls_files::Kind::Password, self.path(&d.args[0]), d.at.clone())] };
+                    self.journal.push(super::journal::Event::Load(super::journal::Phase::Directive, super::journal::Load::TlsFiles(load)));
+                }
+            }
             "ssl_verify_client" => level.ssl_verify_client = verify_client(&d.args[0]).map_err(at)?,
             "ssl_ocsp" => level.ssl_ocsp = crate::units::word(&d.args[0], &[("off", None), ("on", Some(false)), ("leaf", Some(true))]).map_err(at)?,
             "ssl_ocsp_responder" | "ssl_stapling_responder" => {
