@@ -435,6 +435,7 @@ fn run(a: &Args) -> Result<(), String> {
         old.extend(replaced.into_iter().map(|(w, _)| w));
     };
     stop(&config, &workers.into_iter().map(|(w, _)| w).chain(old).collect::<Vec<_>>(), sig, daemonized);
+    if let Err(e) = bpf::exit() { log(&config.emerg_logs, "emerg", &e) }
     if up.new_binary > 0 {
         let _ = std::fs::remove_file(upgrade::oldbin(&pid));
         log(&config.notice_logs, "notice", "exit");
@@ -525,6 +526,7 @@ fn back_from_new_binary(config: &Arc<conf::Config>, listeners: &[(TcpListener, S
         alert(config, &format!("rename() {} back to {} failed {} after the new binary process \"{binary}\" exited", old.display(), config.pid.display(), http::os_error(&e)));
     }
     up.new_binary = 0;
+    if let Err(e) = bpf::restore(&h3::sockets()) { alert(config, &e) }
     if std::mem::take(&mut up.noaccepting) {
         match spawn(config, listeners, set) {
             Ok(w) => workers.extend(w),

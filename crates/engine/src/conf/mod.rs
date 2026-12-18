@@ -1353,7 +1353,7 @@ pub fn once_in(before: &[Directive], d: &Directive, single: &[&str]) -> Result<(
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Kind { Prefix, Exact, Named, Regex }
+pub enum Kind { Prefix, Exact, Named, Regex, Predicate }
 
 pub struct LogParameters {
     buffer: Option<(u64, Option<Duration>)>,

@@ -1,6 +1,8 @@
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
+static MASTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 static GROUPS: std::sync::Mutex<Vec<(SocketAddr, OwnedFd, OwnedFd)>> = std::sync::Mutex::new(Vec::new());
 
 #[repr(C)]
@@ -303,8 +305,45 @@ pub(crate) fn map_update(map: &OwnedFd, key: u64, sock: RawFd) -> Result<(), Str
     set(map, &key, &(sock as u64)).map_err(|e| failed(&format!("quic bpf failed to update socket map key={key:x}"), &e))
 }
 
-pub(crate) fn counts_update(map: &OwnedFd, workers: u32) -> Result<(), String> {
-    (0u32..2).try_for_each(|slot| set(map, &slot, &workers)).map_err(|e| failed("quic bpf failed to update worker_counts map", &e))
+pub(crate) fn counts_update(map: &OwnedFd, slot: u32, workers: u32) -> Result<(), String> {
+    set(map, &slot, &workers).map_err(|e| failed("quic bpf failed to update worker_counts map", &e))
+}
+
+fn master() -> u32 {
+    MASTER.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) const fn exported_mark(slot: u32) -> char {
+    if slot == 0 { '+' } else { '-' }
+}
+
+pub(crate) fn inherited_slot(value: &str) -> Option<(u32, &str)> {
+    match value.as_bytes().first() {
+        Some(b'+') => Some((1, &value[1..])),
+        Some(b'-') => Some((0, &value[1..])),
+        _ => None,
+    }
+}
+
+pub(crate) fn listen_keys(fds: &[RawFd]) -> Vec<(u64, RawFd)> {
+    fds.iter().enumerate().map(|(worker, &fd)| (listen_key(worker), fd)).collect()
+}
+
+pub(crate) fn restore(sockets: &[(RawFd, SocketAddr)]) -> Result<(), String> {
+    let groups = GROUPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (addr, map, counts) in groups.iter() {
+        let fds: Vec<RawFd> = sockets.iter().filter(|s| s.1 == *addr).map(|s| s.0).collect();
+        for (key, fd) in listen_keys(&fds) {
+            map_update(map, key, fd)?;
+        }
+        counts_update(counts, master(), fds.len() as u32)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn exit() -> Result<(), String> {
+    let groups = GROUPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    groups.iter().try_for_each(|g| counts_update(&g.2, master(), 0))
 }
 
 pub(crate) const fn listen_key(worker: usize) -> u64 {
@@ -407,7 +446,7 @@ fn update(old: &[(SocketAddr, OwnedFd, OwnedFd)], config: &crate::conf::Config, 
         for (key, worker) in keys(&cookies) {
             map_update(map, key, fds[worker]).map_err(|e| ("emerg", e))?;
         }
-        counts_update(counts, fds.len() as u32).map_err(|e| ("emerg", e))?;
+        counts_update(counts, master(), fds.len() as u32).map_err(|e| ("emerg", e))?;
     }
     Ok(())
 }
@@ -427,13 +466,13 @@ fn address(addr: &SocketAddr) -> String {
     }
 }
 
-fn line(maps: &[(RawFd, RawFd, SocketAddr)]) -> String {
-    maps.iter().map(|(fd, counts, addr)| format!("{fd}#{counts}#{};", address(addr))).collect()
+fn line(slot: u32, maps: &[(RawFd, RawFd, SocketAddr)]) -> String {
+    std::iter::once(exported_mark(slot).to_string()).chain(maps.iter().map(|(fd, counts, addr)| format!("{fd}#{counts}#{};", address(addr)))).collect()
 }
 
 pub(crate) fn export() -> String {
     let groups = GROUPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    line(&groups.iter().map(|g| (g.1.as_raw_fd(), g.2.as_raw_fd(), g.0)).collect::<Vec<_>>())
+    line(master(), &groups.iter().map(|g| (g.1.as_raw_fd(), g.2.as_raw_fd(), g.0)).collect::<Vec<_>>())
 }
 
 fn parse_address(text: &str) -> Option<SocketAddr> {
@@ -469,10 +508,13 @@ pub(crate) fn parse(value: &str) -> Result<Vec<Inherited>, (String, Vec<RawFd>)>
 
 pub(crate) fn import(inheriting: bool) -> Result<(), (&'static str, String)> {
     let Some(value) = std::env::var_os(MAPS).filter(|_| inheriting) else { return Ok(()) };
-    let maps = parse(&value.to_string_lossy()).map_err(|(msg, fds)| {
+    let value = value.to_string_lossy();
+    let Some((slot, value)) = inherited_slot(&value) else { return Err(("emerg", "quic bpf failed to parse inherited env".to_string())) };
+    let maps = parse(value).map_err(|(msg, fds)| {
         for fd in fds { unsafe { libc::close(fd); } }
         ("emerg", msg)
     })?;
+    MASTER.store(slot, std::sync::atomic::Ordering::Relaxed);
     let mut groups = GROUPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     groups.extend(maps.into_iter().map(|(fd, counts, addr)| (addr, unsafe { OwnedFd::from_raw_fd(fd) }, unsafe { OwnedFd::from_raw_fd(counts) })));
     Ok(())
@@ -493,9 +535,13 @@ mod tests {
         let a: SocketAddr = "127.0.0.1:8443".parse().unwrap();
         let b: SocketAddr = "[::1]:8444".parse().unwrap();
         let maps = [(7, 8, a), (12, 13, b)];
-        assert_eq!(line(&maps), "7#8#127.0.0.1:8443;12#13#[::1]:8444;");
-        assert_eq!(line(&[]), "");
-        assert_eq!(parse(&line(&maps)), Ok(maps.to_vec()));
+        assert_eq!(line(0, &maps), "+7#8#127.0.0.1:8443;12#13#[::1]:8444;");
+        assert_eq!(line(1, &maps), "-7#8#127.0.0.1:8443;12#13#[::1]:8444;");
+        assert_eq!(line(0, &[]), "+");
+        assert_eq!(inherited_slot(&line(0, &maps)).map(|(slot, rest)| (slot, parse(rest))), Some((1, Ok(maps.to_vec()))));
+        assert_eq!(inherited_slot(&line(1, &maps)).map(|(slot, rest)| (slot, parse(rest))), Some((0, Ok(maps.to_vec()))));
+        assert_eq!(inherited_slot("7#8#127.0.0.1:8443;"), None);
+        assert_eq!(inherited_slot(""), None);
         assert_eq!(parse(""), Ok(vec![]));
         assert_eq!(parse("7#8#127.0.0.1:8443;12"), Ok(vec![(7, 8, a)]));
         assert_eq!(parse("7#8#127.0.0.1;"), Ok(vec![(7, 8, "127.0.0.1:0".parse().unwrap())]));
@@ -634,6 +680,30 @@ mod tests {
             assert_eq!(ins[offset].off, 0);
         }
         assert_eq!(link("other", 42), PROGRAM);
+    }
+
+    fn select(hash: u32, counts: [u32; 2], map: &std::collections::HashMap<u64, RawFd>) -> Option<RawFd> {
+        let (n, m) = (counts[0].max(counts[1]), counts[0].min(counts[1]));
+        if n == 0 { return None }
+        map.get(&listen_key((hash % n) as usize)).copied().or_else(|| (m != 0 && m != n).then(|| map.get(&listen_key((hash % m) as usize)).copied()).flatten())
+    }
+
+    #[test]
+    fn rollback_gives_new_clients_back_to_the_old_master_workers() {
+        let mut map: std::collections::HashMap<u64, RawFd> = listen_keys(&[10, 11]).into_iter().collect();
+        let mut counts = [2, 0];
+        assert!((0..8).all(|h| select(h, counts, &map).is_some_and(|fd| [10, 11].contains(&fd))));
+        map.extend(listen_keys(&[20, 21, 22]));
+        counts[inherited_slot("+").unwrap().0 as usize] = 3;
+        assert_eq!(counts, [2, 3]);
+        assert!((0..8).all(|h| select(h, counts, &map).is_some_and(|fd| [20, 21, 22].contains(&fd))));
+        map.retain(|_, fd| *fd < 20);
+        counts[1] = 0;
+        assert_eq!(select(0, counts, &map), None);
+        map.extend(listen_keys(&[10, 11]));
+        assert!((0..8).all(|h| select(h, counts, &map).is_some_and(|fd| [10, 11].contains(&fd))));
+        counts[1] = 3;
+        assert!((0..8).all(|h| select(h, counts, &map).is_some_and(|fd| [10, 11].contains(&fd))));
     }
 
     #[test]

@@ -278,3 +278,23 @@ fn upstream_keepalive_0_is_accepted_from_1_29() {
     assert_eq!(with(at_minor("1.28"), || upstream::upstream_keepalive(&block).map(|k| k.is_some())), Err("invalid value \"0\" in \"keepalive\" directive in t.conf:3".into()));
     assert_eq!(with(at_minor("1.29"), || upstream::upstream_keepalive(&block).map(|k| k.is_some())), Ok(false));
 }
+
+#[test]
+fn predicate_locations_are_read_from_1_31() {
+    use crate::nginx_version::with;
+    let conf = |inner: &str| format!("events {{}} http {{ map $arg_a $p {{ 1 1; }} server {{ listen 8080; {inner} }} }}");
+    let error = |minor: &str, inner: &str| with(at_minor(minor), || checked_alone(&conf(inner)).0.err());
+    let predicate = |minor: &str| with(at_minor(minor), || matches!(crate::location::location(&["$p".into()]).unwrap().0, crate::location::Match::Predicate(_)));
+    assert!(!predicate("1.30") && predicate("1.31"));
+    assert_eq!(error("1.31", "location $nope { }"), Some("unknown \"nope\" variable in t.conf:1".into()));
+    assert_eq!(error("1.30", "location $nope { }"), None);
+    assert_eq!(error("1.31", "location $ { }"), Some("invalid variable name \"$\" in t.conf:1".into()));
+    assert_eq!(error("1.31", "location /a/ { location $p { location /b/ { } } }"), None);
+    assert_eq!(error("1.30", "location /a/ { location $p { } }"), Some("location \"$p\" is outside location \"/a/\" in t.conf:1".into()));
+    assert_eq!(error("1.31", "location $p { location @n { } }"), Some("named location \"@n\" can be on the server level only in t.conf:1".into()));
+    assert_eq!(error("1.31", "location $p { } location $p { }"), None);
+    assert_eq!(error("1.30", "location $p { } location $p { }"), Some("duplicate location \"$p\" in t.conf:1".into()));
+    assert_eq!(error("1.31", "location $p { proxy_pass http://127.0.0.1:8081/x; }"), Some("\"proxy_pass\" cannot have URI part in location given by regular expression, or inside predicate location, or inside named location, or inside \"if\" statement, or inside \"limit_except\" block in t.conf:1".into()));
+    assert_eq!(error("1.31", "location $p { proxy_pass http://127.0.0.1:8081; }"), None);
+    assert_eq!(error("1.30", "location ~ x { proxy_pass http://127.0.0.1:8081/x; }"), Some("\"proxy_pass\" cannot have URI part in location given by regular expression, or inside named location, or inside \"if\" statement, or inside \"limit_except\" block in t.conf:1".into()));
+}

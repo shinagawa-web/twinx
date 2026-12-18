@@ -155,15 +155,16 @@ impl Builder<'_> {
         for d in block.iter().filter(|d| d.name == "location") {
             let mut level = ReadLevel { proxy_id: None, pass_facts: None, grpc: false, scgi: false, fastcgi_id: None, memcached_id: None, stub_status: false, empty_gif: false, mp4: false, flv: false, try_files: None, script: Vec::new(), limit_except: None, ..parent.clone() };
             let inner = d.block.as_deref().unwrap_or_default();
-            let (kind, path) = location(&d.args).map_err(|e| format!("{e} in {}", d.at))?;
+            let (mut kind, path) = location(&d.args).map_err(|e| format!("{e} in {}", d.at))?;
+            if let Match::Predicate(t) = &mut kind { *t = crate::template::Template(vec![Part::Var(crate::vars::var_in(&self.names, &path[1..]).map_err(|e| format!("{e} in {}", d.at))?)]); }
             nested(&kind, &path, around).map_err(|e| format!("{e} in {}", d.at))?;
             self.location = d.args.last().cloned().unwrap_or_default();
-            self.location_no_uri = matches!(kind, Match::Regex(_) | Match::Named);
+            self.location_no_uri = matches!(kind, Match::Regex(_) | Match::Named | Match::Predicate(_));
             self.level(inner, LOC, &mut level)?;
             let auto_redirect = level.pass_facts.is_some() && path.ends_with('/') && !matches!(kind, Match::Regex(_));
-            if inner.iter().any(|d| d.name == "alias") { level.alias_len = (!matches!(kind, Match::Regex(_))).then_some(path.len()); }
+            if inner.iter().any(|d| d.name == "alias") { level.alias_len = (!matches!(kind, Match::Regex(_) | Match::Predicate(_))).then_some(path.len()); }
             let name = path.clone();
-            let around = match &kind { Match::Exact => Kind::Exact, Match::Named => Kind::Named, Match::Regex(_) => Kind::Regex, _ => Kind::Prefix };
+            let around = match &kind { Match::Exact => Kind::Exact, Match::Named => Kind::Named, Match::Regex(_) => Kind::Regex, Match::Predicate(_) => Kind::Predicate, _ => Kind::Prefix };
             let index = out.len();
             out.push(ReadLocation { kind, path, level: level.clone(), auto_redirect, children: Vec::new(), at: d.at.clone(), args: d.args.clone() });
             out[index].children = self.locations(inner, Some((around, &name)), &level, out)?;

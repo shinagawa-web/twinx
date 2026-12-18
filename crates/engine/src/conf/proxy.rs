@@ -103,7 +103,8 @@ impl Builder<'_> {
                     self.note(&d.at, format!("host \"{name}\" not resolved"));
                 }
                 if proxy.uri.is_some() && (self.location_no_uri || ctx == LIF || ctx == LMT) {
-                    return Err(at("\"proxy_pass\" cannot have URI part in location given by regular expression, or inside named location, or inside \"if\" statement, or inside \"limit_except\" block".into()));
+                    let predicate = if crate::nginx_version::since("1.31") { "or inside predicate location, " } else { "" };
+                    return Err(at(format!("\"proxy_pass\" cannot have URI part in location given by regular expression, {predicate}or inside named location, or inside \"if\" statement, or inside \"limit_except\" block")));
                 }
                 level.pass_facts = Some(PassFacts::of(&proxy));
                 level.proxy_id = Some(std::ptr::from_ref(d) as usize);

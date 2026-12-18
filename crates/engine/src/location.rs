@@ -29,6 +29,7 @@ pub enum Match {
     NoRegex,
     Regex(BytesRegex),
     Named,
+    Predicate(Template),
 }
 
 pub fn try_files(names: &Names, args: &[String]) -> Result<TryFiles, String> {
@@ -51,7 +52,7 @@ pub fn location(args: &[String]) -> Result<(Match, String), String> {
         _ => {
             let plain = [("", Match::Prefix), ("=", Match::Exact), ("^~", Match::NoRegex)].into_iter().find(|k| k.0 == modifier);
             let kind = plain.ok_or_else(|| format!("invalid location modifier \"{modifier}\""))?.1;
-            if modifier.is_empty() && path.starts_with('@') { Match::Named } else { kind }
+            if modifier.is_empty() && path.starts_with('@') { Match::Named } else if modifier.is_empty() && path.starts_with('$') && crate::nginx_version::since("1.31") { Match::Predicate(crate::template::Template(Vec::new())) } else { kind }
         }
     };
     Ok((kind, path.clone()))

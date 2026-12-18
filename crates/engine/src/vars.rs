@@ -48,6 +48,11 @@ fn unknown(analyzing: bool, names: Option<&Names>, name: &str) -> Result<Var, St
     Ok(Var::Unprovided(name.to_string()))
 }
 
+pub fn var_in(names: &Names, name: &str) -> Result<Var, String> {
+    if name.is_empty() { return Err("invalid variable name \"$\"".into()); }
+    Var::named_in(names, name).map_or_else(|| unknown(names.analyzing, Some(names), name), Ok)
+}
+
 pub fn builtin_in(names: &Names, name: &str) -> bool {
     !matches!(Var::named_in(names, name), None | Some(Var::User(_)))
 }
