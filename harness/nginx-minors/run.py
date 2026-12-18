@@ -68,7 +68,8 @@ def main():
                 failures.append(f"{name} at {minor} ({image}): {why}\n  nginx: {nginx_said or nginx_out.strip()}\n  twinx: {twinx_said}")
             elif expected and not why:
                 failures.append(f"{name} at {minor} ({image}): nginx and twinx agree now; remove {minor} from differs")
-            print(f"{'DIFF' if why else 'same'}{' (expected)' if why and expected else ''}  {minor}  {name}")
+            said = next((line.split("] ", 1)[-1] for line in nginx_out.splitlines() if "[warn]" in line or "[emerg]" in line), "")
+            print(f"{'DIFF' if why else 'same'}{' (expected)' if why and expected else ''}  {minor}  {name}  {said}".rstrip())
     if failures:
         print("\n" + "\n".join(failures))
         sys.exit(1)
