@@ -1034,6 +1034,19 @@ mod tests {
     }
 
     #[test]
+    fn stream_certificates_are_read_without_listen_ssl_from_1_25() {
+        let conf = |listen: &str| format!(r#"{{"nginx.conf":"events {{}}\nstream {{\nserver {{\nlisten {listen};\nssl_certificate a.crt;\nssl_certificate_key a.key;\nproxy_pass 127.0.0.1:9001;\n}}\n}}\n"}}"#);
+        let at = |minor: &str, listen: &str| at_nginx(Some(minor), check_failed, || check_json_with(&conf(listen), "nginx.conf", true));
+        for minor in ["1.24", "1.25", "1.27"] {
+            assert!(at(minor, "9443 ssl").contains("BIO_new_file() failed"), "{minor}");
+        }
+        assert!(at("1.24", "9000").contains(r#""refused":false"#));
+        for minor in ["1.25", "1.27"] {
+            assert!(at(minor, "9000").contains("BIO_new_file() failed"), "{minor}");
+        }
+    }
+
+    #[test]
     fn warnings_ignored_parameters_and_conflicts_have_their_own_fields() {
         let text = "server {\nlisten a.example:80 http2 accept_filter=x;\nserver_name n;\n}\nserver {\nlisten a.example:80;\nserver_name n;\n}\n";
         assert_eq!(checked(text), concat!(
