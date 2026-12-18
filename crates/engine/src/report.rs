@@ -468,6 +468,11 @@ mod tests {
         let report = crate::nginx_version::with(at("1.24"), || checked(twice, Vec::new()));
         assert_eq!(report.error, Some(said("duplicate \"127.0.0.1:9000\" address and port pair", "/c/t.conf", 7)));
         assert!(report.warnings.is_empty());
+        let same = "stream {\nserver {\nlisten 127.0.0.1:9000;\nlisten 127.0.0.1:9000;\nreturn a;\n}\n}\n";
+        let report = crate::nginx_version::with(at("1.25"), || checked(same, Vec::new()));
+        assert_eq!(report.error, Some(said("a duplicate listen 127.0.0.1:9000", "/c/t.conf", 4)));
+        let report = crate::nginx_version::with(at("1.24"), || checked(same, Vec::new()));
+        assert_eq!(report.error, Some(said("duplicate \"127.0.0.1:9000\" address and port pair", "/c/t.conf", 4)));
         let bare = "stream {\nserver {\nlisten 127.0.0.1:9000;\n}\n}\n";
         let report = crate::nginx_version::with(at("1.26"), || checked(bare, Vec::new()));
         assert_eq!(report.error, Some(said("no handler for server", "/c/t.conf", 2)));

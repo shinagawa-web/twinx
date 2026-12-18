@@ -115,7 +115,7 @@ fn unix_sockets_are_listened_on_and_passed_to() {
     assert_eq!(c.stream[1].pass, Some(b));
     assert_eq!((c.servers[0].listen.clone(), c.servers[0].proxy_protocol.clone()), (vec![h], vec![h]));
     assert!(c.servers[0].level.real_ip_from.iter().any(|n| n.holds(crate::geo::mapped(crate::unix::PEER.ip()))));
-    assert_eq!(build_text("stream { server { listen unix:/tmp/d.sock; listen unix:/tmp/d.sock; return x; } }").unwrap_err(), "duplicate \"unix:/tmp/d.sock\" address and port pair in t.conf:1");
+    assert_eq!(build_text("stream { server { listen unix:/tmp/d.sock; listen unix:/tmp/d.sock; return x; } }").unwrap_err(), "a duplicate listen unix:/tmp/d.sock in t.conf:1");
     assert_eq!(build_text("http { server { listen unix:/tmp/d.sock; listen unix:/tmp/d.sock; } }").unwrap_err(), "a duplicate listen unix:/tmp/d.sock in t.conf:1");
 }
 

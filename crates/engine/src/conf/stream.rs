@@ -438,6 +438,7 @@ pub fn stream_server(host: &dyn Host, d: &Directive, defaults: &HashSet<Socket>,
         for a in e.args[1..].iter().filter(|a| a.starts_with("accept_filter=")) { ignored.push(format!("accept filters \"{a}\" are not supported on this platform, ignored in {}", e.at)) }
         if params != Listening::default() { if udp { server.udp_sockets.push((addr.clone(), params)) } else { server.sockets.push((addr.clone(), params)) } }
         let socket = (addr.clone(), udp);
+        if seen.contains(&socket) && since("1.25") { return Err(format!("a duplicate listen {} in {}", shown(host, &e.args[0], &addr), e.at)) }
         if seen.contains(&socket) || before("1.25") && listened.contains_key(&socket) { return Err(format!("duplicate \"{}\" address and port pair in {}", shown(host, &e.args[0], &addr), e.at)) }
         let set = e.args[1..].iter().any(|p| !["default_server", "udp", "ssl", "proxy_protocol"].contains(&p.as_str()));
         if set && listened.get(&socket).is_some_and(|g| g.set) { return Err(format!("duplicate listen options for {} in {}", shown(host, &e.args[0], &addr), e.at)) }

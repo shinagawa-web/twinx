@@ -277,10 +277,10 @@ fn stream_servers_pass_connections_on() {
     let c = build_text("stream { server { listen 127.0.0.1:9000 udp rcvbuf=64k sndbuf=32k reuseport; proxy_pass 127.0.0.1:1; } }").unwrap();
     assert_eq!(c.stream[0].udp_sockets[0].1.buffers, [Some(65536), Some(32768)]);
     assert!(c.stream[0].udp_sockets[0].1.reuseport);
-    assert_eq!(err("stream { server { listen 127.0.0.1:9000 udp; listen 127.0.0.1:9000 udp; proxy_pass 127.0.0.1:1; } }"), "duplicate \"127.0.0.1:9000\" address and port pair in t.conf:1");
+    assert_eq!(err("stream { server { listen 127.0.0.1:9000 udp; listen 127.0.0.1:9000 udp; proxy_pass 127.0.0.1:1; } }"), "a duplicate listen 127.0.0.1:9000 in t.conf:1");
     assert_eq!(err("stream { server { listen 127.0.0.1:9000; return $ssl_curve; } }"), "the value of $ssl_curve is not known: twinx does not provide it in t.conf:1");
     assert_eq!(err("stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; userid_p3p x; } }"), "\"userid_p3p\" directive is not allowed here in t.conf:1");
-    assert_eq!(err("stream { server { listen 127.0.0.1:9000; listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; } }"), "duplicate \"127.0.0.1:9000\" address and port pair in t.conf:1");
+    assert_eq!(err("stream { server { listen 127.0.0.1:9000; listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; } }"), "a duplicate listen 127.0.0.1:9000 in t.conf:1");
 }
 
 #[test]
