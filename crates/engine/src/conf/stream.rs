@@ -409,7 +409,7 @@ pub struct StreamLogs {
 }
 
 fn stream_tls_conflict(tls: &StreamTls) -> Option<(ssl::Conflict, String)> {
-    if [1, 2].contains(&tls.verify) && tls.client_certificate.is_none() && tls.trusted_certificate.is_none() { return Some((ssl::Conflict::Verify, "no ssl_client_certificate or ssl_trusted_certificate for ssl_verify_client".into())) }
+    if let Some(e) = ssl::verify_client_missing_ca(tls.verify, tls.client_certificate.is_some(), tls.trusted_certificate.is_some()) { return Some((ssl::Conflict::Verify, e.into())) }
     if tls.ocsp.is_some() && tls.verify == 3 { return Some((ssl::Conflict::Ocsp, "\"ssl_ocsp\" is incompatible with \"ssl_verify_client optional_no_ca\"".into())) }
     if let Some(url) = tls.ocsp_responder.as_ref().filter(|u| tls.ocsp.is_some() && !u.starts_with("http://")) { return Some((ssl::Conflict::Ocsp, format!("invalid URL prefix in OCSP responder \"{url}\" in resolver"))) }
     (tls.stapling.0 && tls.compress).then(|| (ssl::Conflict::Stapling, "\"ssl_stapling\" is incompatible with \"ssl_certificate_compression\"".into()))

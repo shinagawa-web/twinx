@@ -104,6 +104,12 @@ pub fn verify_client(value: &str) -> Result<u8, String> {
     crate::units::word(value, &[("off", 0), ("on", 1), ("optional", 2), ("optional_no_ca", 3)])
 }
 
+pub fn verify_client_missing_ca(verify: u8, client: bool, trusted: bool) -> Option<&'static str> {
+    if !(1..=2).contains(&verify) || client { return None }
+    if crate::nginx_version::before("1.27") { return Some("no ssl_client_certificate for ssl_verify_client") }
+    (!trusted).then_some("no ssl_client_certificate or ssl_trusted_certificate for ssl_verify_client")
+}
+
 pub fn ssl_to(name: &str) -> Option<(usize, &str)> {
     const NAMES: [&str; 14] = ["session_reuse", "certificate", "certificate_key", "certificate_cache", "password_file", "verify", "trusted_certificate", "crl", "verify_depth", "name", "server_name", "protocols", "ciphers", "conf_command"];
     let (module, rest) = ["proxy_ssl_", "grpc_ssl_", "uwsgi_ssl_"].iter().enumerate().find_map(|(i, p)| name.strip_prefix(p).map(|r| (i, r)))?;

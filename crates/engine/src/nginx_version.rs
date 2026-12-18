@@ -173,4 +173,14 @@ mod tests {
         with(at("1.18"), || assert_eq!(chosen().minor, "1.18"));
         assert_eq!(chosen().minor, "1.30");
     }
+
+    #[test]
+    fn ssl_verify_client_accepts_trusted_certificate_alone_from_1_27() {
+        use crate::conf::ssl::verify_client_missing_ca as missing;
+        assert_eq!(with(at("1.26"), || missing(1, false, true)), Some("no ssl_client_certificate for ssl_verify_client"));
+        assert_eq!(with(at("1.26"), || missing(3, false, false)), None);
+        assert_eq!(with(at("1.27"), || missing(1, false, true)), None);
+        assert_eq!(with(at("1.27"), || missing(2, false, false)), Some("no ssl_client_certificate or ssl_trusted_certificate for ssl_verify_client"));
+        assert_eq!(missing(1, true, false), None);
+    }
 }

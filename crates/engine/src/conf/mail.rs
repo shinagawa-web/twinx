@@ -109,7 +109,7 @@ impl Builder<'_> {
                     if !self.analysis { return Err(format!("{what} in {at}")) }
                     self.note_refusal(at, what.clone(), what, all_read)
                 }
-                if keyless.is_none() && [1, 2].contains(&l.verify) && l.client_certificate.is_none() && l.trusted_certificate.is_none() { return Err("no ssl_client_certificate or ssl_trusted_certificate for ssl_verify_client".into()) }
+                if let Some(e) = keyless.is_none().then(|| super::ssl::verify_client_missing_ca(l.verify, l.client_certificate.is_some(), l.trusted_certificate.is_some())).flatten() { return Err(e.into()) }
             }
             if !l.certificates.is_empty() && (ssl_at.is_some() || starttls.is_some()) && (!self.analysis || self.loading) {
                 let keys = &l.keys;
