@@ -111,8 +111,13 @@ impl Builder<'_> {
         if let Some(cert) = l.ssl_certificate.get(l.ssl_certificate_key.len()).filter(|_| !ssl_on && (!self.analysis || self.all_read(&[Context::Http, Context::HttpServer]))) {
             return Err(format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", cert.strip_prefix(self.prefix).unwrap_or(cert).display()));
         }
+        let reads_files = self.analysis && !self.loading && !self.host.files().complete();
+        let mut missing_ca = None;
         if !l.ssl_certificate.is_empty() || l.ssl_reject_handshake {
-            if let Some(e) = ssl::verify_client_missing_ca(l.ssl_verify_client, l.ssl_client_certificate.is_some(), l.ssl_trusted_certificate.is_some()) { return Err(e.into()) }
+            missing_ca = ssl::verify_client_missing_ca(l.ssl_verify_client, l.ssl_client_certificate.is_some(), l.ssl_trusted_certificate.is_some());
+            if let Some(e) = missing_ca.filter(|_| !reads_files) { return Err(e.into()) }
+        }
+        if missing_ca.is_none() && (!l.ssl_certificate.is_empty() || l.ssl_reject_handshake) {
             if l.ssl_ocsp.is_some() && l.ssl_verify_client == 3 { return Err("\"ssl_ocsp\" is incompatible with \"ssl_verify_client optional_no_ca\"".into()) }
             if let Some(url) = l.ssl_ocsp_responder.as_ref().filter(|u| l.ssl_ocsp.is_some() && !u.starts_with("http://")) { return Err(format!("invalid URL prefix in OCSP responder \"{url}\" in resolver")) }
         }
@@ -133,7 +138,7 @@ impl Builder<'_> {
         let options = ssl::ServerOptions { verify: l.ssl_verify_client > 0, sessions: l.ssl_sessions.clone(), compress: l.ssl_certificate_compression, ciphers: l.ssl_ciphers.as_ref().map(|c| c.0.clone()), protocols: l.ssl_protocols, prefer: l.ssl_prefer_server_ciphers, curves: l.ssl_ecdh_curve.clone(), crl: l.ssl_crl.clone(), depth: l.ssl_verify_depth, ocsp: l.ssl_ocsp.map(|leaf| crate::tls::Ocsp { leaf, responder: l.ssl_ocsp_responder.clone(), cache: l.ssl_ocsp_cache.clone() }), ticket_keys: l.ssl_session_ticket_key.clone(), stapling: l.ssl_stapling.then(|| crate::tls::Stapling { verify: l.ssl_stapling_verify, responder: l.ssl_stapling_responder.clone(), file: l.ssl_stapling_file.clone() }), client_ca: l.ssl_client_certificate.clone() };
         let strict = !l.ssl_certificate.is_empty() || l.ssl_reject_handshake;
         if self.analysis && !self.loading {
-            if let Err(e) = conf_commands("ssl_conf_command", &l.ssl_conf_command, &mut { l.ssl_protocols }) { if strict { return Err(e) } }
+            if let Err(e) = conf_commands("ssl_conf_command", &l.ssl_conf_command, &mut { l.ssl_protocols }) { if strict && missing_ca.is_none() { return Err(e) } }
             use crate::tls_files::Kind;
             let given = |name: &str| block.iter().rfind(|d| d.name == name).map_or(at, |d| d.at.as_str()).to_string();
             let mut files = Vec::new();
@@ -142,7 +147,13 @@ impl Builder<'_> {
                     files.extend([(Kind::Certificate, cert.clone(), given("ssl_certificate")), (Kind::Key, key.clone(), given("ssl_certificate_key"))]);
                 }
             }
-            if strict {
+            if let Some(e) = missing_ca {
+                if !files.is_empty() {
+                    let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), files: std::mem::take(&mut files) };
+                    self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::TlsFiles(load)));
+                }
+                self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::Tls(ssl::Load::Refused { error: e.into() })));
+            } else if strict {
                 let cas = [(Kind::Client, client_ca), (Kind::Trusted, l.ssl_trusted_certificate.as_ref()), (Kind::Crl, l.ssl_crl.as_ref())];
                 files.extend(cas.into_iter().filter_map(|(kind, path)| path.map(|p| (kind, p.clone(), given(kind.directive())))));
                 files.extend(l.ssl_dhparam.iter().map(|f| (Kind::Dhparam, f.clone(), given("ssl_dhparam"))));

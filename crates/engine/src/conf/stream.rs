@@ -727,18 +727,22 @@ impl Builder<'_> {
                 }
             }
             let conflict = stream_tls_conflict(&level.tls).filter(|_| used);
-            if let Some((_, error)) = conflict.clone().filter(|_| self.analysis && !self.loading) { self.stream_tls(ssl::Load::Refused { error }) }
-            if used && self.analysis && !self.loading { self.stream_tls(ssl::Load::Commands { commands: level.tls.conf_commands.clone(), protocols: level.tls.protocols }) }
-            if used && self.analysis && !self.loading && !self.host.files().complete() {
-                use crate::tls_files::Kind;
-                let given = |name: &str| inner.iter().rfind(|e| e.name == name).or_else(|| block.iter().rfind(|e| e.name == name)).map_or(d.at.as_str(), |e| e.at.as_str()).to_string();
-                let mut files = Vec::new();
-                let tls = &level.tls;
-                if !tls.certificates.iter().chain(&tls.keys).any(|f| f.to_string_lossy().contains('$')) {
-                    for (cert, key) in tls.certificates.iter().zip(&tls.keys) {
-                        files.extend([(Kind::Certificate, cert.clone(), given("ssl_certificate")), (Kind::Key, key.clone(), given("ssl_certificate_key"))]);
-                    }
+            let reads_files = used && self.analysis && !self.loading && !self.host.files().complete();
+            let given = |name: &str| inner.iter().rfind(|e| e.name == name).or_else(|| block.iter().rfind(|e| e.name == name)).map_or(d.at.as_str(), |e| e.at.as_str()).to_string();
+            let mut files = Vec::new();
+            if reads_files && !level.tls.certificates.iter().chain(&level.tls.keys).any(|f| f.to_string_lossy().contains('$')) {
+                for (cert, key) in level.tls.certificates.iter().zip(&level.tls.keys) {
+                    files.extend([(crate::tls_files::Kind::Certificate, cert.clone(), given("ssl_certificate")), (crate::tls_files::Kind::Key, key.clone(), given("ssl_certificate_key"))]);
                 }
+            }
+            if let Some((kind, error)) = conflict.clone().filter(|_| self.analysis && !self.loading) {
+                if matches!(kind, ssl::Conflict::Verify) && !files.is_empty() { self.stream_tls_files(crate::tls_files::Load { prefix: self.prefix.to_path_buf(), files: std::mem::take(&mut files) }) }
+                self.stream_tls(ssl::Load::Refused { error })
+            }
+            if used && self.analysis && !self.loading { self.stream_tls(ssl::Load::Commands { commands: level.tls.conf_commands.clone(), protocols: level.tls.protocols }) }
+            if reads_files {
+                use crate::tls_files::Kind;
+                let tls = &level.tls;
                 let trust_files = tls.verify > 0 || crate::nginx_version::since("1.27");
                 let cas = [(Kind::Client, tls.client_certificate.as_ref().filter(|_| tls.verify > 0)), (Kind::Trusted, tls.trusted_certificate.as_ref().filter(|_| trust_files)), (Kind::Crl, tls.crl.as_ref().filter(|_| trust_files))];
                 files.extend(cas.into_iter().filter_map(|(kind, path)| path.map(|p| (kind, p.clone(), given(kind.directive())))));
