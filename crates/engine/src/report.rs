@@ -387,9 +387,9 @@ mod tests {
         let multipath = "server {\nlisten 127.0.0.1:8080 multipath;\n}\n";
         assert_eq!(checked_at("1.28", multipath).error, Some(said("invalid parameter \"multipath\"", "/c/t.conf", 2)));
         assert_eq!(checked_at("1.29", multipath).error, None);
-        let redefined = "server {\nlisten 127.0.0.1:8080 proxy_protocol;\n}\nserver {\nlisten 127.0.0.1:8080;\n}\n";
+        let redefined = "server {\nlisten 127.0.0.1:8080 proxy_protocol;\nserver_name a;\n}\nserver {\nlisten 127.0.0.1:8080 backlog=10;\nserver_name b;\n}\n";
         assert_eq!(checked_at("1.22", redefined).warnings, []);
-        assert_eq!(checked_at("1.23", redefined).warnings, [said("protocol options redefined for 127.0.0.1:8080", "/c/t.conf", 5)]);
+        assert_eq!(checked_at("1.23", redefined).warnings, [said("protocol options redefined for 127.0.0.1:8080", "/c/t.conf", 6)]);
     }
 
     #[test]
