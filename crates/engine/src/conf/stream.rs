@@ -736,7 +736,7 @@ impl Builder<'_> {
                 }
             }
             if let Some((kind, error)) = conflict.clone().filter(|_| self.analysis && !self.loading) {
-                if matches!(kind, ssl::Conflict::Verify) && !files.is_empty() { self.stream_tls_files(crate::tls_files::Load { prefix: self.prefix.to_path_buf(), files: std::mem::take(&mut files) }) }
+                if matches!(kind, ssl::Conflict::Verify) && !files.is_empty() { self.stream_tls_files(crate::tls_files::Load { prefix: self.prefix.to_path_buf(), files: std::mem::take(&mut files), passwords: level.tls.password_file.is_some() }) }
                 self.stream_tls(ssl::Load::Refused { error })
             }
             if used && self.analysis && !self.loading { self.stream_tls(ssl::Load::Commands { commands: level.tls.conf_commands.clone(), protocols: level.tls.protocols }) }

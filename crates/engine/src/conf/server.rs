@@ -149,7 +149,7 @@ impl Builder<'_> {
             }
             if let Some(e) = missing_ca {
                 if !files.is_empty() {
-                    let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), files: std::mem::take(&mut files) };
+                    let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), files: std::mem::take(&mut files), passwords: l.ssl_password_file.is_some() };
                     self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::TlsFiles(load)));
                 }
                 self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::Tls(ssl::Load::Refused { error: e.into() })));
