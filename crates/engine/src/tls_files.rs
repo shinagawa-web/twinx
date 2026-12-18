@@ -123,7 +123,7 @@ impl Load {
         };
         if let Some(e) = pem(kind, &bytes) { return Err(format!("cannot load {} \"{shown}\": {} failed (SSL: {e})", kind.what(), kind.reader())) }
         if kind == Kind::Certificate {
-            if self.module.is_empty() && let Some((call, e)) = crate::tls_keys::weak_certificate(&bytes) { return Err(format!("{call}(\"{shown}\") failed (SSL: {e})")) }
+            if let Some((call, e)) = crate::tls_keys::weak_certificate(&bytes) { return Err(format!("{call}(\"{shown}\") failed (SSL: {e})")) }
             *cert = Some(bytes);
             return Ok(true);
         }
