@@ -1,0 +1,9 @@
+conf = '''
+events { }
+stream {
+    server {
+        listen 9000 setfib=1;
+        return a;
+    }
+}
+'''
