@@ -3,13 +3,11 @@ name: codeql
 on:
   push:
     branches: [main]
-  pull_request:
-    branches: [main]
   schedule:
     - cron: "23 4 * * 1"
 
 concurrency:
-  group: codeql-${{ github.event.pull_request.number || github.run_id }}
+  group: codeql-main
   cancel-in-progress: true
 
 permissions:
