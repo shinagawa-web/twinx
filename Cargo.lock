@@ -62,6 +62,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "aria"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9bec52899928da457033f0a6ea707bd11a16f5642ef91ddfcd809cd30f824536"
+dependencies = [
+ "cipher 0.5.2",
+]
+
+[[package]]
 name = "asn1-rs"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -188,6 +197,15 @@ name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
+
+[[package]]
+name = "camellia"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3ed33f9863ee76491bbe0d7e16a225c694d8525287e320dc7fbe71ee212254c"
+dependencies = [
+ "cipher 0.5.2",
+]
 
 [[package]]
 name = "cbc"
@@ -1659,6 +1677,8 @@ name = "twinx-engine"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "aria",
+ "camellia",
  "cbc",
  "des",
  "ed25519-dalek",
