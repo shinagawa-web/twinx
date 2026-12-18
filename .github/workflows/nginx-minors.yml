@@ -2,7 +2,7 @@ name: nginx-minors
 
 on:
   push:
-    branches: [main, per-minor-harness]
+    branches: [main]
     paths:
       - crates/engine/**
       - crates/engine-wasm/**
