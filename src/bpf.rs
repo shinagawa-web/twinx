@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
-static GROUPS: std::sync::Mutex<Vec<(SocketAddr, OwnedFd)>> = std::sync::Mutex::new(Vec::new());
+static GROUPS: std::sync::Mutex<Vec<(SocketAddr, OwnedFd, OwnedFd)>> = std::sync::Mutex::new(Vec::new());
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -29,6 +29,7 @@ impl Insn {
 const BPF_MAP_CREATE: libc::c_long = 0;
 const BPF_MAP_UPDATE_ELEM: libc::c_long = 2;
 const BPF_PROG_LOAD: libc::c_long = 5;
+const BPF_MAP_TYPE_ARRAY: u32 = 2;
 const BPF_MAP_TYPE_SOCKHASH: u32 = 18;
 const BPF_PROG_TYPE_SK_REUSEPORT: u32 = 21;
 const BPF_ANY: u64 = 0;
@@ -37,73 +38,190 @@ const LICENSE: &[u8] = b"BSD\0";
 
 pub(crate) const SOCKMAP: &str = "ngx_quic_sockmap";
 
-pub(crate) const RELOCS: &[(&str, usize)] = &[(SOCKMAP, 59)];
+pub(crate) const COUNTS: &str = "ngx_quic_worker_counts";
 
-pub(crate) const PROGRAM: [Insn; 65] = [
-    insn(0x79, 2, 1, 0, 0),
-    insn(0x79, 3, 1, 8, 0),
-    insn(0xbf, 6, 2, 0, 0),
-    insn(0x7, 6, 0, 0, 8),
-    insn(0x2d, 6, 3, 58, 0),
-    insn(0xbf, 4, 2, 0, 0),
-    insn(0x7, 4, 0, 0, 9),
-    insn(0x2d, 4, 3, 55, 0),
-    insn(0xb7, 4, 0, 0, 8),
-    insn(0xb7, 5, 0, 0, 20),
-    insn(0xb7, 0, 0, 0, 9),
-    insn(0x71, 6, 6, 0, 0),
-    insn(0x67, 6, 0, 0, 56),
-    insn(0xc7, 6, 0, 0, 56),
-    insn(0x65, 6, 0, 11, -1),
-    insn(0xbf, 5, 2, 0, 0),
-    insn(0x7, 5, 0, 0, 13),
-    insn(0x2d, 5, 3, 45, 0),
-    insn(0xbf, 4, 2, 0, 0),
-    insn(0x7, 4, 0, 0, 14),
-    insn(0x2d, 4, 3, 42, 0),
-    insn(0xb7, 4, 0, 0, 13),
-    insn(0xb7, 0, 0, 0, 14),
-    insn(0x71, 5, 5, 0, 0),
-    insn(0xb7, 6, 0, 0, 8),
-    insn(0x2d, 6, 5, 37, 0),
-    insn(0xbf, 6, 2, 0, 0),
-    insn(0xf, 6, 0, 0, 0),
-    insn(0xf, 6, 5, 0, 0),
-    insn(0x2d, 6, 3, 33, 0),
-    insn(0xf, 2, 4, 0, 0),
-    insn(0xbf, 4, 2, 0, 0),
-    insn(0x7, 4, 0, 0, 9),
-    insn(0x2d, 4, 3, 29, 0),
-    insn(0x71, 4, 2, 1, 0),
-    insn(0x67, 4, 0, 0, 56),
-    insn(0x71, 3, 2, 2, 0),
-    insn(0x67, 3, 0, 0, 48),
-    insn(0x4f, 3, 4, 0, 0),
-    insn(0x71, 4, 2, 3, 0),
-    insn(0x67, 4, 0, 0, 40),
-    insn(0x4f, 3, 4, 0, 0),
-    insn(0x71, 4, 2, 4, 0),
-    insn(0x67, 4, 0, 0, 32),
-    insn(0x4f, 3, 4, 0, 0),
-    insn(0x71, 4, 2, 5, 0),
-    insn(0x67, 4, 0, 0, 24),
-    insn(0x4f, 3, 4, 0, 0),
-    insn(0x71, 4, 2, 6, 0),
-    insn(0x67, 4, 0, 0, 16),
-    insn(0x4f, 3, 4, 0, 0),
-    insn(0x71, 4, 2, 7, 0),
-    insn(0x67, 4, 0, 0, 8),
-    insn(0x4f, 3, 4, 0, 0),
-    insn(0x71, 2, 2, 8, 0),
-    insn(0x4f, 3, 2, 0, 0),
-    insn(0x7b, 10, 3, -8, 0),
+pub(crate) const RELOCS: &[(&str, usize)] = &[(SOCKMAP, 81), (COUNTS, 97), (COUNTS, 106), (SOCKMAP, 133), (SOCKMAP, 170)];
+
+pub(crate) const PROGRAM: [Insn; 180] = [
+    insn(0xbf, 6, 1, 0, 0),
+    insn(0x79, 9, 6, 8, 0),
+    insn(0x79, 8, 6, 0, 0),
+    insn(0xbf, 1, 8, 0, 0),
+    insn(0x7, 1, 0, 0, 8),
+    insn(0x2d, 9, 1, 11, 0),
     insn(0xbf, 3, 10, 0, 0),
-    insn(0x7, 3, 0, 0, -8),
+    insn(0x7, 3, 0, 0, -17),
+    insn(0xbf, 1, 6, 0, 0),
+    insn(0xb7, 2, 0, 0, 8),
+    insn(0xb7, 4, 0, 0, 1),
+    insn(0x85, 0, 0, 0, 26),
+    insn(0xb7, 7, 0, 0, 0),
+    insn(0x15, 0, 0, 1, 0),
+    insn(0x5, 0, 0, 163, 0),
+    insn(0x71, 1, 10, -17, 0),
+    insn(0x5, 0, 0, 2, 0),
+    insn(0x71, 1, 1, 0, 0),
+    insn(0x73, 10, 1, -17, 0),
+    insn(0xb7, 2, 0, 0, 9),
+    insn(0x67, 1, 0, 0, 56),
+    insn(0xc7, 1, 0, 0, 56),
+    insn(0x65, 1, 0, 18, -1),
+    insn(0xbf, 1, 8, 0, 0),
+    insn(0x7, 1, 0, 0, 13),
+    insn(0x2d, 9, 1, 11, 0),
+    insn(0xbf, 3, 10, 0, 0),
+    insn(0x7, 3, 0, 0, -17),
+    insn(0xbf, 1, 6, 0, 0),
+    insn(0xb7, 2, 0, 0, 13),
+    insn(0xb7, 4, 0, 0, 1),
+    insn(0x85, 0, 0, 0, 26),
+    insn(0xb7, 7, 0, 0, 0),
+    insn(0x15, 0, 0, 1, 0),
+    insn(0x5, 0, 0, 143, 0),
+    insn(0x71, 1, 10, -17, 0),
+    insn(0x5, 0, 0, 2, 0),
+    insn(0x71, 1, 1, 0, 0),
+    insn(0x73, 10, 1, -17, 0),
+    insn(0xb7, 2, 0, 0, 14),
+    insn(0x55, 1, 0, 52, 20),
+    insn(0xf, 8, 2, 0, 0),
+    insn(0xbf, 1, 8, 0, 0),
+    insn(0x7, 1, 0, 0, 20),
+    insn(0x3d, 9, 1, 8, 0),
+    insn(0xbf, 8, 10, 0, 0),
+    insn(0x7, 8, 0, 0, -37),
+    insn(0xbf, 1, 6, 0, 0),
+    insn(0xbf, 3, 8, 0, 0),
+    insn(0xb7, 4, 0, 0, 20),
+    insn(0x85, 0, 0, 0, 26),
+    insn(0xb7, 7, 0, 0, 0),
+    insn(0x55, 0, 0, 125, 0),
+    insn(0x71, 1, 8, 1, 0),
+    insn(0x67, 1, 0, 0, 48),
+    insn(0x71, 2, 8, 0, 0),
+    insn(0xbf, 3, 2, 0, 0),
+    insn(0x67, 3, 0, 0, 56),
+    insn(0x4f, 1, 3, 0, 0),
+    insn(0x71, 3, 8, 2, 0),
+    insn(0x67, 3, 0, 0, 40),
+    insn(0x4f, 1, 3, 0, 0),
+    insn(0x71, 3, 8, 3, 0),
+    insn(0x67, 3, 0, 0, 32),
+    insn(0x4f, 1, 3, 0, 0),
+    insn(0x71, 3, 8, 4, 0),
+    insn(0x67, 3, 0, 0, 24),
+    insn(0x4f, 1, 3, 0, 0),
+    insn(0x71, 3, 8, 5, 0),
+    insn(0x67, 3, 0, 0, 16),
+    insn(0x4f, 1, 3, 0, 0),
+    insn(0x71, 3, 8, 7, 0),
+    insn(0x4f, 1, 3, 0, 0),
+    insn(0x71, 3, 8, 6, 0),
+    insn(0x67, 3, 0, 0, 8),
+    insn(0x4f, 1, 3, 0, 0),
+    insn(0x7b, 10, 1, -16, 0),
+    insn(0x15, 2, 0, 15, 255),
+    insn(0xbf, 3, 10, 0, 0),
+    insn(0x7, 3, 0, 0, -16),
+    insn(0xbf, 1, 6, 0, 0),
     insn(0x18, 2, 0, 0, 0),
     insn(0x0, 0, 0, 0, 0),
     insn(0xb7, 4, 0, 0, 0),
     insn(0x85, 0, 0, 0, 82),
-    insn(0xb7, 0, 0, 0, 1),
+    insn(0xb7, 7, 0, 0, 1),
+    insn(0x67, 0, 0, 0, 32),
+    insn(0x77, 0, 0, 0, 32),
+    insn(0x15, 0, 0, 89, 0),
+    insn(0x18, 1, 0, 0, -2),
+    insn(0x0, 0, 0, 0, 0),
+    insn(0x1d, 0, 1, 1, 0),
+    insn(0x5, 0, 0, 84, 0),
+    insn(0xb7, 7, 0, 0, 0),
+    insn(0x63, 10, 7, -4, 0),
+    insn(0xbf, 2, 10, 0, 0),
+    insn(0x7, 2, 0, 0, -4),
+    insn(0x18, 1, 0, 0, 0),
+    insn(0x0, 0, 0, 0, 0),
+    insn(0x85, 0, 0, 0, 1),
+    insn(0xbf, 8, 0, 0, 0),
+    insn(0x15, 8, 0, 76, 0),
+    insn(0xb7, 1, 0, 0, 1),
+    insn(0x63, 10, 1, -4, 0),
+    insn(0xbf, 2, 10, 0, 0),
+    insn(0x7, 2, 0, 0, -4),
+    insn(0x18, 1, 0, 0, 0),
+    insn(0x0, 0, 0, 0, 0),
+    insn(0x85, 0, 0, 0, 1),
+    insn(0x15, 0, 0, 68, 0),
+    insn(0x61, 1, 0, 0, 0),
+    insn(0x61, 9, 8, 0, 0),
+    insn(0x2d, 9, 1, 1, 0),
+    insn(0xbf, 9, 1, 0, 0),
+    insn(0x15, 9, 0, 63, 0),
+    insn(0xbf, 1, 9, 0, 0),
+    insn(0x67, 1, 0, 0, 32),
+    insn(0x77, 1, 0, 0, 32),
+    insn(0xbf, 7, 0, 0, 0),
+    insn(0x61, 2, 6, 32, 0),
+    insn(0x9f, 2, 1, 0, 0),
+    insn(0x67, 2, 0, 0, 32),
+    insn(0xc7, 2, 0, 0, 32),
+    insn(0x18, 1, 0, 0, -1),
+    insn(0x0, 0, 0, 0, 65535),
+    insn(0x5f, 2, 1, 0, 0),
+    insn(0x18, 1, 0, 0, 0),
+    insn(0x0, 0, 0, 0, -16777216),
+    insn(0x4f, 2, 1, 0, 0),
+    insn(0x7b, 10, 2, -16, 0),
+    insn(0xbf, 3, 10, 0, 0),
+    insn(0x7, 3, 0, 0, -16),
+    insn(0xbf, 1, 6, 0, 0),
+    insn(0x18, 2, 0, 0, 0),
+    insn(0x0, 0, 0, 0, 0),
+    insn(0xb7, 4, 0, 0, 0),
+    insn(0x85, 0, 0, 0, 82),
+    insn(0xbf, 2, 7, 0, 0),
+    insn(0xb7, 7, 0, 0, 1),
+    insn(0x67, 0, 0, 0, 32),
+    insn(0x77, 0, 0, 0, 32),
+    insn(0x15, 0, 0, 36, 0),
+    insn(0x18, 1, 0, 0, -2),
+    insn(0x0, 0, 0, 0, 0),
+    insn(0x1d, 0, 1, 1, 0),
+    insn(0x5, 0, 0, 31, 0),
+    insn(0x61, 1, 8, 0, 0),
+    insn(0x61, 2, 2, 0, 0),
+    insn(0x2d, 2, 1, 1, 0),
+    insn(0xbf, 1, 2, 0, 0),
+    insn(0x15, 1, 0, 26, 0),
+    insn(0x67, 9, 0, 0, 32),
+    insn(0x77, 9, 0, 0, 32),
+    insn(0x67, 1, 0, 0, 32),
+    insn(0x77, 1, 0, 0, 32),
+    insn(0x1d, 1, 9, 21, 0),
+    insn(0x61, 2, 6, 32, 0),
+    insn(0x9f, 2, 1, 0, 0),
+    insn(0x67, 2, 0, 0, 32),
+    insn(0xc7, 2, 0, 0, 32),
+    insn(0x18, 1, 0, 0, -1),
+    insn(0x0, 0, 0, 0, 65535),
+    insn(0x5f, 2, 1, 0, 0),
+    insn(0x18, 1, 0, 0, 0),
+    insn(0x0, 0, 0, 0, -16777216),
+    insn(0x4f, 2, 1, 0, 0),
+    insn(0x7b, 10, 2, -16, 0),
+    insn(0xbf, 3, 10, 0, 0),
+    insn(0x7, 3, 0, 0, -16),
+    insn(0xbf, 1, 6, 0, 0),
+    insn(0x18, 2, 0, 0, 0),
+    insn(0x0, 0, 0, 0, 0),
+    insn(0xb7, 4, 0, 0, 0),
+    insn(0x85, 0, 0, 0, 82),
+    insn(0x67, 0, 0, 0, 32),
+    insn(0x77, 0, 0, 0, 32),
+    insn(0x15, 0, 0, 1, 0),
+    insn(0xb7, 7, 0, 0, 0),
+    insn(0xbf, 0, 7, 0, 0),
     insn(0x95, 0, 0, 0, 0),
 ];
 
@@ -148,8 +266,11 @@ fn failed(msg: &str, err: &std::io::Error) -> String {
     format!("{msg} {}", crate::http::os_error(err))
 }
 
-pub(crate) fn link(symbol: &str, fd: RawFd) -> [Insn; 65] {
-    let mut ins = PROGRAM;
+pub(crate) fn link(symbol: &str, fd: RawFd) -> [Insn; 180] {
+    relink(PROGRAM, symbol, fd)
+}
+
+fn relink(mut ins: [Insn; 180], symbol: &str, fd: RawFd) -> [Insn; 180] {
     for &(name, offset) in RELOCS {
         if name == symbol {
             ins[offset].regs = (ins[offset].regs & 0x0f) | (BPF_PSEUDO_MAP_FD << 4);
@@ -159,20 +280,40 @@ pub(crate) fn link(symbol: &str, fd: RawFd) -> [Insn; 65] {
     ins
 }
 
-pub(crate) fn map_create(max_entries: u32) -> Result<OwnedFd, String> {
-    let mut attr = MapCreate { map_type: BPF_MAP_TYPE_SOCKHASH, key_size: 8, value_size: 8, max_entries, map_flags: 0 };
+fn create(map_type: u32, key_size: u32, max_entries: u32) -> Result<OwnedFd, String> {
+    let mut attr = MapCreate { map_type, key_size, value_size: key_size, max_entries, map_flags: 0 };
     let fd = bpf(BPF_MAP_CREATE, &mut attr).map_err(|e| failed("failed to create BPF map", &e))?;
     Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
 }
 
-pub(crate) fn map_update(map: &OwnedFd, cookie: u64, sock: RawFd) -> Result<(), String> {
-    let value = sock as u64;
-    let mut attr = MapElem { map_fd: map.as_raw_fd() as u32, key: &cookie as *const u64 as u64, value: &value as *const u64 as u64, flags: BPF_ANY, ..MapElem::default() };
-    bpf(BPF_MAP_UPDATE_ELEM, &mut attr).map(drop).map_err(|e| failed(&format!("quic bpf failed to update socket map key={cookie:x}"), &e))
+pub(crate) fn map_create(max_entries: u32) -> Result<OwnedFd, String> {
+    create(BPF_MAP_TYPE_SOCKHASH, 8, max_entries)
 }
 
-pub(crate) fn load_program(map: &OwnedFd) -> Result<OwnedFd, String> {
+pub(crate) fn counts_create() -> Result<OwnedFd, String> {
+    create(BPF_MAP_TYPE_ARRAY, 4, 2)
+}
+
+fn set<K, V>(map: &OwnedFd, key: &K, value: &V) -> std::io::Result<()> {
+    let mut attr = MapElem { map_fd: map.as_raw_fd() as u32, key: key as *const K as u64, value: value as *const V as u64, flags: BPF_ANY, ..MapElem::default() };
+    bpf(BPF_MAP_UPDATE_ELEM, &mut attr).map(drop)
+}
+
+pub(crate) fn map_update(map: &OwnedFd, key: u64, sock: RawFd) -> Result<(), String> {
+    set(map, &key, &(sock as u64)).map_err(|e| failed(&format!("quic bpf failed to update socket map key={key:x}"), &e))
+}
+
+pub(crate) fn counts_update(map: &OwnedFd, workers: u32) -> Result<(), String> {
+    (0u32..2).try_for_each(|slot| set(map, &slot, &workers)).map_err(|e| failed("quic bpf failed to update worker_counts map", &e))
+}
+
+pub(crate) const fn listen_key(worker: usize) -> u64 {
+    (0xFF << 56) | (worker as u64 & 0xFFFF_FFFF_FFFF)
+}
+
+pub(crate) fn load_program(map: &OwnedFd, counts: &OwnedFd) -> Result<OwnedFd, String> {
     let ins = link(SOCKMAP, map.as_raw_fd());
+    let ins = relink(ins, COUNTS, counts.as_raw_fd());
     let mut attr = ProgLoad { prog_type: BPF_PROG_TYPE_SK_REUSEPORT, insn_cnt: ins.len() as u32, insns: ins.as_ptr() as u64, license: LICENSE.as_ptr() as u64, ..ProgLoad::default() };
     let fd = bpf(BPF_PROG_LOAD, &mut attr).map_err(|e| failed("failed to load BPF program", &e))?;
     Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
@@ -221,19 +362,26 @@ pub(crate) fn grouped() -> Vec<SocketAddr> {
 }
 
 pub(crate) fn map_size(config: &crate::conf::Config) -> u32 {
-    (config.workers * 4) as u32
+    (config.workers * 32) as u32
 }
 
-fn group(sock: RawFd, size: u32) -> Result<OwnedFd, (&'static str, String)> {
-    let map = map_create(size).map_err(|e| ("alert", e))?;
+fn inheritable(map: &OwnedFd) -> Result<(), (&'static str, String)> {
     let flags = unsafe { libc::fcntl(map.as_raw_fd(), libc::F_GETFD) };
     if flags == -1 { return Err(("emerg", failed("quic bpf getfd failed", &std::io::Error::last_os_error()))) }
     if unsafe { libc::fcntl(map.as_raw_fd(), libc::F_SETFD, flags & !libc::FD_CLOEXEC) } == -1 {
         return Err(("emerg", failed("quic bpf setfd failed", &std::io::Error::last_os_error())))
     }
-    let prog = load_program(&map).map_err(|e| ("alert", e))?;
+    Ok(())
+}
+
+fn group(sock: RawFd, size: u32) -> Result<(OwnedFd, OwnedFd), (&'static str, String)> {
+    let map = map_create(size).map_err(|e| ("alert", e))?;
+    inheritable(&map)?;
+    let counts = counts_create().map_err(|e| ("alert", e))?;
+    inheritable(&counts)?;
+    let prog = load_program(&map, &counts).map_err(|e| ("alert", e))?;
     attach(sock, &prog).map_err(|e| ("emerg", e))?;
-    Ok(map)
+    Ok((map, counts))
 }
 
 fn reuse(map: &OwnedFd) -> Result<OwnedFd, (&'static str, String)> {
@@ -242,19 +390,24 @@ fn reuse(map: &OwnedFd) -> Result<OwnedFd, (&'static str, String)> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-fn update(old: &[(SocketAddr, OwnedFd)], config: &crate::conf::Config, sockets: &[(RawFd, SocketAddr)], groups: &mut Vec<(SocketAddr, OwnedFd)>) -> Result<(), (&'static str, String)> {
+pub(crate) fn keys(cookies: &[u64]) -> Vec<(u64, usize)> {
+    cookies.iter().enumerate().flat_map(|(worker, &cookie)| [(cookie, worker), (listen_key(worker), worker)]).collect()
+}
+
+fn update(old: &[(SocketAddr, OwnedFd, OwnedFd)], config: &crate::conf::Config, sockets: &[(RawFd, SocketAddr)], groups: &mut Vec<(SocketAddr, OwnedFd, OwnedFd)>) -> Result<(), (&'static str, String)> {
     let addrs: Vec<SocketAddr> = old.iter().map(|g| g.0).collect();
     for (addr, source, fds) in plan(config, &addrs, sockets) {
-        let map = match old.iter().find(|g| g.0 == addr).filter(|_| source == Source::Old) {
-            Some(g) => reuse(&g.1)?,
+        let (map, counts) = match old.iter().find(|g| g.0 == addr).filter(|_| source == Source::Old) {
+            Some(g) => (reuse(&g.1)?, reuse(&g.2)?),
             None => group(fds[0], map_size(config))?,
         };
-        groups.push((addr, map));
-        let map = &groups[groups.len() - 1].1;
-        for fd in fds {
-            let key = cookie(fd).map_err(|e| ("emerg", e))?;
-            map_update(map, key, fd).map_err(|e| ("emerg", e))?;
+        groups.push((addr, map, counts));
+        let (_, map, counts) = &groups[groups.len() - 1];
+        let cookies = fds.iter().map(|&fd| cookie(fd).map_err(|e| ("emerg", e))).collect::<Result<Vec<_>, _>>()?;
+        for (key, worker) in keys(&cookies) {
+            map_update(map, key, fds[worker]).map_err(|e| ("emerg", e))?;
         }
+        counts_update(counts, fds.len() as u32).map_err(|e| ("emerg", e))?;
     }
     Ok(())
 }
@@ -274,35 +427,39 @@ fn address(addr: &SocketAddr) -> String {
     }
 }
 
-fn line(maps: &[(RawFd, SocketAddr)]) -> String {
-    maps.iter().map(|(fd, addr)| format!("{fd}#{};", address(addr))).collect()
+fn line(maps: &[(RawFd, RawFd, SocketAddr)]) -> String {
+    maps.iter().map(|(fd, counts, addr)| format!("{fd}#{counts}#{};", address(addr))).collect()
 }
 
 pub(crate) fn export() -> String {
     let groups = GROUPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    line(&groups.iter().map(|g| (g.1.as_raw_fd(), g.0)).collect::<Vec<_>>())
+    line(&groups.iter().map(|g| (g.1.as_raw_fd(), g.2.as_raw_fd(), g.0)).collect::<Vec<_>>())
 }
 
 fn parse_address(text: &str) -> Option<SocketAddr> {
     text.parse().ok().or_else(|| text.strip_prefix('[').and_then(|t| t.strip_suffix(']')).unwrap_or(text).parse().ok().map(|ip| SocketAddr::new(ip, 0)))
 }
 
-pub(crate) fn parse(value: &str) -> Result<Vec<(RawFd, SocketAddr)>, (String, Option<RawFd>)> {
+pub(crate) type Inherited = (RawFd, RawFd, SocketAddr);
+
+pub(crate) fn parse(value: &str) -> Result<Vec<Inherited>, (String, Vec<RawFd>)> {
     let mut maps = Vec::new();
-    let mut fd = None;
+    let mut fds: Vec<RawFd> = Vec::new();
     let mut start = 0;
     for (i, c) in value.char_indices() {
         let part = &value[start..i];
-        match (c, fd) {
-            ('#', None) => {
+        match (c, fds.len()) {
+            ('#', 0 | 1) => {
                 let n = part.bytes().all(|c| c.is_ascii_digit()).then(|| part.parse::<RawFd>().ok()).flatten();
-                fd = Some(n.ok_or_else(|| ("quic bpf failed to parse inherited map fd".to_string(), None))?);
+                let Some(n) = n else { return Err(("quic bpf failed to parse inherited map fd".to_string(), fds)) };
+                fds.push(n);
             }
-            (';', Some(n)) => {
-                maps.push((n, parse_address(part).ok_or_else(|| (format!("quic bpf failed to parse inherited address '{part}'"), Some(n)))?));
-                fd = None;
+            (';', 2) => {
+                let addr = parse_address(part).ok_or_else(|| (format!("quic bpf failed to parse inherited address '{part}'"), fds.clone()))?;
+                maps.push((fds[0], fds[1], addr));
+                fds.clear();
             }
-            ('#', Some(_)) | (';', None) => return Err(("quic bpf failed to parse inherited env".to_string(), None)),
+            ('#' | ';', _) => return Err(("quic bpf failed to parse inherited env".to_string(), Vec::new())),
             _ => continue,
         }
         start = i + 1;
@@ -312,12 +469,12 @@ pub(crate) fn parse(value: &str) -> Result<Vec<(RawFd, SocketAddr)>, (String, Op
 
 pub(crate) fn import(inheriting: bool) -> Result<(), (&'static str, String)> {
     let Some(value) = std::env::var_os(MAPS).filter(|_| inheriting) else { return Ok(()) };
-    let maps = parse(&value.to_string_lossy()).map_err(|(msg, fd)| {
-        if let Some(fd) = fd { unsafe { libc::close(fd); } }
+    let maps = parse(&value.to_string_lossy()).map_err(|(msg, fds)| {
+        for fd in fds { unsafe { libc::close(fd); } }
         ("emerg", msg)
     })?;
     let mut groups = GROUPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    groups.extend(maps.into_iter().map(|(fd, addr)| (addr, unsafe { OwnedFd::from_raw_fd(fd) })));
+    groups.extend(maps.into_iter().map(|(fd, counts, addr)| (addr, unsafe { OwnedFd::from_raw_fd(fd) }, unsafe { OwnedFd::from_raw_fd(counts) })));
     Ok(())
 }
 
@@ -335,26 +492,27 @@ mod tests {
     fn maps_are_exported_in_nginx_format_and_read_back() {
         let a: SocketAddr = "127.0.0.1:8443".parse().unwrap();
         let b: SocketAddr = "[::1]:8444".parse().unwrap();
-        let maps = [(7, a), (12, b)];
-        assert_eq!(line(&maps), "7#127.0.0.1:8443;12#[::1]:8444;");
+        let maps = [(7, 8, a), (12, 13, b)];
+        assert_eq!(line(&maps), "7#8#127.0.0.1:8443;12#13#[::1]:8444;");
         assert_eq!(line(&[]), "");
         assert_eq!(parse(&line(&maps)), Ok(maps.to_vec()));
         assert_eq!(parse(""), Ok(vec![]));
-        assert_eq!(parse("7#127.0.0.1:8443;12"), Ok(vec![(7, a)]));
-        assert_eq!(parse("7#127.0.0.1;"), Ok(vec![(7, "127.0.0.1:0".parse().unwrap())]));
+        assert_eq!(parse("7#8#127.0.0.1:8443;12"), Ok(vec![(7, 8, a)]));
+        assert_eq!(parse("7#8#127.0.0.1;"), Ok(vec![(7, 8, "127.0.0.1:0".parse().unwrap())]));
     }
 
     #[test]
     fn inherited_maps_are_refused_as_nginx_does() {
-        let env = || -> Result<Vec<(RawFd, SocketAddr)>, (String, Option<RawFd>)> { Err(("quic bpf failed to parse inherited env".to_string(), None)) };
+        let env = || -> Result<Vec<Inherited>, (String, Vec<RawFd>)> { Err(("quic bpf failed to parse inherited env".to_string(), vec![])) };
         assert_eq!(parse("7;"), env());
-        assert_eq!(parse("7#8#127.0.0.1:8443;"), env());
-        assert_eq!(parse("7#127.0.0.1:8443;;"), env());
-        let fd = || -> Result<Vec<(RawFd, SocketAddr)>, (String, Option<RawFd>)> { Err(("quic bpf failed to parse inherited map fd".to_string(), None)) };
-        assert_eq!(parse("x#127.0.0.1:8443;"), fd());
-        assert_eq!(parse("-7#127.0.0.1:8443;"), fd());
-        assert_eq!(parse("#127.0.0.1:8443;"), fd());
-        assert_eq!(parse("7#localhost:8443;"), Err(("quic bpf failed to parse inherited address 'localhost:8443'".to_string(), Some(7))));
+        assert_eq!(parse("7#127.0.0.1:8443;"), env());
+        assert_eq!(parse("7#8#9#127.0.0.1:8443;"), env());
+        assert_eq!(parse("7#8#127.0.0.1:8443;;"), env());
+        assert_eq!(parse("x#8#127.0.0.1:8443;"), Err(("quic bpf failed to parse inherited map fd".to_string(), vec![])));
+        assert_eq!(parse("-7#8#127.0.0.1:8443;"), Err(("quic bpf failed to parse inherited map fd".to_string(), vec![])));
+        assert_eq!(parse("#8#127.0.0.1:8443;"), Err(("quic bpf failed to parse inherited map fd".to_string(), vec![])));
+        assert_eq!(parse("7#x#127.0.0.1:8443;"), Err(("quic bpf failed to parse inherited map fd".to_string(), vec![7])));
+        assert_eq!(parse("7#8#localhost:8443;"), Err(("quic bpf failed to parse inherited address 'localhost:8443'".to_string(), vec![7, 8])));
     }
 
     #[test]
@@ -375,8 +533,8 @@ mod tests {
         let on = config(&format!("worker_processes 3; quic_bpf on; {http}"));
         assert!(on.quic_bpf);
         assert_eq!(plan(&on, &[], &sockets), [(a, Source::New, vec![3, 4, 6])]);
-        assert_eq!(map_size(&on), 12);
-        assert_eq!(map_size(&config(&format!("quic_bpf on; {http}"))), 4);
+        assert_eq!(map_size(&on), 96);
+        assert_eq!(map_size(&config(&format!("quic_bpf on; {http}"))), 32);
         let off = config(&format!("worker_processes 3; quic_bpf off; {http}"));
         assert!(!off.quic_bpf);
         assert!(plan(&off, &[], &sockets).is_empty());
@@ -417,7 +575,8 @@ mod tests {
         let off = config(&format!("quic_bpf off; events {{ }} http {{ server {{ listen {addr} quic reuseport; }} }}"));
         let fake = OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
         let fake_fd = fake.as_raw_fd();
-        let old = vec![(addr, fake)];
+        let fake_counts = OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+        let old = vec![(addr, fake, fake_counts)];
         let mut groups = Vec::new();
         let key = cookie(sock.as_raw_fd()).unwrap();
         let (level, msg) = update(&old, &off, &[(sock.as_raw_fd(), addr)], &mut groups).unwrap_err();
@@ -450,28 +609,46 @@ mod tests {
     #[test]
     fn program_is_nginx_reuseport_helper() {
         assert_eq!(std::mem::size_of::<Insn>(), 8);
-        assert_eq!(PROGRAM.len(), 65);
-        assert_eq!(RELOCS, &[("ngx_quic_sockmap", 59)]);
-        assert_eq!(fnv(&bytes(&PROGRAM)), 0x4283c60795e9a279);
-        assert_eq!(bytes(&PROGRAM[56..57]), [0x7b, 0x3a, 0xf8, 0xff, 0, 0, 0, 0]);
-        assert_eq!(bytes(&PROGRAM[62..63]), [0x85, 0, 0, 0, 0x52, 0, 0, 0]);
-        assert_eq!(PROGRAM[59], insn(0x18, 2, 0, 0, 0));
-        assert_eq!(PROGRAM[64], insn(0x95, 0, 0, 0, 0));
+        assert_eq!(PROGRAM.len(), 180);
+        assert_eq!(RELOCS, &[("ngx_quic_sockmap", 81), ("ngx_quic_worker_counts", 97), ("ngx_quic_worker_counts", 106), ("ngx_quic_sockmap", 133), ("ngx_quic_sockmap", 170)]);
+        assert_eq!(fnv(&bytes(&PROGRAM)), 0xba730aefe5b37f9d);
+        for &(_, offset) in RELOCS {
+            assert_eq!(PROGRAM[offset].code, 0x18);
+            assert_eq!(PROGRAM[offset + 1], insn(0, 0, 0, 0, 0));
+        }
+        assert_eq!(PROGRAM[179], insn(0x95, 0, 0, 0, 0));
     }
 
     #[test]
     fn link_rewrites_only_the_map_load() {
-        let ins = link(SOCKMAP, 42);
+        let ins = relink(link(SOCKMAP, 42), COUNTS, 43);
         for (i, (a, b)) in PROGRAM.iter().zip(ins.iter()).enumerate() {
-            if i == 59 { continue }
+            if RELOCS.iter().any(|r| r.1 == i) { continue }
             assert_eq!(a, b, "instruction {i}");
         }
-        assert_eq!(ins[59].code, 0x18);
-        assert_eq!(ins[59].dst(), 2);
-        assert_eq!(ins[59].src(), BPF_PSEUDO_MAP_FD);
-        assert_eq!(ins[59].imm, 42);
-        assert_eq!(ins[59].off, 0);
+        for &(name, offset) in RELOCS {
+            assert_eq!(ins[offset].code, 0x18);
+            assert_eq!(ins[offset].dst(), PROGRAM[offset].dst());
+            assert_eq!(ins[offset].src(), BPF_PSEUDO_MAP_FD);
+            assert_eq!(ins[offset].imm, if name == SOCKMAP { 42 } else { 43 });
+            assert_eq!(ins[offset].off, 0);
+        }
         assert_eq!(link("other", 42), PROGRAM);
+    }
+
+    #[test]
+    fn every_worker_socket_is_keyed_by_cookie_and_by_listen_key() {
+        assert_eq!(listen_key(0), 0xFF00_0000_0000_0000);
+        assert_eq!(listen_key(3), 0xFF00_0000_0000_0003);
+        assert_eq!(listen_key(0x1_0000_0000_0000), 0xFF00_0000_0000_0000);
+        assert_eq!(keys(&[0x21, 0x22]), [(0x21, 0), (listen_key(0), 0), (0x22, 1), (listen_key(1), 1)]);
+        assert!(keys(&[]).is_empty());
+        let wide = |i: usize| -> u64 { ((PROGRAM[i + 1].imm as u32 as u64) << 32) | PROGRAM[i].imm as u32 as u64 };
+        for (mask, key) in [(123, 126), (160, 163)] {
+            assert_eq!((PROGRAM[mask].code, PROGRAM[key].code), (0x18, 0x18));
+            assert_eq!(wide(mask), 0xFFFF_FFFF_FFFF);
+            assert_eq!(wide(key), listen_key(0));
+        }
     }
 
     #[test]

@@ -152,7 +152,6 @@ pub fn location_reason(l: &ReadLocation) -> &'static str {
         Match::NoRegex => "prefix_no_regex",
         Match::Regex(_) => "regex",
         Match::Named => "named",
-        Match::Predicate(_) => "predicate",
     }
 }
 
