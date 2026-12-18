@@ -722,7 +722,9 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
     let (answered, done) = tokio::sync::oneshot::channel::<()>();
     let (current, started) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(false)));
     let telling = |at: u8| { let (tx, current) = (tx.clone(), current.clone()); move |part| if current.get() == at { let _ = tx.send(part); } };
-    let first = crate::h2::exchange(config.clone(), (request, encode), taker, addrs.clone(), origin(made, large.then_some(494)), telling(0), sent.clone());
+    let (queued, freed) = (Rc::new(Cell::new(0usize)), Rc::new(Notify::new()));
+    let taken_part = { let (queued, freed) = (queued.clone(), freed.clone()); move || { queued.set(queued.get().saturating_sub(1)); freed.notify_one(); } };
+    let first = crate::h2::exchange(config.clone(), (request, encode), (taker, taken_part), addrs.clone(), origin(made, large.then_some(494)), telling(0), sent.clone());
     let (again, writing_started, refused) = (telling(1), started.clone(), current.clone());
     let exchanging = async move {
         tokio::select! {
@@ -730,7 +732,7 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
             Ok(()) = bad => {
                 if writing_started.get() { return drop(tx.send(Part { ended: Some(Ended::Cut), ..Part::default() })) }
                 drop(tx);
-                crate::h2::exchange(config, (b"-\r\n\r\n".to_vec(), encode), None, addrs, origin(0, None), again, sent).await;
+                crate::h2::exchange(config, (b"-\r\n\r\n".to_vec(), encode), (None, || {}), addrs, origin(0, None), again, sent).await;
             }
             () = first => {}
         }
@@ -741,15 +743,17 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
         let (mut done, mut got, mut heard) = (done, 0u64, Instant::now());
         loop {
             let late = timing.get().map(|timeout| tokio::time::Instant::from_std(heard + timeout));
+            let room = queued.get() == 0;
             let frame = tokio::select! {
                 biased;
-                frame = read_frame(&mut recv, &mut frames) => frame,
+                frame = read_frame(&mut recv, &mut frames), if room => frame,
+                () = freed.notified(), if !room => { heard = Instant::now(); continue }
                 _ = &mut done => {
                     let _ = recv.stop(NO_ERROR.into());
                     return session.cancel(sid);
                 }
                 () = told.notified(), if late.is_none() => { heard = Instant::now(); continue }
-                () = tokio::time::sleep_until(late.unwrap_or_else(tokio::time::Instant::now)), if late.is_some() => {
+                () = tokio::time::sleep_until(late.unwrap_or_else(tokio::time::Instant::now)), if room && late.is_some() => {
                     let _ = recv.stop(GENERAL_PROTOCOL_ERROR.into());
                     session.cancel(sid);
                     let _ = reset.send(GENERAL_PROTOCOL_ERROR);
@@ -762,6 +766,7 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
                 Some(Ok((DATA, data))) => {
                     got += data.len() as u64;
                     if declared.is_some_and(|n| got > n) { refused.set(1); let _ = wrong.send(()); return }
+                    queued.set(queued.get() + 1);
                     if chunked && !data.is_empty() { let _ = body.send([format!("{:x}\r\n", data.len()).as_bytes(), &data, b"\r\n"].concat()); } else { let _ = body.send(data); }
                 }
                 Some(Ok(_)) => {}
@@ -1436,12 +1441,12 @@ mod tests {
             let (body, taker) = mpsc::unbounded_channel();
             let _ = body.send(b"0\r\n\r\n".to_vec());
             drop(body);
-            crate::h2::exchange(config.clone(), (head.clone(), encode), Some(taker), addrs.clone(), origin(), |_| {}, sent).await;
+            crate::h2::exchange(config.clone(), (head.clone(), encode), (Some(taker), || {}), addrs.clone(), origin(), |_| {}, sent).await;
             let (taken, sent) = watch::channel(0);
             let (body, taker) = mpsc::unbounded_channel::<Vec<u8>>();
             let reset = async { tokio::time::sleep(std::time::Duration::from_millis(200)).await; drop((taken, body)) };
             let started = Instant::now();
-            tokio::join!(crate::h2::exchange(config, (head, encode), Some(taker), addrs, origin(), |_| {}, sent), reset);
+            tokio::join!(crate::h2::exchange(config, (head, encode), (Some(taker), || {}), addrs, origin(), |_| {}, sent), reset);
             assert!(started.elapsed() < std::time::Duration::from_secs(5));
         });
         let logged = std::fs::read_to_string(&log).unwrap();
@@ -1729,6 +1734,34 @@ mod tests {
         assert_eq!(with_parameter(&params, 0x0e, 2), [0x08, 0x02, 0x40, 0x64, 0x1b, 0x00, 0x0e, 0x01, 0x02]);
         assert_eq!(with_parameter(&params[..4], 0x0e, 300), [0x08, 0x02, 0x40, 0x64, 0x0e, 0x02, 0x41, 0x2c]);
         assert_eq!(with_parameter(&[], 0x0e, 5), [0x0e, 0x01, 0x05]);
+    }
+
+    #[test]
+    fn a_body_waiting_on_limit_req_is_not_read_past_the_stream_flow_control() {
+        let dir = std::env::temp_dir().join(format!("twinx-h3-held-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("x"), "x").unwrap();
+        let text = format!("events {{ }} http {{ limit_req_zone $binary_remote_addr zone=h3_held:1m rate=1r/m; server {{ listen 127.0.0.1:1; access_log off; location / {{ limit_req zone=h3_held burst=2; root {}; dav_methods PUT; client_max_body_size 8m; }} }} }}", dir.display());
+        let config = Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &dir).unwrap());
+        let got = Rc::new(RefCell::new(None));
+        let seen = got.clone();
+        over_quic(config, |conn| async move {
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            send.write_all(&head("/x", &[])).await.unwrap();
+            send.finish().unwrap();
+            let first = status(&mut recv).await;
+            let (mut send, _recv) = conn.open_bi().await.unwrap();
+            let body = vec![b'a'; 4 << 20];
+            let mut block = vec![0, 0];
+            for (n, v) in [(":method", "PUT"), (":scheme", "https"), (":path", "/y"), (":authority", "localhost"), ("content-length", &body.len().to_string())] { literal(&mut block, n.as_bytes(), v.as_bytes()); }
+            let mut out = Vec::new();
+            frame(&mut out, HEADERS, &block);
+            frame(&mut out, DATA, &body);
+            let held = tokio::time::timeout(std::time::Duration::from_secs(3), send.write_all(&out)).await.is_err();
+            *seen.borrow_mut() = Some((first, held));
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(*got.borrow(), Some((Some("200".to_string()), true)));
     }
 
     #[test]

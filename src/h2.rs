@@ -1166,8 +1166,8 @@ impl Reply {
     }
 }
 
-pub(crate) async fn exchange(config: Arc<Config>, request: (Vec<u8>, Encode), body: Option<UnboundedReceiver<Vec<u8>>>, addrs: Addrs, origin: Origin, tell: impl Fn(Part), sent: watch::Receiver<usize>) {
-    exchanging(config, request, (body, || {}), addrs, origin, tell, sent).await;
+pub(crate) async fn exchange(config: Arc<Config>, request: (Vec<u8>, Encode), body: (Option<UnboundedReceiver<Vec<u8>>>, impl Fn()), addrs: Addrs, origin: Origin, tell: impl Fn(Part), sent: watch::Receiver<usize>) {
+    exchanging(config, request, body, addrs, origin, tell, sent).await;
 }
 
 async fn exchanging(config: Arc<Config>, (request, encode): (Vec<u8>, Encode), (body, taken): (Option<UnboundedReceiver<Vec<u8>>>, impl Fn()), (listen, local, peer, ssl): Addrs, origin: Origin, tell: impl Fn(Part), mut sent: watch::Receiver<usize>) {
