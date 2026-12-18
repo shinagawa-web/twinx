@@ -5,13 +5,13 @@ http {
     server {
         listen 8443 ssl;
         ssl_certificate /certs/cert.pem;
-        ssl_certificate_key /etc/nginx/case/key.pem;
+        ssl_certificate_key /etc/nginx/case/ssl-certificate-key-mismatch/key.pem;
     }
 }
 '''
 
 [files]
-"/etc/nginx/case/key.pem" = '''
+"/etc/nginx/case/ssl-certificate-key-mismatch/key.pem" = '''
 -----BEGIN PRIVATE KEY-----
 MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQCe43epJA/1FGWn
 +C7V+kFB7soFJqKcL75VJVPbLEJ4wWIYg3d2HFaIVDUYm0c2IX3QeJ2u7biH1GuV

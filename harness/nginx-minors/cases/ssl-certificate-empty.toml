@@ -4,12 +4,12 @@ events { }
 http {
     server {
         listen 8443 ssl;
-        ssl_certificate /etc/nginx/case/cert.pem;
+        ssl_certificate /etc/nginx/case/ssl-certificate-empty/cert.pem;
         ssl_certificate_key /certs/key.pem;
     }
 }
 '''
 
 [files]
-"/etc/nginx/case/cert.pem" = '''
+"/etc/nginx/case/ssl-certificate-empty/cert.pem" = '''
 '''

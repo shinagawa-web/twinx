@@ -5,12 +5,12 @@ http {
     server {
         listen 8443 ssl;
         ssl_certificate /certs/cert.pem;
-        ssl_certificate_key /etc/nginx/case/key.pem;
+        ssl_certificate_key /etc/nginx/case/ssl-certificate-key-not-pem/key.pem;
     }
 }
 '''
 
 [files]
-"/etc/nginx/case/key.pem" = '''
+"/etc/nginx/case/ssl-certificate-key-not-pem/key.pem" = '''
 not a private key
 '''

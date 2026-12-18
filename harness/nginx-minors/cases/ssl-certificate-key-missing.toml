@@ -5,7 +5,7 @@ http {
     server {
         listen 8443 ssl;
         ssl_certificate /certs/cert.pem;
-        ssl_certificate_key /etc/nginx/case/key.pem;
+        ssl_certificate_key /etc/nginx/case/ssl-certificate-key-missing/key.pem;
     }
 }
 '''

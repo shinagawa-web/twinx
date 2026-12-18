@@ -4,14 +4,14 @@ events { }
 http {
     server {
         listen 8443 ssl;
-        ssl_certificate /etc/nginx/case/cert.pem;
+        ssl_certificate /etc/nginx/case/ssl-certificate-broken-base64/cert.pem;
         ssl_certificate_key /certs/key.pem;
     }
 }
 '''
 
 [files]
-"/etc/nginx/case/cert.pem" = '''
+"/etc/nginx/case/ssl-certificate-broken-base64/cert.pem" = '''
 -----BEGIN CERTIFICATE-----
 MIIC!!!!not*base64
 -----END CERTIFICATE-----
