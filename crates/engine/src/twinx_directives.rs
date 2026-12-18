@@ -16,7 +16,7 @@ pub fn in_version(name: &str) -> bool {
     }
 }
 
-pub const SINCE_1_31: &[&str] = &["least_time"];
+pub const SINCE_1_31: &[&str] = &["least_time", "proxy_ssl_alpn"];
 
 pub const TWINX_DIRECTIVES: &[TwinxDirective] = &[
     ("daemon", &[Main], 1, 1, false),
@@ -68,6 +68,7 @@ pub const TWINX_DIRECTIVES: &[TwinxDirective] = &[
     ("proxy_ssl_conf_command", &[Stream, StreamServer], 2, 2, false),
     ("proxy_ssl_server_name", &[Stream, StreamServer], 1, 1, false),
     ("proxy_ssl_name", &[Stream, StreamServer], 1, 1, false),
+    ("proxy_ssl_alpn", &[Stream, StreamServer], 1, MANY, false),
     ("proxy_ssl_verify", &[Stream, StreamServer], 1, 1, false),
     ("proxy_ssl_ciphers", &[Stream, StreamServer], 1, 1, false),
     ("proxy_ssl_protocols", &[Stream, StreamServer], 1, MANY, false),

@@ -861,6 +861,12 @@ impl Builder<'_> {
                     Ok(pieces) => p.proxy_tls.name = Some(pieces),
                     Err(name) => self.unimplemented_stream(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
                 },
+                "proxy_ssl_alpn" => {
+                    if d.args.iter().any(|a| !a.contains('$') && a.len() > 255) { return Err(at("\"proxy_ssl_alpn\" directive protocol too long".into())) }
+                    let mut notes = self.notes();
+                    notes.note(&d.at, "\"proxy_ssl_alpn\" is accepted by nginx; twinx's server does not send it".into());
+                    self.keep(notes);
+                }
                 "proxy_ssl_conf_command" => {
                     let value = if conf_command_file(&d.args[0]) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() };
                     commands.get_or_insert_default().push((d.args[0].clone(), value));
