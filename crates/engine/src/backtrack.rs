@@ -1349,6 +1349,13 @@ mod tests {
             ("(?<=ab|c?d)e", "abe", Some(&["e"])),
             ("(?<=ab|c?d)e", "bde", Some(&["e"])),
             ("(?<=ab|c?d)e", "be", None),
+            ("(?<=x(ab|c))d$", "/xabd", Some(&["d", "ab"])),
+            ("(?<=x(ab|c))d$", "/xcd", Some(&["d", "c"])),
+            ("(?<=x(ab|c))d$", "/xbd", None),
+            ("(?<=x(ab|c))d$", "/xabcd", None),
+            ("(?<=x[a-z]{1,3})y$", "/xay", Some(&["y"])),
+            ("(?<=x[a-z]{1,3})y$", "/xabcy", Some(&["y"])),
+            ("(?<=x[a-z]{1,3})y$", "/xabcdy", None),
         ] {
             let found = at("1.28", pattern, text);
             assert_eq!(found, Ok(expected.map(|e| e.iter().map(|s| s.to_string()).collect())), "{pattern} on {text}");
@@ -1358,6 +1365,9 @@ mod tests {
         assert!(at("1.28", &long, "ab").is_ok());
         let longer = format!("(?<=a{{0,{}}})b", LONGEST_VARYING_BEHIND + 1);
         assert_eq!(at("1.28", &longer, "ab"), Err(format!("pcre2_compile() failed: branch too long in variable-length lookbehind assertion in \"{longer}\" at \"{longer}\"")));
+        assert!(at("1.28", "(?<=a{256}|b)c", "bc").is_ok());
+        assert!(at("1.28", "(?<=a{1,255})b", "ab").is_ok());
+        assert_eq!(at("1.28", "(?<=a{1,256})b", "ab"), Err("pcre2_compile() failed: branch too long in variable-length lookbehind assertion in \"(?<=a{1,256})b\" at \"(?<=a{1,256})b\"".to_string()));
         assert_eq!(at("1.28", "(?<=a+)b", "ab"), Err("pcre2_compile() failed: length of lookbehind assertion is not limited in \"(?<=a+)b\" at \"(?<=a+)b\"".to_string()));
     }
 
