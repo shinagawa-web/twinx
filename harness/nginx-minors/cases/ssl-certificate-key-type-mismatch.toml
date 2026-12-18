@@ -1,0 +1,20 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /etc/nginx/case/ssl-certificate-key-type-mismatch/key.pem;
+    }
+}
+'''
+differs = ["1.18", "1.19", "1.20", "1.21", "1.22", "1.23", "1.24", "1.25", "1.26", "1.27", "1.28", "1.29", "1.30", "1.31"]
+
+[files]
+"/etc/nginx/case/ssl-certificate-key-type-mismatch/key.pem" = '''
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgxcNL0/ij9A1JVgF7
+HfnPskuOOswsy8oO7AOpi+gO2WKhRANCAASZb4rQ6Oo3n1ihEf9eBofesob9FJzT
+LWUr83XGknqnHsCZN2Vs4lfAb8yGZySeFpnx/yYrqlioC0dJ1VPGV1V/
+-----END PRIVATE KEY-----
+'''
