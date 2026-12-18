@@ -21,7 +21,7 @@ NGINX_LOOP = (
     'done'
 )
 NGINX_VERSION = "nginx -V 2>&1; ldd \"$(command -v nginx)\" 2>&1 | grep -i -e pcre -e libc.so; dpkg-query -W libpcre2-8-0 libpcre3 2>&1"
-CASE_KEYS = {"conf", "differs", "files", "request"}
+CASE_KEYS = {"binary", "conf", "differs", "files", "request"}
 REQUEST_KEYS = {"method", "path", "host", "headers", "differs"}
 
 
@@ -38,7 +38,7 @@ def load(path):
     unknown = set(data) - CASE_KEYS
     if unknown or "conf" not in data:
         sys.exit(f"{path.name}: needs conf, may have {sorted(CASE_KEYS - {'conf'})}; unknown keys {sorted(unknown)}")
-    for name in data.get("files", {}):
+    for name in [*data.get("files", {}), *data.get("binary", {})]:
         if not name.startswith("/") or name in CERTS:
             sys.exit(f"{path.name}: file {name} must be an absolute path other than {sorted(CERTS)}")
     for r in data.get("request", []):
@@ -141,6 +141,10 @@ def main():
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(text)
             files[path] = text
+        for path, hexed in data.get("binary", {}).items():
+            target = d / "root" / path.lstrip("/")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(bytes.fromhex(hexed))
         (work / f"{name}.json").write_text(json.dumps(files))
         for i, r in enumerate(data.get("request", [])):
             (work / f"{name}.request{i}.json").write_text(request_json(r))

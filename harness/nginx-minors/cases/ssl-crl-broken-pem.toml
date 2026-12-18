@@ -1,0 +1,21 @@
+differs = ["1.18", "1.19", "1.20", "1.21", "1.22", "1.23", "1.24", "1.25", "1.26", "1.27", "1.28", "1.29", "1.30", "1.31"]
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        ssl_client_certificate /certs/cert.pem;
+        ssl_verify_client on;
+        ssl_crl /etc/nginx/case/crl.pem;
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/crl.pem" = '''
+-----BEGIN X509 CRL-----
+MIIBszCBnAIBATANBgkqhkiG9w0BAQsFADA=
+-----END X509 CRL-----
+'''
