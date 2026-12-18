@@ -423,7 +423,7 @@ mod tests {
 
     #[test]
     fn cache_path_min_free_and_empty_store_follow_the_chosen_version() {
-        let min_free = |minor| crate::nginx_version::with(crate::nginx_version::NginxVersion::find(minor).ok(), || crate::conf::cache::cache_path(&crate::conf::tests::Literals, &["/tmp/c".into(), "keys_zone=c:1m".into(), "min_free=1m".into()]).err());
+        let min_free = |minor| crate::nginx_version::with(crate::nginx_version::NginxVersion::find(minor).ok(), || crate::conf::cache::cache_path(&crate::conf::tests::Literals, &["keys_zone=c:1m".into(), "min_free=1m".into()]).err());
         assert_eq!(min_free("1.18"), Some("invalid parameter \"min_free=1m\"".to_string()));
         assert_eq!(min_free("1.19"), None);
         let store = "server {\nlocation / {\nproxy_store \"\";\n}\n}\n";
