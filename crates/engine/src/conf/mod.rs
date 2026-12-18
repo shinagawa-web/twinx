@@ -1342,7 +1342,7 @@ pub fn once(before: &[Directive], d: &Directive) -> Result<(), String> {
 }
 
 pub fn once_in(before: &[Directive], d: &Directive, single: &[&str]) -> Result<(), String> {
-    let off = (d.name == "proxy_redirect" || d.name.starts_with("proxy_cookie_")) && before.iter().any(|b| b.name == d.name && b.args == ["off"]);
+    let off = crate::nginx_version::since("1.19") && (d.name == "proxy_redirect" || d.name.starts_with("proxy_cookie_")) && before.iter().any(|b| b.name == d.name && b.args == ["off"]);
     if !off && REPEATED.contains(&d.name.as_str()) && !single.contains(&d.name.as_str()) { return Ok(()) }
     if d.name.starts_with("map_hash_") && before.iter().any(|b| b.name == "map") { return Err(format!("\"{}\" directive is duplicate in {}", d.name, d.at)) }
     let other = match d.name.as_str() { "root" => "alias", "alias" => "root", _ => "" };

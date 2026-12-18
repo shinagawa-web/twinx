@@ -1,4 +1,5 @@
 use super::*;
+use crate::nginx_version::before;
 
 pub const PROXY_DIRECTIVES: &[Spec] = &[
     ("proxy_pass", SSRV, 1, 1, false),
@@ -82,7 +83,10 @@ impl Builder<'_> {
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));
         match d.name.as_str() {
             "proxy_cookie_domain" | "proxy_cookie_path" => {
-                let (i, rewrite) = (d.name.ends_with("path") as usize, cookie_rewrite(&self.names, &d.args, d.name.ends_with("domain")).map_err(at)?);
+                let i = d.name.ends_with("path") as usize;
+                if before("1.19") && matches!(cookies[i], Some(None)) { return Ok(true) }
+                let rewrite = cookie_rewrite(&self.names, &d.args, d.name.ends_with("domain")).map_err(at)?;
+                if before("1.19") && rewrite.is_none() { cookies[i] = Some(None); return Ok(true) }
                 match (&mut cookies[i], rewrite) {
                     (None, rewrite) => cookies[i] = Some(rewrite.map(|r| vec![r])),
                     (Some(Some(list)), Some(rewrite)) => list.push(rewrite), _ => return Err(at(format!("\"{}\" directive is duplicate", d.name))),
@@ -108,6 +112,9 @@ impl Builder<'_> {
             }
             "proxy_pass_trailers" => level.proxy_pass_trailers = flag(d).map_err(at)?,
             "proxy_redirect" => {
+                if before("1.19") && matches!(redirects, Some(None)) { return Ok(true) }
+                if before("1.19") && d.args == ["false"] { self.obsolete.push(at("invalid parameter \"false\", use \"off\" instead".into())) }
+                if before("1.19") && (d.args == ["off"] || d.args == ["false"]) { *redirects = Some(None); return Ok(true) }
                 let rule = if d.args == ["default"] {
                     let proxy = level.pass_facts.as_ref().filter(|_| *own_proxy).ok_or_else(|| at("\"proxy_redirect default\" should be placed after the \"proxy_pass\" directive".into()))?;
                     Some(self.default_redirect(proxy).ok_or_else(|| at("\"proxy_redirect default\" cannot be used with \"proxy_pass\" directive with variables".into()))?)

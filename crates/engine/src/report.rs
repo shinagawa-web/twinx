@@ -406,6 +406,32 @@ mod tests {
     }
 
     #[test]
+    fn proxy_rewrites_after_off_follow_the_chosen_version() {
+        for name in ["proxy_redirect", "proxy_cookie_domain", "proxy_cookie_path"] {
+            let after = format!("server {{\nlocation / {{\nproxy_pass http://127.0.0.1:8081;\n{name} off;\n{name} /a /b;\n}}\n}}\n");
+            assert_eq!(checked_at("1.18", &after).error, None, "{name}");
+            assert_eq!(checked_at("1.19", &after).error, Some(said(&format!("\"{name}\" directive is duplicate"), "/c/t.conf", 5)), "{name}");
+            let before = format!("server {{\nlocation / {{\nproxy_pass http://127.0.0.1:8081;\n{name} /a /b;\n{name} off;\n}}\n}}\n");
+            assert_eq!(checked_at("1.18", &before).error, None, "{name}");
+            assert_eq!(checked_at("1.19", &before).error, Some(said(&format!("\"{name}\" directive is duplicate"), "/c/t.conf", 5)), "{name}");
+        }
+        let fals = "server {\nlocation / {\nproxy_pass http://127.0.0.1:8081;\nproxy_redirect false;\n}\n}\n";
+        assert_eq!(checked_at("1.18", fals).warnings, [said("invalid parameter \"false\", use \"off\" instead", "/c/t.conf", 4)]);
+        assert_eq!(checked_at("1.18", fals).error, None);
+        assert_eq!(checked_at("1.19", fals).error, Some(said("invalid parameter \"false\"", "/c/t.conf", 4)));
+    }
+
+    #[test]
+    fn cache_path_min_free_and_empty_store_follow_the_chosen_version() {
+        let min_free = "proxy_cache_path /tmp/c keys_zone=c:1m min_free=1m;\n";
+        assert_eq!(checked_at("1.18", min_free).error, Some(said("invalid parameter \"min_free=1m\"", "/c/t.conf", 1)));
+        assert_eq!(checked_at("1.19", min_free).error, None);
+        let store = "server {\nlocation / {\nproxy_store \"\";\n}\n}\n";
+        assert_eq!(checked_at("1.26", store).error, None);
+        assert_eq!(checked_at("1.27", store).error, Some(said("empty path", "/c/t.conf", 3)));
+    }
+
+    #[test]
     fn warnings_before_an_error_are_kept() {
         let report = checked("server {\nlisten 127.0.0.1:8080 http2;\n}\nserver {\nlisten 127.0.0.1:8081 quic ssl;\n}\n", Vec::new());
         assert_eq!(report.warnings, [said("the \"listen ... http2\" directive is deprecated, use the \"http2\" directive instead", "/c/t.conf", 2)]);

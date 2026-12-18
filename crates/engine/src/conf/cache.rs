@@ -109,7 +109,7 @@ pub fn cache_path(host: &dyn Host, args: &[String]) -> Result<CachePath, String>
             }
             "inactive" => crate::expires::parse_time(value).map(|t| inactive = t).is_some(),
             "max_size" => offset(value).map(|n| limits.0 = n).is_ok(),
-            "min_free" => offset(value).map(|n| limits.1 = n).is_ok(),
+            "min_free" if crate::nginx_version::since("1.19") => offset(value).map(|n| limits.1 = n).is_ok(),
             "manager_files" => atoi(value) && value.parse().map(|n| manager.files = n).is_ok(),
             "manager_sleep" => millis(value).map(|t| manager.sleep = t).is_ok(),
             "manager_threshold" => millis(value).map(|t| manager.threshold = t).is_ok(),
@@ -307,7 +307,7 @@ impl Builder<'_> {
             "open_file_cache_min_uses" => level.open_file_cache_use.min_uses = Some(&d.args[0]).filter(|a| !a.is_empty() && a.bytes().all(|c| c.is_ascii_digit())).and_then(|a| a.parse::<i64>().ok())
                 .ok_or_else(|| at("\"open_file_cache_min_uses\" directive invalid number".into()))? as u64,
             "open_file_cache_errors" => level.open_file_cache_use.errors = flag(d).map_err(at)?,
-            "proxy_store" | "fastcgi_store" | "scgi_store" | "uwsgi_store" => *match d.name.as_str() { "proxy_store" => &mut level.proxy_store, "scgi_store" => &mut level.scgi_store, "uwsgi_store" => &mut level.uwsgi_store, _ => &mut level.fastcgi_store } = match d.args[0].as_str() { "off" => None, "on" => Some(None), a => Some(Some(self.template(a).map_err(at)?)) },
+            "proxy_store" | "fastcgi_store" | "scgi_store" | "uwsgi_store" => *match d.name.as_str() { "proxy_store" => &mut level.proxy_store, "scgi_store" => &mut level.scgi_store, "uwsgi_store" => &mut level.uwsgi_store, _ => &mut level.fastcgi_store } = match d.args[0].as_str() { "off" => None, "" if crate::nginx_version::since("1.27") => return Err(at("empty path".into())), "on" => Some(None), a => Some(Some(self.template(a).map_err(at)?)) },
             "proxy_store_access" | "fastcgi_store_access" | "scgi_store_access" | "uwsgi_store_access" => *match d.name.as_str() { "proxy_store_access" => &mut level.proxy_store_access, "scgi_store_access" => &mut level.scgi_store_access, "uwsgi_store_access" => &mut level.uwsgi_store_access, _ => &mut level.fastcgi_store_access } = crate::dav::access(&d.args).map_err(at)?,
             _ => return Ok(false),
         }
