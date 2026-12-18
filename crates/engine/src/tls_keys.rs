@@ -55,8 +55,21 @@ pub fn decrypted(key: &[u8], passwords: &[Vec<u8>]) -> Result<Option<(String, Ve
         }
         return if refused { Err(bad_decrypt()) } else { Ok(None) }
     }
+    match legacy_cipher(key).as_deref() {
+        Some("IDEA-CBC") => return Err(if since("1.25") { "error:04800072:PEM routines::unsupported encryption" } else { "error:0906B072:PEM routines:PEM_get_EVP_CIPHER_INFO:unsupported encryption" }),
+        Some("DES-CBC" | "SEED-CBC") if since("1.25") => return Err("error:1E08010C:DECODER routines::unsupported:No supported data to decode. Input type: PEM"),
+        _ => {}
+    }
     let Some((name, size, iv, body)) = legacy(key) else { return Ok(None) };
     passwords.iter().find_map(|password| unpadded(size, &bytes_to_key(password, &iv[..8], size), &iv, &body)).map(|plain| Some((name, plain))).ok_or_else(legacy_bad_decrypt)
+}
+
+fn legacy_cipher(key: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(key);
+    let mut lines = text.lines().map(|l| l.trim_end_matches('\r'));
+    lines.find(|l| l.strip_prefix("-----BEGIN ").and_then(|l| l.strip_suffix("-----")).is_some_and(|n| n.ends_with(" PRIVATE KEY")))?;
+    if lines.next()? != "Proc-Type: 4,ENCRYPTED" { return None }
+    Some(lines.next()?.strip_prefix("DEK-Info: ")?.split_once(',')?.0.to_string())
 }
 
 fn legacy(key: &[u8]) -> Option<(String, usize, Vec<u8>, Vec<u8>)> {
@@ -65,7 +78,7 @@ fn legacy(key: &[u8]) -> Option<(String, usize, Vec<u8>, Vec<u8>)> {
     let name = lines.find_map(|l| l.strip_prefix("-----BEGIN ").and_then(|l| l.strip_suffix("-----")).filter(|n| n.ends_with(" PRIVATE KEY")))?.to_string();
     if lines.next()? != "Proc-Type: 4,ENCRYPTED" { return None }
     let (cipher, iv) = lines.next()?.strip_prefix("DEK-Info: ")?.split_once(',')?;
-    let (size, block) = match cipher { "AES-128-CBC" => (16, 16), "AES-192-CBC" => (24, 16), "AES-256-CBC" => (32, 16), "DES-EDE3-CBC" => (24, 8), _ => return None };
+    let (size, block) = match cipher { "AES-128-CBC" => (16, 16), "AES-192-CBC" => (24, 16), "AES-256-CBC" => (32, 16), "DES-EDE3-CBC" => (24, 8), "DES-CBC" => (8, 8), _ => return None };
     let iv = (0..iv.len()).step_by(2).map(|i| iv.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect::<Option<Vec<u8>>>()?;
     if iv.len() != block { return None }
     let end = format!("-----END {name}-----");
@@ -90,6 +103,7 @@ fn unpadded(size: usize, key: &[u8], iv: &[u8], body: &[u8]) -> Option<Vec<u8>> 
     use cbc::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
     let mut buf = body.to_vec();
     match (size, iv.len()) {
+        (8, 8) => cbc::Decryptor::<des::Des>::new_from_slices(key, iv).ok()?.decrypt_padded::<Pkcs7>(&mut buf).ok().map(<[u8]>::to_vec),
         (24, 8) => cbc::Decryptor::<des::TdesEde3>::new_from_slices(key, iv).ok()?.decrypt_padded::<Pkcs7>(&mut buf).ok().map(<[u8]>::to_vec),
         (16, _) => cbc::Decryptor::<aes::Aes128>::new_from_slices(key, iv).ok()?.decrypt_padded::<Pkcs7>(&mut buf).ok().map(<[u8]>::to_vec),
         (24, _) => cbc::Decryptor::<aes::Aes192>::new_from_slices(key, iv).ok()?.decrypt_padded::<Pkcs7>(&mut buf).ok().map(<[u8]>::to_vec),
@@ -251,7 +265,7 @@ fn ec_key<'a>(der: &'a [u8], named: Option<&'a [u8]>) -> Option<Public<'a>> {
     let curve = match rest.iter().find(|(tag, _)| *tag == 0xa0) {
         Some((_, params)) => match tlv(params)? {
             (0x06, oid, _) => Some(oid),
-            _ => return None,
+            _ => named,
         },
         None => named,
     };
@@ -276,8 +290,7 @@ fn pkcs8_key(der: &[u8]) -> Option<Public<'_>> {
         EC => {
             let named = match items(alg)?.get(1) {
                 Some((0x06, oid)) => Some(*oid),
-                Some(_) => return None,
-                None => None,
+                _ => None,
             };
             ec_key(private, named)
         }
@@ -470,6 +483,33 @@ BunUoxKVkES6mEV9H6ulkl3rzcgqjwZazxuuLeuy7nuIz/pTAkEJBFu+5Y49ettZ
     const P521_NO_PUBLIC: &str = "-----BEGIN EC PRIVATE KEY-----
 MFACAQEEQgH2eop2esgElphGU3MAh/wSOurKZYK2v5AVoxsAlyAgmyogEUq7ucXQ
 Swr27b85sUvzBYEzuOfYRysbIYJnsYGWeKAHBgUrgQQAIw==
+-----END EC PRIVATE KEY-----
+";
+    const EC_DES_SECRET: &str = "-----BEGIN EC PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: DES-CBC,297EF0155992A214
+
+hwhcaVmsm0XT4ntgMouZ1Mzz/m+RS2MPvT/Q2CTfVgguPCsgAHdCfImRFXEBBrLp
+isUxkBmlX7VIh/iN8nzUfHcNMan0CIqtbnLMvbi4g/FqDuJzsJ3sqcTkmzB7iB88
+4Y552bPHit+KgwnYrnVmUolV8mkHfSUApkLrhhp3gPE=
+-----END EC PRIVATE KEY-----
+";
+    const EC_IDEA_SECRET: &str = "-----BEGIN EC PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: IDEA-CBC,5C329CEF75568DB0
+
+A1baSyfgU+cMLOGQ3oE6mmfeUceJHhtPC1AbmxE4AefAqSrQ7wwduOXGfJQkMbR6
+xof1pMEEpHaFM1kbG1bSqubuuBBeRGwtlgT1cyixAv6yb5cUfDH8cegTBTNbrvft
+QLemF5RMel56qd6z4+PcHxNHvXgAqm6eXMKbYLS7wzQ=
+-----END EC PRIVATE KEY-----
+";
+    const EC_SEED_SECRET: &str = "-----BEGIN EC PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: SEED-CBC,3F22791F5610826455999834198140C2
+
+CAdGOrgDTjljVEryncUJl1z1JZDkVjQM5yQzTz2FghwysCGjr6zhh6zxZ/gETueL
+PuW5av4VshAf2s9SsuMcia5GyQiSIam+jtcNmg7Xxu5VBIroXUdBMOa3gLWR4sQi
+OfAYpYz4EPd/tye6KhptveyRzV3hvozxjH3+R9QHlA8=
 -----END EC PRIVATE KEY-----
 ";
     const OLD: Option<&str> = Some("error:0B080074:x509 certificate routines:X509_check_private_key:key values mismatch");
@@ -726,6 +766,18 @@ T9LMFJpKjZQaq6w/lwJcjCqb9HNn0ohmH2B6W64wTkY+eHqYQul1M6PampewDKpg
         assert_eq!(compared_after_decrypting("1.31", RSA_CERT, RSA_KEY_SECRET), None);
         assert_eq!(compared_after_decrypting("1.31", RSA_CERT, RSA_OTHER_SECRET), NEW);
         assert_eq!(compared_after_decrypting("1.24", RSA_CERT, RSA_OTHER_LEGACY_SECRET), OLD);
+    }
+
+    #[test]
+    fn legacy_des_seed_and_idea_keys_are_read_as_each_minor_reads_them() {
+        let decoder = Some("error:1E08010C:DECODER routines::unsupported:No supported data to decode. Input type: PEM");
+        assert_eq!(tried("1.24", EC_DES_SECRET, "secret"), None);
+        assert_eq!(tried("1.24", EC_DES_SECRET, "wrong-secret"), Some("error:06065064:digital envelope routines:EVP_DecryptFinal_ex:bad decrypt error:0906A065:PEM routines:PEM_do_header:bad decrypt"));
+        assert_eq!(tried("1.25", EC_DES_SECRET, "secret"), decoder);
+        assert_eq!(tried("1.31", EC_SEED_SECRET, "secret"), decoder);
+        assert_eq!(tried("1.24", EC_SEED_SECRET, "secret"), None);
+        assert_eq!(tried("1.18", EC_IDEA_SECRET, "secret"), Some("error:0906B072:PEM routines:PEM_get_EVP_CIPHER_INFO:unsupported encryption"));
+        assert_eq!(tried("1.28", EC_IDEA_SECRET, "secret"), Some("error:04800072:PEM routines::unsupported encryption"));
     }
 
     #[test]
