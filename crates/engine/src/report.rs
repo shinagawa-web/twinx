@@ -369,6 +369,53 @@ mod tests {
     }
 
     #[test]
+    fn the_ssl_directive_follows_the_chosen_minor() {
+        let at = |minor| Some(crate::nginx_version::NginxVersion::find(minor).unwrap());
+        let deprecated = "the \"ssl\" directive is deprecated, use the \"listen ... ssl\" directive instead";
+        for text in ["server {\nlisten 8080;\nssl off;\n}\n", "mail {\nauth_http 127.0.0.1:1;\nssl off;\nserver {\nlisten 143;\nprotocol imap;\n}\n}\n"] {
+            let report = crate::nginx_version::with(at("1.24"), || checked(text, Vec::new()));
+            assert_eq!((report.refused, &report.error, report.warnings.len()), (false, &None, 1), "{text}");
+            assert_eq!(report.warnings[0].message, deprecated);
+            let report = crate::nginx_version::with(at("1.25"), || checked(text, Vec::new()));
+            assert!(report.refused && report.error.as_ref().unwrap().message.starts_with("unknown directive \"ssl\""), "{text}");
+        }
+        let report = crate::nginx_version::with(at("1.18"), || checked("server {\nlisten 8080;\nssl on;\n}\n", Vec::new()));
+        assert_eq!(report.warnings, [said(deprecated, "/c/t.conf", 3)]);
+        assert!(report.refused);
+        let report = crate::nginx_version::with(at("1.18"), || checked("server {\nlisten 8080;\nssl maybe;\n}\n", Vec::new()));
+        assert_eq!(report.error, Some(said("invalid value \"maybe\" in \"ssl\" directive, it must be \"on\" or \"off\"", "/c/t.conf", 3)));
+    }
+
+    #[test]
+    fn stream_listens_follow_the_chosen_minor() {
+        let at = |minor| Some(crate::nginx_version::NginxVersion::find(minor).unwrap());
+        let twice = "stream {\nserver {\nlisten 127.0.0.1:9000 proxy_protocol;\nreturn a;\n}\nserver {\nlisten 127.0.0.1:9000 backlog=10;\nreturn a;\n}\n}\n";
+        let report = crate::nginx_version::with(at("1.25"), || checked(twice, Vec::new()));
+        assert_eq!((report.refused, report.warnings), (false, vec![said("protocol options redefined for 127.0.0.1:9000", "/c/t.conf", 7)]));
+        let report = crate::nginx_version::with(at("1.24"), || checked(twice, Vec::new()));
+        assert_eq!(report.error, Some(said("duplicate \"127.0.0.1:9000\" address and port pair", "/c/t.conf", 7)));
+        assert!(report.warnings.is_empty());
+        let bare = "stream {\nserver {\nlisten 127.0.0.1:9000;\n}\n}\n";
+        let report = crate::nginx_version::with(at("1.26"), || checked(bare, Vec::new()));
+        assert_eq!(report.error, Some(said("no handler for server", "/c/t.conf", 2)));
+        let report = crate::nginx_version::with(at("1.27"), || checked(bare, Vec::new()));
+        assert_eq!((report.refused, report.error), (false, None));
+    }
+
+    #[test]
+    fn a_long_header_both_hidden_and_passed_follows_the_chosen_minor() {
+        let at = |minor| Some(crate::nginx_version::NginxVersion::find(minor).unwrap());
+        let name = format!("X-{}", "a".repeat(45));
+        let text = format!("server {{\nlisten 8080;\nproxy_hide_header {name};\nproxy_pass_header {name};\n}}\n");
+        let report = crate::nginx_version::with(at("1.21"), || checked(&text, Vec::new()));
+        assert_eq!((report.refused, report.error), (false, None));
+        let report = crate::nginx_version::with(at("1.20"), || checked(&text, Vec::new()));
+        assert_eq!(report.error.map(|e| e.message).as_deref(), Some("could not build proxy_headers_hash, you should increase proxy_headers_hash_bucket_size: 64"));
+        let report = crate::nginx_version::with(at("1.20"), || checked(&text.replace(&name, &name[..46]), Vec::new()));
+        assert_eq!((report.refused, report.error), (false, None));
+    }
+
+    #[test]
     fn warnings_before_an_error_are_kept() {
         let report = checked("server {\nlisten 127.0.0.1:8080 http2;\n}\nserver {\nlisten 127.0.0.1:8081 quic ssl;\n}\n", Vec::new());
         assert_eq!(report.warnings, [said("the \"listen ... http2\" directive is deprecated, use the \"http2\" directive instead", "/c/t.conf", 2)]);

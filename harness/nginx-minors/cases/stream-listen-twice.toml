@@ -1,0 +1,13 @@
+conf = '''
+events { }
+stream {
+    server {
+        listen 127.0.0.1:9000 proxy_protocol;
+        return ok;
+    }
+    server {
+        listen 127.0.0.1:9000 backlog=10;
+        return ok;
+    }
+}
+'''

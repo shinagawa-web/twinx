@@ -398,6 +398,7 @@ pub const MOD_DIRECTIVES: &[Spec] = &[
     ("pop3_auth", MSM, 1, usize::MAX, false),
     ("smtp_auth", MSM, 1, usize::MAX, false),
     ("starttls", MSM, 1, 1, false),
+    ("ssl", MSM, 1, 1, false),
     ("auth_http_pass_client_cert", MSM, 1, 1, false),
     ("max_errors", MSM, 1, 1, false),
     ("proxy_protocol", MSM, 1, 1, false),

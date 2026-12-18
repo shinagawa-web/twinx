@@ -1,0 +1,10 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        proxy_hide_header X-Upstream-Request-Correlation-Identifier-Value;
+        proxy_pass_header X-Upstream-Request-Correlation-Identifier-Value;
+    }
+}
+'''

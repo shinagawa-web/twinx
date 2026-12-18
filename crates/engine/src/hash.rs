@@ -3,19 +3,28 @@ use std::collections::HashSet;
 use crate::host::Host;
 
 pub fn hash_init(host: &dyn Host, name: &str, keys: &[Option<&str>], max: u64, bucket: u64) -> Result<Option<String>, String> {
+    hash_init_dropped(host, name, keys, &[], max, bucket)
+}
+
+pub fn hash_init_dropped(host: &dyn Host, name: &str, keys: &[Option<&str>], dropped: &[&str], max: u64, bucket: u64) -> Result<Option<String>, String> {
     let mut warnings = Vec::new();
-    hash_init_into(host, name, keys, max, bucket, &mut warnings)?;
+    build(host, name, keys, dropped, max, bucket, &mut warnings)?;
     Ok(warnings.pop())
 }
 
 pub fn hash_init_into(host: &dyn Host, name: &str, keys: &[Option<&str>], max: u64, bucket: u64, warnings: &mut Vec<String>) -> Result<(), String> {
+    build(host, name, keys, &[], max, bucket, warnings)
+}
+
+fn build(host: &dyn Host, name: &str, keys: &[Option<&str>], dropped: &[&str], max: u64, bucket: u64, warnings: &mut Vec<String>) -> Result<(), String> {
     let line = host.cacheline();
     if max == 0 { return Err(format!("could not build {name}, you should increase {name}_max_size: 0")) }
     if bucket > 65536 - line { return Err(format!("could not build {name}, too large {name}_bucket_size: {bucket}")) }
     let elt = |len: usize| 8 + (len as u64 + 2).div_ceil(8) * 8;
     let hashed: Vec<(u64, u64)> = keys.iter().flatten()
         .map(|k| (k.bytes().fold(0u64, |h, c| h.wrapping_mul(31).wrapping_add(c.to_ascii_lowercase() as u64)), elt(k.len()))).collect();
-    if hashed.iter().any(|&(_, e)| bucket < e + 8) {
+    let dropped_too_long = crate::nginx_version::before("1.21") && dropped.iter().any(|k| bucket < elt(k.len()) + 8);
+    if hashed.iter().any(|&(_, e)| bucket < e + 8) || dropped_too_long {
         return Err(format!("could not build {name}, you should increase {name}_bucket_size: {bucket}"));
     }
     let room = bucket.wrapping_sub(8);

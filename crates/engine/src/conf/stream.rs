@@ -1,4 +1,5 @@
 use super::*;
+use crate::nginx_version::{before, since};
 
 pub fn check_stream_variables(block: &[Directive]) -> Result<(), String> {
     let mut defined = Vec::new();
@@ -437,7 +438,7 @@ pub fn stream_server(host: &dyn Host, d: &Directive, defaults: &HashSet<Socket>,
         for a in e.args[1..].iter().filter(|a| a.starts_with("accept_filter=")) { ignored.push(format!("accept filters \"{a}\" are not supported on this platform, ignored in {}", e.at)) }
         if params != Listening::default() { if udp { server.udp_sockets.push((addr.clone(), params)) } else { server.sockets.push((addr.clone(), params)) } }
         let socket = (addr.clone(), udp);
-        if seen.contains(&socket) { return Err(format!("duplicate \"{}\" address and port pair in {}", shown(host, &e.args[0], &addr), e.at)) }
+        if seen.contains(&socket) || before("1.25") && listened.contains_key(&socket) { return Err(format!("duplicate \"{}\" address and port pair in {}", shown(host, &e.args[0], &addr), e.at)) }
         let set = e.args[1..].iter().any(|p| !["default_server", "udp", "ssl", "proxy_protocol"].contains(&p.as_str()));
         if set && listened.get(&socket).is_some_and(|g| g.set) { return Err(format!("duplicate listen options for {} in {}", shown(host, &e.args[0], &addr), e.at)) }
         if udp { server.udp_listen.push(addr.clone()) } else { server.listen.push(addr.clone()) }
@@ -452,7 +453,7 @@ pub fn stream_server(host: &dyn Host, d: &Directive, defaults: &HashSet<Socket>,
         let protocols = u8::from(has("proxy_protocol")) | (u8::from(has("ssl")) << 1);
         let given = listened.entry(socket).or_default();
         given.set |= set;
-        obsolete.extend(given.protocols(shown(host, &e.args[0], &addr), protocols, set).map(|w| format!("{w} in {}", e.at)));
+        obsolete.extend(given.protocols(shown(host, &e.args[0], &addr), protocols, set).filter(|_| since("1.25")).map(|w| format!("{w} in {}", e.at)));
     }
     if !inner.iter().any(|e| e.name == "listen") { return Err(format!("no \"listen\" is defined for server in {}", d.at)) }
     Ok(server)
@@ -672,6 +673,7 @@ impl Builder<'_> {
         let mut defaults: HashSet<Socket> = HashSet::new();
         let mut listened = HashMap::new();
         let mut inherited = false;
+        let mut unhandled = None;
         self.later = Later::of(block);
         for (i, d) in block.iter().enumerate().filter(|(_, d)| d.name == "server" && stream_reads(d, STREAM)) {
             let inner = d.block.as_deref().unwrap_or_default();
@@ -718,11 +720,13 @@ impl Builder<'_> {
                     }
                 }
             }
+            if before("1.27") && !inner.iter().any(|e| ["proxy_pass", "return", "pass"].contains(&e.name.as_str())) { unhandled.get_or_insert(&d.at); }
             defaults.extend(plain.defaults.iter().cloned());
             servers.push(StreamRead { server: plain, level });
             ats.push(&d.at);
         }
         self.later = Later::default();
+        if let Some(at) = unhandled { return Err(format!("no handler for server in {at}")) }
         let certified = |s: &StreamRead| !s.level.tls.certificates.is_empty();
         let tls = |s: &StreamRead| certified(s) || s.level.tls.reject_handshake;
         let one_default = !self.names_noted() || !ssl::listens_on_a_name(block) || !servers.iter().any(tls);

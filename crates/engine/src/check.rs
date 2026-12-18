@@ -2,7 +2,7 @@ use crate::config::{Directive, Notes};
 use crate::directive_checks::{Refusal, nginx_has, nginx_refusal, nginx_takes};
 use crate::directive_notes::{not_implemented, unimplemented_note};
 use crate::nginx_directives::Context;
-use crate::twinx_directives::{TWINX_DIRECTIVES, twinx_has};
+use crate::twinx_directives::{TWINX_DIRECTIVES, in_version, twinx_has};
 
 pub const DATA_BLOCKS: [&str; 5] = ["types", "map", "geo", "split_clients", "charset_map"];
 
@@ -67,7 +67,7 @@ pub fn refuse_unread(d: &Directive, ctx: Option<Context>) -> Result<(), String> 
 
 pub fn check_directive(d: &Directive, ctx: Context) -> Result<(), String> {
     let at = &d.at;
-    let named = || TWINX_DIRECTIVES.iter().filter(|s| s.0 == d.name);
+    let named = || TWINX_DIRECTIVES.iter().filter(|s| s.0 == d.name && in_version(&d.name));
     let spec = named().find(|s| s.1.contains(&ctx)).or_else(|| named().next());
     let n = d.args.len();
     let refuse = |r: Refusal| Err(format!("{} in {at}", r.text(&d.name)));

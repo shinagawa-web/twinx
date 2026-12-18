@@ -1,5 +1,5 @@
 use super::*;
-use crate::hash::{HashKeys, hash_init, hash_init_into};
+use crate::hash::{HashKeys, hash_init, hash_init_dropped, hash_init_into};
 
 fn hash_number(d: &Directive) -> Result<u64, String> {
     let arg = d.args.first().map_or("", String::as_str);
@@ -94,10 +94,12 @@ pub fn level_hashes(host: &dyn Host, block: &[Directive]) -> Result<Vec<String>,
         }
         Some(exts)
     }
-    fn hide<'a>(hidden: &[&'a str], passed: &[&str]) -> Vec<Option<&'a str>> {
+    fn hide<'a>(hidden: &[&'a str], passed: &[&str]) -> (Vec<Option<&'a str>>, Vec<&'a str>) {
         let mut keys: Vec<&str> = PROXY_HIDE_HEADERS.to_vec();
         for h in hidden { if !keys.iter().any(|k| k.eq_ignore_ascii_case(h)) { keys.push(h) } }
-        keys.into_iter().map(|k| (!passed.iter().any(|p| p.eq_ignore_ascii_case(k))).then_some(k)).collect()
+        let is_passed = |k: &&str| passed.iter().any(|p| p.eq_ignore_ascii_case(k));
+        let dropped = keys.iter().copied().filter(is_passed).collect();
+        (keys.into_iter().map(|k| (!is_passed(&k)).then_some(k)).collect(), dropped)
     }
     fn cache_on(block: &[Directive]) -> Option<bool> {
         let on = |d: &&Directive| d.args.first().is_some_and(|a| a != "off");
@@ -130,6 +132,7 @@ pub fn level_hashes(host: &dyn Host, block: &[Directive]) -> Result<Vec<String>,
         let (types_size, proxy_size) = (sizes.types, sizes.proxy);
         let types_hash = |keys: &[Option<&str>]| if phase == 0 { hash_init(host, "types_hash", keys, types_size.0, types_size.1) } else { Ok(None) };
         let proxy_hash = |keys: &[Option<&str>]| if phase == 2 { hash_init(host, "proxy_headers_hash", keys, proxy_size.0, proxy_size.1) } else { Ok(None) };
+        let hidden_hash = |(keys, dropped): (Vec<Option<&str>>, Vec<&str>)| if phase == 2 { hash_init_dropped(host, "proxy_headers_hash", &keys, &dropped, proxy_size.0, proxy_size.1) } else { Ok(None) };
         let mine = types(block);
         if server.is_some() {
             if let Some(t) = http.types.as_ref().filter(|_| !http.built[0]) {
@@ -149,9 +152,9 @@ pub fn level_hashes(host: &dyn Host, block: &[Directive]) -> Result<Vec<String>,
         if hidden.is_some() || passed.is_some() {
             headers.0 = hidden.unwrap_or_else(|| around.0.clone());
             headers.1 = passed.unwrap_or_else(|| around.1.clone());
-            out.extend(proxy_hash(&hide(&headers.0, &headers.1))?);
+            out.extend(hidden_hash(hide(&headers.0, &headers.1))?);
         } else if server.is_some() && !http.built[1] {
-            out.extend(proxy_hash(&hide(&headers.0, &headers.1))?);
+            out.extend(hidden_hash(hide(&headers.0, &headers.1))?);
             http.built[1] = true;
         }
         let cache = cache_on(block).unwrap_or(around_cache.0);

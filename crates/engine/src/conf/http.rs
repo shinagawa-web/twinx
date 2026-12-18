@@ -38,6 +38,7 @@ pub const HTTP_DIRECTIVES: &[Spec] = &[
     ("expires", HSL | LIF, 1, 2, false),
     ("post_action", HSL | LIF, 1, 1, false),
     ("absolute_redirect", HSL, 1, 1, false),
+    ("ssl", HTTP | SRV, 1, 1, false),
     ("server_tokens", HSL, 1, 1, false),
     ("server_name_in_redirect", HSL, 1, 1, false),
     ("port_in_redirect", HSL, 1, 1, false),
@@ -153,11 +154,22 @@ pub fn add_header(names: &crate::vars::Names, args: &[String], at: &str) -> Resu
 }
 
 impl Builder<'_> {
+    pub fn deprecated_ssl(&mut self, d: &Directive) -> Result<(), String> {
+        let at = |e: String| format!("{e} in {}", d.at);
+        let on = flag(d).map_err(at)?;
+        self.obsolete.push(at("the \"ssl\" directive is deprecated, use the \"listen ... ssl\" directive instead".into()));
+        match on {
+            true => Err(at("\"ssl on\" is not implemented by twinx, use \"listen ... ssl\"".into())),
+            false => Ok(()),
+        }
+    }
+
     pub fn http_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
         let Pending { headers, trailers, browser, .. } = p;
         let at = |e: String| format!("{e} in {}", d.at);
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));
         match d.name.as_str() {
+            "ssl" => self.deprecated_ssl(d)?,
             "absolute_redirect" => level.absolute_redirect = flag(d).map_err(at)?,
             "server_tokens" => level.server_tokens = crate::units::word(&d.args[0], &[("off", false), ("on", true), ("build", true)]).map_err(at)?,
             "lingering_close" => level.lingering_close = crate::units::word(&d.args[0], &[("off", None), ("on", Some(false)), ("always", Some(true))]).map_err(at)?,
