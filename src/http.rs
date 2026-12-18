@@ -1364,18 +1364,22 @@ impl Trailers {
 }
 
 async fn finish(resp: &mut Response, at: (&Level, &Request)) {
-    finish_keeping(resp, at, true).await;
+    finish_with(resp, at, (true, usize::MAX)).await;
 }
 
 async fn finish_discarding(resp: &mut Response, at: (&Level, &Request)) {
-    finish_keeping(resp, at, false).await;
+    finish_with(resp, at, (false, usize::MAX)).await;
 }
 
-async fn finish_keeping(resp: &mut Response, (level, r): (&Level, &Request), keep: bool) {
+async fn finish_within(resp: &mut Response, at: (&Level, &Request), max: usize) {
+    finish_with(resp, at, (true, max)).await;
+}
+
+async fn finish_with(resp: &mut Response, (level, r): (&Level, &Request), (keep, max): (bool, usize)) {
     let Some(mut rest) = resp.rest.take() else { return };
     let (read, ended, why);
-    let keep = keep || rest.store.is_some();
-    (resp.body, read, ended, resp.cut, why) = read_body(&mut rest.conn.stream, &rest.answer[rest.end..], (rest.length, rest.chunked, keep), rest.rate, rest.wait, rest.slot.as_ref()).await;
+    let (keep, max) = if rest.store.is_some() { (true, usize::MAX) } else { (keep, max) };
+    (resp.body, read, ended, resp.cut, why) = read_body(&mut rest.conn.stream, &rest.answer[rest.end..], (rest.length, rest.chunked, keep, max), rest.rate, rest.wait, rest.slot.as_ref()).await;
     if let Some(t) = rest.trailers.as_ref().filter(|_| resp.cut.is_none()) {
         let any = t.take(&mut rest.conn.stream, Some(rest.wait.unwrap_or_default())).await;
         resp.unknown_length |= any && rest.length.is_none();
@@ -1898,26 +1902,44 @@ async fn run_subrequest<'a>(server: &'a Server, method: &str, sub: Request) -> (
 }
 
 async fn sub_body(server: &Server, r: &Request, (uri, target): (&str, &str), vars: &RefCell<crate::ssi::Vars>) -> Option<Vec<u8>> {
-    match sub_answer(server, r, (uri, target), vars).await.0 { Err(true) => None, got => Some(got.unwrap_or_default()) }
+    match sub_answer(server, r, (uri, target), vars, false).await.0 { Err(None) => None, got => Some(got.unwrap_or_default()) }
 }
 
-async fn sub_answer(server: &Server, r: &Request, (uri, target): (&str, &str), vars: &RefCell<crate::ssi::Vars>) -> (Result<Vec<u8>, bool>, bool, usize) {
+async fn sub_answer(server: &Server, r: &Request, (uri, target): (&str, &str), vars: &RefCell<crate::ssi::Vars>, in_memory: bool) -> (Result<Vec<u8>, Failure>, bool, usize) {
     let (mut resp, at, done) = subrequest_at(server, r, uri, target).await;
+    let limit = at.subrequest_output_buffer_size;
     if let Some(name) = resp.pool_missing.take().filter(|_| [200, 206].contains(&resp.status)) {
         error_log(at, &done, &format!("thread pool \"{name}\" not found"));
-        return (Err(true), false, at.subrequest_output_buffer_size);
+        return (Err(None), false, limit);
     }
     let failed = resp.status >= 300 && !resp.proxied && !resp.fastcgi;
-    if at.gunzip && resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && h.1.eq_ignore_ascii_case("gzip")) {
+    let gzipped = at.gunzip && resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && h.1.eq_ignore_ascii_case("gzip"));
+    if gzipped {
         finish(&mut resp, (at, &done)).await;
         load(&done, at, &mut resp);
         if !gunzip(&mut resp) && ![204, 304].contains(&resp.status) { unended(at, &done, &mut resp); }
     }
     let (subbing, nested) = (subs(at, &done, &resp), ssis(at, &resp));
-    finish(&mut resp, (at, &done)).await;
+    let capped = in_memory && !gzipped && subbing.is_none() && !nested;
+    if let Some(n) = told_length(&resp).filter(|&n| capped && n > limit) {
+        return (Err(Some(format!("{TOO_BIG}: {n}"))), failed, limit);
+    }
+    finish_within(&mut resp, (at, &done), if capped { limit } else { usize::MAX }).await;
     load(&done, at, &mut resp);
     let body = match subbing { Some(m) => m.replace(resp.bytes(), at.sub_filter_once, |i| crate::vars::bytes(&at.sub_filter[i].1.render(&done, &Sent::default()))), None => resp.bytes().to_vec() };
-    (if nested { Box::pin(ssi_body(server, at, &done, body, vars)).await } else { Ok(body) }, failed, at.subrequest_output_buffer_size)
+    (if nested { Box::pin(ssi_body(server, at, &done, body, vars)).await } else { Ok(body) }, failed, limit)
+}
+
+const TOO_BIG: &str = "too big subrequest response";
+
+type Failure = Option<String>;
+
+fn told_length(resp: &Response) -> Option<usize> {
+    match (&resp.rest, &resp.file) {
+        (Some(rest), _) => rest.length,
+        (_, Some(file)) => Some(file.len as usize),
+        _ => resp.told.flatten(),
+    }
 }
 
 fn ssis(level: &Level, resp: &Response) -> bool {
@@ -1941,18 +1963,18 @@ async fn ssi(server: &Server, level: &Level, r: &Request, resp: &mut Response) {
     }
     match ssi_body(server, level, r, resp.bytes().to_vec(), &RefCell::default()).await {
         Ok(body) => (resp.body, resp.cached) = (body, None),
-        Err(logged) => {
-            if !logged { log_at(level, r, "error", "too big subrequest response while sending to client", ""); }
+        Err(why) => {
+            if let Some(why) = why { log_at(level, r, "error", &format!("{why} while sending to client"), ""); }
             *resp = special(444);
         }
     }
 }
 
-type Included<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, bool>> + 'a>>;
+type Included<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, Failure>> + 'a>>;
 
 struct Include<'a> { body: Included<'a>, set: Option<String>, wait: bool }
 
-async fn ssi_body(server: &Server, level: &Level, r: &Request, body: Vec<u8>, vars: &RefCell<crate::ssi::Vars>) -> Result<Vec<u8>, bool> {
+async fn ssi_body(server: &Server, level: &Level, r: &Request, body: Vec<u8>, vars: &RefCell<crate::ssi::Vars>) -> Result<Vec<u8>, Failure> {
     let (mut out, mut pending) = (Vec::new(), Vec::new());
     let (mut timefmt, mut errmsg) = (crate::ssi::TIMEFMT.to_string(), crate::ssi::ERROR.to_vec());
     let mut state = Conditional { output: true, chosen: false, open: false };
@@ -2022,10 +2044,10 @@ impl Conditional {
     }
 }
 
-async fn settle(out: &mut Vec<u8>, pending: Vec<(usize, Included<'_>)>) -> Result<Vec<u8>, bool> {
+async fn settle(out: &mut Vec<u8>, pending: Vec<(usize, Included<'_>)>) -> Result<Vec<u8>, Failure> {
     use std::task::Poll;
     let (at, mut subs): (Vec<_>, Vec<_>) = pending.into_iter().unzip();
-    let mut bodies: Vec<Option<Result<Vec<u8>, bool>>> = subs.iter().map(|_| None).collect();
+    let mut bodies: Vec<Option<Result<Vec<u8>, Failure>>> = subs.iter().map(|_| None).collect();
     std::future::poll_fn(|cx| {
         let mut ready = true;
         for (sub, body) in subs.iter_mut().zip(bodies.iter_mut()).filter(|(_, b)| b.is_none()) {
@@ -2033,7 +2055,7 @@ async fn settle(out: &mut Vec<u8>, pending: Vec<(usize, Included<'_>)>) -> Resul
         }
         if ready { Poll::Ready(()) } else { Poll::Pending }
     }).await;
-    let mut bodies = bodies.into_iter().map(|b| b.unwrap_or(Ok(Vec::new()))).collect::<Result<Vec<_>, bool>>()?;
+    let mut bodies = bodies.into_iter().map(|b| b.unwrap_or(Ok(Vec::new()))).collect::<Result<Vec<_>, Failure>>()?;
     let last = if at.last() == Some(&usize::MAX) { bodies.pop().unwrap_or_default() } else { Vec::new() };
     for (&at, body) in at.iter().zip(bodies).rev() { out.splice(at..at, body); }
     Ok(last)
@@ -2070,8 +2092,8 @@ fn ssi_command<'a>(server: &'a Server, r: &'a Request, (name, params): (&str, &[
             let stub = param("stub").map(|name| blocks.get(name).cloned().ok_or(())).transpose()?;
             let in_memory = param("set").is_some();
             let body = Box::pin(async move {
-                let (body, failed, limit) = sub_answer(server, r, (&uri, &target), vars).await;
-                let body = body.and_then(|b| if in_memory && b.len() > limit { Err(false) } else { Ok(b) })?;
+                let (body, failed, limit) = sub_answer(server, r, (&uri, &target), vars, in_memory).await;
+                let body = body.and_then(|b| if in_memory && b.len() > limit { Err(Some(TOO_BIG.to_string())) } else { Ok(b) })?;
                 Ok(stub.filter(|_| failed).unwrap_or(body))
             });
             return Ok(Some(Include { body, set: param("set").map(str::to_ascii_lowercase), wait }));
@@ -5267,11 +5289,12 @@ fn upstream_header(line: &str) -> Option<(&str, &str)> {
     (!invalid).then(|| (name, value.trim_matches(' ')))
 }
 
-async fn read_body(s: &mut Stream, after: &[u8], (length, chunked, keep): (Option<usize>, bool, bool), rate: u64, wait: Option<Duration>, slot: Option<&crate::h2::Slot>) -> (Vec<u8>, usize, bool, Option<Box<Cut>>, String) {
+async fn read_body(s: &mut Stream, after: &[u8], (length, chunked, keep, max): (Option<usize>, bool, bool, usize), rate: u64, wait: Option<Duration>, slot: Option<&crate::h2::Slot>) -> (Vec<u8>, usize, bool, Option<Box<Cut>>, String) {
     let (mut intake, mut chunk, mut failed, mut malformed, mut why) = (Intake::new(rate, after.len()), Vec::new(), false, false, PREMATURE.to_string());
     let (mut body, mut data, mut read, mut got) = (Body::new(length.filter(|_| slot.is_none()).map(|n| n as u64), chunked), Vec::new(), after.len(), false);
-    let mut came = body.take(after, &mut data);
+    let (mut came, mut over) = (body.take(after, &mut data), false);
     while came == Came::More {
+        if data.len() > max { over = true; break }
         if !keep { got |= !data.is_empty(); data.clear(); }
         let n = match read_piece(s, &mut chunk, 4096, (&mut intake, read), wait, slot).await {
             Ok(n) => n,
@@ -5289,7 +5312,7 @@ async fn read_body(s: &mut Stream, after: &[u8], (length, chunked, keep): (Optio
         came = body.take(&chunk[..n], &mut data);
     }
     if !keep { data.clear(); }
-    let cut = body.cut(failed).then(|| Box::new(Cut { length, malformed: malformed || came == Came::Malformed, failed: None }));
+    let cut = (over || body.cut(failed)).then(|| Box::new(Cut { length, malformed: malformed || came == Came::Malformed, failed: None }));
     if came == Came::Malformed { why = "upstream sent invalid chunked response".to_string(); }
     let why = if cut.is_none() || why.is_empty() { String::new() } else { format!("{why} while reading upstream") };
     (data, read, came == Came::Whole { followed: false }, cut, why)
@@ -5792,7 +5815,7 @@ pub(crate) mod tests {
             });
             let mut s = Stream::Pipe(theirs.into());
             let length = (!chunked).then_some(total);
-            let got = read_body(&mut s, b"", (length, chunked, keep), 0, None, None).await;
+            let got = read_body(&mut s, b"", (length, chunked, keep, usize::MAX), 0, None, None).await;
             drop(writer.await.unwrap());
             (got.0.len(), got.0.capacity(), got.2, got.3.is_none())
         });
@@ -5999,6 +6022,57 @@ pub(crate) mod tests {
         let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         assert_eq!(exchanged(&config.servers[0], "/s.html").split_once("\r\n\r\n").unwrap().1, "iii|iii");
         assert!(!exchanged(&config.servers[0], "/t.html").contains("200 OK"));
+    }
+
+    #[test]
+    fn ssi_in_memory_includes_stop_reading_the_upstream_past_the_buffer_size() {
+        let heads = ["HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n", "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"];
+        for (i, head) in heads.into_iter().enumerate() {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let upstream = thread::spawn(move || {
+                let (mut conn, _) = listener.accept().unwrap();
+                conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut seen = [0; 4096];
+                let _ = std::io::Read::read(&mut conn, &mut seen);
+                let _ = std::io::Write::write_all(&mut conn, head.as_bytes());
+                let piece = if i == 2 { format!("4000\r\n{}\r\n", "x".repeat(0x4000)) } else { "x".repeat(0x4000) };
+                if i > 0 { let _ = std::io::Write::write_all(&mut conn, piece.as_bytes()); }
+                let _ = std::io::Read::read(&mut conn, &mut seen);
+            });
+            let text = format!("http {{ server {{ location /t {{ ssi on; return 200 'a<!--#include virtual=\"/u\" set=\"x\" -->b'; }} location /u {{ subrequest_output_buffer_size 4k; proxy_read_timeout 5s; proxy_pass http://127.0.0.1:{port}; }} }} }}");
+            let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
+            let started = Instant::now();
+            let got = exchanged(&config.servers[0], "/t.html");
+            assert!(started.elapsed() < Duration::from_secs(3), "{head:?}: {:?}", started.elapsed());
+            assert!(!got.contains("200 OK"), "{head:?}: {got:?}");
+            upstream.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn an_upstream_body_is_read_only_up_to_the_cap() {
+        for chunked in [false, true] {
+            let (len, ended, cut) = block_on(async move {
+                let (mine, theirs) = tokio::io::duplex(65536);
+                let writer = crate::clock::spawn_local(async move {
+                    let mut mine = mine;
+                    let piece = vec![b'x'; 10_000];
+                    for _ in 0..30 {
+                        if chunked && mine.write_all(format!("{:x}\r\n", piece.len()).as_bytes()).await.is_err() { break }
+                        if mine.write_all(&piece).await.is_err() { break }
+                        if chunked && mine.write_all(b"\r\n").await.is_err() { break }
+                    }
+                });
+                let mut s = Stream::Pipe(theirs.into());
+                let got = read_body(&mut s, b"", ((!chunked).then_some(300_000), chunked, true, 4096), 0, None, None).await;
+                drop(s);
+                writer.await.unwrap();
+                (got.0.len(), got.2, got.3.is_some())
+            });
+            assert!((4097..=8192).contains(&len), "{chunked}: {len}");
+            assert_eq!((ended, cut), (false, true));
+        }
     }
 
     #[test]
