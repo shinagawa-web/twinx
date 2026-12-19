@@ -15,6 +15,7 @@ pub enum Kind {
     Trusted,
     Crl,
     ConfCertificate,
+    ConfPrivateKey,
 }
 
 impl Kind {
@@ -29,7 +30,7 @@ impl Kind {
             Kind::Client => "ssl_client_certificate",
             Kind::Trusted => "ssl_trusted_certificate",
             Kind::Crl => "ssl_crl",
-            Kind::ConfCertificate => "ssl_conf_command",
+            Kind::ConfCertificate | Kind::ConfPrivateKey => "ssl_conf_command",
         }
     }
 
@@ -103,7 +104,8 @@ impl Load {
             let given = match kind {
                 Kind::Certificate | Kind::Key => self.pem_file(*kind, path, files, &mut cert, lines.as_deref())?,
                 Kind::Client | Kind::Trusted | Kind::Crl => ca_file(*kind, path, files)?,
-                Kind::ConfCertificate => conf_file(path, files)?,
+                Kind::ConfCertificate => conf_file("Certificate", path, files)?,
+                Kind::ConfPrivateKey => conf_file("PrivateKey", path, files)?,
                 _ => read(*kind, path, at, files)?,
             };
             if !given { unread.push((format!("{}{}", self.module, kind.directive()), path.clone(), at.clone())) }
@@ -175,22 +177,23 @@ fn ca_file(kind: Kind, path: &Path, files: &dyn Files) -> Result<bool, String> {
     }
 }
 
-fn conf_file(path: &Path, files: &dyn Files) -> Result<bool, String> {
+fn conf_file(command: &str, path: &Path, files: &dyn Files) -> Result<bool, String> {
     match files.bytes(path, None) {
         Ok(_) => Ok(true),
-        Err(e) if matches!(e, Unread::Open(2, _)) || e == Unread::NotGiven && files.whole() => Err(conf_certificate_missing(path)),
+        Err(e) if matches!(e, Unread::Open(2, _)) || e == Unread::NotGiven && files.whole() => Err(conf_command_missing(command, path)),
         Err(_) => Ok(false),
     }
 }
 
-pub fn conf_certificate_missing(path: &Path) -> String {
+pub fn conf_command_missing(command: &str, path: &Path) -> String {
     let p = path.display();
     let queue = if since("1.25") {
         format!("error:80000002:system library::No such file or directory:calling fopen({p}, r) error:10080002:BIO routines::system lib error:0A080002:SSL routines::system lib error:0A000180:SSL routines::bad value")
     } else {
-        format!("error:02001002:system library:fopen:No such file or directory:fopen('{p}','r') error:20074002:BIO routines:file_ctrl:system lib error:140DC002:SSL routines:use_certificate_chain_file:system lib error:1414E180:SSL routines:SSL_CONF_cmd:bad value")
+        let routine = if command == "PrivateKey" { "140B0002:SSL routines:SSL_CTX_use_PrivateKey_file" } else { "140DC002:SSL routines:use_certificate_chain_file" };
+        format!("error:02001002:system library:fopen:No such file or directory:fopen('{p}','r') error:20074002:BIO routines:file_ctrl:system lib error:{routine}:system lib error:1414E180:SSL routines:SSL_CONF_cmd:bad value")
     };
-    format!("SSL_CONF_cmd(\"Certificate\", \"{p}\") failed (SSL: {queue}:cmd=Certificate, value={p})")
+    format!("SSL_CONF_cmd(\"{command}\", \"{p}\") failed (SSL: {queue}:cmd={command}, value={p})")
 }
 
 fn read(kind: Kind, path: &Path, at: &str, files: &dyn Files) -> Result<bool, String> {
@@ -625,6 +628,14 @@ pAQeBBx1uRWWZdmD43mWIEL2M00IGEuEUJUGoPzsSAsE
         let load = Load { prefix: PathBuf::new(), module: "", files: vec![(Kind::ConfCertificate, PathBuf::from("/c/c.pem"), "t.conf:3".into())], passwords: None };
         assert_eq!(at_nginx("1.24", || load.check(&files)).unwrap_err(), "SSL_CONF_cmd(\"Certificate\", \"/c/c.pem\") failed (SSL: error:02001002:system library:fopen:No such file or directory:fopen('/c/c.pem','r') error:20074002:BIO routines:file_ctrl:system lib error:140DC002:SSL routines:use_certificate_chain_file:system lib error:1414E180:SSL routines:SSL_CONF_cmd:bad value:cmd=Certificate, value=/c/c.pem)");
         assert_eq!(at_nginx("1.25", || load.check(&files)).unwrap_err(), "SSL_CONF_cmd(\"Certificate\", \"/c/c.pem\") failed (SSL: error:80000002:system library::No such file or directory:calling fopen(/c/c.pem, r) error:10080002:BIO routines::system lib error:0A080002:SSL routines::system lib error:0A000180:SSL routines::bad value:cmd=Certificate, value=/c/c.pem)");
+    }
+
+    #[test]
+    fn a_missing_conf_command_private_key_words_ssl_conf_cmd_per_minor() {
+        let files = Given(HashMap::new());
+        let load = Load { prefix: PathBuf::new(), module: "", files: vec![(Kind::ConfPrivateKey, PathBuf::from("/c/k.pem"), "t.conf:3".into())], passwords: None };
+        assert_eq!(at_nginx("1.24", || load.check(&files)).unwrap_err(), "SSL_CONF_cmd(\"PrivateKey\", \"/c/k.pem\") failed (SSL: error:02001002:system library:fopen:No such file or directory:fopen('/c/k.pem','r') error:20074002:BIO routines:file_ctrl:system lib error:140B0002:SSL routines:SSL_CTX_use_PrivateKey_file:system lib error:1414E180:SSL routines:SSL_CONF_cmd:bad value:cmd=PrivateKey, value=/c/k.pem)");
+        assert_eq!(at_nginx("1.25", || load.check(&files)).unwrap_err(), "SSL_CONF_cmd(\"PrivateKey\", \"/c/k.pem\") failed (SSL: error:80000002:system library::No such file or directory:calling fopen(/c/k.pem, r) error:10080002:BIO routines::system lib error:0A080002:SSL routines::system lib error:0A000180:SSL routines::bad value:cmd=PrivateKey, value=/c/k.pem)");
     }
 
     #[test]

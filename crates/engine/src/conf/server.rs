@@ -165,6 +165,7 @@ impl Builder<'_> {
                 files.extend(l.ssl_session_ticket_key.iter().map(|f| (Kind::TicketKey, f.clone(), self.block_end.clone())));
                 files.extend(l.ssl_stapling_file.iter().filter(|_| l.ssl_stapling).map(|f| (Kind::Stapling, f.clone(), given("ssl_stapling_file"))));
                 files.extend(commanded.iter().flat_map(|c| &c.files[0]).filter(|f| !f.to_string_lossy().contains('$')).map(|f| (Kind::ConfCertificate, f.clone(), given("ssl_conf_command"))));
+                files.extend(commanded.iter().flat_map(|c| &c.files[1]).filter(|f| !f.to_string_lossy().contains('$')).map(|f| (Kind::ConfPrivateKey, f.clone(), given("ssl_conf_command"))));
             }
             if !self.host.files().complete() && !files.is_empty() {
                 let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), module: "", files, passwords: l.ssl_password_file.clone() };
@@ -222,7 +223,7 @@ impl Builder<'_> {
             let j = joined.get(&i).unwrap_or(d);
             if self.analysis && !self.loading {
                 let named = |name: &str| conf_command_file(name);
-                let file = if d.name.ends_with("ssl_conf_command") { d.args.get(1).filter(|_| named(&d.args[0]) && (self.host.files().complete() || !(d.name == "ssl_conf_command" && ctx & (HTTP | SRV) != 0 && d.args[0].eq_ignore_ascii_case("Certificate")))) } else { d.args.first().filter(|_| TLS_FILES.contains(&d.name.as_str()) && (self.host.files().complete() || !(ctx & (HTTP | SRV) != 0 && matches!(d.name.as_str(), "ssl_certificate" | "ssl_certificate_key" | "ssl_password_file" | "ssl_session_ticket_key" | "ssl_dhparam" | "ssl_stapling_file") || ssl::ssl_to(&d.name).is_some()))) };
+                let file = if d.name.ends_with("ssl_conf_command") { d.args.get(1).filter(|_| named(&d.args[0]) && (self.host.files().complete() || !(d.name == "ssl_conf_command" && ctx & (HTTP | SRV) != 0 && (d.args[0].eq_ignore_ascii_case("Certificate") || d.args[0].eq_ignore_ascii_case("PrivateKey"))))) } else { d.args.first().filter(|_| TLS_FILES.contains(&d.name.as_str()) && (self.host.files().complete() || !(ctx & (HTTP | SRV) != 0 && matches!(d.name.as_str(), "ssl_certificate" | "ssl_certificate_key" | "ssl_password_file" | "ssl_session_ticket_key" | "ssl_dhparam" | "ssl_stapling_file") || ssl::ssl_to(&d.name).is_some()))) };
                 if let Some(file) = file.filter(|f| !f.contains('$')) { self.note(&d.at, format!("{} \"{file}\" not loaded", d.name)) }
             }
             let at = |e: String| crate::units::at(d, e);
