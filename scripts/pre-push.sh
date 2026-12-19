@@ -16,6 +16,35 @@ if [ "${1:-}" = --in-vm ]; then
     sleep 2
   done
   export CARGO_TARGET_DIR=~/pre-push-target-$n
+  if [ ! -e .git ]; then
+    record=$CARGO_TARGET_DIR/pre-push-sources
+    mkdir -p "$CARGO_TARGET_DIR"
+    touch "$record"
+    find . \( -path ./target -o -path ./results \) -prune -o -type f -printf '%P\0' |
+      xargs -0 -r sha256sum |
+      awk -v now="$(date +%s.%N)" -v rec="$record" '
+        BEGIN {
+          while ((getline l < rec) > 0) {
+            rest = substr(l, 66); sp = index(rest, " ")
+            hash[substr(rest, sp + 1)] = substr(l, 1, 64); time[substr(rest, sp + 1)] = substr(rest, 1, sp - 1)
+          }
+        }
+        {
+          h = substr($0, 1, 64); p = substr($0, 67)
+          print h, (hash[p] == h ? time[p] : now), p
+        }' >"$record.new"
+    mv "$record.new" "$record"
+    t="" files=()
+    while IFS=' ' read -r _ mtime path; do
+      if [ "$mtime" != "$t" ] && [ ${#files[@]} -gt 0 ]; then
+        touch -d "@$t" -- "${files[@]}"
+        files=()
+      fi
+      t=$mtime
+      files+=("$path")
+    done < <(sort -k2,2 "$record")
+    [ ${#files[@]} -eq 0 ] || touch -d "@$t" -- "${files[@]}"
+  fi
   summary=()
   status=0
   step() {
