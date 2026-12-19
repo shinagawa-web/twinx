@@ -153,11 +153,15 @@ def send(ip, data):
     return f"status {status}"
 
 
+class Uncompilable(Exception):
+    pass
+
+
 def pcre(pattern, text, flags=0):
     try:
         return re.search(re.sub(r"\(\?<(\w+)>", r"(?P<\1>", pattern), text, flags)
-    except re.error:
-        return None
+    except re.error as e:
+        raise Uncompilable(f"harness error: Python re cannot compile {pattern!r} to expand captures: {e}") from e
 
 
 def captures(answer, r):
@@ -200,7 +204,12 @@ def twinx_answer(answer, conf, r):
         m = RETURN.search(text)
         if m:
             text = m.group(1)
-            return "body " + (VARIABLE.sub(captures(answer, r), text) if "$" in text else text)
+            if "$" not in text:
+                return "body " + text
+            try:
+                return "body " + VARIABLE.sub(captures(answer, r), text)
+            except Uncompilable as e:
+                return str(e)
     return f"chosen line {line} without return 200"
 
 
