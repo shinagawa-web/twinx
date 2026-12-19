@@ -1,0 +1,9 @@
+conf = '''
+events { }
+http {
+    keepalive_timeout 5x;
+    server {
+        listen 8080;
+    }
+}
+'''

@@ -1,0 +1,9 @@
+conf = '''
+events { }
+http {
+    proxy_temp_path /tmp/proxy 1 2 3 4;
+    server {
+        listen 8080;
+    }
+}
+'''

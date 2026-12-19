@@ -1,0 +1,9 @@
+conf = '''
+events { }
+http {
+    client_max_body_size 10q;
+    server {
+        listen 8080;
+    }
+}
+'''

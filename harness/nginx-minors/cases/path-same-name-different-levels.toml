@@ -1,0 +1,10 @@
+conf = '''
+events { }
+http {
+    proxy_temp_path /tmp/shared 1;
+    fastcgi_temp_path /tmp/shared 2;
+    server {
+        listen 8080;
+    }
+}
+'''

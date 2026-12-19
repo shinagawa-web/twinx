@@ -1,0 +1,6 @@
+conf = '''
+events { }
+http {
+    server;
+}
+'''
