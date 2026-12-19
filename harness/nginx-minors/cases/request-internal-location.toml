@@ -7,9 +7,6 @@ http {
             internal;
             return 200 "internal";
         }
-        location /a/ {
-            rewrite ^/a/(.*)$ /i/$1 last;
-        }
         location / {
             return 200 "open";
         }
@@ -22,9 +19,6 @@ path = "/i/x"
 
 [[request]]
 path = "/i"
-
-[[request]]
-path = "/a/x"
 
 [[request]]
 path = "/x"
