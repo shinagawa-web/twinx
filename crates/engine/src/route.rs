@@ -20,8 +20,10 @@ pub fn server<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr, host: Opti
 }
 
 pub fn named<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr, host: Option<&str>, steps: &Steps) -> Result<Option<(&'a ServerOf<K>, &'a ServerName, Captures)>, Failed> {
-    name_search(config.servers.iter().filter(|s| s.listen.contains(listen)).map(|s| (s, &s.names[..])), host, steps)
+    name_search(config.servers.iter().filter(|s| s.listen.contains(listen)).map(|s| (s, if s.names.is_empty() { &UNNAMED[..] } else { &s.names[..] })), host, steps)
 }
+
+static UNNAMED: [ServerName; 1] = [ServerName::Exact(String::new())];
 
 pub fn name_search<'a, T: Copy>(on: impl Iterator<Item = (T, &'a [ServerName])> + Clone, host: Option<&str>, steps: &Steps) -> Result<Option<(T, &'a ServerName, Captures)>, Failed> {
     let on = || on.clone();
@@ -38,7 +40,7 @@ pub fn name_search<'a, T: Copy>(on: impl Iterator<Item = (T, &'a [ServerName])> 
         if found.as_ref().is_some_and(|f| best.as_ref().is_none_or(|b| (f.0, f.1) < (b.0, b.1))) { best = found; }
     }
     if let Some((_, _, s, n)) = best { return Ok(Some((s, n, Vec::new()))); }
-    for (s, n) in on().flat_map(|(s, names)| names.iter().map(move |n| (s, n))) {
+    for (s, n) in on().flat_map(|(s, names)| names.iter().map(move |n| (s, n))).filter(|_| !host.is_empty()) {
         let ServerName::Regex(re) = n else { continue };
         let Some(c) = re.captures(host, steps)? else { continue };
         let captures = re.names().enumerate().flat_map(|(i, name)| { let v = c.get(i); [Some(i.to_string()), name.map(String::from)].into_iter().flatten().map(move |n| (n, v.to_string())) }).collect();
@@ -154,6 +156,15 @@ mod tests {
         assert_eq!(at(&unix, "b.x"), "t:3");
         assert_eq!(server(&config, &inet, Some("c1"), &Default::default()).1, [("0", "c1"), ("1", "c"), ("n", "c")].map(|(n, v)| (n.to_string(), v.to_string())));
         assert!(matches!(named(&config, &inet, None, &Default::default()), Ok(None)));
+    }
+
+    #[test]
+    fn no_host_takes_the_first_server_with_an_empty_name_and_skips_regexes() {
+        let config = read("server { listen 127.0.0.1:80 default_server; }\nserver { listen 127.0.0.1:80; server_name \"\"; }\nserver { listen 127.0.0.1:80; server_name ~^$; }");
+        let inet = Socket::Inet("127.0.0.1:80".parse().unwrap());
+        assert_eq!(server(&config, &inet, None, &Default::default()).0.at, "t:3");
+        let config = read("server { listen 127.0.0.1:80 default_server; server_name a; }\nserver { listen 127.0.0.1:80; server_name ~^$; }\nserver { listen 127.0.0.1:80; server_name \"\"; }");
+        assert_eq!(server(&config, &inet, None, &Default::default()).0.at, "t:5");
     }
 
     #[test]
