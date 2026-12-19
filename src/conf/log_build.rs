@@ -19,7 +19,7 @@ pub(super) struct BuiltLogs {
 pub(super) fn build_logs(list: Vec<LogPlain>) -> BuiltLogs {
     let mut built = BuiltLogs::default();
     for LogPlain { syslog, buffer } in list {
-        let file = Arc::new(crate::log::Log { file: std::sync::OnceLock::new(), syslog, unix: std::sync::OnceLock::new() });
+        let file = Arc::new(crate::log::Log { file: std::sync::OnceLock::new(), syslog, unix: std::sync::OnceLock::new(), alerts: std::sync::OnceLock::new() });
         built.buffers.push(buffer.map(|(size, flush, gzip)| Arc::new(crate::log::Buffer::new(file.clone(), size as usize, flush, gzip))));
         built.files.push(file);
     }
@@ -53,6 +53,9 @@ impl BuiltLogs {
             if level.is_none_or(|l| l <= 5) { config.crit_logs.push(file.clone()) }
             if level.is_some_and(|l| l <= 3) { config.warn_logs.push(file.clone()) }
             if level.is_none_or(|l| l <= 2) { config.notice_logs.push(file.clone()) }
+        }
+        for file in self.files.iter().filter(|f| f.syslog.is_some()) {
+            let _ = file.alerts.set(config.alert_logs.iter().map(Arc::downgrade).collect());
         }
     }
 }

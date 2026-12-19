@@ -17,12 +17,17 @@ pub struct Log {
     pub file: std::sync::OnceLock<File>,
     pub syslog: Option<Syslog>,
     pub unix: std::sync::OnceLock<(std::os::unix::net::UnixDatagram, PathBuf)>,
+    pub alerts: std::sync::OnceLock<Vec<std::sync::Weak<Log>>>,
+}
+
+thread_local! {
+    static BUSY: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
 impl Log {
     pub fn file(file: File) -> Log {
-        Log { file: file.into(), syslog: None, unix: std::sync::OnceLock::new() }
+        Log { file: file.into(), syslog: None, unix: std::sync::OnceLock::new(), alerts: std::sync::OnceLock::new() }
     }
 }
 
@@ -37,12 +42,27 @@ fn message(syslog: &Syslog, line: &[u8]) -> Vec<u8> {
 
 impl Log {
     pub fn write_all(&self, line: &[u8]) -> std::io::Result<()> {
-        if let (Some((socket, path)), Some(s)) = (self.unix.get(), &self.syslog) { return socket.send_to(&message(s, line), path).map(drop) }
+        if let (Some((socket, path)), Some(s)) = (self.unix.get(), &self.syslog) {
+            let sent = socket.send_to(&message(s, line), path).map(drop);
+            if let Err(e) = &sent && e.kind() != std::io::ErrorKind::WouldBlock { self.alert(&format!("connect() failed {} while logging to syslog, server: unix:{}", crate::http::os_error(e), path.display())) }
+            return sent
+        }
         let Some(mut file) = self.file.get() else { return Ok(()) };
         match &self.syslog {
             Some(s) => file.write(&message(s, line)).map(drop),
             None => file.write_all(line),
         }
+    }
+
+    fn alert(&self, msg: &str) {
+        let me = self as *const Log as usize;
+        if BUSY.with_borrow(|b| b.contains(&me)) { return }
+        BUSY.with_borrow_mut(|b| b.push(me));
+        let line = format!("{} [alert] {}#0: {msg}\n", crate::clock::local().format("%Y/%m/%d %H:%M:%S"), std::process::id());
+        for log in self.alerts.get().into_iter().flatten().filter_map(std::sync::Weak::upgrade) {
+            if !std::ptr::eq(&*log, self) { let _ = log.write_all(line.as_bytes()); }
+        }
+        BUSY.with_borrow_mut(|b| b.retain(|&p| p != me));
     }
 }
 
@@ -212,7 +232,7 @@ mod tests {
         let out = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         out.connect(socket.local_addr().unwrap()).unwrap();
         let syslog = |severity, hostname: Option<&str>| Syslog { facility: 1, severity, tag: "t".into(), hostname: hostname.map(str::to_string) };
-        let log = Log { file: File::from(std::os::fd::OwnedFd::from(out.try_clone().unwrap())).into(), syslog: Some(syslog(None, Some("h"))), unix: std::sync::OnceLock::new() };
+        let log = Log { file: File::from(std::os::fd::OwnedFd::from(out.try_clone().unwrap())).into(), syslog: Some(syslog(None, Some("h"))), unix: std::sync::OnceLock::new(), alerts: std::sync::OnceLock::new() };
         let mut buf = [0u8; 512];
         for (line, pri) in [("2026/12/03 01:00:00 [warn] 1#0: x\n", "<12>"), ("2026/12/03 01:00:00 [bogus] 1#0: x\n", "<11>"), ("short", "<11>")] {
             log.write_all(line.as_bytes()).unwrap();
@@ -225,6 +245,23 @@ mod tests {
         assert!(bare.ends_with(" t: a") && bare.len() == "<14>Dec  3 01:00:00 t: a".len(), "{bare}");
         let file = Log::file(OpenOptions::new().write(true).open("/dev/null").unwrap());
         file.write_all(b"line\n").unwrap();
+    }
+
+    #[test]
+    fn missing_unix_syslog_socket_logs_an_alert_to_the_main_logs() {
+        let dir = std::env::temp_dir().join(format!("twinx-syslog-alert-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("error.log");
+        let main = Arc::new(Log::file(OpenOptions::new().create(true).append(true).open(&out).unwrap()));
+        let syslog = Arc::new(Log { file: std::sync::OnceLock::new(), syslog: Some(Syslog { facility: 23, severity: None, tag: "nginx".into(), hostname: None }), unix: std::sync::OnceLock::new(), alerts: std::sync::OnceLock::new() });
+        let missing = dir.join("missing.sock");
+        syslog.unix.set((std::os::unix::net::UnixDatagram::unbound().unwrap(), missing.clone())).unwrap();
+        syslog.alerts.set(vec![Arc::downgrade(&main), Arc::downgrade(&syslog)]).unwrap();
+        assert!(syslog.write_all(b"2026/12/19 01:00:00 [error] 1#0: x\n").is_err());
+        let got = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(got.lines().count(), 1, "{got}");
+        assert!(got.ends_with(&format!(" [alert] {}#0: connect() failed (2: No such file or directory) while logging to syslog, server: unix:{}\n", std::process::id(), missing.display())), "{got}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -1012,7 +1012,7 @@ mod tests {
         let text = "events { } http {\nmore_set_headers \"X: y\";\nserver {\nlisten 127.0.0.1:8080;\nmodsecurity on;\nlocation / {\ncontent_by_lua_block { ngx.say(\"}\") }\naccess_by_lua_file x.lua;\n}\nlocation /p { proxy_pass http://late.invalid; }\n}\n}\n";
         assert_eq!(
             checked(text),
-            answer("null", concat!(
+            answer(r#"{"message":"unknown directive \"more_set_headers\"","file":"t.conf","line":2}"#, concat!(
                 r#"{"message":"unknown directive \"more_set_headers\", perhaps from a third-party module","file":"t.conf","line":2},"#,
                 r#"{"message":"unknown directive \"modsecurity\", perhaps from a third-party module","file":"t.conf","line":5},"#,
                 r#"{"message":"\"content_by_lua_block\" is Lua (lua-nginx-module), which twinx does not run","file":"t.conf","line":7},"#,
@@ -1072,6 +1072,16 @@ mod tests {
     }
 
     #[test]
+    fn ticket_key_errors_name_the_closing_line_of_the_http_or_mail_block() {
+        let http = r#"{"nginx.conf":"events {}\nhttp {\nserver {\nlisten 443 ssl;\nssl_certificate a.crt;\nssl_certificate_key a.key;\nssl_session_ticket_key t.key;\n}\n}\n","t.key":"short"}"#;
+        let mail = r#"{"nginx.conf":"events {}\nmail {\nserver {\nlisten 993 ssl;\nprotocol imap;\nauth_http 127.0.0.1:9000;\nssl_certificate a.crt;\nssl_certificate_key a.key;\nssl_session_ticket_key t.key;\n}\n}\n","t.key":"short"}"#;
+        for (files, line) in [(http, 9), (mail, 11)] {
+            let said = at_nginx(Some("1.30"), check_failed, || check_json_with(files, "nginx.conf", false));
+            assert!(said.contains(&format!(r#"must be 48 or 80 bytes","file":"nginx.conf","line":{line}}}"#)), "{said}");
+        }
+    }
+
+    #[test]
     fn stream_certificates_are_read_without_listen_ssl_from_1_25() {
         let conf = |listen: &str| format!(r#"{{"nginx.conf":"events {{}}\nstream {{\nserver {{\nlisten {listen};\nssl_certificate a.crt;\nssl_certificate_key a.key;\nproxy_pass 127.0.0.1:9001;\n}}\n}}\n"}}"#);
         let at = |minor: &str, listen: &str| at_nginx(Some(minor), check_failed, || check_json_with(&conf(listen), "nginx.conf", true));
@@ -1114,7 +1124,7 @@ mod tests {
     #[test]
     fn deep_nesting_and_multiplied_includes_are_errors() {
         let nested = |n: usize| format!("{}{}", "a {\n".repeat(n), "}\n".repeat(n));
-        assert!(checked(&format!("events {{ }}\n{}", nested(MAX_NESTED))).starts_with(r#"{"error":null"#));
+        assert!(checked(&format!("events {{ }}\n{}", nested(MAX_NESTED))).starts_with(r#"{"error":{"message":"unknown directive \"a\"","file":"t.conf","line":2}"#));
         let deep = r#"{"error":{"message":"blocks are nested too deeply to be read here""#;
         for n in [MAX_NESTED + 1, 100_000] { assert!(checked(&nested(n)).starts_with(deep)); }
         let halves = object(&[("m".into(), "a {\n".repeat(MAX_NESTED - 1) + "include b;\n" + &"}\n".repeat(MAX_NESTED - 1)), ("b".into(), nested(2))]);

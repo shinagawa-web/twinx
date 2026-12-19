@@ -656,10 +656,11 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
     let mut frames = Frames::default();
     let (number_of, size) = session.limits;
     let mut scan = Scan::new(&session.table, size, number_of * size, session.headers);
-    let (block, over) = loop {
+    let (block, over, skip) = loop {
         match read_checked(&mut recv, &mut frames, Some(&mut scan), true).await {
-            Some(Ok((HEADERS, block))) => break (block, false),
-            Some(Err(Broken::Large)) => break (Vec::new(), true),
+            Some(Ok((HEADERS, block))) => break (block, false, false),
+            Some(Err(Broken::Large)) => break (Vec::new(), true, true),
+            Some(Err(Broken::Invalid)) => break (Vec::new(), false, true),
             Some(Ok((DATA, _))) => return conn.close(FRAME_UNEXPECTED.into(), b""),
             Some(Ok(_)) => {}
             Some(Err(Broken::Reset)) => {
@@ -685,7 +686,7 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
             None => return,
         }
     };
-    let fields = if over { Vec::new() } else {
+    let fields = if skip { Vec::new() } else {
         match session.fields(&block, sid, &mut recv).await {
             Ok(Some(fields)) => fields,
             Ok(None) => Vec::new(),
@@ -696,8 +697,9 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
         }
     };
     let ended = fields.is_empty() || frames.idle() && finished(&mut recv, &mut frames.buf).await;
-    let large = over || fields.iter().try_fold(number_of * size, |left, (n, v)| left.checked_sub(n.len() + v.len())).is_none() || fields.iter().filter(|(n, _)| header(n)).count() > session.headers;
-    let head = if large || fields.is_empty() { None } else { crate::h2::request(fields.iter().map(|(n, v)| (&n[..], &v[..])), ended, b"HTTP/3.0") };
+    let first = first_refusal(&fields, number_of * size, session.headers);
+    let large = over || first == Some(Broken::Large);
+    let head = if large || first.is_some() || fields.is_empty() { None } else { crate::h2::request(fields.iter().map(|(n, v)| (&n[..], &v[..])), ended, b"HTTP/3.0") };
     let (request, made, chunked) = match head {
         Some((mut head, length, made)) => {
             let chunked = !length && !ended;
@@ -831,7 +833,18 @@ async fn finished(recv: &mut RecvStream, buf: &mut Vec<u8>) -> bool {
 }
 
 #[derive(Debug, PartialEq)]
-enum Broken { Reset, Bad, Field(u32), Large, Blocked(u64) }
+enum Broken { Reset, Bad, Field(u32), Large, Blocked(u64), Invalid }
+
+fn first_refusal(fields: &[(Vec<u8>, Vec<u8>)], mut left: usize, mut headers: usize) -> Option<Broken> {
+    for (name, value) in fields {
+        let Some(rest) = left.checked_sub(name.len() + value.len()) else { return Some(Broken::Large) };
+        left = rest;
+        if crate::h2::refused(name, value) { return Some(Broken::Invalid) }
+        let Some(rest) = headers.checked_sub(usize::from(header(name))) else { return Some(Broken::Large) };
+        headers = rest;
+    }
+    None
+}
 
 struct Scan<'a> { at: usize, limit: usize, left: usize, headers: usize, prefix: Option<(u64, u64)>, table: &'a RefCell<Table> }
 
@@ -860,10 +873,11 @@ impl<'a> Scan<'a> {
         loop {
             let mut at = self.at;
             match line(payload, &mut at, self.limit, &table, base) {
-                Ok((len, header)) => {
+                Ok((name, value)) => {
                     self.at = at;
-                    self.left = self.left.checked_sub(len).ok_or(Broken::Large)?;
-                    if header { self.headers = self.headers.checked_sub(1).ok_or(Broken::Large)? }
+                    self.left = self.left.checked_sub(name.len() + value.len()).ok_or(Broken::Large)?;
+                    if crate::h2::refused(&name, &value) { return Err(Broken::Invalid) }
+                    if header(&name) { self.headers = self.headers.checked_sub(1).ok_or(Broken::Large)? }
                 }
                 Err(Short::More) => return Ok(()),
                 Err(Short::Bad(code)) => return Err(Broken::Field(code)),
@@ -872,30 +886,26 @@ impl<'a> Scan<'a> {
     }
 }
 
-fn line(buf: &[u8], at: &mut usize, limit: usize, table: &Table, base: u64) -> Result<(usize, bool), Short> {
-    let fixed = |index: u64| STATIC.get(usize::try_from(index).unwrap_or(usize::MAX)).map(|(n, v)| (n.as_bytes(), v.len())).ok_or(Short::Bad(DECOMPRESSION_FAILED));
-    let field = |index: Option<u64>| index.and_then(|i| table.get(i)).map(|(n, v)| (&n[..], v.len())).ok_or(Short::Bad(DECOMPRESSION_FAILED));
+fn line(buf: &[u8], at: &mut usize, limit: usize, table: &Table, base: u64) -> Result<(Vec<u8>, Vec<u8>), Short> {
+    let fixed = |index: u64| STATIC.get(usize::try_from(index).unwrap_or(usize::MAX)).map(|(n, v)| (n.as_bytes().to_vec(), v.as_bytes().to_vec())).ok_or(Short::Bad(DECOMPRESSION_FAILED));
+    let field = |index: Option<u64>| index.and_then(|i| table.get(i)).cloned().ok_or(Short::Bad(DECOMPRESSION_FAILED));
     let before = |index: u64| base.checked_sub(index).and_then(|i| i.checked_sub(1));
     let first = *buf.get(*at).ok_or(Short::More)?;
     if first & 0x80 != 0 {
         let index = prefixed(buf, at, 6)?;
-        let (name, value) = if first & 0x40 != 0 { fixed(index)? } else { field(before(index))? };
-        return Ok((name.len() + value, header(name)));
+        return if first & 0x40 != 0 { fixed(index) } else { field(before(index)) };
     }
-    let literal;
     let name = if first & 0x40 != 0 {
         let index = prefixed(buf, at, 4)?;
         if first & 0x10 != 0 { fixed(index)?.0 } else { field(before(index))?.0 }
     } else if first & 0x20 != 0 {
-        literal = string(buf, at, 3, limit)?;
-        &literal[..]
+        string(buf, at, 3, limit)?
     } else if first & 0x10 != 0 {
-        let (name, value) = field(base.checked_add(prefixed(buf, at, 4)?))?;
-        return Ok((name.len() + value, header(name)));
+        return field(base.checked_add(prefixed(buf, at, 4)?));
     } else {
         field(base.checked_add(prefixed(buf, at, 3)?))?.0
     };
-    Ok((name.len() + string(buf, at, 7, limit)?.len(), header(name)))
+    Ok((name, string(buf, at, 7, limit)?))
 }
 
 fn header(name: &[u8]) -> bool {
@@ -1929,6 +1939,11 @@ mod tests {
         let named = [0x00, 0x00, 0xd1, 0xc5, 0xc5, 0x23, b'x', b'-', b'a', 0x00];
         assert_eq!(Scan::new(&empty, 512, usize::MAX, 1).check(&named), Ok(()));
         assert_eq!(Scan::new(&empty, 512, usize::MAX, 0).check(&named), Err(Broken::Large));
+        let invalid = [0x00, 0x00, 0xd1, 0x23, b'x', b'-', b'A', 0x01, b'b', 0x23, b'x', b'-', b'a', 0x7f, 0x00];
+        assert_eq!(Scan::new(&empty, 512, 14, usize::MAX).check(&invalid), Err(Broken::Invalid));
+        assert_eq!(Scan::new(&empty, 512, 13, usize::MAX).check(&invalid), Err(Broken::Large));
+        assert_eq!(first_refusal(&[(b"x-A".to_vec(), b"b".to_vec()), (b"x-a".to_vec(), vec![b'v'; 600])], 512, usize::MAX), Some(Broken::Invalid));
+        assert_eq!(first_refusal(&[(b"x-a".to_vec(), vec![b'v'; 600]), (b"x-A".to_vec(), b"b".to_vec())], 512, usize::MAX), Some(Broken::Large));
         let answer = encode(103, &[(b"Link", b"</a>")]);
         assert_eq!(decode(&table, &answer).unwrap(), [(b":status".to_vec(), b"103".to_vec()), (b"link".to_vec(), b"</a>".to_vec())]);
         let long = encode(200, &[(b"x-a-long-name", &[b'v'; 200])]);

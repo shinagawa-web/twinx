@@ -123,7 +123,7 @@ pub fn conf_command_files(files: &[Vec<PathBuf>; 2]) -> Result<(), String> {
     for (command, list) in ["Certificate", "PrivateKey"].into_iter().zip(files) {
         for file in list {
             if let Err(e) = std::fs::File::open(file) {
-                if command == "Certificate" && e.kind() == std::io::ErrorKind::NotFound { return Err(twinx_engine::tls_files::conf_certificate_missing(file)) }
+                if e.kind() == std::io::ErrorKind::NotFound { return Err(twinx_engine::tls_files::conf_command_missing(command, file)) }
                 let ssl = fopen_failed(file, &e).map_or_else(String::new, |ssl| format!(" (SSL: {ssl})"));
                 return Err(format!("SSL_CONF_cmd(\"{command}\", \"{}\") failed{ssl}", file.display()))
             }

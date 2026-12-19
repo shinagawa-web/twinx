@@ -303,7 +303,7 @@ fn drops(name: &[u8], value: &[u8], seen: &mut [bool; 4]) -> bool {
     refused(name, value) || std::mem::replace(&mut seen[i], true) || value.is_empty()
 }
 
-fn refused(name: &[u8], value: &[u8]) -> bool {
+pub(crate) fn refused(name: &[u8], value: &[u8]) -> bool {
     name.strip_prefix(b":").unwrap_or(name).iter().any(|&c| c <= 0x20 || c == 0x7f || c == b':' || c.is_ascii_uppercase()) || value.iter().any(|c| matches!(c, 0 | b'\n' | b'\r'))
 }
 

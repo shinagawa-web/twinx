@@ -72,9 +72,15 @@ fn reported(analysis: Analysis<conf::Checked>, file: &Path) -> Report {
     if let Some(block) = wrapped && error.as_ref().is_some_and(|e| e.message.ends_with("\" directive is not allowed here")) {
         notes.insert(0, Note::new(format!("{}:1", file.display()), read_inside(block)));
     }
-    if wrapped.is_none() && error.is_none() && let Some(i) = notes.iter().position(|n| matches!(n.kind, NoteKind::Refused { .. })) {
-        let Note { at, kind, .. } = notes.remove(i);
-        if let NoteKind::Refused { error: e } = kind { error = Some(Said::from(format!("{e} in {at}"))) }
+    if wrapped.is_none() && error.is_none() && let Some(i) = notes.iter().position(|n| matches!(n.kind, NoteKind::Refused { .. }) || refuses(n)) {
+        if let NoteKind::Refused { error: e } = &notes[i].kind {
+            error = Some(Said::from(format!("{e} in {}", notes[i].at)));
+            notes.remove(i);
+        } else if let Some(name) = notes[i].what.split('"').nth(1) {
+            let message = format!("unknown directive \"{name}\"");
+            error = Some(Said::from(format!("{message} in {}", notes[i].at)));
+            if notes[i].what == message { notes.remove(i); }
+        }
     }
     let refused = error.is_some() || notes.iter().any(refuses);
     Report { included, wrapped, error, notes, ignored, warnings, conflicts, advice, refused }
@@ -202,6 +208,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_unknown_directive_in_a_main_file_is_the_error_nginx_gives() {
+        let report = checked("events { }\nhttp {\nserver {\nlisten 127.0.0.1:8080;\nsend_file on;\n}\n}\n", Vec::new());
+        assert_eq!((report.refused, report.error), (true, Some(said("unknown directive \"send_file\"", "/c/t.conf", 5))));
+        assert_eq!(report.notes.iter().map(Note::to_string).collect::<Vec<_>>(), ["/c/t.conf:5: unknown directive \"send_file\"; did you mean \"sendfile\"?"]);
+        let lua = checked("events { }\nhttp {\naccess_by_lua_file x.lua;\n}\n", Vec::new());
+        assert_eq!(lua.error, Some(said("unknown directive \"access_by_lua_file\"", "/c/t.conf", 3)));
+    }
+
     const CERT: &str = "-----BEGIN CERTIFICATE-----\nMAMCAQE=\n-----END CERTIFICATE-----\n";
     const KEY: &str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIOmISslSmDgyD0kbQPv/fvEM/0TDsalj7YHlTgstZ97S\n-----END PRIVATE KEY-----\n";
     const NO_CERTIFICATE: &str = "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive";
@@ -226,11 +241,11 @@ mod tests {
             ("http {\nserver {\nlisten 80;\nlocation / {\naccess_log a.log m;\n}\n}\nlog_format M '$status';\n}", "unknown log format \"m\"", 5),
             ("http {\nserver {\nlisten 80;\naccess_log a.log m;\n}\ninclude formats.conf;\n}", "unknown log format \"m\"", 4),
             ("stream {\nserver {\nlisten 9000;\nreturn a;\naccess_log a.log m;\n}\nlog_format m '$status';\n}", "unknown log format \"m\"", 5),
-            ("stream {\ninclude missing.conf;\nupstream u {\n}\n}", "no servers are inside upstream", 3),
+            ("stream {\ninclude missing.conf;\nupstream u {\n}\n}", "no servers are inside upstream", 4),
             ("stream {\nserver {\nlisten 9000;\nproxy_pass nosuch;\n}\n}", "no port in upstream \"nosuch\"", 4),
             ("http {\nserver {\nlisten 443 ssl;\nlisten 443 quic;\n}\n}", NO_CERTIFICATE, 2),
             ("stream {\nserver {\nlisten 443 ssl;\nlisten 443 udp;\nreturn a;\n}\n}", NO_CERTIFICATE, 2),
-            ("http {\ninclude missing.conf;\nupstream u {\n}\n}", "no servers are inside upstream", 3),
+            ("http {\ninclude missing.conf;\nupstream u {\n}\n}", "no servers are inside upstream", 4),
             ("http {\ninclude missing.conf;\nupstream u {\nserver 127.0.0.1:1 backup;\n}\n}", "no servers in upstream \"u\"", 3),
             ("http {\nserver {\nlisten 80;\nproxy_cache z;\nlocation / {\ninclude missing.conf;\n}\n}\n}", "\"proxy_cache\" zone \"z\" is unknown", 4),
         ] {
