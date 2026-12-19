@@ -1,4 +1,4 @@
-use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -158,18 +158,19 @@ fn atoi(s: &str) -> Option<i64> {
     s.bytes().all(|b| b.is_ascii_digit()).then(|| s.parse().ok()).flatten()
 }
 
-fn parse_addr_port(s: &str) -> Option<IpAddr> {
-    if let Some(ip) = parse_addr(s) { return Some(ip) }
+pub fn parse_addr_port(s: &str) -> Option<SocketAddr> {
+    let bare = |a: &str| parse_addr(a).map(|ip| SocketAddr::new(ip, 0));
+    if let Some(addr) = bare(s) { return Some(addr) }
     let (host, port) = match s.strip_prefix('[') {
         Some(rest) => match rest.split_once(']') {
-            Some((host, "")) => return parse_addr(host),
+            Some((host, "")) => return bare(host),
             Some((host, port)) => (host, port.strip_prefix(':')?),
             None => return None,
         },
         None => s.split_once(':')?,
     };
-    atoi(port).filter(|p| (1..=65535).contains(p))?;
-    parse_addr(host)
+    let port = atoi(port).filter(|p| (1..=65535).contains(p))?;
+    parse_addr(host).map(|ip| SocketAddr::new(ip, port as u16))
 }
 
 pub fn ip(s: &str) -> Option<u128> {
@@ -369,7 +370,7 @@ pub fn forwarded_from(mut ip: IpAddr, mut xff: &str, proxies: &[Net], recursive:
     while proxies.iter().any(|p| p.matches(mapped(ip))) {
         let list = xff.trim_end_matches([' ', ',']);
         let (head, last) = list.rfind([' ', ',']).map_or(("", list), |i| (&list[..i], &list[i + 1..]));
-        let Some(next) = parse_addr_port(last).filter(|a| !stand_in(*a)) else { break };
+        let Some(next) = parse_addr_port(last).map(|a| a.ip()).filter(|a| !stand_in(*a)) else { break };
         (ip, found) = (next, Some(next));
         if !recursive || head.is_empty() { break }
         xff = head;

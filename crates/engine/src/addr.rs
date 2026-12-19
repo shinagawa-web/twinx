@@ -134,8 +134,7 @@ pub fn socket_addrs(host: &dyn Host, s: &str) -> std::io::Result<Vec<SocketAddr>
 }
 
 pub fn local_addr(s: &str) -> Option<SocketAddr> {
-    let ip = |a: &str| a.parse::<IpAddr>().ok().map(|ip| SocketAddr::new(ip, 0));
-    ip(s).or_else(|| s.strip_prefix('[')?.strip_suffix(']').and_then(ip)).or_else(|| s.parse().ok())
+    crate::geo::parse_addr_port(s)
 }
 
 #[cfg(test)]
@@ -204,5 +203,7 @@ mod tests {
         assert_eq!(local_addr("[::1]"), Some("[::1]:0".parse().unwrap()));
         assert_eq!(local_addr("[::1]:81"), Some("[::1]:81".parse().unwrap()));
         assert_eq!(local_addr("127.0.0.1:x"), None);
+        assert_eq!(local_addr("010.0.0.1"), Some("10.0.0.1:0".parse().unwrap()));
+        assert_eq!((local_addr("127.0.0.1:0"), local_addr("127.0.0.1:+80")), (None, None));
     }
 }

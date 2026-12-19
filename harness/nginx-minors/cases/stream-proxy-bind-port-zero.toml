@@ -1,0 +1,10 @@
+conf = '''
+events { }
+stream {
+    server {
+        listen 8080;
+        proxy_bind 127.0.0.1:0;
+        proxy_pass 127.0.0.1:8081;
+    }
+}
+'''
