@@ -49,7 +49,16 @@ const REASONS: &[(u16, &str)] = &[
     (507, "Insufficient Storage"),
 ];
 
-pub fn bind(config: &Config, open: &[(TcpListener, SocketAddr)], mut busy: impl FnMut(Option<&str>)) -> Result<Vec<(TcpListener, SocketAddr)>, String> {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Module { Http, Stream, Mail }
+
+pub type Listener = (TcpListener, SocketAddr, Module);
+
+pub fn module(config: &Config, addr: SocketAddr) -> Module {
+    if config.mail.iter().any(|s| s.listen.contains(&addr)) { Module::Mail } else if config.stream.iter().any(|s| s.listen.contains(&addr)) { Module::Stream } else { Module::Http }
+}
+
+pub fn bind(config: &Config, open: &[Listener], mut busy: impl FnMut(Option<&str>)) -> Result<Vec<Listener>, String> {
     let mut addrs = distinct(config.servers.iter().flat_map(|s| &s.sockets).filter(|a| !a.1).map(|a| a.0));
     let binds: HashSet<SocketAddr> = config.servers.iter().flat_map(|s| &s.binds).copied().collect();
     fold(&mut addrs, |a| binds.contains(a));
@@ -61,8 +70,7 @@ pub fn bind(config: &Config, open: &[(TcpListener, SocketAddr)], mut busy: impl 
     let mut stream = distinct(config.stream.iter().flat_map(|s| &s.listen).copied().filter(|a| !taken.contains(a)));
     let binds: HashSet<SocketAddr> = config.stream.iter().flat_map(|s| &s.binds).filter(|b| !b.1).map(|b| b.0).collect();
     fold(&mut stream, |a| binds.contains(a));
-    addrs.extend(mail);
-    addrs.extend(stream);
+    let addrs: Vec<(SocketAddr, Module)> = addrs.into_iter().map(|a| (a, Module::Http)).chain(mail.into_iter().map(|a| (a, Module::Mail))).chain(stream.into_iter().map(|a| (a, Module::Stream))).collect();
     let given = first(config.mail.iter().flat_map(|s| &s.sockets).chain(config.stream.iter().flat_map(|s| &s.sockets)));
     let listening = |addr: SocketAddr| given.get(&addr).copied().unwrap_or_default();
     let backlogs = first(config.servers.iter().flat_map(|s| &s.backlogs));
@@ -82,7 +90,7 @@ pub fn bind(config: &Config, open: &[(TcpListener, SocketAddr)], mut busy: impl 
         alert(&config.alert_logs, configure(&o.0, addr, backlog(addr), buffers(addr), sockopts(addr)));
         o.0.try_clone()
     });
-    let plan: Vec<(SocketAddr, usize)> = addrs.into_iter().flat_map(|addr| (0..clones(addr)).map(move |n| (addr, n))).collect();
+    let plan: Vec<(SocketAddr, Module, usize)> = addrs.into_iter().flat_map(|(addr, module)| (0..clones(addr)).map(move |n| (addr, module, n))).collect();
     let mut bound: Vec<Option<TcpListener>> = plan.iter().map(|_| None).collect();
     let in_use = os_error(&std::io::Error::from_raw_os_error(libc::EADDRINUSE));
     let mut datagram = false;
@@ -95,7 +103,7 @@ pub fn bind(config: &Config, open: &[(TcpListener, SocketAddr)], mut busy: impl 
                 Err(e) => return Err(e),
             }
         }
-        for (slot, &(addr, n)) in bound.iter_mut().zip(&plan).filter(|(slot, _)| slot.is_none()) {
+        for (slot, &(addr, _, n)) in bound.iter_mut().zip(&plan).filter(|(slot, _)| slot.is_none()) {
             match get(addr, n) {
                 Ok(l) => *slot = Some(l),
                 Err(e) => {
@@ -106,7 +114,7 @@ pub fn bind(config: &Config, open: &[(TcpListener, SocketAddr)], mut busy: impl 
                 }
             }
         }
-        if !failed { return Ok(bound.into_iter().zip(plan).filter_map(|(l, (addr, _))| l.map(|l| (l, addr))).collect()) }
+        if !failed { return Ok(bound.into_iter().zip(plan).filter_map(|(l, (addr, module, _))| l.map(|l| (l, addr, module))).collect()) }
         busy(None);
     }
     Err("still could not bind()".to_string())
@@ -139,12 +147,12 @@ pub(crate) fn fold(addrs: &mut Vec<SocketAddr>, bound: impl Fn(&SocketAddr) -> b
     addrs.sort_by_key(|a| (ports[&port(a)], wild(a)));
 }
 
-pub fn own(listeners: &[(TcpListener, SocketAddr)], worker: usize) -> std::io::Result<Vec<(TcpListener, SocketAddr)>> {
+pub fn own(listeners: &[Listener], worker: usize) -> std::io::Result<Vec<Listener>> {
     let mut mine = Vec::new();
     let places = places(listeners.iter().map(|l| l.1));
-    for (i, (l, addr)) in listeners.iter().enumerate() {
+    for (i, (l, addr, module)) in listeners.iter().enumerate() {
         let clones = &places[addr];
-        if clones.len() == 1 || clones.get(worker % clones.len()) == Some(&i) { mine.push((l.try_clone()?, *addr)) }
+        if clones.len() == 1 || clones.get(worker % clones.len()) == Some(&i) { mine.push((l.try_clone()?, *addr, *module)) }
     }
     Ok(mine)
 }
@@ -340,11 +348,11 @@ fn number() -> u64 {
     crate::shm::connection_number()
 }
 
-pub fn accept(config: Arc<Config>, listeners: &[(TcpListener, SocketAddr)], worker: usize) -> Result<Vec<JoinHandle<()>>, String> {
+pub fn accept(config: Arc<Config>, listeners: &[Listener], worker: usize) -> Result<Vec<JoinHandle<()>>, String> {
     PLACES.with_borrow_mut(|p| (p.total, p.free, p.logs) = (config.connections, config.connections.saturating_sub(listeners.len() + 1), config.warn_logs.clone()));
     let mut listening = Listening::new(listeners).map_err(|e| e.to_string())?;
     let tls: HashSet<SocketAddr> = config.servers.iter().flat_map(|s| &s.ssl).copied().collect();
-    let addrs: Vec<(SocketAddr, bool)> = listeners.iter().map(|(_, a)| (*a, tls.contains(a))).collect();
+    let addrs: Vec<(SocketAddr, bool, Module)> = listeners.iter().map(|(_, a, m)| (*a, tls.contains(a), *m)).collect();
     crate::h3::serve(&config, worker);
     let mut quic = crate::stream_udp::serve(&config, worker);
     quic.extend(crate::stream_proxy::resolving(&config));
@@ -352,7 +360,7 @@ pub fn accept(config: Arc<Config>, listeners: &[(TcpListener, SocketAddr)], work
     Ok(quic.into_iter().chain([crate::clock::spawn_local(async move {
         loop {
             let (i, accepted) = listening.next().await;
-            let (addr, tls) = addrs[i];
+            let (addr, tls, module) = addrs[i];
             if accepted.is_ok() { crate::shm::count(Stat::Accepted) }
             let Ok((stream, peer)) = accepted.and_then(|(s, peer)| s.set_nonblocking(true).and_then(|()| TcpStream::from_std(s)).map(|s| (s, peer))) else { tokio::time::sleep(Duration::from_millis(10)).await; continue };
             let seat = match seat() {
@@ -361,13 +369,13 @@ pub fn accept(config: Arc<Config>, listeners: &[(TcpListener, SocketAddr)], work
                 Err(n) => { drop(stream); refused(&config, addr, n); continue }
             };
             crate::shm::count(Stat::Handled);
-            if let Some(server) = config.mail.iter().find(|s| s.listen.contains(&addr)) {
+            if let (Module::Mail, Some(server)) = (module, config.mail.iter().find(|s| s.listen.contains(&addr))) {
                 let local = if addr.ip().is_unspecified() { stream.local_addr().map_or(addr, |a| SocketAddr::new(a.ip(), addr.port())) } else { addr };
                 let (server, addr) = config.mail.iter().find(|s| local != addr && s.listen.contains(&local)).map_or((server, addr), |s| (s, local));
                 crate::clock::spawn_local(SEAT.scope(seat, crate::mail::serve(server.clone(), stream, (peer, addr, number()))));
                 continue
             }
-            if config.stream.iter().any(|s| s.listen.contains(&addr)) {
+            if module == Module::Stream {
                 let local = if addr.ip().is_unspecified() { stream.local_addr().unwrap_or(addr) } else { addr };
                 let found = SocketAddr::new(local.ip(), addr.port());
                 let addr = if found != addr && config.stream.iter().any(|s| s.listen.contains(&found)) { found } else { addr };
@@ -404,12 +412,12 @@ struct Listening {
 }
 
 impl Listening {
-    fn new(listeners: &[(TcpListener, SocketAddr)]) -> std::io::Result<Self> {
+    fn new(listeners: &[Listener]) -> std::io::Result<Self> {
         use std::os::fd::FromRawFd;
         let fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
         if fd < 0 { return Err(std::io::Error::last_os_error()) }
         let epoll = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
-        let sockets = listeners.iter().map(|(l, a)| l.try_clone().and_then(|l| l.set_nonblocking(true).map(|()| (l, 0, crate::unix::is(a))))).collect::<std::io::Result<Vec<_>>>()?;
+        let sockets = listeners.iter().map(|(l, a, _)| l.try_clone().and_then(|l| l.set_nonblocking(true).map(|()| (l, 0, crate::unix::is(a))))).collect::<std::io::Result<Vec<_>>>()?;
         for (i, (l, ..)) in sockets.iter().enumerate() { watch(&epoll, l, i, libc::EPOLL_CTL_ADD)? }
         let epoll = unsafe { tokio::io::unix::AsyncFd::register_with_interest(epoll, tokio::io::Interest::READABLE) }.map_err(|e| e.into_parts().1)?;
         Ok(Self { epoll, sockets })
@@ -6007,7 +6015,7 @@ pub(crate) mod tests {
         let (a, b) = (TcpListener::bind("127.0.0.1:0").unwrap(), TcpListener::bind("127.0.0.1:0").unwrap());
         let addrs = [a.local_addr().unwrap(), b.local_addr().unwrap()];
         block_on(async {
-            let mut listening = Listening::new(&[(a, addrs[0]), (b, addrs[1])]).unwrap();
+            let mut listening = Listening::new(&[(a, addrs[0], Module::Http), (b, addrs[1], Module::Http)]).unwrap();
             let client = TcpStream::connect(addrs[1]).unwrap();
             let (i, got) = listening.next().await;
             assert_eq!((i, got.unwrap().1), (1, client.local_addr().unwrap()));
@@ -6826,7 +6834,7 @@ pub(crate) mod tests {
 
     #[test]
     fn bind_keeps_open_sockets() {
-        let open = vec![(TcpListener::bind("127.0.0.1:0").unwrap(), "0.0.0.0:0".parse::<SocketAddr>().unwrap())];
+        let open = vec![(TcpListener::bind("127.0.0.1:0").unwrap(), "0.0.0.0:0".parse::<SocketAddr>().unwrap(), Module::Http)];
         let addr = open[0].0.local_addr().unwrap();
         let text = format!("http {{ server {{ listen {addr}; }} }}");
         let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
@@ -6834,7 +6842,7 @@ pub(crate) mod tests {
         assert_eq!(bind(&config, &[], |e| failed.push(e.map(str::to_string))).unwrap_err(), "still could not bind()");
         assert_eq!(failed.len(), 10);
         assert!(failed[0].as_deref().unwrap().starts_with(&format!("bind() to {addr} failed")));
-        let open = vec![(open.into_iter().next().unwrap().0, addr)];
+        let open = vec![(open.into_iter().next().unwrap().0, addr, Module::Http)];
         assert_eq!(bind(&config, &open, |_| {}).unwrap()[0].0.local_addr().unwrap(), addr);
     }
 
@@ -6910,7 +6918,7 @@ pub(crate) mod tests {
         let (a, b) = ((a.local_addr().unwrap(), a), (b.local_addr().unwrap(), b));
         let text = format!("http {{ server {{ listen {}; listen {}; server_name one; }} server {{ listen {}; listen {} default_server; server_name two; }} }}", a.0, b.0, a.0, b.0);
         let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
-        let open = vec![(a.1, a.0), (b.1, b.0)];
+        let open = vec![(a.1, a.0, Module::Http), (b.1, b.0, Module::Http)];
         assert_eq!(bind(&config, &open, |_| {}).unwrap().iter().map(|l| l.1).collect::<Vec<_>>(), [a.0, b.0]);
         assert_eq!((&*default_server(&config, a.0).name, &*default_server(&config, b.0).name), ("one", "two"));
         assert_eq!(&*server(&config, b.0, Some("other"), &Default::default()).0.name, "two");
@@ -6932,7 +6940,7 @@ pub(crate) mod tests {
             text
         });
         block_on(async {
-            let accepting = accept(config, &[(l, addr)], 0).unwrap();
+            let accepting = accept(config, &[(l, addr, Module::Http)], 0).unwrap();
             while BUSY.load(Ordering::SeqCst) == 0 { tokio::time::sleep(Duration::from_millis(1)).await; }
             let started = Instant::now();
             shut_down(accepting, None).await;
@@ -6945,7 +6953,7 @@ pub(crate) mod tests {
         let config = Arc::new(crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", format!("http {{ server {{ listen {addr}; }} }}")), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap());
         let _idle = TcpStream::connect(addr).unwrap();
         block_on(async {
-            let accepting = accept(config, &[(l, addr)], 0).unwrap();
+            let accepting = accept(config, &[(l, addr, Module::Http)], 0).unwrap();
             while BUSY.load(Ordering::SeqCst) == 0 { tokio::time::sleep(Duration::from_millis(1)).await; }
             let started = Instant::now();
             shut_down(accepting, Some(Duration::from_millis(100))).await;
@@ -6972,7 +6980,7 @@ pub(crate) mod tests {
             thread::sleep(Duration::from_millis(300));
         });
         block_on(async {
-            let accepting = accept(config, &[(l, addr)], 0).unwrap();
+            let accepting = accept(config, &[(l, addr, Module::Http)], 0).unwrap();
             while !client.is_finished() { tokio::time::sleep(Duration::from_millis(10)).await; }
             let started = Instant::now();
             shut_down(accepting, None).await;
@@ -8975,7 +8983,7 @@ pub(crate) mod tests {
         block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let to = listener.local_addr().unwrap();
-            let tasks = accept(config, &[(listener, to)], 0).unwrap();
+            let tasks = accept(config, &[(listener, to, Module::Http)], 0).unwrap();
             for method in ["POST", "GET"] {
                 let mut client = tokio::net::TcpStream::connect(to).await.unwrap();
                 let req = format!("{method} /{method} HTTP/1.1\r\nHost: a\r\nConnection: close\r\nIf-Match: \"d\"\r\nRange: bytes=0-1\r\nContent-Length: 0\r\n\r\n");
@@ -8997,7 +9005,7 @@ pub(crate) mod tests {
         let got = block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let to = listener.local_addr().unwrap();
-            let tasks = accept(config, &[(listener, to)], 0).unwrap();
+            let tasks = accept(config, &[(listener, to, Module::Http)], 0).unwrap();
             let mut got = Vec::new();
             for uri in uris {
                 let mut client = tokio::net::TcpStream::connect(to).await.unwrap();
@@ -9069,7 +9077,7 @@ pub(crate) mod tests {
         block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let to = listener.local_addr().unwrap();
-            let tasks = accept(config, &[(listener, to)], 0).unwrap();
+            let tasks = accept(config, &[(listener, to, Module::Http)], 0).unwrap();
             for uri in ["/one/a", "/two/a", "/x/a", "/two/a?b", "/one/a?b"] {
                 let mut client = tokio::net::TcpStream::connect(to).await.unwrap();
                 client.write_all(format!("GET {uri} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
@@ -9091,7 +9099,7 @@ pub(crate) mod tests {
         let answers = block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let to = listener.local_addr().unwrap();
-            let tasks = accept(config, &[(listener, to)], 0).unwrap();
+            let tasks = accept(config, &[(listener, to, Module::Http)], 0).unwrap();
             let mut answers = Vec::new();
             for _ in 0..2 {
                 let mut client = tokio::net::TcpStream::connect(to).await.unwrap();
@@ -9117,7 +9125,7 @@ pub(crate) mod tests {
         block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let to = listener.local_addr().unwrap();
-            let tasks = accept(config, &[(listener, to)], 0).unwrap();
+            let tasks = accept(config, &[(listener, to, Module::Http)], 0).unwrap();
             for _ in 0..2 {
                 let mut client = tokio::net::TcpStream::connect(to).await.unwrap();
                 client.write_all(HTTP11.as_bytes()).await.unwrap();

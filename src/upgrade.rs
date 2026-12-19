@@ -1,5 +1,5 @@
 use std::ffi::{CString, OsString};
-use std::net::{SocketAddr, TcpListener, UdpSocket};
+use std::net::{SocketAddr, UdpSocket};
 use std::os::fd::{FromRawFd, RawFd};
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
@@ -12,7 +12,7 @@ const VAR: &str = "NGINX";
 
 #[derive(Default)]
 pub struct Inherited {
-    pub stream: Vec<(TcpListener, SocketAddr)>,
+    pub stream: Vec<crate::http::Listener>,
     pub datagram: Vec<(UdpSocket, SocketAddr)>,
 }
 
@@ -42,11 +42,11 @@ pub fn parse(value: &str) -> (Vec<RawFd>, Option<String>) {
     (fds, bad)
 }
 
-pub fn inherit(notices: &mut Vec<(&'static str, String)>) -> Option<Inherited> {
-    std::env::var(VAR).ok().map(|value| take(&value, notices))
+pub fn inherit(config: &crate::conf::Config, notices: &mut Vec<(&'static str, String)>) -> Option<Inherited> {
+    std::env::var(VAR).ok().map(|value| take(config, &value, notices))
 }
 
-fn take(value: &str, notices: &mut Vec<(&'static str, String)>) -> Inherited {
+fn take(config: &crate::conf::Config, value: &str, notices: &mut Vec<(&'static str, String)>) -> Inherited {
     notices.push(("notice", format!("using inherited sockets from \"{value}\"")));
     let (fds, bad) = parse(value);
     notices.extend(bad.map(|m| ("emerg", m)));
@@ -60,7 +60,7 @@ fn take(value: &str, notices: &mut Vec<(&'static str, String)>) -> Inherited {
             continue;
         };
         let _ = socket.set_cloexec(true);
-        if socket.r#type().ok() == Some(socket2::Type::DGRAM) { inherited.datagram.push((socket.into(), addr)) } else { inherited.stream.push((socket.into(), addr)) }
+        if socket.r#type().ok() == Some(socket2::Type::DGRAM) { inherited.datagram.push((socket.into(), addr)) } else { inherited.stream.push((socket.into(), addr, crate::http::module(config, addr))) }
     }
     inherited
 }
@@ -131,7 +131,8 @@ mod tests {
         let file = std::fs::File::open("/dev/null").unwrap();
         let value = format!("{};{};{};{};", fds[0], fds[1], std::os::fd::IntoRawFd::into_raw_fd(udp), file.as_raw_fd());
         let mut notices = Vec::new();
-        let got = take(&value, &mut notices);
+        let config = crate::conf::build(&crate::config::parse("events {}", Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
+        let got = take(&config, &value, &mut notices);
         let not_a_socket = format!("getsockname() of the inherited socket #{} failed", file.as_raw_fd());
         assert_eq!(notices, [("notice", format!("using inherited sockets from \"{value}\"")), ("crit", not_a_socket)]);
         assert_ne!(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) }, -1);
