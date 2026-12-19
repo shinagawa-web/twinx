@@ -85,8 +85,11 @@ sub status {
 	my $frame = pack("C", 1)
 		. Test::Nginx::HTTP3::build_int($length // length($fields))
 		. $fields;
-	$s->raw_write($s->build_stream($frame, sid => 0,
-		defined $length ? (start => 1) : ()));
+	for (my $off = 0; $off < length($frame); $off += 900) {
+		my $last = $off + 900 >= length($frame);
+		$s->raw_write($s->build_stream(substr($frame, $off, 900), sid => 0,
+			offset => $off, defined $length || !$last ? (start => 1) : ()));
+	}
 	my $frames = $s->read(all => [{ sid => 0, fin => 1 }]);
 	my ($headers) = grep { $_->{type} eq 'HEADERS' } @$frames;
 	return $headers && $headers->{headers}{':status'};
