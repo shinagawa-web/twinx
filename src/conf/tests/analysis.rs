@@ -486,7 +486,8 @@ fn analysis_resolves_no_host() {
     let (built, notes) = analyzed(text);
     let config = built.unwrap();
     let s = &config.servers[0];
-    assert_eq!(s.listen.iter().map(|a| a.to_string()).collect::<Vec<_>>(), ["0.0.0.0:8080", "127.0.0.1:8090", "[::1]:8091", "0.0.0.0:8092", "0.0.0.0:8093"]);
+    let shown: Vec<String> = s.listen.iter().map(|a| twinx_engine::listen::shown(&crate::host::Os, "no-such-host.invalid:8080", &(*a).into())).collect();
+    assert_eq!(shown, ["no-such-host.invalid:8080", "127.0.0.1:8090", "[::1]:8091", "0.0.0.0:8092", "0.0.0.0:8093"]);
     let peers = |i: usize| s.locations[i].level.proxy.as_ref().unwrap().upstream.peers.iter().map(|p| p.addr.clone()).collect::<Vec<_>>();
     assert_eq!(peers(0), [Addr::Name("no-such-host.invalid".into(), 8081), Addr::Inet("127.0.0.1:8082".parse().unwrap())]);
     assert_eq!(peers(1), [Addr::Name("other.invalid".into(), 443)]);
@@ -495,7 +496,8 @@ fn analysis_resolves_no_host() {
     assert_eq!(build_text(text).unwrap_err(), "host not found in upstream \"no-such-host.invalid:8081\" in t.conf:1");
     assert_eq!(analyzed("http { upstream u { server a.invalid:0; } }").0.unwrap_err(), "invalid port in upstream \"a.invalid:0\" in t.conf:1");
     assert_eq!(analyzed("http { server { listen a.invalid:0; } }").0.unwrap_err(), "invalid port in \"a.invalid:0\" of the \"listen\" directive in t.conf:1");
-    assert_eq!(analyzed("http { server { listen a.invalid:80; listen b.invalid:80; } }").0.unwrap_err(), "a duplicate listen 0.0.0.0:80 in t.conf:1");
+    assert!(analyzed("http { server { listen a.invalid:80; listen b.invalid:80; } }").0.is_ok());
+    assert_eq!(analyzed("http { server { listen a.invalid:80; listen a.invalid:80; } }").0.unwrap_err(), "a duplicate listen a.invalid:80 in t.conf:1");
 }
 
 #[test]
@@ -534,7 +536,7 @@ fn analysis_reads_to_the_end_and_creates_nothing() {
     assert!(parse(&text, Path::new("t.conf")).unwrap_err().contains("mime.types\" failed"));
     let (built, notes) = analyzed_in(&format!("events {{ }} {text}"), Path::new("t.conf"), &dir);
     let config = built.unwrap();
-    assert_eq!(config.servers[0].listen, [SocketAddr::from(([0, 0, 0, 0], 443))]);
+    assert_eq!(config.servers[0].listen.iter().map(|a| twinx_engine::listen::shown(&crate::host::Os, "site.invalid:443", &(*a).into())).collect::<Vec<_>>(), ["site.invalid:443"]);
     assert!(!dir.exists(), "nothing is created");
     let notes: Vec<String> = notes.iter().map(|n| n.to_string()).collect();
     assert_eq!(notes, [
