@@ -28,6 +28,8 @@ events {
 http {
     %%TEST_GLOBALS_HTTP%%
 
+    log_format status $status;
+
     ssl_certificate_key localhost.key;
     ssl_certificate localhost.crt;
 
@@ -37,7 +39,6 @@ http {
 
         large_client_header_buffers 4 512;
 
-        log_format status $status;
         access_log %%TESTDIR%%/status.log status;
 
         location / {
