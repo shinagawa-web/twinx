@@ -656,11 +656,11 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
     let mut frames = Frames::default();
     let (number_of, size) = session.limits;
     let mut scan = Scan::new(&session.table, size, number_of * size, session.headers);
-    let (block, over) = loop {
+    let (block, over, skip) = loop {
         match read_checked(&mut recv, &mut frames, Some(&mut scan), true).await {
-            Some(Ok((HEADERS, block))) => break (block, false),
-            Some(Err(Broken::Large)) => break (Vec::new(), true),
-            Some(Err(Broken::Invalid)) => break (Vec::new(), false),
+            Some(Ok((HEADERS, block))) => break (block, false, false),
+            Some(Err(Broken::Large)) => break (Vec::new(), true, true),
+            Some(Err(Broken::Invalid)) => break (Vec::new(), false, true),
             Some(Ok((DATA, _))) => return conn.close(FRAME_UNEXPECTED.into(), b""),
             Some(Ok(_)) => {}
             Some(Err(Broken::Reset)) => {
@@ -686,7 +686,7 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
             None => return,
         }
     };
-    let fields = if over { Vec::new() } else {
+    let fields = if skip { Vec::new() } else {
         match session.fields(&block, sid, &mut recv).await {
             Ok(Some(fields)) => fields,
             Ok(None) => Vec::new(),

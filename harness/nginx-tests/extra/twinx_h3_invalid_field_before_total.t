@@ -95,7 +95,7 @@ sub status {
 	return $headers && $headers->{headers}{':status'};
 }
 
-my @long = map { ["x-long-$_", 'x' x 600] } 1 .. 4;
+my @long = map { ["x-long-$_", 'x' x 508] } 1 .. 4;
 
 is(status(undef, ['x-Bad', 'v'], @long), 400, 'invalid field before the total');
 is(status(undef, @long, ['x-Bad', 'v']), 400, 'invalid field after the total');
