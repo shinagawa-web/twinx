@@ -113,7 +113,7 @@ impl Load {
         let shown = match given { Some(data) => format!("data:{data}"), None => path.display().to_string() };
         if kind == Kind::Certificate { *cert = None }
         if given.is_none() && let Some(name) = path.to_str().filter(|p| p.starts_with("engine:")) { return engine_key(name) }
-        if given.is_none() && let Some(name) = path.to_str().filter(|p| p.starts_with("store:")) { return store_key(name, files) }
+        if given.is_none() && let Some(name) = path.to_str().filter(|p| p.starts_with("store:") && since("1.29")) { return store_key(name, files) }
         let bytes = match given {
             Some(data) => data.as_bytes().to_vec(),
             None => match files.bytes(path, None) {
@@ -571,6 +571,14 @@ pAQeBBx1uRWWZdmD43mWIEL2M00IGEuEUJUGoPzsSAsE
         assert_eq!(store_key("store:pkcs11:object=k", &files), Ok(true));
         assert_eq!(store_key("store:file:/c/c.pem", &files).unwrap_err(), "cannot load certificate key \"store:file:/c/c.pem\": OSSL_STORE_load() failed");
         assert_eq!(store_key("store:file:/c/none.pem", &files).unwrap_err(), "cannot load certificate key \"store:file:/c/none.pem\": OSSL_STORE_open() failed (SSL: error:80000002:system library::No such file or directory:calling stat(file:/c/none.pem) error:80000002:system library::No such file or directory:calling stat(/c/none.pem))");
+    }
+
+    #[test]
+    fn store_names_before_1_29_are_plain_files() {
+        let files = Given([(PathBuf::from("/c/k.pem"), KEY.as_bytes().to_vec())].into_iter().collect());
+        let load = Load { prefix: PathBuf::new(), module: "", files: vec![(Kind::Key, PathBuf::from("store:file:/c/k.pem"), "t.conf:3".into())], passwords: None };
+        assert_eq!(at_nginx("1.29", || load.check(&files)), Ok(Vec::new()));
+        assert!(at_nginx("1.28", || load.check(&files)).unwrap_err().starts_with("cannot load certificate key \"store:file:/c/k.pem\": BIO_new_file() failed"));
     }
 
     fn read_at(minor: &str, kind: Kind, data: Option<&[u8]>) -> Result<bool, String> {
