@@ -652,7 +652,7 @@ fn a_failing_stream_certificate_wins_over_a_stream_conf_command_and_a_later_ciph
 #[test]
 fn a_wrong_stream_conf_command_is_refused_with_certificates_in_variables() {
     let variable = "listen 127.0.0.1:8443 ssl; return a; ssl_certificate $ssl_server_name.crt; ssl_certificate_key $ssl_server_name.key;";
-    for (command, error) in [("Protocol TLSv1.4", "SSL_CONF_cmd(\"Protocol\", \"TLSv1.4\") failed"), ("NumTickets 1", "\"NumTickets\" in \"ssl_conf_command\" is not implemented by twinx")] {
+    for (command, error) in [("Protocol TLSv1.4", "SSL_CONF_cmd(\"Protocol\", \"TLSv1.4\") failed (SSL: error:0A000180:SSL routines::bad value:cmd=Protocol, value=TLSv1.4)"), ("NumTickets 1", "\"NumTickets\" in \"ssl_conf_command\" is not implemented by twinx")] {
         assert_eq!(build_text(&format!("stream {{ server {{ {variable} ssl_conf_command {command}; }} }}")).unwrap_err(), error);
     }
     let c = build_text(&format!("stream {{ server {{ {variable} ssl_conf_command certificate d.crt; ssl_conf_command privatekey d.key; }} }}")).unwrap();
@@ -681,11 +681,11 @@ fn ocsp_cache_zones_are_recorded_at_their_directive_in_both_modes() {
 fn ciphers_and_commands_are_checked_without_a_certificate_when_handshakes_are_rejected() {
     for (block, end, cipher) in [("http", "", "SSL_CTX_set_cipher_list(\"NOSUCH-CIPHER\") failed (SSL: error:0A0000B9:SSL routines::no cipher match)"), ("stream", "return a;", "SSL_CTX_set_cipher_list(\"NOSUCH-CIPHER\") failed (SSL: error:0A0000B9:SSL routines::no cipher match) in t.conf:1")] {
         let text = |tls: &str| format!("{block} {{ server {{ listen 127.0.0.1:8443 ssl; {end} ssl_reject_handshake on; {tls} }} }}");
-        for (tls, error) in [("ssl_ciphers NOSUCH-CIPHER;", cipher), ("ssl_conf_command NoSuchCommand 1;", "SSL_CONF_cmd(\"NoSuchCommand\", \"1\") failed"), ("ssl_conf_command NoSuchCommand 1; ssl_ciphers NOSUCH-CIPHER;", cipher)] {
+        for (tls, error) in [("ssl_ciphers NOSUCH-CIPHER;", cipher), ("ssl_conf_command NoSuchCommand 1;", "SSL_CONF_cmd(\"NoSuchCommand\", \"1\") failed (SSL: error:0A000182:SSL routines::unknown cmd name:cmd=NoSuchCommand)"), ("ssl_conf_command NoSuchCommand 1; ssl_ciphers NOSUCH-CIPHER;", cipher)] {
             assert_eq!(build_text(&text(tls)).unwrap_err(), error, "{block} {tls}");
         }
         assert_eq!(analyzed(&text("ssl_ciphers NOSUCH-CIPHER;")).0.unwrap_err(), cipher);
-        assert_eq!(analyzed(&text("ssl_conf_command NoSuchCommand 1;")).0.unwrap_err(), "SSL_CONF_cmd(\"NoSuchCommand\", \"1\") failed");
+        assert_eq!(analyzed(&text("ssl_conf_command NoSuchCommand 1;")).0.unwrap_err(), "SSL_CONF_cmd(\"NoSuchCommand\", \"1\") failed (SSL: error:0A000182:SSL routines::unknown cmd name:cmd=NoSuchCommand)");
         let (built, notes) = analyzed(&text("ssl_protocols TLSv1.2; ssl_ciphers AES128-SHA;"));
         assert!(built.is_ok(), "{built:?}");
         assert_eq!(notes, ["t.conf:1: \"ssl_ciphers\" value \"AES128-SHA\" is not implemented by twinx"]);
@@ -738,7 +738,7 @@ fn proxied(text: &str, place: &str, settings: &[&str], module: &str) -> String {
 fn client_tls_settings_are_checked_in_the_order_of_nginx_in_both_modes() {
     let settings = ["conf_command NoSuchCommand 1", "verify on", "certificate c.crt", "ciphers NOSUCH-CIPHER"];
     for (module, text, [on, off]) in PROXIED {
-        let errors = ["SSL_CONF_cmd(\"NoSuchCommand\", \"1\") failed".to_string(), format!("no {module}_ssl_trusted_certificate for {module}_ssl_verify"),
+        let errors = ["SSL_CONF_cmd(\"NoSuchCommand\", \"1\") failed (SSL: error:0A000182:SSL routines::unknown cmd name:cmd=NoSuchCommand)".to_string(), format!("no {module}_ssl_trusted_certificate for {module}_ssl_verify"),
             format!("no \"{module}_ssl_certificate_key\" is defined for certificate \"c.crt\""), "SSL_CTX_set_cipher_list(\"NOSUCH-CIPHER\") failed (SSL: error:0A0000B9:SSL routines::no cipher match)".to_string()];
         for place in ["@outer", "@inner"] {
             for (n, error) in errors.iter().enumerate() {
@@ -759,8 +759,8 @@ fn client_tls_names_are_checked_alike_in_both_modes() {
             ("protocols TLSv1", "unexpected error: no usable cipher suites configured".to_string()),
             ("conf_command MaxProtocol TLSv1.1", "unexpected error: no usable cipher suites configured".to_string()),
             ("ciphers AES128-SHA", format!("\"{module}_ssl_ciphers\" value \"AES128-SHA\" is not implemented by twinx")),
-            ("conf_command Groups X448", "SSL_CONF_cmd(\"Groups\", \"X448\") failed".to_string()),
-            ("conf_command Ciphersuites TLS_NOTHING", "SSL_CONF_cmd(\"Ciphersuites\", \"TLS_NOTHING\") failed".to_string()),
+            ("conf_command Groups X448", "SSL_CONF_cmd(\"Groups\", \"X448\") failed (SSL: error:0A000180:SSL routines::bad value:cmd=Groups, value=X448)".to_string()),
+            ("conf_command Ciphersuites TLS_NOTHING", "SSL_CONF_cmd(\"Ciphersuites\", \"TLS_NOTHING\") failed (SSL: error:0A000180:SSL routines::bad value:cmd=Ciphersuites, value=TLS_NOTHING)".to_string()),
             ("conf_command Ciphersuites TLS_AES_128_CCM_SHA256", refused("Ciphersuites TLS_AES_128_CCM_SHA256")),
             ("conf_command CipherString AES128-SHA", refused("CipherString AES128-SHA")),
         ] {

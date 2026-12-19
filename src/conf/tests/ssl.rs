@@ -122,7 +122,7 @@ fn upstream_ssl_conf_commands_are_carried_out_or_refused() {
         "proxy_ssl_conf_command MinProtocol TLSv1.3; proxy_ssl_conf_command Options -SessionTicket;", "proxy_ssl_conf_command Protocol -TLSv1.3;"] {
         assert!(proxied(ok).is_ok(), "{ok}");
     }
-    assert_eq!(proxied("proxy_ssl_conf_command Curves nothing;").unwrap_err(), "SSL_CONF_cmd(\"Curves\", \"nothing\") failed");
+    assert_eq!(proxied("proxy_ssl_conf_command Curves nothing;").unwrap_err(), "SSL_CONF_cmd(\"Curves\", \"nothing\") failed (SSL: error:0A000180:SSL routines::bad value:cmd=Curves, value=nothing)");
     assert_eq!(proxied("proxy_ssl_conf_command VerifyMode Peer;").unwrap_err(), "\"VerifyMode\" in \"proxy_ssl_conf_command\" is not implemented by twinx");
     assert!(proxied("grpc_ssl_conf_command VerifyMode Peer;").is_ok());
     let grpc = "http { server { listen 127.0.0.1:8080; location / { grpc_pass grpcs://127.0.0.1:8443; grpc_ssl_conf_command SignatureAlgorithms RSA+SHA256; } } }";
@@ -302,9 +302,10 @@ fn ssl_conf_commands() {
     run(&[("Options", "SessionTicket")], &mut options).unwrap();
     assert!(options.ktls);
     let refused = |what: &str| format!("{what} in \"ssl_conf_command\" is not implemented by twinx");
-    for (name, value) in [("Options", "KTLS,"), ("Options", "Nothing"), ("Protocol", "TLSv1.4"), ("MinProtocol", "tlsv1.2"), ("Groups", "nothing"), ("Ciphersuites", "TLS_NOTHING"), ("CipherString", "NOTHING"), ("Nothing", "1")] {
-        assert_eq!(run(&[(name, value)], &mut options).unwrap_err(), format!("SSL_CONF_cmd(\"{name}\", \"{value}\") failed"));
+    for (name, value) in [("Options", "KTLS,"), ("Options", "Nothing"), ("Protocol", "TLSv1.4"), ("MinProtocol", "tlsv1.2"), ("Groups", "nothing"), ("Ciphersuites", "TLS_NOTHING"), ("CipherString", "NOTHING")] {
+        assert_eq!(run(&[(name, value)], &mut options).unwrap_err(), format!("SSL_CONF_cmd(\"{name}\", \"{value}\") failed (SSL: error:0A000180:SSL routines::bad value:cmd={name}, value={value})"));
     }
+    assert_eq!(run(&[("Nothing", "1")], &mut options).unwrap_err(), "SSL_CONF_cmd(\"Nothing\", \"1\") failed (SSL: error:0A000182:SSL routines::unknown cmd name:cmd=Nothing)");
     for ((name, value), what) in [(("Options", "Bugs"), "\"Options Bugs\""), (("Options", "-NoRenegotiation"), "\"Options -NoRenegotiation\""), (("Options", "Compression"), "\"Options Compression\""),
         (("Protocol", "TLSv1.1"), "\"Protocol TLSv1.1\""), (("Protocol", "ALL"), "\"Protocol ALL\""), (("Ciphersuites", "TLS_AES_128_CCM_SHA256"), "\"Ciphersuites TLS_AES_128_CCM_SHA256\""),
         (("SignatureAlgorithms", "RSA+SHA256"), "\"SignatureAlgorithms\""), (("numtickets", "4"), "\"NumTickets\""), (("VerifyCAFile", "/ca.crt"), "\"VerifyCAFile\"")] {
