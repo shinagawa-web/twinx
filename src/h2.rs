@@ -164,6 +164,22 @@ pub(crate) fn integer(block: &[u8], at: &mut usize, bits: u8, length: usize) -> 
     Err(if end >= length { FRAME_SIZE_ERROR } else if end == 4 { COMPRESSION_ERROR } else { AGAIN })
 }
 
+pub(crate) const MAX_FIELD: usize = 127 + (1 << 21) - 1;
+
+pub(crate) fn too_long(req: &[u8], authority: bool) -> Option<&'static str> {
+    let head = req.windows(4).position(|w| w == b"\r\n\r\n").map_or(req, |end| &req[..end]);
+    let mut lines = head.split(|&c| c == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l));
+    let mut line = lines.next().unwrap_or_default().split(|&c| c == b' ');
+    if line.next().is_some_and(|m| m.len() > MAX_FIELD) { return Some("method") }
+    if line.next().is_some_and(|u| u.len() > MAX_FIELD) { return Some("URI") }
+    lines.filter_map(|l| l.iter().position(|&c| c == b':').map(|at| (&l[..at], l[at + 1..].trim_ascii()))).find_map(|(name, value)| match () {
+        _ if name.len() > MAX_FIELD => Some("header name"),
+        _ if value.len() <= MAX_FIELD => None,
+        _ if authority && name.eq_ignore_ascii_case(b"host") => Some("host"),
+        _ => Some("header value"),
+    })
+}
+
 pub(crate) fn write_integer(out: &mut Vec<u8>, first: u8, bits: u8, mut value: usize) {
     let prefix = (1 << bits) - 1;
     if value < prefix { out.push(first | value as u8); return }
@@ -1257,6 +1273,26 @@ mod tests {
     }
 
     const GET: Framing = Framing { authority: true, chunked: false, length: 0 };
+
+    #[test]
+    fn fields_over_the_hpack_limit() {
+        let head = |method: &[u8], uri: &[u8], lines: &[(&[u8], &[u8])]| {
+            let mut h = [method, b" ", uri, b" HTTP/1.1\r\n"].concat();
+            lines.iter().for_each(|(n, v)| h.extend([*n, b": ", *v, b"\r\n"].concat()));
+            h.extend_from_slice(b"\r\nbody");
+            h
+        };
+        let (fits, over) = (vec![b'a'; MAX_FIELD], vec![b'a'; MAX_FIELD + 1]);
+        assert_eq!(MAX_FIELD, 2097278);
+        assert_eq!(too_long(&head(&fits, &fits, &[(&fits, &fits), (b"Host", &fits)]), true), None);
+        assert_eq!(too_long(&head(&over, b"/", &[]), true), Some("method"));
+        assert_eq!(too_long(&head(b"GET", &over, &[]), true), Some("URI"));
+        assert_eq!(too_long(&head(b"GET", b"/", &[(&over, b"v")]), true), Some("header name"));
+        assert_eq!(too_long(&head(b"GET", b"/", &[(b"X-A", &over)]), true), Some("header value"));
+        assert_eq!(too_long(&head(b"GET", b"/", &[(b"X-A", &[b" ", &fits[..], b" "].concat())]), true), None);
+        assert_eq!(too_long(&head(b"GET", b"/", &[(b"Host", &over)]), true), Some("host"));
+        assert_eq!(too_long(&head(b"GET", b"/", &[(b"Host", &over)]), false), Some("header value"));
+    }
 
     #[test]
     fn huffman_codes() {

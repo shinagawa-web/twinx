@@ -4792,6 +4792,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     passed.for_each(|(n, v)| req.extend([n.as_str(), ": ", v.as_str(), "\r\n"]));
     req.push_str("\r\n");
     let mut req = if crate::vars::plain(req.as_bytes()) { req.into_bytes() } else { crate::vars::bytes(&req) };
+    if let Some(what) = level.proxy_h2.then(|| crate::h2::too_long(&req, sending.authority)).flatten() { error_log(level, r, &format!("too long http2 {what}")); return special(500) }
     if level.uwsgi {
         let own: Vec<(String, Vec<u8>)> = level.uwsgi_param.iter().map(|(n, t, skip)| (n.clone(), crate::vars::bytes(&t.render(r, &sent)), *skip)).filter(|p| !(p.2 && p.1.is_empty())).map(|p| (p.0, p.1)).collect();
         let mut hidden: Vec<&str> = level.uwsgi_param.iter().map(|p| p.0.as_str()).collect();
