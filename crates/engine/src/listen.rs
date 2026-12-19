@@ -112,7 +112,7 @@ pub fn not_looked_up<'a>(host: &dyn Host, arg: &'a str) -> Option<&'a str> {
     listen_name(arg).filter(|name| stand_in(host, name).is_some())
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Listened {
     pub default: bool,
     pub set: bool,
