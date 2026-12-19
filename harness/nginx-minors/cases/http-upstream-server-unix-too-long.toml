@@ -1,0 +1,14 @@
+conf = '''
+events { }
+http {
+    upstream u {
+        server unix:/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa;
+    }
+    server {
+        listen 8080;
+        location / {
+            proxy_pass http://u;
+        }
+    }
+}
+'''

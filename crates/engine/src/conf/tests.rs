@@ -306,6 +306,15 @@ fn upstream_server_route_must_be_1_to_32_bytes() {
 }
 
 #[test]
+fn upstream_server_unix_paths_are_refused_as_nginx_refuses_them() {
+    let long = format!("unix:/{}", "a".repeat(107));
+    let peer = |line: &str| upstream::peer(&Literals, &args(line), true).map(|p| p.addr.to_string());
+    assert_eq!(peer("unix:"), Err("no path in the unix domain socket in upstream \"unix:\"".into()));
+    assert_eq!(peer(&long), Err(format!("too long path in the unix domain socket in upstream \"{long}\"")));
+    assert!(peer(&long[..long.len() - 1]).is_ok());
+}
+
+#[test]
 fn upstream_keepalive_0_is_accepted_from_1_29() {
     use crate::nginx_version::with;
     let block = [crate::config::Directive { name: "keepalive".into(), args: vec!["0".into()], block: None, at: "t.conf:3".into(), end: String::new() }];
