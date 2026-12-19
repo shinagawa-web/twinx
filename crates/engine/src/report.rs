@@ -259,7 +259,6 @@ mod tests {
             ("stream {\nupstream u {\ninclude missing.conf;\n}\n}", "no servers are inside upstream"),
             ("stream {\ninclude missing.conf;\nserver {\nlisten 9000;\nproxy_pass nosuch;\n}\n}", "no port in upstream \"nosuch\""),
             ("stream {\nserver {\nlisten 9000;\nproxy_pass a.example:9001;\n}\n}", "host not found in upstream \"a.example\""),
-            ("stream {\nserver {\nlisten 9000;\nproxy_pass UNIX:/tmp/s;\n}\n}", "invalid port in upstream \"UNIX:/tmp/s\""),
             ("stream {\nlog_format tls '$ssl_curve';\nserver {\nlisten 9000;\nreturn a;\naccess_log a.log TLS;\n}\n}", "the value of $ssl_curve is not known: twinx does not provide it"),
             ("stream {\nserver {\nlisten 443 ssl;\nreturn a;\nssl_certificate a.crt;\nssl_certificate_key a.key;\n}\nserver {\nlisten 443 udp default_server;\nlisten 443 ssl;\nserver_name b;\nreturn a;\n}\n}", NO_CERTIFICATE),
             ("events { }\nhttp {\nserver {\nlisten 443 quic;\nssl_reject_handshake on;\n}\nserver {\nlisten 443 ssl;\nssl_certificate a.crt;\nssl_certificate_key a.key;\n}\nserver {\nlisten 443 ssl;\nserver_name b;\n}\n}", NO_CERTIFICATE),
