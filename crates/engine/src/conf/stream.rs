@@ -723,6 +723,12 @@ impl Builder<'_> {
         for (i, d) in block.iter().enumerate().filter(|(_, d)| d.name == "server" && stream_reads(d, STREAM)) {
             let inner = d.block.as_deref().unwrap_or_default();
             self.later.after = i;
+            let bad_name = inner.iter().position(|e| e.name == "server_name" && e.args.iter().any(|n| crate::server_name::invalid(n).is_some()));
+            if let Some(early) = bad_name.map(|k| inner[..k].iter().filter(|e| e.name == "listen").cloned().collect::<Vec<_>>()).filter(|l| !l.is_empty()) {
+                let early = Directive { block: Some(early), ..d.clone() };
+                let noted = self.names_noted();
+                stream_server(self.host, &early, &defaults, &mut listened.clone(), &mut Vec::new(), &mut Vec::new(), noted)?;
+            }
             let mut level = self.stream_level(inner, SSRV, Context::StreamServer, top.clone())?;
             inner.iter().filter(|e| e.name == "listen").for_each(|e| self.note_host(e, &e.args[0]));
             let noted = self.names_noted();
