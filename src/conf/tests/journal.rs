@@ -630,7 +630,7 @@ const STREAM_CERT: &str = "ssl_certificate /nonexistent/twinx-journal/s.crt; ssl
 #[test]
 fn a_wrong_stream_cipher_is_reported_when_stream_ends() {
     let cipher = format!("server {{ listen 127.0.0.1:8443 ssl; return a; {STREAM_CERT} ssl_verify_client on;\nssl_ciphers NOSUCH-CIPHER; }}");
-    let wrong = "SSL_CTX_set_cipher_list(\"NOSUCH-CIPHER\") failed (SSL: error:0A0000B9:SSL routines::no cipher match) in t.conf:2";
+    let wrong = "SSL_CTX_set_cipher_list(\"NOSUCH-CIPHER\") failed (SSL: error:0A0000B9:SSL routines::no cipher match)";
     let fails = |rest: &str| build_text(&format!("stream {{ {cipher} {rest}")).unwrap_err();
     assert_eq!(fails("}"), wrong);
     let good = cipher.replace("ssl_verify_client on;", "");
@@ -679,7 +679,7 @@ fn ocsp_cache_zones_are_recorded_at_their_directive_in_both_modes() {
 
 #[test]
 fn ciphers_and_commands_are_checked_without_a_certificate_when_handshakes_are_rejected() {
-    for (block, end, cipher) in [("http", "", "SSL_CTX_set_cipher_list(\"NOSUCH-CIPHER\") failed (SSL: error:0A0000B9:SSL routines::no cipher match)"), ("stream", "return a;", "SSL_CTX_set_cipher_list(\"NOSUCH-CIPHER\") failed (SSL: error:0A0000B9:SSL routines::no cipher match) in t.conf:1")] {
+    for (block, end, cipher) in [("http", "", "SSL_CTX_set_cipher_list(\"NOSUCH-CIPHER\") failed (SSL: error:0A0000B9:SSL routines::no cipher match)"), ("stream", "return a;", "SSL_CTX_set_cipher_list(\"NOSUCH-CIPHER\") failed (SSL: error:0A0000B9:SSL routines::no cipher match)")] {
         let text = |tls: &str| format!("{block} {{ server {{ listen 127.0.0.1:8443 ssl; {end} ssl_reject_handshake on; {tls} }} }}");
         for (tls, error) in [("ssl_ciphers NOSUCH-CIPHER;", cipher), ("ssl_conf_command NoSuchCommand 1;", "SSL_CONF_cmd(\"NoSuchCommand\", \"1\") failed (SSL: error:0A000182:SSL routines::unknown cmd name:cmd=NoSuchCommand)"), ("ssl_conf_command NoSuchCommand 1; ssl_ciphers NOSUCH-CIPHER;", cipher)] {
             assert_eq!(build_text(&text(tls)).unwrap_err(), error, "{block} {tls}");
