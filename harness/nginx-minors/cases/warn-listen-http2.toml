@@ -1,0 +1,11 @@
+warnings = true
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl http2;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+    }
+}
+'''

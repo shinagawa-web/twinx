@@ -1,0 +1,10 @@
+warnings = true
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        tunnel_send_lowat 4k;
+    }
+}
+'''

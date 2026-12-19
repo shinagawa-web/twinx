@@ -12,6 +12,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 CASES = HERE / "cases"
 CERTS = {"/certs/cert.pem": "cert.pem", "/certs/key.pem": "key.pem"}
 EMERG = re.compile(r"\[emerg\] (.*?)(?: in /cases/[^ ]+:\d+)?$")
+WARN = re.compile(r"\[(?:warn|notice)\] (.*?)(?: in /cases/[^ ]+:(\d+))?$")
 RETURN = re.compile(r'return\s+200\s+"([^"]*)"')
 NGINX_LOOP = (
     'for d in /cases/*/; do '
@@ -21,7 +22,7 @@ NGINX_LOOP = (
     'done'
 )
 NGINX_VERSION = "nginx -V 2>&1; ldd \"$(command -v nginx)\" 2>&1 | grep -i -e pcre -e libc.so; dpkg-query -W libpcre2-8-0 libpcre3 2>&1; getent ahosts localhost 2>&1"
-CASE_KEYS = {"binary", "conf", "differs", "files", "request"}
+CASE_KEYS = {"binary", "conf", "differs", "files", "request", "warnings"}
 REQUEST_KEYS = {"method", "path", "host", "headers", "differs"}
 
 
@@ -31,6 +32,14 @@ def nginx_message(output):
         if m:
             return m.group(1)
     return None
+
+
+def nginx_warnings(output):
+    return [f"{m.group(1)} at line {m.group(2)}" if m.group(2) else m.group(1) for m in map(WARN.search, output.splitlines()) if m]
+
+
+def twinx_warnings(answer):
+    return [f"{w['message']} at line {w['line']}" if w.get("line") else w["message"] for w in answer.get("warnings", [])]
 
 
 def load(path):
@@ -174,6 +183,8 @@ def main():
                     why = f"nginx {'accepts' if nginx_ok else 'refuses'}, twinx {'accepts' if twinx_ok else 'refuses'}"
                 elif not nginx_ok and twinx_said and twinx_said != nginx_said:
                     why = "both refuse with different messages"
+                elif data.get("warnings") and nginx_warnings(nginx_out) != twinx_warnings(answer):
+                    why = f"warnings differ\n  nginx warns: {nginx_warnings(nginx_out)}\n  twinx warns: {twinx_warnings(answer)}"
                 else:
                     why = None
                 expected = minor in data.get("differs", [])
