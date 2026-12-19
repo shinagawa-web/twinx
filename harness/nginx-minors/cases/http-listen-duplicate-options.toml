@@ -1,0 +1,12 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080 backlog=128;
+    }
+    server {
+        listen 8080 rcvbuf=64k;
+        server_name example.com;
+    }
+}
+'''
