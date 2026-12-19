@@ -2001,13 +2001,17 @@ async fn sub_body(server: &Server, r: &Request, (uri, target): (&str, &str), var
 async fn sub_answer(server: &Server, r: &Request, (uri, target): (&str, &str), vars: &RefCell<crate::ssi::Vars>, in_memory: bool) -> (Result<Vec<u8>, Failure>, bool, usize) {
     let (mut resp, at, done) = subrequest_at(server, r, uri, target).await;
     let limit = at.subrequest_output_buffer_size;
-    gather_slices(at, &done, &mut resp).await;
+    let gzipped = at.gunzip && resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && h.1.eq_ignore_ascii_case("gzip"));
+    let held = if in_memory && !gzipped && subs(at, &done, &resp).is_none() && !ssis(at, &resp) { limit as u64 + 1 } else { u64::MAX };
+    held_slices(at, &done, &mut resp, held).await;
+    if resp.slices.take().is_some() {
+        return (Err(Some(TOO_BIG.to_string())), false, limit);
+    }
     if let Some(name) = resp.pool_missing.take().filter(|_| [200, 206].contains(&resp.status)) {
         error_log(at, &done, &format!("thread pool \"{name}\" not found"));
         return (Err(None), false, limit);
     }
     let failed = resp.status >= 300 && !resp.proxied && !resp.fastcgi;
-    let gzipped = at.gunzip && resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && h.1.eq_ignore_ascii_case("gzip"));
     if gzipped {
         finish(&mut resp, (at, &done)).await;
         load(&done, at, &mut resp);
@@ -2407,10 +2411,6 @@ async fn next_slice(level: &Level, r: &Request, s: &mut Slices) -> Result<Vec<u8
 async fn drain_slices(level: &Level, r: &Request, resp: &mut Response) {
     let Some(mut s) = resp.slices.take() else { return };
     while s.next < s.end && next_slice(level, r, &mut s).await.is_ok() {}
-}
-
-async fn gather_slices(level: &Level, r: &Request, resp: &mut Response) {
-    held_slices(level, r, resp, u64::MAX).await;
 }
 
 async fn held_slices(level: &Level, r: &Request, resp: &mut Response, held: u64) {
@@ -10619,6 +10619,35 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(content_range("bytes 0-1/100"), Some((0, 2, Some(100))));
         assert_eq!(content_range("bytes  2 - 3 / * "), Some((2, 4, None)));
         assert!(["bytes", "bytes 0-1", "bytes 0-1/1x", "bytes -1/10", "items 0-1/10", "bytes 0-1/"].iter().all(|v| content_range(v).is_none()));
+    }
+
+    #[test]
+    fn ssi_in_memory_includes_stop_fetching_slices_past_the_buffer_size() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = served.clone();
+        thread::spawn(move || {
+            let whole = b"0123456789abcdefghijklmnopqrstuvwxyzABCD";
+            while let Ok((mut conn, _)) = listener.accept() {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut seen = [0; 4096];
+                let n = std::io::Read::read(&mut conn, &mut seen).unwrap_or(0);
+                let head = String::from_utf8_lossy(&seen[..n]).to_ascii_lowercase();
+                let start: usize = head.split("range: bytes=").nth(1).and_then(|v| v.split('-').next()).and_then(|v| v.parse().ok()).unwrap_or(0);
+                let end = (start + 4).min(whole.len());
+                let answer = format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", end - 1, whole.len(), end - start, String::from_utf8_lossy(&whole[start..end]));
+                let _ = std::io::Write::write_all(&mut conn, answer.as_bytes());
+            }
+        });
+        let text = format!("http {{ server {{ location /t {{ ssi on; return 200 '<!--#include virtual=\"/u\" set=\"x\" -->'; }} location /a {{ ssi on; return 200 '<!--#include virtual=\"/u\" -->'; }} location /u {{ subrequest_output_buffer_size 5; slice 4; proxy_set_header Range $slice_range; proxy_read_timeout 5s; proxy_pass http://127.0.0.1:{port}; }} }} }}");
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
+        let got = exchanged(&config.servers[0], "/t.html");
+        assert!(!got.contains("200 OK"), "{got:?}");
+        assert!(served.load(std::sync::atomic::Ordering::SeqCst) <= 2, "{}", served.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(exchanged(&config.servers[0], "/a.html").split_once("\r\n\r\n").unwrap().1, "0123456789abcdefghijklmnopqrstuvwxyzABCD");
+        assert!(served.load(std::sync::atomic::Ordering::SeqCst) >= 11, "{}", served.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[test]
