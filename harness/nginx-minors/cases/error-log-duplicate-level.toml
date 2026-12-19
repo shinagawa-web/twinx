@@ -1,0 +1,9 @@
+conf = '''
+error_log /var/log/nginx/error.log warn error;
+events { }
+http {
+    server {
+        listen 8080;
+    }
+}
+'''

@@ -1,0 +1,8 @@
+conf = '''
+http {
+    server {
+        listen 8080;
+        return 200 "ok";
+    }
+}
+'''
