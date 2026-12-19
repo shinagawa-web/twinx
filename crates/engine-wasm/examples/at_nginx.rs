@@ -1,5 +1,6 @@
 use std::env;
 use std::fs;
+use std::path::Path;
 use std::process::ExitCode;
 
 use twinx_engine::nginx_version::VERSIONS;
@@ -14,23 +15,25 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Some("check") if args.len() > 2 => {
-            for path in &args[2..] {
+        Some("check") if args.len() > 3 => {
+            for path in &args[3..] {
                 let Some(files) = read(path) else { return ExitCode::FAILURE };
-                println!("{path}\t{}", at_nginx(Some(&args[1]), check_failed, || check_json_with(&files, "nginx.conf", true)));
+                let Some(stem) = Path::new(path).file_stem().and_then(|s| s.to_str()) else { return ExitCode::FAILURE };
+                let conf = format!("{}/{stem}/nginx.conf", args[2]);
+                println!("{path}\t{}", at_nginx(Some(&args[1]), check_failed, || check_json_with(&files, &conf, true)));
             }
             ExitCode::SUCCESS
         }
-        Some("explain") if args.len() > 3 => {
-            let Some(files) = read(&args[2]) else { return ExitCode::FAILURE };
-            for path in &args[3..] {
+        Some("explain") if args.len() > 4 => {
+            let Some(files) = read(&args[3]) else { return ExitCode::FAILURE };
+            for path in &args[4..] {
                 let Some(request) = read(path) else { return ExitCode::FAILURE };
-                println!("{path}\t{}", at_nginx(Some(&args[1]), explain_failed, || explain_json(&files, "nginx.conf", &request)));
+                println!("{path}\t{}", at_nginx(Some(&args[1]), explain_failed, || explain_json(&files, &args[2], &request)));
             }
             ExitCode::SUCCESS
         }
         _ => {
-            eprintln!("usage: at_nginx versions | at_nginx check <minor> <files.json>... | at_nginx explain <minor> <files.json> <request.json>...");
+            eprintln!("usage: at_nginx versions | at_nginx check <minor> <cases dir> <name.json>... | at_nginx explain <minor> <nginx.conf> <files.json> <request.json>...");
             ExitCode::FAILURE
         }
     }

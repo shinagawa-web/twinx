@@ -135,7 +135,7 @@ def main():
         d.mkdir()
         d.chmod(0o777)
         (d / "nginx.conf").write_text(data["conf"])
-        files = {"nginx.conf": data["conf"], **certs}
+        files = {f"/cases/{name}/nginx.conf": data["conf"], **certs}
         for path, text in data.get("files", {}).items():
             target = d / "root" / path.lstrip("/")
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -161,7 +161,7 @@ def main():
             built = subprocess.run(["docker", "exec", cid, "sh", "-c", NGINX_VERSION], capture_output=True, text=True).stdout
             print(f"== nginx -V at {minor} ({image})\n{built.rstrip()}")
             subprocess.run(["docker", "exec", cid, "sh", "-c", NGINX_LOOP, "sh", minor], check=True)
-            out = subprocess.run([binary, "check", minor] + [str(work / f"{n}.json") for n in cases], check=True, capture_output=True, text=True).stdout
+            out = subprocess.run([binary, "check", minor, "/cases"] + [str(work / f"{n}.json") for n in cases], check=True, capture_output=True, text=True).stdout
             twinx = {pathlib.Path(line.split("\t", 1)[0]).stem: json.loads(line.split("\t", 1)[1]) for line in out.splitlines()}
             for name, data in cases.items():
                 nginx_out = (root / name / f"nginx-{minor}.out").read_text()
@@ -197,7 +197,7 @@ def main():
                 if not wait_port(ip, True):
                     failures.append(f"{name} at {minor} ({image}): nginx did not listen on 8080")
                     continue
-                out = subprocess.run([binary, "explain", minor, str(work / f"{name}.json")] + [str(work / f"{name}.request{i}.json") for i in range(len(requests))],
+                out = subprocess.run([binary, "explain", minor, conf, str(work / f"{name}.json")] + [str(work / f"{name}.request{i}.json") for i in range(len(requests))],
                                      check=True, capture_output=True, text=True).stdout
                 explained = [json.loads(line.split("\t", 1)[1]) for line in out.splitlines()]
                 for i, (r, answer) in enumerate(zip(requests, explained)):
