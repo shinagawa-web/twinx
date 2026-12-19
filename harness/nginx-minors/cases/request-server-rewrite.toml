@@ -1,0 +1,38 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        rewrite ^/old/(.*)$ /new/$1;
+        if ($request_uri = /gone) {
+            return 410;
+        }
+        set $s "server";
+        location /new/ {
+            return 200 "new $uri $s";
+        }
+        location /old/ {
+            return 200 "old";
+        }
+        location /i/ {
+            internal;
+            return 200 "internal";
+        }
+        location / {
+            return 200 "open $uri";
+        }
+    }
+}
+'''
+
+[[request]]
+path = "/old/x"
+
+[[request]]
+path = "/gone"
+
+[[request]]
+path = "/new/y"
+
+[[request]]
+path = "/x"
