@@ -96,6 +96,7 @@ fn balancing_methods() {
     assert_eq!(up("zone z 1m;").0, Balance::RoundRobin);
     assert_eq!(build_text("http { upstream u { zone z 1k; server 127.0.0.1:1; } }").unwrap_err(), "zone \"z\" is too small in t.conf:1");
     assert_eq!(build_text("http { upstream u { zone \"\" 64k; server 127.0.0.1:1; } }").unwrap_err(), "invalid zone name \"\" in t.conf:1");
+    assert_eq!(build_text("http { upstream u { server 127.0.0.1:99999; } }").unwrap_err(), "invalid port in upstream \"127.0.0.1:99999\" in t.conf:1");
     assert_eq!(build_text("http { upstream u { zone z x; server 127.0.0.1:1; } }").unwrap_err(), "invalid zone size \"x\" in t.conf:1");
     assert_eq!(build_text("http { upstream u { zone z 1m; server 127.0.0.1:1; } upstream v { zone z 2m; server 127.0.0.1:1; } }").unwrap_err(), "the size 2097152 of shared memory zone \"z\" conflicts with already declared size 1048576 in t.conf:1");
 }
@@ -117,6 +118,8 @@ fn servers_resolved_at_run_time() {
     let err = |text: &str| up(text).unwrap_err();
     assert_eq!(err("http { resolver 127.0.0.1; upstream u { server example.net:80 resolve; } }"), "resolving names at run time requires upstream \"u\" in t.conf:1 to be in shared memory");
     assert_eq!(err("http { upstream u { zone z 1m; server example.net:80 resolve; } }"), "no resolver defined to resolve names at run time in upstream \"u\" in t.conf:1");
+    assert_eq!(err("http {\nresolver 127.0.0.1;\nupstream u {\nserver example.net:80 resolve;\n}\n}"), "resolving names at run time requires upstream \"u\" in t.conf:3 to be in shared memory");
+    assert_eq!(err("http {\nupstream u {\nzone z 1m;\nserver example.net:80 resolve;\n}\n}"), "no resolver defined to resolve names at run time in upstream \"u\" in t.conf:2");
     assert_eq!(err("http { resolver off; upstream u { zone z 1m; server example.net:80 resolve; } }"), "no resolver defined to resolve names at run time in upstream \"u\" in t.conf:1");
     assert_eq!(err("http { upstream u { zone z 1m; server example.net resolve; } }"), "no port in upstream \"example.net\" in t.conf:1");
     assert_eq!(err("http { upstream u { zone z 1m; server example.net service=http; } }"), "service upstream \"example.net\" requires \"resolve\" parameter in t.conf:1");

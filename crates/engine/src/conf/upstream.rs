@@ -5,6 +5,7 @@ pub fn peer(host: &dyn Host, args: &[String], analysis: bool) -> Result<Peer, St
     let addr = match (unix_url(&args[0]), name) {
         (Some((path, _)), _) => Addr::Unix(Path::new(path).into()),
         (None, Some((name, port))) => Addr::Name(name.into(), port),
+        (None, None) if args[0].rsplit_once(':').is_some_and(|(h, p)| (!h.contains(':') || h.ends_with(']')) && !p.parse::<u16>().is_ok_and(|p| p > 0)) => return Err(format!("invalid port in upstream \"{}\"", args[0])),
         (None, None) => listen(host, &args[0]).map_err(|_| format!("host not found in upstream \"{}\"", args[0]))?.into(),
     };
     if matches!(addr, Addr::Inet(a) if a.port() == 0) || matches!(addr, Addr::Name(_, 0)) { return Err(format!("invalid port in upstream \"{}\"", args[0])); }

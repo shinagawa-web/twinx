@@ -688,16 +688,16 @@ impl Builder<'_> {
                 let what = "no servers are inside upstream";
                 self.note_refusal(&d.end, what.into(), what.into(), self.all_read(&[Context::StreamUpstream]));
             }
-            if let Some((_, at)) = plain.resolving.first() {
+            if !plain.resolving.is_empty() {
                 block.iter().filter(|r| ["resolver", "resolver_timeout"].contains(&r.name.as_str())).try_for_each(|r| self.check(r, STREAM))?;
-                if plain.zone.is_none() { return Err(format!("resolving names at run time requires upstream \"{}\" in {at} to be in shared memory", d.args[0])) }
+                if plain.zone.is_none() { return Err(format!("resolving names at run time requires upstream \"{}\" in {} to be in shared memory", d.args[0], d.at)) }
                 let resolver = match resolver {
                     Some(r) => Some(r),
                     None => block.iter().rfind(|r| r.name == "resolver" && r.args != ["off"]).map(|r| self.resolver(r).map_err(|m| format!("{m} in {}", r.at))).transpose()?,
                 };
                 let mut resolver_timeout = plain.resolver_timeout.unwrap_or(Duration::from_secs(30));
                 if let Some(t) = block.iter().rfind(|r| r.name == "resolver_timeout").filter(|_| plain.resolver_timeout.is_none()) { resolver_timeout = millis(&t.args[0]).map_err(|m| format!("{m} in {}", t.at))? }
-                let Some(resolver) = resolver else { return Err(format!("no resolver defined to resolve names at run time in upstream \"{}\" in {at}", d.args[0])) };
+                let Some(resolver) = resolver else { return Err(format!("no resolver defined to resolve names at run time in upstream \"{}\" in {}", d.args[0], d.at)) };
                 plain.resolver = Some((resolver, resolver_timeout));
             }
             if plain.zone.is_some() { self.record_stream_group(GroupLoad::Zone { group: plain.name.clone(), at: d.at.clone() }) }

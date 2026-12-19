@@ -26,7 +26,6 @@ impl Builder<'_> {
                 if self.all_read(&[Context::HttpUpstream]) { return Err(format!("{what} in {at}")) }
                 self.note(at, what)
             }
-            let resolving_at = plain.resolving.first().map(|r| r.1.clone());
             let (zones, sticky, hash) = (plain.zones.clone(), plain.sticky.clone(), plain.hash.clone());
             for (zone, size, at) in zones {
                 let declared = upstream_zones.entry(zone.clone()).or_insert(size);
@@ -34,13 +33,13 @@ impl Builder<'_> {
                 if size != 0 && *declared != size { return Err(format!("the size {size} of shared memory zone \"{zone}\" conflicts with already declared size {declared} in {at}")) }
             }
             if block.iter().any(|z| z.name == "zone") { self.record_upstream(super::upstream::Load::Zone { group: d.args[0].clone(), at: d.at.clone() }) }
-            if let Some(at) = resolving_at {
+            if !plain.resolving.is_empty() {
                 http.iter().filter(|r| ["resolver", "resolver_timeout"].contains(&r.name.as_str())).try_for_each(|r| self.check(r, HTTP))?;
-                let Some(zone) = block.iter().rfind(|z| z.name == "zone") else { return Err(format!("resolving names at run time requires upstream \"{}\" in {at} to be in shared memory", d.args[0])) };
+                let Some(zone) = block.iter().rfind(|z| z.name == "zone") else { return Err(format!("resolving names at run time requires upstream \"{}\" in {} to be in shared memory", d.args[0], d.at)) };
                 let resolver = block.iter().rfind(|r| r.name == "resolver").or_else(|| http.iter().rfind(|r| r.name == "resolver")).filter(|r| r.args != ["off"]);
                 let timeout = block.iter().rfind(|r| r.name == "resolver_timeout").or_else(|| http.iter().rfind(|r| r.name == "resolver_timeout"));
                 let timeout = timeout.map_or(Ok(Duration::from_secs(30)), |t| millis(&t.args[0]).map_err(|m| format!("{m} in {}", t.at)))?;
-                let Some(resolver) = resolver else { return Err(format!("no resolver defined to resolve names at run time in upstream \"{}\" in {at}", d.args[0])) };
+                let Some(resolver) = resolver else { return Err(format!("no resolver defined to resolve names at run time in upstream \"{}\" in {}", d.args[0], d.at)) };
                 plain.resolver = Some((self.resolver(resolver).map_err(|m| format!("{m} in {}", resolver.at))?, timeout));
                 remembering.push((d.args[0].clone(), zone.args[0].clone()));
             }

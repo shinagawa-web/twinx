@@ -374,6 +374,8 @@ fn stream_upstreams_and_error_logs_are_read() {
     assert!(build_text("stream { upstream u { zone z 1m; resolver 127.0.0.1; resolver_timeout 2s; server example.net:80 resolve; } server { listen 127.0.0.1:9000; proxy_pass u; } }").unwrap().stream[0].group.as_ref().unwrap().resolver.as_ref().is_some_and(|r| r.1 == Duration::from_secs(2)));
     assert_eq!(err("stream { resolver 127.0.0.1; upstream u { server example.net:80 resolve; } }"), "resolving names at run time requires upstream \"u\" in t.conf:1 to be in shared memory");
     assert_eq!(err("stream { upstream u { zone z 1m; server example.net:80 resolve; } }"), "no resolver defined to resolve names at run time in upstream \"u\" in t.conf:1");
+    assert_eq!(err("stream {\nresolver 127.0.0.1;\nupstream u {\nserver example.net:80 resolve;\n}\n}"), "resolving names at run time requires upstream \"u\" in t.conf:3 to be in shared memory");
+    assert_eq!(err("stream {\nupstream u {\nzone z 1m;\nserver example.net:80 resolve;\n}\n}"), "no resolver defined to resolve names at run time in upstream \"u\" in t.conf:2");
     assert_eq!(err("stream { upstream u { zone z 1m; server example.net resolve; } }"), "no port in upstream \"example.net\" in t.conf:1");
     let c = build_text("stream { resolver 127.0.0.1; upstream u { zone z 1m; server example.net resolve service=http; server example.org resolve service=_ldap._udp; } server { listen 127.0.0.1:9000; proxy_pass u; } }").unwrap();
     let g = c.stream[0].group.as_ref().unwrap();
