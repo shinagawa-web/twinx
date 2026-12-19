@@ -707,7 +707,6 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         }
         let limited = framing.is_ok_and(|n| origin.is_some() && matches!(take_body(&buf, n, level.max_body), Ok(None))) && preaccess(server, found, &r, &stream).await;
         let between = (!matches!(stream, Stream::Pipe(_))).then_some(level.client_body_timeout);
-        let expired = origin.as_ref().and_then(|o| o.expired.clone());
         let parsed = match framing {
             Ok(_) if discarded || limited => Ok(()),
             Ok(Some(n)) if late && (buf.len() as u64) < n => {
@@ -724,13 +723,13 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
             Ok(Some(n)) if !mirrored(level) && (level.proxy.is_some() && (level.grpc || streams_body(level, false)) && (buf.len() as u64) < n || level.fastcgi.is_some() && !level.fastcgi_request_buffering && ((buf.len() as u64) < n || origin.is_some() && buf.len() as u64 == n)) => {
                 r.length += n as usize;
                 r.body = std::mem::take(&mut buf);
-                *r.shared.unread.lock().unwrap() = Some(Unread { left: n - r.body.len() as u64, chunked: None, rest: Vec::new(), cut: false, wait: between, expired: expired.clone() });
+                *r.shared.unread.lock().unwrap() = Some(Unread { left: n - r.body.len() as u64, chunked: None, rest: Vec::new(), cut: false, wait: between, expired: origin.as_ref().and_then(|o| o.expired.clone()) });
                 Ok(())
             }
             Ok(None) if !mirrored(level) && (level.proxy.is_some() && (level.grpc || streams_body(level, true)) || level.fastcgi.is_some() && !level.fastcgi_request_buffering) && matches!(dechunk(&buf, level.max_body), Ok(None)) => {
                 let (body, chunked) = Chunked::after(std::mem::take(&mut buf), level.max_body);
                 r.body = body;
-                *r.shared.unread.lock().unwrap() = Some(Unread { left: 0, chunked: Some(chunked), rest: Vec::new(), cut: false, wait: between, expired: expired.clone() });
+                *r.shared.unread.lock().unwrap() = Some(Unread { left: 0, chunked: Some(chunked), rest: Vec::new(), cut: false, wait: between, expired: origin.as_ref().and_then(|o| o.expired.clone()) });
                 Ok(())
             }
             Ok(length) => {
@@ -770,7 +769,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
                     let (asked, wait) = (Instant::now(), (!matches!(stream, Stream::Pipe(_))).then_some(level.client_body_timeout));
                     if read_into(&mut stream, &mut buf, wait).await == 0 {
                         if let Some(s) = spill.take() { s.remove(level); }
-                        if !expired.as_ref().is_some_and(|e| e.load(Ordering::Relaxed)) && wait.is_none_or(|w| asked.elapsed() < w) { return; }
+                        if !origin.as_ref().and_then(|o| o.expired.as_ref()).is_some_and(|e| e.load(Ordering::Relaxed)) && wait.is_none_or(|w| asked.elapsed() < w) { return; }
                         r.shared.timedout.store(true, Ordering::Relaxed);
                         break Err(408);
                     }
@@ -5601,13 +5600,11 @@ async fn pass_body<C: AsyncRead + Unpin, W: AsyncWrite + Unpin>(u: &mut Unread, 
     let quiet = |e: NoAnswer| if matches!(e, NoAnswer::TimedOut(_)) { e } else { NoAnswer::Other(String::new()) };
     let early = || async { match &answered { Some(Answered::Tcp(s)) => drop(s.readable().await), Some(Answered::Ended(n)) => n.notified().await, None => std::future::pending().await } };
     let wait = u.wait;
-    let expired = u.expired.clone();
-    let gone = || expired.as_ref().is_some_and(|e| e.load(Ordering::Relaxed));
     let Some(c) = &mut u.chunked else {
         while u.left > 0 {
             let got = tokio::select! { biased; got = within(wait, client.read(&mut buf[..u.left.min(4096) as usize])) => got, () = early() => { u.cut = true; return Ok(written) } };
             let Some(got) = got else { u.cut = true; return Err(NoAnswer::Late) };
-            if gone() && !got.as_ref().is_ok_and(|g| *g > 0) { u.cut = true; return Err(NoAnswer::Late) }
+            if u.expired.as_ref().is_some_and(|e| e.load(Ordering::Relaxed)) && !got.as_ref().is_ok_and(|g| *g > 0) { u.cut = true; return Err(NoAnswer::Late) }
             let got = got.ok().filter(|g| *g > 0).ok_or(NoAnswer::Other(String::new()))?;
             u.left -= got as u64;
             send_up(to, &buf[..got], send).await.map_err(quiet)?;
@@ -5624,7 +5621,7 @@ async fn pass_body<C: AsyncRead + Unpin, W: AsyncWrite + Unpin>(u: &mut Unread, 
         if ended { u.rest = std::mem::take(&mut c.tail); u.chunked = None; return Ok(written); }
         let got = tokio::select! { biased; got = within(wait, client.read(&mut buf)) => got, () = early() => { u.cut = true; return Ok(written) } };
         let Some(got) = got else { u.cut = true; return Err(NoAnswer::Late) };
-        if gone() && !got.as_ref().is_ok_and(|g| *g > 0) { u.cut = true; return Err(NoAnswer::Late) }
+        if u.expired.as_ref().is_some_and(|e| e.load(Ordering::Relaxed)) && !got.as_ref().is_ok_and(|g| *g > 0) { u.cut = true; return Err(NoAnswer::Late) }
         let got = got.ok().filter(|g| *g > 0).ok_or(NoAnswer::Other(String::new()))?;
         c.tail.extend_from_slice(&buf[..got]);
     }
