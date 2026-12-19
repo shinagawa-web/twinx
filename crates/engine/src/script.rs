@@ -1,3 +1,4 @@
+use crate::rewrite::Rewrite;
 use crate::vars::{Part, Template, Var, bytes, text};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -72,6 +73,46 @@ pub fn cookie(headers: &[(String, String)], name: &str) -> Option<String> {
         }
     }
     None
+}
+
+pub fn replacement(rw: &Rewrite, request_uri: &str, render: impl Fn(&Part) -> String) -> (String, Option<String>) {
+    let quoted = request_uri.split('?').next().unwrap_or_default().contains(['%', '+']);
+    let (mut uri, mut args) = (String::new(), None::<String>);
+    for part in &rw.url.0 {
+        let value = match part {
+            Part::Text(t) => match t.split_once('?').filter(|_| args.is_none()) {
+                Some((u, a)) => { uri += u; args = Some(a.to_string()); continue }
+                None => t.clone(),
+            },
+            Part::Var(v) => {
+                let value = render(part);
+                let capture = matches!(v, Var::User(n) if n.bytes().all(|c| c.is_ascii_digit()));
+                if capture && quoted && (args.is_some() || rw.redirect) { escape_args(&value) } else { value }
+            }
+        };
+        args.as_mut().unwrap_or(&mut uri).push_str(&value);
+    }
+    (uri, args)
+}
+
+pub fn escape_args(s: &str) -> String {
+    let plain = |c: u8| c > 0x20 && c < 0x7f && !b"\"#%&+;<>?\\^`{|}".contains(&c);
+    bytes(s).into_iter().map(|c| if plain(c) { (c as char).to_string() } else { format!("%{c:02X}") }).collect()
+}
+
+pub fn unescape_redirect(url: &str) -> String {
+    let (b, mut out, mut i) = (url.as_bytes(), Vec::new(), 0);
+    let hex = |at: usize| b.get(at).and_then(|&c| (c as char).to_digit(16)).map(|d| d as u8);
+    while i < b.len() {
+        if b[i] == b'?' { break; }
+        if b[i] != b'%' { out.push(b[i]); i += 1; continue; }
+        let (c, n) = match (hex(i + 1), hex(i + 2)) { (Some(h), Some(l)) => (Some(h << 4 | l), 3), (Some(_), None) => (None, 3), (None, _) => (None, 2) };
+        if c == Some(b'?') { out.push(b'?'); i += 3; break; }
+        match c { Some(c) if c > b'%' && c < 0x7f => out.push(c), Some(_) => out.extend_from_slice(&b[i..i + 3]), None => out.extend(b.get(i + 1).filter(|_| n == 2)) }
+        i = (i + n).min(b.len());
+    }
+    out.extend_from_slice(&b[i..]);
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]

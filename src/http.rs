@@ -15,7 +15,7 @@ use tokio::task::JoinHandle;
 
 use crate::body::{Body, Buffers, Came, Sizes};
 use crate::coding::Coder;
-use crate::conf::{Condition, Config, CookieFlags, CookiePattern, CookieRewrite, Fallback, Flag, Level, LevelMethods, Match, Op, Proxy, Rewrite, Server, SslToMethods, TryFiles};
+use crate::conf::{Condition, Config, CookieFlags, CookiePattern, CookieRewrite, Fallback, Flag, Level, LevelMethods, Match, Op, Proxy, Server, SslToMethods, TryFiles};
 use crate::conf::kind::{Kind, Plain, Runtime};
 use twinx_engine::conf::{ConfigOf, LevelOf, OpOf, ServerOf};
 use twinx_engine::pass::PlainPass;
@@ -23,6 +23,9 @@ use twinx_engine::backtrack::Steps;
 use twinx_engine::pattern::Failed;
 use twinx_engine::request::{Head, decode, http11, valid_host};
 use twinx_engine::route;
+use twinx_engine::script::{replacement, unescape_redirect};
+#[cfg(test)]
+use twinx_engine::script::escape_args;
 use crate::vars::{Evaluate, Part, Render, Template};
 use crate::expires;
 use crate::shm::{Counted, Phase, Stat};
@@ -1713,7 +1716,7 @@ pub(crate) fn script<'a, K: Run>(to: &mut Cow<'_, Request>, ops: &'a [OpOf<K>], 
         };
         notice(to, format!("\"{}\" matches \"{}\"", rw.regex.as_str(), to.uri));
         to.set_captures(&rw.regex, &caps);
-        let (uri, new_args) = replacement(rw, to);
+        let (uri, new_args) = replacement(rw, to.request_uri(), |p| Template::new(vec![p.clone()]).render(to, &Sent::default()));
         let uri = if rw.redirect { unescape_redirect(&uri) } else { uri };
         let old = &args(to).get(1..).unwrap_or_default().to_string();
         let args = match new_args {
@@ -2241,31 +2244,6 @@ async fn addition(server: &Server, level: &Level, r: &Request, resp: &mut Respon
 
 fn owned(to: Cow<'_, Request>) -> Option<Request> {
     match to { Cow::Borrowed(_) => None, Cow::Owned(to) => Some(to) }
-}
-
-fn replacement(rw: &Rewrite, r: &Request) -> (String, Option<String>) {
-    let quoted = r.request_uri().split('?').next().unwrap_or_default().contains(['%', '+']);
-    let (mut uri, mut args) = (String::new(), None::<String>);
-    for part in &rw.url.0 {
-        let value = match part {
-            Part::Text(t) => match t.split_once('?').filter(|_| args.is_none()) {
-                Some((u, a)) => { uri += u; args = Some(a.to_string()); continue }
-                None => t.clone(),
-            },
-            Part::Var(v) => {
-                let value = Template::new(vec![part.clone()]).render(r, &Sent::default());
-                let capture = matches!(v, crate::vars::Var::User(n) if n.bytes().all(|c| c.is_ascii_digit()));
-                if capture && quoted && (args.is_some() || rw.redirect) { escape_args(&value) } else { value }
-            }
-        };
-        args.as_mut().unwrap_or(&mut uri).push_str(&value);
-    }
-    (uri, args)
-}
-
-fn escape_args(s: &str) -> String {
-    let plain = |c: u8| c > 0x20 && c < 0x7f && !b"\"#%&+;<>?\\^`{|}".contains(&c);
-    crate::vars::bytes(s).into_iter().map(|c| if plain(c) { (c as char).to_string() } else { format!("%{c:02X}") }).collect()
 }
 
 async fn serve(r: &Request, level: &Level, prefix: &str, ret: Option<(u16, &Template)>, client: Option<&mut Stream>) -> Box<Response> {
@@ -3112,21 +3090,6 @@ fn unlinked<K: Kind>(level: &LevelOf<K>, r: &Request, p: &std::path::Path, last:
     let from = from.as_ref().and_then(|t| crate::symlinks::from(b, &crate::vars::bytes(&t.render(r, &Sent::default()))));
     if from == Some(b.len()) { return Ok(()) }
     crate::symlinks::open(p, *mode, from, last).map(drop)
-}
-
-fn unescape_redirect(url: &str) -> String {
-    let (b, mut out, mut i) = (url.as_bytes(), Vec::new(), 0);
-    let hex = |at: usize| b.get(at).and_then(|&c| (c as char).to_digit(16)).map(|d| d as u8);
-    while i < b.len() {
-        if b[i] == b'?' { break; }
-        if b[i] != b'%' { out.push(b[i]); i += 1; continue; }
-        let (c, n) = match (hex(i + 1), hex(i + 2)) { (Some(h), Some(l)) => (Some(h << 4 | l), 3), (Some(_), None) => (None, 3), (None, _) => (None, 2) };
-        if c == Some(b'?') { out.push(b'?'); i += 3; break; }
-        match c { Some(c) if c > b'%' && c < 0x7f => out.push(c), Some(_) => out.extend_from_slice(&b[i..i + 3]), None => out.extend(b.get(i + 1).filter(|_| n == 2)) }
-        i = (i + n).min(b.len());
-    }
-    out.extend_from_slice(&b[i..]);
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn args(r: &Request) -> &str {
