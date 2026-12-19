@@ -398,6 +398,7 @@ fn stream_upstreams_and_error_logs_are_read() {
     assert_eq!(err("stream { upstream u { random two most_conn; server 127.0.0.1:1; } }"), "invalid parameter \"most_conn\" in t.conf:1");
     assert_eq!(err("stream { upstream u { random; server 127.0.0.1:1 backup; } }"), "balancing method does not support parameter \"backup\" in t.conf:1");
     assert_eq!(err("stream { upstream u { zone z 1k; server 127.0.0.1:1; } }"), "zone \"z\" is too small in t.conf:1");
+    assert_eq!(err("stream { upstream u { zone \"\" 64k; server 127.0.0.1:1; } }"), "invalid zone name \"\" in t.conf:1");
     assert_eq!(err("stream { upstream u { zone z 1x; server 127.0.0.1:1; } }"), "invalid zone size \"1x\" in t.conf:1");
     assert_eq!(err("stream { upstream u { zone z 1m; server 127.0.0.1:1; } upstream v { zone z 2m; server 127.0.0.1:1; } }"), "the size 2097152 of shared memory zone \"z\" conflicts with already declared size 1048576 in t.conf:1");
     assert_eq!(err("stream { upstream u { zone z; server 127.0.0.1:1; } }"), "zero size shared memory zone \"z\"");

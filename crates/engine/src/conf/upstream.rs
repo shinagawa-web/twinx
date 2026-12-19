@@ -182,6 +182,7 @@ pub fn http_upstream(host: &dyn Host, d: &Directive, notes: &mut crate::config::
         if let Some(a) = r.args.first().filter(|a| *a != "two").or_else(|| r.args.get(1).filter(|a| *a != "least_conn")) { return Err(format!("invalid parameter \"{a}\" in {}", r.at)) }
     }
     for z in block.iter().filter(|z| z.name == "zone") {
+        if z.args[0].is_empty() { return Err(format!("invalid zone name \"\" in {}", z.at)) }
         let size = match z.args.get(1) {
             None => 0,
             Some(a) => {

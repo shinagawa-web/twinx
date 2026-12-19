@@ -524,6 +524,7 @@ pub fn stream_upstream_block(host: &dyn Host, d: &Directive, names: &[String], z
         }
         if e.name == "zone" {
             if !nginx_takes(&e.name, Some(Context::StreamUpstream), e.args.len()) { return Err(format!("{} in {}", Refusal::Arguments.text("zone"), e.at)) }
+            if e.args[0].is_empty() { return Err(format!("invalid zone name \"\" in {}", e.at)) }
             let size = match e.args.get(1) {
                 None => 0,
                 Some(a) => {
