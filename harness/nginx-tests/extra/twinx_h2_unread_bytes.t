@@ -5,6 +5,8 @@ use strict;
 
 use Test::More;
 
+use Socket qw/ SOL_SOCKET SO_SNDBUF /;
+
 BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
@@ -29,7 +31,7 @@ http {
     %%TEST_GLOBALS_HTTP%%
 
     server {
-        listen       127.0.0.1:8080;
+        listen       127.0.0.1:8080 rcvbuf=64k;
         server_name  localhost;
 
         http2 on;
@@ -47,6 +49,7 @@ $t->run();
 local $SIG{PIPE} = 'IGNORE';
 
 my $s = Test::Nginx::HTTP2->new();
+setsockopt($s->{socket}, SOL_SOCKET, SO_SNDBUF, 65536);
 $s->read(all => [{ type => 'SETTINGS' }], wait => 1);
 
 my @frames;
