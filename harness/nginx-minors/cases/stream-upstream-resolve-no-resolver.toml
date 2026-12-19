@@ -1,0 +1,13 @@
+conf = '''
+events { }
+stream {
+    upstream backend {
+        zone backend 64k;
+        server backend.example.com:8081 resolve;
+    }
+    server {
+        listen 8080;
+        proxy_pass backend;
+    }
+}
+'''

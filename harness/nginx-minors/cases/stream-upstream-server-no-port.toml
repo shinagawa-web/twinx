@@ -1,0 +1,12 @@
+conf = '''
+events { }
+stream {
+    upstream backend {
+        server 127.0.0.1;
+    }
+    server {
+        listen 8080;
+        proxy_pass backend;
+    }
+}
+'''
