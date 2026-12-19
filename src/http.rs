@@ -23,7 +23,7 @@ use twinx_engine::backtrack::Steps;
 use twinx_engine::pattern::Failed;
 use twinx_engine::request::{Head, decode, http11, valid_host};
 use twinx_engine::route;
-use twinx_engine::script::{Env, Value, holds, replacement, unescape_redirect};
+use twinx_engine::script::{Env, Value, assign, holds, render, replacement, store, unescape_redirect};
 #[cfg(test)]
 use twinx_engine::script::escape_args;
 use crate::vars::{Evaluate, Part, Render, Template};
@@ -1672,22 +1672,10 @@ pub(crate) enum Stop<'a> {
     Answer(Box<Response>),
 }
 
-fn assign(to: &mut Cow<'_, Request>, name: &str, value: String) {
-    match name {
-        "limit_rate" => if let Ok(rate) = crate::conf::size(&value) { to.shared.limit_rate.set(rate); },
-        "args" => {
-            let uri = to.uri.clone();
-            let target = if value.is_empty() { uri.clone() } else { format!("{uri}?{value}") };
-            to.to_mut().redirect(uri, target);
-        }
-        _ => to.set_var(name, value),
-    }
-}
-
 pub(crate) fn script<'a, K: Run>(to: &mut Cow<'_, Request>, ops: &'a [OpOf<K>], s: &mut Script<'a, K>) -> Stop<'a> {
     for op in ops {
         let rw = match op {
-            OpOf::Set(name, value) => { let value = value.render(to, &Sent::default()); assign(to, name, value); continue }
+            OpOf::Set(name, value) => { assign(&mut Scope { to, level: s.level, now: crate::vars::Now::default() }, name, value); continue }
             OpOf::If(cond, body, level, written) => {
                 if let Some(said) = &mut s.said {
                     if crate::explain::unknown(cond, to) { said.push(format!("if {} unevaluated {}", written.at, written.value)); continue }
@@ -1936,7 +1924,10 @@ async fn auth_request(server: &Server, level: &Level, to: &mut Cow<'_, Request>)
     let uri = level.auth_request.as_ref()?;
     let (resp, _, done) = subrequest(server, to, uri).await;
     for op in &level.auth_request_set {
-        if let Op::Set(name, value) = op { assign(to, name, value.render(&done, &Sent::default())); }
+        if let Op::Set(name, value) = op {
+            let value = render(value, &Scope { to: &mut Cow::Borrowed(&done), level, now: crate::vars::Now::default() });
+            store(&mut Scope { to, level, now: crate::vars::Now::default() }, name, value);
+        }
     }
     let status = match resp.status { 200..300 => None, 401 | 403 => Some(resp.status), status => { error_log(level, to, &format!("auth request unexpected status: {status}")); Some(500) } };
     let headers = resp.headers.iter().filter(|h| resp.status == 401 && h.0.eq_ignore_ascii_case("www-authenticate")).cloned().collect();
@@ -4057,7 +4048,11 @@ impl<K: Run> Env for Scope<'_, '_, K> {
     }
 
     fn set_var(&mut self, name: &str, value: Value) {
-        self.to.set_var(name, match value { Value::Known(b) => crate::vars::text(&b), Value::NotFound | Value::Unknown => String::new() });
+        let value = match value { Value::Known(b) => crate::vars::text(&b), Value::NotFound | Value::Unknown => String::new() };
+        match name {
+            "limit_rate" => if let Ok(rate) = crate::conf::size(&value) { self.to.shared.limit_rate.set(rate); },
+            _ => self.to.set_var(name, value),
+        }
     }
 
     fn set_captures(&mut self, captures: Vec<(String, Vec<u8>)>) {
