@@ -1107,7 +1107,7 @@ pub(crate) struct Response {
 }
 
 #[derive(Debug)]
-struct Slices { prefix: String, next: u64, end: u64, window: (u64, u64), etag: Option<String> }
+struct Slices { prefix: String, next: u64, end: u64, window: (u64, u64), etag: Option<String>, coders: Vec<Coder> }
 
 impl Response {
     fn len(&self) -> usize {
@@ -2380,9 +2380,30 @@ async fn sliced(level: &Level, r: &Request, prefix: &str) -> Response {
     }
     if next < end {
         first.told = Some(Some((window.1 - window.0) as usize));
-        first.slices = Some(Box::new(Slices { prefix: prefix.to_string(), next, end, window, etag }));
+        first.slices = Some(Box::new(Slices { prefix: prefix.to_string(), next, end, window, etag, coders: Vec::new() }));
     }
     first
+}
+
+fn through(coders: &mut [Coder], mut piece: Vec<u8>, last: bool) -> Vec<u8> {
+    for c in coders {
+        let mut out = Vec::new();
+        loop {
+            let all = c.code(&piece, false, false).unwrap_or(true);
+            if all && last { let _ = c.end(); }
+            out.extend_from_slice(c.ready());
+            c.written();
+            if all { break }
+        }
+        piece = out;
+    }
+    piece
+}
+
+fn slice_coded(body: &mut Vec<u8>, s: &mut Slices, coder: Coder) {
+    s.coders.push(coder);
+    let n = s.coders.len() - 1;
+    *body = through(&mut s.coders[n..], std::mem::take(body), false);
 }
 
 fn windowed(mut got: Vec<u8>, at: u64, (lo, hi): (u64, u64)) -> Vec<u8> {
@@ -2428,6 +2449,8 @@ async fn sent_slices(stream: &mut Stream, mut s: Box<Slices>, chunked: bool, pac
     let (mut bytes, mut data) = (0, 0);
     while s.next < s.end && *written {
         let Ok(piece) = next_slice(level, r, &mut s).await else { *cut = true; break };
+        let piece = through(&mut s.coders, piece, s.next >= s.end);
+        if piece.is_empty() { continue }
         let (mut size, mut tail) = (Vec::new(), Vec::new());
         in_chunk(chunked, piece.len(), &mut size, &mut tail);
         *written = send_watched(stream, &[&size, &piece, &tail], pace, send_timeout(level)).await;
@@ -3167,9 +3190,9 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     let encoded = resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && !h.1.is_empty());
     let recharsets = resp.ctype.as_deref().and_then(|t| overriding(level, r, &resp.upstream).unwrap_or_else(|| destination(level, r, t))).is_some();
     let gzipped = |resp: &Response| resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && h.1.eq_ignore_ascii_case("gzip"));
-    let plain = [200, 206].contains(&resp.status) && !adding && subbing.is_none() && !including && !recharsets && !gzips(level, &resp) && !(level.gunzip && gzipped(&resp));
+    let piecewise = [200, 206].contains(&resp.status) && !adding && subbing.is_none() && !including && !(level.gunzip && gzipped(&resp));
     if resp.slices.is_some() {
-        let held = if plain && (resp.status == 206 || header(r, "range").is_none()) { level.postpone_output } else { u64::MAX };
+        let held = if piecewise && (resp.status == 206 || header(r, "range").is_none()) { level.postpone_output } else { u64::MAX };
         Box::pin(held_slices(level, r, &mut resp, held)).await;
     }
     let unbuffered = resp.rest.as_ref().is_some_and(|rest| rest.sizes.is_err());
@@ -3341,10 +3364,10 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         written = send_watched(stream, &[&out, &resp.bytes()[..body_len], &tail], &mut pace, send_timeout(level)).await;
         data = body_len;
         if let Some(s) = slices.filter(|_| written) {
-            let window = s.window.1 - s.window.0;
+            let (window, coded) = (s.window.1 - s.window.0, !s.coders.is_empty());
             let (more, piece) = Box::pin(sent_slices(stream, s, chunked, &mut pace, (level, r), (&mut written, &mut cut))).await;
             (bytes, body, data) = (bytes + more, body + piece, data + piece);
-            cut |= written && data as u64 != window;
+            cut |= written && !coded && data as u64 != window;
             if written && !cut && chunked {
                 let mut tail = Vec::new();
                 trailers = ending(&resp, &mut tail);
@@ -3570,8 +3593,7 @@ fn streams(r: &Request, resp: &Response) -> bool {
 fn coded(resp: &mut Response, coder: Coder) {
     recoded(resp);
     resp.unknown_length = true;
-    let coder = Some(Box::new(coder));
-    match (&mut resp.rest, &mut resp.file) { (Some(rest), _) => rest.coder = coder, (_, Some(file)) => file.coder = coder, _ => {} }
+    match (&mut resp.rest, &mut resp.file, &mut resp.slices) { (Some(rest), ..) => rest.coder = Some(Box::new(coder)), (_, Some(file), _) => file.coder = Some(Box::new(coder)), (_, _, Some(s)) => slice_coded(&mut resp.body, s, coder), _ => {} }
 }
 
 async fn pass<E: FnOnce(&Response, &mut Vec<u8>) -> Vec<(String, String)>>(stream: &mut Stream, rest: Box<Rest>, resp: &mut Response, head: (&[u8], bool), mut pace: Pace, of: (&Level, &Request), ending: E) -> (bool, (usize, usize), Vec<(String, String)>) {
@@ -4463,7 +4485,7 @@ fn set_charset(level: &Level, r: &Request, resp: &mut Response, to: String) {
     resp.ctype = Some(if [301, 302].contains(&resp.status) { mime } else { format!("{mime}; charset={to}") }.into());
     let Some(Ok(table)) = table else { return };
     let coder = Some(Box::new(Coder::recode(table)));
-    match (&mut resp.rest, &mut resp.file) { (Some(rest), _) => rest.coder = coder, (_, Some(file)) => file.coder = coder, _ => (resp.body, resp.cached) = (resp.bytes().iter().map(|&c| table[usize::from(c)]).collect(), None) }
+    match (&mut resp.rest, &mut resp.file, &mut resp.slices) { (Some(rest), ..) => rest.coder = coder, (_, Some(file), _) => file.coder = coder, (_, _, Some(s)) => slice_coded(&mut resp.body, s, Coder::recode(table)), _ => (resp.body, resp.cached) = (resp.bytes().iter().map(|&c| table[usize::from(c)]).collect(), None) }
 }
 
 fn index_error(level: &Level, r: &Request, path: &std::path::Path, err: &std::io::Error) -> Response {
@@ -10600,6 +10622,16 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
                 within(Some(Duration::from_secs(2)), task).await.unwrap().unwrap();
             });
         }
+    }
+
+    #[test]
+    fn slice_pieces_go_through_coders_one_at_a_time() {
+        let mut coders = vec![Coder::gzip(None)];
+        let mut out = through(&mut coders, b"0123".to_vec(), false);
+        out.extend(through(&mut coders, b"4567".to_vec(), true));
+        let mut got = Vec::new();
+        flate2::read::MultiGzDecoder::new(&out[..]).read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"01234567");
     }
 
     #[test]
