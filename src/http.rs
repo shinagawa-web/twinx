@@ -49,7 +49,7 @@ const REASONS: &[(u16, &str)] = &[
     (507, "Insufficient Storage"),
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Module { Http, Stream, Mail }
 
 pub type Listener = (TcpListener, SocketAddr, Module);
@@ -84,8 +84,8 @@ pub fn bind(config: &Config, open: &[Listener], mut busy: impl FnMut(Option<&str
     let clones = |addr: SocketAddr| if reuseport(addr) && config.master_process { config.workers.max(1) } else { 1 };
     let options = first(config.servers.iter().flat_map(|s| &s.sockopts));
     let sockopts = |addr| options.get(&addr).copied().unwrap_or_else(|| listening(addr).opts);
-    let places = places(open.iter().map(|o| o.1));
-    let get = |addr: SocketAddr, n: usize| places.get(&addr).and_then(|p| p.get(n)).map(|&i| &open[i]).map_or_else(|| listen(addr, backlog(addr), ipv6only(addr), buffers(addr), reuseport(addr), sockopts(addr), &config.alert_logs), |o| -> std::io::Result<TcpListener> {
+    let places = places(open.iter().map(|o| (o.1, o.2)));
+    let get = |addr: SocketAddr, module: Module, n: usize| places.get(&(addr, module)).and_then(|p| p.get(n)).map(|&i| &open[i]).map_or_else(|| listen(addr, backlog(addr), ipv6only(addr), buffers(addr), reuseport(addr), sockopts(addr), &config.alert_logs), |o| -> std::io::Result<TcpListener> {
         if reuseport(addr) { socket2::SockRef::from(&o.0).set_reuse_port(true)? }
         alert(&config.alert_logs, configure(&o.0, addr, backlog(addr), buffers(addr), sockopts(addr)));
         o.0.try_clone()
@@ -103,8 +103,8 @@ pub fn bind(config: &Config, open: &[Listener], mut busy: impl FnMut(Option<&str
                 Err(e) => return Err(e),
             }
         }
-        for (slot, &(addr, _, n)) in bound.iter_mut().zip(&plan).filter(|(slot, _)| slot.is_none()) {
-            match get(addr, n) {
+        for (slot, &(addr, module, n)) in bound.iter_mut().zip(&plan).filter(|(slot, _)| slot.is_none()) {
+            match get(addr, module, n) {
                 Ok(l) => *slot = Some(l),
                 Err(e) => {
                     let msg = format!("bind() to {addr} failed {}", os_error(&e));
@@ -131,9 +131,9 @@ fn first<'a, T: Copy + 'a>(given: impl Iterator<Item = &'a (SocketAddr, T)>) -> 
     out
 }
 
-pub(crate) fn places(addrs: impl Iterator<Item = SocketAddr>) -> HashMap<SocketAddr, Vec<usize>> {
-    let mut out: HashMap<SocketAddr, Vec<usize>> = HashMap::new();
-    for (i, addr) in addrs.enumerate() { out.entry(addr).or_default().push(i) }
+pub(crate) fn places<K: std::hash::Hash + Eq>(keys: impl Iterator<Item = K>) -> HashMap<K, Vec<usize>> {
+    let mut out: HashMap<K, Vec<usize>> = HashMap::new();
+    for (i, key) in keys.enumerate() { out.entry(key).or_default().push(i) }
     out
 }
 
@@ -149,9 +149,9 @@ pub(crate) fn fold(addrs: &mut Vec<SocketAddr>, bound: impl Fn(&SocketAddr) -> b
 
 pub fn own(listeners: &[Listener], worker: usize) -> std::io::Result<Vec<Listener>> {
     let mut mine = Vec::new();
-    let places = places(listeners.iter().map(|l| l.1));
+    let places = places(listeners.iter().map(|l| (l.1, l.2)));
     for (i, (l, addr, module)) in listeners.iter().enumerate() {
-        let clones = &places[addr];
+        let clones = &places[&(*addr, *module)];
         if clones.len() == 1 || clones.get(worker % clones.len()) == Some(&i) { mine.push((l.try_clone()?, *addr, *module)) }
     }
     Ok(mine)
@@ -6968,6 +6968,15 @@ pub(crate) mod tests {
         assert_eq!(bound("worker_processes 1;", "reuseport"), [true]);
         assert_eq!(bound("worker_processes 2; master_process off;", "reuseport"), [true]);
         assert_eq!(bound("worker_processes 2;", ""), [false]);
+    }
+
+    #[test]
+    fn each_worker_owns_the_listeners_of_one_address_in_two_modules() {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let listeners: Vec<Listener> = [Module::Mail, Module::Stream].into_iter().map(|m| (TcpListener::bind(addr).unwrap(), addr, m)).collect();
+        for worker in 0..2 {
+            assert_eq!(own(&listeners, worker).unwrap().iter().map(|l| l.2).collect::<Vec<_>>(), [Module::Mail, Module::Stream]);
+        }
     }
 
     #[test]
