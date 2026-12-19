@@ -202,7 +202,7 @@ pub fn protocols_at(before: &[Directive], d: &Directive, warnings: &mut Vec<Stri
 
 #[derive(Debug, Default)]
 pub struct Commanded {
-    pub files: [Vec<PathBuf>; 2],
+    pub files: [Vec<PathBuf>; 3],
     pub tickets: Option<bool>,
     pub prefer: Option<bool>,
     pub ciphers: Option<String>,
@@ -232,6 +232,16 @@ fn conf_command_failed(name: &str, value: &str, reason: &str, code: &str) -> Str
     format!("SSL_CONF_cmd(\"{name}\", \"{value}\") failed (SSL: {queue})")
 }
 
+pub fn chain_ca_file_refused(directive: &str) -> String {
+    format!("\"ChainCAFile\" in \"{directive}\" is not implemented by twinx")
+}
+
+impl Commanded {
+    pub fn loadable(self, directive: &str) -> Result<Self, String> {
+        if self.files[2].is_empty() { Ok(self) } else { Err(chain_ca_file_refused(directive)) }
+    }
+}
+
 pub fn conf_command_file(name: &str) -> bool {
     ["Certificate", "PrivateKey"].iter().any(|n| n.eq_ignore_ascii_case(name))
 }
@@ -249,6 +259,7 @@ pub fn conf_commands(directive: &str, commands: &[(String, String)], protocols: 
         }).collect::<Result<Vec<_>, _>>();
         match command {
             "Certificate" | "PrivateKey" => done.files[usize::from(command == "PrivateKey")].push(PathBuf::from(value)),
+            "ChainCAFile" => done.files[2].push(PathBuf::from(value)),
             "Options" => for (on, option) in list(SSL_OPTIONS)? {
                 match (option, on) {
                     ("SessionTicket", _) => done.tickets = Some(on),

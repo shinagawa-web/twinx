@@ -292,7 +292,7 @@ fn ssl_conf_commands() {
     let run = |c: &[(&str, &str)], options: &mut crate::tls::Options| server_conf_commands("ssl_conf_command", &commands(c), options);
     let files = run(&[("Options", "-SessionTicket, -ServerPreference"), ("Certificate", "/c.crt"), ("PrivateKey", "/c.key")], &mut options).unwrap();
     assert!(!options.sessions.tickets && !options.prefer);
-    assert_eq!(files, [vec![PathBuf::from("/c.crt")], vec![PathBuf::from("/c.key")]]);
+    assert_eq!(files, [vec![PathBuf::from("/c.crt")], vec![PathBuf::from("/c.key")], Vec::new()]);
     run(&[("Options", "SessionTicket,ServerPreference,KTLS")], &mut options).unwrap();
     assert!(options.sessions.tickets && options.prefer && options.ktls);
     run(&[("options", "-sessionticket, ktls,-Ktls,-Compression")], &mut options).unwrap();

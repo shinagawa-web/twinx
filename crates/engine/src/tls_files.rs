@@ -16,6 +16,7 @@ pub enum Kind {
     Crl,
     ConfCertificate,
     ConfPrivateKey,
+    ConfChainCaFile,
 }
 
 impl Kind {
@@ -30,7 +31,7 @@ impl Kind {
             Kind::Client => "ssl_client_certificate",
             Kind::Trusted => "ssl_trusted_certificate",
             Kind::Crl => "ssl_crl",
-            Kind::ConfCertificate | Kind::ConfPrivateKey => "ssl_conf_command",
+            Kind::ConfCertificate | Kind::ConfPrivateKey | Kind::ConfChainCaFile => "ssl_conf_command",
         }
     }
 
@@ -106,6 +107,7 @@ impl Load {
                 Kind::Client | Kind::Trusted | Kind::Crl => ca_file(*kind, path, files)?,
                 Kind::ConfCertificate => conf_file("Certificate", path, files)?,
                 Kind::ConfPrivateKey => conf_file("PrivateKey", path, files)?,
+                Kind::ConfChainCaFile => if conf_file("ChainCAFile", path, files)? { return Err(crate::tls_names::chain_ca_file_refused(kind.directive())) } else { false },
                 _ => read(*kind, path, at, files)?,
             };
             if !given { unread.push((format!("{}{}", self.module, kind.directive()), path.clone(), at.clone())) }
@@ -187,7 +189,14 @@ fn conf_file(command: &str, path: &Path, files: &dyn Files) -> Result<bool, Stri
 
 pub fn conf_command_missing(command: &str, path: &Path) -> String {
     let p = path.display();
-    let queue = if since("1.25") {
+    let queue = if command == "ChainCAFile" {
+        if since("1.25") {
+            let lib = if since("1.28") { "05880020:x509 certificate routines::BIO lib" } else { "05880002:x509 certificate routines::system lib" };
+            format!("error:80000002:system library::No such file or directory:calling fopen({p}, r) error:10000080:BIO routines::no such file error:{lib} error:0A000180:SSL routines::bad value")
+        } else {
+            format!("error:02001002:system library:fopen:No such file or directory:fopen('{p}','r') error:2006D080:BIO routines:BIO_new_file:no such file error:0B084002:x509 certificate routines:X509_load_cert_crl_file:system lib error:1414E180:SSL routines:SSL_CONF_cmd:bad value")
+        }
+    } else if since("1.25") {
         format!("error:80000002:system library::No such file or directory:calling fopen({p}, r) error:10080002:BIO routines::system lib error:0A080002:SSL routines::system lib error:0A000180:SSL routines::bad value")
     } else {
         let routine = if command == "PrivateKey" { "140B0002:SSL routines:SSL_CTX_use_PrivateKey_file" } else { "140DC002:SSL routines:use_certificate_chain_file" };
@@ -636,6 +645,18 @@ pAQeBBx1uRWWZdmD43mWIEL2M00IGEuEUJUGoPzsSAsE
         let load = Load { prefix: PathBuf::new(), module: "", files: vec![(Kind::ConfPrivateKey, PathBuf::from("/c/k.pem"), "t.conf:3".into())], passwords: None };
         assert_eq!(at_nginx("1.24", || load.check(&files)).unwrap_err(), "SSL_CONF_cmd(\"PrivateKey\", \"/c/k.pem\") failed (SSL: error:02001002:system library:fopen:No such file or directory:fopen('/c/k.pem','r') error:20074002:BIO routines:file_ctrl:system lib error:140B0002:SSL routines:SSL_CTX_use_PrivateKey_file:system lib error:1414E180:SSL routines:SSL_CONF_cmd:bad value:cmd=PrivateKey, value=/c/k.pem)");
         assert_eq!(at_nginx("1.25", || load.check(&files)).unwrap_err(), "SSL_CONF_cmd(\"PrivateKey\", \"/c/k.pem\") failed (SSL: error:80000002:system library::No such file or directory:calling fopen(/c/k.pem, r) error:10080002:BIO routines::system lib error:0A080002:SSL routines::system lib error:0A000180:SSL routines::bad value:cmd=PrivateKey, value=/c/k.pem)");
+    }
+
+    #[test]
+    fn a_missing_conf_command_chain_ca_file_words_ssl_conf_cmd_per_minor() {
+        let files = Given(HashMap::new());
+        let load = Load { prefix: PathBuf::new(), module: "", files: vec![(Kind::ConfChainCaFile, PathBuf::from("/c/ca.pem"), "t.conf:3".into())], passwords: None };
+        let tail = ":cmd=ChainCAFile, value=/c/ca.pem)";
+        assert_eq!(at_nginx("1.24", || load.check(&files)).unwrap_err(), format!("SSL_CONF_cmd(\"ChainCAFile\", \"/c/ca.pem\") failed (SSL: error:02001002:system library:fopen:No such file or directory:fopen('/c/ca.pem','r') error:2006D080:BIO routines:BIO_new_file:no such file error:0B084002:x509 certificate routines:X509_load_cert_crl_file:system lib error:1414E180:SSL routines:SSL_CONF_cmd:bad value{tail}"));
+        assert_eq!(at_nginx("1.27", || load.check(&files)).unwrap_err(), format!("SSL_CONF_cmd(\"ChainCAFile\", \"/c/ca.pem\") failed (SSL: error:80000002:system library::No such file or directory:calling fopen(/c/ca.pem, r) error:10000080:BIO routines::no such file error:05880002:x509 certificate routines::system lib error:0A000180:SSL routines::bad value{tail}"));
+        assert_eq!(at_nginx("1.28", || load.check(&files)).unwrap_err(), format!("SSL_CONF_cmd(\"ChainCAFile\", \"/c/ca.pem\") failed (SSL: error:80000002:system library::No such file or directory:calling fopen(/c/ca.pem, r) error:10000080:BIO routines::no such file error:05880020:x509 certificate routines::BIO lib error:0A000180:SSL routines::bad value{tail}"));
+        let given = Given(HashMap::from([(PathBuf::from("/c/ca.pem"), b"x".to_vec())]));
+        assert_eq!(load.check(&given).unwrap_err(), "\"ChainCAFile\" in \"ssl_conf_command\" is not implemented by twinx");
     }
 
     #[test]

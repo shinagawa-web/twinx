@@ -119,8 +119,8 @@ fn fopen_failed_in(path: &Path, mode: &str, e: &std::io::Error) -> Option<String
     }
 }
 
-pub fn conf_command_files(files: &[Vec<PathBuf>; 2]) -> Result<(), String> {
-    for (command, list) in ["Certificate", "PrivateKey"].into_iter().zip(files) {
+pub fn conf_command_files(files: &[Vec<PathBuf>; 3]) -> Result<(), String> {
+    for (command, list) in ["Certificate", "PrivateKey", "ChainCAFile"].into_iter().zip(files) {
         for file in list {
             if let Err(e) = std::fs::File::open(file) {
                 if e.kind() == std::io::ErrorKind::NotFound { return Err(twinx_engine::tls_files::conf_command_missing(command, file)) }
@@ -129,7 +129,7 @@ pub fn conf_command_files(files: &[Vec<PathBuf>; 2]) -> Result<(), String> {
             }
         }
     }
-    Ok(())
+    if files[2].is_empty() { Ok(()) } else { Err(twinx_engine::tls_names::chain_ca_file_refused("ssl_conf_command")) }
 }
 
 pub fn certless(trust: &[&Path], options: &Options) -> Result<(), String> {

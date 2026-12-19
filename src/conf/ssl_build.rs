@@ -5,7 +5,7 @@ pub(super) fn cert_cache_of([max, inactive, valid]: [u64; 3]) -> Arc<crate::tls:
     Arc::new(crate::tls::CertCache::new(max as usize, valid, inactive))
 }
 
-pub(super) fn server_conf_commands(directive: &str, commands: &[(String, String)], options: &mut crate::tls::Options) -> Result<[Vec<PathBuf>; 2], String> {
+pub(super) fn server_conf_commands(directive: &str, commands: &[(String, String)], options: &mut crate::tls::Options) -> Result<[Vec<PathBuf>; 3], String> {
     let done = conf_commands(directive, commands, &mut options.protocols)?;
     if let Some(on) = done.tickets { options.sessions.tickets = on }
     if let Some(on) = done.prefer { options.prefer = on }
@@ -55,7 +55,7 @@ fn commanded_server(load: ServerLoad, commands: &[(String, String)], strict: boo
     let named = named.map(|prefix| (cache.and_then(|id| built.cert_caches.get(&id).cloned().flatten()), prefix));
     let plain = options.clone();
     let extra = match server_conf_commands("ssl_conf_command", commands, &mut options) {
-        Err(_) if !strict => Ok([Vec::new(), Vec::new()]),
+        Err(_) if !strict => Ok([Vec::new(), Vec::new(), Vec::new()]),
         r => r,
     };
     let trust: Vec<&Path> = trust.iter().map(PathBuf::as_path).collect();
@@ -71,6 +71,7 @@ fn commanded_server(load: ServerLoad, commands: &[(String, String)], strict: boo
     if let Some(mut said) = said { built.warnings.append(&mut said) }
     let extra = extra?;
     if strict && !variable(&files) { crate::tls::conf_command_files(&extra)? }
+    if strict && !extra[2].is_empty() { return Err(twinx_engine::tls_names::chain_ca_file_refused("ssl_conf_command")) }
     files.extend(extra[0].iter().cloned().zip(extra[1].iter().cloned()));
     let named = named.filter(|_| variable(&files));
     let files: Vec<(&Path, &Path)> = files.iter().map(|(cert, key)| (cert.as_path(), key.as_path())).collect();

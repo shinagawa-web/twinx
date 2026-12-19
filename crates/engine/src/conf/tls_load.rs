@@ -26,7 +26,7 @@ impl Load {
             },
             Load::StreamCiphers { list, protocols, at } => crate::tls_names::server_ciphers(&list, protocols).map(drop).map_err(|e| format!("{e} in {at}")),
             Load::Refused { error } => Err(error),
-            Load::Commands { commands, mut protocols } => conf_commands("ssl_conf_command", &commands, &mut protocols).map(drop),
+            Load::Commands { commands, mut protocols } => conf_commands("ssl_conf_command", &commands, &mut protocols).and_then(|c| c.loadable("ssl_conf_command")).map(drop),
             Load::Client { load, .. } => check_client(&load).map(drop),
             Load::StreamClient { load, .. } => check_client(&(*load).into()).map(drop),
             Load::Server { load, .. } => curves(&load),
@@ -150,7 +150,8 @@ pub fn planned<V>(load: &ClientLoad, certificate: impl FnOnce() -> Result<(), St
     if load.verify.0 && load.verify.1.is_none() { return Err(format!("no {module}_ssl_trusted_certificate for {module}_ssl_verify")) }
     let trusted = trusted()?;
     let mut protocols = load.protocols;
-    let done = conf_commands(&format!("{module}_ssl_conf_command"), &load.commands, &mut protocols)?;
+    let directive = format!("{module}_ssl_conf_command");
+    let done = conf_commands(&directive, &load.commands, &mut protocols)?.loadable(&directive)?;
     let files = match (done.files[0].last().cloned(), done.files[1].last().cloned()) {
         (None, None) => load.fixed.clone(),
         (c, k) => load.fixed.clone().map(|(fc, fk)| (c.clone().unwrap_or(fc), k.clone().unwrap_or(fk))).or(c.zip(k)),

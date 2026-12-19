@@ -142,7 +142,7 @@ impl Builder<'_> {
         let options = ssl::ServerOptions { verify: l.ssl_verify_client > 0, sessions: l.ssl_sessions.clone(), compress: l.ssl_certificate_compression, ciphers: l.ssl_ciphers.as_ref().map(|c| c.0.clone()), protocols: l.ssl_protocols, prefer: l.ssl_prefer_server_ciphers, curves: l.ssl_ecdh_curve.clone(), crl: l.ssl_crl.clone(), depth: l.ssl_verify_depth, ocsp: l.ssl_ocsp.map(|leaf| crate::tls::Ocsp { leaf, responder: l.ssl_ocsp_responder.clone(), cache: l.ssl_ocsp_cache.clone() }), ticket_keys: l.ssl_session_ticket_key.clone(), stapling: l.ssl_stapling.then(|| crate::tls::Stapling { verify: l.ssl_stapling_verify, responder: l.ssl_stapling_responder.clone(), file: l.ssl_stapling_file.clone() }), client_ca: l.ssl_client_certificate.clone() };
         let strict = !l.ssl_certificate.is_empty() || l.ssl_reject_handshake;
         if self.analysis && !self.loading {
-            let commanded = conf_commands("ssl_conf_command", &l.ssl_conf_command, &mut { l.ssl_protocols });
+            let commanded = conf_commands("ssl_conf_command", &l.ssl_conf_command, &mut { l.ssl_protocols }).and_then(|c| if self.host.files().complete() { c.loadable("ssl_conf_command") } else { Ok(c) });
             if let Err(e) = &commanded { if strict && missing_ca.is_none() { return Err(e.clone()) } }
             use crate::tls_files::Kind;
             let given = |name: &str| block.iter().rfind(|d| d.name == name).map_or(at, |d| d.at.as_str()).to_string();
@@ -166,6 +166,7 @@ impl Builder<'_> {
                 files.extend(l.ssl_stapling_file.iter().filter(|_| l.ssl_stapling).map(|f| (Kind::Stapling, f.clone(), given("ssl_stapling_file"))));
                 files.extend(commanded.iter().flat_map(|c| &c.files[0]).filter(|f| !f.to_string_lossy().contains('$')).map(|f| (Kind::ConfCertificate, f.clone(), given("ssl_conf_command"))));
                 files.extend(commanded.iter().flat_map(|c| &c.files[1]).filter(|f| !f.to_string_lossy().contains('$')).map(|f| (Kind::ConfPrivateKey, f.clone(), given("ssl_conf_command"))));
+                files.extend(commanded.iter().flat_map(|c| &c.files[2]).map(|f| (Kind::ConfChainCaFile, f.clone(), given("ssl_conf_command"))));
             }
             if !self.host.files().complete() && !files.is_empty() {
                 let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), module: "", files, passwords: l.ssl_password_file.clone() };
