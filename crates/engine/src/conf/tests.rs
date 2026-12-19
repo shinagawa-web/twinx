@@ -276,6 +276,15 @@ fn upstream_server_resolve_and_service_are_parameters_from_1_27() {
 }
 
 #[test]
+fn upstream_server_unix_prefix_with_resolve_matches_in_any_case() {
+    use crate::nginx_version::with;
+    let http = |line: &str| upstream::http_peer(&Literals, &args(line), true).map(|(r, p)| (r.is_some(), p.addr));
+    let lower = with(at_minor("1.27"), || http("unix:/tmp/a.sock resolve"));
+    assert_eq!(lower, Ok((false, Addr::Unix(Path::new("/tmp/a.sock").into()))));
+    assert_eq!(with(at_minor("1.27"), || http("UNIX:/tmp/a.sock resolve")), lower);
+}
+
+#[test]
 fn upstream_server_drain_and_route_are_parameters_from_1_29() {
     use crate::nginx_version::with;
     let peer = |line: &str| upstream::peer(&Literals, &args(line), true).map(|p| (p.drain, p.route));
