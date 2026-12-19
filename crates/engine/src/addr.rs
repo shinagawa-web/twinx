@@ -12,8 +12,12 @@ pub enum Socket {
 
 impl Socket {
     pub fn unix(arg: &str) -> Option<Socket> {
-        arg.strip_prefix("unix:").map(|path| Socket::Unix(Path::new(path).into()))
+        unix_path(arg).map(|path| Socket::Unix(Path::new(path).into()))
     }
+}
+
+pub fn unix_path(arg: &str) -> Option<&str> {
+    arg.get(..5).filter(|p| p.eq_ignore_ascii_case("unix:")).map(|_| &arg[5..])
 }
 
 impl Socket {
@@ -57,7 +61,7 @@ fn port_error(port: &str, listen: bool) -> Option<&'static str> {
 }
 
 pub fn url_error(url: &str, uri_part: bool, listen: bool) -> Option<&'static str> {
-    if url.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("unix:")) { return None }
+    if unix_path(url).is_some() { return None }
     if let Some(rest) = url.strip_prefix('[') {
         let Some((host, after)) = rest.split_once(']') else { return Some("invalid host") };
         let (port, uri) = after.split_once('/').map_or((after, false), |(port, _)| (port, true));
@@ -86,13 +90,13 @@ pub fn url_error(url: &str, uri_part: bool, listen: bool) -> Option<&'static str
 }
 
 pub fn unix_error(url: &str, uri_part: bool) -> Option<&'static str> {
-    let path = url.get(..5).filter(|p| p.eq_ignore_ascii_case("unix:")).map(|_| &url[5..])?;
+    let path = unix_path(url)?;
     let path = if uri_part { path.split_once(':').map_or(path, |(p, _)| p) } else { path };
     if path.is_empty() { Some("no path in the unix domain socket") } else if path.len() >= 108 { Some("too long path in the unix domain socket") } else { None }
 }
 
 pub fn unix_url(rest: &str) -> Option<(&str, Option<String>)> {
-    let path = rest.get(..5).filter(|p| p.eq_ignore_ascii_case("unix:")).map(|_| &rest[5..])?;
+    let path = unix_path(rest)?;
     Some(path.split_once(':').map_or((path, None), |(p, uri)| (p, Some(uri.to_string()))))
 }
 
@@ -133,6 +137,12 @@ mod tests {
         let (a, b) = (Socket::unix("unix:/tmp/a.sock").unwrap(), Socket::unix("unix:/tmp/b.sock").unwrap());
         assert_eq!((a.to_string(), a == b, Socket::unix("127.0.0.1:80")), ("unix:/tmp/a.sock".into(), false, None));
         assert_eq!(Socket::from(SocketAddr::from(([127, 0, 0, 1], 80))).to_string(), "127.0.0.1:80");
+    }
+
+    #[test]
+    fn the_unix_prefix_is_matched_in_any_case() {
+        assert_eq!(Socket::unix("UNIX:/tmp/a.sock"), Socket::unix("unix:/tmp/a.sock"));
+        assert_eq!((Socket::unix("Unix:/a").map(|s| s.to_string()), Socket::unix("unix/a")), (Some("unix:/a".into()), None));
     }
 
     #[test]

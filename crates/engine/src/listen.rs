@@ -105,7 +105,7 @@ pub fn listen_addr(host: &dyn Host, arg: &str, analysis: bool, default_port: u16
 }
 
 pub fn listen_name(arg: &str) -> Option<&str> {
-    if arg.starts_with("unix:") { return None }
+    if crate::addr::unix_path(arg).is_some() { return None }
     let host = match arg.rsplit_once(':') {
         Some((host, port)) if !port.contains(']') => host,
         _ if arg.bytes().all(|b| b.is_ascii_digit() || b == b'-') => return None,

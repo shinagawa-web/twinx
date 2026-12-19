@@ -146,7 +146,7 @@ pub fn stream_peer(host: &dyn Host, args: &[String]) -> Result<Result<(crate::st
         return Ok(Ok((peer, Some((host.clone(), 0, Some(name))))))
     }
     if let Some(e) = url_error(&args[0], false, false) { return Err(format!("{e} in upstream \"{}\"", args[0])) }
-    if resolve && args[0].parse::<SocketAddr>().is_err() && !args[0].starts_with("unix:") {
+    if resolve && args[0].parse::<SocketAddr>().is_err() && unix_path(&args[0]).is_none() {
         let (host, port) = args[0].rsplit_once(':').filter(|(h, _)| !h.is_empty()).ok_or_else(|| format!("no port in upstream \"{}\"", args[0]))?;
         let port = port.parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(|| format!("invalid port in upstream \"{}\"", args[0]))?;
         return Ok(Ok((peer, Some((host.to_string(), port, None)))))
@@ -161,7 +161,7 @@ pub fn stream_peer(host: &dyn Host, args: &[String]) -> Result<Result<(crate::st
 
 pub fn stream_upstream(host: &dyn Host, arg: &str) -> Result<Socket, String> {
     if let Some(socket) = Socket::unix(arg).filter(|_| !arg.contains('$')) { return Ok(socket) }
-    if arg.contains('$') || arg.starts_with("unix:") { return Err(format!("\"proxy_pass\" to \"{arg}\" is not implemented by twinx")) }
+    if arg.contains('$') || unix_path(arg).is_some() { return Err(format!("\"proxy_pass\" to \"{arg}\" is not implemented by twinx")) }
     let port = arg.rsplit_once(':').filter(|(host, _)| !host.is_empty() && (!host.starts_with('[') || host.ends_with(']'))).map(|p| p.1);
     match port {
         Some(p) if p.parse::<u16>().is_ok_and(|p| p > 0) => socket_addrs(host, arg).ok().and_then(|a| a.into_iter().next()).map(Socket::from).ok_or_else(|| format!("host not found in upstream \"{arg}\"")),

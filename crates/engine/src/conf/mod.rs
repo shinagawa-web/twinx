@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::addr::{Socket, socket_addrs, url_error};
+use crate::addr::{Socket, socket_addrs, unix_path, url_error};
 pub use crate::addr::{addresses, host_port, local_addr, unix_url};
 use crate::check::{DATA_BLOCKS, defined_variable, inner_context, note_inside, note_unread};
 use crate::config::{Directive, Note, NoteKind, Unread};
