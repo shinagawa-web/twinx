@@ -8,11 +8,11 @@ if [ "${1:-}" = --in-vm ]; then
   mkdir -p "$slots"
   waited=""
   while :; do
-    for n in 1 2; do
+    for n in 1 2 3 4 5; do
       exec 9>"$slots/$n.lock"
       if flock -n 9; then break 2; fi
     done
-    [ -n "$waited" ] || { echo "pre-push: both build slots are taken, waiting"; waited=1; }
+    [ -n "$waited" ] || { echo "pre-push: all 5 build slots are taken, waiting"; waited=1; }
     sleep 2
   done
   summary=()
@@ -28,11 +28,11 @@ if [ "${1:-}" = --in-vm ]; then
       status=1
     fi
   }
-  step "cargo check --workspace --all-targets" cargo check --workspace --all-targets
-  if [ "$status" -eq 0 ] && [ "$1" != none ]; then
-    if [ "$1" = all ]; then
-      step "cargo test --workspace" cargo test --workspace
-    else
+  if [ "$1" = all ]; then
+    step "cargo test --workspace --all-targets" cargo test --workspace --all-targets
+  else
+    step "cargo check --workspace --all-targets" cargo check --workspace --all-targets
+    if [ "$status" -eq 0 ] && [ "$1" != none ]; then
       packages=()
       for p in "$@"; do packages+=(-p "$p"); done
       step "cargo test ${packages[*]}" cargo test "${packages[@]}"
