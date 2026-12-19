@@ -8,13 +8,14 @@ if [ "${1:-}" = --in-vm ]; then
   mkdir -p "$slots"
   waited=""
   while :; do
-    for n in 1 2 3 4 5; do
+    for n in 1 2 3; do
       exec 9>"$slots/$n.lock"
       if flock -n 9; then break 2; fi
     done
-    [ -n "$waited" ] || { echo "pre-push: all 5 build slots are taken, waiting"; waited=1; }
+    [ -n "$waited" ] || { echo "pre-push: all 3 build slots are taken, waiting"; waited=1; }
     sleep 2
   done
+  export CARGO_TARGET_DIR=~/pre-push-target-$n
   summary=()
   status=0
   step() {
