@@ -50,8 +50,9 @@ def logged(output, name):
     return found
 
 
-def placed(said):
-    return (said["message"], said.get("file"), said.get("line"))
+def placed(said, name):
+    file = said.get("file")
+    return (said["message"], file.removeprefix(f"/cases/{name}/") if file else file, said.get("line"))
 
 
 def shown(said):
@@ -67,10 +68,10 @@ def details(name, nginx_ok, nginx_out, answer):
         error = answer.get("error")
         if first and not error:
             found.append(("message", shown(first), "refused with no message"))
-        elif first and error and error["message"] == first[0] and placed(error)[1:] != first[1:]:
-            found.append(("line", shown(first), shown(placed(error))))
+        elif first and error and error["message"] == first[0] and placed(error, name)[1:] != first[1:]:
+            found.append(("line", shown(first), shown(placed(error, name))))
     nginx_warned = {tuple(rest) for level, *rest in lines if level in ("error", "warn", "notice")}
-    twinx_warned = {placed(w) for key in ("warnings", "conflicts", "ignored") for w in answer.get(key, [])}
+    twinx_warned = {placed(w, name) for key in ("warnings", "conflicts", "ignored") for w in answer.get(key, [])}
     if nginx_warned != twinx_warned:
         found.append(("warnings", "; ".join(sorted(map(shown, nginx_warned - twinx_warned))) or "-",
                       "; ".join(sorted(map(shown, twinx_warned - nginx_warned))) or "-"))
