@@ -119,7 +119,7 @@ impl Load {
         let given = path.strip_prefix(&self.prefix).ok().and_then(Path::to_str).and_then(|p| p.strip_prefix("data:"));
         let shown = match given { Some(data) => format!("data:{data}"), None => path.display().to_string() };
         if kind == Kind::Certificate { *cert = None }
-        if given.is_none() && let Some(name) = path.to_str().filter(|p| p.starts_with("engine:")) { return engine_key(name) }
+        if given.is_none() && let Some(name) = path.to_str().filter(|p| p.starts_with("engine:")) { return engine_key(name, files) }
         if given.is_none() && let Some(name) = path.to_str().filter(|p| p.starts_with("store:") && since("1.29")) { return store_key(name, files) }
         let bytes = match given {
             Some(data) => data.as_bytes().to_vec(),
@@ -148,11 +148,22 @@ impl Load {
     }
 }
 
-fn engine_key(name: &str) -> Result<bool, String> {
+fn engine_key(name: &str, files: &dyn Files) -> Result<bool, String> {
     let Some((id, _)) = name["engine:".len()..].split_once(':') else { return Err(format!("cannot load certificate key \"{name}\": invalid syntax")) };
-    if !id.is_empty() { return Ok(true) }
-    let shown = if since("1.27") { name } else { "engine:" };
-    let e = if since("1.25") { "error:13000074:engine routines::no such engine:id=" } else { "error:2606A074:engine routines:ENGINE_by_id:no such engine:id=" };
+    let dir = format!("/usr/lib/{}-linux-gnu/engines-{}", std::env::consts::ARCH, if since("1.25") { "3" } else { "1.1" });
+    if !id.is_empty() {
+        match files.bytes(Path::new(&format!("{dir}/{id}.so")), Some(0)) {
+            Err(e) if matches!(e, Unread::Open(2, _)) || e == Unread::NotGiven && files.whole() => {}
+            _ => return Ok(true),
+        }
+    }
+    let shown = if since("1.27") { name.to_string() } else { format!("engine:{id}") };
+    let e = match (id.is_empty(), since("1.25")) {
+        (true, false) => "error:2606A074:engine routines:ENGINE_by_id:no such engine:id=".to_string(),
+        (true, true) => "error:13000074:engine routines::no such engine:id=".to_string(),
+        (false, false) => format!("error:25066067:DSO support routines:dlfcn_load:could not load the shared library:filename({dir}/{id}.so): {dir}/{id}.so: cannot open shared object file: No such file or directory error:25070067:DSO support routines:DSO_load:could not load the shared library error:260B6084:engine routines:dynamic_load:dso not found error:2606A074:engine routines:ENGINE_by_id:no such engine:id={id}"),
+        (false, true) => format!("error:12800067:DSO support routines::could not load the shared library:filename({dir}/{id}.so): {dir}/{id}.so: cannot open shared object file: No such file or directory error:12800067:DSO support routines::could not load the shared library error:13000084:engine routines::dso not found error:13000074:engine routines::no such engine:id={id}"),
+    };
     Err(format!("cannot load certificate key \"{shown}\": ENGINE_by_id() failed (SSL: {e})"))
 }
 
@@ -589,12 +600,16 @@ pAQeBBx1uRWWZdmD43mWIEL2M00IGEuEUJUGoPzsSAsE
     #[test]
     fn engine_keys_need_an_engine_id_and_a_key_id() {
         for minor in ["1.18", "1.31"] {
-            assert_eq!(at_nginx(minor, || engine_key("engine:pkcs11")).unwrap_err(), "cannot load certificate key \"engine:pkcs11\": invalid syntax");
-            assert_eq!(at_nginx(minor, || engine_key("engine:pkcs11:id_00")), Ok(true));
+            assert_eq!(at_nginx(minor, || engine_key("engine:pkcs11", &Given(HashMap::new()))).unwrap_err(), "cannot load certificate key \"engine:pkcs11\": invalid syntax");
         }
-        assert_eq!(at_nginx("1.24", || engine_key("engine::k")).unwrap_err(), "cannot load certificate key \"engine:\": ENGINE_by_id() failed (SSL: error:2606A074:engine routines:ENGINE_by_id:no such engine:id=)");
-        assert_eq!(at_nginx("1.26", || engine_key("engine::k")).unwrap_err(), "cannot load certificate key \"engine:\": ENGINE_by_id() failed (SSL: error:13000074:engine routines::no such engine:id=)");
-        assert_eq!(at_nginx("1.27", || engine_key("engine::k")).unwrap_err(), "cannot load certificate key \"engine::k\": ENGINE_by_id() failed (SSL: error:13000074:engine routines::no such engine:id=)");
+        let present = Given(HashMap::from([(PathBuf::from(format!("/usr/lib/{}-linux-gnu/engines-3/pkcs11.so", std::env::consts::ARCH)), Vec::new())]));
+        assert_eq!(at_nginx("1.31", || engine_key("engine:pkcs11:id_00", &present)), Ok(true));
+        assert_eq!(at_nginx("1.24", || engine_key("engine:nosuchengine:key0", &Given(HashMap::new()))).unwrap_err().replace(std::env::consts::ARCH, "x86_64"), "cannot load certificate key \"engine:nosuchengine\": ENGINE_by_id() failed (SSL: error:25066067:DSO support routines:dlfcn_load:could not load the shared library:filename(/usr/lib/x86_64-linux-gnu/engines-1.1/nosuchengine.so): /usr/lib/x86_64-linux-gnu/engines-1.1/nosuchengine.so: cannot open shared object file: No such file or directory error:25070067:DSO support routines:DSO_load:could not load the shared library error:260B6084:engine routines:dynamic_load:dso not found error:2606A074:engine routines:ENGINE_by_id:no such engine:id=nosuchengine)");
+        assert_eq!(at_nginx("1.26", || engine_key("engine:nosuchengine:key0", &Given(HashMap::new()))).unwrap_err().replace(std::env::consts::ARCH, "x86_64"), "cannot load certificate key \"engine:nosuchengine\": ENGINE_by_id() failed (SSL: error:12800067:DSO support routines::could not load the shared library:filename(/usr/lib/x86_64-linux-gnu/engines-3/nosuchengine.so): /usr/lib/x86_64-linux-gnu/engines-3/nosuchengine.so: cannot open shared object file: No such file or directory error:12800067:DSO support routines::could not load the shared library error:13000084:engine routines::dso not found error:13000074:engine routines::no such engine:id=nosuchengine)");
+        assert_eq!(at_nginx("1.27", || engine_key("engine:nosuchengine:key0", &Given(HashMap::new()))).unwrap_err().replace(std::env::consts::ARCH, "x86_64"), "cannot load certificate key \"engine:nosuchengine:key0\": ENGINE_by_id() failed (SSL: error:12800067:DSO support routines::could not load the shared library:filename(/usr/lib/x86_64-linux-gnu/engines-3/nosuchengine.so): /usr/lib/x86_64-linux-gnu/engines-3/nosuchengine.so: cannot open shared object file: No such file or directory error:12800067:DSO support routines::could not load the shared library error:13000084:engine routines::dso not found error:13000074:engine routines::no such engine:id=nosuchengine)");
+        assert_eq!(at_nginx("1.24", || engine_key("engine::k", &Given(HashMap::new()))).unwrap_err(), "cannot load certificate key \"engine:\": ENGINE_by_id() failed (SSL: error:2606A074:engine routines:ENGINE_by_id:no such engine:id=)");
+        assert_eq!(at_nginx("1.26", || engine_key("engine::k", &Given(HashMap::new()))).unwrap_err(), "cannot load certificate key \"engine:\": ENGINE_by_id() failed (SSL: error:13000074:engine routines::no such engine:id=)");
+        assert_eq!(at_nginx("1.27", || engine_key("engine::k", &Given(HashMap::new()))).unwrap_err(), "cannot load certificate key \"engine::k\": ENGINE_by_id() failed (SSL: error:13000074:engine routines::no such engine:id=)");
     }
 
     #[test]
