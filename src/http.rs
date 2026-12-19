@@ -15,7 +15,7 @@ use tokio::task::JoinHandle;
 
 use crate::body::{Body, Buffers, Came, Sizes};
 use crate::coding::Coder;
-use crate::conf::{Condition, Config, CookieFlags, CookiePattern, CookieRewrite, Fallback, Flag, Level, LevelMethods, Match, Op, Proxy, Server, SslToMethods, TryFiles};
+use crate::conf::{Config, CookieFlags, CookiePattern, CookieRewrite, Fallback, Flag, Level, LevelMethods, Match, Op, Proxy, Server, SslToMethods, TryFiles};
 use crate::conf::kind::{Kind, Plain, Runtime};
 use twinx_engine::conf::{ConfigOf, LevelOf, OpOf, ServerOf};
 use twinx_engine::pass::PlainPass;
@@ -23,7 +23,7 @@ use twinx_engine::backtrack::Steps;
 use twinx_engine::pattern::Failed;
 use twinx_engine::request::{Head, decode, http11, valid_host};
 use twinx_engine::route;
-use twinx_engine::script::{replacement, unescape_redirect};
+use twinx_engine::script::{Env, Value, holds, replacement, unescape_redirect};
 #[cfg(test)]
 use twinx_engine::script::escape_args;
 use crate::vars::{Evaluate, Part, Render, Template};
@@ -1684,7 +1684,8 @@ pub(crate) fn script<'a, K: Run>(to: &mut Cow<'_, Request>, ops: &'a [OpOf<K>], 
                 if let Some(said) = &mut s.said {
                     if crate::explain::unknown(cond, to) { said.push(format!("if {} unevaluated {}", written.at, written.value)); continue }
                 }
-                match holds(to, cond, s.level) {
+                let shared = to.shared.clone();
+                match holds(&mut Scope { to, level: s.level, now: crate::vars::Now::default() }, cond, &shared.steps) {
                     Ok(true) => {}
                     Ok(false) => continue,
                     Err(failed) => { K::log_at(s.level, to, "alert", &failed.0); return Stop::Answer(Box::new(special(500))) }
@@ -4036,23 +4037,51 @@ async fn ended(to: &Request, level: &Level, prefix: &str, stop: Stop<'_>, client
     }
 }
 
-pub fn holds<K: Kind>(r: &Request, cond: &Condition, level: &LevelOf<K>) -> Result<bool, Failed> {
-    use std::os::unix::fs::PermissionsExt;
-    let value = |t: &Template| t.render(r, &Sent::default());
-    Ok(match cond {
-        Condition::Var(var) => !matches!(value(var).as_str(), "" | "0"),
-        Condition::Equal(var, to, not) => (value(var) == value(to)) != *not,
-        Condition::Match(var, re, not) => match re.captures(&value(var), &r.shared.steps)? {
-            Some(c) => { r.set_captures(re, &c); !*not }
-            None => { r.clear_captures(); *not }
-        },
-        Condition::File(path, test, not) => {
-            let path = value(path);
-            let meta = unlinked(level, r, std::path::Path::new(&path), libc::O_PATH).and_then(|()| std::fs::metadata(&path));
-            let is = meta.is_ok_and(|m| match test { 'f' => m.is_file(), 'd' => m.is_dir(), 'x' => m.permissions().mode() & 0o111 != 0, _ => true });
-            is != *not
-        }
-    })
+struct Scope<'a, 'b, K: Run> {
+    to: &'a mut Cow<'b, Request>,
+    level: &'a LevelOf<K>,
+    now: crate::vars::Now,
+}
+
+impl<K: Run> Env for Scope<'_, '_, K> {
+    fn value(&self, var: &crate::vars::Var) -> Value {
+        var.value(self.to, &Sent::default(), &self.now).map_or(Value::NotFound, Value::Known)
+    }
+
+    fn set_var(&mut self, name: &str, value: Value) {
+        self.to.set_var(name, match value { Value::Known(b) => crate::vars::text(&b), Value::NotFound | Value::Unknown => String::new() });
+    }
+
+    fn set_captures(&mut self, captures: Vec<(String, Vec<u8>)>) {
+        self.to.clear_captures();
+        captures.iter().for_each(|(name, value)| self.to.set_var(name, crate::vars::text(value)));
+    }
+
+    fn clear_captures(&mut self) {
+        self.to.clear_captures();
+    }
+
+    fn redirect(&mut self, uri: String, target: String) {
+        self.to.to_mut().redirect(uri, target);
+    }
+
+    fn set_internal(&mut self) {
+        self.to.set_internal();
+    }
+
+    fn internal(&self) -> bool {
+        self.to.internal()
+    }
+
+    fn file(&self, path: &str, op: char) -> Option<bool> {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = unlinked(self.level, self.to, std::path::Path::new(path), libc::O_PATH).and_then(|()| std::fs::metadata(path));
+        Some(meta.is_ok_and(|m| match op { 'f' => m.is_file(), 'd' => m.is_dir(), 'x' => m.permissions().mode() & 0o111 != 0, _ => true }))
+    }
+
+    fn log(&mut self, severity: &str, message: &str) {
+        K::log_at(self.level, self.to, severity, message);
+    }
 }
 
 fn os_path(name: &str) -> PathBuf {

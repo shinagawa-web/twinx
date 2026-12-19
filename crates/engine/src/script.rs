@@ -1,4 +1,6 @@
-use crate::rewrite::Rewrite;
+use crate::backtrack::Steps;
+use crate::pattern::Failed;
+use crate::rewrite::{Condition, Rewrite};
 use crate::vars::{Part, Template, Var, bytes, text};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -113,6 +115,27 @@ pub fn unescape_redirect(url: &str) -> String {
     }
     out.extend_from_slice(&b[i..]);
     String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn holds(env: &mut impl Env, cond: &Condition, steps: &Steps) -> Result<bool, Failed> {
+    Ok(match cond {
+        Condition::Var(var) => !matches!(render(var, &*env).text.as_str(), "" | "0"),
+        Condition::Equal(var, to, not) => (render(var, &*env).text == render(to, &*env).text) != *not,
+        Condition::Match(var, re, not) => {
+            let value = render(var, &*env).text;
+            match re.captures(&value, steps)? {
+                Some(c) => {
+                    let at = |i: usize| bytes(&c.get(i));
+                    let mut captures: Vec<(String, Vec<u8>)> = (0..c.count()).map(|i| (i.to_string(), at(i))).collect();
+                    captures.extend(re.names().enumerate().filter_map(|(i, name)| Some((name?.to_string(), at(i)))));
+                    env.set_captures(captures);
+                    !*not
+                }
+                None => { env.clear_captures(); *not }
+            }
+        }
+        Condition::File(path, test, not) => env.file(&render(path, &*env).text, *test).unwrap_or_default() != *not,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
