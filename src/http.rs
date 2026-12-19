@@ -62,11 +62,10 @@ pub fn bind(config: &Config, open: &[Listener], mut busy: impl FnMut(Option<&str
     let mut addrs = distinct(config.servers.iter().flat_map(|s| &s.sockets).filter(|a| !a.1).map(|a| a.0));
     let binds: HashSet<SocketAddr> = config.servers.iter().flat_map(|s| &s.binds).copied().collect();
     fold(&mut addrs, |a| binds.contains(a));
-    let mut taken: HashSet<SocketAddr> = addrs.iter().copied().collect();
+    let taken: HashSet<SocketAddr> = addrs.iter().copied().collect();
     let mut mail = distinct(config.mail.iter().flat_map(|s| &s.listen).copied().filter(|a| !taken.contains(a)));
     let binds: HashSet<SocketAddr> = config.mail.iter().flat_map(|s| &s.binds).copied().collect();
     fold(&mut mail, |a| binds.contains(a));
-    taken.extend(&mail);
     let mut stream = distinct(config.stream.iter().flat_map(|s| &s.listen).copied().filter(|a| !taken.contains(a)));
     let binds: HashSet<SocketAddr> = config.stream.iter().flat_map(|s| &s.binds).filter(|b| !b.1).map(|b| b.0).collect();
     fold(&mut stream, |a| binds.contains(a));
@@ -6977,6 +6976,15 @@ pub(crate) mod tests {
         for worker in 0..2 {
             assert_eq!(own(&listeners, worker).unwrap().iter().map(|l| l.2).collect::<Vec<_>>(), [Module::Mail, Module::Stream]);
         }
+    }
+
+    #[test]
+    fn mail_and_stream_on_one_address_without_a_port_bind_a_socket_each() {
+        let text = "events { } mail { auth_http 127.0.0.1:9000; server { listen 127.0.0.1; protocol smtp; } } stream { server { listen 127.0.0.1; return x; } }";
+        let config = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
+        let bound = bind(&config, &[], |_| {}).unwrap();
+        assert_eq!(bound.iter().map(|l| l.2).collect::<Vec<_>>(), [Module::Mail, Module::Stream]);
+        assert_ne!(bound[0].0.local_addr().unwrap(), bound[1].0.local_addr().unwrap());
     }
 
     #[test]
