@@ -178,8 +178,8 @@ fn read(kind: Kind, path: &Path, at: &str, files: &dyn Files) -> Result<bool, St
         Ok(data) => data,
         Err(Unread::NotGiven) => return Ok(false),
         Err(Unread::Open(code, text)) => return Err(match kind {
-            Kind::Stapling => format!("BIO_new_file(\"{p}\") failed{} in {at}", fopen(path, "rb", code)),
-            Kind::Dhparam => format!("BIO_new_file(\"{p}\") failed{} in {at}", fopen(path, "r", code)),
+            Kind::Stapling => format!("BIO_new_file(\"{p}\") failed{}", fopen(path, "rb", code)),
+            Kind::Dhparam => format!("BIO_new_file(\"{p}\") failed{}", fopen(path, "r", code)),
             _ => format!("open() \"{p}\" failed ({code}: {text}) in {at}"),
         }),
         Err(Unread::Read(code, text)) => return Err(format!("read() \"{p}\" failed ({code}: {text}) in {at}")),
@@ -187,10 +187,10 @@ fn read(kind: Kind, path: &Path, at: &str, files: &dyn Files) -> Result<bool, St
     match kind {
         Kind::Password if data.split(|&b| b == b'\n').any(|line| line.len() >= PASSWORD_BUFFER) => Err(format!("too long line in \"{p}\" in {at}")),
         Kind::TicketKey if data.len() != 48 && data.len() != 80 => Err(format!("\"{p}\" must be 48 or 80 bytes in {at}")),
-        Kind::Dhparam if !dh_block(&data) => Err(format!("PEM_read_bio_DHparams(\"{p}\") failed (SSL: {}) in {at}", if since("1.25") { "error:0480006C:PEM routines::no start line:Expecting: DH PARAMETERS" } else { "error:0909006C:PEM routines:get_name:no start line:Expecting: DH PARAMETERS" })),
-        Kind::Dhparam if let Some(e) = dh_der(&data) => Err(format!("PEM_read_bio_DHparams(\"{p}\") failed (SSL: {e}) in {at}")),
+        Kind::Dhparam if !dh_block(&data) => Err(format!("PEM_read_bio_DHparams(\"{p}\") failed (SSL: {})", if since("1.25") { "error:0480006C:PEM routines::no start line:Expecting: DH PARAMETERS" } else { "error:0909006C:PEM routines:get_name:no start line:Expecting: DH PARAMETERS" })),
+        Kind::Dhparam if let Some(e) = dh_der(&data) => Err(format!("PEM_read_bio_DHparams(\"{p}\") failed (SSL: {e})")),
         Kind::Dhparam => match crate::tls_keys::weak_dhparam(&data) {
-            Some(e) => Err(format!("SSL_CTX_set_tmp_dh(\"{p}\") failed (SSL: {e}) in {at}")),
+            Some(e) => Err(format!("SSL_CTX_set_tmp_dh(\"{p}\") failed (SSL: {e})")),
             None => Ok(true),
         },
         _ => Ok(true),
@@ -592,10 +592,10 @@ pAQeBBx1uRWWZdmD43mWIEL2M00IGEuEUJUGoPzsSAsE
             assert_eq!(read_at(minor, Kind::Password, None).unwrap_err(), "open() \"/c/f\" failed (2: No such file or directory) in t.conf:3");
             assert_eq!(read_at(minor, Kind::TicketKey, None).unwrap_err(), "open() \"/c/f\" failed (2: No such file or directory) in t.conf:3");
         }
-        assert_eq!(read_at("1.24", Kind::Dhparam, None).unwrap_err(), "BIO_new_file(\"/c/f\") failed (SSL: error:02001002:system library:fopen:No such file or directory:fopen('/c/f','r') error:2006D080:BIO routines:BIO_new_file:no such file) in t.conf:3");
-        assert_eq!(read_at("1.25", Kind::Dhparam, None).unwrap_err(), "BIO_new_file(\"/c/f\") failed (SSL: error:80000002:system library::No such file or directory:calling fopen(/c/f, r) error:10000080:BIO routines::no such file) in t.conf:3");
-        assert_eq!(read_at("1.18", Kind::Stapling, None).unwrap_err(), "BIO_new_file(\"/c/f\") failed (SSL: error:02001002:system library:fopen:No such file or directory:fopen('/c/f','rb') error:2006D080:BIO routines:BIO_new_file:no such file) in t.conf:3");
-        assert_eq!(read_at("1.31", Kind::Stapling, None).unwrap_err(), "BIO_new_file(\"/c/f\") failed (SSL: error:80000002:system library::No such file or directory:calling fopen(/c/f, rb) error:10000080:BIO routines::no such file) in t.conf:3");
+        assert_eq!(read_at("1.24", Kind::Dhparam, None).unwrap_err(), "BIO_new_file(\"/c/f\") failed (SSL: error:02001002:system library:fopen:No such file or directory:fopen('/c/f','r') error:2006D080:BIO routines:BIO_new_file:no such file)");
+        assert_eq!(read_at("1.25", Kind::Dhparam, None).unwrap_err(), "BIO_new_file(\"/c/f\") failed (SSL: error:80000002:system library::No such file or directory:calling fopen(/c/f, r) error:10000080:BIO routines::no such file)");
+        assert_eq!(read_at("1.18", Kind::Stapling, None).unwrap_err(), "BIO_new_file(\"/c/f\") failed (SSL: error:02001002:system library:fopen:No such file or directory:fopen('/c/f','rb') error:2006D080:BIO routines:BIO_new_file:no such file)");
+        assert_eq!(read_at("1.31", Kind::Stapling, None).unwrap_err(), "BIO_new_file(\"/c/f\") failed (SSL: error:80000002:system library::No such file or directory:calling fopen(/c/f, rb) error:10000080:BIO routines::no such file)");
     }
 
     #[test]
@@ -614,8 +614,8 @@ pAQeBBx1uRWWZdmD43mWIEL2M00IGEuEUJUGoPzsSAsE
 
     #[test]
     fn a_dhparam_file_needs_dh_parameters() {
-        assert_eq!(read_at("1.24", Kind::Dhparam, Some(b"-----BEGIN CERTIFICATE-----\n")).unwrap_err(), "PEM_read_bio_DHparams(\"/c/f\") failed (SSL: error:0909006C:PEM routines:get_name:no start line:Expecting: DH PARAMETERS) in t.conf:3");
-        assert_eq!(read_at("1.25", Kind::Dhparam, Some(b"")).unwrap_err(), "PEM_read_bio_DHparams(\"/c/f\") failed (SSL: error:0480006C:PEM routines::no start line:Expecting: DH PARAMETERS) in t.conf:3");
+        assert_eq!(read_at("1.24", Kind::Dhparam, Some(b"-----BEGIN CERTIFICATE-----\n")).unwrap_err(), "PEM_read_bio_DHparams(\"/c/f\") failed (SSL: error:0909006C:PEM routines:get_name:no start line:Expecting: DH PARAMETERS)");
+        assert_eq!(read_at("1.25", Kind::Dhparam, Some(b"")).unwrap_err(), "PEM_read_bio_DHparams(\"/c/f\") failed (SSL: error:0480006C:PEM routines::no start line:Expecting: DH PARAMETERS)");
         assert!(read_at("1.31", Kind::Dhparam, Some(b"-----BEGIN DH PARAMETERS-----\nMAA=\n-----END DH PARAMETERS-----\n")).unwrap());
     }
 }

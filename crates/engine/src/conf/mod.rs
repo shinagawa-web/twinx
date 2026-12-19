@@ -651,6 +651,7 @@ pub struct Builder<'a> {
     raised_at_http_end: Option<(String, String)>,
     unknown_zones: Vec<cache::UnknownZone>,
     ssl_on_in_http: bool,
+    block_end: String,
 }
 
 #[derive(Clone)]
@@ -848,7 +849,7 @@ fn read_in(main: &[Directive], prefix: &Path, host: &dyn Host, kept: Option<&mut
     };
     let combined = Format { line: Template::parse_in(&crate::vars::Names { analyzing: analysis, ..Default::default() }, COMBINED)?, escape: Escape::Default };
     let formats = HashMap::from([("combined".to_string(), combined)]);
-    let mut b = Builder { prefix, host, analysis, loading, unread, partial, notes: std::cell::RefCell::new(notes), formats, format_names: HashMap::from([("combined".to_string(), "combined".to_string())]), logs: Default::default(), upstreams: HashMap::new(), upstream_names: HashMap::new(), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_logs: Default::default(), stream_maps: Vec::new(), stream_tables: Default::default(), stream_groups: Vec::new(), stream_group_names: HashMap::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), mails: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), clients: Vec::new(), stream_clients: 0, names: crate::vars::Names { user, analyzing: analysis, ..Default::default() }, set: Vec::new(), skips, geoip: None, journal: Vec::new(), thread_pools, later: Later::default(), raised_at_http_end: None, unknown_zones: Vec::new(), ssl_on_in_http: false };
+    let mut b = Builder { prefix, host, analysis, loading, unread, partial, notes: std::cell::RefCell::new(notes), formats, format_names: HashMap::from([("combined".to_string(), "combined".to_string())]), logs: Default::default(), upstreams: HashMap::new(), upstream_names: HashMap::new(), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_logs: Default::default(), stream_maps: Vec::new(), stream_tables: Default::default(), stream_groups: Vec::new(), stream_group_names: HashMap::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), mails: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), clients: Vec::new(), stream_clients: 0, names: crate::vars::Names { user, analyzing: analysis, ..Default::default() }, set: Vec::new(), skips, geoip: None, journal: Vec::new(), thread_pools, later: Later::default(), raised_at_http_end: None, unknown_zones: Vec::new(), ssl_on_in_http: false, block_end: String::new() };
     let mut config = ReadConfig { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Default::default(), alert_logs: Default::default(), crit_logs: Default::default(), notice_logs: Default::default(), warn_logs: Default::default(), logs: Default::default(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), mail: Default::default(), stream: Default::default(), upstreams: Default::default(), caches: Default::default(), user_variables: Vec::new(), capture_variables: Vec::new() };
     let error = fill(main, prefix, &mut b, &mut config);
     config.user_variables = b.names.user.clone();
@@ -946,6 +947,7 @@ pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut
             "http" => {
                 let block = d.block.as_deref().unwrap_or_default();
                 let errors = main.iter().rfind(|d| d.name == "error_log").map(|d| std::ptr::from_ref(d) as usize);
+                b.block_end.clone_from(&d.end);
                 let servers = b.http(block, &d.end, errors).map_err(|e| hash_error_first(b.host, block, e));
                 config.servers = servers.map_err(|e| match b.raised_at_http_end.take() {
                     Some((raised, message)) if raised == e && !b.analysis => format!("{message} in {}", d.end),
@@ -970,12 +972,14 @@ pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut
                 if b.analysis { let mut notes = b.notes(); config.conflicts.extend(fastcgi_traps(block, &b.skips, !b.unread.is_empty(), &mut notes)); b.keep(notes) }
             }
             "mail" => {
+                b.block_end.clone_from(&d.end);
                 b.mails = b.mail(d.block.as_deref().unwrap_or_default())?;
                 b.journal.push(journal::Event::End(journal::Block::Mail));
                 config.warnings.append(&mut b.obsolete);
             }
             "stream" => {
                 let block = d.block.as_deref().unwrap_or_default();
+                b.block_end.clone_from(&d.end);
                 b.streams = b.stream(block).map_err(|e| hash_error_first(b.host, block, e))?;
                 let hashes = numbers_and_maps(b.host, block);
                 if b.analysis || hashes.is_ok() { b.journal.push(journal::Event::End(journal::Block::Stream)) }

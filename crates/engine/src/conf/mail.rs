@@ -150,7 +150,7 @@ impl Builder<'_> {
                 let cas = [(Kind::Client, l.client_certificate.as_ref()), (Kind::Trusted, l.trusted_certificate.as_ref()), (Kind::Crl, l.crl.as_ref())];
                 files.extend(cas.into_iter().filter(|_| l.verify > 0).filter_map(|(kind, path)| path.map(|p| (kind, p.clone(), given(kind.directive())))));
                 files.extend(l.dhparam.iter().map(|f| (Kind::Dhparam, f.clone(), given("ssl_dhparam"))));
-                files.extend(l.ticket_keys.iter().map(|f| (Kind::TicketKey, f.clone(), given("ssl_session_ticket_key"))));
+                files.extend(l.ticket_keys.iter().map(|f| (Kind::TicketKey, f.clone(), self.block_end.clone())));
                 let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), module: "", files, passwords: l.password_file.clone() };
                 self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Mail), journal::Load::TlsFiles(load)));
             }

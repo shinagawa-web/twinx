@@ -783,7 +783,7 @@ impl Builder<'_> {
                 let cas = [(Kind::Client, tls.client_certificate.as_ref().filter(|_| tls.verify > 0)), (Kind::Trusted, tls.trusted_certificate.as_ref().filter(|_| trust_files)), (Kind::Crl, tls.crl.as_ref().filter(|_| trust_files))];
                 files.extend(cas.into_iter().filter_map(|(kind, path)| path.map(|p| (kind, p.clone(), given(kind.directive())))));
                 files.extend(tls.dhparam.iter().map(|f| (Kind::Dhparam, f.clone(), given("ssl_dhparam"))));
-                files.extend(tls.ticket_keys.iter().filter(|_| tls.tickets).map(|f| (Kind::TicketKey, f.clone(), given("ssl_session_ticket_key"))));
+                files.extend(tls.ticket_keys.iter().filter(|_| tls.tickets).map(|f| (Kind::TicketKey, f.clone(), self.block_end.clone())));
                 files.extend(tls.stapling.1.file.iter().filter(|_| tls.stapling.0).map(|f| (Kind::Stapling, f.clone(), given("ssl_stapling_file"))));
                 if !files.is_empty() { self.stream_tls_files(crate::tls_files::Load { prefix: self.prefix.to_path_buf(), module: "", files, passwords: level.tls.password_file.clone() }) }
             }
