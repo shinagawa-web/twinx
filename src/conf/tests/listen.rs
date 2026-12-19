@@ -11,7 +11,7 @@ fn listen_backlog() {
     assert!(c.servers[1].buffers.is_empty());
     for bad in ["x", "0"] {
         let e = build_text(&format!("events {{}} http {{ server {{ listen 127.0.0.1:8080 backlog={bad}; }} }}")).unwrap_err();
-        assert!(e.starts_with(&format!("invalid backlog \"{bad}\" in ")), "{e}");
+        assert!(e.starts_with(&format!("invalid backlog \"backlog={bad}\" in ")), "{e}");
     }
 }
 

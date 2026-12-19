@@ -1,0 +1,10 @@
+conf = '''
+events { }
+mail {
+    auth_http 127.0.0.1:99999/auth;
+    server {
+        listen 2525;
+        protocol smtp;
+    }
+}
+'''

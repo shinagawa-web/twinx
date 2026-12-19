@@ -1,0 +1,9 @@
+conf = '''
+events { }
+mail {
+    server {
+        listen 2525;
+        protocol smtp;
+    }
+}
+'''
