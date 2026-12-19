@@ -627,7 +627,7 @@ fn auth_answer(got: &[u8], c: &Credentials, smtp: bool, mut waiting: bool) -> Op
     } else if passwd.is_none() && !smtp {
         Err("did not send password".into())
     } else {
-        let ip = text(&server).parse::<std::net::IpAddr>().map_err(|_| format!("sent invalid server address:\"{}\"", text(&server)));
+        let ip = twinx_engine::addr::ip_literal(&text(&server)).ok_or_else(|| format!("sent invalid server address:\"{}\"", text(&server)));
         let port = digits(&port).and_then(|p| u16::try_from(p).ok()).filter(|&p| p > 0).ok_or_else(|| format!("sent invalid server port:\"{}\"", text(&port)));
         ip.and_then(|ip| Ok(Auth::Ok { addr: SocketAddr::new(ip, port?), login: login.clone(), passwd: passwd.clone() }))
     };
@@ -1180,6 +1180,7 @@ mod tests {
             assert_eq!(wrong(head, false), said(login, text), "{head:?}");
         }
         assert_eq!(auth_response(b"HTTP/1.0\nAuth-Server: 127.0.0.1\nAuth-Port: 1\n\n", &c, true), Auth::Ok { addr: "127.0.0.1:1".parse().unwrap(), login: b"u".to_vec(), passwd: None });
+        assert_eq!(auth_response(b"HTTP/1.0\nAuth-Server: 010.0.0.1\nAuth-Port: 25\n\n", &c, true), Auth::Ok { addr: "10.0.0.1:25".parse().unwrap(), login: b"u".to_vec(), passwd: None });
     }
 
     fn reply(s: &Server, line: &str) -> String {
