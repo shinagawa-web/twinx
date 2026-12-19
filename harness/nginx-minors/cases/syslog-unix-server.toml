@@ -1,0 +1,18 @@
+conf = '''
+events { }
+error_log syslog:server=unix:/dev/log,tag=nginx;
+http {
+    access_log syslog:server=unix:/var/run/log.sock,facility=local7 combined;
+    server {
+        listen 8080;
+        error_log syslog:server=unix:/dev/log;
+    }
+}
+stream {
+    error_log syslog:server=unix:/dev/log;
+    server {
+        listen 8081;
+        return ok;
+    }
+}
+'''

@@ -1,0 +1,16 @@
+conf = '''
+events { }
+mail {
+    auth_http unix:/run/auth.sock:/auth;
+    error_log syslog:server=unix:/dev/log;
+    server {
+        listen 127.0.0.1:8143;
+        protocol imap;
+    }
+    server {
+        listen 127.0.0.1:8110;
+        protocol pop3;
+        auth_http http://unix:/run/auth.sock;
+    }
+}
+'''

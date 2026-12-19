@@ -1,0 +1,10 @@
+conf = '''
+events { }
+mail {
+    auth_http unix::/auth;
+    server {
+        listen 127.0.0.1:8143;
+        protocol imap;
+    }
+}
+'''
