@@ -84,6 +84,7 @@ impl Builder<'_> {
     pub fn access_directive<'d>(&mut self, _block: &[Directive], _i: usize, d: &'d Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending<'d>) -> Result<bool, String> {
         let Pending { auth_sets, limit_args, conn_args, real_from, access, secure_link, .. } = p;
         let at = |e: String| crate::units::at(d, e);
+        let zone_at = |e: String| if e.starts_with("zero size shared memory zone ") { e } else { crate::units::at(d, e) };
         match d.name.as_str() {
             "secure_link" => { self.template(&d.args[0]).map_err(at)?; secure_link[0] = Some(d) }
             "secure_link_md5" => { self.template(&d.args[0]).map_err(at)?; secure_link[1] = Some(d) }
@@ -94,7 +95,7 @@ impl Builder<'_> {
             "auth_request_set" => auth_sets.get_or_insert_default().push(set(self, &d.args, &d.at).map_err(at)?),
             "limit_req" => {
                 limit_args.push(d.args.clone());
-                let checked = Self::plain_limit_req(limit_args, &self.limit_zones).map_err(at)?;
+                let checked = Self::plain_limit_req(limit_args, &self.limit_zones).map_err(zone_at)?;
                 self.limits.0.insert(std::ptr::from_ref(d) as usize, checked);
                 level.limit_req_id = Some(std::ptr::from_ref(d) as usize);
             }
@@ -103,7 +104,7 @@ impl Builder<'_> {
             "limit_req_dry_run" => level.limit_req_dry_run = flag(d).map_err(at)?,
             "limit_conn" => {
                 conn_args.push(d.args.clone());
-                let checked = Self::plain_limit_conn(conn_args, &self.conn_zones).map_err(at)?;
+                let checked = Self::plain_limit_conn(conn_args, &self.conn_zones).map_err(zone_at)?;
                 self.limits.1.insert(std::ptr::from_ref(d) as usize, checked);
                 level.limit_conn_id = Some(std::ptr::from_ref(d) as usize);
             }

@@ -647,3 +647,20 @@ fn listen_reads_ipv4_parts_with_leading_zeros_as_decimal() {
     assert_eq!(crate::addr::ip_literal("010.0.0.1"), Some(IpAddr::from([10, 0, 0, 1])));
     assert_eq!(crate::addr::name_stand_in("010.0.0.1"), None);
 }
+
+fn refusal(text: &str) -> String {
+    checked_alone(text).0.map(drop).unwrap_err()
+}
+
+#[test]
+fn a_limit_zone_declared_again_conflicts_in_size_or_is_already_bound() {
+    let conf = |second: &str| format!("events {{ }}\nhttp {{\n    limit_req_zone $binary_remote_addr zone=perip:10m rate=10r/s;\n    limit_req_zone $server_name zone=perip:{second} rate=100r/s;\n}}\n");
+    assert_eq!(refusal(&conf("20m")), "the size 20971520 of shared memory zone \"perip\" conflicts with already declared size 10485760 in t.conf:4");
+    assert_eq!(refusal(&conf("10m")), "limit_req_zone \"perip\" is already bound to key \"$binary_remote_addr\" in t.conf:4");
+}
+
+#[test]
+fn a_limit_zone_never_declared_is_refused_without_a_place() {
+    let text = "events { }\nhttp {\n    server {\n        listen 8080;\n        location /api/ { limit_req zone=api burst=5 nodelay; }\n    }\n}\n";
+    assert_eq!(refusal(text), "zero size shared memory zone \"api\"");
+}
