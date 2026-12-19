@@ -27,6 +27,12 @@ impl Params {
                 continue;
             }
             if let Some(e) = crate::addr::unix_error(a, false) { return Err(format!("{e} in resolver \"{a}\"")) }
+            if crate::addr::unix_path(a).is_some() {
+                let what = format!("resolver \"{a}\" is accepted by nginx; twinx's server does not run it");
+                if !notes.analyzing() { return Err(what) }
+                notes.note(at, what);
+                continue;
+            }
             if let Some(e) = crate::addr::url_error(a, false, false) { return Err(format!("{e} in resolver \"{a}\"")) }
             let addr = match a.parse().or_else(|_| format!("{a}:53").parse()) {
                 Ok(addr) => addr,
@@ -73,5 +79,15 @@ mod tests {
         let long = format!("unix:/{}", "a".repeat(107));
         assert_eq!(checked(&["unix:".into()]).unwrap_err(), "no path in the unix domain socket in resolver \"unix:\"");
         assert_eq!(checked(&[long.clone()]).unwrap_err(), format!("too long path in the unix domain socket in resolver \"{long}\""));
+    }
+
+    #[test]
+    fn a_unix_resolver_is_accepted_at_check_and_refused_at_run() {
+        let args = ["unix:/run/dns.sock".to_string(), "127.0.0.1".to_string()];
+        let mut notes = crate::config::Notes::taking();
+        assert_eq!(Params::parse(&args, "t.conf:3", &mut notes).unwrap().servers, vec!["127.0.0.1:53".parse().unwrap()]);
+        let noted: Vec<String> = notes.into_vec().into_iter().map(|n| n.to_string()).collect();
+        assert_eq!(noted, ["t.conf:3: resolver \"unix:/run/dns.sock\" is accepted by nginx; twinx's server does not run it"]);
+        assert_eq!(Params::parse(&args, "t.conf:3", &mut crate::config::Notes::default()).unwrap_err(), "resolver \"unix:/run/dns.sock\" is accepted by nginx; twinx's server does not run it");
     }
 }

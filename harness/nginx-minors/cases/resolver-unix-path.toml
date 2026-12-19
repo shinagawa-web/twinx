@@ -1,0 +1,10 @@
+conf = '''
+events { }
+http {
+    resolver unix:/run/dns.sock;
+    server {
+        listen 8080;
+        return 204;
+    }
+}
+'''
