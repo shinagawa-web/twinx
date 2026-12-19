@@ -1,0 +1,9 @@
+conf = '''
+events { }
+stream {
+    server {
+        listen unix:/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa;
+        return x;
+    }
+}
+'''

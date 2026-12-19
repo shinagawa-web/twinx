@@ -428,6 +428,7 @@ pub fn stream_server(host: &dyn Host, d: &Directive, defaults: &HashSet<Socket>,
     let mut seen: Vec<(Socket, bool)> = Vec::new();
     for e in inner.iter().filter(|e| e.name == "listen") {
         let udp = e.args[1..].iter().any(|p| p == "udp");
+        crate::listen::listen_url(&e.args[0]).map_err(|m| format!("{m} in {}", e.at))?;
         let addr = match Socket::unix(&e.args[0]) {
             Some(socket) => socket,
             None => listen_addr(host, &e.args[0], analysis, 0).map_err(|m| format!("{m} in {}", e.at))?.into(),

@@ -1,0 +1,8 @@
+conf = '''
+events { }
+http {
+    server {
+        listen unix:;
+    }
+}
+'''

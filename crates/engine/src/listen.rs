@@ -1,6 +1,6 @@
 use core::net::{IpAddr, SocketAddr};
 
-use crate::addr::{Socket, host_port, socket_addrs, stand_in, url_error};
+use crate::addr::{Socket, host_port, socket_addrs, stand_in, unix_error, url_error};
 use crate::host::Host;
 use crate::units::{atoi, seconds, size};
 
@@ -70,8 +70,8 @@ pub fn listening(args: &[String], at: &str, allowed: &[&str]) -> Result<Listenin
 }
 
 pub fn listen_ports(host: &dyn Host, arg: &str, analysis: bool) -> Result<Vec<Socket>, String> {
+    listen_url(arg)?;
     if let Some(socket) = Socket::unix(arg) { return Ok(vec![socket]) }
-    if let Some(e) = url_error(arg, false, true) { return Err(format!("{e} in \"{arg}\" of the \"listen\" directive")) }
     let at = arg.rfind([':', ']']).map_or(0, |i| i + 1);
     let Some((from, to)) = arg[at..].split_once('-').filter(|_| arg[at..].bytes().all(|b| b.is_ascii_digit() || b == b'-')) else {
         let addr = listen_addr(host, arg, analysis, 80)?;
@@ -86,8 +86,15 @@ pub fn listen_ports(host: &dyn Host, arg: &str, analysis: bool) -> Result<Vec<So
     Ok((from..=to).map(|p| { let mut a = addr; a.set_port(p); Socket::from(a) }).collect())
 }
 
+pub fn listen_url(arg: &str) -> Result<(), String> {
+    match url_error(arg, false, true).or_else(|| unix_error(arg, false)) {
+        Some(e) => Err(format!("{e} in \"{arg}\" of the \"listen\" directive")),
+        None => Ok(()),
+    }
+}
+
 pub fn listen_addr(host: &dyn Host, arg: &str, analysis: bool, default_port: u16) -> Result<SocketAddr, String> {
-    if let Some(e) = url_error(arg, false, true) { return Err(format!("{e} in \"{arg}\" of the \"listen\" directive")) }
+    listen_url(arg)?;
     let any = arg.strip_prefix('*').filter(|rest| rest.is_empty() || rest.starts_with(':'));
     let addr = any.map_or_else(|| arg.to_string(), |rest| format!("0.0.0.0{rest}"));
     if let Some((_, port)) = host_port(&addr, default_port).filter(|_| analysis && listen_name(&addr).is_some()) {

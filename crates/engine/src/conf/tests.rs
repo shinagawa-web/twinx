@@ -207,6 +207,9 @@ fn loading_resolves_the_names_that_offline_leaves() {
         (format!("events {{ }}\nerror_log syslog:server=unix:{long};\n"), format!("too long path in the unix domain socket in syslog server \"unix:{long}\""), 2),
         ("mail {\nauth_http unix:;\nserver {\nlisten 127.0.0.1:8143;\nprotocol imap;\n}\n}\n".to_string(), "no path in the unix domain socket in auth_http \"unix:\"".to_string(), 2),
         (format!("mail {{\nauth_http unix:{long}:/auth;\nserver {{\nlisten 127.0.0.1:8143;\nprotocol imap;\n}}\n}}\n"), format!("too long path in the unix domain socket in auth_http \"unix:{long}:/auth\""), 2),
+        ("server {\nlisten unix:;\n}\n".to_string(), "no path in the unix domain socket in \"unix:\" of the \"listen\" directive".to_string(), 2),
+        (format!("stream {{\nserver {{\nlisten unix:{long};\nreturn x;\n}}\n}}\n"), format!("too long path in the unix domain socket in \"unix:{long}\" of the \"listen\" directive"), 3),
+        ("mail {\nauth_http 127.0.0.1:1;\nserver {\nlisten unix:;\nprotocol imap;\n}\n}\n".to_string(), "no path in the unix domain socket in \"unix:\" of the \"listen\" directive".to_string(), 4),
     ];
     for (text, error, line) in refused {
         let offline = crate::report::check(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals);
