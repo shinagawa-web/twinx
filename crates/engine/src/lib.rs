@@ -41,6 +41,7 @@ pub mod request;
 pub mod resolver;
 pub mod rewrite;
 pub mod route;
+pub mod script;
 pub mod secure_link;
 pub mod seed;
 pub mod server_name;

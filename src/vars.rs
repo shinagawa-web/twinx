@@ -459,33 +459,8 @@ pub fn header(r: &Request, name: &str) -> Option<String> {
     joined(&r.headers, name, ", ")
 }
 
-fn joined(headers: &[(String, String)], name: &str, sep: &str) -> Option<String> {
-    let same = |n: &str| n.len() == name.len() && n.bytes().zip(name.bytes()).all(|(a, b)| a.eq_ignore_ascii_case(&b) || a == b'_' && b == b'-');
-    let values: Vec<&str> = headers.iter().filter(|(n, _)| same(n)).map(|(_, v)| v.as_str()).collect();
-    (!values.is_empty()).then(|| values.join(sep))
-}
-
-pub fn cookie(headers: &[(String, String)], name: &str) -> Option<String> {
-    for (_, line) in headers.iter().filter(|(n, _)| n.eq_ignore_ascii_case("cookie")) {
-        let (b, mut at) = (line.as_bytes(), 0);
-        while at < b.len() {
-            if b[at..].len() >= name.len() && b[at..at + name.len()].eq_ignore_ascii_case(name.as_bytes()) {
-                at += name.len();
-                while b.get(at) == Some(&b' ') { at += 1; }
-                if b.get(at) == Some(&b'=') {
-                    at += 1;
-                    while b.get(at) == Some(&b' ') { at += 1; }
-                    let end = b[at..].iter().position(|&c| c == b';').map_or(b.len(), |i| at + i);
-                    return Some(String::from_utf8_lossy(&b[at..end]).into_owned());
-                }
-                at += 1;
-            }
-            while at < b.len() && { at += 1; b[at - 1] != b';' } {}
-            while b.get(at) == Some(&b' ') { at += 1; }
-        }
-    }
-    None
-}
+use twinx_engine::script::joined;
+pub use twinx_engine::script::cookie;
 
 fn set_cookie(headers: &[(String, String)], name: &str) -> Option<String> {
     headers.iter().filter(|(n, _)| n.eq_ignore_ascii_case("set-cookie")).find_map(|(_, v)| {
