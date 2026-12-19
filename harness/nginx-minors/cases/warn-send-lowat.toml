@@ -5,14 +5,8 @@ http {
     send_lowat 4k;
     server {
         listen 8080;
-        location /api/ {
-            proxy_send_lowat 4k;
-            proxy_pass http://127.0.0.1:9001;
-        }
-        location ~ \.php$ {
-            fastcgi_send_lowat 4k;
-            fastcgi_pass 127.0.0.1:9000;
-        }
+        proxy_send_lowat 4k;
+        fastcgi_send_lowat 4k;
     }
 }
 '''

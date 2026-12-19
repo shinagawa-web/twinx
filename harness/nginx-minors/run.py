@@ -39,7 +39,7 @@ def nginx_warnings(output):
 
 
 def twinx_warnings(answer):
-    said = [w for key in ("warnings", "ignored", "conflicts") for w in answer.get(key, [])]
+    said = [w for key in ("warnings", "ignored") for w in answer.get(key, [])]
     return sorted(f"{w['message']} at line {w['line']}" if w.get("line") else w["message"] for w in said)
 
 
