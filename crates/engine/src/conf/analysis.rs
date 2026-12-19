@@ -23,6 +23,8 @@ pub fn conflicting_names(host: &dyn Host, block: &[Directive], sockets: &[Vec<(S
         if given.is_empty() { return vec![String::new()] }
         given.iter().flat_map(|d| &d.args).filter(|n| !n.starts_with('~')).map(|n| n.to_lowercase()).collect()
     }).collect();
+    let captures: Vec<bool> = blocks.iter().map(|d| d.block.iter().flatten().filter(|d| d.name == "server_name").flat_map(|d| &d.args).filter(|n| n.starts_with('~'))
+        .any(|n| crate::server_name::server_name(n).is_ok_and(|found| found.iter().any(|f| matches!(f, crate::server_name::ServerName::Regex(re) if re.groups() > 1))))).collect();
     let keys = |n: &str| -> Vec<(u8, String)> {
         if let Some(rest) = n.strip_prefix('.') { vec![(0, rest.to_string()), (1, n.to_string())] }
         else if let Some(rest) = n.strip_prefix('*') { vec![(1, rest.to_string())] }
@@ -36,6 +38,7 @@ pub fn conflicting_names(host: &dyn Host, block: &[Directive], sockets: &[Vec<(S
     let mut conflicts = Vec::new();
     for (socket, on) in by_address(sockets.iter().map(|s| &s[..])) {
         let (addr, mut taken) = (&socket.0, HashMap::<(u8, String), usize>::new());
+        if on.len() < 2 && !on.iter().any(|&i| captures[i]) { continue }
         for i in on {
             for n in &names[i] {
                 if crate::server_name::hash_declined(n) { return Err(format!("invalid server name or wildcard \"{n}\" on {}", written(blocks[i], addr))) }

@@ -578,9 +578,16 @@ mod tests {
     fn stream_wildcards_nginx_cannot_hash_are_refused_on_the_address() {
         for minor in ["1.25", "1.31"] {
             for name in ["db*.example.com", "*.db.*", "db..example.com"] {
-                let text = format!("stream {{\nserver {{\nlisten 127.0.0.1:9000;\nserver_name a {name};\nreturn a;\n}}\n}}\n");
+                let other = "server {\nlisten 127.0.0.1:9000;\nserver_name b;\nreturn b;\n}\n";
+                let text = format!("stream {{\nserver {{\nlisten 127.0.0.1:9000;\nserver_name a {name};\nreturn a;\n}}\n{other}}}\n");
                 let report = checked_at(minor, &text);
                 assert_eq!(report.error, Some(Said { message: format!("invalid server name or wildcard \"{name}\" on 127.0.0.1:9000"), at: None }), "{minor} {name}");
+                let text = format!("stream {{\nserver {{\nlisten 127.0.0.1:9000;\nserver_name ~^(?<x>.+)$ {name};\nreturn a;\n}}\n}}\n");
+                assert!(checked_at(minor, &text).error.is_some(), "{minor} {name}");
+                for alone in [format!("server_name a {name};"), format!("server_name ~^.+$ {name};")] {
+                    let text = format!("stream {{\nserver {{\nlisten 127.0.0.1:9000;\n{alone}\nreturn a;\n}}\n}}\n");
+                    assert_eq!(checked_at(minor, &text).error, None, "{minor} {alone}");
+                }
             }
         }
     }
