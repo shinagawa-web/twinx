@@ -12,7 +12,12 @@ pub fn peer(host: &dyn Host, args: &[String], analysis: bool) -> Result<Peer, St
     let (mut values, mut backup, mut down, mut drain, mut route) = ([("weight", 1u64), ("max_fails", 1), ("fail_timeout", 10), ("max_conns", 0)], false, false, false, None);
     for a in &args[1..] {
         if a == "backup" { backup = true; continue; }
-        if let Some(r) = a.strip_prefix("route=").filter(|_| crate::nginx_version::since("1.29")) { route = Some(r.to_string()); continue; }
+        if let Some(r) = a.strip_prefix("route=").filter(|_| crate::nginx_version::since("1.29")) {
+            if r.is_empty() { return Err("route is empty".into()); }
+            if r.len() > 32 { return Err("route is longer than 32".into()); }
+            route = Some(r.to_string());
+            continue;
+        }
         if a == "down" || a == "drain" && crate::nginx_version::since("1.29") { (down, drain) = (true, a == "drain"); continue; }
         let invalid = || format!("invalid parameter \"{a}\"");
         let (name, value) = a.split_once('=').ok_or_else(invalid)?;

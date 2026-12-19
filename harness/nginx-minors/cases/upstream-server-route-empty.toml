@@ -1,0 +1,15 @@
+conf = '''
+events { }
+http {
+    upstream backend {
+        server 127.0.0.1:8081 route=;
+        server 127.0.0.1:8082;
+    }
+    server {
+        listen 8080;
+        location / {
+            proxy_pass http://backend;
+        }
+    }
+}
+'''

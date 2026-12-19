@@ -286,6 +286,17 @@ fn upstream_server_drain_and_route_are_parameters_from_1_29() {
 }
 
 #[test]
+fn upstream_server_route_must_be_1_to_32_bytes() {
+    use crate::nginx_version::with;
+    let peer = |line: &str| upstream::peer(&Literals, &args(line), true).map(|p| p.route);
+    let long = format!("127.0.0.1:80 route={}", "a".repeat(33));
+    assert_eq!(with(at_minor("1.29"), || peer("127.0.0.1:80 route=")), Err("route is empty".into()));
+    assert_eq!(with(at_minor("1.29"), || peer(&long)), Err("route is longer than 32".into()));
+    assert_eq!(with(at_minor("1.29"), || peer(&format!("127.0.0.1:80 route={}", "a".repeat(32)))), Ok(Some("a".repeat(32))));
+    assert_eq!(with(at_minor("1.28"), || peer("127.0.0.1:80 route=")), Err("invalid parameter \"route=\"".into()));
+}
+
+#[test]
 fn upstream_keepalive_0_is_accepted_from_1_29() {
     use crate::nginx_version::with;
     let block = [crate::config::Directive { name: "keepalive".into(), args: vec!["0".into()], block: None, at: "t.conf:3".into(), end: String::new() }];
