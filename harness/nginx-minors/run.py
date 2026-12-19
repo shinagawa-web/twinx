@@ -21,8 +21,8 @@ NGINX_LOOP = (
     'done'
 )
 NGINX_VERSION = "nginx -V 2>&1; ldd \"$(command -v nginx)\" 2>&1 | grep -i -e pcre -e libc.so; dpkg-query -W libpcre2-8-0 libpcre3 2>&1; getent ahosts localhost 2>&1"
-CASE_KEYS = {"binary", "conf", "differs", "files", "request"}
-REQUEST_KEYS = {"method", "path", "host", "headers", "differs"}
+CASE_KEYS = {"binary", "conf", "differs", "files", "reason", "request"}
+REQUEST_KEYS = {"method", "path", "host", "headers", "differs", "reason"}
 
 
 def nginx_message(output):
@@ -182,7 +182,7 @@ def main():
                 elif expected and not why:
                     failures.append(f"{name} at {minor} ({image}): nginx and twinx agree now; remove {minor} from differs")
                 said = next((line.split("] ", 1)[-1] for line in nginx_out.splitlines() if "[warn]" in line or "[emerg]" in line), "")
-                print(f"{'DIFF' if why else 'same'}{' (expected)' if why and expected else ''}  {minor}  {name}  {said}".rstrip())
+                print(f"{'DIFF' if why else 'same'}{' (expected: ' + data.get('reason', '') + ')' if why and expected else ''}  {minor}  {name}  {said}".rstrip())
                 requests = data.get("request", [])
                 if not requests:
                     continue
@@ -210,7 +210,7 @@ def main():
                         failures.append(f"{label} at {minor} ({image}): nginx {got}, twinx {said}")
                     elif expected and not why:
                         failures.append(f"{label} at {minor} ({image}): nginx and twinx agree now; remove {minor} from differs")
-                    print(f"{'DIFF' if why else 'same'}{' (expected)' if why and expected else ''}  {minor}  {label}  nginx {got}  twinx {said}")
+                    print(f"{'DIFF' if why else 'same'}{' (expected: ' + r.get('reason', '') + ')' if why and expected else ''}  {minor}  {label}  nginx {got}  twinx {said}")
                 subprocess.run(["docker", "exec", cid, "nginx", "-c", conf, "-s", "stop"], check=True, capture_output=True)
                 wait_port(ip, False)
         finally:

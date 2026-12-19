@@ -91,6 +91,7 @@ impl Builder<'_> {
                     for n in &d.args {
                         let found = server_name(n);
                         if n.contains('/') && !found.as_ref().is_err_and(|e| e.ends_with("is invalid")) { self.obsolete.push(format!("server name \"{n}\" has suspicious symbols in {}", d.at)) }
+                        if found.as_ref().is_err_and(|e| e.starts_with("invalid server name or wildcard")) { continue }
                         let found = found.map_err(|e| format!("{e} in {}", d.at))?;
                         regex_captures(&mut self.names, &found);
                         s.names.extend(found);

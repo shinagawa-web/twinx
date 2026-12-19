@@ -4,7 +4,9 @@ use crate::vars::Render;
 #[test]
 fn wildcards_and_empty_strings_as_nginx_takes_them() {
     for name in ["www.*.com", "www.example.*com", "a.*.*", "*.example.*", "a*"] {
-        assert!(build_text(&format!("http {{ server {{ server_name {name}; }} }}")).unwrap_err().starts_with(&format!("invalid server name or wildcard \"{name}\"")), "{name}");
+        assert!(build_text(&format!("http {{ server {{ server_name {name}; }} }}")).is_ok(), "{name}");
+        let shared = format!("http {{ server {{ listen 127.0.0.1:8080; server_name a; }} server {{ listen 127.0.0.1:8080; server_name {name}; }} }}");
+        assert_eq!(build_text(&shared).unwrap_err(), format!("invalid server name or wildcard \"{name}\" on 127.0.0.1:8080"), "{name}");
     }
     for name in [".example.*", "www.example.*", "*.example.com", ".example.com", "www.example.com.", "~^a*$"] {
         assert!(build_text(&format!("http {{ server {{ server_name {name}; }} }}")).is_ok(), "{name}");
