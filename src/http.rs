@@ -2014,14 +2014,19 @@ async fn sub_answer(server: &Server, r: &Request, (uri, target): (&str, &str), v
         if !gunzip(&mut resp) && ![204, 304].contains(&resp.status) { unended(at, &done, &mut resp); }
     }
     let (subbing, nested) = (subs(at, &done, &resp), ssis(at, &resp));
-    let capped = in_memory && !gzipped && subbing.is_none() && !nested;
-    if let Some(n) = told_length(&resp).filter(|&n| capped && n > limit) {
+    let plain = in_memory && !gzipped && subbing.is_none() && !nested;
+    let stored = resp.rest.as_ref().is_some_and(|rest| rest.store.is_some());
+    if let Some(n) = told_length(&resp).filter(|&n| plain && n > limit) {
+        if stored { finish_discarding(&mut resp, (at, &done)).await; }
         return (Err(Some(format!("{TOO_BIG}: {n}"))), failed, limit);
     }
-    finish_within(&mut resp, (at, &done), if capped { limit } else { usize::MAX }).await;
+    finish_within(&mut resp, (at, &done), if plain { limit } else { usize::MAX }).await;
     load(&done, at, &mut resp);
     let body = match subbing { Some(m) => m.replace(resp.bytes(), at.sub_filter_once, |i| crate::vars::bytes(&at.sub_filter[i].1.render(&done, &Sent::default()))), None => resp.bytes().to_vec() };
-    (if nested { Box::pin(ssi_body(server, at, &done, body, vars)).await } else { Ok(body) }, failed, limit)
+    match if nested { Box::pin(ssi_body(server, at, &done, body, vars)).await } else { Ok(body) } {
+        Ok(body) if in_memory && body.len() > limit => (Err(Some(TOO_BIG.to_string())), failed, limit),
+        got => (got, failed, limit),
+    }
 }
 
 const TOO_BIG: &str = "too big subrequest response";
@@ -6238,6 +6243,38 @@ pub(crate) mod tests {
             assert!(!got.contains("200 OK"), "{head:?}: {got:?}");
             upstream.join().unwrap();
         }
+    }
+
+    #[test]
+    fn ssi_in_memory_includes_cap_the_output_after_filters() {
+        let set = |v: &str| format!(r#"<!--#set var="v" value="{v}" --><!--#echo var="v" -->"#);
+        let text = format!("http {{ default_type text/html; server {{ location /t {{ ssi on; return 200 '<!--#include virtual=\"/u\" set=\"x\" -->[<!--#echo var=\"x\" default=\"none\" -->]'; }} location /p {{ ssi on; return 200 '<!--#include virtual=\"/n\" set=\"x\" -->[<!--#echo var=\"x\" -->]'; }} location /q {{ ssi on; return 200 '<!--#include virtual=\"/m\" set=\"x\" -->'; }} location /u {{ subrequest_output_buffer_size 3; sub_filter u vv; sub_filter_once off; return 200 'uu'; }} location /n {{ ssi on; subrequest_output_buffer_size 8; return 200 '{}'; }} location /m {{ ssi on; subrequest_output_buffer_size 8; return 200 '{}'; }} }} }}", set("ab"), set("abcdefghij"));
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
+        assert!(!exchanged(&config.servers[0], "/t.html").contains("200 OK"));
+        assert_eq!(exchanged(&config.servers[0], "/p.html").split_once("\r\n\r\n").unwrap().1, "[ab]");
+        assert!(!exchanged(&config.servers[0], "/q.html").contains("200 OK"));
+    }
+
+    #[test]
+    fn ssi_in_memory_includes_past_the_buffer_size_are_still_cached() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let upstream = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut seen = [0; 4096];
+            let _ = std::io::Read::read(&mut conn, &mut seen);
+            let _ = std::io::Write::write_all(&mut conn, format!("HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{}", "x".repeat(100)).as_bytes());
+        });
+        let dir = std::env::temp_dir().join(format!("twinx-ssi-set-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let text = format!("http {{ proxy_cache_path {} keys_zone=z:1m; server {{ location /t {{ ssi on; return 200 '<!--#include virtual=\"/u\" set=\"x\" -->'; }} location /u {{ subrequest_output_buffer_size 10; proxy_cache z; proxy_cache_valid 200 1m; proxy_read_timeout 5s; proxy_pass http://127.0.0.1:{port}; }} }} }}", dir.display());
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
+        assert!(!exchanged(&config.servers[0], "/t.html").contains("200 OK"));
+        upstream.join().unwrap();
+        let cached = exchanged(&config.servers[0], "/u");
+        assert!(cached.starts_with("HTTP/1.1 200") && cached.ends_with(&"x".repeat(100)), "{cached:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
