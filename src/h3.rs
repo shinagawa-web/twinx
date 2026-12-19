@@ -710,11 +710,12 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
     let (body, taker) = if ended { (None, None) } else { let (tx, rx) = mpsc::unbounded_channel(); (Some(tx), Some(rx)) };
     let declared: Option<u64> = fields.iter().find(|f| f.0 == b"content-length").and_then(|f| std::str::from_utf8(&f.1).ok()?.parse().ok());
     let (timing, told) = (Rc::new(Cell::new(None)), Rc::new(Notify::new()));
+    let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let tell = |timing: &Rc<Cell<Option<std::time::Duration>>>, told: &Rc<Notify>| {
         let (timing, told) = (timing.clone(), told.clone());
         Box::new(move |r, timeout, _, _| { if r != crate::http::Reading::Discarded { timing.set(Some(timeout)); told.notify_one(); } None }) as Box<dyn FnOnce(crate::http::Reading, std::time::Duration, usize, bool) -> Option<Box<dyn FnOnce()>>>
     };
-    let origin = |made, refuse| Origin { connected, number, made, length: block.len(), reading: Some(tell(&timing, &told)), held: Arc::default(), refuse };
+    let origin = |made, refuse| Origin { connected, number, made, length: block.len(), reading: Some(tell(&timing, &told)), held: Arc::default(), refuse, expired: Some(expired.clone()) };
     let (tx, mut rx) = mpsc::unbounded_channel::<Part>();
     let (taken, sent) = watch::channel(0);
     let (reset, cancelled) = tokio::sync::oneshot::channel::<u32>();
@@ -737,7 +738,7 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
             () = first => {}
         }
     };
-    let (timing, told) = (timing.clone(), told.clone());
+    let (timing, told, expired) = (timing.clone(), told.clone(), expired.clone());
     let reading = async move {
         let Some(body) = body else { return };
         let (mut done, mut got, mut heard) = (done, 0u64, Instant::now());
@@ -754,6 +755,7 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
                 }
                 () = told.notified(), if late.is_none() => { heard = Instant::now(); continue }
                 () = tokio::time::sleep_until(late.unwrap_or_else(tokio::time::Instant::now)), if room && late.is_some() => {
+                    expired.store(true, std::sync::atomic::Ordering::Relaxed);
                     let _ = recv.stop(GENERAL_PROTOCOL_ERROR.into());
                     session.cancel(sid);
                     let _ = reset.send(GENERAL_PROTOCOL_ERROR);
@@ -1434,7 +1436,7 @@ mod tests {
         let config = Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &dir).unwrap());
         let at: SocketAddr = "127.0.0.1:1".parse().unwrap();
         let addrs: crate::h2::Addrs = (at, at, (at, 1), None);
-        let origin = || Origin { connected: Instant::now(), number: 1, made: 0, length: 0, reading: None, held: Arc::default(), refuse: None };
+        let origin = || Origin { connected: Instant::now(), number: 1, made: 0, length: 0, reading: None, held: Arc::default(), refuse: None, expired: None };
         let head = b"PUT /x HTTP/3.0\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
         crate::stream::block_on(async {
             let (_taken, sent) = watch::channel(0);

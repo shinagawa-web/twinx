@@ -557,6 +557,7 @@ pub(crate) struct Origin {
     pub reading: Option<Box<dyn FnOnce(Reading, Duration, usize, bool) -> Option<Box<dyn FnOnce()>>>>,
     pub held: Arc<std::sync::Mutex<Vec<crate::limit::Held>>>,
     pub refuse: Option<u16>,
+    pub expired: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen, local, peer, ssl): crate::h2::Addrs, fresh: Busy, mut origin: Option<Box<Origin>>, early: Vec<u8>) {
@@ -706,29 +707,30 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         }
         let limited = framing.is_ok_and(|n| origin.is_some() && matches!(take_body(&buf, n, level.max_body), Ok(None))) && preaccess(server, found, &r, &stream).await;
         let between = (!matches!(stream, Stream::Pipe(_))).then_some(level.client_body_timeout);
+        let expired = origin.as_ref().and_then(|o| o.expired.clone());
         let parsed = match framing {
             Ok(_) if discarded || limited => Ok(()),
             Ok(Some(n)) if late && (buf.len() as u64) < n => {
                 r.length += buf.len();
-                *r.shared.unread.lock().unwrap() = Some(Unread { left: n - buf.len() as u64, chunked: None, rest: Vec::new(), cut: false, wait: None });
+                *r.shared.unread.lock().unwrap() = Some(Unread { left: n - buf.len() as u64, chunked: None, rest: Vec::new(), cut: false, wait: None, expired: None });
                 buf.clear();
                 Ok(())
             }
             Ok(None) if late && matches!(dechunk(&buf, level.max_body), Ok(None)) => {
-                *r.shared.unread.lock().unwrap() = Some(Unread { left: 0, chunked: Some(Chunked::new(std::mem::take(&mut buf))), rest: Vec::new(), cut: false, wait: None });
+                *r.shared.unread.lock().unwrap() = Some(Unread { left: 0, chunked: Some(Chunked::new(std::mem::take(&mut buf))), rest: Vec::new(), cut: false, wait: None, expired: None });
                 Ok(())
             }
             Err(status) => Err(status),
             Ok(Some(n)) if !mirrored(level) && (level.proxy.is_some() && (level.grpc || streams_body(level, false)) && (buf.len() as u64) < n || level.fastcgi.is_some() && !level.fastcgi_request_buffering && ((buf.len() as u64) < n || origin.is_some() && buf.len() as u64 == n)) => {
                 r.length += n as usize;
                 r.body = std::mem::take(&mut buf);
-                *r.shared.unread.lock().unwrap() = Some(Unread { left: n - r.body.len() as u64, chunked: None, rest: Vec::new(), cut: false, wait: between });
+                *r.shared.unread.lock().unwrap() = Some(Unread { left: n - r.body.len() as u64, chunked: None, rest: Vec::new(), cut: false, wait: between, expired: expired.clone() });
                 Ok(())
             }
             Ok(None) if !mirrored(level) && (level.proxy.is_some() && (level.grpc || streams_body(level, true)) || level.fastcgi.is_some() && !level.fastcgi_request_buffering) && matches!(dechunk(&buf, level.max_body), Ok(None)) => {
                 let (body, chunked) = Chunked::after(std::mem::take(&mut buf), level.max_body);
                 r.body = body;
-                *r.shared.unread.lock().unwrap() = Some(Unread { left: 0, chunked: Some(chunked), rest: Vec::new(), cut: false, wait: between });
+                *r.shared.unread.lock().unwrap() = Some(Unread { left: 0, chunked: Some(chunked), rest: Vec::new(), cut: false, wait: between, expired: expired.clone() });
                 Ok(())
             }
             Ok(length) => {
@@ -768,7 +770,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
                     let (asked, wait) = (Instant::now(), (!matches!(stream, Stream::Pipe(_))).then_some(level.client_body_timeout));
                     if read_into(&mut stream, &mut buf, wait).await == 0 {
                         if let Some(s) = spill.take() { s.remove(level); }
-                        if wait.is_none_or(|w| asked.elapsed() < w) { return; }
+                        if !expired.as_ref().is_some_and(|e| e.load(Ordering::Relaxed)) && wait.is_none_or(|w| asked.elapsed() < w) { return; }
                         r.shared.timedout.store(true, Ordering::Relaxed);
                         break Err(408);
                     }
@@ -5540,7 +5542,7 @@ pub fn bound(peer: &SocketAddr, (local, transparent): (SocketAddr, bool)) -> Opt
 }
 
 #[derive(Debug)]
-pub struct Unread { left: u64, chunked: Option<Chunked>, rest: Vec<u8>, cut: bool, wait: Option<Duration> }
+pub struct Unread { left: u64, chunked: Option<Chunked>, rest: Vec<u8>, cut: bool, wait: Option<Duration>, expired: Option<Arc<std::sync::atomic::AtomicBool>> }
 
 #[derive(Debug)]
 pub struct Chunked { tail: Vec<u8>, dechunk: Dechunk, had: u64 }
@@ -5599,10 +5601,13 @@ async fn pass_body<C: AsyncRead + Unpin, W: AsyncWrite + Unpin>(u: &mut Unread, 
     let quiet = |e: NoAnswer| if matches!(e, NoAnswer::TimedOut(_)) { e } else { NoAnswer::Other(String::new()) };
     let early = || async { match &answered { Some(Answered::Tcp(s)) => drop(s.readable().await), Some(Answered::Ended(n)) => n.notified().await, None => std::future::pending().await } };
     let wait = u.wait;
+    let expired = u.expired.clone();
+    let gone = || expired.as_ref().is_some_and(|e| e.load(Ordering::Relaxed));
     let Some(c) = &mut u.chunked else {
         while u.left > 0 {
             let got = tokio::select! { biased; got = within(wait, client.read(&mut buf[..u.left.min(4096) as usize])) => got, () = early() => { u.cut = true; return Ok(written) } };
             let Some(got) = got else { u.cut = true; return Err(NoAnswer::Late) };
+            if gone() && !got.as_ref().is_ok_and(|g| *g > 0) { u.cut = true; return Err(NoAnswer::Late) }
             let got = got.ok().filter(|g| *g > 0).ok_or(NoAnswer::Other(String::new()))?;
             u.left -= got as u64;
             send_up(to, &buf[..got], send).await.map_err(quiet)?;
@@ -5619,6 +5624,7 @@ async fn pass_body<C: AsyncRead + Unpin, W: AsyncWrite + Unpin>(u: &mut Unread, 
         if ended { u.rest = std::mem::take(&mut c.tail); u.chunked = None; return Ok(written); }
         let got = tokio::select! { biased; got = within(wait, client.read(&mut buf)) => got, () = early() => { u.cut = true; return Ok(written) } };
         let Some(got) = got else { u.cut = true; return Err(NoAnswer::Late) };
+        if gone() && !got.as_ref().is_ok_and(|g| *g > 0) { u.cut = true; return Err(NoAnswer::Late) }
         let got = got.ok().filter(|g| *g > 0).ok_or(NoAnswer::Other(String::new()))?;
         c.tail.extend_from_slice(&buf[..got]);
     }
@@ -6476,7 +6482,7 @@ pub(crate) mod tests {
             let (mut client, mut from) = tokio::io::duplex(64);
             let ended = Arc::new(tokio::sync::Notify::new());
             ended.notify_one();
-            let mut u = Unread { left: 10, chunked: None, rest: Vec::new(), cut: false, wait: None };
+            let mut u = Unread { left: 10, chunked: None, rest: Vec::new(), cut: false, wait: None, expired: None };
             tokio::io::AsyncWriteExt::write_all(&mut client, b"ab").await.unwrap();
             let sent = pass_body(&mut u, &mut from, 100, (&mut tokio::io::sink(), None), Some(Answered::Ended(ended))).await;
             assert!(sent.is_ok() && u.cut);
@@ -9816,7 +9822,7 @@ pub(crate) mod tests {
             for (framing, left, chunked) in [("Content-Length: 1", 1, None), ("Transfer-Encoding: chunked", 0, Some(Chunked::new(Vec::new())))] {
                 let ((a, sent), (b, again)) = (closing(first), closing(OK));
                 let directives = format!("proxy_request_buffering off; {directives}");
-                assert_eq!(passed_to([a, b], &directives, &format!("PUT / HTTP/1.1\nHost: h\n{framing}\n\n"), Some(Unread { left, chunked, rest: Vec::new(), cut: false, wait: None })), want, "{framing}");
+                assert_eq!(passed_to([a, b], &directives, &format!("PUT / HTTP/1.1\nHost: h\n{framing}\n\n"), Some(Unread { left, chunked, rest: Vec::new(), cut: false, wait: None, expired: None })), want, "{framing}");
                 assert_eq!((*sent.lock().unwrap(), *again.lock().unwrap()), (1, 0), "{framing}");
             }
         }
@@ -9957,7 +9963,7 @@ pub(crate) mod tests {
         };
         let body = || {
             let ((a, sent), (b, again)) = (silent(NEVER), silent(&[OK]));
-            let body = Unread { left: 1, chunked: None, rest: Vec::new(), cut: false, wait: None };
+            let body = Unread { left: 1, chunked: None, rest: Vec::new(), cut: false, wait: None, expired: None };
             assert_eq!(passed_to([a, b], "proxy_request_buffering off;", "PUT / HTTP/1.1\nHost: h\nContent-Length: 1\n\n", Some(body)), 504);
             assert_eq!((*sent.lock().unwrap(), *again.lock().unwrap()), (1, 0));
         };
@@ -11089,7 +11095,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         block_on(async {
             let ((mut client, mut out), (mut to, mut up)) = (pair().await, pair().await);
             out.write_all(b"c\r\n3\r\nabc\r\n0\r\n\r\nNEXT").await.unwrap();
-            let mut u = Unread { left: 0, chunked: Some(Chunked::after(b"2\r\nxy\r\n2\r\nz".to_vec(), 100).1), rest: Vec::new(), cut: false, wait: None };
+            let mut u = Unread { left: 0, chunked: Some(Chunked::after(b"2\r\nxy\r\n2\r\nz".to_vec(), 100).1), rest: Vec::new(), cut: false, wait: None, expired: None };
             stream_stdin(&mut u, &mut client, &mut to, 100, (Duration::from_secs(5), &Cell::new(0))).await.unwrap();
             drop(to);
             let mut got = Vec::new();
@@ -11097,7 +11103,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let mut want = Vec::new();
             crate::fastcgi::stdin(b"cabc", true, &mut want);
             assert_eq!((got, u.rest.as_slice(), u.chunked.is_none()), (want, &b"NEXT"[..], true));
-            let mut u = Unread { left: 0, chunked: Some(Chunked::new(b"zz\r\n".to_vec())), rest: Vec::new(), cut: false, wait: None };
+            let mut u = Unread { left: 0, chunked: Some(Chunked::new(b"zz\r\n".to_vec())), rest: Vec::new(), cut: false, wait: None, expired: None };
             assert!(stream_stdin(&mut u, &mut client, &mut pair().await.0, 100, (Duration::from_secs(5), &Cell::new(0))).await.is_err());
         });
     }
@@ -11108,7 +11114,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let stdin = |data: &[u8], ended: bool| { let mut out = Vec::new(); crate::fastcgi::stdin(data, ended, &mut out); out };
             for (sent, slow, more, ok) in [(&b"abc"[..], false, &b""[..], true), (b"abc", true, b"", true), (b"abc", true, b"d", false)] {
                 let ((ours, theirs), (mut to, mut up)) = (tokio::io::duplex(64), pair().await);
-                let (mut client, mut u) = (Stream::Pipe(theirs.into()), Unread { left: 3, chunked: None, rest: Vec::new(), cut: false, wait: None });
+                let (mut client, mut u) = (Stream::Pipe(theirs.into()), Unread { left: 3, chunked: None, rest: Vec::new(), cut: false, wait: None, expired: None });
                 let mut ours = Some(ours);
                 let writes = async {
                     let mut o = ours.take().unwrap();
@@ -11159,7 +11165,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     fn passes_bodies_as_they_come() {
         block_on(async {
             let (mut client, mut out) = pair().await;
-            let unread = |left: u64, chunked: Option<&[u8]>| Unread { left, chunked: chunked.map(|c| Chunked::after(c.to_vec(), 100).1), rest: Vec::new(), cut: false, wait: None };
+            let unread = |left: u64, chunked: Option<&[u8]>| Unread { left, chunked: chunked.map(|c| Chunked::after(c.to_vec(), 100).1), rest: Vec::new(), cut: false, wait: None, expired: None };
             out.write_all(b"abcdef").await.unwrap();
             let (mut to, mut u) = (Vec::new(), unread(4, None));
             assert_eq!(pass_body(&mut u, &mut client, 100, (&mut to, None), None).await.ok(), Some(4));
