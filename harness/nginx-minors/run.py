@@ -12,6 +12,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 CASES = HERE / "cases"
 CERTS = {"/certs/cert.pem": "cert.pem", "/certs/key.pem": "key.pem"}
 EMERG = re.compile(r"\[emerg\] (.*?)(?: in /cases/[^ ]+:\d+)?$")
+LOGGED = re.compile(r"\[(emerg|warn|notice)\] (?:\d+#\d+: )?(.*?)(?: in (/[^ ]+):(\d+))?$")
 RETURN = re.compile(r'return\s+200\s+"([^"]*)"')
 NGINX_LOOP = (
     'for d in /cases/*/; do '
@@ -31,6 +32,45 @@ def nginx_message(output):
         if m:
             return m.group(1)
     return None
+
+
+def logged(output, name):
+    found = []
+    for line in output.splitlines():
+        m = LOGGED.search(line)
+        if m:
+            level, message, file, line_no = m.groups()
+            if file:
+                file = file.removeprefix(f"/cases/{name}/")
+            found.append((level, message, file, int(line_no) if line_no else None))
+    return found
+
+
+def placed(said):
+    return (said["message"], said.get("file"), said.get("line"))
+
+
+def shown(said):
+    message, file, line = said
+    return f"{message} in {file}:{line}" if file else message
+
+
+def details(name, nginx_ok, nginx_out, answer):
+    lines = logged(nginx_out, name)
+    found = []
+    if not nginx_ok and answer["refused"]:
+        first = next((tuple(rest) for level, *rest in lines if level == "emerg"), None)
+        error = answer.get("error")
+        if first and not error:
+            found.append(("message", shown(first), "refused with no message"))
+        elif first and error and error["message"] == first[0] and placed(error)[1:] != first[1:]:
+            found.append(("line", shown(first), shown(placed(error))))
+    nginx_warned = {tuple(rest) for level, *rest in lines if level in ("warn", "notice")}
+    twinx_warned = {placed(w) for key in ("warnings", "conflicts", "ignored") for w in answer.get(key, [])}
+    if nginx_warned != twinx_warned:
+        found.append(("warnings", "; ".join(sorted(map(shown, nginx_warned - twinx_warned))) or "-",
+                      "; ".join(sorted(map(shown, twinx_warned - nginx_warned))) or "-"))
+    return found
 
 
 def load(path):
@@ -118,8 +158,11 @@ def twinx_answer(answer, conf):
 
 
 def main():
-    binary = sys.argv[1]
-    only = set(sys.argv[2:])
+    args = sys.argv[1:]
+    strict = "--strict" in args
+    args = [a for a in args if a != "--strict"]
+    binary = args[0]
+    only = set(args[1:])
     versions = [line.split() for line in subprocess.run([binary, "versions"], check=True, capture_output=True, text=True).stdout.splitlines()]
     if only:
         versions = [v for v in versions if v[0] in only]
@@ -150,6 +193,7 @@ def main():
         for i, r in enumerate(data.get("request", [])):
             (work / f"{name}.request{i}.json").write_text(request_json(r))
     failures = []
+    beyond = []
     started = time.monotonic()
     for minor, tag in versions:
         image = "nginx:" + tag.removeprefix("release-")
@@ -181,6 +225,12 @@ def main():
                     failures.append(f"{name} at {minor} ({image}): {why}\n  nginx: {nginx_said or nginx_out.strip()}\n  twinx: {twinx_said}")
                 elif expected and not why:
                     failures.append(f"{name} at {minor} ({image}): nginx and twinx agree now; remove {minor} from differs")
+                if not why:
+                    for kind, nginx_side, twinx_side in details(name, nginx_ok, nginx_out, answer):
+                        beyond.append((kind, name, minor))
+                        print(f"BEYOND {kind}  {minor}  {name}\n  nginx: {nginx_side}\n  twinx: {twinx_side}")
+                        if strict:
+                            failures.append(f"{name} at {minor} ({image}): {kind} differ\n  nginx: {nginx_side}\n  twinx: {twinx_side}")
                 said = next((line.split("] ", 1)[-1] for line in nginx_out.splitlines() if "[warn]" in line or "[emerg]" in line), "")
                 print(f"{'DIFF' if why else 'same'}{' (expected)' if why and expected else ''}  {minor}  {name}  {said}".rstrip())
                 requests = data.get("request", [])
@@ -215,6 +265,11 @@ def main():
                 wait_port(ip, False)
         finally:
             subprocess.run(["docker", "rm", "-f", cid], capture_output=True)
+    if beyond:
+        print("\nDifferences beyond accept, refuse and the first message" + ("" if strict else " (reported, not failing; --strict fails on them)"))
+        for kind in ("line", "message", "warnings"):
+            cases_of = sorted({n for k, n, _ in beyond if k == kind})
+            print(f"  {kind}: {len(cases_of)} cases, {sum(1 for k, _, _ in beyond if k == kind)} case-minors: {' '.join(cases_of)}")
     if failures:
         print("\n" + "\n".join(failures))
         sys.exit(1)
