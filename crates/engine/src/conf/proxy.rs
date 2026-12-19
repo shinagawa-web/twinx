@@ -79,7 +79,7 @@ pub fn proxy_pass_slashes(block: &[Directive]) -> Vec<(String, String)> {
 impl Builder<'_> {
     pub fn proxy_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
         let Pending { proxy_headers, hidden, passed, cookies, flags, redirects, own_proxy, .. } = p;
-        let at = |e: String| format!("{e} in {}", d.at);
+        let at = |e: String| crate::units::at(d, e);
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));
         match d.name.as_str() {
             "proxy_cookie_domain" | "proxy_cookie_path" => {

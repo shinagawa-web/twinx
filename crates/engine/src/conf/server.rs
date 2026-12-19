@@ -10,7 +10,7 @@ impl Builder<'_> {
         for d in block {
             match d.name.as_str() {
                 "listen" => {
-                    let addrs = listen_ports(self.host, &d.args[0], self.names_noted()).map_err(|e| format!("{e} in {}", d.at))?;
+                    let addrs = listen_ports(self.host, &d.args[0], self.names_noted()).map_err(|e| crate::units::at(d, e))?;
                     if let Some(name) = listen_name(&d.args[0]).filter(|_| self.names_noted()) {
                         self.note(&d.at, format!("host \"{name}\" not resolved"));
                     }
@@ -38,7 +38,7 @@ impl Builder<'_> {
                         if options && given.set { return Err(format!("duplicate listen options for {} in {}", shown(self.host, &d.args[0], a), d.at)); }
                         if default && given.default { return Err(format!("a duplicate default server for {} in {}", shown(self.host, &d.args[0], a), d.at)); }
                         (given.default, given.set) = (given.default || default, given.set || options);
-                        redefined.extend(given.protocols(shown(self.host, &d.args[0], a), protocols, options).map(|w| format!("{w} in {}", d.at)));
+                        redefined.extend(given.protocols(shown(self.host, &d.args[0], a), protocols, options).map(|w| crate::units::at(d, w)));
                     }
                     if options && !quic { s.binds.extend_from_slice(&addrs); }
                     if d.args[1..].iter().any(|a| a == "ssl") { s.ssl.extend_from_slice(&addrs); }
@@ -92,7 +92,7 @@ impl Builder<'_> {
                         let found = server_name(n);
                         if n.contains('/') && !found.as_ref().is_err_and(|e| e.ends_with("is invalid")) { self.obsolete.push(format!("server name \"{n}\" has suspicious symbols in {}", d.at)) }
                         if found.as_ref().is_err_and(|e| e.starts_with("invalid server name or wildcard")) { continue }
-                        let found = found.map_err(|e| format!("{e} in {}", d.at))?;
+                        let found = found.map_err(|e| crate::units::at(d, e))?;
                         regex_captures(&mut self.names, &found);
                         s.names.extend(found);
                     }
@@ -187,9 +187,9 @@ impl Builder<'_> {
         for d in block.iter().filter(|d| d.name == "location") {
             let mut level = ReadLevel { proxy_id: None, pass_facts: None, grpc: false, scgi: false, fastcgi_id: None, memcached_id: None, stub_status: false, empty_gif: false, mp4: false, flv: false, try_files: None, script: Vec::new(), limit_except: None, ..parent.clone() };
             let inner = d.block.as_deref().unwrap_or_default();
-            let (mut kind, path) = location(&d.args).map_err(|e| format!("{e} in {}", d.at))?;
-            if let Match::Predicate(t) = &mut kind { *t = crate::template::Template(vec![Part::Var(crate::vars::var_in(&self.names, &path[1..]).map_err(|e| format!("{e} in {}", d.at))?)]); }
-            nested(&kind, &path, around).map_err(|e| format!("{e} in {}", d.at))?;
+            let (mut kind, path) = location(&d.args).map_err(|e| crate::units::at(d, e))?;
+            if let Match::Predicate(t) = &mut kind { *t = crate::template::Template(vec![Part::Var(crate::vars::var_in(&self.names, &path[1..]).map_err(|e| crate::units::at(d, e))?)]); }
+            nested(&kind, &path, around).map_err(|e| crate::units::at(d, e))?;
             self.location = d.args.last().cloned().unwrap_or_default();
             self.location_no_uri = matches!(kind, Match::Regex(_) | Match::Named | Match::Predicate(_));
             self.level(inner, LOC, &mut level)?;
@@ -220,7 +220,7 @@ impl Builder<'_> {
                 let file = if d.name.ends_with("ssl_conf_command") { d.args.get(1).filter(|_| named(&d.args[0])) } else { d.args.first().filter(|_| TLS_FILES.contains(&d.name.as_str()) && (self.host.files().complete() || !(ctx & (HTTP | SRV) != 0 && matches!(d.name.as_str(), "ssl_certificate" | "ssl_certificate_key" | "ssl_password_file" | "ssl_session_ticket_key" | "ssl_dhparam" | "ssl_stapling_file") || ssl::ssl_to(&d.name).is_some()))) };
                 if let Some(file) = file.filter(|f| !f.contains('$')) { self.note(&d.at, format!("{} \"{file}\" not loaded", d.name)) }
             }
-            let at = |e: String| format!("{e} in {}", d.at);
+            let at = |e: String| crate::units::at(d, e);
             if self.ssl_directive(block, i, j, ctx, level, &mut p)? || self.proxy_directive(block, i, j, ctx, level, &mut p)? || self.backends_directive(block, i, j, ctx, level, &mut p)? || self.cache_directive(block, i, j, ctx, level, &mut p)? || self.rewrite_directive(block, i, j, ctx, level, &mut p)? || self.location_directive(block, i, j, ctx, level, &mut p)? || self.access_directive(block, i, j, ctx, level, &mut p)? || self.log_directive(block, i, j, ctx, level, &mut p)? || self.gzip_directive(block, i, j, ctx, level, &mut p)? || self.http2_directive(block, i, j, ctx, level, &mut p)? || self.quic_directive(block, i, j, ctx, level, &mut p)? || self.ssi_directive(block, i, j, ctx, level, &mut p)? || self.filter_directive(block, i, j, ctx, level, &mut p)? || self.charset_directive(block, i, j, ctx, level, &mut p)? || self.dav_directive(block, i, j, ctx, level, &mut p)? || self.mirror_directive(block, i, j, ctx, level, &mut p)? || self.media_directive(block, i, j, ctx, level, &mut p)? || self.http_directive(block, i, j, ctx, level, &mut p)? { continue; }
             match d.name.as_str() {
                 "limit_except" => {

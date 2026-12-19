@@ -8,7 +8,7 @@ pub const MIRROR_DIRECTIVES: &[Spec] = &[
 impl Builder<'_> {
     pub fn mirror_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
         let Pending { mirrors, .. } = p;
-        let at = |e: String| format!("{e} in {}", d.at);
+        let at = |e: String| crate::units::at(d, e);
         match d.name.as_str() {
             "mirror" => match (&mut *mirrors, d.args[0] == "off") {
                 (None, true) => *mirrors = Some(Vec::new()),

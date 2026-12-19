@@ -117,6 +117,23 @@ pub fn unescape_redirect(url: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+pub fn assign(env: &mut impl Env, name: &str, value: &Template) {
+    let value = render(value, &*env);
+    store(env, name, value);
+}
+
+pub fn store(env: &mut impl Env, name: &str, value: Rendered) {
+    if !value.unknown.is_empty() { return env.set_var(name, Value::Unknown) }
+    match name {
+        "args" => {
+            let uri = match env.value(&Var::Uri) { Value::Known(b) => text(&b), Value::NotFound | Value::Unknown => String::new() };
+            let target = if value.text.is_empty() { uri.clone() } else { format!("{uri}?{}", value.text) };
+            env.redirect(uri, target);
+        }
+        _ => env.set_var(name, Value::Known(bytes(&value.text))),
+    }
+}
+
 pub fn holds(env: &mut impl Env, cond: &Condition, steps: &Steps) -> Result<bool, Failed> {
     Ok(match cond {
         Condition::Var(var) => !matches!(render(var, &*env).text.as_str(), "" | "0"),

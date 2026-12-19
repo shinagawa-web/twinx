@@ -1040,7 +1040,9 @@ mod tests {
     }
 
     #[test]
-    fn a_whole_map_makes_only_certificates_and_keys_missing() {
+    fn a_whole_map_makes_certificates_keys_and_included_files_missing() {
+        let include = r#"{"nginx.conf":"events {}\nhttp {\ninclude case/missing.conf;\n}\n"}"#;
+        assert_eq!(check_json_with(include, "nginx.conf", true), answer(r#"{"message":"open() \"case/missing.conf\" failed (2: No such file or directory)","file":"nginx.conf","line":3}"#, "", true));
         let module = r#"{"nginx.conf":"load_module modules/ngx_http_geoip_module.so;\nevents {}\n"}"#;
         assert!(check_json_with(module, "nginx.conf", true).contains(r#""refused":false"#));
         let tls = r#"{"nginx.conf":"events {}\nhttp {\nserver {\nlisten 443 ssl;\nssl_certificate a.crt;\nssl_certificate_key a.key;\n}\n}\n"}"#;

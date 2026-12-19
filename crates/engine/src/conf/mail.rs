@@ -46,7 +46,7 @@ pub fn mail_server(host: &dyn Host, d: &Directive, l: &MailLevel, seen: &mut Vec
     let (mut ssl, mut ssl_at, mut proxy_protocol) = (Vec::new(), None, Vec::new());
     let (mut sockets, mut binds) = (Vec::new(), Vec::new());
     for e in inner.iter().filter(|e| e.name == "listen") {
-        let addr = listen_addr(host, &e.args[0], analysis, 0).map_err(|m| format!("{m} in {}", e.at))?;
+        let addr = listen_addr(host, &e.args[0], analysis, 0).map_err(|m| crate::units::at(e, m))?;
         let since = crate::nginx_version::since;
         let allowed: Vec<&str> = ["bind", "ssl", "backlog=", "rcvbuf=", "sndbuf=", "ipv6only=", "so_keepalive="].into_iter()
             .chain(since("1.19").then_some("proxy_protocol"))
@@ -179,7 +179,7 @@ impl Builder<'_> {
             self.check(d, ctx)?;
             once_in(&block[..i], d, &["server_name"])?;
             duplicate_values(&block[..i], d, &mut self.obsolete);
-            let at = |m: String| format!("{m} in {}", d.at);
+            let at = |m: String| crate::units::at(d, m);
             let protocol = |n: &str| Protocol::named(n.split('_').next().unwrap_or_default());
             match d.name.as_str() {
                 "server_name" => l.server_name = Some(d.args[0].clone()),

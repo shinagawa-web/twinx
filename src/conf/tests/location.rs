@@ -5,9 +5,9 @@ fn sizes_and_error_pages() {
     assert_eq!(size("8k"), Ok(8192));
     assert_eq!(size("1M"), Ok(1 << 20));
     assert_eq!(size("10"), Ok(10));
-    assert_eq!(size("1x"), Err("\"1x\" is invalid".into()));
-    assert_eq!((size("1g"), offset("1g"), offset("2G")), (Err("\"1g\" is invalid".into()), Ok(1 << 30), Ok(2 << 30)));
-    assert_eq!(offset("8589934592g"), Err("\"8589934592g\" is invalid".into()));
+    assert_eq!(size("1x"), Err("invalid value".into()));
+    assert_eq!((size("1g"), offset("1g"), offset("2G")), (Err("invalid value".into()), Ok(1 << 30), Ok(2 << 30)));
+    assert_eq!(offset("8589934592g"), Err("invalid value".into()));
 }
 
 #[test]

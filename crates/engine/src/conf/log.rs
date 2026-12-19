@@ -163,7 +163,7 @@ pub fn log_cache_params(args: &[String]) -> Result<Option<LogCachePlain>, String
 impl Builder<'_> {
     pub fn log_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
         let Pending { logs, errors, .. } = p;
-        let at = |e: String| format!("{e} in {}", d.at);
+        let at = |e: String| crate::units::at(d, e);
         match d.name.as_str() {
             "log_format" => {
                 if self.formats.contains_key(&d.args[0]) { return Err(at(format!("duplicate \"log_format\" name \"{}\"", d.args[0]))); }

@@ -69,13 +69,12 @@ if [ -z "$engine$wasm$rootpkg$other" ]; then
   echo "pre-push: no Rust changes against origin/main; nothing to check"
   exit 0
 fi
-if [ -n "$other" ] || { [ -n "$engine" ] && [ -n "$rootpkg" ]; }; then
+if [ -n "$other$engine" ]; then
   tests=(all)
 else
   tests=()
   [ -z "$rootpkg" ] || tests+=(twinx)
-  [ -z "$engine" ] || tests+=(twinx-engine)
-  [ -z "$engine$wasm" ] || tests+=(twinx-engine-wasm)
+  [ -z "$wasm" ] || tests+=(twinx-engine-wasm)
 fi
 
 start=$SECONDS

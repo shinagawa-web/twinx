@@ -23,7 +23,7 @@ use twinx_engine::backtrack::Steps;
 use twinx_engine::pattern::Failed;
 use twinx_engine::request::{Head, decode, http11, valid_host};
 use twinx_engine::route;
-use twinx_engine::script::{Env, Value, holds, replacement, unescape_redirect};
+use twinx_engine::script::{Env, Value, assign, holds, render, replacement, store, unescape_redirect};
 #[cfg(test)]
 use twinx_engine::script::escape_args;
 use crate::vars::{Evaluate, Part, Render, Template};
@@ -1672,22 +1672,10 @@ pub(crate) enum Stop<'a> {
     Answer(Box<Response>),
 }
 
-fn assign(to: &mut Cow<'_, Request>, name: &str, value: String) {
-    match name {
-        "limit_rate" => if let Ok(rate) = crate::conf::size(&value) { to.shared.limit_rate.set(rate); },
-        "args" => {
-            let uri = to.uri.clone();
-            let target = if value.is_empty() { uri.clone() } else { format!("{uri}?{value}") };
-            to.to_mut().redirect(uri, target);
-        }
-        _ => to.set_var(name, value),
-    }
-}
-
 pub(crate) fn script<'a, K: Run>(to: &mut Cow<'_, Request>, ops: &'a [OpOf<K>], s: &mut Script<'a, K>) -> Stop<'a> {
     for op in ops {
         let rw = match op {
-            OpOf::Set(name, value) => { let value = value.render(to, &Sent::default()); assign(to, name, value); continue }
+            OpOf::Set(name, value) => { assign(&mut Scope { to, level: s.level, now: crate::vars::Now::default() }, name, value); continue }
             OpOf::If(cond, body, level, written) => {
                 if let Some(said) = &mut s.said {
                     if crate::explain::unknown(cond, to) { said.push(format!("if {} unevaluated {}", written.at, written.value)); continue }
@@ -1936,7 +1924,10 @@ async fn auth_request(server: &Server, level: &Level, to: &mut Cow<'_, Request>)
     let uri = level.auth_request.as_ref()?;
     let (resp, _, done) = subrequest(server, to, uri).await;
     for op in &level.auth_request_set {
-        if let Op::Set(name, value) = op { assign(to, name, value.render(&done, &Sent::default())); }
+        if let Op::Set(name, value) = op {
+            let value = render(value, &Scope { to: &mut Cow::Borrowed(&done), level, now: crate::vars::Now::default() });
+            store(&mut Scope { to, level, now: crate::vars::Now::default() }, name, value);
+        }
     }
     let status = match resp.status { 200..300 => None, 401 | 403 => Some(resp.status), status => { error_log(level, to, &format!("auth request unexpected status: {status}")); Some(500) } };
     let headers = resp.headers.iter().filter(|h| resp.status == 401 && h.0.eq_ignore_ascii_case("www-authenticate")).cloned().collect();
@@ -2014,14 +2005,19 @@ async fn sub_answer(server: &Server, r: &Request, (uri, target): (&str, &str), v
         if !gunzip(&mut resp) && ![204, 304].contains(&resp.status) { unended(at, &done, &mut resp); }
     }
     let (subbing, nested) = (subs(at, &done, &resp), ssis(at, &resp));
-    let capped = in_memory && !gzipped && subbing.is_none() && !nested;
-    if let Some(n) = told_length(&resp).filter(|&n| capped && n > limit) {
+    let plain = in_memory && !gzipped && subbing.is_none() && !nested;
+    let stored = resp.rest.as_ref().is_some_and(|rest| rest.store.is_some());
+    if let Some(n) = told_length(&resp).filter(|&n| plain && n > limit) {
+        if stored { finish_discarding(&mut resp, (at, &done)).await; }
         return (Err(Some(format!("{TOO_BIG}: {n}"))), failed, limit);
     }
-    finish_within(&mut resp, (at, &done), if capped { limit } else { usize::MAX }).await;
+    finish_within(&mut resp, (at, &done), if plain { limit } else { usize::MAX }).await;
     load(&done, at, &mut resp);
     let body = match subbing { Some(m) => m.replace(resp.bytes(), at.sub_filter_once, |i| crate::vars::bytes(&at.sub_filter[i].1.render(&done, &Sent::default()))), None => resp.bytes().to_vec() };
-    (if nested { Box::pin(ssi_body(server, at, &done, body, vars)).await } else { Ok(body) }, failed, limit)
+    match if nested { Box::pin(ssi_body(server, at, &done, body, vars)).await } else { Ok(body) } {
+        Ok(body) if in_memory && body.len() > limit => (Err(Some(TOO_BIG.to_string())), failed, limit),
+        got => (got, failed, limit),
+    }
 }
 
 const TOO_BIG: &str = "too big subrequest response";
@@ -4057,7 +4053,11 @@ impl<K: Run> Env for Scope<'_, '_, K> {
     }
 
     fn set_var(&mut self, name: &str, value: Value) {
-        self.to.set_var(name, match value { Value::Known(b) => crate::vars::text(&b), Value::NotFound | Value::Unknown => String::new() });
+        let value = match value { Value::Known(b) => crate::vars::text(&b), Value::NotFound | Value::Unknown => String::new() };
+        match name {
+            "limit_rate" => if let Ok(rate) = crate::conf::size(&value) { self.to.shared.limit_rate.set(rate); },
+            _ => self.to.set_var(name, value),
+        }
     }
 
     fn set_captures(&mut self, captures: Vec<(String, Vec<u8>)>) {
@@ -6239,6 +6239,38 @@ pub(crate) mod tests {
             assert!(!got.contains("200 OK"), "{head:?}: {got:?}");
             upstream.join().unwrap();
         }
+    }
+
+    #[test]
+    fn ssi_in_memory_includes_cap_the_output_after_filters() {
+        let set = |v: &str| format!(r#"<!--#set var="v" value="{v}" --><!--#echo var="v" -->"#);
+        let text = format!("http {{ default_type text/html; server {{ location /t {{ ssi on; return 200 '<!--#include virtual=\"/u\" set=\"x\" -->[<!--#echo var=\"x\" default=\"none\" -->]'; }} location /p {{ ssi on; return 200 '<!--#include virtual=\"/n\" set=\"x\" -->[<!--#echo var=\"x\" -->]'; }} location /q {{ ssi on; return 200 '<!--#include virtual=\"/m\" set=\"x\" -->'; }} location /u {{ subrequest_output_buffer_size 3; sub_filter u vv; sub_filter_once off; return 200 'uu'; }} location /n {{ ssi on; subrequest_output_buffer_size 8; return 200 '{}'; }} location /m {{ ssi on; subrequest_output_buffer_size 8; return 200 '{}'; }} }} }}", set("ab"), set("abcdefghij"));
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
+        assert!(!exchanged(&config.servers[0], "/t.html").contains("200 OK"));
+        assert_eq!(exchanged(&config.servers[0], "/p.html").split_once("\r\n\r\n").unwrap().1, "[ab]");
+        assert!(!exchanged(&config.servers[0], "/q.html").contains("200 OK"));
+    }
+
+    #[test]
+    fn ssi_in_memory_includes_past_the_buffer_size_are_still_cached() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let upstream = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut seen = [0; 4096];
+            let _ = std::io::Read::read(&mut conn, &mut seen);
+            let _ = std::io::Write::write_all(&mut conn, format!("HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{}", "x".repeat(100)).as_bytes());
+        });
+        let dir = std::env::temp_dir().join(format!("twinx-ssi-set-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let text = format!("http {{ proxy_cache_path {} keys_zone=z:1m; server {{ location /t {{ ssi on; return 200 '<!--#include virtual=\"/u\" set=\"x\" -->'; }} location /u {{ subrequest_output_buffer_size 10; proxy_cache z; proxy_cache_valid 200 1m; proxy_read_timeout 5s; proxy_pass http://127.0.0.1:{port}; }} }} }}", dir.display());
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
+        assert!(!exchanged(&config.servers[0], "/t.html").contains("200 OK"));
+        upstream.join().unwrap();
+        let cached = exchanged(&config.servers[0], "/u");
+        assert!(cached.starts_with("HTTP/1.1 200") && cached.ends_with(&"x".repeat(100)), "{cached:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

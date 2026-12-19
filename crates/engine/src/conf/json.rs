@@ -4,8 +4,8 @@ pub fn json_directive(block: &[Directive], i: usize) -> Result<(), String> {
     let d = &block[i];
     if !crate::nginx_version::since("1.31") { return Ok(()) }
     match d.name.as_str() {
-        "json_set" if d.args.len() == 3 => json_set(block, d).map_err(|e| format!("{e} in {}", d.at)),
-        "json_max_depth" if d.args.len() == 1 => max_depth(block, i).map_err(|e| format!("{e} in {}", d.at)),
+        "json_set" if d.args.len() == 3 => json_set(block, d).map_err(|e| crate::units::at(d, e)),
+        "json_max_depth" if d.args.len() == 1 => max_depth(block, i).map_err(|e| crate::units::at(d, e)),
         _ => Ok(()),
     }
 }

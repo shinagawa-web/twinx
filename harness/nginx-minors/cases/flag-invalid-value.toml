@@ -1,0 +1,9 @@
+conf = '''
+events { }
+http {
+    sendfile yes;
+    server {
+        listen 8080;
+    }
+}
+'''

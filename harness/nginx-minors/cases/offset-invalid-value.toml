@@ -1,0 +1,9 @@
+conf = '''
+events { }
+http {
+    directio 4z;
+    server {
+        listen 8080;
+    }
+}
+'''

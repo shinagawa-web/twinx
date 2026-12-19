@@ -31,7 +31,7 @@ pub const GZIP_NOTES: &[(&str, &str, &str)] = &[
 impl Builder<'_> {
     pub fn gzip_directive(&mut self, block: &[Directive], i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
         let Pending { disables, .. } = p;
-        let at = |e: String| format!("{e} in {}", d.at);
+        let at = |e: String| crate::units::at(d, e);
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));
         match d.name.as_str() {
             "gzip_static" => level.gzip_static = crate::units::word(&d.args[0], &[("off", None), ("on", Some(false)), ("always", Some(true))]).map_err(at)?,

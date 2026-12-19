@@ -60,7 +60,7 @@ impl Builder<'_> {
             self.note(&d.at, unchecked_host(arg, &d.name));
             return Ok(Vec::new())
         }
-        let nets = real_ip_from(self.host, arg).map_err(|e| format!("{e} in {}", d.at))?;
+        let nets = real_ip_from(self.host, arg).map_err(|e| crate::units::at(d, e))?;
         self.obsolete.extend(crate::geo::low_bits(arg, &d.at));
         Ok(nets)
     }
@@ -83,7 +83,7 @@ impl Builder<'_> {
 
     pub fn access_directive<'d>(&mut self, _block: &[Directive], _i: usize, d: &'d Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending<'d>) -> Result<bool, String> {
         let Pending { auth_sets, limit_args, conn_args, real_from, access, secure_link, .. } = p;
-        let at = |e: String| format!("{e} in {}", d.at);
+        let at = |e: String| crate::units::at(d, e);
         match d.name.as_str() {
             "secure_link" => { self.template(&d.args[0]).map_err(at)?; secure_link[0] = Some(d) }
             "secure_link_md5" => { self.template(&d.args[0]).map_err(at)?; secure_link[1] = Some(d) }

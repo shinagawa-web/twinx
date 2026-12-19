@@ -58,7 +58,7 @@ pub fn http_peer(resolver: &dyn Host, args: &[String], analysis: bool) -> Result
 pub fn upstream_keepalive(block: &[Directive]) -> Result<Option<Keepalive>, String> {
     let mut k = Keepalive::default();
     for d in block.iter().filter(|d| d.name.starts_with("keepalive")) {
-        let at = |e: String| format!("{e} in {}", d.at);
+        let at = |e: String| crate::units::at(d, e);
         let directive = |e: &str| at(format!("\"{}\" directive {e}", d.name));
         let time = || millis(&d.args[0]).map_err(|e| directive(&e));
         match d.name.as_str() {
@@ -170,7 +170,7 @@ pub fn http_upstream(host: &dyn Host, d: &Directive, notes: &mut crate::config::
     let mut upstream = HttpUpstream { name: d.args[0].clone(), ..HttpUpstream::default() };
     least_time(block, false, notes)?;
     for (i, s) in block.iter().enumerate().filter(|(_, s)| s.name == "server") {
-        let (found, p) = http_peer(host, &s.args, names_noted).map_err(|e| format!("{e} in {}", s.at))?;
+        let (found, p) = http_peer(host, &s.args, names_noted).map_err(|e| crate::units::at(s, e))?;
         if p.backup && block[..i].iter().any(|b| b.name == "hash" || b.name == "random") { return Err(format!("balancing method does not support parameter \"backup\" in {}", s.at)) }
         match found {
             Some((host, port, service)) => upstream.resolving.push((crate::upstream::Resolving { peer: p, host, port, service }, s.at.clone())),

@@ -9,7 +9,7 @@ pub const DAV_DIRECTIVES: &[Spec] = &[
 
 impl Builder<'_> {
     pub fn dav_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, _p: &mut Pending) -> Result<bool, String> {
-        let at = |e: String| format!("{e} in {}", d.at);
+        let at = |e: String| crate::units::at(d, e);
         match d.name.as_str() {
             "dav_methods" => level.dav_methods = d.args.iter().try_fold(0, |m, a| {
                 if a.eq_ignore_ascii_case("off") { return Ok(m); }

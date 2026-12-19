@@ -53,7 +53,7 @@ pub const HTTP2_NOTES: &[(&str, &str, &str)] = &[
 
 impl Builder<'_> {
     pub fn http2_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, _p: &mut Pending) -> Result<bool, String> {
-        let at = |e: String| format!("{e} in {}", d.at);
+        let at = |e: String| crate::units::at(d, e);
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));
         match d.name.as_str() {
             "http2" => level.http2 = flag(d).map_err(at)?,
