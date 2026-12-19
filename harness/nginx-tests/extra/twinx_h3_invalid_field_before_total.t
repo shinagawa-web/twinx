@@ -28,8 +28,6 @@ events {
 http {
     %%TEST_GLOBALS_HTTP%%
 
-    log_format status $status;
-
     ssl_certificate_key localhost.key;
     ssl_certificate localhost.crt;
 
@@ -38,8 +36,6 @@ http {
         server_name  localhost;
 
         large_client_header_buffers 4 512;
-
-        access_log %%TESTDIR%%/status.log status;
 
         location / {
             return 200 "ok";
@@ -78,6 +74,8 @@ sub fields {
 	return $fields;
 }
 
+my @titles;
+
 sub status {
 	my ($length, @lines) = @_;
 	my $s = Test::Nginx::HTTP3->new();
@@ -92,6 +90,8 @@ sub status {
 	}
 	my $frames = $s->read(all => [{ sid => 0, fin => 1 }]);
 	my ($headers) = grep { $_->{type} eq 'HEADERS' } @$frames;
+	my $body = join '', map { $_->{data} } grep { $_->{type} eq 'DATA' } @$frames;
+	push @titles, $body =~ m{<title>(.*?)</title>} ? $1 : '';
 	return $headers && $headers->{headers}{':status'};
 }
 
@@ -102,6 +102,5 @@ is(status(undef, @long, ['x-Bad', 'v']), 400, 'invalid field after the total');
 is(status(1000000, ['x-Bad', 'v'], @long), 400,
 	'invalid field before the total - frame not complete');
 
-$t->stop();
-
-is($t->read_file('status.log'), "400\n494\n400\n", 'logged statuses');
+is(join("\n", @titles), "400 Bad Request\n"
+	. "400 Request Header Or Cookie Too Large\n400 Bad Request", 'error pages');
