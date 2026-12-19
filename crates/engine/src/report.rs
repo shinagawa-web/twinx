@@ -42,6 +42,7 @@ pub struct Report {
     pub ignored: Vec<Said>,
     pub warnings: Vec<Said>,
     pub conflicts: Vec<Said>,
+    pub advice: Vec<Said>,
     pub refused: bool,
 }
 
@@ -63,9 +64,10 @@ pub fn check_loading(text: &[u8], file: &Path, files: &impl Files, host: &dyn Ho
 fn reported(analysis: Analysis<conf::Checked>, file: &Path) -> Report {
     let Analysis { included, wrapped, answer, mut notes } = analysis;
     let said = |list: Vec<String>| list.into_iter().map(Said::from).collect::<Vec<_>>();
-    let (mut error, ignored, warnings, conflicts) = match answer {
-        Ok(c) => (None, said(c.ignored), said(c.warnings), c.conflicts.into_iter().map(|(at, what)| Said::from(if at.is_empty() { what } else { format!("{what} in {at}") })).collect()),
-        Err(r) => (Some(Said::from(r.error)), Vec::new(), said(r.warnings), Vec::new()),
+    let placed = |list: Vec<(String, String)>| list.into_iter().map(|(at, what)| Said::from(if at.is_empty() { what } else { format!("{what} in {at}") })).collect::<Vec<_>>();
+    let (mut error, ignored, warnings, conflicts, advice) = match answer {
+        Ok(c) => (None, said(c.ignored), said(c.warnings), placed(c.conflicts), placed(c.advice)),
+        Err(r) => (Some(Said::from(r.error)), Vec::new(), said(r.warnings), Vec::new(), Vec::new()),
     };
     if let Some(block) = wrapped && error.as_ref().is_some_and(|e| e.message.ends_with("\" directive is not allowed here")) {
         notes.insert(0, Note::new(format!("{}:1", file.display()), read_inside(block)));
@@ -75,7 +77,7 @@ fn reported(analysis: Analysis<conf::Checked>, file: &Path) -> Report {
         if let NoteKind::Refused { error: e } = kind { error = Some(Said::from(format!("{e} in {at}"))) }
     }
     let refused = error.is_some() || notes.iter().any(refuses);
-    Report { included, wrapped, error, notes, ignored, warnings, conflicts, refused }
+    Report { included, wrapped, error, notes, ignored, warnings, conflicts, advice, refused }
 }
 
 pub fn read_inside(block: &str) -> String {
@@ -157,7 +159,7 @@ mod tests {
     #[test]
     fn a_file_without_http_or_events_is_read_as_an_http_block() {
         let site = "server {\nlisten 127.0.0.1:8080;\n}\n";
-        let clean = Report { included: 0, wrapped: Some("http"), error: None, notes: Vec::new(), ignored: Vec::new(), warnings: Vec::new(), conflicts: Vec::new(), refused: false };
+        let clean = Report { included: 0, wrapped: Some("http"), error: None, notes: Vec::new(), ignored: Vec::new(), warnings: Vec::new(), conflicts: Vec::new(), advice: Vec::new(), refused: false };
         assert_eq!(checked(site, Vec::new()), clean);
         assert_eq!(checked("events { }\nhttp {\ninclude a.conf;\n}\n", vec![("/c/a.conf", site)]), Report { included: 1, wrapped: None, ..clean });
         let refused = checked("server {\nlisten 127.0.0.1:8080;\n}\nproxy_timeout 1s;\n", Vec::new());
@@ -383,7 +385,7 @@ mod tests {
         assert_eq!(report.error, None);
         assert_eq!(report.warnings, [said("the \"listen ... http2\" directive is deprecated, use the \"http2\" directive instead", "/c/t.conf", 2)]);
         assert_eq!(report.ignored, [said("accept filters \"accept_filter=x\" are not supported on this platform, ignored", "/c/t.conf", 2)]);
-        assert_eq!(report.conflicts, [said("conflicting server name \"a\" on 127.0.0.1:8080, ignored", "/c/t.conf", 5)]);
+        assert_eq!(report.conflicts, [Said::from("conflicting server name \"a\" on 127.0.0.1:8080, ignored".to_string())]);
         assert!(!report.refused);
     }
 
@@ -571,7 +573,7 @@ mod tests {
         let at = |minor| Some(crate::nginx_version::NginxVersion::find(minor).unwrap());
         let named = "stream {\nserver {\nlisten 127.0.0.1:9000;\nserver_name a;\nreturn a;\n}\nserver {\nlisten 127.0.0.1:9000;\nserver_name a;\nreturn a;\n}\n}\n";
         let report = crate::nginx_version::with(at("1.25"), || checked(named, Vec::new()));
-        assert_eq!((report.refused, report.conflicts), (false, vec![said("conflicting server name \"a\" on 127.0.0.1:9000, ignored", "/c/t.conf", 7)]));
+        assert_eq!((report.refused, report.conflicts), (false, vec![Said::from("conflicting server name \"a\" on 127.0.0.1:9000, ignored".to_string())]));
     }
 
     #[test]

@@ -1,0 +1,12 @@
+conf = '''
+events { }
+http {
+    http2_max_field_size 8k;
+    http2_max_header_size 32k;
+    http2_idle_timeout 3m;
+    http2_recv_timeout 30s;
+    server {
+        listen 8080;
+    }
+}
+'''

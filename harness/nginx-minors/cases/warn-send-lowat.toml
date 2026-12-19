@@ -1,0 +1,11 @@
+conf = '''
+events { }
+http {
+    send_lowat 4k;
+    server {
+        listen 8080;
+        proxy_send_lowat 4k;
+        fastcgi_send_lowat 4k;
+    }
+}
+'''

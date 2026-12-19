@@ -131,7 +131,7 @@ sub check {
 
 	$t->write_file_expand('nginx.conf', conf($conf));
 	my $out = `cd $d && $Test::Nginx::NGINX check $d/nginx.conf 2>&1`;
-	return $out =~ /^warning: .* is dropped by /m;
+	return $out =~ /^twinx advice: .* is dropped by /m;
 }
 
 sub fields {

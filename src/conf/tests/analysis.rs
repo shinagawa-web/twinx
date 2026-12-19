@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn dropped_array_entries() {
-    let dropped = |text: &str| analyzed_text(text).0.unwrap().conflicts;
+    let dropped = |text: &str| analyzed_text(text).0.unwrap().advice;
     let warning = |kind: &str, name: &str, outer: &str, inner: &str| (format!("t.conf:{inner}"), format!("\"{kind} {name}\" of t.conf:{outer} is dropped by the \"{kind}\""));
     assert_eq!(dropped("http {\nadd_header X-A a;\nserver {\nadd_header X-B b;\n} }"), [warning("add_header", "X-A", "2", "4")]);
     assert_eq!(dropped("http {\nadd_header X-A a;\nadd_header X-C c always;\nserver {\nlocation / {\nadd_header X-B b always;\n} } }"),
@@ -23,7 +23,7 @@ fn dropped_array_entries() {
 
 #[test]
 fn proxy_pass_slash_mismatches() {
-    let found = |text: &str| analyzed_text(&format!("http {{ server {{\n{text}\n}} }}")).0.unwrap().conflicts;
+    let found = |text: &str| analyzed_text(&format!("http {{ server {{\n{text}\n}} }}")).0.unwrap().advice;
     let warning = |pass: &str, loc: &str, request: &str, sent: &str| (String::from("t.conf:3"), format!("\"proxy_pass {pass}\" in location \"{loc}\" of t.conf:2 sends a request for \"{request}\" upstream as \"{sent}\", as the location and the URI part disagree about the trailing slash"));
     assert_eq!(found("location /api/ {\nproxy_pass http://127.0.0.1:8081/v1;\n}"), [warning("http://127.0.0.1:8081/v1", "/api/", "/api/x", "/v1x")]);
     assert_eq!(found("location /api {\nproxy_pass http://127.0.0.1:8081/;\n}"), [warning("http://127.0.0.1:8081/", "/api", "/api/x", "//x")]);
@@ -39,7 +39,7 @@ fn proxy_pass_slash_mismatches() {
 
 #[test]
 fn fastcgi_traps_same_on_reload_and_in_parallel() {
-    let warned = || analyzed_text("http { server {\nlocation /x { fastcgi_pass 127.0.0.1:9000; }\n} }").0.unwrap().conflicts;
+    let warned = || analyzed_text("http { server {\nlocation /x { fastcgi_pass 127.0.0.1:9000; }\n} }").0.unwrap().advice;
     let first = warned();
     assert_eq!(first.len(), 1);
     assert_eq!(warned(), first);
@@ -49,7 +49,7 @@ fn fastcgi_traps_same_on_reload_and_in_parallel() {
 
 #[test]
 fn fastcgi_traps_found() {
-    let warned = |text: &str| analyzed_text(&format!("http {{ server {{\n{text}\n}} }}")).0.unwrap().conflicts;
+    let warned = |text: &str| analyzed_text(&format!("http {{ server {{\n{text}\n}} }}")).0.unwrap().advice;
     let script = "fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;";
     let w = warned("location /x { fastcgi_pass 127.0.0.1:9000; }");
     assert_eq!(w.len(), 1);
@@ -75,13 +75,13 @@ fn fastcgi_traps_found() {
 #[test]
 fn fastcgi_unread_include_is_unknown() {
     let (c, notes) = analyzed("http { server { location /x { include /nonexistent/fastcgi_params; fastcgi_pass 127.0.0.1:9000; } } }");
-    assert!(c.unwrap().conflicts.is_empty());
+    assert!(c.unwrap().advice.is_empty());
     assert!(notes.iter().any(|n| n.contains("is not known: an include was not read")), "{notes:?}");
 }
 
 #[test]
 fn location_order_traps() {
-    let warned = |text: &str| analyzed_text(&format!("http {{ server {{\n{text}\n}} }}")).0.unwrap().conflicts;
+    let warned = |text: &str| analyzed_text(&format!("http {{ server {{\n{text}\n}} }}")).0.unwrap().advice;
     let at = |line: u32| format!("t.conf:{line}");
     assert_eq!(warned("location /static/ { }\nlocation ~ \\.(js|css)$ { }"),
         [(at(2), "location \"~ \\.(js|css)$\" of t.conf:3 answers \"/static/a.js\" instead of location \"/static/\": nginx tries the regexes before a prefix without \"^~\"".to_string())]);
@@ -100,12 +100,12 @@ fn location_order_traps() {
     assert!(warned("location ~ \\.JPG$ { }\nlocation ~* \\.JPG$ { }").is_empty());
     assert!(warned("location ~ \\.js$ { }\nlocation ~ \\.css$ { }").is_empty());
     assert_eq!(regex_sample("^/(?<x>a|b)[0-9]+\\.(js|css)$"), "/a0.js");
-    assert!(build_text("http { server { location /s/ { } location ~ \\.js$ { } } }").unwrap().conflicts.is_empty());
+    assert!(build_text("http { server { location /s/ { } location ~ \\.js$ { } } }").unwrap().advice.is_empty());
 }
 
 #[test]
 fn try_files_skipped_by_if() {
-    let warned = |text: &str| analyzed_text(text).0.unwrap().conflicts;
+    let warned = |text: &str| analyzed_text(text).0.unwrap().advice;
     let warning = |tf: &str, at: &str| (format!("t.conf:{at}"), format!("\"try_files\" of t.conf:{tf} is not run when the \"if\" matches"));
     assert_eq!(warned("http { server { location / {\ntry_files $uri /f;\nif ($arg_a) {\nset $x 1;\n} } } }"), [warning("2", "3")]);
     assert_eq!(warned("http { server { location / {\nif ($arg_a) { add_header X-A a; }\ntry_files $uri /f;\n}\nlocation /b { location /b/c {\ntry_files $uri /f;\nif ($arg_b) { rewrite ^ /x break; } } } } }"),
@@ -122,7 +122,7 @@ fn try_files_skipped_by_if() {
 #[test]
 fn conflicting_server_names() {
     let conflicts = |servers: &str| build_text(&format!("http {{\n{servers}\n}}")).unwrap().conflicts;
-    let warning = |at: &str, name: &str, addr: &str| (format!("t.conf:{at}"), format!("conflicting server name \"{name}\" on {addr}, ignored"));
+    let warning = |_at: &str, name: &str, addr: &str| (String::new(), format!("conflicting server name \"{name}\" on {addr}, ignored"));
     assert_eq!(conflicts("server { listen *:8080; }\nserver { listen 0.0.0.0:8080; }"), [warning("3", "", "0.0.0.0:8080")]);
     assert_eq!(conflicts("server { listen 8080; }\nserver { listen 8080; }\nserver { listen 8081; listen 8080; }"), [warning("3", "", "0.0.0.0:8080"), warning("4", "", "0.0.0.0:8080")]);
     assert_eq!(conflicts("server { listen 8080; server_name A.example.com; }\nserver { listen 8080; server_name a.example.com b; }"), [warning("3", "a.example.com", "0.0.0.0:8080")]);
@@ -145,7 +145,7 @@ fn conflicting_server_names() {
 #[test]
 fn conflicting_stream_server_names() {
     let conflicts = |text: &str| build_text(text).unwrap().conflicts;
-    let warning = |at: &str, name: &str, addr: &str| (format!("t.conf:{at}"), format!("conflicting server name \"{name}\" on {addr}, ignored"));
+    let warning = |_at: &str, name: &str, addr: &str| (String::new(), format!("conflicting server name \"{name}\" on {addr}, ignored"));
     assert_eq!(conflicts("stream {\nserver { listen 8080; return a; }\nserver { listen 8080; return b; }\n}"), [warning("3", "", "0.0.0.0:8080")]);
     assert_eq!(conflicts("stream {\nserver { listen 8080; server_name A.example.com; return a; }\nserver { listen 8080; server_name a.example.com b; return b; }\n}"),
         [warning("3", "a.example.com", "0.0.0.0:8080")]);

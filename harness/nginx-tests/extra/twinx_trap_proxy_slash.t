@@ -111,7 +111,7 @@ sub check {
 
 	$t->write_file_expand('nginx.conf', conf($conf));
 	my $out = `cd $d && $Test::Nginx::NGINX check $d/nginx.conf 2>&1`;
-	return $out =~ /^warning: "proxy_pass .* sends a request for .* upstream as /m;
+	return $out =~ /^twinx advice: "proxy_pass .* sends a request for .* upstream as /m;
 }
 
 sub sent {

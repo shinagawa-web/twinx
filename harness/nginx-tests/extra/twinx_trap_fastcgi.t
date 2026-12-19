@@ -170,8 +170,8 @@ sub check {
 
 	$t->write_file_expand('nginx.conf', conf($conf));
 	my $out = `cd $d && $Test::Nginx::NGINX check $d/nginx.conf 2>&1`;
-	my $script = $out =~ /^warning: no "fastcgi_param SCRIPT_FILENAME" applies/m;
-	my $php = $out =~ /^warning: .* without checking that the script exists/m;
+	my $script = $out =~ /^twinx advice: no "fastcgi_param SCRIPT_FILENAME" applies/m;
+	my $php = $out =~ /^twinx advice: .* without checking that the script exists/m;
 	return $script if $trap eq 'script';
 	return $php if $trap eq 'php';
 	return $script || $php;

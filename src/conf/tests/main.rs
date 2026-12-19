@@ -91,7 +91,7 @@ fn check_loading_warns_of_worker_connections_over_the_open_file_limit() {
     let report = twinx_engine::report::check_loading(text.as_bytes(), Path::new("/c/t.conf"), &FakeFiles, &Fake, &mut |_: twinx_engine::conf::ssl::Load| Ok(()));
     let conflicts: Vec<(String, Option<(String, u64)>)> = report.conflicts.into_iter().map(|w| (w.message, w.at)).collect();
     assert_eq!(conflicts, [
-        ("conflicting server name \"\" on 0.0.0.0:8080, ignored".to_string(), Some(("/c/t.conf".to_string(), 5))),
+        ("conflicting server name \"\" on 0.0.0.0:8080, ignored".to_string(), None),
         ("2048 worker_connections exceed open file resource limit: 1024".to_string(), None),
     ]);
     let offline = twinx_engine::report::check(b"error_log stderr warn;\nevents { worker_connections 2048; }\n", Path::new("/c/t.conf"), &FakeFiles, &Fake);

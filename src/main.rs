@@ -787,7 +787,8 @@ fn read_main(file: &Path) -> Result<Vec<u8>, String> {
 }
 
 fn warnings(report: &report::Report) -> Vec<String> {
-    report.ignored.iter().chain(&report.warnings).chain(&report.conflicts).map(|w| format!("warning: {w}")).collect()
+    report.ignored.iter().chain(&report.warnings).chain(&report.conflicts).map(|w| format!("warning: {w}"))
+        .chain(report.advice.iter().map(|w| format!("twinx advice: {w}"))).collect()
 }
 
 fn explain(list: &[String]) -> i32 {
@@ -1049,7 +1050,7 @@ mod tests {
             s.reload("", "error.log", "limit_conn_zone;");
             s.until("refused", |s| s.logged("[emerg]") == 1);
             assert!(s.get().ends_with("one"), "{mode}: {}", s.log());
-            s.reload("", "new.log", "location /a/ { proxy_pass http://127.0.0.1:1/b; } location / { return 200 three; }");
+            s.reload("", "new.log", &format!("location / {{ return 200 three; }} }} server {{ listen 127.0.0.1:{};", s.port));
             s.until("warned", |s| s.logged("[warn]") == 1);
             s.until("loaded", |s| s.dir.join("new.log").exists());
             match mode {

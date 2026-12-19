@@ -130,7 +130,7 @@ sub check {
 
 	$t->write_file_expand('nginx.conf', conf($conf));
 	my $out = `cd $d && $Test::Nginx::NGINX check $d/nginx.conf 2>&1`;
-	return $out =~ /^warning: location .* (answers ".*" instead of location|is never used:) /m;
+	return $out =~ /^twinx advice: location .* (answers ".*" instead of location|is never used:) /m;
 }
 
 sub body {

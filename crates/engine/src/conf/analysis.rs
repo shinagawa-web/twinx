@@ -44,7 +44,7 @@ pub fn conflicting_names(host: &dyn Host, block: &[Directive], sockets: &[Vec<(S
                 if crate::server_name::hash_declined(n) { return Err(format!("invalid server name or wildcard \"{n}\" on {}", written(blocks[i], addr))) }
                 let keys = keys(n);
                 if keys.iter().any(|k| taken.get(k).is_some_and(|&j| j != i)) {
-                    conflicts.push((blocks[i].at.clone(), format!("conflicting server name \"{n}\" on {}, ignored", written(blocks[i], addr))));
+                    conflicts.push((String::new(), format!("conflicting server name \"{n}\" on {}, ignored", written(blocks[i], addr))));
                     continue;
                 }
                 keys.into_iter().for_each(|k| { taken.entry(k).or_insert(i); });

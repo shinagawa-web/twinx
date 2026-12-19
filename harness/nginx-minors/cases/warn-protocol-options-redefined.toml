@@ -1,0 +1,13 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 127.0.0.1:8080 proxy_protocol;
+        server_name a.example.com;
+    }
+    server {
+        listen 127.0.0.1:8080 backlog=511;
+        server_name b.example.com;
+    }
+}
+'''
