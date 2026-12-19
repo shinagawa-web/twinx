@@ -63,7 +63,7 @@ assert.deepEqual(engine.parse({ "nginx.conf": "http {\n" }, "nginx.conf").error,
   line: 2,
 });
 
-const clean = { error: null, notes: [], warnings: [], ignored: [], conflicts: [], refused: false, wrapped: false };
+const clean = { error: null, notes: [], warnings: [], ignored: [], conflicts: [], advice: [], refused: false, wrapped: false };
 assert.deepEqual(engine.check({ "t.conf": "events { }\nhttp {\nproxy_timeout 1s;\n}" }, "t.conf"), {
   ...clean,
   error: { message: "\"proxy_timeout\" directive is not allowed here", file: "t.conf", line: 3 },
