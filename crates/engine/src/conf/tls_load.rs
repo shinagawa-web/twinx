@@ -20,11 +20,10 @@ pub enum Load {
 impl Load {
     pub fn check(self) -> Result<(), String> {
         match self {
-            Load::Ciphers { list, protocols, at } => match crate::tls_names::server_ciphers(&list, protocols) {
+            Load::Ciphers { list, protocols, at } | Load::StreamCiphers { list, protocols, at } => match crate::tls_names::server_ciphers(&list, protocols) {
                 Err(e) if e.ends_with("is not implemented by twinx") => Err(format!("{e} in {at}")),
                 checked => checked.map(drop),
             },
-            Load::StreamCiphers { list, protocols, at } => crate::tls_names::server_ciphers(&list, protocols).map(drop).map_err(|e| format!("{e} in {at}")),
             Load::Refused { error } => Err(error),
             Load::Commands { commands, mut protocols } => conf_commands("ssl_conf_command", &commands, &mut protocols).and_then(|c| c.loadable("ssl_conf_command")).map(drop),
             Load::Client { load, .. } => check_client(&load).map(drop),
@@ -193,6 +192,13 @@ pub struct ServerLoad {
 mod tests {
     use super::*;
     use crate::nginx_version::{with, NginxVersion};
+
+    #[test]
+    fn stream_ssl_ciphers_that_match_nothing_are_refused_without_a_place() {
+        let load = Load::StreamCiphers { list: "ECCdraft".into(), protocols: [true, true], at: "nginx.conf:7".into() };
+        let got = with(Some(NginxVersion::find("1.30").unwrap()), || load.check());
+        assert_eq!(got, Err("SSL_CTX_set_cipher_list(\"ECCdraft\") failed (SSL: error:0A0000B9:SSL routines::no cipher match)".to_string()));
+    }
 
     #[test]
     fn a_missing_key_is_found_before_the_ciphers_until_1_21() {
