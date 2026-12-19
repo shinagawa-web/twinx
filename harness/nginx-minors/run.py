@@ -153,8 +153,11 @@ def send(ip, data):
     return f"status {status}"
 
 
-def pcre(pattern):
-    return re.sub(r"\(\?<(\w+)>", r"(?P<\1>", pattern)
+def pcre(pattern, text, flags=0):
+    try:
+        return re.search(re.sub(r"\(\?<(\w+)>", r"(?P<\1>", pattern), text, flags)
+    except re.error:
+        return None
 
 
 def captures(answer, r):
@@ -162,13 +165,13 @@ def captures(answer, r):
     host = re.sub(r":[^:\]]*$", "", str(r.get("host") or "").lower())
     name = (answer.get("server") or {}).get("name") or ""
     if name.startswith("~"):
-        m = re.search(pcre(name[1:]), host)
+        m = pcre(name[1:], host)
         if m:
             named.update(m.groupdict())
             numbered = dict(enumerate(m.groups(), 1))
     args = (answer.get("location") or {}).get("args") or []
     if len(args) == 2 and args[0] in ("~", "~*"):
-        m = re.search(pcre(args[1]), r["path"].split("?", 1)[0], re.I if args[0] == "~*" else 0)
+        m = pcre(args[1], r["path"].split("?", 1)[0], re.I if args[0] == "~*" else 0)
         if m:
             named.update(m.groupdict())
             numbered = dict(enumerate(m.groups(), 1))
@@ -196,7 +199,8 @@ def twinx_answer(answer, conf, r):
     for text in lines[line - 1 if line else 0:]:
         m = RETURN.search(text)
         if m:
-            return "body " + VARIABLE.sub(captures(answer, r), m.group(1))
+            text = m.group(1)
+            return "body " + (VARIABLE.sub(captures(answer, r), text) if "$" in text else text)
     return f"chosen line {line} without return 200"
 
 
