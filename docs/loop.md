@@ -30,3 +30,7 @@ Every change reaches main through a pull request that the `ci` check passes; mai
 ## Running commands
 
 Run every build and test through `scripts/run.sh`: in place on Linux, inside the Lima VM on macOS. To run several worktrees at once in the same VM, give each its own `VM_DIR` (a directory name in the VM's home, default `twinx`), so none empties another's copy. `results/*.json` holds, for each nginx-tests file, every subtest's result (`ok`, `not ok` or `skip`), the plan, and the end of its error output.
+
+## Releasing
+
+A release is started from main with the version in Cargo.toml, never by pushing a tag: `gh workflow run release.yml --ref main -f version=0.14.0`. The workflow (`.github/workflows/release.yml`) refuses a version that is not Cargo.toml's or whose tag exists, then builds both binaries, runs nginx-tests with them, builds, packs and tests the twinx-engine wasm package, and checks the container image, all on main's commit at the start of the run. Only when every one of them passes does it make the tag `v<version>` on that commit, publish the release and push the image. `-f dry_run=true` runs the same checks on any branch with no tag, no release and no image; `-f tag=v0.14.0` builds and publishes an existing tag again.

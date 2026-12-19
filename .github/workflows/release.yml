@@ -1,15 +1,16 @@
 name: release
 
 on:
-  push:
-    tags: ['v*']
   workflow_dispatch:
     inputs:
+      version:
+        description: the version to release from main, such as 0.14.0; it must be Cargo.toml's version and its tag must not exist yet. The tag v<version> is made on that commit only after every job passes
+        required: false
       tag:
-        description: an existing version tag to build and publish again; leave empty with dry_run
+        description: an existing version tag to build and publish again; leave version empty
         required: false
       dry_run:
-        description: build, pack and smoke-test the twinx-engine wasm package from the chosen branch and keep it as a workflow artifact, with no binaries and no release
+        description: run every check on the chosen branch, with no tag, no release and no image
         type: boolean
         default: false
 
@@ -19,35 +20,81 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+    outputs:
+      sha: ${{ steps.target.outputs.sha }}
+      tag: ${{ steps.target.outputs.tag }}
+      new: ${{ steps.target.outputs.new }}
     steps:
-      - name: Refuse a manual release without a tag
+      - name: Refuse a run with no version, no tag and no dry_run, or with both a version and a tag
         env:
-          EVENT: ${{ github.event_name }}
+          VERSION_INPUT: ${{ inputs.version }}
           TAG_INPUT: ${{ inputs.tag }}
           DRY_RUN: ${{ inputs.dry_run }}
+          REF: ${{ github.ref }}
         run: |
-          if [ "$EVENT" = workflow_dispatch ] && [ "$DRY_RUN" != true ] && [ -z "$TAG_INPUT" ]; then
-            echo "release: a manual run needs a version tag, or dry_run for the wasm package alone" >&2
+          if [ -n "$VERSION_INPUT" ] && [ -n "$TAG_INPUT" ]; then
+            echo "release: give a version for a new release or a tag to publish again, not both" >&2
+            exit 1
+          fi
+          if [ "$DRY_RUN" != true ] && [ -z "$VERSION_INPUT" ] && [ -z "$TAG_INPUT" ]; then
+            echo "release: a run needs a version, a tag to publish again, or dry_run" >&2
+            exit 1
+          fi
+          if [ "$DRY_RUN" != true ] && [ -n "$VERSION_INPUT" ] && [ "$REF" != refs/heads/main ]; then
+            echo "release: a new release is made from main; this run is on $REF" >&2
             exit 1
           fi
 
       - uses: actions/checkout@v7
         with:
-          ref: ${{ !inputs.dry_run && (inputs.tag || github.ref) || github.ref }}
+          ref: ${{ inputs.tag || github.sha }}
           persist-credentials: false
+
+      - name: Choose the commit and the tag, and check Cargo.toml's version and that a new tag does not exist yet
+        id: target
+        env:
+          VERSION_INPUT: ${{ inputs.version }}
+          TAG_INPUT: ${{ inputs.tag }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          version=$(python3 -c "import tomllib; print(tomllib.load(open('Cargo.toml', 'rb'))['workspace']['package']['version'])")
+          if [ -n "$TAG_INPUT" ]; then
+            tag=$TAG_INPUT
+            new=false
+          else
+            if [ -n "$VERSION_INPUT" ] && [ "$VERSION_INPUT" != "$version" ]; then
+              echo "release: Cargo.toml's version is $version, not $VERSION_INPUT" >&2
+              exit 1
+            fi
+            tag=v$version
+            new=true
+            if [ -n "$VERSION_INPUT" ] && git ls-remote --exit-code --tags "$REPO_URL" "refs/tags/$tag" >/dev/null; then
+              echo "release: the tag $tag exists already; publish it again with the tag input, or raise the version" >&2
+              exit 1
+            fi
+          fi
+          if [ "$tag" != "v$version" ]; then
+            echo "release: the tag $tag does not match Cargo.toml's version $version" >&2
+            exit 1
+          fi
+          {
+            echo "sha=$(git rev-parse HEAD)"
+            echo "tag=$tag"
+            echo "new=$new"
+          } >> "$GITHUB_OUTPUT"
+          echo "release: $tag from $(git rev-parse HEAD)"
 
       - name: Refuse a tree whose wasm package has no browser check
         env:
-          REF: ${{ !inputs.dry_run && inputs.tag || github.ref_name }}
+          TAG: ${{ steps.target.outputs.tag }}
         run: |
           if [ -f crates/engine-wasm/Cargo.toml ] && [ -f .github/actions/engine-wasm-package/action.yml ] && [ ! -f crates/engine-wasm/tests/check-package.sh ]; then
-            echo "release: $REF has the twinx-engine wasm package but not its browser check (crates/engine-wasm/tests/check-package.sh), so this workflow cannot publish it; nothing was built or published" >&2
+            echo "release: $TAG has the twinx-engine wasm package but not its browser check (crates/engine-wasm/tests/check-package.sh), so this workflow cannot publish it; nothing was built or published" >&2
             exit 1
           fi
 
   build:
     needs: release-tag
-    if: ${{ !inputs.dry_run }}
     strategy:
       matrix:
         include:
@@ -60,12 +107,12 @@ jobs:
     permissions:
       contents: read
     env:
-      TAG: ${{ inputs.tag || github.ref_name }}
+      TAG: ${{ needs.release-tag.outputs.tag }}
       ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ needs.release-tag.outputs.sha }}
           persist-credentials: false
 
       - uses: actions/checkout@v7
@@ -108,11 +155,11 @@ jobs:
     permissions:
       contents: read
     env:
-      TAG: ${{ inputs.tag || github.ref_name }}
+      TAG: ${{ needs.release-tag.outputs.tag }}
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ !inputs.dry_run && (inputs.tag || github.ref) || github.ref }}
+          ref: ${{ needs.release-tag.outputs.sha }}
           persist-credentials: false
 
       - name: Look for crates/engine-wasm in this tree
@@ -157,9 +204,8 @@ jobs:
         env:
           VERSION: ${{ steps.package.outputs.version }}
           ARCHIVE: ${{ steps.package.outputs.archive }}
-          DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          if [ "$DRY_RUN" != true ] && [ "$TAG" != "v$VERSION" ]; then
+          if [ "$TAG" != "v$VERSION" ]; then
             echo "release: the tag $TAG does not match the workspace version $VERSION" >&2
             exit 1
           fi
@@ -176,13 +222,13 @@ jobs:
           path: dist/
 
   publish:
-    needs: [build, engine-wasm]
-    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.engine-wasm.result == 'success' || needs.engine-wasm.result == 'skipped') }}
+    needs: [release-tag, build, engine-wasm, image-check]
+    if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     env:
-      TAG: ${{ inputs.tag || github.ref_name }}
+      TAG: ${{ needs.release-tag.outputs.tag }}
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
@@ -255,6 +301,12 @@ jobs:
           cat notes.md >> "$GITHUB_STEP_SUMMARY"
           (cd dist && sha256sum twinx-* nginx-tests-* > SHA256SUMS)
 
+      - name: Make the tag on the commit every job checked
+        if: needs.release-tag.outputs.new == 'true'
+        env:
+          SHA: ${{ needs.release-tag.outputs.sha }}
+        run: gh api "repos/$GH_REPO/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$SHA"
+
       - name: Publish the release
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -265,8 +317,7 @@ jobs:
           fi
 
   image-check:
-    needs: [build, engine-wasm]
-    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.engine-wasm.result == 'success' || needs.engine-wasm.result == 'skipped') }}
+    needs: [release-tag, build]
     strategy:
       matrix:
         include:
@@ -281,7 +332,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ needs.release-tag.outputs.sha }}
           persist-credentials: false
 
       - uses: actions/download-artifact@v8
@@ -295,18 +346,18 @@ jobs:
           packaging/docker/check.sh twinx-image-check
 
   image:
-    needs: image-check
+    needs: [release-tag, publish]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: read
       packages: write
     env:
-      TAG: ${{ inputs.tag || github.ref_name }}
+      TAG: ${{ needs.release-tag.outputs.tag }}
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ needs.release-tag.outputs.sha }}
           persist-credentials: false
 
       - uses: actions/download-artifact@v8
