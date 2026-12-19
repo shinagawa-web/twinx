@@ -396,6 +396,7 @@ fn include(name: &str, depth: usize, geo: bool, dir: &Path, at: &str, source: &i
     for file in files {
         let (text, _open) = match source.read(&file) {
             Ok(read) => read,
+            Err(e) if source.whole() && !e.ends_with(TOO_MANY_OPEN) && !e.ends_with(TOO_LARGE) => return Err(format!("open() \"{}\" failed (2: No such file or directory) in {at}", file.display())),
             Err(e) if notes.analyzing() && !e.ends_with(TOO_MANY_OPEN) && !e.ends_with(TOO_LARGE) => { notes.unread(at, format!("include \"{}\" not read: {e}", file.display())); continue }
             Err(e) => return Err(format!("{e} in {at}")),
         };
