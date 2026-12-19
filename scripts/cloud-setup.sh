@@ -1,6 +1,39 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+sudo=""
+[ "$(id -u)" -eq 0 ] || sudo=sudo
+
+export DEBIAN_FRONTEND=noninteractive
+packages=(build-essential pkg-config perl python3 mold libpcre2-dev zlib1g-dev)
+$sudo apt-get update
+$sudo apt-get install -y "${packages[@]}"
+if apt-cache show sccache >/dev/null 2>&1; then
+  $sudo apt-get install -y sccache || echo "cloud-setup: sccache install failed; building without it"
+else
+  echo "cloud-setup: no sccache package; building without it"
+fi
+
+case "$(uname -m)" in
+  x86_64) target=x86_64-unknown-linux-gnu ;;
+  aarch64 | arm64) target=aarch64-unknown-linux-gnu ;;
+  *) target="" ;;
+esac
+
+cargo_home=${CARGO_HOME:-$HOME/.cargo}
+mkdir -p "$cargo_home"
+{
+  if command -v sccache >/dev/null 2>&1; then
+    printf '[build]\nrustc-wrapper = "sccache"\n\n'
+  fi
+  if [ -n "$target" ] && command -v mold >/dev/null 2>&1; then
+    printf '[target.%s]\nrustflags = ["-C", "link-arg=-fuse-ld=mold"]\n\n' "$target"
+  fi
+  printf '[profile.dev]\ndebug = "line-tables-only"\n'
+} >"$cargo_home/config.toml.tmp"
+mv "$cargo_home/config.toml.tmp" "$cargo_home/config.toml"
+cat "$cargo_home/config.toml"
+
 if ! docker info >/dev/null 2>&1; then
   nohup dockerd >/tmp/dockerd.log 2>&1 &
   for _ in $(seq 1 30); do docker info >/dev/null 2>&1 && break; sleep 1; done
