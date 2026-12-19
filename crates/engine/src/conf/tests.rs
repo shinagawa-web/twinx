@@ -664,3 +664,32 @@ fn a_limit_zone_never_declared_is_refused_without_a_place() {
     let text = "events { }\nhttp {\n    server {\n        listen 8080;\n        location /api/ { limit_req zone=api burst=5 nodelay; }\n    }\n}\n";
     assert_eq!(refusal(text), "zero size shared memory zone \"api\"");
 }
+
+struct Accounts(bool);
+
+impl Host for Accounts {
+    fn root(&self) -> bool { self.0 }
+    fn cpus(&self) -> usize { 1 }
+    fn page_size(&self) -> u64 { 4096 }
+    fn cacheline(&self) -> u64 { 64 }
+    fn hostname(&self) -> Option<String> { None }
+    fn user(&self, name: &str) -> std::io::Result<u32> { if name == "www" { Ok(33) } else { Err(std::io::Error::from_raw_os_error(0)) } }
+    fn group(&self, name: &str) -> std::io::Result<u32> { if name == "www" { Ok(33) } else { Err(std::io::Error::from_raw_os_error(0)) } }
+    fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> { Literals.resolve(host, port) }
+    fn addrinfo(&self, name: &str) -> Vec<IpAddr> { Literals.addrinfo(name) }
+    fn trial_map(&self, _: u64) -> Result<Box<dyn core::any::Any>, String> { Ok(Box::new(())) }
+    fn files(&self) -> &dyn crate::config::Files { &NO_FILES }
+}
+
+#[test]
+fn check_as_root_looks_up_the_user_and_group_as_nginx_does() {
+    let checked = |text: &str, host: &Accounts| {
+        let mut notes = crate::config::Notes::taking();
+        let parsed = crate::config::read_noting(text, Path::new("t.conf"), Path::new("/p"), &NO_FILES, &mut notes).unwrap();
+        check(&parsed.directives, Path::new("/p"), host, notes.into_vec()).0.map(|_| ()).map_err(|r| r.error)
+    };
+    assert_eq!(checked("user deploybot;\nevents { }\n", &Accounts(true)), Err("getpwnam(\"deploybot\") failed in t.conf:1".into()));
+    assert_eq!(checked("user www deploybot;\nevents { }\n", &Accounts(true)), Err("getgrnam(\"deploybot\") failed in t.conf:1".into()));
+    assert_eq!(checked("user www;\nevents { }\n", &Accounts(true)), Ok(()));
+    assert_eq!(checked("user deploybot;\nevents { }\n", &Accounts(false)), Ok(()));
+}

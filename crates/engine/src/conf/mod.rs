@@ -921,7 +921,7 @@ pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut
             "working_directory" if crate::nginx_version::since("1.31") => config.working_directory = Some(working_directory(b, d, prefix)?),
             "working_directory" => config.working_directory = Some(d.args[0].clone().into()),
             "env" => config.env.push(d.args[0].clone()),
-            "user" if b.analysis && b.host.asks_system() => {}
+            "user" if b.analysis && b.host.asks_system() => _ = user(b.host, d)?,
             "user" if b.analysis => b.note(&d.at, format!("not checked: user \"{}\" and group \"{}\" cannot be looked up here", d.args[0], d.args.get(1).unwrap_or(&d.args[0]))),
             "user" => config.user = Some(user(b.host, d)?),
             "error_log" => {
