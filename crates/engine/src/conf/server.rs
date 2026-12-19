@@ -142,7 +142,8 @@ impl Builder<'_> {
         let options = ssl::ServerOptions { verify: l.ssl_verify_client > 0, sessions: l.ssl_sessions.clone(), compress: l.ssl_certificate_compression, ciphers: l.ssl_ciphers.as_ref().map(|c| c.0.clone()), protocols: l.ssl_protocols, prefer: l.ssl_prefer_server_ciphers, curves: l.ssl_ecdh_curve.clone(), crl: l.ssl_crl.clone(), depth: l.ssl_verify_depth, ocsp: l.ssl_ocsp.map(|leaf| crate::tls::Ocsp { leaf, responder: l.ssl_ocsp_responder.clone(), cache: l.ssl_ocsp_cache.clone() }), ticket_keys: l.ssl_session_ticket_key.clone(), stapling: l.ssl_stapling.then(|| crate::tls::Stapling { verify: l.ssl_stapling_verify, responder: l.ssl_stapling_responder.clone(), file: l.ssl_stapling_file.clone() }), client_ca: l.ssl_client_certificate.clone() };
         let strict = !l.ssl_certificate.is_empty() || l.ssl_reject_handshake;
         if self.analysis && !self.loading {
-            if let Err(e) = conf_commands("ssl_conf_command", &l.ssl_conf_command, &mut { l.ssl_protocols }) { if strict && missing_ca.is_none() { return Err(e) } }
+            let commanded = conf_commands("ssl_conf_command", &l.ssl_conf_command, &mut { l.ssl_protocols });
+            if let Err(e) = &commanded { if strict && missing_ca.is_none() { return Err(e.clone()) } }
             use crate::tls_files::Kind;
             let given = |name: &str| block.iter().rfind(|d| d.name == name).map_or(at, |d| d.at.as_str()).to_string();
             let mut files = Vec::new();
@@ -163,6 +164,7 @@ impl Builder<'_> {
                 files.extend(l.ssl_dhparam.iter().map(|f| (Kind::Dhparam, f.clone(), given("ssl_dhparam"))));
                 files.extend(l.ssl_session_ticket_key.iter().map(|f| (Kind::TicketKey, f.clone(), self.block_end.clone())));
                 files.extend(l.ssl_stapling_file.iter().filter(|_| l.ssl_stapling).map(|f| (Kind::Stapling, f.clone(), given("ssl_stapling_file"))));
+                files.extend(commanded.iter().flat_map(|c| &c.files[0]).filter(|f| !f.to_string_lossy().contains('$')).map(|f| (Kind::ConfCertificate, f.clone(), given("ssl_conf_command"))));
             }
             if !self.host.files().complete() && !files.is_empty() {
                 let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), module: "", files, passwords: l.ssl_password_file.clone() };
@@ -220,7 +222,7 @@ impl Builder<'_> {
             let j = joined.get(&i).unwrap_or(d);
             if self.analysis && !self.loading {
                 let named = |name: &str| conf_command_file(name);
-                let file = if d.name.ends_with("ssl_conf_command") { d.args.get(1).filter(|_| named(&d.args[0])) } else { d.args.first().filter(|_| TLS_FILES.contains(&d.name.as_str()) && (self.host.files().complete() || !(ctx & (HTTP | SRV) != 0 && matches!(d.name.as_str(), "ssl_certificate" | "ssl_certificate_key" | "ssl_password_file" | "ssl_session_ticket_key" | "ssl_dhparam" | "ssl_stapling_file") || ssl::ssl_to(&d.name).is_some()))) };
+                let file = if d.name.ends_with("ssl_conf_command") { d.args.get(1).filter(|_| named(&d.args[0]) && (self.host.files().complete() || !(d.name == "ssl_conf_command" && ctx & (HTTP | SRV) != 0 && d.args[0].eq_ignore_ascii_case("Certificate")))) } else { d.args.first().filter(|_| TLS_FILES.contains(&d.name.as_str()) && (self.host.files().complete() || !(ctx & (HTTP | SRV) != 0 && matches!(d.name.as_str(), "ssl_certificate" | "ssl_certificate_key" | "ssl_password_file" | "ssl_session_ticket_key" | "ssl_dhparam" | "ssl_stapling_file") || ssl::ssl_to(&d.name).is_some()))) };
                 if let Some(file) = file.filter(|f| !f.contains('$')) { self.note(&d.at, format!("{} \"{file}\" not loaded", d.name)) }
             }
             let at = |e: String| crate::units::at(d, e);

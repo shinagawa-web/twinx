@@ -14,6 +14,7 @@ pub enum Kind {
     Client,
     Trusted,
     Crl,
+    ConfCertificate,
 }
 
 impl Kind {
@@ -28,6 +29,7 @@ impl Kind {
             Kind::Client => "ssl_client_certificate",
             Kind::Trusted => "ssl_trusted_certificate",
             Kind::Crl => "ssl_crl",
+            Kind::ConfCertificate => "ssl_conf_command",
         }
     }
 
@@ -101,6 +103,7 @@ impl Load {
             let given = match kind {
                 Kind::Certificate | Kind::Key => self.pem_file(*kind, path, files, &mut cert, lines.as_deref())?,
                 Kind::Client | Kind::Trusted | Kind::Crl => ca_file(*kind, path, files)?,
+                Kind::ConfCertificate => conf_file(path, files)?,
                 _ => read(*kind, path, at, files)?,
             };
             if !given { unread.push((format!("{}{}", self.module, kind.directive()), path.clone(), at.clone())) }
@@ -170,6 +173,24 @@ fn ca_file(kind: Kind, path: &Path, files: &dyn Files) -> Result<bool, String> {
         Some(e) => Err(e),
         None => Ok(true),
     }
+}
+
+fn conf_file(path: &Path, files: &dyn Files) -> Result<bool, String> {
+    match files.bytes(path, None) {
+        Ok(_) => Ok(true),
+        Err(e) if matches!(e, Unread::Open(2, _)) || e == Unread::NotGiven && files.whole() => Err(conf_certificate_missing(path)),
+        Err(_) => Ok(false),
+    }
+}
+
+pub fn conf_certificate_missing(path: &Path) -> String {
+    let p = path.display();
+    let queue = if since("1.25") {
+        format!("error:80000002:system library::No such file or directory:calling fopen({p}, r) error:10080002:BIO routines::system lib error:0A080002:SSL routines::system lib error:0A000180:SSL routines::bad value")
+    } else {
+        format!("error:02001002:system library:fopen:No such file or directory:fopen('{p}','r') error:20074002:BIO routines:file_ctrl:system lib error:140DC002:SSL routines:use_certificate_chain_file:system lib error:1414E180:SSL routines:SSL_CONF_cmd:bad value")
+    };
+    format!("SSL_CONF_cmd(\"Certificate\", \"{p}\") failed (SSL: {queue}:cmd=Certificate, value={p})")
 }
 
 fn read(kind: Kind, path: &Path, at: &str, files: &dyn Files) -> Result<bool, String> {
@@ -596,6 +617,14 @@ pAQeBBx1uRWWZdmD43mWIEL2M00IGEuEUJUGoPzsSAsE
         assert_eq!(read_at("1.25", Kind::Dhparam, None).unwrap_err(), "BIO_new_file(\"/c/f\") failed (SSL: error:80000002:system library::No such file or directory:calling fopen(/c/f, r) error:10000080:BIO routines::no such file)");
         assert_eq!(read_at("1.18", Kind::Stapling, None).unwrap_err(), "BIO_new_file(\"/c/f\") failed (SSL: error:02001002:system library:fopen:No such file or directory:fopen('/c/f','rb') error:2006D080:BIO routines:BIO_new_file:no such file)");
         assert_eq!(read_at("1.31", Kind::Stapling, None).unwrap_err(), "BIO_new_file(\"/c/f\") failed (SSL: error:80000002:system library::No such file or directory:calling fopen(/c/f, rb) error:10000080:BIO routines::no such file)");
+    }
+
+    #[test]
+    fn a_missing_conf_command_certificate_words_ssl_conf_cmd_per_minor() {
+        let files = Given(HashMap::new());
+        let load = Load { prefix: PathBuf::new(), module: "", files: vec![(Kind::ConfCertificate, PathBuf::from("/c/c.pem"), "t.conf:3".into())], passwords: None };
+        assert_eq!(at_nginx("1.24", || load.check(&files)).unwrap_err(), "SSL_CONF_cmd(\"Certificate\", \"/c/c.pem\") failed (SSL: error:02001002:system library:fopen:No such file or directory:fopen('/c/c.pem','r') error:20074002:BIO routines:file_ctrl:system lib error:140DC002:SSL routines:use_certificate_chain_file:system lib error:1414E180:SSL routines:SSL_CONF_cmd:bad value:cmd=Certificate, value=/c/c.pem)");
+        assert_eq!(at_nginx("1.25", || load.check(&files)).unwrap_err(), "SSL_CONF_cmd(\"Certificate\", \"/c/c.pem\") failed (SSL: error:80000002:system library::No such file or directory:calling fopen(/c/c.pem, r) error:10080002:BIO routines::system lib error:0A080002:SSL routines::system lib error:0A000180:SSL routines::bad value:cmd=Certificate, value=/c/c.pem)");
     }
 
     #[test]
