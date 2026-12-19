@@ -1,0 +1,10 @@
+conf = '''
+events { }
+http {
+    resolver unix:/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa;
+    server {
+        listen 8080;
+        return 204;
+    }
+}
+'''

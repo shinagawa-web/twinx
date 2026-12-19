@@ -26,6 +26,7 @@ impl Params {
                 valid = Some(Duration::from_secs(secs as u64));
                 continue;
             }
+            if let Some(e) = crate::addr::unix_error(a, false) { return Err(format!("{e} in resolver \"{a}\"")) }
             if let Some(e) = crate::addr::url_error(a, false, false) { return Err(format!("{e} in resolver \"{a}\"")) }
             let addr = match a.parse().or_else(|_| format!("{a}:53").parse()) {
                 Ok(addr) => addr,
@@ -65,5 +66,12 @@ mod tests {
         assert_eq!(parse(&["ipv4=off", "ipv4=on"]), Ok(vec![A, AAAA]));
         assert_eq!(parse(&["ipv6=x"]), Err("invalid parameter: ipv6=x".into()));
         assert_eq!(parse(&["ipv4=off", "ipv6=off"]), Err("\"ipv4\" and \"ipv6\" cannot both be \"off\"".into()));
+    }
+
+    #[test]
+    fn unix_paths_are_refused_as_nginx_refuses_them() {
+        let long = format!("unix:/{}", "a".repeat(107));
+        assert_eq!(checked(&["unix:".into()]).unwrap_err(), "no path in the unix domain socket in resolver \"unix:\"");
+        assert_eq!(checked(&[long.clone()]).unwrap_err(), format!("too long path in the unix domain socket in resolver \"{long}\""));
     }
 }
