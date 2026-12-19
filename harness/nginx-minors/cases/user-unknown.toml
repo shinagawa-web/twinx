@@ -1,3 +1,5 @@
+differs = ["1.18", "1.19", "1.20", "1.21", "1.22", "1.23", "1.24", "1.25", "1.26", "1.27", "1.28", "1.29", "1.30", "1.31"]
+reason = 'the WASM host cannot see the system users; twinx notes that user "deploybot" is not checked, the CLI check refuses as nginx does'
 conf = '''
 user deploybot;
 events { }
