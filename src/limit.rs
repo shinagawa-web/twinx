@@ -199,7 +199,7 @@ mod tests {
         assert_eq!(bad(&["$uri", "zone=x:1m", "rate=0r/s"]), "invalid rate \"rate=0r/s\" in t.conf:1");
         assert_eq!(bad(&["$uri", "zone=x:1m", "x"]), "invalid parameter \"x\" in t.conf:1");
         assert_eq!(bad(&["$uri", "rate=1r/s"]), "\"limit_req_zone\" must have \"zone\" parameter in t.conf:1");
-        assert_eq!(declare_plain(&[directive(&["$uri", "zone=x:1m"]), directive(&["$uri", "zone=x:1m"])], &crate::vars::Names::default(), 0, &mut skip).unwrap_err(), "duplicate zone \"x\" in t.conf:1");
+        assert_eq!(declare_plain(&[directive(&["$uri", "zone=x:1m"]), directive(&["$uri", "zone=x:1m"])], &crate::vars::Names::default(), 0, &mut skip).unwrap_err(), "limit_req_zone \"x\" is already bound to key \"$uri\" in t.conf:1");
     }
 
     #[test]
@@ -229,7 +229,7 @@ mod tests {
     fn zones_take_keys_of_any_kind_and_a_rejection_lets_go_of_what_was_held() {
         let zone = |name: &str, key: &str| Directive { name: "limit_conn_zone".into(), args: vec![key.into(), format!("zone={name}:64k")], block: None, at: "t.conf:1".into(), end: "t.conf:1".into() };
         let zones: Vec<Arc<ConnZone<Vec<u8>>>> = filled(|record| declare_conn_plain_with(&[zone("conn_with_a", "x"), zone("conn_with_b", "")], 32 << 10, Kind::StreamConn, |k| Ok(k.as_bytes().to_vec()), record));
-        assert_eq!(declare_conn_plain_with(&[zone("a", "x"), zone("a", "y")], 32 << 10, Kind::StreamConn, |k| Ok(k.to_string()), &mut skip).unwrap_err(), "duplicate zone \"a\" in t.conf:1");
+        assert_eq!(declare_conn_plain_with(&[zone("a", "x"), zone("a", "y")], 32 << 10, Kind::StreamConn, |k| Ok(k.to_string()), &mut skip).unwrap_err(), "limit_conn_zone \"a\" is already bound to key \"x\" in t.conf:1");
         let limit = |args: [&str; 2]| built_conn(&[conn_plain(&args.map(String::from), &[], |n| zones.iter().any(|z| z.name == n)).unwrap()], &zones).remove(0);
         let a = limit(["conn_with_a", "1"]);
         let empty = limit(["conn_with_b", "1"]);

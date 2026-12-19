@@ -49,8 +49,17 @@ impl ZoneLoad {
     }
 }
 
+fn redeclared(declared: &mut Vec<(String, u64, String)>, d: &Directive, name: &str, size: u64) -> Result<(), String> {
+    let Some((_, first, key)) = declared.iter().find(|z| z.0 == name) else {
+        declared.push((name.to_string(), size, d.args[0].clone()));
+        return Ok(())
+    };
+    let message = if size != *first { format!("the size {size} of shared memory zone \"{name}\" conflicts with already declared size {first}") } else { format!("{} \"{name}\" is already bound to key \"{key}\"", d.name) };
+    Err(crate::units::at(d, message))
+}
+
 pub fn declare_plain(block: &[Directive], names: &Names, min_size: u64, record: &mut dyn FnMut(ZoneLoad)) -> Result<Vec<ReqZonePlain>, String> {
-    let mut zones: Vec<ReqZonePlain> = Vec::new();
+    let (mut zones, mut declared): (Vec<ReqZonePlain>, Vec<(String, u64, String)>) = (Vec::new(), Vec::new());
     for d in block.iter().filter(|d| d.name == "limit_req_zone") {
         let (at, mut zone, mut rate) = (|e: String| crate::units::at(d, e), None, None);
         for a in &d.args[1..] {
@@ -63,7 +72,7 @@ pub fn declare_plain(block: &[Directive], names: &Names, min_size: u64, record: 
             }
         }
         let (name, size) = zone.ok_or_else(|| at("\"limit_req_zone\" must have \"zone\" parameter".into()))?;
-        if zones.iter().any(|z| z.name == name) { return Err(at(format!("duplicate zone \"{name}\""))) }
+        redeclared(&mut declared, d, &name, size)?;
         record(ZoneLoad { kind: Kind::Req, zone: name.clone(), size, at: d.at.clone() });
         zones.push(ReqZonePlain { name, key: Template::parse_in(names, &d.args[0]).map_err(at)?, rate: rate.unwrap_or(1000) });
     }
@@ -79,11 +88,11 @@ pub fn declare_conn_plain_with<K>(block: &[Directive], min_size: u64, kind: Kind
 }
 
 fn conn_zones<K>(block: &[Directive], min_size: u64, kind: Kind, key: impl Fn(&str) -> Result<K, String>, record: &mut dyn FnMut(ZoneLoad)) -> Result<Vec<ConnZonePlain<K>>, String> {
-    let mut zones: Vec<ConnZonePlain<K>> = Vec::new();
+    let (mut zones, mut declared): (Vec<ConnZonePlain<K>>, Vec<(String, u64, String)>) = (Vec::new(), Vec::new());
     for d in block.iter().filter(|d| d.name == "limit_conn_zone") {
         let (at, value) = (|e: String| crate::units::at(d, e), &d.args[1]);
         let (name, size) = value.strip_prefix("zone=").ok_or_else(|| format!("invalid parameter \"{value}\"")).and_then(|z| sized(value, z, min_size)).map_err(at)?;
-        if zones.iter().any(|z| z.name == name) { return Err(at(format!("duplicate zone \"{name}\""))) }
+        redeclared(&mut declared, d, &name, size)?;
         record(ZoneLoad { kind, zone: name.clone(), size, at: d.at.clone() });
         zones.push(ConnZonePlain { name, key: key(&d.args[0]).map_err(at)? });
     }

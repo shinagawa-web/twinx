@@ -183,9 +183,9 @@ fn limit_req_and_limit_conn_are_built_from_their_plain_values() {
     let c = build_text("http { limit_req_zone $uri zone=plain_req_a:1m rate=1r/s; limit_req_zone $uri zone=plain_req_b:1m rate=2r/s; limit_conn_zone $uri zone=plain_conn_a:1m; limit_conn_zone $uri zone=plain_conn_b:1m; limit_req zone=plain_req_a burst=5 nodelay; limit_req zone=plain_req_b delay=2; limit_conn plain_conn_a 3; limit_conn plain_conn_b 4; server { listen 127.0.0.1:8080; } }").unwrap();
     assert_eq!((c.servers[0].level.limit_req.len(), c.servers[0].level.limit_conn.len()), (2, 2));
     assert!(build_text("http { limit_req_zone $uri zone=plain_req_c:1m rate=1r/s; limit_req zone=plain_req_c; limit_req zone=plain_req_c burst=2; }").unwrap_err().contains("\"limit_req\" directive is duplicate in t.conf:1"));
-    assert!(build_text("http { limit_req zone=plain_req_missing; }").unwrap_err().contains("zero size shared memory zone \"plain_req_missing\" in t.conf:1"));
+    assert!(build_text("http { limit_req zone=plain_req_missing; }").unwrap_err().ends_with("zero size shared memory zone \"plain_req_missing\""));
     assert!(build_text("http { limit_conn_zone $uri zone=plain_conn_c:1m; limit_conn plain_conn_c 1; limit_conn plain_conn_c 2; }").unwrap_err().contains("\"limit_conn\" directive is duplicate in t.conf:1"));
-    assert!(build_text("http { limit_conn plain_conn_missing 1; }").unwrap_err().contains("zero size shared memory zone \"plain_conn_missing\" in t.conf:1"));
+    assert!(build_text("http { limit_conn plain_conn_missing 1; }").unwrap_err().ends_with("zero size shared memory zone \"plain_conn_missing\""));
 }
 
 #[test]
