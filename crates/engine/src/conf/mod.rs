@@ -1458,7 +1458,7 @@ pub fn text(t: &Template) -> Option<String> {
 }
 
 pub fn unresolved(name: &str, analysis: bool) -> Option<&str> {
-    (analysis && !name.is_empty() && name.parse::<IpAddr>().is_err() && name.parse::<u16>().is_err()).then_some(name)
+    (analysis && !name.is_empty() && crate::addr::ip_literal(name).is_none() && name.parse::<u16>().is_err()).then_some(name)
 }
 
 pub type Resolving = Option<(String, u16, Option<String>)>;

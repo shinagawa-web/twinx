@@ -112,7 +112,7 @@ pub fn listen_name(arg: &str) -> Option<&str> {
         _ => arg,
     };
     let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
-    (!host.is_empty() && host != "*" && host.parse::<IpAddr>().is_err()).then_some(host)
+    (!host.is_empty() && host != "*" && crate::addr::ip_literal(host).is_none()).then_some(host)
 }
 
 pub fn not_looked_up<'a>(host: &dyn Host, arg: &'a str) -> Option<&'a str> {

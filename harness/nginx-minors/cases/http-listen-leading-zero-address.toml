@@ -1,0 +1,9 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 127.0.0.1:8080;
+        listen 0127.0.0.1:8080;
+    }
+}
+'''

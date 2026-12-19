@@ -105,15 +105,19 @@ pub fn stand_in(host: &dyn Host, name: &str) -> Option<IpAddr> {
     name_stand_in(name)
 }
 
+pub fn ip_literal(name: &str) -> Option<IpAddr> {
+    crate::geo::inet_addr(name).map(|a| IpAddr::V4(a.into())).or_else(|| name.parse().ok())
+}
+
 pub fn name_stand_in(name: &str) -> Option<IpAddr> {
-    if name.is_empty() || name.contains([':', '/', ' ']) || name.parse::<IpAddr>().is_ok() { return None }
+    if name.is_empty() || name.contains([':', '/', ' ']) || ip_literal(name).is_some() { return None }
     let hash = name.bytes().fold(0x811c_9dc5_u32, |h, b| (h ^ u32::from(b.to_ascii_lowercase())).wrapping_mul(0x0100_0193));
     let [_, a, b, c] = hash.to_be_bytes();
     Some(IpAddr::from([0, a, b, c.max(1)]))
 }
 
 pub fn addresses(host: &dyn Host, name: &str, port: u16) -> Vec<SocketAddr> {
-    if let Ok(ip) = name.parse::<IpAddr>() { return vec![SocketAddr::new(ip, port)]; }
+    if let Some(ip) = ip_literal(name) { return vec![SocketAddr::new(ip, port)]; }
     let mut ips = host.addrinfo(name);
     ips.sort_by_key(|ip| ip.is_ipv6());
     ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect()
@@ -124,6 +128,7 @@ pub fn socket_addrs(host: &dyn Host, s: &str) -> std::io::Result<Vec<SocketAddr>
     let invalid = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, m.to_string());
     let (name, port) = s.rsplit_once(':').ok_or_else(|| invalid("invalid socket address"))?;
     let port = port.parse().map_err(|_| invalid("invalid port value"))?;
+    if let Some(ip) = ip_literal(name) { return Ok(vec![SocketAddr::new(ip, port)]) }
     if let Some(ip) = stand_in(host, name) { return Ok(vec![SocketAddr::new(ip, port)]) }
     host.resolve(name, port)
 }

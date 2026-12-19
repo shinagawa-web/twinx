@@ -630,3 +630,11 @@ fn offline_names_do_not_share_one_wildcard_address() {
     }
     assert_eq!(error("http { server { listen a.example:80; listen a.example:80; } }").map(|e| e.split(" in ").next().unwrap_or_default().to_string()), Some("a duplicate listen a.example:80".into()));
 }
+
+#[test]
+fn listen_reads_ipv4_parts_with_leading_zeros_as_decimal() {
+    let error = |text: &str| crate::report::check(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals).error.map(|e| e.message);
+    assert_eq!(error("events { } http { server { listen 127.0.0.1:8080; listen 0127.0.0.1:8080; } }"), Some("a duplicate listen 127.0.0.1:8080".into()));
+    assert_eq!(crate::addr::ip_literal("010.0.0.1"), Some(IpAddr::from([10, 0, 0, 1])));
+    assert_eq!(crate::addr::name_stand_in("010.0.0.1"), None);
+}
