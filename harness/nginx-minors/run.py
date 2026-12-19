@@ -35,11 +35,12 @@ def nginx_message(output):
 
 
 def nginx_warnings(output):
-    return [f"{m.group(1)} at line {m.group(2)}" if m.group(2) else m.group(1) for m in map(WARN.search, output.splitlines()) if m]
+    return sorted(f"{m.group(1)} at line {m.group(2)}" if m.group(2) else m.group(1) for m in map(WARN.search, output.splitlines()) if m)
 
 
 def twinx_warnings(answer):
-    return [f"{w['message']} at line {w['line']}" if w.get("line") else w["message"] for w in answer.get("warnings", [])]
+    said = [w for key in ("warnings", "ignored", "conflicts") for w in answer.get(key, [])]
+    return sorted(f"{w['message']} at line {w['line']}" if w.get("line") else w["message"] for w in said)
 
 
 def load(path):
