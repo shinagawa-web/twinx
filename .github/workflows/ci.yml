@@ -225,7 +225,6 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-      pull-requests: write
     env:
       BRANCH: ${{ github.event.pull_request.head.ref }}
       PR_HEAD: ${{ github.event.pull_request.head.sha }}
@@ -311,14 +310,3 @@ jobs:
             ${{ runner.temp }}/ci/out/verdict.json
             ${{ runner.temp }}/ci/out/comment.md
           if-no-files-found: ignore
-
-      - name: Comment the verdict on the pull request
-        if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository }}
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          comment="$RUNNER_TEMP/ci/out/comment.md"
-          [ -f "$comment" ] || { mkdir -p "$(dirname "$comment")"; printf '## ci: fail\n\nCI did not finish; see the workflow run.\n' > "$comment"; }
-          gh pr comment "$PR_NUMBER" --body-file "$comment"
