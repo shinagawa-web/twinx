@@ -995,13 +995,18 @@ pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut
     if !main.iter().any(|d| d.name == "events") { return Err("no \"events\" section in configuration".into()); }
     if config.user.is_none() && !b.analysis && b.host.root() { config.user = Some(default_user(b.host)?) }
     b.unused_zones_check()?;
-    let mut listening: Vec<Socket> = config.servers.iter().flat_map(|s| &s.listen).chain(b.streams.iter().flat_map(|s| &s.server.listen)).cloned().chain(b.mails.iter().flat_map(|s| &s.server.listen).map(|a| Socket::Inet(*a))).collect();
-    listening.sort();
-    listening.dedup();
-    let mut udp: Vec<Socket> = b.streams.iter().flat_map(|s| &s.server.udp_listen).cloned().collect();
-    udp.sort();
-    udp.dedup();
-    listening.extend(udp);
+    let modules: [Vec<Socket>; 4] = [
+        config.servers.iter().flat_map(|s| &s.listen).cloned().collect(),
+        b.streams.iter().flat_map(|s| &s.server.listen).cloned().collect(),
+        b.streams.iter().flat_map(|s| &s.server.udp_listen).cloned().collect(),
+        b.mails.iter().flat_map(|s| &s.server.listen).map(|a| Socket::Inet(*a)).collect(),
+    ];
+    let mut listening: Vec<Socket> = Vec::new();
+    for mut sockets in modules {
+        sockets.sort();
+        sockets.dedup();
+        listening.extend(sockets);
+    }
     if b.analysis && !b.host.asks_system() { listening.retain(|s| !matches!(s, Socket::Inet(SocketAddr::V4(a)) if a.ip().octets()[0] == 0 && !a.ip().is_unspecified())) }
     if config.connections < listening.len() as u64 + 1 { return Err(format!("{} worker_connections are not enough for {} listening sockets", config.connections, listening.len())); }
     config.temp_paths = std::mem::take(&mut b.temp_paths).into_iter().map(|t| t.0).collect();

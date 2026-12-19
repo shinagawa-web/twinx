@@ -1,0 +1,18 @@
+conf = '''
+events {
+    worker_connections 2;
+}
+mail {
+    auth_http 127.0.0.1:1;
+    server {
+        listen 127.0.0.1:2525;
+        protocol smtp;
+    }
+}
+stream {
+    server {
+        listen 127.0.0.1:2525;
+        return ok;
+    }
+}
+'''
