@@ -862,7 +862,7 @@ fn read_in(main: &[Directive], prefix: &Path, host: &dyn Host, kept: Option<&mut
 }
 
 pub fn inheritable(main: &[Directive]) -> Result<bool, String> {
-    main.iter().find(|d| d.name == "ssl_object_cache_inheritable" && !d.args.is_empty()).map_or(Ok(true), |d| flag(d).map_err(|e| format!("{e} in {}", d.at)))
+    main.iter().find(|d| d.name == "ssl_object_cache_inheritable" && !d.args.is_empty()).map_or(Ok(true), |d| flag(d).map_err(|e| crate::units::at(d, e)))
 }
 
 fn working_directory(b: &Builder<'_>, d: &Directive, prefix: &Path) -> Result<PathBuf, String> {
@@ -893,7 +893,7 @@ pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut
         }
         once(&main[..i], d)?;
         match d.name.as_str() {
-            "daemon" => config.daemon = flag(d).map_err(|e| format!("{e} in {}", d.at))?,
+            "daemon" => config.daemon = flag(d).map_err(|e| crate::units::at(d, e))?,
             "pid" => config.pid = b.path(&d.args[0]),
             "worker_rlimit_core" => config.rlimit_core = Some(size(&d.args[0]).map_err(|_| format!("\"worker_rlimit_core\" directive invalid value in {}", d.at))?),
             "worker_priority" => {
@@ -901,11 +901,11 @@ pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut
                 let n: i32 = digits.parse().ok().filter(|_| digits.bytes().all(|b| b.is_ascii_digit())).ok_or_else(|| format!("\"worker_priority\" directive invalid number in {}", d.at))?;
                 config.priority = if minus { -n } else { n };
             }
-            "master_process" => config.master_process = flag(d).map_err(|e| format!("{e} in {}", d.at))?,
+            "master_process" => config.master_process = flag(d).map_err(|e| crate::units::at(d, e))?,
             "lock_file" => config.lock_file = b.path(&d.args[0]),
             "debug_points" if ["stop", "abort"].iter().any(|v| v.eq_ignore_ascii_case(&d.args[0])) => {}
             "debug_points" => return Err(format!("invalid value \"{}\" in {}", d.args[0], d.at)),
-            "pcre_jit" => _ = flag(d).map_err(|e| format!("{e} in {}", d.at))?,
+            "pcre_jit" => _ = flag(d).map_err(|e| crate::units::at(d, e))?,
             "worker_rlimit_nofile" => config.rlimit_nofile = Some(crate::units::num(&d.args[0]).map_err(|()| format!("\"{}\" directive invalid number in {}", d.name, d.at))?),
             "worker_processes" if d.args[0] == "auto" => config.workers = b.host.cpus(),
             "worker_processes" => config.workers = d.args[0].parse::<u32>().map_err(|_| format!("invalid value \"{}\" in \"worker_processes\" directive in {}", d.args[0], d.at))? as usize,
@@ -915,9 +915,9 @@ pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut
                 config.cpu_affinity = Some((auto, masks));
             }
             "load_module" => load_module(b.host.files(), &main[..i], d, prefix, &mut b.journal, b.analysis)?,
-            "quic_bpf" => config.quic_bpf = flag(d).map_err(|e| format!("{e} in {}", d.at))?,
+            "quic_bpf" => config.quic_bpf = flag(d).map_err(|e| crate::units::at(d, e))?,
             "timer_resolution" => config.timer_resolution = millis(&d.args[0]).map_err(|e| format!("\"timer_resolution\" directive {e} in {}", d.at))?,
-            "worker_shutdown_timeout" => config.shutdown_timeout = Some(millis(&d.args[0]).map_err(|e| format!("{e} in {}", d.at))?),
+            "worker_shutdown_timeout" => config.shutdown_timeout = Some(millis(&d.args[0]).map_err(|e| crate::units::at(d, e))?),
             "working_directory" if crate::nginx_version::since("1.31") => config.working_directory = Some(working_directory(b, d, prefix)?),
             "working_directory" => config.working_directory = Some(d.args[0].clone().into()),
             "env" => config.env.push(d.args[0].clone()),
@@ -936,7 +936,7 @@ pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut
                         let n = Some(&e.args[0]).filter(|v| v.bytes().all(|c| c.is_ascii_digit())).and_then(|v| v.parse().ok());
                         config.connections = n.filter(|&n: &u64| n <= i64::MAX as u64).ok_or_else(|| format!("invalid number \"{}\" in {}", e.args[0], e.at))?;
                     }
-                    "multi_accept" | "accept_mutex" => { flag(e).map_err(|m| format!("{m} in {}", e.at))?; }
+                    "multi_accept" | "accept_mutex" => { flag(e).map_err(|m| crate::units::at(e, m))?; }
                     "accept_mutex_delay" => { millis(&e.args[0]).map_err(|m| format!("\"{}\" directive {m} in {}", e.name, e.at))?; }
                     "epoll_events" | "worker_aio_requests" => if !atoi(&e.args[0]) {
                         return Err(format!("\"{}\" directive invalid number in {}", e.name, e.at))

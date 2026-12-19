@@ -531,3 +531,16 @@ fn stream_listen_ssl_is_checked_per_server_before_1_25() {
     assert_eq!(with(at_minor("1.24"), || checked_alone(plain).0.err()), None);
     assert!(with(at_minor("1.25"), || checked_alone(plain).0.err()).is_some());
 }
+
+#[test]
+fn a_bad_size_or_time_value_names_the_directive_as_nginx_does() {
+    let http = |line: &str| format!("events {{}} http {{ server {{ listen 8080; {line} }} }}");
+    let error = |conf: &str| checked_alone(conf).0.err();
+    let invalid = |name: &str| Some(format!("\"{name}\" directive invalid value in t.conf:1"));
+    assert_eq!(error(&http("client_max_body_size 10q;")), invalid("client_max_body_size"));
+    assert_eq!(error(&http("client_body_buffer_size 1g;")), invalid("client_body_buffer_size"));
+    assert_eq!(error(&http("send_timeout 1.5s;")), invalid("send_timeout"));
+    assert_eq!(error(&http("keepalive_timeout 1x;")), invalid("keepalive_timeout"));
+    assert_eq!(error("events {} stream { server { listen 9000; proxy_timeout 1.5s; proxy_pass 127.0.0.1:1; } }"), invalid("proxy_timeout"));
+    assert_eq!(error("events {} mail { server { listen 2525; protocol smtp; smtp_client_buffer 4q; } }"), invalid("smtp_client_buffer"));
+}

@@ -155,7 +155,7 @@ pub fn add_header(names: &crate::vars::Names, args: &[String], at: &str) -> Resu
 
 impl Builder<'_> {
     pub fn deprecated_ssl(&mut self, d: &Directive) -> Result<bool, String> {
-        let at = |e: String| format!("{e} in {}", d.at);
+        let at = |e: String| crate::units::at(d, e);
         let on = flag(d).map_err(at)?;
         self.obsolete.push(at("the \"ssl\" directive is deprecated, use the \"listen ... ssl\" directive instead".into()));
         match on {
@@ -167,7 +167,7 @@ impl Builder<'_> {
 
     pub fn http_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
         let Pending { headers, trailers, browser, .. } = p;
-        let at = |e: String| format!("{e} in {}", d.at);
+        let at = |e: String| crate::units::at(d, e);
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));
         match d.name.as_str() {
             "ssl" => { self.deprecated_ssl(d)?; }

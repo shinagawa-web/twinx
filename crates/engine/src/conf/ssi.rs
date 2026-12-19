@@ -21,7 +21,7 @@ pub const SSI_NOTES: &[(&str, &str, &str)] = &[
 
 impl Builder<'_> {
     pub fn ssi_directive(&mut self, block: &[Directive], i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, _p: &mut Pending) -> Result<bool, String> {
-        let at = |e: String| format!("{e} in {}", d.at);
+        let at = |e: String| crate::units::at(d, e);
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));
         match d.name.as_str() {
             "ssi" => {

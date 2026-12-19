@@ -15,7 +15,7 @@ impl Builder<'_> {
             if self.upstream_names.contains_key(&d.args[0].to_ascii_lowercase()) { return Err(format!("duplicate upstream \"{}\" in {}", d.args[0], d.at)); }
             block.iter().enumerate().try_for_each(|(i, s)| self.check(s, UPS).and_then(|()| once(&block[..i], s)))?;
             for s in block.iter().filter(|s| s.name == "resolver" || s.name == "resolver_timeout") {
-                if s.name == "resolver" { self.resolver_noting(&s.args, &s.at).map_err(|e| format!("{e} in {}", s.at))?; } else { millis(&s.args[0]).map_err(|e| format!("{e} in {}", s.at))?; }
+                if s.name == "resolver" { self.resolver_noting(&s.args, &s.at).map_err(|e| crate::units::at(s, e))?; } else { millis(&s.args[0]).map_err(|e| crate::units::at(s, e))?; }
             }
             self.obsolete.extend(super::upstream::balancing_redefined(block, false));
             let mut notes = self.notes();
@@ -38,9 +38,9 @@ impl Builder<'_> {
                 let Some(zone) = block.iter().rfind(|z| z.name == "zone") else { return Err(format!("resolving names at run time requires upstream \"{}\" in {} to be in shared memory", d.args[0], d.at)) };
                 let resolver = block.iter().rfind(|r| r.name == "resolver").or_else(|| http.iter().rfind(|r| r.name == "resolver")).filter(|r| r.args != ["off"]);
                 let timeout = block.iter().rfind(|r| r.name == "resolver_timeout").or_else(|| http.iter().rfind(|r| r.name == "resolver_timeout"));
-                let timeout = timeout.map_or(Ok(Duration::from_secs(30)), |t| millis(&t.args[0]).map_err(|m| format!("{m} in {}", t.at)))?;
+                let timeout = timeout.map_or(Ok(Duration::from_secs(30)), |t| millis(&t.args[0]).map_err(|m| crate::units::at(t, m)))?;
                 let Some(resolver) = resolver else { return Err(format!("no resolver defined to resolve names at run time in upstream \"{}\" in {}", d.args[0], d.at)) };
-                plain.resolver = Some((self.resolver(resolver).map_err(|m| format!("{m} in {}", resolver.at))?, timeout));
+                plain.resolver = Some((self.resolver(resolver).map_err(|m| crate::units::at(resolver, m))?, timeout));
                 remembering.push((d.args[0].clone(), zone.args[0].clone()));
             }
             if let Some((_, again)) = sticky.get(1) { return Err(format!("\"sticky\" directive is duplicate in {again}")) }
@@ -82,7 +82,7 @@ impl Builder<'_> {
         }
         for d in block.iter().filter(|d| ["proxy_cache_path", "fastcgi_cache_path", "scgi_cache_path", "uwsgi_cache_path"].contains(&d.name.as_str())) {
             self.check(d, HTTP)?;
-            let ((name, size), levels, inactive, limits, manager) = cache_path(self.host, &d.args[1..]).map_err(|e| format!("{e} in {}", d.at))?;
+            let ((name, size), levels, inactive, limits, manager) = cache_path(self.host, &d.args[1..]).map_err(|e| crate::units::at(d, e))?;
             let path = self.path(d.args[0].strip_suffix('/').unwrap_or(&d.args[0]));
             if let Some((_, first)) = cache_paths.iter().find(|p| p.0 == path) { return Err(format!("the same path name \"{}\" used in {first} and in {}", path.display(), d.at)); }
             let tag = cache_tag(&d.name);

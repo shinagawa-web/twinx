@@ -13,7 +13,7 @@ pub const FILTER_DIRECTIVES: &[Spec] = &[
 impl Builder<'_> {
     pub fn filter_directive(&mut self, block: &[Directive], i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
         let Pending { subs, .. } = p;
-        let at = |e: String| format!("{e} in {}", d.at);
+        let at = |e: String| crate::units::at(d, e);
         match d.name.as_str() {
             "add_before_body" | "add_after_body" => level.addition[usize::from(d.name == "add_after_body")] = d.args[0].clone(),
             "addition_types" | "sub_filter_types" => {

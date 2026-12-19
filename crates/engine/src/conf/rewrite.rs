@@ -28,7 +28,7 @@ pub fn set(b: &Builder<'_>, args: &[String], at: &str) -> Result<ReadOp, String>
 impl Builder<'_> {
     pub fn rewrite_directive<'d>(&mut self, _block: &[Directive], _i: usize, d: &'d Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending<'d>) -> Result<bool, String> {
         let Pending { ifs, .. } = p;
-        let at = |e: String| format!("{e} in {}", d.at);
+        let at = |e: String| crate::units::at(d, e);
         match d.name.as_str() {
             "return" => level.script.push(ret(&self.names, &d.args).map(|(code, text)| ReadOp::Return(code, text, d.at.clone())).map_err(at)?),
             "rewrite" => level.script.push(rewrite(&self.names, &d.args).map(|rw| ReadOp::Rewrite(Rewrite { written: Written { value: d.args.join(" "), at: d.at.clone() }, ..rw })).map_err(at)?),

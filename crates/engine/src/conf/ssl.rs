@@ -253,7 +253,7 @@ impl Builder<'_> {
 
     pub fn ssl_directive(&mut self, block: &[Directive], i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
         let Pending { certs, commands, ticket_keys, own_tls, own_commands, .. } = p;
-        let at = |e: String| format!("{e} in {}", d.at);
+        let at = |e: String| crate::units::at(d, e);
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));
         match d.name.as_str() {
             "ssl_certificate" | "ssl_certificate_key" => {

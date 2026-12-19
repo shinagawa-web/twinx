@@ -354,7 +354,7 @@ fn worker_connections() {
 #[test]
 fn worker_shutdown_timeout() {
     assert_eq!(build_text("worker_shutdown_timeout 10ms; http { }").unwrap().shutdown_timeout, Some(Duration::from_millis(10)));
-    assert_eq!(build_text("worker_shutdown_timeout x;").unwrap_err(), "invalid value in t.conf:1");
+    assert_eq!(build_text("worker_shutdown_timeout x;").unwrap_err(), "\"worker_shutdown_timeout\" directive invalid value in t.conf:1");
 }
 
 #[test]

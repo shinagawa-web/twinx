@@ -320,7 +320,7 @@ fn pass_to(host: &dyn Host, arg: &str) -> Option<Socket> {
 }
 
 pub fn stream_level_plain(host: &dyn Host, p: &mut StreamLevel, d: &Directive, maps: &[String], obsolete: &mut Vec<String>, notes: &mut crate::config::Notes) -> Result<bool, String> {
-    let at = |m: String| format!("{m} in {}", d.at);
+    let at = |m: String| crate::units::at(d, m);
     match d.name.as_str() {
         "pass" if !d.args[0].contains('$') && url_error(&d.args[0], false, false).is_some() => {
             let e = url_error(&d.args[0], false, false).unwrap_or_default();
@@ -431,7 +431,7 @@ pub fn stream_server(host: &dyn Host, d: &Directive, defaults: &HashSet<Socket>,
         crate::listen::listen_url(&e.args[0]).map_err(|m| format!("{m} in {}", e.at))?;
         let addr = match Socket::unix(&e.args[0]) {
             Some(socket) => socket,
-            None => listen_addr(host, &e.args[0], analysis, 0).map_err(|m| format!("{m} in {}", e.at))?.into(),
+            None => listen_addr(host, &e.args[0], analysis, 0).map_err(|m| crate::units::at(e, m))?.into(),
         };
         let allowed: Vec<&str> = ["udp", "bind", "backlog=", "rcvbuf=", "sndbuf=", "ipv6only=", "reuseport", "ssl", "so_keepalive=", "proxy_protocol"].into_iter()
             .chain(since("1.21").then_some("fastopen="))
@@ -465,7 +465,7 @@ pub fn stream_server(host: &dyn Host, d: &Directive, defaults: &HashSet<Socket>,
         let protocols = u8::from(has("proxy_protocol")) | (u8::from(has("ssl")) << 1);
         let given = listened.entry(socket).or_default();
         given.set |= set;
-        obsolete.extend(given.protocols(shown(host, &e.args[0], &addr), protocols, set).filter(|_| since("1.25")).map(|w| format!("{w} in {}", e.at)));
+        obsolete.extend(given.protocols(shown(host, &e.args[0], &addr), protocols, set).filter(|_| since("1.25")).map(|w| crate::units::at(e, w)));
     }
     if !inner.iter().any(|e| e.name == "listen") { return Err(format!("no \"listen\" is defined for server in {}", d.at)) }
     Ok(server)
@@ -497,7 +497,7 @@ pub fn stream_upstream_block(host: &dyn Host, d: &Directive, names: &[String], z
         if e.name == "resolver" || e.name == "resolver_timeout" {
             check_directive(e, SUPS)?;
             once(&inner[..i], e)?;
-            let at = |m: String| format!("{m} in {}", e.at);
+            let at = |m: String| crate::units::at(e, m);
             if e.name == "resolver_timeout" { upstream.resolver_timeout = Some(millis(&e.args[0]).map_err(at)?) } else { resolver(e).map_err(at)? }
             continue
         }
@@ -694,10 +694,10 @@ impl Builder<'_> {
                 if plain.zone.is_none() { return Err(format!("resolving names at run time requires upstream \"{}\" in {} to be in shared memory", d.args[0], d.at)) }
                 let resolver = match resolver {
                     Some(r) => Some(r),
-                    None => block.iter().rfind(|r| r.name == "resolver" && r.args != ["off"]).map(|r| self.resolver(r).map_err(|m| format!("{m} in {}", r.at))).transpose()?,
+                    None => block.iter().rfind(|r| r.name == "resolver" && r.args != ["off"]).map(|r| self.resolver(r).map_err(|m| crate::units::at(r, m))).transpose()?,
                 };
                 let mut resolver_timeout = plain.resolver_timeout.unwrap_or(Duration::from_secs(30));
-                if let Some(t) = block.iter().rfind(|r| r.name == "resolver_timeout").filter(|_| plain.resolver_timeout.is_none()) { resolver_timeout = millis(&t.args[0]).map_err(|m| format!("{m} in {}", t.at))? }
+                if let Some(t) = block.iter().rfind(|r| r.name == "resolver_timeout").filter(|_| plain.resolver_timeout.is_none()) { resolver_timeout = millis(&t.args[0]).map_err(|m| crate::units::at(t, m))? }
                 let Some(resolver) = resolver else { return Err(format!("no resolver defined to resolve names at run time in upstream \"{}\" in {}", d.args[0], d.at)) };
                 plain.resolver = Some((resolver, resolver_timeout));
             }
@@ -868,7 +868,7 @@ impl Builder<'_> {
             let read = stream_level_plain(self.host, &mut p, d, &self.stream_maps, &mut self.obsolete, &mut notes);
             self.keep(notes);
             if read? { continue }
-            let at = |m: String| format!("{m} in {}", d.at);
+            let at = |m: String| crate::units::at(d, m);
             match d.name.as_str() {
                 "proxy_pass" if d.args[0].contains('$') => match crate::piece::template_with(&d.args[0], &self.stream_maps) {
                     Ok(pieces) => p.pass_var = Some(pieces),
@@ -1074,7 +1074,7 @@ impl Builder<'_> {
     }
 
     pub fn session_cache(&mut self, d: &Directive) -> Result<(bool, u64, Option<String>), String> {
-        let at = |m: String| format!("{m} in {}", d.at);
+        let at = |m: String| crate::units::at(d, m);
         if let Some(a) = d.args.iter().find(|a| !(["off", "none", "builtin"].contains(&a.as_str()) || a.strip_prefix("builtin:").is_some_and(atoi) || a.starts_with("shared:") && a.matches(':').count() == 2)) { return Err(at(format!("invalid session cache \"{a}\""))); }
         let mut zone = None;
         for (a, (name, n)) in d.args.iter().filter_map(|a| Some((a, a.strip_prefix("shared:")?.split_once(':')?))) {

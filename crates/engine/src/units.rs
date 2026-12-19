@@ -15,7 +15,11 @@ pub fn offset(s: &str) -> Result<u64, String> {
 pub fn scaled(s: &str, units: &[(&str, u64)]) -> Result<u64, String> {
     let (digits, unit) = s.find(|c: char| !c.is_ascii_digit()).map_or((s, ""), |i| s.split_at(i));
     let scale = units.iter().find(|u| u.0 == unit);
-    digits.parse::<u64>().ok().zip(scale).and_then(|(n, (_, scale))| n.checked_mul(*scale)).filter(|&n| n <= i64::MAX as u64).ok_or_else(|| format!("\"{s}\" is invalid"))
+    digits.parse::<u64>().ok().zip(scale).and_then(|(n, (_, scale))| n.checked_mul(*scale)).filter(|&n| n <= i64::MAX as u64).ok_or_else(|| "invalid value".to_string())
+}
+
+pub fn at(d: &Directive, e: String) -> String {
+    if e == "invalid value" { format!("\"{}\" directive invalid value in {}", d.name, d.at) } else { format!("{e} in {}", d.at) }
 }
 
 pub fn flag(d: &Directive) -> Result<bool, String> {

@@ -6,8 +6,8 @@ fn mail_buffers_and_the_auth_http_timeout_are_inherited_by_servers() {
     let options = |s: &Arc<crate::mail::Server>| (s.imap_client_buffer, s.proxy_buffer, s.auth_http_timeout.as_millis());
     assert_eq!(built.mail.iter().map(options).collect::<Vec<_>>(), [(64, 4096, 1000), (8192, 1024, 500)]);
     for (conf, err) in [
-        ("imap_client_buffer x;", "invalid value in t.conf:1"),
-        ("proxy_buffer x;", "invalid value in t.conf:1"),
+        ("imap_client_buffer x;", "\"imap_client_buffer\" directive invalid value in t.conf:1"),
+        ("proxy_buffer x;", "\"proxy_buffer\" directive invalid value in t.conf:1"),
         ("proxy_buffer 1k; proxy_buffer 1k;", "\"proxy_buffer\" directive is duplicate in t.conf:1"),
     ] {
         assert_eq!(build_text(&format!("mail {{ auth_http 127.0.0.1:80; server {{ listen 127.0.0.1:143; {conf} }} }}")).unwrap_err(), err, "{conf}");
@@ -57,7 +57,7 @@ fn mail_servers_are_refused_as_nginx_refuses_them() {
     assert_eq!(built.mail.iter().map(|s| s.client_buffer).collect::<Vec<_>>(), [1024, 128]);
     let built = build_text("mail { auth_http 127.0.0.1:80; smtp_greeting_delay 500ms; server { listen 127.0.0.1:25; } server { listen 127.0.0.1:26; protocol smtp; smtp_greeting_delay 0; } }").unwrap();
     assert_eq!(built.mail.iter().map(|s| s.greeting_delay.as_millis()).collect::<Vec<_>>(), [500, 0]);
-    assert_eq!(err("mail { auth_http 127.0.0.1:80; smtp_client_buffer x; }"), "invalid value in t.conf:1");
+    assert_eq!(err("mail { auth_http 127.0.0.1:80; smtp_client_buffer x; }"), "\"smtp_client_buffer\" directive invalid value in t.conf:1");
     assert_eq!(err("mail { auth_http 127.0.0.1:80; proxy_smtp_auth maybe; }"), "invalid value \"maybe\" in \"proxy_smtp_auth\" directive, it must be \"on\" or \"off\" in t.conf:1");
 }
 

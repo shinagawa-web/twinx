@@ -13,7 +13,7 @@ pub const QUIC_DIRECTIVES: &[Spec] = &[
 
 impl Builder<'_> {
     pub fn quic_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, _p: &mut Pending) -> Result<bool, String> {
-        let at = |e: String| format!("{e} in {}", d.at);
+        let at = |e: String| crate::units::at(d, e);
         match d.name.as_str() {
             "quic_retry" => level.quic_retry = flag(d).map_err(at)?,
             "http3" => level.http3 = flag(d).map_err(at)?,

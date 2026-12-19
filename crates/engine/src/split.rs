@@ -51,7 +51,7 @@ pub fn read(d: &Directive) -> Result<(String, Parts), String> {
 
 pub fn define(names: &crate::vars::Names, declared: Declared) -> Result<(), String> {
     for (d, slot, parts) in declared {
-        let source = Template::parse_in(names, &d.args[0]).map_err(|e| format!("{e} in {}", d.at))?;
+        let source = Template::parse_in(names, &d.args[0]).map_err(|e| crate::units::at(d, e))?;
         let _ = slot.set(Split { source, parts });
     }
     Ok(())

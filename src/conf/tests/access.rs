@@ -5,14 +5,14 @@ fn limit_rate_values() {
     let c = build_text("http { limit_rate 12k; server { limit_rate_after $arg_a; } }").unwrap();
     let level = &c.servers[0].level;
     assert_eq!((level.limit_rate.0.len(), level.limit_rate_after.0.len()), (1, 1));
-    assert_eq!(build_text("http { limit_rate 1x; }").unwrap_err(), "\"1x\" is invalid in t.conf:1");
+    assert_eq!(build_text("http { limit_rate 1x; }").unwrap_err(), "\"limit_rate\" directive invalid value in t.conf:1");
     let c = build_text("http { proxy_method POST; server { location / { } } }").unwrap();
     assert_eq!(c.servers[0].locations[0].level.proxy_method.as_ref().map(|m| m.0.len()), Some(1));
     let c = build_text("http { proxy_set_body \"a $arg_b\"; server { location / { } } }").unwrap();
     assert_eq!(c.servers[0].locations[0].level.proxy_set_body.as_ref().map(|b| b.0.len()), Some(2));
     let c = build_text("http { proxy_limit_rate $upstream_http_x_rate; server { proxy_limit_rate 8k; } }").unwrap();
     assert_eq!(c.servers[0].level.proxy_limit_rate.0.len(), 1);
-    assert_eq!(build_text("http { proxy_limit_rate 1x; }").unwrap_err(), "\"1x\" is invalid in t.conf:1");
+    assert_eq!(build_text("http { proxy_limit_rate 1x; }").unwrap_err(), "\"proxy_limit_rate\" directive invalid value in t.conf:1");
     let c = build_text("http { proxy_pass_request_body off; server { proxy_pass_request_headers off; } }").unwrap();
     assert_eq!((c.servers[0].level.proxy_pass_request_headers, c.servers[0].level.proxy_pass_request_body), (false, false));
     let c = build_text("http { proxy_next_upstream http_404; server { proxy_next_upstream error off; } server { } }").unwrap();

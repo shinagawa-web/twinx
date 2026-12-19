@@ -176,7 +176,7 @@ impl Builder<'_> {
 
     fn cache_zone_check(&mut self, d: &Directive, ctx: u16) -> Result<(), String> {
         let (directive, a) = (&d.name, &d.args[0]);
-        if self.template(a).map_err(|e| format!("{e} in {}", d.at))?.fixed().is_none() || a == "off" { return Ok(()) }
+        if self.template(a).map_err(|e| crate::units::at(d, e))?.fixed().is_none() || a == "off" { return Ok(()) }
         match self.zones.get(a) {
             None if ctx == HTTP => {
                 self.unknown_zones.push(UnknownZone { id: std::ptr::from_ref(d) as usize, directive: directive.clone(), name: a.clone(), at: d.at.clone() });
@@ -211,7 +211,7 @@ impl Builder<'_> {
     }
 
     pub fn cache_directive(&mut self, block: &[Directive], _i: usize, d: &Directive, ctx: u16, level: &mut ReadLevel, _p: &mut Pending) -> Result<bool, String> {
-        let at = |e: String| format!("{e} in {}", d.at);
+        let at = |e: String| crate::units::at(d, e);
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));
         match d.name.as_str() {
             "open_log_file_cache" => level.open_log_file_cache = log_cache_params(&d.args).map_err(at)?.map(|params| (std::ptr::from_ref(d) as usize, params)),
@@ -231,7 +231,7 @@ impl Builder<'_> {
                 *match d.name.as_str() { "proxy_cache" => &mut level.proxy_cache_name, "scgi_cache" => &mut level.scgi_cache_name, "uwsgi_cache" => &mut level.uwsgi_cache_name, _ => &mut level.fastcgi_cache_name } = Some((std::ptr::from_ref(d) as usize, d.args[0].clone()));
             }
             "proxy_cache_valid" | "fastcgi_cache_valid" | "scgi_cache_valid" | "uwsgi_cache_valid" => {
-                let valid = block.iter().filter(|v| v.name == d.name).map(|v| seconds(&v.args[v.args.len() - 1]).and_then(|t| crate::cache::valid(&v.args[..v.args.len() - 1], t)).map_err(|e| format!("{e} in {}", v.at)));
+                let valid = block.iter().filter(|v| v.name == d.name).map(|v| seconds(&v.args[v.args.len() - 1]).and_then(|t| crate::cache::valid(&v.args[..v.args.len() - 1], t)).map_err(|e| crate::units::at(v, e)));
                 let valid = valid.collect::<Result<Vec<_>, _>>()?.concat();
                 match d.name.as_str() { "proxy_cache_valid" => level.proxy_cache_valid = valid, "scgi_cache_valid" => level.scgi_cache_valid = valid, "uwsgi_cache_valid" => level.uwsgi_cache_valid = valid, _ => level.fastcgi_cache_valid = valid }
             }
@@ -248,7 +248,7 @@ impl Builder<'_> {
             }
             "proxy_no_cache" | "proxy_cache_bypass" | "fastcgi_no_cache" | "fastcgi_cache_bypass" | "scgi_no_cache" | "scgi_cache_bypass" | "uwsgi_no_cache" | "uwsgi_cache_bypass" => {
                 let names = &self.names;
-                let all = block.iter().filter(|v| v.name == d.name).flat_map(|v| v.args.iter().map(move |a| Template::parse_in(names, a).map_err(|e| format!("{e} in {}", v.at))));
+                let all = block.iter().filter(|v| v.name == d.name).flat_map(|v| v.args.iter().map(move |a| Template::parse_in(names, a).map_err(|e| crate::units::at(v, e))));
                 *match d.name.as_str() { "proxy_no_cache" => &mut level.proxy_no_cache, "proxy_cache_bypass" => &mut level.proxy_cache_bypass, "fastcgi_no_cache" => &mut level.fastcgi_no_cache, "scgi_no_cache" => &mut level.scgi_no_cache, "scgi_cache_bypass" => &mut level.scgi_cache_bypass, "uwsgi_no_cache" => &mut level.uwsgi_no_cache, "uwsgi_cache_bypass" => &mut level.uwsgi_cache_bypass, _ => &mut level.fastcgi_cache_bypass } = all.collect::<Result<_, _>>()?;
             }
             "proxy_cache_key" => level.proxy_cache_key = Some(self.template(&d.args[0]).map_err(at)?),
