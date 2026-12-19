@@ -1012,7 +1012,7 @@ mod tests {
         let text = "events { } http {\nmore_set_headers \"X: y\";\nserver {\nlisten 127.0.0.1:8080;\nmodsecurity on;\nlocation / {\ncontent_by_lua_block { ngx.say(\"}\") }\naccess_by_lua_file x.lua;\n}\nlocation /p { proxy_pass http://late.invalid; }\n}\n}\n";
         assert_eq!(
             checked(text),
-            answer("null", concat!(
+            answer(r#"{"message":"unknown directive \"more_set_headers\"","file":"t.conf","line":2}"#, concat!(
                 r#"{"message":"unknown directive \"more_set_headers\", perhaps from a third-party module","file":"t.conf","line":2},"#,
                 r#"{"message":"unknown directive \"modsecurity\", perhaps from a third-party module","file":"t.conf","line":5},"#,
                 r#"{"message":"\"content_by_lua_block\" is Lua (lua-nginx-module), which twinx does not run","file":"t.conf","line":7},"#,
@@ -1114,7 +1114,7 @@ mod tests {
     #[test]
     fn deep_nesting_and_multiplied_includes_are_errors() {
         let nested = |n: usize| format!("{}{}", "a {\n".repeat(n), "}\n".repeat(n));
-        assert!(checked(&format!("events {{ }}\n{}", nested(MAX_NESTED))).starts_with(r#"{"error":null"#));
+        assert!(checked(&format!("events {{ }}\n{}", nested(MAX_NESTED))).starts_with(r#"{"error":{"message":"unknown directive \"a\"","file":"t.conf","line":2}"#));
         let deep = r#"{"error":{"message":"blocks are nested too deeply to be read here""#;
         for n in [MAX_NESTED + 1, 100_000] { assert!(checked(&nested(n)).starts_with(deep)); }
         let halves = object(&[("m".into(), "a {\n".repeat(MAX_NESTED - 1) + "include b;\n" + &"}\n".repeat(MAX_NESTED - 1)), ("b".into(), nested(2))]);
