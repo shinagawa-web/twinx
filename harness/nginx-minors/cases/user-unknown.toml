@@ -1,0 +1,9 @@
+conf = '''
+user deploybot;
+events { }
+http {
+    server {
+        listen 8080;
+    }
+}
+'''

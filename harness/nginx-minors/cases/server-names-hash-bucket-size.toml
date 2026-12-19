@@ -1,0 +1,11 @@
+conf = '''
+events { }
+http {
+    server_names_hash_bucket_size 32;
+    server {
+        listen 8080;
+        server_name staging-customer-portal-eu-west-1.internal.example-company.com;
+        return 200 "ok";
+    }
+}
+'''

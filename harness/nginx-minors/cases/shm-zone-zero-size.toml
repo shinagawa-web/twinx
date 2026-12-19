@@ -1,0 +1,11 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        location /api/ {
+            limit_req zone=api burst=5 nodelay;
+        }
+    }
+}
+'''
