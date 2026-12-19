@@ -8,12 +8,12 @@ use Test::More;
 BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
-use Test::Nginx;
+use Test::Nginx qw/ :DEFAULT :gzip /;
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http proxy slice map/)->plan(11);
+my $t = Test::Nginx->new()->has(qw/http proxy slice map gzip/)->plan(11);
 
 $t->write_file_expand('nginx.conf', <<'END');
 
