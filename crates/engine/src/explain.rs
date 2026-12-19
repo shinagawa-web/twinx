@@ -57,6 +57,7 @@ pub struct Chosen<'a> {
     pub adds_slash: bool,
     pub uri: String,
     pub predicates: Vec<&'a ReadLocation>,
+    pub status: Option<u16>,
 }
 
 pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>, u16>, String> {
@@ -74,7 +75,8 @@ pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>
     let predicates = tried.into_inner().into_iter().map(|i| &server.locations[i]).collect();
     let location = found_location.map(|i| &server.locations[i]);
     let level = location.map_or(&server.level, |l| route::limited(&l.level, &method).unwrap_or(&l.level));
-    Ok(Ok(Chosen { on, server, named: found.map(|f| f.1), location, level, adds_slash, uri, predicates }))
+    let status = location.filter(|l| l.level.internal && server.level.script.is_empty()).map(|_| 404);
+    Ok(Ok(Chosen { on, server, named: found.map(|f| f.1), location, level, adds_slash, uri, predicates, status }))
 }
 
 impl Chosen<'_> {
@@ -128,7 +130,7 @@ impl Chosen<'_> {
         let l = self.level;
         let mut out: Vec<Setting> = self.predicates.iter().map(|l| Setting { name: "location", value: l.path.clone(), at: Some(l.at.clone()) }).collect();
         out.extend(script(&self.server.level));
-        if self.adds_slash { return out }
+        if self.adds_slash || self.status.is_some() { return out }
         if self.location.is_some() { out.extend(script(l)) }
         out.extend(l.try_files.iter().map(|t| Setting { name: "try_files", value: t.written.clone(), at: Some(t.at.clone()) }));
         let passes = l.proxy_id.is_some() || l.fastcgi_id.is_some() || l.memcached_id.is_some();
@@ -217,5 +219,14 @@ mod tests {
         let a = accepted("server { listen 80; location /p/ { rewrite ^ /x; proxy_pass http://127.0.0.1:81; } }");
         let to = |target: &str| { let c = choose(&a.config, &ask("a", "GET", target)).unwrap().ok().unwrap(); (c.adds_slash, c.location.is_some(), c.not_evaluated().len()) };
         assert_eq!([to("/p"), to("/p/"), to("/q")], [(true, true, 0), (false, true, 1), (false, false, 0)]);
+    }
+
+    #[test]
+    fn says_404_for_a_client_request_to_an_internal_location() {
+        let a = accepted("server { listen 80; location /i/ { internal; try_files $uri =404; } location /p { internal; } location / { } }");
+        let to = |target: &str| { let c = choose(&a.config, &ask("a", "GET", target)).unwrap().ok().unwrap(); (c.status, c.not_evaluated().len()) };
+        assert_eq!([to("/i/x"), to("/p"), to("/x")], [(Some(404), 0), (Some(404), 0), (None, 0)]);
+        let rewritten = accepted("server { listen 80; rewrite ^/o /i/x; location /i/ { internal; } }");
+        assert_eq!(choose(&rewritten.config, &ask("a", "GET", "/i/x")).unwrap().ok().unwrap().status, None);
     }
 }

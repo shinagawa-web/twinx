@@ -33,6 +33,11 @@ new location line when a rewrite searches the location again:
   rewrite FILE:LINE URI -> NEWURI (last|break|redirect|permanent|no flag)
   return FILE:LINE STATUS[ TEXT]
 
+When the location has internal and the client's request was not rewritten,
+nginx answers 404 there:
+
+  internal status=404
+
 then, when the location has try_files, what it does: the URI of the first
 file that exists, with its path, or its last argument, the fallback, a URI
 searched as a new location line says, or a status. Files are looked for under
@@ -246,6 +251,7 @@ pub fn explain(Accepted { config, passes }: &Accepted, ask: &Ask) -> Result<Vec<
     let mut tried = false;
     'search: loop {
         while let (Some(l), false) = (location, ended) {
+            if l.level.internal && !to.internal() { lines.push("internal status=404".into()); ended = true; break }
             let limited = route::limited(&l.level, &to.method);
             if let Some((_, _, w)) = &l.level.limit_except {
                 lines.push(format!("limit_except {} ({}) {}", w.at, w.value, if limited.is_some() { "applies" } else { "not applied" }));
@@ -688,6 +694,14 @@ mod tests {
         let limited = "server { listen 127.0.0.1:8080;\nlocation /a/ {\nrewrite ^/a/(.*)$ /b/$1 last;\n}\nlocation /b/ {\n}\nlocation ~ ^/b/(a+)+\\1$ {\n}\n}";
         let bad = format!("{}!", "a".repeat(60));
         assert_eq!(explained(limited, "GET", &format!("http://a:8080/a/{bad}"), &[]).last().unwrap(), &format!("pcre2_match() failed: -47 on \"/b/{bad}\" using \"^/b/(a+)+\\1$\" status=500"));
+    }
+
+    #[test]
+    fn answers_404_when_a_client_request_reaches_an_internal_location() {
+        let conf = "server { listen 127.0.0.1:8080;\nlocation /i/ {\ninternal;\nproxy_pass http://127.0.0.1:9000;\n}\nlocation /a/ {\nrewrite ^/a/(.*)$ /i/$1 last;\n}\n}";
+        assert_eq!(script_of(conf, "http://a:8080/i/z"), ["location t:4 /i/"]);
+        assert!(explained(conf, "GET", "http://a:8080/i/z", &[]).contains(&"internal status=404".to_string()));
+        assert_eq!(script_of(conf, "http://a:8080/a/z"), ["location t:8 /a/", "rewrite t:9 /a/z -> /i/z (last)", "location t:4 /i/", "upstream t:6 http://127.0.0.1:9000", "uri t:6 /i/z"]);
     }
 
     #[test]

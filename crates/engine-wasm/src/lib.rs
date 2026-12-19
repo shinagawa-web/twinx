@@ -655,7 +655,7 @@ pub fn explain_json(files_json: &str, main: &str, request_json: &str) -> String 
         Ok(Ok(c)) => {
             let open = c.not_evaluated();
             let addresses = accepted.config.servers.iter().flat_map(|s| &s.listen).any(|a| a.is_stand_in() && a != c.on && matches!(a, Socket::Inet(a) if a.port() == ask.port));
-            answer(None, &notes, None, &chosen_json(&c), &open, unread || addresses || !open.is_empty())
+            answer(None, &notes, c.status, &chosen_json(&c), &open, unread || addresses || !open.is_empty())
         }
     }
 }
