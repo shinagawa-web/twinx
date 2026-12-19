@@ -168,6 +168,15 @@ fn engine_key(name: &str, files: &dyn Files) -> Result<bool, String> {
 }
 
 fn store_key(name: &str, files: &dyn Files) -> Result<bool, String> {
+    let uri = &name["store:".len()..];
+    if let Some((scheme, rest)) = uri.split_once(':') && !scheme.is_empty() && !scheme.eq_ignore_ascii_case("file") {
+        match files.bytes(Path::new(&format!("/usr/lib/{}-linux-gnu/ossl-modules/{scheme}.so", std::env::consts::ARCH)), Some(0)) {
+            Err(e) if matches!(e, Unread::Open(2, _)) || e == Unread::NotGiven && files.whole() => {}
+            _ => return Ok(true),
+        }
+        let stat = if rest.starts_with("//") { String::new() } else { format!("error:80000002:system library::No such file or directory:calling stat({uri}) ") };
+        return Err(format!("cannot load certificate key \"{name}\": OSSL_STORE_open() failed (SSL: {stat}error:1608010C:STORE routines::unsupported:No store loader found. For standard store loaders you need at least one of the default or base providers available. Did you forget to load them? Info: Global default library context, Scheme ({scheme} : 0), Properties (<null>))"));
+    }
     let Some(file) = name.strip_prefix("store:file:") else { return Ok(true) };
     match files.bytes(Path::new(file), None) {
         Ok(bytes) if blocks(&bytes).iter().any(|(label, _)| label.ends_with("PRIVATE KEY")) => Ok(true),
@@ -613,10 +622,20 @@ pAQeBBx1uRWWZdmD43mWIEL2M00IGEuEUJUGoPzsSAsE
     }
 
     #[test]
+    fn store_keys_with_a_scheme_but_file_have_no_loader() {
+        let files = Given(HashMap::new());
+        let pkcs11 = Given(HashMap::from([(PathBuf::from(format!("/usr/lib/{}-linux-gnu/ossl-modules/pkcs11.so", std::env::consts::ARCH)), Vec::new())]));
+        assert_eq!(store_key("store:pkcs11:object=k", &pkcs11), Ok(true));
+        assert_eq!(store_key("store:nosuch:key0", &files).unwrap_err(), "cannot load certificate key \"store:nosuch:key0\": OSSL_STORE_open() failed (SSL: error:80000002:system library::No such file or directory:calling stat(nosuch:key0) error:1608010C:STORE routines::unsupported:No store loader found. For standard store loaders you need at least one of the default or base providers available. Did you forget to load them? Info: Global default library context, Scheme (nosuch : 0), Properties (<null>))");
+        assert_eq!(store_key("store:pkcs11://k", &files).unwrap_err(), "cannot load certificate key \"store:pkcs11://k\": OSSL_STORE_open() failed (SSL: error:1608010C:STORE routines::unsupported:No store loader found. For standard store loaders you need at least one of the default or base providers available. Did you forget to load them? Info: Global default library context, Scheme (pkcs11 : 0), Properties (<null>))");
+        assert_eq!(store_key("store:FILE:/c/k.pem", &files), Ok(true));
+    }
+
+    #[test]
     fn store_file_keys_need_the_file_and_a_key_in_it() {
         let files = Given([(PathBuf::from("/c/k.pem"), KEY.as_bytes().to_vec()), (PathBuf::from("/c/c.pem"), CERT.as_bytes().to_vec())].into_iter().collect());
         assert_eq!(store_key("store:file:/c/k.pem", &files), Ok(true));
-        assert_eq!(store_key("store:pkcs11:object=k", &files), Ok(true));
+        assert_eq!(store_key("store:/c/k.pem", &files), Ok(true));
         assert_eq!(store_key("store:file:/c/c.pem", &files).unwrap_err(), "cannot load certificate key \"store:file:/c/c.pem\": OSSL_STORE_load() failed");
         assert_eq!(store_key("store:file:/c/none.pem", &files).unwrap_err(), "cannot load certificate key \"store:file:/c/none.pem\": OSSL_STORE_open() failed (SSL: error:80000002:system library::No such file or directory:calling stat(file:/c/none.pem) error:80000002:system library::No such file or directory:calling stat(/c/none.pem))");
     }
