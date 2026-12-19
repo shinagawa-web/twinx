@@ -226,11 +226,11 @@ mod tests {
             ("http {\nserver {\nlisten 80;\nlocation / {\naccess_log a.log m;\n}\n}\nlog_format M '$status';\n}", "unknown log format \"m\"", 5),
             ("http {\nserver {\nlisten 80;\naccess_log a.log m;\n}\ninclude formats.conf;\n}", "unknown log format \"m\"", 4),
             ("stream {\nserver {\nlisten 9000;\nreturn a;\naccess_log a.log m;\n}\nlog_format m '$status';\n}", "unknown log format \"m\"", 5),
-            ("stream {\ninclude missing.conf;\nupstream u {\n}\n}", "no servers are inside upstream", 3),
+            ("stream {\ninclude missing.conf;\nupstream u {\n}\n}", "no servers are inside upstream", 4),
             ("stream {\nserver {\nlisten 9000;\nproxy_pass nosuch;\n}\n}", "no port in upstream \"nosuch\"", 4),
             ("http {\nserver {\nlisten 443 ssl;\nlisten 443 quic;\n}\n}", NO_CERTIFICATE, 2),
             ("stream {\nserver {\nlisten 443 ssl;\nlisten 443 udp;\nreturn a;\n}\n}", NO_CERTIFICATE, 2),
-            ("http {\ninclude missing.conf;\nupstream u {\n}\n}", "no servers are inside upstream", 3),
+            ("http {\ninclude missing.conf;\nupstream u {\n}\n}", "no servers are inside upstream", 4),
             ("http {\ninclude missing.conf;\nupstream u {\nserver 127.0.0.1:1 backup;\n}\n}", "no servers in upstream \"u\"", 3),
             ("http {\nserver {\nlisten 80;\nproxy_cache z;\nlocation / {\ninclude missing.conf;\n}\n}\n}", "\"proxy_cache\" zone \"z\" is unknown", 4),
         ] {

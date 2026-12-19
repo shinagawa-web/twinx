@@ -1072,6 +1072,16 @@ mod tests {
     }
 
     #[test]
+    fn ticket_key_errors_name_the_closing_line_of_the_http_or_mail_block() {
+        let http = r#"{"nginx.conf":"events {}\nhttp {\nserver {\nlisten 443 ssl;\nssl_certificate a.crt;\nssl_certificate_key a.key;\nssl_session_ticket_key t.key;\n}\n}\n","t.key":"short"}"#;
+        let mail = r#"{"nginx.conf":"events {}\nmail {\nserver {\nlisten 993 ssl;\nprotocol imap;\nauth_http 127.0.0.1:9000;\nssl_certificate a.crt;\nssl_certificate_key a.key;\nssl_session_ticket_key t.key;\n}\n}\n","t.key":"short"}"#;
+        for (files, line) in [(http, 9), (mail, 11)] {
+            let said = at_nginx(Some("1.30"), check_failed, || check_json_with(files, "nginx.conf", false));
+            assert!(said.contains(&format!(r#"must be 48 or 80 bytes","file":"nginx.conf","line":{line}}}"#)), "{said}");
+        }
+    }
+
+    #[test]
     fn stream_certificates_are_read_without_listen_ssl_from_1_25() {
         let conf = |listen: &str| format!(r#"{{"nginx.conf":"events {{}}\nstream {{\nserver {{\nlisten {listen};\nssl_certificate a.crt;\nssl_certificate_key a.key;\nproxy_pass 127.0.0.1:9001;\n}}\n}}\n"}}"#);
         let at = |minor: &str, listen: &str| at_nginx(Some(minor), check_failed, || check_json_with(&conf(listen), "nginx.conf", true));
