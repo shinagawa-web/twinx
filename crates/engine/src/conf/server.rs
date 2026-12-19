@@ -46,8 +46,8 @@ impl Builder<'_> {
                     if d.args[1..].iter().any(|a| a == "proxy_protocol") { s.proxy_protocol.extend_from_slice(&addrs); }
                     if d.args[1..].iter().any(|a| a == "reuseport") { s.reuseport.extend(addrs.iter().map(|a| (a.clone(), quic))); }
                     if default { s.defaults.extend_from_slice(&addrs); s.defaults_at.extend(addrs.iter().map(|a| (a.clone(), d.at.clone()))); }
-                    for a in d.args[1..].iter().filter_map(|a| a.strip_prefix("backlog=")) {
-                        let n = a.parse::<i32>().ok().filter(|n| *n != 0).ok_or_else(|| format!("invalid backlog \"{a}\" in {}", d.at))?;
+                    for (arg, a) in d.args[1..].iter().filter_map(|arg| arg.strip_prefix("backlog=").map(|a| (arg, a))) {
+                        let n = a.parse::<i32>().ok().filter(|n| *n != 0 && atoi(a)).ok_or_else(|| format!("invalid backlog \"{arg}\" in {}", d.at))?;
                         s.backlogs.extend(addrs.iter().map(|addr| (addr.clone(), n)));
                     }
                     let buffer = |name: &str| d.args[1..].iter().rev().find_map(|a| a.strip_prefix(name)).and_then(|v| size(v).ok());

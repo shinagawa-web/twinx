@@ -466,6 +466,10 @@ mod tests {
         assert_eq!(checked_at("1.24", &stream("setfib=1")).error, Some(said("the invalid \"setfib=1\" parameter", "/c/t.conf", 3)));
         assert_eq!(checked_at("1.25", &stream("setfib=1")).error, Some(said("invalid parameter \"setfib=1\"", "/c/t.conf", 3)));
         assert_eq!(checked_at("1.25", "server {\nlisten 127.0.0.1:8080 setfib=1;\n}\n").error, Some(said("invalid parameter \"setfib=1\"", "/c/t.conf", 2)));
+        for minor in ["1.18", "1.30"] {
+            assert_eq!(checked_at(minor, "server {\nlisten 127.0.0.1:8080 backlog=0;\n}\n").error, Some(said("invalid backlog \"backlog=0\"", "/c/t.conf", 2)));
+            assert_eq!(checked_at(minor, &stream("backlog=0")).error, Some(said("invalid backlog \"backlog=0\"", "/c/t.conf", 3)));
+        }
         let udp = stream("udp backlog=5 fastopen=5");
         assert_eq!(checked_at("1.24", &udp).error, Some(said("\"listen\" directive \"backlog\" parameter is incompatible with \"udp\"", "/c/t.conf", 3)));
         assert_eq!(checked_at("1.25", &udp).error, Some(said("\"listen\" directive \"fastopen\" parameter is incompatible with \"udp\"", "/c/t.conf", 3)));
