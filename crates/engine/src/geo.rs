@@ -368,11 +368,15 @@ pub fn forwarded(addr: u128, xff: &str, proxies: &[Net], recursive: bool) -> u12
 pub fn forwarded_from(mut ip: IpAddr, mut xff: &str, proxies: &[Net], recursive: bool) -> Option<IpAddr> {
     let mut found = None;
     while proxies.iter().any(|p| p.matches(mapped(ip))) {
-        let list = xff.trim_end_matches([' ', ',']);
-        let (head, last) = list.rfind([' ', ',']).map_or(("", list), |i| (&list[..i], &list[i + 1..]));
+        let sep = |c: &u8| *c == b' ' || *c == b',';
+        let bytes = xff.as_bytes();
+        let end = bytes.len() - bytes.iter().skip(1).rev().take_while(|c| sep(c)).count();
+        let list = &xff[..end];
+        let split = list.as_bytes().iter().skip(1).rposition(sep).map(|i| i + 1);
+        let (head, last) = split.map_or(("", list), |i| (&list[..i], &list[i + 1..]));
         let Some(next) = parse_addr_port(last).map(|a| a.ip()).filter(|a| !stand_in(*a)) else { break };
         (ip, found) = (next, Some(next));
-        if !recursive || head.is_empty() { break }
+        if !recursive || split.is_none() { break }
         xff = head;
     }
     found

@@ -212,6 +212,14 @@ mod tests {
     }
 
     #[test]
+    fn a_forwarded_list_never_splits_at_its_first_character() {
+        let proxies = [net("127.0.0.1").unwrap()];
+        let (lo, b) = (ip("127.0.0.1").unwrap(), ip("10.0.0.9").unwrap());
+        assert_eq!([forwarded(lo, ",10.0.0.9", &proxies, false), forwarded(lo, " 10.0.0.9", &proxies, true), forwarded(lo, ",10.0.0.9,", &proxies, false)], [lo, lo, lo]);
+        assert_eq!([forwarded(lo, "x,10.0.0.9", &proxies, false), forwarded(lo, "127.0.0.1,,10.0.0.9", &proxies, true), forwarded(lo, ",127.0.0.1", &proxies, true)], [b, b, lo]);
+    }
+
+    #[test]
     fn forwarded_addresses_trust_proxies_of_the_client_family_only() {
         let (lo, six, b) = (ip("127.0.0.1").unwrap(), ip("::1").unwrap(), ip("10.0.0.1").unwrap());
         for p in ["::/0", "::ffff:127.0.0.0/104", "::ffff:0:0/96"] {
