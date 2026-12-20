@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       files:
-        description: "judged or pending files to run instead of the extra ones, separated by spaces"
+        description: "judged or pending files (names or paths) to run instead of the extra ones, separated by spaces"
         required: false
         default: ""
 
@@ -36,10 +36,10 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/nginx-extra"
           mapfile -t files < <(python3 -I -c '
-          import sys
+          import os, sys
           sys.path.insert(0, sys.argv[1])
           import run_tests
-          print("\n".join(sys.argv[2].split() or run_tests.extra_run_files()))' "$PWD/harness" "$FILES")
+          print("\n".join([os.path.basename(f) for f in sys.argv[2].split()] or run_tests.extra_run_files()))' "$PWD/harness" "$FILES")
           [ "${#files[@]}" -gt 0 ] || { echo "no extra tests to run" >&2; exit 1; }
           python3 harness/run_tests.py --nginx --out "$RUNNER_TEMP/nginx-extra/results.json" "${files[@]}"
 
