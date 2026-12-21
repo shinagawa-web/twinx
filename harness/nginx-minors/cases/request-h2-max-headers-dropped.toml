@@ -1,0 +1,68 @@
+conf = '''
+events { }
+http {
+    max_headers 3;
+    server {
+        listen 8080 http2 default_server;
+        return 200 "default";
+    }
+    server {
+        listen 8080 http2;
+        server_name underscores;
+        underscores_in_headers on;
+        return 200 "underscores $http_x_d";
+    }
+    server {
+        listen 8080 http2;
+        server_name keep;
+        ignore_invalid_headers off;
+        return 200 "keep";
+    }
+}
+'''
+
+[[request]]
+path = "/"
+version = "2"
+headers = { X-A = "1", X-B = "1", X-C = "1", X_D = "1", "x.e" = "1" }
+
+[[request]]
+path = "/"
+version = "2"
+headers = { X_D = "1", "x.e" = "1", X-A = "1", X-B = "1", X-C = "1", X-F = "1" }
+
+[[request]]
+path = "/"
+version = "2"
+host = "underscores"
+headers = { X-A = "1", X-B = "1", X_D = "1", "x.e" = "1" }
+
+[[request]]
+path = "/"
+version = "2"
+host = "underscores"
+headers = { X-A = "1", X-B = "1", X-C = "1", X_D = "1" }
+
+[[request]]
+path = "/"
+version = "2"
+host = "keep"
+headers = { X-A = "1", X-B = "1", "x.e" = "1" }
+
+[[request]]
+path = "/"
+version = "2"
+host = "keep"
+headers = { X-A = "1", X-B = "1", X-C = "1", "x.e" = "1" }
+
+[[request]]
+path = "/"
+version = "2"
+host = false
+headers = { X_D = "1", Host = "underscores", X-A = "1", X-B = "1" }
+
+[[request]]
+path = "/"
+version = "2"
+host = false
+headers = { Host = "underscores", X_D = "1", X-A = "1", X-B = "1" }

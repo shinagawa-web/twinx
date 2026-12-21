@@ -63,7 +63,7 @@ assert.deepEqual(engine.parse({ "nginx.conf": "http {\n" }, "nginx.conf").error,
   line: 2,
 });
 
-const clean = { error: null, notes: [], warnings: [], ignored: [], conflicts: [], advice: [], start: [{ message: "start worker processes", file: null, line: null }], refused: false, wrapped: false };
+const clean = { error: null, notes: [], warnings: [], ignored: [], conflicts: [], advice: [], start: ["using the \"epoll\" event method", "nginx/1.30.6", "start worker processes", "start worker process <pid>"].map((message) => ({ message, file: null, line: null })), refused: false, wrapped: false };
 assert.deepEqual(engine.check({ "t.conf": "events { }\nhttp {\nproxy_timeout 1s;\n}" }, "t.conf"), {
   ...clean,
   error: { message: "\"proxy_timeout\" directive is not allowed here", file: "t.conf", line: 3 },
@@ -136,6 +136,13 @@ const tooMany = { message: "open() \"nginx.conf\" failed (24: Too many open file
 assert.deepEqual(engine.parse(looping, "nginx.conf"), { error: tooMany });
 assert.deepEqual(engine.check(looping, "nginx.conf"), { ...clean, error: tooMany, start: [], refused: true });
 assert.deepEqual(engine.check({ "nginx.conf": "events { }\n" }, "nginx.conf"), clean);
+
+const geo = { "nginx.conf": "events { }\nhttp { geo $g { ranges; include r.conf; } }\n", "r.conf": "10.0.0.0-10.0.0.255 a;\n", "r.conf.bin": "" };
+const timed = (mtimes) => JSON.stringify(engine.check(geo, "nginx.conf", undefined, true, { mtimes }));
+assert.equal(timed(null), JSON.stringify(engine.check(geo, "nginx.conf", undefined, true)));
+assert.ok(timed({ "r.conf": 1000, "r.conf.bin": 999 }).includes("stale binary geo range base"));
+assert.ok(timed({ "r.conf": 1000, "r.conf.bin": 1001 }).includes("incompatible binary geo range base"));
+assert.match(timed({ "r.conf": 1.5 }), /host must be an object/);
 
 const directives = engine.directives();
 const contexts = (name, module) => directives.find((d) => d.name === name && d.module === module).contexts;

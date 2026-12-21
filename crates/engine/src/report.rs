@@ -56,20 +56,32 @@ pub struct Analysis<T> {
 }
 
 pub fn check(text: &[u8], file: &Path, files: &impl Files, host: &dyn Host) -> Report {
-    reported(analyze(text, file, files, host, |main, dir, host, notes| starting(conf::check(main, dir, host, notes), main)), file)
+    reported(analyze(text, file, files, host, |main, dir, host, notes| starting(conf::check(main, dir, host, notes), main, host)), file)
 }
 
 pub fn check_loading(text: &[u8], file: &Path, files: &impl Files, host: &dyn Host, tls: conf::journal::TlsLoader<'_>) -> Report {
-    reported(analyze(text, file, files, host, |main, dir, host, notes| starting(conf::check_loading(main, dir, host, notes, tls), main)), file)
+    reported(analyze(text, file, files, host, |main, dir, host, notes| starting(conf::check_loading(main, dir, host, notes, tls), main, host)), file)
 }
 
-fn starting((answer, notes): (Result<conf::Checked, Refused>, Vec<Note>), main: &[Directive]) -> (Result<(conf::Checked, Vec<String>), Refused>, Vec<Note>) {
-    (answer.map(|c| (c, start(main))), notes)
+fn starting((answer, notes): (Result<conf::Checked, Refused>, Vec<Note>), main: &[Directive], host: &dyn Host) -> (Result<(conf::Checked, Vec<String>), Refused>, Vec<Note>) {
+    (answer.map(|c| (c, start(main, host))), notes)
 }
 
-pub fn start(main: &[Directive]) -> Vec<String> {
-    let master = main.iter().rfind(|d| d.name == "master_process").is_none_or(|d| !d.args.first().is_some_and(|a| a.eq_ignore_ascii_case("off")));
-    if master { vec!["start worker processes".to_string()] } else { Vec::new() }
+const MAX_PROCESSES: usize = 1024;
+
+pub fn start(main: &[Directive], host: &dyn Host) -> Vec<String> {
+    let value = |name: &str| main.iter().rfind(|d| d.name == name).and_then(|d| d.args.first()).map(String::as_str);
+    let method = main.iter().filter(|d| d.name == "events").flat_map(|d| d.block.iter().flatten()).rfind(|d| d.name == "use").and_then(|d| d.args.first()).map_or("epoll", String::as_str);
+    let mut lines = vec![format!("using the \"{method}\" event method"), format!("nginx/{}", crate::nginx_version::chosen().tag.trim_start_matches("release-"))];
+    if value("master_process").is_some_and(|v| v.eq_ignore_ascii_case("off")) { return lines }
+    let workers = match value("worker_processes") {
+        None => 1,
+        Some("auto") => host.cpus(),
+        Some(n) => n.parse().unwrap_or(MAX_PROCESSES),
+    };
+    lines.push("start worker processes".to_string());
+    lines.extend(std::iter::repeat_n("start worker process <pid>".to_string(), workers.min(MAX_PROCESSES)));
+    lines
 }
 
 fn reported(analysis: Analysis<(conf::Checked, Vec<String>)>, file: &Path) -> Report {
@@ -155,11 +167,11 @@ mod tests {
     use crate::conf::tests::Literals;
     use crate::config::tests::Mem;
 
-    struct Holding<'a>(&'a Mem);
+    struct Holding<'a>(&'a Mem, usize);
 
     impl crate::host::Host for Holding<'_> {
         fn root(&self) -> bool { Literals.root() }
-        fn cpus(&self) -> usize { Literals.cpus() }
+        fn cpus(&self) -> usize { self.1 }
         fn page_size(&self) -> u64 { Literals.page_size() }
         fn cacheline(&self) -> u64 { Literals.cacheline() }
         fn hostname(&self) -> Option<String> { Literals.hostname() }
@@ -173,7 +185,7 @@ mod tests {
 
     fn checked(text: &str, files: Vec<(&'static str, &'static str)>) -> Report {
         let files = Mem(files);
-        check(text.as_bytes(), Path::new("/c/t.conf"), &files, &Holding(&files))
+        check(text.as_bytes(), Path::new("/c/t.conf"), &files, &Holding(&files, Literals.cpus()))
     }
 
     fn said(message: &str, file: &str, line: u64) -> Said {
@@ -183,7 +195,7 @@ mod tests {
     #[test]
     fn a_file_without_http_or_events_is_read_as_an_http_block() {
         let site = "server {\nlisten 127.0.0.1:8080;\n}\n";
-        let clean = Report { included: 0, wrapped: Some("http"), error: None, notes: Vec::new(), ignored: Vec::new(), warnings: Vec::new(), conflicts: Vec::new(), advice: Vec::new(), start: vec![Said::from("start worker processes".to_string())], refused: false };
+        let clean = Report { included: 0, wrapped: Some("http"), error: None, notes: Vec::new(), ignored: Vec::new(), warnings: Vec::new(), conflicts: Vec::new(), advice: Vec::new(), start: started("1.30.6", 1), refused: false };
         assert_eq!(checked(site, Vec::new()), clean);
         assert_eq!(checked("events { }\nhttp {\ninclude a.conf;\n}\n", vec![("/c/a.conf", site)]), Report { included: 1, wrapped: None, ..clean });
         let refused = checked("server {\nlisten 127.0.0.1:8080;\n}\nproxy_timeout 1s;\n", Vec::new());
@@ -475,15 +487,42 @@ mod tests {
         assert!(!report.refused);
     }
 
+    fn started(version: &str, workers: usize) -> Vec<Said> {
+        let mut lines = vec!["using the \"epoll\" event method".to_string(), format!("nginx/{version}"), "start worker processes".to_string()];
+        lines.extend(vec!["start worker process <pid>".to_string(); workers]);
+        lines.into_iter().map(Said::from).collect()
+    }
+
     #[test]
-    fn the_start_list_holds_start_worker_processes_unless_master_process_is_off() {
+    fn the_start_list_holds_no_worker_lines_when_master_process_is_off() {
         let start = |text: &str| checked(text, Vec::new()).start;
-        let line = vec![Said::from("start worker processes".to_string())];
-        assert_eq!(start("events { }\n"), line);
-        assert_eq!(start("master_process on;\nevents { }\n"), line);
-        assert_eq!(start("master_process off;\nevents { }\n"), Vec::<Said>::new());
-        assert_eq!(start("master_process OFF;\nevents { }\n"), Vec::<Said>::new());
+        assert_eq!(start("events { }\n"), started("1.30.6", 1));
+        assert_eq!(start("master_process on;\nevents { }\n"), started("1.30.6", 1));
+        for off in ["off", "OFF"] {
+            assert_eq!(start(&format!("master_process {off};\nworker_processes 3;\nevents {{ }}\n")), started("1.30.6", 0)[..2]);
+        }
         assert_eq!(start("events { }\nhttp {\nproxy_timeout 1s;\n}\n"), Vec::<Said>::new());
+    }
+
+    #[test]
+    fn the_start_list_has_a_line_for_each_worker() {
+        let start = |text: &str| checked(text, Vec::new()).start;
+        for (n, workers) in [("0", 0), ("1", 1), ("3", 3), ("1024", 1024), ("4000000000", 1024)] {
+            assert_eq!(start(&format!("worker_processes {n};\nevents {{ }}\n")), started("1.30.6", workers), "{n}");
+        }
+        let files = Mem(Vec::new());
+        for cpus in [1, 4] {
+            let report = check(b"worker_processes auto;\nevents { }\n", Path::new("/c/t.conf"), &files, &Holding(&files, cpus));
+            assert_eq!(report.start, started("1.30.6", cpus), "{cpus}");
+        }
+    }
+
+    #[test]
+    fn the_start_list_names_the_event_method_and_the_chosen_version() {
+        assert_eq!(checked("events {\nuse epoll;\n}\n", Vec::new()).start, started("1.30.6", 1));
+        for v in crate::nginx_version::VERSIONS {
+            assert_eq!(checked_at(v.minor, "events { }\n").start, started(v.tag.strip_prefix("release-").unwrap(), 1), "{}", v.minor);
+        }
     }
 
     fn checked_at(minor: &str, text: &str) -> Report {

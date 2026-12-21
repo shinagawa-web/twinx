@@ -178,7 +178,7 @@ fn create_locations_tree(mut locations: Vec<Queue>, prefix: usize) -> Option<Box
     let len = lq.name.len() - prefix;
     Some(Box::new(Node {
         name: lq.name[prefix..].to_vec(),
-        len,
+        len: if crate::nginx_version::before("1.23") { len % 256 } else { len },
         exact: lq.exact,
         inclusive: lq.inclusive,
         left: create_locations_tree(locations, prefix),
@@ -314,13 +314,18 @@ mod tests {
     }
 
     #[test]
-    fn long_name_part() {
+    fn long_name_part_is_cut_before_1_23() {
         let long = format!("/{}", "a".repeat(300));
-        let locs = [Loc::new(Prefix, &long), Loc::new(Prefix, "/")];
-        let root = build(&locs).unwrap().unwrap();
-        assert_eq!(root.len, 1);
-        let child = root.tree.unwrap();
-        assert_eq!(child.len, 300);
-        assert_eq!(child.name, "a".repeat(300).into_bytes());
+        let locs = [Loc::new(Prefix, &long), Loc::new(Prefix, &format!("{long}/b")), Loc::new(Prefix, "/")];
+        for (minor, len) in [("1.18", 44), ("1.22", 44), ("1.23", 300), ("1.31", 300)] {
+            let version = Some(crate::nginx_version::NginxVersion::find(minor).unwrap());
+            let root = crate::nginx_version::with(version, || build(&locs)).unwrap().unwrap();
+            assert_eq!(root.len, 1, "{minor}");
+            let child = root.tree.unwrap();
+            assert_eq!(child.len, len, "{minor}");
+            assert_eq!(child.name, "a".repeat(300).into_bytes(), "{minor}");
+            let grandchild = child.tree.unwrap();
+            assert_eq!((grandchild.name, grandchild.len), (b"/b".to_vec(), 2), "{minor}");
+        }
     }
 }

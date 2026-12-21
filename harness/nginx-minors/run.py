@@ -1,4 +1,5 @@
 import base64
+import collections
 import gzip
 import json
 import os
@@ -79,6 +80,8 @@ done
 STAMP = re.compile(r"^(?:\d{4}/\d\d/\d\d \d\d:\d\d:\d\d|nginx:) (\[\w+\]) (?:\d+#\d+: )?")
 STARTED = re.compile(r"\bstart [a-z ]+ (\d+)$")
 STOP = ("signal process started", "signal 15 (SIGTERM) received")
+LOUD = ("warn", "error", "crit", "alert", "emerg")
+MODELLED_NOTICES = ("start worker processes",)
 HOST_INPUTS = "ulimit -Sn; nproc; id -u"
 RLIMIT = re.compile(r"getrlimit\(RLIMIT_NOFILE\): (\d+):")
 NGINX_VERSION = "nginx -V 2>&1; ldd \"$(command -v nginx)\" 2>&1 | grep -i -e pcre -e libc.so; dpkg-query -W libpcre2-8-0 libpcre3 2>&1; getent ahosts localhost 2>&1"
@@ -158,6 +161,21 @@ def start_report(root, name, minor):
         return None
     text = "".join((d / f).read_text(errors="replace") for f in (f"start-{minor}.out", f"start-{minor}.log") if (d / f).exists())
     return wait.read_text().strip(), start_lines(text)
+
+
+def start_compared(lines, name):
+    found = []
+    for line in lines:
+        level, _, message = line.partition(" ")
+        if level.strip("[]") in LOUD or message in MODELLED_NOTICES:
+            found.append(message.replace(f"/cases/{name}/", ""))
+    return collections.Counter(found)
+
+
+def start_diff(lines, answer, name):
+    nginx = start_compared(lines, name)
+    twinx = collections.Counter(shown(placed(s, name)) for s in answer.get("start", []))
+    return sorted((nginx - twinx).elements()), sorted((twinx - nginx).elements())
 
 
 def host_inputs(said, logs):
@@ -571,6 +589,7 @@ def main():
             (work / f"{name}.request{i}.json").write_text(request_json(name, r, docroot_files(data.get("docroot", {}))))
     failures = []
     beyond = []
+    start_diffs = {}
     started = time.monotonic()
     subprocess.run(["docker", "network", "rm", NETWORK], capture_output=True)
     subprocess.run(["docker", "network", "create", "--subnet", SUBNET, NETWORK], check=True, capture_output=True)
@@ -599,11 +618,13 @@ def main():
                 if run.wait():
                     raise subprocess.CalledProcessError(run.returncode, run.args[:4])
             waits = {}
+            starts = {}
             for name in cases:
                 report = start_report(root, name, minor)
                 if report is None:
                     continue
                 how, lines = report
+                starts[name] = lines
                 waits[how] = waits.get(how, 0) + 1
                 loud = [line for line in lines if not line.startswith("[notice]")]
                 if loud or how not in ("workers", "settled"):
@@ -615,6 +636,13 @@ def main():
             print(f"== host at {minor}: {host} (open_files from {'getrlimit(RLIMIT_NOFILE) in the start log' if read else 'ulimit -Sn'})")
             out = subprocess.run([binary, "check", f"--host={host}", minor, "/cases"] + [str(work / f"{n}.json") for n in cases], check=True, capture_output=True, text=True).stdout
             twinx = {pathlib.Path(line.split("\t", 1)[0]).stem: json.loads(line.split("\t", 1)[1]) for line in out.splitlines()}
+            start_diffs[minor] = []
+            for name, lines in starts.items():
+                nginx_only, twinx_only = start_diff(lines, twinx[name], name)
+                if nginx_only or twinx_only:
+                    start_diffs[minor].append(name)
+                    print(f"START-DIFF  {minor}  {name}\n  nginx: {'; '.join(nginx_only) or '-'}\n  twinx: {'; '.join(twinx_only) or '-'}")
+            print(f"== start compare at {minor}: {len(start_diffs[minor])} of {len(starts)} started cases differ")
             for name, data in cases.items():
                 nginx_out = (root / name / f"nginx-{minor}.out").read_text()
                 nginx_ok = (root / name / f"nginx-{minor}.rc").read_text().strip() == "0"
@@ -678,6 +706,10 @@ def main():
         for kind in ("line", "message", "warnings"):
             cases_of = sorted({n for k, n, _ in beyond if k == kind})
             print(f"  {kind}: {len(cases_of)} cases, {sum(1 for k, _, _ in beyond if k == kind)} case-minors: {' '.join(cases_of)}")
+    if start_diffs:
+        print("\nStart lines (warn and above, and the start notices twinx models) against the twinx start list (reported, not failing)")
+        for minor, names in start_diffs.items():
+            print(f"  {minor}: {len(names)} cases differ{': ' + ' '.join(sorted(names)) if names else ''}")
     if failures:
         print("\n" + "\n".join(failures))
         sys.exit(1)
