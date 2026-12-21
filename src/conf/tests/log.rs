@@ -348,3 +348,22 @@ fn the_first_log_named_is_the_first_open_to_fail() {
         assert!(analyzed(text).0.is_ok());
     }
 }
+
+#[test]
+fn stream_access_log_parameters_come_before_an_unknown_variable_in_the_format() {
+    for (line, e) in [
+        ("access_log a.log f buffer=0;", "invalid buffer size \"0\" in t.conf:2"),
+        ("access_log a.log f bogus;", "invalid parameter \"bogus\" in t.conf:2"),
+        ("access_log a.log f flush=1s;", "no buffer is defined for access_log \"a.log\" in t.conf:2"),
+        ("access_log $remote_addr.log f buffer=4k;", "buffered logs cannot have variables in name in t.conf:2"),
+        ("access_log syslog:server=127.0.0.1 F buffer=4k;", "logs to syslog cannot be buffered in t.conf:2"),
+        ("access_log a.log;", "log format is not specified in t.conf:2"),
+        ("access_log a.log g buffer=0;", "unknown log format \"g\" in t.conf:2"),
+        ("access_log off x;", "invalid parameter \"x\" in t.conf:2"),
+    ] {
+        let text = format!("stream {{ log_format f $nosuch; server {{ listen 127.0.0.1:9000; return a;\n{line}\n}} }}");
+        assert_eq!(build_text(&text).unwrap_err(), e);
+        assert_eq!(analyzed(&text).0.unwrap_err(), e);
+    }
+    assert_eq!(build_text("stream { log_format f $nosuch; server { listen 127.0.0.1:9000; return a;\naccess_log a.log f;\n} }").unwrap_err(), "unknown \"nosuch\" variable");
+}

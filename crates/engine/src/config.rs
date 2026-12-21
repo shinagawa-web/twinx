@@ -423,13 +423,20 @@ fn include(name: &str, depth: usize, geo: Option<bool>, dir: &Path, at: &str, so
     Ok(())
 }
 
+fn pointer_size(arch: &str) -> usize {
+    match arch {
+        "x86" | "i386" | "i586" | "i686" | "arm" | "armv7" | "mips" | "mipsel" | "powerpc" | "riscv32" | "sparc" | "wasm32" => 4,
+        _ => 8,
+    }
+}
+
 fn binary_geo_base(text: &Path, source: &impl Files) -> Option<String> {
     let mut bin = text.as_os_str().to_owned();
     bin.push(".bin");
     let bin = PathBuf::from(bin);
     let stale = source.mtime(&bin)? < source.mtime(text)?;
     let base = if stale { Vec::new() } else { source.bytes(&bin, None).ok()? };
-    let ptr = size_of::<usize>();
+    let ptr = pointer_size(source.arch());
     let what = if stale {
         "stale"
     } else if base.len() < 16 || base[..8] != [b'G', b'E', b'O', b'R', b'N', b'G', 0, ptr as u8] || base[8..12] != 0x1234_5678u32.to_ne_bytes() {
@@ -445,19 +452,19 @@ fn binary_geo_base(text: &Path, source: &impl Files) -> Option<String> {
 }
 
 fn geo_base_walks(base: &[u8], ptr: usize) -> bool {
-    let word = |at: usize| base.get(at..at + ptr).map(|b| usize::from_ne_bytes(b.try_into().unwrap()));
+    let zero = |at: usize| base.get(at..at + ptr).map(|b| b.iter().all(|&c| c == 0));
     let mut at = 16;
     loop {
-        let Some(data) = word(at + ptr) else { return false };
-        if data == 0 { break }
+        let Some(end) = zero(at + ptr) else { return false };
+        if end { break }
         let len = u32::from_ne_bytes(base[at..at + 4].try_into().unwrap()) as usize & 0x0fff_ffff;
         at += (2 * ptr + len).div_ceil(ptr) * ptr;
     }
     at += 2 * ptr + 0x10000 * ptr;
     while at < base.len() {
         loop {
-            let Some(value) = word(at) else { return false };
-            if value == 0 { break }
+            let Some(end) = zero(at) else { return false };
+            if end { break }
             if at + 2 * ptr > base.len() { return false }
             at += 2 * ptr;
         }
@@ -468,6 +475,12 @@ fn geo_base_walks(base: &[u8], ptr: usize) -> bool {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn the_pointer_size_follows_the_arch_and_is_the_build_size_by_default() {
+        assert_eq!(["x86_64", "aarch64", "i386", "arm"].map(pointer_size), [8, 8, 4, 4]);
+        assert_eq!(pointer_size(DEFAULT_ARCH), if cfg!(target_arch = "wasm32") { 8 } else { size_of::<usize>() });
+    }
+
     #[test]
     fn the_default_arch_is_x86_64_on_wasm_and_the_build_arch_elsewhere() {
         assert_eq!(DEFAULT_ARCH, if cfg!(target_arch = "wasm32") { "x86_64" } else { std::env::consts::ARCH });
