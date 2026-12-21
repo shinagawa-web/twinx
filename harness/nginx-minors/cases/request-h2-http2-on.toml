@@ -1,0 +1,36 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080 default_server;
+        http2 on;
+        return 200 "default";
+    }
+    server {
+        listen 8080;
+        server_name a;
+        return 200 "a";
+    }
+    server {
+        listen 8080;
+        server_name b;
+        http2 on;
+        return 200 "b";
+    }
+}
+'''
+
+[[request]]
+path = "/"
+version = "2"
+host = "a"
+
+[[request]]
+path = "/"
+version = "2"
+host = "b"
+
+[[request]]
+path = "/"
+version = "2"
+host = "other"

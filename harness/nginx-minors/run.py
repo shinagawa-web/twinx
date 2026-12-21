@@ -263,6 +263,8 @@ def send_h2(ip, r):
                 out += chunk
         except (TimeoutError, ConnectionResetError, StopIteration):
             pass
+    if status is None and out[:7] == b"HTTP/1." and out[9:12].isdigit():
+        return f"status {int(out[9:12])}"
     if status is None:
         return f"no answer {out[:60]!r}"
     if status == 200:
