@@ -1,0 +1,11 @@
+conf = '''
+events { }
+stream {
+    limit_conn_zone $binary_remote_addr zone=z:1m;
+    server {
+        listen 127.0.0.1:8090;
+        limit_conn z 70000;
+        return ok;
+    }
+}
+'''

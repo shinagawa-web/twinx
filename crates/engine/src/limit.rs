@@ -107,8 +107,9 @@ fn sized(a: &str, zone: &str, min_size: u64) -> Result<(String, u64), String> {
 
 pub fn conn_plain(args: &[String], limits: &[ConnPlain]) -> Result<ConnPlain, String> {
     let zone = args[0].clone();
-    let max = args[1].parse::<u32>().ok().filter(|n| (1..65536).contains(n)).ok_or_else(|| format!("invalid number of connections \"{}\"", args[1]))?;
     if limits.iter().any(|l| l.zone == zone) { return Err("\"limit_conn\" directive is duplicate".into()) }
+    let n = crate::units::num(&args[1]).ok().filter(|&n| n > 0).ok_or_else(|| format!("invalid number of connections \"{}\"", args[1]))?;
+    let max = u32::try_from(n).ok().filter(|&n| n < 65536).ok_or("connection limit must be less 65536")?;
     Ok(ConnPlain { zone, max })
 }
 

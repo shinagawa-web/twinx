@@ -1,0 +1,10 @@
+conf = '''
+events { }
+http {
+    limit_conn_zone $binary_remote_addr zone=z:1m;
+    server {
+        listen 8080;
+        limit_conn z 0;
+    }
+}
+'''

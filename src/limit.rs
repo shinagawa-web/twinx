@@ -209,6 +209,14 @@ mod tests {
         let limit = [plain(["conn_test", "2"], &[]).unwrap()];
         assert_eq!(plain(["conn_test", "1"], &limit).unwrap_err(), "\"limit_conn\" directive is duplicate");
         assert_eq!(plain(["conn_test", "0"], &[]).unwrap_err(), "invalid number of connections \"0\"");
+        assert_eq!(plain(["conn_test", "x"], &[]).unwrap_err(), "invalid number of connections \"x\"");
+        assert_eq!(plain(["conn_test", "-1"], &[]).unwrap_err(), "invalid number of connections \"-1\"");
+        assert_eq!(plain(["conn_test", "9223372036854775808"], &[]).unwrap_err(), "invalid number of connections \"9223372036854775808\"");
+        assert_eq!(plain(["conn_test", "65535"], &[]).unwrap().max, 65535);
+        assert_eq!(plain(["conn_test", "65536"], &[]).unwrap_err(), "connection limit must be less 65536");
+        assert_eq!(plain(["conn_test", "70000"], &[]).unwrap_err(), "connection limit must be less 65536");
+        assert_eq!(plain(["conn_test", "9223372036854775807"], &[]).unwrap_err(), "connection limit must be less 65536");
+        assert_eq!(plain(["conn_test", "70000"], &limit).unwrap_err(), "\"limit_conn\" directive is duplicate");
         assert_eq!(plain(["none", "1"], &[]).unwrap().zone, "none");
         let bad = |arg: &str| declare_conn_plain(&[Directive { name: "limit_conn_zone".into(), args: vec!["$uri".into(), arg.into()], block: None, at: "t.conf:2".into(), end: "t.conf:2".into() }], &crate::vars::Names::default(), 32 << 10, &mut skip).unwrap_err();
         assert_eq!(bad("x=1"), "invalid parameter \"x=1\" in t.conf:2");
