@@ -58,6 +58,7 @@ impl Builder<'_> {
                 let mut index = Vec::new();
                 for (k, a) in d.args.iter().enumerate() {
                     if a.starts_with('/') && k + 1 < d.args.len() { self.obsolete.push(format!("only the last index in \"index\" directive should be absolute in {}", d.at)) }
+                    if a.is_empty() { return Err(at(format!("index \"{}\" in \"index\" directive is invalid", if crate::nginx_version::since("1.28") { a } else { &d.args[0] }))); }
                     index.push(self.template(a).map_err(at)?);
                 }
                 level.index = index;

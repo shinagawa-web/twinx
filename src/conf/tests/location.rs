@@ -100,6 +100,16 @@ fn an_absolute_index_before_the_last_one_is_warned_about_as_nginx_does() {
 }
 
 #[test]
+fn an_empty_index_is_refused_naming_the_first_index_before_1_28() {
+    let error = |minor: &str, args: &str| twinx_engine::nginx_version::with(twinx_engine::nginx_version::NginxVersion::find(minor).ok(), || build_text(&format!("events {{ }} http {{ server {{ location / {{ index {args}; }} }} }}")).err());
+    assert_eq!(error("1.31", "\"\""), Some("index \"\" in \"index\" directive is invalid in t.conf:1".into()));
+    assert_eq!(error("1.28", "a.html \"\""), Some("index \"\" in \"index\" directive is invalid in t.conf:1".into()));
+    assert_eq!(error("1.27", "a.html \"\""), Some("index \"a.html\" in \"index\" directive is invalid in t.conf:1".into()));
+    assert_eq!(error("1.18", "\"\""), Some("index \"\" in \"index\" directive is invalid in t.conf:1".into()));
+    assert_eq!(error("1.18", "a.html"), None);
+}
+
+#[test]
 fn types() {
     let mime = include_str!("../../../conf/mime.types");
     let c = build_text(&format!("http {{ {mime} server {{ location /a {{ types {{ }} }} location /b {{ types {{ a/b X; }} types {{ c/d x y; }} }} }} }}")).unwrap();
