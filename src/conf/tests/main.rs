@@ -51,9 +51,11 @@ fn user() {
 
 #[test]
 fn user_when_analyzing() {
-    let c = analyzed_text("user nobody; http { }").0.unwrap();
-    assert_eq!(c.warnings.is_empty(), unsafe { libc::geteuid() } == 0);
-    assert!(c.user.is_none());
+    for root in [false, true] {
+        let c = analyzed_as("user nobody; http { }", &Accounts(root)).0.unwrap();
+        assert_eq!(c.warnings.is_empty(), root);
+        assert!(c.user.is_none());
+    }
 }
 
 struct NotRoot;

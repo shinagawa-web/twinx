@@ -72,15 +72,52 @@ fn refuse_text(text: &str) -> Refused {
     build_refusing(&parse(&format!("{events}{text}"), Path::new("t.conf")).unwrap(), &dir, &crate::host::Os).unwrap_err()
 }
 
+struct Accounts(bool);
+
+impl Host for Accounts {
+    fn root(&self) -> bool { self.0 }
+    fn open_files(&self) -> Option<u64> { crate::host::Os.open_files() }
+    fn cpus(&self) -> usize { crate::host::Os.cpus() }
+    fn page_size(&self) -> u64 { crate::host::Os.page_size() }
+    fn cacheline(&self) -> u64 { crate::host::Os.cacheline() }
+    fn hostname(&self) -> Option<String> { crate::host::Os.hostname() }
+    fn user(&self, name: &str) -> std::io::Result<u32> {
+        match name { "nobody" => Ok(65534), _ => Err(std::io::Error::from_raw_os_error(0)) }
+    }
+    fn group(&self, name: &str) -> std::io::Result<u32> {
+        match name { "nobody" => Ok(65534), _ => Err(std::io::Error::from_raw_os_error(0)) }
+    }
+    fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> { crate::host::Os.resolve(host, port) }
+    fn addrinfo(&self, name: &str) -> Vec<IpAddr> { crate::host::Os.addrinfo(name) }
+    fn trial_map(&self, size: u64) -> Result<Box<dyn std::any::Any>, String> { crate::host::Os.trial_map(size) }
+    fn files(&self) -> &dyn crate::config::Files { crate::host::Os.files() }
+}
+
+fn built_as(text: &str, host: &dyn Host) -> Result<Config, String> {
+    let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    build_with(&parse(&format!("events {{ }} {text}"), Path::new("t.conf")).unwrap(), &dir, host)
+}
+
+fn analyzed_as(text: &str, host: &dyn Host) -> (Result<Config, String>, Vec<crate::config::Note>) {
+    let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    analyzed_in_as(&format!("events {{ }} {text}"), Path::new("t.conf"), &dir, host)
+}
+
 fn analyzed_in(text: &str, file: &Path, dir: &Path) -> (Result<Config, String>, Vec<crate::config::Note>) {
+    analyzed_in_as(text, file, dir, &crate::host::Os)
+}
+
+fn analyzed_in_as(text: &str, file: &Path, dir: &Path, host: &dyn Host) -> (Result<Config, String>, Vec<crate::config::Note>) {
     let mut notes = crate::config::Notes::taking();
     let main = match crate::config::read_noting(text, file, file.parent().unwrap_or(Path::new("")), &crate::disk::Disk, &mut notes) {
         Ok(p) => p.directives,
         Err(e) => return (Err(e), notes.into_vec()),
     };
     let notes = notes.into_vec();
-    checks_as_it_replays(&main, dir, &crate::host::Os, notes.clone());
-    let (built, notes) = analyze(&main, dir, &crate::host::Os, notes);
+    checks_as_it_replays(&main, dir, host, notes.clone());
+    let (built, notes) = analyze(&main, dir, host, notes);
     (built.map_err(|r| r.error), notes)
 }
 

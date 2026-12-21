@@ -441,13 +441,13 @@ fn analysis_opens_logs_as_dev_null() {
 
 #[test]
 fn analysis_looks_up_no_user() {
-    let (built, _) = analyzed("user no-such-user no-such-group; http { }");
-    assert!(built.unwrap().user.is_none());
-    if unsafe { libc::geteuid() } == 0 {
-        assert!(build_text("user no-such-user; http { }").unwrap_err().starts_with("getpwnam(\"no-such-user\") failed"));
-        assert!(build_text("http { }").unwrap().user.is_some());
-        assert!(analyzed("http { }").0.unwrap().user.is_none());
-    }
+    let (built, notes) = analyzed_as("user no-such-user no-such-group; http { }", &Accounts(false));
+    assert!(built.unwrap().user.is_none() && notes.is_empty());
+    assert_eq!(analyzed_as("user no-such-user no-such-group; http { }", &Accounts(true)).0.unwrap_err(), "getpwnam(\"no-such-user\") failed in t.conf:1");
+    assert_eq!(built_as("user no-such-user; http { }", &Accounts(true)).unwrap_err(), "getpwnam(\"no-such-user\") failed in t.conf:1");
+    assert_eq!(built_as("http { }", &Accounts(true)).unwrap().user.map(|u| (u.uid, u.gid)), Some((65534, 65534)));
+    assert!(built_as("http { }", &Accounts(false)).unwrap().user.is_none());
+    assert!(analyzed_as("http { }", &Accounts(true)).0.unwrap().user.is_none());
 }
 
 #[test]
@@ -534,7 +534,7 @@ fn analysis_reads_to_the_end_and_creates_nothing() {
     let d = dir.display();
     let text = format!("user nobody;\nerror_log {d}/logs/error.log;\nhttp {{\ninclude {d}/conf.d/*.conf;\ninclude {d}/mime.types;\nresolver resolver.invalid;\nupstream app {{ server app.invalid:8080; }}\nserver {{\nlisten site.invalid:443 ssl;\nssl_certificate {d}/tls/site.crt;\nssl_certificate_key {d}/tls/site.key;\naccess_log {d}/logs/access.log main;\nlocation / {{ proxy_pass http://app; }}\nlocation /api {{ proxy_pass https://api.invalid:8443; proxy_ssl_verify on; proxy_ssl_trusted_certificate {d}/tls/ca.crt; }}\n}}\n}}\n");
     assert!(parse(&text, Path::new("t.conf")).unwrap_err().contains("mime.types\" failed"));
-    let (built, notes) = analyzed_in(&format!("events {{ }} {text}"), Path::new("t.conf"), &dir);
+    let (built, notes) = analyzed_in_as(&format!("events {{ }} {text}"), Path::new("t.conf"), &dir, &Accounts(true));
     let config = built.unwrap();
     assert_eq!(config.servers[0].listen.iter().map(|a| twinx_engine::listen::shown(&crate::host::Os, "site.invalid:443", &(*a).into())).collect::<Vec<_>>(), ["site.invalid:443"]);
     assert!(!dir.exists(), "nothing is created");

@@ -388,7 +388,7 @@ impl crate::config::Files for NoFiles {
 fn a_page_is_answered_as_the_command_line_except_for_what_it_cannot_look_at() {
     let dir = analysis_dir("page");
     std::fs::create_dir_all(&dir).unwrap();
-    let system = |e: &str| ["GeoIP_open(", "dlopen(", "open(", "host not found in "].iter().any(|s| e.starts_with(s));
+    let system = |e: &str| ["GeoIP_open(", "dlopen(", "open(", "host not found in ", "getpwnam(", "getgrnam("].iter().any(|s| e.starts_with(s));
     let (mut same, mut looked, mut failed) = (0, 0, Vec::new());
     for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/harness/nginx-tests/extra")).unwrap() {
         let path = entry.unwrap().path();
