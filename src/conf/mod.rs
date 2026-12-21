@@ -27,7 +27,7 @@ mod ssl_build;
 mod stream_build;
 mod upstream_build;
 mod zone_build;
-pub use building::{CacheZone, Config, Level, Location, Op, Proxy, Server, SslTo, build_refusing, kind};
+pub use building::{CacheZone, Config, Level, Location, Op, Proxy, Server, SslTo, build_refusing, command_line_error, kind};
 #[cfg(test)]
 pub use building::build_with;
 #[cfg(test)]

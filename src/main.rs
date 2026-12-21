@@ -199,17 +199,17 @@ fn load_read(a: &Args) -> Result<(conf::Config, Vec<(PathBuf, Vec<u8>)>), String
 
 fn load_unguarded(a: &Args) -> Result<(conf::Config, Vec<(PathBuf, Vec<u8>)>), String> {
     let file = a.prefix.join(&a.conf);
-    let text = std::fs::read(&file).map_err(|e| format!("open() \"{}\" failed ({e})", file.display()))?;
+    let dir = file.parent().unwrap_or(Path::new(""));
+    let refused = |main: &[config::Directive], error: String| twinx_engine::check::first_refusal(main, nginx_directives::Context::Main).unwrap_or(error);
+    let (globals, error) = config::read_parameter(&a.globals, dir, &disk::Disk);
+    if let Some(e) = error { return Err(refused(&globals.directives, e)) }
+    let text = std::fs::read(&file).map_err(|e| conf::command_line_error(&globals.directives, &a.prefix, &host::Os).unwrap_or_else(|| format!("open() \"{}\" failed ({e})", file.display())))?;
     #[cfg(test)]
     if text.starts_with(b"#panic") {
         let _held = (cache::holding(), ocsp::holding(), shm::holding(), tls::holding());
         panic!("asked for\nby a test")
     }
-    let dir = file.parent().unwrap_or(Path::new(""));
-    let refused = |main: &[config::Directive], error: String| twinx_engine::check::first_refusal(main, nginx_directives::Context::Main).unwrap_or(error);
-    let (globals, error) = config::read_parameter(&a.globals, dir, &disk::Disk);
     let mut main = globals.directives;
-    if let Some(e) = error { return Err(refused(&main, e)) }
     let (parsed, error) = config::read_up_to_error(&text, &file, dir, &disk::Disk);
     main.extend(parsed.directives);
     if let Some(e) = error { return Err(refused(&main, e)) }
@@ -1155,6 +1155,21 @@ mod tests {
 
     fn strings(s: &[&str]) -> Vec<String> {
         s.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn command_line_errors_come_first_and_name_the_command_line() {
+        let dir = std::env::temp_dir().join(format!("twinx-g-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ok.conf"), "events { }\n").unwrap();
+        let load = |conf: &str, g: &str| load_unguarded(&args(&strings(&["-p", dir.to_str().unwrap(), "-c", conf, "-g", g])).unwrap()).err();
+        let invalid = "invalid value \"abc\" in \"worker_processes\" directive in command line";
+        assert_eq!(load("ok.conf", "worker_processes abc;").as_deref(), Some(invalid));
+        assert_eq!(load("missing.conf", "worker_processes abc;").as_deref(), Some(invalid));
+        assert_eq!(load("missing.conf", "nosuch;").as_deref(), Some("unknown directive \"nosuch\" in command line"));
+        assert_eq!(load("missing.conf", "}").as_deref(), Some("unexpected \"}\" in command line"));
+        assert!(load("missing.conf", "pid x;").unwrap().starts_with("open() "));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

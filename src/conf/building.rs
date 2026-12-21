@@ -108,6 +108,14 @@ pub fn build_refusing(main: &[Directive], prefix: &Path, host: &dyn Host) -> Res
     build_levels(main, prefix, host, &Default::default(), None)
 }
 
+pub fn command_line_error(globals: &[Directive], prefix: &Path, host: &dyn Host) -> Option<String> {
+    if globals.is_empty() { return None }
+    let events = Directive { name: "events".into(), args: Vec::new(), block: Some(Vec::new()), at: String::new(), end: String::new() };
+    let main: Vec<Directive> = globals.iter().cloned().chain([events]).collect();
+    let in_command_line = format!(" in {}", crate::config::COMMAND_LINE);
+    build_refusing(&main, prefix, host).err().map(|r| r.error).filter(|e| e.ends_with(&in_command_line))
+}
+
 #[cfg(test)]
 pub fn analyze(main: &[Directive], prefix: &Path, host: &dyn Host, read: Vec<crate::config::Note>) -> (Result<Config, Refused>, Vec<crate::config::Note>) {
     let unprovided: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();

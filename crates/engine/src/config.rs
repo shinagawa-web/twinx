@@ -238,9 +238,11 @@ fn read_lines(text: &[u8], file: &Path, dir: &Path, files: &impl Files, line_of:
     (parsed, error)
 }
 
+pub const COMMAND_LINE: &str = "command line";
+
 pub fn read_parameter(text: &str, dir: &Path, files: &impl Files) -> (Parsed, Option<String>) {
     let mut parsed = Parsed::default();
-    let error = walk(text.as_bytes(), usize::MAX, 0, None, Path::new("command line"), dir, files, LineOf::LastToken, &mut parsed.directives, &mut parsed.read, &mut Notes::default()).err();
+    let error = walk(text.as_bytes(), usize::MAX, 0, None, Path::new(COMMAND_LINE), dir, files, LineOf::LastToken, &mut parsed.directives, &mut parsed.read, &mut Notes::default()).err();
     (parsed, error)
 }
 
@@ -259,7 +261,7 @@ fn walk(text: &[u8], limit: usize, depth: usize, geo: Option<bool>, file: &Path,
 
 #[allow(clippy::too_many_arguments)]
 fn fill(text: &[u8], limit: usize, depth: usize, geo: Option<bool>, file: &Path, dir: &Path, files: &impl Files, line_of: LineOf, stack: &mut Vec<Vec<Directive>>, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<(), String> {
-    let at = |line: usize| format!("{}:{}", file.display(), line);
+    let at = |line: usize| if file == Path::new(COMMAND_LINE) { COMMAND_LINE.to_string() } else { format!("{}:{}", file.display(), line) };
     let mut toks = Vec::new();
     let split = tokenize(text, limit, &mut toks).map_err(|(msg, line)| format!("{msg} in {}", at(line)));
     if line_of == LineOf::FirstWord { split.clone()?; }
@@ -787,6 +789,15 @@ pub(crate) mod tests {
             out += rest;
         }
         out
+    }
+
+    #[test]
+    fn command_line_errors_name_the_command_line_without_a_line() {
+        let files = Mem(vec![]);
+        let error = |text: &str| read_parameter(text, Path::new("/c"), &files).1;
+        assert_eq!(error("pid x;\n}").as_deref(), Some("unexpected \"}\" in command line"));
+        assert_eq!(error(";").as_deref(), Some("unexpected \";\" in command line"));
+        assert_eq!(read_parameter("pid x;", Path::new("/c"), &files).0.directives[0].at, "command line");
     }
 
     #[test]
