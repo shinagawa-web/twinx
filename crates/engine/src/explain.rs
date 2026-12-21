@@ -50,6 +50,7 @@ pub struct Ask {
     pub unix: Option<String>,
     pub files: Option<Vec<(String, bool)>>,
     pub sni: Option<String>,
+    pub resumed_hostname: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -127,6 +128,8 @@ pub fn handshake(config: &ReadConfig, ask: &Ask) -> Result<Option<&'static str>,
     let Some(sni) = ask.sni.as_deref() else { return Ok(None) };
     let on = listen(config, &ask.host, ask.port, ask.unix.as_deref())?;
     let named = crate::request::valid_host(sni).and_then(|s| route::named(config, on, Some(&s), &Default::default()).ok().flatten()).map(|f| f.0);
+    let resumed = ask.resumed_hostname.as_deref().is_some_and(|h| h != sni);
+    if resumed && named.is_some_and(|s| s.level.ssl_verify_client > 0) && crate::nginx_version::since("1.27") && crate::nginx_version::before("1.29") { return Ok(Some("access_denied")) }
     Ok(named.unwrap_or_else(|| route::default_server(config, on)).level.ssl_reject_handshake.then_some("unrecognized_name"))
 }
 
@@ -231,7 +234,7 @@ mod tests {
     }
 
     fn ask(host: &str, method: &str, target: &str) -> Ask {
-        Ask { method: method.into(), host: host.into(), authority: host.into(), port: 80, target: target.into(), headers: Vec::new(), version: "HTTP/1.1".into(), host_header: true, unix: None, files: None, sni: None }
+        Ask { method: method.into(), host: host.into(), authority: host.into(), port: 80, target: target.into(), headers: Vec::new(), version: "HTTP/1.1".into(), host_header: true, unix: None, files: None, sni: None, resumed_hostname: None }
     }
 
     #[test]
@@ -245,6 +248,27 @@ mod tests {
         assert_eq!(alert(Some("d"), "s"), Some("unrecognized_name"));
         assert_eq!(alert(None, "d"), None);
         assert_eq!(handshake(&a.config, &Ask { port: 444, sni: Some("s".into()), ..ask("s", "GET", "/") }).unwrap_err(), "no server listens on port 444");
+    }
+
+    #[test]
+    fn denies_a_resumed_session_for_another_hostname_at_1_27_and_1_28() {
+        let a = accepted("server { listen 443 ssl default_server; server_name d; ssl_certificate c; ssl_certificate_key k; ssl_verify_client on; ssl_client_certificate ca; }\nserver { listen 443 ssl; server_name v; ssl_certificate c; ssl_certificate_key k; ssl_verify_client optional; ssl_client_certificate ca; }\nserver { listen 443 ssl; server_name s; ssl_certificate c; ssl_certificate_key k; }\nserver { listen 443 ssl; server_name r; ssl_reject_handshake on; ssl_verify_client on; ssl_client_certificate ca; }");
+        let alert = |sni: &str, resumed: Option<&str>| handshake(&a.config, &Ask { port: 443, sni: Some(sni.into()), resumed_hostname: resumed.map(Into::into), ..ask("v", "GET", "/") }).unwrap();
+        let at = |minor: &str, f: &dyn Fn() -> Option<&'static str>| crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find(minor).unwrap()), f);
+        for minor in ["1.27", "1.28"] {
+            assert_eq!(at(minor, &|| alert("v", Some("s"))), Some("access_denied"));
+            assert_eq!(at(minor, &|| alert("V", Some("v"))), Some("access_denied"));
+            assert_eq!(at(minor, &|| alert("d", Some("v"))), Some("access_denied"));
+            assert_eq!(at(minor, &|| alert("r", Some("v"))), Some("access_denied"));
+            assert_eq!(at(minor, &|| alert("v", Some("v"))), None);
+            assert_eq!(at(minor, &|| alert("v", None)), None);
+            assert_eq!(at(minor, &|| alert("s", Some("v"))), None);
+            assert_eq!(at(minor, &|| alert("x", Some("v"))), None);
+        }
+        for minor in ["1.26", "1.29", "1.31"] {
+            assert_eq!(at(minor, &|| alert("v", Some("s"))), None);
+            assert_eq!(at(minor, &|| alert("r", Some("v"))), Some("unrecognized_name"));
+        }
     }
 
     #[test]
