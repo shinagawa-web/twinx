@@ -1,0 +1,14 @@
+conf = '''
+worker_processes 2;
+events { }
+http {
+    proxy_cache_path /var/cache/nginx/app keys_zone=app:1m;
+    server {
+        listen 8080;
+        location / {
+            proxy_pass http://127.0.0.1:8081;
+            proxy_cache app;
+        }
+    }
+}
+'''

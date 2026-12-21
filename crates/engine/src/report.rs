@@ -68,6 +68,7 @@ fn starting((answer, notes): (Result<conf::Checked, Refused>, Vec<Note>), main: 
 }
 
 const MAX_PROCESSES: usize = 1024;
+const CACHE_PATHS: [&str; 4] = ["proxy_cache_path", "fastcgi_cache_path", "uwsgi_cache_path", "scgi_cache_path"];
 
 pub fn start(main: &[Directive], host: &dyn Host) -> Vec<String> {
     let value = |name: &str| main.iter().rfind(|d| d.name == name).and_then(|d| d.args.first()).map(String::as_str);
@@ -80,7 +81,10 @@ pub fn start(main: &[Directive], host: &dyn Host) -> Vec<String> {
         Some(n) => n.parse().unwrap_or(MAX_PROCESSES),
     };
     lines.push("start worker processes".to_string());
-    lines.extend(std::iter::repeat_n("start worker process <pid>".to_string(), workers.min(MAX_PROCESSES)));
+    let cached = main.iter().filter(|d| d.name == "http").flat_map(|d| d.block.iter().flatten()).any(|d| CACHE_PATHS.contains(&d.name.as_str()));
+    let cache: &[&str] = if cached { &["cache manager process", "cache loader process"] } else { &[] };
+    let processes = std::iter::repeat_n("worker process", workers.min(MAX_PROCESSES)).chain(cache.iter().copied());
+    lines.extend(processes.take(MAX_PROCESSES).map(|name| format!("start {name} <pid>")));
     lines
 }
 
@@ -179,7 +183,7 @@ mod tests {
         fn group(&self, name: &str) -> std::io::Result<u32> { Literals.group(name) }
         fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<core::net::SocketAddr>> { Literals.resolve(host, port) }
         fn addrinfo(&self, name: &str) -> Vec<core::net::IpAddr> { Literals.addrinfo(name) }
-        fn trial_map(&self, size: u64) -> Result<Box<dyn core::any::Any>, String> { Literals.trial_map(size) }
+        fn trial_map(&self, size: u64) -> Result<Box<dyn core::any::Any>, String> { crate::host::sized_only(size) }
         fn files(&self) -> &dyn crate::config::Files { self.0 }
     }
 
@@ -514,6 +518,29 @@ mod tests {
         for cpus in [1, 4] {
             let report = check(b"worker_processes auto;\nevents { }\n", Path::new("/c/t.conf"), &files, &Holding(&files, cpus));
             assert_eq!(report.start, started("1.30.6", cpus), "{cpus}");
+        }
+    }
+
+    #[test]
+    fn the_start_list_ends_with_the_cache_manager_and_loader_when_a_cache_path_is_set() {
+        let start = |text: &str| checked(text, Vec::new()).start;
+        let cached = |workers: usize, helpers: usize| {
+            let mut lines = started("1.30.6", workers);
+            lines.extend(["start cache manager process <pid>", "start cache loader process <pid>"][..helpers].iter().map(|l| Said::from(l.to_string())));
+            lines
+        };
+        for name in CACHE_PATHS {
+            let path = format!("{name} /tmp/c keys_zone=z:1m;\n");
+            assert_eq!(start(&format!("worker_processes 2;\nevents {{ }}\nhttp {{\n{path}}}\n")), cached(2, 2), "{name}");
+            assert_eq!(start(&format!("master_process off;\nevents {{ }}\nhttp {{\n{path}}}\n")), started("1.30.6", 0)[..2], "{name}");
+        }
+        let path = "proxy_cache_path /tmp/c keys_zone=z:1m;\n";
+        assert_eq!(start(&format!("events {{ }}\nhttp {{\n{path}fastcgi_cache_path /tmp/d keys_zone=y:1m;\n}}\n")), cached(1, 2));
+        assert_eq!(checked("events { }\nhttp {\ninclude a.conf;\n}\n", vec![("/c/a.conf", path)]).start, cached(1, 2));
+        assert_eq!(start(&format!("{path}server {{\nlisten 127.0.0.1:8080;\n}}\n")), cached(1, 2));
+        assert_eq!(start("events { }\nhttp {\nproxy_temp_path /tmp/t;\n}\n"), cached(1, 0));
+        for (workers, helpers) in [(1022, 2), (1023, 1), (1024, 0)] {
+            assert_eq!(start(&format!("worker_processes {workers};\nevents {{ }}\nhttp {{\n{path}}}\n")), cached(workers, helpers), "{workers}");
         }
     }
 
