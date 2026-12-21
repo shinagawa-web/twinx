@@ -96,23 +96,34 @@ for id in $(jq -r '.[].runs[].id' "$WORK/slow_heads.json"); do
 done
 
 failed_jobs() {
-  gh api "repos/$REPO/actions/runs/$1/jobs?filter=latest&per_page=100" \
-    --jq '.jobs[] | select(.conclusion == "failure") | [.run_id, .id, .name] | @tsv' 2>/dev/null || true
+  local out run job name
+  [[ "$1" =~ ^[0-9]+$ ]] || return 0
+  out=$(gh api "repos/$REPO/actions/runs/$1/jobs?filter=latest&per_page=100" \
+    --jq '.jobs[] | select(.conclusion == "failure") | [.run_id, .id, .name] | @tsv' 2>/dev/null) || return 0
+  while IFS=$'\t' read -r run job name; do
+    [[ "$run" =~ ^[0-9]+$ && "$job" =~ ^[0-9]+$ ]] && printf '%s\t%s\t%s\n' "$run" "$job" "$name"
+  done <<< "$out"
+  return 0
 }
 
 job_log() {
   local run job name
   IFS=$'\t' read -r run job name <<< "$1"
-  gh api "repos/$REPO/actions/jobs/$job/logs" 2>/dev/null \
-    | awk -v n="$name" '{print n "\t" n "\t" $0}' > "$WORK/joblog_${run}_${job}.txt" || true
+  [[ "$run" =~ ^[0-9]+$ && "$job" =~ ^[0-9]+$ ]] || return 0
+  if gh api "repos/$REPO/actions/jobs/$job/logs" > "$WORK/raw_${job}.txt" 2>/dev/null; then
+    awk -v n="$name" '{print n "\t" n "\t" $0}' "$WORK/raw_${job}.txt" > "$WORK/joblog_${run}_${job}.txt"
+  else
+    printf '%s\t%s\t\n' "$name" "$name" > "$WORK/joblog_${run}_${job}.txt"
+  fi
+  rm -f "$WORK/raw_${job}.txt"
 }
 
 export -f failed_jobs job_log
 
 jq -r '.[] | select(.status == "completed" and .conclusion == "failure") | .id' "$WORK/pr_runs.json" \
-  | xargs -n 1 -P 4 bash -c 'failed_jobs "$1"' _ > "$WORK/failed_jobs.tsv"
+  | xargs -r -n 1 -P 4 bash -c 'failed_jobs "$1"' _ > "$WORK/failed_jobs.tsv"
 
-tr '\n' '\0' < "$WORK/failed_jobs.tsv" | xargs -0 -n 1 -P 4 bash -c 'job_log "$1"' _
+tr '\n' '\0' < "$WORK/failed_jobs.tsv" | xargs -0 -r -n 1 -P 4 bash -c 'job_log "$1"' _
 
 for run in $(cut -f 1 "$WORK/failed_jobs.tsv" | sort -u); do
   cat "$WORK"/joblog_"$run"_*.txt > "$WORK/log_$run.txt" 2>/dev/null || true
