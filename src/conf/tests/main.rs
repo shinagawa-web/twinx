@@ -377,6 +377,7 @@ fn worker_connections() {
     assert_eq!(build_text("events { worker_connections 3; } http { server { listen 127.0.0.1:1; } server { listen 127.0.0.1:2; } }").unwrap().connections, 3);
     assert_eq!(build_text("events { worker_connections 2; } http { server { listen 127.0.0.1:1; } server { listen 127.0.0.1:2; } }").unwrap_err(), "2 worker_connections are not enough for 2 listening sockets");
     assert_eq!(build_text("events { worker_connections 2; } mail { auth_http 127.0.0.1:1; server { listen 127.0.0.1:2525; protocol smtp; } } stream { server { listen 127.0.0.1:2525; return x; } }").unwrap_err(), "2 worker_connections are not enough for 2 listening sockets");
+    assert_eq!(build_text("events { worker_connections 2; } mail { auth_http 127.0.0.1:1; server { listen 127.0.0.1; protocol smtp; } } stream { server { listen 127.0.0.1; return x; } }").unwrap_err(), "2 worker_connections are not enough for 2 listening sockets");
     assert_eq!(build_text("events { worker_connections 0; }").unwrap_err(), "0 worker_connections are not enough for 0 listening sockets");
     assert_eq!(build_text("events { worker_connections -1; }").unwrap_err(), "invalid number \"-1\" in t.conf:1");
     assert_eq!(build_text("events { worker_connections 1; worker_connections 1; }").unwrap_err(), "\"worker_connections\" directive is duplicate in t.conf:1");
