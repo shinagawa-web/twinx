@@ -1,0 +1,14 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /etc/nginx/case/ssl-certificate-directory/dir;
+        ssl_certificate_key /certs/key.pem;
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/ssl-certificate-directory/dir/f" = '''
+'''
