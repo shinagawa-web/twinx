@@ -60,6 +60,7 @@ export interface ExplainRequest {
   headers?: Record<string, string> | null;
   version?: "HTTP/1.0" | "HTTP/1.1";
   host_header?: boolean;
+  authority?: string;
   files?: string[] | null;
   sni?: string | null;
 }
@@ -927,6 +928,16 @@ mod tests {
         for more in [r#""port":65536"#, r#""port":-1"#, r#""port":80.5"#, r#""port":"80""#, r#""extra":1"#, r#""headers":[]"#, r#""headers":{"a":{}}"#, r#""headers":{"a":"b\nc: d"}"#, r#""headers":{"a:b":"c"}"#, r#""method":"GET /x""#, r#""path":"/ HTTP/1.1\r\nX: y""#, r#""version":"HTTP/3.0""#, r#""authority":"a\nb""#, r#""host_header":1"#, r#""unix":"""#, r#""unix":1"#] {
             let json = format!(r#"{{"scheme":"http","host":"a","method":"GET","path":"/",{more}}}"#);
             assert!(read(&json).is_err(), "{json}");
+        }
+    }
+
+    #[test]
+    fn the_request_type_names_every_key_read() {
+        let types = include_str!("lib.rs");
+        let start = types.find("export interface ExplainRequest {").unwrap();
+        let block = &types[start..start + types[start..].find("\n}").unwrap()];
+        for key in ["scheme", "host", "port", "unix", "method", "path", "headers", "version", "host_header", "authority", "files", "sni"] {
+            assert!(block.contains(&format!("\n  {key}")), "{key}");
         }
     }
 
