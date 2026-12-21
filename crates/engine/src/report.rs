@@ -796,4 +796,19 @@ mod tests {
             assert_eq!(error(minor, fine), None, "{minor}");
         }
     }
+
+    #[test]
+    fn a_slice_value_is_refused_as_each_minor_refuses_it() {
+        let http = |body: &str| format!("events {{ }}\nhttp {{\n{body}\n}}\n");
+        let error = |minor: &str, body: &str| checked_at(minor, &http(body)).error;
+        for v in crate::nginx_version::VERSIONS {
+            let minor = v.minor;
+            for value in ["1x", "-1", "1g", "k", "9007199254740992m"] {
+                assert_eq!(error(minor, &format!("slice {value};")), Some(said("\"slice\" directive invalid value", "/c/t.conf", 3)), "{minor} {value}");
+            }
+            assert_eq!(error(minor, "slice 1m;\nslice 2m;"), Some(said("\"slice\" directive is duplicate", "/c/t.conf", 4)), "{minor}");
+            let fine = "slice 0;\nserver {\nslice 1M;\nlocation / {\nslice 512k;\n}\n}";
+            assert_eq!(error(minor, fine), None, "{minor}");
+        }
+    }
 }

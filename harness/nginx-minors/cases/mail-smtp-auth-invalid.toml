@@ -1,0 +1,11 @@
+conf = '''
+events { }
+mail {
+    auth_http 127.0.0.1:1;
+    smtp_auth plain digest-md5;
+    server {
+        listen 2525;
+        protocol smtp;
+    }
+}
+'''

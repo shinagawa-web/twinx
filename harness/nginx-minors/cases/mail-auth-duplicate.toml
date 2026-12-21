@@ -1,0 +1,13 @@
+conf = '''
+events { }
+mail {
+    auth_http 127.0.0.1:1;
+    imap_auth plain PLAIN;
+    pop3_auth apop apop;
+    smtp_auth none cram-md5 NONE;
+    server {
+        listen 2525;
+        protocol smtp;
+    }
+}
+'''

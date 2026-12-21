@@ -1,0 +1,36 @@
+conf = '''
+events { }
+http {
+    ssl_certificate /certs/cert.pem;
+    ssl_certificate_key /certs/key.pem;
+    server {
+        listen 8080 ssl default_server;
+        return 200 "default";
+    }
+    server {
+        listen 8080 ssl;
+        server_name a.example;
+        return 200 "a";
+    }
+    server {
+        listen 8080 ssl;
+        server_name b.example;
+        return 200 "b";
+    }
+}
+'''
+
+[[request]]
+path = "/"
+host = "b.example"
+sni = "b.example"
+
+[[request]]
+path = "/"
+host = "a.example"
+sni = "a.example"
+
+[[request]]
+path = "/"
+host = "other.example"
+sni = "other.example"

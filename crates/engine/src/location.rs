@@ -72,6 +72,36 @@ pub fn error_page(names: &Names, args: &[String]) -> Result<ErrorPage, String> {
     Ok(ErrorPage { codes, status, url: Template::parse_in(names, url)? })
 }
 
+pub const MAX_URI_CHANGES: usize = 10;
+
+#[derive(Debug, PartialEq)]
+pub enum ErrorPageTarget {
+    Uri,
+    Named,
+    Redirect(u16),
+    Failed,
+}
+
+pub fn error_page_for(pages: &[ErrorPage], status: u16, intercepted: bool) -> Option<&ErrorPage> {
+    pages.iter().find(|e| e.codes.contains(&status)).filter(|_| intercepted)
+}
+
+pub fn error_page_target(page: &ErrorPage, url: &str, named: bool) -> ErrorPageTarget {
+    const REDIRECTS: &[u16] = &[301, 302, 303, 307, 308];
+    if named { ErrorPageTarget::Named }
+    else if url.starts_with('/') { ErrorPageTarget::Uri }
+    else if url.starts_with('@') { ErrorPageTarget::Failed }
+    else { ErrorPageTarget::Redirect(page.status.filter(|s| REDIRECTS.contains(s)).unwrap_or(302)) }
+}
+
+pub fn error_page_status(page: &ErrorPage, status: u16) -> u16 {
+    page.status.unwrap_or(if (494..=497).contains(&status) { 400 } else { status })
+}
+
+pub fn error_page_allowed(pages: usize) -> bool {
+    pages <= MAX_URI_CHANGES
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,6 +125,27 @@ mod tests {
         assert_eq!(error_page(&Default::default(), &["404".into(), "/local".into()]).unwrap().status, None);
         assert_eq!(error_page(&Default::default(), &["404".into(), "=".into(), "/local".into()]).unwrap().status, Some(0));
         assert_eq!(error_page(&Default::default(), &["404".into(), "500".into(), "http://e/".into()]).unwrap().codes, vec![404, 500]);
+    }
+
+    #[test]
+    fn error_page_choices() {
+        let page = |args: &[&str]| error_page(&Default::default(), &args.iter().map(|a| a.to_string()).collect::<Vec<_>>()).unwrap();
+        let pages = [page(&["404", "/a"]), page(&["404", "500", "/b"]), page(&["502", "=301", "http://e/"])];
+        assert_eq!(error_page_for(&pages, 404, true), Some(&pages[0]));
+        assert_eq!(error_page_for(&pages, 500, true), Some(&pages[1]));
+        assert_eq!(error_page_for(&pages, 404, false), None);
+        assert_eq!(error_page_for(&pages, 403, true), None);
+        assert_eq!(error_page_target(&pages[0], "/a", false), ErrorPageTarget::Uri);
+        assert_eq!(error_page_target(&pages[0], "@n", true), ErrorPageTarget::Named);
+        assert_eq!(error_page_target(&pages[0], "@n", false), ErrorPageTarget::Failed);
+        assert_eq!(error_page_target(&pages[2], "http://e/", false), ErrorPageTarget::Redirect(301));
+        assert_eq!(error_page_target(&page(&["502", "=200", "http://e/"]), "http://e/", false), ErrorPageTarget::Redirect(302));
+        assert_eq!(error_page_target(&pages[0], "e", false), ErrorPageTarget::Redirect(302));
+        assert_eq!(error_page_status(&pages[0], 404), 404);
+        assert_eq!(error_page_status(&pages[0], 495), 400);
+        assert_eq!(error_page_status(&page(&["404", "=", "/a"]), 404), 0);
+        assert_eq!(error_page_status(&pages[2], 502), 301);
+        assert!(error_page_allowed(10) && !error_page_allowed(11));
     }
 
     #[test]

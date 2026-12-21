@@ -22,6 +22,7 @@ use twinx_engine::pass::PlainPass;
 use twinx_engine::backtrack::Steps;
 use twinx_engine::pattern::Failed;
 use twinx_engine::request::{Head, decode, http11, valid_host};
+use twinx_engine::location::{ErrorPageTarget, error_page_allowed, error_page_for, error_page_status, error_page_target};
 use twinx_engine::route;
 use twinx_engine::script::{At, Env, Scripted, Stop as Ran, Value, Values, render, store};
 pub(crate) use twinx_engine::script::Script;
@@ -1618,7 +1619,6 @@ fn special(status: u16) -> Response {
 }
 
 const REDIRECTS: &[u16] = &[301, 302, 303, 307, 308];
-const MAX_ERROR_PAGES: usize = 10;
 const CLOSED: u16 = 444;
 const TO_HTTPS: &str = "The plain HTTP request was sent to HTTPS port";
 
@@ -3057,20 +3057,21 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     loop {
         let from = redirected.as_deref().unwrap_or(r);
         let intercepted = if resp.fastcgi { level.fastcgi_intercept_errors } else { !resp.proxied || if level.grpc { level.grpc_intercept_errors } else if level.scgi { level.scgi_intercept_errors } else if level.uwsgi { level.uwsgi_intercept_errors } else { level.proxy_intercept_errors } };
-        let Some(ep) = level.error_page.iter().find(|e| e.codes.contains(&resp.status)).filter(|_| intercepted) else { break };
+        let Some(ep) = error_page_for(&level.error_page, resp.status, intercepted) else { break };
         let recursive = level.recursive_error_pages;
         let auth = |h: &&(String, String)| resp.proxied && resp.status == 401 && h.0.eq_ignore_ascii_case("www-authenticate");
         let kept: Vec<_> = resp.headers.iter().filter(|h| auth(h) || !resp.proxied && h.0.eq_ignore_ascii_case("location")).cloned().collect();
         if !resp.generated { resp.upstream_bytes.iter_mut().filter_map(|b| b.last_mut()).for_each(|b| b[0] = 0); }
         let url = ep.url.render(from, &Sent::default());
         let named = server.locations.iter().find(|l| matches!(l.kind, Match::Named) && l.path == url);
-        if !url.starts_with('/') && named.is_none() {
-            let page = if url.starts_with('@') { special(500) } else { redirect(ep.status.filter(|s| REDIRECTS.contains(s)).unwrap_or(302), url) };
+        let target = error_page_target(ep, &url, named.is_some());
+        if let ErrorPageTarget::Failed | ErrorPageTarget::Redirect(_) = target {
+            let page = if let ErrorPageTarget::Redirect(status) = target { redirect(status, url) } else { special(500) };
             *resp = Response { upstream_addr: resp.upstream_addr.take(), upstream_status: resp.upstream_status.take(), upstream_time: resp.upstream_time.take(), upstream_bytes: resp.upstream_bytes.take(), ..page };
             break;
         }
         pages += 1;
-        if pages > MAX_ERROR_PAGES {
+        if !error_page_allowed(pages) {
             error_log(level, from, &format!("rewrite or internal redirection cycle while internally redirecting to \"{url}\""));
             *resp = special(500);
             break;
@@ -3083,7 +3084,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
             to.redirect(url.split('?').next().unwrap_or_default().to_string(), url);
             to.method = if from.method == "HEAD" { "HEAD" } else { "GET" }.to_string();
         }
-        let status = ep.status.unwrap_or(if (494..=497).contains(&resp.status) { 400 } else { resp.status });
+        let status = error_page_status(ep, resp.status);
         to.shared.err_status.store(status, std::sync::atomic::Ordering::Relaxed);
         to.set_internal();
         let found = named.map_or_else(|| located(server, &to, &to.uri), |l| (l.path.as_str(), &l.level, false));

@@ -187,3 +187,22 @@ fn mail_listen_without_a_port_gets_port_zero_and_guesses_no_protocol() {
     assert_eq!(build_text("mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1; } }").unwrap_err(), "unknown mail protocol for server in t.conf:1");
     assert_eq!(build_text("mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1; protocol smtp; } server { listen 127.0.0.1; protocol smtp; } }").unwrap_err(), "duplicate \"127.0.0.1:0\" address and port pair in t.conf:1");
 }
+
+#[test]
+fn mail_auth_and_capabilities_are_refused_as_nginx_refuses_them_at_every_minor() {
+    use twinx_engine::nginx_version::{with, NginxVersion};
+    let conf = |d: &str| format!("mail {{ auth_http 127.0.0.1:80; {d} server {{ listen 127.0.0.1:2525; protocol smtp; }} }}");
+    let dup = |v: &str| format!("duplicate value \"{v}\" in t.conf:1");
+    for n in 18..=31 {
+        let minor = format!("1.{n}");
+        with(NginxVersion::find(&minor).ok(), || {
+            for (d, v) in [("smtp_auth plain digest-md5;", "digest-md5"), ("smtp_auth apop;", "apop"), ("imap_auth plain apop;", "apop"), ("imap_auth none;", "none"), ("pop3_auth plain login;", "login"), ("pop3_auth none;", "none")] {
+                assert_eq!(build_text(&conf(d)).unwrap_err(), format!("invalid value \"{v}\" in t.conf:1"), "{minor} {d}");
+            }
+            let c = build_text(&conf("imap_auth plain PLAIN; pop3_auth apop apop; smtp_auth none cram-md5 NONE;")).unwrap();
+            assert_eq!(c.warnings, [dup("PLAIN"), dup("apop"), dup("NONE")], "{minor}");
+            let c = build_text(&conf("smtp_capabilities SIZE PIPELINING; imap_capabilities IMAP4rev1 \"\" x; pop3_capabilities TOP USER; smtp_auth External LOGIN; imap_auth CRAM-MD5 external; pop3_auth APOP Cram-Md5 external;")).unwrap();
+            assert!(c.warnings.is_empty(), "{minor}");
+        });
+    }
+}
