@@ -245,7 +245,7 @@ fn analysis_reads_the_variable_each_skipped_directive_defines() {
 
 #[test]
 fn analysis_skips_what_twinx_does_not_implement() {
-    let text = "http {\nperl_set $b 'sub { }';\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\nimage_filter_buffer x;\n}\nlocation /p { proxy_pass http://late.invalid; }\n}\n}\nstream { server { listen 1; } }\n";
+    let text = "http {\nperl_set $b 'sub { }';\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\nimage_filter_buffer 1m;\n}\nlocation /p { proxy_pass http://late.invalid; }\n}\n}\nstream { server { listen 1; } }\n";
     let (built, notes) = analyzed(text);
     let config = built.unwrap();
     assert_eq!(config.servers[0].locations.len(), 2);

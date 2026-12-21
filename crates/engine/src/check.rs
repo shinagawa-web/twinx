@@ -173,7 +173,7 @@ pub fn check_directive(d: &Directive, ctx: Context) -> Result<(), String> {
 }
 
 fn note_block(block: &[Directive], ctx: Option<Context>, notes: &mut Notes) -> Result<(), String> {
-    for d in block {
+    for (i, d) in block.iter().enumerate() {
         let name = &d.name;
         if twinx_has(name) {
             if let Some(inner) = d.block.as_deref().filter(|_| !DATA_BLOCKS.contains(&name.as_str())) {
@@ -182,6 +182,7 @@ fn note_block(block: &[Directive], ctx: Option<Context>, notes: &mut Notes) -> R
             continue;
         }
         note_unread(d, ctx, notes)?;
+        crate::image_filter::refuse(block, i)?;
     }
     Ok(())
 }
