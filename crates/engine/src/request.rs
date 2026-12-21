@@ -22,7 +22,7 @@ pub fn parse<K: Kind>(to: Head<'_>, head: &[u8], level: &LevelOf<K>, h2: bool) -
     let (method, target, version) = if before("1.21") { space_in_uri(&to.line).ok_or(400u16)? } else {
         match [(); 4].map(|()| words.next()) { [Some(m), Some(t), Some(v), None] => (m, t, v), [Some(m @ "GET"), Some(t), None, _] => (m, t, ""), _ => return Err(400) }
     };
-    let connect = method == "CONNECT" && (h2 || since("1.29"));
+    let connect = method == "CONNECT" && (h2 && since("1.21") || since("1.29"));
     *to.method = method.to_string();
     let valid_method = method.bytes().all(|c| c.is_ascii_uppercase() || c == b'_' || c == b'-');
     if !valid_method { return Err(400); }
@@ -279,6 +279,25 @@ mod tests {
         for minor in ["1.29", "1.30", "1.31"] {
             assert_eq!(at(minor, || run(b"CONNECT a:443 HTTP/1.1\r\nHost: a\r\n\r\n")), Err(405), "{minor}");
         }
+    }
+
+    fn run_h2(head: &[u8]) -> Result<String, u16> {
+        let (mut method, mut uri, mut target, mut line, mut headers, mut host) = Default::default();
+        let to = Head { method: &mut method, uri: &mut uri, target: &mut target, line: &mut line, headers: &mut headers, host: &mut host };
+        let level = crate::conf::LevelOf::<crate::conf::kind::Plain>::default();
+        parse(to, head, &level, true).map(|()| uri)
+    }
+
+    #[test]
+    fn http2_connect_refused_from_1_21() {
+        let head = b"CONNECT /x HTTP/2.0\r\nHost: a\r\n\r\n";
+        for minor in ["1.18", "1.19", "1.20"] {
+            assert_eq!(at(minor, || run_h2(head)), Ok("/x".to_string()), "{minor}");
+        }
+        for minor in ["1.21", "1.22", "1.28", "1.29", "1.31"] {
+            assert_eq!(at(minor, || run_h2(head)), Err(405), "{minor}");
+        }
+        assert_eq!(at("1.20", || run_h2(b"CONNECT a:443 HTTP/2.0\r\nHost: a\r\n\r\n")), Err(400));
     }
 
     #[test]
