@@ -137,6 +137,23 @@ fn proxy_cache_zones() {
 }
 
 #[test]
+fn http_end_zone_errors_order_against_later_errors() {
+    for mix in ["proxy_cache Z;", "secure_link_secret s; secure_link $arg_h;"] {
+        let inside = format!("http {{\nserver {{\nlocation / {{ {mix} }}\n}}\nclient_max_body_size abc;\n}}");
+        assert_eq!(build_text(&inside).unwrap_err(), "\"client_max_body_size\" directive invalid value in t.conf:5");
+        assert_eq!(analyzed_text(&inside).0.unwrap_err(), "\"client_max_body_size\" directive invalid value in t.conf:5");
+    }
+    for (mix, message) in [
+        ("proxy_cache Z;", "\"proxy_cache\" zone \"Z\" is unknown"),
+        ("secure_link_secret s; secure_link $arg_h;", "\"secure_link_secret\" cannot be mixed with \"secure_link\" and \"secure_link_md5\""),
+    ] {
+        let after = format!("events {{ }}\nhttp {{\nserver {{\nlocation / {{ {mix} }}\n}}\n}}\nworker_processes abc;");
+        assert_eq!(build_text(&after).unwrap_err(), format!("{message} in t.conf:6"));
+        assert_eq!(analyzed_text(&after).0.unwrap_err(), format!("{message} in t.conf:4"));
+    }
+}
+
+#[test]
 fn cache_zones_keep_the_module_that_declares_them() {
     let used = "the shared memory zone \"Z\" is already declared for a different use";
     assert_eq!(build_text("http {\nfastcgi_cache_path c keys_zone=Z:1m;\nserver {\nproxy_cache Z;\n}\n}").unwrap_err(), format!("{used} in t.conf:4"));
