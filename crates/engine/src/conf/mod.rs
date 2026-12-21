@@ -888,7 +888,7 @@ pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut
     for (i, d) in main.iter().enumerate() {
         b.check(d, MAIN)?;
         if d.name == "user" && !b.host.root() {
-            if !b.analysis { config.warnings.push(format!("the \"user\" directive makes sense only if the master process runs with super-user privileges, ignored in {}", d.at)) }
+            config.warnings.push(format!("the \"user\" directive makes sense only if the master process runs with super-user privileges, ignored in {}", d.at));
             continue;
         }
         once(&main[..i], d)?;

@@ -52,8 +52,37 @@ fn user() {
 #[test]
 fn user_when_analyzing() {
     let c = analyzed_text("user nobody; http { }").0.unwrap();
-    assert!(c.warnings.is_empty());
+    assert_eq!(c.warnings.is_empty(), unsafe { libc::geteuid() } == 0);
     assert!(c.user.is_none());
+}
+
+struct NotRoot;
+
+impl Host for NotRoot {
+    fn root(&self) -> bool { false }
+    fn cpus(&self) -> usize { Fake.cpus() }
+    fn page_size(&self) -> u64 { Fake.page_size() }
+    fn cacheline(&self) -> u64 { Fake.cacheline() }
+    fn hostname(&self) -> Option<String> { Fake.hostname() }
+    fn user(&self, name: &str) -> std::io::Result<u32> { Fake.user(name) }
+    fn group(&self, name: &str) -> std::io::Result<u32> { Fake.group(name) }
+    fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> { Fake.resolve(host, port) }
+    fn addrinfo(&self, name: &str) -> Vec<IpAddr> { Fake.addrinfo(name) }
+    fn trial_map(&self, size: u64) -> Result<Box<dyn std::any::Any>, String> { Fake.trial_map(size) }
+    fn files(&self) -> &dyn crate::config::Files { &FakeFiles }
+}
+
+#[test]
+fn check_as_non_root_warns_that_user_is_ignored_as_nginx_does() {
+    let text = b"user nosuchuser;\nuser www nosuchgroup;\nevents { }\n";
+    let warning = "the \"user\" directive makes sense only if the master process runs with super-user privileges, ignored";
+    let report = twinx_engine::report::check(text, Path::new("/c/t.conf"), &FakeFiles, &NotRoot);
+    let warnings: Vec<(String, Option<(String, u64)>)> = report.warnings.into_iter().map(|w| (w.message, w.at)).collect();
+    assert_eq!((report.error.is_none(), warnings), (true, vec![(warning.to_string(), Some(("/c/t.conf".to_string(), 1))), (warning.to_string(), Some(("/c/t.conf".to_string(), 2)))]));
+    let root = twinx_engine::report::check(b"user www;\nevents { }\n", Path::new("/c/t.conf"), &FakeFiles, &Fake);
+    assert!(root.error.is_none() && root.warnings.is_empty());
+    let root = twinx_engine::report::check(b"user nosuchuser;\nevents { }\n", Path::new("/c/t.conf"), &FakeFiles, &Fake);
+    assert_eq!(root.error.map(|e| e.message), Some("getpwnam(\"nosuchuser\") failed".to_string()));
 }
 
 #[test]
