@@ -7,6 +7,8 @@ use twinx_engine::addr::Socket;
 use twinx_engine::conf;
 use twinx_engine::config::{self, Directive, Files, Note};
 use twinx_engine::explain::{self, Ask, Chosen, Setting};
+use twinx_engine::follow::{self, Answer, Step};
+use twinx_engine::{route, script};
 use twinx_engine::host::Host;
 use twinx_engine::nginx_directives::{Args, Context};
 use twinx_engine::nginx_version::{self, NginxVersion, VERSIONS};
@@ -87,7 +89,15 @@ export interface ExplainAnswer {
   location: ExplainLocation | null;
   settings: Setting[];
   not_evaluated: Setting[];
+  steps: string[];
+  answer: Followed | null;
   may_differ: boolean;
+}
+
+export interface Followed {
+  status: number | null;
+  text: string | null;
+  location: string | null;
 }
 
 export interface NginxDirective {
@@ -679,9 +689,9 @@ fn chosen_json(c: &Chosen<'_>) -> String {
 
 const NOTHING: &str = "\"server\":null,\"location\":null,\"settings\":[]";
 
-fn answer(error: Option<&Said>, notes: &[Note], status: Option<u16>, chosen: &str, open: &[Setting], differs: bool) -> String {
+fn answer(error: Option<&Said>, notes: &[Note], status: Option<u16>, chosen: &str, open: &[Setting], followed: &str, differs: bool) -> String {
     format!(
-        "{{\"error\":{},\"notes\":[{}],\"status\":{},{chosen},\"not_evaluated\":[{}],\"may_differ\":{differs}}}",
+        "{{\"error\":{},\"notes\":[{}],\"status\":{},{chosen},\"not_evaluated\":[{}],{followed},\"may_differ\":{differs}}}",
         error.map_or("null".into(), said_json),
         notes.iter().map(note_json).collect::<Vec<_>>().join(","),
         status.map_or("null".into(), |s| s.to_string()),
@@ -689,8 +699,33 @@ fn answer(error: Option<&Said>, notes: &[Note], status: Option<u16>, chosen: &st
     )
 }
 
+const UNFOLLOWED: &str = "\"steps\":[],\"answer\":null";
+
+fn followed_json(c: &mut Chosen<'_>) -> String {
+    if c.adds_slash || c.status.is_some() || !c.server.level.script.is_empty() { return UNFOLLOWED.into() }
+    let server = c.server;
+    let f = follow::follow(server, &mut c.asked, &Default::default());
+    let name = |i: Option<usize>| i.map_or("none".to_string(), |i| server.locations[i].path.clone());
+    let steps: Vec<String> = f.steps.iter().map(|s| match s { Step::Location(i) => quote(&format!("location {}", name(*i))), Step::Said(s) => quote(s) }).collect();
+    if let Some(&Step::Location(last)) = f.steps.iter().rev().find(|s| matches!(s, Step::Location(_))) {
+        c.location = last.map(|i| &server.locations[i]);
+        c.level = c.location.map_or(&server.level, |l| route::limited(&l.level, &c.asked.method).unwrap_or(&l.level));
+    }
+    let text = |s: Option<String>| s.map_or("null".into(), |s| quote(&s));
+    let (status, body, location) = match f.answer {
+        Answer::Location(_) => (None, None, None),
+        Answer::Return(code, t) => (Some(code), Some(script::render(t, &c.asked)).filter(|r| r.unknown.is_empty()).map(|r| r.text), None),
+        Answer::Redirect(code, to) => (Some(code), None, Some(to)),
+        Answer::Status(code) => (Some(code), None, None),
+    };
+    format!(
+        "\"steps\":[{}],\"answer\":{{\"status\":{},\"text\":{},\"location\":{}}}",
+        steps.join(","), status.map_or("null".into(), |s| s.to_string()), text(body), text(location)
+    )
+}
+
 pub fn explain_failed(message: String) -> String {
-    answer(Some(&Said { message, at: None }), &[], None, NOTHING, &[], false)
+    answer(Some(&Said { message, at: None }), &[], None, NOTHING, &[], UNFOLLOWED, false)
 }
 
 pub fn explain_json(files_json: &str, main: &str, request_json: &str) -> String {
@@ -699,15 +734,16 @@ pub fn explain_json(files_json: &str, main: &str, request_json: &str) -> String 
     let files = MapFiles::new(map);
     let (text, _open) = match files.read(Path::new(main)) { Ok(read) => read, Err(e) => return explain_failed(e) };
     let Analysis { answer: accepted, notes, .. } = report::analyze(&text, Path::new(main), &files, &Page(&files), conf::accept);
-    let accepted = match accepted { Ok(a) => a, Err(refused) => return answer(Some(&Said::from(refused.error)), &notes, None, NOTHING, &[], false) };
+    let accepted = match accepted { Ok(a) => a, Err(refused) => return answer(Some(&Said::from(refused.error)), &notes, None, NOTHING, &[], UNFOLLOWED, false) };
     let unread = conf::unread_includes(&notes);
     match explain::choose(&accepted.config, &ask) {
-        Err(e) => answer(Some(&Said { message: e, at: None }), &notes, None, NOTHING, &[], unread),
-        Ok(Err(status)) => answer(None, &notes, Some(status), NOTHING, &[], unread),
-        Ok(Ok(c)) => {
+        Err(e) => answer(Some(&Said { message: e, at: None }), &notes, None, NOTHING, &[], UNFOLLOWED, unread),
+        Ok(Err(status)) => answer(None, &notes, Some(status), NOTHING, &[], UNFOLLOWED, unread),
+        Ok(Ok(mut c)) => {
+            let followed = followed_json(&mut c);
             let open = c.not_evaluated();
             let addresses = accepted.config.servers.iter().flat_map(|s| &s.listen).any(|a| a.is_stand_in() && a != c.on && ask.unix.is_none() && matches!(a, Socket::Inet(a) if a.port() == ask.port));
-            answer(None, &notes, c.status, &chosen_json(&c), &open, unread || addresses || !open.is_empty())
+            answer(None, &notes, c.status, &chosen_json(&c), &open, &followed, unread || addresses || !open.is_empty())
         }
     }
 }
@@ -842,13 +878,27 @@ mod tests {
                 r#"{"error":null,"notes":[],"status":null,"server":{"file":"m","line":3,"reason":"wildcard","name":"*.a.example","address":"0.0.0.0:80","default_at":null},"#,
                 r#""location":{"file":"m","line":7,"reason":"prefix_no_regex","args":["^~","/b/"],"adds_slash":false},"#,
                 r#""settings":[{"name":"root","value":"/srv","file":"m","line":6},{"name":"index","value":"index.html","file":null,"line":null},{"name":"try_files","value":"$uri /c","file":"m","line":8}],"#,
-                r#""not_evaluated":[{"name":"try_files","value":"$uri /c","file":"m","line":8}],"may_differ":true}"#
+                r#""not_evaluated":[{"name":"try_files","value":"$uri /c","file":"m","line":8}],"steps":["location /b/"],"answer":{"status":null,"text":null,"location":null},"may_differ":true}"#
             )
         );
-        let none = |error: &str, status: &str| format!(r#"{{"error":{error},"notes":[],"status":{status},"server":null,"location":null,"settings":[],"not_evaluated":[],"may_differ":false}}"#);
+        let none = |error: &str, status: &str| format!(r#"{{"error":{error},"notes":[],"status":{status},"server":null,"location":null,"settings":[],"not_evaluated":[],"steps":[],"answer":null,"may_differ":false}}"#);
         assert_eq!(explain_json(&conf, "m", r#"{"scheme":"http","host":"a","method":"GET","path":"/../x"}"#), none("null", "400"));
         assert_eq!(explain_json(&conf, "m", r#"{"scheme":"https","host":"a","method":"GET","path":"/"}"#), none(r#"{"message":"no server listens on port 443","file":null,"line":null}"#, "null"));
         assert_eq!(explain_json("{\"m\":\"events { }\\nhttp {\\nproxy_timeout 1s;\\n}\"}", "m", r#"{"scheme":"http","host":"a","method":"GET","path":"/"}"#), none(r#"{"message":"\"proxy_timeout\" directive is not allowed here","file":"m","line":3}"#, "null"));
+    }
+
+    #[test]
+    fn a_request_follows_rewrites_to_its_final_location_and_answer() {
+        let conf = format!("{{\"m\":{}}}", quote("events { }\nhttp {\nserver {\nlisten 80;\nlocation /a/ {\nrewrite ^/a/(.*)$ /b/$1 last;\n}\nlocation /b/ {\nreturn 200 b$uri;\n}\nlocation /i/ {\ninternal;\n}\nlocation /r {\nrewrite ^ /s permanent;\n}\n}\n}\n"));
+        let ask = |path: &str| explain_json(&conf, "m", &format!(r#"{{"scheme":"http","host":"a","method":"GET","path":"{path}"}}"#));
+        let a = ask("/a/x?q=1");
+        assert!(a.contains(r#""location":{"file":"m","line":8,"reason":"prefix","args":["/b/"],"adds_slash":false}"#), "{a}");
+        assert!(a.contains(r#""steps":["location /a/","rewrite m:6 /a/x -> /b/x?q=1 (last)","location /b/","return m:9 200 b/b/x"],"answer":{"status":200,"text":"b/b/x","location":null}"#), "{a}");
+        assert!(ask("/r?z=1").contains(r#""answer":{"status":301,"text":null,"location":"/s?z=1"}"#));
+        let i = ask("/i/");
+        assert!(i.contains(r#""status":404,"#) && i.contains(r#""steps":[],"answer":null"#), "{i}");
+        let server_script = format!("{{\"m\":{}}}", quote("events { }\nhttp {\nserver {\nlisten 80;\nset $x 1;\nlocation / {\nreturn 200;\n}\n}\n}\n"));
+        assert!(explain_json(&server_script, "m", r#"{"scheme":"http","host":"a","method":"GET","path":"/"}"#).contains(r#""steps":[],"answer":null"#));
     }
 
     #[test]
@@ -1230,9 +1280,9 @@ mod tests {
         let request = r#"{"scheme":"http","host":"a","method":"GET","path":"/"}"#;
         assert_eq!(
             at_nginx(Some("1.99"), explain_failed, || explain_json(conf, "m", request)),
-            format!(r#"{{"error":{UNKNOWN},"notes":[],"status":null,"server":null,"location":null,"settings":[],"not_evaluated":[],"may_differ":false}}"#)
+            format!(r#"{{"error":{UNKNOWN},"notes":[],"status":null,"server":null,"location":null,"settings":[],"not_evaluated":[],"steps":[],"answer":null,"may_differ":false}}"#)
         );
-        let rest = r#","notes":[],"status":null,"server":null,"location":null,"settings":[],"not_evaluated":[],"may_differ":false}"#;
+        let rest = r#","notes":[],"status":null,"server":null,"location":null,"settings":[],"not_evaluated":[],"steps":[],"answer":null,"may_differ":false}"#;
         assert!(explain_json(conf, "m", "{}").ends_with(rest));
     }
 

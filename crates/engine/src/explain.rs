@@ -67,6 +67,7 @@ pub struct Chosen<'a> {
     pub uri: String,
     pub predicates: Vec<&'a ReadLocation>,
     pub status: Option<u16>,
+    pub asked: crate::script::Asked,
 }
 
 pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>, u16>, String> {
@@ -85,7 +86,13 @@ pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>
     let location = found_location.map(|i| &server.locations[i]);
     let level = location.map_or(&server.level, |l| route::limited(&l.level, &method).unwrap_or(&l.level));
     let status = location.filter(|l| l.level.internal && server.level.script.is_empty()).map(|_| 404);
-    Ok(Ok(Chosen { on, server, named: found.map(|f| f.1), location, level, adds_slash, uri, predicates, status }))
+    let asked = crate::script::Asked {
+        method: method.clone(), uri: uri.clone(), target, line, headers, host,
+        server_name: server.names.first().map(name).unwrap_or_default(), server_port: ask.port, files: ask.files.clone(),
+        nginx_version: crate::nginx_version::chosen().tag.trim_start_matches("release-").to_string(),
+        ..Default::default()
+    };
+    Ok(Ok(Chosen { on, server, named: found.map(|f| f.1), location, level, adds_slash, uri, predicates, status, asked }))
 }
 
 impl Chosen<'_> {
