@@ -14,9 +14,28 @@ SINCE=$(date -u -r "$SINCE_EPOCH" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
-gh pr list -R "$REPO" --state all --search "created:>=$SINCE" --limit 500 --json number > "$WORK/prs_opened.json"
-gh pr list -R "$REPO" --state open --limit 200 --json number,title,url,createdAt > "$WORK/open_prs.json"
-gh pr list -R "$REPO" --state all --search "updated:>=$SINCE" --limit 1000 --json number,headRefName,headRefOid > "$WORK/pr_heads.json"
+export REPO WORK
+
+pulls_since() {
+  local sort="$1" out="$2" page=1
+  : > "$WORK/$out.lines"
+  while [ "$page" -le 20 ]; do
+    gh api "repos/$REPO/pulls?state=all&sort=$sort&direction=desc&per_page=100&page=$page" > "$WORK/pulls_page.json"
+    jq -c --arg since "$SINCE" --arg f "${sort}_at" \
+      '.[] | select(.[$f] >= $since) | {number, headRefName: .head.ref, headRefOid: .head.sha}' \
+      "$WORK/pulls_page.json" >> "$WORK/$out.lines"
+    [ "$(jq 'length' "$WORK/pulls_page.json")" -lt 100 ] && break
+    [[ "$(jq -r --arg f "${sort}_at" '.[-1][$f]' "$WORK/pulls_page.json")" < "$SINCE" ]] && break
+    page=$((page + 1))
+  done
+  jq -s '.' "$WORK/$out.lines" > "$WORK/$out.json"
+}
+
+pulls_since created prs_opened
+pulls_since updated pr_heads
+gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" \
+  --jq '.[] | {number, title, url: .html_url, createdAt: .created_at}' \
+  | jq -s '.' > "$WORK/open_prs.json"
 
 gh api --paginate "repos/$REPO/actions/runs?event=pull_request&created=>=$SINCE&per_page=100" \
   --jq '.workflow_runs[] | {id, name, head_sha, head_branch, status, conclusion, created_at, run_started_at, updated_at, html_url, prs: [.pull_requests[].number]}' \
@@ -76,8 +95,28 @@ for id in $(jq -r '.[].runs[].id' "$WORK/slow_heads.json"); do
     > "$WORK/jobs_$id.json" || echo '[]' > "$WORK/jobs_$id.json"
 done
 
+failed_jobs() {
+  gh api "repos/$REPO/actions/runs/$1/jobs?filter=latest&per_page=100" \
+    --jq '.jobs[] | select(.conclusion == "failure") | [.run_id, .id, .name] | @tsv' 2>/dev/null || true
+}
+
+job_log() {
+  local run job name
+  IFS=$'\t' read -r run job name <<< "$1"
+  gh api "repos/$REPO/actions/jobs/$job/logs" 2>/dev/null \
+    | awk -v n="$name" '{print n "\t" n "\t" $0}' > "$WORK/joblog_${run}_${job}.txt" || true
+}
+
+export -f failed_jobs job_log
+
 jq -r '.[] | select(.status == "completed" and .conclusion == "failure") | .id' "$WORK/pr_runs.json" \
-  | xargs -n 1 -P 4 -I {} sh -c 'gh run view "$1" -R "$2" --log-failed > "$3/log_$1.txt" 2>/dev/null || true' _ {} "$REPO" "$WORK"
+  | xargs -n 1 -P 4 bash -c 'failed_jobs "$1"' _ > "$WORK/failed_jobs.tsv"
+
+tr '\n' '\0' < "$WORK/failed_jobs.tsv" | xargs -0 -n 1 -P 4 bash -c 'job_log "$1"' _
+
+for run in $(cut -f 1 "$WORK/failed_jobs.tsv" | sort -u); do
+  cat "$WORK"/joblog_"$run"_*.txt > "$WORK/log_$run.txt" 2>/dev/null || true
+done
 
 python3 - "$WORK" "$HOURS" <<'PY'
 import json, os, re, sys
