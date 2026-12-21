@@ -417,9 +417,42 @@ fn binary_geo_base(text: &Path, source: &impl Files) -> Option<String> {
     bin.push(".bin");
     let bin = PathBuf::from(bin);
     let stale = source.mtime(&bin)? < source.mtime(text)?;
-    let header = if stale { Vec::new() } else { source.bytes(&bin, Some(16)).ok()? };
-    let what = if stale { "stale" } else if header.len() < 16 || header[..8] != [b'G', b'E', b'O', b'R', b'N', b'G', 0, size_of::<usize>() as u8] || header[8..12] != 0x1234_5678u32.to_ne_bytes() { "incompatible" } else { return None };
+    let base = if stale { Vec::new() } else { source.bytes(&bin, None).ok()? };
+    let ptr = size_of::<usize>();
+    let what = if stale {
+        "stale"
+    } else if base.len() < 16 || base[..8] != [b'G', b'E', b'O', b'R', b'N', b'G', 0, ptr as u8] || base[8..12] != 0x1234_5678u32.to_ne_bytes() {
+        "incompatible"
+    } else if crate::nginx_version::since("1.30") && base.len() < 16 + 2 * ptr + 0x10000 * ptr {
+        "truncated"
+    } else if (crate::nginx_version::before("1.30") && !geo_base_walks(&base, ptr)) || crate::stream_upstream::crc32(0, &base[16..]).to_ne_bytes() != base[12..16] {
+        return Some(format!("CRC32 mismatch in binary geo range base \"{}\"", bin.display()));
+    } else {
+        return None;
+    };
     Some(format!("{what} binary geo range base \"{}\"", bin.display()))
+}
+
+fn geo_base_walks(base: &[u8], ptr: usize) -> bool {
+    let word = |at: usize| base.get(at..at + ptr).map(|b| usize::from_ne_bytes(b.try_into().unwrap()));
+    let mut at = 16;
+    loop {
+        let Some(data) = word(at + ptr) else { return false };
+        if data == 0 { break }
+        let len = u32::from_ne_bytes(base[at..at + 4].try_into().unwrap()) as usize & 0x0fff_ffff;
+        at += (2 * ptr + len).div_ceil(ptr) * ptr;
+    }
+    at += 2 * ptr + 0x10000 * ptr;
+    while at < base.len() {
+        loop {
+            let Some(value) = word(at) else { return false };
+            if value == 0 { break }
+            if at + 2 * ptr > base.len() { return false }
+            at += 2 * ptr;
+        }
+        at += ptr;
+    }
+    at == base.len()
 }
 
 #[cfg(test)]
@@ -495,7 +528,7 @@ pub(crate) mod tests {
             (Some((version, 101)), "ranges;\ninclude r.conf;", Some("incompatible")),
             (Some((order, 101)), "ranges;\ninclude r.conf;", Some("incompatible")),
             (Some((b"10.0.0.0-10.0.0.255 b;\n".to_vec(), 100)), "ranges;\ninclude r.conf;", Some("incompatible")),
-            (Some((geo_header(), 100)), "ranges;\ninclude r.conf;", None),
+            (Some((geo_base(&[], 0), 100)), "ranges;\ninclude r.conf;", None),
             (Some((geo_header(), 99)), "include r.conf;", None),
             (Some((Vec::new(), 100)), "default d;\ninclude r.conf;", None),
             (None, "ranges;\ninclude r.conf;", None),
@@ -508,6 +541,63 @@ pub(crate) mod tests {
                     assert_eq!(parsed.warnings, expected, "{} {module} {geo} {warned:?}", v.minor);
                     let block = parsed.directives[0].block.as_ref().unwrap()[0].block.as_ref().unwrap();
                     assert_eq!(block.last().unwrap().name, "10.0.0.0-10.0.0.255", "{} {module} {geo}", v.minor);
+                }
+            }
+        }
+    }
+
+    fn geo_base(tail: &[u8], crc_off: u32) -> Vec<u8> {
+        let ptr = size_of::<usize>();
+        let mut body = 1u32.to_ne_bytes().to_vec();
+        body.resize(ptr, 0);
+        body.extend((16 + 2 * ptr).to_ne_bytes());
+        body.extend(b"a");
+        body.resize(3 * ptr, 0);
+        body.resize(5 * ptr, 0);
+        let ranges = body.len();
+        body.resize(ranges + 0x10000 * ptr, 0);
+        let first = 16 + body.len();
+        body[ranges + 10 * ptr..ranges + 11 * ptr].copy_from_slice(&first.to_ne_bytes());
+        body.extend(16usize.to_ne_bytes());
+        body.extend([0; 4]);
+        body.resize(body.len().div_ceil(ptr) * ptr, 0);
+        body.resize(body.len() + ptr, 0);
+        body.extend(tail);
+        let mut base = geo_header();
+        base[12..16].copy_from_slice(&(crate::stream_upstream::crc32(0, &body) ^ crc_off).to_ne_bytes());
+        base.extend(body);
+        base
+    }
+
+    #[test]
+    fn a_truncated_or_corrupt_binary_geo_range_base_warns_as_the_chosen_nginx_does_and_the_text_file_is_read() {
+        use crate::nginx_version::{VERSIONS, before, with};
+        let mut header_only = geo_header();
+        header_only[12..16].copy_from_slice(&crate::stream_upstream::crc32(0, &[]).to_ne_bytes());
+        let mut short = geo_base(&[], 0);
+        short.truncate(short.len() - 1);
+        let mut body = short[16..].to_vec();
+        body.truncate(2 * size_of::<usize>() + 0x10000 * size_of::<usize>() - 1);
+        let mut cut = geo_header();
+        cut[12..16].copy_from_slice(&crate::stream_upstream::crc32(0, &body).to_ne_bytes());
+        cut.extend(body);
+        type Case = (Vec<u8>, fn() -> Option<&'static str>);
+        let cases: Vec<Case> = vec![
+            (geo_base(&[], 0), || None),
+            (geo_base(&[], 1), || Some("CRC32 mismatch in")),
+            (short, || Some("CRC32 mismatch in")),
+            (header_only, || Some(if before("1.30") { "CRC32 mismatch in" } else { "truncated" })),
+            (cut, || Some(if before("1.30") { "CRC32 mismatch in" } else { "truncated" })),
+            (geo_base(&[1, 2, 3], 0), || if before("1.30") { Some("CRC32 mismatch in") } else { None }),
+        ];
+        for v in VERSIONS {
+            for module in ["http", "stream"] {
+                for (i, (bin, warned)) in cases.iter().enumerate() {
+                    let (parsed, warned) = with(Some(v), || (binary_warnings(module, "ranges;\ninclude r.conf;", Some((bin.clone(), 100))).unwrap(), warned()));
+                    let expected: Vec<String> = warned.iter().map(|w| format!("{w} binary geo range base \"/c/r.conf.bin\" in /c/main.conf:4")).collect();
+                    assert_eq!(parsed.warnings, expected, "{} {module} case {i}", v.minor);
+                    let block = parsed.directives[0].block.as_ref().unwrap()[0].block.as_ref().unwrap();
+                    assert_eq!(block.last().unwrap().name, "10.0.0.0-10.0.0.255", "{} {module} case {i}", v.minor);
                 }
             }
         }
