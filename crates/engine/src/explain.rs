@@ -47,6 +47,7 @@ pub struct Ask {
     pub version: String,
     pub host_header: bool,
     pub unix: Option<String>,
+    pub files: Option<Vec<(String, bool)>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -181,7 +182,7 @@ mod tests {
     }
 
     fn ask(host: &str, method: &str, target: &str) -> Ask {
-        Ask { method: method.into(), host: host.into(), authority: host.into(), port: 80, target: target.into(), headers: Vec::new(), version: "HTTP/1.1".into(), host_header: true, unix: None }
+        Ask { method: method.into(), host: host.into(), authority: host.into(), port: 80, target: target.into(), headers: Vec::new(), version: "HTTP/1.1".into(), host_header: true, unix: None, files: None }
     }
 
     #[test]

@@ -25,7 +25,7 @@ NGINX_LOOP = (
     'done'
 )
 NGINX_VERSION = "nginx -V 2>&1; ldd \"$(command -v nginx)\" 2>&1 | grep -i -e pcre -e libc.so; dpkg-query -W libpcre2-8-0 libpcre3 2>&1; getent ahosts localhost 2>&1"
-CASE_KEYS = {"binary", "conf", "differs", "files", "gzip", "mtime", "reason", "request"}
+CASE_KEYS = {"binary", "conf", "differs", "docroot", "files", "gzip", "mtime", "reason", "request"}
 REQUEST_KEYS = {"method", "path", "host", "headers", "version", "unix", "differs", "reason"}
 NETWORK = "twinx-minors"
 SUBNET = "172.30.0.0/24"
@@ -89,6 +89,10 @@ def load(path):
     for name in [*data.get("files", {}), *data.get("binary", {}), *data.get("gzip", {})]:
         if not name.startswith("/") or name in CERTS:
             sys.exit(f"{path.name}: file {name} must be an absolute path other than {sorted(CERTS)}")
+    placed = [*data.get("files", {}), *data.get("binary", {}), *data.get("gzip", {})]
+    for name, text in data.get("docroot", {}).items():
+        if not name.startswith("/") or name in CERTS or name.rstrip("/") in [p.rstrip("/") for p in placed] or not isinstance(text, str) or (name.endswith("/") and text):
+            sys.exit(f"{path.name}: docroot {name} must be an absolute path apart from files, binary, gzip and {sorted(CERTS)}, with text, or ending in / with \"\" for a directory")
     for name, when in data.get("mtime", {}).items():
         if name not in [*data.get("files", {}), *data.get("binary", {}), *data.get("gzip", {})] or not isinstance(when, int):
             sys.exit(f"{path.name}: mtime {name} must name a file of the case and be an integer")
@@ -120,11 +124,23 @@ def request_bytes(r):
     return (head + "Connection: close\r\n\r\n").encode("utf-8", "surrogateescape")
 
 
-def request_json(name, r):
+def docroot_files(docroot):
+    found = set()
+    for name in docroot:
+        found.add(name)
+        parts = name.rstrip("/").split("/")[1:-1]
+        found.add("/")
+        for i in range(len(parts)):
+            found.add("/" + "/".join(parts[:i + 1]) + "/")
+    return sorted(found) if docroot else None
+
+
+def request_json(name, r, docroot=None):
     host = r.get("host", "localhost")
     headers = {**({} if host is False else {"Host": host}), **r.get("headers", {}), "Connection": "close"}
     unix = {"unix": f"/cases/{name}/{r['unix']}"} if "unix" in r else {}
-    return json.dumps({"scheme": "http", "host": ADDR, "port": 8080, **unix, "method": r.get("method", "GET"), "path": r["path"], "headers": headers,
+    files = {} if docroot is None else {"files": docroot}
+    return json.dumps({**files, "scheme": "http", "host": ADDR, "port": 8080, **unix, "method": r.get("method", "GET"), "path": r["path"], "headers": headers,
                        "version": "HTTP/" + r.get("version", "1.1"), "host_header": host is not False})
 
 
@@ -269,13 +285,20 @@ def main():
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(gzip.decompress(base64.b64decode(packed)))
             files[path] = list(target.read_bytes())
+        for path, text in data.get("docroot", {}).items():
+            target = d / "root" / path.lstrip("/")
+            if path.endswith("/"):
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text)
         for path, when in data.get("mtime", {}).items():
             os.utime(d / "root" / path.lstrip("/"), (when, when))
         if data.get("mtime"):
             (work / f"{name}.mtime").write_text("".join(f"{path}\t{when}\n" for path, when in data["mtime"].items()))
         (work / f"{name}.json").write_text(json.dumps(files))
         for i, r in enumerate(data.get("request", [])):
-            (work / f"{name}.request{i}.json").write_text(request_json(name, r))
+            (work / f"{name}.request{i}.json").write_text(request_json(name, r, docroot_files(data.get("docroot", {}))))
     failures = []
     beyond = []
     started = time.monotonic()
