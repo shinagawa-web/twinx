@@ -192,8 +192,10 @@ pub fn certified(b: &Builder<'_>, block: &[Directive], servers: &[ReadServer]) -
     let one_default = !b.names_noted() || !listens_on_a_name(block) || !servers.iter().any(tls);
     let quic: HashSet<&Socket> = servers.iter().flat_map(|s| &s.sockets).filter(|s| s.1).map(|s| &s.0).collect();
     let certain = one_default && b.all_read(&[Context::Http, Context::HttpServer]);
-    let listening: HashMap<&Socket, Vec<usize>> = by_address(servers.iter().map(|s| &s.listen[..])).into_iter().collect();
-    let defaults: HashMap<&Socket, Vec<usize>> = by_address(servers.iter().map(|s| &s.defaults[..])).into_iter().collect();
+    let tcp: Vec<Vec<Socket>> = servers.iter().map(|s| s.sockets.iter().filter(|s| !s.1).map(|s| s.0.clone()).collect()).collect();
+    let tcp_defaults: Vec<Vec<Socket>> = servers.iter().map(tcp_defaults).collect();
+    let listening: HashMap<&Socket, Vec<usize>> = by_address(tcp.iter().map(|s| &s[..])).into_iter().collect();
+    let defaults: HashMap<&Socket, Vec<usize>> = by_address(tcp_defaults.iter().map(|s| &s[..])).into_iter().collect();
     let what = "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive";
     let (mut found, mut places): (Vec<(usize, bool)>, HashMap<usize, usize>) = (Vec::new(), HashMap::new());
     for (addr, _) in by_address(servers.iter().map(|s| &s.ssl[..])) {
@@ -211,13 +213,18 @@ pub fn certified(b: &Builder<'_>, block: &[Directive], servers: &[ReadServer]) -
     Ok(())
 }
 
+fn tcp_defaults(s: &ReadServer) -> Vec<Socket> {
+    let mut quic = s.quic_defaults.clone();
+    s.defaults.iter().filter(|a| match quic.iter().position(|q| q == *a) { Some(i) => { quic.remove(i); false } None => true }).cloned().collect()
+}
+
 fn quic_certified(b: &Builder<'_>, at: &[&str], servers: &[ReadServer], certain: bool, ssl_refused: bool) -> Result<(), String> {
     let protocols = "\"ssl_protocols\" must enable TLSv1.3 for the \"listen ... quic\" directive";
     let certificate = "no \"ssl_certificate\" is defined for the \"listen ... quic\" directive";
     let tls = |s: &ReadServer| !s.level.ssl_certificate.is_empty() || s.level.ssl_reject_handshake;
     let on_quic = by_address(servers.iter().map(|s| &s.sockets[..])).into_iter().filter(|(socket, _)| socket.1);
     for ((addr, _), on) in on_quic {
-        let default = on.iter().copied().find(|&i| servers[i].defaults.contains(addr)).unwrap_or(on[0]);
+        let default = on.iter().copied().find(|&i| servers[i].quic_defaults.contains(addr)).unwrap_or(on[0]);
         let level = &servers[default].level;
         let refused = match () {
             _ if !level.ssl_certificate.is_empty() => (!level.ssl_protocols[1]).then_some((default, protocols)),

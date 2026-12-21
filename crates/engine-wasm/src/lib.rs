@@ -61,6 +61,7 @@ export interface ExplainRequest {
   version?: "HTTP/1.0" | "HTTP/1.1";
   host_header?: boolean;
   files?: string[] | null;
+  sni?: string | null;
 }
 
 export interface Setting extends Place {
@@ -357,6 +358,7 @@ pub fn read_request(json: &str) -> Result<Ask, String> {
     let mut r = Reader { s: json.chars().collect(), i: 0 };
     let (mut scheme, mut host, mut method, mut path, mut port, mut headers) = (None, None, None, None, None, Vec::new());
     let (mut version, mut host_header, mut unix, mut authority, mut files) = (String::from("HTTP/1.1"), true, None, None, None);
+    let mut sni = None;
     let read = r.object(|r, k| {
         match k.as_str() {
             "scheme" => scheme = Some(r.string()?),
@@ -370,14 +372,15 @@ pub fn read_request(json: &str) -> Result<Ask, String> {
             "authority" => authority = Some(r.string()?),
             "unix" if r.null().is_none() => unix = Some(r.string()?),
             "files" if r.null().is_none() => files = Some(r.strings()?),
-            "port" | "headers" | "unix" | "files" => {}
+            "sni" if r.null().is_none() => sni = Some(r.string()?),
+            "port" | "headers" | "unix" | "files" | "sni" => {}
             _ => return None,
         }
         Some(())
     });
     let read = read.filter(|()| r.i == r.s.len());
     let (Some(()), Some(scheme), Some(host), Some(method), Some(target)) = (read, scheme, host, method, path) else {
-        return Err("request must be an object with scheme, host, method and path, and perhaps port, unix, headers, version, host_header, authority and files".into())
+        return Err("request must be an object with scheme, host, method and path, and perhaps port, unix, headers, version, host_header, authority, files and sni".into())
     };
     let default = match scheme.as_str() { "http" => 80, "https" => 443, _ => return Err(format!("invalid scheme \"{scheme}\" in the request")) };
     let broken = |s: &str| s.contains(['\r', '\n']);
@@ -386,12 +389,12 @@ pub fn read_request(json: &str) -> Result<Ask, String> {
     if let Some(path) = unix.as_deref().filter(|p| p.is_empty() || p.contains('\0')) { return Err(format!("invalid unix socket path \"{path}\" in the request")) }
     if let Some(path) = files.iter().flatten().find(|p: &&String| !p.starts_with('/') || p.contains('\0')) { return Err(format!("invalid file path \"{path}\" in the request")) }
     let files = files.map(|list: Vec<String>| list.into_iter().map(|p| { let dir = p.ends_with('/'); (p, dir) }).collect());
-    if [&host, &method, &target].into_iter().chain(&authority).any(|s| broken(s)) || headers.iter().any(|(n, v)| broken(n) || broken(v)) { return Err("line break in the request".into()) }
+    if [&host, &method, &target].into_iter().chain(&authority).chain(&sni).any(|s| broken(s)) || headers.iter().any(|(n, v)| broken(n) || broken(v)) { return Err("line break in the request".into()) }
     if method.is_empty() || method.contains(' ') { return Err(format!("invalid method \"{method}\" in the request")) }
     if let Some((n, _)) = headers.iter().find(|(n, _)| n.contains(':')) { return Err(format!("invalid header name \"{n}\" in the request")) }
     let host = if host.parse::<Ipv6Addr>().is_ok() { format!("[{host}]") } else { host };
     let authority = authority.unwrap_or_else(|| port.map_or_else(|| host.clone(), |p: u16| format!("{host}:{p}")));
-    Ok(Ask { method, host, authority, port: port.unwrap_or(default), target, headers, version, host_header, unix, files })
+    Ok(Ask { method, host, authority, port: port.unwrap_or(default), target, headers, version, host_header, unix, files, sni })
 }
 
 struct Reader {
@@ -910,6 +913,8 @@ mod tests {
         assert_eq!(read(r#"{"scheme":"http","host":"a","port":8080,"method":"GET","path":"/","headers":{"X":"y"}}"#), Ok(("a".into(), "a:8080".into(), 8080, 1)));
         assert_eq!(read_request(r#"{"scheme":"http","host":"a","unix":"/a.sock","method":"GET","path":"/"}"#).map(|a| a.unix), Ok(Some("/a.sock".into())));
         assert_eq!(read_request(r#"{"scheme":"http","host":"a","unix":null,"method":"GET","path":"/"}"#).map(|a| a.unix), Ok(None));
+        assert_eq!(read_request(r#"{"scheme":"https","host":"a","sni":"b","method":"GET","path":"/"}"#).map(|a| a.sni), Ok(Some("b".into())));
+        assert_eq!(read_request(r#"{"scheme":"https","host":"a","sni":null,"method":"GET","path":"/"}"#).map(|a| a.sni), Ok(None));
         let files = |json: &str| read_request(&format!(r#"{{"scheme":"http","host":"a","method":"GET","path":"/","files":{json}}}"#)).map(|a| a.files);
         assert_eq!(files(r#"["/srv/a", "/srv/d/", "/"]"#), Ok(Some(vec![("/srv/a".into(), false), ("/srv/d/".into(), true), ("/".into(), true)])));
         assert_eq!(files("[]"), Ok(Some(Vec::new())));
