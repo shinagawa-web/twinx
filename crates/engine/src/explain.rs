@@ -153,7 +153,7 @@ impl Chosen<'_> {
         let mut out: Vec<Setting> = self.predicates.iter().map(|l| Setting { name: "location", value: l.path.clone(), at: Some(l.at.clone()) }).collect();
         out.extend(script(&self.server.level));
         if self.adds_slash || self.status.is_some() { return out }
-        if self.location.is_some() { out.extend(script(l)) }
+        if let Some(own) = self.location { out.extend(script(route::limited(&own.level, &self.asked.method).unwrap_or(&own.level))) }
         out.extend(l.try_files.iter().map(|t| Setting { name: "try_files", value: t.written.clone(), at: Some(t.at.clone()) }));
         let passes = l.proxy_id.is_some() || l.fastcgi_id.is_some() || l.memcached_id.is_some();
         if self.uri.ends_with('/') && !passes { out.extend(self.settings().into_iter().filter(|s| s.name == "index")) }

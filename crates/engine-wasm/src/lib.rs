@@ -714,7 +714,7 @@ fn followed_json(c: &mut Chosen<'_>) -> String {
     let steps: Vec<String> = f.steps.iter().map(|s| match s { Step::Location(i) => quote(&format!("location {}", name(*i))), Step::Said(s) => quote(s) }).collect();
     if let Some(&Step::Location(last)) = f.steps.iter().rev().find(|s| matches!(s, Step::Location(_))) {
         c.location = last.map(|i| &server.locations[i]);
-        c.level = c.location.map_or(&server.level, |l| route::limited(&l.level, &c.asked.method).unwrap_or(&l.level));
+        c.level = route::limited(f.level, &c.asked.method).unwrap_or(f.level);
     }
     let text = |s: Option<String>| s.map_or("null".into(), |s| quote(&s));
     let (status, body, location) = match f.answer {
@@ -916,6 +916,19 @@ mod tests {
         let c = ask("/c/z");
         assert!(c.contains(r#""steps":["location /c/","rewrite m:9 /c/z -> /d/z (break)"],"answer":{"status":null,"text":null,"location":null}"#), "{c}");
         assert!(c.contains(r#""args":["/c/"]"#), "{c}");
+    }
+
+    #[test]
+    fn a_matching_location_if_gives_the_if_level_settings() {
+        let conf = format!("{{\"m\":{}}}", quote("events { }\nhttp {\nserver {\nlisten 80;\nroot /r;\nlocation /a/ {\nadd_header X loc;\nif ($arg_q) {\nroot /q;\nadd_header X if;\n}\n}\n}\n}\n"));
+        let ask = |path: &str| explain_json(&conf, "m", &format!(r#"{{"scheme":"http","host":"a","method":"GET","path":"{path}"}}"#));
+        let hit = ask("/a/x?q=1");
+        assert!(hit.contains(r#""settings":[{"name":"root","value":"/q","file":"m","line":9},"#), "{hit}");
+        assert!(hit.contains(r#"{"name":"add_header","value":"X if","file":"m","line":10}]"#), "{hit}");
+        assert!(hit.contains(r#""not_evaluated":[{"name":"if","#), "{hit}");
+        let miss = ask("/a/x");
+        assert!(miss.contains(r#""settings":[{"name":"root","value":"/r","file":"m","line":5},"#), "{miss}");
+        assert!(miss.contains(r#"{"name":"add_header","value":"X loc","file":"m","line":7}]"#), "{miss}");
     }
 
     #[test]
