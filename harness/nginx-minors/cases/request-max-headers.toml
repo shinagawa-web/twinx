@@ -3,8 +3,14 @@ events { }
 http {
     max_headers 3;
     server {
-        listen 8080 http2;
+        listen 8080;
+        http2 on;
         return 200 "ok";
+    }
+    server {
+        listen 8080;
+        server_name b;
+        return 200 "b";
     }
 }
 '''
@@ -30,4 +36,16 @@ headers = { X-A = "1", X-B = "1", X-C = "1", Cookie = "a=b" }
 [[request]]
 path = "/"
 version = "2"
+headers = { X-A = "1", X-B = "1", X-C = "1", X-D = "1" }
+
+[[request]]
+path = "/"
+version = "2"
+host = "b"
+headers = { X-A = "1", X-B = "1", X-C = "1" }
+
+[[request]]
+path = "/"
+version = "2"
+host = "b"
 headers = { X-A = "1", X-B = "1", X-C = "1", X-D = "1" }
