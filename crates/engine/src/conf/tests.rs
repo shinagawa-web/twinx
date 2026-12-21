@@ -715,3 +715,15 @@ fn http_listen_on_a_name_resolved_twice_is_refused_before_1_23() {
         assert_eq!(error(minor, "twice.example:8080 backlog=10"), None, "{minor}");
     }
 }
+
+#[test]
+fn mail_set_real_ip_from_warns_of_low_address_bits_from_1_19() {
+    use crate::nginx_version::with;
+    let conf = "events {}\nmail {\nauth_http 127.0.0.1:9001/auth;\nset_real_ip_from 10.0.0.1/8;\nserver { listen 8143; protocol imap; }\n}";
+    let checked = |minor: &str| with(at_minor(minor), || checked_alone(conf).0.map(|c| c.warnings));
+    assert_eq!(checked("1.18").err(), Some("\"set_real_ip_from\" directive is not allowed here in t.conf:4".into()));
+    for minor in ["1.19", "1.31"] {
+        let warnings = checked(minor).unwrap();
+        assert!(warnings.iter().any(|w| w == "low address bits of 10.0.0.1/8 are meaningless in t.conf:4"), "{minor}: {warnings:?}");
+    }
+}

@@ -1,0 +1,11 @@
+conf = '''
+load_module modules/ngx_http_geoip_module.so;
+events { }
+http {
+    geoip_proxy 10.0.0.1/8;
+    server {
+        listen 8080;
+        return 200 "ok";
+    }
+}
+'''
