@@ -1,0 +1,11 @@
+conf = '''
+events { }
+http {
+    server {
+        location / {
+            proxy_cache nosuch;
+        }
+    }
+    client_max_body_size abc;
+}
+'''

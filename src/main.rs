@@ -213,6 +213,7 @@ fn load_unguarded(a: &Args) -> Result<(conf::Config, Vec<(PathBuf, Vec<u8>)>), S
     let (parsed, error) = config::read_up_to_error(&text, &file, dir, &disk::Disk);
     main.extend(parsed.directives);
     if let Some(e) = error { return Err(refused(&main, e)) }
+    parsed.warnings.iter().for_each(|w| report("warn", w, Some(&a.prefix.join(&a.error_log))));
     let mut read = vec![(file.clone(), text)];
     read.extend(globals.read.into_iter().chain(parsed.read));
     if !main.iter().any(|d| d.name == "error_log") { main.extend(config::parse(&format!("error_log \"{}\" error;", a.error_log.display()), &file, &disk::Disk)?); }

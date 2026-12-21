@@ -19,13 +19,45 @@ pub fn check(main: &[Directive]) -> Checked {
 }
 
 pub fn first_refusal(block: &[Directive], ctx: Context) -> Option<String> {
-    block.iter().find_map(|d| {
+    refusal_in(block, ctx, &mut Vec::new())
+}
+
+fn refusal_in(block: &[Directive], ctx: Context, defaults: &mut Vec<(String, usize)>) -> Option<String> {
+    block.iter().enumerate().find_map(|(i, d)| {
         let refusal = nginx_refusal(&d.name, Some(ctx), d.args.len(), Some(d.block.is_some()));
-        refusal.map(|r| format!("{} in {}", r.text(&d.name), d.at)).or_else(|| {
+        refusal.map(|r| format!("{} in {}", r.text(&d.name), d.at)).or_else(|| duplicate(&block[..i], d, ctx, defaults)).or_else(|| {
             let inner = d.block.as_deref().filter(|_| !DATA_BLOCKS.contains(&d.name.as_str()))?;
-            first_refusal(inner, inner_context(ctx, &d.name)?)
+            refusal_in(inner, inner_context(ctx, &d.name)?, defaults)
         })
     })
+}
+
+fn duplicate(before: &[Directive], d: &Directive, ctx: Context, defaults: &mut Vec<(String, usize)>) -> Option<String> {
+    match d.name.as_str() {
+        "root" | "alias" => {
+            let b = before.iter().find(|b| b.name == "root" || b.name == "alias")?;
+            let earlier = if b.name == d.name { String::new() } else { format!(", \"{}\" directive was specified earlier", b.name) };
+            Some(format!("\"{}\" directive is duplicate{earlier} in {}", d.name, d.at))
+        }
+        "listen" if ctx == Context::HttpServer => {
+            let server = before.as_ptr() as usize;
+            let addr = default_listen(&d.args)?;
+            if defaults.iter().any(|(a, s)| *a == addr && *s != server) { return Some(format!("a duplicate default server for {addr} in {}", d.at)) }
+            defaults.push((addr, server));
+            None
+        }
+        _ => None,
+    }
+}
+
+fn default_listen(args: &[String]) -> Option<String> {
+    let (first, rest) = args.split_first()?;
+    if !rest.iter().any(|a| a == "default_server" || a == "default") { return None }
+    if !rest.iter().all(|a| ["default_server", "default", "ssl", "http2", "proxy_protocol"].contains(&a.as_str())) { return None }
+    let (host, port) = first.rsplit_once(':').unwrap_or(("*", first));
+    let host = match host { "*" => "0.0.0.0".to_string(), _ => host.parse::<std::net::Ipv4Addr>().ok().map(|a| a.to_string()).filter(|a| a == host)? };
+    let port = port.parse::<u16>().ok().filter(|p| *p > 0 && p.to_string() == port)?;
+    Some(format!("{host}:{port}"))
 }
 
 pub fn inner_context(ctx: Context, name: &str) -> Option<Context> {
@@ -198,6 +230,32 @@ mod tests {
             assert_eq!(reported(text, ""), want, "{text}");
         }
         assert_eq!(reported("http {\n include a.conf;\n}\n", "server {\n nosuch;\n ;\n"), "unknown directive \"nosuch\" in /c/a.conf:2");
+    }
+
+    #[test]
+    fn a_duplicate_comes_before_a_later_syntax_error() {
+        for (text, want) in [
+            ("http {\n server {\n  root /a;\n  root /b;\n }\n}\n}\n", "\"root\" directive is duplicate in t:4"),
+            ("http {\n server {\n  location / {\n   alias /a/;\n   root /b;\n  }\n }\n}\nerror_log \"a;\n", "\"root\" directive is duplicate, \"alias\" directive was specified earlier in t:5"),
+            ("http {\n root /a;\n server {\n  root /b;\n  location / { alias /c/; alias /d/; }\n }\n", "\"alias\" directive is duplicate in t:5"),
+            ("http {\n server {\n  listen 80 default_server;\n }\n server {\n  listen *:80 default;\n }\n}\n}\n", "a duplicate default server for 0.0.0.0:80 in t:6"),
+            ("http {\n server { listen 127.0.0.1:8080 default_server ssl; }\n server { listen 127.0.0.1:8080 http2 default_server; }\n", "a duplicate default server for 127.0.0.1:8080 in t:3"),
+        ] {
+            assert_eq!(reported(text, ""), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_syntax_error_stays_after_what_nginx_does_not_refuse_while_reading() {
+        for (text, want) in [
+            ("http {\n server {\n  root /a;\n  location / { root /b; }\n }\n}\n}\n", "unexpected \"}\" in t:7"),
+            ("http {\n server {\n  server_name a;\n  server_name a;\n }\n server {\n  server_name a;\n }\n}\n}\n", "unexpected \"}\" in t:10"),
+            ("http {\n server { listen 80 default_server; }\n server { listen 81 default_server; }\n server { listen 127.0.0.1:80 default_server; }\n}\n}\n", "unexpected \"}\" in t:6"),
+            ("http {\n server { listen 80 default_server; }\n server { listen localhost:80 default_server; }\n}\n}\n", "unexpected \"}\" in t:5"),
+            ("stream {\n server { listen 80 default_server; }\n server { listen 80 default_server; }\n}\n}\n", "unexpected \"}\" in t:5"),
+        ] {
+            assert_eq!(reported(text, ""), want, "{text}");
+        }
     }
 
     #[test]

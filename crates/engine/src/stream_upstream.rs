@@ -119,7 +119,7 @@ static CRC32: [u32; 256] = {
     table
 };
 
-fn crc32(crc: u32, data: &[u8]) -> u32 {
+pub(crate) fn crc32(crc: u32, data: &[u8]) -> u32 {
     !data.iter().fold(!crc, |c, b| c >> 8 ^ CRC32[(c as u8 ^ b) as usize])
 }
 
