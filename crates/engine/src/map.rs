@@ -65,7 +65,11 @@ pub fn parse<T>(source: &str, block: &[Directive], template: &dyn Fn(&str) -> Re
         if d.args.len() != 1 || d.block.is_some() { return Err(format!("invalid number of the map parameters in {at}")) }
         let value = template(&d.args[0]).map_err(|e| format!("{e} in {at}"))?;
         let key = d.name.strip_prefix('\\').unwrap_or(&d.name);
-        if d.name == "default" { map.default.get_or_insert(value); continue }
+        if d.name == "default" {
+            if map.default.is_some() { return Err(format!("duplicate default map parameter in {at}")) }
+            map.default = Some(value);
+            continue
+        }
         if let Some(re) = key.strip_prefix('~') {
             let (caseless, re) = re.strip_prefix('*').map_or((false, re), |re| (true, re));
             let regex = Regex::new(re, caseless).map_err(|e| format!("{e} in {at}"))?;

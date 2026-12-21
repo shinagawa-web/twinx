@@ -1,0 +1,13 @@
+conf = '''
+events { }
+stream {
+    map $remote_addr $x {
+        default a;
+        default b;
+    }
+    server {
+        listen 8080;
+        return $x;
+    }
+}
+'''

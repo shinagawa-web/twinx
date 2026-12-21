@@ -93,6 +93,7 @@ mod tests {
         assert_eq!(maps("map $args $map_x { a b c; }").unwrap_err(), "invalid number of the map parameters in t:1");
         assert_eq!(maps("map $args $map_x { a b; A c; }").unwrap_err(), "conflicting parameter \"a\" in t:1");
         assert_eq!(maps("map $args $map_x { hostnames; *.a b; *.a c; }").unwrap_err(), "conflicting parameter \"*.a\" in t:1");
+        assert_eq!(maps("map $args $map_x { default a;\ndefault b; }").unwrap_err(), "duplicate default map parameter in t:2");
         assert!(maps("map $args $map_x { ~( b; }").is_err());
         assert!(maps("map $args $map_x { a $map_unknown_var; }").is_err());
     }

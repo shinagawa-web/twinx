@@ -1,0 +1,13 @@
+conf = '''
+events { }
+http {
+    map $uri $x {
+        default a;
+        default b;
+    }
+    server {
+        listen 8080;
+        return 200 $x;
+    }
+}
+'''
