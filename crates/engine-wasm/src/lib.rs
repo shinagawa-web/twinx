@@ -1038,10 +1038,10 @@ mod tests {
                 r#"{"message":"host \"late.invalid\" not resolved","file":"t.conf","line":10}"#
             ), true)
         );
-        let text = "events { }\nstream {\nssl_ech_file x;\nserver {\nlisten 127.0.0.1:9000;\nproxy_pass 127.0.0.1:9001;\n}\n}\nmail {\nauth_http 127.0.0.1:9002;\nserver {\nlisten 127.0.0.1:2525;\nprotocol smtp;\n}\n}\nhttp { server { listen 127.0.0.1:8080; } }\n";
+        let text = "events { }\nstream {\nfoo_bar x;\nserver {\nlisten 127.0.0.1:9000;\nproxy_pass 127.0.0.1:9001;\n}\n}\nmail {\nauth_http 127.0.0.1:9002;\nserver {\nlisten 127.0.0.1:2525;\nprotocol smtp;\n}\n}\nhttp { server { listen 127.0.0.1:8080; } }\n";
         assert_eq!(
             checked(text),
-            answer("null", r#"{"message":"\"ssl_ech_file\" directive is not supported by twinx: it needs ECH keys","file":"t.conf","line":3}"#, false)
+            answer(r#"{"message":"unknown directive \"foo_bar\"","file":"t.conf","line":3}"#, r#"{"message":"unknown directive \"foo_bar\", perhaps from a third-party module","file":"t.conf","line":3}"#, true)
         );
     }
 

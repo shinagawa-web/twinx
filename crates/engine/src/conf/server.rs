@@ -133,6 +133,7 @@ impl Builder<'_> {
         if let Some(Err(e)) = l.ssl_ecdh_curve.as_deref().filter(|_| self.analysis && !self.loading && missing_ca.is_none() && (!l.ssl_certificate.is_empty() || l.ssl_reject_handshake)).map(crate::tls_names::server_curves) {
             self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::Tls(ssl::Load::Refused { error: e })));
         }
+        if l.ssl_ech_file && missing_ca.is_none() && (!l.ssl_certificate.is_empty() || l.ssl_reject_handshake) { self.obsolete.push(ssl::ECH_IGNORED.into()) }
         let sessions = &l.ssl_sessions;
         if sessions.early_data && sessions.tickets && !l.ssl_session_ticket_key.is_empty() && (!l.ssl_certificate.is_empty() || l.ssl_reject_handshake) {
             let what = "\"ssl_session_ticket_key\" with \"ssl_early_data on\" is not implemented by twinx".to_string();

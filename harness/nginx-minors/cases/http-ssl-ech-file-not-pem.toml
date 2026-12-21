@@ -1,0 +1,16 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        ssl_ech_file /etc/nginx/case/http-ssl-ech-file-not-pem/ech.pem;
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/http-ssl-ech-file-not-pem/ech.pem" = '''
+not an ech key
+'''

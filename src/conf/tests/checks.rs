@@ -142,7 +142,6 @@ fn directives_that_need_what_twinx_lacks_say_what_it_lacks() {
         ("http { server { location / { image_filter resize 10 10; } } }", "image_filter", "libgd"),
         ("http { image_filter_jpeg_quality 75; }", "image_filter_jpeg_quality", "libgd"),
         ("ssl_engine pkcs11;", "ssl_engine", "an OpenSSL ENGINE"),
-        ("http { server { ssl_ech_file ech.pem; } }", "ssl_ech_file", "ECH keys"),
     ];
     for (text, name, needs) in cases {
         let message = format!("\"{name}\" directive is not supported by twinx: it needs {needs}");

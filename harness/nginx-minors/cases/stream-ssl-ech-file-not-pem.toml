@@ -1,0 +1,17 @@
+conf = '''
+events { }
+stream {
+    server {
+        listen 9000 ssl;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        ssl_ech_file /etc/nginx/case/stream-ssl-ech-file-not-pem/ech.pem;
+        proxy_pass 127.0.0.1:9001;
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/stream-ssl-ech-file-not-pem/ech.pem" = '''
+not an ech key
+'''
