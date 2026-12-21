@@ -49,6 +49,7 @@ pub mod split;
 pub mod stream_upstream;
 pub mod symlinks;
 pub mod template;
+pub mod try_files;
 pub mod tls;
 pub mod tls_files;
 pub mod tls_keys;

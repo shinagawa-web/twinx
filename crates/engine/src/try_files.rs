@@ -1,0 +1,80 @@
+use std::path::{Path, PathBuf};
+
+use crate::conf::LevelOf;
+use crate::conf::kind::Kind;
+use crate::location::TryFiles;
+use crate::vars::Template;
+
+pub fn name(t: &Template, render: impl Fn(&Template) -> String) -> String {
+    render(t);
+    render(t)
+}
+
+pub fn dir<K: Kind>(level: &LevelOf<K>, render: impl Fn(&Template) -> String) -> PathBuf {
+    level.alias.clone().unwrap_or_else(|| level.root_vars.as_ref().map_or_else(|| level.root.clone(), |t| PathBuf::from(render(t))))
+}
+
+#[cfg(unix)]
+pub fn os_path(name: &str) -> PathBuf {
+    use std::os::unix::ffi::OsStringExt;
+    PathBuf::from(std::ffi::OsString::from_vec(crate::vars::bytes(name)))
+}
+
+#[cfg(not(unix))]
+pub fn os_path(name: &str) -> PathBuf {
+    PathBuf::from(name)
+}
+
+pub fn tried<K: Kind>(tf: &TryFiles, level: &LevelOf<K>, uri: &str, render: impl Fn(&Template) -> String, is_dir: impl Fn(&Path) -> Option<bool>) -> Option<(String, PathBuf)> {
+    tf.files.iter().find_map(|(t, wants_dir)| {
+        let name = name(t, &render);
+        let rest = level.alias.as_ref().and(level.alias_len).and_then(|n| name.strip_prefix(uri.get(..n)?)).unwrap_or(&name);
+        let path = os_path(&format!("{}{rest}", dir(level, &render).display()));
+        (is_dir(&path) == Some(*wants_dir)).then(|| (name.to_string(), path))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::conf::kind::Plain;
+    use crate::location::try_files;
+
+    fn rendered(t: &Template) -> String {
+        t.0.iter().map(|p| match p { crate::vars::Part::Text(s) => s.clone(), crate::vars::Part::Var(_) => "/v".to_string() }).collect()
+    }
+
+    fn files(paths: &[(&str, bool)]) -> impl Fn(&Path) -> Option<bool> {
+        let map: HashMap<PathBuf, bool> = paths.iter().map(|(p, d)| (PathBuf::from(p), *d)).collect();
+        move |p: &Path| map.get(p).copied()
+    }
+
+    #[test]
+    fn the_first_name_whose_kind_matches_is_picked_under_root() {
+        let tf = try_files(&Default::default(), &["/a".into(), "/b/".into(), "/c".into(), "=404".into()]).unwrap();
+        let level = LevelOf::<Plain> { root: "/r".into(), ..LevelOf::default() };
+        let test = files(&[("/r/a", true), ("/r/b", true), ("/r/c", false)]);
+        assert_eq!(tried(&tf, &level, "/x", rendered, &test), Some(("/b".to_string(), PathBuf::from("/r/b"))));
+        assert_eq!(tried(&tf, &level, "/x", rendered, files(&[("/r/a", true)])), None);
+    }
+
+    #[test]
+    fn alias_strips_the_location_prefix_and_root_variables_are_rendered() {
+        let tf = try_files(&Default::default(), &["/l/f".into(), "=404".into()]).unwrap();
+        let level = LevelOf::<Plain> { alias: Some("/al/".into()), alias_len: Some(3), ..LevelOf::default() };
+        assert_eq!(tried(&tf, &level, "/l/f", rendered, files(&[("/al/f", false)])), Some(("/l/f".to_string(), PathBuf::from("/al/f"))));
+        assert_eq!(dir(&level, rendered), PathBuf::from("/al/"));
+        let level = LevelOf::<Plain> { root: "/fixed".into(), root_vars: Some(Template::parse("/w$uri").unwrap()), ..LevelOf::default() };
+        assert_eq!(dir(&level, rendered), PathBuf::from("/w/v"));
+    }
+
+    #[test]
+    fn a_name_is_rendered_twice_and_the_second_value_kept() {
+        let calls = Cell::new(0);
+        let t = Template::parse("/n").unwrap();
+        assert_eq!(name(&t, |_| { calls.set(calls.get() + 1); format!("/{}", calls.get()) }), "/2");
+    }
+}

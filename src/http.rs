@@ -3004,21 +3004,15 @@ async fn try_files(tf: &TryFiles, level: &Level, r: &Request, prefix: &str, clie
 }
 
 pub(crate) fn try_files_name(t: &Template, r: &Request) -> String {
-    t.render(r, &Sent::default());
-    t.render(r, &Sent::default())
+    twinx_engine::try_files::name(t, |t| t.render(r, &Sent::default()))
 }
 
 pub(crate) fn try_files_dir<K: Kind>(level: &LevelOf<K>, r: &Request) -> PathBuf {
-    level.alias.clone().unwrap_or_else(|| root(level, r))
+    twinx_engine::try_files::dir(level, |t| t.render(r, &Sent::default()))
 }
 
 pub(crate) fn tried_file<K: Run>(tf: &TryFiles, level: &LevelOf<K>, r: &Request) -> Option<(String, PathBuf)> {
-    tf.files.iter().find_map(|(name, dir)| {
-        let name = try_files_name(name, r);
-        let rest = level.alias.as_ref().and(level.alias_len).and_then(|n| name.strip_prefix(r.uri.get(..n)?)).unwrap_or(&name);
-        let path = os_path(&format!("{}{rest}", try_files_dir(level, r).display()));
-        K::tested(level, r, &path).is_ok_and(|m| m.is_dir() == *dir).then(|| (name.to_string(), path))
-    })
+    twinx_engine::try_files::tried(tf, level, &r.uri, |t| t.render(r, &Sent::default()), |p| K::tested(level, r, p).ok().map(|m| m.is_dir()))
 }
 
 fn nonblocking(p: &std::path::Path) -> crate::ofc::Opened {
@@ -4064,10 +4058,7 @@ impl<K: Run> Env for Scope<'_, '_, '_, K> {
     }
 }
 
-fn os_path(name: &str) -> PathBuf {
-    use std::os::unix::ffi::OsStringExt;
-    PathBuf::from(std::ffi::OsString::from_vec(crate::vars::bytes(name)))
-}
+use twinx_engine::try_files::os_path;
 
 fn root<K: Kind>(level: &LevelOf<K>, r: &Request) -> PathBuf {
     level.root_vars.as_ref().map_or_else(|| level.root.clone(), |t| PathBuf::from(t.render(r, &Sent::default())))
