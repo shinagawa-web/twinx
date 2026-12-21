@@ -148,7 +148,7 @@ impl Builder<'_> {
         let servers: Vec<ReadServer> = servers.map(|(i, d)| { self.later.after = i; self.server(d.block.as_deref().unwrap_or_default(), &level, &d.at, &d.end).map(|s| ReadServer { at: d.at.clone(), ..s }) }).collect::<Result<_, _>>()?;
         self.later = Later::default();
         let analysis = self.analysis;
-        let at_end = |e: String| if analysis { e } else { format!("{e} in {end}") };
+        let at_end = |e: String| format!("{e} in {end}");
         if servers.iter().any(|s| s.level.large_header_buffers.1 < s.level.connection_pool) { self.failed_at_http_end = true; return Err(at_end("the \"large_client_header_buffers\" size must be equal to or greater than \"connection_pool_size\"".into())) }
         ssl::ssl_on_certified(self, block, &servers)?;
         if analysis {

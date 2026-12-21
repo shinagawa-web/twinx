@@ -78,7 +78,7 @@ fn header_buffers() {
     assert_eq!(e, "the \"large_client_header_buffers\" size must be equal to or greater than \"connection_pool_size\" in t.conf:1");
     let text = "http {\nserver {\nconnection_pool_size 16k;\nlarge_client_header_buffers 4 8k;\n}\n}";
     assert_eq!(build_text(text).unwrap_err(), "the \"large_client_header_buffers\" size must be equal to or greater than \"connection_pool_size\" in t.conf:6");
-    assert_eq!(analyzed(text).0.unwrap_err(), "the \"large_client_header_buffers\" size must be equal to or greater than \"connection_pool_size\"");
+    assert_eq!(analyzed(text).0.unwrap_err(), "the \"large_client_header_buffers\" size must be equal to or greater than \"connection_pool_size\" in t.conf:6");
     assert!(build_text("http { connection_pool_size 16k; large_client_header_buffers 4 16k; server { } }").is_ok());
 }
 

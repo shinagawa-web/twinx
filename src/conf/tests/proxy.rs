@@ -135,7 +135,7 @@ fn checks_merged_proxy_buffers() {
     }
     let text = "http {\nserver {\nlocation / {\nproxy_buffers 1 4k;\n}\n}\n}";
     assert_eq!(build_text(text).unwrap_err(), format!("{TWO} in t.conf:7"));
-    assert_eq!(analyzed(text).0.unwrap_err(), TWO);
+    assert_eq!(analyzed(text).0.unwrap_err(), format!("{TWO} in t.conf:7"));
     for http in ["proxy_buffers 1 4k;", "proxy_buffers 1 4k; server { proxy_buffers 3 4k; }", "proxy_buffer_size 0; server { }", "server { proxy_buffers 2 8k; proxy_busy_buffers_size 8k; proxy_temp_file_write_size 8k; proxy_max_temp_file_size 8k; }"] {
         assert!(build_text(&format!("http {{ {http} }}")).is_ok(), "{http}");
     }

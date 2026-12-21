@@ -669,8 +669,9 @@ mod tests {
             let report = checked(&text, Vec::new());
             assert_eq!(report.error.map(|e| e.message).as_deref(), Some("could not build map_hash, you should increase map_hash_bucket_size: 64"));
         }
-        let report = checked(&format!("variables_hash_max_size 0;\n{buffers}"), Vec::new());
-        assert_eq!(report.error.map(|e| e.message).as_deref(), Some("\"proxy_busy_buffers_size\" must be less than the size of all \"proxy_buffers\" minus one buffer"));
+        let report = checked(&format!("events {{ }}\nhttp {{\nvariables_hash_max_size 0;\n{buffers}}}\n"), Vec::new());
+        let error = report.error.unwrap();
+        assert_eq!((error.message.as_str(), error.at), ("\"proxy_busy_buffers_size\" must be less than the size of all \"proxy_buffers\" minus one buffer", Some(("/c/t.conf".to_string(), 8))));
     }
 
     #[test]
