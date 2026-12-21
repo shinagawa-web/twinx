@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::config::{Files, Unread};
-use crate::nginx_version::since;
+use crate::nginx_version::{before, since};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -242,6 +242,10 @@ fn read(kind: Kind, path: &Path, at: &str, files: &dyn Files) -> Result<bool, St
         Kind::TicketKey if data.len() != 48 && data.len() != 80 => Err(format!("\"{p}\" must be 48 or 80 bytes in {at}")),
         Kind::Dhparam if !dh_block(&data) => Err(format!("PEM_read_bio_DHparams(\"{p}\") failed (SSL: {})", if since("1.25") { "error:0480006C:PEM routines::no start line:Expecting: DH PARAMETERS" } else { "error:0909006C:PEM routines:get_name:no start line:Expecting: DH PARAMETERS" })),
         Kind::Dhparam if let Some(e) = dh_der(&data) => Err(format!("PEM_read_bio_DHparams(\"{p}\") failed (SSL: {e})")),
+        Kind::Stapling => match ocsp_der(&data) {
+            Some(e) => Err(format!("d2i_OCSP_RESPONSE_bio(\"{p}\") failed{e}")),
+            None => Ok(true),
+        },
         Kind::Dhparam => match crate::tls_keys::weak_dhparam(&data) {
             Some(e) => Err(format!("SSL_CTX_set_tmp_dh(\"{p}\") failed (SSL: {e})")),
             None => Ok(true),
@@ -256,6 +260,32 @@ fn fopen(path: &Path, mode: &str, code: i32) -> String {
         (2, false) => format!(" (SSL: error:02001002:system library:fopen:No such file or directory:fopen('{p}','{mode}') error:2006D080:BIO routines:BIO_new_file:no such file)"),
         (2, true) => format!(" (SSL: error:80000002:system library::No such file or directory:calling fopen({p}, {mode}) error:10000080:BIO routines::no such file)"),
         _ => String::new(),
+    }
+}
+
+fn ocsp_der(data: &[u8]) -> Option<String> {
+    let new = since("1.25");
+    let queue = |e: &str| Some(format!(" (SSL: {e})"));
+    if data.is_empty() && since("1.30") && before("1.31") { return queue("error:0680008E:asn1 encoding routines::not enough data") }
+    if data.is_empty() { return if new { Some(String::new()) } else { queue("error:0D07207B:asn1 encoding routines:ASN1_get_object:header too long") } }
+    let short = || queue(if new { "error:0680008E:asn1 encoding routines::not enough data" } else { "error:0D07207B:asn1 encoding routines:ASN1_get_object:header too long" });
+    let Some(&first) = data.get(1) else { return short() };
+    let (len, head) = match first {
+        0..=0x7f => (first as usize, 2),
+        0x81..=0x84 => {
+            let n = (first & 0x7f) as usize;
+            let Some(bytes) = data.get(2..2 + n) else { return short() };
+            (bytes.iter().fold(0usize, |a, &b| a << 8 | b as usize), 2 + n)
+        }
+        _ => return None,
+    };
+    if data[0] & 0x1f == 0x1f { return None }
+    if data.len() - head < len { return queue(if new { "error:0680008E:asn1 encoding routines::not enough data" } else { "error:0D06B08E:asn1 encoding routines:asn1_d2i_read_bio:not enough data" }) }
+    if data[0] != 0x30 { return queue(if new { "error:068000A8:asn1 encoding routines::wrong tag error:0688010A:asn1 encoding routines::nested asn1 error:Type=OCSP_RESPONSE" } else { "error:0D0680A8:asn1 encoding routines:asn1_check_tlen:wrong tag error:0D07803A:asn1 encoding routines:asn1_item_embed_d2i:nested asn1 error:Type=OCSP_RESPONSE" }) }
+    match data.get(head) {
+        _ if len == 0 => queue(if new { "error:06800079:asn1 encoding routines::field missing:Field=responseStatus, Type=OCSP_RESPONSE" } else { "error:0D078079:asn1 encoding routines:asn1_item_embed_d2i:field missing:Field=responseStatus, Type=OCSP_RESPONSE" }),
+        Some(&tag) if tag != 0x0a => queue(if new { "error:068000A8:asn1 encoding routines::wrong tag error:0688010A:asn1 encoding routines::nested asn1 error error:0688010A:asn1 encoding routines::nested asn1 error:Field=responseStatus, Type=OCSP_RESPONSE" } else { "error:0D0680A8:asn1 encoding routines:asn1_check_tlen:wrong tag error:0D06C03A:asn1 encoding routines:asn1_d2i_ex_primitive:nested asn1 error error:0D08303A:asn1 encoding routines:asn1_template_noexp_d2i:nested asn1 error:Field=responseStatus, Type=OCSP_RESPONSE" }),
+        _ => None,
     }
 }
 
@@ -651,6 +681,21 @@ pAQeBBx1uRWWZdmD43mWIEL2M00IGEuEUJUGoPzsSAsE
     fn read_at(minor: &str, kind: Kind, data: Option<&[u8]>) -> Result<bool, String> {
         let files = Given(data.map(|d| (PathBuf::from("/c/f"), d.to_vec())).into_iter().collect());
         crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find(minor).unwrap()), || super::read(kind, Path::new("/c/f"), "t.conf:3", &files))
+    }
+
+    #[test]
+    fn a_stapling_file_that_is_not_an_ocsp_response_is_refused() {
+        let at = |minor, data: &[u8]| read_at(minor, Kind::Stapling, Some(data)).unwrap_err();
+        assert_eq!(at("1.18", b""), "d2i_OCSP_RESPONSE_bio(\"/c/f\") failed (SSL: error:0D07207B:asn1 encoding routines:ASN1_get_object:header too long)");
+        assert_eq!(at("1.31", b""), "d2i_OCSP_RESPONSE_bio(\"/c/f\") failed");
+        assert_eq!(at("1.30", b""), "d2i_OCSP_RESPONSE_bio(\"/c/f\") failed (SSL: error:0680008E:asn1 encoding routines::not enough data)");
+        assert_eq!(at("1.18", b"not an OCSP response\n"), "d2i_OCSP_RESPONSE_bio(\"/c/f\") failed (SSL: error:0D06B08E:asn1 encoding routines:asn1_d2i_read_bio:not enough data)");
+        assert_eq!(at("1.31", b"not an OCSP response\n"), "d2i_OCSP_RESPONSE_bio(\"/c/f\") failed (SSL: error:0680008E:asn1 encoding routines::not enough data)");
+        assert_eq!(at("1.24", &[0x04, 0x00]), "d2i_OCSP_RESPONSE_bio(\"/c/f\") failed (SSL: error:0D0680A8:asn1 encoding routines:asn1_check_tlen:wrong tag error:0D07803A:asn1 encoding routines:asn1_item_embed_d2i:nested asn1 error:Type=OCSP_RESPONSE)");
+        assert_eq!(at("1.25", &[0x04, 0x00]), "d2i_OCSP_RESPONSE_bio(\"/c/f\") failed (SSL: error:068000A8:asn1 encoding routines::wrong tag error:0688010A:asn1 encoding routines::nested asn1 error:Type=OCSP_RESPONSE)");
+        assert_eq!(at("1.31", &[0x30, 0x00]), "d2i_OCSP_RESPONSE_bio(\"/c/f\") failed (SSL: error:06800079:asn1 encoding routines::field missing:Field=responseStatus, Type=OCSP_RESPONSE)");
+        assert_eq!(at("1.18", &[0x30, 0x03, 0x02, 0x01, 0x01]), "d2i_OCSP_RESPONSE_bio(\"/c/f\") failed (SSL: error:0D0680A8:asn1 encoding routines:asn1_check_tlen:wrong tag error:0D06C03A:asn1 encoding routines:asn1_d2i_ex_primitive:nested asn1 error error:0D08303A:asn1 encoding routines:asn1_template_noexp_d2i:nested asn1 error:Field=responseStatus, Type=OCSP_RESPONSE)");
+        assert_eq!(read_at("1.31", Kind::Stapling, Some(&[0x30, 0x03, 0x0a, 0x01, 0x01])), Ok(true));
     }
 
     #[test]
