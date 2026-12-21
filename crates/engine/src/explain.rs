@@ -83,14 +83,18 @@ pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>
     let speaks = |s: &ReadServer| s.level.http2 || config.servers.iter().any(|o| o.http2.contains(on));
     if h2 && !speaks(route::default_server(config, on)) { return Ok(Err(400)) }
     let first = &route::default_server(config, on).level;
+    let steps = Default::default();
+    let level_of = |host: &str| crate::request::valid_host(host).and_then(|h| route::named(config, on, Some(&h), &steps).ok().flatten()).map_or(first, |f| &f.0.level);
+    let mut reading = if h2 && ask.host_header { level_of(&ask.authority) } else { first };
     let mut kept = Ask { headers: Vec::new(), ..ask.clone() };
     for (n, v) in &ask.headers {
         let n = if h2 { n.to_ascii_lowercase() } else { n.clone() };
-        match if h2 { h2_header(&n, v, first.underscores_in_headers, first.ignore_invalid_headers) } else { Ok(true) } {
+        match if h2 { h2_header(&n, v, reading.underscores_in_headers, reading.ignore_invalid_headers) } else { Ok(true) } {
             Ok(keep) => if keep && !(h2 && n.bytes().any(|c| c <= 0x20 || c == 0x7f)) { kept.headers.push((n, v.clone())) },
             Err(Some(status)) => return Ok(Err(status)),
             Err(None) => return Err(H2_RESET.into()),
         }
+        if h2 && !ask.host_header && kept.headers.last().is_some_and(|(n, _)| n == "host") { reading = level_of(v) }
     }
     let ask = &kept;
     let host_header = ask.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("host")).map(|(_, v)| v.as_str());
@@ -99,7 +103,10 @@ pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>
     let head = head(ask);
     let parsed = parse(to, head.as_bytes(), first, h2);
     if let Err(status) = parsed && status != 405 { return Ok(Err(status)) }
-    let steps = Default::default();
+    if h2 {
+        headers.retain(|(n, _)| host_header.is_none() && n.eq_ignore_ascii_case("host"));
+        headers.extend(ask.headers.iter().map(|(n, v)| (n.clone(), v.trim_matches(' ').to_string())));
+    }
     let Ok(found) = route::named(config, on, host.as_deref(), &steps) else { return Ok(Err(parsed.err().unwrap_or(500))) };
     let server = found.as_ref().map_or_else(|| route::default_server(config, on), |f| f.0);
     let counted = if h2 { ask.headers.iter().filter(|(n, _)| !n.eq_ignore_ascii_case("cookie")).count() } else { headers.len() };
@@ -360,6 +367,23 @@ mod tests {
         }
         assert_eq!(status("1.28", &method("TRACE", "/", with(3, "HTTP/1.1", 0))), Some(405));
         assert_eq!(status("1.28", &method("CONNECT", "a:443", with(4, "HTTP/2.0", 0))), Some(405));
+    }
+
+    #[test]
+    fn http2_fields_dropped_as_invalid_do_not_count_toward_max_headers() {
+        let a = accepted("max_headers 3;\nserver { listen 80 http2 default_server; server_name a; }\nserver { listen 80 http2; server_name u; underscores_in_headers on; }\nserver { listen 80 http2; server_name k; ignore_invalid_headers off; }");
+        let h2 = |host: &str, names: &[&str]| Ask { version: "HTTP/2.0".into(), headers: names.iter().map(|n| (n.to_string(), if *n == "Host" { host } else { "1" }.into())).collect(), host_header: !names.contains(&"Host"), ..ask(host, "GET", "/") };
+        let sent = |minor: &str, r: &Ask| crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find(minor).unwrap()), || choose(&a.config, r).unwrap().map(|c| c.asked.headers.into_iter().map(|(n, _)| n).filter(|n| !n.eq_ignore_ascii_case("host")).collect::<Vec<_>>().join(" ")));
+        for minor in ["1.29", "1.30", "1.31"] {
+            assert_eq!(sent(minor, &h2("a", &["x-a", "x-b", "x-c", "x_d", "x.e"])), Ok("x-a x-b x-c".into()), "{minor}");
+            assert_eq!(sent(minor, &h2("a", &["x_d", "x.e", "x-a", "x-b", "x-c", "x-f"])), Err(400), "{minor}");
+            assert_eq!(sent(minor, &h2("u", &["x-a", "x-b", "x_d", "x.e"])), Ok("x-a x-b x_d".into()), "{minor}");
+            assert_eq!(sent(minor, &h2("u", &["x-a", "x-b", "x-c", "x_d"])), Err(400), "{minor}");
+            assert_eq!(sent(minor, &h2("k", &["x-a", "x-b", "x.e"])), Ok("x-a x-b x.e".into()), "{minor}");
+            assert_eq!(sent(minor, &h2("k", &["x-a", "x-b", "x-c", "x.e"])), Err(400), "{minor}");
+            assert_eq!(sent(minor, &h2("u", &["x_d", "Host", "x-a", "x-b"])), Ok("x-a x-b".into()), "{minor}");
+            assert_eq!(sent(minor, &h2("u", &["Host", "x_d", "x-a", "x-b"])), Err(400), "{minor}");
+        }
     }
 
     #[test]
