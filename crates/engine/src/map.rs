@@ -114,19 +114,15 @@ impl<T> Map<T> {
 
 pub enum Picked<'m> {
     Unknown,
-    Failed(Failed),
     Found(Option<&'m Template>, Vec<(String, String)>),
 }
 
-pub fn pick<'m>(map: &'m Map, env: &impl Values, steps: &Steps) -> Picked<'m> {
+pub fn pick<'m>(map: &'m Map, env: &impl Values, steps: &Steps, failed: &mut dyn FnMut(Failed)) -> Picked<'m> {
     let source = render(&map.source, env);
     let Some(key) = source.known() else { return Picked::Unknown };
-    let mut failure = None;
-    let found = map.lookup(key, steps, &mut |f| failure = Some(f));
-    match (failure, found) {
-        (Some(f), _) => Picked::Failed(f),
-        (None, Some((t, captures))) => Picked::Found(Some(t), captures),
-        (None, None) => Picked::Found(None, Vec::new()),
+    match map.lookup(key, steps, failed) {
+        Some((t, captures)) => Picked::Found(Some(t), captures),
+        None => Picked::Found(None, Vec::new()),
     }
 }
 
@@ -154,8 +150,8 @@ pub fn evaluate(map: &Map, env: &impl Values, steps: &Steps) -> Value {
     let key = std::ptr::from_ref(map) as usize;
     if EVALUATING.with_borrow(|e| e.contains(&key)) { return Value::Known(Vec::new()) }
     EVALUATING.with_borrow_mut(|e| e.push(key));
-    let value = match pick(map, env, steps) {
-        Picked::Unknown | Picked::Failed(_) => Value::Unknown,
+    let value = match pick(map, env, steps, &mut |_| {}) {
+        Picked::Unknown => Value::Unknown,
         Picked::Found(None, _) => Value::Known(Vec::new()),
         Picked::Found(Some(t), captures) => {
             let rendered = render(t, &Captured { env, captures: &captures });

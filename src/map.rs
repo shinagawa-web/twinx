@@ -26,13 +26,12 @@ fn cached(map: &Map, r: &Request, s: &Sent) -> String {
     if EVALUATING.with_borrow(|e| e.contains(&key)) { return String::new() }
     EVALUATING.with_borrow_mut(|e| e.push(key));
     let own = Default::default();
-    let value = match pick(map, &Sending(r, s, Now::default()), if map.volatile { &own } else { &r.shared.steps }) {
+    let value = match pick(map, &Sending(r, s, Now::default()), if map.volatile { &own } else { &r.shared.steps }, &mut |failed| crate::vars::regex_failed(r, &failed)) {
         Picked::Found(Some(t), captures) => {
             if !captures.is_empty() { r.clear_captures() }
             captures.into_iter().for_each(|(name, value)| r.set_var(&name, value));
             t.render(r, s)
         }
-        Picked::Failed(failed) => { crate::vars::regex_failed(r, &failed); String::new() }
         Picked::Found(None, _) | Picked::Unknown => String::new(),
     };
     EVALUATING.with_borrow_mut(|e| e.retain(|&k| k != key));

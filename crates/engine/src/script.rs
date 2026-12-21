@@ -513,6 +513,14 @@ mod tests {
     }
 
     #[test]
+    fn a_map_regex_over_the_match_limit_gives_the_default() {
+        let mut env = asked();
+        env.target = format!("/?Name={}!", "a".repeat(30));
+        let maps = r"map $arg_name $m_a { default other; ~^(a+)+\1$ bad; ~^a later; }";
+        assert_eq!(mapped(&[], maps, "$m_a", &env).known(), Some("other"));
+    }
+
+    #[test]
     fn a_map_from_an_unknown_variable_is_unknown() {
         let maps = "map $remote_addr $m_a { default d; } map $arg_name $m_b { default $msec; }";
         let r = mapped(&[], maps, "$m_a$m_b", &asked());
