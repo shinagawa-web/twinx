@@ -320,6 +320,8 @@ fn stream_servers_share_addresses_by_name_and_pass_connections_to_listening_port
     let c = build_text("stream { server { listen 127.0.0.1:9000; listen 127.0.0.1:9001 proxy_protocol; return 1; } server { listen 127.0.0.1:9000 default_server; listen 127.0.0.1:9001; server_name b; return 1; } }").unwrap();
     assert_eq!((&c.stream[0].defaults, &c.stream[1].defaults), (&vec![], &vec!["127.0.0.1:9000".parse().unwrap()]));
     assert_eq!(c.stream[1].proxy_protocol_listen, ["127.0.0.1:9001".parse().unwrap()]);
+    let c = build_text("stream { server { listen 127.0.0.1:9000 udp default_server; return 1; } server { listen 127.0.0.1:9000 default_server; listen 127.0.0.1:9000 udp; server_name b; return 1; } }").unwrap();
+    assert_eq!((&c.stream[0].defaults, &c.stream[0].udp_defaults, &c.stream[1].defaults, &c.stream[1].udp_defaults), (&vec![], &vec!["127.0.0.1:9000".parse().unwrap()], &vec!["127.0.0.1:9000".parse().unwrap()], &vec![]));
     assert_eq!(err("stream { server { listen 127.0.0.1:9000 default_server; return 1; }\nserver { listen 127.0.0.1:9000 default_server; server_name b; return 1; } }"), "a duplicate default server for 127.0.0.1:9000 in t.conf:2");
     assert_eq!(err("stream { server { listen 127.0.0.1:9000 backlog=10 default_server; return 1; }\nserver { listen 127.0.0.1:9000 bind default_server; server_name b; return 1; } }"), "duplicate listen options for 127.0.0.1:9000 in t.conf:2");
     assert!(build_text("stream { server { listen 127.0.0.1:9000 backlog=10; return 1; } server { listen 127.0.0.1:9000; listen 127.0.0.1:9000 udp bind; server_name b; return 1; } server { listen 127.0.0.1:9000 udp; server_name c; return 1; } }").is_ok());
@@ -443,7 +445,7 @@ fn a_stream_server_block_is_read_into_plain_data() {
     assert_eq!(server.binds, [(b, true), (c, false)]);
     assert_eq!((server.sockets.len(), server.udp_sockets.len()), (0, 1));
     assert_eq!(ignored, ["accept filters \"accept_filter=dataready\" are not supported on this platform, ignored in t.conf:4"]);
-    assert_eq!(stream_server(&crate::host::Os, &block[0], &[a].into(), &mut Default::default(), &mut Vec::new(), &mut ignored, false).unwrap_err(), "a duplicate default server for 127.0.0.1:9000 in t.conf:2");
+    assert_eq!(stream_server(&crate::host::Os, &block[0], &[(a, false)].into(), &mut Default::default(), &mut Vec::new(), &mut ignored, false).unwrap_err(), "a duplicate default server for 127.0.0.1:9000 in t.conf:2");
     let empty = parse("server {\nreturn 1;\n}", Path::new("t.conf")).unwrap();
     assert_eq!(stream_server(&crate::host::Os, &empty[0], &Default::default(), &mut Default::default(), &mut Vec::new(), &mut ignored, false).unwrap_err(), "no \"listen\" is defined for server in t.conf:1");
 }

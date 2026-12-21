@@ -1,0 +1,13 @@
+conf = '''
+events { }
+stream {
+    server {
+        listen 9000 udp default_server;
+        return a;
+    }
+    server {
+        listen 9000 default_server;
+        return b;
+    }
+}
+'''

@@ -1,0 +1,16 @@
+conf = '''
+events { }
+stream {
+    server {
+        listen 9443 ssl;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        return a;
+    }
+    server {
+        listen 9443 udp default_server;
+        listen 9443 ssl;
+        return b;
+    }
+}
+'''
