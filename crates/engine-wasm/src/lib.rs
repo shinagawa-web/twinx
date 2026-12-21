@@ -264,6 +264,53 @@ impl Files for MapFiles {
 
 pub struct Page<'a>(pub &'a MapFiles);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Machine {
+    pub open_files: Option<u64>,
+    pub cpus: usize,
+    pub root: bool,
+}
+
+impl Default for Machine {
+    fn default() -> Self { Machine { open_files: None, cpus: 1, root: true } }
+}
+
+impl Machine {
+    pub fn parse(text: &str) -> Result<Machine, String> {
+        let mut m = Machine::default();
+        for pair in text.split(',').filter(|p| !p.is_empty()) {
+            let (key, value) = pair.split_once('=').ok_or_else(|| format!("host input \"{pair}\" is not key=value"))?;
+            let bad = || format!("host input \"{pair}\" has an invalid value");
+            match key {
+                "open_files" => m.open_files = Some(value.parse().map_err(|_| bad())?),
+                "cpus" => m.cpus = value.parse().ok().filter(|&n| n > 0).ok_or_else(bad)?,
+                "root" => m.root = match value { "yes" => true, "no" => false, _ => return Err(bad()) },
+                _ => return Err(format!("unknown host input \"{key}\"")),
+            }
+        }
+        Ok(m)
+    }
+}
+
+pub struct Hosted<'a>(pub &'a MapFiles, pub Machine);
+
+impl Host for Hosted<'_> {
+    fn asks_system(&self) -> bool { false }
+    fn only_checks(&self) -> bool { true }
+    fn open_files(&self) -> Option<u64> { self.1.open_files }
+    fn root(&self) -> bool { self.1.root }
+    fn cpus(&self) -> usize { self.1.cpus }
+    fn page_size(&self) -> u64 { Page(self.0).page_size() }
+    fn cacheline(&self) -> u64 { Page(self.0).cacheline() }
+    fn hostname(&self) -> Option<String> { None }
+    fn user(&self, name: &str) -> std::io::Result<u32> { Page(self.0).user(name) }
+    fn group(&self, name: &str) -> std::io::Result<u32> { Page(self.0).group(name) }
+    fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> { Page(self.0).resolve(host, port) }
+    fn addrinfo(&self, _: &str) -> Vec<IpAddr> { Vec::new() }
+    fn trial_map(&self, size: u64) -> Result<Box<dyn core::any::Any>, String> { twinx_engine::host::sized_only(size) }
+    fn files(&self) -> &dyn Files { self.0 }
+}
+
 impl Host for Page<'_> {
     fn asks_system(&self) -> bool { false }
     fn only_checks(&self) -> bool { true }
@@ -615,11 +662,11 @@ fn said_json(said: &Said) -> String {
     format!("{{\"message\":{},{}}}", quote(&said.message), at_json(file, line))
 }
 
-fn check_files(files_json: &str, main: &str, whole: bool, mtimes: BTreeMap<String, i64>) -> Result<report::Report, String> {
+fn check_files(files_json: &str, main: &str, whole: bool, mtimes: BTreeMap<String, i64>, machine: Machine) -> Result<report::Report, String> {
     let map = read_files(files_json).ok_or(NOT_FILES)?;
     let files = if whole { MapFiles::whole(map) } else { MapFiles::new(map) }.timed(mtimes);
     let (text, _open) = files.read(Path::new(main))?;
-    Ok(report::check(&text, Path::new(main), &files, &Page(&files)))
+    Ok(if machine == Machine::default() { report::check(&text, Path::new(main), &files, &Page(&files)) } else { report::check(&text, Path::new(main), &files, &Hosted(&files, machine)) })
 }
 
 fn failed_report(message: String) -> report::Report {
@@ -639,7 +686,11 @@ pub fn check_json_with(files_json: &str, main: &str, whole: bool) -> String {
 }
 
 pub fn check_json_timed(files_json: &str, main: &str, whole: bool, mtimes: BTreeMap<String, i64>) -> String {
-    report_json(&check_files(files_json, main, whole, mtimes).unwrap_or_else(failed_report))
+    check_json_hosted(files_json, main, whole, mtimes, Machine::default())
+}
+
+pub fn check_json_hosted(files_json: &str, main: &str, whole: bool, mtimes: BTreeMap<String, i64>, machine: Machine) -> String {
+    report_json(&check_files(files_json, main, whole, mtimes, machine).unwrap_or_else(failed_report))
 }
 
 fn report_json(report: &report::Report) -> String {
@@ -862,6 +913,28 @@ mod tests {
 
     fn files(list: &[&str]) -> MapFiles {
         MapFiles::new(list.iter().map(|p| (p.to_string(), Vec::new())).collect())
+    }
+
+    #[test]
+    fn host_inputs_are_read_as_key_value_pairs() {
+        assert_eq!(Machine::parse(""), Ok(Machine::default()));
+        assert_eq!(Machine::parse("open_files=20000,cpus=4,root=no"), Ok(Machine { open_files: Some(20000), cpus: 4, root: false }));
+        assert!(Machine::parse("cpus=0").is_err());
+        assert!(Machine::parse("nofile=1").is_err());
+        assert!(Machine::parse("root").is_err());
+    }
+
+    #[test]
+    fn the_open_file_limit_given_as_a_host_input_warns_as_nginx_t_does() {
+        let conf = |events: &str| format!("{{\"m\":{}}}", quote(&format!("error_log stderr warn;\n{events}\nevents {{ worker_connections 30000; }}\n")));
+        let warned = |text: &str, machine| check_json_hosted(text, "m", false, BTreeMap::new(), machine).contains("30000 worker_connections exceed open file resource limit: ");
+        let limit = Machine { open_files: Some(20000), ..Machine::default() };
+        assert!(!warned(&conf(""), Machine::default()));
+        assert!(warned(&conf(""), limit));
+        assert!(check_json_hosted(&conf(""), "m", false, BTreeMap::new(), limit).contains("limit: 20000"));
+        assert!(check_json_hosted(&conf("worker_rlimit_nofile 25000;"), "m", false, BTreeMap::new(), limit).contains("limit: 25000"));
+        assert!(!warned(&conf("worker_rlimit_nofile 30000;"), limit));
+        assert!(!warned(&conf(""), Machine { open_files: Some(30000), ..Machine::default() }));
     }
 
     #[test]

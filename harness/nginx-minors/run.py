@@ -77,6 +77,8 @@ done
 STAMP = re.compile(r"^(?:\d{4}/\d\d/\d\d \d\d:\d\d:\d\d|nginx:) (\[\w+\]) (?:\d+#\d+: )?")
 STARTED = re.compile(r"\bstart [a-z ]+ (\d+)$")
 STOP = ("signal process started", "signal 15 (SIGTERM) received")
+HOST_INPUTS = "ulimit -Sn; nproc; id -u"
+RLIMIT = re.compile(r"getrlimit\(RLIMIT_NOFILE\): (\d+):")
 NGINX_VERSION = "nginx -V 2>&1; ldd \"$(command -v nginx)\" 2>&1 | grep -i -e pcre -e libc.so; dpkg-query -W libpcre2-8-0 libpcre3 2>&1; getent ahosts localhost 2>&1"
 CASE_KEYS = {"binary", "conf", "differs", "docroot", "files", "gzip", "mtime", "reason", "request"}
 REQUEST_KEYS = {"method", "path", "host", "headers", "version", "unix", "sni", "differs", "reason"}
@@ -153,6 +155,12 @@ def start_report(root, name, minor):
         return None
     text = "".join((d / f).read_text(errors="replace") for f in (f"start-{minor}.out", f"start-{minor}.log") if (d / f).exists())
     return wait.read_text().strip(), start_lines(text)
+
+
+def host_inputs(said, logs):
+    soft, cpus, uid = said.split()
+    read = next((m.group(1) for text in logs if (m := RLIMIT.search(text))), None)
+    return f"open_files={read or soft},cpus={cpus},root={'yes' if uid == '0' else 'no'}", read
 
 
 def load(path):
@@ -484,7 +492,11 @@ def main():
                 if loud or how not in ("workers", "settled"):
                     print(f"START {how}  {minor}  {name}  {'; '.join(loud)}".rstrip())
             print(f"== start at {minor}: " + ", ".join(f"{how} {n}" for how, n in sorted(waits.items())))
-            out = subprocess.run([binary, "check", minor, "/cases"] + [str(work / f"{n}.json") for n in cases], check=True, capture_output=True, text=True).stdout
+            logs = [(root / name / f"start-{minor}.log").read_text(errors="replace") for name in cases if (root / name / f"start-{minor}.log").exists()]
+            said = subprocess.run(["docker", "exec", cid, "sh", "-c", HOST_INPUTS], check=True, capture_output=True, text=True).stdout
+            host, read = host_inputs(said, logs)
+            print(f"== host at {minor}: {host} (open_files from {'getrlimit(RLIMIT_NOFILE) in the start log' if read else 'ulimit -Sn'})")
+            out = subprocess.run([binary, "check", f"--host={host}", minor, "/cases"] + [str(work / f"{n}.json") for n in cases], check=True, capture_output=True, text=True).stdout
             twinx = {pathlib.Path(line.split("\t", 1)[0]).stem: json.loads(line.split("\t", 1)[1]) for line in out.splitlines()}
             for name, data in cases.items():
                 nginx_out = (root / name / f"nginx-{minor}.out").read_text()
