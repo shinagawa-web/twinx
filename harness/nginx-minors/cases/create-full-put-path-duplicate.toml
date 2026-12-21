@@ -1,0 +1,7 @@
+conf = '''
+events { }
+http {
+    create_full_put_path on;
+    create_full_put_path off;
+}
+'''

@@ -1,0 +1,11 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        location / {
+            grpc_ssl_certificate_cache valid=5s;
+        }
+    }
+}
+'''

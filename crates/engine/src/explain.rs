@@ -3,7 +3,7 @@ use core::net::IpAddr;
 use crate::addr::Socket;
 use crate::conf::{OpOf, ReadConfig, ReadLevel, ReadLocation, ReadServer};
 use crate::location::Match;
-use crate::request::{Head, parse};
+use crate::request::{Head, authority, parse};
 use crate::route;
 use crate::server_name::ServerName;
 
@@ -68,14 +68,18 @@ pub struct Chosen<'a> {
     pub uri: String,
     pub predicates: Vec<&'a ReadLocation>,
     pub status: Option<u16>,
+    pub asked: crate::script::Asked,
 }
 
 pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>, u16>, String> {
     let on = listen(config, &ask.host, ask.port, ask.unix.as_deref())?;
     let (mut method, mut uri, mut target, mut line, mut headers, mut host) = Default::default();
     let to = Head { method: &mut method, uri: &mut uri, target: &mut target, line: &mut line, headers: &mut headers, host: &mut host };
+    let h2 = ask.version == "HTTP/2.0";
+    let host_header = ask.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("host")).map(|(_, v)| v.as_str());
+    if h2 && let Err(status) = authority(ask.host_header.then_some(ask.authority.as_str()), host_header) { return Ok(Err(status)) }
     let head = head(ask);
-    if let Err(status) = parse(to, head.as_bytes(), &route::default_server(config, on).level, false) { return Ok(Err(status)) }
+    if let Err(status) = parse(to, head.as_bytes(), &route::default_server(config, on).level, h2) { return Ok(Err(status)) }
     let steps = Default::default();
     let Ok(found) = route::named(config, on, host.as_deref(), &steps) else { return Ok(Err(500)) };
     let server = found.as_ref().map_or_else(|| route::default_server(config, on), |f| f.0);
@@ -88,7 +92,13 @@ pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>
     let location = found_location.map(|i| &server.locations[i]);
     let level = location.map_or(&server.level, |l| route::limited(&l.level, &method).unwrap_or(&l.level));
     let status = location.filter(|l| l.level.internal && server.level.script.is_empty()).map(|_| 404);
-    Ok(Ok(Chosen { on, server, named: found.map(|f| f.1), location, level, adds_slash, uri, predicates, status }))
+    let asked = crate::script::Asked {
+        method: method.clone(), uri: uri.clone(), target, line, headers, host,
+        server_name: server.names.first().map(name).unwrap_or_default(), server_port: ask.port, files: ask.files.clone(),
+        nginx_version: crate::nginx_version::chosen().tag.trim_start_matches("release-").to_string(),
+        ..Default::default()
+    };
+    Ok(Ok(Chosen { on, server, named: found.map(|f| f.1), location, level, adds_slash, uri, predicates, status, asked }))
 }
 
 impl Chosen<'_> {
@@ -201,6 +211,22 @@ mod tests {
         assert_eq!(at(None, "v"), "t:5");
         assert_eq!(at(Some("x"), "v"), "t:5");
         assert_eq!(at(Some(""), "v"), "t:5");
+    }
+
+    #[test]
+    fn http2_authority_and_host_rules_follow_the_minor() {
+        let a = accepted("server { listen 80; server_name a; }\nserver { listen 80 default_server; server_name b; }");
+        let h2 = |authority: bool, host: Option<&str>| Ask { version: "HTTP/2.0".into(), host_header: authority, headers: host.map(|h| vec![("Host".into(), h.into())]).unwrap_or_default(), ..ask("a", "GET", "/") };
+        let status = |minor: &str, r: &Ask| crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find(minor).unwrap()), || choose(&a.config, r).unwrap().map(|c| c.server.at.clone()));
+        for minor in ["1.18", "1.27", "1.28", "1.31"] {
+            assert_eq!(status(minor, &h2(false, None)), Err(400), "{minor}");
+            assert_eq!(status(minor, &h2(true, None)), Ok("t:3".into()), "{minor}");
+            assert_eq!(status(minor, &h2(false, Some("a"))), Ok("t:3".into()), "{minor}");
+            assert_eq!(status(minor, &h2(true, Some("b"))), Err(400), "{minor}");
+            assert_eq!(status(minor, &Ask { version: "HTTP/1.1".into(), ..h2(true, Some("a")) }), Ok("t:3".into()), "{minor}");
+        }
+        assert_eq!(status("1.27", &h2(true, Some("a"))), Err(400));
+        assert_eq!(status("1.28", &h2(true, Some("a"))), Ok("t:3".into()));
     }
 
     #[test]

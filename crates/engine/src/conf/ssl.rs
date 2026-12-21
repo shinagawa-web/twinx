@@ -122,14 +122,15 @@ pub fn ssl_to(name: &str) -> Option<(usize, &str)> {
 }
 
 pub fn cert_cache_params(name: &str, args: &[String]) -> Result<Option<[u64; 3]>, String> {
-    let mut values = [("max", 0), ("inactive", 10), ("valid", 60)];
+    let (mut values, mut off) = ([("max", 0), ("inactive", 10), ("valid", 60)], false);
     for a in args {
-        if a == "off" { return Ok(None); }
+        if a == "off" { off = true; continue; }
         let invalid = format!("invalid parameter \"{a}\"");
         let (name, value) = a.split_once('=').ok_or(invalid.clone())?;
         let slot = values.iter_mut().find(|v| v.0 == name).ok_or(invalid.clone())?;
-        slot.1 = if name == "max" { value.parse().ok().filter(|v| *v > 0) } else { crate::expires::parse_time(value).filter(|v| *v >= 0) }.ok_or(invalid)?;
+        slot.1 = if name == "max" { Some(value).filter(|v| v.bytes().all(|b| b.is_ascii_digit())).and_then(|v| v.parse().ok()).filter(|v| *v > 0) } else { crate::expires::parse_time(value).filter(|v| *v >= 0) }.ok_or(invalid)?;
     }
+    if off { return Ok(None); }
     let [max, inactive, valid] = values.map(|v| v.1 as u64);
     if max == 0 { return Err(format!("\"{name}\" must have the \"max\" parameter")); }
     Ok(Some([max, inactive, valid]))

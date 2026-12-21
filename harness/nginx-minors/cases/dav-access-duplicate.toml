@@ -1,0 +1,7 @@
+conf = '''
+events { }
+http {
+    dav_access user:rw;
+    dav_access group:r;
+}
+'''

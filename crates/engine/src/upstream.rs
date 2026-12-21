@@ -63,6 +63,7 @@ pub struct StickyCookie {
 
 impl StickyCookie {
     pub fn parse(names: &crate::vars::Names, args: &[String]) -> Result<StickyCookie, String> {
+        if args[0].is_empty() { return Err("\"sticky\" directive empty cookie name".into()) }
         let mut c = StickyCookie { name: args[0].clone(), expires: None, domain: None, path: None, samesite: None, secure: false, httponly: false };
         let mut seen: Vec<&str> = Vec::new();
         for a in &args[1..] {
@@ -172,6 +173,7 @@ mod tests {
     fn wrong_parameters_of_a_sticky_cookie_are_refused() {
         let args = |a: &str| a.split(' ').map(String::from).collect::<Vec<_>>();
         let err = |a: &str| StickyCookie::parse(&crate::vars::Names::default(), &args(a)).unwrap_err();
+        assert_eq!(err(""), "\"sticky\" directive empty cookie name");
         assert_eq!(err("s foo"), "unknown parameter \"foo\"");
         assert_eq!(err("s secure=1"), "unknown parameter \"secure=1\"");
         assert_eq!(err("s expires=-1"), "\"sticky\" directive invalid \"expires\" parameter value");

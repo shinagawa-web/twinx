@@ -1,0 +1,10 @@
+conf = '''
+events { }
+stream {
+    ssl_certificate_cache off max=0;
+    server {
+        listen 9000;
+        return x;
+    }
+}
+'''

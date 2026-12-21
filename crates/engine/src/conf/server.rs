@@ -142,6 +142,9 @@ impl Builder<'_> {
         }
         let options = ssl::ServerOptions { verify: l.ssl_verify_client > 0, sessions: l.ssl_sessions.clone(), compress: l.ssl_certificate_compression, ciphers: l.ssl_ciphers.as_ref().map(|c| c.0.clone()), protocols: l.ssl_protocols, prefer: l.ssl_prefer_server_ciphers, curves: l.ssl_ecdh_curve.clone(), crl: l.ssl_crl.clone(), depth: l.ssl_verify_depth, ocsp: l.ssl_ocsp.map(|leaf| crate::tls::Ocsp { leaf, responder: l.ssl_ocsp_responder.clone(), cache: l.ssl_ocsp_cache.clone() }), ticket_keys: l.ssl_session_ticket_key.clone(), stapling: l.ssl_stapling.then(|| crate::tls::Stapling { verify: l.ssl_stapling_verify, responder: l.ssl_stapling_responder.clone(), file: l.ssl_stapling_file.clone() }), client_ca: l.ssl_client_certificate.clone() };
         let strict = !l.ssl_certificate.is_empty() || l.ssl_reject_handshake;
+        let stapling_conflict = (strict && missing_ca.is_none() && l.ssl_stapling && l.ssl_certificate_compression).then(|| ssl::Load::Refused { error: "\"ssl_stapling\" is incompatible with \"ssl_certificate_compression\"".into() });
+        let mut options = options;
+        if stapling_conflict.is_some() { options.stapling = None }
         if self.analysis && !self.loading {
             let commanded = conf_commands("ssl_conf_command", &l.ssl_conf_command, &mut { l.ssl_protocols }).and_then(|c| if self.host.files().complete() { c.loadable("ssl_conf_command") } else { Ok(c) });
             if let Err(e) = &commanded { if strict && missing_ca.is_none() { return Err(e.clone()) } }
@@ -164,13 +167,13 @@ impl Builder<'_> {
                 files.extend(cas.into_iter().filter_map(|(kind, path)| path.map(|p| (kind, p.clone(), given(kind.directive())))));
                 files.extend(l.ssl_dhparam.iter().map(|f| (Kind::Dhparam, f.clone(), given("ssl_dhparam"))));
                 files.extend(l.ssl_session_ticket_key.iter().map(|f| (Kind::TicketKey, f.clone(), self.block_end.clone())));
-                files.extend(l.ssl_stapling_file.iter().filter(|_| l.ssl_stapling).map(|f| (Kind::Stapling, f.clone(), given("ssl_stapling_file"))));
+                files.extend(l.ssl_stapling_file.iter().filter(|_| l.ssl_stapling && stapling_conflict.is_none()).map(|f| (Kind::Stapling, f.clone(), given("ssl_stapling_file"))));
                 files.extend(commanded.iter().flat_map(|c| &c.files[0]).filter(|f| !f.to_string_lossy().contains('$')).map(|f| (Kind::ConfCertificate, f.clone(), given("ssl_conf_command"))));
                 files.extend(commanded.iter().flat_map(|c| &c.files[1]).filter(|f| !f.to_string_lossy().contains('$')).map(|f| (Kind::ConfPrivateKey, f.clone(), given("ssl_conf_command"))));
                 files.extend(commanded.iter().flat_map(|c| &c.files[2]).map(|f| (Kind::ConfChainCaFile, f.clone(), given("ssl_conf_command"))));
             }
             if !self.host.files().complete() && !files.is_empty() {
-                let stapling = (l.ssl_stapling && l.ssl_stapling_file.is_none() && strict && missing_ca.is_none()).then(|| l.ssl_stapling_responder.clone());
+                let stapling = (l.ssl_stapling && l.ssl_stapling_file.is_none() && strict && missing_ca.is_none() && stapling_conflict.is_none()).then(|| l.ssl_stapling_responder.clone());
                 let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), module: "", files, passwords: l.ssl_password_file.clone(), stapling };
                 self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::TlsFiles(load)));
             }
@@ -180,6 +183,7 @@ impl Builder<'_> {
             let load = ssl::Load::Server { load: Box::new(load), commands: l.ssl_conf_command.clone(), strict, dhparam: l.ssl_dhparam.clone().filter(|_| strict), cache: l.ssl_certificate_cache_id };
             self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::Tls(load)));
         }
+        if let Some(refused) = stapling_conflict { self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::Tls(refused))) }
         let level = s.level.clone();
         s.children = self.locations(block, None, &level, &mut s.locations)?;
         s.named = s.locations.iter().any(|l| matches!(l.kind, Match::Named));

@@ -7,6 +7,8 @@ use twinx_engine::addr::Socket;
 use twinx_engine::conf;
 use twinx_engine::config::{self, Directive, Files, Note};
 use twinx_engine::explain::{self, Ask, Chosen, Setting};
+use twinx_engine::follow::{self, Answer, Step};
+use twinx_engine::{route, script};
 use twinx_engine::host::Host;
 use twinx_engine::nginx_directives::{Args, Context};
 use twinx_engine::nginx_version::{self, NginxVersion, VERSIONS};
@@ -88,7 +90,15 @@ export interface ExplainAnswer {
   location: ExplainLocation | null;
   settings: Setting[];
   not_evaluated: Setting[];
+  steps: string[];
+  answer: Followed | null;
   may_differ: boolean;
+}
+
+export interface Followed {
+  status: number | null;
+  text: string | null;
+  location: string | null;
 }
 
 export interface NginxDirective {
@@ -347,7 +357,7 @@ pub fn read_files(json: &str) -> Option<BTreeMap<String, Vec<u8>>> {
 pub fn read_request(json: &str) -> Result<Ask, String> {
     let mut r = Reader { s: json.chars().collect(), i: 0 };
     let (mut scheme, mut host, mut method, mut path, mut port, mut headers) = (None, None, None, None, None, Vec::new());
-    let (mut version, mut host_header, mut unix, mut files) = (String::from("HTTP/1.1"), true, None, None);
+    let (mut version, mut host_header, mut unix, mut authority, mut files) = (String::from("HTTP/1.1"), true, None, None, None);
     let mut sni = None;
     let read = r.object(|r, k| {
         match k.as_str() {
@@ -359,6 +369,7 @@ pub fn read_request(json: &str) -> Result<Ask, String> {
             "headers" if r.null().is_none() => r.object(|r, k| { headers.push((k, r.string()?)); Some(()) })?,
             "version" => version = r.string()?,
             "host_header" => host_header = r.boolean()?,
+            "authority" => authority = Some(r.string()?),
             "unix" if r.null().is_none() => unix = Some(r.string()?),
             "files" if r.null().is_none() => files = Some(r.strings()?),
             "sni" if r.null().is_none() => sni = Some(r.string()?),
@@ -369,19 +380,20 @@ pub fn read_request(json: &str) -> Result<Ask, String> {
     });
     let read = read.filter(|()| r.i == r.s.len());
     let (Some(()), Some(scheme), Some(host), Some(method), Some(target)) = (read, scheme, host, method, path) else {
-        return Err("request must be an object with scheme, host, method and path, and perhaps port, unix, headers, version, host_header, files and sni".into())
+        return Err("request must be an object with scheme, host, method and path, and perhaps port, unix, headers, version, host_header, authority, files and sni".into())
     };
     let default = match scheme.as_str() { "http" => 80, "https" => 443, _ => return Err(format!("invalid scheme \"{scheme}\" in the request")) };
     let broken = |s: &str| s.contains(['\r', '\n']);
-    if !matches!(version.as_str(), "HTTP/1.0" | "HTTP/1.1") { return Err(format!("invalid version \"{version}\" in the request")) }
+    if version == "HTTP/2" { version = "HTTP/2.0".into() }
+    if !matches!(version.as_str(), "HTTP/1.0" | "HTTP/1.1" | "HTTP/2.0") { return Err(format!("invalid version \"{version}\" in the request")) }
     if let Some(path) = unix.as_deref().filter(|p| p.is_empty() || p.contains('\0')) { return Err(format!("invalid unix socket path \"{path}\" in the request")) }
     if let Some(path) = files.iter().flatten().find(|p: &&String| !p.starts_with('/') || p.contains('\0')) { return Err(format!("invalid file path \"{path}\" in the request")) }
     let files = files.map(|list: Vec<String>| list.into_iter().map(|p| { let dir = p.ends_with('/'); (p, dir) }).collect());
-    if [&host, &method, &target].into_iter().chain(&sni).any(|s| broken(s)) || headers.iter().any(|(n, v)| broken(n) || broken(v)) { return Err("line break in the request".into()) }
+    if [&host, &method, &target].into_iter().chain(&authority).chain(&sni).any(|s| broken(s)) || headers.iter().any(|(n, v)| broken(n) || broken(v)) { return Err("line break in the request".into()) }
     if method.is_empty() || method.contains(' ') { return Err(format!("invalid method \"{method}\" in the request")) }
     if let Some((n, _)) = headers.iter().find(|(n, _)| n.contains(':')) { return Err(format!("invalid header name \"{n}\" in the request")) }
     let host = if host.parse::<Ipv6Addr>().is_ok() { format!("[{host}]") } else { host };
-    let authority = port.map_or_else(|| host.clone(), |p: u16| format!("{host}:{p}"));
+    let authority = authority.unwrap_or_else(|| port.map_or_else(|| host.clone(), |p: u16| format!("{host}:{p}")));
     Ok(Ask { method, host, authority, port: port.unwrap_or(default), target, headers, version, host_header, unix, files, sni })
 }
 
@@ -682,9 +694,9 @@ fn chosen_json(c: &Chosen<'_>) -> String {
 
 const NOTHING: &str = "\"server\":null,\"location\":null,\"settings\":[]";
 
-fn answer(error: Option<&Said>, notes: &[Note], status: Option<u16>, chosen: &str, open: &[Setting], differs: bool) -> String {
+fn answer(error: Option<&Said>, notes: &[Note], status: Option<u16>, chosen: &str, open: &[Setting], followed: &str, differs: bool) -> String {
     format!(
-        "{{\"error\":{},\"notes\":[{}],\"status\":{},{chosen},\"not_evaluated\":[{}],\"may_differ\":{differs}}}",
+        "{{\"error\":{},\"notes\":[{}],\"status\":{},{chosen},\"not_evaluated\":[{}],{followed},\"may_differ\":{differs}}}",
         error.map_or("null".into(), said_json),
         notes.iter().map(note_json).collect::<Vec<_>>().join(","),
         status.map_or("null".into(), |s| s.to_string()),
@@ -692,8 +704,33 @@ fn answer(error: Option<&Said>, notes: &[Note], status: Option<u16>, chosen: &st
     )
 }
 
+const UNFOLLOWED: &str = "\"steps\":[],\"answer\":null";
+
+fn followed_json(c: &mut Chosen<'_>) -> String {
+    if c.adds_slash || c.status.is_some() || !c.server.level.script.is_empty() { return UNFOLLOWED.into() }
+    let server = c.server;
+    let f = follow::follow(server, &mut c.asked, &Default::default());
+    let name = |i: Option<usize>| i.map_or("none".to_string(), |i| server.locations[i].path.clone());
+    let steps: Vec<String> = f.steps.iter().map(|s| match s { Step::Location(i) => quote(&format!("location {}", name(*i))), Step::Said(s) => quote(s) }).collect();
+    if let Some(&Step::Location(last)) = f.steps.iter().rev().find(|s| matches!(s, Step::Location(_))) {
+        c.location = last.map(|i| &server.locations[i]);
+        c.level = c.location.map_or(&server.level, |l| route::limited(&l.level, &c.asked.method).unwrap_or(&l.level));
+    }
+    let text = |s: Option<String>| s.map_or("null".into(), |s| quote(&s));
+    let (status, body, location) = match f.answer {
+        Answer::Location(_) => (None, None, None),
+        Answer::Return(code, t) => (Some(code), Some(script::render(t, &c.asked)).filter(|r| r.unknown.is_empty()).map(|r| r.text), None),
+        Answer::Redirect(code, to) => (Some(code), None, Some(to)),
+        Answer::Status(code) => (Some(code), None, None),
+    };
+    format!(
+        "\"steps\":[{}],\"answer\":{{\"status\":{},\"text\":{},\"location\":{}}}",
+        steps.join(","), status.map_or("null".into(), |s| s.to_string()), text(body), text(location)
+    )
+}
+
 pub fn explain_failed(message: String) -> String {
-    answer(Some(&Said { message, at: None }), &[], None, NOTHING, &[], false)
+    answer(Some(&Said { message, at: None }), &[], None, NOTHING, &[], UNFOLLOWED, false)
 }
 
 pub fn explain_json(files_json: &str, main: &str, request_json: &str) -> String {
@@ -702,15 +739,16 @@ pub fn explain_json(files_json: &str, main: &str, request_json: &str) -> String 
     let files = MapFiles::new(map);
     let (text, _open) = match files.read(Path::new(main)) { Ok(read) => read, Err(e) => return explain_failed(e) };
     let Analysis { answer: accepted, notes, .. } = report::analyze(&text, Path::new(main), &files, &Page(&files), conf::accept);
-    let accepted = match accepted { Ok(a) => a, Err(refused) => return answer(Some(&Said::from(refused.error)), &notes, None, NOTHING, &[], false) };
+    let accepted = match accepted { Ok(a) => a, Err(refused) => return answer(Some(&Said::from(refused.error)), &notes, None, NOTHING, &[], UNFOLLOWED, false) };
     let unread = conf::unread_includes(&notes);
     match explain::choose(&accepted.config, &ask) {
-        Err(e) => answer(Some(&Said { message: e, at: None }), &notes, None, NOTHING, &[], unread),
-        Ok(Err(status)) => answer(None, &notes, Some(status), NOTHING, &[], unread),
-        Ok(Ok(c)) => {
+        Err(e) => answer(Some(&Said { message: e, at: None }), &notes, None, NOTHING, &[], UNFOLLOWED, unread),
+        Ok(Err(status)) => answer(None, &notes, Some(status), NOTHING, &[], UNFOLLOWED, unread),
+        Ok(Ok(mut c)) => {
+            let followed = followed_json(&mut c);
             let open = c.not_evaluated();
             let addresses = accepted.config.servers.iter().flat_map(|s| &s.listen).any(|a| a.is_stand_in() && a != c.on && ask.unix.is_none() && matches!(a, Socket::Inet(a) if a.port() == ask.port));
-            answer(None, &notes, c.status, &chosen_json(&c), &open, unread || addresses || !open.is_empty())
+            answer(None, &notes, c.status, &chosen_json(&c), &open, &followed, unread || addresses || !open.is_empty())
         }
     }
 }
@@ -845,13 +883,27 @@ mod tests {
                 r#"{"error":null,"notes":[],"status":null,"server":{"file":"m","line":3,"reason":"wildcard","name":"*.a.example","address":"0.0.0.0:80","default_at":null},"#,
                 r#""location":{"file":"m","line":7,"reason":"prefix_no_regex","args":["^~","/b/"],"adds_slash":false},"#,
                 r#""settings":[{"name":"root","value":"/srv","file":"m","line":6},{"name":"index","value":"index.html","file":null,"line":null},{"name":"try_files","value":"$uri /c","file":"m","line":8}],"#,
-                r#""not_evaluated":[{"name":"try_files","value":"$uri /c","file":"m","line":8}],"may_differ":true}"#
+                r#""not_evaluated":[{"name":"try_files","value":"$uri /c","file":"m","line":8}],"steps":["location /b/"],"answer":{"status":null,"text":null,"location":null},"may_differ":true}"#
             )
         );
-        let none = |error: &str, status: &str| format!(r#"{{"error":{error},"notes":[],"status":{status},"server":null,"location":null,"settings":[],"not_evaluated":[],"may_differ":false}}"#);
+        let none = |error: &str, status: &str| format!(r#"{{"error":{error},"notes":[],"status":{status},"server":null,"location":null,"settings":[],"not_evaluated":[],"steps":[],"answer":null,"may_differ":false}}"#);
         assert_eq!(explain_json(&conf, "m", r#"{"scheme":"http","host":"a","method":"GET","path":"/../x"}"#), none("null", "400"));
         assert_eq!(explain_json(&conf, "m", r#"{"scheme":"https","host":"a","method":"GET","path":"/"}"#), none(r#"{"message":"no server listens on port 443","file":null,"line":null}"#, "null"));
         assert_eq!(explain_json("{\"m\":\"events { }\\nhttp {\\nproxy_timeout 1s;\\n}\"}", "m", r#"{"scheme":"http","host":"a","method":"GET","path":"/"}"#), none(r#"{"message":"\"proxy_timeout\" directive is not allowed here","file":"m","line":3}"#, "null"));
+    }
+
+    #[test]
+    fn a_request_follows_rewrites_to_its_final_location_and_answer() {
+        let conf = format!("{{\"m\":{}}}", quote("events { }\nhttp {\nserver {\nlisten 80;\nlocation /a/ {\nrewrite ^/a/(.*)$ /b/$1 last;\n}\nlocation /b/ {\nreturn 200 b$uri;\n}\nlocation /i/ {\ninternal;\n}\nlocation /r {\nrewrite ^ /s permanent;\n}\n}\n}\n"));
+        let ask = |path: &str| explain_json(&conf, "m", &format!(r#"{{"scheme":"http","host":"a","method":"GET","path":"{path}"}}"#));
+        let a = ask("/a/x?q=1");
+        assert!(a.contains(r#""location":{"file":"m","line":8,"reason":"prefix","args":["/b/"],"adds_slash":false}"#), "{a}");
+        assert!(a.contains(r#""steps":["location /a/","rewrite m:6 /a/x -> /b/x?q=1 (last)","location /b/","return m:9 200 b/b/x"],"answer":{"status":200,"text":"b/b/x","location":null}"#), "{a}");
+        assert!(ask("/r?z=1").contains(r#""answer":{"status":301,"text":null,"location":"/s?z=1"}"#));
+        let i = ask("/i/");
+        assert!(i.contains(r#""status":404,"#) && i.contains(r#""steps":[],"answer":null"#), "{i}");
+        let server_script = format!("{{\"m\":{}}}", quote("events { }\nhttp {\nserver {\nlisten 80;\nset $x 1;\nlocation / {\nreturn 200;\n}\n}\n}\n"));
+        assert!(explain_json(&server_script, "m", r#"{"scheme":"http","host":"a","method":"GET","path":"/"}"#).contains(r#""steps":[],"answer":null"#));
     }
 
     #[test]
@@ -870,8 +922,9 @@ mod tests {
         for bad in ["\"/a\"", "[\"a\"]", "[1]", "[\"/a\",]", "{}"] { assert!(files(bad).is_err(), "{bad}") }
         let head = |json: &str| read_request(json).map(|a| explain::head(&a));
         assert_eq!(head(r#"{"scheme":"http","host":"a","method":"GET","path":"/","version":"HTTP/1.0","host_header":false}"#), Ok("GET / HTTP/1.0\r\n\r\n".into()));
+        assert_eq!(head(r#"{"scheme":"http","host":"a","port":8080,"authority":"b","method":"GET","path":"/","version":"HTTP/2"}"#), Ok("GET / HTTP/2.0\r\nHost: b\r\n\r\n".into()));
         for json in ["", "null", "[]", "{}", r#"{"scheme":"http","host":"a","method":"GET"}"#, r#"{"scheme":"ftp","host":"a","method":"GET","path":"/"}"#] { assert!(read(json).is_err(), "{json}") }
-        for more in [r#""port":65536"#, r#""port":-1"#, r#""port":80.5"#, r#""port":"80""#, r#""extra":1"#, r#""headers":[]"#, r#""headers":{"a":{}}"#, r#""headers":{"a":"b\nc: d"}"#, r#""headers":{"a:b":"c"}"#, r#""method":"GET /x""#, r#""path":"/ HTTP/1.1\r\nX: y""#, r#""version":"HTTP/2.0""#, r#""host_header":1"#, r#""unix":"""#, r#""unix":1"#] {
+        for more in [r#""port":65536"#, r#""port":-1"#, r#""port":80.5"#, r#""port":"80""#, r#""extra":1"#, r#""headers":[]"#, r#""headers":{"a":{}}"#, r#""headers":{"a":"b\nc: d"}"#, r#""headers":{"a:b":"c"}"#, r#""method":"GET /x""#, r#""path":"/ HTTP/1.1\r\nX: y""#, r#""version":"HTTP/3.0""#, r#""authority":"a\nb""#, r#""host_header":1"#, r#""unix":"""#, r#""unix":1"#] {
             let json = format!(r#"{{"scheme":"http","host":"a","method":"GET","path":"/",{more}}}"#);
             assert!(read(&json).is_err(), "{json}");
         }
@@ -1235,9 +1288,9 @@ mod tests {
         let request = r#"{"scheme":"http","host":"a","method":"GET","path":"/"}"#;
         assert_eq!(
             at_nginx(Some("1.99"), explain_failed, || explain_json(conf, "m", request)),
-            format!(r#"{{"error":{UNKNOWN},"notes":[],"status":null,"server":null,"location":null,"settings":[],"not_evaluated":[],"may_differ":false}}"#)
+            format!(r#"{{"error":{UNKNOWN},"notes":[],"status":null,"server":null,"location":null,"settings":[],"not_evaluated":[],"steps":[],"answer":null,"may_differ":false}}"#)
         );
-        let rest = r#","notes":[],"status":null,"server":null,"location":null,"settings":[],"not_evaluated":[],"may_differ":false}"#;
+        let rest = r#","notes":[],"status":null,"server":null,"location":null,"settings":[],"not_evaluated":[],"steps":[],"answer":null,"may_differ":false}"#;
         assert!(explain_json(conf, "m", "{}").ends_with(rest));
     }
 
