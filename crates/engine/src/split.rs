@@ -107,6 +107,11 @@ impl Split {
     }
 }
 
+pub fn evaluate(split: &Split, env: &impl crate::script::Values) -> crate::script::Value {
+    let source = crate::script::render(&split.source, env);
+    source.known().map_or(crate::script::Value::Unknown, |key| crate::script::Value::Known(crate::vars::bytes(split.find(murmur2(key.as_bytes())))))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

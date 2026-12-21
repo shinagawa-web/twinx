@@ -372,6 +372,8 @@ impl Values for Asked {
             Var::NginxVersion => known(&self.nginx_version),
             Var::Unprovided(_) => Value::NotFound,
             Var::Map(slot) => slot.0.get().map_or(Value::Unknown, |map| crate::map::evaluate(map, self, &Steps::default())),
+            Var::Split(slot) => slot.0.get().map_or(Value::Unknown, |split| crate::split::evaluate(split, self)),
+            Var::Geo(geo) => crate::geo::evaluate(geo, self),
             _ => Value::Unknown,
         }
     }
@@ -549,8 +551,12 @@ mod tests {
     }
 
     fn server(script: &str) -> crate::conf::ReadConfig {
+        server_in("", script)
+    }
+
+    fn server_in(http: &str, script: &str) -> crate::conf::ReadConfig {
         let path = std::path::Path::new("t");
-        let main = crate::config::parse(&format!("events {{ }}\nhttp {{\nserver {{ listen 80; {script} }}\n}}"), path, &crate::config::tests::Mem(Vec::new())).unwrap();
+        let main = crate::config::parse(&format!("events {{ }}\nhttp {{ {http}\nserver {{ listen 80; {script} }}\n}}"), path, &crate::config::tests::Mem(Vec::new())).unwrap();
         crate::conf::accept(&main, std::path::Path::new("/p"), &crate::conf::tests::Literals, Vec::new()).0.unwrap().config
     }
 
@@ -561,6 +567,40 @@ mod tests {
         let mut s = Script::new(level, true);
         let stop = format!("{:?}", run(&mut env, &level.script, &mut s, &Steps::default()));
         (stop, env, s.said.unwrap_or_default(), s.changed, s.moved)
+    }
+
+    fn decided(http: &str, script: &str, target: &str, headers: &[(&str, &str)]) -> (String, Vec<String>) {
+        let config = server_in(http, script);
+        let level = &config.servers[0].level;
+        let headers = headers.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect();
+        let mut env = Asked { method: "GET".into(), uri: "/".into(), target: target.into(), headers, ..Asked::default() };
+        let mut s = Script::new(level, true);
+        let stop = format!("{:?}", run(&mut env, &level.script, &mut s, &Steps::default()));
+        (stop, s.said.unwrap_or_default())
+    }
+
+    #[test]
+    fn split_clients_is_evaluated_from_its_source_when_an_if_uses_it() {
+        let http = "split_clients $arg_k $s_v { 50% low; * high; }";
+        let script = "if ($s_v = low) { return 204; } if ($s_v = high) { return 403; } return 200;";
+        assert_eq!(decided(http, script, "/", &[]).0, "Return(204, Template([]))");
+        assert_eq!(decided(http, script, "/?k=a", &[]).0, "Return(403, Template([]))");
+        let (stop, said) = decided("split_clients $remote_addr $s_v { 50% low; * high; }", script, "/", &[]);
+        assert!(stop.starts_with("Return(200, "));
+        assert_eq!(said[0], "if t:3 unevaluated ($s_v = low)");
+    }
+
+    #[test]
+    fn geo_from_a_variable_is_evaluated_and_from_the_client_address_is_not() {
+        let http = "geo $arg_ip $g_v { default no; 10.0.0.0/8 ten; } geo $arg_ip $g_p { proxy 10.0.0.0/8; default no; 192.168.0.0/16 lan; }";
+        let script = "if ($g_v = ten) { return 204; } if ($g_p = lan) { return 403; } return 200 $g_v;";
+        assert_eq!(decided(http, script, "/?ip=10.1.2.3", &[]).0, "Return(204, Template([]))");
+        assert_eq!(decided(http, script, "/?ip=10.1.2.3", &[("X-Forwarded-For", "192.168.1.1")]).0, "Return(204, Template([]))");
+        assert_eq!(decided(http, script, "/?ip=10.1.2.3x", &[("X-Forwarded-For", "192.168.1.1")]).1.last().unwrap(), "return t:3 200 no");
+        assert_eq!(decided(http, "if ($g_p = lan) { return 403; }", "/?ip=10.0.0.1", &[("X-Forwarded-For", "192.168.1.1")]).0, "Return(403, Template([]))");
+        assert_eq!(decided(http, "if ($g_p = lan) { return 403; }", "/?ip=10.0.0.1", &[]), ("No".to_string(), Vec::new()));
+        let (_, said) = decided("geo $g_c { default no; }", "if ($g_c = no) { return 403; }", "/", &[]);
+        assert_eq!(said, ["if t:3 unevaluated ($g_c = no)"]);
     }
 
     #[test]

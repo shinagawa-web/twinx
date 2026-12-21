@@ -1,0 +1,52 @@
+conf = '''
+events { }
+http {
+    split_clients $arg_k $part {
+        50% low;
+        * high;
+    }
+    geo $arg_ip $net {
+        default other;
+        10.1.0.0/16 ten;
+    }
+    geo $arg_ip $real {
+        proxy 10.0.0.0/8;
+        default other;
+        192.168.0.0/16 lan;
+    }
+    server {
+        listen 8080;
+        if ($part = low) {
+            return 403;
+        }
+        if ($net = ten) {
+            return 404;
+        }
+        if ($real = lan) {
+            return 410;
+        }
+        location / {
+            return 200 "$part $net $real";
+        }
+    }
+}
+'''
+
+[[request]]
+path = "/"
+
+[[request]]
+path = "/?k=a"
+
+[[request]]
+path = "/?k=a&ip=10.1.2.3"
+
+[[request]]
+path = "/?k=a&ip=172.16.0.1"
+
+[[request]]
+path = "/?k=a&ip=10.1.2.3x"
+
+[[request]]
+path = "/?k=a&ip=10.0.0.1"
+headers = { "X-Forwarded-For" = "192.168.1.1" }

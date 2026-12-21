@@ -382,6 +382,20 @@ pub fn forwarded_from(mut ip: IpAddr, mut xff: &str, proxies: &[Net], recursive:
     found
 }
 
+pub fn evaluate(geo: &Geo, env: &impl crate::script::Values) -> crate::script::Value {
+    use crate::script::Value;
+    let Some(source) = &geo.source else { return Value::Unknown };
+    let source = crate::script::render(source, env);
+    let Some(key) = source.known() else { return Value::Unknown };
+    let xff = match env.value(&crate::vars::Var::Http("x-forwarded-for".into())) {
+        Value::Known(v) => String::from_utf8_lossy(&v).into_owned(),
+        Value::NotFound => String::new(),
+        Value::Unknown => return Value::Unknown,
+    };
+    let addr = ip(key).map_or_else(|| addr(""), |a| forwarded(a, &xff, &geo.proxies, geo.recursive));
+    Value::Known(crate::vars::bytes(&geo.lookup(addr)))
+}
+
 impl Geo {
     pub fn lookup(&self, addr: u128) -> String {
         let found = match &self.kind {
