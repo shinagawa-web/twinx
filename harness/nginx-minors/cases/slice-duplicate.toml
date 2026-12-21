@@ -1,0 +1,7 @@
+conf = '''
+events { }
+http {
+    slice 1m;
+    slice 2m;
+}
+'''
