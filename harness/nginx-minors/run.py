@@ -5,6 +5,7 @@ import os
 import pathlib
 import re
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -26,7 +27,7 @@ NGINX_LOOP = (
 )
 NGINX_VERSION = "nginx -V 2>&1; ldd \"$(command -v nginx)\" 2>&1 | grep -i -e pcre -e libc.so; dpkg-query -W libpcre2-8-0 libpcre3 2>&1; getent ahosts localhost 2>&1"
 CASE_KEYS = {"binary", "conf", "differs", "files", "gzip", "mtime", "reason", "request"}
-REQUEST_KEYS = {"method", "path", "host", "headers", "version", "unix", "differs", "reason"}
+REQUEST_KEYS = {"method", "path", "host", "headers", "version", "unix", "sni", "differs", "reason"}
 NETWORK = "twinx-minors"
 SUBNET = "172.30.0.0/24"
 ADDR = "172.30.0.10"
@@ -98,6 +99,8 @@ def load(path):
             sys.exit(f"{path.name}: a request needs path, may have {sorted(REQUEST_KEYS - {'path'})}; unknown keys {sorted(unknown)}")
         if "unix" in r and not (isinstance(r["unix"], str) and r["unix"].endswith(".sock") and "/" not in r["unix"]):
             sys.exit(f"{path.name}: unix must be a socket file name ending in .sock, made in the case directory")
+        if "sni" in r and not (isinstance(r["sni"], str) and r["sni"] and "unix" not in r):
+            sys.exit(f"{path.name}: sni must be a non-empty server name, on a request without unix")
     return data
 
 
@@ -124,7 +127,7 @@ def request_json(name, r):
     host = r.get("host", "localhost")
     headers = {**({} if host is False else {"Host": host}), **r.get("headers", {}), "Connection": "close"}
     unix = {"unix": f"/cases/{name}/{r['unix']}"} if "unix" in r else {}
-    return json.dumps({"scheme": "http", "host": ADDR, "port": 8080, **unix, "method": r.get("method", "GET"), "path": r["path"], "headers": headers,
+    return json.dumps({"scheme": "https" if "sni" in r else "http", "host": ADDR, "port": 8080, **unix, "method": r.get("method", "GET"), "path": r["path"], "headers": headers,
                        "version": "HTTP/" + r.get("version", "1.1"), "host_header": host is not False})
 
 
@@ -150,14 +153,23 @@ def connect(ip, unix):
     return s
 
 
-def send(ip, data, unix=None):
-    with connect(ip, unix) as s:
+def tls(sock, sni):
+    if sni is None:
+        return sock
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return context.wrap_socket(sock, server_hostname=sni)
+
+
+def send(ip, data, unix=None, sni=None):
+    with tls(connect(ip, unix), sni) as s:
         s.sendall(data)
         out = b""
         try:
             while chunk := s.recv(65536):
                 out += chunk
-        except (TimeoutError, ConnectionResetError):
+        except (TimeoutError, ConnectionResetError, ssl.SSLError):
             pass
     head, _, body = out.partition(b"\r\n\r\n")
     parts = head.split(b" ", 2)
@@ -336,11 +348,11 @@ def main():
                                      check=True, capture_output=True, text=True).stdout
                 explained = [json.loads(line.split("\t", 1)[1]) for line in out.splitlines()]
                 for i, (r, answer) in enumerate(zip(requests, explained)):
-                    got = send(ip, request_bytes(r), root / name / r["unix"] if "unix" in r else None)
+                    got = send(ip, request_bytes(r), root / name / r["unix"] if "unix" in r else None, r.get("sni"))
                     said = twinx_answer(answer, data["conf"], r)
                     why = got != said
                     expected = minor in r.get("differs", [])
-                    label = f"{name} request {i + 1} ({r.get('method', 'GET')} {r['path']!r} HTTP/{r.get('version', '1.1')} Host {r.get('host', 'localhost')!r}{' on unix:' + r['unix'] if 'unix' in r else ''})"
+                    label = f"{name} request {i + 1} ({r.get('method', 'GET')} {r['path']!r} HTTP/{r.get('version', '1.1')} Host {r.get('host', 'localhost')!r}{' on unix:' + r['unix'] if 'unix' in r else ''}{' over TLS with SNI ' + repr(r['sni']) if 'sni' in r else ''})"
                     if why and not expected:
                         failures.append(f"{label} at {minor} ({image}): nginx {got}, twinx {said}")
                     elif expected and not why:
