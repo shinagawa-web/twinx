@@ -1,0 +1,44 @@
+conf = '''
+events { }
+http {
+    max_headers 3;
+    server {
+        listen 8080 http2;
+        return 200 "ok";
+    }
+}
+'''
+
+[[request]]
+method = "TRACE"
+path = "/"
+headers = { X-A = "1" }
+
+[[request]]
+method = "TRACE"
+path = "/"
+headers = { X-A = "1", X-B = "1" }
+
+[[request]]
+method = "TRACE"
+path = "/"
+version = "2"
+headers = { X-A = "1", X-B = "1", X-C = "1" }
+
+[[request]]
+method = "TRACE"
+path = "/"
+version = "2"
+headers = { X-A = "1", X-B = "1", X-C = "1", X-D = "1" }
+
+[[request]]
+method = "CONNECT"
+path = "/"
+version = "2"
+headers = { X-A = "1", X-B = "1", X-C = "1" }
+
+[[request]]
+method = "CONNECT"
+path = "/"
+version = "2"
+headers = { X-A = "1", X-B = "1", X-C = "1", X-D = "1" }
