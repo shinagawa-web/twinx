@@ -51,6 +51,7 @@ pub struct Analysis<T> {
     pub wrapped: Option<&'static str>,
     pub answer: Result<T, Refused>,
     pub notes: Vec<Note>,
+    pub warnings: Vec<String>,
 }
 
 pub fn check(text: &[u8], file: &Path, files: &impl Files, host: &dyn Host) -> Report {
@@ -62,13 +63,14 @@ pub fn check_loading(text: &[u8], file: &Path, files: &impl Files, host: &dyn Ho
 }
 
 fn reported(analysis: Analysis<conf::Checked>, file: &Path) -> Report {
-    let Analysis { included, wrapped, answer, mut notes } = analysis;
+    let Analysis { included, wrapped, answer, mut notes, warnings: read_warnings } = analysis;
     let said = |list: Vec<String>| list.into_iter().map(Said::from).collect::<Vec<_>>();
     let placed = |list: Vec<(String, String)>| list.into_iter().map(|(at, what)| Said::from(if at.is_empty() { what } else { format!("{what} in {at}") })).collect::<Vec<_>>();
     let (mut error, ignored, warnings, conflicts, advice) = match answer {
         Ok(c) => (None, said(c.ignored), said(c.warnings), placed(c.conflicts), placed(c.advice)),
         Err(r) => (Some(Said::from(r.error)), Vec::new(), said(r.warnings), Vec::new(), Vec::new()),
     };
+    let warnings = said(read_warnings).into_iter().chain(warnings).collect();
     if let Some(block) = wrapped && error.as_ref().is_some_and(|e| e.message.ends_with("\" directive is not allowed here")) {
         notes.insert(0, Note::new(format!("{}:1", file.display()), read_inside(block)));
     }
@@ -105,9 +107,10 @@ pub fn analyze<T>(text: &[u8], file: &Path, files: &impl Files, host: &dyn Host,
     let mut notes = Notes::taking();
     let parsed = match read_noting(text, file, dir, files, &mut notes) {
         Ok(p) => p,
-        Err(e) => return Analysis { included: 0, wrapped: None, answer: Err(e.into()), notes: notes.into_vec() },
+        Err(e) => return Analysis { included: 0, wrapped: None, answer: Err(e.into()), notes: notes.into_vec(), warnings: Vec::new() },
     };
     let included = parsed.read.len();
+    let warnings = parsed.warnings;
     let mut main = parsed.directives;
     let wrapped = wrapping(&main);
     if wrapped.is_some() || !main.iter().any(|d| d.name == "http" || d.name == "events") {
@@ -128,7 +131,7 @@ pub fn analyze<T>(text: &[u8], file: &Path, files: &impl Files, host: &dyn Host,
     notes.extend(partial.iter().map(|&inside| Note { kind: NoteKind::Partial { inside }, ..Note::new("", "") }));
     let (answer, mut notes) = read(&main, dir, host, notes);
     notes.retain(|n| !matches!(n.kind, NoteKind::Partial { .. }));
-    Analysis { included, wrapped, answer, notes }
+    Analysis { included, wrapped, answer, notes, warnings }
 }
 
 #[cfg(test)]
