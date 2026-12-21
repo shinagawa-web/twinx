@@ -1,0 +1,12 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080 default_server;
+    }
+    server {
+        listen *:8080 default_server;
+    }
+}
+}
+'''

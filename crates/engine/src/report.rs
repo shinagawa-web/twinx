@@ -51,6 +51,7 @@ pub struct Analysis<T> {
     pub wrapped: Option<&'static str>,
     pub answer: Result<T, Refused>,
     pub notes: Vec<Note>,
+    pub warnings: Vec<String>,
 }
 
 pub fn check(text: &[u8], file: &Path, files: &impl Files, host: &dyn Host) -> Report {
@@ -62,13 +63,14 @@ pub fn check_loading(text: &[u8], file: &Path, files: &impl Files, host: &dyn Ho
 }
 
 fn reported(analysis: Analysis<conf::Checked>, file: &Path) -> Report {
-    let Analysis { included, wrapped, answer, mut notes } = analysis;
+    let Analysis { included, wrapped, answer, mut notes, warnings: read_warnings } = analysis;
     let said = |list: Vec<String>| list.into_iter().map(Said::from).collect::<Vec<_>>();
     let placed = |list: Vec<(String, String)>| list.into_iter().map(|(at, what)| Said::from(if at.is_empty() { what } else { format!("{what} in {at}") })).collect::<Vec<_>>();
     let (mut error, ignored, warnings, conflicts, advice) = match answer {
         Ok(c) => (None, said(c.ignored), said(c.warnings), placed(c.conflicts), placed(c.advice)),
         Err(r) => (Some(Said::from(r.error)), Vec::new(), said(r.warnings), Vec::new(), Vec::new()),
     };
+    let warnings = said(read_warnings).into_iter().chain(warnings).collect();
     if let Some(block) = wrapped && error.as_ref().is_some_and(|e| e.message.ends_with("\" directive is not allowed here")) {
         notes.insert(0, Note::new(format!("{}:1", file.display()), read_inside(block)));
     }
@@ -105,9 +107,14 @@ pub fn analyze<T>(text: &[u8], file: &Path, files: &impl Files, host: &dyn Host,
     let mut notes = Notes::taking();
     let parsed = match read_noting(text, file, dir, files, &mut notes) {
         Ok(p) => p,
-        Err(e) => return Analysis { included: 0, wrapped: None, answer: Err(e.into()), notes: notes.into_vec() },
+        Err(e) => {
+            let (read, _) = crate::config::read_up_to_error(text, file, dir, files);
+            let e = wrapping(&read.directives).map_or_else(|| crate::check::first_refusal(&read.directives, Context::Main), |_| None).unwrap_or(e);
+            return Analysis { included: 0, wrapped: None, answer: Err(e.into()), notes: notes.into_vec(), warnings: Vec::new() }
+        }
     };
     let included = parsed.read.len();
+    let warnings = parsed.warnings;
     let mut main = parsed.directives;
     let wrapped = wrapping(&main);
     if wrapped.is_some() || !main.iter().any(|d| d.name == "http" || d.name == "events") {
@@ -128,7 +135,7 @@ pub fn analyze<T>(text: &[u8], file: &Path, files: &impl Files, host: &dyn Host,
     notes.extend(partial.iter().map(|&inside| Note { kind: NoteKind::Partial { inside }, ..Note::new("", "") }));
     let (answer, mut notes) = read(&main, dir, host, notes);
     notes.retain(|n| !matches!(n.kind, NoteKind::Partial { .. }));
-    Analysis { included, wrapped, answer, notes }
+    Analysis { included, wrapped, answer, notes, warnings }
 }
 
 #[cfg(test)]
@@ -196,6 +203,31 @@ mod tests {
     }
 
     #[test]
+    fn a_duplicate_or_refused_directive_comes_before_a_later_syntax_error() {
+        for (text, want) in [
+            ("events { }\nhttp {\n server {\n  root /a;\n  root /b;\n }\n}\n}\n", said("\"root\" directive is duplicate", "/c/t.conf", 5)),
+            ("events { }\nhttp {\n server { listen 80 default_server; }\n server { listen 80 default_server; }\n}\nerror_log \"a;\n", said("a duplicate default server for 0.0.0.0:80", "/c/t.conf", 4)),
+            ("events { }\nhttp {\n server {\n  nosuch;\n }\n}\n}\n", said("unknown directive \"nosuch\"", "/c/t.conf", 4)),
+            ("events { }\nhttp {\n server {\n  server_name a;\n  server_name a;\n }\n}\n}\n", said("unexpected \"}\"", "/c/t.conf", 8)),
+        ] {
+            assert_eq!(checked(text, Vec::new()).error, Some(want), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_http_end_error_before_a_later_main_error_names_the_end_of_http() {
+        for (inside, message, line) in [
+            ("proxy_cache nosuch;", "\"proxy_cache\" zone \"nosuch\" is unknown", 8),
+            ("secure_link_secret s;\n   secure_link $arg_h;", "\"secure_link_secret\" cannot be mixed with \"secure_link\" and \"secure_link_md5\"", 9),
+        ] {
+            let text = format!("events {{ }}\nhttp {{\n server {{\n  location / {{\n   {inside}\n  }}\n }}\n}}\nworker_processes abc;\n");
+            assert_eq!(checked(&text, Vec::new()).error, Some(said(message, "/c/t.conf", line)), "{text}");
+        }
+        let site = checked("location / {\nsecure_link_secret s;\nsecure_link $arg_h;\n}\n", Vec::new());
+        assert_eq!((site.wrapped, site.error), (Some("server"), Some(said("\"secure_link_secret\" cannot be mixed with \"secure_link\" and \"secure_link_md5\"", "/c/t.conf", 2))));
+    }
+
+    #[test]
     fn notes_of_unknown_and_lua_directives_refuse() {
         for (line, what, refused) in [
             ("more_set_headers \"X: y\";", "unknown directive \"more_set_headers\", perhaps from a third-party module", true),
@@ -247,7 +279,7 @@ mod tests {
             ("stream {\nserver {\nlisten 443 ssl;\nlisten 443 udp;\nreturn a;\n}\n}", NO_CERTIFICATE, 2),
             ("http {\ninclude missing.conf;\nupstream u {\n}\n}", "no servers are inside upstream", 4),
             ("http {\ninclude missing.conf;\nupstream u {\nserver 127.0.0.1:1 backup;\n}\n}", "no servers in upstream \"u\"", 3),
-            ("http {\nserver {\nlisten 80;\nproxy_cache z;\nlocation / {\ninclude missing.conf;\n}\n}\n}", "\"proxy_cache\" zone \"z\" is unknown", 4),
+            ("http {\nserver {\nlisten 80;\nproxy_cache z;\nlocation / {\ninclude missing.conf;\n}\n}\n}", "\"proxy_cache\" zone \"z\" is unknown", 9),
         ] {
             let report = checked(&format!("{text}\nevents {{ }}\n"), vec![("/c/site.conf", "server {\nlisten 443 ssl;\n}\n"), ("/c/formats.conf", "log_format m '$status';\n")]);
             let file = if text.contains("site.conf") { "/c/site.conf" } else { "/c/t.conf" };
