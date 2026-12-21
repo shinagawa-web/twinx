@@ -102,6 +102,13 @@ pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>
 }
 
 impl Chosen<'_> {
+    pub fn slash_location(&self) -> Option<String> {
+        let name = self.location.filter(|_| self.adds_slash)?.path.as_str();
+        let plain = |c: u8| c > 0x20 && c < 0x7f && !b"\"#%<>?\\^`{|}".contains(&c);
+        let path = if crate::nginx_version::since("1.21") { name.bytes().map(|c| if plain(c) { (c as char).to_string() } else { format!("%{c:02X}") }).collect() } else { name.to_string() };
+        Some(match self.asked.target.split_once('?') { Some((_, args)) if !args.is_empty() => format!("{path}?{args}"), _ => path })
+    }
+
     pub fn server_reason(&self) -> &'static str {
         match self.named {
             Some(ServerName::Exact(_)) => "exact",
@@ -284,6 +291,15 @@ mod tests {
         let a = accepted("server { listen 80; location /p/ { rewrite ^ /x; proxy_pass http://127.0.0.1:81; } }");
         let to = |target: &str| { let c = choose(&a.config, &ask("a", "GET", target)).unwrap().ok().unwrap(); (c.adds_slash, c.location.is_some(), c.not_evaluated().len()) };
         assert_eq!([to("/p"), to("/p/"), to("/q")], [(true, true, 0), (false, true, 1), (false, false, 0)]);
+    }
+
+    #[test]
+    fn the_slash_redirect_names_the_location_escaped_from_1_21() {
+        let a = accepted("server { listen 80; location \"/a b<c>/\" { proxy_pass http://127.0.0.1:81; } }");
+        let at = |minor: &str, target: &str| crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find(minor).unwrap()), || choose(&a.config, &ask("a", "GET", target)).unwrap().ok().unwrap().slash_location());
+        assert_eq!(at("1.20", "/a%20b%3Cc%3E"), Some("/a b<c>/".to_string()));
+        assert_eq!(at("1.21", "/a%20b%3Cc%3E?x=1"), Some("/a%20b%3Cc%3E/?x=1".to_string()));
+        assert_eq!(at("1.31", "/a%20b%3Cc%3E/"), None);
     }
 
     #[test]

@@ -401,10 +401,6 @@ def twinx_answer(answer, conf, r):
                 to = f"http://{r.get('host', 'localhost')}:8080{to}"
             return f"status {status} location {to}"
         return f"status {status}"
-    if (answer.get("location") or {}).get("adds_slash"):
-        path, _, query = r["path"].partition("?")
-        host = r.get("host", "localhost")
-        return f"status 301 location http://{host}:8080{path}/{'?' + query if query else ''}"
     lines = conf.splitlines()
     chosen = answer.get("location") or answer.get("server") or {}
     line = chosen.get("line")
