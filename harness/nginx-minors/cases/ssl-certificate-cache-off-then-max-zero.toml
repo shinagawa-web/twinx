@@ -1,0 +1,9 @@
+conf = '''
+events { }
+http {
+    ssl_certificate_cache off max=0;
+    server {
+        listen 8080;
+    }
+}
+'''

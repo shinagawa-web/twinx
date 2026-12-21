@@ -1,0 +1,9 @@
+conf = '''
+events { }
+http {
+    ssl_certificate_cache inactive=20s valid=1m;
+    server {
+        listen 8080;
+    }
+}
+'''

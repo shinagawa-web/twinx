@@ -1,0 +1,11 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        location / {
+            proxy_ssl_certificate_cache off bogus;
+        }
+    }
+}
+'''
