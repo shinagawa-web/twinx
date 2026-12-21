@@ -160,7 +160,7 @@ impl Load {
 
 fn engine_key(name: &str, files: &dyn Files) -> Result<bool, String> {
     let Some((id, _)) = name["engine:".len()..].split_once(':') else { return Err(format!("cannot load certificate key \"{name}\": invalid syntax")) };
-    let dir = format!("/usr/lib/{}-linux-gnu/engines-{}", std::env::consts::ARCH, if since("1.25") { "3" } else { "1.1" });
+    let dir = format!("/usr/lib/{}-linux-gnu/engines-{}", files.arch(), if since("1.25") { "3" } else { "1.1" });
     if !id.is_empty() {
         match files.bytes(Path::new(&format!("{dir}/{id}.so")), Some(0)) {
             Err(e) if matches!(e, Unread::Open(2, _)) || e == Unread::NotGiven && files.whole() => {}
@@ -180,7 +180,7 @@ fn engine_key(name: &str, files: &dyn Files) -> Result<bool, String> {
 fn store_key(name: &str, files: &dyn Files) -> Result<bool, String> {
     let uri = &name["store:".len()..];
     if let Some((scheme, rest)) = uri.split_once(':') && !scheme.is_empty() && !scheme.eq_ignore_ascii_case("file") {
-        match files.bytes(Path::new(&format!("/usr/lib/{}-linux-gnu/ossl-modules/{scheme}.so", std::env::consts::ARCH)), Some(0)) {
+        match files.bytes(Path::new(&format!("/usr/lib/{}-linux-gnu/ossl-modules/{scheme}.so", files.arch())), Some(0)) {
             Err(e) if matches!(e, Unread::Open(2, _)) || e == Unread::NotGiven && files.whole() => {}
             _ => return Ok(true),
         }

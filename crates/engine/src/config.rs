@@ -18,7 +18,10 @@ pub trait Files {
     fn whole(&self) -> bool { false }
     fn deepest(&self) -> usize { usize::MAX }
     fn mtime(&self, _: &Path) -> Option<i64> { None }
+    fn arch(&self) -> &str { DEFAULT_ARCH }
 }
+
+pub const DEFAULT_ARCH: &str = if cfg!(target_arch = "wasm32") { "x86_64" } else { std::env::consts::ARCH };
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Unread {
@@ -465,6 +468,11 @@ fn geo_base_walks(base: &[u8], ptr: usize) -> bool {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn the_default_arch_is_x86_64_on_wasm_and_the_build_arch_elsewhere() {
+        assert_eq!(DEFAULT_ARCH, if cfg!(target_arch = "wasm32") { "x86_64" } else { std::env::consts::ARCH });
+    }
+
     use super::*;
 
     pub(crate) struct Mem(pub(crate) Vec<(&'static str, &'static str)>);

@@ -189,13 +189,14 @@ pub struct MapFiles {
     files: BTreeMap<String, Vec<u8>>,
     mtimes: BTreeMap<String, i64>,
     whole: bool,
+    arch: Option<String>,
     open: Cell<usize>,
     left: Cell<usize>,
 }
 
 impl MapFiles {
     pub fn new(files: BTreeMap<String, Vec<u8>>) -> MapFiles {
-        MapFiles { files, mtimes: BTreeMap::new(), whole: false, open: Cell::new(0), left: Cell::new(MAX_TEXT) }
+        MapFiles { files, mtimes: BTreeMap::new(), whole: false, arch: None, open: Cell::new(0), left: Cell::new(MAX_TEXT) }
     }
 
     pub fn whole(files: BTreeMap<String, Vec<u8>>) -> MapFiles {
@@ -204,6 +205,10 @@ impl MapFiles {
 
     pub fn timed(self, mtimes: BTreeMap<String, i64>) -> MapFiles {
         MapFiles { mtimes, ..self }
+    }
+
+    pub fn arched(self, arch: Option<String>) -> MapFiles {
+        MapFiles { arch, ..self }
     }
 }
 
@@ -257,6 +262,7 @@ impl Files for MapFiles {
     fn complete(&self) -> bool { false }
 
     fn whole(&self) -> bool { self.whole }
+    fn arch(&self) -> &str { self.arch.as_deref().unwrap_or(twinx_engine::config::DEFAULT_ARCH) }
 
     fn deepest(&self) -> usize { MAX_NESTED }
 
@@ -267,15 +273,16 @@ impl Files for MapFiles {
 
 pub struct Page<'a>(pub &'a MapFiles);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Machine {
     pub open_files: Option<u64>,
     pub cpus: usize,
     pub root: bool,
+    pub arch: Option<String>,
 }
 
 impl Default for Machine {
-    fn default() -> Self { Machine { open_files: None, cpus: 1, root: true } }
+    fn default() -> Self { Machine { open_files: None, cpus: 1, root: true, arch: None } }
 }
 
 impl Machine {
@@ -288,6 +295,7 @@ impl Machine {
                 "open_files" => m.open_files = Some(value.parse().map_err(|_| bad())?),
                 "cpus" => m.cpus = value.parse().ok().filter(|&n| n > 0).ok_or_else(bad)?,
                 "root" => m.root = match value { "yes" => true, "no" => false, _ => return Err(bad()) },
+                "arch" => m.arch = Some(Some(value.to_string()).filter(|a| !a.is_empty() && a.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')).ok_or_else(bad)?),
                 _ => return Err(format!("unknown host input \"{key}\"")),
             }
         }
@@ -669,7 +677,7 @@ fn said_json(said: &Said) -> String {
 
 fn check_files(files_json: &str, main: &str, whole: bool, mtimes: BTreeMap<String, i64>, machine: Machine) -> Result<report::Report, String> {
     let map = read_files(files_json).ok_or(NOT_FILES)?;
-    let files = if whole { MapFiles::whole(map) } else { MapFiles::new(map) }.timed(mtimes);
+    let files = if whole { MapFiles::whole(map) } else { MapFiles::new(map) }.timed(mtimes).arched(machine.arch.clone());
     let (text, _open) = files.read(Path::new(main))?;
     Ok(if machine == Machine::default() { report::check(&text, Path::new(main), &files, &Page(&files)) } else { report::check(&text, Path::new(main), &files, &Hosted(&files, machine)) })
 }
@@ -929,10 +937,26 @@ mod tests {
     #[test]
     fn host_inputs_are_read_as_key_value_pairs() {
         assert_eq!(Machine::parse(""), Ok(Machine::default()));
-        assert_eq!(Machine::parse("open_files=20000,cpus=4,root=no"), Ok(Machine { open_files: Some(20000), cpus: 4, root: false }));
+        assert_eq!(Machine::parse("open_files=20000,cpus=4,root=no"), Ok(Machine { open_files: Some(20000), cpus: 4, root: false, arch: None }));
+        assert_eq!(Machine::parse("arch=aarch64").map(|m| m.arch), Ok(Some("aarch64".into())));
+        assert!(Machine::parse("arch=").is_err() && Machine::parse("arch=a/b").is_err());
         assert!(Machine::parse("cpus=0").is_err());
         assert!(Machine::parse("nofile=1").is_err());
         assert!(Machine::parse("root").is_err());
+    }
+
+    #[test]
+    fn the_engine_path_follows_the_arch_given_as_a_host_input() {
+        let cert = "-----BEGIN CERTIFICATE-----\nMIIBbTCCAROgAwIBAgIUVEV0akAhGtUt/h40Dr3Diz4+//EwCgYIKoZIzj0EAwIw\nDDEKMAgGA1UEAwwBYTAeFw0yNjEyMjEyMzEyMzNaFw0zNjEyMTgyMzEyMzNaMAwx\nCjAIBgNVBAMMAWEwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQnrDgVrGxszqhr\nt1PU6OZ7SqMHYDYX0PGeG6PP5LrKnod6EEhtmSHQb8GkamI5oMvP8znA5OzQMy36\noc8lY5WNo1MwUTAdBgNVHQ4EFgQUYeCVpsxncSgTMIRAe3J1V7fq+bYwHwYDVR0j\nBBgwFoAUYeCVpsxncSgTMIRAe3J1V7fq+bYwDwYDVR0TAQH/BAUwAwEB/zAKBggq\nhkjOPQQDAgNIADBFAiEAon7af6Ga31GMn7MSUXLGKxvoX5Nh8CHtg6NpFtIjelIC\nIDjEba1vTz4rsx7kB9Tum9VWh7/64dxuJbrudLW5K7ts\n-----END CERTIFICATE-----\n";
+        let conf = format!("{{\"m\":\"events {{ }}\\nhttp {{ server {{ listen 443 ssl; ssl_certificate c.pem; ssl_certificate_key engine:nosuchengine:k; }} }}\\n\",\"c.pem\":{}}}", quote(cert));
+        let said = |machine: Machine| check_json_hosted(&conf, "m", true, BTreeMap::new(), machine);
+        let dir = |arch: &str| format!("/usr/lib/{arch}-linux-gnu/engines-3/nosuchengine.so");
+        let native = said(Machine::default());
+        assert!(native.contains(&dir(twinx_engine::config::DEFAULT_ARCH)), "{native}");
+        let arm = said(Machine { arch: Some("aarch64".into()), ..Machine::default() });
+        assert!(arm.contains(&dir("aarch64")) && !arm.contains(&dir("x86_64")), "{arm}");
+        assert_eq!(MapFiles::new(BTreeMap::new()).arch(), twinx_engine::config::DEFAULT_ARCH);
+        assert_eq!(MapFiles::new(BTreeMap::new()).arched(Some("riscv64".into())).arch(), "riscv64");
     }
 
     #[test]
@@ -941,9 +965,9 @@ mod tests {
         let warned = |text: &str, machine| check_json_hosted(text, "m", false, BTreeMap::new(), machine).contains("30000 worker_connections exceed open file resource limit: ");
         let limit = Machine { open_files: Some(20000), ..Machine::default() };
         assert!(!warned(&conf(""), Machine::default()));
-        assert!(warned(&conf(""), limit));
-        assert!(check_json_hosted(&conf(""), "m", false, BTreeMap::new(), limit).contains("limit: 20000"));
-        assert!(check_json_hosted(&conf("worker_rlimit_nofile 25000;"), "m", false, BTreeMap::new(), limit).contains("limit: 25000"));
+        assert!(warned(&conf(""), limit.clone()));
+        assert!(check_json_hosted(&conf(""), "m", false, BTreeMap::new(), limit.clone()).contains("limit: 20000"));
+        assert!(check_json_hosted(&conf("worker_rlimit_nofile 25000;"), "m", false, BTreeMap::new(), limit.clone()).contains("limit: 25000"));
         assert!(!warned(&conf("worker_rlimit_nofile 30000;"), limit));
         assert!(!warned(&conf(""), Machine { open_files: Some(30000), ..Machine::default() }));
     }

@@ -30,7 +30,7 @@ fn main() -> ExitCode {
                 let Some(stem) = Path::new(path).file_stem().and_then(|s| s.to_str()) else { return ExitCode::FAILURE };
                 let conf = format!("{}/{stem}/nginx.conf", args[2]);
                 let Some(mtimes) = mtimes(&Path::new(path).with_extension("mtime")) else { return ExitCode::FAILURE };
-                println!("{path}\t{}", at_nginx(Some(&args[1]), check_failed, || check_json_hosted(&files, &conf, true, mtimes, machine)));
+                println!("{path}\t{}", at_nginx(Some(&args[1]), check_failed, || check_json_hosted(&files, &conf, true, mtimes, machine.clone())));
             }
             ExitCode::SUCCESS
         }
@@ -43,7 +43,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         _ => {
-            eprintln!("usage: at_nginx versions | at_nginx check [--host=open_files=N,cpus=N,root=yes|no] <minor> <cases dir> <name.json>... | at_nginx explain <minor> <nginx.conf> <files.json> <request.json>...");
+            eprintln!("usage: at_nginx versions | at_nginx check [--host=open_files=N,cpus=N,root=yes|no,arch=NAME] <minor> <cases dir> <name.json>... | at_nginx explain <minor> <nginx.conf> <files.json> <request.json>...");
             ExitCode::FAILURE
         }
     }
