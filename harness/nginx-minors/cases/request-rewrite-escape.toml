@@ -1,0 +1,23 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        location /e/ {
+            rewrite ^/e/(.*)$ /f/$1?x=$1 last;
+        }
+        location /f/ {
+            return 200 "$uri $args";
+        }
+    }
+}
+'''
+
+[[request]]
+path = "/e/a+b"
+
+[[request]]
+path = "/e/a%20b?y=1"
+
+[[request]]
+path = "/e/ab"
