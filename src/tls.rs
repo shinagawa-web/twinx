@@ -627,7 +627,11 @@ struct TicketKey {
 
 impl TicketKey {
     fn load(file: &Path) -> Result<TicketKey, String> {
-        let data = std::fs::read(file).map_err(|e| crate::spool::failed("open()", file, &e))?;
+        let mut opened = std::fs::File::open(file).map_err(|e| crate::spool::failed("open()", file, &e))?;
+        let size = opened.metadata().map_err(|e| crate::spool::failed("fstat()", file, &e))?.len();
+        if size != 48 && size != 80 { return Err(format!("\"{}\" must be 48 or 80 bytes", file.display())) }
+        let mut data = Vec::new();
+        std::io::Read::read_to_end(&mut opened, &mut data).map_err(|e| crate::spool::failed("pread()", file, &e))?;
         let (alg, key) = match data.len() { 48 => (&ring::aead::AES_128_GCM, &data[16..32]), 80 => (&ring::aead::AES_256_GCM, &data[48..]), _ => return Err(format!("\"{}\" must be 48 or 80 bytes", file.display())) };
         Ok(TicketKey { name: data[..16].try_into().map_err(|_| "short")?, key: ring::aead::LessSafeKey::new(ring::aead::UnboundKey::new(alg, key).map_err(|_| "bad key")?) })
     }
@@ -2422,6 +2426,10 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!((keys.decrypt(&forged), keys.decrypt(&theirs[..20])), (None, None));
         assert!(TicketKey::load(&bad).unwrap_err().ends_with("must be 48 or 80 bytes"));
         assert!(TicketKey::load(&dir.join("none")).unwrap_err().starts_with("open() "));
+        let empty_dir = dir.join("keys.d");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        std::fs::write(dir.join("empty"), b"").unwrap();
+        for f in [empty_dir, dir.join("empty")] { assert!(TicketKey::load(&f).unwrap_err().ends_with("must be 48 or 80 bytes"), "{}", f.display()) }
     }
 
     #[test]

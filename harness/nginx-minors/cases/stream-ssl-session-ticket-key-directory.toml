@@ -1,0 +1,15 @@
+conf = '''
+events { }
+stream {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        ssl_session_ticket_key /etc/nginx/case/stream-ssl-session-ticket-key-directory/ticket.key;
+        return 1;
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/stream-ssl-session-ticket-key-directory/ticket.key/placeholder" = "x"

@@ -51,6 +51,7 @@ pub struct Analysis<T> {
     pub wrapped: Option<&'static str>,
     pub answer: Result<T, Refused>,
     pub notes: Vec<Note>,
+    pub warnings: Vec<String>,
 }
 
 pub fn check(text: &[u8], file: &Path, files: &impl Files, host: &dyn Host) -> Report {
@@ -62,13 +63,14 @@ pub fn check_loading(text: &[u8], file: &Path, files: &impl Files, host: &dyn Ho
 }
 
 fn reported(analysis: Analysis<conf::Checked>, file: &Path) -> Report {
-    let Analysis { included, wrapped, answer, mut notes } = analysis;
+    let Analysis { included, wrapped, answer, mut notes, warnings: read_warnings } = analysis;
     let said = |list: Vec<String>| list.into_iter().map(Said::from).collect::<Vec<_>>();
     let placed = |list: Vec<(String, String)>| list.into_iter().map(|(at, what)| Said::from(if at.is_empty() { what } else { format!("{what} in {at}") })).collect::<Vec<_>>();
     let (mut error, ignored, warnings, conflicts, advice) = match answer {
         Ok(c) => (None, said(c.ignored), said(c.warnings), placed(c.conflicts), placed(c.advice)),
         Err(r) => (Some(Said::from(r.error)), Vec::new(), said(r.warnings), Vec::new(), Vec::new()),
     };
+    let warnings = said(read_warnings).into_iter().chain(warnings).collect();
     if let Some(block) = wrapped && error.as_ref().is_some_and(|e| e.message.ends_with("\" directive is not allowed here")) {
         notes.insert(0, Note::new(format!("{}:1", file.display()), read_inside(block)));
     }
@@ -108,10 +110,11 @@ pub fn analyze<T>(text: &[u8], file: &Path, files: &impl Files, host: &dyn Host,
         Err(e) => {
             let (read, _) = crate::config::read_up_to_error(text, file, dir, files);
             let e = wrapping(&read.directives).map_or_else(|| crate::check::first_refusal(&read.directives, Context::Main), |_| None).unwrap_or(e);
-            return Analysis { included: 0, wrapped: None, answer: Err(e.into()), notes: notes.into_vec() }
+            return Analysis { included: 0, wrapped: None, answer: Err(e.into()), notes: notes.into_vec(), warnings: Vec::new() }
         }
     };
     let included = parsed.read.len();
+    let warnings = parsed.warnings;
     let mut main = parsed.directives;
     let wrapped = wrapping(&main);
     if wrapped.is_some() || !main.iter().any(|d| d.name == "http" || d.name == "events") {
@@ -132,7 +135,7 @@ pub fn analyze<T>(text: &[u8], file: &Path, files: &impl Files, host: &dyn Host,
     notes.extend(partial.iter().map(|&inside| Note { kind: NoteKind::Partial { inside }, ..Note::new("", "") }));
     let (answer, mut notes) = read(&main, dir, host, notes);
     notes.retain(|n| !matches!(n.kind, NoteKind::Partial { .. }));
-    Analysis { included, wrapped, answer, notes }
+    Analysis { included, wrapped, answer, notes, warnings }
 }
 
 #[cfg(test)]
@@ -500,6 +503,19 @@ mod tests {
         for minor in ["1.18", "1.30"] {
             assert_eq!(checked_at(minor, "server {\nlisten 127.0.0.1:8080 backlog=0;\n}\n").error, Some(said("invalid backlog \"backlog=0\"", "/c/t.conf", 2)));
             assert_eq!(checked_at(minor, &stream("backlog=0")).error, Some(said("invalid backlog \"backlog=0\"", "/c/t.conf", 3)));
+        }
+        for minor in ["1.18", "1.21", "1.30", "1.31"] {
+            for p in ["fastopen=", "fastopen=x", "fastopen=-1", "fastopen=99999999999999999999"] {
+                assert_eq!(checked_at(minor, &format!("server {{\nlisten 127.0.0.1:8080 {p};\n}}\n")).error, Some(said(&format!("invalid fastopen \"{p}\""), "/c/t.conf", 2)), "{minor} {p}");
+                let refused = if minor < "1.21" { message(p, minor) } else { format!("invalid fastopen \"{p}\"") };
+                assert_eq!(checked_at(minor, &stream(p)).error, Some(said(&refused, "/c/t.conf", 3)), "{minor} {p}");
+            }
+            for v in ["", "0:0:0", "::", "0", "x", "1ms", "1s:1s:x", "1:2:3:4"] {
+                let refused = Some(said(&format!("invalid so_keepalive value: \"{v}\""), "/c/t.conf", 2));
+                assert_eq!(checked_at(minor, &format!("server {{\nlisten 127.0.0.1:8080 so_keepalive={v};\n}}\n")).error, refused, "{minor} {v}");
+                assert_eq!(checked_at(minor, &stream(&format!("so_keepalive={v}"))).error, Some(said(&format!("invalid so_keepalive value: \"{v}\""), "/c/t.conf", 3)), "{minor} {v}");
+            }
+            assert_eq!(checked_at(minor, &stream("so_keepalive=::5")).error, None, "{minor}");
         }
         let udp = stream("udp backlog=5 fastopen=5");
         assert_eq!(checked_at("1.24", &udp).error, Some(said("\"listen\" directive \"backlog\" parameter is incompatible with \"udp\"", "/c/t.conf", 3)));

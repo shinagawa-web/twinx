@@ -1,0 +1,16 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        ssl_verify_client on;
+        ssl_client_certificate /etc/nginx/case/ssl-client-certificate-empty/ca.pem;
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/ssl-client-certificate-empty/ca.pem" = '''
+'''

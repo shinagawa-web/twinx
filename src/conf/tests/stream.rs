@@ -49,6 +49,12 @@ fn stream_ssl_server_options_are_read_and_checked_as_nginx_does() {
     assert_eq!(err("ssl_ecdh_curve nosuch;", ""), "SSL_CTX_set1_curves_list(\"nosuch\") failed");
     assert!(err("", "ssl_session_ticket_key nosuch.key;").starts_with("open() \""), "{}", err("", "ssl_session_ticket_key nosuch.key;"));
     assert!(build("ssl_session_ticket_key nosuch.key;", "ssl_session_ticket_key stream-ssl.ticket;").is_ok());
+    assert!(err("ssl_session_tickets off;", "ssl_session_ticket_key nosuch.key;").starts_with("open() \""), "{}", err("ssl_session_tickets off;", "ssl_session_ticket_key nosuch.key;"));
+    std::fs::create_dir_all(dir.join("stream-ssl.ticket.d")).unwrap();
+    std::fs::write(dir.join("stream-ssl.empty"), b"").unwrap();
+    for name in ["stream-ssl.ticket.d", "stream-ssl.empty"] {
+        assert!(err("", &format!("ssl_session_ticket_key {name};")).ends_with(&format!("{name}\" must be 48 or 80 bytes")), "{}", err("", &format!("ssl_session_ticket_key {name};")));
+    }
     assert!(err("ssl_dhparam nosuch.pem;", "").starts_with("BIO_new_file(\""));
     assert!(build_text("stream { ssl_dhparam nosuch.pem; ssl_ecdh_curve nosuch; server { listen 127.0.0.1:9000; return 1; } }").is_ok());
     assert_eq!(err("ssl_stapling on;", "ssl_certificate_compression on;"), "\"ssl_stapling\" is incompatible with \"ssl_certificate_compression\"");
