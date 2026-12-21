@@ -203,6 +203,7 @@ pub struct ServerOf<K: kind::Kind> {
     pub tls: K::ServerTls,
     pub defaults: Vec<K::Addr>,
     pub defaults_at: Vec<(K::Addr, String)>,
+    pub quic_defaults: Vec<K::Addr>,
     pub backlogs: Vec<(K::Addr, i32)>,
     pub buffers: Vec<(K::Addr, [Option<K::Size>; 2])>,
     pub ipv6only_off: Vec<K::Addr>,

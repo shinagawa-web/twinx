@@ -176,8 +176,8 @@ def load(path):
             sys.exit(f"{path.name}: a request needs path, may have {sorted(REQUEST_KEYS - {'path'})}; unknown keys {sorted(unknown)}")
         if "unix" in r and not (isinstance(r["unix"], str) and r["unix"].endswith(".sock") and "/" not in r["unix"]):
             sys.exit(f"{path.name}: unix must be a socket file name ending in .sock, made in the case directory")
-        if "sni" in r and not (isinstance(r["sni"], str) and r["sni"] and "unix" not in r):
-            sys.exit(f"{path.name}: sni must be a non-empty server name, on a request without unix")
+        if "sni" in r and not (isinstance(r["sni"], str) and r["sni"] and "unix" not in r and r.get("version") != "2"):
+            sys.exit(f"{path.name}: sni must be a non-empty server name, on a request without unix or version 2")
     return data
 
 
@@ -291,7 +291,7 @@ def request_json(name, r, docroot=None):
     headers = {**({} if host is False else {"Host": host}), **r.get("headers", {}), "Connection": "close"}
     unix = {"unix": f"/cases/{name}/{r['unix']}"} if "unix" in r else {}
     return json.dumps({**files, "scheme": "https" if "sni" in r else "http", "host": ADDR, "port": 8080, **unix, "method": r.get("method", "GET"), "path": r["path"], "headers": headers,
-                       "version": "HTTP/" + r.get("version", "1.1"), "host_header": host is not False})
+                       "version": "HTTP/" + r.get("version", "1.1"), "host_header": host is not False, **({"sni": r["sni"]} if "sni" in r else {})})
 
 
 def wait_port(ip, up):

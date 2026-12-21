@@ -451,6 +451,21 @@ fn quic_listen_needs_a_certificate_from_1_25() {
 }
 
 #[test]
+fn quic_and_tcp_on_one_address_have_their_own_default_server() {
+    use crate::nginx_version::with;
+    let notes = |servers: &str| with(at_minor("1.31"), || checked_alone(&format!("events {{}} http {{ {servers} }}")).1);
+    let tls = "ssl_certificate a.crt; ssl_certificate_key a.key;";
+    let ssl = "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive";
+    let quic = "no \"ssl_certificate\" is defined for the \"listen ... quic\" directive";
+    let listed = notes(&format!("server {{ listen 8443 quic; ssl_reject_handshake on; }} server {{ listen 8443 ssl; {tls} }} server {{ listen 8443 ssl; }}"));
+    assert!(!listed.iter().any(|n| n.contains(ssl) || n.contains(quic)), "{listed:?}");
+    let listed = notes(&format!("server {{ listen 8443 quic; {tls} }} server {{ listen 8443 ssl; ssl_reject_handshake on; }} server {{ listen 8443 ssl; }}"));
+    assert!(listed.iter().any(|n| n.contains(ssl)), "{listed:?}");
+    let listed = notes(&format!("server {{ listen 8443 ssl; {tls} }} server {{ listen 8443 quic default_server; ssl_reject_handshake on; listen 8443 ssl; }} server {{ listen 8443 quic; }}"));
+    assert!(listed.iter().any(|n| n.contains(quic)) && !listed.iter().any(|n| n.contains(ssl)), "{listed:?}");
+}
+
+#[test]
 fn json_set_is_checked_from_1_31() {
     use crate::nginx_version::with;
     let http = |lines: &str| format!("events {{}} http {{ {lines} server {{ listen 8080; return 200 $v; }} }}");
@@ -741,5 +756,17 @@ fn mail_set_real_ip_from_warns_of_low_address_bits_from_1_19() {
     for minor in ["1.19", "1.31"] {
         let warnings = checked(minor).unwrap();
         assert!(warnings.iter().any(|w| w == "low address bits of 10.0.0.1/8 are meaningless in t.conf:4"), "{minor}: {warnings:?}");
+    }
+}
+
+#[test]
+fn stream_realip_and_access_warn_of_low_address_bits_at_every_minor() {
+    use crate::nginx_version::with;
+    let conf = "events {}\nstream {\nset_real_ip_from 10.20.0.1/16;\nserver { listen 9000;\nallow 192.168.2.1/24;\ndeny 2001:db8::1/64;\nallow 127.0.0.1;\nreturn x; }\n}";
+    let low = |arg: &str, line: u32| format!("low address bits of {arg} are meaningless in t.conf:{line}");
+    for minor in ["1.18", "1.24", "1.31"] {
+        let warnings = with(at_minor(minor), || checked_alone(conf).0.map(|c| c.warnings)).unwrap();
+        let found: Vec<_> = warnings.into_iter().filter(|w| w.starts_with("low address bits")).collect();
+        assert_eq!(found, [low("10.20.0.1/16", 3), low("192.168.2.1/24", 5), low("2001:db8::1/64", 6)], "{minor}");
     }
 }
