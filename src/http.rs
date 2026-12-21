@@ -23,7 +23,7 @@ use twinx_engine::backtrack::Steps;
 use twinx_engine::pattern::Failed;
 use twinx_engine::request::{Head, decode, http11, valid_host};
 use twinx_engine::route;
-use twinx_engine::script::{At, Env, Scripted, Stop as Ran, Value, render, store};
+use twinx_engine::script::{At, Env, Scripted, Stop as Ran, Value, Values, render, store};
 pub(crate) use twinx_engine::script::Script;
 #[cfg(test)]
 use twinx_engine::script::{escape_args, unescape_redirect};
@@ -4006,11 +4006,13 @@ impl<'l, K: Run> At<'l, K> for Scope<'l, '_, '_, K> {
     }
 }
 
-impl<K: Run> Env for Scope<'_, '_, '_, K> {
+impl<K: Run> Values for Scope<'_, '_, '_, K> {
     fn value(&self, var: &crate::vars::Var) -> Value {
         var.value(self.to, &Sent::default(), &self.now).map_or(Value::NotFound, Value::Known)
     }
+}
 
+impl<K: Run> Env for Scope<'_, '_, '_, K> {
     fn set_var(&mut self, name: &str, value: Value) {
         let value = match value { Value::Known(b) => crate::vars::text(&b), Value::NotFound | Value::Unknown => String::new() };
         match name {

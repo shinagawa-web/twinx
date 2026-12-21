@@ -7,7 +7,7 @@ use crate::vars::{Part, Render, Sent, Var};
 use twinx_engine::addr::Socket;
 use twinx_engine::conf::{Accepted, OpOf, ReadConfig, ReadLevel, ReadLocation, ReadServer};
 use twinx_engine::conf::kind::Plain;
-use twinx_engine::script::{At, Env, Value};
+use twinx_engine::script::{At, Env, Value, Values};
 use twinx_engine::pass::PlainPass;
 use twinx_engine::route;
 
@@ -340,8 +340,11 @@ impl<'l> At<'l, Plain> for Explained<'l, '_, '_> {
     fn enter(&mut self, level: &'l ReadLevel) { self.0.enter(level) }
 }
 
-impl Env for Explained<'_, '_, '_> {
+impl Values for Explained<'_, '_, '_> {
     fn value(&self, var: &Var) -> Value { if later(var, self.0.to) { Value::Unknown } else { self.0.value(var) } }
+}
+
+impl Env for Explained<'_, '_, '_> {
     fn set_var(&mut self, name: &str, value: Value) { self.0.set_var(name, value) }
     fn set_captures(&mut self, captures: Vec<(String, Vec<u8>)>) { self.0.set_captures(captures) }
     fn clear_captures(&mut self) { self.0.clear_captures() }
