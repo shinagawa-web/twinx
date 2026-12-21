@@ -48,6 +48,7 @@ pub struct Ask {
     pub host_header: bool,
     pub unix: Option<String>,
     pub files: Option<Vec<(String, bool)>>,
+    pub sni: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -78,6 +79,8 @@ pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>
     let steps = Default::default();
     let Ok(found) = route::named(config, on, host.as_deref(), &steps) else { return Ok(Err(500)) };
     let server = found.as_ref().map_or_else(|| route::default_server(config, on), |f| f.0);
+    let sni = ask.sni.as_deref().and_then(crate::request::valid_host).filter(|s| matches!(route::named(config, on, Some(s), &steps), Ok(Some(_))));
+    if sni.is_some_and(|s| host.as_deref().unwrap_or("") != s) && server.level.ssl_verify_client > 0 { return Ok(Err(421)) }
     let tried = std::cell::RefCell::new(Vec::new());
     let ((_, _, adds_slash), found_location, _, failed) = route::search_with(server, &uri, &steps, &|i, _| { tried.borrow_mut().push(i); Some(false) });
     if failed.is_some() { return Ok(Err(500)) }
@@ -182,7 +185,22 @@ mod tests {
     }
 
     fn ask(host: &str, method: &str, target: &str) -> Ask {
-        Ask { method: method.into(), host: host.into(), authority: host.into(), port: 80, target: target.into(), headers: Vec::new(), version: "HTTP/1.1".into(), host_header: true, unix: None, files: None }
+        Ask { method: method.into(), host: host.into(), authority: host.into(), port: 80, target: target.into(), headers: Vec::new(), version: "HTTP/1.1".into(), host_header: true, unix: None, files: None, sni: None }
+    }
+
+    #[test]
+    fn follows_nginx_on_sni_and_host() {
+        let a = accepted("server { listen 443 ssl default_server; server_name d; ssl_certificate c; ssl_certificate_key k; }\nserver { listen 443 ssl; server_name s; ssl_certificate c; ssl_certificate_key k; }\nserver { listen 443 ssl; server_name v; ssl_certificate c; ssl_certificate_key k; ssl_verify_client on; ssl_client_certificate ca; }");
+        let at = |sni: Option<&str>, host: &str| match choose(&a.config, &Ask { port: 443, sni: sni.map(Into::into), ..ask(host, "GET", "/") }).unwrap() { Ok(c) => c.server.at.clone(), Err(s) => s.to_string() };
+        assert_eq!(at(Some("s"), "s"), "t:4");
+        assert_eq!(at(Some("S."), "s"), "t:4");
+        assert_eq!(at(Some("v"), "v"), "t:5");
+        assert_eq!(at(Some("v"), "s"), "t:4");
+        assert_eq!(at(Some("v"), "x"), "t:3");
+        assert_eq!(at(Some("s"), "v"), "421");
+        assert_eq!(at(None, "v"), "t:5");
+        assert_eq!(at(Some("x"), "v"), "t:5");
+        assert_eq!(at(Some(""), "v"), "t:5");
     }
 
     #[test]

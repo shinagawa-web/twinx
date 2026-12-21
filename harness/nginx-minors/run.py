@@ -144,7 +144,7 @@ def request_json(name, r, docroot=None):
     unix = {"unix": f"/cases/{name}/{r['unix']}"} if "unix" in r else {}
     files = {} if docroot is None else {"files": docroot}
     return json.dumps({**files, "scheme": "https" if "sni" in r else "http", "host": ADDR, "port": 8080, **unix, "method": r.get("method", "GET"), "path": r["path"], "headers": headers,
-                       "version": "HTTP/" + r.get("version", "1.1"), "host_header": host is not False})
+                       "version": "HTTP/" + r.get("version", "1.1"), "host_header": host is not False, **({"sni": r["sni"]} if "sni" in r else {})})
 
 
 def wait_port(ip, up):
