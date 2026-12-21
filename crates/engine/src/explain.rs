@@ -232,10 +232,10 @@ mod tests {
         let h2 = |name: &str| Ask { version: "HTTP/2.0".into(), headers: vec![(name.into(), "1".into())], ..ask("a", "GET", "/") };
         let status = |c: &crate::conf::Accepted, minor: &str, r: &Ask| crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find(minor).unwrap()), || choose(&c.config, r).map(|r| r.map(|c| c.server.at.clone())));
         for c in [&a, &b] {
-            assert_eq!(status(c, "1.21", &h2("x\u{1}y")), Ok(Ok("t:3".into())));
-            assert_eq!(status(c, "1.22", &h2("x\u{1}y")), Err(H2_RESET.into()));
-            assert_eq!(status(c, "1.23", &h2("X\u{7f}")), Err(H2_RESET.into()));
-            assert_eq!(status(c, "1.24", &h2("x y")), Ok(Err(400)));
+            assert_eq!(status(c, "1.20", &h2("x\u{1}y")), Ok(Ok("t:3".into())));
+            assert_eq!(status(c, "1.21", &h2("x\u{1}y")), Err(H2_RESET.into()));
+            assert_eq!(status(c, "1.22", &h2("X\u{7f}")), Err(H2_RESET.into()));
+            assert_eq!(status(c, "1.23", &h2("x y")), Ok(Err(400)));
             assert_eq!(status(c, "1.31", &h2("x\u{1}y")), Ok(Err(400)));
             assert_eq!(status(c, "1.31", &Ask { version: "HTTP/1.1".into(), ..h2("x_y") }), Ok(Ok("t:3".into())));
         }
