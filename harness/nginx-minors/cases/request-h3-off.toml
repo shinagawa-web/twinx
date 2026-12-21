@@ -1,0 +1,114 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080 quic reuseport default_server;
+        listen 8080 ssl;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        return 200 "default";
+    }
+    server {
+        listen 8080 quic;
+        listen 8080 ssl;
+        server_name off;
+        http3 off;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        return 200 "off";
+    }
+    server {
+        listen 8080 quic;
+        listen 8080 ssl;
+        server_name on;
+        http3 on;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        return 200 "on";
+    }
+}
+'''
+
+[[request]]
+path = "/"
+version = "3"
+host = "off"
+
+[[request]]
+path = "/"
+version = "3"
+host = "OFF:8080"
+
+[[request]]
+path = "/"
+version = "3"
+host = false
+headers = { Host = "off" }
+
+[[request]]
+path = "/"
+version = "3"
+host = "off"
+headers = { Host = "off" }
+
+[[request]]
+path = "/"
+version = "3"
+host = "off"
+headers = { Host = "on" }
+
+[[request]]
+path = "/"
+version = "3"
+host = "on"
+headers = { Host = "off" }
+
+[[request]]
+path = "/"
+version = "3"
+host = "off"
+headers = { Host = "a/b" }
+
+[[request]]
+path = "/"
+version = "3"
+host = "a/b"
+headers = { Host = "off" }
+
+[[request]]
+path = "/"
+version = "3"
+host = "on"
+
+[[request]]
+path = "/"
+version = "3"
+host = "other"
+
+[[request]]
+path = "/"
+version = "3"
+host = false
+
+[[request]]
+path = "/"
+version = "3"
+method = "TRACE"
+host = "off"
+
+[[request]]
+path = "/"
+version = "3"
+method = "TRACE"
+host = "on"
+
+[[request]]
+path = "/"
+version = "3"
+method = "CONNECT"
+host = "off"
+
+[[request]]
+path = "/../x"
+version = "3"
+host = "off"

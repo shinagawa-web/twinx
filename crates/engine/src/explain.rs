@@ -125,7 +125,8 @@ pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>
     let host_header = ask.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("host")).map(|(_, v)| v.as_str());
     if h2 && let Err(status) = h2_hop(&ask.headers) { return Ok(Err(status)) }
     let compare = if h3 { h3_authority } else { authority };
-    if h2 && let Err(status) = compare(ask.host_header.then_some(ask.authority.as_str()), host_header) { return Ok(Err(status)) }
+    let compared = if h2 { compare(ask.host_header.then_some(ask.authority.as_str()), host_header) } else { Ok(()) };
+    if !h3 && let Err(status) = compared { return Ok(Err(status)) }
     let head = head(ask);
     let parsed = parse(to, head.as_bytes(), first, h2);
     if let Err(status) = parsed && status != 405 { return Ok(Err(status)) }
@@ -133,11 +134,16 @@ pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>
         headers.retain(|(n, _)| host_header.is_none() && n.eq_ignore_ascii_case("host"));
         headers.extend(ask.headers.iter().map(|(n, v)| (n.clone(), v.trim_matches(' ').to_string())));
     }
+    if h3 && ask.host_header {
+        host = crate::request::valid_host(&ask.authority);
+        if host.is_none() { return Ok(Err(400)) }
+    }
     let Ok(found) = named(host.as_deref(), &steps) else { return Ok(Err(parsed.err().unwrap_or(500))) };
     let server = found.as_ref().map_or_else(|| default, |f| f.0);
     let counted = if h2 { ask.headers.iter().filter(|(n, _)| !n.eq_ignore_ascii_case("cookie")).count() } else { headers.len() };
     if crate::nginx_version::since("1.29") && counted > server.level.max_headers as usize { return Ok(Err(400)) }
-    if let Err(status) = parsed { return Ok(Err(status)) }
+    if h3 && host.is_some() && !server.level.http3 { return Ok(Err(421)) }
+    if let Err(status) = compared.and(parsed) { return Ok(Err(status)) }
     if http2 && !speaks(server) { return Ok(Err(421)) }
     let sni = ask.sni.as_deref().and_then(crate::request::valid_host).filter(|s| matches!(named(Some(s), &steps), Ok(Some(_))));
     if sni.is_some_and(|s| host.as_deref().unwrap_or("") != s) && server.level.ssl_verify_client > 0 { return Ok(Err(421)) }
@@ -416,6 +422,38 @@ mod tests {
         }
         let elsewhere = accepted("server { listen 80; }");
         assert_eq!(choose(&elsewhere.config, &h3(Some("b"), None)).err(), Some("no server listens on port 80 with quic".into()));
+    }
+
+    #[test]
+    fn http3_off_on_the_server_of_the_authority_gives_421() {
+        let tls = "ssl_certificate c; ssl_certificate_key k;";
+        let a = accepted(&format!("max_headers 3;\nserver {{ listen 80 quic default_server; server_name d; {tls} }}\nserver {{ listen 80 quic; listen 80 ssl; server_name off; http3 off; {tls} }}\nserver {{ listen 80 quic; server_name on; {tls} }}"));
+        let b = accepted(&format!("http3 off;\nserver {{ listen 80 quic default_server; server_name d; {tls} }}\nserver {{ listen 80 quic; server_name on; http3 on; {tls} }}"));
+        let h3 = |method: &str, target: &str, authority: Option<&str>, headers: &[(&str, &str)]| Ask { version: "HTTP/3.0".into(), host_header: authority.is_some(), authority: authority.unwrap_or_default().into(), headers: headers.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect(), ..ask("d", method, target) };
+        let status = |c: &crate::conf::Accepted, minor: &str, r: &Ask| crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find(minor).unwrap()), || choose(&c.config, r).unwrap().map(|c| c.server.at.clone()));
+        for minor in ["1.25", "1.26", "1.27", "1.28", "1.29", "1.30", "1.31"] {
+            let get = |authority, headers: &[_]| status(&a, minor, &h3("GET", "/", authority, headers));
+            assert_eq!(get(Some("off"), &[]), Err(421), "{minor}");
+            assert_eq!(get(Some("OFF:80"), &[]), Err(421), "{minor}");
+            assert_eq!(get(None, &[("Host", "off")]), Err(421), "{minor}");
+            assert_eq!(get(Some("off"), &[("Host", "on")]), Err(421), "{minor}");
+            assert_eq!(get(Some("on"), &[("Host", "off")]), Err(400), "{minor}");
+            assert_eq!(get(Some("off"), &[("Host", "a/b")]), Err(400), "{minor}");
+            assert_eq!(get(Some("a/b"), &[("Host", "off")]), Err(400), "{minor}");
+            assert_eq!(get(Some("on"), &[]), Ok("t:6".into()), "{minor}");
+            assert_eq!(get(Some("other"), &[]), Ok("t:4".into()), "{minor}");
+            assert_eq!(get(None, &[]), Err(400), "{minor}");
+            assert_eq!(status(&a, minor, &h3("TRACE", "/", Some("off"), &[])), Err(421), "{minor}");
+            assert_eq!(status(&a, minor, &h3("TRACE", "/", Some("on"), &[])), Err(405), "{minor}");
+            assert_eq!(status(&a, minor, &h3("GET", "/../x", Some("off"), &[])), Err(400), "{minor}");
+            let many = get(Some("off"), &[("a", "1"), ("b", "1"), ("c", "1"), ("d", "1")]);
+            assert_eq!(many, Err(if matches!(minor, "1.29" | "1.30" | "1.31") { 400 } else { 421 }), "{minor}");
+            assert_eq!(status(&b, minor, &h3("GET", "/", Some("other"), &[])), Err(421), "{minor}");
+            assert_eq!(status(&b, minor, &h3("GET", "/", Some("on"), &[])), Ok("t:5".into()), "{minor}");
+            assert_eq!(status(&b, minor, &h3("GET", "/", None, &[])), Err(400), "{minor}");
+        }
+        let http2 = accepted(&format!("server {{ listen 80 quic; listen 80 ssl; http2 on; http3 off; {tls} }}"));
+        assert_eq!(status(&http2, "1.31", &Ask { version: "HTTP/2.0".into(), ..ask("d", "GET", "/") }), Ok("t:3".into()));
     }
 
     #[test]
