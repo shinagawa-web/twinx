@@ -1,0 +1,9 @@
+conf = '''
+events { }
+stream {
+    server {
+        listen 8080;
+        return "a${}";
+    }
+}
+'''

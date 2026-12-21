@@ -827,8 +827,8 @@ pub(crate) mod tests {
     #[test]
     fn errors() {
         assert_eq!(Template::parse("$nope").unwrap_err(), "unknown \"nope\" variable");
-        assert_eq!(Template::parse("a $").unwrap_err(), "invalid variable name in \"a $\"");
-        assert_eq!(Template::parse("${uri").unwrap_err(), "invalid variable name in \"${uri\"");
+        assert_eq!(Template::parse("a $").unwrap_err(), "invalid variable name");
+        assert_eq!(Template::parse("${uri").unwrap_err(), "the closing bracket in \"uri\" variable is missing");
     }
 
     #[test]

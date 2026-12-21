@@ -123,3 +123,14 @@ fn if_and_limit_except_hold_levels_of_their_own_kind() {
     assert!(matches!(&copy.script[..], [OpOf::If(_, body, l, _)] if matches!(body[..], [OpOf::Break]) && Arc::ptr_eq(l, &inner)));
     assert!(Arc::ptr_eq(&copy.limit_except.unwrap().1, &inner));
 }
+
+#[test]
+fn script_variable_refusals_are_nginx_texts_with_the_place() {
+    let refused = |d: &str| build_text(&format!("http {{ server {{ location / {{\n{d} }} }} }}")).unwrap_err();
+    assert_eq!(refused("return 200 \"${uri\";"), "the closing bracket in \"uri\" variable is missing in t.conf:2");
+    assert_eq!(refused("return 200 \"${Uri-x}\";"), "the closing bracket in \"Uri\" variable is missing in t.conf:2");
+    assert_eq!(refused("return 200 \"a${}\";"), "invalid variable name in t.conf:2");
+    assert_eq!(refused("return 200 \"a${\";"), "invalid variable name in t.conf:2");
+    assert_eq!(refused("return 200 \"a$\";"), "invalid variable name in t.conf:2");
+    assert_eq!(refused("set $v \"$-\";"), "invalid variable name in t.conf:2");
+}

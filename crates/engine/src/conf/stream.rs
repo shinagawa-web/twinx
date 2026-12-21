@@ -5,7 +5,7 @@ pub fn check_stream_variables(block: &[Directive]) -> Result<(), String> {
     let mut defined = Vec::new();
     stream_defined(block, &mut defined);
     let mut used = Vec::new();
-    stream_used(block, &mut used);
+    stream_used(block, &mut used)?;
     for (name, at) in used {
         let lower = name.to_ascii_lowercase();
         if !crate::vars::nginx_has(&lower, "stream") && !defined.contains(&lower) {
@@ -54,7 +54,7 @@ pub fn named_captures(regex: &str, out: &mut Vec<String>) {
     }
 }
 
-fn stream_used<'a>(block: &'a [Directive], out: &mut Vec<(&'a str, &'a str)>) {
+fn stream_used<'a>(block: &'a [Directive], out: &mut Vec<(&'a str, &'a str)>) -> Result<(), String> {
     for d in block {
         let a = &d.args;
         let args: Vec<&str> = match d.name.as_str() {
@@ -74,33 +74,40 @@ fn stream_used<'a>(block: &'a [Directive], out: &mut Vec<(&'a str, &'a str)>) {
             "log_format" => a.iter().skip(1).filter(|v| !v.starts_with("escape=")).map(String::as_str).collect(),
             _ => Vec::new(),
         };
-        for arg in args { script_variables(arg, &d.at, out); }
+        for arg in args { script_variables(arg, &d.at, d.name != "log_format", out)?; }
         match (d.name.as_str(), &d.block) {
             ("map", Some(entries)) => {
                 for e in entries.iter().filter(|e| !matches!(e.name.as_str(), "hostnames" | "volatile" | "include")) {
-                    if let Some(v) = e.args.first() { script_variables(v, &e.at, out); }
+                    if let Some(v) = e.args.first() { script_variables(v, &e.at, true, out)?; }
                 }
             }
-            (name, Some(inner)) if !DATA_BLOCKS.contains(&name) => stream_used(inner, out),
+            (name, Some(inner)) if !DATA_BLOCKS.contains(&name) => stream_used(inner, out)?,
             _ => {}
         }
     }
+    Ok(())
 }
 
-fn script_variables<'a>(value: &'a str, at: &'a str, out: &mut Vec<(&'a str, &'a str)>) {
+fn script_variables<'a>(value: &'a str, at: &'a str, strict: bool, out: &mut Vec<(&'a str, &'a str)>) -> Result<(), String> {
     let b = value.as_bytes();
     let mut i = 0;
     while i < b.len() {
         if b[i] != b'$' { i += 1; continue; }
         i += 1;
+        if strict && i == b.len() { return Err(format!("invalid variable name in {at}")); }
         if b.get(i).is_some_and(|c| (b'1'..=b'9').contains(c)) { i += 1; continue; }
         let bracket = b.get(i) == Some(&b'{');
         if bracket { i += 1; }
+        if strict && bracket && i == b.len() { return Err(format!("invalid variable name in {at}")); }
         let start = i;
         while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
+        let closed = bracket && b.get(i) == Some(&b'}');
+        if strict && bracket && !closed { return Err(format!("the closing bracket in \"{}\" variable is missing in {at}", &value[start..i])); }
+        if strict && i == start { return Err(format!("invalid variable name in {at}")); }
         if i > start { out.push((&value[start..i], at)); }
-        if bracket && b.get(i) == Some(&b'}') { i += 1; }
+        if closed { i += 1; }
     }
+    Ok(())
 }
 
 pub fn stream_unimplemented(notes: &mut crate::config::Notes, at: &str, what: String) -> Result<(), String> {

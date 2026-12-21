@@ -27,9 +27,11 @@ impl<V> Template<V> {
             let after = &rest[i + 1..];
             let braced = after.starts_with('{');
             let body = if braced { &after[1..] } else { after };
-            let len = if body.starts_with(|c: char| c.is_ascii_digit()) { 1 } else { body.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(body.len()) };
+            if body.is_empty() { return Err("invalid variable name".into()); }
+            let len = if !braced && body.starts_with(|c: char| c.is_ascii_digit()) { 1 } else { body.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(body.len()) };
             let name = &body[..len];
-            if name.is_empty() || (braced && !body[len..].starts_with('}')) { return Err(format!("invalid variable name in \"{s}\"")); }
+            if braced && !body[len..].starts_with('}') { return Err(format!("the closing bracket in \"{name}\" variable is missing")); }
+            if name.is_empty() { return Err("invalid variable name".into()); }
             let var = resolve(&lowered(name))?;
             parts.extend((!text.is_empty()).then(|| Part::Text(std::mem::take(&mut text))));
             parts.push(Part::Var(var));
@@ -75,8 +77,16 @@ mod tests {
         let t = Template::parse_with("a$x-${y}z", |n| Ok(n.to_string())).unwrap();
         assert_eq!(t.0, [Part::Text("a".into()), Part::Var("x".to_string()), Part::Text("-".into()), Part::Var("y".to_string()), Part::Text("z".into())]);
         assert_eq!(Template::parse_with("$1a", |n| Ok(n.to_string())).unwrap().0, [Part::Var("1".to_string()), Part::Text("a".into())]);
-        assert_eq!(Template::<String>::parse_with("${x", |n| Ok(n.to_string())), Err("invalid variable name in \"${x\"".to_string()));
-        assert_eq!(Template::<String>::parse_with("a$", |n| Ok(n.to_string())), Err("invalid variable name in \"a$\"".to_string()));
+        let refused = |s: &str| Template::<String>::parse_with(s, |n| Ok(n.to_string())).unwrap_err();
+        assert_eq!(refused("${x"), "the closing bracket in \"x\" variable is missing");
+        assert_eq!(refused("${uRi-x}"), "the closing bracket in \"uRi\" variable is missing");
+        assert_eq!(refused("${-}"), "the closing bracket in \"\" variable is missing");
+        assert_eq!(refused("${12"), "the closing bracket in \"12\" variable is missing");
+        assert_eq!(refused("a${}"), "invalid variable name");
+        assert_eq!(refused("a${"), "invalid variable name");
+        assert_eq!(refused("a$"), "invalid variable name");
+        assert_eq!(refused("$-a"), "invalid variable name");
+        assert_eq!(Template::parse_with("${1a}", |n| Ok(n.to_string())).unwrap().0, [Part::Var("1a".to_string())]);
         assert_eq!(Template::<String>::parse_with("$x", |n| Err(format!("unknown \"{n}\" variable"))), Err("unknown \"x\" variable".to_string()));
         assert_eq!(Template::parse_with("$Ab${X_Y}", |n| Ok(n.to_string())).unwrap().0, [Part::Var("ab".to_string()), Part::Var("x_y".to_string())]);
         assert_eq!(Template::<String>::default().fixed(), Some(""));

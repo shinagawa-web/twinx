@@ -738,3 +738,15 @@ fn stream_trusted_certificate_and_crl_load_without_verify_from_1_27() {
         assert!(with(NginxVersion::find("1.27").ok(), || build_text(&text(extra))).is_err(), "{extra}");
     }
 }
+
+#[test]
+fn stream_script_variable_refusals_are_nginx_texts_with_the_place() {
+    let refused = |v: &str| build_text(&format!("stream {{ server {{ listen 9000;\nreturn \"{v}\"; }} }}")).unwrap_err();
+    assert_eq!(refused("${remote_addr"), "the closing bracket in \"remote_addr\" variable is missing in t.conf:2");
+    assert_eq!(refused("${remote_addr-x}"), "the closing bracket in \"remote_addr\" variable is missing in t.conf:2");
+    assert_eq!(refused("a${}"), "invalid variable name in t.conf:2");
+    assert_eq!(refused("a${"), "invalid variable name in t.conf:2");
+    assert_eq!(refused("a$"), "invalid variable name in t.conf:2");
+    assert_eq!(refused("$-"), "invalid variable name in t.conf:2");
+    assert_eq!(build_text("stream { server { listen 9000;\nreturn \"$nosuch\";\nset $v \"${x\"; } }").unwrap_err(), "the closing bracket in \"x\" variable is missing in t.conf:3");
+}
