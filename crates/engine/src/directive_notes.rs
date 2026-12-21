@@ -42,7 +42,7 @@ pub fn not_implemented(name: &str) -> String {
 }
 
 const LACKS: &[(&[&str], &str)] = &[
-    (&["xslt_*", "xml_entities"], "libxslt"),
+    (&["xslt_*", "xml_entities", "xml_external_entities"], "libxslt"),
     (&["image_filter*"], "libgd"),
     (&["ssl_engine"], "an OpenSSL ENGINE"),
     (&["ssl_ech_file"], "ECH keys"),

@@ -1,5 +1,6 @@
 use crate::config::{Directive, Notes};
-use crate::directive_checks::{NOT_BUILT, Refusal, nginx_command, nginx_has, nginx_refusal, nginx_takes};
+use crate::directive_checks::{NOT_BUILT, Refusal, nginx_command, nginx_has, nginx_named, nginx_refusal, nginx_takes};
+use crate::nginx_directives::Args;
 use crate::directive_notes::{not_implemented, unimplemented_note};
 use crate::nginx_directives::Context;
 use crate::twinx_directives::{TWINX_DIRECTIVES, in_version, twinx_has};
@@ -173,7 +174,7 @@ pub fn check_directive(d: &Directive, ctx: Context) -> Result<(), String> {
 }
 
 fn note_block(block: &[Directive], ctx: Option<Context>, notes: &mut Notes) -> Result<(), String> {
-    for d in block {
+    for (i, d) in block.iter().enumerate() {
         let name = &d.name;
         if twinx_has(name) {
             if let Some(inner) = d.block.as_deref().filter(|_| !DATA_BLOCKS.contains(&name.as_str())) {
@@ -182,8 +183,17 @@ fn note_block(block: &[Directive], ctx: Option<Context>, notes: &mut Notes) -> R
             continue;
         }
         note_unread(d, ctx, notes)?;
+        refuse_unread_flag(block, i)?;
     }
     Ok(())
+}
+
+pub fn refuse_unread_flag(block: &[Directive], i: usize) -> Result<(), String> {
+    let d = &block[i];
+    let flag_slot = |n: &crate::nginx_directives::Directive| n.module == "ngx_http_xslt_filter_module" && matches!(n.args, Args::Flag);
+    if d.args.len() != 1 || !nginx_named(&d.name).any(flag_slot) { return Ok(()); }
+    if block[..i].iter().any(|b| b.name == d.name) { return Err(format!("\"{}\" directive is duplicate in {}", d.name, d.at)); }
+    crate::units::flag(d).map(|_| ()).map_err(|e| format!("{e} in {}", d.at))
 }
 
 pub fn note_unread(d: &Directive, ctx: Option<Context>, notes: &mut Notes) -> Result<(), String> {

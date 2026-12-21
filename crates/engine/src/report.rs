@@ -453,6 +453,25 @@ mod tests {
     }
 
     #[test]
+    fn an_xslt_flag_is_refused_as_each_minor_refuses_it() {
+        let http = |body: &str| format!("events {{ }}\nhttp {{\n{body}\n}}\n");
+        let invalid = |value: &str, name: &str| format!("invalid value \"{value}\" in \"{name}\" directive, it must be \"on\" or \"off\"");
+        let entities = http("xml_external_entities maybe;");
+        for v in crate::nginx_version::VERSIONS {
+            let minor = v.minor;
+            assert_eq!(checked_at(minor, &http("xslt_last_modified yes;")).error, Some(said(&invalid("yes", "xslt_last_modified"), "/c/t.conf", 3)), "{minor}");
+            let twice = http("xslt_last_modified on;\nxslt_last_modified off;");
+            assert_eq!(checked_at(minor, &twice).error, Some(said("\"xslt_last_modified\" directive is duplicate", "/c/t.conf", 4)), "{minor}");
+            let levels = http("xslt_last_modified on;\nserver {\nxslt_last_modified off;\nlocation / {\nxslt_last_modified OFF;\n}\n}");
+            assert_eq!(checked_at(minor, &levels).error, None, "{minor}");
+            let refusal = if minor == "1.31" { invalid("maybe", "xml_external_entities") } else { "unknown directive \"xml_external_entities\"".to_string() };
+            assert_eq!(checked_at(minor, &entities).error, Some(said(&refusal, "/c/t.conf", 3)), "{minor}");
+        }
+        let notes = checked_at("1.31", &http("xml_external_entities on;")).notes;
+        assert!(notes.iter().any(|n| n.what == "\"xml_external_entities\" directive is not supported by twinx: it needs libxslt"), "{notes:?}");
+    }
+
+    #[test]
     fn a_stream_curve_openssl_lacks_is_refused_as_each_minor_refuses_it() {
         let text = |curves: &str| format!("stream {{\nserver {{\nlisten 8443 ssl;\nssl_certificate a.crt;\nssl_certificate_key a.key;\nssl_ecdh_curve {curves};\nreturn ok;\n}}\n}}\n");
         for (minor, curves, error) in [
