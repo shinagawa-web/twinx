@@ -25,11 +25,33 @@ pub fn first_refusal(block: &[Directive], ctx: Context) -> Option<String> {
 fn refusal_in(block: &[Directive], ctx: Context, defaults: &mut Vec<(String, usize)>) -> Option<String> {
     block.iter().enumerate().find_map(|(i, d)| {
         let refusal = nginx_refusal(&d.name, Some(ctx), d.args.len(), Some(d.block.is_some()));
-        refusal.map(|r| format!("{} in {}", r.text(&d.name), d.at)).or_else(|| duplicate(&block[..i], d, ctx, defaults)).or_else(|| {
+        refusal.map(|r| format!("{} in {}", r.text(&d.name), d.at)).or_else(|| bad_value(d, ctx)).or_else(|| duplicate(&block[..i], d, ctx, defaults)).or_else(|| {
             let inner = d.block.as_deref().filter(|_| !DATA_BLOCKS.contains(&d.name.as_str()))?;
             refusal_in(inner, inner_context(ctx, &d.name)?, defaults)
         })
     })
+}
+
+fn bad_value(d: &Directive, ctx: Context) -> Option<String> {
+    use crate::units::{flag, millis, num, offset, seconds, size, word};
+    use Context::*;
+    if !matches!(ctx, Http | HttpServer | HttpLocation | HttpServerIf | HttpLocationIf | HttpLimitExcept) { return None }
+    let a = d.args.first()?;
+    let invalid = |ok: bool| (!ok).then(|| format!("\"{}\" directive invalid value in {}", d.name, d.at));
+    let among = |words: &[&str]| word(a, &words.iter().map(|w| (*w, ())).collect::<Vec<_>>()).err().map(|e| format!("{e} in {}", d.at));
+    match d.name.as_str() {
+        "client_max_body_size" => invalid(offset(a).is_ok()),
+        "client_body_buffer_size" | "sendfile_max_chunk" | "postpone_output" => invalid(size(a).is_ok()),
+        "client_body_timeout" | "client_header_timeout" | "send_timeout" | "lingering_time" | "lingering_timeout" => invalid(millis(a).is_ok()),
+        "keepalive_timeout" => invalid(millis(a).is_ok() && d.args.get(1).is_none_or(|h| seconds(h).is_ok())),
+        "keepalive_requests" | "max_ranges" => num(a).is_err().then(|| format!("\"{}\" directive invalid number in {}", d.name, d.at)),
+        "sendfile" | "tcp_nopush" | "tcp_nodelay" | "etag" | "absolute_redirect" | "server_name_in_redirect" | "port_in_redirect" | "merge_slashes"
+        | "chunked_transfer_encoding" | "ignore_invalid_headers" | "underscores_in_headers" | "msie_padding" | "reset_timedout_connection" => flag(d).err().map(|e| format!("{e} in {}", d.at)),
+        "server_tokens" => among(&["off", "on", "build"]),
+        "if_modified_since" => among(&["off", "exact", "before"]),
+        "lingering_close" => among(&["off", "on", "always"]),
+        _ => None,
+    }
 }
 
 fn duplicate(before: &[Directive], d: &Directive, ctx: Context, defaults: &mut Vec<(String, usize)>) -> Option<String> {
@@ -230,6 +252,29 @@ mod tests {
             assert_eq!(reported(text, ""), want, "{text}");
         }
         assert_eq!(reported("http {\n include a.conf;\n}\n", "server {\n nosuch;\n ;\n"), "unknown directive \"nosuch\" in /c/a.conf:2");
+    }
+
+    #[test]
+    fn a_bad_value_comes_before_a_later_syntax_error() {
+        for (line, want) in [
+            ("client_max_body_size abc", "\"client_max_body_size\" directive invalid value"),
+            ("client_body_buffer_size 1g", "\"client_body_buffer_size\" directive invalid value"),
+            ("send_timeout 5x", "\"send_timeout\" directive invalid value"),
+            ("keepalive_timeout 5s abc", "\"keepalive_timeout\" directive invalid value"),
+            ("keepalive_requests abc", "\"keepalive_requests\" directive invalid number"),
+            ("sendfile maybe", "invalid value \"maybe\" in \"sendfile\" directive, it must be \"on\" or \"off\""),
+            ("server_tokens maybe", "invalid value \"maybe\""),
+            ("if_modified_since later", "invalid value \"later\""),
+        ] {
+            for tail in ["}\n", "error_log \"a;\n"] {
+                let text = format!("http {{\n server {{\n  listen 80;\n  {line};\n }}\n}}\n{tail}");
+                assert_eq!(reported(&text, ""), format!("{want} in t:4"), "{text}");
+            }
+        }
+        for line in ["client_max_body_size 10M", "send_timeout 1m30s", "keepalive_timeout 5s 5", "sendfile ON", "server_tokens build", "if_modified_since exact"] {
+            let text = format!("http {{\n server {{\n  {line};\n }}\n}}\n}}\n");
+            assert_eq!(reported(&text, ""), "unexpected \"}\" in t:6", "{text}");
+        }
     }
 
     #[test]

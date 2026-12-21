@@ -1,0 +1,10 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        send_timeout 5x;
+    }
+}
+error_log "a;
+'''
