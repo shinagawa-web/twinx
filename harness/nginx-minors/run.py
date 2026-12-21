@@ -48,7 +48,7 @@ for d in "$@"; do
   log="${d}start-$m.log"
   rm -f "$log" "${d}"*.sock
   if [ -d "${d}root" ]; then cp -r --preserve=timestamps "${d}root/." /; fi
-  nginx -c "${d}nginx.conf" -g "error_log $log notice;" > "${d}start-$m.out" 2>&1 &
+  nginx -c "${d}nginx.conf" -g "error_log $log notice;" >> "${d}start-$m.out" 2>&1 &
   launcher=$!
   how=timeout last=-1 still=0 seen=0 i=0
   while [ $i -lt 100 ]; do
@@ -81,7 +81,12 @@ STAMP = re.compile(r"^(?:\d{4}/\d\d/\d\d \d\d:\d\d:\d\d|nginx:) (\[\w+\]) (?:\d+
 STARTED = re.compile(r"\bstart [a-z ]+ (\d+)$")
 STOP = ("signal process started", "signal 15 (SIGTERM) received")
 LOUD = ("warn", "error", "crit", "alert", "emerg")
-MODELLED_NOTICES = ("start worker processes",)
+MODELLED_NOTICES = re.compile(r'using the "[^"]*" event method|nginx/1\.\d+\.\d+|start worker processes|start worker process <pid>')
+MACHINE_DEPENDENT = {
+    "resolver send() failed": re.compile(r"send\(\) failed \(\d+: [^)]*\) while resolving, resolver: "),
+    "resolver recv() failed": re.compile(r"recv\(\) failed \(\d+: [^)]*\) while resolving, resolver: "),
+    "worker_cpu_affinity mask count": re.compile(r'the number of "worker_processes" is not equal to the number of "worker_cpu_affinity" masks'),
+}
 HOST_INPUTS = "ulimit -Sn; nproc; id -u"
 RLIMIT = re.compile(r"getrlimit\(RLIMIT_NOFILE\): (\d+):")
 NGINX_VERSION = "nginx -V 2>&1; ldd \"$(command -v nginx)\" 2>&1 | grep -i -e pcre -e libc.so; dpkg-query -W libpcre2-8-0 libpcre3 2>&1; getent ahosts localhost 2>&1"
@@ -142,16 +147,20 @@ def details(name, nginx_ok, nginx_out, answer):
     return found
 
 
-def start_lines(text):
-    lines = []
-    for line in text.splitlines():
-        if any(cut in line for cut in STOP):
-            break
-        m = STAMP.match(line)
-        if m:
-            lines.append(f"{m.group(1)} {line[m.end():]}")
-    pids = {m.group(1) for line in lines if (m := STARTED.search(line))}
-    return sorted(re.sub(r"\b\d+(?= exited\b|$)", lambda m: "<pid>" if m.group(0) in pids else m.group(0), line) for line in lines)
+def start_lines(texts):
+    copies = collections.defaultdict(list)
+    for i, text in enumerate(texts):
+        for line in text.splitlines():
+            if any(cut in line for cut in STOP):
+                break
+            m = STAMP.match(line)
+            if m:
+                copies[i, line.startswith("nginx:")].append(f"{m.group(1)} {line[m.end():]}")
+    pids = {m.group(1) for lines in copies.values() for line in lines if (m := STARTED.search(line))}
+    most = collections.Counter()
+    for lines in copies.values():
+        most |= collections.Counter(re.sub(r"\b\d+(?= exited\b|$)", lambda m: "<pid>" if m.group(0) in pids else m.group(0), line) for line in lines)
+    return sorted(most.elements())
 
 
 def start_report(root, name, minor):
@@ -159,22 +168,26 @@ def start_report(root, name, minor):
     wait = d / f"start-{minor}.wait"
     if not wait.exists():
         return None
-    text = "".join((d / f).read_text(errors="replace") for f in (f"start-{minor}.out", f"start-{minor}.log") if (d / f).exists())
-    return wait.read_text().strip(), start_lines(text)
+    texts = [(d / f).read_text(errors="replace") for f in (f"start-{minor}.out", f"start-{minor}.log") if (d / f).exists()]
+    return wait.read_text().strip(), start_lines(texts)
+
+
+def machine_dependent(message):
+    return any(skip.match(message) for skip in MACHINE_DEPENDENT.values())
 
 
 def start_compared(lines, name):
     found = []
     for line in lines:
         level, _, message = line.partition(" ")
-        if level.strip("[]") in LOUD or message in MODELLED_NOTICES:
+        if (level.strip("[]") in LOUD or MODELLED_NOTICES.fullmatch(message)) and not machine_dependent(message):
             found.append(message.replace(f"/cases/{name}/", ""))
     return collections.Counter(found)
 
 
 def start_diff(lines, answer, name):
     nginx = start_compared(lines, name)
-    twinx = collections.Counter(shown(placed(s, name)) for s in answer.get("start", []))
+    twinx = collections.Counter(shown(placed(s, name)) for key in ("start", "warnings", "conflicts") for s in answer.get(key, []) if not machine_dependent(s["message"]))
     return sorted((nginx - twinx).elements()), sorted((twinx - nginx).elements())
 
 
@@ -707,7 +720,7 @@ def main():
             cases_of = sorted({n for k, n, _ in beyond if k == kind})
             print(f"  {kind}: {len(cases_of)} cases, {sum(1 for k, _, _ in beyond if k == kind)} case-minors: {' '.join(cases_of)}")
     if start_diffs:
-        print("\nStart lines (warn and above, and the start notices twinx models) against the twinx start list (reported, not failing)")
+        print("\nStart lines (warn and above, and the start notices twinx models) against the twinx start list, warnings and conflicts (reported, not failing)")
         for minor, names in start_diffs.items():
             print(f"  {minor}: {len(names)} cases differ{': ' + ' '.join(sorted(names)) if names else ''}")
     if failures:
