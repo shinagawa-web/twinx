@@ -483,6 +483,41 @@ fn digest_strong(der: &[u8]) -> Option<bool> {
     Some(!WEAK_SIGNATURES.contains(&oid))
 }
 
+const AUTHORITY_INFO_ACCESS: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x01];
+
+const OCSP_ACCESS: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01];
+
+fn tbs_fields(der: &[u8]) -> Option<Vec<(u8, &[u8])>> {
+    let cert = sequence(der)?;
+    let (0x30, tbs) = *cert.first()? else { return None };
+    items(tbs)
+}
+
+fn names(der: &[u8]) -> Option<(&[u8], &[u8])> {
+    let tbs = tbs_fields(der)?;
+    let skip = usize::from(tbs.first()?.0 == 0xa0);
+    Some((tbs.get(skip + 2)?.1, tbs.get(skip + 4)?.1))
+}
+
+fn ocsp_responder(der: &[u8]) -> bool {
+    let Some(tbs) = tbs_fields(der) else { return true };
+    let Some((_, wrapped)) = tbs.iter().find(|(tag, _)| *tag == 0xa3) else { return false };
+    let Some(extensions) = sequence(wrapped) else { return true };
+    extensions.iter().filter_map(|(_, e)| items(e)).any(|e| {
+        let Some((0x06, oid)) = e.first().copied() else { return false };
+        let Some((0x04, value)) = e.last().copied() else { return false };
+        oid == AUTHORITY_INFO_ACCESS && sequence(value).is_some_and(|access| access.iter().filter_map(|(_, a)| items(a)).any(|a| matches!(a.as_slice(), [(0x06, OCSP_ACCESS), (0x86, _)])))
+    })
+}
+
+pub fn stapling_ignored(chain: &[Vec<u8>], store: &[Vec<u8>], responder: Option<&str>) -> Option<&'static str> {
+    let leaf = chain.first()?;
+    let (issuer, _) = names(leaf)?;
+    if !chain[1..].iter().chain(store).any(|c| names(c).is_some_and(|(_, subject)| subject == issuer)) { return Some("issuer certificate not found for certificate") }
+    if responder.is_none_or(str::is_empty) && !ocsp_responder(leaf) { return Some("no OCSP responder URL in the certificate") }
+    None
+}
+
 fn digest_checked() -> bool {
     before("1.31")
 }
@@ -528,6 +563,22 @@ mod tests {
 
     fn at_nginx<R>(minor: &str, f: impl FnOnce() -> R) -> R {
         with(Some(NginxVersion::find(minor).unwrap()), f)
+    }
+
+    const AIA_CERT: &str = "-----BEGIN CERTIFICATE-----\nMIIBpzCCAU2gAwIBAgIUerS6KTv8Bgq+Mqnh2qsdGoHKQ90wCgYIKoZIzj0EAwIw\nDjEMMAoGA1UEAwwDYWlhMB4XDTI2MTIyMTA2NDQzN1oXDTM2MTIxODA2NDQzN1ow\nDjEMMAoGA1UEAwwDYWlhMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEHBdEBYMV\n+H7b7R15ahLqnouHVT06zX9jvcj4XFyLCgxdmPyUrZfzGlMP3pwcVCMII+1XpKMd\nzMH2+tynrSNSa6OBiDCBhTAdBgNVHQ4EFgQU2jdwcs+/DIbzqprEJem4zrd0JTEw\nHwYDVR0jBBgwFoAU2jdwcs+/DIbzqprEJem4zrd0JTEwDwYDVR0TAQH/BAUwAwEB\n/zAyBggrBgEFBQcBAQQmMCQwIgYIKwYBBQUHMAGGFmh0dHA6Ly8xMjcuMC4wLjE6\nODA4MS8wCgYIKoZIzj0EAwIDSAAwRQIhAOKIa5mD6TavML/flHZFE+uI6PqbaYY7\nqNxmWQY9RnTPAiBpwBW0B18VJqWMA/P0m/C4iK5AoaIbpmHtdo1Mosh1ew==\n-----END CERTIFICATE-----\n";
+
+    #[test]
+    fn stapling_is_ignored_without_an_issuer_or_a_responder() {
+        let der = |pem: &str| crate::tls_files::certificates(pem.as_bytes());
+        let (plain, aia) = (der(RSA_CERT), der(AIA_CERT));
+        assert_eq!(stapling_ignored(&plain, &[], None), Some("issuer certificate not found for certificate"));
+        assert_eq!(stapling_ignored(&plain, &[], Some("http://127.0.0.1:8081/")), Some("issuer certificate not found for certificate"));
+        assert_eq!(stapling_ignored(&aia, &plain, None), Some("issuer certificate not found for certificate"));
+        assert_eq!(stapling_ignored(&plain, &plain, None), Some("no OCSP responder URL in the certificate"));
+        assert_eq!(stapling_ignored(&plain, &plain, Some("")), Some("no OCSP responder URL in the certificate"));
+        assert_eq!(stapling_ignored(&plain, &plain, Some("http://127.0.0.1:8081/")), None);
+        assert_eq!(stapling_ignored(&[aia[0].clone(), aia[0].clone()], &[], None), None);
+        assert_eq!(stapling_ignored(&aia, &aia, None), None);
     }
 
     fn compared(minor: &str, cert: &str, key: &str) -> Option<&'static str> {
@@ -821,7 +872,7 @@ OfAYpYz4EPd/tye6KhptveyRzV3hvozxjH3+R9QHlA8=
         use crate::tls_files::{Kind, Load};
         let files = Given(vec![("/c/rsa.crt", RSA_2048), ("/c/rsa.key", RSA_2048_KEY), ("/c/ec.crt", EC_CERT), ("/c/ec.key", EC_KEY), ("/c/other.key", RSA_2048_OTHER), ("/c/enc.key", "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMAA=\n-----END ENCRYPTED PRIVATE KEY-----\n")]);
         let files_given = pairs.iter().flat_map(|(c, k)| [(Kind::Certificate, c.into(), "t.conf:3".to_string()), (Kind::Key, k.into(), "t.conf:4".to_string())]).collect();
-        at_nginx("1.28", || Load { prefix: "/p".into(), module: "", files: files_given, passwords: passwords.then(|| "/c/passwords".into()) }.check(&files).map(|_| ()))
+        at_nginx("1.28", || Load { prefix: "/p".into(), module: "", files: files_given, passwords: passwords.then(|| "/c/passwords".into()), stapling: None }.check(&files, &mut Vec::new()).map(|_| ()))
     }
 
     #[test]

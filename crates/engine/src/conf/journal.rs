@@ -40,7 +40,7 @@ pub enum Event {
 }
 
 impl Load {
-    fn check(self, trials: &mut zone::Trials<'_>, notes: &mut Vec<crate::config::Note>, tls: &mut Option<TlsLoader<'_>>) -> Result<(), String> {
+    fn check(self, trials: &mut zone::Trials<'_>, notes: &mut Vec<crate::config::Note>, warnings: &mut Vec<String>, tls: &mut Option<TlsLoader<'_>>) -> Result<(), String> {
         let mut missing = |directive: &str, path: &Path, at: String| notes.push(crate::config::Note::new(at, crate::config::not_given(directive, path)));
         match self {
             Load::Tls(ssl::Load::OcspZone { name, size, at }) => trials.ocsp(name, size, &at),
@@ -52,16 +52,16 @@ impl Load {
             Load::Limit(l) => trials.limit(l),
             Load::Session(l) => trials.session(l),
             Load::File(l) => l.read(trials.files()).map(|key| if key.is_none() { missing("quic_host_key", &l.path, l.at) }),
-            Load::TlsFiles(l) => l.check(trials.files()).map(|unread| for (directive, path, at) in unread { missing(&directive, &path, at) }),
+            Load::TlsFiles(l) => l.check(trials.files(), warnings).map(|unread| for (directive, path, at) in unread { missing(&directive, &path, at) }),
             Load::Module(l) => l.run(trials.files()).map(|given| if !given { missing("load_module", &l.path, l.at) }),
             Load::Log(_) | Load::Upstream(_) | Load::StreamGroup(_) => Ok(()),
         }
     }
 }
 
-pub fn check(journal: Vec<Event>, read: Result<(), String>, host: &dyn Host, notes: &mut Vec<crate::config::Note>, mut tls: Option<TlsLoader<'_>>) -> Result<(), String> {
+pub fn check(journal: Vec<Event>, read: Result<(), String>, host: &dyn Host, notes: &mut Vec<crate::config::Note>, warnings: &mut Vec<String>, mut tls: Option<TlsLoader<'_>>) -> Result<(), String> {
     let mut trials = zone::Trials::new(host);
-    walk(journal, read, |load| load.check(&mut trials, notes, &mut tls))
+    walk(journal, read, |load| load.check(&mut trials, notes, warnings, &mut tls))
 }
 
 pub fn walk(journal: Vec<Event>, read: Result<(), String>, mut run: impl FnMut(Load) -> Result<(), String>) -> Result<(), String> {

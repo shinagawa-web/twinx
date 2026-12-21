@@ -1,0 +1,12 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        ssl_stapling on;
+        ssl_stapling_responder http://127.0.0.1:8081/;
+    }
+}
+'''

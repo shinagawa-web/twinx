@@ -753,7 +753,7 @@ fn accept_in(main: &[Directive], prefix: &Path, host: &dyn Host, mut notes: Vec<
         Err(refused) => return (Err(refused), notes),
     };
     note_unprovided(main, unprovided, &mut notes);
-    let accepted = match journal::check(journal, error, host, &mut notes, tls) {
+    let accepted = match journal::check(journal, error, host, &mut notes, &mut config.warnings, tls) {
         Ok(()) => Ok(Accepted { config, passes }),
         Err(error) => {
             config.warnings.append(&mut obsolete);
@@ -1277,7 +1277,7 @@ impl Builder<'_> {
             [(Kind::Trusted, s.trusted_certificate.clone(), &s.file_at[2]), (Kind::Crl, s.crl.clone(), &s.file_at[3])].into_iter().filter_map(|(kind, path, at)| path.map(|p| (kind, p, at.clone()))).collect()
         } else { Vec::new() };
         let module = match module { "grpc" => "grpc_", "uwsgi" => "uwsgi_", _ => "proxy_" };
-        [certificate, cas].map(|files| (!files.is_empty()).then(|| crate::tls_files::Load { prefix: self.prefix.to_path_buf(), module, files, passwords: s.password_file.clone() }))
+        [certificate, cas].map(|files| (!files.is_empty()).then(|| crate::tls_files::Load { prefix: self.prefix.to_path_buf(), module, files, passwords: s.password_file.clone(), stapling: None }))
     }
 
     fn at_http_end(&mut self, message: String, at: &str) -> String {

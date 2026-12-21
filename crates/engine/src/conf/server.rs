@@ -154,7 +154,7 @@ impl Builder<'_> {
             }
             if let Some(e) = missing_ca {
                 if !files.is_empty() {
-                    let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), module: "", files: std::mem::take(&mut files), passwords: l.ssl_password_file.clone() };
+                    let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), module: "", files: std::mem::take(&mut files), passwords: l.ssl_password_file.clone(), stapling: None };
                     self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::TlsFiles(load)));
                 }
                 self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::Tls(ssl::Load::Refused { error: e.into() })));
@@ -169,7 +169,8 @@ impl Builder<'_> {
                 files.extend(commanded.iter().flat_map(|c| &c.files[2]).map(|f| (Kind::ConfChainCaFile, f.clone(), given("ssl_conf_command"))));
             }
             if !self.host.files().complete() && !files.is_empty() {
-                let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), module: "", files, passwords: l.ssl_password_file.clone() };
+                let stapling = (l.ssl_stapling && l.ssl_stapling_file.is_none() && strict && missing_ca.is_none()).then(|| l.ssl_stapling_responder.clone());
+                let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), module: "", files, passwords: l.ssl_password_file.clone(), stapling };
                 self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::TlsFiles(load)));
             }
         } else {

@@ -94,10 +94,11 @@ pub struct Load {
     pub module: &'static str,
     pub files: Vec<(Kind, PathBuf, String)>,
     pub passwords: Option<PathBuf>,
+    pub stapling: Option<Option<String>>,
 }
 
 impl Load {
-    pub fn check(&self, files: &dyn Files) -> Result<Vec<(String, PathBuf, String)>, String> {
+    pub fn check(&self, files: &dyn Files, warnings: &mut Vec<String>) -> Result<Vec<(String, PathBuf, String)>, String> {
         let mut unread = Vec::new();
         let mut cert = None;
         let lines = self.passwords.as_ref().and_then(|p| files.bytes(p, None).ok()).map(|b| crate::tls_keys::password_lines(&b));
@@ -112,7 +113,15 @@ impl Load {
             };
             if !given { unread.push((format!("{}{}", self.module, kind.directive()), path.clone(), at.clone())) }
         }
+        if let Some(responder) = self.stapling.as_ref().filter(|_| unread.is_empty()) { warnings.extend(self.staples(files, responder.as_deref())) }
         Ok(unread)
+    }
+
+    fn staples(&self, files: &dyn Files, responder: Option<&str>) -> Vec<String> {
+        let read = |path: &PathBuf| files.bytes(path, None).map(|b| certificates(&b)).unwrap_or_default();
+        let store: Vec<Vec<u8>> = self.files.iter().filter(|(kind, ..)| matches!(kind, Kind::Client | Kind::Trusted)).flat_map(|(_, path, _)| read(path)).collect();
+        let certs = self.files.iter().filter(|(kind, ..)| *kind == Kind::Certificate);
+        certs.filter_map(|(_, path, _)| crate::tls_keys::stapling_ignored(&read(path), &store, responder).map(|why| format!("\"ssl_stapling\" ignored, {why} \"{}\"", path.display()))).collect()
     }
 
     fn pem_file(&self, kind: Kind, path: &Path, files: &dyn Files, cert: &mut Option<Vec<u8>>, lines: Option<&[Vec<u8>]>) -> Result<bool, String> {
@@ -686,9 +695,9 @@ pAQeBBx1uRWWZdmD43mWIEL2M00IGEuEUJUGoPzsSAsE
     #[test]
     fn store_names_before_1_29_are_plain_files() {
         let files = Given([(PathBuf::from("/c/k.pem"), KEY.as_bytes().to_vec())].into_iter().collect());
-        let load = Load { prefix: PathBuf::new(), module: "", files: vec![(Kind::Key, PathBuf::from("store:file:/c/k.pem"), "t.conf:3".into())], passwords: None };
-        assert_eq!(at_nginx("1.29", || load.check(&files)), Ok(Vec::new()));
-        assert!(at_nginx("1.28", || load.check(&files)).unwrap_err().starts_with("cannot load certificate key \"store:file:/c/k.pem\": BIO_new_file() failed"));
+        let load = Load { prefix: PathBuf::new(), module: "", files: vec![(Kind::Key, PathBuf::from("store:file:/c/k.pem"), "t.conf:3".into())], passwords: None, stapling: None };
+        assert_eq!(at_nginx("1.29", || load.check(&files, &mut Vec::new())), Ok(Vec::new()));
+        assert!(at_nginx("1.28", || load.check(&files, &mut Vec::new())).unwrap_err().starts_with("cannot load certificate key \"store:file:/c/k.pem\": BIO_new_file() failed"));
     }
 
     fn read_at(minor: &str, kind: Kind, data: Option<&[u8]>) -> Result<bool, String> {
@@ -726,29 +735,29 @@ pAQeBBx1uRWWZdmD43mWIEL2M00IGEuEUJUGoPzsSAsE
     #[test]
     fn a_missing_conf_command_certificate_words_ssl_conf_cmd_per_minor() {
         let files = Given(HashMap::new());
-        let load = Load { prefix: PathBuf::new(), module: "", files: vec![(Kind::ConfCertificate, PathBuf::from("/c/c.pem"), "t.conf:3".into())], passwords: None };
-        assert_eq!(at_nginx("1.24", || load.check(&files)).unwrap_err(), "SSL_CONF_cmd(\"Certificate\", \"/c/c.pem\") failed (SSL: error:02001002:system library:fopen:No such file or directory:fopen('/c/c.pem','r') error:20074002:BIO routines:file_ctrl:system lib error:140DC002:SSL routines:use_certificate_chain_file:system lib error:1414E180:SSL routines:SSL_CONF_cmd:bad value:cmd=Certificate, value=/c/c.pem)");
-        assert_eq!(at_nginx("1.25", || load.check(&files)).unwrap_err(), "SSL_CONF_cmd(\"Certificate\", \"/c/c.pem\") failed (SSL: error:80000002:system library::No such file or directory:calling fopen(/c/c.pem, r) error:10080002:BIO routines::system lib error:0A080002:SSL routines::system lib error:0A000180:SSL routines::bad value:cmd=Certificate, value=/c/c.pem)");
+        let load = Load { prefix: PathBuf::new(), module: "", files: vec![(Kind::ConfCertificate, PathBuf::from("/c/c.pem"), "t.conf:3".into())], passwords: None, stapling: None };
+        assert_eq!(at_nginx("1.24", || load.check(&files, &mut Vec::new())).unwrap_err(), "SSL_CONF_cmd(\"Certificate\", \"/c/c.pem\") failed (SSL: error:02001002:system library:fopen:No such file or directory:fopen('/c/c.pem','r') error:20074002:BIO routines:file_ctrl:system lib error:140DC002:SSL routines:use_certificate_chain_file:system lib error:1414E180:SSL routines:SSL_CONF_cmd:bad value:cmd=Certificate, value=/c/c.pem)");
+        assert_eq!(at_nginx("1.25", || load.check(&files, &mut Vec::new())).unwrap_err(), "SSL_CONF_cmd(\"Certificate\", \"/c/c.pem\") failed (SSL: error:80000002:system library::No such file or directory:calling fopen(/c/c.pem, r) error:10080002:BIO routines::system lib error:0A080002:SSL routines::system lib error:0A000180:SSL routines::bad value:cmd=Certificate, value=/c/c.pem)");
     }
 
     #[test]
     fn a_missing_conf_command_private_key_words_ssl_conf_cmd_per_minor() {
         let files = Given(HashMap::new());
-        let load = Load { prefix: PathBuf::new(), module: "", files: vec![(Kind::ConfPrivateKey, PathBuf::from("/c/k.pem"), "t.conf:3".into())], passwords: None };
-        assert_eq!(at_nginx("1.24", || load.check(&files)).unwrap_err(), "SSL_CONF_cmd(\"PrivateKey\", \"/c/k.pem\") failed (SSL: error:02001002:system library:fopen:No such file or directory:fopen('/c/k.pem','r') error:20074002:BIO routines:file_ctrl:system lib error:140B0002:SSL routines:SSL_CTX_use_PrivateKey_file:system lib error:1414E180:SSL routines:SSL_CONF_cmd:bad value:cmd=PrivateKey, value=/c/k.pem)");
-        assert_eq!(at_nginx("1.25", || load.check(&files)).unwrap_err(), "SSL_CONF_cmd(\"PrivateKey\", \"/c/k.pem\") failed (SSL: error:80000002:system library::No such file or directory:calling fopen(/c/k.pem, r) error:10080002:BIO routines::system lib error:0A080002:SSL routines::system lib error:0A000180:SSL routines::bad value:cmd=PrivateKey, value=/c/k.pem)");
+        let load = Load { prefix: PathBuf::new(), module: "", files: vec![(Kind::ConfPrivateKey, PathBuf::from("/c/k.pem"), "t.conf:3".into())], passwords: None, stapling: None };
+        assert_eq!(at_nginx("1.24", || load.check(&files, &mut Vec::new())).unwrap_err(), "SSL_CONF_cmd(\"PrivateKey\", \"/c/k.pem\") failed (SSL: error:02001002:system library:fopen:No such file or directory:fopen('/c/k.pem','r') error:20074002:BIO routines:file_ctrl:system lib error:140B0002:SSL routines:SSL_CTX_use_PrivateKey_file:system lib error:1414E180:SSL routines:SSL_CONF_cmd:bad value:cmd=PrivateKey, value=/c/k.pem)");
+        assert_eq!(at_nginx("1.25", || load.check(&files, &mut Vec::new())).unwrap_err(), "SSL_CONF_cmd(\"PrivateKey\", \"/c/k.pem\") failed (SSL: error:80000002:system library::No such file or directory:calling fopen(/c/k.pem, r) error:10080002:BIO routines::system lib error:0A080002:SSL routines::system lib error:0A000180:SSL routines::bad value:cmd=PrivateKey, value=/c/k.pem)");
     }
 
     #[test]
     fn a_missing_conf_command_chain_ca_file_words_ssl_conf_cmd_per_minor() {
         let files = Given(HashMap::new());
-        let load = Load { prefix: PathBuf::new(), module: "", files: vec![(Kind::ConfChainCaFile, PathBuf::from("/c/ca.pem"), "t.conf:3".into())], passwords: None };
+        let load = Load { prefix: PathBuf::new(), module: "", files: vec![(Kind::ConfChainCaFile, PathBuf::from("/c/ca.pem"), "t.conf:3".into())], passwords: None, stapling: None };
         let tail = ":cmd=ChainCAFile, value=/c/ca.pem)";
-        assert_eq!(at_nginx("1.24", || load.check(&files)).unwrap_err(), format!("SSL_CONF_cmd(\"ChainCAFile\", \"/c/ca.pem\") failed (SSL: error:02001002:system library:fopen:No such file or directory:fopen('/c/ca.pem','r') error:2006D080:BIO routines:BIO_new_file:no such file error:0B084002:x509 certificate routines:X509_load_cert_crl_file:system lib error:1414E180:SSL routines:SSL_CONF_cmd:bad value{tail}"));
-        assert_eq!(at_nginx("1.27", || load.check(&files)).unwrap_err(), format!("SSL_CONF_cmd(\"ChainCAFile\", \"/c/ca.pem\") failed (SSL: error:80000002:system library::No such file or directory:calling fopen(/c/ca.pem, r) error:10000080:BIO routines::no such file error:05880002:x509 certificate routines::system lib error:0A000180:SSL routines::bad value{tail}"));
-        assert_eq!(at_nginx("1.28", || load.check(&files)).unwrap_err(), format!("SSL_CONF_cmd(\"ChainCAFile\", \"/c/ca.pem\") failed (SSL: error:80000002:system library::No such file or directory:calling fopen(/c/ca.pem, r) error:10000080:BIO routines::no such file error:05880020:x509 certificate routines::BIO lib error:0A000180:SSL routines::bad value{tail}"));
+        assert_eq!(at_nginx("1.24", || load.check(&files, &mut Vec::new())).unwrap_err(), format!("SSL_CONF_cmd(\"ChainCAFile\", \"/c/ca.pem\") failed (SSL: error:02001002:system library:fopen:No such file or directory:fopen('/c/ca.pem','r') error:2006D080:BIO routines:BIO_new_file:no such file error:0B084002:x509 certificate routines:X509_load_cert_crl_file:system lib error:1414E180:SSL routines:SSL_CONF_cmd:bad value{tail}"));
+        assert_eq!(at_nginx("1.27", || load.check(&files, &mut Vec::new())).unwrap_err(), format!("SSL_CONF_cmd(\"ChainCAFile\", \"/c/ca.pem\") failed (SSL: error:80000002:system library::No such file or directory:calling fopen(/c/ca.pem, r) error:10000080:BIO routines::no such file error:05880002:x509 certificate routines::system lib error:0A000180:SSL routines::bad value{tail}"));
+        assert_eq!(at_nginx("1.28", || load.check(&files, &mut Vec::new())).unwrap_err(), format!("SSL_CONF_cmd(\"ChainCAFile\", \"/c/ca.pem\") failed (SSL: error:80000002:system library::No such file or directory:calling fopen(/c/ca.pem, r) error:10000080:BIO routines::no such file error:05880020:x509 certificate routines::BIO lib error:0A000180:SSL routines::bad value{tail}"));
         let given = Given(HashMap::from([(PathBuf::from("/c/ca.pem"), b"x".to_vec())]));
-        assert_eq!(load.check(&given).unwrap_err(), "\"ChainCAFile\" in \"ssl_conf_command\" is not implemented by twinx");
+        assert_eq!(load.check(&given, &mut Vec::new()).unwrap_err(), "\"ChainCAFile\" in \"ssl_conf_command\" is not implemented by twinx");
     }
 
     #[test]
@@ -789,8 +798,8 @@ pAQeBBx1uRWWZdmD43mWIEL2M00IGEuEUJUGoPzsSAsE
     }
 
     fn directory_at(minor: &str, kind: Kind) -> String {
-        let load = Load { prefix: PathBuf::new(), module: "", files: vec![(kind, PathBuf::from("/c/d"), "t.conf:3".into())], passwords: None };
-        at_nginx(minor, || load.check(&Directories)).unwrap_err()
+        let load = Load { prefix: PathBuf::new(), module: "", files: vec![(kind, PathBuf::from("/c/d"), "t.conf:3".into())], passwords: None, stapling: None };
+        at_nginx(minor, || load.check(&Directories, &mut Vec::new())).unwrap_err()
     }
 
     #[test]
