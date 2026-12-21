@@ -80,6 +80,7 @@ assert.deepEqual(
   ),
   {
     ...clean,
+    error: { message: "unknown directive \"more_set_headers\"", file: "conf.d/site.conf", line: 1 },
     start: [],
     refused: true,
     notes: [
@@ -116,6 +117,7 @@ const denied = { name: "return", value: "403", file: "conf.d/site.conf", line: 5
 assert.deepEqual(engine.explain(site, "nginx.conf", { scheme: "http", host: "example.com", method: "GET", path: "/a.php?b" }), {
   error: null,
   notes: [],
+  handshake: null,
   status: null,
   server: { file: "conf.d/site.conf", line: 1, reason: "default_server", name: null, address: "0.0.0.0:80", default_at: { file: "conf.d/site.conf", line: 2 } },
   location: { file: "conf.d/site.conf", line: 4, reason: "regex", args: ["~", "\\.php$"], adds_slash: false },
@@ -124,6 +126,8 @@ assert.deepEqual(engine.explain(site, "nginx.conf", { scheme: "http", host: "exa
     { name: "index", value: "index.html", file: null, line: null },
   ],
   not_evaluated: [denied],
+  steps: ["location \\.php$", "return conf.d/site.conf:5 403"],
+  answer: { status: 403, text: "", location: null },
   may_differ: true,
 });
 
