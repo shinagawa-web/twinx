@@ -492,6 +492,14 @@ fn a_directive_the_chosen_minor_lacks_is_refused_as_its_nginx_refuses() {
     assert_eq!(error("1.18", &http("ssl_ocsp on;")), Some("unknown directive \"ssl_ocsp\" in t.conf:1".into()));
     assert_eq!(error("1.24", &stream("server_name a.example;")), Some("\"server_name\" directive is not allowed here in t.conf:1".into()));
     assert_eq!(error("1.25", &stream("server_name a.example;")), None);
+    let warnings = |minor: &str, conf: &str| with(at_minor(minor), || checked_alone(conf).0.map(|c| c.warnings));
+    let suspicious = stream("server_name a.example/x;");
+    for minor in ["1.18", "1.19", "1.20", "1.21", "1.22", "1.23", "1.24"] {
+        assert_eq!(error(minor, &suspicious), Some("\"server_name\" directive is not allowed here in t.conf:1".into()), "{minor}");
+    }
+    for minor in ["1.25", "1.26", "1.27", "1.28", "1.29", "1.30", "1.31"] {
+        assert_eq!(warnings(minor, &suspicious), Ok(vec!["server name \"a.example/x\" has suspicious symbols in t.conf:1".to_string()]), "{minor}");
+    }
     assert_eq!(error("1.30", &http("tunnel_pass;")), Some("unknown directive \"tunnel_pass\" in t.conf:1".into()));
     let (result, notes) = with(at_minor("1.31"), || checked_alone(&http("tunnel_pass;")));
     assert_eq!(result.err(), None);
