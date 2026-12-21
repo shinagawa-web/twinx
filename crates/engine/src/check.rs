@@ -183,6 +183,7 @@ fn note_block(block: &[Directive], ctx: Option<Context>, notes: &mut Notes) -> R
             continue;
         }
         note_unread(d, ctx, notes)?;
+        crate::image_filter::refuse(block, i)?;
         refuse_unread_flag(block, i)?;
     }
     Ok(())
