@@ -43,7 +43,7 @@ pub fn parse<K: Kind>(to: Head<'_>, head: &[u8], level: &LevelOf<K>, h2: bool) -
     let host = hosts.next();
     if hosts.next().is_some() || (host.is_none() && http11(&*to.line)) { return Err(400); }
     *to.host = host.map(|h| valid_host(h).ok_or(400u16)).transpose()?;
-    if connect { return Err(if !h2 && (target.starts_with('/') || !target.contains(':')) { 400 } else { 405 }); }
+    if connect { return Err(if !h2 && (target.starts_with('/') || !target.contains(':') || since("1.31") && target.ends_with(':')) { 400 } else { 405 }); }
     if target.bytes().any(|c| c == 0 || c == b'\r' || since("1.21") && (c < 0x20 || c == 0x7f)) { return Err(400); }
     let target = target.split('#').next().unwrap_or_default();
     if h2 && !target.starts_with('/') { return Err(400); }
@@ -85,7 +85,7 @@ fn space_in_uri(line: &str) -> Option<(&str, &str, &str)> {
 }
 
 fn header_line<'a, K: Kind>(line: &'a str, level: &LevelOf<K>) -> Result<Option<(&'a str, &'a str)>, u16> {
-    let (name, value) = line.split_once(':').ok_or(400u16)?;
+    let (name, value) = match line.split_once(':') { Some(pair) => pair, None if before("1.31") => (line, ""), None => return Err(400) };
     if name.is_empty() || name.bytes().any(|c| c <= 0x20 || c == 0x7f) || value.bytes().any(|c| c == b'\r' || c == 0) { return Err(400); }
     let valid = name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || (c == b'_' && level.underscores_in_headers));
     Ok((valid || !level.ignore_invalid_headers).then_some((name, value)))
@@ -252,6 +252,38 @@ mod tests {
         };
         assert_eq!(at("1.18", run), Err(400));
         assert_eq!(at("1.19", run), Ok(("/".to_string(), "/?x".to_string(), Some("a".to_string()))));
+    }
+
+    fn run(head: &[u8]) -> Result<Vec<(String, String)>, u16> {
+        let (mut method, mut uri, mut target, mut line, mut headers, mut host) = Default::default();
+        let to = Head { method: &mut method, uri: &mut uri, target: &mut target, line: &mut line, headers: &mut headers, host: &mut host };
+        let level = crate::conf::LevelOf::<crate::conf::kind::Plain>::default();
+        parse(to, head, &level, false).map(|()| headers)
+    }
+
+    #[test]
+    fn connect_without_port_refused_from_1_31() {
+        let head = b"CONNECT a: HTTP/1.1\r\nHost: a\r\n\r\n";
+        for minor in ["1.29", "1.30"] {
+            assert_eq!(at(minor, || run(head)), Err(405), "{minor}");
+        }
+        assert_eq!(at("1.31", || run(head)), Err(400));
+        for minor in ["1.29", "1.30", "1.31"] {
+            assert_eq!(at(minor, || run(b"CONNECT a:443 HTTP/1.1\r\nHost: a\r\n\r\n")), Err(405), "{minor}");
+        }
+    }
+
+    #[test]
+    fn header_line_without_colon_refused_from_1_31() {
+        let head = b"GET / HTTP/1.1\r\nHost: a\r\nX-Bare\r\n\r\n";
+        for minor in ["1.18", "1.21", "1.30"] {
+            assert_eq!(at(minor, || run(head)), Ok(vec![("Host".into(), "a".into()), ("X-Bare".into(), String::new())]), "{minor}");
+        }
+        assert_eq!(at("1.31", || run(head)), Err(400));
+        assert_eq!(at("1.30", || run(b"GET / HTTP/1.1\r\nHost: a\r\nX Bare\r\n\r\n")), Err(400));
+        for minor in ["1.18", "1.30"] {
+            assert_eq!(at(minor, || run(b"GET / HTTP/1.1\r\nHost\r\n\r\n")), Err(400), "{minor}");
+        }
     }
 
     #[test]

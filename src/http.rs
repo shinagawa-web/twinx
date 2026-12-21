@@ -7280,7 +7280,7 @@ pub(crate) mod tests {
         assert_eq!(over_h2("GET http://a/ HTTP/2.0\nHost: a\n\n"), Err(400));
         assert_eq!(over_h2("GET / HTTP/2.0\nHost: a\n\n"), Ok(()));
         assert_eq!(request("GET / HTTP/1.0\nHost: a\nHost: b\n\n").0, Err(400));
-        assert_eq!(request("GET / HTTP/1.0\nbad\n\n").0, Err(400));
+        assert_eq!(request("GET / HTTP/1.0\nb\x01d\n\n").0, Err(400));
         assert_eq!(request("GET / HTTP/1.0\nIf-Range: a\nAccept: b\nAccept: c\n\n").0, Ok(()));
         assert_eq!(request("GET / HTTP/1.0\nIf-Range: a\nif-range: b\n\n").0, Err(400));
         assert_eq!(request("GET / HTTP/1.0 x\n\n").0, Err(400));
