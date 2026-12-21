@@ -15,6 +15,29 @@ pub fn check_stream_variables(block: &[Directive]) -> Result<(), String> {
     Ok(())
 }
 
+fn stream_access_log_error(block: &[Directive]) -> Option<String> {
+    let mut formats = Vec::new();
+    let mut directives: Vec<&Directive> = Vec::new();
+    for d in block {
+        if d.name == "server" { directives.extend(d.block.iter().flatten().filter(|d| d.name == "access_log")) } else { directives.push(d) }
+    }
+    directives.into_iter().find_map(|d| {
+        if d.name == "log_format" { formats.extend(d.args.first().map(|n| n.to_ascii_lowercase())); return None }
+        if d.name != "access_log" || d.args.is_empty() { return None }
+        let check = || -> Result<(), String> {
+            if super::log::access_off(&d.args)? { return Ok(()) }
+            let name = d.args.get(1).ok_or("log format is not specified")?;
+            if !formats.contains(&name.to_ascii_lowercase()) { return Err(format!("unknown log format \"{name}\"")) }
+            if super::log::log_parameters(&d.args)?.buffer.is_some() {
+                if d.args[0].starts_with("syslog:") { return Err("logs to syslog cannot be buffered".into()) }
+                if d.args[0].contains('$') { return Err("buffered logs cannot have variables in name".into()) }
+            }
+            Ok(())
+        };
+        check().err().map(|e| format!("{e} in {}", d.at))
+    })
+}
+
 fn stream_defined(block: &[Directive], out: &mut Vec<String>) {
     for d in block {
         let var = match (d.name.as_str(), d.args.len()) {
@@ -637,7 +660,7 @@ impl Builder<'_> {
     pub fn stream(&mut self, block: &[Directive]) -> Result<Vec<StreamRead>, String> {
         let splits: Vec<&Directive> = block.iter().filter(|d| d.name == "split_clients" && stream_reads(d, STREAM)).collect();
         let refused_split = || splits.iter().find_map(|d| self.check(d, STREAM).and_then(|()| crate::split::read(d).map(drop)).err());
-        check_stream_variables(block).map_err(|e| refused_split().unwrap_or(e))?;
+        check_stream_variables(block).map_err(|e| refused_split().or_else(|| stream_access_log_error(block)).unwrap_or(e))?;
         block.iter().filter(|d| (d.name.starts_with("geoip_") || ["geo", "map", "split_clients"].contains(&d.name.as_str())) && stream_reads(d, STREAM)).try_for_each(|d| self.check(d, STREAM))?;
         let maps: Vec<&Directive> = block.iter().filter(|d| d.name == "map" && stream_reads(d, STREAM)).collect();
         let geos: Vec<&Directive> = block.iter().filter(|d| d.name == "geo" && stream_reads(d, STREAM)).collect();
