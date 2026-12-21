@@ -1,0 +1,90 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080 default_server;
+        server_name default.example;
+        return 200 "default";
+    }
+    server {
+        listen 8080;
+        server_name ~^www\.(.+)\.org$;
+        return 200 "first regex";
+    }
+    server {
+        listen 8080;
+        server_name *.example.org;
+        return 200 "short leading wildcard";
+    }
+    server {
+        listen 8080;
+        server_name *.www.example.org;
+        return 200 "long leading wildcard";
+    }
+    server {
+        listen 8080;
+        server_name www.example.*;
+        return 200 "trailing wildcard";
+    }
+    server {
+        listen 8080;
+        server_name .dot.example;
+        return 200 "dot name";
+    }
+    server {
+        listen 8080;
+        server_name ~^.*\.org$;
+        return 200 "second regex";
+    }
+    server {
+        listen 8080;
+        server_name exact.example "";
+        return 200 "exact or empty";
+    }
+}
+'''
+
+[[request]]
+path = "/"
+host = "a.example.org"
+
+[[request]]
+path = "/"
+host = "a.www.example.org"
+
+[[request]]
+path = "/"
+host = "www.example.org"
+
+[[request]]
+path = "/"
+host = "www.example.net"
+
+[[request]]
+path = "/"
+host = "www.other.org"
+
+[[request]]
+path = "/"
+host = "dot.example"
+
+[[request]]
+path = "/"
+host = "a.b.dot.example"
+
+[[request]]
+path = "/"
+host = "plain.org"
+
+[[request]]
+path = "/"
+host = "exact.example"
+
+[[request]]
+path = "/"
+version = "1.0"
+host = false
+
+[[request]]
+path = "/"
+host = "unknown.example"

@@ -1,0 +1,23 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080 default_server;
+        return 200 "default";
+    }
+    server {
+        listen 8080;
+        server_name same.example;
+        return 200 "first";
+    }
+    server {
+        listen 8080;
+        server_name same.example;
+        return 200 "second";
+    }
+}
+'''
+
+[[request]]
+path = "/"
+host = "same.example"

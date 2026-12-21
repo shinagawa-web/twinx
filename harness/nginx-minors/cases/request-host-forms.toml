@@ -1,0 +1,59 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080 default_server;
+        return 200 "default";
+    }
+    server {
+        listen 8080;
+        server_name example.com;
+        location / {
+            return 200 "named";
+        }
+    }
+    server {
+        listen 8080;
+        server_name other.com;
+        return 200 "other";
+    }
+    server {
+        listen 8080;
+        server_name [::1];
+        return 200 "ipv6 literal";
+    }
+}
+'''
+
+[[request]]
+path = "/"
+host = "EXAMPLE.Com"
+
+[[request]]
+path = "/"
+host = "example.com."
+
+[[request]]
+path = "/"
+host = "example.com:8080"
+
+[[request]]
+path = "/"
+host = "[::1]"
+
+[[request]]
+path = "/"
+host = "[::1]:8080"
+
+[[request]]
+path = "/"
+host = "example.com"
+headers = { host = "other.com" }
+
+[[request]]
+path = "http://other.com/"
+host = "example.com"
+
+[[request]]
+path = "/a b"
+host = "example.com"
