@@ -121,7 +121,7 @@ fn servers_resolved_at_run_time() {
     assert_eq!(err("http {\nresolver 127.0.0.1;\nupstream u {\nserver example.net:80 resolve;\n}\n}"), "resolving names at run time requires upstream \"u\" in t.conf:3 to be in shared memory");
     assert_eq!(err("http {\nupstream u {\nzone z 1m;\nserver example.net:80 resolve;\n}\n}"), "no resolver defined to resolve names at run time in upstream \"u\" in t.conf:2");
     assert_eq!(err("http { resolver off; upstream u { zone z 1m; server example.net:80 resolve; } }"), "no resolver defined to resolve names at run time in upstream \"u\" in t.conf:1");
-    assert_eq!(err("http { upstream u { zone z 1m; server example.net resolve; } }"), "no port in upstream \"example.net\" in t.conf:1");
+    assert_eq!(err("http { upstream u { zone z 1m; server example.net resolve; } }"), "no resolver defined to resolve names at run time in upstream \"u\" in t.conf:1");
     assert_eq!(err("http { upstream u { zone z 1m; server example.net service=http; } }"), "service upstream \"example.net\" requires \"resolve\" parameter in t.conf:1");
     assert_eq!(err("http { upstream u { zone z 1m; server example.net:80 service=http resolve; } }"), "service upstream \"example.net:80\" may not have port in t.conf:1");
     assert_eq!(err("http { upstream u { zone z; server 127.0.0.1:1; } }"), "zero size shared memory zone \"z\"");

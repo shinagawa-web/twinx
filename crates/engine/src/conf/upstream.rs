@@ -48,7 +48,7 @@ pub fn http_peer(resolver: &dyn Host, args: &[String], analysis: bool) -> Result
         return Ok((Some((host.clone(), 0, Some(name))), Peer { name: host.as_str().into(), ..p }))
     }
     if resolve && host.parse::<SocketAddr>().is_err() && unix_path(host).is_none() {
-        let (name, port) = host.rsplit_once(':').filter(|(h, _)| !h.is_empty()).ok_or_else(|| format!("no port in upstream \"{host}\""))?;
+        let (name, port) = if host.contains(':') { host.rsplit_once(':').filter(|(h, _)| !h.is_empty()).ok_or_else(|| format!("no port in upstream \"{host}\""))? } else { (host.as_str(), "80") };
         let port = port.parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(|| format!("invalid port in upstream \"{host}\""))?;
         let p = peer(resolver, &std::iter::once(format!("0.0.0.0:{port}")).chain(rest().cloned()).collect::<Vec<_>>(), analysis)?;
         return Ok((Some((name.to_string(), port, None)), Peer { name: host.as_str().into(), ..p }))
