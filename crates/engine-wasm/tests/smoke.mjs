@@ -137,6 +137,13 @@ assert.deepEqual(engine.parse(looping, "nginx.conf"), { error: tooMany });
 assert.deepEqual(engine.check(looping, "nginx.conf"), { ...clean, error: tooMany, start: [], refused: true });
 assert.deepEqual(engine.check({ "nginx.conf": "events { }\n" }, "nginx.conf"), clean);
 
+const geo = { "nginx.conf": "events { }\nhttp { geo $g { ranges; include r.conf; } }\n", "r.conf": "10.0.0.0-10.0.0.255 a;\n", "r.conf.bin": "" };
+const timed = (mtimes) => JSON.stringify(engine.check(geo, "nginx.conf", undefined, true, { mtimes }));
+assert.equal(timed(null), JSON.stringify(engine.check(geo, "nginx.conf", undefined, true)));
+assert.ok(timed({ "r.conf": 1000, "r.conf.bin": 999 }).includes("stale binary geo range base"));
+assert.ok(timed({ "r.conf": 1000, "r.conf.bin": 1001 }).includes("incompatible binary geo range base"));
+assert.match(timed({ "r.conf": 1.5 }), /host must be an object/);
+
 const directives = engine.directives();
 const contexts = (name, module) => directives.find((d) => d.name === name && d.module === module).contexts;
 assert.deepEqual(contexts("proxy_pass", "ngx_http_proxy_module"), ["location", "if in location", "limit_except"]);

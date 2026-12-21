@@ -21,6 +21,10 @@ pub const NGINX_VERSION: &str = "1.30.6";
 const TYPES: &str = r#"
 export type Files = Record<string, string | Uint8Array | number[]>;
 
+export interface CheckHost {
+  mtimes?: Record<string, number> | null;
+}
+
 export interface Place {
   file: string | null;
   line: number | null;
@@ -150,9 +154,10 @@ pub fn parse(#[wasm_bindgen(unchecked_param_type = "Files")] files: JsValue, mai
 }
 
 #[wasm_bindgen(unchecked_return_type = "CheckAnswer")]
-pub fn check(#[wasm_bindgen(unchecked_param_type = "Files")] files: JsValue, main: &str, nginx: Option<String>, whole: Option<bool>) -> JsValue {
+pub fn check(#[wasm_bindgen(unchecked_param_type = "Files")] files: JsValue, main: &str, #[wasm_bindgen(unchecked_optional_param_type = "string | null")] nginx: Option<String>, #[wasm_bindgen(unchecked_optional_param_type = "boolean | null")] whole: Option<bool>, #[wasm_bindgen(unchecked_optional_param_type = "CheckHost | null")] host: Option<JsValue>) -> JsValue {
     let text = json_stringify(&files).as_string().unwrap_or_default();
-    json_parse(&at_nginx(nginx.as_deref(), check_failed, || check_json_with(&text, main, whole.unwrap_or(false))))
+    let host = host.filter(|h| !h.is_null()).map_or("{}".into(), |h| json_stringify_any(&h).ok().and_then(|v| v.as_string()).unwrap_or_default());
+    json_parse(&at_nginx(nginx.as_deref(), check_failed, || check_json_given(&text, main, whole.unwrap_or(false), &host)))
 }
 
 #[wasm_bindgen(unchecked_return_type = "ExplainAnswer")]
@@ -184,6 +189,8 @@ pub const MAX_NESTED: usize = 32;
 pub const MAX_TEXT: usize = 4 << 20;
 
 const READ_COST: usize = 64;
+
+const NOT_HOST: &str = "host must be an object with perhaps mtimes, an object that maps paths to whole seconds since 1970";
 
 const NOT_FILES: &str = "files must be an object that maps paths to text or bytes";
 
@@ -413,6 +420,17 @@ pub fn read_files(json: &str) -> Option<BTreeMap<String, Vec<u8>>> {
     (r.i == r.s.len()).then_some(out)
 }
 
+pub fn read_mtimes(json: &str) -> Option<BTreeMap<String, i64>> {
+    let mut r = Reader { s: json.chars().collect(), i: 0 };
+    let mut out = BTreeMap::new();
+    r.object(|r, k| match k.as_str() {
+        "mtimes" if r.null().is_some() => Some(()),
+        "mtimes" => r.object(|r, k| { out.insert(k, r.integer()?); Some(()) }),
+        _ => None,
+    })?;
+    (r.i == r.s.len()).then_some(out)
+}
+
 pub fn read_request(json: &str) -> Result<Ask, String> {
     let mut r = Reader { s: json.chars().collect(), i: 0 };
     let (mut scheme, mut host, mut method, mut path, mut port, mut headers) = (None, None, None, None, None, Vec::new());
@@ -508,6 +526,12 @@ impl Reader {
         let digits: String = self.s[self.i..].iter().take_while(|c| c.is_ascii_digit()).collect();
         self.i += digits.len();
         digits.parse().ok()
+    }
+
+    fn integer(&mut self) -> Option<i64> {
+        let text: String = self.s[self.i..].iter().take_while(|c| c.is_ascii_digit() || **c == '-').collect();
+        self.i += text.len();
+        text.parse().ok()
     }
 
     fn strings(&mut self) -> Option<Vec<String>> {
@@ -703,6 +727,13 @@ pub fn check_json_with(files_json: &str, main: &str, whole: bool) -> String {
 
 pub fn check_json_timed(files_json: &str, main: &str, whole: bool, mtimes: BTreeMap<String, i64>) -> String {
     check_json_hosted(files_json, main, whole, mtimes, Machine::default())
+}
+
+pub fn check_json_given(files_json: &str, main: &str, whole: bool, host_json: &str) -> String {
+    match read_mtimes(host_json) {
+        Some(mtimes) => check_json_timed(files_json, main, whole, mtimes),
+        None => check_failed(NOT_HOST.into()),
+    }
 }
 
 pub fn check_json_hosted(files_json: &str, main: &str, whole: bool, mtimes: BTreeMap<String, i64>, machine: Machine) -> String {
@@ -948,6 +979,37 @@ mod tests {
         assert!(Machine::parse("cpus=0").is_err());
         assert!(Machine::parse("nofile=1").is_err());
         assert!(Machine::parse("root").is_err());
+    }
+
+    #[test]
+    fn the_mtimes_given_as_a_host_input_decide_which_geo_base_is_read() {
+        let base = |ptr: u8| [&b"GEORNG\0"[..], &[ptr], &0x1234_5678u32.to_ne_bytes(), &[0; 4], &[0; 0x90000]].concat();
+        let files = |ptr: u8| {
+            let conf = "events { }\nhttp { geo $g { ranges; include r.conf; } }\n";
+            let bin: Vec<String> = base(ptr).iter().map(u8::to_string).collect();
+            format!("{{\"m\":{},\"r.conf\":\"10.0.0.0-10.0.0.255 a;\",\"r.conf.bin\":[{}]}}", quote(conf), bin.join(","))
+        };
+        let (wide, narrow) = (files(8), files(4));
+        let said = |files: &str, host: &str| check_json_given(files, "m", true, host);
+        let newer = r#"{"mtimes":{"r.conf":1000,"r.conf.bin":2000}}"#;
+        let older = r#"{"mtimes":{"r.conf":1000,"r.conf.bin":-2000}}"#;
+        assert_eq!(said(&wide, "{}"), check_json_with(&wide, "m", true));
+        assert!(!said(&wide, "{}").contains("binary geo range base"));
+        assert!(said(&wide, older).contains("stale binary geo range base"), "{}", said(&wide, older));
+        assert!(said(&wide, newer).contains("CRC32 mismatch in binary geo range base"), "{}", said(&wide, newer));
+        assert!(said(&narrow, newer).contains("incompatible binary geo range base"), "{}", said(&narrow, newer));
+    }
+
+    #[test]
+    fn mtimes_are_read_as_whole_seconds_for_each_path() {
+        let read = |json: &str| read_mtimes(json).map(|m| m.into_iter().collect::<Vec<_>>());
+        assert_eq!(read("{}"), Some(vec![]));
+        assert_eq!(read(r#"{"mtimes":null}"#), Some(vec![]));
+        assert_eq!(read(r#"{"mtimes":{"a":1000000000,"b":-1}}"#), Some(vec![("a".into(), 1_000_000_000), ("b".into(), -1)]));
+        for bad in ["", "[]", "{\"mtime\":{}}", "{\"mtimes\":[]}", "{\"mtimes\":{\"a\":1.5}}", "{\"mtimes\":{\"a\":\"1\"}}", "{\"mtimes\":{\"a\":null}}", "{} x"] {
+            assert_eq!(read(bad), None, "{bad}");
+            assert_eq!(check_json_given("{\"m\":\"\"}", "m", false, bad), check_failed(NOT_HOST.into()));
+        }
     }
 
     #[test]

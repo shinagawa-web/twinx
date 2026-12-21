@@ -25,6 +25,12 @@ const old = check({ "nginx.conf": text }, "nginx.conf", "1.18");
 const strict = check({ "nginx.conf": text }, "nginx.conf", undefined, true);
 ```
 
+A fifth argument holds what the check cannot see of the server. `mtimes` maps paths of `files` to their modification times, in whole seconds since 1970. They decide the warnings about the binary base `r.conf.bin` that nginx looks for beside an `include r.conf` in a `geo` with `ranges`, such as `stale binary geo range base`; without both times `check` gives none of these warnings. Anything else in this argument, or a time that is not a whole number, is an `error` in the answer.
+
+```js
+const timed = check(files, "nginx.conf", undefined, true, { mtimes: { "r.conf": 1000000000, "r.conf.bin": 1000001000 } });
+```
+
 ## The answer of `check`
 
 | Field | Holds |
