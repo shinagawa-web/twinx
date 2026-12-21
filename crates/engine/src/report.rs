@@ -453,6 +453,17 @@ mod tests {
     }
 
     #[test]
+    fn stapling_with_certificate_compression_is_refused_from_1_29() {
+        let text = |stapling: &str| format!("events {{ }}\nhttp {{\nserver {{\nlisten 443 ssl;\nssl_certificate a.crt;\nssl_certificate_key a.key;\nssl_certificate_compression on;\nssl_stapling {stapling};\n}}\n}}\n");
+        for minor in ["1.29", "1.30", "1.31"] {
+            let report = checked_at(minor, &text("on"));
+            assert_eq!((report.refused, report.error), (true, Some(Said { message: "\"ssl_stapling\" is incompatible with \"ssl_certificate_compression\"".into(), at: None })), "{minor}");
+            assert_eq!(checked_at(minor, &text("off")).error, None, "{minor}");
+        }
+        assert_eq!(checked_at("1.28", &text("on")).error, Some(said("unknown directive \"ssl_certificate_compression\"", "/c/t.conf", 7)));
+    }
+
+    #[test]
     fn an_xslt_flag_is_refused_as_each_minor_refuses_it() {
         let http = |body: &str| format!("events {{ }}\nhttp {{\n{body}\n}}\n");
         let invalid = |value: &str, name: &str| format!("invalid value \"{value}\" in \"{name}\" directive, it must be \"on\" or \"off\"");
