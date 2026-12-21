@@ -1,0 +1,12 @@
+conf = '''
+events { }
+http {
+    perl_set $msie6 'sub { return ""; }';
+    server {
+        listen 8080;
+        location / {
+            return 200 "$msie6";
+        }
+    }
+}
+'''

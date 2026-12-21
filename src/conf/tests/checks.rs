@@ -130,6 +130,13 @@ fn directives_the_reference_nginx_is_not_built_with_are_unknown() {
         assert_eq!(build_text(&format!("{name} a;\nevents {{ }}")).unwrap_err(), format!("unknown directive \"{name}\" in t.conf:1"));
     }
     assert_eq!(build_text("http { server { location / { perl Mod::handler; } } }").unwrap_err(), "unknown directive \"perl\" in t.conf:1");
+    for (text, name) in [
+        ("events { }\nhttp {\nperl_modules perl/lib;\nserver { listen 8080; }\n}", "perl_modules"),
+        ("events { }\nhttp {\nperl_require hello.pm;\nserver { listen 8080; }\n}", "perl_require"),
+        ("events { }\nhttp {\nperl_set $msie6 'sub { return \"\"; }';\nserver { listen 8080; location / { return 200 \"$msie6\"; } }\n}", "perl_set"),
+    ] {
+        assert_eq!(build_text(text).unwrap_err(), format!("unknown directive \"{name}\" in t.conf:3"));
+    }
     assert_eq!(build_text("events { kqueue_events 512; }").unwrap_err(), "unknown directive \"kqueue_events\" in t.conf:1");
 }
 

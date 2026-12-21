@@ -1,0 +1,9 @@
+conf = '''
+events { }
+http {
+    perl_require hello.pm;
+    server {
+        listen 8080;
+    }
+}
+'''
