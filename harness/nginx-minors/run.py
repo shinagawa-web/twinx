@@ -94,7 +94,7 @@ def load(path):
             sys.exit(f"{path.name}: mtime {name} must name a file of the case and be an integer")
     for r in data.get("request", []):
         unknown = set(r) - REQUEST_KEYS
-        if unknown or "path" not in r or r.get("version", "1.1") not in ("1.0", "1.1"):
+        if unknown or "path" not in r or r.get("version", "1.1") not in ("1.0", "1.1", "2"):
             sys.exit(f"{path.name}: a request needs path, may have {sorted(REQUEST_KEYS - {'path'})}; unknown keys {sorted(unknown)}")
         if "unix" in r and not (isinstance(r["unix"], str) and r["unix"].endswith(".sock") and "/" not in r["unix"]):
             sys.exit(f"{path.name}: unix must be a socket file name ending in .sock, made in the case directory")
@@ -120,8 +120,82 @@ def request_bytes(r):
     return (head + "Connection: close\r\n\r\n").encode("utf-8", "surrogateescape")
 
 
+def hpack_integer(value, prefix):
+    limit = (1 << prefix) - 1
+    if value < limit:
+        return bytes([value])
+    out = [limit]
+    value -= limit
+    while value >= 128:
+        out.append(value % 128 | 128)
+        value //= 128
+    return bytes(out + [value])
+
+
+def h2_frame(kind, flags, stream, payload):
+    return len(payload).to_bytes(3, "big") + bytes([kind, flags]) + stream.to_bytes(4, "big") + payload
+
+
+def h2_request_bytes(r):
+    fields = [(":method", r.get("method", "GET")), (":scheme", "http"), (":path", r["path"])]
+    if r.get("host", "localhost") is not False:
+        fields.append((":authority", r.get("host", "localhost")))
+    fields += list(r.get("headers", {}).items())
+    block = b""
+    for name, value in fields:
+        name, value = name.lower().encode(), value.encode("utf-8", "surrogateescape")
+        block += b"\x00" + hpack_integer(len(name), 7) + name + hpack_integer(len(value), 7) + value
+    return b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + h2_frame(4, 0, 0, b"") + h2_frame(1, 5, 1, block)
+
+
+H2_STATUS = {0x88: 200, 0x89: 204, 0x8a: 206, 0x8b: 304, 0x8c: 400, 0x8d: 404, 0x8e: 500}
+
+
+def send_h2(ip, r):
+    out, status, body = b"", None, b""
+    with connect(ip, None) as s:
+        s.sendall(h2_request_bytes(r))
+        try:
+            while True:
+                while len(out) >= 9 and len(out) >= 9 + int.from_bytes(out[:3], "big"):
+                    size, kind, flags, stream = int.from_bytes(out[:3], "big"), out[3], out[4], int.from_bytes(out[5:9], "big") & 0x7fffffff
+                    payload, out = out[9:9 + size], out[9 + size:]
+                    if kind == 4 and not flags & 1:
+                        s.sendall(h2_frame(4, 1, 0, b""))
+                    if stream != 1:
+                        continue
+                    if kind == 3:
+                        return f"stream reset {int.from_bytes(payload[:4], 'big')}"
+                    if kind == 1 and status is None:
+                        block = payload[1 + payload[0]:] if flags & 8 else payload
+                        block = block[5:] if flags & 0x20 else block
+                        status = H2_STATUS.get(block[0]) if block else None
+                        if status is None and block[:2] == b"\x48\x03":
+                            status = int(block[2:5])
+                    if kind == 0:
+                        data = payload[1:len(payload) - payload[0]] if flags & 8 else payload
+                        body += data
+                    if kind in (0, 1) and flags & 1:
+                        raise StopIteration
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                out += chunk
+        except (TimeoutError, ConnectionResetError, StopIteration):
+            pass
+    if status is None:
+        return f"no answer {out[:60]!r}"
+    if status == 200:
+        return "body " + body.decode("utf-8", "replace")
+    return f"status {status}"
+
+
 def request_json(name, r):
     host = r.get("host", "localhost")
+    if r.get("version") == "2":
+        authority = {} if host is False else {"authority": host}
+        return json.dumps({"scheme": "http", "host": ADDR, "port": 8080, **authority, "method": r.get("method", "GET"), "path": r["path"],
+                           "headers": r.get("headers", {}), "version": "HTTP/2.0", "host_header": host is not False})
     headers = {**({} if host is False else {"Host": host}), **r.get("headers", {}), "Connection": "close"}
     unix = {"unix": f"/cases/{name}/{r['unix']}"} if "unix" in r else {}
     return json.dumps({"scheme": "http", "host": ADDR, "port": 8080, **unix, "method": r.get("method", "GET"), "path": r["path"], "headers": headers,
@@ -336,7 +410,7 @@ def main():
                                      check=True, capture_output=True, text=True).stdout
                 explained = [json.loads(line.split("\t", 1)[1]) for line in out.splitlines()]
                 for i, (r, answer) in enumerate(zip(requests, explained)):
-                    got = send(ip, request_bytes(r), root / name / r["unix"] if "unix" in r else None)
+                    got = send_h2(ip, r) if r.get("version") == "2" else send(ip, request_bytes(r), root / name / r["unix"] if "unix" in r else None)
                     said = twinx_answer(answer, data["conf"], r)
                     why = got != said
                     expected = minor in r.get("differs", [])

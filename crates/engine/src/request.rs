@@ -69,6 +69,14 @@ pub fn parse<K: Kind>(to: Head<'_>, head: &[u8], level: &LevelOf<K>, h2: bool) -
     Ok(())
 }
 
+pub fn authority(authority: Option<&str>, host: Option<&str>) -> Result<(), u16> {
+    match (authority, host) {
+        (None, None) => Err(400),
+        (Some(a), Some(h)) if before("1.28") || a != h => Err(400),
+        _ => Ok(()),
+    }
+}
+
 fn space_in_uri(line: &str) -> Option<(&str, &str, &str)> {
     let (method, rest) = line.trim_start_matches(' ').split_once(' ')?;
     let rest = rest.trim_start_matches(' ');
@@ -252,6 +260,18 @@ mod tests {
         };
         assert_eq!(at("1.18", run), Err(400));
         assert_eq!(at("1.19", run), Ok(("/".to_string(), "/?x".to_string(), Some("a".to_string()))));
+    }
+
+    #[test]
+    fn http2_authority_and_host_with_the_same_value_accepted_from_1_28() {
+        for minor in ["1.18", "1.25", "1.27", "1.28", "1.31"] {
+            assert_eq!(at(minor, || authority(None, None)), Err(400), "{minor}");
+            assert_eq!(at(minor, || authority(Some("a"), None)), Ok(()), "{minor}");
+            assert_eq!(at(minor, || authority(None, Some("a"))), Ok(()), "{minor}");
+            assert_eq!(at(minor, || authority(Some("a"), Some("b"))), Err(400), "{minor}");
+        }
+        assert_eq!(at("1.27", || authority(Some("a"), Some("a"))), Err(400));
+        assert_eq!(at("1.28", || authority(Some("a"), Some("a"))), Ok(()));
     }
 
     #[test]
