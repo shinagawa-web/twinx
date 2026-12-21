@@ -77,6 +77,16 @@ pub fn authority(authority: Option<&str>, host: Option<&str>) -> Result<(), u16>
     }
 }
 
+pub fn h3_authority(authority: Option<&str>, host: Option<&str>) -> Result<(), u16> {
+    let Some(server) = authority.or(host) else { return Err(400) };
+    let server = valid_host(server).ok_or(400u16)?;
+    match (authority, host) {
+        (_, Some(h)) if before("1.28") => if h == server { Ok(()) } else { Err(400) },
+        (Some(a), Some(h)) if a != h => Err(400),
+        _ => Ok(()),
+    }
+}
+
 pub fn h2_header(name: &str, value: &str, underscores: bool, ignore: bool) -> Result<bool, Option<u16>> {
     let refused = |c: u8| c == 0 || c == b'\n' || c == b'\r' || c == b':' || since("1.21") && (c <= 0x20 || c == 0x7f);
     if name.bytes().any(refused) || value.bytes().any(|c| c == 0 || c == b'\n' || c == b'\r') { return Err(since("1.23").then_some(400)) }
@@ -342,6 +352,36 @@ mod tests {
         }
         assert_eq!(at("1.27", || authority(Some("a"), Some("a"))), Err(400));
         assert_eq!(at("1.28", || authority(Some("a"), Some("a"))), Ok(()));
+    }
+
+    #[test]
+    fn http3_host_is_compared_with_authority_as_sent_from_1_28_and_without_its_port_before() {
+        for minor in ["1.25", "1.26", "1.27", "1.28", "1.29", "1.30", "1.31"] {
+            let check = |a: Option<&str>, h: Option<&str>| at(minor, || h3_authority(a, h));
+            assert_eq!(check(None, None), Err(400), "{minor}");
+            assert_eq!(check(Some(""), None), Err(400), "{minor}");
+            assert_eq!(check(Some(""), Some("a")), Err(400), "{minor}");
+            assert_eq!(check(Some("a"), Some("b")), Err(400), "{minor}");
+            for ok in [(Some("a"), None), (None, Some("a")), (Some("a"), Some("a")), (Some("a:8080"), None), (Some("A"), None)] {
+                assert_eq!(check(ok.0, ok.1), Ok(()), "{minor} {ok:?}");
+            }
+            assert_eq!(check(Some("a"), Some("a:8080")), Err(400), "{minor}");
+            assert_eq!(check(Some("a:8080"), Some("a:8081")), Err(400), "{minor}");
+        }
+        for minor in ["1.25", "1.26", "1.27"] {
+            for same in ["a:8080", "A", "a."] {
+                assert_eq!(at(minor, || h3_authority(Some(same), Some(same))), Err(400), "{minor} {same}");
+                assert_eq!(at(minor, || h3_authority(None, Some(same))), Err(400), "{minor} {same}");
+                assert_eq!(at(minor, || h3_authority(Some(same), Some("a"))), Ok(()), "{minor} {same}");
+            }
+        }
+        for minor in ["1.28", "1.29", "1.30", "1.31"] {
+            for same in ["a:8080", "A", "a."] {
+                assert_eq!(at(minor, || h3_authority(Some(same), Some(same))), Ok(()), "{minor} {same}");
+                assert_eq!(at(minor, || h3_authority(None, Some(same))), Ok(()), "{minor} {same}");
+                assert_eq!(at(minor, || h3_authority(Some(same), Some("a"))), Err(400), "{minor} {same}");
+            }
+        }
     }
 
     #[test]

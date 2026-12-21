@@ -3,7 +3,7 @@ use core::net::IpAddr;
 use crate::addr::Socket;
 use crate::conf::{OpOf, ReadConfig, ReadLevel, ReadLocation, ReadServer};
 use crate::location::Match;
-use crate::request::{Head, authority, h2_header, h2_hop, parse};
+use crate::request::{Head, authority, h2_header, h2_hop, h3_authority, parse};
 use crate::route;
 use crate::server_name::ServerName;
 
@@ -75,14 +75,39 @@ pub struct Chosen<'a> {
 
 pub const H2_RESET: &str = "nginx resets the HTTP/2 stream with PROTOCOL_ERROR and sends no status";
 
+fn listen_quic<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<&'a Socket, String> {
+    let on = || config.servers.iter().flat_map(|s| &s.sockets).filter_map(|(a, quic)| match a { Socket::Inet(i) if *quic && i.port() == ask.port => Some((a, i.ip())), _ => None });
+    let ip = ask.host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().ok();
+    let exact = on().find(|(_, own)| Some(*own) == ip).or_else(|| on().find(|(_, own)| own.is_unspecified())).or_else(|| on().next());
+    exact.filter(|_| ask.unix.is_none()).map(|f| f.0).ok_or_else(|| format!("no server listens on port {} with quic", ask.port))
+}
+
+fn over_quic<'a>(config: &'a ReadConfig, on: &'a Socket) -> impl Iterator<Item = &'a ReadServer> + Clone {
+    config.servers.iter().filter(move |s| s.sockets.iter().any(|(a, quic)| *quic && a == on))
+}
+
+fn default_server<'a>(config: &'a ReadConfig, on: &'a Socket, h3: bool) -> &'a ReadServer {
+    if !h3 { return route::default_server(config, on) }
+    over_quic(config, on).find(|s| s.quic_defaults.contains(on)).or_else(|| over_quic(config, on).next()).unwrap_or(&config.servers[0])
+}
+
+type Named<'a> = Result<Option<(&'a ReadServer, &'a ServerName, route::Captures)>, crate::pattern::Failed>;
+
+fn named<'a>(config: &'a ReadConfig, on: &'a Socket, h3: bool, host: Option<&str>, steps: &crate::backtrack::Steps) -> Named<'a> {
+    if h3 { route::named_in(over_quic(config, on), host, steps) } else { route::named(config, on, host, steps) }
+}
+
 pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>, u16>, String> {
-    let on = listen(config, &ask.host, ask.port, ask.unix.as_deref())?;
+    let h3 = ask.version == "HTTP/3.0";
+    let on = if h3 { listen_quic(config, ask)? } else { listen(config, &ask.host, ask.port, ask.unix.as_deref())? };
+    let (default, named) = (default_server(config, on, h3), |host: Option<&str>, steps: &_| named(config, on, h3, host, steps));
     let (mut method, mut uri, mut target, mut line, mut headers, mut host) = Default::default();
     let to = Head { method: &mut method, uri: &mut uri, target: &mut target, line: &mut line, headers: &mut headers, host: &mut host };
-    let h2 = ask.version == "HTTP/2.0";
+    let http2 = ask.version == "HTTP/2.0";
+    let h2 = http2 || h3;
     let speaks = |s: &ReadServer| s.level.http2 || config.servers.iter().any(|o| o.http2.contains(on));
-    if h2 && !speaks(route::default_server(config, on)) { return Ok(Err(400)) }
-    let first = &route::default_server(config, on).level;
+    if http2 && !speaks(default) { return Ok(Err(400)) }
+    let first = &default.level;
     let mut kept = Ask { headers: Vec::new(), ..ask.clone() };
     for (n, v) in &ask.headers {
         let n = if h2 { n.to_ascii_lowercase() } else { n.clone() };
@@ -95,18 +120,19 @@ pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>
     let ask = &kept;
     let host_header = ask.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("host")).map(|(_, v)| v.as_str());
     if h2 && let Err(status) = h2_hop(&ask.headers) { return Ok(Err(status)) }
-    if h2 && let Err(status) = authority(ask.host_header.then_some(ask.authority.as_str()), host_header) { return Ok(Err(status)) }
+    let compare = if h3 { h3_authority } else { authority };
+    if h2 && let Err(status) = compare(ask.host_header.then_some(ask.authority.as_str()), host_header) { return Ok(Err(status)) }
     let head = head(ask);
     let parsed = parse(to, head.as_bytes(), first, h2);
     if let Err(status) = parsed && status != 405 { return Ok(Err(status)) }
     let steps = Default::default();
-    let Ok(found) = route::named(config, on, host.as_deref(), &steps) else { return Ok(Err(parsed.err().unwrap_or(500))) };
-    let server = found.as_ref().map_or_else(|| route::default_server(config, on), |f| f.0);
+    let Ok(found) = named(host.as_deref(), &steps) else { return Ok(Err(parsed.err().unwrap_or(500))) };
+    let server = found.as_ref().map_or_else(|| default, |f| f.0);
     let counted = if h2 { ask.headers.iter().filter(|(n, _)| !n.eq_ignore_ascii_case("cookie")).count() } else { headers.len() };
     if crate::nginx_version::since("1.29") && counted > server.level.max_headers as usize { return Ok(Err(400)) }
     if let Err(status) = parsed { return Ok(Err(status)) }
-    if h2 && !speaks(server) { return Ok(Err(421)) }
-    let sni = ask.sni.as_deref().and_then(crate::request::valid_host).filter(|s| matches!(route::named(config, on, Some(s), &steps), Ok(Some(_))));
+    if http2 && !speaks(server) { return Ok(Err(421)) }
+    let sni = ask.sni.as_deref().and_then(crate::request::valid_host).filter(|s| matches!(named(Some(s), &steps), Ok(Some(_))));
     if sni.is_some_and(|s| host.as_deref().unwrap_or("") != s) && server.level.ssl_verify_client > 0 { return Ok(Err(421)) }
     let tried = std::cell::RefCell::new(Vec::new());
     let ((_, _, adds_slash), found_location, _, failed) = route::search_with(server, &uri, &steps, &|i, _| { tried.borrow_mut().push(i); Some(false) });
@@ -126,11 +152,12 @@ pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>
 
 pub fn handshake(config: &ReadConfig, ask: &Ask) -> Result<Option<&'static str>, String> {
     let Some(sni) = ask.sni.as_deref() else { return Ok(None) };
-    let on = listen(config, &ask.host, ask.port, ask.unix.as_deref())?;
-    let named = crate::request::valid_host(sni).and_then(|s| route::named(config, on, Some(&s), &Default::default()).ok().flatten()).map(|f| f.0);
+    let h3 = ask.version == "HTTP/3.0";
+    let on = if h3 { listen_quic(config, ask)? } else { listen(config, &ask.host, ask.port, ask.unix.as_deref())? };
+    let found = crate::request::valid_host(sni).and_then(|s| named(config, on, h3, Some(&s), &Default::default()).ok().flatten()).map(|f| f.0);
     let resumed = ask.resumed_hostname.as_deref().is_some_and(|h| h != sni);
-    if resumed && named.is_some_and(|s| s.level.ssl_verify_client > 0) && crate::nginx_version::since("1.27") && crate::nginx_version::before("1.29") { return Ok(Some("access_denied")) }
-    Ok(named.unwrap_or_else(|| route::default_server(config, on)).level.ssl_reject_handshake.then_some("unrecognized_name"))
+    if resumed && found.is_some_and(|s| s.level.ssl_verify_client > 0) && crate::nginx_version::since("1.27") && crate::nginx_version::before("1.29") { return Ok(Some("access_denied")) }
+    Ok(found.unwrap_or_else(|| default_server(config, on, h3)).level.ssl_reject_handshake.then_some("unrecognized_name"))
 }
 
 impl Chosen<'_> {
@@ -360,6 +387,28 @@ mod tests {
         }
         assert_eq!(status("1.28", &method("TRACE", "/", with(3, "HTTP/1.1", 0))), Some(405));
         assert_eq!(status("1.28", &method("CONNECT", "a:443", with(4, "HTTP/2.0", 0))), Some(405));
+    }
+
+    #[test]
+    fn http3_authority_and_host_rules_follow_the_minor() {
+        let a = accepted("server { listen 80; server_name a; }\nserver { listen 80 quic; server_name b; ssl_certificate c; ssl_certificate_key k; }\nserver { listen 80 quic default_server; server_name c; ssl_certificate c; ssl_certificate_key k; }");
+        let h3 = |authority: Option<&str>, host: Option<&str>| Ask { version: "HTTP/3.0".into(), host_header: authority.is_some(), authority: authority.unwrap_or_default().into(), headers: host.map(|h| vec![("Host".into(), h.into())]).unwrap_or_default(), ..ask("b", "GET", "/") };
+        let status = |minor: &str, r: &Ask| crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find(minor).unwrap()), || choose(&a.config, r).unwrap().map(|c| c.server.at.clone()));
+        for minor in ["1.25", "1.27", "1.28", "1.31"] {
+            assert_eq!(status(minor, &h3(None, None)), Err(400), "{minor}");
+            assert_eq!(status(minor, &h3(Some("b"), None)), Ok("t:4".into()), "{minor}");
+            assert_eq!(status(minor, &h3(None, Some("b"))), Ok("t:4".into()), "{minor}");
+            assert_eq!(status(minor, &h3(Some("b"), Some("b"))), Ok("t:4".into()), "{minor}");
+            assert_eq!(status(minor, &h3(Some("b"), Some("c"))), Err(400), "{minor}");
+            assert_eq!(status(minor, &h3(Some("a"), None)), Ok("t:5".into()), "{minor}");
+        }
+        for (minor, same, stripped) in [("1.27", Err(400), Ok("t:4".to_string())), ("1.28", Ok("t:4".to_string()), Err(400))] {
+            assert_eq!(status(minor, &h3(Some("b:80"), Some("b:80"))), same, "{minor}");
+            assert_eq!(status(minor, &h3(None, Some("b:80"))), same, "{minor}");
+            assert_eq!(status(minor, &h3(Some("b:80"), Some("b"))), stripped, "{minor}");
+        }
+        let elsewhere = accepted("server { listen 80; }");
+        assert_eq!(choose(&elsewhere.config, &h3(Some("b"), None)).err(), Some("no server listens on port 80 with quic".into()));
     }
 
     #[test]

@@ -445,7 +445,8 @@ pub fn read_request(json: &str) -> Result<Ask, String> {
     let default = match scheme.as_str() { "http" => 80, "https" => 443, _ => return Err(format!("invalid scheme \"{scheme}\" in the request")) };
     let broken = |s: &str| s.contains(['\r', '\n']);
     if version == "HTTP/2" { version = "HTTP/2.0".into() }
-    if !matches!(version.as_str(), "HTTP/1.0" | "HTTP/1.1" | "HTTP/2.0") { return Err(format!("invalid version \"{version}\" in the request")) }
+    if version == "HTTP/3" { version = "HTTP/3.0".into() }
+    if !matches!(version.as_str(), "HTTP/1.0" | "HTTP/1.1" | "HTTP/2.0" | "HTTP/3.0") { return Err(format!("invalid version \"{version}\" in the request")) }
     if let Some(path) = unix.as_deref().filter(|p| p.is_empty() || p.contains('\0')) { return Err(format!("invalid unix socket path \"{path}\" in the request")) }
     if let Some(path) = files.iter().flatten().find(|p: &&String| !p.starts_with('/') || p.contains('\0')) { return Err(format!("invalid file path \"{path}\" in the request")) }
     let files = files.map(|list: Vec<String>| list.into_iter().map(|p| { let dir = p.ends_with('/'); (p, dir) }).collect());
@@ -1086,8 +1087,11 @@ mod tests {
         let head = |json: &str| read_request(json).map(|a| explain::head(&a));
         assert_eq!(head(r#"{"scheme":"http","host":"a","method":"GET","path":"/","version":"HTTP/1.0","host_header":false}"#), Ok("GET / HTTP/1.0\r\n\r\n".into()));
         assert_eq!(head(r#"{"scheme":"http","host":"a","port":8080,"authority":"b","method":"GET","path":"/","version":"HTTP/2"}"#), Ok("GET / HTTP/2.0\r\nHost: b\r\n\r\n".into()));
+        for version in ["HTTP/3", "HTTP/3.0"] {
+            assert_eq!(head(&format!(r#"{{"scheme":"https","host":"a","authority":"b","method":"GET","path":"/","version":"{version}"}}"#)), Ok("GET / HTTP/3.0\r\nHost: b\r\n\r\n".into()));
+        }
         for json in ["", "null", "[]", "{}", r#"{"scheme":"http","host":"a","method":"GET"}"#, r#"{"scheme":"ftp","host":"a","method":"GET","path":"/"}"#] { assert!(read(json).is_err(), "{json}") }
-        for more in [r#""port":65536"#, r#""port":-1"#, r#""port":80.5"#, r#""port":"80""#, r#""extra":1"#, r#""headers":[]"#, r#""headers":{"a":{}}"#, r#""headers":{"a":"b\nc: d"}"#, r#""headers":{"a:b":"c"}"#, r#""method":"GET /x""#, r#""path":"/ HTTP/1.1\r\nX: y""#, r#""version":"HTTP/3.0""#, r#""authority":"a\nb""#, r#""host_header":1"#, r#""unix":"""#, r#""unix":1"#] {
+        for more in [r#""port":65536"#, r#""port":-1"#, r#""port":80.5"#, r#""port":"80""#, r#""extra":1"#, r#""headers":[]"#, r#""headers":{"a":{}}"#, r#""headers":{"a":"b\nc: d"}"#, r#""headers":{"a:b":"c"}"#, r#""method":"GET /x""#, r#""path":"/ HTTP/1.1\r\nX: y""#, r#""version":"HTTP/4.0""#, r#""authority":"a\nb""#, r#""host_header":1"#, r#""unix":"""#, r#""unix":1"#] {
             let json = format!(r#"{{"scheme":"http","host":"a","method":"GET","path":"/",{more}}}"#);
             assert!(read(&json).is_err(), "{json}");
         }

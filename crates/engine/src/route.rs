@@ -21,7 +21,11 @@ pub fn server<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr, host: Opti
 }
 
 pub fn named<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr, host: Option<&str>, steps: &Steps) -> Result<Option<(&'a ServerOf<K>, &'a ServerName, Captures)>, Failed> {
-    name_search(config.servers.iter().filter(|s| s.listen.contains(listen)).map(|s| (s, if s.names.is_empty() { &UNNAMED[..] } else { &s.names[..] })), host, steps)
+    named_in(config.servers.iter().filter(|s| s.listen.contains(listen)), host, steps)
+}
+
+pub fn named_in<'a, K: Kind>(servers: impl Iterator<Item = &'a ServerOf<K>> + Clone, host: Option<&str>, steps: &Steps) -> Result<Option<(&'a ServerOf<K>, &'a ServerName, Captures)>, Failed> {
+    name_search(servers.map(|s| (s, if s.names.is_empty() { &UNNAMED[..] } else { &s.names[..] })), host, steps)
 }
 
 static UNNAMED: [ServerName; 1] = [ServerName::Exact(String::new())];

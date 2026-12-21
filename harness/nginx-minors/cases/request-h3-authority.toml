@@ -1,0 +1,123 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080 quic reuseport default_server;
+        listen 8080 ssl;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        return 200 "default";
+    }
+    server {
+        listen 8080 quic;
+        listen 8080 ssl;
+        server_name a;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        return 200 "named";
+    }
+}
+'''
+
+[[request]]
+path = "/"
+version = "3"
+host = "a"
+
+[[request]]
+path = "/"
+version = "3"
+host = false
+headers = { Host = "a" }
+
+[[request]]
+path = "/"
+version = "3"
+host = false
+
+[[request]]
+path = "/"
+version = "3"
+host = "a"
+headers = { Host = "b" }
+
+[[request]]
+path = "/"
+version = "3"
+host = "a"
+headers = { Host = "a" }
+
+[[request]]
+path = "/"
+version = "3"
+host = "other"
+
+[[request]]
+path = "/"
+version = "3"
+host = "a:8080"
+
+[[request]]
+path = "/"
+version = "3"
+host = false
+headers = { Host = "a:8080" }
+
+[[request]]
+path = "/"
+version = "3"
+host = "a:8080"
+headers = { Host = "a:8080" }
+
+[[request]]
+path = "/"
+version = "3"
+host = "a:8080"
+headers = { Host = "a" }
+
+[[request]]
+path = "/"
+version = "3"
+host = "a"
+headers = { Host = "a:8080" }
+
+[[request]]
+path = "/"
+version = "3"
+host = "a:8080"
+headers = { Host = "a:8081" }
+
+[[request]]
+path = "/"
+version = "3"
+host = "A"
+headers = { Host = "A" }
+
+[[request]]
+path = "/"
+version = "3"
+host = "A"
+headers = { Host = "a" }
+
+[[request]]
+path = "/"
+version = "3"
+host = false
+headers = { Host = "A" }
+
+[[request]]
+path = "/"
+version = "3"
+host = "a."
+headers = { Host = "a." }
+
+[[request]]
+path = "/"
+version = "3"
+host = ""
+
+[[request]]
+path = "/"
+version = "3"
+host = ""
+headers = { Host = "a" }

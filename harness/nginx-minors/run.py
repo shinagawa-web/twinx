@@ -381,9 +381,9 @@ def request_json(name, r, docroot=None):
     host = r.get("host", "localhost")
     files = {} if docroot is None else {"files": docroot}
     if r.get("version") == "3":
-        headers = {**({} if host is False else {"Host": host}), **r.get("headers", {})}
-        return json.dumps({**files, "scheme": "https", "host": ADDR, "port": 8080, "method": r.get("method", "GET"), "path": r["path"], "headers": headers,
-                           "version": "HTTP/1.1", "host_header": host is not False, "sni": r.get("sni", "localhost")})
+        authority = {} if host is False else {"authority": host}
+        return json.dumps({**files, "scheme": "https", "host": ADDR, "port": 8080, **authority, "method": r.get("method", "GET"), "path": r["path"],
+                           "headers": r.get("headers", {}), "version": "HTTP/3.0", "host_header": host is not False, "sni": r.get("sni", "localhost")})
     if r.get("version") == "2":
         authority = {} if host is False else {"authority": host}
         return json.dumps({**files, "scheme": "http", "host": ADDR, "port": 8080, **authority, "method": r.get("method", "GET"), "path": r["path"],
