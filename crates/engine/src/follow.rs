@@ -54,10 +54,14 @@ pub fn follow<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut 
     let mut out = Followed { steps: Vec::new(), level: &server.level, answer: Answer::Status(500) };
     let mut changes = URI_CHANGES;
     if server_script(server, env, steps, &mut out) { return out }
+    let mut named = None;
     loop {
-        let found = match relocated(server, env, steps) {
-            Ok(found) => found,
-            Err(failed) => { env.log("alert", &failed.0); return out }
+        let found = match named.take() {
+            Some(i) => Some(i),
+            None => match relocated(server, env, steps) {
+                Ok(found) => found,
+                Err(failed) => { env.log("alert", &failed.0); return out }
+            },
         };
         out.steps.push(Step::Location(found));
         out.level = found.map_or(&server.level, |i| &server.locations[i].level);
@@ -83,6 +87,22 @@ pub fn follow<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut 
             }
             Stop::No | Stop::Yes => match tried(out.level, env) {
                 Some(Tried::Status(code)) => Answer::Status(code),
+                Some(Tried::Uri(said, name)) if name.starts_with('@') => {
+                    out.steps.push(Step::Said(said));
+                    out.answer = Answer::Status(500);
+                    changes -= 1;
+                    if changes == 0 {
+                        env.log("error", &format!("rewrite or internal redirection cycle while redirect to named location \"{name}\""));
+                        return out
+                    }
+                    named = server.locations.iter().position(|l| matches!(l.kind, Match::Named) && l.path == name);
+                    if named.is_none() {
+                        env.log("error", &format!("could not find named location \"{name}\""));
+                        return out
+                    }
+                    env.set_internal();
+                    continue
+                }
                 Some(Tried::Uri(said, uri)) => {
                     out.steps.push(Step::Said(said));
                     changes -= 1;
@@ -280,5 +300,27 @@ mod tests {
         assert_eq!(answer, "status 500");
         assert_eq!(steps.iter().filter(|s| s.starts_with("location")).count(), 11);
         assert!(env.logged.last().is_some_and(|l| l.1.starts_with("rewrite or internal redirection cycle while internally redirecting to")));
+    }
+
+    #[test]
+    fn try_files_goes_on_in_a_named_location_without_the_server_script() {
+        let server = "set $n $uri; rewrite ^/a/(.*)$ /b/$1; location ~ ^/b/(.*)$ { set $n kept; try_files /none @n; } location @n { internal; return 200 $uri:$args:$n:$1; }";
+        let (answer, steps, env) = followed_with(server, "/a/x?q=1", Some(&[]));
+        assert_eq!(answer, "return 200 /b/x:q=1:kept:x");
+        assert_eq!(steps[2..], ["try_files t:3 /none @n -> @n (fallback)", "location @n", "return t:3 200 /b/x:q=1:kept:x"]);
+        assert!(env.internal);
+        let (answer, steps, _) = followed_with("location / { try_files /none @n; } location @n { }", "/x", Some(&[]));
+        assert_eq!((answer.as_str(), steps.last().map(String::as_str)), ("location @n", Some("location @n")));
+        let (answer, _, _) = followed_with("location / { try_files /none @n; } location @n { rewrite ^ /i/ last; } location /i/ { internal; return 200 $uri; }", "/x", Some(&[]));
+        assert_eq!(answer, "return 200 /i/");
+    }
+
+    #[test]
+    fn a_named_location_that_is_missing_or_loops_answers_500() {
+        let (answer, _, env) = followed_with("location / { try_files /none @no; }", "/x", Some(&[]));
+        assert_eq!((answer.as_str(), env.logged.last().map(|l| l.1.as_str())), ("status 500", Some("could not find named location \"@no\"")));
+        let (answer, steps, env) = followed_with("location / { try_files /none @n; } location @n { try_files /none @n; }", "/x", Some(&[]));
+        assert_eq!((answer.as_str(), steps.iter().filter(|s| s.starts_with("location")).count()), ("status 500", 11));
+        assert_eq!(env.logged.last().map(|l| l.1.as_str()), Some("rewrite or internal redirection cycle while redirect to named location \"@n\""));
     }
 }

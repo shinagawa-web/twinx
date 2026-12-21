@@ -1,0 +1,60 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        root /srv/www;
+        set $n $uri;
+        rewrite ^/old/(.*)$ /a/$1;
+        location ~ ^/a/(.*)$ {
+            set $n kept;
+            try_files $uri @named;
+        }
+        location /b/ {
+            try_files $uri @again;
+        }
+        location /c/ {
+            try_files $uri @missing;
+        }
+        location /l/ {
+            try_files $uri @loop;
+        }
+        location /new/ {
+            return 200 "new $uri $args $n";
+        }
+        location @named {
+            return 200 "named $uri $args $n $1";
+        }
+        location @again {
+            rewrite ^/b/(.*)$ /new/$1 last;
+        }
+        location @loop {
+            try_files $uri @loop;
+        }
+        location / {
+            return 200 "rest $uri";
+        }
+    }
+}
+'''
+
+[docroot]
+"/srv/www/a/dir/" = ""
+
+[[request]]
+path = "/a/x?q=1"
+
+[[request]]
+path = "/old/x"
+
+[[request]]
+path = "/a/dir"
+
+[[request]]
+path = "/b/y?q=2"
+
+[[request]]
+path = "/c/x"
+
+[[request]]
+path = "/l/x"
