@@ -59,7 +59,7 @@ pub fn decrypted(key: &[u8], passwords: &[Vec<u8>]) -> Result<Option<(String, Ve
                 Err(_) => refused = false,
             }
         }
-        return if refused { Err(bad_decrypt().into()) } else { Ok(None) }
+        return if refused { Err(bad_decrypt(passwords.last().is_some_and(Vec::is_empty)).into()) } else { Ok(None) }
     }
     match legacy_cipher(key).as_deref() {
         Some("IDEA-CBC") => return Err(unsupported_encryption().into()),
@@ -208,8 +208,10 @@ fn legacy_bad_decrypt() -> &'static str {
     }
 }
 
-fn bad_decrypt() -> &'static str {
-    if since("1.25") {
+fn bad_decrypt(empty: bool) -> &'static str {
+    if since("1.25") && empty {
+        "error:1C800064:Provider routines::bad decrypt error:11800074:PKCS12 routines::pkcs12 cipherfinal error:empty password error:1C800064:Provider routines::bad decrypt error:11800074:PKCS12 routines::pkcs12 cipherfinal error:empty password"
+    } else if since("1.25") {
         "error:1C800064:Provider routines::bad decrypt error:11800074:PKCS12 routines::pkcs12 cipherfinal error:maybe wrong password error:1C800064:Provider routines::bad decrypt error:11800074:PKCS12 routines::pkcs12 cipherfinal error:maybe wrong password"
     } else {
         "error:06065064:digital envelope routines:EVP_DecryptFinal_ex:bad decrypt error:23077074:PKCS12 routines:PKCS12_pbe_crypt:pkcs12 cipherfinal error error:2306A075:PKCS12 routines:PKCS12_item_decrypt_d2i:pkcs12 pbe crypt error error:0907B00D:PEM routines:PEM_read_bio_PrivateKey:ASN1 lib"
@@ -946,6 +948,18 @@ MC4CAQAwBQYDK2VuBCIEIACDvELmYyZ44MZ0i56v76ZWsarRo0X6JwVzDOlZjNBU
     fn a_pkcs8_key_no_line_decrypts_is_refused_per_minor() {
         assert!(tried("1.24", PKCS8_SECRET, "wrong-secret\nanother\n").unwrap().starts_with("error:06065064:digital envelope routines:EVP_DecryptFinal_ex:bad decrypt"));
         assert!(tried("1.25", PKCS8_SECRET, "wrong-secret\n").unwrap().ends_with("pkcs12 cipherfinal error:maybe wrong password"));
+    }
+
+    #[test]
+    fn an_empty_password_file_tries_one_empty_password() {
+        for file in ["", "\n", "\r\n\n"] {
+            assert!(tried("1.18", PKCS8_SECRET, file).unwrap().starts_with("error:06065064:digital envelope routines:EVP_DecryptFinal_ex:bad decrypt"));
+            assert!(tried("1.24", PKCS8_SECRET, file).unwrap().ends_with("PEM_read_bio_PrivateKey:ASN1 lib"));
+            assert_eq!(tried("1.25", PKCS8_SECRET, file), Some("error:1C800064:Provider routines::bad decrypt error:11800074:PKCS12 routines::pkcs12 cipherfinal error:empty password error:1C800064:Provider routines::bad decrypt error:11800074:PKCS12 routines::pkcs12 cipherfinal error:empty password"));
+            assert!(tried("1.31", PKCS8_SECRET, file).unwrap().ends_with("pkcs12 cipherfinal error:empty password"));
+            assert_eq!(tried("1.31", LEGACY_SECRET, file), Some("error:1C800064:Provider routines::bad decrypt error:04800065:PEM routines::bad decrypt"));
+            assert!(tried("1.18", LEGACY_SECRET, file).unwrap().ends_with("PEM_do_header:bad decrypt"));
+        }
     }
 
     #[test]
