@@ -62,11 +62,17 @@ fn tokenize(b: &[u8], limit: usize, out: &mut Vec<(Tok, usize)>) -> Result<(), (
             b' ' | b'\t' | b'\r' => {}
             b';' => out.push((Tok::Semi, line)),
             b'{' if matches!(out.get(stmt), Some((Tok::Word(w), _)) if w.ends_with("_by_lua_block")) => {
-                let (start, end) = (line, lua_block(b, i + 1, &mut line)?);
-                out.push((Tok::Word(String::from_utf8_lossy(utf8(&b[i + 1..end], start)?).into_owned()), start));
-                out.push((Tok::Open, start));
-                out.push((Tok::Close, line));
-                i = end;
+                let (start, mut last) = (line, line);
+                match lua_block(b, i + 1, &mut last) {
+                    Some(end) => {
+                        out.push((Tok::Word(String::from_utf8_lossy(utf8(&b[i + 1..end], start)?).into_owned()), start));
+                        out.push((Tok::Open, start));
+                        out.push((Tok::Close, last));
+                        line = last;
+                        i = end;
+                    }
+                    None => out.push((Tok::Open, line)),
+                }
             }
             b'{' => out.push((Tok::Open, line)),
             b'}' => out.push((Tok::Close, line)),
@@ -125,12 +131,12 @@ fn too_long(b: &[u8], start: usize, end: usize, limit: usize, quote: Option<u8>)
     })
 }
 
-fn lua_block(b: &[u8], mut i: usize, line: &mut usize) -> Result<usize, (String, usize)> {
+fn lua_block(b: &[u8], mut i: usize, line: &mut usize) -> Option<usize> {
     let mut depth = 0;
     while i < b.len() {
         match b[i] {
             b'{' => depth += 1,
-            b'}' if depth == 0 => return Ok(i),
+            b'}' if depth == 0 => return Some(i),
             b'}' => depth -= 1,
             q @ (b'"' | b'\'') => {
                 i += 1;
@@ -153,7 +159,7 @@ fn lua_block(b: &[u8], mut i: usize, line: &mut usize) -> Result<usize, (String,
         *line += (b.get(i) == Some(&b'\n')) as usize;
         i += 1;
     }
-    Err(("unexpected end of file, expecting \"}\"".into(), *line))
+    None
 }
 
 fn long_bracket(b: &[u8], i: usize) -> Option<usize> {
@@ -887,8 +893,20 @@ pub(crate) mod tests {
     fn lua_blocks_keep_lines_and_report_their_end() {
         let d = p("init_by_lua_block {\n s = '\n' -- }\n x = [[\n]] }\nworker_processes 1;\n").unwrap();
         assert_eq!((d[0].at.as_str(), d[1].at.as_str()), ("t.conf:1", "t.conf:6"));
-        assert_eq!(p("http {\n access_by_lua_block { f({)\n}").unwrap_err(), "unexpected end of file, expecting \"}\" in t.conf:3");
-        assert_eq!(p("a_by_lua_block { [[ } }").unwrap_err(), "unexpected end of file, expecting \"}\" in t.conf:1");
+        assert_eq!(p("http {\n access_by_lua_block { f({)\n}").unwrap_err(), "unexpected \"}\" in t.conf:3");
+        assert_eq!(p("a_by_lua_block { [[ } }").unwrap_err(), "unexpected \"}\" in t.conf:1");
         assert_eq!(p("a x_by_lua_block { b; }").unwrap()[0].block.as_ref().unwrap()[0].name, "b");
+    }
+
+    #[test]
+    fn unclosed_lua_blocks_are_read_as_nginx_tokens() {
+        let (parsed, error) = read_up_to_error("http {\ncontent_by_lua_block {\nf( 'a'..b)\n", Path::new("t.conf"), Path::new(""), &Mem(Vec::new()));
+        assert_eq!(error.unwrap(), "unexpected \".\" in t.conf:3");
+        let lua = &parsed.directives[0].block.as_ref().unwrap()[0];
+        assert_eq!((lua.name.as_str(), lua.args.len(), lua.at.as_str(), lua.block.as_ref().map(Vec::len)), ("content_by_lua_block", 0, "t.conf:2", Some(0)));
+        let d = p("a_by_lua_block\n{\n--[[ b;\nc { d; }\n}\ne;\n").unwrap();
+        assert_eq!(d.iter().map(|d| (d.name.as_str(), d.at.as_str())).collect::<Vec<_>>(), [("a_by_lua_block", "t.conf:1"), ("e", "t.conf:6")]);
+        assert_eq!(d[0].block.as_ref().unwrap().iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["--[[", "c"]);
+        assert_eq!(p("a_by_lua_block {\nngx.say(1)\n").unwrap_err(), "unexpected end of file, expecting \";\" or \"}\" in t.conf:3");
     }
 }

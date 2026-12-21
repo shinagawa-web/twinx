@@ -236,6 +236,19 @@ mod tests {
         assert_eq!(lua.error, Some(said("unknown directive \"access_by_lua_file\"", "/c/t.conf", 3)));
     }
 
+    #[test]
+    fn an_unclosed_lua_block_is_an_unknown_directive_where_its_brace_is() {
+        for (text, name, line) in [
+            ("events { }\nhttp {\nserver {\nlocation / {\ncontent_by_lua_block {\nngx.say('hi')\n", "content_by_lua_block", 5),
+            ("events { }\nhttp {\nserver {\nlocation / {\ncontent_by_lua_block\n{\nngx.say('}')\n", "content_by_lua_block", 6),
+            ("events { }\nhttp {\nserver {\nlocation / {\naccess_by_lua_block { f( 'a'..b)\n}\nlocation /x { return 200; }\n}\n}\n", "access_by_lua_block", 5),
+            ("events { }\nhttp {\nlog_by_lua_block {\nlocal t = {\n}\nnope;\n}\n", "log_by_lua_block", 3),
+        ] {
+            let report = checked(text, Vec::new());
+            assert_eq!((report.refused, report.error), (true, Some(said(&format!("unknown directive \"{name}\""), "/c/t.conf", line))), "{text:?}");
+        }
+    }
+
     const CERT: &str = "-----BEGIN CERTIFICATE-----\nMAMCAQE=\n-----END CERTIFICATE-----\n";
     const KEY: &str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIOmISslSmDgyD0kbQPv/fvEM/0TDsalj7YHlTgstZ97S\n-----END PRIVATE KEY-----\n";
     const NO_CERTIFICATE: &str = "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive";
