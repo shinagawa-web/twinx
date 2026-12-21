@@ -1,0 +1,33 @@
+conf = '''
+events { }
+http {
+    max_headers 3;
+    server {
+        listen 8080 http2;
+        return 200 "ok";
+    }
+}
+'''
+
+[[request]]
+path = "/"
+headers = { X-A = "1" }
+
+[[request]]
+path = "/"
+headers = { X-A = "1", X-B = "1" }
+
+[[request]]
+path = "/"
+version = "2"
+headers = { X-A = "1", X-B = "1", X-C = "1" }
+
+[[request]]
+path = "/"
+version = "2"
+headers = { X-A = "1", X-B = "1", X-C = "1", Cookie = "a=b" }
+
+[[request]]
+path = "/"
+version = "2"
+headers = { X-A = "1", X-B = "1", X-C = "1", X-D = "1" }
