@@ -32,4 +32,4 @@ jobs:
         run: cargo build --locked -p twinx-engine-wasm --example at_nginx
 
       - name: Compare nginx -t with twinx check at every minor
-        run: python3 -I harness/nginx-minors/run.py target/debug/examples/at_nginx
+        run: python3 -I harness/nginx-minors/run.py --strict target/debug/examples/at_nginx
