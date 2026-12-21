@@ -3,7 +3,7 @@ use core::net::IpAddr;
 use crate::addr::Socket;
 use crate::conf::{OpOf, ReadConfig, ReadLevel, ReadLocation, ReadServer};
 use crate::location::Match;
-use crate::request::{Head, authority, parse};
+use crate::request::{Head, authority, h2_hop, parse};
 use crate::route;
 use crate::server_name::ServerName;
 
@@ -77,9 +77,10 @@ pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>
     let to = Head { method: &mut method, uri: &mut uri, target: &mut target, line: &mut line, headers: &mut headers, host: &mut host };
     let h2 = ask.version == "HTTP/2.0";
     let host_header = ask.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("host")).map(|(_, v)| v.as_str());
-    if h2 && let Err(status) = authority(ask.host_header.then_some(ask.authority.as_str()), host_header) { return Ok(Err(status)) }
     let speaks = |s: &ReadServer| s.level.http2 || config.servers.iter().any(|o| o.http2.contains(on));
     if h2 && !speaks(route::default_server(config, on)) { return Ok(Err(400)) }
+    if h2 && let Err(status) = h2_hop(&ask.headers) { return Ok(Err(status)) }
+    if h2 && let Err(status) = authority(ask.host_header.then_some(ask.authority.as_str()), host_header) { return Ok(Err(status)) }
     let head = head(ask);
     if let Err(status) = parse(to, head.as_bytes(), &route::default_server(config, on).level, h2) { return Ok(Err(status)) }
     let steps = Default::default();
@@ -249,6 +250,23 @@ mod tests {
         assert_eq!(status(all, "b"), Err(421));
         let address = "server { listen 80; server_name a; http2 off; }\nserver { listen 80 http2; server_name b; }";
         assert_eq!(status(address, "a"), Ok("t:3".into()));
+    }
+
+    #[test]
+    fn http2_hop_by_hop_headers_give_400_from_1_31() {
+        let a = accepted("server { listen 80 http2; server_name a; }");
+        let h2 = |method: &str, name: &str, value: &str| Ask { version: "HTTP/2.0".into(), headers: vec![(name.into(), value.into())], ..ask("a", method, "/") };
+        let status = |minor: &str, r: &Ask| crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find(minor).unwrap()), || choose(&a.config, r).unwrap().map(|c| c.server.at.clone()));
+        for minor in ["1.18", "1.30"] {
+            assert_eq!(status(minor, &h2("GET", "connection", "close")), Ok("t:3".into()), "{minor}");
+            assert_eq!(status(minor, &h2("GET", "te", "gzip")), Ok("t:3".into()), "{minor}");
+            assert_eq!(status(minor, &h2("TRACE", "upgrade", "h2c")), Err(405), "{minor}");
+        }
+        assert_eq!(status("1.31", &h2("GET", "connection", "close")), Err(400));
+        assert_eq!(status("1.31", &h2("GET", "te", "gzip")), Err(400));
+        assert_eq!(status("1.31", &h2("GET", "te", "trailers")), Ok("t:3".into()));
+        assert_eq!(status("1.31", &h2("TRACE", "upgrade", "h2c")), Err(400));
+        assert_eq!(status("1.31", &Ask { version: "HTTP/1.1".into(), ..h2("GET", "connection", "close") }), Ok("t:3".into()));
     }
 
     #[test]

@@ -22,7 +22,7 @@ pub fn parse<K: Kind>(to: Head<'_>, head: &[u8], level: &LevelOf<K>, h2: bool) -
     let (method, target, version) = if before("1.21") { space_in_uri(&to.line).ok_or(400u16)? } else {
         match [(); 4].map(|()| words.next()) { [Some(m), Some(t), Some(v), None] => (m, t, v), [Some(m @ "GET"), Some(t), None, _] => (m, t, ""), _ => return Err(400) }
     };
-    let connect = method == "CONNECT" && (h2 || since("1.29"));
+    let connect = method == "CONNECT" && (h2 && since("1.21") || since("1.29"));
     *to.method = method.to_string();
     let valid_method = method.bytes().all(|c| c.is_ascii_uppercase() || c == b'_' || c == b'-');
     if !valid_method { return Err(400); }
@@ -73,6 +73,18 @@ pub fn authority(authority: Option<&str>, host: Option<&str>) -> Result<(), u16>
     match (authority, host) {
         (None, None) => Err(400),
         (Some(a), Some(h)) if before("1.28") || a != h => Err(400),
+        _ => Ok(()),
+    }
+}
+
+pub fn h2_hop(headers: &[(String, String)]) -> Result<(), u16> {
+    if before("1.31") { return Ok(()) }
+    let named = |name: &'static str| headers.iter().filter(move |(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v);
+    if ["connection", "keep-alive", "transfer-encoding", "upgrade", "proxy-connection"].into_iter().any(|n| named(n).next().is_some()) { return Err(400) }
+    let mut te = named("te");
+    match (te.next(), te.next()) {
+        (Some(v), None) if !v.eq_ignore_ascii_case("trailers") => Err(400),
+        (Some(_), Some(_)) => Err(400),
         _ => Ok(()),
     }
 }
@@ -281,6 +293,25 @@ mod tests {
         }
     }
 
+    fn run_h2(head: &[u8]) -> Result<String, u16> {
+        let (mut method, mut uri, mut target, mut line, mut headers, mut host) = Default::default();
+        let to = Head { method: &mut method, uri: &mut uri, target: &mut target, line: &mut line, headers: &mut headers, host: &mut host };
+        let level = crate::conf::LevelOf::<crate::conf::kind::Plain>::default();
+        parse(to, head, &level, true).map(|()| uri)
+    }
+
+    #[test]
+    fn http2_connect_refused_from_1_21() {
+        let head = b"CONNECT /x HTTP/2.0\r\nHost: a\r\n\r\n";
+        for minor in ["1.18", "1.19", "1.20"] {
+            assert_eq!(at(minor, || run_h2(head)), Ok("/x".to_string()), "{minor}");
+        }
+        for minor in ["1.21", "1.22", "1.28", "1.29", "1.31"] {
+            assert_eq!(at(minor, || run_h2(head)), Err(405), "{minor}");
+        }
+        assert_eq!(at("1.20", || run_h2(b"CONNECT a:443 HTTP/2.0\r\nHost: a\r\n\r\n")), Err(400));
+    }
+
     #[test]
     fn header_line_without_colon_refused_from_1_31() {
         let head = b"GET / HTTP/1.1\r\nHost: a\r\nX-Bare\r\n\r\n";
@@ -304,6 +335,22 @@ mod tests {
         }
         assert_eq!(at("1.27", || authority(Some("a"), Some("a"))), Err(400));
         assert_eq!(at("1.28", || authority(Some("a"), Some("a"))), Ok(()));
+    }
+
+    #[test]
+    fn http2_hop_by_hop_headers_refused_from_1_31() {
+        let h = |pairs: &[(&str, &str)]| pairs.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect::<Vec<_>>();
+        let refused = [h(&[("connection", "close")]), h(&[("keep-alive", "1")]), h(&[("transfer-encoding", "chunked")]), h(&[("upgrade", "h2c")]),
+                       h(&[("proxy-connection", "close")]), h(&[("te", "gzip")]), h(&[("te", "trailers, gzip")]), h(&[("te", "trailers"), ("TE", "trailers")])];
+        for minor in ["1.18", "1.24", "1.30"] {
+            for r in &refused { assert_eq!(at(minor, || h2_hop(r)), Ok(()), "{minor} {r:?}"); }
+        }
+        for minor in ["1.31"] {
+            for r in &refused { assert_eq!(at(minor, || h2_hop(r)), Err(400), "{minor} {r:?}"); }
+            for r in [h(&[]), h(&[("te", "trailers")]), h(&[("te", "Trailers")]), h(&[("x-connection", "close")])] {
+                assert_eq!(at(minor, || h2_hop(&r)), Ok(()), "{minor} {r:?}");
+            }
+        }
     }
 
     #[test]
