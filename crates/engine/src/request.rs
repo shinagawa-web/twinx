@@ -77,6 +77,18 @@ pub fn authority(authority: Option<&str>, host: Option<&str>) -> Result<(), u16>
     }
 }
 
+pub fn h2_hop(headers: &[(String, String)]) -> Result<(), u16> {
+    if before("1.31") { return Ok(()) }
+    let named = |name: &'static str| headers.iter().filter(move |(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v);
+    if ["connection", "keep-alive", "transfer-encoding", "upgrade", "proxy-connection"].into_iter().any(|n| named(n).next().is_some()) { return Err(400) }
+    let mut te = named("te");
+    match (te.next(), te.next()) {
+        (Some(v), None) if !v.eq_ignore_ascii_case("trailers") => Err(400),
+        (Some(_), Some(_)) => Err(400),
+        _ => Ok(()),
+    }
+}
+
 fn space_in_uri(line: &str) -> Option<(&str, &str, &str)> {
     let (method, rest) = line.trim_start_matches(' ').split_once(' ')?;
     let rest = rest.trim_start_matches(' ');
@@ -323,6 +335,22 @@ mod tests {
         }
         assert_eq!(at("1.27", || authority(Some("a"), Some("a"))), Err(400));
         assert_eq!(at("1.28", || authority(Some("a"), Some("a"))), Ok(()));
+    }
+
+    #[test]
+    fn http2_hop_by_hop_headers_refused_from_1_31() {
+        let h = |pairs: &[(&str, &str)]| pairs.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect::<Vec<_>>();
+        let refused = [h(&[("connection", "close")]), h(&[("keep-alive", "1")]), h(&[("transfer-encoding", "chunked")]), h(&[("upgrade", "h2c")]),
+                       h(&[("proxy-connection", "close")]), h(&[("te", "gzip")]), h(&[("te", "trailers, gzip")]), h(&[("te", "trailers"), ("TE", "trailers")])];
+        for minor in ["1.18", "1.24", "1.30"] {
+            for r in &refused { assert_eq!(at(minor, || h2_hop(r)), Ok(()), "{minor} {r:?}"); }
+        }
+        for minor in ["1.31"] {
+            for r in &refused { assert_eq!(at(minor, || h2_hop(r)), Err(400), "{minor} {r:?}"); }
+            for r in [h(&[]), h(&[("te", "trailers")]), h(&[("te", "Trailers")]), h(&[("x-connection", "close")])] {
+                assert_eq!(at(minor, || h2_hop(&r)), Ok(()), "{minor} {r:?}");
+            }
+        }
     }
 
     #[test]

@@ -24,7 +24,7 @@ Some things can be missing only because they stand in a file that was not read. 
 - a `proxy_cache`, `fastcgi_cache`, `scgi_cache` or `uwsgi_cache` with a zone that no cache path declares
 - in stream, a `proxy_pass` to a name with no port that is not an `upstream`
 
-They are only listed, and do not change the exit status, when the file was read as the inside of `http` or `server`, or when an `include` in a block that could hold what is missing was not read. A missing certificate in http or stream is also only listed when a server listens on a host name and the default server depends on its address, or when its address also has a `quic` listen (in stream, a `udp` one) and a server on that address has a certificate or `ssl_reject_handshake`.
+They are only listed, and do not change the exit status, when the file was read as the inside of `http` or `server`, or when an `include` in a block that could hold what is missing was not read. A missing certificate in http or stream is also only listed when a server listens on a host name and the default server depends on its address, or when its address also has a `quic` listen and a server on that address has a certificate or `ssl_reject_handshake`.
 
 It also prints nginx's warnings, such as a server name that two servers have on the same address.
 
