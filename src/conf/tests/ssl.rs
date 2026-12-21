@@ -161,6 +161,10 @@ fn proxy_ssl_certificate_cache() {
     assert_eq!(crate::conf::ssl::cert_cache_params("ssl_certificate_cache", &[]).unwrap_err(), "\"ssl_certificate_cache\" must have the \"max\" parameter");
     assert_eq!(crate::conf::ssl::cert_cache_params("proxy_ssl_certificate_cache", &["max=0".into()]).unwrap_err(), "invalid parameter \"max=0\"");
     assert_eq!(crate::conf::ssl::cert_cache_params("proxy_ssl_certificate_cache", &["size=1".into()]).unwrap_err(), "invalid parameter \"size=1\"");
+    assert!(crate::conf::ssl::cert_cache_params("ssl_certificate_cache", &["max=4".into(), "off".into()]).unwrap().is_none());
+    assert_eq!(crate::conf::ssl::cert_cache_params("ssl_certificate_cache", &["off".into(), "max=0".into()]).unwrap_err(), "invalid parameter \"max=0\"");
+    assert_eq!(crate::conf::ssl::cert_cache_params("proxy_ssl_certificate_cache", &["off".into(), "bogus".into()]).unwrap_err(), "invalid parameter \"bogus\"");
+    assert_eq!(crate::conf::ssl::cert_cache_params("ssl_certificate_cache", &["max=+5".into()]).unwrap_err(), "invalid parameter \"max=+5\"");
     let c = build_text("http { server { listen 127.0.0.1:8080; proxy_ssl_certificate $arg_c.crt; proxy_ssl_certificate_key k.key; location / { } } }").unwrap();
     assert!(c.servers[0].level.proxy_ssl.certificate_vars.is_some());
     let c = build_text("http { server { listen 127.0.0.1:8080; proxy_ssl_certificate \"\"; proxy_ssl_certificate_key \"\"; location / { } } }").unwrap();

@@ -275,6 +275,14 @@ fn upstream_server_resolve_and_service_are_parameters_from_1_27() {
 }
 
 #[test]
+fn upstream_server_resolve_without_port_uses_port_80() {
+    use crate::nginx_version::with;
+    let http = |line: &str| upstream::http_peer(&Literals, &args(line), true).map(|(r, _)| r.map(|(name, port, _)| (name, port)));
+    assert_eq!(with(at_minor("1.27"), || http("backend.example resolve")), Ok(Some(("backend.example".into(), 80))));
+    assert_eq!(with(at_minor("1.27"), || http("backend.example:8080 resolve")), Ok(Some(("backend.example".into(), 8080))));
+}
+
+#[test]
 fn upstream_server_unix_prefix_with_resolve_matches_in_any_case() {
     use crate::nginx_version::with;
     let http = |line: &str| upstream::http_peer(&Literals, &args(line), true).map(|(r, p)| (r.is_some(), p.addr));

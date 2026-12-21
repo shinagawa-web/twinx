@@ -499,6 +499,10 @@ mod tests {
         assert_eq!(checked_at("1.23", both_off).error, Some(said("\"ipv4\" and \"ipv6\" cannot both be \"off\"", "/c/t.conf", 3)));
         assert_eq!(checked_at("1.22", both_off).error, Some(said("host not found in resolver \"ipv4=off\"", "/c/t.conf", 3)));
         assert_eq!(checked_at("1.22", "events { }\nhttp {\nresolver ns.example.com;\n}\n").error, None);
+        let empty = "events { }\nhttp {\nserver {\nlocation / {\nproxy_pass https://127.0.0.1:1;\nproxy_ssl_certificate \"\";\n}\n}\n}\n";
+        assert!(checked_at("1.22", empty).error.is_some_and(|e| e.message == "no \"proxy_ssl_certificate_key\" is defined for certificate \"\""));
+        assert_eq!(checked_at("1.23", empty).error, None);
+        assert_eq!(checked_at("1.20", empty).error, None);
     }
 
     #[test]
@@ -793,6 +797,34 @@ mod tests {
             assert_eq!(error(minor, "image_filter_webp_quality 0;"), Some(said("invalid value \"0\"", "/c/t.conf", 3)), "{minor}");
             assert_eq!(error(minor, "image_filter_sharpen -;"), Some(said("invalid value \"-\"", "/c/t.conf", 3)), "{minor}");
             let fine = "image_filter_interlace ON;\nimage_filter_jpeg_quality 95;\nimage_filter_jpeg_quality $arg_q;\nimage_filter_webp_quality 80;\nimage_filter_sharpen abc;\nserver {\nimage_filter_interlace off;\nimage_filter_buffer 2m;\nlocation / {\nimage_filter_buffer 1m;\n}\n}";
+            assert_eq!(error(minor, fine), None, "{minor}");
+        }
+    }
+
+    #[test]
+    fn a_dav_value_is_refused_as_each_minor_refuses_it() {
+        let http = |body: &str| format!("events {{ }}\nhttp {{\n{body}\n}}\n");
+        let error = |minor: &str, body: &str| checked_at(minor, &http(body)).error;
+        for v in crate::nginx_version::VERSIONS {
+            let minor = v.minor;
+            let refused = [
+                ("dav_methods PUT bad;", "invalid value \"bad\"", 3),
+                ("dav_methods get;", "invalid value \"get\"", 3),
+                ("dav_access bad;", "invalid value \"bad\"", 3),
+                ("dav_access user:rw group:x;", "invalid value \"group:x\"", 3),
+                ("dav_access user:w;", "invalid value \"user:w\"", 3),
+                ("dav_access user:rw group:r all:r user:r;", "invalid number of arguments in \"dav_access\" directive", 3),
+                ("dav_access user:rw;\ndav_access group:r;", "\"dav_access\" directive is duplicate", 4),
+                ("create_full_put_path yes;", "invalid value \"yes\" in \"create_full_put_path\" directive, it must be \"on\" or \"off\"", 3),
+                ("create_full_put_path on;\ncreate_full_put_path off;", "\"create_full_put_path\" directive is duplicate", 4),
+                ("min_delete_depth two;", "\"min_delete_depth\" directive invalid number", 3),
+                ("min_delete_depth -1;", "\"min_delete_depth\" directive invalid number", 3),
+                ("min_delete_depth 1;\nmin_delete_depth 2;", "\"min_delete_depth\" directive is duplicate", 4),
+            ];
+            for (body, message, line) in refused {
+                assert_eq!(error(minor, body), Some(said(message, "/c/t.conf", line)), "{minor} {body}");
+            }
+            let fine = "dav_methods off;\ndav_methods PUT put Delete MKCOL copy MOVE;\ndav_access all:r;\ncreate_full_put_path ON;\nmin_delete_depth 0;\nserver {\ndav_access user:r group:rw;\nmin_delete_depth 2;\nlocation / {\ndav_methods off;\ncreate_full_put_path off;\n}\n}";
             assert_eq!(error(minor, fine), None, "{minor}");
         }
     }

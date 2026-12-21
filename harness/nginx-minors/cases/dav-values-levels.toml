@@ -1,0 +1,19 @@
+conf = '''
+events { }
+http {
+    dav_methods off;
+    dav_methods PUT put Delete MKCOL copy MOVE;
+    dav_access all:r;
+    create_full_put_path ON;
+    min_delete_depth 0;
+    server {
+        listen 8080;
+        dav_access user:r group:rw;
+        min_delete_depth 2;
+        location / {
+            dav_methods off;
+            create_full_put_path off;
+        }
+    }
+}
+'''

@@ -1,0 +1,9 @@
+conf = '''
+events { }
+http {
+    ssl_session_cache shared:foo;
+    server {
+        listen 8080;
+    }
+}
+'''
