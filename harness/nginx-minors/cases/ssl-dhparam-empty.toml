@@ -1,0 +1,15 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        ssl_dhparam /etc/nginx/case/ssl-dhparam-empty/dhparam.pem;
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/ssl-dhparam-empty/dhparam.pem" = '''
+'''
