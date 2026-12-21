@@ -726,18 +726,23 @@ pub struct Accepted {
 }
 
 pub fn check(main: &[Directive], prefix: &Path, host: &dyn Host, notes: Vec<crate::config::Note>) -> (Result<Checked, Refused>, Vec<crate::config::Note>) {
-    checked(accept(main, prefix, host, notes))
+    let (accepted, notes) = accept(main, prefix, host, notes);
+    if host.asks_system() { return checked((accepted, notes)) }
+    checked((open_file_limit(main, host, accepted), notes))
 }
 
 pub fn check_loading(main: &[Directive], prefix: &Path, host: &dyn Host, notes: Vec<crate::config::Note>, tls: journal::TlsLoader<'_>) -> (Result<Checked, Refused>, Vec<crate::config::Note>) {
     let (accepted, notes) = accept_in(main, prefix, host, notes, Some(tls));
+    checked((open_file_limit(main, host, accepted), notes))
+}
+
+fn open_file_limit(main: &[Directive], host: &dyn Host, accepted: Result<Accepted, Refused>) -> Result<Accepted, Refused> {
     let logged = main.iter().filter(|d| d.name == "error_log").any(|d| log_level(&d.args, &d.at).is_ok_and(|l| l.is_some_and(|l| l <= 3)));
-    let accepted = accepted.map(|mut a| {
+    accepted.map(|mut a| {
         let limit = host.open_files().filter(|_| logged);
         a.config.conflicts.extend(limit.and_then(|limit| analysis::open_files(a.config.connections, a.config.rlimit_nofile, limit)).map(|w| (String::new(), w)));
         a
-    });
-    checked((accepted, notes))
+    })
 }
 
 fn checked((accepted, notes): (Result<Accepted, Refused>, Vec<crate::config::Note>)) -> (Result<Checked, Refused>, Vec<crate::config::Note>) {

@@ -49,11 +49,12 @@ pub struct Script<'a, K: Kind> {
     pub moved: bool,
     pub proxied: bool,
     pub said: Option<Vec<String>>,
+    pub is_args: bool,
 }
 
 impl<'a, K: Scripted> Script<'a, K> {
     pub fn new(level: &'a LevelOf<K>, said: bool) -> Self {
-        Script { level, changed: false, moved: false, proxied: K::passes(level), said: said.then(Vec::new) }
+        Script { level, changed: false, moved: false, proxied: K::passes(level), said: said.then(Vec::new), is_args: false }
     }
 }
 
@@ -78,6 +79,7 @@ pub fn unknown(cond: &Condition, env: &impl Env) -> bool {
 pub fn run<'l, K: Scripted, E: At<'l, K>>(env: &mut E, ops: &'l [OpOf<K>], s: &mut Script<'l, K>, steps: &Steps) -> Stop<'l> {
     for op in ops {
         let rw = match op {
+            OpOf::Set(name, value) if s.is_args && crate::nginx_version::before("1.30") => { let v = stale_args(value, &*env); store(env, name, v); continue }
             OpOf::Set(name, value) => { assign(env, name, value); continue }
             OpOf::If(cond, body, level, written) => {
                 if unknown(cond, env) {
@@ -123,6 +125,7 @@ pub fn run<'l, K: Scripted, E: At<'l, K>>(env: &mut E, ops: &'l [OpOf<K>], s: &m
         captures.extend(rw.regex.names().enumerate().filter_map(|(i, name)| Some((name?.to_string(), at(i)))));
         env.set_captures(captures);
         let (new, new_args) = replacement(rw, &env.request_uri(), |p| render(&Template::new(vec![p.clone()]), &*env).text);
+        s.is_args |= new_args.is_some();
         let new = if rw.redirect { unescape_redirect(&new) } else { new };
         let old = env.args().get(1..).unwrap_or_default().to_string();
         let args = match new_args {
@@ -220,13 +223,30 @@ pub fn replacement(rw: &Rewrite, request_uri: &str, render: impl Fn(&Part) -> St
             },
             Part::Var(v) => {
                 let value = render(part);
-                let capture = matches!(v, Var::User(n) if n.bytes().all(|c| c.is_ascii_digit()));
+                let capture = is_capture(v);
                 if capture && quoted && (args.is_some() || rw.redirect) { escape_args(&value) } else { value }
             }
         };
         args.as_mut().unwrap_or(&mut uri).push_str(&value);
     }
     (uri, args)
+}
+
+fn is_capture(v: &Var) -> bool {
+    matches!(v, Var::User(n) if n.bytes().all(|c| c.is_ascii_digit()))
+}
+
+pub fn stale_args(t: &Template, env: &impl Env) -> Rendered {
+    let quoted = env.request_uri().split('?').next().unwrap_or_default().contains(['%', '+']);
+    let plain = render(t, env);
+    if !quoted || !plain.unknown.is_empty() || !t.0.iter().any(|p| matches!(p, Part::Var(v) if is_capture(v))) { return plain }
+    let escaped: String = t.0.iter().map(|p| {
+        let one = render(&Template::new(vec![p.clone()]), env).text;
+        if matches!(p, Part::Var(v) if is_capture(v)) { escape_args(&one) } else { one }
+    }).collect();
+    let mut b = bytes(&escaped);
+    b.truncate(bytes(&plain.text).len());
+    Rendered { text: text(&b), unknown: vec![] }
 }
 
 pub fn escape_args(s: &str) -> String {
@@ -583,5 +603,22 @@ mod tests {
         let (stop, _, said, ..) = ran("if ($uri ~ ^/(?<n>a)) { set $w $n; } return 200 $w$1;", "/ab", "/ab");
         assert!(stop.starts_with("Return(200, "));
         assert_eq!(said, ["if t:3 ($uri ~ ^/(?<n>a))", "return t:3 200 aa"]);
+    }
+
+    #[test]
+    fn a_capture_set_after_a_rewrite_with_args_is_escaped_and_cut_before_1_30() {
+        let script = "rewrite ^(.*) /new?c=1; set $v $1; set $w \"x$1y\";";
+        let value = |minor: &str, target: &str| crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find(minor).unwrap()), || {
+            let env = ran(script, &target.replace("%20", " "), target).1;
+            (env.set("v").cloned(), env.set("w").cloned())
+        });
+        let known = |s: &str| Some(Value::Known(bytes(s)));
+        assert_eq!(value("1.29", "/a+b"), (known("/a%2"), known("x/a%2B")));
+        assert_eq!(value("1.18", "/a%20b"), (known("/a%2"), known("x/a%20")));
+        assert_eq!(value("1.30", "/a+b"), (known("/a+b"), known("x/a+by")));
+        assert_eq!(value("1.31", "/a%20b"), (known("/a b"), known("x/a by")));
+        assert_eq!(value("1.29", "/ab"), (known("/ab"), known("x/aby")));
+        let plain = crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find("1.29").unwrap()), || ran("rewrite ^(.*) /new; set $v $1;", "/a+b", "/a+b").1.set("v").cloned());
+        assert_eq!(plain, known("/a+b"));
     }
 }
