@@ -1,0 +1,11 @@
+conf = '''
+worker_processes auto;
+events {
+    use epoll;
+}
+http {
+    server {
+        listen 8080;
+    }
+}
+'''

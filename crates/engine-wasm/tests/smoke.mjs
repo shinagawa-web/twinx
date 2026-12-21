@@ -63,7 +63,7 @@ assert.deepEqual(engine.parse({ "nginx.conf": "http {\n" }, "nginx.conf").error,
   line: 2,
 });
 
-const clean = { error: null, notes: [], warnings: [], ignored: [], conflicts: [], advice: [], start: [{ message: "start worker processes", file: null, line: null }], refused: false, wrapped: false };
+const clean = { error: null, notes: [], warnings: [], ignored: [], conflicts: [], advice: [], start: ["using the \"epoll\" event method", "nginx/1.30.6", "start worker processes", "start worker process <pid>"].map((message) => ({ message, file: null, line: null })), refused: false, wrapped: false };
 assert.deepEqual(engine.check({ "t.conf": "events { }\nhttp {\nproxy_timeout 1s;\n}" }, "t.conf"), {
   ...clean,
   error: { message: "\"proxy_timeout\" directive is not allowed here", file: "t.conf", line: 3 },

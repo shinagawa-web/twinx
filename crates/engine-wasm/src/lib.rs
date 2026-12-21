@@ -931,7 +931,7 @@ mod tests {
     use super::*;
 
     fn answer(error: &str, notes: &str, refused: bool) -> String {
-        let start = if refused { "" } else { r#"{"message":"start worker processes","file":null,"line":null}"# };
+        let start = if refused { "" } else { r#"{"message":"using the \"epoll\" event method","file":null,"line":null},{"message":"nginx/1.30.6","file":null,"line":null},{"message":"start worker processes","file":null,"line":null},{"message":"start worker process <pid>","file":null,"line":null}"# };
         format!(r#"{{"error":{error},"notes":[{notes}],"warnings":[],"ignored":[],"conflicts":[],"advice":[],"start":[{start}],"refused":{refused},"wrapped":false}}"#)
     }
 
@@ -1378,7 +1378,7 @@ mod tests {
             r#"{"error":null,"notes":[{"message":"host \"a.example\" not resolved","file":"t.conf","line":2},{"message":"host \"a.example\" not resolved","file":"t.conf","line":6}],"#,
             r#""warnings":[{"message":"the \"listen ... http2\" directive is deprecated, use the \"http2\" directive instead","file":"t.conf","line":2}],"#,
             r#""ignored":[{"message":"accept filters \"accept_filter=x\" are not supported on this platform, ignored","file":"t.conf","line":2}],"#,
-            r#""conflicts":[{"message":"conflicting server name \"n\" on a.example:80, ignored","file":null,"line":null}],"advice":[],"start":[{"message":"start worker processes","file":null,"line":null}],"refused":false,"wrapped":true}"#
+            r#""conflicts":[{"message":"conflicting server name \"n\" on a.example:80, ignored","file":null,"line":null}],"advice":[],"start":[{"message":"using the \"epoll\" event method","file":null,"line":null},{"message":"nginx/1.30.6","file":null,"line":null},{"message":"start worker processes","file":null,"line":null},{"message":"start worker process <pid>","file":null,"line":null}],"refused":false,"wrapped":true}"#
         ));
     }
 
