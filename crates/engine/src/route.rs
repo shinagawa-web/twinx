@@ -262,4 +262,24 @@ mod tests {
         assert_eq!(found(&format!("/{}b", "a".repeat(43))), "/");
         assert_eq!(found(&format!("/{long}b")), format!("/{long}"));
     }
+
+    #[test]
+    fn a_long_location_name_is_compared_on_its_cut_length_before_1_23() {
+        let (long, wrap) = (format!("/{}", "a".repeat(300)), format!("/{}", "w".repeat(256)));
+        let config = read(&format!("server {{\nlisten 127.0.0.1:80;\nlocation / {{ }}\nlocation {long} {{ }}\nlocation {long}/c {{ }}\n}}\nserver {{\nlisten 127.0.0.1:81;\nlocation / {{ }}\nlocation {wrap} {{ }}\n}}"));
+        for (minor, cut) in [("1.18", true), ("1.22", true), ("1.23", false), ("1.31", false)] {
+            let version = Some(crate::nginx_version::NginxVersion::find(minor).unwrap());
+            crate::nginx_version::with(version, || {
+                let found = |server: usize, uri: &str| search(&config.servers[server], uri, &Default::default()).0.0.to_string();
+                let a = |n: usize, rest: &str| found(0, &format!("/{}{rest}", "a".repeat(n)));
+                let short = if cut { long.as_str() } else { "/" };
+                assert_eq!([a(43, ""), a(43, "b"), a(44, ""), a(44, "b")], ["/", "/", short, short], "{minor}");
+                assert_eq!(a(300, "b"), long, "{minor}");
+                let child = format!("{long}/c");
+                assert_eq!(a(44, "/c"), if cut { child.as_str() } else { "/" }, "{minor}");
+                assert_eq!(a(300, "/c"), if cut { &long } else { &child }.as_str(), "{minor}");
+                assert_eq!(found(1, "/b"), if cut { wrap.as_str() } else { "/" }, "{minor}");
+            });
+        }
+    }
 }
