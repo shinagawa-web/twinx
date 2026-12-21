@@ -1,0 +1,21 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080 http2;
+        location / {
+            return 200 "returned";
+        }
+    }
+}
+'''
+
+[[request]]
+path = "/"
+version = "2"
+method = "CONNECT"
+
+[[request]]
+path = "/"
+version = "2"
+method = "GET"

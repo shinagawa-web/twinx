@@ -1,0 +1,16 @@
+conf = '''
+events { }
+mail {
+    auth_http 127.0.0.1:9000;
+    server {
+        listen 1993 ssl;
+        protocol imap;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        ssl_dhparam /etc/nginx/case/mail-ssl-dhparam-empty/dh.pem;
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/mail-ssl-dhparam-empty/dh.pem" = ''

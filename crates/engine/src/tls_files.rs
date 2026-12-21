@@ -835,4 +835,14 @@ pAQeBBx1uRWWZdmD43mWIEL2M00IGEuEUJUGoPzsSAsE
         assert_eq!(directory_at("1.25", Kind::Crl), "X509_LOOKUP_load_file(\"/c/d\") failed (SSL: error:05800088:x509 certificate routines::no certificate or crl found)");
         assert_eq!(directory_at("1.25", Kind::Stapling), new[8].1);
     }
+
+    #[test]
+    fn an_empty_dhparam_file_has_no_start_line_at_every_minor() {
+        for minor in ["1.18", "1.19", "1.20", "1.21", "1.22", "1.23", "1.24"] {
+            assert_eq!(read_at(minor, Kind::Dhparam, Some(b"")).unwrap_err(), "PEM_read_bio_DHparams(\"/c/f\") failed (SSL: error:0909006C:PEM routines:get_name:no start line:Expecting: DH PARAMETERS)");
+        }
+        for minor in ["1.25", "1.26", "1.27", "1.28", "1.29", "1.30", "1.31"] {
+            assert_eq!(read_at(minor, Kind::Dhparam, Some(b"")).unwrap_err(), "PEM_read_bio_DHparams(\"/c/f\") failed (SSL: error:0480006C:PEM routines::no start line:Expecting: DH PARAMETERS)");
+        }
+    }
 }

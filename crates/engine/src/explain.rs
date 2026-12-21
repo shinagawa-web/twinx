@@ -3,7 +3,7 @@ use core::net::IpAddr;
 use crate::addr::Socket;
 use crate::conf::{OpOf, ReadConfig, ReadLevel, ReadLocation, ReadServer};
 use crate::location::Match;
-use crate::request::{Head, authority, h2_header, parse};
+use crate::request::{Head, authority, h2_header, h2_hop, parse};
 use crate::route;
 use crate::server_name::ServerName;
 
@@ -49,6 +49,7 @@ pub struct Ask {
     pub host_header: bool,
     pub unix: Option<String>,
     pub files: Option<Vec<(String, bool)>>,
+    pub sni: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -90,12 +91,15 @@ pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>
     }
     let ask = &kept;
     let host_header = ask.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("host")).map(|(_, v)| v.as_str());
+    if h2 && let Err(status) = h2_hop(&ask.headers) { return Ok(Err(status)) }
     if h2 && let Err(status) = authority(ask.host_header.then_some(ask.authority.as_str()), host_header) { return Ok(Err(status)) }
     let head = head(ask);
     if let Err(status) = parse(to, head.as_bytes(), first, h2) { return Ok(Err(status)) }
     let steps = Default::default();
     let Ok(found) = route::named(config, on, host.as_deref(), &steps) else { return Ok(Err(500)) };
     let server = found.as_ref().map_or_else(|| route::default_server(config, on), |f| f.0);
+    let sni = ask.sni.as_deref().and_then(crate::request::valid_host).filter(|s| matches!(route::named(config, on, Some(s), &steps), Ok(Some(_))));
+    if sni.is_some_and(|s| host.as_deref().unwrap_or("") != s) && server.level.ssl_verify_client > 0 { return Ok(Err(421)) }
     let tried = std::cell::RefCell::new(Vec::new());
     let ((_, _, adds_slash), found_location, _, failed) = route::search_with(server, &uri, &steps, &|i, _| { tried.borrow_mut().push(i); Some(false) });
     if failed.is_some() { return Ok(Err(500)) }
@@ -206,7 +210,22 @@ mod tests {
     }
 
     fn ask(host: &str, method: &str, target: &str) -> Ask {
-        Ask { method: method.into(), host: host.into(), authority: host.into(), port: 80, target: target.into(), headers: Vec::new(), version: "HTTP/1.1".into(), host_header: true, unix: None, files: None }
+        Ask { method: method.into(), host: host.into(), authority: host.into(), port: 80, target: target.into(), headers: Vec::new(), version: "HTTP/1.1".into(), host_header: true, unix: None, files: None, sni: None }
+    }
+
+    #[test]
+    fn follows_nginx_on_sni_and_host() {
+        let a = accepted("server { listen 443 ssl default_server; server_name d; ssl_certificate c; ssl_certificate_key k; }\nserver { listen 443 ssl; server_name s; ssl_certificate c; ssl_certificate_key k; }\nserver { listen 443 ssl; server_name v; ssl_certificate c; ssl_certificate_key k; ssl_verify_client on; ssl_client_certificate ca; }");
+        let at = |sni: Option<&str>, host: &str| match choose(&a.config, &Ask { port: 443, sni: sni.map(Into::into), ..ask(host, "GET", "/") }).unwrap() { Ok(c) => c.server.at.clone(), Err(s) => s.to_string() };
+        assert_eq!(at(Some("s"), "s"), "t:4");
+        assert_eq!(at(Some("S."), "s"), "t:4");
+        assert_eq!(at(Some("v"), "v"), "t:5");
+        assert_eq!(at(Some("v"), "s"), "t:4");
+        assert_eq!(at(Some("v"), "x"), "t:3");
+        assert_eq!(at(Some("s"), "v"), "421");
+        assert_eq!(at(None, "v"), "t:5");
+        assert_eq!(at(Some("x"), "v"), "t:5");
+        assert_eq!(at(Some(""), "v"), "t:5");
     }
 
     #[test]
@@ -240,6 +259,23 @@ mod tests {
             assert_eq!(status(c, "1.31", &Ask { version: "HTTP/1.1".into(), ..h2("x_y") }), Ok(Ok("t:3".into())));
         }
         assert_eq!(status(&a, "1.31", &h2("x.y")), Ok(Ok("t:3".into())));
+    }
+
+    #[test]
+    fn http2_hop_by_hop_headers_give_400_from_1_31() {
+        let a = accepted("server { listen 80; server_name a; }");
+        let h2 = |method: &str, name: &str, value: &str| Ask { version: "HTTP/2.0".into(), headers: vec![(name.into(), value.into())], ..ask("a", method, "/") };
+        let status = |minor: &str, r: &Ask| crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find(minor).unwrap()), || choose(&a.config, r).unwrap().map(|c| c.server.at.clone()));
+        for minor in ["1.18", "1.30"] {
+            assert_eq!(status(minor, &h2("GET", "connection", "close")), Ok("t:3".into()), "{minor}");
+            assert_eq!(status(minor, &h2("GET", "te", "gzip")), Ok("t:3".into()), "{minor}");
+            assert_eq!(status(minor, &h2("TRACE", "upgrade", "h2c")), Err(405), "{minor}");
+        }
+        assert_eq!(status("1.31", &h2("GET", "connection", "close")), Err(400));
+        assert_eq!(status("1.31", &h2("GET", "te", "gzip")), Err(400));
+        assert_eq!(status("1.31", &h2("GET", "te", "trailers")), Ok("t:3".into()));
+        assert_eq!(status("1.31", &h2("TRACE", "upgrade", "h2c")), Err(400));
+        assert_eq!(status("1.31", &Ask { version: "HTTP/1.1".into(), ..h2("GET", "connection", "close") }), Ok("t:3".into()));
     }
 
     #[test]
