@@ -387,6 +387,20 @@ def twinx_answer(answer, conf, r):
         return "error " + answer["error"]["message"]
     if answer.get("status") is not None:
         return f"status {answer['status']}"
+    followed = answer.get("answer")
+    regex_name = ((answer.get("server") or {}).get("name") or "").startswith("~")
+    if followed is not None and followed["status"] == 200 and followed["text"] is not None and not regex_name:
+        return "body " + followed["text"]
+    if followed is not None and followed["status"] != 200:
+        status = followed["status"]
+        if status is None:
+            return f"static file in location {(answer.get('location') or {}).get('args')}"
+        if 300 <= status < 400 and followed.get("location") is not None:
+            to = followed["location"]
+            if to.startswith("/"):
+                to = f"http://{r.get('host', 'localhost')}:8080{to}"
+            return f"status {status} location {to}"
+        return f"status {status}"
     if (answer.get("location") or {}).get("adds_slash"):
         path, _, query = r["path"].partition("?")
         host = r.get("host", "localhost")

@@ -1,0 +1,29 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        location /loop/ {
+            rewrite ^/loop/(.*)$ /loop/x$1 last;
+        }
+        location /a/ {
+            rewrite ^/a/(.*)$ /b/$1 last;
+        }
+        location /b/ {
+            return 200 "b $uri";
+        }
+        location / {
+            return 200 "open";
+        }
+    }
+}
+'''
+
+[[request]]
+path = "/loop/y"
+
+[[request]]
+path = "/a/y"
+
+[[request]]
+path = "/y"

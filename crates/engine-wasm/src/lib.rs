@@ -907,6 +907,18 @@ mod tests {
     }
 
     #[test]
+    fn a_rewrite_last_loop_answers_500_and_break_stays_in_its_location() {
+        let conf = format!("{{\"m\":{}}}", quote("events { }\nhttp {\nserver {\nlisten 80;\nlocation /loop/ {\nrewrite ^/loop/(.*)$ /loop/x$1 last;\n}\nlocation /c/ {\nrewrite ^/c/(.*)$ /d/$1 break;\nreturn 403;\n}\nlocation /d/ {\nreturn 200 d;\n}\n}\n}\n"));
+        let ask = |path: &str| explain_json(&conf, "m", &format!(r#"{{"scheme":"http","host":"a","method":"GET","path":"{path}"}}"#));
+        let l = ask("/loop/y");
+        assert_eq!(l.matches("\"location /loop/\"").count(), 11, "{l}");
+        assert!(l.contains(r#""answer":{"status":500,"text":null,"location":null}"#), "{l}");
+        let c = ask("/c/z");
+        assert!(c.contains(r#""steps":["location /c/","rewrite m:9 /c/z -> /d/z (break)"],"answer":{"status":null,"text":null,"location":null}"#), "{c}");
+        assert!(c.contains(r#""args":["/c/"]"#), "{c}");
+    }
+
+    #[test]
     fn a_request_is_read_strictly() {
         let read = |json: &str| read_request(json).map(|a| (a.host, a.authority, a.port, a.headers.len()));
         assert_eq!(read(r#"{"scheme":"https","host":"::1","port":null,"method":"GET","path":"/","headers":null}"#), Ok(("[::1]".into(), "[::1]".into(), 443, 0)));
