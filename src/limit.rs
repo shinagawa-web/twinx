@@ -181,7 +181,7 @@ mod tests {
     fn zones_and_limits_are_read() {
         let block = [directive(&["$uri", "zone=limit_test_a:64k", "rate=2r/m"]), directive(&["$args", "zone=limit_test_b:64k", "rate=5r/s"])];
         let zones = build_zones(declare_plain(&block, &crate::vars::Names::default(), 32 << 10, &mut skip).unwrap());
-        let limit = |args: &[String], limits: &[ReqPlain]| req_plain(args, limits, |n| zones.iter().any(|z| z.name == n));
+        let limit = |args: &[String], limits: &[ReqPlain]| req_plain(args, limits);
         let rate = |p: &ReqPlain| built(std::slice::from_ref(p), &zones)[0].zone.rate;
         let a = limit(&["zone=limit_test_a".into(), "burst=3".into()], &[]).unwrap();
         assert_eq!((rate(&a), a.burst, a.delay), (33, 3000, 0));
@@ -189,7 +189,7 @@ mod tests {
         assert_eq!((rate(&b), b.delay), (5000, u64::MAX));
         assert_eq!(limit(&["zone=limit_test_a".into(), "delay=2".into()], &[]).unwrap().delay, 2000);
         assert_eq!(limit(&["zone=limit_test_a".into()], &[a]).unwrap_err(), "\"limit_req\" directive is duplicate");
-        assert_eq!(limit(&["zone=none".into()], &[]).unwrap_err(), "zero size shared memory zone \"none\"");
+        assert_eq!(limit(&["zone=none".into()], &[]).unwrap().zone, "none");
         assert_eq!(limit(&["zone=limit_test_a".into(), "burst=0".into()], &[]).unwrap_err(), "invalid burst value \"burst=0\"");
         assert_eq!(limit(&["zone=limit_test_a".into(), "x".into()], &[]).unwrap_err(), "invalid parameter \"x\"");
         assert_eq!(limit(&["burst=1".into()], &[]).unwrap_err(), "\"limit_req\" must have \"zone\" parameter");
@@ -205,11 +205,11 @@ mod tests {
     #[test]
     fn connections_are_counted_while_held() {
         let zones = filled(|record| declare_conn_plain(&[Directive { name: "limit_conn_zone".into(), args: vec!["$remote_addr".into(), "zone=conn_test:64k".into()], block: None, at: "t.conf:1".into(), end: "t.conf:1".into() }], &crate::vars::Names::default(), 32 << 10, record));
-        let plain = |args: [&str; 2], limits: &[ConnPlain]| conn_plain(&args.map(String::from), limits, |n| zones.iter().any(|z| z.name == n));
+        let plain = |args: [&str; 2], limits: &[ConnPlain]| conn_plain(&args.map(String::from), limits);
         let limit = [plain(["conn_test", "2"], &[]).unwrap()];
         assert_eq!(plain(["conn_test", "1"], &limit).unwrap_err(), "\"limit_conn\" directive is duplicate");
         assert_eq!(plain(["conn_test", "0"], &[]).unwrap_err(), "invalid number of connections \"0\"");
-        assert_eq!(plain(["none", "1"], &[]).unwrap_err(), "zero size shared memory zone \"none\"");
+        assert_eq!(plain(["none", "1"], &[]).unwrap().zone, "none");
         let bad = |arg: &str| declare_conn_plain(&[Directive { name: "limit_conn_zone".into(), args: vec!["$uri".into(), arg.into()], block: None, at: "t.conf:2".into(), end: "t.conf:2".into() }], &crate::vars::Names::default(), 32 << 10, &mut skip).unwrap_err();
         assert_eq!(bad("x=1"), "invalid parameter \"x=1\" in t.conf:2");
         assert_eq!(bad("zone=a:1k"), "zone \"zone=a:1k\" is too small in t.conf:2");
@@ -230,7 +230,7 @@ mod tests {
         let zone = |name: &str, key: &str| Directive { name: "limit_conn_zone".into(), args: vec![key.into(), format!("zone={name}:64k")], block: None, at: "t.conf:1".into(), end: "t.conf:1".into() };
         let zones: Vec<Arc<ConnZone<Vec<u8>>>> = filled(|record| declare_conn_plain_with(&[zone("conn_with_a", "x"), zone("conn_with_b", "")], 32 << 10, Kind::StreamConn, |k| Ok(k.as_bytes().to_vec()), record));
         assert_eq!(declare_conn_plain_with(&[zone("a", "x"), zone("a", "y")], 32 << 10, Kind::StreamConn, |k| Ok(k.to_string()), &mut skip).unwrap_err(), "limit_conn_zone \"a\" is already bound to key \"x\" in t.conf:1");
-        let limit = |args: [&str; 2]| built_conn(&[conn_plain(&args.map(String::from), &[], |n| zones.iter().any(|z| z.name == n)).unwrap()], &zones).remove(0);
+        let limit = |args: [&str; 2]| built_conn(&[conn_plain(&args.map(String::from), &[]).unwrap()], &zones).remove(0);
         let a = limit(["conn_with_a", "1"]);
         let empty = limit(["conn_with_b", "1"]);
         assert!(hold_with(std::slice::from_ref(&empty), |k| k.clone()).is_none());

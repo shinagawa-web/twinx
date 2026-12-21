@@ -55,7 +55,7 @@ impl Builder<'_> {
             self.upstream_names.insert(d.args[0].to_ascii_lowercase(), d.args[0].clone());
             self.upstreams.insert(d.args[0].clone(), plain);
         }
-        if let Some(name) = upstream_zones.iter().find(|(_, size)| **size == 0).map(|z| z.0) { return Err(format!("zero size shared memory zone \"{name}\"")) }
+        for (name, _) in upstream_zones.iter().filter(|(_, size)| **size == 0) { self.zero_zone(name) }
         for (group, zone) in remembering {
             let size = upstream_zones[&zone];
             self.record_upstream(super::upstream::Load::Resolve { group, zone, size });

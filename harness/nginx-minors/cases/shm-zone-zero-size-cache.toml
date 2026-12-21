@@ -1,0 +1,6 @@
+conf = '''
+events { }
+http {
+    proxy_cache c;
+}
+'''

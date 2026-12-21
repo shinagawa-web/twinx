@@ -514,13 +514,12 @@ fn stream_allow_and_limit_conn_are_inherited_by_servers_and_applied_as_before() 
     assert_eq!((c.stream[0].access.len(), c.stream[0].conn_limits.len()), (1, 1));
     let block = parse("limit_conn_zone $remote_addr zone=c:1m;", Path::new("t.conf")).unwrap();
     let zones = crate::limit::build_conn_zones(crate::limit::declare_conn_plain_with(&block, 0, crate::limit::Kind::StreamConn, |k| Ok(crate::stream_proxy::template_with(k, &[]).unwrap_or_default()), &mut |_: crate::limit::ZoneLoad| {}).unwrap());
-    let has = |n: &str| zones.iter().any(|z| z.name == n);
     let args = ["c".to_string(), "2".to_string()];
     let top = StreamLevel { access: vec![(crate::geo::net("127.0.0.1"), true)], conn_limits: vec![crate::limit::ConnPlain { zone: "c".into(), max: 2 }], ..StreamLevel::default() };
     let level = StreamLevel { ret: Some(vec![crate::stream_proxy::Piece::Text("a".into())]), ..top.clone() };
     let mut after = crate::stream_proxy::Server::default();
     crate::conf::stream_build::apply(level, &mut after, &zones);
-    let before = crate::stream_proxy::Server { access: vec![(crate::geo::net("127.0.0.1"), true)], conn_limits: crate::limit::built_conn(&[crate::limit::conn_plain(&args, &[], has).unwrap()], &zones), ret: Some(vec![crate::stream_proxy::Piece::Text("a".into())]), ..crate::stream_proxy::Server::default() };
+    let before = crate::stream_proxy::Server { access: vec![(crate::geo::net("127.0.0.1"), true)], conn_limits: crate::limit::built_conn(&[crate::limit::conn_plain(&args, &[]).unwrap()], &zones), ret: Some(vec![crate::stream_proxy::Piece::Text("a".into())]), ..crate::stream_proxy::Server::default() };
     assert_eq!(format!("{after:?}"), format!("{before:?}"));
 }
 
@@ -570,11 +569,9 @@ fn stream_certificates_with_variables_are_read_into_their_own_server() {
 fn stream_limit_conn_is_checked_against_zone_names() {
     use crate::conf::stream::stream_conn_plain;
     let strings = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-    let zones = strings(&["c", "d"]);
-    assert_eq!(stream_conn_plain(&[strings(&["c", "2"]), strings(&["d", "3"])], &zones).unwrap(), [crate::limit::ConnPlain { zone: "c".into(), max: 2 }, crate::limit::ConnPlain { zone: "d".into(), max: 3 }]);
-    assert_eq!(stream_conn_plain(&[strings(&["c", "1"]), strings(&["c", "2"])], &zones).unwrap_err(), "\"limit_conn\" directive is duplicate");
-    assert_eq!(stream_conn_plain(&[strings(&["e", "1"])], &zones).unwrap_err(), "zero size shared memory zone \"e\"");
-    assert_eq!(stream_conn_plain(&[strings(&["c", "0"])], &zones).unwrap_err(), "invalid number of connections \"0\"");
+    assert_eq!(stream_conn_plain(&[strings(&["c", "2"]), strings(&["d", "3"])]).unwrap(), [crate::limit::ConnPlain { zone: "c".into(), max: 2 }, crate::limit::ConnPlain { zone: "d".into(), max: 3 }]);
+    assert_eq!(stream_conn_plain(&[strings(&["c", "1"]), strings(&["c", "2"])]).unwrap_err(), "\"limit_conn\" directive is duplicate");
+    assert_eq!(stream_conn_plain(&[strings(&["c", "0"])]).unwrap_err(), "invalid number of connections \"0\"");
     assert!(build_text("stream { limit_conn_zone $remote_addr zone=c:1m; server { listen 9000; limit_conn x 1; return a; } }").unwrap_err().contains("zero size shared memory zone \"x\""));
     let c = build_text("stream { limit_conn_zone $remote_addr zone=c:1m; limit_conn c 1; server { listen 9000; return a; } server { listen 9001; limit_conn c 2; return a; } }").unwrap();
     assert!(Arc::ptr_eq(c.stream[0].conn_limits[0].zone(), c.stream[1].conn_limits[0].zone()));

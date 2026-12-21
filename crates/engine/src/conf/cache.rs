@@ -201,13 +201,16 @@ impl Builder<'_> {
     }
 
     pub fn unused_zones_check(&self) -> Result<(), String> {
+        if let Some(name) = self.zero_zones.first() { return Err(format!("zero size shared memory zone \"{name}\"")) }
         if self.zone_may_be_unread() {
             for UnknownZone { directive, name, at, .. } in &self.unknown_zones { self.note(at, format!("\"{directive}\" zone \"{name}\" is unknown")) }
             return Ok(())
         }
-        let Some(UnknownZone { name, at, .. }) = self.unknown_zones.first() else { return Ok(()) };
-        let message = format!("zero size shared memory zone \"{name}\"");
-        Err(if self.analysis { format!("{message} in {at}") } else { message })
+        self.unknown_zones.first().map_or(Ok(()), |z| Err(format!("zero size shared memory zone \"{}\"", z.name)))
+    }
+
+    pub fn zero_zone(&mut self, name: &str) {
+        if !self.zero_zones.iter().any(|z| z == name) { self.zero_zones.push(name.to_string()) }
     }
 
     pub fn cache_directive(&mut self, block: &[Directive], _i: usize, d: &Directive, ctx: u16, level: &mut ReadLevel, _p: &mut Pending) -> Result<bool, String> {

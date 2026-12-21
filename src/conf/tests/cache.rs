@@ -131,7 +131,7 @@ fn proxy_cache_zones() {
     }
     for text in ["http {\nproxy_cache Z;\n}", "http {\nproxy_cache Z;\nserver { proxy_cache off; } }"] {
         assert_eq!(build_text(text).unwrap_err(), "zero size shared memory zone \"Z\"");
-        assert_eq!(analyzed_text(text).0.unwrap_err(), "zero size shared memory zone \"Z\" in t.conf:2");
+        assert_eq!(analyzed_text(text).0.unwrap_err(), "zero size shared memory zone \"Z\"");
     }
     assert_eq!(build_text("http { proxy_cache_path c levels=1; }").unwrap_err(), "\"proxy_cache_path\" must have \"keys_zone\" parameter in t.conf:1");
 }

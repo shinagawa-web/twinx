@@ -307,9 +307,9 @@ impl Default for StreamLevel {
     }
 }
 
-pub fn stream_conn_plain<Z: AsRef<str>>(args: &[Vec<String>], zones: &[Z]) -> Result<Vec<crate::limit::ConnPlain>, String> {
+pub fn stream_conn_plain(args: &[Vec<String>]) -> Result<Vec<crate::limit::ConnPlain>, String> {
     args.iter().try_fold(Vec::new(), |mut limits, a| {
-        let limit = crate::limit::conn_plain(a, &limits, |n| zones.iter().any(|z| z.as_ref() == n))?;
+        let limit = crate::limit::conn_plain(a, &limits)?;
         limits.push(limit);
         Ok(limits)
     })
@@ -707,7 +707,7 @@ impl Builder<'_> {
             self.stream_group_names.insert(plain.name.to_ascii_lowercase(), plain.name.clone());
             self.stream_groups.push(plain);
         }
-        if let Some(name) = zones.iter().find(|(_, size)| **size == 0).map(|z| z.0) { return Err(format!("zero size shared memory zone \"{name}\"")) }
+        for (name, _) in zones.iter().filter(|(_, size)| **size == 0) { self.zero_zone(name) }
         let remembering: Vec<_> = self.stream_groups.iter().filter(|g| !g.resolving.is_empty()).filter_map(|g| g.zone.as_ref().map(|(zone, _)| GroupLoad::Resolve { group: g.name.clone(), zone: zone.clone(), size: zones[zone] })).collect();
         for load in remembering { self.record_stream_group(load) }
         let mut notes = self.notes();
@@ -1023,8 +1023,8 @@ impl Builder<'_> {
                 "limit_conn" => {
                     let l = conns.get_or_insert_default();
                     l.0.push(d.args.clone());
-                    let names: Vec<&str> = self.stream_conn_zones.iter().map(|z| z.name.as_str()).collect();
-                    l.1 = stream_conn_plain(&l.0, &names).map_err(at)?;
+                    l.1 = stream_conn_plain(&l.0).map_err(at)?;
+                    if let Some(c) = l.1.last().filter(|c| !self.stream_conn_zones.iter().any(|z| z.name == c.zone)) { let zone = c.zone.clone(); self.zero_zone(&zone) }
                 }
                 "open_log_file_cache" => p.open_log_file_cache = log_cache_params(&d.args).map_err(at)?.map(|params| (std::ptr::from_ref(d) as usize, params)),
                 "log_format" => {

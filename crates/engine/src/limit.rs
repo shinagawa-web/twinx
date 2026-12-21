@@ -105,20 +105,20 @@ fn sized(a: &str, zone: &str, min_size: u64) -> Result<(String, u64), String> {
     Some((name.to_string(), size)).filter(|_| size >= min_size).ok_or_else(|| format!("zone \"{a}\" is too small"))
 }
 
-pub fn conn_plain(args: &[String], limits: &[ConnPlain], has: impl Fn(&str) -> bool) -> Result<ConnPlain, String> {
-    let zone = Some(args[0].clone()).filter(|z| has(z.as_str())).ok_or_else(|| format!("zero size shared memory zone \"{}\"", args[0]))?;
+pub fn conn_plain(args: &[String], limits: &[ConnPlain]) -> Result<ConnPlain, String> {
+    let zone = args[0].clone();
     let max = args[1].parse::<u32>().ok().filter(|n| (1..65536).contains(n)).ok_or_else(|| format!("invalid number of connections \"{}\"", args[1]))?;
     if limits.iter().any(|l| l.zone == zone) { return Err("\"limit_conn\" directive is duplicate".into()) }
     Ok(ConnPlain { zone, max })
 }
 
-pub fn req_plain(args: &[String], limits: &[ReqPlain], has: impl Fn(&str) -> bool) -> Result<ReqPlain, String> {
+pub fn req_plain(args: &[String], limits: &[ReqPlain]) -> Result<ReqPlain, String> {
     let (mut zone, mut burst, mut delay) = (None, 0, 0);
     let number = |a: &str, v: &str, what: &str| v.parse::<u64>().ok().filter(|&n| n > 0 && n < u64::MAX / 1000).ok_or_else(|| format!("invalid {what} \"{a}\""));
     for a in args {
         let Some((key, value)) = a.split_once('=').filter(|(k, _)| ["zone", "burst", "delay"].contains(k)).or((a == "nodelay").then_some(("nodelay", ""))) else { return Err(format!("invalid parameter \"{a}\"")) };
         match key {
-            "zone" => zone = Some(Some(value.to_string()).filter(|z| has(z.as_str())).ok_or_else(|| format!("zero size shared memory zone \"{value}\""))?),
+            "zone" => zone = Some(value.to_string()),
             "burst" => burst = number(a, value, "burst value")? * 1000,
             "delay" => delay = number(a, value, "delay")? * 1000,
             _ => delay = u64::MAX,

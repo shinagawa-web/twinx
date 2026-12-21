@@ -1,0 +1,15 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        location /api/ {
+            limit_req zone=api burst=5 nodelay;
+        }
+    }
+    server {
+        listen 8081;
+        client_max_body_size abc;
+    }
+}
+'''

@@ -171,8 +171,8 @@ fn limit_req_and_limit_conn_are_built_from_their_plain_values() {
     let names = crate::vars::Names::default();
     let req_zones = crate::limit::declare_plain(&block, &names, 0, &mut |_: crate::limit::ZoneLoad| {}).unwrap();
     let conn_zones = crate::limit::declare_conn_plain(&block, &names, 0, &mut |_: crate::limit::ZoneLoad| {}).unwrap();
-    let req = Builder::plain_limit_req(&[strings(&["zone=a", "burst=5", "nodelay"]), strings(&["zone=b", "delay=2"])], &req_zones).unwrap();
-    let conn = Builder::plain_limit_conn(&[strings(&["c", "3"]), strings(&["d", "4"])], &conn_zones).unwrap();
+    let req = Builder::plain_limit_req(&[strings(&["zone=a", "burst=5", "nodelay"]), strings(&["zone=b", "delay=2"])]).unwrap();
+    let conn = Builder::plain_limit_conn(&[strings(&["c", "3"]), strings(&["d", "4"])]).unwrap();
     let (reqs, conns) = crate::conf::plain_build::build_limits((std::collections::HashMap::from([(7, req)]), std::collections::HashMap::from([(7, conn)])), &crate::limit::Zones { req: crate::limit::build_zones(req_zones), conn: crate::limit::build_conn_zones(conn_zones), ..Default::default() });
     assert_eq!(reqs[&7].iter().map(|l| l.zone().name.as_str()).collect::<Vec<_>>(), ["a", "b"]);
     let req_text = format!("{:?}", reqs[&7]);
@@ -221,14 +221,12 @@ fn limit_req_and_limit_conn_read_plain_values() {
     let req_zones = crate::limit::declare_plain(&block, &names, 0, &mut |_: crate::limit::ZoneLoad| {}).unwrap();
     let conn_zones = crate::limit::declare_conn_plain(&block, &names, 0, &mut |_: crate::limit::ZoneLoad| {}).unwrap();
     assert_eq!((req_zones[0].name.as_str(), conn_zones[0].name.as_str()), ("a", "c"));
-    let req = Builder::plain_limit_req(&[strings(&["zone=a", "burst=5", "nodelay"])], &req_zones).unwrap();
+    let req = Builder::plain_limit_req(&[strings(&["zone=a", "burst=5", "nodelay"])]).unwrap();
     assert_eq!(req, [crate::limit::ReqPlain { zone: "a".into(), burst: 5000, delay: u64::MAX }]);
-    let conn = Builder::plain_limit_conn(&[strings(&["c", "3"])], &conn_zones).unwrap();
+    let conn = Builder::plain_limit_conn(&[strings(&["c", "3"])]).unwrap();
     assert_eq!(conn, [crate::limit::ConnPlain { zone: "c".into(), max: 3 }]);
-    assert_eq!(Builder::plain_limit_req(&[strings(&["zone=a"]), strings(&["zone=a", "burst=2"])], &req_zones).unwrap_err(), "\"limit_req\" directive is duplicate");
-    assert_eq!(Builder::plain_limit_req(&[strings(&["zone=b"])], &req_zones).unwrap_err(), "zero size shared memory zone \"b\"");
-    assert_eq!(Builder::plain_limit_conn(&[strings(&["c", "1"]), strings(&["c", "2"])], &conn_zones).unwrap_err(), "\"limit_conn\" directive is duplicate");
-    assert_eq!(Builder::plain_limit_conn(&[strings(&["d", "1"])], &conn_zones).unwrap_err(), "zero size shared memory zone \"d\"");
+    assert_eq!(Builder::plain_limit_req(&[strings(&["zone=a"]), strings(&["zone=a", "burst=2"])]).unwrap_err(), "\"limit_req\" directive is duplicate");
+    assert_eq!(Builder::plain_limit_conn(&[strings(&["c", "1"]), strings(&["c", "2"])]).unwrap_err(), "\"limit_conn\" directive is duplicate");
 }
 
 #[test]
