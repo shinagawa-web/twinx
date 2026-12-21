@@ -707,7 +707,7 @@ fn answer(error: Option<&Said>, notes: &[Note], status: Option<u16>, chosen: &st
 const UNFOLLOWED: &str = "\"steps\":[],\"answer\":null";
 
 fn followed_json(c: &mut Chosen<'_>) -> String {
-    if c.adds_slash || c.status.is_some() || !c.server.level.script.is_empty() { return UNFOLLOWED.into() }
+    if c.adds_slash || c.status.is_some() { return UNFOLLOWED.into() }
     let server = c.server;
     let f = follow::follow(server, &mut c.asked, &Default::default());
     let name = |i: Option<usize>| i.map_or("none".to_string(), |i| server.locations[i].path.clone());
@@ -902,8 +902,9 @@ mod tests {
         assert!(ask("/r?z=1").contains(r#""answer":{"status":301,"text":null,"location":"/s?z=1"}"#));
         let i = ask("/i/");
         assert!(i.contains(r#""status":404,"#) && i.contains(r#""steps":[],"answer":null"#), "{i}");
-        let server_script = format!("{{\"m\":{}}}", quote("events { }\nhttp {\nserver {\nlisten 80;\nset $x 1;\nlocation / {\nreturn 200;\n}\n}\n}\n"));
-        assert!(explain_json(&server_script, "m", r#"{"scheme":"http","host":"a","method":"GET","path":"/"}"#).contains(r#""steps":[],"answer":null"#));
+        let server_script = format!("{{\"m\":{}}}", quote("events { }\nhttp {\nserver {\nlisten 80;\nset $x 1;\nrewrite ^/o(.*)$ /n$1;\nlocation /n {\nreturn 200 n$uri$x;\n}\n}\n}\n"));
+        let s = explain_json(&server_script, "m", r#"{"scheme":"http","host":"a","method":"GET","path":"/ox"}"#);
+        assert!(s.contains(r#""steps":["rewrite m:6 /ox -> /nx (no flag)","location /n","return m:8 200 n/nx1"],"answer":{"status":200,"text":"n/nx1","location":null}"#), "{s}");
     }
 
     #[test]

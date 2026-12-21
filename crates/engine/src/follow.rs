@@ -52,6 +52,18 @@ pub struct Followed<'l, K: Kind> {
 pub fn follow<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, steps: &Steps) -> Followed<'l, K> {
     let mut out = Followed { steps: Vec::new(), level: &server.level, answer: Answer::Status(500) };
     let mut changes = URI_CHANGES;
+    if !server.level.script.is_empty() {
+        env.enter(&server.level);
+        let mut s = Script { proxied: false, ..Script::new(&server.level, true) };
+        let stop = run(env, &server.level.script, &mut s, steps);
+        out.steps.extend(s.said.take().unwrap_or_default().into_iter().map(Step::Said));
+        match stop {
+            Stop::Return(code, text) => { out.answer = Answer::Return(code, text); return out }
+            Stop::Redirect(code, location) => { out.answer = Answer::Redirect(code, location); return out }
+            Stop::Fail => return out,
+            Stop::No | Stop::Yes => {}
+        }
+    }
     loop {
         let found = match relocated(server, env, steps) {
             Ok(found) => found,
@@ -60,6 +72,7 @@ pub fn follow<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut 
         out.steps.push(Step::Location(found));
         out.level = found.map_or(&server.level, |i| &server.locations[i].level);
         if out.level.internal && !env.internal() { out.answer = Answer::Status(404); return out }
+        if found.is_none() { out.answer = Answer::Location(None); return out }
         env.enter(out.level);
         let mut s = Script::new(out.level, true);
         let stop = run(env, &out.level.script, &mut s, steps);
@@ -151,6 +164,27 @@ mod tests {
         assert_eq!((answer.as_str(), steps), ("status 404", vec!["location /i/".to_string()]));
         let (answer, _, _) = followed("location /i/ { internal; return 200 i; } location /a { rewrite ^ /i/ last; }", "/a");
         assert_eq!(answer, "return 200 i");
+    }
+
+    #[test]
+    fn the_server_script_runs_once_before_the_search() {
+        let server = "set $s 1; rewrite ^/old/(.*)$ /new/$1; location /new/ { return 200 $uri$s; } location /old/ { return 200 old; } location /n { rewrite ^ /old/q last; }";
+        let (answer, steps, _) = followed(server, "/old/x");
+        assert_eq!(answer, "return 200 /new/x1");
+        assert_eq!(steps, ["rewrite t:3 /old/x -> /new/x (no flag)", "location /new/", "return t:3 200 /new/x1"]);
+        let (answer, _, _) = followed(server, "/n");
+        assert_eq!(answer, "return 200 old");
+    }
+
+    #[test]
+    fn a_server_if_or_return_ends_before_the_search_and_no_location_runs_no_script() {
+        let server = "if ($request_uri = /gone) { set $g 1; return 410; } rewrite ^/i/ /in/ last; location /in/ { internal; return 200 in; }";
+        let (answer, steps, _) = followed(server, "/gone");
+        assert_eq!((answer.as_str(), steps.len()), ("return 410 ", 2));
+        let (answer, _, _) = followed(server, "/i/");
+        assert_eq!(answer, "return 200 in");
+        let (answer, steps, _) = followed(server, "/x");
+        assert_eq!((answer.as_str(), steps), ("location -", vec!["location -".to_string()]));
     }
 
     #[test]
