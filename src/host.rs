@@ -66,7 +66,8 @@ impl Host for Os {
     }
 
     fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> {
-        std::net::ToSocketAddrs::to_socket_addrs(&(host, port)).map(Iterator::collect)
+        let addrs: Vec<_> = self.addrinfo(host).into_iter().map(|ip| std::net::SocketAddr::new(ip, port)).collect();
+        if addrs.is_empty() { Err(std::io::ErrorKind::NotFound.into()) } else { Ok(addrs) }
     }
 
     fn addrinfo(&self, name: &str) -> Vec<std::net::IpAddr> {
@@ -93,5 +94,19 @@ impl Host for Os {
 
     fn files(&self) -> &dyn crate::config::Files {
         &crate::disk::Disk
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_asks_getaddrinfo_as_nginx_does() {
+        assert_eq!(Os.resolve("127.0.0.1", 80).unwrap(), [std::net::SocketAddr::from(([127, 0, 0, 1], 80))]);
+        let local: Vec<_> = Os.addrinfo("localhost").into_iter().map(|ip| std::net::SocketAddr::new(ip, 82)).collect();
+        assert_eq!(Os.resolve("localhost", 82).unwrap(), local);
+        assert!(Os.resolve("a\0b", 80).is_err());
+        assert!(Os.resolve("no-such-host.invalid", 80).is_err());
     }
 }

@@ -693,3 +693,18 @@ fn check_as_root_looks_up_the_user_and_group_as_nginx_does() {
     assert_eq!(checked("user www;\nevents { }\n", &Accounts(true)), Ok(()));
     assert_eq!(checked("user deploybot;\nevents { }\n", &Accounts(false)), Ok(()));
 }
+
+#[test]
+fn http_listen_on_a_name_resolved_twice_is_refused_before_1_23() {
+    use crate::nginx_version::with;
+    let error = |minor: &str, listen: &str| with(at_minor(minor), || crate::report::check_loading(format!("events {{ }} http {{ server {{ listen {listen}; }} }}\n").as_bytes(), Path::new("t.conf"), &NO_FILES, &Resolving, &mut |_: ssl::Load| Ok(())).error.map(|e| e.message));
+    for minor in ["1.18", "1.20", "1.22"] {
+        assert_eq!(error(minor, "twice.example:8080"), Some("a duplicate listen 127.0.0.1:8080".into()), "{minor}");
+        assert_eq!(error(minor, "twice.example:8080 backlog=10"), Some("a duplicate listen 127.0.0.1:8080".into()), "{minor}");
+        assert_eq!(error(minor, "both.example:8080"), None, "{minor}");
+    }
+    for minor in ["1.23", "1.24"] {
+        assert_eq!(error(minor, "twice.example:8080"), None, "{minor}");
+        assert_eq!(error(minor, "twice.example:8080 backlog=10"), None, "{minor}");
+    }
+}
