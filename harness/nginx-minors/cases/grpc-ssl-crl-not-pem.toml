@@ -1,0 +1,19 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        location / {
+            grpc_pass grpcs://127.0.0.1:8443;
+            grpc_ssl_verify on;
+            grpc_ssl_trusted_certificate /certs/cert.pem;
+            grpc_ssl_crl /etc/nginx/case/grpc-ssl-crl-not-pem/crl.pem;
+        }
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/grpc-ssl-crl-not-pem/crl.pem" = '''
+not a crl
+'''
