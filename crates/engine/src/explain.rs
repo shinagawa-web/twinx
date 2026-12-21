@@ -259,6 +259,36 @@ mod tests {
     }
 
     #[test]
+    fn absolute_uri_host_takes_the_place_of_host_against_sni() {
+        let a = accepted("server { listen 443 ssl default_server; server_name d; ssl_certificate c; ssl_certificate_key k; }\nserver { listen 443 ssl; server_name s; ssl_certificate c; ssl_certificate_key k; }\nserver { listen 443 ssl; server_name v; ssl_certificate c; ssl_certificate_key k; ssl_verify_client on; ssl_client_certificate ca; }");
+        let at = |sni: &str, target: &str, host: &str| match choose(&a.config, &Ask { port: 443, sni: Some(sni.into()), ..ask(host, "GET", target) }).unwrap() { Ok(c) => c.server.at.clone(), Err(s) => s.to_string() };
+        assert_eq!(at("v", "http://v/", "s"), "t:5");
+        assert_eq!(at("v", "http://V./", "x"), "t:5");
+        assert_eq!(at("s", "http://v/", "s"), "421");
+        assert_eq!(at("v", "http://s/", "v"), "t:4");
+        assert_eq!(at("v", "http://x/", "v"), "t:3");
+        assert_eq!(at("s", "http://x/", "s"), "t:3");
+    }
+
+    #[test]
+    fn http10_without_host_rechooses_the_sni_server_by_the_empty_name() {
+        let conf = |default_verify: &str, empty: &str| accepted(&format!("server {{ listen 443 ssl default_server; server_name d; ssl_certificate c; ssl_certificate_key k;{default_verify} }}\nserver {{ listen 443 ssl; server_name s; ssl_certificate c; ssl_certificate_key k; }}\nserver {{ listen 443 ssl; server_name v; ssl_certificate c; ssl_certificate_key k; ssl_verify_client on; ssl_client_certificate ca; }}{empty}"));
+        let at = |a: &crate::conf::Accepted, sni: Option<&str>| match choose(&a.config, &Ask { port: 443, sni: sni.map(Into::into), version: "HTTP/1.0".into(), host_header: false, ..ask("", "GET", "/") }).unwrap() { Ok(c) => c.server.at.clone(), Err(s) => s.to_string() };
+        let plain = conf("", "");
+        assert_eq!(at(&plain, Some("v")), "t:3");
+        assert_eq!(at(&plain, Some("s")), "t:3");
+        assert_eq!(at(&plain, None), "t:3");
+        let verifying = conf(" ssl_verify_client on; ssl_client_certificate ca;", "");
+        assert_eq!(at(&verifying, Some("s")), "421");
+        assert_eq!(at(&verifying, Some("v")), "421");
+        assert_eq!(at(&verifying, None), "t:3");
+        assert_eq!(at(&verifying, Some("x")), "t:3");
+        let empty = conf(" ssl_verify_client on; ssl_client_certificate ca;", "\nserver { listen 443 ssl; server_name \"\"; ssl_certificate c; ssl_certificate_key k; }");
+        assert_eq!(at(&empty, Some("s")), "t:6");
+        assert_eq!(at(&empty, Some("v")), "t:6");
+    }
+
+    #[test]
     fn http2_authority_and_host_rules_follow_the_minor() {
         let a = accepted("server { listen 80 http2; server_name a; }\nserver { listen 80 default_server; server_name b; }");
         let h2 = |authority: bool, host: Option<&str>| Ask { version: "HTTP/2.0".into(), host_header: authority, headers: host.map(|h| vec![("Host".into(), h.into())]).unwrap_or_default(), ..ask("a", "GET", "/") };

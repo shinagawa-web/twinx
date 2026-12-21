@@ -40,12 +40,14 @@ ready() {
     exit 1
   done
 }
-for d in /cases/*/; do
-  [ "$(cat "${d}nginx-$1.rc")" = 0 ] || continue
-  log="${d}start-$1.log"
+m=$1
+shift
+for d in "$@"; do
+  [ "$(cat "${d}nginx-$m.rc")" = 0 ] || continue
+  log="${d}start-$m.log"
   rm -f "$log" "${d}"*.sock
   if [ -d "${d}root" ]; then cp -r --preserve=timestamps "${d}root/." /; fi
-  nginx -c "${d}nginx.conf" -g "error_log $log notice;" > "${d}start-$1.out" 2>&1 &
+  nginx -c "${d}nginx.conf" -g "error_log $log notice;" > "${d}start-$m.out" 2>&1 &
   launcher=$!
   how=timeout last=-1 still=0 seen=0 i=0
   while [ $i -lt 100 ]; do
@@ -67,7 +69,7 @@ for d in /cases/*/; do
     fi
     last=$size
   done
-  echo $how > "${d}start-$1.wait"
+  echo $how > "${d}start-$m.wait"
   nginx -c "${d}nginx.conf" -s stop > /dev/null 2>&1
   i=0
   while alive && [ $i -lt 100 ]; do sleep 0.05; i=$((i + 1)); done
@@ -85,6 +87,7 @@ REQUEST_KEYS = {"method", "path", "host", "headers", "version", "unix", "sni", "
 NETWORK = "twinx-minors"
 SUBNET = "172.30.0.0/24"
 ADDR = "172.30.0.10"
+SHARDS = 4
 VARIABLE = re.compile(r"\$(?:\{(\w+)\}|([1-9])|(\w+))")
 
 
@@ -497,12 +500,24 @@ def main():
         image = "nginx:" + tag.removeprefix("release-")
         cid = subprocess.run(["docker", "run", "-d", "--rm", "--network", NETWORK, "--ip", ADDR, "-v", f"{root}:/cases", "-v", f"{work / 'certs'}:/certs:ro", image, "sleep", "3600"],
                              check=True, capture_output=True, text=True).stdout.strip()
+        helpers = []
         try:
+            for _ in range(SHARDS - 1):
+                helpers.append(subprocess.run(["docker", "run", "-d", "--rm", "--network", NETWORK, "-v", f"{root}:/cases", "-v", f"{work / 'certs'}:/certs:ro", image, "sleep", "3600"],
+                                              check=True, capture_output=True, text=True).stdout.strip())
             ip = ADDR
             built = subprocess.run(["docker", "exec", cid, "sh", "-c", NGINX_VERSION], capture_output=True, text=True).stdout
             print(f"== nginx -V at {minor} ({image})\n{built.rstrip()}")
             subprocess.run(["docker", "exec", cid, "sh", "-c", NGINX_LOOP, "sh", minor], check=True)
-            subprocess.run(["docker", "exec", cid, "sh", "-c", START_LOOP, "sh", minor], check=True)
+            starting = [n for n in cases if (root / n / f"nginx-{minor}.rc").read_text().strip() == "0"]
+            shards = [[n for n in starting if ADDR in cases[n]["conf"]]] + [[] for _ in range(SHARDS - 1)]
+            for n in (n for n in starting if ADDR not in cases[n]["conf"]):
+                min(shards, key=len).append(n)
+            runs = [subprocess.Popen(["docker", "exec", c, "sh", "-c", START_LOOP, "sh", minor] + [f"/cases/{n}/" for n in shard])
+                    for c, shard in zip([cid] + helpers, shards)]
+            for run in runs:
+                if run.wait():
+                    raise subprocess.CalledProcessError(run.returncode, run.args[:4])
             waits = {}
             for name in cases:
                 report = start_report(root, name, minor)
@@ -577,7 +592,7 @@ def main():
                 subprocess.run(["docker", "exec", cid, "nginx", "-c", conf, "-s", "stop"], check=True, capture_output=True)
                 wait_port(ip, False)
         finally:
-            subprocess.run(["docker", "rm", "-f", cid], capture_output=True)
+            subprocess.run(["docker", "rm", "-f", cid, *helpers], capture_output=True)
     if beyond:
         print("\nDifferences beyond accept, refuse and the first message" + ("" if strict else " (reported, not failing; --strict fails on them)"))
         for kind in ("line", "message", "warnings"):
