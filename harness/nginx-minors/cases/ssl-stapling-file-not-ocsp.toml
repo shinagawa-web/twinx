@@ -1,0 +1,17 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        ssl_stapling on;
+        ssl_stapling_file /etc/nginx/case/ssl-stapling-file-not-ocsp/ocsp.der;
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/ssl-stapling-file-not-ocsp/ocsp.der" = '''
+not an OCSP response
+'''
