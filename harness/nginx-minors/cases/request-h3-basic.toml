@@ -1,0 +1,17 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080 quic reuseport;
+        listen 8080 ssl;
+        server_name localhost;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        return 200 "h3";
+    }
+}
+'''
+
+[[request]]
+path = "/"
+version = "3"

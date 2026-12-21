@@ -183,12 +183,14 @@ def load(path):
             sys.exit(f"{path.name}: mtime {name} must name a file of the case and be an integer")
     for r in data.get("request", []):
         unknown = set(r) - REQUEST_KEYS
-        if unknown or "path" not in r or r.get("version", "1.1") not in ("1.0", "1.1", "2"):
+        if unknown or "path" not in r or r.get("version", "1.1") not in ("1.0", "1.1", "2", "3"):
             sys.exit(f"{path.name}: a request needs path, may have {sorted(REQUEST_KEYS - {'path'})}; unknown keys {sorted(unknown)}")
         if "unix" in r and not (isinstance(r["unix"], str) and r["unix"].endswith(".sock") and "/" not in r["unix"]):
             sys.exit(f"{path.name}: unix must be a socket file name ending in .sock, made in the case directory")
-        if "sni" in r and not (isinstance(r["sni"], str) and r["sni"] and "unix" not in r and r.get("version") != "2"):
-            sys.exit(f"{path.name}: sni must be a non-empty server name, on a request without unix or version 2")
+        if "sni" in r and not (isinstance(r["sni"], str) and r["sni"] and "unix" not in r and r.get("version") not in ("2", "3")):
+            sys.exit(f"{path.name}: sni must be a non-empty server name, on a request without unix or version 2 or 3")
+        if r.get("version") == "3" and "unix" in r:
+            sys.exit(f"{path.name}: a version 3 request goes over UDP and cannot have unix")
     return data
 
 
@@ -292,6 +294,78 @@ def send_h2(ip, r):
     return f"status {status}"
 
 
+def send_h3(ip, r):
+    import asyncio
+    from aioquic.asyncio import connect as quic_connect
+    from aioquic.asyncio.protocol import QuicConnectionProtocol
+    from aioquic.h3.connection import H3_ALPN, H3Connection
+    from aioquic.h3.events import DataReceived, HeadersReceived
+    from aioquic.quic.configuration import QuicConfiguration
+    from aioquic.quic.events import ConnectionTerminated, StreamReset
+
+    class Client(QuicConnectionProtocol):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.h3 = H3Connection(self._quic)
+            self.status, self.body, self.done = None, b"", asyncio.Event()
+            self.ended = None
+
+        def quic_event_received(self, event):
+            if isinstance(event, StreamReset) and event.stream_id == 0:
+                self.ended = f"stream reset {event.error_code}"
+                self.done.set()
+            if isinstance(event, ConnectionTerminated):
+                self.ended = self.ended or f"connection closed {event.error_code}"
+                self.done.set()
+            for e in self.h3.handle_event(event):
+                if isinstance(e, HeadersReceived) and e.stream_id == 0 and self.status is None:
+                    self.status = int(dict(e.headers).get(b":status", b"0"))
+                if isinstance(e, DataReceived) and e.stream_id == 0:
+                    self.body += e.data
+                if isinstance(e, (HeadersReceived, DataReceived)) and e.stream_id == 0 and e.stream_ended:
+                    self.done.set()
+
+    async def run():
+        config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN, verify_mode=ssl.CERT_NONE, server_name=r.get("sni", "localhost"))
+        async with quic_connect(ip, 8080, configuration=config, create_protocol=Client, wait_connected=True) as client:
+            fields = [(b":method", r.get("method", "GET").encode()), (b":scheme", b"https"), (b":path", r["path"].encode("utf-8", "surrogateescape"))]
+            if r.get("host", "localhost") is not False:
+                fields.append((b":authority", r.get("host", "localhost").encode("utf-8", "surrogateescape")))
+            fields += [(n.lower().encode(), v.encode("utf-8", "surrogateescape")) for n, v in r.get("headers", {}).items()]
+            client.h3.send_headers(stream_id=client._quic.get_next_available_stream_id(), headers=fields, end_stream=True)
+            client.transmit()
+            try:
+                await asyncio.wait_for(client.done.wait(), 3)
+            except TimeoutError:
+                pass
+            return client.status, client.body, client.ended
+
+    try:
+        status, body, ended = asyncio.run(asyncio.wait_for(run(), 6))
+    except (TimeoutError, ConnectionError) as e:
+        return f"no answer over QUIC ({type(e).__name__})"
+    if status is None:
+        return ended or "no answer over QUIC"
+    if status == 200:
+        return "body " + body.decode("utf-8", "replace")
+    return f"status {status}"
+
+
+UDP_PROBE = "perl -MIO::Socket::INET -e '$s = IO::Socket::INET->new(LocalPort => 9999, Proto => \"udp\") or die; $s->recv($m, 64); open(F, \">/tmp/udp\"); print F $m' &"
+
+
+def udp_reaches(cid, ip):
+    subprocess.run(["docker", "exec", cid, "sh", "-c", "rm -f /tmp/udp; " + UDP_PROBE], check=True)
+    for _ in range(30):
+        time.sleep(0.1)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.sendto(b"twinx-udp", (ip, 9999))
+        got = subprocess.run(["docker", "exec", cid, "cat", "/tmp/udp"], capture_output=True, text=True).stdout
+        if got == "twinx-udp":
+            return True
+    return False
+
+
 def docroot_files(docroot):
     found = set()
     for name in docroot:
@@ -306,6 +380,10 @@ def docroot_files(docroot):
 def request_json(name, r, docroot=None):
     host = r.get("host", "localhost")
     files = {} if docroot is None else {"files": docroot}
+    if r.get("version") == "3":
+        headers = {**({} if host is False else {"Host": host}), **r.get("headers", {})}
+        return json.dumps({**files, "scheme": "https", "host": ADDR, "port": 8080, "method": r.get("method", "GET"), "path": r["path"], "headers": headers,
+                           "version": "HTTP/1.1", "host_header": host is not False, "sni": r.get("sni", "localhost")})
     if r.get("version") == "2":
         authority = {} if host is False else {"authority": host}
         return json.dumps({**files, "scheme": "http", "host": ADDR, "port": 8080, **authority, "method": r.get("method", "GET"), "path": r["path"],
@@ -508,6 +586,8 @@ def main():
             ip = ADDR
             built = subprocess.run(["docker", "exec", cid, "sh", "-c", NGINX_VERSION], capture_output=True, text=True).stdout
             print(f"== nginx -V at {minor} ({image})\n{built.rstrip()}")
+            if any(r.get("version") == "3" for data in cases.values() for r in data.get("request", [])):
+                print(f"== udp at {minor}: runner to {ip}:9999 {'reaches the container' if udp_reaches(cid, ip) else 'does not reach the container'}")
             subprocess.run(["docker", "exec", cid, "sh", "-c", NGINX_LOOP, "sh", minor], check=True)
             starting = [n for n in cases if (root / n / f"nginx-{minor}.rc").read_text().strip() == "0"]
             shards = [[n for n in starting if ADDR in cases[n]["conf"]]] + [[] for _ in range(SHARDS - 1)]
@@ -579,7 +659,7 @@ def main():
                                      check=True, capture_output=True, text=True).stdout
                 explained = [json.loads(line.split("\t", 1)[1]) for line in out.splitlines()]
                 for i, (r, answer) in enumerate(zip(requests, explained)):
-                    got = send_h2(ip, r) if r.get("version") == "2" else send(ip, request_bytes(r), root / name / r["unix"] if "unix" in r else None, r.get("sni"))
+                    got = send_h3(ip, r) if r.get("version") == "3" else send_h2(ip, r) if r.get("version") == "2" else send(ip, request_bytes(r), root / name / r["unix"] if "unix" in r else None, r.get("sni"))
                     said = twinx_answer(answer, data["conf"], r)
                     why = got != said
                     expected = minor in r.get("differs", [])
