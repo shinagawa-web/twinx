@@ -1091,7 +1091,7 @@ impl Builder<'_> {
         }
         if let Some(id) = p.proxy_tls.slot.filter(|_| ctx == SSRV) {
             let x = &p.proxy_tls;
-            let keyless = x.files.0.as_ref().filter(|c| !c.is_empty() && x.files.1.is_none()).map(|_| x.certificate.clone());
+            let keyless = x.files.0.as_ref().filter(|c| (!c.is_empty() && !x.certificate.is_empty() || (crate::nginx_version::since("1.21") && crate::nginx_version::before("1.23"))) && x.files.1.is_none()).map(|_| x.certificate.clone());
             let load = ssl::StreamClientLoad { commands: x.commands.clone(), protocols: x.protocols, fixed: fixed.clone(), keyless, password: x.files.2.clone(), verify: x.verify.clone(), ciphers: x.ciphers.clone(), reuse: x.reuse, server_name: x.server_name, analyzing: self.analysis && !self.loading };
             let [before, after] = self.stream_proxy_files(x, fixed, &load);
             for files in before.into_iter().flatten() { self.stream_tls_files(files) }

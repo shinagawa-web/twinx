@@ -499,6 +499,10 @@ mod tests {
         assert_eq!(checked_at("1.23", both_off).error, Some(said("\"ipv4\" and \"ipv6\" cannot both be \"off\"", "/c/t.conf", 3)));
         assert_eq!(checked_at("1.22", both_off).error, Some(said("host not found in resolver \"ipv4=off\"", "/c/t.conf", 3)));
         assert_eq!(checked_at("1.22", "events { }\nhttp {\nresolver ns.example.com;\n}\n").error, None);
+        let empty = "events { }\nhttp {\nserver {\nlocation / {\nproxy_pass https://127.0.0.1:1;\nproxy_ssl_certificate \"\";\n}\n}\n}\n";
+        assert!(checked_at("1.22", empty).error.is_some_and(|e| e.message == "no \"proxy_ssl_certificate_key\" is defined for certificate \"\""));
+        assert_eq!(checked_at("1.23", empty).error, None);
+        assert_eq!(checked_at("1.20", empty).error, None);
     }
 
     #[test]
