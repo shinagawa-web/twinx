@@ -241,6 +241,7 @@ fn wait_signal(set: &sigset_t) -> (c_int, pid_t) {
     }
 }
 
+const EVENT_METHOD: &str = "using the \"epoll\" event method";
 const CHANGEBIN_IGNORED: &str = "the changing binary signal is ignored: you should shutdown or terminate before either old or new binary's process";
 
 fn signal_name(sig: c_int) -> &'static str {
@@ -346,6 +347,7 @@ fn run(a: &Args) -> Result<(), String> {
     if let Some(i) = &inherited { h3::inherit(&i.datagram); stream_udp::inherit(&i.datagram) }
     let mut listeners = bind(&config, inherited.as_ref().map_or(&[][..], |i| &i.stream), true)?;
     open_files(&config, true);
+    log(&config.notice_logs, "notice", EVENT_METHOD);
     bpf::build(&config, &h3::sockets()).map_err(|(level, msg)| {
         report(level, &msg, Some(&a.prefix.join(&a.error_log)));
         "ngx_quic_bpf_module failed to initialize, check limits".to_string()
@@ -425,6 +427,7 @@ fn run(a: &Args) -> Result<(), String> {
             Arc::new(c)
         }).and_then(|c| Ok((c.clone(), bind(&c, &listeners, false)?))).map_err(|e| emerg(&e, Some(&a.prefix.join(&a.error_log)))) else { continue };
         open_files(&new, false);
+        log(&new.notice_logs, "notice", EVENT_METHOD);
         if let Err((level, msg)) = guarded("grouping the QUIC sockets", || Ok(bpf::build(&new, &h3::sockets()))).unwrap_or_else(|e| Err(("emerg", e))) {
             log(if level == "emerg" { &new.emerg_logs } else { &new.alert_logs }, level, &msg);
             log(&new.emerg_logs, "emerg", bpf::RELOAD_FAILED);
@@ -648,6 +651,7 @@ fn reconfigure(a: &Args, config: &conf::Config, listeners: &[http::Listener], ke
         Err(e) => return log(&config.emerg_logs, "emerg", &e),
     };
     open_files(&new, false);
+    log(&new.notice_logs, "notice", EVENT_METHOD);
     http::retire(new.connections);
     let open: std::collections::HashSet<SocketAddr> = listeners.iter().map(|l| l.1).chain(kept.iter().filter_map(|k| k.local_addr().ok())).collect();
     let fresh: Vec<SocketAddr> = new.servers.iter().flat_map(|s| &s.sockets).filter(|s| !s.1 && !crate::unix::is(&s.0)).map(|s| s.0).filter(|s| !open.contains(s)).collect();
@@ -1016,6 +1020,23 @@ mod tests {
         let list = ["-p", dir.to_str().unwrap(), "-c", "t.conf", "-e", "error.log"].map(String::from);
         run(&args(&list).unwrap()).unwrap();
         true
+    }
+
+    #[test]
+    fn the_event_method_is_noticed_at_start_and_on_each_reload() {
+        if served() { return }
+        for mode in ["on", "off"] {
+            let mut s = Served::start("the_event_method_is_noticed_at_start_and_on_each_reload", mode, std::process::Stdio::null());
+            let first = s.log().lines().find(|l| l.contains("[notice]")).unwrap_or_default().to_string();
+            assert!(first.ends_with(&format!(" [notice] {}#0: using the \"epoll\" event method", s.pid())), "{mode}: {}", s.log());
+            assert!(s.log().find(EVENT_METHOD) < s.log().find(http::NAME), "{mode}: {}", s.log());
+            s.reload("", "error.log", "return 200 two;");
+            s.until("reloaded", |s| s.logged(EVENT_METHOD) == 2);
+            let log = s.log();
+            let again = log.rfind(EVENT_METHOD).unwrap();
+            assert!(log.rfind("reconfiguring").is_some_and(|r| r < again), "{mode}: {log}");
+            s.stop();
+        }
     }
 
     #[test]

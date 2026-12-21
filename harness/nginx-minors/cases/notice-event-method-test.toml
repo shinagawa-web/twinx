@@ -1,0 +1,11 @@
+conf = '''
+error_log stderr notice;
+events {
+    use epoll;
+}
+http {
+    server {
+        listen 8080;
+    }
+}
+'''
