@@ -4,8 +4,9 @@ use crate::conf::{LevelOf, Match, ServerOf};
 use crate::location::Fallback;
 use crate::pattern::Failed;
 use crate::route;
-use crate::script::{At, Env, Script, Scripted, Stop, run};
-use crate::vars::Template;
+use crate::map::{Map, Picked};
+use crate::script::{At, Env, Script, Scripted, Stop, Value, run};
+use crate::vars::{Part, Template, Var, bytes, text};
 
 pub const URI_CHANGES: usize = 11;
 
@@ -53,7 +54,8 @@ pub struct Followed<'l, K: Kind> {
 pub fn follow<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, steps: &Steps) -> Followed<'l, K> {
     let mut out = Followed { steps: Vec::new(), level: &server.level, answer: Answer::Status(500) };
     let mut changes = URI_CHANGES;
-    if server_script(server, env, steps, &mut out) { return out }
+    let mut valid = true;
+    if server_script(server, env, steps, &mut out, &mut valid) { return out }
     let mut named = None;
     loop {
         let found = match named.take() {
@@ -72,6 +74,7 @@ pub fn follow<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut 
         let stop = run(env, &out.level.script, &mut s, steps);
         out.steps.extend(s.said.take().unwrap_or_default().into_iter().map(Step::Said));
         out.level = s.level;
+        valid &= !s.moved || s.changed;
         out.answer = match stop {
             Stop::Return(code, text) => Answer::Return(code, text),
             Stop::Redirect(code, location) => Answer::Redirect(code, location),
@@ -85,7 +88,12 @@ pub fn follow<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut 
                 }
                 continue
             }
-            Stop::No | Stop::Yes => match tried(out.level, env) {
+            Stop::No | Stop::Yes => match tried(out.level, env, valid, steps) {
+                Some(Tried::Rewritten) => {
+                    let name = found.map_or("", |i| server.locations[i].path.as_str());
+                    env.log("alert", &format!("\"alias\" cannot be used in location \"{name}\" where URI was rewritten"));
+                    Answer::Status(500)
+                }
                 Some(Tried::Status(code)) => Answer::Status(code),
                 Some(Tried::Uri(said, name)) if name.starts_with('@') => {
                     out.steps.push(Step::Said(said));
@@ -114,7 +122,8 @@ pub fn follow<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut 
                     let path = uri.split_once('?').map_or(uri.as_str(), |(p, _)| p).to_string();
                     env.redirect(path, uri);
                     env.set_internal();
-                    if server_script(server, env, steps, &mut out) { return out }
+                    valid = true;
+                    if server_script(server, env, steps, &mut out, &mut valid) { return out }
                     continue
                 }
                 None => Answer::Location(found),
@@ -124,12 +133,13 @@ pub fn follow<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut 
     }
 }
 
-fn server_script<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, steps: &Steps, out: &mut Followed<'l, K>) -> bool {
+fn server_script<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, steps: &Steps, out: &mut Followed<'l, K>, valid: &mut bool) -> bool {
     if server.level.script.is_empty() { return false }
     env.enter(&server.level);
     let mut s = Script { proxied: false, ..Script::new(&server.level, true) };
     let stop = run(env, &server.level.script, &mut s, steps);
     out.steps.extend(s.said.take().unwrap_or_default().into_iter().map(Step::Said));
+    *valid &= !s.moved || s.changed;
     match stop {
         Stop::Return(code, text) => { out.answer = Answer::Return(code, text); true }
         Stop::Redirect(code, location) => { out.answer = Answer::Redirect(code, location); true }
@@ -141,21 +151,61 @@ fn server_script<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &m
 enum Tried {
     Status(u16),
     Uri(String, String),
+    Rewritten,
 }
 
-fn tried<K: Kind>(level: &LevelOf<K>, env: &impl Env) -> Option<Tried> {
+fn tried<K: Kind>(level: &LevelOf<K>, env: &mut impl Env, valid: bool, steps: &Steps) -> Option<Tried> {
     let tf = level.try_files.as_deref()?;
+    if level.alias.is_some() && !valid { return Some(Tried::Rewritten) }
     env.file("/", 'e')?;
-    let render = |t: &Template| crate::script::render(t, env).text;
-    let is_dir = |p: &std::path::Path| { let p = p.to_str()?; env.file(p, 'e')?.then(|| env.file(p, 'd')).flatten() };
-    if crate::try_files::tried(tf, level, &env.uri(), render, is_dir).is_some() { return None }
+    let mut maps = Vec::new();
+    for (t, wants_dir) in &tf.files {
+        let (opened, _) = name(t, level, env, &mut maps, steps);
+        let dir = crate::try_files::dir(level, |t| crate::script::render(t, env).text);
+        let path = format!("{}{opened}", dir.display());
+        if env.file(&path, 'e')? && env.file(&path, 'd')? == *wants_dir { return None }
+    }
     Some(match &tf.fallback {
         Fallback::Status(code) => Tried::Status(*code),
         Fallback::Uri(t) => {
-            let uri = crate::try_files::name(t, render);
+            let (_, uri) = name(t, level, env, &mut maps, steps);
             Tried::Uri(format!("try_files {} {} -> {uri} (fallback)", tf.at, tf.written), uri)
         }
     })
+}
+
+type Maps = Vec<(*const Map, Value)>;
+
+fn name<K: Kind>(t: &Template, level: &LevelOf<K>, env: &mut impl Env, maps: &mut Maps, steps: &Steps) -> (String, String) {
+    let measured = bytes(&evaluated(t, env, maps, true, steps)).len();
+    let name = evaluated(t, env, maps, false, steps);
+    let alias = level.alias.as_ref().and(level.alias_len).filter(|_| t.0.iter().any(|p| matches!(p, Part::Var(_))));
+    crate::try_files::unaliased(&name, measured, alias, &env.uri())
+}
+
+fn evaluated(t: &Template, env: &mut impl Env, maps: &mut Maps, flush: bool, steps: &Steps) -> String {
+    let mut out = String::new();
+    for part in &t.0 {
+        let value = match part {
+            Part::Text(s) => { out.push_str(s); continue }
+            Part::Var(Var::Map(slot)) => slot.0.get().map_or(Value::Unknown, |map| mapped(map, env, maps, flush, steps)),
+            Part::Var(var) => env.value(var),
+        };
+        if let Value::Known(b) = value { out.push_str(&text(&b)) }
+    }
+    out
+}
+
+fn mapped(map: &Map, env: &mut impl Env, maps: &mut Maps, flush: bool, steps: &Steps) -> Value {
+    let key = std::ptr::from_ref(map);
+    if flush && map.volatile { maps.retain(|m| m.0 != key) }
+    if let Some(m) = maps.iter().find(|m| m.0 == key) { return m.1.clone() }
+    let value = crate::map::evaluate(map, env, steps);
+    if let Picked::Found(_, captures) = crate::map::pick(map, env, steps, &mut |_| {}) && !captures.is_empty() {
+        env.set_captures(captures.into_iter().map(|(name, value)| (name, bytes(&value))).collect());
+    }
+    maps.push((key, value.clone()));
+    value
 }
 
 #[cfg(test)]
@@ -164,8 +214,12 @@ mod tests {
     use crate::script::Asked;
 
     fn config(locations: &str) -> crate::conf::ReadConfig {
+        read(&format!("events {{ }}\nhttp {{\nserver {{ listen 80; {locations} }}\n}}"))
+    }
+
+    fn read(main: &str) -> crate::conf::ReadConfig {
         let path = std::path::Path::new("t");
-        let main = crate::config::parse(&format!("events {{ }}\nhttp {{\nserver {{ listen 80; {locations} }}\n}}"), path, &crate::config::tests::Mem(Vec::new())).unwrap();
+        let main = crate::config::parse(main, path, &crate::config::tests::Mem(Vec::new())).unwrap();
         crate::conf::accept(&main, std::path::Path::new("/p"), &crate::conf::tests::Literals, Vec::new()).0.unwrap().config
     }
 
@@ -174,7 +228,10 @@ mod tests {
     }
 
     fn followed_with(locations: &str, target: &str, files: Option<&[(&str, bool)]>) -> (String, Vec<String>, Asked) {
-        let config = config(locations);
+        followed_in(&config(locations), target, files)
+    }
+
+    fn followed_in(config: &crate::conf::ReadConfig, target: &str, files: Option<&[(&str, bool)]>) -> (String, Vec<String>, Asked) {
         let server = &config.servers[0];
         let uri = target.split('?').next().unwrap_or_default();
         let files = files.map(|f| f.iter().map(|(p, d)| (p.to_string(), *d)).collect());
@@ -322,5 +379,52 @@ mod tests {
         let (answer, steps, env) = followed_with("location / { try_files /none @n; } location @n { try_files /none @n; }", "/x", Some(&[]));
         assert_eq!((answer.as_str(), steps.iter().filter(|s| s.starts_with("location")).count()), ("status 500", 11));
         assert_eq!(env.logged.last().map(|l| l.1.as_str()), Some("rewrite or internal redirection cycle while redirect to named location \"@n\""));
+    }
+
+    fn at(minor: &str, locations: &str, target: &str, files: &[(&str, bool)]) -> String {
+        let version = crate::nginx_version::NginxVersion::find(minor).unwrap();
+        crate::nginx_version::with(Some(version), || {
+            let main = format!("events {{ }}\nhttp {{\nmap $uri $grow {{ ~^/./(.*)$ \"\"; }}\nserver {{ listen 80; {locations} }}\n}}");
+            followed_in(&read(&main), target, Some(files)).0
+        })
+    }
+
+    #[test]
+    fn a_try_files_name_that_grows_under_an_alias_is_whole_from_1_31() {
+        let conf = "location /l/ { alias /w/; try_files /l/$1$grow =404; } location /m/ { alias /w/; try_files /none /m//fb/$1$grow; } location /s/ { root /w; try_files /none /fb/$1$grow; } location /fb/ { return 200 $uri; }";
+        let files = [("/w/file", false)];
+        for minor in ["1.18", "1.29", "1.30"] {
+            assert_eq!(at(minor, conf, "/l/file", &files), "status 404", "{minor}");
+            assert_eq!(at(minor, conf, "/m/abcdef", &files), "return 200 /fb/ab/abc", "{minor}");
+            assert_eq!(at(minor, conf, "/s/abcdef", &files), "return 200 /fb/abcdef", "{minor}");
+        }
+        assert_eq!(at("1.31", conf, "/l/file", &files), "location /l/");
+        assert_eq!(at("1.31", conf, "/m/abcdef", &files), "return 200 /fb/abcdef");
+        assert_eq!(at("1.31", conf, "/s/abcdef", &files), "return 200 /fb/abcdef");
+    }
+
+    #[test]
+    fn an_alias_prefix_is_cut_only_from_names_with_variables() {
+        let conf = "location /u/ { alias /w/; try_files $uri /u//fb$uri; } location /p/ { alias /w/; try_files /p/file /q; } location /fb/ { return 200 $uri; } location /q { return 200 q; }";
+        for minor in ["1.29", "1.30", "1.31"] {
+            assert_eq!(at(minor, conf, "/u/file", &[("/w/file", false)]), "location /u/");
+            assert_eq!(at(minor, conf, "/u/no", &[("/w/file", false)]), "return 200 /fb/u/no");
+            assert_eq!(at(minor, conf, "/p/x", &[("/w/file", false)]), "return 200 q");
+        }
+    }
+
+    #[test]
+    fn try_files_under_an_alias_answers_500_after_a_rewrite_with_break() {
+        let conf = "rewrite ^/z/(.*)$ /l/$1 break; rewrite ^/y/(.*)$ /l/$1; location /l/ { alias /w/; try_files $uri =404; } location /c/ { alias /w/; rewrite ^/c/(.*)$ /b/$1 break; try_files /none =410; } location /r/ { root /w; rewrite ^/r/(.*)$ /$1 break; try_files $uri =410; } location /i/ { rewrite ^ /none break; try_files /none /l/file; }";
+        let files = [("/w/file", false)];
+        for minor in ["1.18", "1.30", "1.31"] {
+            assert_eq!(at(minor, conf, "/z/file", &files), "status 500");
+            assert_eq!(at(minor, conf, "/y/file", &files), "location /l/");
+            assert_eq!(at(minor, conf, "/c/x", &files), "status 500");
+            assert_eq!(at(minor, conf, "/r/file", &files), "location /r/");
+            assert_eq!(at(minor, conf, "/i/x", &files), "location /l/");
+        }
+        let (_, _, env) = followed("location /c/ { alias /w/; rewrite ^ /b break; try_files /none =410; }", "/c/x");
+        assert_eq!(env.logged, [("alert".to_string(), "\"alias\" cannot be used in location \"/c/\" where URI was rewritten".to_string())]);
     }
 }

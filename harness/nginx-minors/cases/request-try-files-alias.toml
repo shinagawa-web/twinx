@@ -1,0 +1,70 @@
+conf = '''
+events { }
+http {
+    map $uri $grow {
+        ~^/./(.*)$ "";
+    }
+    server {
+        listen 8080;
+        rewrite ^/z/(.*)$ /l/$1 break;
+        location /l/ {
+            alias /srv/www/;
+            try_files /l/$1$grow /gone;
+        }
+        location /m/ {
+            alias /srv/www/;
+            try_files /none /m//fb/$1$grow;
+        }
+        location /s/ {
+            root /srv/www;
+            try_files /none /fb/$1$grow;
+        }
+        location /u/ {
+            alias /srv/www/;
+            try_files $uri /u//fb/u;
+        }
+        location /p/ {
+            alias /srv/www/;
+            try_files /p/file /q;
+        }
+        location /c/ {
+            alias /srv/www/;
+            rewrite ^/c/(.*)$ /b/$1 break;
+            try_files /none /fb/c;
+        }
+        location /fb/ {
+            return 200 "fb $uri";
+        }
+        location / {
+            return 200 "rest $uri";
+        }
+    }
+}
+'''
+
+[docroot]
+"/srv/www/file" = "file"
+
+[[request]]
+path = "/l/none"
+
+[[request]]
+path = "/m/abcdef"
+
+[[request]]
+path = "/m/abcdefgh?q=1"
+
+[[request]]
+path = "/s/abcdef"
+
+[[request]]
+path = "/u/no"
+
+[[request]]
+path = "/p/x"
+
+[[request]]
+path = "/c/x"
+
+[[request]]
+path = "/z/file"

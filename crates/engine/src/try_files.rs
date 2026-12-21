@@ -34,6 +34,19 @@ pub fn tried<K: Kind>(tf: &TryFiles, level: &LevelOf<K>, uri: &str, render: impl
     })
 }
 
+pub fn unaliased(name: &str, measured: usize, alias: Option<usize>, uri: &str) -> (String, String) {
+    let whole = || (name.to_string(), name.to_string());
+    let (Some(n), mut buf) = (alias, crate::vars::bytes(name)) else { return whole() };
+    if !crate::vars::bytes(uri).get(..n).is_some_and(|p| buf.starts_with(p)) { return whole() }
+    let len = if crate::nginx_version::since("1.31") { buf.len() } else { measured };
+    let sent = buf.len() - n;
+    buf.push(0);
+    let end = (len + 1).clamp(n, buf.len());
+    buf.copy_within(n..end, 0);
+    let opened = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    (crate::vars::text(&buf[..opened]), crate::vars::text(&buf[..sent]))
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
@@ -76,5 +89,19 @@ mod tests {
         let calls = Cell::new(0);
         let t = Template::parse("/n").unwrap();
         assert_eq!(name(&t, |_| { calls.set(calls.get() + 1); format!("/{}", calls.get()) }), "/2");
+    }
+
+    #[test]
+    fn a_name_longer_than_measured_is_moved_whole_from_1_31() {
+        let at = |minor: &str, name: &str, measured| crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find(minor).unwrap()), || unaliased(name, measured, Some(3), "/l/x"));
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(at("1.30", "/l/file", 3), pair("fl/file", "fl/f"));
+        assert_eq!(at("1.29", "/l//fb/abcdef", 7), pair("/fb/ab/abcdef", "/fb/ab/abc"));
+        for minor in ["1.18", "1.30", "1.31"] {
+            assert_eq!(at(minor, "/l/file", 7), pair("file", "file"));
+            assert_eq!(at(minor, "/l/file", 9), pair("file", "file"));
+            assert_eq!(at(minor, "/m/file", 3), pair("/m/file", "/m/file"));
+        }
+        assert_eq!(at("1.31", "/l/file", 3), pair("file", "file"));
     }
 }
