@@ -284,6 +284,18 @@ fn stream_servers_pass_connections_on() {
 }
 
 #[test]
+fn stream_pass_without_port_or_address_is_refused_as_nginx_refuses_it() {
+    let err = |a: &str| build_text(&format!("stream {{ server {{ listen 127.0.0.1:9000; pass {a}; }} }}")).unwrap_err();
+    for a in ["127.0.0.1", "[::1]", "0.0.0.0"] {
+        assert_eq!(err(a), "\"pass\" directive has no port in t.conf:1", "{a}");
+    }
+    for a in ["localhost", "db.example:5432", "9000", "255.255.255.255:9000", "127.0.0.01x:1"] {
+        assert_eq!(err(a), "\"pass\" directive has no addresses in t.conf:1", "{a}");
+    }
+    assert!(build_text("stream { server { listen 127.0.0.1:9000; pass [::1]:9001; } }").is_ok());
+}
+
+#[test]
 fn stream_servers_share_addresses_by_name_and_pass_connections_to_listening_ports() {
     let c = build_text("stream { ssl_preread on; server { listen 127.0.0.1:9000; server_name Default *.example.com; pass 127.0.0.1:9001; } server { listen 127.0.0.1:9000; server_name sni; pass unix:/tmp/x; ssl_preread off; } geo $to { default 127.0.0.1:1; } server { listen 127.0.0.1:9002; pass $to; } }").unwrap();
     let text = |p: &str| vec![crate::stream_proxy::Piece::Text(p.into())];
@@ -293,7 +305,7 @@ fn stream_servers_share_addresses_by_name_and_pass_connections_to_listening_port
     let c = build_text("stream { upstream u { server 127.0.0.1:1; } server { listen 127.0.0.1:9000; proxy_pass $server_port; } }").unwrap();
     assert_eq!((c.stream[0].pass_var.clone(), c.stream[0].groups.len()), (Some(vec![crate::stream_proxy::Piece::Var("server_port".into())]), 1));
     let err = |t: &str| build_text(t).unwrap_err();
-    assert_eq!(err("stream { server { listen 127.0.0.1:9000; pass 127.0.0.1; } }"), "invalid address \"127.0.0.1\" in t.conf:1");
+    assert_eq!(err("stream { server { listen 127.0.0.1:9000; pass 127.0.0.1; } }"), "\"pass\" directive has no port in t.conf:1");
     assert_eq!(err("stream { server { listen 127.0.0.1:9000 ssl; pass 127.0.0.1:1; } }"), "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in t.conf:1");
     let c = build_text("stream { ssl_stapling on; ssl_stapling_verify on; server { listen 127.0.0.1:9000; ssl_stapling_responder http://127.0.0.1:1/; ssl_stapling_file r.der; return 1; } server { listen 127.0.0.1:9001; ssl_stapling off; return 1; } }").unwrap();
     assert_eq!(c.stream[0].stapling, (true, crate::tls::Stapling { verify: true, responder: Some("http://127.0.0.1:1/".into()), file: Some(c.stream[0].stapling.1.file.clone().unwrap()) }));

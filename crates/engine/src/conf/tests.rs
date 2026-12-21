@@ -127,7 +127,6 @@ fn what_a_caller_without_files_or_dns_cannot_check_is_a_note() {
         ("mail { auth_http 127.0.0.1:9000; server { listen mx.example:25; } }", host("listen", "mx.example")),
         ("stream { server { listen db.example:5432; return x; } }", host("listen", "db.example")),
         ("stream { server { listen 127.0.0.1:5432; proxy_pass db.example:5432; } }", host("proxy_pass", "db.example")),
-        ("stream { server { listen 127.0.0.1:5432; pass db.example:5432; } }", host("pass", "db.example")),
         ("stream { upstream u { server db.example:5432; } }", host("server", "db.example")),
         ("http { server { location / { fastcgi_pass php.example:9000; } } }", host("fastcgi_pass", "php.example")),
         ("http { server { location / { grpc_pass grpc://g.example:9000; } } }", host("grpc_pass", "g.example")),

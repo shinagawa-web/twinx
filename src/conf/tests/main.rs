@@ -219,7 +219,7 @@ fn host_lookups() {
 
 #[test]
 fn reading_http_stream_and_mail_takes_machine_facts_from_the_host_only() {
-    let text = "load_module /fake/m.so;\nevents { }\nuser www;\nworker_processes auto;\nerror_log syslog:server=backend;\nhttp { geoip_country /fake/country.dat; quic_host_key /fake/host.key; upstream u { server backend:8081; } server { listen backend:8080; location / { proxy_pass http://u; } location /b { proxy_pass http://backend:8082; } } }\nstream { geoip_country /fake/country.dat; upstream s { server backend:9001; } server { listen backend:9000; pass backend:9002; } server { listen backend:9003; proxy_pass s; } }\nmail { auth_http backend:81/auth; server { listen backend:25; } server { listen backend:26; protocol smtp; server_name mx; } }";
+    let text = "load_module /fake/m.so;\nevents { }\nuser www;\nworker_processes auto;\nerror_log syslog:server=backend;\nhttp { geoip_country /fake/country.dat; quic_host_key /fake/host.key; upstream u { server backend:8081; } server { listen backend:8080; location / { proxy_pass http://u; } location /b { proxy_pass http://backend:8082; } } }\nstream { geoip_country /fake/country.dat; upstream s { server backend:9001; } server { listen backend:9000; pass 10.0.0.1:9002; } server { listen backend:9003; proxy_pass s; } }\nmail { auth_http backend:81/auth; server { listen backend:25; } server { listen backend:26; protocol smtp; server_name mx; } }";
     let main = parse(text, Path::new("t.conf")).unwrap();
     let read = super::super::read(&main, Path::new("/p"), &Fake, None).unwrap_or_else(|r| panic!("{}", r.error));
     let addr = |port: u16| SocketAddr::from(([10, 0, 0, 1], port));

@@ -319,12 +319,25 @@ fn pass_to(host: &dyn Host, arg: &str) -> Option<Socket> {
     Socket::unix(arg).or_else(|| socket_addrs(host, arg).ok()?.into_iter().next().map(Socket::from))
 }
 
+fn pass_refusal(arg: &str) -> Option<&'static str> {
+    if crate::addr::unix_path(arg).is_some() { return None }
+    if let Some(rest) = arg.strip_prefix('[') {
+        return rest.ends_with(']').then_some("has no port");
+    }
+    let (host, port) = arg.split_once(':').map_or((arg, None), |(h, p)| (h, Some(p)));
+    if crate::geo::inet_addr(host).is_none() { return Some("has no addresses") }
+    port.is_none().then_some("has no port")
+}
+
 pub fn stream_level_plain(host: &dyn Host, p: &mut StreamLevel, d: &Directive, maps: &[String], obsolete: &mut Vec<String>, notes: &mut crate::config::Notes) -> Result<bool, String> {
     let at = |m: String| crate::units::at(d, m);
     match d.name.as_str() {
         "pass" if !d.args[0].contains('$') && url_error(&d.args[0], false, false).is_some() => {
             let e = url_error(&d.args[0], false, false).unwrap_or_default();
             return Err(at(format!("{e} in \"{}\" of the \"pass\" directive", d.args[0])));
+        }
+        "pass" if !d.args[0].contains('$') && pass_refusal(&d.args[0]).is_some() => {
+            return Err(at(format!("\"pass\" directive {}", pass_refusal(&d.args[0]).unwrap_or_default())));
         }
         "pass" => match crate::piece::template_with(&d.args[0], maps) {
             Ok(pieces) if pieces.iter().any(|p| matches!(p, crate::piece::Piece::Var(_))) => p.pass_to = Some(pieces),
