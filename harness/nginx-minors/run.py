@@ -191,6 +191,15 @@ def make_certs(work):
     return {path: (certs / name).read_text() for path, name in CERTS.items()}
 
 
+def case_files(name, data, certs):
+    files = {f"/cases/{name}/nginx.conf": data["conf"], **certs, **data.get("files", {})}
+    for path, hexed in data.get("binary", {}).items():
+        files[path] = list(bytes.fromhex(hexed))
+    for path, packed in data.get("gzip", {}).items():
+        files[path] = list(gzip.decompress(base64.b64decode(packed)))
+    return files
+
+
 def request_bytes(r):
     method = r.get("method", "GET")
     head = f"{method} {r['path']} HTTP/{r.get('version', '1.1')}\r\n"
@@ -428,22 +437,15 @@ def main():
         d.mkdir()
         d.chmod(0o777)
         (d / "nginx.conf").write_text(data["conf"])
-        files = {f"/cases/{name}/nginx.conf": data["conf"], **certs}
+        files = case_files(name, data, certs)
         for path, text in data.get("files", {}).items():
             target = d / "root" / path.lstrip("/")
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(text)
-            files[path] = text
-        for path, hexed in data.get("binary", {}).items():
+        for path in [*data.get("binary", {}), *data.get("gzip", {})]:
             target = d / "root" / path.lstrip("/")
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(bytes.fromhex(hexed))
-            files[path] = list(bytes.fromhex(hexed))
-        for path, packed in data.get("gzip", {}).items():
-            target = d / "root" / path.lstrip("/")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(gzip.decompress(base64.b64decode(packed)))
-            files[path] = list(target.read_bytes())
+            target.write_bytes(bytes(files[path]))
         for path, text in data.get("docroot", {}).items():
             target = d / "root" / path.lstrip("/")
             if path.endswith("/"):
