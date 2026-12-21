@@ -5648,9 +5648,11 @@ pub fn route<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr, local: Sock
 }
 
 pub fn relocated<K: Kind>(server: &ServerOf<K>, r: &Request) -> Result<Option<usize>, Failed> {
-    let (_, found, regex, failed) = route::search(server, &r.uri, &r.shared.steps);
-    if let Some(failed) = failed { return Err(failed) }
-    location_captures(server, regex, r, &r.uri);
+    let (found, captures) = twinx_engine::follow::located(server, &r.uri, &r.shared.steps)?;
+    if let Some(captures) = captures {
+        r.clear_captures();
+        captures.iter().for_each(|(name, value)| r.set_var(name, crate::vars::text(value)));
+    }
     Ok(found)
 }
 

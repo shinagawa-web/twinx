@@ -13,6 +13,7 @@ pub mod directive_checks;
 pub mod directive_notes;
 pub mod expires;
 pub mod explain;
+pub mod follow;
 pub mod geo;
 pub mod geoip;
 pub mod gzip;
