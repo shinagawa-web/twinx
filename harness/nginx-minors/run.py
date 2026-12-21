@@ -25,6 +25,58 @@ NGINX_LOOP = (
     'echo $? > "${d}nginx-$1.rc"; '
     'done'
 )
+START_LOOP = r'''
+alive() {
+  for f in /proc/[0-9]*/cmdline; do
+    case "$(tr '\0' ' ' 2>/dev/null < "$f")" in nginx*) return 0;; esac
+  done
+  return 1
+}
+ready() {
+  grep -qs "start worker processes$" "$1" || return 1
+  sed -n 's/.*\] [0-9]*#[0-9]*: start \(.*\) \([0-9][0-9]*\)$/\2 \1/p' "$1" | while read -r pid name; do
+    tr '\0' ' ' 2>/dev/null < "/proc/$pid/cmdline" | grep -q "$name" && continue
+    grep -q " $pid exited" "$1" && continue
+    exit 1
+  done
+}
+for d in /cases/*/; do
+  [ "$(cat "${d}nginx-$1.rc")" = 0 ] || continue
+  log="${d}start-$1.log"
+  rm -f "$log" "${d}"*.sock
+  if [ -d "${d}root" ]; then cp -r --preserve=timestamps "${d}root/." /; fi
+  nginx -c "${d}nginx.conf" -g "error_log $log notice;" > "${d}start-$1.out" 2>&1 &
+  launcher=$!
+  how=timeout last=-1 still=0 seen=0 i=0
+  while [ $i -lt 100 ]; do
+    sleep 0.05
+    i=$((i + 1))
+    if ready "$log"; then
+      seen=$((seen + 1))
+      [ $seen -lt 2 ] || { how=workers; break; }
+      continue
+    fi
+    seen=0
+    if ! kill -0 $launcher 2>/dev/null && ! alive; then how=exited; break; fi
+    size=$(wc -c < "$log" 2>/dev/null || echo 0)
+    if [ "$size" = "$last" ] && [ "$size" != 0 ] && ! grep -qs "start worker processes$" "$log"; then
+      still=$((still + 1))
+      [ $still -lt 4 ] || { how=settled; break; }
+    else
+      still=0
+    fi
+    last=$size
+  done
+  echo $how > "${d}start-$1.wait"
+  nginx -c "${d}nginx.conf" -s stop > /dev/null 2>&1
+  i=0
+  while alive && [ $i -lt 100 ]; do sleep 0.05; i=$((i + 1)); done
+  wait $launcher 2>/dev/null
+done
+'''
+STAMP = re.compile(r"^(?:\d{4}/\d\d/\d\d \d\d:\d\d:\d\d|nginx:) (\[\w+\]) (?:\d+#\d+: )?")
+STARTED = re.compile(r"\bstart [a-z ]+ (\d+)$")
+STOP = ("signal process started", "signal 15 (SIGTERM) received")
 NGINX_VERSION = "nginx -V 2>&1; ldd \"$(command -v nginx)\" 2>&1 | grep -i -e pcre -e libc.so; dpkg-query -W libpcre2-8-0 libpcre3 2>&1; getent ahosts localhost 2>&1"
 CASE_KEYS = {"binary", "conf", "differs", "docroot", "files", "gzip", "mtime", "reason", "request"}
 REQUEST_KEYS = {"method", "path", "host", "headers", "version", "unix", "sni", "differs", "reason"}
@@ -80,6 +132,27 @@ def details(name, nginx_ok, nginx_out, answer):
         found.append(("warnings", "; ".join(sorted(map(shown, nginx_warned - twinx_warned))) or "-",
                       "; ".join(sorted(map(shown, twinx_warned - nginx_warned))) or "-"))
     return found
+
+
+def start_lines(text):
+    lines = []
+    for line in text.splitlines():
+        if any(cut in line for cut in STOP):
+            break
+        m = STAMP.match(line)
+        if m:
+            lines.append(f"{m.group(1)} {line[m.end():]}")
+    pids = {m.group(1) for line in lines if (m := STARTED.search(line))}
+    return sorted(re.sub(r"\b\d+(?= exited\b|$)", lambda m: "<pid>" if m.group(0) in pids else m.group(0), line) for line in lines)
+
+
+def start_report(root, name, minor):
+    d = root / name
+    wait = d / f"start-{minor}.wait"
+    if not wait.exists():
+        return None
+    text = "".join((d / f).read_text(errors="replace") for f in (f"start-{minor}.out", f"start-{minor}.log") if (d / f).exists())
+    return wait.read_text().strip(), start_lines(text)
 
 
 def load(path):
@@ -325,6 +398,18 @@ def main():
             built = subprocess.run(["docker", "exec", cid, "sh", "-c", NGINX_VERSION], capture_output=True, text=True).stdout
             print(f"== nginx -V at {minor} ({image})\n{built.rstrip()}")
             subprocess.run(["docker", "exec", cid, "sh", "-c", NGINX_LOOP, "sh", minor], check=True)
+            subprocess.run(["docker", "exec", cid, "sh", "-c", START_LOOP, "sh", minor], check=True)
+            waits = {}
+            for name in cases:
+                report = start_report(root, name, minor)
+                if report is None:
+                    continue
+                how, lines = report
+                waits[how] = waits.get(how, 0) + 1
+                loud = [line for line in lines if not line.startswith("[notice]")]
+                if loud or how not in ("workers", "settled"):
+                    print(f"START {how}  {minor}  {name}  {'; '.join(loud)}".rstrip())
+            print(f"== start at {minor}: " + ", ".join(f"{how} {n}" for how, n in sorted(waits.items())))
             out = subprocess.run([binary, "check", minor, "/cases"] + [str(work / f"{n}.json") for n in cases], check=True, capture_output=True, text=True).stdout
             twinx = {pathlib.Path(line.split("\t", 1)[0]).stem: json.loads(line.split("\t", 1)[1]) for line in out.splitlines()}
             for name, data in cases.items():
