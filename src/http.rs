@@ -23,7 +23,7 @@ use twinx_engine::backtrack::Steps;
 use twinx_engine::pattern::Failed;
 use twinx_engine::request::{Head, decode, http11, valid_host};
 use twinx_engine::route;
-use twinx_engine::script::{At, Env, Scripted, Stop as Ran, Value, render, store};
+use twinx_engine::script::{At, Env, Scripted, Stop as Ran, Value, Values, render, store};
 pub(crate) use twinx_engine::script::Script;
 #[cfg(test)]
 use twinx_engine::script::{escape_args, unescape_redirect};
@@ -3004,21 +3004,15 @@ async fn try_files(tf: &TryFiles, level: &Level, r: &Request, prefix: &str, clie
 }
 
 pub(crate) fn try_files_name(t: &Template, r: &Request) -> String {
-    t.render(r, &Sent::default());
-    t.render(r, &Sent::default())
+    twinx_engine::try_files::name(t, |t| t.render(r, &Sent::default()))
 }
 
 pub(crate) fn try_files_dir<K: Kind>(level: &LevelOf<K>, r: &Request) -> PathBuf {
-    level.alias.clone().unwrap_or_else(|| root(level, r))
+    twinx_engine::try_files::dir(level, |t| t.render(r, &Sent::default()))
 }
 
 pub(crate) fn tried_file<K: Run>(tf: &TryFiles, level: &LevelOf<K>, r: &Request) -> Option<(String, PathBuf)> {
-    tf.files.iter().find_map(|(name, dir)| {
-        let name = try_files_name(name, r);
-        let rest = level.alias.as_ref().and(level.alias_len).and_then(|n| name.strip_prefix(r.uri.get(..n)?)).unwrap_or(&name);
-        let path = os_path(&format!("{}{rest}", try_files_dir(level, r).display()));
-        K::tested(level, r, &path).is_ok_and(|m| m.is_dir() == *dir).then(|| (name.to_string(), path))
-    })
+    twinx_engine::try_files::tried(tf, level, &r.uri, |t| t.render(r, &Sent::default()), |p| K::tested(level, r, p).ok().map(|m| m.is_dir()))
 }
 
 fn nonblocking(p: &std::path::Path) -> crate::ofc::Opened {
@@ -4006,11 +4000,13 @@ impl<'l, K: Run> At<'l, K> for Scope<'l, '_, '_, K> {
     }
 }
 
-impl<K: Run> Env for Scope<'_, '_, '_, K> {
+impl<K: Run> Values for Scope<'_, '_, '_, K> {
     fn value(&self, var: &crate::vars::Var) -> Value {
         var.value(self.to, &Sent::default(), &self.now).map_or(Value::NotFound, Value::Known)
     }
+}
 
+impl<K: Run> Env for Scope<'_, '_, '_, K> {
     fn set_var(&mut self, name: &str, value: Value) {
         let value = match value { Value::Known(b) => crate::vars::text(&b), Value::NotFound | Value::Unknown => String::new() };
         match name {
@@ -4064,10 +4060,7 @@ impl<K: Run> Env for Scope<'_, '_, '_, K> {
     }
 }
 
-fn os_path(name: &str) -> PathBuf {
-    use std::os::unix::ffi::OsStringExt;
-    PathBuf::from(std::ffi::OsString::from_vec(crate::vars::bytes(name)))
-}
+use twinx_engine::try_files::os_path;
 
 fn root<K: Kind>(level: &LevelOf<K>, r: &Request) -> PathBuf {
     level.root_vars.as_ref().map_or_else(|| level.root.clone(), |t| PathBuf::from(t.render(r, &Sent::default())))
@@ -5648,9 +5641,11 @@ pub fn route<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr, local: Sock
 }
 
 pub fn relocated<K: Kind>(server: &ServerOf<K>, r: &Request) -> Result<Option<usize>, Failed> {
-    let (_, found, regex, failed) = route::search(server, &r.uri, &r.shared.steps);
-    if let Some(failed) = failed { return Err(failed) }
-    location_captures(server, regex, r, &r.uri);
+    let (found, captures) = twinx_engine::follow::located(server, &r.uri, &r.shared.steps)?;
+    if let Some(captures) = captures {
+        r.clear_captures();
+        captures.iter().for_each(|(name, value)| r.set_var(name, crate::vars::text(value)));
+    }
     Ok(found)
 }
 
@@ -7230,7 +7225,7 @@ pub(crate) mod tests {
         assert_eq!(over_h2("GET http://a/ HTTP/2.0\nHost: a\n\n"), Err(400));
         assert_eq!(over_h2("GET / HTTP/2.0\nHost: a\n\n"), Ok(()));
         assert_eq!(request("GET / HTTP/1.0\nHost: a\nHost: b\n\n").0, Err(400));
-        assert_eq!(request("GET / HTTP/1.0\nbad\n\n").0, Err(400));
+        assert_eq!(request("GET / HTTP/1.0\nb\x01d\n\n").0, Err(400));
         assert_eq!(request("GET / HTTP/1.0\nIf-Range: a\nAccept: b\nAccept: c\n\n").0, Ok(()));
         assert_eq!(request("GET / HTTP/1.0\nIf-Range: a\nif-range: b\n\n").0, Err(400));
         assert_eq!(request("GET / HTTP/1.0 x\n\n").0, Err(400));

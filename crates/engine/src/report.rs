@@ -773,4 +773,27 @@ mod tests {
             assert_eq!((said.to_string(), said.at), (text.to_string(), at));
         }
     }
+
+    #[test]
+    fn an_image_filter_value_is_refused_as_each_minor_refuses_it() {
+        let http = |body: &str| format!("events {{ }}\nhttp {{\n{body}\n}}\n");
+        let error = |minor: &str, body: &str| checked_at(minor, &http(body)).error;
+        for v in crate::nginx_version::VERSIONS {
+            let minor = v.minor;
+            let flag = "invalid value \"yes\" in \"image_filter_interlace\" directive, it must be \"on\" or \"off\"";
+            assert_eq!(error(minor, "image_filter_interlace yes;"), Some(said(flag, "/c/t.conf", 3)), "{minor}");
+            let twice = "image_filter_transparency on;\nimage_filter_transparency off;";
+            assert_eq!(error(minor, twice), Some(said("\"image_filter_transparency\" directive is duplicate", "/c/t.conf", 4)), "{minor}");
+            assert_eq!(error(minor, "image_filter_buffer 1x;"), Some(said("\"image_filter_buffer\" directive invalid value", "/c/t.conf", 3)), "{minor}");
+            let buffers = "image_filter_buffer 1m;\nimage_filter_buffer 2m;";
+            assert_eq!(error(minor, buffers), Some(said("\"image_filter_buffer\" directive is duplicate", "/c/t.conf", 4)), "{minor}");
+            for value in ["0", "-", "abc", "+5"] {
+                assert_eq!(error(minor, &format!("image_filter_jpeg_quality {value};")), Some(said(&format!("invalid value \"{value}\""), "/c/t.conf", 3)), "{minor} {value}");
+            }
+            assert_eq!(error(minor, "image_filter_webp_quality 0;"), Some(said("invalid value \"0\"", "/c/t.conf", 3)), "{minor}");
+            assert_eq!(error(minor, "image_filter_sharpen -;"), Some(said("invalid value \"-\"", "/c/t.conf", 3)), "{minor}");
+            let fine = "image_filter_interlace ON;\nimage_filter_jpeg_quality 95;\nimage_filter_jpeg_quality $arg_q;\nimage_filter_webp_quality 80;\nimage_filter_sharpen abc;\nserver {\nimage_filter_interlace off;\nimage_filter_buffer 2m;\nlocation / {\nimage_filter_buffer 1m;\n}\n}";
+            assert_eq!(error(minor, fine), None, "{minor}");
+        }
+    }
 }

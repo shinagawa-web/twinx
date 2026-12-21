@@ -1,0 +1,21 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        location / {
+            return 200 "root";
+        }
+    }
+}
+'''
+
+[[request]]
+method = "CONNECT"
+path = "example.com:"
+host = "example.com:443"
+
+[[request]]
+method = "CONNECT"
+path = "example.com:443"
+host = "example.com:443"

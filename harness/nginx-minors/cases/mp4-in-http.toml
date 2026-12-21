@@ -1,0 +1,12 @@
+conf = '''
+events { }
+http {
+    mp4;
+    server {
+        listen 8080;
+        location /v {
+            return 204;
+        }
+    }
+}
+'''

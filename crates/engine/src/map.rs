@@ -1,10 +1,12 @@
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
 use crate::backtrack::Steps;
 use crate::config::Directive;
 use crate::pattern::{Failed, Regex};
-use crate::vars::{Names, Template};
+use crate::script::{Value, Values, render};
+use crate::vars::{Names, Template, Var, bytes};
 
 pub struct Map<T = Template> {
     pub source: T,
@@ -108,4 +110,54 @@ impl<T> Map<T> {
         };
         exact.or_else(head).or_else(tail).map(|v| (v, Vec::new())).or_else(regex).or_else(|| self.default.as_ref().map(|v| (v, Vec::new())))
     }
+}
+
+pub enum Picked<'m> {
+    Unknown,
+    Found(Option<&'m Template>, Vec<(String, String)>),
+}
+
+pub fn pick<'m>(map: &'m Map, env: &impl Values, steps: &Steps, failed: &mut dyn FnMut(Failed)) -> Picked<'m> {
+    let source = render(&map.source, env);
+    let Some(key) = source.known() else { return Picked::Unknown };
+    match map.lookup(key, steps, failed) {
+        Some((t, captures)) => Picked::Found(Some(t), captures),
+        None => Picked::Found(None, Vec::new()),
+    }
+}
+
+thread_local! {
+    static EVALUATING: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+struct Captured<'a, E> {
+    env: &'a E,
+    captures: &'a [(String, String)],
+}
+
+impl<E: Values> Values for Captured<'_, E> {
+    fn value(&self, var: &Var) -> Value {
+        let own = |name: &str| self.captures.iter().rfind(|c| c.0 == name).map(|c| Value::Known(bytes(&c.1)));
+        match var {
+            Var::Capture(name) if !self.captures.is_empty() => own(name).unwrap_or(Value::NotFound),
+            Var::User(name) | Var::Set(name, _) => own(name).unwrap_or_else(|| self.env.value(var)),
+            _ => self.env.value(var),
+        }
+    }
+}
+
+pub fn evaluate(map: &Map, env: &impl Values, steps: &Steps) -> Value {
+    let key = std::ptr::from_ref(map) as usize;
+    if EVALUATING.with_borrow(|e| e.contains(&key)) { return Value::Known(Vec::new()) }
+    EVALUATING.with_borrow_mut(|e| e.push(key));
+    let value = match pick(map, env, steps, &mut |_| {}) {
+        Picked::Unknown => Value::Unknown,
+        Picked::Found(None, _) => Value::Known(Vec::new()),
+        Picked::Found(Some(t), captures) => {
+            let rendered = render(t, &Captured { env, captures: &captures });
+            if rendered.unknown.is_empty() { Value::Known(bytes(&rendered.text)) } else { Value::Unknown }
+        }
+    };
+    EVALUATING.with_borrow_mut(|e| e.retain(|&k| k != key));
+    value
 }

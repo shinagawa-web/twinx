@@ -1,0 +1,32 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        root /srv/www;
+        location = /a.txt {
+            return 200 "a";
+        }
+        location /d/ {
+            return 200 "d";
+        }
+        location / {
+            return 200 "rest";
+        }
+    }
+}
+'''
+
+[docroot]
+"/srv/www/a.txt" = "file a"
+"/srv/www/d/" = ""
+"/srv/www/d/b.txt" = "file b"
+
+[[request]]
+path = "/a.txt"
+
+[[request]]
+path = "/d/b.txt"
+
+[[request]]
+path = "/missing"
