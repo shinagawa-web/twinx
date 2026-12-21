@@ -719,7 +719,10 @@ fn followed_json(c: &mut Chosen<'_>) -> String {
     let text = |s: Option<String>| s.map_or("null".into(), |s| quote(&s));
     let (status, body, location) = match f.answer {
         Answer::Location(_) => (None, None, None),
-        Answer::Return(code, t) => (Some(code), Some(script::render(t, &c.asked)).filter(|r| r.unknown.is_empty()).map(|r| r.text), None),
+        Answer::Return(code, t) => {
+            let rendered = Some(script::render(t, &c.asked)).filter(|r| r.unknown.is_empty()).map(|r| r.text);
+            if matches!(code, 301 | 302 | 303 | 307 | 308) { (Some(code), None, rendered) } else { (Some(code), rendered, None) }
+        }
         Answer::Redirect(code, to) => (Some(code), None, Some(to)),
         Answer::Status(code) => (Some(code), None, None),
     };
@@ -904,6 +907,18 @@ mod tests {
         assert!(i.contains(r#""status":404,"#) && i.contains(r#""steps":[],"answer":null"#), "{i}");
         let server_script = format!("{{\"m\":{}}}", quote("events { }\nhttp {\nserver {\nlisten 80;\nset $x 1;\nlocation / {\nreturn 200;\n}\n}\n}\n"));
         assert!(explain_json(&server_script, "m", r#"{"scheme":"http","host":"a","method":"GET","path":"/"}"#).contains(r#""steps":[],"answer":null"#));
+    }
+
+    #[test]
+    fn return_forms_answer_a_code_a_text_or_a_location() {
+        let conf = format!("{{\"m\":{}}}", quote("events { }\nhttp {\nserver {\nlisten 80;\nlocation /c {\nreturn 403;\n}\nlocation /t {\nreturn 404 gone;\n}\nlocation /e {\nreturn 200;\n}\nlocation /r {\nreturn 301 /x;\n}\nlocation /u {\nreturn http://b/y;\n}\nlocation /n {\nreturn 302;\n}\n}\n}\n"));
+        let ask = |path: &str| explain_json(&conf, "m", &format!(r#"{{"scheme":"http","host":"a","method":"GET","path":"{path}"}}"#));
+        assert!(ask("/c").contains(r#""answer":{"status":403,"text":"","location":null}"#), "{}", ask("/c"));
+        assert!(ask("/t").contains(r#""answer":{"status":404,"text":"gone","location":null}"#), "{}", ask("/t"));
+        assert!(ask("/e").contains(r#""answer":{"status":200,"text":"","location":null}"#), "{}", ask("/e"));
+        assert!(ask("/r").contains(r#""answer":{"status":301,"text":null,"location":"/x"}"#), "{}", ask("/r"));
+        assert!(ask("/u").contains(r#""answer":{"status":302,"text":null,"location":"http://b/y"}"#), "{}", ask("/u"));
+        assert!(ask("/n").contains(r#""answer":{"status":302,"text":null,"location":""}"#), "{}", ask("/n"));
     }
 
     #[test]

@@ -136,6 +136,15 @@ mod tests {
     }
 
     #[test]
+    fn return_forms_keep_their_code_and_text() {
+        let conf = "location /c { return 403; } location /t { return 404 \"gone $uri\"; } location /u { return https://b/y; } location /r { return 307 /x; }";
+        assert_eq!(followed(conf, "/c").0, "return 403 ");
+        assert_eq!(followed(conf, "/t").0, "return 404 gone /t");
+        assert_eq!(followed(conf, "/u").0, "return 302 https://b/y");
+        assert_eq!(followed(conf, "/r").0, "return 307 /x");
+    }
+
+    #[test]
     fn the_eleventh_uri_change_answers_500() {
         let (answer, steps, env) = followed("location / { rewrite ^(.*)$ $1x last; }", "/");
         assert_eq!(answer, "status 500");

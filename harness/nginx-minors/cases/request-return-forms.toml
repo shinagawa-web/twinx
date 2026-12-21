@@ -1,0 +1,53 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        location /code {
+            return 403;
+        }
+        location /coded-text {
+            return 404 "gone";
+        }
+        location /empty {
+            return 200;
+        }
+        location /text {
+            return 200 "text $uri";
+        }
+        location /moved {
+            return 301 /elsewhere;
+        }
+        location /url {
+            return http://example.com/y;
+        }
+        location /found {
+            return 302;
+        }
+        location / {
+            return 200 "open";
+        }
+    }
+}
+'''
+
+[[request]]
+path = "/code"
+
+[[request]]
+path = "/coded-text"
+
+[[request]]
+path = "/empty"
+
+[[request]]
+path = "/text"
+
+[[request]]
+path = "/moved"
+
+[[request]]
+path = "/url"
+
+[[request]]
+path = "/found"
