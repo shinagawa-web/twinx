@@ -190,7 +190,6 @@ pub fn certified(b: &Builder<'_>, block: &[Directive], servers: &[ReadServer]) -
     let has = |s: &ReadServer| !s.level.ssl_certificate.is_empty();
     let tls = |s: &ReadServer| has(s) || s.level.ssl_reject_handshake;
     let one_default = !b.names_noted() || !listens_on_a_name(block) || !servers.iter().any(tls);
-    let quic: HashSet<&Socket> = servers.iter().flat_map(|s| &s.sockets).filter(|s| s.1).map(|s| &s.0).collect();
     let certain = one_default && b.all_read(&[Context::Http, Context::HttpServer]);
     let tcp: Vec<Vec<Socket>> = servers.iter().map(|s| s.sockets.iter().filter(|s| !s.1).map(|s| s.0.clone()).collect()).collect();
     let tcp_defaults: Vec<Vec<Socket>> = servers.iter().map(tcp_defaults).collect();
@@ -205,7 +204,7 @@ pub fn certified(b: &Builder<'_>, block: &[Directive], servers: &[ReadServer]) -
         let Some(i) = missing else { continue };
         if !b.analysis { return Err(format!("{what} in {}", at[i])) }
         let place = *places.entry(i).or_insert_with(|| { found.push((i, false)); found.len() - 1 });
-        found[place].1 |= certain && !(quic.contains(addr) && on.iter().any(|&i| tls(&servers[i])));
+        found[place].1 |= certain;
     }
     let ssl_refused = !found.is_empty();
     for (i, sure) in found { b.note_refusal(at[i], what.into(), what.into(), sure) }

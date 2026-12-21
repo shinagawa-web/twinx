@@ -1,0 +1,38 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        root /srv/www;
+        rewrite ^/old/(.*)$ /new/$1;
+        location /a/ {
+            try_files $uri /d /old$uri?t=1;
+        }
+        location /b/ {
+            try_files $uri /fb;
+        }
+        location = /fb {
+            return 200 "fb $uri $args";
+        }
+        location /new/ {
+            return 200 "new $uri $args";
+        }
+        location / {
+            return 200 "rest $uri";
+        }
+    }
+}
+'''
+
+[docroot]
+"/srv/www/d/" = ""
+"/srv/www/b/x/" = ""
+
+[[request]]
+path = "/a/missing"
+
+[[request]]
+path = "/b/x?q=2"
+
+[[request]]
+path = "/b/y"

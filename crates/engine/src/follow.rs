@@ -1,6 +1,7 @@
 use crate::backtrack::Steps;
 use crate::conf::kind::Kind;
 use crate::conf::{LevelOf, Match, ServerOf};
+use crate::location::Fallback;
 use crate::pattern::Failed;
 use crate::route;
 use crate::script::{At, Env, Script, Scripted, Stop, run};
@@ -52,18 +53,7 @@ pub struct Followed<'l, K: Kind> {
 pub fn follow<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, steps: &Steps) -> Followed<'l, K> {
     let mut out = Followed { steps: Vec::new(), level: &server.level, answer: Answer::Status(500) };
     let mut changes = URI_CHANGES;
-    if !server.level.script.is_empty() {
-        env.enter(&server.level);
-        let mut s = Script { proxied: false, ..Script::new(&server.level, true) };
-        let stop = run(env, &server.level.script, &mut s, steps);
-        out.steps.extend(s.said.take().unwrap_or_default().into_iter().map(Step::Said));
-        match stop {
-            Stop::Return(code, text) => { out.answer = Answer::Return(code, text); return out }
-            Stop::Redirect(code, location) => { out.answer = Answer::Redirect(code, location); return out }
-            Stop::Fail => return out,
-            Stop::No | Stop::Yes => {}
-        }
-    }
+    if server_script(server, env, steps, &mut out) { return out }
     loop {
         let found = match relocated(server, env, steps) {
             Ok(found) => found,
@@ -91,10 +81,61 @@ pub fn follow<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut 
                 }
                 continue
             }
-            Stop::No | Stop::Yes => Answer::Location(found),
+            Stop::No | Stop::Yes => match tried(out.level, env) {
+                Some(Tried::Status(code)) => Answer::Status(code),
+                Some(Tried::Uri(said, uri)) => {
+                    out.steps.push(Step::Said(said));
+                    changes -= 1;
+                    if changes == 0 {
+                        env.log("error", &format!("rewrite or internal redirection cycle while internally redirecting to \"{uri}\""));
+                        out.answer = Answer::Status(500);
+                        return out
+                    }
+                    let path = uri.split_once('?').map_or(uri.as_str(), |(p, _)| p).to_string();
+                    env.redirect(path, uri);
+                    env.set_internal();
+                    if server_script(server, env, steps, &mut out) { return out }
+                    continue
+                }
+                None => Answer::Location(found),
+            },
         };
         return out
     }
+}
+
+fn server_script<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, steps: &Steps, out: &mut Followed<'l, K>) -> bool {
+    if server.level.script.is_empty() { return false }
+    env.enter(&server.level);
+    let mut s = Script { proxied: false, ..Script::new(&server.level, true) };
+    let stop = run(env, &server.level.script, &mut s, steps);
+    out.steps.extend(s.said.take().unwrap_or_default().into_iter().map(Step::Said));
+    match stop {
+        Stop::Return(code, text) => { out.answer = Answer::Return(code, text); true }
+        Stop::Redirect(code, location) => { out.answer = Answer::Redirect(code, location); true }
+        Stop::Fail => { out.answer = Answer::Status(500); true }
+        Stop::No | Stop::Yes => false,
+    }
+}
+
+enum Tried {
+    Status(u16),
+    Uri(String, String),
+}
+
+fn tried<K: Kind>(level: &LevelOf<K>, env: &impl Env) -> Option<Tried> {
+    let tf = level.try_files.as_deref()?;
+    env.file("/", 'e')?;
+    let render = |t: &Template| crate::script::render(t, env).text;
+    let is_dir = |p: &std::path::Path| { let p = p.to_str()?; env.file(p, 'e')?.then(|| env.file(p, 'd')).flatten() };
+    if crate::try_files::tried(tf, level, &env.uri(), render, is_dir).is_some() { return None }
+    Some(match &tf.fallback {
+        Fallback::Status(code) => Tried::Status(*code),
+        Fallback::Uri(t) => {
+            let uri = crate::try_files::name(t, render);
+            Tried::Uri(format!("try_files {} {} -> {uri} (fallback)", tf.at, tf.written), uri)
+        }
+    })
 }
 
 #[cfg(test)]
@@ -109,10 +150,15 @@ mod tests {
     }
 
     fn followed(locations: &str, target: &str) -> (String, Vec<String>, Asked) {
+        followed_with(locations, target, None)
+    }
+
+    fn followed_with(locations: &str, target: &str, files: Option<&[(&str, bool)]>) -> (String, Vec<String>, Asked) {
         let config = config(locations);
         let server = &config.servers[0];
         let uri = target.split('?').next().unwrap_or_default();
-        let mut env = Asked { method: "GET".into(), uri: uri.into(), target: target.into(), ..Asked::default() };
+        let files = files.map(|f| f.iter().map(|(p, d)| (p.to_string(), *d)).collect());
+        let mut env = Asked { method: "GET".into(), uri: uri.into(), target: target.into(), files, ..Asked::default() };
         let f = follow(server, &mut env, &Steps::default());
         let name = |i: Option<usize>| i.map_or("-".to_string(), |i| server.locations[i].path.clone());
         let steps = f.steps.iter().map(|s| match s { Step::Location(i) => format!("location {}", name(*i)), Step::Said(s) => s.clone() }).collect();
@@ -204,5 +250,35 @@ mod tests {
         assert_eq!(answer, "redirect 301 /s?a=1");
         let (answer, _, _) = followed("location /e { set $e \"\"; rewrite ^ $e last; }", "/e");
         assert_eq!(answer, "status 500");
+    }
+
+    #[test]
+    fn try_files_falls_back_to_a_uri_and_runs_the_server_script_again() {
+        let server = "root /r; set $n $uri; location /a/ { try_files $uri /d /b$uri; } location /b/ { return 200 $uri:$n:$args; }";
+        let files: &[(&str, bool)] = &[("/r/d", true), ("/r/a/x", true)];
+        let (answer, steps, env) = followed_with(server, "/a/x?q=1", Some(files));
+        assert_eq!(answer, "return 200 /b/a/x:/b/a/x:");
+        assert_eq!(steps, ["location /a/", "try_files t:3 $uri /d /b$uri -> /b/a/x (fallback)", "location /b/", "return t:3 200 /b/a/x:/b/a/x:"]);
+        assert!(env.internal);
+        let (answer, _, _) = followed_with("location /a/ { try_files /none /b?z=2; } location /b { return 200 $uri:$args; }", "/a/?q=1", Some(&[]));
+        assert_eq!(answer, "return 200 /b:z=2");
+        let (answer, _, _) = followed_with(server, "/a/f", Some(&[("/r/a/f", false)]));
+        assert_eq!(answer, "location /a/");
+    }
+
+    #[test]
+    fn try_files_answers_its_code_and_is_skipped_without_files() {
+        let conf = "root /h; location / { try_files $uri $uri/ =418; }";
+        assert_eq!(followed_with(conf, "/x", Some(&[("/h/x/", true)])).0, "location /");
+        assert_eq!(followed_with(conf, "/y", Some(&[("/h/x/", true)])).0, "status 418");
+        assert_eq!(followed(conf, "/y").0, "location /");
+    }
+
+    #[test]
+    fn try_files_redirects_count_against_the_uri_changes() {
+        let (answer, steps, env) = followed_with("location / { try_files /none /l$uri; }", "/", Some(&[]));
+        assert_eq!(answer, "status 500");
+        assert_eq!(steps.iter().filter(|s| s.starts_with("location")).count(), 11);
+        assert!(env.logged.last().is_some_and(|l| l.1.starts_with("rewrite or internal redirection cycle while internally redirecting to")));
     }
 }
