@@ -3,7 +3,7 @@ use core::net::IpAddr;
 use crate::addr::Socket;
 use crate::conf::{OpOf, ReadConfig, ReadLevel, ReadLocation, ReadServer};
 use crate::location::Match;
-use crate::request::{Head, authority, h2_hop, parse};
+use crate::request::{Head, authority, h2_header, h2_hop, parse};
 use crate::route;
 use crate::server_name::ServerName;
 
@@ -37,6 +37,7 @@ pub fn name(n: &ServerName) -> String {
     }
 }
 
+#[derive(Clone)]
 pub struct Ask {
     pub method: String,
     pub host: String,
@@ -71,18 +72,31 @@ pub struct Chosen<'a> {
     pub asked: crate::script::Asked,
 }
 
+pub const H2_RESET: &str = "nginx resets the HTTP/2 stream with PROTOCOL_ERROR and sends no status";
+
 pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>, u16>, String> {
     let on = listen(config, &ask.host, ask.port, ask.unix.as_deref())?;
     let (mut method, mut uri, mut target, mut line, mut headers, mut host) = Default::default();
     let to = Head { method: &mut method, uri: &mut uri, target: &mut target, line: &mut line, headers: &mut headers, host: &mut host };
     let h2 = ask.version == "HTTP/2.0";
-    let host_header = ask.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("host")).map(|(_, v)| v.as_str());
     let speaks = |s: &ReadServer| s.level.http2 || config.servers.iter().any(|o| o.http2.contains(on));
     if h2 && !speaks(route::default_server(config, on)) { return Ok(Err(400)) }
+    let first = &route::default_server(config, on).level;
+    let mut kept = Ask { headers: Vec::new(), ..ask.clone() };
+    for (n, v) in &ask.headers {
+        let n = if h2 { n.to_ascii_lowercase() } else { n.clone() };
+        match if h2 { h2_header(&n, v, first.underscores_in_headers, first.ignore_invalid_headers) } else { Ok(true) } {
+            Ok(keep) => if keep && !(h2 && n.bytes().any(|c| c <= 0x20 || c == 0x7f)) { kept.headers.push((n, v.clone())) },
+            Err(Some(status)) => return Ok(Err(status)),
+            Err(None) => return Err(H2_RESET.into()),
+        }
+    }
+    let ask = &kept;
+    let host_header = ask.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("host")).map(|(_, v)| v.as_str());
     if h2 && let Err(status) = h2_hop(&ask.headers) { return Ok(Err(status)) }
     if h2 && let Err(status) = authority(ask.host_header.then_some(ask.authority.as_str()), host_header) { return Ok(Err(status)) }
     let head = head(ask);
-    if let Err(status) = parse(to, head.as_bytes(), &route::default_server(config, on).level, h2) { return Ok(Err(status)) }
+    if let Err(status) = parse(to, head.as_bytes(), first, h2) { return Ok(Err(status)) }
     let steps = Default::default();
     let Ok(found) = route::named(config, on, host.as_deref(), &steps) else { return Ok(Err(500)) };
     let server = found.as_ref().map_or_else(|| route::default_server(config, on), |f| f.0);
@@ -247,6 +261,36 @@ mod tests {
     }
 
     #[test]
+    fn absolute_uri_host_takes_the_place_of_host_against_sni() {
+        let a = accepted("server { listen 443 ssl default_server; server_name d; ssl_certificate c; ssl_certificate_key k; }\nserver { listen 443 ssl; server_name s; ssl_certificate c; ssl_certificate_key k; }\nserver { listen 443 ssl; server_name v; ssl_certificate c; ssl_certificate_key k; ssl_verify_client on; ssl_client_certificate ca; }");
+        let at = |sni: &str, target: &str, host: &str| match choose(&a.config, &Ask { port: 443, sni: Some(sni.into()), ..ask(host, "GET", target) }).unwrap() { Ok(c) => c.server.at.clone(), Err(s) => s.to_string() };
+        assert_eq!(at("v", "http://v/", "s"), "t:5");
+        assert_eq!(at("v", "http://V./", "x"), "t:5");
+        assert_eq!(at("s", "http://v/", "s"), "421");
+        assert_eq!(at("v", "http://s/", "v"), "t:4");
+        assert_eq!(at("v", "http://x/", "v"), "t:3");
+        assert_eq!(at("s", "http://x/", "s"), "t:3");
+    }
+
+    #[test]
+    fn http10_without_host_rechooses_the_sni_server_by_the_empty_name() {
+        let conf = |default_verify: &str, empty: &str| accepted(&format!("server {{ listen 443 ssl default_server; server_name d; ssl_certificate c; ssl_certificate_key k;{default_verify} }}\nserver {{ listen 443 ssl; server_name s; ssl_certificate c; ssl_certificate_key k; }}\nserver {{ listen 443 ssl; server_name v; ssl_certificate c; ssl_certificate_key k; ssl_verify_client on; ssl_client_certificate ca; }}{empty}"));
+        let at = |a: &crate::conf::Accepted, sni: Option<&str>| match choose(&a.config, &Ask { port: 443, sni: sni.map(Into::into), version: "HTTP/1.0".into(), host_header: false, ..ask("", "GET", "/") }).unwrap() { Ok(c) => c.server.at.clone(), Err(s) => s.to_string() };
+        let plain = conf("", "");
+        assert_eq!(at(&plain, Some("v")), "t:3");
+        assert_eq!(at(&plain, Some("s")), "t:3");
+        assert_eq!(at(&plain, None), "t:3");
+        let verifying = conf(" ssl_verify_client on; ssl_client_certificate ca;", "");
+        assert_eq!(at(&verifying, Some("s")), "421");
+        assert_eq!(at(&verifying, Some("v")), "421");
+        assert_eq!(at(&verifying, None), "t:3");
+        assert_eq!(at(&verifying, Some("x")), "t:3");
+        let empty = conf(" ssl_verify_client on; ssl_client_certificate ca;", "\nserver { listen 443 ssl; server_name \"\"; ssl_certificate c; ssl_certificate_key k; }");
+        assert_eq!(at(&empty, Some("s")), "t:6");
+        assert_eq!(at(&empty, Some("v")), "t:6");
+    }
+
+    #[test]
     fn http2_authority_and_host_rules_follow_the_minor() {
         let a = accepted("server { listen 80 http2; server_name a; }\nserver { listen 80 default_server; server_name b; }");
         let h2 = |authority: bool, host: Option<&str>| Ask { version: "HTTP/2.0".into(), host_header: authority, headers: host.map(|h| vec![("Host".into(), h.into())]).unwrap_or_default(), ..ask("a", "GET", "/") };
@@ -278,6 +322,23 @@ mod tests {
         let off_status = |r: &Ask| crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find("1.31").unwrap()), || choose(&off.config, r).unwrap().err());
         assert_eq!(off_status(&with(3, "HTTP/2.0", 0)), Some(421));
         assert_eq!(off_status(&with(4, "HTTP/2.0", 0)), Some(400));
+    }
+
+    #[test]
+    fn http2_header_names_with_control_characters_follow_the_minor() {
+        let a = accepted("server { listen 80 http2; server_name a; }");
+        let b = accepted("server { listen 80 http2; server_name a; ignore_invalid_headers off; }");
+        let h2 = |name: &str| Ask { version: "HTTP/2.0".into(), headers: vec![(name.into(), "1".into())], ..ask("a", "GET", "/") };
+        let status = |c: &crate::conf::Accepted, minor: &str, r: &Ask| crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find(minor).unwrap()), || choose(&c.config, r).map(|r| r.map(|c| c.server.at.clone())));
+        for c in [&a, &b] {
+            assert_eq!(status(c, "1.20", &h2("x\u{1}y")), Ok(Ok("t:3".into())));
+            assert_eq!(status(c, "1.21", &h2("x\u{1}y")), Err(H2_RESET.into()));
+            assert_eq!(status(c, "1.22", &h2("X\u{7f}")), Err(H2_RESET.into()));
+            assert_eq!(status(c, "1.23", &h2("x y")), Ok(Err(400)));
+            assert_eq!(status(c, "1.31", &h2("x\u{1}y")), Ok(Err(400)));
+            assert_eq!(status(c, "1.31", &Ask { version: "HTTP/1.1".into(), ..h2("x_y") }), Ok(Ok("t:3".into())));
+        }
+        assert_eq!(status(&a, "1.31", &h2("x.y")), Ok(Ok("t:3".into())));
     }
 
     #[test]

@@ -77,6 +77,13 @@ pub fn authority(authority: Option<&str>, host: Option<&str>) -> Result<(), u16>
     }
 }
 
+pub fn h2_header(name: &str, value: &str, underscores: bool, ignore: bool) -> Result<bool, Option<u16>> {
+    let refused = |c: u8| c == 0 || c == b'\n' || c == b'\r' || c == b':' || since("1.21") && (c <= 0x20 || c == 0x7f);
+    if name.bytes().any(refused) || value.bytes().any(|c| c == 0 || c == b'\n' || c == b'\r') { return Err(since("1.23").then_some(400)) }
+    let valid = name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_' && underscores);
+    Ok(valid || !ignore)
+}
+
 pub fn h2_hop(headers: &[(String, String)]) -> Result<(), u16> {
     if before("1.31") { return Ok(()) }
     let named = |name: &'static str| headers.iter().filter(move |(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v);
@@ -335,6 +342,33 @@ mod tests {
         }
         assert_eq!(at("1.27", || authority(Some("a"), Some("a"))), Err(400));
         assert_eq!(at("1.28", || authority(Some("a"), Some("a"))), Ok(()));
+    }
+
+    #[test]
+    fn http2_header_names_with_control_characters_refused_from_1_21_with_400_from_1_23() {
+        for minor in ["1.18", "1.20"] {
+            assert_eq!(at(minor, || h2_header("x\u{1}y", "1", false, true)), Ok(false), "{minor}");
+            assert_eq!(at(minor, || h2_header("x y", "1", false, false)), Ok(true), "{minor}");
+            assert_eq!(at(minor, || h2_header("x\u{7f}", "1", false, false)), Ok(true), "{minor}");
+        }
+        for minor in ["1.21", "1.22"] {
+            for name in ["x\u{1}y", "x y", "x\u{7f}", "x\u{0}"] {
+                assert_eq!(at(minor, || h2_header(name, "1", false, true)), Err(None), "{minor} {name:?}");
+            }
+        }
+        for minor in ["1.23", "1.24", "1.31"] {
+            for name in ["x\u{1}y", "x y", "x\u{7f}", "x\u{0}", "a:b"] {
+                assert_eq!(at(minor, || h2_header(name, "1", false, false)), Err(Some(400)), "{minor} {name:?}");
+            }
+            assert_eq!(at(minor, || h2_header("x", "a\u{0}b", false, true)), Err(Some(400)), "{minor}");
+        }
+        for minor in ["1.18", "1.22", "1.31"] {
+            assert_eq!(at(minor, || h2_header("x-a1", "1", false, true)), Ok(true), "{minor}");
+            assert_eq!(at(minor, || h2_header("x_a", "1", false, true)), Ok(false), "{minor}");
+            assert_eq!(at(minor, || h2_header("x_a", "1", true, true)), Ok(true), "{minor}");
+            assert_eq!(at(minor, || h2_header("x.a", "1", false, false)), Ok(true), "{minor}");
+        }
+        assert_eq!(at("1.18", || h2_header("a:b", "1", false, true)), Err(None));
     }
 
     #[test]
