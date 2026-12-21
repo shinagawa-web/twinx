@@ -232,6 +232,7 @@ fn read(kind: Kind, path: &Path, at: &str, files: &dyn Files) -> Result<bool, St
     let data = match files.bytes(path, None).map_err(|e| if e == Unread::NotGiven && files.whole() { Unread::Open(2, "No such file or directory".into()) } else { e }) {
         Ok(data) => data,
         Err(Unread::Read(21, _)) if kind == Kind::Dhparam => Vec::new(),
+        Err(Unread::Read(21, _)) if kind == Kind::TicketKey => return Err(format!("\"{p}\" must be 48 or 80 bytes in {at}")),
         Err(Unread::Read(21, _)) if kind == Kind::Stapling => return Err(format!("d2i_OCSP_RESPONSE_bio(\"{p}\") failed (SSL: {})", fread_directory())),
         Err(Unread::NotGiven) => return Ok(false),
         Err(Unread::Open(code, text)) => return Err(match kind {
@@ -802,6 +803,7 @@ pAQeBBx1uRWWZdmD43mWIEL2M00IGEuEUJUGoPzsSAsE
             (Kind::Trusted, "SSL_CTX_load_verify_locations(\"/c/d\") failed (SSL: error:0B084088:x509 certificate routines:X509_load_cert_crl_file:no certificate or crl found)"),
             (Kind::Client, "SSL_CTX_load_verify_locations(\"/c/d\") failed (SSL: error:0B084088:x509 certificate routines:X509_load_cert_crl_file:no certificate or crl found)"),
             (Kind::Crl, "X509_LOOKUP_load_file(\"/c/d\") failed (SSL: error:0B084088:x509 certificate routines:X509_load_cert_crl_file:no certificate or crl found)"),
+            (Kind::TicketKey, "\"/c/d\" must be 48 or 80 bytes in t.conf:3"),
             (Kind::Stapling, "d2i_OCSP_RESPONSE_bio(\"/c/d\") failed (SSL: error:0200B015:system library:fread:Is a directory error:20082002:BIO routines:file_read:system lib error:0D06B08E:asn1 encoding routines:asn1_d2i_read_bio:not enough data)"),
         ];
         let new = [
@@ -812,6 +814,7 @@ pAQeBBx1uRWWZdmD43mWIEL2M00IGEuEUJUGoPzsSAsE
             (Kind::Trusted, "cannot load certificate \"/c/d\": PEM_read_bio_X509_AUX() failed (SSL: error:0480006C:PEM routines::no start line:Expecting: TRUSTED CERTIFICATE)"),
             (Kind::Client, "cannot load certificate \"/c/d\": PEM_read_bio_X509_AUX() failed (SSL: error:0480006C:PEM routines::no start line:Expecting: TRUSTED CERTIFICATE)"),
             (Kind::Crl, "cannot load CRL \"/c/d\": PEM_read_bio_X509_CRL() failed (SSL: error:0480006C:PEM routines::no start line:Expecting: X509 CRL)"),
+            (Kind::TicketKey, "\"/c/d\" must be 48 or 80 bytes in t.conf:3"),
             (Kind::Stapling, "d2i_OCSP_RESPONSE_bio(\"/c/d\") failed (SSL: error:80000015:system library::Is a directory:calling fread() error:10080002:BIO routines::system lib error:0680008E:asn1 encoding routines::not enough data)"),
         ];
         for minor in ["1.18", "1.24"] {
@@ -821,6 +824,6 @@ pAQeBBx1uRWWZdmD43mWIEL2M00IGEuEUJUGoPzsSAsE
             for (kind, said) in new { assert_eq!(directory_at(minor, kind), said, "{minor} {kind:?}") }
         }
         assert_eq!(directory_at("1.25", Kind::Crl), "X509_LOOKUP_load_file(\"/c/d\") failed (SSL: error:05800088:x509 certificate routines::no certificate or crl found)");
-        assert_eq!(directory_at("1.25", Kind::Stapling), new[7].1);
+        assert_eq!(directory_at("1.25", Kind::Stapling), new[8].1);
     }
 }
