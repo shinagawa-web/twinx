@@ -149,7 +149,7 @@ impl Builder<'_> {
         self.later = Later::default();
         let analysis = self.analysis;
         let at_end = |e: String| if analysis { e } else { format!("{e} in {end}") };
-        if servers.iter().any(|s| s.level.large_header_buffers.1 < s.level.connection_pool) { return Err(at_end("the \"large_client_header_buffers\" size must be equal to or greater than \"connection_pool_size\"".into())) }
+        if servers.iter().any(|s| s.level.large_header_buffers.1 < s.level.connection_pool) { self.failed_at_http_end = true; return Err(at_end("the \"large_client_header_buffers\" size must be equal to or greater than \"connection_pool_size\"".into())) }
         ssl::ssl_on_certified(self, block, &servers)?;
         if analysis {
             let mut inherited = false;
@@ -169,7 +169,7 @@ impl Builder<'_> {
             check_buffers("fastcgi", (l.fastcgi_buffer_size, l.fastcgi_buffers), (l.fastcgi_busy_buffers_size, l.fastcgi_temp_file_write_size, l.fastcgi_max_temp_file_size))?;
             check_buffers("scgi", (l.scgi_buffer_size, l.scgi_buffers), (l.scgi_busy_buffers_size, l.scgi_temp_file_write_size, l.scgi_max_temp_file_size))?;
             check_buffers("uwsgi", (l.uwsgi_buffer_size, l.uwsgi_buffers), (l.uwsgi_busy_buffers_size, l.uwsgi_temp_file_write_size, l.uwsgi_max_temp_file_size))
-        }).map_err(at_end)?;
+        }).map_err(|e| { self.failed_at_http_end = true; at_end(e) })?;
         if default("proxy_temp_path") { self.temp_path("proxy_temp", &[1, 2], None)?; }
         if default("fastcgi_temp_path") { self.temp_path("fastcgi_temp", &[1, 2], None)?; }
         if default("uwsgi_temp_path") { self.temp_path("uwsgi_temp", &[1, 2], None)?; }

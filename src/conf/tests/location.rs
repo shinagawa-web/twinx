@@ -314,3 +314,17 @@ fn hash_init_as_nginx() {
     let refused = refuse_text(&format!("http {{ variables_hash_bucket_size 256; variables_hash_max_size 1; server {{ {sets}}} }}"));
     assert_eq!(refused, Refused { error: "could not build variables_hash, you should increase variables_hash_max_size: 1".to_string(), warnings: vec![optimal(1, 256)] });
 }
+
+#[test]
+fn a_map_hash_error_comes_before_a_buffer_error_and_other_hash_errors_after() {
+    if crate::host::Os.cacheline() != 64 { return }
+    let name = "e".repeat(62);
+    let buffers = "location / { proxy_pass http://127.0.0.1:9000; proxy_buffer_size 64k; proxy_buffers 2 4k; }";
+    let busy = "\"proxy_busy_buffers_size\" must be less than the size of all \"proxy_buffers\" minus one buffer in t.conf:6";
+    let map = format!("map_hash_bucket_size 32;\nmap $host $x {{ {name} 1; }}\n");
+    assert_eq!(build_text(&format!("http {{\nserver {{ listen 8080; {buffers} }}\n{map}\n\n}}")).unwrap_err(), "could not build map_hash, you should increase map_hash_bucket_size: 64");
+    assert_eq!(build_text(&format!("http {{\n{map}server {{ listen 8080; {buffers} }}\n\n}}")).unwrap_err(), "could not build map_hash, you should increase map_hash_bucket_size: 64");
+    assert_eq!(build_text(&format!("http {{\nvariables_hash_max_size 0;\nserver {{ listen 8080; {buffers} }}\n\n\n}}")).unwrap_err(), busy);
+    let two = format!("server_names_hash_bucket_size 3;\nserver {{ listen 127.0.0.1:8080; server_name {name}; {buffers} }}\nserver {{ listen 127.0.0.1:8080; server_name b; }}\n\n");
+    assert_eq!(build_text(&format!("http {{\n{two}}}")).unwrap_err(), busy);
+}

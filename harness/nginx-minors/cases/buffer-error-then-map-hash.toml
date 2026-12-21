@@ -1,0 +1,13 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        location / { proxy_pass http://127.0.0.1:9000; proxy_buffer_size 64k; proxy_buffers 2 4k; }
+    }
+    map_hash_bucket_size 32;
+    map $host $x {
+        eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee 1;
+    }
+}
+'''

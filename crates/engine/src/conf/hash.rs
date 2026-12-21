@@ -27,10 +27,10 @@ fn numbers_and_maps_at(host: &dyn Host, block: &[Directive]) -> Result<Vec<Strin
     Ok(out)
 }
 
-pub fn hash_error_first(host: &dyn Host, block: &[Directive], e: String) -> String {
+pub fn hash_error_first(host: &dyn Host, block: &[Directive], at_end: bool, e: String) -> String {
     fn holds(d: &Directive, at: &str) -> bool { d.at == at || d.block.iter().flatten().any(|c| holds(c, at)) }
     let Err((i, early)) = numbers_and_maps_at(host, block) else { return e };
-    let later = e.rsplit_once(" in ").and_then(|(_, at)| block.iter().rposition(|d| holds(d, at)));
+    let later = if at_end { Some(block.len()) } else { e.rsplit_once(" in ").and_then(|(_, at)| block.iter().rposition(|d| holds(d, at))) };
     if later.is_some_and(|k| k > i) { early } else { e }
 }
 
