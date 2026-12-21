@@ -1,0 +1,15 @@
+conf = '''
+events { }
+stream {
+    proxy_downstream_buffer 1k;
+    server {
+        listen 127.0.0.1:9000;
+        proxy_pass 127.0.0.1:9001;
+    }
+    server {
+        listen 127.0.0.1:9002;
+        proxy_upstream_buffer 512;
+        proxy_pass 127.0.0.1:9001;
+    }
+}
+'''
