@@ -1,0 +1,12 @@
+conf = '''
+events { }
+http {
+    slice 0;
+    server {
+        slice 1M;
+        location / {
+            slice 512k;
+        }
+    }
+}
+'''

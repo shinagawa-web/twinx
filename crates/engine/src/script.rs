@@ -13,8 +13,11 @@ pub enum Value {
     Unknown,
 }
 
-pub trait Env {
+pub trait Values {
     fn value(&self, var: &Var) -> Value;
+}
+
+pub trait Env: Values {
     fn set_var(&mut self, name: &str, value: Value);
     fn set_captures(&mut self, captures: Vec<(String, Vec<u8>)>);
     fn clear_captures(&mut self);
@@ -163,7 +166,7 @@ impl Rendered {
     }
 }
 
-pub fn render(t: &Template, env: &impl Env) -> Rendered {
+pub fn render(t: &Template, env: &impl Values) -> Rendered {
     let mut out = Rendered::default();
     for part in &t.0 {
         match part {
@@ -320,7 +323,7 @@ impl Asked {
     }
 }
 
-impl Env for Asked {
+impl Values for Asked {
     fn value(&self, var: &Var) -> Value {
         let known = |s: &str| Value::Known(bytes(s));
         let found = |s: Option<String>| s.map_or(Value::NotFound, |s| Value::Known(bytes(&s)));
@@ -348,9 +351,13 @@ impl Env for Asked {
             Var::DocumentRoot => self.document_root.as_deref().map_or(Value::Unknown, known),
             Var::NginxVersion => known(&self.nginx_version),
             Var::Unprovided(_) => Value::NotFound,
+            Var::Map(slot) => slot.0.get().map_or(Value::Unknown, |map| crate::map::evaluate(map, self, &Steps::default())),
             _ => Value::Unknown,
         }
     }
+}
+
+impl Env for Asked {
 
     fn set_var(&mut self, name: &str, value: Value) {
         self.vars.retain(|v| v.0 != name);
@@ -485,6 +492,40 @@ mod tests {
         assert_eq!(env.file("/srv/a", 'f'), None);
         env.files = Some(vec![("/srv/a".into(), false), ("/srv/d/".into(), true)]);
         assert_eq!([env.file("/srv/a", 'f'), env.file("/srv/d", 'd'), env.file("/srv/d", 'f'), env.file("/srv/b", 'e'), env.file("/srv/a", 'x')], [Some(true), Some(true), Some(false), Some(false), None]);
+    }
+
+    fn mapped(user: &[&str], maps: &str, t: &str, env: &Asked) -> Rendered {
+        let mut names = crate::vars::Names { user: user.iter().map(|u| u.to_string()).collect(), ..Default::default() };
+        let block = crate::config::parse(maps, std::path::Path::new("t"), &crate::config::tests::Mem(Vec::new())).unwrap();
+        crate::map::declare(&mut names, &block).unwrap();
+        render(&Template::parse_in(&names, t).unwrap(), env)
+    }
+
+    #[test]
+    fn a_map_is_evaluated_from_known_variables() {
+        let maps = "map $arg_name $m_a { default d; v vee; ~^(?P<m_head>.)(.*)$ $m_head-$2; } map $host $m_b { hostnames; *.com com-$m_a; } map $m_c $m_c { } map $arg_none $m_d { x y; }";
+        assert_eq!(mapped(&["m_head"], maps, "$m_a|$m_b|$m_c|$m_d", &asked()).known(), Some("vee|com-vee||"));
+        let mut env = asked();
+        env.target = "/?Name=wxyz".into();
+        assert_eq!(mapped(&["m_head"], maps, "$m_a", &env).known(), Some("w-xyz"));
+        env.target = "/?Name=".into();
+        assert_eq!(mapped(&["m_head"], maps, "$m_a", &env).known(), Some("d"));
+    }
+
+    #[test]
+    fn a_map_regex_over_the_match_limit_gives_the_default() {
+        let mut env = asked();
+        env.target = format!("/?Name={}!", "a".repeat(30));
+        let maps = r"map $arg_name $m_a { default other; ~^(a+)+\1$ bad; ~^a later; }";
+        assert_eq!(mapped(&[], maps, "$m_a", &env).known(), Some("other"));
+    }
+
+    #[test]
+    fn a_map_from_an_unknown_variable_is_unknown() {
+        let maps = "map $remote_addr $m_a { default d; } map $arg_name $m_b { default $msec; }";
+        let r = mapped(&[], maps, "$m_a$m_b", &asked());
+        assert_eq!(r.unknown.len(), 2);
+        assert_eq!(r.known(), None);
     }
 
     fn server(script: &str) -> crate::conf::ReadConfig {
