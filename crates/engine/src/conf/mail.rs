@@ -244,7 +244,7 @@ impl Builder<'_> {
                 "ssl_client_certificate" => l.client_certificate = Some(self.path(&d.args[0])),
                 "ssl_password_file" => {
                     l.password_file = Some(self.path(&d.args[0]));
-                    if self.analysis && !self.loading && !self.host.files().complete() {
+                    if self.analysis {
                         let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), module: "", files: vec![(crate::tls_files::Kind::Password, self.path(&d.args[0]), d.at.clone())], passwords: None };
                         self.journal.push(journal::Event::Load(journal::Phase::Directive, journal::Load::TlsFiles(load)));
                     }

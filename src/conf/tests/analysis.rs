@@ -452,14 +452,14 @@ fn analysis_looks_up_no_user() {
 
 #[test]
 fn analysis_loads_no_certificate() {
-    let text = "http { ssl_certificate no.crt; server { listen 127.0.0.1:8443 ssl; ssl_certificate_key no.key; ssl_verify_client on; ssl_client_certificate ca.crt; ssl_crl crl.pem; ssl_trusted_certificate t.crt;\nssl_password_file p; ssl_session_ticket_key k; ssl_stapling on; ssl_stapling_file s.der; ssl_conf_command Certificate c.crt; ssl_conf_command PrivateKey c.key; ssl_conf_command Options -SessionTicket; } }";
+    let text = "http { ssl_certificate no.crt; server { listen 127.0.0.1:8443 ssl; ssl_certificate_key no.key; ssl_verify_client on; ssl_client_certificate ca.crt; ssl_crl crl.pem; ssl_trusted_certificate t.crt;\nssl_session_ticket_key k; ssl_stapling on; ssl_stapling_file s.der; ssl_conf_command Certificate c.crt; ssl_conf_command PrivateKey c.key; ssl_conf_command Options -SessionTicket; } }";
     assert!(build_text(text).is_err());
     let (built, notes) = analyzed(text);
     assert!(built.unwrap().servers[0].tls.is_none());
     assert_eq!(notes, [
         "t.conf:1: ssl_certificate \"no.crt\" not loaded", "t.conf:1: ssl_certificate_key \"no.key\" not loaded",
         "t.conf:1: ssl_client_certificate \"ca.crt\" not loaded", "t.conf:1: ssl_crl \"crl.pem\" not loaded", "t.conf:1: ssl_trusted_certificate \"t.crt\" not loaded",
-        "t.conf:2: ssl_password_file \"p\" not loaded", "t.conf:2: ssl_session_ticket_key \"k\" not loaded", "t.conf:2: ssl_stapling_file \"s.der\" not loaded",
+        "t.conf:2: ssl_session_ticket_key \"k\" not loaded", "t.conf:2: ssl_stapling_file \"s.der\" not loaded",
         "t.conf:2: ssl_conf_command \"c.crt\" not loaded", "t.conf:2: ssl_conf_command \"c.key\" not loaded",
     ]);
     let (built, notes) = analyzed("http { server { listen 127.0.0.1:8443 ssl; ssl_certificate $ssl_server_name.crt; ssl_certificate_key $ssl_server_name.key; } }");
@@ -468,13 +468,13 @@ fn analysis_loads_no_certificate() {
 
 #[test]
 fn analysis_loads_no_proxy_certificate() {
-    let text = "http { server { location / { proxy_pass https://127.0.0.1:8443; proxy_ssl_certificate no.crt; proxy_ssl_certificate_key no.key;\nproxy_ssl_password_file p; proxy_ssl_verify on; proxy_ssl_trusted_certificate ca.crt; proxy_ssl_crl crl.pem; } } }";
+    let text = "http { server { location / { proxy_pass https://127.0.0.1:8443; proxy_ssl_certificate no.crt; proxy_ssl_certificate_key no.key;\nproxy_ssl_verify on; proxy_ssl_trusted_certificate ca.crt; proxy_ssl_crl crl.pem; } } }";
     assert!(build_text(text).is_err());
     let (built, notes) = analyzed(text);
     assert!(built.unwrap().servers[0].locations[0].level.proxy_ssl.client().is_none());
     assert_eq!(notes, [
         "t.conf:1: proxy_ssl_certificate \"no.crt\" not loaded", "t.conf:1: proxy_ssl_certificate_key \"no.key\" not loaded",
-        "t.conf:2: proxy_ssl_password_file \"p\" not loaded", "t.conf:2: proxy_ssl_trusted_certificate \"ca.crt\" not loaded", "t.conf:2: proxy_ssl_crl \"crl.pem\" not loaded",
+        "t.conf:2: proxy_ssl_trusted_certificate \"ca.crt\" not loaded", "t.conf:2: proxy_ssl_crl \"crl.pem\" not loaded",
     ]);
     let (built, notes) = analyzed("http { server { location / { proxy_pass https://127.0.0.1:8443; proxy_ssl_certificate $arg_c; proxy_ssl_certificate_key $arg_k; } } }");
     assert!(built.unwrap().servers[0].locations[0].level.proxy_ssl.certificate_vars.is_some() && notes.is_empty());

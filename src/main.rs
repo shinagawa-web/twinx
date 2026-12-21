@@ -1265,6 +1265,43 @@ mod tests {
     }
 
     #[test]
+    fn check_refuses_a_password_file_line_too_long_for_nginx() {
+        let dir = std::env::temp_dir().join(format!("twinx-check-password-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("c.pem"), crate::tls::tests::CERT).unwrap();
+        std::fs::write(dir.join("k.pem"), crate::tls::tests::KEY).unwrap();
+        std::fs::write(dir.join("e.pem"), "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIHsMFcGCSqGSIb3DQEFDTBKMCkGCSqGSIb3DQEFDDAcBAjFTCshcGXqRQICCAAw\nDAYIKoZIhvcNAgkFADAdBglghkgBZQMEAQIEEE4Q9tYczPUHfCtbunvgXjcEgZCF\nZEkeGhOhIcDghmEGcasLrWUT9mM7JCtGch9N9XhIdxCtpRVi7y7BdDoJx3qbbuL/\ns13ZM5I8hD8DXSitMu7hbJGEg332YbZ/h8qknf0owJaNNWwj2t2tiOT4gR6Ei9C4\n6HZM+qGHgPRfZoSlQpEBrlAJmGaXPXcBu3LZ1K5KmJbzaz9kp+jdx9GbkrYbH8g=\n-----END ENCRYPTED PRIVATE KEY-----\n").unwrap();
+        std::fs::write(dir.join("long"), format!("{}\n", "a".repeat(5000))).unwrap();
+        std::fs::write(dir.join("short"), format!("{}\n", "a".repeat(4095))).unwrap();
+        let d = dir.display().to_string();
+        let checked = |name: &str, text: &str, offline: bool| {
+            let file = dir.join(name);
+            std::fs::write(&file, text).unwrap();
+            let report = if offline { report::check(text.as_bytes(), &file, &disk::Disk, &host::Os) } else { conf::check_loading(text.as_bytes(), &file, &disk::Disk, &host::Os) };
+            let args: Vec<String> = offline.then(|| "--offline".to_string()).into_iter().chain([file.display().to_string()]).collect();
+            (check(&args), report.error.map(|e| e.to_string()), report.notes.iter().any(|n| n.what.contains("password_file")))
+        };
+        for (name, text) in [
+            ("plain.conf", "server {\nlisten 127.0.0.1:8443 ssl;\nssl_certificate c.pem;\nssl_certificate_key k.pem;\nssl_password_file long;\n}\n"),
+            ("encrypted.conf", "server {\nlisten 127.0.0.1:8443 ssl;\nssl_certificate c.pem;\nssl_certificate_key e.pem;\nssl_password_file long;\n}\n"),
+            ("certless.conf", "server {\nlisten 127.0.0.1:8080;\nssl_password_file long;\n}\n"),
+            ("proxy.conf", "server {\nlisten 127.0.0.1:8080;\nlocation / {\nproxy_pass https://127.0.0.1:8081;\nproxy_ssl_password_file long;\n}\n}\n"),
+            ("stream.conf", "stream {\nserver {\nlisten 127.0.0.1:8443;\nreturn x;\nssl_password_file long;\n}\n}\n"),
+            ("mail.conf", "mail {\nauth_http 127.0.0.1:1;\nssl_password_file long;\nserver {\nlisten 127.0.0.1:8143;\nprotocol imap;\n}\n}\n"),
+        ] {
+            let at = text.lines().position(|l| l.contains("password_file")).unwrap() + 1;
+            let error = format!("too long line in \"{d}/long\" in {d}/{name}:{at}");
+            for offline in [false, true] {
+                assert_eq!(checked(name, text, offline), (1, Some(error.clone()), false), "{name} {offline}");
+            }
+        }
+        let short = "server {\nlisten 127.0.0.1:8443 ssl;\nssl_certificate c.pem;\nssl_certificate_key k.pem;\nssl_password_file short;\n}\n";
+        assert_eq!(checked("short.conf", short, false), (0, None, false));
+        assert_eq!(checked("short.conf", short, true), (0, None, false));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn check_prints_the_warnings_before_a_refusal() {
         let dir = std::env::temp_dir().join(format!("twinx-check-refused-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
