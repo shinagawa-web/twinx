@@ -1,0 +1,47 @@
+conf = '''
+events { }
+http {
+    map $arg_beta $beta {
+        1 1;
+        0 0;
+    }
+    server {
+        listen 8080;
+        server_name example.com;
+        location / {
+            return 200 "root";
+        }
+        location ^~ /n/ {
+            return 200 "noregex";
+        }
+        location ~ \.php$ {
+            return 200 "php";
+        }
+        location $beta {
+            return 200 "beta";
+        }
+    }
+}
+'''
+
+[[request]]
+path = "/x"
+host = "example.com"
+
+[[request]]
+path = "/x?beta=0"
+host = "example.com"
+
+[[request]]
+path = "/x?beta=1"
+host = "example.com"
+differs = ["1.31"]
+reason = "explain does not evaluate predicate variables and takes every predicate location as not matching"
+
+[[request]]
+path = "/n/x?beta=1"
+host = "example.com"
+
+[[request]]
+path = "/a.php?beta=1"
+host = "example.com"

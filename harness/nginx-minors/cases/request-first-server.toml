@@ -1,0 +1,28 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        server_name first.example.com;
+        return 200 "first";
+    }
+    server {
+        listen 8080;
+        server_name second.example.com;
+        return 200 "second";
+    }
+}
+'''
+
+[[request]]
+path = "/"
+host = "unknown.example.com"
+
+[[request]]
+path = "/"
+host = "second.example.com"
+
+[[request]]
+path = "/"
+host = false
+version = "1.0"
