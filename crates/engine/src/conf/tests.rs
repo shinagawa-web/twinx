@@ -470,6 +470,16 @@ fn quic_and_tcp_on_one_address_have_their_own_default_server() {
 }
 
 #[test]
+fn tcp_certificate_is_refused_with_a_quic_listen_on_the_address() {
+    use crate::nginx_version::with;
+    let text = "events {}\nhttp {\nserver {\nlisten 8443 ssl;\n}\nserver {\nlisten 8443 ssl;\nlisten 8443 quic;\nssl_reject_handshake on;\n}\n}\n";
+    let refused = |minor: &str| with(at_minor(minor), || crate::report::check(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals).error.map(|e| (e.message, e.at)));
+    let want = Some(("no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive".to_string(), Some(("t.conf".to_string(), 3))));
+    assert_eq!(refused("1.25"), want);
+    assert_eq!(refused("1.31"), want);
+}
+
+#[test]
 fn json_set_is_checked_from_1_31() {
     use crate::nginx_version::with;
     let http = |lines: &str| format!("events {{}} http {{ {lines} server {{ listen 8080; return 200 $v; }} }}");
