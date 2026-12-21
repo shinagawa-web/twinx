@@ -796,4 +796,32 @@ mod tests {
             assert_eq!(error(minor, fine), None, "{minor}");
         }
     }
+
+    #[test]
+    fn a_dav_value_is_refused_as_each_minor_refuses_it() {
+        let http = |body: &str| format!("events {{ }}\nhttp {{\n{body}\n}}\n");
+        let error = |minor: &str, body: &str| checked_at(minor, &http(body)).error;
+        for v in crate::nginx_version::VERSIONS {
+            let minor = v.minor;
+            let refused = [
+                ("dav_methods PUT bad;", "invalid value \"bad\"", 3),
+                ("dav_methods get;", "invalid value \"get\"", 3),
+                ("dav_access bad;", "invalid value \"bad\"", 3),
+                ("dav_access user:rw group:x;", "invalid value \"group:x\"", 3),
+                ("dav_access user:w;", "invalid value \"user:w\"", 3),
+                ("dav_access user:rw group:r all:r user:r;", "invalid number of arguments in \"dav_access\" directive", 3),
+                ("dav_access user:rw;\ndav_access group:r;", "\"dav_access\" directive is duplicate", 4),
+                ("create_full_put_path yes;", "invalid value \"yes\" in \"create_full_put_path\" directive, it must be \"on\" or \"off\"", 3),
+                ("create_full_put_path on;\ncreate_full_put_path off;", "\"create_full_put_path\" directive is duplicate", 4),
+                ("min_delete_depth two;", "\"min_delete_depth\" directive invalid number", 3),
+                ("min_delete_depth -1;", "\"min_delete_depth\" directive invalid number", 3),
+                ("min_delete_depth 1;\nmin_delete_depth 2;", "\"min_delete_depth\" directive is duplicate", 4),
+            ];
+            for (body, message, line) in refused {
+                assert_eq!(error(minor, body), Some(said(message, "/c/t.conf", line)), "{minor} {body}");
+            }
+            let fine = "dav_methods off;\ndav_methods PUT put Delete MKCOL copy MOVE;\ndav_access all:r;\ncreate_full_put_path ON;\nmin_delete_depth 0;\nserver {\ndav_access user:r group:rw;\nmin_delete_depth 2;\nlocation / {\ndav_methods off;\ncreate_full_put_path off;\n}\n}";
+            assert_eq!(error(minor, fine), None, "{minor}");
+        }
+    }
 }

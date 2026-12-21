@@ -1,0 +1,7 @@
+conf = '''
+events { }
+http {
+    min_delete_depth 1;
+    min_delete_depth 2;
+}
+'''
