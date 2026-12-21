@@ -141,7 +141,7 @@ fn stream_split_clients_is_read_into_the_maps_of_every_server() {
     assert_eq!(build_text("stream { split_clients $nosuch $v {\n60% a;\n50% b;\n} server { listen 9000; return 1; } }").unwrap_err(), "percent total is greater than 100% in t.conf:4");
     assert_eq!(build_text("stream { split_clients $connection $v {\n* a;\n50% b;\n} server { listen 9000; return 1; } }").unwrap_err(), "percent total is greater than 100% in t.conf:4");
     assert_eq!(build_text("stream { split_clients $connection $v {\n60% a;\n50% b;\nx% c;\n} server { listen 9000; return 1; } }").unwrap_err(), "invalid percent value \"x%\" in t.conf:4");
-    assert_eq!(build_text("stream { split_clients $nosuch $v { * a; } server { listen 9000; return 1; } }").unwrap_err(), "unknown \"nosuch\" variable in t.conf:1");
+    assert_eq!(build_text("stream { split_clients $nosuch $v { * a; } server { listen 9000; return 1; } }").unwrap_err(), "unknown \"nosuch\" variable");
 }
 
 #[test]

@@ -74,7 +74,7 @@ fn reported(analysis: Analysis<conf::Checked>, file: &Path) -> Report {
     }
     if wrapped.is_none() && error.is_none() && let Some(i) = notes.iter().position(|n| matches!(n.kind, NoteKind::Refused { .. }) || refuses(n)) {
         if let NoteKind::Refused { error: e } = &notes[i].kind {
-            error = Some(Said::from(format!("{e} in {}", notes[i].at)));
+            error = Some(Said::from(conf::unplaced(format!("{e} in {}", notes[i].at))));
             notes.remove(i);
         } else if let Some(name) = notes[i].what.split('"').nth(1) {
             let message = format!("unknown directive \"{name}\"");

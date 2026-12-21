@@ -344,9 +344,9 @@ fn analysis_checks_the_variables_stream_uses() {
     assert_eq!(read("events { }\nstream {\nserver {\nlisten 1;\nreturn \"$remote_addr ${ssl_preread_server_name}\";\n}\n}"), Ok(()));
     assert_eq!(read("events { }\nstream {\nserver {\nlisten 1;\nproxy_pass $m;\n}\nmap $remote_addr $m { default 127.0.0.1:1; }\n}"), Ok(()));
     assert_eq!(read("events { }\nstream {\nmap $remote_addr $n { ~(?<oct>\\d+) $oct; }\nserver {\nlisten 1;\nset $s $n;\nreturn \"$s$1\";\n}\n}"), Ok(()));
-    assert_eq!(read("events { }\nstream {\nserver {\nlisten 1;\nreturn $request_uri;\n}\n}"), Err("unknown \"request_uri\" variable in t.conf:5".into()));
-    assert_eq!(read("events { }\nstream {\nserver {\nlisten 1;\nreturn ${nope}x;\n}\n}"), Err("unknown \"nope\" variable in t.conf:5".into()));
-    assert_eq!(read("events { }\nstream {\nmap $nope $m { default 1; }\n}"), Err("unknown \"nope\" variable in t.conf:3".into()));
+    assert_eq!(read("events { }\nstream {\nserver {\nlisten 1;\nreturn $request_uri;\n}\n}"), Err("unknown \"request_uri\" variable".into()));
+    assert_eq!(read("events { }\nstream {\nserver {\nlisten 1;\nreturn ${nope}x;\n}\n}"), Err("unknown \"nope\" variable".into()));
+    assert_eq!(read("events { }\nstream {\nmap $nope $m { default 1; }\n}"), Err("unknown \"nope\" variable".into()));
     assert_eq!(read("events { }\nstream {\nserver {\nlisten 1;\nproxy_ssl_ciphers $nope;\n}\n}"), Ok(()));
     assert_eq!(read("events { }\nmail {\nauth_http 127.0.0.1:1;\nserver {\nlisten 1;\nprotocol smtp;\nauth_http_header X-V $nope;\n}\n}"), Ok(()));
 }

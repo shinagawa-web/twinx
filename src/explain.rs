@@ -841,7 +841,7 @@ mod tests {
             let text = format!("events {{ }}\nhttp {{\nserver {{ listen 127.0.0.1:8080;\n{conf}\n}}\n}}");
             accepted(&text).unwrap_err()
         };
-        assert_eq!(refused("location / {\nfastcgi_param X $nope;\nfastcgi_pass 127.0.0.1:9000;\n}"), "unknown \"nope\" variable in t:5");
+        assert_eq!(refused("location / {\nfastcgi_param X $nope;\nfastcgi_pass 127.0.0.1:9000;\n}"), "unknown \"nope\" variable");
         assert!(refused("location / {\nadd_header X $nope;\n}").starts_with("unknown \"nope\" variable"));
     }
 

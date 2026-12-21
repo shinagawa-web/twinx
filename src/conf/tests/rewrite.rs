@@ -71,7 +71,7 @@ fn variable_names_are_read_in_any_case() {
     assert!(body("", "", "$CaseNope").unwrap_err().starts_with("unknown \"casenope\" variable"));
     assert!(body("", "set $Uri 1;", "").unwrap_err().starts_with("the duplicate \"Uri\" variable"));
     assert!(build_text("http { server { return $Scheme://a/; } }").unwrap_err().starts_with("invalid return code \"$Scheme://a/\""));
-    assert_eq!(build_text("stream { server { listen 9000; return $CaseNope; } }").unwrap_err(), "unknown \"casenope\" variable in t.conf:1");
+    assert_eq!(build_text("stream { server { listen 9000; return $CaseNope; } }").unwrap_err(), "unknown \"casenope\" variable");
 }
 
 #[test]

@@ -827,6 +827,17 @@ pub fn read(main: &[Directive], prefix: &Path, host: &dyn Host, kept: Option<&mu
 }
 
 fn read_in(main: &[Directive], prefix: &Path, host: &dyn Host, kept: Option<&mut Vec<crate::config::Note>>, loading: bool) -> Result<Read, Refused> {
+    read_placed(main, prefix, host, kept, loading).map(|r| Read { error: r.error.map_err(unplaced), ..r }).map_err(|r| Refused { error: unplaced(r.error), ..r })
+}
+
+pub fn unplaced(error: String) -> String {
+    match error.rsplit_once(" in ") {
+        Some((message, _)) if message.strip_prefix("unknown \"").and_then(|m| m.strip_suffix("\" variable")).is_some_and(|name| !name.contains('"')) => message.to_string(),
+        _ => error,
+    }
+}
+
+fn read_placed(main: &[Directive], prefix: &Path, host: &dyn Host, kept: Option<&mut Vec<crate::config::Note>>, loading: bool) -> Result<Read, Refused> {
     let skipped;
     let mut skips = Skips::new();
     let mut user = Vec::new();
