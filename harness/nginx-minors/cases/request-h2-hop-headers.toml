@@ -1,0 +1,54 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080 http2 default_server;
+        return 200 "default";
+    }
+}
+'''
+
+[[request]]
+path = "/"
+version = "2"
+headers = { Connection = "close" }
+
+[[request]]
+path = "/"
+version = "2"
+headers = { Keep-Alive = "1" }
+
+[[request]]
+path = "/"
+version = "2"
+headers = { Transfer-Encoding = "chunked" }
+
+[[request]]
+path = "/"
+version = "2"
+headers = { Upgrade = "h2c" }
+
+[[request]]
+path = "/"
+version = "2"
+headers = { Proxy-Connection = "close" }
+
+[[request]]
+path = "/"
+version = "2"
+headers = { TE = "gzip" }
+
+[[request]]
+path = "/"
+version = "2"
+headers = { TE = "trailers" }
+
+[[request]]
+path = "/"
+version = "2"
+headers = { TE = "Trailers" }
+
+[[request]]
+path = "/"
+version = "2"
+headers = { te = "trailers", TE = "trailers" }
