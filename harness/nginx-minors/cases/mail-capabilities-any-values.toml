@@ -1,0 +1,16 @@
+conf = '''
+events { }
+mail {
+    auth_http 127.0.0.1:1;
+    smtp_capabilities SIZE PIPELINING 8BITMIME;
+    imap_capabilities IMAP4rev1 "" x;
+    pop3_capabilities TOP USER;
+    smtp_auth External LOGIN;
+    imap_auth CRAM-MD5 external;
+    pop3_auth APOP Cram-Md5 external;
+    server {
+        listen 2525;
+        protocol smtp;
+    }
+}
+'''
