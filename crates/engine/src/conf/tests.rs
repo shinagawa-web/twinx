@@ -443,6 +443,21 @@ fn quic_listen_needs_a_certificate_from_1_25() {
 }
 
 #[test]
+fn quic_and_tcp_on_one_address_have_their_own_default_server() {
+    use crate::nginx_version::with;
+    let notes = |servers: &str| with(at_minor("1.31"), || checked_alone(&format!("events {{}} http {{ {servers} }}")).1);
+    let tls = "ssl_certificate a.crt; ssl_certificate_key a.key;";
+    let ssl = "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive";
+    let quic = "no \"ssl_certificate\" is defined for the \"listen ... quic\" directive";
+    let listed = notes(&format!("server {{ listen 8443 quic; ssl_reject_handshake on; }} server {{ listen 8443 ssl; {tls} }} server {{ listen 8443 ssl; }}"));
+    assert!(!listed.iter().any(|n| n.contains(ssl) || n.contains(quic)), "{listed:?}");
+    let listed = notes(&format!("server {{ listen 8443 quic; {tls} }} server {{ listen 8443 ssl; ssl_reject_handshake on; }} server {{ listen 8443 ssl; }}"));
+    assert!(listed.iter().any(|n| n.contains(ssl)), "{listed:?}");
+    let listed = notes(&format!("server {{ listen 8443 ssl; {tls} }} server {{ listen 8443 quic default_server; ssl_reject_handshake on; listen 8443 ssl; }} server {{ listen 8443 quic; }}"));
+    assert!(listed.iter().any(|n| n.contains(quic)) && !listed.iter().any(|n| n.contains(ssl)), "{listed:?}");
+}
+
+#[test]
 fn json_set_is_checked_from_1_31() {
     use crate::nginx_version::with;
     let http = |lines: &str| format!("events {{}} http {{ {lines} server {{ listen 8080; return 200 $v; }} }}");

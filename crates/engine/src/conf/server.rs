@@ -3,7 +3,7 @@ use crate::nginx_version::{before, since};
 
 impl Builder<'_> {
     pub fn server(&mut self, block: &[Directive], parent: &ReadLevel, at: &str, end: &str) -> Result<ReadServer, String> {
-        let mut s = ReadServer { listen: Vec::new(), names: Vec::new(), name: "".into(), level: parent.clone(), locations: Vec::new(), children: Vec::new(), ssl: Vec::new(), tls: Default::default(), defaults: Vec::new(), defaults_at: Vec::new(), backlogs: Vec::new(), buffers: Vec::new(), ipv6only_off: Vec::new(), sockopts: Vec::new(), reuseport: Vec::new(), http2: Vec::new(), proxy_protocol: Vec::new(), sockets: Vec::new(), binds: Vec::new(), named: false, at: String::new(), tables: Default::default() };
+        let mut s = ReadServer { listen: Vec::new(), names: Vec::new(), name: "".into(), level: parent.clone(), locations: Vec::new(), children: Vec::new(), ssl: Vec::new(), tls: Default::default(), defaults: Vec::new(), defaults_at: Vec::new(), quic_defaults: Vec::new(), backlogs: Vec::new(), buffers: Vec::new(), ipv6only_off: Vec::new(), sockopts: Vec::new(), reuseport: Vec::new(), http2: Vec::new(), proxy_protocol: Vec::new(), sockets: Vec::new(), binds: Vec::new(), named: false, at: String::new(), tables: Default::default() };
         self.level(block, SRV, &mut s.level)?;
         self.inherited_zones_check(&s.level)?;
         let (mut listens, mut listed) = (Vec::new(), HashSet::new());
@@ -46,6 +46,7 @@ impl Builder<'_> {
                     if d.args[1..].iter().any(|a| a == "proxy_protocol") { s.proxy_protocol.extend_from_slice(&addrs); }
                     if d.args[1..].iter().any(|a| a == "reuseport") { s.reuseport.extend(addrs.iter().map(|a| (a.clone(), quic))); }
                     if default { s.defaults.extend_from_slice(&addrs); s.defaults_at.extend(addrs.iter().map(|a| (a.clone(), d.at.clone()))); }
+                    if default && quic { s.quic_defaults.extend_from_slice(&addrs); }
                     for (arg, a) in d.args[1..].iter().filter_map(|arg| arg.strip_prefix("backlog=").map(|a| (arg, a))) {
                         let n = a.parse::<i32>().ok().filter(|n| *n != 0 && atoi(a)).ok_or_else(|| format!("invalid backlog \"{arg}\" in {}", d.at))?;
                         s.backlogs.extend(addrs.iter().map(|addr| (addr.clone(), n)));
