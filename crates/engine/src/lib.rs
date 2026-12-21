@@ -23,6 +23,7 @@ pub mod image_filter;
 pub mod inherit;
 pub mod limit;
 pub mod listen;
+pub mod loc_tree;
 pub mod location;
 pub mod log;
 pub mod lua_directives;
