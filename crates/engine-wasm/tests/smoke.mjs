@@ -63,10 +63,11 @@ assert.deepEqual(engine.parse({ "nginx.conf": "http {\n" }, "nginx.conf").error,
   line: 2,
 });
 
-const clean = { error: null, notes: [], warnings: [], ignored: [], conflicts: [], advice: [], refused: false, wrapped: false };
+const clean = { error: null, notes: [], warnings: [], ignored: [], conflicts: [], advice: [], start: [{ message: "start worker processes", file: null, line: null }], refused: false, wrapped: false };
 assert.deepEqual(engine.check({ "t.conf": "events { }\nhttp {\nproxy_timeout 1s;\n}" }, "t.conf"), {
   ...clean,
   error: { message: "\"proxy_timeout\" directive is not allowed here", file: "t.conf", line: 3 },
+  start: [],
   refused: true,
 });
 assert.deepEqual(
@@ -79,6 +80,7 @@ assert.deepEqual(
   ),
   {
     ...clean,
+    start: [],
     refused: true,
     notes: [
       { message: "unknown directive \"more_set_headers\", perhaps from a third-party module", file: "conf.d/site.conf", line: 1 },
@@ -89,7 +91,7 @@ assert.deepEqual(
 
 const noCertificate = { message: "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive", file: "nginx.conf", line: 3 };
 const tls = { "nginx.conf": "events { }\nhttp {\n    server {\n        listen 443 ssl;\n    }\n}\n" };
-assert.deepEqual(engine.check(tls, "nginx.conf"), { ...clean, error: noCertificate, refused: true });
+assert.deepEqual(engine.check(tls, "nginx.conf"), { ...clean, error: noCertificate, start: [], refused: true });
 const explained = engine.explain(tls, "nginx.conf", { scheme: "https", host: "example.com", method: "GET", path: "/" });
 assert.deepEqual([explained.error, explained.notes, explained.server?.line], [null, [noCertificate], 3]);
 const partly = engine.check({ "nginx.conf": "events { }\nhttp {\n    server {\n        listen 443 ssl;\n        include tls.conf;\n    }\n}\n" }, "nginx.conf");
@@ -132,7 +134,7 @@ for (const [text, error] of numbers) assert.equal(engine.check({ "t.conf": text 
 const looping = { "nginx.conf": "\ninclude nginx.conf;\ninclude nginx.conf;\n" };
 const tooMany = { message: "open() \"nginx.conf\" failed (24: Too many open files)", file: "nginx.conf", line: 2 };
 assert.deepEqual(engine.parse(looping, "nginx.conf"), { error: tooMany });
-assert.deepEqual(engine.check(looping, "nginx.conf"), { ...clean, error: tooMany, refused: true });
+assert.deepEqual(engine.check(looping, "nginx.conf"), { ...clean, error: tooMany, start: [], refused: true });
 assert.deepEqual(engine.check({ "nginx.conf": "events { }\n" }, "nginx.conf"), clean);
 
 const directives = engine.directives();

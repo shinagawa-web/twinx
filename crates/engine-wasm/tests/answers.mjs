@@ -113,7 +113,7 @@ assert.match(engine.check(files, main).error.message, /Too many open files/);
 files = Object.fromEntries(Array.from({ length: 60 }, (_, i) => [i ? `/t/f${i}` : main, i < 59 ? `include f${i + 1};\n`.repeat(2) : "a;"]));
 assert.match(engine.check(files, main).error.message, /is too large to be read here/);
 report("deep or large configurations fail");
-assert.deepEqual(engine.check({ [main]: "events { }\n" }, main), { error: null, notes: [], warnings: [], ignored: [], conflicts: [], advice: [], refused: false, wrapped: false });
+assert.deepEqual(engine.check({ [main]: "events { }\n" }, main), { error: null, notes: [], warnings: [], ignored: [], conflicts: [], advice: [], start: [{ message: "start worker processes", file: null, line: null }], refused: false, wrapped: false });
 
 const typical = `worker_processes auto;
 events { worker_connections 1024; }

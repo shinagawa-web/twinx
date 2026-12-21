@@ -43,6 +43,7 @@ pub struct Report {
     pub warnings: Vec<Said>,
     pub conflicts: Vec<Said>,
     pub advice: Vec<Said>,
+    pub start: Vec<Said>,
     pub refused: bool,
 }
 
@@ -55,20 +56,29 @@ pub struct Analysis<T> {
 }
 
 pub fn check(text: &[u8], file: &Path, files: &impl Files, host: &dyn Host) -> Report {
-    reported(analyze(text, file, files, host, conf::check), file)
+    reported(analyze(text, file, files, host, |main, dir, host, notes| starting(conf::check(main, dir, host, notes), main)), file)
 }
 
 pub fn check_loading(text: &[u8], file: &Path, files: &impl Files, host: &dyn Host, tls: conf::journal::TlsLoader<'_>) -> Report {
-    reported(analyze(text, file, files, host, |main, dir, host, notes| conf::check_loading(main, dir, host, notes, tls)), file)
+    reported(analyze(text, file, files, host, |main, dir, host, notes| starting(conf::check_loading(main, dir, host, notes, tls), main)), file)
 }
 
-fn reported(analysis: Analysis<conf::Checked>, file: &Path) -> Report {
+fn starting((answer, notes): (Result<conf::Checked, Refused>, Vec<Note>), main: &[Directive]) -> (Result<(conf::Checked, Vec<String>), Refused>, Vec<Note>) {
+    (answer.map(|c| (c, start(main))), notes)
+}
+
+pub fn start(main: &[Directive]) -> Vec<String> {
+    let master = main.iter().rfind(|d| d.name == "master_process").is_none_or(|d| !d.args.first().is_some_and(|a| a.eq_ignore_ascii_case("off")));
+    if master { vec!["start worker processes".to_string()] } else { Vec::new() }
+}
+
+fn reported(analysis: Analysis<(conf::Checked, Vec<String>)>, file: &Path) -> Report {
     let Analysis { included, wrapped, answer, mut notes, warnings: read_warnings } = analysis;
     let said = |list: Vec<String>| list.into_iter().map(Said::from).collect::<Vec<_>>();
     let placed = |list: Vec<(String, String)>| list.into_iter().map(|(at, what)| Said::from(if at.is_empty() { what } else { format!("{what} in {at}") })).collect::<Vec<_>>();
-    let (mut error, ignored, warnings, conflicts, advice) = match answer {
-        Ok(c) => (None, said(c.ignored), said(c.warnings), placed(c.conflicts), placed(c.advice)),
-        Err(r) => (Some(Said::from(r.error)), Vec::new(), said(r.warnings), Vec::new(), Vec::new()),
+    let (mut error, ignored, warnings, conflicts, advice, mut start) = match answer {
+        Ok((c, start)) => (None, said(c.ignored), said(c.warnings), placed(c.conflicts), placed(c.advice), said(start)),
+        Err(r) => (Some(Said::from(r.error)), Vec::new(), said(r.warnings), Vec::new(), Vec::new(), Vec::new()),
     };
     let warnings = said(read_warnings).into_iter().chain(warnings).collect();
     if let Some(block) = wrapped && error.as_ref().is_some_and(|e| e.message.ends_with("\" directive is not allowed here")) {
@@ -85,7 +95,8 @@ fn reported(analysis: Analysis<conf::Checked>, file: &Path) -> Report {
         }
     }
     let refused = error.is_some() || notes.iter().any(refuses);
-    Report { included, wrapped, error, notes, ignored, warnings, conflicts, advice, refused }
+    if refused { start.clear() }
+    Report { included, wrapped, error, notes, ignored, warnings, conflicts, advice, start, refused }
 }
 
 pub fn read_inside(block: &str) -> String {
@@ -172,7 +183,7 @@ mod tests {
     #[test]
     fn a_file_without_http_or_events_is_read_as_an_http_block() {
         let site = "server {\nlisten 127.0.0.1:8080;\n}\n";
-        let clean = Report { included: 0, wrapped: Some("http"), error: None, notes: Vec::new(), ignored: Vec::new(), warnings: Vec::new(), conflicts: Vec::new(), advice: Vec::new(), refused: false };
+        let clean = Report { included: 0, wrapped: Some("http"), error: None, notes: Vec::new(), ignored: Vec::new(), warnings: Vec::new(), conflicts: Vec::new(), advice: Vec::new(), start: vec![Said::from("start worker processes".to_string())], refused: false };
         assert_eq!(checked(site, Vec::new()), clean);
         assert_eq!(checked("events { }\nhttp {\ninclude a.conf;\n}\n", vec![("/c/a.conf", site)]), Report { included: 1, wrapped: None, ..clean });
         let refused = checked("server {\nlisten 127.0.0.1:8080;\n}\nproxy_timeout 1s;\n", Vec::new());
@@ -462,6 +473,17 @@ mod tests {
         assert_eq!(report.ignored, [said("accept filters \"accept_filter=x\" are not supported on this platform, ignored", "/c/t.conf", 2)]);
         assert_eq!(report.conflicts, [Said::from("conflicting server name \"a\" on 127.0.0.1:8080, ignored".to_string())]);
         assert!(!report.refused);
+    }
+
+    #[test]
+    fn the_start_list_holds_start_worker_processes_unless_master_process_is_off() {
+        let start = |text: &str| checked(text, Vec::new()).start;
+        let line = vec![Said::from("start worker processes".to_string())];
+        assert_eq!(start("events { }\n"), line);
+        assert_eq!(start("master_process on;\nevents { }\n"), line);
+        assert_eq!(start("master_process off;\nevents { }\n"), Vec::<Said>::new());
+        assert_eq!(start("master_process OFF;\nevents { }\n"), Vec::<Said>::new());
+        assert_eq!(start("events { }\nhttp {\nproxy_timeout 1s;\n}\n"), Vec::<Said>::new());
     }
 
     fn checked_at(minor: &str, text: &str) -> Report {

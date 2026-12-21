@@ -46,6 +46,7 @@ export interface CheckAnswer {
   ignored: Message[];
   conflicts: Message[];
   advice: Message[];
+  start: Message[];
   refused: boolean;
   wrapped: boolean;
 }
@@ -675,7 +676,7 @@ fn check_files(files_json: &str, main: &str, whole: bool, mtimes: BTreeMap<Strin
 }
 
 fn failed_report(message: String) -> report::Report {
-    report::Report { included: 0, wrapped: None, error: Some(Said { message, at: None }), notes: Vec::new(), ignored: Vec::new(), warnings: Vec::new(), conflicts: Vec::new(), advice: Vec::new(), refused: true }
+    report::Report { included: 0, wrapped: None, error: Some(Said { message, at: None }), notes: Vec::new(), ignored: Vec::new(), warnings: Vec::new(), conflicts: Vec::new(), advice: Vec::new(), start: Vec::new(), refused: true }
 }
 
 pub fn check_failed(message: String) -> String {
@@ -702,13 +703,14 @@ fn report_json(report: &report::Report) -> String {
     let notes: Vec<String> = report.notes.iter().map(note_json).collect();
     let list = |said: &[Said]| said.iter().map(said_json).collect::<Vec<_>>().join(",");
     format!(
-        "{{\"error\":{},\"notes\":[{}],\"warnings\":[{}],\"ignored\":[{}],\"conflicts\":[{}],\"advice\":[{}],\"refused\":{},\"wrapped\":{}}}",
+        "{{\"error\":{},\"notes\":[{}],\"warnings\":[{}],\"ignored\":[{}],\"conflicts\":[{}],\"advice\":[{}],\"start\":[{}],\"refused\":{},\"wrapped\":{}}}",
         report.error.as_ref().map_or("null".into(), said_json),
         notes.join(","),
         list(&report.warnings),
         list(&report.ignored),
         list(&report.conflicts),
         list(&report.advice),
+        list(&report.start),
         report.refused,
         report.wrapped.is_some()
     )
@@ -919,7 +921,8 @@ mod tests {
     use super::*;
 
     fn answer(error: &str, notes: &str, refused: bool) -> String {
-        format!(r#"{{"error":{error},"notes":[{notes}],"warnings":[],"ignored":[],"conflicts":[],"advice":[],"refused":{refused},"wrapped":false}}"#)
+        let start = if refused { "" } else { r#"{"message":"start worker processes","file":null,"line":null}"# };
+        format!(r#"{{"error":{error},"notes":[{notes}],"warnings":[],"ignored":[],"conflicts":[],"advice":[],"start":[{start}],"refused":{refused},"wrapped":false}}"#)
     }
 
     fn files(list: &[&str]) -> MapFiles {
@@ -1341,7 +1344,7 @@ mod tests {
             r#"{"error":null,"notes":[{"message":"host \"a.example\" not resolved","file":"t.conf","line":2},{"message":"host \"a.example\" not resolved","file":"t.conf","line":6}],"#,
             r#""warnings":[{"message":"the \"listen ... http2\" directive is deprecated, use the \"http2\" directive instead","file":"t.conf","line":2}],"#,
             r#""ignored":[{"message":"accept filters \"accept_filter=x\" are not supported on this platform, ignored","file":"t.conf","line":2}],"#,
-            r#""conflicts":[{"message":"conflicting server name \"n\" on a.example:80, ignored","file":null,"line":null}],"advice":[],"refused":false,"wrapped":true}"#
+            r#""conflicts":[{"message":"conflicting server name \"n\" on a.example:80, ignored","file":null,"line":null}],"advice":[],"start":[{"message":"start worker processes","file":null,"line":null}],"refused":false,"wrapped":true}"#
         ));
     }
 
