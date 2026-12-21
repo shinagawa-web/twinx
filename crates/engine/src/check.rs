@@ -28,8 +28,36 @@ fn refusal_in(block: &[Directive], ctx: Context, defaults: &mut Vec<(String, usi
         refusal.map(|r| format!("{} in {}", r.text(&d.name), d.at)).or_else(|| bad_value(d, ctx)).or_else(|| duplicate(&block[..i], d, ctx, defaults)).or_else(|| {
             let inner = d.block.as_deref().filter(|_| !DATA_BLOCKS.contains(&d.name.as_str()))?;
             refusal_in(inner, inner_context(ctx, &d.name)?, defaults)
-        })
+        }).or_else(|| uncertified(d, ctx))
     })
+}
+
+fn uncertified(d: &Directive, ctx: Context) -> Option<String> {
+    let block = d.block.as_deref().filter(|_| ctx == Context::Main && d.name == "http" && d.end != d.at)?;
+    fn named(block: &[Directive], names: &[&str]) -> bool {
+        block.iter().any(|d| names.contains(&d.name.as_str()) || d.block.as_deref().is_some_and(|b| named(b, names)))
+    }
+    if named(block, &["ssl_certificate", "ssl_reject_handshake", "ssl"]) { return None }
+    let mut ports: Vec<(u16, Vec<(String, &str, bool)>)> = Vec::new();
+    for server in block.iter().filter(|s| s.name == "server") {
+        let listens: Vec<&Directive> = server.block.as_deref()?.iter().filter(|l| l.name == "listen").collect();
+        if listens.is_empty() { return None }
+        for l in listens {
+            let (first, rest) = l.args.split_first()?;
+            if !rest.iter().all(|a| ["ssl", "http2", "proxy_protocol"].contains(&a.as_str())) { return None }
+            let ssl = rest.iter().any(|a| a == "ssl");
+            let (host, port) = first.rsplit_once(':').unwrap_or(("*", first));
+            let host = match host { "*" => "0.0.0.0".to_string(), _ => host.parse::<std::net::Ipv4Addr>().ok().map(|a| a.to_string()).filter(|a| a == host)? };
+            let port = port.parse::<u16>().ok().filter(|p| *p > 0 && p.to_string() == port)?;
+            let at = ports.iter().position(|(p, _)| *p == port).unwrap_or_else(|| { ports.push((port, Vec::new())); ports.len() - 1 });
+            match ports[at].1.iter_mut().find(|(h, _, _)| *h == host) {
+                Some(addr) => addr.2 |= ssl,
+                None => ports[at].1.push((host, &server.at, ssl)),
+            }
+        }
+    }
+    let (_, at, _) = ports.iter().flat_map(|(_, addrs)| addrs).find(|(_, _, ssl)| *ssl)?;
+    Some(format!("no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in {at}"))
 }
 
 fn bad_value(d: &Directive, ctx: Context) -> Option<String> {
@@ -285,6 +313,30 @@ mod tests {
             ("http {\n root /a;\n server {\n  root /b;\n  location / { alias /c/; alias /d/; }\n }\n", "\"alias\" directive is duplicate in t:5"),
             ("http {\n server {\n  listen 80 default_server;\n }\n server {\n  listen *:80 default;\n }\n}\n}\n", "a duplicate default server for 0.0.0.0:80 in t:6"),
             ("http {\n server { listen 127.0.0.1:8080 default_server ssl; }\n server { listen 127.0.0.1:8080 http2 default_server; }\n", "a duplicate default server for 127.0.0.1:8080 in t:3"),
+        ] {
+            assert_eq!(reported(text, ""), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_missing_certificate_at_the_end_of_http_comes_before_a_later_syntax_error() {
+        for (text, want) in [
+            ("http {\n server {\n  listen 443 ssl;\n }\n}\n}\n", "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in t:2"),
+            ("http {\n server {\n  listen 80;\n }\n server {\n  listen 127.0.0.1:443 ssl;\n }\n}\nerror_log \"a;\n", "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in t:5"),
+            ("http {\n server {\n  listen 443;\n }\n server {\n  listen *:443 ssl http2;\n }\n}\n}\n", "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in t:2"),
+            ("http {\n server {\n  listen 127.0.0.1:443 ssl;\n }\n server {\n  listen 81;\n  listen 443 ssl;\n }\n}\n}\n", "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in t:2"),
+            ("http {\n server {\n  listen 81;\n  listen 444 ssl;\n }\n server {\n  listen 443 ssl;\n }\n}\n}\n", "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in t:2"),
+        ] {
+            assert_eq!(reported(text, ""), want, "{text}");
+        }
+        for (text, want) in [
+            ("http {\n server {\n  listen 443 ssl;\n", "unexpected end of file, expecting \"}\" in t:4"),
+            ("http {\n server {\n  listen 443 ssl;\n  ssl_certificate a;\n }\n}\n}\n", "unexpected \"}\" in t:7"),
+            ("http {\n ssl_certificate a;\n server {\n  listen 443 ssl;\n }\n}\n}\n", "unexpected \"}\" in t:7"),
+            ("http {\n server {\n  listen 443 ssl default_server;\n }\n}\n}\n", "unexpected \"}\" in t:6"),
+            ("http {\n server {\n  listen localhost:443 ssl;\n }\n}\n}\n", "unexpected \"}\" in t:6"),
+            ("http {\n server {\n  server_name a;\n }\n server {\n  listen 443 ssl;\n }\n}\n}\n", "unexpected \"}\" in t:9"),
+            ("http {\n server {\n  listen 443;\n }\n}\n}\n", "unexpected \"}\" in t:6"),
         ] {
             assert_eq!(reported(text, ""), want, "{text}");
         }
