@@ -408,6 +408,21 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_curve_openssl_lacks_is_refused_as_each_minor_refuses_it() {
+        let text = |curves: &str| format!("stream {{\nserver {{\nlisten 8443 ssl;\nssl_certificate a.crt;\nssl_certificate_key a.key;\nssl_ecdh_curve {curves};\nreturn ok;\n}}\n}}\n");
+        for (minor, curves, error) in [
+            ("1.18", "brainpoolP512r1x", "SSL_CTX_set1_curves_list(\"brainpoolP512r1x\") failed"),
+            ("1.27", "prime256v1:brainpoolP512r1x:secp384r1", "SSL_CTX_set1_curves_list(\"prime256v1:brainpoolP512r1x:secp384r1\") failed (SSL: error:0A080106:SSL routines::passed invalid argument:group 'brainpoolP512r1x' cannot be set)"),
+            ("1.31", "brainpoolP512r1x", "SSL_CTX_set1_curves_list(\"brainpoolP512r1x\") failed"),
+        ] {
+            let report = checked_at(minor, &text(curves));
+            assert_eq!((report.refused, report.error.map(|e| e.message)), (true, Some(error.to_string())), "{minor}");
+        }
+        assert!(!checked_at("1.31", &text("X25519:prime256v1")).refused);
+        assert!(!checked_at("1.31", "stream {\nssl_ecdh_curve brainpoolP512r1x;\nserver {\nlisten 9000;\nreturn ok;\n}\n}\n").refused);
+    }
+
+    #[test]
     fn single_lines_follow_the_chosen_minor() {
         let charset = "events { }\nhttp {\ncharset_map utf-8 koi8-r { }\n}\n";
         assert_eq!(checked_at("1.29", charset).error, None);

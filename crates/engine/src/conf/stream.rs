@@ -811,6 +811,9 @@ impl Builder<'_> {
                 files.extend(tls.stapling.1.file.iter().filter(|_| tls.stapling.0).map(|f| (Kind::Stapling, f.clone(), given("ssl_stapling_file"))));
                 if !files.is_empty() { self.stream_tls_files(crate::tls_files::Load { prefix: self.prefix.to_path_buf(), module: "", files, passwords: level.tls.password_file.clone() }) }
             }
+            if let Some(Err(error)) = level.tls.curves.as_deref().filter(|_| used && self.analysis && !self.loading).map(crate::tls_names::server_curves) {
+                self.stream_tls(ssl::Load::Refused { error })
+            }
             if used && (!self.analysis || self.loading) {
                 let trust_files = level.tls.verify > 0 || crate::nginx_version::since("1.27");
                 let ocsp = level.tls.ocsp.map(|leaf| Ocsp { leaf, responder: level.tls.ocsp_responder.clone(), cache: level.tls.ocsp_cache.clone() });
