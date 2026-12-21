@@ -1,0 +1,55 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080 default_server;
+        listen unix:/cases/request-unix-listen/a.sock;
+        server_name tcp.example;
+        return 200 "first on a and tcp";
+    }
+    server {
+        listen unix:/cases/request-unix-listen/a.sock;
+        server_name a.example;
+        return 200 "named on a";
+    }
+    server {
+        listen unix:/cases/request-unix-listen/b.sock;
+        server_name tcp.example;
+        return 200 "first on b";
+    }
+    server {
+        listen unix:/cases/request-unix-listen/b.sock default_server;
+        server_name b.example;
+        return 200 "default on b";
+    }
+}
+'''
+
+[[request]]
+path = "/"
+host = "a.example"
+
+[[request]]
+path = "/"
+host = "a.example"
+unix = "a.sock"
+
+[[request]]
+path = "/"
+host = "other.example"
+unix = "a.sock"
+
+[[request]]
+path = "/"
+host = "tcp.example"
+unix = "b.sock"
+
+[[request]]
+path = "/"
+host = "other.example"
+unix = "b.sock"
+
+[[request]]
+path = "/"
+host = "b.example"
+unix = "b.sock"

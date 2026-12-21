@@ -7,7 +7,11 @@ use crate::request::{Head, parse};
 use crate::route;
 use crate::server_name::ServerName;
 
-pub fn listen<'a>(config: &'a ReadConfig, host: &str, port: u16) -> Result<&'a Socket, String> {
+pub fn listen<'a>(config: &'a ReadConfig, host: &str, port: u16, unix: Option<&str>) -> Result<&'a Socket, String> {
+    if let Some(path) = unix {
+        let found = config.servers.iter().flat_map(|s| &s.listen).find(|a| matches!(a, Socket::Unix(p) if p.as_os_str() == path));
+        return found.ok_or_else(|| format!("no server listens on unix:{path}"));
+    }
     let at = |a: &Socket, ip: &dyn Fn(IpAddr) -> bool| matches!(a, Socket::Inet(a) if ip(a.ip()));
     let on = || config.servers.iter().flat_map(|s| &s.listen).filter(|a| port == match a { Socket::Inet(a) => a.port(), Socket::Unix(_) => 0 });
     let ip = host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().ok();
@@ -42,6 +46,7 @@ pub struct Ask {
     pub headers: Vec<(String, String)>,
     pub version: String,
     pub host_header: bool,
+    pub unix: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -64,7 +69,7 @@ pub struct Chosen<'a> {
 }
 
 pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>, u16>, String> {
-    let on = listen(config, &ask.host, ask.port)?;
+    let on = listen(config, &ask.host, ask.port, ask.unix.as_deref())?;
     let (mut method, mut uri, mut target, mut line, mut headers, mut host) = Default::default();
     let to = Head { method: &mut method, uri: &mut uri, target: &mut target, line: &mut line, headers: &mut headers, host: &mut host };
     let head = head(ask);
@@ -176,7 +181,7 @@ mod tests {
     }
 
     fn ask(host: &str, method: &str, target: &str) -> Ask {
-        Ask { method: method.into(), host: host.into(), authority: host.into(), port: 80, target: target.into(), headers: Vec::new(), version: "HTTP/1.1".into(), host_header: true }
+        Ask { method: method.into(), host: host.into(), authority: host.into(), port: 80, target: target.into(), headers: Vec::new(), version: "HTTP/1.1".into(), host_header: true, unix: None }
     }
 
     #[test]
@@ -191,6 +196,18 @@ mod tests {
         assert_eq!(reasons("127.0.0.1", "/"), ("t:5".into(), "first", None));
         assert_eq!(choose(&a.config, &ask("a", "GET", "/../x")).unwrap().err(), Some(400));
         assert_eq!(choose(&a.config, &Ask { port: 81, ..ask("a", "GET", "/") }).err().unwrap(), "no server listens on port 81");
+    }
+
+    #[test]
+    fn a_unix_socket_request_is_answered_by_the_servers_listening_on_that_path() {
+        let a = accepted("server { listen 80; listen unix:/a.sock; server_name a; }\nserver { listen unix:/a.sock; server_name b; }\nserver { listen unix:/b.sock; server_name c; }\nserver { listen unix:/b.sock default_server; server_name d; }");
+        let at = |path: &str, host: &str| { let c = choose(&a.config, &Ask { unix: Some(path.into()), ..ask(host, "GET", "/") }).unwrap().ok().unwrap(); (c.server.at.clone(), c.server_reason()) };
+        assert_eq!(at("/a.sock", "b"), ("t:4".into(), "exact"));
+        assert_eq!(at("/a.sock", "c"), ("t:3".into(), "first"));
+        assert_eq!(at("/b.sock", "a"), ("t:6".into(), "default_server"));
+        assert_eq!(at("/b.sock", "c"), ("t:5".into(), "exact"));
+        assert_eq!(choose(&a.config, &ask("b", "GET", "/")).unwrap().ok().unwrap().server.at, "t:3");
+        assert_eq!(choose(&a.config, &Ask { unix: Some("/c.sock".into()), ..ask("a", "GET", "/") }).err().unwrap(), "no server listens on unix:/c.sock");
     }
 
     #[test]
