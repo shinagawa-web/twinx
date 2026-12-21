@@ -1,0 +1,27 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        root /srv/www;
+        location /c/ {
+            try_files $uri $uri/ =410;
+        }
+        location /e/ {
+            try_files /e/x/ =404;
+        }
+        location / {
+            return 200 "rest $uri";
+        }
+    }
+}
+'''
+
+[docroot]
+"/srv/www/e/x" = "file x"
+
+[[request]]
+path = "/c/missing"
+
+[[request]]
+path = "/e/any"
