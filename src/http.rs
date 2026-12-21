@@ -1668,7 +1668,6 @@ pub(crate) fn script<'a, K: Run>(to: &mut Cow<'_, Request>, ops: &'a [OpOf<K>], 
 pub(crate) fn scripted<'a, K: Kind, E: At<'a, K>>(env: &mut E, shared: &crate::vars::Shared, ops: &'a [OpOf<K>], s: &mut Script<'a, K>) -> Stop<'a>
 where K: Scripted {
     let stop = twinx_engine::script::run(env, ops, s, &shared.steps);
-    if s.moved { shared.rewritten.store(true, std::sync::atomic::Ordering::Relaxed) }
     match stop {
         Ran::No => Stop::No,
         Ran::Yes => Stop::Yes,
@@ -4035,6 +4034,7 @@ impl<K: Run> Env for Scope<'_, '_, '_, K> {
 
     fn set_internal(&mut self) {
         self.to.set_internal();
+        self.to.shared.rewritten.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn internal(&self) -> bool {
