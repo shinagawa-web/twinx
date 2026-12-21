@@ -1,8 +1,9 @@
-use std::cmp::Reverse;
+use std::cmp::{Ordering, Reverse};
 
 use crate::backtrack::{Spans, Steps};
 use crate::conf::kind::Kind;
 use crate::conf::{ConfigOf, LevelOf, LocationOf, ServerOf};
+use crate::loc_tree::{self, Kind as Tree, Loc};
 use crate::location::Match;
 use crate::pattern::Failed;
 use crate::server_name::ServerName;
@@ -80,26 +81,13 @@ struct Search<'a> { steps: &'a Steps, test: Test<'a>, found: Option<usize>, rege
 
 impl Search<'_> {
     fn level<K: Kind>(&mut self, locs: &[LocationOf<K>], inside: &[usize], uri: &str) -> Ended {
-        let (mut equal, mut redirect, mut longest) = (false, None, None::<usize>);
-        for &i in inside {
-            let l = &locs[i];
-            if l.path == uri {
-                if matches!(l.kind, Match::Exact) {
-                    self.found = Some(i);
-                    return Ended::Exact;
-                }
-                equal |= !matches!(l.kind, Match::Regex(_));
-            }
-            if redirect.is_none() && l.auto_redirect && !uri.is_empty() && l.path.strip_prefix(uri) == Some("/") { redirect = Some(i); }
-            let prefix = matches!(l.kind, Match::Prefix | Match::NoRegex) && uri.starts_with(l.path.as_str());
-            if prefix && longest.is_none_or(|j| l.path.len() >= locs[j].path.len()) { longest = Some(i); }
-        }
-        if let Some(i) = redirect.filter(|_| !equal) {
+        let found = static_location(locs, inside, uri);
+        if let Static::Exact(i) | Static::Redirect(i) = found {
             self.found = Some(i);
-            return Ended::Redirect;
+            return if matches!(found, Static::Exact(_)) { Ended::Exact } else { Ended::Redirect };
         }
         let mut noregex = false;
-        if let Some(i) = longest {
+        if let Static::Inclusive(i) = found {
             self.found = Some(i);
             noregex = matches!(locs[i].kind, Match::NoRegex);
             let step = self.level(locs, &locs[i].children, uri);
@@ -130,6 +118,45 @@ impl Search<'_> {
         }
         Ended::Other
     }
+}
+
+enum Static { Exact(usize), Redirect(usize), Inclusive(usize), None }
+
+fn static_location<K: Kind>(locs: &[LocationOf<K>], inside: &[usize], uri: &str) -> Static {
+    let tree: Vec<Loc> = inside.iter().map(|&i| {
+        let kind = match &locs[i].kind { Match::Exact => Tree::Exact, Match::Prefix | Match::NoRegex => Tree::Prefix, Match::Regex(_) => Tree::Regex, Match::Named => Tree::Named, Match::Predicate(_) => Tree::Predicate };
+        Loc { name: locs[i].path.as_bytes().to_vec(), kind }
+    }).collect();
+    let root = loc_tree::build(&tree).unwrap_or(None);
+    let (mut node, mut uri, mut rv) = (root.as_deref(), uri.as_bytes(), Static::None);
+    let empty = uri.is_empty();
+    while let Some(n) = node {
+        let len = uri.len().min(n.len);
+        match loc_tree::filename_cmp(uri, &n.name, len) {
+            Ordering::Less => { node = n.left.as_deref(); continue }
+            Ordering::Greater => { node = n.right.as_deref(); continue }
+            Ordering::Equal => {}
+        }
+        if uri.len() > n.len {
+            if let Some(i) = n.inclusive {
+                rv = Static::Inclusive(inside[i]);
+                node = n.tree.as_deref();
+                uri = &uri[len..];
+            } else {
+                node = n.right.as_deref();
+            }
+            continue;
+        }
+        if uri.len() == n.len {
+            return match (n.exact, n.inclusive) { (Some(i), _) => Static::Exact(inside[i]), (None, Some(i)) => Static::Inclusive(inside[i]), (None, None) => rv };
+        }
+        let redirect = [n.exact, n.inclusive].into_iter().flatten().any(|i| locs[inside[i]].auto_redirect);
+        if uri.len() + 1 == n.len && redirect && !empty {
+            rv = Static::Redirect(inside[n.exact.or(n.inclusive).unwrap_or_default()]);
+        }
+        node = n.left.as_deref();
+    }
+    rv
 }
 
 #[cfg(test)]
@@ -223,5 +250,16 @@ mod tests {
         assert_eq!(found("/a.php", &["$arg_a"]), ("\\.php$".into(), false));
         let ((_, _, _), _, _, failed) = search_with(s, "/x", &Default::default(), &|_, _| None);
         assert!(failed.is_some());
+    }
+
+    #[test]
+    fn the_static_tree_walk_finds_the_longest_prefix_or_an_exact_match() {
+        let long = "a".repeat(300);
+        let config = read(&format!("server {{\nlisten 127.0.0.1:80;\nlocation / {{ }}\nlocation /x {{ }}\nlocation /x- {{ }}\nlocation /x/ {{ location /x/y {{ }} }}\nlocation = /x/ {{ }}\nlocation = /z {{ }}\nlocation /{long} {{ }}\n}}"));
+        let s = &config.servers[0];
+        let found = |uri: &str| search(s, uri, &Default::default()).0.0.to_string();
+        assert_eq!(["/", "/x", "/x-1", "/x/", "/x/a", "/x/yz", "/z", "/za", "/xa"].map(found), ["/", "/x", "/x-", "/x/", "/x/", "/x/y", "/z", "/", "/x"]);
+        assert_eq!(found(&format!("/{}b", "a".repeat(43))), "/");
+        assert_eq!(found(&format!("/{long}b")), format!("/{long}"));
     }
 }

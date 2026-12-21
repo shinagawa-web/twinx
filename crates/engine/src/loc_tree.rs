@@ -49,7 +49,7 @@ struct Queue {
     list: Vec<Queue>,
 }
 
-fn filename_cmp(s1: &[u8], s2: &[u8], n: usize) -> Ordering {
+pub fn filename_cmp(s1: &[u8], s2: &[u8], n: usize) -> Ordering {
     for i in 0..n {
         let c1 = s1.get(i).copied().unwrap_or(0);
         let c2 = s2.get(i).copied().unwrap_or(0);
