@@ -1,0 +1,25 @@
+conf = '''
+events { }
+http {
+    geo $g {
+        ranges;
+        include /etc/nginx/case/geo-binary-base-incompatible/r.conf;
+    }
+    server {
+        listen 8080;
+        return 200 "$g";
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/geo-binary-base-incompatible/r.conf" = '''
+10.0.0.0-10.0.0.255 a;
+'''
+
+[gzip]
+"/etc/nginx/case/geo-binary-base-incompatible/r.conf.bin" = "H4sIAAAAAAAC/3N39Q/yc2dgqQgzEWLAAgD2OyntIAAAAA=="
+
+[mtime]
+"/etc/nginx/case/geo-binary-base-incompatible/r.conf" = 1000000000
+"/etc/nginx/case/geo-binary-base-incompatible/r.conf.bin" = 1000001000

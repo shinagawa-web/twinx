@@ -1,4 +1,7 @@
+import base64
+import gzip
 import json
+import os
 import pathlib
 import re
 import socket
@@ -16,13 +19,13 @@ LOGGED = re.compile(r"\[(emerg|error|warn|notice)\] (?:\d+#\d+: )?(.*?)(?: in (/
 RETURN = re.compile(r'return\s+200\s+"([^"]*)"')
 NGINX_LOOP = (
     'for d in /cases/*/; do '
-    'if [ -d "${d}root" ]; then cp -r "${d}root/." /; fi; '
+    'if [ -d "${d}root" ]; then cp -r --preserve=timestamps "${d}root/." /; fi; '
     'nginx -t -c "${d}nginx.conf" > "${d}nginx-$1.out" 2>&1; '
     'echo $? > "${d}nginx-$1.rc"; '
     'done'
 )
 NGINX_VERSION = "nginx -V 2>&1; ldd \"$(command -v nginx)\" 2>&1 | grep -i -e pcre -e libc.so; dpkg-query -W libpcre2-8-0 libpcre3 2>&1; getent ahosts localhost 2>&1"
-CASE_KEYS = {"binary", "conf", "differs", "files", "reason", "request"}
+CASE_KEYS = {"binary", "conf", "differs", "files", "gzip", "mtime", "reason", "request"}
 REQUEST_KEYS = {"method", "path", "host", "headers", "version", "differs", "reason"}
 NETWORK = "twinx-minors"
 SUBNET = "172.30.0.0/24"
@@ -83,9 +86,12 @@ def load(path):
     unknown = set(data) - CASE_KEYS
     if unknown or "conf" not in data:
         sys.exit(f"{path.name}: needs conf, may have {sorted(CASE_KEYS - {'conf'})}; unknown keys {sorted(unknown)}")
-    for name in [*data.get("files", {}), *data.get("binary", {})]:
+    for name in [*data.get("files", {}), *data.get("binary", {}), *data.get("gzip", {})]:
         if not name.startswith("/") or name in CERTS:
             sys.exit(f"{path.name}: file {name} must be an absolute path other than {sorted(CERTS)}")
+    for name, when in data.get("mtime", {}).items():
+        if name not in [*data.get("files", {}), *data.get("binary", {}), *data.get("gzip", {})] or not isinstance(when, int):
+            sys.exit(f"{path.name}: mtime {name} must name a file of the case and be an integer")
     for r in data.get("request", []):
         unknown = set(r) - REQUEST_KEYS
         if unknown or "path" not in r or r.get("version", "1.1") not in ("1.0", "1.1"):
@@ -246,6 +252,15 @@ def main():
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(bytes.fromhex(hexed))
             files[path] = list(bytes.fromhex(hexed))
+        for path, packed in data.get("gzip", {}).items():
+            target = d / "root" / path.lstrip("/")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(gzip.decompress(base64.b64decode(packed)))
+            files[path] = list(target.read_bytes())
+        for path, when in data.get("mtime", {}).items():
+            os.utime(d / "root" / path.lstrip("/"), (when, when))
+        if data.get("mtime"):
+            (work / f"{name}.mtime").write_text("".join(f"{path}\t{when}\n" for path, when in data["mtime"].items()))
         (work / f"{name}.json").write_text(json.dumps(files))
         for i, r in enumerate(data.get("request", [])):
             (work / f"{name}.request{i}.json").write_text(request_json(r))
@@ -301,7 +316,7 @@ def main():
                     failures.append(f"{name} at {minor} ({image}): nginx -t refuses, requests not sent")
                     continue
                 conf = f"/cases/{name}/nginx.conf"
-                subprocess.run(["docker", "exec", cid, "sh", "-c", f'if [ -d /cases/{name}/root ]; then cp -r /cases/{name}/root/. /; fi; nginx -c {conf}'], check=True)
+                subprocess.run(["docker", "exec", cid, "sh", "-c", f'if [ -d /cases/{name}/root ]; then cp -r --preserve=timestamps /cases/{name}/root/. /; fi; nginx -c {conf}'], check=True)
                 if not wait_port(ip, True):
                     failures.append(f"{name} at {minor} ({image}): nginx did not listen on 8080")
                     continue

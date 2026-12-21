@@ -170,6 +170,7 @@ const NOT_FILES: &str = "files must be an object that maps paths to text or byte
 
 pub struct MapFiles {
     files: BTreeMap<String, Vec<u8>>,
+    mtimes: BTreeMap<String, i64>,
     whole: bool,
     open: Cell<usize>,
     left: Cell<usize>,
@@ -177,11 +178,15 @@ pub struct MapFiles {
 
 impl MapFiles {
     pub fn new(files: BTreeMap<String, Vec<u8>>) -> MapFiles {
-        MapFiles { files, whole: false, open: Cell::new(0), left: Cell::new(MAX_TEXT) }
+        MapFiles { files, mtimes: BTreeMap::new(), whole: false, open: Cell::new(0), left: Cell::new(MAX_TEXT) }
     }
 
     pub fn whole(files: BTreeMap<String, Vec<u8>>) -> MapFiles {
         MapFiles { whole: true, ..MapFiles::new(files) }
+    }
+
+    pub fn timed(self, mtimes: BTreeMap<String, i64>) -> MapFiles {
+        MapFiles { mtimes, ..self }
     }
 }
 
@@ -237,6 +242,10 @@ impl Files for MapFiles {
     fn whole(&self) -> bool { self.whole }
 
     fn deepest(&self) -> usize { MAX_NESTED }
+
+    fn mtime(&self, path: &Path) -> Option<i64> {
+        self.mtimes.get(path.to_string_lossy().as_ref()).copied()
+    }
 }
 
 pub struct Page<'a>(pub &'a MapFiles);
@@ -568,9 +577,9 @@ fn said_json(said: &Said) -> String {
     format!("{{\"message\":{},{}}}", quote(&said.message), at_json(file, line))
 }
 
-fn check_files(files_json: &str, main: &str, whole: bool) -> Result<report::Report, String> {
+fn check_files(files_json: &str, main: &str, whole: bool, mtimes: BTreeMap<String, i64>) -> Result<report::Report, String> {
     let map = read_files(files_json).ok_or(NOT_FILES)?;
-    let files = if whole { MapFiles::whole(map) } else { MapFiles::new(map) };
+    let files = if whole { MapFiles::whole(map) } else { MapFiles::new(map) }.timed(mtimes);
     let (text, _open) = files.read(Path::new(main))?;
     Ok(report::check(&text, Path::new(main), &files, &Page(&files)))
 }
@@ -588,7 +597,11 @@ pub fn check_json(files_json: &str, main: &str) -> String {
 }
 
 pub fn check_json_with(files_json: &str, main: &str, whole: bool) -> String {
-    report_json(&check_files(files_json, main, whole).unwrap_or_else(failed_report))
+    check_json_timed(files_json, main, whole, BTreeMap::new())
+}
+
+pub fn check_json_timed(files_json: &str, main: &str, whole: bool, mtimes: BTreeMap<String, i64>) -> String {
+    report_json(&check_files(files_json, main, whole, mtimes).unwrap_or_else(failed_report))
 }
 
 fn report_json(report: &report::Report) -> String {

@@ -1,0 +1,27 @@
+differs = ["1.18", "1.19", "1.20", "1.21", "1.22", "1.23", "1.24", "1.25", "1.26", "1.27", "1.28", "1.29"]
+reason = 'before 1.30 nginx walks the base without bounds checks and nginx -t dies with a segmentation fault on this 32-byte base; twinx warns CRC32 mismatch, which nginx also prints for a base one byte short of its fixed part'
+conf = '''
+events { }
+http {
+    geo $g {
+        ranges;
+        include /etc/nginx/case/geo-binary-base-truncated/r.conf;
+    }
+    server {
+        listen 8080;
+        return 200 "$g";
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/geo-binary-base-truncated/r.conf" = '''
+10.0.0.0-10.0.0.255 a;
+'''
+
+[gzip]
+"/etc/nginx/case/geo-binary-base-truncated/r.conf.bin" = "H4sIAAAAAAAC/3N39Q/yc2fgqAgzEQr13v2GAQ0AAOLL/F8gAAAA"
+
+[mtime]
+"/etc/nginx/case/geo-binary-base-truncated/r.conf" = 1000000000
+"/etc/nginx/case/geo-binary-base-truncated/r.conf.bin" = 1000001000
