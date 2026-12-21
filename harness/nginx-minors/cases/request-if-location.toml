@@ -1,0 +1,38 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        location /a/ {
+            if ($arg_q) {
+                return 200 "if $arg_q";
+            }
+            return 200 "loc";
+        }
+        location /b/ {
+            if ($arg_q) {
+                rewrite ^ /c/ last;
+            }
+            return 200 "b";
+        }
+        location /c/ {
+            return 200 "c $uri";
+        }
+    }
+}
+'''
+
+[[request]]
+path = "/a/x?q=1"
+
+[[request]]
+path = "/a/x"
+
+[[request]]
+path = "/a/x?q=0"
+
+[[request]]
+path = "/b/x?q=1"
+
+[[request]]
+path = "/b/x"

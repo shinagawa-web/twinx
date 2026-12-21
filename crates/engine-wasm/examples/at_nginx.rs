@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use twinx_engine::nginx_version::VERSIONS;
-use twinx_engine_wasm::{at_nginx, check_failed, check_json_timed, explain_failed, explain_json};
+use twinx_engine_wasm::{at_nginx, check_failed, check_json_hosted, explain_failed, explain_json, Machine};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -17,12 +17,20 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("check") if args.len() > 3 => {
+            let (machine, args) = match args.get(1).and_then(|a| a.strip_prefix("--host=")) {
+                Some(given) => match Machine::parse(given) {
+                    Ok(m) => (m, [&args[..1], &args[2..]].concat()),
+                    Err(e) => { eprintln!("at_nginx: {e}"); return ExitCode::FAILURE }
+                },
+                None => (Machine::default(), args.clone()),
+            };
+            if args.len() < 4 { eprintln!("at_nginx: check needs a minor, a cases dir and a file"); return ExitCode::FAILURE }
             for path in &args[3..] {
                 let Some(files) = read(path) else { return ExitCode::FAILURE };
                 let Some(stem) = Path::new(path).file_stem().and_then(|s| s.to_str()) else { return ExitCode::FAILURE };
                 let conf = format!("{}/{stem}/nginx.conf", args[2]);
                 let Some(mtimes) = mtimes(&Path::new(path).with_extension("mtime")) else { return ExitCode::FAILURE };
-                println!("{path}\t{}", at_nginx(Some(&args[1]), check_failed, || check_json_timed(&files, &conf, true, mtimes)));
+                println!("{path}\t{}", at_nginx(Some(&args[1]), check_failed, || check_json_hosted(&files, &conf, true, mtimes, machine)));
             }
             ExitCode::SUCCESS
         }
@@ -35,7 +43,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         _ => {
-            eprintln!("usage: at_nginx versions | at_nginx check <minor> <cases dir> <name.json>... | at_nginx explain <minor> <nginx.conf> <files.json> <request.json>...");
+            eprintln!("usage: at_nginx versions | at_nginx check [--host=open_files=N,cpus=N,root=yes|no] <minor> <cases dir> <name.json>... | at_nginx explain <minor> <nginx.conf> <files.json> <request.json>...");
             ExitCode::FAILURE
         }
     }

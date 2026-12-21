@@ -187,6 +187,7 @@ pub struct StreamServer {
     pub proxy_protocol_listen: Vec<Socket>,
     pub ssl_listen: Vec<Socket>,
     pub defaults: Vec<Socket>,
+    pub udp_defaults: Vec<Socket>,
 }
 
 #[derive(Debug, Clone)]
@@ -443,7 +444,7 @@ pub struct StreamRead {
     pub level: StreamLevel,
 }
 
-pub fn stream_server(host: &dyn Host, d: &Directive, defaults: &HashSet<Socket>, listened: &mut HashMap<(Socket, bool), crate::listen::Listened>, obsolete: &mut Vec<String>, ignored: &mut Vec<String>, analysis: bool) -> Result<StreamServer, String> {
+pub fn stream_server(host: &dyn Host, d: &Directive, defaults: &HashSet<(Socket, bool)>, listened: &mut HashMap<(Socket, bool), crate::listen::Listened>, obsolete: &mut Vec<String>, ignored: &mut Vec<String>, analysis: bool) -> Result<StreamServer, String> {
     let inner = d.block.as_deref().unwrap_or_default();
     let mut server = StreamServer::default();
     let mut seen: Vec<(Socket, bool)> = Vec::new();
@@ -481,8 +482,8 @@ pub fn stream_server(host: &dyn Host, d: &Directive, defaults: &HashSet<Socket>,
             if has("proxy_protocol") { server.proxy_protocol_listen.push(addr.clone()) }
             if has("ssl") { server.ssl_listen.push(addr.clone()) }
             if has("default_server") {
-                if defaults.contains(&addr) { return Err(format!("a duplicate default server for {} in {}", shown(host, &e.args[0], &addr), e.at)) }
-                server.defaults.push(addr.clone());
+                if defaults.contains(&(addr.clone(), udp)) { return Err(format!("a duplicate default server for {} in {}", shown(host, &e.args[0], &addr), e.at)) }
+                if udp { server.udp_defaults.push(addr.clone()) } else { server.defaults.push(addr.clone()) }
             }
             let protocols = u8::from(has("proxy_protocol")) | (u8::from(has("ssl")) << 1);
             let given = listened.entry(socket).or_default();
@@ -740,7 +741,7 @@ impl Builder<'_> {
         self.stream_tables = parsed;
         let mut servers: Vec<StreamRead> = Vec::new();
         let mut ats = Vec::new();
-        let mut defaults: HashSet<Socket> = HashSet::new();
+        let mut defaults: HashSet<(Socket, bool)> = HashSet::new();
         let mut listened = HashMap::new();
         let mut inherited = false;
         let mut unhandled = None;
@@ -837,7 +838,7 @@ impl Builder<'_> {
                 }
             }
             if before("1.27") && !inner.iter().any(|e| ["proxy_pass", "return", "pass"].contains(&e.name.as_str())) { unhandled.get_or_insert(&d.at); }
-            defaults.extend(plain.defaults.iter().cloned());
+            defaults.extend(plain.defaults.iter().map(|a| (a.clone(), false)).chain(plain.udp_defaults.iter().map(|a| (a.clone(), true))));
             servers.push(StreamRead { server: plain, level });
             ats.push(&d.at);
         }
@@ -847,7 +848,6 @@ impl Builder<'_> {
         let certified = |s: &StreamRead| !s.level.tls.certificates.is_empty();
         let tls = |s: &StreamRead| certified(s) || s.level.tls.reject_handshake;
         let one_default = !self.names_noted() || !ssl::listens_on_a_name(block) || !servers.iter().any(tls);
-        let udp: HashSet<&Socket> = servers.iter().flat_map(|s| &s.server.udp_listen).collect();
         let certain = one_default && self.all_read(&[Context::Stream, Context::StreamServer]);
         let listening: HashMap<&Socket, Vec<usize>> = by_address(servers.iter().map(|s| &s.server.listen[..])).into_iter().collect();
         let marked: HashMap<&Socket, Vec<usize>> = by_address(servers.iter().map(|s| &s.server.defaults[..])).into_iter().collect();
@@ -858,7 +858,7 @@ impl Builder<'_> {
             let default = marked.get(addr).and_then(|m| m.iter().copied().find(|i| on.binary_search(i).is_ok())).unwrap_or(on[0]);
             if certified(&servers[default]) { continue }
             let Some(i) = (if tls(&servers[default]) { on.iter().copied().find(|&i| !tls(&servers[i])) } else { Some(default) }) else { continue };
-            if !self.analysis || certain && !(udp.contains(addr) && on.iter().any(|&i| tls(&servers[i]))) {
+            if !self.analysis || certain {
                 refused = Some(i);
                 break
             }

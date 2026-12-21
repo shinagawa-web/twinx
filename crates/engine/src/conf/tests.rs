@@ -178,6 +178,10 @@ fn loading_resolves_the_names_that_offline_leaves() {
         ("events { }\nerror_log syslog:server=k.invalid,tag=t;\n", "host not found in syslog server \"k.invalid\"", 2, 0),
         ("stream {\nlog_format s '$status';\nserver {\nlisten 127.0.0.1:8081;\nreturn x;\naccess_log syslog:server=l.invalid s;\n}\n}\n", "host not found in syslog server \"l.invalid\"", 6, 0),
         ("mail {\nauth_http 127.0.0.1:1;\nerror_log syslog:server=m.invalid;\nserver {\nlisten 127.0.0.1:8143;\nprotocol imap;\n}\n}\n", "host not found in syslog server \"m.invalid\"", 3, 0),
+        ("mail {\nserver {\nlisten n.invalid:8143;\nprotocol imap;\nauth_http o.invalid/auth;\n}\n}\n", "host not found in \"n.invalid:8143\" of the \"listen\" directive", 3, 0),
+        ("mail {\nserver {\nauth_http p.invalid/auth;\nlisten q.invalid:8143;\nprotocol imap;\n}\n}\n", "host not found in auth_http \"p.invalid/auth\"", 3, 0),
+        ("mail {\nauth_http 127.0.0.1:1;\nserver {\nlisten r.invalid:8143;\nerror_log syslog:server=s.invalid;\nprotocol imap;\n}\n}\n", "host not found in \"r.invalid:8143\" of the \"listen\" directive", 4, 0),
+        ("mail {\nauth_http 127.0.0.1:1;\nserver {\nerror_log syslog:server=t.invalid;\nlisten u.invalid:8143;\nprotocol imap;\n}\n}\n", "host not found in syslog server \"t.invalid\"", 4, 0),
     ];
     for (text, error, line, noted) in cases {
         let offline = crate::report::check(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals);

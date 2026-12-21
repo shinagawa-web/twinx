@@ -77,6 +77,8 @@ done
 STAMP = re.compile(r"^(?:\d{4}/\d\d/\d\d \d\d:\d\d:\d\d|nginx:) (\[\w+\]) (?:\d+#\d+: )?")
 STARTED = re.compile(r"\bstart [a-z ]+ (\d+)$")
 STOP = ("signal process started", "signal 15 (SIGTERM) received")
+HOST_INPUTS = "ulimit -Sn; nproc; id -u"
+RLIMIT = re.compile(r"getrlimit\(RLIMIT_NOFILE\): (\d+):")
 NGINX_VERSION = "nginx -V 2>&1; ldd \"$(command -v nginx)\" 2>&1 | grep -i -e pcre -e libc.so; dpkg-query -W libpcre2-8-0 libpcre3 2>&1; getent ahosts localhost 2>&1"
 CASE_KEYS = {"binary", "conf", "differs", "docroot", "files", "gzip", "mtime", "reason", "request"}
 REQUEST_KEYS = {"method", "path", "host", "headers", "version", "unix", "sni", "differs", "reason"}
@@ -155,6 +157,12 @@ def start_report(root, name, minor):
     return wait.read_text().strip(), start_lines(text)
 
 
+def host_inputs(said, logs):
+    soft, cpus, uid = said.split()
+    read = next((m.group(1) for text in logs if (m := RLIMIT.search(text))), None)
+    return f"open_files={read or soft},cpus={cpus},root={'yes' if uid == '0' else 'no'}", read
+
+
 def load(path):
     data = tomllib.loads(path.read_text())
     unknown = set(data) - CASE_KEYS
@@ -189,6 +197,15 @@ def make_certs(work):
     for f in certs.iterdir():
         f.chmod(0o644)
     return {path: (certs / name).read_text() for path, name in CERTS.items()}
+
+
+def case_files(name, data, certs):
+    files = {f"/cases/{name}/nginx.conf": data["conf"], **certs, **data.get("files", {})}
+    for path, hexed in data.get("binary", {}).items():
+        files[path] = list(bytes.fromhex(hexed))
+    for path, packed in data.get("gzip", {}).items():
+        files[path] = list(gzip.decompress(base64.b64decode(packed)))
+    return files
 
 
 def request_bytes(r):
@@ -263,6 +280,8 @@ def send_h2(ip, r):
                 out += chunk
         except (TimeoutError, ConnectionResetError, StopIteration):
             pass
+    if status is None and out[:7] == b"HTTP/1." and out[9:12].isdigit():
+        return f"status {int(out[9:12])}"
     if status is None:
         return f"no answer {out[:60]!r}"
     if status == 200:
@@ -326,7 +345,11 @@ def tls(sock, sni):
 
 
 def send(ip, data, unix=None, sni=None):
-    with tls(connect(ip, unix), sni) as s:
+    try:
+        secured = tls(connect(ip, unix), sni)
+    except ssl.SSLError as e:
+        return f"handshake alert {(e.reason or '').removeprefix('TLSV1_').removeprefix('SSLV3_ALERT_').lower()}"
+    with secured as s:
         s.sendall(data)
         out = b""
         try:
@@ -387,6 +410,8 @@ def twinx_answer(answer, conf, r):
         if answer["error"]["message"].startswith("nginx resets the HTTP/2 stream with PROTOCOL_ERROR"):
             return "stream reset 1"
         return "error " + answer["error"]["message"]
+    if answer.get("handshake"):
+        return f"handshake alert {answer['handshake']}"
     if answer.get("status") is not None:
         return f"status {answer['status']}"
     followed = answer.get("answer")
@@ -403,10 +428,6 @@ def twinx_answer(answer, conf, r):
                 to = f"http://{r.get('host', 'localhost')}:8080{to}"
             return f"status {status} location {to}"
         return f"status {status}"
-    if (answer.get("location") or {}).get("adds_slash"):
-        path, _, query = r["path"].partition("?")
-        host = r.get("host", "localhost")
-        return f"status 301 location http://{host}:8080{path}/{'?' + query if query else ''}"
     lines = conf.splitlines()
     chosen = answer.get("location") or answer.get("server") or {}
     line = chosen.get("line")
@@ -444,22 +465,15 @@ def main():
         d.mkdir()
         d.chmod(0o777)
         (d / "nginx.conf").write_text(data["conf"])
-        files = {f"/cases/{name}/nginx.conf": data["conf"], **certs}
+        files = case_files(name, data, certs)
         for path, text in data.get("files", {}).items():
             target = d / "root" / path.lstrip("/")
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(text)
-            files[path] = text
-        for path, hexed in data.get("binary", {}).items():
+        for path in [*data.get("binary", {}), *data.get("gzip", {})]:
             target = d / "root" / path.lstrip("/")
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(bytes.fromhex(hexed))
-            files[path] = list(bytes.fromhex(hexed))
-        for path, packed in data.get("gzip", {}).items():
-            target = d / "root" / path.lstrip("/")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(gzip.decompress(base64.b64decode(packed)))
-            files[path] = list(target.read_bytes())
+            target.write_bytes(bytes(files[path]))
         for path, text in data.get("docroot", {}).items():
             target = d / "root" / path.lstrip("/")
             if path.endswith("/"):
@@ -500,7 +514,11 @@ def main():
                 if loud or how not in ("workers", "settled"):
                     print(f"START {how}  {minor}  {name}  {'; '.join(loud)}".rstrip())
             print(f"== start at {minor}: " + ", ".join(f"{how} {n}" for how, n in sorted(waits.items())))
-            out = subprocess.run([binary, "check", minor, "/cases"] + [str(work / f"{n}.json") for n in cases], check=True, capture_output=True, text=True).stdout
+            logs = [(root / name / f"start-{minor}.log").read_text(errors="replace") for name in cases if (root / name / f"start-{minor}.log").exists()]
+            said = subprocess.run(["docker", "exec", cid, "sh", "-c", HOST_INPUTS], check=True, capture_output=True, text=True).stdout
+            host, read = host_inputs(said, logs)
+            print(f"== host at {minor}: {host} (open_files from {'getrlimit(RLIMIT_NOFILE) in the start log' if read else 'ulimit -Sn'})")
+            out = subprocess.run([binary, "check", f"--host={host}", minor, "/cases"] + [str(work / f"{n}.json") for n in cases], check=True, capture_output=True, text=True).stdout
             twinx = {pathlib.Path(line.split("\t", 1)[0]).stem: json.loads(line.split("\t", 1)[1]) for line in out.splitlines()}
             for name, data in cases.items():
                 nginx_out = (root / name / f"nginx-{minor}.out").read_text()

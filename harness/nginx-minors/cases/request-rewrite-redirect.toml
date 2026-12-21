@@ -1,0 +1,38 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        location /t/ {
+            rewrite ^/t/(.*)$ /u/$1 redirect;
+        }
+        location /p/ {
+            rewrite ^/p/(.*)$ /q/$1 permanent;
+        }
+        location /h/ {
+            rewrite ^ http://example.com/h;
+        }
+        location /n/ {
+            rewrite ^/n/(.*)$ /m/$1?b=2? permanent;
+        }
+        location / {
+            return 200 "root";
+        }
+    }
+}
+'''
+
+[[request]]
+path = "/t/x"
+
+[[request]]
+path = "/t/x?a=1"
+
+[[request]]
+path = "/p/y"
+
+[[request]]
+path = "/h/z?a=1"
+
+[[request]]
+path = "/n/w?a=1"

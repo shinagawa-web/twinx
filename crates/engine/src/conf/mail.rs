@@ -192,6 +192,7 @@ impl Builder<'_> {
             let protocol = |n: &str| Protocol::named(n.split('_').next().unwrap_or_default());
             match d.name.as_str() {
                 "server_name" => l.server_name = Some(d.args[0].clone()),
+                "listen" if ctx == MSRV => { listen_addr(self.host, &d.args[0], self.names_noted(), 0).map_err(at)?; }
                 "timeout" => l.timeout = millis(&d.args[0]).map_err(at)?,
                 "proxy_timeout" => l.proxy_timeout = millis(&d.args[0]).map_err(at)?,
                 "proxy_pass_error_message" => l.pass_error_message = flag(d).map_err(at)?,

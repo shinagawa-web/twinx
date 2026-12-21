@@ -49,7 +49,7 @@ Some things can be missing only because the file that has them was not given. Th
 - the zone of a `proxy_cache`, `fastcgi_cache`, `scgi_cache` or `uwsgi_cache`
 - in stream, the `upstream` that a `proxy_pass` without a port names
 
-A missing certificate in http or stream also stays a note when a server listens on a host name and the default server depends on its address, or when its address also has a `quic` listen (in stream, a `udp` one) and a server on that address has a certificate or `ssl_reject_handshake`.
+A missing certificate in http or stream also stays a note when a server listens on a host name and the default server depends on its address, or when its address also has a `quic` listen and a server on that address has a certificate or `ssl_reject_handshake`.
 
 Give all the files a pattern such as `conf.d/*.conf` matches. With some of them given the `include` counts as read, and a setting in a missing one can make the answer wrong.
 

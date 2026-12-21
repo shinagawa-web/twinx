@@ -320,7 +320,6 @@ mod tests {
             ("stream {\ninclude missing.conf;\nserver {\nlisten 9000;\nproxy_pass nosuch;\n}\n}", "no port in upstream \"nosuch\""),
             ("stream {\nserver {\nlisten 9000;\nproxy_pass a.example:9001;\n}\n}", "host not found in upstream \"a.example\""),
             ("stream {\nlog_format tls '$ssl_curve';\nserver {\nlisten 9000;\nreturn a;\naccess_log a.log TLS;\n}\n}", "the value of $ssl_curve is not known: twinx does not provide it"),
-            ("stream {\nserver {\nlisten 443 ssl;\nreturn a;\nssl_certificate a.crt;\nssl_certificate_key a.key;\n}\nserver {\nlisten 443 udp default_server;\nlisten 443 ssl;\nserver_name b;\nreturn a;\n}\n}", NO_CERTIFICATE),
             ("mail {\nauth_http 127.0.0.1:1;\ninclude missing.conf;\nserver {\nlisten 993 ssl;\n}\n}", NO_CERTIFICATE),
             ("mail {\nauth_http 127.0.0.1:1;\nserver {\nlisten 993 ssl;\nssl_certificate a.crt;\ninclude missing.conf;\n}\n}", "no \"ssl_certificate_key\" is defined for certificate \"/c/a.crt\""),
             ("events { }\nhttp {\nupstream u {\ninclude missing.conf;\n}\n}", "no servers are inside upstream"),
@@ -401,7 +400,18 @@ mod tests {
         let text = "stream {\nserver {\nlisten 443 ssl;\nreturn a;\nssl_certificate a.crt;\nssl_certificate_key a.key;\n}\nserver {\nlisten 443 udp default_server;\nlisten 443 ssl;\nserver_name b;\nreturn a;\n}\nserver {\nlisten 8443 ssl;\nreturn a;\n}\n}";
         let report = checked(text, Vec::new());
         assert_eq!((report.refused, report.error), (true, Some(said(NO_CERTIFICATE, "/c/t.conf", 14))));
-        assert_eq!(report.notes.iter().filter(|n| n.what == NO_CERTIFICATE).map(|n| n.at.as_str()).collect::<Vec<_>>(), ["/c/t.conf:8"]);
+        assert_eq!(report.notes.iter().filter(|n| n.what == NO_CERTIFICATE).count(), 0);
+    }
+
+    #[test]
+    fn a_udp_default_server_does_not_decide_the_certificates_of_tcp_servers() {
+        let text = "stream {\nserver {\nlisten 443 ssl;\nreturn a;\nssl_certificate a.crt;\nssl_certificate_key a.key;\n}\nserver {\nlisten 443 udp default_server;\nlisten 443 ssl;\nserver_name b;\nreturn a;\n}\n}";
+        let report = checked(text, Vec::new());
+        assert_eq!((report.refused, report.error), (false, None));
+        assert_eq!(report.notes.iter().filter(|n| n.what == NO_CERTIFICATE).count(), 0);
+        let text = "stream {\nserver {\nlisten 443 udp default_server;\nreturn a;\n}\nserver {\nlisten 443 ssl default_server;\nreturn a;\n}\n}";
+        let report = checked(text, Vec::new());
+        assert_eq!((report.refused, report.error), (true, Some(said(NO_CERTIFICATE, "/c/t.conf", 6))));
     }
 
     #[test]
