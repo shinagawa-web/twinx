@@ -1,0 +1,6 @@
+conf = '''
+events { }
+http {
+    load_module modules/ngx_http_geoip_module.so;
+}
+'''

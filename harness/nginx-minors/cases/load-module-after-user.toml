@@ -1,0 +1,5 @@
+conf = '''
+user nginx;
+load_module modules/ngx_http_geoip_module.so;
+events { }
+'''
