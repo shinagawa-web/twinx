@@ -42,10 +42,9 @@ pub fn not_implemented(name: &str) -> String {
 }
 
 const LACKS: &[(&[&str], &str)] = &[
-    (&["xslt_*", "xml_entities"], "libxslt"),
+    (&["xslt_*", "xml_entities", "xml_external_entities"], "libxslt"),
     (&["image_filter*"], "libgd"),
     (&["ssl_engine"], "an OpenSSL ENGINE"),
-    (&["ssl_ech_file"], "ECH keys"),
 ];
 
 pub fn close_match(name: &str) -> Option<&'static str> {
@@ -121,7 +120,6 @@ mod tests {
     #[test]
     fn not_implemented_names_what_twinx_lacks() {
         assert_eq!(not_implemented("ssl_engine"), "\"ssl_engine\" directive is not supported by twinx: it needs an OpenSSL ENGINE");
-        assert_eq!(not_implemented("ssl_ech_file"), "\"ssl_ech_file\" directive is not supported by twinx: it needs ECH keys");
         assert_eq!(not_implemented("xml_entities"), "\"xml_entities\" directive is not supported by twinx: it needs libxslt");
         assert_eq!(not_implemented("perl"), "\"perl\" directive is not implemented by twinx");
     }

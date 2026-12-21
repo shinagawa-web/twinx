@@ -1,0 +1,7 @@
+conf = '''
+load_module modules/ngx_http_xslt_filter_module.so;
+events { }
+http {
+    xslt_last_modified yes;
+}
+'''

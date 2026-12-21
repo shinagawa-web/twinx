@@ -165,12 +165,12 @@ impl Builder<'_> {
         let given = |block: &[Directive], name| block.iter().any(|d| d.name == name);
         let default = |name| !given(block, name) && block.iter().any(|d| d.name == "server" && !given(d.block.as_deref().unwrap_or_default(), name));
         if default("client_body_temp_path") { self.temp_path("client_body_temp", &[], None)?; }
-        servers.iter().flat_map(|s| [&s.level].into_iter().chain(s.locations.iter().map(|l| &l.level))).try_for_each(|l| {
-            check_buffers("proxy", (l.proxy_buffer_size, l.proxy_buffers), (l.proxy_busy_buffers_size, l.proxy_temp_file_write_size, l.proxy_max_temp_file_size))?;
-            check_buffers("fastcgi", (l.fastcgi_buffer_size, l.fastcgi_buffers), (l.fastcgi_busy_buffers_size, l.fastcgi_temp_file_write_size, l.fastcgi_max_temp_file_size))?;
-            check_buffers("scgi", (l.scgi_buffer_size, l.scgi_buffers), (l.scgi_busy_buffers_size, l.scgi_temp_file_write_size, l.scgi_max_temp_file_size))?;
-            check_buffers("uwsgi", (l.uwsgi_buffer_size, l.uwsgi_buffers), (l.uwsgi_busy_buffers_size, l.uwsgi_temp_file_write_size, l.uwsgi_max_temp_file_size))
-        }).map_err(|e| { self.failed_at_http_end = true; at_end(e) })?;
+        let levels = || servers.iter().flat_map(|s| [&s.level].into_iter().chain(s.locations.iter().map(|l| &l.level)));
+        levels().try_for_each(|l| check_buffers("proxy", (l.proxy_buffer_size, l.proxy_buffers), (l.proxy_busy_buffers_size, l.proxy_temp_file_write_size, l.proxy_max_temp_file_size)))
+            .and_then(|_| levels().try_for_each(|l| check_buffers("fastcgi", (l.fastcgi_buffer_size, l.fastcgi_buffers), (l.fastcgi_busy_buffers_size, l.fastcgi_temp_file_write_size, l.fastcgi_max_temp_file_size))))
+            .and_then(|_| levels().try_for_each(|l| check_buffers("uwsgi", (l.uwsgi_buffer_size, l.uwsgi_buffers), (l.uwsgi_busy_buffers_size, l.uwsgi_temp_file_write_size, l.uwsgi_max_temp_file_size))))
+            .and_then(|_| levels().try_for_each(|l| check_buffers("scgi", (l.scgi_buffer_size, l.scgi_buffers), (l.scgi_busy_buffers_size, l.scgi_temp_file_write_size, l.scgi_max_temp_file_size))))
+            .map_err(|e| { self.failed_at_http_end = true; at_end(e) })?;
         if default("proxy_temp_path") { self.temp_path("proxy_temp", &[1, 2], None)?; }
         if default("fastcgi_temp_path") { self.temp_path("fastcgi_temp", &[1, 2], None)?; }
         if default("uwsgi_temp_path") { self.temp_path("uwsgi_temp", &[1, 2], None)?; }

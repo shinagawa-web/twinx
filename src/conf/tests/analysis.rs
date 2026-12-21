@@ -258,7 +258,6 @@ fn analysis_skips_what_twinx_does_not_implement() {
     let (built, notes) = analyzed("events { } http { upstream u { server 127.0.0.1:8081; perl d; } server { if ($uri) { perl b; } location / { if ($uri) { perl c; } limit_except GET { perl a; } } } }");
     assert!(built.is_ok(), "{built:?}");
     assert_eq!(notes, ["t.conf:1: unknown directive \"perl\""; 4]);
-    assert_eq!(build_text("stream { server { listen 1; return 1; ssl_ech_file x; } }").unwrap_err(), "\"ssl_ech_file\" directive is not supported by twinx: it needs ECH keys in t.conf:1");
     assert_eq!(build_text("http { brotli on; }").unwrap_err(), "unknown directive \"brotli\" in t.conf:1");
 }
 
@@ -310,10 +309,9 @@ fn analysis_refuses_a_skipped_directive_where_nginx_does_not_allow_it() {
     assert_eq!(refused("events { } http { server { location / { if ($uri) { userid_p3p x; } } } }"), "\"userid_p3p\" directive is not allowed here in t.conf:1");
     assert_eq!(refused("events { } http { server { location / { limit_except GET { userid_p3p x; } } } }"), "\"userid_p3p\" directive is not allowed here in t.conf:1");
     assert_eq!(refused("events { } http { upstream u { server 127.0.0.1:1; userid_p3p x; } }"), "\"userid_p3p\" directive is not allowed here in t.conf:1");
-    let (built, notes) = analyzed("events { } stream { upstream u { server 127.0.0.1:1; } server { listen 1; ssl_ech_file x; proxy_pass u; } }");
+    let (built, notes) = analyzed("events { } stream { upstream u { server 127.0.0.1:1; } server { listen 1; foo_bar x; proxy_pass u; } }");
     assert!(built.is_ok(), "{built:?}");
-    assert_eq!(notes, ["t.conf:1: \"ssl_ech_file\" directive is not supported by twinx: it needs ECH keys"]);
-    assert_eq!(build_text("stream { server { listen 1; return 1; ssl_ech_file x; } }").unwrap_err(), "\"ssl_ech_file\" directive is not supported by twinx: it needs ECH keys in t.conf:1");
+    assert_eq!(notes, ["t.conf:1: unknown directive \"foo_bar\", perhaps from a third-party module"]);
 }
 
 #[test]
@@ -328,11 +326,11 @@ fn analysis_reads_stream_and_mail_with_the_table() {
     assert_eq!(refused("events { }\nmail {\nserver {\nlisten 1;\nuserid_p3p x;\n}\n}"), not_allowed("userid_p3p", 5));
     assert_eq!(refused("events { }\nmail {\nserver {\nlisten 1;\nprotocol;\n}\n}"), invalid("protocol", 5));
     assert_eq!(refused("events { }\nhttp {\nproxy_timeout 1s;\n}"), not_allowed("proxy_timeout", 3));
-    let text = "events { }\nstream {\nssl_ech_file x;\nserver {\nlisten 127.0.0.1:9000;\nproxy_pass 127.0.0.1:9001;\n}\n}\nmail {\nauth_http 127.0.0.1:9002;\nserver {\nlisten 127.0.0.1:2525;\nprotocol smtp;\n}\n}\nhttp { server { listen 127.0.0.1:8080; } }\n";
+    let text = "events { }\nstream {\nfoo_bar x;\nserver {\nlisten 127.0.0.1:9000;\nproxy_pass 127.0.0.1:9001;\n}\n}\nmail {\nauth_http 127.0.0.1:9002;\nserver {\nlisten 127.0.0.1:2525;\nprotocol smtp;\n}\n}\nhttp { server { listen 127.0.0.1:8080; } }\n";
     let (built, notes) = analyzed(text);
     let built = built.unwrap();
     assert_eq!((built.servers.len(), built.mail.len(), built.stream.len()), (1, 1, 1));
-    assert_eq!(notes, ["t.conf:3: \"ssl_ech_file\" directive is not supported by twinx: it needs ECH keys"]);
+    assert_eq!(notes, ["t.conf:3: unknown directive \"foo_bar\", perhaps from a third-party module"]);
     let (built, notes) = analyzed("events { } stream { server { listen 1; foo_bar 1; } }");
     assert!(built.is_ok(), "{built:?}");
     assert_eq!(notes.last().unwrap(), "t.conf:1: unknown directive \"foo_bar\", perhaps from a third-party module");

@@ -258,6 +258,7 @@ pub struct StreamTls {
     pub reject_handshake: bool,
     pub compress: bool,
     pub dhparam: Option<PathBuf>,
+    pub ech: bool,
     pub curves: Option<String>,
     pub ticket_keys: Vec<PathBuf>,
     pub tickets: bool,
@@ -281,7 +282,7 @@ impl Default for StreamSessionCache {
 
 impl Default for StreamTls {
     fn default() -> StreamTls {
-        StreamTls { certificates: Vec::new(), keys: Vec::new(), password_file: None, certificate_cache: None, protocols: crate::tls_names::default_protocols(), ciphers: None, prefer: false, conf_commands: Vec::new(), verify: 0, verify_depth: 1, client_certificate: None, trusted_certificate: None, crl: None, ocsp: None, ocsp_responder: None, ocsp_cache: None, alpn: Vec::new(), reject_handshake: false, compress: false, dhparam: None, curves: None, ticket_keys: Vec::new(), tickets: SessionOptions::default().tickets, stapling: (false, Stapling::default()), session_cache: StreamSessionCache::default(), session_timeout: SessionOptions::default().timeout }
+        StreamTls { certificates: Vec::new(), keys: Vec::new(), password_file: None, certificate_cache: None, protocols: crate::tls_names::default_protocols(), ciphers: None, prefer: false, conf_commands: Vec::new(), verify: 0, verify_depth: 1, client_certificate: None, trusted_certificate: None, crl: None, ocsp: None, ocsp_responder: None, ocsp_cache: None, alpn: Vec::new(), reject_handshake: false, compress: false, dhparam: None, ech: false, curves: None, ticket_keys: Vec::new(), tickets: SessionOptions::default().tickets, stapling: (false, Stapling::default()), session_cache: StreamSessionCache::default(), session_timeout: SessionOptions::default().timeout }
     }
 }
 
@@ -811,6 +812,7 @@ impl Builder<'_> {
                 files.extend(tls.stapling.1.file.iter().filter(|_| tls.stapling.0).map(|f| (Kind::Stapling, f.clone(), given("ssl_stapling_file"))));
                 if !files.is_empty() { self.stream_tls_files(crate::tls_files::Load { prefix: self.prefix.to_path_buf(), module: "", files, passwords: level.tls.password_file.clone(), stapling: None }) }
             }
+            if used && level.tls.ech && conflict.is_none() { self.obsolete.push(ssl::ECH_IGNORED.into()) }
             if let Some(Err(error)) = level.tls.curves.as_deref().filter(|_| used && self.analysis && !self.loading).map(crate::tls_names::server_curves) {
                 self.stream_tls(ssl::Load::Refused { error })
             }
@@ -994,6 +996,7 @@ impl Builder<'_> {
                 "ssl_session_ticket_key" => ticket_keys.get_or_insert_default().push(self.path(&d.args[0])),
                 "ssl_certificate_compression" => p.tls.compress = flag(d).map_err(at)?,
                 "ssl_dhparam" => p.tls.dhparam = Some(self.path(&d.args[0])),
+                "ssl_ech_file" => p.tls.ech = true,
                 "ssl_ecdh_curve" => p.tls.curves = Some(d.args[0].clone()),
                 "ssl_password_file" => {
                     p.tls.password_file = Some(self.path(&d.args[0]));

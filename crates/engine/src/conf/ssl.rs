@@ -28,6 +28,7 @@ pub const SSL_DIRECTIVES: &[Spec] = &[
     ("ssl_session_tickets", SSM, 1, 1, false),
     ("ssl_certificate_compression", SSM, 1, 1, false),
     ("ssl_dhparam", SSM, 1, 1, false),
+    ("ssl_ech_file", SSM, 1, 1, false),
     ("ssl_ecdh_curve", SSM, 1, 1, false),
     ("ssl_session_ticket_key", SSM, 1, 1, false),
     ("ssl_session_timeout", SSM, 1, 1, false),
@@ -69,6 +70,7 @@ pub const SSL_DIRECTIVES: &[Spec] = &[
     ("ssl_trusted_certificate", HTTP | SRV, 1, 1, false),
     ("ssl_buffer_size", HTTP | SRV, 1, 1, false),
     ("ssl_dhparam", HTTP | SRV, 1, 1, false),
+    ("ssl_ech_file", HTTP | SRV, 1, 1, false),
     ("ssl_early_data", HTTP | SRV, 1, 1, false),
     ("ssl_client_certificate", HTTP | SRV, 1, 1, false),
     ("ssl_crl", HTTP | SRV, 1, 1, false),
@@ -100,6 +102,8 @@ pub const SSL_NOTES: &[(&str, &str, &str)] = &[
         "in http, stream and mail, rustls offers for TLS 1.2 only ECDHE suites with AES-GCM or ChaCha20-Poly1305, over the X25519, P-256 and P-384 groups; RSA key exchange, CBC, CCM, ARIA, CAMELLIA and DHE suites and the X448 and P-521 groups are not available, so twinx offers only the suites of the list it has. A TLS 1.2 client that offers only the others, such as IE 11 on Windows 7 or 8.1 with an RSA certificate or Safari 6 to 8, connects to nginx but not to twinx (`harness/nginx-tests/extra/twinx_ssl_legacy_clients.t`). A list left with none of the suites rustls has gives the TLS 1.3 suites alone with TLS 1.3 on, and is refused as not implemented with TLS 1.3 off.",
     ),
 ];
+
+pub const ECH_IGNORED: &str = "\"ssl_ech_file\" is not supported on this platform, ignored";
 
 pub fn verify_client(value: &str) -> Result<u8, String> {
     crate::units::word(value, &[("off", 0), ("on", 1), ("optional", 2), ("optional_no_ca", 3)])
@@ -298,6 +302,7 @@ impl Builder<'_> {
             }
             "ssl_trusted_certificate" => level.ssl_trusted_certificate = Some(self.path(&d.args[0])),
             "ssl_dhparam" => level.ssl_dhparam = Some(self.path(&d.args[0])),
+            "ssl_ech_file" => level.ssl_ech_file = true,
             "ssl_buffer_size" => level.ssl_buffer_size = Some((size(&d.args[0]).map_err(|_| invalid())?, d.at.clone())),
             "ssl_client_certificate" => level.ssl_client_certificate = Some(self.path(&d.args[0])),
             "ssl_crl" => level.ssl_crl = Some(self.path(&d.args[0])),
@@ -342,6 +347,7 @@ macro_rules! ssl_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($re
     pub ssl_verify_client: u8,
     pub ssl_trusted_certificate: Option<PathBuf>,
     pub ssl_dhparam: Option<PathBuf>,
+    pub ssl_ech_file: bool,
     pub ssl_buffer_size: Option<(u64, String)>,
     pub ssl_client_certificate: Option<PathBuf>,
     pub ssl_crl: Option<PathBuf>,

@@ -573,3 +573,22 @@ fn ssl_stapling_warns_of_each_certificate_it_cannot_staple() {
     assert_eq!(crate::conf::build_refusing(&parse(&text, Path::new("t.conf")).unwrap(), &dir, &crate::host::Os).map(|c| c.warnings).unwrap_or_else(|r| r.warnings), [warning]);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn ssl_ech_file_is_ignored_with_a_warning_in_each_server_that_does_tls() {
+    use twinx_engine::nginx_version::{with, NginxVersion};
+    let warned = "\"ssl_ech_file\" is not supported on this platform, ignored";
+    let pair = "ssl_certificate $ssl_server_name.crt; ssl_certificate_key $ssl_server_name.key;";
+    let http = format!("events {{ }} http {{ ssl_ech_file missing.pem; server {{ listen 127.0.0.1:8443 ssl; {pair} }} server {{ listen 127.0.0.1:8080; }} server {{ listen 127.0.0.1:8444 ssl; ssl_reject_handshake on; }} }}");
+    let stream = format!("events {{ }} stream {{ server {{ listen 127.0.0.1:9443 ssl; {pair} ssl_ech_file a.pem; ssl_ech_file b.pem; return x; }} server {{ listen 127.0.0.1:9000; ssl_ech_file a.pem; return x; }} }}");
+    for minor in ["1.29", "1.30", "1.31"] {
+        with(NginxVersion::find(minor).ok(), || {
+            assert_eq!(build_text(&http).unwrap().warnings, [warned; 2], "{minor}");
+            assert_eq!(build_text(&stream).unwrap().warnings, [warned], "{minor}");
+        });
+    }
+    with(NginxVersion::find("1.28").ok(), || {
+        assert_eq!(build_text(&http).unwrap_err(), "unknown directive \"ssl_ech_file\" in t.conf:1");
+        assert_eq!(build_text(&stream).unwrap_err(), "unknown directive \"ssl_ech_file\" in t.conf:1");
+    });
+}
