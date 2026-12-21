@@ -1,0 +1,43 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080 ssl default_server;
+        ssl_reject_handshake on;
+        return 200 "default";
+    }
+    server {
+        listen 8080 ssl;
+        server_name a.example;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        return 200 "a";
+    }
+    server {
+        listen 8080 ssl;
+        server_name r.example;
+        ssl_reject_handshake on;
+        return 200 "r";
+    }
+}
+'''
+
+[[request]]
+path = "/"
+host = "a.example"
+sni = "a.example"
+
+[[request]]
+path = "/"
+host = "r.example"
+sni = "A.example."
+
+[[request]]
+path = "/"
+host = "a.example"
+sni = "r.example"
+
+[[request]]
+path = "/"
+host = "a.example"
+sni = "other.example"

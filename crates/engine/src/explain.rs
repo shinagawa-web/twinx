@@ -101,6 +101,13 @@ pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>
     Ok(Ok(Chosen { on, server, named: found.map(|f| f.1), location, level, adds_slash, uri, predicates, status, asked }))
 }
 
+pub fn handshake(config: &ReadConfig, ask: &Ask) -> Result<Option<&'static str>, String> {
+    let Some(sni) = ask.sni.as_deref() else { return Ok(None) };
+    let on = listen(config, &ask.host, ask.port, ask.unix.as_deref())?;
+    let named = crate::request::valid_host(sni).and_then(|s| route::named(config, on, Some(&s), &Default::default()).ok().flatten()).map(|f| f.0);
+    Ok(named.unwrap_or_else(|| route::default_server(config, on)).level.ssl_reject_handshake.then_some("unrecognized_name"))
+}
+
 impl Chosen<'_> {
     pub fn server_reason(&self) -> &'static str {
         match self.named {
@@ -196,6 +203,19 @@ mod tests {
 
     fn ask(host: &str, method: &str, target: &str) -> Ask {
         Ask { method: method.into(), host: host.into(), authority: host.into(), port: 80, target: target.into(), headers: Vec::new(), version: "HTTP/1.1".into(), host_header: true, unix: None, files: None, sni: None }
+    }
+
+    #[test]
+    fn rejects_the_handshake_on_the_server_chosen_by_sni() {
+        let a = accepted("server { listen 443 ssl default_server; server_name d; ssl_reject_handshake on; }\nserver { listen 443 ssl; server_name s; ssl_certificate c; ssl_certificate_key k; }\nserver { listen 443 ssl; server_name r; ssl_reject_handshake on; }");
+        let alert = |sni: Option<&str>, host: &str| handshake(&a.config, &Ask { port: 443, sni: sni.map(Into::into), ..ask(host, "GET", "/") }).unwrap();
+        assert_eq!(alert(Some("s"), "d"), None);
+        assert_eq!(alert(Some("S."), "r"), None);
+        assert_eq!(alert(Some("r"), "s"), Some("unrecognized_name"));
+        assert_eq!(alert(Some("x"), "s"), Some("unrecognized_name"));
+        assert_eq!(alert(Some("d"), "s"), Some("unrecognized_name"));
+        assert_eq!(alert(None, "d"), None);
+        assert_eq!(handshake(&a.config, &Ask { port: 444, sni: Some("s".into()), ..ask("s", "GET", "/") }).unwrap_err(), "no server listens on port 444");
     }
 
     #[test]
