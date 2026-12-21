@@ -470,6 +470,19 @@ mod tests {
             assert_eq!(checked_at(minor, "server {\nlisten 127.0.0.1:8080 backlog=0;\n}\n").error, Some(said("invalid backlog \"backlog=0\"", "/c/t.conf", 2)));
             assert_eq!(checked_at(minor, &stream("backlog=0")).error, Some(said("invalid backlog \"backlog=0\"", "/c/t.conf", 3)));
         }
+        for minor in ["1.18", "1.21", "1.30", "1.31"] {
+            for p in ["fastopen=", "fastopen=x", "fastopen=-1", "fastopen=99999999999999999999"] {
+                assert_eq!(checked_at(minor, &format!("server {{\nlisten 127.0.0.1:8080 {p};\n}}\n")).error, Some(said(&format!("invalid fastopen \"{p}\""), "/c/t.conf", 2)), "{minor} {p}");
+                let refused = if minor < "1.21" { message(p, minor) } else { format!("invalid fastopen \"{p}\"") };
+                assert_eq!(checked_at(minor, &stream(p)).error, Some(said(&refused, "/c/t.conf", 3)), "{minor} {p}");
+            }
+            for v in ["", "0:0:0", "::", "0", "x", "1ms", "1s:1s:x", "1:2:3:4"] {
+                let refused = Some(said(&format!("invalid so_keepalive value: \"{v}\""), "/c/t.conf", 2));
+                assert_eq!(checked_at(minor, &format!("server {{\nlisten 127.0.0.1:8080 so_keepalive={v};\n}}\n")).error, refused, "{minor} {v}");
+                assert_eq!(checked_at(minor, &stream(&format!("so_keepalive={v}"))).error, Some(said(&format!("invalid so_keepalive value: \"{v}\""), "/c/t.conf", 3)), "{minor} {v}");
+            }
+            assert_eq!(checked_at(minor, &stream("so_keepalive=::5")).error, None, "{minor}");
+        }
         let udp = stream("udp backlog=5 fastopen=5");
         assert_eq!(checked_at("1.24", &udp).error, Some(said("\"listen\" directive \"backlog\" parameter is incompatible with \"udp\"", "/c/t.conf", 3)));
         assert_eq!(checked_at("1.25", &udp).error, Some(said("\"listen\" directive \"fastopen\" parameter is incompatible with \"udp\"", "/c/t.conf", 3)));

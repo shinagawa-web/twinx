@@ -1,0 +1,9 @@
+conf = '''
+events { }
+stream {
+    server {
+        listen 9000 so_keepalive=1s:1s:x;
+        return a;
+    }
+}
+'''
