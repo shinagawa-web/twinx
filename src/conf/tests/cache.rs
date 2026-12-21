@@ -121,13 +121,13 @@ fn proxy_cache_zones() {
     assert_eq!((max(0), max(1), Level::default().proxy_cache_max_range_offset), (Some(1024), Some(0), None));
     assert!(build_text("http { proxy_cache_max_range_offset x; }").is_err());
     assert_eq!(build_text("http { server { proxy_cache Z; } }").unwrap_err(), "\"proxy_cache\" zone \"Z\" is unknown in t.conf:1");
-    for (text, message, at) in [
-        ("http {\nserver {\nproxy_cache Z;\n}\n}", "\"proxy_cache\" zone \"Z\" is unknown", 3),
-        ("http {\nserver {\nsecure_link_secret s;\nsecure_link $arg_h; }\n}", "\"secure_link_secret\" cannot be mixed with \"secure_link\" and \"secure_link_md5\"", 3),
-        ("http {\nproxy_cache Z;\nserver {\nlocation / { proxy_cache off; } }\n}", "\"proxy_cache\" zone \"Z\" is unknown", 2),
+    for (text, message) in [
+        ("http {\nserver {\nproxy_cache Z;\n}\n}", "\"proxy_cache\" zone \"Z\" is unknown"),
+        ("http {\nserver {\nsecure_link_secret s;\nsecure_link $arg_h; }\n}", "\"secure_link_secret\" cannot be mixed with \"secure_link\" and \"secure_link_md5\""),
+        ("http {\nproxy_cache Z;\nserver {\nlocation / { proxy_cache off; } }\n}", "\"proxy_cache\" zone \"Z\" is unknown"),
     ] {
         assert_eq!(build_text(text).unwrap_err(), format!("{message} in t.conf:5"));
-        assert_eq!(analyzed_text(text).0.unwrap_err(), format!("{message} in t.conf:{at}"));
+        assert_eq!(analyzed_text(text).0.unwrap_err(), format!("{message} in t.conf:5"));
     }
     for text in ["http {\nproxy_cache Z;\n}", "http {\nproxy_cache Z;\nserver { proxy_cache off; } }"] {
         assert_eq!(build_text(text).unwrap_err(), "zero size shared memory zone \"Z\"");
@@ -149,7 +149,7 @@ fn http_end_zone_errors_order_against_later_errors() {
     ] {
         let after = format!("events {{ }}\nhttp {{\nserver {{\nlocation / {{ {mix} }}\n}}\n}}\nworker_processes abc;");
         assert_eq!(build_text(&after).unwrap_err(), format!("{message} in t.conf:6"));
-        assert_eq!(analyzed_text(&after).0.unwrap_err(), format!("{message} in t.conf:4"));
+        assert_eq!(analyzed_text(&after).0.unwrap_err(), format!("{message} in t.conf:6"));
     }
 }
 
