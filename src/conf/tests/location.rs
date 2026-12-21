@@ -328,3 +328,14 @@ fn a_map_hash_error_comes_before_a_buffer_error_and_other_hash_errors_after() {
     let two = format!("server_names_hash_bucket_size 3;\nserver {{ listen 127.0.0.1:8080; server_name {name}; {buffers} }}\nserver {{ listen 127.0.0.1:8080; server_name b; }}\n\n");
     assert_eq!(build_text(&format!("http {{\n{two}}}")).unwrap_err(), busy);
 }
+
+#[test]
+fn several_buffer_errors_are_reported_module_by_module_over_all_servers() {
+    let bad = |m: &str| format!("location /{m} {{ {m}_buffer_size 64k; {m}_buffers 2 4k; }}");
+    let busy = |m: &str, line: u32| format!("\"{m}_busy_buffers_size\" must be less than the size of all \"{m}_buffers\" minus one buffer in t.conf:{line}");
+    let two = |a: &str, b: &str| build_text(&format!("http {{\nserver {{ listen 8080; {} }}\nserver {{ listen 8081; {} }}\n}}", bad(a), bad(b))).unwrap_err();
+    assert_eq!(two("fastcgi", "proxy"), busy("proxy", 4));
+    assert_eq!(two("scgi", "uwsgi"), busy("uwsgi", 4));
+    assert_eq!(two("uwsgi", "fastcgi"), busy("fastcgi", 4));
+    assert_eq!(build_text(&format!("http {{\nserver {{ listen 8080; {} {} }}\n}}", bad("scgi"), bad("uwsgi"))).unwrap_err(), busy("uwsgi", 3));
+}
