@@ -15,7 +15,7 @@ use tokio::task::JoinHandle;
 
 use crate::body::{Body, Buffers, Came, Sizes};
 use crate::coding::Coder;
-use crate::conf::{Config, CookieFlags, CookiePattern, CookieRewrite, Fallback, Flag, Level, LevelMethods, Match, Op, Proxy, Server, SslToMethods, TryFiles};
+use crate::conf::{Config, CookieFlags, CookiePattern, CookieRewrite, Fallback, Level, LevelMethods, Match, Op, Proxy, Server, SslToMethods, TryFiles};
 use crate::conf::kind::{Kind, Plain, Runtime};
 use twinx_engine::conf::{ConfigOf, LevelOf, OpOf, ServerOf};
 use twinx_engine::pass::PlainPass;
@@ -23,9 +23,10 @@ use twinx_engine::backtrack::Steps;
 use twinx_engine::pattern::Failed;
 use twinx_engine::request::{Head, decode, http11, valid_host};
 use twinx_engine::route;
-use twinx_engine::script::{Env, Value, assign, holds, render, replacement, store, unescape_redirect};
+use twinx_engine::script::{At, Env, Scripted, Stop as Ran, Value, render, store};
+pub(crate) use twinx_engine::script::Script;
 #[cfg(test)]
-use twinx_engine::script::escape_args;
+use twinx_engine::script::{escape_args, unescape_redirect};
 use crate::vars::{Evaluate, Part, Render, Template};
 use crate::expires;
 use crate::shm::{Counted, Phase, Stat};
@@ -1627,20 +1628,21 @@ fn redirect(status: u16, location: String) -> Response {
     resp
 }
 
-pub(crate) trait Run: Kind + Sized {
-    fn passes(level: &LevelOf<Self>) -> bool;
+pub(crate) trait Run: Scripted {
     fn log_at(level: &LevelOf<Self>, r: &Request, severity: &str, msg: &str);
     fn tested(level: &LevelOf<Self>, r: &Request, p: &std::path::Path) -> std::io::Result<std::fs::Metadata>;
 }
 
-impl Run for Runtime {
+impl Scripted for Runtime {
     fn passes(level: &Level) -> bool { level.proxy.is_some() }
+}
+
+impl Run for Runtime {
     fn log_at(level: &Level, r: &Request, severity: &str, msg: &str) { log_at(level, r, severity, msg, "") }
     fn tested(level: &Level, r: &Request, p: &std::path::Path) -> std::io::Result<std::fs::Metadata> { tested(level, r, p) }
 }
 
 impl Run for Plain {
-    fn passes(level: &LevelOf<Plain>) -> bool { level.proxy_id.is_some() }
     fn log_at(_: &LevelOf<Plain>, _: &Request, _: &str, _: &str) {}
     fn tested(level: &LevelOf<Plain>, r: &Request, p: &std::path::Path) -> std::io::Result<std::fs::Metadata> {
         unlinked(level, r, p, libc::O_PATH)?;
@@ -1648,20 +1650,6 @@ impl Run for Plain {
             None => std::fs::metadata(p),
             Some(_) => { unlinked(level, r, p, libc::O_RDONLY | libc::O_NONBLOCK)?; nonblocking(p).map(|o| o.1) }
         }
-    }
-}
-
-pub(crate) struct Script<'a, K: Kind> {
-    pub level: &'a LevelOf<K>,
-    pub changed: bool,
-    pub moved: bool,
-    pub proxied: bool,
-    pub said: Option<Vec<String>>,
-}
-
-impl<'a, K: Run> Script<'a, K> {
-    pub fn new(level: &'a LevelOf<K>, said: bool) -> Self {
-        Script { level, changed: false, moved: false, proxied: K::passes(level), said: said.then(Vec::new) }
     }
 }
 
@@ -1673,77 +1661,21 @@ pub(crate) enum Stop<'a> {
 }
 
 pub(crate) fn script<'a, K: Run>(to: &mut Cow<'_, Request>, ops: &'a [OpOf<K>], s: &mut Script<'a, K>) -> Stop<'a> {
-    for op in ops {
-        let rw = match op {
-            OpOf::Set(name, value) => { assign(&mut Scope { to, level: s.level, now: crate::vars::Now::default() }, name, value); continue }
-            OpOf::If(cond, body, level, written) => {
-                if let Some(said) = &mut s.said {
-                    if crate::explain::unknown(cond, to) { said.push(format!("if {} unevaluated {}", written.at, written.value)); continue }
-                }
-                let shared = to.shared.clone();
-                match holds(&mut Scope { to, level: s.level, now: crate::vars::Now::default() }, cond, &shared.steps) {
-                    Ok(true) => {}
-                    Ok(false) => continue,
-                    Err(failed) => { K::log_at(s.level, to, "alert", &failed.0); return Stop::Answer(Box::new(special(500))) }
-                }
-                if let Some(said) = &mut s.said { said.push(format!("if {} {}", written.at, written.value)) }
-                s.level = level;
-                s.proxied |= K::passes(level);
-                match script(to, body, s) { Stop::No => continue, stop => return stop }
-            }
-            OpOf::Return(code, text, at) => {
-                if let Some(said) = &mut s.said {
-                    let shown = text.render(to, &Sent::default());
-                    said.push(format!("return {at} {code}{}{shown}", if shown.is_empty() { "" } else { " " }));
-                }
-                return Stop::Return(*code, text);
-            }
-            OpOf::Break => { s.changed = false; return Stop::Yes }
-            OpOf::Rewrite(rw) => rw,
-        };
-        let notice = |to: &Request, msg: String| if s.level.rewrite_log { K::log_at(s.level, to, "notice", &msg) };
-        let caps = match rw.regex.captures(&to.uri, &to.shared.steps) {
-            Ok(caps) => caps,
-            Err(failed) => { K::log_at(s.level, to, "alert", &failed.0); return Stop::Answer(Box::new(special(500))) }
-        };
-        let Some(caps) = caps else {
-            notice(to, format!("\"{}\" does not match \"{}\"", rw.regex.as_str(), to.uri));
-            to.clear_captures();
-            continue
-        };
-        notice(to, format!("\"{}\" matches \"{}\"", rw.regex.as_str(), to.uri));
-        to.set_captures(&rw.regex, &caps);
-        let (uri, new_args) = replacement(rw, to.request_uri(), |p| Template::new(vec![p.clone()]).render(to, &Sent::default()));
-        let uri = if rw.redirect { unescape_redirect(&uri) } else { uri };
-        let old = &args(to).get(1..).unwrap_or_default().to_string();
-        let args = match new_args {
-            Some(a) if rw.add_args && !old.is_empty() => format!("?{a}&{old}"),
-            Some(a) => format!("?{a}"),
-            None if rw.add_args && !old.is_empty() => format!("?{old}"),
-            None if !rw.redirect && !old.is_empty() => "?".to_string(),
-            None => String::new(),
-        };
-        if let Some(said) = &mut s.said {
-            let flag = match (rw.redirect, rw.flag) {
-                (true, _) if rw.status == 301 => "permanent", (true, _) => "redirect",
-                (_, Flag::Last) => "last", (_, Flag::Break) => "break", (_, Flag::Next) => "no flag",
-            };
-            said.push(format!("rewrite {} {} -> {uri}{args} ({flag})", rw.written.at, to.uri));
-        }
-        if rw.redirect {
-            notice(to, format!("rewritten redirect: \"{uri}{args}\""));
-            return Stop::Answer(Box::new(redirect(rw.status, format!("{uri}{args}"))));
-        }
-        notice(to, format!("rewritten data: \"{uri}\", args: \"{}\"", args.get(1..).unwrap_or_default()));
-        if uri.is_empty() { K::log_at(s.level, to, "error", "the rewritten URI has a zero length"); return Stop::Answer(Box::new(special(500))); }
-        let target = format!("{uri}{args}");
-        to.to_mut().redirect(uri, target);
-        to.shared.rewritten.store(true, std::sync::atomic::Ordering::Relaxed);
-        to.set_internal();
-        (s.changed, s.moved) = (rw.flag != Flag::Break, true);
-        if rw.flag != Flag::Next { return Stop::Yes; }
+    let (level, shared) = (s.level, to.shared.clone());
+    scripted(&mut Scope { to, level, now: crate::vars::Now::default() }, &shared, ops, s)
+}
+
+pub(crate) fn scripted<'a, K: Kind, E: At<'a, K>>(env: &mut E, shared: &crate::vars::Shared, ops: &'a [OpOf<K>], s: &mut Script<'a, K>) -> Stop<'a>
+where K: Scripted {
+    let stop = twinx_engine::script::run(env, ops, s, &shared.steps);
+    if s.moved { shared.rewritten.store(true, std::sync::atomic::Ordering::Relaxed) }
+    match stop {
+        Ran::No => Stop::No,
+        Ran::Yes => Stop::Yes,
+        Ran::Return(code, text) => Stop::Return(code, text),
+        Ran::Redirect(status, location) => Stop::Answer(Box::new(redirect(status, location))),
+        Ran::Fail => Stop::Answer(Box::new(special(500))),
     }
-    Stop::No
 }
 
 async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (prefix, level, auto): Found<'a>, mut client: Option<&mut Stream>) -> (Box<Response>, &'a Level, Option<Request>) {
@@ -4063,13 +3995,19 @@ async fn ended(to: &Request, level: &Level, prefix: &str, stop: Stop<'_>, client
     }
 }
 
-struct Scope<'a, 'b, K: Run> {
-    to: &'a mut Cow<'b, Request>,
-    level: &'a LevelOf<K>,
-    now: crate::vars::Now,
+pub(crate) struct Scope<'l, 'a, 'b, K: Run> {
+    pub to: &'a mut Cow<'b, Request>,
+    pub level: &'l LevelOf<K>,
+    pub now: crate::vars::Now,
 }
 
-impl<K: Run> Env for Scope<'_, '_, K> {
+impl<'l, K: Run> At<'l, K> for Scope<'l, '_, '_, K> {
+    fn enter(&mut self, level: &'l LevelOf<K>) {
+        self.level = level;
+    }
+}
+
+impl<K: Run> Env for Scope<'_, '_, '_, K> {
     fn value(&self, var: &crate::vars::Var) -> Value {
         var.value(self.to, &Sent::default(), &self.now).map_or(Value::NotFound, Value::Known)
     }
@@ -4111,6 +4049,18 @@ impl<K: Run> Env for Scope<'_, '_, K> {
 
     fn log(&mut self, severity: &str, message: &str) {
         K::log_at(self.level, self.to, severity, message);
+    }
+
+    fn uri(&self) -> String {
+        self.to.uri.clone()
+    }
+
+    fn request_uri(&self) -> String {
+        self.to.request_uri().to_string()
+    }
+
+    fn args(&self) -> String {
+        args(self.to).to_string()
     }
 }
 

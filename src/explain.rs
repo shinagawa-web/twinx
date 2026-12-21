@@ -1,11 +1,13 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 
-use crate::conf::{Condition, Fallback, LevelMethods, Match};
+use crate::conf::{Fallback, LevelMethods, Match};
 use crate::http::{Pass, Script, Stop};
 use crate::vars::{Part, Render, Sent, Var};
 use twinx_engine::addr::Socket;
-use twinx_engine::conf::{Accepted, ReadConfig, ReadLevel, ReadLocation, ReadServer};
+use twinx_engine::conf::{Accepted, OpOf, ReadConfig, ReadLevel, ReadLocation, ReadServer};
+use twinx_engine::conf::kind::Plain;
+use twinx_engine::script::{At, Env, Value};
 use twinx_engine::pass::PlainPass;
 use twinx_engine::route;
 
@@ -237,7 +239,7 @@ pub fn explain(Accepted { config, passes }: &Accepted, ask: &Ask) -> Result<Vec<
     let (mut ended, mut moved) = (false, false);
     if !server.level.script.is_empty() {
         let mut s = Script { proxied: false, ..Script::new(&server.level, true) };
-        let stop = crate::http::script(&mut to, &server.level.script, &mut s);
+        let stop = said(&mut to, &server.level.script, &mut s);
         lines.extend(s.said.take().unwrap_or_default());
         ended = !matches!(stop, Stop::No | Stop::Yes);
         if !ended && s.moved {
@@ -260,7 +262,7 @@ pub fn explain(Accepted { config, passes }: &Accepted, ask: &Ask) -> Result<Vec<
             }
             let taken = limited.unwrap_or(&l.level);
             let mut s = Script::new(taken, true);
-            let stop = crate::http::script(&mut to, &taken.script, &mut s);
+            let stop = said(&mut to, &taken.script, &mut s);
             lines.extend(s.said.take().unwrap_or_default());
             level = Some(s.level);
             moved |= s.moved;
@@ -332,13 +334,30 @@ fn location_line(location: Option<&ReadLocation>) -> String {
     location.map_or_else(|| "location none".to_string(), |l| format!("location {} {}", l.at, l.args.join(" ")))
 }
 
-pub(crate) fn unknown(cond: &Condition, r: &crate::vars::Request) -> bool {
-    let vars = match cond {
-        Condition::Var(t) | Condition::Match(t, ..) => vec![t],
-        Condition::Equal(t, to, _) => vec![t, to],
-        Condition::File(..) => return true,
-    };
-    vars.iter().any(|t| t.0.iter().any(|p| matches!(p, Part::Var(v) if later(v, r))))
+struct Explained<'l, 'a, 'b>(crate::http::Scope<'l, 'a, 'b, Plain>);
+
+impl<'l> At<'l, Plain> for Explained<'l, '_, '_> {
+    fn enter(&mut self, level: &'l ReadLevel) { self.0.enter(level) }
+}
+
+impl Env for Explained<'_, '_, '_> {
+    fn value(&self, var: &Var) -> Value { if later(var, self.0.to) { Value::Unknown } else { self.0.value(var) } }
+    fn set_var(&mut self, name: &str, value: Value) { self.0.set_var(name, value) }
+    fn set_captures(&mut self, captures: Vec<(String, Vec<u8>)>) { self.0.set_captures(captures) }
+    fn clear_captures(&mut self) { self.0.clear_captures() }
+    fn redirect(&mut self, uri: String, target: String) { self.0.redirect(uri, target) }
+    fn set_internal(&mut self) { self.0.set_internal() }
+    fn internal(&self) -> bool { self.0.internal() }
+    fn file(&self, _: &str, _: char) -> Option<bool> { None }
+    fn log(&mut self, severity: &str, message: &str) { self.0.log(severity, message) }
+    fn uri(&self) -> String { self.0.uri() }
+    fn request_uri(&self) -> String { self.0.request_uri() }
+    fn args(&self) -> String { self.0.args() }
+}
+
+fn said<'a>(to: &mut std::borrow::Cow<'_, crate::vars::Request>, ops: &'a [OpOf<Plain>], s: &mut Script<'a, Plain>) -> Stop<'a> {
+    let (level, shared) = (s.level, to.shared.clone());
+    crate::http::scripted(&mut Explained(crate::http::Scope { to, level, now: crate::vars::Now::default() }), &shared, ops, s)
 }
 
 fn access_line(level: &ReadLevel) -> Option<String> {

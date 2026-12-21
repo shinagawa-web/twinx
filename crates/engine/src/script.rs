@@ -1,6 +1,9 @@
 use crate::backtrack::Steps;
+use crate::conf::OpOf;
+use crate::conf::kind::{Kind, Plain};
+use crate::conf::LevelOf;
 use crate::pattern::Failed;
-use crate::rewrite::{Condition, Rewrite};
+use crate::rewrite::{Condition, Flag, Rewrite};
 use crate::vars::{Part, Template, Var, bytes, text};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -20,6 +23,132 @@ pub trait Env {
     fn internal(&self) -> bool;
     fn file(&self, path: &str, op: char) -> Option<bool>;
     fn log(&mut self, severity: &str, message: &str);
+    fn uri(&self) -> String;
+    fn request_uri(&self) -> String;
+    fn args(&self) -> String;
+}
+
+pub trait At<'l, K: Kind>: Env {
+    fn enter(&mut self, level: &'l LevelOf<K>);
+}
+
+pub trait Scripted: Kind + Sized {
+    fn passes(level: &LevelOf<Self>) -> bool;
+}
+
+impl Scripted for Plain {
+    fn passes(level: &LevelOf<Plain>) -> bool { level.proxy_id.is_some() }
+}
+
+pub struct Script<'a, K: Kind> {
+    pub level: &'a LevelOf<K>,
+    pub changed: bool,
+    pub moved: bool,
+    pub proxied: bool,
+    pub said: Option<Vec<String>>,
+}
+
+impl<'a, K: Scripted> Script<'a, K> {
+    pub fn new(level: &'a LevelOf<K>, said: bool) -> Self {
+        Script { level, changed: false, moved: false, proxied: K::passes(level), said: said.then(Vec::new) }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Stop<'a> {
+    No,
+    Yes,
+    Return(u16, &'a Template),
+    Redirect(u16, String),
+    Fail,
+}
+
+pub fn unknown(cond: &Condition, env: &impl Env) -> bool {
+    let vars = match cond {
+        Condition::Var(t) | Condition::Match(t, ..) => vec![t],
+        Condition::Equal(t, to, _) => vec![t, to],
+        Condition::File(path, test, _) => return env.file(&render(path, env).text, *test).is_none(),
+    };
+    vars.iter().any(|t| !render(t, env).unknown.is_empty())
+}
+
+pub fn run<'l, K: Scripted, E: At<'l, K>>(env: &mut E, ops: &'l [OpOf<K>], s: &mut Script<'l, K>, steps: &Steps) -> Stop<'l> {
+    for op in ops {
+        let rw = match op {
+            OpOf::Set(name, value) => { assign(env, name, value); continue }
+            OpOf::If(cond, body, level, written) => {
+                if unknown(cond, env) {
+                    if let Some(said) = &mut s.said { said.push(format!("if {} unevaluated {}", written.at, written.value)) }
+                    continue
+                }
+                match holds(env, cond, steps) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(failed) => { env.log("alert", &failed.0); return Stop::Fail }
+                }
+                if let Some(said) = &mut s.said { said.push(format!("if {} {}", written.at, written.value)) }
+                s.level = level;
+                env.enter(level);
+                s.proxied |= K::passes(level);
+                match run(env, body, s, steps) { Stop::No => continue, stop => return stop }
+            }
+            OpOf::Return(code, text, at) => {
+                if let Some(said) = &mut s.said {
+                    let shown = render(text, &*env).text;
+                    said.push(format!("return {at} {code}{}{shown}", if shown.is_empty() { "" } else { " " }));
+                }
+                return Stop::Return(*code, text);
+            }
+            OpOf::Break => { s.changed = false; return Stop::Yes }
+            OpOf::Rewrite(rw) => rw,
+        };
+        let logged = s.level.rewrite_log;
+        let notice = |env: &mut E, msg: String| if logged { env.log("notice", &msg) };
+        let uri = env.uri();
+        let caps = match rw.regex.captures(&uri, steps) {
+            Ok(caps) => caps,
+            Err(failed) => { env.log("alert", &failed.0); return Stop::Fail }
+        };
+        let Some(caps) = caps else {
+            notice(env, format!("\"{}\" does not match \"{}\"", rw.regex.as_str(), uri));
+            env.clear_captures();
+            continue
+        };
+        notice(env, format!("\"{}\" matches \"{}\"", rw.regex.as_str(), uri));
+        let at = |i: usize| bytes(&caps.get(i));
+        let mut captures: Vec<(String, Vec<u8>)> = (0..caps.count()).map(|i| (i.to_string(), at(i))).collect();
+        captures.extend(rw.regex.names().enumerate().filter_map(|(i, name)| Some((name?.to_string(), at(i)))));
+        env.set_captures(captures);
+        let (new, new_args) = replacement(rw, &env.request_uri(), |p| render(&Template::new(vec![p.clone()]), &*env).text);
+        let new = if rw.redirect { unescape_redirect(&new) } else { new };
+        let old = env.args().get(1..).unwrap_or_default().to_string();
+        let args = match new_args {
+            Some(a) if rw.add_args && !old.is_empty() => format!("?{a}&{old}"),
+            Some(a) => format!("?{a}"),
+            None if rw.add_args && !old.is_empty() => format!("?{old}"),
+            None if !rw.redirect && !old.is_empty() => "?".to_string(),
+            None => String::new(),
+        };
+        if let Some(said) = &mut s.said {
+            let flag = match (rw.redirect, rw.flag) {
+                (true, _) if rw.status == 301 => "permanent", (true, _) => "redirect",
+                (_, Flag::Last) => "last", (_, Flag::Break) => "break", (_, Flag::Next) => "no flag",
+            };
+            said.push(format!("rewrite {} {uri} -> {new}{args} ({flag})", rw.written.at));
+        }
+        if rw.redirect {
+            notice(env, format!("rewritten redirect: \"{new}{args}\""));
+            return Stop::Redirect(rw.status, format!("{new}{args}"));
+        }
+        notice(env, format!("rewritten data: \"{new}\", args: \"{}\"", args.get(1..).unwrap_or_default()));
+        if new.is_empty() { env.log("error", "the rewritten URI has a zero length"); return Stop::Fail }
+        let target = format!("{new}{args}");
+        env.redirect(new, target);
+        env.set_internal();
+        (s.changed, s.moved) = (rw.flag != Flag::Break, true);
+        if rw.flag != Flag::Next { return Stop::Yes }
+    }
+    Stop::No
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -229,10 +358,13 @@ impl Env for Asked {
     }
 
     fn set_captures(&mut self, captures: Vec<(String, Vec<u8>)>) {
+        self.clear_captures();
+        captures.iter().for_each(|(name, value)| self.set_var(name, Value::Known(value.clone())));
         self.captures = captures;
     }
 
     fn clear_captures(&mut self) {
+        self.vars.retain(|v| !v.0.bytes().all(|c| c.is_ascii_digit()));
         self.captures.clear();
     }
 
@@ -265,6 +397,22 @@ impl Env for Asked {
     fn log(&mut self, severity: &str, message: &str) {
         self.logged.push((severity.to_string(), message.to_string()));
     }
+
+    fn uri(&self) -> String {
+        self.uri.clone()
+    }
+
+    fn request_uri(&self) -> String {
+        self.unparsed.clone().unwrap_or_else(|| self.target.clone())
+    }
+
+    fn args(&self) -> String {
+        self.args_at().map(|i| &self.target[i..]).filter(|a| a.len() > 1).unwrap_or_default().to_string()
+    }
+}
+
+impl<'l, K: Kind> At<'l, K> for Asked {
+    fn enter(&mut self, _: &'l LevelOf<K>) {}
 }
 
 #[cfg(test)]
@@ -337,5 +485,62 @@ mod tests {
         assert_eq!(env.file("/srv/a", 'f'), None);
         env.files = Some(vec![("/srv/a".into(), false), ("/srv/d/".into(), true)]);
         assert_eq!([env.file("/srv/a", 'f'), env.file("/srv/d", 'd'), env.file("/srv/d", 'f'), env.file("/srv/b", 'e'), env.file("/srv/a", 'x')], [Some(true), Some(true), Some(false), Some(false), None]);
+    }
+
+    fn server(script: &str) -> crate::conf::ReadConfig {
+        let path = std::path::Path::new("t");
+        let main = crate::config::parse(&format!("events {{ }}\nhttp {{\nserver {{ listen 80; {script} }}\n}}"), path, &crate::config::tests::Mem(Vec::new())).unwrap();
+        crate::conf::accept(&main, std::path::Path::new("/p"), &crate::conf::tests::Literals, Vec::new()).0.unwrap().config
+    }
+
+    fn ran(script: &str, uri: &str, target: &str) -> (String, Asked, Vec<String>, bool, bool) {
+        let config = server(script);
+        let level = &config.servers[0].level;
+        let mut env = Asked { method: "GET".into(), uri: uri.into(), target: target.into(), ..Asked::default() };
+        let mut s = Script::new(level, true);
+        let stop = format!("{:?}", run(&mut env, &level.script, &mut s, &Steps::default()));
+        (stop, env, s.said.unwrap_or_default(), s.changed, s.moved)
+    }
+
+    #[test]
+    fn rewrite_last_changes_the_uri_and_keeps_the_client_args() {
+        let (stop, env, said, changed, moved) = ran("rewrite ^/a/(.*)$ /b/$1?y=2 last;", "/a/x", "/a/x?z=1");
+        assert_eq!(stop, "Yes");
+        assert!(changed && moved && env.internal);
+        assert_eq!((env.uri.as_str(), env.target.as_str(), env.unparsed.as_deref()), ("/b/x", "/b/x?y=2&z=1", Some("/a/x?z=1")));
+        assert_eq!(said, ["rewrite t:3 /a/x -> /b/x?y=2&z=1 (last)"]);
+    }
+
+    #[test]
+    fn rewrite_break_stays_and_a_redirect_is_returned_with_its_location() {
+        let (stop, env, _, changed, moved) = ran("rewrite ^/a$ /b break;", "/a", "/a");
+        assert_eq!((stop.as_str(), changed, moved, env.uri.as_str()), ("Yes", false, true, "/b"));
+        let (stop, env, said, ..) = ran("rewrite ^/a$ /b?c=1 permanent; rewrite ^ /x redirect;", "/a", "/a?d=2");
+        assert_eq!(stop, "Redirect(301, \"/b?c=1&d=2\")");
+        assert_eq!((env.uri.as_str(), said.len()), ("/a", 1));
+        let (stop, ..) = ran("rewrite ^/a$ /b redirect;", "/a", "/a");
+        assert_eq!(stop, "Redirect(302, \"/b\")");
+    }
+
+    #[test]
+    fn rewrites_without_a_flag_go_on_and_rewrite_log_logs_notices() {
+        let (stop, env, said, changed, _) = ran("rewrite_log on; rewrite ^/q$ /w; rewrite ^/z /y;", "/q", "/q");
+        assert_eq!((stop.as_str(), changed, env.uri.as_str()), ("No", true, "/w"));
+        assert_eq!(said, ["rewrite t:3 /q -> /w (no flag)"]);
+        let notices: Vec<&str> = env.logged.iter().map(|l| l.1.as_str()).collect();
+        assert_eq!(notices, ["\"^/q$\" matches \"/q\"", "rewritten data: \"/w\", args: \"\"", "\"^/z\" does not match \"/w\""]);
+    }
+
+    #[test]
+    fn set_and_if_run_and_unknown_operands_leave_the_if_unevaluated() {
+        let (stop, _, said, ..) = ran("set $v 1; if ($v) { return 204; } return 200;", "/", "/");
+        assert_eq!(stop, "Return(204, Template([]))");
+        assert_eq!(said, ["if t:3 ($v)", "return t:3 204"]);
+        let (stop, _, said, ..) = ran("if ($status) { return 403; } if (-f /x) { return 404; } return 200 ok;", "/", "/");
+        assert!(stop.starts_with("Return(200, "));
+        assert_eq!(said, ["if t:3 unevaluated ($status)", "if t:3 unevaluated (-f /x)", "return t:3 200 ok"]);
+        let (stop, _, said, ..) = ran("if ($uri ~ ^/(?<n>a)) { set $w $n; } return 200 $w$1;", "/ab", "/ab");
+        assert!(stop.starts_with("Return(200, "));
+        assert_eq!(said, ["if t:3 ($uri ~ ^/(?<n>a))", "return t:3 200 aa"]);
     }
 }
