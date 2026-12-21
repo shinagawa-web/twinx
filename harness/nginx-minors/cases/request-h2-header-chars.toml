@@ -1,0 +1,29 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080 http2 default_server;
+        return 200 "default";
+    }
+}
+'''
+
+[[request]]
+path = "/"
+version = "2"
+headers = { "x\u0001y" = "1" }
+
+[[request]]
+path = "/"
+version = "2"
+headers = { "x y" = "1" }
+
+[[request]]
+path = "/"
+version = "2"
+headers = { "x\u007f" = "1" }
+
+[[request]]
+path = "/"
+version = "2"
+headers = { "x.y" = "1" }

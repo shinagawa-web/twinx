@@ -3,7 +3,7 @@ use core::net::IpAddr;
 use crate::addr::Socket;
 use crate::conf::{OpOf, ReadConfig, ReadLevel, ReadLocation, ReadServer};
 use crate::location::Match;
-use crate::request::{Head, authority, parse};
+use crate::request::{Head, authority, h2_header, parse};
 use crate::route;
 use crate::server_name::ServerName;
 
@@ -37,6 +37,7 @@ pub fn name(n: &ServerName) -> String {
     }
 }
 
+#[derive(Clone)]
 pub struct Ask {
     pub method: String,
     pub host: String,
@@ -70,15 +71,28 @@ pub struct Chosen<'a> {
     pub asked: crate::script::Asked,
 }
 
+pub const H2_RESET: &str = "nginx resets the HTTP/2 stream with PROTOCOL_ERROR and sends no status";
+
 pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>, u16>, String> {
     let on = listen(config, &ask.host, ask.port, ask.unix.as_deref())?;
     let (mut method, mut uri, mut target, mut line, mut headers, mut host) = Default::default();
     let to = Head { method: &mut method, uri: &mut uri, target: &mut target, line: &mut line, headers: &mut headers, host: &mut host };
     let h2 = ask.version == "HTTP/2.0";
+    let first = &route::default_server(config, on).level;
+    let mut kept = Ask { headers: Vec::new(), ..ask.clone() };
+    for (n, v) in &ask.headers {
+        let n = if h2 { n.to_ascii_lowercase() } else { n.clone() };
+        match if h2 { h2_header(&n, v, first.underscores_in_headers, first.ignore_invalid_headers) } else { Ok(true) } {
+            Ok(keep) => if keep && !(h2 && n.bytes().any(|c| c <= 0x20 || c == 0x7f)) { kept.headers.push((n, v.clone())) },
+            Err(Some(status)) => return Ok(Err(status)),
+            Err(None) => return Err(H2_RESET.into()),
+        }
+    }
+    let ask = &kept;
     let host_header = ask.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("host")).map(|(_, v)| v.as_str());
     if h2 && let Err(status) = authority(ask.host_header.then_some(ask.authority.as_str()), host_header) { return Ok(Err(status)) }
     let head = head(ask);
-    if let Err(status) = parse(to, head.as_bytes(), &route::default_server(config, on).level, h2) { return Ok(Err(status)) }
+    if let Err(status) = parse(to, head.as_bytes(), first, h2) { return Ok(Err(status)) }
     let steps = Default::default();
     let Ok(found) = route::named(config, on, host.as_deref(), &steps) else { return Ok(Err(500)) };
     let server = found.as_ref().map_or_else(|| route::default_server(config, on), |f| f.0);
@@ -209,6 +223,23 @@ mod tests {
         }
         assert_eq!(status("1.27", &h2(true, Some("a"))), Err(400));
         assert_eq!(status("1.28", &h2(true, Some("a"))), Ok("t:3".into()));
+    }
+
+    #[test]
+    fn http2_header_names_with_control_characters_follow_the_minor() {
+        let a = accepted("server { listen 80; server_name a; }");
+        let b = accepted("server { listen 80; server_name a; ignore_invalid_headers off; }");
+        let h2 = |name: &str| Ask { version: "HTTP/2.0".into(), headers: vec![(name.into(), "1".into())], ..ask("a", "GET", "/") };
+        let status = |c: &crate::conf::Accepted, minor: &str, r: &Ask| crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find(minor).unwrap()), || choose(&c.config, r).map(|r| r.map(|c| c.server.at.clone())));
+        for c in [&a, &b] {
+            assert_eq!(status(c, "1.21", &h2("x\u{1}y")), Ok(Ok("t:3".into())));
+            assert_eq!(status(c, "1.22", &h2("x\u{1}y")), Err(H2_RESET.into()));
+            assert_eq!(status(c, "1.23", &h2("X\u{7f}")), Err(H2_RESET.into()));
+            assert_eq!(status(c, "1.24", &h2("x y")), Ok(Err(400)));
+            assert_eq!(status(c, "1.31", &h2("x\u{1}y")), Ok(Err(400)));
+            assert_eq!(status(c, "1.31", &Ask { version: "HTTP/1.1".into(), ..h2("x_y") }), Ok(Ok("t:3".into())));
+        }
+        assert_eq!(status(&a, "1.31", &h2("x.y")), Ok(Ok("t:3".into())));
     }
 
     #[test]

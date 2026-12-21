@@ -311,6 +311,8 @@ def captures(answer, r):
 
 def twinx_answer(answer, conf, r):
     if answer.get("error"):
+        if answer["error"]["message"].startswith("nginx resets the HTTP/2 stream with PROTOCOL_ERROR"):
+            return "stream reset 1"
         return "error " + answer["error"]["message"]
     if answer.get("status") is not None:
         return f"status {answer['status']}"
