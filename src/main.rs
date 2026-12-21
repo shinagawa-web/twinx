@@ -930,10 +930,6 @@ mod tests {
         fn start(test: &str, mode: &'static str, stderr: std::process::Stdio) -> Served {
             use std::os::unix::process::CommandExt;
             let dir = std::env::temp_dir().join(format!("twinx-{test}-{mode}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-            Served::write(&dir, (mode, port), "", "error.log", "return 200 one;");
             let name = format!("{}::{test}", module_path!().split_once("::").unwrap().1);
             let mut command = std::process::Command::new(std::env::current_exe().unwrap());
             command.args(["--exact", &name, "--test-threads=1", "--nocapture"]).env(SERVED, &dir).stdout(std::process::Stdio::null()).stderr(stderr).process_group(0);
@@ -943,9 +939,23 @@ mod tests {
                 libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
                 Ok(())
             }) };
-            let mut served = Served { child: command.spawn().unwrap(), dir, port, mode };
-            served.until("started", |s| s.get().ends_with("one"));
-            served
+            let mut lost = Vec::new();
+            while lost.len() < 5 {
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+                Served::write(&dir, (mode, port), "", "error.log", "return 200 one;");
+                let mut served = Served { child: command.spawn().unwrap(), dir: dir.clone(), port, mode };
+                served.until("started", |s| s.port_taken() || s.logged(EVENT_METHOD) == 1 && s.get().ends_with("one"));
+                if !served.port_taken() { return served }
+                lost.push(served.log());
+            }
+            panic!("{mode}: every port was taken: {}", lost.concat())
+        }
+
+        fn port_taken(&self) -> bool {
+            let in_use = http::os_error(&std::io::Error::from_raw_os_error(libc::EADDRINUSE));
+            self.log().contains(&format!("bind() to 127.0.0.1:{} failed {in_use}", self.port))
         }
 
         fn write(dir: &Path, (mode, port): (&str, u16), first: &str, log: &str, server: &str) {
