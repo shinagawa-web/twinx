@@ -111,7 +111,7 @@ impl Search<'_> {
             let spans = match re.search(&bytes(uri), self.steps) {
                 Ok(None) => continue,
                 Ok(Some(spans)) => spans,
-                Err(failed) => { self.failed = Some(failed); return Ended::Other }
+                Err(failed) => { self.failed = Some(failed); return if crate::nginx_version::since("1.31") { Ended::Error } else { Ended::Other } }
             };
             (self.found, self.regex, self.failed) = (Some(i), Some((i, spans)), None);
             let step = self.level(locs, &locs[i].children, uri);
@@ -191,6 +191,22 @@ mod tests {
         assert_eq!(found(&format!("/q/{bad}")), ("^/q", false));
         assert_eq!(found("/p/aa"), ("^/p/(a+)+\\1$", false));
         assert!(server(&config, &inet, Some(&bad), &Default::default()).2.is_some() && server(&config, &inet, Some("aa"), &Default::default()).2.is_none());
+    }
+
+    #[test]
+    fn a_nested_regex_over_the_limit_fails_the_search_at_once_on_nginx_1_31() {
+        let text = "server {\nlisten 127.0.0.1:80;\nlocation /q/ { location ~ ^/q/(a+)+\\1$ { } }\nlocation ~ ^/r/ { location ~ ^/r/(a+)+\\1$ { } }\nlocation ~ ^/ { }\n}";
+        let bad = "a".repeat(60) + "!";
+        for (minor, outer) in [("1.18", true), ("1.30", true), ("1.31", false)] {
+            let version = Some(crate::nginx_version::NginxVersion::find(minor).unwrap());
+            crate::nginx_version::with(version, || {
+                let config = read(text);
+                let found = |uri: &str| { let ((path, _, _), _, _, failed) = search(&config.servers[0], uri, &Default::default()); (path.to_string(), failed.is_some()) };
+                assert_eq!(found(&format!("/q/{bad}")), if outer { ("^/".into(), false) } else { ("/q/".into(), true) }, "{minor}");
+                assert_eq!(found(&format!("/r/{bad}")).1, true, "{minor}");
+                assert_eq!(found("/q/aa"), ("^/q/(a+)+\\1$".into(), false), "{minor}");
+            });
+        }
     }
 
     #[test]

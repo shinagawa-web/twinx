@@ -1,0 +1,47 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080 default_server;
+        location = /a/b {
+            return 200 "exact a/b";
+        }
+        location /a/ {
+            return 200 "prefix a";
+        }
+        location ~ ^/x//y$ {
+            return 200 "double slash regex";
+        }
+        location / {
+            return 200 "root";
+        }
+    }
+}
+'''
+
+[[request]]
+path = "/%61/%62"
+
+[[request]]
+path = "/a%2Fb"
+
+[[request]]
+path = "/a%00b"
+
+[[request]]
+path = "//a///b"
+
+[[request]]
+path = "/x//y"
+
+[[request]]
+path = "/a/./c/../b"
+
+[[request]]
+path = "/../a/b"
+
+[[request]]
+path = "/a/b?q=/c"
+
+[[request]]
+path = "/a/b%3Fq"

@@ -1,0 +1,32 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080 default_server;
+        location /p/ {
+            return 200 "prefix p";
+            location ~ ^/p/(a+)+\1$ {
+                return 200 "nested regex";
+            }
+        }
+        location /q/ {
+            return 200 "prefix q";
+            location ~ ^/q/(a+)+\1$ {
+                return 200 "nested regex q";
+            }
+        }
+        location ~ ^/q {
+            return 200 "outer regex q";
+        }
+    }
+}
+'''
+
+[[request]]
+path = "/p/aa"
+
+[[request]]
+path = "/p/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!"
+
+[[request]]
+path = "/q/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!"

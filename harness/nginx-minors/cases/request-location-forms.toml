@@ -1,0 +1,80 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080 default_server;
+        location = /exact {
+            return 200 "exact";
+        }
+        location /exact {
+            return 200 "prefix exact";
+        }
+        location ^~ /static/ {
+            return 200 "no regex static";
+        }
+        location ~* \.(png|jpg)$ {
+            return 200 "image any case";
+        }
+        location ~ \.php$ {
+            return 200 "php";
+        }
+        location /app/ {
+            return 200 "app";
+            location ~ \.php$ {
+                return 200 "app php nested";
+            }
+            location /app/inner/ {
+                return 200 "app inner";
+            }
+        }
+        location ~ ^/re/ {
+            return 200 "re";
+            location ~ \.txt$ {
+                return 200 "regex in regex";
+            }
+        }
+        location @named {
+            return 200 "named";
+        }
+        location / {
+            return 200 "root";
+        }
+    }
+}
+'''
+
+[[request]]
+path = "/exact"
+
+[[request]]
+path = "/exactly"
+
+[[request]]
+path = "/static/a.png"
+
+[[request]]
+path = "/a.PNG"
+
+[[request]]
+path = "/a.php"
+
+[[request]]
+path = "/app/a.php"
+
+[[request]]
+path = "/app/inner/x.php"
+
+[[request]]
+path = "/app/inner/x"
+
+[[request]]
+path = "/app/x"
+
+[[request]]
+path = "/re/a.txt"
+
+[[request]]
+path = "/re/a"
+
+[[request]]
+path = "/@named"

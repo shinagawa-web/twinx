@@ -1,0 +1,46 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080 default_server;
+        merge_slashes off;
+        location = /a/b {
+            return 200 "exact a/b";
+        }
+        location ~ ^/x//y$ {
+            return 200 "double slash regex";
+        }
+        location / {
+            return 200 "default root";
+        }
+    }
+    server {
+        listen 8080;
+        server_name named.example;
+        merge_slashes on;
+        location = /a/b {
+            return 200 "named exact a/b";
+        }
+        location ~ ^/x//y$ {
+            return 200 "named double slash regex";
+        }
+        location / {
+            return 200 "named root";
+        }
+    }
+}
+'''
+
+[[request]]
+path = "//a/b"
+
+[[request]]
+path = "/x//y"
+
+[[request]]
+path = "//a/b"
+host = "named.example"
+
+[[request]]
+path = "/x//y"
+host = "named.example"
