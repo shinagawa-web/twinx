@@ -1,0 +1,15 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        server_name a.example;
+        server_name a.example;
+    }
+    server {
+        listen 8080;
+        server_name a.example;
+    }
+    error_log "a;
+}
+'''

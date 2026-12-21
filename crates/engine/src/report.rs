@@ -105,7 +105,11 @@ pub fn analyze<T>(text: &[u8], file: &Path, files: &impl Files, host: &dyn Host,
     let mut notes = Notes::taking();
     let parsed = match read_noting(text, file, dir, files, &mut notes) {
         Ok(p) => p,
-        Err(e) => return Analysis { included: 0, wrapped: None, answer: Err(e.into()), notes: notes.into_vec() },
+        Err(e) => {
+            let (read, _) = crate::config::read_up_to_error(text, file, dir, files);
+            let e = wrapping(&read.directives).map_or_else(|| crate::check::first_refusal(&read.directives, Context::Main), |_| None).unwrap_or(e);
+            return Analysis { included: 0, wrapped: None, answer: Err(e.into()), notes: notes.into_vec() }
+        }
     };
     let included = parsed.read.len();
     let mut main = parsed.directives;
@@ -193,6 +197,18 @@ mod tests {
     fn a_syntax_error_is_given_with_its_file_and_line() {
         let report = checked("server {\ninclude a.conf;\n}\n", vec![("/c/a.conf", "\n;\n")]);
         assert_eq!((report.refused, report.error), (true, Some(said("unexpected \";\"", "/c/a.conf", 2))));
+    }
+
+    #[test]
+    fn a_duplicate_or_refused_directive_comes_before_a_later_syntax_error() {
+        for (text, want) in [
+            ("events { }\nhttp {\n server {\n  root /a;\n  root /b;\n }\n}\n}\n", said("\"root\" directive is duplicate", "/c/t.conf", 5)),
+            ("events { }\nhttp {\n server { listen 80 default_server; }\n server { listen 80 default_server; }\n}\nerror_log \"a;\n", said("a duplicate default server for 0.0.0.0:80", "/c/t.conf", 4)),
+            ("events { }\nhttp {\n server {\n  nosuch;\n }\n}\n}\n", said("unknown directive \"nosuch\"", "/c/t.conf", 4)),
+            ("events { }\nhttp {\n server {\n  server_name a;\n  server_name a;\n }\n}\n}\n", said("unexpected \"}\"", "/c/t.conf", 8)),
+        ] {
+            assert_eq!(checked(text, Vec::new()).error, Some(want), "{text}");
+        }
     }
 
     #[test]
