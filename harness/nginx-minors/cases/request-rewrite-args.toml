@@ -1,0 +1,23 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        location / {
+            rewrite ^(.*) /new?c=1;
+            set $v $1;
+            set $w "x$1y";
+            return 200 "$v $w";
+        }
+    }
+}
+'''
+
+[[request]]
+path = "/ab"
+
+[[request]]
+path = "/a+b"
+
+[[request]]
+path = "/a%20b"

@@ -1,0 +1,39 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        set $a "none";
+        if ($arg_k = 1) {
+            set $a "one";
+        }
+        if ($uri ~ ^/stop) {
+            return 403;
+        }
+        if ($arg_m) {
+            rewrite ^/move/(.*)$ /to/$1 break;
+        }
+        location /to/ {
+            return 200 "to $uri $a";
+        }
+        location / {
+            return 200 "a=$a";
+        }
+    }
+}
+'''
+
+[[request]]
+path = "/x"
+
+[[request]]
+path = "/x?k=1"
+
+[[request]]
+path = "/stop"
+
+[[request]]
+path = "/move/z?m=1"
+
+[[request]]
+path = "/move/z?m=1&k=1"

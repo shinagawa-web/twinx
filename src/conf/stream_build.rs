@@ -65,6 +65,7 @@ fn built_server(read: StreamServer, plain: StreamLevel, server: &mut crate::stre
     apply(plain, server, conn_zones);
     (server.listen, server.sockets, server.udp_listen, server.udp_sockets) = (addrs(read.listen), keyed(read.sockets), addrs(read.udp_listen), keyed(read.udp_sockets));
     (server.binds, server.proxy_protocol_listen, server.ssl_listen, server.defaults) = (keyed(read.binds), addrs(read.proxy_protocol_listen), addrs(read.ssl_listen), addrs(read.defaults));
+    server.udp_defaults = addrs(read.udp_defaults);
 }
 
 pub(super) fn built_group(plain: StreamUpstream, resolvers: &super::plain_build::BuiltResolvers) -> crate::stream_proxy::Group {

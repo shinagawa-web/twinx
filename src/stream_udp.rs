@@ -240,7 +240,7 @@ async fn receive(config: Arc<Config>, socket: Rc<tokio::net::UdpSocket>, addr: S
     let sessions: Sessions = Rc::default();
     let mut buf = vec![0u8; 65536];
     let mut next = 0u64;
-    let limit = |addr: SocketAddr| config.stream.iter().filter(|s| s.udp_listen.contains(&addr)).min_by_key(|s| !s.defaults.contains(&addr)).map_or(0, |s| s.requests);
+    let limit = |addr: SocketAddr| config.stream.iter().filter(|s| s.udp_listen.contains(&addr)).min_by_key(|s| !s.udp_defaults.contains(&addr)).map_or(0, |s| s.requests);
     let raw = crate::unix::is(&addr) || (addr.ip().is_unspecified() && want_pktinfo(&socket, addr));
     loop {
         let Ok((n, peer, to)) = recv(&socket, &mut buf, raw).await else { tokio::time::sleep(std::time::Duration::from_millis(10)).await; continue };
