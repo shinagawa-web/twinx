@@ -4,6 +4,11 @@ use super::journal::{Event, Load, walk};
 
 type Groups<'a> = (&'a upstream_build::BuiltUpstreams, &'a [Arc<crate::stream_proxy::Group>]);
 
+fn pipe(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    std::fs::metadata(path).is_ok_and(|m| m.file_type().is_fifo())
+}
+
 fn run(load: Load, end: &str, names: &crate::vars::Names, built: &mut ssl_build::Built, zones: &cache_build::BuiltCacheZones, groups: Groups<'_>) -> Result<(), String> {
     match load {
         Load::Log(l) => log_build::run(l, built.logs()),
@@ -17,6 +22,7 @@ fn run(load: Load, end: &str, names: &crate::vars::Names, built: &mut ssl_build:
         Load::Module(l) => l.check(&crate::disk::Disk).map(drop),
         Load::Opens(_) => Ok(()),
         Load::Directory(l) => l.run(&crate::disk::Disk).map(drop),
+        Load::TlsFiles(l) if l.files.iter().any(|(_, path, _)| pipe(path)) => Ok(()),
         Load::TlsFiles(l) => l.check(&crate::disk::Disk, &crate::host::Os, &mut Vec::new()).map(drop),
     }
 }

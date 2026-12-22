@@ -88,6 +88,22 @@ fn a_password_file_that_cannot_be_read_names_its_line() {
 }
 
 #[test]
+fn a_password_file_that_is_a_pipe_is_left_for_the_key() {
+    let pipe = std::env::temp_dir().join(format!("twinx-conf-password-pipe-{}", std::process::id()));
+    let name = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let (path, (done, replayed)) = (pipe.clone(), std::sync::mpsc::channel());
+    std::thread::spawn(move || {
+        let files = vec![(twinx_engine::tls_files::Kind::Password, path, "a.conf:2".to_string())];
+        let load = twinx_engine::tls_files::Load { prefix: PathBuf::from("/p"), module: "", files, passwords: None, stapling: None };
+        done.send(replay(vec![Event::Load(Phase::Directive, Load::TlsFiles(load))], Ok(())))
+    });
+    let got = replayed.recv_timeout(std::time::Duration::from_secs(10));
+    std::fs::remove_file(&pipe).unwrap();
+    assert_eq!(got, Ok(Ok(())));
+}
+
+#[test]
 fn a_ticket_key_that_cannot_be_loaded_names_the_end_of_its_block() {
     let dir = std::env::temp_dir().join(format!("twinx-conf-ticket-place-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
