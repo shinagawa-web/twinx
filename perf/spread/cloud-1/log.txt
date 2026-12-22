@@ -1,0 +1,12 @@
+no perf/results/x86_64/nginx.json: nginx is measured too
+return, 64 connections: nginx 120548.3 rps, twinx 78012.2 rps
+one of 1000 server names: nginx 124781.8 rps, twinx 41450.4 rps
+static 4k: nginx 81353.2 rps, twinx 54372.3 rps
+gzip, 64k of text: nginx 3435.9 rps, twinx 3000.0 rps
+proxy, 64 connections, keepalive 64: nginx 55186.5 rps, twinx 27694.7 rps
+proxy_cache, HIT: nginx 70467.0 rps, twinx 32520.3 rps
+TLS, full handshakes, ECDSA: nginx 1972.2 rps, twinx 3375.2 rps
+HTTP/2, 32 streams on each of 8 connections: nginx 180875.33 rps, twinx 104053.33 rps
+fastcgi_pass, 100 bytes, kept alive: nginx 38052.9 rps, twinx 20624.8 rps
+a site, its page proxied and gzipped: nginx 9040.67 rps, twinx 5343.0 rps
+wrote /home/user/twinx/perf/work/v0.15.0/x86_64/scenarios.json
