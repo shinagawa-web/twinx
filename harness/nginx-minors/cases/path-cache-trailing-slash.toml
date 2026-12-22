@@ -1,0 +1,10 @@
+conf = '''
+events { }
+http {
+    proxy_cache_path /tmp/shared/ keys_zone=c:1m;
+    proxy_temp_path /tmp/shared;
+    server {
+        listen 8080;
+    }
+}
+'''

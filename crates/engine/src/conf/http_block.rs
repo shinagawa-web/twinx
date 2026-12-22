@@ -2,7 +2,7 @@ use super::*;
 
 impl Builder<'_> {
     pub fn http(&mut self, block: &[Directive], end: &str, error_log_id: Option<usize>) -> Result<Vec<ReadServer>, String> {
-        let (temp, proxy_temp, fastcgi_temp, scgi_temp, uwsgi_temp) = (self.prefixed("client_body_temp"), self.prefixed("proxy_temp"), self.prefixed("fastcgi_temp"), self.prefixed("scgi_temp"), self.prefixed("uwsgi_temp"));
+        let (temp, proxy_temp, fastcgi_temp, scgi_temp, uwsgi_temp) = (self.prefixed(&self.default_temp("client_body")), self.prefixed(&self.default_temp("proxy")), self.prefixed(&self.default_temp("fastcgi")), self.prefixed(&self.default_temp("scgi")), self.prefixed(&self.default_temp("uwsgi")));
         let mut ssl = ReadSslTo { session_reuse: true, verify_depth: 1, protocols: crate::tls_names::default_protocols(), ..ReadSslTo::default() };
         self.ssl_to_tls(&mut ssl, true, "proxy", true);
         let mut level = ReadLevel { root: self.path("html"), proxy_temp_path: proxy_temp, index: vec![self.template("index.html")?], body_temp_path: temp, proxy_ssl: ssl.clone(), grpc_ssl: ssl.clone(), uwsgi_ssl: ssl, fastcgi_temp_path: fastcgi_temp, scgi_temp_path: scgi_temp, uwsgi_temp_path: uwsgi_temp, error_log_id, ..ReadLevel::nginx() };
@@ -60,21 +60,17 @@ impl Builder<'_> {
             let size = upstream_zones[&zone];
             self.record_upstream(super::upstream::Load::Resolve { group, zone, size });
         }
-        let mut cache_paths: Vec<(PathBuf, String)> = Vec::new();
         fn walk<'a>(block: &'a [Directive], out: &mut Vec<&'a Directive>) { for d in block { out.push(d); walk(d.block.as_deref().unwrap_or_default(), out) } }
         let mut order = Vec::new();
         walk(block, &mut order);
-        let (mut declared, mut paths): (HashMap<&str, &str>, Vec<PathBuf>) = (HashMap::new(), Vec::new());
+        let clash = self.cache_path_clash(&order);
+        let clashes = |d: &Directive| clash.as_ref().filter(|c| c.0 == std::ptr::from_ref(d) as usize);
+        let mut declared: HashMap<&str, &str> = HashMap::new();
         for u in &order {
+            if clashes(u).is_some() { break }
             let tag = cache_tag(&u.name);
             let name = match u.name.strip_prefix(tag).filter(|_| !tag.is_empty()) {
-                Some("_cache_path") => {
-                    if let Some(path) = u.args.first().map(|a| self.prefixed(a.strip_suffix('/').unwrap_or(a))) {
-                        if paths.contains(&path) { break }
-                        paths.push(path);
-                    }
-                    u.args.iter().find_map(|a| a.strip_prefix("keys_zone=")).and_then(|z| z.split(':').next())
-                }
+                Some("_cache_path") => u.args.iter().find_map(|a| a.strip_prefix("keys_zone=")).and_then(|z| z.split(':').next()),
                 Some("_cache") => u.args.first().map(String::as_str).filter(|a| *a != "off" && self.template(a).is_ok_and(|t| t.fixed().is_some())),
                 _ => None,
             };
@@ -84,11 +80,11 @@ impl Builder<'_> {
             self.check(d, HTTP)?;
             let ((name, size), levels, inactive, limits, manager) = cache_path(self.host, &d.args[1..]).map_err(|e| crate::units::at(d, e))?;
             let path = self.prefixed(d.args[0].strip_suffix('/').unwrap_or(&d.args[0]));
-            if let Some((_, first)) = cache_paths.iter().find(|p| p.0 == path) { return Err(format!("the same path name \"{}\" used in {first} and in {}", path.display(), d.at)); }
+            if let Some((_, e)) = clashes(d) { return Err(e.clone()) }
             let tag = cache_tag(&d.name);
             if self.zones.get(&name).is_some_and(|z| z.tag != tag) { return Err(format!("the shared memory zone \"{name}\" is already declared for a different use in {}", d.at)); }
             if self.zones.contains_key(&name) { return Err(format!("duplicate zone \"{name}\" in {}", d.at)); }
-            cache_paths.push((path.clone(), d.at.clone()));
+            self.temp_paths.push((self.compared_path(&d.args[0]), None, Some(d.at.clone())));
             self.record_cache_zone(name.clone(), size);
             self.zones.insert(name, super::cache::CacheZonePlain { path, levels, size, inactive, limits, manager, tag });
         }
@@ -151,6 +147,7 @@ impl Builder<'_> {
         self.later = Later::default();
         let analysis = self.analysis;
         let wrapped = self.partial.contains(&Context::Http);
+        let http_end = (!wrapped).then_some(end);
         let at_end = |e: String| if wrapped { e } else { format!("{e} in {end}") };
         if servers.iter().any(|s| s.level.large_header_buffers.1 < s.level.connection_pool) { self.failed_at_http_end = true; return Err(at_end("the \"large_client_header_buffers\" size must be equal to or greater than \"connection_pool_size\"".into())) }
         if let Some(e) = self.pass_ports.missing.take() { self.failed_at_http_end = true; return Err(e) }
@@ -167,17 +164,17 @@ impl Builder<'_> {
         servers.iter().filter(|s| s.listen.iter().any(|a| tls.contains(a))).try_for_each(|s| small_ssl_buffer(self, &s.level))?;
         let given = |block: &[Directive], name| block.iter().any(|d| d.name == name);
         let default = |name| !given(block, name) && block.iter().any(|d| d.name == "server" && !given(d.block.as_deref().unwrap_or_default(), name));
-        if default("client_body_temp_path") { self.temp_path("client_body_temp", &[], None)?; }
+        if default("client_body_temp_path") { self.default_temp_path("client_body", &[], http_end)?; }
         let levels = || servers.iter().flat_map(|s| [&s.level].into_iter().chain(s.locations.iter().map(|l| &l.level)));
         levels().try_for_each(|l| check_buffers("proxy", (l.proxy_buffer_size, l.proxy_buffers), (l.proxy_busy_buffers_size, l.proxy_temp_file_write_size, l.proxy_max_temp_file_size)))
             .and_then(|_| levels().try_for_each(|l| check_buffers("fastcgi", (l.fastcgi_buffer_size, l.fastcgi_buffers), (l.fastcgi_busy_buffers_size, l.fastcgi_temp_file_write_size, l.fastcgi_max_temp_file_size))))
             .and_then(|_| levels().try_for_each(|l| check_buffers("uwsgi", (l.uwsgi_buffer_size, l.uwsgi_buffers), (l.uwsgi_busy_buffers_size, l.uwsgi_temp_file_write_size, l.uwsgi_max_temp_file_size))))
             .and_then(|_| levels().try_for_each(|l| check_buffers("scgi", (l.scgi_buffer_size, l.scgi_buffers), (l.scgi_busy_buffers_size, l.scgi_temp_file_write_size, l.scgi_max_temp_file_size))))
             .map_err(|e| { self.failed_at_http_end = true; at_end(e) })?;
-        if default("proxy_temp_path") { self.temp_path("proxy_temp", &[1, 2], None)?; }
-        if default("fastcgi_temp_path") { self.temp_path("fastcgi_temp", &[1, 2], None)?; }
-        if default("uwsgi_temp_path") { self.temp_path("uwsgi_temp", &[1, 2], None)?; }
-        if default("scgi_temp_path") { self.temp_path("scgi_temp", &[1, 2], None)?; }
+        if default("proxy_temp_path") { self.default_temp_path("proxy", &[1, 2], http_end)?; }
+        if default("fastcgi_temp_path") { self.default_temp_path("fastcgi", &[1, 2], http_end)?; }
+        if default("uwsgi_temp_path") { self.default_temp_path("uwsgi", &[1, 2], http_end)?; }
+        if default("scgi_temp_path") { self.default_temp_path("scgi", &[1, 2], http_end)?; }
         block.iter().filter(|d| d.name == "server").try_for_each(|d| same_locations(d.block.as_deref().unwrap_or_default()))?;
         if let Some(e) = crate::charset::without_map(block, &level.charset_maps).filter(|_| self.all_read(&[Context::Http, Context::HttpServer, Context::HttpLocation])) { self.failed_at_http_end = true; return Err(e) }
         Ok(servers)

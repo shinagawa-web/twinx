@@ -623,7 +623,7 @@ pub struct Builder<'a> {
     zones: cache::CacheZones,
     implicit: std::cell::RefCell<Resolved>,
     errors: Vec<log::ErrorPlain>,
-    temp_paths: Vec<(PathBuf, Vec<usize>, Option<String>)>,
+    temp_paths: Vec<(PathBuf, Option<Vec<usize>>, Option<String>)>,
     location: String,
     location_no_uri: bool,
     location_named: bool,
@@ -1052,7 +1052,7 @@ pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut
     }
     if b.analysis && !b.host.asks_system() { listening.retain(|s| !matches!(s, Socket::Inet(SocketAddr::V4(a)) if a.ip().octets()[0] == 0 && !a.ip().is_unspecified())) }
     if config.connections < listening.len() as u64 + 1 { return Err(format!("{} worker_connections are not enough for {} listening sockets", config.connections, listening.len())); }
-    config.temp_paths = std::mem::take(&mut b.temp_paths).into_iter().map(|t| t.0).collect();
+    config.temp_paths = std::mem::take(&mut b.temp_paths).into_iter().filter(|t| t.1.is_some()).map(|t| t.0).collect();
     if let Some((false, masks)) = &config.cpu_affinity && masks.len() != 1 && masks.len() != config.workers && !unknown_workers {
         config.warnings.push("the number of \"worker_processes\" is not equal to the number of \"worker_cpu_affinity\" masks, using last mask for remaining worker processes".into());
     }
@@ -1333,13 +1333,15 @@ impl Builder<'_> {
     }
 
     fn temp_path(&mut self, p: &str, levels: &[usize], at: Option<&str>) -> Result<(), String> {
-        let path = self.prefixed(if p.starts_with('/') { p } else { p.strip_suffix('/').unwrap_or(p) });
+        let path = self.compared_path(p);
         let Some((_, other, first)) = self.temp_paths.iter().find(|t| t.0.as_os_str() == path.as_os_str()) else {
-            self.temp_paths.push((path, levels.to_vec(), at.map(str::to_string)));
+            self.temp_paths.push((path, Some(levels.to_vec()), at.map(str::to_string)));
             return Ok(())
         };
+        let first = first.as_deref().unwrap_or_default();
+        let Some(other) = other else { return Err(cache::same_path(&path, first, at)) };
         if other == levels { return Ok(()) }
-        let (name, first) = (path.to_string_lossy(), first.as_deref().unwrap_or_default());
+        let name = path.to_string_lossy();
         let name = name.strip_suffix('/').unwrap_or(&name);
         Err(match at {
             Some(at) => format!("the same path name \"{name}\" in {first} has the different levels than in {at}"),

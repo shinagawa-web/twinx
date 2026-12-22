@@ -1,0 +1,10 @@
+conf = '''
+events { }
+http {
+    uwsgi_temp_path /tmp/shared 1 2;
+    scgi_cache_path /tmp/shared keys_zone=c:1m;
+    server {
+        listen 8080;
+    }
+}
+'''
