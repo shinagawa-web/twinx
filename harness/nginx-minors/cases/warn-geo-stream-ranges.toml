@@ -1,0 +1,17 @@
+conf = '''
+events { }
+stream {
+    geo $g {
+        ranges;
+        default a;
+        default b;
+        10.0.0.0-10.0.255.255 c;
+        10.0.0.0-10.0.255.255 d;
+        delete 10.3.0.0-10.3.0.255;
+    }
+    server {
+        listen 8081;
+        return $g;
+    }
+}
+'''
