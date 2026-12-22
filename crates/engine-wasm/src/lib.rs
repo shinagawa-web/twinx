@@ -212,6 +212,8 @@ pub const MAX_TEXT: usize = 4 << 20;
 
 const READ_COST: usize = 64;
 
+const IMAGE_PREFIX: &str = "/etc/nginx";
+
 const NOT_HOST: &str = "host must be an object with perhaps mtimes, an object that maps paths to whole seconds since 1970, and control_api, true or false";
 
 const NOT_FILES: &str = "files must be an object that maps paths to text or bytes";
@@ -293,6 +295,7 @@ impl Files for MapFiles {
     fn complete(&self) -> bool { false }
 
     fn whole(&self) -> bool { self.whole }
+    fn nginx_prefix(&self) -> Option<&Path> { Some(Path::new(IMAGE_PREFIX)) }
     fn arch(&self) -> &str { self.arch.as_deref().unwrap_or(twinx_engine::config::DEFAULT_ARCH) }
 
     fn deepest(&self) -> usize { MAX_NESTED }
@@ -1662,11 +1665,26 @@ mod tests {
     fn a_whole_map_makes_certificates_keys_and_included_files_missing() {
         let include = r#"{"nginx.conf":"events {}\nhttp {\ninclude case/missing.conf;\n}\n"}"#;
         assert_eq!(check_json_with(include, "nginx.conf", true), answer(r#"{"message":"open() \"case/missing.conf\" failed (2: No such file or directory)","file":"nginx.conf","line":3}"#, "", true));
-        let module = r#"{"nginx.conf":"load_module modules/ngx_http_geoip_module.so;\nevents {}\n"}"#;
-        assert!(check_json_with(module, "nginx.conf", true).contains(r#""refused":false"#));
         let tls = r#"{"nginx.conf":"events {}\nhttp {\nserver {\nlisten 443 ssl;\nssl_certificate a.crt;\nssl_certificate_key a.key;\n}\n}\n"}"#;
         assert!(check_json_with(tls, "nginx.conf", true).contains("BIO_new_file() failed"));
         assert!(check_json_with(tls, "nginx.conf", false).contains(r#""refused":false"#));
+    }
+
+    #[test]
+    fn a_module_is_looked_for_in_the_prefix_and_missing_only_from_a_whole_map() {
+        let elf = format!("\u{7f}ELF{}", "x".repeat(60));
+        let check = |module: &str, given: &str, whole: bool| {
+            let files = [("/srv/a/nginx.conf", format!("load_module {module};\nevents {{}}\n")), (given, elf.clone())];
+            let files: Vec<String> = files.iter().map(|(path, text)| format!("{}:{}", quote(path), quote(text))).collect();
+            check_json_with(&format!("{{{}}}", files.join(",")), "/srv/a/nginx.conf", whole)
+        };
+        let refused = |path: &str| answer(&format!(r#"{{"message":"dlopen() \"{path}\" failed ({path}: cannot open shared object file: No such file or directory)","file":"/srv/a/nginx.conf","line":1}}"#), "", true);
+        let unchecked = |path: &str| answer("null", &format!(r#"{{"message":"not checked: file \"{path}\" in \"load_module\" was not given","file":"/srv/a/nginx.conf","line":1}}"#), false);
+        for (module, path) in [("modules/a.so", "/etc/nginx/modules/a.so"), ("/opt/a.so", "/opt/a.so")] {
+            assert_eq!(check(module, "/srv/a/modules/a.so", true), refused(path));
+            assert_eq!(check(module, "/srv/a/modules/a.so", false), unchecked(path));
+            for whole in [true, false] { assert_eq!(check(module, path, whole), answer("null", "", false)) }
+        }
     }
 
     #[test]

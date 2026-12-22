@@ -97,7 +97,7 @@ pub fn load_module(files: &dyn crate::config::Files, before: &[Directive], d: &D
     if before.iter().any(|b| ["events", "http", "mail", "stream"].contains(&b.name.as_str())) {
         return Err(format!("\"load_module\" directive is specified too late in {}", d.at));
     }
-    let load = Load { path: prefix.join(&d.args[0]), at: d.at.clone() };
+    let load = Load { path: files.nginx_prefix().unwrap_or(prefix).join(&d.args[0]), at: d.at.clone() };
     if analysis { journal.push(super::journal::Event::Load(super::journal::Phase::Directive, super::journal::Load::Module(load))) } else { load.run(files)?; }
     if before.iter().any(|b| b.name == "load_module" && file(&b.args[0]) == name) {
         return Err(format!("module \"{}\" is already loaded in {}", name.trim_end_matches(".so"), d.at));
@@ -114,6 +114,7 @@ impl Load {
     pub fn run(&self, files: &dyn crate::config::Files) -> Result<bool, String> {
         use crate::config::Unread;
         let header = match files.bytes(&self.path, Some(64)) {
+            Err(Unread::NotGiven) if files.whole() => Err("cannot open shared object file: No such file or directory".to_string()),
             Err(Unread::NotGiven) => Ok(false),
             Err(Unread::Open(_, text)) => Err(format!("cannot open shared object file: {text}")),
             Err(Unread::Read(_, text)) => Err(format!("cannot read file data: {text}")),

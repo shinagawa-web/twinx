@@ -16,6 +16,7 @@ pub trait Files {
     fn is_dir(&self, _: &Path) -> Result<bool, Unread> { Err(Unread::NotGiven) }
     fn complete(&self) -> bool { true }
     fn whole(&self) -> bool { false }
+    fn nginx_prefix(&self) -> Option<&Path> { None }
     fn deepest(&self) -> usize { usize::MAX }
     fn mtime(&self, _: &Path) -> Option<i64> { None }
     fn arch(&self) -> &str { DEFAULT_ARCH }

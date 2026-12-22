@@ -19,7 +19,7 @@ const answer = check({ "nginx.conf": text, "conf.d/site.conf": site }, "nginx.co
 const old = check({ "nginx.conf": text }, "nginx.conf", "1.18");
 ```
 
-`check` takes `true` as a fourth argument when `files` holds every file the configuration can name. A certificate or key that is not in `files` is then missing, as for `nginx -t`, and not a note that it could not be checked.
+`check` takes `true` as a fourth argument when `files` holds every file the configuration can name. A certificate or key that is not in `files` is then missing, as for `nginx -t`, and not a note that it could not be checked. The same holds for the file of a `load_module`; its relative path is resolved against `/etc/nginx`, nginx's prefix in the official images, and not against the directory of the configuration.
 
 ```js
 const strict = check({ "nginx.conf": text }, "nginx.conf", undefined, true);

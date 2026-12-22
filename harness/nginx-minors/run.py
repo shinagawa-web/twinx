@@ -96,6 +96,7 @@ REQUEST_KEYS = {"method", "path", "host", "headers", "version", "unix", "sni", "
 CONNECT_KEYS = {"scheme", "address", "port", "tls", "preread", "sni", "send", "differs", "reason"}
 CONNECT_SCHEMES = {"stream", "mail"}
 NETWORK = "twinx-minors"
+MODULE_HEADERS = 'for f in /etc/nginx/modules/*.so /usr/lib/nginx/modules/*.so; do echo "$f $(head -c 64 "$f" | base64 -w 0)"; done'
 SUBNET = "172.30.0.0/24"
 ADDR = "172.30.0.10"
 SHARDS = 4
@@ -265,6 +266,11 @@ def case_files(name, data, certs):
     for path, packed in data.get("gzip", {}).items():
         files[path] = list(gzip.decompress(base64.b64decode(packed)))
     return files
+
+
+def module_files(cid):
+    said = subprocess.run(["docker", "exec", cid, "sh", "-c", MODULE_HEADERS], check=True, capture_output=True, text=True).stdout
+    return {path: list(base64.b64decode(head)) for path, head in map(str.split, said.splitlines())}
 
 
 def request_bytes(r):
@@ -844,6 +850,10 @@ def main():
             said = subprocess.run(["docker", "exec", cid, "sh", "-c", HOST_INPUTS], check=True, capture_output=True, text=True).stdout
             host, read = host_inputs(said, logs)
             print(f"== host at {minor}: {host} (open_files from {'getrlimit(RLIMIT_NOFILE) in the start log' if read else 'ulimit -Sn'})")
+            modules = module_files(cid)
+            for name, data in cases.items():
+                if "load_module" in data["conf"]:
+                    (work / f"{name}.json").write_text(json.dumps({**modules, **case_files(name, data, certs)}))
             out = subprocess.run([binary, "check", f"--host={host}", minor, "/cases"] + [str(work / f"{n}.json") for n in cases], check=True, capture_output=True, text=True).stdout
             twinx = {pathlib.Path(line.split("\t", 1)[0]).stem: json.loads(line.split("\t", 1)[1]) for line in out.splitlines()}
             start_diffs[minor] = []

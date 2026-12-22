@@ -7,6 +7,8 @@ import tempfile
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import run
 
+MODULES = {f"/etc/nginx/modules/ngx_{name}_module.so": [*b"\x7fELF", *bytes(60)] for name in ("http_geoip", "http_image_filter", "http_xslt_filter", "stream_geoip")}
+
 
 def answers(command, minor, paths):
     out = subprocess.run([*command, "check", minor, "/cases", *map(str, paths)], check=True, capture_output=True, text=True).stdout
@@ -25,7 +27,7 @@ def main():
     paths = []
     for name, data in cases.items():
         path = work / f"{name}.json"
-        path.write_text(json.dumps(run.case_files(name, data, certs)))
+        path.write_text(json.dumps({**MODULES, **run.case_files(name, data, certs)}))
         if data.get("mtime"):
             path.with_suffix(".mtime").write_text("".join(f"{file}\t{when}\n" for file, when in data["mtime"].items()))
         run.write_args(work, name, data)
