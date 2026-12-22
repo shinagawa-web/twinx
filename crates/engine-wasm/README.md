@@ -2,12 +2,41 @@
 
 The nginx configuration parser, the directive and variable tables, and the checks of `twinx check` and `twinx explain`, for a browser or node. Each twinx release has it as `twinx-engine-wasm-<version>.tgz`.
 
+The WebAssembly module has to be loaded once before the first call.
+
+### In Node
+
+Give `initSync` the bytes of the module; `init()` without an argument fetches it, which Node cannot do for a file. Save this as `check.mjs`:
+
 ```js
-import init, { check, explain } from "@shinagawa-web/twinx-engine";
+import { readFileSync } from "node:fs";
+import { check, initSync } from "@shinagawa-web/twinx-engine";
+
+const wasm = import.meta.resolve("@shinagawa-web/twinx-engine/twinx_engine_wasm_bg.wasm");
+initSync({ module: readFileSync(new URL(wasm)) });
+
+const text = "events {}\nhttp {\n    include conf.d/*.conf;\n}\n";
+const site = "server {\n    listen 8080;\n    prox_pass http://127.0.0.1:3000;\n}\n";
+const { error } = check({ "nginx.conf": text, "conf.d/site.conf": site }, "nginx.conf");
+console.log(`${error.message} in ${error.file}:${error.line}`);
+```
+
+It prints `unknown directive "prox_pass" in conf.d/site.conf:3`.
+
+### In a browser
+
+`init()` fetches `twinx_engine_wasm_bg.wasm` from the directory of the package's script. The import needs a bundler or an import map that names the script.
+
+```js
+import init, { check } from "@shinagawa-web/twinx-engine";
 
 await init();
+const text = "events {}\nhttp {\n    include conf.d/*.conf;\n}\n";
+const site = "server {\n    listen 8080;\n}\n";
 const answer = check({ "nginx.conf": text, "conf.d/site.conf": site }, "nginx.conf");
 ```
+
+## The arguments
 
 `files` maps paths to text, and the second argument names the main file. A file that is not text, such as a MaxMind database, can be given as a `Uint8Array` or an array of byte values. `include` is looked up in `files`, relative to the directory of the main file.
 

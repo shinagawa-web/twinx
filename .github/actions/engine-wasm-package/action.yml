@@ -1,5 +1,5 @@
 name: Package twinx-engine-wasm
-description: Runs the pinned wasm-bindgen over the built twinx_engine_wasm.wasm, writes package.json into crates/engine-wasm/pkg, packs the .tgz, installs it in an empty directory and tests it in node and in Chrome
+description: Runs the pinned wasm-bindgen over the built twinx_engine_wasm.wasm, writes package.json and the README into crates/engine-wasm/pkg, packs the .tgz, installs it in an empty directory and tests it in node and in Chrome
 outputs:
   version:
     description: the twinx-engine-wasm version written into package.json
@@ -50,6 +50,7 @@ runs:
         "$RUNNER_TEMP/wasm-bindgen/wasm-bindgen" --target web --out-dir "$pkg" target/wasm32-unknown-unknown/release/twinx_engine_wasm.wasm
         v=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.name == "twinx-engine-wasm") | .version')
         node -e 'const [src, out, v] = process.argv.slice(1); const p = JSON.parse(require("fs").readFileSync(src, "utf8")); require("fs").writeFileSync(out, JSON.stringify({ name: p.name, version: v, ...p }, null, 2) + "\n")' crates/engine-wasm/package.json "$pkg/package.json" "$v"
+        cp crates/engine-wasm/README.md "$pkg/"
         ls -l "$pkg"
         out="$RUNNER_TEMP/engine-wasm"
         mkdir -p "$out"

@@ -8,6 +8,7 @@ assert.equal(meta.name, "@shinagawa-web/twinx-engine");
 assert.equal(meta.type, "module", "package.json must say \"type\": \"module\"");
 const installed = readdirSync(new URL(".", manifest)).sort();
 assert.deepEqual(installed, [
+  "README.md",
   "package.json",
   "twinx_engine_wasm.d.ts",
   "twinx_engine_wasm.js",
