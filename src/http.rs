@@ -2659,9 +2659,9 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     let streams = level.fastcgi_pass_request_body && unread.is_some();
     let req = crate::fastcgi::request(&params, body, (level.fastcgi_keep_conn, !streams));
     let tag = level as *const Level as usize;
-    let up = match &f.url {
-        None => f.upstream.now(),
-        Some(_) => match async { let (host, uri, _) = upstream_uri(f.into(), r, "").map_err(|_| 500u16)?; resolved(&host, uri, f, level).await }.await { Ok(t) => t.2, Err(status) => return special(status) },
+    let (host, up) = match &f.url {
+        None => (Cow::Borrowed(f.host.as_str()), f.upstream.now()),
+        Some(_) => match async { let (host, uri, _) = upstream_uri(f.into(), r, "").map_err(|_| 500u16)?; resolved(&host, uri, f, level).await }.await { Ok(t) => (Cow::Owned(t.0), t.2), Err(status) => return special(status) },
     };
     let bind = level.fastcgi_bind.as_ref().map(|(a, t)| (a.render(r, &Sent::default()), *t)).filter(|(a, _)| !a.is_empty());
     let Some(bind) = bind.map(|(a, t)| crate::conf::local_addr(&a).map(|a| (a, t))).map_or(Some(None), |b| b.map(Some)) else { return special(500) };
@@ -2683,7 +2683,10 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     let mut broken = None;
     let (mut out, headers, (at, status), url, streamed, invalid) = loop {
         let Some(i) = up.choose(&mut tried, &mut hashed).filter(|_| tries > 0) else {
-            if tries > 0 && !up.name.is_empty() { seen.begin(up.name.clone()); seen.end(Some(502)); }
+            if tries > 0 || !tried.contains(&true) {
+                log_at(level, r, "error", "no live upstreams while connecting to upstream", &format!("fastcgi://{}", if up.name.is_empty() { host.as_ref() } else { &up.name }));
+                if !up.name.is_empty() { seen.begin(up.name.clone()); seen.end(Some(502)); }
+            }
             let late = timed && tries == 0;
             if late { fail("timeout") }
             return gave(if late { 504 } else { 502 }, &seen)
@@ -2882,7 +2885,10 @@ async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
     let next = |cond: &str| level.memcached_next_upstream.iter().any(|c| c == cond) && within();
     loop {
         let Some(i) = up.choose(&mut tried, &mut hashed).filter(|_| tries > 0) else {
-            if tries > 0 && !up.name.is_empty() { seen.begin(up.name.clone()); seen.end(Some(502)); }
+            if tries > 0 || !tried.contains(&true) {
+                log_at(level, r, "error", "no live upstreams while connecting to upstream", &format!("memcached://{}", if up.name.is_empty() { &m.host } else { &up.name }));
+                if !up.name.is_empty() { seen.begin(up.name.clone()); seen.end(Some(502)); }
+            }
             return seen.on(special(if timed && tries == 0 { 504 } else { 502 }))
         };
         seen.begin(up.peers[i].addr.to_string());
@@ -9053,6 +9059,34 @@ pub(crate) mod tests {
             if want[0].contains("no live") { assert!(text.contains(", upstream: \"http://u/x/\", host: "), "{text}"); }
             assert_eq!(messages(&errors), want, "{servers}");
         });
+    }
+
+    #[test]
+    fn fastcgi_and_memcached_log_that_no_server_is_live() {
+        let _busy = serving_on();
+        let bound = [(); 2].map(|_| socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap());
+        let [a, b] = [0, 1].map(|i| {
+            bound[i].bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into()).unwrap();
+            bound[i].local_addr().unwrap().as_socket().unwrap()
+        });
+        let refused = "error connect() failed (111: Connection refused) while connecting to upstream";
+        let none = "error no live upstreams while connecting to upstream";
+        let refusing = format!("server {a} max_fails=0; server {b} max_fails=0;");
+        for (pass, scheme) in [("fastcgi_pass u;", "fastcgi"), ("set $to u; fastcgi_pass $to;", "fastcgi"), ("set $memcached_key k; memcached_pass u;", "memcached")] {
+            for (servers, more, want) in [
+                (&format!("server {a} down; server {b} down;"), String::new(), vec![none]),
+                (&refusing, String::new(), vec![refused, refused]),
+                (&refusing, format!("{scheme}_next_upstream_tries 1;"), vec![refused]),
+            ] {
+                let errors = log_path("none-live");
+                let http = format!("upstream u {{ {servers} }} server {{ location / {{ {pass} {more} error_log {} error; }} }}", errors.display());
+                let got = block_on(arrivals(&http, HTTP11));
+                assert!(got[0].1.starts_with("HTTP/1.1 502 "), "{got:?}");
+                let text = std::fs::read_to_string(&errors).unwrap();
+                assert_eq!(messages(&errors), want, "{pass} {servers} {more}");
+                assert_eq!(text.contains(&format!(", upstream: \"{scheme}://u\", host: ")), want == [none], "{text}");
+            }
+        }
     }
 
     #[test]
