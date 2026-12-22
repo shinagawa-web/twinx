@@ -218,7 +218,8 @@ the value as written.
 
 With stream or mail in place of <METHOD>, it says which server of the stream
 or mail block takes a TCP connection to HOST:PORT, chosen by address as above,
-with a line for each of its settings, as written:
+with a line for each of its settings, as written, but return with the text the
+client gets:
 
   server FILE:LINE listen ADDR[ default_server][ udp] ... server_name NAME ...
   default_server FILE:LINE ADDR[: no server_name matched \"NAME\"]
@@ -237,8 +238,9 @@ server line has no server_name.
 SETTING is listen, ssl_preread, proxy_pass, pass or return in stream, and
 listen, protocol, starttls, ssl or auth_http in mail; \"protocol default
 NAME\" is the protocol nginx takes from the port of listen. pass, a return
-with a variable, and ssl_preread where TLS ends on the address and another
-server there has a name are \"unevaluated\".";
+with a variable whose value is not known, such as $remote_addr, and
+ssl_preread where TLS ends on the address and another server there has a name
+are \"unevaluated\".";
 
 const ADDED_FOR: &str = "status=200,201,204,206,301,302,303,304,307,308";
 
@@ -347,7 +349,9 @@ fn stream_lines(accepted: &Accepted, to: &Connect) -> Result<Vec<String>, String
         lines.push(format!("default_server {by}{unmatched}"));
     }
     if c.rejects { lines.push("handshake unrecognized_name".into()); return Ok(lines) }
-    lines.extend(setting_lines(&c.settings(), &c.not_evaluated(&accepted.stream, to)));
+    let mut settings = c.settings();
+    if let Some(text) = c.text(&accepted.stream_maps) { settings.iter_mut().filter(|s| s.name == "return").for_each(|s| s.value.clone_from(&text)) }
+    lines.extend(setting_lines(&settings, &c.not_evaluated(accepted, to)));
     Ok(lines)
 }
 
@@ -801,6 +805,8 @@ mod tests {
         ]);
         assert_eq!(connected(conf, &["stream", "a:9003"]), Err("no server listens on port 9003".into()));
         assert_eq!(connected(conf, &["mail", "a:9000"]), Err("no server listens on port 9000".into()));
+        let mapped = "stream {\nmap $server_port $m { 9000 \"on $server_addr\"; }\nserver { listen 9000;\nreturn \"$m $protocol\"; }\n}";
+        assert_eq!(connected(mapped, &["stream", "127.0.0.1:9000"]).unwrap().last().unwrap(), "return t:5 on 127.0.0.1 TCP");
         let both = "stream {\nserver { listen 127.0.0.1:9000; listen 127.0.0.1:9000 udp;\nproxy_pass 127.0.0.1:9001; }\n}";
         assert_eq!(connected(both, &["stream", "127.0.0.1:9000"]).unwrap(), [
             "server t:3 listen 127.0.0.1:9000 127.0.0.1:9000 udp server_name \"\"",

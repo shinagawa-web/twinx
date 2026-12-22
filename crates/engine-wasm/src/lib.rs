@@ -989,7 +989,7 @@ fn stream_json(accepted: &conf::Accepted, to: &Connect, notes: &[Note], unread: 
     };
     let (open, text, handshake) = match &passed.last {
         Taken::Stream(c) if c.rejects => (Vec::new(), None, Some("unrecognized_name")),
-        Taken::Stream(c) => (c.not_evaluated(servers, to), c.text(), None),
+        Taken::Stream(c) => (c.not_evaluated(accepted, to), c.text(&accepted.stream_maps), None),
         Taken::Closed(_) => (Vec::new(), Some(String::new()), None),
         Taken::Http(..) | Taken::Mail(_) => (Vec::new(), None, None),
     };
@@ -1424,9 +1424,11 @@ mod tests {
     }
 
     #[test]
-    fn a_stream_return_or_pass_with_a_variable_is_not_evaluated() {
+    fn a_stream_return_or_pass_with_an_unknown_variable_is_not_evaluated() {
         let v = streamed("1.31", "server {\nlisten 9000;\nreturn $remote_addr;\n}", r#""port":9000"#);
         assert!(v.contains(r#""not_evaluated":[{"name":"return","value":"$remote_addr","file":"m","line":5}],"steps":[],"answer":null,"may_differ":true"#), "{v}");
+        let m = streamed("1.31", "map $server_addr $m { 127.0.0.1 \"on $server_port\"; }\nserver {\nlisten 9000;\nreturn $m;\n}", r#""port":9000"#);
+        assert!(m.contains(r#""not_evaluated":[],"steps":[],"answer":{"status":null,"text":"on 9000","location":null},"may_differ":false"#), "{m}");
         let p = streamed("1.31", "server {\nlisten 9000;\npass 127.0.0.1:$server_port;\n}", r#""port":9000"#);
         assert!(p.contains(r#""not_evaluated":[{"name":"pass","value":"127.0.0.1:$server_port","file":"m","line":5}],"steps":[],"answer":null,"may_differ":true"#), "{p}");
         let x = streamed("1.31", "server {\nlisten 9000;\nproxy_pass 127.0.0.1:81;\n}", r#""port":9000"#);

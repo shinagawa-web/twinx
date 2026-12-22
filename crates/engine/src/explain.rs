@@ -3,7 +3,7 @@ use core::net::IpAddr;
 use crate::addr::Socket;
 use crate::conf::mail::MailRead;
 use crate::conf::stream::StreamRead;
-use crate::conf::{Accepted, OpOf, ReadConfig, ReadLevel, ReadLocation, ReadServer, Written};
+use crate::conf::{Accepted, OpOf, ReadConfig, ReadLevel, ReadLocation, ReadServer, StreamMaps, Written};
 use crate::location::Match;
 use crate::piece::Piece;
 use crate::request::{Head, NameFlags, authority, h2_header, h2_hop, h3_authority, parse_switching};
@@ -45,6 +45,16 @@ pub struct ChosenStream<'a> {
     pub rejects: bool,
     ssl: bool,
     prereads: bool,
+    udp: bool,
+    local: Option<Socket>,
+}
+
+fn local(on: &Socket, to: &Connect) -> Option<Socket> {
+    let Socket::Inet(a) = on else { return to.unix.is_some().then(|| on.clone()) };
+    let ip = to.host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().ok()?;
+    let own = a.ip() == ip || a.ip().is_unspecified() && a.is_ipv4() == ip.is_ipv4();
+    let mapped = matches!(ip, IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some());
+    (own && !mapped && !ip.is_unspecified() && !on.is_stand_in()).then(|| Socket::Inet((ip, a.port()).into()))
 }
 
 pub fn choose_stream<'a>(servers: &'a [StreamRead], to: &Connect) -> Result<ChosenStream<'a>, String> {
@@ -68,7 +78,7 @@ fn serve<'a>(servers: &'a [StreamRead], on: &'a Socket, to: &Connect) -> Result<
         None => None,
     };
     let (server, named, default_at) = found.map_or((default, None, default_at), |(s, n, _)| (s, Some(n), None));
-    Ok(ChosenStream { on, server, named, default_at, by_name: ssl || preread, rejects: ssl && server.level.tls.reject_handshake, ssl, prereads: ssl && server.level.preread })
+    Ok(ChosenStream { on, server, named, default_at, by_name: ssl || preread, rejects: ssl && server.level.tls.reject_handshake, ssl, prereads: ssl && server.level.preread, udp: to.udp, local: local(on, to) })
 }
 
 impl ChosenStream<'_> {
@@ -80,7 +90,8 @@ impl ChosenStream<'_> {
         settings_of(&self.server.written)
     }
 
-    pub fn not_evaluated(&self, servers: &[StreamRead], to: &Connect) -> Vec<Setting> {
+    pub fn not_evaluated(&self, accepted: &Accepted, to: &Connect) -> Vec<Setting> {
+        let servers = &accepted.stream;
         let written = |name: &'static str| self.settings().into_iter().filter(move |s| s.name == name);
         let mut out = Vec::new();
         if crate::nginx_version::since("1.25") && !to.udp {
@@ -89,12 +100,13 @@ impl ChosenStream<'_> {
             if ssl && self.server.level.preread && named() { out.extend(written("ssl_preread")) }
         }
         out.extend(written("pass"));
-        if self.text().is_none() { out.extend(written("return")) }
+        if self.text(&accepted.stream_maps).is_none() { out.extend(written("return")) }
         out
     }
 
-    pub fn text(&self) -> Option<String> {
-        self.server.level.ret.as_ref()?.iter().map(|p| match p { Piece::Text(t) => Some(t.as_str()), Piece::Var(_) => None }).collect()
+    pub fn text(&self, maps: &StreamMaps) -> Option<String> {
+        let level = &self.server.level;
+        crate::stream_text::Connection { maps, level, local: self.local.as_ref(), udp: self.udp }.text(level.ret.as_ref()?)
     }
 }
 
@@ -166,9 +178,10 @@ pub fn follow_pass<'a>(accepted: &'a Accepted, first: ChosenStream<'a>, to: &Con
     let listening = |takes: &dyn Fn(&Socket) -> bool| stream_or_http(accepted).any(takes) || mail.iter().any(|(a, _)| takes(a));
     let stream = || accepted.stream.iter().flat_map(|s| &s.server.listen);
     let http = || accepted.config.servers.iter().flat_map(|s| &s.listen);
+    let connected = first.local.clone();
     let (mut c, mut steps, mut may_differ, mut passes, mut secured) = (first, Vec::new(), false, 0, false);
     let last = loop {
-        let Some(addr) = pass_address(&c).filter(|_| !c.rejects && c.not_evaluated(&accepted.stream, to).iter().all(|s| s.name == "pass")) else { break Taken::Stream(c) };
+        let Some(addr) = pass_address(&c).filter(|_| !c.rejects && c.not_evaluated(accepted, to).iter().all(|s| s.name == "pass")) else { break Taken::Stream(c) };
         let unspecified = matches!(&addr, Socket::Inet(a) if a.ip().is_unspecified());
         if unspecified && !to.udp && !c.prereads && listening(&|a| same_port(a, &addr) && *a != addr) { break Taken::Stream(c) }
         steps.push(format!("pass {addr}"));
@@ -185,6 +198,7 @@ pub fn follow_pass<'a>(accepted: &'a Accepted, first: ChosenStream<'a>, to: &Con
             let sni = to.sni.clone().filter(|_| !secured);
             c = serve(&accepted.stream, on, &Connect { sni, ..to.clone() })?;
             c.rejects &= !secured;
+            c.local = if unspecified { connected.clone() } else { Some(addr.clone()).filter(|a| !a.is_stand_in()) };
             steps.push(format!("stream server {}", c.server.at));
         } else if let Some(on) = http().find(|a| takes(a)) {
             let server = default_server(&accepted.config, on, false);

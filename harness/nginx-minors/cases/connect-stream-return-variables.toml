@@ -1,0 +1,52 @@
+conf = '''
+events { }
+stream {
+    map $server_port $m {
+        8080 "exact $server_addr";
+        ~^80(?<last>\d)1$ "regex $1 $last $protocol";
+        default other;
+    }
+    geo $server_addr $g {
+        default far;
+        172.30.0.0/16 near;
+        172.30.0.10 host;
+    }
+    split_clients $server_addr:$server_port $s {
+        50% low;
+        * high;
+    }
+    map $g $chained {
+        host "from geo";
+    }
+    map $server_port $none {
+        1 a;
+    }
+    server {
+        listen 8080;
+        listen 8081;
+        listen 8082;
+        listen 172.30.0.10:8083;
+        return "$m|$g|$s|$chained|$none|$server_addr:$server_port|$nginx_version";
+    }
+}
+'''
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8080
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8081
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8082
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8083

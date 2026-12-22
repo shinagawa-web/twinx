@@ -1,17 +1,32 @@
 conf = '''
 events { }
 stream {
-    geo $g {
+    map $server_port $a {
+        8080 10.0.0.1;
+        8081 10.0.1.1;
+    }
+    geo $a $g {
         ranges;
         default none;
         include /etc/nginx/case/stream-geo-binary-base-used/r.conf;
     }
     server {
         listen 8080;
+        listen 8081;
         return "$g";
     }
 }
 '''
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8080
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8081
 
 [files]
 "/etc/nginx/case/stream-geo-binary-base-used/r.conf" = '''

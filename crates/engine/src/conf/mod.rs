@@ -741,8 +741,11 @@ pub struct Accepted {
     pub config: ReadConfig,
     pub passes: HashMap<usize, PlainPass>,
     pub stream: Vec<stream::StreamRead>,
+    pub stream_maps: StreamMaps,
     pub mail: Vec<mail::MailRead>,
 }
+
+pub type StreamMaps = crate::stream_upstream::Maps<crate::geoip::Conf>;
 
 pub fn check(main: &[Directive], prefix: &Path, host: &dyn Host, notes: Vec<crate::config::Note>) -> (Result<Checked, Refused>, Vec<crate::config::Note>) {
     let (accepted, notes) = accept(main, prefix, host, notes);
@@ -778,13 +781,13 @@ pub fn accept(main: &[Directive], prefix: &Path, host: &dyn Host, notes: Vec<cra
 }
 
 fn accept_in(main: &[Directive], prefix: &Path, host: &dyn Host, mut notes: Vec<crate::config::Note>, tls: Option<journal::TlsLoader<'_>>) -> (Result<Accepted, Refused>, Vec<crate::config::Note>) {
-    let Read { mut config, journal, passes, unprovided, mut obsolete, error, stream, mail, .. } = match read_in(main, prefix, host, Some(&mut notes), tls.is_some()) {
+    let Read { mut config, journal, passes, unprovided, mut obsolete, error, stream, stream_maps, mail, .. } = match read_in(main, prefix, host, Some(&mut notes), tls.is_some()) {
         Ok(read) => read,
         Err(refused) => return (Err(refused), notes),
     };
     note_unprovided(main, unprovided, &mut notes);
     let accepted = match journal::check(journal, error, host, &mut notes, &mut config.warnings, tls) {
-        Ok(()) => Ok(Accepted { config, passes, stream, mail }),
+        Ok(()) => Ok(Accepted { config, passes, stream, stream_maps, mail }),
         Err(error) => {
             config.warnings.append(&mut obsolete);
             Err(Refused { error, warnings: config.warnings })
