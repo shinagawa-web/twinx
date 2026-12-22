@@ -1,0 +1,12 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        location / {
+            uwsgi_ssl_conf_command Nope on;
+            uwsgi_pass suwsgi://127.0.0.1:8443;
+        }
+    }
+}
+'''

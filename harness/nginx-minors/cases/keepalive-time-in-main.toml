@@ -1,0 +1,4 @@
+conf = '''
+keepalive_time 1h;
+events { }
+'''

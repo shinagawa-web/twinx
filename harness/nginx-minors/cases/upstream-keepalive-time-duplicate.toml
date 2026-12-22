@@ -1,0 +1,17 @@
+conf = '''
+events { }
+http {
+    upstream backend {
+        server 127.0.0.1:8081;
+        keepalive 16;
+        keepalive_time 1h;
+        keepalive_time 1h;
+    }
+    server {
+        listen 8080;
+        location / {
+            proxy_pass http://backend;
+        }
+    }
+}
+'''

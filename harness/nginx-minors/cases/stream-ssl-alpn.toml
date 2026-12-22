@@ -1,0 +1,12 @@
+conf = '''
+events { }
+stream {
+    server {
+        listen 8443 ssl;
+        proxy_pass 127.0.0.1:8081;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        ssl_alpn h2 http/1.1;
+    }
+}
+'''
