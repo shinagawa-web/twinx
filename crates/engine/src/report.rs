@@ -798,6 +798,30 @@ mod tests {
     }
 
     #[test]
+    fn the_start_list_has_the_bpf_failure_only_from_1_25() {
+        let files = Mem(Vec::new());
+        let at = |minor: &str, text: &str| crate::nginx_version::with(crate::nginx_version::NginxVersion::find(minor).ok(), || check(text.as_bytes(), Path::new("/c/t.conf"), &files, &Unprivileged(&files)));
+        let text = |bpf: &str, listen: &str| format!("{bpf}\nevents {{ }}\nhttp {{\nserver {{\nlisten {listen};\nssl_reject_handshake on;\n}}\n}}\n");
+        let steered = text("quic_bpf on;", "8080 quic reuseport");
+        for v in crate::nginx_version::VERSIONS {
+            let report = at(v.minor, &steered);
+            let start: Vec<_> = report.start.iter().map(|s| s.message.as_str()).collect();
+            if v.number() < (1, 25) {
+                assert_eq!(report.error, Some(said("unknown directive \"quic_bpf\"", "/c/t.conf", 1)), "{}", v.minor);
+                assert!(start.is_empty(), "{}", v.minor);
+            } else {
+                assert_eq!(report.error, None, "{}", v.minor);
+                assert_eq!(start, ["failed to create BPF map (1: Operation not permitted)", "ngx_quic_bpf_module failed to initialize, check limits"], "{}", v.minor);
+            }
+        }
+        let quic = text("", "8080 quic reuseport");
+        let refused = at("1.24", &quic);
+        assert_eq!(refused.error, Some(said("invalid parameter \"quic\"", "/c/t.conf", 5)));
+        assert!(refused.start.is_empty());
+        assert_eq!(at("1.25", &quic).start, started(crate::nginx_version::NginxVersion::find("1.25").unwrap().tag.trim_start_matches("release-"), 1));
+    }
+
+    #[test]
     fn the_start_list_has_a_line_for_each_worker() {
         let start = |text: &str| checked(text, Vec::new()).start;
         for (n, workers) in [("0", 0), ("1", 1), ("3", 3), ("1024", 1024), ("4000000000", 1024)] {
