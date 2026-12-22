@@ -1,0 +1,78 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        root $arg_r;
+        index in.txt;
+        location ~ /in\.txt$ { return 200 "file $uri $args"; }
+        location /i/ { }
+        location /t/ { try_files /file// /none; }
+        location /p/ { try_files /prefix// /none; }
+        location /s/ { root $arg_r/; }
+        location /al/ { alias $arg_r; }
+        location /at/ { alias $arg_r; try_files $uri/ /none; }
+        location ~ ^/ar/(.*)$ { alias $arg_r$1; }
+        location /m/ { alias /srv/$arg_r/i/; }
+        location = /none { return 200 "none $uri $args"; }
+        location / { return 200 "rest $uri"; }
+    }
+    server {
+        listen 8080;
+        server_name tunnel;
+        location / { tunnel_pass 127.0.0.1:9; }
+    }
+}
+'''
+
+[docroot]
+"/i/in.txt" = "/i/in.txt"
+"/file/in.txt" = "/file/in.txt"
+"/srv/rootvar/i/in.txt" = "/srv/rootvar/i/in.txt"
+"/srv/rootvar/s/in.txt" = "/srv/rootvar/s/in.txt"
+"/srv/rootvar/file/in.txt" = "/srv/rootvar/file/in.txt"
+"/etc/nginx/prefix/in.txt" = "/etc/nginx/prefix/in.txt"
+"/etc/nginx/sub/i/in.txt" = "/etc/nginx/sub/i/in.txt"
+"/etc/nginx/sub/file/in.txt" = "/etc/nginx/sub/file/in.txt"
+
+[[request]]
+path = "/i/?r=/srv/rootvar"
+
+[[request]]
+path = "/i/"
+
+[[request]]
+path = "/i/?r="
+
+[[request]]
+path = "/t/x?r=/srv/rootvar"
+
+[[request]]
+path = "/t/x"
+
+[[request]]
+path = "/p/x"
+
+[[request]]
+path = "/s/"
+
+[[request]]
+path = "/al/"
+
+[[request]]
+path = "/al/prefix/"
+
+[[request]]
+path = "/al/i/"
+
+[[request]]
+path = "/at/prefix/"
+
+[[request]]
+path = "/at/i/"
+
+[[request]]
+path = "/ar/prefix/"
+
+[[request]]
+path = "/ar/i/"

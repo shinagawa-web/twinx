@@ -21,7 +21,7 @@ pub fn conflicting_names(host: &dyn Host, block: &[Directive], sockets: &[Vec<(S
     let names: Vec<Vec<String>> = blocks.iter().map(|d| {
         let given: Vec<&Directive> = d.block.iter().flatten().filter(|d| d.name == "server_name").collect();
         if given.is_empty() { return vec![String::new()] }
-        given.iter().flat_map(|d| &d.args).filter(|n| !n.starts_with('~')).map(|n| n.to_lowercase()).collect()
+        given.iter().flat_map(|d| &d.args).filter(|n| !n.starts_with('~')).map(|n| crate::server_name::host_named(host, n).to_lowercase()).collect()
     }).collect();
     let captures: Vec<bool> = blocks.iter().map(|d| d.block.iter().flatten().filter(|d| d.name == "server_name").flat_map(|d| &d.args).filter(|n| n.starts_with('~'))
         .any(|n| crate::server_name::server_name(n).is_ok_and(|found| found.iter().any(|f| matches!(f, crate::server_name::ServerName::Regex(re) if re.groups() > 1))))).collect();

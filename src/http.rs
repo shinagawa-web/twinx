@@ -4059,7 +4059,7 @@ impl<K: Run> Env for Scope<'_, '_, '_, K> {
 use twinx_engine::try_files::os_path;
 
 fn root<K: Kind>(level: &LevelOf<K>, r: &Request) -> PathBuf {
-    level.root_vars.as_ref().map_or_else(|| level.root.clone(), |t| PathBuf::from(t.render(r, &Sent::default())))
+    twinx_engine::try_files::dir(level, |t| t.render(r, &Sent::default()))
 }
 
 fn dav(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
@@ -4355,8 +4355,8 @@ fn flv(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
 
 pub(crate) fn file_path<K: Kind>(level: &LevelOf<K>, r: &Request, prefix: &str) -> PathBuf {
     match &level.alias {
-        Some(alias) if level.alias_len.is_none() => level.alias_vars.as_ref().map_or_else(|| alias.clone(), |t| os_path(&t.render(r, &Sent::default()))),
-        Some(alias) => os_path(&format!("{}{}", alias.display(), r.uri.get(level.alias_len.unwrap_or(prefix.len())..).unwrap_or_default())),
+        Some(_) if level.alias_len.is_none() => root(level, r),
+        Some(_) => os_path(&format!("{}{}", root(level, r).display(), r.uri.get(level.alias_len.unwrap_or(prefix.len())..).unwrap_or_default())),
         None => os_path(&format!("{}{}", root(level, r).display(), r.uri)),
     }
 }
@@ -6010,6 +6010,18 @@ pub(crate) mod tests {
         let level = |i: usize| &config.servers[0].locations[i].level;
         assert_eq!((root(level(0), &r), root(level(1), &r)), (PathBuf::from("/r/y"), PathBuf::from("/s")));
         assert!(level(1).root_vars.is_none());
+    }
+
+    #[test]
+    fn roots_and_aliases_that_start_with_a_variable() {
+        let config = crate::conf::build(&crate::config::parse("events { } http { server { location /a { root $arg_x/; } location /b { alias $arg_x; } location ~ ^/c(.*) { alias $arg_x; } location /d { alias /r/$arg_x; } } }", std::path::Path::new("t"), &crate::disk::Disk).unwrap(), std::path::Path::new("/p")).unwrap();
+        for (i, uri, value, path) in [
+            (0, "/a/f", "/w", "/w/a/f"), (0, "/a/f", "w", "/p/w/a/f"), (0, "/a/f", "", "/p//a/f"),
+            (1, "/b/f", "/w", "/w/f"), (1, "/b/f", "w", "/p/w/f"), (2, "/c/f", "/w", "/w"), (2, "/c/f", "w", "/p/w"), (3, "/d/f", "y", "/r/y/f"),
+        ] {
+            let (_, r) = request(&format!("GET {uri}?x={value} HTTP/1.0\n\n"));
+            assert_eq!(file_path(&config.servers[0].locations[i].level, &r, "").display().to_string(), path);
+        }
     }
 
     #[test]

@@ -906,7 +906,7 @@ fn read_placed(main: &[Directive], prefix: &Path, host: &dyn Host, kept: Option<
     let formats = HashMap::from([("combined".to_string(), combined)]);
     let mut b = Builder { prefix, host, analysis, loading, unread, partial, notes: std::cell::RefCell::new(notes), formats, format_names: HashMap::from([("combined".to_string(), "combined".to_string())]), logs: Default::default(), upstreams: HashMap::new(), upstream_names: HashMap::new(), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, location_named: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_logs: Default::default(), stream_maps: Vec::new(), stream_tables: Default::default(), stream_groups: Vec::new(), stream_group_names: HashMap::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), mails: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), clients: Vec::new(), stream_clients: 0, names: crate::vars::Names { user, analyzing: analysis, ..Default::default() }, set: Vec::new(), skips, geoip: None, journal: Vec::new(), thread_pools, later: Later::default(), raised_at_http_end: None, failed_at_http_end: false, pass_ports: Default::default(), unknown_zones: Vec::new(), zero_zones: Vec::new(), ssl_on_in_http: false, block_end: String::new(), sheet: sheet.as_ref().map(|s| s.error.clone()), before_http: 0 };
     let mut config = ReadConfig { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), advice: Vec::new(), emerg_logs: Default::default(), alert_logs: Default::default(), crit_logs: Default::default(), notice_logs: Default::default(), warn_logs: Default::default(), logs: Default::default(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), mail: Default::default(), stream: Default::default(), upstreams: Default::default(), caches: Default::default(), user_variables: Vec::new(), capture_variables: Vec::new() };
-    let mut error = fill(main, prefix, &mut b, &mut config).map_err(|e| refused(earlier_hash_error(host, main, crate::check::earliest(written, e))));
+    let mut error = fill(main, written, prefix, &mut b, &mut config).map_err(|e| refused(earlier_hash_error(host, main, crate::check::earliest(written, e))));
     if let (Some(s), Err(e)) = (&sheet, &error) && *e == s.error {
         s.reached(written, &mut b.journal, b.before_http);
         let (earlier, rest) = s.refused_before(written, b.notes.take());
@@ -924,7 +924,7 @@ pub fn inheritable(main: &[Directive]) -> Result<bool, String> {
     main.iter().find(|d| d.name == "ssl_object_cache_inheritable" && !d.args.is_empty()).map_or(Ok(true), |d| flag(d).map_err(|e| crate::units::at(d, e)))
 }
 
-pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut ReadConfig) -> Result<(), String> {
+pub fn fill(main: &[Directive], written: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut ReadConfig) -> Result<(), String> {
     inheritable(main)?;
     for d in main.iter().filter(|d| d.name == "error_log") {
         b.check(d, MAIN)?;
@@ -1018,9 +1018,10 @@ pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut
                 config.warnings.extend(numbers_and_maps(b.host, block)?);
                 config.warnings.extend(level_hashes(b.host, block, Some(d.end.as_str()).filter(|_| !b.partial.contains(&Context::Http)))?);
                 config.warnings.extend(missing_cache_keys(block, &d.end));
+                if b.unread.is_empty() && !b.partial.contains(&Context::Http) && let Some(e) = crate::unknown_variable::in_image_filters(written, d) { return Err(e) }
                 variables_hash(b.host, block, false, &mut config.warnings)?;
                 if !b.notes.borrow().refused() { config.conflicts.extend(conflicting_names(b.host, block, &sockets)?) }
-                let names: Vec<Vec<String>> = block.iter().filter(|d| d.name == "server").map(block_server_names).collect();
+                let names: Vec<Vec<String>> = block.iter().filter(|d| d.name == "server").map(|d| block_server_names(b.host, d)).collect();
                 config.warnings.extend(server_names_hash(b.host, block, &names, &sockets)?);
                 config.advice.extend(dropped_arrays(block));
                 config.advice.extend(proxy_pass_slashes(block));

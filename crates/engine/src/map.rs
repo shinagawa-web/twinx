@@ -105,12 +105,14 @@ pub fn parse<T>(source: &str, block: &[Directive], template: &dyn Fn(&str) -> Re
 
 impl<T> Map<T> {
     pub fn lookup(&self, key: &str, steps: &Steps, failed: &mut dyn FnMut(Failed)) -> Option<(&T, Vec<(String, String)>)> {
+        let key = if self.hostnames { key.strip_suffix('.').unwrap_or(key) } else { key };
         let low = key.to_ascii_lowercase();
-        let name = if self.hostnames { low.strip_suffix('.').unwrap_or(&low) } else { &low };
+        let name = low.as_str();
         let exact = self.exact.iter().find(|e| e.0 == name).map(|e| &e.1);
         let head = || self.heads.iter().filter(|h| name.strip_suffix(h.0.as_str()).is_some_and(|rest| rest.ends_with('.') || h.1 && rest.is_empty())).max_by_key(|h| h.0.len()).map(|h| &h.2);
         let tail = || self.tails.iter().filter(|t| name.len() > t.0.len() && name.starts_with(t.0.as_str())).max_by_key(|t| t.0.len()).map(|t| &t.1);
         let regex = || {
+            if name.is_empty() { return None }
             for (re, value) in &self.regexes {
                 let caps = match re.captures(key, steps) { Ok(Some(caps)) => caps, Ok(None) => continue, Err(f) => { failed(f); return None } };
                 let text = |i: usize| caps.get(i).into_owned();
@@ -196,6 +198,39 @@ mod tests {
             assert_eq!(refused(&format!("{key} 1;\nhostnames;")), None, "{key}");
         }
         assert_eq!(refused("hostnames; *.a 1; .b 2; c.* 3; d 4; \\*.e 5; ~a.*b 6; default 7;"), None);
+    }
+
+    #[test]
+    fn an_empty_source_value_skips_the_regexes() {
+        let found = |text: &str, key: &str| {
+            let map = parse("a", &entries(text), &|s: &str| Ok(s.to_string())).unwrap();
+            map.lookup(key, &Steps::default(), &mut |_| {}).map(|(value, captures)| (value.clone(), captures.len()))
+        };
+        let some = |value: &str, captures| Some((value.to_string(), captures));
+        assert_eq!(found("~^$ re;", ""), None);
+        assert_eq!(found("~^$ re; default d;", ""), some("d", 0));
+        assert_eq!(found("~^$ re; \"\" e;", ""), some("e", 0));
+        assert_eq!(found("~^$ re; \"\" e; default d;", ""), some("e", 0));
+        assert_eq!(found("~^(.*)$ re; default d;", "a"), some("re", 2));
+        assert_eq!(found("~^ re; default d;", "."), some("re", 1));
+        assert_eq!(found("hostnames; ~^ re; default d;", "."), some("d", 0));
+        assert_eq!(found("hostnames; ~^ re; default d;", "a."), some("re", 1));
+    }
+
+    #[test]
+    fn the_regexes_after_hostnames_match_without_the_final_dot() {
+        let first = |text: &str, key: &str| {
+            let map = parse("a", &entries(text), &|s: &str| Ok(s.to_string())).unwrap();
+            map.lookup(key, &Steps::default(), &mut |_| {}).map(|(value, captures)| (value.clone(), captures.first().map(|c| c.1.clone())))
+        };
+        let some = |value: &str, capture: Option<&str>| Some((value.to_string(), capture.map(str::to_string)));
+        for (key, hostnames, plain) in [("a", "a", "a"), ("a.", "a", "a."), ("Bc.D.", "Bc.D", "Bc.D."), ("a..", "a.", "a..")] {
+            assert_eq!(first("hostnames; ~^.*$ re;", key), some("re", Some(hostnames)), "{key}");
+            assert_eq!(first("~^.*$ re;", key), some("re", Some(plain)), "{key}");
+        }
+        assert_eq!(first("hostnames; ~\\.$ dot; default d;", "a."), some("d", None));
+        assert_eq!(first("hostnames; ~\\.$ dot; default d;", "a.."), some("dot", Some(".")));
+        assert_eq!(first("hostnames; a e; ~^.*$ re;", "A."), some("e", None));
     }
 
     #[test]

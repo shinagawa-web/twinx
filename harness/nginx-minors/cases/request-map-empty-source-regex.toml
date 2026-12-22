@@ -1,0 +1,48 @@
+conf = '''
+events { }
+http {
+    map $arg_x $bare {
+        ~^$ regex;
+    }
+    map $arg_x $default {
+        ~^$ regex;
+        default other;
+    }
+    map $arg_x $entry {
+        ~^$ regex;
+        "" exact;
+    }
+    map $arg_x $both {
+        ~^$ regex;
+        "" exact;
+        default other;
+    }
+    map $arg_x $any {
+        ~^(.*)$ "regex $1";
+        default other;
+    }
+    map $arg_x $hosts {
+        hostnames;
+        ~^ regex;
+        default other;
+    }
+    server {
+        listen 8080;
+        location / {
+            return 200 "$bare|$default|$entry|$both|$any|$hosts";
+        }
+    }
+}
+'''
+
+[[request]]
+path = "/"
+
+[[request]]
+path = "/?x="
+
+[[request]]
+path = "/?x=a"
+
+[[request]]
+path = "/?x=."

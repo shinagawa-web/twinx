@@ -461,7 +461,8 @@ impl Env for Asked {
 
     fn file(&self, path: &str, op: char) -> Option<bool> {
         let files = self.files.as_ref()?;
-        let at = |p: &str| files.iter().find(|f| f.0.trim_end_matches('/') == p.trim_end_matches('/')).map(|f| f.1);
+        let names = |p: &str| p.trim_end_matches('/').split('/').enumerate().filter(|(i, n)| *i == 0 || !n.is_empty()).map(|(_, n)| n.to_string()).collect::<Vec<_>>();
+        let at = |p: &str| { let p = names(p); files.iter().find(|f| names(&f.0) == p).map(|f| f.1) };
         Some(match (op, at(path)) {
             ('f', Some(dir)) => !dir,
             ('d', Some(dir)) => dir,

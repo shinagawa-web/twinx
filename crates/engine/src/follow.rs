@@ -370,10 +370,11 @@ fn indexed<K: Kind>(level: &LevelOf<K>, env: &impl Env, valid: bool) -> Option<I
     let (method, uri) = (text(&method), env.uri());
     let ends = crate::index::ends_static(level, &method, &uri);
     let known = |t: &Template| crate::script::render(t, env).known().map(str::to_string);
+    let evaluated = |base: &std::path::Path, vars: &Option<Template>| vars.as_ref().map_or_else(|| Some(base.display().to_string()), |t| known(t).map(|v| crate::try_files::full(base, t, v)));
     let path = match (&level.alias, level.alias_len) {
-        (Some(alias), Some(n)) => Some(format!("{}{}", alias.display(), uri.get(n..).unwrap_or_default())),
-        (Some(alias), None) => level.alias_vars.as_ref().map_or_else(|| Some(alias.display().to_string()), known),
-        (None, _) => level.root_vars.as_ref().map_or_else(|| Some(level.root.display().to_string()), known).map(|root| format!("{root}{uri}")),
+        (Some(alias), Some(n)) => evaluated(alias, &level.alias_vars).map(|dir| format!("{dir}{}", uri.get(n..).unwrap_or_default())),
+        (Some(alias), None) => evaluated(alias, &level.alias_vars),
+        (None, _) => evaluated(&level.root, &level.root_vars).map(|root| format!("{root}{uri}")),
     };
     let ask = |name: &str, op: char| env.tested(&format!("{}{name}", path.as_ref()?), op);
     let missing = |code: u16, what: &str| Some(Indexed::Missing(code, format!("{what} {} status={code}", path.as_ref()?))).filter(|_| ends);
@@ -682,6 +683,23 @@ mod tests {
         let files = [("/", true), ("/r/t/", true), ("/r/t/x", false), ("/r/n/", true), ("/r/n/x", false)];
         for (method, uri, answer) in [("GET", "/t/", "return 200 b"), ("POST", "/t/", "return 200 /t/x"), ("GET", "/n/", "return 200 n"), ("POST", "/n/", "return 200 /n/x"), ("POST", "/e", "return 200 g as 200")] {
             assert_eq!(followed_by(method, &conf, uri, Some(&files)).0, answer, "{method} {uri}");
+        }
+    }
+
+    #[test]
+    fn a_root_or_alias_that_starts_with_a_variable_is_the_value_or_below_the_prefix() {
+        let conf = config("root $arg_r/; index x; location /i/ { } location /t/ { try_files /f /none; } location /al/ { alias $arg_r; } location ~ ^/ar/(.*)$ { alias $arg_r$1; } location /m/ { alias /w/$arg_r/; } location = /none { return 200 none; } location ~ /x$ { return 200 $uri; }");
+        let files = [("/", true), ("/w/", true), ("/w/i/", true), ("/w/i/x", false), ("/w/f", false), ("/p/", true), ("/p/f", false), ("/p/s/", true), ("/p/s/i/", true), ("/p/s/i/x", false)];
+        for (uri, answer) in [
+            ("/i/?r=/w", "return 200 /i/x"), ("/i/?r=s", "return 200 /i/x"), ("/i/?r=/no", "status 404"), ("/i/", "status 404"),
+            ("/t/?r=/no", "return 200 none"), ("/t/?r=s", "return 200 none"),
+            ("/al/?r=/w/i/", "return 200 /al/x"), ("/al/?r=s/i/", "return 200 /al/x"), ("/al/f?r=/w/", "location /al/"), ("/al/f", "location /al/"), ("/al/no", "status 404"),
+            ("/ar/f?r=/w/", "location ^/ar/(.*)$"), ("/ar/f", "location ^/ar/(.*)$"), ("/ar/no", "status 404"), ("/m/?r=i", "return 200 /m/x"),
+        ] {
+            for minor in ["1.18", "1.31"] {
+                let got = crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find(minor).unwrap()), || followed_in(&conf, uri, Some(&files)).0);
+                assert_eq!(got, answer, "{minor} {uri}");
+            }
         }
     }
 

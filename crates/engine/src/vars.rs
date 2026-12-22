@@ -249,7 +249,7 @@ impl Var {
             ("upstream_http_", Var::UpstreamHttp, true), ("arg_", Var::Arg, false), ("cookie_", Var::Cookie, false),
             ("upstream_cookie_", Var::UpstreamCookie, false), ("upstream_trailer_", Var::UpstreamTrailer, true), ("proxy_protocol_tlv_", Var::ProxyProtocolTlv, false),
         ];
-        let found = prefixed.into_iter().find_map(|(p, var, dashes)| name.strip_prefix(p).map(|n| var(if dashes { n.replace('_', "-") } else { n.to_string() })));
+        let found = prefixed.into_iter().filter(|(p, ..)| *p != "proxy_protocol_tlv_" || crate::nginx_version::since("1.23")).find_map(|(p, var, dashes)| name.strip_prefix(p).map(|n| var(if dashes { n.replace('_', "-") } else { n.to_string() })));
         let is_prefixed = found.is_some();
         let capture = || names.is_some_and(|n| n.captures.iter().any(|c| c == name)).then(|| Var::Capture(name.to_string()));
         let declared = || names.is_some_and(|n| n.user.iter().any(|u| u == name));
@@ -340,6 +340,25 @@ mod tests {
         assert!(!matches!(Var::named_in(&names, "x"), Some(Var::Map(_))));
         names.defined.push(("x".into(), "map"));
         assert!(matches!(Var::named_in(&names, "x"), Some(Var::Map(_))));
+    }
+
+    #[test]
+    fn proxy_protocol_tlv_is_a_builtin_prefix_from_1_23() {
+        for name in ["proxy_protocol_tlv_alpn", "proxy_protocol_tlv_0x01", "proxy_protocol_tlv_ssl_version"] {
+            let mut names = Names::default();
+            names.maps.push((name.into(), std::sync::Arc::new(std::sync::OnceLock::new())));
+            for version in crate::nginx_version::VERSIONS {
+                let (plain, mapped, parsed) = crate::nginx_version::with(Some(version), || (Var::named(name), Var::named_in(&names, name), Template::parse(&format!("${name}")).err()));
+                if version.number() < (1, 23) {
+                    assert_eq!(plain, None, "{name} at {}", version.minor);
+                    assert!(matches!(mapped, Some(Var::Map(_))), "{name} at {}", version.minor);
+                    assert!(parsed.is_some_and(|e| e.contains(&format!("unknown \"{name}\" variable"))), "{name} at {}", version.minor);
+                } else {
+                    assert!(matches!(plain, Some(Var::ProxyProtocolTlv(_))), "{name} at {}", version.minor);
+                    assert_eq!(parsed, None, "{name} at {}", version.minor);
+                }
+            }
+        }
     }
 
     #[test]

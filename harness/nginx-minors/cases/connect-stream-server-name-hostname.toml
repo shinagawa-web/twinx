@@ -1,0 +1,24 @@
+hostname = "web1.example"
+conf = """
+events { }
+stream {
+    ssl_certificate /certs/cert.pem;
+    ssl_certificate_key /certs/key.pem;
+    server { listen 9000 ssl; server_name other; return first; }
+    server { listen 9000 ssl; server_name $hostname; return "[$server_name]"; }
+}
+"""
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9000
+tls = true
+sni = "web1.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9000
+tls = true
+sni = "nosuch.example"

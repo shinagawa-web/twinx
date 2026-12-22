@@ -1,3 +1,6 @@
+use std::borrow::Cow;
+
+use crate::host::Host;
 use crate::pattern::Regex;
 use crate::vars::{Names, add_captures};
 
@@ -11,6 +14,11 @@ pub enum ServerName {
 
 pub fn regex_captures(names: &mut Names, found: &[ServerName]) {
     for n in found { if let ServerName::Regex(re) = n { add_captures(names, re) } }
+}
+
+pub fn host_named<'a>(host: &dyn Host, n: &'a str) -> Cow<'a, str> {
+    if !n.eq_ignore_ascii_case("$hostname") { return Cow::Borrowed(n) }
+    host.hostname().map_or(Cow::Borrowed(n), |h| Cow::Owned(h.to_ascii_lowercase()))
 }
 
 pub fn invalid(n: &str) -> Option<String> {
@@ -42,6 +50,31 @@ pub fn server_name(n: &str) -> Result<Vec<ServerName>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Called(Option<&'static str>);
+
+    impl Host for Called {
+        fn root(&self) -> bool { true }
+        fn cpus(&self) -> usize { 1 }
+        fn page_size(&self) -> u64 { 4096 }
+        fn cacheline(&self) -> u64 { 64 }
+        fn hostname(&self) -> Option<String> { self.0.map(Into::into) }
+        fn user(&self, _: &str) -> std::io::Result<u32> { Err(std::io::ErrorKind::Unsupported.into()) }
+        fn group(&self, _: &str) -> std::io::Result<u32> { Err(std::io::ErrorKind::Unsupported.into()) }
+        fn resolve(&self, _: &str, _: u16) -> std::io::Result<Vec<std::net::SocketAddr>> { Err(std::io::ErrorKind::Unsupported.into()) }
+        fn addrinfo(&self, _: &str) -> Vec<std::net::IpAddr> { Vec::new() }
+        fn trial_map(&self, _: u64) -> Result<Box<dyn core::any::Any>, String> { Ok(Box::new(())) }
+        fn files(&self) -> &dyn crate::config::Files { unreachable!() }
+    }
+
+    #[test]
+    fn only_a_whole_hostname_variable_is_the_host_name_in_lower_case() {
+        for n in ["$hostname", "$HOSTNAME"] {
+            assert_eq!(host_named(&Called(Some("Web1.Example")), n), "web1.example");
+            assert_eq!(host_named(&Called(None), n), n);
+        }
+        for n in ["$hostname.a", ".$hostname", "${hostname}", "~$hostname", "A"] { assert_eq!(host_named(&Called(Some("Web1.Example")), n), n) }
+    }
 
     #[test]
     fn names_wildcards_and_regexes() {

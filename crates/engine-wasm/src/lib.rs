@@ -31,11 +31,13 @@ export interface CheckHost {
   bpf?: boolean | null;
   taken?: number[] | null;
   unresolved?: string[] | null;
+  hostname?: string | null;
   globals?: string | null;
 }
 
 export interface ExplainHost {
   mtimes?: Record<string, number> | null;
+  hostname?: string | null;
 }
 
 export interface Place {
@@ -229,9 +231,9 @@ const READ_COST: usize = 64;
 
 const IMAGE_PREFIX: &str = "/etc/nginx";
 
-const NOT_HOST: &str = "host must be an object with perhaps mtimes, an object that maps paths to whole seconds since 1970, control_api and bpf, each true or false, taken, an array of port numbers, unresolved, an array of host names, and globals, the text given to nginx -g";
+const NOT_HOST: &str = "host must be an object with perhaps mtimes, an object that maps paths to whole seconds since 1970, control_api and bpf, each true or false, taken, an array of port numbers, unresolved, an array of host names, hostname, the host name of the server, and globals, the text given to nginx -g";
 
-const NOT_EXPLAIN_HOST: &str = "host must be an object with perhaps mtimes, an object that maps paths to whole seconds since 1970";
+const NOT_EXPLAIN_HOST: &str = "host must be an object with perhaps mtimes, an object that maps paths to whole seconds since 1970, and hostname, the host name of the server";
 
 const NOT_FILES: &str = "files must be an object that maps paths to text or bytes";
 
@@ -334,11 +336,12 @@ pub struct Machine {
     pub bpf: bool,
     pub taken: Vec<u16>,
     pub unresolved: Vec<String>,
+    pub hostname: Option<String>,
     pub globals: String,
 }
 
 impl Default for Machine {
-    fn default() -> Self { Machine { open_files: None, cpus: 1, root: true, arch: None, control_api: false, bpf: true, taken: Vec::new(), unresolved: Vec::new(), globals: String::new() } }
+    fn default() -> Self { Machine { open_files: None, cpus: 1, root: true, arch: None, control_api: false, bpf: true, taken: Vec::new(), unresolved: Vec::new(), hostname: None, globals: String::new() } }
 }
 
 impl Machine {
@@ -375,7 +378,7 @@ impl Host for Hosted<'_> {
     fn cpus(&self) -> usize { self.1.cpus }
     fn page_size(&self) -> u64 { Page(self.0).page_size() }
     fn cacheline(&self) -> u64 { Page(self.0).cacheline() }
-    fn hostname(&self) -> Option<String> { None }
+    fn hostname(&self) -> Option<String> { self.1.hostname.clone() }
     fn user(&self, name: &str) -> std::io::Result<u32> { Page(self.0).user(name) }
     fn group(&self, name: &str) -> std::io::Result<u32> { Page(self.0).group(name) }
     fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> { Page(self.0).resolve(host, port) }
@@ -477,10 +480,11 @@ pub fn read_host(json: &str) -> Option<(BTreeMap<String, i64>, Machine)> {
     let mut r = Reader { s: json.chars().collect(), i: 0 };
     let (mut out, mut machine) = (BTreeMap::new(), Machine::default());
     r.object(|r, k| match k.as_str() {
-        "control_api" | "bpf" | "taken" | "unresolved" if r.null().is_some() => Some(()),
+        "control_api" | "bpf" | "taken" | "unresolved" | "hostname" if r.null().is_some() => Some(()),
         "bpf" => { machine.bpf = r.boolean()?; Some(()) }
         "taken" => { machine.taken = r.ports()?; Some(()) }
         "unresolved" => { machine.unresolved = r.strings()?; Some(()) }
+        "hostname" => { machine.hostname = Some(r.string()?); Some(()) }
         "control_api" => { machine.control_api = r.boolean()?; Some(()) }
         "globals" if r.null().is_some() => Some(()),
         "globals" => { machine.globals = r.string()?; Some(()) }
@@ -491,15 +495,17 @@ pub fn read_host(json: &str) -> Option<(BTreeMap<String, i64>, Machine)> {
     (r.i == r.s.len()).then_some((out, machine))
 }
 
-pub fn read_explain_host(json: &str) -> Option<BTreeMap<String, i64>> {
+pub fn read_explain_host(json: &str) -> Option<(BTreeMap<String, i64>, Option<String>)> {
     let mut r = Reader { s: json.chars().collect(), i: 0 };
-    let mut out = BTreeMap::new();
+    let (mut out, mut hostname) = (BTreeMap::new(), None);
     r.object(|r, k| match k.as_str() {
+        "hostname" if r.null().is_some() => Some(()),
+        "hostname" => { hostname = Some(r.string()?); Some(()) }
         "mtimes" if r.null().is_some() => Some(()),
         "mtimes" => r.object(|r, k| { out.insert(k, r.integer()?); Some(()) }),
         _ => None,
     })?;
-    (r.i == r.s.len()).then_some(out)
+    (r.i == r.s.len()).then_some((out, hostname))
 }
 
 pub enum Request {
@@ -1018,17 +1024,21 @@ pub fn explain_json(files_json: &str, main: &str, request_json: &str) -> String 
 
 pub fn explain_json_given(files_json: &str, main: &str, request_json: &str, host_json: &str) -> String {
     match read_explain_host(host_json) {
-        Some(mtimes) => explain_json_timed(files_json, main, request_json, mtimes),
+        Some((mtimes, hostname)) => explain_json_hosted(files_json, main, request_json, mtimes, hostname),
         None => explain_failed(NOT_EXPLAIN_HOST.into()),
     }
 }
 
 pub fn explain_json_timed(files_json: &str, main: &str, request_json: &str, mtimes: BTreeMap<String, i64>) -> String {
+    explain_json_hosted(files_json, main, request_json, mtimes, None)
+}
+
+pub fn explain_json_hosted(files_json: &str, main: &str, request_json: &str, mtimes: BTreeMap<String, i64>, hostname: Option<String>) -> String {
     let request = match read_request(request_json) { Ok(request) => request, Err(e) => return explain_failed(e) };
     let Some(map) = read_files(files_json) else { return explain_failed(NOT_FILES.into()) };
     let files = MapFiles::new(map).timed(mtimes);
     let (text, _open) = match files.read(Path::new(main)) { Ok(read) => read, Err(e) => return explain_failed(e) };
-    let Analysis { answer: accepted, notes, .. } = report::analyze(&text, Path::new(main), &files, &Page(&files), conf::accept);
+    let Analysis { answer: accepted, notes, .. } = report::analyze(&text, Path::new(main), &files, &Hosted(&files, Machine { hostname, ..Machine::default() }), conf::accept);
     let accepted = match accepted { Ok(a) => a, Err(refused) => return answer(Some(&Said::from(refused.error)), &notes, None, None, NOTHING, &[], UNFOLLOWED, false) };
     let unread = conf::unread_includes(&notes);
     let ask = match request {
@@ -1167,7 +1177,7 @@ mod tests {
     #[test]
     fn host_inputs_are_read_as_key_value_pairs() {
         assert_eq!(Machine::parse(""), Ok(Machine::default()));
-        assert_eq!(Machine::parse("open_files=20000,cpus=4,root=no"), Ok(Machine { open_files: Some(20000), cpus: 4, root: false, arch: None, control_api: false, bpf: true, taken: Vec::new(), unresolved: Vec::new(), globals: String::new() }));
+        assert_eq!(Machine::parse("open_files=20000,cpus=4,root=no"), Ok(Machine { open_files: Some(20000), cpus: 4, root: false, arch: None, control_api: false, bpf: true, taken: Vec::new(), unresolved: Vec::new(), hostname: None, globals: String::new() }));
         assert_eq!(Machine::parse("arch=aarch64").map(|m| m.arch), Ok(Some("aarch64".into())));
         assert!(Machine::parse("arch=").is_err() && Machine::parse("arch=a/b").is_err());
         assert!(Machine::parse("cpus=0").is_err());
@@ -1280,6 +1290,37 @@ mod tests {
         }
         for bad in ["\"foo\"", "[1]", "[\"foo\",]", "[\"foo\""] {
             assert_eq!(error("events { }", &format!("{{\"unresolved\":{bad}}}")), check_failed(NOT_HOST.into()), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_host_name_takes_the_place_of_the_hostname_variable_in_server_name_at_every_minor() {
+        let files = |text: &str| format!("{{\"m\":{}}}", quote(&format!("events {{ }}\n{text}\n")));
+        let hosts = [r#"{"hostname":"Web1.Example"}"#, r#"{"hostname":null}"#, "{}"];
+        let pair = |last: &str| format!("server {{ listen 8080; server_name $hostname; {last} }}\nserver {{ listen 8080; server_name web1.example; {last} }}");
+        let conflict = r#""conflicts":[{"message":"conflicting server name \"web1.example\" on 0.0.0.0:8080, ignored""#;
+        let referers = "http { server { listen 8080; server_name $hostname; valid_referers server_names web1.example; } }";
+        let requested = "http {\nserver { listen 8080; server_name other; }\nserver { listen 8080; server_name $HOSTNAME; }\n}";
+        for v in twinx_engine::nginx_version::VERSIONS {
+            for (i, host) in hosts.iter().enumerate() {
+                let check = |text: &str| at_nginx(Some(v.minor), check_failed, || check_json_given(&files(text), "m", true, host));
+                let said = check(&format!("http {{ {} }}", pair("")));
+                assert_eq!(said.contains(conflict), i == 0, "{} {host}: {said}", v.minor);
+                assert_eq!(said.contains(r#""conflicts":[]"#), i != 0, "{} {host}: {said}", v.minor);
+                if v.number() >= (1, 25) {
+                    let said = check(&format!("stream {{ {} }}", pair("return a;")));
+                    assert_eq!(said.contains(conflict), i == 0, "{} {host}: {said}", v.minor);
+                }
+                let said = check(referers);
+                assert_eq!(said.contains(r#"conflicting parameter \"web1.example\""#), i == 0, "{} {host}: {said}", v.minor);
+                let request = r#"{"scheme":"http","host":"web1.example","port":8080,"method":"GET","path":"/"}"#;
+                let said = at_nginx(Some(v.minor), explain_failed, || explain_json_given(&files(requested), "m", request, host));
+                assert!(said.contains(&format!(r#""line":{}"#, if i == 0 { 4 } else { 3 })), "{} {host}: {said}", v.minor);
+            }
+        }
+        for bad in ["1", "[\"a\"]", "true", "\"a"] {
+            assert_eq!(check_json_given(&files(""), "m", true, &format!("{{\"hostname\":{bad}}}")), check_failed(NOT_HOST.into()), "{bad}");
+            assert_eq!(explain_json_given(&files(""), "m", "{}", &format!("{{\"hostname\":{bad}}}")), explain_failed(NOT_EXPLAIN_HOST.into()), "{bad}");
         }
     }
 

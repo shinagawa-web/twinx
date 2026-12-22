@@ -50,22 +50,29 @@ pub fn same_locations(block: &[Directive]) -> Result<(), String> {
 }
 
 impl Builder<'_> {
+    fn document_path(&self, written: &str) -> (PathBuf, String) {
+        if written.starts_with('$') { return (self.prefixed(""), written.to_string()) }
+        let path = self.path(written);
+        let text = path.to_string_lossy().into_owned();
+        (path, text)
+    }
+
     pub fn location_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
         let Pending { pages, types, .. } = p;
         let at = |e: String| crate::units::at(d, e);
         match d.name.as_str() {
             "root" => {
                 root_variables(d).map_err(at)?;
-                let path = self.path(&d.args[0]);
-                let vars = self.template(&path.to_string_lossy()).map_err(at)?;
+                let (path, text) = self.document_path(d.args[0].strip_suffix('/').filter(|p| p.starts_with('$')).unwrap_or(&d.args[0]));
+                let vars = self.template(&text).map_err(at)?;
                 (level.root, level.root_vars, level.alias, level.alias_vars) = (path, vars.0.iter().any(|p| matches!(p, Part::Var(_))).then_some(vars), None, None);
                 level.root_written = Some(("root", Written { value: d.args[0].clone(), at: d.at.clone() }));
             }
             "alias" => {
                 if self.location_named { return Err(at("the \"alias\" directive cannot be used inside the named location".into())); }
                 root_variables(d).map_err(at)?;
-                let path = self.path(&d.args[0]);
-                level.alias_vars = d.args[0].contains('$').then(|| self.template(&path.to_string_lossy())).transpose().map_err(at)?;
+                let (path, text) = self.document_path(&d.args[0]);
+                level.alias_vars = d.args[0].contains('$').then(|| self.template(&text)).transpose().map_err(at)?;
                 level.alias = Some(path);
                 level.root_written = Some(("alias", Written { value: d.args[0].clone(), at: d.at.clone() }));
             }

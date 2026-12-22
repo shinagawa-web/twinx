@@ -1,0 +1,8 @@
+hostname = "Web1.Example"
+conf = """
+events { }
+stream {
+    server { listen 9000; server_name $hostname; return a; }
+    server { listen 9000; server_name web1.example; return b; }
+}
+"""
