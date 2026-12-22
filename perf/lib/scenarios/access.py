@@ -65,3 +65,24 @@ SCENARIOS = [
                'location / { add_header X-Client $remote_addr; return 200 "ok\\n"; }',
      "expect": {**OK, "x-client": "203.0.113.7"}},
 ]
+
+
+def limited(name, before, limit):
+    return {"feature": "limits", "name": name, "path": "/proxy", "rounds": 3, "before": before, "http": POOL,
+            "server": "location / { " + limit + " proxy_pass http://backend; }", "accepts": BACKEND, "expect": proxied(100)}
+
+
+def req(name, size, key="$binary_remote_addr"):
+    return limited(name, f"limit_req_zone {key} zone=requests:{size} rate=100000r/s;", "limit_req zone=requests burst=1000 nodelay;")
+
+
+def conn(name, size):
+    return limited(name, f"limit_conn_zone $binary_remote_addr zone=connections:{size};", "limit_conn connections 200;")
+
+
+SCENARIOS += [
+    limited("limits 2431 none", "", ""),
+    req("limits 2431 req 1m", "1m"), req("limits 2431 req 10m", "10m"), req("limits 2431 req 100m", "100m"),
+    req("limits 2431 req 10m new keys", "10m", "$request_id"),
+    conn("limits 2431 conn 1m", "1m"), conn("limits 2431 conn 10m", "10m"),
+]

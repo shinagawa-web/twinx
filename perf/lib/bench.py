@@ -899,6 +899,127 @@ def main():
             r["died"] = True
         return r
 
+    def selfs(q, name):
+        os.makedirs(profiles, exist_ok=True)
+        prepare(q, ["nginx"] if name == "nginx" else ["twinx"], {"nginx": {}})
+        s = servers[name]
+        load(s.port, q, warmup, load_cpu)
+        data = f"{WORK}/self.data"
+        record = subprocess.Popen(["perf", "record", "-N", "-F", "999", "-o", data, "-p", ",".join(str(p) for p in s.pids())],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        time.sleep(0.5)
+        cpu0 = s.usage()[2]
+        r = load(s.port, q, 6, load_cpu)
+        cpu1 = s.usage()[2]
+        record.send_signal(signal.SIGINT)
+        record.communicate()
+        stop(name)
+        ms = (sum(cpu1) - sum(cpu0)) * 1e6 / TICK / r["requests"]
+        text = subprocess.run(["perf", "report", "-i", data, "--stdio", "--no-children", "--no-inline", "--sort", "dso,sym"],
+                              capture_output=True, text=True, timeout=120).stdout
+        text = subprocess.run(["c++filt"], input=text, capture_output=True, text=True).stdout or text
+        slug = re.sub(r"[^A-Za-z0-9_]+", "-", q["name"])
+        open(f"{profiles}/{slug}-{name}-self.tsv", "w").write(text)
+        print(f"SELF {q['name']} | {name} | {r['rps']} rps, {ms:.1f} ms per 1000", flush=True)
+        for l in [l for l in text.splitlines() if l.strip() and not l.startswith("#")][:14]:
+            print("  " + l[:170].rstrip(), flush=True)
+
+    def timeline(q, name):
+        prepare(q, ["nginx"] if name == "nginx" else ["twinx"], {"nginx": {}})
+        s = servers[name]
+
+        def sample():
+            memory = {"RssAnon": 0, "RssShmem": 0}
+            for pid in s.pids():
+                for line in open(f"/proc/{pid}/status"):
+                    key = line.split(":")[0]
+                    if key in memory:
+                        memory[key] += int(line.split()[1])
+            with socket.create_connection(("127.0.0.1", BACKEND)) as c:
+                c.sendall(b"GET /_status HTTP/1.0\r\n\r\n")
+                text = b""
+                while part := c.recv(4096):
+                    text += part
+            requests = int(text.decode().split("requests")[1].split()[2])
+            return time.time(), requests, sum(s.usage()[2]), memory
+
+        done = threading.Thread(target=lambda: load(s.port, q, 12, load_cpu))
+        before = sample()
+        print(f"TIME {q['name']} | {name} | start anon {before[3]['RssAnon']} shmem {before[3]['RssShmem']} KiB", flush=True)
+        begin, first = before[0], before[1]
+        done.start()
+        while done.is_alive():
+            time.sleep(0.25)
+            now = sample()
+            n = now[1] - before[1]
+            if n > 50:
+                print(f"  {now[0] - begin:5.2f} s total {now[1] - first} rps {n / (now[0] - before[0]):.0f} "
+                      f"cpu {(now[2] - before[2]) * 1e6 / TICK / n:.1f} anon {now[3]['RssAnon']} shmem {now[3]['RssShmem']}", flush=True)
+            before = now
+        stop(name)
+
+    def forgotten(name):
+        q = {"before": "limit_req_zone $arg_k zone=pr:32k rate=1r/m; limit_conn_zone $arg_k zone=pc:32k;",
+             "server": "location /req.bin { limit_req zone=pr burst=300 nodelay; } "
+                       "location /conn.bin { limit_conn pc 1; limit_rate 1k; } location /small.bin { limit_conn pc 1; }"}
+        prefix = f"{WORK}/{name}"
+        write_prefix(prefix, {"html/req.bin": 10, "html/small.bin": 10, "html/conn.bin": 12288})
+        s = start(binaries[name], prefix, write_conf(name, q, prefix, len(server_cpu)), server_cpu, name)
+        s.wait()
+
+        def ask(path, n=1):
+            codes = []
+            for _ in range(n):
+                with socket.create_connection(("127.0.0.1", s.port), timeout=5) as c:
+                    c.sendall(f"GET {path} HTTP/1.0\r\n\r\n".encode())
+                    codes.append(c.recv(200).split()[1].decode())
+            return codes
+
+        try:
+            a = ask("/req.bin?k=a", 303)
+            b = ask("/req.bin?k=b", 130)
+            again = ask("/req.bin?k=a", 3)
+            print(f"FORGET limit_req | {name} | a: {a.count('200')} passed, last {a[-1]}; b: {b.count('200')} of 130 passed; a again: {again}", flush=True)
+            with socket.create_connection(("127.0.0.1", s.port), timeout=5) as c:
+                c.sendall(b"GET /conn.bin?k=a HTTP/1.0\r\n\r\n")
+                c.recv(200)
+                second = ask("/small.bin?k=a")
+                b = ask("/small.bin?k=b", 130)
+                again = ask("/small.bin?k=a")
+                print(f"FORGET limit_conn | {name} | second a: {second}; b: {b.count('200')} of 130 passed; a again while the first is held: {again}", flush=True)
+        finally:
+            s.stop()
+
+    def allocations(q, name):
+        prefix, flag, out = f"{WORK}/{name}", f"{WORK}/flag-{name}", f"{WORK}/allocations-{name}"
+        write_prefix(prefix, q.get("files", ()), q.get("gzipped", False))
+        open(flag, "wb").write(b"\0")
+        wrapper = f"{WORK}/counted-{name}"
+        env = f"LD_PRELOAD=/perf/count.so COUNT_FLAG={flag} COUNT_OUT={out}"
+        open(wrapper, "w").write(f'#!/bin/sh\nexec env {env} {binaries[name]} "$@"\n')
+        os.chmod(wrapper, 0o755)
+        s = start(wrapper, prefix, write_conf(name, q, prefix, len(server_cpu)), server_cpu, name)
+        s.wait()
+        request = f"GET {q['path']} HTTP/1.1\r\nHost: 127.0.0.1:{s.port}\r\n\r\n".encode()
+        with socket.create_connection(("127.0.0.1", s.port)) as c:
+            for i in range(300):
+                if i == 100:
+                    time.sleep(0.2)
+                    with open(flag, "r+b") as f:
+                        f.write(b"\1")
+                c.sendall(request)
+                c.recv(65536)
+            time.sleep(0.05)
+            with open(flag, "r+b") as f:
+                f.write(b"\0")
+        s.stop()
+        slug = re.sub(r"[^A-Za-z0-9_]+", "-", q["name"])
+        lines = [l.split() for l in open(out)]
+        kinds = {k: sum(1 for l in lines if l[1] == k) / 200 for k in "mcraf"}
+        size = sum(int(l[2]) for l in lines if l[1] != "f") / 200
+        print(f"ALLOC {q['name']} | {name} | {kinds} bytes {size}", flush=True)
+        shutil.copy(out, f"{profiles}/{slug}-{name}-allocations.log")
+
     def profile(q, kept, run):
         """Writes where twinx spends its CPU in a round of q, by symbol."""
         os.makedirs(profiles, exist_ok=True)
@@ -940,7 +1061,7 @@ def main():
             load(q["direct"], straight, warmup, load_cpu)
             sc["direct_load"] = load(q["direct"], straight, seconds, load_cpu)
         runs, state, measuring = {n: [] for n in here_names}, {}, here_names
-        scenario_rounds = 1 if args.quick else q.get("rounds", rounds)
+        scenario_rounds = 1 if args.quick or args.profile else q.get("rounds", rounds)
         wanted_seconds = seconds if args.quick else q.get("seconds", seconds)
 
         def run(s):
@@ -989,6 +1110,20 @@ def main():
             if not measuring:
                 break
         if args.profile and "not_measured" not in state["twinx"]:
+            for work in (selfs, timeline, allocations):
+                for name in names:
+                    try:
+                        work(q, name)
+                    except Exception as e:
+                        print(f"{work.__name__} of {name}: {e!r}", flush=True)
+                        if name in servers:
+                            stop(name)
+            if q is wanted[0]:
+                for name in names:
+                    try:
+                        forgotten(name)
+                    except Exception as e:
+                        print(f"forgotten of {name}: {e!r}", flush=True)
             profile(q, kept or {"nginx": state["nginx"]}, run)
         sc["rounds"] = scenario_rounds
         sc["servers"] = {n: {**state[n], "median": median_of(runs[n]), "error_sums": error_sums(runs[n]), "runs": runs[n]} for n in here_names}
