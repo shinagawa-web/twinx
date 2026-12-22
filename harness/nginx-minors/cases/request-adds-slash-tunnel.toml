@@ -1,0 +1,19 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        server_name example.com;
+        location /tunnel/ {
+            tunnel_pass 127.0.0.1:9;
+        }
+        location / {
+            return 200 "root";
+        }
+    }
+}
+'''
+
+[[request]]
+path = "/tunnel"
+host = "example.com"

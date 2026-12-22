@@ -832,6 +832,22 @@ mod tests {
     }
 
     #[test]
+    fn each_pass_module_but_tunnel_adds_a_slash() {
+        let adds = |inner: &str| {
+            let a = accepted(&format!("server {{ listen 80; location /p/ {{ {inner} }} location = /e/ {{ {inner} }} location ~ ^/r/$ {{ {inner} }} }}"));
+            ["/p", "/e", "/r", "/p/"].map(|target| choose(&a.config, &ask("a", "GET", target)).unwrap().ok().unwrap().adds_slash)
+        };
+        for inner in ["proxy_pass http://127.0.0.1:81;", "fastcgi_pass 127.0.0.1:81;", "fastcgi_pass $host;", "uwsgi_pass 127.0.0.1:81;", "scgi_pass 127.0.0.1:81;", "memcached_pass 127.0.0.1:81;", "grpc_pass 127.0.0.1:81;"] {
+            assert_eq!(adds(inner), [true, true, false, false], "{inner}");
+        }
+        for inner in ["if ($arg_a) { fastcgi_pass 127.0.0.1:81; }", "return 200;"] {
+            assert_eq!(adds(inner), [false; 4], "{inner}");
+        }
+        let v = crate::nginx_version::NginxVersion::find("1.31").unwrap();
+        assert_eq!(crate::nginx_version::with(Some(v), || adds("tunnel_pass 127.0.0.1:81;")), [false; 4]);
+    }
+
+    #[test]
     fn the_slash_redirect_names_the_location_escaped_from_1_21() {
         let a = accepted("server { listen 80; location \"/a b<c>/\" { proxy_pass http://127.0.0.1:81; } }");
         let at = |minor: &str, target: &str| crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find(minor).unwrap()), || choose(&a.config, &ask("a", "GET", target)).unwrap().ok().unwrap().slash_location());

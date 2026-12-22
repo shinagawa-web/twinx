@@ -179,7 +179,8 @@ impl Builder<'_> {
             self.location = d.args.last().cloned().unwrap_or_default();
             self.location_no_uri = matches!(kind, Match::Regex(_) | Match::Named | Match::Predicate(_));
             self.level(inner, LOC, &mut level)?;
-            let auto_redirect = level.pass_facts.is_some() && path.ends_with('/') && !matches!(kind, Match::Regex(_));
+            let passes = level.pass_facts.is_some() || level.fastcgi_id.is_some() || level.memcached_id.is_some();
+            let auto_redirect = passes && path.ends_with('/') && !matches!(kind, Match::Regex(_));
             if inner.iter().any(|d| d.name == "alias") { level.alias_len = (!matches!(kind, Match::Regex(_) | Match::Predicate(_))).then_some(path.len()); }
             let name = path.clone();
             let around = match &kind { Match::Exact => Kind::Exact, Match::Named => Kind::Named, Match::Regex(_) => Kind::Regex, Match::Predicate(_) => Kind::Predicate, _ => Kind::Prefix };
