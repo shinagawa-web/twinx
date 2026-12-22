@@ -499,23 +499,32 @@ fn names(der: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((tbs.get(skip + 2)?.1, tbs.get(skip + 4)?.1))
 }
 
-fn ocsp_responder(der: &[u8]) -> bool {
-    let Some(tbs) = tbs_fields(der) else { return true };
-    let Some((_, wrapped)) = tbs.iter().find(|(tag, _)| *tag == 0xa3) else { return false };
-    let Some(extensions) = sequence(wrapped) else { return true };
-    extensions.iter().filter_map(|(_, e)| items(e)).any(|e| {
-        let Some((0x06, oid)) = e.first().copied() else { return false };
-        let Some((0x04, value)) = e.last().copied() else { return false };
-        oid == AUTHORITY_INFO_ACCESS && sequence(value).is_some_and(|access| access.iter().filter_map(|(_, a)| items(a)).any(|a| matches!(a.as_slice(), [(0x06, OCSP_ACCESS), (0x86, _)])))
-    })
+fn ocsp_responder(der: &[u8]) -> Option<Option<String>> {
+    let tbs = tbs_fields(der)?;
+    let Some((_, wrapped)) = tbs.iter().find(|(tag, _)| *tag == 0xa3) else { return Some(None) };
+    let extensions = sequence(wrapped)?;
+    Some(extensions.iter().filter_map(|(_, e)| items(e)).find_map(|e| {
+        let (Some((0x06, AUTHORITY_INFO_ACCESS)), Some((0x04, value))) = (e.first().copied(), e.last().copied()) else { return None };
+        sequence(value)?.iter().filter_map(|(_, a)| items(a)).find_map(|a| match a.as_slice() {
+            [(0x06, OCSP_ACCESS), (0x86, url)] if !url.is_empty() => Some(String::from_utf8_lossy(url).into_owned()),
+            _ => None,
+        })
+    }))
 }
 
-pub fn stapling_ignored(chain: &[Vec<u8>], store: &[Vec<u8>], responder: Option<&str>) -> Option<&'static str> {
+pub fn responder_error(url: &str) -> Option<String> {
+    let rest = url.get(..7).filter(|p| p.eq_ignore_ascii_case("http://")).map(|_| &url[7..]).filter(|r| !r.is_empty());
+    let Some(rest) = rest else { return Some(format!("invalid URL prefix in OCSP responder \"{url}\" in the certificate")) };
+    let error = crate::addr::unix_error(rest, true).or_else(|| crate::addr::url_error(rest, true, false));
+    error.map(|e| format!("{e} in OCSP responder \"{rest}\" in the certificate"))
+}
+
+pub fn stapling_ignored(chain: &[Vec<u8>], store: &[Vec<u8>], responder: Option<&str>) -> Option<String> {
     let leaf = chain.first()?;
     let (issuer, _) = names(leaf)?;
-    if !chain[1..].iter().chain(store).any(|c| names(c).is_some_and(|(_, subject)| subject == issuer)) { return Some("issuer certificate not found for certificate") }
-    if responder.is_none_or(str::is_empty) && !ocsp_responder(leaf) { return Some("no OCSP responder URL in the certificate") }
-    None
+    if !chain[1..].iter().chain(store).any(|c| names(c).is_some_and(|(_, subject)| subject == issuer)) { return Some("issuer certificate not found for certificate".into()) }
+    let url = match responder.filter(|r| !r.is_empty()) { Some(url) => Some(url.to_string()), None => ocsp_responder(leaf)? };
+    url.map_or_else(|| Some("no OCSP responder URL in the certificate".into()), |url| responder_error(&url))
 }
 
 fn digest_checked() -> bool {
@@ -571,14 +580,40 @@ mod tests {
     fn stapling_is_ignored_without_an_issuer_or_a_responder() {
         let der = |pem: &str| crate::tls_files::certificates(pem.as_bytes());
         let (plain, aia) = (der(RSA_CERT), der(AIA_CERT));
-        assert_eq!(stapling_ignored(&plain, &[], None), Some("issuer certificate not found for certificate"));
-        assert_eq!(stapling_ignored(&plain, &[], Some("http://127.0.0.1:8081/")), Some("issuer certificate not found for certificate"));
-        assert_eq!(stapling_ignored(&aia, &plain, None), Some("issuer certificate not found for certificate"));
-        assert_eq!(stapling_ignored(&plain, &plain, None), Some("no OCSP responder URL in the certificate"));
-        assert_eq!(stapling_ignored(&plain, &plain, Some("")), Some("no OCSP responder URL in the certificate"));
+        assert_eq!(stapling_ignored(&plain, &[], None).as_deref(), Some("issuer certificate not found for certificate"));
+        assert_eq!(stapling_ignored(&plain, &[], Some("http://127.0.0.1:8081/")).as_deref(), Some("issuer certificate not found for certificate"));
+        assert_eq!(stapling_ignored(&aia, &plain, None).as_deref(), Some("issuer certificate not found for certificate"));
+        assert_eq!(stapling_ignored(&plain, &plain, None).as_deref(), Some("no OCSP responder URL in the certificate"));
+        assert_eq!(stapling_ignored(&plain, &plain, Some("")).as_deref(), Some("no OCSP responder URL in the certificate"));
         assert_eq!(stapling_ignored(&plain, &plain, Some("http://127.0.0.1:8081/")), None);
         assert_eq!(stapling_ignored(&[aia[0].clone(), aia[0].clone()], &[], None), None);
         assert_eq!(stapling_ignored(&aia, &aia, None), None);
+    }
+
+    #[test]
+    fn stapling_is_ignored_with_an_invalid_responder_url() {
+        let aia = crate::tls_files::certificates(AIA_CERT.as_bytes());
+        let ignored = |url: &str| stapling_ignored(&aia, &aia, Some(url));
+        for (url, want) in [
+            ("https://127.0.0.1/", "invalid URL prefix in OCSP responder \"https://127.0.0.1/\" in the certificate"),
+            ("http://", "invalid URL prefix in OCSP responder \"http://\" in the certificate"),
+            ("http://127.0.0.1:0/", "invalid port in OCSP responder \"127.0.0.1:0/\" in the certificate"),
+            ("http:///ocsp", "no host in OCSP responder \"/ocsp\" in the certificate"),
+            ("http://[::1/", "invalid host in OCSP responder \"[::1/\" in the certificate"),
+            ("http://[x]/", "invalid IPv6 address in OCSP responder \"[x]/\" in the certificate"),
+            ("http://unix:", "no path in the unix domain socket in OCSP responder \"unix:\" in the certificate"),
+        ] {
+            assert_eq!(ignored(url).as_deref(), Some(want), "{url}");
+        }
+        assert!(ignored(&format!("http://unix:/{}", "a".repeat(107))).unwrap().starts_with("too long path in the unix domain socket in OCSP responder \"unix:/a"));
+        for url in ["HTTP://127.0.0.1:8081/", "http://ocsp.example/", "http://[::1]:81/", "http://unix:/a:/b"] {
+            assert_eq!(ignored(url), None, "{url}");
+        }
+        let mut own = aia[0].clone();
+        let at = own.windows(7).position(|w| w == b"http://").unwrap();
+        own[at..at + 7].copy_from_slice(b"ftpx://");
+        assert_eq!(stapling_ignored(&[own.clone()], &aia, None).as_deref(), Some("invalid URL prefix in OCSP responder \"ftpx://127.0.0.1:8081/\" in the certificate"));
+        assert_eq!(stapling_ignored(&[own], &aia, Some("http://127.0.0.1/")), None);
     }
 
     fn compared(minor: &str, cert: &str, key: &str) -> Option<&'static str> {

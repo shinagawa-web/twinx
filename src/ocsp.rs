@@ -129,10 +129,10 @@ pub fn stapled(chain: &[rustls::pki_types::CertificateDer], trusted: &[rustls::p
 }
 
 fn responder_error(url: &str, host: &dyn twinx_engine::host::Host) -> Option<String> {
-    let rest = url.get(..7).filter(|p| p.eq_ignore_ascii_case("http://")).map(|_| &url[7..]).filter(|r| !r.is_empty());
-    let Some(rest) = rest else { return Some(format!("invalid URL prefix in OCSP responder \"{url}\" in the certificate")) };
-    let error = twinx_engine::addr::url_error(rest, true, false).or_else(|| unresolved(rest, host).then_some("host not found"));
-    error.map(|e| format!("{e} in OCSP responder \"{rest}\" in the certificate"))
+    twinx_engine::tls_keys::responder_error(url).or_else(|| {
+        let rest = &url[7..];
+        unresolved(rest, host).then(|| format!("host not found in OCSP responder \"{rest}\" in the certificate"))
+    })
 }
 
 fn unresolved(rest: &str, host: &dyn twinx_engine::host::Host) -> bool {
@@ -288,6 +288,7 @@ mod tests {
         assert_eq!(declined("http://"), "invalid URL prefix in OCSP responder \"http://\" in the certificate");
         assert_eq!(declined("http://127.0.0.1:0/"), "invalid port in OCSP responder \"127.0.0.1:0/\" in the certificate");
         assert_eq!(declined("http:///ocsp"), "no host in OCSP responder \"/ocsp\" in the certificate");
+        assert_eq!(declined("http://unix:"), "no path in the unix domain socket in OCSP responder \"unix:\" in the certificate");
         assert_eq!(declined("http://[x]/"), "invalid IPv6 address in OCSP responder \"[x]/\" in the certificate");
         assert_eq!(stapled(&ders, &[], Some("HTTP://127.0.0.1:2"), &os).unwrap().unwrap().0, "HTTP://127.0.0.1:2");
         assert!(staple("http://127.0.0.1:1", (&request(&id), &id, &ders[1]), true, 0).is_none());
