@@ -1,0 +1,46 @@
+conf = '''
+events { }
+http {
+    map $uri $proxy_port { default "map $uri"; }
+    geo $arg_ip $args { default geo; 10.0.0.0/8 ten; }
+    split_clients $uri $limit_rate { 50% low; * high; }
+    server {
+        listen 8080;
+        location / { return 200 "[$proxy_port] [$args] [$limit_rate] [$query_string] [$is_args]"; }
+        location /moved { set $was "$proxy_port $args $limit_rate"; rewrite ^ /to last; }
+        location /to { return 200 "[$was] [$proxy_port] [$args] [$limit_rate] [$query_string]"; }
+        location /set { set $was "$args $limit_rate"; set $args "ip=10.0.0.1"; set $limit_rate 1000k; return 200 "[$was] [$args] [$limit_rate] [$query_string]"; }
+        location /if { if ($args = ten) { return 403; } return 200 "$args"; }
+    }
+}
+'''
+
+[[request]]
+path = "/"
+
+[[request]]
+path = "/a?ip=10.0.0.1"
+
+[[request]]
+path = "/b"
+
+[[request]]
+path = "/moved"
+
+[[request]]
+path = "/moved?ip=10.0.0.1"
+
+[[request]]
+path = "/set"
+
+[[request]]
+path = "/set?ip=10.0.0.1"
+
+[[request]]
+path = "/if"
+
+[[request]]
+path = "/if?ip=10.0.0.1"
+
+[[request]]
+path = "/if/b?ip=192.0.2.1"

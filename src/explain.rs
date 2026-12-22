@@ -189,7 +189,8 @@ The proxy_header lines are the request headers sent upstream, in order: one
 for each proxy_set_header of the location, or the ones it inherits when it has
 none, with FILE:LINE the directive; an empty VALUE means the header is not
 sent, nor the request's own of that name. Then, unless proxy_set_header sets
-Host, \"proxy_header default Host: \" and the value of $proxy_host. Then, when
+Host, \"proxy_header default Host: \" and the host of the upstream, or before
+nginx 1.29 the value a map, geo or split_clients gives $proxy_host. Then, when
 proxy_pass_request_headers is on, \"proxy_header default *:\" and the request's
 headers that are not passed on, besides those set above. VALUE is the value
 for this request, or as written with \"unevaluated\", as for add_header.
@@ -576,6 +577,10 @@ fn proxy_header_lines(level: &ReadLevel, r: &crate::vars::Request, host: Option<
         }
     }).collect();
     if !level.proxy_set_header.iter().any(|h| h.0.eq_ignore_ascii_case("host")) {
+        let host = match &level.proxy_default_host {
+            Some(own) => Some(own).filter(|t| !t.0.iter().any(|p| matches!(p, Part::Var(v) if later(v, r)))).map(|t| t.render(r, &sent)),
+            None => host,
+        };
         lines.push(host.map_or_else(|| "proxy_header default unevaluated Host: $proxy_host".to_string(), |h| format!("proxy_header default Host: {h}")));
     }
     if level.proxy_pass_request_headers {
@@ -1148,6 +1153,27 @@ mod tests {
         let lines: Vec<String> = explained(conf, "GET", "http://a:8080/", &[])[4..].to_vec();
         assert_eq!(lines, ["proxy_header default Host: u"]);
         assert_eq!(proxy_headers_of("location / { proxy_pass http://$status; }", "http://a:8080/"), ["proxy_header default unevaluated Host: $proxy_host", PASSED]);
+    }
+
+    #[test]
+    fn says_the_host_a_map_of_proxy_host_gives_before_1_29() {
+        let locations = "upstream u { server 127.0.0.1:9000; }\nserver { listen 127.0.0.1:8080;\nlocation /plain { proxy_pass http://127.0.0.1:9000; }\nlocation /named { proxy_pass http://u; }\nlocation /var { proxy_pass http://$arg_h; }\nlocation /later { proxy_pass http://$status; }\nlocation /written { proxy_set_header Host $proxy_host; proxy_pass http://u; }\nlocation /moved { rewrite ^ /to break; proxy_pass http://u; }\n}";
+        let map = "map $uri $proxy_host { default other; /plain plain.map; /named named.map; /var var.map; /later later.map; /written written.map; /to to.map; }";
+        for version in twinx_engine::nginx_version::VERSIONS {
+            let host = |own: &str, url: &str| twinx_engine::nginx_version::with(Some(version), || {
+                let lines = explained(&format!("{own}\n{locations}"), "GET", &format!("http://a:8080{url}"), &[]);
+                lines.into_iter().find(|l| l.starts_with("proxy_header ") && l.contains("Host: ")).unwrap()
+            });
+            let mapped = twinx_engine::nginx_version::with(Some(version), || twinx_engine::nginx_version::before("1.29"));
+            for (url, value, upstream) in [("/plain", "plain.map", "127.0.0.1:9000"), ("/named", "named.map", "u"), ("/var?h=v", "var.map", "v"), ("/moved", "to.map", "u")] {
+                assert_eq!(host(map, url), format!("proxy_header default Host: {}", if mapped { value } else { upstream }), "{} {url}", version.minor);
+                assert_eq!(host("", url), format!("proxy_header default Host: {upstream}"), "{} {url}", version.minor);
+                assert_eq!(host("split_clients $uri $proxy_host { * split; }", url), format!("proxy_header default Host: {}", if mapped { "split" } else { upstream }), "{} {url}", version.minor);
+                assert_eq!(host("geo $arg_ip $proxy_host { default geo; }", url), format!("proxy_header default Host: {}", if mapped { "geo" } else { upstream }), "{} {url}", version.minor);
+            }
+            assert_eq!(host(map, "/later"), if mapped { "proxy_header default Host: later.map" } else { "proxy_header default unevaluated Host: $proxy_host" }, "{}", version.minor);
+            assert_eq!(host(map, "/written"), "proxy_header t:10 Host: written.map", "{}", version.minor);
+        }
     }
 
     #[test]

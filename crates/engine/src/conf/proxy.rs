@@ -112,6 +112,7 @@ impl Builder<'_> {
                 level.proxy_id = Some(std::ptr::from_ref(d) as usize);
                 (*own_proxy, level.grpc, level.uwsgi, level.scgi) = (true, false, false, false);
                 level.proxy_pass = Some(Written { value: d.args[0].clone(), at: d.at.clone() });
+                level.proxy_default_host = if before("1.29") { Some(self.template("$proxy_host").map_err(at)?).filter(|t| !matches!(t.0[..], [Part::Var(crate::vars::Var::ProxyHost)])) } else { None };
             }
             "proxy_pass_trailers" => level.proxy_pass_trailers = flag(d).map_err(at)?,
             "proxy_redirect" => {
@@ -177,6 +178,7 @@ macro_rules! proxy_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($
     pub proxy_id: Option<usize>,
     pub pass_facts: Option<PassFacts>,
     pub proxy_pass: Option<Written>,
+    pub proxy_default_host: Option<Template>,
     pub proxy_set_header: Vec<(String, Template, Written)>,
     pub proxy_hide_header: Vec<String>,
     pub proxy_pass_header: Vec<String>,
