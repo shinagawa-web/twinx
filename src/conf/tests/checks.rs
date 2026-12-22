@@ -312,30 +312,6 @@ fn expanded(conf: &str, dir: &Path) -> String {
 }
 
 #[test]
-fn every_configuration_of_the_test_files_is_checked_as_it_replays() {
-    let dir = analysis_dir("test-files");
-    std::fs::create_dir_all(&dir).unwrap();
-    let (mut accepted, mut refused, mut failed) = (0, 0, Vec::new());
-    for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/harness/nginx-tests/extra")).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().is_none_or(|e| e != "t") { continue }
-        let text = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
-        for conf in confs(&text).iter().filter(|c| c.contains("events")) {
-            let mut notes = crate::config::Notes::taking();
-            let Ok(parsed) = crate::config::read_noting(&expanded(conf, &dir), &path, &dir, &crate::disk::Disk, &mut notes) else { continue };
-            let same = std::panic::AssertUnwindSafe(|| checks_as_it_replays(&parsed.directives, &dir, &crate::host::Os, notes.into_vec()));
-            match std::panic::catch_unwind(same) {
-                Ok(true) => accepted += 1,
-                Ok(false) => refused += 1,
-                Err(_) => failed.push(format!("{}: {conf}", path.display())),
-            }
-        }
-    }
-    assert!(failed.is_empty(), "{}", failed.join("\n"));
-    assert!(accepted > 2000 && refused > 50, "{accepted} accepted, {refused} refused");
-}
-
-#[test]
 fn a_check_leaves_no_memory_file_descriptor_or_thread() {
     const CHILD: &str = "TWINX_TEST_CHECK_LEAVES_NOTHING";
     if std::env::var_os(CHILD).is_none() {
@@ -390,61 +366,106 @@ impl crate::config::Files for NoFiles {
     fn glob(&self, _: &Path) -> Option<Vec<PathBuf>> { None }
 }
 
-#[test]
-fn a_page_is_answered_as_the_command_line_except_for_what_it_cannot_look_at() {
-    let dir = analysis_dir("page");
-    std::fs::create_dir_all(&dir).unwrap();
+#[derive(Default)]
+struct Tally {
+    accepted: usize,
+    refused: usize,
+    unreplayed: Vec<String>,
+    same: usize,
+    looked: usize,
+    unlike: Vec<String>,
+    explained: usize,
+    located: usize,
+    unexplained: Vec<String>,
+}
+
+impl Tally {
+    fn add(&mut self, other: Tally) {
+        self.accepted += other.accepted;
+        self.refused += other.refused;
+        self.unreplayed.extend(other.unreplayed);
+        self.same += other.same;
+        self.looked += other.looked;
+        self.unlike.extend(other.unlike);
+        self.explained += other.explained;
+        self.located += other.located;
+        self.unexplained.extend(other.unexplained);
+    }
+}
+
+fn page_chooses_as_explained(accepted: &twinx_engine::conf::Accepted, path: &Path, conf: &str, tally: &mut Tally) {
+    let Some(port) = accepted.config.servers.iter().flat_map(|s| &s.listen).find_map(|a| match a { twinx_engine::addr::Socket::Inet(a) => Some(a.port()), _ => None }) else { return };
+    let within = accepted.config.servers.iter().flat_map(|s| &s.locations).map(|l| l.path.as_str()).find(|p| p.len() > 1 && p.starts_with('/') && p.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'/')).unwrap_or("/a");
+    for (host, method, target) in [("localhost", "GET", "/"), ("127.0.0.1", "GET", "/a//../x.php?a"), ("www.example.com", "POST", within), ("a", "GET", within.trim_end_matches('/')), ("b", "GET", "/../x")] {
+        let target = if target.is_empty() { "/" } else { target };
+        let authority = format!("{host}:{port}");
+        let line = crate::explain::explain(&accepted, &crate::explain::Ask { method: method.into(), url: format!("http://{authority}{target}"), headers: Vec::new(), sni: None, version: "HTTP/1.1", unix: None, client: None })
+            .map(|lines| (lines[0].split(' ').nth(1).unwrap_or_default().to_string(), lines.iter().find(|l| l.starts_with("location ")).cloned().unwrap_or_default()));
+        let ask = twinx_engine::explain::Ask { method: method.into(), host: host.into(), authority, port, target: target.into(), headers: Vec::new(), bare: Vec::new(), version: "HTTP/1.1".into(), host_header: true, unix: None, files: None, sni: None, resumed_hostname: None, client: None };
+        let page = twinx_engine::explain::choose(&accepted.config, &ask).and_then(|c| c.map_err(|status| format!("the request is answered with status {status}")))
+            .map(|c| (c.server.at.clone(), c.location.map_or("location none".to_string(), |l| format!("location {} {}", l.at, l.args.join(" ")))));
+        if line == page { tally.explained += 1; tally.located += usize::from(page.is_ok_and(|p| p.1 != "location none")) } else { tally.unexplained.push(format!("{} {method} {host} {target}\n{line:?}\n{page:?}\n{conf}", path.display())) }
+    }
+}
+
+fn page_answers_as(os: &Answer, page: Answer, path: &Path, conf: &str, tally: &mut Tally) {
     let system = |e: &str| ["GeoIP_open(", "dlopen(", "open(", "host not found in ", "getpwnam(", "getgrnam("].iter().any(|s| e.starts_with(s));
-    let (mut same, mut looked, mut failed) = (0, 0, Vec::new());
-    for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/harness/nginx-tests/extra")).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().is_none_or(|e| e != "t") { continue }
-        let text = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
-        for conf in confs(&text).iter().filter(|c| c.contains("events")) {
-            let mut notes = crate::config::Notes::taking();
-            let Ok(parsed) = crate::config::read_noting(&expanded(conf, &dir), &path, &dir, &crate::disk::Disk, &mut notes) else { continue };
-            let notes = notes.into_vec();
-            let answer = |host: &dyn Host| {
-                let (checked, notes) = check(&parsed.directives, &dir, host, notes.clone());
-                (checked, notes.into_iter().filter(|n| !n.what.starts_with("not checked: ") && !system(&n.what)).collect::<Vec<_>>())
-            };
-            let (os, page) = (answer(&crate::host::Os), answer(&Page));
-            if os == page { same += 1 } else if os.0.as_ref().is_err_and(|r| system(&r.error)) { looked += 1 } else { failed.push(format!("{}\n{os:?}\n{page:?}\n{conf}", path.display())) }
+    let kept = |notes: &[crate::config::Note]| notes.iter().filter(|n| !n.what.starts_with("not checked: ") && !system(&n.what)).cloned().collect::<Vec<_>>();
+    let (os, page) = ((&os.0, kept(&os.1)), (&page.0, kept(&page.1)));
+    if os == page { tally.same += 1 } else if os.0.as_ref().is_err_and(|r| system(&r.error)) { tally.looked += 1 } else { tally.unlike.push(format!("{}\n{os:?}\n{page:?}\n{conf}", path.display())) }
+}
+
+fn tallied(path: &Path, dir: &Path, tally: &mut Tally) {
+    let text = String::from_utf8_lossy(&std::fs::read(path).unwrap()).into_owned();
+    for conf in confs(&text).iter().filter(|c| c.contains("events")) {
+        let mut notes = crate::config::Notes::taking();
+        let Ok(parsed) = crate::config::read_noting(&expanded(conf, dir), path, dir, &crate::disk::Disk, &mut notes) else { continue };
+        let (main, notes) = (&parsed.directives, notes.into_vec());
+        let same = std::panic::AssertUnwindSafe(|| {
+            let mut replayed = notes.clone();
+            let mut read = read(main, dir, &crate::host::Os, Some(&mut replayed));
+            let os = check(main, dir, &crate::host::Os, notes.clone());
+            page_answers_as(&os, check(main, dir, &Page, notes), path, conf, tally);
+            if os.0.is_ok() && let Ok(r) = read {
+                let accepted = twinx_engine::conf::Accepted { config: r.config, passes: r.passes, stream: Vec::new(), stream_maps: Default::default(), mail: Vec::new() };
+                page_chooses_as_explained(&accepted, path, conf, tally);
+                read = Ok(Read { config: accepted.config, passes: accepted.passes, ..r });
+            }
+            replays_as(&os, main, read, replayed)
+        });
+        match std::panic::catch_unwind(same) {
+            Ok(true) => tally.accepted += 1,
+            Ok(false) => tally.refused += 1,
+            Err(_) => tally.unreplayed.push(format!("{}: {conf}", path.display())),
         }
     }
-    assert!(failed.is_empty(), "{} differ\n{}", failed.len(), failed.iter().take(10).cloned().collect::<Vec<_>>().join("\n"));
-    assert!(same > 2000 && looked < 100, "{same} same, {looked} looked up");
 }
 
 #[test]
-fn a_page_chooses_the_server_and_location_the_command_line_explains() {
-    let dir = analysis_dir("explained");
+fn every_configuration_of_the_test_files_is_checked_as_it_replays_and_as_a_page_answers_and_explains() {
+    let dir = analysis_dir("test-files");
     std::fs::create_dir_all(&dir).unwrap();
-    let (mut same, mut located, mut failed) = (0, 0, Vec::new());
-    for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/harness/nginx-tests/extra")).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().is_none_or(|e| e != "t") { continue }
-        let text = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
-        for conf in confs(&text).iter().filter(|c| c.contains("events")) {
-            let Ok(main) = parse(&expanded(conf, &dir), &path) else { continue };
-            let Ok(accepted) = twinx_engine::conf::accept(&main, &dir, &crate::host::Os, Vec::new()).0 else { continue };
-            let Some(port) = accepted.config.servers.iter().flat_map(|s| &s.listen).find_map(|a| match a { twinx_engine::addr::Socket::Inet(a) => Some(a.port()), _ => None }) else { continue };
-            let within = accepted.config.servers.iter().flat_map(|s| &s.locations).map(|l| l.path.as_str()).find(|p| p.len() > 1 && p.starts_with('/') && p.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'/')).unwrap_or("/a");
-            for (host, method, target) in [("localhost", "GET", "/"), ("127.0.0.1", "GET", "/a//../x.php?a"), ("www.example.com", "POST", within), ("a", "GET", within.trim_end_matches('/')), ("b", "GET", "/../x")] {
-                let target = if target.is_empty() { "/" } else { target };
-                let authority = format!("{host}:{port}");
-                let line = crate::explain::explain(&accepted, &crate::explain::Ask { method: method.into(), url: format!("http://{authority}{target}"), headers: Vec::new(), sni: None, version: "HTTP/1.1", unix: None, client: None })
-                    .map(|lines| (lines[0].split(' ').nth(1).unwrap_or_default().to_string(), lines.iter().find(|l| l.starts_with("location ")).cloned().unwrap_or_default()));
-                let ask = twinx_engine::explain::Ask { method: method.into(), host: host.into(), authority, port, target: target.into(), headers: Vec::new(), bare: Vec::new(), version: "HTTP/1.1".into(), host_header: true, unix: None, files: None, sni: None, resumed_hostname: None, client: None };
-                let page = twinx_engine::explain::choose(&accepted.config, &ask).and_then(|c| c.map_err(|status| format!("the request is answered with status {status}")))
-                    .map(|c| (c.server.at.clone(), c.location.map_or("location none".to_string(), |l| format!("location {} {}", l.at, l.args.join(" ")))));
-                if line == page { same += 1; located += usize::from(page.is_ok_and(|p| p.1 != "location none")) } else { failed.push(format!("{} {method} {host} {target}\n{line:?}\n{page:?}\n{conf}", path.display())) }
-            }
-        }
-    }
-    assert!(failed.is_empty(), "{} differ\n{}", failed.len(), failed.iter().take(10).cloned().collect::<Vec<_>>().join("\n"));
-    println!("{same} requests explained the same, {located} with a location");
-    assert!(same > 5000 && located > 2500, "{same} same, {located} with a location");
+    let files: Vec<PathBuf> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/harness/nginx-tests/extra")).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "t")).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let take = || {
+        let mut tally = Tally::default();
+        while let Some(path) = files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) { tallied(path, &dir, &mut tally) }
+        tally
+    };
+    let mut all = Tally::default();
+    std::thread::scope(|s| {
+        let running: Vec<_> = (0..3).map(|_| s.spawn(take)).collect();
+        for r in running { all.add(r.join().unwrap()) }
+    });
+    let Tally { accepted, refused, unreplayed, same, looked, unlike, explained, located, unexplained } = all;
+    let first = |failed: &[String]| failed.iter().take(10).cloned().collect::<Vec<_>>().join("\n");
+    println!("{accepted} accepted, {refused} refused; {same} same on a page, {looked} looked up; {explained} requests explained the same, {located} with a location");
+    assert!(unreplayed.is_empty(), "{} do not replay\n{}", unreplayed.len(), unreplayed.join("\n"));
+    assert!(unlike.is_empty(), "{} differ on a page\n{}", unlike.len(), first(&unlike));
+    assert!(unexplained.is_empty(), "{} are explained differently\n{}", unexplained.len(), first(&unexplained));
+    assert!(accepted > 2000 && refused > 50, "{accepted} accepted, {refused} refused");
+    assert!(same > 2000 && looked < 100, "{same} same, {looked} looked up");
+    assert!(explained > 5000 && located > 2500, "{explained} same, {located} with a location");
 }
 
 #[test]

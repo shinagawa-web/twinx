@@ -1,5 +1,6 @@
 use super::*;
 use twinx_engine::nginx_directives::{Args, Context, NGINX_DIRECTIVES};
+use twinx_engine::nginx_version::{DEFAULT, NginxVersion, with};
 use twinx_engine::twinx_directives::{MANY, TWINX_DIRECTIVES};
 
 struct Offline;
@@ -77,6 +78,16 @@ fn family(ctx: Context) -> Context {
     }
 }
 
+const SURROUNDING: [&str; 9] = ["events", "http", "if", "limit_except", "location", "mail", "server", "stream", "upstream"];
+
+fn knowing_only(name: &str) -> Option<&'static NginxVersion> {
+    use twinx_engine::nginx_directives::Directive;
+    if !NGINX_DIRECTIVES.iter().any(|d| d.name == name) { return None }
+    let kept = NGINX_DIRECTIVES.iter().filter(|d| d.name == name || SURROUNDING.contains(&d.name));
+    let directives: Vec<_> = kept.map(|&Directive { name, module, contexts, args, block }| Directive { name, module, contexts, args, block }).collect();
+    Some(Box::leak(Box::new(NginxVersion { directives: directives.leak(), ..DEFAULT })))
+}
+
 fn served(main: &[Directive], dir: &Path) {
     let Ok(mut read) = read(main, dir, &Offline, None) else { return };
     let journal = std::mem::take(&mut read.journal);
@@ -120,7 +131,7 @@ fn no_directive_panics_on_odd_arguments() {
     let first = |i: usize| !all[..i].iter().rev().take_while(|c| c.0 == all[i].0).any(|c| family(c.1) == family(all[i].1));
     let work: Vec<_> = (0..all.len()).map(|i| (all[i], if first(i) { &odd[..] } else { &odd[..3] })).collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let take = || std::iter::from_fn(|| work.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))).filter_map(|&(c, odd)| panics(c, odd, &dir)).collect::<Vec<_>>();
+    let take = || std::iter::from_fn(|| work.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))).filter_map(|&(c, odd)| with(knowing_only(c.0), || panics(c, odd, &dir))).collect::<Vec<_>>();
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get());
     let failed: Vec<String> = std::thread::scope(|s| {
         let running: Vec<_> = (0..threads).map(|_| s.spawn(take)).collect();
