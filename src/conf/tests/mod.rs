@@ -55,15 +55,22 @@ fn build_text(text: &str) -> Result<Config, String> {
     build(&parse(&format!("{events}{text}"), Path::new("t.conf")).unwrap(), &dir)
 }
 
-pub(super) fn checks_as_it_replays(main: &[Directive], prefix: &Path, host: &dyn Host, notes: Vec<crate::config::Note>) -> bool {
-    let (mut replayed, unprovided) = (notes.clone(), Default::default());
-    let built = read(main, prefix, host, Some(&mut replayed)).and_then(|read| build_read(read, &unprovided));
+type Answer = (Result<Checked, Refused>, Vec<crate::config::Note>);
+
+fn replays_as(checked: &Answer, main: &[Directive], read: Result<Read, Refused>, mut replayed: Vec<crate::config::Note>) -> bool {
+    let unprovided = Default::default();
+    let built = read.and_then(|read| build_read(read, &unprovided));
     note_unprovided(main, std::mem::take(&mut *unprovided.lock().unwrap()), &mut replayed);
-    let built = built.map(|c| Checked { ignored: c.ignored, warnings: c.warnings, conflicts: c.conflicts, advice: c.advice, stopped: Vec::new() });
+    let built = built.map(|c| Checked { ignored: c.ignored, warnings: c.warnings, conflicts: c.conflicts, advice: c.advice, stopped: checked.0.as_ref().map_or_else(|_| Vec::new(), |c| c.stopped.clone()) });
     let accepted = built.is_ok();
-    let (checked, noted) = check(main, prefix, host, notes);
-    assert_eq!((checked.map(|c| Checked { stopped: Vec::new(), ..c }), noted), (built, replayed));
+    assert_eq!(*checked, (built, replayed));
     accepted
+}
+
+pub(super) fn checks_as_it_replays(main: &[Directive], prefix: &Path, host: &dyn Host, notes: Vec<crate::config::Note>) -> bool {
+    let mut replayed = notes.clone();
+    let read = read(main, prefix, host, Some(&mut replayed));
+    replays_as(&check(main, prefix, host, notes), main, read, replayed)
 }
 
 fn refuse_text(text: &str) -> Refused {
