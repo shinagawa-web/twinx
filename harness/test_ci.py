@@ -18,6 +18,7 @@ sys.path.insert(0, str(CI.parent))
 import same_as_main
 import run_tests
 import nginx_not_passing
+import release_counts
 DONE = "access_log_variables.t"
 OPEN = "map.t"
 
@@ -1828,6 +1829,50 @@ class VendoredPatchTests(unittest.TestCase):
         for name in names:
             with self.subTest(name=name):
                 self.assertRegex(source, rf"#\[test\]\s+fn {name}\(")
+
+
+class ReleaseCounts(unittest.TestCase):
+    def failing(self, nginx, twinx, planned=None):
+        def result(states):
+            return {"planned": len(states),
+                    "tests": {f"{i} {name}".strip(): state for i, (name, state) in enumerate(states, 1)}}
+        got = result(twinx)
+        got["planned"] = planned or got["planned"]
+        counts = release_counts.count({DONE: result(nginx)}, {DONE: got})
+        self.assertEqual(counts["failing"] == [], counts["subtests_passing"] == counts["subtests"])
+        return counts["failing"] == [DONE]
+
+    def test_shifted_numbers(self):
+        nginx = [("-t, a", "ok"), ("-t, b", "ok")]
+        twinx = [("-t, a", "ok"), ("check, a", "ok"), ("-t, b", "ok"), ("check, b", "ok")]
+        self.assertFalse(self.failing(nginx, twinx))
+        self.assertTrue(self.failing(nginx, twinx[:2] + [("-t, b", "not ok")] + twinx[3:]))
+        self.assertTrue(self.failing(nginx, twinx[:2] + [("-t, b", "skip")] + twinx[3:]))
+        self.assertTrue(self.failing([("a", "ok"), ("b", "ok")], [("a", "ok")]))
+
+    def test_a_subtest_run_only_by_check(self):
+        nginx = [("-t, a", "ok")]
+        twinx = [("check, a", "ok"), ("check --offline, a", "ok")]
+        self.assertFalse(self.failing(nginx, twinx))
+        self.assertTrue(self.failing(nginx, twinx, planned=3))
+        self.assertTrue(self.failing(nginx, [twinx[0], ("check --offline, a", "not ok")]))
+        self.assertTrue(self.failing(nginx, [("-t, a", "not ok"), *twinx]))
+        self.assertTrue(self.failing(nginx, [("check, b", "ok")]))
+
+    def test_one_failing_of_a_name_that_occurs_twice(self):
+        nginx = [("a", "ok"), ("a", "ok")]
+        self.assertFalse(self.failing(nginx, nginx))
+        self.assertTrue(self.failing(nginx, [("a", "ok"), ("a", "not ok")]))
+        self.assertTrue(self.failing(nginx, [("a", "ok")]))
+        self.assertFalse(self.failing(nginx, [("a", "ok")] * 3))
+        self.assertTrue(self.failing(nginx, [("a", "ok"), ("a", "not ok"), ("a", "ok")]))
+        self.assertTrue(self.failing([("", "ok"), ("", "ok")], [("", "ok"), ("", "not ok")]))
+
+    def test_a_subtest_nginx_does_not_pass(self):
+        nginx = [("a", "not ok"), ("a", "ok")]
+        self.assertFalse(self.failing(nginx, nginx))
+        self.assertTrue(self.failing(nginx, [("a", "ok"), ("a", "not ok")]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -232,6 +232,12 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: workflow
+          persist-credentials: false
+
       - uses: actions/download-artifact@v8
         with:
           pattern: dist-*
@@ -241,19 +247,10 @@ jobs:
       - name: Write the release notes
         run: |
           python3 - <<'PY' > notes.md
-          import json, os
-          ok = lambda r: {n for n, s in r["tests"].items() if s == "ok"}
+          import os, subprocess, sys
           print(f"twinx {os.environ['TAG']}, judged by nginx-tests (harness/nginx-tests/Dockerfile) against nginx 1.30.6 on each architecture.")
-          print()
-          for arch in ("x86_64", "aarch64"):
-              ref = json.load(open(f"dist/nginx-tests-nginx-{arch}.json"))["files"]
-              run = json.load(open(f"dist/nginx-tests-twinx-{arch}.json"))
-              got = run["files"]
-              expected = {f: ok(r) for f, r in ref.items() if ok(r)}
-              passing = sorted(f for f, t in expected.items() if t <= ok(got[f]))
-              subtests = sum(len(t & ok(got[f])) for f, t in expected.items())
-              print(f"- {arch} Linux: {len(passing)} of {len(expected)} files pass ({len(got)} files ran), "
-                    f"{subtests} of {sum(len(t) for t in expected.values())} subtests")
+          print(flush=True)
+          subprocess.run([sys.executable, "workflow/harness/release_counts.py", "dist"], check=True)
           print()
           print("The binaries are built in rust:1.100-slim-bookworm (glibc 2.36). The JSON files hold every "
                 "subtest's result for nginx and for each binary.")
