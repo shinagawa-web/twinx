@@ -654,8 +654,7 @@ def twinx_answer(answer, conf, r):
     if answer.get("status") is not None:
         return f"status {answer['status']}"
     followed = answer.get("answer")
-    regex_name = ((answer.get("server") or {}).get("name") or "").startswith("~")
-    if followed is not None and followed["status"] == 200 and followed["text"] is not None and not regex_name:
+    if followed is not None and followed["status"] == 200 and followed["text"] is not None:
         return "body " + followed["text"]
     if followed is not None and followed["status"] != 200:
         status = followed["status"]

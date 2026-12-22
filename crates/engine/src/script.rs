@@ -324,7 +324,6 @@ pub struct Asked {
     pub https: bool,
     pub server_name: String,
     pub server_port: u16,
-    pub captures: Vec<(String, Vec<u8>)>,
     pub vars: Vec<(String, Value)>,
     pub document_root: Option<String>,
     pub nginx_version: String,
@@ -370,7 +369,7 @@ impl Values for Asked {
             Var::Https => known(if self.https { "on" } else { "" }),
             Var::ServerName => known(&self.server_name),
             Var::ServerPort => known(&if self.server_port == 0 { String::new() } else { self.server_port.to_string() }),
-            Var::Capture(name) => self.captures.iter().find(|c| c.0 == *name).map_or(Value::NotFound, |c| Value::Known(c.1.clone())),
+            Var::Capture(name) => self.set(name).cloned().unwrap_or(Value::NotFound),
             Var::User(name) => self.set(name).cloned().unwrap_or(Value::NotFound),
             Var::Set(name, var) => self.set(name).cloned().unwrap_or_else(|| self.value(var)),
             Var::DocumentRoot => self.document_root.as_deref().map_or(Value::Unknown, known),
@@ -393,13 +392,11 @@ impl Env for Asked {
 
     fn set_captures(&mut self, captures: Vec<(String, Vec<u8>)>) {
         self.clear_captures();
-        captures.iter().for_each(|(name, value)| self.set_var(name, Value::Known(value.clone())));
-        self.captures = captures;
+        captures.into_iter().for_each(|(name, value)| self.set_var(&name, Value::Known(value)));
     }
 
     fn clear_captures(&mut self) {
         self.vars.retain(|v| !v.0.bytes().all(|c| c.is_ascii_digit()));
-        self.captures.clear();
     }
 
     fn redirect(&mut self, uri: String, target: String) {

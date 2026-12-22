@@ -346,13 +346,15 @@ pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>
     let location = found_location.map(|i| &server.locations[i]);
     let level = location.map_or(&server.level, |l| route::limited(&l.level, &method).unwrap_or(&l.level));
     let status = location.filter(|l| l.level.internal && server.level.script.is_empty()).map(|_| 404);
-    let asked = crate::script::Asked {
+    let mut asked = crate::script::Asked {
         method: method.clone(), uri: uri.clone(), target, line, headers, host,
         server_name: server.names.first().map(name).unwrap_or_default(), server_port: ask.port, files: ask.files.clone(),
         nginx_version: crate::nginx_version::chosen().tag.trim_start_matches("release-").to_string(),
         ..Default::default()
     };
-    Ok(Ok(Chosen { on, server, named: found.map(|f| f.1), location, level, adds_slash, uri, predicates, status, asked }))
+    let (named, captures) = found.map(|(_, name, captures)| (name, captures)).unzip();
+    crate::script::Env::set_captures(&mut asked, captures.unwrap_or_default().into_iter().map(|(n, v)| (n, crate::vars::bytes(&v))).collect());
+    Ok(Ok(Chosen { on, server, named, location, level, adds_slash, uri, predicates, status, asked }))
 }
 
 pub fn handshake(config: &ReadConfig, ask: &Ask) -> Result<Option<&'static str>, String> {
@@ -812,6 +814,25 @@ mod tests {
         }
         let elsewhere = accepted("server { listen 80; }");
         assert_eq!(choose(&elsewhere.config, &h3(Some("b"), None)).err(), Some("no server listens on port 80 with quic".into()));
+    }
+
+    #[test]
+    fn captures_of_a_regex_server_name_reach_the_request() {
+        let tls = "ssl_certificate c; ssl_certificate_key k;";
+        let a = accepted(&format!("server {{ listen 80 quic default_server; listen 80 ssl; {tls} return 200 \"d[$1]\"; }}\nserver {{ listen 80 quic; listen 80 ssl; server_name ~^(?<tenant>[a-z]+)\\.(\\w+)$; {tls} location / {{ return 200 \"$tenant|$1|$2\"; }} location ~ ^/o/(.+)$ {{ return 200 \"$tenant|$1|$2\"; }} }}"));
+        for (minor, version) in [("1.18", "HTTP/1.1"), ("1.25", "HTTP/1.1"), ("1.25", "HTTP/3.0"), ("1.31", "HTTP/3.0")] {
+            let text = |host: &str, sni: Option<&str>, path: &str| crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find(minor).unwrap()), || {
+                let headers = if version == "HTTP/3.0" { Vec::new() } else { vec![("Host".into(), host.into())] };
+                let mut c = choose(&a.config, &Ask { version: version.into(), sni: sni.map(Into::into), headers, ..ask(host, "GET", path) }).unwrap().ok().unwrap();
+                let crate::follow::Answer::Return(200, t) = crate::follow::follow(c.server, &mut c.asked, &Default::default()).answer else { panic!("no text") };
+                crate::script::render(t, &c.asked).text
+            });
+            assert_eq!(text("acme.shop", Some("acme.shop"), "/"), "acme|acme|shop", "{minor} {version}");
+            assert_eq!(text("Acme.Shop:80", Some("ACME.shop"), "/"), "acme|acme|shop", "{minor} {version}");
+            assert_eq!(text("acme.shop", Some("other.name"), "/"), "acme|acme|shop", "{minor} {version}");
+            assert_eq!(text("acme.shop", None, "/o/7"), "acme|7|", "{minor} {version}");
+            assert_eq!(text("plain", Some("acme.shop"), "/"), "d[]", "{minor} {version}");
+        }
     }
 
     #[test]

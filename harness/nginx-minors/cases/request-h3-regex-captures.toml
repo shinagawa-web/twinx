@@ -1,0 +1,129 @@
+conf = '''
+events { }
+http {
+    ssl_certificate /certs/cert.pem;
+    ssl_certificate_key /certs/key.pem;
+    server {
+        listen 8080 quic reuseport default_server;
+        listen 8080 ssl default_server;
+        return 200 "default [$1] [$tenant]";
+    }
+    server {
+        listen 8080 quic;
+        listen 8080 ssl;
+        server_name exact.shop.example;
+        return 200 "exact [$1] [$tenant]";
+    }
+    server {
+        listen 8080 quic;
+        listen 8080 ssl;
+        server_name ~^(?<tenant>[a-z]+)\.(shop|store)\.example$;
+        location / {
+            return 200 "all $tenant $1 $2 [$3]";
+        }
+        location ~ ^/orders/(\d+)$ {
+            return 200 "order $1 [$2] for $tenant";
+        }
+        location /set {
+            set $kept $1;
+            rewrite ^/nothing$ /else;
+            return 200 "kept $kept now [$1] $tenant";
+        }
+    }
+    server {
+        listen 8080 quic;
+        listen 8080 ssl;
+        server_name ~^www\.(.+?)(-old)?\.example$;
+        return 200 "www $1 [$2]";
+    }
+}
+'''
+
+[[request]]
+path = "/"
+version = "3"
+host = "acme.shop.example"
+sni = "acme.shop.example"
+
+[[request]]
+path = "/"
+version = "3"
+host = "Acme.Store.Example"
+sni = "acme.store.example"
+
+[[request]]
+path = "/"
+version = "3"
+host = "acme.shop.example:8080"
+sni = "acme.shop.example"
+
+[[request]]
+path = "/"
+version = "3"
+host = "acme.shop.example"
+sni = "ACME.shop.example"
+
+[[request]]
+path = "/"
+version = "3"
+host = "acme.shop.example"
+sni = "other.store.example"
+
+[[request]]
+path = "/"
+version = "3"
+host = "acme.shop.example"
+sni = "www.a.example"
+
+[[request]]
+path = "/"
+version = "3"
+host = "acme.shop.example"
+sni = "unknown"
+
+[[request]]
+path = "/"
+version = "3"
+host = "acme.shop.example"
+sni = "exact.shop.example"
+
+[[request]]
+path = "/"
+version = "3"
+host = "exact.shop.example"
+sni = "acme.shop.example"
+
+[[request]]
+path = "/"
+version = "3"
+host = "unknown"
+sni = "acme.shop.example"
+
+[[request]]
+path = "/orders/42"
+version = "3"
+host = "acme.shop.example"
+sni = "acme.shop.example"
+
+[[request]]
+path = "/set"
+version = "3"
+host = "acme.shop.example"
+sni = "acme.shop.example"
+
+[[request]]
+path = "/"
+version = "3"
+host = "www.a.example"
+sni = "www.a.example"
+
+[[request]]
+path = "/"
+version = "3"
+host = "www.a-old.example"
+sni = "www.a-old.example"
+
+[[request]]
+path = "/"
+host = "acme.shop.example"
+sni = "acme.shop.example"
