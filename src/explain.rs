@@ -11,6 +11,7 @@ use twinx_engine::explain::{Chosen, Connect, Setting};
 use twinx_engine::follow::{self, Answer, Step};
 use twinx_engine::script::{At, Env, Value, Values};
 use twinx_engine::pass::PlainPass;
+use twinx_engine::written::Written;
 
 pub const USAGE: &str = "usage: twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...] [-s NAME] [--http VERSION] [--unix PATH] [--client ADDRESS] [-g DIRECTIVES] [--nginx VERSION] [-p PREFIX]
        twinx explain <config> stream|mail HOST:PORT [-s NAME] [--client ADDRESS] [-g DIRECTIVES] [--nginx VERSION] [-p PREFIX]
@@ -117,8 +118,13 @@ FastCGI parameters it sends there:
   fastcgi FILE:LINE ADDRESS
   fastcgi_param FILE:LINE[ unevaluated] NAME: VALUE
 
-then, when the location serves files (no proxy_pass, fastcgi_pass, return or
-try_files), the root or alias in effect, inherited as nginx inherits it, with
+then, when the location has grpc_pass, uwsgi_pass or scgi_pass, where it sends
+the request:
+
+  grpc|uwsgi|scgi FILE:LINE[ unevaluated] ADDRESS
+
+then, when the location serves files (no proxy_pass, fastcgi_pass, grpc_pass,
+uwsgi_pass, scgi_pass, return or try_files), the root or alias in effect, inherited as nginx inherits it, with
 FILE:LINE the directive (\"root default PATH\" for nginx's default), and the
 file the URI maps to: root and the URI, or alias in place of the part the
 location matched, or for a regex location the alias with its captures, with
@@ -213,6 +219,13 @@ variable, the line says \"unevaluated\" and VALUE is the value as written. A
 parameter with if_not_empty whose value is empty is not sent and has no line.
 The request's headers, which nginx also sends as HTTP_* parameters, are not
 said.
+
+FILE:LINE of the grpc, uwsgi or scgi line is the grpc_pass, uwsgi_pass or
+scgi_pass directive and ADDRESS its address as written, or as its variables
+give it. When it uses a variable that request processing gives later, the line
+says \"unevaluated\" and gives the address as written; when the address is
+invalid, it says \"status=500\" and why. The parameters and headers sent are
+not said.
 
 The headers are those of the location, or of the server when no location
 takes the request, as add_header and add_header_inherit give them, in the
@@ -528,6 +541,7 @@ fn access_line(level: &ReadLevel, client: Option<IpAddr>) -> Option<String> {
 fn proxy_lines(passes: &HashMap<usize, PlainPass>, l: &ReadLocation, level: &ReadLevel, r: &crate::vars::Request, moved: bool, tried: bool) -> Vec<String> {
     let (Some(p), Some(w)) = (level.proxy_id.and_then(|id| passes.get(&id)), &level.proxy_pass) else { return Vec::new() };
     let p = Pass::from(p);
+    if level.grpc || level.uwsgi || level.scgi { return vec![backend_line(p, w, level, r)] }
     if p.url.is_some_and(|u| u.0.iter().any(|p| matches!(p, Part::Var(v) if later(v, r)))) {
         let mut lines = vec![format!("upstream {} unevaluated {}", w.at, w.value), format!("uri {} unevaluated", w.at)];
         lines.extend(proxy_header_lines(level, r, None));
@@ -546,6 +560,18 @@ fn proxy_lines(passes: &HashMap<usize, PlainPass>, l: &ReadLocation, level: &Rea
     let mut lines = vec![format!("upstream {} {upstream}", w.at), format!("uri {} {uri}", w.at)];
     lines.extend(proxy_header_lines(level, r, Some(host)));
     lines
+}
+
+fn backend_line(p: Pass<'_>, w: &Written, level: &ReadLevel, r: &crate::vars::Request) -> String {
+    let name = if level.grpc { "grpc" } else if level.uwsgi { "uwsgi" } else { "scgi" };
+    let Some(url) = p.url else { return format!("{name} {} {}", w.at, w.value) };
+    if url.0.iter().any(|p| matches!(p, Part::Var(v) if later(v, r))) { return format!("{name} {} unevaluated {}", w.at, w.value) }
+    if let Err(e) = crate::http::upstream_uri(p, r, "") { return format!("{name} {} status=500 {e}", w.at) }
+    let address = url.render(r, &Sent::default());
+    if level.grpc { return format!("{name} {} {address}", w.at) }
+    let scheme = ["uwsgi://", "suwsgi://"].into_iter().find(|s| level.uwsgi && w.value.starts_with(s)).unwrap_or_default();
+    let address = address.strip_prefix("http://").or_else(|| address.strip_prefix("https://")).unwrap_or(&address);
+    format!("{name} {} {scheme}{address}", w.at)
 }
 
 fn file_lines(l: &ReadLocation, level: &ReadLevel, r: &crate::vars::Request, limited: bool) -> Vec<String> {
@@ -1224,6 +1250,39 @@ mod tests {
     fn says_a_header_an_empty_value_removes() {
         let conf = "location / {\nproxy_set_header Accept \"\";\nproxy_set_header X-S $status;\nproxy_pass http://127.0.0.1:9000;\n}";
         assert_eq!(proxy_headers_of(conf, "http://a:8080/"), ["proxy_header t:5 Accept: ", "proxy_header t:6 unevaluated X-S: $status", "proxy_header default Host: 127.0.0.1:9000", PASSED]);
+    }
+
+    fn backend_of(name: &str, conf: &str, url: &str) -> Vec<String> {
+        explained(&format!("server {{ listen 127.0.0.1:8080;\n{conf}\n}}"), "GET", url, &[]).into_iter().filter(|l| ["upstream ", "uri ", "proxy_header ", "file ", "root ", name].iter().any(|n| l.starts_with(n))).collect()
+    }
+
+    #[test]
+    fn says_where_grpc_pass_sends_the_request() {
+        let conf = "location / {\ngrpc_pass grpcs://127.0.0.1:9000;\ngrpc_set_header X a;\n}\nlocation /v {\ngrpc_pass grpc://$arg_b;\n}\nlocation /u {\ngrpc_pass $upstream_addr;\n}\nlocation /p {\nproxy_pass http://127.0.0.1:9001;\nlocation /p/g {\ngrpc_pass 127.0.0.1:9002;\n}\n}";
+        assert_eq!(backend_of("grpc", conf, "http://a:8080/x"), ["grpc t:5 grpcs://127.0.0.1:9000"]);
+        assert_eq!(backend_of("grpc", conf, "http://a:8080/v?b=127.0.0.1:9003"), ["grpc t:9 grpc://127.0.0.1:9003"]);
+        assert_eq!(backend_of("grpc", conf, "http://a:8080/v"), ["grpc t:9 status=500 no host in upstream \"\""]);
+        assert_eq!(backend_of("grpc", conf, "http://a:8080/u"), ["grpc t:12 unevaluated $upstream_addr"]);
+        assert_eq!(backend_of("grpc", conf, "http://a:8080/p/g"), ["grpc t:17 127.0.0.1:9002"]);
+    }
+
+    #[test]
+    fn says_where_uwsgi_pass_sends_the_request() {
+        let conf = "location / {\nuwsgi_pass 127.0.0.1:9000;\nuwsgi_param X a;\n}\nlocation /v {\nuwsgi_pass suwsgi://$arg_b;\n}\nlocation /w {\nuwsgi_pass $arg_b;\n}\nlocation /u {\nuwsgi_pass uwsgi://$upstream_addr;\n}";
+        assert_eq!(backend_of("uwsgi", conf, "http://a:8080/x"), ["uwsgi t:5 127.0.0.1:9000"]);
+        assert_eq!(backend_of("uwsgi", conf, "http://a:8080/v?b=127.0.0.1:9003"), ["uwsgi t:9 suwsgi://127.0.0.1:9003"]);
+        assert_eq!(backend_of("uwsgi", conf, "http://a:8080/w?b=127.0.0.1:9003"), ["uwsgi t:12 127.0.0.1:9003"]);
+        assert_eq!(backend_of("uwsgi", conf, "http://a:8080/u"), ["uwsgi t:15 unevaluated uwsgi://$upstream_addr"]);
+    }
+
+    #[test]
+    fn says_where_scgi_pass_sends_the_request() {
+        let conf = "location / {\nscgi_pass unix:/run/scgi.sock;\nscgi_param X a;\n}\nlocation /v {\nscgi_pass $arg_b;\n}\nlocation /u {\nscgi_pass $upstream_addr;\n}\nlocation /i {\nscgi_pass 127.0.0.1:9000;\nif ($arg_c) {\nscgi_pass 127.0.0.1:9001;\n}\n}";
+        assert_eq!(backend_of("scgi", conf, "http://a:8080/x"), ["scgi t:5 unix:/run/scgi.sock"]);
+        assert_eq!(backend_of("scgi", conf, "http://a:8080/v?b=127.0.0.1:9003"), ["scgi t:9 127.0.0.1:9003"]);
+        assert_eq!(backend_of("scgi", conf, "http://a:8080/u"), ["scgi t:12 unevaluated $upstream_addr"]);
+        assert_eq!(backend_of("scgi", conf, "http://a:8080/i"), ["scgi t:15 127.0.0.1:9000"]);
+        assert_eq!(backend_of("scgi", conf, "http://a:8080/i?c=1"), ["scgi t:17 127.0.0.1:9001"]);
     }
 
     fn fastcgi_of(conf: &str, url: &str, headers: &[&str]) -> Vec<String> {

@@ -170,18 +170,21 @@ impl Builder<'_> {
                 level.pass_facts = Some(PassFacts::of(&proxy));
                 level.proxy_id = Some(std::ptr::from_ref(d) as usize);
                 (*own_proxy, level.grpc, level.uwsgi, level.scgi) = (true, true, false, false);
+                level.proxy_pass = Some(Written { value: d.args[0].clone(), at: d.at.clone() });
             }
             "uwsgi_pass" => {
                 let proxy = self.record_pass(PassModule::Uwsgi, d).map_err(at)?;
                 level.pass_facts = Some(PassFacts::of(&proxy));
                 level.proxy_id = Some(std::ptr::from_ref(d) as usize);
                 (*own_proxy, level.grpc, level.uwsgi, level.scgi) = (true, false, true, false);
+                level.proxy_pass = Some(Written { value: d.args[0].clone(), at: d.at.clone() });
             }
             "scgi_pass" => {
                 let proxy = self.record_pass(PassModule::Scgi, d).map_err(at)?;
                 level.pass_facts = Some(PassFacts::of(&proxy));
                 level.proxy_id = Some(std::ptr::from_ref(d) as usize);
                 (*own_proxy, level.grpc, level.uwsgi, level.scgi) = (true, false, false, true);
+                level.proxy_pass = Some(Written { value: d.args[0].clone(), at: d.at.clone() });
             }
             "scgi_param" => {
                 if let Some(a) = d.args.get(2).filter(|a| *a != "if_not_empty") { return Err(format!("invalid parameter \"{a}\" in {}", d.at)); }
