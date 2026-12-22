@@ -1246,7 +1246,7 @@ impl Builder<'_> {
     }
 
     fn note_option(&self, d: &Directive) {
-        if !self.analysis || self.loading { return }
+        if !self.analysis { return }
         if let Some(what) = crate::tls_names::unimplemented_option(&d.name, &d.args[0], &d.args[1]) { self.note(&d.at, what) }
     }
 
@@ -1310,7 +1310,7 @@ impl Builder<'_> {
         let keyless = s.certificate.as_ref().filter(|c| (!c.0.is_empty() && !s.certificate_text.is_empty() || (crate::nginx_version::since("1.21") && crate::nginx_version::before("1.23"))) && s.certificate_key.is_none()).map(|_| s.certificate_text.clone());
         let load = ssl::ClientLoad { commands: s.conf_commands.clone(), protocols: s.protocols, fixed, keyless, password: s.password_file.clone(), verify: (s.verify, s.trusted_certificate.clone(), s.crl.clone(), s.verify_depth), ciphers: s.ciphers.clone(), reuse: s.session_reuse, server_name: s.server_name, used, module: module.to_string(), analyzing: self.analysis && !self.loading };
         let id = self.clients.len();
-        let checked = self.analysis.then(|| ssl::check_client(&load));
+        let checked = self.analysis.then(|| ssl::check_client(&ssl::ClientLoad { analyzing: true, ..load.clone() }));
         self.clients.push([matches!(checked, Some(Ok(true))), used]);
         s.tls_id = Some(id);
         let phase = if matches!(checked, Some(Ok(_))) && !self.loading { journal::Phase::Directive } else { journal::Phase::BlockEnd(journal::Block::Http) };

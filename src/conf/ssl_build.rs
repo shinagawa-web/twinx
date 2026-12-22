@@ -99,11 +99,16 @@ pub(super) struct Built {
     mail: Vec<(usize, Arc<crate::tls::ServerTls>)>,
     stream: Vec<(usize, Arc<crate::tls::ServerTls>)>,
     warnings: Vec<String>,
+    checking: bool,
 }
 
 impl Built {
     pub(super) fn with_cert_caches(cert_caches: super::plain_build::BuiltCertCaches) -> Built {
         Built { cert_caches, ..Built::default() }
+    }
+
+    pub(super) fn checking(self) -> Built {
+        Built { checking: true, ..self }
     }
 
     pub(super) fn with_quic_keys(self, quic_keys: super::quic_build::BuiltKeys) -> Built {
@@ -157,7 +162,20 @@ impl Built {
     }
 }
 
-pub(super) fn run(plain: Load, names: &crate::vars::Names, built_tls: &mut Built) -> Result<(), String> {
+fn without_unimplemented_options(load: &mut Load) {
+    let commands = match load {
+        Load::Server { commands, .. } => commands,
+        Load::Client { load, .. } => &mut load.commands,
+        Load::Mail(load) => &mut load.commands,
+        Load::Stream(load) => &mut load.commands,
+        Load::StreamClient { load, .. } => &mut load.commands,
+        _ => return,
+    };
+    commands.retain(|(name, value)| crate::tls_names::unimplemented_option("ssl_conf_command", name, value).is_none());
+}
+
+pub(super) fn run(mut plain: Load, names: &crate::vars::Names, built_tls: &mut Built) -> Result<(), String> {
+    if built_tls.checking { without_unimplemented_options(&mut plain) }
     match plain {
         Load::Ciphers { .. } | Load::StreamCiphers { .. } | Load::Refused { .. } | Load::Commands { .. } => plain.check(),
         Load::Client { ref load, .. } if load.analyzing => plain.check(),

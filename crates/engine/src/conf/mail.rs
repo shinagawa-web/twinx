@@ -257,6 +257,7 @@ impl Builder<'_> {
                 "ssl_conf_command" => {
                     if !block[..i].iter().any(|b| b.name == d.name) { l.conf_commands.clear() }
                     let value = if conf_command_file(&d.args[0]) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() };
+                    self.note_option(d);
                     l.conf_commands.push((d.args[0].clone(), value));
                 }
                 "ssl_trusted_certificate" => l.trusted_certificate = Some(self.path(&d.args[0])),

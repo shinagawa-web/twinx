@@ -339,6 +339,29 @@ fn ssl_conf_commands() {
 }
 
 #[test]
+fn an_unimplemented_ssl_conf_command_option_is_refused_by_the_server_and_not_by_the_check() {
+    let http = |level: &str, location: &str| format!("events {{ }} http {{ server {{ listen 127.0.0.1:8443 ssl; ssl_reject_handshake on; {level} location / {{ {location} }} }} }}");
+    let stream = |level: &str| format!("events {{ }} stream {{ server {{ listen 127.0.0.1:8443 ssl; ssl_reject_handshake on; proxy_ssl on; proxy_pass 127.0.0.1:8081; {level} }} }}");
+    let checks = |text: &str| [twinx_engine::report::check, check_loading].map(|check| check(text.as_bytes(), Path::new("t.conf"), &crate::disk::Disk, &crate::host::Os));
+    for (directive, noted, text) in [
+        ("ssl_conf_command", true, http("ssl_conf_command Options PrioritizeChaCha;", "")),
+        ("proxy_ssl_conf_command", true, http("", "proxy_ssl_conf_command Options PrioritizeChaCha; proxy_pass https://127.0.0.1:8081;")),
+        ("grpc_ssl_conf_command", true, http("", "grpc_ssl_conf_command Options PrioritizeChaCha; grpc_pass grpcs://127.0.0.1:8081;")),
+        ("uwsgi_ssl_conf_command", true, http("", "uwsgi_ssl_conf_command Options PrioritizeChaCha; uwsgi_pass suwsgi://127.0.0.1:8081;")),
+        ("ssl_conf_command", false, stream("ssl_conf_command Options PrioritizeChaCha;")),
+        ("proxy_ssl_conf_command", false, stream("proxy_ssl_conf_command Options PrioritizeChaCha;")),
+    ] {
+        let refused = format!("\"Options PrioritizeChaCha\" in \"{directive}\" is not implemented by twinx");
+        assert_eq!(build_text(&text).unwrap_err(), refused, "{text}");
+        for report in checks(&text) {
+            assert!(report.error.is_none(), "{text}: {:?}", report.error.map(|e| e.to_string()));
+            assert_eq!(report.notes.iter().any(|n| n.to_string().ends_with(&refused)), noted, "{text}");
+        }
+        for report in checks(&text.replace("PrioritizeChaCha", "PrioritizeChaCha,Nope")) { assert!(report.error.unwrap().to_string().contains("bad value"), "{text}") }
+    }
+}
+
+#[test]
 fn proxy_send_lowat_is_ignored_with_a_warning_and_proxy_ssl_ciphers_is_taken() {
     let c = build_text("http { server { location / { proxy_pass http://127.0.0.1:8081; proxy_send_lowat 1k; } } }").unwrap();
     assert_eq!(c.warnings, ["\"proxy_send_lowat\" is not supported, ignored in t.conf:1"]);
