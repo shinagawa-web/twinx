@@ -627,7 +627,7 @@ def traced(server, q, seconds, load_cpu):
                "-c", str(q["connections"]), "-m", str(q["streams"]), "-D", str(length), url(server.port, q)]
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         began = time.monotonic()
-        while time.monotonic() - began < length - 3:
+        while time.monotonic() - began < length - 8:
             time.sleep(5 if name == "first" else 4)
             say(f"{name} load, {time.monotonic() - began:.0f} s")
         if hold:
