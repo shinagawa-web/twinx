@@ -169,7 +169,7 @@ pub struct SslToOf<K: kind::Kind> {
     pub session_reuse: bool,
     pub certificate: Option<Template>,
     pub certificate_text: String,
-    pub file_at: [String; 4],
+    pub file_at: [String; 5],
     pub certificate_key: Option<Template>,
     pub password_file: Option<PathBuf>,
     pub certificate_vars: Option<(Template, Template, PathBuf)>,
@@ -1241,6 +1241,7 @@ impl Builder<'_> {
             "ciphers" => s.ciphers = Some(a.clone()),
             "conf_command" => {
                 self.note_option(d);
+                s.file_at[4] = d.at.clone();
                 s.conf_commands.push((a.clone(), if conf_command_file(a) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() }));
             }
             "name" => s.name = Some(self.template(a)?),
@@ -1354,9 +1355,10 @@ impl Builder<'_> {
         let names = s.certificate.as_ref().zip(s.certificate_key.as_ref()).filter(|(c, _)| !c.0.is_empty());
         let fixed = names.and_then(|(c, k)| text(c).zip(text(k))).map(|(c, k)| (self.path(&c), crate::tls::key_path(self.prefix, &k)));
         let certificate: Vec<(Kind, PathBuf, String)> = fixed.into_iter().flat_map(|(c, k)| [(Kind::Certificate, c, s.file_at[0].clone()), (Kind::Key, k, s.file_at[1].clone())]).collect();
-        let cas: Vec<(Kind, PathBuf, String)> = if s.verify && s.trusted_certificate.is_some() {
+        let mut cas: Vec<(Kind, PathBuf, String)> = if s.verify && s.trusted_certificate.is_some() {
             [(Kind::Trusted, s.trusted_certificate.clone(), &s.file_at[2]), (Kind::Crl, s.crl.clone(), &s.file_at[3])].into_iter().filter_map(|(kind, path, at)| path.map(|p| (kind, p, at.clone()))).collect()
         } else { Vec::new() };
+        cas.extend(crate::tls_files::conf_ca_files(&s.conf_commands, &s.file_at[4]));
         let module = match module { "grpc" => "grpc_", "uwsgi" => "uwsgi_", _ => "proxy_" };
         [certificate, cas].map(|files| (!files.is_empty()).then(|| crate::tls_files::Load { prefix: self.prefix.to_path_buf(), module, files, passwords: s.password_file.clone(), stapling: None }))
     }

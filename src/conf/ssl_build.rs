@@ -162,16 +162,26 @@ impl Built {
     }
 }
 
-fn without_unimplemented_options(load: &mut Load) {
-    let commands = match load {
-        Load::Server { commands, .. } => commands,
-        Load::Client { load, .. } => &mut load.commands,
-        Load::Mail(load) => &mut load.commands,
-        Load::Stream(load) => &mut load.commands,
-        Load::StreamClient { load, .. } => &mut load.commands,
-        _ => return,
+fn without_unimplemented_options(load: &mut Load) -> Vec<(String, String)> {
+    let (commands, used) = match load {
+        Load::Server { commands, strict, .. } => (commands, *strict),
+        Load::Client { load, .. } => (&mut load.commands, load.used),
+        Load::Mail(load) => (&mut load.commands, true),
+        Load::Stream(load) => (&mut load.commands, true),
+        Load::StreamClient { load, .. } => (&mut load.commands, true),
+        _ => return Vec::new(),
     };
-    commands.retain(|(name, value)| crate::tls_names::unimplemented_option("ssl_conf_command", name, value).is_none());
+    let left = commands.extract_if(.., |(name, value)| crate::tls_names::unimplemented_option("ssl_conf_command", name, value).is_some());
+    left.filter(|_| used).collect()
+}
+
+fn conf_ca_files(commands: &[(String, String)]) -> Result<(), String> {
+    for (kind, path, at) in twinx_engine::tls_files::conf_ca_files(commands, "") {
+        if super::journal_build::pipe(&path) { continue }
+        let load = twinx_engine::tls_files::Load { prefix: PathBuf::new(), module: "", files: vec![(kind, path.clone(), at)], passwords: None, stapling: None };
+        if !load.check(&crate::disk::Disk, &crate::host::Os, &mut Vec::new())?.is_empty() { return Err(format!("\"{}\" in \"ssl_conf_command\" cannot be read", path.display())) }
+    }
+    Ok(())
 }
 
 fn ticket_keys(load: &Load) -> &[PathBuf] {
@@ -192,7 +202,12 @@ pub(super) fn run(plain: Load, end: &str, names: &crate::vars::Names, built: &mu
 }
 
 fn loaded(mut plain: Load, names: &crate::vars::Names, built_tls: &mut Built) -> Result<(), String> {
-    if built_tls.checking { without_unimplemented_options(&mut plain) }
+    let left = if built_tls.checking { without_unimplemented_options(&mut plain) } else { Vec::new() };
+    loaded_alone(plain, names, built_tls)?;
+    conf_ca_files(&left)
+}
+
+fn loaded_alone(plain: Load, names: &crate::vars::Names, built_tls: &mut Built) -> Result<(), String> {
     match plain {
         Load::Ciphers { .. } | Load::StreamCiphers { .. } | Load::Refused { .. } | Load::Commands { .. } => plain.check(),
         Load::Client { ref load, .. } if load.analyzing => plain.check(),

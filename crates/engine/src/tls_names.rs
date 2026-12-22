@@ -348,7 +348,11 @@ impl Commanded {
 }
 
 pub fn conf_command_file(name: &str) -> bool {
-    ["Certificate", "PrivateKey"].iter().any(|n| n.eq_ignore_ascii_case(name))
+    ["Certificate", "PrivateKey"].iter().any(|n| n.eq_ignore_ascii_case(name)) || conf_ca_file(name).is_some()
+}
+
+pub fn conf_ca_file(name: &str) -> Option<&'static str> {
+    ["ChainCAFile", "VerifyCAFile", "RequestCAFile", "ClientCAFile"].into_iter().find(|n| n.eq_ignore_ascii_case(name))
 }
 
 pub fn conf_commands(directive: &str, commands: &[(String, String)], protocols: &mut [bool; 2]) -> Result<Commanded, String> {
@@ -357,7 +361,8 @@ pub fn conf_commands(directive: &str, commands: &[(String, String)], protocols: 
 }
 
 pub fn unimplemented_option(directive: &str, name: &str, value: &str) -> Option<String> {
-    checked_conf_commands(directive, &[(name.to_string(), value.to_string())], &mut [true, true]).ok()?.unimplemented
+    let done = checked_conf_commands(directive, &[(name.to_string(), value.to_string())], &mut [true, true]).ok()?;
+    done.unimplemented.or_else(|| (!done.files[2].is_empty()).then(|| chain_ca_file_refused(directive)))
 }
 
 pub fn checked_conf_commands(directive: &str, commands: &[(String, String)], protocols: &mut [bool; 2]) -> Result<Commanded, String> {
@@ -414,7 +419,7 @@ pub fn checked_conf_commands(directive: &str, commands: &[(String, String)], pro
                 Ok(_) => done.groups = Some(value.clone()),
                 Err(_) => return Err(failed()),
             },
-            "SignatureAlgorithms" | "ClientSignatureAlgorithms" | "ECDHParameters" | "VerifyMode" | "RecordPadding" | "NumTickets" | "ChainCAPath" | "VerifyCAPath" => {
+            "SignatureAlgorithms" | "ClientSignatureAlgorithms" | "ECDHParameters" | "VerifyMode" | "RecordPadding" | "NumTickets" | "ChainCAPath" | "VerifyCAPath" | "VerifyCAFile" | "RequestCAFile" | "ClientCAFile" => {
                 let queued = |before: String| failed().replacen("(SSL: ", &format!("(SSL: {before}"), 1);
                 match command {
                     "SignatureAlgorithms" | "ClientSignatureAlgorithms" => signature_algorithms(value).map_err(queued)?,
@@ -584,9 +589,20 @@ mod tests {
         assert_eq!(at("1.28", "SignatureAlgorithms", "?nope"), Err("SSL_CONF_cmd(\"SignatureAlgorithms\", \"?nope\") failed (SSL: error:0A080106:SSL routines::passed invalid argument:No valid signature algorithms in '?nope' error:0A000180:SSL routines::bad value:cmd=SignatureAlgorithms, value=?nope)".to_string()));
         assert!(at("1.24", "VerifyCAStore", "/none").unwrap_err().contains("unknown cmd name:cmd=VerifyCAStore"));
         assert!(at("1.25", "VerifyCAStore", "/none").unwrap_err().ends_with("is not implemented by twinx"));
-        for (name, value) in [("NumTickets", "2"), ("VerifyCAPath", "/none")] {
+        for (name, value) in [("NumTickets", "2"), ("VerifyCAPath", "/none"), ("VerifyCAFile", "/none"), ("ClientCAFile", "/none")] {
             let run = conf_commands("ssl_conf_command", &[(name.to_string(), value.to_string())], &mut [true, true]).map(drop);
             assert_eq!(run, Err(format!("\"{name}\" in \"ssl_conf_command\" is not implemented by twinx")));
         }
+    }
+
+    #[test]
+    fn the_ca_files_are_noted_as_not_implemented() {
+        for name in ["ChainCAFile", "verifycafile", "RequestCAFile", "ClientCAFile"] {
+            let shown = conf_ca_file(name).unwrap();
+            assert!(conf_command_file(name));
+            assert_eq!(unimplemented_option("proxy_ssl_conf_command", name, "/c/ca.pem"), Some(format!("\"{shown}\" in \"proxy_ssl_conf_command\" is not implemented by twinx")));
+        }
+        assert_eq!(unimplemented_option("ssl_conf_command", "Certificate", "/c/c.pem"), None);
+        assert_eq!(conf_ca_file("ChainCAPath"), None);
     }
 }

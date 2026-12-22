@@ -126,7 +126,7 @@ impl Builder<'_> {
         let mut options = options;
         if stapling_conflict.is_some() { options.stapling = None }
         if self.analysis && !self.loading {
-            let commanded = crate::tls_names::checked_conf_commands("ssl_conf_command", &l.ssl_conf_command, &mut { l.ssl_protocols }).and_then(|c| if self.host.files().complete() { c.loadable("ssl_conf_command") } else { Ok(c) });
+            let commanded = crate::tls_names::checked_conf_commands("ssl_conf_command", &l.ssl_conf_command, &mut { l.ssl_protocols });
             if let Err(e) = &commanded { if strict && missing_ca.is_none() && bad_variable.is_none() { return Err(e.clone()) } }
             use crate::tls_files::Kind;
             let given = |name: &str| block.iter().rfind(|d| d.name == name).map_or(at, |d| d.at.as_str()).to_string();
@@ -150,7 +150,7 @@ impl Builder<'_> {
                 files.extend(l.ssl_stapling_file.iter().filter(|_| l.ssl_stapling && stapling_conflict.is_none()).map(|f| (Kind::Stapling, f.clone(), given("ssl_stapling_file"))));
                 files.extend(commanded.iter().flat_map(|c| &c.files[0]).filter(|f| !f.to_string_lossy().contains('$')).map(|f| (Kind::ConfCertificate, f.clone(), given("ssl_conf_command"))));
                 files.extend(commanded.iter().flat_map(|c| &c.files[1]).filter(|f| !f.to_string_lossy().contains('$')).map(|f| (Kind::ConfPrivateKey, f.clone(), given("ssl_conf_command"))));
-                files.extend(commanded.iter().flat_map(|c| &c.files[2]).map(|f| (Kind::ConfChainCaFile, f.clone(), given("ssl_conf_command"))));
+                files.extend(crate::tls_files::conf_ca_files(&l.ssl_conf_command, &given("ssl_conf_command")));
             }
             if !self.host.files().complete() && !files.is_empty() {
                 let stapling = (l.ssl_stapling && l.ssl_stapling_file.is_none() && strict && missing_ca.is_none() && stapling_conflict.is_none()).then(|| l.ssl_stapling_responder.clone());
@@ -212,7 +212,7 @@ impl Builder<'_> {
             let j = joined.get(&i).unwrap_or(d);
             if self.analysis && !self.loading {
                 let named = |name: &str| conf_command_file(name);
-                let file = if d.name.ends_with("ssl_conf_command") { d.args.get(1).filter(|_| named(&d.args[0]) && (self.host.files().complete() || !(d.name == "ssl_conf_command" && ctx & (HTTP | SRV) != 0 && (d.args[0].eq_ignore_ascii_case("Certificate") || d.args[0].eq_ignore_ascii_case("PrivateKey"))))) } else { d.args.first().filter(|_| TLS_FILES.contains(&d.name.as_str()) && !d.name.ends_with("_password_file") && (self.host.files().complete() || !(ctx & (HTTP | SRV) != 0 && matches!(d.name.as_str(), "ssl_certificate" | "ssl_certificate_key" | "ssl_password_file" | "ssl_session_ticket_key" | "ssl_dhparam" | "ssl_stapling_file") || ssl::ssl_to(&d.name).is_some()))) };
+                let file = if d.name.ends_with("ssl_conf_command") { d.args.get(1).filter(|_| named(&d.args[0]) && (self.host.files().complete() || crate::tls_names::conf_ca_file(&d.args[0]).is_none() && !(d.name == "ssl_conf_command" && ctx & (HTTP | SRV) != 0 && (d.args[0].eq_ignore_ascii_case("Certificate") || d.args[0].eq_ignore_ascii_case("PrivateKey"))))) } else { d.args.first().filter(|_| TLS_FILES.contains(&d.name.as_str()) && !d.name.ends_with("_password_file") && (self.host.files().complete() || !(ctx & (HTTP | SRV) != 0 && matches!(d.name.as_str(), "ssl_certificate" | "ssl_certificate_key" | "ssl_password_file" | "ssl_session_ticket_key" | "ssl_dhparam" | "ssl_stapling_file") || ssl::ssl_to(&d.name).is_some()))) };
                 if let Some(file) = file.filter(|f| !f.contains('$')) { self.note(&d.at, format!("{} \"{file}\" not loaded", d.name)) }
             }
             let at = |e: String| crate::units::at(d, e);

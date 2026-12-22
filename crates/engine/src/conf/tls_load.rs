@@ -24,7 +24,7 @@ impl Load {
                 checked => checked.map(drop),
             },
             Load::Refused { error } => Err(error),
-            Load::Commands { commands, mut protocols } => checked_conf_commands("ssl_conf_command", &commands, &mut protocols).and_then(|c| c.loadable("ssl_conf_command")).map(drop),
+            Load::Commands { commands, mut protocols } => checked_conf_commands("ssl_conf_command", &commands, &mut protocols).map(drop),
             Load::Client { load, .. } => check_client(&load).map(drop),
             Load::StreamClient { load, .. } => check_client(&(*load).into()).map(drop),
             Load::Server { load, .. } => curves(&load),
@@ -151,7 +151,8 @@ pub fn planned<V>(load: &ClientLoad, certificate: impl FnOnce() -> Result<(), St
     let mut protocols = load.protocols;
     let directive = format!("{module}_ssl_conf_command");
     let read = if load.analyzing { checked_conf_commands } else { conf_commands };
-    let done = read(&directive, &load.commands, &mut protocols)?.loadable(&directive)?;
+    let done = read(&directive, &load.commands, &mut protocols)?;
+    let done = if load.analyzing { done } else { done.loadable(&directive)? };
     let files = match (done.files[0].last().cloned(), done.files[1].last().cloned()) {
         (None, None) => load.fixed.clone(),
         (c, k) => load.fixed.clone().map(|(fc, fk)| (c.clone().unwrap_or(fc), k.clone().unwrap_or(fk))).or(c.zip(k)),
@@ -223,5 +224,24 @@ mod tests {
         let load = |analyzing| ClientLoad { commands: commands.clone(), protocols: [true, true], fixed: None, keyless: None, password: None, verify: (false, None, None, 1), ciphers: None, reuse: true, server_name: false, used: true, module: "grpc".into(), analyzing };
         assert_eq!(check_client(&load(true)), Ok(true));
         assert_eq!(check_client(&load(false)), Err("\"Options PrioritizeChaCha\" in \"grpc_ssl_conf_command\" is not implemented by twinx".to_string()));
+    }
+
+    #[test]
+    fn a_ca_file_of_a_conf_command_that_was_not_given_is_a_note() {
+        let tls = "ssl_certificate c.pem; ssl_certificate_key k.pem;";
+        for (directive, text) in [
+            ("ssl_conf_command", format!("http {{ server {{ listen 443 ssl; {tls}\nssl_conf_command VerifyCAFile ca.pem; }} }}")),
+            ("proxy_ssl_conf_command", "http { server { location / { proxy_pass https://127.0.0.1;\nproxy_ssl_conf_command ChainCAFile ca.pem; } } }".to_string()),
+            ("grpc_ssl_conf_command", "http { server { location / { grpc_pass grpcs://127.0.0.1:1;\ngrpc_ssl_conf_command ClientCAFile ca.pem; } } }".to_string()),
+            ("uwsgi_ssl_conf_command", "http { server { location / { uwsgi_pass suwsgi://127.0.0.1:1;\nuwsgi_ssl_conf_command RequestCAFile ca.pem; } } }".to_string()),
+            ("ssl_conf_command", format!("stream {{ server {{ listen 443 ssl; proxy_pass 127.0.0.1:1; {tls}\nssl_conf_command ChainCAFile ca.pem; }} }}")),
+            ("proxy_ssl_conf_command", "stream { server { listen 443; proxy_pass 127.0.0.1:1; proxy_ssl on;\nproxy_ssl_conf_command VerifyCAFile ca.pem; } }".to_string()),
+            ("ssl_conf_command", format!("mail {{ auth_http 127.0.0.1:1; server {{ listen 993 ssl; protocol imap; {tls}\nssl_conf_command ClientCAFile ca.pem; }} }}")),
+        ] {
+            let (checked, notes) = crate::conf::tests::checked_alone(&format!("events {{ }} {text}"));
+            assert_eq!(checked.err(), None, "{text}");
+            let of_ca: Vec<_> = notes.iter().filter(|n| n.contains("ca.pem")).collect();
+            assert_eq!(of_ca, [&format!("t.conf:2: not checked: file \"/p/ca.pem\" in \"{directive}\" was not given")], "{text}");
+        }
     }
 }

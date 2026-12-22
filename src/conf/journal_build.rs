@@ -4,7 +4,7 @@ use super::journal::{Event, Load, walk};
 
 type Groups<'a> = (&'a upstream_build::BuiltUpstreams, &'a [Arc<crate::stream_proxy::Group>]);
 
-fn pipe(path: &Path) -> bool {
+pub(super) fn pipe(path: &Path) -> bool {
     use std::os::unix::fs::FileTypeExt;
     std::fs::metadata(path).is_ok_and(|m| m.file_type().is_fifo())
 }

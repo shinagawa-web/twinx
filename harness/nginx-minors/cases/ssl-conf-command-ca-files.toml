@@ -1,0 +1,47 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        ssl_conf_command ChainCAFile /certs/cert.pem;
+        ssl_conf_command VerifyCAFile /certs/cert.pem;
+        ssl_conf_command RequestCAFile /certs/cert.pem;
+        ssl_conf_command ClientCAFile /certs/key.pem;
+        location / {
+            proxy_ssl_conf_command VerifyCAFile /certs/cert.pem;
+            proxy_pass https://127.0.0.1:8081;
+        }
+        location /grpc {
+            grpc_ssl_conf_command ChainCAFile /certs/cert.pem;
+            grpc_pass grpcs://127.0.0.1:8081;
+        }
+        location /uwsgi {
+            uwsgi_ssl_conf_command RequestCAFile /certs/cert.pem;
+            uwsgi_pass suwsgi://127.0.0.1:8081;
+        }
+    }
+}
+stream {
+    server {
+        listen 8444 ssl;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        ssl_conf_command ChainCAFile /certs/cert.pem;
+        proxy_ssl on;
+        proxy_ssl_conf_command VerifyCAFile /certs/cert.pem;
+        proxy_pass 127.0.0.1:8081;
+    }
+}
+mail {
+    auth_http 127.0.0.1:8081;
+    server {
+        listen 8993 ssl;
+        protocol imap;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        ssl_conf_command ClientCAFile /certs/cert.pem;
+    }
+}
+'''

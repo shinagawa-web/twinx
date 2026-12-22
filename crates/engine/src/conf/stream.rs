@@ -335,7 +335,7 @@ pub struct StreamProxyTls {
     pub ciphers: Option<String>,
     pub name: Option<Vec<crate::piece::Piece>>,
     pub verify: (bool, Option<PathBuf>, Option<PathBuf>, u64),
-    pub file_at: [String; 4],
+    pub file_at: [String; 5],
 }
 
 impl Default for StreamProxyTls {
@@ -642,9 +642,10 @@ impl Builder<'_> {
         use crate::tls_files::Kind;
         if !self.analysis || self.loading || self.host.files().complete() { return Default::default() }
         let certificate: Vec<(Kind, PathBuf, String)> = fixed.into_iter().flat_map(|(c, k)| [(Kind::Certificate, c, x.file_at[0].clone()), (Kind::Key, k, x.file_at[1].clone())]).collect();
-        let cas: Vec<(Kind, PathBuf, String)> = if x.verify.0 && x.verify.1.is_some() {
+        let mut cas: Vec<(Kind, PathBuf, String)> = if x.verify.0 && x.verify.1.is_some() {
             [(Kind::Trusted, x.verify.1.clone(), &x.file_at[2]), (Kind::Crl, x.verify.2.clone(), &x.file_at[3])].into_iter().filter_map(|(kind, path, at)| path.map(|p| (kind, p, at.clone()))).collect()
         } else { Vec::new() };
+        cas.extend(crate::tls_files::conf_ca_files(&x.commands, &x.file_at[4]));
         let [certificate, cas] = [certificate, cas].map(|files| (!files.is_empty()).then(|| crate::tls_files::Load { prefix: self.prefix.to_path_buf(), module: "proxy_", files, passwords: x.files.2.clone(), stapling: None }));
         let client: ssl::ClientLoad = load.clone().into();
         let reached = match ssl::planned(&client, || Ok(()), || Ok(())) {
@@ -848,6 +849,7 @@ impl Builder<'_> {
                 files.extend(tls.dhparam.iter().map(|f| (Kind::Dhparam, f.clone(), given("ssl_dhparam"))));
                 files.extend(tls.ticket_keys.iter().map(|f| (Kind::TicketKey, f.clone(), self.block_end.clone())));
                 files.extend(tls.stapling.1.file.iter().filter(|_| tls.stapling.0).map(|f| (Kind::Stapling, f.clone(), given("ssl_stapling_file"))));
+                files.extend(crate::tls_files::conf_ca_files(&tls.conf_commands, &given("ssl_conf_command")));
                 let stapling = (tls.stapling.0 && tls.stapling.1.file.is_none() && conflict.is_none()).then(|| tls.stapling.1.responder.clone());
                 if !files.is_empty() { self.stream_tls_files(crate::tls_files::Load { prefix: self.prefix.to_path_buf(), module: "", files, passwords: level.tls.password_file.clone(), stapling }) }
             }
@@ -1026,6 +1028,7 @@ impl Builder<'_> {
                     self.note_option(d);
                     let value = if conf_command_file(&d.args[0]) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() };
                     commands.get_or_insert_default().push((d.args[0].clone(), value));
+                    p.proxy_tls.file_at[4] = d.at.clone();
                     proxy_ssl.get_or_insert(p.proxy_tls.slot.is_some());
                 }
                 "ssl_session_cache" => {

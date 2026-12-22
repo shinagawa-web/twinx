@@ -515,7 +515,7 @@ fn ssl_to_is_built_from_its_plain_value() {
     let (a, b) = (&c.servers[0].locations[0].level, &c.servers[0].locations[1].level);
     let plain = |s: &SslTo| format!("{:?}", SslTo { tls: None, tls_id: None, ..s.clone() });
     assert_eq!(plain(&a.proxy_ssl), plain(&SslTo { session_reuse: false, verify_depth: 3, server_name: true, ciphers: Some("HIGH".into()), ..b.proxy_ssl.clone() }));
-    assert_eq!(plain(&a.grpc_ssl), plain(&SslTo { conf_commands: vec![("Options".into(), "-SessionTicket".into())], ..b.grpc_ssl.clone() }));
+    assert_eq!(plain(&a.grpc_ssl), plain(&SslTo { conf_commands: vec![("Options".into(), "-SessionTicket".into())], file_at: [const { String::new() }; 4].into_iter().chain(["t.conf:1".to_string()]).collect::<Vec<_>>().try_into().unwrap(), ..b.grpc_ssl.clone() }));
     assert_eq!(build_text("http { proxy_ssl_verify_depth x; }").unwrap_err(), "invalid value \"x\" in \"proxy_ssl_verify_depth\" directive in t.conf:1");
     assert_eq!(build_text("http { uwsgi_ssl_verify maybe; }").unwrap_err(), "invalid value \"maybe\" in \"uwsgi_ssl_verify\" directive, it must be \"on\" or \"off\" in t.conf:1");
 }

@@ -16,7 +16,7 @@ pub enum Kind {
     Crl,
     ConfCertificate,
     ConfPrivateKey,
-    ConfChainCaFile,
+    ConfCaFile(&'static str),
 }
 
 impl Kind {
@@ -31,7 +31,7 @@ impl Kind {
             Kind::Client => "ssl_client_certificate",
             Kind::Trusted => "ssl_trusted_certificate",
             Kind::Crl => "ssl_crl",
-            Kind::ConfCertificate | Kind::ConfPrivateKey | Kind::ConfChainCaFile => "ssl_conf_command",
+            Kind::ConfCertificate | Kind::ConfPrivateKey | Kind::ConfCaFile(_) => "ssl_conf_command",
         }
     }
 
@@ -108,7 +108,7 @@ impl Load {
                 Kind::Client | Kind::Trusted | Kind::Crl => ca_file(*kind, path, files)?,
                 Kind::ConfCertificate => conf_file("Certificate", path, files)?,
                 Kind::ConfPrivateKey => conf_file("PrivateKey", path, files)?,
-                Kind::ConfChainCaFile => if conf_file("ChainCAFile", path, files)? { return Err(crate::tls_names::chain_ca_file_refused(kind.directive())) } else { false },
+                Kind::ConfCaFile(command) => conf_ca_file(command, path, files)?,
                 _ => read(*kind, path, at, files)?,
             };
             if !given { unread.push((format!("{}{}", self.module, kind.directive()), path.clone(), at.clone())) }
@@ -218,9 +218,41 @@ fn conf_file(command: &str, path: &Path, files: &dyn Files) -> Result<bool, Stri
     }
 }
 
+pub fn conf_ca_files(commands: &[(String, String)], at: &str) -> Vec<(Kind, PathBuf, String)> {
+    commands.iter().filter_map(|(name, value)| Some((Kind::ConfCaFile(crate::tls_names::conf_ca_file(name)?), PathBuf::from(value), at.to_string()))).collect()
+}
+
+fn conf_ca_file(command: &str, path: &Path, files: &dyn Files) -> Result<bool, String> {
+    let bytes = match files.bytes(path, None) {
+        Ok(bytes) => bytes,
+        Err(Unread::Read(21, _)) => Vec::new(),
+        Err(_) => return conf_file(command, path, files),
+    };
+    if command == "RequestCAFile" || command == "ClientCAFile" { return Ok(true) }
+    let text = String::from_utf8_lossy(&bytes);
+    let cut = text.rfind("-----BEGIN ").filter(|&at| !text[at..].contains("\n-----END "));
+    let Some(e) = cert_crl_file(&text.as_bytes()[..cut.unwrap_or(text.len())]).filter(|e| cut.is_none() || !e.contains("no certificate or crl found")).or_else(|| cut.map(|_| cut_short())) else { return Ok(true) };
+    let queue = e.trim_start_matches(" (SSL: ").trim_end_matches(')');
+    let bad = if since("1.25") { "error:0A000180:SSL routines::bad value" } else { "error:1414E180:SSL routines:SSL_CONF_cmd:bad value" };
+    let p = path.display();
+    Err(format!("SSL_CONF_cmd(\"{command}\", \"{p}\") failed (SSL: {queue} {bad}:cmd={command}, value={p})"))
+}
+
+fn cut_short() -> String {
+    if since("1.25") { return "error:04800066:PEM routines::bad end line error:05880009:x509 certificate routines::PEM lib".into() }
+    let line = if since("1.20") { "error:0908F066:PEM routines:get_header_and_data:bad end line" } else { "error:0908F070:PEM routines:get_header_and_data:short header" };
+    format!("{line} error:0B084009:x509 certificate routines:X509_load_cert_crl_file:PEM lib")
+}
+
 pub fn conf_command_missing(command: &str, path: &Path) -> String {
     let p = path.display();
-    let queue = if command == "ChainCAFile" {
+    let queue = if command == "RequestCAFile" || command == "ClientCAFile" {
+        if since("1.25") {
+            format!("error:80000002:system library::No such file or directory:calling fopen({p}, r) error:10080002:BIO routines::system lib error:0A000180:SSL routines::bad value")
+        } else {
+            format!("error:02001002:system library:fopen:No such file or directory:fopen('{p}','r') error:20074002:BIO routines:file_ctrl:system lib error:1414E180:SSL routines:SSL_CONF_cmd:bad value")
+        }
+    } else if command == "ChainCAFile" || command == "VerifyCAFile" {
         if since("1.25") {
             let lib = if since("1.28") { "05880020:x509 certificate routines::BIO lib" } else { "05880002:x509 certificate routines::system lib" };
             format!("error:80000002:system library::No such file or directory:calling fopen({p}, r) error:10000080:BIO routines::no such file error:{lib} error:0A000180:SSL routines::bad value")
@@ -754,13 +786,33 @@ pAQeBBx1uRWWZdmD43mWIEL2M00IGEuEUJUGoPzsSAsE
     #[test]
     fn a_missing_conf_command_chain_ca_file_words_ssl_conf_cmd_per_minor() {
         let files = Given(HashMap::new());
-        let load = Load { prefix: PathBuf::new(), module: "", files: vec![(Kind::ConfChainCaFile, PathBuf::from("/c/ca.pem"), "t.conf:3".into())], passwords: None, stapling: None };
+        let load = Load { prefix: PathBuf::new(), module: "", files: vec![(Kind::ConfCaFile("ChainCAFile"), PathBuf::from("/c/ca.pem"), "t.conf:3".into())], passwords: None, stapling: None };
         let tail = ":cmd=ChainCAFile, value=/c/ca.pem)";
         assert_eq!(at_nginx("1.24", || load.check(&files, &Literals, &mut Vec::new())).unwrap_err(), format!("SSL_CONF_cmd(\"ChainCAFile\", \"/c/ca.pem\") failed (SSL: error:02001002:system library:fopen:No such file or directory:fopen('/c/ca.pem','r') error:2006D080:BIO routines:BIO_new_file:no such file error:0B084002:x509 certificate routines:X509_load_cert_crl_file:system lib error:1414E180:SSL routines:SSL_CONF_cmd:bad value{tail}"));
         assert_eq!(at_nginx("1.27", || load.check(&files, &Literals, &mut Vec::new())).unwrap_err(), format!("SSL_CONF_cmd(\"ChainCAFile\", \"/c/ca.pem\") failed (SSL: error:80000002:system library::No such file or directory:calling fopen(/c/ca.pem, r) error:10000080:BIO routines::no such file error:05880002:x509 certificate routines::system lib error:0A000180:SSL routines::bad value{tail}"));
         assert_eq!(at_nginx("1.28", || load.check(&files, &Literals, &mut Vec::new())).unwrap_err(), format!("SSL_CONF_cmd(\"ChainCAFile\", \"/c/ca.pem\") failed (SSL: error:80000002:system library::No such file or directory:calling fopen(/c/ca.pem, r) error:10000080:BIO routines::no such file error:05880020:x509 certificate routines::BIO lib error:0A000180:SSL routines::bad value{tail}"));
         let given = Given(HashMap::from([(PathBuf::from("/c/ca.pem"), b"x".to_vec())]));
-        assert_eq!(load.check(&given, &Literals, &mut Vec::new()).unwrap_err(), "\"ChainCAFile\" in \"ssl_conf_command\" is not implemented by twinx");
+        assert!(load.check(&given, &Literals, &mut Vec::new()).unwrap_err().contains("no certificate or crl found error:0A000180:SSL routines::bad value:cmd=ChainCAFile, value=/c/ca.pem)"));
+    }
+
+    #[test]
+    fn conf_command_ca_files_are_read_as_nginx_reads_them() {
+        let at = |minor: &str, command: &'static str, bytes: Option<&str>| {
+            let files = Given(bytes.map(|b| (PathBuf::from("/c/ca.pem"), b.as_bytes().to_vec())).into_iter().collect());
+            let load = Load { prefix: PathBuf::new(), module: "", files: vec![(Kind::ConfCaFile(command), PathBuf::from("/c/ca.pem"), "t.conf:3".into())], passwords: None, stapling: None };
+            at_nginx(minor, || load.check(&files, &Literals, &mut Vec::new())).map(|unread| unread.len())
+        };
+        let cut = format!("{CERT}-----BEGIN CERTIFICATE-----\nMAMC\n");
+        for minor in ["1.19", "1.24", "1.27", "1.31"] {
+            for command in ["ChainCAFile", "VerifyCAFile", "RequestCAFile", "ClientCAFile"] {
+                assert_eq!(at(minor, command, Some(CERT)), Ok(0), "{minor} {command}");
+                assert!(at(minor, command, None).unwrap_err().ends_with(&format!("bad value:cmd={command}, value=/c/ca.pem)")), "{minor} {command}");
+                for bad in ["", KEY, &cut] { assert_eq!(at(minor, command, Some(bad)).is_ok(), command.starts_with("Request") || command.starts_with("Client"), "{minor} {command} {bad}") }
+            }
+        }
+        assert_eq!(at("1.24", "RequestCAFile", None).unwrap_err(), "SSL_CONF_cmd(\"RequestCAFile\", \"/c/ca.pem\") failed (SSL: error:02001002:system library:fopen:No such file or directory:fopen('/c/ca.pem','r') error:20074002:BIO routines:file_ctrl:system lib error:1414E180:SSL routines:SSL_CONF_cmd:bad value:cmd=RequestCAFile, value=/c/ca.pem)");
+        assert_eq!(at("1.31", "ClientCAFile", None).unwrap_err(), "SSL_CONF_cmd(\"ClientCAFile\", \"/c/ca.pem\") failed (SSL: error:80000002:system library::No such file or directory:calling fopen(/c/ca.pem, r) error:10080002:BIO routines::system lib error:0A000180:SSL routines::bad value:cmd=ClientCAFile, value=/c/ca.pem)");
+        assert_eq!(at("1.31", "VerifyCAFile", Some(&cut)).unwrap_err(), "SSL_CONF_cmd(\"VerifyCAFile\", \"/c/ca.pem\") failed (SSL: error:04800066:PEM routines::bad end line error:05880009:x509 certificate routines::PEM lib error:0A000180:SSL routines::bad value:cmd=VerifyCAFile, value=/c/ca.pem)");
     }
 
     #[test]
