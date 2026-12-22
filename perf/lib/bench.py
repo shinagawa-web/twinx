@@ -167,6 +167,10 @@ def definition(q):
     return hashlib.sha256(json.dumps({k: v for k, v in q.items() if k != "feature"}, sort_keys=True).encode()).hexdigest()[:16]
 
 
+def http_version(q):
+    return "--http3-only" if q.get("h3") else "--http2" if q.get("tool") == "h2load" else "--http1.1"
+
+
 def answer(port, q):
     """What the server answers to the scenario's request, of what expect has; raises
     RuntimeError when it does not."""
@@ -176,7 +180,7 @@ def answer(port, q):
         except (OSError, EOFError, TimeoutError, ValueError, IndexError) as e:
             raise RuntimeError(f"{type(e).__name__}: {e}")
     head = f"{WORK}/head"
-    cmd = ["curl", "-sSk", "--max-time", "10", "--http2" if q.get("tool") == "h2load" else "--http1.1",
+    cmd = ["curl", "-sSk", "--max-time", "10", http_version(q),
            "-D", head, "-o", "/dev/null", "-w", "%{http_code} %{size_download} %{http_version}"]
     for h in q.get("headers", []) + (["Connection: close"] if q.get("close") else []):
         cmd += ["-H", h]
@@ -460,8 +464,10 @@ def wrk(port, q, seconds, load_cpu):
 
 def h2load(port, q, seconds, load_cpu):
     threads = max(1, min(len(load_cpu), q["connections"]))
-    cmd = ["taskset", "-c", cpu_list(load_cpu), "h2load", "-t", str(threads), "-c", str(q["connections"]),
+    cmd = ["taskset", "-c", cpu_list(load_cpu), "h2load-h3" if q.get("h3") else "h2load", "-t", str(threads), "-c", str(q["connections"]),
            "-m", str(q["streams"]), "-D", str(seconds)]
+    if q.get("h3"):
+        cmd += ["--h3"]
     if q.get("post"):
         cmd += ["-d", f"{WORK}/body"]
     for h in q.get("headers", []):
@@ -487,6 +493,10 @@ def h2load(port, q, seconds, load_cpu):
          "socket_errors": max(0, failed - bad) if failed >= errored else errored, "bad_status": bad}
     if slowest:
         r["max_ms"] = round(float(slowest[1]) * {"us": 1e-3, "ms": 1, "s": 1e3}[slowest[2]], 3)
+    spread = re.search(r"^request\s*:" + r"\s+([\d.]+)(us|ms|s)" * 5, out, re.M)
+    if spread:
+        ms = [round(float(n) * {"us": 1e-3, "ms": 1, "s": 1e3}[unit], 3) for n, unit in zip(spread.groups()[::2], spread.groups()[1::2])]
+        r.update(max_ms=ms[1], p50_ms=ms[2], p99_ms=ms[4])
     return r
 
 
@@ -589,7 +599,7 @@ def held(port, q, seconds, load_cpu):
 def first_bytes(port, q, load_cpu, n=40):
     """The time to the first byte, each on a connection of its own."""
     cmd = ["taskset", "-c", cpu_list(load_cpu), "curl", "-sSk", "--max-time", "10", "-o", "/dev/null",
-           "--http2" if q.get("tool") == "h2load" else "--http1.1", "-w", "%{http_code} %{time_starttransfer}", url(port, q)]
+           http_version(q), "-w", "%{http_code} %{time_starttransfer}", url(port, q)]
     times = []
     for _ in range(n):
         out = subprocess.run(cmd, capture_output=True, text=True).stdout.split()
