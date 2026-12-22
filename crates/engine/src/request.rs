@@ -122,8 +122,10 @@ fn space_in_uri(line: &str) -> Option<(&str, &str, &str)> {
 }
 
 fn header_line<'a, K: Kind>(line: &'a str, level: &LevelOf<K>) -> Result<Option<(&'a str, &'a str)>, u16> {
-    let (name, value) = match line.split_once(':') { Some(pair) => pair, None if before("1.31") => (line, ""), None => return Err(400) };
-    if name.is_empty() || name.bytes().any(|c| c <= 0x20 || c == 0x7f) || value.bytes().any(|c| c == b'\r' || c == 0) { return Err(400); }
+    let after = usize::from(before("1.21") && line.starts_with(':'));
+    let (name, value) = match line[after..].find(':') { Some(i) => (&line[..after + i], &line[after + i + 1..]), None if before("1.31") => (line, ""), None => return Err(400) };
+    let refused = |c: u8| if before("1.21") { c == 0 || c == b'\r' } else { c <= 0x20 || c == 0x7f };
+    if name.is_empty() || name.bytes().any(refused) || value.bytes().any(|c| c == b'\r' || c == 0) { return Err(400); }
     let valid = name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || (c == b'_' && level.underscores_in_headers));
     Ok((valid || !level.ignore_invalid_headers).then_some((name, value)))
 }
@@ -339,6 +341,11 @@ mod tests {
         }
         assert_eq!(at("1.31", || run(head)), Err(400));
         assert_eq!(at("1.30", || run(b"GET / HTTP/1.1\r\nHost: a\r\nX Bare\r\n\r\n")), Err(400));
+        for (line, name, value) in [("X Bare", "X Bare", ""), ("X Y: 1", "X Y", "1"), (" X: 1", " X", "1"), (":X: 1", ":X", "1"), (": 1", ": 1", "")] {
+            let head = format!("GET / HTTP/1.1\r\nHost: a\r\n{line}\r\n\r\n");
+            for minor in ["1.18", "1.20"] { assert_eq!(at(minor, || run(head.as_bytes())), Ok(vec![("Host".into(), "a".into()), (name.into(), value.into())]), "{minor} {head}") }
+            for minor in ["1.21", "1.31"] { assert_eq!(at(minor, || run(head.as_bytes())), Err(400), "{minor} {head}") }
+        }
         for minor in ["1.18", "1.30"] {
             assert_eq!(at(minor, || run(b"GET / HTTP/1.1\r\nHost\r\n\r\n")), Err(400), "{minor}");
         }

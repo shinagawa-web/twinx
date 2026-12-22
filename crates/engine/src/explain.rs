@@ -213,6 +213,7 @@ pub fn head(ask: &Ask) -> String {
     let mut head = format!("{method} {target} {version}\r\n");
     if ask.host_header && !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("host")) { head += &format!("Host: {authority}\r\n") }
     headers.iter().for_each(|(n, v)| head += &format!("{n}: {v}\r\n"));
+    ask.bare.iter().for_each(|n| head += &format!("{n}\r\n"));
     head + "\r\n"
 }
 
@@ -234,6 +235,7 @@ pub struct Ask {
     pub port: u16,
     pub target: String,
     pub headers: Vec<(String, String)>,
+    pub bare: Vec<String>,
     pub version: String,
     pub host_header: bool,
     pub unix: Option<String>,
@@ -662,7 +664,7 @@ mod tests {
     }
 
     fn ask(host: &str, method: &str, target: &str) -> Ask {
-        Ask { method: method.into(), host: host.into(), authority: host.into(), port: 80, target: target.into(), headers: Vec::new(), version: "HTTP/1.1".into(), host_header: true, unix: None, files: None, sni: None, resumed_hostname: None }
+        Ask { method: method.into(), host: host.into(), authority: host.into(), port: 80, target: target.into(), headers: Vec::new(), bare: Vec::new(), version: "HTTP/1.1".into(), host_header: true, unix: None, files: None, sni: None, resumed_hostname: None }
     }
 
     #[test]

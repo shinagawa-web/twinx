@@ -32,6 +32,7 @@ def main():
         if data.get("mtime"):
             path.with_suffix(".mtime").write_text("".join(f"{file}\t{when}\n" for file, when in data["mtime"].items()))
         run.write_args(work, name, data)
+        run.write_globals(work, name, data)
         paths.append(path)
         for i, r in enumerate(data.get("request", [])):
             asked = work / f"{name}.request{i}.json"

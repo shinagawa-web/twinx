@@ -944,7 +944,7 @@ pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut
             "pcre_jit" => _ = flag(d).map_err(|e| crate::units::at(d, e))?,
             "worker_rlimit_nofile" => config.rlimit_nofile = Some(crate::units::num(&d.args[0]).map_err(|()| format!("\"{}\" directive invalid number in {}", d.name, d.at))?),
             "worker_processes" if d.args[0] == "auto" => config.workers = b.host.cpus(),
-            "worker_processes" => config.workers = d.args[0].parse::<u32>().map_err(|_| format!("invalid value \"{}\" in \"worker_processes\" directive in {}", d.args[0], d.at))? as usize,
+            "worker_processes" => config.workers = d.args[0].parse::<u32>().map_err(|_| crate::units::at(d, "invalid value".into()))? as usize,
             "worker_cpu_affinity" => {
                 let (auto, masks) = cpu_affinity(b.host, d)?;
                 if unknown_workers && !auto && masks.len() != 1 { b.note(&d.at, "not checked: the number of \"worker_cpu_affinity\" masks, the number of CPUs is not known here".into()) }

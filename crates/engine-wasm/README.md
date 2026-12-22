@@ -25,7 +25,7 @@ const old = check({ "nginx.conf": text }, "nginx.conf", "1.18");
 const strict = check({ "nginx.conf": text }, "nginx.conf", undefined, true);
 ```
 
-A fifth argument holds what the check cannot see of the server. `mtimes` maps paths of `files` to their modification times, in whole seconds since 1970. They decide the warnings about the binary base `r.conf.bin` that nginx looks for beside an `include r.conf` in a `geo` with `ranges`, such as `stale binary geo range base`; without both times `check` gives none of these warnings. `control_api` is `true` when nginx is started with `-l`, the address of its control API: with `master_process off`, `start` at 1.31 then has the warning `control API unavailable in single process mode`. Anything else in this argument, a time that is not a whole number, or a `control_api` that is not `true` or `false`, is an `error` in the answer.
+A fifth argument holds what the check cannot see of the server. `mtimes` maps paths of `files` to their modification times, in whole seconds since 1970. They decide the warnings about the binary base `r.conf.bin` that nginx looks for beside an `include r.conf` in a `geo` with `ranges`, such as `stale binary geo range base`; without both times `check` gives none of these warnings. `control_api` is `true` when nginx is started with `-l`, the address of its control API: with `master_process off`, `start` at 1.31 then has the warning `control API unavailable in single process mode`. `globals` is the text given to nginx with `-g`: it is read before the main file, and an error in it is placed `in command line`, at the end of the message. Anything else in this argument, a time that is not a whole number, a `control_api` that is not `true` or `false`, or a `globals` that is not a string, is an `error` in the answer.
 
 ```js
 const timed = check(files, "nginx.conf", undefined, true, { mtimes: { "r.conf": 1000000000, "r.conf.bin": 1000001000 } });
@@ -68,7 +68,7 @@ Give all the files a pattern such as `conf.d/*.conf` matches. With some of them 
 const answer = explain(files, "nginx.conf", { scheme: "http", host: "example.com", method: "GET", path: "/a.php?b=c" });
 ```
 
-`port` (the port of the scheme when left out) and `headers` (an object of strings) are optional. The scheme only gives the port. A `Host` header takes the place of `host` in the choice of the server name.
+`port` (the port of the scheme when left out) and `headers` (an object of strings, or `null` for a header line without a colon, over HTTP/1 only) are optional. The scheme only gives the port. A `Host` header takes the place of `host` in the choice of the server name.
 
 `check` and `explain` read the configuration as nginx run as root does: a server without `listen` listens on `*:80`.
 

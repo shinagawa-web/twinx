@@ -28,6 +28,7 @@ export type Files = Record<string, string | Uint8Array | number[]>;
 export interface CheckHost {
   mtimes?: Record<string, number> | null;
   control_api?: boolean | null;
+  globals?: string | null;
 }
 
 export interface Place {
@@ -69,7 +70,7 @@ export interface HttpRequest {
   unix?: string | null;
   method: string;
   path: string;
-  headers?: Record<string, string> | null;
+  headers?: Record<string, string | null> | null;
   version?: "HTTP/1.0" | "HTTP/1.1";
   host_header?: boolean;
   authority?: string;
@@ -214,7 +215,7 @@ const READ_COST: usize = 64;
 
 const IMAGE_PREFIX: &str = "/etc/nginx";
 
-const NOT_HOST: &str = "host must be an object with perhaps mtimes, an object that maps paths to whole seconds since 1970, and control_api, true or false";
+const NOT_HOST: &str = "host must be an object with perhaps mtimes, an object that maps paths to whole seconds since 1970, control_api, true or false, and globals, the text given to nginx -g";
 
 const NOT_FILES: &str = "files must be an object that maps paths to text or bytes";
 
@@ -314,10 +315,11 @@ pub struct Machine {
     pub root: bool,
     pub arch: Option<String>,
     pub control_api: bool,
+    pub globals: String,
 }
 
 impl Default for Machine {
-    fn default() -> Self { Machine { open_files: None, cpus: 1, root: true, arch: None, control_api: false } }
+    fn default() -> Self { Machine { open_files: None, cpus: 1, root: true, arch: None, control_api: false, globals: String::new() } }
 }
 
 impl Machine {
@@ -454,6 +456,8 @@ pub fn read_host(json: &str) -> Option<(BTreeMap<String, i64>, Machine)> {
     r.object(|r, k| match k.as_str() {
         "control_api" if r.null().is_some() => Some(()),
         "control_api" => { machine.control_api = r.boolean()?; Some(()) }
+        "globals" if r.null().is_some() => Some(()),
+        "globals" => { machine.globals = r.string()?; Some(()) }
         "mtimes" if r.null().is_some() => Some(()),
         "mtimes" => r.object(|r, k| { out.insert(k, r.integer()?); Some(()) }),
         _ => None,
@@ -469,7 +473,7 @@ pub enum Request {
 
 pub fn read_request(json: &str) -> Result<Request, String> {
     let mut r = Reader { s: json.chars().collect(), i: 0 };
-    let (mut scheme, mut host, mut method, mut path, mut port, mut headers) = (None, None, None, None, None, Vec::new());
+    let (mut scheme, mut host, mut method, mut path, mut port, mut headers, mut bare) = (None, None, None, None, None, Vec::new(), Vec::new());
     let (mut version, mut host_header, mut unix, mut authority, mut files) = (String::from("HTTP/1.1"), true, None, None, None);
     let (mut sni, mut resumed_hostname, mut udp) = (None, None, None);
     let (mut http_only, mut not_mail) = (None, None);
@@ -483,7 +487,7 @@ pub fn read_request(json: &str) -> Result<Request, String> {
             "method" => method = Some(r.string()?),
             "path" => path = Some(r.string()?),
             "port" if r.null().is_none() => port = Some(r.number()?),
-            "headers" if r.null().is_none() => r.object(|r, k| { headers.push((k, r.string()?)); Some(()) })?,
+            "headers" if r.null().is_none() => r.object(|r, k| { if r.null().is_some() { bare.push(k) } else { headers.push((k, r.string()?)) } Some(()) })?,
             "version" => version = r.string()?,
             "host_header" => host_header = r.boolean()?,
             "authority" => authority = Some(r.string()?),
@@ -526,12 +530,13 @@ pub fn read_request(json: &str) -> Result<Request, String> {
     if let Some(path) = unix.as_deref().filter(|p| p.is_empty() || p.contains('\0')) { return Err(format!("invalid unix socket path \"{path}\" in the request")) }
     if let Some(path) = files.iter().flatten().find(|p: &&String| !p.starts_with('/') || p.contains('\0')) { return Err(format!("invalid file path \"{path}\" in the request")) }
     let files = files.map(|list: Vec<String>| list.into_iter().map(|p| { let dir = p.ends_with('/'); (p, dir) }).collect());
-    if [&host, &method, &target].into_iter().chain(&authority).chain(&sni).chain(&resumed_hostname).any(|s| broken(s)) || headers.iter().any(|(n, v)| broken(n) || broken(v)) { return Err("line break in the request".into()) }
+    if [&host, &method, &target].into_iter().chain(&authority).chain(&sni).chain(&resumed_hostname).any(|s| broken(s)) || headers.iter().any(|(n, v)| broken(n) || broken(v)) || bare.iter().any(|n| broken(n)) { return Err("line break in the request".into()) }
     if method.is_empty() || method.contains(' ') { return Err(format!("invalid method \"{method}\" in the request")) }
-    if let Some((n, _)) = headers.iter().find(|(n, _)| n.contains(':')) { return Err(format!("invalid header name \"{n}\" in the request")) }
+    if !bare.is_empty() && !version.starts_with("HTTP/1.") { return Err(format!("a header without a value cannot be sent over {version}")) }
+    if let Some(n) = headers.iter().map(|(n, _)| n).chain(&bare).find(|n| n.contains(':')) { return Err(format!("invalid header name \"{n}\" in the request")) }
     let host = if host.parse::<Ipv6Addr>().is_ok() { format!("[{host}]") } else { host };
     let authority = authority.unwrap_or_else(|| port.map_or_else(|| host.clone(), |p: u16| format!("{host}:{p}")));
-    Ok(Request::Http(Ask { method, host, authority, port: port.unwrap_or(default), target, headers, version, host_header, unix, files, sni, resumed_hostname }))
+    Ok(Request::Http(Ask { method, host, authority, port: port.unwrap_or(default), target, headers, bare, version, host_header, unix, files, sni, resumed_hostname }))
 }
 
 struct Reader {
@@ -765,7 +770,7 @@ fn check_files(files_json: &str, main: &str, whole: bool, mtimes: BTreeMap<Strin
     let map = read_files(files_json).ok_or(NOT_FILES)?;
     let files = if whole { MapFiles::whole(map) } else { MapFiles::new(map) }.timed(mtimes).arched(machine.arch.clone());
     let (text, _open) = files.read(Path::new(main))?;
-    Ok(if machine == Machine::default() { report::check(&text, Path::new(main), &files, &Page(&files)) } else { report::check(&text, Path::new(main), &files, &Hosted(&files, machine)) })
+    Ok(if machine == Machine::default() { report::check(&text, Path::new(main), &files, &Page(&files)) } else { report::check_given(&machine.globals.clone(), &text, Path::new(main), &files, &Hosted(&files, machine)) })
 }
 
 fn failed_report(message: String) -> report::Report {
@@ -1089,7 +1094,7 @@ mod tests {
     #[test]
     fn host_inputs_are_read_as_key_value_pairs() {
         assert_eq!(Machine::parse(""), Ok(Machine::default()));
-        assert_eq!(Machine::parse("open_files=20000,cpus=4,root=no"), Ok(Machine { open_files: Some(20000), cpus: 4, root: false, arch: None, control_api: false }));
+        assert_eq!(Machine::parse("open_files=20000,cpus=4,root=no"), Ok(Machine { open_files: Some(20000), cpus: 4, root: false, arch: None, control_api: false, globals: String::new() }));
         assert_eq!(Machine::parse("arch=aarch64").map(|m| m.arch), Ok(Some("aarch64".into())));
         assert!(Machine::parse("arch=").is_err() && Machine::parse("arch=a/b").is_err());
         assert!(Machine::parse("cpus=0").is_err());
@@ -1126,6 +1131,25 @@ mod tests {
             assert_eq!(read(bad), None, "{bad}");
             assert_eq!(check_json_given("{\"m\":\"\"}", "m", false, bad), check_failed(NOT_HOST.into()));
         }
+    }
+
+    #[test]
+    fn globals_are_read_before_the_main_file_and_placed_in_the_command_line() {
+        let error = |globals: &str, text: &str| check_json_given(&format!("{{\"/c/a\":{}}}", quote(text)), "/c/a", true, &format!("{{\"globals\":{}}}", quote(globals)));
+        for (globals, message) in [("worker_processes abc;", r#"\"worker_processes\" directive invalid value in command line"#), ("nosuch;", r#"unknown directive \"nosuch\" in command line"#), ("}", r#"unexpected \"}\" in command line"#)] {
+            let said = error(globals, "events { }\nhttp { nosuch on; }\n");
+            assert!(said.contains(&format!("{{\"message\":\"{message}\",\"file\":null,\"line\":null}}")), "{globals}: {said}");
+        }
+        assert!(error("worker_processes 2;", "events { }\n").contains("\"refused\":false"));
+        assert!(error("worker_processes 2;", "worker_processes 3;\nevents { }\n").contains(r#""message":"\"worker_processes\" directive is duplicate","file":"/c/a","line":1"#));
+    }
+
+    #[test]
+    fn a_header_given_as_null_is_sent_without_a_colon() {
+        let status = |minor: &str, version: &str| at_nginx(Some(minor), explain_failed, || explain_json(r#"{"/c/a":"events { } http { server { listen 80; } }"}"#, "/c/a", &format!(r#"{{"scheme":"http","host":"a","method":"GET","path":"/","headers":{{"X-Bare":null}},"version":"{version}"}}"#)));
+        assert!(status("1.31", "HTTP/1.1").contains("\"status\":400"));
+        assert!(!status("1.30", "HTTP/1.1").contains("\"status\":400"));
+        assert!(status("1.31", "HTTP/2.0").contains("a header without a value cannot be sent over HTTP/2.0"));
     }
 
     #[test]
