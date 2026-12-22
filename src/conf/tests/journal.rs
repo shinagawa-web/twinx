@@ -835,7 +835,7 @@ fn client_tls_names_are_checked_alike_in_both_modes() {
             ("protocols TLSv1", "unexpected error: no usable cipher suites configured".to_string()),
             ("conf_command MaxProtocol TLSv1.1", "unexpected error: no usable cipher suites configured".to_string()),
             ("ciphers AES128-SHA", format!("\"{module}_ssl_ciphers\" value \"AES128-SHA\" is not implemented by twinx")),
-            ("conf_command Groups X448", "SSL_CONF_cmd(\"Groups\", \"X448\") failed (SSL: error:0A000180:SSL routines::bad value:cmd=Groups, value=X448)".to_string()),
+            ("conf_command Groups nope", "SSL_CONF_cmd(\"Groups\", \"nope\") failed (SSL: error:0A000180:SSL routines::bad value:cmd=Groups, value=nope)".to_string()),
             ("conf_command Ciphersuites TLS_NOTHING", "SSL_CONF_cmd(\"Ciphersuites\", \"TLS_NOTHING\") failed (SSL: error:0A000180:SSL routines::bad value:cmd=Ciphersuites, value=TLS_NOTHING)".to_string()),
             ("conf_command Ciphersuites TLS_AES_128_CCM_SHA256", refused("Ciphersuites TLS_AES_128_CCM_SHA256")),
             ("conf_command CipherString AES128-SHA", refused("CipherString AES128-SHA")),

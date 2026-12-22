@@ -155,10 +155,12 @@ pub fn with_tls13(suites: Vec<u16>, commanded: Option<&[u16]>) -> Vec<u16> {
 pub fn curves(list: &str) -> Result<Vec<u16>, String> {
     if list == "auto" { return Ok(GROUPS.iter().map(|g| g.0).collect()) }
     let named = |n: &str| GROUPS.iter().find(|g| curve(g.0).eq_ignore_ascii_case(n) || g.1.eq_ignore_ascii_case(n) || g.2 == Some(n)).map(|g| g.0);
-    list.split(':').map(|n| named(n).ok_or_else(|| {
-        let queue = if crate::nginx_version::since("1.25") && crate::nginx_version::before("1.28") { format!(" (SSL: error:0A080106:SSL routines::passed invalid argument:group '{n}' cannot be set)") } else { String::new() };
-        format!("SSL_CTX_set1_curves_list(\"{list}\") failed{queue}")
-    })).collect()
+    list.split(':').map(named).collect::<Option<Vec<_>>>().ok_or_else(|| server_curves(list).err().unwrap_or_else(|| curves_failed(list, "")))
+}
+
+fn curves_failed(list: &str, queue: &str) -> String {
+    let queue = if queue.is_empty() { String::new() } else { format!(" (SSL: {queue})") };
+    format!("SSL_CTX_set1_curves_list(\"{list}\") failed{queue}")
 }
 
 const OPENSSL_GROUPS: &[&str] = &[
@@ -171,12 +173,90 @@ const OPENSSL_GROUPS: &[&str] = &[
     "X448MLKEM1024", "SM2", "curveSM2", "curveSM2MLKEM768",
 ];
 
+const GROUP_ALIASES: &[(&str, &str)] = &[
+    ("secp192r1", "prime192v1"), ("secp256r1", "prime256v1"), ("P-192", "prime192v1"), ("P-224", "secp224r1"), ("P-256", "prime256v1"),
+    ("P-384", "secp384r1"), ("P-521", "secp521r1"), ("K-163", "sect163k1"), ("K-233", "sect233k1"), ("K-283", "sect283k1"),
+    ("K-409", "sect409k1"), ("K-571", "sect571k1"), ("B-163", "sect163r2"), ("B-233", "sect233r1"), ("B-283", "sect283r1"),
+    ("B-409", "sect409r1"), ("B-571", "sect571r1"),
+];
+
+const ABSENT_GROUPS: [&str; 4] = ["X448MLKEM1024", "SM2", "curveSM2", "curveSM2MLKEM768"];
+
+const DEFAULT_GROUPS: &[(&str, bool)] = &[
+    ("X25519MLKEM768", true), ("X25519", true), ("prime256v1", false), ("X448", false), ("secp384r1", false), ("secp521r1", false),
+    ("ffdhe2048", false), ("ffdhe3072", false),
+];
+
+const LONGEST_GROUP: usize = 63;
+
+const MOST_KEY_SHARES: usize = 4;
+
+fn openssl_group(name: &str) -> Option<&'static str> {
+    use crate::nginx_version::since;
+    let known = OPENSSL_GROUPS.iter().copied().filter(|g| !ABSENT_GROUPS.contains(g)).chain(["secp192r1"]);
+    let found = known.into_iter().find(|g| {
+        let same = g.eq_ignore_ascii_case(name);
+        if since("1.28") { return same }
+        if g.contains("MLKEM") || g.ends_with("tls13") { return false }
+        if since("1.25") { return *g == name || same && ["X25519", "X448"].contains(g) }
+        *g == name && !g.starts_with("ffdhe") && !["secp192r1", "secp256r1"].contains(g)
+    })?;
+    Some(GROUP_ALIASES.iter().find(|a| a.0 == found).map_or(found, |a| a.1))
+}
+
+fn openssl_groups(list: &str) -> Result<(), String> {
+    if crate::nginx_version::since("1.28") { return openssl_3_5_groups(list) }
+    let mut taken = Vec::new();
+    for name in list.split(':').map(str::trim) {
+        if name.is_empty() || name.len() > LONGEST_GROUP { return Err(String::new()) }
+        match openssl_group(name) {
+            Some(group) if !taken.contains(&group) => taken.push(group),
+            None if crate::nginx_version::since("1.25") => return Err(format!("error:0A080106:SSL routines::passed invalid argument:group '{name}' cannot be set")),
+            _ => return Err(String::new()),
+        }
+    }
+    Ok(())
+}
+
+fn openssl_3_5_groups(list: &str) -> Result<(), String> {
+    if list.trim().is_empty() { return Ok(()) }
+    let syntax = || format!("error:0A080106:SSL routines::passed invalid argument:Syntax error in '{list}'");
+    let mut taken: Vec<(&str, bool)> = Vec::new();
+    for word in list.split(':').flat_map(|tuple| tuple.trim().split('/')).map(str::trim) {
+        if word.is_empty() { return Err("error:0A00019E:SSL routines::unsupported config value".into()) }
+        let name = word.trim_start_matches(['?', '*', '-']);
+        let marks = &word[..word.len() - name.len()];
+        let marked = |mark: char| marks.contains(mark);
+        let default = name.eq_ignore_ascii_case("DEFAULT");
+        if name.is_empty() || name.len() > LONGEST_GROUP || ['?', '*', '-'].iter().any(|m| marks.matches(*m).count() > 1) || default && !marks.is_empty() { return Err(syntax()) }
+        let added = if default {
+            DEFAULT_GROUPS.to_vec()
+        } else {
+            match openssl_group(name) {
+                Some(group) if marked('-') => { taken.retain(|t| t.0 != group); continue }
+                Some(group) => vec![(group, marked('*'))],
+                None if marked('?') => continue,
+                None => return Err(String::new()),
+            }
+        };
+        for (group, share) in added {
+            if taken.iter().any(|t| t.0 == group) { continue }
+            if share && taken.iter().filter(|t| t.1).count() == MOST_KEY_SHARES {
+                return Err(format!("error:0A080106:SSL routines::passed invalid argument:To many keyshares requested in '{list}' (max = {MOST_KEY_SHARES})"));
+            }
+            taken.push((group, share));
+        }
+    }
+    Ok(())
+}
+
 pub fn server_curves(list: &str) -> Result<(), String> {
     if list == "auto" { return Ok(()) }
-    match list.split(':').find(|n| !OPENSSL_GROUPS.iter().any(|g| g.eq_ignore_ascii_case(n))) {
-        Some(_) => curves(list).map(drop),
-        None => Ok(()),
-    }
+    openssl_groups(list).map_err(|queue| curves_failed(list, &queue))
+}
+
+pub fn unimplemented_curves(list: &str) -> Option<String> {
+    (server_curves(list).is_ok() && curves(list).is_err()).then(|| format!("\"ssl_ecdh_curve\" value \"{list}\" is not implemented by twinx"))
 }
 
 const PROTOCOLS: [&str; 6] = ["SSLv2", "SSLv3", "TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3"];
@@ -283,8 +363,7 @@ fn ecdh_parameters(value: &str) -> Result<(), String> {
     use crate::nginx_version::since;
     if ["automatic", "+automatic"].iter().any(|a| a.eq_ignore_ascii_case(value)) { return Ok(()) }
     if value.contains(':') { return Err(String::new()) }
-    let absent = ["X448MLKEM1024", "SM2", "curveSM2", "curveSM2MLKEM768"];
-    let known = || OPENSSL_GROUPS.iter().filter(|g| !absent.contains(g));
+    let known = || OPENSSL_GROUPS.iter().filter(|g| !ABSENT_GROUPS.contains(g));
     let of_3_5 = |g: &str| g.contains("MLKEM") || g.ends_with("tls13");
     let not_ec = |g: &str| g.starts_with('X') || g.starts_with("ffdhe");
     if since("1.28") {
@@ -415,10 +494,13 @@ pub fn checked_conf_commands(directive: &str, commands: &[(String, String)], pro
                 Err(e) if e.ends_with("is not implemented by twinx") => return Err(refused(format!("\"{command} {value}\""))),
                 Err(_) => return Err(failed()),
             },
-            "Groups" | "Curves" => match curves(value) {
-                Ok(_) => done.groups = Some(value.clone()),
-                Err(_) => return Err(failed()),
-            },
+            "Groups" | "Curves" => {
+                openssl_groups(value).map_err(|queue| if queue.is_empty() { failed() } else { failed().replacen("(SSL: ", &format!("(SSL: {queue} "), 1) })?;
+                match curves(value) {
+                    Ok(_) => done.groups = Some(value.clone()),
+                    Err(_) => { done.unimplemented.get_or_insert_with(|| refused(format!("\"{command} {value}\""))); }
+                }
+            }
             "SignatureAlgorithms" | "ClientSignatureAlgorithms" | "ECDHParameters" | "VerifyMode" | "RecordPadding" | "NumTickets" | "ChainCAPath" | "VerifyCAPath" | "VerifyCAFile" | "RequestCAFile" | "ClientCAFile" => {
                 let queued = |before: String| failed().replacen("(SSL: ", &format!("(SSL: {before}"), 1);
                 match command {
@@ -530,6 +612,53 @@ mod tests {
         assert_eq!(at("1.27", "nope"), Err("SSL_CTX_set1_curves_list(\"nope\") failed (SSL: error:0A080106:SSL routines::passed invalid argument:group 'nope' cannot be set)".to_string()));
         assert_eq!(at("1.28", "nope"), Err("SSL_CTX_set1_curves_list(\"nope\") failed".to_string()));
         assert_eq!(at("1.31", "secp521r1:X448:brainpoolP512r1"), Ok(()));
+    }
+
+    #[test]
+    fn takes_the_group_lists_of_the_openssl_of_each_minor() {
+        use crate::nginx_version::{with, NginxVersion};
+        for (list, taken) in [
+            ("X25519:prime256v1", [true; 3]), ("secp521r1:P-384:X448", [true; 3]), ("brainpoolP256r1", [true; 3]), ("secp256k1", [true; 3]), ("X25519 : P-256", [true; 3]),
+            ("secp256r1", [false, true, true]), ("secp192r1", [false, true, true]), ("x25519", [false, true, true]), ("ffdhe2048", [false, true, true]),
+            ("FFDHE2048", [false, false, true]), ("p-256", [false, false, true]), ("X25519MLKEM768:X25519:prime256v1", [false, false, true]), ("brainpoolP256r1tls13", [false, false, true]),
+            ("X25519:X25519", [false, false, true]), ("P-256:prime256v1", [false, false, true]), ("B-163:sect163r1", [true; 3]), ("", [false, false, true]),
+            ("?X25519MLKEM768:X25519", [false, false, true]), ("*X25519:P-256", [false, false, true]), ("?nope:X25519/P-256", [false, false, true]), ("X25519:-P-256", [false, false, true]),
+            ("DEFAULT:*P-256:*P-384:*P-521", [false, false, true]), ("*X25519:*P-256:*P-384:*P-521:-*X25519:*X448", [false, false, true]),
+            ("X448MLKEM1024", [false; 3]), ("SM2", [false; 3]), ("AUTO", [false; 3]), ("X25519:auto", [false; 3]), ("*nope", [false; 3]), ("X25519:-nope", [false; 3]), ("X25519:", [false; 3]),
+            ("??X25519", [false; 3]), ("?DEFAULT", [false; 3]), ("X25519//P-256", [false; 3]), ("*X25519:*P-256:*P-384:*P-521:*X448", [false; 3]),
+        ] {
+            for (minor, taken) in ["1.24", "1.27", "1.31"].into_iter().zip(taken) {
+                let (curves, commands) = with(Some(NginxVersion::find(minor).unwrap()), || (server_curves(list), ["Groups", "Curves"].map(|name| checked_conf_commands("ssl_conf_command", &[(name.to_string(), list.to_string())], &mut [true, true]).map(drop).is_ok())));
+                assert_eq!((curves.is_ok(), commands), (taken, [taken; 2]), "{minor} {list}");
+            }
+        }
+    }
+
+    #[test]
+    fn refused_group_lists_carry_the_queue_of_openssl_3_5() {
+        for (list, queue) in [
+            ("X25519:?", " (SSL: error:0A080106:SSL routines::passed invalid argument:Syntax error in 'X25519:?')"),
+            ("X25519:", " (SSL: error:0A00019E:SSL routines::unsupported config value)"),
+            ("*X25519:*P-256:*P-384:*P-521:*X448", " (SSL: error:0A080106:SSL routines::passed invalid argument:To many keyshares requested in '*X25519:*P-256:*P-384:*P-521:*X448' (max = 4))"),
+            ("X25519:-nope", ""),
+        ] {
+            assert_eq!(server_curves(list), Err(format!("SSL_CTX_set1_curves_list(\"{list}\") failed{queue}")));
+        }
+        let groups = |value: &str| checked_conf_commands("ssl_conf_command", &[("Groups".to_string(), value.to_string())], &mut [true, true]).map(|c| (c.groups, c.unimplemented));
+        assert_eq!(groups("?"), Err("SSL_CONF_cmd(\"Groups\", \"?\") failed (SSL: error:0A080106:SSL routines::passed invalid argument:Syntax error in '?' error:0A000180:SSL routines::bad value:cmd=Groups, value=?)".to_string()));
+        assert_eq!(groups("auto"), Err("SSL_CONF_cmd(\"Groups\", \"auto\") failed (SSL: error:0A000180:SSL routines::bad value:cmd=Groups, value=auto)".to_string()));
+    }
+
+    #[test]
+    fn notes_the_groups_twinx_does_not_implement() {
+        let what = |list: &str| format!("\"Groups {list}\" in \"ssl_conf_command\" is not implemented by twinx");
+        for list in ["X25519MLKEM768:X25519", "secp521r1", "?X25519MLKEM768:X25519"] {
+            assert_eq!(unimplemented_option("ssl_conf_command", "Groups", list), Some(what(list)));
+            assert_eq!(conf_commands("ssl_conf_command", &[("Groups".to_string(), list.to_string())], &mut [true, true]).map(drop), Err(what(list)));
+            assert_eq!(unimplemented_curves(list), Some(format!("\"ssl_ecdh_curve\" value \"{list}\" is not implemented by twinx")));
+        }
+        for list in ["X25519:P-256", "auto", "nope"] { assert_eq!(unimplemented_curves(list), None, "{list}") }
+        assert_eq!(unimplemented_option("ssl_conf_command", "Groups", "X25519:P-256"), None);
     }
 
     #[test]

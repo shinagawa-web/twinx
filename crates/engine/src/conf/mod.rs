@@ -1255,6 +1255,11 @@ impl Builder<'_> {
         if let Some(what) = crate::tls_names::unimplemented_option(&d.name, &d.args[0], &d.args[1]) { self.note(&d.at, what) }
     }
 
+    fn note_curves(&self, d: &Directive) {
+        if !self.analysis { return }
+        if let Some(what) = crate::tls_names::unimplemented_curves(&d.args[0]) { self.note(&d.at, what) }
+    }
+
     fn note(&self, at: &str, what: String) {
         self.notes.borrow_mut().note(at, what)
     }
