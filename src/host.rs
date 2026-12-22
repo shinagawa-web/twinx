@@ -36,6 +36,19 @@ fn directory_refused(path: &std::path::Path) -> Option<(i32, &'static str)> {
     }
 }
 
+fn entry(path: &std::path::Path) -> std::path::PathBuf {
+    let parent = path.parent().and_then(|dir| dir.canonicalize().ok());
+    parent.zip(path.file_name()).map_or_else(|| path.components().collect(), |(dir, name)| dir.join(name))
+}
+
+fn link_to_nothing(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut at = entry(path);
+    let missing = std::fs::metadata(&at).is_err_and(|e| e.raw_os_error() == Some(libc::ENOENT));
+    if !missing || !at.is_symlink() { return None }
+    while let Ok(to) = std::fs::read_link(&at) { at = entry(&at.parent()?.join(to)) }
+    Some(at)
+}
+
 pub struct Prefixed<H>(pub H, pub crate::disk::Prefixed);
 
 impl<H: Host> Host for Prefixed<H> {
@@ -43,6 +56,7 @@ impl<H: Host> Host for Prefixed<H> {
     fn open_files(&self) -> Option<u64> { self.0.open_files() }
     fn cannot_open(&self, path: &std::path::Path) -> Option<(i32, &'static str)> { self.0.cannot_open(path) }
     fn cannot_open_default(&self, path: &std::path::Path) -> Option<(i32, &'static str)> { self.0.cannot_open_default(path) }
+    fn dangles(&self, path: &std::path::Path, made: &[&std::path::Path]) -> bool { self.0.dangles(path, made) }
     fn cpus(&self) -> usize { self.0.cpus() }
     fn page_size(&self) -> u64 { self.0.page_size() }
     fn cacheline(&self) -> u64 { self.0.cacheline() }
@@ -57,6 +71,10 @@ impl<H: Host> Host for Prefixed<H> {
 
 impl Host for Os {
     fn cannot_open(&self, path: &std::path::Path) -> Option<(i32, &'static str)> { directory_refused(path) }
+
+    fn dangles(&self, path: &std::path::Path, made: &[&std::path::Path]) -> bool {
+        link_to_nothing(path).is_some_and(|to| !made.iter().any(|made| entry(made) == to))
+    }
 
     fn root(&self) -> bool {
         unsafe { libc::geteuid() == 0 }
@@ -151,6 +169,23 @@ mod tests {
         assert_eq!(Os.cannot_open_default(&dir.join("none/a.log")), None);
         assert_eq!([dir.join("a.log"), dir.join("file"), "a.log".into()].map(|p| Os.cannot_open(&p)), [None; 3]);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_link_dangles_unless_it_leads_to_something_there_or_made() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("twinx-dangles-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        for (to, link) in [("none", "l"), ("l", "ll"), ("/twinx-none/x", "far"), ("real", "ok"), ("self", "self"), ("ok/../new", "up")] { symlink(to, dir.join(link)).unwrap() }
+        for (path, dangles) in [("l", true), ("l/", true), ("ll", true), ("far", true), ("up", true), ("ok", false), ("self", false), ("real", false), ("none", false), ("l/c", false)] {
+            assert_eq!(Os.dangles(&dir.join(path), &[]), dangles, "{path}");
+        }
+        let made = |path: &str, made: &str| Os.dangles(&dir.join(path), &[&dir.join(made)]);
+        assert_eq!([made("l", "none"), made("ll", "none"), made("l", "none/"), made("l", "ok/../none"), made("up", "new")], [false; 5]);
+        assert!(made("l", "other"));
+        let prefixed = Prefixed(Os, crate::disk::Prefixed("/p".into()));
+        assert!(prefixed.dangles(&dir.join("l"), &[]));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

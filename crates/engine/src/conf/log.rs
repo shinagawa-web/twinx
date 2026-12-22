@@ -321,6 +321,7 @@ pub struct Load {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Made {
+    Pid,
     File,
     Directory,
 }
@@ -369,7 +370,7 @@ impl Opens {
         }
         let file = |(name, default): (&str, bool)| Opened { path: prefix.join(name), default, made: Made::File };
         let mut files = names.into_iter().map(file);
-        let pid = files.next();
+        let pid = files.next().map(|pid| Opened { made: Made::Pid, ..pid });
         let directories = super::cache::directories(host, prefix, main).into_iter().map(|(path, default)| Opened { path, default, made: Made::Directory });
         Opens(pid.into_iter().chain(directories).chain(files).filter(|o| defaults || !o.default).collect())
     }
@@ -377,17 +378,24 @@ impl Opens {
     pub fn check(&self, host: &dyn Host) -> Result<(), String> {
         let refused = |o: &Opened, path: &Path| if o.default { host.cannot_open_default(path) } else { host.cannot_open(path) };
         let mut created: Vec<&Path> = Vec::new();
+        let pid: Vec<&Path> = self.0.iter().filter(|o| o.made == Made::Pid).map(|o| o.path.as_path()).collect();
+        let not_a_directory = (20, "Not a directory");
         for o in &self.0 {
             let beside = o.path.parent().is_some_and(|dir| created.contains(&dir));
             let failed = |call: &str, (code, text): (i32, &str)| Err(format!("{call}() \"{}\" failed ({code}: {text})", o.path.display()));
             match o.made {
-                Made::File if created.contains(&o.path.as_path()) => return failed("open", (21, "Is a directory")),
-                Made::File => if let Some(e) = refused(o, &o.path).filter(|e| !beside || e.0 == 21) { return failed("open", e) },
+                Made::Pid | Made::File if created.contains(&o.path.as_path()) => return failed("open", (21, "Is a directory")),
+                Made::Pid | Made::File => if let Some(e) = refused(o, &o.path).filter(|e| !beside || e.0 == 21) { return failed("open", e) },
                 Made::Directory => {
+                    let is_pid = pid.contains(&o.path.as_path());
+                    if !is_pid && pid.iter().any(|pid| o.path.starts_with(pid)) { return failed("mkdir", not_a_directory) }
                     if let Some(e) = refused(o, &o.path).filter(|e| !beside && e.0 != 21) { return failed("mkdir", e) }
-                    match refused(o, &o.path.join("file")).filter(|e| e.0 == 20) {
+                    match is_pid.then_some(not_a_directory).or_else(|| refused(o, &o.path.join("file")).filter(|e| e.0 == 20)) {
                         Some(e) if host.root() && o.path.as_os_str().as_encoded_bytes().ends_with(b"/") => return failed("stat", e),
                         Some(_) => {}
+                        None if !o.default && host.dangles(&o.path, &created) => {
+                            if host.root() && host.dangles(&o.path, &pid) { return failed("stat", (2, "No such file or directory")) }
+                        }
                         None => created.push(&o.path),
                     }
                 }
@@ -589,6 +597,61 @@ mod tests {
         }
     }
 
+    struct Links(Mem, bool);
+
+    impl Host for Links {
+        fn asks_system(&self) -> bool { false }
+        fn cannot_open(&self, path: &Path) -> Option<(i32, &'static str)> {
+            let inside = ["/none", "/w/p", "/w/a", "/w/link", "/w/to-a", "/w/to-p"].iter().any(|dir| path != Path::new(dir) && path.starts_with(dir));
+            inside.then_some((2, "No such file or directory"))
+        }
+        fn dangles(&self, path: &Path, made: &[&Path]) -> bool {
+            [("/w/link", "/w/none"), ("/w/to-a", "/w/a"), ("/w/to-p", "/w/p")].iter().any(|(link, to)| path == Path::new(link) && !made.contains(&Path::new(to)))
+        }
+        fn root(&self) -> bool { self.1 }
+        fn cpus(&self) -> usize { Literals.cpus() }
+        fn page_size(&self) -> u64 { Literals.page_size() }
+        fn cacheline(&self) -> u64 { Literals.cacheline() }
+        fn hostname(&self) -> Option<String> { Literals.hostname() }
+        fn user(&self, name: &str) -> std::io::Result<u32> { Literals.user(name) }
+        fn group(&self, name: &str) -> std::io::Result<u32> { Literals.group(name) }
+        fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<core::net::SocketAddr>> { Literals.resolve(host, port) }
+        fn addrinfo(&self, name: &str) -> Vec<core::net::IpAddr> { Literals.addrinfo(name) }
+        fn trial_map(&self, size: u64) -> Result<Box<dyn core::any::Any>, String> { crate::host::sized_only(size) }
+        fn files(&self) -> &dyn crate::config::Files { &self.0 }
+    }
+
+    #[test]
+    fn a_directory_that_is_a_link_to_nothing_or_in_the_new_pid_file_is_refused() {
+        let failed = |call: &str, path: &str, why: &str| Some(format!("{call}() \"{path}\" failed ({why})"));
+        let (missing, file) = ("2: No such file or directory", "20: Not a directory");
+        let cases = [
+            (format!("proxy_cache_path /w/link {KEYS};"), failed("stat", "/w/link", missing), None),
+            ("proxy_temp_path /w/link;".into(), failed("stat", "/w/link", missing), None),
+            ("proxy_temp_path /w/link/;".into(), failed("stat", "/w/link/", missing), None),
+            ("proxy_temp_path /w/link/c;".into(), failed("mkdir", "/w/link/c", missing), failed("mkdir", "/w/link/c", missing)),
+            (format!("proxy_cache_path /w/link {KEYS}; proxy_temp_path /w/link/t;"), failed("stat", "/w/link", missing), failed("mkdir", "/w/link/t", missing)),
+            (format!("proxy_cache_path /w/a {KEYS}; proxy_temp_path /w/to-a;"), None, None),
+            (format!("proxy_cache_path /w/to-a {KEYS}; proxy_temp_path /w/a;"), failed("stat", "/w/to-a", missing), None),
+            ("proxy_temp_path /w/to-p;".into(), None, None),
+            (format!("proxy_cache_path /w/p/c {KEYS};"), failed("mkdir", "/w/p/c", file), failed("mkdir", "/w/p/c", file)),
+            ("proxy_temp_path /w/p/c;".into(), failed("mkdir", "/w/p/c", file), failed("mkdir", "/w/p/c", file)),
+            ("proxy_temp_path /w/p/c/d;".into(), failed("mkdir", "/w/p/c/d", file), failed("mkdir", "/w/p/c/d", file)),
+            ("proxy_temp_path /w/p;".into(), None, None),
+            ("proxy_temp_path /w/p/;".into(), failed("stat", "/w/p/", file), None),
+            (format!("proxy_cache_path /w/p {KEYS}; proxy_temp_path /w/p/t;"), failed("mkdir", "/w/p/t", file), failed("mkdir", "/w/p/t", file)),
+            (format!("proxy_temp_path /w/a/t; proxy_cache_path /w/p/c {KEYS};"), failed("mkdir", "/w/a/t", missing), failed("mkdir", "/w/a/t", missing)),
+        ];
+        for v in crate::nginx_version::VERSIONS {
+            for (http, as_root, as_user) in &cases {
+                let text = format!("events {{ }} pid /w/p; http {{ {http} server {{ listen 8080; }} }}");
+                for (root, message) in [(true, as_root), (false, as_user)] {
+                    assert_eq!(refused(v, &text, &Links(Mem(Vec::new()), root)), *message, "{} root {root} {text}", v.minor);
+                }
+            }
+        }
+    }
+
     struct Target(Mem, &'static str);
 
     impl Host for Target {
@@ -625,7 +688,7 @@ mod tests {
             for (text, absent, message) in [
                 (format!("error_log /none/e; http {{ {server} }}"), "/run/nginx.pid /var/run/nginx.pid /none", directory(pid)),
                 (format!("pid \"\"; http {{ {server} }}"), "/run/nginx.pid /var/run/nginx.pid", directory(pid)),
-                (format!("pid /p; http {{ {server} }}"), "/run/nginx.pid /var/run/nginx.pid", None),
+                (format!("pid /d/p; http {{ {server} }}"), "/run/nginx.pid /var/run/nginx.pid", None),
                 (format!("http {{ {server} }}"), LOGS, access.clone()),
                 (format!("http {{ {server} }}"), "/var/log/nginx/access.log", directory("/var/log/nginx/access.log")),
                 (format!("http {{ error_log /none/h; {server} }}"), LOGS, missing("/none/h")),

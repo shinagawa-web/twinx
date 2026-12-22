@@ -1,0 +1,10 @@
+conf = '''
+pid /twinx-pid-file;
+events { }
+http {
+    proxy_temp_path /twinx-pid-file/temp;
+    server {
+        listen 8080;
+    }
+}
+'''
