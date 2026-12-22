@@ -90,6 +90,38 @@ fn mail_servers_without_tls_skip_the_tls_checks_as_nginx_does() {
     }
 }
 
+fn mail_tls_error(name: &str, line: &str) -> (std::path::PathBuf, String) {
+    let dir = std::env::temp_dir().join(format!("twinx-conf-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("m.crt"), crate::http::tests::CERT).unwrap();
+    std::fs::write(dir.join("m.key"), crate::http::tests::KEY).unwrap();
+    std::fs::write(dir.join("short.ticket"), [7u8; 20]).unwrap();
+    let at = dir.display();
+    let line = line.replace("DIR", &at.to_string());
+    let text = format!("mail {{ auth_http 127.0.0.1:80;\nserver {{ listen 127.0.0.1:8993 ssl; protocol imap; ssl_certificate {at}/m.crt; ssl_certificate_key {at}/m.key;\n{line}\n}}\n}}");
+    let error = build_text(&text).err().unwrap_or_default();
+    std::fs::remove_dir_all(&dir).unwrap();
+    (dir, error)
+}
+
+#[test]
+fn mail_ssl_ciphers_that_match_nothing_are_refused_without_a_place() {
+    let (_, error) = mail_tls_error("mail-ciphers", "ssl_ciphers NOPE;");
+    assert!(error.starts_with("SSL_CTX_set_cipher_list(\"NOPE\") failed (SSL: ") && error.ends_with("no cipher match)"), "{error}");
+    let (_, error) = mail_tls_error("mail-ciphers-dhe", "ssl_protocols TLSv1.2; ssl_ciphers DHE-RSA-AES128-GCM-SHA256;");
+    assert_eq!(error, format!("{} in t.conf:3", crate::tls_names::DHE_ONLY));
+}
+
+#[test]
+fn mail_ticket_key_errors_name_the_end_of_the_mail_block() {
+    for (name, line) in [("mail-ticket", "ssl_session_ticket_key DIR/none;"), ("mail-ticket-command", "ssl_session_ticket_key DIR/none; ssl_conf_command Nope on;")] {
+        let (dir, error) = mail_tls_error(name, line);
+        assert_eq!(error, format!("open() \"{}/none\" failed (2: No such file or directory) in t.conf:5", dir.display()), "{line}");
+    }
+    let (dir, error) = mail_tls_error("mail-ticket-short", "ssl_session_ticket_key DIR/short.ticket;");
+    assert_eq!(error, format!("\"{}/short.ticket\" must be 48 or 80 bytes in t.conf:5", dir.display()));
+}
+
 #[test]
 fn mail_ssl_options_are_read_and_checked_as_nginx_does() {
     let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));

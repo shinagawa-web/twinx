@@ -195,27 +195,32 @@ pub(super) fn run(mut plain: Load, names: &crate::vars::Names, built_tls: &mut B
         }
         Load::OcspZone { name, size, at } => crate::ocsp::zone(&name, size).map_err(|e| format!("{e} in {at}")),
         Load::Mail(l) => {
-            let MailLoad { index, ciphers, commands, dhparam, alpn, server } = *l;
+            let MailLoad { index, ciphers, commands, dhparam, alpn, end, server } = *l;
             let ServerLoad { mut files, passwords, trust, options, .. } = server;
             let mut options = built_options(options, &built_tls.session_zones);
             if let Some((list, at)) = ciphers {
-                crate::tls_names::server_ciphers(&list, options.protocols).map_err(|e| format!("{e} in {at}"))?;
+                crate::tls_names::server_ciphers(&list, options.protocols).map_err(|e| if e.ends_with("is not implemented by twinx") { format!("{e} in {at}") } else { e })?;
                 options.ciphers = Some(list);
             }
             let plain = options.clone();
+            let keyed = options.clone();
+            let placed = |e: String| match crate::tls::certless_tickets(&keyed) {
+                Err(ticket) if ticket == e => format!("{e} in {end}"),
+                _ => e,
+            };
             let trust: Vec<&Path> = trust.iter().map(PathBuf::as_path).collect();
             let extra = server_conf_commands("ssl_conf_command", &commands, &mut options);
             let later = !extra.as_ref().is_ok_and(|e| e[0].is_empty());
             if later {
                 let first: Vec<(&Path, &Path)> = files.iter().map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
-                crate::tls::server((&first, passwords.as_deref()), None, &trust, plain)?;
+                crate::tls::server((&first, passwords.as_deref()), None, &trust, plain).map_err(placed)?;
                 if let Some(file) = &dhparam { crate::tls::dhparam(file)? }
             }
             let extra = extra?;
             crate::tls::conf_command_files(&extra)?;
             files.extend(extra[0].iter().cloned().zip(extra[1].iter().cloned()));
             let files: Vec<(&Path, &Path)> = files.iter().map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
-            let tls = crate::tls::server((&files, passwords.as_deref()), None, &trust, options)?.with_alpn(alpn);
+            let tls = crate::tls::server((&files, passwords.as_deref()), None, &trust, options).map_err(placed)?.with_alpn(alpn);
             if let Some(file) = dhparam.filter(|_| !later) { crate::tls::dhparam(&file)? }
             built_tls.mail.push((index, Arc::new(tls)));
             Ok(())

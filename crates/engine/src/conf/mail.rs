@@ -170,7 +170,7 @@ impl Builder<'_> {
                 let trust: Vec<PathBuf> = [l.trusted_certificate.as_ref(), client_ca].into_iter().flatten().cloned().collect();
                 let options = ssl::ServerOptions { verify: l.verify > 0, sessions: ssl::SessionOptions { zone: l.session_zone.clone(), ..l.sessions.clone() }, compress: l.compress, ciphers: None, protocols: l.protocols, prefer: l.prefer, curves: l.curves.clone(), crl: l.crl.clone().filter(|_| l.verify > 0), depth: l.depth, ocsp: None, ticket_keys: l.ticket_keys.clone(), stapling: None, client_ca: l.client_certificate.clone() };
                 let server = ssl::ServerLoad { files, passwords: l.password_file.clone(), named: None, trust, options };
-                let load = ssl::MailLoad { index: servers.len(), ciphers: l.ciphers.clone(), commands: l.conf_commands.clone(), dhparam: l.dhparam.clone(), alpn: protocol.alpn(), server };
+                let load = ssl::MailLoad { index: servers.len(), ciphers: l.ciphers.clone(), commands: l.conf_commands.clone(), dhparam: l.dhparam.clone(), alpn: protocol.alpn(), end: self.block_end.clone(), server };
                 self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Mail), journal::Load::Tls(ssl::Load::Mail(Box::new(load)))));
             }
             servers.push(MailRead { server, error_log, at: d.at.clone(), written });

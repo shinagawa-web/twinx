@@ -95,6 +95,7 @@ pub struct MailLoad {
     pub commands: Vec<(String, String)>,
     pub dhparam: Option<PathBuf>,
     pub alpn: &'static [u8],
+    pub end: String,
     pub server: ServerLoad,
 }
 
