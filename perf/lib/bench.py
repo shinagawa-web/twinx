@@ -868,6 +868,14 @@ def main():
         prepare(q, ["nginx"] if name == "nginx" else ["twinx"], {"nginx": {}})
         s = servers[name]
         load(s.port, q, warmup, load_cpu)
+        counted = subprocess.Popen(["perf", "stat", "-x", ",", "-o", f"{profiles}/{name}-stat.csv", "-e",
+                                    "cycles:u,cycles:k,instructions:u,instructions:k,context-switches,cpu-migrations,cache-misses,task-clock",
+                                    "-p", ",".join(str(p) for p in s.pids())])
+        time.sleep(0.3)
+        r = load(s.port, q, 5, load_cpu)
+        counted.send_signal(signal.SIGINT)
+        counted.wait()
+        json.dump(r, open(f"{profiles}/{name}-stat-load.json", "w"), indent=1)
         data = f"{WORK}/stacks.data"
         record = subprocess.Popen(["perf", "record", "-N", "-F", "999", "-m", "16M", "--call-graph", "dwarf,24576", "-o", data,
                                    "-p", ",".join(str(p) for p in s.pids())],
@@ -914,6 +922,27 @@ def main():
         shutil.copy(out, f"{profiles}/{name}-allocations.log")
         if name == "twinx":
             subprocess.run(f"nm -n {binaries[name]} | gzip > {profiles}/twinx-nm.gz", shell=True)
+
+    def ordered(q, name):
+        prefix, out = f"{WORK}/{name}", f"{profiles}/{name}-ordered.log"
+        write_prefix(prefix, q.get("files", ()), q.get("gzipped", False))
+        wrapper = f"{WORK}/ordered-{name}"
+        open(wrapper, "w").write(f'#!/bin/sh\nexec strace -f -r -s 400 -o {out} {binaries[name]} "$@"\n')
+        os.chmod(wrapper, 0o755)
+        s = start(wrapper, prefix, write_conf(name, q, prefix, len(server_cpu)), server_cpu, name)
+        s.wait()
+        request = f"GET {q['path']} HTTP/1.1\r\nHost: 127.0.0.1:{s.port}\r\n\r\n".encode()
+        with socket.create_connection(("127.0.0.1", s.port)) as c:
+            for i in range(12):
+                c.sendall(request)
+                c.recv(65536)
+                time.sleep(0.05)
+        for pid in s.children():
+            os.kill(pid, signal.SIGTERM)
+        try:
+            s.proc.wait(8)
+        except subprocess.TimeoutExpired:
+            s.stop()
 
     def syscalls(q, name):
         prefix, out = f"{WORK}/{name}", f"{profiles}/{name}-syscalls.tsv"
@@ -1036,6 +1065,11 @@ def main():
                     syscalls(q, name)
                 except Exception as e:
                     print(f"syscalls of {name}: {e!r}", flush=True)
+            for name in names:
+                try:
+                    ordered(q, name)
+                except Exception as e:
+                    print(f"ordered of {name}: {e!r}", flush=True)
             profile(q, kept or {"nginx": state["nginx"]}, run)
         sc["rounds"] = scenario_rounds
         sc["servers"] = {n: {**state[n], "median": median_of(runs[n]), "runs": runs[n]} for n in here_names}
