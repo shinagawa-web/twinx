@@ -100,7 +100,8 @@ use hash::{block_server_names, hash_error_first, level_hashes, numbers_and_maps,
 use location::nested;
 pub use location::same_locations;
 use log::{log_cache_params, log_escape, log_level};
-use main::{cpu_affinity, default_user, load_module, thread_pools, transparent, user};
+pub use main::{AFFINITY_FAILED, affinity_notice, cpu_affinity, worker_cpus};
+use main::{default_user, load_module, thread_pools, transparent, user};
 use proxy::proxy_pass_slashes;
 use ssl::{certified, small_ssl_buffer, verify_client};
 use stream::check_stream_variables;

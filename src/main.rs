@@ -604,11 +604,11 @@ fn worker(config: &Arc<conf::Config>, listeners: &[http::Listener], set: &sigset
 fn set_affinity(config: &conf::Config, cpus: &[usize]) {
     let mut mask: libc::cpu_set_t = unsafe { std::mem::zeroed() };
     for &c in cpus {
-        log(&config.notice_logs, "notice", &format!("sched_setaffinity(): using cpu #{c}"));
+        log(&config.notice_logs, "notice", &twinx_engine::conf::affinity_notice(c));
         unsafe { libc::CPU_SET(c, &mut mask) };
     }
     if unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mask) } == -1 {
-        alert(config, &format!("sched_setaffinity() failed {}", http::os_error(&std::io::Error::last_os_error())));
+        alert(config, &format!("{} {}", twinx_engine::conf::AFFINITY_FAILED, http::os_error(&std::io::Error::last_os_error())));
     }
 }
 

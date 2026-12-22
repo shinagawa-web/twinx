@@ -42,6 +42,19 @@ pub fn cpu_affinity(host: &dyn Host, d: &Directive) -> Result<(bool, Vec<Vec<usi
     Ok((auto, masks))
 }
 
+pub fn worker_cpus(affinity: Option<&(bool, Vec<Vec<usize>>)>, n: usize) -> Option<Vec<usize>> {
+    let (auto, masks) = affinity?;
+    let last = masks.last()?;
+    if !auto { return Some(masks.get(n).unwrap_or(last).clone()) }
+    (!last.is_empty()).then(|| vec![last[n % last.len()]])
+}
+
+pub const AFFINITY_FAILED: &str = "sched_setaffinity() failed";
+
+pub fn affinity_notice(cpu: usize) -> String {
+    format!("sched_setaffinity(): using cpu #{cpu}")
+}
+
 pub fn thread_pools(main: &[Directive]) -> Result<Vec<String>, String> {
     let mut names: Vec<String> = Vec::new();
     for d in main.iter().filter(|d| d.name == "thread_pool" && (2..=3).contains(&d.args.len())) {

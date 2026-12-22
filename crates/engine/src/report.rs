@@ -83,9 +83,19 @@ pub fn start(main: &[Directive], host: &dyn Host) -> Vec<String> {
     lines.push("start worker processes".to_string());
     let cached = main.iter().filter(|d| d.name == "http").flat_map(|d| d.block.iter().flatten()).any(|d| CACHE_PATHS.contains(&d.name.as_str()));
     let cache: &[&str] = if cached { &["cache manager process", "cache loader process"] } else { &[] };
-    let processes = std::iter::repeat_n("worker process", workers.min(MAX_PROCESSES)).chain(cache.iter().copied());
-    lines.extend(processes.take(MAX_PROCESSES).map(|name| format!("start {name} <pid>")));
+    let workers = workers.min(MAX_PROCESSES);
+    let affinity = main.iter().rfind(|d| d.name == "worker_cpu_affinity").and_then(|d| conf::cpu_affinity(host, d).ok());
+    for n in 0..workers {
+        lines.push("start worker process <pid>".to_string());
+        if let Some(cpus) = conf::worker_cpus(affinity.as_ref(), n) { lines.extend(affinity_lines(&cpus, host.cpus())) }
+    }
+    lines.extend(cache.iter().take(MAX_PROCESSES - workers).map(|name| format!("start {name} <pid>")));
     lines
+}
+
+fn affinity_lines(cpus: &[usize], present: usize) -> impl Iterator<Item = String> {
+    let failed = cpus.iter().all(|&c| c >= present).then(|| format!("{} (22: Invalid argument)", conf::AFFINITY_FAILED));
+    cpus.iter().map(|&c| conf::affinity_notice(c)).chain(failed)
 }
 
 fn reported(analysis: Analysis<(conf::Checked, Vec<String>)>, file: &Path) -> Report {
@@ -559,6 +569,42 @@ mod tests {
             let report = check(b"worker_processes auto;\nevents { }\n", Path::new("/c/t.conf"), &files, &Holding(&files, cpus));
             assert_eq!(report.start, started("1.30.6", cpus), "{cpus}");
         }
+    }
+
+    #[test]
+    fn the_start_list_names_the_cpus_of_each_worker() {
+        let files = Mem(Vec::new());
+        let start = |cpus: usize, text: &str| {
+            let report = check(format!("{text}\nevents {{ }}\n").as_bytes(), Path::new("/c/t.conf"), &files, &Holding(&files, cpus));
+            assert_eq!(report.error, None, "{text}");
+            report.start.into_iter().skip(3).map(|s| s.message).collect::<Vec<_>>()
+        };
+        let lines = |workers: &[(&[usize], bool)]| {
+            let mut lines = Vec::new();
+            for (cpus, failed) in workers {
+                lines.push("start worker process <pid>".to_string());
+                lines.extend(cpus.iter().map(|c| format!("sched_setaffinity(): using cpu #{c}")));
+                if *failed { lines.push("sched_setaffinity() failed (22: Invalid argument)".to_string()) }
+            }
+            lines
+        };
+        type Workers<'a> = &'a [(&'a [usize], bool)];
+        let cases: [(usize, &str, Workers); 12] = [
+            (2, "worker_processes auto;\nworker_cpu_affinity auto;", &[(&[0], false), (&[1], false)]),
+            (2, "worker_processes 3;\nworker_cpu_affinity auto;", &[(&[0], false), (&[1], false), (&[0], false)]),
+            (4, "worker_processes 3;\nworker_cpu_affinity auto 1010;", &[(&[1], false), (&[3], false), (&[1], false)]),
+            (2, "worker_processes 2;\nworker_cpu_affinity auto 1010;", &[(&[1], false), (&[3], true)]),
+            (2, "worker_cpu_affinity auto 00;", &[(&[], false)]),
+            (4, "worker_processes 2;\nworker_cpu_affinity 0101 1010;", &[(&[0, 2], false), (&[1, 3], false)]),
+            (2, "worker_processes 3;\nworker_cpu_affinity 01 10;", &[(&[0], false), (&[1], false), (&[1], false)]),
+            (2, "worker_cpu_affinity 0110;", &[(&[1, 2], false)]),
+            (2, "worker_cpu_affinity 1100;", &[(&[2, 3], true)]),
+            (2, "worker_cpu_affinity 00;", &[(&[], true)]),
+            (2, "worker_processes 0;\nworker_cpu_affinity 01;", &[]),
+            (2, "worker_processes 2;", &[(&[], false), (&[], false)]),
+        ];
+        for (cpus, text, workers) in cases { assert_eq!(start(cpus, text), lines(workers), "{cpus} {text}") }
+        assert_eq!(start(2, "master_process off;\nworker_cpu_affinity auto;"), Vec::<String>::new());
     }
 
     #[test]

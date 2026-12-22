@@ -51,9 +51,6 @@ impl ConfigMethods for Config {
     }
 
     fn worker_cpus(&self, n: usize) -> Option<Vec<usize>> {
-        let (auto, masks) = self.cpu_affinity.as_ref()?;
-        let last = masks.last()?;
-        if !auto { return Some(masks.get(n).unwrap_or(last).clone()) }
-        (!last.is_empty()).then(|| vec![last[n % last.len()]])
+        twinx_engine::conf::worker_cpus(self.cpu_affinity.as_ref(), n)
     }
 }
