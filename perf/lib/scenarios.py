@@ -56,6 +56,7 @@ CERT = "ssl_certificate /work/c.pem; ssl_certificate_key /work/k.pem; "
 H2 = CERT + "http2 on; keepalive_requests 1000000000; "
 OK2 = {"status": 200, "length": 3, "version": "2"}
 EC = "ssl_certificate /work/ec.pem; ssl_certificate_key /work/ec.key; "
+SAME = "ssl_ecdh_curve X25519; ssl_conf_command Ciphersuites TLS_AES_256_GCM_SHA384; "
 # What a browser sends.
 HEADERS = [f"{k}: {v}" for k, v in (
     ("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"),
@@ -345,6 +346,12 @@ SCENARIOS = [
          "accepts": SLOW_UPSTREAM, "expect": proxied(100)},
     ),
     *group("tls",
+        {"feature": "TLS", "name": "TLS, resumed, X25519 and AES-256", "tool": "s_time", "resumed": True, "path": "/return",
+         "listen": "ssl", "server": CERT + SAME + RETURN, "expect": OK},
+        {"feature": "TLS", "name": "TLS, ECDSA, X25519 and AES-256", "tool": "s_time", "path": "/return", "listen": "ssl",
+         "server": EC + SAME + RETURN, "expect": OK},
+        {"feature": "TLS", "name": "TLS, ECDSA, X25519 and AES-256, tickets off", "tool": "s_time", "path": "/return", "listen": "ssl",
+         "server": EC + SAME + "ssl_session_tickets off; " + RETURN, "expect": OK},
         {"feature": "TLS", "name": "TLS, return, 64 connections", "path": "/return", "listen": "ssl",
          "server": CERT + RETURN, "expect": OK},
         {"feature": "TLS", "name": "TLS, full handshakes", "tool": "s_time", "path": "/return", "listen": "ssl",

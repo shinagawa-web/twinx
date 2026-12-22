@@ -498,6 +498,7 @@ def s_time(port, q, seconds, load_cpu):
              for c in load_cpu]
     requests = bad = 0
     rps = 0.0
+    before = os.times()
     for proc in procs:
         try:
             out = proc.communicate(timeout=seconds + 60)[0]
@@ -515,7 +516,10 @@ def s_time(port, q, seconds, load_cpu):
         requests += n
         rps += n / max(1, int(took[2]))
         bad += max(0, n - resumed) if q.get("resumed") else resumed
-    return {"requests": requests, "rps": round(rps, 1), "socket_errors": 0, "bad_status": bad}
+    after = os.times()
+    client = after.children_user + after.children_system - before.children_user - before.children_system
+    return {"requests": requests, "rps": round(rps, 1), "socket_errors": 0, "bad_status": bad,
+            "client_cpu_percent_of_each": round(client / (after.elapsed - before.elapsed) / len(load_cpu) * 100, 1)}
 
 
 def websocket_load(port, q, seconds, load_cpu):
@@ -690,6 +694,28 @@ def median_of(runs):
     return out
 
 
+def negotiated(port, name, q):
+    if q.get("tool") != "s_time" or q.get("cert"):
+        return
+    sess = f"{WORK}/{name}.sess"
+    for kind, more in (("full", ["-sess_out", sess]), ("resumed", ["-sess_in", sess])):
+        r = subprocess.run(["openssl", "s_client", "-connect", f"127.0.0.1:{port}", "-ign_eof", "-msg", *more],
+                           input="GET /return HTTP/1.0\r\n\r\n", capture_output=True, text=True, timeout=20)
+        lines = (r.stdout + r.stderr).splitlines()
+        keep = [l.strip() for l in lines if re.search(r"^(New|Reused),|Temp Key|group:|Peer sign|signature type|SSL handshake has read|Protocol *:|lifetime hint", l.strip())]
+        messages = [re.sub(r"\s+", " ", l) for l in lines if re.match(r"(<<<|>>>)", l) and "RecordHeader" not in l and "Inner Content" not in l]
+        print(f"NEGOTIATED {q['name']} | {name} | {kind} | " + " ; ".join(dict.fromkeys(keep)), flush=True)
+        print(f"MESSAGES {q['name']} | {name} | {kind} | " + " ; ".join(messages), flush=True)
+
+
+def openssl_speed(cpu):
+    for c in (["openssl", "version", "-a"], ["sh", "-c", "/usr/sbin/nginx -V 2>&1; ldd /usr/sbin/nginx"],
+              ["taskset", "-c", cpu_list(cpu), "openssl", "speed", "-seconds", "1", "ecdsap256", "ecdhx25519", "rsa2048"],
+              ["taskset", "-c", cpu_list(cpu), "openssl", "speed", "-seconds", "1", "X25519MLKEM768", "ML-KEM-768"]):
+        r = subprocess.run(c, capture_output=True, text=True)
+        print("SPEED " + " ".join(c) + "\n" + r.stdout + r.stderr[-1500:], flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--twinx", required=True)
@@ -712,7 +738,7 @@ def main():
 
     binaries = {"nginx": args.nginx, "twinx": args.twinx}
     names = list(binaries)
-    kept_nginx = json.load(open(args.kept_nginx))["scenarios"] if args.kept_nginx else {}
+    kept_nginx = json.load(open(args.kept_nginx))["scenarios"] if False else {}
 
     def kept_of(q):
         """nginx's kept measurements of q, unless nginx was not measured in it or q has changed since."""
@@ -731,6 +757,7 @@ def main():
     if not wanted:
         raise SystemExit("no such scenario")
     certs.make(WORK)
+    openssl_speed(server_cpu)
     with open(f"{WORK}/body", "wb") as f:
         f.write(b"p" * POST_SIZE)
     backend_prefix = f"{WORK}/backend"
@@ -863,14 +890,14 @@ def main():
             r["died"] = True
         return r
 
-    def profile(q, kept, run):
+    def profile(q, kept, run, who):
         """Writes where twinx spends its CPU in a round of q, by symbol."""
         os.makedirs(profiles, exist_ok=True)
-        path = f"{profiles}/{re.sub(r'[^A-Za-z0-9_]+', '-', q['name']).strip('-')}.txt"
-        if "not_measured" in prepare(q, ["twinx"], kept)["twinx"]:
+        path = f"{profiles}/{re.sub(r'[^A-Za-z0-9_]+', '-', q['name']).strip('-')}-{who}.txt"
+        if "not_measured" in prepare(q, [who], kept)[who]:
             open(path, "w").write(f"# {q['name']}\nnot profiled: twinx did not answer as it should\n")
             return
-        s = servers["twinx"]
+        s = servers[who]
         if q["kind"] in ("load", "slow", "beside"):
             load(s.port, q, warmup, load_cpu)
         data = f"{WORK}/perf.data"
@@ -881,8 +908,8 @@ def main():
         run(s)
         record.send_signal(signal.SIGINT)
         recorded = record.communicate()[1]
-        stop("twinx")
-        report = subprocess.run(["perf", "report", "-i", data, "--stdio", "--no-children", "--sort", "sym",
+        stop(who)
+        report = subprocess.run(["perf", "report", "-i", data, "--stdio", "--no-children", "--sort", "dso,sym",
                                  "--percent-limit", "1"], capture_output=True, text=True)
         # Debian's perf leaves Rust's v0 symbols mangled.
         report.stdout = subprocess.run(["c++filt"], input=report.stdout, capture_output=True, text=True).stdout or report.stdout
@@ -925,6 +952,7 @@ def main():
             return res
 
         for r in range(scenario_rounds):
+            probe = r == 0
             # Started again for each round: what a process is like (where its memory lies,
             # say) holds for all of its rounds, and is not what the scenario is about.
             now = prepare(q, measuring, kept)
@@ -935,6 +963,8 @@ def main():
                 if name not in servers:
                     runs[name].append({"error": now[name]["not_measured"]})
             here = [n for n in measuring if n in servers]
+            for name in here if probe else ():
+                negotiated(PORTS[name], name, q)
             for name in here if q["kind"] in ("load", "slow", "beside") else ():
                 load(PORTS[name], q, warmup, load_cpu)
             # A different order each round, so no server is always measured first.
@@ -951,10 +981,13 @@ def main():
             if not measuring:
                 break
         if args.profile and "not_measured" not in state["twinx"]:
-            profile(q, kept or {"nginx": state["nginx"]}, run)
+            for who in names:
+                profile(q, kept or {"nginx": state["nginx"]}, run, who)
         sc["rounds"] = scenario_rounds
         sc["servers"] = {n: {**state[n], "median": median_of(runs[n]), "runs": runs[n]} for n in here_names}
         scenarios.append(sc)
+        print("MEDIANS " + q["name"] + " " + json.dumps({n: {k: v for k, v in sc["servers"][n]["median"].items() if "cpu" in k or k in ("rps", "bad_status", "user_seconds", "system_seconds")} for n in here_names}), flush=True)
+        print("ROUNDS " + q["name"] + " " + json.dumps({n: [x.get("rps") for x in runs[n]] for n in here_names}), flush=True)
         print(q["name"] + ": " + ", ".join(
             f"{n} " + (f"not measured ({state[n]['not_measured']})" if "not_measured" in state[n]
                        else f"{sc['servers'][n]['median'].get('rps')} rps") for n in here_names)
