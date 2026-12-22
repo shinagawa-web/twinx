@@ -1,0 +1,202 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        location / {
+            return 200 "returned";
+        }
+    }
+}
+'''
+
+[[request]]
+method = "CONNECT"
+path = "b:443"
+host = "b"
+
+[[request]]
+method = "CONNECT"
+path = "b:443"
+host = "b"
+headers = { "Content-Length" = "abc" }
+
+[[request]]
+method = "CONNECT"
+path = "b:443"
+host = "b"
+headers = { "Content-Length" = "-1" }
+
+[[request]]
+method = "CONNECT"
+path = "b:443"
+host = "b"
+headers = { "Content-Length" = "9223372036854775808" }
+
+[[request]]
+method = "CONNECT"
+path = "b:443"
+host = "b"
+headers = { "Content-Length" = "5", "content-length" = "5" }
+
+[[request]]
+method = "CONNECT"
+path = "b:443"
+host = "b"
+headers = { "Transfer-Encoding" = "gzip" }
+
+[[request]]
+method = "CONNECT"
+path = "b:443"
+host = "b"
+headers = { "Transfer-Encoding" = "chunked" }
+
+[[request]]
+method = "CONNECT"
+path = "b:443"
+host = "b"
+headers = { "Transfer-Encoding" = "chunked", "Content-Length" = "5" }
+
+[[request]]
+method = "CONNECT"
+path = "/"
+host = "b"
+
+[[request]]
+method = "CONNECT"
+path = "/"
+host = "b"
+headers = { "Content-Length" = "abc" }
+differs = ["1.18", "1.19", "1.20"]
+reason = "a CONNECT is not refused below 1.21, and explain does not read these headers for a method that is not refused"
+
+[[request]]
+method = "CONNECT"
+path = "/"
+host = "b"
+headers = { "Content-Length" = "-1" }
+differs = ["1.18", "1.19", "1.20"]
+reason = "a CONNECT is not refused below 1.21, and explain does not read these headers for a method that is not refused"
+
+[[request]]
+method = "CONNECT"
+path = "/"
+host = "b"
+headers = { "Content-Length" = "9223372036854775808" }
+differs = ["1.18", "1.19", "1.20"]
+reason = "a CONNECT is not refused below 1.21, and explain does not read these headers for a method that is not refused"
+
+[[request]]
+method = "CONNECT"
+path = "/"
+host = "b"
+headers = { "Content-Length" = "5", "content-length" = "5" }
+
+[[request]]
+method = "CONNECT"
+path = "/"
+host = "b"
+headers = { "Transfer-Encoding" = "gzip" }
+differs = ["1.18", "1.19", "1.20"]
+reason = "a CONNECT is not refused below 1.21, and explain does not read these headers for a method that is not refused"
+
+[[request]]
+method = "CONNECT"
+path = "/"
+host = "b"
+headers = { "Transfer-Encoding" = "chunked" }
+
+[[request]]
+method = "CONNECT"
+path = "/"
+host = "b"
+headers = { "Transfer-Encoding" = "chunked", "Content-Length" = "5" }
+
+[[request]]
+method = "TRACE"
+path = "/"
+host = "b"
+
+[[request]]
+method = "TRACE"
+path = "/"
+host = "b"
+headers = { "Content-Length" = "abc" }
+
+[[request]]
+method = "TRACE"
+path = "/"
+host = "b"
+headers = { "Content-Length" = "-1" }
+
+[[request]]
+method = "TRACE"
+path = "/"
+host = "b"
+headers = { "Content-Length" = "9223372036854775808" }
+
+[[request]]
+method = "TRACE"
+path = "/"
+host = "b"
+headers = { "Content-Length" = "5", "content-length" = "5" }
+
+[[request]]
+method = "TRACE"
+path = "/"
+host = "b"
+headers = { "Transfer-Encoding" = "gzip" }
+
+[[request]]
+method = "TRACE"
+path = "/"
+host = "b"
+headers = { "Transfer-Encoding" = "chunked" }
+
+[[request]]
+method = "TRACE"
+path = "/"
+host = "b"
+headers = { "Transfer-Encoding" = "chunked", "Content-Length" = "5" }
+
+[[request]]
+method = "CONNECT"
+path = "b:443"
+host = "b"
+version = "1.0"
+headers = { "Content-Length" = "abc" }
+
+[[request]]
+method = "CONNECT"
+path = "b:443"
+host = "b"
+version = "1.0"
+headers = { "Transfer-Encoding" = "gzip" }
+
+[[request]]
+method = "CONNECT"
+path = "b:443"
+host = "b"
+version = "1.0"
+headers = { "Transfer-Encoding" = "chunked" }
+
+[[request]]
+method = "TRACE"
+path = "/"
+host = "b"
+version = "1.0"
+headers = { "Content-Length" = "abc" }
+
+[[request]]
+method = "TRACE"
+path = "/"
+host = "b"
+version = "1.0"
+headers = { "Transfer-Encoding" = "gzip" }
+
+[[request]]
+method = "TRACE"
+path = "/"
+host = "b"
+version = "1.0"
+headers = { "Transfer-Encoding" = "chunked" }

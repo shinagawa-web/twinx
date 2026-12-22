@@ -411,7 +411,9 @@ pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>
     let server = found.as_ref().map_or_else(|| default, |f| f.0);
     if h3 && host.is_some() && !server.level.http3 { return Ok(Err(421)) }
     let tunnels = parsed == Err(405) && method == "CONNECT" && !h2 && server.allows_connect;
-    let parsed = if tunnels { crate::request::connect_allowed(&line, &headers) } else { parsed };
+    let parsed = if tunnels { crate::request::connect_allowed(&line, &headers) } else {
+        parsed.map_err(|status| crate::request::body_headers(&method, line.trim_end_matches(' ').rsplit(' ').next().unwrap_or_default(), &headers).err().unwrap_or(status))
+    };
     if let Err(status) = compared.and(parsed) { return Ok(Err(status)) }
     if http2 && !speaks(server) { return Ok(Err(421)) }
     if sni.is_some_and(|s| host.as_deref().unwrap_or("") != s) && server.level.ssl_verify_client > 0 { return Ok(Err(421)) }
@@ -1240,6 +1242,8 @@ mod tests {
         assert_eq!(to("tunnel:443", "HTTP/1.1", &[("Transfer-Encoding", "chunked")]), Err(400));
         assert_eq!(to("tunnel:443", "HTTP/1.0", &[]), Err(405));
         assert_eq!(to("plain:443", "HTTP/1.1", &[("Content-Length", "5")]), Err(405));
+        assert_eq!(to("plain:443", "HTTP/1.1", &[("Content-Length", "abc")]), Err(400));
+        assert_eq!(to("plain:443", "HTTP/1.1", &[("Transfer-Encoding", "gzip")]), Err(501));
     }
 
     #[test]
