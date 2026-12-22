@@ -1,0 +1,10 @@
+globals = 'worker_processes abc;'
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        nosuch on;
+    }
+}
+'''

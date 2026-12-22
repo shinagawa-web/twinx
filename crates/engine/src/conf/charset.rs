@@ -19,10 +19,14 @@ impl Builder<'_> {
                 self.obsolete.extend(super::filter::duplicate_types("text/html", block, i));
                 level.charset_types = Some(d.args.iter().map(|t| t.to_ascii_lowercase()).collect());
             }
-            "charset_map" => match crate::charset::map(&d.args, d.block.as_deref().unwrap_or_default(), &level.charset_maps) {
-                Err(e) if self.analysis && e.ends_with("is not implemented by twinx") => self.note(&d.at, e),
-                map => { let map = map.map_err(at)?; Arc::make_mut(&mut level.charset_maps).push(map); }
-            },
+            "charset_map" => {
+                let map = crate::charset::map(d, &level.charset_maps)?;
+                if map.utf8 {
+                    let what = "\"charset_map\" to \"utf-8\" is not implemented by twinx".to_string();
+                    if self.analysis { self.note(&d.at, what) } else { return Err(at(what)) }
+                }
+                Arc::make_mut(&mut level.charset_maps).push(map);
+            }
             _ => return Ok(false),
         }
         Ok(true)

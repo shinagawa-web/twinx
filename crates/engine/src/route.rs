@@ -65,10 +65,10 @@ pub fn limited<'a, K: Kind>(level: &'a LevelOf<K>, method: &str) -> Option<&'a L
 
 pub type Hit = (usize, Option<Spans>);
 
-pub type Test<'t> = &'t dyn Fn(usize, &Template) -> Option<bool>;
+pub type Test<'t> = &'t dyn Fn(usize, &Template, Option<&Hit>) -> Option<bool>;
 
 pub fn search<'a, K: Kind>(server: &'a ServerOf<K>, uri: &str, steps: &Steps) -> (Found<'a, K>, Option<usize>, Option<Hit>, Option<Failed>) {
-    search_with(server, uri, steps, &|_, _| Some(false))
+    search_with(server, uri, steps, &|_, _, _| Some(false))
 }
 
 pub fn search_with<'a, K: Kind>(server: &'a ServerOf<K>, uri: &str, steps: &Steps, test: Test) -> (Found<'a, K>, Option<usize>, Option<Hit>, Option<Failed>) {
@@ -111,7 +111,7 @@ impl Search<'_> {
         }
         for &i in inside {
             let Match::Predicate(t) = &locs[i].kind else { continue };
-            match (self.test)(i, t) {
+            match (self.test)(i, t, self.regex.as_ref()) {
                 Some(false) => continue,
                 Some(true) => {}
                 None => { self.failed = Some(Failed(format!("location \"{}\" could not be evaluated", locs[i].path))); return Ended::Error }
@@ -246,13 +246,13 @@ mod tests {
         let config = crate::nginx_version::with(version, || read("server {\nlisten 127.0.0.1:80;\nlocation / { }\nlocation ^~ /n/ { }\nlocation ~ \\.php$ { }\nlocation $arg_a { }\nlocation $arg_b { location /p/ { } }\n}"));
         let s = &config.servers[0];
         let names = |i: usize| s.locations[i].path.clone();
-        let found = |uri: &str, on: &[&str]| { let ((path, _, _), _, _, failed) = search_with(s, uri, &Default::default(), &|i, _| Some(on.contains(&names(i).as_str()))); (path.to_string(), failed.is_some()) };
+        let found = |uri: &str, on: &[&str]| { let ((path, _, _), _, _, failed) = search_with(s, uri, &Default::default(), &|i, _, _| Some(on.contains(&names(i).as_str()))); (path.to_string(), failed.is_some()) };
         assert_eq!(found("/x", &["$arg_a", "$arg_b"]), ("$arg_a".into(), false));
         assert_eq!(found("/p/x", &["$arg_b"]), ("/p/".into(), false));
         assert_eq!(found("/x", &[]), ("/".into(), false));
         assert_eq!(found("/n/x", &["$arg_a"]), ("/n/".into(), false));
         assert_eq!(found("/a.php", &["$arg_a"]), ("\\.php$".into(), false));
-        let ((_, _, _), _, _, failed) = search_with(s, "/x", &Default::default(), &|_, _| None);
+        let ((_, _, _), _, _, failed) = search_with(s, "/x", &Default::default(), &|_, _, _| None);
         assert!(failed.is_some());
     }
 

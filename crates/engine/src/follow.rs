@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+
 use crate::backtrack::Steps;
 use crate::conf::kind::Kind;
 use crate::conf::{LevelOf, Match, ServerOf};
@@ -23,19 +25,59 @@ pub fn located<K: Kind>(server: &ServerOf<K>, uri: &str, steps: &Steps) -> Resul
     let ((_, _, adds_slash), found, regex, failed) = route::search(server, uri, steps);
     if let Some(failed) = failed { return Err(failed) }
     let plain = Located { found, captures: None, adds_slash };
-    let Some((i, spans)) = regex else { return Ok(plain) };
-    let Match::Regex(re) = &server.locations[i].kind else { return Ok(plain) };
-    let subject = crate::vars::bytes(uri);
-    let Some(caps) = re.found(&subject, spans) else { return Ok(plain) };
+    let captures = regex.and_then(|hit| captured(server, uri, hit));
+    Ok(Located { captures, ..plain })
+}
+
+fn captured<K: Kind>(server: &ServerOf<K>, uri: &str, (i, spans): route::Hit) -> Option<Captures> {
+    let Match::Regex(re) = &server.locations[i].kind else { return None };
+    let subject = bytes(uri);
+    let caps = re.found(&subject, spans)?;
     let at = |i: usize| caps.get(i).to_vec();
     let mut captures: Captures = (0..caps.count()).map(|i| (i.to_string(), at(i))).collect();
     captures.extend(re.names().enumerate().filter_map(|(i, name)| Some((name?.to_string(), at(i)))));
-    Ok(Located { captures: Some(captures), ..plain })
+    Some(captures)
 }
 
-pub fn relocated<K: Kind>(server: &ServerOf<K>, env: &mut impl Env, steps: &Steps) -> Result<(Option<usize>, bool), Failed> {
-    let Located { found, captures, adds_slash } = located(server, &env.uri(), steps)?;
-    if let Some(captures) = captures { env.set_captures(captures) }
+#[derive(Default)]
+pub struct Predicates {
+    maps: Maps,
+    unscripted: bool,
+    pub unknown: Vec<usize>,
+}
+
+impl Predicates {
+    pub fn before(script: bool) -> Self {
+        Predicates { unscripted: script, ..Default::default() }
+    }
+
+    fn holds(&mut self, i: usize, t: &Template, env: &mut impl Env, steps: &Steps) -> bool {
+        let value = match &t.0[..] {
+            _ if self.unscripted => Value::Unknown,
+            [Part::Var(Var::Map(slot))] => slot.0.get().map_or(Value::Unknown, |map| mapped(map, env, &mut self.maps, true, steps)),
+            [Part::Var(Var::Unprovided(_))] => Value::Unknown,
+            [Part::Var(var)] => env.value(var),
+            _ => Value::Unknown,
+        };
+        if value == Value::Unknown && !self.unknown.contains(&i) { self.unknown.push(i) }
+        matches!(value, Value::Known(b) if !matches!(&b[..], b"" | b"0"))
+    }
+}
+
+pub fn relocated<K: Kind>(server: &ServerOf<K>, env: &mut impl Env, predicates: &mut Predicates, steps: &Steps) -> Result<(Option<usize>, bool), Failed> {
+    let uri = env.uri();
+    let state = RefCell::new((env, predicates, None));
+    let ((_, _, adds_slash), found, regex, failed) = route::search_with(server, &uri, steps, &|i, t, hit| {
+        let (env, predicates, set) = &mut *state.borrow_mut();
+        if let Some(hit) = hit.filter(|hit| *set != Some(hit.0)) {
+            *set = Some(hit.0);
+            if let Some(captures) = captured(server, &uri, hit.clone()) { env.set_captures(captures) }
+        }
+        Some(predicates.holds(i, t, *env, steps))
+    });
+    if let Some(failed) = failed { return Err(failed) }
+    let (env, _, set) = state.into_inner();
+    if let Some(captures) = regex.filter(|hit| set != Some(hit.0)).and_then(|hit| captured(server, &uri, hit)) { env.set_captures(captures) }
     Ok((found, adds_slash))
 }
 
@@ -66,6 +108,7 @@ pub struct Followed<'l, K: Kind> {
     pub status: Option<u16>,
     pub location: Option<String>,
     pub adds_slash: bool,
+    pub predicates: Predicates,
 }
 
 pub struct Going {
@@ -88,7 +131,7 @@ impl Default for Going {
 
 impl<'l, K: Kind> Followed<'l, K> {
     fn new(server: &'l ServerOf<K>) -> Self {
-        Followed { steps: Vec::new(), level: &server.level, answer: Answer::Status(500), status: None, location: None, adds_slash: false }
+        Followed { steps: Vec::new(), level: &server.level, answer: Answer::Status(500), status: None, location: None, adds_slash: false, predicates: Predicates::default() }
     }
 }
 
@@ -175,7 +218,7 @@ fn search<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, s
     loop {
         let (found, adds_slash) = match going.named.take() {
             Some(i) => (Some(i), false),
-            None => match relocated(server, env, steps) {
+            None => match relocated(server, env, &mut out.predicates, steps) {
                 Ok(found) => found,
                 Err(failed) => {
                     env.log("alert", &failed.0);
@@ -474,6 +517,44 @@ mod tests {
         };
         let answer = f.status.map_or(answer.clone(), |s| format!("{answer} as {s}")) + &f.location.map_or(String::new(), |l| format!(" to {l}"));
         (answer, steps, env)
+    }
+
+    fn at_1_31(server: &str, http: &str, target: &str) -> (String, Vec<String>) {
+        crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find("1.31").unwrap()), || {
+            let config = read(&format!("events {{ }}\nhttp {{\n{http}\nserver {{ listen 80; {server} }}\n}}"));
+            let mut env = Asked { method: "GET".into(), uri: target.split('?').next().unwrap().into(), target: target.into(), ..Asked::default() };
+            let f = follow(&config.servers[0], &mut env, &Steps::default());
+            let path = |i: usize| config.servers[0].locations[i].path.clone();
+            let Answer::Return(_, text) = f.answer else { panic!("{:?}", f.answer) };
+            (crate::script::render(text, &env).text, f.predicates.unknown.iter().map(|&i| path(i)).collect())
+        })
+    }
+
+    #[test]
+    fn a_predicate_location_is_taken_when_its_variable_is_neither_empty_nor_0() {
+        let server = "location / { return 200 root; } location $arg_a { return 200 a; } location $connection { return 200 c; } location $arg_b { return 200 b; }";
+        let at = |target: &str| at_1_31(server, "", target);
+        let unknown = vec!["$connection".to_string()];
+        assert_eq!(at("/x?a=1"), ("a".into(), vec![]));
+        assert_eq!(at("/x?a=00"), ("a".into(), vec![]));
+        assert_eq!(at("/x?a=0&b=1"), ("b".into(), unknown.clone()));
+        assert_eq!(at("/x?a="), ("root".into(), unknown));
+    }
+
+    #[test]
+    fn a_predicate_sees_what_the_server_script_set_and_the_captures_of_the_regex_around_it() {
+        let set = "set $p 0; if ($arg_a) { set $p 1; } location / { return 200 root; } location $p { return 200 p; }";
+        assert_eq!([at_1_31(set, "", "/?a=1"), at_1_31(set, "", "/")], [("p".into(), vec![]), ("root".into(), vec![])]);
+        let nested = "location ~ ^/r/(?<part>.*)$ { return 200 r; location $part { return 200 [$1]; } location $m { return 200 m[$1]; } }";
+        let map = "map $1 $m { \"\" 1; }";
+        assert_eq!([at_1_31(nested, map, "/r/v").0, at_1_31(nested, map, "/r/0").0, at_1_31(nested, map, "/r/").0], ["[v]", "r", "m[]"]);
+    }
+
+    #[test]
+    fn a_map_read_by_a_predicate_keeps_its_value_after_a_rewrite_unless_volatile() {
+        let server = "location / { return 200 root; } location $m { rewrite ^/a$ /b last; return 200 m; }";
+        assert_eq!(at_1_31(server, "map $uri $m { /a 1; }", "/a").0, "m");
+        assert_eq!(at_1_31(server, "map $uri $m { volatile; /a 1; }", "/a").0, "root");
     }
 
     #[test]

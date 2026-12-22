@@ -22,7 +22,8 @@ RETURN = re.compile(r'return\s+200\s+"([^"]*)"')
 NGINX_LOOP = (
     'for d in /cases/*/; do '
     'if [ -d "${d}root" ]; then cp -r --preserve=timestamps "${d}root/." /; fi; '
-    'nginx -t -c "${d}nginx.conf" $(cat "${d}args-$1" 2>/dev/null) > "${d}nginx-$1.out" 2>&1; '
+    'g=$(cat "${d}globals" 2>/dev/null); '
+    'nginx -t -c "${d}nginx.conf" $(cat "${d}args-$1" 2>/dev/null) ${g:+-g "$g"} > "${d}nginx-$1.out" 2>&1; '
     'echo $? > "${d}nginx-$1.rc"; '
     'done'
 )
@@ -48,7 +49,8 @@ for d in "$@"; do
   log="${d}start-$m.log"
   rm -f "$log" "${d}"*.sock
   if [ -d "${d}root" ]; then cp -r --preserve=timestamps "${d}root/." /; fi
-  nginx -c "${d}nginx.conf" $(cat "${d}args-$m" 2>/dev/null) -g "error_log $log notice;" >> "${d}start-$m.out" 2>&1 &
+  g=$(cat "${d}globals" 2>/dev/null)
+  nginx -c "${d}nginx.conf" $(cat "${d}args-$m" 2>/dev/null) -g "$g error_log $log notice;" >> "${d}start-$m.out" 2>&1 &
   launcher=$!
   how=timeout last=-1 still=0 seen=0 i=0
   while [ $i -lt 100 ]; do
@@ -71,10 +73,10 @@ for d in "$@"; do
     last=$size
   done
   echo $how > "${d}start-$m.wait"
-  nginx -c "${d}nginx.conf" -s stop > /dev/null 2>&1
+  nginx -c "${d}nginx.conf" ${g:+-g "$g"} -s stop > /dev/null 2>&1
   i=0
   while alive && [ $i -lt 100 ]; do sleep 0.05; i=$((i + 1)); done
-  wait $launcher 2>/dev/null
+  wait $launcher 2>/dev/null || :
 done
 '''
 STAMP = re.compile(r"^(?:\d{4}/\d\d/\d\d \d\d:\d\d:\d\d|nginx:) (\[\w+\]) (?:\d+#\d+: )?")
@@ -91,9 +93,9 @@ REPEATED = re.compile(r".* could not be resolved \(3: Host not found\)")
 HOST_INPUTS = "ulimit -Sn; nproc; id -u"
 RLIMIT = re.compile(r"getrlimit\(RLIMIT_NOFILE\): (\d+):")
 NGINX_VERSION = "nginx -V 2>&1; ldd \"$(command -v nginx)\" 2>&1 | grep -i -e pcre -e libc.so; dpkg-query -W libpcre2-8-0 libpcre3 2>&1; getent ahosts localhost 2>&1"
-CASE_KEYS = {"args", "binary", "conf", "connect", "differs", "docroot", "files", "gzip", "mtime", "reason", "request"}
+CASE_KEYS = {"args", "binary", "conf", "connect", "differs", "docroot", "files", "globals", "gzip", "mtime", "reason", "request"}
 ARGUMENT = re.compile(r"[\w./:-]+")
-REQUEST_KEYS = {"method", "path", "host", "headers", "version", "unix", "sni", "resumed_hostname", "differs", "reason"}
+REQUEST_KEYS = {"method", "path", "host", "headers", "bare", "version", "unix", "sni", "resumed_hostname", "differs", "reason"}
 CONNECT_KEYS = {"scheme", "address", "port", "tls", "preread", "sni", "send", "differs", "reason"}
 CONNECT_SCHEMES = {"stream", "mail"}
 NETWORK = "twinx-minors"
@@ -214,6 +216,8 @@ def load(path):
     for minor, given in data.get("args", {}).items():
         if not re.fullmatch(r"1\.\d+", minor) or not isinstance(given, list) or not given or not all(isinstance(a, str) and ARGUMENT.fullmatch(a) for a in given):
             sys.exit(f"{path.name}: args {minor} must map a minor to a list of nginx arguments, each made of letters, digits and _ . / : -")
+    if "globals" in data and not (isinstance(data["globals"], str) and data["globals"].strip() and "request" not in data and "connect" not in data):
+        sys.exit(f"{path.name}: globals must be the non-empty text for nginx -g, on a case without request or connect")
     for name in [*data.get("files", {}), *data.get("binary", {}), *data.get("gzip", {})]:
         if not name.startswith("/") or name in CERTS:
             sys.exit(f"{path.name}: file {name} must be an absolute path other than {sorted(CERTS)}")
@@ -230,6 +234,8 @@ def load(path):
             sys.exit(f"{path.name}: a request needs path, may have {sorted(REQUEST_KEYS - {'path'})}; unknown keys {sorted(unknown)}")
         if "unix" in r and not (isinstance(r["unix"], str) and r["unix"].endswith(".sock") and "/" not in r["unix"]):
             sys.exit(f"{path.name}: unix must be a socket file name ending in .sock, made in the case directory")
+        if "bare" in r and not (isinstance(r["bare"], list) and all(isinstance(n, str) and n and ":" not in n for n in r["bare"]) and r.get("version") not in ("2", "3")):
+            sys.exit(f"{path.name}: bare must be a list of header lines without a colon, on a request without version 2 or 3")
         if "sni" in r and not (isinstance(r["sni"], str) and r["sni"] and "unix" not in r and r.get("version") != "2") and not (r["sni"] is False and r.get("version") == "3"):
             sys.exit(f"{path.name}: sni must be a non-empty server name, on a request without unix or version 2, or false on version 3 for a handshake without a server name")
         if "resumed_hostname" in r and not (isinstance(r["resumed_hostname"], str) and r["resumed_hostname"] and "sni" in r and r.get("version") != "3"):
@@ -266,6 +272,11 @@ def write_args(work, name, data):
         (work / f"{name}.{minor}.args").write_text("".join(f"{a}\n" for a in given))
 
 
+def write_globals(work, name, data):
+    if "globals" in data:
+        (work / f"{name}.globals").write_text(data["globals"])
+
+
 def case_files(name, data, certs):
     files = {f"/cases/{name}/nginx.conf": data["conf"], **certs, **data.get("files", {})}
     for path, hexed in data.get("binary", {}).items():
@@ -286,6 +297,7 @@ def request_bytes(r):
     if r.get("host", "localhost") is not False:
         head += f"Host: {r.get('host', 'localhost')}\r\n"
     head += "".join(f"{n}: {v}\r\n" for n, v in r.get("headers", {}).items())
+    head += "".join(f"{n}\r\n" for n in r.get("bare", []))
     return (head + "Connection: close\r\n\r\n").encode("utf-8", "surrogateescape")
 
 
@@ -463,7 +475,7 @@ def request_json(name, r, docroot=None):
         authority = {} if host is False else {"authority": host}
         return json.dumps({**files, "scheme": "http", "host": ADDR, "port": 8080, **authority, "method": r.get("method", "GET"), "path": r["path"],
                            "headers": r.get("headers", {}), "version": "HTTP/2.0", "host_header": host is not False})
-    headers = {**({} if host is False else {"Host": host}), **r.get("headers", {}), "Connection": "close"}
+    headers = {**({} if host is False else {"Host": host}), **r.get("headers", {}), "Connection": "close", **dict.fromkeys(r.get("bare", []))}
     unix = {"unix": f"/cases/{name}/{r['unix']}"} if "unix" in r else {}
     return json.dumps({**files, "scheme": "https" if "sni" in r else "http", "host": ADDR, "port": 8080, **unix, "method": r.get("method", "GET"), "path": r["path"], "headers": headers,
                        "version": "HTTP/" + r.get("version", "1.1"), "host_header": host is not False, **{key: r[key] for key in ("sni", "resumed_hostname") if key in r}})
@@ -772,7 +784,7 @@ def mail_answer(answer, conf):
 
 
 def request_label(name, i, r):
-    return f"{name} request {i + 1} ({r.get('method', 'GET')} {r['path']!r} HTTP/{r.get('version', '1.1')} Host {r.get('host', 'localhost')!r}{' on unix:' + r['unix'] if 'unix' in r else ''}{(' over TLS with SNI ' + repr(r['sni']) if r['sni'] else ' without SNI') if 'sni' in r else ''}{' resuming a session of ' + repr(r['resumed_hostname']) if 'resumed_hostname' in r else ''})"
+    return f"{name} request {i + 1} ({r.get('method', 'GET')} {r['path']!r} HTTP/{r.get('version', '1.1')} Host {r.get('host', 'localhost')!r}{' with lines ' + repr(r['bare']) if 'bare' in r else ''}{' on unix:' + r['unix'] if 'unix' in r else ''}{(' over TLS with SNI ' + repr(r['sni']) if r['sni'] else ' without SNI') if 'sni' in r else ''}{' resuming a session of ' + repr(r['resumed_hostname']) if 'resumed_hostname' in r else ''})"
 
 
 def connect_label(name, i, c):
@@ -825,6 +837,9 @@ def main():
         for minor, given in data.get("args", {}).items():
             (d / f"args-{minor}").write_text("".join(f"{a}\n" for a in given))
         write_args(work, name, data)
+        write_globals(work, name, data)
+        if "globals" in data:
+            (d / "globals").write_text(data["globals"])
         (work / f"{name}.json").write_text(json.dumps(files))
         for i, r in enumerate(data.get("request", [])):
             (work / f"{name}.request{i}.json").write_text(request_json(name, r, docroot_files(data.get("docroot", {}))))

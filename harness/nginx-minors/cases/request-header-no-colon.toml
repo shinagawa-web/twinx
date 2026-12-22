@@ -1,0 +1,36 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        location / {
+            return 200 "root";
+        }
+    }
+}
+'''
+
+[[request]]
+path = "/"
+bare = ["X-Bare"]
+
+[[request]]
+path = "/"
+host = false
+bare = ["Host"]
+
+[[request]]
+path = "/"
+bare = ["X Bare"]
+
+[[request]]
+path = "/"
+headers = { "X Y" = "1" }
+
+[[request]]
+path = "/"
+headers = { " X" = "1" }
+
+[[request]]
+path = "/"
+headers = { "" = "1" }

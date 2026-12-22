@@ -213,6 +213,7 @@ pub fn head(ask: &Ask) -> String {
     let mut head = format!("{method} {target} {version}\r\n");
     if ask.host_header && !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("host")) { head += &format!("Host: {authority}\r\n") }
     headers.iter().for_each(|(n, v)| head += &format!("{n}: {v}\r\n"));
+    ask.bare.iter().for_each(|n| head += &format!("{n}\r\n"));
     head + "\r\n"
 }
 
@@ -234,6 +235,7 @@ pub struct Ask {
     pub port: u16,
     pub target: String,
     pub headers: Vec<(String, String)>,
+    pub bare: Vec<String>,
     pub version: String,
     pub host_header: bool,
     pub unix: Option<String>,
@@ -361,21 +363,21 @@ pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>
     if let Err(status) = compared.and(parsed) { return Ok(Err(status)) }
     if http2 && !speaks(server) { return Ok(Err(421)) }
     if sni.is_some_and(|s| host.as_deref().unwrap_or("") != s) && server.level.ssl_verify_client > 0 { return Ok(Err(421)) }
-    let tried = std::cell::RefCell::new(Vec::new());
-    let ((_, _, adds_slash), found_location, _, failed) = route::search_with(server, &uri, &steps, &|i, _| { tried.borrow_mut().push(i); Some(false) });
-    if failed.is_some() { return Ok(Err(500)) }
-    let predicates = tried.into_inner().into_iter().map(|i| &server.locations[i]).collect();
-    let location = found_location.map(|i| &server.locations[i]);
-    let level = location.map_or(&server.level, |l| route::limited(&l.level, &method).unwrap_or(&l.level));
-    let status = location.filter(|l| l.level.internal && server.level.script.is_empty()).map(|_| 404);
     let mut asked = crate::script::Asked {
         method: method.clone(), uri: uri.clone(), target, line, headers, host,
+        https: h3 || config.servers.iter().any(|s| s.ssl.contains(on)),
         server_name: server.names.first().map(name).unwrap_or_default(), server_port: ask.port, files: ask.files.clone(),
         nginx_version: crate::nginx_version::chosen().tag.trim_start_matches("release-").to_string(),
         ..Default::default()
     };
     let (named, captures) = found.map(|(_, name, captures)| (name, captures)).unzip();
     crate::script::Env::set_captures(&mut asked, captures.unwrap_or_default().into_iter().map(|(n, v)| (n, crate::vars::bytes(&v))).collect());
+    let mut tried = crate::follow::Predicates::before(!server.level.script.is_empty());
+    let Ok((found_location, adds_slash)) = crate::follow::relocated(server, &mut asked.clone(), &mut tried, &steps) else { return Ok(Err(500)) };
+    let predicates = tried.unknown.into_iter().map(|i| &server.locations[i]).collect();
+    let location = found_location.map(|i| &server.locations[i]);
+    let level = location.map_or(&server.level, |l| route::limited(&l.level, &method).unwrap_or(&l.level));
+    let status = location.filter(|l| l.level.internal && server.level.script.is_empty()).map(|_| 404);
     Ok(Ok(Chosen { on, server, named, location, level, adds_slash, uri, predicates, status, asked }))
 }
 
@@ -662,7 +664,7 @@ mod tests {
     }
 
     fn ask(host: &str, method: &str, target: &str) -> Ask {
-        Ask { method: method.into(), host: host.into(), authority: host.into(), port: 80, target: target.into(), headers: Vec::new(), version: "HTTP/1.1".into(), host_header: true, unix: None, files: None, sni: None, resumed_hostname: None }
+        Ask { method: method.into(), host: host.into(), authority: host.into(), port: 80, target: target.into(), headers: Vec::new(), bare: Vec::new(), version: "HTTP/1.1".into(), host_header: true, unix: None, files: None, sni: None, resumed_hostname: None }
     }
 
     #[test]
@@ -1088,6 +1090,12 @@ mod tests {
         assert_eq!(chosen("1.31", "/n/x"), (Some("prefix_no_regex"), Vec::new()));
         assert_eq!(chosen("1.31", "/a.php"), (Some("regex"), Vec::new()));
         assert_eq!(chosen("1.30", "/x"), (Some("prefix"), Vec::new()));
+        let http = "server { listen 80; listen 443 ssl; ssl_certificate c; ssl_certificate_key k; location / { } location $connection { } location $arg_q { } location $https { } }";
+        let chosen = |port: u16, target: &str| crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find("1.31").unwrap()), || { let a = accepted(http); let c = choose(&a.config, &Ask { port, ..ask("a", "GET", target) }).unwrap().ok().unwrap(); (c.location.unwrap().path.clone(), c.not_evaluated().into_iter().map(|s| s.value).filter(|v| v.starts_with('$')).collect::<Vec<_>>()) });
+        let unknown = vec!["$connection".to_string()];
+        assert_eq!(chosen(80, "/x"), ("/".into(), unknown.clone()));
+        assert_eq!(chosen(80, "/x?q=1"), ("$arg_q".into(), unknown.clone()));
+        assert_eq!(chosen(443, "/x"), ("$https".into(), unknown));
     }
 
     #[test]

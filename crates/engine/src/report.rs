@@ -2,7 +2,7 @@ use std::path::Path;
 
 use crate::browser::REFUSED_SILENTLY;
 use crate::conf;
-use crate::config::{Directive, Files, Note, NoteKind, Notes, Unread, read_noting};
+use crate::config::{Directive, Files, Note, NoteKind, Notes, Unread, read_noting, read_parameter};
 use crate::directive_checks::{nginx_command, nginx_has};
 use crate::host::Host;
 use crate::nginx_directives::Context;
@@ -57,7 +57,11 @@ pub struct Analysis<T> {
 }
 
 pub fn check(text: &[u8], file: &Path, files: &impl Files, host: &dyn Host) -> Report {
-    reported(analyze(text, file, files, host, |main, dir, host, notes| starting(conf::check(main, dir, host, notes), main, host)), file)
+    check_given("", text, file, files, host)
+}
+
+pub fn check_given(globals: &str, text: &[u8], file: &Path, files: &impl Files, host: &dyn Host) -> Report {
+    reported(analyze_given(globals, text, file, files, host, |main, dir, host, notes| starting(conf::check(main, dir, host, notes), main, host)), file)
 }
 
 pub fn check_loading(text: &[u8], file: &Path, files: &impl Files, host: &dyn Host, tls: conf::journal::TlsLoader<'_>) -> Report {
@@ -194,18 +198,29 @@ fn refuses(note: &Note) -> bool {
 }
 
 pub fn analyze<T>(text: &[u8], file: &Path, files: &impl Files, host: &dyn Host, read: impl FnOnce(&[Directive], &Path, &dyn Host, Vec<Note>) -> (Result<T, Refused>, Vec<Note>)) -> Analysis<T> {
+    analyze_given("", text, file, files, host, read)
+}
+
+pub fn analyze_given<T>(globals: &str, text: &[u8], file: &Path, files: &impl Files, host: &dyn Host, read: impl FnOnce(&[Directive], &Path, &dyn Host, Vec<Note>) -> (Result<T, Refused>, Vec<Note>)) -> Analysis<T> {
     let dir = file.parent().unwrap_or(Path::new(""));
+    let (globals, error) = read_parameter(globals, dir, files);
+    if let Some(e) = error {
+        let mut warnings = Vec::new();
+        let e = crate::check::refusal_noting(&globals.directives, Context::Main, &mut warnings).unwrap_or(e);
+        return Analysis { included: 0, wrapped: None, answer: Err(e.into()), notes: Vec::new(), warnings }
+    }
+    let after_globals = |main: Vec<Directive>| globals.directives.iter().cloned().chain(main).collect::<Vec<_>>();
     let mut notes = Notes::taking();
     let parsed = match read_noting(text, file, dir, files, &mut notes) {
         Ok(p) => p,
         Err(e) => {
             let (read, _) = crate::config::read_up_to_error(text, file, dir, files);
             let mut warnings = Vec::new();
-            let e = wrapping(&read.directives).map_or_else(|| crate::check::refusal_noting(&read.directives, Context::Main, &mut warnings), |_| None).unwrap_or(e);
+            let e = wrapping(&read.directives).map_or_else(|| crate::check::refusal_noting(&after_globals(read.directives.clone()), Context::Main, &mut warnings), |_| None).unwrap_or(e);
             return Analysis { included: 0, wrapped: None, answer: Err(e.into()), notes: notes.into_vec(), warnings }
         }
     };
-    let included = parsed.read.len();
+    let included = globals.read.len() + parsed.read.len();
     let warnings = parsed.warnings;
     let mut main = parsed.directives;
     let wrapped = wrapping(&main);
@@ -218,6 +233,7 @@ pub fn analyze<T>(text: &[u8], file: &Path, files: &impl Files, host: &dyn Host,
             None => main.push(block("events", Vec::new())),
         }
     }
+    let main = after_globals(main);
     let mut notes = notes.into_vec();
     let partial: &[Context] = match wrapped {
         Some("server") => &[Context::Http, Context::HttpServer],

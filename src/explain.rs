@@ -320,7 +320,7 @@ pub fn explain(Accepted { config, passes, .. }: &Accepted, ask: &Ask) -> Result<
     let on = twinx_engine::explain::listen(config, host, port, None)?;
     let names = crate::vars::Names { user: config.user_variables.clone(), captures: config.capture_variables.clone(), ..Default::default() };
     let head = twinx_engine::explain::head(&twinx_engine::explain::Ask {
-        method: ask.method.clone(), host: host.into(), authority: authority.into(), port, target, headers: ask.headers.clone(), version: "HTTP/1.1".into(), host_header: true, unix: None, files: None, sni: None, resumed_hostname: None,
+        method: ask.method.clone(), host: host.into(), authority: authority.into(), port, target, headers: ask.headers.clone(), bare: Vec::new(), version: "HTTP/1.1".into(), host_header: true, unix: None, files: None, sni: None, resumed_hostname: None,
     });
     let (server, location, mut r) = crate::http::route(config, on, crate::unix::of(on), &head).map_err(|status| format!("the request is answered with status {status}"))?;
     if config.servers.iter().any(|s| s.ssl.contains(on)) { r.ssl = Some(Default::default()) }
