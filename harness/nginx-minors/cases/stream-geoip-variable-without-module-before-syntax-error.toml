@@ -1,0 +1,10 @@
+conf = '''
+events { }
+stream {
+    server {
+        listen 8080;
+        return $geoip_city;
+    }
+}
+error_log "a;
+'''

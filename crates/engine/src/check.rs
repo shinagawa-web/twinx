@@ -51,7 +51,7 @@ fn refusal_in(block: &[Directive], ctx: Context, defaults: &mut Vec<(String, usi
             warnings_at(block, i, ctx, warnings);
             let inner = d.block.as_deref().filter(|_| !DATA_BLOCKS.contains(&d.name.as_str()))?;
             refusal_in(inner, inner_context(ctx, &d.name)?, defaults, ends, warnings)
-        }).or_else(|| at_block_end(d, ctx).filter(|_| ends))
+        }).or_else(|| at_block_end(&block[..i], d, ctx).filter(|_| ends))
     })
 }
 
@@ -91,14 +91,14 @@ fn warnings_at(block: &[Directive], i: usize, ctx: Context, warnings: &mut Vec<S
     }
 }
 
-fn at_block_end(d: &Directive, ctx: Context) -> Option<String> {
+fn at_block_end(before: &[Directive], d: &Directive, ctx: Context) -> Option<String> {
     let block = d.block.as_deref().filter(|_| ctx == Context::Main && !d.end.is_empty())?;
     match d.name.as_str() {
         "http" => merge_error(block).map(|e| format!("{e} in {}", d.end))
             .or_else(|| servers(block).find_map(|s| same_locations(s.block.as_deref()?).err()))
             .or_else(|| uncertified(block))
-            .or_else(|| crate::unknown_variable::in_http(block)),
-        "stream" => at_stream_end(block).or_else(|| crate::unknown_variable::in_stream(block)),
+            .or_else(|| crate::unknown_variable::in_http(before, block)),
+        "stream" => at_stream_end(block).or_else(|| crate::unknown_variable::in_stream(before, block)),
         "mail" => at_mail_end(block),
         _ => None,
     }
@@ -215,7 +215,8 @@ fn bad_value(before: &[Directive], d: &Directive, ctx: Context) -> Option<String
         "server_tokens" => among(&["off", "on", "build"]),
         "if_modified_since" => among(&["off", "exact", "before"]),
         "lingering_close" => among(&["off", "on", "always"]),
-        "limit_rate" | "limit_rate_after" => unresolved(a).and_then(|t| crate::units::size_template(a, t)).err().map(refused),
+        "proxy_limit_rate" | "fastcgi_limit_rate" | "uwsgi_limit_rate" | "scgi_limit_rate" if crate::nginx_version::before("1.27") => invalid(size(a).is_ok()),
+        "limit_rate" | "limit_rate_after" | "proxy_limit_rate" | "fastcgi_limit_rate" | "uwsgi_limit_rate" | "scgi_limit_rate" => unresolved(a).and_then(|t| crate::units::size_template(a, t)).err().map(refused),
         "expires" => crate::conf::http::expires(&d.args, unresolved).err().map(refused),
         "disable_symlinks" => crate::conf::http::disable_symlinks(&d.args, unresolved).err().map(refused),
         "large_client_header_buffers" | "client_header_buffer_size" | "connection_pool_size" => crate::units::header_buffers(d).err().map(refused),

@@ -1,0 +1,11 @@
+conf = '''
+events { }
+http {
+    ssl_certificate_key $y;
+    server {
+        listen 8443 ssl;
+        ssl_certificate $uri;
+    }
+}
+error_log "a;
+'''

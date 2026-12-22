@@ -1,0 +1,18 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        proxy_set_header A $h;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+    }
+    server {
+        listen 8444 ssl;
+        ssl_certificate $x;
+        ssl_certificate_key $y;
+        return 200 $uri;
+    }
+}
+error_log "a;
+'''

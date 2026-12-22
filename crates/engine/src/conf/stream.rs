@@ -2,13 +2,17 @@ use super::*;
 use crate::nginx_version::{before, since};
 
 pub fn check_stream_variables(block: &[Directive]) -> Result<(), String> {
+    check_stream_variables_with(block, |name| crate::vars::nginx_has(name, "stream"))
+}
+
+pub fn check_stream_variables_with(block: &[Directive], builtin: impl Fn(&str) -> bool) -> Result<(), String> {
     let mut defined = Vec::new();
     stream_defined(block, &mut defined);
     let mut used = Vec::new();
     stream_used(block, &mut used)?;
     for (name, at) in used {
         let lower = name.to_ascii_lowercase();
-        if !crate::vars::nginx_has(&lower, "stream") && !defined.contains(&lower) {
+        if !builtin(&lower) && !defined.contains(&lower) {
             return Err(format!("unknown \"{lower}\" variable in {at}"));
         }
     }

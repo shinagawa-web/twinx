@@ -3,6 +3,17 @@ use crate::config::Directive;
 const FLAGS: [&str; 2] = ["image_filter_transparency", "image_filter_interlace"];
 const QUALITIES: [&str; 2] = ["image_filter_jpeg_quality", "image_filter_webp_quality"];
 
+pub fn takes(args: &[String]) -> bool {
+    let positive = |v: &str| v == "-" || v.bytes().all(|b| b.is_ascii_digit()) && v.parse::<i64>().is_ok_and(|n| n > 0);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args[..] {
+        ["off" | "test" | "size"] => true,
+        ["rotate", angle] => angle.contains('$') || positive(angle) && ["90", "180", "270"].contains(&angle.trim_start_matches('0')),
+        ["resize" | "crop", width, height] => [width, height].iter().all(|v| v.contains('$') || positive(v)),
+        _ => false,
+    }
+}
+
 pub fn refuse(block: &[Directive], i: usize) -> Result<(), String> {
     let d = &block[i];
     let name = d.name.as_str();

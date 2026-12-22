@@ -1,0 +1,11 @@
+conf = '''
+load_module modules/ngx_http_xslt_filter_module.so;
+events { }
+http {
+    server {
+        listen 8080;
+        xslt_param a $x;
+    }
+}
+error_log "a;
+'''

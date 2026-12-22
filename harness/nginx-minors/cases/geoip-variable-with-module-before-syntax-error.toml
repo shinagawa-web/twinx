@@ -1,0 +1,11 @@
+conf = '''
+load_module modules/ngx_http_geoip_module.so;
+events { }
+http {
+    server {
+        listen 8080;
+        return 200 $geoip_city;
+    }
+}
+error_log "a;
+'''
