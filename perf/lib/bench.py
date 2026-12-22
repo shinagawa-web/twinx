@@ -888,6 +888,33 @@ def main():
                        f" | gzip > {profiles}/{name}-stacks.gz", shell=True, timeout=240)
         os.remove(data)
 
+    def allocations(q, name):
+        prefix, flag, out = f"{WORK}/{name}", f"{WORK}/flag-{name}", f"{WORK}/allocations-{name}"
+        write_prefix(prefix, q.get("files", ()), q.get("gzipped", False))
+        open(flag, "wb").write(b"\0")
+        wrapper = f"{WORK}/counted-{name}"
+        env = f"LD_PRELOAD=/perf/count.so COUNT_FLAG={flag} COUNT_OUT={out}"
+        open(wrapper, "w").write(f'#!/bin/sh\nexec env {env} {binaries[name]} "$@"\n')
+        os.chmod(wrapper, 0o755)
+        s = start(wrapper, prefix, write_conf(name, q, prefix, len(server_cpu)), server_cpu, name)
+        s.wait()
+        request = f"GET {q['path']} HTTP/1.1\r\nHost: 127.0.0.1:{s.port}\r\n\r\n".encode()
+        with socket.create_connection(("127.0.0.1", s.port)) as c:
+            for i in range(300):
+                if i == 100:
+                    time.sleep(0.2)
+                    with open(flag, "r+b") as f:
+                        f.write(b"\1")
+                c.sendall(request)
+                c.recv(65536)
+            time.sleep(0.05)
+            with open(flag, "r+b") as f:
+                f.write(b"\0")
+        s.stop()
+        shutil.copy(out, f"{profiles}/{name}-allocations.log")
+        if name == "twinx":
+            subprocess.run(f"nm -n {binaries[name]} | gzip > {profiles}/twinx-nm.gz", shell=True)
+
     def syscalls(q, name):
         prefix, out = f"{WORK}/{name}", f"{profiles}/{name}-syscalls.tsv"
         write_prefix(prefix, q.get("files", ()), q.get("gzipped", False))
@@ -999,6 +1026,11 @@ def main():
                     stacks(q, name)
                 except Exception as e:
                     print(f"stacks of {name}: {e!r}", flush=True)
+            for name in names:
+                try:
+                    allocations(q, name)
+                except Exception as e:
+                    print(f"allocations of {name}: {e!r}", flush=True)
             for name in names:
                 try:
                     syscalls(q, name)
