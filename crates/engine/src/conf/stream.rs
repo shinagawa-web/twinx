@@ -474,6 +474,10 @@ fn stream_tls_conflict(tls: &StreamTls, host: &dyn Host) -> Option<(ssl::Conflic
     (tls.stapling.0 && tls.compress).then(|| (ssl::Conflict::Stapling, "\"ssl_stapling\" is incompatible with \"ssl_certificate_compression\"".into()))
 }
 
+fn access_written(block: &[Directive]) -> Vec<(&'static str, Written)> {
+    block.iter().flat_map(|d| ["allow", "deny"].into_iter().filter(|n| d.name == *n).flat_map(|n| all_written(core::slice::from_ref(d), n))).collect()
+}
+
 #[derive(Debug)]
 pub struct StreamRead {
     pub server: StreamServer,
@@ -481,6 +485,7 @@ pub struct StreamRead {
     pub at: String,
     pub names: Vec<ServerName>,
     pub written: Vec<(&'static str, Written)>,
+    pub rules: Vec<(&'static str, Written)>,
 }
 
 pub fn stream_server(host: &dyn Host, d: &Directive, defaults: &HashSet<(Socket, bool)>, listened: &mut HashMap<(Socket, bool), crate::listen::Listened>, obsolete: &mut Vec<String>, ignored: &mut Vec<String>, analysis: bool) -> Result<StreamServer, String> {
@@ -876,7 +881,8 @@ impl Builder<'_> {
             let mut written = all_written(inner, "listen");
             written.extend(last_written([block, inner], "ssl_preread"));
             written.extend(["proxy_pass", "pass", "return"].into_iter().flat_map(|name| all_written(inner, name)));
-            servers.push(StreamRead { server: plain, level, at: d.at.clone(), names, written });
+            let rules = [inner, block].into_iter().map(access_written).find(|r| !r.is_empty()).unwrap_or_default();
+            servers.push(StreamRead { server: plain, level, at: d.at.clone(), names, written, rules });
             ats.push(&d.at);
         }
         self.later = Later::default();

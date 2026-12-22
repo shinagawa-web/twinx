@@ -1010,20 +1010,25 @@ fn stream_json(accepted: &conf::Accepted, to: &Connect, notes: &[Note], unread: 
         Err(e) => return answer(Some(&Said { message: e, at: None }), notes, None, None, NOTHING, &[], UNFOLLOWED, unread),
     };
     let addresses = to.unix.is_none() && servers.iter().flat_map(|s| stream_listen(s, to)).any(|a| a.is_stand_in() && a != c.on && matches!(a, Socket::Inet(a) if a.port() == to.port));
-    if c.rejects { return answer(None, notes, Some("unrecognized_name"), None, NOTHING, &[], UNFOLLOWED, unread || addresses) }
+    if c.rejects {
+        let open = c.unevaluated_access();
+        return answer(None, notes, Some("unrecognized_name"), None, NOTHING, &open, UNFOLLOWED, unread || addresses || !open.is_empty())
+    }
     let chosen = connected_json(&c.server.at, c.on, c.server_reason(), c.named, c.default_at, &c.settings());
     let passed = match explain::follow_pass(accepted, c, to) {
         Ok(p) => p,
         Err(e) => return answer(Some(&Said { message: e, at: None }), notes, None, None, NOTHING, &[], UNFOLLOWED, unread),
     };
     let (open, text, handshake) = match &passed.last {
-        Taken::Stream(c) if c.rejects => (Vec::new(), None, Some("unrecognized_name")),
+        Taken::Stream(c) if c.access == explain::Access::Denied => (Vec::new(), Some(String::new()), None),
+        Taken::Stream(c) if c.rejects => (c.unevaluated_access(), None, Some("unrecognized_name")),
         Taken::Stream(c) => (c.not_evaluated(accepted, to), c.text(&accepted.stream_maps), None),
         Taken::Closed(_) => (Vec::new(), Some(String::new()), None),
         Taken::Http(..) | Taken::Mail(_) => (Vec::new(), None, None),
     };
+    let denied = matches!(&passed.last, Taken::Stream(c) if c.access == explain::Access::Denied);
     let steps: Vec<String> = passed.steps.iter().map(|s| quote(s)).collect();
-    let text = text.filter(|_| open.is_empty()).map_or("null".into(), |t| format!("{{\"status\":null,\"text\":{},\"location\":null}}", quote(&t)));
+    let text = text.filter(|_| open.is_empty()).map_or("null".into(), |t| format!("{{\"status\":{},\"text\":{},\"location\":null}}", if denied { "403" } else { "null" }, quote(&t)));
     let followed = format!("\"steps\":[{}],\"answer\":{text}", steps.join(","));
     answer(None, notes, handshake, None, &chosen, &open, &followed, unread || addresses || passed.may_differ || !open.is_empty())
 }
@@ -1582,6 +1587,25 @@ mod tests {
         assert!(j.contains(r#""handshake":"unrecognized_name","status":null,"server":{"file":"m","line":9,"#) && j.contains(r#""steps":["pass 127.0.0.1:9004","stream server m:10"],"answer":null"#), "{j}");
         let none = streamed("1.31", "server { listen 9000; pass 127.0.0.1:81; }", r#""port":9000"#);
         assert!(none.contains(r#""steps":["pass 127.0.0.1:81","port not found for \"127.0.0.1:81\""],"answer":{"status":null,"text":"","location":null}"#), "{none}");
+    }
+
+    #[test]
+    fn a_stream_connection_the_rules_refuse_is_closed_with_403() {
+        let conf = "deny 192.0.2.0/24;\nserver {\nlisten 9000;\nreturn a;\n}\nserver { listen 9001; allow all; pass 127.0.0.1:9000; }\nserver { listen 9002 ssl; ssl_reject_handshake on; return b; }";
+        let said = |port: u16, client: &str| streamed("1.31", conf, &format!(r#""port":{port}{client}"#));
+        let (inside, outside) = (r#","client":"192.0.2.7""#, r#","client":"198.51.100.1""#);
+        let closed = r#""answer":{"status":403,"text":"","location":null},"may_differ":false"#;
+        let d = said(9000, inside);
+        assert!(d.contains(&format!(r#""not_evaluated":[],"steps":["access forbidden by rule"],{closed}"#)) && d.contains(r#""server":{"file":"m","line":4,"#), "{d}");
+        let p = said(9001, inside);
+        assert!(p.contains(&format!(r#""steps":["pass 127.0.0.1:9000","stream server m:4","access forbidden by rule"],{closed}"#)), "{p}");
+        assert!(said(9002, inside).contains(&format!(r#""steps":["access forbidden by rule"],{closed}"#)));
+        assert!(said(9000, outside).contains(r#""steps":[],"answer":{"status":null,"text":"a","location":null},"may_differ":false"#));
+        let open = r#""not_evaluated":[{"name":"deny","value":"192.0.2.0/24","file":"m","line":3}]"#;
+        let u = said(9000, "");
+        assert!(u.contains(&format!(r#"{open},"steps":[],"answer":null,"may_differ":true"#)), "{u}");
+        let r = said(9002, "");
+        assert!(r.contains(r#""handshake":"unrecognized_name""#) && r.contains(open) && r.contains(r#""may_differ":true"#), "{r}");
     }
 
     #[test]

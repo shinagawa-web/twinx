@@ -1,0 +1,91 @@
+conf = '''
+events { }
+stream {
+    server {
+        listen 9000;
+        return inherited;
+    }
+    server {
+        listen 9001;
+        allow all;
+        return own;
+    }
+    server {
+        listen 9002;
+        deny unix:;
+        return unix;
+    }
+    server {
+        listen 9003;
+        allow 172.30.0.1;
+        deny all;
+        return allowed;
+    }
+    server {
+        listen 9004;
+        deny 172.30.0.1;
+        allow all;
+        return denied;
+    }
+    server {
+        listen 9005;
+        allow unix:;
+        deny all;
+        return unix-only;
+    }
+    server {
+        listen 9006;
+        deny 172.30.0.0/24;
+        proxy_pass 127.0.0.1:9001;
+    }
+    server {
+        listen 9007;
+        deny 10.0.0.0/8;
+        deny 2001:db8::/32;
+        return other;
+    }
+    allow 10.0.0.0/8;
+    deny 172.30.0.0/24;
+    allow all;
+}
+'''
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9000
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9001
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9002
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9003
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9004
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9005
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9006
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9007

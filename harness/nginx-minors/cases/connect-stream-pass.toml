@@ -120,6 +120,29 @@ mail {
         protocol smtp;
         server_name hidden.example;
     }
+    server {
+        listen 9190;
+        deny all;
+        pass 127.0.0.1:9191;
+    }
+    server {
+        listen 9191;
+        allow all;
+        return passed;
+    }
+    server {
+        listen 9192;
+        pass 127.0.0.1:9193;
+    }
+    server {
+        listen 9193;
+        deny 172.30.0.1;
+        return denied;
+    }
+    server {
+        listen 9194;
+        pass 127.0.0.1:9191;
+    }
 }
 '''
 
@@ -221,3 +244,18 @@ address = "172.30.0.10"
 port = 8101
 tls = true
 send = "not a ClientHello"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9190
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9192
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9194

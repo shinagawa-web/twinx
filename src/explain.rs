@@ -233,6 +233,7 @@ client gets:
   server FILE:LINE listen ADDR[ default_server][ udp] ... server_name NAME ...
   default_server FILE:LINE ADDR[: no server_name matched \"NAME\"]
   default_server implicit ADDR (the first server there)[: no server_name ...]
+  access status=403|unevaluated
   handshake unrecognized_name
   SETTING FILE:LINE[ unevaluated] VALUE
 
@@ -241,7 +242,11 @@ stream only. It chooses the server on an address with listen ... ssl, or
 where the default server of the address has ssl_preread on. The
 default_server line is there when no name chose the stream server. The
 handshake line is there, in place of the settings, when that server has
-ssl_reject_handshake on. --client, for stream only too, is the address the
+ssl_reject_handshake on. The access line is there, before the handshake, when
+allow and deny of the stream server refuse the client (nginx closes the
+connection, so no other line follows) or are not known without --client. From
+nginx 1.25 they are those of the default server of the address, whatever NAME
+is. --client, for stream only too, is the address the
 connection comes from, which $remote_addr and a geo without a source variable
 in the text of return then use. A mail server is chosen by address alone, and its
 server line has no server_name.
@@ -369,6 +374,8 @@ fn stream_lines(accepted: &Accepted, to: &Connect) -> Result<Vec<String>, String
         let unmatched = to.sni.as_ref().filter(|_| c.by_name).map_or_else(String::new, |n| format!(": no server_name matched \"{n}\""));
         lines.push(format!("default_server {by}{unmatched}"));
     }
+    lines.extend(c.access.line().map(String::from));
+    if c.access == twinx_engine::explain::Access::Denied { return Ok(lines) }
     if c.rejects { lines.push("handshake unrecognized_name".into()); return Ok(lines) }
     let mut settings = c.settings();
     if let Some(text) = c.text(&accepted.stream_maps) { settings.iter_mut().filter(|s| s.name == "return").for_each(|s| s.value.clone_from(&text)) }
@@ -926,6 +933,15 @@ mod tests {
             "listen t:3 127.0.0.1:9000 udp",
             "proxy_pass t:4 127.0.0.1:9001",
         ]);
+    }
+
+    #[test]
+    fn says_when_the_stream_server_refuses_the_client() {
+        let conf = "stream {\ndeny 192.0.2.0/24;\nserver { listen 9000;\nproxy_pass 127.0.0.1:9001; }\n}";
+        let asked = |options: &[&str]| connected(conf, &[&["stream", "127.0.0.1:9000"], options].concat()).unwrap().split_off(2);
+        assert_eq!(asked(&["--client", "192.0.2.7"]), ["access status=403"]);
+        assert_eq!(asked(&["--client", "198.51.100.1"]), ["listen t:4 9000", "proxy_pass t:5 127.0.0.1:9001"]);
+        assert_eq!(asked(&[]), ["access unevaluated", "listen t:4 9000", "proxy_pass t:5 127.0.0.1:9001"]);
     }
 
     #[test]

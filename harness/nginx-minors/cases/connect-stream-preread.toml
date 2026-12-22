@@ -45,6 +45,30 @@ stream {
         ssl_preread off;
         return named;
     }
+    server {
+        listen 9190;
+        ssl_preread on;
+        allow all;
+        return default;
+    }
+    server {
+        listen 9190;
+        server_name denied.example;
+        deny all;
+        return denied;
+    }
+    server {
+        listen 9191;
+        ssl_preread on;
+        deny all;
+        return default;
+    }
+    server {
+        listen 9191;
+        server_name allowed.example;
+        allow all;
+        return allowed;
+    }
 }
 '''
 
@@ -149,3 +173,15 @@ scheme = "stream"
 address = "172.30.0.10"
 port = 8082
 preread = true
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9190
+preread = true
+sni = "denied.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9191

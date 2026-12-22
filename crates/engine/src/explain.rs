@@ -56,7 +56,34 @@ pub struct ChosenStream<'a> {
     udp: bool,
     local: Option<Socket>,
     client: Option<IpAddr>,
+    peer: Option<IpAddr>,
+    pub access: Access,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Access {
+    Allowed,
+    Denied,
+    Unevaluated,
+}
+
+impl Access {
+    fn of(level: &crate::conf::stream::StreamLevel, peer: Option<IpAddr>) -> Self {
+        let Some((net, _)) = level.access.first() else { return Self::Allowed };
+        if net.is_some() && peer.is_none() { return Self::Unevaluated }
+        if crate::geo::denied(&level.access, peer.unwrap_or(core::net::Ipv4Addr::LOCALHOST.into())) { Self::Denied } else { Self::Allowed }
+    }
+
+    pub fn line(self) -> Option<&'static str> {
+        match self {
+            Self::Allowed => None,
+            Self::Denied => Some("access status=403"),
+            Self::Unevaluated => Some("access unevaluated"),
+        }
+    }
+}
+
+pub const FORBIDDEN: &str = "access forbidden by rule";
 
 fn client_on(on: &Socket, client: Option<IpAddr>) -> Option<IpAddr> {
     client.filter(|ip| matches!(on, Socket::Inet(a) if a.is_ipv4() == ip.is_ipv4()) && !on.is_stand_in())
@@ -77,15 +104,21 @@ fn local(on: &Socket, to: &Connect) -> Option<Socket> {
 pub fn choose_stream<'a>(servers: &'a [StreamRead], to: &Connect) -> Result<ChosenStream<'a>, String> {
     let sockets = |s: &'a StreamRead| if to.udp { &s.server.udp_listen } else { &s.server.listen };
     let on = listen_in(servers.iter().flat_map(sockets), &to.host, to.port, to.unix.as_deref(), to.client).map_err(|e| if to.udp { format!("{e} with udp") } else { e })?;
-    serve(servers, on, to)
+    serve(servers, on, to, peer_on(on, to))
 }
 
-fn serve<'a>(servers: &'a [StreamRead], on: &'a Socket, to: &Connect) -> Result<ChosenStream<'a>, String> {
+fn peer_on(on: &Socket, to: &Connect) -> Option<IpAddr> {
+    if matches!(on, Socket::Unix(_)) { Some(crate::geo::UNIX.into()) } else { client_on(on, to.client) }
+}
+
+fn serve<'a>(servers: &'a [StreamRead], on: &'a Socket, to: &Connect, peer: Option<IpAddr>) -> Result<ChosenStream<'a>, String> {
     let sockets = |s: &'a StreamRead| if to.udp { &s.server.udp_listen } else { &s.server.listen };
     let marked = servers.iter().find_map(|s| s.server.defaults_at.iter().find(|((a, udp), _)| a == on && *udp == to.udp).map(|(_, at)| (s, Some(at.as_str()))));
     let first = || servers.iter().find(|s| sockets(s).contains(on)).map(|s| (s, None));
     let (default, default_at) = marked.or_else(first).ok_or_else(|| format!("no server listens on {on}"))?;
-    let by_name = !to.udp && crate::nginx_version::since("1.25");
+    let peer = peer.filter(|ip| !trusted(&default.level.real_ip_from, ip));
+    let access = Access::of(&default.level, peer);
+    let by_name = !to.udp && access != Access::Denied && crate::nginx_version::since("1.25");
     let ssl = by_name && servers.iter().any(|s| s.server.ssl_listen.contains(on));
     let preread = by_name && !ssl && default.level.preread;
     let sni = to.sni.as_deref().filter(|_| ssl || preread).and_then(crate::request::valid_host);
@@ -96,7 +129,7 @@ fn serve<'a>(servers: &'a [StreamRead], on: &'a Socket, to: &Connect) -> Result<
     };
     let (server, named, default_at) = found.map_or((default, None, default_at), |(s, n, _)| (s, Some(n), None));
     let client = client_on(on, to.client).filter(|ip| !trusted(&default.level.real_ip_from, ip));
-    Ok(ChosenStream { on, server, default, servers, named, default_at, by_name: ssl || preread, rejects: ssl && server.level.tls.reject_handshake, ssl, prereads: ssl && server.level.preread, udp: to.udp, local: local(on, to), client })
+    Ok(ChosenStream { on, server, default, servers, named, default_at, by_name: ssl || preread, rejects: ssl && server.level.tls.reject_handshake, ssl, prereads: ssl && server.level.preread, udp: to.udp, local: local(on, to), client, peer, access })
 }
 
 impl ChosenStream<'_> {
@@ -108,10 +141,14 @@ impl ChosenStream<'_> {
         settings_of(&self.server.written)
     }
 
+    pub fn unevaluated_access(&self) -> Vec<Setting> {
+        if self.access == Access::Unevaluated { settings_of(&self.default.rules) } else { Vec::new() }
+    }
+
     pub fn not_evaluated(&self, accepted: &Accepted, to: &Connect) -> Vec<Setting> {
         let servers = &accepted.stream;
         let written = |name: &'static str| self.settings().into_iter().filter(move |s| s.name == name);
-        let mut out = Vec::new();
+        let mut out = self.unevaluated_access();
         if crate::nginx_version::since("1.25") && !to.udp {
             let ssl = servers.iter().any(|s| s.server.ssl_listen.contains(self.on));
             let named = || servers.iter().any(|s| !core::ptr::eq(s, self.server) && !s.names.is_empty() && s.server.listen.contains(self.on));
@@ -199,7 +236,7 @@ pub fn follow_pass<'a>(accepted: &'a Accepted, first: ChosenStream<'a>, to: &Con
     let connected = first.local.clone();
     let (mut c, mut steps, mut may_differ, mut passes, mut secured) = (first, Vec::new(), false, 0, false);
     let last = loop {
-        let Some(addr) = pass_address(&c).filter(|_| !c.rejects && c.not_evaluated(accepted, to).iter().all(|s| s.name == "pass")) else { break Taken::Stream(c) };
+        let Some(addr) = pass_address(&c).filter(|_| !c.rejects && c.access == Access::Allowed && c.not_evaluated(accepted, to).iter().all(|s| s.name == "pass")) else { break Taken::Stream(c) };
         let unspecified = matches!(&addr, Socket::Inet(a) if a.ip().is_unspecified());
         if unspecified && !to.udp && !c.prereads && listening(&|a| same_port(a, &addr) && *a != addr) { break Taken::Stream(c) }
         steps.push(format!("pass {addr}"));
@@ -214,8 +251,8 @@ pub fn follow_pass<'a>(accepted: &'a Accepted, first: ChosenStream<'a>, to: &Con
         secured |= c.ssl;
         if let Some(on) = stream().find(|a| takes(a)) {
             let sni = to.sni.clone().filter(|_| !secured);
-            let client = c.client;
-            c = serve(&accepted.stream, on, &Connect { sni, ..to.clone() })?;
+            let (client, peer) = (c.client, c.peer);
+            c = serve(&accepted.stream, on, &Connect { sni, ..to.clone() }, peer)?;
             c.rejects &= !secured;
             c.client = client.filter(|ip| !trusted(&c.default.level.real_ip_from, ip));
             c.local = if unspecified { connected.clone() } else { Some(addr.clone()).filter(|a| !a.is_stand_in()) };
@@ -231,7 +268,11 @@ pub fn follow_pass<'a>(accepted: &'a Accepted, first: ChosenStream<'a>, to: &Con
             break Taken::Closed(format!("port not found for \"{addr}\""));
         }
     };
-    if let Taken::Closed(why) = &last { steps.push(why.clone()) }
+    match &last {
+        Taken::Closed(why) => steps.push(why.clone()),
+        Taken::Stream(c) if c.access == Access::Denied => steps.push(FORBIDDEN.into()),
+        _ => {}
+    }
     Ok(Passed { steps, last, may_differ })
 }
 
@@ -611,6 +652,51 @@ mod tests {
         ("127.0.0.1:90 [::1]:90", "a", Some("2001:db8::1"), "[::1]:90"),
         ("127.0.0.1:90 [::1]:90", "a", None, "127.0.0.1:90"),
     ];
+
+    fn access_at(minor: &str, stream: &str, to: &Connect) -> Access {
+        let main = crate::config::parse(&format!("events {{ }}\nstream {{\n{stream}\n}}"), std::path::Path::new("t"), &crate::config::tests::Mem(Vec::new())).unwrap();
+        crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find(minor).unwrap()), || {
+            let a = crate::conf::accept(&main, std::path::Path::new("/p"), &crate::conf::tests::Literals, Vec::new()).0.unwrap();
+            choose_stream(&a.stream, to).unwrap().access
+        })
+    }
+
+    fn stream_from(client: Option<&str>) -> Connect {
+        Connect { host: "10.0.0.7".into(), port: 9000, unix: None, udp: false, sni: None, client: client.map(|c| c.parse().unwrap()) }
+    }
+
+    #[test]
+    fn the_rules_of_a_stream_server_replace_those_of_the_stream_level() {
+        at_every_minor(|minor| {
+            let access = |own: &str, client| access_at(minor, &format!("server {{ listen 9000; {own} return x; }}\ndeny 192.0.2.0/24;"), &stream_from(client));
+            assert_eq!(access("", Some("192.0.2.7")), Access::Denied);
+            assert_eq!(access("", Some("198.51.100.1")), Access::Allowed);
+            assert_eq!(access("", None), Access::Unevaluated);
+            assert_eq!(access("deny unix:;", Some("192.0.2.7")), Access::Allowed);
+            assert_eq!(access("allow 192.0.2.7; deny all;", Some("192.0.2.7")), Access::Allowed);
+            assert_eq!(access("allow 192.0.2.7; deny all;", Some("192.0.2.8")), Access::Denied);
+            assert_eq!((access("deny all;", None), access("allow all;", None)), (Access::Denied, Access::Allowed));
+            assert_eq!(access("set_real_ip_from 192.0.2.7;", Some("192.0.2.7")), Access::Unevaluated);
+            assert_eq!(access("", Some("2001:db8::1")), Access::Unevaluated);
+        });
+    }
+
+    #[test]
+    fn a_stream_connection_to_a_unix_socket_is_held_to_the_unix_rules() {
+        let to = Connect { host: String::new(), port: 0, unix: Some("/s".into()), ..stream_from(None) };
+        let access = |own: &str| access_at("1.31", &format!("server {{ listen unix:/s; {own} return x; }}"), &to);
+        assert_eq!((access("deny unix:;"), access("allow unix:; deny all;"), access("deny all;")), (Access::Denied, Access::Allowed, Access::Denied));
+        assert_eq!((access("deny 127.0.0.1;"), access("deny unix:; set_real_ip_from unix:;")), (Access::Allowed, Access::Unevaluated));
+    }
+
+    #[test]
+    fn the_rules_of_the_default_stream_server_hold_before_sni_names_another() {
+        let to = Connect { sni: Some("a".into()), ..stream_from(None) };
+        for listen in ["listen 9000; ssl_preread on;", "listen 9000 ssl; ssl_certificate c; ssl_certificate_key k;"] {
+            let access = |default: &str, own: &str| access_at("1.31", &format!("server {{ {listen} {default} return d; }}\nserver {{ {listen} server_name a; {own} return a; }}"), &to);
+            assert_eq!((access("deny all;", "allow all;"), access("allow all;", "deny all;"), access("", "deny all;")), (Access::Denied, Access::Allowed, Access::Allowed));
+        }
+    }
 
     fn at_every_minor(check: impl Fn(&str)) {
         for minor in (18..=31).map(|m| format!("1.{m}")) {
