@@ -1,0 +1,41 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080 default_server;
+        location =/exact {
+            return 200 "exact";
+        }
+        location ^~/static/ {
+            return 200 "no regex static";
+        }
+        location ~*\.png$ {
+            return 200 "image any case";
+        }
+        location ~\.php$ {
+            return 200 "php";
+        }
+        location / {
+            return 200 "root";
+        }
+    }
+}
+'''
+
+[[request]]
+path = "/exact"
+
+[[request]]
+path = "/exactly"
+
+[[request]]
+path = "/static/a.png"
+
+[[request]]
+path = "/a.PNG"
+
+[[request]]
+path = "/a.php"
+
+[[request]]
+path = "/a.PHP"

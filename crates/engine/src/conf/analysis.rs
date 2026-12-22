@@ -118,7 +118,7 @@ pub fn location_order(block: &[Directive]) -> Vec<(String, String)> {
         let name = |d: &Directive| d.args.join(" ");
         let (mut every, mut same) = (None, [HashMap::<&str, usize>::new(), HashMap::new()]);
         for (i, (b, _, path)) in regexes.iter().enumerate() {
-            let caseless = b.args[0] == "~*";
+            let caseless = b.args[0].starts_with("~*");
             let earlier = every.into_iter().chain(same[usize::from(caseless)].get(path.as_str()).copied()).min();
             if CATCH_ALL.contains(&path.as_str()) { every.get_or_insert(i); }
             same[0].entry(path).or_insert(i);

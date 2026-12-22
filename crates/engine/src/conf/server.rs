@@ -175,7 +175,8 @@ impl Builder<'_> {
             let (mut kind, path) = location(&d.args).map_err(|e| crate::units::at(d, e))?;
             if let Match::Predicate(t) = &mut kind { *t = crate::template::Template(vec![Part::Var(crate::vars::var_in(&self.names, &path[1..]).map_err(|e| if e.starts_with("unknown ") { e } else { crate::units::at(d, e) })?)]); }
             nested(&kind, &path, around).map_err(|e| crate::units::at(d, e))?;
-            self.location = d.args.last().cloned().unwrap_or_default();
+            self.location = path.clone();
+            self.location_named = matches!(kind, Match::Named);
             self.location_no_uri = matches!(kind, Match::Regex(_) | Match::Named | Match::Predicate(_));
             self.level(inner, LOC, &mut level)?;
             let passes = level.pass_facts.is_some() || level.fastcgi_id.is_some() || level.memcached_id.is_some();

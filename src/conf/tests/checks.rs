@@ -64,7 +64,7 @@ fn refuses_what_nginx_refuses() {
     refused(http("upstream u { server 127.0.0.1:8081 weight=0; }"), "invalid parameter \"weight=0\"");
     refused(http("upstream u { server 127.0.0.1:0; }"), "invalid port in upstream \"127.0.0.1:0\"");
     refused(http("error_page 404 =x /a;"), "invalid value \"=x\"");
-    refused(http("error_page 499 /a;"), "value \"499\" must be between 300 and 599");
+    refused(http("error_page 499 /a;"), "invalid value \"499\"");
     refused(http("server { listen 127.0.0.1:8080 default_server; } server { listen 127.0.0.1:8080 default; }"), "a duplicate default server for 127.0.0.1:8080");
     refused(http("server { listen 127.0.0.1:8080 backlog=10; } server { listen 127.0.0.1:8080 reuseport; }"), "duplicate listen options for 127.0.0.1:8080");
     refused(http("server { listen 127.0.0.1:0; }"), "invalid port in \"127.0.0.1:0\" of the \"listen\" directive");

@@ -46,16 +46,22 @@ pub fn try_files(names: &Names, args: &[String]) -> Result<TryFiles, String> {
 }
 
 pub fn location(args: &[String]) -> Result<(Match, String), String> {
-    let (modifier, path) = if args.len() == 2 { (args[0].as_str(), &args[1]) } else { ("", &args[0]) };
+    let (modifier, path) = if args.len() == 2 { (args[0].as_str(), args[1].as_str()) } else {
+        let modifier = ["=", "^~", "~*", "~"].into_iter().find(|m| args[0].starts_with(m)).unwrap_or("");
+        (modifier, &args[0][modifier.len()..])
+    };
+    let bare = args.len() == 1 && modifier.is_empty();
     let kind = match modifier {
         "~" | "~*" => Match::Regex(bytes_regex(path, modifier == "~*")?),
         _ => {
-            let plain = [("", Match::Prefix), ("=", Match::Exact), ("^~", Match::NoRegex)].into_iter().find(|k| k.0 == modifier);
-            let kind = plain.ok_or_else(|| format!("invalid location modifier \"{modifier}\""))?.1;
-            if modifier.is_empty() && path.starts_with('@') { Match::Named } else if modifier.is_empty() && path.starts_with('$') && crate::nginx_version::since("1.31") { Match::Predicate(crate::template::Template(Vec::new())) } else { kind }
+            if bare && path.starts_with('@') { return Ok((Match::Named, path.into())); }
+            if bare && path.starts_with('$') && crate::nginx_version::since("1.31") { return Ok((Match::Predicate(crate::template::Template(Vec::new())), path.into())); }
+            if bare { return Ok((Match::Prefix, path.into())); }
+            let plain = [("=", Match::Exact), ("^~", Match::NoRegex)].into_iter().find(|k| k.0 == modifier);
+            plain.ok_or_else(|| format!("invalid location modifier \"{modifier}\""))?.1
         }
     };
-    Ok((kind, path.clone()))
+    Ok((kind, path.into()))
 }
 
 pub fn error_page(names: &Names, args: &[String]) -> Result<ErrorPage, String> {
@@ -67,9 +73,14 @@ pub fn error_page(names: &Names, args: &[String]) -> Result<ErrorPage, String> {
         }
         _ => (None, rest),
     };
-    let codes = codes.iter().map(|c| c.parse::<u16>().ok().filter(|c| (300..=599).contains(c) && *c != 499).ok_or_else(|| format!("value \"{c}\" must be between 300 and 599")));
+    let url = Template::parse_in(names, url);
+    if let Err(e) = &url && !e.starts_with("unknown ") { return Err(e.clone()); }
+    let codes = codes.iter().map(|c| match crate::units::num(c) {
+        Err(()) | Ok(499) => Err(format!("invalid value \"{c}\"")),
+        Ok(n) => u16::try_from(n).ok().filter(|n| (300..=599).contains(n)).ok_or_else(|| format!("value \"{c}\" must be between 300 and 599")),
+    });
     let codes = codes.collect::<Result<Vec<u16>, String>>()?;
-    Ok(ErrorPage { codes, status, url: Template::parse_in(names, url)? })
+    Ok(ErrorPage { codes, status, url: url? })
 }
 
 pub const MAX_URI_CHANGES: usize = 10;
@@ -116,6 +127,30 @@ mod tests {
         assert_eq!(location(&["!".into(), "/".into()]).unwrap_err(), "invalid location modifier \"!\"");
         assert!(location(&["~".into(), "(".into()]).is_err());
         assert!(matches!(location(&["@named".into()]).unwrap().0, Match::Named));
+    }
+
+    #[test]
+    fn a_modifier_joined_to_the_name_is_read_apart() {
+        let read = |args: &[&str]| location(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>()).unwrap();
+        assert!(matches!(read(&["=/a"]), (Match::Exact, name) if name == "/a"));
+        assert!(matches!(read(&["=@a"]), (Match::Exact, name) if name == "@a"));
+        assert!(matches!(read(&["^~/a"]), (Match::NoRegex, name) if name == "/a"));
+        assert!(matches!(read(&["=", "=/a"]), (Match::Exact, name) if name == "=/a"));
+        assert!(matches!(read(&["^/a"]), (Match::Prefix, name) if name == "^/a"));
+        for (joined, matches) in [("~\\.GIF$", false), ("~*\\.GIF$", true)] {
+            let (Match::Regex(re), name) = read(&[joined]) else { panic!("{joined}") };
+            assert_eq!((name.as_str(), re.is_match(b"/a.gif", &Default::default()).unwrap()), ("\\.GIF$", matches));
+        }
+        assert_eq!(location(&["".into(), "/".into()]).unwrap_err(), "invalid location modifier \"\"");
+    }
+
+    #[test]
+    fn error_page_codes_nginx_does_not_read() {
+        let error = |code: &str, url: &str| error_page(&Default::default(), &[code.into(), url.into()]).unwrap_err();
+        for code in ["499", "abc", "+404", ""] { assert_eq!(error(code, "/a"), format!("invalid value \"{code}\"")); }
+        for code in ["299", "600", "99999"] { assert_eq!(error(code, "/a"), format!("value \"{code}\" must be between 300 and 599")); }
+        assert_eq!(error("499", "/$"), "invalid variable name");
+        assert_eq!(error("499", "/$nosuch"), "invalid value \"499\"");
     }
 
     #[test]
