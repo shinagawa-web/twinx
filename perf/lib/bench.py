@@ -436,7 +436,8 @@ def wrk(port, q, seconds, load_cpu):
         cmd += ["-H", h]
     cmd.append(url(port, q))
     try:
-        out = subprocess.run(cmd, capture_output=True, text=True, timeout=seconds + 60).stdout
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=seconds + 60,
+                             env={**os.environ, "WRK_CONNECTIONS": str(q["connections"])}).stdout
     except subprocess.TimeoutExpired:
         return {"error": "wrk did not finish"}
     lines = [l for l in out.splitlines() if l.startswith("{")]
@@ -445,11 +446,13 @@ def wrk(port, q, seconds, load_cpu):
     r = json.loads(lines[-1])
     seconds_run = r["duration_us"] / 1e6
     errors = r["connect_errors"] + r["read_errors"] + r["write_errors"] + r["timeouts"]
+    uncorrected = r["p99_uncorrected_us"]
     return {
         "requests": r["requests"],
         "rps": round((r["requests"] - r["bad_status"]) / seconds_run, 1),
         "mb_per_s": round(r["bytes"] / seconds_run / 1e6, 2),
         "p50_ms": r["p50_us"] / 1000, "p90_ms": r["p90_us"] / 1000, "p99_ms": r["p99_us"] / 1000,
+        "p99_uncorrected_ms": None if uncorrected is None else uncorrected / 1000,
         "max_ms": r["max_us"] / 1000,
         "socket_errors": errors, "bad_status": r["bad_status"],
     }
@@ -688,6 +691,10 @@ def median_of(runs):
     if any(r.get("died") for r in runs):
         out["died"] = True
     return out
+
+
+def error_sums(runs):
+    return {key: sum(r.get(key) or 0 for r in runs) for key in ("socket_errors", "bad_status")}
 
 
 def main():
@@ -953,7 +960,7 @@ def main():
         if args.profile and "not_measured" not in state["twinx"]:
             profile(q, kept or {"nginx": state["nginx"]}, run)
         sc["rounds"] = scenario_rounds
-        sc["servers"] = {n: {**state[n], "median": median_of(runs[n]), "runs": runs[n]} for n in here_names}
+        sc["servers"] = {n: {**state[n], "median": median_of(runs[n]), "error_sums": error_sums(runs[n]), "runs": runs[n]} for n in here_names}
         scenarios.append(sc)
         print(q["name"] + ": " + ", ".join(
             f"{n} " + (f"not measured ({state[n]['not_measured']})" if "not_measured" in state[n]

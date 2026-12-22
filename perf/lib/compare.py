@@ -2,7 +2,7 @@
 
     python3 perf/lib/compare.py perf/results/aarch64/v0.4.0.json [--nginx perf/results/aarch64/nginx.json]
 
-It starts with the scenarios where twinx takes more CPU time per request than nginx,
+It starts with the scenarios with errors, then those where twinx takes more CPU time per request than nginx,
 the most first. Each cell holds nginx / twinx: from the same run, or, where the run
 measured twinx alone, nginx's from --nginx (perf/lib/keep.py). Results recorded with the
 twinx before beside them have it too; it is left out.
@@ -12,6 +12,8 @@ import argparse
 import json
 
 NAMES = ("nginx", "twinx")
+P99_NOTE = ("p99 uncorrected is of the requests as they were timed; corrected is after wrk added, for each slow answer, "
+            "the requests its connection would have sent while it waited (coordinated omission).")
 
 
 def fmt(v, digits=0):
@@ -33,13 +35,29 @@ def share(s, part, whole):
     return " / ".join(cells)
 
 
+def error_count(server):
+    keys = ("socket_errors", "bad_status")
+    if "error_sums" in server:
+        return sum(server["error_sums"][k] for k in keys), True
+    if server.get("runs"):
+        return sum(r.get(k) or 0 for r in server["runs"] for k in keys), True
+    return sum(server["median"].get(k) or 0 for k in keys), False
+
+
 def errors(s):
     cells = []
     for n in NAMES:
-        m = s["servers"][n]["median"]
-        cells.append((fmt((m.get("socket_errors") or 0) + (m.get("bad_status") or 0)) if m else "–")
-                     + (" (died)" if m.get("died") else ""))
+        server = s["servers"][n]
+        count, summed = error_count(server)
+        cells.append((fmt(count) + ("" if summed else " (median)") if server["median"] else "–")
+                     + (" (died)" if server["median"].get("died") else ""))
     return " / ".join(cells)
+
+
+def p99(s, corrected):
+    if s.get("tool", "wrk") == "wrk" and s["kind"] != "first":
+        return pair(s, "p99_ms" if corrected else "p99_uncorrected_ms", 2)
+    return "– / –" if corrected else pair(s, "p99_ms", 2)
 
 
 def state(s, key, digits=0):
@@ -113,6 +131,17 @@ def main(path, kept_path=None):
         table(["Scenario", "server", "why"],
               [[a, b, " ".join(why.split()).replace("|", "\\|")] for a, b, why in missing])
 
+    print("#### Errors\n")
+    wrong = [s for s in now["scenarios"]
+             if any(error_count(s["servers"][n])[0] or s["servers"][n]["median"].get("died") for n in NAMES)]
+    if wrong:
+        print("Socket errors and answers with a wrong status, added up over the rounds of each scenario"
+              + ("; (median) marks nginx's kept from a run that recorded only the median of the rounds" if taken and
+                 any(not error_count(s["servers"]["nginx"])[1] for s in wrong) else "") + ".\n")
+        table(["Scenario", "errors"], [[s["name"], errors(s)] for s in wrong])
+    else:
+        print("No errors in any scenario.\n")
+
     print("#### Above nginx\n")
     rows = above(load)
     if rows:
@@ -135,15 +164,15 @@ def main(path, kept_path=None):
     latency = [s for s in now["scenarios"] if s["kind"] in ("beside", "first")]
     if latency:
         print("#### Latency\n")
-        print("Of requests beside another load, or of the first byte on a connection of its own.\n")
-        table(["Scenario", "p50 ms", "p99 ms", "longest ms"],
-              [[s["name"], pair(s, "p50_ms", 2), pair(s, "p99_ms", 2), pair(s, "max_ms", 2)] for s in latency])
+        print("Of requests beside another load, or of the first byte on a connection of its own. " + P99_NOTE + "\n")
+        table(["Scenario", "p50 ms", "p99 ms, uncorrected", "p99 ms, corrected", "longest ms"],
+              [[s["name"], pair(s, "p50_ms", 2), p99(s, False), p99(s, True), pair(s, "max_ms", 2)] for s in latency])
 
     print("<details><summary>Everything else that was recorded</summary>\n")
     print("#### Throughput and latency\n")
-    print("h2load gives no percentiles, and s_time no latency.\n")
-    table(["Scenario", "rps", "MB/s", "p50 ms", "p99 ms", "max ms", "errors"],
-          [[s["name"], pair(s, "rps"), pair(s, "mb_per_s", 1), pair(s, "p50_ms", 2), pair(s, "p99_ms", 2),
+    print("h2load gives no percentiles, and s_time no latency. " + P99_NOTE + "\n")
+    table(["Scenario", "rps", "MB/s", "p50 ms", "p99 ms, uncorrected", "p99 ms, corrected", "max ms", "errors"],
+          [[s["name"], pair(s, "rps"), pair(s, "mb_per_s", 1), pair(s, "p50_ms", 2), p99(s, False), p99(s, True),
             pair(s, "max_ms", 0), errors(s)] for s in load])
 
     print("#### CPU and memory\n")
@@ -177,7 +206,7 @@ def main(path, kept_path=None):
                 and s["servers"][n]["median"].get(key) is not None else "–" for n in NAMES)
             rows.append([s["name"], fmt(d.get("rps")), f"{fmt(d.get('p50_ms'), 2)} / {fmt(d.get('p99_ms'), 2)}",
                          added("p50_ms"), added("p99_ms"), pair(s, "upstream_connections_per_request", 3)])
-        table(["Scenario", "direct rps", "direct p50 / p99 ms", "added p50 ms", "added p99 ms",
+        table(["Scenario", "direct rps", "direct p50 / p99 ms, corrected", "added p50 ms", "added p99 ms, corrected",
                "upstream connections per request"], rows)
 
     if slow:
@@ -189,9 +218,11 @@ def main(path, kept_path=None):
             base = next((b for b in load if b["path"] == s["path"] and b["connections"] == s["connections"]
                          and not b.get("close") and not b.get("reload") and not b.get("log")), None)
             rows.append([s["name"], pair(base, "rps") if base else "–", pair(s, "rps"),
-                         pair(base, "p99_ms", 2) if base else "–", pair(s, "p99_ms", 2),
+                         p99(base, False) if base else "–", p99(s, False),
+                         p99(base, True) if base else "–", p99(s, True),
                          pair(s, "slow_kept_open") + f" of {fmt(s['servers']['nginx']['median'].get('slow_connected'))}"])
-        table(["Scenario", "rps without them", "rps with them", "p99 ms without them", "p99 ms with them",
+        table(["Scenario", "rps without them", "rps with them", "p99 ms without them, uncorrected",
+               "p99 ms with them, uncorrected", "p99 ms without them, corrected", "p99 ms with them, corrected",
                "slow connections kept"], rows)
     print("</details>")
 
