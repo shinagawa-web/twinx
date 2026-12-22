@@ -36,6 +36,8 @@ pub struct MailServer {
 pub struct MailRead {
     pub server: MailServer,
     pub error_log: Vec<super::log::ErrorPlain>,
+    pub at: String,
+    pub written: Vec<(&'static str, Written)>,
 }
 
 pub fn mail_server(host: &dyn Host, d: &Directive, l: &MailLevel, seen: &mut Vec<SocketAddr>, analysis: bool) -> Result<(MailServer, Option<String>), String> {
@@ -105,6 +107,10 @@ impl Builder<'_> {
             let error_log = l.error_log.clone().unwrap_or_else(|| self.errors.clone());
             let starttls = l.starttls.as_ref().filter(|s| s.0 != Starttls::Off).map(|s| ("starttls", &s.1));
             let ssl_on = l.ssl_on.as_ref().filter(|s| s.0).map(|s| ("ssl", &s.1));
+            let mut written = all_written(inner, "listen");
+            written.extend(["protocol", "starttls"].into_iter().filter_map(|name| last_written([block, inner], name)));
+            written.extend(ssl_on.and_then(|_| last_written([block, inner], "ssl")));
+            written.extend(last_written([block, inner], "auth_http"));
             let mut missing_ca = None;
             let keyless = l.certificates.last().filter(|_| l.keys.len() < l.certificates.len()).map(|c| c.strip_prefix(self.prefix).unwrap_or(c).display().to_string());
             let missing_key = |mode: &str| keyless.as_ref().map(|cert| match l.keys.is_empty() {
@@ -143,7 +149,7 @@ impl Builder<'_> {
                     let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), module: "", files, passwords: l.password_file.clone(), stapling: None };
                     self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Mail), journal::Load::TlsFiles(load)));
                     self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Mail), journal::Load::Tls(ssl::Load::Refused { error: e.into() })));
-                    servers.push(MailRead { server, error_log });
+                    servers.push(MailRead { server, error_log, at: d.at.clone(), written });
                     continue;
                 }
                 let cas = [(Kind::Client, l.client_certificate.as_ref()), (Kind::Trusted, l.trusted_certificate.as_ref()), (Kind::Crl, l.crl.as_ref())];
@@ -173,7 +179,7 @@ impl Builder<'_> {
             if let Some(file) = l.dhparam.as_ref().filter(|_| ssl_at.is_some() || starttls.is_some() || ssl_on.is_some()).filter(|_| !self.analysis || self.loading) {
                 self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Mail), journal::Load::Tls(ssl::Load::Dhparam(file.clone()))));
             }
-            servers.push(MailRead { server, error_log });
+            servers.push(MailRead { server, error_log, at: d.at.clone(), written });
         }
         Ok(servers)
     }

@@ -211,6 +211,7 @@ pub struct StreamServer {
     pub ssl_listen: Vec<Socket>,
     pub defaults: Vec<Socket>,
     pub udp_defaults: Vec<Socket>,
+    pub defaults_at: Vec<((Socket, bool), String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -465,6 +466,9 @@ fn stream_tls_conflict(tls: &StreamTls) -> Option<(ssl::Conflict, String)> {
 pub struct StreamRead {
     pub server: StreamServer,
     pub level: StreamLevel,
+    pub at: String,
+    pub names: Vec<ServerName>,
+    pub written: Vec<(&'static str, Written)>,
 }
 
 pub fn stream_server(host: &dyn Host, d: &Directive, defaults: &HashSet<(Socket, bool)>, listened: &mut HashMap<(Socket, bool), crate::listen::Listened>, obsolete: &mut Vec<String>, ignored: &mut Vec<String>, analysis: bool) -> Result<StreamServer, String> {
@@ -507,6 +511,7 @@ pub fn stream_server(host: &dyn Host, d: &Directive, defaults: &HashSet<(Socket,
             if has("default_server") {
                 if defaults.contains(&(addr.clone(), udp)) { return Err(format!("a duplicate default server for {} in {}", shown(host, &e.args[0], &addr), e.at)) }
                 if udp { server.udp_defaults.push(addr.clone()) } else { server.defaults.push(addr.clone()) }
+                server.defaults_at.push((socket.clone(), e.at.clone()));
             }
             let protocols = u8::from(has("proxy_protocol")) | (u8::from(has("ssl")) << 1);
             let given = listened.entry(socket).or_default();
@@ -862,7 +867,11 @@ impl Builder<'_> {
             }
             if before("1.27") && !inner.iter().any(|e| ["proxy_pass", "return", "pass"].contains(&e.name.as_str())) { unhandled.get_or_insert(&d.at); }
             defaults.extend(plain.defaults.iter().map(|a| (a.clone(), false)).chain(plain.udp_defaults.iter().map(|a| (a.clone(), true))));
-            servers.push(StreamRead { server: plain, level });
+            let names = inner.iter().filter(|e| e.name == "server_name").flat_map(|e| &e.args).filter_map(|n| crate::server_name::server_name(n).ok()).flatten().collect();
+            let mut written = all_written(inner, "listen");
+            written.extend(last_written([block, inner], "ssl_preread"));
+            written.extend(["proxy_pass", "pass", "return"].into_iter().flat_map(|name| all_written(inner, name)));
+            servers.push(StreamRead { server: plain, level, at: d.at.clone(), names, written });
             ats.push(&d.at);
         }
         self.later = Later::default();

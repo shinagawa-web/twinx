@@ -660,6 +660,14 @@ pub struct Builder<'a> {
     block_end: String,
 }
 
+fn all_written(block: &[Directive], name: &'static str) -> Vec<(&'static str, Written)> {
+    block.iter().filter(|d| d.name == name).map(|d| (name, Written { value: d.args.join(" "), at: d.at.clone() })).collect()
+}
+
+fn last_written(blocks: [&[Directive]; 2], name: &'static str) -> Option<(&'static str, Written)> {
+    blocks.into_iter().rev().find_map(|block| all_written(block, name).pop())
+}
+
 #[derive(Clone)]
 pub struct MailLevel {
     pub server_name: Option<String>,

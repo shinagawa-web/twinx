@@ -39,7 +39,7 @@ pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: &[Arc<crate::limi
     let ssl: Vec<Socket> = read.iter().flat_map(|r| r.server.ssl_listen.clone()).collect();
     let proxied: Vec<Socket> = read.iter().flat_map(|r| r.server.proxy_protocol_listen.clone()).collect();
     let mut log_caches: HashMap<usize, Arc<Cache>> = HashMap::new();
-    read.into_iter().map(|StreamRead { mut server, level }| {
+    read.into_iter().map(|StreamRead { mut server, level, .. }| {
         let mut built = crate::stream_proxy::Server {
             logs: level.access_log.iter().map(|&i| Arc::clone(&logs[i])).collect(),
             log_cache: level.open_log_file_cache.map(|(id, params)| Arc::clone(log_caches.entry(id).or_insert_with(|| super::log_build::log_cache_of(params)))),

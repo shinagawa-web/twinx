@@ -821,3 +821,81 @@ fn logs_without_arguments_are_refused_at_every_level() {
         }
     }
 }
+
+fn read_at(minor: &str, conf: &str) -> Read {
+    let main = crate::config::parse(conf, Path::new("t.conf"), &NO_FILES).unwrap();
+    crate::nginx_version::with(at_minor(minor), || read(&main, Path::new("/p"), &Literals, Some(&mut Vec::new()))).unwrap_or_else(|r| panic!("{}", r.error))
+}
+
+fn said(written: &[(&'static str, Written)]) -> Vec<String> {
+    written.iter().map(|(name, w)| format!("{} {name} {}", w.at, w.value)).collect()
+}
+
+#[test]
+fn stream_servers_keep_their_places_names_and_written_settings() {
+    let read = read_at("1.31", r"events { }
+stream {
+ssl_preread on;
+server {
+listen 127.0.0.1:9000;
+server_name A.test *.b.test .c.test d.* ~^e;
+return $remote_addr;
+}
+server {
+listen 127.0.0.1:9000 default_server;
+listen 127.0.0.1:9000 udp default_server;
+ssl_preread off;
+proxy_pass 127.0.0.1:9001;
+}
+}
+").stream;
+    assert_eq!(read.iter().map(|s| s.at.as_str()).collect::<Vec<_>>(), ["t.conf:4", "t.conf:9"]);
+    assert_eq!(read[0].names.iter().map(crate::explain::name).collect::<Vec<_>>(), ["a.test", "*.b.test", "c.test", "*.c.test", "d.*", "~^e"]);
+    assert!(read[1].names.is_empty() && read[0].server.defaults_at.is_empty());
+    let addr = Socket::from(SocketAddr::from(([127, 0, 0, 1], 9000)));
+    assert_eq!(read[1].server.defaults_at, [((addr.clone(), false), "t.conf:10".to_string()), ((addr, true), "t.conf:11".to_string())]);
+    assert_eq!(said(&read[0].written), ["t.conf:5 listen 127.0.0.1:9000", "t.conf:3 ssl_preread on", "t.conf:7 return $remote_addr"]);
+    assert_eq!(said(&read[1].written), ["t.conf:10 listen 127.0.0.1:9000 default_server", "t.conf:11 listen 127.0.0.1:9000 udp default_server", "t.conf:12 ssl_preread off", "t.conf:13 proxy_pass 127.0.0.1:9001"]);
+}
+
+#[test]
+fn mail_servers_keep_their_places_and_written_settings() {
+    let read = read_at("1.31", r"events { }
+mail {
+auth_http 127.0.0.1:9000/a;
+starttls off;
+server {
+listen 127.0.0.1:143;
+}
+server {
+listen 127.0.0.1:2525;
+protocol smtp;
+auth_http 127.0.0.1:9000/b;
+}
+}
+").mail;
+    assert_eq!(read.iter().map(|s| s.at.as_str()).collect::<Vec<_>>(), ["t.conf:5", "t.conf:8"]);
+    assert_eq!(said(&read[0].written), ["t.conf:6 listen 127.0.0.1:143", "t.conf:4 starttls off", "t.conf:3 auth_http 127.0.0.1:9000/a"]);
+    assert_eq!(said(&read[1].written), ["t.conf:9 listen 127.0.0.1:2525", "t.conf:10 protocol smtp", "t.conf:4 starttls off", "t.conf:11 auth_http 127.0.0.1:9000/b"]);
+}
+
+#[test]
+fn a_mail_server_lists_ssl_only_when_it_is_on() {
+    let read = read_at("1.24", r"events { }
+mail {
+auth_http 127.0.0.1:9000;
+ssl on;
+ssl_certificate c;
+ssl_certificate_key k;
+server {
+listen 127.0.0.1:143;
+}
+server {
+listen 127.0.0.1:110;
+ssl off;
+}
+}
+").mail;
+    assert_eq!(said(&read[0].written), ["t.conf:8 listen 127.0.0.1:143", "t.conf:4 ssl on", "t.conf:3 auth_http 127.0.0.1:9000"]);
+    assert_eq!(said(&read[1].written), ["t.conf:11 listen 127.0.0.1:110", "t.conf:3 auth_http 127.0.0.1:9000"]);
+}
