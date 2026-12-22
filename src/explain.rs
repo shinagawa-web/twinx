@@ -222,7 +222,7 @@ fn url(u: &str) -> Result<(&str, &str, u16, String), String> {
     Ok((authority, host, port, target))
 }
 
-pub fn explain(Accepted { config, passes }: &Accepted, ask: &Ask) -> Result<Vec<String>, String> {
+pub fn explain(Accepted { config, passes, .. }: &Accepted, ask: &Ask) -> Result<Vec<String>, String> {
     let (authority, host, port, target) = url(&ask.url)?;
     let on = twinx_engine::explain::listen(config, host, port, None)?;
     let names = crate::vars::Names { user: config.user_variables.clone(), captures: config.capture_variables.clone(), ..Default::default() };

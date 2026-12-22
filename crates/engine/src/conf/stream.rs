@@ -463,6 +463,7 @@ fn stream_tls_conflict(tls: &StreamTls) -> Option<(ssl::Conflict, String)> {
     (tls.stapling.0 && tls.compress).then(|| (ssl::Conflict::Stapling, "\"ssl_stapling\" is incompatible with \"ssl_certificate_compression\"".into()))
 }
 
+#[derive(Debug)]
 pub struct StreamRead {
     pub server: StreamServer,
     pub level: StreamLevel,

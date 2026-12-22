@@ -1,6 +1,7 @@
 use core::net::IpAddr;
 
 use crate::addr::Socket;
+use crate::conf::stream::StreamRead;
 use crate::conf::{OpOf, ReadConfig, ReadLevel, ReadLocation, ReadServer};
 use crate::location::Match;
 use crate::request::{Head, authority, h2_header, h2_hop, h3_authority, parse};
@@ -8,15 +9,43 @@ use crate::route;
 use crate::server_name::ServerName;
 
 pub fn listen<'a>(config: &'a ReadConfig, host: &str, port: u16, unix: Option<&str>) -> Result<&'a Socket, String> {
+    listen_in(config.servers.iter().flat_map(|s| &s.listen), host, port, unix)
+}
+
+fn listen_in<'a>(sockets: impl Iterator<Item = &'a Socket> + Clone, host: &str, port: u16, unix: Option<&str>) -> Result<&'a Socket, String> {
     if let Some(path) = unix {
-        let found = config.servers.iter().flat_map(|s| &s.listen).find(|a| matches!(a, Socket::Unix(p) if p.as_os_str() == path));
+        let found = sockets.clone().find(|a| matches!(a, Socket::Unix(p) if p.as_os_str() == path));
         return found.ok_or_else(|| format!("no server listens on unix:{path}"));
     }
     let at = |a: &Socket, ip: &dyn Fn(IpAddr) -> bool| matches!(a, Socket::Inet(a) if ip(a.ip()));
-    let on = || config.servers.iter().flat_map(|s| &s.listen).filter(|a| port == match a { Socket::Inet(a) => a.port(), Socket::Unix(_) => 0 });
+    let on = || sockets.clone().filter(|a| port == match a { Socket::Inet(a) => a.port(), Socket::Unix(_) => 0 });
     let ip = host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().ok();
     let exact = ip.and_then(|ip| on().find(|a| at(a, &|own| own == ip)));
     exact.or_else(|| on().find(|a| at(a, &|own| own.is_unspecified()))).or_else(|| on().next()).ok_or_else(|| format!("no server listens on port {port}"))
+}
+
+#[derive(Clone)]
+pub struct Connect {
+    pub host: String,
+    pub port: u16,
+    pub unix: Option<String>,
+    pub udp: bool,
+}
+
+#[derive(Debug)]
+pub struct ChosenStream<'a> {
+    pub on: &'a Socket,
+    pub server: &'a StreamRead,
+    pub default_at: Option<&'a str>,
+}
+
+pub fn choose_stream<'a>(servers: &'a [StreamRead], to: &Connect) -> Result<ChosenStream<'a>, String> {
+    let sockets = |s: &'a StreamRead| if to.udp { &s.server.udp_listen } else { &s.server.listen };
+    let on = listen_in(servers.iter().flat_map(sockets), &to.host, to.port, to.unix.as_deref()).map_err(|e| if to.udp { format!("{e} with udp") } else { e })?;
+    let marked = servers.iter().find_map(|s| s.server.defaults_at.iter().find(|((a, udp), _)| a == on && *udp == to.udp).map(|(_, at)| (s, Some(at.as_str()))));
+    let first = || servers.iter().find(|s| sockets(s).contains(on)).map(|s| (s, None));
+    let (server, default_at) = marked.or_else(first).ok_or_else(|| format!("no server listens on {on}"))?;
+    Ok(ChosenStream { on, server, default_at })
 }
 
 pub fn head(ask: &Ask) -> String {
@@ -276,6 +305,56 @@ mod tests {
     fn accepted(http: &str) -> crate::conf::Accepted {
         let main = crate::config::parse(&format!("events {{ }}\nhttp {{\n{http}\n}}"), Path::new("t"), &crate::config::tests::Mem(Vec::new())).unwrap();
         crate::conf::accept(&main, Path::new("/p"), &crate::conf::tests::Literals, Vec::new()).0.unwrap()
+    }
+
+    fn accepted_at(minor: &str, text: &str) -> crate::conf::Accepted {
+        let main = crate::config::parse(&format!("events {{ }}\n{text}"), Path::new("t"), &crate::config::tests::Mem(Vec::new())).unwrap();
+        crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find(minor).unwrap()), || crate::conf::accept(&main, Path::new("/p"), &crate::conf::tests::Literals, Vec::new()).0.unwrap())
+    }
+
+    fn streamed(a: &crate::conf::Accepted, host: &str, port: u16, udp: bool) -> Result<(String, String, Option<String>), String> {
+        choose_stream(&a.stream, &Connect { host: host.into(), port, unix: None, udp }).map(|c| (c.on.to_string(), c.server.at.clone(), c.default_at.map(Into::into)))
+    }
+
+    fn took(on: &str, at: &str, default_at: Option<&str>) -> Result<(String, String, Option<String>), String> {
+        Ok((on.into(), at.into(), default_at.map(Into::into)))
+    }
+
+    #[test]
+    fn a_stream_connection_takes_the_exact_address_then_the_wildcard() {
+        for minor in ["1.18", "1.31"] {
+            let a = accepted_at(minor, "stream {\nserver { listen 9000; return a; }\nserver { listen 127.0.0.1:9000; return b; }\nserver { listen [::1]:9000; return c; }\nserver { listen unix:/s; return d; }\n}");
+            assert_eq!(streamed(&a, "127.0.0.1", 9000, false), took("127.0.0.1:9000", "t:4", None));
+            assert_eq!(streamed(&a, "127.0.0.2", 9000, false), took("0.0.0.0:9000", "t:3", None));
+            assert_eq!(streamed(&a, "[::1]", 9000, false), took("[::1]:9000", "t:5", None));
+            assert_eq!(streamed(&a, "127.0.0.1", 9001, false), Err("no server listens on port 9001".into()));
+            let unix = |path: &str| choose_stream(&a.stream, &Connect { host: String::new(), port: 0, unix: Some(path.into()), udp: false }).map(|c| c.server.at.as_str());
+            assert_eq!((unix("/s"), unix("/t")), (Ok("t:6"), Err("no server listens on unix:/t".into())));
+        }
+    }
+
+    #[test]
+    fn a_stream_connection_takes_the_default_server_of_its_address_then_the_first() {
+        let a = accepted_at("1.31", "stream {\nserver { listen 127.0.0.1:9000; listen 9000; server_name a; return a; }\nserver { listen 127.0.0.1:9000 default_server; server_name b; return b; }\nserver { listen 9000; server_name c; return c; }\n}");
+        assert_eq!(streamed(&a, "127.0.0.1", 9000, false), took("127.0.0.1:9000", "t:4", Some("t:4")));
+        assert_eq!(streamed(&a, "127.0.0.2", 9000, false), took("0.0.0.0:9000", "t:3", None));
+    }
+
+    #[test]
+    fn tcp_and_udp_stream_connections_are_chosen_apart() {
+        let a = accepted_at("1.31", "stream {\nserver { listen 9000; listen 9000 udp; server_name a; return a; }\nserver { listen 9000 udp default_server; server_name b; return b; }\nserver { listen 127.0.0.1:9000 udp; return c; }\nserver { listen 9001; return d; }\n}");
+        assert_eq!(streamed(&a, "127.0.0.1", 9000, false), took("0.0.0.0:9000", "t:3", None));
+        assert_eq!(streamed(&a, "127.0.0.1", 9000, true), took("127.0.0.1:9000", "t:5", None));
+        assert_eq!(streamed(&a, "127.0.0.2", 9000, true), took("0.0.0.0:9000", "t:4", Some("t:4")));
+        assert_eq!(streamed(&a, "127.0.0.1", 9001, true), Err("no server listens on port 9001 with udp".into()));
+    }
+
+    #[test]
+    fn stream_and_mail_servers_reach_explain_apart_from_http() {
+        let a = accepted_at("1.31", "stream { server { listen 9000; return a; } }\nmail { auth_http 127.0.0.1:9; server { listen 143; } }\nhttp { server { listen 80; } }");
+        assert_eq!((a.stream[0].at.as_str(), a.mail[0].at.as_str()), ("t:2", "t:3"));
+        assert_eq!(listen(&a.config, "127.0.0.1", 9000, None).unwrap_err(), "no server listens on port 9000");
+        assert_eq!(streamed(&a, "127.0.0.1", 80, false), Err("no server listens on port 80".into()));
     }
 
     fn ask(host: &str, method: &str, target: &str) -> Ask {

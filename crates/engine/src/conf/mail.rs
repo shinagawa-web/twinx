@@ -33,6 +33,7 @@ pub struct MailServer {
     pub greeting_delay: Duration,
 }
 
+#[derive(Debug)]
 pub struct MailRead {
     pub server: MailServer,
     pub error_log: Vec<super::log::ErrorPlain>,
