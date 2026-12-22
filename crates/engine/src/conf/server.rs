@@ -163,7 +163,7 @@ impl Builder<'_> {
         self.obsolete.extend(implicit_warning);
         let names = s.names.clone();
         for level in std::iter::once(&mut s.level).chain(s.locations.iter_mut().map(|l| &mut l.level)) {
-            if let Some(referers) = level.referers.as_mut().filter(|r| r.server_names) { std::sync::Arc::make_mut(referers).add_server_names(&names); }
+            referers_of_names(level, &names);
         }
         Ok(s)
     }
@@ -292,6 +292,15 @@ impl Builder<'_> {
         }
         Ok(())
     }
+}
+
+fn referers_of_names(level: &mut ReadLevel, names: &[crate::server_name::ServerName]) {
+    let Some(referers) = level.referers.as_mut().filter(|r| r.server_names || r.outer_name_regexes) else { return };
+    Arc::make_mut(referers).add_server_names(names);
+    for op in &mut level.script {
+        if let ReadOp::If(_, _, inner, _) = op { referers_of_names(Arc::make_mut(inner), names) }
+    }
+    if let Some((_, inner, _)) = &mut level.limit_except { referers_of_names(Arc::make_mut(inner), names) }
 }
 
 #[cfg(test)]

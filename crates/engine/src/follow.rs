@@ -215,7 +215,7 @@ fn search<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, s
     loop {
         let (found, adds_slash) = match going.named.take() {
             Some(i) => (Some(i), false),
-            None => match relocated(server, env, &mut out.predicates, steps) {
+            None => match { env.searching(); relocated(server, env, &mut out.predicates, steps) } {
                 Ok(found) => found,
                 Err(failed) => {
                     env.log("alert", &failed.0);
@@ -567,6 +567,34 @@ mod tests {
         assert_eq!(at_1_31(server, &geo(""), "/a?ip=10.0.0.1").0, "v/b");
         assert_eq!(at_1_31(server, &geo("volatile;"), "/a?ip=10.0.0.1").0, "root");
         assert_eq!(at_1_31(server, "split_clients $arg_k $v { 50% 0; * 1; }", "/a?k=a").0, "v/b");
+    }
+
+    #[test]
+    fn invalid_referer_is_read_from_the_level_and_kept() {
+        let config = read("events { }\nhttp {\nserver { listen 80; server_name own.example ~^re;\nlocation /no/ { return 200 [$invalid_referer]; }\nlocation /if/ { valid_referers none server_names; if ($arg_q) { return 200 [$invalid_referer]; } limit_except GET { deny all; } return 200 [$invalid_referer]; }\nlocation /outer/ { valid_referers none server_names ~outer; location /outer/a/ { valid_referers a.example; return 200 [$invalid_referer]; } }\nlocation /kept/ { valid_referers a.example; if ($invalid_referer) { rewrite ^ /b/ last; } return 200 kept; }\nlocation /later/ { valid_referers a.example; rewrite ^ /b/ last; }\nlocation /b/ { valid_referers b.example; return 200 [$invalid_referer]; }\nlocation /steps/ { valid_referers ~(a+)+\\1$; if ($invalid_referer) { return 403; } return 200 [$invalid_referer]; }\n} }");
+        let steps = format!("http://{}!", "a".repeat(60));
+        for (target, referer, said) in [
+            ("/no/", None, "[]"), ("/no/", Some("http://x.example/"), "[]"),
+            ("/if/", None, "[]"), ("/if/", Some("http://own.example/"), "[]"), ("/if/", Some("http://x.example/"), "[1]"),
+            ("/if/?q=1", Some("http://own.example/"), "[]"), ("/if/?q=1", Some("http://re1/abcdef"), "[]"), ("/if/?q=1", Some("http://x.example/"), "[1]"),
+            ("/outer/a/", None, "[1]"), ("/outer/a/", Some("http://outer.example/"), "[]"), ("/outer/a/", Some("http://re1/abcdef"), "[]"), ("/outer/a/", Some("http://own.example/"), "[1]"),
+            ("/kept/", Some("http://b.example/"), "[1]"), ("/kept/", Some("http://a.example/"), "kept"),
+            ("/later/", Some("http://b.example/"), "[]"), ("/later/", Some("http://a.example/"), "[1]"),
+        ] {
+            assert_eq!(referred(&config, "GET", target, referer).0, format!("return 200 {said}"), "{target} {referer:?}");
+        }
+        let level = &config.servers[0].locations.iter().find(|l| l.path == "/if/").unwrap().level;
+        let limited = route::limited(level, "POST").unwrap().referers.as_ref().unwrap();
+        assert!(limited.valid(Some("http://own.example/"), &Steps::default(), &mut |_| {}) && !limited.valid(Some("http://x.example/"), &Steps::default(), &mut |_| {}));
+        assert!(referred(&config, "GET", "/steps/", Some(&steps)).1.iter().any(|s| s.contains("unevaluated")));
+    }
+
+    fn referred(config: &crate::conf::ReadConfig, method: &str, target: &str, referer: Option<&str>) -> (String, Vec<String>) {
+        let headers = referer.map(|r| ("referer".to_string(), r.to_string())).into_iter().collect();
+        let mut env = Asked { method: method.into(), uri: target.split('?').next().unwrap().into(), target: target.into(), headers, ..Asked::default() };
+        let f = follow(&config.servers[0], &mut env, &Steps::default());
+        let answer = match f.answer { Answer::Return(code, text) => format!("return {code} {}", crate::script::render(text, &env).text), other => format!("{other:?}") };
+        (answer, f.steps.into_iter().filter_map(|s| match s { Step::Said(s) => Some(s), Step::Location(_) => None }).collect())
     }
 
     #[test]

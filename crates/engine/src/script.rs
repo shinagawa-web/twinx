@@ -32,6 +32,7 @@ pub trait Env: Values {
     fn searched(&self, _: &std::path::Path) -> bool { self.file("/", 'e').is_some() }
     fn picked(&mut self, uri: String, target: String) { self.redirect(uri, target) }
     fn denied(&self) -> bool { false }
+    fn searching(&mut self) {}
     fn log(&mut self, severity: &str, message: &str);
     fn uri(&self) -> String;
     fn request_uri(&self) -> String;
@@ -334,7 +335,10 @@ pub struct Asked {
     pub internal: bool,
     pub files: Option<Vec<(String, bool)>>,
     pub logged: Vec<(String, String)>,
+    pub invalid_referer: Option<bool>,
 }
+
+static INVALID_REFERER: u8 = 0;
 
 impl Asked {
     fn args_at(&self) -> Option<usize> {
@@ -417,6 +421,11 @@ impl Values for Asked {
             Var::Set(name, var) => self.set(name).unwrap_or_else(|| self.value(var)),
             Var::DocumentRoot => self.document_root.as_deref().map_or(Value::Unknown, known),
             Var::NginxVersion => known(&self.nginx_version),
+            Var::InvalidReferer => {
+                let key = std::ptr::from_ref(&INVALID_REFERER).cast();
+                if self.invalid_referer.is_none() && !self.kept.borrow().iter().any(|k| k.0 == key) { return Value::Unknown }
+                self.keep(key, false, || known(if self.invalid_referer == Some(true) { "1" } else { "" }))
+            }
             Var::Unprovided(_) => Value::NotFound,
             Var::Map(slot) => slot.0.get().map_or(Value::Unknown, |map| self.mapped(map)),
             Var::Split(slot) => slot.0.get().map_or(Value::Unknown, |split| self.keep(std::ptr::from_ref(split).cast(), false, || crate::split::evaluate(split, self))),
@@ -459,6 +468,10 @@ impl Env for Asked {
         self.internal
     }
 
+    fn searching(&mut self) {
+        self.invalid_referer = None;
+    }
+
     fn file(&self, path: &str, op: char) -> Option<bool> {
         let files = self.files.as_ref()?;
         let names = |p: &str| p.trim_end_matches('/').split('/').enumerate().filter(|(i, n)| *i == 0 || !n.is_empty()).map(|(_, n)| n.to_string()).collect::<Vec<_>>();
@@ -490,7 +503,11 @@ impl Env for Asked {
 }
 
 impl<'l, K: Kind> At<'l, K> for Asked {
-    fn enter(&mut self, _: &'l LevelOf<K>) {}
+    fn enter(&mut self, level: &'l LevelOf<K>) {
+        let mut failed = false;
+        let valid = level.referers.as_ref().is_none_or(|r| r.valid(self.header("referer"), &Steps::default(), &mut |_| failed = true));
+        self.invalid_referer = (!failed).then_some(!valid);
+    }
 }
 
 #[cfg(test)]

@@ -1,0 +1,412 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        server_name own.example *.own.example "~^re\d+\.example$";
+        location /no/ { return 200 "[$invalid_referer]"; }
+        location /if/ {
+            valid_referers none blocked server_names plain.example;
+            if ($invalid_referer) { return 403; }
+            return 200 "ok";
+        }
+        location /plain/ { valid_referers plain.example; return 200 "[$invalid_referer]"; }
+        location /names/ { valid_referers server_names; return 200 "[$invalid_referer]"; }
+        location /path/ { valid_referers a.example/dir b.example; return 200 "[$invalid_referer]"; }
+        location /wild/ { valid_referers *.head.example .both.example www.tail.* *.deep.head.example/d; return 200 "[$invalid_referer]"; }
+        location /regex/ { valid_referers ~\.google\. ~^x\.example/p$; return 200 "[$invalid_referer]"; }
+        location /inner/ {
+            valid_referers server_names;
+            if ($arg_q) { return 200 "if [$invalid_referer]"; }
+            limit_except GET { deny all; }
+            return 200 "[$invalid_referer]";
+        }
+        location /outer/ {
+            valid_referers none server_names ~outer;
+            location /outer/hosts/ { valid_referers a.example; return 200 "[$invalid_referer]"; }
+            location /outer/regex/ { valid_referers ~inner; return 200 "[$invalid_referer]"; }
+        }
+        location /kept/ {
+            valid_referers a.example;
+            if ($invalid_referer) { rewrite ^ /plain/ last; }
+            return 200 "kept";
+        }
+        location /later/ { valid_referers a.example; rewrite ^ /plain/ last; }
+    }
+    server {
+        listen 8080 default_server;
+        server_name "";
+        valid_referers server_names;
+        if ($invalid_referer) { return 403; }
+        location / { return 200 "unnamed"; }
+    }
+}
+'''
+
+[[request]]
+path = "/no/"
+host = "own.example"
+
+[[request]]
+path = "/no/"
+host = "own.example"
+headers = { Referer = "http://x.example/" }
+
+[[request]]
+path = "/if/"
+host = "own.example"
+
+[[request]]
+path = "/if/"
+host = "own.example"
+headers = { Referer = "" }
+
+[[request]]
+path = "/if/"
+host = "own.example"
+headers = { Referer = "x" }
+
+[[request]]
+path = "/if/"
+host = "own.example"
+headers = { Referer = "foobar" }
+
+[[request]]
+path = "/if/"
+host = "own.example"
+headers = { Referer = "ftp://plain.example/" }
+
+[[request]]
+path = "/if/"
+host = "own.example"
+headers = { Referer = "http://a.b" }
+
+[[request]]
+path = "/if/"
+host = "own.example"
+headers = { Referer = "http://plain.example/x" }
+
+[[request]]
+path = "/if/"
+host = "own.example"
+headers = { Referer = "HTTPS://PLAIN.example:8443/x" }
+
+[[request]]
+path = "/if/"
+host = "own.example"
+headers = { Referer = "http://other.example/" }
+
+[[request]]
+path = "/if/"
+host = "own.example"
+headers = { Referer = "http://own.example" }
+
+[[request]]
+path = "/if/"
+host = "own.example"
+headers = { Referer = "http://a.own.example/" }
+
+[[request]]
+path = "/if/"
+host = "own.example"
+headers = { Referer = "http://re1.example/" }
+
+[[request]]
+path = "/if/"
+host = "own.example"
+headers = { Referer = "http://rex.example/" }
+
+[[request]]
+path = "/plain/"
+host = "own.example"
+
+[[request]]
+path = "/plain/"
+host = "own.example"
+headers = { Referer = "" }
+
+[[request]]
+path = "/plain/"
+host = "own.example"
+headers = { Referer = "foobar" }
+
+[[request]]
+path = "/plain/"
+host = "own.example"
+headers = { Referer = "http://plain.example" }
+
+[[request]]
+path = "/plain/"
+host = "own.example"
+headers = { Referer = "http://plain.example.org/" }
+
+[[request]]
+path = "/plain/"
+host = "own.example"
+headers = { Referer = "plain.example/longer" }
+
+[[request]]
+path = "/plain/"
+host = "own.example"
+headers = { Referer = "http://eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }
+
+[[request]]
+path = "/plain/"
+host = "own.example"
+headers = { Referer = "http://eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }
+
+[[request]]
+path = "/names/"
+host = "own.example"
+
+[[request]]
+path = "/names/"
+host = "own.example"
+headers = { Referer = "http://own.example/" }
+
+[[request]]
+path = "/names/"
+host = "own.example"
+headers = { Referer = "http://x.own.example/" }
+
+[[request]]
+path = "/names/"
+host = "own.example"
+headers = { Referer = "http://RE22.example:80/" }
+
+[[request]]
+path = "/names/"
+host = "own.example"
+headers = { Referer = "http://own.example.org/" }
+
+[[request]]
+path = "/path/"
+host = "own.example"
+headers = { Referer = "http://a.example/dir" }
+
+[[request]]
+path = "/path/"
+host = "own.example"
+headers = { Referer = "http://a.example:80/directory/x" }
+
+[[request]]
+path = "/path/"
+host = "own.example"
+headers = { Referer = "http://a.example/DIR" }
+
+[[request]]
+path = "/path/"
+host = "own.example"
+headers = { Referer = "http://a.example/" }
+
+[[request]]
+path = "/path/"
+host = "own.example"
+headers = { Referer = "http://a.example" }
+
+[[request]]
+path = "/path/"
+host = "own.example"
+headers = { Referer = "http://b.example/any" }
+
+[[request]]
+path = "/wild/"
+host = "own.example"
+headers = { Referer = "http://head.example/" }
+
+[[request]]
+path = "/wild/"
+host = "own.example"
+headers = { Referer = "http://x.head.example/" }
+
+[[request]]
+path = "/wild/"
+host = "own.example"
+headers = { Referer = "http://x.y.head.example/" }
+
+[[request]]
+path = "/wild/"
+host = "own.example"
+headers = { Referer = "http://x.deep.head.example/" }
+
+[[request]]
+path = "/wild/"
+host = "own.example"
+headers = { Referer = "http://x.deep.head.example/d" }
+
+[[request]]
+path = "/wild/"
+host = "own.example"
+headers = { Referer = "http://deep.head.example/" }
+
+[[request]]
+path = "/wild/"
+host = "own.example"
+headers = { Referer = "http://both.example/" }
+
+[[request]]
+path = "/wild/"
+host = "own.example"
+headers = { Referer = "http://x.both.example/" }
+
+[[request]]
+path = "/wild/"
+host = "own.example"
+headers = { Referer = "http://www.tail.org/" }
+
+[[request]]
+path = "/wild/"
+host = "own.example"
+headers = { Referer = "http://www.tail/" }
+
+[[request]]
+path = "/wild/"
+host = "own.example"
+headers = { Referer = "http://www.tail./" }
+
+[[request]]
+path = "/wild/"
+host = "own.example"
+headers = { Referer = "http://www.tail.co.uk/" }
+
+[[request]]
+path = "/wild/"
+host = "own.example"
+headers = { Referer = "http://.head.example/" }
+
+[[request]]
+path = "/regex/"
+host = "own.example"
+headers = { Referer = "http://www.google.com/" }
+
+[[request]]
+path = "/regex/"
+host = "own.example"
+headers = { Referer = "http://WWW.GOOGLE.com/" }
+
+[[request]]
+path = "/regex/"
+host = "own.example"
+headers = { Referer = "http://a.example/?q=.google." }
+
+[[request]]
+path = "/regex/"
+host = "own.example"
+headers = { Referer = "http://x.example/p" }
+
+[[request]]
+path = "/regex/"
+host = "own.example"
+headers = { Referer = "http://x.example/pq" }
+
+[[request]]
+path = "/regex/"
+host = "own.example"
+
+[[request]]
+path = "/inner/"
+host = "own.example"
+headers = { Referer = "http://own.example/" }
+
+[[request]]
+path = "/inner/"
+host = "own.example"
+headers = { Referer = "http://re1.example/" }
+
+[[request]]
+path = "/inner/"
+host = "own.example"
+headers = { Referer = "http://no.example/" }
+
+[[request]]
+path = "/inner/?q=1"
+host = "own.example"
+headers = { Referer = "http://own.example/" }
+
+[[request]]
+path = "/inner/?q=1"
+host = "own.example"
+headers = { Referer = "http://re1.example/" }
+
+[[request]]
+path = "/inner/?q=1"
+host = "own.example"
+headers = { Referer = "http://no.example/" }
+
+[[request]]
+path = "/outer/hosts/"
+host = "own.example"
+
+[[request]]
+path = "/outer/hosts/"
+host = "own.example"
+headers = { Referer = "http://a.example/" }
+
+[[request]]
+path = "/outer/hosts/"
+host = "own.example"
+headers = { Referer = "http://outer.example/" }
+
+[[request]]
+path = "/outer/hosts/"
+host = "own.example"
+headers = { Referer = "http://re1.example/" }
+
+[[request]]
+path = "/outer/hosts/"
+host = "own.example"
+headers = { Referer = "http://own.example/" }
+
+[[request]]
+path = "/outer/regex/"
+host = "own.example"
+headers = { Referer = "http://inner.example/" }
+
+[[request]]
+path = "/outer/regex/"
+host = "own.example"
+headers = { Referer = "http://outer.example/" }
+
+[[request]]
+path = "/outer/regex/"
+host = "own.example"
+headers = { Referer = "http://re1.example/" }
+
+[[request]]
+path = "/outer/regex/"
+host = "own.example"
+headers = { Referer = "http://own.example/" }
+
+[[request]]
+path = "/kept/"
+host = "own.example"
+headers = { Referer = "http://a.example/" }
+
+[[request]]
+path = "/kept/"
+host = "own.example"
+headers = { Referer = "http://plain.example/" }
+
+[[request]]
+path = "/later/"
+host = "own.example"
+headers = { Referer = "http://a.example/" }
+
+[[request]]
+path = "/later/"
+host = "own.example"
+headers = { Referer = "http://plain.example/" }
+
+[[request]]
+path = "/"
+host = "none.example"
+
+[[request]]
+path = "/"
+host = "none.example"
+headers = { Referer = "http:///abcdef" }
+
+[[request]]
+path = "/"
+host = "none.example"
+headers = { Referer = "http://no.example/" }

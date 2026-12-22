@@ -10,6 +10,7 @@ pub struct Referers {
     pub hosts: Vec<(ServerName, Option<String>)>,
     pub regexes: Vec<Regex>,
     pub name_regexes: Vec<Regex>,
+    pub outer_name_regexes: bool,
 }
 
 impl Referers {
@@ -42,12 +43,20 @@ impl Referers {
         given.chain(names.iter().map(String::as_str)).try_for_each(|host| add_host(&mut hosts, host, None))
     }
 
+    pub fn inside(mut self, outer: Option<&Referers>) -> Referers {
+        let Some(outer) = outer else { return self };
+        if self.regexes.is_empty() { self.regexes.clone_from(&outer.regexes) }
+        self.outer_name_regexes = outer.server_names || outer.outer_name_regexes;
+        self
+    }
+
     pub fn add_server_names(&mut self, names: &[ServerName]) {
-        if !self.server_names { return }
+        if self.server_names && names.is_empty() { self.hosts.push((ServerName::Exact(String::new()), None)) }
         for n in names {
             match n {
                 ServerName::Regex(re) => self.name_regexes.push(re.clone()),
-                n => self.hosts.push((n.clone(), None)),
+                n if self.server_names => self.hosts.push((n.clone(), None)),
+                _ => {}
             }
         }
     }
@@ -55,7 +64,7 @@ impl Referers {
     fn uri(&self, host: &str) -> Option<&Option<String>> {
         let exact = self.hosts.iter().find(|(n, _)| matches!(n, ServerName::Exact(e) if e == host));
         let longest = |f: &dyn Fn(&ServerName) -> Option<usize>| self.hosts.iter().filter_map(|(n, u)| f(n).map(|l| (l, u))).max_by_key(|(l, _)| *l).map(|(_, u)| u);
-        let head = || longest(&|n| match n { ServerName::Leading(s) if host.len() > s.len() && host.ends_with(s.as_str()) => Some(s.len()), _ => None });
+        let head = || longest(&|n| match n { ServerName::Leading(s) if host.ends_with(s.as_str()) => Some(s.len()), _ => None });
         let tail = || longest(&|n| match n { ServerName::Trailing(p) if host.starts_with(p.as_str()) => Some(p.len()), _ => None });
         exact.map(|(_, u)| u).or_else(head).or_else(tail)
     }
@@ -121,7 +130,7 @@ mod tests {
     #[test]
     fn hosts_wildcards_and_uris() {
         let r = referers("*.example.com www.example.* .example.net a.org/uri");
-        for ok in ["http://x.example.com", "https://a.b.example.com:80/", "http://www.example.zz", "http://example.net", "http://x.example.net", "http://a.org/urii", "http://A.org:8/uri"] {
+        for ok in ["http://x.example.com", "http://.example.com", "https://a.b.example.com:80/", "http://www.example.zz", "http://example.net", "http://x.example.net", "http://a.org/urii", "http://A.org:8/uri"] {
             assert!(r.valid(Some(ok), &Default::default(), &mut |_| {}), "{ok}");
         }
         for bad in ["http://example.com", "http://a.org/ur", "http://a.org/URI", "a.org/uri", "http://www.example", "ftp://x.example.com"] {
