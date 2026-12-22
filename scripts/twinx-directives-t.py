@@ -257,7 +257,7 @@ SAMPLES = {
     "thread_pool": ("tp threads=2", None),
     "uwsgi_ssl_password_file": ("password", None),
     "xml_entities": ("entities.dtd", None),
-    "xslt_stylesheet": ("test.xslt", None),
+    "xslt_stylesheet": ("%%TESTDIR%%/test.xslt", None),
 }
 
 LEFT_OUT = {}

@@ -93,6 +93,7 @@ pub mod stream;
 pub mod tls_load;
 pub mod unbound;
 pub mod upstream;
+pub mod xslt;
 pub mod zone;
 
 use access::access_net;
@@ -660,6 +661,8 @@ pub struct Builder<'a> {
     later: Later,
     raised_at_http_end: Option<(String, String)>,
     failed_at_http_end: bool,
+    sheet: Option<String>,
+    before_http: usize,
     pass_ports: pass_ports::PassPorts,
     unknown_zones: Vec<cache::UnknownZone>,
     zero_zones: Vec<String>,
@@ -890,21 +893,29 @@ fn read_placed(main: &[Directive], prefix: &Path, host: &dyn Host, kept: Option<
         }
     }
     let mut notes = if analysis { crate::config::Notes::taking() } else { crate::config::Notes::default() };
+    let sheet = if analysis { xslt::missing(written, prefix, host, &mut notes) } else { None };
+    let refused = |e: String| sheet.as_ref().map_or(e.clone(), |s| s.or_earlier(written, e));
     let main = if analysis {
         match skip_unimplemented(main, Some(Context::Main), &mut skips, &mut user, &mut notes) {
             Ok(s) => { skipped = s; &skipped[..] }
-            Err(e) => { hand(kept, notes); return Err(crate::check::earliest(written, e).into()) }
+            Err(e) => { hand(kept, notes); return Err(refused(crate::check::earliest(written, e)).into()) }
         }
     } else { main };
     let thread_pools = match thread_pools(main) {
         Ok(t) => t,
-        Err(e) => { hand(kept, notes); return Err(e.into()) }
+        Err(e) => { hand(kept, notes); return Err(refused(e).into()) }
     };
     let combined = Format { line: Template::parse_in(&crate::vars::Names { analyzing: analysis, ..Default::default() }, COMBINED)?, escape: Escape::Default };
     let formats = HashMap::from([("combined".to_string(), combined)]);
-    let mut b = Builder { prefix, host, analysis, loading, unread, partial, notes: std::cell::RefCell::new(notes), formats, format_names: HashMap::from([("combined".to_string(), "combined".to_string())]), logs: Default::default(), upstreams: HashMap::new(), upstream_names: HashMap::new(), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, location_named: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_logs: Default::default(), stream_maps: Vec::new(), stream_tables: Default::default(), stream_groups: Vec::new(), stream_group_names: HashMap::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), mails: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), clients: Vec::new(), stream_clients: 0, names: crate::vars::Names { user, analyzing: analysis, ..Default::default() }, set: Vec::new(), skips, geoip: None, journal: Vec::new(), thread_pools, later: Later::default(), raised_at_http_end: None, failed_at_http_end: false, pass_ports: Default::default(), unknown_zones: Vec::new(), zero_zones: Vec::new(), ssl_on_in_http: false, block_end: String::new() };
+    let mut b = Builder { prefix, host, analysis, loading, unread, partial, notes: std::cell::RefCell::new(notes), formats, format_names: HashMap::from([("combined".to_string(), "combined".to_string())]), logs: Default::default(), upstreams: HashMap::new(), upstream_names: HashMap::new(), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, location_named: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_logs: Default::default(), stream_maps: Vec::new(), stream_tables: Default::default(), stream_groups: Vec::new(), stream_group_names: HashMap::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), mails: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), clients: Vec::new(), stream_clients: 0, names: crate::vars::Names { user, analyzing: analysis, ..Default::default() }, set: Vec::new(), skips, geoip: None, journal: Vec::new(), thread_pools, later: Later::default(), raised_at_http_end: None, failed_at_http_end: false, pass_ports: Default::default(), unknown_zones: Vec::new(), zero_zones: Vec::new(), ssl_on_in_http: false, block_end: String::new(), sheet: sheet.as_ref().map(|s| s.error.clone()), before_http: 0 };
     let mut config = ReadConfig { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), advice: Vec::new(), emerg_logs: Default::default(), alert_logs: Default::default(), crit_logs: Default::default(), notice_logs: Default::default(), warn_logs: Default::default(), logs: Default::default(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), mail: Default::default(), stream: Default::default(), upstreams: Default::default(), caches: Default::default(), user_variables: Vec::new(), capture_variables: Vec::new() };
-    let error = fill(main, written, prefix, &mut b, &mut config).map_err(|e| earlier_hash_error(host, main, crate::check::earliest(written, e)));
+    let mut error = fill(main, written, prefix, &mut b, &mut config).map_err(|e| refused(earlier_hash_error(host, main, crate::check::earliest(written, e))));
+    if let (Some(s), Err(e)) = (&sheet, &error) && *e == s.error {
+        s.reached(written, &mut b.journal, b.before_http);
+        let (earlier, rest) = s.refused_before(written, b.notes.take());
+        for n in rest { b.notes.borrow_mut().push(n) }
+        if let Some(e) = earlier { error = Err(e) }
+    }
     config.user_variables = b.names.user.clone();
     config.capture_variables = b.names.captures.clone();
     hand(kept, b.notes.take());
