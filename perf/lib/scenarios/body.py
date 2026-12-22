@@ -12,7 +12,7 @@ SCENARIOS = [
      "files": {"html/static/64k.html": TEXT},
      "expect": {**proxied(len(FILTERED)), "content-length": None, "last-modified": None}},
     {"feature": "mirror", "name": "mirror, 64k POST", "path": "/post", "post": True,
-     "before": "map $upstream_status $mirrored { 200 1; default 0; }",
+     "before": "map $status $mirrored { 200 1; default 0; }",
      "http": f"upstream backend {{ server 127.0.0.1:{BACKEND}; keepalive 128; }}",
      "server": "location / { mirror /mirror; proxy_pass http://backend; } "
                "location = /mirror { internal; proxy_pass http://backend$request_uri; log_subrequest on; "
