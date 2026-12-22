@@ -39,6 +39,11 @@ http {
             limit_except GET {
             }
         }
+        location /code/ {
+            limit_except GET {
+            }
+            try_files /none =418;
+        }
         location /error {
             error_page 404 =200 /return/;
             return 404;
@@ -65,6 +70,7 @@ http {
 "/srv/www/if/in.txt" = "file"
 "/srv/www/named/in.txt" = "file"
 "/srv/www/try/in.txt" = "file"
+"/srv/www/code/in.txt" = "file"
 
 [[request]]
 path = "/return/"
@@ -114,6 +120,13 @@ path = "/try/"
 [[request]]
 method = "POST"
 path = "/try/"
+
+[[request]]
+path = "/code/"
+
+[[request]]
+method = "POST"
+path = "/code/"
 
 [[request]]
 path = "/error"

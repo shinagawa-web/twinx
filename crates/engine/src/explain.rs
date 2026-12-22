@@ -1147,6 +1147,7 @@ mod tests {
         assert_eq!(said(get.not_evaluated()), ["t:7 rewrite ^/o /n", "t:12 try_files $uri =404", " index index.html"]);
         let post = choose(&a.config, &ask("a", "POST", "/")).unwrap().ok().unwrap();
         assert!(said(post.settings()).contains(&"t:9 limit_except GET".to_string()) && said(post.settings()).contains(&"t:10 proxy_pass http://127.0.0.1:81".to_string()), "{:?}", post.settings());
+        assert!(!said(post.settings()).iter().chain(&said(post.not_evaluated())).any(|s| s.contains("try_files")), "{:?} {:?}", post.settings(), post.not_evaluated());
         let dir = choose(&a.config, &ask("a", "GET", "/d/x")).unwrap().ok().unwrap();
         assert_eq!(said(dir.not_evaluated()), ["t:7 rewrite ^/o /n"]);
     }

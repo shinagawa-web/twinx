@@ -285,10 +285,37 @@ impl Builder<'_> {
             if let ReadOp::If(_, body, to, _) = &mut level.script[i] { (*body, *to) = (std::mem::take(&mut inner.script), Arc::new(inner)); }
         }
         if let Some((methods, d)) = limit {
-            let mut inner = ReadLevel { script: Vec::new(), ..level.clone() };
+            let mut inner = ReadLevel { try_files: None, script: Vec::new(), ..level.clone() };
             self.level(d.block.as_deref().unwrap_or_default(), LMT, &mut inner)?;
             level.limit_except = Some((methods, Arc::new(inner), Written { value: d.args.join(" "), at: d.at.clone() }));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::route::limited;
+    use std::path::Path;
+
+    #[test]
+    fn limit_except_does_not_take_the_try_files_of_its_location() {
+        let text = "events { }\nhttp {\nserver {\nroot /r;\ntry_files /s =404;\nlocation /a/ {\nlimit_except GET { }\ntry_files /none =418;\nlocation /a/b/ {\ntry_files /b =404;\nlimit_except POST { deny all; }\n}\n}\n}\n}";
+        for minor in ["1.18", "1.31"] {
+            crate::nginx_version::with(crate::nginx_version::NginxVersion::find(minor).ok(), || {
+                let main = crate::config::parse(text, Path::new("t"), &crate::config::tests::Mem(Vec::new())).unwrap();
+                let read = crate::conf::read(&main, Path::new("/p"), &crate::conf::tests::Literals, None).unwrap_or_else(|r| panic!("{}", r.error));
+                assert_eq!(read.error, Ok(()));
+                let server = &read.config.servers[0];
+                assert_eq!(server.level.try_files.as_ref().unwrap().at, "t:5");
+                for (path, taken, at) in [("/a/", "POST", "t:8"), ("/a/b/", "GET", "t:10")] {
+                    let level = &server.locations.iter().find(|l| l.path == path).unwrap().level;
+                    let inner = limited(level, taken).unwrap();
+                    assert_eq!(level.try_files.as_ref().unwrap().at, at, "{minor} {path}");
+                    assert!(inner.try_files.is_none(), "{minor} {path}");
+                    assert_eq!(inner.root_written.as_ref().unwrap().1.at, "t:4", "{minor} {path}");
+                }
+            });
+        }
     }
 }
