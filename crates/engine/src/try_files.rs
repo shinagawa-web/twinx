@@ -33,6 +33,10 @@ pub fn os_path(name: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
+pub fn alias_refused<K: Kind>(level: &LevelOf<K>, rewritten: bool) -> bool {
+    level.alias.is_some() && rewritten
+}
+
 pub fn tried<K: Kind>(tf: &TryFiles, level: &LevelOf<K>, uri: &str, render: impl Fn(&Template) -> String, is_dir: impl Fn(&Path) -> Option<bool>) -> Option<(String, PathBuf)> {
     tf.files.iter().find_map(|(t, wants_dir)| {
         let name = name(t, &render);
@@ -90,6 +94,13 @@ mod tests {
         assert_eq!(dir(&level, rendered), PathBuf::from("/al/"));
         let level = LevelOf::<Plain> { root: "/fixed".into(), root_vars: Some(Template::parse("/w$uri").unwrap()), ..LevelOf::default() };
         assert_eq!(dir(&level, rendered), PathBuf::from("/w/v"));
+    }
+
+    #[test]
+    fn alias_is_refused_only_with_a_rewritten_uri() {
+        let level = |alias: Option<&str>| LevelOf::<Plain> { alias: alias.map(Into::into), ..LevelOf::default() };
+        assert!(alias_refused(&level(Some("/al/")), true));
+        assert!(!alias_refused(&level(Some("/al/")), false) && !alias_refused(&level(None), true));
     }
 
     #[test]

@@ -3016,6 +3016,7 @@ async fn fastcgi_stdout(mut from: Conn, mut buf: Vec<u8>, mut to: tokio::io::Dup
 }
 
 async fn try_files(tf: &TryFiles, level: &Level, r: &Request, prefix: &str, client: Option<&mut Stream>) -> Response {
+    if let Some(refused) = alias_refused(level, r, prefix) { return refused }
     if let Some((name, path)) = tried_file(tf, level, r) {
         let to = Request { uri: name, ..r.clone() };
         return upstream(level, &to, prefix, client, || if to.uri.ends_with('/') { index(level, &to, &path) } else { file_at(level, &to, path) }).await;
@@ -4247,12 +4248,15 @@ fn dav_copy(level: &Level, r: &Request, prefix: &str, moving: bool) -> Result<Re
     Ok(no_content())
 }
 
+fn alias_refused(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
+    if !twinx_engine::try_files::alias_refused(level, r.rewritten()) { return None }
+    log_at(level, r, "alert", &format!("\"alias\" cannot be used in location \"{prefix}\" where URI was rewritten"), "");
+    Some(special(500))
+}
+
 fn file(level: &Level, r: &Request, prefix: &str) -> Response {
     if !matches!(r.method.as_str(), "GET" | "HEAD" | "POST") { return special(405); }
-    if level.alias.is_some() && r.rewritten() {
-        log_at(level, r, "alert", &format!("\"alias\" cannot be used in location \"{prefix}\" where URI was rewritten"), "");
-        return special(500);
-    }
+    if let Some(refused) = alias_refused(level, r, prefix) { return refused }
     let path = file_path(level, r, prefix);
     if r.uri.ends_with('/') { return random_index(level, r, &path).unwrap_or_else(|| index(level, r, &path)); }
     file_at(level, r, path)
@@ -11983,6 +11987,26 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(get("/k/ab").1, b"F");
         assert_eq!((get("/q/x?b=1").1, get("/q/x").1), (b"[][]".to_vec(), b"[][]".to_vec()));
         assert!(std::fs::read_to_string(dir.join("errors")).unwrap().contains("[alert] ") && std::fs::read_to_string(dir.join("errors")).unwrap().contains("\"alias\" cannot be used in location \"/b/\" where URI was rewritten"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn try_files_refuses_alias_once_the_uri_was_rewritten() {
+        let _busy = serving_on();
+        let dir = files("alias-rewritten-try-files");
+        std::fs::write(dir.join("ab"), b"F").unwrap();
+        let directives = "location /b/ { alias DIR/; rewrite ^/b/(.*)$ /$1 break; try_files $uri =404; } location /r/ { alias DIR/; rewrite ^/r/(.*)$ $1 break; try_files $uri =404; }
+            location /u/ { alias DIR/; rewrite ^/u/(.*)$ /../$1 break; try_files $uri $uri/ =404; } location /f/ { alias DIR/; rewrite ^ /x break; try_files /none /k/ab; }
+            location ~ ^/c/(.*)$ { alias DIR/$1; rewrite ^/c/(.*)$ /$1 break; try_files $uri =404; } location /l/ { rewrite ^/l/(.*)$ /k/$1 last; }
+            location /k/ { alias DIR/; try_files $uri =404; } location /m/ { alias DIR/; rewrite ^/none/(.*)$ /$1 break; try_files $uri =404; }
+            location /o/ { root DIR; rewrite ^/o/(.*)$ /$1 break; try_files $uri =404; }".replace("DIR", &dir.display().to_string());
+        let get = |uri: &str| parted(&block_on(received(&serves_files(&dir, &directives), &format!("GET {uri} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"))));
+        for uri in ["/b/ab", "/b/none", "/r/ab", "/u/ab", "/f/ab", "/c/ab"] { assert!(get(uri).0.starts_with("HTTP/1.1 500 "), "{uri}"); }
+        let errors = std::fs::read_to_string(dir.join("errors")).unwrap();
+        for location in ["/b/", "/r/", "/u/", "/f/", "^/c/(.*)$"] {
+            assert!(errors.contains(&format!("\"alias\" cannot be used in location \"{location}\" where URI was rewritten")), "{location}: {errors}");
+        }
+        for uri in ["/k/ab", "/l/ab", "/m/ab", "/o/ab"] { assert_eq!(get(uri).1, b"F", "{uri}"); }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

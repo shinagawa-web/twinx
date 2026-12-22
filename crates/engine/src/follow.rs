@@ -380,12 +380,12 @@ fn indexed<K: Kind>(level: &LevelOf<K>, env: &impl Env, valid: bool) -> Option<I
     let missing = |code: u16, what: &str| Some(Indexed::Missing(code, format!("{what} {} status={code}", path.as_ref()?))).filter(|_| ends);
     if !uri.ends_with('/') {
         if !ends { return None }
-        if level.alias.is_some() && !valid { return env.tested("/", 'e').map(|_| Indexed::Rewritten) }
+        if crate::try_files::alias_refused(level, !valid) { return env.tested("/", 'e').map(|_| Indexed::Rewritten) }
         return if ask("", 'e')? { None } else { missing(404, "no file") }
     }
     if !crate::index::handled(level, &method, &uri) { return None }
     let absolute = level.index.first().is_some_and(|t| matches!(t.0.first(), Some(Part::Text(s)) if s.starts_with('/')) && t.0.len() == 1);
-    if level.alias.is_some() && !valid && !absolute { return Some(Indexed::Rewritten) }
+    if crate::try_files::alias_refused(level, !valid) && !absolute { return Some(Indexed::Rewritten) }
     match crate::index::target(level.index.iter().map(known), &uri, |name| ask(name, 'e'), || ask("", 'd'))? {
         Target::Uri(uri) => Some(Indexed::Uri(uri)),
         Target::NoDirectory => missing(404, "no directory"),
@@ -397,7 +397,7 @@ fn indexed<K: Kind>(level: &LevelOf<K>, env: &impl Env, valid: bool) -> Option<I
 fn tried<K: Kind>(level: &LevelOf<K>, env: &mut impl Env, going: &mut Going, said: &mut Vec<Step>) -> Option<Tried> {
     let tf = level.try_files.as_deref()?;
     let mut say = |line: String| if going.explained { said.push(Step::Said(line)) };
-    if level.alias.is_some() && !going.valid {
+    if crate::try_files::alias_refused(level, !going.valid) {
         say(format!("try_files {} status=500 alias where the URI was rewritten", tf.at));
         return Some(Tried::Rewritten)
     }
