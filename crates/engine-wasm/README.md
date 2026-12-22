@@ -40,7 +40,7 @@ const timed = check(files, "nginx.conf", undefined, true, { mtimes: { "r.conf": 
 | `warnings` | the warnings nginx prints |
 | `ignored` | parameters that are read and have no effect |
 | `conflicts` | settings that cancel each other, such as a server name used twice |
-| `start` | what nginx writes to its log when it starts, the notices and warnings twinx knows; empty when `refused` is `true` |
+| `start` | what nginx writes to its log when it starts, the notices and warnings twinx knows; empty when `refused` is `true`; it ends when nginx has started its processes and can serve, so it has `start cache loader process <pid>` but not what that process logs when it begins its work 60 s later (`http file cache: ...`) nor its exit (`cache loader process <pid> exited with code 0`) |
 | `refused` | `true` when `twinx check` would end with exit code 1 for this answer |
 | `wrapped` | `true` when the main file has no `http`, `events`, `stream` or `mail` block and was read as the inside of a `server` block (it has a `location`, and everything in it may stand in `server`) or else of an `http` block |
 
