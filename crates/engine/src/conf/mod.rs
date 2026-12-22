@@ -90,6 +90,7 @@ pub mod plain;
 pub mod server;
 pub mod stream;
 pub mod tls_load;
+pub mod unbound;
 pub mod upstream;
 pub mod zone;
 
@@ -731,6 +732,7 @@ pub struct Checked {
     pub warnings: Vec<String>,
     pub conflicts: Vec<(String, String)>,
     pub advice: Vec<(String, String)>,
+    pub unbound: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -743,13 +745,13 @@ pub struct Accepted {
 
 pub fn check(main: &[Directive], prefix: &Path, host: &dyn Host, notes: Vec<crate::config::Note>) -> (Result<Checked, Refused>, Vec<crate::config::Note>) {
     let (accepted, notes) = accept(main, prefix, host, notes);
-    if host.asks_system() { return checked((accepted, notes)) }
-    checked((open_file_limit(main, host, accepted), notes))
+    if host.asks_system() { return checked(main, (accepted, notes)) }
+    checked(main, (open_file_limit(main, host, accepted), notes))
 }
 
 pub fn check_loading(main: &[Directive], prefix: &Path, host: &dyn Host, notes: Vec<crate::config::Note>, tls: journal::TlsLoader<'_>) -> (Result<Checked, Refused>, Vec<crate::config::Note>) {
     let (accepted, notes) = accept_in(main, prefix, host, notes, Some(tls));
-    checked((open_file_limit(main, host, accepted), notes))
+    checked(main, (open_file_limit(main, host, accepted), notes))
 }
 
 fn open_file_limit(main: &[Directive], host: &dyn Host, accepted: Result<Accepted, Refused>) -> Result<Accepted, Refused> {
@@ -761,8 +763,12 @@ fn open_file_limit(main: &[Directive], host: &dyn Host, accepted: Result<Accepte
     })
 }
 
-fn checked((accepted, notes): (Result<Accepted, Refused>, Vec<crate::config::Note>)) -> (Result<Checked, Refused>, Vec<crate::config::Note>) {
-    (accepted.map(|Accepted { config: ReadConfig { ignored, warnings, conflicts, advice, .. }, .. }| Checked { ignored, warnings, conflicts, advice }), notes)
+fn checked(main: &[Directive], (accepted, notes): (Result<Accepted, Refused>, Vec<crate::config::Note>)) -> (Result<Checked, Refused>, Vec<crate::config::Note>) {
+    (accepted.map(|a| {
+        let unbound = unbound::bind_failures(main, &a);
+        let ReadConfig { ignored, warnings, conflicts, advice, .. } = a.config;
+        Checked { ignored, warnings, conflicts, advice, unbound }
+    }), notes)
 }
 
 pub fn accept(main: &[Directive], prefix: &Path, host: &dyn Host, notes: Vec<crate::config::Note>) -> (Result<Accepted, Refused>, Vec<crate::config::Note>) {

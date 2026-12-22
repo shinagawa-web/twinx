@@ -65,7 +65,11 @@ pub fn check_loading(text: &[u8], file: &Path, files: &impl Files, host: &dyn Ho
 }
 
 fn starting((answer, notes): (Result<conf::Checked, Refused>, Vec<Note>), main: &[Directive], host: &dyn Host) -> (Result<(conf::Checked, Vec<String>), Refused>, Vec<Note>) {
-    (answer.map(|c| (c, start(main, host))), notes)
+    (answer.map(|mut c| {
+        let unbound = std::mem::take(&mut c.unbound);
+        let lines = if unbound.is_empty() { start(main, host) } else { unbound };
+        (c, lines)
+    }), notes)
 }
 
 const MAX_PROCESSES: usize = 1024;
@@ -616,6 +620,54 @@ mod tests {
             assert_eq!(start(&format!("master_process {off};\nworker_processes 3;\nevents {{ }}\n")), started("1.30.6", 0)[..2]);
         }
         assert_eq!(start("events { }\nhttp {\nproxy_timeout 1s;\n}\n"), Vec::<Said>::new());
+    }
+
+    #[test]
+    fn two_listens_the_kernel_refuses_together_are_the_whole_start_list() {
+        let start = |text: &str| {
+            let report = checked(&format!("worker_processes 2;\nevents {{ }}\n{text}\n"), Vec::new());
+            assert_eq!(report.error, None, "{text}");
+            report.start
+        };
+        let servers = |listens: &[&str], rest: &str| listens.iter().map(|l| format!("server {{ listen {l}; {rest} }}\n")).collect::<String>();
+        let stream = |listens: &[&str]| format!("stream {{\n{}}}\n", servers(listens, "return a;"));
+        let http = |listens: &[&str]| format!("http {{\n{}}}\n", servers(listens, ""));
+        let mail = |listens: &[&str]| format!("mail {{\nauth_http 127.0.0.1:1;\n{}}}\n", servers(listens, "protocol imap;"));
+        let refused = |round: &[&str]| {
+            let round: Vec<String> = round.iter().map(|a| format!("bind() to {a} failed (98: Address already in use)")).collect();
+            vec![round; 5].concat().into_iter().chain(["still could not bind()".to_string()]).map(Said::from).collect::<Vec<_>>()
+        };
+        for (text, round) in [
+            (stream(&["localhost:9000 bind", "*:9000 bind"]), &["0.0.0.0:9000"][..]),
+            (stream(&["9000", "127.0.0.1:9000 bind"]), &["0.0.0.0:9000"]),
+            (stream(&["127.0.0.1:9000 bind", "127.0.0.2:9000 bind", "9000"]), &["0.0.0.0:9000"]),
+            (stream(&["127.0.0.1:9000 reuseport", "9000"]), &["0.0.0.0:9000"]),
+            (stream(&["127.0.0.1:9000 bind", "9000 reuseport"]), &["0.0.0.0:9000", "0.0.0.0:9000"]),
+            (stream(&["9000", "[::]:9000 ipv6only=off"]), &["[::]:9000"]),
+            (http(&["127.0.0.1:9000 bind", "9000"]), &["0.0.0.0:9000"]),
+            (http(&["127.0.0.1:9000 backlog=5", "9000"]), &["0.0.0.0:9000"]),
+            (http(&["127.0.0.1:9000-9001 bind", "9000-9001"]), &["0.0.0.0:9000", "0.0.0.0:9001"]),
+            (mail(&["127.0.0.1:9000 bind", "9000"]), &["0.0.0.0:9000"]),
+            (http(&["9000"]) + &stream(&["9000"]), &["0.0.0.0:9000"]),
+            (stream(&["9000"]) + &http(&["127.0.0.1:9000"]), &["127.0.0.1:9000"]),
+            (http(&["unix:/tmp/a.sock"]) + &stream(&["unix:/tmp/a.sock"]), &["unix:/tmp/a.sock"]),
+            (format!("master_process off;\n{}", stream(&["127.0.0.1:9000 bind", "9000 reuseport"])), &["0.0.0.0:9000"]),
+        ] {
+            assert_eq!(start(&text), refused(round), "{text}");
+        }
+        for text in [
+            stream(&["127.0.0.1:9000", "9000 bind"]),
+            stream(&["127.0.0.1:9000 bind", "127.0.0.2:9000 bind"]),
+            stream(&["127.0.0.1:9000 udp bind", "9000 udp"]),
+            stream(&["127.0.0.1:9000 reuseport", "9000 reuseport"]),
+            stream(&["9000", "[::]:9000"]),
+            stream(&["a.example:9000 bind", "9000"]),
+            http(&["localhost:9000 default_server", "*:9000 default_server"]),
+            http(&["9000 reuseport"]) + &stream(&["9000 reuseport"]),
+            http(&["9000"]) + &stream(&["9000 udp"]),
+        ] {
+            assert_eq!(start(&text), started("1.30.6", 2), "{text}");
+        }
     }
 
     struct Controlled<'a>(&'a Mem);
