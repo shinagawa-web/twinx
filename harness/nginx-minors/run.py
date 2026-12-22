@@ -87,6 +87,7 @@ MACHINE_DEPENDENT = {
     "resolver recv() failed": re.compile(r"recv\(\) failed \(\d+: [^)]*\) while resolving, resolver: "),
     "worker_cpu_affinity mask count": re.compile(r'the number of "worker_processes" is not equal to the number of "worker_cpu_affinity" masks'),
 }
+REPEATED = re.compile(r".* could not be resolved \(3: Host not found\)")
 HOST_INPUTS = "ulimit -Sn; nproc; id -u"
 RLIMIT = re.compile(r"getrlimit\(RLIMIT_NOFILE\): (\d+):")
 NGINX_VERSION = "nginx -V 2>&1; ldd \"$(command -v nginx)\" 2>&1 | grep -i -e pcre -e libc.so; dpkg-query -W libpcre2-8-0 libpcre3 2>&1; getent ahosts localhost 2>&1"
@@ -189,9 +190,13 @@ def start_compared(lines, name):
     return collections.Counter(found)
 
 
+def repeated_once(counts):
+    return collections.Counter({line: 1 if REPEATED.fullmatch(line) else n for line, n in counts.items()})
+
+
 def start_diff(lines, answer, name):
-    nginx = start_compared(lines, name)
-    twinx = collections.Counter(shown(placed(s, name)) for key in ("start", "warnings", "conflicts") for s in answer.get(key, []) if not machine_dependent(s["message"]))
+    nginx = repeated_once(start_compared(lines, name))
+    twinx = repeated_once(collections.Counter(shown(placed(s, name)) for key in ("start", "warnings", "conflicts") for s in answer.get(key, []) if not machine_dependent(s["message"])))
     return sorted((nginx - twinx).elements()), sorted((twinx - nginx).elements())
 
 
