@@ -1,0 +1,13 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        location / {
+            image_filter_sharpen 1;
+            root /a;
+            root /b;
+        }
+    }
+}
+'''

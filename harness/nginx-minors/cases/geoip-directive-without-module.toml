@@ -1,0 +1,10 @@
+conf = '''
+events { }
+http {
+    geoip_proxy 10.0.0.1;
+    server {
+        listen 8080;
+        return 200 "ok";
+    }
+}
+'''

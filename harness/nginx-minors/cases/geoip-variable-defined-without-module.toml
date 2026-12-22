@@ -1,0 +1,12 @@
+conf = '''
+events { }
+http {
+    map $uri $geoip_city {
+        default a;
+    }
+    server {
+        listen 8080;
+        return 200 $geoip_city;
+    }
+}
+'''

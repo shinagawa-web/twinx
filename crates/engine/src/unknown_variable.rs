@@ -3,7 +3,7 @@ use crate::conf::stream::{check_stream_variables_with, named_captures, script_va
 use crate::config::Directive;
 use crate::nginx_version::since;
 
-fn loaded(before: &[Directive], module: &str) -> bool {
+pub fn loaded(before: &[Directive], module: &str) -> bool {
     let file = format!("ngx_{module}_module.so");
     before.iter().filter(|d| d.name == "load_module").filter_map(|d| d.args.first()).any(|a| a.rsplit('/').next() == Some(&file))
 }

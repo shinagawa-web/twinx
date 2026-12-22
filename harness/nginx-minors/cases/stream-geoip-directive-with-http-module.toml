@@ -1,0 +1,7 @@
+conf = '''
+load_module modules/ngx_http_geoip_module.so;
+events { }
+stream {
+    geoip_city /none.dat;
+}
+'''

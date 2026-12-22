@@ -1,0 +1,6 @@
+conf = '''
+events { }
+http {
+    xslt_types text/plain;
+}
+'''

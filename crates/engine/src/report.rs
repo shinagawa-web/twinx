@@ -200,6 +200,12 @@ fn refuses(note: &Note) -> bool {
     note.what.starts_with("unknown directive \"") || note.what.ends_with("\" is Lua (lua-nginx-module), which twinx does not run")
 }
 
+fn missing_module(main: &[Directive], error: Option<&str>, notes: &[Note]) -> Option<(String, Vec<String>)> {
+    let unread = |main_only: bool| notes.iter().any(|n| matches!(n.kind, NoteKind::Unread { inside } if !main_only || matches!(inside, None | Some(Context::Main))));
+    if unread(true) { return None }
+    crate::missing_module::first(main, error, !unread(false))
+}
+
 pub fn analyze<T>(text: &[u8], file: &Path, files: &impl Files, host: &dyn Host, read: impl FnOnce(&[Directive], &Path, &dyn Host, Vec<Note>) -> (Result<T, Refused>, Vec<Note>)) -> Analysis<T> {
     analyze_given("", text, file, files, host, read)
 }
@@ -220,7 +226,10 @@ pub fn analyze_given<T>(globals: &str, text: &[u8], file: &Path, files: &impl Fi
             let (read, _) = crate::config::read_up_to_error(text, file, dir, files);
             let mut warnings = Vec::new();
             let e = wrapping(&read.directives).map_or_else(|| crate::check::refusal_noting(&after_globals(read.directives.clone()), Context::Main, &mut warnings), |_| None).unwrap_or(e);
-            return Analysis { included: 0, wrapped: None, answer: Err(e.into()), notes: notes.into_vec(), warnings }
+            let main = after_globals(read.directives);
+            let notes = notes.into_vec();
+            let e = Some(&main).filter(|m| wrapping(m).is_none()).and_then(|m| missing_module(m, Some(&e), &notes)).map_or(e, |(e, _)| e);
+            return Analysis { included: 0, wrapped: None, answer: Err(e.into()), notes, warnings }
         }
     };
     let included = globals.read.len() + parsed.read.len();
@@ -244,13 +253,21 @@ pub fn analyze_given<T>(globals: &str, text: &[u8], file: &Path, files: &impl Fi
         None => &[],
     };
     notes.extend(partial.iter().map(|&inside| Note { kind: NoteKind::Partial { inside }, ..Note::new("", "") }));
-    let (answer, mut notes) = read(&main, dir, host, notes);
+    let (mut answer, mut notes) = read(&main, dir, host, notes);
     notes.retain(|n| !matches!(n.kind, NoteKind::Partial { .. }));
+    if wrapped.is_none() {
+        let noted = || notes.iter().find_map(|n| match &n.kind {
+            NoteKind::Refused { error } => Some(format!("{error} in {}", n.at)),
+            _ => refuses(n).then(|| format!("{} in {}", n.what, n.at)),
+        });
+        let error = answer.as_ref().err().map(|r| r.error.clone()).or_else(noted);
+        if let Some((error, warnings)) = missing_module(&main, error.as_deref(), &notes) { answer = Err(Refused { error, warnings }) }
+    }
     Analysis { included, wrapped, answer, notes, warnings }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::conf::tests::Literals;
     use crate::config::tests::{Mem, Timed, geo_base};
@@ -457,7 +474,10 @@ mod tests {
     #[test]
     fn a_quic_default_server_does_not_decide_the_certificates_of_tcp_servers() {
         let text = "events { }\nhttp {\nserver {\nlisten 443 quic;\nssl_reject_handshake on;\n}\nserver {\nlisten 443 ssl;\nssl_certificate a.crt;\nssl_certificate_key a.key;\n}\nserver {\nlisten 443 ssl;\nserver_name b;\n}\n}";
-        let report = checked(text, vec![("/c/a.crt", CERT), ("/c/a.key", KEY)]);
+        let report = {
+            let modules = ["/c/modules/ngx_http_geoip_module.so", "/c/modules/ngx_http_image_filter_module.so", "/c/modules/ngx_http_xslt_filter_module.so", "/c/modules/ngx_stream_geoip_module.so"];
+            checked(text, [("/c/a.crt", CERT), ("/c/a.key", KEY)].into_iter().chain(modules.map(|m| (m, MODULE))).collect())
+        };
         assert_eq!((report.refused, &report.error, noted(&report)), (false, &None, Vec::<&str>::new()), "{text}");
     }
 
@@ -950,8 +970,12 @@ mod tests {
         }
     }
 
-    fn checked_at(minor: &str, text: &str) -> Report {
-        crate::nginx_version::with(crate::nginx_version::NginxVersion::find(minor).ok(), || checked(text, vec![("/c/a.crt", CERT), ("/c/a.key", KEY)]))
+    const MODULE: &str = "\x7fELF\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+
+    pub(crate) fn checked_at(minor: &str, text: &str) -> Report {
+        let modules = ["/c/modules/ngx_http_geoip_module.so", "/c/modules/ngx_http_image_filter_module.so", "/c/modules/ngx_http_xslt_filter_module.so", "/c/modules/ngx_stream_geoip_module.so"];
+        let files = [("/c/a.crt", CERT), ("/c/a.key", KEY)].into_iter().chain(modules.map(|m| (m, MODULE))).collect();
+        crate::nginx_version::with(crate::nginx_version::NginxVersion::find(minor).ok(), || checked(text, files))
     }
 
     #[test]
@@ -967,7 +991,7 @@ mod tests {
 
     #[test]
     fn an_xslt_flag_is_refused_as_each_minor_refuses_it() {
-        let http = |body: &str| format!("events {{ }}\nhttp {{\n{body}\n}}\n");
+        let http = |body: &str| format!("load_module modules/ngx_http_xslt_filter_module.so; events {{ }}\nhttp {{\n{body}\n}}\n");
         let invalid = |value: &str, name: &str| format!("invalid value \"{value}\" in \"{name}\" directive, it must be \"on\" or \"off\"");
         let entities = http("xml_external_entities maybe;");
         for v in crate::nginx_version::VERSIONS {
@@ -1334,7 +1358,7 @@ mod tests {
 
     #[test]
     fn an_image_filter_value_is_refused_as_each_minor_refuses_it() {
-        let http = |body: &str| format!("events {{ }}\nhttp {{\n{body}\n}}\n");
+        let http = |body: &str| format!("load_module modules/ngx_http_image_filter_module.so; events {{ }}\nhttp {{\n{body}\n}}\n");
         let error = |minor: &str, body: &str| checked_at(minor, &http(body)).error;
         for v in crate::nginx_version::VERSIONS {
             let minor = v.minor;

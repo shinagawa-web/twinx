@@ -1,0 +1,7 @@
+conf = '''
+events { }
+http {
+    image_filter_sharpen 1;
+}
+error_log "a;
+'''

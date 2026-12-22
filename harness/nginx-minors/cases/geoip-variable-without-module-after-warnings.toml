@@ -1,0 +1,14 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        server_name a/b;
+        return 200 $geoip_city;
+    }
+    server {
+        listen 8080;
+        server_name c/d;
+    }
+}
+'''
