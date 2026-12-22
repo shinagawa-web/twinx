@@ -1,0 +1,11 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate a$;
+        ssl_certificate_key /certs/key.pem;
+    }
+}
+proxy_pass http://127.0.0.1:8081;
+'''

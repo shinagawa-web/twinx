@@ -648,6 +648,20 @@ mod tests {
     }
 
     #[test]
+    fn a_default_temp_path_comes_before_a_refused_directive_after_http() {
+        let checked = |host: &Checked, text: &str| crate::report::check(text.as_bytes(), Path::new("t.conf"), &host.0, host).error.map(|e| e.to_string());
+        for (later, refused) in [
+            ("nosuch 1;", "unknown directive \"nosuch\" in t.conf:6"),
+            ("proxy_pass http://a;", "\"proxy_pass\" directive is not allowed here in t.conf:6"),
+            ("worker_processes 1 2;", "invalid number of arguments in \"worker_processes\" directive in t.conf:6"),
+        ] {
+            let text = format!("events {{ }}\nhttp {{\nproxy_cache_path /var/cache/nginx/proxy_temp keys_zone=a:1m;\nserver {{ listen 8080; }}\n}}\n{later}\n");
+            assert_eq!(checked(&NGINX, &text), used("/var/cache/nginx/proxy_temp", 3, 5));
+            assert_eq!(checked(&SERVER, &text).as_deref(), Some(refused));
+        }
+    }
+
+    #[test]
     fn a_default_temp_path_taken_in_a_later_server_comes_before_an_unknown_zone_of_its_module() {
         let modules = ["proxy", "fastcgi", "uwsgi", "scgi"];
         for (i, temp) in TEMPS.iter().enumerate() {

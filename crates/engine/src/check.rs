@@ -46,6 +46,19 @@ pub fn earliest(main: &[Directive], error: String) -> String {
     if line(&error).zip(line(&first)).is_some_and(|(e, f)| e < f || e == f && first.starts_with("unknown directive \"")) { error } else { first }
 }
 
+fn holds(d: &Directive, found: &dyn Fn(&Directive) -> bool) -> bool {
+    found(d) || inside(d).iter().any(|i| holds(i, found))
+}
+
+pub fn before_later(main: &[Directive], error: &str, server: Server) -> Option<(String, Vec<String>)> {
+    let (message, at) = error.rsplit_once(" in ")?;
+    let position = |found: &dyn Fn(&Directive) -> bool| main.iter().position(|d| holds(d, found));
+    let named = |d: &Directive| d.at == at && message.contains(&format!("\"{}\"", d.name));
+    let later = position(&named).or_else(|| position(&|d| d.at == at))?;
+    let mut warnings = Vec::new();
+    refusal_noting(&main[..later], Context::Main, server, &mut warnings).map(|first| (first, warnings))
+}
+
 fn refusal_in(block: &[Directive], ctx: Context, main: &[Directive], defaults: &mut Vec<(String, usize)>, ends: Option<Server>, warnings: &mut Vec<String>) -> Option<String> {
     block.iter().enumerate().find_map(|(i, d)| {
         let refusal = nginx_refusal(&d.name, Some(ctx), d.args.len(), Some(d.block.is_some()));
@@ -466,6 +479,34 @@ mod tests {
             assert_eq!(reported(text, ""), want, "{text}");
         }
         assert_eq!(reported("http {\n include a.conf;\n}\n", "server {\n nosuch;\n ;\n"), "unknown directive \"nosuch\" in /c/a.conf:2");
+    }
+
+    #[test]
+    fn an_error_at_the_end_of_http_comes_before_a_later_directive_that_is_refused() {
+        let image = "load_module modules/ngx_http_image_filter_module.so; ";
+        for v in crate::nginx_version::VERSIONS {
+            let error = |text: &str| crate::report::tests::checked_at(v.minor, text).error.map(|e| e.to_string().replace("/c/t.conf:", "t:"));
+            for (module, inner, want) in [
+                (image, "image_filter_sharpen $nosuch;", "unknown \"nosuch\" variable"),
+                ("", "server { listen 443 ssl; ssl_certificate a$; ssl_certificate_key k; }", "invalid variable name in t:3"),
+                ("", "server { return 200 $nosuch; }", "unknown \"nosuch\" variable"),
+                ("", "server { location /a { } location /a { } }", "duplicate location \"/a\" in t:2"),
+                ("", "server { proxy_buffers 2 4k; proxy_buffer_size 64k; }", "\"proxy_busy_buffers_size\" must be less than the size of all \"proxy_buffers\" minus one buffer in t:3"),
+                ("", "server { proxy_cache nosuch; }", "\"proxy_cache\" zone \"nosuch\" is unknown in t:3"),
+                ("", "server { listen 443 ssl; }", "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in t:2"),
+            ] {
+                for later in ["nosuch 1;", "proxy_pass http://a;", "worker_processes 1 2;"] {
+                    assert_eq!(error(&format!("{module}events {{ }} http {{\n{inner}\n}}\n{later}\n")).as_deref(), Some(want), "{} {inner} {later}", v.minor);
+                }
+            }
+            for (text, want) in [
+                ("events { }\nhttp {\nserver { return 200 $uri; }\n}\nnosuch 1;\n", "unknown directive \"nosuch\" in t:5"),
+                ("events { }\nnosuch 1;\nhttp {\nserver { return 200 $nosuch; }\n}\n", "unknown directive \"nosuch\" in t:2"),
+                ("events { }\nhttp {\nserver { return 200 $nosuch; }\n}\nstream {\nproxy_pass a;\n}\n", "unknown \"nosuch\" variable"),
+            ] {
+                assert_eq!(error(text).as_deref(), Some(want), "{} {text}", v.minor);
+            }
+        }
     }
 
     #[test]

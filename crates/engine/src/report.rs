@@ -264,7 +264,12 @@ pub fn analyze_given<T>(globals: &str, text: &[u8], file: &Path, files: &impl Fi
             NoteKind::Refused { error } => Some(format!("{error} in {}", n.at)),
             _ => refuses(n).then(|| format!("{} in {}", n.what, n.at)),
         });
-        let error = answer.as_ref().err().map(|r| r.error.clone()).or_else(noted);
+        let mut error = answer.as_ref().err().map(|r| r.error.clone()).or_else(noted);
+        let first = error.as_deref().filter(|_| !conf::unread_includes(&notes)).and_then(|e| crate::check::before_later(&main, e, Some((host, dir))));
+        if let Some((e, warnings)) = first {
+            error = Some(e.clone());
+            answer = Err(Refused { error: e, warnings });
+        }
         if let Some((error, warnings)) = missing_module(&main, error.as_deref(), &notes) { answer = Err(Refused { error, warnings }) }
     }
     Analysis { included, wrapped, answer, notes, warnings }

@@ -239,7 +239,12 @@ fn load_unguarded(a: &Args) -> Result<(conf::Config, Vec<(PathBuf, Vec<u8>)>), S
     let mut read = vec![(file.clone(), text)];
     read.extend(globals.read.into_iter().chain(parsed.read));
     if !main.iter().any(|d| d.name == "error_log") { main.extend(config::parse(&format!("error_log \"{}\" error;", a.error_log.display()), &file, &disk::Disk)?); }
-    let config = conf::build_refusing(&main, &a.prefix, &host::Os).map_err(|r| { r.warnings.iter().for_each(|w| report("warn", w, Some(&a.prefix.join(&a.error_log)))); r.error })?;
+    let config = conf::build_refusing(&main, &a.prefix, &host::Os).map_err(|r| {
+        let first = twinx_engine::check::before_later(&main, &r.error, Some((&host::Os, &a.prefix)));
+        let r = first.map_or(r, |(error, warnings)| twinx_engine::refused::Refused { error, warnings });
+        r.warnings.iter().for_each(|w| report("warn", w, Some(&a.prefix.join(&a.error_log))));
+        r.error
+    })?;
     config.ignored.iter().for_each(|w| report("emerg", w, Some(&a.prefix.join(&a.error_log))));
     let warnings = config.warnings.iter().chain(config.conflicts.iter().map(|(_, w)| w));
     warnings.for_each(|w| report("warn", w, Some(&a.prefix.join(&a.error_log))));
