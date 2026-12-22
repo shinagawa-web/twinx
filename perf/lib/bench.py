@@ -75,6 +75,19 @@ http {{
 }}
 """
 
+STREAM_CONF = """daemon off;
+pid {prefix}/logs/nginx.pid;
+error_log {prefix}/logs/error.log warn;
+{main}
+stream {{
+    {before}
+    server {{
+        listen 127.0.0.1:{port} {listen};
+        {server}
+    }}
+}}
+"""
+
 BACKEND_CONF = """daemon off;
 pid {prefix}/logs/nginx.pid;
 error_log {prefix}/logs/error.log warn;
@@ -155,7 +168,7 @@ def write_conf(name, q, prefix, workers):
     """The configuration of scenario q for server name."""
     nginx, port = name == "nginx", PORTS[name]
     put = lambda text: text.replace("@prefix@", prefix).replace("@port@", str(port))
-    return CONF.format(
+    return (STREAM_CONF if q.get("stream") else CONF).format(
         prefix=prefix, port=port, listen=q.get("listen", ""),
         main=MAIN.format(workers=workers),
         only=NGINX_HTTP.format(prefix=prefix) if nginx else "",
@@ -202,7 +215,7 @@ def answer(port, q):
 
 
 def url(port, q):
-    return f"{'https' if 'ssl' in q.get('listen', '') else 'http'}://{q.get('host', '127.0.0.1')}:{port}{q['path']}"
+    return f"{'https' if q.get('https') or 'ssl' in q.get('listen', '') else 'http'}://{q.get('host', '127.0.0.1')}:{port}{q['path']}"
 
 
 def cert_of(q):

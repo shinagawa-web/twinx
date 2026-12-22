@@ -28,6 +28,8 @@ kind      "load": requests are made as fast as they are answered, with tool:
           "memory": a client of perf/lib/clients.py (readers, uploaders or idle), count of it.
 before, http, server, listen
           what its configuration has in those places (before: ahead of the servers); @prefix@ is the server's directory.
+stream    before and server are in a stream block, and there is no http block.
+https     the load is over TLS though listen has no ssl.
 files     what is in that directory: a size, or text; gzipped has a .gz of it beside.
 log       the access log the configuration writes.
 expect    the answer nginx must give for the scenario to measure what it is named for:
