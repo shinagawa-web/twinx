@@ -2999,12 +2999,15 @@ async fn try_files(tf: &TryFiles, level: &Level, r: &Request, prefix: &str, clie
     }
     match &tf.fallback {
         Fallback::Status(code) => special(*code),
-        Fallback::Uri(uri) => Response { internal: Some(Box::new((try_files_name(uri, r), None))), ..Response::default() },
+        Fallback::Uri(uri) => Response { internal: Some(Box::new((try_files_name(uri, level, r), None))), ..Response::default() },
     }
 }
 
-fn try_files_name(t: &Template, r: &Request) -> String {
-    twinx_engine::try_files::name(t, |t| t.render(r, &Sent::default()))
+fn try_files_name(t: &Template, level: &Level, r: &Request) -> String {
+    let measured = crate::vars::bytes(&t.render(r, &Sent::default())).len();
+    let name = t.render(r, &Sent::default());
+    let alias = level.alias.as_ref().and(level.alias_len).filter(|_| t.0.iter().any(|p| matches!(p, Part::Var(_))));
+    twinx_engine::try_files::unaliased(&name, measured, alias, &r.uri).1
 }
 
 fn tried_file(tf: &TryFiles, level: &Level, r: &Request) -> Option<(String, PathBuf)> {
@@ -11676,6 +11679,22 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let level = location(s, &r.uri).1;
         assert_eq!(block_on(super::try_files(level.try_files.as_deref().unwrap(), level, &r, "/w/", None)).internal.map(|i| i.0), Some("/w/index.html".to_string()));
         assert_eq!(answer("/w/e/").0, 403);
+    }
+
+    #[test]
+    fn a_try_files_fallback_with_a_variable_loses_the_alias_prefix() {
+        let text = "http { server { location /c/ { alias /none/; try_files $uri $uri/fbc; } location /d { alias /none; try_files $uri $uri/fbd; } \
+             location /n/ { alias /none/; location ~ ^/n/([a-e]+)$ { try_files $uri /n/fbn$1; } } \
+             location /o/ { alias /none/; try_files $uri /other$uri; } location /p/ { alias /none/; try_files $uri /p/fbp; } \
+             location /r/ { root /none; try_files $uri $uri/fbr; } location ~ ^/x/ { alias /none/; try_files $uri $uri/fbx; } } }";
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
+        let s = &config.servers[0];
+        for (uri, to) in [("/c/abc", "abc/fbc"), ("/d/abc", "/abc/fbd"), ("/n/abc", "fbnabc"), ("/o/abc", "/other/o/abc"), ("/p/abc", "/p/fbp"), ("/r/abc", "/r/abc/fbr"), ("/x/abc", "/x/abc/fbx")] {
+            let (_, r) = request(&format!("GET {uri} HTTP/1.0\n\n"));
+            let (prefix, level, _) = located(s, &r, uri);
+            let resp = block_on(super::try_files(level.try_files.as_deref().unwrap(), level, &r, prefix, None));
+            assert_eq!(resp.internal.map(|i| i.0).as_deref(), Some(to), "{uri}");
+        }
     }
 
     #[test]
