@@ -1044,10 +1044,8 @@ impl Builder<'_> {
                 "ssl_ecdh_curve" => p.tls.curves = Some(d.args[0].clone()),
                 "ssl_password_file" => {
                     p.tls.password_file = Some(self.path(&d.args[0]));
-                    if self.analysis {
-                        let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), module: "", files: vec![(crate::tls_files::Kind::Password, self.path(&d.args[0]), d.at.clone())], passwords: None, stapling: None };
-                        self.journal.push(journal::Event::Load(journal::Phase::Directive, journal::Load::TlsFiles(load)));
-                    }
+                    let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), module: "", files: vec![(crate::tls_files::Kind::Password, self.path(&d.args[0]), d.at.clone())], passwords: None, stapling: None };
+                    self.journal.push(journal::Event::Load(journal::Phase::Directive, journal::Load::TlsFiles(load)));
                 }
                 "ssl_certificate_cache" => {
                     let id = std::ptr::from_ref(d) as usize;

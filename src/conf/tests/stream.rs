@@ -129,7 +129,13 @@ fn stream_ssl_certificate_cache_is_inherited_and_turned_off_per_server() {
 
 #[test]
 fn stream_ssl_password_file_is_inherited_by_a_server_without_one() {
-    let c = build_text("stream { ssl_password_file outer; server { listen 9000; return 1; } server { listen 9001; return 1; ssl_password_file inner; } }").unwrap();
+    let dir = std::env::temp_dir().join(format!("twinx-conf-stream-password-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["outer", "inner"] { std::fs::write(dir.join(name), "pw\n").unwrap() }
+    let d = dir.display();
+    let c = build_text(&format!("stream {{ ssl_password_file {d}/outer; server {{ listen 9000; return 1; }} server {{ listen 9001; return 1; ssl_password_file {d}/inner; }} }}"));
+    std::fs::remove_dir_all(&dir).unwrap();
+    let c = c.unwrap();
     let file = |i: usize| c.stream[i].password_file.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
     assert_eq!((file(0), file(1)), (Some("outer".into()), Some("inner".into())));
     assert!(build_text("stream { server { listen 9000; return 1; ssl_password_file; } }").is_err());

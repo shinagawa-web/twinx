@@ -81,6 +81,8 @@ fn a_password_file_that_cannot_be_read_names_its_line() {
             (format!("http {{\nssl_password_file {path};\nserver {{ listen 127.0.0.1:8080; }}\n}}"), 2),
             (format!("http {{\nserver {{\nlisten 127.0.0.1:8080;\nssl_password_file {path};\n}}\n}}"), 4),
             (format!("mail {{\nauth_http 127.0.0.1:80;\nssl_password_file {path};\nserver {{ listen 127.0.0.1:8143; protocol imap; }}\n}}"), 3),
+            (format!("stream {{\nssl_password_file {path};\nserver {{ listen 127.0.0.1:9000; return ok; }}\n}}"), 2),
+            (format!("stream {{\nserver {{\nlisten 127.0.0.1:9000;\nssl_password_file {path};\nreturn ok;\n}}\n}}"), 4),
         ] {
             assert_eq!(build_text(&text).unwrap_err(), format!("{error} in t.conf:{line}"), "{text}");
         }
