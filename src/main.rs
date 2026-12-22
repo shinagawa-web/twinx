@@ -129,8 +129,8 @@ only locations and other directives of a server.
                  minor of a full version such as 1.24.0 counts (the default
                  is 1.30)
   -p PREFIX      the prefix nginx is started with, which a relative
-                 load_module, *_cache_path, *_temp_path and (from 1.31)
-                 working_directory are resolved against (default: /etc/nginx,
+                 load_module, xslt_stylesheet, *_cache_path, *_temp_path and
+                 (from 1.31) working_directory are resolved against (default: /etc/nginx,
                  as in nginx.org's packages and images); other relative paths
                  are resolved against the directory of <file>
 
