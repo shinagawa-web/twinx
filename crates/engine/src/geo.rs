@@ -303,6 +303,7 @@ pub fn parse_in(names: &Names, args: &[String], block: &[Directive], at: &str, s
     let (mut nets, mut all) = (Nets::default(), Chunks::new());
     for d in block {
         let at = &d.at;
+        if d.name == "include" && let Some(refusal) = d.args.first() { return Err(format!("{refusal} in {at}")) }
         if d.args.is_empty() && d.name == "ranges" {
             if tree { return Err(format!("the \"ranges\" directive must be the first directive inside \"geo\" block in {at}")) }
             ranges = true;

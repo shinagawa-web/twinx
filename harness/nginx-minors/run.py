@@ -16,14 +16,14 @@ import tomllib
 HERE = pathlib.Path(__file__).resolve().parent
 CASES = HERE / "cases"
 CERTS = {"/certs/cert.pem": "cert.pem", "/certs/key.pem": "key.pem"}
-EMERG = re.compile(r"\[emerg\] (.*?)(?: in /cases/[^ ]+:\d+)?$")
+EMERG = re.compile(r"\[emerg\] (?:\d+#\d+: )?(.*?)(?: in /cases/[^ ]+:\d+)?$")
 LOGGED = re.compile(r"\[(emerg|error|warn|notice)\] (?:\d+#\d+: )?(.*?)(?: in (/[^ ]+):(\d+))?$")
 RETURN = re.compile(r'return\s+200\s+"([^"]*)"')
 NGINX_LOOP = (
     'for d in /cases/*/; do '
     'if [ -d "${d}root" ]; then cp -r --preserve=timestamps "${d}root/." /; fi; '
     'g=$(cat "${d}globals" 2>/dev/null); '
-    'nginx -t -c "${d}nginx.conf" $(cat "${d}args-$1" 2>/dev/null) ${g:+-g "$g"} > "${d}nginx-$1.out" 2>&1; '
+    'nginx -t -c "${d}nginx.conf" $(cat "${d}args-$1" 2>/dev/null) ${g:+-g "$g"} >> "${d}nginx-$1.out" 2>&1; '
     'echo $? > "${d}nginx-$1.rc"; '
     'done'
 )

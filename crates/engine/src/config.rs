@@ -243,7 +243,7 @@ enum LineOf {
 
 fn read_lines(text: &[u8], file: &Path, dir: &Path, files: &impl Files, line_of: LineOf, notes: &mut Notes) -> (Parsed, Option<String>) {
     let mut parsed = Parsed::default();
-    let error = walk(text, FILE_BUFFER, 0, None, file, dir, files, line_of, &mut parsed.directives, &mut parsed.read, notes).err();
+    let error = walk(text, FILE_BUFFER, 0, false, file, dir, files, line_of, &mut parsed.directives, &mut parsed.read, notes).err();
     parsed.warnings = std::mem::take(&mut notes.warnings);
     (parsed, error)
 }
@@ -252,12 +252,12 @@ pub const COMMAND_LINE: &str = "command line";
 
 pub fn read_parameter(text: &str, dir: &Path, files: &impl Files) -> (Parsed, Option<String>) {
     let mut parsed = Parsed::default();
-    let error = walk(text.as_bytes(), usize::MAX, 0, None, Path::new(COMMAND_LINE), dir, files, LineOf::LastToken, &mut parsed.directives, &mut parsed.read, &mut Notes::default()).err();
+    let error = walk(text.as_bytes(), usize::MAX, 0, false, Path::new(COMMAND_LINE), dir, files, LineOf::LastToken, &mut parsed.directives, &mut parsed.read, &mut Notes::default()).err();
     (parsed, error)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn walk(text: &[u8], limit: usize, depth: usize, geo: Option<bool>, file: &Path, dir: &Path, files: &impl Files, line_of: LineOf, out: &mut Vec<Directive>, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<(), String> {
+fn walk(text: &[u8], limit: usize, depth: usize, geo: bool, file: &Path, dir: &Path, files: &impl Files, line_of: LineOf, out: &mut Vec<Directive>, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<(), String> {
     let mut stack: Vec<Vec<Directive>> = vec![Vec::new()];
     let result = fill(text, limit, depth, geo, file, dir, files, line_of, &mut stack, read, notes);
     while let Some(inner) = stack.pop() {
@@ -274,7 +274,7 @@ fn walk(text: &[u8], limit: usize, depth: usize, geo: Option<bool>, file: &Path,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fill(text: &[u8], limit: usize, depth: usize, geo: Option<bool>, file: &Path, dir: &Path, files: &impl Files, line_of: LineOf, stack: &mut Vec<Vec<Directive>>, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<(), String> {
+fn fill(text: &[u8], limit: usize, depth: usize, geo: bool, file: &Path, dir: &Path, files: &impl Files, line_of: LineOf, stack: &mut Vec<Vec<Directive>>, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<(), String> {
     let at = |line: usize| if file == Path::new(COMMAND_LINE) { COMMAND_LINE.to_string() } else { format!("{}:{}", file.display(), line) };
     let mut toks = Vec::new();
     let split = tokenize(text, limit, &mut toks).map_err(|(msg, line)| format!("{msg} in {}", at(line)));
@@ -288,11 +288,10 @@ fn fill(text: &[u8], limit: usize, depth: usize, geo: Option<bool>, file: &Path,
                 if words.is_empty() { return Err(format!("unexpected \"{c}\" in {}", at(line))); }
                 let first = words.remove(0);
                 let here = at(if line_of == LineOf::FirstWord { first.1 } else { line });
+                let in_geo = match stack.len() { 1 => geo, n => stack[n - 2].last().is_some_and(|d| d.name == "geo") };
                 if first.0 == "include" {
                     if tok == Tok::Open { return Err(format!("directive \"include\" is not terminated by \";\" in {here}")); }
                     if words.len() != 1 { return Err(format!("invalid number of arguments in \"include\" directive in {here}")); }
-                    let in_geo = match stack.len() { 1 => geo, n => stack[n - 2].last().filter(|d| d.name == "geo").map(|_| false) };
-                    let in_geo = in_geo.map(|ranges| ranges || stack.last().unwrap().iter().any(|d| d.name == "ranges" && d.args.is_empty()));
                     include(&words.pop().unwrap().0, depth + stack.len() - 1, in_geo, dir, &here, files, line_of, stack.last_mut().unwrap(), read, notes)?;
                     continue;
                 }
@@ -304,7 +303,8 @@ fn fill(text: &[u8], limit: usize, depth: usize, geo: Option<bool>, file: &Path,
                     end: here.clone(),
                     at: here,
                 };
-                if tok == Tok::Open { notes.enter(&d.name); }
+                if tok == Tok::Open { notes.enter(&d.name); notes.geo.enter(&d.name); }
+                let d = if in_geo && tok == Tok::Semi { notes.geo.entry(d) } else { d };
                 stack.last_mut().unwrap().push(d);
                 if tok == Tok::Open { stack.push(Vec::new()); }
             }
@@ -357,11 +357,55 @@ pub struct Notes {
     list: Option<Vec<Note>>,
     blocks: Vec<Option<Context>>,
     warnings: Vec<String>,
+    geo: GeoBlock,
+}
+
+#[derive(Debug, Default)]
+struct GeoBlock {
+    stream: bool,
+    ranges: bool,
+    entries: bool,
+    binary: bool,
+    refused: bool,
+    included: PathBuf,
+}
+
+impl GeoBlock {
+    fn enter(&mut self, block: &str) {
+        match block {
+            "http" | "stream" => self.stream = block == "stream",
+            "geo" => *self = GeoBlock { stream: self.stream, refused: self.refused, ..GeoBlock::default() },
+            _ => {}
+        }
+    }
+
+    fn refuse(&mut self, message: String, at: &str) -> Directive {
+        self.refused = true;
+        Directive { name: "include".into(), args: vec![message], block: None, at: at.into(), end: at.into() }
+    }
+
+    fn entry(&mut self, d: Directive) -> Directive {
+        self.ranges |= d.name == "ranges" && d.args.is_empty();
+        if !self.ranges || d.args.len() != 1 || d.name == "default" || d.name == "proxy" && !self.stream { return d }
+        self.entries = true;
+        if !self.binary || self.refused { return d }
+        self.refuse(mixed_geo_base(&self.included), &d.at)
+    }
+}
+
+fn mixed_geo_base(name: &Path) -> String {
+    format!("binary geo range base \"{}\" cannot be mixed with usual entries", name.display())
+}
+
+const USING_GEO_BASE: &str = "using binary geo range base \"";
+
+pub fn level(warning: &str) -> &'static str {
+    if warning.starts_with(USING_GEO_BASE) { "notice" } else { "warn" }
 }
 
 impl Notes {
     pub fn taking() -> Notes {
-        Notes { list: Some(Vec::new()), blocks: Vec::new(), warnings: Vec::new() }
+        Notes { list: Some(Vec::new()), ..Notes::default() }
     }
 
     pub fn analyzing(&self) -> bool {
@@ -408,10 +452,15 @@ impl Notes {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn include(name: &str, depth: usize, geo: Option<bool>, dir: &Path, at: &str, source: &impl Files, line_of: LineOf, out: &mut Vec<Directive>, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<(), String> {
+fn include(name: &str, depth: usize, geo: bool, dir: &Path, at: &str, source: &impl Files, line_of: LineOf, out: &mut Vec<Directive>, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<(), String> {
     let path = dir.join(name);
-    if geo == Some(true) && let Some(warning) = binary_geo_base(&path, source) { notes.warnings.push(format!("{warning} in {at}")) }
-    let files = if path.to_string_lossy().contains(['*', '?', '[']) && !(geo.is_some() && crate::nginx_version::before("1.29")) {
+    let pattern = path.to_string_lossy().contains(['*', '?', '[']) && !(geo && crate::nginx_version::before("1.29"));
+    let one_geo_file = geo && !pattern;
+    if one_geo_file {
+        if notes.geo.ranges && !notes.geo.refused && include_binary_geo_base(&path, at, source, out, notes) { return Ok(()) }
+        notes.geo.included = path.clone();
+    }
+    let files = if pattern {
         match source.glob(&path) {
             Some(files) if files.is_empty() && notes.analyzing() && !source.complete() => { notes.unread(at, format!("include \"{}\" not read: no matching file was given", path.display())); files }
             Some(files) => files,
@@ -429,6 +478,7 @@ fn include(name: &str, depth: usize, geo: Option<bool>, dir: &Path, at: &str, so
         read.push((file.clone(), text.clone()));
         walk(&text, FILE_BUFFER, depth, geo, &file, dir, source, line_of, out, read, notes)?;
     }
+    if one_geo_file { notes.geo.entries = false }
     Ok(())
 }
 
@@ -439,25 +489,75 @@ fn pointer_size(arch: &str) -> usize {
     }
 }
 
-fn binary_geo_base(text: &Path, source: &impl Files) -> Option<String> {
+fn include_binary_geo_base(text: &Path, at: &str, source: &impl Files, out: &mut Vec<Directive>, notes: &mut Notes) -> bool {
     let mut bin = text.as_os_str().to_owned();
     bin.push(".bin");
     let bin = PathBuf::from(bin);
-    let stale = source.mtime(&bin)? < source.mtime(text)?;
-    let base = if stale { Vec::new() } else { source.bytes(&bin, None).ok()? };
+    if source.bytes(&bin, Some(0)).is_err() { return false }
+    let geo = &mut notes.geo;
+    if geo.entries {
+        out.push(geo.refuse(mixed_geo_base(&bin), at));
+        return true
+    }
+    if geo.binary {
+        let message = format!("second binary geo range base \"{}\" cannot be mixed with \"{}\"", bin.display(), geo.included.display());
+        out.push(geo.refuse(message, at));
+        return true
+    }
+    match binary_geo_base(text, &bin, source) {
+        None => false,
+        Some(Err(what)) => {
+            notes.warnings.push(format!("{what} binary geo range base \"{}\" in {at}", bin.display()));
+            false
+        }
+        Some(Ok(base)) => {
+            notes.warnings.push(format!("{USING_GEO_BASE}{}\" in {at}", bin.display()));
+            geo_base_entries(&base, pointer_size(source.arch()), at, out);
+            (geo.binary, geo.included) = (true, bin);
+            true
+        }
+    }
+}
+
+fn binary_geo_base(text: &Path, bin: &Path, source: &impl Files) -> Option<Result<Vec<u8>, &'static str>> {
+    if source.mtime(bin)? < source.mtime(text)? { return Some(Err("stale")) }
+    let base = source.bytes(bin, None).ok()?;
     let ptr = pointer_size(source.arch());
-    let what = if stale {
-        "stale"
-    } else if base.len() < 16 || base[..8] != [b'G', b'E', b'O', b'R', b'N', b'G', 0, ptr as u8] || base[8..12] != 0x1234_5678u32.to_ne_bytes() {
-        "incompatible"
+    Some(if base.len() < 16 || base[..8] != [b'G', b'E', b'O', b'R', b'N', b'G', 0, ptr as u8] || base[8..12] != 0x1234_5678u32.to_ne_bytes() {
+        Err("incompatible")
     } else if crate::nginx_version::since("1.30") && base.len() < 16 + 2 * ptr + 0x10000 * ptr {
-        "truncated"
+        Err("truncated")
     } else if (crate::nginx_version::before("1.30") && !geo_base_walks(&base, ptr)) || crate::stream_upstream::crc32(0, &base[16..]).to_ne_bytes() != base[12..16] {
-        return Some(format!("CRC32 mismatch in binary geo range base \"{}\"", bin.display()));
+        Err("CRC32 mismatch in")
     } else {
-        return None;
-    };
-    Some(format!("{what} binary geo range base \"{}\"", bin.display()))
+        Ok(base)
+    })
+}
+
+fn geo_base_entries(base: &[u8], ptr: usize, at: &str, out: &mut Vec<Directive>) {
+    let bytes = |from: usize, len: usize| base.get(from..from.checked_add(len)?);
+    let short = |from: usize| Some(u16::from_ne_bytes(bytes(from, 2)?.try_into().ok()?));
+    let int = |from: usize| Some(u32::from_ne_bytes(bytes(from, 4)?.try_into().ok()?) as usize);
+    let word = |from: usize| if ptr == 4 { int(from) } else { usize::try_from(u64::from_ne_bytes(bytes(from, 8)?.try_into().ok()?)).ok() };
+    let value = |from: usize| Some(String::from_utf8_lossy(bytes(word(from.checked_add(ptr)?)?, int(from)? & 0x0fff_ffff)?).into_owned());
+    let mut table = 16;
+    while let Some(data) = word(table + ptr).filter(|&data| data != 0) {
+        let Some(len) = int(table).filter(|_| data < base.len()) else { return };
+        table += (2 * ptr + (len & 0x0fff_ffff)).div_ceil(ptr) * ptr;
+    }
+    table += 2 * ptr;
+    for high in 0..0x10000 {
+        let Some(mut range) = word(table + high * ptr).filter(|&range| range != 0) else { continue };
+        let mut next = 0;
+        while let Some(of) = word(range).filter(|&of| of != 0) {
+            let (Some(value), Some(start), Some(end)) = (value(of), short(range + ptr), short(range + ptr + 2)) else { break };
+            if u32::from(start) < next || start > end { break }
+            let ip = |low: u16| core::net::Ipv4Addr::from((high as u32) << 16 | u32::from(low));
+            out.push(Directive { name: format!("{}-{}", ip(start), ip(end)), args: vec![value], block: None, at: at.into(), end: at.into() });
+            next = u32::from(end) + 1;
+            range += 2 * ptr;
+        }
+    }
 }
 
 fn geo_base_walks(base: &[u8], ptr: usize) -> bool {
@@ -566,7 +666,7 @@ pub(crate) mod tests {
             (Some((version, 101)), "ranges;\ninclude r.conf;", Some("incompatible")),
             (Some((order, 101)), "ranges;\ninclude r.conf;", Some("incompatible")),
             (Some((b"10.0.0.0-10.0.0.255 b;\n".to_vec(), 100)), "ranges;\ninclude r.conf;", Some("incompatible")),
-            (Some((geo_base(&[], 0), 100)), "ranges;\ninclude r.conf;", None),
+            (Some((geo_base(&[], 0), 100)), "ranges;\ninclude r.conf;", Some("using")),
             (Some((geo_header(), 99)), "include r.conf;", None),
             (Some((Vec::new(), 100)), "default d;\ninclude r.conf;", None),
             (None, "ranges;\ninclude r.conf;", None),
@@ -578,7 +678,7 @@ pub(crate) mod tests {
                     let expected: Vec<String> = warned.iter().map(|w| format!("{w} binary geo range base \"/c/r.conf.bin\" in /c/main.conf:4")).collect();
                     assert_eq!(parsed.warnings, expected, "{} {module} {geo} {warned:?}", v.minor);
                     let block = parsed.directives[0].block.as_ref().unwrap()[0].block.as_ref().unwrap();
-                    assert_eq!(block.last().unwrap().name, "10.0.0.0-10.0.0.255", "{} {module} {geo}", v.minor);
+                    assert_eq!(block.last().unwrap().name, if *warned == Some("using") { "0.10.0.0-0.10.0.0" } else { "10.0.0.0-10.0.0.255" }, "{} {module} {geo}", v.minor);
                 }
             }
         }
@@ -621,12 +721,12 @@ pub(crate) mod tests {
         cut.extend(body);
         type Case = (Vec<u8>, fn() -> Option<&'static str>);
         let cases: Vec<Case> = vec![
-            (geo_base(&[], 0), || None),
+            (geo_base(&[], 0), || Some("using")),
             (geo_base(&[], 1), || Some("CRC32 mismatch in")),
             (short, || Some("CRC32 mismatch in")),
             (header_only, || Some(if before("1.30") { "CRC32 mismatch in" } else { "truncated" })),
             (cut, || Some(if before("1.30") { "CRC32 mismatch in" } else { "truncated" })),
-            (geo_base(&[1, 2, 3], 0), || if before("1.30") { Some("CRC32 mismatch in") } else { None }),
+            (geo_base(&[1, 2, 3], 0), || if before("1.30") { Some("CRC32 mismatch in") } else { Some("using") }),
         ];
         for v in VERSIONS {
             for module in ["http", "stream"] {
@@ -635,10 +735,63 @@ pub(crate) mod tests {
                     let expected: Vec<String> = warned.iter().map(|w| format!("{w} binary geo range base \"/c/r.conf.bin\" in /c/main.conf:4")).collect();
                     assert_eq!(parsed.warnings, expected, "{} {module} case {i}", v.minor);
                     let block = parsed.directives[0].block.as_ref().unwrap()[0].block.as_ref().unwrap();
-                    assert_eq!(block.last().unwrap().name, "10.0.0.0-10.0.0.255", "{} {module} case {i}", v.minor);
+                    assert_eq!(block.last().unwrap().name, if warned == Some("using") { "0.10.0.0-0.10.0.0" } else { "10.0.0.0-10.0.0.255" }, "{} {module} case {i}", v.minor);
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_binary_geo_range_base_mixed_with_entries_or_a_second_base_is_refused_as_nginx_does() {
+        use crate::nginx_version::{VERSIONS, with};
+        let text = |s: &str| s.as_bytes().to_vec();
+        let mixed = |name: &str, at: &str| Some(format!("binary geo range base \"/c/{name}\" cannot be mixed with usual entries in /c/{at}"));
+        let using = |line: usize| vec![format!("using binary geo range base \"/c/r.conf.bin\" in /c/main.conf:{line}")];
+        let cases = [
+            ("ranges;\n10.1.0.0-10.1.0.1 b;\ninclude r.conf;", mixed("r.conf.bin", "main.conf:5"), vec![]),
+            ("ranges;\ndelete 10.1.0.0-10.1.0.1;\ninclude bad.conf;", mixed("bad.conf.bin", "main.conf:5"), vec![]),
+            ("ranges;\ninclude r.conf;\n10.1.0.0-10.1.0.1 b;", mixed("r.conf.bin", "main.conf:5"), using(4)),
+            ("ranges;\ninclude r.conf;\ninclude t.conf;", mixed("t.conf", "t.conf:2"), using(4)),
+            ("ranges;\ninclude r.conf;\ninclude r.conf;", Some("second binary geo range base \"/c/r.conf.bin\" cannot be mixed with \"/c/r.conf.bin\" in /c/main.conf:5".into()), using(4)),
+            ("ranges;\ninclude r.conf;\ninclude empty.conf;\ninclude bad.conf;", Some("second binary geo range base \"/c/bad.conf.bin\" cannot be mixed with \"/c/empty.conf\" in /c/main.conf:6".into()), using(4)),
+            ("ranges;\nbad b;\ninclude r.conf;", Some("invalid range \"bad\" in /c/main.conf:4".into()), vec![]),
+            ("ranges;\ninclude t.conf;\ninclude r.conf;", None, using(5)),
+            ("ranges;\ndefault d;\ninclude r.conf;\ndefault e;", None, using(5)),
+        ];
+        for v in VERSIONS {
+            for module in ["http", "stream"] {
+                for (geo, refused, warned) in &cases {
+                    let files = Timed(vec![
+                        ("/c/r.conf", text("not read;\n"), 100), ("/c/r.conf.bin", geo_base(&[], 0), 100),
+                        ("/c/t.conf", text("\n10.2.0.0-10.2.0.1 t;\n"), 100), ("/c/empty.conf", text("\n"), 100),
+                        ("/c/bad.conf", text("\n"), 100), ("/c/bad.conf.bin", text("x"), 100),
+                    ]);
+                    with(Some(v), || {
+                        let parsed = read(&format!("{module} {{\n geo $g {{\n{geo}\n }}\n}}\n"), Path::new("/c/main.conf"), &files).unwrap();
+                        let d = &parsed.directives[0].block.as_ref().unwrap()[0];
+                        let built = crate::geo::parse(&d.args, d.block.as_ref().unwrap(), &d.at, module == "stream");
+                        assert_eq!(built.as_ref().err(), refused.as_ref(), "{} {module} {geo}", v.minor);
+                        assert_eq!(&parsed.warnings, warned, "{} {module} {geo}", v.minor);
+                        if let Ok((_, g)) = built { assert_eq!(g.lookup(crate::geo::addr("0.10.0.0")), "a", "{} {module} {geo}", v.minor) }
+                    })
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_proxy_beside_a_binary_geo_range_base_is_an_entry_in_stream_only() {
+        for (module, line) in [("http", None), ("stream", Some("5"))] {
+            let parsed = binary_warnings(module, "ranges;\ninclude r.conf;\nproxy 10.0.0.1;", Some((geo_base(&[], 0), 100))).unwrap();
+            let d = &parsed.directives[0].block.as_ref().unwrap()[0];
+            let refused = crate::geo::parse(&d.args, d.block.as_ref().unwrap(), &d.at, module == "stream").err();
+            assert_eq!(refused, line.map(|l| format!("binary geo range base \"/c/r.conf.bin\" cannot be mixed with usual entries in /c/main.conf:{l}")));
+        }
+    }
+
+    #[test]
+    fn using_a_binary_geo_range_base_is_a_notice() {
+        assert_eq!([level("using binary geo range base \"/r.bin\" in t:1"), level("stale binary geo range base \"/r.bin\" in t:1")], ["notice", "warn"]);
     }
 
     #[test]
