@@ -22,6 +22,7 @@ pub trait Env: Values {
     fn set_captures(&mut self, captures: Vec<(String, Vec<u8>)>);
     fn clear_captures(&mut self);
     fn redirect(&mut self, uri: String, target: String);
+    fn set_method(&mut self, method: &str);
     fn set_internal(&mut self);
     fn internal(&self) -> bool;
     fn file(&self, path: &str, op: char) -> Option<bool>;
@@ -401,6 +402,10 @@ impl Env for Asked {
         let old = std::mem::replace(&mut self.target, target);
         self.unparsed.get_or_insert(old);
         self.uri = uri;
+    }
+
+    fn set_method(&mut self, method: &str) {
+        self.method = method.to_string();
     }
 
     fn set_internal(&mut self) {

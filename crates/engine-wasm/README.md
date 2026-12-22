@@ -82,7 +82,7 @@ const answer = explain(files, "nginx.conf", { scheme: "http", host: "example.com
 | `not_evaluated` | each `rewrite`, `if`, `return`, `try_files` and `index` that may change the outcome, in the form of `settings` |
 | `may_differ` | `true` when the final server or location may be another one: something is in `not_evaluated`, an `include` was not read, or a server listens on a host name |
 
-The location is the one for the URI as received. `explain` follows no rewrite and no `error_page`, looks at no files, and does not check the size of the request.
+The location is the last one the request reaches after rewrites and internal redirects. `explain` follows one `error_page` to a URI or a named location, not one to a URL and not `recursive_error_pages`, and does not check the size of the request.
 
 ## Limits
 

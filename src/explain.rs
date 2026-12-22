@@ -349,6 +349,7 @@ impl Env for Explained<'_, '_, '_> {
     fn set_captures(&mut self, captures: Vec<(String, Vec<u8>)>) { self.0.set_captures(captures) }
     fn clear_captures(&mut self) { self.0.clear_captures() }
     fn redirect(&mut self, uri: String, target: String) { self.0.redirect(uri, target) }
+    fn set_method(&mut self, method: &str) { self.0.set_method(method) }
     fn set_internal(&mut self) { self.0.set_internal() }
     fn internal(&self) -> bool { self.0.internal() }
     fn file(&self, _: &str, _: char) -> Option<bool> { None }

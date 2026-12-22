@@ -4029,6 +4029,10 @@ impl<K: Run> Env for Scope<'_, '_, '_, K> {
         self.to.to_mut().redirect(uri, target);
     }
 
+    fn set_method(&mut self, method: &str) {
+        self.to.to_mut().method = method.to_string();
+    }
+
     fn set_internal(&mut self) {
         self.to.set_internal();
         self.to.shared.rewritten.store(true, std::sync::atomic::Ordering::Relaxed);

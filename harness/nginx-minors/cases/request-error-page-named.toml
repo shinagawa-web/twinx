@@ -1,0 +1,70 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        set $n $uri;
+        location /a {
+            set $n kept;
+            error_page 404 =200 @named;
+            return 404;
+        }
+        location /own {
+            error_page 404 = @named;
+            return 404;
+        }
+        location /same {
+            error_page 404 @named;
+            return 404;
+        }
+        location /var {
+            error_page 404 =200 @$arg_to;
+            return 404;
+        }
+        location /missing {
+            error_page 404 =200 @missing;
+            error_page 500 =200 /a;
+            return 404;
+        }
+        location /again {
+            error_page 404 =200 @again;
+            return 404;
+        }
+        location @named {
+            internal;
+            return 200 "$request_method $uri $args $n";
+        }
+        location @again {
+            rewrite ^/again(.*)$ /new$1 last;
+        }
+        location /new {
+            return 200 "new $uri $args $n";
+        }
+    }
+}
+'''
+
+[[request]]
+path = "/a?q=1"
+
+[[request]]
+path = "/a"
+method = "POST"
+
+[[request]]
+path = "/own"
+
+[[request]]
+path = "/same"
+
+[[request]]
+path = "/var?to=named"
+
+[[request]]
+path = "/var?to=none"
+
+[[request]]
+path = "/missing"
+
+[[request]]
+path = "/again/x?q=2"

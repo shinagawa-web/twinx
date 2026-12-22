@@ -8,6 +8,7 @@ use twinx_engine::conf;
 use twinx_engine::config::{self, Directive, Files, Note};
 use twinx_engine::explain::{self, Ask, Chosen, Setting};
 use twinx_engine::follow::{self, Answer, Step};
+use twinx_engine::location::error_page_for;
 use twinx_engine::{route, script};
 use twinx_engine::host::Host;
 use twinx_engine::nginx_directives::{Args, Context};
@@ -806,6 +807,7 @@ const UNFOLLOWED: &str = "\"steps\":[],\"answer\":null";
 
 fn followed_json(c: &mut Chosen<'_>) -> String {
     if let Some(to) = c.slash_location() { return format!("\"steps\":[],\"answer\":{{\"status\":301,\"text\":null,\"location\":{}}}", quote(&to)) }
+    if c.location.is_some_and(|l| error_page_for(&l.level.error_page, 404, true).is_some()) { c.status = None }
     if c.adds_slash || c.status.is_some() { return UNFOLLOWED.into() }
     let server = c.server;
     let f = follow::follow(server, &mut c.asked, &Default::default());
@@ -825,6 +827,7 @@ fn followed_json(c: &mut Chosen<'_>) -> String {
         Answer::Redirect(code, to) => (Some(code), None, Some(to)),
         Answer::Status(code) => (Some(code), None, None),
     };
+    let (status, location) = (f.status.or(status), location.or(f.location));
     format!(
         "\"steps\":[{}],\"answer\":{{\"status\":{},\"text\":{},\"location\":{}}}",
         steps.join(","), status.map_or("null".into(), |s| s.to_string()), text(body), text(location)

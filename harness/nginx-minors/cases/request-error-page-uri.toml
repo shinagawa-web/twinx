@@ -1,0 +1,88 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        set $n $uri;
+        rewrite ^/old$ /page;
+        error_page 404 =200 /page?c=1;
+        error_page 403 =200 /p$uri?v=$arg_q;
+        error_page 405 /page;
+        location /a {
+            return 404;
+        }
+        location /b {
+            return 403;
+        }
+        location /o {
+            error_page 404 =200 /old;
+            return 404;
+        }
+        location /keep {
+            return 405;
+        }
+        location /text {
+            return 404 "text";
+        }
+        location /i/ {
+            internal;
+            return 200 "internal";
+        }
+        location /to-i {
+            error_page 404 =200 /i/x;
+            return 404;
+        }
+        location /try {
+            try_files /none =404;
+        }
+        location /once {
+            error_page 404 =200 /b;
+            return 404;
+        }
+        location /cycle {
+            error_page 500 =200 /page;
+            rewrite ^(.*)$ $1x last;
+        }
+        location / {
+            return 200 "$request_method $uri $args $n $request_uri";
+        }
+    }
+}
+'''
+
+[docroot]
+"/srv/www/" = ""
+
+[[request]]
+path = "/a?q=1"
+
+[[request]]
+path = "/a"
+method = "POST"
+
+[[request]]
+path = "/b?q=1"
+
+[[request]]
+path = "/o"
+
+[[request]]
+path = "/keep"
+
+[[request]]
+path = "/text"
+
+[[request]]
+path = "/i/x"
+
+[[request]]
+path = "/to-i"
+
+[[request]]
+path = "/try"
+
+[[request]]
+path = "/once"
+
+[[request]]
+path = "/cycle"

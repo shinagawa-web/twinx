@@ -1,7 +1,7 @@
 use crate::backtrack::Steps;
 use crate::conf::kind::Kind;
 use crate::conf::{LevelOf, Match, ServerOf};
-use crate::location::Fallback;
+use crate::location::{ErrorPageTarget, Fallback, error_page_for, error_page_status, error_page_target};
 use crate::pattern::Failed;
 use crate::route;
 use crate::map::{Map, Picked};
@@ -49,88 +49,149 @@ pub struct Followed<'l, K: Kind> {
     pub steps: Vec<Step>,
     pub level: &'l LevelOf<K>,
     pub answer: Answer<'l>,
+    pub status: Option<u16>,
+    pub location: Option<String>,
+}
+
+struct Going {
+    changes: usize,
+    valid: bool,
+    named: Option<usize>,
+    paged: bool,
 }
 
 pub fn follow<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, steps: &Steps) -> Followed<'l, K> {
-    let mut out = Followed { steps: Vec::new(), level: &server.level, answer: Answer::Status(500) };
-    let mut changes = URI_CHANGES;
-    let mut valid = true;
-    if server_script(server, env, steps, &mut out, &mut valid) { return out }
-    let mut named = None;
+    let mut out = Followed { steps: Vec::new(), level: &server.level, answer: Answer::Status(500), status: None, location: None };
+    let mut going = Going { changes: URI_CHANGES, valid: true, named: None, paged: false };
+    let mut ended = server_script(server, env, steps, &mut out, &mut going);
     loop {
-        let found = match named.take() {
+        if !ended { search(server, env, steps, &mut out, &mut going) }
+        match error_page(server, env, steps, &mut out, &mut going) {
+            Some(answered) => ended = answered,
+            None => break,
+        }
+    }
+    if special(&out.answer).is_some() { out.status = None }
+    out
+}
+
+fn special(answer: &Answer) -> Option<u16> {
+    match answer {
+        Answer::Return(code @ (301 | 302 | 303 | 307 | 308), _) | Answer::Redirect(code, _) | Answer::Status(code) => Some(*code),
+        Answer::Return(code, text) => Some(*code).filter(|c| *c >= 400 && text.0.is_empty()),
+        Answer::Location(_) => None,
+    }
+}
+
+fn error_page<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, steps: &Steps, out: &mut Followed<'l, K>, going: &mut Going) -> Option<bool> {
+    if going.paged || going.changes == 0 { return None }
+    let code = special(&out.answer).filter(|c| !matches!(c, 408 | 444 | 499))?;
+    let page = error_page_for(&out.level.error_page, code, true)?;
+    let url = crate::script::render(&page.url, env).known()?.to_string();
+    let target = error_page_target(page, &url, named(server, &url).is_some());
+    if let ErrorPageTarget::Redirect(_) = target { return None }
+    going.paged = true;
+    out.status = Some(error_page_status(page, code)).filter(|s| *s != 0);
+    out.location = match &out.answer {
+        Answer::Redirect(_, to) => Some(to.clone()),
+        Answer::Return(300..=399, text) => Some(crate::script::render(text, env).text),
+        _ => None,
+    };
+    let said = format!("error_page {code} -> {url}");
+    if target != ErrorPageTarget::Uri { return Some(!renamed(server, env, out, going, said, &url)) }
+    if env.value(&Var::RequestMethod) != Value::Known(bytes("HEAD")) { env.set_method("GET") }
+    let path = url.split_once('?').map_or(url.as_str(), |(p, _)| p).to_string();
+    Some(redirected(server, env, steps, out, going, (said, path, url)))
+}
+
+fn named<K: Kind>(server: &ServerOf<K>, name: &str) -> Option<usize> {
+    server.locations.iter().position(|l| matches!(l.kind, Match::Named) && l.path == name)
+}
+
+fn renamed<K: Kind>(server: &ServerOf<K>, env: &mut impl Env, out: &mut Followed<'_, K>, going: &mut Going, said: String, name: &str) -> bool {
+    out.steps.push(Step::Said(said));
+    out.answer = Answer::Status(500);
+    going.changes -= 1;
+    if going.changes == 0 {
+        env.log("error", &format!("rewrite or internal redirection cycle while redirect to named location \"{name}\""));
+        return false
+    }
+    going.named = named(server, name);
+    if going.named.is_none() {
+        env.log("error", &format!("could not find named location \"{name}\""));
+        return false
+    }
+    env.set_internal();
+    true
+}
+
+fn search<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, steps: &Steps, out: &mut Followed<'l, K>, going: &mut Going) {
+    loop {
+        let found = match going.named.take() {
             Some(i) => Some(i),
             None => match relocated(server, env, steps) {
                 Ok(found) => found,
-                Err(failed) => { env.log("alert", &failed.0); return out }
+                Err(failed) => {
+                    env.log("alert", &failed.0);
+                    (out.level, out.answer) = (&server.level, Answer::Status(500));
+                    return
+                }
             },
         };
         out.steps.push(Step::Location(found));
         out.level = found.map_or(&server.level, |i| &server.locations[i].level);
-        if out.level.internal && !env.internal() { out.answer = Answer::Status(404); return out }
-        if found.is_none() { out.answer = Answer::Location(None); return out }
         env.enter(out.level);
+        if out.level.internal && !env.internal() { out.answer = Answer::Status(404); return }
+        if found.is_none() { out.answer = Answer::Location(None); return }
         let mut s = Script::new(out.level, true);
         let stop = run(env, &out.level.script, &mut s, steps);
         out.steps.extend(s.said.take().unwrap_or_default().into_iter().map(Step::Said));
         out.level = s.level;
-        valid &= !s.moved || s.changed;
+        going.valid &= !s.moved || s.changed;
         out.answer = match stop {
             Stop::Return(code, text) => Answer::Return(code, text),
             Stop::Redirect(code, location) => Answer::Redirect(code, location),
             Stop::Fail => Answer::Status(500),
             Stop::No | Stop::Yes if s.changed => {
-                changes -= 1;
-                if changes == 0 {
+                going.changes -= 1;
+                if going.changes == 0 {
                     env.log("error", &format!("rewrite or internal redirection cycle while processing \"{}\"", env.uri()));
                     out.answer = Answer::Status(500);
-                    return out
+                    return
                 }
                 continue
             }
-            Stop::No | Stop::Yes => match tried(out.level, env, valid, steps) {
+            Stop::No | Stop::Yes => match tried(out.level, env, going.valid, steps) {
                 Some(Tried::Rewritten) => {
                     rewritten(server, env, found);
                     Answer::Status(500)
                 }
                 Some(Tried::Status(code)) => Answer::Status(code),
                 Some(Tried::Uri(said, name)) if name.starts_with('@') => {
-                    out.steps.push(Step::Said(said));
-                    out.answer = Answer::Status(500);
-                    changes -= 1;
-                    if changes == 0 {
-                        env.log("error", &format!("rewrite or internal redirection cycle while redirect to named location \"{name}\""));
-                        return out
-                    }
-                    named = server.locations.iter().position(|l| matches!(l.kind, Match::Named) && l.path == name);
-                    if named.is_none() {
-                        env.log("error", &format!("could not find named location \"{name}\""));
-                        return out
-                    }
-                    env.set_internal();
+                    if !renamed(server, env, out, going, said, &name) { return }
                     continue
                 }
                 Some(Tried::Uri(said, uri)) => {
                     let path = uri.split_once('?').map_or(uri.as_str(), |(p, _)| p).to_string();
-                    if redirected(server, env, steps, &mut out, (&mut changes, &mut valid), (said, path, uri)) { return out }
+                    if redirected(server, env, steps, out, going, (said, path, uri)) { return }
                     continue
                 }
                 Some(Tried::Unknown) => Answer::Location(found),
-                None => match indexed(out.level, env, valid) {
+                None => match indexed(out.level, env, going.valid) {
                     Some(Indexed::Rewritten) => {
                         rewritten(server, env, found);
                         Answer::Status(500)
                     }
                     Some(Indexed::Uri(uri)) => {
                         let target = format!("{uri}{}", env.args());
-                        if redirected(server, env, steps, &mut out, (&mut changes, &mut valid), (format!("index -> {target}"), uri, target)) { return out }
+                        if redirected(server, env, steps, out, going, (format!("index -> {target}"), uri, target)) { return }
                         continue
                     }
                     None => Answer::Location(found),
                 },
             },
         };
-        return out
+        return
     }
 }
 
@@ -139,27 +200,28 @@ fn rewritten<K: Kind>(server: &ServerOf<K>, env: &mut impl Env, found: Option<us
     env.log("alert", &format!("\"alias\" cannot be used in location \"{name}\" where URI was rewritten"));
 }
 
-fn redirected<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, steps: &Steps, out: &mut Followed<'l, K>, (changes, valid): (&mut usize, &mut bool), (said, path, target): (String, String, String)) -> bool {
+fn redirected<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, steps: &Steps, out: &mut Followed<'l, K>, going: &mut Going, (said, path, target): (String, String, String)) -> bool {
     out.steps.push(Step::Said(said));
-    *changes -= 1;
-    if *changes == 0 {
+    going.changes -= 1;
+    if going.changes == 0 {
         env.log("error", &format!("rewrite or internal redirection cycle while internally redirecting to \"{target}\""));
         out.answer = Answer::Status(500);
         return true
     }
     env.redirect(path, target);
     env.set_internal();
-    *valid = true;
-    server_script(server, env, steps, out, valid)
+    going.valid = true;
+    server_script(server, env, steps, out, going)
 }
 
-fn server_script<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, steps: &Steps, out: &mut Followed<'l, K>, valid: &mut bool) -> bool {
+fn server_script<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, steps: &Steps, out: &mut Followed<'l, K>, going: &mut Going) -> bool {
     if server.level.script.is_empty() { return false }
     env.enter(&server.level);
     let mut s = Script { proxied: false, ..Script::new(&server.level, true) };
     let stop = run(env, &server.level.script, &mut s, steps);
     out.steps.extend(s.said.take().unwrap_or_default().into_iter().map(Step::Said));
-    *valid &= !s.moved || s.changed;
+    going.valid &= !s.moved || s.changed;
+    if !matches!(stop, Stop::No | Stop::Yes) { out.level = s.level }
     match stop {
         Stop::Return(code, text) => { out.answer = Answer::Return(code, text); true }
         Stop::Redirect(code, location) => { out.answer = Answer::Redirect(code, location); true }
@@ -299,6 +361,7 @@ mod tests {
             Answer::Redirect(code, to) => format!("redirect {code} {to}"),
             Answer::Status(code) => format!("status {code}"),
         };
+        let answer = f.status.map_or(answer.clone(), |s| format!("{answer} as {s}")) + &f.location.map_or(String::new(), |l| format!(" to {l}"));
         (answer, steps, env)
     }
 
@@ -526,5 +589,70 @@ mod tests {
         let (answer, steps, env) = followed("location / { index /; }", "/");
         assert_eq!((answer.as_str(), steps.iter().filter(|s| s.starts_with("location")).count()), ("status 500", 11));
         assert_eq!(env.logged.last().map(|l| l.1.as_str()), Some("rewrite or internal redirection cycle while internally redirecting to \"/\""));
+    }
+
+    #[test]
+    fn error_page_redirects_to_a_uri_and_runs_the_server_script_again() {
+        let server = "set $n $uri; rewrite ^/old$ /e; error_page 404 /e?c=1; error_page 403 /p$uri?$args; location /a { return 404; } location /b { return 403; } location /o { error_page 404 /old; return 404; } location /t { return 404 text; } location /i/ { internal; } location / { return 200 $request_method:$uri:$args:$n; }";
+        let (answer, steps, env) = followed(server, "/a?q=1");
+        assert_eq!(answer, "return 200 GET:/e:c=1:/e as 404");
+        assert_eq!(steps, ["location /a", "return t:3 404", "error_page 404 -> /e?c=1", "location /", "return t:3 200 GET:/e:c=1:/e"]);
+        assert!(env.internal);
+        assert_eq!(followed(server, "/b?q=1").0, "return 200 GET:/p/b:q=1:/p/b as 403");
+        assert_eq!(followed(server, "/o").0, "return 200 GET:/e::/old as 404");
+        assert_eq!(followed(server, "/t").0, "return 404 text");
+        assert_eq!(followed(server, "/i/x").0, "return 200 GET:/e:c=1:/e as 404");
+    }
+
+    #[test]
+    fn error_page_keeps_only_the_method_head() {
+        let config = config("error_page 404 /e; error_page 403 @n; location /a { return 404; } location /b { return 403; } location / { return 200; } location @n { return 200; }");
+        for (method, uri, after) in [("POST", "/a", "GET"), ("HEAD", "/a", "HEAD"), ("POST", "/b", "POST")] {
+            let mut env = Asked { method: method.into(), uri: uri.into(), target: uri.into(), ..Asked::default() };
+            follow(&config.servers[0], &mut env, &Steps::default());
+            assert_eq!(env.method, after, "{method} {uri}");
+        }
+    }
+
+    #[test]
+    fn error_page_changes_the_status() {
+        let conf = "location /a { error_page 404 =200 /e; return 404; } location /b { error_page 404 = /e; return 404; } location /c { error_page 404 =410 /e; return 404; } location /d { error_page 404 =200 /f; return 404; } location /g { error_page 497 /e; return 497; } location /r { error_page 302 /e; return 302 /to; } location /w { error_page 301 =200 /e; rewrite ^ /to permanent; } location /s { error_page 404 /static; return 404; } location /static { } location /e { return 200 e; } location /f { return 403; }";
+        for (uri, answer) in [("/a", "return 200 e as 200"), ("/b", "return 200 e"), ("/c", "return 200 e as 410"), ("/d", "return 403 "), ("/g", "return 200 e as 400"), ("/r", "return 200 e as 302 to /to"), ("/w", "return 200 e as 200 to /to"), ("/s", "location /static as 404")] {
+            assert_eq!(followed(conf, uri).0, answer, "{uri}");
+        }
+    }
+
+    #[test]
+    fn error_page_goes_on_in_a_named_location() {
+        let server = "set $n $uri; location /a { set $n kept; error_page 404 = @n; return 404; } location /m { error_page 404 =200 @no; error_page 500 /a; return 404; } location /t { error_page 404 @n; try_files /none =404; } location @n { internal; return 200 $uri:$args:$n; }";
+        let (answer, steps, _) = followed(server, "/a?q=1");
+        assert_eq!((answer.as_str(), steps[2..4].join(" ")), ("return 200 /a:q=1:kept", "error_page 404 -> @n location @n".to_string()));
+        let (answer, _, env) = followed(server, "/m");
+        assert_eq!((answer.as_str(), env.logged.last().map(|l| l.1.as_str())), ("status 500", Some("could not find named location \"@no\"")));
+        assert_eq!(followed_with(server, "/t", Some(&[])).0, "return 200 /t::/t as 404");
+    }
+
+    #[test]
+    fn one_error_page_is_followed_and_none_after_the_uri_changes_end() {
+        let once = "error_page 404 /e; error_page 403 /f; location /a { return 404; } location /e { return 403; } location /f { return 200 f; }";
+        assert_eq!(followed(once, "/a").0, "return 403 ");
+        let (answer, steps, _) = followed("error_page 500 /e; location / { rewrite ^(.*)$ $1x last; } location /e { return 200 e; }", "/");
+        assert_eq!((answer.as_str(), steps.iter().any(|s| s.starts_with("error_page"))), ("status 500", false));
+        let (answer, _, env) = followed("error_page 404 /e; location ~ \"^/x{0,9}$\" { rewrite ^ ${uri}x last; } location / { return 404; }", "/");
+        assert_eq!((answer.as_str(), env.logged.last().map(|l| l.1.as_str())), ("status 500", Some("rewrite or internal redirection cycle while internally redirecting to \"/e\"")));
+        for conf in ["location / { error_page 444 /e; return 444; } location /e { return 200 e; }", "location / { error_page 408 /e; return 408; } location /e { return 200 e; }"] {
+            assert!(followed(conf, "/").0.starts_with("return 4"), "{conf}");
+        }
+    }
+
+    #[test]
+    fn a_server_script_after_a_redirect_uses_the_error_page_of_the_server() {
+        let conf = "error_page 403 =200 /s; if ($uri = /x) { return 403; } location /a { error_page 403 =200 /l; try_files /none /x; } location /s { return 200 s; } location /l { return 200 l; }";
+        assert_eq!(followed_with(conf, "/a", Some(&[])).0, "return 200 s as 200");
+    }
+
+    #[test]
+    fn an_error_page_to_a_url_leaves_the_answer() {
+        assert_eq!(followed("location / { error_page 404 https://b/; return 404; }", "/").0, "return 404 ");
     }
 }

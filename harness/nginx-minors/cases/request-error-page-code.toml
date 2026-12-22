@@ -1,0 +1,94 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        location /same {
+            error_page 404 /page;
+            return 404;
+        }
+        location /ok {
+            error_page 404 =200 /page;
+            return 404;
+        }
+        location /own {
+            error_page 404 = /page;
+            return 404;
+        }
+        location /own-403 {
+            error_page 404 = /denied;
+            return 404;
+        }
+        location /gone {
+            error_page 404 =410 /page;
+            return 404;
+        }
+        location /several {
+            error_page 403 404 =503 /page;
+            return 403;
+        }
+        location /denied {
+            return 403;
+        }
+        location /ok-403 {
+            error_page 404 =200 /denied;
+            return 404;
+        }
+        location /tls {
+            error_page 497 /page;
+            return 497;
+        }
+        location /moved {
+            error_page 302 /page;
+            return 302 /to;
+        }
+        location /moved-ok {
+            error_page 301 =200 /page;
+            rewrite ^ /to permanent;
+        }
+        location /empty {
+            error_page 404 /none;
+            return 404;
+        }
+        location /none {
+            return 204;
+        }
+        location /page {
+            return 200 "page $uri";
+        }
+    }
+}
+'''
+
+[[request]]
+path = "/same"
+
+[[request]]
+path = "/ok"
+
+[[request]]
+path = "/own"
+
+[[request]]
+path = "/own-403"
+
+[[request]]
+path = "/gone"
+
+[[request]]
+path = "/several"
+
+[[request]]
+path = "/ok-403"
+
+[[request]]
+path = "/tls"
+
+[[request]]
+path = "/moved"
+
+[[request]]
+path = "/moved-ok"
+
+[[request]]
+path = "/empty"
