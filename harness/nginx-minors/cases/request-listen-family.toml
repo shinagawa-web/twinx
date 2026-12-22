@@ -1,0 +1,16 @@
+conf = '''
+events { }
+http {
+    server {
+        listen [::]:8080 default_server;
+        return 200 "ipv6 wildcard";
+    }
+    server {
+        listen 8080;
+        return 200 "ipv4 wildcard";
+    }
+}
+'''
+
+[[request]]
+path = "/"
