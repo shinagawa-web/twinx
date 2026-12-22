@@ -380,8 +380,8 @@ pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>
 }
 
 pub fn handshake(config: &ReadConfig, ask: &Ask) -> Result<Option<&'static str>, String> {
-    let Some(sni) = ask.sni.as_deref() else { return Ok(None) };
     let h3 = ask.version == "HTTP/3.0";
+    let sni = match ask.sni.as_deref() { Some(sni) => sni, None if h3 => "", None => return Ok(None) };
     let on = if h3 { listen_quic(config, ask)? } else { listen(config, &ask.host, ask.port, ask.unix.as_deref())? };
     let found = crate::request::valid_host(sni).and_then(|s| named(config, on, h3, Some(&s), &Default::default()).ok().flatten()).map(|f| f.0);
     let resumed = ask.resumed_hostname.as_deref().is_some_and(|h| h != sni);
@@ -705,12 +705,23 @@ mod tests {
         let verify = "ssl_verify_client on; ssl_client_certificate ca;";
         let a = accepted(&format!("server {{ listen 443 quic default_server; listen 443 ssl; server_name d; {tls} }}\nserver {{ listen 443 quic; listen 443 ssl; server_name off; http3 off; {tls} {verify} }}\nserver {{ listen 443 quic; server_name hq; http3 off; http3_hq on; {tls} }}\nserver {{ listen 443 quic; server_name both; http3_hq on; {tls} }}\nserver {{ listen 443 quic; server_name r; http3 off; ssl_reject_handshake on; }}"));
         let b = accepted(&format!("http3 off;\nserver {{ listen 443 quic default_server; server_name d; {tls} }}\nserver {{ listen 443 quic; server_name on; http3 on; {tls} }}"));
+        let hq = accepted(&format!("server {{ listen 443 quic; http3 off; http3_hq on; {tls} }}"));
+        let rejecting = accepted(&format!("server {{ listen 443 quic; listen 443 ssl; http3 off; ssl_reject_handshake on; }}\nserver {{ listen 443 quic; server_name on; {tls} }}"));
+        let empty = accepted(&format!("server {{ listen 443 quic default_server; http3 off; server_name d; {tls} }}\nserver {{ listen 443 quic; server_name \"\"; {tls} }}"));
         let h3 = |sni: Option<&str>| Ask { version: "HTTP/3.0".into(), port: 443, sni: sni.map(Into::into), ..ask("d", "GET", "/") };
         let refused = Some("no_application_protocol");
         for minor in ["1.25", "1.26", "1.27", "1.28", "1.29", "1.30", "1.31"] {
             let alert = |c: &crate::conf::Accepted, r: &Ask| crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find(minor).unwrap()), || handshake(&c.config, r).unwrap());
             for (sni, expected) in [("off", refused), ("OFF", refused), ("hq", refused), ("both", None), ("d", None), ("x", None), ("r", Some("unrecognized_name"))] {
                 assert_eq!(alert(&a, &h3(Some(sni))), expected, "{minor} {sni}");
+            }
+            assert_eq!(alert(&b, &h3(None)), refused, "{minor}");
+            assert_eq!(alert(&b, &Ask { host: "on".into(), authority: "on".into(), ..h3(None) }), refused, "{minor}");
+            assert_eq!(alert(&hq, &h3(None)), refused, "{minor}");
+            assert_eq!(alert(&rejecting, &h3(None)), Some("unrecognized_name"), "{minor}");
+            assert_eq!(alert(&empty, &h3(None)), refused, "{minor}");
+            for version in ["HTTP/1.1", "HTTP/2.0"] {
+                assert_eq!(alert(&rejecting, &Ask { version: version.into(), ..h3(None) }), None, "{minor} {version}");
             }
             for (sni, expected) in [("d", refused), ("x", refused), ("a/b", refused), ("on", None)] {
                 assert_eq!(alert(&b, &h3(Some(sni))), expected, "{minor} {sni}");

@@ -1,0 +1,40 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080 quic reuseport default_server;
+        listen 8080 ssl;
+        server_name default;
+        http3 off;
+        ssl_reject_handshake on;
+        return 200 "default";
+    }
+    server {
+        listen 8080 quic;
+        listen 8080 ssl;
+        server_name on;
+        http3 on;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        return 200 "on";
+    }
+}
+'''
+
+[[request]]
+path = "/"
+version = "3"
+host = "default"
+sni = false
+
+[[request]]
+path = "/"
+version = "3"
+host = "on"
+sni = false
+
+[[request]]
+path = "/"
+version = "3"
+host = "on"
+sni = "on"
