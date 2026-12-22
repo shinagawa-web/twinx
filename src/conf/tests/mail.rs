@@ -17,6 +17,11 @@ fn mail_buffers_and_the_auth_http_timeout_are_inherited_by_servers() {
 #[test]
 fn mail_servers_are_refused_as_nginx_refuses_them() {
     let err = |t: &str| build_text(t).unwrap_err();
+    let dir = std::env::temp_dir().join(format!("twinx-mail-refused-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("c.crt"), crate::tls::tests::CERT).unwrap();
+    std::fs::write(dir.join("c.key"), crate::tls::tests::KEY).unwrap();
+    let commanded = |command: &str| err(&format!("mail {{ auth_http 127.0.0.1:80; ssl_certificate {0}/c.crt; ssl_certificate_key {0}/c.key; ssl_conf_command {command}; server {{ listen 127.0.0.1:8993 ssl; protocol imap; }} }}", dir.display()));
     let c = build_text("mail { server { listen 127.0.0.1:8025; protocol imap; auth_http 127.0.0.1:81; auth_http 127.0.0.1:82; } }").unwrap();
     assert_eq!(c.mail[0].auth_http.as_ref().map(|a| crate::unix::of(&a.addr).port()), Some(82));
     assert_eq!(err("mail { server { listen 127.0.0.1:8025; protocol smtp; } }"), "no \"auth_http\" is defined for server in t.conf:1");
@@ -32,8 +37,9 @@ fn mail_servers_are_refused_as_nginx_refuses_them() {
     assert_eq!(err("mail { } mail { }"), "\"mail\" directive is duplicate in t.conf:1");
     assert_eq!(err("mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:8993 ssl; protocol imap; } }"), "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in t.conf:1");
     assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_password_file p; ssl_password_file q; }"), "\"ssl_password_file\" directive is duplicate in t.conf:1");
-    assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_certificate c.crt; ssl_certificate_key c.key; ssl_conf_command Protocol TLSv1.4; server { listen 127.0.0.1:8993 ssl; protocol imap; } }"), "SSL_CONF_cmd(\"Protocol\", \"TLSv1.4\") failed (SSL: error:0A000180:SSL routines::bad value:cmd=Protocol, value=TLSv1.4)");
-    assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_certificate c.crt; ssl_certificate_key c.key; ssl_conf_command NumTickets 1; server { listen 127.0.0.1:8993 ssl; protocol imap; } }"), "\"NumTickets\" in \"ssl_conf_command\" is not implemented by twinx");
+    assert_eq!(commanded("Protocol TLSv1.4"), "SSL_CONF_cmd(\"Protocol\", \"TLSv1.4\") failed (SSL: error:0A000180:SSL routines::bad value:cmd=Protocol, value=TLSv1.4)");
+    assert_eq!(commanded("NumTickets 1"), "\"NumTickets\" in \"ssl_conf_command\" is not implemented by twinx");
+    std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_protocols TLSv9; }"), "invalid value \"TLSv9\" in t.conf:1");
     assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_session_cache shared:x; }"), "invalid session cache \"shared:x\" in t.conf:1");
     assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_session_cache shared:MAILSSL:1m; server { listen 127.0.0.1:8993; ssl_session_cache shared:MAILSSL:2m; } }"), "the size 2097152 of shared memory zone \"MAILSSL\" conflicts with already declared size 1048576 in t.conf:1");

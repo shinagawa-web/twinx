@@ -4,7 +4,6 @@ use crate::tls_names::conf_commands;
 pub use crate::tls::{BUILTIN, Ocsp, SessionOptions, Stapling};
 
 pub enum Load {
-    Dhparam(PathBuf),
     Ciphers { list: String, protocols: [bool; 2], at: String },
     Refused { error: String },
     Commands { commands: Vec<(String, String)>, protocols: [bool; 2] },
@@ -34,7 +33,7 @@ impl Load {
                 if let Some((list, _)) = &load.ciphers { crate::tls_names::server_ciphers(list, load.server.options.protocols).map(drop).or_else(|e| if e.ends_with("is not implemented by twinx") { Ok(()) } else { Err(e) })? }
                 curves(&load.server)
             }
-            Load::Dhparam(_) | Load::OcspZone { .. } => Ok(()),
+            Load::OcspZone { .. } => Ok(()),
         }
     }
 }
@@ -94,6 +93,7 @@ pub struct MailLoad {
     pub index: usize,
     pub ciphers: Option<(String, String)>,
     pub commands: Vec<(String, String)>,
+    pub dhparam: Option<PathBuf>,
     pub alpn: &'static [u8],
     pub server: ServerLoad,
 }

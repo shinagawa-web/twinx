@@ -154,6 +154,28 @@ fn a_failing_dhparam_wins_over_a_failing_server_conf_command() {
 }
 
 #[test]
+fn a_mail_conf_command_fails_after_the_other_tls_errors_of_its_server() {
+    let dir = std::env::temp_dir().join(format!("twinx-mail-commands-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("c.pem"), crate::tls::tests::CERT).unwrap();
+    std::fs::write(dir.join("k.pem"), crate::tls::tests::KEY).unwrap();
+    let good = format!("ssl_certificate {0}/c.pem; ssl_certificate_key {0}/k.pem;", dir.display());
+    let bad = "ssl_certificate /nonexistent/twinx-journal/m.crt; ssl_certificate_key /nonexistent/twinx-journal/m.key;";
+    let fails = |tls: &str| build_text(&format!("mail {{ auth_http 127.0.0.1:9000; ssl_conf_command Nope on; server {{ listen 127.0.0.1:8993 ssl; protocol imap; {tls} }} }}")).unwrap_err();
+    for (tls, error) in [
+        (bad.to_string(), "/nonexistent/twinx-journal/m.crt"),
+        (format!("{good} ssl_ecdh_curve nope;"), "SSL_CTX_set1_curves_list(\"nope\") failed"),
+        (format!("{good} ssl_dhparam /nonexistent/twinx-journal/dh.pem;"), "/nonexistent/twinx-journal/dh.pem"),
+        (format!("{good} ssl_session_ticket_key /nonexistent/twinx-journal/t.key;"), "/nonexistent/twinx-journal/t.key"),
+        (good.clone(), "SSL_CONF_cmd(\"Nope\", \"on\") failed"),
+    ] {
+        let e = fails(&tls);
+        assert!(e.contains(error), "{tls}: {e}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn a_failing_directive_load_stops_reading() {
     let later = "server { listen 127.0.0.1:8443 ssl; ssl_certificate /nonexistent/twinx-journal/a.crt; ssl_certificate_key /nonexistent/twinx-journal/a.key; location / { send_lowat 1k; } }";
     for (text, error) in [
