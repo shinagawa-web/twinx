@@ -10,6 +10,10 @@ With and without `--offline`, it also reads the configuration's included files, 
 
 `twinx check --nginx VERSION <file>` answers for the nginx minor given, from 1.18 to 1.31, instead of 1.30: which directives and variables exist, what `nginx -t` refuses and warns about, and with which message. VERSION is a minor such as `1.24`, or a full version such as `1.24.0`, of which only the minor counts, as in the [WebAssembly package](../crates/engine-wasm/README.md). Any other version is refused with exit status 2: `unknown nginx version "1.17": give a version from 1.18 to 1.31`. It can be given with `--offline`, in either order, before the file. For example, `http2 on;` is refused with `--nginx 1.24` and accepted with `--nginx 1.25`. `twinx explain` takes the same option.
 
+## Another prefix
+
+nginx resolves a relative `load_module` against its prefix, not against the directory of the configuration. `twinx check` does the same, with the prefix the twinx server starts with, `/usr/local/twinx/`, or the one given with `-p PREFIX` before the file, in any order with the other options. For a configuration of the official nginx image or of nginx.org's packages, whose prefix is `/etc/nginx`, give `-p /etc/nginx`; `nginx -V` shows the prefix nginx was built with as `--prefix`. In the [container image](container.md) `modules/` of the default prefix is a link to `/etc/nginx/modules`, so `-p` is not needed there. Other relative paths are resolved against the directory of the file, whatever the prefix.
+
 ## What it reports
 
 It stops where nginx would refuse the configuration, with nginx's own message on standard error, such as `twinx: "proxy_pass" directive is not allowed here in site.conf:3`, or, for a key it cannot read, `twinx: cannot load certificate key "/etc/ssl/site.key": BIO_new_file() failed (SSL: error:8000000D:system library::Permission denied:calling fopen(/etc/ssl/site.key, r) error:10080002:BIO routines::system lib)`, which has no line, as nginx gives none. Otherwise it reads to the end and lists, one line each with the file and line, what twinx leaves out and the directives nginx does not know:
@@ -34,7 +38,7 @@ It also prints nginx's warnings, such as a server name that two servers have on 
 
 ## Exit status
 
-The exit status is 0 when it reads to the end with no unknown directive and no Lua, other notes and warnings or not, 1 when the configuration has an unknown directive or a Lua directive, when nginx would refuse the configuration in another way, or when the file cannot be read, and 2 when it is not given one file (after the options, if given), after its usage line and `run "twinx check -h" for more` on standard error, or when the version of `--nginx` is missing or not from 1.18 to 1.31. `twinx check -h` (or `--help`) prints its usage and exits 0.
+The exit status is 0 when it reads to the end with no unknown directive and no Lua, other notes and warnings or not, 1 when the configuration has an unknown directive or a Lua directive, when nginx would refuse the configuration in another way, or when the file cannot be read, and 2 when it is not given one file (after the options, if given), after its usage line and `run "twinx check -h" for more` on standard error, when the version of `--nginx` is missing or not from 1.18 to 1.31, or when `-p` has no argument. `twinx check -h` (or `--help`) prints its usage and exits 0.
 
 ## How it is tested
 

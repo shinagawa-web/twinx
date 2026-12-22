@@ -19,6 +19,23 @@ impl Host for AsRoot {
     fn files(&self) -> &dyn crate::config::Files { Os.files() }
 }
 
+pub struct Prefixed(pub crate::disk::Prefixed);
+
+impl Host for Prefixed {
+    fn root(&self) -> bool { Os.root() }
+    fn open_files(&self) -> Option<u64> { Os.open_files() }
+    fn cpus(&self) -> usize { Os.cpus() }
+    fn page_size(&self) -> u64 { Os.page_size() }
+    fn cacheline(&self) -> u64 { Os.cacheline() }
+    fn hostname(&self) -> Option<String> { Os.hostname() }
+    fn user(&self, name: &str) -> std::io::Result<u32> { Os.user(name) }
+    fn group(&self, name: &str) -> std::io::Result<u32> { Os.group(name) }
+    fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> { Os.resolve(host, port) }
+    fn addrinfo(&self, name: &str) -> Vec<std::net::IpAddr> { Os.addrinfo(name) }
+    fn trial_map(&self, size: u64) -> Result<Box<dyn std::any::Any>, String> { Os.trial_map(size) }
+    fn files(&self) -> &dyn crate::config::Files { &self.0 }
+}
+
 impl Host for Os {
     fn root(&self) -> bool {
         unsafe { libc::geteuid() == 0 }

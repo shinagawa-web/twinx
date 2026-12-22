@@ -18,7 +18,7 @@ if [ -n "$conf" ] && [ -d /checks ]; then
   n=0
   while ! mkdir "/checks/$n" 2>/dev/null; do n=$((n + 1)); done
   printf '%s' "$prefix" > "/checks/$n/prefix"
-  (cd "${prefix:-.}" && "$twinx" check "$file") > "/checks/$n/notes" 2>&1
+  (cd "${prefix:-.}" && "$twinx" check ${prefix:+-p "$prefix"} "$file") > "/checks/$n/notes" 2>&1
   echo $? > "/checks/$n/status"
 fi
 exec "$twinx" "$@"

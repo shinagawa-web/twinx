@@ -102,7 +102,9 @@ Options, as nginx's:
 
 Run \"twinx check -h\" or \"twinx explain -h\" for more.";
 
-const CHECK_USAGE: &str = "usage: twinx check [--offline] [--nginx VERSION] <file>
+const PREFIX: &str = "/usr/local/twinx/";
+
+const CHECK_USAGE: &str = "usage: twinx check [--offline] [--nginx VERSION] [-p PREFIX] <file>
 
 Reads <file> as nginx 1.30.6 would, or the version of --nginx, loads the certificates, keys and other
 TLS files that nginx -t loads at start and resolves the host names of listen,
@@ -124,10 +126,14 @@ only locations and other directives of a server.
                  the nginx version to answer for, from 1.18 to 1.31; only the
                  minor of a full version such as 1.24.0 counts (the default
                  is 1.30)
+  -p PREFIX      the prefix nginx is started with, which a relative load_module
+                 is resolved against (default: /usr/local/twinx/, as for the
+                 server); other relative paths are resolved against the
+                 directory of <file>
 
 The exit status is 0 when it reads to the end, 1 when nginx would refuse the
 configuration or the file cannot be read, and 2 when it is not given one file
-or the version of --nginx is missing or out of range.";
+the version of --nginx is missing or out of range, or -p has no argument.";
 
 #[derive(Debug, PartialEq)]
 struct Args {
@@ -146,7 +152,7 @@ struct Args {
 const SIGNALS: [(&str, c_int); 4] = [("stop", SIGTERM), ("quit", SIGQUIT), ("reopen", SIGUSR1), ("reload", SIGHUP)];
 
 fn args(list: &[String]) -> Result<Args, String> {
-    let mut values = [("-p", "/usr/local/twinx/"), ("-c", "conf/nginx.conf"), ("-e", "logs/error.log"), ("-g", "")].map(|(o, v)| (o, v.to_string()));
+    let mut values = [("-p", PREFIX), ("-c", "conf/nginx.conf"), ("-e", "logs/error.log"), ("-g", "")].map(|(o, v)| (o, v.to_string()));
     let (mut help, mut version, mut test, mut dump, mut quiet, mut signal) = (false, false, false, false, false, None);
     let mut it = list.iter();
     while let Some(arg) = it.next() {
@@ -780,7 +786,7 @@ fn command(list: &[String]) {
 
 fn check(list: &[String]) -> i32 {
     if list.first().is_some_and(|a| a == "-h" || a == "--help") { to_stdout(&format!("{CHECK_USAGE}\n")); return 0 }
-    let (mut offline, mut version, mut list) = (false, None, list);
+    let (mut offline, mut version, mut prefix, mut list) = (false, None, PathBuf::from(PREFIX), list);
     loop {
         list = match list {
             [first, rest @ ..] if first == "--offline" => { offline = true; rest }
@@ -788,7 +794,8 @@ fn check(list: &[String]) -> i32 {
                 Ok(v) => { version = Some(v); rest }
                 Err(e) => { to_stderr(&format!("twinx: {e}\n")); return 2 }
             },
-            [first] if first == "--nginx" => { to_stderr("twinx: option \"--nginx\" requires an argument\n"); return 2 }
+            [first, given, rest @ ..] if first == "-p" => { prefix = given.into(); rest }
+            [first] if first == "--nginx" || first == "-p" => { to_stderr(&format!("twinx: option \"{first}\" requires an argument\n")); return 2 }
             _ => break,
         };
     }
@@ -796,7 +803,10 @@ fn check(list: &[String]) -> i32 {
     let [file] = list else { to_stderr(&format!("{}\nrun \"twinx check -h\" for more\n", CHECK_USAGE.lines().next().unwrap_or_default())); return 2 };
     let file = PathBuf::from(file);
     let report = match read_main(&file) {
-        Ok(text) => nginx_version::with(version, || if offline { report::check(&text, &file, &disk::Disk, &host::Os) } else { conf::check_loading(&text, &file, &disk::Disk, &host::Os) }),
+        Ok(text) => {
+            let host = host::Prefixed(disk::Prefixed(prefix));
+            nginx_version::with(version, || if offline { report::check(&text, &file, &host.0, &host) } else { conf::check_loading(&text, &file, &host.0, &host) })
+        }
         Err(e) => { to_stderr(&format!("twinx: {e}\n")); return 1 }
     };
     if report.error.is_none() {
@@ -1329,6 +1339,41 @@ mod tests {
         let file = written("mail.conf", "events { }\nmail {\nserver {\nlisten 143;\nssl off;\nauth_http 127.0.0.1:1;\n}\n}\n");
         let status = |list: &[&str]| explained(&strings(&[&[file.as_str()], list].concat())).map_err(|(status, _)| status).map(|_| ());
         assert_eq!([status(&["mail", "127.0.0.1:143", "--nginx", "1.24"]), status(&["mail", "127.0.0.1:143"])], [Ok(()), Err(1)]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn check_resolves_a_relative_load_module_against_the_prefix() {
+        let dir = std::env::temp_dir().join(format!("twinx-check-prefix-{}", std::process::id()));
+        let (conf, prefix) = (dir.join("conf"), dir.join("prefix"));
+        for (at, name) in [(&conf, "beside.so"), (&prefix, "m.so")] {
+            std::fs::create_dir_all(at.join("modules")).unwrap();
+            std::fs::copy(std::env::current_exe().unwrap(), at.join("modules").join(name)).unwrap();
+        }
+        let written = |name: &str, module: &str| {
+            let file = conf.join(name);
+            std::fs::write(&file, format!("load_module {module};\nevents {{ }}\n")).unwrap();
+            file
+        };
+        let (given, beside, absolute) = (written("given.conf", "modules/m.so"), written("beside.conf", "modules/beside.so"), written("absolute.conf", conf.join("modules/beside.so").to_str().unwrap()));
+        let p = prefix.to_str().unwrap();
+        for offline in [&[][..], &["--offline"]] {
+            let status = |options: &[&str], file: &Path| check(&strings(&[offline, options, &[file.to_str().unwrap()]].concat()));
+            assert_eq!([status(&["-p", p], &given), status(&["-p", p, "--nginx", "1.24"], &given), status(&["--nginx", "1.24", "-p", p], &given), status(&[], &given)], [0, 0, 0, 1], "{offline:?}");
+            assert_eq!([status(&["-p", p], &beside), status(&[], &beside)], [1, 1], "{offline:?}");
+            assert_eq!([status(&["-p", p], &absolute), status(&[], &absolute)], [0, 0], "{offline:?}");
+        }
+        for at in [p, "../p", PREFIX] {
+            let host = host::Prefixed(disk::Prefixed(at.into()));
+            let path = Path::new(at).join("modules/beside.so").display().to_string();
+            let error = format!("dlopen() \"{path}\" failed ({path}: cannot open shared object file: No such file or directory) in {}:1", beside.display());
+            let text = std::fs::read(&beside).unwrap();
+            for report in [report::check(&text, &beside, &host.0, &host), conf::check_loading(&text, &beside, &host.0, &host)] {
+                assert_eq!(report.error.map(|e| e.to_string()), Some(error.clone()));
+            }
+        }
+        assert_eq!(check(&strings(&["-p"])), 2);
+        assert_eq!(check(&strings(&["-p", p])), 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
