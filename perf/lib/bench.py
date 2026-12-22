@@ -863,6 +863,49 @@ def main():
             r["died"] = True
         return r
 
+    def stacks(q, name):
+        os.makedirs(profiles, exist_ok=True)
+        prepare(q, ["nginx"] if name == "nginx" else ["twinx"], {"nginx": {}})
+        s = servers[name]
+        load(s.port, q, warmup, load_cpu)
+        data = f"{WORK}/stacks.data"
+        record = subprocess.Popen(["perf", "record", "-N", "-F", "999", "-m", "16M", "--call-graph", "dwarf,24576", "-o", data,
+                                   "-p", ",".join(str(p) for p in s.pids())],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        time.sleep(0.5)
+        cpu0 = s.usage()[2]
+        r = load(s.port, q, 12, load_cpu)
+        cpu1 = s.usage()[2]
+        record.send_signal(signal.SIGINT)
+        recorded = record.communicate()[1]
+        stop(name)
+        r["user_ticks"], r["system_ticks"], r["perf"] = cpu1[0] - cpu0[0], cpu1[1] - cpu0[1], recorded
+        json.dump(r, open(f"{profiles}/{name}-load.json", "w"), indent=1)
+        with open(f"{profiles}/{name}-self.tsv", "w") as f:
+            subprocess.run(["perf", "report", "-i", data, "--stdio", "--no-children", "-g", "none", "--no-inline",
+                            "--sort", "dso,sym"], stdout=f, stderr=subprocess.STDOUT, timeout=120)
+        subprocess.run(f"perf script -i {data} --no-inline -F comm,event,period,ip,sym,dso 2>{profiles}/{name}-script.err"
+                       f" | gzip > {profiles}/{name}-stacks.gz", shell=True, timeout=240)
+        os.remove(data)
+
+    def syscalls(q, name):
+        prefix, out = f"{WORK}/{name}", f"{profiles}/{name}-syscalls.tsv"
+        write_prefix(prefix, q.get("files", ()), q.get("gzipped", False))
+        wrapper = f"{WORK}/traced-{name}"
+        open(wrapper, "w").write(f'#!/bin/sh\nexec strace -f -c -U name,calls,errors -o {out} {binaries[name]} "$@"\n')
+        os.chmod(wrapper, 0o755)
+        s = start(wrapper, prefix, write_conf(name, q, prefix, len(server_cpu)), server_cpu, name)
+        s.wait()
+        r = load(s.port, q, 4, load_cpu)
+        for pid in s.children():
+            os.kill(pid, signal.SIGTERM)
+        try:
+            s.proc.wait(8)
+        except subprocess.TimeoutExpired:
+            print(f"{name} under strace did not stop", flush=True)
+            s.stop()
+        json.dump(r, open(f"{profiles}/{name}-syscalls-load.json", "w"), indent=1)
+
     def profile(q, kept, run):
         """Writes where twinx spends its CPU in a round of q, by symbol."""
         os.makedirs(profiles, exist_ok=True)
@@ -951,6 +994,16 @@ def main():
             if not measuring:
                 break
         if args.profile and "not_measured" not in state["twinx"]:
+            for name in names:
+                try:
+                    stacks(q, name)
+                except Exception as e:
+                    print(f"stacks of {name}: {e!r}", flush=True)
+            for name in names:
+                try:
+                    syscalls(q, name)
+                except Exception as e:
+                    print(f"syscalls of {name}: {e!r}", flush=True)
             profile(q, kept or {"nginx": state["nginx"]}, run)
         sc["rounds"] = scenario_rounds
         sc["servers"] = {n: {**state[n], "median": median_of(runs[n]), "runs": runs[n]} for n in here_names}
