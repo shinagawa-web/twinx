@@ -16,7 +16,6 @@ import tomllib
 HERE = pathlib.Path(__file__).resolve().parent
 CASES = HERE / "cases"
 CERTS = {"/certs/cert.pem": "cert.pem", "/certs/key.pem": "key.pem"}
-EMERG = re.compile(r"\[emerg\] (?:\d+#\d+: )?(.*?)(?: in /cases/[^ ]+:\d+)?$")
 LOGGED = re.compile(r"\[(emerg|error|warn|notice)\] (?:\d+#\d+: )?(.*?)(?: in (/[^ ]+):(\d+))?$")
 RETURN = re.compile(r'return\s+200\s+"([^"]*)"')
 NGINX_LOOP = (
@@ -133,14 +132,6 @@ SHARDS = 4
 VARIABLE = re.compile(r"\$(?:\{(\w+)\}|([1-9])|(\w+))")
 
 
-def nginx_message(output):
-    for line in output.splitlines():
-        m = EMERG.search(line)
-        if m:
-            return m.group(1)
-    return None
-
-
 def logged(output, name):
     found = []
     for line in output.splitlines():
@@ -151,6 +142,14 @@ def logged(output, name):
                 file = file.removeprefix(f"/cases/{name}/")
             found.append((level, message, file, int(line_no) if line_no else None))
     return found
+
+
+def refusal(lines):
+    for wanted in ("emerg", "error"):
+        for level, *rest in lines:
+            if level == wanted:
+                return tuple(rest)
+    return None
 
 
 def placed(said, name):
@@ -166,14 +165,14 @@ def shown(said):
 def details(name, nginx_ok, nginx_out, answer):
     lines = logged(nginx_out, name)
     found = []
-    if not nginx_ok and answer["refused"]:
-        first = next((tuple(rest) for level, *rest in lines if level == "emerg"), None)
+    first = None if nginx_ok else refusal(lines)
+    if first and answer["refused"]:
         error = answer.get("error")
-        if first and not error:
+        if not error:
             found.append(("message", shown(first), "refused with no message"))
-        elif first and error and error["message"] == first[0] and placed(error, name)[1:] != first[1:]:
+        elif error["message"] == first[0] and placed(error, name)[1:] != first[1:]:
             found.append(("line", shown(first), shown(placed(error, name))))
-    nginx_warned = {tuple(rest) for level, *rest in lines if level in ("error", "warn", "notice")}
+    nginx_warned = {tuple(rest) for level, *rest in lines if level in ("error", "warn", "notice")} - {first}
     twinx_warned = {placed(w, name) for key in ("warnings", "conflicts", "ignored") for w in answer.get(key, [])}
     if nginx_warned != twinx_warned:
         found.append(("warnings", "; ".join(sorted(map(shown, nginx_warned - twinx_warned))) or "-",
@@ -983,7 +982,7 @@ def main():
                 nginx_ok = (root / name / f"nginx-{minor}.rc").read_text().strip() == "0"
                 answer = twinx[name]
                 twinx_ok = not answer["refused"]
-                nginx_said = nginx_message(nginx_out)
+                nginx_said = None if nginx_ok else (refusal(logged(nginx_out, name)) or (None,))[0]
                 twinx_said = (answer.get("error") or {}).get("message")
                 if nginx_ok != twinx_ok:
                     why = f"nginx {'accepts' if nginx_ok else 'refuses'}, twinx {'accepts' if twinx_ok else 'refuses'}"
@@ -1002,7 +1001,7 @@ def main():
                         print(f"BEYOND {kind}  {minor}  {name}\n  nginx: {nginx_side}\n  twinx: {twinx_side}")
                         if strict:
                             failures.append(f"{name} at {minor} ({image}): {kind} differ\n  nginx: {nginx_side}\n  twinx: {twinx_side}")
-                said = next((line.split("] ", 1)[-1] for line in nginx_out.splitlines() if "[warn]" in line or "[emerg]" in line), "")
+                said = next((line.split("] ", 1)[-1] for line in nginx_out.splitlines() if any(f"[{level}]" in line for level in ("warn", "error", "emerg"))), "")
                 print(f"{'DIFF' if why else 'same'}{' (expected: ' + data.get('reason', '') + ')' if why and expected else ''}  {minor}  {name}  {said}".rstrip())
                 requests = data.get("request", [])
                 connects = data.get("connect", [])
