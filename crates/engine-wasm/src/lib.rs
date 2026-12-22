@@ -9,7 +9,7 @@ use twinx_engine::config::{self, Directive, Files, Note};
 use twinx_engine::explain::{self, Ask, Chosen, Setting};
 use twinx_engine::follow::{self, Answer, Step};
 use twinx_engine::location::error_page_for;
-use twinx_engine::{route, script};
+use twinx_engine::script;
 use twinx_engine::host::Host;
 use twinx_engine::nginx_directives::{Args, Context};
 use twinx_engine::nginx_version::{self, NginxVersion, VERSIONS};
@@ -815,7 +815,7 @@ fn followed_json(c: &mut Chosen<'_>) -> String {
     let steps: Vec<String> = f.steps.iter().map(|s| match s { Step::Location(i) => quote(&format!("location {}", name(*i))), Step::Said(s) => quote(s) }).collect();
     if let Some(&Step::Location(last)) = f.steps.iter().rev().find(|s| matches!(s, Step::Location(_))) {
         c.location = last.map(|i| &server.locations[i]);
-        c.level = route::limited(f.level, &c.asked.method).unwrap_or(f.level);
+        c.level = f.level;
     }
     let text = |s: Option<String>| s.map_or("null".into(), |s| quote(&s));
     let (status, body, location) = match f.answer {

@@ -117,6 +117,7 @@ fn renamed<K: Kind>(server: &ServerOf<K>, env: &mut impl Env, out: &mut Followed
     out.answer = Answer::Status(500);
     going.changes -= 1;
     if going.changes == 0 {
+        out.steps.push(Step::Said("rewrite cycles status=500".into()));
         env.log("error", &format!("rewrite or internal redirection cycle while redirect to named location \"{name}\""));
         return false
     }
@@ -137,6 +138,7 @@ fn search<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, s
                 Ok(found) => found,
                 Err(failed) => {
                     env.log("alert", &failed.0);
+                    out.steps.push(Step::Said(format!("{} status=500", failed.0)));
                     (out.level, out.answer) = (&server.level, Answer::Status(500));
                     return
                 }
@@ -145,8 +147,24 @@ fn search<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, s
         out.steps.push(Step::Location(found));
         out.level = found.map_or(&server.level, |i| &server.locations[i].level);
         env.enter(out.level);
-        if out.level.internal && !env.internal() { out.answer = Answer::Status(404); return }
+        if out.level.internal && !env.internal() {
+            out.steps.push(Step::Said("internal status=404".into()));
+            out.answer = Answer::Status(404);
+            return
+        }
         if found.is_none() { out.answer = Answer::Location(None); return }
+        let mut limited = None;
+        if let Some((_, _, w)) = &out.level.limit_except {
+            limited = match env.value(&Var::RequestMethod) {
+                Value::Known(method) => route::limited(out.level, &text(&method)),
+                _ => None,
+            };
+            out.steps.push(Step::Said(format!("limit_except {} ({}) {}", w.at, w.value, if limited.is_some() { "applies" } else { "not applied" })));
+            if let Some(limited) = limited {
+                out.level = limited;
+                env.enter(limited);
+            }
+        }
         let mut s = Script::new(out.level, true);
         let stop = run(env, &out.level.script, &mut s, steps);
         out.steps.extend(s.said.take().unwrap_or_default().into_iter().map(Step::Said));
@@ -159,13 +177,14 @@ fn search<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, s
             Stop::No | Stop::Yes if s.changed => {
                 going.changes -= 1;
                 if going.changes == 0 {
+                    out.steps.push(Step::Said("rewrite cycles status=500".into()));
                     env.log("error", &format!("rewrite or internal redirection cycle while processing \"{}\"", env.uri()));
                     out.answer = Answer::Status(500);
                     return
                 }
                 continue
             }
-            Stop::No | Stop::Yes => match tried(out.level, env, going.valid, steps) {
+            Stop::No | Stop::Yes => match limited.map_or_else(|| tried(out.level, env, going.valid, steps), |_| None) {
                 Some(Tried::Rewritten) => {
                     rewritten(server, env, found);
                     Answer::Status(500)
@@ -208,6 +227,7 @@ fn redirected<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut 
     out.steps.push(Step::Said(said));
     going.changes -= 1;
     if going.changes == 0 {
+        out.steps.push(Step::Said("rewrite cycles status=500".into()));
         env.log("error", &format!("rewrite or internal redirection cycle while internally redirecting to \"{target}\""));
         out.answer = Answer::Status(500);
         return true
@@ -249,7 +269,6 @@ enum Indexed {
 fn indexed<K: Kind>(level: &LevelOf<K>, env: &impl Env, valid: bool) -> Option<Indexed> {
     let Value::Known(method) = env.value(&Var::RequestMethod) else { return None };
     let (method, uri) = (text(&method), env.uri());
-    let level = route::limited(level, &method).unwrap_or(level);
     if !crate::index::handled(level, &method, &uri) { return None }
     let known = |t: &Template| crate::script::render(t, env).known().map(str::to_string);
     let absolute = level.index.first().is_some_and(|t| matches!(t.0.first(), Some(Part::Text(s)) if s.starts_with('/')) && t.0.len() == 1);
@@ -352,10 +371,14 @@ mod tests {
     }
 
     fn followed_in(config: &crate::conf::ReadConfig, target: &str, files: Option<&[(&str, bool)]>) -> (String, Vec<String>, Asked) {
+        followed_by("GET", config, target, files)
+    }
+
+    fn followed_by(method: &str, config: &crate::conf::ReadConfig, target: &str, files: Option<&[(&str, bool)]>) -> (String, Vec<String>, Asked) {
         let server = &config.servers[0];
         let uri = target.split('?').next().unwrap_or_default();
         let files = files.map(|f| f.iter().map(|(p, d)| (p.to_string(), *d)).collect());
-        let mut env = Asked { method: "GET".into(), uri: uri.into(), target: target.into(), files, ..Asked::default() };
+        let mut env = Asked { method: method.into(), uri: uri.into(), target: target.into(), files, ..Asked::default() };
         let f = follow(server, &mut env, &Steps::default());
         let name = |i: Option<usize>| i.map_or("-".to_string(), |i| server.locations[i].path.clone());
         let steps = f.steps.iter().map(|s| match s { Step::Location(i) => format!("location {}", name(*i)), Step::Said(s) => s.clone() }).collect();
@@ -414,7 +437,7 @@ mod tests {
     #[test]
     fn an_internal_location_answers_404_to_a_client_but_not_after_a_rewrite() {
         let (answer, steps, _) = followed("location /i/ { internal; return 200 i; } location /a { rewrite ^ /i/ last; }", "/i/");
-        assert_eq!((answer.as_str(), steps), ("status 404", vec!["location /i/".to_string()]));
+        assert_eq!((answer.as_str(), steps), ("status 404", vec!["location /i/".to_string(), "internal status=404".to_string()]));
         let (answer, _, _) = followed("location /i/ { internal; return 200 i; } location /a { rewrite ^ /i/ last; }", "/a");
         assert_eq!(answer, "return 200 i");
     }
@@ -434,6 +457,40 @@ mod tests {
         for (uri, answer) in [("/i/x", "status 404"), ("/i/x?q=1", "status 404"), ("/d/x.txt", "status 404"), ("/u", "return 302 /i/u"), ("/self/x", "return 200 /self/page as 200")] {
             assert_eq!(followed(conf, uri).0, answer, "{uri}");
         }
+    }
+
+    #[test]
+    fn the_limit_except_level_replaces_the_script_of_the_location() {
+        let conf = config("location /a { return 200 a; limit_except GET { } } location /p { rewrite ^ /a last; limit_except GET POST { } } location /i { internal; return 200 i; limit_except GET { } }");
+        let by = |method: &str, uri: &str| { let (answer, steps, _) = followed_by(method, &conf, uri, None); (answer, steps.join("; ")) };
+        let is = |answer: &str, steps: &str| (answer.to_string(), steps.to_string());
+        for method in ["GET", "HEAD"] {
+            assert_eq!(by(method, "/a"), is("return 200 a", "location /a; limit_except t:3 (GET) not applied; return t:3 200 a"), "{method}");
+        }
+        assert_eq!(by("POST", "/a"), is("location /a", "location /a; limit_except t:3 (GET) applies"));
+        assert_eq!(by("POST", "/p"), is("location /a", "location /p; limit_except t:3 (GET POST) not applied; rewrite t:3 /p -> /a (last); location /a; limit_except t:3 (GET) applies"));
+        assert_eq!(by("PUT", "/p"), is("location /p", "location /p; limit_except t:3 (GET POST) applies"));
+        assert_eq!(by("POST", "/i"), is("status 404", "location /i; internal status=404"));
+    }
+
+    #[test]
+    fn the_limit_except_level_has_no_try_files_but_the_index_and_error_page_of_the_location() {
+        let conf = config("root /r; index x; location /t/ { try_files /none /b; limit_except GET { } } location @n { return 200 n; limit_except GET { } } location /n/ { try_files /none @n; } location /b { return 200 b; } location ~ /x$ { return 200 $uri; } location /e { error_page 404 =200 /g; return 404; } location /g { return 200 g; limit_except GET { } }");
+        let files = [("/", true), ("/r/t/", true), ("/r/t/x", false), ("/r/n/", true), ("/r/n/x", false)];
+        for (method, uri, answer) in [("GET", "/t/", "return 200 b"), ("POST", "/t/", "return 200 /t/x"), ("GET", "/n/", "return 200 n"), ("POST", "/n/", "return 200 /n/x"), ("POST", "/e", "return 200 g as 200")] {
+            assert_eq!(followed_by(method, &conf, uri, Some(&files)).0, answer, "{method} {uri}");
+        }
+    }
+
+    #[test]
+    fn the_steps_end_with_what_answers_500() {
+        let last = |conf: &str, uri: &str| { let (answer, steps, _) = followed_with(conf, uri, Some(&[("/", true)])); (answer, steps.last().cloned().unwrap()) };
+        let cycles = ("status 500".to_string(), "rewrite cycles status=500".to_string());
+        assert_eq!(last("location / { rewrite ^(.*)$ $1x last; }", "/"), cycles);
+        assert_eq!(last("location / { try_files /none /x; }", "/"), cycles);
+        assert_eq!(last("location / { try_files /none @n; } location @n { try_files /none @n; }", "/"), cycles);
+        let bad = format!("{}!", "a".repeat(60));
+        assert_eq!(last("location /a/ { rewrite ^/a/(.*)$ /b/$1 last; } location ~ ^/b/(a+)+\\1$ { }", &format!("/a/{bad}")), ("status 500".to_string(), format!("pcre2_match() failed: -47 on \"/b/{bad}\" using \"^/b/(a+)+\\1$\" status=500")));
     }
 
     #[test]
