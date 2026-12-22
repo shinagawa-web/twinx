@@ -16,7 +16,7 @@ import tomllib
 HERE = pathlib.Path(__file__).resolve().parent
 CASES = HERE / "cases"
 CERTS = {"/certs/cert.pem": "cert.pem", "/certs/key.pem": "key.pem"}
-LOGGED = re.compile(r"\[(emerg|error|warn|notice)\] (?:\d+#\d+: )?(.*?)(?: in (/[^ ]+):(\d+))?$")
+LOGGED = re.compile(r"\[(emerg|crit|error|warn|notice)\] (?:\d+#\d+: )?(.*?)(?: in (/[^ ]+):(\d+))?$")
 RETURN = re.compile(r'return\s+200\s+"([^"]*)"')
 NGINX_LOOP = (
     'for d in /cases/*/; do '
@@ -145,10 +145,10 @@ def logged(output, name):
 
 
 def refusal(lines):
-    for wanted in ("emerg", "error"):
-        for level, *rest in lines:
-            if level == wanted:
-                return tuple(rest)
+    for wanted in ("emerg", "error", "crit"):
+        said = [tuple(rest) for level, *rest in lines if level == wanted]
+        if said:
+            return next((again for again in said if again[0] == said[0][0] and again[1]), said[0])
     return None
 
 
@@ -1001,7 +1001,7 @@ def main():
                         print(f"BEYOND {kind}  {minor}  {name}\n  nginx: {nginx_side}\n  twinx: {twinx_side}")
                         if strict:
                             failures.append(f"{name} at {minor} ({image}): {kind} differ\n  nginx: {nginx_side}\n  twinx: {twinx_side}")
-                said = next((line.split("] ", 1)[-1] for line in nginx_out.splitlines() if any(f"[{level}]" in line for level in ("warn", "error", "emerg"))), "")
+                said = next((line.split("] ", 1)[-1] for line in nginx_out.splitlines() if any(f"[{level}]" in line for level in ("warn", "error", "crit", "emerg"))), "")
                 print(f"{'DIFF' if why else 'same'}{' (expected: ' + data.get('reason', '') + ')' if why and expected else ''}  {minor}  {name}  {said}".rstrip())
                 requests = data.get("request", [])
                 connects = data.get("connect", [])
