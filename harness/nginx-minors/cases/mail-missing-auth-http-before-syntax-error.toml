@@ -1,0 +1,10 @@
+conf = '''
+events { }
+mail {
+    server {
+        listen 8143;
+        protocol imap;
+    }
+}
+}
+'''

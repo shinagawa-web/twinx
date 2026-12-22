@@ -41,32 +41,100 @@ fn refusal_in(block: &[Directive], ctx: Context, defaults: &mut Vec<(String, usi
         refusal.map(|r| format!("{} in {}", r.text(&d.name), d.at)).or_else(|| crate::listen::listen_refusal(d, ctx)).or_else(|| bad_value(d, ctx)).or_else(|| duplicate(&block[..i], d, ctx, defaults)).or_else(|| {
             let inner = d.block.as_deref().filter(|_| !DATA_BLOCKS.contains(&d.name.as_str()))?;
             refusal_in(inner, inner_context(ctx, &d.name)?, defaults, ends)
-        }).or_else(|| at_http_end(d, ctx).filter(|_| ends))
+        }).or_else(|| at_block_end(d, ctx).filter(|_| ends))
     })
 }
 
-fn at_http_end(d: &Directive, ctx: Context) -> Option<String> {
-    let block = d.block.as_deref().filter(|_| ctx == Context::Main && d.name == "http" && d.end != d.at)?;
-    let mut servers = block.iter().filter(|s| s.name == "server");
-    servers.find_map(|s| same_locations(s.block.as_deref()?).err()).or_else(|| uncertified(block))
+fn at_block_end(d: &Directive, ctx: Context) -> Option<String> {
+    let block = d.block.as_deref().filter(|_| ctx == Context::Main && d.end != d.at)?;
+    match d.name.as_str() {
+        "http" => servers(block).find_map(|s| same_locations(s.block.as_deref()?).err()).or_else(|| uncertified(block)),
+        "stream" => at_stream_end(block),
+        "mail" => at_mail_end(block),
+        _ => None,
+    }
+}
+
+fn servers(block: &[Directive]) -> impl Iterator<Item = &Directive> {
+    block.iter().filter(|s| s.name == "server")
+}
+
+fn inside(d: &Directive) -> &[Directive] {
+    d.block.as_deref().unwrap_or_default()
+}
+
+fn named(block: &[Directive], names: &[&str]) -> bool {
+    block.iter().any(|d| names.contains(&d.name.as_str()) || d.block.as_deref().is_some_and(|b| named(b, names)))
+}
+
+const CERTIFYING: [&str; 3] = ["ssl_certificate", "ssl_reject_handshake", "ssl"];
+
+fn no_certificate(mode: &str, at: &str) -> String {
+    format!("no \"ssl_certificate\" is defined for the \"{mode}\" directive in {at}")
+}
+
+struct PlainListen<'a> {
+    host: String,
+    port: u16,
+    ssl: bool,
+    at: &'a str,
+}
+
+fn plain_listens(server: &Directive) -> Option<Vec<PlainListen<'_>>> {
+    let listens: Vec<_> = server.block.as_deref()?.iter().filter(|l| l.name == "listen").map(|l| {
+        let (first, rest) = l.args.split_first()?;
+        if !rest.iter().all(|a| ["ssl", "http2", "proxy_protocol"].contains(&a.as_str())) { return None }
+        let (host, port) = first.rsplit_once(':').unwrap_or(("*", first));
+        let host = match host { "*" => "0.0.0.0".to_string(), _ => host.parse::<std::net::Ipv4Addr>().ok().map(|a| a.to_string()).filter(|a| a == host)? };
+        let port = port.parse::<u16>().ok().filter(|p| *p > 0 && p.to_string() == port)?;
+        Some(PlainListen { host, port, ssl: rest.iter().any(|a| a == "ssl"), at: &l.at })
+    }).collect::<Option<_>>()?;
+    (!listens.is_empty()).then_some(listens)
+}
+
+fn distinct_listens(block: &[Directive]) -> Option<Vec<(&Directive, Vec<PlainListen<'_>>)>> {
+    let read: Vec<_> = servers(block).map(|s| Some((s, plain_listens(s)?))).collect::<Option<_>>()?;
+    let mut seen = std::collections::HashSet::new();
+    read.iter().flat_map(|(_, listens)| listens).all(|l| seen.insert((&l.host, l.port))).then_some(())?;
+    Some(read)
+}
+
+fn at_stream_end(block: &[Directive]) -> Option<String> {
+    use crate::nginx_version::before;
+    let read = if before("1.25") { distinct_listens(block)? } else { Vec::new() };
+    if before("1.27") {
+        if !servers(block).all(|s| named(inside(s), &["listen"])) { return None }
+        let unhandled = servers(block).find(|s| !named(inside(s), &["proxy_pass", "return", "pass"]));
+        if let Some(s) = unhandled { return Some(format!("no handler for server in {}", s.at)) }
+    }
+    if !before("1.25") { return uncertified(block) }
+    if named(block, &CERTIFYING) { return None }
+    read.iter().find_map(|(_, listens)| listens.iter().rfind(|l| l.ssl)).map(|l| no_certificate("listen ... ssl", l.at))
+}
+
+fn at_mail_end(block: &[Directive]) -> Option<String> {
+    let read = distinct_listens(block)?;
+    let known = |port: u16| crate::mail::Protocol::by_port(port).is_some();
+    let unknown = read.iter().find(|(s, listens)| !named(inside(s), &["protocol"]) && !listens.iter().any(|l| known(l.port)));
+    if let Some((s, _)) = unknown { return Some(format!("unknown mail protocol for server in {}", s.at)) }
+    if named(block, &CERTIFYING) { return None }
+    let uncertified = read.iter().find_map(|(s, listens)| {
+        if let Some(l) = listens.iter().rfind(|l| l.ssl) { return Some(no_certificate("listen ... ssl", l.at)) }
+        let given = inside(s).iter().chain(block).find(|d| d.name == "starttls")?;
+        ["on", "only"].contains(&given.args.first()?.as_str()).then(|| no_certificate("starttls", &given.at))
+    });
+    uncertified.or_else(|| {
+        if block.iter().any(|d| d.name == "auth_http") { return None }
+        let (s, _) = read.iter().find(|(s, _)| !named(inside(s), &["auth_http"]))?;
+        Some(format!("no \"auth_http\" is defined for server in {}", s.at))
+    })
 }
 
 fn uncertified(block: &[Directive]) -> Option<String> {
-    fn named(block: &[Directive], names: &[&str]) -> bool {
-        block.iter().any(|d| names.contains(&d.name.as_str()) || d.block.as_deref().is_some_and(|b| named(b, names)))
-    }
-    if named(block, &["ssl_certificate", "ssl_reject_handshake", "ssl"]) { return None }
+    if named(block, &CERTIFYING) { return None }
     let mut ports: Vec<(u16, Vec<(String, &str, bool)>)> = Vec::new();
-    for server in block.iter().filter(|s| s.name == "server") {
-        let listens: Vec<&Directive> = server.block.as_deref()?.iter().filter(|l| l.name == "listen").collect();
-        if listens.is_empty() { return None }
-        for l in listens {
-            let (first, rest) = l.args.split_first()?;
-            if !rest.iter().all(|a| ["ssl", "http2", "proxy_protocol"].contains(&a.as_str())) { return None }
-            let ssl = rest.iter().any(|a| a == "ssl");
-            let (host, port) = first.rsplit_once(':').unwrap_or(("*", first));
-            let host = match host { "*" => "0.0.0.0".to_string(), _ => host.parse::<std::net::Ipv4Addr>().ok().map(|a| a.to_string()).filter(|a| a == host)? };
-            let port = port.parse::<u16>().ok().filter(|p| *p > 0 && p.to_string() == port)?;
+    for server in servers(block) {
+        for PlainListen { host, port, ssl, .. } in plain_listens(server)? {
             let at = ports.iter().position(|(p, _)| *p == port).unwrap_or_else(|| { ports.push((port, Vec::new())); ports.len() - 1 });
             match ports[at].1.iter_mut().find(|(h, _, _)| *h == host) {
                 Some(addr) => addr.2 |= ssl,
@@ -75,7 +143,7 @@ fn uncertified(block: &[Directive]) -> Option<String> {
         }
     }
     let (_, at, _) = ports.iter().flat_map(|(_, addrs)| addrs).find(|(_, _, ssl)| *ssl)?;
-    Some(format!("no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in {at}"))
+    Some(no_certificate("listen ... ssl", at))
 }
 
 fn bad_value(d: &Directive, ctx: Context) -> Option<String> {
@@ -365,6 +433,43 @@ mod tests {
             ("http {\n server {\n  listen localhost:443 ssl;\n }\n}\n}\n", "unexpected \"}\" in t:6"),
             ("http {\n server {\n  server_name a;\n }\n server {\n  listen 443 ssl;\n }\n}\n}\n", "unexpected \"}\" in t:9"),
             ("http {\n server {\n  listen 443;\n }\n}\n}\n", "unexpected \"}\" in t:6"),
+        ] {
+            assert_eq!(reported(text, ""), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn an_error_at_the_end_of_stream_comes_before_a_later_syntax_error() {
+        use crate::nginx_version::{NginxVersion, with};
+        let missing = |line: usize| format!("no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in t:{line}");
+        let unhandled = |line: usize| format!("no handler for server in t:{line}");
+        let brace = |line: usize| format!("unexpected \"}}\" in t:{line}");
+        for (text, want) in [
+            ("stream {\n server {\n  listen 443 ssl;\n  return a;\n }\n}\n}\n", [missing(3), missing(2), missing(2)]),
+            ("stream {\n server {\n  listen 80;\n  return a;\n }\n server {\n  listen 443 ssl;\n  listen 444 ssl;\n  proxy_pass 127.0.0.1:1;\n }\n}\n}\n", [missing(8), missing(6), missing(6)]),
+            ("stream {\n server {\n  listen 443 ssl;\n  return a;\n }\n server {\n  listen 80;\n }\n}\n}\n", [unhandled(6), unhandled(6), missing(2)]),
+            ("stream {\n server {\n  listen 443 ssl;\n  ssl_certificate a;\n  return a;\n }\n}\n}\n", [brace(8), brace(8), brace(8)]),
+            ("stream {\n server {\n  listen localhost:443 ssl;\n  return a;\n }\n}\n}\n", [brace(7), brace(7), brace(7)]),
+            ("stream {\n server {\n  listen 443;\n  return a;\n }\n}\n}\n", [brace(7), brace(7), brace(7)]),
+        ] {
+            for (minor, want) in ["1.24", "1.26", "1.31"].into_iter().zip(want) {
+                assert_eq!(with(Some(NginxVersion::find(minor).unwrap()), || reported(text, "")), want, "{minor} {text}");
+            }
+        }
+        assert_eq!(reported("stream {\n server {\n  listen 443 ssl;\n  return a;\n }\n", ""), "unexpected end of file, expecting \"}\" in t:6");
+    }
+
+    #[test]
+    fn an_error_at_the_end_of_mail_comes_before_a_later_syntax_error() {
+        for (text, want) in [
+            ("mail {\n auth_http 127.0.0.1:1;\n server {\n  listen 993 ssl;\n }\n}\n}\n", "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in t:4"),
+            ("mail {\n server {\n  listen 143;\n }\n server {\n  starttls on;\n  listen 993 ssl;\n }\n}\nerror_log \"a;\n", "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in t:7"),
+            ("mail {\n starttls only;\n server {\n  listen 143;\n  starttls off;\n }\n server {\n  listen 110;\n }\n}\n}\n", "no \"ssl_certificate\" is defined for the \"starttls\" directive in t:2"),
+            ("mail {\n server {\n  listen 993 ssl;\n }\n server {\n  listen 9000;\n }\n}\n}\n", "unknown mail protocol for server in t:5"),
+            ("mail {\n server {\n  listen 143;\n  auth_http 127.0.0.1:1;\n }\n server {\n  listen 9000;\n  protocol imap;\n }\n}\n}\n", "no \"auth_http\" is defined for server in t:6"),
+            ("mail {\n auth_http 127.0.0.1:1;\n server {\n  listen 993 ssl;\n  ssl_certificate a;\n }\n}\n}\n", "unexpected \"}\" in t:8"),
+            ("mail {\n auth_http 127.0.0.1:1;\n server {\n  listen 143;\n }\n}\n}\n", "unexpected \"}\" in t:7"),
+            ("mail {\n server {\n  listen 993 ssl;\n }\n", "unexpected end of file, expecting \"}\" in t:5"),
         ] {
             assert_eq!(reported(text, ""), want, "{text}");
         }

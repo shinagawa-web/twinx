@@ -1,0 +1,13 @@
+conf = '''
+events { }
+mail {
+    server {
+        listen 8993 ssl;
+        protocol imap;
+    }
+    server {
+        listen 8143;
+    }
+}
+}
+'''

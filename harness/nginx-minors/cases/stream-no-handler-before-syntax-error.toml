@@ -1,0 +1,13 @@
+conf = '''
+events { }
+stream {
+    server {
+        listen 8443 ssl;
+        return a;
+    }
+    server {
+        listen 8080;
+    }
+}
+}
+'''
