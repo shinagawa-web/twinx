@@ -8,7 +8,7 @@ use twinx_engine::conf;
 use twinx_engine::conf::mail::MailRead;
 use twinx_engine::conf::stream::StreamRead;
 use twinx_engine::config::{self, Directive, Files, Note};
-use twinx_engine::explain::{self, Ask, Chosen, Connect, Setting};
+use twinx_engine::explain::{self, Ask, Chosen, Connect, Setting, Taken};
 use twinx_engine::follow::{self, Answer, Step};
 use twinx_engine::location::error_page_for;
 use twinx_engine::server_name::ServerName;
@@ -911,7 +911,8 @@ fn mail_json(servers: &[MailRead], to: &Connect, notes: &[Note], unread: bool) -
     answer(None, notes, None, None, &connected_json(&c.server.at, &c.on, "first", None, None, &c.settings()), &[], UNFOLLOWED, unread || addresses)
 }
 
-fn stream_json(servers: &[StreamRead], to: &Connect, notes: &[Note], unread: bool) -> String {
+fn stream_json(accepted: &conf::Accepted, to: &Connect, notes: &[Note], unread: bool) -> String {
+    let servers = &accepted.stream[..];
     let c = match explain::choose_stream(servers, to) {
         Ok(c) => c,
         Err(e) => return answer(Some(&Said { message: e, at: None }), notes, None, None, NOTHING, &[], UNFOLLOWED, unread),
@@ -919,10 +920,20 @@ fn stream_json(servers: &[StreamRead], to: &Connect, notes: &[Note], unread: boo
     let addresses = to.unix.is_none() && servers.iter().flat_map(|s| stream_listen(s, to)).any(|a| a.is_stand_in() && a != c.on && matches!(a, Socket::Inet(a) if a.port() == to.port));
     if c.rejects { return answer(None, notes, Some("unrecognized_name"), None, NOTHING, &[], UNFOLLOWED, unread || addresses) }
     let chosen = connected_json(&c.server.at, c.on, c.server_reason(), c.named, c.default_at, &c.settings());
-    let open = c.not_evaluated(servers, to);
-    let text = c.text().filter(|_| open.is_empty());
-    let followed = text.map_or(UNFOLLOWED.into(), |t| format!("\"steps\":[],\"answer\":{{\"status\":null,\"text\":{},\"location\":null}}", quote(&t)));
-    answer(None, notes, None, None, &chosen, &open, &followed, unread || addresses || !open.is_empty())
+    let passed = match explain::follow_pass(accepted, c, to) {
+        Ok(p) => p,
+        Err(e) => return answer(Some(&Said { message: e, at: None }), notes, None, None, NOTHING, &[], UNFOLLOWED, unread),
+    };
+    let (open, text, handshake) = match &passed.last {
+        Taken::Stream(c) if c.rejects => (Vec::new(), None, Some("unrecognized_name")),
+        Taken::Stream(c) => (c.not_evaluated(servers, to), c.text(), None),
+        Taken::Closed(_) => (Vec::new(), Some(String::new()), None),
+        Taken::Http(..) | Taken::Mail(_) => (Vec::new(), None, None),
+    };
+    let steps: Vec<String> = passed.steps.iter().map(|s| quote(s)).collect();
+    let text = text.filter(|_| open.is_empty()).map_or("null".into(), |t| format!("{{\"status\":null,\"text\":{},\"location\":null}}", quote(&t)));
+    let followed = format!("\"steps\":[{}],\"answer\":{text}", steps.join(","));
+    answer(None, notes, handshake, None, &chosen, &open, &followed, unread || addresses || passed.may_differ || !open.is_empty())
 }
 
 pub fn explain_json(files_json: &str, main: &str, request_json: &str) -> String {
@@ -935,7 +946,7 @@ pub fn explain_json(files_json: &str, main: &str, request_json: &str) -> String 
     let unread = conf::unread_includes(&notes);
     let ask = match request {
         Request::Http(ask) => ask,
-        Request::Stream(to) => return stream_json(&accepted.stream, &to, &notes, unread),
+        Request::Stream(to) => return stream_json(&accepted, &to, &notes, unread),
         Request::Mail(to) => return mail_json(&accepted.mail, &to, &notes, unread),
     };
     if let Ok(Some(alert)) = explain::handshake(&accepted.config, &ask) { return answer(None, &notes, Some(alert), None, NOTHING, &[], UNFOLLOWED, unread) }
@@ -1255,13 +1266,27 @@ mod tests {
     }
 
     #[test]
-    fn a_stream_return_with_a_variable_and_pass_are_not_evaluated() {
+    fn a_stream_return_or_pass_with_a_variable_is_not_evaluated() {
         let v = streamed("1.31", "server {\nlisten 9000;\nreturn $remote_addr;\n}", r#""port":9000"#);
         assert!(v.contains(r#""not_evaluated":[{"name":"return","value":"$remote_addr","file":"m","line":5}],"steps":[],"answer":null,"may_differ":true"#), "{v}");
-        let p = streamed("1.31", "server {\nlisten 9000;\npass 127.0.0.1:81;\n}", r#""port":9000"#);
-        assert!(p.contains(r#""not_evaluated":[{"name":"pass","value":"127.0.0.1:81","file":"m","line":5}],"steps":[],"answer":null,"may_differ":true"#), "{p}");
+        let p = streamed("1.31", "server {\nlisten 9000;\npass 127.0.0.1:$server_port;\n}", r#""port":9000"#);
+        assert!(p.contains(r#""not_evaluated":[{"name":"pass","value":"127.0.0.1:$server_port","file":"m","line":5}],"steps":[],"answer":null,"may_differ":true"#), "{p}");
         let x = streamed("1.31", "server {\nlisten 9000;\nproxy_pass 127.0.0.1:81;\n}", r#""port":9000"#);
         assert!(x.contains(r#"{"name":"proxy_pass","value":"127.0.0.1:81","file":"m","line":5}],"not_evaluated":[],"steps":[],"answer":null,"may_differ":false"#), "{x}");
+    }
+
+    #[test]
+    fn a_stream_pass_is_followed_to_the_server_that_answers() {
+        let conf = "server {\nlisten 9000;\npass 127.0.0.1:81;\n}\nserver { listen 9001; pass 127.0.0.1:9002; }\nserver { listen 9002; return r; }\nserver { listen 9003; pass 127.0.0.1:9004; }\nserver { listen 9004 ssl; ssl_reject_handshake on; return j; }\n}\nhttp {\nserver { listen 81; }";
+        let said = |port: u16| streamed("1.31", conf, &format!(r#""port":{port}"#));
+        let h = said(9000);
+        assert!(h.contains(r#""server":{"file":"m","line":3,"#) && h.contains(r#""not_evaluated":[],"steps":["pass 127.0.0.1:81","http default server m:13"],"answer":null,"may_differ":false"#), "{h}");
+        let s = said(9001);
+        assert!(s.contains(r#""steps":["pass 127.0.0.1:9002","stream server m:8"],"answer":{"status":null,"text":"r","location":null},"may_differ":false"#), "{s}");
+        let j = said(9003);
+        assert!(j.contains(r#""handshake":"unrecognized_name","status":null,"server":{"file":"m","line":9,"#) && j.contains(r#""steps":["pass 127.0.0.1:9004","stream server m:10"],"answer":null"#), "{j}");
+        let none = streamed("1.31", "server { listen 9000; pass 127.0.0.1:81; }", r#""port":9000"#);
+        assert!(none.contains(r#""steps":["pass 127.0.0.1:81","port not found for \"127.0.0.1:81\""],"answer":{"status":null,"text":"","location":null}"#), "{none}");
     }
 
     #[test]

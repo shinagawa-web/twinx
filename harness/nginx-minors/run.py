@@ -92,7 +92,7 @@ RLIMIT = re.compile(r"getrlimit\(RLIMIT_NOFILE\): (\d+):")
 NGINX_VERSION = "nginx -V 2>&1; ldd \"$(command -v nginx)\" 2>&1 | grep -i -e pcre -e libc.so; dpkg-query -W libpcre2-8-0 libpcre3 2>&1; getent ahosts localhost 2>&1"
 CASE_KEYS = {"binary", "conf", "connect", "differs", "docroot", "files", "gzip", "mtime", "reason", "request"}
 REQUEST_KEYS = {"method", "path", "host", "headers", "version", "unix", "sni", "differs", "reason"}
-CONNECT_KEYS = {"scheme", "address", "port", "tls", "preread", "sni", "differs", "reason"}
+CONNECT_KEYS = {"scheme", "address", "port", "tls", "preread", "sni", "send", "differs", "reason"}
 CONNECT_SCHEMES = {"stream"}
 NETWORK = "twinx-minors"
 SUBNET = "172.30.0.0/24"
@@ -232,6 +232,8 @@ def load(path):
             sys.exit(f"{path.name}: tls and preread must be true or false, and not both true")
         if "sni" in c and not (isinstance(c["sni"], str) and c["sni"] and (c.get("tls") or c.get("preread"))):
             sys.exit(f"{path.name}: sni must be a non-empty server name, on a connect with tls = true or preread = true")
+        if "send" in c and not (isinstance(c["send"], str) and c["send"] and not c.get("preread")):
+            sys.exit(f"{path.name}: send must be a non-empty string, on a connect without preread")
     return data
 
 
@@ -531,12 +533,16 @@ def send_connect(c):
             with secured as s:
                 if c.get("preread"):
                     s.sendall(client_hello(c.get("sni")))
+                if "send" in c:
+                    s.sendall(c["send"].encode())
                 while chunk := s.recv(65536):
                     out += chunk
     except OSError as e:
         if c.get("preread") and out and isinstance(e, ConnectionResetError):
             return "body " + out.decode("utf-8", "replace")
         return f"no close ({type(e).__name__}: {e}) after {out[:60]!r}"
+    if out.startswith(b"HTTP/1.1 200 "):
+        return "http body " + out.partition(b"\r\n\r\n")[2].decode("utf-8", "replace")
     return "body " + out.decode("utf-8", "replace")
 
 
@@ -614,7 +620,22 @@ def twinx_answer(answer, conf, r):
     return f"chosen line {line} without return 200"
 
 
-def connect_answer(answer):
+PASSED = re.compile(r"(http default|mail) server .*:(\d+)$")
+SMTP_NAME = re.compile(r"^\s*server_name (\S+);", re.M)
+
+
+def passed_answer(answer, conf):
+    m = PASSED.match((answer.get("steps") or [""])[-1])
+    if not m:
+        return None
+    text = "\n".join(conf.splitlines()[int(m.group(2)) - 1:])
+    found = (RETURN if m.group(1) == "http default" else SMTP_NAME).search(text)
+    if not found:
+        return f"{m.group(0)} without a text to compare"
+    return "http body " + found.group(1) if m.group(1) == "http default" else f"body 220 {found.group(1)} ESMTP ready\r\n"
+
+
+def connect_answer(answer, conf):
     if answer.get("error"):
         return "error " + answer["error"]["message"]
     if answer.get("handshake"):
@@ -622,6 +643,9 @@ def connect_answer(answer):
     text = (answer.get("answer") or {}).get("text")
     if text is not None:
         return "body " + text
+    passed = passed_answer(answer, conf)
+    if passed is not None:
+        return passed
     left = ", ".join(s["name"] for s in answer["not_evaluated"])
     return f"no text for the server at line {(answer.get('server') or {}).get('line')}, not evaluated: {left or '-'}"
 
@@ -787,7 +811,7 @@ def main():
                 asked = [(request_label(name, i, r), r) for i, r in enumerate(requests)] + [(connect_label(name, i, c), c) for i, c in enumerate(connects)]
                 for (label, r), answer in zip(asked, explained):
                     got = send_connect(r) if "scheme" in r else send_h3(ip, r) if r.get("version") == "3" else send_h2(ip, r) if r.get("version") == "2" else send(ip, request_bytes(r), root / name / r["unix"] if "unix" in r else None, r.get("sni"))
-                    said = connect_answer(answer) if "scheme" in r else twinx_answer(answer, data["conf"], r)
+                    said = connect_answer(answer, data["conf"]) if "scheme" in r else twinx_answer(answer, data["conf"], r)
                     why = got != said
                     expected = minor in r.get("differs", [])
                     if why and not expected:

@@ -3,7 +3,7 @@ use core::net::IpAddr;
 use crate::addr::Socket;
 use crate::conf::mail::MailRead;
 use crate::conf::stream::StreamRead;
-use crate::conf::{OpOf, ReadConfig, ReadLevel, ReadLocation, ReadServer, Written};
+use crate::conf::{Accepted, OpOf, ReadConfig, ReadLevel, ReadLocation, ReadServer, Written};
 use crate::location::Match;
 use crate::piece::Piece;
 use crate::request::{Head, authority, h2_header, h2_hop, h3_authority, parse};
@@ -43,11 +43,18 @@ pub struct ChosenStream<'a> {
     pub default_at: Option<&'a str>,
     pub by_name: bool,
     pub rejects: bool,
+    ssl: bool,
+    prereads: bool,
 }
 
 pub fn choose_stream<'a>(servers: &'a [StreamRead], to: &Connect) -> Result<ChosenStream<'a>, String> {
     let sockets = |s: &'a StreamRead| if to.udp { &s.server.udp_listen } else { &s.server.listen };
     let on = listen_in(servers.iter().flat_map(sockets), &to.host, to.port, to.unix.as_deref()).map_err(|e| if to.udp { format!("{e} with udp") } else { e })?;
+    serve(servers, on, to)
+}
+
+fn serve<'a>(servers: &'a [StreamRead], on: &'a Socket, to: &Connect) -> Result<ChosenStream<'a>, String> {
+    let sockets = |s: &'a StreamRead| if to.udp { &s.server.udp_listen } else { &s.server.listen };
     let marked = servers.iter().find_map(|s| s.server.defaults_at.iter().find(|((a, udp), _)| a == on && *udp == to.udp).map(|(_, at)| (s, Some(at.as_str()))));
     let first = || servers.iter().find(|s| sockets(s).contains(on)).map(|s| (s, None));
     let (default, default_at) = marked.or_else(first).ok_or_else(|| format!("no server listens on {on}"))?;
@@ -61,7 +68,7 @@ pub fn choose_stream<'a>(servers: &'a [StreamRead], to: &Connect) -> Result<Chos
         None => None,
     };
     let (server, named, default_at) = found.map_or((default, None, default_at), |(s, n, _)| (s, Some(n), None));
-    Ok(ChosenStream { on, server, named, default_at, by_name: ssl || preread, rejects: ssl && server.level.tls.reject_handshake })
+    Ok(ChosenStream { on, server, named, default_at, by_name: ssl || preread, rejects: ssl && server.level.tls.reject_handshake, ssl, prereads: ssl && server.level.preread })
 }
 
 impl ChosenStream<'_> {
@@ -120,6 +127,78 @@ impl ChosenMail<'_> {
         }
         out
     }
+}
+
+const MAX_PASSES: usize = 10;
+
+pub enum Taken<'a> {
+    Stream(ChosenStream<'a>),
+    Http(&'a Socket, &'a ReadServer),
+    Mail(ChosenMail<'a>),
+    Closed(String),
+}
+
+pub struct Passed<'a> {
+    pub steps: Vec<String>,
+    pub last: Taken<'a>,
+    pub may_differ: bool,
+}
+
+fn pass_address(c: &ChosenStream<'_>) -> Option<Socket> {
+    let [Piece::Text(text)] = c.server.level.pass_to.as_deref()? else { return None };
+    Socket::unix(text).or_else(|| text.parse().ok().map(Socket::Inet))
+}
+
+fn wildcard_of(a: &Socket, to: &Socket) -> bool {
+    matches!((a, to), (Socket::Inet(a), Socket::Inet(to)) if a.ip().is_unspecified() && a.is_ipv4() == to.is_ipv4() && a.port() == to.port())
+}
+
+fn same_port(a: &Socket, to: &Socket) -> bool {
+    matches!((a, to), (Socket::Inet(a), Socket::Inet(to)) if a.port() == to.port())
+}
+
+fn stream_or_http(accepted: &Accepted) -> impl Iterator<Item = &Socket> {
+    accepted.stream.iter().flat_map(|s| &s.server.listen).chain(accepted.config.servers.iter().flat_map(|s| &s.listen))
+}
+
+pub fn follow_pass<'a>(accepted: &'a Accepted, first: ChosenStream<'a>, to: &Connect) -> Result<Passed<'a>, String> {
+    let mail: Vec<(Socket, &MailRead)> = accepted.mail.iter().flat_map(|s| s.server.listen.iter().map(move |a| (Socket::from(*a), s))).collect();
+    let listening = |takes: &dyn Fn(&Socket) -> bool| stream_or_http(accepted).any(takes) || mail.iter().any(|(a, _)| takes(a));
+    let stream = || accepted.stream.iter().flat_map(|s| &s.server.listen);
+    let http = || accepted.config.servers.iter().flat_map(|s| &s.listen);
+    let (mut c, mut steps, mut may_differ, mut passes, mut secured) = (first, Vec::new(), false, 0, false);
+    let last = loop {
+        let Some(addr) = pass_address(&c).filter(|_| !c.rejects && c.not_evaluated(&accepted.stream, to).iter().all(|s| s.name == "pass")) else { break Taken::Stream(c) };
+        let unspecified = matches!(&addr, Socket::Inet(a) if a.ip().is_unspecified());
+        if unspecified && !to.udp && !c.prereads && listening(&|a| same_port(a, &addr) && *a != addr) { break Taken::Stream(c) }
+        steps.push(format!("pass {addr}"));
+        if to.udp { break Taken::Closed("cannot pass udp connection".into()) }
+        if c.prereads { break Taken::Closed("cannot pass connection with preread data".into()) }
+        passes += 1;
+        if passes > MAX_PASSES { break Taken::Closed("stream pass cycle".into()) }
+        let exact = listening(&|a| *a == addr);
+        may_differ |= !exact && listening(&|a| a.is_stand_in() && same_port(a, &addr));
+        let own_mail = |a: &Socket, s: &MailRead| *a == addr && (s.server.binds.iter().any(|b| Socket::from(*b) == *a) || !mail.iter().any(|(w, _)| w != a && wildcard_of(w, a)));
+        let takes = |a: &Socket| if exact { *a == addr } else { wildcard_of(a, &addr) };
+        secured |= c.ssl;
+        if let Some(on) = stream().find(|a| takes(a)) {
+            let sni = to.sni.clone().filter(|_| !secured);
+            c = serve(&accepted.stream, on, &Connect { sni, ..to.clone() })?;
+            c.rejects &= !secured;
+            steps.push(format!("stream server {}", c.server.at));
+        } else if let Some(on) = http().find(|a| takes(a)) {
+            let server = default_server(&accepted.config, on, false);
+            steps.push(format!("http default server {}", server.at));
+            break Taken::Http(on, server);
+        } else if let Some((on, server)) = mail.iter().find(|(a, s)| own_mail(a, s)) {
+            steps.push(format!("mail server {}", server.at));
+            break Taken::Mail(ChosenMail { on: on.clone(), server });
+        } else {
+            break Taken::Closed(format!("port not found for \"{addr}\""));
+        }
+    };
+    if let Taken::Closed(why) = &last { steps.push(why.clone()) }
+    Ok(Passed { steps, last, may_differ })
 }
 
 pub fn choose_mail<'a>(servers: &'a [MailRead], to: &Connect) -> Result<ChosenMail<'a>, String> {
@@ -469,6 +548,67 @@ mod tests {
         assert_eq!(choose_stream(&a.stream, &to).map(|c| (c.server.at.as_str(), c.server_reason())), Ok(("t:4", "first")));
         let a = accepted_at("1.24", "stream {\nserver { listen 9000; ssl_preread on; return a; }\n}");
         assert_eq!(by_sni("1.24", &a, 9000, Some("a")), ("t:3".into(), "first", false));
+    }
+
+    fn passed(minor: &str, a: &crate::conf::Accepted, to: Connect) -> (Vec<String>, String) {
+        crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find(minor).unwrap()), || {
+            let p = follow_pass(a, choose_stream(&a.stream, &to).unwrap(), &to).unwrap();
+            let last = match p.last {
+                Taken::Stream(c) => format!("stream {}{}", c.server.at, if c.rejects { " rejects" } else { "" }),
+                Taken::Http(on, s) => format!("http {on} {}", s.at),
+                Taken::Mail(c) => format!("mail {} {}", c.on, c.server.at),
+                Taken::Closed(why) => why,
+            };
+            (p.steps, last)
+        })
+    }
+
+    fn tcp(port: u16, sni: Option<&str>) -> Connect {
+        Connect { host: "127.0.0.1".into(), port, unix: None, udp: false, sni: sni.map(Into::into) }
+    }
+
+    #[test]
+    fn a_passed_connection_is_taken_by_the_stream_http_or_mail_server_of_the_address() {
+        let text = "stream {\nserver { listen 9000; pass 127.0.0.1:81; }\nserver { listen 9001; pass 127.0.0.2:81; }\nserver { listen 9002; pass 127.0.0.1:143; }\nserver { listen 9003; pass 127.0.0.1:9004; }\nserver { listen 9004; pass unix:/s; }\nserver { listen unix:/s; return s; }\nserver { listen 9005; pass [::1]:81; }\nserver { listen 9006; pass 127.0.0.1:9007; }\nserver { listen 9007 udp; return u; }\nserver { listen 9008; pass 0.0.0.0:81; }\nserver { listen 9009; return r; }\nserver { listen 9010; pass 127.0.0.1:25; }\nserver { listen 9011; pass 127.0.0.1:110; }\nserver { listen 9012; pass 0.0.0.0:143; } server { listen 9013; pass 127.0.0.1:995; }\n}\nhttp {\nserver { listen 81; }\nserver { listen 127.0.0.1:81; }\nserver { listen 81 default_server; server_name d; }\n}\nmail {\nauth_http 127.0.0.1:9;\nserver { listen 143; }\nserver { listen 127.0.0.1:25; }\nserver { listen 110; }\nserver { listen 127.0.0.1:110; }\nserver { listen 995; }\nserver { listen 127.0.0.1:995 bind; }\n}";
+        for minor in ["1.25", "1.31"] {
+            let a = accepted_at(minor, text);
+            for (port, steps, last) in [
+                (9000, &["pass 127.0.0.1:81", "http default server t:20"][..], "http 127.0.0.1:81 t:20"),
+                (9001, &["pass 127.0.0.2:81", "http default server t:21"], "http 0.0.0.0:81 t:21"),
+                (9002, &["pass 127.0.0.1:143", "port not found for \"127.0.0.1:143\""], "port not found for \"127.0.0.1:143\""),
+                (9010, &["pass 127.0.0.1:25", "mail server t:26"], "mail 127.0.0.1:25 t:26"),
+                (9011, &["pass 127.0.0.1:110", "port not found for \"127.0.0.1:110\""], "port not found for \"127.0.0.1:110\""),
+                (9012, &["pass 0.0.0.0:143", "mail server t:25"], "mail 0.0.0.0:143 t:25"),
+                (9013, &["pass 127.0.0.1:995", "mail server t:30"], "mail 127.0.0.1:995 t:30"),
+                (9003, &["pass 127.0.0.1:9004", "stream server t:7", "pass unix:/s", "stream server t:8"], "stream t:8"),
+                (9005, &["pass [::1]:81", "port not found for \"[::1]:81\""], "port not found for \"[::1]:81\""),
+                (9006, &["pass 127.0.0.1:9007", "port not found for \"127.0.0.1:9007\""], "port not found for \"127.0.0.1:9007\""),
+                (9008, &[], "stream t:12"),
+                (9009, &[], "stream t:13"),
+            ] { assert_eq!(passed(minor, &a, tcp(port, None)), (steps.iter().map(ToString::to_string).collect(), last.into()), "{minor} {port}") }
+        }
+    }
+
+    #[test]
+    fn a_connection_is_passed_ten_times_and_not_over_udp_or_after_preread_in_tls() {
+        let chain = |n: u16| {
+            let servers: String = (0..n).map(|i| format!("server {{ listen {}; pass 127.0.0.1:{}; }}\n", 9000 + i, 9001 + i)).collect();
+            passed("1.31", &accepted_at("1.31", &format!("stream {{\n{servers}server {{ listen {}; return e; }}\n}}", 9000 + n)), tcp(9000, None)).1
+        };
+        assert_eq!((chain(10), chain(11)), ("stream t:13".into(), "stream pass cycle".into()));
+        let a = accepted_at("1.31", "stream {\nserver { listen 9000; listen 9000 udp; pass 127.0.0.1:9001; }\nserver { listen 9001; ssl_preread on; server_name a; pass 127.0.0.1:9002; }\nserver { listen 9002; return r; }\nserver { listen 9003 ssl; ssl_certificate c; ssl_certificate_key k; ssl_preread on; pass 127.0.0.1:9002; }\n}");
+        assert_eq!(passed("1.31", &a, Connect { udp: true, ..tcp(9000, None) }).1, "cannot pass udp connection");
+        assert_eq!(passed("1.31", &a, tcp(9000, Some("a"))).1, "stream t:5");
+        assert_eq!(passed("1.31", &a, tcp(9003, None)).1, "cannot pass connection with preread data");
+    }
+
+    #[test]
+    fn a_passed_connection_is_chosen_by_sni_only_when_tls_has_not_started() {
+        let tls = "ssl_certificate c; ssl_certificate_key k;";
+        let a = accepted_at("1.31", &format!("stream {{\n{tls}\nserver {{ listen 9000; pass 127.0.0.1:9002; }}\nserver {{ listen 9001 ssl; pass 127.0.0.1:9002; }}\nserver {{ listen 9002 ssl; server_name d; ssl_reject_handshake on; return d; }}\nserver {{ listen 9002 ssl; server_name b; return b; }}\n}}"));
+        assert_eq!(passed("1.31", &a, tcp(9000, Some("b"))).1, "stream t:7");
+        assert_eq!(passed("1.31", &a, tcp(9000, None)).1, "stream t:6 rejects");
+        assert_eq!(passed("1.31", &a, tcp(9001, Some("b"))).1, "stream t:6");
     }
 
     fn mailed(a: &crate::conf::Accepted, host: &str, port: u16) -> Result<(String, String), String> {

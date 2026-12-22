@@ -1,0 +1,223 @@
+conf = '''
+events { }
+stream {
+    ssl_certificate /certs/cert.pem;
+    ssl_certificate_key /certs/key.pem;
+    server {
+        listen 8080;
+        pass 172.30.0.10:8090;
+    }
+    server {
+        listen 8081;
+        pass 127.0.0.9:8090;
+    }
+    server {
+        listen *:8090;
+        return wildcard;
+    }
+    server {
+        listen 172.30.0.10:8090;
+        return address;
+    }
+    server {
+        listen 8082;
+        pass 127.0.0.1:8091;
+    }
+    server {
+        listen 8083;
+        pass 127.0.0.1:8092;
+    }
+    server {
+        listen 8084;
+        pass 127.0.0.1:8093;
+    }
+    server {
+        listen 8085;
+        pass 127.0.0.1:8080;
+    }
+    server {
+        listen 8086;
+        pass 127.0.0.1:8086;
+    }
+    server {
+        listen 8087;
+        pass 127.0.0.1:8094;
+    }
+    server {
+        listen 8094 ssl;
+        server_name a.example;
+        ssl_reject_handshake on;
+        return first;
+    }
+    server {
+        listen 8094 ssl;
+        server_name b.example;
+        return named;
+    }
+    server {
+        listen 8088 ssl;
+        pass 127.0.0.1:8094;
+    }
+    server {
+        listen 8089;
+        ssl_preread on;
+        pass 172.30.0.10:8090;
+    }
+    server {
+        listen 8095 ssl;
+        pass 127.0.0.1:8091;
+    }
+    server {
+        listen 8096;
+        pass 127.0.0.1:8097;
+    }
+    server {
+        listen 8098;
+        pass 0.0.0.0:8092;
+    }
+    server {
+        listen 8099;
+        pass 127.0.0.1:8100;
+    }
+    server {
+        listen 8101 ssl;
+        ssl_preread on;
+        pass 127.0.0.1:8090;
+    }
+}
+http {
+    server {
+        listen 8091;
+        server_name one;
+        return 200 "first http";
+    }
+    server {
+        listen 8091 default_server;
+        server_name two;
+        return 200 "default http";
+    }
+}
+mail {
+    auth_http 127.0.0.1:9;
+    timeout 1s;
+    server {
+        listen 8092;
+        protocol smtp;
+        server_name wildcard.example;
+    }
+    server {
+        listen 127.0.0.1:8097;
+        protocol smtp;
+        server_name address.example;
+    }
+    server {
+        listen 8100;
+        protocol smtp;
+        server_name shared.example;
+    }
+    server {
+        listen 127.0.0.1:8100;
+        protocol smtp;
+        server_name hidden.example;
+    }
+}
+'''
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8080
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8081
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8082
+send = "GET / HTTP/1.0\r\n\r\n"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8083
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8084
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8085
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8086
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8087
+tls = true
+sni = "b.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8087
+tls = true
+sni = "other.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8087
+tls = true
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8088
+tls = true
+sni = "b.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8089
+preread = true
+sni = "b.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8095
+tls = true
+send = "GET / HTTP/1.0\r\n\r\n"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8096
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8098
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8099
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8101
+tls = true
+send = "not a ClientHello"
