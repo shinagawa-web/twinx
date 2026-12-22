@@ -1,0 +1,80 @@
+conf = '''
+events { }
+http {
+    ssl_certificate /certs/cert.pem;
+    ssl_certificate_key /certs/key.pem;
+    server {
+        listen 8080 ssl default_server;
+        server_name default;
+        return 200 "default a=$http_x_a b=$http_x_b";
+    }
+    server {
+        listen 8080 ssl;
+        server_name under;
+        underscores_in_headers on;
+        return 200 "under a=$http_x_a b=$http_x_b";
+    }
+    server {
+        listen 8080 ssl;
+        server_name keep;
+        ignore_invalid_headers off;
+        return 200 "keep a=$http_x_a b=$http_x_b";
+    }
+    server {
+        listen 8080 ssl;
+        server_name verified;
+        underscores_in_headers on;
+        ssl_verify_client optional;
+        ssl_client_certificate /certs/cert.pem;
+        return 200 "verified a=$http_x_a b=$http_x_b";
+    }
+}
+'''
+
+[[request]]
+path = "/"
+sni = "under"
+host = false
+headers = { X_A = "1", Host = "under", X_B = "2" }
+
+[[request]]
+path = "/"
+sni = "under"
+host = false
+headers = { X_A = "1", Host = "default", X_B = "2" }
+
+[[request]]
+path = "/"
+sni = "keep"
+host = false
+headers = { X_A = "1", Host = "default", X_B = "2" }
+
+[[request]]
+path = "/"
+sni = "default"
+host = false
+headers = { X_A = "1", Host = "under", X_B = "2" }
+
+[[request]]
+path = "/"
+sni = "default"
+host = false
+headers = { X_A = "1", Host = "keep", X_B = "2" }
+
+[[request]]
+path = "/"
+sni = "unknown"
+host = false
+headers = { X_A = "1", Host = "under", X_B = "2" }
+
+[[request]]
+path = "/"
+sni = "under"
+host = false
+headers = { X_A = "1", Host = "verified", X_B = "2" }
+
+[[request]]
+path = "http://default/"
+sni = "under"
+host = false
+headers = { X_A = "1", Host = "keep", X_B = "2" }

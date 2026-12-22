@@ -1,0 +1,95 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080 default_server;
+        server_name default;
+        return 200 "default a=$http_x_a b=$http_x_b";
+    }
+    server {
+        listen 8080;
+        server_name under;
+        underscores_in_headers on;
+        return 200 "under a=$http_x_a b=$http_x_b";
+    }
+    server {
+        listen 8080;
+        server_name keep;
+        ignore_invalid_headers off;
+        return 200 "keep a=$http_x_a b=$http_x_b";
+    }
+    server {
+        listen 8080;
+        server_name both;
+        underscores_in_headers on;
+        ignore_invalid_headers off;
+        return 200 "both a=$http_x_a b=$http_x_b";
+    }
+}
+'''
+
+[[request]]
+path = "/"
+host = false
+headers = { X_A = "1", Host = "default", X_B = "2" }
+
+[[request]]
+path = "/"
+host = false
+headers = { X_A = "1", Host = "under", X_B = "2" }
+
+[[request]]
+path = "/"
+host = false
+headers = { X_A = "1", Host = "keep", X_B = "2" }
+
+[[request]]
+path = "/"
+host = false
+headers = { X_A = "1", Host = "both", X_B = "2" }
+
+[[request]]
+path = "/"
+host = false
+headers = { X_A = "1", Host = "unknown", X_B = "2" }
+
+[[request]]
+path = "/"
+host = "under"
+headers = { X_A = "1", X_B = "2" }
+
+[[request]]
+path = "/"
+host = false
+headers = { X_A = "1", X_B = "2", Host = "under" }
+
+[[request]]
+path = "/"
+host = "keep"
+headers = { X_A = "1", X_B = "2" }
+
+[[request]]
+path = "/"
+host = false
+headers = { X_A = "1", X_B = "2", Host = "keep" }
+
+[[request]]
+path = "http://under/"
+host = false
+headers = { X_A = "1", Host = "default", X_B = "2" }
+
+[[request]]
+path = "http://keep/"
+host = false
+headers = { X_A = "1", Host = "default", X_B = "2" }
+
+[[request]]
+path = "http://default/"
+host = false
+headers = { X_A = "1", Host = "under", X_B = "2" }
+
+[[request]]
+path = "/"
+version = "1.0"
+host = false
+headers = { X_A = "1", X_B = "2" }
