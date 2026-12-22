@@ -199,7 +199,10 @@ SCENARIOS = [
            "server": f"location / {{ proxy_pass http://backend; {more} }}", "accepts": BACKEND, "expect": proxied(1 << 20)}
           for name, more in (("defaults", ""), ("no temporary file", "proxy_max_temp_file_size 0;"),
                              ("300 buffers of 4k", "proxy_buffers 300 4k;"), ("64 buffers of 32k", "proxy_buffers 64 32k;"),
-                             ("warnings not logged", "error_log @prefix@/logs/error.log crit;"))),
+                             ("warnings not logged", "error_log @prefix@/logs/error.log crit;"),
+                             ("busy buffers of 28k", "proxy_busy_buffers_size 28k;"),
+                             ("8 buffers of 16k", "proxy_buffers 8 16k;"), ("8 buffers of 32k", "proxy_buffers 8 32k;"),
+                             ("not buffered", "proxy_buffering off;"))),
         {"feature": "proxying", "name": "proxy, 64k POST", "path": "/post", "post": True,
          "http": f"upstream backend {{ server 127.0.0.1:{BACKEND}; }}",
          "server": "location / { proxy_pass http://backend; }", "accepts": BACKEND, "expect": proxied(100)},
