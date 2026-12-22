@@ -235,6 +235,101 @@ fn ssl_options() -> Vec<&'static str> {
     SSL_OPTIONS.iter().chain(later).copied().collect()
 }
 
+const SIGNATURE_ALGORITHMS: &[(&str, &str)] = &[
+    ("ecdsa_secp256r1_sha256", "ECDSA+SHA256"), ("ecdsa_secp384r1_sha384", "ECDSA+SHA384"), ("ecdsa_secp521r1_sha512", "ECDSA+SHA512"),
+    ("ed25519", ""), ("ed448", ""),
+    ("rsa_pss_rsae_sha256", "PSS+SHA256"), ("rsa_pss_rsae_sha384", "PSS+SHA384"), ("rsa_pss_rsae_sha512", "PSS+SHA512"),
+    ("rsa_pss_pss_sha256", ""), ("rsa_pss_pss_sha384", ""), ("rsa_pss_pss_sha512", ""),
+    ("rsa_pkcs1_sha256", "RSA+SHA256"), ("rsa_pkcs1_sha384", "RSA+SHA384"), ("rsa_pkcs1_sha512", "RSA+SHA512"),
+    ("rsa_pkcs1_sha224", "RSA+SHA224"), ("rsa_pkcs1_sha1", "RSA+SHA1"),
+];
+
+const SIGNATURE_ALGORITHMS_NAMED_SINCE_1_28: &[(&str, &str)] = &[
+    ("ecdsa_sha224", "ECDSA+SHA224"), ("ecdsa_sha1", "ECDSA+SHA1"),
+    ("dsa_sha224", "DSA+SHA224"), ("dsa_sha1", "DSA+SHA1"), ("dsa_sha256", "DSA+SHA256"), ("dsa_sha384", "DSA+SHA384"), ("dsa_sha512", "DSA+SHA512"),
+    ("ecdsa_brainpoolP256r1_sha256", ""), ("ecdsa_brainpoolP384r1_sha384", ""), ("ecdsa_brainpoolP512r1_sha512", ""),
+    ("ecdsa_brainpoolP256r1tls13_sha256", ""), ("ecdsa_brainpoolP384r1tls13_sha384", ""), ("ecdsa_brainpoolP512r1tls13_sha512", ""),
+    ("mldsa44", ""), ("mldsa65", ""), ("mldsa87", ""),
+];
+
+fn signature_algorithm(word: &str) -> Option<&'static str> {
+    let later = crate::nginx_version::since("1.28");
+    let same = |a: &str, b: &str| if later { a.eq_ignore_ascii_case(b) } else { a == b };
+    let mut all = SIGNATURE_ALGORITHMS.iter().map(|a| (true, a)).chain(SIGNATURE_ALGORITHMS_NAMED_SINCE_1_28.iter().map(|a| (later, a)));
+    match word.split_once('+') {
+        Some((key, hash)) => {
+            let key = if same(key, "RSA-PSS") { "PSS" } else { key };
+            all.find(|(_, a)| a.1.split_once('+').is_some_and(|(k, h)| same(key, k) && (hash == h || hash == h.to_ascii_lowercase())))
+        }
+        None => all.find(|(named, a)| *named && same(word, a.0)),
+    }.map(|(_, a)| a.0)
+}
+
+fn signature_algorithms(list: &str) -> Result<(), String> {
+    let later = crate::nginx_version::since("1.28");
+    let mut taken = Vec::new();
+    for word in list.split(':').map(str::trim) {
+        let (optional, word) = word.strip_prefix('?').filter(|_| later).map_or((false, word), |w| (true, w));
+        match signature_algorithm(word) {
+            Some(name) if later || !taken.contains(&name) => taken.push(name),
+            None if optional => {}
+            _ => return Err(String::new()),
+        }
+    }
+    if taken.is_empty() { Err(format!("error:0A080106:SSL routines::passed invalid argument:No valid signature algorithms in '{list}' ")) } else { Ok(()) }
+}
+
+fn ecdh_parameters(value: &str) -> Result<(), String> {
+    use crate::nginx_version::since;
+    if ["automatic", "+automatic"].iter().any(|a| a.eq_ignore_ascii_case(value)) { return Ok(()) }
+    if value.contains(':') { return Err(String::new()) }
+    let absent = ["X448MLKEM1024", "SM2", "curveSM2", "curveSM2MLKEM768"];
+    let known = || OPENSSL_GROUPS.iter().filter(|g| !absent.contains(g));
+    let of_3_5 = |g: &str| g.contains("MLKEM") || g.ends_with("tls13");
+    let not_ec = |g: &str| g.starts_with('X') || g.starts_with("ffdhe");
+    if since("1.28") {
+        let taken = |g: &str| {
+            let name = g.trim_start_matches(['?', '*', '-']);
+            g[..g.len() - name.len()].contains('?') || name == "DEFAULT" || known().any(|k| k.eq_ignore_ascii_case(name))
+        };
+        return if value.is_empty() || value.split('/').all(taken) { Ok(()) } else { Err(String::new()) };
+    }
+    if since("1.25") {
+        let taken = |g: &&&str| **g == value || g.eq_ignore_ascii_case(value) && not_ec(g);
+        if known().filter(|g| !of_3_5(g)).any(|g| taken(&g)) { return Ok(()) }
+        return Err(if value.is_empty() { String::new() } else { format!("error:0A080106:SSL routines::passed invalid argument:group '{value}' cannot be set ") });
+    }
+    match known().find(|g| **g == value && !of_3_5(g) && value != "secp256r1") {
+        Some(g) if not_ec(g) => Err("error:100AE081:elliptic curve routines:EC_GROUP_new_by_curve_name:unknown group ".into()),
+        Some(_) => Ok(()),
+        None => Err(String::new()),
+    }
+}
+
+fn atoi(value: &str) -> i32 {
+    let value = value.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
+    let digits = value.strip_prefix(['-', '+']).unwrap_or(value);
+    let end = digits.find(|c: char| !c.is_ascii_digit()).unwrap_or(digits.len());
+    if end == 0 { return 0 }
+    let negative = value.starts_with('-');
+    let number = digits[..end].parse::<i64>().unwrap_or(i64::MAX);
+    (if negative { -number } else { number }) as i32
+}
+
+fn padding(value: &str) -> bool {
+    let value = value.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
+    let value = value.strip_prefix('+').unwrap_or(value);
+    let hex = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X")).filter(|h| h.starts_with(|c: char| c.is_ascii_hexdigit()));
+    let (radix, digits) = match hex { Some(h) => (16, h), None if value.starts_with('0') => (8, value), None => (10, value) };
+    let end = digits.find(|c: char| !c.is_digit(radix)).unwrap_or(digits.len());
+    u64::from_str_radix(&digits[..end], radix).is_ok_and(|n| n <= 16384)
+}
+
+fn record_padding(value: &str) -> bool {
+    if crate::nginx_version::before("1.28") { return (0..=16384).contains(&atoi(value)) }
+    value.split_once(',').map_or_else(|| padding(value), |(block, handshake)| padding(block) && padding(handshake))
+}
+
 const SSL_VERSIONS: &[&str] = &["SSLv3", "TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3"];
 
 fn conf_command_failed(name: &str, value: &str, reason: &str, code: &str) -> String {
@@ -271,7 +366,7 @@ pub fn checked_conf_commands(directive: &str, commands: &[(String, String)], pro
     for (name, value) in commands {
         let failed = || conf_command_failed(name, value, &format!("bad value:cmd={name}, value={value}"), "180");
         let refused = |what: String| format!("{what} in \"{directive}\" is not implemented by twinx");
-        let Some(command) = SSL_CONF_COMMANDS.iter().copied().find(|c| c.eq_ignore_ascii_case(name)) else { return Err(conf_command_failed(name, value, &format!("unknown cmd name:cmd={name}"), "182")) };
+        let Some(command) = SSL_CONF_COMMANDS.iter().copied().find(|c| c.eq_ignore_ascii_case(name) && (crate::nginx_version::since("1.25") || !c.ends_with("CAStore"))) else { return Err(conf_command_failed(name, value, &format!("unknown cmd name:cmd={name}"), "182")) };
         let list = |names: &[&'static str]| value.split(',').map(str::trim).map(|o| {
             let (on, word) = o.strip_prefix('-').map_or((true, o.strip_prefix('+').unwrap_or(o)), |o| (false, o));
             names.iter().copied().find(|n| n.eq_ignore_ascii_case(word)).map(|n| (on, n)).ok_or_else(failed)
@@ -319,6 +414,18 @@ pub fn checked_conf_commands(directive: &str, commands: &[(String, String)], pro
                 Ok(_) => done.groups = Some(value.clone()),
                 Err(_) => return Err(failed()),
             },
+            "SignatureAlgorithms" | "ClientSignatureAlgorithms" | "ECDHParameters" | "VerifyMode" | "RecordPadding" | "NumTickets" | "ChainCAPath" | "VerifyCAPath" => {
+                let queued = |before: String| failed().replacen("(SSL: ", &format!("(SSL: {before}"), 1);
+                match command {
+                    "SignatureAlgorithms" | "ClientSignatureAlgorithms" => signature_algorithms(value).map_err(queued)?,
+                    "ECDHParameters" => ecdh_parameters(value).map_err(queued)?,
+                    "VerifyMode" => { list(&["Peer", "Request", "Require", "Once", "RequestPostHandshake", "RequirePostHandshake"])?; }
+                    "RecordPadding" if !record_padding(value) => return Err(failed()),
+                    "NumTickets" if atoi(value) < 0 => return Err(failed()),
+                    _ => {}
+                }
+                done.unimplemented.get_or_insert_with(|| refused(format!("\"{command}\"")));
+            }
             _ => return Err(refused(format!("\"{command}\""))),
         }
     }
@@ -446,5 +553,40 @@ mod tests {
         let run = |value: &str| conf_commands("ssl_conf_command", &[("Options".to_string(), value.to_string())], &mut [true, true]).map(drop);
         assert_eq!(run("Bugs,PrioritizeChaCha"), Err(refused("Bugs")));
         assert_eq!(run("-SessionTicket"), Ok(()));
+    }
+
+    #[test]
+    fn takes_the_values_of_unimplemented_commands_as_the_openssl_of_each_minor() {
+        use crate::nginx_version::{with, NginxVersion};
+        let at = |minor: &str, name: &str, value: &str| with(Some(NginxVersion::find(minor).unwrap()), || checked_conf_commands("ssl_conf_command", &[(name.to_string(), value.to_string())], &mut [true, true]).map(|c| c.unimplemented));
+        for (name, value, taken) in [
+            ("SignatureAlgorithms", "RSA+SHA256: PSS+sha384", [true; 3]), ("ClientSignatureAlgorithms", "DSA+SHA1:ed25519", [true; 3]),
+            ("SignatureAlgorithms", "nope", [false; 3]), ("SignatureAlgorithms", "RSA+SHA256:", [false; 3]), ("SignatureAlgorithms", "RSA-PSS+SHA1", [false; 3]),
+            ("SignatureAlgorithms", "RSA+SHA256:rsa_pkcs1_sha256", [false, false, true]), ("SignatureAlgorithms", "?nope:mldsa65", [false, false, true]),
+            ("ClientSignatureAlgorithms", "rsa+sha256", [false, false, true]), ("SignatureAlgorithms", "dsa_sha256", [false, false, true]),
+            ("ECDHParameters", "Automatic", [true; 3]), ("ECDHParameters", "P-256", [true; 3]), ("ECDHParameters", "P-256:P-384", [false; 3]),
+            ("ECDHParameters", "x448", [false, true, true]), ("ECDHParameters", "MLKEM768", [false, false, true]), ("ECDHParameters", "", [false, false, true]),
+            ("VerifyMode", "Peer, -once", [true; 3]), ("VerifyMode", "Peer,nope", [false; 3]),
+            ("RecordPadding", "16384", [true; 3]), ("RecordPadding", "16385", [false; 3]), ("RecordPadding", "abc", [true, true, false]), ("RecordPadding", "16,0x4001", [true, true, false]),
+            ("NumTickets", "0", [true; 3]), ("NumTickets", "abc", [true; 3]), ("NumTickets", "-1", [false; 3]), ("NumTickets", "2147483648", [false; 3]),
+            ("ChainCAPath", "/none", [true; 3]), ("VerifyCAPath", "/none", [true; 3]),
+        ] {
+            for (minor, taken) in ["1.24", "1.27", "1.31"].into_iter().zip(taken) {
+                let got = at(minor, name, value);
+                if taken {
+                    assert_eq!(got, Ok(Some(format!("\"{name}\" in \"ssl_conf_command\" is not implemented by twinx"))), "{minor} {name} {value}");
+                } else {
+                    assert!(got.unwrap_err().ends_with(&format!("bad value:cmd={name}, value={value})")), "{minor} {name} {value}");
+                }
+            }
+        }
+        assert_eq!(at("1.24", "ECDHParameters", "X25519"), Err("SSL_CONF_cmd(\"ECDHParameters\", \"X25519\") failed (SSL: error:100AE081:elliptic curve routines:EC_GROUP_new_by_curve_name:unknown group error:1414E180:SSL routines:SSL_CONF_cmd:bad value:cmd=ECDHParameters, value=X25519)".to_string()));
+        assert_eq!(at("1.28", "SignatureAlgorithms", "?nope"), Err("SSL_CONF_cmd(\"SignatureAlgorithms\", \"?nope\") failed (SSL: error:0A080106:SSL routines::passed invalid argument:No valid signature algorithms in '?nope' error:0A000180:SSL routines::bad value:cmd=SignatureAlgorithms, value=?nope)".to_string()));
+        assert!(at("1.24", "VerifyCAStore", "/none").unwrap_err().contains("unknown cmd name:cmd=VerifyCAStore"));
+        assert!(at("1.25", "VerifyCAStore", "/none").unwrap_err().ends_with("is not implemented by twinx"));
+        for (name, value) in [("NumTickets", "2"), ("VerifyCAPath", "/none")] {
+            let run = conf_commands("ssl_conf_command", &[(name.to_string(), value.to_string())], &mut [true, true]).map(drop);
+            assert_eq!(run, Err(format!("\"{name}\" in \"ssl_conf_command\" is not implemented by twinx")));
+        }
     }
 }

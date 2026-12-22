@@ -568,8 +568,8 @@ fn a_client_tls_load_is_built_again_when_the_one_it_follows_left_its_slot_empty(
 
 #[test]
 fn a_client_tls_setting_is_refused_when_http_ends_in_both_modes() {
-    let text = "http { server { listen 127.0.0.1:8080; location / { proxy_pass https://127.0.0.1:8081; proxy_ssl_conf_command NumTickets 1; } location /b { log_not_found bogus; } } }";
-    let failed = "\"NumTickets\" in \"proxy_ssl_conf_command\" is not implemented by twinx";
+    let text = "http { server { listen 127.0.0.1:8080; location / { proxy_pass https://127.0.0.1:8081; proxy_ssl_conf_command NumTickets -1; } location /b { log_not_found bogus; } } }";
+    let failed = "SSL_CONF_cmd(\"NumTickets\", \"-1\") failed (SSL: error:0A000180:SSL routines::bad value:cmd=NumTickets, value=-1)";
     let alone = text.replace("log_not_found bogus;", "");
     for (both, alone) in [(build_text(text), build_text(&alone)), (analyzed(text).0, analyzed(&alone).0)] {
         assert_eq!(both.unwrap_err(), BOGUS);

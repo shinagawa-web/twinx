@@ -1,0 +1,37 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        ssl_conf_command NumTickets 1;
+        ssl_conf_command RecordPadding 16;
+        ssl_conf_command SignatureAlgorithms RSA+SHA256:rsa_pss_rsae_sha256;
+        ssl_conf_command ClientSignatureAlgorithms ECDSA+SHA256;
+        ssl_conf_command ECDHParameters P-256;
+        ssl_conf_command VerifyMode Request;
+        ssl_conf_command ChainCAPath /certs;
+        ssl_conf_command VerifyCAPath /certs;
+        location / {
+            proxy_ssl_conf_command SignatureAlgorithms RSA+SHA256;
+            proxy_pass https://127.0.0.1:8081;
+        }
+        location /grpc {
+            grpc_ssl_conf_command VerifyMode Peer;
+            grpc_pass grpcs://127.0.0.1:8081;
+        }
+    }
+}
+mail {
+    auth_http 127.0.0.1:8081;
+    server {
+        listen 8993 ssl;
+        protocol imap;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        ssl_conf_command NumTickets 1;
+        ssl_conf_command RecordPadding 16;
+    }
+}
+'''
