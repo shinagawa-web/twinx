@@ -31,6 +31,7 @@ export interface CheckHost {
   bpf?: boolean | null;
   taken?: number[] | null;
   unresolved?: string[] | null;
+  missing_dirs?: string[] | null;
   hostname?: string | null;
   globals?: string | null;
 }
@@ -231,7 +232,7 @@ const READ_COST: usize = 64;
 
 const IMAGE_PREFIX: &str = "/etc/nginx";
 
-const NOT_HOST: &str = "host must be an object with perhaps mtimes, an object that maps paths to whole seconds since 1970, control_api and bpf, each true or false, taken, an array of port numbers, unresolved, an array of host names, hostname, the host name of the server, and globals, the text given to nginx -g";
+const NOT_HOST: &str = "host must be an object with perhaps mtimes, an object that maps paths to whole seconds since 1970, control_api and bpf, each true or false, taken, an array of port numbers, unresolved, an array of host names, missing_dirs, an array of paths, hostname, the host name of the server, and globals, the text given to nginx -g";
 
 const NOT_EXPLAIN_HOST: &str = "host must be an object with perhaps mtimes, an object that maps paths to whole seconds since 1970, and hostname, the host name of the server";
 
@@ -336,12 +337,13 @@ pub struct Machine {
     pub bpf: bool,
     pub taken: Vec<u16>,
     pub unresolved: Vec<String>,
+    pub missing_dirs: Vec<String>,
     pub hostname: Option<String>,
     pub globals: String,
 }
 
 impl Default for Machine {
-    fn default() -> Self { Machine { open_files: None, cpus: 1, root: true, arch: None, control_api: false, bpf: true, taken: Vec::new(), unresolved: Vec::new(), hostname: None, globals: String::new() } }
+    fn default() -> Self { Machine { open_files: None, cpus: 1, root: true, arch: None, control_api: false, bpf: true, taken: Vec::new(), unresolved: Vec::new(), missing_dirs: Vec::new(), hostname: None, globals: String::new() } }
 }
 
 impl Machine {
@@ -374,6 +376,9 @@ impl Host for Hosted<'_> {
     fn bpf(&self) -> bool { self.1.bpf }
     fn taken(&self) -> &[u16] { &self.1.taken }
     fn unresolved(&self) -> &[String] { &self.1.unresolved }
+    fn cannot_open(&self, path: &Path) -> Option<(i32, &'static str)> {
+        self.1.missing_dirs.iter().map(Path::new).any(|dir| path != dir && path.starts_with(dir)).then_some((2, "No such file or directory"))
+    }
     fn root(&self) -> bool { self.1.root }
     fn cpus(&self) -> usize { self.1.cpus }
     fn page_size(&self) -> u64 { Page(self.0).page_size() }
@@ -480,10 +485,11 @@ pub fn read_host(json: &str) -> Option<(BTreeMap<String, i64>, Machine)> {
     let mut r = Reader { s: json.chars().collect(), i: 0 };
     let (mut out, mut machine) = (BTreeMap::new(), Machine::default());
     r.object(|r, k| match k.as_str() {
-        "control_api" | "bpf" | "taken" | "unresolved" | "hostname" if r.null().is_some() => Some(()),
+        "control_api" | "bpf" | "taken" | "unresolved" | "missing_dirs" | "hostname" if r.null().is_some() => Some(()),
         "bpf" => { machine.bpf = r.boolean()?; Some(()) }
         "taken" => { machine.taken = r.ports()?; Some(()) }
         "unresolved" => { machine.unresolved = r.strings()?; Some(()) }
+        "missing_dirs" => { machine.missing_dirs = r.strings()?; Some(()) }
         "hostname" => { machine.hostname = Some(r.string()?); Some(()) }
         "control_api" => { machine.control_api = r.boolean()?; Some(()) }
         "globals" if r.null().is_some() => Some(()),
@@ -1177,7 +1183,7 @@ mod tests {
     #[test]
     fn host_inputs_are_read_as_key_value_pairs() {
         assert_eq!(Machine::parse(""), Ok(Machine::default()));
-        assert_eq!(Machine::parse("open_files=20000,cpus=4,root=no"), Ok(Machine { open_files: Some(20000), cpus: 4, root: false, arch: None, control_api: false, bpf: true, taken: Vec::new(), unresolved: Vec::new(), hostname: None, globals: String::new() }));
+        assert_eq!(Machine::parse("open_files=20000,cpus=4,root=no"), Ok(Machine { open_files: Some(20000), cpus: 4, root: false, arch: None, control_api: false, bpf: true, taken: Vec::new(), unresolved: Vec::new(), missing_dirs: Vec::new(), hostname: None, globals: String::new() }));
         assert_eq!(Machine::parse("arch=aarch64").map(|m| m.arch), Ok(Some("aarch64".into())));
         assert!(Machine::parse("arch=").is_err() && Machine::parse("arch=a/b").is_err());
         assert!(Machine::parse("cpus=0").is_err());
@@ -1290,6 +1296,28 @@ mod tests {
         }
         for bad in ["\"foo\"", "[1]", "[\"foo\",]", "[\"foo\""] {
             assert_eq!(error("events { }", &format!("{{\"unresolved\":{bad}}}")), check_failed(NOT_HOST.into()), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_host_with_missing_directories_refuses_the_pid_and_log_files_in_them() {
+        let error = |text: &str, host: &str| check_json_given(&format!("{{\"/c/a\":{}}}", quote(text)), "/c/a", true, host);
+        let given = r#"{"missing_dirs":["/none","/etc/nginx/logs/"]}"#;
+        for (text, path) in [
+            ("pid /none/p;", "/none/p"),
+            ("error_log logs/e.log;", "/etc/nginx/logs/e.log"),
+            ("http { access_log /none/deep/a.log; }", "/none/deep/a.log"),
+        ] {
+            let text = format!("events {{ }}\n{text}\n");
+            let refused = error(&text, given);
+            assert!(refused.contains(&format!(r#"{{"error":{{"message":"open() \"{path}\" failed (2: No such file or directory)""#)), "{text}: {refused}");
+            for host in ["{}", r#"{"missing_dirs":null}"#, r#"{"missing_dirs":[]}"#, r#"{"missing_dirs":["/non"]}"#] {
+                assert!(error(&text, host).contains(r#""error":null"#), "{text} {host}");
+            }
+        }
+        assert!(error("events { }\nerror_log /none;", given).contains(r#""error":null"#));
+        for bad in ["\"/none\"", "[1]", "[\"/none\""] {
+            assert_eq!(error("events { }", &format!("{{\"missing_dirs\":{bad}}}")), check_failed(NOT_HOST.into()), "{bad}");
         }
     }
 

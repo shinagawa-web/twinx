@@ -111,7 +111,8 @@ const CHECK_USAGE: &str = "usage: twinx check [--offline] [--nginx VERSION] [-p 
 Reads <file> as nginx 1.30.6 would, or the version of --nginx, loads the certificates, keys and other
 TLS files that nginx -t loads at start and resolves the host names of listen,
 upstream servers, the *_pass directives, auth_http and syslog servers as it
-does, without creating anything it names, such as log files, temporary
+does, and looks for the directories of the pid, error_log and access_log
+files, without creating anything it names, such as log files, temporary
 directories or shared memory. It stops where nginx would refuse the
 configuration, with nginx's own message, and otherwise says what it read and
 lists, one line each with the file and line, what twinx leaves out. A file
@@ -119,7 +120,8 @@ without an http, events, stream or mail block is read as what an http block
 holds, as a site file of conf.d is, or as what a server block holds if it has
 only locations and other directives of a server.
 
-  --offline      load no TLS file and resolve none of these names; in http,
+  --offline      load no TLS file, resolve none of these names and look for
+                 none of these directories; in http,
                  the files and the names of listen, upstream servers and
                  proxy_pass are listed as not loaded or not resolved; names
                  in stream upstreams, stream proxy_pass and pass, and
@@ -129,8 +131,8 @@ only locations and other directives of a server.
                  minor of a full version such as 1.24.0 counts (the default
                  is 1.30)
   -p PREFIX      the prefix nginx is started with, which a relative
-                 load_module, *_cache_path, *_temp_path and (from 1.31)
-                 working_directory are resolved against (default: /etc/nginx,
+                 load_module, pid, error_log, access_log, *_cache_path,
+                 *_temp_path and (from 1.31) working_directory are resolved against (default: /etc/nginx,
                  as in nginx.org's packages and images); other relative paths
                  are resolved against the directory of <file>
 
@@ -1174,7 +1176,7 @@ mod tests {
             (options(&["-T"], "bad.conf"), 1),
             (options(&["-s", "reload"], "good.conf"), 1),
             (options(&["-s", "reload"], "bad.conf"), 1),
-            (format!("check\n{good}"), 0),
+            (format!("check\n-p\n{at}\n{good}"), 0),
             (format!("check\n{bad}"), 1),
             ("check".into(), 2),
             ("check\n-h".into(), 0),
@@ -1380,6 +1382,30 @@ mod tests {
         }
         assert_eq!(check(&strings(&["-p"])), 2);
         assert_eq!(check(&strings(&["-p", p])), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn check_refuses_a_pid_or_log_file_whose_directory_is_missing_and_creates_none() {
+        let dir = std::env::temp_dir().join(format!("twinx-check-open-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        let (file, p) = (dir.join("n.conf"), dir.to_str().unwrap());
+        for (text, missing) in [
+            ("pid none/p;", Some("none/p")),
+            ("error_log none/e.log;", Some("none/e.log")),
+            ("http { access_log none/a.log; }", Some("none/a.log")),
+            ("stream { log_format f x; access_log none/s.log f; }", Some("none/s.log")),
+            ("pid logs/p; error_log logs/e.log; http { access_log logs/a.log; }", None),
+        ] {
+            let text = format!("events {{ }}\n{text}\n");
+            std::fs::write(&file, &text).unwrap();
+            let host = host::Prefixed(host::Os, disk::Prefixed(p.into()));
+            let error = conf::check_loading(text.as_bytes(), &file, &host.1, &host).error.map(|e| e.to_string());
+            assert_eq!(error, missing.map(|m| format!("open() \"{p}/{m}\" failed (2: No such file or directory)")), "{text}");
+            let status = |options: &[&str]| check(&strings(&[options, &["-p", p, file.to_str().unwrap()]].concat()));
+            assert_eq!([status(&[]), status(&["--offline"])], [i32::from(missing.is_some()), 0], "{text}");
+        }
+        assert_eq!((std::fs::read_dir(&dir).unwrap().count(), std::fs::read_dir(dir.join("logs")).unwrap().count()), (2, 0));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -15,6 +15,7 @@ pub trait Host {
     fn bpf(&self) -> bool { true }
     fn taken(&self) -> &[u16] { &[] }
     fn unresolved(&self) -> &[String] { &[] }
+    fn cannot_open(&self, _: &std::path::Path) -> Option<(i32, &'static str)> { None }
     fn root(&self) -> bool;
     fn cpus(&self) -> usize;
     fn page_size(&self) -> u64;

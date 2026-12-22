@@ -36,8 +36,9 @@ fn main() -> ExitCode {
                 let globals = fs::read_to_string(Path::new(path).with_extension("globals")).unwrap_or_default();
                 let Some(taken) = taken(&Path::new(path).with_extension("taken")) else { return ExitCode::FAILURE };
                 let unresolved = fs::read_to_string(Path::new(path).with_extension("unresolved")).unwrap_or_default().lines().map(String::from).collect();
+                let missing_dirs = fs::read_to_string(Path::new(path).with_extension("missing_dirs")).unwrap_or_default().lines().map(String::from).collect();
                 let hostname = fs::read_to_string(Path::new(path).with_extension("hostname")).ok();
-                let machine = Machine { control_api: machine.control_api || controlled, taken, unresolved, hostname, globals, ..machine.clone() };
+                let machine = Machine { control_api: machine.control_api || controlled, taken, unresolved, missing_dirs, hostname, globals, ..machine.clone() };
                 println!("{path}\t{}", at_nginx(Some(&args[1]), check_failed, || check_json_hosted(&files, &conf, true, mtimes, machine)));
             }
             ExitCode::SUCCESS

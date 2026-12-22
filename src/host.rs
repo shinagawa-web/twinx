@@ -19,11 +19,26 @@ impl Host for AsRoot {
     fn files(&self) -> &dyn crate::config::Files { Os.files() }
 }
 
+fn directory_refused(path: &std::path::Path) -> Option<(i32, &'static str)> {
+    let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty())?;
+    let code = match std::fs::metadata(dir) {
+        Ok(found) if found.is_dir() => return None,
+        Ok(_) => libc::ENOTDIR,
+        Err(e) => e.raw_os_error()?,
+    };
+    match code {
+        libc::ENOENT => Some((code, "No such file or directory")),
+        libc::ENOTDIR => Some((code, "Not a directory")),
+        _ => None,
+    }
+}
+
 pub struct Prefixed<H>(pub H, pub crate::disk::Prefixed);
 
 impl<H: Host> Host for Prefixed<H> {
     fn root(&self) -> bool { self.0.root() }
     fn open_files(&self) -> Option<u64> { self.0.open_files() }
+    fn cannot_open(&self, path: &std::path::Path) -> Option<(i32, &'static str)> { self.0.cannot_open(path) }
     fn cpus(&self) -> usize { self.0.cpus() }
     fn page_size(&self) -> u64 { self.0.page_size() }
     fn cacheline(&self) -> u64 { self.0.cacheline() }
@@ -37,6 +52,8 @@ impl<H: Host> Host for Prefixed<H> {
 }
 
 impl Host for Os {
+    fn cannot_open(&self, path: &std::path::Path) -> Option<(i32, &'static str)> { directory_refused(path) }
+
     fn root(&self) -> bool {
         unsafe { libc::geteuid() == 0 }
     }
@@ -117,6 +134,19 @@ impl Host for Os {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_cannot_be_opened_without_its_directory_and_none_is_created() {
+        let dir = std::env::temp_dir().join(format!("twinx-cannot-open-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("file"), "").unwrap();
+        assert_eq!(Os.cannot_open(&dir.join("none/a.log")), Some((2, "No such file or directory")));
+        assert_eq!(Os.cannot_open(&dir.join("file/a.log")), Some((20, "Not a directory")));
+        assert_eq!(Os.cannot_open(&dir.join("file/b/a.log")), Some((20, "Not a directory")));
+        assert_eq!([dir.join("a.log"), dir.join("file"), "a.log".into()].map(|p| Os.cannot_open(&p)), [None; 3]);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn resolve_asks_getaddrinfo_as_nginx_does() {

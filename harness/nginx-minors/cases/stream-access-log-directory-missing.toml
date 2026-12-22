@@ -1,0 +1,13 @@
+missing_dirs = ["/none"]
+conf = '''
+events { }
+stream {
+    log_format plain $status;
+    access_log /none/$pid.log plain;
+    server {
+        listen 9000;
+        access_log /none/access.log plain;
+        return a;
+    }
+}
+'''

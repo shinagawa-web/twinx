@@ -116,7 +116,7 @@ REPEATED = re.compile(r".* could not be resolved \(3: Host not found\)")
 HOST_INPUTS = "ulimit -Sn; nproc; id -u"
 RLIMIT = re.compile(r"getrlimit\(RLIMIT_NOFILE\): (\d+):")
 NGINX_VERSION = "nginx -V 2>&1; ldd \"$(command -v nginx)\" 2>&1 | grep -i -e pcre -e libc.so; dpkg-query -W libpcre2-8-0 libpcre3 2>&1; getent ahosts localhost 2>&1"
-CASE_KEYS = {"args", "binary", "conf", "connect", "differs", "docroot", "files", "globals", "gzip", "hostname", "mtime", "reason", "request", "taken", "unresolved"}
+CASE_KEYS = {"args", "binary", "conf", "connect", "differs", "docroot", "files", "globals", "gzip", "hostname", "missing_dirs", "mtime", "reason", "request", "taken", "unresolved"}
 HOST_NAME = re.compile(r"[\w.-]+")
 ARGUMENT = re.compile(r"[\w./:-]+")
 REQUEST_KEYS = {"method", "path", "host", "headers", "bare", "version", "unix", "sni", "resumed_hostname", "differs", "reason"}
@@ -249,6 +249,8 @@ def load(path):
         sys.exit(f"{path.name}: taken must be a list of the TCP ports another process holds, on a case without request or connect")
     if "unresolved" in data and not (isinstance(data["unresolved"], list) and data["unresolved"] and all(isinstance(n, str) and HOST_NAME.fullmatch(n) for n in data["unresolved"]) and "request" not in data and "connect" not in data):
         sys.exit(f"{path.name}: unresolved must be a list of the host names that do not resolve, on a case without request or connect")
+    if "missing_dirs" in data and not (isinstance(data["missing_dirs"], list) and data["missing_dirs"] and all(isinstance(n, str) and re.fullmatch(r"(/[\w.-]+)+", n) for n in data["missing_dirs"]) and "request" not in data and "connect" not in data):
+        sys.exit(f"{path.name}: missing_dirs must be a list of the absolute paths of directories the nginx container does not have, on a case without request or connect")
     if "hostname" in data and not (isinstance(data["hostname"], str) and HOST_NAME.fullmatch(data["hostname"]) and ADDR not in data["conf"] and all(c.get("address") == ADDR for c in data.get("connect", []))):
         sys.exit(f"{path.name}: hostname must be the host name of the nginx container, on a case without {ADDR} in conf and with that address in each connect")
     for name in [*data.get("files", {}), *data.get("binary", {}), *data.get("gzip", {})]:
@@ -318,6 +320,11 @@ def write_taken(work, name, data):
 def write_unresolved(work, name, data):
     if "unresolved" in data:
         (work / f"{name}.unresolved").write_text("".join(f"{n}\n" for n in data["unresolved"]))
+
+
+def write_missing_dirs(work, name, data):
+    if "missing_dirs" in data:
+        (work / f"{name}.missing_dirs").write_text("".join(f"{n}\n" for n in data["missing_dirs"]))
 
 
 def write_hostname(work, name, data):
@@ -888,6 +895,7 @@ def main():
         write_globals(work, name, data)
         write_taken(work, name, data)
         write_unresolved(work, name, data)
+        write_missing_dirs(work, name, data)
         write_hostname(work, name, data)
         if "hostname" in data:
             (d / "hostname").write_text(data["hostname"])

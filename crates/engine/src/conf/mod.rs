@@ -782,11 +782,14 @@ pub fn accept(main: &[Directive], prefix: &Path, host: &dyn Host, notes: Vec<cra
 }
 
 fn accept_in(main: &[Directive], prefix: &Path, host: &dyn Host, mut notes: Vec<crate::config::Note>, tls: Option<journal::TlsLoader<'_>>) -> (Result<Accepted, Refused>, Vec<crate::config::Note>) {
-    let Read { mut config, journal, passes, unprovided, mut obsolete, error, stream, stream_maps, mail, .. } = match read_in(main, prefix, host, Some(&mut notes), tls.is_some()) {
+    let Read { mut config, mut journal, passes, unprovided, mut obsolete, error, stream, stream_maps, mail, .. } = match read_in(main, prefix, host, Some(&mut notes), tls.is_some()) {
         Ok(read) => read,
         Err(refused) => return (Err(refused), notes),
     };
     note_unprovided(main, unprovided, &mut notes);
+    if (tls.is_some() || !host.asks_system()) && !crate::report::refused_in(&notes) {
+        journal.push(journal::Event::Load(journal::Phase::CycleEnd, journal::Load::Opens(log::Opens::written(main, host.files().nginx_prefix().unwrap_or(prefix)))));
+    }
     let accepted = match journal::check(journal, error, host, &mut notes, &mut config.warnings, tls) {
         Ok(()) => Ok(Accepted { config, passes, stream, stream_maps, mail }),
         Err(error) => {

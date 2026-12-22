@@ -1,0 +1,15 @@
+missing_dirs = ["/none"]
+conf = '''
+events { }
+http {
+    access_log /none/$host.log;
+    server {
+        listen 8080;
+        access_log off;
+        location / {
+            access_log /none/access.log;
+        }
+    }
+    error_log /none/error.log;
+}
+'''

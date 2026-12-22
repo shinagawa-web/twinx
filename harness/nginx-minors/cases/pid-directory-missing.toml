@@ -1,0 +1,11 @@
+missing_dirs = ["/none"]
+conf = '''
+error_log /none/error.log;
+pid /none/nginx.pid;
+events { }
+http {
+    server {
+        listen 8080;
+    }
+}
+'''

@@ -200,6 +200,10 @@ fn refuses(note: &Note) -> bool {
     note.what.starts_with("unknown directive \"") || note.what.ends_with("\" is Lua (lua-nginx-module), which twinx does not run")
 }
 
+pub fn refused_in(notes: &[Note]) -> bool {
+    !notes.iter().any(|n| matches!(n.kind, NoteKind::Partial { .. })) && notes.iter().any(|n| matches!(n.kind, NoteKind::Refused { .. }) || refuses(n))
+}
+
 fn missing_module(main: &[Directive], error: Option<&str>, notes: &[Note]) -> Option<(String, Vec<String>)> {
     let unread = |main_only: bool| notes.iter().any(|n| matches!(n.kind, NoteKind::Unread { inside } if !main_only || matches!(inside, None | Some(Context::Main))));
     if unread(true) { return None }

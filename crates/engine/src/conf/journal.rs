@@ -29,6 +29,7 @@ pub enum Load {
     TlsFiles(crate::tls_files::Load),
     Module(main::Load),
     Directory(main::Directory),
+    Opens(log::Opens),
 }
 
 pub type TlsLoader<'a> = &'a mut dyn FnMut(ssl::Load) -> Result<(), String>;
@@ -56,6 +57,7 @@ impl Load {
             Load::TlsFiles(l) => l.check(trials.files(), trials.host(), warnings).map(|unread| for (directive, path, at) in unread { missing(&directive, &path, at) }),
             Load::Module(l) => l.check(trials.files()).map(|given| if !given { missing("load_module", &l.path, l.at) }),
             Load::Directory(l) => l.run(trials.files()).map(|given| if !given { missing("working_directory", &l.path, l.at) }),
+            Load::Opens(l) => l.check(trials.host()),
             Load::Log(_) | Load::Upstream(_) | Load::StreamGroup(_) => Ok(()),
         }
     }
@@ -84,7 +86,7 @@ pub fn walk(journal: Vec<Event>, read: Result<(), String>, mut run: impl FnMut(L
         }
     }
     read?;
-    last.sort_by_key(|load| match load { Load::Directory(_) => 0, Load::Log(_) => 1, _ => 2 });
+    last.sort_by_key(|load| match load { Load::Directory(_) => 0, Load::Log(_) | Load::Opens(_) => 1, _ => 2 });
     last.into_iter().try_for_each(run)
 }
 

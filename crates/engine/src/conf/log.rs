@@ -319,6 +319,32 @@ pub struct Load {
     pub analysis: bool,
 }
 
+pub struct Opens(Vec<PathBuf>);
+
+impl Opens {
+    pub fn written(main: &[Directive], prefix: &Path) -> Opens {
+        fn logs<'a>(block: &'a [Directive], out: &mut Vec<&'a str>) {
+            for d in block {
+                let name = d.args.first().map_or("", String::as_str);
+                let file = !name.is_empty() && !name.starts_with("syslog:") && match d.name.as_str() {
+                    "error_log" => name != "stderr",
+                    "access_log" => name != "off" && !name.contains('$'),
+                    _ => false,
+                };
+                if file { out.push(name) }
+                if !crate::check::DATA_BLOCKS.contains(&d.name.as_str()) { logs(d.block.as_deref().unwrap_or_default(), out) }
+            }
+        }
+        let mut names: Vec<&str> = main.iter().filter(|d| d.name == "pid").filter_map(|d| d.args.first()).map(String::as_str).collect();
+        logs(main, &mut names);
+        Opens(names.into_iter().map(|name| prefix.join(name)).collect())
+    }
+
+    pub fn check(&self, host: &dyn Host) -> Result<(), String> {
+        self.0.iter().find_map(|path| host.cannot_open(path).map(|(code, text)| format!("open() \"{}\" failed ({code}: {text})", path.display()))).map_or(Ok(()), Err)
+    }
+}
+
 macro_rules! log_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
     pub access_log: K::AccessLog,
     pub access_log_id: Option<usize>,
@@ -331,6 +357,10 @@ macro_rules! log_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($re
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+
+    use crate::conf::tests::Literals;
+    use crate::config::tests::Mem;
+    use crate::host::Host;
 
     fn error(minor: &str, text: &str) -> Option<String> {
         let main = crate::config::parse(text, Path::new("t.conf"), &crate::config::tests::Mem(Vec::new())).unwrap();
@@ -391,6 +421,68 @@ mod tests {
                 let expected = (!message.is_empty()).then(|| format!("{message} in t.conf:2"));
                 assert_eq!(error(minor, &format!("events {{ }}\nerror_log syslog:{params};")), expected, "{minor} {params}");
             }
+        }
+    }
+
+    struct Bare(Mem);
+
+    impl Host for Bare {
+        fn asks_system(&self) -> bool { false }
+        fn cannot_open(&self, path: &Path) -> Option<(i32, &'static str)> { path.starts_with("/none").then_some((2, "No such file or directory")) }
+        fn root(&self) -> bool { Literals.root() }
+        fn cpus(&self) -> usize { Literals.cpus() }
+        fn page_size(&self) -> u64 { Literals.page_size() }
+        fn cacheline(&self) -> u64 { Literals.cacheline() }
+        fn hostname(&self) -> Option<String> { Literals.hostname() }
+        fn user(&self, name: &str) -> std::io::Result<u32> { Literals.user(name) }
+        fn group(&self, name: &str) -> std::io::Result<u32> { Literals.group(name) }
+        fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<core::net::SocketAddr>> { Literals.resolve(host, port) }
+        fn addrinfo(&self, name: &str) -> Vec<core::net::IpAddr> { Literals.addrinfo(name) }
+        fn trial_map(&self, size: u64) -> Result<Box<dyn core::any::Any>, String> { crate::host::sized_only(size) }
+        fn files(&self) -> &dyn crate::config::Files { &self.0 }
+    }
+
+    #[test]
+    fn the_pid_file_then_the_logs_are_opened_in_the_order_written_after_the_configuration_is_read() {
+        let server = "server { listen 8080; }";
+        let opened = |path: &str| Some(format!("open() \"{path}\" failed (2: No such file or directory)"));
+        for minor in ["1.18", "1.31"] {
+            for (text, message) in [
+                (format!("http {{ access_log /none/a; {server} }} error_log /none/e; pid /none/p;"), opened("/none/p")),
+                (format!("http {{ access_log /none/a; error_log /none/h; {server} }} error_log /none/e;"), opened("/none/a")),
+                ("http { server { listen 8080; location / { access_log /none/in; } } access_log /none/out; }".into(), opened("/none/in")),
+                (format!("error_log /none/$x; http {{ {server} }}"), opened("/none/$x")),
+                (format!("error_log e; http {{ {server} }}"), None),
+                ("stream { log_format f x; access_log /none/s f; server { listen 9000; return a; } }".into(), opened("/none/s")),
+                ("mail { error_log /none/m; server { listen 143; protocol imap; auth_http 127.0.0.1:1; } }".into(), opened("/none/m")),
+                (format!("error_log stderr; http {{ access_log /none/$host; access_log off; {server} }}"), None),
+                (format!("http {{ map $host $a {{ access_log /none/a; }} {server} }}"), None),
+                (format!("error_log /none/e; http {{ limit_conn_zone $host zone=c:900000000000000; {server} }}"), opened("/none/e")),
+                ("error_log /none/e; pid /none/p; http { server { listen 8080 nosuch; } }".into(), Some("invalid parameter \"nosuch\" in t.conf:1".into())),
+            ] {
+                let text = format!("events {{ }} {text}");
+                let main = crate::config::parse(&text, Path::new("t.conf"), &Mem(Vec::new())).unwrap();
+                let version = crate::nginx_version::NginxVersion::find(minor).ok();
+                let check = |host: &dyn Host| crate::nginx_version::with(version, || crate::conf::check(&main, Path::new("/p"), host, Vec::new()).0.err().map(|r| r.error));
+                assert_eq!(check(&Bare(Mem(Vec::new()))), message, "{minor} {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_refusal_while_reading_comes_before_a_log_that_cannot_be_opened() {
+        let bare = Bare(Mem(Vec::new()));
+        let opened = |path: &str| format!("open() \"{path}\" failed (2: No such file or directory)");
+        for (text, message) in [
+            ("events { } http { access_log /none/a m; log_format m x; }", "unknown log format \"m\" in /c/t.conf:1".to_string()),
+            ("events { } stream { access_log /none/a m; log_format m x; }", "unknown log format \"m\" in /c/t.conf:1".into()),
+            ("events { } error_log /none/e; nosuch on;", "unknown directive \"nosuch\" in /c/t.conf:1".into()),
+            ("events { } error_log /none/e; http { xslt_last_modified on; }", "unknown directive \"xslt_last_modified\" in /c/t.conf:1".into()),
+            ("events { } http { log_format m x; access_log /none/a m; }", opened("/none/a")),
+            ("server { listen 8080; access_log /none/a main; }", opened("/none/a")),
+        ] {
+            let report = crate::report::check(text.as_bytes(), Path::new("/c/t.conf"), &bare.0, &bare);
+            assert_eq!(report.error.map(|e| e.to_string()), Some(message), "{text}");
         }
     }
 }
