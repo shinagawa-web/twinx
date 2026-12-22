@@ -30,6 +30,7 @@ http {{
     server {{
         listen 127.0.0.1:{PORT} reuseport;
         root {DIRECTORY}/html;
+        types {{ }}
         default_type "text/html; charset=utf-8";
         etag off;
         location = /_status {{ stub_status; }}
