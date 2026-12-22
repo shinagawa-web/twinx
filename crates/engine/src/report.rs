@@ -1021,6 +1021,93 @@ pub(crate) mod tests {
         crate::nginx_version::with(crate::nginx_version::NginxVersion::find(minor).ok(), || checked(text, files))
     }
 
+    struct Unknowing<'a>(&'a dyn crate::config::Files);
+
+    impl crate::host::Host for Unknowing<'_> {
+        fn root(&self) -> bool { false }
+        fn cpus(&self) -> usize { 1 }
+        fn page_size(&self) -> u64 { 4096 }
+        fn cacheline(&self) -> u64 { 64 }
+        fn hostname(&self) -> Option<String> { None }
+        fn user(&self, _: &str) -> std::io::Result<u32> { Err(std::io::ErrorKind::NotFound.into()) }
+        fn group(&self, _: &str) -> std::io::Result<u32> { Err(std::io::ErrorKind::NotFound.into()) }
+        fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<core::net::SocketAddr>> { Literals.resolve(host, port) }
+        fn addrinfo(&self, name: &str) -> Vec<core::net::IpAddr> { Literals.addrinfo(name) }
+        fn trial_map(&self, size: u64) -> Result<Box<dyn core::any::Any>, String> { crate::host::sized_only(size) }
+        fn files(&self) -> &dyn crate::config::Files { self.0 }
+    }
+
+    const ALL: [Context; 15] = [
+        Context::Main, Context::Any, Context::Events, Context::Http, Context::HttpServer, Context::HttpLocation, Context::HttpUpstream, Context::HttpServerIf,
+        Context::HttpLocationIf, Context::HttpLimitExcept, Context::Stream, Context::StreamServer, Context::StreamUpstream, Context::Mail, Context::MailServer,
+    ];
+
+    fn holding(ctx: Context, line: &str, beside: bool) -> String {
+        let listen = if beside { "listen 8443 ssl;" } else { "" };
+        let tls = if beside { "server { listen 8444 ssl; }" } else { "" };
+        let http = |inside: String| format!("events {{ }}\nhttp {{ {inside} }}\n");
+        let server = |inside: String| http(format!("server {{ {listen} {inside} }}"));
+        let location = |inside: String| server(format!("location / {{ {inside} }}"));
+        let stream = |inside: String| format!("events {{ }}\nstream {{ {inside} }}\n");
+        let mail = |inside: String| format!("events {{ }}\nmail {{ {inside} }}\n");
+        match ctx {
+            Context::Main | Context::Any => format!("{line}\nevents {{ }}\nhttp {{ {tls} }}\n"),
+            Context::Events => format!("events {{ {line} }}\nhttp {{ {tls} }}\n"),
+            Context::Http => http(format!("{line} {tls}")),
+            Context::HttpServer => server(line.into()),
+            Context::HttpLocation => location(line.into()),
+            Context::HttpUpstream => http(format!("upstream u {{ server 127.0.0.1; {line} }} {tls}")),
+            Context::HttpServerIf => server(format!("if ($host) {{ {line} }}")),
+            Context::HttpLocationIf => location(format!("if ($host) {{ {line} }}")),
+            Context::HttpLimitExcept => location(format!("limit_except GET {{ {line} }}")),
+            Context::Stream => stream(format!("{line} {tls}")),
+            Context::StreamServer => stream(format!("server {{ {listen} {line} }}")),
+            Context::StreamUpstream => stream(format!("upstream u {{ server 127.0.0.1:1; {line} }} {tls}")),
+            Context::Mail => mail(format!("{line} {tls}")),
+            Context::MailServer => mail(format!("server {{ {listen} {line} }}")),
+        }
+    }
+
+    #[test]
+    fn no_directive_makes_the_check_panic_by_its_argument_count() {
+        let modules = ["http_geoip", "http_image_filter", "http_xslt_filter", "stream_geoip"];
+        let load: String = modules.iter().map(|m| format!("load_module modules/ngx_{m}_module.so;\n")).collect();
+        let paths = ["/c/modules/ngx_http_geoip_module.so", "/c/modules/ngx_http_image_filter_module.so", "/c/modules/ngx_http_xslt_filter_module.so", "/c/modules/ngx_stream_geoip_module.so"];
+        let sweep = |minor: &'static str| {
+            let version = crate::nginx_version::NginxVersion::find(minor).unwrap();
+            let nginx = version.directives.iter().map(|d| (d.name, d.contexts, d.block));
+            let twinx = crate::twinx_directives::TWINX_DIRECTIVES.iter().map(|d| (d.0, d.1, d.4));
+            let known: std::collections::BTreeSet<_> = nginx.chain(twinx).flat_map(|(name, contexts, block)| contexts.iter().map(move |&c| (name, format!("{c:?}"), block))).collect();
+            let context = |shown: &str| ALL.into_iter().find(|c| format!("{c:?}") == shown).unwrap();
+            let files = Mem(paths.map(|p| (p, MODULE)).to_vec());
+            let mut panics = Vec::new();
+            for (name, shown, block) in known {
+                for args in ["", " \"\"", " a a a a a a a a a a"] {
+                    let line = format!("{name}{args}{}", if block { " { }" } else { ";" });
+                    for (beside, missing) in [(true, false), (true, true)] {
+                        let include = if missing { "include missing.conf;\n" } else { "" };
+                        let text = format!("{load}{include}{}", holding(context(&shown), &line, beside));
+                        let run = || crate::nginx_version::with(Some(version), || {
+                            if missing {
+                                let given = Uploaded(Mem(files.0.clone()));
+                                check(text.as_bytes(), Path::new("/c/t.conf"), &given, &Unknowing(&given))
+                            } else {
+                                check(text.as_bytes(), Path::new("/c/t.conf"), &files, &Unknowing(&files))
+                            }
+                        });
+                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() { panics.push(format!("{minor} {shown}: {}", text.strip_prefix(&load).unwrap())) }
+                    }
+                }
+            }
+            panics
+        };
+        let panics: Vec<String> = std::thread::scope(|s| {
+            let runs = ["1.18", "1.24", "1.31"].map(|minor| s.spawn({ let sweep = &sweep; move || sweep(minor) }));
+            runs.into_iter().flat_map(|r| r.join().unwrap()).collect()
+        });
+        assert!(panics.is_empty(), "{} panics\n{}", panics.len(), panics.join("\n"));
+    }
+
     #[test]
     fn stapling_with_certificate_compression_is_refused_from_1_29() {
         let text = |stapling: &str| format!("events {{ }}\nhttp {{\nserver {{\nlisten 443 ssl;\nssl_certificate a.crt;\nssl_certificate_key a.key;\nssl_certificate_compression on;\nssl_stapling {stapling};\n}}\n}}\n");
