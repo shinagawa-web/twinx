@@ -163,23 +163,33 @@ pub fn last_ssl(block: &[Directive]) -> Option<&Directive> {
 }
 
 pub fn ssl_on(d: Option<&Directive>) -> bool {
-    d.is_some_and(|d| d.args[0].eq_ignore_ascii_case("on"))
+    d.and_then(|d| d.args.first()).is_some_and(|a| a.eq_ignore_ascii_case("on"))
 }
 
-pub fn ssl_on_certified(b: &Builder<'_>, block: &[Directive], servers: &[ReadServer]) -> Result<(), String> {
+pub fn bad_variable(b: &Builder<'_>, l: &ReadLevel) -> Option<String> {
+    if l.ssl_certificate_key.len() < l.ssl_certificate.len() || !b.all_read(&[Context::Http, Context::HttpServer]) { return None }
+    let values = l.ssl_certificate.iter().zip(&l.ssl_certificate_key).flat_map(|(cert, key)| [cert, key]);
+    values.map(|v| v.to_string_lossy()).find_map(|v| super::stream::script_variables(&v, &b.block_end, &mut Vec::new()).err())
+}
+
+pub fn is_keyless(error: &str) -> bool {
+    error.starts_with("no \"ssl_certificate_key\" is defined for ")
+}
+
+pub fn ssl_on_certified(b: &Builder<'_>, block: &[Directive], servers: &[ReadServer], end: &str) -> Result<(), String> {
+    if b.all_read(&[Context::Http, Context::HttpServer]) { return crate::unknown_variable::certificate_error(block, end).map_or(Ok(()), Err) }
     if since("1.25") { return Ok(()) }
     let outer = last_ssl(block);
-    let certain = b.all_read(&[Context::Http, Context::HttpServer]);
     for (s, d) in servers.iter().zip(block.iter().filter(|d| d.name == "server")) {
         let Some(on) = last_ssl(d.block.as_deref().unwrap_or_default()).or(outer).filter(|d| ssl_on(Some(d))) else { continue };
         let (certs, keys) = (&s.level.ssl_certificate, s.level.ssl_certificate_key.len());
         let what = match certs.last().filter(|_| keys < certs.len()) {
+            _ if certs.is_empty() && s.level.ssl_reject_handshake => continue,
             _ if certs.is_empty() => "no \"ssl_certificate\" is defined for the \"ssl\" directive".to_string(),
             _ if keys == 0 => "no \"ssl_certificate_key\" is defined for the \"ssl\" directive".to_string(),
             Some(cert) => format!("no \"ssl_certificate_key\" is defined for certificate \"{}\" and the \"ssl\" directive", cert.strip_prefix(b.prefix).unwrap_or(cert).display()),
             None => continue,
         };
-        if certain { return Err(format!("{what} in {}", on.at)) }
         b.note(&on.at, what);
     }
     Ok(())
@@ -370,3 +380,52 @@ macro_rules! ssl_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($re
     pub grpc_ssl: SslToOf<K>,
     pub uwsgi_ssl: SslToOf<K>,
 } } }
+
+#[cfg(test)]
+mod tests {
+    use crate::nginx_version::VERSIONS;
+
+    fn error(minor: &str, http: &str) -> Option<String> {
+        crate::report::tests::checked_at(minor, &format!("events {{ }}\nhttp {{\n{http}\n}}\n")).error.map(|e| e.to_string())
+    }
+
+    #[test]
+    fn a_bad_variable_in_a_certificate_or_its_key_is_refused_at_the_end_of_http() {
+        let invalid = Some("invalid variable name in /c/t.conf:4");
+        let (bad_cert, bad_key) = ("ssl_certificate a$; ssl_certificate_key k;", "ssl_certificate c; ssl_certificate_key a$;");
+        for v in VERSIONS {
+            for pair in [bad_cert, bad_key] {
+                for (http, expected) in [
+                    (format!("server {{ listen 8443 ssl; {pair} }}"), invalid),
+                    (format!("{pair} server {{ listen 8443 ssl; }}"), invalid),
+                    (format!("server {{ listen 8080; {pair} }}"), invalid),
+                    (format!("server {{ {pair} ssl_verify_client on; }}"), invalid),
+                    (format!("server {{ {pair} }} server {{ ssl_certificate c; }}"), invalid),
+                    (format!("server {{ ssl_certificate c; }} server {{ {pair} }}"), Some("no \"ssl_certificate_key\" is defined for certificate \"c\"")),
+                    (format!("server {{ {pair} location /a {{ }} location /a {{ }} }}"), invalid),
+                    (format!("server {{ {pair} nosuch on; }}"), Some("unknown directive \"nosuch\" in /c/t.conf:3")),
+                    (format!("{pair} server {{ ssl_certificate $ssl_server_name; ssl_certificate_key $ssl_server_name; }}"), None),
+                ] {
+                    assert_eq!(error(v.minor, &http).as_deref(), expected, "{} {http}", v.minor);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ssl_on_needs_no_certificate_when_the_handshake_is_rejected() {
+        let missing = Some("no \"ssl_certificate\" is defined for the \"ssl\" directive in /c/t.conf:3");
+        for minor in ["1.19", "1.20", "1.21", "1.22", "1.23", "1.24"] {
+            for (http, expected) in [
+                ("server { ssl on; ssl_reject_handshake on; }", None),
+                ("ssl on; server { ssl_reject_handshake on; }", None),
+                ("ssl_reject_handshake on; server { ssl on; }", None),
+                ("server { ssl on; ssl_reject_handshake off; }", missing),
+                ("ssl_reject_handshake on; server { ssl on; ssl_reject_handshake off; }", missing),
+                ("server { ssl on; ssl_reject_handshake on; } server { ssl on; }", missing),
+            ] {
+                assert_eq!(error(minor, http).as_deref(), expected, "{minor} {http}");
+            }
+        }
+    }
+}

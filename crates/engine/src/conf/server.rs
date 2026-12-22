@@ -86,12 +86,13 @@ impl Builder<'_> {
             return Err(format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", cert.strip_prefix(self.prefix).unwrap_or(cert).display()));
         }
         let reads_files = self.analysis && !self.loading && !self.host.files().complete();
+        let bad_variable = ssl::bad_variable(self, l);
         let mut missing_ca = None;
-        if !l.ssl_certificate.is_empty() || l.ssl_reject_handshake {
+        if bad_variable.is_none() && (!l.ssl_certificate.is_empty() || l.ssl_reject_handshake) {
             missing_ca = ssl::verify_client_missing_ca(l.ssl_verify_client, l.ssl_client_certificate.is_some(), l.ssl_trusted_certificate.is_some());
             if let Some(e) = missing_ca.filter(|_| !reads_files) { return Err(e.into()) }
         }
-        if missing_ca.is_none() && (!l.ssl_certificate.is_empty() || l.ssl_reject_handshake) {
+        if bad_variable.is_none() && missing_ca.is_none() && (!l.ssl_certificate.is_empty() || l.ssl_reject_handshake) {
             if l.ssl_ocsp.is_some() && l.ssl_verify_client == 3 { return Err("\"ssl_ocsp\" is incompatible with \"ssl_verify_client optional_no_ca\"".into()) }
             if let Some(url) = l.ssl_ocsp_responder.as_ref().filter(|u| l.ssl_ocsp.is_some() && !u.starts_with("http://")) { return Err(format!("invalid URL prefix in OCSP responder \"{url}\" in resolver")) }
         }
@@ -102,6 +103,9 @@ impl Builder<'_> {
                 Some(e) => self.note(at, e),
                 None => self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::Tls(ssl::Load::Ciphers { list: list.clone(), protocols: l.ssl_protocols, at: at.clone() }))),
             }
+        }
+        if let Some(error) = &bad_variable {
+            self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::Tls(ssl::Load::Refused { error: error.clone() })));
         }
         if let Some(Err(e)) = l.ssl_ecdh_curve.as_deref().filter(|_| self.analysis && !self.loading && missing_ca.is_none() && (!l.ssl_certificate.is_empty() || l.ssl_reject_handshake)).map(crate::tls_names::server_curves) {
             self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::Tls(ssl::Load::Refused { error: e })));
@@ -120,7 +124,7 @@ impl Builder<'_> {
         if stapling_conflict.is_some() { options.stapling = None }
         if self.analysis && !self.loading {
             let commanded = conf_commands("ssl_conf_command", &l.ssl_conf_command, &mut { l.ssl_protocols }).and_then(|c| if self.host.files().complete() { c.loadable("ssl_conf_command") } else { Ok(c) });
-            if let Err(e) = &commanded { if strict && missing_ca.is_none() { return Err(e.clone()) } }
+            if let Err(e) = &commanded { if strict && missing_ca.is_none() && bad_variable.is_none() { return Err(e.clone()) } }
             use crate::tls_files::Kind;
             let given = |name: &str| block.iter().rfind(|d| d.name == name).map_or(at, |d| d.at.as_str()).to_string();
             let mut files = Vec::new();

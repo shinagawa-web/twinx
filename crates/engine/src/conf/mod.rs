@@ -992,6 +992,10 @@ pub fn fill(main: &[Directive], written: &[Directive], prefix: &Path, b: &mut Bu
                 let errors = main.iter().rfind(|d| d.name == "error_log").map(|d| std::ptr::from_ref(d) as usize);
                 b.block_end.clone_from(&d.end);
                 let servers = b.http(block, &d.end, errors).map_err(|e| hash_error_first(b.host, block, b.failed_at_http_end, e));
+                let bad_variable = |e: &&String| b.all_read(&[Context::Http, Context::HttpServer]) && !ssl::is_keyless(e) && crate::unknown_variable::certificate_error(block, &d.end).as_ref() == Some(*e);
+                if servers.as_ref().err().filter(bad_variable).is_some_and(|e| e.ends_with(&format!(" in {}", d.end)) && crate::check::earliest(written, e.clone()) == *e) {
+                    b.journal.push(journal::Event::End(journal::Block::Http));
+                }
                 config.servers = servers.map_err(|e| match b.raised_at_http_end.take() {
                     Some((raised, message)) if raised == e && !b.partial.contains(&Context::Http) => {
                         let mut temp = |module: &str| b.default_temp_path(module, if module == "client_body" { &[] } else { &[1, 2] }, Some(&d.end)).err();

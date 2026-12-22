@@ -1,0 +1,10 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        ssl on;
+        ssl_reject_handshake on;
+    }
+}
+'''

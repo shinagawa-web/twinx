@@ -145,7 +145,7 @@ impl Builder<'_> {
         self.later = Later::of(block);
         self.ssl_on_in_http = ssl::ssl_on(ssl::last_ssl(block));
         let servers = block.iter().enumerate().filter(|(_, d)| d.name == "server");
-        let servers: Vec<ReadServer> = servers.map(|(i, d)| { self.later.after = i; self.server(d.block.as_deref().unwrap_or_default(), &level, &d.at, &d.end).map(|s| ReadServer { at: d.at.clone(), ..s }) }).collect::<Result<_, _>>()?;
+        let servers: Vec<ReadServer> = servers.map(|(i, d)| { self.later.after = i; self.server(d.block.as_deref().unwrap_or_default(), &level, &d.at, &d.end).map(|s| ReadServer { at: d.at.clone(), ..s }) }).collect::<Result<_, _>>().map_err(|e: String| if ssl::is_keyless(&e) { crate::unknown_variable::certificate_error(block, end).unwrap_or(e) } else { e })?;
         self.later = Later::default();
         let analysis = self.analysis;
         let wrapped = self.partial.contains(&Context::Http);
@@ -153,7 +153,7 @@ impl Builder<'_> {
         let at_end = |e: String| if wrapped { e } else { format!("{e} in {end}") };
         if servers.iter().any(|s| s.level.large_header_buffers.1 < s.level.connection_pool) { self.failed_at_http_end = true; return Err(at_end("the \"large_client_header_buffers\" size must be equal to or greater than \"connection_pool_size\"".into())) }
         if let Some(e) = self.pass_ports.missing.take() { self.failed_at_http_end = true; return Err(e) }
-        ssl::ssl_on_certified(self, block, &servers)?;
+        if let Err(e) = ssl::ssl_on_certified(self, block, &servers, end) { self.failed_at_http_end = true; return Err(e) }
         if analysis {
             let mut inherited = false;
             for (s, d) in servers.iter().zip(block.iter().filter(|d| d.name == "server")) {
