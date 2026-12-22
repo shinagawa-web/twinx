@@ -117,16 +117,17 @@ pub fn start(main: &[Directive], host: &dyn Host) -> Vec<String> {
 }
 
 fn unsendable_names(main: &[Directive], host: &dyn Host) -> Vec<String> {
-    let blocks = main.iter().filter(|d| d.name == "http").flat_map(|d| d.block.iter().flatten()).filter(|d| d.name == "upstream").filter_map(|d| d.block.as_ref());
-    blocks.flat_map(|block| {
+    let blocks = |module: &'static str| main.iter().filter(move |d| d.name == module).flat_map(|d| d.block.iter().flatten()).filter(|d| d.name == "upstream").filter_map(move |d| Some((module, d.block.as_ref()?)));
+    blocks("http").chain(blocks("stream")).flat_map(|(module, block)| {
         let servers = block.iter().filter(|d| d.name == "server" && d.args.iter().skip(1).any(|a| a == "resolve"));
         let (backup, primary): (Vec<_>, Vec<_>) = servers.partition(|d| d.args[1..].iter().any(|a| a == "backup"));
-        primary.into_iter().chain(backup).filter_map(|d| unsendable_name(&d.args, host))
+        primary.into_iter().chain(backup).filter_map(move |d| unsendable_name(module, &d.args, host))
     }).collect()
 }
 
-fn unsendable_name(args: &[String], host: &dyn Host) -> Option<String> {
-    let (name, _, _) = conf::upstream::http_peer(host, args, false).ok()?.0?;
+fn unsendable_name(module: &str, args: &[String], host: &dyn Host) -> Option<String> {
+    let resolving = if module == "http" { conf::upstream::http_peer(host, args, false).ok()?.0 } else { conf::stream::stream_peer(host, args).ok()?.ok()?.1 };
+    let (name, _, _) = resolving?;
     let name = name.strip_suffix('.').unwrap_or(&name);
     let service = args[1..].iter().rev().find_map(|a| a.strip_prefix("service="));
     let query = match service {
@@ -738,6 +739,33 @@ mod tests {
             assert_eq!(start(v.minor, "on"), ["start worker processes", "start worker process <pid>"], "{}", v.minor);
         }
         assert_eq!(checked_at("1.31", "master_process off;\nevents { }\n").start.len(), 2);
+    }
+
+    #[test]
+    fn the_start_list_has_the_stream_upstream_names_no_query_can_carry_after_the_http_ones_from_1_27() {
+        let http = "http {\nresolver 127.0.0.1;\nupstream a {\nzone a 64k;\nserver h..example.com:81 resolve;\n}\n}\n";
+        let stream = "stream {\nresolver 127.0.0.1;\nupstream b {\nzone b 64k;\nserver Third..example.com:81 backup resolve;\nserver First..example.com:81 resolve;\nserver ok.example.com:81 resolve;\nserver second..example.com service=dns resolve;\n}\nserver {\nlisten 9000;\nproxy_pass b;\n}\n}\n";
+        let named = |names: &[&str]| names.iter().map(|n| format!("{n} could not be resolved (3: Host not found)")).collect::<Vec<_>>();
+        let of_http = named(&["h..example.com"]);
+        let of_stream = named(&["first..example.com", "service dns of second..example.com", "third..example.com"]);
+        let both = [of_http.clone(), of_stream.clone()].concat();
+        let start = |minor: &str, text: &str| {
+            let report = checked_at(minor, text);
+            (report.error.is_some(), report.start.into_iter().map(|s| s.message).skip(2).collect::<Vec<_>>())
+        };
+        for v in crate::nginx_version::VERSIONS {
+            for (blocks, lines) in [(stream.to_string(), &of_stream), (format!("{http}{stream}"), &both), (format!("{stream}{http}"), &both)] {
+                let two = start(v.minor, &format!("worker_processes 2;\nevents {{ }}\n{blocks}"));
+                let single = start(v.minor, &format!("master_process off;\nevents {{ }}\n{blocks}"));
+                if v.number() < (1, 27) {
+                    assert_eq!((two, single), ((true, Vec::new()), (true, Vec::new())), "{} {blocks}", v.minor);
+                    continue;
+                }
+                let worker = "start worker process <pid>".to_string();
+                let want = [vec!["start worker processes".to_string(), worker.clone()], lines.clone(), vec![worker]].concat();
+                assert_eq!((two, single), ((false, want), (false, lines.clone())), "{} {blocks}", v.minor);
+            }
+        }
     }
 
     struct Occupied<'a>(&'a Mem, &'a [u16]);
