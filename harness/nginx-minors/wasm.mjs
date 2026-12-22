@@ -21,12 +21,14 @@ for (const path of paths) {
   const timed = path.replace(/\.json$/, ".mtime");
   const lines = existsSync(timed) ? readFileSync(timed, "utf8").split("\n").filter(Boolean) : [];
   const mtimes = Object.fromEntries(lines.map((line) => line.split("\t")).map(([file, seconds]) => [file, Number(seconds)]));
+  const called = path.replace(/\.json$/, ".hostname");
+  const hostname = existsSync(called) ? readFileSync(called, "utf8") : null;
   if (command === "explain") {
     for (const kind of ["request", "connect"]) {
       for (let i = 0; ; i++) {
         const asked = path.replace(/\.json$/, `.${kind}${i}.json`);
         if (!existsSync(asked)) break;
-        console.log(`${asked}\t${JSON.stringify(engine.explain(files, conf, JSON.parse(readFileSync(asked, "utf8")), minor, { mtimes }))}`);
+        console.log(`${asked}\t${JSON.stringify(engine.explain(files, conf, JSON.parse(readFileSync(asked, "utf8")), minor, { mtimes, hostname }))}`);
       }
     }
     continue;
@@ -37,5 +39,5 @@ for (const path of paths) {
   const taken = existsSync(held) ? readFileSync(held, "utf8").split("\n").filter(Boolean).map(Number) : [];
   const missing = path.replace(/\.json$/, ".unresolved");
   const unresolved = existsSync(missing) ? readFileSync(missing, "utf8").split("\n").filter(Boolean) : [];
-  console.log(`${path}\t${JSON.stringify(engine.check(files, conf, minor, true, { mtimes, bpf: false, taken, unresolved, control_api: controlled(path.replace(/\.json$/, `.${minor}.args`)), globals }))}`);
+  console.log(`${path}\t${JSON.stringify(engine.check(files, conf, minor, true, { mtimes, bpf: false, taken, unresolved, hostname, control_api: controlled(path.replace(/\.json$/, `.${minor}.args`)), globals }))}`);
 }

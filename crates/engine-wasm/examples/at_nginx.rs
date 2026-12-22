@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use twinx_engine::nginx_version::VERSIONS;
-use twinx_engine_wasm::{at_nginx, check_failed, check_json_hosted, explain_failed, explain_json_timed, Machine};
+use twinx_engine_wasm::{at_nginx, check_failed, check_json_hosted, explain_failed, explain_json_hosted, Machine};
 
 const CONTAINER: &str = "bpf=no";
 
@@ -36,7 +36,8 @@ fn main() -> ExitCode {
                 let globals = fs::read_to_string(Path::new(path).with_extension("globals")).unwrap_or_default();
                 let Some(taken) = taken(&Path::new(path).with_extension("taken")) else { return ExitCode::FAILURE };
                 let unresolved = fs::read_to_string(Path::new(path).with_extension("unresolved")).unwrap_or_default().lines().map(String::from).collect();
-                let machine = Machine { control_api: machine.control_api || controlled, taken, unresolved, globals, ..machine.clone() };
+                let hostname = fs::read_to_string(Path::new(path).with_extension("hostname")).ok();
+                let machine = Machine { control_api: machine.control_api || controlled, taken, unresolved, hostname, globals, ..machine.clone() };
                 println!("{path}\t{}", at_nginx(Some(&args[1]), check_failed, || check_json_hosted(&files, &conf, true, mtimes, machine)));
             }
             ExitCode::SUCCESS
@@ -44,9 +45,10 @@ fn main() -> ExitCode {
         Some("explain") if args.len() > 4 => {
             let Some(files) = read(&args[3]) else { return ExitCode::FAILURE };
             let Some(mtimes) = mtimes(&Path::new(&args[3]).with_extension("mtime")) else { return ExitCode::FAILURE };
+            let hostname = fs::read_to_string(Path::new(&args[3]).with_extension("hostname")).ok();
             for path in &args[4..] {
                 let Some(request) = read(path) else { return ExitCode::FAILURE };
-                println!("{path}\t{}", at_nginx(Some(&args[1]), explain_failed, || explain_json_timed(&files, &args[2], &request, mtimes.clone())));
+                println!("{path}\t{}", at_nginx(Some(&args[1]), explain_failed, || explain_json_hosted(&files, &args[2], &request, mtimes.clone(), hostname.clone())));
             }
             ExitCode::SUCCESS
         }

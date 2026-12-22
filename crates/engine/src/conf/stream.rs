@@ -397,13 +397,14 @@ pub fn stream_level_plain(host: &dyn Host, p: &mut StreamLevel, d: &Directive, m
             for n in &d.args {
                 if let Some(e) = crate::server_name::invalid(n) { return Err(at(e)) }
                 if n.contains('/') { obsolete.push(format!("server name \"{n}\" has suspicious symbols in {}", d.at)) }
-                if p.server_name.is_empty() && p.names.is_empty() && p.name_regexes.is_empty() { p.server_name = n.strip_prefix('.').unwrap_or(n).to_string() }
+                let named = crate::server_name::host_named(host, n);
+                if p.server_name.is_empty() && p.names.is_empty() && p.name_regexes.is_empty() { p.server_name = named.strip_prefix('.').unwrap_or(&named).to_string() }
                 if let Some(re) = n.strip_prefix('~') {
                     if re.is_empty() { return Err(at(format!("empty regex in server name \"{n}\""))) }
                     p.name_regexes.push(Regex::new(re, true).map_err(at)?);
                     continue
                 }
-                p.names.push(n.to_ascii_lowercase());
+                p.names.push(named.to_ascii_lowercase());
             }
         }
         "ssl_preread" => p.preread = flag(d).map_err(at)?,
@@ -869,7 +870,7 @@ impl Builder<'_> {
             }
             if before("1.27") && !inner.iter().any(|e| ["proxy_pass", "return", "pass"].contains(&e.name.as_str())) { unhandled.get_or_insert(&d.at); }
             defaults.extend(plain.defaults.iter().map(|a| (a.clone(), false)).chain(plain.udp_defaults.iter().map(|a| (a.clone(), true))));
-            let names = inner.iter().filter(|e| e.name == "server_name").flat_map(|e| &e.args).filter_map(|n| crate::server_name::server_name(n).ok()).flatten().collect();
+            let names = inner.iter().filter(|e| e.name == "server_name").flat_map(|e| &e.args).filter_map(|n| crate::server_name::server_name(&crate::server_name::host_named(self.host, n)).ok()).flatten().collect();
             let mut written = all_written(inner, "listen");
             written.extend(last_written([block, inner], "ssl_preread"));
             written.extend(["proxy_pass", "pass", "return"].into_iter().flat_map(|name| all_written(inner, name)));

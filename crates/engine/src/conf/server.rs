@@ -1,5 +1,6 @@
 use super::*;
 use crate::nginx_version::since;
+use crate::server_name::host_named;
 
 impl Builder<'_> {
     pub fn server(&mut self, block: &[Directive], parent: &ReadLevel, at: &str, end: &str) -> Result<ReadServer, String> {
@@ -59,9 +60,9 @@ impl Builder<'_> {
                     if since("1.23") { self.obsolete.append(&mut redefined) }
                 }
                 "server_name" => {
-                    if s.names.is_empty() { s.name = d.args[0].strip_prefix('.').unwrap_or(&d.args[0]).into(); }
+                    if s.names.is_empty() { let first = host_named(self.host, &d.args[0]); s.name = first.strip_prefix('.').unwrap_or(&first).into(); }
                     for n in &d.args {
-                        let found = server_name(n);
+                        let found = server_name(&host_named(self.host, n));
                         if n.contains('/') && !found.as_ref().is_err_and(|e| e.ends_with("is invalid")) { self.obsolete.push(format!("server name \"{n}\" has suspicious symbols in {}", d.at)) }
                         if found.as_ref().is_err_and(|e| e.starts_with("invalid server name or wildcard")) { continue }
                         let found = found.map_err(|e| crate::units::at(d, e))?;

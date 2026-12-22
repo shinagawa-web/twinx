@@ -21,6 +21,7 @@ LOGGED = re.compile(r"\[(emerg|error|warn|notice)\] (?:\d+#\d+: )?(.*?)(?: in (/
 RETURN = re.compile(r'return\s+200\s+"([^"]*)"')
 NGINX_LOOP = (
     'for d in /cases/*/; do '
+    '[ "$(cat "${d}hostname" 2>/dev/null)" = "$2" ] || continue; '
     'if [ -d "${d}root" ]; then cp -r --preserve=timestamps "${d}root/." /; fi; '
     'g=$(cat "${d}globals" 2>/dev/null); '
     'nginx -t -c "${d}nginx.conf" $(cat "${d}args-$1" 2>/dev/null) ${g:+-g "$g"} >> "${d}nginx-$1.out" 2>&1; '
@@ -115,7 +116,7 @@ REPEATED = re.compile(r".* could not be resolved \(3: Host not found\)")
 HOST_INPUTS = "ulimit -Sn; nproc; id -u"
 RLIMIT = re.compile(r"getrlimit\(RLIMIT_NOFILE\): (\d+):")
 NGINX_VERSION = "nginx -V 2>&1; ldd \"$(command -v nginx)\" 2>&1 | grep -i -e pcre -e libc.so; dpkg-query -W libpcre2-8-0 libpcre3 2>&1; getent ahosts localhost 2>&1"
-CASE_KEYS = {"args", "binary", "conf", "connect", "differs", "docroot", "files", "globals", "gzip", "mtime", "reason", "request", "taken", "unresolved"}
+CASE_KEYS = {"args", "binary", "conf", "connect", "differs", "docroot", "files", "globals", "gzip", "hostname", "mtime", "reason", "request", "taken", "unresolved"}
 HOST_NAME = re.compile(r"[\w.-]+")
 ARGUMENT = re.compile(r"[\w./:-]+")
 REQUEST_KEYS = {"method", "path", "host", "headers", "bare", "version", "unix", "sni", "resumed_hostname", "differs", "reason"}
@@ -126,6 +127,8 @@ MODULE_HEADERS = 'for f in /etc/nginx/modules/*.so /usr/lib/nginx/modules/*.so; 
 SUBNET = "172.30.0.0/24"
 ADDR = "172.30.0.10"
 CLIENT = "172.30.0.1"
+NAMED_ADDR = "172.30.0.{}"
+NAMED_FROM = 100
 SHARDS = 4
 VARIABLE = re.compile(r"\$(?:\{(\w+)\}|([1-9])|(\w+))")
 
@@ -246,6 +249,8 @@ def load(path):
         sys.exit(f"{path.name}: taken must be a list of the TCP ports another process holds, on a case without request or connect")
     if "unresolved" in data and not (isinstance(data["unresolved"], list) and data["unresolved"] and all(isinstance(n, str) and HOST_NAME.fullmatch(n) for n in data["unresolved"]) and "request" not in data and "connect" not in data):
         sys.exit(f"{path.name}: unresolved must be a list of the host names that do not resolve, on a case without request or connect")
+    if "hostname" in data and not (isinstance(data["hostname"], str) and HOST_NAME.fullmatch(data["hostname"]) and ADDR not in data["conf"] and all(c.get("address") == ADDR for c in data.get("connect", []))):
+        sys.exit(f"{path.name}: hostname must be the host name of the nginx container, on a case without {ADDR} in conf and with that address in each connect")
     for name in [*data.get("files", {}), *data.get("binary", {}), *data.get("gzip", {})]:
         if not name.startswith("/") or name in CERTS:
             sys.exit(f"{path.name}: file {name} must be an absolute path other than {sorted(CERTS)}")
@@ -313,6 +318,11 @@ def write_taken(work, name, data):
 def write_unresolved(work, name, data):
     if "unresolved" in data:
         (work / f"{name}.unresolved").write_text("".join(f"{n}\n" for n in data["unresolved"]))
+
+
+def write_hostname(work, name, data):
+    if "hostname" in data:
+        (work / f"{name}.hostname").write_text(data["hostname"])
 
 
 def case_files(name, data, certs):
@@ -878,6 +888,9 @@ def main():
         write_globals(work, name, data)
         write_taken(work, name, data)
         write_unresolved(work, name, data)
+        write_hostname(work, name, data)
+        if "hostname" in data:
+            (d / "hostname").write_text(data["hostname"])
         if "taken" in data:
             (d / "taken").write_text("".join(f"{p}\n" for p in data["taken"]))
         if "globals" in data:
@@ -887,6 +900,7 @@ def main():
             (work / f"{name}.request{i}.json").write_text(request_json(name, r, docroot_files(data.get("docroot", {}))))
         for i, c in enumerate(data.get("connect", [])):
             (work / f"{name}.connect{i}.json").write_text(connect_json(c))
+    hostnames = sorted({data["hostname"] for data in cases.values() if "hostname" in data})
     failures = []
     beyond = []
     start_diffs = {}
@@ -898,22 +912,29 @@ def main():
         cid = subprocess.run(["docker", "run", "-d", "--rm", "--network", NETWORK, "--ip", ADDR, "-v", f"{root}:/cases", "-v", f"{work / 'certs'}:/certs:ro", image, "sleep", "3600"],
                              check=True, capture_output=True, text=True).stdout.strip()
         helpers = []
+        named = {}
         try:
+            for i, hostname in enumerate(hostnames):
+                at = NAMED_ADDR.format(NAMED_FROM + i)
+                named[hostname] = (subprocess.run(["docker", "run", "-d", "--rm", "--network", NETWORK, "--ip", at, "--hostname", hostname, "-v", f"{root}:/cases", "-v", f"{work / 'certs'}:/certs:ro", image, "sleep", "3600"],
+                                                  check=True, capture_output=True, text=True).stdout.strip(), at)
             for _ in range(SHARDS - 1):
                 helpers.append(subprocess.run(["docker", "run", "-d", "--rm", "--network", NETWORK, "-v", f"{root}:/cases", "-v", f"{work / 'certs'}:/certs:ro", image, "sleep", "3600"],
                                               check=True, capture_output=True, text=True).stdout.strip())
-            ip = ADDR
             built = subprocess.run(["docker", "exec", cid, "sh", "-c", NGINX_VERSION], capture_output=True, text=True).stdout
             print(f"== nginx -V at {minor} ({image})\n{built.rstrip()}")
             if any(r.get("version") == "3" for data in cases.values() for r in data.get("request", [])):
-                print(f"== udp at {minor}: runner to {ip}:9999 {'reaches the container' if udp_reaches(cid, ip) else 'does not reach the container'}")
-            subprocess.run(["docker", "exec", cid, "sh", "-c", NGINX_LOOP, "sh", minor], check=True)
+                print(f"== udp at {minor}: runner to {ADDR}:9999 {'reaches the container' if udp_reaches(cid, ADDR) else 'does not reach the container'}")
+            subprocess.run(["docker", "exec", cid, "sh", "-c", NGINX_LOOP, "sh", minor, ""], check=True)
+            for hostname, (c, _) in named.items():
+                subprocess.run(["docker", "exec", c, "sh", "-c", NGINX_LOOP, "sh", minor, hostname], check=True)
             starting = [n for n in cases if (root / n / f"nginx-{minor}.rc").read_text().strip() == "0"]
             shards = [[n for n in starting if ADDR in cases[n]["conf"]]] + [[] for _ in range(SHARDS - 1)]
-            for n in (n for n in starting if ADDR not in cases[n]["conf"]):
+            for n in (n for n in starting if ADDR not in cases[n]["conf"] and "hostname" not in cases[n]):
                 min(shards, key=len).append(n)
+            shards += [[n for n in starting if cases[n].get("hostname") == hostname] for hostname in named]
             runs = [subprocess.Popen(["docker", "exec", c, "sh", "-c", START_LOOP, "sh", minor] + [f"/cases/{n}/" for n in shard])
-                    for c, shard in zip([cid] + helpers, shards)]
+                    for c, shard in zip([cid, *helpers, *(c for c, _ in named.values())], shards)]
             for run in runs:
                 if run.wait():
                     raise subprocess.CalledProcessError(run.returncode, run.args[:4])
@@ -986,7 +1007,8 @@ def main():
                     failures.append(f"{name} at {minor} ({image}): nginx -t refuses, {'requests' if requests else 'connects'} not sent")
                     continue
                 conf = f"/cases/{name}/nginx.conf"
-                subprocess.run(["docker", "exec", cid, "sh", "-c", f'rm -f /cases/{name}/*.sock; if [ -d /cases/{name}/root ]; then cp -r --preserve=timestamps /cases/{name}/root/. /; fi; nginx -c {conf} $(cat /cases/{name}/args-{minor} 2>/dev/null)'], check=True)
+                own, ip = named.get(data.get("hostname"), (cid, ADDR))
+                subprocess.run(["docker", "exec", own, "sh", "-c", f'rm -f /cases/{name}/*.sock; if [ -d /cases/{name}/root ]; then cp -r --preserve=timestamps /cases/{name}/root/. /; fi; nginx -c {conf} $(cat /cases/{name}/args-{minor} 2>/dev/null)'], check=True)
                 port = 8080 if requests else connects[0]["port"]
                 if not wait_port(ip, True, port):
                     failures.append(f"{name} at {minor} ({image}): nginx did not listen on {port}")
@@ -997,6 +1019,8 @@ def main():
                 explained = [json.loads(line.split("\t", 1)[1]) for line in out.splitlines()]
                 asked = [(request_label(name, i, r), r) for i, r in enumerate(requests)] + [(connect_label(name, i, c), c) for i, c in enumerate(connects)]
                 for (label, r), answer in zip(asked, explained):
+                    if "scheme" in r and "hostname" in data:
+                        r = {**r, "address": ip}
                     got = send_mail(r) if r.get("scheme") == "mail" else send_connect(r) if "scheme" in r else send_h3(ip, r) if r.get("version") == "3" else send_h2(ip, r) if r.get("version") == "2" else send(ip, request_bytes(r), root / name / r["unix"] if "unix" in r else None, r.get("sni"), r.get("resumed_hostname"))
                     said = mail_answer(answer, data["conf"]) if r.get("scheme") == "mail" else connect_answer(answer, data["conf"]) if "scheme" in r else twinx_answer(answer, data["conf"], r)
                     why = got != said
@@ -1006,10 +1030,10 @@ def main():
                     elif expected and not why:
                         failures.append(f"{label} at {minor} ({image}): nginx and twinx agree now; remove {minor} from differs")
                     print(f"{'DIFF' if why else 'same'}{' (expected: ' + r.get('reason', '') + ')' if why and expected else ''}  {minor}  {label}  nginx {got}  twinx {said}")
-                subprocess.run(["docker", "exec", cid, "nginx", "-c", conf, "-s", "stop"], check=True, capture_output=True)
+                subprocess.run(["docker", "exec", own, "nginx", "-c", conf, "-s", "stop"], check=True, capture_output=True)
                 wait_port(ip, False, port)
         finally:
-            subprocess.run(["docker", "rm", "-f", cid, *helpers], capture_output=True)
+            subprocess.run(["docker", "rm", "-f", cid, *helpers, *(c for c, _ in named.values())], capture_output=True)
     if beyond:
         print("\nDifferences beyond accept, refuse and the first message" + ("" if strict else " (reported, not failing; --strict fails on them)"))
         for kind in ("line", "message", "warnings"):

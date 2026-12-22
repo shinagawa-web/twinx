@@ -47,10 +47,10 @@ fn hash_bucket(host: &dyn Host, d: Option<&Directive>, default: u64) -> Result<u
     Ok(d.map(hash_number).transpose()?.unwrap_or(default).div_ceil(line) * line)
 }
 
-pub fn block_server_names(d: &Directive) -> Vec<String> {
+pub fn block_server_names(host: &dyn Host, d: &Directive) -> Vec<String> {
     let given: Vec<&Directive> = d.block.iter().flatten().filter(|d| d.name == "server_name").collect();
     if given.is_empty() { return vec![String::new()] }
-    given.iter().flat_map(|d| &d.args).filter(|n| !n.starts_with('~')).map(|n| n.to_ascii_lowercase()).collect()
+    given.iter().flat_map(|d| &d.args).filter(|n| !n.starts_with('~')).map(|n| crate::server_name::host_named(host, n).to_ascii_lowercase()).collect()
 }
 
 pub fn server_names_hash(host: &dyn Host, block: &[Directive], names: &[Vec<String>], sockets: &[Vec<(Socket, bool)>]) -> Result<Vec<String>, String> {
@@ -213,7 +213,7 @@ pub fn level_hashes(host: &dyn Host, block: &[Directive], end: Option<&str>) -> 
     for phase in 0..3 {
         let mut http = Http { types: types(block), headers: headers.clone(), set_given: set_given.is_some(), built: [false; 3], cache_built: false };
         for d in block.iter().filter(|d| d.name == "server") {
-            let names = block_server_names(d);
+            let names = block_server_names(host, d);
             let around = http.headers.clone();
             walk(host, end, phase, d.block.as_deref().unwrap_or_default(), sizes, Some(&names), &names, &mut http, &around, (cache, false), &mut out)?;
         }

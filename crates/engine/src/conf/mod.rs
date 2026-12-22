@@ -1009,7 +1009,7 @@ pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut
                 config.warnings.extend(missing_cache_keys(block, &d.end));
                 variables_hash(b.host, block, false, &mut config.warnings)?;
                 if !b.notes.borrow().refused() { config.conflicts.extend(conflicting_names(b.host, block, &sockets)?) }
-                let names: Vec<Vec<String>> = block.iter().filter(|d| d.name == "server").map(block_server_names).collect();
+                let names: Vec<Vec<String>> = block.iter().filter(|d| d.name == "server").map(|d| block_server_names(b.host, d)).collect();
                 config.warnings.extend(server_names_hash(b.host, block, &names, &sockets)?);
                 config.advice.extend(dropped_arrays(block));
                 config.advice.extend(proxy_pass_slashes(block));

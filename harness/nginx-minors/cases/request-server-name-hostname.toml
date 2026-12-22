@@ -1,0 +1,33 @@
+hostname = "Web1.Example"
+conf = """
+events { }
+http {
+    server { listen 8080; server_name other; return 200 "first"; }
+    server {
+        listen 8080;
+        server_name $HOSTNAME;
+        location / { return 200 "[$server_name]"; }
+        location /to { return 301 http://$server_name/x; }
+    }
+}
+"""
+
+[[request]]
+path = "/"
+host = "web1.example"
+
+[[request]]
+path = "/"
+host = "WEB1.example"
+
+[[request]]
+path = "/to"
+host = "web1.example"
+
+[[request]]
+path = "/"
+host = "$hostname"
+
+[[request]]
+path = "/"
+host = "nosuch.example"

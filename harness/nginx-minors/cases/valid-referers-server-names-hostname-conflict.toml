@@ -1,0 +1,7 @@
+hostname = "Web1.Example"
+conf = """
+events { }
+http {
+    server { listen 8080; server_name $hostname; valid_referers server_names web1.example; return 200 "a"; }
+}
+"""
