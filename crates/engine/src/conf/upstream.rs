@@ -3,8 +3,8 @@ use super::*;
 pub fn peer(host: &dyn Host, args: &[String], analysis: bool) -> Result<Peer, String> {
     if let Some(e) = crate::addr::unix_error(&args[0], false) { return Err(format!("{e} in upstream \"{}\"", args[0])) }
     let name = host_port(&args[0], 80).and_then(|(name, port)| Some((unresolved(host, name, analysis)?, port)));
-    let addr = match (unix_url(&args[0]), name) {
-        (Some((path, _)), _) => Addr::Unix(Path::new(path).into()),
+    let addr = match (unix_path(&args[0]), name) {
+        (Some(path), _) => Addr::Unix(Path::new(path).into()),
         (None, Some((name, port))) => Addr::Name(name.into(), port),
         (None, None) if args[0].rsplit_once(':').is_some_and(|(h, p)| (!h.contains(':') || h.ends_with(']')) && !p.parse::<u16>().is_ok_and(|p| p > 0)) => return Err(format!("invalid port in upstream \"{}\"", args[0])),
         (None, None) => listen(host, &args[0]).map_err(|_| format!("host not found in upstream \"{}\"", args[0]))?.into(),
@@ -221,4 +221,30 @@ pub fn http_upstream(host: &dyn Host, d: &Directive, notes: &mut crate::config::
     upstream.sticky = block.iter().filter(|st| st.name == "sticky").map(|st| (st.args.clone(), st.at.clone())).collect();
     upstream.hash = block.iter().filter(|h| h.name == "hash").map(|h| (h.args.clone(), h.at.clone(), balancing.is_some_and(|b| std::ptr::eq(b, h)))).collect();
     Ok(upstream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conf::tests::{Literals, at_minor};
+    use crate::nginx_version::with;
+
+    #[test]
+    fn a_unix_server_keeps_its_whole_path() {
+        let args = |line: &str| line.split(' ').map(String::from).collect::<Vec<_>>();
+        let http = |line: &str| http_peer(&Literals, &args(line), false).map(|(_, p)| (p.addr, p.name.to_string()));
+        let stream = |line: &str| stream::stream_peer(&Literals, &args(line)).map(|r| r.map(|(p, _)| (p.addr, p.name)));
+        for (line, path) in [
+            ("unix:/run/app:1.sock", "/run/app:1.sock"),
+            ("unix:/run/app:/uri", "/run/app:/uri"),
+            ("unix:/run/app: weight=2", "/run/app:"),
+            ("unix:/run/app.sock", "/run/app.sock"),
+        ] {
+            let name = line.split(' ').next().unwrap();
+            for minor in ["1.26", "1.31"] {
+                assert_eq!(with(at_minor(minor), || http(line)), Ok((Addr::Unix(Path::new(path).into()), name.into())), "{line} at {minor}");
+                assert_eq!(with(at_minor(minor), || stream(line)), Ok(Ok((Socket::Unix(Path::new(path).into()), name.into()))), "stream {line} at {minor}");
+            }
+        }
+    }
 }
