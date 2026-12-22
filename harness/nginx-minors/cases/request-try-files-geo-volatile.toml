@@ -34,6 +34,9 @@ http {
 }
 '''
 
+[docroot]
+"/srv/www/file" = "file"
+
 [[request]]
 path = "/s/abcdef"
 
