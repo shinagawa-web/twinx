@@ -44,6 +44,7 @@ accepts   the port to ask how many connections the upstreams accepted.
 body      what h2load posts, when not 64 KB.
 backend   a program of perf/lib and its arguments, started for the scenarios that name it: it
           prints "ready" once it listens.
+workers   worker_processes of the servers, and the CPUs they get, when not 1; the load gets the others.
 host      in the URL and SNI, when not 127.0.0.1.
 """
 

@@ -3,8 +3,8 @@
     python3 /perf/bench.py --twinx /twinx/twinx --tag v0.4.0 --out /results/v0.4.0.json [--group tls] [--scenario <name>]... [--quick]
         [--kept-nginx /kept/nginx.json] [--profile]
 
-The servers run the same configuration, pinned to the machine's first CPU;
-wrk, the slow clients and the upstreams run on the others.
+The servers run the same configuration, pinned to the machine's first CPU, or to as many as
+the scenario has workers; wrk, the slow clients and the upstreams run on the others.
 Each scenario in scenarios.py is there for one feature. Its servers are started for it alone,
 again for each round, with only the configuration it needs, and each one's answer is checked before any
 load: nginx's against what the scenario expects, twinx's against nginx's. It is
@@ -138,12 +138,19 @@ http {{
 """
 
 
-def cpus():
-    """One CPU for the servers, the others this process may use for the load.
+def cpus(mine, workers=1):
+    """A CPU for each worker of the servers, the others of mine for the load."""
+    return mine[:workers], mine[workers:] or mine
 
-    twinx serves from one worker, so a second CPU would go to nginx alone."""
-    mine = sorted(os.sched_getaffinity(0))
-    return mine[:1], mine[1:] or mine
+
+def pin_all(cpu):
+    """Moves every process there is, the upstreams among them, to cpu."""
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            for thread in os.listdir(f"/proc/{pid}/task"):
+                os.sched_setaffinity(int(thread), cpu)
+        except (FileNotFoundError, ProcessLookupError):
+            pass
 
 
 def cpu_list(cs):
@@ -742,7 +749,8 @@ def main():
         return k
 
     rounds, seconds, warmup = (1, 2, 1) if args.quick else (5, 3, 1)
-    server_cpu, load_cpu = cpus()
+    mine = sorted(os.sched_getaffinity(0))
+    server_cpu, load_cpu = cpus(mine)
     os.sched_setaffinity(0, load_cpu)
 
     wanted = [q for q in SCENARIOS if args.group in (None, q["group"])
@@ -918,6 +926,8 @@ def main():
     profiles = f"{os.path.dirname(os.path.abspath(args.out))}/profile"
     scenarios = []
     for q in wanted:
+        server_cpu, load_cpu = cpus(mine, q.get("workers", 1))
+        pin_all(load_cpu)
         with open(f"{WORK}/body", "wb") as f:
             f.write(q.get("body", "p" * POST_SIZE).encode())
         sc = {k: v for k, v in q.items() if k != "files"}
@@ -1010,7 +1020,7 @@ def main():
         "servers": names,
         "labels": {"nginx": "nginx", "twinx": args.twinx_label or args.tag},
         "date": time.strftime("%Y-%m-%d", time.gmtime()),
-        "machine": {"arch": platform.machine(), "cpu": model, "server_cpus": server_cpu, "load_cpus": load_cpu},
+        "machine": {"arch": platform.machine(), "cpu": model, "server_cpus": cpus(mine)[0], "load_cpus": cpus(mine)[1]},
         "nginx": nginx_version,
         "rounds": rounds, "seconds": seconds,
         "restarts": restarts,
