@@ -796,7 +796,18 @@ fn accept_in(main: &[Directive], prefix: &Path, host: &dyn Host, mut notes: Vec<
     }
     let accepted = match journal::check(journal, error, host, &mut notes, &mut config.warnings, tls) {
         Ok(()) => Ok(Accepted { config, passes, stream, stream_maps, mail }),
-        Err(error) => {
+        Err(mut error) => {
+            let partial = notes.iter().any(|n| matches!(n.kind, NoteKind::Partial { .. }));
+            if !partial && let Some(key) = xslt::host_key(main, &error) {
+                let mut taken = crate::config::Notes::taking();
+                for n in std::mem::take(&mut notes) { taken.push(n) }
+                let (earlier, rest) = key.refused_before(main, taken);
+                notes = rest;
+                error = match earlier {
+                    Some(e) => crate::check::earliest(main, e),
+                    None => key.or_earlier(main, crate::check::earliest(main, String::new())),
+                };
+            }
             config.warnings.append(&mut obsolete);
             Err(Refused { error, warnings: config.warnings })
         }

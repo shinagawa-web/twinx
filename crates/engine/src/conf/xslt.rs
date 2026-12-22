@@ -88,6 +88,15 @@ fn places<'a>(block: &'a [Directive], out: &mut Vec<(&'a str, &'a str)>) {
     for d in block { out.push((&d.name, &d.at)); places(d.block.as_deref().unwrap_or_default(), out) }
 }
 
+pub fn host_key(main: &[Directive], error: &str) -> Option<Missing> {
+    if !error.starts_with("open() \"") && !error.contains("\" zero key size in ") { return None }
+    let http = main.iter().position(|d| d.name == "http")?;
+    let mut all = Vec::new();
+    places(main, &mut all);
+    let index = all.iter().position(|(name, at)| *name == "quic_host_key" && error.strip_suffix(at).is_some_and(|e| e.ends_with(" in ")))?;
+    Some(Missing { http: count(&main[..http]), index, error: error.to_string() })
+}
+
 impl Missing {
     fn after(&self, main: &[Directive], error: &str) -> bool {
         let Some((message, at)) = error.rsplit_once(" in ") else { return false };
