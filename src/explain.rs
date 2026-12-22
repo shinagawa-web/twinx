@@ -431,7 +431,7 @@ fn multiplexed<'a>(chosen: &Chosen<'a>, length: usize) -> Result<(&'a ReadServer
     let (server, asked) = (chosen.server, chosen.asked.clone());
     let mut r = crate::http::unread(server.name.clone(), crate::unix::of(chosen.on), length);
     (r.method, r.uri, r.target, r.line, r.headers, r.host) = (asked.method, asked.uri, asked.target, asked.line, asked.headers, asked.host);
-    let captures = asked.vars.into_iter().filter_map(|(n, v)| match v { Value::Known(v) => Some((n, crate::vars::text(&v))), _ => None });
+    let captures = asked.vars.into_inner().into_iter().filter_map(|(n, v)| match v { Value::Known(v) => Some((n, crate::vars::text(&v))), _ => None });
     crate::http::name_captures(&mut r, captures.collect());
     let found = crate::http::relocated(server, &r).map_err(|_| 500u16)?;
     Ok((server, found, r))
