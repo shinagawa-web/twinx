@@ -7,9 +7,9 @@ use std::time::Instant;
 use chrono::{DateTime, Local};
 
 use twinx_engine::pattern::{BytesCaptures, BytesRegex, Captures, Failed, Regex};
-pub use twinx_engine::vars::{bytes, plain, text, Names, Part, Template, Var};
+pub use twinx_engine::vars::{bytes, decode_base64, plain, text, Names, Part, Template, Var};
 #[cfg(test)]
-pub use twinx_engine::vars::{add_set, add_user, builtin_in, changeable, decode_base64, nginx_has};
+pub use twinx_engine::vars::{add_set, add_user, builtin_in, changeable, nginx_has};
 
 #[derive(Debug, Default)]
 pub struct Shared {
