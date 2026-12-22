@@ -483,19 +483,8 @@ pub fn stream_server(host: &dyn Host, d: &Directive, defaults: &HashSet<(Socket,
             Some(socket) => vec![socket],
             None => listen_addr(host, &e.args[0], analysis, 0).map_err(|m| crate::units::at(e, m))?.into_iter().map(Socket::from).collect(),
         };
-        let allowed: Vec<&str> = ["udp", "bind", "backlog=", "rcvbuf=", "sndbuf=", "ipv6only=", "reuseport", "ssl", "so_keepalive=", "proxy_protocol"].into_iter()
-            .chain(since("1.21").then_some("fastopen="))
-            .chain(since("1.25").then_some(["default_server", "accept_filter=", "deferred"]).into_iter().flatten())
-            .chain(since("1.29").then_some("multipath"))
-            .collect();
-        let params = listening(&e.args[1..], &e.at, &allowed)?;
+        let params = stream_listening(&e.args[1..], &e.at)?;
         let has = |w: &str| e.args[1..].iter().any(|a| a == w);
-        let clashes = if since("1.25") {
-            vec![("fastopen", params.opts.fastopen.is_some()), ("backlog", params.backlog.is_some()), ("deferred", params.opts.deferred), ("multipath", params.opts.multipath), ("ssl", has("ssl")), ("so_keepalive", params.opts.keepalive.is_some()), ("proxy_protocol", has("proxy_protocol"))]
-        } else {
-            vec![("backlog", params.backlog.is_some()), ("ssl", has("ssl")), ("so_keepalive", params.opts.keepalive.is_some()), ("proxy_protocol", has("proxy_protocol")), ("fastopen", params.opts.fastopen.is_some())]
-        };
-        if let Some((p, _)) = clashes.iter().find(|c| udp && c.1) { return Err(format!("\"listen\" directive \"{p}\" parameter is incompatible with \"udp\" in {}", e.at)) }
         for a in e.args[1..].iter().filter(|a| a.starts_with("accept_filter=")) { ignored.push(format!("accept filters \"{a}\" are not supported on this platform, ignored in {}", e.at)) }
         for addr in addrs {
             if params != Listening::default() { if udp { server.udp_sockets.push((addr.clone(), params)) } else { server.sockets.push((addr.clone(), params)) } }

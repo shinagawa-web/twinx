@@ -899,3 +899,47 @@ ssl off;
     assert_eq!(said(&read[0].written), ["t.conf:8 listen 127.0.0.1:143", "t.conf:4 ssl on", "t.conf:3 auth_http 127.0.0.1:9000"]);
     assert_eq!(said(&read[1].written), ["t.conf:11 listen 127.0.0.1:110", "t.conf:3 auth_http 127.0.0.1:9000"]);
 }
+
+#[test]
+fn an_invalid_listen_parameter_before_an_unknown_directive_is_refused_first() {
+    use crate::nginx_version::with;
+    let error = |minor: &str, block: &str, lines: &[&str]| {
+        let text = format!("events {{ }}\n{block} {{ server {{\n{}\n}} }}\n", lines.join("\n"));
+        with(at_minor(minor), || crate::report::check(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals)).error.map(|e| e.to_string())
+    };
+    let rows = [
+        ("http", "listen 8443 quic;", "ssl_reject_handshake on;", "invalid parameter \"quic\""),
+        ("http", "listen 8080 bogus;", "http2 on;", "invalid parameter \"bogus\""),
+        ("http", "listen 8080 multipath;", "ssl_reject_handshake on;", "invalid parameter \"multipath\""),
+        ("http", "listen 8080 backlog=x bogus;", "ssl_reject_handshake on;", "invalid backlog \"backlog=x\""),
+        ("http", "listen 8080 so_keepalive=x;", "ssl_reject_handshake on;", "invalid so_keepalive value: \"x\""),
+        ("http", "listen 99999 bogus;", "ssl_reject_handshake on;", "invalid port in \"99999\" of the \"listen\" directive"),
+        ("http", "listen 8080 bogus;", "nosuch on;", "invalid parameter \"bogus\""),
+        ("stream", "listen 8080 bogus;", "ssl_alpn h2;", "the invalid \"bogus\" parameter"),
+        ("stream", "listen 8080 udp ssl;", "ssl_alpn h2;", "\"listen\" directive \"ssl\" parameter is incompatible with \"udp\""),
+        ("mail", "listen 8080 bogus;", "max_errors 3;", "the invalid \"bogus\" parameter"),
+    ];
+    for (block, listen, unknown, refusal) in rows {
+        let name = unknown.split(' ').next().unwrap();
+        assert_eq!(error("1.18", block, &[listen, unknown]), Some(format!("{refusal} in t.conf:3")), "{listen} {unknown}");
+        assert_eq!(error("1.18", block, &[unknown, listen]), Some(format!("unknown directive \"{name}\" in t.conf:3")), "{unknown} {listen}");
+    }
+    assert_eq!(error("1.18", "http", &["listen 8080 bogus;", "}", "server {", "ssl_reject_handshake on;"]), Some("invalid parameter \"bogus\" in t.conf:3".into()));
+    assert_eq!(error("1.18", "http", &["listen 8080;", "ssl_reject_handshake on;"]), Some("unknown directive \"ssl_reject_handshake\" in t.conf:4".into()));
+    assert_eq!(error("1.18", "http", &["listen 8443 quic; ssl_reject_handshake on;"]), Some("invalid parameter \"quic\" in t.conf:3".into()));
+    assert_eq!(error("1.30", "http", &["nosuch on;", "listen 8080 bogus;"]), Some("unknown directive \"nosuch\" in t.conf:3".into()));
+    assert_eq!(error("1.30", "http", &["listen 8080 backlog=x bogus;"]), Some("invalid backlog \"backlog=x\" in t.conf:3".into()));
+}
+
+#[test]
+fn a_map_hash_error_is_ordered_with_the_refusals_around_it() {
+    let error = |text: String| crate::report::check(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals).error.map(|e| e.to_string());
+    let map = format!("map $uri $m {{\n/{} 1;\n}}", "a".repeat(100));
+    let hash = Some("could not build map_hash, you should increase map_hash_bucket_size: 64".to_string());
+    let listen = Some("invalid parameter \"bogus\" in t.conf:4".to_string());
+    assert_eq!(error(format!("events {{ }}\nhttp {{\n{map}\nserver {{\nkeepalive_requests x;\n}}\n}}\n")), hash);
+    assert_eq!(error(format!("events {{ }}\nhttp {{\n{map}\nserver {{\nlisten 8080 bogus;\n}}\n}}\n")), hash);
+    assert_eq!(error(format!("events {{ }}\nhttp {{\n{map}\n}}\nstream {{\nserver {{\nlisten 8080 bogus;\n}}\n}}\n")), hash);
+    assert_eq!(error(format!("events {{ }}\nhttp {{\nserver {{ listen 8080;\n}}\n{map}\nserver {{\nlisten 8081 bogus;\n}}\n}}\n")), hash);
+    assert_eq!(error(format!("events {{ }}\nhttp {{\nserver {{\nlisten 8080 bogus;\n}}\n{map}\n}}\n")), listen);
+}

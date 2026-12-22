@@ -6,6 +6,10 @@ impl Protocol {
         Some(match name { "imap" => Protocol::Imap, "pop3" => Protocol::Pop3, "smtp" => Protocol::Smtp, _ => return None })
     }
 
+    pub fn name(self) -> &'static str {
+        match self { Protocol::Imap => "imap", Protocol::Pop3 => "pop3", Protocol::Smtp => "smtp" }
+    }
+
     pub fn by_port(port: u16) -> Option<Protocol> {
         Some(match port { 143 | 993 => Protocol::Imap, 110 | 995 => Protocol::Pop3, 25 | 465 | 587 => Protocol::Smtp, _ => return None })
     }

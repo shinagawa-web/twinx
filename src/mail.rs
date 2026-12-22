@@ -530,7 +530,7 @@ fn cert_reply(protocol: Protocol, no_cert: bool) -> &'static [u8] {
 }
 
 fn auth_request(server: &Server, a: &AuthHttp, c: &Credentials, (salt, attempt, client): (&str, u32, &Client), ssl: Option<&crate::tls::Session>, smtp: Option<&Smtp>) -> Vec<u8> {
-    let protocol = match server.protocol { Protocol::Imap => "imap", Protocol::Pop3 => "pop3", Protocol::Smtp => "smtp" };
+    let protocol = server.protocol.name();
     let salt = if ["cram-md5", "apop"].contains(&c.method) { format!("Auth-Salt: {salt}\r\n") } else { String::new() };
     let host = if server.protocol == Protocol::Smtp { format!("Client-Host: {}\r\n", client.host) } else { String::new() };
     let proxied = client.proxied.as_ref().and_then(|p| p.src.zip(p.dst)).map_or_else(String::new, |(src, dst)| format!(

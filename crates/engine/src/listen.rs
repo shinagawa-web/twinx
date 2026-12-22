@@ -1,7 +1,10 @@
 use core::net::{IpAddr, SocketAddr};
 
 use crate::addr::{Socket, host_port, name_stand_in, socket_addrs, stand_in, unix_error, url_error};
+use crate::config::Directive;
 use crate::host::Host;
+use crate::nginx_directives::Context;
+use crate::nginx_version::{before, since};
 use crate::units::{atoi, seconds, size};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -21,9 +24,6 @@ pub struct Listening {
     pub opts: SockOpts,
 }
 
-pub const LISTEN_WORDS: &[&str] = &["default_server", "default", "ssl", "http2", "quic", "proxy_protocol", "deferred", "bind", "reuseport", "multipath"];
-pub const LISTEN_VALUES: &[&str] = &["fastopen", "backlog", "rcvbuf", "sndbuf", "accept_filter", "ipv6only", "so_keepalive"];
-
 pub const LISTEN_BACKLOG: i32 = 511;
 
 pub fn so_keepalive(value: &str, earlier: Option<(bool, [u32; 3])>) -> Option<(bool, [u32; 3])> {
@@ -40,26 +40,26 @@ pub fn so_keepalive(value: &str, earlier: Option<(bool, [u32; 3])>) -> Option<(b
 }
 
 fn invalid_parameter(a: &str, at: &str) -> String {
-    if crate::nginx_version::before("1.25") { format!("the invalid \"{a}\" parameter in {at}") } else { format!("invalid parameter \"{a}\" in {at}") }
+    if before("1.25") { format!("the invalid \"{a}\" parameter in {at}") } else { format!("invalid parameter \"{a}\" in {at}") }
 }
 
-pub fn listening(args: &[String], at: &str, allowed: &[&str]) -> Result<Listening, String> {
+fn listening(args: &[String], at: &str, allowed: &[&str], invalid_parameter: fn(&str, &str) -> String) -> Result<Listening, (usize, String)> {
     let mut l = Listening::default();
-    for a in args {
+    for (i, a) in args.iter().enumerate() {
         let (name, value) = a.split_once('=').map_or((a.as_str(), None), |(n, v)| (n, Some(v)));
         let key = if value.is_some() { format!("{name}=") } else { name.to_string() };
-        if !allowed.contains(&key.as_str()) { return Err(invalid_parameter(a, at)) }
-        let invalid = || format!("invalid {name} \"{a}\" in {at}");
+        if !allowed.contains(&key.as_str()) { return Err((i, invalid_parameter(a, at))) }
+        let invalid = || (i, format!("invalid {name} \"{a}\" in {at}"));
         match (name, value) {
             ("backlog", Some(v)) => l.backlog = Some(v.parse::<i32>().ok().filter(|n| *n != 0 && atoi(v)).ok_or_else(invalid)?),
             ("rcvbuf", Some(v)) => l.buffers[0] = Some(size(v).map_err(|_| invalid())?),
             ("sndbuf", Some(v)) => l.buffers[1] = Some(size(v).map_err(|_| invalid())?),
             ("fastopen", Some(v)) => l.opts.fastopen = Some(v.parse::<i64>().ok().filter(|_| atoi(v)).ok_or_else(invalid)? as i32),
-            ("so_keepalive", Some(v)) => l.opts.keepalive = Some(so_keepalive(v, l.opts.keepalive).ok_or_else(|| format!("invalid so_keepalive value: \"{v}\" in {at}"))?),
+            ("so_keepalive", Some(v)) => l.opts.keepalive = Some(so_keepalive(v, l.opts.keepalive).ok_or_else(|| (i, format!("invalid so_keepalive value: \"{v}\" in {at}")))?),
             ("ipv6only", Some("on")) => l.ipv6only_off = false,
             ("ipv6only", Some("off")) => l.ipv6only_off = true,
-            ("ipv6only", Some(v)) if v.starts_with('o') => return Err(format!("invalid ipv6only flags \"{v}\" in {at}")),
-            ("ipv6only", Some(_)) => return Err(invalid_parameter(a, at)),
+            ("ipv6only", Some(v)) if v.starts_with('o') => return Err((i, format!("invalid ipv6only flags \"{v}\" in {at}"))),
+            ("ipv6only", Some(_)) => return Err((i, invalid_parameter(a, at))),
             ("deferred", None) => l.opts.deferred = true,
             ("multipath", None) => l.opts.multipath = true,
             ("reuseport", None) => l.reuseport = true,
@@ -67,6 +67,51 @@ pub fn listening(args: &[String], at: &str, allowed: &[&str]) -> Result<Listenin
         }
     }
     Ok(l)
+}
+
+pub fn http_listening(args: &[String], at: &str) -> Result<Listening, (usize, String)> {
+    let allowed: Vec<&str> = ["default_server", "default", "ssl", "http2", "proxy_protocol", "deferred", "bind", "reuseport", "fastopen=", "backlog=", "rcvbuf=", "sndbuf=", "accept_filter=", "ipv6only=", "so_keepalive="].into_iter()
+        .chain(before("1.19").then_some("spdy"))
+        .chain(since("1.25").then_some("quic"))
+        .chain(since("1.29").then_some("multipath"))
+        .collect();
+    listening(args, at, &allowed, |a, at| format!("invalid parameter \"{a}\" in {at}"))
+}
+
+pub fn stream_listening(args: &[String], at: &str) -> Result<Listening, String> {
+    let allowed: Vec<&str> = ["udp", "bind", "backlog=", "rcvbuf=", "sndbuf=", "ipv6only=", "reuseport", "ssl", "so_keepalive=", "proxy_protocol"].into_iter()
+        .chain(since("1.21").then_some("fastopen="))
+        .chain(since("1.25").then_some(["default_server", "accept_filter=", "deferred"]).into_iter().flatten())
+        .chain(since("1.29").then_some("multipath"))
+        .collect();
+    let params = listening(args, at, &allowed, invalid_parameter).map_err(|(_, e)| e)?;
+    let has = |w: &str| args.iter().any(|a| a == w);
+    let clashes = if since("1.25") {
+        vec![("fastopen", params.opts.fastopen.is_some()), ("backlog", params.backlog.is_some()), ("deferred", params.opts.deferred), ("multipath", params.opts.multipath), ("ssl", has("ssl")), ("so_keepalive", params.opts.keepalive.is_some()), ("proxy_protocol", has("proxy_protocol"))]
+    } else {
+        vec![("backlog", params.backlog.is_some()), ("ssl", has("ssl")), ("so_keepalive", params.opts.keepalive.is_some()), ("proxy_protocol", has("proxy_protocol")), ("fastopen", params.opts.fastopen.is_some())]
+    };
+    if let Some((p, _)) = clashes.iter().find(|c| has("udp") && c.1) { return Err(format!("\"listen\" directive \"{p}\" parameter is incompatible with \"udp\" in {at}")) }
+    Ok(params)
+}
+
+pub fn mail_listening(args: &[String], at: &str) -> Result<Listening, String> {
+    let allowed: Vec<&str> = ["bind", "ssl", "backlog=", "rcvbuf=", "sndbuf=", "ipv6only=", "so_keepalive="].into_iter()
+        .chain(since("1.19").then_some("proxy_protocol"))
+        .chain(since("1.29").then_some("multipath"))
+        .collect();
+    listening(args, at, &allowed, invalid_parameter).map_err(|(_, e)| e)
+}
+
+pub fn listen_refusal(d: &Directive, ctx: Context) -> Option<String> {
+    let (addr, params) = d.args.split_first().filter(|_| d.name == "listen")?;
+    let read = match ctx {
+        Context::HttpServer => |args: &[String], at: &str| http_listening(args, at).map_err(|(_, e)| e),
+        Context::StreamServer => stream_listening,
+        Context::MailServer => mail_listening,
+        _ => return None,
+    };
+    listen_url(addr).map_err(|e| crate::units::at(d, e)).and_then(|()| read(params, &d.at)).err()
 }
 
 pub fn listen_ports(host: &dyn Host, arg: &str, analysis: bool) -> Result<Vec<Socket>, String> {

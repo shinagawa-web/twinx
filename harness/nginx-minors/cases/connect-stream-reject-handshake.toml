@@ -2,7 +2,7 @@ conf = '''
 events { }
 stream {
     server {
-        listen 8080 ssl;
+        listen 8080 ssl default_server;
         ssl_reject_handshake on;
         return default;
     }
