@@ -49,6 +49,24 @@ for d in "$@"; do
   log="${d}start-$m.log"
   rm -f "$log" "${d}"*.sock
   if [ -d "${d}root" ]; then cp -r --preserve=timestamps "${d}root/." /; fi
+  holder=
+  if [ -f "${d}taken" ]; then
+    rm -f "${d}held"
+    perl -MIO::Socket::INET -e '
+      my $held = shift;
+      my @s = map { IO::Socket::INET->new(LocalAddr => "0.0.0.0", LocalPort => $_, Listen => 1, ReuseAddr => 1) or die "port $_: $!\n" } @ARGV;
+      open my $f, ">", $held or die "$held: $!\n";
+      close $f;
+      sleep;
+    ' "${d}held" $(cat "${d}taken") &
+    holder=$!
+    i=0
+    while [ ! -e "${d}held" ]; do
+      kill -0 $holder 2>/dev/null && [ $i -lt 100 ] || { echo "$d: could not hold the port" >&2; exit 1; }
+      sleep 0.05
+      i=$((i + 1))
+    done
+  fi
   g=$(cat "${d}globals" 2>/dev/null)
   nginx -c "${d}nginx.conf" $(cat "${d}args-$m" 2>/dev/null) -g "$g error_log $log notice;" >> "${d}start-$m.out" 2>&1 &
   launcher=$!
@@ -77,23 +95,27 @@ for d in "$@"; do
   i=0
   while alive && [ $i -lt 100 ]; do sleep 0.05; i=$((i + 1)); done
   wait $launcher 2>/dev/null || :
+  if [ -n "$holder" ]; then kill $holder; wait $holder 2>/dev/null || :; fi
 done
 '''
 STAMP = re.compile(r"^(?:\d{4}/\d\d/\d\d \d\d:\d\d:\d\d|nginx:) (\[\w+\]) (?:\d+#\d+: )?")
 STARTED = re.compile(r"\bstart [a-z ]+ (\d+)$")
 STOP = ("signal process started", "signal 15 (SIGTERM) received")
 LOUD = ("warn", "error", "crit", "alert", "emerg")
-MODELLED_NOTICES = re.compile(r'using the "[^"]*" event method|nginx/1\.\d+\.\d+|start worker processes|start (?:worker|cache manager|cache loader) process <pid>|sched_setaffinity\(\): using cpu #\d+')
+MODELLED_NOTICES = re.compile(r'using the "[^"]*" event method|nginx/1\.\d+\.\d+|try again to bind\(\) after 500ms|start worker processes|start (?:worker|cache manager|cache loader) process <pid>|sched_setaffinity\(\): using cpu #\d+')
 MACHINE_DEPENDENT = {
     "resolver send() failed": re.compile(r"send\(\) failed \(\d+: [^)]*\) while resolving, resolver: "),
     "resolver recv() failed": re.compile(r"recv\(\) failed \(\d+: [^)]*\) while resolving, resolver: "),
     "worker_cpu_affinity mask count": re.compile(r'the number of "worker_processes" is not equal to the number of "worker_cpu_affinity" masks'),
+    "listen socket option refused": re.compile(r"setsockopt\((?:SO_RCVBUF|SO_SNDBUF|SO_KEEPALIVE|TCP_KEEPIDLE|TCP_KEEPINTVL|TCP_KEEPCNT|SO_SETFIB|TCP_FASTOPEN|TCP_NODELAY|SO_ACCEPTFILTER|TCP_DEFER_ACCEPT)(?:, [^)]*)?\) (?:for )?.+ failed, ignored"),
+    "listen backlog refused": re.compile(r"listen\(\) to .+, backlog -?\d+ failed, ignored"),
+    "quic listen socket option refused": re.compile(r"setsockopt\((?:IP_RECVDSTADDR|IP_PKTINFO|IPV6_RECVPKTINFO|IP_MTU_DISCOVER|IP_DONTFRAG|IPV6_MTU_DISCOVER|IPV6_DONTFRAG)\) for .+ failed, ignored"),
 }
 REPEATED = re.compile(r".* could not be resolved \(3: Host not found\)")
 HOST_INPUTS = "ulimit -Sn; nproc; id -u"
 RLIMIT = re.compile(r"getrlimit\(RLIMIT_NOFILE\): (\d+):")
 NGINX_VERSION = "nginx -V 2>&1; ldd \"$(command -v nginx)\" 2>&1 | grep -i -e pcre -e libc.so; dpkg-query -W libpcre2-8-0 libpcre3 2>&1; getent ahosts localhost 2>&1"
-CASE_KEYS = {"args", "binary", "conf", "connect", "differs", "docroot", "files", "globals", "gzip", "mtime", "reason", "request"}
+CASE_KEYS = {"args", "binary", "conf", "connect", "differs", "docroot", "files", "globals", "gzip", "mtime", "reason", "request", "taken"}
 ARGUMENT = re.compile(r"[\w./:-]+")
 REQUEST_KEYS = {"method", "path", "host", "headers", "bare", "version", "unix", "sni", "resumed_hostname", "differs", "reason"}
 CONNECT_KEYS = {"scheme", "address", "port", "tls", "preread", "sni", "send", "differs", "reason"}
@@ -218,6 +240,8 @@ def load(path):
             sys.exit(f"{path.name}: args {minor} must map a minor to a list of nginx arguments, each made of letters, digits and _ . / : -")
     if "globals" in data and not (isinstance(data["globals"], str) and data["globals"].strip() and "request" not in data and "connect" not in data):
         sys.exit(f"{path.name}: globals must be the non-empty text for nginx -g, on a case without request or connect")
+    if "taken" in data and not (isinstance(data["taken"], list) and data["taken"] and all(type(p) is int and 0 < p < 65536 for p in data["taken"]) and "request" not in data and "connect" not in data):
+        sys.exit(f"{path.name}: taken must be a list of the TCP ports another process holds, on a case without request or connect")
     for name in [*data.get("files", {}), *data.get("binary", {}), *data.get("gzip", {})]:
         if not name.startswith("/") or name in CERTS:
             sys.exit(f"{path.name}: file {name} must be an absolute path other than {sorted(CERTS)}")
@@ -275,6 +299,11 @@ def write_args(work, name, data):
 def write_globals(work, name, data):
     if "globals" in data:
         (work / f"{name}.globals").write_text(data["globals"])
+
+
+def write_taken(work, name, data):
+    if "taken" in data:
+        (work / f"{name}.taken").write_text("".join(f"{p}\n" for p in data["taken"]))
 
 
 def case_files(name, data, certs):
@@ -838,6 +867,9 @@ def main():
             (d / f"args-{minor}").write_text("".join(f"{a}\n" for a in given))
         write_args(work, name, data)
         write_globals(work, name, data)
+        write_taken(work, name, data)
+        if "taken" in data:
+            (d / "taken").write_text("".join(f"{p}\n" for p in data["taken"]))
         if "globals" in data:
             (d / "globals").write_text(data["globals"])
         (work / f"{name}.json").write_text(json.dumps(files))

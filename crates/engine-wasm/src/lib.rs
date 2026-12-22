@@ -29,6 +29,7 @@ export interface CheckHost {
   mtimes?: Record<string, number> | null;
   control_api?: boolean | null;
   bpf?: boolean | null;
+  taken?: number[] | null;
   globals?: string | null;
 }
 
@@ -216,7 +217,7 @@ const READ_COST: usize = 64;
 
 const IMAGE_PREFIX: &str = "/etc/nginx";
 
-const NOT_HOST: &str = "host must be an object with perhaps mtimes, an object that maps paths to whole seconds since 1970, control_api and bpf, each true or false, and globals, the text given to nginx -g";
+const NOT_HOST: &str = "host must be an object with perhaps mtimes, an object that maps paths to whole seconds since 1970, control_api and bpf, each true or false, taken, an array of port numbers, and globals, the text given to nginx -g";
 
 const NOT_FILES: &str = "files must be an object that maps paths to text or bytes";
 
@@ -317,11 +318,12 @@ pub struct Machine {
     pub arch: Option<String>,
     pub control_api: bool,
     pub bpf: bool,
+    pub taken: Vec<u16>,
     pub globals: String,
 }
 
 impl Default for Machine {
-    fn default() -> Self { Machine { open_files: None, cpus: 1, root: true, arch: None, control_api: false, bpf: true, globals: String::new() } }
+    fn default() -> Self { Machine { open_files: None, cpus: 1, root: true, arch: None, control_api: false, bpf: true, taken: Vec::new(), globals: String::new() } }
 }
 
 impl Machine {
@@ -352,6 +354,7 @@ impl Host for Hosted<'_> {
     fn open_files(&self) -> Option<u64> { self.1.open_files }
     fn control_api(&self) -> bool { self.1.control_api }
     fn bpf(&self) -> bool { self.1.bpf }
+    fn taken(&self) -> &[u16] { &self.1.taken }
     fn root(&self) -> bool { self.1.root }
     fn cpus(&self) -> usize { self.1.cpus }
     fn page_size(&self) -> u64 { Page(self.0).page_size() }
@@ -458,8 +461,9 @@ pub fn read_host(json: &str) -> Option<(BTreeMap<String, i64>, Machine)> {
     let mut r = Reader { s: json.chars().collect(), i: 0 };
     let (mut out, mut machine) = (BTreeMap::new(), Machine::default());
     r.object(|r, k| match k.as_str() {
-        "control_api" | "bpf" if r.null().is_some() => Some(()),
+        "control_api" | "bpf" | "taken" if r.null().is_some() => Some(()),
         "bpf" => { machine.bpf = r.boolean()?; Some(()) }
+        "taken" => { machine.taken = r.ports()?; Some(()) }
         "control_api" => { machine.control_api = r.boolean()?; Some(()) }
         "globals" if r.null().is_some() => Some(()),
         "globals" => { machine.globals = r.string()?; Some(()) }
@@ -601,6 +605,23 @@ impl Reader {
         let text: String = self.s[self.i..].iter().take_while(|c| c.is_ascii_digit() || **c == '-').collect();
         self.i += text.len();
         text.parse().ok()
+    }
+
+    fn ports(&mut self) -> Option<Vec<u16>> {
+        let mut out = Vec::new();
+        self.eat('[')?;
+        self.skip_ws();
+        if self.eat(']').is_none() {
+            loop {
+                self.skip_ws();
+                out.push(self.number()?);
+                self.skip_ws();
+                if self.eat(',').is_some() { continue; }
+                self.eat(']')?;
+                break;
+            }
+        }
+        Some(out)
     }
 
     fn strings(&mut self) -> Option<Vec<String>> {
@@ -1100,7 +1121,7 @@ mod tests {
     #[test]
     fn host_inputs_are_read_as_key_value_pairs() {
         assert_eq!(Machine::parse(""), Ok(Machine::default()));
-        assert_eq!(Machine::parse("open_files=20000,cpus=4,root=no"), Ok(Machine { open_files: Some(20000), cpus: 4, root: false, arch: None, control_api: false, bpf: true, globals: String::new() }));
+        assert_eq!(Machine::parse("open_files=20000,cpus=4,root=no"), Ok(Machine { open_files: Some(20000), cpus: 4, root: false, arch: None, control_api: false, bpf: true, taken: Vec::new(), globals: String::new() }));
         assert_eq!(Machine::parse("arch=aarch64").map(|m| m.arch), Ok(Some("aarch64".into())));
         assert!(Machine::parse("arch=").is_err() && Machine::parse("arch=a/b").is_err());
         assert!(Machine::parse("cpus=0").is_err());
@@ -1149,6 +1170,17 @@ mod tests {
         assert_eq!(Machine::parse("bpf=no").map(|m| m.bpf), Ok(false));
         assert_eq!(Machine::parse("bpf=no,bpf=yes"), Ok(Machine::default()));
         assert!(Machine::parse("bpf=0").is_err());
+    }
+
+    #[test]
+    fn a_host_with_a_taken_port_stops_the_start_list_at_the_bind() {
+        let files = r#"{"m":"events { }\nhttp { server { listen 8080; } }\n"}"#;
+        let stops = |host: &str| check_json_given(files, "m", true, host).contains("still could not bind()");
+        for host in [r#"{"taken":[8080]}"#, r#"{"taken":[ 80 , 8080 ]}"#] { assert!(stops(host), "{host}") }
+        for host in ["{}", r#"{"taken":null}"#, r#"{"taken":[]}"#, r#"{"taken":[8081]}"#] { assert!(!stops(host), "{host}") }
+        for bad in ["8080", "[65536]", "[-1]", "[\"8080\"]", "[8080,]", "[8080"] {
+            assert_eq!(check_json_given(files, "m", true, &format!("{{\"taken\":{bad}}}")), check_failed(NOT_HOST.into()), "{bad}");
+        }
     }
 
     #[test]

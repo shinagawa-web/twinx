@@ -31,5 +31,7 @@ for (const path of paths) {
   const mtimes = Object.fromEntries(lines.map((line) => line.split("\t")).map(([file, seconds]) => [file, Number(seconds)]));
   const given = path.replace(/\.json$/, ".globals");
   const globals = existsSync(given) ? readFileSync(given, "utf8") : null;
-  console.log(`${path}\t${JSON.stringify(engine.check(files, conf, minor, true, { mtimes, bpf: false, control_api: controlled(path.replace(/\.json$/, `.${minor}.args`)), globals }))}`);
+  const held = path.replace(/\.json$/, ".taken");
+  const taken = existsSync(held) ? readFileSync(held, "utf8").split("\n").filter(Boolean).map(Number) : [];
+  console.log(`${path}\t${JSON.stringify(engine.check(files, conf, minor, true, { mtimes, bpf: false, taken, control_api: controlled(path.replace(/\.json$/, `.${minor}.args`)), globals }))}`);
 }

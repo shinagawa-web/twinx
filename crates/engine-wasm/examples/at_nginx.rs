@@ -34,7 +34,8 @@ fn main() -> ExitCode {
                 let Some(mtimes) = mtimes(&Path::new(path).with_extension("mtime")) else { return ExitCode::FAILURE };
                 let Some(controlled) = controlled(&Path::new(path).with_extension(format!("{}.args", args[1]))) else { return ExitCode::FAILURE };
                 let globals = fs::read_to_string(Path::new(path).with_extension("globals")).unwrap_or_default();
-                let machine = Machine { control_api: machine.control_api || controlled, globals, ..machine.clone() };
+                let Some(taken) = taken(&Path::new(path).with_extension("taken")) else { return ExitCode::FAILURE };
+                let machine = Machine { control_api: machine.control_api || controlled, taken, globals, ..machine.clone() };
                 println!("{path}\t{}", at_nginx(Some(&args[1]), check_failed, || check_json_hosted(&files, &conf, true, mtimes, machine)));
             }
             ExitCode::SUCCESS
@@ -58,6 +59,12 @@ fn mtimes(path: &Path) -> Option<BTreeMap<String, i64>> {
     let Ok(text) = fs::read_to_string(path) else { return Some(BTreeMap::new()) };
     text.lines().map(|line| line.split_once('\t').and_then(|(file, secs)| Some((file.to_string(), secs.parse().ok()?)))).collect::<Option<_>>()
         .or_else(|| { eprintln!("at_nginx: {}: each line must be a path, a tab and seconds", path.display()); None })
+}
+
+fn taken(path: &Path) -> Option<Vec<u16>> {
+    let Ok(text) = fs::read_to_string(path) else { return Some(Vec::new()) };
+    text.lines().map(|line| line.parse().ok()).collect::<Option<_>>()
+        .or_else(|| { eprintln!("at_nginx: {}: each line must be a port", path.display()); None })
 }
 
 fn controlled(path: &Path) -> Option<bool> {

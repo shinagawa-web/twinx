@@ -766,7 +766,7 @@ fn open_file_limit(main: &[Directive], host: &dyn Host, accepted: Result<Accepte
 
 fn checked(main: &[Directive], host: &dyn Host, (accepted, notes): (Result<Accepted, Refused>, Vec<crate::config::Note>)) -> (Result<Checked, Refused>, Vec<crate::config::Note>) {
     (accepted.map(|a| {
-        let unbound = unbound::bind_failures(main, &a);
+        let unbound = unbound::bind_failures(main, &a, host.taken());
         let stopped = if unbound.is_empty() { quic::bpf_failure(&a.config, host) } else { unbound };
         let ReadConfig { ignored, warnings, conflicts, advice, .. } = a.config;
         Checked { ignored, warnings, conflicts, advice, stopped }
