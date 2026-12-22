@@ -784,3 +784,26 @@ fn stream_realip_and_access_warn_of_low_address_bits_at_every_minor() {
         assert_eq!(found, [low("10.20.0.1/16", 3), low("192.168.2.1/24", 5), low("2001:db8::1/64", 6)], "{minor}");
     }
 }
+
+#[test]
+fn logs_without_arguments_are_refused_at_every_level() {
+    let levels = [
+        ("events { }\n", "", true, false),
+        ("events { }\nhttp {\n", "}\n", true, true),
+        ("events { }\nhttp {\nserver {\n", "}\n}\n", true, true),
+        ("events { }\nhttp {\nserver {\nlocation / {\n", "}\n}\n}\n", true, true),
+        ("events { }\nhttp {\nserver {\nlocation / {\nif ($host) {\n", "}\n}\n}\n}\n", false, true),
+        ("events { }\nhttp {\nserver {\nlocation / {\nlimit_except GET {\n", "}\n}\n}\n}\n", false, true),
+        ("events { }\nstream {\n", "}\n", true, true),
+        ("events { }\nstream {\nserver {\n", "}\n}\n", true, true),
+        ("events { }\nmail {\n", "}\n", true, false),
+        ("events { }\nmail {\nserver {\n", "}\n}\n", true, false),
+    ];
+    for (open, close, error_log, access_log) in levels {
+        for (name, allowed) in [("error_log", error_log), ("access_log", access_log)] {
+            let line = open.lines().count() + 1;
+            let want = if allowed { format!("invalid number of arguments in \"{name}\" directive in t.conf:{line}") } else { format!("\"{name}\" directive is not allowed here in t.conf:{line}") };
+            assert_eq!(checked_alone(&format!("{open}{name} ;\n{close}")).0.err(), Some(want), "{open}{name}");
+        }
+    }
+}

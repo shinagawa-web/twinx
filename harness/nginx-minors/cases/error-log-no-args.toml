@@ -1,0 +1,9 @@
+conf = '''
+error_log ;
+events { }
+http {
+    server {
+        listen 8080;
+    }
+}
+'''

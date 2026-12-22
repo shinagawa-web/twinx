@@ -737,8 +737,8 @@ pub fn check_loading(main: &[Directive], prefix: &Path, host: &dyn Host, notes: 
 }
 
 fn open_file_limit(main: &[Directive], host: &dyn Host, accepted: Result<Accepted, Refused>) -> Result<Accepted, Refused> {
-    let logged = main.iter().filter(|d| d.name == "error_log").any(|d| log_level(&d.args, &d.at).is_ok_and(|l| l.is_some_and(|l| l <= 3)));
     accepted.map(|mut a| {
+        let logged = main.iter().filter(|d| d.name == "error_log").any(|d| log_level(&d.args, &d.at).is_ok_and(|l| l.is_some_and(|l| l <= 3)));
         let limit = host.open_files().filter(|_| logged);
         a.config.conflicts.extend(limit.and_then(|limit| analysis::open_files(a.config.connections, a.config.rlimit_nofile, limit)).map(|w| (String::new(), w)));
         a
