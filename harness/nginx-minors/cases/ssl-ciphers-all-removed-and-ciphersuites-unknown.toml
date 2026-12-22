@@ -1,0 +1,18 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        ssl_conf_command Ciphersuites TLS_AES_128_GCM_SHA256:foo;
+    }
+    server {
+        listen 8444 ssl;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        ssl_protocols TLSv1.2 TLSv1.3;
+        ssl_ciphers ALL:!ALL;
+    }
+}
+'''

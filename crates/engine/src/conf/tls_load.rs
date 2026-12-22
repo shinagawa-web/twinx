@@ -142,7 +142,7 @@ pub fn planned<V>(load: &ClientLoad, certificate: impl FnOnce() -> Result<(), St
     let early = crate::nginx_version::before("1.21");
     if early { certificates()? }
     let suites = match load.ciphers.as_deref().map(crate::tls_names::ciphers).transpose() {
-        Err(e) if replaced && e.ends_with("is not implemented by twinx") => None,
+        Err(e) if (replaced || load.analyzing) && e.ends_with("is not implemented by twinx") => None,
         suites => suites.map_err(|e| e.replace("\"ssl_ciphers\"", &format!("\"{module}_ssl_ciphers\"")))?,
     };
     if !early { certificates()? }

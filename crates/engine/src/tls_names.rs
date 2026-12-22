@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use crate::conf::bitmask::bitmask_at;
 use crate::config::Directive;
+use crate::openssl_ciphers::known;
 
 pub const SUITES: &[u16] = &[0x1302, 0x1301, 0x1303, 0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8];
 
@@ -33,20 +34,6 @@ const CURVES: &[(u16, &str)] = &[
 const CIPHER_ALIASES: &[(&str, u8)] = &[
     ("ALL", 0x3f), ("HIGH", 0x3f), ("ECDH", 0x3f), ("ECDHE", 0x3f), ("EECDH", 0x3f), ("kECDHE", 0x3f), ("kEECDH", 0x3f), ("TLSv1.2", 0x3f),
     ("aRSA", 0x2a), ("aECDSA", 0x15), ("ECDSA", 0x15), ("AES", 0x33), ("AESGCM", 0x33), ("AES256", 0x03), ("AES128", 0x30), ("CHACHA20", 0x0c), ("FIPS", 0x33),
-    ("aNULL", 0), ("eNULL", 0), ("NULL", 0), ("COMPLEMENTOFALL", 0), ("COMPLEMENTOFDEFAULT", 0), ("ADH", 0), ("AECDH", 0),
-    ("MD5", 0), ("SHA1", 0), ("SHA", 0), ("SHA256", 0), ("SHA384", 0),
-    ("CAMELLIA", 0), ("CAMELLIA128", 0), ("CAMELLIA256", 0), ("ARIA", 0), ("ARIAGCM", 0), ("ARIA128", 0), ("ARIA256", 0), ("AESCCM", 0), ("AESCCM8", 0),
-    ("MEDIUM", 0), ("SSLv3", 0), ("TLSv1", 0), ("TLSv1.0", 0),
-    ("RSA", 0), ("kRSA", 0), ("DH", 0), ("DHE", 0), ("EDH", 0), ("kDHE", 0), ("kEDH", 0), ("DSS", 0), ("aDSS", 0),
-    ("PSK", 0), ("kPSK", 0), ("aPSK", 0), ("kRSAPSK", 0), ("kECDHEPSK", 0), ("kDHEPSK", 0), ("SRP", 0), ("kSRP", 0), ("aSRP", 0),
-];
-
-const OTHER_CIPHER_NAMES: &[&str] = &[
-    "CAMELLIA128-SHA", "CAMELLIA256-SHA", "CAMELLIA128-SHA256", "CAMELLIA256-SHA256",
-    "ECDHE-ECDSA-CAMELLIA128-SHA256", "ECDHE-ECDSA-CAMELLIA256-SHA384", "ECDHE-RSA-CAMELLIA128-SHA256", "ECDHE-RSA-CAMELLIA256-SHA384",
-    "ARIA128-GCM-SHA256", "ARIA256-GCM-SHA384", "ECDHE-ECDSA-ARIA128-GCM-SHA256", "ECDHE-ECDSA-ARIA256-GCM-SHA384",
-    "ECDHE-ARIA128-GCM-SHA256", "ECDHE-ARIA256-GCM-SHA384", "DHE-RSA-ARIA128-GCM-SHA256", "DHE-RSA-ARIA256-GCM-SHA384",
-    "AES128-CCM8", "AES256-CCM8", "ECDHE-ECDSA-AES128-CCM8", "ECDHE-ECDSA-AES256-CCM8", "DHE-RSA-AES128-CCM8", "DHE-RSA-AES256-CCM8",
 ];
 
 pub fn cipher(id: u16) -> String {
@@ -70,14 +57,14 @@ pub fn ciphers(list: &str) -> Result<Vec<u16>, String> {
 }
 
 fn tls12_ciphers(list: &str) -> Result<Result<Vec<u16>, String>, String> {
+    if let Some(queue) = crate::openssl_ciphers::refused(list) { return Err(format!("SSL_CTX_set_cipher_list(\"{list}\") failed (SSL: {queue})")) }
     let refuse = || format!("\"ssl_ciphers\" value \"{list}\" is not implemented by twinx");
     let mut order: Vec<(usize, bool)> = (0..TLS12.len()).map(|i| (i, false)).collect();
-    let named = |part: &str| CIPHERS.iter().any(|c| c.1 == part && !tls13(c.0) && !part.ends_with("_SCSV")) || OTHER_CIPHER_NAMES.contains(&part);
-    let dhe = |part: &str| ["DH", "DHE", "EDH", "kDHE", "kEDH"].contains(&part) || (named(part) && part.starts_with("DHE-"));
+    let dhe = |part: &str| ["DH", "DHE", "EDH", "kDHE", "kEDH"].contains(&part) || (part.starts_with("DHE-") && known(part));
     let mut only_dhe: Option<bool> = None;
-    let (rest, mut known) = match list.strip_prefix("DEFAULT") {
-        Some(rest) => { order.iter_mut().for_each(|e| e.1 = true); (rest.strip_prefix(':').unwrap_or(rest), true) }
-        None => (list, false),
+    let rest = match list.strip_prefix("DEFAULT") {
+        Some(rest) => { order.iter_mut().for_each(|e| e.1 = true); rest }
+        None => list,
     };
     for word in rest.split([':', ' ', ';', ',']).filter(|w| !w.is_empty()) {
         let (op, body) = match word.as_bytes()[0] { b @ (b'!' | b'-' | b'+') => (b, &word[1..]), _ => (b'=', word) };
@@ -88,8 +75,7 @@ fn tls12_ciphers(list: &str) -> Result<Result<Vec<u16>, String>, String> {
         } else {
             body.split('+').map(|part| match TLS12.iter().position(|&id| cipher(id) == part) {
                 Some(i) => Some(1u8 << i),
-                None if named(part) => Some(0),
-                None => CIPHER_ALIASES.iter().find(|a| a.0 == part).map(|a| a.1),
+                None => CIPHER_ALIASES.iter().find(|a| a.0 == part).map(|a| a.1).or_else(|| known(part).then_some(0)),
             }).try_fold(0x3fu8, |set, part| Some(set & part?))
         };
         let Some(set) = set else { continue };
@@ -103,7 +89,6 @@ fn tls12_ciphers(list: &str) -> Result<Result<Vec<u16>, String>, String> {
             (_, b'=') => order.iter().copied().partition(|e| has(e) && !e.1),
             _ => order.iter().copied().partition(|e| has(e) && e.1),
         };
-        known |= op == b'=' && word != "@STRENGTH";
         order = match (word, op) {
             ("@STRENGTH", _) => { let mut picked = picked; picked.sort_by_key(|e| std::cmp::Reverse(!cipher(TLS12[e.0]).contains("AES128"))); others.into_iter().chain(picked).collect() }
             (_, b'-') => picked.into_iter().map(|e| (e.0, false)).chain(others).collect(),
@@ -112,14 +97,8 @@ fn tls12_ciphers(list: &str) -> Result<Result<Vec<u16>, String>, String> {
         };
     }
     let tls12: Vec<u16> = order.iter().filter(|e| e.1).map(|e| TLS12[e.0]).collect();
-    if tls12.is_empty() && !known { return Err(no_cipher_match(list)) }
     if tls12.is_empty() { return Ok(Err(if only_dhe == Some(true) { DHE_ONLY.to_string() } else { refuse() })) }
     Ok(Ok(tls12))
-}
-
-fn no_cipher_match(list: &str) -> String {
-    let queue = if crate::nginx_version::since("1.25") { "error:0A0000B9:SSL routines::no cipher match" } else { "error:1410D0B9:SSL routines:SSL_CTX_set_cipher_list:no cipher match" };
-    format!("SSL_CTX_set_cipher_list(\"{list}\") failed (SSL: {queue})")
 }
 
 pub const DHE_ONLY: &str = "\"ssl_ciphers\" allowing only DHE cipher suites is not implemented by twinx";
@@ -136,14 +115,21 @@ pub fn unimplemented_ciphers(list: &str, protocols: [bool; 2]) -> Option<String>
     server_ciphers(list, protocols).err().filter(|e| e.ends_with("is not implemented by twinx"))
 }
 
+pub fn unimplemented_client_ciphers(directive: &str, list: &str) -> Option<String> {
+    ciphers(list).err().filter(|e| e.ends_with("is not implemented by twinx")).map(|e| e.replace("\"ssl_ciphers\"", &format!("\"{directive}\"")))
+}
+
 pub fn ciphersuites(list: &str) -> Result<Vec<u16>, String> {
+    let none = || format!("no TLS 1.3 suite in \"{list}\"");
+    let named = |n: &str| CIPHERS.iter().any(|c| c.1 == n && tls13(c.0));
+    if crate::nginx_version::before("1.25") && !list.is_empty() && !list.split(':').all(|n| named(n.trim())) { return Err(none()) }
     let mut suites = Vec::new();
-    for name in list.split(':').filter(|n| !n.is_empty()) {
+    for name in list.split(':').map(str::trim) {
         let Some(id) = CIPHERS.iter().find(|c| c.1 == name && tls13(c.0)).map(|c| c.0) else { continue };
         if !SUITES.contains(&id) { return Err(format!("the TLS 1.3 suite \"{name}\" is not implemented by twinx")) }
         if !suites.contains(&id) { suites.push(id) }
     }
-    if suites.is_empty() && !list.is_empty() { return Err(format!("no TLS 1.3 suite in \"{list}\"")) }
+    if suites.is_empty() && !list.is_empty() { return Err(none()) }
     Ok(suites)
 }
 
@@ -413,7 +399,10 @@ pub fn checked_conf_commands(directive: &str, commands: &[(String, String)], pro
             "Ciphersuites" => match ciphersuites(value) {
                 Ok(suites) => done.tls13 = Some(suites),
                 Err(e) if e.ends_with("is not implemented by twinx") => return Err(refused(format!("\"{command} {value}\""))),
-                Err(_) => return Err(failed()),
+                Err(_) => {
+                    let queue = if crate::nginx_version::since("1.25") { "error:0A0000B9:SSL routines::no cipher match" } else { "error:1426E0B9:SSL routines:ciphersuite_cb:no cipher match" };
+                    return Err(failed().replacen("(SSL: ", &format!("(SSL: {queue} "), 1))
+                }
             },
             "Groups" | "Curves" => match curves(value) {
                 Ok(_) => done.groups = Some(value.clone()),
@@ -509,6 +498,37 @@ mod tests {
         }
         assert_eq!(tls12("1").unwrap_err(), "SSL_CTX_set_cipher_list(\"1\") failed (SSL: error:0A0000B9:SSL routines::no cipher match)");
         assert_eq!(tls12("@STRENGTH").unwrap_err(), "SSL_CTX_set_cipher_list(\"@STRENGTH\") failed (SSL: error:0A0000B9:SSL routines::no cipher match)");
+    }
+
+    #[test]
+    fn ciphers_twinx_does_not_have_are_noted_only_where_openssl_has_them() {
+        use crate::nginx_version::{with, since, VERSIONS};
+        for v in VERSIONS {
+            with(Some(v), || {
+                let note = |list: &str| Some(format!("\"ssl_ciphers\" value \"{list}\" is not implemented by twinx"));
+                let seed = if since("1.25") { None } else { note("SEED") };
+                assert_eq!([unimplemented_ciphers("NULL-SHA", [true, false]), unimplemented_ciphers("SEED", [true, false])], [note("NULL-SHA"), seed.clone()], "{}", v.minor);
+                assert_eq!(unimplemented_client_ciphers("proxy_ssl_ciphers", "SEED"), seed.map(|s| s.replace("ssl_c", "proxy_ssl_c")), "{}", v.minor);
+                assert_eq!([server_ciphers("NULL-SHA", [true, true]).is_ok(), server_ciphers("SEED", [true, true]).is_ok()], [true, !since("1.25")], "{}", v.minor);
+                assert!(server_ciphers("ALL:!ALL", [true, true]).unwrap_err().ends_with("no cipher match)"), "{}", v.minor);
+            });
+        }
+    }
+
+    #[test]
+    fn an_unknown_ciphersuite_is_refused_until_1_25() {
+        use crate::nginx_version::{with, NginxVersion};
+        let at = |minor: &str, value: &str| with(Some(NginxVersion::find(minor).unwrap()), || conf_commands("ssl_conf_command", &[("Ciphersuites".to_string(), value.to_string())], &mut [true, true]).map(|c| c.tls13));
+        let refused = |value: &str| Err(format!("SSL_CONF_cmd(\"Ciphersuites\", \"{value}\") failed (SSL: error:1426E0B9:SSL routines:ciphersuite_cb:no cipher match error:1414E180:SSL routines:SSL_CONF_cmd:bad value:cmd=Ciphersuites, value={value})"));
+        for value in ["TLS_AES_128_GCM_SHA256:foo", "foo:TLS_AES_128_GCM_SHA256", "TLS_AES_128_GCM_SHA256:", "TLS_AES_128_GCM_SHA256:ECDHE-RSA-AES128-GCM-SHA256"] {
+            for minor in ["1.19", "1.24"] { assert_eq!(at(minor, value), refused(value), "{minor}"); }
+            for minor in ["1.25", "1.31"] { assert_eq!(at(minor, value), Ok(Some(vec![0x1301])), "{value} at {minor}"); }
+        }
+        for minor in ["1.19", "1.24", "1.25", "1.31"] {
+            assert_eq!(at(minor, "TLS_AES_128_GCM_SHA256: TLS_AES_256_GCM_SHA384"), Ok(Some(vec![0x1301, 0x1302])), "{minor}");
+            assert_eq!(at(minor, ""), Ok(None), "{minor}");
+        }
+        assert_eq!(at("1.25", "foo"), Err("SSL_CONF_cmd(\"Ciphersuites\", \"foo\") failed (SSL: error:0A0000B9:SSL routines::no cipher match error:0A000180:SSL routines::bad value:cmd=Ciphersuites, value=foo)".to_string()));
     }
 
     #[test]

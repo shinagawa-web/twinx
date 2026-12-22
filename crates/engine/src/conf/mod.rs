@@ -1238,7 +1238,10 @@ impl Builder<'_> {
             "verify_depth" => s.verify_depth = a.parse().map_err(|_| format!("invalid value \"{a}\" in \"{}\" directive", d.name))?,
             "server_name" => s.server_name = flag(d)?,
             "protocols" => s.protocols = protocols(&d.args)?,
-            "ciphers" => s.ciphers = Some(a.clone()),
+            "ciphers" => {
+                if let Some(what) = self.analysis.then(|| crate::tls_names::unimplemented_client_ciphers(&d.name, a)).flatten() { self.note(&d.at, what) }
+                s.ciphers = Some(a.clone());
+            }
             "conf_command" => {
                 self.note_option(d);
                 s.file_at[4] = d.at.clone();

@@ -71,7 +71,7 @@ fn grpc_ssl_ciphers_set_the_suites_offered_to_the_backend() {
     assert!(suites(p, false).len() > suites(g, true).len());
     let e = build_text("http { server { listen 127.0.0.1:8080; location / { grpc_pass grpcs://127.0.0.1:8081; grpc_ssl_ciphers NOPE; } } }").unwrap_err();
     assert!(e.contains("SSL_CTX_set_cipher_list(\"NOPE\") failed"), "{e}");
-    let e = build_text("http { server { listen 127.0.0.1:8080; location / { grpc_pass grpcs://127.0.0.1:8081; grpc_ssl_ciphers @SECLEVEL=0; } } }").unwrap_err();
+    let e = build_text("http { server { listen 127.0.0.1:8080; location / { grpc_pass grpcs://127.0.0.1:8081; grpc_ssl_ciphers HIGH:@SECLEVEL=0; } } }").unwrap_err();
     assert!(e.contains("\"grpc_ssl_ciphers\" value"), "{e}");
     assert!(build_text("http { server { listen 127.0.0.1:8080; location / { grpc_ssl_ciphers NOPE; } } }").is_ok());
 }
@@ -83,7 +83,7 @@ fn uwsgi_ssl_ciphers_set_the_suites_offered_to_the_backend() {
     let (u, p) = (&c.servers[0].locations[0].level, &c.servers[0].locations[1].level);
     assert_eq!(suites(&u.uwsgi_ssl), [rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384]);
     assert!(suites(&p.proxy_ssl).len() > 1);
-    let e = build_text("http { server { listen 127.0.0.1:8080; location / { uwsgi_pass suwsgi://127.0.0.1:8081; uwsgi_ssl_ciphers @SECLEVEL=0; } } }").unwrap_err();
+    let e = build_text("http { server { listen 127.0.0.1:8080; location / { uwsgi_pass suwsgi://127.0.0.1:8081; uwsgi_ssl_ciphers HIGH:@SECLEVEL=0; } } }").unwrap_err();
     assert!(e.contains("\"uwsgi_ssl_ciphers\" value"), "{e}");
 }
 
@@ -306,9 +306,10 @@ fn ssl_conf_commands() {
     run(&[("Options", "SessionTicket")], &mut options).unwrap();
     assert!(options.ktls);
     let refused = |what: &str| format!("{what} in \"ssl_conf_command\" is not implemented by twinx");
-    for (name, value) in [("Options", "KTLS,"), ("Options", "Nothing"), ("Protocol", "TLSv1.4"), ("MinProtocol", "tlsv1.2"), ("Groups", "nothing"), ("Ciphersuites", "TLS_NOTHING"), ("CipherString", "NOTHING")] {
+    for (name, value) in [("Options", "KTLS,"), ("Options", "Nothing"), ("Protocol", "TLSv1.4"), ("MinProtocol", "tlsv1.2"), ("Groups", "nothing"), ("CipherString", "NOTHING")] {
         assert_eq!(run(&[(name, value)], &mut options).unwrap_err(), format!("SSL_CONF_cmd(\"{name}\", \"{value}\") failed (SSL: error:0A000180:SSL routines::bad value:cmd={name}, value={value})"));
     }
+    assert_eq!(run(&[("Ciphersuites", "TLS_NOTHING")], &mut options).unwrap_err(), "SSL_CONF_cmd(\"Ciphersuites\", \"TLS_NOTHING\") failed (SSL: error:0A0000B9:SSL routines::no cipher match error:0A000180:SSL routines::bad value:cmd=Ciphersuites, value=TLS_NOTHING)");
     assert_eq!(run(&[("Nothing", "1")], &mut options).unwrap_err(), "SSL_CONF_cmd(\"Nothing\", \"1\") failed (SSL: error:0A000182:SSL routines::unknown cmd name:cmd=Nothing)");
     for ((name, value), what) in [(("Options", "Bugs"), "\"Options Bugs\""), (("Options", "-NoRenegotiation"), "\"Options -NoRenegotiation\""), (("Options", "Compression"), "\"Options Compression\""),
         (("Protocol", "TLSv1.1"), "\"Protocol TLSv1.1\""), (("Protocol", "ALL"), "\"Protocol ALL\""), (("Ciphersuites", "TLS_AES_128_CCM_SHA256"), "\"Ciphersuites TLS_AES_128_CCM_SHA256\""),

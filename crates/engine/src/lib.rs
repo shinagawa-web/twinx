@@ -37,6 +37,7 @@ pub mod nginx_version;
 pub mod ocsp;
 pub mod ofc;
 pub mod pass;
+pub mod openssl_ciphers;
 pub mod pattern;
 pub mod piece;
 pub mod referer;
