@@ -1,0 +1,19 @@
+conf = '''
+events { }
+http {
+    types {
+        text/html html;
+        text/plain html txt;
+    }
+    types {
+        text/x-other TXT;
+    }
+    server {
+        listen 8080;
+        types {
+            a/b x;
+            a/b x;
+        }
+    }
+}
+'''

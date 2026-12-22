@@ -1,0 +1,24 @@
+conf = '''
+events { }
+http {
+    map_hash_max_size 1;
+    map $uri $m {
+        /1 v1;
+        /2 v2;
+        /3 v3;
+        /4 v4;
+        /5 v5;
+        /6 v6;
+        /7 v7;
+        /8 v8;
+    }
+    server {
+        listen 8080;
+        location / {
+            referer_hash_max_size 1;
+            valid_referers a.example b.example c.example d.example e.example f.example;
+            return 200 "$m $invalid_referer";
+        }
+    }
+}
+'''

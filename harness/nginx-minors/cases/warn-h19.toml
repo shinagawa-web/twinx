@@ -1,0 +1,28 @@
+conf = '''
+events { }
+http {
+    fastcgi_cache_path /tmp/fc keys_zone=fc:1m;
+    uwsgi_cache_path /tmp/uc keys_zone=uc:1m;
+    scgi_cache_path /tmp/sc keys_zone=sc:1m;
+    server {
+        listen 8080;
+        location /f {
+            fastcgi_cache fc;
+            fastcgi_pass 127.0.0.1:9000;
+        }
+        location /u {
+            uwsgi_cache uc;
+            uwsgi_pass 127.0.0.1:9000;
+        }
+        location /s {
+            scgi_cache sc;
+            scgi_pass 127.0.0.1:9000;
+        }
+        location /k {
+            fastcgi_cache fc;
+            fastcgi_cache_key $uri;
+            fastcgi_pass 127.0.0.1:9000;
+        }
+    }
+}
+'''

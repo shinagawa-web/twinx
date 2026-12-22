@@ -1,0 +1,11 @@
+conf = '''
+events {
+    debug_connection 127.0.0.1;
+    debug_connection 10.0.0.1/8;
+}
+http {
+    server {
+        listen 8080;
+    }
+}
+'''
