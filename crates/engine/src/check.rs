@@ -96,8 +96,9 @@ fn at_block_end(d: &Directive, ctx: Context) -> Option<String> {
     match d.name.as_str() {
         "http" => merge_error(block).map(|e| format!("{e} in {}", d.end))
             .or_else(|| servers(block).find_map(|s| same_locations(s.block.as_deref()?).err()))
-            .or_else(|| uncertified(block)),
-        "stream" => at_stream_end(block),
+            .or_else(|| uncertified(block))
+            .or_else(|| crate::unknown_variable::in_http(block)),
+        "stream" => at_stream_end(block).or_else(|| crate::unknown_variable::in_stream(block)),
         "mail" => at_mail_end(block),
         _ => None,
     }
@@ -478,8 +479,8 @@ mod tests {
             }
         }
         for line in ["client_max_body_size 10M", "send_timeout 1m30s", "keepalive_timeout 5s 5", "sendfile ON", "server_tokens build", "if_modified_since exact",
-            "limit_rate $nosuch", "limit_rate_after 1m", "expires modified $nosuch", "expires -1", "aio threads=nosuch", "aio threads=$nosuch", "aio on",
-            "large_client_header_buffers 4 8k", "client_header_buffer_size 1k", "connection_pool_size 256", "disable_symlinks on from=$nosuch",
+            "limit_rate $arg_a", "limit_rate_after 1m", "expires modified $arg_a", "expires -1", "aio threads=nosuch", "aio threads=$arg_a", "aio on",
+            "large_client_header_buffers 4 8k", "client_header_buffer_size 1k", "connection_pool_size 256", "disable_symlinks on from=$arg_a",
             "keepalive_disable none; keepalive_disable msie6", "autoindex_format JSON"] {
             let text = format!("http {{\n server {{\n  {line};\n }}\n}}\n}}\n");
             assert_eq!(reported(&text, ""), "unexpected \"}\" in t:6", "{text}");

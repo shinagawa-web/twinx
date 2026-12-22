@@ -117,7 +117,7 @@ fn stream_used<'a>(block: &'a [Directive], out: &mut Vec<(&'a str, &'a str)>) ->
     Ok(())
 }
 
-fn script_variables<'a>(value: &'a str, at: &'a str, out: &mut Vec<(&'a str, &'a str)>) -> Result<(), String> {
+pub fn script_variables<'a>(value: &'a str, at: &'a str, out: &mut Vec<(&'a str, &'a str)>) -> Result<(), String> {
     let b = value.as_bytes();
     let mut i = 0;
     while i < b.len() {

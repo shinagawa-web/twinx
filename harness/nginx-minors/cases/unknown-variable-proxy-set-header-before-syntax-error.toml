@@ -1,0 +1,13 @@
+conf = '''
+events { }
+http {
+    proxy_set_header X $first;
+    server {
+        listen 8080;
+        location / {
+            return 200 $second;
+        }
+    }
+}
+error_log "a;
+'''

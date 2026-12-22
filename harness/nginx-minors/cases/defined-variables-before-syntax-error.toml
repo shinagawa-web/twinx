@@ -1,0 +1,15 @@
+conf = '''
+events { }
+http {
+    map $uri $a {
+        ~(?<b>x) 1;
+    }
+    server {
+        listen 8080;
+        server_name ~^(?<n>.+)$;
+        set $c $a$b$n;
+        return 200 $C;
+    }
+}
+error_log "a;
+'''

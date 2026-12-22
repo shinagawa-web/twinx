@@ -1,0 +1,13 @@
+conf = '''
+events { }
+stream {
+    server {
+        listen 8080;
+        return $nosuch;
+    }
+    server {
+        listen 8081;
+    }
+}
+error_log "a;
+'''

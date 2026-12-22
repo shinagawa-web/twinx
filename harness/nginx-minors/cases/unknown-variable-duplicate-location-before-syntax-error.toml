@@ -1,0 +1,12 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        limit_rate $nosuch;
+        location /a { }
+        location /a { }
+    }
+}
+error_log "a;
+'''

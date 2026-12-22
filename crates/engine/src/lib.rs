@@ -60,6 +60,7 @@ pub mod tls_keys;
 pub mod tls_names;
 pub mod twinx_directives;
 pub mod units;
+pub mod unknown_variable;
 pub mod upstream;
 pub mod user;
 pub mod userid;
