@@ -1,0 +1,13 @@
+unresolved = ["no-such-host.invalid"]
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        location / {
+            proxy_pass http://no-such-host.invalid;
+        }
+    }
+}
+error_log "a;
+'''

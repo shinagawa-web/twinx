@@ -3,12 +3,13 @@ use std::path::Path;
 use crate::conf::cache::{place_default, written_paths};
 use crate::conf::merge::{core_merge_error, merge_error};
 use crate::conf::same_locations;
-use crate::config::{Directive, Notes};
+use crate::config::{Directive, NoteKind, Notes};
 use crate::directive_checks::{NOT_BUILT, Refusal, nginx_command, nginx_has, nginx_named, nginx_refusal, nginx_takes};
 use crate::host::Host;
 use crate::nginx_directives::Args;
 use crate::directive_notes::{not_implemented, unimplemented_note};
 use crate::nginx_directives::Context;
+use crate::refused::Refused;
 use crate::twinx_directives::{TWINX_DIRECTIVES, in_version, twinx_has};
 
 pub const DATA_BLOCKS: [&str; 5] = ["types", "map", "geo", "split_clients", "charset_map"];
@@ -32,11 +33,44 @@ pub fn first_refusal(block: &[Directive], ctx: Context) -> Option<String> {
 }
 
 pub fn refusal_noting(block: &[Directive], ctx: Context, server: Server, warnings: &mut Vec<String>) -> Option<String> {
-    refusal_in(block, ctx, block, &mut Vec::new(), Some(server), warnings)
+    let first = refusal_in(block, ctx, block, &mut Vec::new(), Some(server), warnings);
+    let read = block.iter().take_while(|d| d.block.is_none() || !d.end.is_empty()).count().min(first.as_ref().map_or(block.len(), |f| f.0));
+    if let Some((host, prefix)) = server.filter(|_| ctx == Context::Main) && let Some(earlier) = read_refusal(&block[..read], host, prefix) {
+        *warnings = earlier.warnings;
+        return Some(earlier.error);
+    }
+    first.map(|(_, error)| error)
+}
+
+fn undeclared_pools(main: &[Directive]) -> Vec<Directive> {
+    fn used<'a>(block: &'a [Directive], out: &mut std::collections::BTreeSet<&'a str>) {
+        for d in block {
+            if d.name == "aio" { out.extend(d.args.first().and_then(|a| a.strip_prefix("threads="))) }
+            used(inside(d), out);
+        }
+    }
+    let mut names = std::collections::BTreeSet::new();
+    used(main, &mut names);
+    let declared = |name: &str| main.iter().any(|d| d.name == "thread_pool" && d.args.first().is_some_and(|a| a == name));
+    names.into_iter().filter(|name| !declared(name)).map(|name| Directive { name: "thread_pool".into(), args: vec![name.into(), "threads=1".into()], block: None, at: String::new(), end: String::new() }).collect()
+}
+
+fn read_refusal(before: &[Directive], host: &dyn Host, prefix: &Path) -> Option<Refused> {
+    if before.is_empty() { return None }
+    const STOP: &str = "the end of what is read";
+    let stop = Directive { name: "worker_priority".into(), args: vec!["stop".into()], block: None, at: STOP.into(), end: String::new() };
+    let main: Vec<Directive> = before.iter().cloned().chain([stop]).chain(undeclared_pools(before)).collect();
+    let (answer, notes) = crate::conf::check(&main, prefix, host, Vec::new());
+    let refused = answer.err()?;
+    if !refused.error.ends_with(STOP) { return Some(refused) }
+    notes.into_iter().find_map(|n| match n.kind {
+        NoteKind::Refused { error } => Some(Refused { error: format!("{error} in {}", n.at), warnings: refused.warnings.clone() }),
+        _ => None,
+    })
 }
 
 pub fn earliest(main: &[Directive], error: String) -> String {
-    let Some(first) = refusal_in(main, Context::Main, main, &mut Vec::new(), None, &mut Vec::new()) else { return error };
+    let Some((_, first)) = refusal_in(main, Context::Main, main, &mut Vec::new(), None, &mut Vec::new()) else { return error };
     fn places<'a>(block: &'a [Directive], out: &mut Vec<&'a str>) {
         for d in block { out.push(&d.at); places(d.block.as_deref().unwrap_or_default(), out) }
     }
@@ -54,12 +88,12 @@ pub fn before_later(main: &[Directive], error: &str, server: Server) -> Option<(
     let (message, at) = error.rsplit_once(" in ")?;
     let position = |found: &dyn Fn(&Directive) -> bool| main.iter().position(|d| holds(d, found));
     let named = |d: &Directive| d.at == at && message.contains(&format!("\"{}\"", d.name));
-    let later = position(&named).or_else(|| position(&|d| d.at == at))?;
+    let later = if message.starts_with("unknown thread pool \"") { main.len() } else { position(&named).or_else(|| position(&|d| d.at == at))? };
     let mut warnings = Vec::new();
     refusal_noting(&main[..later], Context::Main, server, &mut warnings).map(|first| (first, warnings))
 }
 
-fn refusal_in(block: &[Directive], ctx: Context, main: &[Directive], defaults: &mut Vec<(String, usize)>, ends: Option<Server>, warnings: &mut Vec<String>) -> Option<String> {
+fn refusal_in(block: &[Directive], ctx: Context, main: &[Directive], defaults: &mut Vec<(String, usize)>, ends: Option<Server>, warnings: &mut Vec<String>) -> Option<(usize, String)> {
     block.iter().enumerate().find_map(|(i, d)| {
         let refusal = nginx_refusal(&d.name, Some(ctx), d.args.len(), Some(d.block.is_some()));
         refusal.map(|r| format!("{} in {}", r.text(&d.name), d.at)).or_else(|| {
@@ -69,8 +103,8 @@ fn refusal_in(block: &[Directive], ctx: Context, main: &[Directive], defaults: &
         }).or_else(|| bad_value(&block[..i], d, ctx)).or_else(|| bad_module_value(&block[..i], d, ctx, main)).or_else(|| duplicate(&block[..i], d, ctx, defaults)).or_else(|| {
             warnings_at(block, i, ctx, warnings);
             let inner = d.block.as_deref().filter(|_| !DATA_BLOCKS.contains(&d.name.as_str()))?;
-            refusal_in(inner, inner_context(ctx, &d.name)?, main, defaults, ends, warnings)
-        }).or_else(|| ends.and_then(|server| at_block_end(&block[..i], d, ctx, server)))
+            refusal_in(inner, inner_context(ctx, &d.name)?, main, defaults, ends, warnings).map(|(_, error)| error)
+        }).or_else(|| ends.and_then(|server| at_block_end(&block[..i], d, ctx, server))).map(|error| (i, error))
     })
 }
 
@@ -505,6 +539,31 @@ mod tests {
                 ("events { }\nhttp {\nserver { return 200 $nosuch; }\n}\nstream {\nproxy_pass a;\n}\n", "unknown \"nosuch\" variable"),
             ] {
                 assert_eq!(error(text).as_deref(), Some(want), "{} {text}", v.minor);
+            }
+        }
+    }
+
+    #[test]
+    fn an_error_at_the_line_of_a_directive_comes_before_any_later_error() {
+        let shared = "invalid session cache \"shared:a\" in t:3";
+        for v in crate::nginx_version::VERSIONS {
+            for (http, want) in [
+                ("server { access_log /a.log nosuch; }", "unknown log format \"nosuch\" in t:3"),
+                ("access_log /a.log m;\nlog_format m x;", "unknown log format \"m\" in t:3"),
+                ("ssl_session_cache shared:a;", shared),
+                ("server { proxy_pass http://no.invalid; }", "\"proxy_pass\" directive is not allowed here in t:3"),
+                ("server { location / { proxy_pass http://no.invalid; } }", "host not found in upstream \"no.invalid\" in t:3"),
+                ("aio threads=nosuch; ssl_session_cache shared:a;", shared),
+            ] {
+                for later in ["nosuch 1;", "worker_processes 1 2;", "}", "error_log \"a;"] {
+                    let text = format!("events {{ }}\nhttp {{\n{http}\n}}\n{later}\n");
+                    let report = crate::nginx_version::with(Some(v), || crate::report::tests::checked_unresolved(&text, Vec::new(), &["no.invalid".to_string()]));
+                    assert_eq!(report.error.map(|e| e.to_string().replace("/c/t.conf:", "t:")).as_deref(), Some(want), "{} {text}", v.minor);
+                }
+            }
+            for (later, want) in [("nosuch 1;", "unknown directive \"nosuch\" in t:5"), ("}", "unexpected \"}\" in t:5"), ("", "unknown thread pool \"p\" in t:3")] {
+                let error = crate::report::tests::checked_at(v.minor, &format!("events {{ }}\nhttp {{\naio threads=p;\n}}\n{later}\n")).error;
+                assert_eq!(error.map(|e| e.to_string().replace("/c/t.conf:", "t:")).as_deref(), Some(want), "{} {later}", v.minor);
             }
         }
     }

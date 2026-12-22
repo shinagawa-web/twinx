@@ -1,0 +1,10 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        access_log /var/log/nginx/a.log nosuch;
+    }
+}
+nosuch 1;
+'''
