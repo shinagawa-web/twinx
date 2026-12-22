@@ -681,7 +681,8 @@ sub start {
 		open STDOUT, '>', "$d/check-$n.out";
 		open STDERR, '>', "$d/check-$n.err";
 		chdir $d;
-		exec($Test::Nginx::NGINX, 'check', "$d/check-$n.conf") if $twinx && !$serving;
+		exec($Test::Nginx::NGINX, 'check', '-p', "$d/", "$d/check-$n.conf")
+			if $twinx && !$serving;
 		exec($Test::Nginx::NGINX, '-p', "$d/", '-c', "check-$n.conf",
 			'-e', 'error.log', '-t', '-q')
 			or POSIX::_exit(127);
