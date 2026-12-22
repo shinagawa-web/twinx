@@ -24,13 +24,14 @@ trap 'rm -f "$body"' EXIT
   echo "## Measurements of twinx $tag against nginx"
   echo
   echo "From \`${commit}\`${run:+, [workflow run]($run)}. Measured on aarch64 runners, one for each group of scenarios measured; each cell is nginx / twinx. This comment is replaced by each run on this branch."
+  files=("$root"/results/*/"$tag".json)
   found=
-  for f in "$root"/results/*/"$tag".json; do
+  for f in "${files[@]}"; do
     [ -f "$f" ] || continue
     found=1
     echo
     kept=(); [ ! -f "$(dirname "$f")/nginx.json" ] || kept=(--nginx "$(dirname "$f")/nginx.json")
-    python3 "$root/lib/compare.py" "$f" ${kept[@]+"${kept[@]}"}
+    python3 "$root/lib/compare.py" "$f" --limit $((64000 / ${#files[@]})) ${kept[@]+"${kept[@]}"}
   done
   [ -n "$found" ] || { echo; echo "No measurements were recorded for $tag."; }
 } > "$body"

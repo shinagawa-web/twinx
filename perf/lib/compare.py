@@ -1,11 +1,13 @@
 """Summarizes one run's measurements in Markdown.
 
-    python3 perf/lib/compare.py perf/results/aarch64/v0.4.0.json [--nginx perf/results/aarch64/nginx.json]
+    python3 perf/lib/compare.py perf/results/aarch64/v0.4.0.json [--nginx perf/results/aarch64/nginx.json] [--limit 60000]
 
-It starts with the scenarios with errors, then those where twinx takes more CPU time per request than nginx,
-the most first. Each cell holds nginx / twinx: from the same run, or, where the run
+It starts with the scenarios with errors, then in how many scenarios twinx is better, the same
+or worse in each of MEASURES, the scenarios furthest from nginx in each, and a table a group
+with all of them for each scenario. Each cell holds nginx / twinx: from the same run, or, where the run
 measured twinx alone, nginx's from --nginx (perf/lib/keep.py). Results recorded with the
-twinx before beside them have it too; it is left out.
+twinx before beside them have it too; it is left out. With --limit, whole tables are left out,
+the folded ones first, until the summary has no more characters than that, and it names them.
 """
 
 import argparse
@@ -14,6 +16,10 @@ import json
 NAMES = ("nginx", "twinx")
 P99_NOTE = ("p99 uncorrected is of the requests as they were timed; corrected is after wrk added, for each slow answer, "
             "the requests its connection would have sent while it waited (coordinated omission).")
+MEASURES = (("rps", "requests per second", 0, True), ("p50_ms", "p50 ms", 2, False), ("p99", "p99 ms", 2, False),
+            ("cpu_ms_per_1k_requests", "CPU ms per 1000 requests", 1, False), ("peak_rss_mb", "peak memory MB", 1, False))
+SAME = 0.05
+STAND_OUT = 5
 
 
 def fmt(v, digits=0):
@@ -71,25 +77,89 @@ def change(s, name, than, key="cpu_ms_per_1k_requests"):
     return f"{(a / b - 1) * 100:+.0f}%" if a is not None and b else "–"
 
 
-def above(load, key="cpu_ms_per_1k_requests"):
-    """The scenarios where twinx takes more of key than nginx, with twinx over nginx, the most first."""
+def is_corrected(s):
+    """Whether only wrk's corrected p99 is there for both servers."""
+    return (s.get("tool", "wrk") == "wrk" and s["kind"] != "first"
+            and any(s["servers"][n]["median"].get("p99_uncorrected_ms") is None for n in NAMES))
+
+
+def values(s, key):
+    """A measure of both servers. A server that answered nothing has no latency."""
+    if key == "p99":
+        key = "p99_ms" if is_corrected(s) or s.get("tool", "wrk") != "wrk" or s["kind"] == "first" else "p99_uncorrected_ms"
+    medians = [s["servers"][n]["median"] for n in NAMES]
+    return [None if key.startswith("p") and key.endswith("_ms") and m.get("rps") == 0 else m.get(key) for m in medians]
+
+
+def ratio(s, key):
+    """twinx over nginx, as it is shown."""
+    a, b = values(s, key)
+    return round(b / a, 2) if a and b is not None else None
+
+
+def has_errors(s):
+    return any(error_count(s["servers"][n])[0] or s["servers"][n]["median"].get("died") for n in NAMES)
+
+
+def cell(s, key, digits):
+    a, b = values(s, key)
+    if a is None and b is None:
+        return "–"
+    r = ratio(s, key)
+    return (f"{fmt(a, digits)} / {fmt(b, digits)}" + (f" ({r:.2f}×)" if r is not None else "")
+            + (" †" if key == "p99" and is_corrected(s) else ""))
+
+
+def named(s):
+    return s["name"] + (" ⚠" if has_errors(s) else "")
+
+
+def counts(scenarios):
     rows = []
-    for s in load:
-        a, b = (s["servers"][n]["median"].get(key) for n in ("twinx", "nginx"))
-        if a is not None and b and a > b:
-            rows.append((a / b, s))
-    return sorted(rows, key=lambda r: -r[0])
+    for key, label, _, more_is_better in MEASURES:
+        ratios = [r for s in scenarios if (r := ratio(s, key)) is not None]
+        above = sum(r > 1 + SAME for r in ratios)
+        below = sum(r < 1 - SAME for r in ratios)
+        better, worse = (above, below) if more_is_better else (below, above)
+        rows.append([label, str(better), str(len(ratios) - above - below), str(worse), str(len(scenarios) - len(ratios))])
+    return ["Measure", "twinx better", "within 5%", "twinx worse", "not given"], rows
+
+
+def stand_out(scenarios):
+    rows = []
+    for key, label, _, more_is_better in MEASURES:
+        found = sorted(((r, named(s)) for s in scenarios if (r := ratio(s, key)) is not None), key=lambda f: f[0])
+        low = [f for f in found if f[0] < 1 - SAME][:STAND_OUT]
+        high = [f for f in reversed(found) if f[0] > 1 + SAME][:STAND_OUT]
+        worst, best = (low, high) if more_is_better else (high, low)
+        rows.append([label] + ["<br>".join(f"{r:.2f}× {name}" for r, name in side) or "–" for side in (worst, best)])
+    return ["Measure", "worst", "best"], rows
 
 
 def table(header, rows):
-    print("| " + " | ".join(header) + " |")
-    print("|" + "---|" * len(header))
-    for r in rows:
-        print("| " + " | ".join(r) + " |")
-    print()
+    lines = [header, ["---"] * len(header), *rows]
+    return "".join("| " + " | ".join(r) + " |\n" for r in lines) + "\n"
 
 
-def main(path, kept_path=None):
+def fit(parts, limit):
+    """The parts, of (title, text, folded), in one text, without as many as it takes to be within limit."""
+    left_out = []
+
+    def text():
+        shown = "".join(body for title, body, folded in parts if not folded and title not in left_out)
+        kept = "".join(body for title, body, folded in parts if folded and title not in left_out)
+        note = (f"Left out, to stay within {limit:,} characters: {'; '.join(left_out)}. The summary of the workflow run has them.\n\n"
+                if left_out else "")
+        return shown + note + (f"<details><summary>Everything else that was recorded</summary>\n\n{kept}</details>\n" if kept else "")
+
+    removable = ([title for title, _, folded in reversed(parts) if folded]
+                 + [title for title, _, folded in reversed(parts) if title and not folded])
+    while limit and len(text()) > limit and removable:
+        left_out.append(removable.pop(0))
+    return text()
+
+
+def main(path, kept_path=None, limit=None):
     now = json.load(open(path))
     kept = json.load(open(kept_path)) if kept_path else {"scenarios": {}}
     taken = 0
@@ -107,97 +177,104 @@ def main(path, kept_path=None):
     memory = [s for s in now["scenarios"] if s["kind"] == "memory"]
     slow = [s for s in now["scenarios"] if s["kind"] == "slow"]
 
-    print(f"### {now['tag']} on {m['arch']}\n")
-    print(f"{now['nginx']}; {m['cpu'] or 'CPU model not reported'}; servers on CPUs {m['server_cpus']}, "
-          f"load on {m['load_cpus']}; median of {now['rounds']} rounds of {now['seconds']} s unless a scenario says otherwise. "
-          f"Each cell is {order}"
-          + (f"; in {taken} of the {len(now['scenarios'])} scenarios, nginx's are those kept from {kept['tag']} "
-             f"({kept['date']}), on another runner" if taken else "") + ".\n")
+    parts = [["", "", False]]
+
+    def part(title, folded=False):
+        parts.append([title, f"#### {title}\n\n", folded])
+
+    def put(text=""):
+        parts[-1][1] += text + "\n"
+
+    def put_table(header, rows):
+        parts[-1][1] += table(header, rows)
+
+    put(f"### {now['tag']} on {m['arch']}\n")
+    put(f"{now['nginx']}; {m['cpu'] or 'CPU model not reported'}; servers on CPUs {m['server_cpus']}"
+        + (" (a CPU for each worker in the scenarios with more, and the load on the others)" if any(s.get("workers") for s in now["scenarios"]) else "") + ", "
+        f"load on {m['load_cpus']}; median of {now['rounds']} rounds of {now['seconds']} s unless a scenario says otherwise. "
+        f"Each cell is {order}"
+        + (f"; in {taken} of the {len(now['scenarios'])} scenarios, nginx's are those kept from {kept['tag']} "
+           f"({kept['date']}), on another runner" if taken else "") + ".\n")
     failed = [(s["name"], labels.get(n, n), e) for s in now["scenarios"] for n in NAMES
               for e in s["servers"][n]["median"].get("errors", [])]
     trouble = [f"{n}: {len(now['panics'][n])} panics, {now['restarts'][n]} restarts"
                for n in NAMES if now["panics"][n] or now["restarts"][n]]
-    print(("Trouble: " + "; ".join(trouble)) if trouble else "No panics, no restarts.")
-    print()
+    put(("Trouble: " + "; ".join(trouble)) if trouble else "No panics, no restarts.")
+    put()
 
     missing = [(s["name"], labels.get(n, n), s["servers"][n]["not_measured"])
                for s in now["scenarios"] for n in NAMES if "not_measured" in s["servers"][n]]
     if failed:
-        print("#### Rounds that gave no result\n")
-        table(["Scenario", "server", "why"], [[a, b, " ".join(e.split()).replace("|", "\\|")] for a, b, e in failed])
+        part("Rounds that gave no result")
+        put_table(["Scenario", "server", "why"], [[a, b, " ".join(e.split()).replace("|", "\\|")] for a, b, e in failed])
     if missing:
-        print("#### Not measured\n")
-        print("Servers that did not start with the scenario's configuration, or did not answer as they should.\n")
-        table(["Scenario", "server", "why"],
-              [[a, b, " ".join(why.split()).replace("|", "\\|")] for a, b, why in missing])
+        part("Not measured")
+        put("Servers that did not start with the scenario's configuration, or did not answer as they should.\n")
+        put_table(["Scenario", "server", "why"],
+                  [[a, b, " ".join(why.split()).replace("|", "\\|")] for a, b, why in missing])
 
-    print("#### Errors\n")
-    wrong = [s for s in now["scenarios"]
-             if any(error_count(s["servers"][n])[0] or s["servers"][n]["median"].get("died") for n in NAMES)]
+    part("Errors")
+    wrong = [s for s in now["scenarios"] if has_errors(s)]
     if wrong:
-        print("Socket errors and answers with a wrong status, added up over the rounds of each scenario"
-              + ("; (median) marks nginx's kept from a run that recorded only the median of the rounds" if taken and
-                 any(not error_count(s["servers"]["nginx"])[1] for s in wrong) else "") + ".\n")
-        table(["Scenario", "errors"], [[s["name"], errors(s)] for s in wrong])
+        put("Socket errors and answers with a wrong status, added up over the rounds of each scenario"
+            + ("; (median) marks nginx's kept from a run that recorded only the median of the rounds" if taken and
+               any(not error_count(s["servers"]["nginx"])[1] for s in wrong) else "") + ".\n")
+        put_table(["Scenario", "errors"], [[s["name"], errors(s)] for s in wrong])
     else:
-        print("No errors in any scenario.\n")
+        put("No errors in any scenario.\n")
 
-    print("#### Above nginx\n")
-    rows = above(load)
-    if rows:
-        print(f"The scenarios where {labels.get('twinx', 'twinx')} took more CPU time per request than nginx, "
-              "the most first. Where the load generator is the limit, rps does not show it.\n")
-        table(["Scenario", "CPU ms per 1k requests", "twinx / nginx"],
-              [[s["name"], pair(s, "cpu_ms_per_1k_requests", 1), f"{ratio:.2f}×"] for ratio, s in rows])
-    else:
-        print(f"{labels.get('twinx', 'twinx')} took no more CPU time per request than nginx in any scenario measured.\n")
+    part("twinx against nginx, by measure")
+    put("In how many of the scenarios twinx is better, within 5% of nginx, or worse; not given is where the scenario or "
+        "the load generator has no such figure. More requests per second are better, and less of the others. "
+        "Where the load generator or an upstream is the limit, requests per second do not show a difference.\n")
+    put("p99 is the uncorrected one where both servers have it"
+        + (", else, marked †, the corrected one" if any(is_corrected(s) and values(s, "p99") != [None, None] for s in now["scenarios"]) else "")
+        + ". " + P99_NOTE + (" ⚠ marks a scenario with errors, whose figures may not be of what it is there for." if wrong else "") + "\n")
+    put_table(*counts(now["scenarios"]))
+    part("Furthest from nginx")
+    put(f"For each measure, up to {STAND_OUT} scenarios on each side that are more than 5% from nginx, as twinx over nginx.\n")
+    put_table(*stand_out(now["scenarios"]))
 
     if memory:
-        print("#### Memory\n")
-        print("Peak memory while clients read slowly, or connections are idle, and how many of them were "
-              "answered and kept.\n")
-        table(["Scenario", "idle MB", "peak MB", "twinx over nginx", "answered"],
-              [[s["name"], state(s, "idle_rss_mb", 1), pair(s, "peak_rss_mb", 1),
-                change(s, "twinx", "nginx", "peak_rss_mb"),
-                pair(s, "clients_ok") + f" of {fmt(s['servers']['nginx']['median'].get('clients'))}"] for s in memory])
+        part("Memory")
+        put("Peak memory while clients read slowly, or connections are idle, and how many of them were "
+            "answered and kept.\n")
+        put_table(["Scenario", "idle MB", "peak MB", "twinx over nginx", "answered"],
+                  [[s["name"], state(s, "idle_rss_mb", 1), pair(s, "peak_rss_mb", 1),
+                    change(s, "twinx", "nginx", "peak_rss_mb"),
+                    pair(s, "clients_ok") + f" of {fmt(s['servers']['nginx']['median'].get('clients'))}"] for s in memory])
 
     latency = [s for s in now["scenarios"] if s["kind"] in ("beside", "first")]
     if latency:
-        print("#### Latency\n")
-        print("Of requests beside another load, or of the first byte on a connection of its own. " + P99_NOTE + "\n")
-        table(["Scenario", "p50 ms", "p99 ms, uncorrected", "p99 ms, corrected", "longest ms"],
-              [[s["name"], pair(s, "p50_ms", 2), p99(s, False), p99(s, True), pair(s, "max_ms", 2)] for s in latency])
+        part("Latency")
+        put("Of requests beside another load, or of the first byte on a connection of its own. " + P99_NOTE + "\n")
+        put_table(["Scenario", "p50 ms", "p99 ms, uncorrected", "p99 ms, corrected", "longest ms"],
+                  [[s["name"], pair(s, "p50_ms", 2), p99(s, False), p99(s, True), pair(s, "max_ms", 2)] for s in latency])
 
-    print("<details><summary>Everything else that was recorded</summary>\n")
-    print("#### Throughput and latency\n")
-    print("h2load gives no percentiles, and s_time no latency. " + P99_NOTE + "\n")
-    table(["Scenario", "rps", "MB/s", "p50 ms", "p99 ms, uncorrected", "p99 ms, corrected", "max ms", "errors"],
-          [[s["name"], pair(s, "rps"), pair(s, "mb_per_s", 1), pair(s, "p50_ms", 2), p99(s, False), p99(s, True),
-            pair(s, "max_ms", 0), errors(s)] for s in load])
+    for group in dict.fromkeys(s.get("group") or "scenarios" for s in now["scenarios"]):
+        part(f"Group {group}")
+        put_table(["Scenario"] + [label for _, label, _, _ in MEASURES],
+                  [[named(s)] + [cell(s, key, digits) for key, _, digits, _ in MEASURES]
+                   for s in now["scenarios"] if (s.get("group") or "scenarios") == group])
 
-    print("#### CPU and memory\n")
-    print("CPU % is of one CPU; system is the share of the CPU time spent in the kernel.\n")
-    table(["Scenario", "CPU %", "CPU ms per 1k requests", "system", "idle MB", "peak MB", "growth MB", "idle threads", "peak threads"],
-          [[s["name"], pair(s, "cpu_percent", 0), pair(s, "cpu_ms_per_1k_requests", 1),
-            share(s, "system_seconds", "cpu_seconds"), state(s, "idle_rss_mb", 1), pair(s, "peak_rss_mb", 1), pair(s, "rss_growth_mb", 1),
-            state(s, "idle_threads"), pair(s, "peak_threads")]
-           for s in now["scenarios"] if s["kind"] != "memory"])
+    part("Throughput and latency", folded=True)
+    put("Beside what the tables of the groups have. " + P99_NOTE + "\n")
+    put_table(["Scenario", "MB/s", "p90 ms", "p99 ms, uncorrected", "p99 ms, corrected", "max ms"],
+              [[s["name"], pair(s, "mb_per_s", 1), pair(s, "p90_ms", 2), p99(s, False), p99(s, True), pair(s, "max_ms", 0)] for s in load])
 
-    print("#### Queues\n")
-    print("Peaks, sampled every 0.2 s on the server's side: connections waiting for accept, bytes received "
-          "but not read yet (Recv-Q) and the connections holding them, bytes sent but not acknowledged yet "
-          "(Send-Q); and what the run added to the namespace's listen queue overflows and retransmitted segments.\n")
-    table(["Scenario", "listen backlog", "accept queue", "Recv-Q KB", "connections unread", "Send-Q KB", "listen overflows", "retransmits"],
-          [[s["name"], state(s, "listen_backlog"), pair(s, "peak_accept_queue"), pair(s, "peak_recv_q_kb", 1), pair(s, "peak_connections_unread"),
-            pair(s, "peak_send_q_kb", 0), pair(s, "listen_overflows"), pair(s, "retransmitted_segments")]
-           for s in now["scenarios"]])
+    part("CPU and memory", folded=True)
+    put("CPU % is of one CPU; system is the share of the CPU time spent in the kernel.\n")
+    put_table(["Scenario", "CPU %", "system", "idle MB", "growth MB", "idle threads", "peak threads"],
+              [[s["name"], pair(s, "cpu_percent", 0), share(s, "system_seconds", "cpu_seconds"), state(s, "idle_rss_mb", 1),
+                pair(s, "rss_growth_mb", 1), state(s, "idle_threads"), pair(s, "peak_threads")]
+               for s in now["scenarios"] if s["kind"] != "memory"])
 
     proxy = [s for s in load if s.get("upstream") or s.get("accepts")]
     if proxy:
-        print("#### Proxying\n")
-        print("How many connections to the upstreams a request took, and where the upstream is loaded directly "
-              "too, how much later the answers came through each server. The direct runs happen between the others, so a few tenths of a millisecond either way, "
-              "below zero included, is noise.\n")
+        part("Proxying", folded=True)
+        put("How many connections to the upstreams a request took, and where the upstream is loaded directly "
+            "too, how much later the answers came through each server. The direct runs happen between the others, so a few tenths of a millisecond either way, "
+            "below zero included, is noise.\n")
         rows = []
         for s in proxy:
             d = s.get("direct_load") or (s["direct"]["median"] if isinstance(s.get("direct"), dict) else {})
@@ -206,12 +283,12 @@ def main(path, kept_path=None):
                 and s["servers"][n]["median"].get(key) is not None else "–" for n in NAMES)
             rows.append([s["name"], fmt(d.get("rps")), f"{fmt(d.get('p50_ms'), 2)} / {fmt(d.get('p99_ms'), 2)}",
                          added("p50_ms"), added("p99_ms"), pair(s, "upstream_connections_per_request", 3)])
-        table(["Scenario", "direct rps", "direct p50 / p99 ms, corrected", "added p50 ms", "added p99 ms, corrected",
-               "upstream connections per request"], rows)
+        put_table(["Scenario", "direct rps", "direct p50 / p99 ms, corrected", "added p50 ms", "added p99 ms, corrected",
+                   "upstream connections per request"], rows)
 
     if slow:
-        print("#### Slow clients\n")
-        print("Ordinary requests while the slow connections are held open, and how many of those the server kept.\n")
+        part("Slow clients", folded=True)
+        put("Ordinary requests while the slow connections are held open, and how many of those the server kept.\n")
         rows = []
         for s in slow:
             # Without them: the load scenario with the same requests, measured on its own.
@@ -221,15 +298,26 @@ def main(path, kept_path=None):
                          p99(base, False) if base else "–", p99(s, False),
                          p99(base, True) if base else "–", p99(s, True),
                          pair(s, "slow_kept_open") + f" of {fmt(s['servers']['nginx']['median'].get('slow_connected'))}"])
-        table(["Scenario", "rps without them", "rps with them", "p99 ms without them, uncorrected",
-               "p99 ms with them, uncorrected", "p99 ms without them, corrected", "p99 ms with them, corrected",
-               "slow connections kept"], rows)
-    print("</details>")
+        put_table(["Scenario", "rps without them", "rps with them", "p99 ms without them, uncorrected",
+                   "p99 ms with them, uncorrected", "p99 ms without them, corrected", "p99 ms with them, corrected",
+                   "slow connections kept"], rows)
+
+    part("Queues", folded=True)
+    put("Peaks, sampled every 0.2 s on the server's side: connections waiting for accept, bytes received "
+        "but not read yet (Recv-Q) and the connections holding them, bytes sent but not acknowledged yet "
+        "(Send-Q); and what the run added to the namespace's listen queue overflows and retransmitted segments.\n")
+    put_table(["Scenario", "listen backlog", "accept queue", "Recv-Q KB", "connections unread", "Send-Q KB", "listen overflows", "retransmits"],
+              [[s["name"], state(s, "listen_backlog"), pair(s, "peak_accept_queue"), pair(s, "peak_recv_q_kb", 1), pair(s, "peak_connections_unread"),
+                pair(s, "peak_send_q_kb", 0), pair(s, "listen_overflows"), pair(s, "retransmitted_segments")]
+               for s in now["scenarios"]])
+
+    print(fit(parts, limit), end="")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("results")
     parser.add_argument("--nginx", help="nginx's kept measurements, for the scenarios the run measured twinx alone in")
+    parser.add_argument("--limit", type=int, help="the most characters the summary may have")
     args = parser.parse_args()
-    main(args.results, args.nginx)
+    main(args.results, args.nginx, args.limit)
