@@ -282,6 +282,12 @@ fn default_server<'a>(config: &'a ReadConfig, on: &'a Socket, h3: bool) -> &'a R
     over_quic(config, on).find(|s| s.quic_defaults.contains(on)).or_else(|| over_quic(config, on).next()).unwrap_or(&config.servers[0])
 }
 
+fn server_name_read<'a>(config: &ReadConfig, on: &Socket, ask: &'a Ask) -> Option<&'a str> {
+    let sni = ask.sni.as_deref()?;
+    let of_the_session = crate::nginx_version::before("1.20") || crate::nginx_version::before("1.29") && !default_server(config, on, false).level.ssl_protocols[1];
+    Some(ask.resumed_hostname.as_deref().filter(|_| of_the_session && ask.version != "HTTP/3.0").unwrap_or(sni))
+}
+
 type Named<'a> = Result<Option<(&'a ReadServer, &'a ServerName, route::Captures)>, crate::pattern::Failed>;
 
 fn named<'a>(config: &'a ReadConfig, on: &'a Socket, h3: bool, host: Option<&str>, steps: &crate::backtrack::Steps) -> Named<'a> {
@@ -353,7 +359,7 @@ pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>
     let compared = if h2 { compare(ask.host_header.then_some(ask.authority.as_str()), host_header) } else { Ok(()) };
     if !h3 && let Err(status) = compared { return Ok(Err(status)) }
     let head = head(ask);
-    let sni = ask.sni.as_deref().and_then(crate::request::valid_host).filter(|s| matches!(named(Some(s), &steps), Ok(Some(_))));
+    let sni = server_name_read(config, on, ask).and_then(crate::request::valid_host).filter(|s| matches!(named(Some(s), &steps), Ok(Some(_))));
     let server_of = |host: &str| {
         let host = crate::request::valid_host(host)?;
         let server = named(Some(&host), &Default::default()).ok()?.map_or(default, |f| f.0);
@@ -399,8 +405,9 @@ pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>
 
 pub fn handshake(config: &ReadConfig, ask: &Ask) -> Result<Option<&'static str>, String> {
     let h3 = ask.version == "HTTP/3.0";
-    let sni = match ask.sni.as_deref() { Some(sni) => sni, None if h3 => "", None => return Ok(None) };
+    if ask.sni.is_none() && !h3 { return Ok(None) }
     let on = if h3 { listen_quic(config, ask)? } else { listen(config, &ask.host, ask.port, ask.unix.as_deref())? };
+    let sni = server_name_read(config, on, ask).unwrap_or_default();
     let found = crate::request::valid_host(sni).and_then(|s| named(config, on, h3, Some(&s), &Default::default()).ok().flatten()).map(|f| f.0);
     let resumed = ask.resumed_hostname.as_deref().is_some_and(|h| h != sni);
     if resumed && found.is_some_and(|s| s.level.ssl_verify_client > 0) && crate::nginx_version::since("1.26") && crate::nginx_version::before("1.29") { return Ok(Some("access_denied")) }
@@ -714,6 +721,28 @@ mod tests {
         for minor in ["1.25", "1.29", "1.31"] {
             assert_eq!(at(minor, &|| alert("v", Some("s"))), None);
             assert_eq!(at(minor, &|| alert("r", Some("v"))), Some("unrecognized_name"));
+        }
+    }
+
+    #[test]
+    fn takes_the_name_of_a_resumed_session_for_the_sni_with_tls_1_2_before_1_29_and_with_tls_1_3_before_1_20() {
+        let conf = |default: &str, named: &str| accepted(&format!("server {{ listen 443 ssl default_server; server_name d; ssl_certificate c; ssl_certificate_key k; ssl_protocols {default}; }}\nserver {{ listen 443 ssl; server_name v; ssl_certificate c; ssl_certificate_key k; ssl_protocols {named}; ssl_verify_client optional; ssl_client_certificate ca; }}\nserver {{ listen 443 ssl; server_name s; ssl_certificate c; ssl_certificate_key k; ssl_protocols {named}; }}\nserver {{ listen 443 ssl; server_name r; ssl_reject_handshake on; }}"));
+        let (old, both) = (conf("TLSv1.2", "TLSv1.2 TLSv1.3"), conf("TLSv1.2 TLSv1.3", "TLSv1.2"));
+        for v in crate::nginx_version::VERSIONS {
+            let answer = |a: &crate::conf::Accepted, resumed: &str, sni: &str, host: &str| crate::nginx_version::with(Some(v), || {
+                let ask = Ask { port: 443, sni: Some(sni.into()), resumed_hostname: Some(resumed.into()), ..ask(host, "GET", "/") };
+                if let Some(alert) = handshake(&a.config, &ask).unwrap() { return alert.to_string() }
+                match choose(&a.config, &ask).unwrap() { Ok(c) => c.server.at.clone(), Err(s) => s.to_string() }
+            });
+            let minor = v.number().1;
+            for (a, by_session) in [(&old, minor < 29), (&both, minor < 20)] {
+                let denied = !by_session && (26..29).contains(&minor);
+                assert_eq!(answer(a, "s", "v", "v"), if by_session { "421" } else if denied { "access_denied" } else { "t:4" }, "{}", v.minor);
+                assert_eq!(answer(a, "x", "v", "v"), if denied { "access_denied" } else { "t:4" }, "{}", v.minor);
+                assert_eq!(answer(a, "v", "s", "v"), if by_session { "t:4" } else { "421" }, "{}", v.minor);
+                assert_eq!(answer(a, "s", "r", "s"), if by_session { "t:5" } else { "unrecognized_name" }, "{}", v.minor);
+                assert_eq!(answer(a, "v", "v", "v"), "t:4", "{}", v.minor);
+            }
         }
     }
 

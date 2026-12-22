@@ -40,16 +40,12 @@ path = "/"
 host = "v.example"
 sni = "v.example"
 resumed_hostname = "s.example"
-differs = ["1.19"]
-reason = "nginx 1.19.10 with OpenSSL 1.1.1d answers 421 after it resumes the session of another name"
 
 [[request]]
 path = "/"
 host = "v.example"
 sni = "v.example"
 resumed_hostname = "w.example"
-differs = ["1.19"]
-reason = "nginx 1.19.10 with OpenSSL 1.1.1d answers 421 after it resumes the session of another name"
 
 [[request]]
 path = "/"

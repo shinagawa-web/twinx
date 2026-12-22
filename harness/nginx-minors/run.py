@@ -538,9 +538,9 @@ def exchange(s, data):
     return out
 
 
-def first_session(ip, data, context, sni):
+def first_session(ip, context, sni):
     with context.wrap_socket(connect(ip, None), server_hostname=sni) as s:
-        exchange(s, data)
+        exchange(s, f"GET / HTTP/1.1\r\nHost: {sni}\r\nConnection: close\r\n\r\n".encode())
         return s.session
 
 
@@ -548,7 +548,7 @@ def send(ip, data, unix=None, sni=None, resumed_hostname=None):
     context, session = tls_context(), None
     if resumed_hostname is not None:
         try:
-            session = first_session(ip, data, context, resumed_hostname)
+            session = first_session(ip, context, resumed_hostname)
         except ssl.SSLError as e:
             return f"no session to resume, first {handshake_alert(e)}"
         if session is None:

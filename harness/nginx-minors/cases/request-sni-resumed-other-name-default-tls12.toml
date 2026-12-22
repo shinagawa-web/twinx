@@ -1,0 +1,87 @@
+conf = '''
+events { }
+http {
+    ssl_certificate /certs/cert.pem;
+    ssl_certificate_key /certs/key.pem;
+    ssl_client_certificate /certs/cert.pem;
+    server {
+        listen 8080 ssl default_server;
+        ssl_protocols TLSv1.2;
+        return 200 "default";
+    }
+    server {
+        listen 8080 ssl;
+        ssl_protocols TLSv1.2 TLSv1.3;
+        server_name v.example;
+        ssl_verify_client optional;
+        return 200 "v";
+    }
+    server {
+        listen 8080 ssl;
+        ssl_protocols TLSv1.2 TLSv1.3;
+        server_name w.example;
+        ssl_verify_client optional;
+        return 200 "w";
+    }
+    server {
+        listen 8080 ssl;
+        ssl_protocols TLSv1.2 TLSv1.3;
+        server_name s.example;
+        return 200 "s";
+    }
+}
+'''
+
+[[request]]
+path = "/"
+host = "v.example"
+sni = "v.example"
+resumed_hostname = "v.example"
+
+[[request]]
+path = "/"
+host = "v.example"
+sni = "v.example"
+resumed_hostname = "s.example"
+
+[[request]]
+path = "/"
+host = "v.example"
+sni = "v.example"
+resumed_hostname = "w.example"
+
+[[request]]
+path = "/"
+host = "v.example"
+sni = "v.example"
+resumed_hostname = "other.example"
+
+[[request]]
+path = "/"
+host = "v.example"
+sni = "s.example"
+resumed_hostname = "v.example"
+
+[[request]]
+path = "/"
+host = "s.example"
+sni = "s.example"
+resumed_hostname = "v.example"
+
+[[request]]
+path = "/"
+host = "s.example"
+sni = "v.example"
+resumed_hostname = "s.example"
+
+[[request]]
+path = "/"
+host = "v.example"
+sni = "other.example"
+resumed_hostname = "v.example"
+
+[[request]]
+path = "/"
+host = "other.example"
+sni = "other.example"
+resumed_hostname = "s.example"
