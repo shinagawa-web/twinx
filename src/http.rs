@@ -1078,7 +1078,7 @@ pub(crate) struct Response {
     file: Option<Box<FileBody>>,
     from_cache: bool,
     vary: bool,
-    tunnel: Option<Box<(Stream, String)>>,
+    tunnel: Option<Box<(Stream, String, Instant)>>,
     generated: bool,
     upstream: Vec<(String, String)>,
     internal: Option<Box<(String, Option<String>)>>,
@@ -3324,9 +3324,11 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     }
     if h2 { (bytes, body) = (bytes.min(head_len).saturating_sub("Transfer-Encoding: chunked\r\n".len()) + data + trailers.iter().map(|(n, v)| n.len() + v.len() + 4).sum::<usize>(), data); }
     if let Some(up) = resp.tunnel.take().filter(|_| written) {
-        let (up, url) = *up;
+        let (up, url, start) = *up;
         let times = [level.proxy_read_timeout, level.proxy_send_timeout, level.send_timeout].map(|t| Some(t).filter(|t| !t.is_zero()));
-        let (passed, late) = Box::pin(tunnel(stream, up, ahead, times)).await;
+        let (passed, late, [received, sent]) = Box::pin(tunnel(stream, up, ahead, times)).await;
+        if let Some(t) = resp.upstream_time.as_mut().and_then(|t| t.last_mut()) { t[2] = Some(crate::clock::since(start).as_millis()); }
+        if let Some(b) = resp.upstream_bytes.as_mut().and_then(|b| b.last_mut()) { (b[1], b[2]) = (b[1] + received, b[2] + sent); }
         if late { log_at(level, r, "info", &format!("{TIMED_OUT} while proxying upgraded connection"), &url); }
         (bytes, body) = (bytes + passed, body + passed);
     }
@@ -3354,16 +3356,17 @@ fn decimal(space: &mut [u8; 20], mut n: u64) -> &str {
     std::str::from_utf8(&space[at..]).unwrap_or_default()
 }
 
-async fn tunnel(client: &mut Stream, mut up: Stream, ahead: &[u8], [read, send_up, send]: [Option<Duration>; 3]) -> (usize, bool) {
+async fn tunnel(client: &mut Stream, mut up: Stream, ahead: &[u8], [read, send_up, send]: [Option<Duration>; 3]) -> (usize, bool, [u64; 2]) {
     let (mut passed, mut late, last) = (0, false, std::cell::Cell::new(Some(Instant::now())));
+    let (mut received, sent) = (0, std::cell::Cell::new(0));
     {
         let ((mut from_client, mut to_client), (mut from_up, mut to_up)) = (tokio::io::split(&mut *client), tokio::io::split(&mut up));
         let upward = async {
             let mut buf = vec![0u8; 16384];
-            if let Some(late) = send_on(&mut to_up, ahead, send_up, &last).await { return late }
+            if let Some(late) = send_on(&mut to_up, ahead, send_up, (&last, &sent)).await { return late }
             while let Ok(n @ 1..) = from_client.read(&mut buf).await {
                 if last.get().is_some() { last.set(Some(Instant::now())); }
-                if let Some(late) = send_on(&mut to_up, &buf[..n], send_up, &last).await { return late }
+                if let Some(late) = send_on(&mut to_up, &buf[..n], send_up, (&last, &sent)).await { return late }
             }
             false
         };
@@ -3371,6 +3374,7 @@ async fn tunnel(client: &mut Stream, mut up: Stream, ahead: &[u8], [read, send_u
             let mut buf = vec![0u8; 16384];
             while let Ok(n @ 1..) = from_up.read(&mut buf).await {
                 last.set(None);
+                received += n as u64;
                 if !write_all(&mut to_client, &buf[..n], send).await { return }
                 passed += n;
                 last.set(Some(Instant::now()));
@@ -3388,15 +3392,15 @@ async fn tunnel(client: &mut Stream, mut up: Stream, ahead: &[u8], [read, send_u
     }
     client.close();
     up.close();
-    (passed, late)
+    (passed, late, [received, sent.get()])
 }
 
-async fn send_on<W: AsyncWrite + Unpin>(to: &mut W, mut data: &[u8], time: Option<Duration>, last: &std::cell::Cell<Option<Instant>>) -> Option<bool> {
+async fn send_on<W: AsyncWrite + Unpin>(to: &mut W, mut data: &[u8], time: Option<Duration>, (last, sent): (&std::cell::Cell<Option<Instant>>, &std::cell::Cell<u64>)) -> Option<bool> {
     let mut moved = Instant::now();
     while !data.is_empty() {
         let idle = move || last.get().map_or(moved, |at| at.max(moved)).elapsed();
         match within(time.map(|t| t.saturating_sub(idle())), tokio::io::AsyncWriteExt::write(to, data)).await {
-            Some(Ok(n @ 1..)) => { data = &data[n..]; moved = Instant::now(); if last.get().is_some() { last.set(Some(moved)); } }
+            Some(Ok(n @ 1..)) => { data = &data[n..]; sent.set(sent.get() + n as u64); moved = Instant::now(); if last.get().is_some() { last.set(Some(moved)); } }
             Some(_) => return Some(false),
             None if time.is_some_and(|t| idle() >= t) => return Some(true),
             None => {}
@@ -4928,7 +4932,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
             let created = up.sticky_learn.iter().flat_map(|l| &l.plain.create).map(|t| t.render(r, &Sent { upstream: a.upstream.clone(), ..Sent::default() })).find(|v| !v.is_empty());
             up.learn(i, created, hashed.session.as_deref(), h);
         }
-        if let Some(up) = answer.as_mut().and_then(|a| a.tunnel.as_mut()) { up.1 = url(&addr, &uri); }
+        if let Some(up) = answer.as_mut().and_then(|a| a.tunnel.as_mut()) { (up.1, up.2) = (url(&addr, &uri), start); }
         if let Some(rest) = answer.as_mut().and_then(|a| a.rest.as_mut()).filter(|_| !again) {
             (rest.started, rest.trailers, rest.to) = (start, trailers, Some((scheme, addr.clone(), if named { std::mem::take(&mut uri) } else { String::new() })));
             (rest.slot, rest.home, rest.held) = (Some(slot).filter(|_| level.proxy_h2), Some((up.clone(), addr.clone(), tag)), held.take());
@@ -5381,7 +5385,7 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
         let again = ["expires", "etag", "last-modified"].iter().any(|h| name.eq_ignore_ascii_case(h)) && resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case(name));
         if !again && !HOP.iter().any(|h| name.eq_ignore_ascii_case(h)) { resp.headers.push((name.to_string(), value.to_string())); }
     }
-    if status == 101 && upgrade { return Ok((Response { body: answer[end..].to_vec(), tunnel: Some(Box::new((conn.stream, String::new()))), ..resp }, None)); }
+    if status == 101 && upgrade { return Ok((Response { body: answer[end..].to_vec(), tunnel: Some(Box::new((conn.stream, String::new(), start))), ..resp }, None)); }
     let values = |name: &str| resp.upstream.iter().filter(|h| h.0.eq_ignore_ascii_case(name)).map(|h| h.1.as_str()).collect::<Vec<_>>();
     let (length, chunked) = match (&values("content-length")[..], &values("transfer-encoding")[..]) {
         ([], []) => (None, false),
@@ -6885,11 +6889,47 @@ pub(crate) mod tests {
             assert_eq!(&buf, b"pong");
             drop(server);
             assert_eq!(client.read(&mut buf).await.unwrap(), 0);
-            assert_eq!(t.await.unwrap(), (4, false));
+            assert_eq!(t.await.unwrap(), (4, false, [4, 9]));
             let ((mut accepted, _client), (up, mut server)) = (pair().await, pair().await);
-            assert_eq!(tunnel(&mut accepted, up, b"", [Some(Duration::from_millis(50)), None, None]).await, (0, true));
+            assert_eq!(tunnel(&mut accepted, up, b"", [Some(Duration::from_millis(50)), None, None]).await, (0, true, [0, 0]));
             assert_eq!(server.read(&mut buf).await.unwrap(), 0);
         });
+    }
+
+    #[test]
+    fn the_log_counts_the_upgraded_part_of_a_connection() {
+        let _busy = serving_on();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (addr, log) = (listener.local_addr().unwrap(), log_path("upgraded"));
+        let head = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: upgrade\r\n\r\n";
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let (mut asked, mut buf) = (Vec::new(), [0u8; 1024]);
+            while !asked.ends_with(b"\r\n\r\n") { let n = s.read(&mut buf).unwrap(); assert!(n > 0); asked.extend_from_slice(&buf[..n]); }
+            s.write_all(format!("{head}early").as_bytes()).unwrap();
+            s.read_exact(&mut buf[..300]).unwrap();
+            thread::sleep(Duration::from_millis(300));
+            s.write_all(&[b'z'; 1000]).unwrap();
+            asked.len()
+        });
+        let http = format!("log_format f '$status $upstream_bytes_received $upstream_bytes_sent $upstream_response_length $upstream_response_time'; access_log {} f; \
+                            server {{ location / {{ proxy_pass http://{addr}; proxy_http_version 1.1; proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection upgrade; }} }}", log.display());
+        block_on(async {
+            let (mut client, task) = served_by(&http).await;
+            client.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nUpgrade: x\r\nConnection: upgrade\r\n\r\n").await.unwrap();
+            let (mut got, mut buf) = (Vec::new(), [0u8; 4096]);
+            while !got.ends_with(b"early") { let n = client.read(&mut buf).await.unwrap(); assert!(n > 0); got.extend_from_slice(&buf[..n]); }
+            client.write_all(&[b'c'; 300]).await.unwrap();
+            let mut rest = Vec::new();
+            client.read_to_end(&mut rest).await.unwrap();
+            assert_eq!(rest.len(), 1000);
+            drop(client);
+            within(Some(Duration::from_secs(2)), task).await.unwrap().unwrap();
+        });
+        let (asked, line) = (server.join().unwrap(), logged(&log));
+        let (counts, time) = line.trim_end().rsplit_once(' ').unwrap();
+        assert_eq!(counts, format!("101 {} {} 0", head.len() + 5 + 1000, asked + 300));
+        assert!(time.parse::<f64>().unwrap() >= 0.3, "{line}");
     }
 
     #[test]
