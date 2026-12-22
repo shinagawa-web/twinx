@@ -5,6 +5,7 @@ use crate::vars::Template;
 
 pub struct Split {
     pub source: Template,
+    pub volatile: bool,
     parts: Parts,
 }
 
@@ -53,7 +54,7 @@ pub fn read(d: &Directive, protocol: &str) -> Result<(String, Parts), String> {
 pub fn define(names: &crate::vars::Names, declared: Declared) -> Result<(), String> {
     for (d, slot, parts) in declared {
         let source = Template::parse_in(names, &d.args[0]).map_err(|e| crate::units::at(d, e))?;
-        let _ = slot.set(Split { source, parts });
+        let _ = slot.set(Split { source, volatile: crate::vars::uncached(&d.args[1][1..]), parts });
     }
     Ok(())
 }

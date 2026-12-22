@@ -328,7 +328,7 @@ pub fn parse_in(args: &[String], block: &[Directive], at: &str, stream: bool, wa
     let name = args.last().and_then(|a| a.strip_prefix('$')).ok_or_else(|| format!("invalid variable name \"{}\" in {at}", args.last().map_or("", |a| a.as_str())))?;
     crate::vars::definable(name, if stream { "stream" } else { "http" }).map_err(|e| format!("{e} in {at}"))?;
     let (mut ranges, mut tree) = (false, false);
-    let mut geo = Geo { source: Source::default(), proxies: Vec::new(), recursive: false, volatile: false, default: None, kind: Kind::Nets(Vec::new()) };
+    let mut geo = Geo { source: Source::default(), proxies: Vec::new(), recursive: false, volatile: !stream && crate::vars::uncached(name), default: None, kind: Kind::Nets(Vec::new()) };
     let (mut nets, mut all) = (Nets::default(), Chunks::new());
     for d in block {
         let at = &d.at;

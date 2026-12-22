@@ -52,7 +52,9 @@ pub fn declare(names: &mut Names, block: &[Directive]) -> Result<(), String> {
     let names = &*names;
     for (d, slot) in maps.into_iter().zip(slots) {
         crate::vars::definable(&d.args[1][1..], "http").map_err(|e| crate::units::at(d, e))?;
-        let _ = slot.set(parse(&d.args[0], d.block.as_deref().unwrap_or_default(), &|s: &str| Template::parse_in(names, s))?);
+        let mut map = parse(&d.args[0], d.block.as_deref().unwrap_or_default(), &|s: &str| Template::parse_in(names, s))?;
+        map.volatile |= crate::vars::uncached(&d.args[1][1..]);
+        let _ = slot.set(map);
     }
     Ok(())
 }

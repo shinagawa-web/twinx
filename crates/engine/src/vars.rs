@@ -47,6 +47,10 @@ pub fn definable(written: &str, protocol: &str) -> Result<(), String> {
     if !changeable && builtin() { Err(format!("the duplicate \"{written}\" variable")) } else { Ok(()) }
 }
 
+pub fn uncached(name: &str) -> bool {
+    matches!(&*lowered(name), "args" | "limit_rate" | "proxy_host" | "proxy_port" | "ssl_early_data")
+}
+
 fn unknown(analyzing: bool, names: Option<&Names>, name: &str) -> Result<Var, String> {
     if !analyzing || !nginx_has(name, "http") { return Err(format!("unknown \"{name}\" variable")); }
     if let Some(names) = names {
@@ -265,12 +269,12 @@ impl Var {
         let builtin = || {
             let since = match name { "http3" => "1.25", "request_port" | "is_request_port" => "1.29", "connection_time" => "1.19", _ => "1.18" };
             let var = known.into_iter().find(|(n, _)| *n == name && crate::nginx_version::since(since)).map(|(_, v)| v)?;
-            if kept(&var) { own().or(Some(var)) } else { Some(var) }
+            if kept(&var) || matches!(var, Var::Args | Var::LimitRate | Var::ProxyHost | Var::ProxyPort) && name != "query_string" { own().or(Some(var)) } else { Some(var) }
         };
-        let var = found.or_else(builtin).or_else(|| GEOIP.into_iter().find(|v| *v == name).map(Var::Geoip)).or_else(|| names.filter(|_| defines("geo")).and_then(|n| geo::find_in(&n.geos, name)).map(Var::Geo))
+        let var = found.map(|v| own().unwrap_or(v)).or_else(builtin).or_else(|| GEOIP.into_iter().find(|v| *v == name).map(Var::Geoip)).or_else(|| names.filter(|_| defines("geo")).and_then(|n| geo::find_in(&n.geos, name)).map(Var::Geo))
             .or_else(|| names.filter(|_| defines("map")).and_then(|n| map::find_in(&n.maps, name)).map(Var::Map))
             .or_else(|| names.filter(|_| defines("split_clients")).and_then(|n| split::find_in(&n.splits, name)).map(Var::Split)).or_else(capture).or_else(user).or_else(|| (name == "uid_reset").then_some(Var::UidReset));
-        let var = var.map(|v| if (kept(&v) || is_prefixed) && declared() { Var::Set(name.to_string(), Box::new(v)) } else { v });
+        let var = var.map(|v| if (kept(&v) || is_prefixed) && !matches!(name, "args" | "limit_rate") && declared() { Var::Set(name.to_string(), Box::new(v)) } else { v });
         if matches!(var, Some(Var::DocumentRoot | Var::RealpathRoot | Var::RequestFilename | Var::FastcgiScriptName | Var::FastcgiPathInfo)) && let Some(names) = names { names.files.store(true, std::sync::atomic::Ordering::Relaxed); }
         var
     }
@@ -351,6 +355,37 @@ mod tests {
         assert!(!matches!(Var::named_in(&names, "x"), Some(Var::Map(_))));
         names.defined.push(("x".into(), "map"));
         assert!(matches!(Var::named_in(&names, "x"), Some(Var::Map(_))));
+    }
+
+    #[test]
+    fn a_map_of_a_prefixed_or_changeable_name_replaces_the_builtin_variable() {
+        let names = ["args", "limit_rate", "proxy_host", "proxy_port", "http_x", "arg_z", "cookie_c", "sent_http_s", "sent_trailer_s", "upstream_http_u", "upstream_cookie_u", "upstream_trailer_u"];
+        for name in names {
+            let mut mapped = Names::default();
+            mapped.maps.push((name.into(), std::sync::Arc::new(std::sync::OnceLock::new())));
+            assert!(!matches!(Var::named_in(&mapped, name), Some(Var::Map(_))), "{name}");
+            mapped.defined.push((name.into(), "map"));
+            assert!(matches!(Var::named_in(&mapped, name), Some(Var::Map(_))), "{name}");
+            add_user(&mut mapped.user, name);
+            match Var::named_in(&mapped, name) {
+                Some(Var::Map(_)) => assert!(matches!(name, "args" | "limit_rate"), "{name}"),
+                Some(Var::Set(_, var)) => assert!(matches!(*var, Var::Map(_)), "{name}"),
+                other => panic!("{name} {other:?}"),
+            }
+            assert_eq!((Var::named_in(&mapped, "query_string"), Var::named_in(&mapped, "http_other")), (Some(Var::Args), Some(Var::Http("other".into()))));
+        }
+    }
+
+    #[test]
+    fn a_map_of_an_uncached_builtin_variable_is_volatile() {
+        for (name, volatile) in [("$args", true), ("$Limit_Rate", true), ("$proxy_host", true), ("$http_x", false), ("$own", false)] {
+            let block = crate::config::parse(&format!("map $uri {name} {{ default a; }} split_clients $uri {name} {{ * a; }}"), std::path::Path::new("t"), &crate::config::tests::Mem(Vec::new())).unwrap();
+            let mut names = Names::default();
+            map::declare(&mut names, &block).unwrap();
+            let splits = split::declare(&mut names, &block).unwrap();
+            split::define(&names, splits).unwrap();
+            assert_eq!((names.maps[0].1.get().unwrap().volatile, names.splits[0].1.get().unwrap().volatile), (volatile, volatile), "{name}");
+        }
     }
 
     #[test]

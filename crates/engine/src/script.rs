@@ -428,7 +428,7 @@ impl Values for Asked {
             }
             Var::Unprovided(_) => Value::NotFound,
             Var::Map(slot) => slot.0.get().map_or(Value::Unknown, |map| self.mapped(map)),
-            Var::Split(slot) => slot.0.get().map_or(Value::Unknown, |split| self.keep(std::ptr::from_ref(split).cast(), false, || crate::split::evaluate(split, self))),
+            Var::Split(slot) => slot.0.get().map_or(Value::Unknown, |split| self.keep(std::ptr::from_ref(split).cast(), split.volatile, || crate::split::evaluate(split, self))),
             Var::Geo(geo) => self.keep(std::sync::Arc::as_ptr(geo).cast(), geo.volatile, || crate::geo::evaluate(geo, self)),
             _ => Value::Unknown,
         }

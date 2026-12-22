@@ -1,0 +1,135 @@
+conf = '''
+events { }
+http {
+    map $uri $args { default "map $uri"; }
+    map $uri $http_x { default "map $uri"; }
+    map $uri $arg_z { default "map $uri"; }
+    map $uri $cookie_c { default "map $uri"; }
+    map $uri $upstream_http_u { default "map $uri"; }
+    map $uri $upstream_cookie_u { default "map $uri"; }
+    map $uri $upstream_trailer_u { default "map $uri"; }
+    map $uri $sent_http_s { default "map $uri"; }
+    map $uri $sent_trailer_s { default "map $uri"; }
+    map $uri $limit_rate { default "map $uri"; }
+    geo $arg_ip $http_g { default geo; 10.0.0.0/8 ten; }
+    geo $arg_ip $arg_g { default geo; 10.0.0.0/8 ten; }
+    geo $arg_ip $cookie_g { default geo; 10.0.0.0/8 ten; }
+    geo $arg_ip $sent_http_g { default geo; 10.0.0.0/8 ten; }
+    split_clients $uri $http_p { * split; }
+    split_clients $uri $arg_p { * split; }
+    split_clients $uri $cookie_p { * split; }
+    split_clients $uri $upstream_http_p { * split; }
+    map $uri $Http_Upper { default "map $uri"; }
+    map $http_x $chained { default "chained $http_x"; }
+    map $uri $http_twice { default first; }
+    geo $arg_ip $http_twice { default second; }
+    server {
+        listen 8080;
+        location /args { return 200 "[$args] [$query_string] [$is_args] [$request_uri]"; }
+        location /map { return 200 "[$http_x] [$arg_z] [$cookie_c] [$upstream_http_u] [$upstream_cookie_u] [$upstream_trailer_u] [$sent_http_s] [$sent_trailer_s] [$limit_rate]"; }
+        location /geo { return 200 "[$http_g] [$arg_g] [$cookie_g] [$sent_http_g]"; }
+        location /split { return 200 "[$http_p] [$arg_p] [$cookie_p] [$upstream_http_p]"; }
+        location /other { return 200 "[$http_upper] [$chained] [$http_twice] [$http_y] [$arg_y] [$cookie_y]"; }
+        location /if { if ($http_x) { return 403; } return 200 no; }
+        location /is { if ($args = "map /is") { return 403; } return 200 no; }
+        location /set/args { set $was $args; set $args "a=$arg_b"; return 200 "[$was] [$args] [$query_string] [$arg_a]"; }
+        location /set/rate { set $limit_rate 1000k; return 200 "[$limit_rate]"; }
+        location /set/read { set $was "$http_x $arg_z $cookie_c"; set $http_x h; set $arg_z a; set $cookie_c c; return 200 "[$was] [$http_x] [$arg_z] [$cookie_c] [$chained]"; }
+        location /set/plain { set $http_q "x$http_q"; set $arg_q "x$arg_q"; return 200 "[$http_q] [$arg_q]"; }
+        location /moved { set $was "$args $http_x $limit_rate"; rewrite ^ /to last; }
+        location /to { return 200 "[$was] [$args] [$http_x] [$limit_rate] [$query_string]"; }
+        location /redirect { rewrite ^ /to?$args redirect; }
+    }
+}
+'''
+
+[[request]]
+path = "/args"
+
+[[request]]
+path = "/args?z=az&g=ag&p=ap&y=ay&q=aq&b=ab&ip=10.0.0.1"
+headers = { X = "hx", G = "hg", P = "hp", Upper = "hu", Twice = "ht", Y = "hy", Q = "hq", Cookie = "c=cc; g=cg; p=cp; y=cy" }
+
+[[request]]
+path = "/map"
+
+[[request]]
+path = "/map?z=az&g=ag&p=ap&y=ay&q=aq&b=ab&ip=10.0.0.1"
+headers = { X = "hx", G = "hg", P = "hp", Upper = "hu", Twice = "ht", Y = "hy", Q = "hq", Cookie = "c=cc; g=cg; p=cp; y=cy" }
+
+[[request]]
+path = "/geo"
+
+[[request]]
+path = "/geo?z=az&g=ag&p=ap&y=ay&q=aq&b=ab&ip=10.0.0.1"
+headers = { X = "hx", G = "hg", P = "hp", Upper = "hu", Twice = "ht", Y = "hy", Q = "hq", Cookie = "c=cc; g=cg; p=cp; y=cy" }
+
+[[request]]
+path = "/split"
+
+[[request]]
+path = "/split?z=az&g=ag&p=ap&y=ay&q=aq&b=ab&ip=10.0.0.1"
+headers = { X = "hx", G = "hg", P = "hp", Upper = "hu", Twice = "ht", Y = "hy", Q = "hq", Cookie = "c=cc; g=cg; p=cp; y=cy" }
+
+[[request]]
+path = "/other"
+
+[[request]]
+path = "/other?z=az&g=ag&p=ap&y=ay&q=aq&b=ab&ip=10.0.0.1"
+headers = { X = "hx", G = "hg", P = "hp", Upper = "hu", Twice = "ht", Y = "hy", Q = "hq", Cookie = "c=cc; g=cg; p=cp; y=cy" }
+
+[[request]]
+path = "/if"
+
+[[request]]
+path = "/if?z=az&g=ag&p=ap&y=ay&q=aq&b=ab&ip=10.0.0.1"
+headers = { X = "hx", G = "hg", P = "hp", Upper = "hu", Twice = "ht", Y = "hy", Q = "hq", Cookie = "c=cc; g=cg; p=cp; y=cy" }
+
+[[request]]
+path = "/is"
+
+[[request]]
+path = "/is?z=az&g=ag&p=ap&y=ay&q=aq&b=ab&ip=10.0.0.1"
+headers = { X = "hx", G = "hg", P = "hp", Upper = "hu", Twice = "ht", Y = "hy", Q = "hq", Cookie = "c=cc; g=cg; p=cp; y=cy" }
+
+[[request]]
+path = "/set/args"
+
+[[request]]
+path = "/set/args?z=az&g=ag&p=ap&y=ay&q=aq&b=ab&ip=10.0.0.1"
+headers = { X = "hx", G = "hg", P = "hp", Upper = "hu", Twice = "ht", Y = "hy", Q = "hq", Cookie = "c=cc; g=cg; p=cp; y=cy" }
+
+[[request]]
+path = "/set/rate"
+
+[[request]]
+path = "/set/rate?z=az&g=ag&p=ap&y=ay&q=aq&b=ab&ip=10.0.0.1"
+headers = { X = "hx", G = "hg", P = "hp", Upper = "hu", Twice = "ht", Y = "hy", Q = "hq", Cookie = "c=cc; g=cg; p=cp; y=cy" }
+
+[[request]]
+path = "/set/read"
+
+[[request]]
+path = "/set/read?z=az&g=ag&p=ap&y=ay&q=aq&b=ab&ip=10.0.0.1"
+headers = { X = "hx", G = "hg", P = "hp", Upper = "hu", Twice = "ht", Y = "hy", Q = "hq", Cookie = "c=cc; g=cg; p=cp; y=cy" }
+
+[[request]]
+path = "/set/plain"
+
+[[request]]
+path = "/set/plain?z=az&g=ag&p=ap&y=ay&q=aq&b=ab&ip=10.0.0.1"
+headers = { X = "hx", G = "hg", P = "hp", Upper = "hu", Twice = "ht", Y = "hy", Q = "hq", Cookie = "c=cc; g=cg; p=cp; y=cy" }
+
+[[request]]
+path = "/moved"
+
+[[request]]
+path = "/moved?z=az&g=ag&p=ap&y=ay&q=aq&b=ab&ip=10.0.0.1"
+headers = { X = "hx", G = "hg", P = "hp", Upper = "hu", Twice = "ht", Y = "hy", Q = "hq", Cookie = "c=cc; g=cg; p=cp; y=cy" }
+
+[[request]]
+path = "/redirect"
+
+[[request]]
+path = "/redirect?z=az&g=ag&p=ap&y=ay&q=aq&b=ab&ip=10.0.0.1"
+headers = { X = "hx", G = "hg", P = "hp", Upper = "hu", Twice = "ht", Y = "hy", Q = "hq", Cookie = "c=cc; g=cg; p=cp; y=cy" }
