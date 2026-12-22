@@ -1344,6 +1344,20 @@ mod tests {
     }
 
     #[test]
+    fn a_directory_in_place_of_a_host_key_or_an_include_is_refused_at_the_read() {
+        let error = |text: &str| at_nginx(Some("1.31"), check_failed, || check_json_given(&format!("{{\"/c/a\":{},\"/d/f\":\"\"}}", quote(text)), "/c/a", true, "{}"));
+        let read = r#"{"error":{"message":"pread() \"/d\" failed (21: Is a directory)""#;
+        for (text, start) in [
+            ("events { }\nhttp { server {\nquic_host_key /d;\n} }\n", format!("{read},\"file\":\"/c/a\",\"line\":3")),
+            ("events { }\nhttp { server {\nnosuch;\nquic_host_key /d;\n} }\n", r#"{"error":{"message":"unknown directive \"nosuch\"""#.to_string()),
+            ("events { }\ninclude /d;\n", format!("{read},\"file\":null,\"line\":null")),
+        ] {
+            let said = error(text);
+            assert!(said.starts_with(&start), "{text} {said}");
+        }
+    }
+
+    #[test]
     fn a_host_name_takes_the_place_of_the_hostname_variable_in_server_name_at_every_minor() {
         let files = |text: &str| format!("{{\"m\":{}}}", quote(&format!("events {{ }}\n{text}\n")));
         let hosts = [r#"{"hostname":"Web1.Example"}"#, r#"{"hostname":null}"#, "{}"];

@@ -1830,14 +1830,19 @@ fn auth_basic(level: &Level, r: &Request) -> Option<Box<Response>> {
         return challenge();
     };
     let path = prefix.join(file.render(r, &Sent::default()));
-    let text = match std::fs::read(&path) {
-        Ok(text) => text,
+    let mut text = Vec::new();
+    let mut opened = match std::fs::File::open(&path) {
+        Ok(file) => file,
         Err(e) => {
             let missing = e.kind() == std::io::ErrorKind::NotFound;
             log_at(level, r, if missing { "error" } else { "crit" }, &format!("open() \"{}\" failed {}", path.display(), os_error(&e)), "");
             return Some(Box::new(special(if missing { 403 } else { 500 })));
         }
     };
+    if let Err(e) = std::io::Read::read_to_end(&mut opened, &mut text) {
+        log_at(level, r, "crit", &format!("pread() \"{}\" failed {}", path.display(), os_error(&e)), "");
+        return Some(Box::new(special(500)));
+    }
     let user_text = String::from_utf8_lossy(&user);
     match crate::auth::password(&text, &user) {
         Some(stored) if crate::auth::verify(&key, stored) => None,
@@ -10998,6 +11003,21 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert!(s.locations[3].level.satisfy_any && !s.locations[5].level.satisfy_any);
         assert!(crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", "http { allow 1.2.3; }"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap_err().starts_with("invalid parameter \"1.2.3\""));
         assert!(crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", "http { satisfy some; }"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap_err().starts_with("invalid value \"some\" in t:"));
+    }
+
+    #[test]
+    fn a_user_file_that_is_a_directory_is_refused_at_the_read() {
+        let (log, dir) = (log_path("user-file"), std::env::temp_dir());
+        let text = format!("events {{ }} http {{ error_log {}; auth_basic r; server {{ location /d {{ auth_basic_user_file {}; }} location /n {{ auth_basic_user_file /none/users; }} }} }}", log.display(), dir.display());
+        let config = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &dir).unwrap();
+        let s = &config.servers[0];
+        for (target, status, said) in [("/d", 500, format!(" [crit] {}#0: pread() \"{}\" failed (21: Is a directory)", std::process::id(), dir.display())), ("/n", 403, format!(" [error] {}#0: open() \"/none/users\" failed (2: No such file or directory)", std::process::id()))] {
+            let (_, r) = request(&format!("GET {target} HTTP/1.0\nAuthorization: Basic YTpi\n\n"));
+            assert_eq!(block_on(respond(s, &r, Ok(()), location(s, &r.uri), None)).0.status, status);
+            let text = std::fs::read_to_string(&log).unwrap();
+            assert!(text.contains(&said), "{text}");
+        }
+        std::fs::remove_file(&log).unwrap();
     }
 
     #[test]

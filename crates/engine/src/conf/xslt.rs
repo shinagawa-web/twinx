@@ -89,7 +89,7 @@ fn places<'a>(block: &'a [Directive], out: &mut Vec<(&'a str, &'a str)>) {
 }
 
 pub fn host_key(main: &[Directive], error: &str) -> Option<Missing> {
-    if !error.starts_with("open() \"") && !error.contains("\" zero key size in ") { return None }
+    if !error.starts_with("open() \"") && !error.starts_with("pread() \"") && !error.contains("\" zero key size in ") { return None }
     let http = main.iter().position(|d| d.name == "http")?;
     let mut all = Vec::new();
     places(main, &mut all);

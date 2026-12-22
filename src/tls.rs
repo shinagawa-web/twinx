@@ -146,7 +146,12 @@ fn private_key(key: &Path, passwords: Option<&Path>, kept: bool) -> Result<(Key,
     if let Some(spec) = key.to_str().filter(|k| k.starts_with("engine:")) {
         return crate::pkcs11::engine_key(spec).map(|k| (Key::Signing(k), false)).map_err(|e| engine_error(spec, &e));
     }
-    let passwords = passwords.map(|p| std::fs::read_to_string(p).map_err(|e| format!("open() \"{}\" failed ({e})", p.display()))).transpose()?;
+    let passwords = passwords.map(|p| {
+        let mut text = String::new();
+        let mut opened = std::fs::File::open(p).map_err(|e| crate::spool::failed("open()", p, &e))?;
+        std::io::Read::read_to_string(&mut opened, &mut text).map_err(|e| crate::spool::failed("read()", p, &e))?;
+        Ok::<_, String>(text)
+    }).transpose()?;
     if let Some(spec) = key.to_str().filter(|k| k.strip_prefix("store:").and_then(crate::pkcs11::store_scheme).is_some()) {
         let password = passwords.as_deref().map(|p| p.lines().next().unwrap_or_default());
         let (signing, asked) = crate::pkcs11::store_key(spec, crate::openssl_conf::load(), password)?;
@@ -2142,6 +2147,7 @@ zj0EAwIDSQAwRgIhAKrH2gSMjnYnNwAuqh5X34wyu2L1YI9k8XkzT+cGx1t6AiEA
         assert_eq!(load(&none, &dir.join("k.pem"), None, false).unwrap_err(), format!("cannot load certificate \"{0}\": BIO_new_file() failed (SSL: error:80000002:system library::No such file or directory:calling fopen({0}, r) error:10000080:BIO routines::no such file)", none.display()));
         assert_eq!(load(&dir.join("c.pem"), &dir.join("c.pem"), None, false).unwrap_err(), format!("cannot load certificate key \"{}\"", dir.join("c.pem").display()));
         assert!(load(&dir.join("c.pem"), &dir.join("k.pem"), Some(&dir.join("none")), false).unwrap_err().starts_with("open() "));
+        assert_eq!(load(&dir.join("c.pem"), &dir.join("k.pem"), Some(&dir), false).unwrap_err(), format!("read() \"{}\" failed (21: Is a directory)", dir.display()));
         assert_eq!(trusted(&dir.join("c.pem")).unwrap().len(), 1);
     }
 

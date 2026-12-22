@@ -55,7 +55,8 @@ impl Load {
             Ok(key) => key,
             Err(Unread::NotGiven) if files.whole() => return Err(format!("open() \"{}\" failed (2: No such file or directory) in {}", self.path.display(), self.at)),
             Err(Unread::NotGiven) => return Ok(None),
-            Err(Unread::Open(code, text) | Unread::Read(code, text)) => return Err(format!("open() \"{}\" failed ({code}: {text}) in {}", self.path.display(), self.at)),
+            Err(Unread::Open(code, text)) => return Err(format!("open() \"{}\" failed ({code}: {text}) in {}", self.path.display(), self.at)),
+            Err(Unread::Read(code, text)) => return Err(format!("pread() \"{}\" failed ({code}: {text}) in {}", self.path.display(), self.at)),
         };
         if key.is_empty() { return Err(format!("\"{}\" zero key size in {}", self.path.display(), self.at)) }
         Ok(Some(key.into()))
@@ -95,6 +96,8 @@ mod tests {
             match path.to_str() {
                 Some("/c/empty.key") => Ok(Vec::new()),
                 Some("/c/one.key") => Ok(b"x".to_vec()),
+                Some("/c/directory") => Err(Unread::Read(21, "Is a directory".into())),
+                Some("/c/closed.key") => Err(Unread::Open(13, "Permission denied".into())),
                 _ => Err(Unread::NotGiven),
             }
         }
@@ -111,6 +114,13 @@ mod tests {
             assert_eq!(read("/c/empty.key", whole), Err("\"/c/empty.key\" zero key size in t:3".into()));
             assert_eq!(read("/c/one.key", whole), Ok(Some(b"x".to_vec())));
         }
+    }
+
+    #[test]
+    fn a_host_key_that_opens_and_cannot_be_read_is_refused_at_the_read() {
+        let read = |path: &str| Load { path: path.into(), at: "t:3".into(), id: 0 }.read(&Given { whole: true }).unwrap_err();
+        assert_eq!(read("/c/directory"), "pread() \"/c/directory\" failed (21: Is a directory) in t:3");
+        assert_eq!(read("/c/closed.key"), "open() \"/c/closed.key\" failed (13: Permission denied) in t:3");
     }
 
     #[test]

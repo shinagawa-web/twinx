@@ -16,7 +16,7 @@ impl crate::config::Files for Disk {
     fn read(&self, path: &Path) -> Result<(Vec<u8>, impl Sized), String> {
         let mut f = File::open(path).map_err(|e| crate::spool::failed("open()", path, &e))?;
         let mut text = Vec::new();
-        f.read_to_end(&mut text).map_err(|e| crate::spool::failed("read()", path, &e))?;
+        f.read_to_end(&mut text).map_err(|e| crate::spool::failed("pread()", path, &e))?;
         Ok((text, f))
     }
 

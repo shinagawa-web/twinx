@@ -304,7 +304,7 @@ fn reading_http_stream_and_mail_takes_machine_facts_from_the_host_only() {
         ("http { geoip_country /fake/none; }", "GeoIP_open(\"/fake/none\") failed in t.conf:1"),
         ("stream { geoip_org /fake/directory; }", "GeoIP_open(\"/fake/directory\") failed in t.conf:1"),
         ("http { quic_host_key /fake/none; }", "open() \"/fake/none\" failed (2: No such file or directory) in t.conf:1"),
-        ("http { quic_host_key /fake/directory; }", "open() \"/fake/directory\" failed (21: Is a directory) in t.conf:1"),
+        ("http { quic_host_key /fake/directory; }", "pread() \"/fake/directory\" failed (21: Is a directory) in t.conf:1"),
     ] { assert_eq!(build_fake(text).unwrap_err(), error, "{text}") }
 }
 
