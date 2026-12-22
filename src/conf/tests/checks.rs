@@ -352,7 +352,7 @@ fn a_check_leaves_no_memory_file_descriptor_or_thread() {
         let shared = std::fs::read_to_string("/proc/self/maps").unwrap().lines().filter(|l| l.split(' ').nth(1).is_some_and(|p| p.ends_with('s'))).count();
         (shared, names(Path::new("/proc/self/fd")).len(), names(Path::new("/proc/self/task")), names(&dir))
     };
-    let zones = "ssl_ocsp_cache shared:o:1m; ssl_session_cache shared:s:1m; limit_req_zone $uri zone=l:1m rate=1r/s; limit_conn_zone $uri zone=l:1m; proxy_cache_path cache keys_zone=k:1m; open_file_cache max=10;";
+    let zones = "ssl_ocsp_cache shared:o:1m; ssl_session_cache shared:s:1m; limit_req_zone $uri zone=l:1m rate=1r/s; limit_conn_zone $uri zone=n:1m; proxy_cache_path cache keys_zone=k:1m; open_file_cache max=10;";
     let text = |end: &str| format!("error_log e.log; pid p.pid; thread_pool t threads=2; events {{ }} http {{ {zones} access_log a.log combined buffer=4k flush=1s; resolver 127.0.0.1:5353; upstream u {{ zone u 1m; server 127.0.0.1:1; }} server {{ listen 127.0.0.1:8080; location / {{ proxy_pass https://u; proxy_cache k; }} }} {end} }} stream {{ limit_conn_zone $remote_addr zone=l:1m; server {{ listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; proxy_ssl on; }} }}");
     let before = left();
     for (end, error) in [("", None), ("log_not_found bogus;", Some("invalid value \"bogus\"")), ("limit_req_zone $uri zone=huge:1000000000m rate=1r/s;", Some("mmap("))] {

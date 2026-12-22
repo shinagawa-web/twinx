@@ -326,9 +326,9 @@ fn plain_loads<T>(text: &str, notes: Option<&mut Vec<crate::config::Note>>, pick
 #[test]
 fn limit_zone_loads_name_their_zone() {
     use crate::limit::{Kind, ZoneLoad};
-    let text = "events { } http {\nlimit_conn_zone $uri zone=c:1m;\nlimit_req_zone $uri zone=r:2m rate=1r/s;\nlimit_req_zone $uri zone=c:1m rate=1r/s;\nserver { listen 127.0.0.1:8080; }\n}\nstream {\nlimit_conn_zone $remote_addr zone=c:3m;\nserver { listen 127.0.0.1:9000; return a; }\n}";
+    let text = "events { } http {\nlimit_conn_zone $uri zone=c:1m;\nlimit_req_zone $uri zone=r:2m rate=1r/s;\nlimit_req_zone $uri zone=q:1m rate=1r/s;\nserver { listen 127.0.0.1:8080; }\n}\nstream {\nlimit_conn_zone $remote_addr zone=c:3m;\nserver { listen 127.0.0.1:9000; return a; }\n}";
     let load = |kind, zone: &str, size: u64, line: usize| ZoneLoad { kind, zone: zone.into(), size: size << 20, at: format!("t.conf:{line}") };
-    let expected = [load(Kind::Req, "r", 2, 3), load(Kind::Req, "c", 1, 4), load(Kind::Conn, "c", 1, 2), load(Kind::StreamConn, "c", 3, 8)];
+    let expected = [load(Kind::Req, "r", 2, 3), load(Kind::Req, "q", 1, 4), load(Kind::Conn, "c", 1, 2), load(Kind::StreamConn, "c", 3, 8)];
     let pick = |l: Load| if let Load::Limit(l) = l { Some(l) } else { None };
     assert_eq!(plain_loads(text, None, pick), expected);
     assert_eq!(plain_loads(text, Some(&mut Vec::new()), pick), expected);
@@ -337,7 +337,7 @@ fn limit_zone_loads_name_their_zone() {
 #[test]
 fn failing_limit_zones_keep_their_errors_and_order() {
     for (text, line) in [
-        ("http {\nlimit_conn_zone $uri zone=huge:1000000000m;\nlimit_req_zone $uri zone=huge:1000000000m rate=1r/s;\n}", 3),
+        ("http {\nlimit_conn_zone $uri zone=huge:1000000000m;\nlimit_req_zone $uri zone=huge_req:1000000000m rate=1r/s;\n}", 3),
         ("http {\nlimit_conn_zone $uri zone=huge:1000000000m;\n}\nstream {\nlimit_conn_zone $remote_addr zone=huge:1000000000m;\n}", 2),
         ("stream {\nlimit_conn_zone $remote_addr zone=huge:1000000000m;\n}\nhttp {\nlimit_conn_zone $uri zone=huge:1000000000m;\n}", 2),
     ] {
@@ -349,7 +349,7 @@ fn failing_limit_zones_keep_their_errors_and_order() {
 #[test]
 fn limit_zones_share_their_memory_between_levels_and_keep_it_on_a_reload_of_the_same_size() {
     use crate::limit::{hold, hold_with, verdict, Verdict};
-    let text = |size: &str| format!("http {{ limit_req_zone $remote_addr zone=d7b_zone:{size} rate=1r/m; limit_conn_zone $remote_addr zone=d7b_zone:{size}; limit_req zone=d7b_zone; limit_conn d7b_zone 1; server {{ listen 127.0.0.1:8080; location /a {{ limit_req zone=d7b_zone; limit_conn d7b_zone 1; }} }} }} \
+    let text = |size: &str| format!("http {{ limit_req_zone $remote_addr zone=d7b_req:{size} rate=1r/m; limit_conn_zone $remote_addr zone=d7b_zone:{size}; limit_req zone=d7b_req; limit_conn d7b_zone 1; server {{ listen 127.0.0.1:8080; location /a {{ limit_req zone=d7b_req; limit_conn d7b_zone 1; }} }} }} \
         stream {{ limit_conn_zone $remote_addr zone=d7b_zone:{size}; limit_conn d7b_zone 1; server {{ listen 127.0.0.1:9000; return a; }} server {{ listen 127.0.0.1:9001; limit_conn d7b_zone 1; return a; }} }}");
     let [first, second, resized] = ["1m", "1m", "2m"].map(|size| build_text(&text(size)).unwrap());
     let r = crate::vars::tests::request();

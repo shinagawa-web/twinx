@@ -1,0 +1,9 @@
+conf = '''
+events { }
+http {
+    limit_req_zone $binary_remote_addr zone=:1m rate=1r/s;
+    server {
+        listen 8080;
+    }
+}
+'''

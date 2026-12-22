@@ -71,7 +71,7 @@ pub fn declare_plain(block: &[Directive], names: &Names, min_size: u64, record: 
                 rate = Some(n.parse::<u64>().ok().filter(|&n| n > 0 && n < u64::MAX / 1000).ok_or_else(|| at(format!("invalid rate \"{a}\"")))? * 1000 / scale);
             }
         }
-        let (name, size) = zone.ok_or_else(|| at("\"limit_req_zone\" must have \"zone\" parameter".into()))?;
+        let (name, size) = zone.filter(|(name, _)| !name.is_empty()).ok_or_else(|| at("\"limit_req_zone\" must have \"zone\" parameter".into()))?;
         redeclared(&mut declared, d, &name, size)?;
         record(ZoneLoad { kind: Kind::Req, zone: name.clone(), size, at: d.at.clone() });
         zones.push(ReqZonePlain { name, key: Template::parse_in(names, &d.args[0]).map_err(at)?, rate: rate.unwrap_or(1000) });
@@ -92,6 +92,7 @@ fn conn_zones<K>(block: &[Directive], min_size: u64, kind: Kind, key: impl Fn(&s
     for d in block.iter().filter(|d| d.name == "limit_conn_zone") {
         let (at, value) = (|e: String| crate::units::at(d, e), &d.args[1]);
         let (name, size) = value.strip_prefix("zone=").ok_or_else(|| format!("invalid parameter \"{value}\"")).and_then(|z| sized(value, z, min_size)).map_err(at)?;
+        if name.is_empty() { return Err(at("\"limit_conn_zone\" must have \"zone\" parameter".into())) }
         redeclared(&mut declared, d, &name, size)?;
         record(ZoneLoad { kind, zone: name.clone(), size, at: d.at.clone() });
         zones.push(ConnZonePlain { name, key: key(&d.args[0]).map_err(at)? });
@@ -101,8 +102,32 @@ fn conn_zones<K>(block: &[Directive], min_size: u64, kind: Kind, key: impl Fn(&s
 
 fn sized(a: &str, zone: &str, min_size: u64) -> Result<(String, u64), String> {
     let (name, size) = zone.split_once(':').unwrap_or((zone, ""));
-    let size = crate::units::size(size).ok().filter(|_| !name.is_empty()).ok_or_else(|| format!("invalid zone size \"{a}\""))?;
+    let size = crate::units::size(size).ok().ok_or_else(|| format!("invalid zone size \"{a}\""))?;
     Some((name.to_string(), size)).filter(|_| size >= min_size).ok_or_else(|| format!("zone \"{a}\" is too small"))
+}
+
+fn declared_zone(d: &Directive, names: &Names, min_size: u64) -> Result<Option<(String, &'static str)>, String> {
+    let one = std::slice::from_ref(d);
+    Ok(match d.name.as_str() {
+        "limit_req_zone" => declare_plain(one, names, min_size, &mut |_| {})?.pop().map(|z| (z.name, "limit_req")),
+        "limit_conn_zone" => declare_conn_plain(one, names, min_size, &mut |_| {})?.pop().map(|z| (z.name, "limit_conn")),
+        name if name.ends_with("_cache_path") => d.args.iter().rev().find_map(|a| a.strip_prefix("keys_zone=")).and_then(|z| z.split(':').next()).map(|z| (z.to_string(), "cache")),
+        _ => None,
+    })
+}
+
+pub fn different_uses(block: &[Directive], names: &Names, min_size: u64) -> Result<(), String> {
+    let mut declared: Vec<(String, &str)> = Vec::new();
+    for d in block {
+        let Ok(zone) = declared_zone(d, names, min_size) else { return Ok(()) };
+        let Some((name, tag)) = zone else { continue };
+        match declared.iter().find(|z| z.0 == name) {
+            Some((_, first)) if *first != tag => return Err(crate::units::at(d, format!("the shared memory zone \"{name}\" is already declared for a different use"))),
+            Some(_) => return Ok(()),
+            None => declared.push((name, tag)),
+        }
+    }
+    Ok(())
 }
 
 pub fn conn_plain(args: &[String], limits: &[ConnPlain]) -> Result<ConnPlain, String> {
@@ -121,11 +146,59 @@ pub fn req_plain(args: &[String], limits: &[ReqPlain]) -> Result<ReqPlain, Strin
         match key {
             "zone" => zone = Some(value.to_string()),
             "burst" => burst = number(a, value, "burst value")? * 1000,
-            "delay" => delay = number(a, value, "delay")? * 1000,
+            "delay" => delay = number(a, value, "delay value")? * 1000,
             _ => delay = u64::MAX,
         }
     }
     let zone = zone.ok_or("\"limit_req\" must have \"zone\" parameter")?;
     if limits.iter().any(|l| l.zone == zone) { return Err("\"limit_req\" directive is duplicate".into()) }
     Ok(ReqPlain { zone, burst, delay })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::conf::{read, tests::Literals};
+    use std::path::Path;
+
+    fn error(text: &str) -> String {
+        let main = crate::config::parse(text, Path::new("t.conf"), &crate::config::tests::Mem(Vec::new())).unwrap();
+        read(&main, Path::new("/p"), &Literals, None).map_or_else(|r| r.error, |r| r.error.unwrap_err())
+    }
+
+    fn refused(http: &str) -> String {
+        error(&format!("events {{ }} http {{\n{http}\nserver {{ listen 127.0.0.1:8080; }}\n}}"))
+    }
+
+    #[test]
+    fn a_zone_declared_for_a_different_use_is_refused_at_the_later_line() {
+        let (req, conn, cache) = ("limit_req_zone $uri zone=z:1m rate=1r/s;", "limit_conn_zone $uri zone=z:1m;", "proxy_cache_path c keys_zone=z:1m;");
+        for (first, second) in [(req, conn), (conn, req), (cache, req), (req, cache), (cache, conn), (conn, cache)] {
+            assert_eq!(refused(&format!("{first}\n{second}")), "the shared memory zone \"z\" is already declared for a different use in t.conf:3", "{first} {second}");
+        }
+        assert_eq!(refused(&format!("{req}\nlimit_conn_zone $uri zone=z:2m;")), "the shared memory zone \"z\" is already declared for a different use in t.conf:3");
+    }
+
+    #[test]
+    fn an_earlier_zone_error_comes_before_a_different_use() {
+        assert_eq!(refused("limit_req_zone $uri zone=z:x rate=1r/s;\nlimit_req_zone $uri zone=y:1m rate=1r/s;\nlimit_conn_zone $uri zone=y:1m;"), "invalid zone size \"zone=z:x\" in t.conf:2");
+        assert_eq!(refused("limit_req_zone $uri zone=z:1m rate=1r/s;\nlimit_req_zone $uri zone=z:1m rate=1r/s;\nlimit_conn_zone $uri zone=z:1m;"), "limit_req_zone \"z\" is already bound to key \"$uri\" in t.conf:3");
+    }
+
+    #[test]
+    fn a_bad_delay_is_named_as_nginx_names_it() {
+        for delay in ["x", "0"] {
+            assert_eq!(refused(&format!("limit_req_zone $uri zone=z:1m rate=1r/s;\nlimit_req zone=z delay={delay};")), format!("invalid delay value \"delay={delay}\" in t.conf:3"));
+        }
+    }
+
+    #[test]
+    fn a_zone_with_an_empty_name_is_a_missing_zone() {
+        assert_eq!(refused("limit_conn_zone $uri zone=:1m;"), "\"limit_conn_zone\" must have \"zone\" parameter in t.conf:2");
+        assert_eq!(refused("limit_req_zone $uri zone=:1m rate=1r/s;"), "\"limit_req_zone\" must have \"zone\" parameter in t.conf:2");
+        assert_eq!(refused("limit_req_zone $uri zone=:1m rate=x;"), "invalid rate \"rate=x\" in t.conf:2");
+        assert_eq!(refused("limit_conn_zone $uri zone=:1k;"), "zone \"zone=:1k\" is too small in t.conf:2");
+        assert_eq!(refused("limit_conn_zone $uri zone=:;"), "invalid zone size \"zone=:\" in t.conf:2");
+        let stream = error("events { } stream {\nlimit_conn_zone $remote_addr zone=:1m;\nserver { listen 127.0.0.1:9000; return a; }\n}");
+        assert_eq!(stream, "\"limit_conn_zone\" must have \"zone\" parameter in t.conf:2");
+    }
 }
