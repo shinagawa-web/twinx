@@ -1122,6 +1122,16 @@ pub(crate) mod tests {
         }
     }
 
+    const SURROUNDING: [&str; 12] = ["events", "http", "if", "include", "limit_except", "listen", "load_module", "location", "mail", "server", "stream", "upstream"];
+
+    fn knowing_only(version: &'static crate::nginx_version::NginxVersion, name: &str) -> &'static crate::nginx_version::NginxVersion {
+        use crate::nginx_directives::Directive;
+        if !version.directives.iter().any(|d| d.name == name) { return version }
+        let kept = version.directives.iter().filter(|d| d.name == name || SURROUNDING.contains(&d.name));
+        let directives: Vec<_> = kept.map(|&Directive { name, module, contexts, args, block }| Directive { name, module, contexts, args, block }).collect();
+        Box::leak(Box::new(crate::nginx_version::NginxVersion { directives: directives.leak(), ..*version }))
+    }
+
     #[test]
     fn no_directive_makes_the_check_panic_by_its_argument_count() {
         let modules = ["http_geoip", "http_image_filter", "http_xslt_filter", "stream_geoip"];
@@ -1135,13 +1145,15 @@ pub(crate) mod tests {
             let context = |shown: &str| ALL.into_iter().find(|c| format!("{c:?}") == shown).unwrap();
             let files = Mem(paths.map(|p| (p, MODULE)).to_vec());
             let mut panics = Vec::new();
+            let mut table = ("", version);
             for (name, shown, block) in known {
+                if table.0 != name { table = (name, knowing_only(version, name)) }
                 for args in ["", " \"\"", " a a a a a a a a a a"] {
                     let line = format!("{name}{args}{}", if block { " { }" } else { ";" });
                     for (beside, missing) in [(true, false), (true, true)] {
                         let include = if missing { "include missing.conf;\n" } else { "" };
                         let text = format!("{load}{include}{}", holding(context(&shown), &line, beside));
-                        let run = || crate::nginx_version::with(Some(version), || {
+                        let run = || crate::nginx_version::with(Some(table.1), || {
                             if missing {
                                 let given = Uploaded(Mem(files.0.clone()));
                                 check(text.as_bytes(), Path::new("/c/t.conf"), &given, &Unknowing(&given))
