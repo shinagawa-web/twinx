@@ -15,14 +15,20 @@ pub fn check_stream_variables(block: &[Directive]) -> Result<(), String> {
     Ok(())
 }
 
-fn stream_access_log_error(block: &[Directive]) -> Option<String> {
-    let mut formats = Vec::new();
+fn stream_log_error(block: &[Directive]) -> Option<String> {
+    let (mut formats, mut names) = (Vec::new(), Vec::new());
     let mut directives: Vec<&Directive> = Vec::new();
     for d in block {
         if d.name == "server" { directives.extend(d.block.iter().flatten().filter(|d| d.name == "access_log")) } else { directives.push(d) }
     }
     directives.into_iter().find_map(|d| {
-        if d.name == "log_format" { formats.extend(d.args.first().map(|n| n.to_ascii_lowercase())); return None }
+        if d.name == "log_format" {
+            if d.args.len() < 2 { return None }
+            if names.contains(&&d.args[0]) { return Some(format!("duplicate \"log_format\" name \"{}\" in {}", d.args[0], d.at)) }
+            names.push(&d.args[0]);
+            formats.push(d.args[0].to_ascii_lowercase());
+            return super::log::log_format_args(&d.args).err().map(|e| format!("{e} in {}", d.at))
+        }
         if d.name != "access_log" || d.args.is_empty() { return None }
         let check = || -> Result<(), String> {
             if super::log::access_off(&d.args)? { return Ok(()) }
@@ -94,14 +100,14 @@ fn stream_used<'a>(block: &'a [Directive], out: &mut Vec<(&'a str, &'a str)>) ->
                 let cond = a.iter().skip(2).filter_map(|v| v.strip_prefix("if="));
                 std::iter::once(a[0].as_str()).chain(cond).collect()
             }
-            "log_format" => a.iter().skip(1).filter(|v| !v.starts_with("escape=")).map(String::as_str).collect(),
+            "log_format" if a.len() > 1 => super::log::log_format_args(a).map_err(|e| format!("{e} in {}", d.at))?.1.iter().map(String::as_str).collect(),
             _ => Vec::new(),
         };
-        for arg in args { script_variables(arg, &d.at, d.name != "log_format", out)?; }
+        for arg in args { script_variables(arg, &d.at, out)?; }
         match (d.name.as_str(), &d.block) {
             ("map", Some(entries)) => {
                 for e in entries.iter().filter(|e| !matches!(e.name.as_str(), "hostnames" | "volatile" | "include")) {
-                    if let Some(v) = e.args.first() { script_variables(v, &e.at, true, out)?; }
+                    if let Some(v) = e.args.first() { script_variables(v, &e.at, out)?; }
                 }
             }
             (name, Some(inner)) if !DATA_BLOCKS.contains(&name) => stream_used(inner, out)?,
@@ -111,22 +117,22 @@ fn stream_used<'a>(block: &'a [Directive], out: &mut Vec<(&'a str, &'a str)>) ->
     Ok(())
 }
 
-fn script_variables<'a>(value: &'a str, at: &'a str, strict: bool, out: &mut Vec<(&'a str, &'a str)>) -> Result<(), String> {
+fn script_variables<'a>(value: &'a str, at: &'a str, out: &mut Vec<(&'a str, &'a str)>) -> Result<(), String> {
     let b = value.as_bytes();
     let mut i = 0;
     while i < b.len() {
         if b[i] != b'$' { i += 1; continue; }
         i += 1;
-        if strict && i == b.len() { return Err(format!("invalid variable name in {at}")); }
+        if i == b.len() { return Err(format!("invalid variable name in {at}")); }
         if b.get(i).is_some_and(|c| (b'1'..=b'9').contains(c)) { i += 1; continue; }
         let bracket = b.get(i) == Some(&b'{');
         if bracket { i += 1; }
-        if strict && bracket && i == b.len() { return Err(format!("invalid variable name in {at}")); }
+        if bracket && i == b.len() { return Err(format!("invalid variable name in {at}")); }
         let start = i;
         while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
         let closed = bracket && b.get(i) == Some(&b'}');
-        if strict && bracket && !closed { return Err(format!("the closing bracket in \"{}\" variable is missing in {at}", &value[start..i])); }
-        if strict && i == start { return Err(format!("invalid variable name in {at}")); }
+        if bracket && !closed { return Err(format!("the closing bracket in \"{}\" variable is missing in {at}", &value[start..i])); }
+        if i == start { return Err(format!("invalid variable name in {at}")); }
         if i > start { out.push((&value[start..i], at)); }
         if closed { i += 1; }
     }
@@ -655,7 +661,7 @@ impl Builder<'_> {
     pub fn stream(&mut self, block: &[Directive]) -> Result<Vec<StreamRead>, String> {
         let splits: Vec<&Directive> = block.iter().filter(|d| d.name == "split_clients" && stream_reads(d, STREAM)).collect();
         let refused_split = || splits.iter().find_map(|d| self.check(d, STREAM).and_then(|()| crate::split::read(d).map(drop)).err());
-        check_stream_variables(block).map_err(|e| refused_split().or_else(|| stream_access_log_error(block)).unwrap_or(e))?;
+        check_stream_variables(block).map_err(|e| refused_split().or_else(|| stream_log_error(block)).unwrap_or(e))?;
         block.iter().filter(|d| (d.name.starts_with("geoip_") || ["geo", "map", "split_clients"].contains(&d.name.as_str())) && stream_reads(d, STREAM)).try_for_each(|d| self.check(d, STREAM))?;
         let maps: Vec<&Directive> = block.iter().filter(|d| d.name == "map" && stream_reads(d, STREAM)).collect();
         let geos: Vec<&Directive> = block.iter().filter(|d| d.name == "geo" && stream_reads(d, STREAM)).collect();
@@ -1078,11 +1084,10 @@ impl Builder<'_> {
                 "open_log_file_cache" => p.open_log_file_cache = log_cache_params(&d.args).map_err(at)?.map(|params| (std::ptr::from_ref(d) as usize, params)),
                 "log_format" => {
                     if self.stream_logs.formats.contains_key(&d.args[0]) { return Err(at(format!("duplicate \"log_format\" name \"{}\"", d.args[0]))); }
-                    let escape = d.args[1].strip_prefix("escape=").map(|e| log_escape(e).map_err(at)).transpose()?;
-                    let line = &d.args[1 + escape.is_some() as usize..].concat();
+                    let (escape, texts) = super::log::log_format_args(&d.args).map_err(at)?;
                     self.stream_logs.names.entry(d.args[0].to_ascii_lowercase()).or_insert_with(|| d.args[0].clone());
-                    match crate::piece::template_with(line, &self.stream_maps) {
-                        Ok(line) => { self.stream_logs.formats.insert(d.args[0].clone(), crate::piece::Format { line, escape: escape.unwrap_or(Escape::Default) }); }
+                    match texts.iter().map(|t| crate::piece::template_with(t, &self.stream_maps)).collect::<Result<Vec<_>, _>>().map(|l| l.concat()) {
+                        Ok(line) => { self.stream_logs.formats.insert(d.args[0].clone(), crate::piece::Format { line, escape }); }
                         Err(name) => self.unimplemented_stream(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
                     }
                 }

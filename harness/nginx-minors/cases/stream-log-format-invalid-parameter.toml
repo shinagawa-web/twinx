@@ -1,0 +1,11 @@
+conf = '''
+events { }
+stream {
+    log_format a "$";
+    access_log /tmp/a a;
+    server {
+        listen 9000;
+        return a;
+    }
+}
+'''

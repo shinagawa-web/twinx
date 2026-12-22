@@ -102,7 +102,7 @@ use cache::cache_path;
 use hash::{block_server_names, earlier_hash_error, hash_error_first, level_hashes, numbers_and_maps, server_names_hash, variables_hash};
 use location::nested;
 pub use location::same_locations;
-use log::{log_cache_params, log_escape, log_level};
+use log::{log_cache_params, log_level};
 pub use main::{AFFINITY_FAILED, affinity_notice, chdir_failed, cpu_affinity, fatal_exit, is_dir, worker_cpus};
 use main::{default_user, load_module, thread_pools, transparent, user};
 use proxy::proxy_pass_slashes;

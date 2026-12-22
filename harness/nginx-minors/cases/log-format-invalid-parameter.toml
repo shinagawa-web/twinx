@@ -1,0 +1,10 @@
+conf = '''
+events { }
+http {
+    log_format a "$";
+    access_log /tmp/a a;
+    server {
+        listen 8080;
+    }
+}
+'''
