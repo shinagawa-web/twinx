@@ -1,0 +1,58 @@
+conf = '''
+events { }
+mail {
+    auth_http 127.0.0.1:9000;
+    server {
+        listen 143;
+    }
+    server {
+        listen 110;
+    }
+    server {
+        listen 25;
+        server_name guessed.example;
+    }
+    server {
+        listen 1143;
+        protocol pop3;
+    }
+    server {
+        listen 1110;
+        protocol imap;
+    }
+    server {
+        listen 2143;
+        listen 995;
+    }
+}
+'''
+
+[[connect]]
+scheme = "mail"
+address = "172.30.0.10"
+port = 143
+
+[[connect]]
+scheme = "mail"
+address = "172.30.0.10"
+port = 110
+
+[[connect]]
+scheme = "mail"
+address = "172.30.0.10"
+port = 25
+
+[[connect]]
+scheme = "mail"
+address = "172.30.0.10"
+port = 1143
+
+[[connect]]
+scheme = "mail"
+address = "172.30.0.10"
+port = 1110
+
+[[connect]]
+scheme = "mail"
+address = "172.30.0.10"
+port = 2143

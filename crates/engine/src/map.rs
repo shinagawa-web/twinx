@@ -51,9 +51,16 @@ pub fn declare(names: &mut Names, block: &[Directive]) -> Result<(), String> {
     }
     let names = &*names;
     for (d, slot) in maps.into_iter().zip(slots) {
+        crate::vars::definable(&d.args[1][1..], "http").map_err(|e| crate::units::at(d, e))?;
         let _ = slot.set(parse(&d.args[0], d.block.as_deref().unwrap_or_default(), &|s: &str| Template::parse_in(names, s))?);
     }
     Ok(())
+}
+
+fn hostname_or_wildcard(key: &str) -> bool {
+    let stars = key.matches('*').count();
+    let wildcard = key.len() > 1 && key.starts_with('.') || key.len() > 2 && (key.starts_with("*.") || key.ends_with(".*"));
+    !key.contains("..") && (stars == 0 || stars == 1 && wildcard)
 }
 
 pub fn parse<T>(source: &str, block: &[Directive], template: &dyn Fn(&str) -> Result<T, String>) -> Result<Map<T>, String> {
@@ -61,10 +68,13 @@ pub fn parse<T>(source: &str, block: &[Directive], template: &dyn Fn(&str) -> Re
     let hostnames = block.iter().any(|d| d.name == "hostnames" && d.args.is_empty());
     let mut map = Map { source, volatile: false, hostnames, default: None, exact: Vec::new(), heads: Vec::new(), tails: Vec::new(), regexes: Vec::new() };
     let mut seen: [HashSet<String>; 3] = Default::default();
+    let mut checked = false;
     for d in block {
         let at = &d.at;
+        if d.block.is_some() { return Err(format!("unexpected \"{{\" in {at}")) }
+        checked |= d.args.is_empty() && d.name == "hostnames";
         if d.args.is_empty() && matches!(d.name.as_str(), "hostnames" | "volatile") { map.volatile |= d.name == "volatile"; continue }
-        if d.args.len() != 1 || d.block.is_some() { return Err(format!("invalid number of the map parameters in {at}")) }
+        if d.args.len() != 1 { return Err(format!("invalid number of the map parameters in {at}")) }
         let value = template(&d.args[0]).map_err(|e| format!("{e} in {at}"))?;
         let key = d.name.strip_prefix('\\').unwrap_or(&d.name);
         if d.name == "default" {
@@ -78,6 +88,7 @@ pub fn parse<T>(source: &str, block: &[Directive], template: &dyn Fn(&str) -> Re
             map.regexes.push((regex, value));
             continue
         }
+        if checked && !hostname_or_wildcard(key) { return Err(format!("invalid hostname or wildcard \"{key}\" in {at}")) }
         let key = key.to_ascii_lowercase();
         let star = hostnames.then(|| key.strip_prefix("*.").map(|k| (k, false)).or_else(|| key.strip_prefix('.').map(|k| (k, true)))).flatten();
         let tail = hostnames.then(|| key.strip_suffix('*').filter(|k| k.ends_with('.'))).flatten();
@@ -160,4 +171,45 @@ pub fn evaluate(map: &Map, env: &impl Values, steps: &Steps) -> Value {
     };
     EVALUATING.with_borrow_mut(|e| e.retain(|&k| k != key));
     value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entries(text: &str) -> Vec<Directive> {
+        crate::config::parse(text, std::path::Path::new("t"), &crate::config::tests::Mem(Vec::new())).unwrap()
+    }
+
+    fn refused(text: &str) -> Option<String> {
+        parse("a", &entries(text), &|s: &str| Ok(s.to_string())).err()
+    }
+
+    #[test]
+    fn a_hostname_with_a_misplaced_wildcard_is_refused_after_hostnames() {
+        for key in ["a.*.b", "*", "*.", "*.a.*", "a..b", "A*b"] {
+            assert_eq!(refused(&format!("hostnames;\n{key} 1;")), Some(format!("invalid hostname or wildcard \"{key}\" in t:2")));
+            assert_eq!(refused(&format!("{key} 1;\nhostnames;")), None, "{key}");
+        }
+        assert_eq!(refused("hostnames; *.a 1; .b 2; c.* 3; d 4; \\*.e 5; ~a.*b 6; default 7;"), None);
+    }
+
+    #[test]
+    fn a_block_in_a_map_is_unexpected() {
+        for entry in ["a", "a b", "hostnames", "default"] {
+            assert_eq!(refused(&format!("x 1;\n{entry} {{ }}")), Some("unexpected \"{\" in t:2".into()), "{entry}");
+        }
+        assert_eq!(refused("a;"), Some("invalid number of the map parameters in t:1".into()));
+    }
+
+    #[test]
+    fn a_map_of_a_builtin_variable_is_refused() {
+        let declared = |name: &str| declare(&mut Names::default(), &entries(&format!("map $uri $x {{ a b; }}\nmap $uri ${name} {{ a b c; }}")));
+        for name in ["remote_addr", "Remote_Addr", "query_string", "upstream_addr"] {
+            assert_eq!(declared(name), Err(format!("the duplicate \"{name}\" variable in t:2")));
+        }
+        for name in ["x", "arg_", "arg_a", "msie", "uid_reset", "args", "limit_rate", "ssl_protocol", "geoip_city"] {
+            assert_eq!(declared(name), Err("invalid number of the map parameters in t:2".into()), "{name}");
+        }
+    }
 }

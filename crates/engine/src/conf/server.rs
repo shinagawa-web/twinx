@@ -1,5 +1,5 @@
 use super::*;
-use crate::nginx_version::{before, since};
+use crate::nginx_version::since;
 
 impl Builder<'_> {
     pub fn server(&mut self, block: &[Directive], parent: &ReadLevel, at: &str, end: &str) -> Result<ReadServer, String> {
@@ -18,8 +18,7 @@ impl Builder<'_> {
                     let valued = |a: &String| a.contains('=');
                     let params = http_listening(&d.args[1..], &d.at);
                     for a in d.args[1..].iter().take(params.as_ref().map_or_else(|(i, _)| i + 1, |_| usize::MAX)) {
-                        if a == "http2" && since("1.25") { self.obsolete.push(format!("the \"listen ... http2\" directive is deprecated, use the \"http2\" directive instead in {}", d.at)) }
-                        if a == "spdy" && before("1.19") { self.obsolete.push(format!("invalid parameter \"spdy\": ngx_http_spdy_module was superseded by ngx_http_v2_module in {}", d.at)) }
+                        self.obsolete.extend(crate::listen::superseded(a, &d.at));
                     }
                     let params = params.map_err(|(_, e)| e)?;
                     if let Some(a) = d.args[1..].iter().find(|a| a.starts_with("accept_filter=")) {
@@ -179,7 +178,8 @@ impl Builder<'_> {
             self.location = d.args.last().cloned().unwrap_or_default();
             self.location_no_uri = matches!(kind, Match::Regex(_) | Match::Named | Match::Predicate(_));
             self.level(inner, LOC, &mut level)?;
-            let auto_redirect = level.pass_facts.is_some() && path.ends_with('/') && !matches!(kind, Match::Regex(_));
+            let passes = level.pass_facts.is_some() || level.fastcgi_id.is_some() || level.memcached_id.is_some();
+            let auto_redirect = passes && path.ends_with('/') && !matches!(kind, Match::Regex(_));
             if inner.iter().any(|d| d.name == "alias") { level.alias_len = (!matches!(kind, Match::Regex(_) | Match::Predicate(_))).then_some(path.len()); }
             let name = path.clone();
             let around = match &kind { Match::Exact => Kind::Exact, Match::Named => Kind::Named, Match::Regex(_) => Kind::Regex, Match::Predicate(_) => Kind::Predicate, _ => Kind::Prefix };

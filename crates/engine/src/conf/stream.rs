@@ -699,6 +699,7 @@ impl Builder<'_> {
         }
         for d in maps {
             let name = d.args[1].strip_prefix('$').filter(|n| !n.is_empty()).ok_or_else(|| format!("invalid variable name \"{}\" in {}", d.args[1], d.at))?;
+            crate::vars::definable(name, "stream").map_err(|e| crate::units::at(d, e))?;
             let names = self.stream_maps.clone();
             let unknown = std::cell::RefCell::new(None);
             let template = |v: &str| crate::piece::template_with(v, &names).map_err(|n| { unknown.borrow_mut().get_or_insert(n); String::new() });

@@ -1,0 +1,13 @@
+conf = '''
+events { }
+http {
+    send_lowat 1k;
+    server {
+        listen 8080;
+        ssl off;
+        proxy_send_lowat 1k;
+        ;
+        fastcgi_send_lowat 1k;
+    }
+}
+'''

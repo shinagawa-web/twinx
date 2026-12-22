@@ -40,6 +40,13 @@ pub fn nginx_has(name: &str, protocol: &str) -> bool {
         .any(|v| if v.prefix { name.starts_with(v.name) } else { v.name == name })
 }
 
+pub fn definable(written: &str, protocol: &str) -> Result<(), String> {
+    let name = &*lowered(written);
+    let changeable = matches!(name, "args" | "limit_rate" | "proxy_host" | "proxy_port" | "invalid_referer" | "modern_browser" | "ancient_browser" | "msie" | "uid_reset") || name.starts_with("ssl_") && !name.starts_with("ssl_preread_");
+    let builtin = || crate::nginx_version::variables().iter().any(|v| !v.prefix && v.protocol == protocol && v.name == name && v.module != "geoip");
+    if !changeable && builtin() { Err(format!("the duplicate \"{written}\" variable")) } else { Ok(()) }
+}
+
 fn unknown(analyzing: bool, names: Option<&Names>, name: &str) -> Result<Var, String> {
     if !analyzing || !nginx_has(name, "http") { return Err(format!("unknown \"{name}\" variable")); }
     if let Some(names) = names {

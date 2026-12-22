@@ -1,0 +1,12 @@
+conf = '''
+events { }
+http {
+    map $remote_addr $x {
+        a { }
+    }
+    server {
+        listen 8080;
+        return 204;
+    }
+}
+'''

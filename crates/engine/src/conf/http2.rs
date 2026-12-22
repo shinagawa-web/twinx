@@ -1,5 +1,5 @@
 use super::*;
-use crate::nginx_version::{before, since};
+use crate::nginx_version::since;
 
 pub const HTTP2_DIRECTIVES: &[Spec] = &[
     ("http2", HTTP | SRV, 1, 1, false),
@@ -51,24 +51,36 @@ pub const HTTP2_NOTES: &[(&str, &str, &str)] = &[
     ),
 ];
 
+pub fn obsolete(d: &Directive) -> Option<String> {
+    let instead = match d.name.as_str() {
+        "http2_max_field_size" | "http2_max_header_size" if since("1.19") => "large_client_header_buffers",
+        "http2_max_requests" if since("1.19") => "keepalive_requests",
+        "http2_idle_timeout" if since("1.19") => "keepalive_timeout",
+        "http2_recv_timeout" if since("1.19") => "client_header_timeout",
+        "http2_push" | "http2_push_preload" | "http2_max_concurrent_pushes" if since("1.25") => return Some(format!("the \"{}\" directive is obsolete, ignored in {}", d.name, d.at)),
+        n if n.starts_with("spdy_") => return Some(format!("invalid directive \"{n}\": ngx_http_spdy_module was superseded by ngx_http_v2_module in {}", d.at)),
+        _ => return None,
+    };
+    Some(format!("the \"{}\" directive is obsolete, use the \"{instead}\" directive instead in {}", d.name, d.at))
+}
+
 impl Builder<'_> {
     pub fn http2_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, _p: &mut Pending) -> Result<bool, String> {
         let at = |e: String| crate::units::at(d, e);
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));
+        if let Some(w) = obsolete(d) {
+            self.obsolete.push(w);
+            return Ok(true)
+        }
         match d.name.as_str() {
             "http2" => level.http2 = flag(d).map_err(at)?,
-            "http2_max_field_size" | "http2_max_header_size" => if before("1.19") { size(&d.args[0]).map_err(|_| invalid())?; } else { self.obsolete.push(format!("the \"{}\" directive is obsolete, use the \"large_client_header_buffers\" directive instead in {}", d.name, d.at)) },
-            "http2_max_requests" | "http2_idle_timeout" | "http2_recv_timeout" if before("1.19") => {
+            "http2_max_field_size" | "http2_max_header_size" => { size(&d.args[0]).map_err(|_| invalid())?; }
+            "http2_max_requests" | "http2_idle_timeout" | "http2_recv_timeout" => {
                 if d.name == "http2_max_requests" { d.args[0].parse::<u64>().ok().filter(|_| atoi(&d.args[0])).ok_or_else(|| at(format!("\"{}\" directive invalid number", d.name)))?; } else { seconds(&d.args[0]).map_err(|_| invalid())?; }
             }
-            "http2_push_preload" if before("1.25") => { flag(d).map_err(at)?; }
-            "http2_max_concurrent_pushes" if before("1.25") => { d.args[0].parse::<u64>().ok().filter(|_| atoi(&d.args[0])).ok_or_else(|| at(format!("\"{}\" directive invalid number", d.name)))?; }
-            "http2_push" if before("1.25") => {}
-            "http2_max_requests" | "http2_idle_timeout" | "http2_recv_timeout" => {
-                let instead = match d.name.as_str() { "http2_max_requests" => "keepalive_requests", "http2_idle_timeout" => "keepalive_timeout", "http2_recv_timeout" => "client_header_timeout", _ => "large_client_header_buffers" };
-                self.obsolete.push(format!("the \"{}\" directive is obsolete, use the \"{instead}\" directive instead in {}", d.name, d.at));
-            }
-            "http2_push" | "http2_push_preload" | "http2_max_concurrent_pushes" => self.obsolete.push(format!("the \"{}\" directive is obsolete, ignored in {}", d.name, d.at)),
+            "http2_push_preload" => { flag(d).map_err(at)?; }
+            "http2_max_concurrent_pushes" => { d.args[0].parse::<u64>().ok().filter(|_| atoi(&d.args[0])).ok_or_else(|| at(format!("\"{}\" directive invalid number", d.name)))?; }
+            "http2_push" => {}
             "http2_pool_size" => { pool_size(&d.name, size(&d.args[0]).map_err(|_| invalid())?).map_err(at)?; }
             "http2_recv_buffer_size" => if size(&d.args[0]).map_err(|_| invalid())? <= if since("1.25") { 16 } else { 32 } { return Err(at(format!("\"{}\" directive value is too small", d.name))) },
             "http2_streams_index_size" => {
@@ -78,7 +90,6 @@ impl Builder<'_> {
             "http2_chunk_size" => level.http2_chunk_size = Some(size(&d.args[0]).map_err(at)?).filter(|&n| n > 0).ok_or_else(|| at("the http2 chunk size cannot be zero".into()))?,
             "http2_body_preread_size" => level.http2_body_preread_size = size(&d.args[0]).map_err(at)?.try_into().ok().filter(|&n| n < 1 << 31).ok_or_else(|| at("value is too large".into()))?,
             "http2_max_concurrent_streams" => level.http2_max_concurrent_streams = crate::units::num(&d.args[0]).map_err(|()| at(format!("\"{}\" directive invalid number", d.name)))?,
-            n if n.starts_with("spdy_") => self.obsolete.push(format!("invalid directive \"{n}\": ngx_http_spdy_module was superseded by ngx_http_v2_module in {}", d.at)),
             _ => return Ok(false),
         }
         Ok(true)
