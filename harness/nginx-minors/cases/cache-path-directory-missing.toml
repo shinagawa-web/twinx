@@ -1,0 +1,15 @@
+missing_dirs = ["/none"]
+conf = '''
+error_log /none/error.log;
+events { }
+http {
+    access_log /none/access.log;
+    server {
+        listen 8080;
+        location / {
+            proxy_temp_path /none/temp;
+        }
+    }
+    proxy_cache_path /none/cache keys_zone=a:1m;
+}
+'''

@@ -1,0 +1,13 @@
+missing_dirs = ["/twinx-made", "/none"]
+conf = '''
+events { }
+http {
+    proxy_cache_path /twinx-made keys_zone=a:1m;
+    proxy_temp_path /twinx-made/temp;
+    access_log /twinx-made/access.log;
+    fastcgi_temp_path /none/temp;
+    server {
+        listen 8080;
+    }
+}
+'''

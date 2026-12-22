@@ -319,9 +319,16 @@ pub struct Load {
     pub analysis: bool,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Made {
+    File,
+    Directory,
+}
+
 struct Opened {
     path: PathBuf,
     default: bool,
+    made: Made,
 }
 
 pub struct Opens(Vec<Opened>);
@@ -334,7 +341,7 @@ fn default_pid() -> &'static str {
 }
 
 impl Opens {
-    pub fn written(main: &[Directive], prefix: &Path, defaults: bool) -> Opens {
+    pub fn written(main: &[Directive], prefix: &Path, host: &dyn Host, defaults: bool) -> Opens {
         fn has_access_log(block: &[Directive]) -> bool {
             block.iter().any(|d| d.name == "access_log")
         }
@@ -360,12 +367,33 @@ impl Opens {
         if !main.iter().any(|d| d.name == "error_log" && d.args.first().is_some_and(|name| !name.starts_with("syslog:"))) {
             names.push((DEFAULT_ERROR_LOG, true));
         }
-        Opens(names.into_iter().filter(|(_, default)| defaults || !default).map(|(name, default)| Opened { path: prefix.join(name), default }).collect())
+        let file = |(name, default): (&str, bool)| Opened { path: prefix.join(name), default, made: Made::File };
+        let mut files = names.into_iter().map(file);
+        let pid = files.next();
+        let directories = super::cache::directories(host, prefix, main).into_iter().map(|(path, default)| Opened { path, default, made: Made::Directory });
+        Opens(pid.into_iter().chain(directories).chain(files).filter(|o| defaults || !o.default).collect())
     }
 
     pub fn check(&self, host: &dyn Host) -> Result<(), String> {
-        let refused = |o: &Opened| if o.default { host.cannot_open_default(&o.path) } else { host.cannot_open(&o.path) };
-        self.0.iter().find_map(|o| refused(o).map(|(code, text)| format!("open() \"{}\" failed ({code}: {text})", o.path.display()))).map_or(Ok(()), Err)
+        let refused = |o: &Opened, path: &Path| if o.default { host.cannot_open_default(path) } else { host.cannot_open(path) };
+        let mut created: Vec<&Path> = Vec::new();
+        for o in &self.0 {
+            let beside = o.path.parent().is_some_and(|dir| created.contains(&dir));
+            let failed = |call: &str, (code, text): (i32, &str)| Err(format!("{call}() \"{}\" failed ({code}: {text})", o.path.display()));
+            match o.made {
+                Made::File if created.contains(&o.path.as_path()) => return failed("open", (21, "Is a directory")),
+                Made::File => if let Some(e) = refused(o, &o.path).filter(|e| !beside || e.0 == 21) { return failed("open", e) },
+                Made::Directory => {
+                    if let Some(e) = refused(o, &o.path).filter(|e| !beside && e.0 != 21) { return failed("mkdir", e) }
+                    match refused(o, &o.path.join("file")).filter(|e| e.0 == 20) {
+                        Some(e) if host.root() && o.path.as_os_str().as_encoded_bytes().ends_with(b"/") => return failed("stat", e),
+                        Some(_) => {}
+                        None => created.push(&o.path),
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -452,8 +480,11 @@ mod tests {
 
     impl Host for Bare {
         fn asks_system(&self) -> bool { false }
-        fn cannot_open(&self, path: &Path) -> Option<(i32, &'static str)> { path.starts_with("/none").then_some((2, "No such file or directory")) }
-        fn root(&self) -> bool { Literals.root() }
+        fn cannot_open(&self, path: &Path) -> Option<(i32, &'static str)> {
+            if path != Path::new("/file") && path.starts_with("/file") { return Some((20, "Not a directory")) }
+            (path != Path::new("/none") && path.starts_with("/none")).then_some((2, "No such file or directory"))
+        }
+        fn root(&self) -> bool { true }
         fn cpus(&self) -> usize { Literals.cpus() }
         fn page_size(&self) -> u64 { Literals.page_size() }
         fn cacheline(&self) -> u64 { Literals.cacheline() }
@@ -489,6 +520,71 @@ mod tests {
                 let version = crate::nginx_version::NginxVersion::find(minor).ok();
                 let check = |host: &dyn Host| crate::nginx_version::with(version, || crate::conf::check(&main, Path::new("/p"), host, Vec::new()).0.err().map(|r| r.error));
                 assert_eq!(check(&Bare(Mem(Vec::new()))), message, "{minor} {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn cache_and_temp_directories_are_created_after_the_pid_file_and_before_the_logs() {
+        let server = "server { listen 8080; }";
+        let made = |path: &str| Some(format!("mkdir() \"{path}\" failed (2: No such file or directory)"));
+        let opened = |path: &str, why: &str| Some(format!("open() \"{path}\" failed ({why})"));
+        let mut cases = vec![
+            (format!("http {{ proxy_cache_path /none/c {KEYS}; {server} }} pid /none/p;"), opened("/none/p", "2: No such file or directory")),
+            (format!("error_log /none/e; http {{ access_log /none/a; proxy_cache_path /none/c {KEYS}; {server} }}"), made("/none/c")),
+            (format!("http {{ proxy_temp_path /none/1; proxy_cache_path /none/2 {KEYS}; {server} }}"), made("/none/1")),
+            (format!("http {{ server {{ listen 8080; location / {{ scgi_temp_path /none/1; }} client_body_temp_path /none/2; }} proxy_cache_path /none/3 {KEYS}; }}"), made("/none/1")),
+            ("http { proxy_temp_path /none/1; }".into(), made("/none/1")),
+            (format!("http {{ proxy_cache_path /none/c/ {KEYS}; {server} }}"), made("/none/c/")),
+            (format!("http {{ proxy_temp_path /none/$host; {server} }}"), made("/none/$host")),
+            (format!("http {{ proxy_cache_path /none {KEYS}; proxy_temp_path /none/t; access_log /none/a; {server} }}"), None),
+            (format!("http {{ proxy_temp_path /none/t; proxy_cache_path /none {KEYS}; {server} }}"), made("/none/t")),
+            (format!("error_log /none; http {{ proxy_cache_path /none {KEYS}; {server} }}"), opened("/none", "21: Is a directory")),
+            (format!("pid /none/p; http {{ proxy_cache_path /none {KEYS}; {server} }}"), opened("/none/p", "2: No such file or directory")),
+            (format!("http {{ proxy_cache_path /d {KEYS}; {server} }}"), None),
+            (format!("http {{ proxy_cache_path /none/c keys_zone=a:900000000000000; {server} }}"), made("/none/c")),
+            (format!("http {{ proxy_cache_path /none/c {KEYS}; proxy_cache_path /none/d {KEYS}; {server} }}"), Some("duplicate zone \"a\" in t.conf:1".into())),
+            (format!("http {{ proxy_cache_path /file/c {KEYS}; {server} }}"), Some("mkdir() \"/file/c\" failed (20: Not a directory)".into())),
+            (format!("error_log /file; http {{ proxy_temp_path /file; {server} }}"), None),
+            (format!("http {{ proxy_temp_path /file/; {server} }}"), Some("stat() \"/file/\" failed (20: Not a directory)".into())),
+        ];
+        cases.extend(["proxy", "fastcgi", "scgi", "uwsgi"].map(|m| (format!("http {{ {m}_cache_path /none/c {KEYS}; {server} }}"), made("/none/c"))));
+        cases.extend(["client_body", "proxy", "fastcgi", "scgi", "uwsgi"].map(|m| (format!("http {{ {m}_temp_path /none/t; {server} }}"), made("/none/t"))));
+        for v in crate::nginx_version::VERSIONS {
+            for (text, message) in &cases {
+                let text = format!("events {{ }} {text}");
+                assert_eq!(refused(v, &text, &Bare(Mem(Vec::new()))), *message, "{} {text}", v.minor);
+            }
+        }
+    }
+
+    const KEYS: &str = "keys_zone=a:1m";
+
+    fn refused(v: &'static crate::nginx_version::NginxVersion, text: &str, host: &dyn Host) -> Option<String> {
+        let main = crate::config::parse(text, Path::new("t.conf"), &Mem(Vec::new())).unwrap();
+        crate::nginx_version::with(Some(v), || crate::conf::check(&main, Path::new("/p"), host, Vec::new()).0.err().map(|r| r.error))
+    }
+
+    #[test]
+    fn the_default_temp_directories_come_after_the_written_ones_module_by_module() {
+        let server = "server { listen 8080; }";
+        let made = |path: &str| Some(format!("mkdir() \"{path}\" failed (2: No such file or directory)"));
+        let written = ["client_body", "proxy", "fastcgi", "uwsgi", "scgi"].map(|m| format!("{m}_temp_path /w/{m};"));
+        for v in crate::nginx_version::VERSIONS {
+            let first = |n: usize| format!("events {{ }} error_log /none/e; http {{ {} {server} }}", written[..n].concat());
+            for (n, module) in ["client_body", "proxy", "fastcgi", "uwsgi", "scgi"].iter().enumerate() {
+                assert_eq!(refused(v, &first(n), &Target(Mem(Vec::new()), "/p /none")), made(&format!("/p/{module}_temp")), "{} {n}", v.minor);
+                assert_eq!(refused(v, &first(n), &Bare(Mem(Vec::new()))), Some("open() \"/none/e\" failed (2: No such file or directory)".into()), "{} {n}", v.minor);
+            }
+            for (http, message) in [
+                (format!("scgi_temp_path /none/s; {server}"), made("/none/s")),
+                ("server { listen 8080; location / { client_body_temp_path /w/b; } }".into(), made("/p/client_body_temp")),
+                ("server { listen 8080; client_body_temp_path /w/b; } server { listen 8081; proxy_temp_path /w/p; }".into(), made("/p/client_body_temp")),
+                (format!("proxy_cache_path /p {KEYS}; {server}"), None),
+                (String::new(), None),
+            ] {
+                let text = format!("events {{ }} http {{ {http} }}");
+                assert_eq!(refused(v, &text, &Target(Mem(Vec::new()), "/p /none")), message, "{} {text}", v.minor);
             }
         }
     }

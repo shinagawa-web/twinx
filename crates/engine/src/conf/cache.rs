@@ -244,6 +244,19 @@ pub fn written_paths(host: &dyn Host, prefix: &Path, http: &[Directive]) -> Opti
     Some(paths)
 }
 
+pub fn directories(host: &dyn Host, prefix: &Path, main: &[Directive]) -> Vec<(PathBuf, bool)> {
+    let Some(mut paths) = written_paths(host, prefix, main) else { return Vec::new() };
+    let given = |block: &[Directive], name: &str| block.iter().any(|d| d.name == name);
+    for http in main.iter().filter(|d| d.name == "http").filter_map(|d| d.block.as_deref()) {
+        for module in ["client_body", "proxy", "fastcgi", "uwsgi", "scgi"] {
+            let name = format!("{module}_temp_path");
+            let used = !given(http, &name) && http.iter().any(|d| d.name == "server" && !given(d.block.as_deref().unwrap_or_default(), &name));
+            if used && place_default(&mut paths, host, prefix, module, None).is_err() { return Vec::new() }
+        }
+    }
+    paths.into_iter().map(|(path, _, at)| (path, at.is_none())).collect()
+}
+
 impl Builder<'_> {
     pub fn default_temp(&self, module: &str) -> String {
         default_temp(self.host, module)

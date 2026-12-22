@@ -1417,6 +1417,31 @@ mod tests {
     }
 
     #[test]
+    fn check_refuses_a_cache_or_temp_path_whose_parent_is_missing_and_creates_none() {
+        let dir = std::env::temp_dir().join(format!("twinx-check-make-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("file"), "").unwrap();
+        let (file, p) = (dir.join("n.conf"), dir.to_str().unwrap());
+        for (http, failed) in [
+            ("proxy_cache_path none/c keys_zone=a:1m;", Some(("none/c", "2: No such file or directory"))),
+            ("scgi_temp_path none/t;", Some(("none/t", "2: No such file or directory"))),
+            ("proxy_temp_path file/t;", Some(("file/t", "20: Not a directory"))),
+            ("proxy_temp_path file;", None),
+            ("proxy_cache_path c keys_zone=a:1m; proxy_temp_path c/t; access_log c/a.log;", None),
+        ] {
+            let text = format!("events {{ }}\nhttp {{ {http} }}\n");
+            std::fs::write(&file, &text).unwrap();
+            let host = host::Prefixed(host::Os, disk::Prefixed(p.into()));
+            let error = conf::check_loading(text.as_bytes(), &file, &host.1, &host).error.map(|e| e.to_string());
+            assert_eq!(error, failed.map(|(path, why)| format!("mkdir() \"{p}/{path}\" failed ({why})")), "{text}");
+            let status = |options: &[&str]| check(&strings(&[options, &["-p", p, file.to_str().unwrap()]].concat()));
+            assert_eq!([status(&[]), status(&["--offline"])], [i32::from(failed.is_some()), 0], "{text}");
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn check_joins_cache_temp_and_working_directory_paths_to_the_prefix() {
         let dir = std::env::temp_dir().join(format!("twinx-check-paths-{}", std::process::id()));
         let (conf, prefix) = (dir.join("conf"), dir.join("prefix"));
@@ -1429,9 +1454,12 @@ mod tests {
             let host = host::Prefixed(host::Os, disk::Prefixed(at.unwrap_or(NGINX_PREFIX).into()));
             let version = nginx(version).unwrap();
             let read = [report::check, conf::check_loading].map(|check| nginx_version::with(Some(version), || check(text.as_bytes(), &file, &host.1, &host)).error.map(|e| e.to_string()));
-            assert_eq!(read[0], read[1], "{text}");
+            let root = at.unwrap_or(NGINX_PREFIX);
+            let unmade = read[0].is_none() && text.contains("_path ") && !std::path::Path::new(root).is_dir();
+            let loaded = if unmade { Some(format!("mkdir() \"{root}/c\" failed (2: No such file or directory)")) } else { read[0].clone() };
+            assert_eq!(read[1], loaded, "{text}");
             let options = at.map_or(vec![], |at| vec!["-p", at]);
-            assert_eq!(check(&strings(&[&options[..], &[file.to_str().unwrap()]].concat())), i32::from(read[0].is_some()), "{text}");
+            assert_eq!(check(&strings(&[&options[..], &[file.to_str().unwrap()]].concat())), i32::from(loaded.is_some()), "{text}");
             read[0].clone()
         };
         for version in ["1.30", "1.31"] {
