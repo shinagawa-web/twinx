@@ -495,7 +495,16 @@ def h2load(port, q, seconds, load_cpu):
     """h2load for some seconds, or, with requests, again and again for as long: it does not
     connect again when the server closes a connection."""
     if not q.get("requests"):
-        return h2load_once(port, q, seconds, load_cpu)
+        log = f"{WORK}/h2load.log"
+        if os.path.exists(log):
+            os.remove(log)
+        r = h2load_once(port, q, seconds, load_cpu, log)
+        if "error" not in r and os.path.exists(log):
+            with open(log) as f:
+                times = sorted(int(l.split()[2]) for l in f if l.split()[1] != "-1")
+            if times:
+                r.update(p50_ms=times[len(times) // 2] / 1000, p99_ms=times[int(len(times) * .99)] / 1000, max_ms=times[-1] / 1000)
+        return r
     log = f"{WORK}/h2load.log"
     if os.path.exists(log):
         os.remove(log)
@@ -797,7 +806,7 @@ def main():
 
     binaries = {"nginx": args.nginx, "twinx": args.twinx}
     names = list(binaries)
-    kept_nginx = json.load(open(args.kept_nginx))["scenarios"] if args.kept_nginx else {}
+    kept_nginx = {}
 
     def kept_of(q):
         """nginx's kept measurements of q, unless nginx was not measured in it or q has changed since."""
@@ -806,7 +815,7 @@ def main():
             return None
         return k
 
-    rounds, seconds, warmup = (1, 2, 1) if args.quick else (5, 3, 1)
+    rounds, seconds, warmup = (1, 2, 1) if args.quick else (3, 3, 1)
     mine = sorted(os.sched_getaffinity(0))
     server_cpu, load_cpu = cpus(mine)
     os.sched_setaffinity(0, load_cpu)
@@ -955,6 +964,120 @@ def main():
             r["died"] = True
         return r
 
+    def at(q):
+        return f"{profiles}/{re.sub(r'[^A-Za-z0-9_]+', '-', q['name']).strip('-')}"
+
+    def single(q, port, count):
+        if q.get("tool") == "h2load":
+            print(h2load_once(port, {**q, "connections": 1, "streams": 1, "requests": count}, 5, load_cpu), flush=True)
+            return
+        request = f"GET {q['path']} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode()
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as c:
+            for i in range(count):
+                c.sendall(request)
+                got = b""
+                while True:
+                    part = c.recv(1 << 17)
+                    if not part:
+                        raise RuntimeError("closed")
+                    got += part
+                    head, end, body = got.partition(b"\r\n\r\n")
+                    length = re.search(rb"(?i)content-length: (\d+)", head)
+                    if end and (len(body) >= int(length[1]) if length else body.endswith(b"0\r\n\r\n")):
+                        break
+                if count < 50:
+                    time.sleep(0.02)
+
+    def stacks(q, name):
+        os.makedirs(at(q), exist_ok=True)
+        prepare(q, ["nginx"] if name == "nginx" else ["twinx"], {"nginx": {}})
+        s = servers[name]
+        load(s.port, q, warmup, load_cpu)
+        counted = subprocess.Popen(["perf", "stat", "-x", ",", "-o", f"{at(q)}/{name}-stat.csv", "-e",
+                                    "cycles:u,cycles:k,instructions:u,instructions:k,context-switches,cpu-migrations,cache-misses,task-clock",
+                                    "-p", ",".join(str(p) for p in s.pids())])
+        time.sleep(0.3)
+        accepts = (upstream_accepts(q["accepts"]) if "accepts" in q else 0)
+        r = load(s.port, q, 3, load_cpu)
+        r["upstream_connections"] = (upstream_accepts(q["accepts"]) if "accepts" in q else 0) - accepts - 1
+        counted.send_signal(signal.SIGINT)
+        counted.wait()
+        json.dump(r, open(f"{at(q)}/{name}-stat-load.json", "w"), indent=1)
+        data = f"{WORK}/stacks.data"
+        record = subprocess.Popen(["perf", "record", "-N", "-F", "999", "-m", "16M", "--call-graph", "dwarf,24576", "-o", data,
+                                   "-p", ",".join(str(p) for p in s.pids())],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        time.sleep(0.5)
+        cpu0 = s.usage()[2]
+        r = load(s.port, q, 6, load_cpu)
+        cpu1 = s.usage()[2]
+        record.send_signal(signal.SIGINT)
+        recorded = record.communicate()[1]
+        stop(name)
+        r["user_ticks"], r["system_ticks"], r["perf"] = cpu1[0] - cpu0[0], cpu1[1] - cpu0[1], recorded
+        json.dump(r, open(f"{at(q)}/{name}-load.json", "w"), indent=1)
+        subprocess.run(f"perf script -i {data} --no-inline -F comm,event,period,ip,sym,dso 2>{at(q)}/{name}-script.err"
+                       f" | gzip > {at(q)}/{name}-stacks.gz", shell=True, timeout=240)
+        os.remove(data)
+
+    def allocations(q, name):
+        prefix, flag, out = f"{WORK}/{name}", f"{WORK}/flag-{name}", f"{WORK}/allocations-{name}"
+        write_prefix(prefix, q.get("files", ()), q.get("gzipped", False))
+        open(flag, "wb").write(b"\0")
+        wrapper = f"{WORK}/counted-{name}"
+        env = f"LD_PRELOAD=/perf/count.so COUNT_FLAG={flag} COUNT_OUT={out}"
+        open(wrapper, "w").write(f'#!/bin/sh\nexec env {env} {binaries[name]} "$@"\n')
+        os.chmod(wrapper, 0o755)
+        s = start(wrapper, prefix, write_conf(name, q, prefix, len(server_cpu)), server_cpu, name)
+        s.wait()
+        single(q, s.port, 100)
+        time.sleep(0.2)
+        with open(flag, "r+b") as f:
+            f.write(b"\1")
+        single(q, s.port, 200)
+        time.sleep(0.05)
+        with open(flag, "r+b") as f:
+            f.write(b"\0")
+        s.stop()
+        shutil.copy(out, f"{at(q)}/{name}-allocations.log")
+        if name == "twinx":
+            subprocess.run(f"nm -n {binaries[name]} | gzip > {at(q)}/twinx-nm.gz", shell=True)
+
+    def ordered(q, name):
+        prefix, out = f"{WORK}/{name}", f"{at(q)}/{name}-ordered.log"
+        write_prefix(prefix, q.get("files", ()), q.get("gzipped", False))
+        wrapper = f"{WORK}/ordered-{name}"
+        open(wrapper, "w").write(f'#!/bin/sh\nexec strace -f -r -s 400 -o {out} {binaries[name]} "$@"\n')
+        os.chmod(wrapper, 0o755)
+        s = start(wrapper, prefix, write_conf(name, q, prefix, len(server_cpu)), server_cpu, name)
+        s.wait()
+        single(q, s.port, 12)
+        time.sleep(0.2)
+        for pid in s.children():
+            os.kill(pid, signal.SIGTERM)
+        try:
+            s.proc.wait(8)
+        except subprocess.TimeoutExpired:
+            s.stop()
+
+    def syscalls(q, name):
+        prefix, out = f"{WORK}/{name}", f"{at(q)}/{name}-syscalls.tsv"
+        write_prefix(prefix, q.get("files", ()), q.get("gzipped", False))
+        wrapper = f"{WORK}/traced-{name}"
+        open(wrapper, "w").write(f'#!/bin/sh\nexec strace -f -c -U name,calls,errors -o {out} {binaries[name]} "$@"\n')
+        os.chmod(wrapper, 0o755)
+        s = start(wrapper, prefix, write_conf(name, q, prefix, len(server_cpu)), server_cpu, name)
+        s.wait()
+        r = load(s.port, q, 2, load_cpu)
+        for pid in s.children():
+            os.kill(pid, signal.SIGTERM)
+        try:
+            s.proc.wait(8)
+        except subprocess.TimeoutExpired:
+            print(f"{name} under strace did not stop", flush=True)
+            s.stop()
+        json.dump(r, open(f"{at(q)}/{name}-syscalls-load.json", "w"), indent=1)
+
     def profile(q, kept, run):
         """Writes where twinx spends its CPU in a round of q, by symbol."""
         os.makedirs(profiles, exist_ok=True)
@@ -1047,7 +1170,26 @@ def main():
             if not measuring:
                 break
         if args.profile and "not_measured" not in state["twinx"]:
-            profile(q, kept or {"nginx": state["nginx"]}, run)
+            for name in names:
+                try:
+                    stacks(q, name)
+                except Exception as e:
+                    print(f"stacks of {name}: {e!r}", flush=True)
+            for name in names:
+                try:
+                    allocations(q, name)
+                except Exception as e:
+                    print(f"allocations of {name}: {e!r}", flush=True)
+            for name in names:
+                try:
+                    syscalls(q, name)
+                except Exception as e:
+                    print(f"syscalls of {name}: {e!r}", flush=True)
+            for name in names:
+                try:
+                    ordered(q, name)
+                except Exception as e:
+                    print(f"ordered of {name}: {e!r}", flush=True)
         sc["rounds"] = scenario_rounds
         sc["servers"] = {n: {**state[n], "median": median_of(runs[n]), "error_sums": error_sums(runs[n]), "runs": runs[n]} for n in here_names}
         scenarios.append(sc)
