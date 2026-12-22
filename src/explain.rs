@@ -569,10 +569,7 @@ fn fastcgi_lines(names: &crate::vars::Names, level: &ReadLevel, r: &crate::vars:
     if script.ends_with('/') && let Some(index) = level.skipped_inherited("fastcgi_index").last().and_then(|s| s.args.first()) {
         script += index;
     }
-    let document_root = match &level.alias {
-        Some(alias) => level.alias_vars.as_ref().map_or_else(|| alias.display().to_string(), |t| t.render(r, &Sent::default())),
-        None => level.root_vars.as_ref().map_or_else(|| level.root.display().to_string(), |t| t.render(r, &Sent::default())),
-    };
+    let document_root = twinx_engine::try_files::dir(level, |t| t.render(r, &Sent::default())).display().to_string();
     let known = |name: &str| -> Option<String> {
         match name {
             "fastcgi_script_name" => return Some(script.clone()),

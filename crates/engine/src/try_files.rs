@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use crate::conf::LevelOf;
 use crate::conf::kind::Kind;
 use crate::location::TryFiles;
-use crate::vars::Template;
+use crate::vars::{Part, Template};
 
 pub fn name(t: &Template, render: impl Fn(&Template) -> String) -> String {
     render(t);
@@ -11,7 +11,15 @@ pub fn name(t: &Template, render: impl Fn(&Template) -> String) -> String {
 }
 
 pub fn dir<K: Kind>(level: &LevelOf<K>, render: impl Fn(&Template) -> String) -> PathBuf {
-    level.alias.clone().unwrap_or_else(|| level.root_vars.as_ref().map_or_else(|| level.root.clone(), |t| PathBuf::from(render(t))))
+    let (base, vars) = level.alias.as_ref().map_or((&level.root, &level.root_vars), |alias| (alias, &level.alias_vars));
+    vars.as_ref().map_or_else(|| base.clone(), |t| os_path(&full(base, t, render(t))))
+}
+
+pub fn full(prefix: &Path, t: &Template, value: String) -> String {
+    if value.starts_with('/') || !matches!(t.0.first(), Some(Part::Var(_))) { return value }
+    let prefix = prefix.display().to_string();
+    let slash = if prefix.is_empty() || prefix.ends_with('/') { "" } else { "/" };
+    format!("{prefix}{slash}{value}")
 }
 
 #[cfg(unix)]
@@ -82,6 +90,19 @@ mod tests {
         assert_eq!(dir(&level, rendered), PathBuf::from("/al/"));
         let level = LevelOf::<Plain> { root: "/fixed".into(), root_vars: Some(Template::parse("/w$uri").unwrap()), ..LevelOf::default() };
         assert_eq!(dir(&level, rendered), PathBuf::from("/w/v"));
+    }
+
+    #[test]
+    fn a_leading_variable_is_joined_to_the_prefix_only_when_its_value_is_relative() {
+        let t = Template::parse("$uri/w").unwrap();
+        for (prefix, value, path) in [("/p", "/v/w", "/v/w"), ("/p", "v/w", "/p/v/w"), ("/p/", "v/w", "/p/v/w"), ("/p", "", "/p/"), ("/p/", "", "/p/")] {
+            assert_eq!(full(Path::new(prefix), &t, value.into()), path);
+        }
+        assert_eq!(full(Path::new("w/$uri"), &Template::parse("w/$uri").unwrap(), "w/v".into()), "w/v");
+        for alias_len in [Some(3), None] {
+            let level = LevelOf::<Plain> { alias: Some("/p".into()), alias_vars: Some(t.clone()), alias_len, ..LevelOf::default() };
+            assert_eq!(dir(&level, rendered), PathBuf::from("/v/w"));
+        }
     }
 
     #[test]

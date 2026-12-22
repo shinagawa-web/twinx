@@ -80,10 +80,8 @@ impl Files {
     }
 
     fn root(&self, r: &Request, s: &Sent) -> String {
-        match &self.alias {
-            Some(alias) => self.alias_vars.as_ref().map_or_else(|| alias.display().to_string(), |t| t.render(r, s)),
-            None => self.root_vars.as_ref().map_or_else(|| self.root.display().to_string(), |t| t.render(r, s)),
-        }
+        let (base, vars) = self.alias.as_ref().map_or((&self.root, &self.root_vars), |alias| (alias, &self.alias_vars));
+        vars.as_ref().map_or_else(|| base.display().to_string(), |t| twinx_engine::try_files::full(base, t, t.render(r, s)))
     }
 
     fn filename(&self, r: &Request, s: &Sent) -> Option<String> {

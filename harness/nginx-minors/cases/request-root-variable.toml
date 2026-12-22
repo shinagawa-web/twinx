@@ -1,0 +1,100 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        root $arg_r;
+        index in.txt;
+        location ~ /in\.txt$ { return 200 "file $uri $args"; }
+        location /i/ { }
+        location /t/ { try_files /file// /none; }
+        location /p/ { try_files /prefix// /none; }
+        location /s/ { root $arg_r/; }
+        location /al/ { alias $arg_r; }
+        location /at/ { alias $arg_r; try_files $uri/ /none; }
+        location ~ ^/ar/(.*)$ { alias $arg_r$1; }
+        location /m/ { alias /srv/$arg_r/i/; }
+        location = /none { return 200 "none $uri $args"; }
+        location / { return 200 "rest $uri"; }
+    }
+}
+'''
+
+[docroot]
+"/i/in.txt" = "/i/in.txt"
+"/file/in.txt" = "/file/in.txt"
+"/srv/rootvar/i/in.txt" = "/srv/rootvar/i/in.txt"
+"/srv/rootvar/s/in.txt" = "/srv/rootvar/s/in.txt"
+"/srv/rootvar/file/in.txt" = "/srv/rootvar/file/in.txt"
+"/etc/nginx/prefix/in.txt" = "/etc/nginx/prefix/in.txt"
+"/etc/nginx/sub/i/in.txt" = "/etc/nginx/sub/i/in.txt"
+"/etc/nginx/sub/file/in.txt" = "/etc/nginx/sub/file/in.txt"
+
+[[request]]
+path = "/i/?r=/srv/rootvar"
+
+[[request]]
+path = "/i/?r=/none"
+
+[[request]]
+path = "/i/?r=sub"
+
+[[request]]
+path = "/i/?r=none"
+
+[[request]]
+path = "/t/x?r=/srv/rootvar"
+
+[[request]]
+path = "/t/x?r=sub"
+
+[[request]]
+path = "/t/x?r=/none"
+
+[[request]]
+path = "/p/x?r=/srv/rootvar"
+
+[[request]]
+path = "/p/x?r=/etc/nginx"
+
+[[request]]
+path = "/s/?r=/srv/rootvar"
+
+[[request]]
+path = "/s/no?r=/srv/rootvar"
+
+[[request]]
+path = "/al/?r=/srv/rootvar/i/"
+
+[[request]]
+path = "/al/?r=sub/i/"
+
+[[request]]
+path = "/al/i/?r=/srv/rootvar/"
+
+[[request]]
+path = "/al/no?r=/srv/rootvar/"
+
+[[request]]
+path = "/at/i/?r=/srv/rootvar/"
+
+[[request]]
+path = "/at/i/?r=sub/"
+
+[[request]]
+path = "/at/no?r=sub/"
+
+[[request]]
+path = "/ar/i/?r=/srv/rootvar/"
+
+[[request]]
+path = "/ar/i/?r=sub/"
+
+[[request]]
+path = "/ar/no?r=/srv/rootvar/"
+
+[[request]]
+path = "/m/?r=rootvar"
+
+[[request]]
+path = "/m/?r=none"
