@@ -13,51 +13,69 @@ pub struct Connection<'a, G> {
     pub udp: bool,
 }
 
+#[derive(Default)]
+struct State {
+    values: Vec<(String, Option<String>)>,
+    evaluating: Vec<String>,
+}
+
 impl<G> Connection<'_, G> {
     pub fn text(&self, pieces: &[Piece]) -> Option<String> {
-        self.eval(pieces, &[], &mut Vec::new())
+        let mut state = State::default();
+        for (name, value) in &self.level.sets {
+            let value = self.eval(value, &[], &mut state);
+            state.values.push((name.clone(), value));
+        }
+        self.eval(pieces, &[], &mut state)
+    }
+
+    fn is_set(&self, name: &str) -> bool {
+        self.level.sets.iter().any(|s| s.0 == name) || self.level.sets_of_default.iter().any(|n| n == name)
     }
 
     fn table(&self, name: &str) -> bool {
         self.maps.0.iter().any(|m| m.0 == name) || self.maps.1.iter().any(|g| g.0 == name) || self.maps.2.iter().any(|s| s.0 == name)
     }
 
-    fn eval(&self, pieces: &[Piece], captures: &[(String, String)], evaluating: &mut Vec<String>) -> Option<String> {
+    fn eval(&self, pieces: &[Piece], captures: &[(String, String)], state: &mut State) -> Option<String> {
         let vars = || pieces.iter().filter_map(|p| match p { Piece::Var(v) => Some(v.as_str()), Piece::Text(_) => None });
         let captured = |name: &str| captures.iter().rfind(|c| c.0 == name).map(|c| c.1.clone());
-        if vars().any(|v| captured(v).is_some()) && vars().any(|v| self.table(v)) { return None }
+        if vars().any(|v| captured(v).is_some()) && vars().any(|v| self.table(v) || self.is_set(v)) { return None }
         pieces.iter().map(|p| match p {
             Piece::Text(t) => Some(t.clone()),
-            Piece::Var(v) => captured(v).or_else(|| self.value(v, evaluating)),
+            Piece::Var(v) => captured(v).or_else(|| self.value(v, state)),
         }).collect()
     }
 
-    fn value(&self, name: &str, evaluating: &mut Vec<String>) -> Option<String> {
-        if self.level.sets.iter().any(|s| s.0 == name) || evaluating.iter().any(|n| n == name) { return None }
+    fn value(&self, name: &str, state: &mut State) -> Option<String> {
+        if self.level.sets_of_default.iter().chain(&state.evaluating).any(|n| n == name) { return None }
+        if let Some((_, value)) = state.values.iter().rfind(|v| v.0 == name) { return value.clone() }
         if !self.table(name) { return self.builtin(name) }
-        evaluating.push(name.into());
-        let value = self.looked_up(name, evaluating);
-        evaluating.pop();
+        state.evaluating.push(name.into());
+        let value = self.looked_up(name, state);
+        state.evaluating.pop();
+        let volatile = self.maps.0.iter().rfind(|m| m.0 == name).is_some_and(|m| m.1.volatile);
+        if !volatile { state.values.push((name.into(), value.clone())) }
         value
     }
 
-    fn looked_up(&self, name: &str, evaluating: &mut Vec<String>) -> Option<String> {
+    fn looked_up(&self, name: &str, state: &mut State) -> Option<String> {
         if let Some((_, source, parts)) = self.maps.2.iter().rfind(|s| s.0 == name) {
-            let key = self.eval(source, &[], evaluating)?;
+            let key = self.eval(source, &[], state)?;
             return Some(crate::split::pick(parts, crate::split::murmur2(key.as_bytes())).into())
         }
         if let Some((_, map)) = self.maps.0.iter().rfind(|m| m.0 == name) {
-            let key = self.eval(&map.source, &[], evaluating)?;
+            let key = self.eval(&map.source, &[], state)?;
             let mut failed = false;
             let found = map.lookup(&key, &Default::default(), &mut |_| failed = true);
             if failed { return None }
             let Some((value, captures)) = found else { return Some(String::new()) };
-            if captures.iter().any(|c| self.table(&c.0)) { return None }
-            return self.eval(value, &captures, evaluating)
+            if captures.iter().any(|c| self.table(&c.0) || self.is_set(&c.0)) { return None }
+            return self.eval(value, &captures, state)
         }
         let (_, source, geo) = self.maps.1.iter().rfind(|g| g.0 == name)?;
         Some(geo.lookup(match source {
-            Some(source) => crate::geo::addr(&self.eval(source, &[], evaluating)?),
+            Some(source) => crate::geo::addr(&self.eval(source, &[], state)?),
             None => crate::geo::mapped(self.client?),
         }))
     }
@@ -163,7 +181,35 @@ mod tests {
             assert_eq!(returned(tables, value), None, "{tables} {value}");
         }
         assert_eq!(returned("map $protocol $m { UDP $remote_port; default a; }", "$m"), some("a"));
-        assert_eq!(text_at("1.31", "map $protocol $m { default a; }\nserver { listen 9000; set $m b; return $m; }", &to("10.0.0.7", 9000)), None);
+        assert_eq!(text_at("1.31", "map $protocol $m { default a; }\nserver { listen 9000; set $m $msec; return $m; }", &to("10.0.0.7", 9000)), None);
+    }
+
+    #[test]
+    fn a_set_variable_has_the_value_of_the_last_set() {
+        let tables = "map $v $m { a A; b B; default none; }\nmap $v $now { volatile; a A; b B; default none; }";
+        let shown = |minor: &str, sets: &str, value: &str| text_at(minor, &format!("{tables}\nserver {{ listen 9000; return \"{value}\"; {sets} }}"), &to("10.0.0.7", 9000));
+        for minor in ["1.24", "1.31"] {
+            for name in ["ssl_cipher", "ssl_server_name", "geoip_city", "own"] {
+                assert_eq!(shown(minor, &format!("set $v a; set ${name} x$protocol;"), &format!("[${name}]")), some("[xTCP]"), "{minor} {name}");
+            }
+            assert_eq!(shown(minor, "set $v a;", "$m"), some("A"));
+            assert_eq!(shown(minor, "set $v a; set $v b;", "$v$m"), some("bB"));
+            assert_eq!(shown(minor, "set $v a; set $w $m$now; set $v b;", "$w$m$now"), some("AAAB"));
+            assert_eq!(shown(minor, "set $v a; set $w $m; set $m new;", "$w $m"), some("A new"));
+            assert_eq!(shown(minor, "set $v a; set $ssl_cipher $ssl_cipher;", "$ssl_cipher"), None);
+        }
+        assert_eq!(shown("1.24", "set $v a; set $server_name x;", "$server_name"), some("x"));
+    }
+
+    #[test]
+    fn the_sets_of_the_default_server_run_before_a_server_is_named() {
+        let named = |default: &str, own: &str| {
+            let servers = format!("server {{ listen 9000; ssl_preread on; set $v {default}; return d$v; }}\nserver {{ listen 9000; server_name a; {own} return a$v; }}");
+            [Some("a"), None].map(|sni| text_at("1.31", &servers, &Connect { sni: sni.map(String::from), ..to("10.0.0.7", 9000) }))
+        };
+        assert_eq!(named("x", "set $v y;"), [None, some("dx")]);
+        assert_eq!(named("x", ""), [None, some("dx")]);
+        assert_eq!(named("x", "set $v x;"), [some("ax"), some("dx")]);
     }
 
     #[test]

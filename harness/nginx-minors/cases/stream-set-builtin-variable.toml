@@ -1,0 +1,64 @@
+conf = '''
+events { }
+stream {
+    map $ssl_cipher $mapped {
+        a A;
+        b B;
+        default none;
+    }
+    map $ssl_cipher $fresh {
+        volatile;
+        a A;
+        b B;
+        default none;
+    }
+    server {
+        listen 9000;
+        return "[$ssl_cipher] [$SSL_Server_Name] [$ssl_client_verify] [$geoip_city] [$geoip_org]";
+        set $ssl_cipher "c $protocol";
+        set $ssl_server_name $server_port;
+        set $Ssl_Client_Verify "";
+        set $geoip_city city;
+        set $geoip_org $geoip_city/org;
+    }
+    server {
+        listen 9001;
+        set $ssl_cipher a;
+        return $mapped;
+    }
+    server {
+        listen 9002;
+        set $ssl_cipher a;
+        set $ssl_protocol $mapped$fresh;
+        set $ssl_cipher b;
+        return "$ssl_protocol $ssl_cipher $mapped $fresh";
+    }
+    server {
+        listen 9003;
+        set $ssl_cipher a;
+        set $ssl_protocol $mapped;
+        set $mapped new;
+        return "$ssl_protocol $mapped";
+    }
+}
+'''
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9000
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9001
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9002
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9003

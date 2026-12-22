@@ -564,6 +564,7 @@ impl Session<'_> {
 
     fn value(&self, name: &str, now: &crate::vars::Now) -> Option<Vec<u8>> {
         let port = |a: &SocketAddr| if a.port() == 0 { String::new() } else { a.port().to_string() };
+        if let Some(v) = self.sets.borrow().iter().rev().find(|v| v.0 == name) { return Some(v.1.clone()) }
         let pp = self.proxied.as_ref();
         let up = self.upstream.borrow();
         Some(match name {
@@ -620,7 +621,6 @@ impl Session<'_> {
             _ if name.starts_with("proxy_protocol_tlv_") => { drop(up); return pp?.tlv(&name["proxy_protocol_tlv_".len()..]) }
             _ => {
                 drop(up);
-                if let Some(v) = self.sets.borrow().iter().rev().find(|v| v.0 == name) { return Some(v.1.clone()) }
                 let map = self.maps.0.iter().rev().find(|m| m.0 == name).map(|m| &m.1);
                 let geo = self.maps.1.iter().rev().find(|g| g.0 == name);
                 let split = self.maps.2.iter().rev().find(|g| g.0 == name);
@@ -1749,6 +1749,10 @@ mod tests {
         s.sets.borrow_mut().push(("v".into(), v));
         s.sets.borrow_mut().push(("m".into(), b"new".to_vec()));
         assert_eq!(s.eval(&template_with("$m:$v", &names).unwrap(), &now), b"new:original");
+        for name in ["ssl_cipher", "geoip_city"] {
+            s.sets.borrow_mut().push((name.into(), b"set".to_vec()));
+            assert_eq!(s.value(name, &now), Some(b"set".to_vec()), "{name}");
+        }
     }
 
     #[test]

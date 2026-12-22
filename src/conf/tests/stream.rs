@@ -183,7 +183,7 @@ fn stream_geoip_databases_are_checked_as_nginx_checks_them() {
         (format!("stream {{ geoip_org {path}; {server} }}"), format!("invalid GeoIP database \"{path}\" type:1 in t.conf:1")),
         (format!("stream {{ geoip_country {path};\ngeoip_country {path}; {server} }}"), "\"geoip_country\" directive is duplicate in t.conf:2".to_string()),
         (format!("stream {{ server {{ listen 9000; return 1; geoip_country {path}; }} }}"), "\"geoip_country\" directive is not allowed here in t.conf:1".to_string()),
-        ("stream { server { listen 9000; return 1; set $geoip_org 1; } }".to_string(), "the duplicate \"geoip_org\" variable in t.conf:1".to_string()),
+        (format!("stream {{ geoip_country {path}; server {{ listen 9000; return 1; set $geoip_org 1; }} }}"), "the duplicate \"geoip_org\" variable in t.conf:1".to_string()),
     ];
     for (text, error) in cases {
         assert_eq!(build_text(&text).unwrap_err(), error, "{text}");

@@ -261,6 +261,7 @@ pub struct StreamLevel {
     pub tls: StreamTls,
     pub proxy_tls: StreamProxyTls,
     pub sets: Vec<(String, Vec<crate::piece::Piece>)>,
+    pub sets_of_default: Vec<String>,
     pub real_ip_from: Vec<crate::geo::Net>,
     pub access: Vec<(Option<crate::geo::Net>, bool)>,
     pub conn_limits: Vec<crate::limit::ConnPlain>,
@@ -344,9 +345,18 @@ impl Default for StreamProxyTls {
     }
 }
 
+fn set_by_the_default_server(servers: &mut [StreamRead]) {
+    let differing: Vec<Vec<String>> = servers.iter().map(|s| {
+        let default = |on: &Socket| servers.iter().find(|d| d.server.defaults.contains(on)).or_else(|| servers.iter().find(|d| d.server.listen.contains(on)));
+        let others = s.server.listen.iter().filter_map(default).filter(|d| !s.names.is_empty() && d.level.sets != s.level.sets);
+        others.flat_map(|d| d.level.sets.iter().chain(&s.level.sets)).map(|set| set.0.clone()).collect()
+    }).collect();
+    for (s, names) in servers.iter_mut().zip(differing) { s.level.sets_of_default = names }
+}
+
 impl Default for StreamLevel {
     fn default() -> StreamLevel {
-        StreamLevel { requests: 0, responses: None, pass: None, pass_name: None, pass_group: None, pass_var: None, pass_to: None, ret: None, bind: None, proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), preread_timeout: Duration::from_secs(30), proxy_protocol_timeout: Duration::from_secs(30), ssl_handshake_timeout: Duration::from_secs(60), resolver_timeout: Duration::from_secs(30), download_rate: Vec::new(), upload_rate: Vec::new(), conn_dry_run: false, conn_log_level: 4, server_name: String::new(), names: Vec::new(), name_regexes: Vec::new(), preread: false, preread_buffer: 16384, half_close: false, buffer: 16384, nodelay: true, socket_keepalive: false, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, tls: StreamTls::default(), proxy_tls: StreamProxyTls::default(), sets: Vec::new(), real_ip_from: Vec::new(), access: Vec::new(), conn_limits: Vec::new(), error_log: Vec::new(), access_log: Vec::new(), open_log_file_cache: None, cert_vars: None, resolver: None }
+        StreamLevel { requests: 0, responses: None, pass: None, pass_name: None, pass_group: None, pass_var: None, pass_to: None, ret: None, bind: None, proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), preread_timeout: Duration::from_secs(30), proxy_protocol_timeout: Duration::from_secs(30), ssl_handshake_timeout: Duration::from_secs(60), resolver_timeout: Duration::from_secs(30), download_rate: Vec::new(), upload_rate: Vec::new(), conn_dry_run: false, conn_log_level: 4, server_name: String::new(), names: Vec::new(), name_regexes: Vec::new(), preread: false, preread_buffer: 16384, half_close: false, buffer: 16384, nodelay: true, socket_keepalive: false, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, tls: StreamTls::default(), proxy_tls: StreamProxyTls::default(), sets_of_default: Vec::new(), sets: Vec::new(), real_ip_from: Vec::new(), access: Vec::new(), conn_limits: Vec::new(), error_log: Vec::new(), access_log: Vec::new(), open_log_file_cache: None, cert_vars: None, resolver: None }
     }
 }
 
@@ -663,7 +673,7 @@ impl Builder<'_> {
         self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Stream), journal::Load::Tls(load)));
     }
 
-    pub fn stream(&mut self, block: &[Directive]) -> Result<Vec<StreamRead>, String> {
+    pub fn stream(&mut self, block: &[Directive], geoip: bool) -> Result<Vec<StreamRead>, String> {
         let splits: Vec<&Directive> = block.iter().filter(|d| d.name == "split_clients" && stream_reads(d, STREAM)).collect();
         let refused_split = || splits.iter().find_map(|d| self.check(d, STREAM).and_then(|()| crate::split::read(d, "stream").map(drop)).err());
         check_stream_variables(block).map_err(|e| refused_split().or_else(|| stream_log_error(block)).unwrap_or(e))?;
@@ -680,9 +690,11 @@ impl Builder<'_> {
         for n in servers.filter(|e| e.name == "server_name").flat_map(|e| &e.args) {
             if let Some(r) = n.strip_prefix('~') { named_captures(r, &mut self.stream_maps) }
         }
+        let geoip = geoip || block.iter().any(|d| d.name.starts_with("geoip_"));
         for d in block.iter().filter(|d| d.name == "server").flat_map(|d| d.block.iter().flatten()).filter(|e| e.name == "set" && e.args.len() == 2) {
             let name = d.args[0].strip_prefix('$').filter(|n| !n.is_empty()).ok_or_else(|| format!("invalid variable name \"{}\" in {}", d.args[0], d.at))?;
-            if crate::piece::VARIABLES.contains(&name.to_ascii_lowercase().as_str()) || crate::vars::GEOIP.iter().any(|v| v.eq_ignore_ascii_case(name)) { return Err(format!("the duplicate \"{name}\" variable in {}", d.at)) }
+            crate::vars::definable(name, "stream").map_err(|e| crate::units::at(d, e))?;
+            if geoip && crate::vars::GEOIP.iter().any(|v| v.eq_ignore_ascii_case(name)) { return Err(format!("the duplicate \"{name}\" variable in {}", d.at)) }
             self.stream_maps.push(name.to_string());
         }
         self.stream_maps.iter_mut().for_each(|n| n.make_ascii_lowercase());
@@ -880,6 +892,7 @@ impl Builder<'_> {
         self.later = Later::default();
         if let Some(at) = unhandled { return Err(format!("no handler for server in {at}")) }
         if before("1.25") { return Ok(servers) }
+        set_by_the_default_server(&mut servers);
         let certified = |s: &StreamRead| !s.level.tls.certificates.is_empty();
         let tls = |s: &StreamRead| certified(s) || s.level.tls.reject_handshake;
         let one_default = !self.names_noted() || !ssl::listens_on_a_name(block) || !servers.iter().any(tls);
@@ -1150,5 +1163,51 @@ impl Builder<'_> {
         let cache = d.args.iter().all(|a| a != "off" && a != "none");
         let builtin = d.args.iter().rev().find_map(|a| if a == "builtin" { Some(BUILTIN) } else { a.strip_prefix("builtin:")?.parse().ok() });
         Ok((cache, builtin.unwrap_or(BUILTIN), zone.filter(|_| cache)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::nginx_version::{VERSIONS, with};
+    use crate::config::tests::Mem;
+    use crate::conf::{Host, tests::Literals};
+    use std::net::{IpAddr, SocketAddr};
+    use std::path::Path;
+
+    struct WithModules(Mem);
+
+    impl Host for WithModules {
+        fn root(&self) -> bool { Literals.root() }
+        fn cpus(&self) -> usize { Literals.cpus() }
+        fn page_size(&self) -> u64 { Literals.page_size() }
+        fn cacheline(&self) -> u64 { Literals.cacheline() }
+        fn hostname(&self) -> Option<String> { Literals.hostname() }
+        fn user(&self, name: &str) -> std::io::Result<u32> { Literals.user(name) }
+        fn group(&self, name: &str) -> std::io::Result<u32> { Literals.group(name) }
+        fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> { Literals.resolve(host, port) }
+        fn addrinfo(&self, name: &str) -> Vec<IpAddr> { Literals.addrinfo(name) }
+        fn trial_map(&self, size: u64) -> Result<Box<dyn core::any::Any>, String> { Literals.trial_map(size) }
+        fn files(&self) -> &dyn crate::config::Files { &self.0 }
+    }
+
+    #[test]
+    fn set_takes_the_builtin_variables_nginx_lets_a_configuration_change() {
+        let elf: &'static str = String::leak(format!("\x7fELF\x02\x01{}", "\0".repeat(58)));
+        let host = WithModules(Mem(["/p/modules/ngx_stream_geoip_module.so", "/p/modules/ngx_http_geoip_module.so"].map(|path| (path, elf)).to_vec()));
+        for version in VERSIONS.iter().filter(|v| v.number() >= (1, 19)) {
+            let set = |load: &str, name: &str| {
+                let text = format!("{load} events {{ }} stream {{ server {{ listen 9000; set ${name} x; return $server_port; }} }}");
+                let main = crate::config::parse(&text, Path::new("t.conf"), &Mem(Vec::new())).unwrap();
+                with(Some(version), || crate::conf::check(&main, Path::new("/p"), &host, Vec::new()).0.err().map(|r| r.error))
+            };
+            let duplicate = |name: &str| Some(format!("the duplicate \"{name}\" variable in t.conf:1"));
+            let geoip = "load_module modules/ngx_stream_geoip_module.so;";
+            for load in ["", geoip, "load_module modules/ngx_http_geoip_module.so;"] {
+                for name in ["ssl_cipher", "SSL_Protocol", "ssl_client_s_dn", "own"] { assert_eq!(set(load, name), None, "{} {name}", version.minor) }
+                for name in ["remote_addr", "Status", "ssl_preread_protocol", "ssl_preread_server_name"] { assert_eq!(set(load, name), duplicate(name), "{} {name}", version.minor) }
+                for name in ["geoip_city", "GeoIP_Org"] { assert_eq!(set(load, name), duplicate(name).filter(|_| load == geoip), "{} {load} {name}", version.minor) }
+                assert_eq!(set(load, "server_name"), duplicate("server_name").filter(|_| version.number() >= (1, 25)), "{}", version.minor);
+            }
+        }
     }
 }

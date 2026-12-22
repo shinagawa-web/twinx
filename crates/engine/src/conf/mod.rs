@@ -1047,7 +1047,7 @@ pub fn fill(main: &[Directive], written: &[Directive], prefix: &Path, b: &mut Bu
             "stream" => {
                 let block = d.block.as_deref().unwrap_or_default();
                 b.block_end.clone_from(&d.end);
-                b.streams = b.stream(block).map_err(|e| hash_error_first(b.host, block, false, e))?;
+                b.streams = b.stream(block, crate::unknown_variable::loaded(&main[..i], "stream_geoip")).map_err(|e| hash_error_first(b.host, block, false, e))?;
                 let hashes = numbers_and_maps(b.host, block);
                 if b.analysis || hashes.is_ok() { b.journal.push(journal::Event::End(journal::Block::Stream)) }
                 config.warnings.extend(hashes?);

@@ -1,0 +1,24 @@
+conf = '''
+events { }
+stream {
+    server {
+        listen 9000;
+        set $server_name $server_port;
+        return "[$server_name]";
+    }
+    server {
+        listen 9001;
+        return "[$server_name]";
+    }
+}
+'''
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9000
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9001
