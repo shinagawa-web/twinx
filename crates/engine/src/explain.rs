@@ -410,6 +410,8 @@ pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>
     let Ok(found) = named(host.as_deref(), &steps) else { return Ok(Err(parsed.err().unwrap_or(500))) };
     let server = found.as_ref().map_or_else(|| default, |f| f.0);
     if h3 && host.is_some() && !server.level.http3 { return Ok(Err(421)) }
+    let tunnels = parsed == Err(405) && method == "CONNECT" && !h2 && server.allows_connect;
+    let parsed = if tunnels { crate::request::connect_allowed(&line, &headers) } else { parsed };
     if let Err(status) = compared.and(parsed) { return Ok(Err(status)) }
     if http2 && !speaks(server) { return Ok(Err(421)) }
     if sni.is_some_and(|s| host.as_deref().unwrap_or("") != s) && server.level.ssl_verify_client > 0 { return Ok(Err(421)) }
@@ -1220,6 +1222,24 @@ mod tests {
         }
         let v = crate::nginx_version::NginxVersion::find("1.31").unwrap();
         assert_eq!(crate::nginx_version::with(Some(v), || adds("tunnel_pass 127.0.0.1:81;")), [false; 4]);
+    }
+
+    #[test]
+    fn a_connect_goes_on_to_the_locations_of_a_server_with_tunnel_pass() {
+        let a = accepted_at("1.31", "http {\nserver { listen 80; server_name plain; }\nserver { listen 80; server_name tunnel; location / { } location /t { tunnel_pass a:1; } }\n}");
+        let to = |target: &str, version: &str, headers: &[(&str, &str)]| {
+            let headers = [("Host", "plain")].iter().chain(headers).map(|(n, v)| (n.to_string(), v.to_string())).collect();
+            let ask = Ask { version: version.into(), headers, ..ask("a", "CONNECT", target) };
+            let v = crate::nginx_version::NginxVersion::find("1.31").unwrap();
+            crate::nginx_version::with(Some(v), || choose(&a.config, &ask).unwrap().map(|c| (c.location.unwrap().path.clone(), c.uri, c.asked.target, c.asked.host)))
+        };
+        let through = Ok(("/".to_string(), "/".to_string(), "/".to_string(), Some("tunnel".to_string())));
+        assert_eq!(to("tunnel:443", "HTTP/1.1", &[]), through);
+        assert_eq!(to("tunnel:443", "HTTP/1.1", &[("Content-Length", "0")]), through);
+        assert_eq!(to("tunnel:443", "HTTP/1.1", &[("Content-Length", "5")]), Err(400));
+        assert_eq!(to("tunnel:443", "HTTP/1.1", &[("Transfer-Encoding", "chunked")]), Err(400));
+        assert_eq!(to("tunnel:443", "HTTP/1.0", &[]), Err(405));
+        assert_eq!(to("plain:443", "HTTP/1.1", &[("Content-Length", "5")]), Err(405));
     }
 
     #[test]

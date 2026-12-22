@@ -1,0 +1,174 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        server_name plain;
+        location / {
+            return 200 "plain";
+        }
+    }
+    server {
+        listen 8080;
+        server_name own;
+        location / {
+            return 200 "$request_method $uri $request_uri $host";
+            tunnel_pass 127.0.0.1:9;
+        }
+    }
+    server {
+        listen 8080;
+        server_name other;
+        location / {
+            return 200 "other";
+        }
+        location /t {
+            tunnel_pass 127.0.0.1:9;
+        }
+    }
+    server {
+        listen 8080;
+        server_name whole;
+        return 204;
+        location /t {
+            if ($arg_a) {
+                tunnel_pass 127.0.0.1:9;
+            }
+        }
+    }
+}
+'''
+
+[[request]]
+method = "CONNECT"
+path = "plain:443"
+host = "plain"
+
+[[request]]
+method = "CONNECT"
+path = "plain:443"
+host = "plain"
+headers = { "Content-Length" = "5" }
+
+[[request]]
+method = "CONNECT"
+path = "plain:443"
+host = "plain"
+headers = { "Content-Length" = "0" }
+
+[[request]]
+method = "CONNECT"
+path = "plain:443"
+host = "plain"
+headers = { "Transfer-Encoding" = "chunked" }
+
+[[request]]
+method = "CONNECT"
+path = "own:443"
+host = "own"
+
+[[request]]
+method = "CONNECT"
+path = "own:443"
+host = "own"
+headers = { "Content-Length" = "5" }
+
+[[request]]
+method = "CONNECT"
+path = "own:443"
+host = "own"
+headers = { "Content-Length" = "0" }
+
+[[request]]
+method = "CONNECT"
+path = "own:443"
+host = "own"
+headers = { "Transfer-Encoding" = "chunked" }
+
+[[request]]
+method = "CONNECT"
+path = "other:443"
+host = "other"
+
+[[request]]
+method = "CONNECT"
+path = "other:443"
+host = "other"
+headers = { "Content-Length" = "5" }
+
+[[request]]
+method = "CONNECT"
+path = "other:443"
+host = "other"
+headers = { "Content-Length" = "0" }
+
+[[request]]
+method = "CONNECT"
+path = "other:443"
+host = "other"
+headers = { "Transfer-Encoding" = "chunked" }
+
+[[request]]
+method = "CONNECT"
+path = "whole:443"
+host = "whole"
+
+[[request]]
+method = "CONNECT"
+path = "whole:443"
+host = "whole"
+headers = { "Content-Length" = "5" }
+
+[[request]]
+method = "CONNECT"
+path = "whole:443"
+host = "whole"
+headers = { "Content-Length" = "0" }
+
+[[request]]
+method = "CONNECT"
+path = "whole:443"
+host = "whole"
+headers = { "Transfer-Encoding" = "chunked" }
+
+[[request]]
+method = "CONNECT"
+path = "own:443"
+host = "own"
+version = "1.0"
+
+[[request]]
+method = "CONNECT"
+path = "own:443"
+host = "own"
+version = "1.0"
+headers = { "Content-Length" = "5" }
+
+[[request]]
+method = "CONNECT"
+path = "own:443"
+host = "own"
+version = "1.0"
+headers = { "Content-Length" = "0" }
+
+[[request]]
+method = "CONNECT"
+path = "own:443"
+host = "plain"
+
+[[request]]
+method = "CONNECT"
+path = "plain:443"
+host = "own"
+
+[[request]]
+method = "CONNECT"
+path = "own:443"
+host = "own"
+headers = { "Content-Length" = "x" }
+
+[[request]]
+method = "CONNECT"
+path = "own:443"
+host = "own"
+headers = { "Transfer-Encoding" = "gzip" }

@@ -3,7 +3,7 @@ use crate::nginx_version::since;
 
 impl Builder<'_> {
     pub fn server(&mut self, block: &[Directive], parent: &ReadLevel, at: &str, end: &str) -> Result<ReadServer, String> {
-        let mut s = ReadServer { listen: Vec::new(), names: Vec::new(), name: "".into(), level: parent.clone(), locations: Vec::new(), children: Vec::new(), ssl: Vec::new(), tls: Default::default(), defaults: Vec::new(), defaults_at: Vec::new(), quic_defaults: Vec::new(), backlogs: Vec::new(), buffers: Vec::new(), ipv6only_off: Vec::new(), sockopts: Vec::new(), reuseport: Vec::new(), http2: Vec::new(), proxy_protocol: Vec::new(), sockets: Vec::new(), binds: Vec::new(), named: false, at: String::new(), tables: Default::default() };
+        let mut s = ReadServer { listen: Vec::new(), names: Vec::new(), name: "".into(), level: parent.clone(), locations: Vec::new(), children: Vec::new(), ssl: Vec::new(), tls: Default::default(), defaults: Vec::new(), defaults_at: Vec::new(), quic_defaults: Vec::new(), backlogs: Vec::new(), buffers: Vec::new(), ipv6only_off: Vec::new(), sockopts: Vec::new(), reuseport: Vec::new(), http2: Vec::new(), proxy_protocol: Vec::new(), sockets: Vec::new(), binds: Vec::new(), named: false, allows_connect: super::pass_ports::tunnels(block), at: String::new(), tables: Default::default() };
         self.level(block, SRV, &mut s.level)?;
         self.inherited_zones_check(&s.level)?;
         let (mut listens, mut listed) = (Vec::new(), HashSet::new());

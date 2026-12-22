@@ -62,7 +62,13 @@ pub fn parse_switching(to: Head<'_>, head: &[u8], merges_slashes: bool, h2: bool
     let host = hosts.next();
     if hosts.next().is_some() || (host.is_none() && http11(&*to.line)) { return Err(400); }
     *to.host = host.map(|h| valid_host(h).ok_or(400u16)).transpose()?;
-    if connect { return Err(if target.starts_with('/') || !target.contains(':') || since("1.31") && target.ends_with(':') { 400 } else { 405 }); }
+    if connect {
+        if target.starts_with('/') || !target.contains(':') || since("1.31") && target.ends_with(':') { return Err(400); }
+        *to.host = Some(valid_host(target).ok_or(400u16)?);
+        *to.uri = "/".to_string();
+        *to.target = "/".to_string();
+        return Err(405);
+    }
     if target.bytes().any(|c| c == 0 || c == b'\r' || since("1.21") && (c < 0x20 || c == 0x7f)) { return Err(400); }
     let target = target.split('#').next().unwrap_or_default();
     if h2 && !target.starts_with('/') { return Err(400); }
@@ -85,6 +91,19 @@ pub fn parse_switching(to: Head<'_>, head: &[u8], merges_slashes: bool, h2: bool
     *to.uri = uri.into_owned();
     *to.target = path;
     if method == "TRACE" || method == "CONNECT" && since("1.21") { return Err(405); }
+    Ok(())
+}
+
+pub fn connect_allowed(line: &str, headers: &[(String, String)]) -> Result<(), u16> {
+    let value = |name: &str| headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str());
+    let version = http_version(line.trim_end_matches(' ').rsplit(' ').next().unwrap_or_default())?;
+    let (length, encoding) = (value("content-length"), value("transfer-encoding"));
+    if length.is_some_and(|l| l.is_empty() || !l.bytes().all(|c| c.is_ascii_digit())) { return Err(400); }
+    if encoding.is_some() && version < (1, 1) { return Err(400); }
+    if encoding.is_some_and(|e| !e.eq_ignore_ascii_case("chunked")) { return Err(501); }
+    if encoding.is_some() && length.is_some() { return Err(400); }
+    if version != (1, 1) { return Err(405); }
+    if encoding.is_some() || length.is_some_and(|l| l.bytes().any(|c| c != b'0')) { return Err(400); }
     Ok(())
 }
 
@@ -329,6 +348,39 @@ mod tests {
         for minor in ["1.29", "1.30", "1.31"] {
             assert_eq!(at(minor, || run(b"CONNECT a:443 HTTP/1.1\r\nHost: a\r\n\r\n")), Err(405), "{minor}");
         }
+    }
+
+    #[test]
+    fn connect_takes_the_host_of_its_line_and_the_uri_slash() {
+        let connect = |target: &str| {
+            let (mut method, mut uri, mut target_read, mut line, mut headers, mut host) = Default::default();
+            let to = Head { method: &mut method, uri: &mut uri, target: &mut target_read, line: &mut line, headers: &mut headers, host: &mut host };
+            let level = crate::conf::LevelOf::<crate::conf::kind::Plain>::default();
+            let status = parse(to, format!("CONNECT {target} HTTP/1.1\r\nHost: b\r\n\r\n").as_bytes(), &level, false);
+            (status, uri, target_read, host)
+        };
+        for minor in ["1.29", "1.30", "1.31"] {
+            assert_eq!(at(minor, || connect("A.x:443")), (Err(405), "/".into(), "/".into(), Some("a.x".into())), "{minor}");
+            for bad in ["a:x", "a:65536", "a..b:443", ":443"] { assert_eq!(at(minor, || connect(bad)).0, Err(400), "{minor} {bad}"); }
+        }
+    }
+
+    #[test]
+    fn an_allowed_connect_is_refused_with_a_body_or_another_version() {
+        let allowed = |version: &str, headers: &[(&str, &str)]| connect_allowed(&format!("CONNECT a:443 HTTP/{version}"), &headers.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect::<Vec<_>>());
+        for (headers, at_1_1, at_1_0) in [
+            (&[][..], Ok(()), Err(405)),
+            (&[("Content-Length", "0")], Ok(()), Err(405)),
+            (&[("content-length", "5")], Err(400), Err(405)),
+            (&[("Content-Length", "x")], Err(400), Err(400)),
+            (&[("Transfer-Encoding", "Chunked")], Err(400), Err(400)),
+            (&[("Transfer-Encoding", "gzip")], Err(501), Err(400)),
+            (&[("Transfer-Encoding", "chunked"), ("Content-Length", "0")], Err(400), Err(400)),
+        ] {
+            assert_eq!((allowed("1.1", headers), allowed("1.0", headers)), (at_1_1, at_1_0), "{headers:?}");
+        }
+        assert_eq!(allowed("1.2", &[]), Err(405));
+        assert_eq!(allowed("1.1 ", &[]), Ok(()));
     }
 
     #[test]

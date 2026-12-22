@@ -52,6 +52,10 @@ fn passes<'a>(block: &'a [Directive], out: &mut Vec<(PassModule, &'a Directive)>
     }
 }
 
+pub fn tunnels(block: &[Directive]) -> bool {
+    block.iter().any(|d| d.name == "tunnel_pass" || !DATA_BLOCKS.contains(&d.name.as_str()) && tunnels(d.block.as_deref().unwrap_or_default()))
+}
+
 impl Builder<'_> {
     pub fn pass_ports(&mut self, http: &[Directive]) {
         let mut found = Vec::new();
@@ -75,5 +79,21 @@ impl Builder<'_> {
             ports.missing.get_or_insert_with(|| format!("{message} in {}", d.at));
         }
         self.pass_ports = ports;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tunnel_pass_anywhere_in_the_server_is_found() {
+        let found = |text: &str| tunnels(&crate::config::parse(text, std::path::Path::new("t"), &crate::config::tests::Mem(Vec::new())).unwrap());
+        for text in ["tunnel_pass;", "location / { tunnel_pass a:1; }", "location / { location /a { if ($arg_a) { tunnel_pass a:1; } } }"] {
+            assert!(found(text), "{text}");
+        }
+        for text in ["", "location / { proxy_pass http://a:1; }", "location / { types { tunnel_pass a; } }"] {
+            assert!(!found(text), "{text}");
+        }
     }
 }

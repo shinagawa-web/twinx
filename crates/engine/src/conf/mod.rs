@@ -220,6 +220,7 @@ pub struct ServerOf<K: kind::Kind> {
     pub sockets: Vec<(K::Addr, bool)>,
     pub binds: Vec<K::Addr>,
     pub named: bool,
+    pub allows_connect: bool,
     pub at: String,
     pub tables: K::Tables,
 }
