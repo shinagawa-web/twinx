@@ -915,6 +915,22 @@ def main():
         if name == "twinx":
             subprocess.run(f"nm -n {binaries[name]} | gzip > {profiles}/twinx-nm.gz", shell=True)
 
+    def sequence(q, name):
+        prefix, out = f"{WORK}/{name}", f"{profiles}/{name}-sequence.log"
+        write_prefix(prefix, q.get("files", ()), q.get("gzipped", False))
+        wrapper = f"{WORK}/sequenced-{name}"
+        open(wrapper, "w").write(f'#!/bin/sh\nexec strace -f -tt -T -s 80 -o {out} {binaries[name]} "$@"\n')
+        os.chmod(wrapper, 0o755)
+        s = start(wrapper, prefix, write_conf(name, q, prefix, len(server_cpu)), server_cpu, name)
+        s.wait()
+        request = f"GET {q['path']} HTTP/1.1\r\nHost: 127.0.0.1:{s.port}\r\n\r\n".encode()
+        with socket.create_connection(("127.0.0.1", s.port)) as c:
+            for i in range(12):
+                c.sendall(request)
+                c.recv(65536)
+                time.sleep(0.05)
+        s.stop()
+
     def syscalls(q, name):
         prefix, out = f"{WORK}/{name}", f"{profiles}/{name}-syscalls.tsv"
         write_prefix(prefix, q.get("files", ()), q.get("gzipped", False))
@@ -1031,6 +1047,11 @@ def main():
                     allocations(q, name)
                 except Exception as e:
                     print(f"allocations of {name}: {e!r}", flush=True)
+            for name in names:
+                try:
+                    sequence(q, name)
+                except Exception as e:
+                    print(f"sequence of {name}: {e!r}", flush=True)
             for name in names:
                 try:
                     syscalls(q, name)
