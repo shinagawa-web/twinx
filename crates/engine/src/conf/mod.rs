@@ -94,6 +94,7 @@ pub mod tls_load;
 pub mod unbound;
 pub mod upstream;
 pub mod xslt;
+mod xslt_file;
 pub mod zone;
 
 use access::access_net;

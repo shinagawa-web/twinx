@@ -1,4 +1,5 @@
 use super::*;
+use super::xslt_file;
 use crate::config::{Notes, Unread, not_given};
 
 const AT_HTTP_END: [&str; 4] = ["unknown \"", "no servers in upstream", "resolving names at run time requires upstream", "no resolver defined to resolve names at run time"];
@@ -31,8 +32,21 @@ impl Search<'_> {
             ("xml_entities", [file]) if !file.contains("://") => (PathBuf::from(file), "xmlParseDTD() failed".to_string()),
             _ => return None,
         };
-        match files.bytes(&path, Some(1)) {
-            Ok(_) => None,
+        match files.bytes(&path, None) {
+            Ok(bytes) if d.name == "xml_entities" => xslt_file::is_no_dtd(&bytes).then(|| format!("{message} in {}", d.at)),
+            Ok(bytes) => {
+                let Some(imports) = xslt_file::stylesheet(&bytes) else { return Some(format!("{message} in {}", d.at)) };
+                if !path.to_str().is_some_and(xslt_file::plain) { return None }
+                for import in imports {
+                    let import = path.with_file_name("").join(import);
+                    match files.bytes(&import, Some(1)) {
+                        Err(Unread::NotGiven) if !files.whole() => self.notes.note(&d.at, not_given(&d.name, &import)),
+                        Err(_) => return Some(format!("{message} in {}", d.at)),
+                        Ok(_) => {}
+                    }
+                }
+                None
+            }
             Err(Unread::Read(..)) if d.name == "xml_entities" => None,
             Err(Unread::NotGiven) if !files.whole() => { self.notes.note(&d.at, not_given(&d.name, &path)); None }
             Err(_) => Some(format!("{message} in {}", d.at)),
@@ -132,18 +146,37 @@ mod tests {
         for (location, want) in [
             ("xslt_stylesheet /m.xsl;", format!("{SHEET} in t:6")),
             ("xslt_stylesheet m.xsl a=1;", "xsltParseStylesheetFile(\"/c/m.xsl\") failed in t:6".into()),
-            ("xslt_stylesheet /c/a.crt;\nxslt_stylesheet /m.xsl;", format!("{SHEET} in t:7")),
             ("location /a {\nxslt_stylesheet /m.xsl;\n}", format!("{SHEET} in t:7")),
             ("xml_entities /m.dtd;", "xmlParseDTD() failed in t:6".into()),
             ("xml_entities a.crt;", "xmlParseDTD() failed in t:6".into()),
-            ("xml_entities /c/a.crt;\nxml_entities /m.dtd;", "\"xml_entities\" directive is duplicate in t:7".into()),
             ("if ($uri) {\nxslt_stylesheet /m.xsl;\n}", "\"xslt_stylesheet\" directive is not allowed here in t:7".into()),
         ] {
             at_every_minor(&wrapped("", location), Some(&want));
         }
         at_every_minor(&wrapped("xml_entities /m.dtd;", ""), Some("xmlParseDTD() failed in t:2"));
         at_every_minor(&wrapped("xslt_stylesheet /m.xsl;", ""), Some("\"xslt_stylesheet\" directive is not allowed here in t:2"));
-        at_every_minor(&wrapped("xml_entities /c/a.crt;", "xml_entities /c/a.crt;\nxslt_stylesheet a.crt a=1;"), None);
+    }
+
+    #[test]
+    fn a_file_with_other_content_is_refused_with_its_line() {
+        const GOOD: &str = "<xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\"/>";
+        const IMPORTS: &str = "<xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\"><xsl:import href=\"good.xsl\"/><xsl:include href=\"gone.xsl\"/></xsl:stylesheet>";
+        let files = || vec![("/c/good.xsl", GOOD), ("/c/imports.xsl", IMPORTS), ("/c/bad.xsl", "<a/>"), ("/c/good.dtd", "<!ENTITY a \"b\">"), ("/c/bad.dtd", "text")];
+        for (http, location, want) in [
+            ("", "xslt_stylesheet good.xsl;\nxslt_stylesheet bad.xsl;", Some("xsltParseStylesheetFile(\"/c/bad.xsl\") failed in t:7")),
+            ("", "xml_entities /c/good.dtd;\nxml_entities /c/bad.dtd;", Some("\"xml_entities\" directive is duplicate in t:7")),
+            ("", "xml_entities /c/bad.dtd;", Some("xmlParseDTD() failed in t:6")),
+            ("xml_entities /c/bad.dtd;", "xslt_stylesheet bad.xsl;", Some("xmlParseDTD() failed in t:2")),
+            ("xml_entities /c/good.dtd;", "xml_entities /c/good.dtd;\nxslt_stylesheet good.xsl a=1;", None),
+            ("", "xslt_stylesheet imports.xsl;", None),
+        ] {
+            for v in VERSIONS {
+                let report = crate::nginx_version::with(crate::nginx_version::NginxVersion::find(v.minor).ok(), || checked_uploaded(&wrapped(http, location), files()));
+                assert_eq!(report.error.map(|e| e.to_string().replace("/c/t.conf:", "t:")).as_deref(), want, "{} {http} {location}", v.minor);
+                let note = report.notes.iter().any(|n| n.what == "not checked: file \"/c/gone.xsl\" in \"xslt_stylesheet\" was not given");
+                assert_eq!(note, location.contains("imports"), "{:?}", report.notes);
+            }
+        }
     }
 
     #[test]
