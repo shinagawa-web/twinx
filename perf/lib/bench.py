@@ -738,8 +738,6 @@ def main():
     if not wanted:
         raise SystemExit("no such scenario")
     certs.make(WORK)
-    with open(f"{WORK}/body", "wb") as f:
-        f.write(b"p" * POST_SIZE)
     backend_prefix = f"{WORK}/backend"
     write_prefix(backend_prefix, {"html/4k.bin": 4096, "html/1m.bin": 1 << 20, "html/10m.bin": 10 << 20,
                                    "html/chunked.html": TEXT})
@@ -754,6 +752,14 @@ def main():
     echo = subprocess.Popen(
         ["taskset", "-c", cpu_list(load_cpu), "python3", "/perf/websocket.py", "serve", str(ECHO)])
     dns = subprocess.Popen(["taskset", "-c", cpu_list(load_cpu), "python3", "/perf/dns.py", str(DNS)])
+    own_backends = {}
+    for command in [q["backend"] for q in wanted if "backend" in q]:
+        if command[0] not in own_backends:
+            own_backends[command[0]] = subprocess.Popen(
+                ["taskset", "-c", cpu_list(load_cpu), "python3", f"/perf/{command[0]}"] + command[1:],
+                stdout=subprocess.PIPE, text=True)
+            if own_backends[command[0]].stdout.readline() != "ready\n":
+                raise RuntimeError(f"{command[0]} did not start")
     deadline = time.time() + 10
     while upstream_accepts(SLOW_UPSTREAM) is None:
         if time.time() > deadline or slow_upstream.poll() is not None:
@@ -899,6 +905,8 @@ def main():
     profiles = f"{os.path.dirname(os.path.abspath(args.out))}/profile"
     scenarios = []
     for q in wanted:
+        with open(f"{WORK}/body", "wb") as f:
+            f.write(q.get("body", "p" * POST_SIZE).encode())
         sc = {k: v for k, v in q.items() if k != "files"}
         sc["definition"] = definition(q)
         kept = kept_of(q)
@@ -971,6 +979,8 @@ def main():
     slow_upstream.terminate()
     echo.terminate()
     dns.terminate()
+    for own in own_backends.values():
+        own.terminate()
 
     nginx_version = subprocess.run([args.nginx, "-v"], capture_output=True, text=True).stderr.strip()
     cpuinfo = open("/proc/cpuinfo").read()

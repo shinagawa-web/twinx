@@ -39,6 +39,9 @@ primed    the request is made once before the check, so that the check and the l
 direct    the port of an upstream loaded directly too, so the latency the proxy adds
           can be read.
 accepts   the port to ask how many connections the upstreams accepted.
+body      what h2load posts, when not 64 KB.
+backend   a program of perf/lib and its arguments, started for the scenarios that name it: it
+          prints "ready" once it listens.
 host      in the URL and SNI, when not 127.0.0.1.
 """
 
