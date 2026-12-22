@@ -141,6 +141,12 @@ impl ChosenStream<'_> {
         settings_of(&self.server.written)
     }
 
+    pub fn settings_with(&self, maps: &StreamMaps) -> Vec<Setting> {
+        let mut out = self.settings();
+        if let Some(to) = self.proxied_to(maps) { out.iter_mut().filter(|s| s.name == "proxy_pass").for_each(|s| s.value.clone_from(&to)) }
+        out
+    }
+
     pub fn unevaluated_access(&self) -> Vec<Setting> {
         if self.access == Access::Unevaluated { settings_of(&self.default.rules) } else { Vec::new() }
     }
@@ -156,12 +162,21 @@ impl ChosenStream<'_> {
         }
         out.extend(written("pass"));
         if self.text(&accepted.stream_maps).is_none() { out.extend(written("return")) }
+        if self.server.level.pass_var.is_some() && self.proxied_to(&accepted.stream_maps).is_none() { out.extend(written("proxy_pass")) }
         out
     }
 
     pub fn text(&self, maps: &StreamMaps) -> Option<String> {
+        self.value(maps, self.server.level.ret.as_ref()?)
+    }
+
+    fn proxied_to(&self, maps: &StreamMaps) -> Option<String> {
+        self.value(maps, self.server.level.pass_var.as_ref()?)
+    }
+
+    fn value(&self, maps: &StreamMaps, pieces: &[Piece]) -> Option<String> {
         let level = &self.server.level;
-        crate::stream_text::Connection { maps, level, default: &self.default.level, servers: self.servers, named: self.named, local: self.local.as_ref(), client: self.client, udp: self.udp }.text(level.ret.as_ref()?)
+        crate::stream_text::Connection { maps, level, default: &self.default.level, servers: self.servers, named: self.named, local: self.local.as_ref(), client: self.client, udp: self.udp }.text(pieces)
     }
 }
 

@@ -229,6 +229,28 @@ mod tests {
     }
 
     #[test]
+    fn a_proxy_pass_has_the_values_a_return_has() {
+        let proxied = |minor: &str, stream: &str, to: &Connect| {
+            let main = crate::config::parse(&format!("events {{ }}\nstream {{\n{stream}\n}}"), std::path::Path::new("t"), &crate::config::tests::Mem(Vec::new())).unwrap();
+            with(Some(NginxVersion::find(minor).unwrap()), || {
+                let a = crate::conf::accept(&main, std::path::Path::new("/p"), &crate::conf::tests::Literals, Vec::new()).0.unwrap();
+                let c = choose_stream(&a.stream, to).unwrap();
+                let value = c.settings_with(&a.stream_maps).into_iter().find(|s| s.name == "proxy_pass").unwrap().value;
+                (value, c.not_evaluated(&a, to).iter().any(|s| s.name == "proxy_pass"))
+            })
+        };
+        let known = |s: &str| (s.to_string(), false);
+        let at = to("10.0.0.7", 9000);
+        for minor in ["1.18", "1.31"] {
+            assert_eq!(proxied(minor, "server { listen 9000; proxy_pass 127.0.0.1:81; }", &at), known("127.0.0.1:81"));
+            assert_eq!(proxied(minor, "map $server_port $m { 9000 127.0.0.1:82; }\nserver { listen 9000; proxy_pass $m; }", &at), known("127.0.0.1:82"));
+            assert_eq!(proxied(minor, "server { listen 9000; proxy_pass 127.0.0.1:$remote_port; }", &at), ("127.0.0.1:$remote_port".into(), true));
+        }
+        let servers = "server { listen 9000; ssl_preread on; set $v 81; proxy_pass 127.0.0.1:$v; }\nserver { listen 9000; server_name a; set $v 82; proxy_pass 127.0.0.2:$v; }";
+        assert_eq!(proxied("1.31", servers, &Connect { sni: some("a"), ..at }), known("127.0.0.2:81"));
+    }
+
+    #[test]
     fn a_variable_set_only_in_another_server_is_empty() {
         for minor in ["1.24", "1.31"] {
             let shown = |value: &str| text_at(minor, &format!("server {{ listen 9000; return \"[{value}]\"; }}\nserver {{ listen 9001; set $v x; set $ssl_cipher x; return x; }}"), &to("10.0.0.7", 9000));

@@ -1014,7 +1014,7 @@ fn stream_json(accepted: &conf::Accepted, to: &Connect, notes: &[Note], unread: 
         let open = c.unevaluated_access();
         return answer(None, notes, Some("unrecognized_name"), None, NOTHING, &open, UNFOLLOWED, unread || addresses || !open.is_empty())
     }
-    let chosen = connected_json(&c.server.at, c.on, c.server_reason(), c.named, c.default_at, &c.settings());
+    let chosen = connected_json(&c.server.at, c.on, c.server_reason(), c.named, c.default_at, &c.settings_with(&accepted.stream_maps));
     let passed = match explain::follow_pass(accepted, c, to) {
         Ok(p) => p,
         Err(e) => return answer(Some(&Said { message: e, at: None }), notes, None, None, NOTHING, &[], UNFOLLOWED, unread),
@@ -1587,6 +1587,17 @@ mod tests {
         assert!(p.contains(r#""not_evaluated":[{"name":"pass","value":"127.0.0.1:$server_port","file":"m","line":5}],"steps":[],"answer":null,"may_differ":true"#), "{p}");
         let x = streamed("1.31", "server {\nlisten 9000;\nproxy_pass 127.0.0.1:81;\n}", r#""port":9000"#);
         assert!(x.contains(r#"{"name":"proxy_pass","value":"127.0.0.1:81","file":"m","line":5}],"not_evaluated":[],"steps":[],"answer":null,"may_differ":false"#), "{x}");
+    }
+
+    #[test]
+    fn a_stream_proxy_pass_has_the_values_of_its_variables() {
+        let conf = "map $server_port $to { 9000 127.0.0.1:81; }\nserver {\nlisten 9000;\nproxy_pass $to;\n}\nserver {\nlisten 9001;\nproxy_pass $remote_addr:81;\n}\nserver { listen 9002; pass 127.0.0.1:9001; }";
+        let known = streamed("1.31", conf, r#""port":9000"#);
+        assert!(known.contains(r#"{"name":"proxy_pass","value":"127.0.0.1:81","file":"m","line":6}],"not_evaluated":[],"steps":[],"answer":null,"may_differ":false"#), "{known}");
+        let unknown = streamed("1.31", conf, r#""port":9001"#);
+        assert!(unknown.contains(r#"{"name":"proxy_pass","value":"$remote_addr:81","file":"m","line":10}],"not_evaluated":[{"name":"proxy_pass","value":"$remote_addr:81","file":"m","line":10}],"steps":[],"answer":null,"may_differ":true"#), "{unknown}");
+        let passed = streamed("1.31", conf, r#""port":9002"#);
+        assert!(passed.contains(r#""not_evaluated":[{"name":"proxy_pass","value":"$remote_addr:81","file":"m","line":10}],"steps":["pass 127.0.0.1:9001","stream server m:8"],"answer":null,"may_differ":true"#), "{passed}");
     }
 
     #[test]

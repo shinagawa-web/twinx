@@ -229,7 +229,7 @@ the value as written.
 With stream or mail in place of <METHOD>, it says which server of the stream
 or mail block takes a TCP connection to HOST:PORT, chosen by address as above,
 with a line for each of its settings, as written, but return with the text the
-client gets:
+client gets and proxy_pass with the values of its variables:
 
   server FILE:LINE listen ADDR[ default_server][ udp] ... server_name NAME ...
   default_server FILE:LINE ADDR[: no server_name matched \"NAME\"]
@@ -249,12 +249,12 @@ connection, so no other line follows) or are not known without --client. From
 nginx 1.25 they are those of the default server of the address, whatever NAME
 is. --client, for stream only too, is the address the
 connection comes from, which $remote_addr and a geo without a source variable
-in the text of return then use. A mail server is chosen by address alone, and its
+in return and proxy_pass then use. A mail server is chosen by address alone, and its
 server line has no server_name.
 
 SETTING is listen, ssl_preread, proxy_pass, pass or return in stream, and
 listen, protocol, starttls, ssl or auth_http in mail; \"protocol default
-NAME\" is the protocol nginx takes from the port of listen. pass, a return
+NAME\" is the protocol nginx takes from the port of listen. pass, a return or proxy_pass
 with a variable whose value is not known, such as $remote_addr without --client, and
 ssl_preread where TLS ends on the address and another server there has a name
 are \"unevaluated\".";
@@ -378,7 +378,7 @@ fn stream_lines(accepted: &Accepted, to: &Connect) -> Result<Vec<String>, String
     lines.extend(c.access.line().map(String::from));
     if c.access == twinx_engine::explain::Access::Denied { return Ok(lines) }
     if c.rejects { lines.push("handshake unrecognized_name".into()); return Ok(lines) }
-    let mut settings = c.settings();
+    let mut settings = c.settings_with(&accepted.stream_maps);
     if let Some(text) = c.text(&accepted.stream_maps) { settings.iter_mut().filter(|s| s.name == "return").for_each(|s| s.value.clone_from(&text)) }
     lines.extend(setting_lines(&settings, &c.not_evaluated(accepted, to)));
     Ok(lines)
@@ -840,6 +840,16 @@ mod tests {
         assert_eq!(text("127.0.0.1:9000", &["--client", "198.51.100.1"]), "return t:5 198.51.100.1 out");
         assert_eq!(text("127.0.0.1:9000", &[]), "return t:5 unevaluated $remote_addr $g");
         assert_eq!(text("127.0.0.1:9001", &["--client", "192.0.2.7"]), "return t:8 unevaluated $remote_addr");
+    }
+
+    #[test]
+    fn gives_a_stream_proxy_pass_the_values_of_its_variables() {
+        let conf = "stream {\nmap $server_port $to { 9000 127.0.0.1:9100; default u; }\nupstream u { server 127.0.0.1:9101; }\nserver { listen 9000; listen 9001;\nproxy_pass $to; }\nserver { listen 9002;\nproxy_pass $remote_addr:9100; }\n}";
+        let to = |to: &str, options: &[&str]| connected(conf, &[&["stream", to], options].concat()).unwrap().pop().unwrap();
+        assert_eq!(to("127.0.0.1:9000", &[]), "proxy_pass t:6 127.0.0.1:9100");
+        assert_eq!(to("127.0.0.1:9001", &[]), "proxy_pass t:6 u");
+        assert_eq!(to("127.0.0.1:9002", &[]), "proxy_pass t:8 unevaluated $remote_addr:9100");
+        assert_eq!(to("127.0.0.1:9002", &["--client", "192.0.2.7"]), "proxy_pass t:8 192.0.2.7:9100");
     }
 
     #[test]
