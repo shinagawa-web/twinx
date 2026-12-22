@@ -194,6 +194,12 @@ SCENARIOS = [
         {"feature": "proxying", "name": "proxy, 1m answer", "path": "/1m.bin",
          "http": f"upstream backend {{ server 127.0.0.1:{BACKEND}; }}",
          "server": "location / { proxy_pass http://backend; }", "accepts": BACKEND, "expect": proxied(1 << 20)},
+        *({"feature": "proxying", "name": f"investigate 1m {name}", "path": "/1m.bin",
+           "http": f"upstream backend {{ server 127.0.0.1:{BACKEND}; }}",
+           "server": f"location / {{ proxy_pass http://backend; {more} }}", "accepts": BACKEND, "expect": proxied(1 << 20)}
+          for name, more in (("defaults", ""), ("no temporary file", "proxy_max_temp_file_size 0;"),
+                             ("300 buffers of 4k", "proxy_buffers 300 4k;"), ("64 buffers of 32k", "proxy_buffers 64 32k;"),
+                             ("warnings not logged", "error_log @prefix@/logs/error.log crit;"))),
         {"feature": "proxying", "name": "proxy, 64k POST", "path": "/post", "post": True,
          "http": f"upstream backend {{ server 127.0.0.1:{BACKEND}; }}",
          "server": "location / { proxy_pass http://backend; }", "accepts": BACKEND, "expect": proxied(100)},

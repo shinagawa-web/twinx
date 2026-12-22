@@ -327,6 +327,18 @@ class Server:
                 pass
 
 
+def io_of(server):
+    total = {"rchar": 0, "wchar": 0, "syscr": 0, "syscw": 0}
+    for pid in server.pids():
+        for line in open(f"/proc/{pid}/io"):
+            k, v = line.split(":")
+            if k in total:
+                total[k] += int(v)
+    text = open(f"{server.prefix}/logs/error.log", errors="replace").read()
+    total["temp_file_warnings"] = text.count("buffered to a temporary file")
+    return total
+
+
 def sockets(port):
     """The server side of its TCP sockets: the LISTEN socket's accept queue (connections
     waiting for accept), and over its established connections, the bytes received but
@@ -843,9 +855,13 @@ def main():
         s = servers[name]
         s.note_workers()
         accepts0 = upstream_accepts(upstream) if upstream else None
+        io0 = io_of(s)
         with Sampler(s) as sample:
             r = fn(s)
         accepts1 = upstream_accepts(upstream) if upstream else None
+        io1 = io_of(s)
+        if r.get("requests"):
+            r.update({f"{k}_per_request": round((io1[k] - io0[k]) / r["requests"], 3) for k in io0})
         if per_request and r.get("requests") and accepts0 is not None and accepts1 is not None:
             # One of the accepts is the second stub_status request itself.
             r["upstream_connections_per_request"] = round((accepts1 - accepts0 - 1) / r["requests"], 4)
