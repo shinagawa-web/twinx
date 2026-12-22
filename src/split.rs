@@ -46,7 +46,7 @@ mod tests {
 
     #[test]
     fn accepted() {
-        for shares in ["", "* a;", "* a; * b;", "50% a; * b; * c;", "60% a; 40% b;", "60% a; 40% b; * c;", "50% a b; * c d;"] {
+        for shares in ["", "* a;", "* a; * b;", "50% a; * b; * c;", "60% a; 40% b;", "60% a; 40% b; * c;", "50% a b; * c d;", "10%;", "10% a; *;"] {
             assert_eq!(splits(&format!("split_clients $args $split_x {{ {shares} }}")), Ok(()), "{shares}");
         }
     }
@@ -54,7 +54,7 @@ mod tests {
     #[test]
     fn refused() {
         assert_eq!(splits("split_clients $args split_x { * a; }").unwrap_err(), "invalid variable name \"split_x\" in t:1");
-        assert_eq!(splits("split_clients $args $split_x { 10%; }").unwrap_err(), "invalid percent value \"10%\" in t:1");
+        assert_eq!(splits("split_clients $args $split_x { 1.234% a; }").unwrap_err(), "invalid percent value \"1.234%\" in t:1");
         assert_eq!(splits("split_clients $args $split_x { 0% a; }").unwrap_err(), "invalid percent value \"0%\" in t:1");
         assert_eq!(splits("split_clients $args $split_x {\n60% a;\n50% b;\n}").unwrap_err(), "percent total is greater than 100% in t:4");
         assert_eq!(splits("split_clients $args $split_x {\n* a;\n50% b;\n}").unwrap_err(), "percent total is greater than 100% in t:4");

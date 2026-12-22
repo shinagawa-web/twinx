@@ -15,6 +15,7 @@ pub const REWRITE_DIRECTIVES: &[Spec] = &[
 pub fn set(b: &Builder<'_>, args: &[String], at: &str) -> Result<ReadOp, String> {
     let names = &b.names;
     let written = args[0].strip_prefix('$').ok_or_else(|| format!("invalid variable name \"{}\"", args[0]))?;
+    if written.is_empty() { return Err("invalid variable name \"$\"".into()); }
     let name = &*crate::template::lowered(written);
     if crate::vars::builtin_in(names, name) && !crate::vars::changeable(names, name) { return Err(format!("the duplicate \"{written}\" variable")); }
     if matches!(name, "proxy_host" | "proxy_port") {
@@ -50,3 +51,24 @@ macro_rules! rewrite_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$
     pub rewrite_log: bool,
     pub uninitialized_variable_warn: bool = true,
 } } }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    fn error(minor: &str, text: &str) -> Option<String> {
+        let main = crate::config::parse(text, Path::new("t.conf"), &crate::config::tests::Mem(Vec::new())).unwrap();
+        let version = crate::nginx_version::NginxVersion::find(minor).ok();
+        crate::nginx_version::with(version, || crate::conf::check(&main, Path::new("/p"), &crate::conf::tests::Literals, Vec::new()).0.err().map(|r| r.error))
+    }
+
+    #[test]
+    fn set_refuses_an_empty_variable_name() {
+        for minor in ["1.18", "1.31"] {
+            for (server, line) in [("set $ a;", 2), ("set $ $nosuch;", 2), ("location / {\nset $ a;\n}", 3), ("if ($uri) {\nset $ a;\n}", 3)] {
+                let text = format!("events {{ }} http {{ server {{ listen 8080;\n{server}\n}} }}");
+                assert_eq!(error(minor, &text), Some(format!("invalid variable name \"$\" in t.conf:{line}")), "{minor} {server}");
+            }
+        }
+    }
+}

@@ -46,7 +46,7 @@ pub fn declare<'a>(names: &mut crate::vars::Names, block: &'a [Directive]) -> Re
 
 pub fn read(d: &Directive) -> Result<(String, Parts), String> {
     let name = d.args[1].strip_prefix('$').filter(|n| !n.is_empty()).ok_or_else(|| format!("invalid variable name \"{}\" in {}", d.args[1], d.at))?;
-    Ok((name.to_ascii_lowercase(), parts(d.block.as_deref().unwrap_or_default(), &d.end)?))
+    Ok((name.to_ascii_lowercase(), parts(&d.args[0], d.block.as_deref().unwrap_or_default(), &d.end)?))
 }
 
 pub fn define(names: &crate::vars::Names, declared: Declared) -> Result<(), String> {
@@ -60,20 +60,23 @@ pub fn define(names: &crate::vars::Names, declared: Declared) -> Result<(), Stri
 fn percent(s: &str) -> Option<u32> {
     let digits = s.strip_suffix('%').filter(|d| !d.is_empty() && d.bytes().all(|c| c.is_ascii_digit() || c == b'.'))?;
     let (int, frac) = digits.split_once('.').unwrap_or((digits, ""));
-    if frac.contains('.') { return None }
+    if frac.contains('.') || frac.len() > 2 { return None }
     let frac: String = frac.chars().chain("00".chars()).take(2).collect();
     let value = format!("{int}{frac}").parse::<u64>().ok().filter(|v| *v != 0 && *v <= i64::MAX as u64)?;
     Some(value as u32)
 }
 
-fn share(d: &Directive) -> Result<(u32, String), String> {
+fn share(last_value: &mut String, d: &Directive) -> Result<(u32, String), String> {
     if d.block.is_some() { return Err(format!("unexpected \"{{\" in {}", d.at)) }
     let share = if d.name == "*" { Some(0) } else { percent(&d.name) };
-    share.zip(d.args.first().cloned()).ok_or_else(|| format!("invalid percent value \"{}\" in {}", d.name, d.at))
+    let share = share.ok_or_else(|| format!("invalid percent value \"{}\" in {}", d.name, d.at))?;
+    if let Some(value) = d.args.first() { last_value.clone_from(value) }
+    Ok((share, last_value.clone()))
 }
 
-pub fn parts(block: &[Directive], end: &str) -> Result<Parts, String> {
-    let mut parts = block.iter().map(share).collect::<Result<Parts, String>>()?;
+pub fn parts(source: &str, block: &[Directive], end: &str) -> Result<Parts, String> {
+    let mut last_value = source.to_string();
+    let mut parts = block.iter().map(|d| share(&mut last_value, d)).collect::<Result<Parts, String>>()?;
     let (mut sum, mut last) = (0u32, 0u32);
     for (share, _) in &mut parts {
         sum = if *share == 0 { 10000 } else { sum.wrapping_add(*share) };
@@ -124,15 +127,25 @@ mod tests {
 
     #[test]
     fn percents() {
-        assert_eq!(["51.2%", "10%", "0.015%", "100%", "1.%", ".5%"].map(percent), [Some(5120), Some(1000), Some(1), Some(10000), Some(100), Some(50)]);
-        assert_eq!(["0%", "%", "5", "1.2.3%", "x%", "99999999999999999999%"].map(percent), [None; 6]);
+        assert_eq!(["51.2%", "10%", "0.01%", "100%", "1.%", ".5%"].map(percent), [Some(5120), Some(1000), Some(1), Some(10000), Some(100), Some(50)]);
+        assert_eq!(["0%", "%", "5", "1.2.3%", "x%", "99999999999999999999%", "1.234%", "0.015%", "1.000%", "1.23.%"].map(percent), [None; 10]);
+    }
+
+    #[test]
+    fn a_share_without_a_value_keeps_the_word_read_before_it() {
+        let part = |name: &str, args: &[&str]| Directive { name: name.into(), args: args.iter().map(ToString::to_string).collect(), block: None, at: "t:2".into(), end: String::new() };
+        let block = [part("1%", &[]), part("2%", &["a", "b"]), part("3%", &[]), part("*", &[])];
+        let values: Vec<String> = parts("$remote_addr", &block, "t:3").unwrap().into_iter().map(|p| p.1).collect();
+        assert_eq!(values, ["$remote_addr", "a", "a", "a"]);
+        assert_eq!(parts("$remote_addr", &[part("1.234%", &["a"])], "t:3").unwrap_err(), "invalid percent value \"1.234%\" in t:2");
+        assert_eq!(parts("$remote_addr", &[part("0%", &[])], "t:3").unwrap_err(), "invalid percent value \"0%\" in t:2");
     }
 
     #[test]
     fn full_total_catches_all_since_1_31() {
         let part = |name: &str, value: &str| Directive { name: name.into(), args: vec![value.into()], block: None, at: String::new(), end: String::new() };
         let block = [part("50%", "a"), part("50%", "b")];
-        let at = |minor| crate::nginx_version::with(crate::nginx_version::NginxVersion::find(minor).ok(), || parts(&block, "end").unwrap());
+        let at = |minor| crate::nginx_version::with(crate::nginx_version::NginxVersion::find(minor).ok(), || parts("$args", &block, "end").unwrap());
         let (old, new) = (at("1.30"), at("1.31"));
         assert_eq!(pick(&old, u32::MAX), "");
         assert_eq!(pick(&new, u32::MAX), "b");

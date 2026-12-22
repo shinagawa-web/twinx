@@ -1725,7 +1725,7 @@ mod tests {
     #[test]
     fn a_split_clients_value_is_chosen_by_the_murmur2_hash_of_its_source() {
         let block = crate::config::parse("51.2% first; 10% second; * third;", std::path::Path::new("t"), &crate::disk::Disk).unwrap();
-        let parts = crate::split::parts(&block, "t:0").unwrap();
+        let parts = crate::split::parts("$remote_addr", &block, "t:0").unwrap();
         let maps = Maps(Vec::new(), Vec::new(), vec![("v".into(), template_with("$connection", &[]).unwrap(), parts)], None);
         let mut s = session(&maps);
         let now = crate::vars::Now::default();
