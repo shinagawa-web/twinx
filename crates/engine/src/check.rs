@@ -96,7 +96,7 @@ fn at_block_end(before: &[Directive], d: &Directive, ctx: Context) -> Option<Str
     match d.name.as_str() {
         "http" => core_merge_error(block).map(|e| format!("{e} in {}", d.end))
             .or_else(|| crate::unknown_variable::certificate_error(block, &d.end))
-            .or_else(|| merge_error(block).map(|e| format!("{e} in {}", d.end)))
+            .or_else(|| merge_error(block, &d.end, &mut |_| None))
             .or_else(|| servers(block).find_map(|s| same_locations(s.block.as_deref()?).err()))
             .or_else(|| uncertified(block))
             .or_else(|| crate::unknown_variable::in_http(before, block)),

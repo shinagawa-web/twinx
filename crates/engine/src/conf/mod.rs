@@ -992,7 +992,10 @@ pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut
                 b.block_end.clone_from(&d.end);
                 let servers = b.http(block, &d.end, errors).map_err(|e| hash_error_first(b.host, block, b.failed_at_http_end, e));
                 config.servers = servers.map_err(|e| match b.raised_at_http_end.take() {
-                    Some((raised, message)) if raised == e && !b.partial.contains(&Context::Http) => format!("{} in {}", merge::merge_error(block).unwrap_or(message), d.end),
+                    Some((raised, message)) if raised == e && !b.partial.contains(&Context::Http) => {
+                        let mut temp = |module: &str| b.default_temp_path(module, if module == "client_body" { &[] } else { &[1, 2] }, Some(&d.end)).err();
+                        merge::merge_error(block, &d.end, &mut temp).unwrap_or_else(|| format!("{message} in {}", d.end))
+                    }
                     _ => e,
                 })?;
                 json::json_sources(b.skips.get(&(block.as_ptr() as usize)).map_or(&[][..], Vec::as_slice), &b.names)?;

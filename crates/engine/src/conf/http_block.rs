@@ -164,23 +164,31 @@ impl Builder<'_> {
         certified(self, block, &servers)?;
         let tls: HashSet<&Socket> = servers.iter().flat_map(|s| &s.ssl).collect();
         servers.iter().filter(|s| s.listen.iter().any(|a| tls.contains(a))).try_for_each(|s| small_ssl_buffer(self, &s.level))?;
-        let given = |block: &[Directive], name| block.iter().any(|d| d.name == name);
+        let given = |block: &[Directive], name: &str| block.iter().any(|d| d.name == name);
         let default = |name| !given(block, name) && block.iter().any(|d| d.name == "server" && !given(d.block.as_deref().unwrap_or_default(), name));
         if default("client_body_temp_path") { self.default_temp_path("client_body", &[], http_end)?; }
-        let levels = || servers.iter().flat_map(|s| [&s.level].into_iter().chain(s.locations.iter().map(|l| &l.level)));
-        levels().try_for_each(|l| check_buffers("proxy", (l.proxy_buffer_size, l.proxy_buffers), (l.proxy_busy_buffers_size, l.proxy_temp_file_write_size, l.proxy_max_temp_file_size)))
-            .and_then(|_| levels().try_for_each(|l| check_buffers("fastcgi", (l.fastcgi_buffer_size, l.fastcgi_buffers), (l.fastcgi_busy_buffers_size, l.fastcgi_temp_file_write_size, l.fastcgi_max_temp_file_size))))
-            .and_then(|_| levels().try_for_each(|l| check_buffers("uwsgi", (l.uwsgi_buffer_size, l.uwsgi_buffers), (l.uwsgi_busy_buffers_size, l.uwsgi_temp_file_write_size, l.uwsgi_max_temp_file_size))))
-            .and_then(|_| levels().try_for_each(|l| check_buffers("scgi", (l.scgi_buffer_size, l.scgi_buffers), (l.scgi_busy_buffers_size, l.scgi_temp_file_write_size, l.scgi_max_temp_file_size))))
-            .map_err(|e| { self.failed_at_http_end = true; at_end(e) })?;
-        if default("proxy_temp_path") { self.default_temp_path("proxy", &[1, 2], http_end)?; }
-        if default("fastcgi_temp_path") { self.default_temp_path("fastcgi", &[1, 2], http_end)?; }
-        if default("uwsgi_temp_path") { self.default_temp_path("uwsgi", &[1, 2], http_end)?; }
-        if default("scgi_temp_path") { self.default_temp_path("scgi", &[1, 2], http_end)?; }
+        for module in ["proxy", "fastcgi", "uwsgi", "scgi"] {
+            let path = format!("{module}_temp_path");
+            for (s, d) in servers.iter().zip(block.iter().filter(|d| d.name == "server")) {
+                level_buffers(module, &s.level).map_err(|e| { self.failed_at_http_end = true; at_end(e) })?;
+                if !given(block, &path) && !given(d.block.as_deref().unwrap_or_default(), &path) { self.default_temp_path(module, &[1, 2], http_end)?; }
+                s.locations.iter().try_for_each(|l| level_buffers(module, &l.level)).map_err(|e| { self.failed_at_http_end = true; at_end(e) })?;
+            }
+        }
         block.iter().filter(|d| d.name == "server").try_for_each(|d| same_locations(d.block.as_deref().unwrap_or_default()))?;
         if let Some(e) = crate::charset::without_map(block, &level.charset_maps).filter(|_| self.all_read(&[Context::Http, Context::HttpServer, Context::HttpLocation])) { self.failed_at_http_end = true; return Err(e) }
         Ok(servers)
     }
+}
+
+fn level_buffers(module: &str, l: &ReadLevel) -> Result<(), String> {
+    let (sizes, limits) = match module {
+        "proxy" => ((l.proxy_buffer_size, l.proxy_buffers), (l.proxy_busy_buffers_size, l.proxy_temp_file_write_size, l.proxy_max_temp_file_size)),
+        "fastcgi" => ((l.fastcgi_buffer_size, l.fastcgi_buffers), (l.fastcgi_busy_buffers_size, l.fastcgi_temp_file_write_size, l.fastcgi_max_temp_file_size)),
+        "uwsgi" => ((l.uwsgi_buffer_size, l.uwsgi_buffers), (l.uwsgi_busy_buffers_size, l.uwsgi_temp_file_write_size, l.uwsgi_max_temp_file_size)),
+        _ => ((l.scgi_buffer_size, l.scgi_buffers), (l.scgi_busy_buffers_size, l.scgi_temp_file_write_size, l.scgi_max_temp_file_size)),
+    };
+    check_buffers(module, sizes, limits)
 }
 
 pub fn cache_tag(name: &str) -> &'static str {

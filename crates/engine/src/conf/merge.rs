@@ -70,18 +70,26 @@ pub fn core_merge_error(http: &[Directive]) -> Option<String> {
     small_header_buffers_in(http).ok().flatten()
 }
 
-pub fn merge_error(http: &[Directive]) -> Option<String> {
+pub fn merge_error(http: &[Directive], end: &str, default_temp: &mut dyn FnMut(&str) -> Option<String>) -> Option<String> {
     let servers: Vec<Around> = http.iter().filter(|d| d.name == "server").map(|s| vec![http, inside(s)]).collect();
     let mut all = Vec::new();
     servers.iter().for_each(|s| levels(s.clone(), &mut all));
-    let read = || -> Result<Option<String>, ()> {
-        if let Some(e) = small_header_buffers_in(http)? { return Ok(Some(e)) }
+    let at_end = |e: String| format!("{e} in {end}");
+    let mut temp = |level: &Around, module: &str| {
+        let defaulted = level.len() == 2 && effective(level, &format!("{module}_temp_path")).is_none();
+        defaulted.then(|| default_temp(module)).flatten()
+    };
+    let mut read = || -> Result<Option<String>, ()> {
+        for server in &servers {
+            if let Some(e) = small_header_buffers(server)?.map(at_end).or_else(|| temp(server, "client_body")) { return Ok(Some(e)) }
+        }
         for module in ["proxy", "fastcgi", "uwsgi", "scgi"] {
             for level in &all {
-                if let Some(e) = bad_buffers(level, module)?.or_else(|| unknown_zone(http, level, module)) { return Ok(Some(e)) }
+                let found = bad_buffers(level, module)?.map(at_end).or_else(|| temp(level, module)).or_else(|| unknown_zone(http, level, module).map(at_end));
+                if found.is_some() { return Ok(found) }
             }
         }
-        Ok(all.iter().find_map(mixed_secure_link))
+        Ok(all.iter().find_map(mixed_secure_link).map(at_end))
     };
     read().ok().flatten()
 }
@@ -93,7 +101,31 @@ mod tests {
     use crate::config::tests::Mem;
 
     fn error(http: &str) -> Option<String> {
-        merge_error(&parse(http, std::path::Path::new("t"), &Mem(Vec::new())).unwrap())
+        with_temp(http, "").map(|e| e.strip_suffix(" in end").unwrap().to_string())
+    }
+
+    fn with_temp(http: &str, taken: &str) -> Option<String> {
+        let http = parse(http, std::path::Path::new("t"), &Mem(Vec::new())).unwrap();
+        merge_error(&http, "end", &mut |module| (module == taken).then(|| format!("{module} path")))
+    }
+
+    #[test]
+    fn a_default_temp_path_comes_after_the_buffers_of_its_server_and_before_its_zone_and_locations() {
+        let modules = ["proxy", "fastcgi", "uwsgi", "scgi"];
+        for (i, temp) in modules.iter().enumerate() {
+            let path = Some(format!("{temp} path"));
+            for (j, sized) in modules.iter().enumerate() {
+                let bad = format!("{sized}_buffers 1 4k;");
+                let buffers = Some(format!("there must be at least 2 \"{sized}_buffers\" in end"));
+                let (outer, inner) = (if j <= i { &buffers } else { &path }, if j < i { &buffers } else { &path });
+                assert_eq!(with_temp(&format!("{bad} server {{ }}"), temp), *outer, "{temp} {sized}");
+                assert_eq!(with_temp(&format!("server {{ {bad} }}"), temp), *outer, "{temp} {sized}");
+                assert_eq!(with_temp(&format!("server {{ location / {{ {bad} }} }}"), temp), *inner, "{temp} {sized}");
+                assert_eq!(with_temp(&format!("server {{ }} server {{ {bad} }}"), temp), *inner, "{temp} {sized}");
+                assert_eq!(with_temp(&format!("{temp}_temp_path /t; server {{ {bad} }}"), temp), buffers, "{temp} {sized}");
+            }
+            assert_eq!(with_temp(&format!("server {{ {temp}_cache z; }}"), temp), path);
+        }
     }
 
     #[test]

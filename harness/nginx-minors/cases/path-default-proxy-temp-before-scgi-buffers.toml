@@ -1,0 +1,10 @@
+conf = '''
+events { }
+http {
+    proxy_cache_path /var/cache/nginx/proxy_temp keys_zone=c:1m;
+    scgi_buffer_size 64k;
+    server {
+        listen 8080;
+    }
+}
+'''

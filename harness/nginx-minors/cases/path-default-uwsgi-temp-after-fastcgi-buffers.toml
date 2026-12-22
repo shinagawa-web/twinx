@@ -1,0 +1,10 @@
+conf = '''
+events { }
+http {
+    proxy_cache_path /var/cache/nginx/uwsgi_temp keys_zone=c:1m;
+    server {
+        listen 8080;
+        location / { fastcgi_buffers 1 4k; }
+    }
+}
+'''

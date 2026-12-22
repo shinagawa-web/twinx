@@ -560,4 +560,23 @@ mod tests {
             assert_eq!([error(&SERVER, &cache(&packaged)), error(&SERVER, &cache(&own))], [None, used(&format!("/p/{own}"), 3, 5)]);
         }
     }
+
+    #[test]
+    fn default_temp_paths_and_buffers_are_checked_module_by_module() {
+        let modules = ["proxy", "fastcgi", "uwsgi", "scgi"];
+        for (i, temp) in modules.iter().enumerate() {
+            let cache = format!("proxy_cache_path /var/cache/nginx/{temp}_temp keys_zone=a:1m;");
+            let path = used(&format!("/var/cache/nginx/{temp}_temp"), 3, 6);
+            for (j, sized) in modules.iter().enumerate() {
+                let bad = format!("{sized}_buffers 1 4k;");
+                let buffers = Some(format!("there must be at least 2 \"{sized}_buffers\" in t.conf:6"));
+                let (outer, inner) = (if j <= i { &buffers } else { &path }, if j < i { &buffers } else { &path });
+                assert_eq!(error(&NGINX, &format!("{cache} {bad}\n")), *outer, "{temp} {sized}");
+                assert_eq!(error(&NGINX, &format!("{cache} server {{ {bad} }}\n")), *outer, "{temp} {sized}");
+                assert_eq!(error(&NGINX, &format!("{cache} server {{ location / {{ {bad} }} }}\n")), *inner, "{temp} {sized}");
+                assert_eq!(error(&NGINX, &format!("{cache} server {{ {temp}_temp_path /t; {bad} }}\n")), if j <= i { buffers.clone() } else { path.clone() }, "{temp} {sized}");
+            }
+            assert_eq!(error(&NGINX, &format!("{cache} server {{ {temp}_cache z; }}\n")), path, "{temp}");
+        }
+    }
 }
