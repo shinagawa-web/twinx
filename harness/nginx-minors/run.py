@@ -115,7 +115,8 @@ REPEATED = re.compile(r".* could not be resolved \(3: Host not found\)")
 HOST_INPUTS = "ulimit -Sn; nproc; id -u"
 RLIMIT = re.compile(r"getrlimit\(RLIMIT_NOFILE\): (\d+):")
 NGINX_VERSION = "nginx -V 2>&1; ldd \"$(command -v nginx)\" 2>&1 | grep -i -e pcre -e libc.so; dpkg-query -W libpcre2-8-0 libpcre3 2>&1; getent ahosts localhost 2>&1"
-CASE_KEYS = {"args", "binary", "conf", "connect", "differs", "docroot", "files", "globals", "gzip", "mtime", "reason", "request", "taken"}
+CASE_KEYS = {"args", "binary", "conf", "connect", "differs", "docroot", "files", "globals", "gzip", "mtime", "reason", "request", "taken", "unresolved"}
+HOST_NAME = re.compile(r"[\w.-]+")
 ARGUMENT = re.compile(r"[\w./:-]+")
 REQUEST_KEYS = {"method", "path", "host", "headers", "bare", "version", "unix", "sni", "resumed_hostname", "differs", "reason"}
 CONNECT_KEYS = {"scheme", "address", "port", "tls", "preread", "sni", "send", "differs", "reason"}
@@ -243,6 +244,8 @@ def load(path):
         sys.exit(f"{path.name}: globals must be the non-empty text for nginx -g, on a case without request or connect")
     if "taken" in data and not (isinstance(data["taken"], list) and data["taken"] and all(type(p) is int and 0 < p < 65536 for p in data["taken"]) and "request" not in data and "connect" not in data):
         sys.exit(f"{path.name}: taken must be a list of the TCP ports another process holds, on a case without request or connect")
+    if "unresolved" in data and not (isinstance(data["unresolved"], list) and data["unresolved"] and all(isinstance(n, str) and HOST_NAME.fullmatch(n) for n in data["unresolved"]) and "request" not in data and "connect" not in data):
+        sys.exit(f"{path.name}: unresolved must be a list of the host names that do not resolve, on a case without request or connect")
     for name in [*data.get("files", {}), *data.get("binary", {}), *data.get("gzip", {})]:
         if not name.startswith("/") or name in CERTS:
             sys.exit(f"{path.name}: file {name} must be an absolute path other than {sorted(CERTS)}")
@@ -305,6 +308,11 @@ def write_globals(work, name, data):
 def write_taken(work, name, data):
     if "taken" in data:
         (work / f"{name}.taken").write_text("".join(f"{p}\n" for p in data["taken"]))
+
+
+def write_unresolved(work, name, data):
+    if "unresolved" in data:
+        (work / f"{name}.unresolved").write_text("".join(f"{n}\n" for n in data["unresolved"]))
 
 
 def case_files(name, data, certs):
@@ -869,6 +877,7 @@ def main():
         write_args(work, name, data)
         write_globals(work, name, data)
         write_taken(work, name, data)
+        write_unresolved(work, name, data)
         if "taken" in data:
             (d / "taken").write_text("".join(f"{p}\n" for p in data["taken"]))
         if "globals" in data:

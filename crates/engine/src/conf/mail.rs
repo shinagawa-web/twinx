@@ -205,7 +205,8 @@ impl Builder<'_> {
                     if let Some(e) = url_error(url, true, false).or_else(|| crate::addr::unix_error(url, true)) { return Err(at(format!("{e} in auth_http \"{url}\""))) }
                     let host = url.split('/').next().unwrap_or_default();
                     let unix = unix_url(url).is_some();
-                    if !self.names_noted() && !unix && listen(self.host, host).is_err() {
+                    let noted = self.names_noted() && !listen_name(host).is_some_and(|name| crate::addr::not_found(self.host, name));
+                    if !noted && !unix && listen(self.host, host).is_err() {
                         return Err(at(format!("host not found in auth_http \"{url}\"")));
                     }
                     self.note_host(d, host);

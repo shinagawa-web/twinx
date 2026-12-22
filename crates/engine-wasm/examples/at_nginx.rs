@@ -35,7 +35,8 @@ fn main() -> ExitCode {
                 let Some(controlled) = controlled(&Path::new(path).with_extension(format!("{}.args", args[1]))) else { return ExitCode::FAILURE };
                 let globals = fs::read_to_string(Path::new(path).with_extension("globals")).unwrap_or_default();
                 let Some(taken) = taken(&Path::new(path).with_extension("taken")) else { return ExitCode::FAILURE };
-                let machine = Machine { control_api: machine.control_api || controlled, taken, globals, ..machine.clone() };
+                let unresolved = fs::read_to_string(Path::new(path).with_extension("unresolved")).unwrap_or_default().lines().map(String::from).collect();
+                let machine = Machine { control_api: machine.control_api || controlled, taken, unresolved, globals, ..machine.clone() };
                 println!("{path}\t{}", at_nginx(Some(&args[1]), check_failed, || check_json_hosted(&files, &conf, true, mtimes, machine)));
             }
             ExitCode::SUCCESS

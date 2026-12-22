@@ -950,7 +950,7 @@ impl Builder<'_> {
                                 let what = format!("no port in upstream \"{}\"", d.args[0]);
                                 self.note_refusal(&d.at, what.clone(), what, self.all_read(&[Context::Stream]))
                             }
-                            Err(m) if self.names_noted() => self.note(&d.at, m),
+                            Err(m) if self.names_noted() && !listen_name(&d.args[0]).is_some_and(|name| crate::addr::not_found(self.host, name)) => self.note(&d.at, m),
                             Err(m) => return Err(at(m)),
                         },
                     }

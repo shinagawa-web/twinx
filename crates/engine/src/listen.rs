@@ -1,6 +1,6 @@
 use core::net::{IpAddr, SocketAddr};
 
-use crate::addr::{Socket, host_port, name_stand_in, socket_addrs, stand_in, unix_error, url_error};
+use crate::addr::{Socket, host_port, name_stand_in, not_found, socket_addrs, stand_in, unix_error, url_error};
 use crate::config::Directive;
 use crate::host::Host;
 use crate::nginx_directives::Context;
@@ -150,7 +150,7 @@ pub fn listen_addr(host: &dyn Host, arg: &str, analysis: bool, default_port: u16
     listen_url(arg)?;
     let any = arg.strip_prefix('*').filter(|rest| rest.is_empty() || rest.starts_with(':'));
     let addr = any.map_or_else(|| arg.to_string(), |rest| format!("0.0.0.0{rest}"));
-    if let Some((_, port)) = host_port(&addr, default_port).filter(|_| analysis && listen_name(&addr).is_some()) {
+    if let Some((_, port)) = host_port(&addr, default_port).filter(|_| analysis && listen_name(&addr).is_some_and(|name| !not_found(host, name))) {
         let ip = listen_name(&addr).and_then(name_stand_in).unwrap_or(IpAddr::from([0, 0, 0, 0]));
         return Ok(vec![SocketAddr::new(ip, port)]);
     }

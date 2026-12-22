@@ -1413,7 +1413,7 @@ impl Builder<'_> {
             let key = format!("{}:{port}", name.to_ascii_lowercase());
             let mut implicit = self.implicit.borrow_mut();
             if implicit.contains_key(&key) { return Ok(PassGroup::Implicit(key)); }
-            let addrs = match unresolved(name, self.pass_names_noted()).or_else(|| crate::addr::stand_in(self.host, name).map(|_| name)) {
+            let addrs = match unresolved(self.host, name, self.pass_names_noted()).or_else(|| crate::addr::stand_in(self.host, name).map(|_| name)) {
                 Some(name) => vec![Addr::Name(name.into(), port)],
                 None => addresses(self.host, name, port).into_iter().map(Addr::from).collect(),
             };
@@ -1513,8 +1513,8 @@ pub fn text(t: &Template) -> Option<String> {
     t.0.iter().map(|p| match p { Part::Text(t) => Some(t.as_str()), Part::Var(_) => None }).collect()
 }
 
-pub fn unresolved(name: &str, analysis: bool) -> Option<&str> {
-    (analysis && !name.is_empty() && crate::addr::ip_literal(name).is_none() && name.parse::<u16>().is_err()).then_some(name)
+pub fn unresolved<'a>(host: &dyn Host, name: &'a str, analysis: bool) -> Option<&'a str> {
+    (analysis && !crate::addr::not_found(host, name) && !name.is_empty() && crate::addr::ip_literal(name).is_none() && name.parse::<u16>().is_err()).then_some(name)
 }
 
 pub type Resolving = Option<(String, u16, Option<String>)>;

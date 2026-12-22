@@ -40,6 +40,7 @@ pub fn syslog(host: &dyn Host, params: &str, access: bool, noted: bool) -> Resul
     }
     let server = server.ok_or("no syslog server specified")?;
     let named = if server.rsplit_once(':').is_some_and(|(h, _)| !h.contains(':') || h.ends_with(']')) { server.to_string() } else { format!("{server}:514") };
+    let noted = noted && !listen_name(server).is_some_and(|name| crate::addr::not_found(host, name));
     let skipped = noted || unix_url(server).is_some();
     let addr = if skipped { None } else { socket_addrs(host, &named).ok().and_then(|a| a.into_iter().next()) };
     if addr.is_none() && !skipped { return Err(format!("host not found in syslog server \"{server}\"")) }

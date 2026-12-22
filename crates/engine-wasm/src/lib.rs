@@ -30,6 +30,7 @@ export interface CheckHost {
   control_api?: boolean | null;
   bpf?: boolean | null;
   taken?: number[] | null;
+  unresolved?: string[] | null;
   globals?: string | null;
 }
 
@@ -228,7 +229,7 @@ const READ_COST: usize = 64;
 
 const IMAGE_PREFIX: &str = "/etc/nginx";
 
-const NOT_HOST: &str = "host must be an object with perhaps mtimes, an object that maps paths to whole seconds since 1970, control_api and bpf, each true or false, taken, an array of port numbers, and globals, the text given to nginx -g";
+const NOT_HOST: &str = "host must be an object with perhaps mtimes, an object that maps paths to whole seconds since 1970, control_api and bpf, each true or false, taken, an array of port numbers, unresolved, an array of host names, and globals, the text given to nginx -g";
 
 const NOT_EXPLAIN_HOST: &str = "host must be an object with perhaps mtimes, an object that maps paths to whole seconds since 1970";
 
@@ -332,11 +333,12 @@ pub struct Machine {
     pub control_api: bool,
     pub bpf: bool,
     pub taken: Vec<u16>,
+    pub unresolved: Vec<String>,
     pub globals: String,
 }
 
 impl Default for Machine {
-    fn default() -> Self { Machine { open_files: None, cpus: 1, root: true, arch: None, control_api: false, bpf: true, taken: Vec::new(), globals: String::new() } }
+    fn default() -> Self { Machine { open_files: None, cpus: 1, root: true, arch: None, control_api: false, bpf: true, taken: Vec::new(), unresolved: Vec::new(), globals: String::new() } }
 }
 
 impl Machine {
@@ -368,6 +370,7 @@ impl Host for Hosted<'_> {
     fn control_api(&self) -> bool { self.1.control_api }
     fn bpf(&self) -> bool { self.1.bpf }
     fn taken(&self) -> &[u16] { &self.1.taken }
+    fn unresolved(&self) -> &[String] { &self.1.unresolved }
     fn root(&self) -> bool { self.1.root }
     fn cpus(&self) -> usize { self.1.cpus }
     fn page_size(&self) -> u64 { Page(self.0).page_size() }
@@ -474,9 +477,10 @@ pub fn read_host(json: &str) -> Option<(BTreeMap<String, i64>, Machine)> {
     let mut r = Reader { s: json.chars().collect(), i: 0 };
     let (mut out, mut machine) = (BTreeMap::new(), Machine::default());
     r.object(|r, k| match k.as_str() {
-        "control_api" | "bpf" | "taken" if r.null().is_some() => Some(()),
+        "control_api" | "bpf" | "taken" | "unresolved" if r.null().is_some() => Some(()),
         "bpf" => { machine.bpf = r.boolean()?; Some(()) }
         "taken" => { machine.taken = r.ports()?; Some(()) }
+        "unresolved" => { machine.unresolved = r.strings()?; Some(()) }
         "control_api" => { machine.control_api = r.boolean()?; Some(()) }
         "globals" if r.null().is_some() => Some(()),
         "globals" => { machine.globals = r.string()?; Some(()) }
@@ -1163,7 +1167,7 @@ mod tests {
     #[test]
     fn host_inputs_are_read_as_key_value_pairs() {
         assert_eq!(Machine::parse(""), Ok(Machine::default()));
-        assert_eq!(Machine::parse("open_files=20000,cpus=4,root=no"), Ok(Machine { open_files: Some(20000), cpus: 4, root: false, arch: None, control_api: false, bpf: true, taken: Vec::new(), globals: String::new() }));
+        assert_eq!(Machine::parse("open_files=20000,cpus=4,root=no"), Ok(Machine { open_files: Some(20000), cpus: 4, root: false, arch: None, control_api: false, bpf: true, taken: Vec::new(), unresolved: Vec::new(), globals: String::new() }));
         assert_eq!(Machine::parse("arch=aarch64").map(|m| m.arch), Ok(Some("aarch64".into())));
         assert!(Machine::parse("arch=").is_err() && Machine::parse("arch=a/b").is_err());
         assert!(Machine::parse("cpus=0").is_err());
@@ -1245,6 +1249,37 @@ mod tests {
         for host in ["{}", r#"{"taken":null}"#, r#"{"taken":[]}"#, r#"{"taken":[8081]}"#] { assert!(!stops(host), "{host}") }
         for bad in ["8080", "[65536]", "[-1]", "[\"8080\"]", "[8080,]", "[8080"] {
             assert_eq!(check_json_given(files, "m", true, &format!("{{\"taken\":{bad}}}")), check_failed(NOT_HOST.into()), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_host_with_unresolved_names_refuses_them_where_nginx_looks_them_up() {
+        let error = |text: &str, host: &str| check_json_given(&format!("{{\"/c/a\":{}}}", quote(text)), "/c/a", true, host);
+        let given = r#"{"unresolved":["other.invalid","Foo.invalid"]}"#;
+        for (text, message) in [
+            ("http { set_real_ip_from foo.invalid; }", r#"host not found in set_real_ip_from \"foo.invalid\""#),
+            ("stream { set_real_ip_from foo.invalid; }", r#"host not found in set_real_ip_from \"foo.invalid\""#),
+            ("mail { set_real_ip_from foo.invalid; }", r#"host not found in set_real_ip_from \"foo.invalid\""#),
+            ("http { server { listen foo.invalid:8080; } }", r#"host not found in \"foo.invalid:8080\" of the \"listen\" directive"#),
+            ("stream { server { listen foo.invalid:8080; return x; } }", r#"host not found in \"foo.invalid:8080\" of the \"listen\" directive"#),
+            ("mail { auth_http 127.0.0.1:1; server { listen foo.invalid:25; protocol smtp; } }", r#"host not found in \"foo.invalid:25\" of the \"listen\" directive"#),
+            ("mail { auth_http foo.invalid:9000/auth; }", r#"host not found in auth_http \"foo.invalid:9000/auth\""#),
+            ("http { upstream u { server foo.invalid; } }", r#"host not found in upstream \"foo.invalid\""#),
+            ("http { server { location / { proxy_pass http://foo.invalid:81; } } }", r#"host not found in upstream \"foo.invalid\""#),
+            ("http { server { location / { fastcgi_pass foo.invalid:9000; } } }", r#"host not found in upstream \"foo.invalid\""#),
+            ("stream { server { listen 8080; proxy_pass foo.invalid:81; } }", r#"host not found in upstream \"foo.invalid\""#),
+            ("error_log syslog:server=foo.invalid;", r#"host not found in syslog server \"foo.invalid\""#),
+        ] {
+            let text = format!("events {{ }}\n{text}\n");
+            let refused = error(&text, given);
+            assert!(refused.contains(&format!(r#"{{"error":{{"message":"{message}"#)), "{text}: {refused}");
+            for host in ["{}", r#"{"unresolved":null}"#, r#"{"unresolved":[]}"#, r#"{"unresolved":["invalid"]}"#] {
+                let said = error(&text, host);
+                assert!(said.contains(r#""error":null"#) && said.contains(r#"foo.invalid\""#), "{text} {host}: {said}");
+            }
+        }
+        for bad in ["\"foo\"", "[1]", "[\"foo\",]", "[\"foo\""] {
+            assert_eq!(error("events { }", &format!("{{\"unresolved\":{bad}}}")), check_failed(NOT_HOST.into()), "{bad}");
         }
     }
 

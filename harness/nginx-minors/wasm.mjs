@@ -33,5 +33,7 @@ for (const path of paths) {
   const globals = existsSync(given) ? readFileSync(given, "utf8") : null;
   const held = path.replace(/\.json$/, ".taken");
   const taken = existsSync(held) ? readFileSync(held, "utf8").split("\n").filter(Boolean).map(Number) : [];
-  console.log(`${path}\t${JSON.stringify(engine.check(files, conf, minor, true, { mtimes, bpf: false, taken, control_api: controlled(path.replace(/\.json$/, `.${minor}.args`)), globals }))}`);
+  const missing = path.replace(/\.json$/, ".unresolved");
+  const unresolved = existsSync(missing) ? readFileSync(missing, "utf8").split("\n").filter(Boolean) : [];
+  console.log(`${path}\t${JSON.stringify(engine.check(files, conf, minor, true, { mtimes, bpf: false, taken, unresolved, control_api: controlled(path.replace(/\.json$/, `.${minor}.args`)), globals }))}`);
 }

@@ -14,6 +14,7 @@ pub trait Host {
     fn control_api(&self) -> bool { false }
     fn bpf(&self) -> bool { true }
     fn taken(&self) -> &[u16] { &[] }
+    fn unresolved(&self) -> &[String] { &[] }
     fn root(&self) -> bool;
     fn cpus(&self) -> usize;
     fn page_size(&self) -> u64;

@@ -34,6 +34,7 @@ def main():
         run.write_args(work, name, data)
         run.write_globals(work, name, data)
         run.write_taken(work, name, data)
+        run.write_unresolved(work, name, data)
         paths.append(path)
         for i, r in enumerate(data.get("request", [])):
             asked = work / f"{name}.request{i}.json"

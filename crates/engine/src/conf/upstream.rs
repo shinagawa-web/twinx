@@ -2,7 +2,7 @@ use super::*;
 
 pub fn peer(host: &dyn Host, args: &[String], analysis: bool) -> Result<Peer, String> {
     if let Some(e) = crate::addr::unix_error(&args[0], false) { return Err(format!("{e} in upstream \"{}\"", args[0])) }
-    let name = host_port(&args[0], 80).and_then(|(name, port)| Some((unresolved(name, analysis)?, port)));
+    let name = host_port(&args[0], 80).and_then(|(name, port)| Some((unresolved(host, name, analysis)?, port)));
     let addr = match (unix_url(&args[0]), name) {
         (Some((path, _)), _) => Addr::Unix(Path::new(path).into()),
         (None, Some((name, port))) => Addr::Name(name.into(), port),

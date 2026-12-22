@@ -101,8 +101,12 @@ pub fn unix_url(rest: &str) -> Option<(&str, Option<String>)> {
 }
 
 pub fn stand_in(host: &dyn Host, name: &str) -> Option<IpAddr> {
-    if host.asks_system() { return None }
+    if host.asks_system() || not_found(host, name) { return None }
     name_stand_in(name)
+}
+
+pub fn not_found(host: &dyn Host, name: &str) -> bool {
+    host.unresolved().iter().any(|n| n.eq_ignore_ascii_case(name))
 }
 
 pub fn ip_literal(name: &str) -> Option<IpAddr> {
