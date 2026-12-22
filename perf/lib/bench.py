@@ -948,6 +948,122 @@ def main():
             r["died"] = True
         return r
 
+    def raw_tls(port, path, times, pause=0.0):
+        import ssl
+        context = ssl.create_default_context()
+        context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
+        into, out = ssl.MemoryBIO(), ssl.MemoryBIO()
+        tls = context.wrap_bio(into, out)
+        records = []
+        with socket.create_connection(("127.0.0.1", port)) as c:
+            c.settimeout(0.3)
+            while True:
+                try:
+                    tls.do_handshake()
+                    c.sendall(out.read())
+                    break
+                except ssl.SSLWantReadError:
+                    c.sendall(out.read())
+                    into.write(c.recv(65536))
+            for i in range(times + 1):
+                if i:
+                    tls.write(f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+                    c.sendall(out.read())
+                raw = b""
+                while True:
+                    try:
+                        got = c.recv(1 << 20)
+                    except TimeoutError:
+                        break
+                    if not got:
+                        break
+                    raw += got
+                into.write(raw)
+                plain = 0
+                while True:
+                    try:
+                        n = len(tls.read(1 << 20))
+                    except ssl.SSLWantReadError:
+                        break
+                    if not n:
+                        break
+                    plain += n
+                at, sizes = 0, []
+                while at + 5 <= len(raw):
+                    size = int.from_bytes(raw[at + 3:at + 5], "big")
+                    sizes.append((raw[at], size))
+                    at += 5 + size
+                records.append({"records": len(sizes), "wire": len(raw), "plain": plain, "first": sizes[:4], "last": sizes[-1:]})
+                time.sleep(pause)
+        return records
+
+    def compared(q):
+        for name in servers:
+            port, told = PORTS[name], {"server": name, "scenario": q["name"]}
+            body = subprocess.run(["curl", "-sSk", "-i", "--http1.1", url(port, q)], capture_output=True).stdout
+            head, _, rest = body.partition(b"\r\n\r\n")
+            told["body_sha"] = hashlib.sha256(rest).hexdigest()[:16]
+            told["head"] = [l for l in head.decode().split("\r\n") if not l.startswith("Date")]
+            if "ssl" in q.get("listen", ""):
+                said = subprocess.run(["openssl", "s_client", "-brief", "-connect", f"127.0.0.1:{port}"],
+                                      stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+                told["tls"] = [l for l in (said.stdout + said.stderr).splitlines() if re.search("rotocol|ipher|group|ignature|Temp", l)]
+                told["records"] = raw_tls(port, q["path"], 2)
+            print("COMPARED " + json.dumps(told), flush=True)
+
+    def looked_into(q, name):
+        os.makedirs(profiles, exist_ok=True)
+        base = f"{profiles}/{re.sub(r'[^A-Za-z0-9_]+', '-', q['name']).strip('-')}-{name}"
+        prepare(q, ["nginx"] if name == "nginx" else ["twinx"], {"nginx": {}})
+        s = servers[name]
+        load(s.port, q, warmup, load_cpu)
+        pids = ",".join(str(p) for p in s.pids())
+        counted = subprocess.Popen(["perf", "stat", "-x", ",", "-o", f"{base}-stat.csv", "-e",
+                                    "cycles:u,cycles:k,instructions:u,instructions:k,context-switches,task-clock", "-p", pids])
+        time.sleep(0.3)
+        r = load(s.port, q, 3, load_cpu)
+        counted.send_signal(signal.SIGINT)
+        counted.wait()
+        json.dump(r, open(f"{base}-stat-load.json", "w"))
+        data = f"{WORK}/look.data"
+        record = subprocess.Popen(["perf", "record", "-N", "-F", "1999", "-o", data, "-p", pids],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        time.sleep(0.5)
+        load(s.port, q, 5, load_cpu)
+        record.send_signal(signal.SIGINT)
+        record.communicate()
+        stop(name)
+        out = subprocess.run(["perf", "report", "-i", data, "--stdio", "--no-children", "--sort", "dso,sym"],
+                             capture_output=True, text=True, timeout=120).stdout
+        out = subprocess.run(["c++filt"], input=out, capture_output=True, text=True).stdout
+        open(f"{base}.txt", "w").write(f"# {q['name']} {name}\n" + out)
+
+    def traced(q, name, ordered):
+        prefix, base = f"{WORK}/{name}", f"{profiles}/{re.sub(r'[^A-Za-z0-9_]+', '-', q['name']).strip('-')}-{name}"
+        write_prefix(prefix)
+        wrapper = f"{WORK}/traced-{name}"
+        what = f"-r -xx -s 5 -o {base}-ordered.log" if ordered else f"-c -U name,calls,errors -o {base}-syscalls.tsv"
+        open(wrapper, "w").write(f'#!/bin/sh\nexec strace -f {what} {binaries[name]} "$@"\n')
+        os.chmod(wrapper, 0o755)
+        s = start(wrapper, prefix, write_conf(name, q, prefix, len(server_cpu)), server_cpu, name)
+        s.wait()
+        if not ordered:
+            json.dump(load(s.port, q, 3, load_cpu), open(f"{base}-syscalls-load.json", "w"))
+        elif "ssl" in q.get("listen", ""):
+            raw_tls(s.port, q["path"], 4)
+        else:
+            with socket.create_connection(("127.0.0.1", s.port)) as c:
+                for _ in range(4):
+                    c.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+                    c.recv(65536)
+                    time.sleep(0.1)
+        for pid in s.children():
+            os.kill(pid, signal.SIGTERM)
+        try:
+            s.proc.wait(5)
+        except subprocess.TimeoutExpired:
+            s.stop()
+
     def profile(q, kept, run):
         """Writes where twinx spends its CPU in a round of q, by symbol."""
         os.makedirs(profiles, exist_ok=True)
@@ -1024,6 +1140,11 @@ def main():
                 if name not in servers:
                     runs[name].append({"error": now[name]["not_measured"]})
             here = [n for n in measuring if n in servers]
+            if r == 0:
+                try:
+                    compared(q)
+                except Exception as e:
+                    print(f"compared: {e!r}", flush=True)
             for name in here if q["kind"] in ("load", "slow", "beside") else ():
                 load(PORTS[name], q, warmup, load_cpu)
             # A different order each round, so no server is always measured first.
@@ -1040,7 +1161,14 @@ def main():
             if not measuring:
                 break
         if args.profile and "not_measured" not in state["twinx"]:
-            profile(q, kept or {"nginx": state["nginx"]}, run)
+            for what in (looked_into, lambda q, n: traced(q, n, False), lambda q, n: traced(q, n, True)):
+                for name in names:
+                    try:
+                        what(q, name)
+                    except Exception as e:
+                        print(f"look into {name}: {e!r}", flush=True)
+                        if name in servers:
+                            stop(name)
         sc["rounds"] = scenario_rounds
         sc["servers"] = {n: {**state[n], "median": median_of(runs[n]), "error_sums": error_sums(runs[n]), "runs": runs[n]} for n in here_names}
         scenarios.append(sc)
