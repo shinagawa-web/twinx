@@ -129,7 +129,15 @@ fn holds(d: &Directive, found: &dyn Fn(&Directive) -> bool) -> bool {
     found(d) || inside(d).iter().any(|i| holds(i, found))
 }
 
+fn unknown_in_http(main: &[Directive], server: Server) -> Option<(String, Vec<String>)> {
+    let mut warnings = Vec::new();
+    let first = refusal_noting(main, Context::Main, server, &mut warnings).filter(|e| e.starts_with("unknown directive \""))?;
+    let (_, at) = first.rsplit_once(" in ")?;
+    main.iter().any(|d| d.name == "http" && holds(d, &|d| d.at == at)).then_some((first, warnings))
+}
+
 pub fn before_later(main: &[Directive], error: &str, server: Server) -> Option<(String, Vec<String>)> {
+    if error.starts_with("unknown \"") && error.ends_with("\" variable") { return unknown_in_http(main, server) }
     let (message, at) = error.rsplit_once(" in ")?;
     let position = |found: &dyn Fn(&Directive) -> bool| main.iter().position(|d| holds(d, found));
     let named = |d: &Directive| d.at == at && message.contains(&format!("\"{}\"", d.name));
@@ -609,6 +617,24 @@ mod tests {
             for (later, want) in [("nosuch 1;", "unknown directive \"nosuch\" in t:5"), ("}", "unexpected \"}\" in t:5"), ("", "unknown thread pool \"p\" in t:3")] {
                 let error = crate::report::tests::checked_at(v.minor, &format!("events {{ }}\nhttp {{\naio threads=p;\n}}\n{later}\n")).error;
                 assert_eq!(error.map(|e| e.to_string().replace("/c/t.conf:", "t:")).as_deref(), Some(want), "{} {later}", v.minor);
+            }
+        }
+    }
+
+    #[test]
+    fn an_unknown_directive_in_http_comes_before_an_unknown_variable_in_the_same_http() {
+        let server = "server { listen 8080; return 200 $nosuch; }";
+        for v in crate::nginx_version::VERSIONS {
+            for (text, want) in [
+                (format!("http {{\n{server}\nnosuch 1;\n}}\n"), "unknown directive \"nosuch\" in t:4"),
+                (format!("http {{\nnosuch 1;\n{server}\n}}\n"), "unknown directive \"nosuch\" in t:3"),
+                ("http {\nserver { return 200 $nosuch; location / {\nnosuch 1;\n} }\n}\n".into(), "unknown directive \"nosuch\" in t:4"),
+                (format!("http {{\n{server}\nnosuch 1;\n}}\nother 1;\n"), "unknown directive \"nosuch\" in t:4"),
+                (format!("http {{\n{server}\n}}\nstream {{\nnosuch 1;\n}}\n"), "unknown \"nosuch\" variable"),
+                (format!("http {{\n{server}\n}}\n"), "unknown \"nosuch\" variable"),
+            ] {
+                let error = crate::report::tests::checked_at(v.minor, &format!("events {{ }}\n{text}")).error.map(|e| e.to_string().replace("/c/t.conf:", "t:"));
+                assert_eq!(error.as_deref(), Some(want), "{} {text}", v.minor);
             }
         }
     }
