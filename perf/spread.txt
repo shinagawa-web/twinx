@@ -1,0 +1,10 @@
+return, 64 connections
+one of 1000 server names
+static 4k
+gzip, 64k of text
+proxy, 64 connections, keepalive 64
+proxy_cache, HIT
+TLS, full handshakes, ECDSA
+HTTP/2, 32 streams on each of 8 connections
+fastcgi_pass, 100 bytes, kept alive
+a site, its page proxied and gzipped

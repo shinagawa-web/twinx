@@ -85,6 +85,13 @@ kind= at=
 fetch() {
   local ref=$1 file=$work/twinx
   kind=source at=$ref
+  if [[ "$ref" == v* ]]; then
+    curl -fsSL -o "$file" "https://github.com/$repo/releases/download/$ref/twinx-$ref-$arch-linux-gnu"
+    chmod +x "$file"
+    kind=binary
+    echo "$kind:$ref" > "$file.ref"
+    return
+  fi
   if [[ "$ref" == v* ]] && grep -qx "twinx-$ref-$arch-linux-gnu" <<<"$(gh release view "$ref" -R "$repo" --json assets -q '.assets[].name' 2>/dev/null)"; then
     kind=binary
   fi
@@ -148,7 +155,8 @@ docker image inspect "$image" >/dev/null 2>&1 || docker pull -q "$image" >/dev/n
 caps=(); for a in "$@"; do [ "$a" != --profile ] || caps=(--cap-add PERFMON); done
 # Loopback only. 1000 clients and their proxied connections need file
 # descriptors, local ports and, up to v0.3.0, a thread per connection.
-exec docker run --rm --network none --user "$(id -u):$(id -g)" --cap-drop ALL "${caps[@]}" --security-opt no-new-privileges \
+chmod -R a+rwX "$work/out"; chmod a+rx "$binary"
+exec docker run --rm --network none --user 1000:1000 --cap-drop ALL "${caps[@]}" --security-opt no-new-privileges \
   --memory 4g --pids-limit 32768 --ulimit nofile=65536:65536 \
   --sysctl net.ipv4.ip_local_port_range="1024 65535" --sysctl net.ipv4.ip_local_reserved_ports="$reserved_ports" --sysctl net.ipv4.tcp_tw_reuse=1 \
   --tmpfs /work:rw,exec,size=2g \
