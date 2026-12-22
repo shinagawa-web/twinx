@@ -173,7 +173,7 @@ pub fn ssl_on_certified(b: &Builder<'_>, block: &[Directive], servers: &[ReadSer
     for (s, d) in servers.iter().zip(block.iter().filter(|d| d.name == "server")) {
         let Some(on) = last_ssl(d.block.as_deref().unwrap_or_default()).or(outer).filter(|d| ssl_on(Some(d))) else { continue };
         let (certs, keys) = (&s.level.ssl_certificate, s.level.ssl_certificate_key.len());
-        let what = match certs.get(keys) {
+        let what = match certs.last().filter(|_| keys < certs.len()) {
             _ if certs.is_empty() => "no \"ssl_certificate\" is defined for the \"ssl\" directive".to_string(),
             _ if keys == 0 => "no \"ssl_certificate_key\" is defined for the \"ssl\" directive".to_string(),
             Some(cert) => format!("no \"ssl_certificate_key\" is defined for certificate \"{}\" and the \"ssl\" directive", cert.strip_prefix(b.prefix).unwrap_or(cert).display()),

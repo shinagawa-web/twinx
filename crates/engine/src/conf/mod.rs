@@ -668,7 +668,7 @@ pub struct MailLevel {
     pub auth: [Option<u8>; 3],
     pub starttls: Option<(crate::mail::Starttls, String)>,
     pub ssl_on: Option<(bool, String)>,
-    pub certificates: Vec<(PathBuf, String)>,
+    pub certificates: Vec<PathBuf>,
     pub keys: Vec<PathBuf>,
     pub verify: u8,
     pub client_certificate: Option<PathBuf>,

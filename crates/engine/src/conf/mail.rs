@@ -59,7 +59,7 @@ pub fn mail_server(host: &dyn Host, d: &Directive, l: &MailLevel, seen: &mut Vec
             if params != Listening::default() { sockets.push((addr, params)) }
             if e.args[1..].iter().any(|p| p != "ssl" && p != "proxy_protocol") { binds.push(addr) }
             listen.push(addr);
-            if e.args[1..].iter().any(|p| p == "ssl") { ssl.push(addr); ssl_at.get_or_insert_with(|| e.at.clone()); }
+            if e.args[1..].iter().any(|p| p == "ssl") { ssl.push(addr); ssl_at = Some(e.at.clone()); }
             if e.args[1..].iter().any(|p| p == "proxy_protocol") { proxy_protocol.push(addr) }
             if guessed.is_none() { guessed = Protocol::by_port(addr.port()) }
         }
@@ -106,14 +106,13 @@ impl Builder<'_> {
             let starttls = l.starttls.as_ref().filter(|s| s.0 != Starttls::Off).map(|s| ("starttls", &s.1));
             let ssl_on = l.ssl_on.as_ref().filter(|s| s.0).map(|s| ("ssl", &s.1));
             let mut missing_ca = None;
+            let keyless = l.certificates.last().filter(|_| l.keys.len() < l.certificates.len()).map(|c| c.strip_prefix(self.prefix).unwrap_or(c).display().to_string());
+            let missing_key = |mode: &str| keyless.as_ref().map(|cert| match l.keys.is_empty() {
+                true => format!("no \"ssl_certificate_key\" is defined for the \"{mode}\" directive"),
+                false => format!("no \"ssl_certificate_key\" is defined for certificate \"{cert}\" and the \"{mode}\" directive"),
+            });
             if let Some(at) = ssl_on.filter(|_| ssl_at.is_none()).map(|s| s.1) {
-                let keyless = l.certificates.get(l.keys.len()).map(|c| c.0.strip_prefix(self.prefix).unwrap_or(&c.0).display().to_string());
-                let what = match keyless {
-                    _ if l.certificates.is_empty() => Some("no \"ssl_certificate\" is defined for the \"ssl\" directive".to_string()),
-                    _ if l.keys.is_empty() => Some("no \"ssl_certificate_key\" is defined for the \"ssl\" directive".to_string()),
-                    Some(cert) => Some(format!("no \"ssl_certificate_key\" is defined for certificate \"{cert}\" and the \"ssl\" directive")),
-                    None => None,
-                };
+                let what = if l.certificates.is_empty() { Some("no \"ssl_certificate\" is defined for the \"ssl\" directive".to_string()) } else { missing_key("ssl") };
                 if let Some(what) = what {
                     if all_read { return Err(format!("{what} in {at}")) }
                     self.note(at, what);
@@ -124,9 +123,7 @@ impl Builder<'_> {
                     if !self.analysis || all_read { return Err(format!("{what} in {at}")) }
                     self.note(at, what);
                 }
-                let keyless = l.certificates.get(l.keys.len());
-                if let Some((cert, at)) = keyless {
-                    let what = format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", cert.display());
+                if let Some(what) = missing_key(mode) {
                     if !self.analysis { return Err(format!("{what} in {at}")) }
                     self.note_refusal(at, what.clone(), what, all_read)
                 }
@@ -139,7 +136,7 @@ impl Builder<'_> {
                 use crate::tls_files::Kind;
                 let given = |name: &str| inner.iter().rfind(|e| e.name == name).or_else(|| block.iter().rfind(|e| e.name == name)).map_or(d.at.as_str(), |e| e.at.as_str()).to_string();
                 let mut files = Vec::new();
-                for ((cert, _), key) in l.certificates.iter().zip(&l.keys) {
+                for (cert, key) in l.certificates.iter().zip(&l.keys) {
                     files.extend([(Kind::Certificate, cert.clone(), given("ssl_certificate")), (Kind::Key, key.clone(), given("ssl_certificate_key"))]);
                 }
                 if let Some(e) = missing_ca {
@@ -165,7 +162,7 @@ impl Builder<'_> {
             }
             if !l.certificates.is_empty() && (ssl_at.is_some() || starttls.is_some() || ssl_on.is_some()) && (!self.analysis || self.loading) {
                 let keys = &l.keys;
-                let files: Vec<(PathBuf, PathBuf)> = l.certificates.iter().zip(keys).map(|(c, k)| (c.0.clone(), k.clone())).collect();
+                let files: Vec<(PathBuf, PathBuf)> = l.certificates.iter().zip(keys).map(|(c, k)| (c.clone(), k.clone())).collect();
                 let client_ca = l.client_certificate.as_ref().filter(|_| l.verify > 0);
                 let trust: Vec<PathBuf> = [l.trusted_certificate.as_ref(), client_ca].into_iter().flatten().cloned().collect();
                 let options = ssl::ServerOptions { verify: l.verify > 0, sessions: ssl::SessionOptions { zone: l.session_zone.clone(), ..l.sessions.clone() }, compress: l.compress, ciphers: None, protocols: l.protocols, prefer: l.prefer, curves: l.curves.clone(), crl: l.crl.clone().filter(|_| l.verify > 0), depth: l.depth, ocsp: None, ticket_keys: l.ticket_keys.clone(), stapling: None, client_ca: l.client_certificate.clone() };
@@ -235,7 +232,7 @@ impl Builder<'_> {
                 }
                 "ssl_certificate" => {
                     if !certs_set[0] { l.certificates.clear(); certs_set[0] = true; }
-                    l.certificates.push((self.path(&d.args[0]), d.at.clone()));
+                    l.certificates.push(self.path(&d.args[0]));
                 }
                 "ssl_certificate_key" => {
                     if !certs_set[1] { l.keys.clear(); certs_set[1] = true; }

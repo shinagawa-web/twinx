@@ -73,14 +73,14 @@ fn mail_servers_without_tls_skip_the_tls_checks_as_nginx_does() {
     ] {
         assert!(build_text(&text).is_ok(), "{text}");
     }
-    for text in [
-        "mail { auth_http 127.0.0.1:80; ssl_certificate a.pem; server { listen 127.0.0.1:8993 ssl; protocol imap; } }",
-        "mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:8143; protocol imap; starttls on; ssl_certificate a.pem; } }",
-        "mail { auth_http 127.0.0.1:80; starttls only; server { listen 127.0.0.1:8143; protocol imap; ssl_certificate a.pem; } }",
-        "mail { auth_http 127.0.0.1:80; ssl_certificate a.pem; ssl_verify_client on; server { listen 127.0.0.1:8993 ssl; protocol imap; } }",
+    for (text, mode) in [
+        ("mail { auth_http 127.0.0.1:80; ssl_certificate a.pem; server { listen 127.0.0.1:8993 ssl; protocol imap; } }", "listen ... ssl"),
+        ("mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:8143; protocol imap; starttls on; ssl_certificate a.pem; } }", "starttls"),
+        ("mail { auth_http 127.0.0.1:80; starttls only; server { listen 127.0.0.1:8143; protocol imap; ssl_certificate a.pem; } }", "starttls"),
+        ("mail { auth_http 127.0.0.1:80; ssl_certificate a.pem; ssl_verify_client on; server { listen 127.0.0.1:8993 ssl; protocol imap; } }", "listen ... ssl"),
     ] {
         let e = build_text(text).unwrap_err();
-        assert!(e.starts_with("no \"ssl_certificate_key\" is defined for certificate \"") && e.ends_with("a.pem\" in t.conf:1"), "{text}: {e}");
+        assert_eq!(e, format!("no \"ssl_certificate_key\" is defined for the \"{mode}\" directive in t.conf:1"), "{text}");
     }
 }
 

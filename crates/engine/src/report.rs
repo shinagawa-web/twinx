@@ -306,7 +306,7 @@ mod tests {
             ("include missing.conf;\nhttp {\nserver {\nlisten 443 ssl;\nlocation / {\ninclude missing.conf;\n}\n}\n}", NO_CERTIFICATE, 3),
             ("http {\ninclude missing.conf;\n}\nstream {\nserver {\nlisten 443 ssl;\nreturn a;\n}\n}", NO_CERTIFICATE, 5),
             ("stream {\ninclude missing.conf;\n}\nmail {\nauth_http 127.0.0.1:1;\nserver {\nlisten 993 ssl;\n}\n}", NO_CERTIFICATE, 7),
-            ("mail {\nauth_http 127.0.0.1:1;\nserver {\nlisten 993 ssl;\nssl_certificate a.crt;\n}\n}", "no \"ssl_certificate_key\" is defined for certificate \"/c/a.crt\"", 5),
+            ("mail {\nauth_http 127.0.0.1:1;\nserver {\nlisten 993 ssl;\nssl_certificate a.crt;\n}\n}", "no \"ssl_certificate_key\" is defined for the \"listen ... ssl\" directive", 4),
             ("http {\nserver {\ninclude missing.conf;\naccess_log a.log main;\n}\n}", "unknown log format \"main\"", 4),
             ("stream {\nserver {\nlisten 9000;\nreturn a;\naccess_log a.log main;\n}\n}", "unknown log format \"main\"", 5),
             ("http {\nserver {\nlisten 80;\naccess_log a.log m;\n}\nlog_format m '$status';\n}", "unknown log format \"m\"", 4),
@@ -348,7 +348,7 @@ mod tests {
             ("stream {\nserver {\nlisten 9000;\nproxy_pass a.example:9001;\n}\n}", "host not found in upstream \"a.example\""),
             ("stream {\nlog_format tls '$ssl_curve';\nserver {\nlisten 9000;\nreturn a;\naccess_log a.log TLS;\n}\n}", "the value of $ssl_curve is not known: twinx does not provide it"),
             ("mail {\nauth_http 127.0.0.1:1;\ninclude missing.conf;\nserver {\nlisten 993 ssl;\n}\n}", NO_CERTIFICATE),
-            ("mail {\nauth_http 127.0.0.1:1;\nserver {\nlisten 993 ssl;\nssl_certificate a.crt;\ninclude missing.conf;\n}\n}", "no \"ssl_certificate_key\" is defined for certificate \"/c/a.crt\""),
+            ("mail {\nauth_http 127.0.0.1:1;\nserver {\nlisten 993 ssl;\nssl_certificate a.crt;\ninclude missing.conf;\n}\n}", "no \"ssl_certificate_key\" is defined for the \"listen ... ssl\" directive"),
             ("events { }\nhttp {\nupstream u {\ninclude missing.conf;\n}\n}", "no servers are inside upstream"),
             ("upstream u {\nserver 127.0.0.1:1 backup;\ninclude missing.conf;\n}", "no servers in upstream \"u\""),
             ("events { }\nhttp {\ninclude missing.conf;\nserver {\nlisten 80;\nproxy_cache z;\n}\n}", "\"proxy_cache\" zone \"z\" is unknown"),
@@ -393,12 +393,52 @@ mod tests {
             let report = checked(text, Vec::new());
             assert_eq!((report.refused, &report.error, noted(&report)), (false, &None, Vec::<&str>::new()), "{text}");
         }
-        for text in [
-            "mail {\nauth_http 127.0.0.1:1;\nssl_certificate a.crt;\nserver {\nlisten 143;\nprotocol imap;\nstarttls on;\n}\n}",
-            "mail {\nauth_http 127.0.0.1:1;\nssl_certificate a.crt;\nssl_verify_client on;\nserver {\nlisten 993 ssl;\nprotocol imap;\n}\n}",
+        for (text, mode, line) in [
+            ("mail {\nauth_http 127.0.0.1:1;\nssl_certificate a.crt;\nserver {\nlisten 143;\nprotocol imap;\nstarttls on;\n}\n}", "starttls", 7),
+            ("mail {\nauth_http 127.0.0.1:1;\nssl_certificate a.crt;\nssl_verify_client on;\nserver {\nlisten 993 ssl;\nprotocol imap;\n}\n}", "listen ... ssl", 6),
         ] {
             let report = checked(text, Vec::new());
-            assert_eq!((report.refused, &report.error), (true, &Some(said("no \"ssl_certificate_key\" is defined for certificate \"/c/a.crt\"", "/c/t.conf", 3))), "{text}");
+            assert_eq!((report.refused, &report.error), (true, &Some(said(&format!("no \"ssl_certificate_key\" is defined for the \"{mode}\" directive"), "/c/t.conf", line))), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_missing_certificate_key_names_the_last_certificate() {
+        let of = |cert: &str| format!("no \"ssl_certificate_key\" is defined for certificate \"{cert}\"");
+        let certs = "ssl_certificate a.crt;\nssl_certificate b.crt;\nssl_certificate c.crt;\n";
+        let key = "ssl_certificate_key a.key;\n";
+        let http = |inner: &str| format!("events {{ }}\nhttp {{\nserver {{\nlisten 443 ssl;\n{inner}}}\n}}");
+        let stream = |inner: &str| format!("events {{ }}\nstream {{\nserver {{\nlisten 443 ssl;\nreturn a;\n{inner}}}\n}}");
+        for text in [http(certs), http(&format!("{certs}{key}")), stream(certs), stream(&format!("{certs}{key}"))] {
+            let report = checked(&text, Vec::new());
+            assert_eq!((report.refused, report.error.map(|e| e.message)), (true, Some(of("c.crt"))), "{text}");
+        }
+        let text = http(&format!("{certs}{key}include missing.conf;\n"));
+        let report = checked(&text, Vec::new());
+        let notes: Vec<_> = report.notes.iter().filter(|n| n.what == of("c.crt")).map(|n| n.at.as_str()).collect();
+        assert_eq!((report.refused, notes), (false, vec!["/c/t.conf:7"]), "{text}");
+        let old = |text: &str| checked_at("1.18", text).error;
+        let ssl_on = format!("{} and the \"ssl\" directive", of("c.crt"));
+        assert_eq!(old(&format!("events {{ }}\nhttp {{\nserver {{\nlisten 443;\nssl on;\n{certs}{key}}}\n}}")), Some(said(&ssl_on, "/c/t.conf", 5)));
+        assert_eq!(old(&format!("events {{ }}\nmail {{\nauth_http 127.0.0.1:1;\nserver {{\nlisten 993;\nssl on;\n{certs}{key}}}\n}}")), Some(said(&ssl_on, "/c/t.conf", 6)));
+    }
+
+    #[test]
+    fn a_missing_mail_certificate_key_is_placed_at_the_directive_that_turns_tls_on() {
+        let mail = |inner: &str| format!("events {{ }}\nmail {{\nauth_http 127.0.0.1:1;\nserver {{\nprotocol imap;\n{inner}}}\n}}");
+        let certs = "ssl_certificate a.crt;\nssl_certificate b.crt;\nssl_certificate c.crt;\n";
+        for minor in ["1.18", "1.31"] {
+            for (inner, message, line) in [
+                ("listen 993 ssl;\nssl_certificate a.crt;\n".to_string(), "no \"ssl_certificate_key\" is defined for the \"listen ... ssl\" directive", 6),
+                ("listen 993 ssl;\nlisten 994 ssl;\nlisten 143;\nssl_certificate a.crt;\n".to_string(), "no \"ssl_certificate_key\" is defined for the \"listen ... ssl\" directive", 7),
+                ("listen 993 ssl;\nlisten 994 ssl;\n".to_string(), NO_CERTIFICATE, 7),
+                (format!("{certs}listen 143;\nstarttls on;\n"), "no \"ssl_certificate_key\" is defined for the \"starttls\" directive", 10),
+                (format!("{certs}ssl_certificate_key a.key;\nlisten 993 ssl;\n"), "no \"ssl_certificate_key\" is defined for certificate \"c.crt\" and the \"listen ... ssl\" directive", 10),
+                (format!("{certs}ssl_certificate_key a.key;\nlisten 143;\nstarttls only;\n"), "no \"ssl_certificate_key\" is defined for certificate \"c.crt\" and the \"starttls\" directive", 11),
+            ] {
+                let text = mail(&inner);
+                assert_eq!(checked_at(minor, &text).error, Some(said(message, "/c/t.conf", line)), "{minor} {text}");
+            }
         }
     }
 

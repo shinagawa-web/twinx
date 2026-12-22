@@ -1,0 +1,14 @@
+conf = '''
+events { }
+mail {
+    auth_http 127.0.0.1:9000;
+    server {
+        protocol imap;
+        listen 1993 ssl;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate /certs/second.pem;
+        ssl_certificate /certs/third.pem;
+        ssl_certificate_key /certs/key.pem;
+    }
+}
+'''
