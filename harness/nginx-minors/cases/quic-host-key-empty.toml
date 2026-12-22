@@ -1,0 +1,12 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        quic_host_key /etc/nginx/case/quic-host-key-empty/host.key;
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/quic-host-key-empty/host.key" = ""
