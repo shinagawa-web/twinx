@@ -936,6 +936,8 @@ def main():
                 if nginx_only or twinx_only:
                     start_diffs[minor].append(name)
                     print(f"START-DIFF  {minor}  {name}\n  nginx: {'; '.join(nginx_only) or '-'}\n  twinx: {'; '.join(twinx_only) or '-'}")
+                    if strict and not twinx[name]["refused"]:
+                        failures.append(f"{name} at {minor} ({image}): start lines differ\n  nginx: {'; '.join(nginx_only) or '-'}\n  twinx: {'; '.join(twinx_only) or '-'}")
             print(f"== start compare at {minor}: {len(start_diffs[minor])} of {len(starts)} started cases differ")
             for name, data in cases.items():
                 nginx_out = (root / name / f"nginx-{minor}.out").read_text()
@@ -1004,7 +1006,7 @@ def main():
             cases_of = sorted({n for k, n, _ in beyond if k == kind})
             print(f"  {kind}: {len(cases_of)} cases, {sum(1 for k, _, _ in beyond if k == kind)} case-minors: {' '.join(cases_of)}")
     if start_diffs:
-        print("\nStart lines (warn and above, and the start notices twinx models) against the twinx start list, warnings and conflicts (reported, not failing)")
+        print("\nStart lines (warn and above, and the start notices twinx models) against the twinx start list, warnings and conflicts" + ("" if strict else " (reported, not failing; --strict fails on them)"))
         for minor, names in start_diffs.items():
             print(f"  {minor}: {len(names)} cases differ{': ' + ' '.join(sorted(names)) if names else ''}")
     if failures:
