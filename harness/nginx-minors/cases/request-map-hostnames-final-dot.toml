@@ -1,0 +1,44 @@
+conf = '''
+events { }
+http {
+    map $arg_x $whole {
+        hostnames;
+        ~^(.*)$ "$1";
+    }
+    map $arg_x $named {
+        hostnames;
+        ~^(?<seen>.*)$ "$seen";
+    }
+    map $arg_x $dot {
+        hostnames;
+        ~\.$ dot;
+        default none;
+    }
+    map $arg_x $exact {
+        hostnames;
+        a exact;
+        ~^(.*)$ "regex $1";
+    }
+    map $arg_x $plain {
+        ~^(.*)$ "$1";
+    }
+    server {
+        listen 8080;
+        location / {
+            return 200 "$whole|$named|$dot|$exact|$plain";
+        }
+    }
+}
+'''
+
+[[request]]
+path = "/?x=a"
+
+[[request]]
+path = "/?x=a."
+
+[[request]]
+path = "/?x=Bc.D."
+
+[[request]]
+path = "/?x=a.."

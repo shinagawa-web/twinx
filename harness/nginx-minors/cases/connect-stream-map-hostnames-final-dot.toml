@@ -1,0 +1,55 @@
+conf = '''
+events { }
+stream {
+    map $server_port $source {
+        8080 a;
+        8081 a.;
+        8082 Bc.D.;
+        8083 a..;
+    }
+    map $source $whole {
+        hostnames;
+        ~^(.*)$ "$1";
+    }
+    map $source $dot {
+        hostnames;
+        ~\.$ dot;
+        default none;
+    }
+    map $source $exact {
+        hostnames;
+        a exact;
+        ~^(.*)$ "regex $1";
+    }
+    map $source $plain {
+        ~^(.*)$ "$1";
+    }
+    server {
+        listen 8080;
+        listen 8081;
+        listen 8082;
+        listen 8083;
+        return "$whole|$dot|$exact|$plain";
+    }
+}
+'''
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8080
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8081
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8082
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8083
