@@ -1,0 +1,9 @@
+conf = '''
+events { }
+http {
+    proxy_cache_valid 600 1m;
+    server {
+        listen 8080;
+    }
+}
+'''

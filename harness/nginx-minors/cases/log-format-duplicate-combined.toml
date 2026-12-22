@@ -1,0 +1,9 @@
+conf = '''
+events { }
+http {
+    log_format combined "$remote_addr";
+    server {
+        listen 8080;
+    }
+}
+'''

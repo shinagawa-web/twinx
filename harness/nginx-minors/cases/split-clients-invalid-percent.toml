@@ -1,0 +1,11 @@
+conf = '''
+events { }
+http {
+    split_clients $remote_addr $x {
+        5 a;
+    }
+    server {
+        listen 8080;
+    }
+}
+'''
