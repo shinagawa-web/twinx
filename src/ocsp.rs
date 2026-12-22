@@ -123,23 +123,9 @@ pub fn stapled(chain: &[rustls::pki_types::CertificateDer], trusted: &[rustls::p
     let issuer_der = chain[1..].iter().chain(trusted).find(issued).ok_or_else(|| "issuer certificate not found for certificate".to_string())?;
     let Ok((_, issuer)) = X509Certificate::from_der(issuer_der) else { return Ok(None) };
     let url = responder_url.filter(|u| !u.is_empty()).map(str::to_string).or_else(|| responder(&cert)).ok_or_else(|| "no OCSP responder URL in the certificate".to_string())?;
-    if let Some(e) = responder_error(&url, host) { return Err(e) }
+    if let Some(e) = twinx_engine::tls_keys::responder_error(&url, host) { return Err(e) }
     let id = cert_id(&cert, &issuer);
     Ok(Some((url, request(&id), id, issuer_der.to_vec())))
-}
-
-fn responder_error(url: &str, host: &dyn twinx_engine::host::Host) -> Option<String> {
-    twinx_engine::tls_keys::responder_error(url).or_else(|| {
-        let rest = &url[7..];
-        unresolved(rest, host).then(|| format!("host not found in OCSP responder \"{rest}\" in the certificate"))
-    })
-}
-
-fn unresolved(rest: &str, host: &dyn twinx_engine::host::Host) -> bool {
-    if rest.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("unix:")) || rest.starts_with('[') { return false }
-    let end = rest.find(['/', '?']).unwrap_or(rest.len());
-    let name = rest[..end].split(':').next().unwrap_or_default();
-    name.parse::<std::net::Ipv4Addr>().is_err() && twinx_engine::addr::addresses(host, name, 80).is_empty()
 }
 
 pub fn staple(url: &str, (request, id, issuer): (&[u8], &[u8], &[u8]), check: bool, now: i64) -> Option<(Vec<u8>, Option<i64>)> {

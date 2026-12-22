@@ -512,19 +512,26 @@ fn ocsp_responder(der: &[u8]) -> Option<Option<String>> {
     }))
 }
 
-pub fn responder_error(url: &str) -> Option<String> {
+pub fn responder_error(url: &str, host: &dyn crate::host::Host) -> Option<String> {
     let rest = url.get(..7).filter(|p| p.eq_ignore_ascii_case("http://")).map(|_| &url[7..]).filter(|r| !r.is_empty());
     let Some(rest) = rest else { return Some(format!("invalid URL prefix in OCSP responder \"{url}\" in the certificate")) };
-    let error = crate::addr::unix_error(rest, true).or_else(|| crate::addr::url_error(rest, true, false));
+    let error = crate::addr::unix_error(rest, true).or_else(|| crate::addr::url_error(rest, true, false)).or_else(|| not_found(rest, host).then_some("host not found"));
     error.map(|e| format!("{e} in OCSP responder \"{rest}\" in the certificate"))
 }
 
-pub fn stapling_ignored(chain: &[Vec<u8>], store: &[Vec<u8>], responder: Option<&str>) -> Option<String> {
+fn not_found(rest: &str, host: &dyn crate::host::Host) -> bool {
+    if crate::addr::unix_url(rest).is_some() || rest.starts_with('[') { return false }
+    let name = rest.split(['/', '?', ':']).next().unwrap_or_default();
+    if crate::addr::ip_literal(name).is_some() { return false }
+    if host.asks_system() { crate::addr::addresses(host, name, 80).is_empty() } else { crate::addr::not_found(host, name) }
+}
+
+pub fn stapling_ignored(chain: &[Vec<u8>], store: &[Vec<u8>], responder: Option<&str>, host: &dyn crate::host::Host) -> Option<String> {
     let leaf = chain.first()?;
     let (issuer, _) = names(leaf)?;
     if !chain[1..].iter().chain(store).any(|c| names(c).is_some_and(|(_, subject)| subject == issuer)) { return Some("issuer certificate not found for certificate".into()) }
     let url = match responder.filter(|r| !r.is_empty()) { Some(url) => Some(url.to_string()), None => ocsp_responder(leaf)? };
-    url.map_or_else(|| Some("no OCSP responder URL in the certificate".into()), |url| responder_error(&url))
+    url.map_or_else(|| Some("no OCSP responder URL in the certificate".into()), |url| responder_error(&url, host))
 }
 
 fn digest_checked() -> bool {
@@ -576,18 +583,63 @@ mod tests {
 
     const AIA_CERT: &str = "-----BEGIN CERTIFICATE-----\nMIIBpzCCAU2gAwIBAgIUerS6KTv8Bgq+Mqnh2qsdGoHKQ90wCgYIKoZIzj0EAwIw\nDjEMMAoGA1UEAwwDYWlhMB4XDTI2MTIyMTA2NDQzN1oXDTM2MTIxODA2NDQzN1ow\nDjEMMAoGA1UEAwwDYWlhMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEHBdEBYMV\n+H7b7R15ahLqnouHVT06zX9jvcj4XFyLCgxdmPyUrZfzGlMP3pwcVCMII+1XpKMd\nzMH2+tynrSNSa6OBiDCBhTAdBgNVHQ4EFgQU2jdwcs+/DIbzqprEJem4zrd0JTEw\nHwYDVR0jBBgwFoAU2jdwcs+/DIbzqprEJem4zrd0JTEwDwYDVR0TAQH/BAUwAwEB\n/zAyBggrBgEFBQcBAQQmMCQwIgYIKwYBBQUHMAGGFmh0dHA6Ly8xMjcuMC4wLjE6\nODA4MS8wCgYIKoZIzj0EAwIDSAAwRQIhAOKIa5mD6TavML/flHZFE+uI6PqbaYY7\nqNxmWQY9RnTPAiBpwBW0B18VJqWMA/P0m/C4iK5AoaIbpmHtdo1Mosh1ew==\n-----END CERTIFICATE-----\n";
 
+    use crate::report::tests::unresolved;
+
+    #[test]
+    fn stapling_is_ignored_when_the_responder_does_not_resolve() {
+        let aia = crate::tls_files::certificates(AIA_CERT.as_bytes());
+        let names = ["nosuch.invalid".to_string(), "a.invalid".to_string(), "127.0.0.1".to_string()];
+        let ignored = |url: &str| stapling_ignored(&aia, &aia, Some(url), &unresolved(&names));
+        for rest in ["nosuch.invalid", "nosuch.invalid/", "NoSuch.invalid:81/a:b", "nosuch.invalid?a"] {
+            assert_eq!(ignored(&format!("http://{rest}")), Some(format!("host not found in OCSP responder \"{rest}\" in the certificate")), "{rest}");
+        }
+        assert_eq!(ignored("http://nosuch.invalid:0/").as_deref(), Some("invalid port in OCSP responder \"nosuch.invalid:0/\" in the certificate"));
+        for url in ["http://other.invalid/", "http://127.0.0.1/", "http://[::1]/", "http://unix:/nosuch.invalid", "http://a.nosuch.invalid/"] {
+            assert_eq!(ignored(url), None, "{url}");
+        }
+        assert_eq!(stapling_ignored(&aia, &[], Some("http://nosuch.invalid/"), &unresolved(&names)).as_deref(), Some("issuer certificate not found for certificate"));
+        let mut own = aia[0].clone();
+        let at = own.windows(9).position(|w| w == b"127.0.0.1").unwrap();
+        own[at..at + 9].copy_from_slice(b"a.invalid");
+        assert_eq!(stapling_ignored(&[own], &aia, None, &unresolved(&names)).as_deref(), Some("host not found in OCSP responder \"a.invalid:8081/\" in the certificate"));
+        let asking = crate::conf::tests::Literals;
+        assert_eq!(stapling_ignored(&aia, &aia, Some("http://nosuch.invalid/"), &asking).as_deref(), Some("host not found in OCSP responder \"nosuch.invalid/\" in the certificate"));
+        assert_eq!(stapling_ignored(&aia, &aia, Some("http://127.0.0.1/"), &asking), None);
+    }
+
+    #[test]
+    fn a_responder_that_does_not_resolve_is_a_warning_in_http_and_stream() {
+        let names = ["nosuch.invalid".to_string()];
+        let warnings = |block: &str, names: &[String]| {
+            let text = format!("events {{ }}\n{block} {{\nserver {{\nlisten 443 ssl;\nssl_certificate a.crt;\nssl_certificate_key a.key;\nssl_stapling on;\nssl_trusted_certificate a.crt;\nssl_stapling_responder http://nosuch.invalid/;\nreturn 200;\n}}\n}}\n");
+            let report = crate::report::tests::checked_unresolved(&text, vec![("/c/a.crt", RSA_2048), ("/c/a.key", RSA_2048_KEY)], names);
+            (report.error.map(|e| e.message), report.warnings.into_iter().map(|w| (w.message, w.at)).collect::<Vec<_>>())
+        };
+        for v in crate::nginx_version::VERSIONS {
+            with(Some(v), || for block in ["http", "stream"] {
+                if block == "stream" && before("1.27") {
+                    assert_eq!(warnings(block, &names), (Some("\"ssl_stapling\" directive is not allowed here".into()), Vec::new()), "{}", v.minor);
+                    continue
+                }
+                let ignored = "\"ssl_stapling\" ignored, host not found in OCSP responder \"nosuch.invalid/\" in the certificate \"/c/a.crt\"";
+                assert_eq!(warnings(block, &names), (None, vec![(ignored.into(), None)]), "{} {block}", v.minor);
+                assert_eq!(warnings(block, &[]), (None, Vec::new()), "{} {block}", v.minor);
+            });
+        }
+    }
+
     #[test]
     fn stapling_is_ignored_without_an_issuer_or_a_responder() {
         let der = |pem: &str| crate::tls_files::certificates(pem.as_bytes());
         let (plain, aia) = (der(RSA_CERT), der(AIA_CERT));
-        assert_eq!(stapling_ignored(&plain, &[], None).as_deref(), Some("issuer certificate not found for certificate"));
-        assert_eq!(stapling_ignored(&plain, &[], Some("http://127.0.0.1:8081/")).as_deref(), Some("issuer certificate not found for certificate"));
-        assert_eq!(stapling_ignored(&aia, &plain, None).as_deref(), Some("issuer certificate not found for certificate"));
-        assert_eq!(stapling_ignored(&plain, &plain, None).as_deref(), Some("no OCSP responder URL in the certificate"));
-        assert_eq!(stapling_ignored(&plain, &plain, Some("")).as_deref(), Some("no OCSP responder URL in the certificate"));
-        assert_eq!(stapling_ignored(&plain, &plain, Some("http://127.0.0.1:8081/")), None);
-        assert_eq!(stapling_ignored(&[aia[0].clone(), aia[0].clone()], &[], None), None);
-        assert_eq!(stapling_ignored(&aia, &aia, None), None);
+        assert_eq!(stapling_ignored(&plain, &[], None, &unresolved(&[])).as_deref(), Some("issuer certificate not found for certificate"));
+        assert_eq!(stapling_ignored(&plain, &[], Some("http://127.0.0.1:8081/"), &unresolved(&[])).as_deref(), Some("issuer certificate not found for certificate"));
+        assert_eq!(stapling_ignored(&aia, &plain, None, &unresolved(&[])).as_deref(), Some("issuer certificate not found for certificate"));
+        assert_eq!(stapling_ignored(&plain, &plain, None, &unresolved(&[])).as_deref(), Some("no OCSP responder URL in the certificate"));
+        assert_eq!(stapling_ignored(&plain, &plain, Some(""), &unresolved(&[])).as_deref(), Some("no OCSP responder URL in the certificate"));
+        assert_eq!(stapling_ignored(&plain, &plain, Some("http://127.0.0.1:8081/"), &unresolved(&[])), None);
+        assert_eq!(stapling_ignored(&[aia[0].clone(), aia[0].clone()], &[], None, &unresolved(&[])), None);
+        assert_eq!(stapling_ignored(&aia, &aia, None, &unresolved(&[])), None);
     }
 
     #[test]
@@ -621,7 +673,7 @@ mod tests {
     #[test]
     fn stapling_is_ignored_with_an_invalid_responder_url() {
         let aia = crate::tls_files::certificates(AIA_CERT.as_bytes());
-        let ignored = |url: &str| stapling_ignored(&aia, &aia, Some(url));
+        let ignored = |url: &str| stapling_ignored(&aia, &aia, Some(url), &unresolved(&[]));
         for (url, want) in [
             ("https://127.0.0.1/", "invalid URL prefix in OCSP responder \"https://127.0.0.1/\" in the certificate"),
             ("http://", "invalid URL prefix in OCSP responder \"http://\" in the certificate"),
@@ -640,8 +692,8 @@ mod tests {
         let mut own = aia[0].clone();
         let at = own.windows(7).position(|w| w == b"http://").unwrap();
         own[at..at + 7].copy_from_slice(b"ftpx://");
-        assert_eq!(stapling_ignored(&[own.clone()], &aia, None).as_deref(), Some("invalid URL prefix in OCSP responder \"ftpx://127.0.0.1:8081/\" in the certificate"));
-        assert_eq!(stapling_ignored(&[own], &aia, Some("http://127.0.0.1/")), None);
+        assert_eq!(stapling_ignored(&[own.clone()], &aia, None, &unresolved(&[])).as_deref(), Some("invalid URL prefix in OCSP responder \"ftpx://127.0.0.1:8081/\" in the certificate"));
+        assert_eq!(stapling_ignored(&[own], &aia, Some("http://127.0.0.1/"), &unresolved(&[])), None);
     }
 
     fn compared(minor: &str, cert: &str, key: &str) -> Option<&'static str> {
@@ -935,7 +987,7 @@ OfAYpYz4EPd/tye6KhptveyRzV3hvozxjH3+R9QHlA8=
         use crate::tls_files::{Kind, Load};
         let files = Given(vec![("/c/rsa.crt", RSA_2048), ("/c/rsa.key", RSA_2048_KEY), ("/c/ec.crt", EC_CERT), ("/c/ec.key", EC_KEY), ("/c/other.key", RSA_2048_OTHER), ("/c/enc.key", "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMAA=\n-----END ENCRYPTED PRIVATE KEY-----\n")]);
         let files_given = pairs.iter().flat_map(|(c, k)| [(Kind::Certificate, c.into(), "t.conf:3".to_string()), (Kind::Key, k.into(), "t.conf:4".to_string())]).collect();
-        at_nginx("1.28", || Load { prefix: "/p".into(), module: "", files: files_given, passwords: passwords.then(|| "/c/passwords".into()), stapling: None }.check(&files, &mut Vec::new()).map(|_| ()))
+        at_nginx("1.28", || Load { prefix: "/p".into(), module: "", files: files_given, passwords: passwords.then(|| "/c/passwords".into()), stapling: None }.check(&files, &crate::conf::tests::Literals, &mut Vec::new()).map(|_| ()))
     }
 
     #[test]

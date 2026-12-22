@@ -10,6 +10,10 @@ impl Trials<'_> {
         Trials { host, held: HashMap::new() }
     }
 
+    pub fn host(&self) -> &dyn Host {
+        self.host
+    }
+
     pub fn files(&self) -> &dyn crate::config::Files {
         self.host.files()
     }

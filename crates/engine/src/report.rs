@@ -307,6 +307,31 @@ pub(crate) mod tests {
         check(text.as_bytes(), Path::new("/c/t.conf"), &files, &Holding(&files, Literals.cpus()))
     }
 
+    pub(crate) struct Unresolved<'a>(&'a [String], Uploaded);
+
+    pub(crate) fn unresolved(names: &[String]) -> Unresolved<'_> { Unresolved(names, Uploaded(Mem(Vec::new()))) }
+
+    pub(crate) fn checked_unresolved(text: &str, files: Vec<(&'static str, &'static str)>, names: &[String]) -> Report {
+        let host = Unresolved(names, Uploaded(Mem(files)));
+        check(text.as_bytes(), Path::new("/c/t.conf"), &host.1, &host)
+    }
+
+    impl crate::host::Host for Unresolved<'_> {
+        fn asks_system(&self) -> bool { false }
+        fn unresolved(&self) -> &[String] { self.0 }
+        fn root(&self) -> bool { Literals.root() }
+        fn cpus(&self) -> usize { Literals.cpus() }
+        fn page_size(&self) -> u64 { Literals.page_size() }
+        fn cacheline(&self) -> u64 { Literals.cacheline() }
+        fn hostname(&self) -> Option<String> { Literals.hostname() }
+        fn user(&self, name: &str) -> std::io::Result<u32> { Literals.user(name) }
+        fn group(&self, name: &str) -> std::io::Result<u32> { Literals.group(name) }
+        fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<core::net::SocketAddr>> { Literals.resolve(host, port) }
+        fn addrinfo(&self, _: &str) -> Vec<core::net::IpAddr> { Vec::new() }
+        fn trial_map(&self, size: u64) -> Result<Box<dyn core::any::Any>, String> { crate::host::sized_only(size) }
+        fn files(&self) -> &dyn crate::config::Files { &self.1 }
+    }
+
     fn said(message: &str, file: &str, line: u64) -> Said {
         Said { message: message.into(), at: Some((file.into(), line)) }
     }

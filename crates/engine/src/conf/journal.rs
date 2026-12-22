@@ -53,7 +53,7 @@ impl Load {
             Load::Limit(l) => trials.limit(l),
             Load::Session(l) => trials.session(l),
             Load::File(l) => l.read(trials.files()).map(|key| if key.is_none() { missing("quic_host_key", &l.path, l.at) }),
-            Load::TlsFiles(l) => l.check(trials.files(), warnings).map(|unread| for (directive, path, at) in unread { missing(&directive, &path, at) }),
+            Load::TlsFiles(l) => l.check(trials.files(), trials.host(), warnings).map(|unread| for (directive, path, at) in unread { missing(&directive, &path, at) }),
             Load::Module(l) => l.check(trials.files()).map(|given| if !given { missing("load_module", &l.path, l.at) }),
             Load::Directory(l) => l.run(trials.files()).map(|given| if !given { missing("working_directory", &l.path, l.at) }),
             Load::Log(_) | Load::Upstream(_) | Load::StreamGroup(_) => Ok(()),
