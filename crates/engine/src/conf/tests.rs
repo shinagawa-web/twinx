@@ -943,3 +943,40 @@ fn a_map_hash_error_is_ordered_with_the_refusals_around_it() {
     assert_eq!(error(format!("events {{ }}\nhttp {{\nserver {{ listen 8080;\n}}\n{map}\nserver {{\nlisten 8081 bogus;\n}}\n}}\n")), hash);
     assert_eq!(error(format!("events {{ }}\nhttp {{\nserver {{\nlisten 8080 bogus;\n}}\n{map}\n}}\n")), listen);
 }
+
+#[test]
+fn upstream_refusals_are_nginx_messages_at_nginx_lines() {
+    use crate::nginx_version::with;
+    let error = |minor: &str, lines: &str| {
+        let conf = format!("events {{ }}\nhttp {{\nupstream b {{\n{lines}\n}}\nserver {{ listen 8080; location / {{ proxy_pass http://b; }} }}\n}}\n");
+        with(at_minor(minor), || checked_alone(&conf).0.err())
+    };
+    let backup = |line: u32| Some(format!("balancing method does not support parameter \"backup\" in t.conf:{line}"));
+    for minor in ["1.18", "1.31"] {
+        assert_eq!(error(minor, "ip_hash;\nserver 127.0.0.1:1;\nserver 127.0.0.1:2 backup;"), backup(6));
+        assert_eq!(error(minor, "ip_hash;\nserver 127.0.0.1:1 backup;\nserver 127.0.0.1:2;"), backup(5));
+        assert_eq!(error(minor, "ip_hash;\nserver 127.0.0.1:x backup weight=0;"), backup(5));
+        assert_eq!(error(minor, "ip_hash;\nserver 127.0.0.1:1 weight=0 backup;"), Some("invalid parameter \"weight=0\" in t.conf:5".into()));
+        assert_eq!(error(minor, "server 127.0.0.1:1;\nserver 127.0.0.1:2 backup;\nip_hash;"), None);
+        assert_eq!(error(minor, "hash $uri;\nleast_conn;\nserver 127.0.0.1:1;\nserver 127.0.0.1:2 backup;"), None);
+        assert_eq!(error(minor, "foo;"), Some("unknown directive \"foo\" in t.conf:4".into()));
+        for (host, why) in [("http://127.0.0.1:1", "invalid host"), ("127.0.0.1/x", "invalid host"), ("[::1", "invalid host"), ("[zz]:1", "invalid IPv6 address"), (":1", "no host")] {
+            assert_eq!(error(minor, &format!("server {host};")), Some(format!("{why} in upstream \"{host}\" in t.conf:4")), "{minor}");
+        }
+    }
+}
+
+#[test]
+fn sticky_route_takes_only_variables() {
+    use crate::nginx_version::with;
+    let error = |route: &str| {
+        let conf = format!("events {{ }}\nhttp {{\nupstream b {{\nsticky route {route};\nserver 127.0.0.1:1;\n}}\nserver {{ listen 8080; location / {{ proxy_pass http://b; }} }}\n}}\n");
+        with(at_minor("1.31"), || checked_alone(&conf).0.err())
+    };
+    assert_eq!(error("$cookie_a $uri"), None);
+    for (route, bad) in [("abc", "abc"), ("$uri abc", "abc"), ("a$uri", "a$uri"), ("$", "$"), ("\"\"", "")] {
+        assert_eq!(error(route), Some(format!("invalid variable name \"{bad}\" in t.conf:4")));
+    }
+    assert_eq!(error("${uri}"), Some("unknown \"{uri}\" variable".into()));
+    assert_eq!(error("$uri$args"), Some("unknown \"uri$args\" variable".into()));
+}

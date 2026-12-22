@@ -31,7 +31,10 @@ pub fn peer(host: &dyn Host, args: &[String], analysis: bool) -> Result<Peer, St
 }
 
 pub fn http_peer(resolver: &dyn Host, args: &[String], analysis: bool) -> Result<(Resolving, Peer), String> {
-    if crate::nginx_version::before("1.27") { return Ok((None, peer(resolver, args, analysis)?)) }
+    if crate::nginx_version::before("1.27") {
+        if let Some(e) = url_error(&args[0], false, false) { return Err(format!("{e} in upstream \"{}\"", args[0])) }
+        return Ok((None, peer(resolver, args, analysis)?))
+    }
     let (resolve, service) = (args[1..].iter().any(|a| a == "resolve"), args[1..].iter().find_map(|a| a.strip_prefix("service=")));
     let rest = || args[1..].iter().filter(|a| *a != "resolve" && !a.starts_with("service="));
     let host = &args[0];
@@ -110,9 +113,25 @@ pub fn apply_sticky(host: &dyn Host, up: &mut HttpUpstream, names: &crate::vars:
     match args[0].as_str() {
         "learn" => up.sticky_learn = Some(crate::upstream::LearnPlain::parse(host, names, &args[1..]).map_err(|e| format!("{e} in {at}"))?),
         "cookie" => up.sticky_cookie = Some(crate::upstream::StickyCookie::parse(names, &args[1..]).map_err(|e| format!("{e} in {at}"))?),
-        _ => up.sticky_route = args[1..].iter().map(|a| Template::parse_in(names, a).map_err(|e| format!("{e} in {at}"))).collect::<Result<_, _>>()?,
+        _ => up.sticky_route = args[1..].iter().map(|a| route_variable(names, a).map_err(|e| format!("{e} in {at}"))).collect::<Result<_, _>>()?,
     }
     Ok(())
+}
+
+fn route_variable(names: &crate::vars::Names, arg: &str) -> Result<Template, String> {
+    let name = arg.strip_prefix('$').filter(|n| !n.is_empty()).ok_or_else(|| format!("invalid variable name \"{arg}\""))?;
+    if !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') { return Err(format!("unknown \"{}\" variable", crate::template::lowered(name))) }
+    Template::parse_in(names, arg)
+}
+
+fn backup_refused(host: &dyn Host, before: &[Directive], args: &[String]) -> Result<(), String> {
+    let method = before.iter().rfind(|b| ["ip_hash", "hash", "least_conn", "least_time", "random"].contains(&b.name.as_str()));
+    if !method.is_some_and(|m| ["ip_hash", "hash", "random"].contains(&m.name.as_str())) { return Ok(()) }
+    let Some(i) = args.iter().skip(1).position(|a| a == "backup") else { return Ok(()) };
+    let stand_in: &[&str] = if crate::nginx_version::since("1.27") { &["a", "resolve"] } else { &["127.0.0.1"] };
+    let earlier: Vec<String> = stand_in.iter().map(|a| a.to_string()).chain(args[1..=i].iter().cloned()).collect();
+    http_peer(host, &earlier, true)?;
+    Err("balancing method does not support parameter \"backup\"".into())
 }
 
 pub fn apply_hash(host: &dyn Host, up: &mut HttpUpstream, names: &crate::vars::Names, args: &[String], at: &str, used: bool) -> Result<(), String> {
@@ -171,8 +190,7 @@ pub fn http_upstream(host: &dyn Host, d: &Directive, notes: &mut crate::config::
     let mut upstream = HttpUpstream { name: d.args[0].clone(), ..HttpUpstream::default() };
     least_time(block, false, notes)?;
     for (i, s) in block.iter().enumerate().filter(|(_, s)| s.name == "server") {
-        let (found, p) = http_peer(host, &s.args, names_noted).map_err(|e| crate::units::at(s, e))?;
-        if p.backup && block[..i].iter().any(|b| b.name == "hash" || b.name == "random") { return Err(format!("balancing method does not support parameter \"backup\" in {}", s.at)) }
+        let (found, p) = backup_refused(host, &block[..i], &s.args).and_then(|()| http_peer(host, &s.args, names_noted)).map_err(|e| crate::units::at(s, e))?;
         match found {
             Some((host, port, service)) => upstream.resolving.push((crate::upstream::Resolving { peer: p, host, port, service }, s.at.clone())),
             None => {
