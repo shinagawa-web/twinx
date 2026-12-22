@@ -92,7 +92,7 @@ fn warnings_at(block: &[Directive], i: usize, ctx: Context, warnings: &mut Vec<S
 }
 
 fn at_block_end(d: &Directive, ctx: Context) -> Option<String> {
-    let block = d.block.as_deref().filter(|_| ctx == Context::Main && d.end != d.at)?;
+    let block = d.block.as_deref().filter(|_| ctx == Context::Main && !d.end.is_empty())?;
     match d.name.as_str() {
         "http" => merge_error(block).map(|e| format!("{e} in {}", d.end))
             .or_else(|| servers(block).find_map(|s| same_locations(s.block.as_deref()?).err()))
@@ -595,6 +595,21 @@ mod tests {
             ("http {\n server {\n  listen 80;\n  location ~ /a {\n   location /a { }\n   location /a { }\n  }\n }\n}\n}\n", "unexpected \"}\" in t:10"),
             ("http {\n server {\n  location /a { }\n  location /a { }\n", "unexpected end of file, expecting \"}\" in t:5"),
             ("http {\n server {\n  location /a { }\n }\n server {\n  location /a { }\n }\n}\n}\n", "unexpected \"}\" in t:9"),
+        ] {
+            assert_eq!(reported(text, ""), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn an_error_at_the_end_of_a_block_on_one_line_comes_before_a_later_syntax_error() {
+        for (text, want) in [
+            ("http { server { listen 80; location /a { } location /a { } } }\n}\n", "duplicate location \"/a\" in t:1"),
+            ("http { server { listen 80; location /a { } location /a { } } } }\n", "duplicate location \"/a\" in t:1"),
+            ("http { server { listen 443 ssl; } }\n}\n", "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in t:1"),
+            ("http { server { connection_pool_size 16k; } }\n}\n", "the \"large_client_header_buffers\" size must be equal to or greater than \"connection_pool_size\" in t:1"),
+            ("mail { server { listen 25; protocol smtp; } }\n}\n", "no \"auth_http\" is defined for server in t:1"),
+            ("http { server { listen 80; location /a { } location /a { } }", "unexpected end of file, expecting \"}\" in t:1"),
+            ("http { server { listen 443 ssl; }\n", "unexpected end of file, expecting \"}\" in t:2"),
         ] {
             assert_eq!(reported(text, ""), want, "{text}");
         }

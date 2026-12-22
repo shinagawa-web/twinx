@@ -261,7 +261,11 @@ fn walk(text: &[u8], limit: usize, depth: usize, geo: Option<bool>, file: &Path,
     let result = fill(text, limit, depth, geo, file, dir, files, line_of, &mut stack, read, notes);
     while let Some(inner) = stack.pop() {
         match stack.last_mut() {
-            Some(outer) => outer.last_mut().unwrap().block = Some(inner),
+            Some(outer) => {
+                let unclosed = outer.last_mut().unwrap();
+                unclosed.block = Some(inner);
+                unclosed.end.clear();
+            }
             None => out.extend(inner),
         }
     }
@@ -744,6 +748,18 @@ pub(crate) mod tests {
         let (read, notes) = files.noting("include a.conf;\ninclude missing.conf;\ninclude a.conf;\ninclude a.conf;\n");
         assert_eq!(read.unwrap().len(), 3);
         assert_eq!(notes, ["/c/main.conf:2: include \"/c/missing.conf\" not read: open() \"/c/missing.conf\" failed (2: No such file or directory)"]);
+    }
+
+    #[test]
+    fn only_a_closed_block_has_an_end_before_a_syntax_error() {
+        let ends = |text: &str| {
+            let (parsed, error) = read_up_to_error(text, Path::new("t"), Path::new("/c"), &Mem(Vec::new()));
+            assert!(error.is_some(), "{text}");
+            parsed.directives.into_iter().map(|d| d.end).collect::<Vec<_>>()
+        };
+        assert_eq!(ends("a { b { } }\n}\n"), ["t:1"]);
+        assert_eq!(ends("a { b { }\n"), [""]);
+        assert_eq!(ends("a { }\nb {\n c { }\n"), ["t:1", ""]);
     }
 
     #[test]
