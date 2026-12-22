@@ -981,7 +981,7 @@ def main():
     def datagrams(q, name):
         out = f"{WORK}/io-{name}"
         open(out, "wb").write(bytes(16384))
-        s = wrapped(q, name, "io", f"env LD_PRELOAD=/perf/io.so IO_OUT={out}")
+        s = wrapped(q, name, "datagrams", f"env LD_PRELOAD=/perf/io.so IO_OUT={out}")
         load(s.port, q, 1, load_cpu)
         time.sleep(0.2)
         before = open(out, "rb").read()
