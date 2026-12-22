@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use crate::tls_names::conf_commands;
+use crate::tls_names::{checked_conf_commands, conf_commands};
 pub use crate::tls::{BUILTIN, Ocsp, SessionOptions, Stapling};
 
 pub enum Load {
@@ -24,7 +24,7 @@ impl Load {
                 checked => checked.map(drop),
             },
             Load::Refused { error } => Err(error),
-            Load::Commands { commands, mut protocols } => conf_commands("ssl_conf_command", &commands, &mut protocols).and_then(|c| c.loadable("ssl_conf_command")).map(drop),
+            Load::Commands { commands, mut protocols } => checked_conf_commands("ssl_conf_command", &commands, &mut protocols).and_then(|c| c.loadable("ssl_conf_command")).map(drop),
             Load::Client { load, .. } => check_client(&load).map(drop),
             Load::StreamClient { load, .. } => check_client(&(*load).into()).map(drop),
             Load::Server { load, .. } => curves(&load),
@@ -150,7 +150,8 @@ pub fn planned<V>(load: &ClientLoad, certificate: impl FnOnce() -> Result<(), St
     let trusted = trusted()?;
     let mut protocols = load.protocols;
     let directive = format!("{module}_ssl_conf_command");
-    let done = conf_commands(&directive, &load.commands, &mut protocols)?.loadable(&directive)?;
+    let read = if load.analyzing { checked_conf_commands } else { conf_commands };
+    let done = read(&directive, &load.commands, &mut protocols)?.loadable(&directive)?;
     let files = match (done.files[0].last().cloned(), done.files[1].last().cloned()) {
         (None, None) => load.fixed.clone(),
         (c, k) => load.fixed.clone().map(|(fc, fk)| (c.clone().unwrap_or(fc), k.clone().unwrap_or(fk))).or(c.zip(k)),
@@ -213,5 +214,14 @@ mod tests {
             let got = with(Some(NginxVersion::find(minor).unwrap()), || check_client(&load));
             assert_eq!(got, Err(want.to_string()), "{minor}");
         }
+    }
+
+    #[test]
+    fn an_option_twinx_does_not_have_is_refused_only_when_loading() {
+        let commands = vec![("Options".to_string(), "PrioritizeChaCha".to_string())];
+        assert_eq!(Load::Commands { commands: commands.clone(), protocols: [true, true] }.check(), Ok(()));
+        let load = |analyzing| ClientLoad { commands: commands.clone(), protocols: [true, true], fixed: None, keyless: None, password: None, verify: (false, None, None, 1), ciphers: None, reuse: true, server_name: false, used: true, module: "grpc".into(), analyzing };
+        assert_eq!(check_client(&load(true)), Ok(true));
+        assert_eq!(check_client(&load(false)), Err("\"Options PrioritizeChaCha\" in \"grpc_ssl_conf_command\" is not implemented by twinx".to_string()));
     }
 }

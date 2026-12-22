@@ -209,6 +209,7 @@ pub struct Commanded {
     pub tls13: Option<Vec<u16>>,
     pub groups: Option<String>,
     pub ktls: Option<bool>,
+    pub unimplemented: Option<String>,
 }
 
 const SSL_CONF_COMMANDS: &[&str] = &[
@@ -220,10 +221,19 @@ const SSL_CONF_COMMANDS: &[&str] = &[
 
 const SSL_OPTIONS: &[&str] = &[
     "SessionTicket", "EmptyFragments", "Bugs", "Compression", "ServerPreference", "NoResumptionOnRenegotiation", "DHSingle", "ECDHSingle",
-    "UnsafeLegacyRenegotiation", "UnsafeLegacyServerConnect", "NoRenegotiation", "AllowNoDHEKEX", "PreferNoDHEKEX", "PrioritizeChaCha",
-    "MiddleboxCompat", "AntiReplay", "ExtendedMasterSecret", "CANames", "KTLS", "KTLSTxZerocopySendfile", "IgnoreUnexpectedEOF",
-    "EncryptThenMac", "NoTxCertificateCompression", "NoRxCertificateCompression",
+    "UnsafeLegacyRenegotiation", "NoRenegotiation", "AllowNoDHEKEX", "PrioritizeChaCha",
+    "MiddleboxCompat", "AntiReplay", "EncryptThenMac",
 ];
+
+const SSL_OPTIONS_SINCE: &[(&str, &[&str])] = &[
+    ("1.25", &["UnsafeLegacyServerConnect", "ExtendedMasterSecret", "CANames", "KTLS"]),
+    ("1.28", &["PreferNoDHEKEX", "KTLSTxZerocopySendfile", "IgnoreUnexpectedEOF", "TxCertificateCompression", "RxCertificateCompression"]),
+];
+
+fn ssl_options() -> Vec<&'static str> {
+    let later = SSL_OPTIONS_SINCE.iter().filter(|s| crate::nginx_version::since(s.0)).flat_map(|s| s.1);
+    SSL_OPTIONS.iter().chain(later).copied().collect()
+}
 
 const SSL_VERSIONS: &[&str] = &["SSLv3", "TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3"];
 
@@ -247,6 +257,15 @@ pub fn conf_command_file(name: &str) -> bool {
 }
 
 pub fn conf_commands(directive: &str, commands: &[(String, String)], protocols: &mut [bool; 2]) -> Result<Commanded, String> {
+    let done = checked_conf_commands(directive, commands, protocols)?;
+    match done.unimplemented { Some(refused) => Err(refused), None => Ok(done) }
+}
+
+pub fn unimplemented_option(directive: &str, name: &str, value: &str) -> Option<String> {
+    checked_conf_commands(directive, &[(name.to_string(), value.to_string())], &mut [true, true]).ok()?.unimplemented
+}
+
+pub fn checked_conf_commands(directive: &str, commands: &[(String, String)], protocols: &mut [bool; 2]) -> Result<Commanded, String> {
     let mut done = Commanded::default();
     let (mut mask, mut bounds) = (*protocols, [0, SSL_VERSIONS.len() - 1]);
     for (name, value) in commands {
@@ -260,13 +279,13 @@ pub fn conf_commands(directive: &str, commands: &[(String, String)], protocols: 
         match command {
             "Certificate" | "PrivateKey" => done.files[usize::from(command == "PrivateKey")].push(PathBuf::from(value)),
             "ChainCAFile" => done.files[2].push(PathBuf::from(value)),
-            "Options" => for (on, option) in list(SSL_OPTIONS)? {
+            "Options" => for (on, option) in list(&ssl_options())? {
                 match (option, on) {
                     ("SessionTicket", _) => done.tickets = Some(on),
                     ("ServerPreference", _) => done.prefer = Some(on),
                     ("KTLS", _) => done.ktls = Some(on),
                     ("Compression", false) => {}
-                    _ => return Err(refused(format!("\"{command} {}{option}\"", if on { "" } else { "-" }))),
+                    _ => { done.unimplemented.get_or_insert_with(|| refused(format!("\"{command} {}{option}\"", if on { "" } else { "-" }))); }
                 }
             },
             "Protocol" => for (on, protocol) in list(&["ALL", "SSLv2", "SSLv3", "TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3", "DTLSv1", "DTLSv1.2"])? {
@@ -409,5 +428,23 @@ mod tests {
         assert_eq!(at("1.24", "Options", "NoSuchOption"), Err("SSL_CONF_cmd(\"Options\", \"NoSuchOption\") failed (SSL: error:1414E180:SSL routines:SSL_CONF_cmd:bad value:cmd=Options, value=NoSuchOption)".to_string()));
         assert_eq!(at("1.25", "NoSuchCommand", "on"), Err("SSL_CONF_cmd(\"NoSuchCommand\", \"on\") failed (SSL: error:0A000182:SSL routines::unknown cmd name:cmd=NoSuchCommand)".to_string()));
         assert_eq!(at("1.31", "MinProtocol", "TLSv9"), Err("SSL_CONF_cmd(\"MinProtocol\", \"TLSv9\") failed (SSL: error:0A000180:SSL routines::bad value:cmd=MinProtocol, value=TLSv9)".to_string()));
+    }
+
+    #[test]
+    fn takes_the_options_of_the_openssl_of_each_minor() {
+        use crate::nginx_version::{with, NginxVersion};
+        let at = |minor: &str, value: &str| with(Some(NginxVersion::find(minor).unwrap()), || checked_conf_commands("ssl_conf_command", &[("Options".to_string(), value.to_string())], &mut [true, true]).map(|c| c.unimplemented));
+        let refused = |option: &str| format!("\"Options {option}\" in \"ssl_conf_command\" is not implemented by twinx");
+        for (since, before, option) in [("1.19", None, "PrioritizeChaCha"), ("1.19", None, "-NoRenegotiation"), ("1.25", Some("1.24"), "CANames"), ("1.28", Some("1.27"), "IgnoreUnexpectedEOF"), ("1.28", Some("1.27"), "-TxCertificateCompression")] {
+            assert_eq!(at(since, option), Ok(Some(refused(option))), "{option}");
+            if let Some(before) = before { assert!(at(before, option).unwrap_err().starts_with(&format!("SSL_CONF_cmd(\"Options\", \"{option}\") failed")), "{option}") }
+        }
+        assert!(at("1.24", "KTLS").is_err());
+        assert_eq!(at("1.25", "KTLS"), Ok(None));
+        assert!(at("1.31", "NoTxCertificateCompression").is_err());
+        assert!(at("1.31", "PrioritizeChaCha,Nope").unwrap_err().contains("bad value"));
+        let run = |value: &str| conf_commands("ssl_conf_command", &[("Options".to_string(), value.to_string())], &mut [true, true]).map(drop);
+        assert_eq!(run("Bugs,PrioritizeChaCha"), Err(refused("Bugs")));
+        assert_eq!(run("-SessionTicket"), Ok(()));
     }
 }

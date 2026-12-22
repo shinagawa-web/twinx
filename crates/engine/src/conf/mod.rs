@@ -1235,11 +1235,19 @@ impl Builder<'_> {
             "server_name" => s.server_name = flag(d)?,
             "protocols" => s.protocols = protocols(&d.args)?,
             "ciphers" => s.ciphers = Some(a.clone()),
-            "conf_command" => s.conf_commands.push((a.clone(), if conf_command_file(a) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() })),
+            "conf_command" => {
+                self.note_option(d);
+                s.conf_commands.push((a.clone(), if conf_command_file(a) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() }));
+            }
             "name" => s.name = Some(self.template(a)?),
             _ => {}
         }
         Ok(())
+    }
+
+    fn note_option(&self, d: &Directive) {
+        if !self.analysis || self.loading { return }
+        if let Some(what) = crate::tls_names::unimplemented_option(&d.name, &d.args[0], &d.args[1]) { self.note(&d.at, what) }
     }
 
     fn note(&self, at: &str, what: String) {

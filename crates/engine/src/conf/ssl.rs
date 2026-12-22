@@ -293,7 +293,10 @@ impl Builder<'_> {
             "ssl_ecdh_curve" => level.ssl_ecdh_curve = Some(d.args[0].clone()),
             "ssl_prefer_server_ciphers" => level.ssl_prefer_server_ciphers = flag(d).map_err(at)?,
             "ssl_reject_handshake" => level.ssl_reject_handshake = flag(d).map_err(at)?,
-            "ssl_conf_command" => commands.get_or_insert_default().push((d.args[0].clone(), if conf_command_file(&d.args[0]) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() })),
+            "ssl_conf_command" => {
+                self.note_option(d);
+                commands.get_or_insert_default().push((d.args[0].clone(), if conf_command_file(&d.args[0]) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() }));
+            }
             "ssl_session_ticket_key" => ticket_keys.get_or_insert_default().push(self.path(&d.args[0])),
             "ssl_session_cache" => (level.ssl_sessions.cache, level.ssl_sessions.builtin, level.ssl_sessions.zone) = self.session_cache(d)?,
             "ssl_session_tickets" => level.ssl_sessions.tickets = flag(d).map_err(at)?,

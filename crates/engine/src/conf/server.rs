@@ -123,7 +123,7 @@ impl Builder<'_> {
         let mut options = options;
         if stapling_conflict.is_some() { options.stapling = None }
         if self.analysis && !self.loading {
-            let commanded = conf_commands("ssl_conf_command", &l.ssl_conf_command, &mut { l.ssl_protocols }).and_then(|c| if self.host.files().complete() { c.loadable("ssl_conf_command") } else { Ok(c) });
+            let commanded = crate::tls_names::checked_conf_commands("ssl_conf_command", &l.ssl_conf_command, &mut { l.ssl_protocols }).and_then(|c| if self.host.files().complete() { c.loadable("ssl_conf_command") } else { Ok(c) });
             if let Err(e) = &commanded { if strict && missing_ca.is_none() && bad_variable.is_none() { return Err(e.clone()) } }
             use crate::tls_files::Kind;
             let given = |name: &str| block.iter().rfind(|d| d.name == name).map_or(at, |d| d.at.as_str()).to_string();
