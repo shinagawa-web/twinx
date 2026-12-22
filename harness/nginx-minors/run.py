@@ -99,7 +99,7 @@ for d in "$@"; do
 done
 '''
 STAMP = re.compile(r"^(?:\d{4}/\d\d/\d\d \d\d:\d\d:\d\d|nginx:) (\[\w+\]) (?:\d+#\d+: )?")
-STARTED = re.compile(r"\bstart [a-z ]+ (\d+)$")
+PID = re.compile(r"^(\[\w+\] (?:(?:start )?(?:worker|cache manager|cache loader|new binary) process|signal \d+ \(SIG[A-Z0-9]+\) received from) )\d+(?= exited\b|$)")
 STOP = ("signal process started", "signal 15 (SIGTERM) received")
 LOUD = ("warn", "error", "crit", "alert", "emerg")
 MODELLED_NOTICES = re.compile(r'using the "[^"]*" event method|nginx/1\.\d+\.\d+|try again to bind\(\) after 500ms|start worker processes|start (?:worker|cache manager|cache loader) process <pid>|sched_setaffinity\(\): using cpu #\d+|using binary geo range base "[^"]*" in \S+:\d+')
@@ -185,10 +185,9 @@ def start_lines(texts):
             m = STAMP.match(line)
             if m:
                 copies[i, line.startswith("nginx:")].append(f"{m.group(1)} {line[m.end():]}")
-    pids = {m.group(1) for lines in copies.values() for line in lines if (m := STARTED.search(line))}
     most = collections.Counter()
     for lines in copies.values():
-        most |= collections.Counter(re.sub(r"\b\d+(?= exited\b|$)", lambda m: "<pid>" if m.group(0) in pids else m.group(0), line) for line in lines)
+        most |= collections.Counter(PID.sub(r"\1<pid>", line) for line in lines)
     return sorted(most.elements())
 
 
