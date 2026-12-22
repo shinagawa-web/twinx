@@ -99,7 +99,10 @@ pub fn cache_path(host: &dyn Host, args: &[String]) -> Result<CachePath, String>
                 levels = parsed.filter(|l| l.len() <= 3).ok_or_else(|| format!("invalid \"levels\" \"{a}\""))?;
                 true
             }
-            "use_temp_path" => matches!(value, "on" | "off").then(|| use_temp = value == "on").is_some(),
+            "use_temp_path" => {
+                use_temp = match value { "on" => true, "off" => false, _ => return Err(format!("invalid use_temp_path value \"{a}\", it must be \"on\" or \"off\"")) };
+                true
+            }
             "keys_zone" => {
                 let (n, s) = value.split_once(':').ok_or_else(|| format!("invalid keys zone size \"{a}\""))?;
                 let s = size(s).map_err(|_| format!("invalid keys zone size \"{a}\""))?;
@@ -169,6 +172,19 @@ pub fn file_cache_params(args: &[String]) -> Result<Option<(u64, u64)>, String> 
     Ok(Some((max as u64, inactive as u64)))
 }
 
+fn store_against_cache(before: &[Directive], d: &Directive) -> Result<(), String> {
+    if d.args[0] == "off" { return Ok(()) }
+    let other = match d.name.split_once('_') { Some((module, "store")) => format!("{module}_cache"), Some((module, "cache")) => format!("{module}_store"), _ => return Ok(()) };
+    if !before.iter().any(|b| b.name == other && b.args[0] != "off") { return Ok(()) }
+    Err(crate::units::at(d, format!("\"{}\" directive is incompatible with \"{other}\"", d.name)))
+}
+
+fn cache_valid(d: &Directive) -> Result<Vec<(Option<u16>, Duration)>, String> {
+    let (time, statuses) = d.args.split_last().ok_or("invalid value")?;
+    let time = seconds(time).map_err(|_| format!("invalid time value \"{time}\""))?;
+    crate::cache::valid(statuses, time)
+}
+
 impl Builder<'_> {
     fn zone_may_be_unread(&self) -> bool {
         self.analysis && !self.all_read(&[Context::Http])
@@ -213,7 +229,7 @@ impl Builder<'_> {
         if !self.zero_zones.iter().any(|z| z == name) { self.zero_zones.push(name.to_string()) }
     }
 
-    pub fn cache_directive(&mut self, block: &[Directive], _i: usize, d: &Directive, ctx: u16, level: &mut ReadLevel, _p: &mut Pending) -> Result<bool, String> {
+    pub fn cache_directive(&mut self, block: &[Directive], i: usize, d: &Directive, ctx: u16, level: &mut ReadLevel, _p: &mut Pending) -> Result<bool, String> {
         let at = |e: String| crate::units::at(d, e);
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));
         match d.name.as_str() {
@@ -230,11 +246,12 @@ impl Builder<'_> {
             }
             "proxy_temp_file_write_size" => level.proxy_temp_file_write_size = Some(size(&d.args[0]).map_err(|_| invalid())?),
             "proxy_cache" | "fastcgi_cache" | "scgi_cache" | "uwsgi_cache" => {
+                store_against_cache(&block[..i], d)?;
                 self.cache_zone_check(d, ctx)?;
                 *match d.name.as_str() { "proxy_cache" => &mut level.proxy_cache_name, "scgi_cache" => &mut level.scgi_cache_name, "uwsgi_cache" => &mut level.uwsgi_cache_name, _ => &mut level.fastcgi_cache_name } = Some((std::ptr::from_ref(d) as usize, d.args[0].clone()));
             }
             "proxy_cache_valid" | "fastcgi_cache_valid" | "scgi_cache_valid" | "uwsgi_cache_valid" => {
-                let valid = block.iter().filter(|v| v.name == d.name).map(|v| seconds(&v.args[v.args.len() - 1]).and_then(|t| crate::cache::valid(&v.args[..v.args.len() - 1], t)).map_err(|e| crate::units::at(v, e)));
+                let valid = block[..=i].iter().filter(|v| v.name == d.name).map(|v| cache_valid(v).map_err(|e| crate::units::at(v, e)));
                 let valid = valid.collect::<Result<Vec<_>, _>>()?.concat();
                 match d.name.as_str() { "proxy_cache_valid" => level.proxy_cache_valid = valid, "scgi_cache_valid" => level.scgi_cache_valid = valid, "uwsgi_cache_valid" => level.uwsgi_cache_valid = valid, _ => level.fastcgi_cache_valid = valid }
             }
@@ -310,7 +327,10 @@ impl Builder<'_> {
             "open_file_cache_min_uses" => level.open_file_cache_use.min_uses = Some(&d.args[0]).filter(|a| !a.is_empty() && a.bytes().all(|c| c.is_ascii_digit())).and_then(|a| a.parse::<i64>().ok())
                 .ok_or_else(|| at("\"open_file_cache_min_uses\" directive invalid number".into()))? as u64,
             "open_file_cache_errors" => level.open_file_cache_use.errors = flag(d).map_err(at)?,
-            "proxy_store" | "fastcgi_store" | "scgi_store" | "uwsgi_store" => *match d.name.as_str() { "proxy_store" => &mut level.proxy_store, "scgi_store" => &mut level.scgi_store, "uwsgi_store" => &mut level.uwsgi_store, _ => &mut level.fastcgi_store } = match d.args[0].as_str() { "off" => None, "" if crate::nginx_version::since("1.27") => return Err(at("empty path".into())), "on" => Some(None), a => Some(Some(self.template(a).map_err(at)?)) },
+            "proxy_store" | "fastcgi_store" | "scgi_store" | "uwsgi_store" => {
+                if !d.args[0].is_empty() || crate::nginx_version::before("1.27") { store_against_cache(&block[..i], d)?; }
+                *match d.name.as_str() { "proxy_store" => &mut level.proxy_store, "scgi_store" => &mut level.scgi_store, "uwsgi_store" => &mut level.uwsgi_store, _ => &mut level.fastcgi_store } = match d.args[0].as_str() { "off" => None, "" if crate::nginx_version::since("1.27") => return Err(at("empty path".into())), "on" => Some(None), a => Some(Some(self.template(a).map_err(at)?)) };
+            }
             "proxy_store_access" | "fastcgi_store_access" | "scgi_store_access" | "uwsgi_store_access" => *match d.name.as_str() { "proxy_store_access" => &mut level.proxy_store_access, "scgi_store_access" => &mut level.scgi_store_access, "uwsgi_store_access" => &mut level.uwsgi_store_access, _ => &mut level.fastcgi_store_access } = crate::dav::access(&d.args).map_err(at)?,
             _ => return Ok(false),
         }

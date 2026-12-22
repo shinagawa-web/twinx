@@ -1,0 +1,15 @@
+conf = '''
+events { }
+http {
+    proxy_cache_path /tmp/c keys_zone=z:1m;
+    server {
+        listen 8080;
+        location / {
+            proxy_pass http://127.0.0.1:8081;
+            proxy_store on;
+            proxy_cache z;
+            proxy_cache_key a;
+        }
+    }
+}
+'''

@@ -1662,12 +1662,7 @@ pub(crate) enum Stop<'a> {
 
 pub(crate) fn script<'a, K: Run>(to: &mut Cow<'_, Request>, ops: &'a [OpOf<K>], s: &mut Script<'a, K>) -> Stop<'a> {
     let (level, shared) = (s.level, to.shared.clone());
-    scripted(&mut Scope { to, level, now: crate::vars::Now::default() }, &shared, ops, s)
-}
-
-pub(crate) fn scripted<'a, K: Kind, E: At<'a, K>>(env: &mut E, shared: &crate::vars::Shared, ops: &'a [OpOf<K>], s: &mut Script<'a, K>) -> Stop<'a>
-where K: Scripted {
-    let stop = twinx_engine::script::run(env, ops, s, &shared.steps);
+    let stop = twinx_engine::script::run(&mut Scope { to, level, now: crate::vars::Now::default() }, ops, s, &shared.steps);
     match stop {
         Ran::No => Stop::No,
         Ran::Yes => Stop::Yes,

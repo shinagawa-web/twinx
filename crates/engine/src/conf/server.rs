@@ -15,14 +15,13 @@ impl Builder<'_> {
                         self.note(&d.at, format!("host \"{name}\" not resolved"));
                     }
                     let quic = d.args[1..].iter().any(|a| a == "quic");
-                    let valued = |a: &String| a.split_once('=').is_some_and(|(name, _)| LISTEN_VALUES.contains(&name));
-                    let word = |a: &str| LISTEN_WORDS.contains(&a) && (a != "quic" || since("1.25")) && (a != "multipath" || since("1.29")) || a == "spdy" && before("1.19");
-                    let bad = d.args[1..].iter().position(|a| !word(a) && !valued(a));
-                    for a in d.args[1..].iter().take(bad.map_or(usize::MAX, |i| i + 1)) {
+                    let valued = |a: &String| a.contains('=');
+                    let params = http_listening(&d.args[1..], &d.at);
+                    for a in d.args[1..].iter().take(params.as_ref().map_or_else(|(i, _)| i + 1, |_| usize::MAX)) {
                         if a == "http2" && since("1.25") { self.obsolete.push(format!("the \"listen ... http2\" directive is deprecated, use the \"http2\" directive instead in {}", d.at)) }
                         if a == "spdy" && before("1.19") { self.obsolete.push(format!("invalid parameter \"spdy\": ngx_http_spdy_module was superseded by ngx_http_v2_module in {}", d.at)) }
                     }
-                    if let Some(i) = bad { return Err(format!("invalid parameter \"{}\" in {}", d.args[1 + i], d.at)); }
+                    let params = params.map_err(|(_, e)| e)?;
                     if let Some(a) = d.args[1..].iter().find(|a| a.starts_with("accept_filter=")) {
                         self.ignored.push(format!("accept filters \"{a}\" are not supported on this platform, ignored in {}", d.at));
                     }
@@ -47,43 +46,16 @@ impl Builder<'_> {
                     if d.args[1..].iter().any(|a| a == "reuseport") { s.reuseport.extend(addrs.iter().map(|a| (a.clone(), quic))); }
                     if default { s.defaults.extend_from_slice(&addrs); s.defaults_at.extend(addrs.iter().map(|a| (a.clone(), d.at.clone()))); }
                     if default && quic { s.quic_defaults.extend_from_slice(&addrs); }
-                    for (arg, a) in d.args[1..].iter().filter_map(|arg| arg.strip_prefix("backlog=").map(|a| (arg, a))) {
-                        let n = a.parse::<i32>().ok().filter(|n| *n != 0 && atoi(a)).ok_or_else(|| format!("invalid backlog \"{arg}\" in {}", d.at))?;
-                        s.backlogs.extend(addrs.iter().map(|addr| (addr.clone(), n)));
-                    }
-                    let buffer = |name: &str| d.args[1..].iter().rev().find_map(|a| a.strip_prefix(name)).and_then(|v| size(v).ok());
-                    if let b @ [Some(_), _] | b @ [_, Some(_)] = [buffer("rcvbuf="), buffer("sndbuf=")] { s.buffers.extend(addrs.iter().map(|addr| (addr.clone(), b))); }
-                    let mut opts = SockOpts::default();
-                    for a in &d.args[1..] {
-                        let (name, value) = a.split_once('=').unwrap_or((a.as_str(), ""));
-                        let ok = match name {
-                            "rcvbuf" | "sndbuf" => size(value).is_ok(),
-                            "fastopen" => value.parse::<i64>().ok().filter(|_| atoi(value)).map(|n| opts.fastopen = Some(n as i32)).is_some(),
-                            "so_keepalive" => so_keepalive(value, opts.keepalive).map(|k| opts.keepalive = Some(k)).is_some(),
-                            "deferred" => { opts.deferred = true; true }
-                            "multipath" => { opts.multipath = true; true }
-                            _ => true,
-                        };
-                        if ok { continue }
-                        if name == "so_keepalive" { return Err(format!("invalid so_keepalive value: \"{value}\" in {}", d.at)); }
-                        return Err(format!("invalid {name} \"{a}\" in {}", d.at));
-                    }
+                    let opts = params.opts;
+                    if let Some(n) = params.backlog { s.backlogs.extend(addrs.iter().map(|addr| (addr.clone(), n))); }
+                    if params.buffers != [None; 2] { s.buffers.extend(addrs.iter().map(|addr| (addr.clone(), params.buffers))); }
                     if opts != SockOpts::default() { s.sockopts.extend(addrs.iter().filter(|_| !quic).map(|addr| (addr.clone(), opts))); }
-                    let mut ipv6only = true;
-                    for a in d.args[1..].iter().filter_map(|a| a.strip_prefix("ipv6only=")) {
-                        ipv6only = match a {
-                            "on" => true,
-                            "off" => false,
-                            _ if a.starts_with('o') => return Err(format!("invalid ipv6only flags \"{a}\" in {}", d.at)),
-                            _ => return Err(format!("invalid parameter \"ipv6only={a}\" in {}", d.at)),
-                        };
-                    }
                     if quic {
                         let has = |w: &str| d.args[1..].iter().any(|a| a == w || a.split_once('=').is_some_and(|(n, _)| n == w));
                         let given = [("fastopen", opts.fastopen.is_some()), ("backlog", has("backlog")), ("deferred", opts.deferred), ("multipath", has("multipath")), ("ssl", has("ssl")), ("http2", has("http2")), ("so_keepalive", opts.keepalive.is_some()), ("proxy_protocol", has("proxy_protocol"))];
                         if let Some((name, _)) = given.iter().find(|(_, on)| *on) { return Err(format!("\"listen\" directive \"{name}\" parameter is incompatible with \"quic\" in {}", d.at)); }
                     }
-                    if !ipv6only { s.ipv6only_off.extend_from_slice(&addrs); }
+                    if params.ipv6only_off { s.ipv6only_off.extend_from_slice(&addrs); }
                     s.listen.extend(addrs);
                     if since("1.23") { self.obsolete.append(&mut redefined) }
                 }

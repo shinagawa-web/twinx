@@ -1,0 +1,130 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        root /srv/www;
+        index in.txt;
+        rewrite ^/server/(.*)$ /return/$1 last;
+        location /return/ {
+            return 200 "script $uri";
+            limit_except GET {
+            }
+        }
+        location /rewrite/ {
+            rewrite ^/rewrite/(.*)$ /open/$1 last;
+            limit_except GET POST {
+            }
+        }
+        location /into/ {
+            rewrite ^/into/(.*)$ /return/$1 last;
+        }
+        location /if/ {
+            if ($arg_q) {
+                return 200 "if $uri";
+            }
+            limit_except POST {
+            }
+        }
+        location /named/ {
+            try_files /none @n;
+        }
+        location @n {
+            return 200 "named $uri";
+            limit_except GET {
+            }
+        }
+        location /try/ {
+            try_files /none /open/try;
+            limit_except GET {
+            }
+        }
+        location /error {
+            error_page 404 =200 /return/;
+            return 404;
+        }
+        location /inner/ {
+            internal;
+            return 200 "inner $uri";
+            limit_except GET {
+            }
+        }
+        location ~ /in\.txt$ {
+            return 200 "index $uri";
+        }
+        location / {
+            return 200 "open $uri";
+        }
+    }
+}
+'''
+
+[docroot]
+"/srv/www/return/in.txt" = "file"
+"/srv/www/rewrite/in.txt" = "file"
+"/srv/www/if/in.txt" = "file"
+"/srv/www/named/in.txt" = "file"
+"/srv/www/try/in.txt" = "file"
+
+[[request]]
+path = "/return/"
+
+[[request]]
+method = "POST"
+path = "/return/"
+
+[[request]]
+path = "/rewrite/"
+
+[[request]]
+method = "POST"
+path = "/rewrite/"
+
+[[request]]
+path = "/server/"
+
+[[request]]
+method = "POST"
+path = "/server/"
+
+[[request]]
+path = "/into/"
+
+[[request]]
+method = "POST"
+path = "/into/"
+
+[[request]]
+path = "/if/?q=1"
+
+[[request]]
+method = "POST"
+path = "/if/?q=1"
+
+[[request]]
+path = "/named/"
+
+[[request]]
+method = "POST"
+path = "/named/"
+
+[[request]]
+path = "/try/"
+
+[[request]]
+method = "POST"
+path = "/try/"
+
+[[request]]
+path = "/error"
+
+[[request]]
+method = "POST"
+path = "/error"
+
+[[request]]
+path = "/inner/"
+
+[[request]]
+method = "POST"
+path = "/inner/"

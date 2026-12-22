@@ -1,0 +1,40 @@
+conf = '''
+events { }
+stream {
+    server {
+        listen 8080;
+        server_name a.example;
+        return a;
+    }
+    server {
+        listen 8080 default_server;
+        server_name b.example;
+        return b;
+    }
+    server {
+        listen 8080;
+        server_name c.example;
+        return c;
+    }
+    server {
+        listen 8081;
+        server_name d.example;
+        return d;
+    }
+    server {
+        listen 8081;
+        server_name e.example;
+        return e;
+    }
+}
+'''
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8080
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8081

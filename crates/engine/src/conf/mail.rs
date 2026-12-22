@@ -50,12 +50,7 @@ pub fn mail_server(host: &dyn Host, d: &Directive, l: &MailLevel, seen: &mut Vec
     let (mut sockets, mut binds) = (Vec::new(), Vec::new());
     for e in inner.iter().filter(|e| e.name == "listen") {
         let addrs = listen_addr(host, &e.args[0], analysis, 0).map_err(|m| crate::units::at(e, m))?;
-        let since = crate::nginx_version::since;
-        let allowed: Vec<&str> = ["bind", "ssl", "backlog=", "rcvbuf=", "sndbuf=", "ipv6only=", "so_keepalive="].into_iter()
-            .chain(since("1.19").then_some("proxy_protocol"))
-            .chain(since("1.29").then_some("multipath"))
-            .collect();
-        let params = listening(&e.args[1..], &e.at, &allowed)?;
+        let params = mail_listening(&e.args[1..], &e.at)?;
         for addr in addrs {
             if seen.contains(&addr) { return Err(format!("duplicate \"{}\" address and port pair in {}", shown(host, &e.args[0], &addr.into()), e.at)) }
             seen.push(addr);

@@ -2,11 +2,12 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 
 use crate::conf::{Fallback, LevelMethods, Match};
-use crate::http::{Pass, Script, Stop};
+use crate::http::Pass;
 use crate::vars::{Part, Render, Sent, Var};
 use twinx_engine::addr::Socket;
-use twinx_engine::conf::{Accepted, OpOf, ReadConfig, ReadLevel, ReadLocation, ReadServer};
+use twinx_engine::conf::{Accepted, ReadConfig, ReadLevel, ReadLocation, ReadServer};
 use twinx_engine::conf::kind::Plain;
+use twinx_engine::follow::{self, Answer, Followed, Going, Step};
 use twinx_engine::script::{At, Env, Value, Values};
 use twinx_engine::pass::PlainPass;
 use twinx_engine::route;
@@ -231,54 +232,23 @@ pub fn explain(Accepted { config, passes, .. }: &Accepted, ask: &Ask) -> Result<
     });
     let (server, location, mut r) = crate::http::route(config, on, crate::unix::of(on), &head).map_err(|status| format!("the request is answered with status {status}"))?;
     if config.servers.iter().any(|s| s.ssl.contains(on)) { r.ssl = Some(Default::default()) }
-    let mut location = location.map(|i| &server.locations[i]);
     let mut lines = vec![server_line(server)];
     lines.extend(default_line(config, on, r.host.as_deref()));
-    lines.push(location_line(location));
+    lines.push(location_line(server, location));
     let mut to = std::borrow::Cow::Owned(r);
-    let (mut ended, mut moved) = (false, false);
-    if !server.level.script.is_empty() {
-        let mut s = Script { proxied: false, ..Script::new(&server.level, true) };
-        let stop = said(&mut to, &server.level.script, &mut s);
-        lines.extend(s.said.take().unwrap_or_default());
-        ended = !matches!(stop, Stop::No | Stop::Yes);
-        if !ended && s.moved {
-            location = match crate::http::relocated(server, &to) {
-                Ok(found) => found.map(|i| &server.locations[i]),
-                Err(failed) => { lines.push(format!("{} status=500", failed.0)); ended = true; None }
-            };
-            if !ended { lines.push(location_line(location)) }
-        }
-    }
-    let mut level = None;
-    let mut cycles = 0;
-    let mut tried = false;
-    'search: loop {
-        while let (Some(l), false) = (location, ended) {
-            if l.level.internal && !to.internal() { lines.push("internal status=404".into()); ended = true; break }
-            let limited = route::limited(&l.level, &to.method);
-            if let Some((_, _, w)) = &l.level.limit_except {
-                lines.push(format!("limit_except {} ({}) {}", w.at, w.value, if limited.is_some() { "applies" } else { "not applied" }));
-            }
-            let taken = limited.unwrap_or(&l.level);
-            let mut s = Script::new(taken, true);
-            let stop = said(&mut to, &taken.script, &mut s);
-            lines.extend(s.said.take().unwrap_or_default());
-            level = Some(s.level);
-            moved |= s.moved;
-            ended = !matches!(stop, Stop::No | Stop::Yes);
-            if ended || !s.changed { break }
-            cycles += 1;
-            if cycles > 10 { lines.push("rewrite cycles status=500".into()); ended = true; break }
-            location = match crate::http::relocated(server, &to) {
-                Ok(found) => found.map(|i| &server.locations[i]),
-                Err(failed) => { lines.push(format!("{} status=500", failed.0)); ended = true; break }
-            };
-            lines.push(location_line(location));
-            level = None;
-        }
-        let Some(lv) = level.filter(|_| !ended) else { break };
-        let Some(tf) = lv.try_files.as_deref() else { break };
+    let mut going = Going::default();
+    let mut followed = scripts(server, &mut to, &mut going);
+    let mut steps = std::mem::take(&mut followed.steps);
+    if !going.server_moved && let Some(first) = steps.iter().position(|s| matches!(s, Step::Location(_))) { steps.remove(first); }
+    let (mut location, mut ended, mut tried);
+    loop {
+        lines.extend(steps.into_iter().map(|s| match s { Step::Location(found) => location_line(server, found), Step::Said(line) => line }));
+        (location, ended, tried) = match followed.answer {
+            Answer::Location(found) => (found.map(|i| &server.locations[i]), false, false),
+            _ => (None, true, false),
+        };
+        let lv = followed.level;
+        let Some(tf) = location.and(lv.try_files.as_deref()) else { break };
         if access_line(lv).is_some_and(|a| a.ends_with("status=403")) { break }
         if !crate::http::try_files_dir(lv, &to).is_dir() {
             lines.push(format!("try_files {} unevaluated {}", tf.at, tf.written));
@@ -300,38 +270,29 @@ pub fn explain(Accepted { config, passes, .. }: &Accepted, ask: &Ask) -> Result<
                 Fallback::Uri(t) => { let target = crate::http::try_files_name(t, &to); lines.push(format!("{head} {target} (fallback)")); target }
             }
         };
-        cycles += 1;
-        if cycles > 10 { lines.push("rewrite cycles status=500".into()); ended = true; break }
+        let named = server.locations.iter().position(|l| matches!(l.kind, Match::Named) && l.path == target);
+        if !going.redirected(named) { lines.push("rewrite cycles status=500".into()); ended = true; break }
         to.set_internal();
-        location = match server.locations.iter().find(|l| matches!(l.kind, Match::Named) && l.path == target) {
-            Some(named) => Some(named),
-            None => {
-                to.to_mut().redirect(target.split('?').next().unwrap_or_default().to_string(), target.clone());
-                match crate::http::relocated(server, &to) {
-                    Ok(found) => found.map(|i| &server.locations[i]),
-                    Err(failed) => { lines.push(format!("{} status=500", failed.0)); ended = true; break 'search }
-                }
-            }
-        };
-        lines.push(location_line(location));
-        (level, tried) = (None, false);
-        if location.is_none() { break 'search }
+        if named.is_none() { to.to_mut().redirect(target.split('?').next().unwrap_or_default().to_string(), target.clone()) }
+        followed = scripts(server, &mut to, &mut going);
+        steps = std::mem::take(&mut followed.steps);
     }
+    let level = location.map(|_| followed.level);
     let r = &*to;
     let access = level.filter(|_| !ended).and_then(access_line);
     let denied = ended || access.as_ref().is_some_and(|a| a.ends_with("status=403"));
     lines.extend(access);
     if !denied {
-        lines.extend(location.zip(level).map_or_else(Vec::new, |(l, level)| proxy_lines(passes, l, level, r, moved, tried)));
+        lines.extend(location.zip(level).map_or_else(Vec::new, |(l, level)| proxy_lines(passes, l, level, r, going.location_moved, tried)));
         lines.extend(level.map_or_else(Vec::new, |level| fastcgi_lines(&names, level, r)));
         lines.extend(location.zip(level).map_or_else(Vec::new, |(l, level)| file_lines(l, level, r)));
     }
-    lines.extend(header_lines(level.unwrap_or(&server.level), r));
+    lines.extend(header_lines(followed.level, r));
     Ok(lines)
 }
 
-fn location_line(location: Option<&ReadLocation>) -> String {
-    location.map_or_else(|| "location none".to_string(), |l| format!("location {} {}", l.at, l.args.join(" ")))
+fn location_line(server: &ReadServer, location: Option<usize>) -> String {
+    location.map(|i| &server.locations[i]).map_or_else(|| "location none".to_string(), |l| format!("location {} {}", l.at, l.args.join(" ")))
 }
 
 struct Explained<'l, 'a, 'b>(crate::http::Scope<'l, 'a, 'b, Plain>);
@@ -359,9 +320,9 @@ impl Env for Explained<'_, '_, '_> {
     fn args(&self) -> String { self.0.args() }
 }
 
-fn said<'a>(to: &mut std::borrow::Cow<'_, crate::vars::Request>, ops: &'a [OpOf<Plain>], s: &mut Script<'a, Plain>) -> Stop<'a> {
-    let (level, shared) = (s.level, to.shared.clone());
-    crate::http::scripted(&mut Explained(crate::http::Scope { to, level, now: crate::vars::Now::default() }), &shared, ops, s)
+fn scripts<'l>(server: &'l ReadServer, to: &mut std::borrow::Cow<'_, crate::vars::Request>, going: &mut Going) -> Followed<'l, Plain> {
+    let shared = to.shared.clone();
+    follow::scripts(server, &mut Explained(crate::http::Scope { to, level: &server.level, now: crate::vars::Now::default() }), &shared.steps, going)
 }
 
 fn access_line(level: &ReadLevel) -> Option<String> {
@@ -735,6 +696,25 @@ mod tests {
         assert_eq!(script_of(conf, "http://a:8080/old/z"), ["location none", "rewrite t:4 /old/z -> /new/z (no flag)", "location t:5 /new/", "return t:6 302 /n/new/z"]);
         assert_eq!(script_of(conf, "http://a:8080/p"), ["location t:8 /p", "rewrite t:9 /p -> http://e.example/p (permanent)"]);
         assert_eq!(script_of(conf, "http://a:8080/t"), ["location t:11 /t", "return t:12 200 t /t"]);
+    }
+
+    #[test]
+    fn runs_the_server_script_again_after_try_files() {
+        let dir = std::env::temp_dir().join(format!("twinx-explain-server-script-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf = format!("server {{ listen 127.0.0.1:8080; root {};\nset $x 1;\nrewrite ^/f$ /g;\nif ($uri = /r) {{\nreturn 403 no;\n}}\nlocation / {{\ntry_files /none /f;\n}}\nlocation /q {{\ntry_files /none /r;\n}}\nlocation /n {{\ntry_files /none @n;\n}}\nlocation @n {{\nreturn 200 $uri;\n}}\nlocation /g {{\nreturn 200 $x$uri;\n}}\n}}", dir.display());
+        let run = |url: &str| explained(&conf, "GET", url, &[])[1..].to_vec();
+        let (moved, ended, named) = (run("http://a:8080/a"), run("http://a:8080/q"), run("http://a:8080/n"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(moved, ["location t:9 /", "try_files t:10 /none /f -> /f (fallback)", "rewrite t:5 /f -> /g (no flag)", "location t:21 /g", "return t:22 200 1/g"]);
+        assert_eq!(ended, ["location t:12 /q", "try_files t:13 /none /r -> /r (fallback)", "if t:6 ($uri = /r)", "return t:7 403 no"]);
+        assert_eq!(named, ["location t:15 /n", "try_files t:16 /none @n -> @n (fallback)", "location t:18 @n", "return t:19 200 /n"]);
+    }
+
+    #[test]
+    fn says_the_headers_of_an_internal_location_that_answers_404() {
+        let conf = "add_header X-S s always;\nlocation /i/ {\ninternal;\nadd_header X-I i always;\n}";
+        assert_eq!(headers_of(conf, "http://a:8080/i/z"), ["header t:7 always X-I: i"]);
     }
 
     fn proxy_headers_of(conf: &str, url: &str) -> Vec<String> {

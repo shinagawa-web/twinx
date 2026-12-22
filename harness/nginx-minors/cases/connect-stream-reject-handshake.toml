@@ -1,0 +1,83 @@
+conf = '''
+events { }
+stream {
+    server {
+        listen 8080 ssl default_server;
+        ssl_reject_handshake on;
+        return default;
+    }
+    server {
+        listen 8080 ssl;
+        server_name a.example;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        return a;
+    }
+    server {
+        listen 8080 ssl;
+        server_name r.example;
+        ssl_reject_handshake on;
+        return r;
+    }
+    server {
+        listen 8081 ssl;
+        server_name b.example;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        return b;
+    }
+    server {
+        listen 8081 ssl;
+        server_name s.example;
+        ssl_reject_handshake on;
+        return s;
+    }
+}
+'''
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8080
+tls = true
+sni = "a.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8080
+tls = true
+sni = "r.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8080
+tls = true
+sni = "other.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8080
+tls = true
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8081
+tls = true
+sni = "s.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8081
+tls = true
+sni = "other.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8081
+tls = true
