@@ -21,16 +21,27 @@ pub fn check(main: &[Directive]) -> Checked {
 }
 
 pub fn first_refusal(block: &[Directive], ctx: Context) -> Option<String> {
-    refusal_in(block, ctx, &mut Vec::new())
+    refusal_in(block, ctx, &mut Vec::new(), true)
 }
 
-fn refusal_in(block: &[Directive], ctx: Context, defaults: &mut Vec<(String, usize)>) -> Option<String> {
+pub fn earliest(main: &[Directive], error: String) -> String {
+    let Some(first) = refusal_in(main, Context::Main, &mut Vec::new(), false) else { return error };
+    fn places<'a>(block: &'a [Directive], out: &mut Vec<&'a str>) {
+        for d in block { out.push(&d.at); places(d.block.as_deref().unwrap_or_default(), out) }
+    }
+    let mut all = Vec::new();
+    places(main, &mut all);
+    let line = |e: &str| e.rsplit_once(" in ").and_then(|(_, at)| all.iter().position(|a| *a == at));
+    if line(&error).zip(line(&first)).is_some_and(|(e, f)| e < f || e == f && first.starts_with("unknown directive \"")) { error } else { first }
+}
+
+fn refusal_in(block: &[Directive], ctx: Context, defaults: &mut Vec<(String, usize)>, ends: bool) -> Option<String> {
     block.iter().enumerate().find_map(|(i, d)| {
         let refusal = nginx_refusal(&d.name, Some(ctx), d.args.len(), Some(d.block.is_some()));
-        refusal.map(|r| format!("{} in {}", r.text(&d.name), d.at)).or_else(|| bad_value(d, ctx)).or_else(|| duplicate(&block[..i], d, ctx, defaults)).or_else(|| {
+        refusal.map(|r| format!("{} in {}", r.text(&d.name), d.at)).or_else(|| crate::listen::listen_refusal(d, ctx)).or_else(|| bad_value(d, ctx)).or_else(|| duplicate(&block[..i], d, ctx, defaults)).or_else(|| {
             let inner = d.block.as_deref().filter(|_| !DATA_BLOCKS.contains(&d.name.as_str()))?;
-            refusal_in(inner, inner_context(ctx, &d.name)?, defaults)
-        }).or_else(|| at_http_end(d, ctx))
+            refusal_in(inner, inner_context(ctx, &d.name)?, defaults, ends)
+        }).or_else(|| at_http_end(d, ctx).filter(|_| ends))
     })
 }
 
