@@ -36,6 +36,7 @@ import threading
 import time
 
 import certs
+import udp
 import websocket
 from scenarios import (ANY, BACKEND, BACKEND_H2, BACKEND_TLS, BACKEND_VERIFIED, DNS, ECHO, MTIME, POST_SIZE, SCENARIOS, SLOW,
                        SLOW_UPSTREAM, SLOW_UPSTREAM_DELAY, TEXT)
@@ -199,6 +200,11 @@ def answer(port, q):
             return asyncio.run(websocket.probe(port, q["path"]))
         except (OSError, EOFError, TimeoutError, ValueError, IndexError) as e:
             raise RuntimeError(f"{type(e).__name__}: {e}")
+    if q.get("tool") == "udp":
+        try:
+            return udp.probe(port)
+        except OSError as e:
+            raise RuntimeError(f"{type(e).__name__}: {e}")
     head = f"{WORK}/head"
     cmd = ["curl", "-sSk", "--max-time", "10", http_version(q),
            "-D", head, "-o", "/dev/null", "-w", "%{http_code} %{size_download} %{http_version}"]
@@ -208,6 +214,8 @@ def answer(port, q):
         cmd += ["-H", "Transfer-Encoding: chunked"]
     if q.get("post") or q.get("chunked"):
         cmd += ["--data-binary", f"@{WORK}/body", "-H", "Expect:"]
+    if q.get("proxy_protocol"):
+        cmd += ["--haproxy-clientip", "203.0.113.7"]
     if q.get("cert"):
         cmd += ["--cert", cert_of(q)[0], "--key", cert_of(q)[1]]
     out = subprocess.run(cmd + [url(port, q)], capture_output=True, text=True)
@@ -455,7 +463,8 @@ def wrk(port, q, seconds, load_cpu):
     opens a connection for each."""
     threads = max(1, min(len(load_cpu), q["connections"]))
     cmd = ["taskset", "-c", cpu_list(load_cpu), "wrk", "-t", str(threads), "-c", str(q["connections"]),
-           "-d", f"{seconds}s", "--timeout", "5s", "-s", "/perf/chunked.lua" if q.get("chunked") else "/perf/post.lua" if q.get("post") else "/perf/report.lua"]
+           "-d", f"{seconds}s", "--timeout", "5s", "-s", "/perf/chunked.lua" if q.get("chunked") else "/perf/post.lua" if q.get("post")
+           else "/perf/proxy_protocol.lua" if q.get("proxy_protocol") else "/perf/report.lua"]
     for h in q.get("headers", []) + (["Connection: close"] if q.get("close") else []):
         cmd += ["-H", h]
     cmd.append(url(port, q))
@@ -561,7 +570,17 @@ def websocket_load(port, q, seconds, load_cpu):
         return {"error": "the WebSocket load printed no result"}
 
 
-TOOLS = {"wrk": wrk, "h2load": h2load, "s_time": s_time, "websocket": websocket_load}
+def udp_load(port, q, seconds, load_cpu):
+    cmd = ["taskset", "-c", cpu_list(load_cpu), "python3", "/perf/udp.py", "load", str(port), str(q["connections"]),
+           str(seconds), str(len(load_cpu))]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=seconds + 60)
+        return json.loads(out.stdout)
+    except (subprocess.TimeoutExpired, ValueError):
+        return {"error": "the UDP load printed no result"}
+
+
+TOOLS = {"wrk": wrk, "h2load": h2load, "s_time": s_time, "websocket": websocket_load, "udp": udp_load}
 
 
 def load(port, q, seconds, load_cpu):

@@ -19,6 +19,8 @@ kind      "load": requests are made as fast as they are answered, with tool:
               (its name in /work) or not.
             "websocket" (perf/lib/websocket.py): connections that send 125 bytes and wait
               for them to come back.
+            "udp" (perf/lib/udp.py): clients that send 100 bytes in a datagram and wait for it to come back.
+            proxy_protocol: wrk sends the PROXY protocol's line ahead of each request; with close.
             reload: the server is told to reload every 0.7 s meanwhile.
             seconds and rounds, when not the usual.
           "slow": the load of the first scenario beside SLOW connections that send a

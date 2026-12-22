@@ -16,5 +16,5 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3 wrk ngh
 COPY --from=h2load /usr/local/bin/h2load-h3 /usr/local/bin/
 RUN h2load-h3 --help | grep -q -- --h3 && curl -V | grep -q HTTP3 && nginx -V 2>&1 | grep -q http_v3_module
 ENV PYTHONDONTWRITEBYTECODE=1
-COPY bench.py certs.py clients.py slow_upstream.py app_backends.py dns.py peers.py websocket.py report.lua post.lua chunked.lua /perf/
+COPY bench.py certs.py clients.py slow_upstream.py app_backends.py dns.py peers.py site_app.py udp.py websocket.py report.lua post.lua chunked.lua proxy_protocol.lua /perf/
 COPY scenarios /perf/scenarios/
