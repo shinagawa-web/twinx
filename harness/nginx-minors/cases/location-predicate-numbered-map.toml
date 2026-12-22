@@ -1,0 +1,14 @@
+conf = '''
+events { }
+http {
+    map $uri $1 {
+        /a 1;
+    }
+    server {
+        listen 8080;
+        location $1 {
+            return 204;
+        }
+    }
+}
+'''

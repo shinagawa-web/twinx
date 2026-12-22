@@ -1,0 +1,21 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080 http2;
+        server_name example.com;
+        return 200 "$scheme|$https|$http2|$server_protocol|$remote_user|$content_length";
+    }
+}
+'''
+
+[[request]]
+path = "/"
+host = "example.com"
+version = "2"
+
+[[request]]
+path = "/"
+host = "example.com"
+version = "2"
+headers = { authorization = "Basic dXNlcjpwYXNz", content-length = "0" }

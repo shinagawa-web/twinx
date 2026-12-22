@@ -1,0 +1,66 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        server_name example.com;
+        return 200 "$scheme|$https|$http2|$server_protocol|$remote_user|$content_length";
+    }
+}
+'''
+
+[[request]]
+path = "/"
+host = "example.com"
+
+[[request]]
+path = "/"
+host = "example.com"
+version = "1.0"
+
+[[request]]
+path = "/"
+host = "example.com"
+headers = { Authorization = "Basic dXNlcjpwYXNz" }
+
+[[request]]
+path = "/"
+host = "example.com"
+headers = { Authorization = "basic   dXNlcjpwYXNz" }
+
+[[request]]
+path = "/"
+host = "example.com"
+headers = { Authorization = "Basic dXNlcg==" }
+
+[[request]]
+path = "/"
+host = "example.com"
+headers = { Authorization = "Basic OnBhc3M=" }
+
+[[request]]
+path = "/"
+host = "example.com"
+headers = { Authorization = "Basic" }
+
+[[request]]
+path = "/"
+host = "example.com"
+headers = { Authorization = "Basic !" }
+
+[[request]]
+path = "/"
+host = "example.com"
+headers = { Authorization = "Bearer dXNlcjpwYXNz" }
+
+[[request]]
+path = "/"
+host = "example.com"
+method = "POST"
+headers = { Content-Length = "0" }
+
+[[request]]
+path = "/"
+host = "example.com"
+method = "POST"
+headers = { Content-Length = "00" }

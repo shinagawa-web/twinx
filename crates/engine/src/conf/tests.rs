@@ -374,6 +374,9 @@ fn predicate_locations_are_read_from_1_31() {
     assert!(!predicate("1.30") && predicate("1.31"));
     assert_eq!(error("1.31", "location $nope { }"), Some("unknown \"nope\" variable".into()));
     assert_eq!(error("1.30", "location $nope { }"), None);
+    assert_eq!(error("1.31", "location $1 { }"), Some("unknown \"1\" variable".into()));
+    assert_eq!(error("1.31", "location ~ (.) { location $12 { } }"), Some("unknown \"12\" variable".into()));
+    assert_eq!(error("1.30", "location $1 { }"), None);
     assert_eq!(error("1.31", "location $ { }"), Some("invalid variable name \"$\" in t.conf:1".into()));
     assert_eq!(error("1.31", "location /a/ { location $p { location /b/ { } } }"), None);
     assert_eq!(error("1.30", "location /a/ { location $p { } }"), Some("location \"$p\" is outside location \"/a/\" in t.conf:1".into()));

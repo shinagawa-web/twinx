@@ -7,7 +7,7 @@ use crate::index::Target;
 use crate::location::{ErrorPageTarget, Fallback, error_page_for, error_page_status, error_page_target};
 use crate::pattern::Failed;
 use crate::route;
-use crate::map::{Map, Picked};
+use crate::map::Map;
 use crate::script::{At, Env, Script, Scripted, Stop, Value, run};
 use crate::vars::{Part, Template, Var, bytes, text};
 
@@ -41,7 +41,6 @@ fn captured<K: Kind>(server: &ServerOf<K>, uri: &str, (i, spans): route::Hit) ->
 
 #[derive(Default)]
 pub struct Predicates {
-    maps: Maps,
     unscripted: bool,
     pub unknown: Vec<usize>,
 }
@@ -51,10 +50,9 @@ impl Predicates {
         Predicates { unscripted: script, ..Default::default() }
     }
 
-    fn holds(&mut self, i: usize, t: &Template, env: &mut impl Env, steps: &Steps) -> bool {
+    fn holds(&mut self, i: usize, t: &Template, env: &impl Env) -> bool {
         let value = match &t.0[..] {
             _ if self.unscripted => Value::Unknown,
-            [Part::Var(Var::Map(slot))] => slot.0.get().map_or(Value::Unknown, |map| mapped(map, env, &mut self.maps, true, steps)),
             [Part::Var(Var::Unprovided(_))] => Value::Unknown,
             [Part::Var(var)] => env.value(var),
             _ => Value::Unknown,
@@ -73,7 +71,7 @@ pub fn relocated<K: Kind>(server: &ServerOf<K>, env: &mut impl Env, predicates: 
             *set = Some(hit.0);
             if let Some(captures) = captured(server, &uri, hit.clone()) { env.set_captures(captures) }
         }
-        Some(predicates.holds(i, t, *env, steps))
+        Some(predicates.holds(i, t, *env))
     });
     if let Some(failed) = failed { return Err(failed) }
     let (env, _, set) = state.into_inner();
@@ -279,7 +277,7 @@ fn search<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, s
                 continue
             }
             Stop::No | Stop::Yes if env.denied() => Answer::Location(found),
-            Stop::No | Stop::Yes => match limited.map_or_else(|| tried(out.level, env, going, steps, &mut out.steps), |_| None) {
+            Stop::No | Stop::Yes => match limited.map_or_else(|| tried(out.level, env, going, &mut out.steps), |_| None) {
                 Some(Tried::Rewritten) => {
                     rewritten(server, env, found);
                     Answer::Status(500)
@@ -396,7 +394,7 @@ fn indexed<K: Kind>(level: &LevelOf<K>, env: &impl Env, valid: bool) -> Option<I
     }
 }
 
-fn tried<K: Kind>(level: &LevelOf<K>, env: &mut impl Env, going: &mut Going, steps: &Steps, said: &mut Vec<Step>) -> Option<Tried> {
+fn tried<K: Kind>(level: &LevelOf<K>, env: &mut impl Env, going: &mut Going, said: &mut Vec<Step>) -> Option<Tried> {
     let tf = level.try_files.as_deref()?;
     let mut say = |line: String| if going.explained { said.push(Step::Said(line)) };
     if level.alias.is_some() && !going.valid {
@@ -411,7 +409,7 @@ fn tried<K: Kind>(level: &LevelOf<K>, env: &mut impl Env, going: &mut Going, ste
     let head = format!("try_files {} {} ->", tf.at, tf.written);
     let mut maps = Vec::new();
     for (t, wants_dir) in &tf.files {
-        let (opened, _) = name(t, level, env, &mut maps, steps);
+        let (opened, _) = name(t, level, env, &mut maps);
         let dir = crate::try_files::dir(level, |t| crate::script::render(t, env).text);
         let path = format!("{}{opened}", dir.display());
         if env.tested(&path, 'e') == Some(true) && env.tested(&path, 'd') == Some(*wants_dir) {
@@ -434,7 +432,7 @@ fn tried<K: Kind>(level: &LevelOf<K>, env: &mut impl Env, going: &mut Going, ste
             Tried::Status(*code)
         }
         Fallback::Uri(t) => {
-            let (_, uri) = name(t, level, env, &mut maps, steps);
+            let (_, uri) = name(t, level, env, &mut maps);
             Tried::Uri(format!("{head} {uri} (fallback)"), uri)
         }
     })
@@ -442,19 +440,19 @@ fn tried<K: Kind>(level: &LevelOf<K>, env: &mut impl Env, going: &mut Going, ste
 
 type Maps = Vec<(*const Map, Value)>;
 
-fn name<K: Kind>(t: &Template, level: &LevelOf<K>, env: &mut impl Env, maps: &mut Maps, steps: &Steps) -> (String, String) {
-    let measured = bytes(&evaluated(t, env, maps, true, steps)).len();
-    let name = evaluated(t, env, maps, false, steps);
+fn name<K: Kind>(t: &Template, level: &LevelOf<K>, env: &impl Env, maps: &mut Maps) -> (String, String) {
+    let measured = bytes(&evaluated(t, env, maps, true)).len();
+    let name = evaluated(t, env, maps, false);
     let alias = level.alias.as_ref().and(level.alias_len).filter(|_| t.0.iter().any(|p| matches!(p, Part::Var(_))));
     crate::try_files::unaliased(&name, measured, alias, &env.uri())
 }
 
-fn evaluated(t: &Template, env: &mut impl Env, maps: &mut Maps, flush: bool, steps: &Steps) -> String {
+fn evaluated(t: &Template, env: &impl Env, maps: &mut Maps, flush: bool) -> String {
     let mut out = String::new();
     for part in &t.0 {
         let value = match part {
             Part::Text(s) => { out.push_str(s); continue }
-            Part::Var(Var::Map(slot)) => slot.0.get().map_or(Value::Unknown, |map| mapped(map, env, maps, flush, steps)),
+            Part::Var(var @ Var::Map(slot)) => slot.0.get().map_or(Value::Unknown, |map| mapped(var, map, env, maps, flush)),
             Part::Var(var) => env.value(var),
         };
         if let Value::Known(b) = value { out.push_str(&text(&b)) }
@@ -462,14 +460,12 @@ fn evaluated(t: &Template, env: &mut impl Env, maps: &mut Maps, flush: bool, ste
     out
 }
 
-fn mapped(map: &Map, env: &mut impl Env, maps: &mut Maps, flush: bool, steps: &Steps) -> Value {
+fn mapped(var: &Var, map: &Map, env: &impl Env, maps: &mut Maps, flush: bool) -> Value {
+    if !map.volatile { return env.value(var) }
     let key = std::ptr::from_ref(map);
-    if flush && map.volatile { maps.retain(|m| m.0 != key) }
+    if flush { maps.retain(|m| m.0 != key) }
     if let Some(m) = maps.iter().find(|m| m.0 == key) { return m.1.clone() }
-    let value = crate::map::evaluate(map, env, steps);
-    if let Picked::Found(_, captures) = crate::map::pick(map, env, steps, &mut |_| {}) && !captures.is_empty() {
-        env.set_captures(captures.into_iter().map(|(name, value)| (name, bytes(&value))).collect());
-    }
+    let value = env.value(var);
     maps.push((key, value.clone()));
     value
 }
@@ -555,6 +551,14 @@ mod tests {
         let server = "location / { return 200 root; } location $m { rewrite ^/a$ /b last; return 200 m; }";
         assert_eq!(at_1_31(server, "map $uri $m { /a 1; }", "/a").0, "m");
         assert_eq!(at_1_31(server, "map $uri $m { volatile; /a 1; }", "/a").0, "root");
+    }
+
+    #[test]
+    fn a_map_read_by_an_if_of_the_server_keeps_its_value_for_the_predicate_unless_volatile() {
+        let server = "if ($m) { rewrite ^/a$ /b; } location / { return 200 root; } location $m { return 200 m$uri; }";
+        assert_eq!(at_1_31(server, "map $uri $m { /a 1; }", "/a").0, "m/b");
+        assert_eq!(at_1_31(server, "map $uri $m { volatile; /a 1; }", "/a").0, "root");
+        assert_eq!(at_1_31(server, "map $uri $m { /b 1; }", "/b").0, "m/b");
     }
 
     #[test]

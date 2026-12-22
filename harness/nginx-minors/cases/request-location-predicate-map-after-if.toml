@@ -1,0 +1,55 @@
+conf = '''
+events { }
+http {
+    map $uri $kept {
+        /kept 1;
+        /b 1;
+    }
+    map $uri $fresh {
+        volatile;
+        /fresh 1;
+    }
+    server {
+        listen 8080;
+        server_name example.com;
+        if ($kept) {
+            rewrite ^/kept$ /elsewhere;
+        }
+        if ($fresh) {
+            rewrite ^/fresh$ /elsewhere;
+        }
+        if ($uri = /a) {
+            rewrite ^ /b;
+        }
+        location / {
+            return 200 "root $uri [$kept] [$fresh]";
+        }
+        location $kept {
+            return 200 "kept $uri [$kept] [$fresh]";
+        }
+        location $fresh {
+            return 200 "fresh $uri [$kept] [$fresh]";
+        }
+    }
+}
+'''
+
+[[request]]
+path = "/kept"
+host = "example.com"
+
+[[request]]
+path = "/fresh"
+host = "example.com"
+
+[[request]]
+path = "/a"
+host = "example.com"
+
+[[request]]
+path = "/b"
+host = "example.com"
+
+[[request]]
+path = "/x"
+host = "example.com"

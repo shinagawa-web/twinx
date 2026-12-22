@@ -158,15 +158,19 @@ impl<E: Values> Values for Captured<'_, E> {
 }
 
 pub fn evaluate(map: &Map, env: &impl Values, steps: &Steps) -> Value {
+    evaluated(map, env, steps).0
+}
+
+pub fn evaluated(map: &Map, env: &impl Values, steps: &Steps) -> (Value, Vec<(String, String)>) {
     let key = std::ptr::from_ref(map) as usize;
-    if EVALUATING.with_borrow(|e| e.contains(&key)) { return Value::Known(Vec::new()) }
+    if EVALUATING.with_borrow(|e| e.contains(&key)) { return (Value::Known(Vec::new()), Vec::new()) }
     EVALUATING.with_borrow_mut(|e| e.push(key));
     let value = match pick(map, env, steps, &mut |_| {}) {
-        Picked::Unknown => Value::Unknown,
-        Picked::Found(None, _) => Value::Known(Vec::new()),
+        Picked::Unknown => (Value::Unknown, Vec::new()),
+        Picked::Found(None, _) => (Value::Known(Vec::new()), Vec::new()),
         Picked::Found(Some(t), captures) => {
             let rendered = render(t, &Captured { env, captures: &captures });
-            if rendered.unknown.is_empty() { Value::Known(bytes(&rendered.text)) } else { Value::Unknown }
+            (if rendered.unknown.is_empty() { Value::Known(bytes(&rendered.text)) } else { Value::Unknown }, captures)
         }
     };
     EVALUATING.with_borrow_mut(|e| e.retain(|&k| k != key));

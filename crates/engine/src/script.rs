@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+
 use crate::backtrack::Steps;
 use crate::conf::OpOf;
 use crate::conf::kind::{Kind, Plain};
@@ -324,7 +326,8 @@ pub struct Asked {
     pub https: bool,
     pub server_name: String,
     pub server_port: u16,
-    pub vars: Vec<(String, Value)>,
+    pub vars: RefCell<Vec<(String, Value)>>,
+    pub maps: RefCell<Vec<(*const crate::map::Map, Value)>>,
     pub document_root: Option<String>,
     pub nginx_version: String,
     pub internal: bool,
@@ -342,8 +345,36 @@ impl Asked {
         self.target.get(self.args_at()? + 1..).filter(|a| !a.is_empty() || self.unparsed.is_some())
     }
 
-    fn set(&self, name: &str) -> Option<&Value> {
-        self.vars.iter().rfind(|v| v.0 == name).map(|v| &v.1)
+    fn set(&self, name: &str) -> Option<Value> {
+        self.vars.borrow().iter().rfind(|v| v.0 == name).map(|v| v.1.clone())
+    }
+
+    fn put(&self, name: &str, value: Value) {
+        let mut vars = self.vars.borrow_mut();
+        vars.retain(|v| v.0 != name);
+        vars.push((name.to_string(), value));
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+
+    fn mapped(&self, map: &crate::map::Map) -> Value {
+        let key = std::ptr::from_ref(map);
+        if let Some(kept) = self.maps.borrow().iter().find(|m| m.0 == key && !map.volatile) { return kept.1.clone() }
+        let (value, captures) = crate::map::evaluated(map, self, &Steps::default());
+        if !captures.is_empty() {
+            self.forget_captures();
+            captures.into_iter().for_each(|(name, value)| self.put(&name, Value::Known(bytes(&value))));
+        }
+        let mut maps = self.maps.borrow_mut();
+        maps.retain(|m| m.0 != key);
+        maps.push((key, value.clone()));
+        value
+    }
+
+    fn forget_captures(&self) {
+        self.vars.borrow_mut().retain(|v| !v.0.bytes().all(|c| c.is_ascii_digit()));
     }
 }
 
@@ -367,15 +398,18 @@ impl Values for Asked {
             Var::Cookie(name) => found(cookie(&self.headers, name)),
             Var::Scheme => known(if self.https { "https" } else { "http" }),
             Var::Https => known(if self.https { "on" } else { "" }),
+            Var::Http2 => known(if !self.line.ends_with(" HTTP/2.0") { "" } else if self.https { "h2" } else { "h2c" }),
+            Var::RemoteUser => self.header("authorization").and_then(crate::vars::credentials).map_or(Value::NotFound, |(user, _)| Value::Known(user)),
+            Var::ContentLength => found(self.header("content-length").filter(|_| self.header("transfer-encoding").is_none()).map(str::to_string)),
             Var::ServerName => known(&self.server_name),
             Var::ServerPort => known(&if self.server_port == 0 { String::new() } else { self.server_port.to_string() }),
-            Var::Capture(name) => self.set(name).cloned().unwrap_or(Value::NotFound),
-            Var::User(name) => self.set(name).cloned().unwrap_or(Value::NotFound),
-            Var::Set(name, var) => self.set(name).cloned().unwrap_or_else(|| self.value(var)),
+            Var::Capture(name) => self.set(name).unwrap_or(Value::NotFound),
+            Var::User(name) => self.set(name).unwrap_or(Value::NotFound),
+            Var::Set(name, var) => self.set(name).unwrap_or_else(|| self.value(var)),
             Var::DocumentRoot => self.document_root.as_deref().map_or(Value::Unknown, known),
             Var::NginxVersion => known(&self.nginx_version),
             Var::Unprovided(_) => Value::NotFound,
-            Var::Map(slot) => slot.0.get().map_or(Value::Unknown, |map| crate::map::evaluate(map, self, &Steps::default())),
+            Var::Map(slot) => slot.0.get().map_or(Value::Unknown, |map| self.mapped(map)),
             Var::Split(slot) => slot.0.get().map_or(Value::Unknown, |split| crate::split::evaluate(split, self)),
             Var::Geo(geo) => crate::geo::evaluate(geo, self),
             _ => Value::Unknown,
@@ -386,8 +420,7 @@ impl Values for Asked {
 impl Env for Asked {
 
     fn set_var(&mut self, name: &str, value: Value) {
-        self.vars.retain(|v| v.0 != name);
-        self.vars.push((name.to_string(), value));
+        self.put(name, value);
     }
 
     fn set_captures(&mut self, captures: Vec<(String, Vec<u8>)>) {
@@ -396,7 +429,7 @@ impl Env for Asked {
     }
 
     fn clear_captures(&mut self) {
-        self.vars.retain(|v| !v.0.bytes().all(|c| c.is_ascii_digit()));
+        self.forget_captures();
     }
 
     fn redirect(&mut self, uri: String, target: String) {
@@ -471,6 +504,20 @@ mod tests {
 
     fn rendered(s: &str, env: &Asked) -> Rendered {
         render(&Template::parse(s).unwrap(), env)
+    }
+
+    #[test]
+    fn the_user_the_length_and_http2_are_read_from_the_request() {
+        let text = |line: &str, https: bool, headers: &[(&str, &str)]| {
+            let env = Asked { line: line.into(), https, headers: headers.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect(), ..asked() };
+            rendered("$http2|$remote_user|$content_length", &env).known().map(str::to_string)
+        };
+        assert_eq!(text("GET / HTTP/1.1", true, &[]), Some("||".into()));
+        assert_eq!(text("GET / HTTP/2.0", false, &[("content-length", "05")]), Some("h2c||05".into()));
+        assert_eq!(text("GET / HTTP/2.0", true, &[("authorization", "basic  dXNlcjpwYXNz")]), Some("h2|user|".into()));
+        for bad in ["Basic", "Basic ", "Bearer dXNlcjpwYXNz", "Basic dXNlcg==", "Basic OnBhc3M=", "Basic !"] {
+            assert_eq!(text("GET / HTTP/3.0", true, &[("Authorization", bad)]), Some("||".into()), "{bad}");
+        }
     }
 
     #[test]
@@ -656,7 +703,7 @@ mod tests {
         let script = "rewrite ^(.*) /new?c=1; set $v $1; set $w \"x$1y\";";
         let value = |minor: &str, target: &str| crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find(minor).unwrap()), || {
             let env = ran(script, &target.replace("%20", " "), target).1;
-            (env.set("v").cloned(), env.set("w").cloned())
+            (env.set("v"), env.set("w"))
         });
         let known = |s: &str| Some(Value::Known(bytes(s)));
         assert_eq!(value("1.29", "/a+b"), (known("/a%2"), known("x/a%2B")));
@@ -664,7 +711,7 @@ mod tests {
         assert_eq!(value("1.30", "/a+b"), (known("/a+b"), known("x/a+by")));
         assert_eq!(value("1.31", "/a%20b"), (known("/a b"), known("x/a by")));
         assert_eq!(value("1.29", "/ab"), (known("/ab"), known("x/aby")));
-        let plain = crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find("1.29").unwrap()), || ran("rewrite ^(.*) /new; set $v $1;", "/a+b", "/a+b").1.set("v").cloned());
+        let plain = crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find("1.29").unwrap()), || ran("rewrite ^(.*) /new; set $v $1;", "/a+b", "/a+b").1.set("v"));
         assert_eq!(plain, known("/a+b"));
     }
 }

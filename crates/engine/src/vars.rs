@@ -61,6 +61,13 @@ pub fn var_in(names: &Names, name: &str) -> Result<Var, String> {
     Var::named_in(names, name).map_or_else(|| unknown(names.analyzing, Some(names), name), Ok)
 }
 
+pub fn indexed_in(names: &Names, name: &str) -> Result<Var, String> {
+    match var_in(names, name)? {
+        Var::User(_) if !names.user.iter().any(|u| u == name) => Err(format!("unknown \"{name}\" variable")),
+        var => Ok(var),
+    }
+}
+
 pub fn builtin_in(names: &Names, name: &str) -> bool {
     !matches!(Var::named_in(names, name), None | Some(Var::User(_)))
 }
@@ -273,6 +280,27 @@ impl Template {
     pub fn parse_in(names: &Names, s: &str) -> Result<Template, String> {
         Template::parse_with(s, |name| Var::named_in(names, name).map_or_else(|| unknown(names.analyzing, Some(names), name), Ok))
     }
+}
+
+pub fn credentials(auth: &str) -> Option<(Vec<u8>, Vec<u8>)> {
+    let credentials = auth.get(..6).filter(|s| s.eq_ignore_ascii_case("basic ")).and(auth.get(6..))?.trim_start_matches(' ');
+    let mut decoded = decode_base64(credentials).filter(|_| !credentials.is_empty())?;
+    let colon = decoded.iter().position(|&c| c == b':').filter(|&i| i > 0)?;
+    let password = decoded.split_off(colon + 1);
+    decoded.pop();
+    Some((decoded, password))
+}
+
+pub fn decode_base64(s: &str) -> Option<Vec<u8>> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let digits: Option<Vec<u32>> = s.bytes().take_while(|&c| c != b'=').map(|c| ALPHABET.iter().position(|&a| a == c).map(|p| p as u32)).collect();
+    let digits = digits.filter(|d| d.len() % 4 != 1)?;
+    let mut out = Vec::new();
+    for group in digits.chunks(4) {
+        let n = group.iter().enumerate().fold(0u32, |n, (i, d)| n | d << (18 - 6 * i));
+        out.extend_from_slice(&n.to_be_bytes()[1..group.len()]);
+    }
+    Some(out)
 }
 
 pub fn bytes(s: &str) -> Vec<u8> {

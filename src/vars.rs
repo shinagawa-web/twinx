@@ -9,7 +9,7 @@ use chrono::{DateTime, Local};
 use twinx_engine::pattern::{BytesCaptures, BytesRegex, Captures, Failed, Regex};
 pub use twinx_engine::vars::{bytes, plain, text, Names, Part, Template, Var};
 #[cfg(test)]
-pub use twinx_engine::vars::{add_set, add_user, builtin_in, changeable, nginx_has};
+pub use twinx_engine::vars::{add_set, add_user, builtin_in, changeable, decode_base64, nginx_has};
 
 #[derive(Debug, Default)]
 pub struct Shared {
@@ -483,25 +483,7 @@ fn basic_user(r: &Request) -> Option<String> {
 }
 
 pub fn basic_credentials(r: &Request) -> Option<(Vec<u8>, Vec<u8>)> {
-    let auth = r.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("authorization"))?.1.as_str();
-    let credentials = auth.get(..6).filter(|s| s.eq_ignore_ascii_case("basic ")).and(auth.get(6..))?.trim_start_matches(' ');
-    let mut decoded = decode_base64(credentials).filter(|_| !credentials.is_empty())?;
-    let colon = decoded.iter().position(|&c| c == b':').filter(|&i| i > 0)?;
-    let password = decoded.split_off(colon + 1);
-    decoded.pop();
-    Some((decoded, password))
-}
-
-pub fn decode_base64(s: &str) -> Option<Vec<u8>> {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let digits: Option<Vec<u32>> = s.bytes().take_while(|&c| c != b'=').map(|c| ALPHABET.iter().position(|&a| a == c).map(|p| p as u32)).collect();
-    let digits = digits.filter(|d| d.len() % 4 != 1)?;
-    let mut out = Vec::new();
-    for group in digits.chunks(4) {
-        let n = group.iter().enumerate().fold(0u32, |n, (i, d)| n | d << (18 - 6 * i));
-        out.extend_from_slice(&n.to_be_bytes()[1..group.len()]);
-    }
-    Some(out)
+    twinx_engine::vars::credentials(&r.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("authorization"))?.1)
 }
 
 pub use twinx_engine::template::Escape;
