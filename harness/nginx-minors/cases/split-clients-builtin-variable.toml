@@ -1,0 +1,6 @@
+conf = '''
+events { }
+http {
+    split_clients $remote_addr $uri { * a; }
+}
+'''

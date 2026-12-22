@@ -79,7 +79,8 @@ pub fn changeable(names: &Names, name: &str) -> bool {
 fn kept(var: &Var) -> bool {
     matches!(var, Var::Geo(_) | Var::Geoip(_) | Var::Map(_) | Var::Split(_) | Var::SslProtocol | Var::SslServerName | Var::SslSessionReused | Var::SslClientVerify | Var::SslClientSDn
         | Var::SslSessionId | Var::SslCipher | Var::SslCiphers | Var::SslCurve | Var::SslCurves | Var::SslSigalg | Var::SslClientSigalg
-        | Var::SslAlpnProtocol | Var::SslNone | Var::SslEarlyData | Var::SslClient(_))
+        | Var::SslAlpnProtocol | Var::SslNone | Var::SslEarlyData | Var::SslClient(_)
+        | Var::InvalidReferer | Var::Browser(_) | Var::Msie)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -256,7 +257,17 @@ impl Var {
         let user = || (name.bytes().all(|c| c.is_ascii_digit()) || declared()).then(|| Var::User(name.to_string()));
         let last = names.and_then(|n| n.defined.iter().rfind(|d| d.0 == name)).map(|d| d.1);
         let defines = |kind: &str| last.is_none_or(|l| l == kind);
-        let var = found.or_else(|| known.into_iter().find(|(n, _)| *n == name && (name != "http3" || crate::nginx_version::since("1.25"))).map(|(_, v)| v)).or_else(|| GEOIP.into_iter().find(|v| *v == name).map(Var::Geoip)).or_else(|| names.filter(|_| defines("geo")).and_then(|n| geo::find_in(&n.geos, name)).map(Var::Geo))
+        let own = || names.filter(|n| n.defined.iter().any(|d| d.0 == name)).and_then(|n| {
+            geo::find_in(&n.geos, name).filter(|_| defines("geo")).map(Var::Geo)
+                .or_else(|| map::find_in(&n.maps, name).filter(|_| defines("map")).map(Var::Map))
+                .or_else(|| split::find_in(&n.splits, name).filter(|_| defines("split_clients")).map(Var::Split))
+        });
+        let builtin = || {
+            let since = match name { "http3" => "1.25", "request_port" | "is_request_port" => "1.29", "connection_time" => "1.19", _ => "1.18" };
+            let var = known.into_iter().find(|(n, _)| *n == name && crate::nginx_version::since(since)).map(|(_, v)| v)?;
+            if kept(&var) { own().or(Some(var)) } else { Some(var) }
+        };
+        let var = found.or_else(builtin).or_else(|| GEOIP.into_iter().find(|v| *v == name).map(Var::Geoip)).or_else(|| names.filter(|_| defines("geo")).and_then(|n| geo::find_in(&n.geos, name)).map(Var::Geo))
             .or_else(|| names.filter(|_| defines("map")).and_then(|n| map::find_in(&n.maps, name)).map(Var::Map))
             .or_else(|| names.filter(|_| defines("split_clients")).and_then(|n| split::find_in(&n.splits, name)).map(Var::Split)).or_else(capture).or_else(user).or_else(|| (name == "uid_reset").then_some(Var::UidReset));
         let var = var.map(|v| if (kept(&v) || is_prefixed) && declared() { Var::Set(name.to_string(), Box::new(v)) } else { v });

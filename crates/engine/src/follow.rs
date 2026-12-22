@@ -589,6 +589,14 @@ mod tests {
         assert!(referred(&config, "GET", "/steps/", Some(&steps)).1.iter().any(|s| s.contains("unevaluated")));
     }
 
+    #[test]
+    fn a_set_or_mapped_invalid_referer_replaces_the_value_read_from_the_level() {
+        let config = read("events { }\nhttp {\nmap $uri $msie { default mapped; }\nserver { listen 80;\nlocation /set/ { valid_referers a.example; set $invalid_referer $arg_v; if ($invalid_referer) { return 403; } return 200 [$invalid_referer]; }\nlocation /unset/ { valid_referers a.example; return 200 [$invalid_referer]; }\nlocation /msie/ { return 200 [$msie]; }\n} }");
+        for (target, said) in [("/set/", "return 200 []"), ("/set/?v=0", "return 200 [0]"), ("/set/?v=1", "return 403 "), ("/unset/", "return 200 [1]"), ("/msie/", "return 200 [mapped]")] {
+            assert_eq!(referred(&config, "GET", target, Some("http://x.example/")).0, said, "{target}");
+        }
+    }
+
     fn referred(config: &crate::conf::ReadConfig, method: &str, target: &str, referer: Option<&str>) -> (String, Vec<String>) {
         let headers = referer.map(|r| ("referer".to_string(), r.to_string())).into_iter().collect();
         let mut env = Asked { method: method.into(), uri: target.split('?').next().unwrap().into(), target: target.into(), headers, ..Asked::default() };

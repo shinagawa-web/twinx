@@ -1,0 +1,162 @@
+conf = '''
+events { }
+http {
+    map $arg_m $modern_browser { default "map $arg_m"; }
+    geo $arg_ip $ancient_browser { default geo; 10.0.0.0/8 ten; }
+    split_clients $arg_m $msie { * split; }
+    server {
+        listen 8080;
+        location /set/ { set $invalid_referer x; return 200 "[$invalid_referer]"; }
+        location /if/ { set $invalid_referer x; if ($invalid_referer) { return 403; } return 200 "ok [$invalid_referer]"; }
+        location /same/ { valid_referers a.example; set $invalid_referer $arg_v; if ($invalid_referer) { return 403; } return 200 "ok [$invalid_referer]"; }
+        location /unset/ { valid_referers a.example; return 200 "[$invalid_referer]"; }
+        location /branch/ { valid_referers a.example; if ($arg_v) { set $invalid_referer $arg_v; } return 200 "[$invalid_referer]"; }
+        location /read/ { valid_referers a.example; set $was $invalid_referer; set $invalid_referer x$was; return 200 "[$was] [$invalid_referer]"; }
+        location /moved/ { set $invalid_referer $arg_v; rewrite ^ /unset/ last; }
+        location /upper/ { valid_referers a.example; set $Invalid_Referer X; return 200 "[$invalid_referer]"; }
+        location /browser/ { return 200 "[$modern_browser] [$ancient_browser] [$msie]"; }
+        location /browser/set/ { set $modern_browser a; set $ancient_browser b; set $msie c; return 200 "[$modern_browser] [$ancient_browser] [$msie]"; }
+    }
+}
+'''
+
+[[request]]
+path = "/set/"
+
+[[request]]
+path = "/set/"
+headers = { Referer = "http://a.example/" }
+
+[[request]]
+path = "/set/"
+headers = { Referer = "http://x.example/" }
+
+[[request]]
+path = "/if/"
+
+[[request]]
+path = "/if/"
+headers = { Referer = "http://a.example/" }
+
+[[request]]
+path = "/if/"
+headers = { Referer = "http://x.example/" }
+
+[[request]]
+path = "/same/"
+
+[[request]]
+path = "/same/"
+headers = { Referer = "http://a.example/" }
+
+[[request]]
+path = "/same/"
+headers = { Referer = "http://x.example/" }
+
+[[request]]
+path = "/same/?v=0"
+
+[[request]]
+path = "/same/?v=0"
+headers = { Referer = "http://a.example/" }
+
+[[request]]
+path = "/same/?v=0"
+headers = { Referer = "http://x.example/" }
+
+[[request]]
+path = "/same/?v=1"
+
+[[request]]
+path = "/same/?v=1"
+headers = { Referer = "http://a.example/" }
+
+[[request]]
+path = "/same/?v=1"
+headers = { Referer = "http://x.example/" }
+
+[[request]]
+path = "/unset/"
+
+[[request]]
+path = "/unset/"
+headers = { Referer = "http://a.example/" }
+
+[[request]]
+path = "/unset/"
+headers = { Referer = "http://x.example/" }
+
+[[request]]
+path = "/branch/"
+
+[[request]]
+path = "/branch/"
+headers = { Referer = "http://a.example/" }
+
+[[request]]
+path = "/branch/"
+headers = { Referer = "http://x.example/" }
+
+[[request]]
+path = "/branch/?v=9"
+
+[[request]]
+path = "/branch/?v=9"
+headers = { Referer = "http://a.example/" }
+
+[[request]]
+path = "/branch/?v=9"
+headers = { Referer = "http://x.example/" }
+
+[[request]]
+path = "/read/"
+
+[[request]]
+path = "/read/"
+headers = { Referer = "http://a.example/" }
+
+[[request]]
+path = "/read/"
+headers = { Referer = "http://x.example/" }
+
+[[request]]
+path = "/moved/"
+
+[[request]]
+path = "/moved/"
+headers = { Referer = "http://a.example/" }
+
+[[request]]
+path = "/moved/"
+headers = { Referer = "http://x.example/" }
+
+[[request]]
+path = "/moved/?v=7"
+
+[[request]]
+path = "/moved/?v=7"
+headers = { Referer = "http://a.example/" }
+
+[[request]]
+path = "/moved/?v=7"
+headers = { Referer = "http://x.example/" }
+
+[[request]]
+path = "/upper/"
+
+[[request]]
+path = "/upper/"
+headers = { Referer = "http://a.example/" }
+
+[[request]]
+path = "/upper/"
+headers = { Referer = "http://x.example/" }
+
+[[request]]
+path = "/browser/?m=q&ip=10.0.0.1"
+
+[[request]]
+path = "/browser/?m=q&ip=1.1.1.1"
+
+[[request]]
+path = "/browser/set/"

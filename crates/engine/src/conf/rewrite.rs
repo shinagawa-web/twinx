@@ -17,6 +17,7 @@ pub fn set(b: &Builder<'_>, args: &[String], at: &str) -> Result<ReadOp, String>
     let written = args[0].strip_prefix('$').ok_or_else(|| format!("invalid variable name \"{}\"", args[0]))?;
     if written.is_empty() { return Err("invalid variable name \"$\"".into()); }
     let name = &*crate::template::lowered(written);
+    crate::vars::definable(written, "http")?;
     if crate::vars::builtin_in(names, name) && !crate::vars::changeable(names, name) { return Err(format!("the duplicate \"{written}\" variable")); }
     if matches!(name, "proxy_host" | "proxy_port") {
         let what = format!("\"set\" of the \"${name}\" variable is not implemented by twinx");
@@ -69,6 +70,27 @@ mod tests {
                 let text = format!("events {{ }} http {{ server {{ listen 8080;\n{server}\n}} }}");
                 assert_eq!(error(minor, &text), Some(format!("invalid variable name \"$\" in t.conf:{line}")), "{minor} {server}");
             }
+        }
+    }
+
+    #[test]
+    fn set_takes_the_variables_nginx_lets_a_configuration_change() {
+        let http = |http: &str, server: &str| format!("events {{ }} http {{ {http} server {{ listen 8080; {server} }} }}");
+        let duplicate = |name: &str| Some(format!("the duplicate \"{name}\" variable in t.conf:1"));
+        for minor in ["1.18", "1.24", "1.31"] {
+            for name in ["invalid_referer", "Invalid_Referer", "modern_browser", "ancient_browser", "msie", "http_x_own"] {
+                for server in [format!("set ${name} x;"), format!("valid_referers a.example; location / {{ set ${name} x; }}")] {
+                    assert_eq!(error(minor, &http("", &server)), None, "{minor} {server}");
+                }
+            }
+            for name in ["uri", "http_host", "query_string", "sent_http_location"] {
+                assert_eq!(error(minor, &http("", &format!("set ${name} x;"))), duplicate(name), "{minor} {name}");
+                assert_eq!(error(minor, &http(&format!("split_clients a ${name} {{ * a; }}"), "")), duplicate(name), "{minor} {name}");
+            }
+        }
+        for (name, before, from) in [("connection_time", "1.18", "1.19"), ("request_port", "1.24", "1.31")] {
+            let set = http("", &format!("set ${name} x;"));
+            assert_eq!((error(before, &set), error(from, &set)), (None, duplicate(name)));
         }
     }
 }

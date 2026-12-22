@@ -665,7 +665,7 @@ impl Builder<'_> {
 
     pub fn stream(&mut self, block: &[Directive]) -> Result<Vec<StreamRead>, String> {
         let splits: Vec<&Directive> = block.iter().filter(|d| d.name == "split_clients" && stream_reads(d, STREAM)).collect();
-        let refused_split = || splits.iter().find_map(|d| self.check(d, STREAM).and_then(|()| crate::split::read(d).map(drop)).err());
+        let refused_split = || splits.iter().find_map(|d| self.check(d, STREAM).and_then(|()| crate::split::read(d, "stream").map(drop)).err());
         check_stream_variables(block).map_err(|e| refused_split().or_else(|| stream_log_error(block)).unwrap_or(e))?;
         block.iter().filter(|d| (d.name.starts_with("geoip_") || ["geo", "map", "split_clients"].contains(&d.name.as_str())) && stream_reads(d, STREAM)).try_for_each(|d| self.check(d, STREAM))?;
         let maps: Vec<&Directive> = block.iter().filter(|d| d.name == "map" && stream_reads(d, STREAM)).collect();
@@ -702,7 +702,7 @@ impl Builder<'_> {
             if last(d) { parsed.1.push((name, source, geo)) }
         }
         for d in splits {
-            let (name, parts) = crate::split::read(d)?;
+            let (name, parts) = crate::split::read(d, "stream")?;
             match crate::piece::template_with(&d.args[0], &self.stream_maps) {
                 Ok(source) => if last(d) { parsed.2.push((name, source, parts)) },
                 Err(n) => self.unimplemented_stream(&d.at, format!("the value of ${n} is not known: twinx does not provide it"))?,
