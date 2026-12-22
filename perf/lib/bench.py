@@ -872,7 +872,9 @@ def main():
                                     "cycles:u,cycles:k,instructions:u,instructions:k,context-switches,cpu-migrations,cache-misses,task-clock",
                                     "-p", ",".join(str(p) for p in s.pids())])
         time.sleep(0.3)
+        accepts = upstream_accepts(BACKEND)
         r = load(s.port, q, 5, load_cpu)
+        r["upstream_connections"] = upstream_accepts(BACKEND) - accepts - 1
         counted.send_signal(signal.SIGINT)
         counted.wait()
         json.dump(r, open(f"{profiles}/{name}-stat-load.json", "w"), indent=1)

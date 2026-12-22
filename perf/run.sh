@@ -149,7 +149,7 @@ caps=(); for a in "$@"; do [ "$a" != --profile ] || caps=(--cap-add PERFMON); do
 # descriptors, local ports and, up to v0.3.0, a thread per connection.
 exec docker run --rm --network none --user "$(id -u):$(id -g)" --cap-drop ALL "${caps[@]}" --security-opt no-new-privileges \
   --memory 4g --pids-limit 32768 --ulimit nofile=65536:65536 \
-  --sysctl net.ipv4.ip_local_port_range="1024 65535" --sysctl net.ipv4.tcp_tw_reuse=1 \
+  --sysctl net.ipv4.ip_local_port_range="1024 65535" --sysctl net.ipv4.ip_local_reserved_ports="8000-8500" --sysctl net.ipv4.tcp_tw_reuse=1 \
   --tmpfs /work:rw,exec,size=2g \
   -v "$PWD/$binary:/twinx/twinx:ro" -v "$PWD/$work/out:/results" -v "$PWD/$work/kept:/kept:ro" \
   "$image" python3 /perf/bench.py --twinx /twinx/twinx \
