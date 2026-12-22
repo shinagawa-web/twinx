@@ -18,11 +18,12 @@ SCENARIOS = [
     {"feature": "configuration", "name": "one of 200 locations", "path": "/loc150/x",
      "server": " ".join(f'location /loc{i}/ {{ return 200 "ok {i}\\n"; }}' for i in range(200)),
      "expect": {"status": 200, "length": len("ok 150\n")}},
-    {"feature": "configuration", "name": "one of 200 server names", "path": "/", "headers": ["Host: s150.test"],
+    {"feature": "configuration", "name": "one of 1000 server names", "path": "/", "headers": ["Host: s750.test"],
      "server": 'return 200 "ok\\n";',
+     "before": "server_names_hash_max_size 4096;",
      "http": " ".join(f'server {{ listen 127.0.0.1:@port@; server_name s{i}.test; return 200 "ok {i}\\n"; }}'
-                      for i in range(200)),
-     "expect": {"status": 200, "length": len("ok 150\n")}},
+                      for i in range(1000)),
+     "expect": {"status": 200, "length": len("ok 750\n")}},
     {"feature": "logging", "name": "return, access_log on", "path": "/return",
      "server": "access_log @prefix@/logs/access.log; " + RETURN, "log": "logs/access.log", "expect": OK},
 ]

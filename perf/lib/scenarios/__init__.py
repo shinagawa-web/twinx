@@ -13,7 +13,8 @@ kind      "load": requests are made as fast as they are answered, with tool:
               Connection: close on every request (close), headers, and post (64 KB) or
               chunked (1 MB POSTs, in chunks).
             "h2load" with streams at once on each connection, headers, and post; literal
-              has every header sent in full, and h3 is over HTTP/3, for "first" too.
+              has every header sent in full, requests is how many each connection makes before
+              h2load is run again with new ones, and h3 is over HTTP/3, for "first" too.
             "s_time", openssl's, a process on each load CPU that makes connections one
               after another, and a request on each: resumed or not, with a client's cert
               (its name in /work) or not.

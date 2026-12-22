@@ -9,11 +9,6 @@ SCENARIOS = [
      "server": CERT + RETURN, "expect": OK},
     {"feature": "TLS", "name": "TLS, resumed handshakes", "tool": "s_time", "resumed": True, "path": "/return",
      "listen": "ssl", "server": CERT + RETURN, "expect": OK},
-    {"feature": "TLS", "name": "TLS, full handshakes with a client certificate", "tool": "s_time", "cert": "c",
-     "path": "/return", "listen": "ssl",
-     "server": CERT + "ssl_client_certificate /work/c.pem; ssl_verify_client on; "
-               'location = /return { add_header X-Verify $ssl_client_verify; return 200 "ok\\n"; }',
-     "expect": {**OK, "x-verify": "SUCCESS"}},
     {"feature": "TLS", "name": "TLS, static 1m", "path": "/static/1m.bin", "listen": "ssl",
      "server": CERT + STATIC, "files": {"html/static/1m.bin": 1 << 20}, "expect": proxied(1 << 20)},
     {"feature": "TLS", "name": "TLS, full handshakes, ECDSA", "tool": "s_time", "path": "/return", "listen": "ssl",

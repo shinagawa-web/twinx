@@ -10,7 +10,8 @@ RETURN = 'location = /return { return 200 "ok\\n"; }'
 OK = {"status": 200, "length": 3, "connection": "keep-alive"}
 STATIC = "root @prefix@/html; location /static/ { }"
 CERT = "ssl_certificate /work/c.pem; ssl_certificate_key /work/k.pem; "
-H2 = CERT + "http2 on; keepalive_requests 1000000000; "
+H2 = CERT + "http2 on; "
+UNLIMITED = "keepalive_requests 1000000000; "
 OK2 = {"status": 200, "length": 3, "version": "2"}
 EC = "ssl_certificate /work/ec.pem; ssl_certificate_key /work/ec.key; "
 HEADERS = [f"{k}: {v}" for k, v in (

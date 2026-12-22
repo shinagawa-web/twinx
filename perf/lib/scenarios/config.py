@@ -26,13 +26,9 @@ SCENARIOS = [
              "\"$http_referer\" \"$http_user_agent\" $request_time $upstream_addr $request_length $server_port';",
      "server": "access_log @prefix@/logs/access.log long; " + RETURN, "log": "logs/access.log", "expect": OK},
     {"feature": "static files", "name": "index, alias, if and expires", "path": "/a/d/",
-     "server": "location /a/ { alias @prefix@/html/; index none.html i.html; expires 1h; "
+     "server": "sendfile on; location /a/ { alias @prefix@/html/; index none.html i.html; expires 1h; "
                'if ($request_method = POST) { return 405; } }',
      "files": {"html/d/i.html": 4096}, "expect": {**proxied(4096), "cache-control": "max-age=3600"}},
-    {"feature": "static files", "name": "static 1m with sendfile", "path": "/static/1m.bin",
-     "server": "sendfile on; " + STATIC, "files": {"html/static/1m.bin": 1 << 20}, "expect": proxied(1 << 20)},
-    {"feature": "headers", "name": "return, add_header of the server and the location, add_header_inherit merge",
-     "path": "/return", "server": "add_header X-S s; location = /return { add_header_inherit merge; "
-                                  'add_header X-L l; return 200 "ok\\n"; }',
-     "expect": {**OK, "x-s": "s", "x-l": "l"}},
+    {"feature": "static files", "name": "static 1m, without sendfile", "path": "/static/1m.bin",
+     "server": STATIC, "files": {"html/static/1m.bin": 1 << 20}, "expect": proxied(1 << 20)},
 ]

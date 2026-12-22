@@ -4,7 +4,7 @@ ORDER = 100
 
 SCENARIOS = [
     *[{"feature": "slow clients", "kind": "memory", "client": "readers", "count": 50, **s} for s in (
-        {"name": "static 10m, 50 slow readers", "path": "/static/10m.bin", "server": STATIC,
+        {"name": "static 10m, 50 slow readers", "path": "/static/10m.bin", "server": "sendfile on; " + STATIC,
          "files": {"html/static/10m.bin": 10 << 20}, "expect": proxied(10 << 20)},
         {"name": "proxied 10m, 50 slow readers", "path": "/10m.bin",
          "http": f"upstream backend {{ server 127.0.0.1:{BACKEND}; }}",

@@ -17,7 +17,7 @@ def fastcgi(more=""):
 ORDER = 110
 
 SCENARIOS = [
-    {"feature": "gRPC", "name": "grpc_pass, unary, 8 streams on each of 8 connections", "tool": "h2load",
+    {"feature": "gRPC, without a limit of requests on a connection", "name": "grpc_pass, unary, 8 streams on each of 8 connections", "tool": "h2load",
      "connections": 8, "streams": 8, "post": True, "body": MESSAGE, "path": "/helloworld.Greeter/SayHello",
      "headers": ["Content-Type: application/grpc", "TE: trailers"], "listen": "ssl", **BACKEND,
      "http": f"upstream greeter {{ server 127.0.0.1:{GRPC}; keepalive 64; }}",

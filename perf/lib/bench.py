@@ -476,9 +476,31 @@ def wrk(port, q, seconds, load_cpu):
 
 
 def h2load(port, q, seconds, load_cpu):
+    """h2load for some seconds, or, with requests, again and again for as long: it does not
+    connect again when the server closes a connection."""
+    if not q.get("requests"):
+        return h2load_once(port, q, seconds, load_cpu)
+    runs, started = [], time.monotonic()
+    while (took := time.monotonic() - started) < seconds:
+        r = h2load_once(port, q, seconds, load_cpu)
+        if "error" in r:
+            return r
+        runs.append(r)
+    total = {k: sum(r[k] for r in runs) for k in ("requests", "socket_errors", "bad_status")}
+    slowest = [r["max_ms"] for r in runs if "max_ms" in r]
+    return {**total, "rps": round(total["requests"] / took, 1),
+            "mb_per_s": round(sum(r["mb_per_s"] * r["requests"] / r["rps"] for r in runs if r["rps"]) / took, 2),
+            **({"max_ms": max(slowest)} if slowest else {})}
+
+
+def h2load_once(port, q, seconds, load_cpu):
+    """One h2load. It shares requests among its threads first, so each thread gets as many connections."""
     threads = max(1, min(len(load_cpu), q["connections"]))
+    while q.get("requests") and q["connections"] % threads:
+        threads -= 1
     cmd = ["taskset", "-c", cpu_list(load_cpu), "h2load-h3" if q.get("h3") else "h2load", "-t", str(threads), "-c", str(q["connections"]),
-           "-m", str(q["streams"]), "-D", str(seconds)]
+           "-m", str(q["streams"])]
+    cmd += ["-n", str(q["requests"] * q["connections"])] if q.get("requests") else ["-D", str(seconds)]
     if q.get("h3"):
         cmd += ["--h3"]
     if q.get("post"):

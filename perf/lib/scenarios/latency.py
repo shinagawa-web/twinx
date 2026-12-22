@@ -1,4 +1,4 @@
-from .shared import CERT, H2, OK, OK2, RETURN, SLOW_UPSTREAM, STATIC, TEXT, proxied
+from .shared import CERT, H2, OK, OK2, RETURN, SLOW_UPSTREAM, STATIC, TEXT, UNLIMITED, proxied
 
 ORDER = 90
 
@@ -27,7 +27,7 @@ SCENARIOS = [
      "expect": {"status": 200, "length": 100}},
     {"feature": "growth", "name": "return, a new connection per request, for 40 s", "path": "/return", "close": True,
      "seconds": 40, "rounds": 1, "server": RETURN, "expect": {**OK, "connection": "close"}},
-    {"feature": "growth", "name": "HTTP/2, 32 streams on each of 8 connections, for 40 s", "tool": "h2load",
+    {"feature": "growth, without a limit of requests on a connection", "name": "HTTP/2, 32 streams on each of 8 connections, for 40 s", "tool": "h2load",
      "connections": 8, "streams": 32, "path": "/return", "listen": "ssl", "seconds": 40, "rounds": 1,
-     "server": H2 + RETURN, "expect": OK2},
+     "server": H2 + UNLIMITED + RETURN, "expect": OK2},
 ]
