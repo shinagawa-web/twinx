@@ -496,27 +496,34 @@ def h2load(port, q, seconds, load_cpu):
     connect again when the server closes a connection."""
     if not q.get("requests"):
         return h2load_once(port, q, seconds, load_cpu)
+    log = f"{WORK}/h2load.log"
+    if os.path.exists(log):
+        os.remove(log)
     runs, started = [], time.monotonic()
     while (took := time.monotonic() - started) < seconds:
-        r = h2load_once(port, q, seconds, load_cpu)
+        r = h2load_once(port, q, seconds, load_cpu, log)
         if "error" in r:
             return r
         runs.append(r)
     total = {k: sum(r[k] for r in runs) for k in ("requests", "socket_errors", "bad_status")}
-    slowest = [r["max_ms"] for r in runs if "max_ms" in r]
+    with open(log) as f:
+        times = sorted(int(us) for _, status, us in map(str.split, f) if status != "-1")
     return {**total, "rps": round(total["requests"] / took, 1),
             "mb_per_s": round(sum(r["mb_per_s"] * r["requests"] / r["rps"] for r in runs if r["rps"]) / took, 2),
-            **({"max_ms": max(slowest)} if slowest else {})}
+            **({"p50_ms": times[len(times) // 2] / 1000, "p99_ms": times[int(len(times) * .99)] / 1000,
+                "max_ms": times[-1] / 1000} if times else {})}
 
 
-def h2load_once(port, q, seconds, load_cpu):
+def h2load_once(port, q, seconds, load_cpu, log=None):
     """One h2load. It shares requests among its threads first, so each thread gets as many connections."""
     threads = max(1, min(len(load_cpu), q["connections"]))
     while q.get("requests") and q["connections"] % threads:
         threads -= 1
-    cmd = ["taskset", "-c", cpu_list(load_cpu), "h2load-h3" if q.get("h3") else "h2load", "-t", str(threads), "-c", str(q["connections"]),
+    cmd = ["taskset", "-c", cpu_list(load_cpu), "h2load", "-t", str(threads), "-c", str(q["connections"]),
            "-m", str(q["streams"])]
     cmd += ["-n", str(q["requests"] * q["connections"])] if q.get("requests") else ["-D", str(seconds)]
+    if log:
+        cmd += [f"--log-file={log}"]
     if q.get("h3"):
         cmd += ["--h3"]
     if q.get("post"):
@@ -533,17 +540,17 @@ def h2load_once(port, q, seconds, load_cpu):
     finished = re.search(r"finished in [\d.]+\w+, ([\d.]+) req/s, ([\d.]+)([KMG]?)B/s", out)
     counts = re.search(r"requests: .*?(\d+) done, (\d+) succeeded, (\d+) failed, (\d+) errored, (\d+) timeout", out)
     codes = re.search(r"status codes: (\d+) 2xx, (\d+) 3xx, (\d+) 4xx, (\d+) 5xx", out)
-    slowest = re.search(r"time for request:\s+\S+\s+([\d.]+)(us|ms|s)", out)
+    protocol = re.search(r"^Application protocol: (\S+)", out, re.M)
     if not (finished and counts and codes):
         return {"error": "h2load printed no result: " + out.strip()[-300:]}
+    if not protocol or not protocol[1].startswith("h3" if q.get("h3") else "h2"):
+        return {"error": f"h2load spoke {protocol[1] if protocol else 'no known protocol'}"}
     done, _, failed, errored, timeouts = (int(x) for x in counts.groups())
     bad = sum(int(x) for x in codes.groups()[1:])
     r = {"requests": done, "rps": float(finished[1]),
          "mb_per_s": round(float(finished[2]) * {"": 1, "K": 1 << 10, "M": 1 << 20, "G": 1 << 30}[finished[3]] / 1e6, 2),
          # failed counts bad statuses as well as errors.
          "socket_errors": max(0, failed - bad) if failed >= errored else errored, "bad_status": bad}
-    if slowest:
-        r["max_ms"] = round(float(slowest[1]) * {"us": 1e-3, "ms": 1, "s": 1e3}[slowest[2]], 3)
     spread = re.search(r"^request\s*:" + r"\s+([\d.]+)(us|ms|s)" * 5, out, re.M)
     if spread:
         ms = [round(float(n) * {"us": 1e-3, "ms": 1, "s": 1e3}[unit], 3) for n, unit in zip(spread.groups()[::2], spread.groups()[1::2])]

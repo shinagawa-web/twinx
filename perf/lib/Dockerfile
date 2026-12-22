@@ -9,12 +9,12 @@ RUN mkdir /src && cd /src \
  && tar xf nghttp2.tar.xz --strip-components=1 \
  && ./configure -q --enable-app --enable-http3 --disable-shared CFLAGS=-O2 CXXFLAGS=-O2 \
  && make -s -j"$(nproc)" -C lib && make -s -j"$(nproc)" -C third-party liburlparse.la libllhttp.la && make -s -j"$(nproc)" -C src h2load \
- && install -s src/h2load /usr/local/bin/h2load-h3
+ && install -s src/h2load /usr/local/bin/h2load
 
 FROM nginx@sha256:42c68eab6f7e22611786a9fe1d1c019e275c50185bd54b8f75dc2b9184322703
-RUN apt-get update && apt-get install -y --no-install-recommends python3 wrk nghttp2-client openssl curl iproute2 linux-perf binutils && rm -rf /var/lib/apt/lists/*
-COPY --from=h2load /usr/local/bin/h2load-h3 /usr/local/bin/
-RUN h2load-h3 --help | grep -q -- --h3 && curl -V | grep -q HTTP3 && nginx -V 2>&1 | grep -q http_v3_module
+RUN apt-get update && apt-get install -y --no-install-recommends python3 wrk libev4t64 openssl curl iproute2 linux-perf binutils && rm -rf /var/lib/apt/lists/*
+COPY --from=h2load /usr/local/bin/h2load /usr/local/bin/
+RUN h2load --help | grep -q -- --h3 && curl -V | grep -q HTTP3 && nginx -V 2>&1 | grep -q http_v3_module
 ENV PYTHONDONTWRITEBYTECODE=1
 COPY bench.py certs.py clients.py slow_upstream.py app_backends.py dns.py peers.py site_app.py udp.py websocket.py report.lua post.lua chunked.lua proxy_protocol.lua /perf/
 COPY scenarios /perf/scenarios/
