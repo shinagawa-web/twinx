@@ -1,0 +1,20 @@
+conf = '''
+events { }
+stream {
+    geo $address $by_map {
+        default no;
+        10.0.0.0/8 ten;
+    }
+    map $remote_port $address {
+        ~(?<ip>.*) 10.0.0.1;
+    }
+    geo $ip $by_capture {
+        default no;
+        10.0.0.0/8 ten;
+    }
+    server {
+        listen 8080;
+        return "$by_map $by_capture";
+    }
+}
+'''

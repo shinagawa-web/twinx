@@ -113,14 +113,16 @@ impl Builder<'_> {
         self.geoip = Some(geoip?);
         let defined = block.iter().filter_map(|d| match d.name.as_str() { "geo" => d.args.last(), "map" | "split_clients" => d.args.get(1), _ => None }.and_then(|a| a.strip_prefix('$')).map(|n| (n.to_ascii_lowercase(), if d.name == "geo" { "geo" } else if d.name == "map" { "map" } else { "split_clients" })));
         self.names.defined = defined.collect();
+        let mut geos = Vec::new();
         for d in block.iter().filter(|d| d.name == "geo") {
-            let (name, geo) = crate::geo::parse_in(&self.names, &d.args, d.block.as_deref().unwrap_or_default(), &d.at, false, &mut self.obsolete)?;
-            crate::geo::declare(&mut self.names.geos, name, geo);
+            let (name, geo) = crate::geo::parse_in(&d.args, d.block.as_deref().unwrap_or_default(), &d.at, false, &mut self.obsolete)?;
+            geos.push((d, crate::geo::declare(&mut self.names.geos, name, geo)));
         }
         declare(block, &mut self.set, &mut self.names);
         let splits = crate::split::declare(&mut self.names, block)?;
         crate::map::declare(&mut self.names, block)?;
         crate::split::define(&self.names, splits)?;
+        geos.into_iter().try_for_each(|(d, geo)| crate::geo::define(&self.names, &geo, &d.args, &d.at))?;
         let mut learned: Vec<(String, String)> = Vec::new();
         for (name, args, at) in stickies {
             let Some(up) = self.upstreams.get_mut(&name) else { continue };

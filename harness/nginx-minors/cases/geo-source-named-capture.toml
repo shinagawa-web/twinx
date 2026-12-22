@@ -1,0 +1,35 @@
+conf = '''
+events { }
+http {
+    geo $ip $net {
+        default no;
+        10.0.0.0/8 ten;
+    }
+    geo $1 $numbered {
+        default no;
+        10.0.0.0/8 ten;
+    }
+    server {
+        listen 8080;
+        location ~ ^/n/(?<ip>.*)$ {
+            return 200 "$net";
+        }
+        location / {
+            set $1 10.0.0.1;
+            return 200 "$net $numbered";
+        }
+    }
+}
+'''
+
+[[request]]
+path = "/n/10.0.0.1"
+
+[[request]]
+path = "/n/192.168.0.1"
+
+[[request]]
+path = "/n/x"
+
+[[request]]
+path = "/"

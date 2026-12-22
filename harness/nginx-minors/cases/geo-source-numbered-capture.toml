@@ -1,0 +1,15 @@
+conf = '''
+events { }
+http {
+    geo $1 $net {
+        default no;
+        10.0.0.0/8 ten;
+    }
+    server {
+        listen 8080;
+        location ~ ^/(.*)$ {
+            return 200 $net;
+        }
+    }
+}
+'''

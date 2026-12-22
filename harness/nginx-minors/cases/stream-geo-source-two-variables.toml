@@ -1,0 +1,13 @@
+conf = '''
+events { }
+stream {
+    geo $remote_addr$remote_port $net {
+        default no;
+        10.0.0.0/8 ten;
+    }
+    server {
+        listen 8080;
+        return $net;
+    }
+}
+'''

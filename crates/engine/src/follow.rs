@@ -7,7 +7,6 @@ use crate::index::Target;
 use crate::location::{ErrorPageTarget, Fallback, error_page_for, error_page_status, error_page_target};
 use crate::pattern::Failed;
 use crate::route;
-use crate::map::Map;
 use crate::script::{At, Env, Script, Scripted, Stop, Value, run};
 use crate::vars::{Part, Template, Var, bytes, text};
 
@@ -407,9 +406,9 @@ fn tried<K: Kind>(level: &LevelOf<K>, env: &mut impl Env, going: &mut Going, sai
     }
     going.tried = true;
     let head = format!("try_files {} {} ->", tf.at, tf.written);
-    let mut maps = Vec::new();
+    let mut read = Vec::new();
     for (t, wants_dir) in &tf.files {
-        let (opened, _) = name(t, level, env, &mut maps);
+        let (opened, _) = name(t, level, env, &mut read);
         let dir = crate::try_files::dir(level, |t| crate::script::render(t, env).text);
         let path = format!("{}{opened}", dir.display());
         if env.tested(&path, 'e') == Some(true) && env.tested(&path, 'd') == Some(*wants_dir) {
@@ -432,27 +431,28 @@ fn tried<K: Kind>(level: &LevelOf<K>, env: &mut impl Env, going: &mut Going, sai
             Tried::Status(*code)
         }
         Fallback::Uri(t) => {
-            let (_, uri) = name(t, level, env, &mut maps);
+            let (_, uri) = name(t, level, env, &mut read);
             Tried::Uri(format!("{head} {uri} (fallback)"), uri)
         }
     })
 }
 
-type Maps = Vec<(*const Map, Value)>;
+type Volatile = Vec<(*const (), Value)>;
 
-fn name<K: Kind>(t: &Template, level: &LevelOf<K>, env: &impl Env, maps: &mut Maps) -> (String, String) {
-    let measured = bytes(&evaluated(t, env, maps, true)).len();
-    let name = evaluated(t, env, maps, false);
+fn name<K: Kind>(t: &Template, level: &LevelOf<K>, env: &impl Env, read: &mut Volatile) -> (String, String) {
+    let measured = bytes(&evaluated(t, env, read, true)).len();
+    let name = evaluated(t, env, read, false);
     let alias = level.alias.as_ref().and(level.alias_len).filter(|_| t.0.iter().any(|p| matches!(p, Part::Var(_))));
     crate::try_files::unaliased(&name, measured, alias, &env.uri())
 }
 
-fn evaluated(t: &Template, env: &impl Env, maps: &mut Maps, flush: bool) -> String {
+fn evaluated(t: &Template, env: &impl Env, read: &mut Volatile, flush: bool) -> String {
     let mut out = String::new();
     for part in &t.0 {
         let value = match part {
             Part::Text(s) => { out.push_str(s); continue }
-            Part::Var(var @ Var::Map(slot)) => slot.0.get().map_or(Value::Unknown, |map| mapped(var, map, env, maps, flush)),
+            Part::Var(var @ Var::Map(slot)) if let Some(map) = slot.0.get().filter(|m| m.volatile) => volatile(var, std::ptr::from_ref(map).cast(), env, read, flush),
+            Part::Var(var @ Var::Geo(geo)) if geo.volatile => volatile(var, std::sync::Arc::as_ptr(geo).cast(), env, read, flush),
             Part::Var(var) => env.value(var),
         };
         if let Value::Known(b) = value { out.push_str(&text(&b)) }
@@ -460,13 +460,11 @@ fn evaluated(t: &Template, env: &impl Env, maps: &mut Maps, flush: bool) -> Stri
     out
 }
 
-fn mapped(var: &Var, map: &Map, env: &impl Env, maps: &mut Maps, flush: bool) -> Value {
-    if !map.volatile { return env.value(var) }
-    let key = std::ptr::from_ref(map);
-    if flush { maps.retain(|m| m.0 != key) }
-    if let Some(m) = maps.iter().find(|m| m.0 == key) { return m.1.clone() }
+fn volatile(var: &Var, key: *const (), env: &impl Env, read: &mut Volatile, flush: bool) -> Value {
+    if flush { read.retain(|r| r.0 != key) }
+    if let Some(r) = read.iter().find(|r| r.0 == key) { return r.1.clone() }
     let value = env.value(var);
-    maps.push((key, value.clone()));
+    read.push((key, value.clone()));
     value
 }
 
@@ -838,6 +836,18 @@ mod tests {
         assert_eq!(at("1.31", conf, "/l/file", &files), "location /l/");
         assert_eq!(at("1.31", conf, "/m/abcdef", &files), "return 200 /fb/abcdef");
         assert_eq!(at("1.31", conf, "/s/abcdef", &files), "return 200 /fb/abcdef");
+    }
+
+    #[test]
+    fn a_volatile_geo_keeps_the_value_read_while_measuring_a_try_files_name() {
+        let answer = |volatile: &str| {
+            crate::nginx_version::with(crate::nginx_version::NginxVersion::find("1.31").ok(), || {
+                let http = format!("map $uri $grow {{ ~^/./(.*)$ \"\"; }} map $1 $ip {{ {volatile} abcdef 10.0.0.1; }} geo $ip $g {{ {volatile} default no; 10.0.0.0/8 ten; }}");
+                let main = format!("events {{ }}\nhttp {{\n{http}\nserver {{ listen 80; location /s/ {{ root /w; try_files /none /fb/$g$grow; }} location /fb/ {{ return 200 $uri; }} }}\n}}");
+                followed_in(&read(&main), "/s/abcdef", Some(&[])).0
+            })
+        };
+        assert_eq!([answer("volatile;"), answer("")], ["return 200 /fb/no", "return 200 /fb/no"]);
     }
 
     #[test]

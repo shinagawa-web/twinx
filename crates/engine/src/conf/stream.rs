@@ -97,7 +97,7 @@ fn stream_used<'a>(block: &'a [Directive], out: &mut Vec<(&'a str, &'a str)>) ->
             "proxy_ssl_certificate" | "proxy_ssl_certificate_key" if crate::nginx_version::since("1.21") => a.first().into_iter().map(String::as_str).collect(),
             "proxy_bind" => a.first().filter(|v| *v != "off").into_iter().map(String::as_str).collect(),
             "geo" if a.len() == 2 => {
-                if let Some(name) = a[0].strip_prefix('$') { out.push((name, &d.at)); }
+                if let Some(name) = a[0].strip_prefix('$').filter(|n| !n.is_empty()) { out.push((name, &d.at)); }
                 Vec::new()
             }
             "access_log" if a.first().is_some_and(|p| p != "off") => {
@@ -690,7 +690,7 @@ impl Builder<'_> {
         let definers: Vec<&Directive> = block.iter().filter(|d| ["geo", "map", "split_clients"].contains(&d.name.as_str()) && stream_reads(d, STREAM)).collect();
         let last = |d: &Directive| defined(d).is_none_or(|n| definers.iter().rfind(|e| defined(e).as_deref() == Some(n.as_str())).is_none_or(|e| std::ptr::eq(*e, d)));
         for d in geos {
-            let (name, geo) = crate::geo::parse_in(&self.names, &d.args[d.args.len() - 1..], d.block.as_deref().unwrap_or_default(), &d.at, true, &mut self.obsolete)?;
+            let (name, geo) = crate::geo::parse_in(&d.args, d.block.as_deref().unwrap_or_default(), &d.at, true, &mut self.obsolete)?;
             let source = match d.args.len() {
                 2 => match crate::piece::template_with(&d.args[0], &self.stream_maps) {
                     Ok(pieces) => Some(pieces),

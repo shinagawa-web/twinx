@@ -1,0 +1,44 @@
+conf = '''
+events { }
+http {
+    geo $address $by_map {
+        default no;
+        10.0.0.0/8 ten;
+    }
+    map $arg_a $address {
+        a 10.0.0.1;
+        default $arg_a;
+    }
+    geo $Inner $by_geo {
+        default no;
+        10.0.0.0/8 ten;
+    }
+    geo $arg_a $inner {
+        default none;
+        192.168.0.0/16 10.0.0.1;
+    }
+    geo $picked $by_split {
+        default no;
+        10.0.0.0/8 ten;
+    }
+    split_clients $uri $picked {
+        * 10.0.0.1;
+    }
+    server {
+        listen 8080;
+        return 200 "$by_map $by_geo $by_split";
+    }
+}
+'''
+
+[[request]]
+path = "/?a=a"
+
+[[request]]
+path = "/?a=10.0.0.2"
+
+[[request]]
+path = "/?a=192.168.0.1"
+
+[[request]]
+path = "/"

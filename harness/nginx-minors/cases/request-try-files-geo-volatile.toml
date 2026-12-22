@@ -1,0 +1,47 @@
+conf = '''
+events { }
+http {
+    map $uri $grow {
+        ~^/./(.*)$ "";
+    }
+    map $1 $ip {
+        volatile;
+        abcdef 10.0.0.1;
+    }
+    geo $ip $net {
+        volatile;
+        default no;
+        10.0.0.0/8 ten;
+    }
+    server {
+        listen 8080;
+        location /s/ {
+            root /srv/www;
+            try_files /none /fb/$net$grow;
+        }
+        location /m/ {
+            alias /srv/www/;
+            try_files /none /m//fb/$net$grow;
+        }
+        location /t/ {
+            root /srv/www;
+            try_files /none$grow /fb/$net$grow$net;
+        }
+        location /fb/ {
+            return 200 "$uri";
+        }
+    }
+}
+'''
+
+[[request]]
+path = "/s/abcdef"
+
+[[request]]
+path = "/m/abcdef"
+
+[[request]]
+path = "/t/abcdef"
+
+[[request]]
+path = "/s/other"

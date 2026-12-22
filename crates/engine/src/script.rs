@@ -668,6 +668,16 @@ mod tests {
     }
 
     #[test]
+    fn a_geo_reads_a_map_another_geo_or_a_named_capture_defined_after_it() {
+        let answer = |http: &str, script: &str| decided(&http.replace("NETS", "{ default no; 10.0.0.0/8 ten; }"), script, "/?n=10.0.0.1", &[]).1.pop().unwrap();
+        for http in ["geo $m $g NETS map $arg_n $m { 10.0.0.1 10.0.0.2; }", "geo $M $g NETS geo $arg_n $m { 10.0.0.1 10.0.0.2; }", "geo $m $g NETS split_clients $uri $m { * 10.0.0.2; }"] {
+            assert_eq!(answer(http, "return 200 $g;"), "return t:3 200 ten", "{http}");
+        }
+        assert_eq!(answer("geo $ip $g NETS", "if ($arg_n ~ ^(?<ip>.*)$) { return 200 $g; }"), "return t:3 200 ten");
+        assert_eq!(answer("geo $g $g NETS", "return 200 $g;"), "return t:3 200 no");
+    }
+
+    #[test]
     fn geo_from_a_variable_is_evaluated_and_from_the_client_address_is_not() {
         let http = "geo $arg_ip $g_v { default no; 10.0.0.0/8 ten; } geo $arg_ip $g_p { proxy 10.0.0.0/8; default no; 192.168.0.0/16 lan; }";
         let script = "if ($g_v = ten) { return 204; } if ($g_p = lan) { return 403; } return 200 $g_v;";

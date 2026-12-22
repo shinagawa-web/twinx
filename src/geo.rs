@@ -10,8 +10,8 @@ pub fn cached(geo: &Geo, r: &Request, s: &Sent) -> String {
 }
 
 pub fn value(geo: &Geo, r: &Request, s: &Sent) -> String {
-    let found = match &geo.source {
-        Some(t) => ip(&t.render(r, s)),
+    let found = match geo.source() {
+        Some(t) => once(geo, || t.render(r, s)).and_then(|v| ip(&v)),
         None => Some(mapped(r.peer.ip())).filter(|a| !unix().holds(*a)),
     };
     let addr = match found {
@@ -73,7 +73,7 @@ mod tests {
     fn warned(text: &str) -> (Geo, Vec<String>) {
         let block = crate::config::parse(&format!("geo {{\n{text}\n}}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap().remove(0).block.unwrap();
         let mut warnings = Vec::new();
-        let g = parse_in(&crate::vars::Names::default(), &["$g".to_string()], &block, "t:1", false, &mut warnings).unwrap().1;
+        let g = parse_in(&["$g".to_string()], &block, "t:1", false, &mut warnings).unwrap().1;
         (g, warnings)
     }
 

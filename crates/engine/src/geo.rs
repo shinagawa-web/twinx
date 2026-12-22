@@ -1,6 +1,7 @@
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::config::Directive;
 use crate::vars::{Names, Template};
@@ -41,9 +42,24 @@ enum Kind {
     Ranges(Vec<(u128, u128, Arc<str>)>),
 }
 
+#[derive(Default)]
+struct Source(OnceLock<Template>);
+
+impl std::fmt::Debug for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Source")
+    }
+}
+
+impl PartialEq for Source {
+    fn eq(&self, other: &Source) -> bool {
+        std::ptr::eq(self, other) || self.0.get().is_none() && other.0.get().is_none()
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Geo {
-    pub source: Option<Template>,
+    source: Source,
     pub proxies: Vec<Net>,
     pub recursive: bool,
     pub volatile: bool,
@@ -291,15 +307,28 @@ fn delete_range(all: &mut Chunks, (start, end): (u32, u32)) -> bool {
 }
 
 pub fn parse(args: &[String], block: &[Directive], at: &str, stream: bool) -> Result<(String, Geo), String> {
-    parse_in(&Names::default(), args, block, at, stream, &mut Vec::new())
+    let (name, geo) = parse_in(args, block, at, stream, &mut Vec::new())?;
+    define(&Names::default(), &geo, args, at)?;
+    Ok((name, geo))
 }
 
-pub fn parse_in(names: &Names, args: &[String], block: &[Directive], at: &str, stream: bool, warnings: &mut Vec<String>) -> Result<(String, Geo), String> {
+fn variable<'a>(arg: &'a str, at: &str) -> Result<&'a str, String> {
+    arg.strip_prefix('$').filter(|n| !n.is_empty()).ok_or_else(|| format!("invalid variable name \"{arg}\" in {at}"))
+}
+
+pub fn define(names: &Names, geo: &Geo, args: &[String], at: &str) -> Result<(), String> {
+    let [source, _] = args else { return Ok(()) };
+    let var = crate::vars::indexed_in(names, &crate::template::lowered(variable(source, at)?)).map_err(|e| format!("{e} in {at}"))?;
+    let _ = geo.source.0.set(crate::template::Template(vec![crate::vars::Part::Var(var)]));
+    Ok(())
+}
+
+pub fn parse_in(args: &[String], block: &[Directive], at: &str, stream: bool, warnings: &mut Vec<String>) -> Result<(String, Geo), String> {
+    if let [source, _] = args { variable(source, at)?; }
     let name = args.last().and_then(|a| a.strip_prefix('$')).ok_or_else(|| format!("invalid variable name \"{}\" in {at}", args.last().map_or("", |a| a.as_str())))?;
-    let source = args.get(..args.len() - 1).and_then(|a| a.first()).map(|a| Template::parse_in(names, a)).transpose().map_err(|e| format!("{e} in {at}"))?;
     crate::vars::definable(name, if stream { "stream" } else { "http" }).map_err(|e| format!("{e} in {at}"))?;
     let (mut ranges, mut tree) = (false, false);
-    let mut geo = Geo { source, proxies: Vec::new(), recursive: false, volatile: false, default: None, kind: Kind::Nets(Vec::new()) };
+    let mut geo = Geo { source: Source::default(), proxies: Vec::new(), recursive: false, volatile: false, default: None, kind: Kind::Nets(Vec::new()) };
     let (mut nets, mut all) = (Nets::default(), Chunks::new());
     for d in block {
         let at = &d.at;
@@ -358,9 +387,11 @@ pub fn addr(text: &str) -> u128 {
     ip(text).unwrap_or(mapped(IpAddr::V4(Ipv4Addr::BROADCAST)))
 }
 
-pub fn declare(declared: &mut Declared, name: String, geo: Geo) {
+pub fn declare(declared: &mut Declared, name: String, geo: Geo) -> Arc<Geo> {
+    let geo = Arc::new(geo);
     declared.retain(|g| g.0 != name);
-    declared.push((name, Arc::new(geo)));
+    declared.push((name, geo.clone()));
+    geo
 }
 
 pub fn forwarded(addr: u128, xff: &str, proxies: &[Net], recursive: bool) -> u128 {
@@ -384,11 +415,24 @@ pub fn forwarded_from(mut ip: IpAddr, mut xff: &str, proxies: &[Net], recursive:
     found
 }
 
+thread_local! {
+    static EVALUATING: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+pub fn once<T>(geo: &Geo, read: impl FnOnce() -> T) -> Option<T> {
+    let key = std::ptr::from_ref(geo) as usize;
+    if EVALUATING.with_borrow(|e| e.contains(&key)) { return None }
+    EVALUATING.with_borrow_mut(|e| e.push(key));
+    let value = read();
+    EVALUATING.with_borrow_mut(|e| e.retain(|&k| k != key));
+    Some(value)
+}
+
 pub fn evaluate(geo: &Geo, env: &impl crate::script::Values) -> crate::script::Value {
     use crate::script::Value;
-    let Some(source) = &geo.source else { return Value::Unknown };
-    let source = crate::script::render(source, env);
-    let Some(key) = source.known() else { return Value::Unknown };
+    let Some(source) = geo.source() else { return Value::Unknown };
+    let source = once(geo, || crate::script::render(source, env));
+    let Some(key) = source.as_ref().map_or(Some(""), |s| s.known()) else { return Value::Unknown };
     let xff = match env.value(&crate::vars::Var::Http("x-forwarded-for".into())) {
         Value::Known(v) => String::from_utf8_lossy(&v).into_owned(),
         Value::NotFound => String::new(),
@@ -399,6 +443,10 @@ pub fn evaluate(geo: &Geo, env: &impl crate::script::Values) -> crate::script::V
 }
 
 impl Geo {
+    pub fn source(&self) -> Option<&Template> {
+        self.source.0.get()
+    }
+
     pub fn lookup(&self, addr: u128) -> String {
         let found = match &self.kind {
             Kind::Nets(nets) => {
@@ -417,6 +465,29 @@ impl Geo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_geo_source_is_one_known_variable() {
+        let error = |minor: &str, block: String| {
+            let version = crate::nginx_version::NginxVersion::find(minor).unwrap();
+            crate::nginx_version::with(Some(version), || {
+                let main = crate::config::parse(&format!("events {{ }}\n{block}"), std::path::Path::new("t"), &crate::config::tests::Mem(Vec::new())).unwrap();
+                crate::conf::read(&main, std::path::Path::new("/p"), &crate::conf::tests::Literals, None).map_or_else(|r| Some(r.error), |r| r.error.err())
+            })
+        };
+        for minor in ["1.18", "1.31"] {
+            for (source, refused) in [
+                ("$m", None), ("$IP", None), ("$1", Some("unknown \"1\" variable")), ("$nosuch", Some("unknown \"nosuch\" variable")),
+                ("$", Some("invalid variable name \"$\" in t:3")), ("address", Some("invalid variable name \"address\" in t:3")),
+                ("$remote_addr$m", Some("unknown \"remote_addr$m\" variable")),
+            ] {
+                let tables = format!("geo {source} $g {{ default 1; }} map $remote_addr $m {{ ~(?<ip>.*) x; }}");
+                assert_eq!(error(minor, format!("http {{\n{tables} server {{ listen 1; return 200 $g; }} }}")).as_deref(), refused, "{minor} http {source}");
+                assert_eq!(error(minor, format!("stream {{\n{tables} server {{ listen 1; return $g; }} }}")).as_deref(), refused, "{minor} stream {source}");
+            }
+            assert_eq!(error(minor, "http { geo $1 $g { default 1; } server { listen 1; location ~ ^/(.*)$ { return 200 $g; } } }".into()).as_deref(), Some("unknown \"1\" variable"));
+        }
+    }
 
     #[test]
     fn a_geo_of_a_builtin_variable_is_refused() {
