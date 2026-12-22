@@ -43,7 +43,8 @@ direct    the port of an upstream loaded directly too, so the latency the proxy 
 accepts   the port to ask how many connections the upstreams accepted.
 body      what h2load posts, when not 64 KB.
 backend   a program of perf/lib and its arguments, started for the scenarios that name it: it
-          prints "ready" once it listens.
+          prints "ready" once it listens. Its ports must be in reserved_ports of perf/run.sh, or an
+          outgoing connection can take them.
 workers   worker_processes of the servers, and the CPUs they get, when not 1; the load gets the others.
 host      in the URL and SNI, when not 127.0.0.1.
 """

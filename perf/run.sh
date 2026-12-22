@@ -45,6 +45,7 @@ done
 set -- ${rest[@]+"${rest[@]}"}
 root=$(cd "$(dirname "$0")" && pwd)
 repo=shinagawa-web/twinx
+reserved_ports=8053,8080-8199,8490-8499
 rust_image=rust@sha256:7c7d4eb4d05b7781187a327809466cfddf29753f6defdc3d19a0e291951b7a37
 
 if [ "$(uname -s)" = Darwin ]; then
@@ -114,7 +115,7 @@ fi
 
 inside='
 set -euo pipefail
-cd "$1"; name=$2; kind=$3; at=$4; rust_image=$5; shift 5
+cd "$1"; name=$2; kind=$3; at=$4; rust_image=$5; reserved_ports=$6; shift 6
 work=work/$name/$(uname -m)
 # Builds the source in tarball $1 into binary $2, unless $2 was already built from it ($3, a commit).
 # The registry and target/ are kept in perf/work/build, between runs and, by perf.yml, between
@@ -149,7 +150,7 @@ caps=(); for a in "$@"; do [ "$a" != --profile ] || caps=(--cap-add PERFMON); do
 # descriptors, local ports and, up to v0.3.0, a thread per connection.
 exec docker run --rm --network none --user "$(id -u):$(id -g)" --cap-drop ALL "${caps[@]}" --security-opt no-new-privileges \
   --memory 4g --pids-limit 32768 --ulimit nofile=65536:65536 \
-  --sysctl net.ipv4.ip_local_port_range="1024 65535" --sysctl net.ipv4.tcp_tw_reuse=1 \
+  --sysctl net.ipv4.ip_local_port_range="1024 65535" --sysctl net.ipv4.ip_local_reserved_ports="$reserved_ports" --sysctl net.ipv4.tcp_tw_reuse=1 \
   --tmpfs /work:rw,exec,size=2g \
   -v "$PWD/$binary:/twinx/twinx:ro" -v "$PWD/$work/out:/results" -v "$PWD/$work/kept:/kept:ro" \
   "$image" python3 /perf/bench.py --twinx /twinx/twinx \
@@ -164,13 +165,13 @@ if [ "$(uname -s)" = Darwin ]; then
      COPYFILE_DISABLE=1 tar --no-xattrs --null -T - -cf - 2>/dev/null) |
     limactl shell "$vm" -- bash -c 'tar -C ~/"$0" -xf -' "$vm_dir"
   set +e
-  limactl shell "$vm" -- bash -c 'cd ~/"$1" && s=$0 && shift && bash -c "$s" bash "$PWD" "$@"' "$inside" "$vm_dir" "$name" "$kind" "$at" "$rust_image" ${labels[@]+"${labels[@]}"} "$@"
+  limactl shell "$vm" -- bash -c 'cd ~/"$1" && s=$0 && shift && bash -c "$s" bash "$PWD" "$@"' "$inside" "$vm_dir" "$name" "$kind" "$at" "$rust_image" "$reserved_ports" ${labels[@]+"${labels[@]}"} "$@"
   rc=$?
   set -e
   limactl shell "$vm" -- bash -c 'cat ~/"$2"/work/"$0"/"$1"/out/"$0".json' "$name" "$arch" "$vm_dir" > "$results/$out"
 else
   set +e
-  bash -c "$inside" bash "$root" "$name" "$kind" "$at" "$rust_image" ${labels[@]+"${labels[@]}"} "$@"
+  bash -c "$inside" bash "$root" "$name" "$kind" "$at" "$rust_image" "$reserved_ports" ${labels[@]+"${labels[@]}"} "$@"
   rc=$?
   set -e
   cp "$work/out/$name.json" "$results/$out"
