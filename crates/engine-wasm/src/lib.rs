@@ -1394,6 +1394,20 @@ mod tests {
     }
 
     #[test]
+    fn a_working_directory_is_missing_only_from_a_whole_map() {
+        let at = |minor: &str, extra: &str, whole: bool| at_nginx(Some(minor), check_failed, || check_json_with(&format!(r#"{{"nginx.conf":"working_directory /srv/a;\nevents {{}}\n"{extra}}}"#), "nginx.conf", whole));
+        let missing = r#"chdir(\"/srv/a\") failed (2: No such file or directory)"#;
+        assert!(at("1.30", "", true).contains(missing));
+        assert!(!at("1.30", "", false).contains("chdir("));
+        for whole in [true, false] {
+            assert!(at("1.30", r#","/srv/a":"x""#, whole).contains(r#"chdir(\"/srv/a\") failed (20: Not a directory)"#));
+            assert!(!at("1.30", r#","/srv/a/b":"x""#, whole).contains("chdir("));
+        }
+        assert!(at("1.31", "", true).contains(r#"stat() \"/srv/a\" failed (2: No such file or directory)"#));
+        assert!(at("1.31", "", false).contains(r#""refused":false"#));
+    }
+
+    #[test]
     fn stream_trusted_certificates_and_crls_are_read_without_verify_from_1_27() {
         let conf = |verify: &str| format!(r#"{{"nginx.conf":"events {{}}\nstream {{\nserver {{\nlisten 9443 ssl;\nssl_certificate a.crt;\nssl_certificate_key a.key;\n{verify}ssl_trusted_certificate ca.pem;\nssl_crl crl.pem;\nproxy_pass 127.0.0.1:9001;\n}}\n}}\n","ca.pem":"not a certificate","crl.pem":"not a certificate revocation list"}}"#);
         let at = |minor: &str, verify: &str| at_nginx(Some(minor), check_failed, || check_json_with(&conf(verify), "nginx.conf", false));

@@ -1,0 +1,10 @@
+conf = '''
+worker_processes 2;
+working_directory /nosuch/directory;
+events { }
+http {
+    server {
+        listen 8080;
+    }
+}
+'''

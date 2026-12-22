@@ -100,7 +100,7 @@ use hash::{block_server_names, hash_error_first, level_hashes, numbers_and_maps,
 use location::nested;
 pub use location::same_locations;
 use log::{log_cache_params, log_escape, log_level};
-pub use main::{AFFINITY_FAILED, affinity_notice, cpu_affinity, worker_cpus};
+pub use main::{AFFINITY_FAILED, affinity_notice, chdir_failed, cpu_affinity, fatal_exit, is_dir, worker_cpus};
 use main::{default_user, load_module, thread_pools, transparent, user};
 use proxy::proxy_pass_slashes;
 use ssl::{certified, small_ssl_buffer, verify_client};
@@ -888,7 +888,7 @@ pub fn inheritable(main: &[Directive]) -> Result<bool, String> {
 
 fn working_directory(b: &Builder<'_>, d: &Directive, prefix: &Path) -> Result<PathBuf, String> {
     let path = prefix.join(&d.args[0]);
-    match b.host.files().is_dir(&path) {
+    match is_dir(b.host.files(), &path) {
         Ok(true) => {}
         Ok(false) => return Err(format!("\"{}\" is not a directory", path.display())),
         Err(Unread::NotGiven) => if b.analysis { b.note(&d.at, crate::config::not_given(&d.name, &path)) },

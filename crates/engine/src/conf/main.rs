@@ -55,6 +55,18 @@ pub fn affinity_notice(cpu: usize) -> String {
     format!("sched_setaffinity(): using cpu #{cpu}")
 }
 
+pub fn is_dir(files: &dyn crate::config::Files, path: &Path) -> Result<bool, Unread> {
+    files.is_dir(path).map_err(|e| if e == Unread::NotGiven && files.whole() { Unread::Open(2, "No such file or directory".into()) } else { e })
+}
+
+pub fn chdir_failed(dir: impl std::fmt::Display, reason: impl std::fmt::Display) -> String {
+    format!("chdir(\"{dir}\") failed {reason}")
+}
+
+pub fn fatal_exit(name: &str, pid: impl std::fmt::Display) -> String {
+    format!("{name} {pid} exited with fatal code 2 and cannot be respawned")
+}
+
 pub fn thread_pools(main: &[Directive]) -> Result<Vec<String>, String> {
     let mut names: Vec<String> = Vec::new();
     for d in main.iter().filter(|d| d.name == "thread_pool" && (2..=3).contains(&d.args.len())) {

@@ -199,6 +199,33 @@ fn working_directory_must_be_a_directory_from_1_31() {
     assert_eq!(error("1.30", "/fake/none"), None);
 }
 
+#[test]
+fn the_start_list_has_the_chdir_alert_of_each_process_before_1_31() {
+    let start = |minor: &str, text: &str| {
+        let report = twinx_engine::nginx_version::with(twinx_engine::nginx_version::NginxVersion::find(minor).ok(), || twinx_engine::report::check(format!("{text}\nevents {{ }}\n").as_bytes(), Path::new("/c/t.conf"), &FakeFiles, &Fake));
+        report.start.into_iter().skip(3).map(|s| s.message).collect::<Vec<_>>()
+    };
+    let missing = "chdir(\"/fake/none\") failed (2: No such file or directory)";
+    let fatal = "worker process <pid> exited with fatal code 2 and cannot be respawned";
+    let worker = "start worker process <pid>";
+    for minor in ["1.18", "1.30"] {
+        assert_eq!(start(minor, "worker_processes 2;\nworking_directory /fake/none;"), [worker, missing, fatal, worker, missing, fatal], "{minor}");
+        assert_eq!(start(minor, "working_directory /fake/host.key;"), [worker, "chdir(\"/fake/host.key\") failed (20: Not a directory)", fatal], "{minor}");
+        assert_eq!(start(minor, "worker_cpu_affinity 1;\nworking_directory /fake/none;"), [worker, "sched_setaffinity(): using cpu #0", missing, fatal], "{minor}");
+        assert_eq!(start(minor, "working_directory /fake/none;\nhttp {\nproxy_cache_path /tmp/c keys_zone=z:1m;\n}"), [
+            worker, missing, fatal,
+            "start cache manager process <pid>", missing, "cache manager process <pid> exited with fatal code 2 and cannot be respawned",
+            "start cache loader process <pid>", missing,
+        ], "{minor}");
+        for fine in ["working_directory /fake/directory;", "working_directory \"\";"] {
+            assert_eq!(start(minor, fine), [worker], "{minor} {fine}");
+        }
+        assert_eq!(start(minor, "master_process off;\nworking_directory /fake/none;"), Vec::<String>::new(), "{minor}");
+    }
+    assert_eq!(start("1.31", "working_directory /fake/none;"), Vec::<String>::new());
+    assert_eq!(start("1.31", "working_directory /fake/directory;"), [worker]);
+}
+
 fn build_fake(text: &str) -> Result<Config, String> {
     let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

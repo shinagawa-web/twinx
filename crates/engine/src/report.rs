@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use crate::conf;
-use crate::config::{Directive, Files, Note, NoteKind, Notes, read_noting};
+use crate::config::{Directive, Files, Note, NoteKind, Notes, Unread, read_noting};
 use crate::directive_checks::{nginx_command, nginx_has};
 use crate::host::Host;
 use crate::nginx_directives::Context;
@@ -85,12 +85,30 @@ pub fn start(main: &[Directive], host: &dyn Host) -> Vec<String> {
     let cache: &[&str] = if cached { &["cache manager process", "cache loader process"] } else { &[] };
     let workers = workers.min(MAX_PROCESSES);
     let affinity = main.iter().rfind(|d| d.name == "worker_cpu_affinity").and_then(|d| conf::cpu_affinity(host, d).ok());
+    let chdir = value("working_directory").and_then(|dir| chdir_alert(dir, host));
+    let stopped = |name: &str, respawned: bool| {
+        let exit = respawned.then(|| conf::fatal_exit(name, "<pid>"));
+        chdir.iter().cloned().chain(exit.filter(|_| chdir.is_some())).collect::<Vec<_>>()
+    };
     for n in 0..workers {
         lines.push("start worker process <pid>".to_string());
         if let Some(cpus) = conf::worker_cpus(affinity.as_ref(), n) { lines.extend(affinity_lines(&cpus, host.cpus())) }
+        lines.extend(stopped("worker process", true));
     }
-    lines.extend(cache.iter().take(MAX_PROCESSES - workers).map(|name| format!("start {name} <pid>")));
+    for (i, name) in cache.iter().take(MAX_PROCESSES - workers).enumerate() {
+        lines.push(format!("start {name} <pid>"));
+        lines.extend(stopped(name, i == 0));
+    }
     lines
+}
+
+fn chdir_alert(dir: &str, host: &dyn Host) -> Option<String> {
+    if dir.is_empty() || crate::nginx_version::since("1.31") { return None }
+    match conf::is_dir(host.files(), Path::new(dir)) {
+        Ok(true) | Err(Unread::NotGiven) => None,
+        Ok(false) => Some(conf::chdir_failed(dir, "(20: Not a directory)")),
+        Err(Unread::Open(code, text) | Unread::Read(code, text)) => Some(conf::chdir_failed(dir, format!("({code}: {text})"))),
+    }
 }
 
 fn affinity_lines(cpus: &[usize], present: usize) -> impl Iterator<Item = String> {

@@ -514,7 +514,7 @@ fn reap(config: &Arc<conf::Config>, listeners: &[http::Listener], set: &sigset_t
         old.retain(|&w| w != pid);
         let Some(slot) = workers.iter().position(|&(w, _)| w == pid) else { continue };
         if libc::WEXITSTATUS(status) == 2 {
-            alert(config, &format!("worker process {pid} exited with fatal code 2 and cannot be respawned"));
+            alert(config, &twinx_engine::conf::fatal_exit("worker process", pid));
             workers.remove(slot);
             continue
         }
@@ -592,8 +592,7 @@ fn worker(config: &Arc<conf::Config>, listeners: &[http::Listener], set: &sigset
     if let Some(u) = &config.user { switch_user(config, u) }
     if let Some(cpus) = config.worker_cpus(n) { set_affinity(config, &cpus) }
     if let Some((dir, Err(e))) = config.working_directory.as_ref().map(|d| (d, std::env::set_current_dir(d))) {
-        let reason = e.to_string().split(" (os error").next().unwrap_or_default().to_string();
-        alert(config, &format!("chdir(\"{}\") failed ({}: {reason})", dir.display(), e.raw_os_error().unwrap_or(0)));
+        alert(config, &twinx_engine::conf::chdir_failed(dir.display(), http::os_error(&e)));
         std::process::exit(2)
     }
     let listeners = http::own(listeners, n).unwrap_or_else(|e| fail(&format!("dup() failed ({e})"), None));
