@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::check::inner_context;
+use crate::directive_checks::{Refusal, nginx_refusal};
 use crate::nginx_directives::Context;
 
 pub const TOO_MANY_OPEN: &str = "failed (24: Too many open files)";
@@ -241,6 +242,10 @@ enum LineOf {
     LastToken,
 }
 
+fn named_at_its_end(name: &str) -> bool {
+    matches!(name, "uwsgi_pass" | "scgi_pass" | "memcached_pass" | "pass" | "resolver")
+}
+
 fn read_lines(text: &[u8], file: &Path, dir: &Path, files: &impl Files, line_of: LineOf, notes: &mut Notes) -> (Parsed, Option<String>) {
     let mut parsed = Parsed::default();
     let error = walk(text, FILE_BUFFER, 0, false, file, dir, files, line_of, &mut parsed.directives, &mut parsed.read, notes).err();
@@ -280,14 +285,16 @@ fn fill(text: &[u8], limit: usize, depth: usize, geo: bool, file: &Path, dir: &P
     let split = tokenize(text, limit, &mut toks).map_err(|(msg, line)| format!("{msg} in {}", at(line)));
     if line_of == LineOf::FirstWord { split.clone()?; }
     let mut words: Vec<(String, usize)> = Vec::new();
-    for (tok, line) in toks {
+    let mut toks = toks.into_iter();
+    while let Some((tok, line)) = toks.next() {
         match tok {
             Tok::Word(w) => words.push((w, line)),
             Tok::Semi | Tok::Open => {
                 let c = if tok == Tok::Semi { ';' } else { '{' };
                 if words.is_empty() { return Err(format!("unexpected \"{c}\" in {}", at(line))); }
                 let first = words.remove(0);
-                let here = at(if line_of == LineOf::FirstWord { first.1 } else { line });
+                let as_nginx = line_of == LineOf::LastToken || named_at_its_end(&first.0) || toks.as_slice().is_empty() && nginx_refusal(&first.0, None, words.len(), None) == Some(Refusal::Arguments);
+                let here = at(if as_nginx { line } else { first.1 });
                 let in_geo = match stack.len() { 1 => geo, n => stack[n - 2].last().is_some_and(|d| d.name == "geo") };
                 if first.0 == "include" {
                     if tok == Tok::Open { return Err(format!("directive \"include\" is not terminated by \";\" in {here}")); }
@@ -898,6 +905,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn some_directives_are_named_at_the_line_where_they_end_at_every_minor() {
+        for v in crate::nginx_version::VERSIONS {
+            let line = |text: &str| crate::report::tests::checked_at(v.minor, text).error.unwrap().to_string().rsplit_once(':').unwrap().1.parse::<usize>().unwrap();
+            for name in ["uwsgi_pass", "scgi_pass", "memcached_pass"] {
+                assert_eq!(line(&format!("events {{ }}\nhttp {{ server {{ location / {{\n{name}\n127.0.0.1x:\n;\n}} }} }}\n")), 5, "{name} {}", v.minor);
+            }
+            for (text, want) in [
+                ("events { }\nstream { server { listen 1;\npass\n127.0.0.1;\n} }\n", 4),
+                ("events { }\nresolver\n127.0.0.1;\n", 3),
+                ("events { }\nworker_processes 1\nnosuch 1;\n", 3),
+            ] {
+                assert_eq!(line(text), want, "{text} {}", v.minor);
+            }
+        }
+    }
+
+    #[test]
     fn files_are_closed_once_read_and_a_missing_one_stays_a_note() {
         let files = Limited::new(2, vec![("/c/a.conf", "include b.conf;\n"), ("/c/b.conf", "b;\n")]);
         let (read, notes) = files.noting("include a.conf;\ninclude missing.conf;\ninclude a.conf;\ninclude a.conf;\n");
@@ -930,12 +954,13 @@ pub(crate) mod tests {
         assert_eq!(lines(read_as_nginx(text, main, dir, &files).unwrap()), ["/c/main.conf:2", "/c/main.conf:6", "/c/a.conf:4"]);
         assert_eq!(read(text, main, &files).unwrap().directives[0].end, "/c/main.conf:10");
         assert_eq!(read_as_nginx(text, main, dir, &files).unwrap().directives[0].end, "/c/main.conf:10");
-        for (text, message) in [
-            ("include\nmissing.conf\n;\n", "open() \"/c/missing.conf\" failed (2: No such file or directory)"),
-            ("include\na\nb;\n", "invalid number of arguments in \"include\" directive"),
-            ("include\na.conf\n{ }\n", "directive \"include\" is not terminated by \";\""),
+        for (text, line, message) in [
+            ("include\nmissing.conf\n;\n", 1, "open() \"/c/missing.conf\" failed (2: No such file or directory)"),
+            ("include\na\nb;\n", 3, "invalid number of arguments in \"include\" directive"),
+            ("include\na\nb;\nc;\n", 1, "invalid number of arguments in \"include\" directive"),
+            ("include\na.conf\n{ }\n", 1, "directive \"include\" is not terminated by \";\""),
         ] {
-            assert_eq!(read(text, main, &files), Err(format!("{message} in /c/main.conf:1")));
+            assert_eq!(read(text, main, &files), Err(format!("{message} in /c/main.conf:{line}")));
             assert_eq!(read_as_nginx(text, main, dir, &files), Err(format!("{message} in /c/main.conf:3")));
         }
     }
