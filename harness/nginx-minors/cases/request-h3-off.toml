@@ -112,3 +112,21 @@ host = "off"
 path = "/../x"
 version = "3"
 host = "off"
+
+[[request]]
+path = "/"
+version = "3"
+host = "off"
+sni = false
+
+[[request]]
+path = "/"
+version = "3"
+host = "on"
+sni = false
+
+[[request]]
+path = "/"
+version = "3"
+host = "other"
+sni = false

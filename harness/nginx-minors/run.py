@@ -76,7 +76,7 @@ for d in "$@"; do
   nginx -c "${d}nginx.conf" ${g:+-g "$g"} -s stop > /dev/null 2>&1
   i=0
   while alive && [ $i -lt 100 ]; do sleep 0.05; i=$((i + 1)); done
-  wait $launcher 2>/dev/null
+  wait $launcher 2>/dev/null || :
 done
 '''
 STAMP = re.compile(r"^(?:\d{4}/\d\d/\d\d \d\d:\d\d:\d\d|nginx:) (\[\w+\]) (?:\d+#\d+: )?")
@@ -236,8 +236,8 @@ def load(path):
             sys.exit(f"{path.name}: unix must be a socket file name ending in .sock, made in the case directory")
         if "bare" in r and not (isinstance(r["bare"], list) and all(isinstance(n, str) and n and ":" not in n for n in r["bare"]) and r.get("version") not in ("2", "3")):
             sys.exit(f"{path.name}: bare must be a list of header lines without a colon, on a request without version 2 or 3")
-        if "sni" in r and not (isinstance(r["sni"], str) and r["sni"] and "unix" not in r and r.get("version") != "2"):
-            sys.exit(f"{path.name}: sni must be a non-empty server name, on a request without unix or version 2")
+        if "sni" in r and not (isinstance(r["sni"], str) and r["sni"] and "unix" not in r and r.get("version") != "2") and not (r["sni"] is False and r.get("version") == "3"):
+            sys.exit(f"{path.name}: sni must be a non-empty server name, on a request without unix or version 2, or false on version 3 for a handshake without a server name")
         if "resumed_hostname" in r and not (isinstance(r["resumed_hostname"], str) and r["resumed_hostname"] and "sni" in r and r.get("version") != "3"):
             sys.exit(f"{path.name}: resumed_hostname must be a non-empty server name, on a request with sni and without version 3")
         if r.get("version") == "3" and "unix" in r:
@@ -410,7 +410,7 @@ def send_h3(ip, r):
                     self.done.set()
 
     async def run():
-        config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN, verify_mode=ssl.CERT_NONE, server_name=r.get("sni", "localhost"))
+        config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN, verify_mode=ssl.CERT_NONE, server_name=r.get("sni", "localhost") or None)
         async with quic_connect(ip, 8080, configuration=config, create_protocol=Client, wait_connected=True) as client:
             fields = [(b":method", r.get("method", "GET").encode()), (b":scheme", b"https"), (b":path", r["path"].encode("utf-8", "surrogateescape"))]
             if r.get("host", "localhost") is not False:
@@ -470,7 +470,7 @@ def request_json(name, r, docroot=None):
     if r.get("version") == "3":
         authority = {} if host is False else {"authority": host}
         return json.dumps({**files, "scheme": "https", "host": ADDR, "port": 8080, **authority, "method": r.get("method", "GET"), "path": r["path"],
-                           "headers": r.get("headers", {}), "version": "HTTP/3.0", "host_header": host is not False, "sni": r.get("sni", "localhost")})
+                           "headers": r.get("headers", {}), "version": "HTTP/3.0", "host_header": host is not False, "sni": r.get("sni", "localhost") or None})
     if r.get("version") == "2":
         authority = {} if host is False else {"authority": host}
         return json.dumps({**files, "scheme": "http", "host": ADDR, "port": 8080, **authority, "method": r.get("method", "GET"), "path": r["path"],
@@ -784,7 +784,7 @@ def mail_answer(answer, conf):
 
 
 def request_label(name, i, r):
-    return f"{name} request {i + 1} ({r.get('method', 'GET')} {r['path']!r} HTTP/{r.get('version', '1.1')} Host {r.get('host', 'localhost')!r}{' with lines ' + repr(r['bare']) if 'bare' in r else ''}{' on unix:' + r['unix'] if 'unix' in r else ''}{' over TLS with SNI ' + repr(r['sni']) if 'sni' in r else ''}{' resuming a session of ' + repr(r['resumed_hostname']) if 'resumed_hostname' in r else ''})"
+    return f"{name} request {i + 1} ({r.get('method', 'GET')} {r['path']!r} HTTP/{r.get('version', '1.1')} Host {r.get('host', 'localhost')!r}{' with lines ' + repr(r['bare']) if 'bare' in r else ''}{' on unix:' + r['unix'] if 'unix' in r else ''}{(' over TLS with SNI ' + repr(r['sni']) if r['sni'] else ' without SNI') if 'sni' in r else ''}{' resuming a session of ' + repr(r['resumed_hostname']) if 'resumed_hostname' in r else ''})"
 
 
 def connect_label(name, i, c):
