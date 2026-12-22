@@ -1,0 +1,9 @@
+conf = '''
+events { }
+http {
+    proxy_cache_path /tmp/c keys_zone=z:1m use_temp_path=x;
+    server {
+        listen 8080;
+    }
+}
+'''

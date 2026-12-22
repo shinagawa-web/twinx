@@ -868,6 +868,40 @@ mod tests {
     }
 
     #[test]
+    fn a_store_and_a_cache_of_one_module_are_refused_at_the_later_one() {
+        for (module, pass) in [("proxy", "http://127.0.0.1:1"), ("fastcgi", "127.0.0.1:1"), ("uwsgi", "127.0.0.1:1"), ("scgi", "127.0.0.1:1")] {
+            let conf = |outer: &str, first: &str, second: &str| format!("{module}_cache_path /tmp/c keys_zone=z:1m;\nserver {{\n{outer}\nlocation / {{\n{module}_pass {pass};\n{module}_cache_key a;\n{module}_{first};\n{module}_{second};\n}}\n}}\n");
+            for minor in ["1.18", "1.31"] {
+                let error = |outer: &str, first: &str, second: &str| checked_at(minor, &conf(outer, first, second)).error;
+                let refused = |name: &str, other: &str| Some(said(&format!("\"{module}_{name}\" directive is incompatible with \"{module}_{other}\""), "/c/t.conf", 8));
+                assert_eq!(error("", "store on", "cache z"), refused("cache", "store"), "{module} {minor}");
+                assert_eq!(error("", "store /d$uri", "cache unknown"), refused("cache", "store"), "{module} {minor}");
+                assert_eq!(error("", "cache z", "store on"), refused("store", "cache"), "{module} {minor}");
+                assert_eq!(error("", "cache z", "store off"), None, "{module} {minor}");
+                assert_eq!(error("", "store on", "cache off"), None, "{module} {minor}");
+                assert_eq!(error("", "cache off", "store on"), None, "{module} {minor}");
+                assert_eq!(error(&format!("{module}_store on;"), "cache z", "cache_min_uses 1"), None, "{module} {minor}");
+            }
+            assert_eq!(checked_at("1.31", &conf("", "cache z", "store \"\"")).error, Some(said("empty path", "/c/t.conf", 8)), "{module}");
+        }
+    }
+
+    #[test]
+    fn a_bad_cache_time_and_use_temp_path_are_refused_in_nginx_words() {
+        for module in ["proxy", "fastcgi", "uwsgi", "scgi"] {
+            let error = |lines: &str| checked_at("1.31", &format!("server {{\nlocation / {{\n{lines}}}\n}}\n")).error;
+            for (args, time) in [("200 x", "x"), ("any", "any"), ("600 x", "x")] {
+                assert_eq!(error(&format!("{module}_cache_valid {args};\n")), Some(said(&format!("invalid time value \"{time}\""), "/c/t.conf", 3)), "{module} {args}");
+            }
+            assert_eq!(error(&format!("{module}_cache_valid 600 1m;\n")), Some(said("invalid status \"600\"", "/c/t.conf", 3)), "{module}");
+            assert_eq!(error(&format!("{module}_cache_valid 200 1m;\n{module}_cache_min_uses x;\n{module}_cache_valid x;\n")), Some(said(&format!("\"{module}_cache_min_uses\" directive invalid number"), "/c/t.conf", 4)), "{module}");
+            assert_eq!(error(&format!("{module}_cache_valid 200 1m;\n{module}_cache_valid x;\n")), Some(said("invalid time value \"x\"", "/c/t.conf", 4)), "{module}");
+            let path = format!("{module}_cache_path /tmp/c keys_zone=z:1m use_temp_path=x;\n");
+            assert_eq!(checked_at("1.31", &path).error, Some(said("invalid use_temp_path value \"use_temp_path=x\", it must be \"on\" or \"off\"", "/c/t.conf", 1)), "{module}");
+        }
+    }
+
+    #[test]
     fn the_ssl_directive_follows_the_chosen_minor() {
         let at = |minor| Some(crate::nginx_version::NginxVersion::find(minor).unwrap());
         let deprecated = "the \"ssl\" directive is deprecated, use the \"listen ... ssl\" directive instead";

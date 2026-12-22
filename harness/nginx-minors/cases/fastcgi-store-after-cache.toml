@@ -1,0 +1,15 @@
+conf = '''
+events { }
+http {
+    fastcgi_cache_path /tmp/c keys_zone=z:1m;
+    server {
+        listen 8080;
+        location / {
+            fastcgi_pass 127.0.0.1:8081;
+            fastcgi_cache z;
+            fastcgi_cache_key a;
+            fastcgi_store on;
+        }
+    }
+}
+'''

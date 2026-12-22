@@ -1,0 +1,15 @@
+conf = '''
+events { }
+http {
+    scgi_cache_path /tmp/c keys_zone=z:1m;
+    server {
+        listen 8080;
+        location / {
+            scgi_pass 127.0.0.1:8081;
+            scgi_cache z;
+            scgi_cache_key a;
+            scgi_store on;
+        }
+    }
+}
+'''
