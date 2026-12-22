@@ -261,7 +261,6 @@ pub struct StreamLevel {
     pub tls: StreamTls,
     pub proxy_tls: StreamProxyTls,
     pub sets: Vec<(String, Vec<crate::piece::Piece>)>,
-    pub sets_of_default: Vec<String>,
     pub real_ip_from: Vec<crate::geo::Net>,
     pub access: Vec<(Option<crate::geo::Net>, bool)>,
     pub conn_limits: Vec<crate::limit::ConnPlain>,
@@ -345,18 +344,9 @@ impl Default for StreamProxyTls {
     }
 }
 
-fn set_by_the_default_server(servers: &mut [StreamRead]) {
-    let differing: Vec<Vec<String>> = servers.iter().map(|s| {
-        let default = |on: &Socket| servers.iter().find(|d| d.server.defaults.contains(on)).or_else(|| servers.iter().find(|d| d.server.listen.contains(on)));
-        let others = s.server.listen.iter().filter_map(default).filter(|d| !s.names.is_empty() && d.level.sets != s.level.sets);
-        others.flat_map(|d| d.level.sets.iter().chain(&s.level.sets)).map(|set| set.0.clone()).collect()
-    }).collect();
-    for (s, names) in servers.iter_mut().zip(differing) { s.level.sets_of_default = names }
-}
-
 impl Default for StreamLevel {
     fn default() -> StreamLevel {
-        StreamLevel { requests: 0, responses: None, pass: None, pass_name: None, pass_group: None, pass_var: None, pass_to: None, ret: None, bind: None, proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), preread_timeout: Duration::from_secs(30), proxy_protocol_timeout: Duration::from_secs(30), ssl_handshake_timeout: Duration::from_secs(60), resolver_timeout: Duration::from_secs(30), download_rate: Vec::new(), upload_rate: Vec::new(), conn_dry_run: false, conn_log_level: 4, server_name: String::new(), names: Vec::new(), name_regexes: Vec::new(), preread: false, preread_buffer: 16384, half_close: false, buffer: 16384, nodelay: true, socket_keepalive: false, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, tls: StreamTls::default(), proxy_tls: StreamProxyTls::default(), sets_of_default: Vec::new(), sets: Vec::new(), real_ip_from: Vec::new(), access: Vec::new(), conn_limits: Vec::new(), error_log: Vec::new(), access_log: Vec::new(), open_log_file_cache: None, cert_vars: None, resolver: None }
+        StreamLevel { requests: 0, responses: None, pass: None, pass_name: None, pass_group: None, pass_var: None, pass_to: None, ret: None, bind: None, proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), preread_timeout: Duration::from_secs(30), proxy_protocol_timeout: Duration::from_secs(30), ssl_handshake_timeout: Duration::from_secs(60), resolver_timeout: Duration::from_secs(30), download_rate: Vec::new(), upload_rate: Vec::new(), conn_dry_run: false, conn_log_level: 4, server_name: String::new(), names: Vec::new(), name_regexes: Vec::new(), preread: false, preread_buffer: 16384, half_close: false, buffer: 16384, nodelay: true, socket_keepalive: false, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, tls: StreamTls::default(), proxy_tls: StreamProxyTls::default(), sets: Vec::new(), real_ip_from: Vec::new(), access: Vec::new(), conn_limits: Vec::new(), error_log: Vec::new(), access_log: Vec::new(), open_log_file_cache: None, cert_vars: None, resolver: None }
     }
 }
 
@@ -892,7 +882,6 @@ impl Builder<'_> {
         self.later = Later::default();
         if let Some(at) = unhandled { return Err(format!("no handler for server in {at}")) }
         if before("1.25") { return Ok(servers) }
-        set_by_the_default_server(&mut servers);
         let certified = |s: &StreamRead| !s.level.tls.certificates.is_empty();
         let tls = |s: &StreamRead| certified(s) || s.level.tls.reject_handshake;
         let one_default = !self.names_noted() || !ssl::listens_on_a_name(block) || !servers.iter().any(tls);

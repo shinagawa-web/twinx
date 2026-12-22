@@ -1,36 +1,48 @@
 use core::net::IpAddr;
 
 use crate::addr::Socket;
-use crate::conf::stream::StreamLevel;
+use crate::conf::stream::{StreamLevel, StreamRead};
 use crate::piece::Piece;
+use crate::server_name::ServerName;
 use crate::stream_upstream::Maps;
 
 pub struct Connection<'a, G> {
     pub maps: &'a Maps<G>,
     pub level: &'a StreamLevel,
+    pub default: &'a StreamLevel,
+    pub servers: &'a [StreamRead],
+    pub named: Option<&'a ServerName>,
     pub local: Option<&'a Socket>,
     pub client: Option<IpAddr>,
     pub udp: bool,
 }
 
-#[derive(Default)]
-struct State {
+struct State<'a> {
+    level: &'a StreamLevel,
     values: Vec<(String, Option<String>)>,
     evaluating: Vec<String>,
 }
 
 impl<G> Connection<'_, G> {
     pub fn text(&self, pieces: &[Piece]) -> Option<String> {
-        let mut state = State::default();
-        for (name, value) in &self.level.sets {
+        let mut state = State { level: self.default, values: Vec::new(), evaluating: Vec::new() };
+        for (name, value) in &self.default.sets {
             let value = self.eval(value, &[], &mut state);
             state.values.push((name.clone(), value));
+        }
+        state.level = self.level;
+        if let Some(ServerName::Regex(re)) = self.named {
+            state.values.extend(re.names().flatten().map(|name| (name.to_ascii_lowercase(), None)));
         }
         self.eval(pieces, &[], &mut state)
     }
 
     fn is_set(&self, name: &str) -> bool {
-        self.level.sets.iter().any(|s| s.0 == name) || self.level.sets_of_default.iter().any(|n| n == name)
+        self.default.sets.iter().any(|s| s.0 == name)
+    }
+
+    fn empty_until_set(&self, name: &str) -> bool {
+        self.servers.iter().flat_map(|s| &s.level.sets).any(|s| s.0 == name) && !crate::nginx_version::chosen().variables.iter().any(|v| v.protocol == "stream" && v.name.eq_ignore_ascii_case(name))
     }
 
     fn table(&self, name: &str) -> bool {
@@ -48,9 +60,13 @@ impl<G> Connection<'_, G> {
     }
 
     fn value(&self, name: &str, state: &mut State) -> Option<String> {
-        if self.level.sets_of_default.iter().chain(&state.evaluating).any(|n| n == name) { return None }
+        if state.evaluating.iter().any(|n| n == name) { return None }
         if let Some((_, value)) = state.values.iter().rfind(|v| v.0 == name) { return value.clone() }
-        if !self.table(name) { return self.builtin(name) }
+        if !self.table(name) {
+            let value = if self.empty_until_set(name) { Some(String::new()) } else { self.builtin(name, state.level) };
+            state.values.push((name.into(), value.clone()));
+            return value
+        }
         state.evaluating.push(name.into());
         let value = self.looked_up(name, state);
         state.evaluating.pop();
@@ -80,11 +96,11 @@ impl<G> Connection<'_, G> {
         }))
     }
 
-    fn builtin(&self, name: &str) -> Option<String> {
+    fn builtin(&self, name: &str, level: &StreamLevel) -> Option<String> {
         Some(match name {
             "protocol" => if self.udp { "UDP" } else { "TCP" }.into(),
             "nginx_version" => crate::nginx_version::chosen().tag.trim_start_matches("release-").into(),
-            "server_name" => Some(&self.level.server_name).filter(|n| !n.contains(|c: char| c.is_ascii_uppercase() || "~$*".contains(c)))?.clone(),
+            "server_name" => Some(&level.server_name).filter(|n| !n.contains(|c: char| c.is_ascii_uppercase() || "~$*".contains(c)))?.clone(),
             "remote_addr" => self.client?.to_string(),
             "binary_remote_addr" => crate::vars::text(&crate::geo::octets(self.client?)),
             "server_addr" => match self.local? { Socket::Inet(a) => a.ip().to_string(), unix @ Socket::Unix(_) => unix.to_string() },
@@ -207,9 +223,49 @@ mod tests {
             let servers = format!("server {{ listen 9000; ssl_preread on; set $v {default}; return d$v; }}\nserver {{ listen 9000; server_name a; {own} return a$v; }}");
             [Some("a"), None].map(|sni| text_at("1.31", &servers, &Connect { sni: sni.map(String::from), ..to("10.0.0.7", 9000) }))
         };
-        assert_eq!(named("x", "set $v y;"), [None, some("dx")]);
-        assert_eq!(named("x", ""), [None, some("dx")]);
+        assert_eq!(named("x", "set $v y;"), [some("ax"), some("dx")]);
+        assert_eq!(named("x", ""), [some("ax"), some("dx")]);
         assert_eq!(named("x", "set $v x;"), [some("ax"), some("dx")]);
+    }
+
+    #[test]
+    fn a_variable_set_only_in_another_server_is_empty() {
+        for minor in ["1.24", "1.31"] {
+            let shown = |value: &str| text_at(minor, &format!("server {{ listen 9000; return \"[{value}]\"; }}\nserver {{ listen 9001; set $v x; set $ssl_cipher x; return x; }}"), &to("10.0.0.7", 9000));
+            assert_eq!((shown("$v"), shown("$ssl_cipher")), (some("[]"), None));
+        }
+    }
+
+    #[test]
+    fn a_server_named_by_sni_keeps_what_the_default_server_evaluated() {
+        let tables = "map $v $m { x X; y Y; default none; }\nmap $v $now { volatile; x X; y Y; default none; }";
+        let shown = |minor: &str, sni: &str, tls: bool, default: &str, own: &str, value: &str| {
+            let (listen, more) = if tls { ("9000 ssl", "ssl_certificate c; ssl_certificate_key k;") } else { ("9000", "ssl_preread on;") };
+            let servers = format!("{tables}\nserver {{ listen {listen}; server_name d; {more} {default} return d; }}\nserver {{ listen {listen}; server_name a ~^(?<R>r.*); {more} {own} return \"{value}\"; }}");
+            text_at(minor, &servers, &Connect { sni: Some(sni.into()), ..to("10.0.0.7", 9000) })
+        };
+        for (minor, tls) in [("1.25", true), ("1.25", false), ("1.31", true), ("1.31", false)] {
+            let named = |default: &str, own: &str, value: &str| shown(minor, "a", tls, default, own, value);
+            assert_eq!(named("set $v x;", "set $v y;", "$v$m$now"), some("xXX"));
+            assert_eq!(named("", "set $v y;", "<$v>"), some("<>"));
+            assert_eq!(named("set $w $m;", "set $v y;", "$w$m"), some("nonenone"));
+            assert_eq!(named("set $w <$v>; set $v x;", "", "$w$v"), some("<>x"));
+            assert_eq!(named("", "set $v y; set $ssl_cipher y;", "$ssl_cipher"), None);
+            assert_eq!(named("set $v $server_name;", "", "$v $server_name"), some("d d"));
+            assert_eq!(named("", "set $v $server_name;", "$server_name"), some("a"));
+            assert_eq!(shown(minor, "r1", tls, "set $r x; set $v x;", "", "$r"), None);
+            assert_eq!(shown(minor, "r1", tls, "set $r x; set $v x;", "", "$v"), some("x"));
+        }
+    }
+
+    #[test]
+    fn the_default_server_replaces_the_client_address_before_a_server_is_named() {
+        let named = |default: &str, own: &str| {
+            let servers = format!("server {{ listen 9000; ssl_preread on; {default} return d; }}\nserver {{ listen 9000; server_name a; {own} return $remote_addr; }}");
+            text_at("1.31", &servers, &Connect { sni: Some("a".into()), client: Some([192, 0, 2, 7].into()), ..to("10.0.0.7", 9000) })
+        };
+        assert_eq!(named("set_real_ip_from 192.0.2.7;", ""), None);
+        assert_eq!(named("", "set_real_ip_from 192.0.2.7;"), some("192.0.2.7"));
     }
 
     #[test]

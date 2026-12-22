@@ -1,0 +1,401 @@
+conf = '''
+events { }
+stream {
+    ssl_certificate /certs/cert.pem;
+    ssl_certificate_key /certs/key.pem;
+    map $v $mapped {
+        x X;
+        y Y;
+        default none;
+    }
+    map $v $fresh {
+        volatile;
+        x X;
+        y Y;
+        default none;
+    }
+    server {
+        listen 9000 ssl;
+        server_name d.example;
+        set $v x;
+        return "default $v $mapped $fresh";
+    }
+    server {
+        listen 9000 ssl;
+        server_name a.example ~^(?<r>r.*)\.test$;
+        return "named $v $mapped $fresh";
+    }
+    server {
+        listen 9001 ssl;
+        server_name d.example;
+        return "default [$v] $mapped $fresh";
+    }
+    server {
+        listen 9001 ssl;
+        server_name a.example ~^(?<r>r.*)\.test$;
+        set $v y;
+        return "named [$v] $mapped $fresh";
+    }
+    server {
+        listen 9002 ssl;
+        server_name d.example;
+        set $v x;
+        return "default $v $mapped $fresh";
+    }
+    server {
+        listen 9002 ssl;
+        server_name a.example ~^(?<r>r.*)\.test$;
+        set $v y;
+        return "named $v $mapped $fresh";
+    }
+    server {
+        listen 9003 ssl;
+        server_name d.example;
+        set $v x;
+        set $w $mapped$fresh;
+        return "default $v $w $mapped $fresh";
+    }
+    server {
+        listen 9003 ssl;
+        server_name a.example ~^(?<r>r.*)\.test$;
+        set $w y;
+        set $v y;
+        return "named $v $w $mapped $fresh";
+    }
+    server {
+        listen 9004 ssl;
+        server_name d.example;
+        set $v $server_name;
+        return "default $v $server_name";
+    }
+    server {
+        listen 9004 ssl;
+        server_name a.example ~^(?<r>r.*)\.test$;
+        return "named $v $server_name";
+    }
+    server {
+        listen 9005 ssl;
+        server_name d.example;
+        return "default [$v] $server_name";
+    }
+    server {
+        listen 9005 ssl;
+        server_name a.example ~^(?<r>r.*)\.test$;
+        set $v $server_name;
+        return "named [$v] $server_name";
+    }
+    server {
+        listen 9006 ssl;
+        server_name d.example;
+        set $w <$v>;
+        set $v x;
+        return "default $w $v";
+    }
+    server {
+        listen 9006 ssl;
+        server_name a.example ~^(?<r>r.*)\.test$;
+        set $v y;
+        return "named $w $v";
+    }
+    server {
+        listen 9100;
+        server_name d.example;
+        ssl_preread on;
+        set $v x;
+        return "default $v $mapped $fresh";
+    }
+    server {
+        listen 9100;
+        server_name a.example ~^(?<r>r.*)\.test$;
+        return "named $v $mapped $fresh";
+    }
+    server {
+        listen 9101;
+        server_name d.example;
+        ssl_preread on;
+        return "default [$v] $mapped $fresh";
+    }
+    server {
+        listen 9101;
+        server_name a.example ~^(?<r>r.*)\.test$;
+        set $v y;
+        return "named [$v] $mapped $fresh";
+    }
+    server {
+        listen 9102;
+        server_name d.example;
+        ssl_preread on;
+        set $v x;
+        return "default $v $mapped $fresh";
+    }
+    server {
+        listen 9102;
+        server_name a.example ~^(?<r>r.*)\.test$;
+        set $v y;
+        return "named $v $mapped $fresh";
+    }
+    server {
+        listen 9103;
+        server_name d.example;
+        ssl_preread on;
+        set $v x;
+        set $w $mapped$fresh;
+        return "default $v $w $mapped $fresh";
+    }
+    server {
+        listen 9103;
+        server_name a.example ~^(?<r>r.*)\.test$;
+        set $w y;
+        set $v y;
+        return "named $v $w $mapped $fresh";
+    }
+    server {
+        listen 9104;
+        server_name d.example;
+        ssl_preread on;
+        set $v $server_name;
+        return "default $v $server_name";
+    }
+    server {
+        listen 9104;
+        server_name a.example ~^(?<r>r.*)\.test$;
+        return "named $v $server_name";
+    }
+    server {
+        listen 9105;
+        server_name d.example;
+        ssl_preread on;
+        return "default [$v] $server_name";
+    }
+    server {
+        listen 9105;
+        server_name a.example ~^(?<r>r.*)\.test$;
+        set $v $server_name;
+        return "named [$v] $server_name";
+    }
+    server {
+        listen 9106;
+        server_name d.example;
+        ssl_preread on;
+        set $w <$v>;
+        set $v x;
+        return "default $w $v";
+    }
+    server {
+        listen 9106;
+        server_name a.example ~^(?<r>r.*)\.test$;
+        set $v y;
+        return "named $w $v";
+    }
+}
+'''
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9000
+tls = true
+sni = "a.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9000
+tls = true
+sni = "d.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9001
+tls = true
+sni = "a.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9001
+tls = true
+sni = "d.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9002
+tls = true
+sni = "a.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9002
+tls = true
+sni = "r1.test"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9002
+tls = true
+sni = "d.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9003
+tls = true
+sni = "a.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9003
+tls = true
+sni = "d.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9004
+tls = true
+sni = "a.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9004
+tls = true
+sni = "d.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9005
+tls = true
+sni = "a.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9005
+tls = true
+sni = "d.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9006
+tls = true
+sni = "a.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9006
+tls = true
+sni = "d.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9100
+preread = true
+sni = "a.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9100
+preread = true
+sni = "d.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9101
+preread = true
+sni = "a.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9101
+preread = true
+sni = "d.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9102
+preread = true
+sni = "a.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9102
+preread = true
+sni = "r1.test"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9102
+preread = true
+sni = "d.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9103
+preread = true
+sni = "a.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9103
+preread = true
+sni = "d.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9104
+preread = true
+sni = "a.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9104
+preread = true
+sni = "d.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9105
+preread = true
+sni = "a.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9105
+preread = true
+sni = "d.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9106
+preread = true
+sni = "a.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9106
+preread = true
+sni = "d.example"

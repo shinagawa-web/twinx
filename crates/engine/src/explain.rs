@@ -45,6 +45,8 @@ pub struct Connect {
 pub struct ChosenStream<'a> {
     pub on: &'a Socket,
     pub server: &'a StreamRead,
+    default: &'a StreamRead,
+    servers: &'a [StreamRead],
     pub named: Option<&'a ServerName>,
     pub default_at: Option<&'a str>,
     pub by_name: bool,
@@ -93,8 +95,8 @@ fn serve<'a>(servers: &'a [StreamRead], on: &'a Socket, to: &Connect) -> Result<
         None => None,
     };
     let (server, named, default_at) = found.map_or((default, None, default_at), |(s, n, _)| (s, Some(n), None));
-    let client = client_on(on, to.client).filter(|ip| !trusted(&server.level.real_ip_from, ip));
-    Ok(ChosenStream { on, server, named, default_at, by_name: ssl || preread, rejects: ssl && server.level.tls.reject_handshake, ssl, prereads: ssl && server.level.preread, udp: to.udp, local: local(on, to), client })
+    let client = client_on(on, to.client).filter(|ip| !trusted(&default.level.real_ip_from, ip));
+    Ok(ChosenStream { on, server, default, servers, named, default_at, by_name: ssl || preread, rejects: ssl && server.level.tls.reject_handshake, ssl, prereads: ssl && server.level.preread, udp: to.udp, local: local(on, to), client })
 }
 
 impl ChosenStream<'_> {
@@ -122,7 +124,7 @@ impl ChosenStream<'_> {
 
     pub fn text(&self, maps: &StreamMaps) -> Option<String> {
         let level = &self.server.level;
-        crate::stream_text::Connection { maps, level, local: self.local.as_ref(), client: self.client, udp: self.udp }.text(level.ret.as_ref()?)
+        crate::stream_text::Connection { maps, level, default: &self.default.level, servers: self.servers, named: self.named, local: self.local.as_ref(), client: self.client, udp: self.udp }.text(level.ret.as_ref()?)
     }
 }
 
@@ -215,7 +217,7 @@ pub fn follow_pass<'a>(accepted: &'a Accepted, first: ChosenStream<'a>, to: &Con
             let client = c.client;
             c = serve(&accepted.stream, on, &Connect { sni, ..to.clone() })?;
             c.rejects &= !secured;
-            c.client = client.filter(|ip| !trusted(&c.server.level.real_ip_from, ip));
+            c.client = client.filter(|ip| !trusted(&c.default.level.real_ip_from, ip));
             c.local = if unspecified { connected.clone() } else { Some(addr.clone()).filter(|a| !a.is_stand_in()) };
             steps.push(format!("stream server {}", c.server.at));
         } else if let Some(on) = http().find(|a| takes(a)) {

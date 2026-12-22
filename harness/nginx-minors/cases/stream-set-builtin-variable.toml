@@ -40,6 +40,15 @@ stream {
         set $mapped new;
         return "$ssl_protocol $mapped";
     }
+    server {
+        listen 9004;
+        return "[$own]";
+    }
+    server {
+        listen 9005;
+        set $own $protocol;
+        return $own;
+    }
 }
 '''
 
@@ -62,3 +71,13 @@ port = 9002
 scheme = "stream"
 address = "172.30.0.10"
 port = 9003
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9004
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 9005
