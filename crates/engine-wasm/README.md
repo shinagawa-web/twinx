@@ -84,6 +84,27 @@ const answer = explain(files, "nginx.conf", { scheme: "http", host: "example.com
 
 The location is the last one the request reaches after rewrites and internal redirects. `explain` follows `error_page` to a URI, a named location or a URL, more than once only with `recursive_error_pages on`, and does not check the size of the request.
 
+### A connection to a `stream` server
+
+With the scheme `stream`, `explain` says which server of the `stream` block takes a connection.
+
+```js
+const answer = explain(files, "nginx.conf", { scheme: "stream", host: "127.0.0.1", port: 9000 });
+```
+
+`host` is the address connected to, and `port` is required. `unix` (the path of a socket, in place of `host` and `port`), `udp` (`true` for a UDP listener) and `sni` are optional. `method`, `path`, `headers`, `version`, `host_header`, `authority`, `files` and `resumed_hostname` are an error.
+
+The answer has the same fields. `location` and `status` are `null`, and:
+
+| Field | Holds |
+|---|---|
+| `server` | the `default_server` of the address, or else its first server; `reason` is `default_server` or `first`, and `name` is `null` |
+| `settings` | each `listen`, `ssl_preread`, and `proxy_pass`, `pass` or `return`, as written |
+| `not_evaluated` | `pass`, a `return` with a variable, and what is listed below |
+| `answer` | the text of a `return` without a variable in `text`, or `null` when there is none or something is in `not_evaluated` |
+
+The server is not yet chosen by name. Where nginx 1.25 or later could choose another server by `sni` (on an address with `listen ... ssl`, or with `ssl_preread on` in the server), `not_evaluated` has a `server_name` with the names of each other server on that address, at the place of that server. On an address with `listen ... ssl` it also has an `ssl_reject_handshake on` of the server, at the place of the server, and an `ssl_preread on` when another server on the address has a name.
+
 ## Limits
 
 Blocks can be nested 32 deep, includes 128 deep, and the text read through all includes can be 4 MiB. Beyond that the answer is an error. A check blocks its thread: a typical configuration takes about a millisecond, 1 MB of `server` blocks 0.25 to 0.35 seconds and 4 MB about a second. A page that takes any text should call `check` in a worker.

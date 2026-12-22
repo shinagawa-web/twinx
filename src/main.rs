@@ -580,24 +580,31 @@ fn forked(child: pid_t, config: &Arc<conf::Config>, listeners: &[http::Listener]
 
 fn worker(config: &Arc<conf::Config>, listeners: &[http::Listener], set: &sigset_t, n: usize) -> ! {
     set_environment(config);
-    let limit = config.rlimit_nofile.map(|n| libc::rlimit { rlim_cur: n, rlim_max: n });
-    if let Some(l) = limit { unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &l) }; }
-    if let Some(n) = config.rlimit_core {
-        let l = libc::rlimit { rlim_cur: n, rlim_max: n };
-        if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &l) } == -1 { alert(config, &format!("setrlimit(RLIMIT_CORE, {n}) failed {}", http::os_error(&std::io::Error::last_os_error()))) }
-    }
     if config.priority != 0 && unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, config.priority) } == -1 {
         alert(config, &format!("setpriority({}) failed {}", config.priority, http::os_error(&std::io::Error::last_os_error())));
     }
+    if let Some(n) = config.rlimit_nofile { set_limit(config, libc::RLIMIT_NOFILE, "RLIMIT_NOFILE", n) }
+    if let Some(n) = config.rlimit_core { set_limit(config, libc::RLIMIT_CORE, "RLIMIT_CORE", n) }
     if let Some(u) = &config.user { switch_user(config, u) }
     if let Some(cpus) = config.worker_cpus(n) { set_affinity(config, &cpus) }
-    if let Some((dir, Err(e))) = config.working_directory.as_ref().map(|d| (d, std::env::set_current_dir(d))) {
-        alert(config, &twinx_engine::conf::chdir_failed(dir.display(), http::os_error(&e)));
-        std::process::exit(2)
-    }
+    if !enter_working_directory(config) { std::process::exit(2) }
     let listeners = http::own(listeners, n).unwrap_or_else(|e| fail(&format!("dup() failed ({e})"), None));
     serve(config, &listeners, set, n, None);
     std::process::exit(0)
+}
+
+fn set_limit(config: &conf::Config, resource: libc::__rlimit_resource_t, name: &str, n: u64) {
+    let limit = libc::rlimit { rlim_cur: n, rlim_max: n };
+    if unsafe { libc::setrlimit(resource, &limit) } == -1 {
+        alert(config, &format!("setrlimit({name}, {n}) failed {}", http::os_error(&std::io::Error::last_os_error())));
+    }
+}
+
+fn enter_working_directory(config: &conf::Config) -> bool {
+    let Some(dir) = config.working_directory.as_ref().filter(|d| !d.as_os_str().is_empty()) else { return true };
+    let Err(e) = std::env::set_current_dir(dir) else { return true };
+    alert(config, &twinx_engine::conf::chdir_failed(dir.display(), http::os_error(&e)));
+    false
 }
 
 fn set_affinity(config: &conf::Config, cpus: &[usize]) {
@@ -1380,6 +1387,42 @@ mod tests {
         let a = std::fs::read_to_string(dir.join("a.log")).unwrap();
         assert!(a.ends_with(&format!(" [alert] {}#0: chdir(\"wd\") failed\n", std::process::id())));
         assert_eq!(std::fs::read_to_string(dir.join("b.log")).unwrap(), "");
+    }
+
+    fn alerts_of(name: &str, text: &str, act: impl FnOnce(&mut conf::Config)) -> Vec<String> {
+        let dir = std::env::temp_dir().join(format!("twinx-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let main = config::parse(&format!("error_log a.log; {text} events {{ }}"), Path::new("t.conf"), &crate::disk::Disk).unwrap();
+        act(&mut conf::build(&main, &dir).unwrap());
+        let log = std::fs::read_to_string(dir.join("a.log")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        log.lines().filter_map(|l| l.split_once("#0: ").map(|(_, message)| message.to_string())).collect()
+    }
+
+    #[test]
+    fn a_limit_that_cannot_be_set_is_an_alert() {
+        let n = i64::MAX as u64;
+        let lines = alerts_of("rlimit", &format!("worker_rlimit_nofile {n};"), |c| set_limit(c, libc::RLIMIT_NOFILE, "RLIMIT_NOFILE", c.rlimit_nofile.unwrap()));
+        assert_eq!(lines, [format!("setrlimit(RLIMIT_NOFILE, {n}) failed (1: Operation not permitted)")]);
+    }
+
+    #[test]
+    fn an_empty_working_directory_is_ignored() {
+        let lines = alerts_of("workdir-empty", "working_directory \"\";", |c| {
+            assert_eq!(c.working_directory.as_deref(), Some(Path::new("")));
+            assert!(enter_working_directory(c));
+        });
+        assert_eq!(lines, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_working_directory_that_cannot_be_entered_is_an_alert() {
+        let lines = alerts_of("workdir-missing", "", |c| {
+            assert!(enter_working_directory(c));
+            c.working_directory = Some("/nonexistent/twinx".into());
+            assert!(!enter_working_directory(c));
+        });
+        assert_eq!(lines, ["chdir(\"/nonexistent/twinx\") failed (2: No such file or directory)"]);
     }
 
     #[test]
