@@ -157,7 +157,7 @@ caps=(); for a in "$@"; do [ "$a" != --profile ] || caps=(--cap-add PERFMON); do
 # descriptors, local ports and, up to v0.3.0, a thread per connection.
 chmod -R a+rwX "$work/out"; chmod a+rx "$binary"
 exec docker run --rm --network none --user 1000:1000 --cap-drop ALL "${caps[@]}" --security-opt no-new-privileges \
-  --memory 4g --pids-limit 32768 --ulimit nofile=65536:65536 \
+  --memory 4g --pids-limit 32768 --ulimit nofile="$(h=$(ulimit -Hn); [ "$h" != unlimited ] && [ "$h" -lt 65536 ] && echo "$h:$h" || echo 65536:65536)" \
   --sysctl net.ipv4.ip_local_port_range="1024 65535" --sysctl net.ipv4.ip_local_reserved_ports="$reserved_ports" --sysctl net.ipv4.tcp_tw_reuse=1 \
   --tmpfs /work:rw,exec,size=2g \
   -v "$PWD/$binary:/twinx/twinx:ro" -v "$PWD/$work/out:/results" -v "$PWD/$work/kept:/kept:ro" \

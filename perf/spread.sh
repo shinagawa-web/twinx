@@ -10,6 +10,7 @@ if ! docker info >/dev/null 2>&1; then
 fi
 out=perf/spread/$label
 mkdir -p "$out"
+ulimit -Hn > "$out/nofile.txt"
 { date -u +%FT%TZ; uname -r -m; nproc; lscpu; grep -m1 microcode /proc/cpuinfo || true; free -m; head -1 /proc/stat; } > "$out/machine.txt"
 names=()
 while IFS= read -r n; do names+=(--scenario "$n"); done < perf/spread.txt
