@@ -1,0 +1,10 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        large_client_header_buffers 0 8k;
+    }
+}
+error_log "a;
+'''

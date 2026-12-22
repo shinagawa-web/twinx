@@ -140,14 +140,30 @@ pub const HTTP_NOTES: &[(&str, &str, &str)] = &[
     ),
 ];
 
-pub fn expires(names: &crate::vars::Names, args: &[String]) -> Result<Template, String> {
+pub fn expires<V>(args: &[String], parse: impl FnOnce(&str) -> Result<crate::template::Template<V>, String>) -> Result<crate::template::Template<V>, String> {
     let refused = |why: &str| format!("\"expires\" directive {why}");
     let last = args.last().map_or("", String::as_str);
     if args.len() > 1 && args[0] != "modified" { return Err(refused("invalid value")); }
-    let t = Template::parse_in(names, &args.join(" "))?;
-    let literal = t.0.iter().all(|p| matches!(p, crate::vars::Part::Text(_)));
+    let t = parse(&args.join(" "))?;
+    let literal = t.0.iter().all(|p| matches!(p, crate::template::Part::Text(_)));
     if literal { crate::expires::read(last, args.len() > 1).map_err(refused)?; }
     Ok(t)
+}
+
+pub fn disable_symlinks<V>(args: &[String], parse: impl Fn(&str) -> Result<crate::template::Template<V>, String>) -> Result<(u8, Option<crate::template::Template<V>>), String> {
+    const VALUES: [(&str, u8); 3] = [("off", crate::symlinks::OFF), ("on", crate::symlinks::ON), ("if_not_owner", crate::symlinks::IF_NOT_OWNER)];
+    let (mut mode, mut from) = (None, None);
+    for a in args {
+        match (a.strip_prefix("from="), VALUES.iter().find(|v| v.0 == a)) {
+            (Some(f), _) => from = Some(parse(f)?),
+            (None, Some(v)) => mode = Some(v.1),
+            _ => return Err(format!("invalid parameter \"{a}\"")),
+        }
+    }
+    let Some(mode) = mode else { return Err("\"disable_symlinks\" must have \"off\", \"on\" or \"if_not_owner\" parameter".into()) };
+    if args.len() > 1 && from.is_none() { return Err(format!("duplicate parameters \"{}\"", args.join(" "))) }
+    if mode == crate::symlinks::OFF && from.is_some() { return Err("\"from=\" cannot be used with \"off\" parameter".into()) }
+    Ok((mode, from))
 }
 
 pub fn add_header(names: &crate::vars::Names, args: &[String], at: &str) -> Result<(String, Template, bool, Written), String> {
@@ -192,10 +208,7 @@ impl Builder<'_> {
             }
             "client_max_body_size" => level.max_body = Some(offset(&d.args[0]).map_err(at)?).filter(|&n| n > 0).unwrap_or(u64::MAX),
             "large_client_header_buffers" | "connection_pool_size" | "client_header_buffer_size" => {
-                let number = d.args.len() == 1 || atoi(&d.args[0]) && d.args[0].parse::<u64>().is_ok_and(|n| n > 0);
-                let bytes = size(d.args.last().unwrap()).ok().filter(|_| number);
-                let bytes = bytes.ok_or_else(|| at(format!("\"{}\" directive invalid value", d.name)))?;
-                let bytes = pool_size(&d.name, bytes).map_err(at)?;
+                let bytes = crate::units::header_buffers(d).map_err(at)?;
                 match d.name.as_str() {
                     "large_client_header_buffers" => level.large_header_buffers = (d.args[0].parse().unwrap_or(0), bytes),
                     "client_header_buffer_size" => level.header_buffer = bytes,
@@ -221,20 +234,7 @@ impl Builder<'_> {
             }
             "resolver_timeout" => level.resolver_timeout = millis(&d.args[0]).map_err(at)?,
             "send_timeout" => level.send_timeout = millis(&d.args[0]).map_err(at)?,
-            "disable_symlinks" => {
-                const VALUES: [(&str, u8); 3] = [("off", crate::symlinks::OFF), ("on", crate::symlinks::ON), ("if_not_owner", crate::symlinks::IF_NOT_OWNER)];
-                let mut set = (None, None);
-                for a in &d.args {
-                    match (a.strip_prefix("from="), VALUES.iter().find(|v| v.0 == a)) {
-                        (Some(f), _) if set.1.is_none() => set.1 = Some(self.template(f).map_err(at)?),
-                        (None, Some(v)) if set.0.is_none() => set.0 = Some(v.1),
-                        _ => return Err(at(format!("invalid parameter \"{a}\""))),
-                    }
-                }
-                let Some(mode) = set.0 else { return Err(at("\"off\", \"on\" or \"if_not_owner\" parameter expected".into())) };
-                if mode == crate::symlinks::OFF && set.1.is_some() { return Err(at("\"from=\" cannot be used with \"off\" parameter".into())) }
-                level.disable_symlinks = (mode, set.1);
-            }
+            "disable_symlinks" => level.disable_symlinks = disable_symlinks(&d.args, |s| self.template(s)).map_err(at)?,
             "keepalive_requests" => level.keepalive_requests = crate::units::num(&d.args[0]).map_err(|()| at(format!("\"{}\" directive invalid number", d.name)))?,
             "keepalive_time" => level.keepalive_time = millis(&d.args[0]).map_err(|_| at(format!("\"{}\" directive invalid value", d.name)))?,
             "keepalive_timeout" => {
@@ -272,7 +272,7 @@ impl Builder<'_> {
             "postpone_output" => level.postpone_output = size(&d.args[0]).map_err(|_| invalid())?,
             "tcp_nodelay" => level.tcp_nodelay = flag(d).map_err(at)?,
             "post_action" => level.post_action = Some(d.args[0].clone()).filter(|a| a != "off"),
-            "expires" => level.expires = Some(expires(&self.names, &d.args).map_err(at)?),
+            "expires" => level.expires = Some(expires(&d.args, |s| self.template(s)).map_err(at)?),
             "limit_rate" => level.limit_rate = size_value(&self.names, &d.args[0]).map_err(at)?,
             "limit_rate_after" => level.limit_rate_after = size_value(&self.names, &d.args[0]).map_err(at)?,
             "early_hints" => level.early_hints = d.args.iter().map(|a| self.template(a)).collect::<Result<_, _>>().map_err(at)?,

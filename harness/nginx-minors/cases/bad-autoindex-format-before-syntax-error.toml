@@ -1,0 +1,10 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        autoindex_format yaml;
+    }
+}
+error_log "a;
+'''

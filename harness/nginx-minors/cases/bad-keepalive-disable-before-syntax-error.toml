@@ -1,0 +1,10 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        keepalive_disable msie6 opera;
+    }
+}
+error_log "a;
+'''

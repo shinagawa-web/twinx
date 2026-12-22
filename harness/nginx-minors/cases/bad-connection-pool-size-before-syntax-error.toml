@@ -1,0 +1,10 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        connection_pool_size 120;
+    }
+}
+error_log "a;
+'''

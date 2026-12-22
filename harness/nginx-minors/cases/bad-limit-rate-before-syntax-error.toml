@@ -1,0 +1,10 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        limit_rate 1g;
+    }
+}
+error_log "a;
+'''

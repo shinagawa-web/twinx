@@ -152,7 +152,8 @@ fn disable_symlinks() {
     assert_eq!((a.disable_symlinks.0, a.disable_symlinks.1.is_some()), (crate::symlinks::ON, true));
     assert!(build_text("http { disable_symlinks off from=/x; }").unwrap_err().contains("\"from=\" cannot be used with \"off\" parameter"));
     assert!(build_text("http { disable_symlinks yes; }").unwrap_err().contains("invalid parameter \"yes\""));
-    assert!(build_text("http { disable_symlinks from=/x; }").unwrap_err().contains("parameter expected"));
+    assert!(build_text("http { disable_symlinks from=/x; }").unwrap_err().contains("\"disable_symlinks\" must have \"off\", \"on\" or \"if_not_owner\" parameter"));
+    assert!(build_text("http { disable_symlinks on off; }").unwrap_err().contains("duplicate parameters \"on off\""));
 }
 
 #[test]

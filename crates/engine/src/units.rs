@@ -73,9 +73,18 @@ pub fn millis(s: &str) -> Result<Duration, String> {
 }
 
 pub fn size_value(names: &Names, s: &str) -> Result<Template, String> {
-    let t = Template::parse_in(names, s)?;
+    size_template(s, Template::parse_in(names, s)?)
+}
+
+pub fn size_template<V>(s: &str, t: crate::template::Template<V>) -> Result<crate::template::Template<V>, String> {
     if t.0.iter().all(|p| matches!(p, Part::Text(_))) { size(s)?; }
     Ok(t)
+}
+
+pub fn header_buffers(d: &Directive) -> Result<u64, String> {
+    let number = d.args.len() == 1 || atoi(&d.args[0]) && d.args[0].parse::<u64>().is_ok_and(|n| n > 0);
+    let bytes = d.args.last().and_then(|a| size(a).ok()).filter(|&n| number && (d.args.len() == 1 || n > 0)).ok_or("invalid value")?;
+    pool_size(&d.name, bytes)
 }
 
 pub fn check_buffers(m: &str, (first, (count, size)): (u64, (u64, u64)), (busy, write, max): (Option<u64>, Option<u64>, u64)) -> Result<(), String> {

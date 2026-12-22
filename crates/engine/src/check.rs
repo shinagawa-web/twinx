@@ -47,7 +47,7 @@ fn refusal_in(block: &[Directive], ctx: Context, defaults: &mut Vec<(String, usi
             let refusal = crate::listen::listen_refusal(d, ctx);
             if ctx == Context::HttpServer && d.name == "listen" { listen_warnings(d, refusal.as_deref(), warnings) }
             refusal
-        }).or_else(|| bad_value(d, ctx)).or_else(|| duplicate(&block[..i], d, ctx, defaults)).or_else(|| {
+        }).or_else(|| bad_value(&block[..i], d, ctx)).or_else(|| duplicate(&block[..i], d, ctx, defaults)).or_else(|| {
             warnings_at(block, i, ctx, warnings);
             let inner = d.block.as_deref().filter(|_| !DATA_BLOCKS.contains(&d.name.as_str()))?;
             refusal_in(inner, inner_context(ctx, &d.name)?, defaults, ends, warnings)
@@ -194,14 +194,16 @@ fn uncertified(block: &[Directive]) -> Option<String> {
     Some(no_certificate("listen ... ssl", at))
 }
 
-fn bad_value(d: &Directive, ctx: Context) -> Option<String> {
+fn bad_value(before: &[Directive], d: &Directive, ctx: Context) -> Option<String> {
     use crate::units::{flag, millis, num, offset, seconds, size, word};
     use Context::*;
     if !matches!(ctx, Http | HttpServer | HttpLocation | HttpServerIf | HttpLocationIf | HttpLimitExcept) { return None }
     let a = d.args.first()?;
     let invalid = |ok: bool| (!ok).then(|| format!("\"{}\" directive invalid value in {}", d.name, d.at));
     let among = |words: &[&str]| word(a, &words.iter().map(|w| (*w, ())).collect::<Vec<_>>()).err().map(|e| format!("{e} in {}", d.at));
-    match d.name.as_str() {
+    let unresolved = |s: &str| crate::template::Template::<()>::parse_with(s, |_| Ok(()));
+    let refused = |e: String| crate::units::at(d, e);
+    let found = match d.name.as_str() {
         "client_max_body_size" => invalid(offset(a).is_ok()),
         "client_body_buffer_size" | "sendfile_max_chunk" | "postpone_output" => invalid(size(a).is_ok()),
         "client_body_timeout" | "client_header_timeout" | "send_timeout" | "lingering_time" | "lingering_timeout" => invalid(millis(a).is_ok()),
@@ -212,8 +214,19 @@ fn bad_value(d: &Directive, ctx: Context) -> Option<String> {
         "server_tokens" => among(&["off", "on", "build"]),
         "if_modified_since" => among(&["off", "exact", "before"]),
         "lingering_close" => among(&["off", "on", "always"]),
-        _ => None,
-    }
+        "limit_rate" | "limit_rate_after" => unresolved(a).and_then(|t| crate::units::size_template(a, t)).err().map(refused),
+        "expires" => crate::conf::http::expires(&d.args, unresolved).err().map(refused),
+        "disable_symlinks" => crate::conf::http::disable_symlinks(&d.args, unresolved).err().map(refused),
+        "large_client_header_buffers" | "client_header_buffer_size" | "connection_pool_size" => crate::units::header_buffers(d).err().map(refused),
+        "keepalive_disable" => crate::conf::bitmask::values(&d.name, &d.args).err().map(refused),
+        "autoindex_format" => crate::autoindex::Format::parse(a).err().map(refused),
+        "aio" => match a.strip_prefix("threads=") {
+            Some(pool) => unresolved(pool).err().map(refused),
+            None => invalid(["on", "off", "threads"].contains(&a.as_str())),
+        },
+        _ => return None,
+    };
+    crate::conf::once(before, d).err().or(found)
 }
 
 fn duplicate(before: &[Directive], d: &Directive, ctx: Context, defaults: &mut Vec<(String, usize)>) -> Option<String> {
@@ -437,13 +450,37 @@ mod tests {
             ("sendfile maybe", "invalid value \"maybe\" in \"sendfile\" directive, it must be \"on\" or \"off\""),
             ("server_tokens maybe", "invalid value \"maybe\""),
             ("if_modified_since later", "invalid value \"later\""),
+            ("limit_rate 1g", "\"limit_rate\" directive invalid value"),
+            ("limit_rate ${a", "the closing bracket in \"a\" variable is missing"),
+            ("limit_rate_after fast", "\"limit_rate_after\" directive invalid value"),
+            ("limit_rate 1k; limit_rate fast", "\"limit_rate\" directive is duplicate"),
+            ("expires later", "\"expires\" directive invalid value"),
+            ("expires later $a", "\"expires\" directive invalid value"),
+            ("expires @25h", "\"expires\" directive daily time value must be less than 24 hours"),
+            ("aio thread", "\"aio\" directive invalid value"),
+            ("aio threads=$", "invalid variable name"),
+            ("large_client_header_buffers 0 8k", "\"large_client_header_buffers\" directive invalid value"),
+            ("large_client_header_buffers 4 8x", "\"large_client_header_buffers\" directive invalid value"),
+            ("large_client_header_buffers 4 0", "\"large_client_header_buffers\" directive invalid value"),
+            ("client_header_buffer_size 1g", "\"client_header_buffer_size\" directive invalid value"),
+            ("connection_pool_size 64", "the pool size must be no less than 112"),
+            ("connection_pool_size 120", "the pool size must be a multiple of 16"),
+            ("disable_symlinks yes", "invalid parameter \"yes\""),
+            ("disable_symlinks from=/a", "\"disable_symlinks\" must have \"off\", \"on\" or \"if_not_owner\" parameter"),
+            ("disable_symlinks on off", "duplicate parameters \"on off\""),
+            ("disable_symlinks off from=/a", "\"from=\" cannot be used with \"off\" parameter"),
+            ("keepalive_disable msie6 opera", "invalid value \"opera\""),
+            ("autoindex_format yaml", "invalid value \"yaml\""),
         ] {
             for tail in ["}\n", "error_log \"a;\n"] {
                 let text = format!("http {{\n server {{\n  listen 80;\n  {line};\n }}\n}}\n{tail}");
                 assert_eq!(reported(&text, ""), format!("{want} in t:4"), "{text}");
             }
         }
-        for line in ["client_max_body_size 10M", "send_timeout 1m30s", "keepalive_timeout 5s 5", "sendfile ON", "server_tokens build", "if_modified_since exact"] {
+        for line in ["client_max_body_size 10M", "send_timeout 1m30s", "keepalive_timeout 5s 5", "sendfile ON", "server_tokens build", "if_modified_since exact",
+            "limit_rate $nosuch", "limit_rate_after 1m", "expires modified $nosuch", "expires -1", "aio threads=nosuch", "aio threads=$nosuch", "aio on",
+            "large_client_header_buffers 4 8k", "client_header_buffer_size 1k", "connection_pool_size 256", "disable_symlinks on from=$nosuch",
+            "keepalive_disable none; keepalive_disable msie6", "autoindex_format JSON"] {
             let text = format!("http {{\n server {{\n  {line};\n }}\n}}\n}}\n");
             assert_eq!(reported(&text, ""), "unexpected \"}\" in t:6", "{text}");
         }
