@@ -272,6 +272,12 @@ impl AsyncWrite for Writing<'_, '_> {
     }
 }
 
+impl AsyncRead for Writing<'_, '_> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context, buf: &mut ReadBuf) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut **self.0.borrow_mut()).poll_read(cx, buf)
+    }
+}
+
 impl Writing<'_, '_> {
     pub async fn gone(&self) {
         use std::os::fd::AsRawFd;
