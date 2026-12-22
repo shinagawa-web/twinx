@@ -2508,6 +2508,26 @@ fn header_params(headers: &[(String, String)], hidden: &[&str]) -> Vec<(String, 
     params
 }
 
+fn own_params(set: &[(String, Template, bool)], r: &Request, sent: &Sent) -> Vec<(String, Vec<u8>)> {
+    let is_host = |n: &str| n.eq_ignore_ascii_case("HTTP_HOST");
+    let only_hides = |n: &str, t: &Template| is_host(n) && n.starts_with("HTTP_") && t.fixed() == Some("");
+    let given = set.iter().filter(|(n, t, _)| !only_hides(n, t)).map(|(n, t, skip)| (n.clone(), crate::vars::bytes(&t.render(r, sent)), *skip));
+    let mut own: Vec<_> = given.filter(|p| !(p.2 && p.1.is_empty())).map(|p| (p.0, p.1)).collect();
+    if !set.iter().any(|p| is_host(&p.0)) {
+        let port = crate::vars::request_port(r);
+        let host = [r.host.as_deref().unwrap_or(&r.server_name), if port.is_empty() { "" } else { ":" }, port].concat();
+        if !host.is_empty() { own.push(("HTTP_HOST".into(), crate::vars::bytes(&host))) }
+    }
+    own
+}
+
+fn hidden_params(set: &[(String, Template, bool)], cached: bool) -> Vec<&str> {
+    let mut hidden: Vec<&str> = set.iter().map(|p| p.0.as_str()).collect();
+    if !set.iter().any(|p| p.0.eq_ignore_ascii_case("HTTP_HOST") && !p.0.starts_with("HTTP_")) { hidden.push("HTTP_HOST") }
+    if cached { hidden.extend(CACHE_HIDDEN) }
+    hidden
+}
+
 async fn fastcgi(f: &Proxy, level: &Level, r: &Request, client: Option<&mut Stream>) -> Response {
     let get = matches!(r.method.as_str(), "GET" | "HEAD") || r.method == "POST" && level.fastcgi_cache_post;
     let Ok(zone) = cache_zone(level.fastcgi_cache.as_ref().filter(|_| get), level, r) else { return special(500) };
@@ -2623,11 +2643,9 @@ type FastcgiCache<'a> = (Option<&'a Arc<crate::cache::Zone>>, &'a str, Option<&'
 async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option<&mut Stream>, (zone, key, stored, revalidate): FastcgiCache<'_>, failed: &RefCell<String>) -> Response {
     let fail = |cause: &str| { *failed.borrow_mut() = cause.to_string(); };
     body_read(r);
-    let own: Vec<(String, Vec<u8>)> = level.fastcgi_param.iter().map(|(n, t, skip)| (n.clone(), crate::vars::bytes(&t.render(r, &Sent::default())), *skip)).filter(|p| !(p.2 && p.1.is_empty())).map(|p| (p.0, p.1)).collect();
-    let mut hidden: Vec<&str> = level.fastcgi_param.iter().map(|p| p.0.as_str()).collect();
-    if level.fastcgi_cache.is_some() { hidden.extend(CACHE_HIDDEN) }
+    let hidden = hidden_params(&level.fastcgi_param, level.fastcgi_cache.is_some());
     let mut params = if level.fastcgi_pass_request_headers { header_params(&r.headers, &hidden) } else { Vec::new() };
-    params.splice(0..0, own);
+    params.splice(0..0, own_params(&level.fastcgi_param, r, &Sent::default()));
     let asked = revalidate.map(|e| e.conditions()).unwrap_or_default().into_iter().map(|(n, v)| (format!("HTTP_{}", n.to_ascii_uppercase().replace('-', "_")), v.into_bytes()));
     params.extend(asked.filter(|(n, _)| !level.fastcgi_param.iter().any(|p| p.0 == *n)).collect::<Vec<_>>());
     let file = r.body_file.as_ref().filter(|_| level.fastcgi_pass_request_body).map(|f| std::fs::read(f).unwrap_or_default());
@@ -4755,11 +4773,9 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let mut req = if crate::vars::plain(req.as_bytes()) { req.into_bytes() } else { crate::vars::bytes(&req) };
     if let Some(what) = level.proxy_h2.then(|| crate::h2::too_long(&req, sending.authority)).flatten() { error_log(level, r, &format!("too long http2 {what}")); return special(500) }
     if level.uwsgi {
-        let own: Vec<(String, Vec<u8>)> = level.uwsgi_param.iter().map(|(n, t, skip)| (n.clone(), crate::vars::bytes(&t.render(r, &sent)), *skip)).filter(|p| !(p.2 && p.1.is_empty())).map(|p| (p.0, p.1)).collect();
-        let mut hidden: Vec<&str> = level.uwsgi_param.iter().map(|p| p.0.as_str()).collect();
-        if level.proxy_cache.is_some() { hidden.extend(CACHE_HIDDEN) }
+        let hidden = hidden_params(&level.uwsgi_param, level.proxy_cache.is_some());
         let mut params = if level.uwsgi_pass_request_headers { header_params(&r.headers, &hidden) } else { Vec::new() };
-        params.splice(0..0, own);
+        params.splice(0..0, own_params(&level.uwsgi_param, r, &sent));
         let asked = stale.iter().filter(|_| revalidate).flat_map(|e| e.conditions()).map(|(n, v)| (format!("HTTP_{}", n.to_ascii_uppercase().replace('-', "_")), v.into_bytes()));
         params.extend(asked.filter(|(n, _)| !level.uwsgi_param.iter().any(|p| p.0 == *n)).collect::<Vec<_>>());
         req = match crate::uwsgi::packet(&params, level.uwsgi_modifier) {
@@ -4769,11 +4785,9 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         if let Some(t) = &level.uwsgi_string { req.extend_from_slice(t.as_bytes()) }
     }
     if level.scgi {
-        let own: Vec<(String, Vec<u8>)> = level.scgi_param.iter().map(|(n, t, skip)| (n.clone(), crate::vars::bytes(&t.render(r, &sent)), *skip)).filter(|p| !(p.2 && p.1.is_empty())).map(|p| (p.0, p.1)).collect();
-        let mut hidden: Vec<&str> = level.scgi_param.iter().map(|p| p.0.as_str()).collect();
-        if level.proxy_cache.is_some() { hidden.extend(CACHE_HIDDEN) }
+        let hidden = hidden_params(&level.scgi_param, level.proxy_cache.is_some());
         let mut params = if level.scgi_pass_request_headers { header_params(&r.headers, &hidden) } else { Vec::new() };
-        params.splice(0..0, own);
+        params.splice(0..0, own_params(&level.scgi_param, r, &sent));
         let asked = stale.iter().filter(|_| revalidate).flat_map(|e| e.conditions()).map(|(n, v)| (format!("HTTP_{}", n.to_ascii_uppercase().replace('-', "_")), v.into_bytes()));
         params.extend(asked.filter(|(n, _)| !level.scgi_param.iter().any(|p| p.0 == *n)).collect::<Vec<_>>());
         req = crate::scgi::netstring(if pass_body { length.unwrap_or(0) } else { 0 }, &params);
@@ -6111,6 +6125,30 @@ pub(crate) mod tests {
         let p = |n: &str, v: &str| (n.to_string(), v.as_bytes().to_vec());
         assert_eq!(header_params(&headers, &["HTTP_X_BLAH"]), [p("HTTP_COOKIE", "a; b; c"), p("HTTP_X_FOO", "1, 2")]);
         assert_eq!(header_params(&[h("If-Range", "x"), h("X-Blah", "y")], &CACHE_HIDDEN), [p("HTTP_X_BLAH", "y")]);
+    }
+
+    #[test]
+    fn own_params_end_with_the_default_host() {
+        let set = |n: &str, v: &str, skip| (n.to_string(), Template::parse(v).unwrap(), skip);
+        let p = |n: &str, v: &str| (n.to_string(), v.as_bytes().to_vec());
+        let own = |s: &[(String, Template, bool)], r: &Request| own_params(s, r, &Sent::default());
+        let mut r = crate::vars::tests::request();
+        (r.server_name, r.host) = ("name".into(), None);
+        r.headers.retain(|h| !h.0.eq_ignore_ascii_case("host"));
+        assert_eq!(own(&[set("A", "1", false)], &r), [p("A", "1"), p("HTTP_HOST", "name")]);
+        r.host = Some("example.com".into());
+        r.headers.push(("Host".into(), "EXAMPLE.com:81".into()));
+        assert_eq!(own(&[], &r), [p("HTTP_HOST", "example.com:81")]);
+        assert_eq!(own(&[set("HTTP_HOST", "own", false)], &r), [p("HTTP_HOST", "own")]);
+        assert_eq!(own(&[set("Http_Host", "own", false)], &r), [p("Http_Host", "own")]);
+        assert_eq!(own(&[set("HTTP_HOST", "", false)], &r), []);
+        assert_eq!(own(&[set("HTTP_HOST", "$arg_none", false)], &r), [p("HTTP_HOST", "")]);
+        assert_eq!(own(&[set("HTTP_HOST", "$arg_none", true)], &r), []);
+        (r.server_name, r.host) = ("".into(), None);
+        r.headers.pop();
+        assert_eq!(own(&[], &r), []);
+        assert_eq!(hidden_params(&[], false), ["HTTP_HOST"]);
+        assert_eq!(hidden_params(&[set("Http_Host", "own", false)], false), ["Http_Host"]);
     }
 
     fn exchanged(s: &Server, target: &str) -> String {
@@ -7609,7 +7647,7 @@ pub(crate) mod tests {
         assert!(got.starts_with("HTTP/1.1 200 ") && got.ends_with("body"), "{got}");
         let sent = told.told.lock().unwrap()[0].clone();
         let (_, content, _) = crate::fastcgi::next(&sent[16..]).unwrap();
-        assert_eq!(&sent[16..][content], b"\x08\x06HTTP_X_Aforced\x04\x00KEPT\x03\x04URI/p?x\x08\x01HTTP_X_Bb");
+        assert_eq!(&sent[16..][content], b"\x08\x06HTTP_X_Aforced\x04\x00KEPT\x03\x04URI/p?x\x09\x09HTTP_HOSTlocalhost\x08\x01HTTP_X_Bb");
         assert!(exchanged(s, "/o").starts_with("HTTP/1.1 200 "));
         assert!(told.told.lock().unwrap()[1].windows(7).any(|w| w == b"\x05\x01OUTER"[..7].as_ref()));
         assert!(exchanged(s, "/c").starts_with("HTTP/1.1 502 "));

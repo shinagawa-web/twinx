@@ -469,7 +469,7 @@ fn set_cookie(headers: &[(String, String)], name: &str) -> Option<String> {
     })
 }
 
-fn request_port(r: &Request) -> &str {
+pub fn request_port(r: &Request) -> &str {
     let target = r.line.split(' ').filter(|w| !w.is_empty()).nth(1).unwrap_or_default();
     let absolute = target.split_once("://").filter(|_| !target.starts_with('/')).map(|(_, rest)| rest.split(['/', '?']).next().unwrap_or_default());
     let host = absolute.or_else(|| r.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("host")).map(|h| h.1.as_str())).unwrap_or_default();
