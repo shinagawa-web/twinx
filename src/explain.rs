@@ -12,8 +12,8 @@ use twinx_engine::follow::{self, Answer, Step};
 use twinx_engine::script::{At, Env, Value, Values};
 use twinx_engine::pass::PlainPass;
 
-pub const USAGE: &str = "usage: twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...] [-s NAME] [--http VERSION] [--unix PATH] [-g DIRECTIVES]
-       twinx explain <config> stream|mail HOST:PORT [-s NAME] [-g DIRECTIVES]
+pub const USAGE: &str = "usage: twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...] [-s NAME] [--http VERSION] [--unix PATH] [-g DIRECTIVES] [--nginx VERSION]
+       twinx explain <config> stream|mail HOST:PORT [-s NAME] [-g DIRECTIVES] [--nginx VERSION]
 
 Reads <config> as `twinx check` does and says which server and which location
 a request goes to, one line each, as below. The options are:
@@ -27,6 +27,9 @@ a request goes to, one line each, as below. The options are:
                     address and port of <URL>
   -g DIRECTIVES     global directives out of the configuration file, as
                     nginx -g takes them
+  --nginx VERSION   the nginx version to answer for, from 1.18 to 1.31; only
+                    the minor of a full version such as 1.24.0 counts (the
+                    default is 1.30)
 
 -s is read on an address with listen ... ssl, and with --http 3; elsewhere the
 client speaks no TLS and it has no effect. When nginx ends the handshake with
@@ -253,17 +256,17 @@ fn version(given: &str) -> Result<&'static str, String> {
     }
 }
 
-pub fn globals(list: &[String]) -> Result<(String, Vec<String>), String> {
+pub fn take(list: &[String], wanted: &str) -> Result<(Option<String>, Vec<String>), String> {
     let (first, options) = list.split_at(list.len().min(2));
-    let (mut globals, mut rest) = (String::new(), first.to_vec());
+    let (mut taken, mut rest) = (None, first.to_vec());
     for option in options.chunks(2) {
         match option {
-            [name, value] if name == "-g" => globals = value.clone(),
-            [name] if name == "-g" => return Err("option \"-g\" requires an argument".into()),
+            [name, value] if name == wanted => taken = Some(value.clone()),
+            [name] if name == wanted => return Err(format!("option \"{name}\" requires an argument")),
             _ => rest.extend_from_slice(option),
         }
     }
-    Ok((globals, rest))
+    Ok((taken, rest))
 }
 
 pub fn missing() -> String {
@@ -399,11 +402,11 @@ pub fn explain(Accepted { config, passes, .. }: &Accepted, ask: &Ask) -> Result<
     }
     let mut lines = vec![server_line(server)];
     lines.extend(default_line(&chosen, r.host.as_deref()));
-    lines.push(location_line(server, location));
     let mut to: std::borrow::Cow<'_, crate::vars::Request> = std::borrow::Cow::Owned(r);
     let shared = to.shared.clone();
     let (mut followed, going) = follow::explained(server, &mut Explained(crate::http::Scope { to: &mut to, level: &server.level, now: crate::vars::Now::default() }), &shared.steps);
-    if !going.server_moved && let Some(first) = followed.steps.iter().position(|s| matches!(s, Step::Location(_))) { followed.steps.remove(first); }
+    let first = followed.steps.iter().position(|s| matches!(s, Step::Location(_))).filter(|_| !going.server_moved).map(|i| followed.steps.remove(i));
+    lines.push(location_line(server, if let Some(Step::Location(found)) = first { found } else { location }));
     lines.extend(followed.steps.into_iter().map(|s| match s { Step::Location(found) => location_line(server, found), Step::Said(line) => line }));
     to.shared.rewritten.store(!going.valid, std::sync::atomic::Ordering::Relaxed);
     let (location, ended) = match followed.answer {
@@ -678,7 +681,7 @@ mod tests {
         let list: Vec<String> = ["GET", "http://a/", "-H", "Host: b", "-H", "X-A:1"].map(String::from).to_vec();
         assert_eq!(ask(&list).unwrap(), Ask { method: "GET".into(), url: "http://a/".into(), headers: vec![("Host".into(), "b".into()), ("X-A".into(), "1".into())], sni: None, version: "HTTP/1.1", unix: None });
         assert_eq!(ask(&["GET".to_string()]).unwrap_err(), missing());
-        assert_eq!(missing(), "usage: twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...] [-s NAME] [--http VERSION] [--unix PATH] [-g DIRECTIVES]\nrun \"twinx explain -h\" for more");
+        assert_eq!(missing(), "usage: twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...] [-s NAME] [--http VERSION] [--unix PATH] [-g DIRECTIVES] [--nginx VERSION]\nrun \"twinx explain -h\" for more");
         assert!(ask(&["GET", "http://a/", "-X"].map(String::from)).is_err());
         assert_eq!(url("http://a.b:8080/x?y").unwrap(), ("a.b:8080", "a.b", 8080, "/x?y".to_string()));
         assert_eq!(url("https://[::1]?y").unwrap(), ("[::1]", "[::1]", 443, "/?y".to_string()));
@@ -713,9 +716,9 @@ mod tests {
     #[test]
     fn takes_the_global_directives_out_of_the_options() {
         let list = |l: &[&str]| l.iter().map(|a| a.to_string()).collect::<Vec<_>>();
-        assert_eq!(globals(&list(&["GET", "u", "-H", "-g", "-g", "user a;", "-s", "b"])), Ok(("user a;".into(), list(&["GET", "u", "-H", "-g", "-s", "b"]))));
-        assert_eq!(globals(&list(&["mail", "a:25"])), Ok((String::new(), list(&["mail", "a:25"]))));
-        assert_eq!(globals(&list(&["GET", "u", "-g"])), Err("option \"-g\" requires an argument".into()));
+        assert_eq!(take(&list(&["GET", "u", "-H", "-g", "-g", "user a;", "-s", "b"]), "-g"), Ok((Some("user a;".into()), list(&["GET", "u", "-H", "-g", "-s", "b"]))));
+        assert_eq!(take(&list(&["mail", "a:25"]), "-g"), Ok((None, list(&["mail", "a:25"]))));
+        assert_eq!(take(&list(&["GET", "u", "-g"]), "-g"), Err("option \"-g\" requires an argument".into()));
     }
 
     #[test]
@@ -772,7 +775,7 @@ mod tests {
         for bad in ["a", ":90", "a:", "a:99999", "::1:90", "http://a:90"] {
             assert_eq!(read(&["stream", bad]), Err(format!("invalid address \"{bad}\": give HOST:PORT such as 127.0.0.1:9000")));
         }
-        assert!(USAGE.contains("\n       twinx explain <config> stream|mail HOST:PORT [-s NAME] [-g DIRECTIVES]\n"));
+        assert!(USAGE.contains("\n       twinx explain <config> stream|mail HOST:PORT [-s NAME] [-g DIRECTIVES] [--nginx VERSION]\n"));
     }
 
     #[test]

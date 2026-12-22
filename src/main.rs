@@ -1,4 +1,5 @@
 use twinx_engine::{browser, charset, nginx_directives, referer, report, tls_names};
+use twinx_engine::nginx_version::{self, NginxVersion, VERSIONS};
 #[cfg(test)]
 use twinx_engine::{lua_directives, nginx_variables};
 
@@ -76,10 +77,11 @@ const CONFIGURE: &str = "--with-http_ssl_module --with-http_v2_module --with-htt
 const TLS_LIBRARY: &str = "built with TLS by rustls, compatible with OpenSSL 3.5.7\nTLS SNI support enabled";
 
 const USAGE: &str = "usage: twinx [-h] [-v|-V] [-t|-T] [-q] [-s signal] [-p prefix] [-c filename] [-e filename] [-g directives]
-       twinx check [--offline] <file>
+       twinx check [--offline] [--nginx VERSION] <file>
        twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...] [-s NAME]
-                     [--http VERSION] [--unix PATH] [-g directives]
+                     [--http VERSION] [--unix PATH] [-g directives] [--nginx VERSION]
        twinx explain <config> stream|mail HOST:PORT [-s NAME] [-g directives]
+                     [--nginx VERSION]
 
 Commands:
   check          read a configuration without side effects and say what was read and left out
@@ -100,9 +102,9 @@ Options, as nginx's:
 
 Run \"twinx check -h\" or \"twinx explain -h\" for more.";
 
-const CHECK_USAGE: &str = "usage: twinx check [--offline] <file>
+const CHECK_USAGE: &str = "usage: twinx check [--offline] [--nginx VERSION] <file>
 
-Reads <file> as nginx 1.30.6 would, loads the certificates, keys and other
+Reads <file> as nginx 1.30.6 would, or the version of --nginx, loads the certificates, keys and other
 TLS files that nginx -t loads at start and resolves the host names of listen,
 upstream servers, the *_pass directives, auth_http and syslog servers as it
 does, without creating anything it names, such as log files, temporary
@@ -118,9 +120,14 @@ only locations and other directives of a server.
                  proxy_pass are listed as not loaded or not resolved; names
                  in stream upstreams, stream proxy_pass and pass, and
                  set_real_ip_from are still resolved
+  --nginx VERSION
+                 the nginx version to answer for, from 1.18 to 1.31; only the
+                 minor of a full version such as 1.24.0 counts (the default
+                 is 1.30)
 
 The exit status is 0 when it reads to the end, 1 when nginx would refuse the
-configuration or the file cannot be read, and 2 when it is not given one file.";
+configuration or the file cannot be read, and 2 when it is not given one file
+or the version of --nginx is missing or out of range.";
 
 #[derive(Debug, PartialEq)]
 struct Args {
@@ -773,16 +780,23 @@ fn command(list: &[String]) {
 
 fn check(list: &[String]) -> i32 {
     if list.first().is_some_and(|a| a == "-h" || a == "--help") { to_stdout(&format!("{CHECK_USAGE}\n")); return 0 }
-    let (offline, list) = match list.split_first() {
-        Some((first, rest)) if first == "--offline" => (true, rest),
-        _ => (false, list),
-    };
+    let (mut offline, mut version, mut list) = (false, None, list);
+    loop {
+        list = match list {
+            [first, rest @ ..] if first == "--offline" => { offline = true; rest }
+            [first, given, rest @ ..] if first == "--nginx" => match nginx(given) {
+                Ok(v) => { version = Some(v); rest }
+                Err(e) => { to_stderr(&format!("twinx: {e}\n")); return 2 }
+            },
+            [first] if first == "--nginx" => { to_stderr("twinx: option \"--nginx\" requires an argument\n"); return 2 }
+            _ => break,
+        };
+    }
     if list.first().is_some_and(|a| a == "-h" || a == "--help") { to_stdout(&format!("{CHECK_USAGE}\n")); return 0 }
     let [file] = list else { to_stderr(&format!("{}\nrun \"twinx check -h\" for more\n", CHECK_USAGE.lines().next().unwrap_or_default())); return 2 };
     let file = PathBuf::from(file);
     let report = match read_main(&file) {
-        Ok(text) if offline => report::check(&text, &file, &disk::Disk, &host::Os),
-        Ok(text) => conf::check_loading(&text, &file, &disk::Disk, &host::Os),
+        Ok(text) => nginx_version::with(version, || if offline { report::check(&text, &file, &disk::Disk, &host::Os) } else { conf::check_loading(&text, &file, &disk::Disk, &host::Os) }),
         Err(e) => { to_stderr(&format!("twinx: {e}\n")); return 1 }
     };
     if report.error.is_none() {
@@ -794,6 +808,10 @@ fn check(list: &[String]) -> i32 {
     warnings(&report).iter().for_each(|w| to_stdout(&format!("{w}\n")));
     if let Some(e) = &report.error { to_stderr(&format!("twinx: {e}\n")) }
     i32::from(report.refused)
+}
+
+fn nginx(given: &str) -> Result<&'static NginxVersion, String> {
+    NginxVersion::find(given).map_err(|e| format!("{e}: give a version from {} to {}", VERSIONS[0].minor, VERSIONS[VERSIONS.len() - 1].minor))
 }
 
 fn read_main(file: &Path) -> Result<Vec<u8>, String> {
@@ -808,14 +826,25 @@ fn warnings(report: &report::Report) -> Vec<String> {
 fn explain(list: &[String]) -> i32 {
     if list.first().is_some_and(|a| a == "-h" || a == "--help") { to_stdout(&format!("{}\n", explain::USAGE)); return 0 }
     if list.len() < 3 { to_stderr(&format!("{}\n", explain::missing())); return 2 }
-    let file = PathBuf::from(&list[0]);
-    let asked = explain::globals(&list[1..]).and_then(|(globals, rest)| Ok((globals, explain::asked(&rest)?)));
-    let (globals, ask) = match asked { Ok(a) => a, Err(e) => { to_stderr(&format!("twinx: {e}\n")); return 2 } };
-    let read = read_main(&file).and_then(|text| report::analyze_given(&globals, &text, &file, &disk::Disk, &host::AsRoot, twinx_engine::conf::accept).answer.map_err(|r| r.error));
-    match read.and_then(|accepted| explain::answer(&accepted, &ask)) {
+    match explained(list) {
         Ok(lines) => { lines.iter().for_each(|l| to_stdout(&format!("{l}\n"))); 0 }
-        Err(e) => { to_stderr(&format!("twinx: {e}\n")); 1 }
+        Err((status, e)) => { to_stderr(&format!("twinx: {e}\n")); status }
     }
+}
+
+fn explained(list: &[String]) -> Result<Vec<String>, (i32, String)> {
+    let file = PathBuf::from(&list[0]);
+    let options = || {
+        let (globals, rest) = explain::take(&list[1..], "-g")?;
+        let (version, rest) = explain::take(&rest, "--nginx")?;
+        Ok((globals.unwrap_or_default(), version.map(|v| nginx(&v)).transpose()?, explain::asked(&rest)?))
+    };
+    let (globals, version, ask) = options().map_err(|e| (2, e))?;
+    let text = read_main(&file).map_err(|e| (1, e))?;
+    nginx_version::with(version, || {
+        let accepted = report::analyze_given(&globals, &text, &file, &disk::Disk, &host::AsRoot, twinx_engine::conf::accept).answer.map_err(|r| r.error)?;
+        explain::answer(&accepted, &ask)
+    }).map_err(|e| (1, e))
 }
 
 fn test(a: &Args) -> i32 {
@@ -1222,7 +1251,7 @@ mod tests {
         assert!(args(&strings(&["-V"])).unwrap().version);
         assert!(["-h", "-?", "--help"].iter().all(|h| args(&strings(&[h])).unwrap().help));
         assert!(!args(&strings(&["-t"])).unwrap().help);
-        assert!(USAGE.contains("\n       twinx check [--offline] <file>\n") && USAGE.contains("\n       twinx explain <config> "));
+        assert!(USAGE.contains("\n       twinx check [--offline] [--nginx VERSION] <file>\n") && USAGE.contains("\n       twinx explain <config> "));
         let a = args(&strings(&["-T", "-q", "-s", "reopen"])).unwrap();
         assert_eq!((a.test, a.dump, a.quiet, a.signal), (true, true, true, Some(SIGUSR1)));
         assert_eq!(args(&strings(&["-s", "x"])).unwrap_err(), "invalid option: \"-s x\"");
@@ -1265,6 +1294,41 @@ mod tests {
         let (status, notes, _) = checked("clean.conf", "server {\nlisten 127.0.0.1:8080;\nlocation / {\nproxy_pass http://127.0.0.1:8081;\n}\n}\n");
         assert_eq!(notes, Vec::<String>::new());
         assert_eq!(status, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn check_and_explain_answer_for_the_nginx_version_given() {
+        let dir = std::env::temp_dir().join(format!("twinx-nginx-version-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let written = |name: &str, text: &str| {
+            let file = dir.join(name);
+            std::fs::write(&file, text).unwrap();
+            file.display().to_string()
+        };
+        let file = written("http2.conf", "server {\nlisten 127.0.0.1:8080;\nhttp2 on;\n}\n");
+        for (options, status) in [
+            (&["--nginx", "1.24"][..], 1), (&["--nginx", "1.24.0"], 1), (&["--offline", "--nginx", "1.24"], 1), (&["--nginx", "1.24", "--offline"], 1),
+            (&["--nginx", "1.25"], 0), (&["--nginx", "1.25.3", "--offline"], 0), (&[], 0), (&["--nginx", "1.17"], 2), (&["--nginx", "1.32"], 2), (&["--nginx"], 2),
+        ] {
+            assert_eq!(check(&strings(&[options, &[&file]].concat())), status, "{options:?}");
+        }
+        assert_eq!(nginx("1.17").err().unwrap(), "unknown nginx version \"1.17\": give a version from 1.18 to 1.31");
+
+        let file = written("predicate.conf", "events { }\nhttp {\nserver {\nlisten 8080;\nlocation / { }\nlocation $arg_a { }\n}\n}\n");
+        let location = |options: &[&str]| explained(&strings(&[&[file.as_str(), "GET", "http://a:8080/?a=1"], options].concat())).map(|lines| lines.into_iter().find(|l| l.starts_with("location ")).unwrap());
+        let (prefix, predicate) = (Ok(format!("location {file}:5 /")), Ok(format!("location {file}:6 $arg_a")));
+        assert_eq!([location(&[]), location(&["--nginx", "1.30"]), location(&["--nginx", "1.18.0", "-H", "A: b"])], [prefix.clone(), prefix.clone(), prefix]);
+        assert_eq!(location(&["-g", "worker_processes 1;", "--nginx", "1.31"]), predicate);
+        assert_eq!(location(&["--nginx", "2.0"]), Err((2, "unknown nginx version \"2.0\": give a version from 1.18 to 1.31".into())));
+        assert_eq!(location(&["--nginx"]), Err((2, "option \"--nginx\" requires an argument".into())));
+
+        let file = written("ssl.conf", "events { }\nstream {\nserver {\nlisten 9000;\nserver_name b;\nreturn a;\n}\n}\n");
+        let status = |list: &[&str]| explained(&strings(&[&[file.as_str()], list].concat())).map_err(|(status, _)| status).map(|_| ());
+        assert_eq!([status(&["stream", "127.0.0.1:9000", "--nginx", "1.24"]), status(&["stream", "127.0.0.1:9000", "--nginx", "1.25"])], [Err(1), Ok(())]);
+        let file = written("mail.conf", "events { }\nmail {\nserver {\nlisten 143;\nssl off;\nauth_http 127.0.0.1:1;\n}\n}\n");
+        let status = |list: &[&str]| explained(&strings(&[&[file.as_str()], list].concat())).map_err(|(status, _)| status).map(|_| ());
+        assert_eq!([status(&["mail", "127.0.0.1:143", "--nginx", "1.24"]), status(&["mail", "127.0.0.1:143"])], [Ok(()), Err(1)]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
