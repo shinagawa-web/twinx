@@ -23,6 +23,10 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -36,5 +40,14 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/h3"
           "$RUNNER_TEMP/h3/bin/pip" install aioquic==1.10.0
 
-      - name: Compare nginx -t with twinx check at every minor
-        run: '"$RUNNER_TEMP/h3/bin/python" -I harness/nginx-minors/run.py --strict target/debug/examples/at_nginx'
+      - name: Compare nginx -t with twinx check at every minor of this group
+        shell: bash
+        env:
+          INDEX: ${{ strategy.job-index }}
+          TOTAL: ${{ strategy.job-total }}
+        run: |
+          list=$(target/debug/examples/at_nginx versions | awk -v i="$INDEX" -v n="$TOTAL" '(NR - 1) % n == i { print $1 }')
+          test -n "$list"
+          mapfile -t minors <<< "$list"
+          echo "minors of group $((INDEX + 1)) of $TOTAL: ${minors[*]}"
+          "$RUNNER_TEMP/h3/bin/python" -I harness/nginx-minors/run.py --strict target/debug/examples/at_nginx "${minors[@]}"
