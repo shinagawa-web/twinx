@@ -1,0 +1,8 @@
+conf = '''
+events { }
+stream {
+    server {
+        listen 8080;
+        access_log /var/log/nginx/a.log nosuch;
+        proxy_pass 127.0.0.1:1;
+'''

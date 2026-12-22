@@ -39,7 +39,52 @@ pub fn refusal_noting(block: &[Directive], ctx: Context, server: Server, warning
         *warnings = earlier.warnings;
         return Some(earlier.error);
     }
+    if let Some((host, prefix)) = server.filter(|_| ctx == Context::Main && first.as_ref().is_none_or(|f| f.0 == read)) && let Some(earlier) = open_refusal(&block[..block.len().min(read + 1)], first.as_ref().map(|f| f.1.as_str()), host, prefix) {
+        *warnings = earlier.warnings;
+        return Some(earlier.error);
+    }
     first.map(|(_, error)| error)
+}
+
+const OPEN: &str = "the end of an open block";
+
+fn closed(d: &Directive) -> Directive {
+    let block = d.block.as_ref().map(|b| b.iter().map(closed).collect());
+    let end = if block.is_some() && d.end.is_empty() { OPEN.into() } else { d.end.clone() };
+    Directive { block, end, ..d.clone() }
+}
+
+fn up_to(block: &[Directive], at: &str) -> (Vec<Directive>, bool) {
+    let mut read = Vec::new();
+    for d in block {
+        let (inner, stopped) = up_to(inside(d), at);
+        if stopped {
+            read.push(Directive { block: Some(inner), end: String::new(), ..d.clone() });
+            return (read, true);
+        }
+        if d.at == at { return (read, true) }
+        read.push(d.clone());
+    }
+    (read, false)
+}
+
+fn open_refusal(main: &[Directive], first: Option<&str>, host: &dyn Host, prefix: &Path) -> Option<Refused> {
+    main.last().filter(|d| d.block.is_some() && d.end.is_empty())?;
+    let read = first.and_then(|e| e.rsplit_once(" in ")).map_or_else(|| main.to_vec(), |(_, at)| up_to(main, at).0);
+    let main: Vec<Directive> = read.iter().map(closed).collect();
+    let refused = read_refusal(&main, host, prefix).filter(|r| on_own_line(&main, &r.error))?;
+    let warnings = refused.warnings.into_iter().filter(|w| !w.ends_with(OPEN)).collect();
+    Some(Refused { error: refused.error, warnings })
+}
+
+fn on_own_line(main: &[Directive], error: &str) -> bool {
+    const AT_END: [&str; 10] = ["\"ssl_protocols\" must enable TLSv1.3 for the ", "no \"ssl_certificate\" is defined for ", "no \"ssl_certificate_key\" is defined for ", "no servers in upstream", "resolving names at run time requires upstream", "duplicate location \"", "no handler for server", "unknown mail protocol for server", "no \"auth_http\" is defined for server", "no resolver defined to resolve names at run time"];
+    let Some((message, at)) = error.rsplit_once(" in ") else { return false };
+    if at == OPEN || AT_END.iter().any(|m| message.starts_with(m)) { return false }
+    let looked_up = message.starts_with("host not found in upstream \"") || message.starts_with("no port in upstream \"");
+    let unended = message.ends_with(" is defined for server");
+    let placed = |d: &Directive| d.at == at && (!looked_up || d.name == "server" && d.block.is_none()) && !(unended && d.end == OPEN);
+    main.iter().any(|d| holds(d, &|d| placed(d) || !looked_up && d.end == at))
 }
 
 fn undeclared_pools(main: &[Directive]) -> Vec<Directive> {
@@ -791,6 +836,43 @@ mod tests {
             ("stream {\n server { listen 80 default_server; }\n server { listen 80 default_server; }\n}\n}\n", "unexpected \"}\" in t:5"),
         ] {
             assert_eq!(reported(text, ""), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn an_error_at_a_directive_in_an_open_block_comes_before_a_later_syntax_error() {
+        use crate::nginx_version::{VERSIONS, with};
+        let format = "unknown log format \"nosuch\" in /c/t.conf:4";
+        let brace = |line: usize| format!("unexpected \"}}\" in /c/t.conf:{line}");
+        let quote = "unexpected end of file, expecting \";\" or \"}\" in /c/t.conf:6";
+        let eof = |line: usize| format!("unexpected end of file, expecting \"}}\" in /c/t.conf:{line}");
+        let server = |inside: &str| format!("events {{ }}\nhttp {{\nserver {{ listen 80;\n{inside}\n");
+        let cases = [
+            (server("access_log /a.log nosuch;\nroot }"), format.to_string()),
+            (server("access_log /a.log nosuch;\nroot /a\n}"), format.to_string()),
+            (server("access_log /a.log nosuch;\nroot \"/a;"), format.to_string()),
+            (server("access_log /a.log nosuch;"), format.to_string()),
+            (server("access_log /a.log nosuch;\nnosuch 1;\nroot }"), format.to_string()),
+            (server("nosuch 1;\naccess_log /a.log nosuch;\nroot }"), "unknown directive \"nosuch\" in /c/t.conf:4".into()),
+            (server("access_log /a.log combined;\nroot \"/a;"), quote.into()),
+            (server("location /a { }\nlocation /a { }\nroot }"), brace(6)),
+            (server("listen 443 ssl;\nroot }"), brace(5)),
+            (server("listen 443 ssl; }\nserver { root }"), brace(5)),
+            (server("ssl_certificate a;\nroot }"), brace(5)),
+            (server("return 200 $nosuch;\nroot }"), brace(5)),
+            (server("connection_pool_size 16k;\nroot }"), brace(5)),
+            (server("location / { fastcgi_pass 127.0.0.1; }\nroot }"), brace(5)),
+            ("events { }\nhttp {\nupstream u {\n".into(), eof(4)),
+            ("events { }\nstream {\nserver {\n".into(), eof(4)),
+            ("events { }\nstream {\nserver { listen 80; }\n".into(), eof(4)),
+            ("events { }\nmail {\nserver { listen 9000; }\n".into(), eof(4)),
+        ];
+        for v in VERSIONS {
+            for (text, want) in &cases {
+                let error = with(Some(v), || crate::report::tests::checked_uploaded(text, Vec::new())).error.unwrap();
+                let (file, line) = error.at.unwrap();
+                assert_eq!(&format!("{} in {file}:{line}", error.message), want, "{} {text}", v.minor);
+            }
         }
     }
 

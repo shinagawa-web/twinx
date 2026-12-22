@@ -1,0 +1,15 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        location /a { }
+        location /a { }
+        fastcgi_pass_header a;
+        location / { fastcgi_pass 127.0.0.1; }
+    }
+    server {
+        root /a
+    }
+}
+'''
