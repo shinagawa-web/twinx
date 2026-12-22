@@ -97,7 +97,8 @@ use analysis::{by_address, conflicting_names, dropped_arrays, location_order, mi
 use backends::fastcgi_traps;
 use cache::cache_path;
 use hash::{block_server_names, hash_error_first, level_hashes, numbers_and_maps, server_names_hash, variables_hash};
-use location::{nested, same_locations};
+use location::nested;
+pub use location::same_locations;
 use log::{log_cache_params, log_escape, log_level};
 use main::{cpu_affinity, default_user, load_module, thread_pools, transparent, user};
 use proxy::proxy_pass_slashes;

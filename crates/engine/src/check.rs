@@ -1,3 +1,4 @@
+use crate::conf::same_locations;
 use crate::config::{Directive, Notes};
 use crate::directive_checks::{NOT_BUILT, Refusal, nginx_command, nginx_has, nginx_named, nginx_refusal, nginx_takes};
 use crate::nginx_directives::Args;
@@ -29,12 +30,17 @@ fn refusal_in(block: &[Directive], ctx: Context, defaults: &mut Vec<(String, usi
         refusal.map(|r| format!("{} in {}", r.text(&d.name), d.at)).or_else(|| bad_value(d, ctx)).or_else(|| duplicate(&block[..i], d, ctx, defaults)).or_else(|| {
             let inner = d.block.as_deref().filter(|_| !DATA_BLOCKS.contains(&d.name.as_str()))?;
             refusal_in(inner, inner_context(ctx, &d.name)?, defaults)
-        }).or_else(|| uncertified(d, ctx))
+        }).or_else(|| at_http_end(d, ctx))
     })
 }
 
-fn uncertified(d: &Directive, ctx: Context) -> Option<String> {
+fn at_http_end(d: &Directive, ctx: Context) -> Option<String> {
     let block = d.block.as_deref().filter(|_| ctx == Context::Main && d.name == "http" && d.end != d.at)?;
+    let mut servers = block.iter().filter(|s| s.name == "server");
+    servers.find_map(|s| same_locations(s.block.as_deref()?).err()).or_else(|| uncertified(block))
+}
+
+fn uncertified(block: &[Directive]) -> Option<String> {
     fn named(block: &[Directive], names: &[&str]) -> bool {
         block.iter().any(|d| names.contains(&d.name.as_str()) || d.block.as_deref().is_some_and(|b| named(b, names)))
     }
@@ -348,6 +354,28 @@ mod tests {
             ("http {\n server {\n  listen localhost:443 ssl;\n }\n}\n}\n", "unexpected \"}\" in t:6"),
             ("http {\n server {\n  server_name a;\n }\n server {\n  listen 443 ssl;\n }\n}\n}\n", "unexpected \"}\" in t:9"),
             ("http {\n server {\n  listen 443;\n }\n}\n}\n", "unexpected \"}\" in t:6"),
+        ] {
+            assert_eq!(reported(text, ""), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_duplicate_location_at_the_end_of_http_comes_before_a_later_syntax_error() {
+        for (text, want) in [
+            ("http {\n server {\n  listen 80;\n  location /a { }\n  location /a { }\n }\n}\n}\n", "duplicate location \"/a\" in t:5"),
+            ("http {\n server {\n  listen 80;\n  location /a { }\n  location /a { }\n }\n}\nerror_log \"a;\n", "duplicate location \"/a\" in t:5"),
+            ("http {\n server {\n  listen 80;\n  location /b { }\n  location /b { }\n  location /a { }\n  location ^~ /a { }\n }\n}\n}\n", "duplicate location \"/a\" in t:7"),
+            ("http {\n server {\n  listen 80;\n  location /a-b { }\n  location /a-b { }\n  location /a/b { }\n  location /a/b { }\n }\n}\n}\n", "duplicate location \"/a/b\" in t:7"),
+            ("http {\n server {\n  listen 80;\n  location /a { }\n  location /a { }\n  location /b {\n   location /b/c { }\n   location /b/c { }\n  }\n }\n}\n}\n", "duplicate location \"/b/c\" in t:8"),
+            ("http {\n server {\n  listen 80;\n  location =/a { }\n  location = /a { }\n }\n}\n}\n", "duplicate location \"/a\" in t:5"),
+            ("http {\n server {\n  listen 80;\n  location = /a { }\n  location /a { }\n  location /a { }\n }\n}\n}\n", "duplicate location \"/a\" in t:6"),
+            ("http {\n server {\n  listen 80;\n  listen 443 ssl;\n  location /a { }\n  location /a { }\n }\n}\n}\n", "duplicate location \"/a\" in t:6"),
+            ("http {\n server {\n  listen 80;\n  location /a { }\n  location = /a { }\n }\n}\n}\n", "unexpected \"}\" in t:8"),
+            ("http {\n server {\n  listen 80;\n  location @a { }\n  location @a { }\n }\n}\n}\n", "unexpected \"}\" in t:8"),
+            ("http {\n server {\n  listen 80;\n  location ~ a { }\n  location ~ a { }\n }\n}\n}\n", "unexpected \"}\" in t:8"),
+            ("http {\n server {\n  listen 80;\n  location ~ /a {\n   location /a { }\n   location /a { }\n  }\n }\n}\n}\n", "unexpected \"}\" in t:10"),
+            ("http {\n server {\n  location /a { }\n  location /a { }\n", "unexpected end of file, expecting \"}\" in t:5"),
+            ("http {\n server {\n  location /a { }\n }\n server {\n  location /a { }\n }\n}\n}\n", "unexpected \"}\" in t:9"),
         ] {
             assert_eq!(reported(text, ""), want, "{text}");
         }

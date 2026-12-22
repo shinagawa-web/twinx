@@ -22,15 +22,23 @@ pub fn nested(kind: &Match, path: &str, around: Option<(Kind, &str)>) -> Result<
 }
 
 pub fn same_locations(block: &[Directive]) -> Result<(), String> {
-    let mut seen = std::collections::HashSet::new();
+    let (mut plain, mut predicates) = (Vec::new(), Vec::new());
     for d in block.iter().filter(|d| d.name == "location") {
-        let key = match &d.args[..] {
-            [p] if !p.starts_with(['@', '~']) && !(p.starts_with('$') && crate::nginx_version::since("1.31")) => (false, p),
-            [m, p] if m == "=" || m == "^~" => (m == "=", p), _ => continue,
+        let (exact, name) = match &d.args[..] {
+            [p] if p.starts_with(['@', '~']) => continue,
+            [p] if p.starts_with('$') && crate::nginx_version::since("1.31") => { predicates.push(d); continue }
+            [p] => match p.strip_prefix('=') { Some(name) => (true, name), None => (false, p.strip_prefix("^~").unwrap_or(p)) },
+            [m, p] if m == "=" || m == "^~" => (m == "=", p.as_str()),
+            _ => continue,
         };
-        if !seen.insert(key) { return Err(format!("duplicate location \"{}\" in {}", key.1, d.at)); }
+        plain.push((name, exact, d));
     }
-    block.iter().filter(|d| d.name == "location").try_for_each(|d| same_locations(d.block.as_deref().unwrap_or_default()))
+    plain.sort_by_cached_key(|(name, exact, _)| (name.bytes().map(|c| if c == b'/' { 0 } else { c }).collect::<Vec<u8>>(), !exact));
+    predicates.into_iter().chain(plain.iter().map(|l| l.2)).try_for_each(|d| same_locations(d.block.as_deref().unwrap_or_default()))?;
+    match plain.windows(2).find(|w| (w[0].0, w[0].1) == (w[1].0, w[1].1)) {
+        Some(w) => Err(format!("duplicate location \"{}\" in {}", w[1].0, w[1].2.at)),
+        None => Ok(()),
+    }
 }
 
 impl Builder<'_> {

@@ -1,0 +1,19 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        location /a {
+            return 204;
+        }
+        location /a {
+            return 204;
+        }
+        location /b {
+            location /b/c { }
+            location /b/c { }
+        }
+    }
+}
+}
+'''
