@@ -1,0 +1,9 @@
+conf = '''
+events { }
+stream {
+    server {
+        listen 8080;
+        return "$proxy_protocol_tlv_ssl_version";
+    }
+}
+'''

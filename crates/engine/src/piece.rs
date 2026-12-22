@@ -28,10 +28,28 @@ pub fn template_with(value: &str, maps: &[String]) -> Result<Vec<Piece>, String>
         };
         let lower = name.to_ascii_lowercase();
         let capture = !lower.is_empty() && lower.bytes().all(|c| c.is_ascii_digit());
-        if !capture && !VARIABLES.contains(&lower.as_str()) && !crate::vars::GEOIP.iter().any(|v| *v == lower) && !maps.contains(&lower) && !lower.starts_with("proxy_protocol_tlv_") { return Err(lower) }
+        if !capture && !VARIABLES.contains(&lower.as_str()) && !crate::vars::GEOIP.iter().any(|v| *v == lower) && !maps.contains(&lower) && !(lower.starts_with("proxy_protocol_tlv_") && crate::nginx_version::since("1.23")) { return Err(lower) }
         pieces.push(Piece::Var(lower));
         rest = next;
     }
     if !rest.is_empty() { pieces.push(Piece::Text(rest.into())) }
     Ok(pieces)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_protocol_tlv_is_a_builtin_prefix_from_1_23() {
+        for name in ["proxy_protocol_tlv_alpn", "proxy_protocol_tlv_0x01", "proxy_protocol_tlv_ssl_version"] {
+            let known = vec![Piece::Var(name.to_string())];
+            for version in crate::nginx_version::VERSIONS {
+                let read = |maps: &[String]| crate::nginx_version::with(Some(version), || template_with(&format!("${name}"), maps));
+                let expected = if version.number() < (1, 23) { Err(name.to_string()) } else { Ok(known.clone()) };
+                assert_eq!(read(&[]), expected, "{name} at {}", version.minor);
+                assert_eq!(read(&[name.to_string()]), Ok(known.clone()), "{name} at {}", version.minor);
+            }
+        }
+    }
 }
