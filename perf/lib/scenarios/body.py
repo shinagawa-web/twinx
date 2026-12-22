@@ -19,6 +19,8 @@ def page(links):
     return text
 
 
+PLAIN = page(20).replace("http://backend.internal/", "https://www.elsewhere.com/")[:65000]
+FIRST, LAST = '<a href="http://backend.internal/">x</a>' + PLAIN, PLAIN + '<a href="http://backend.internal/">x</a>'
 PAGE, PAGE200 = page(20), page(200)
 LINK, SITE = "http://backend.internal/", "https://www.example.com/"
 LI = "sub_filter '<li>' '<li class=\"item\">'; "
@@ -39,6 +41,8 @@ def upstream(file):
 
 
 SCENARIOS = [
+    one("sub link first", FIRST, FIRST.replace(LINK, SITE), HTML + LINKS + OFF),
+    one("sub link last", LAST, LAST.replace(LINK, SITE), HTML + LINKS + OFF),
     one("sub dense", TEXT, FILTERED, HTML + LI + OFF, both=True),
     one("sub dense once", TEXT, TEXT.replace("<li>", '<li class="item">', 1), HTML + LI),
     one("sub never", TEXT, TEXT, HTML + "sub_filter '</head>' 'x'; " + OFF),
