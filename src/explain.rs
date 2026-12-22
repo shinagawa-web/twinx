@@ -218,7 +218,8 @@ the value as written.
 
 With stream or mail in place of <METHOD>, it says which server of the stream
 or mail block takes a TCP connection to HOST:PORT, chosen by address as above,
-with a line for each of its settings, as written:
+with a line for each of its settings, as written, but return with the text the
+client gets:
 
   server FILE:LINE listen ADDR[ default_server][ udp] ... server_name NAME ...
   default_server FILE:LINE ADDR[: no server_name matched \"NAME\"]
@@ -237,8 +238,9 @@ server line has no server_name.
 SETTING is listen, ssl_preread, proxy_pass, pass or return in stream, and
 listen, protocol, starttls, ssl or auth_http in mail; \"protocol default
 NAME\" is the protocol nginx takes from the port of listen. pass, a return
-with a variable, and ssl_preread where TLS ends on the address and another
-server there has a name are \"unevaluated\".";
+with a variable whose value is not known, such as $remote_addr, and
+ssl_preread where TLS ends on the address and another server there has a name
+are \"unevaluated\".";
 
 const ADDED_FOR: &str = "status=200,201,204,206,301,302,303,304,307,308";
 
@@ -330,8 +332,8 @@ fn host_port(address: &str) -> Option<(String, u16)> {
 pub fn answer(accepted: &Accepted, asked: &Asked) -> Result<Vec<String>, String> {
     match asked {
         Asked::Http(ask) => explain(accepted, ask),
-        Asked::Stream { host, port, sni } => stream_lines(accepted, &Connect { host: host.clone(), port: *port, unix: None, udp: false, sni: sni.clone() }),
-        Asked::Mail { host, port } => mail_lines(accepted, &Connect { host: host.clone(), port: *port, unix: None, udp: false, sni: None }),
+        Asked::Stream { host, port, sni } => stream_lines(accepted, &Connect { host: host.clone(), port: *port, unix: None, udp: false, sni: sni.clone(), client: None }),
+        Asked::Mail { host, port } => mail_lines(accepted, &Connect { host: host.clone(), port: *port, unix: None, udp: false, sni: None, client: None }),
     }
 }
 
@@ -347,7 +349,9 @@ fn stream_lines(accepted: &Accepted, to: &Connect) -> Result<Vec<String>, String
         lines.push(format!("default_server {by}{unmatched}"));
     }
     if c.rejects { lines.push("handshake unrecognized_name".into()); return Ok(lines) }
-    lines.extend(setting_lines(&c.settings(), &c.not_evaluated(&accepted.stream, to)));
+    let mut settings = c.settings();
+    if let Some(text) = c.text(&accepted.stream_maps) { settings.iter_mut().filter(|s| s.name == "return").for_each(|s| s.value.clone_from(&text)) }
+    lines.extend(setting_lines(&settings, &c.not_evaluated(accepted, to)));
     Ok(lines)
 }
 
@@ -391,7 +395,7 @@ pub fn explain(Accepted { config, passes, .. }: &Accepted, ask: &Ask) -> Result<
     };
     let sni = ask.sni.clone().filter(|_| tls);
     let sent = twinx_engine::explain::Ask {
-        method: ask.method.clone(), host: host.into(), authority: authority.into(), port, target, headers: ask.headers.clone(), bare: Vec::new(), version: ask.version.into(), host_header: true, unix: ask.unix.clone(), files: None, sni: sni.clone(), resumed_hostname: None,
+        method: ask.method.clone(), host: host.into(), authority: authority.into(), port, target, headers: ask.headers.clone(), bare: Vec::new(), version: ask.version.into(), host_header: true, unix: ask.unix.clone(), files: None, sni: sni.clone(), resumed_hostname: None, client: None,
     };
     if let Some(alert) = twinx_engine::explain::handshake(config, &sent)? { return Ok(vec![format!("handshake {alert}")]) }
     let refused = |status: u16| format!("the request is answered with status {status}");
@@ -801,6 +805,8 @@ mod tests {
         ]);
         assert_eq!(connected(conf, &["stream", "a:9003"]), Err("no server listens on port 9003".into()));
         assert_eq!(connected(conf, &["mail", "a:9000"]), Err("no server listens on port 9000".into()));
+        let mapped = "stream {\nmap $server_port $m { 9000 \"on $server_addr\"; }\nserver { listen 9000;\nreturn \"$m $protocol\"; }\n}";
+        assert_eq!(connected(mapped, &["stream", "127.0.0.1:9000"]).unwrap().last().unwrap(), "return t:5 on 127.0.0.1 TCP");
         let both = "stream {\nserver { listen 127.0.0.1:9000; listen 127.0.0.1:9000 udp;\nproxy_pass 127.0.0.1:9001; }\n}";
         assert_eq!(connected(both, &["stream", "127.0.0.1:9000"]).unwrap(), [
             "server t:3 listen 127.0.0.1:9000 127.0.0.1:9000 udp server_name \"\"",
@@ -1128,6 +1134,20 @@ mod tests {
         assert_eq!(limited, ["limit_except t:7 (GET) applies".to_string(), format!("root t:3 {d}"), format!("file {d}/e/x")]);
         assert_eq!(unnamed, ["try_files t:8 /none @no -> @no (fallback)"]);
         assert_eq!(put, [format!("try_files t:9 $uri $uri/ =404 -> / (file {d}/)")]);
+    }
+
+    #[test]
+    fn a_true_if_leaves_the_try_files_of_its_location() {
+        let dir = std::env::temp_dir().join(format!("twinx-explain-if-try-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.display().to_string();
+        let conf = format!("server {{ listen 127.0.0.1:8080; root {d};\nlocation /s/ {{ if ($arg_q) {{ }} try_files /none =418; }}\nlocation /p/ {{ if ($arg_q) {{ proxy_pass http://127.0.0.1:81; }} try_files /none =418; }}\n}}");
+        let run = |path: &str| explained(&conf, "GET", &format!("http://a:8080{path}"), &[])[2..].to_vec();
+        let (file, passed, not) = (run("/s/x?q=1"), run("/p/x?q=1"), run("/p/x"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(file, ["if t:4 ($arg_q)".to_string(), format!("root t:3 {d}"), format!("file {d}/s/x")]);
+        assert_eq!(passed[..3], ["if t:5 ($arg_q)", "upstream t:5 http://127.0.0.1:81", "uri t:5 /p/x?q=1"]);
+        assert_eq!(not, ["try_files t:5 /none =418 -> =418 (fallback)"]);
     }
 
     #[test]

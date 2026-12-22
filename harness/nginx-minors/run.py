@@ -124,6 +124,7 @@ NETWORK = "twinx-minors"
 MODULE_HEADERS = 'for f in /etc/nginx/modules/*.so /usr/lib/nginx/modules/*.so; do echo "$f $(head -c 64 "$f" | base64 -w 0)"; done'
 SUBNET = "172.30.0.0/24"
 ADDR = "172.30.0.10"
+CLIENT = "172.30.0.1"
 SHARDS = 4
 VARIABLE = re.compile(r"\$(?:\{(\w+)\}|([1-9])|(\w+))")
 
@@ -499,19 +500,19 @@ def request_json(name, r, docroot=None):
     if r.get("version") == "3":
         authority = {} if host is False else {"authority": host}
         return json.dumps({**files, "scheme": "https", "host": ADDR, "port": 8080, **authority, "method": r.get("method", "GET"), "path": r["path"],
-                           "headers": r.get("headers", {}), "version": "HTTP/3.0", "host_header": host is not False, "sni": r.get("sni", "localhost") or None})
+                           "headers": r.get("headers", {}), "version": "HTTP/3.0", "client": CLIENT, "host_header": host is not False, "sni": r.get("sni", "localhost") or None})
     if r.get("version") == "2":
         authority = {} if host is False else {"authority": host}
         return json.dumps({**files, "scheme": "http", "host": ADDR, "port": 8080, **authority, "method": r.get("method", "GET"), "path": r["path"],
-                           "headers": r.get("headers", {}), "version": "HTTP/2.0", "host_header": host is not False})
+                           "headers": r.get("headers", {}), "version": "HTTP/2.0", "client": CLIENT, "host_header": host is not False})
     headers = {**({} if host is False else {"Host": host}), **r.get("headers", {}), "Connection": "close", **dict.fromkeys(r.get("bare", []))}
-    unix = {"unix": f"/cases/{name}/{r['unix']}"} if "unix" in r else {}
+    unix = {"unix": f"/cases/{name}/{r['unix']}"} if "unix" in r else {"client": CLIENT}
     return json.dumps({**files, "scheme": "https" if "sni" in r else "http", "host": ADDR, "port": 8080, **unix, "method": r.get("method", "GET"), "path": r["path"], "headers": headers,
                        "version": "HTTP/" + r.get("version", "1.1"), "host_header": host is not False, **{key: r[key] for key in ("sni", "resumed_hostname") if key in r}})
 
 
 def connect_json(c):
-    return json.dumps({"scheme": c["scheme"], "host": c["address"], "port": c["port"], **({"sni": c["sni"]} if "sni" in c else {})})
+    return json.dumps({"scheme": c["scheme"], "host": c["address"], "port": c["port"], **({"client": CLIENT} if c["scheme"] == "stream" else {}), **({"sni": c["sni"]} if "sni" in c else {})})
 
 
 def wait_port(ip, up, port=8080):
@@ -882,7 +883,7 @@ def main():
     start_diffs = {}
     started = time.monotonic()
     subprocess.run(["docker", "network", "rm", NETWORK], capture_output=True)
-    subprocess.run(["docker", "network", "create", "--subnet", SUBNET, NETWORK], check=True, capture_output=True)
+    subprocess.run(["docker", "network", "create", "--subnet", SUBNET, "--gateway", CLIENT, NETWORK], check=True, capture_output=True)
     for minor, tag in versions:
         image = "nginx:" + tag.removeprefix("release-")
         cid = subprocess.run(["docker", "run", "-d", "--rm", "--network", NETWORK, "--ip", ADDR, "-v", f"{root}:/cases", "-v", f"{work / 'certs'}:/certs:ro", image, "sleep", "3600"],
@@ -936,6 +937,8 @@ def main():
                 if nginx_only or twinx_only:
                     start_diffs[minor].append(name)
                     print(f"START-DIFF  {minor}  {name}\n  nginx: {'; '.join(nginx_only) or '-'}\n  twinx: {'; '.join(twinx_only) or '-'}")
+                    if strict and not twinx[name]["refused"]:
+                        failures.append(f"{name} at {minor} ({image}): start lines differ\n  nginx: {'; '.join(nginx_only) or '-'}\n  twinx: {'; '.join(twinx_only) or '-'}")
             print(f"== start compare at {minor}: {len(start_diffs[minor])} of {len(starts)} started cases differ")
             for name, data in cases.items():
                 nginx_out = (root / name / f"nginx-{minor}.out").read_text()
@@ -1004,7 +1007,7 @@ def main():
             cases_of = sorted({n for k, n, _ in beyond if k == kind})
             print(f"  {kind}: {len(cases_of)} cases, {sum(1 for k, _, _ in beyond if k == kind)} case-minors: {' '.join(cases_of)}")
     if start_diffs:
-        print("\nStart lines (warn and above, and the start notices twinx models) against the twinx start list, warnings and conflicts (reported, not failing)")
+        print("\nStart lines (warn and above, and the start notices twinx models) against the twinx start list, warnings and conflicts" + ("" if strict else " (reported, not failing; --strict fails on them)"))
         for minor, names in start_diffs.items():
             print(f"  {minor}: {len(names)} cases differ{': ' + ' '.join(sorted(names)) if names else ''}")
     if failures:

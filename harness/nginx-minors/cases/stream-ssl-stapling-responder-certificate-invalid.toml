@@ -1,0 +1,67 @@
+conf = '''
+events { }
+stream {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /etc/nginx/case/stream-ssl-stapling-responder-certificate-invalid/cert.pem;
+        ssl_certificate_key /etc/nginx/case/stream-ssl-stapling-responder-certificate-invalid/key.pem;
+        ssl_stapling on;
+        ssl_trusted_certificate /etc/nginx/case/stream-ssl-stapling-responder-certificate-invalid/cert.pem;
+        return ok;
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/stream-ssl-stapling-responder-certificate-invalid/cert.pem" = '''
+-----BEGIN CERTIFICATE-----
+MIIDRjCCAi6gAwIBAgIUWjMaEpxjMi/tUjNDq81Mb3XLhdYwDQYJKoZIhvcNAQEL
+BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIyMjAyNTQ1MloYDzIxMjYx
+MTI4MDI1NDUyWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwggEiMA0GCSqGSIb3DQEB
+AQUAA4IBDwAwggEKAoIBAQDERIPaXZdx3lBCOc8ov2dekEVfEF7ACEgNw1pa1sca
+p4ovAiC0xsCtlln+NUCgDa4HPhhVd9QCVdoSSlu4hC+3m0Jk9IahmhfN8f1LTBMz
+uoh1EgUBJufrAf0RknKqukNhk+zZN8lKxLW8RFTN9I9VIw5XH11A8NToWwTtVdYw
+DYg0UVXqoztrqsrO2lw3C9RjYz2uuHFUAHtrg7jOX1MDn/MXanrnk0JQ/2Mo6Mme
+dKGJeK/uMbCPyXN09YT1kB8Z4HnkzlLE9RPc6TxD9qz687kZRmWUQDBC1VaJt7Mz
+VRPpIaShvIH7KCEqRPVi0X1qQdt6HfDATNRdTUJfYXbJAgMBAAGjgY0wgYowHQYD
+VR0OBBYEFBzCw14Esfs3/br/2js2jpGk6F5vMB8GA1UdIwQYMBaAFBzCw14Esfs3
+/br/2js2jpGk6F5vMA8GA1UdEwEB/wQFMAMBAf8wNwYIKwYBBQUHAQEEKzApMCcG
+CCsGAQUFBzABhhtodHRwczovLzEyNy4wLjAuMTo4MDgxL29jc3AwDQYJKoZIhvcN
+AQELBQADggEBABttJ85wZypUl5FYOEvtXwFn0tYN94ATqjgTD62h3tBT6S221ent
+uAZaFJJM6dZaSS02tWUda2yWS50YIdQQ2WgJu1AwwPDywFziGsGc0OAzO2xjJL1e
+fkyQ74lXxLzoVtcpZ1GHkPiCYSNyyCBvsN2ohIIVSXaHvpPTsqVTPLx5wpvOGSw8
+aoc/llSdsT4Sv8btXUXuHf6uv0hl5D1I50OOQWE/RApFSk2yorr8NipeQ9xp+3sy
+YvmXqtrQ35I9F7KURgoFFCUw6fprVEKZH2IL/95BKXwngDzWaGFgU+Td99alQ0iR
+/gJXgsLsUZvmg5XMTtWVjfT2SsXa30g9Nh4=
+-----END CERTIFICATE-----
+'''
+"/etc/nginx/case/stream-ssl-stapling-responder-certificate-invalid/key.pem" = '''
+-----BEGIN PRIVATE KEY-----
+MIIEvwIBADANBgkqhkiG9w0BAQEFAASCBKkwggSlAgEAAoIBAQDERIPaXZdx3lBC
+Oc8ov2dekEVfEF7ACEgNw1pa1scap4ovAiC0xsCtlln+NUCgDa4HPhhVd9QCVdoS
+Slu4hC+3m0Jk9IahmhfN8f1LTBMzuoh1EgUBJufrAf0RknKqukNhk+zZN8lKxLW8
+RFTN9I9VIw5XH11A8NToWwTtVdYwDYg0UVXqoztrqsrO2lw3C9RjYz2uuHFUAHtr
+g7jOX1MDn/MXanrnk0JQ/2Mo6MmedKGJeK/uMbCPyXN09YT1kB8Z4HnkzlLE9RPc
+6TxD9qz687kZRmWUQDBC1VaJt7MzVRPpIaShvIH7KCEqRPVi0X1qQdt6HfDATNRd
+TUJfYXbJAgMBAAECggEAPm1imRrq2GOzmJUFsPrMmNX/0sCEusUHkiUggMNPGknP
+GKuvFoEfeTdZEZQDpcUkJRaZq9nM/B8tmWLAcNzOxrJiOHVUu2MljjKZ9BDTDMGY
+tNAR+m9TFjuQML4predIFmn0TJVDd/5Apg0AAnB3BMf9QDXwNf9EYVHOK+WBFtAw
+BtBTeDBxSIRWJ1iD3SA/TsYP64hELyzegwQVYSDzoSVO5g97Mzbg+QSJ5E0rbO1e
+9gzO3Iyg+LRgIb6S74zeTApCsg6Znp2t7zdRD2t5qeyRUkmoL/zecCgPe/WY4VyG
+QMrqiPjRhYN7gJHG9WGioAA+eDxTire+px1wJHL0dwKBgQDypdPcMWjseaDbHzN5
+KQA7BDAp567nPDgaRE0qI3InASGEV5acKopAOC0AvjRKMSNH6gYPDMCx7ldqB8vK
+U6Hzxctzx1Rd1AhZtjovpvJHVSHog59/5HkkxPsXvRvyTSc2avDZB/zRTkxMqznw
+4FK6zZE4tWgvvt4MfTYOtmoTowKBgQDPEVT2tJF6YIpMrjNghSyS7imIXUdT54sA
+9wpXaeOmroZEaaxGAvrMBpc9t6/KmlkR6PBnVApAw9PX5Xg4QGkjmUo/AI672d0h
+P/w/0k2h/BPIzOEMF9g1UEv7gylzoPDm2mlR57QBSFJYk3AkzNxNnfmVlDvhuJ9Q
+8YKG5QySowKBgQCtWGBRBw9hGMcco16faPYcMzLBTR17Xl7qDO9fcjEjwkASjowv
+Boj7teYYiMlMU2xT/NDVQZQLySyzt9wTr8mcICrnjHguC8LnbDKHRmoBIcV2mUmC
+EVOmO/7xh40Gfa3Mx3tGYNlxIdGKWCytc2RGxYLAk4BZ065IF89dlV2UpwKBgQC+
+/eyRdbHt39gQrGklMRERIW3borYk1SAorrSyNjBN0RJ1Tcch+KOdxsJ/ocsapE1d
+sK71j9W5MSdYLwc5U2fm9wA9pmUBLg3CGoOv1mnW7GzPPPKjNecuHbdH8Q4t4hfx
+xyl367DjsfKKUswQlYjqarkIV+b351PD1E+h3uk+4wKBgQCPG8tp2bvj3ZplPata
+ERxn/XEne2PmQEVKWvXQYyOpE85P4hTVpK942E933Olq0GkFtqj2gNjw5GUO1Dc+
+CSnkMeyFHRQCG863x47GtAMSjM+pKUoiV02s7sN6Q4zSEmqaAFTK9h/+Toe3YSl7
+0ZBw6Fyu+XEJUTeG1vlITX4P7Q==
+-----END PRIVATE KEY-----
+'''

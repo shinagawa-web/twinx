@@ -1,0 +1,12 @@
+conf = '''
+events { }
+http {
+    fastcgi_cache_path /tmp/shared keys_zone=c:1m;
+    server {
+        listen 8080;
+        location / {
+            fastcgi_temp_path /tmp/shared;
+        }
+    }
+}
+'''

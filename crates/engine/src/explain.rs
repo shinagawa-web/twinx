@@ -3,7 +3,7 @@ use core::net::IpAddr;
 use crate::addr::Socket;
 use crate::conf::mail::MailRead;
 use crate::conf::stream::StreamRead;
-use crate::conf::{Accepted, OpOf, ReadConfig, ReadLevel, ReadLocation, ReadServer, Written};
+use crate::conf::{Accepted, OpOf, ReadConfig, ReadLevel, ReadLocation, ReadServer, StreamMaps, Written};
 use crate::location::Match;
 use crate::piece::Piece;
 use crate::request::{Head, NameFlags, authority, h2_header, h2_hop, h3_authority, parse_switching};
@@ -33,6 +33,7 @@ pub struct Connect {
     pub unix: Option<String>,
     pub udp: bool,
     pub sni: Option<String>,
+    pub client: Option<IpAddr>,
 }
 
 #[derive(Debug)]
@@ -45,6 +46,25 @@ pub struct ChosenStream<'a> {
     pub rejects: bool,
     ssl: bool,
     prereads: bool,
+    udp: bool,
+    local: Option<Socket>,
+    client: Option<IpAddr>,
+}
+
+fn client_on(on: &Socket, client: Option<IpAddr>) -> Option<IpAddr> {
+    client.filter(|ip| matches!(on, Socket::Inet(a) if a.is_ipv4() == ip.is_ipv4()) && !on.is_stand_in())
+}
+
+fn trusted(from: &[crate::geo::Net], ip: &IpAddr) -> bool {
+    from.iter().any(|n| n.matches(crate::geo::mapped(*ip)))
+}
+
+fn local(on: &Socket, to: &Connect) -> Option<Socket> {
+    let Socket::Inet(a) = on else { return to.unix.is_some().then(|| on.clone()) };
+    let ip = to.host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().ok()?;
+    let own = a.ip() == ip || a.ip().is_unspecified() && a.is_ipv4() == ip.is_ipv4();
+    let mapped = matches!(ip, IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some());
+    (own && !mapped && !ip.is_unspecified() && !on.is_stand_in()).then(|| Socket::Inet((ip, a.port()).into()))
 }
 
 pub fn choose_stream<'a>(servers: &'a [StreamRead], to: &Connect) -> Result<ChosenStream<'a>, String> {
@@ -68,7 +88,8 @@ fn serve<'a>(servers: &'a [StreamRead], on: &'a Socket, to: &Connect) -> Result<
         None => None,
     };
     let (server, named, default_at) = found.map_or((default, None, default_at), |(s, n, _)| (s, Some(n), None));
-    Ok(ChosenStream { on, server, named, default_at, by_name: ssl || preread, rejects: ssl && server.level.tls.reject_handshake, ssl, prereads: ssl && server.level.preread })
+    let client = client_on(on, to.client).filter(|ip| !trusted(&server.level.real_ip_from, ip));
+    Ok(ChosenStream { on, server, named, default_at, by_name: ssl || preread, rejects: ssl && server.level.tls.reject_handshake, ssl, prereads: ssl && server.level.preread, udp: to.udp, local: local(on, to), client })
 }
 
 impl ChosenStream<'_> {
@@ -80,7 +101,8 @@ impl ChosenStream<'_> {
         settings_of(&self.server.written)
     }
 
-    pub fn not_evaluated(&self, servers: &[StreamRead], to: &Connect) -> Vec<Setting> {
+    pub fn not_evaluated(&self, accepted: &Accepted, to: &Connect) -> Vec<Setting> {
+        let servers = &accepted.stream;
         let written = |name: &'static str| self.settings().into_iter().filter(move |s| s.name == name);
         let mut out = Vec::new();
         if crate::nginx_version::since("1.25") && !to.udp {
@@ -89,12 +111,13 @@ impl ChosenStream<'_> {
             if ssl && self.server.level.preread && named() { out.extend(written("ssl_preread")) }
         }
         out.extend(written("pass"));
-        if self.text().is_none() { out.extend(written("return")) }
+        if self.text(&accepted.stream_maps).is_none() { out.extend(written("return")) }
         out
     }
 
-    pub fn text(&self) -> Option<String> {
-        self.server.level.ret.as_ref()?.iter().map(|p| match p { Piece::Text(t) => Some(t.as_str()), Piece::Var(_) => None }).collect()
+    pub fn text(&self, maps: &StreamMaps) -> Option<String> {
+        let level = &self.server.level;
+        crate::stream_text::Connection { maps, level, local: self.local.as_ref(), client: self.client, udp: self.udp }.text(level.ret.as_ref()?)
     }
 }
 
@@ -166,9 +189,10 @@ pub fn follow_pass<'a>(accepted: &'a Accepted, first: ChosenStream<'a>, to: &Con
     let listening = |takes: &dyn Fn(&Socket) -> bool| stream_or_http(accepted).any(takes) || mail.iter().any(|(a, _)| takes(a));
     let stream = || accepted.stream.iter().flat_map(|s| &s.server.listen);
     let http = || accepted.config.servers.iter().flat_map(|s| &s.listen);
+    let connected = first.local.clone();
     let (mut c, mut steps, mut may_differ, mut passes, mut secured) = (first, Vec::new(), false, 0, false);
     let last = loop {
-        let Some(addr) = pass_address(&c).filter(|_| !c.rejects && c.not_evaluated(&accepted.stream, to).iter().all(|s| s.name == "pass")) else { break Taken::Stream(c) };
+        let Some(addr) = pass_address(&c).filter(|_| !c.rejects && c.not_evaluated(accepted, to).iter().all(|s| s.name == "pass")) else { break Taken::Stream(c) };
         let unspecified = matches!(&addr, Socket::Inet(a) if a.ip().is_unspecified());
         if unspecified && !to.udp && !c.prereads && listening(&|a| same_port(a, &addr) && *a != addr) { break Taken::Stream(c) }
         steps.push(format!("pass {addr}"));
@@ -183,8 +207,11 @@ pub fn follow_pass<'a>(accepted: &'a Accepted, first: ChosenStream<'a>, to: &Con
         secured |= c.ssl;
         if let Some(on) = stream().find(|a| takes(a)) {
             let sni = to.sni.clone().filter(|_| !secured);
+            let client = c.client;
             c = serve(&accepted.stream, on, &Connect { sni, ..to.clone() })?;
             c.rejects &= !secured;
+            c.client = client.filter(|ip| !trusted(&c.server.level.real_ip_from, ip));
+            c.local = if unspecified { connected.clone() } else { Some(addr.clone()).filter(|a| !a.is_stand_in()) };
             steps.push(format!("stream server {}", c.server.at));
         } else if let Some(on) = http().find(|a| takes(a)) {
             let server = default_server(&accepted.config, on, false);
@@ -242,6 +269,7 @@ pub struct Ask {
     pub files: Option<Vec<(String, bool)>>,
     pub sni: Option<String>,
     pub resumed_hostname: Option<String>,
+    pub client: Option<IpAddr>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -385,7 +413,9 @@ pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>
     if let Err(status) = compared.and(parsed) { return Ok(Err(status)) }
     if http2 && !speaks(server) { return Ok(Err(421)) }
     if sni.is_some_and(|s| host.as_deref().unwrap_or("") != s) && server.level.ssl_verify_client > 0 { return Ok(Err(421)) }
+    let real_ip = |ip: &IpAddr| core::iter::once(&server.level).chain(server.locations.iter().map(|l| &l.level)).any(|l| trusted(&l.real_ip_from, ip));
     let mut asked = crate::script::Asked {
+        client: client_on(on, ask.client).filter(|ip| !real_ip(ip)),
         method: method.clone(), uri: uri.clone(), target, line, headers, host,
         https: h3 || config.servers.iter().any(|s| s.ssl.contains(on)),
         server_name: server.names.first().map(name).unwrap_or_default(), server_port: ask.port, files: ask.files.clone(),
@@ -509,7 +539,7 @@ mod tests {
     }
 
     fn streamed(a: &crate::conf::Accepted, host: &str, port: u16, udp: bool) -> Result<(String, String, Option<String>), String> {
-        choose_stream(&a.stream, &Connect { host: host.into(), port, unix: None, udp, sni: None }).map(|c| (c.on.to_string(), c.server.at.clone(), c.default_at.map(Into::into)))
+        choose_stream(&a.stream, &Connect { host: host.into(), port, unix: None, udp, sni: None, client: None }).map(|c| (c.on.to_string(), c.server.at.clone(), c.default_at.map(Into::into)))
     }
 
     fn took(on: &str, at: &str, default_at: Option<&str>) -> Result<(String, String, Option<String>), String> {
@@ -524,7 +554,7 @@ mod tests {
             assert_eq!(streamed(&a, "127.0.0.2", 9000, false), took("0.0.0.0:9000", "t:3", None));
             assert_eq!(streamed(&a, "[::1]", 9000, false), took("[::1]:9000", "t:5", None));
             assert_eq!(streamed(&a, "127.0.0.1", 9001, false), Err("no server listens on port 9001".into()));
-            let unix = |path: &str| choose_stream(&a.stream, &Connect { host: String::new(), port: 0, unix: Some(path.into()), udp: false, sni: None }).map(|c| c.server.at.as_str());
+            let unix = |path: &str| choose_stream(&a.stream, &Connect { host: String::new(), port: 0, unix: Some(path.into()), udp: false, sni: None, client: None }).map(|c| c.server.at.as_str());
             assert_eq!((unix("/s"), unix("/t")), (Ok("t:6"), Err("no server listens on unix:/t".into())));
         }
     }
@@ -546,7 +576,7 @@ mod tests {
     }
 
     fn by_sni(minor: &str, a: &crate::conf::Accepted, port: u16, sni: Option<&str>) -> (String, &'static str, bool) {
-        let to = Connect { host: "127.0.0.1".into(), port, unix: None, udp: false, sni: sni.map(Into::into) };
+        let to = Connect { host: "127.0.0.1".into(), port, unix: None, udp: false, sni: sni.map(Into::into), client: None };
         crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find(minor).unwrap()), || choose_stream(&a.stream, &to).map(|c| (c.server.at.clone(), c.server_reason(), c.rejects)).unwrap())
     }
 
@@ -586,7 +616,7 @@ mod tests {
             ] { assert_eq!(by_sni(minor, &a, port, sni), (at.into(), reason, false), "{minor} {port} {sni:?}") }
         }
         let a = accepted_at("1.31", "stream {\nssl_preread on;\nserver { listen 9000 udp; server_name d; return d; }\nserver { listen 9000 udp; server_name a; return a; }\n}");
-        let to = Connect { host: "127.0.0.1".into(), port: 9000, unix: None, udp: true, sni: Some("a".into()) };
+        let to = Connect { host: "127.0.0.1".into(), port: 9000, unix: None, udp: true, sni: Some("a".into()), client: None };
         assert_eq!(choose_stream(&a.stream, &to).map(|c| (c.server.at.as_str(), c.server_reason())), Ok(("t:4", "first")));
         let a = accepted_at("1.24", "stream {\nserver { listen 9000; ssl_preread on; return a; }\n}");
         assert_eq!(by_sni("1.24", &a, 9000, Some("a")), ("t:3".into(), "first", false));
@@ -606,7 +636,7 @@ mod tests {
     }
 
     fn tcp(port: u16, sni: Option<&str>) -> Connect {
-        Connect { host: "127.0.0.1".into(), port, unix: None, udp: false, sni: sni.map(Into::into) }
+        Connect { host: "127.0.0.1".into(), port, unix: None, udp: false, sni: sni.map(Into::into), client: None }
     }
 
     #[test]
@@ -654,7 +684,7 @@ mod tests {
     }
 
     fn mailed(a: &crate::conf::Accepted, host: &str, port: u16) -> Result<(String, String), String> {
-        choose_mail(&a.mail, &Connect { host: host.into(), port, unix: None, udp: false, sni: None }).map(|c| (c.on.to_string(), c.server.at.clone()))
+        choose_mail(&a.mail, &Connect { host: host.into(), port, unix: None, udp: false, sni: None, client: None }).map(|c| (c.on.to_string(), c.server.at.clone()))
     }
 
     #[test]
@@ -673,7 +703,7 @@ mod tests {
     #[test]
     fn a_mail_protocol_guessed_from_the_port_is_a_setting_without_a_place() {
         let a = accepted_at("1.31", "mail {\nauth_http 127.0.0.1:9;\nstarttls off;\nserver { listen 110; listen 2110; }\nserver { listen 143; protocol smtp; }\n}");
-        let said = |port: u16| choose_mail(&a.mail, &Connect { host: "127.0.0.1".into(), port, unix: None, udp: false, sni: None }).unwrap().settings().into_iter().map(|s| format!("{} {} {}", s.at.unwrap_or_default(), s.name, s.value)).collect::<Vec<_>>();
+        let said = |port: u16| choose_mail(&a.mail, &Connect { host: "127.0.0.1".into(), port, unix: None, udp: false, sni: None, client: None }).unwrap().settings().into_iter().map(|s| format!("{} {} {}", s.at.unwrap_or_default(), s.name, s.value)).collect::<Vec<_>>();
         for port in [110, 2110] { assert_eq!(said(port), ["t:5 listen 110", "t:5 listen 2110", " protocol pop3", "t:4 starttls off", "t:3 auth_http 127.0.0.1:9"]) }
         assert_eq!(said(143), ["t:6 listen 143", "t:6 protocol smtp", "t:4 starttls off", "t:3 auth_http 127.0.0.1:9"]);
     }
@@ -687,7 +717,7 @@ mod tests {
     }
 
     fn ask(host: &str, method: &str, target: &str) -> Ask {
-        Ask { method: method.into(), host: host.into(), authority: host.into(), port: 80, target: target.into(), headers: Vec::new(), bare: Vec::new(), version: "HTTP/1.1".into(), host_header: true, unix: None, files: None, sni: None, resumed_hostname: None }
+        Ask { method: method.into(), host: host.into(), authority: host.into(), port: 80, target: target.into(), headers: Vec::new(), bare: Vec::new(), version: "HTTP/1.1".into(), host_header: true, unix: None, files: None, sni: None, resumed_hostname: None, client: None }
     }
 
     #[test]

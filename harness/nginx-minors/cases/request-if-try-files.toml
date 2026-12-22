@@ -1,0 +1,97 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        root /srv/www;
+        index in.txt;
+        try_files /none =410;
+        location /static/ {
+            if ($arg_q) {
+                root /srv/www/other;
+            }
+            try_files /none =418;
+        }
+        location /empty/ {
+            if ($arg_q) {
+            }
+            try_files /none =418;
+        }
+        location /break/ {
+            if ($arg_q) {
+                break;
+            }
+            try_files /none @n;
+        }
+        location /uri/ {
+            if ($arg_q) {
+                set $x 1;
+            }
+            try_files /none /to/;
+        }
+        location ~ /in\.txt$ {
+            return 200 "index $uri";
+        }
+        location /to/ {
+            return 200 "to $uri";
+        }
+        location @n {
+            return 200 "named $uri";
+        }
+    }
+}
+'''
+
+[docroot]
+"/srv/www/other/static/in.txt" = "static"
+"/srv/www/empty/in.txt" = "empty"
+"/srv/www/break/in.txt" = "break"
+"/srv/www/uri/in.txt" = "uri"
+
+[[request]]
+path = "/static/?q=1"
+
+[[request]]
+path = "/static/"
+
+[[request]]
+path = "/static/no?q=1"
+
+[[request]]
+path = "/static/no"
+
+[[request]]
+path = "/empty/?q=1"
+
+[[request]]
+path = "/empty/"
+
+[[request]]
+path = "/empty/no?q=1"
+
+[[request]]
+path = "/empty/no"
+
+[[request]]
+path = "/break/?q=1"
+
+[[request]]
+path = "/break/"
+
+[[request]]
+path = "/break/no?q=1"
+
+[[request]]
+path = "/break/no"
+
+[[request]]
+path = "/uri/?q=1"
+
+[[request]]
+path = "/uri/"
+
+[[request]]
+path = "/uri/no?q=1"
+
+[[request]]
+path = "/uri/no"

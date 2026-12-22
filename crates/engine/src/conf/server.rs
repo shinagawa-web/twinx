@@ -280,7 +280,7 @@ impl Builder<'_> {
             level.proxy_redirect = level.pass_facts.as_ref().and_then(|p| self.default_redirect(p)).map(|r| vec![r]).or(Some(Vec::new()));
         }
         for (i, d) in ifs {
-            let mut inner = ReadLevel { script: Vec::new(), ..level.clone() };
+            let mut inner = ReadLevel { try_files: None, script: Vec::new(), ..level.clone() };
             self.level(d.block.as_deref().unwrap_or_default(), if ctx == SRV { SIF } else { LIF }, &mut inner)?;
             if let ReadOp::If(_, body, to, _) = &mut level.script[i] { (*body, *to) = (std::mem::take(&mut inner.script), Arc::new(inner)); }
         }
@@ -295,6 +295,7 @@ impl Builder<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::ReadOp;
     use crate::route::limited;
     use std::path::Path;
 
@@ -314,6 +315,29 @@ mod tests {
                     assert_eq!(level.try_files.as_ref().unwrap().at, at, "{minor} {path}");
                     assert!(inner.try_files.is_none(), "{minor} {path}");
                     assert_eq!(inner.root_written.as_ref().unwrap().1.at, "t:4", "{minor} {path}");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn an_if_does_not_take_the_try_files_around_it() {
+        let text = "events { }\nhttp {\nserver {\nroot /r;\ntry_files /s =404;\nif ($arg_s) { }\nlocation /a/ {\nif ($arg_a) { }\nif ($arg_b) { proxy_pass http://127.0.0.1:81; }\ntry_files /none =418;\n}\n}\n}";
+        for minor in ["1.18", "1.31"] {
+            crate::nginx_version::with(crate::nginx_version::NginxVersion::find(minor).ok(), || {
+                let main = crate::config::parse(text, Path::new("t"), &crate::config::tests::Mem(Vec::new())).unwrap();
+                let read = crate::conf::read(&main, Path::new("/p"), &crate::conf::tests::Literals, None).unwrap_or_else(|r| panic!("{}", r.error));
+                assert_eq!(read.error, Ok(()));
+                let server = &read.config.servers[0];
+                let location = &server.locations.iter().find(|l| l.path == "/a/").unwrap().level;
+                for (level, at, ifs) in [(&server.level, "t:5", 1), (location, "t:10", 2)] {
+                    assert_eq!(level.try_files.as_ref().unwrap().at, at, "{minor}");
+                    let inner: Vec<_> = level.script.iter().filter_map(|op| match op { ReadOp::If(_, _, to, _) => Some(to), _ => None }).collect();
+                    assert_eq!(inner.len(), ifs, "{minor}");
+                    for to in inner {
+                        assert!(to.try_files.is_none(), "{minor} {at}");
+                        assert_eq!(to.root_written.as_ref().unwrap().1.at, "t:4", "{minor} {at}");
+                    }
                 }
             });
         }

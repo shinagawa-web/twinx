@@ -51,6 +51,7 @@ pub mod secure_link;
 pub mod seed;
 pub mod server_name;
 pub mod split;
+pub mod stream_text;
 pub mod stream_upstream;
 pub mod symlinks;
 pub mod template;

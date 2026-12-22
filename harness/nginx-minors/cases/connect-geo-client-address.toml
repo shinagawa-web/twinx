@@ -1,0 +1,27 @@
+conf = '''
+events { }
+stream {
+    geo $near {
+        default outside;
+        172.30.0.0/24 inside;
+    }
+    geo $far {
+        default outside;
+        10.0.0.0/8 inside;
+    }
+    geo $range {
+        ranges;
+        default outside;
+        172.30.0.1-172.30.0.1 inside;
+    }
+    server {
+        listen 8080;
+        return "$remote_addr $near $far $range";
+    }
+}
+'''
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8080

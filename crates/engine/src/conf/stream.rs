@@ -840,7 +840,8 @@ impl Builder<'_> {
                 files.extend(tls.dhparam.iter().map(|f| (Kind::Dhparam, f.clone(), given("ssl_dhparam"))));
                 files.extend(tls.ticket_keys.iter().map(|f| (Kind::TicketKey, f.clone(), self.block_end.clone())));
                 files.extend(tls.stapling.1.file.iter().filter(|_| tls.stapling.0).map(|f| (Kind::Stapling, f.clone(), given("ssl_stapling_file"))));
-                if !files.is_empty() { self.stream_tls_files(crate::tls_files::Load { prefix: self.prefix.to_path_buf(), module: "", files, passwords: level.tls.password_file.clone(), stapling: None }) }
+                let stapling = (tls.stapling.0 && tls.stapling.1.file.is_none() && conflict.is_none()).then(|| tls.stapling.1.responder.clone());
+                if !files.is_empty() { self.stream_tls_files(crate::tls_files::Load { prefix: self.prefix.to_path_buf(), module: "", files, passwords: level.tls.password_file.clone(), stapling }) }
             }
             if used && level.tls.ech && conflict.is_none() { self.obsolete.push(ssl::ECH_IGNORED.into()) }
             if let Some(Err(error)) = level.tls.curves.as_deref().filter(|_| used && self.analysis && !self.loading).map(crate::tls_names::server_curves) {

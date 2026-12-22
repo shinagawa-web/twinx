@@ -185,7 +185,51 @@ fn cache_valid(d: &Directive) -> Result<Vec<(Option<u16>, Duration)>, String> {
     crate::cache::valid(statuses, time)
 }
 
+pub fn same_path(path: &Path, first: &str, at: Option<&str>) -> String {
+    let name = path.to_string_lossy();
+    let second = at.map(|at| format!(" and in {at}")).unwrap_or_default();
+    format!("the same path name \"{}\" used in {first}{second}", name.strip_suffix('/').unwrap_or(&name))
+}
+
 impl Builder<'_> {
+    pub fn default_temp(&self, module: &str) -> String {
+        if self.host.files().nginx_prefix().is_none() { return format!("{module}_temp") }
+        format!("/var/cache/nginx/{}_temp", if module == "client_body" { "client" } else { module })
+    }
+
+    pub fn default_temp_path(&mut self, module: &str, levels: &[usize], end: Option<&str>) -> Result<(), String> {
+        let name = self.default_temp(module);
+        let path = self.compared_path(&name);
+        let cache = self.temp_paths.iter().find(|t| t.1.is_none() && t.0.as_os_str() == path.as_os_str());
+        let error = cache.map(|(_, _, first)| same_path(&path, first.as_deref().unwrap_or_default(), end));
+        let result = error.map_or_else(|| self.temp_path(&name, levels, None), Err);
+        self.failed_at_http_end |= result.is_err();
+        result
+    }
+
+    pub fn compared_path(&self, p: &str) -> PathBuf {
+        self.prefixed(if p.starts_with('/') { p } else { p.strip_suffix('/').unwrap_or(p) })
+    }
+
+    pub fn cache_path_clash(&self, order: &[&Directive]) -> Option<(usize, String)> {
+        let mut seen: Vec<(PathBuf, Option<Vec<usize>>, &str)> = Vec::new();
+        for d in order {
+            let levels = match d.name.as_str() {
+                "proxy_cache_path" | "fastcgi_cache_path" | "scgi_cache_path" | "uwsgi_cache_path" => None,
+                "client_body_temp_path" | "proxy_temp_path" | "fastcgi_temp_path" | "scgi_temp_path" | "uwsgi_temp_path" => Some(temp_levels(d.args.get(1..)?)?),
+                _ => continue,
+            };
+            let path = self.compared_path(d.args.first()?);
+            match seen.iter().find(|s| s.0.as_os_str() == path.as_os_str()) {
+                None => seen.push((path, levels, &d.at)),
+                Some((_, other, first)) if other.is_none() || levels.is_none() => return Some((std::ptr::from_ref(*d) as usize, same_path(&path, first, Some(&d.at)))),
+                Some((_, other, _)) if *other != levels => return None,
+                Some(_) => {}
+            }
+        }
+        None
+    }
+
     fn zone_may_be_unread(&self) -> bool {
         self.analysis && !self.all_read(&[Context::Http])
     }
@@ -432,3 +476,88 @@ macro_rules! cache_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($
     pub uwsgi_store: Option<Option<Template>>,
     pub uwsgi_store_access: u32 = 0o600,
 } } }
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use crate::config::{Files, Unread, tests::Mem};
+    use crate::conf::tests::Literals;
+    use crate::host::Host;
+
+    struct Prefixed(Option<&'static str>);
+
+    impl Files for Prefixed {
+        fn read(&self, path: &Path) -> Result<(Vec<u8>, impl Sized), String> { Mem(Vec::new()).read(path).map(|(text, _)| (text, ())) }
+        fn bytes(&self, path: &Path, limit: Option<u64>) -> Result<Vec<u8>, Unread> { Mem(Vec::new()).bytes(path, limit) }
+        fn glob(&self, _: &Path) -> Option<Vec<PathBuf>> { None }
+        fn nginx_prefix(&self) -> Option<&Path> { self.0.map(Path::new) }
+    }
+
+    struct Checked(Prefixed);
+
+    const NGINX: Checked = Checked(Prefixed(Some("/etc/nginx")));
+    const SERVER: Checked = Checked(Prefixed(None));
+
+    impl Host for Checked {
+        fn root(&self) -> bool { Literals.root() }
+        fn cpus(&self) -> usize { Literals.cpus() }
+        fn page_size(&self) -> u64 { Literals.page_size() }
+        fn cacheline(&self) -> u64 { Literals.cacheline() }
+        fn hostname(&self) -> Option<String> { Literals.hostname() }
+        fn user(&self, name: &str) -> std::io::Result<u32> { Literals.user(name) }
+        fn group(&self, name: &str) -> std::io::Result<u32> { Literals.group(name) }
+        fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<core::net::SocketAddr>> { Literals.resolve(host, port) }
+        fn addrinfo(&self, name: &str) -> Vec<core::net::IpAddr> { Literals.addrinfo(name) }
+        fn trial_map(&self, _: u64) -> Result<Box<dyn core::any::Any>, String> { Ok(Box::new(())) }
+        fn files(&self) -> &dyn Files { &self.0 }
+    }
+
+    fn error(host: &dyn Host, http: &str) -> Option<String> {
+        let main = crate::config::parse(&format!("events {{ }}\nhttp {{\n{http}\nserver {{ listen 8080; }}\n}}\n"), Path::new("t.conf"), &Mem(Vec::new())).unwrap();
+        crate::conf::check(&main, Path::new("/p"), host, Vec::new()).0.err().map(|r| r.error)
+    }
+
+    fn used(name: &str, first: usize, second: usize) -> Option<String> {
+        Some(format!("the same path name \"{name}\" used in t.conf:{first} and in t.conf:{second}"))
+    }
+
+    const CACHES: [&str; 4] = ["proxy", "fastcgi", "scgi", "uwsgi"];
+    const TEMPS: [&str; 5] = ["client_body", "proxy", "fastcgi", "scgi", "uwsgi"];
+
+    #[test]
+    fn a_cache_path_and_a_temp_path_of_the_same_name_are_refused_in_either_order() {
+        for (cache, temp) in CACHES.iter().flat_map(|c| TEMPS.map(|t| (c, t))) {
+            let (cache, temp) = (format!("{cache}_cache_path /s keys_zone=a:1m;"), format!("{temp}_temp_path /s;"));
+            assert_eq!(error(&NGINX, &format!("{cache}\n{temp}")), used("/s", 3, 4), "{cache} {temp}");
+            assert_eq!(error(&NGINX, &format!("{temp}\n{cache}")), used("/s", 3, 4), "{temp} {cache}");
+        }
+        for (http, want) in [
+            ("proxy_cache_path /s keys_zone=a:1m;\nserver { location / {\nproxy_temp_path /s; } }", used("/s", 3, 5)),
+            ("server {\nproxy_temp_path /s; }\nproxy_cache_path /s keys_zone=a:1m;", used("/s", 4, 5)),
+            ("proxy_cache_path /s keys_zone=a:1m;\nproxy_temp_path /s;\nproxy_cache_path /s keys_zone=b:1m;", used("/s", 3, 4)),
+            ("proxy_cache_path s/ keys_zone=a:1m;\nproxy_temp_path /etc/nginx/s;", used("/etc/nginx/s", 3, 4)),
+            ("proxy_cache_path /s/ keys_zone=a:1m;\nproxy_temp_path /s/;", used("/s", 3, 4)),
+            ("proxy_cache_path /s/ keys_zone=a:1m;\nproxy_temp_path /s;\nscgi_cache_path /t keys_zone=b:1m;\nscgi_cache_path /t/ keys_zone=c:1m;", None),
+            ("proxy_temp_path /s 99;\nproxy_cache_path /s keys_zone=a:1m;", Some("\"proxy_temp_path\" directive invalid value in t.conf:3".into())),
+        ] {
+            assert_eq!(error(&NGINX, http), want, "{http}");
+        }
+    }
+
+    #[test]
+    fn default_temp_paths_are_those_of_the_nginx_org_builds_only_for_an_nginx_prefix() {
+        for module in TEMPS {
+            let own = format!("{module}_temp");
+            let packaged = format!("/var/cache/nginx/{}_temp", if module == "client_body" { "client" } else { module });
+            let other = if module == "proxy" { "scgi" } else { "proxy" };
+            let levels = |path: &str| format!("{other}_temp_path {path} 2 2;");
+            let default = |path: &str| Some(format!("the path name \"{path}\" in t.conf:3 has the same name as default path, but the different levels, you need to define default path in http section"));
+            let cache = |path: &str| format!("proxy_cache_path {path} keys_zone=a:1m;");
+            assert_eq!([error(&NGINX, &levels(&packaged)), error(&NGINX, &levels(&own))], [default(&packaged), None]);
+            assert_eq!([error(&SERVER, &levels(&packaged)), error(&SERVER, &levels(&own))], [None, default(&format!("/p/{own}"))]);
+            assert_eq!([error(&NGINX, &cache(&packaged)), error(&NGINX, &cache(&own))], [used(&packaged, 3, 5), None]);
+            assert_eq!([error(&SERVER, &cache(&packaged)), error(&SERVER, &cache(&own))], [None, used(&format!("/p/{own}"), 3, 5)]);
+        }
+    }
+}

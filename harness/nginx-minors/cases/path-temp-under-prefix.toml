@@ -1,0 +1,9 @@
+conf = '''
+events { }
+http {
+    client_body_temp_path /etc/nginx/proxy_temp 1;
+    server {
+        listen 8080;
+    }
+}
+'''

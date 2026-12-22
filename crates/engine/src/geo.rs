@@ -383,6 +383,10 @@ pub fn parse_in(args: &[String], block: &[Directive], at: &str, stream: bool, wa
     Ok((name.to_ascii_lowercase(), geo))
 }
 
+pub fn octets(ip: IpAddr) -> Vec<u8> {
+    match ip { IpAddr::V4(a) => a.octets().to_vec(), IpAddr::V6(a) => a.octets().to_vec() }
+}
+
 pub fn addr(text: &str) -> u128 {
     ip(text).unwrap_or(mapped(IpAddr::V4(Ipv4Addr::BROADCAST)))
 }
@@ -430,15 +434,17 @@ pub fn once<T>(geo: &Geo, read: impl FnOnce() -> T) -> Option<T> {
 
 pub fn evaluate(geo: &Geo, env: &impl crate::script::Values) -> crate::script::Value {
     use crate::script::Value;
-    let Some(source) = geo.source() else { return Value::Unknown };
-    let source = once(geo, || crate::script::render(source, env));
-    let Some(key) = source.as_ref().map_or(Some(""), |s| s.known()) else { return Value::Unknown };
+    let source = match geo.source() {
+        Some(source) => once(geo, || crate::script::render(source, env).known().map(str::to_string)).unwrap_or_else(|| Some(String::new())),
+        None => match env.value(&crate::vars::Var::RemoteAddr) { Value::Known(v) => String::from_utf8(v).ok(), _ => None },
+    };
+    let Some(key) = source else { return Value::Unknown };
     let xff = match env.value(&crate::vars::Var::Http("x-forwarded-for".into())) {
         Value::Known(v) => String::from_utf8_lossy(&v).into_owned(),
         Value::NotFound => String::new(),
         Value::Unknown => return Value::Unknown,
     };
-    let addr = ip(key).map_or_else(|| addr(""), |a| forwarded(a, &xff, &geo.proxies, geo.recursive));
+    let addr = ip(&key).map_or_else(|| addr(""), |a| forwarded(a, &xff, &geo.proxies, geo.recursive));
     Value::Known(crate::vars::bytes(&geo.lookup(addr)))
 }
 

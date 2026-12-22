@@ -623,7 +623,7 @@ pub struct Builder<'a> {
     zones: cache::CacheZones,
     implicit: std::cell::RefCell<Resolved>,
     errors: Vec<log::ErrorPlain>,
-    temp_paths: Vec<(PathBuf, Vec<usize>, Option<String>)>,
+    temp_paths: Vec<(PathBuf, Option<Vec<usize>>, Option<String>)>,
     location: String,
     location_no_uri: bool,
     location_named: bool,
@@ -741,8 +741,11 @@ pub struct Accepted {
     pub config: ReadConfig,
     pub passes: HashMap<usize, PlainPass>,
     pub stream: Vec<stream::StreamRead>,
+    pub stream_maps: StreamMaps,
     pub mail: Vec<mail::MailRead>,
 }
+
+pub type StreamMaps = crate::stream_upstream::Maps<crate::geoip::Conf>;
 
 pub fn check(main: &[Directive], prefix: &Path, host: &dyn Host, notes: Vec<crate::config::Note>) -> (Result<Checked, Refused>, Vec<crate::config::Note>) {
     let (accepted, notes) = accept(main, prefix, host, notes);
@@ -778,13 +781,13 @@ pub fn accept(main: &[Directive], prefix: &Path, host: &dyn Host, notes: Vec<cra
 }
 
 fn accept_in(main: &[Directive], prefix: &Path, host: &dyn Host, mut notes: Vec<crate::config::Note>, tls: Option<journal::TlsLoader<'_>>) -> (Result<Accepted, Refused>, Vec<crate::config::Note>) {
-    let Read { mut config, journal, passes, unprovided, mut obsolete, error, stream, mail, .. } = match read_in(main, prefix, host, Some(&mut notes), tls.is_some()) {
+    let Read { mut config, journal, passes, unprovided, mut obsolete, error, stream, stream_maps, mail, .. } = match read_in(main, prefix, host, Some(&mut notes), tls.is_some()) {
         Ok(read) => read,
         Err(refused) => return (Err(refused), notes),
     };
     note_unprovided(main, unprovided, &mut notes);
     let accepted = match journal::check(journal, error, host, &mut notes, &mut config.warnings, tls) {
-        Ok(()) => Ok(Accepted { config, passes, stream, mail }),
+        Ok(()) => Ok(Accepted { config, passes, stream, stream_maps, mail }),
         Err(error) => {
             config.warnings.append(&mut obsolete);
             Err(Refused { error, warnings: config.warnings })
@@ -1052,7 +1055,7 @@ pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut
     }
     if b.analysis && !b.host.asks_system() { listening.retain(|s| !matches!(s, Socket::Inet(SocketAddr::V4(a)) if a.ip().octets()[0] == 0 && !a.ip().is_unspecified())) }
     if config.connections < listening.len() as u64 + 1 { return Err(format!("{} worker_connections are not enough for {} listening sockets", config.connections, listening.len())); }
-    config.temp_paths = std::mem::take(&mut b.temp_paths).into_iter().map(|t| t.0).collect();
+    config.temp_paths = std::mem::take(&mut b.temp_paths).into_iter().filter(|t| t.1.is_some()).map(|t| t.0).collect();
     if let Some((false, masks)) = &config.cpu_affinity && masks.len() != 1 && masks.len() != config.workers && !unknown_workers {
         config.warnings.push("the number of \"worker_processes\" is not equal to the number of \"worker_cpu_affinity\" masks, using last mask for remaining worker processes".into());
     }
@@ -1333,13 +1336,15 @@ impl Builder<'_> {
     }
 
     fn temp_path(&mut self, p: &str, levels: &[usize], at: Option<&str>) -> Result<(), String> {
-        let path = self.prefixed(if p.starts_with('/') { p } else { p.strip_suffix('/').unwrap_or(p) });
+        let path = self.compared_path(p);
         let Some((_, other, first)) = self.temp_paths.iter().find(|t| t.0.as_os_str() == path.as_os_str()) else {
-            self.temp_paths.push((path, levels.to_vec(), at.map(str::to_string)));
+            self.temp_paths.push((path, Some(levels.to_vec()), at.map(str::to_string)));
             return Ok(())
         };
+        let first = first.as_deref().unwrap_or_default();
+        let Some(other) = other else { return Err(cache::same_path(&path, first, at)) };
         if other == levels { return Ok(()) }
-        let (name, first) = (path.to_string_lossy(), first.as_deref().unwrap_or_default());
+        let name = path.to_string_lossy();
         let name = name.strip_suffix('/').unwrap_or(&name);
         Err(match at {
             Some(at) => format!("the same path name \"{name}\" in {first} has the different levels than in {at}"),

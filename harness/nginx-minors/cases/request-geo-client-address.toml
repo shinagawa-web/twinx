@@ -1,0 +1,45 @@
+conf = '''
+events { }
+http {
+    geo $near {
+        default outside;
+        172.30.0.0/24 inside;
+    }
+    geo $far {
+        default outside;
+        10.0.0.0/8 inside;
+    }
+    geo $range {
+        ranges;
+        default outside;
+        172.30.0.1-172.30.0.1 inside;
+    }
+    server {
+        listen 8080;
+        location / {
+            return 200 "$remote_addr $near $far $range";
+        }
+        location /if {
+            if ($near = inside) {
+                return 200 "near";
+            }
+            return 200 "not near";
+        }
+        location /else {
+            if ($far = inside) {
+                return 200 "far";
+            }
+            return 200 "not far";
+        }
+    }
+}
+'''
+
+[[request]]
+path = "/"
+
+[[request]]
+path = "/if"
+
+[[request]]
+path = "/else"
