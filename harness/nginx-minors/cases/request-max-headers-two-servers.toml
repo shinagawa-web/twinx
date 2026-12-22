@@ -1,0 +1,84 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080 default_server;
+        server_name default;
+        max_headers 3;
+        return 200 "default";
+    }
+    server {
+        listen 8080;
+        server_name many;
+        max_headers 5;
+        return 200 "many";
+    }
+}
+'''
+
+[[request]]
+path = "/"
+host = "many"
+headers = { Y-0 = "1", Y-1 = "1", Y-2 = "1" }
+
+[[request]]
+path = "/"
+host = "many"
+headers = { Y-0 = "1", Y-1 = "1", Y-2 = "1", Y-3 = "1" }
+
+[[request]]
+path = "/"
+host = false
+headers = { X-0 = "1", X-1 = "1", Host = "many", Y-0 = "1" }
+
+[[request]]
+path = "/"
+host = false
+headers = { X-0 = "1", X-1 = "1", Host = "many", Y-0 = "1", Y-1 = "1" }
+
+[[request]]
+path = "/"
+host = false
+headers = { X-0 = "1", X-1 = "1", X-2 = "1", Host = "many" }
+
+[[request]]
+path = "/"
+host = "default"
+headers = { Y-0 = "1" }
+
+[[request]]
+path = "/"
+host = "default"
+headers = { Y-0 = "1", Y-1 = "1" }
+
+[[request]]
+path = "/"
+host = false
+headers = { X-0 = "1", Host = "default" }
+
+[[request]]
+path = "/"
+host = false
+headers = { X-0 = "1", X-1 = "1", Host = "default" }
+
+[[request]]
+path = "http://many/"
+host = false
+headers = { X-0 = "1", X-1 = "1", X-2 = "1", Host = "default" }
+
+[[request]]
+path = "http://default/"
+host = "many"
+headers = { Y-0 = "1", Y-1 = "1" }
+
+[[request]]
+method = "CONNECT"
+path = "many:443"
+host = false
+headers = { X-0 = "1", X-1 = "1", X-2 = "1", Host = "default" }
+
+[[request]]
+method = "CONNECT"
+path = "default:443"
+host = "many"
+headers = { Y-0 = "1", Y-1 = "1" }

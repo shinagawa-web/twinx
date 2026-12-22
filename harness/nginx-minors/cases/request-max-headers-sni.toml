@@ -1,0 +1,92 @@
+conf = '''
+events { }
+http {
+    ssl_certificate /certs/cert.pem;
+    ssl_certificate_key /certs/key.pem;
+    server {
+        listen 8080 ssl default_server;
+        server_name default;
+        max_headers 3;
+        return 200 "default";
+    }
+    server {
+        listen 8080 ssl;
+        server_name few;
+        max_headers 1;
+        return 200 "few";
+    }
+    server {
+        listen 8080 ssl;
+        server_name many;
+        max_headers 5;
+        return 200 "many";
+    }
+    server {
+        listen 8080 ssl;
+        server_name verified;
+        max_headers 1;
+        ssl_verify_client optional;
+        ssl_client_certificate /certs/cert.pem;
+        return 200 "verified";
+    }
+}
+'''
+
+[[request]]
+path = "/"
+host = false
+sni = "many"
+headers = { X-0 = "1", X-1 = "1", X-2 = "1", Host = "default" }
+
+[[request]]
+path = "/"
+host = false
+sni = "many"
+headers = { X-0 = "1", X-1 = "1", X-2 = "1", X-3 = "1", Host = "many" }
+
+[[request]]
+path = "/"
+host = false
+sni = "many"
+headers = { X-0 = "1", X-1 = "1", X-2 = "1", X-3 = "1", X-4 = "1", Host = "many" }
+
+[[request]]
+path = "/"
+host = false
+sni = "default"
+headers = { X-0 = "1", X-1 = "1", X-2 = "1", Host = "many" }
+
+[[request]]
+path = "/"
+host = false
+sni = "few"
+headers = { X-0 = "1", Host = "many" }
+
+[[request]]
+path = "/"
+host = "few"
+sni = "many"
+
+[[request]]
+path = "/"
+host = false
+sni = "many"
+headers = { X-0 = "1", X-1 = "1", Host = "few" }
+
+[[request]]
+path = "/"
+host = "verified"
+sni = "many"
+headers = { Y-0 = "1", Y-1 = "1", Y-2 = "1" }
+
+[[request]]
+path = "/"
+host = false
+sni = "many"
+headers = { X-0 = "1", X-1 = "1", X-2 = "1", X-3 = "1", X-4 = "1", Host = "verified" }
+
+[[request]]
+path = "/"
+host = false
+sni = "unknown"
+headers = { X-0 = "1", X-1 = "1", X-2 = "1", Host = "many" }
