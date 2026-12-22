@@ -13,7 +13,7 @@ on:
         description: Or a twinx commit or branch, such as main
         required: false
       scenarios:
-        description: Names of scenarios of perf/lib/scenarios.py, separated by commas, or all (a tag only, and the default for one)
+        description: Names of scenarios of perf/lib/scenarios/, separated by commas, or all (a tag only, and the default for one)
         required: false
       profile:
         description: Profile twinx's CPU in each scenario named, in a round of its own after the measurements
@@ -72,7 +72,8 @@ jobs:
             echo 'only=^return, 64 connections$' >> "$GITHUB_OUTPUT"
           elif [ "$SCENARIOS" = all ] || [ -z "$SCENARIOS$PR$REF" ]; then
             [ -z "$PR$REF" ] || { echo "all is taken only with a tag; name the scenarios"; exit 2; }
-            echo 'groups=["http", "config", "files", "proxy", "upstreams", "cache", "tls", "http2", "latency", "memory"]' >> "$GITHUB_OUTPUT"
+            groups=$(PYTHONPATH=perf/lib python3 -c 'import json, scenarios; print(json.dumps(scenarios.GROUPS))')
+            echo "groups=$groups" >> "$GITHUB_OUTPUT"
             echo 'all=true' >> "$GITHUB_OUTPUT"
           elif [ -z "$SCENARIOS" ]; then
             echo "name the scenarios to measure"; exit 2

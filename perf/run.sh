@@ -3,7 +3,7 @@
 # a twinx pull request,                perf/run.sh --pr 123 [--quick]
 # or a twinx commit or branch          perf/run.sh --ref main [--quick]
 #
-# With --group tls, only the scenarios of that group (perf/lib/scenarios.py) are measured;
+# With --group tls, only the scenarios of that group (perf/lib/scenarios/) are measured;
 # with --scenario <name>, given once for each, only the scenarios of those exact names.
 #
 # A tag: fetches its binary for this architecture from its release or, when the
