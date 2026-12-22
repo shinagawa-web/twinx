@@ -1,0 +1,99 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        location /plain {
+            error_page 404 http://b.example/gone;
+            return 404;
+        }
+        location /code-own {
+            error_page 404 = http://b.example/gone;
+            return 404;
+        }
+        location /code-200 {
+            error_page 404 =200 http://b.example/gone;
+            return 404;
+        }
+        location /code-404 {
+            error_page 404 =404 http://b.example/gone;
+            return 404;
+        }
+        location /code-301 {
+            error_page 404 =301 http://b.example/gone;
+            return 404;
+        }
+        location /code-302 {
+            error_page 404 =302 http://b.example/gone;
+            return 404;
+        }
+        location /code-303 {
+            error_page 404 =303 http://b.example/gone;
+            return 404;
+        }
+        location /code-307 {
+            error_page 404 =307 http://b.example/gone;
+            return 404;
+        }
+        location /code-308 {
+            error_page 404 =308 http://b.example/gone;
+            return 404;
+        }
+        location /vars {
+            error_page 403 https://$host$uri?$args;
+            return 403;
+        }
+        location /moved {
+            error_page 302 http://b.example/other;
+            return 302 http://b.example/first;
+        }
+        location /inside {
+            error_page 404 /page;
+            return 404;
+        }
+        location /page {
+            error_page 403 http://b.example/gone;
+            return 403;
+        }
+    }
+}
+'''
+
+[[request]]
+path = "/plain"
+
+[[request]]
+path = "/code-own"
+
+[[request]]
+path = "/code-200"
+
+[[request]]
+path = "/code-404"
+
+[[request]]
+path = "/code-301"
+
+[[request]]
+path = "/code-302"
+
+[[request]]
+path = "/code-303"
+
+[[request]]
+path = "/code-307"
+
+[[request]]
+path = "/code-308"
+
+[[request]]
+path = "/vars?q=1"
+
+[[request]]
+path = "/moved"
+
+[[request]]
+path = "/inside"
+
+[[request]]
+path = "/page"

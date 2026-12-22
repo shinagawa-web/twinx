@@ -89,15 +89,19 @@ fn error_page<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut 
     let page = error_page_for(&out.level.error_page, code, true)?;
     let url = crate::script::render(&page.url, env).known()?.to_string();
     let target = error_page_target(page, &url, named(server, &url).is_some());
-    if let ErrorPageTarget::Redirect(_) = target { return None }
-    going.paged = true;
+    let said = format!("error_page {code} -> {url}");
+    if let ErrorPageTarget::Redirect(status) = target {
+        out.steps.push(Step::Said(said));
+        (out.answer, out.location) = (Answer::Redirect(status, url), None);
+        return None
+    }
+    going.paged = !out.level.recursive_error_pages;
     out.status = Some(error_page_status(page, code)).filter(|s| *s != 0);
     out.location = match &out.answer {
         Answer::Redirect(_, to) => Some(to.clone()),
         Answer::Return(300..=399, text) => Some(crate::script::render(text, env).text),
-        _ => None,
+        _ => out.location.take(),
     };
-    let said = format!("error_page {code} -> {url}");
     if target != ErrorPageTarget::Uri { return Some(!renamed(server, env, out, going, said, &url)) }
     if env.value(&Var::RequestMethod) != Value::Known(bytes("HEAD")) { env.set_method("GET") }
     let path = url.split_once('?').map_or(url.as_str(), |(p, _)| p).to_string();
@@ -652,7 +656,42 @@ mod tests {
     }
 
     #[test]
-    fn an_error_page_to_a_url_leaves_the_answer() {
-        assert_eq!(followed("location / { error_page 404 https://b/; return 404; }", "/").0, "return 404 ");
+    fn an_error_page_to_a_url_redirects() {
+        for (code, status) in [("", 302), ("=", 302), ("=200", 302), ("=404", 302), ("=301", 301), ("=302", 302), ("=303", 303), ("=307", 307), ("=308", 308)] {
+            let conf = format!("location / {{ error_page 404 {code} https://b$uri?$args; return 404; }}");
+            let (answer, steps, _) = followed(&conf, "/x?q=1");
+            assert_eq!(answer, format!("redirect {status} https://b/x?q=1"), "{code}");
+            assert_eq!(steps.last().map(String::as_str), Some("error_page 404 -> https://b/x?q=1"));
+        }
+        let again = "error_page 302 /e; location /a { error_page 404 https://b/; return 404; } location /m { error_page 302 https://c/; return 302 /to; } location /e { return 200 e; }";
+        assert_eq!(followed(again, "/a").0, "redirect 302 https://b/");
+        assert_eq!(followed(again, "/m").0, "redirect 302 https://c/");
+    }
+
+    #[test]
+    fn recursive_error_pages_follow_an_error_inside_the_page() {
+        let conf = "recursive_error_pages on; error_page 404 /e; error_page 403 =410 /f; error_page 410 https://b/; location /a { return 404; } location /e { return 403; } location /f { return 200 f; } location /u { error_page 404 /g; return 404; } location /g { return 410; } location /m { error_page 302 /a; return 302 /to; } location /n { error_page 404 /o; return 404; } location /o { return 402; }";
+        for (uri, answer) in [("/a", "return 200 f as 410"), ("/u", "redirect 302 https://b/"), ("/m", "return 200 f as 410 to /to"), ("/n", "return 402 ")] {
+            assert_eq!(followed(conf, uri).0, answer, "{uri}");
+        }
+    }
+
+    #[test]
+    fn the_level_that_answers_says_whether_the_next_error_is_followed() {
+        let conf = "error_page 403 /f; location /a { recursive_error_pages on; error_page 404 /e; return 404; } location /b { error_page 404 /r; return 404; } location /e { return 403; } location /r { recursive_error_pages on; return 403; } location /f { return 403; }";
+        let (answer, steps, _) = followed(conf, "/a");
+        assert_eq!((answer.as_str(), steps.iter().filter(|s| s.starts_with("error_page")).count()), ("return 403 ", 2));
+        let (answer, steps, _) = followed(conf, "/b");
+        assert_eq!((answer.as_str(), steps.iter().filter(|s| s.starts_with("error_page")).count()), ("return 403 ", 1));
+    }
+
+    #[test]
+    fn recursive_error_pages_end_with_the_uri_changes() {
+        for page in ["/l", "@l"] {
+            let conf = format!("recursive_error_pages on; error_page 404 {page}; error_page 500 /e; location / {{ return 404; }} location @l {{ return 404; }} location /e {{ return 200 e; }}");
+            let (answer, steps, env) = followed(&conf, "/");
+            assert_eq!((answer.as_str(), steps.iter().filter(|s| s.starts_with("location")).count()), ("status 500", 11), "{page}");
+            assert!(env.logged.last().is_some_and(|l| l.1.starts_with("rewrite or internal redirection cycle while")), "{page}");
+        }
     }
 }

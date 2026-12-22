@@ -1,0 +1,92 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        recursive_error_pages on;
+        error_page 404 /first;
+        error_page 403 =410 /second;
+        error_page 402 http://b.example/pay;
+        location /a {
+            return 404;
+        }
+        location /first {
+            return 403;
+        }
+        location /second {
+            return 200 "second $uri";
+        }
+        location /url {
+            error_page 404 /pay;
+            return 404;
+        }
+        location /pay {
+            return 402;
+        }
+        location /none {
+            error_page 404 /conflict;
+            return 404;
+        }
+        location /conflict {
+            return 409;
+        }
+        location /named {
+            error_page 404 @n;
+            return 404;
+        }
+        location @n {
+            return 403;
+        }
+        location /once {
+            recursive_error_pages off;
+            return 404;
+        }
+        location /then-off {
+            error_page 404 /off;
+            return 404;
+        }
+        location /off {
+            recursive_error_pages off;
+            error_page 403 /first;
+            return 403;
+        }
+        location /loop {
+            error_page 404 /loop;
+            error_page 500 /second;
+            return 404;
+        }
+        location /named-loop {
+            error_page 404 @loop;
+            return 404;
+        }
+        location @loop {
+            error_page 404 @loop;
+            return 404;
+        }
+    }
+}
+'''
+
+[[request]]
+path = "/a"
+
+[[request]]
+path = "/url"
+
+[[request]]
+path = "/none"
+
+[[request]]
+path = "/named"
+
+[[request]]
+path = "/once"
+
+[[request]]
+path = "/then-off"
+
+[[request]]
+path = "/loop"
+
+[[request]]
+path = "/named-loop"
