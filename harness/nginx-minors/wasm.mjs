@@ -3,8 +3,8 @@ import { basename, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const [pkg, command, minor, dir, ...paths] = process.argv.slice(2);
-if (command !== "check" || paths.length === 0) {
-  console.error("usage: node wasm.mjs <package dir> check <minor> <cases dir> <name.json>...");
+if (!["check", "explain"].includes(command) || paths.length === 0) {
+  console.error("usage: node wasm.mjs <package dir> check|explain <minor> <cases dir> <name.json>...");
   process.exit(1);
 }
 const engine = await import(pathToFileURL(join(pkg, "twinx_engine_wasm.js")).href);
@@ -18,6 +18,14 @@ const controlled = (path) => {
 for (const path of paths) {
   const files = JSON.parse(readFileSync(path, "utf8"));
   const conf = `${dir}/${basename(path, ".json")}/nginx.conf`;
+  if (command === "explain") {
+    for (let i = 0; ; i++) {
+      const asked = path.replace(/\.json$/, `.request${i}.json`);
+      if (!existsSync(asked)) break;
+      console.log(`${asked}\t${JSON.stringify(engine.explain(files, conf, JSON.parse(readFileSync(asked, "utf8")), minor))}`);
+    }
+    continue;
+  }
   const timed = path.replace(/\.json$/, ".mtime");
   const lines = existsSync(timed) ? readFileSync(timed, "utf8").split("\n").filter(Boolean) : [];
   const mtimes = Object.fromEntries(lines.map((line) => line.split("\t")).map(([file, seconds]) => [file, Number(seconds)]));
