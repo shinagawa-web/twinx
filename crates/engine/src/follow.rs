@@ -90,8 +90,7 @@ pub fn follow<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut 
             }
             Stop::No | Stop::Yes => match tried(out.level, env, valid, steps) {
                 Some(Tried::Rewritten) => {
-                    let name = found.map_or("", |i| server.locations[i].path.as_str());
-                    env.log("alert", &format!("\"alias\" cannot be used in location \"{name}\" where URI was rewritten"));
+                    rewritten(server, env, found);
                     Answer::Status(500)
                 }
                 Some(Tried::Status(code)) => Answer::Status(code),
@@ -112,25 +111,46 @@ pub fn follow<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut 
                     continue
                 }
                 Some(Tried::Uri(said, uri)) => {
-                    out.steps.push(Step::Said(said));
-                    changes -= 1;
-                    if changes == 0 {
-                        env.log("error", &format!("rewrite or internal redirection cycle while internally redirecting to \"{uri}\""));
-                        out.answer = Answer::Status(500);
-                        return out
-                    }
                     let path = uri.split_once('?').map_or(uri.as_str(), |(p, _)| p).to_string();
-                    env.redirect(path, uri);
-                    env.set_internal();
-                    valid = true;
-                    if server_script(server, env, steps, &mut out, &mut valid) { return out }
+                    if redirected(server, env, steps, &mut out, (&mut changes, &mut valid), (said, path, uri)) { return out }
                     continue
                 }
-                None => Answer::Location(found),
+                Some(Tried::Unknown) => Answer::Location(found),
+                None => match indexed(out.level, env, valid) {
+                    Some(Indexed::Rewritten) => {
+                        rewritten(server, env, found);
+                        Answer::Status(500)
+                    }
+                    Some(Indexed::Uri(uri)) => {
+                        let target = format!("{uri}{}", env.args());
+                        if redirected(server, env, steps, &mut out, (&mut changes, &mut valid), (format!("index -> {target}"), uri, target)) { return out }
+                        continue
+                    }
+                    None => Answer::Location(found),
+                },
             },
         };
         return out
     }
+}
+
+fn rewritten<K: Kind>(server: &ServerOf<K>, env: &mut impl Env, found: Option<usize>) {
+    let name = found.map_or("", |i| server.locations[i].path.as_str());
+    env.log("alert", &format!("\"alias\" cannot be used in location \"{name}\" where URI was rewritten"));
+}
+
+fn redirected<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, steps: &Steps, out: &mut Followed<'l, K>, (changes, valid): (&mut usize, &mut bool), (said, path, target): (String, String, String)) -> bool {
+    out.steps.push(Step::Said(said));
+    *changes -= 1;
+    if *changes == 0 {
+        env.log("error", &format!("rewrite or internal redirection cycle while internally redirecting to \"{target}\""));
+        out.answer = Answer::Status(500);
+        return true
+    }
+    env.redirect(path, target);
+    env.set_internal();
+    *valid = true;
+    server_script(server, env, steps, out, valid)
 }
 
 fn server_script<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, steps: &Steps, out: &mut Followed<'l, K>, valid: &mut bool) -> bool {
@@ -152,18 +172,52 @@ enum Tried {
     Status(u16),
     Uri(String, String),
     Rewritten,
+    Unknown,
+}
+
+enum Indexed {
+    Uri(String),
+    Rewritten,
+}
+
+fn indexed<K: Kind>(level: &LevelOf<K>, env: &impl Env, valid: bool) -> Option<Indexed> {
+    let Value::Known(method) = env.value(&Var::RequestMethod) else { return None };
+    let (method, uri) = (text(&method), env.uri());
+    let level = route::limited(level, &method).unwrap_or(level);
+    if !crate::index::handled(level, &method, &uri) { return None }
+    let known = |t: &Template| crate::script::render(t, env).known().map(str::to_string);
+    let absolute = level.index.first().is_some_and(|t| matches!(t.0.first(), Some(Part::Text(s)) if s.starts_with('/')) && t.0.len() == 1);
+    if level.alias.is_some() && !valid && !absolute { return Some(Indexed::Rewritten) }
+    let dir = match (&level.alias, level.alias_len) {
+        (Some(alias), Some(n)) => Some(format!("{}{}", alias.display(), uri.get(n..).unwrap_or_default())),
+        (Some(alias), None) => level.alias_vars.as_ref().map_or_else(|| Some(alias.display().to_string()), known),
+        (None, _) => level.root_vars.as_ref().map_or_else(|| Some(level.root.display().to_string()), known).map(|root| format!("{root}{uri}")),
+    };
+    let ask = |name: &str, op: char| env.file(&format!("{}{name}", dir.as_ref()?), op);
+    crate::index::target(level.index.iter().map(known), &uri, |name| ask(name, 'e'), || ask("", 'd')).map(Indexed::Uri)
 }
 
 fn tried<K: Kind>(level: &LevelOf<K>, env: &mut impl Env, valid: bool, steps: &Steps) -> Option<Tried> {
     let tf = level.try_files.as_deref()?;
     if level.alias.is_some() && !valid { return Some(Tried::Rewritten) }
-    env.file("/", 'e')?;
+    if env.file("/", 'e').is_none() { return Some(Tried::Unknown) }
     let mut maps = Vec::new();
     for (t, wants_dir) in &tf.files {
         let (opened, _) = name(t, level, env, &mut maps, steps);
         let dir = crate::try_files::dir(level, |t| crate::script::render(t, env).text);
         let path = format!("{}{opened}", dir.display());
-        if env.file(&path, 'e')? && env.file(&path, 'd')? == *wants_dir { return None }
+        if env.file(&path, 'e') == Some(true) && env.file(&path, 'd') == Some(*wants_dir) {
+            let uri = match (&level.alias, level.alias_len) {
+                (Some(_), Some(n)) => format!("{}{opened}", env.uri().get(..n).unwrap_or_default()),
+                (Some(_), None) if *wants_dir => env.uri(),
+                _ => opened,
+            };
+            if uri != env.uri() {
+                let target = format!("{uri}{}", env.args());
+                env.redirect(uri, target);
+            }
+            return None
+        }
     }
     Some(match &tf.fallback {
         Fallback::Status(code) => Tried::Status(*code),
@@ -426,5 +480,51 @@ mod tests {
         }
         let (_, _, env) = followed("location /c/ { alias /w/; rewrite ^ /b break; try_files /none =410; }", "/c/x");
         assert_eq!(env.logged, [("alert".to_string(), "\"alias\" cannot be used in location \"/c/\" where URI was rewritten".to_string())]);
+    }
+
+    #[test]
+    fn a_directory_uri_goes_on_at_its_index_file() {
+        let server = "root /r; index a.htm b.html; set $n $uri; location /i/ { } location ~ \\.html$ { internal; return 200 $uri:$args:$n:$request_uri; } location /abs/ { index no /x.html; }";
+        let files: &[(&str, bool)] = &[("/r/i/", true), ("/r/i/b.html", false), ("/r/abs/", true), ("/r/file", false)];
+        let (answer, steps, _) = followed_with(server, "/i/?q=1", Some(files));
+        assert_eq!(answer, "return 200 /i/b.html:q=1:/i/b.html:/i/?q=1");
+        assert_eq!(steps[..3], ["location /i/", "index -> /i/b.html?q=1", "location ~ \\.html$"].map(|s| s.replace("~ \\.html$", &config(server).servers[0].locations[1].path)));
+        assert_eq!(followed_with(server, "/abs/", Some(files)).0, "return 200 /x.html::/x.html:/abs/");
+        assert_eq!(followed_with(server, "/i/none/", Some(files)).0, "location /i/");
+        assert_eq!(followed_with(server, "/abs/none/", Some(files)).0, "location /abs/");
+        assert_eq!(followed(server, "/i/").0, "location /i/");
+        assert_eq!(followed("index /x; location = /x { return 200 x; } location / { }", "/").0, "return 200 x");
+    }
+
+    #[test]
+    fn index_is_left_to_other_handlers_and_methods() {
+        let files: &[(&str, bool)] = &[("/r/", true), ("/r/index.html", false)];
+        let conf = |inner: &str| format!("root /r; location = / {{ {inner} }} location / {{ return 200 $uri; }}");
+        assert_eq!(followed_with(&conf(""), "/", Some(files)).0, "return 200 /index.html");
+        for inner in ["proxy_pass http://127.0.0.1:81;", "fastcgi_pass 127.0.0.1:81;", "memcached_pass 127.0.0.1:81;", "stub_status;", "empty_gif;", "random_index on;"] {
+            assert_eq!(followed_with(&conf(inner), "/", Some(files)).0, "location /", "{inner}");
+        }
+        let config = config(&conf(""));
+        let mut env = Asked { method: "PUT".into(), uri: "/".into(), target: "/".into(), files: Some(vec![("/r/index.html".into(), false)]), ..Asked::default() };
+        assert_eq!(follow(&config.servers[0], &mut env, &Steps::default()).answer, Answer::Location(Some(0)));
+    }
+
+    #[test]
+    fn index_follows_a_directory_found_by_try_files_and_an_alias() {
+        let conf = "location /t/ { root /r; try_files $uri/ =404; } location /a/ { alias /w/; } location /b/ { alias /w/; rewrite ^ /b/s/ break; } location ~ html$ { return 200 $uri; } location ~ ^/v/ { alias /w/s/; }";
+        let files: &[(&str, bool)] = &[("/r/t/", true), ("/r/t/index.html", false), ("/w/", true), ("/w/s/", true), ("/w/s/index.html", false)];
+        assert_eq!(followed_with(conf, "/t/", Some(files)).0, "return 200 /t/index.html");
+        assert_eq!(followed_with(conf, "/a/s/", Some(files)).0, "return 200 /a/s/index.html");
+        assert_eq!(followed_with(conf, "/v/y/", Some(files)).0, "return 200 /v/y/index.html");
+        let (answer, _, env) = followed_with(conf, "/b/x", Some(files));
+        assert_eq!(answer, "status 500");
+        assert_eq!(env.logged, [("alert".to_string(), "\"alias\" cannot be used in location \"/b/\" where URI was rewritten".to_string())]);
+    }
+
+    #[test]
+    fn index_redirects_count_against_the_uri_changes() {
+        let (answer, steps, env) = followed("location / { index /; }", "/");
+        assert_eq!((answer.as_str(), steps.iter().filter(|s| s.starts_with("location")).count()), ("status 500", 11));
+        assert_eq!(env.logged.last().map(|l| l.1.as_str()), Some("rewrite or internal redirection cycle while internally redirecting to \"/\""));
     }
 }

@@ -4367,8 +4367,13 @@ pub(crate) fn file_path<K: Kind>(level: &LevelOf<K>, r: &Request, prefix: &str) 
 }
 
 pub(crate) fn index_target<K: Run>(level: &LevelOf<K>, r: &Request, dir: &std::path::Path) -> Option<String> {
-    let name = level.index.iter().map(|t| t.render(r, &Sent::default())).find(|n| n.starts_with('/') || K::tested(level, r, &dir.join(n)).is_ok())?;
-    Some(if name.starts_with('/') { format!("{name}{}", args(r)) } else { format!("{}{name}{}", r.uri, args(r)) })
+    let names = level.index.iter().map(|t| Some(t.render(r, &Sent::default())));
+    let exists = |name: &str| match K::tested(level, r, &dir.join(name)) {
+        Ok(_) => Some(true),
+        Err(e) => (e.kind() == std::io::ErrorKind::NotFound).then_some(false),
+    };
+    let target = twinx_engine::index::target(names, &r.uri, exists, || K::tested(level, r, dir).ok().map(|m| m.is_dir()))?;
+    Some(format!("{target}{}", args(r)))
 }
 
 fn index(level: &Level, r: &Request, dir: &std::path::Path) -> Response {

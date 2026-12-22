@@ -1,0 +1,82 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        root /srv/www;
+        index first.txt $arg_i.txt second.txt;
+        set $n $uri;
+        location = /i/second.txt {
+            internal;
+            return 200 "second $uri $args $n $request_uri";
+        }
+        location = /i/named.txt {
+            return 200 "named $uri $args";
+        }
+        location /abs/ {
+            index none.txt /to;
+        }
+        location /loop/ {
+            index /loop/;
+        }
+        location /t/ {
+            try_files $uri/ =404;
+        }
+        location /al/ {
+            alias /srv/www/i/;
+        }
+        location /br/ {
+            alias /srv/www/i/;
+            rewrite ^ /br/ break;
+        }
+        location ~ ^/(al|re|t)/.*txt$ {
+            return 200 "file $uri";
+        }
+        location ~ ^/re/ {
+            alias /srv/www/i/;
+        }
+        location /i/ {
+        }
+        location / {
+            return 200 "rest $uri $args";
+        }
+    }
+}
+'''
+
+[docroot]
+"/srv/www/i/second.txt" = "file second"
+"/srv/www/i/named.txt" = "file named"
+"/srv/www/t/second.txt" = "file t"
+"/srv/www/abs/" = ""
+
+[[request]]
+path = "/i/?q=1"
+
+[[request]]
+path = "/i/?i=named"
+
+[[request]]
+path = "/i/"
+method = "POST"
+
+[[request]]
+path = "/i/second.txt"
+
+[[request]]
+path = "/abs/?q=1"
+
+[[request]]
+path = "/loop/"
+
+[[request]]
+path = "/t/?q=2"
+
+[[request]]
+path = "/al/"
+
+[[request]]
+path = "/br/x"
+
+[[request]]
+path = "/re/y/"

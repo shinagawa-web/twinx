@@ -20,6 +20,7 @@ pub mod gzip;
 pub mod hash;
 pub mod host;
 pub mod image_filter;
+pub mod index;
 pub mod inherit;
 pub mod limit;
 pub mod listen;
