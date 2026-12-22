@@ -111,6 +111,7 @@ impl<T> Map<T> {
         let head = || self.heads.iter().filter(|h| name.strip_suffix(h.0.as_str()).is_some_and(|rest| rest.ends_with('.') || h.1 && rest.is_empty())).max_by_key(|h| h.0.len()).map(|h| &h.2);
         let tail = || self.tails.iter().filter(|t| name.len() > t.0.len() && name.starts_with(t.0.as_str())).max_by_key(|t| t.0.len()).map(|t| &t.1);
         let regex = || {
+            if name.is_empty() { return None }
             for (re, value) in &self.regexes {
                 let caps = match re.captures(key, steps) { Ok(Some(caps)) => caps, Ok(None) => continue, Err(f) => { failed(f); return None } };
                 let text = |i: usize| caps.get(i).into_owned();
@@ -196,6 +197,23 @@ mod tests {
             assert_eq!(refused(&format!("{key} 1;\nhostnames;")), None, "{key}");
         }
         assert_eq!(refused("hostnames; *.a 1; .b 2; c.* 3; d 4; \\*.e 5; ~a.*b 6; default 7;"), None);
+    }
+
+    #[test]
+    fn an_empty_source_value_skips_the_regexes() {
+        let found = |text: &str, key: &str| {
+            let map = parse("a", &entries(text), &|s: &str| Ok(s.to_string())).unwrap();
+            map.lookup(key, &Steps::default(), &mut |_| {}).map(|(value, captures)| (value.clone(), captures.len()))
+        };
+        let some = |value: &str, captures| Some((value.to_string(), captures));
+        assert_eq!(found("~^$ re;", ""), None);
+        assert_eq!(found("~^$ re; default d;", ""), some("d", 0));
+        assert_eq!(found("~^$ re; \"\" e;", ""), some("e", 0));
+        assert_eq!(found("~^$ re; \"\" e; default d;", ""), some("e", 0));
+        assert_eq!(found("~^(.*)$ re; default d;", "a"), some("re", 2));
+        assert_eq!(found("~^ re; default d;", "."), some("re", 1));
+        assert_eq!(found("hostnames; ~^ re; default d;", "."), some("d", 0));
+        assert_eq!(found("hostnames; ~^ re; default d;", "a."), some("re", 1));
     }
 
     #[test]
