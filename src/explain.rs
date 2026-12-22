@@ -411,7 +411,7 @@ pub fn explain(Accepted { config, passes, .. }: &Accepted, ask: &Ask) -> Result<
     let names = crate::vars::Names { user: config.user_variables.clone(), captures: config.capture_variables.clone(), ..Default::default() };
     let h3 = ask.version == "HTTP/3.0";
     let tls = h3 || {
-        let on = twinx_engine::explain::listen(config, host, port, ask.unix.as_deref())?;
+        let on = twinx_engine::explain::listen(config, host, port, ask.unix.as_deref(), ask.client)?;
         config.servers.iter().any(|s| s.ssl.contains(on))
     };
     let sni = ask.sni.clone().filter(|_| tls);
@@ -770,6 +770,10 @@ mod tests {
         }
         assert_eq!(access("http://[::]/", &["-H", "Host: a", "--client", "2001:db8::1"]), Vec::<String>::new());
         assert_eq!(access("http://[::]/", &["-H", "Host: a", "--client", "2001:db9::1"]), ["access status=403"]);
+        for url in ["http://a/", "http://[::1]/"] {
+            assert_eq!(access(url, &["--client", "2001:db8::1"]), Vec::<String>::new(), "{url}");
+            assert_eq!(access(url, &["--client", "2001:db9::1"]), ["access status=403"], "{url}");
+        }
         assert_eq!(access("http://127.0.0.1/", &["--client", "2001:db8::1"]), ["access unevaluated"]);
         assert_eq!(from_client("server { listen 80;\nlocation / {\nsatisfy any;\nallow 192.0.2.0/24;\ndeny all;\n}\n}", "http://a/", &["--client", "192.0.2.7"]), ["access unevaluated"]);
     }

@@ -10,11 +10,11 @@ use crate::request::{Head, NameFlags, authority, h2_header, h2_hop, h3_authority
 use crate::route;
 use crate::server_name::ServerName;
 
-pub fn listen<'a>(config: &'a ReadConfig, host: &str, port: u16, unix: Option<&str>) -> Result<&'a Socket, String> {
-    listen_in(config.servers.iter().flat_map(|s| &s.listen), host, port, unix)
+pub fn listen<'a>(config: &'a ReadConfig, host: &str, port: u16, unix: Option<&str>, client: Option<IpAddr>) -> Result<&'a Socket, String> {
+    listen_in(config.servers.iter().flat_map(|s| &s.listen), host, port, unix, client)
 }
 
-fn listen_in<'a>(sockets: impl Iterator<Item = &'a Socket> + Clone, host: &str, port: u16, unix: Option<&str>) -> Result<&'a Socket, String> {
+fn listen_in<'a>(sockets: impl Iterator<Item = &'a Socket> + Clone, host: &str, port: u16, unix: Option<&str>, client: Option<IpAddr>) -> Result<&'a Socket, String> {
     if let Some(path) = unix {
         let found = sockets.clone().find(|a| matches!(a, Socket::Unix(p) if p.as_os_str() == path));
         return found.ok_or_else(|| format!("no server listens on unix:{path}"));
@@ -23,7 +23,12 @@ fn listen_in<'a>(sockets: impl Iterator<Item = &'a Socket> + Clone, host: &str, 
     let on = || sockets.clone().filter(|a| port == match a { Socket::Inet(a) => a.port(), Socket::Unix(_) => 0 });
     let ip = host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().ok();
     let exact = ip.and_then(|ip| on().find(|a| at(a, &|own| own == ip)));
-    exact.or_else(|| on().find(|a| at(a, &|own| own.is_unspecified()))).or_else(|| on().next()).ok_or_else(|| format!("no server listens on port {port}"))
+    let of_family = |any: bool| {
+        let v4 = ip.or(client)?.to_canonical().is_ipv4();
+        on().find(|a| !a.is_stand_in() && at(a, &|own| own.is_ipv4() == v4 && (any || own.is_unspecified())))
+    };
+    let wildcard = || on().find(|a| at(a, &|own| own.is_unspecified()));
+    exact.or_else(|| of_family(false)).or_else(|| of_family(true)).or_else(wildcard).or_else(|| on().next()).ok_or_else(|| format!("no server listens on port {port}"))
 }
 
 #[derive(Clone)]
@@ -69,7 +74,7 @@ fn local(on: &Socket, to: &Connect) -> Option<Socket> {
 
 pub fn choose_stream<'a>(servers: &'a [StreamRead], to: &Connect) -> Result<ChosenStream<'a>, String> {
     let sockets = |s: &'a StreamRead| if to.udp { &s.server.udp_listen } else { &s.server.listen };
-    let on = listen_in(servers.iter().flat_map(sockets), &to.host, to.port, to.unix.as_deref()).map_err(|e| if to.udp { format!("{e} with udp") } else { e })?;
+    let on = listen_in(servers.iter().flat_map(sockets), &to.host, to.port, to.unix.as_deref(), to.client).map_err(|e| if to.udp { format!("{e} with udp") } else { e })?;
     serve(servers, on, to)
 }
 
@@ -230,7 +235,7 @@ pub fn follow_pass<'a>(accepted: &'a Accepted, first: ChosenStream<'a>, to: &Con
 
 pub fn choose_mail<'a>(servers: &'a [MailRead], to: &Connect) -> Result<ChosenMail<'a>, String> {
     let sockets: Vec<(Socket, &MailRead)> = servers.iter().flat_map(|s| s.server.listen.iter().map(move |a| (Socket::from(*a), s))).collect();
-    let on = listen_in(sockets.iter().map(|(a, _)| a), &to.host, to.port, to.unix.as_deref())?;
+    let on = listen_in(sockets.iter().map(|(a, _)| a), &to.host, to.port, to.unix.as_deref(), to.client)?;
     let server = sockets.iter().find(|(a, _)| a == on).map(|(_, s)| *s).ok_or_else(|| format!("no server listens on {on}"))?;
     Ok(ChosenMail { on: on.clone(), server })
 }
@@ -295,10 +300,9 @@ pub struct Chosen<'a> {
 pub const H2_RESET: &str = "nginx resets the HTTP/2 stream with PROTOCOL_ERROR and sends no status";
 
 fn listen_quic<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<&'a Socket, String> {
-    let on = || config.servers.iter().flat_map(|s| &s.sockets).filter_map(|(a, quic)| match a { Socket::Inet(i) if *quic && i.port() == ask.port => Some((a, i.ip())), _ => None });
-    let ip = ask.host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().ok();
-    let exact = on().find(|(_, own)| Some(*own) == ip).or_else(|| on().find(|(_, own)| own.is_unspecified())).or_else(|| on().next());
-    exact.filter(|_| ask.unix.is_none()).map(|f| f.0).ok_or_else(|| format!("no server listens on port {} with quic", ask.port))
+    let sockets = config.servers.iter().flat_map(|s| &s.sockets).filter(|(a, quic)| *quic && matches!(a, Socket::Inet(_))).map(|(a, _)| a);
+    let found = listen_in(sockets, &ask.host, ask.port, None, ask.client).ok();
+    found.filter(|_| ask.unix.is_none()).ok_or_else(|| format!("no server listens on port {} with quic", ask.port))
 }
 
 fn over_quic<'a>(config: &'a ReadConfig, on: &'a Socket) -> impl Iterator<Item = &'a ReadServer> + Clone {
@@ -354,7 +358,7 @@ impl<'a, F: Fn(&str) -> Option<&'a ReadServer>> Reading<'a, F> {
 
 pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>, u16>, String> {
     let h3 = ask.version == "HTTP/3.0";
-    let on = if h3 { listen_quic(config, ask)? } else { listen(config, &ask.host, ask.port, ask.unix.as_deref())? };
+    let on = if h3 { listen_quic(config, ask)? } else { listen(config, &ask.host, ask.port, ask.unix.as_deref(), ask.client)? };
     let (default, named) = (default_server(config, on, h3), |host: Option<&str>, steps: &_| named(config, on, h3, host, steps));
     let (mut method, mut uri, mut target, mut line, mut headers, mut host) = Default::default();
     let to = Head { method: &mut method, uri: &mut uri, target: &mut target, line: &mut line, headers: &mut headers, host: &mut host };
@@ -440,7 +444,7 @@ pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>
 pub fn handshake(config: &ReadConfig, ask: &Ask) -> Result<Option<&'static str>, String> {
     let h3 = ask.version == "HTTP/3.0";
     if ask.sni.is_none() && !h3 { return Ok(None) }
-    let on = if h3 { listen_quic(config, ask)? } else { listen(config, &ask.host, ask.port, ask.unix.as_deref())? };
+    let on = if h3 { listen_quic(config, ask)? } else { listen(config, &ask.host, ask.port, ask.unix.as_deref(), ask.client)? };
     let sni = server_name_read(config, on, ask).unwrap_or_default();
     let found = crate::request::valid_host(sni).and_then(|s| named(config, on, h3, Some(&s), &Default::default()).ok().flatten()).map(|f| f.0);
     let resumed = ask.resumed_hostname.as_deref().is_some_and(|h| h != sni);
@@ -561,6 +565,107 @@ mod tests {
             let unix = |path: &str| choose_stream(&a.stream, &Connect { host: String::new(), port: 0, unix: Some(path.into()), udp: false, sni: None, client: None }).map(|c| c.server.at.as_str());
             assert_eq!((unix("/s"), unix("/t")), (Ok("t:6"), Err("no server listens on unix:/t".into())));
         }
+    }
+
+    const FAMILIES: [(&str, &str, Option<&str>, &str); 40] = [
+        ("90 [::]:90", "a", None, "0.0.0.0:90"),
+        ("90 [::]:90", "a", Some("192.0.2.7"), "0.0.0.0:90"),
+        ("90 [::]:90", "a", Some("2001:db8::1"), "[::]:90"),
+        ("90 [::]:90", "127.0.0.1", None, "0.0.0.0:90"),
+        ("90 [::]:90", "[::1]", None, "[::]:90"),
+        ("90 [::]:90", "127.0.0.1", Some("2001:db8::1"), "0.0.0.0:90"),
+        ("90 [::]:90", "[::1]", Some("192.0.2.7"), "[::]:90"),
+        ("90 [::]:90", "[::ffff:127.0.0.1]", None, "0.0.0.0:90"),
+        ("90 [::]:90", "a", Some("::ffff:192.0.2.7"), "0.0.0.0:90"),
+        ("90 [::]:90", "[::]", None, "[::]:90"),
+        ("[::]:90 90", "a", None, "[::]:90"),
+        ("[::]:90 90", "a", Some("192.0.2.7"), "0.0.0.0:90"),
+        ("[::]:90 90", "a", Some("2001:db8::1"), "[::]:90"),
+        ("[::]:90 90", "127.0.0.1", None, "0.0.0.0:90"),
+        ("[::]:90 90", "[::1]", None, "[::]:90"),
+        ("[::]:90 90", "127.0.0.1", Some("2001:db8::1"), "0.0.0.0:90"),
+        ("[::]:90 90", "[::1]", Some("192.0.2.7"), "[::]:90"),
+        ("[::]:90 90", "[::ffff:127.0.0.1]", None, "0.0.0.0:90"),
+        ("[::]:90 90", "a", Some("::ffff:192.0.2.7"), "0.0.0.0:90"),
+        ("[::]:90 90", "[::]", None, "[::]:90"),
+        ("90", "a", Some("192.0.2.7"), "0.0.0.0:90"),
+        ("[::]:90", "a", Some("192.0.2.7"), "[::]:90"),
+        ("90", "a", Some("2001:db8::1"), "0.0.0.0:90"),
+        ("[::]:90", "a", Some("2001:db8::1"), "[::]:90"),
+        ("90", "127.0.0.1", None, "0.0.0.0:90"),
+        ("[::]:90", "127.0.0.1", None, "[::]:90"),
+        ("90", "[::1]", None, "0.0.0.0:90"),
+        ("[::]:90", "[::1]", None, "[::]:90"),
+        ("127.0.0.1:90 90 [::]:90", "a", Some("192.0.2.7"), "0.0.0.0:90"),
+        ("127.0.0.1:90 90 [::]:90", "127.0.0.1", Some("2001:db8::1"), "127.0.0.1:90"),
+        ("[::1]:90 90 [::]:90", "a", Some("2001:db8::1"), "[::]:90"),
+        ("[::1]:90 90 [::]:90", "[::1]", None, "[::1]:90"),
+        ("90 [::1]:90", "a", Some("2001:db8::1"), "[::1]:90"),
+        ("90 [::1]:90", "a", Some("192.0.2.7"), "0.0.0.0:90"),
+        ("90 [::1]:90", "a", None, "0.0.0.0:90"),
+        ("[::]:90 127.0.0.1:90", "a", Some("192.0.2.7"), "127.0.0.1:90"),
+        ("[::]:90 127.0.0.1:90", "a", Some("2001:db8::1"), "[::]:90"),
+        ("[::]:90 127.0.0.1:90", "a", None, "[::]:90"),
+        ("127.0.0.1:90 [::1]:90", "a", Some("2001:db8::1"), "[::1]:90"),
+        ("127.0.0.1:90 [::1]:90", "a", None, "127.0.0.1:90"),
+    ];
+
+    fn at_every_minor(check: impl Fn(&str)) {
+        for minor in (18..=31).map(|m| format!("1.{m}")) {
+            crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find(&minor).unwrap()), || check(&minor));
+        }
+    }
+
+    #[test]
+    fn a_connection_takes_the_wildcard_of_the_family_of_the_host_or_the_client() {
+        at_every_minor(|minor| {
+            for (listens, host, client, on) in FAMILIES {
+                let client = client.map(|c| c.parse().unwrap());
+                let servers = |options: &str| listens.split(' ').map(|l| format!("server {{ listen {l}{options}; }}\n")).collect::<String>();
+                let http = accepted_at(minor, &format!("http {{\n{}}}", servers("")));
+                assert_eq!(listen(&http.config, host, 90, None, client).unwrap().to_string(), on, "{minor} {listens} {host} {client:?}");
+                if crate::nginx_version::since("1.25") {
+                    let quic = accepted_at(minor, &format!("http {{\nssl_certificate c;\nssl_certificate_key k;\n{}}}", servers(" quic")));
+                    let asked = Ask { port: 90, version: "HTTP/3.0".into(), client, ..ask(host, "GET", "/") };
+                    assert_eq!(listen_quic(&quic.config, &asked).unwrap().to_string(), on, "{minor} quic {listens} {host} {client:?}");
+                }
+                for (options, udp) in [("", false), (" udp", true)] {
+                    let stream = accepted_at(minor, &format!("stream {{\n{}}}", servers(&format!("{options}; return a"))));
+                    let to = Connect { host: host.into(), port: 90, unix: None, udp, sni: None, client };
+                    assert_eq!(choose_stream(&stream.stream, &to).unwrap().on.to_string(), on, "{minor} stream{options} {listens} {host} {client:?}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn ipv6only_off_takes_ipv4_only_where_no_ipv4_address_listens() {
+        at_every_minor(|minor| {
+            let on = |listens: &str, client: &str| {
+                let a = accepted_at(minor, &format!("http {{ server {{ {listens} }} }}"));
+                listen(&a.config, "a", 90, None, Some(client.parse().unwrap())).unwrap().to_string()
+            };
+            for client in ["192.0.2.7", "2001:db8::1"] { assert_eq!(on("listen [::]:90 ipv6only=off;", client), "[::]:90") }
+            assert_eq!(on("listen [::]:90 ipv6only=off reuseport; listen 90 reuseport;", "192.0.2.7"), "0.0.0.0:90");
+        });
+    }
+
+    #[test]
+    fn each_wildcard_has_its_own_default_server_and_names() {
+        at_every_minor(|minor| {
+            let text = "server { listen 90; listen [::]:90; server_name a; return 200; }\nserver { listen [::]:90 default_server; server_name b; return 200; }\nserver { listen 90; server_name c; return 200; }";
+            let http = accepted_at(minor, &format!("http {{\n{text}\n}}"));
+            for (client, name, at) in [("192.0.2.7", "x", "t:3"), ("2001:db8::1", "x", "t:4"), ("192.0.2.7", "b", "t:3"), ("2001:db8::1", "c", "t:4"), ("192.0.2.7", "c", "t:5"), ("2001:db8::1", "a", "t:3")] {
+                let asked = Ask { port: 90, client: Some(client.parse().unwrap()), ..ask(name, "GET", "/") };
+                assert_eq!(choose(&http.config, &asked).unwrap().unwrap().server.at, at, "{minor} {client} {name}");
+            }
+            if crate::nginx_version::before("1.25") { return }
+            let stream = accepted_at(minor, &format!("stream {{\n{}\n}}", text.replace("return 200", "return a")));
+            for (client, at) in [("192.0.2.7", "t:3"), ("2001:db8::1", "t:4")] {
+                let to = Connect { host: "x".into(), port: 90, unix: None, udp: false, sni: None, client: Some(client.parse().unwrap()) };
+                assert_eq!(choose_stream(&stream.stream, &to).unwrap().server.at, at, "{minor} {client}");
+            }
+        });
     }
 
     #[test]
@@ -716,7 +821,7 @@ mod tests {
     fn stream_and_mail_servers_reach_explain_apart_from_http() {
         let a = accepted_at("1.31", "stream { server { listen 9000; return a; } }\nmail { auth_http 127.0.0.1:9; server { listen 143; } }\nhttp { server { listen 80; } }");
         assert_eq!((a.stream[0].at.as_str(), a.mail[0].at.as_str()), ("t:2", "t:3"));
-        assert_eq!(listen(&a.config, "127.0.0.1", 9000, None).unwrap_err(), "no server listens on port 9000");
+        assert_eq!(listen(&a.config, "127.0.0.1", 9000, None, None).unwrap_err(), "no server listens on port 9000");
         assert_eq!(streamed(&a, "127.0.0.1", 80, false), Err("no server listens on port 80".into()));
     }
 

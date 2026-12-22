@@ -87,7 +87,7 @@ The location is the last one the request reaches after rewrites and internal red
 
 The request can carry `files`, the list of every file and directory on the server, a directory with `/` at its end. With it, a missing file is answered with 404, and a directory without an index file and without `autoindex on` with 403, and `error_page` applies to both. Without it, or where an access rule or `gzip_static`, `mp4` or `flv` may decide, `status` in `answer` is `null`.
 
-`client` is the address the request comes from, an IPv4 or IPv6 address without a port, not allowed with `unix`. With it `$remote_addr`, `$binary_remote_addr` and a `geo` without a source variable are known; without it they are not. They stay unknown when a `set_real_ip_from` of the server or one of its locations holds the address, as nginx may then replace it, and when the address is not of the same family as the address the request comes in on, or that one is a host name.
+`client` is the address the request comes from, an IPv4 or IPv6 address without a port, not allowed with `unix`. When `host` is a name, it also chooses between `80` and `[::]:80` by its family. With it `$remote_addr`, `$binary_remote_addr` and a `geo` without a source variable are known; without it they are not. They stay unknown when a `set_real_ip_from` of the server or one of its locations holds the address, as nginx may then replace it, and when the address is not of the same family as the address the request comes in on, or that one is a host name.
 
 ### A connection to a `stream` server
 
