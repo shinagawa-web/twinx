@@ -21,6 +21,15 @@ edit(f"{root}/src/wrk.h", [("    uint64_t pending;\n", """    uint64_t pending;
 """)])
 edit(f"{root}/src/wrk.c", [
     ('#include "main.h"\n', """#include "main.h"
+#include <netinet/tcp.h>
+
+static int quick = -1;
+
+static void ack_now(connection *c) {
+    if (quick < 0) quick = getenv("WRK_QUICKACK") != NULL;
+    int on = 1;
+    if (quick && c->seq < 3) setsockopt(c->fd, IPPROTO_TCP, TCP_QUICKACK, &on, sizeof(on));
+}
 
 typedef struct { char kind; uint64_t id, made, seq, a, b, c, d; } logged;
 #define LOGGED 400000
@@ -45,6 +54,8 @@ static void note(char kind, connection *c, uint64_t p, uint64_t q, uint64_t r, u
     ("    if (--c->pending == 0) {\n",
      "    if (--c->pending == 0) {\n        c->seq++;\n"
      "        if (now - c->start >= 2000 || c->seq == 1) note('r', c, c->start, now, 0, 0);\n"),
+    ("    c->written += n;\n", "    ack_now(c);\n    c->written += n;\n"),
+    ("        switch (sock.read(c, &n)) {\n", "        status got = sock.read(c, &n);\n        ack_now(c);\n        switch (got) {\n"),
     ("    if (complete / cfg.connections > 0) {\n", """    char *path = getenv("WRK_LOG");
     FILE *f = path ? fopen(path, "w") : NULL;
     if (f) {

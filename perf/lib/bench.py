@@ -436,7 +436,7 @@ def wrk(port, q, seconds, load_cpu):
         cmd += ["-H", h]
     cmd.append(url(port, q))
     try:
-        out = subprocess.run(cmd, capture_output=True, text=True, timeout=seconds + 60, env={**os.environ, "WRK_LOG": "/work/wrk.log"}).stdout
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=seconds + 60, env={**os.environ, "WRK_LOG": "/work/wrk.log", **({"WRK_QUICKACK": "1"} if q.get("quickack") else {})}).stdout
     except subprocess.TimeoutExpired:
         return {"error": "wrk did not finish"}
     lines = [l for l in out.splitlines() if l.startswith("{")]
