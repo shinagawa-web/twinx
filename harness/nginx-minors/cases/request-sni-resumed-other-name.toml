@@ -1,0 +1,64 @@
+conf = '''
+events { }
+http {
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_certificate /certs/cert.pem;
+    ssl_certificate_key /certs/key.pem;
+    ssl_client_certificate /certs/cert.pem;
+    server {
+        listen 8080 ssl default_server;
+        return 200 "default";
+    }
+    server {
+        listen 8080 ssl;
+        server_name v.example;
+        ssl_verify_client optional;
+        return 200 "v";
+    }
+    server {
+        listen 8080 ssl;
+        server_name w.example;
+        ssl_verify_client optional;
+        return 200 "w";
+    }
+    server {
+        listen 8080 ssl;
+        server_name s.example;
+        return 200 "s";
+    }
+}
+'''
+
+[[request]]
+path = "/"
+host = "v.example"
+sni = "v.example"
+resumed_hostname = "v.example"
+
+[[request]]
+path = "/"
+host = "v.example"
+sni = "v.example"
+resumed_hostname = "s.example"
+differs = ["1.19"]
+reason = "nginx 1.19.10 with OpenSSL 1.1.1d answers 421 after it resumes the session of another name"
+
+[[request]]
+path = "/"
+host = "v.example"
+sni = "v.example"
+resumed_hostname = "w.example"
+differs = ["1.19"]
+reason = "nginx 1.19.10 with OpenSSL 1.1.1d answers 421 after it resumes the session of another name"
+
+[[request]]
+path = "/"
+host = "s.example"
+sni = "s.example"
+resumed_hostname = "v.example"
+
+[[request]]
+path = "/"
+host = "other.example"
+sni = "other.example"
+resumed_hostname = "v.example"

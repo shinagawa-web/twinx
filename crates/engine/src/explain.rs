@@ -361,7 +361,7 @@ pub fn handshake(config: &ReadConfig, ask: &Ask) -> Result<Option<&'static str>,
     let on = if h3 { listen_quic(config, ask)? } else { listen(config, &ask.host, ask.port, ask.unix.as_deref())? };
     let found = crate::request::valid_host(sni).and_then(|s| named(config, on, h3, Some(&s), &Default::default()).ok().flatten()).map(|f| f.0);
     let resumed = ask.resumed_hostname.as_deref().is_some_and(|h| h != sni);
-    if resumed && found.is_some_and(|s| s.level.ssl_verify_client > 0) && crate::nginx_version::since("1.27") && crate::nginx_version::before("1.29") { return Ok(Some("access_denied")) }
+    if resumed && found.is_some_and(|s| s.level.ssl_verify_client > 0) && crate::nginx_version::since("1.26") && crate::nginx_version::before("1.29") { return Ok(Some("access_denied")) }
     let level = &found.unwrap_or_else(|| default_server(config, on, h3)).level;
     if level.ssl_reject_handshake { return Ok(Some("unrecognized_name")) }
     Ok((h3 && !level.http3).then_some("no_application_protocol"))
@@ -655,11 +655,11 @@ mod tests {
     }
 
     #[test]
-    fn denies_a_resumed_session_for_another_hostname_at_1_27_and_1_28() {
+    fn denies_a_resumed_session_for_another_hostname_from_1_26_to_1_28() {
         let a = accepted("server { listen 443 ssl default_server; server_name d; ssl_certificate c; ssl_certificate_key k; ssl_verify_client on; ssl_client_certificate ca; }\nserver { listen 443 ssl; server_name v; ssl_certificate c; ssl_certificate_key k; ssl_verify_client optional; ssl_client_certificate ca; }\nserver { listen 443 ssl; server_name s; ssl_certificate c; ssl_certificate_key k; }\nserver { listen 443 ssl; server_name r; ssl_reject_handshake on; ssl_verify_client on; ssl_client_certificate ca; }");
         let alert = |sni: &str, resumed: Option<&str>| handshake(&a.config, &Ask { port: 443, sni: Some(sni.into()), resumed_hostname: resumed.map(Into::into), ..ask("v", "GET", "/") }).unwrap();
         let at = |minor: &str, f: &dyn Fn() -> Option<&'static str>| crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find(minor).unwrap()), f);
-        for minor in ["1.27", "1.28"] {
+        for minor in ["1.26", "1.27", "1.28"] {
             assert_eq!(at(minor, &|| alert("v", Some("s"))), Some("access_denied"));
             assert_eq!(at(minor, &|| alert("V", Some("v"))), Some("access_denied"));
             assert_eq!(at(minor, &|| alert("d", Some("v"))), Some("access_denied"));
@@ -669,7 +669,7 @@ mod tests {
             assert_eq!(at(minor, &|| alert("s", Some("v"))), None);
             assert_eq!(at(minor, &|| alert("x", Some("v"))), None);
         }
-        for minor in ["1.26", "1.29", "1.31"] {
+        for minor in ["1.25", "1.29", "1.31"] {
             assert_eq!(at(minor, &|| alert("v", Some("s"))), None);
             assert_eq!(at(minor, &|| alert("r", Some("v"))), Some("unrecognized_name"));
         }
@@ -696,7 +696,7 @@ mod tests {
                 assert_eq!(alert(&a, &Ask { version: version.into(), ..h3(Some("off")) }), None, "{minor} {version}");
             }
             let resumed = alert(&a, &Ask { resumed_hostname: Some("d".into()), ..h3(Some("off")) });
-            assert_eq!(resumed, if matches!(minor, "1.27" | "1.28") { Some("access_denied") } else { refused }, "{minor}");
+            assert_eq!(resumed, if matches!(minor, "1.26" | "1.27" | "1.28") { Some("access_denied") } else { refused }, "{minor}");
         }
     }
 

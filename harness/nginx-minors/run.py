@@ -92,7 +92,7 @@ RLIMIT = re.compile(r"getrlimit\(RLIMIT_NOFILE\): (\d+):")
 NGINX_VERSION = "nginx -V 2>&1; ldd \"$(command -v nginx)\" 2>&1 | grep -i -e pcre -e libc.so; dpkg-query -W libpcre2-8-0 libpcre3 2>&1; getent ahosts localhost 2>&1"
 CASE_KEYS = {"args", "binary", "conf", "connect", "differs", "docroot", "files", "gzip", "mtime", "reason", "request"}
 ARGUMENT = re.compile(r"[\w./:-]+")
-REQUEST_KEYS = {"method", "path", "host", "headers", "version", "unix", "sni", "differs", "reason"}
+REQUEST_KEYS = {"method", "path", "host", "headers", "version", "unix", "sni", "resumed_hostname", "differs", "reason"}
 CONNECT_KEYS = {"scheme", "address", "port", "tls", "preread", "sni", "send", "differs", "reason"}
 CONNECT_SCHEMES = {"stream", "mail"}
 NETWORK = "twinx-minors"
@@ -226,6 +226,8 @@ def load(path):
             sys.exit(f"{path.name}: unix must be a socket file name ending in .sock, made in the case directory")
         if "sni" in r and not (isinstance(r["sni"], str) and r["sni"] and "unix" not in r and r.get("version") != "2"):
             sys.exit(f"{path.name}: sni must be a non-empty server name, on a request without unix or version 2")
+        if "resumed_hostname" in r and not (isinstance(r["resumed_hostname"], str) and r["resumed_hostname"] and "sni" in r and r.get("version") != "3"):
+            sys.exit(f"{path.name}: resumed_hostname must be a non-empty server name, on a request with sni and without version 3")
         if r.get("version") == "3" and "unix" in r:
             sys.exit(f"{path.name}: a version 3 request goes over UDP and cannot have unix")
     for c in data.get("connect", []):
@@ -453,7 +455,7 @@ def request_json(name, r, docroot=None):
     headers = {**({} if host is False else {"Host": host}), **r.get("headers", {}), "Connection": "close"}
     unix = {"unix": f"/cases/{name}/{r['unix']}"} if "unix" in r else {}
     return json.dumps({**files, "scheme": "https" if "sni" in r else "http", "host": ADDR, "port": 8080, **unix, "method": r.get("method", "GET"), "path": r["path"], "headers": headers,
-                       "version": "HTTP/" + r.get("version", "1.1"), "host_header": host is not False, **({"sni": r["sni"]} if "sni" in r else {})})
+                       "version": "HTTP/" + r.get("version", "1.1"), "host_header": host is not False, **{key: r[key] for key in ("sni", "resumed_hostname") if key in r}})
 
 
 def connect_json(c):
@@ -502,20 +504,41 @@ def client_hello(sni):
     return sent.read()
 
 
-def send(ip, data, unix=None, sni=None):
+def exchange(s, data):
+    s.sendall(data)
+    out = b""
+    try:
+        while chunk := s.recv(65536):
+            out += chunk
+    except (TimeoutError, ConnectionResetError, ssl.SSLError):
+        pass
+    return out
+
+
+def first_session(ip, data, context, sni):
+    with context.wrap_socket(connect(ip, None), server_hostname=sni) as s:
+        exchange(s, data)
+        return s.session
+
+
+def send(ip, data, unix=None, sni=None, resumed_hostname=None):
+    context, session = tls_context(), None
+    if resumed_hostname is not None:
+        try:
+            session = first_session(ip, data, context, resumed_hostname)
+        except ssl.SSLError as e:
+            return f"no session to resume, first {handshake_alert(e)}"
+        if session is None:
+            return "no session to resume"
     try:
         plain = connect(ip, unix)
-        secured = plain if sni is None else tls(plain, sni)
+        secured = plain if sni is None else context.wrap_socket(plain, server_hostname=sni, session=session)
     except ssl.SSLError as e:
         return handshake_alert(e)
     with secured as s:
-        s.sendall(data)
-        out = b""
-        try:
-            while chunk := s.recv(65536):
-                out += chunk
-        except (TimeoutError, ConnectionResetError, ssl.SSLError):
-            pass
+        if session is not None and not s.session_reused:
+            print(f"== the server did not resume the session of {resumed_hostname!r} for {sni!r}")
+        out = exchange(s, data)
     head, _, body = out.partition(b"\r\n\r\n")
     parts = head.split(b" ", 2)
     if len(parts) < 2 or not parts[1].isdigit():
@@ -530,7 +553,7 @@ def send(ip, data, unix=None, sni=None):
 
 
 def handshake_alert(e):
-    return f"handshake alert {(e.reason or '').removeprefix('TLSV1_').removeprefix('SSLV3_ALERT_').lower()}"
+    return f"handshake alert {(e.reason or '').removeprefix('TLSV1_').removeprefix('SSLV3_').removeprefix('ALERT_').lower()}"
 
 
 MAIL_GREETING = re.compile(r"(?P<smtp>220) (?P<name>\S+) ESMTP ready|(?P<imap>\* OK) IMAP4 ready|(?P<pop3>\+OK) POP3 ready.*")
@@ -739,7 +762,7 @@ def mail_answer(answer, conf):
 
 
 def request_label(name, i, r):
-    return f"{name} request {i + 1} ({r.get('method', 'GET')} {r['path']!r} HTTP/{r.get('version', '1.1')} Host {r.get('host', 'localhost')!r}{' on unix:' + r['unix'] if 'unix' in r else ''}{' over TLS with SNI ' + repr(r['sni']) if 'sni' in r else ''})"
+    return f"{name} request {i + 1} ({r.get('method', 'GET')} {r['path']!r} HTTP/{r.get('version', '1.1')} Host {r.get('host', 'localhost')!r}{' on unix:' + r['unix'] if 'unix' in r else ''}{' over TLS with SNI ' + repr(r['sni']) if 'sni' in r else ''}{' resuming a session of ' + repr(r['resumed_hostname']) if 'resumed_hostname' in r else ''})"
 
 
 def connect_label(name, i, c):
@@ -901,7 +924,7 @@ def main():
                 explained = [json.loads(line.split("\t", 1)[1]) for line in out.splitlines()]
                 asked = [(request_label(name, i, r), r) for i, r in enumerate(requests)] + [(connect_label(name, i, c), c) for i, c in enumerate(connects)]
                 for (label, r), answer in zip(asked, explained):
-                    got = send_mail(r) if r.get("scheme") == "mail" else send_connect(r) if "scheme" in r else send_h3(ip, r) if r.get("version") == "3" else send_h2(ip, r) if r.get("version") == "2" else send(ip, request_bytes(r), root / name / r["unix"] if "unix" in r else None, r.get("sni"))
+                    got = send_mail(r) if r.get("scheme") == "mail" else send_connect(r) if "scheme" in r else send_h3(ip, r) if r.get("version") == "3" else send_h2(ip, r) if r.get("version") == "2" else send(ip, request_bytes(r), root / name / r["unix"] if "unix" in r else None, r.get("sni"), r.get("resumed_hostname"))
                     said = mail_answer(answer, data["conf"]) if r.get("scheme") == "mail" else connect_answer(answer, data["conf"]) if "scheme" in r else twinx_answer(answer, data["conf"], r)
                     why = got != said
                     expected = minor in r.get("differs", [])
