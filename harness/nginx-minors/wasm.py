@@ -25,7 +25,8 @@ def main():
     work = pathlib.Path(tempfile.mkdtemp())
     certs = run.make_certs(work)
     paths = []
-    requests = {}
+    questions = {}
+    labels = {}
     for name, data in cases.items():
         path = work / f"{name}.json"
         path.write_text(json.dumps({**MODULES, **run.case_files(name, data, certs)}))
@@ -38,9 +39,18 @@ def main():
         for i, r in enumerate(data.get("request", [])):
             asked = work / f"{name}.request{i}.json"
             asked.write_text(run.request_json(name, r, run.docroot_files(data.get("docroot", {}))))
-            requests.setdefault(path, []).append(asked)
+            questions.setdefault(path, []).append(asked)
+            labels[asked.stem] = ("request", run.request_label(name, i, r))
+        for i, c in enumerate(data.get("connect", [])):
+            asked = work / f"{name}.connect{i}.json"
+            asked.write_text(run.connect_json(c))
+            questions.setdefault(path, []).append(asked)
+            labels[asked.stem] = ("connect", run.connect_label(name, i, c))
+    entries = {kind: sum(k == kind for k, _ in labels.values()) for kind in ("request", "connect")}
     wasm = ["node", str(run.HERE / "wasm.mjs"), pkg]
-    differ = compared = explain_differ = 0
+    differ = 0
+    compared = dict.fromkeys(entries, 0)
+    explain_differ = dict.fromkeys(entries, 0)
     for minor in versions:
         a, b = answers([native], "check", minor, "/cases", *paths), answers(wasm, "check", minor, "/cases", *paths)
         for name in cases:
@@ -48,22 +58,22 @@ def main():
                 differ += 1
                 print(f"DIFFER  {minor}  {name}\n  native: {json.dumps(a.get(name))}\n  wasm:   {json.dumps(b.get(name))}")
         a = {}
-        for path, asked in requests.items():
+        for path, asked in questions.items():
             a.update(answers([native], "explain", minor, f"/cases/{path.stem}/nginx.conf", path, *asked))
-        b = answers(wasm, "explain", minor, "/cases", *requests)
-        labels = {asked.stem: run.request_label(path.stem, i, cases[path.stem]["request"][i]) for path, files in requests.items() for i, asked in enumerate(files)}
+        b = answers(wasm, "explain", minor, "/cases", *questions)
         for build, given in (("native", a), ("wasm", b)):
             if set(given) != set(labels):
-                sys.exit(f"{minor}: {build} explained {len(given)} requests, not the {len(labels)} asked: {sorted(set(given) ^ set(labels))}")
-        for name, label in labels.items():
-            compared += 1
+                sys.exit(f"{minor}: {build} explained {len(given)} requests and connects, not the {len(labels)} asked: {sorted(set(given) ^ set(labels))}")
+        for name, (kind, label) in labels.items():
+            compared[kind] += 1
             if a[name] != b[name]:
-                explain_differ += 1
+                explain_differ[kind] += 1
                 print(f"DIFFER  {minor}  {label}\n  native: {json.dumps(a[name])}\n  wasm:   {json.dumps(b[name])}")
-        print(f"== {minor}: {len(cases)} cases checked, {len(labels)} requests of {len(requests)} cases explained")
+        print(f"== {minor}: {len(cases)} cases checked, {entries['request']} requests and {entries['connect']} connects of {len(questions)} cases explained")
     print(f"== {len(versions)} minors, {len(cases)} cases, {differ} check answers differ between native and wasm32")
-    print(f"== {len(versions)} minors, {len(requests)} cases with requests, {compared} explain answers compared, {explain_differ} differ between native and wasm32")
-    sys.exit(1 if differ or explain_differ else 0)
+    for kind, count in entries.items():
+        print(f"== {len(versions)} minors, {count} {kind} entries, {compared[kind]} explain answers compared, {explain_differ[kind]} differ between native and wasm32")
+    sys.exit(1 if differ or any(explain_differ.values()) else 0)
 
 
 if __name__ == "__main__":

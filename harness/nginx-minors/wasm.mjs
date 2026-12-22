@@ -22,10 +22,12 @@ for (const path of paths) {
   const lines = existsSync(timed) ? readFileSync(timed, "utf8").split("\n").filter(Boolean) : [];
   const mtimes = Object.fromEntries(lines.map((line) => line.split("\t")).map(([file, seconds]) => [file, Number(seconds)]));
   if (command === "explain") {
-    for (let i = 0; ; i++) {
-      const asked = path.replace(/\.json$/, `.request${i}.json`);
-      if (!existsSync(asked)) break;
-      console.log(`${asked}\t${JSON.stringify(engine.explain(files, conf, JSON.parse(readFileSync(asked, "utf8")), minor, { mtimes }))}`);
+    for (const kind of ["request", "connect"]) {
+      for (let i = 0; ; i++) {
+        const asked = path.replace(/\.json$/, `.${kind}${i}.json`);
+        if (!existsSync(asked)) break;
+        console.log(`${asked}\t${JSON.stringify(engine.explain(files, conf, JSON.parse(readFileSync(asked, "utf8")), minor, { mtimes }))}`);
+      }
     }
     continue;
   }
