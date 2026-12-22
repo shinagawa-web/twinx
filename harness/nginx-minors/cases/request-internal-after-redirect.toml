@@ -1,0 +1,144 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        root /srv/www;
+        rewrite ^/server-last$ /i/server-last last;
+        rewrite ^/server-break$ /i/server-break break;
+        rewrite ^/server-plain$ /i/server-plain;
+        location /i/ {
+            internal;
+            return 200 "internal $uri $args";
+        }
+        location /last {
+            rewrite ^ /i/last last;
+        }
+        location /plain {
+            rewrite ^ /i/plain;
+        }
+        location /break {
+            rewrite ^ /i/break break;
+            try_files /none /i/after-break;
+        }
+        location /if {
+            if ($arg_q) {
+                rewrite ^ /i/if last;
+            }
+            return 200 "no if";
+        }
+        location /try {
+            try_files /none /i/try?q=2;
+        }
+        location /try-named {
+            try_files /none @n;
+        }
+        location /dir/ {
+            index in.txt;
+        }
+        location = /dir/in.txt {
+            internal;
+            return 200 "index $uri $args";
+        }
+        location /error {
+            error_page 404 /i/error;
+            return 404;
+        }
+        location /error-ok {
+            error_page 404 =200 /i/error-ok;
+            return 404;
+        }
+        location /error-named {
+            error_page 404 = @n;
+            return 404;
+        }
+        location /self/ {
+            internal;
+            error_page 404 =200 /self/page;
+            return 200 "self $uri";
+        }
+        location /twice {
+            try_files /none /hop;
+        }
+        location /hop {
+            rewrite ^ /i/twice last;
+        }
+        location /url {
+            return 302 /i/url;
+        }
+        location @n {
+            internal;
+            return 200 "named $uri $args";
+        }
+        location / {
+            return 200 "open $uri";
+        }
+    }
+}
+'''
+
+[docroot]
+"/srv/www/dir/in.txt" = "file in"
+
+[[request]]
+path = "/i/x"
+
+[[request]]
+path = "/i/x?q=1"
+
+[[request]]
+path = "/dir/in.txt"
+
+[[request]]
+path = "/self/x"
+
+[[request]]
+path = "/server-last"
+
+[[request]]
+path = "/server-break"
+
+[[request]]
+path = "/server-plain"
+
+[[request]]
+path = "/last"
+
+[[request]]
+path = "/plain"
+
+[[request]]
+path = "/break"
+
+[[request]]
+path = "/if?q=1"
+
+[[request]]
+path = "/if"
+
+[[request]]
+path = "/try?q=1"
+
+[[request]]
+path = "/try-named?q=1"
+
+[[request]]
+path = "/dir/?q=1"
+
+[[request]]
+path = "/error"
+
+[[request]]
+path = "/error-ok"
+
+[[request]]
+path = "/error-named"
+
+[[request]]
+path = "/twice"
+
+[[request]]
+path = "/url"
+
+[[request]]
+path = "/x"

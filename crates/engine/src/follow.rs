@@ -420,6 +420,23 @@ mod tests {
     }
 
     #[test]
+    fn an_internal_location_answers_after_each_internal_redirect() {
+        let conf = "root /r; rewrite ^/s$ /i/s last; rewrite ^/sb$ /i/sb break; location /i/ { internal; return 200 $uri; } location /l { rewrite ^ /i/l last; } location /p { rewrite ^ /i/p; } location /b { rewrite ^ /i/b break; try_files /none /i/t; } location /t { try_files /none /i/t; } location /tn { try_files /none @n; } location /d/ { index x.txt; } location = /d/x.txt { internal; return 200 $uri; } location /e { error_page 404 =200 /i/e; return 404; } location /en { error_page 404 =200 @n; return 404; } location /h { try_files /none /l; } location @n { internal; return 200 n$uri; }";
+        let files = [("/", true), ("/r/d/x.txt", false), ("/r/d/", true)];
+        for (uri, answer) in [("/s", "return 200 /i/s"), ("/sb", "return 200 /i/sb"), ("/l", "return 200 /i/l"), ("/p", "return 200 /i/p"), ("/b", "return 200 /i/t"), ("/t", "return 200 /i/t"), ("/tn", "return 200 n/tn"), ("/d/", "return 200 /d/x.txt"), ("/e", "return 200 /i/e as 200"), ("/en", "return 200 n/en as 200"), ("/h", "return 200 /i/l")] {
+            assert_eq!(followed_with(conf, uri, Some(&files)).0, answer, "{uri}");
+        }
+    }
+
+    #[test]
+    fn a_client_request_to_an_internal_location_is_404_and_its_error_page_may_be_internal() {
+        let conf = "location /i/ { internal; return 200 $uri; } location = /d/x.txt { internal; return 200 x; } location /u { return 302 /i/u; } location /self/ { internal; error_page 404 =200 /self/page; return 200 $uri; }";
+        for (uri, answer) in [("/i/x", "status 404"), ("/i/x?q=1", "status 404"), ("/d/x.txt", "status 404"), ("/u", "return 302 /i/u"), ("/self/x", "return 200 /self/page as 200")] {
+            assert_eq!(followed(conf, uri).0, answer, "{uri}");
+        }
+    }
+
+    #[test]
     fn the_server_script_runs_once_before_the_search() {
         let server = "set $s 1; rewrite ^/old/(.*)$ /new/$1; location /new/ { return 200 $uri$s; } location /old/ { return 200 old; } location /n { rewrite ^ /old/q last; }";
         let (answer, steps, _) = followed(server, "/old/x");
