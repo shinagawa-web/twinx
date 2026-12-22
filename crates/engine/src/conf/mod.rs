@@ -792,7 +792,8 @@ fn accept_in(main: &[Directive], prefix: &Path, host: &dyn Host, mut notes: Vec<
     };
     note_unprovided(main, unprovided, &mut notes);
     if (tls.is_some() || !host.asks_system()) && !crate::report::refused_in(&notes) {
-        journal.push(journal::Event::Load(journal::Phase::CycleEnd, journal::Load::Opens(log::Opens::written(main, host.files().nginx_prefix().unwrap_or(prefix)))));
+        let defaults = !unread_includes(&notes) && !notes.iter().any(|n| matches!(n.kind, NoteKind::Partial { .. }));
+        journal.push(journal::Event::Load(journal::Phase::CycleEnd, journal::Load::Opens(log::Opens::written(main, host.files().nginx_prefix().unwrap_or(prefix), defaults))));
     }
     let accepted = match journal::check(journal, error, host, &mut notes, &mut config.warnings, tls) {
         Ok(()) => Ok(Accepted { config, passes, stream, stream_maps, mail }),

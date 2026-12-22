@@ -377,8 +377,9 @@ impl Host for Hosted<'_> {
     fn taken(&self) -> &[u16] { &self.1.taken }
     fn unresolved(&self) -> &[String] { &self.1.unresolved }
     fn cannot_open(&self, path: &Path) -> Option<(i32, &'static str)> {
-        self.1.missing_dirs.iter().map(Path::new).any(|dir| path != dir && path.starts_with(dir)).then_some((2, "No such file or directory"))
+        self.1.missing_dirs.iter().map(Path::new).any(|dir| path != dir && path.starts_with(dir)).then_some((2, "No such file or directory")).or_else(|| Page(self.0).cannot_open(path))
     }
+    fn cannot_open_default(&self, path: &Path) -> Option<(i32, &'static str)> { self.cannot_open(path) }
     fn root(&self) -> bool { self.1.root }
     fn cpus(&self) -> usize { self.1.cpus }
     fn page_size(&self) -> u64 { Page(self.0).page_size() }
@@ -395,6 +396,9 @@ impl Host for Hosted<'_> {
 impl Host for Page<'_> {
     fn asks_system(&self) -> bool { false }
     fn only_checks(&self) -> bool { true }
+    fn cannot_open(&self, path: &Path) -> Option<(i32, &'static str)> {
+        (path.as_os_str().as_encoded_bytes().ends_with(b"/") || matches!(self.0.is_dir(path), Ok(true))).then_some((21, "Is a directory"))
+    }
     fn root(&self) -> bool { true }
     fn cpus(&self) -> usize { 1 }
     fn page_size(&self) -> u64 { 4096 }
@@ -1319,6 +1323,23 @@ mod tests {
         assert!(error("events { }\nerror_log /none;", given).contains(r#""error":null"#));
         for bad in ["\"/none\"", "[1]", "[\"/none\""] {
             assert_eq!(error("events { }", &format!("{{\"missing_dirs\":{bad}}}")), check_failed(NOT_HOST.into()), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_host_with_missing_directories_refuses_the_default_files_and_a_directory_of_files_is_no_log() {
+        let error = |files: &str, host: &str| check_json_given(files, "/c/a", true, host);
+        let conf = |text: &str, more: &str| format!("{{\"/c/a\":{}{more}}}", quote(&format!("events {{ }}\n{text}\n")));
+        let refused = |path: &str, why: &str| format!(r#"{{"error":{{"message":"open() \"{path}\" failed ({why})""#);
+        let server = conf("http { server { listen 8080; } }", "");
+        let given = r#"{"missing_dirs":["/var/log/nginx"]}"#;
+        assert!(error(&server, given).contains(&refused("/var/log/nginx/access.log", "2: No such file or directory")));
+        assert!(error(&conf("", ""), given).contains(&refused("/var/log/nginx/error.log", "2: No such file or directory")));
+        assert!(error(&server, r#"{"missing_dirs":["/run"]}"#).contains(&refused("/run/nginx.pid", "2: No such file or directory")));
+        assert!(error(&server, "{}").contains(r#""error":null"#));
+        for host in ["{}", given] {
+            assert!(error(&conf("pid /logs;", ",\"/logs/old\":\"\""), host).contains(&refused("/logs", "21: Is a directory")), "{host}");
+            assert!(error(&conf("error_log /logs/;", ""), host).contains(&refused("/logs/", "21: Is a directory")), "{host}");
         }
     }
 

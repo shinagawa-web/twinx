@@ -22,7 +22,10 @@ impl Host for AsRoot {
 fn directory_refused(path: &std::path::Path) -> Option<(i32, &'static str)> {
     let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty())?;
     let code = match std::fs::metadata(dir) {
-        Ok(found) if found.is_dir() => return None,
+        Ok(found) if found.is_dir() => {
+            let directory = path.as_os_str().as_encoded_bytes().ends_with(b"/") || path.is_dir();
+            return directory.then_some((libc::EISDIR, "Is a directory"));
+        }
         Ok(_) => libc::ENOTDIR,
         Err(e) => e.raw_os_error()?,
     };
@@ -39,6 +42,7 @@ impl<H: Host> Host for Prefixed<H> {
     fn root(&self) -> bool { self.0.root() }
     fn open_files(&self) -> Option<u64> { self.0.open_files() }
     fn cannot_open(&self, path: &std::path::Path) -> Option<(i32, &'static str)> { self.0.cannot_open(path) }
+    fn cannot_open_default(&self, path: &std::path::Path) -> Option<(i32, &'static str)> { self.0.cannot_open_default(path) }
     fn cpus(&self) -> usize { self.0.cpus() }
     fn page_size(&self) -> u64 { self.0.page_size() }
     fn cacheline(&self) -> u64 { self.0.cacheline() }
@@ -143,6 +147,8 @@ mod tests {
         assert_eq!(Os.cannot_open(&dir.join("none/a.log")), Some((2, "No such file or directory")));
         assert_eq!(Os.cannot_open(&dir.join("file/a.log")), Some((20, "Not a directory")));
         assert_eq!(Os.cannot_open(&dir.join("file/b/a.log")), Some((20, "Not a directory")));
+        assert_eq!([dir.clone(), dir.join("")].map(|p| Os.cannot_open(&p)), [Some((21, "Is a directory")); 2]);
+        assert_eq!(Os.cannot_open_default(&dir.join("none/a.log")), None);
         assert_eq!([dir.join("a.log"), dir.join("file"), "a.log".into()].map(|p| Os.cannot_open(&p)), [None; 3]);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(&dir).unwrap();

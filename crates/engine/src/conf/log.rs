@@ -319,11 +319,26 @@ pub struct Load {
     pub analysis: bool,
 }
 
-pub struct Opens(Vec<PathBuf>);
+struct Opened {
+    path: PathBuf,
+    default: bool,
+}
+
+pub struct Opens(Vec<Opened>);
+
+const DEFAULT_ERROR_LOG: &str = "/var/log/nginx/error.log";
+const DEFAULT_ACCESS_LOG: &str = "/var/log/nginx/access.log";
+
+fn default_pid() -> &'static str {
+    if crate::nginx_version::since("1.27") { "/run/nginx.pid" } else { "/var/run/nginx.pid" }
+}
 
 impl Opens {
-    pub fn written(main: &[Directive], prefix: &Path) -> Opens {
-        fn logs<'a>(block: &'a [Directive], out: &mut Vec<&'a str>) {
+    pub fn written(main: &[Directive], prefix: &Path, defaults: bool) -> Opens {
+        fn has_access_log(block: &[Directive]) -> bool {
+            block.iter().any(|d| d.name == "access_log")
+        }
+        fn logs<'a>(block: &'a [Directive], out: &mut Vec<(&'a str, bool)>) {
             for d in block {
                 let name = d.args.first().map_or("", String::as_str);
                 let file = !name.is_empty() && !name.starts_with("syslog:") && match d.name.as_str() {
@@ -331,17 +346,26 @@ impl Opens {
                     "access_log" => name != "off" && !name.contains('$'),
                     _ => false,
                 };
-                if file { out.push(name) }
-                if !crate::check::DATA_BLOCKS.contains(&d.name.as_str()) { logs(d.block.as_deref().unwrap_or_default(), out) }
+                if file { out.push((name, false)) }
+                let inside = d.block.as_deref().unwrap_or_default();
+                if !crate::check::DATA_BLOCKS.contains(&d.name.as_str()) { logs(inside, out) }
+                if d.name == "http" && !has_access_log(inside) && inside.iter().any(|s| s.name == "server" && !has_access_log(s.block.as_deref().unwrap_or_default())) {
+                    out.push((DEFAULT_ACCESS_LOG, true));
+                }
             }
         }
-        let mut names: Vec<&str> = main.iter().filter(|d| d.name == "pid").filter_map(|d| d.args.first()).map(String::as_str).collect();
+        let pid = main.iter().filter(|d| d.name == "pid").filter_map(|d| d.args.first()).find(|name| !name.is_empty());
+        let mut names = vec![pid.map_or((default_pid(), true), |name| (name.as_str(), false))];
         logs(main, &mut names);
-        Opens(names.into_iter().map(|name| prefix.join(name)).collect())
+        if !main.iter().any(|d| d.name == "error_log" && d.args.first().is_some_and(|name| !name.starts_with("syslog:"))) {
+            names.push((DEFAULT_ERROR_LOG, true));
+        }
+        Opens(names.into_iter().filter(|(_, default)| defaults || !default).map(|(name, default)| Opened { path: prefix.join(name), default }).collect())
     }
 
     pub fn check(&self, host: &dyn Host) -> Result<(), String> {
-        self.0.iter().find_map(|path| host.cannot_open(path).map(|(code, text)| format!("open() \"{}\" failed ({code}: {text})", path.display()))).map_or(Ok(()), Err)
+        let refused = |o: &Opened| if o.default { host.cannot_open_default(&o.path) } else { host.cannot_open(&o.path) };
+        self.0.iter().find_map(|o| refused(o).map(|(code, text)| format!("open() \"{}\" failed ({code}: {text})", o.path.display()))).map_or(Ok(()), Err)
     }
 }
 
@@ -467,6 +491,92 @@ mod tests {
                 assert_eq!(check(&Bare(Mem(Vec::new()))), message, "{minor} {text}");
             }
         }
+    }
+
+    struct Target(Mem, &'static str);
+
+    impl Host for Target {
+        fn asks_system(&self) -> bool { false }
+        fn cannot_open(&self, path: &Path) -> Option<(i32, &'static str)> {
+            if self.1.split(' ').any(|dir| path == Path::new(dir)) { return Some((21, "Is a directory")) }
+            self.1.split(' ').any(|dir| path.starts_with(dir)).then_some((2, "No such file or directory"))
+        }
+        fn cannot_open_default(&self, path: &Path) -> Option<(i32, &'static str)> { self.cannot_open(path) }
+        fn root(&self) -> bool { Literals.root() }
+        fn cpus(&self) -> usize { Literals.cpus() }
+        fn page_size(&self) -> u64 { Literals.page_size() }
+        fn cacheline(&self) -> u64 { Literals.cacheline() }
+        fn hostname(&self) -> Option<String> { Literals.hostname() }
+        fn user(&self, name: &str) -> std::io::Result<u32> { Literals.user(name) }
+        fn group(&self, name: &str) -> std::io::Result<u32> { Literals.group(name) }
+        fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<core::net::SocketAddr>> { Literals.resolve(host, port) }
+        fn addrinfo(&self, name: &str) -> Vec<core::net::IpAddr> { Literals.addrinfo(name) }
+        fn trial_map(&self, size: u64) -> Result<Box<dyn core::any::Any>, String> { crate::host::sized_only(size) }
+        fn files(&self) -> &dyn crate::config::Files { &self.0 }
+    }
+
+    #[test]
+    fn the_default_pid_and_logs_are_opened_where_none_is_written_and_only_for_a_host_that_names_its_files() {
+        const LOGS: &str = "/var/log/nginx /none";
+        let server = "server { listen 8080; }";
+        let stream = "stream { error_log /none/s; server { listen 9000; return a; } }";
+        let missing = |path: &str| Some(format!("open() \"{path}\" failed (2: No such file or directory)"));
+        let directory = |path: &str| Some(format!("open() \"{path}\" failed (21: Is a directory)"));
+        let (access, error) = (missing("/var/log/nginx/access.log"), missing("/var/log/nginx/error.log"));
+        for v in crate::nginx_version::VERSIONS {
+            let minor = v.minor;
+            let pid = if v.number() >= (1, 27) { "/run/nginx.pid" } else { "/var/run/nginx.pid" };
+            for (text, absent, message) in [
+                (format!("error_log /none/e; http {{ {server} }}"), "/run/nginx.pid /var/run/nginx.pid /none", directory(pid)),
+                (format!("pid \"\"; http {{ {server} }}"), "/run/nginx.pid /var/run/nginx.pid", directory(pid)),
+                (format!("pid /p; http {{ {server} }}"), "/run/nginx.pid /var/run/nginx.pid", None),
+                (format!("http {{ {server} }}"), LOGS, access.clone()),
+                (format!("http {{ {server} }}"), "/var/log/nginx/access.log", directory("/var/log/nginx/access.log")),
+                (format!("http {{ error_log /none/h; {server} }}"), LOGS, missing("/none/h")),
+                (format!("http {{ {server} }} error_log /none/e;"), LOGS, access.clone()),
+                (format!("http {{ {server} }} {stream}"), LOGS, access.clone()),
+                (format!("{stream} http {{ {server} }}"), LOGS, missing("/none/s")),
+                (format!("error_log /d/e; http {{ server {{ listen 81; access_log off; }} {server} }}"), LOGS, access.clone()),
+                ("error_log /d/e; http { server { listen 81; location / { access_log off; } } }".into(), LOGS, access.clone()),
+                (format!("error_log stderr; http {{ access_log off; {server} }}"), LOGS, None),
+                (format!("error_log stderr; http {{ access_log syslog:server=127.0.0.1; {server} }}"), LOGS, None),
+                ("error_log stderr; http { }".into(), LOGS, None),
+                (format!("http {{ access_log off; {server} }}"), LOGS, error.clone()),
+                (format!("http {{ access_log /d/$host; error_log /d/h; {server} }}"), LOGS, error.clone()),
+                (format!("error_log syslog:server=127.0.0.1; http {{ access_log off; {server} }}"), LOGS, error.clone()),
+                (format!("error_log syslog:server=127.0.0.1; error_log /d/e; http {{ access_log off; {server} }}"), LOGS, None),
+                (String::new(), LOGS, error.clone()),
+            ] {
+                let text = format!("events {{ }} {text}");
+                let main = crate::config::parse(&text, Path::new("t.conf"), &Mem(Vec::new())).unwrap();
+                let target = Target(Mem(Vec::new()), absent);
+                let check = crate::nginx_version::with(Some(v), || crate::conf::check(&main, Path::new("/p"), &target, Vec::new()).0.err().map(|r| r.error));
+                assert_eq!(check, message, "{minor} {text}");
+            }
+        }
+        for text in ["server { listen 8080; }", "events { } http { include /c/not-given.conf; server { listen 8080; } }"] {
+            let target = Target(Mem(Vec::new()), LOGS);
+            let report = crate::report::check(text.as_bytes(), Path::new("/c/t.conf"), &target.0, &target);
+            assert!(!report.error.is_some_and(|e| e.message.starts_with("open() \"/var/log")), "{text}");
+        }
+        let main = crate::config::parse("events { }", Path::new("t.conf"), &Mem(Vec::new())).unwrap();
+        struct Own(Target);
+        impl Host for Own {
+            fn asks_system(&self) -> bool { false }
+            fn cannot_open(&self, path: &Path) -> Option<(i32, &'static str)> { self.0.cannot_open(path) }
+            fn root(&self) -> bool { Literals.root() }
+            fn cpus(&self) -> usize { Literals.cpus() }
+            fn page_size(&self) -> u64 { Literals.page_size() }
+            fn cacheline(&self) -> u64 { Literals.cacheline() }
+            fn hostname(&self) -> Option<String> { Literals.hostname() }
+            fn user(&self, name: &str) -> std::io::Result<u32> { Literals.user(name) }
+            fn group(&self, name: &str) -> std::io::Result<u32> { Literals.group(name) }
+            fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<core::net::SocketAddr>> { Literals.resolve(host, port) }
+            fn addrinfo(&self, name: &str) -> Vec<core::net::IpAddr> { Literals.addrinfo(name) }
+            fn trial_map(&self, size: u64) -> Result<Box<dyn core::any::Any>, String> { crate::host::sized_only(size) }
+            fn files(&self) -> &dyn crate::config::Files { &self.0.0 }
+        }
+        assert!(crate::conf::check(&main, Path::new("/p"), &Own(Target(Mem(Vec::new()), LOGS)), Vec::new()).0.is_ok());
     }
 
     #[test]

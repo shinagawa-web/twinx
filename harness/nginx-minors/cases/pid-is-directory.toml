@@ -1,0 +1,8 @@
+conf = '''
+error_log /twinx-logs/;
+pid /twinx-logs;
+events { }
+'''
+
+[files]
+"/twinx-logs/old.log" = ""

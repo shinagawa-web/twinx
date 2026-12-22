@@ -1,0 +1,12 @@
+conf = '''
+events { }
+http {
+    access_log /twinx-logs;
+    server {
+        listen 8080;
+    }
+}
+'''
+
+[files]
+"/twinx-logs/old.log" = ""
