@@ -3,7 +3,7 @@ use crate::nginx_version::since;
 use crate::server_name::host_named;
 
 impl Builder<'_> {
-    pub fn server(&mut self, block: &[Directive], parent: &ReadLevel, at: &str, end: &str) -> Result<ReadServer, String> {
+    pub fn server(&mut self, block: &[Directive], parent: &ReadLevel, at: &str, end: &str, nth: usize) -> Result<ReadServer, String> {
         let mut s = ReadServer { listen: Vec::new(), names: Vec::new(), name: "".into(), level: parent.clone(), locations: Vec::new(), children: Vec::new(), ssl: Vec::new(), tls: Default::default(), defaults: Vec::new(), defaults_at: Vec::new(), quic_defaults: Vec::new(), backlogs: Vec::new(), buffers: Vec::new(), ipv6only_off: Vec::new(), sockopts: Vec::new(), reuseport: Vec::new(), http2: Vec::new(), proxy_protocol: Vec::new(), sockets: Vec::new(), binds: Vec::new(), named: false, allows_connect: super::pass_ports::tunnels(block), at: String::new(), tables: Default::default() };
         self.level(block, SRV, &mut s.level)?;
         self.inherited_zones_check(&s.level)?;
@@ -82,7 +82,7 @@ impl Builder<'_> {
         s.sockets = if listens.is_empty() { vec![(s.listen[0].clone(), false)] } else { listens };
         let l = &s.level;
         let ssl_on = ssl::last_ssl(block).map_or(self.ssl_on_in_http, |d| ssl::ssl_on(Some(d)));
-        if let Some(cert) = l.ssl_certificate.last().filter(|_| l.ssl_certificate_key.len() < l.ssl_certificate.len() && !ssl_on && (!self.analysis || self.all_read(&[Context::Http, Context::HttpServer]))) {
+        if let Some(cert) = l.ssl_certificate.last().filter(|_| l.ssl_certificate_key.len() < l.ssl_certificate.len() && !ssl_on && (!self.analysis || self.block_read(&[Context::Http], Context::HttpServer, nth))) {
             return Err(format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", cert.strip_prefix(self.prefix).unwrap_or(cert).display()));
         }
         let reads_files = self.analysis && !self.loading && !self.host.files().complete();

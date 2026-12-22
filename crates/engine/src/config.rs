@@ -335,7 +335,7 @@ fn fill(text: &[u8], limit: usize, depth: usize, geo: bool, file: &Path, dir: &P
 #[derive(Debug, Clone, PartialEq)]
 pub enum NoteKind {
     Plain,
-    Unread { inside: Option<Context> },
+    Unread { inside: Option<Context>, nth: usize },
     Partial { inside: Context },
     Refused { error: String },
 }
@@ -362,9 +362,35 @@ impl std::fmt::Display for Note {
 #[derive(Debug, Default)]
 pub struct Notes {
     list: Option<Vec<Note>>,
-    blocks: Vec<Option<Context>>,
+    blocks: Vec<Open>,
+    top: Counts,
     warnings: Vec<String>,
     geo: GeoBlock,
+}
+
+#[derive(Debug, Default)]
+struct Counts {
+    servers: usize,
+    upstreams: usize,
+}
+
+impl Counts {
+    fn next(&mut self, block: &str) -> usize {
+        let count = match block {
+            "server" => &mut self.servers,
+            "upstream" => &mut self.upstreams,
+            _ => return 0,
+        };
+        *count += 1;
+        *count - 1
+    }
+}
+
+#[derive(Debug)]
+struct Open {
+    context: Option<Context>,
+    nth: usize,
+    counts: Counts,
 }
 
 #[derive(Debug, Default)]
@@ -432,21 +458,22 @@ impl Notes {
     }
 
     fn unread(&mut self, at: &str, what: String) {
-        let inside = self.inside();
-        self.push(Note { kind: NoteKind::Unread { inside }, ..Note::new(at, what) })
+        let (inside, nth) = (self.inside(), self.blocks.last().map_or(0, |b| b.nth));
+        self.push(Note { kind: NoteKind::Unread { inside, nth }, ..Note::new(at, what) })
     }
 
     fn inside(&self) -> Option<Context> {
-        self.blocks.last().copied().unwrap_or(Some(Context::Main))
+        self.blocks.last().map_or(Some(Context::Main), |b| b.context)
     }
 
     fn enter(&mut self, block: &str) {
         if !self.analyzing() { return }
-        let inner = match self.inside() {
+        let context = match self.inside() {
             Some(Context::Main) => inner_context(Context::Main, block).or_else(|| inner_context(Context::Http, block)),
             around => around.and_then(|c| inner_context(c, block)),
         };
-        self.blocks.push(inner)
+        let nth = self.blocks.last_mut().map_or(&mut self.top, |b| &mut b.counts).next(block);
+        self.blocks.push(Open { context, nth, counts: Counts::default() })
     }
 
     fn leave(&mut self) {

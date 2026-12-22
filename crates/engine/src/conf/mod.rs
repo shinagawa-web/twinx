@@ -616,6 +616,7 @@ pub struct Builder<'a> {
     analysis: bool,
     loading: bool,
     unread: Vec<Option<Context>>,
+    unread_blocks: HashSet<(Context, usize)>,
     not_given: Vec<Option<Context>>,
     partial: Vec<Context>,
     notes: std::cell::RefCell<crate::config::Notes>,
@@ -900,10 +901,12 @@ fn read_placed(main: &[Directive], prefix: &Path, host: &dyn Host, kept: Option<
     let mut user = Vec::new();
     let analysis = kept.is_some();
     let (mut unread, mut not_given, mut partial) = (Vec::new(), Vec::new(), Vec::new());
+    let mut unread_blocks = HashSet::new();
     for n in kept.as_deref().into_iter().flatten() {
-        if let NoteKind::Unread { inside } = n.kind && !n.what.ends_with(" not read: no matching file was given") { not_given.push(inside) }
+        if let NoteKind::Unread { inside: Some(inside), nth } = n.kind { unread_blocks.insert((inside, nth)); }
+        if let NoteKind::Unread { inside, .. } = n.kind && !n.what.ends_with(" not read: no matching file was given") { not_given.push(inside) }
         match n.kind {
-            NoteKind::Unread { inside } if !unread.contains(&inside) => unread.push(inside),
+            NoteKind::Unread { inside, .. } if !unread.contains(&inside) => unread.push(inside),
             NoteKind::Partial { inside } => partial.push(inside),
             _ => {}
         }
@@ -923,7 +926,7 @@ fn read_placed(main: &[Directive], prefix: &Path, host: &dyn Host, kept: Option<
     };
     let combined = Format { line: Template::parse_in(&crate::vars::Names { analyzing: analysis, ..Default::default() }, COMBINED)?, escape: Escape::Default };
     let formats = HashMap::from([("combined".to_string(), combined)]);
-    let mut b = Builder { prefix, host, analysis, loading, unread, not_given, partial, notes: std::cell::RefCell::new(notes), formats, format_names: HashMap::from([("combined".to_string(), "combined".to_string())]), logs: Default::default(), upstreams: HashMap::new(), upstream_names: HashMap::new(), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, location_named: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_logs: Default::default(), stream_maps: Vec::new(), stream_tables: Default::default(), stream_groups: Vec::new(), stream_group_names: HashMap::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), mails: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), clients: Vec::new(), stream_clients: 0, names: crate::vars::Names { user, analyzing: analysis, ..Default::default() }, set: Vec::new(), skips, geoip: None, journal: Vec::new(), thread_pools, later: Later::default(), raised_at_http_end: None, failed_at_http_end: false, pass_ports: Default::default(), unknown_zones: Vec::new(), zero_zones: Vec::new(), ssl_on_in_http: false, block_end: String::new(), sheet: sheet.as_ref().map(|s| s.error.clone()), before_http: 0 };
+    let mut b = Builder { prefix, host, analysis, loading, unread, unread_blocks, not_given, partial, notes: std::cell::RefCell::new(notes), formats, format_names: HashMap::from([("combined".to_string(), "combined".to_string())]), logs: Default::default(), upstreams: HashMap::new(), upstream_names: HashMap::new(), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, location_named: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_logs: Default::default(), stream_maps: Vec::new(), stream_tables: Default::default(), stream_groups: Vec::new(), stream_group_names: HashMap::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), mails: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), clients: Vec::new(), stream_clients: 0, names: crate::vars::Names { user, analyzing: analysis, ..Default::default() }, set: Vec::new(), skips, geoip: None, journal: Vec::new(), thread_pools, later: Later::default(), raised_at_http_end: None, failed_at_http_end: false, pass_ports: Default::default(), unknown_zones: Vec::new(), zero_zones: Vec::new(), ssl_on_in_http: false, block_end: String::new(), sheet: sheet.as_ref().map(|s| s.error.clone()), before_http: 0 };
     let mut config = ReadConfig { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), advice: Vec::new(), emerg_logs: Default::default(), alert_logs: Default::default(), crit_logs: Default::default(), notice_logs: Default::default(), warn_logs: Default::default(), logs: Default::default(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), mail: Default::default(), stream: Default::default(), upstreams: Default::default(), caches: Default::default(), user_variables: Vec::new(), capture_variables: Vec::new() };
     let mut error = fill(main, written, prefix, &mut b, &mut config).map_err(|e| refused(earlier_hash_error(host, main, crate::check::earliest(written, e))));
     if let (Some(s), Err(e)) = (&sheet, &error) && *e == s.error {
@@ -1289,6 +1292,10 @@ impl Builder<'_> {
 
     fn all_read(&self, blocks: &[Context]) -> bool {
         !blocks.iter().any(|b| self.unread.contains(&Some(*b)) || self.partial.contains(b))
+    }
+
+    fn block_read(&self, around: &[Context], inside: Context, nth: usize) -> bool {
+        self.all_read(around) && !self.partial.contains(&inside) && !self.unread_blocks.contains(&(inside, nth))
     }
 
     fn all_given(&self, blocks: &[Context]) -> bool {

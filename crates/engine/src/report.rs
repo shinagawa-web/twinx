@@ -216,7 +216,7 @@ pub fn refused_in(notes: &[Note]) -> bool {
 }
 
 fn missing_module(main: &[Directive], error: Option<&str>, notes: &[Note]) -> Option<(String, Vec<String>)> {
-    let unread = |main_only: bool| notes.iter().any(|n| matches!(n.kind, NoteKind::Unread { inside } if !main_only || matches!(inside, None | Some(Context::Main))));
+    let unread = |main_only: bool| notes.iter().any(|n| matches!(n.kind, NoteKind::Unread { inside, .. } if !main_only || matches!(inside, None | Some(Context::Main))));
     if unread(true) { return None }
     crate::missing_module::first(main, error, !unread(false))
 }
@@ -621,7 +621,7 @@ pub(crate) mod tests {
             ("events { }\nhttp {\nserver {\nlisten 443 ssl;\nssl_certificate a.crt;\nlocation / {\ninclude missing.conf;\n}\n}\n}", None),
             ("stream {\nserver {\nlisten 443 ssl;\nreturn a;\nssl_certificate a.crt;\n}\n}", None),
             ("events { }\nhttp {\ninclude missing.conf;\nserver {\nlisten 443 ssl;\nssl_certificate a.crt;\n}\n}", Some("/c/t.conf:6")),
-            ("events { }\nhttp {\nssl_certificate a.crt;\nserver {\nlisten 443 ssl;\ninclude missing.conf;\n}\nserver {\nlisten 8443 ssl;\n}\n}", Some("/c/t.conf:3")),
+            ("events { }\nhttp {\nssl_certificate a.crt;\nserver {\nlisten 443 ssl;\ninclude missing.conf;\n}\nserver {\nlisten 8443 ssl;\n}\n}", None),
             ("listen 443 ssl;\nssl_certificate a.crt;\nlocation / {\n}", Some("/c/t.conf:2")),
             ("stream {\ninclude missing.conf;\nserver {\nlisten 443 ssl;\nreturn a;\nssl_certificate a.crt;\n}\n}", Some("/c/t.conf:6")),
         ] {
@@ -631,6 +631,44 @@ pub(crate) mod tests {
                 None => assert_eq!((report.refused, report.error.map(|e| e.message), notes), (true, Some(what.to_string()), Vec::new()), "{text}"),
                 Some(at) => assert_eq!((report.refused, report.error, notes), (false, None, vec![at.to_string()]), "{text}"),
             }
+        }
+    }
+
+    #[test]
+    fn an_unread_include_counts_only_for_the_block_it_stands_in() {
+        let keyless = "no \"ssl_certificate_key\" is defined for certificate \"a.crt\"";
+        let mail_keyless = "no \"ssl_certificate_key\" is defined for the \"listen ... ssl\" directive";
+        let ssl_on = "no \"ssl_certificate\" is defined for the \"ssl\" directive";
+        let empty = "no servers are inside upstream";
+        for (minor, text, what, refused) in [
+            ("1.30", "http { ssl_certificate a.crt; server { listen 443 ssl; include missing.conf; } server { listen 8443 ssl; } }", keyless, true),
+            ("1.30", "http { ssl_certificate a.crt; server { listen 443 ssl; } server { listen 8443 ssl; include missing.conf; } }", keyless, true),
+            ("1.30", "http { ssl_certificate a.crt; include given.conf; server { listen 8443 ssl; } }", keyless, true),
+            ("1.30", "http { server { listen 443 ssl; ssl_certificate b.crt; include missing.conf; } server { listen 8443 ssl; ssl_certificate a.crt; } }", keyless, true),
+            ("1.30", "http { ssl_certificate a.crt; include missing.conf; server { listen 443 ssl; } server { listen 8443 ssl; } }", keyless, false),
+            ("1.30", "http { ssl_certificate a.crt; server { listen 443 ssl; include missing.conf; } }", keyless, false),
+            ("1.30", "http { ssl_certificate a.crt; server { listen 443 ssl; include missing.conf; } server { listen 8443 ssl; include missing.conf; } }", keyless, false),
+            ("1.30", "http { server { listen 80; include missing.conf; } server { listen 443 ssl; } }", NO_CERTIFICATE, false),
+            ("1.30", "http { server { listen 80; include missing.conf; } server { listen 443 ssl default_server; } }", NO_CERTIFICATE, true),
+            ("1.30", "http { server { listen 80; } server { listen 443 ssl default_server; include missing.conf; } }", NO_CERTIFICATE, false),
+            ("1.30", "http { server { listen 443 ssl default_server; ssl_reject_handshake on; include missing.conf; } server { listen 443 ssl; server_name b; } }", NO_CERTIFICATE, false),
+            ("1.18", "http { server { listen 80; include missing.conf; } server { listen 443; ssl on; } }", ssl_on, true),
+            ("1.18", "http { server { listen 80; } server { listen 443; ssl on; include missing.conf; } }", ssl_on, false),
+            ("1.30", "http { upstream a { include missing.conf; } upstream b { } }", empty, true),
+            ("1.30", "stream { upstream a { include missing.conf; } upstream b { } }", empty, true),
+            ("1.30", "stream { ssl_certificate a.crt; server { listen 443 ssl; return a; include missing.conf; } server { listen 8443 ssl; return a; } }", keyless, true),
+            ("1.30", "stream { server { listen 80; return a; include missing.conf; } server { listen 443 ssl; return a; } }", NO_CERTIFICATE, false),
+            ("1.30", "stream { server { listen 80; return a; include missing.conf; } server { listen 443 ssl default_server; return a; } }", NO_CERTIFICATE, true),
+            ("1.24", "stream { server { listen 80; return a; include missing.conf; } server { listen 443 ssl; return a; } }", NO_CERTIFICATE, true),
+            ("1.30", "mail { auth_http 127.0.0.1:1; ssl_certificate a.crt; server { listen 993 ssl; include missing.conf; } server { listen 995 ssl; } }", mail_keyless, true),
+            ("1.30", "mail { auth_http 127.0.0.1:1; server { listen 993 ssl; include missing.conf; } server { listen 995 ssl; } }", NO_CERTIFICATE, true),
+        ] {
+            let text = format!("events {{ }} {text}");
+            let given = vec![("/c/given.conf", "server { listen 443 ssl; include missing.conf; }")];
+            let report = crate::nginx_version::with(crate::nginx_version::NginxVersion::find(minor).ok(), || checked(&text, given));
+            let listed = report.notes.iter().any(|n| n.what == what);
+            assert_eq!((report.refused, report.error.map(|e| e.message)), (refused, refused.then(|| what.to_string())), "{minor} {text}");
+            assert!(refused || listed, "{minor} {text}");
         }
     }
 

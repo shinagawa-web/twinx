@@ -756,7 +756,7 @@ impl Builder<'_> {
         let conn_zones = crate::limit::declare_conn_plain_with(block, min, crate::limit::Kind::StreamConn, |k| Ok(crate::piece::template_with(k, &names).unwrap_or_default()), &mut self.record_limit_zone())?;
         self.stream_conn_zones = conn_zones;
         let mut zones: HashMap<String, u64> = HashMap::new();
-        for d in block.iter().filter(|d| d.name == "upstream" && stream_reads(d, STREAM)) {
+        for (nth, d) in block.iter().filter(|d| d.name == "upstream").enumerate().filter(|(_, d)| stream_reads(d, STREAM)) {
             self.check(d, STREAM)?;
             if self.stream_group_names.contains_key(&d.args[0].to_ascii_lowercase()) { return Err(format!("duplicate upstream \"{}\" in {}", d.args[0], d.at)) }
             let (host, names) = (self.host, self.stream_maps.clone());
@@ -768,7 +768,7 @@ impl Builder<'_> {
             let mut plain = plain?;
             if self.analysis && !d.block.iter().flatten().any(|e| e.name == "server") {
                 let what = "no servers are inside upstream";
-                self.note_refusal(&d.end, what.into(), what.into(), self.all_read(&[Context::StreamUpstream]));
+                self.note_refusal(&d.end, what.into(), what.into(), self.block_read(&[], Context::StreamUpstream, nth));
             }
             if !plain.resolving.is_empty() {
                 block.iter().filter(|r| ["resolver", "resolver_timeout"].contains(&r.name.as_str())).try_for_each(|r| self.check(r, STREAM))?;
@@ -803,8 +803,10 @@ impl Builder<'_> {
         let mut inherited = false;
         let mut unhandled = None;
         self.later = Later::of(block);
-        for (i, d) in block.iter().enumerate().filter(|(_, d)| d.name == "server" && stream_reads(d, STREAM)) {
+        let mut read = Vec::new();
+        for (nth, (i, d)) in block.iter().enumerate().filter(|(_, d)| d.name == "server").enumerate().filter(|(_, (_, d))| stream_reads(d, STREAM)) {
             let inner = d.block.as_deref().unwrap_or_default();
+            let all_read = self.block_read(&[Context::Stream], Context::StreamServer, nth);
             self.later.after = i;
             let bad_name = inner.iter().position(|e| e.name == "server_name" && e.args.iter().any(|n| crate::server_name::invalid(n).is_some()));
             if let Some(early) = bad_name.map(|k| inner[..k].iter().filter(|e| e.name == "listen").cloned().collect::<Vec<_>>()).filter(|l| !l.is_empty()) {
@@ -830,10 +832,10 @@ impl Builder<'_> {
                 };
                 used = listen_ssl.is_some() && missing.is_none();
                 if let Some((e, what)) = listen_ssl.zip(missing) {
-                    if self.analysis && !self.all_read(&[Context::Stream, Context::StreamServer]) { self.note(&e.at, what) } else { self.stream_tls(ssl::Load::Refused { error: format!("{what} in {}", e.at) }) }
+                    if self.analysis && !all_read { self.note(&e.at, what) } else { self.stream_tls(ssl::Load::Refused { error: format!("{what} in {}", e.at) }) }
                 }
             } else if let Some(cert) = level.tls.certificates.last().filter(|_| level.tls.keys.len() < level.tls.certificates.len()) {
-                if self.analysis && !self.all_read(&[Context::Stream, Context::StreamServer]) {
+                if self.analysis && !all_read {
                     ssl::note_keyless(self, [block, inner], (level.tls.certificates.len() - 1, cert.as_path()), &mut inherited)
                 } else {
                     self.stream_tls(ssl::Load::Refused { error: format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", cert.strip_prefix(self.prefix).unwrap_or(cert).display()) })
@@ -905,6 +907,7 @@ impl Builder<'_> {
             let rules = [inner, block].into_iter().map(access_written).find(|r| !r.is_empty()).unwrap_or_default();
             servers.push(StreamRead { server: plain, level, at: d.at.clone(), names, written, rules });
             ats.push(&d.at);
+            read.push(all_read);
         }
         self.later = Later::default();
         if let Some(at) = unhandled { return Err(format!("no handler for server in {at}")) }
@@ -912,17 +915,18 @@ impl Builder<'_> {
         let certified = |s: &StreamRead| !s.level.tls.certificates.is_empty();
         let tls = |s: &StreamRead| certified(s) || s.level.tls.reject_handshake;
         let one_default = !self.names_noted() || !ssl::listens_on_a_name(block) || !servers.iter().any(tls);
-        let certain = one_default && self.all_read(&[Context::Stream, Context::StreamServer]);
+        let all_read = self.all_read(&[Context::Stream, Context::StreamServer]);
         let listening: HashMap<&Socket, Vec<usize>> = by_address(servers.iter().map(|s| &s.server.listen[..])).into_iter().collect();
         let marked: HashMap<&Socket, Vec<usize>> = by_address(servers.iter().map(|s| &s.server.defaults[..])).into_iter().collect();
         let what = "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive";
         let (mut unsure, mut refused) = (Vec::new(), None);
         for (addr, _) in by_address(servers.iter().map(|s| &s.server.ssl_listen[..])) {
             let on = &listening[addr];
-            let default = marked.get(addr).and_then(|m| m.iter().copied().find(|i| on.binary_search(i).is_ok())).unwrap_or(on[0]);
+            let explicit = marked.get(addr).and_then(|m| m.iter().copied().find(|i| on.binary_search(i).is_ok()));
+            let default = explicit.unwrap_or(on[0]);
             if certified(&servers[default]) { continue }
             let Some(i) = (if tls(&servers[default]) { on.iter().copied().find(|&i| !tls(&servers[i])) } else { Some(default) }) else { continue };
-            if !self.analysis || certain {
+            if !self.analysis || one_default && (all_read || explicit.is_some() && read[default] && read[i]) {
                 refused = Some(i);
                 break
             }

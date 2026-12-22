@@ -186,7 +186,7 @@ pub fn ssl_on_certified(b: &Builder<'_>, block: &[Directive], servers: &[ReadSer
     if b.all_read(&[Context::Http, Context::HttpServer]) { return crate::unknown_variable::certificate_error(block, end).map_or(Ok(()), Err) }
     if since("1.25") { return Ok(()) }
     let outer = last_ssl(block);
-    for (s, d) in servers.iter().zip(block.iter().filter(|d| d.name == "server")) {
+    for (nth, (s, d)) in servers.iter().zip(block.iter().filter(|d| d.name == "server")).enumerate() {
         let Some(on) = last_ssl(d.block.as_deref().unwrap_or_default()).or(outer).filter(|d| ssl_on(Some(d))) else { continue };
         let (certs, keys) = (&s.level.ssl_certificate, s.level.ssl_certificate_key.len());
         let what = match certs.last().filter(|_| keys < certs.len()) {
@@ -196,6 +196,7 @@ pub fn ssl_on_certified(b: &Builder<'_>, block: &[Directive], servers: &[ReadSer
             Some(cert) => format!("no \"ssl_certificate_key\" is defined for certificate \"{}\" and the \"ssl\" directive", cert.strip_prefix(b.prefix).unwrap_or(cert).display()),
             None => continue,
         };
+        if b.block_read(&[Context::Http], Context::HttpServer, nth) { return Err(format!("{what} in {}", on.at)) }
         b.note(&on.at, what);
     }
     Ok(())
@@ -206,7 +207,9 @@ pub fn certified(b: &Builder<'_>, block: &[Directive], servers: &[ReadServer]) -
     let has = |s: &ReadServer| !s.level.ssl_certificate.is_empty();
     let tls = |s: &ReadServer| has(s) || s.level.ssl_reject_handshake;
     let one_default = !b.names_noted() || !listens_on_a_name(block) || !servers.iter().any(tls);
-    let certain = one_default && b.all_read(&[Context::Http, Context::HttpServer]);
+    let read = |i: usize| b.block_read(&[Context::Http], Context::HttpServer, i);
+    let all_read = b.all_read(&[Context::Http, Context::HttpServer]);
+    let certain = |default: usize, marked: bool, i: usize| one_default && (all_read || marked && read(default) && read(i));
     let tcp: Vec<Vec<Socket>> = servers.iter().map(|s| s.sockets.iter().filter(|s| !s.1).map(|s| s.0.clone()).collect()).collect();
     let tcp_defaults: Vec<Vec<Socket>> = servers.iter().map(tcp_defaults).collect();
     let listening: HashMap<&Socket, Vec<usize>> = by_address(tcp.iter().map(|s| &s[..])).into_iter().collect();
@@ -220,11 +223,11 @@ pub fn certified(b: &Builder<'_>, block: &[Directive], servers: &[ReadServer]) -
         let Some(i) = missing else { continue };
         if !b.analysis { return Err(format!("{what} in {}", at[i])) }
         let place = *places.entry(i).or_insert_with(|| { found.push((i, false)); found.len() - 1 });
-        found[place].1 |= certain;
+        found[place].1 |= certain(default, defaults.contains_key(addr), i);
     }
     let ssl_refused = !found.is_empty();
     for (i, sure) in found { b.note_refusal(at[i], what.into(), what.into(), sure) }
-    if since("1.25") { quic_certified(b, &at, servers, certain, ssl_refused)?; }
+    if since("1.25") { quic_certified(b, &at, servers, &certain, ssl_refused)?; }
     Ok(())
 }
 
@@ -233,13 +236,14 @@ fn tcp_defaults(s: &ReadServer) -> Vec<Socket> {
     s.defaults.iter().filter(|a| match quic.iter().position(|q| q == *a) { Some(i) => { quic.remove(i); false } None => true }).cloned().collect()
 }
 
-fn quic_certified(b: &Builder<'_>, at: &[&str], servers: &[ReadServer], certain: bool, ssl_refused: bool) -> Result<(), String> {
+fn quic_certified(b: &Builder<'_>, at: &[&str], servers: &[ReadServer], certain: &dyn Fn(usize, bool, usize) -> bool, ssl_refused: bool) -> Result<(), String> {
     let protocols = "\"ssl_protocols\" must enable TLSv1.3 for the \"listen ... quic\" directive";
     let certificate = "no \"ssl_certificate\" is defined for the \"listen ... quic\" directive";
     let tls = |s: &ReadServer| !s.level.ssl_certificate.is_empty() || s.level.ssl_reject_handshake;
     let on_quic = by_address(servers.iter().map(|s| &s.sockets[..])).into_iter().filter(|(socket, _)| socket.1);
     for ((addr, _), on) in on_quic {
-        let default = on.iter().copied().find(|&i| servers[i].quic_defaults.contains(addr)).unwrap_or(on[0]);
+        let marked = on.iter().copied().find(|&i| servers[i].quic_defaults.contains(addr));
+        let default = marked.unwrap_or(on[0]);
         let level = &servers[default].level;
         let refused = match () {
             _ if !level.ssl_certificate.is_empty() => (!level.ssl_protocols[1]).then_some((default, protocols)),
@@ -249,7 +253,7 @@ fn quic_certified(b: &Builder<'_>, at: &[&str], servers: &[ReadServer], certain:
         };
         let Some((i, what)) = refused else { continue };
         if !b.analysis { return Err(format!("{what} in {}", at[i])) }
-        b.note_refusal(at[i], what.into(), what.into(), certain);
+        b.note_refusal(at[i], what.into(), what.into(), certain(default, marked.is_some(), i));
     }
     Ok(())
 }

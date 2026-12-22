@@ -10,7 +10,7 @@ impl Builder<'_> {
         let (mut hashes, mut stickies) = (Vec::new(), Vec::new());
         let (mut upstream_zones, mut remembering): (HashMap<String, u64>, Vec<(String, String)>) = (HashMap::new(), Vec::new());
         let http = block;
-        for d in block.iter().filter(|d| d.name == "upstream") {
+        for (nth, d) in block.iter().filter(|d| d.name == "upstream").enumerate() {
             self.check(d, HTTP)?;
             let block = d.block.as_deref().unwrap_or_default();
             if self.upstream_names.contains_key(&d.args[0].to_ascii_lowercase()) { return Err(format!("duplicate upstream \"{}\" in {}", d.args[0], d.at)); }
@@ -24,7 +24,7 @@ impl Builder<'_> {
             self.keep(notes);
             let mut plain = plain?;
             if let Some((what, at)) = super::upstream::serverless(&plain, d).filter(|_| self.analysis) {
-                if self.all_read(&[Context::HttpUpstream]) { return Err(format!("{what} in {at}")) }
+                if self.block_read(&[], Context::HttpUpstream, nth) { return Err(format!("{what} in {at}")) }
                 self.note(at, what)
             }
             let (zones, sticky, hash) = (plain.zones.clone(), plain.sticky.clone(), plain.hash.clone());
@@ -145,8 +145,9 @@ impl Builder<'_> {
         self.level(block, HTTP, &mut level)?;
         self.later = Later::of(block);
         self.ssl_on_in_http = ssl::ssl_on(ssl::last_ssl(block));
-        let servers = block.iter().enumerate().filter(|(_, d)| d.name == "server");
-        let servers: Vec<ReadServer> = servers.map(|(i, d)| { self.later.after = i; self.server(d.block.as_deref().unwrap_or_default(), &level, &d.at, &d.end).map(|s| ReadServer { at: d.at.clone(), ..s }) }).collect::<Result<_, _>>().map_err(|e: String| if ssl::is_keyless(&e) { crate::unknown_variable::certificate_error(block, end).unwrap_or(e) } else { e })?;
+        let all_read = self.all_read(&[Context::Http, Context::HttpServer]);
+        let servers = block.iter().enumerate().filter(|(_, d)| d.name == "server").enumerate();
+        let servers: Vec<ReadServer> = servers.map(|(nth, (i, d))| { self.later.after = i; self.server(d.block.as_deref().unwrap_or_default(), &level, &d.at, &d.end, nth).map(|s| ReadServer { at: d.at.clone(), ..s }) }).collect::<Result<_, _>>().map_err(|e: String| if all_read && ssl::is_keyless(&e) { crate::unknown_variable::certificate_error(block, end).unwrap_or(e) } else { e })?;
         self.later = Later::default();
         if let Some(e) = &self.sheet { return Err(e.clone()) }
         let analysis = self.analysis;
