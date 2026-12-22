@@ -272,7 +272,7 @@ pub(crate) mod tests {
     use crate::conf::tests::Literals;
     use crate::config::tests::{Mem, Timed, geo_base};
 
-    struct Holding<'a>(&'a Mem, usize);
+    struct Holding<'a>(&'a dyn crate::config::Files, usize);
 
     impl crate::host::Host for Holding<'_> {
         fn root(&self) -> bool { Literals.root() }
@@ -290,6 +290,20 @@ pub(crate) mod tests {
 
     fn checked(text: &str, files: Vec<(&'static str, &'static str)>) -> Report {
         let files = Mem(files);
+        check(text.as_bytes(), Path::new("/c/t.conf"), &files, &Holding(&files, Literals.cpus()))
+    }
+
+    struct Uploaded(Mem);
+
+    impl crate::config::Files for Uploaded {
+        fn read(&self, path: &Path) -> Result<(Vec<u8>, impl Sized), String> { self.0.read(path) }
+        fn bytes(&self, path: &Path, limit: Option<u64>) -> Result<Vec<u8>, crate::config::Unread> { self.0.bytes(path, limit).map_err(|_| crate::config::Unread::NotGiven) }
+        fn glob(&self, pattern: &Path) -> Option<Vec<std::path::PathBuf>> { self.0.glob(pattern) }
+        fn complete(&self) -> bool { false }
+    }
+
+    pub(crate) fn checked_uploaded(text: &str, files: Vec<(&'static str, &'static str)>) -> Report {
+        let files = Uploaded(Mem(files));
         check(text.as_bytes(), Path::new("/c/t.conf"), &files, &Holding(&files, Literals.cpus()))
     }
 

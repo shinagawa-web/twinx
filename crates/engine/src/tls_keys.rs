@@ -591,6 +591,34 @@ mod tests {
     }
 
     #[test]
+    fn stapling_in_stream_gives_the_warnings_of_http_from_1_27() {
+        let at = |minor: &str, block: &str, body: &str| {
+            let text = format!("events {{ }}\n{block} {{\nserver {{\nlisten 443 ssl;\nssl_certificate a.crt;\nssl_certificate_key a.key;\n{body}\nreturn 200;\n}}\n}}\n");
+            let report = with(NginxVersion::find(minor).ok(), || crate::report::tests::checked_uploaded(&text, vec![("/c/a.crt", RSA_2048), ("/c/a.key", RSA_2048_KEY)]));
+            (report.error.map(|e| e.message), report.warnings.into_iter().map(|w| w.message).collect::<Vec<_>>())
+        };
+        for (body, why) in [
+            ("ssl_stapling on;", Some("issuer certificate not found for certificate")),
+            ("ssl_stapling on; ssl_trusted_certificate a.crt;", Some("no OCSP responder URL in the certificate")),
+            ("ssl_stapling on; ssl_trusted_certificate a.crt; ssl_stapling_responder http://127.0.0.1:0/;", Some("invalid port in OCSP responder \"127.0.0.1:0/\" in the certificate")),
+            ("ssl_stapling on; ssl_trusted_certificate a.crt; ssl_stapling_responder http://127.0.0.1:81/;", None),
+            ("ssl_stapling off; ssl_stapling_responder http://127.0.0.1:0/;", None),
+        ] {
+            let want = (None, why.map(|w| format!("\"ssl_stapling\" ignored, {w} \"/c/a.crt\"")).into_iter().collect());
+            for v in crate::nginx_version::VERSIONS {
+                assert_eq!(at(v.minor, "http", body), want, "{} {body}", v.minor);
+                if with(Some(v), || crate::nginx_version::since("1.27")) {
+                    assert_eq!(at(v.minor, "stream", body), want, "{} {body}", v.minor);
+                } else {
+                    assert_eq!(at(v.minor, "stream", body), (Some("\"ssl_stapling\" directive is not allowed here".into()), Vec::new()), "{} {body}", v.minor);
+                }
+            }
+        }
+        let conflict = "\"ssl_stapling\" is incompatible with \"ssl_certificate_compression\"";
+        assert_eq!(at("1.31", "stream", "ssl_stapling on; ssl_certificate_compression on;"), (Some(conflict.into()), Vec::new()));
+    }
+
+    #[test]
     fn stapling_is_ignored_with_an_invalid_responder_url() {
         let aia = crate::tls_files::certificates(AIA_CERT.as_bytes());
         let ignored = |url: &str| stapling_ignored(&aia, &aia, Some(url));

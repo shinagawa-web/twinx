@@ -1,0 +1,13 @@
+conf = '''
+events { }
+stream {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        ssl_stapling on;
+        ssl_trusted_certificate /certs/cert.pem;
+        return ok;
+    }
+}
+'''
