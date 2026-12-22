@@ -237,11 +237,13 @@ def main(path, kept_path=None, limit=None):
 
     if memory:
         part("Memory")
-        put("Peak memory while clients read slowly, or connections are idle, and how many of them were "
+        put("Memory before the clients, its peak while they read or send slowly or are idle, and "
+            f"{fmt(now.get('after_clients_seconds'))} s after all of them closed their connections; and how many of them were "
             "answered and kept.\n")
-        put_table(["Scenario", "idle MB", "peak MB", "twinx over nginx", "answered"],
+        put_table(["Scenario", "idle MB", "peak MB", "twinx over nginx", "after MB", "twinx over nginx, after", "answered"],
                   [[s["name"], state(s, "idle_rss_mb", 1), pair(s, "peak_rss_mb", 1),
                     change(s, "twinx", "nginx", "peak_rss_mb"),
+                    pair(s, "after_rss_mb", 1), change(s, "twinx", "nginx", "after_rss_mb"),
                     pair(s, "clients_ok") + f" of {fmt(s['servers']['nginx']['median'].get('clients'))}"] for s in memory])
 
     latency = [s for s in now["scenarios"] if s["kind"] in ("beside", "first")]

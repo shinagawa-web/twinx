@@ -44,6 +44,7 @@ from scenarios import (ANY, BACKEND, BACKEND_H2, BACKEND_TLS, BACKEND_VERIFIED, 
 WORK = "/work"
 PORTS = {"nginx": 8080, "twinx": 8082}
 TICK = os.sysconf("SC_CLK_TCK")
+AFTER_CLIENTS = 2
 
 # Both servers get enough connections per worker for 1000 clients plus their
 # upstream connections.
@@ -659,12 +660,16 @@ def held(port, q, seconds, load_cpu):
 
 def first_bytes(port, q, load_cpu, n=40):
     """The time to the first byte, each on a connection of its own."""
-    cmd = ["taskset", "-c", cpu_list(load_cpu), "curl", "-sSk", "--max-time", "10", "-o", "/dev/null",
-           http_version(q), "-w", "%{http_code} %{time_starttransfer}", url(port, q)]
+    request = ["-sSk", "--max-time", "10", "-o", "/dev/null", http_version(q)]
+    cmd = ["taskset", "-c", cpu_list(load_cpu), "curl"]
+    if q.get("resumed"):
+        cmd += request + ["-H", "Connection: close", url(port, q), "--next"]
+    cmd += request + ["-w", "%{http_code} %{time_starttransfer} %header{x-reused}", url(port, q)]
+    reused = ["r"] if q.get("resumed") else []
     times = []
     for _ in range(n):
         out = subprocess.run(cmd, capture_output=True, text=True).stdout.split()
-        if len(out) == 2 and int(out[0]) == q["expect"]["status"]:
+        if len(out) >= 2 and int(out[0]) == q["expect"]["status"] and out[2:] == reused:
             times.append(float(out[1]) * 1000)
     if not times:
         return {"error": "no request was answered as it should be"}
@@ -797,6 +802,8 @@ def main():
         k = kept_nginx.get(q["name"])
         if not k or "not_measured" in k["nginx"] or k.get("definition", definition(q)) != definition(q):
             return None
+        if q["kind"] == "memory" and "after_rss_mb" not in k["nginx"]["median"]:
+            return None
         return k
 
     rounds, seconds, warmup = (1, 2, 1) if args.quick else (5, 3, 1)
@@ -924,7 +931,7 @@ def main():
             return False
         return True
 
-    def measured(name, fn, upstream=None, per_request=True):
+    def measured(name, fn, upstream=None, per_request=True, after=False):
         s = servers[name]
         s.note_workers()
         accepts0 = upstream_accepts(upstream) if upstream else None
@@ -944,6 +951,10 @@ def main():
         if len(sample.rss) > 8:
             # From a quarter of the way to the end.
             r["rss_growth_mb"] = round((sample.rss[-1] - sample.rss[len(sample.rss) // 4]) / 1024, 1)
+        if after and "error" not in r:
+            time.sleep(AFTER_CLIENTS)
+            if s.alive():
+                r["after_rss_mb"] = round(s.usage()[0] / 1024, 1)
         if not check(name):
             r["died"] = True
         return r
@@ -1029,7 +1040,7 @@ def main():
             # A different order each round, so no server is always measured first.
             first = r % len(here) if here else 0
             for name in here[first:] + here[:first]:
-                runs[name].append(measured(name, run, q.get("accepts"), q["kind"] == "load"))
+                runs[name].append(measured(name, run, q.get("accepts"), q["kind"] == "load", q["kind"] == "memory"))
                 if q.get("log"):
                     os.truncate(log_of(name, q), 0)
                 if q["kind"] != "load":
@@ -1073,7 +1084,7 @@ def main():
         "date": time.strftime("%Y-%m-%d", time.gmtime()),
         "machine": {"arch": platform.machine(), "cpu": model, "server_cpus": cpus(mine)[0], "load_cpus": cpus(mine)[1]},
         "nginx": nginx_version,
-        "rounds": rounds, "seconds": seconds,
+        "rounds": rounds, "seconds": seconds, "after_clients_seconds": AFTER_CLIENTS,
         "restarts": restarts,
         "panics": panics,
         "scenarios": scenarios,
