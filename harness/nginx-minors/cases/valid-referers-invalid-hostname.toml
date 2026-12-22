@@ -1,0 +1,9 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        valid_referers a..b;
+    }
+}
+'''
