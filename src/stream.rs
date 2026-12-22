@@ -20,7 +20,7 @@ pub enum Stream {
 #[derive(Debug)]
 pub struct Pipe { pub end: tokio::io::DuplexStream, pub reader: Option<Box<tokio::sync::watch::Receiver<()>>>, pub failed: Option<Failed> }
 
-pub type Failed = std::sync::Arc<std::sync::OnceLock<(Option<i32>, std::io::ErrorKind)>>;
+pub type Failed = std::sync::Arc<std::sync::OnceLock<(Option<i32>, std::io::ErrorKind, Option<crate::fastcgi::Invalid>)>>;
 
 impl From<tokio::io::DuplexStream> for Pipe {
     fn from(end: tokio::io::DuplexStream) -> Pipe {
@@ -33,8 +33,9 @@ impl Pipe {
         let before = buf.filled().len();
         match Pin::new(&mut self.end).poll_read(cx, buf) {
             Poll::Ready(Ok(())) if buf.filled().len() == before && buf.remaining() > 0 => match self.failed.as_ref().and_then(|f| f.get()) {
-                Some((Some(code), _)) => Poll::Ready(Err(std::io::Error::from_raw_os_error(*code))),
-                Some((None, kind)) => Poll::Ready(Err((*kind).into())),
+                Some((_, kind, Some(why))) => Poll::Ready(Err(std::io::Error::new(*kind, why.clone()))),
+                Some((Some(code), ..)) => Poll::Ready(Err(std::io::Error::from_raw_os_error(*code))),
+                Some((None, kind, None)) => Poll::Ready(Err((*kind).into())),
                 None => Poll::Ready(Ok(())),
             },
             read => read,

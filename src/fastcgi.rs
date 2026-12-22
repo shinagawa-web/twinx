@@ -38,7 +38,37 @@ pub fn stdin(body: &[u8], ended: bool, out: &mut Vec<u8>) {
     if ended { record(STDIN, &[], out) }
 }
 
-pub fn next(buf: &[u8]) -> Option<(u8, std::ops::Range<usize>, usize)> {
+pub type Record = (u8, std::ops::Range<usize>, usize);
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Invalid(pub String);
+
+impl std::fmt::Display for Invalid {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str(&self.0) }
+}
+
+impl std::error::Error for Invalid {}
+
+impl Invalid {
+    pub fn is(e: &std::io::Error) -> bool { e.get_ref().is_some_and(|e| e.is::<Invalid>()) }
+}
+
+pub fn next(buf: &[u8]) -> Result<Option<Record>, Invalid> {
+    let why = match *buf {
+        [version, ..] if version != 1 => format!("unsupported FastCGI protocol version: {version}"),
+        [_, kind, ..] if !matches!(kind, STDOUT | STDERR | END_REQUEST) => format!("invalid FastCGI record type: {kind}"),
+        [_, _, high, ..] if high != 0 => format!("unexpected FastCGI request id high byte: {high}"),
+        [_, _, _, low, ..] if low != 1 => format!("unexpected FastCGI request id low byte: {low}"),
+        _ => return Ok(whole(buf)),
+    };
+    Err(Invalid(format!("upstream sent {why}")))
+}
+
+pub fn filled(at: usize, (first, size): (usize, usize)) -> usize {
+    if at < first { first } else { at + size - (at - first) % size }
+}
+
+pub(crate) fn whole(buf: &[u8]) -> Option<Record> {
     let len = usize::from(u16::from_be_bytes([*buf.get(4)?, *buf.get(5)?]));
     let total = 8 + len + usize::from(*buf.get(6)?);
     (buf.len() >= total).then_some((buf[1], 8..8 + len, total))
@@ -84,15 +114,40 @@ mod tests {
     #[test]
     fn records_are_padded_to_eight() {
         let req = request(&[("HTTP_HOST".into(), b"localhost".to_vec())], b"abc", (false, true));
-        let (kind, content, total) = next(&req).unwrap();
+        let (kind, content, total) = whole(&req).unwrap();
         assert_eq!((kind, &req[content], total), (BEGIN_REQUEST, &[0, 1, 0, 0, 0, 0, 0, 0][..], 16));
-        let (kind, content, total) = next(&req[16..]).unwrap();
+        let (kind, content, total) = whole(&req[16..]).unwrap();
         assert_eq!((kind, &req[16..][content]), (PARAMS, &b"\x09\x09HTTP_HOSTlocalhost"[..]));
         assert_eq!(total, 8 + 20 + 4);
         assert_eq!(req.len() % 8, 0);
         assert_eq!(&req[req.len() - 8..], &[1, STDIN, 0, 1, 0, 0, 0, 0]);
-        assert!(next(&req[..10]).is_none());
-        assert!(next(&req[..3]).is_none());
+        assert!(whole(&req[..10]).is_none());
+        assert!(whole(&req[..3]).is_none());
+    }
+
+    #[test]
+    fn invalid_record_headers_are_refused_at_their_first_wrong_byte() {
+        let refused = |buf: &[u8], why: &str| assert_eq!(next(buf), Err(Invalid(format!("upstream sent {why}"))), "{buf:?}");
+        refused(b"H", "unsupported FastCGI protocol version: 72");
+        refused(b"HTTP/1.1 200 OK\r\n", "unsupported FastCGI protocol version: 72");
+        refused(&[2, STDOUT, 0, 1, 0, 0, 0, 0], "unsupported FastCGI protocol version: 2");
+        refused(&[1, 9], "invalid FastCGI record type: 9");
+        refused(&[1, BEGIN_REQUEST, 0, 1, 0, 0, 0, 0], "invalid FastCGI record type: 1");
+        refused(&[1, STDOUT, 1], "unexpected FastCGI request id high byte: 1");
+        refused(&[1, STDOUT, 2, 1], "unexpected FastCGI request id high byte: 2");
+        refused(&[1, STDOUT, 0, 2], "unexpected FastCGI request id low byte: 2");
+        refused(&[1, STDOUT, 0, 0], "unexpected FastCGI request id low byte: 0");
+        for kind in [STDOUT, STDERR, END_REQUEST] {
+            let mut good = Vec::new();
+            record(kind, b"abc", &mut good);
+            assert_eq!(next(&good), Ok(Some((kind, 8..11, 16))));
+            for n in 0..good.len() { assert_eq!(next(&good[..n]), Ok(None), "{n}"); }
+        }
+    }
+
+    #[test]
+    fn the_buffer_that_holds_a_byte_is_full_at_its_end() {
+        assert_eq!([0, 99, 100, 129, 130, 131].map(|at| filled(at, (100, 30))), [100, 100, 130, 130, 160, 160]);
     }
 
     #[test]
