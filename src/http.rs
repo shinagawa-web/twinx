@@ -11056,7 +11056,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(refused("http { server { set $uri x; } }"), "the duplicate \"uri\" variable in t:1");
         assert_eq!(refused("http { server { set $proxy_host x; } }"), "\"set\" of the \"$proxy_host\" variable is not implemented by twinx in t:1");
         assert_eq!(refused("http { server { if $a { } } }"), "invalid condition \"$a\" in t:1");
-        assert_eq!(refused("http { server { if ($arg_a <> b) { } } }"), "invalid condition \"($arg_a\" in t:1");
+        assert_eq!(refused("http { server { if ($arg_a <> b) { } } }"), "unexpected \"<>\" in condition in t:1");
         assert_eq!(refused("http { server { if ($arg_a ~ a( ) { } } }").split(" in t").next().unwrap(), "pcre2_compile() failed: missing closing parenthesis in \"a(\"");
         assert_eq!(refused("http { server { location / { if ($arg_a) { listen 80; } } } }"), "\"listen\" directive is not allowed here in t:1");
     }

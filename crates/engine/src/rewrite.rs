@@ -48,20 +48,31 @@ pub fn ret(names: &Names, args: &[String]) -> Result<(u16, Template), String> {
 }
 
 pub fn condition(names: &Names, args: &[String]) -> Result<Condition, String> {
-    let invalid = format!("invalid condition \"{}\"", args[0]);
+    let invalid = |word: &str| format!("invalid condition \"{word}\"");
     let mut words: Vec<&str> = args.iter().map(String::as_str).collect();
     let last = words.len() - 1;
-    words[0] = words[0].strip_prefix('(').ok_or(invalid.clone())?;
-    words[last] = words[last].strip_suffix(')').ok_or(invalid.clone())?;
-    let (open, close) = (words[0].is_empty(), last > 0 && words[last].is_empty());
-    match words[usize::from(open)..words.len() - usize::from(close)] {
-        [var] if var.starts_with('$') => Ok(Condition::Var(Template::parse_in(names, var)?)),
-        [var, op @ ("=" | "!="), value] if var.starts_with('$') => Ok(Condition::Equal(Template::parse_in(names, var)?, Template::parse_in(names, value)?, op == "!=")),
-        [var, op @ ("~" | "~*" | "!~" | "!~*"), re] if var.starts_with('$') => {
-            let regex = Regex::new(re, op.ends_with('*'))?;
-            Ok(Condition::Match(Template::parse_in(names, var)?, regex, op.starts_with('!')))
+    let inner = words[0].strip_prefix('(').ok_or_else(|| invalid(words[0]))?;
+    let first = usize::from(inner.is_empty());
+    if first == 0 { words[0] = inner; }
+    let inner = words[last].strip_suffix(')').ok_or_else(|| invalid(words[last]))?;
+    if inner.is_empty() { words.pop(); } else { words[last] = inner; }
+    match *words.get(first..).unwrap_or_default() {
+        [] => Err(invalid(")")),
+        [var] if var.len() > 1 && var.starts_with('$') => Ok(Condition::Var(Template::parse_in(names, var)?)),
+        [var, op, value] if var.len() > 1 && var.starts_with('$') => match op {
+            "=" | "!=" => Ok(Condition::Equal(Template::parse_in(names, var)?, Template::parse_in(names, value)?, op == "!=")),
+            "~" | "~*" | "!~" | "!~*" => {
+                let regex = Regex::new(value, op.ends_with('*'))?;
+                Ok(Condition::Match(Template::parse_in(names, var)?, regex, op.starts_with('!')))
+            }
+            _ => Err(format!("unexpected \"{op}\" in condition")),
+        },
+        [op, path] if op.strip_prefix('!').unwrap_or(op).strip_prefix('-').is_some_and(|o| o.len() == 1) => {
+            let path = Template::parse_in(names, path)?;
+            let test = op.chars().last().filter(|c| "fdex".contains(*c)).ok_or_else(|| invalid(op))?;
+            Ok(Condition::File(path, test, op.starts_with('!')))
         }
-        [op @ ("-f" | "-d" | "-e" | "-x" | "!-f" | "!-d" | "!-e" | "!-x"), path] => Ok(Condition::File(Template::parse_in(names, path)?, op.chars().last().unwrap_or_default(), op.starts_with('!'))), _ => Err(invalid),
+        [word, ..] => Err(invalid(word)),
     }
 }
 
@@ -92,5 +103,33 @@ mod tests {
             assert!(matches!(condition(&Default::default(), &args), Ok(Condition::Equal(_, v, _)) if v.0.iter().map(|p| match p { Part::Text(t) => t.as_str(), _ => "?" }).collect::<String>() == value), "{args:?}");
         }
         assert!(condition(&Default::default(), &["($arg_a".to_string(), "=)".to_string()]).is_err());
+    }
+
+    #[test]
+    fn refused_conditions_name_the_word_of_nginx() {
+        for (args, message) in [
+            (&["($uri", "foo", "a)"][..], "unexpected \"foo\" in condition"),
+            (&["(uri)"][..], "invalid condition \"uri\""),
+            (&["()"][..], "invalid condition \")\""),
+            (&["(", ")"][..], "invalid condition \")\""),
+            (&["("][..], "invalid condition \"(\""),
+            (&["(uri"][..], "invalid condition \"uri\""),
+            (&["$uri"][..], "invalid condition \"$uri\""),
+            (&["$uri)"][..], "invalid condition \"$uri)\""),
+            (&[""][..], "invalid condition \"\""),
+            (&["($uri", "=", "a"][..], "invalid condition \"a\""),
+            (&["($uri", "=", "a", "b)"][..], "invalid condition \"$uri\""),
+            (&["($uri", "=)"][..], "invalid condition \"$uri\""),
+            (&["(", "$uri", "=", ")"][..], "invalid condition \"$uri\""),
+            (&["(-x)"][..], "invalid condition \"-x\""),
+            (&["(-q", "/a)"][..], "invalid condition \"-q\""),
+            (&["(!-q", "/a)"][..], "invalid condition \"!-q\""),
+            (&["(-f", "/a", "/b)"][..], "invalid condition \"-f\""),
+            (&["(-q", "$)"][..], "invalid variable name"),
+            (&["($)"][..], "invalid condition \"$\""),
+        ] {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            assert_eq!(condition(&Default::default(), &args).unwrap_err(), message, "{args:?}");
+        }
     }
 }
