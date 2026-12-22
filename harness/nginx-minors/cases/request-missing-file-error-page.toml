@@ -1,0 +1,117 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        root /srv/www;
+        error_page 403 =200 /forbidden;
+        error_page 404 =200 @missing;
+        location /plain/ {
+            error_page 497 /none;
+        }
+        location /uri/ {
+            error_page 404 =200 /page?c=1;
+        }
+        location /keep/ {
+            error_page 404 /page;
+        }
+        location /url/ {
+            error_page 404 =410 /page;
+            error_page 403 http://localhost:8080/page;
+        }
+        location /again/ {
+            error_page 404 /again/none;
+        }
+        location /alias/ {
+            alias /srv/www/plain/;
+        }
+        location /break/ {
+            rewrite ^/break/(.*)$ /plain/$1 break;
+        }
+        location /auto/ {
+            autoindex on;
+        }
+        location = /forbidden {
+            return 200 "forbidden $uri $request_uri";
+        }
+        location = /page {
+            return 200 "page $uri $args $request_method";
+        }
+        location @missing {
+            return 200 "missing $uri $args";
+        }
+        location / {
+        }
+    }
+}
+'''
+
+[docroot]
+"/srv/www/file" = "file"
+"/srv/www/plain/" = ""
+"/srv/www/auto/" = ""
+"/srv/www/url/" = ""
+
+[[request]]
+path = "/none"
+
+[[request]]
+path = "/none?q=1"
+method = "POST"
+
+[[request]]
+path = "/none/"
+
+[[request]]
+path = "/file/none"
+
+[[request]]
+path = "/file/"
+
+[[request]]
+path = "/plain/"
+
+[[request]]
+path = "/plain/"
+method = "POST"
+
+[[request]]
+path = "/plain/none"
+
+[[request]]
+path = "/uri/none?q=1"
+
+[[request]]
+path = "/uri/none"
+method = "POST"
+
+[[request]]
+path = "/keep/none"
+
+[[request]]
+path = "/url/none"
+
+[[request]]
+path = "/url/"
+
+[[request]]
+path = "/again/none"
+
+[[request]]
+path = "/alias/"
+
+[[request]]
+path = "/alias/none"
+
+[[request]]
+path = "/break/"
+
+[[request]]
+path = "/break/none"
+
+[[request]]
+path = "/auto/"
+method = "POST"
+
+[[request]]
+path = "/auto/none/"

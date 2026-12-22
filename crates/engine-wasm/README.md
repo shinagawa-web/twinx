@@ -84,6 +84,8 @@ const answer = explain(files, "nginx.conf", { scheme: "http", host: "example.com
 
 The location is the last one the request reaches after rewrites and internal redirects. `explain` follows `error_page` to a URI, a named location or a URL, more than once only with `recursive_error_pages on`, and does not check the size of the request.
 
+The request can carry `files`, the list of every file and directory on the server, a directory with `/` at its end. With it, a missing file is answered with 404, and a directory without an index file and without `autoindex on` with 403, and `error_page` applies to both. Without it, or where an access rule or `gzip_static`, `mp4` or `flv` may decide, `status` in `answer` is `null`.
+
 ### A connection to a `stream` server
 
 With the scheme `stream`, `explain` says which server of the `stream` block takes a connection.

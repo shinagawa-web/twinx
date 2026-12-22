@@ -1,6 +1,7 @@
 use crate::backtrack::Steps;
 use crate::conf::kind::Kind;
 use crate::conf::{LevelOf, Match, ServerOf};
+use crate::index::Target;
 use crate::location::{ErrorPageTarget, Fallback, error_page_for, error_page_status, error_page_target};
 use crate::pattern::Failed;
 use crate::route;
@@ -262,7 +263,11 @@ fn search<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, s
                         if redirected(server, env, steps, out, going, (format!("index -> {target}"), uri, target)) { return }
                         continue
                     }
-                    None => Answer::Location(found),
+                    Some(Indexed::Missing(code, said)) if !going.explained => {
+                        out.steps.push(Step::Said(said));
+                        Answer::Status(code)
+                    }
+                    _ => Answer::Location(found),
                 },
             },
         };
@@ -316,23 +321,36 @@ enum Tried {
 
 enum Indexed {
     Uri(String),
+    Missing(u16, String),
     Rewritten,
 }
 
 fn indexed<K: Kind>(level: &LevelOf<K>, env: &impl Env, valid: bool) -> Option<Indexed> {
     let Value::Known(method) = env.value(&Var::RequestMethod) else { return None };
     let (method, uri) = (text(&method), env.uri());
-    if !crate::index::handled(level, &method, &uri) { return None }
+    let ends = crate::index::ends_static(level, &method, &uri);
     let known = |t: &Template| crate::script::render(t, env).known().map(str::to_string);
-    let absolute = level.index.first().is_some_and(|t| matches!(t.0.first(), Some(Part::Text(s)) if s.starts_with('/')) && t.0.len() == 1);
-    if level.alias.is_some() && !valid && !absolute { return Some(Indexed::Rewritten) }
-    let dir = match (&level.alias, level.alias_len) {
+    let path = match (&level.alias, level.alias_len) {
         (Some(alias), Some(n)) => Some(format!("{}{}", alias.display(), uri.get(n..).unwrap_or_default())),
         (Some(alias), None) => level.alias_vars.as_ref().map_or_else(|| Some(alias.display().to_string()), known),
         (None, _) => level.root_vars.as_ref().map_or_else(|| Some(level.root.display().to_string()), known).map(|root| format!("{root}{uri}")),
     };
-    let ask = |name: &str, op: char| env.tested(&format!("{}{name}", dir.as_ref()?), op);
-    crate::index::target(level.index.iter().map(known), &uri, |name| ask(name, 'e'), || ask("", 'd')).map(Indexed::Uri)
+    let ask = |name: &str, op: char| env.tested(&format!("{}{name}", path.as_ref()?), op);
+    let missing = |code: u16, what: &str| Some(Indexed::Missing(code, format!("{what} {} status={code}", path.as_ref()?))).filter(|_| ends);
+    if !uri.ends_with('/') {
+        if !ends { return None }
+        if level.alias.is_some() && !valid { return env.tested("/", 'e').map(|_| Indexed::Rewritten) }
+        return if ask("", 'e')? { None } else { missing(404, "no file") }
+    }
+    if !crate::index::handled(level, &method, &uri) { return None }
+    let absolute = level.index.first().is_some_and(|t| matches!(t.0.first(), Some(Part::Text(s)) if s.starts_with('/')) && t.0.len() == 1);
+    if level.alias.is_some() && !valid && !absolute { return Some(Indexed::Rewritten) }
+    match crate::index::target(level.index.iter().map(known), &uri, |name| ask(name, 'e'), || ask("", 'd'))? {
+        Target::Uri(uri) => Some(Indexed::Uri(uri)),
+        Target::NoDirectory => missing(404, "no directory"),
+        Target::NoIndex if level.autoindex && method != "POST" => None,
+        Target::NoIndex => missing(403, "no index in"),
+    }
 }
 
 fn tried<K: Kind>(level: &LevelOf<K>, env: &mut impl Env, going: &mut Going, steps: &Steps, said: &mut Vec<Step>) -> Option<Tried> {
@@ -576,6 +594,43 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_file_is_404_and_a_directory_without_an_index_403() {
+        let conf = config("root /r; location / { } location /al/ { alias /s/; } location /auto/ { autoindex on; } location /br/ { rewrite ^/br/(.*)$ /d/$1 break; } location /mv/ { alias /s/; rewrite ^ /d/x break; }");
+        let files = [("/", true), ("/r/", true), ("/r/a", false), ("/r/d/", true), ("/r/auto/", true), ("/s/", true), ("/s/b", false)];
+        for (method, uri, answer) in [
+            ("GET", "/a", "location /"), ("GET", "/no", "status 404"), ("HEAD", "/no", "status 404"), ("POST", "/no", "status 404"), ("GET", "/a/no", "status 404"), ("PUT", "/no", "location /"),
+            ("GET", "/d/", "status 403"), ("POST", "/d/", "status 403"), ("GET", "/no/", "status 404"), ("GET", "/a/", "status 404"), ("GET", "/d", "location /"),
+            ("GET", "/al/b", "location /al/"), ("GET", "/al/no", "status 404"), ("GET", "/al/", "status 403"),
+            ("GET", "/auto/", "location /auto/"), ("POST", "/auto/", "status 403"), ("GET", "/auto/no/", "status 404"),
+            ("GET", "/br/no", "status 404"), ("GET", "/br/", "status 403"), ("GET", "/mv/b", "status 500"),
+        ] {
+            assert_eq!(followed_by(method, &conf, uri, Some(&files)).0, answer, "{method} {uri}");
+            if uri != "/br/" { assert!(followed_by(method, &conf, uri, None).0.starts_with("location "), "{method} {uri}") }
+        }
+        assert_eq!(followed_by("GET", &conf, "/no", Some(&files)).1, ["location /", "no file /r/no status=404"]);
+        assert_eq!(followed_by("GET", &conf, "/d/", Some(&files)).1, ["location /", "no index in /r/d/ status=403"]);
+        assert_eq!(followed_by("GET", &conf, "/no/", Some(&files)).1, ["location /", "no directory /r/no/ status=404"]);
+    }
+
+    #[test]
+    fn a_missing_file_is_not_answered_when_another_handler_or_an_access_rule_may_answer() {
+        for inner in ["proxy_pass http://127.0.0.1:81;", "fastcgi_pass 127.0.0.1:81;", "memcached_pass 127.0.0.1:81;", "stub_status;", "empty_gif;", "flv;", "mp4;", "gzip_static on;", "deny all;", "auth_basic a; auth_basic_user_file f;", "root /$request_id;"] {
+            assert_eq!(followed_with(&format!("location = /no {{ {inner} }}"), "/no", Some(&[("/", true)])).0, "location /no", "{inner}");
+        }
+        assert_eq!(followed_with("location / { random_index on; }", "/no/", Some(&[("/", true)])).0, "location /");
+        assert_eq!(followed_with("location / { random_index on; }", "/no", Some(&[("/", true)])).0, "status 404");
+    }
+
+    #[test]
+    fn the_error_page_of_a_missing_file_is_followed() {
+        let conf = "root /r; error_page 404 /e; error_page 403 =200 @f; location / { } location /e { return 200 e; } location @f { return 200 f; } location /own/ { error_page 404 /none; }";
+        let files: &[(&str, bool)] = &[("/", true), ("/r/", true), ("/r/d/", true)];
+        assert_eq!(followed_with(conf, "/no", Some(files)).0, "return 200 e as 404");
+        assert_eq!(followed_with(conf, "/d/", Some(files)).0, "return 200 f as 200");
+        assert_eq!(followed_with(conf, "/own/no", Some(files)).0, "status 404");
+    }
+
+    #[test]
     fn the_steps_end_with_what_answers_500() {
         let last = |conf: &str, uri: &str| { let (answer, steps, _) = followed_with(conf, uri, Some(&[("/", true)])); (answer, steps.last().cloned().unwrap()) };
         let cycles = ("status 500".to_string(), "rewrite cycles status=500".to_string());
@@ -655,7 +710,7 @@ mod tests {
         assert_eq!(steps[2..], ["try_files t:3 /none @n -> @n (fallback)", "location @n", "return t:3 200 /b/x:q=1:kept:x"]);
         assert!(env.internal);
         let (answer, steps, _) = followed_with("location / { try_files /none @n; } location @n { }", "/x", Some(&[]));
-        assert_eq!((answer.as_str(), steps.last().map(String::as_str)), ("location @n", Some("location @n")));
+        assert_eq!((answer.as_str(), steps.last().map(String::as_str)), ("status 404", Some("no file /p/html/x status=404")));
         let (answer, _, _) = followed_with("location / { try_files /none @n; } location @n { rewrite ^ /i/ last; } location /i/ { internal; return 200 $uri; }", "/x", Some(&[]));
         assert_eq!(answer, "return 200 /i/");
     }
@@ -724,8 +779,8 @@ mod tests {
         assert_eq!(answer, "return 200 /i/b.html:q=1:/i/b.html:/i/?q=1");
         assert_eq!(steps[..3], ["location /i/", "index -> /i/b.html?q=1", "location ~ \\.html$"].map(|s| s.replace("~ \\.html$", &config(server).servers[0].locations[1].path)));
         assert_eq!(followed_with(server, "/abs/", Some(files)).0, "return 200 /x.html::/x.html:/abs/");
-        assert_eq!(followed_with(server, "/i/none/", Some(files)).0, "location /i/");
-        assert_eq!(followed_with(server, "/abs/none/", Some(files)).0, "location /abs/");
+        assert_eq!(followed_with(server, "/i/none/", Some(files)).0, "status 404");
+        assert_eq!(followed_with(server, "/abs/none/", Some(files)).0, "status 404");
         assert_eq!(followed(server, "/i/").0, "location /i/");
         assert_eq!(followed("index /x; location = /x { return 200 x; } location / { }", "/").0, "return 200 x");
     }
