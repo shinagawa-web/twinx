@@ -49,7 +49,44 @@ pub fn refusal_noting(block: &[Directive], ctx: Context, server: Server, warning
         }
         add_missing(warnings, read_warnings);
     }
+    if let Some((host, prefix)) = server.filter(|_| ctx == Context::Main) && let Some((i, error)) = &first && !block[*i].end.is_empty() {
+        if let Some((earlier, read_warnings)) = closed_refusal(&block[..=*i], Some(error.as_str()).filter(|_| !ends_refused(block, *i)), host, prefix) {
+            *warnings = read_warnings;
+            return Some(earlier);
+        }
+    }
     first.map(|(_, error)| error)
+}
+
+fn ends_refused(main: &[Directive], i: usize) -> bool {
+    refusal_in(&main[..=i], Context::Main, main, &mut Vec::new(), None, &mut Vec::new()).is_none()
+}
+
+fn closed_refusal(main: &[Directive], first: Option<&str>, host: &dyn Host, prefix: &Path) -> Option<(String, Vec<String>)> {
+    let (last, before) = main.split_last().filter(|(last, _)| last.block.is_some())?;
+    let main: Vec<Directive> = match first {
+        Some(first) => up_to(main, first.rsplit_once(" in ")?.1).0.iter().map(closed).collect(),
+        None => before.iter().cloned().chain([Directive { end: OPEN.into(), ..last.clone() }]).collect(),
+    };
+    let (error, mut read) = read_declaring(&main, host, prefix)?;
+    let error = error.filter(|e| on_own_line(&main, e))?;
+    read.retain(|w| !w.ends_with(OPEN));
+    let mut warnings = Vec::new();
+    if let Some((_, at)) = error.rsplit_once(" in ") { refusal_in(&up_to(&main, at).0, Context::Main, &main, &mut Vec::new(), None, &mut warnings); }
+    add_missing(&mut warnings, read);
+    Some((error, warnings))
+}
+
+fn read_declaring(main: &[Directive], host: &dyn Host, prefix: &Path) -> Option<(Option<String>, Vec<String>)> {
+    let mut main = main.to_vec();
+    let mut declared = std::collections::BTreeSet::new();
+    loop {
+        let read = read_refusal(&main, host, prefix)?;
+        let unknown = read.0.as_deref().and_then(|e| e.strip_prefix("unknown \"")?.strip_suffix("\" variable")).map(str::to_string);
+        let Some(name) = unknown.filter(|n| declared.len() < 64 && declared.insert(n.clone())) else { return Some(read) };
+        let Some(block) = main.last_mut().filter(|d| d.name == "http" || d.name == "stream").and_then(|d| d.block.as_mut()) else { return Some(read) };
+        block.push(Directive { name: "geo".into(), args: vec![format!("${name}")], block: Some(Vec::new()), at: OPEN.into(), end: OPEN.into() });
+    }
 }
 
 fn add_missing(warnings: &mut Vec<String>, read: Vec<String>) {
@@ -64,8 +101,11 @@ fn placed(warning: &str) -> bool {
 const OPEN: &str = "the end of an open block";
 
 fn closed(d: &Directive) -> Directive {
-    let block = d.block.as_ref().map(|b| b.iter().map(closed).collect());
-    let end = if block.is_some() && d.end.is_empty() { OPEN.into() } else { d.end.clone() };
+    let open = d.block.is_some() && d.end.is_empty();
+    let unserved = open && d.name == "upstream" && !inside(d).iter().any(|s| s.name == "server");
+    let server = unserved.then(|| Directive { name: "server".into(), args: vec!["127.0.0.1:1".into()], block: None, at: OPEN.into(), end: OPEN.into() });
+    let block = d.block.as_ref().map(|b| b.iter().map(closed).chain(server).collect());
+    let end = if open { OPEN.into() } else { d.end.clone() };
     Directive { block, end, ..d.clone() }
 }
 
@@ -87,7 +127,7 @@ fn open_refusal(main: &[Directive], first: Option<&str>, host: &dyn Host, prefix
     main.last().filter(|d| d.block.is_some() && d.end.is_empty())?;
     let read = first.and_then(|e| e.rsplit_once(" in ")).map_or_else(|| main.to_vec(), |(_, at)| up_to(main, at).0);
     let main: Vec<Directive> = read.iter().map(closed).collect();
-    let (error, mut warnings) = read_refusal(&main, host, prefix)?;
+    let (error, mut warnings) = read_declaring(&main, host, prefix)?;
     warnings.retain(|w| !w.ends_with(OPEN));
     let error = error.filter(|e| on_own_line(&main, e));
     if error.is_none() {
@@ -100,6 +140,7 @@ fn open_refusal(main: &[Directive], first: Option<&str>, host: &dyn Host, prefix
 
 fn on_own_line(main: &[Directive], error: &str) -> bool {
     const AT_END: [&str; 10] = ["\"ssl_protocols\" must enable TLSv1.3 for the ", "no \"ssl_certificate\" is defined for ", "no \"ssl_certificate_key\" is defined for ", "no servers in upstream", "resolving names at run time requires upstream", "duplicate location \"", "no handler for server", "unknown mail protocol for server", "no \"auth_http\" is defined for server", "no resolver defined to resolve names at run time"];
+    if error.starts_with("could not build map_hash, ") { return !main.iter().any(|d| holds(d, &|d| d.name == "map" && d.end == OPEN)) }
     let Some((message, at)) = error.rsplit_once(" in ") else { return false };
     if at == OPEN || AT_END.iter().any(|m| message.starts_with(m)) { return false }
     let looked_up = message.starts_with("host not found in upstream \"") || message.starts_with("no port in upstream \"");
@@ -158,8 +199,15 @@ fn unknown_in_http(main: &[Directive], server: Server) -> Option<(String, Vec<St
     main.iter().any(|d| d.name == "http" && holds(d, &|d| d.at == at)).then_some((first, warnings))
 }
 
+fn before_unknown_variable(main: &[Directive], server: Server) -> Option<(String, Vec<String>)> {
+    let (host, prefix) = server?;
+    let (i, _) = refusal_in(main, Context::Main, main, &mut Vec::new(), Some(server), &mut Vec::new())?;
+    if !ends_refused(main, i) { return None }
+    closed_refusal(&main[..=i], None, host, prefix)
+}
+
 pub fn before_later(main: &[Directive], error: &str, server: Server) -> Option<(String, Vec<String>)> {
-    if error.starts_with("unknown \"") && error.ends_with("\" variable") { return unknown_in_http(main, server) }
+    if error.starts_with("unknown \"") && error.ends_with("\" variable") { return unknown_in_http(main, server).or_else(|| before_unknown_variable(main, server)) }
     let (message, at) = error.rsplit_once(" in ")?;
     let position = |found: &dyn Fn(&Directive) -> bool| main.iter().position(|d| holds(d, found));
     let named = |d: &Directive| d.at == at && message.contains(&format!("\"{}\"", d.name));
@@ -648,6 +696,35 @@ mod tests {
                 let error = crate::report::tests::checked_at(v.minor, &format!("events {{ }}\nhttp {{\naio threads=p;\n}}\n{later}\n")).error;
                 assert_eq!(error.map(|e| e.to_string().replace("/c/t.conf:", "t:")).as_deref(), Some(want), "{} {later}", v.minor);
             }
+        }
+    }
+
+    #[test]
+    fn an_error_at_its_own_line_comes_before_one_at_the_end_of_the_same_block() {
+        let key = "e".repeat(62);
+        let map = format!("map_hash_bucket_size 32;\nmap $host $x {{\n{key} 1;\n}}");
+        let hash = "could not build map_hash, you should increase map_hash_bucket_size: 64";
+        let buffers = "server {\nlisten 8080;\nproxy_buffer_size 64k;\nproxy_buffers 2 4k;\n}";
+        for v in crate::nginx_version::VERSIONS {
+            let said = |text: &str| crate::report::tests::checked_at(v.minor, &format!("events {{ }}\n{text}")).error.map(|e| e.to_string().replace("/c/t.conf:", "t:"));
+            for (block, want) in [
+                ("http {\nserver { listen 8080; return 200 $nosuch; }\ngeo $ $net { default no; }\n}".to_string(), "invalid variable name \"$\" in t:4"),
+                ("http {\nserver {\nlisten 8080;\nreturn 200 $nosuch;\nif ($) { }\n}\n}".into(), "invalid condition \"$\" in t:6"),
+                ("stream {\nlog_format f $nosuch;\nserver {\nlisten 9000;\nreturn a;\naccess_log /tmp/a.log f buffer=0;\n}\n}".into(), "invalid buffer size \"0\" in t:7"),
+                (format!("http {{\n{buffers}\n{map}\n}}"), hash),
+                (format!("http {{\n{map}\nif_modified_since bad;\n}}"), hash),
+                (format!("stream {{\nlog_format f $nosuch;\n{}\nserver {{ listen 9000; return a; }}\n}}", map.replace("$host", "$remote_addr")), hash),
+            ] {
+                for later in ["", "nosuch 1;", "}", "error_log \"a;"] {
+                    assert_eq!(said(&format!("{block}\n{later}\n")).as_deref(), Some(want), "{} {block} {later}", v.minor);
+                }
+            }
+            assert_eq!(said(&format!("http {{\n{map}\nroot }}\n")).as_deref(), Some(hash), "{}", v.minor);
+            assert_eq!(said(&format!("http {{\nmap_hash_bucket_size 32;\nmap $host $x {{\n{key} 1;\nroot }}\n")).as_deref(), Some("unexpected \"}\" in t:6"), "{}", v.minor);
+            let learn = "http {\nupstream b {\nsticky learn create=$upstream_cookie_s lookup=$cookie_s;\nroot }\n";
+            let want = if crate::nginx_version::with(Some(v), || nginx_has("sticky")) { "\"sticky\" directive \"zone\" parameter is not specified in t:4" } else { "unknown directive \"sticky\" in t:4" };
+            assert_eq!(said(learn).as_deref(), Some(want), "{}", v.minor);
+            assert_eq!(said("http {\nupstream b {\nleast_conn;\nroot }\n").as_deref(), Some("unexpected \"}\" in t:5"), "{}", v.minor);
         }
     }
 

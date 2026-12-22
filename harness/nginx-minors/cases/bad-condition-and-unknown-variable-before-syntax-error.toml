@@ -1,0 +1,12 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        server_name a/b;
+        return 200 $no_such_variable;
+        if ($) { }
+    }
+}
+}
+'''
