@@ -62,7 +62,7 @@ pub fn first(main: &[Directive], error: Option<&str>, all_read: bool) -> Option<
     let directive = directive.filter(|&i| before(i)).and_then(|i| Some((i, format!("{} in {}", read[i].refusal?.text(read[i].name), read[i].at))));
     let (at, found) = directive.into_iter().chain(variable).min_by_key(|&(i, _)| i)?;
     let mut warnings = Vec::new();
-    refusal_noting(main, Context::Main, &mut warnings);
+    refusal_noting(main, Context::Main, None, &mut warnings);
     warnings.retain(|w| position(&read, w).is_some_and(|i| i < at));
     Some((found, warnings))
 }

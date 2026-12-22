@@ -1,7 +1,11 @@
+use std::path::Path;
+
+use crate::conf::cache::{place_default, written_paths};
 use crate::conf::merge::{core_merge_error, merge_error};
 use crate::conf::same_locations;
 use crate::config::{Directive, Notes};
 use crate::directive_checks::{NOT_BUILT, Refusal, nginx_command, nginx_has, nginx_named, nginx_refusal, nginx_takes};
+use crate::host::Host;
 use crate::nginx_directives::Args;
 use crate::directive_notes::{not_implemented, unimplemented_note};
 use crate::nginx_directives::Context;
@@ -21,16 +25,18 @@ pub fn check(main: &[Directive]) -> Checked {
     Checked { error, notes: notes.into_vec().into_iter().map(|n| (n.at, n.what)).collect() }
 }
 
+pub type Server<'a> = Option<(&'a dyn Host, &'a Path)>;
+
 pub fn first_refusal(block: &[Directive], ctx: Context) -> Option<String> {
-    refusal_noting(block, ctx, &mut Vec::new())
+    refusal_noting(block, ctx, None, &mut Vec::new())
 }
 
-pub fn refusal_noting(block: &[Directive], ctx: Context, warnings: &mut Vec<String>) -> Option<String> {
-    refusal_in(block, ctx, block, &mut Vec::new(), true, warnings)
+pub fn refusal_noting(block: &[Directive], ctx: Context, server: Server, warnings: &mut Vec<String>) -> Option<String> {
+    refusal_in(block, ctx, block, &mut Vec::new(), Some(server), warnings)
 }
 
 pub fn earliest(main: &[Directive], error: String) -> String {
-    let Some(first) = refusal_in(main, Context::Main, main, &mut Vec::new(), false, &mut Vec::new()) else { return error };
+    let Some(first) = refusal_in(main, Context::Main, main, &mut Vec::new(), None, &mut Vec::new()) else { return error };
     fn places<'a>(block: &'a [Directive], out: &mut Vec<&'a str>) {
         for d in block { out.push(&d.at); places(d.block.as_deref().unwrap_or_default(), out) }
     }
@@ -40,7 +46,7 @@ pub fn earliest(main: &[Directive], error: String) -> String {
     if line(&error).zip(line(&first)).is_some_and(|(e, f)| e < f || e == f && first.starts_with("unknown directive \"")) { error } else { first }
 }
 
-fn refusal_in(block: &[Directive], ctx: Context, main: &[Directive], defaults: &mut Vec<(String, usize)>, ends: bool, warnings: &mut Vec<String>) -> Option<String> {
+fn refusal_in(block: &[Directive], ctx: Context, main: &[Directive], defaults: &mut Vec<(String, usize)>, ends: Option<Server>, warnings: &mut Vec<String>) -> Option<String> {
     block.iter().enumerate().find_map(|(i, d)| {
         let refusal = nginx_refusal(&d.name, Some(ctx), d.args.len(), Some(d.block.is_some()));
         refusal.map(|r| format!("{} in {}", r.text(&d.name), d.at)).or_else(|| {
@@ -51,7 +57,7 @@ fn refusal_in(block: &[Directive], ctx: Context, main: &[Directive], defaults: &
             warnings_at(block, i, ctx, warnings);
             let inner = d.block.as_deref().filter(|_| !DATA_BLOCKS.contains(&d.name.as_str()))?;
             refusal_in(inner, inner_context(ctx, &d.name)?, main, defaults, ends, warnings)
-        }).or_else(|| at_block_end(&block[..i], d, ctx).filter(|_| ends))
+        }).or_else(|| ends.and_then(|server| at_block_end(&block[..i], d, ctx, server)))
     })
 }
 
@@ -91,18 +97,26 @@ fn warnings_at(block: &[Directive], i: usize, ctx: Context, warnings: &mut Vec<S
     }
 }
 
-fn at_block_end(before: &[Directive], d: &Directive, ctx: Context) -> Option<String> {
+fn at_block_end(before: &[Directive], d: &Directive, ctx: Context, server: Server) -> Option<String> {
     let block = d.block.as_deref().filter(|_| ctx == Context::Main && !d.end.is_empty())?;
     match d.name.as_str() {
         "http" => core_merge_error(block).map(|e| format!("{e} in {}", d.end))
             .or_else(|| crate::unknown_variable::certificate_error(block, &d.end))
-            .or_else(|| merge_error(block, &d.end, &mut |_| None))
+            .or_else(|| merge_error(block, &d.end, &mut default_temps(block, &d.end, server)))
             .or_else(|| servers(block).find_map(|s| same_locations(s.block.as_deref()?).err()))
             .or_else(|| uncertified(block))
             .or_else(|| crate::unknown_variable::in_http(before, block)),
         "stream" => at_stream_end(block).or_else(|| crate::unknown_variable::in_stream(before, block)),
         "mail" => at_mail_end(block),
         _ => None,
+    }
+}
+
+fn default_temps<'a>(http: &[Directive], end: &'a str, server: Server<'a>) -> impl FnMut(&str) -> Option<String> + 'a {
+    let mut placed = server.and_then(|(host, prefix)| Some((host, prefix, written_paths(host, prefix, http)?)));
+    move |module| {
+        let (host, prefix, paths) = placed.as_mut()?;
+        place_default(paths, *host, prefix, module, Some(end)).err()
     }
 }
 
@@ -580,7 +594,7 @@ mod tests {
         with(Some(NginxVersion::find(minor).unwrap()), || {
             let (parsed, error) = read_up_to_error(text, Path::new("t"), Path::new("/c"), &Included(""));
             let mut warnings = Vec::new();
-            let first = refusal_noting(&parsed.directives, Context::Main, &mut warnings).or(error).unwrap();
+            let first = refusal_noting(&parsed.directives, Context::Main, None, &mut warnings).or(error).unwrap();
             (warnings, first)
         })
     }

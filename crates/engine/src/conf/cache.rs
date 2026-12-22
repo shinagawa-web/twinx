@@ -191,24 +191,72 @@ pub fn same_path(path: &Path, first: &str, at: Option<&str>) -> String {
     format!("the same path name \"{}\" used in {first}{second}", name.strip_suffix('/').unwrap_or(&name))
 }
 
+pub type TempPaths = Vec<(PathBuf, Option<Vec<usize>>, Option<String>)>;
+
+fn default_temp(host: &dyn Host, module: &str) -> String {
+    if host.files().nginx_prefix().is_none() { return format!("{module}_temp") }
+    format!("/var/cache/nginx/{}_temp", if module == "client_body" { "client" } else { module })
+}
+
+fn compared_path(host: &dyn Host, prefix: &Path, p: &str) -> PathBuf {
+    host.files().nginx_prefix().unwrap_or(prefix).join(if p.starts_with('/') { p } else { p.strip_suffix('/').unwrap_or(p) })
+}
+
+pub fn place(paths: &mut TempPaths, path: PathBuf, levels: Option<&[usize]>, at: Option<&str>) -> Result<(), String> {
+    let Some((_, other, first)) = paths.iter().find(|t| t.0.as_os_str() == path.as_os_str()) else {
+        paths.push((path, levels.map(<[usize]>::to_vec), at.map(str::to_string)));
+        return Ok(())
+    };
+    let first = first.as_deref().unwrap_or_default();
+    let (Some(other), Some(levels)) = (other, levels) else { return Err(same_path(&path, first, at)) };
+    if other == levels { return Ok(()) }
+    let name = path.to_string_lossy();
+    let name = name.strip_suffix('/').unwrap_or(&name);
+    Err(match at {
+        Some(at) => format!("the same path name \"{name}\" in {first} has the different levels than in {at}"),
+        None => format!("the path name \"{name}\" in {first} has the same name as default path, but the different levels, you need to define default path in http section"),
+    })
+}
+
+pub fn place_default(paths: &mut TempPaths, host: &dyn Host, prefix: &Path, module: &str, end: Option<&str>) -> Result<(), String> {
+    let path = compared_path(host, prefix, &default_temp(host, module));
+    if let Some((_, _, first)) = paths.iter().find(|t| t.1.is_none() && t.0.as_os_str() == path.as_os_str()) {
+        return Err(same_path(&path, first.as_deref().unwrap_or_default(), end))
+    }
+    place(paths, path, Some(if module == "client_body" { &[] } else { &[1, 2] }), None)
+}
+
+pub fn written_paths(host: &dyn Host, prefix: &Path, http: &[Directive]) -> Option<TempPaths> {
+    fn walk(host: &dyn Host, prefix: &Path, block: &[Directive], paths: &mut TempPaths) -> Option<()> {
+        for d in block.iter().filter(|d| !DATA_BLOCKS.contains(&d.name.as_str())) {
+            let levels = match d.name.as_str() {
+                "proxy_cache_path" | "fastcgi_cache_path" | "scgi_cache_path" | "uwsgi_cache_path" => Some(None),
+                "client_body_temp_path" | "proxy_temp_path" | "fastcgi_temp_path" | "scgi_temp_path" | "uwsgi_temp_path" => Some(Some(temp_levels(d.args.get(1..)?)?)),
+                _ => None,
+            };
+            if let Some(levels) = levels { place(paths, compared_path(host, prefix, d.args.first()?), levels.as_deref(), Some(&d.at)).ok()? }
+            walk(host, prefix, d.block.as_deref().unwrap_or_default(), paths)?;
+        }
+        Some(())
+    }
+    let mut paths = Vec::new();
+    walk(host, prefix, http, &mut paths)?;
+    Some(paths)
+}
+
 impl Builder<'_> {
     pub fn default_temp(&self, module: &str) -> String {
-        if self.host.files().nginx_prefix().is_none() { return format!("{module}_temp") }
-        format!("/var/cache/nginx/{}_temp", if module == "client_body" { "client" } else { module })
+        default_temp(self.host, module)
     }
 
-    pub fn default_temp_path(&mut self, module: &str, levels: &[usize], end: Option<&str>) -> Result<(), String> {
-        let name = self.default_temp(module);
-        let path = self.compared_path(&name);
-        let cache = self.temp_paths.iter().find(|t| t.1.is_none() && t.0.as_os_str() == path.as_os_str());
-        let error = cache.map(|(_, _, first)| same_path(&path, first.as_deref().unwrap_or_default(), end));
-        let result = error.map_or_else(|| self.temp_path(&name, levels, None), Err);
+    pub fn default_temp_path(&mut self, module: &str, end: Option<&str>) -> Result<(), String> {
+        let result = place_default(&mut self.temp_paths, self.host, self.prefix, module, end);
         self.failed_at_http_end |= result.is_err();
         result
     }
 
     pub fn compared_path(&self, p: &str) -> PathBuf {
-        self.prefixed(if p.starts_with('/') { p } else { p.strip_suffix('/').unwrap_or(p) })
+        compared_path(self.host, self.prefix, p)
     }
 
     pub fn cache_path_clash(&self, order: &[&Directive]) -> Option<(usize, String)> {
@@ -523,7 +571,7 @@ mod tests {
     }
 
     const CACHES: [&str; 4] = ["proxy", "fastcgi", "scgi", "uwsgi"];
-    const TEMPS: [&str; 5] = ["client_body", "proxy", "fastcgi", "scgi", "uwsgi"];
+    const TEMPS: [&str; 5] = ["client_body", "proxy", "fastcgi", "uwsgi", "scgi"];
 
     #[test]
     fn a_cache_path_and_a_temp_path_of_the_same_name_are_refused_in_either_order() {
@@ -577,6 +625,40 @@ mod tests {
                 assert_eq!(error(&NGINX, &format!("{cache} server {{ {temp}_temp_path /t; {bad} }}\n")), if j <= i { buffers.clone() } else { path.clone() }, "{temp} {sized}");
             }
             assert_eq!(error(&NGINX, &format!("{cache} server {{ {temp}_cache z; }}\n")), path, "{temp}");
+        }
+    }
+
+    #[test]
+    fn a_default_temp_path_comes_before_a_syntax_error_after_http() {
+        let checked = |host: &Checked, text: &str| crate::report::check(text.as_bytes(), Path::new("t.conf"), &host.0, host).error.map(|e| e.to_string());
+        let syntax = |line: usize| Some(format!("unexpected \"}}\" in t.conf:{line}"));
+        for module in TEMPS {
+            let packaged = format!("/var/cache/nginx/{}_temp", if module == "client_body" { "client" } else { module });
+            let other = if module == "proxy" { "scgi" } else { "proxy" };
+            let cache = format!("proxy_cache_path {packaged} keys_zone=a:1m;");
+            let levels = format!("{other}_temp_path {packaged} 2 2;");
+            let default = Some(format!("the path name \"{packaged}\" in t.conf:3 has the same name as default path, but the different levels, you need to define default path in http section"));
+            let closed = |line: &str| format!("events {{ }}\nhttp {{\n{line}\nserver {{ listen 8080; }}\n}}\n}}\n");
+            assert_eq!(checked(&NGINX, &closed(&cache)), used(&packaged, 3, 5));
+            assert_eq!(checked(&NGINX, &closed(&levels)), default);
+            assert_eq!(checked(&SERVER, &closed(&cache)), syntax(6));
+            assert_eq!(checked(&NGINX, &closed(&format!("{cache} {module}_temp_path /t;"))), syntax(6));
+            assert_eq!(checked(&NGINX, &format!("events {{ }}\nhttp {{\n{cache}\n}}\n}}\n")), syntax(5));
+        }
+    }
+
+    #[test]
+    fn a_default_temp_path_taken_in_a_later_server_comes_before_an_unknown_zone_of_its_module() {
+        let modules = ["proxy", "fastcgi", "uwsgi", "scgi"];
+        for (i, temp) in TEMPS.iter().enumerate() {
+            let packaged = format!("/var/cache/nginx/{}_temp", if *temp == "client_body" { "client" } else { temp });
+            let other = if *temp == "proxy" { "scgi" } else { "proxy" };
+            let path = Some(format!("the path name \"{packaged}\" in t.conf:4 has the same name as default path, but the different levels, you need to define default path in http section"));
+            for (j, zone) in modules.iter().enumerate() {
+                let unknown = Some(format!("\"{zone}_cache\" zone \"z\" is unknown in t.conf:6"));
+                let want = if i <= j + 1 { &path } else { &unknown };
+                assert_eq!(error(&NGINX, &format!("server {{ {zone}_cache z; }}\nserver {{ {other}_temp_path {packaged} 2 2; }}")), *want, "{temp} {zone}");
+            }
         }
     }
 }

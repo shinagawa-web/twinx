@@ -1,0 +1,13 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        fastcgi_cache z;
+    }
+    server {
+        listen 8081;
+        proxy_temp_path /var/cache/nginx/fastcgi_temp 2 2;
+    }
+}
+'''

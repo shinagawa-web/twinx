@@ -625,7 +625,7 @@ pub struct Builder<'a> {
     zones: cache::CacheZones,
     implicit: std::cell::RefCell<Resolved>,
     errors: Vec<log::ErrorPlain>,
-    temp_paths: Vec<(PathBuf, Option<Vec<usize>>, Option<String>)>,
+    temp_paths: cache::TempPaths,
     location: String,
     location_no_uri: bool,
     location_named: bool,
@@ -1012,7 +1012,8 @@ pub fn fill(main: &[Directive], written: &[Directive], prefix: &Path, b: &mut Bu
                 }
                 config.servers = servers.map_err(|e| match b.raised_at_http_end.take() {
                     Some((raised, message)) if raised == e && !b.partial.contains(&Context::Http) => {
-                        let mut temp = |module: &str| b.default_temp_path(module, if module == "client_body" { &[] } else { &[1, 2] }, Some(&d.end)).err();
+                        if let Some(paths) = cache::written_paths(b.host, prefix, block) { b.temp_paths = paths }
+                        let mut temp = |module: &str| b.default_temp_path(module, Some(&d.end)).err();
                         merge::merge_error(block, &d.end, &mut temp).unwrap_or_else(|| format!("{message} in {}", d.end))
                     }
                     _ => e,
@@ -1360,19 +1361,7 @@ impl Builder<'_> {
 
     fn temp_path(&mut self, p: &str, levels: &[usize], at: Option<&str>) -> Result<(), String> {
         let path = self.compared_path(p);
-        let Some((_, other, first)) = self.temp_paths.iter().find(|t| t.0.as_os_str() == path.as_os_str()) else {
-            self.temp_paths.push((path, Some(levels.to_vec()), at.map(str::to_string)));
-            return Ok(())
-        };
-        let first = first.as_deref().unwrap_or_default();
-        let Some(other) = other else { return Err(cache::same_path(&path, first, at)) };
-        if other == levels { return Ok(()) }
-        let name = path.to_string_lossy();
-        let name = name.strip_suffix('/').unwrap_or(&name);
-        Err(match at {
-            Some(at) => format!("the same path name \"{name}\" in {first} has the different levels than in {at}"),
-            None => format!("the path name \"{name}\" in {first} has the same name as default path, but the different levels, you need to define default path in http section"),
-        })
+        cache::place(&mut self.temp_paths, path, Some(levels), at)
     }
 
     fn default_redirect(&self, p: &PassFacts) -> Option<CookieRewrite> {

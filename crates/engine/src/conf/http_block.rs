@@ -168,12 +168,12 @@ impl Builder<'_> {
         servers.iter().filter(|s| s.listen.iter().any(|a| tls.contains(a))).try_for_each(|s| small_ssl_buffer(self, &s.level))?;
         let given = |block: &[Directive], name: &str| block.iter().any(|d| d.name == name);
         let default = |name| !given(block, name) && block.iter().any(|d| d.name == "server" && !given(d.block.as_deref().unwrap_or_default(), name));
-        if default("client_body_temp_path") { self.default_temp_path("client_body", &[], http_end)?; }
+        if default("client_body_temp_path") { self.default_temp_path("client_body", http_end)?; }
         for module in ["proxy", "fastcgi", "uwsgi", "scgi"] {
             let path = format!("{module}_temp_path");
             for (s, d) in servers.iter().zip(block.iter().filter(|d| d.name == "server")) {
                 level_buffers(module, &s.level).map_err(|e| { self.failed_at_http_end = true; at_end(e) })?;
-                if !given(block, &path) && !given(d.block.as_deref().unwrap_or_default(), &path) { self.default_temp_path(module, &[1, 2], http_end)?; }
+                if !given(block, &path) && !given(d.block.as_deref().unwrap_or_default(), &path) { self.default_temp_path(module, http_end)?; }
                 s.locations.iter().try_for_each(|l| level_buffers(module, &l.level)).map_err(|e| { self.failed_at_http_end = true; at_end(e) })?;
             }
         }

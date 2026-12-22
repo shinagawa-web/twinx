@@ -222,7 +222,7 @@ fn load_read(a: &Args) -> Result<(conf::Config, Vec<(PathBuf, Vec<u8>)>), String
 fn load_unguarded(a: &Args) -> Result<(conf::Config, Vec<(PathBuf, Vec<u8>)>), String> {
     let file = a.prefix.join(&a.conf);
     let dir = file.parent().unwrap_or(Path::new(""));
-    let refused = |main: &[config::Directive], error: String| twinx_engine::check::first_refusal(main, nginx_directives::Context::Main).unwrap_or(error);
+    let refused = |main: &[config::Directive], error: String| twinx_engine::check::refusal_noting(main, nginx_directives::Context::Main, Some((&host::Os, &a.prefix)), &mut Vec::new()).unwrap_or(error);
     let (globals, error) = config::read_parameter(&a.globals, dir, &disk::Disk);
     if let Some(e) = error { return Err(refused(&globals.directives, e)) }
     let text = std::fs::read(&file).map_err(|e| conf::command_line_error(&globals.directives, &a.prefix, &host::Os).unwrap_or_else(|| format!("open() \"{}\" failed ({e})", file.display())))?;

@@ -219,7 +219,7 @@ pub fn analyze_given<T>(globals: &str, text: &[u8], file: &Path, files: &impl Fi
     let (globals, error) = read_parameter(globals, dir, files);
     if let Some(e) = error {
         let mut warnings = Vec::new();
-        let e = crate::check::refusal_noting(&globals.directives, Context::Main, &mut warnings).unwrap_or(e);
+        let e = crate::check::refusal_noting(&globals.directives, Context::Main, Some((host, dir)), &mut warnings).unwrap_or(e);
         return Analysis { included: 0, wrapped: None, answer: Err(e.into()), notes: Vec::new(), warnings }
     }
     let after_globals = |main: Vec<Directive>| globals.directives.iter().cloned().chain(main).collect::<Vec<_>>();
@@ -229,7 +229,7 @@ pub fn analyze_given<T>(globals: &str, text: &[u8], file: &Path, files: &impl Fi
         Err(e) => {
             let (read, _) = crate::config::read_up_to_error(text, file, dir, files);
             let mut warnings = Vec::new();
-            let e = wrapping(&read.directives).map_or_else(|| crate::check::refusal_noting(&after_globals(read.directives.clone()), Context::Main, &mut warnings), |_| None).unwrap_or(e);
+            let e = wrapping(&read.directives).map_or_else(|| crate::check::refusal_noting(&after_globals(read.directives.clone()), Context::Main, Some((host, dir)), &mut warnings), |_| None).unwrap_or(e);
             let main = after_globals(read.directives);
             let notes = notes.into_vec();
             let e = Some(&main).filter(|m| wrapping(m).is_none()).and_then(|m| missing_module(m, Some(&e), &notes)).map_or(e, |(e, _)| e);
