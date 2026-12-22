@@ -290,7 +290,7 @@ impl Builder<'_> {
             "ssl_certificate_compression" => level.ssl_certificate_compression = flag(d).map_err(at)?,
             "ssl_ciphers" => level.ssl_ciphers = Some((d.args[0].clone(), d.at.clone())),
             "ssl_protocols" => level.ssl_protocols = protocols_at(&block[..i], d, &mut self.obsolete).map_err(at)?,
-            "ssl_ecdh_curve" => level.ssl_ecdh_curve = Some(d.args[0].clone()),
+            "ssl_ecdh_curve" => { self.note_curves(d); level.ssl_ecdh_curve = Some(d.args[0].clone()) }
             "ssl_prefer_server_ciphers" => level.ssl_prefer_server_ciphers = flag(d).map_err(at)?,
             "ssl_reject_handshake" => level.ssl_reject_handshake = flag(d).map_err(at)?,
             "ssl_conf_command" => {

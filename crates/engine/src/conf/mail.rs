@@ -263,7 +263,7 @@ impl Builder<'_> {
                 "ssl_certificate_compression" => l.compress = flag(d).map_err(at)?,
                 "ssl_crl" => l.crl = Some(self.path(&d.args[0])),
                 "ssl_dhparam" => l.dhparam = Some(self.path(&d.args[0])),
-                "ssl_ecdh_curve" => l.curves = Some(d.args[0].clone()),
+                "ssl_ecdh_curve" => { self.note_curves(d); l.curves = Some(d.args[0].clone()) }
                 "ssl_session_ticket_key" => {
                     if !keys_set { l.ticket_keys.clear(); keys_set = true; }
                     l.ticket_keys.push(self.path(&d.args[0]));

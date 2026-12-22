@@ -190,7 +190,7 @@ fn recorded_passes_are_built() {
     let text = "events { } http { upstream grp { server 127.0.0.1:8081; } server { listen 127.0.0.1:8080; \
         location /a { proxy_pass http://grp/a; } location /b { proxy_pass https://127.0.0.1:8081; } location /c { proxy_pass http://unix:/tmp/s:/x; } location /d { proxy_pass http://$host; } \
         location /e { grpc_pass grpcs://127.0.0.1:8082; } location /f { grpc_pass $host; } location /g { uwsgi_pass suwsgi://127.0.0.1:8083; } location /h { scgi_pass 127.0.0.1:8084; } \
-        location /i { fastcgi_pass 127.0.0.1:9000; } location /j { memcached_pass 127.0.0.1:11211; } } }";
+        location /i { fastcgi_pass 127.0.0.1:9000; } location /j { set $memcached_key $uri; memcached_pass 127.0.0.1:11211; } } }";
     let read = super::super::read(&parse(text, Path::new("t.conf")).unwrap(), Path::new("/p"), &crate::host::Os, None).unwrap_or_else(|r| panic!("{}", r.error));
     assert_eq!((read.passes.len(), &read.error), (10, &Ok(())));
     let built = build_passes(read.passes.clone(), &build_upstreams(read.upstreams, &Default::default()), &build_implicit(read.implicit));
@@ -205,7 +205,7 @@ fn passes_are_built_from_the_configuration() {
     assert_eq!(build_text("http { server { location / { proxy_pass ftp://x; } } }").unwrap_err(), "invalid URL prefix in t.conf:1");
     assert!(build_text("http { server { location / { proxy_pass http://no-such-host.invalid; } } }").unwrap_err().starts_with("host not found in upstream \"no-such-host.invalid\" in t.conf:1"));
     assert_eq!(build_text("http { server { location ~ x { proxy_pass http://127.0.0.1:8081/u; } } }").unwrap_err(), "\"proxy_pass\" cannot have URI part in location given by regular expression, or inside named location, or inside \"if\" statement, or inside \"limit_except\" block in t.conf:1");
-    let c = build_text("http { upstream grp { server 127.0.0.1:8081; } server { listen 127.0.0.1:8080; location /a/ { proxy_pass http://grp/b/; proxy_redirect default; } location /g { grpc_pass grpc://127.0.0.1:8082; } location /f { fastcgi_pass 127.0.0.1:9000; } location /m { memcached_pass 127.0.0.1:11211; } } }").unwrap();
+    let c = build_text("http { upstream grp { server 127.0.0.1:8081; } server { listen 127.0.0.1:8080; location /a/ { proxy_pass http://grp/b/; proxy_redirect default; } location /g { grpc_pass grpc://127.0.0.1:8082; } location /f { fastcgi_pass 127.0.0.1:9000; } location /m { set $memcached_key $uri; memcached_pass 127.0.0.1:11211; } } }").unwrap();
     let locations = &c.servers[0].locations;
     assert!(locations.iter().any(|l| l.level.proxy.as_ref().is_some_and(|p| p.host == "grp" && p.uri.as_deref() == Some("/b/")) && l.level.proxy_redirect.as_ref().is_some_and(|r| r.len() == 1)));
     assert!(locations.iter().any(|l| l.level.grpc && l.level.proxy.is_some()));
@@ -216,7 +216,7 @@ fn passes_are_built_from_the_configuration() {
 #[test]
 fn installed_passes_follow_locations_ifs_and_limit_except() {
     let text = "events { } http { server { listen 127.0.0.1:8080; \
-        location /a { proxy_pass http://127.0.0.1:9001/a/; memcached_pass 127.0.0.1:11211; if ($arg_x) { proxy_pass http://127.0.0.1:9002; } if ($arg_y) { fastcgi_pass 127.0.0.1:9000; } limit_except GET { } \
+        location /a { proxy_pass http://127.0.0.1:9001/a/; set $memcached_key $uri; memcached_pass 127.0.0.1:11211; if ($arg_x) { proxy_pass http://127.0.0.1:9002; } if ($arg_y) { fastcgi_pass 127.0.0.1:9000; } limit_except GET { } \
             location /a/n { } location /a/m { grpc_pass 127.0.0.1:9003; } } \
         location /b { proxy_pass http://127.0.0.1:9001/b/; limit_except GET { proxy_pass https://127.0.0.1:9004; } } location /c { } } }";
     let c = build_text(text).unwrap();

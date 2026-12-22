@@ -33,7 +33,7 @@ fn grpc_pass_takes_grpc_urls_and_its_own_headers() {
 
 #[test]
 fn memcached_directives() {
-    let c = build_text("http { memcached_gzip_flag 2; server { listen 127.0.0.1:8080; location / { memcached_pass 127.0.0.1:11211; memcached_next_upstream not_found error; } location /a { } } }").unwrap();
+    let c = build_text("http { memcached_gzip_flag 2; server { listen 127.0.0.1:8080; location / { set $memcached_key $uri; memcached_pass 127.0.0.1:11211; memcached_next_upstream not_found error; } location /a { } } }").unwrap();
     let (l, a) = (&c.servers[0].locations[0].level, &c.servers[0].locations[1].level);
     assert!(l.memcached.is_some() && a.memcached.is_none());
     assert_eq!((l.memcached_gzip_flag, l.memcached_next_upstream.clone()), (2, vec!["not_found".to_string(), "error".to_string()]));

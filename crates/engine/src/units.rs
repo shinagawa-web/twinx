@@ -76,6 +76,11 @@ pub fn size_value(names: &Names, s: &str) -> Result<Template, String> {
     size_template(s, Template::parse_in(names, s)?)
 }
 
+pub fn upstream_rate(names: &Names, s: &str) -> Result<Template, String> {
+    if crate::nginx_version::before("1.27") { size(s)?; }
+    size_value(names, s)
+}
+
 pub fn size_template<V>(s: &str, t: crate::template::Template<V>) -> Result<crate::template::Template<V>, String> {
     if t.0.iter().all(|p| matches!(p, Part::Text(_))) { size(s)?; }
     Ok(t)

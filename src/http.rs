@@ -10855,7 +10855,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     fn finds_servers_and_auto_redirects() {
         let text = "http { server { listen 127.0.0.1:8080; server_name a; location /p/ { proxy_pass http://127.0.0.1:8081; } \
                     location /q { } location /q/ { proxy_pass http://127.0.0.1:8081; } \
-                    location /f/ { fastcgi_pass 127.0.0.1:8081; } location /m/ { memcached_pass 127.0.0.1:8081; } } \
+                    location /f/ { fastcgi_pass 127.0.0.1:8081; } location /m/ { set $memcached_key $uri; memcached_pass 127.0.0.1:8081; } } \
                     server { listen 127.0.0.1:8080; server_name b; } }";
         let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let listen = "127.0.0.1:8080".parse().unwrap();

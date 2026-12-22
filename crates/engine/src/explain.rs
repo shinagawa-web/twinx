@@ -1424,7 +1424,7 @@ mod tests {
             let a = accepted(&format!("server {{ listen 80; location /p/ {{ {inner} }} location = /e/ {{ {inner} }} location ~ ^/r/$ {{ {inner} }} }}"));
             ["/p", "/e", "/r", "/p/"].map(|target| choose(&a.config, &ask("a", "GET", target)).unwrap().ok().unwrap().adds_slash)
         };
-        for inner in ["proxy_pass http://127.0.0.1:81;", "fastcgi_pass 127.0.0.1:81;", "fastcgi_pass $host;", "uwsgi_pass 127.0.0.1:81;", "scgi_pass 127.0.0.1:81;", "memcached_pass 127.0.0.1:81;", "grpc_pass 127.0.0.1:81;"] {
+        for inner in ["proxy_pass http://127.0.0.1:81;", "fastcgi_pass 127.0.0.1:81;", "fastcgi_pass $host;", "uwsgi_pass 127.0.0.1:81;", "scgi_pass 127.0.0.1:81;", "set $memcached_key $uri; memcached_pass 127.0.0.1:81;", "grpc_pass 127.0.0.1:81;"] {
             assert_eq!(adds(inner), [true, true, false, false], "{inner}");
         }
         for inner in ["if ($arg_a) { fastcgi_pass 127.0.0.1:81; }", "return 200;"] {
