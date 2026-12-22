@@ -289,10 +289,14 @@ is(challenges('/any_both_passed/page.html'), '',
 
 $t->stop();
 
-is(forbidden('any_deny.log'), 1, 'satisfy any, deny all is logged');
-is(forbidden('any_auth.log'), 1, 'satisfy any, auth_request 403 is logged');
-is(forbidden('any_passed.log'), 0, 'satisfy any, a grant is not logged');
-is(forbidden('any_401.log'), 0, 'satisfy any, a 401 is not logged');
+is(forbidden($t->read_file('any_deny.log')), 1,
+	'satisfy any, deny all is logged');
+is(forbidden($t->read_file('any_auth.log')), 1,
+	'satisfy any, auth_request 403 is logged');
+is(forbidden($t->read_file('any_passed.log')), 0,
+	'satisfy any, a grant is not logged');
+is(forbidden($t->read_file('any_401.log')), 0,
+	'satisfy any, a 401 is not logged');
 
 sub status {
 	my $r = http_get($_[0]) // '';
@@ -305,6 +309,6 @@ sub challenges {
 }
 
 sub forbidden {
-	my $n = () = $t->read_file($_[0]) =~ /access forbidden by rule/g;
+	my $n = () = $_[0] =~ /access forbidden by rule/g;
 	return $n;
 }
