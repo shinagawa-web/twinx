@@ -59,14 +59,23 @@ fn mixed_secure_link(level: &Around) -> Option<String> {
         .then(|| "\"secure_link_secret\" cannot be mixed with \"secure_link\" and \"secure_link_md5\"".into())
 }
 
+fn small_header_buffers_in(http: &[Directive]) -> Result<Option<String>, ()> {
+    for server in http.iter().filter(|d| d.name == "server") {
+        if let Some(e) = small_header_buffers(&vec![http, inside(server)])? { return Ok(Some(e)) }
+    }
+    Ok(None)
+}
+
+pub fn core_merge_error(http: &[Directive]) -> Option<String> {
+    small_header_buffers_in(http).ok().flatten()
+}
+
 pub fn merge_error(http: &[Directive]) -> Option<String> {
     let servers: Vec<Around> = http.iter().filter(|d| d.name == "server").map(|s| vec![http, inside(s)]).collect();
     let mut all = Vec::new();
     servers.iter().for_each(|s| levels(s.clone(), &mut all));
     let read = || -> Result<Option<String>, ()> {
-        for server in &servers {
-            if let Some(e) = small_header_buffers(server)? { return Ok(Some(e)) }
-        }
+        if let Some(e) = small_header_buffers_in(http)? { return Ok(Some(e)) }
         for module in ["proxy", "fastcgi", "uwsgi", "scgi"] {
             for level in &all {
                 if let Some(e) = bad_buffers(level, module)?.or_else(|| unknown_zone(http, level, module)) { return Ok(Some(e)) }

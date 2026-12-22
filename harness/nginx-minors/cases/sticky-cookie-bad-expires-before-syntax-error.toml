@@ -1,0 +1,10 @@
+conf = '''
+events { }
+http {
+    upstream u {
+        server 127.0.0.1:1;
+        sticky cookie s expires=;
+    }
+}
+error_log "a;
+'''

@@ -1,4 +1,4 @@
-use crate::conf::merge::merge_error;
+use crate::conf::merge::{core_merge_error, merge_error};
 use crate::conf::same_locations;
 use crate::config::{Directive, Notes};
 use crate::directive_checks::{NOT_BUILT, Refusal, nginx_command, nginx_has, nginx_named, nginx_refusal, nginx_takes};
@@ -26,11 +26,11 @@ pub fn first_refusal(block: &[Directive], ctx: Context) -> Option<String> {
 }
 
 pub fn refusal_noting(block: &[Directive], ctx: Context, warnings: &mut Vec<String>) -> Option<String> {
-    refusal_in(block, ctx, &mut Vec::new(), true, warnings)
+    refusal_in(block, ctx, block, &mut Vec::new(), true, warnings)
 }
 
 pub fn earliest(main: &[Directive], error: String) -> String {
-    let Some(first) = refusal_in(main, Context::Main, &mut Vec::new(), false, &mut Vec::new()) else { return error };
+    let Some(first) = refusal_in(main, Context::Main, main, &mut Vec::new(), false, &mut Vec::new()) else { return error };
     fn places<'a>(block: &'a [Directive], out: &mut Vec<&'a str>) {
         for d in block { out.push(&d.at); places(d.block.as_deref().unwrap_or_default(), out) }
     }
@@ -40,17 +40,17 @@ pub fn earliest(main: &[Directive], error: String) -> String {
     if line(&error).zip(line(&first)).is_some_and(|(e, f)| e < f || e == f && first.starts_with("unknown directive \"")) { error } else { first }
 }
 
-fn refusal_in(block: &[Directive], ctx: Context, defaults: &mut Vec<(String, usize)>, ends: bool, warnings: &mut Vec<String>) -> Option<String> {
+fn refusal_in(block: &[Directive], ctx: Context, main: &[Directive], defaults: &mut Vec<(String, usize)>, ends: bool, warnings: &mut Vec<String>) -> Option<String> {
     block.iter().enumerate().find_map(|(i, d)| {
         let refusal = nginx_refusal(&d.name, Some(ctx), d.args.len(), Some(d.block.is_some()));
         refusal.map(|r| format!("{} in {}", r.text(&d.name), d.at)).or_else(|| {
             let refusal = crate::listen::listen_refusal(d, ctx);
             if ctx == Context::HttpServer && d.name == "listen" { listen_warnings(d, refusal.as_deref(), warnings) }
             refusal
-        }).or_else(|| bad_value(&block[..i], d, ctx)).or_else(|| duplicate(&block[..i], d, ctx, defaults)).or_else(|| {
+        }).or_else(|| bad_value(&block[..i], d, ctx)).or_else(|| bad_module_value(&block[..i], d, ctx, main)).or_else(|| duplicate(&block[..i], d, ctx, defaults)).or_else(|| {
             warnings_at(block, i, ctx, warnings);
             let inner = d.block.as_deref().filter(|_| !DATA_BLOCKS.contains(&d.name.as_str()))?;
-            refusal_in(inner, inner_context(ctx, &d.name)?, defaults, ends, warnings)
+            refusal_in(inner, inner_context(ctx, &d.name)?, main, defaults, ends, warnings)
         }).or_else(|| at_block_end(&block[..i], d, ctx).filter(|_| ends))
     })
 }
@@ -94,7 +94,9 @@ fn warnings_at(block: &[Directive], i: usize, ctx: Context, warnings: &mut Vec<S
 fn at_block_end(before: &[Directive], d: &Directive, ctx: Context) -> Option<String> {
     let block = d.block.as_deref().filter(|_| ctx == Context::Main && !d.end.is_empty())?;
     match d.name.as_str() {
-        "http" => merge_error(block).map(|e| format!("{e} in {}", d.end))
+        "http" => core_merge_error(block).map(|e| format!("{e} in {}", d.end))
+            .or_else(|| crate::unknown_variable::certificate_error(block, &d.end))
+            .or_else(|| merge_error(block).map(|e| format!("{e} in {}", d.end)))
             .or_else(|| servers(block).find_map(|s| same_locations(s.block.as_deref()?).err()))
             .or_else(|| uncertified(block))
             .or_else(|| crate::unknown_variable::in_http(before, block)),
@@ -231,6 +233,17 @@ fn bad_value(before: &[Directive], d: &Directive, ctx: Context) -> Option<String
     crate::conf::once(before, d).err().or(found)
 }
 
+fn bad_module_value(before: &[Directive], d: &Directive, ctx: Context, main: &[Directive]) -> Option<String> {
+    match d.name.as_str() {
+        "sticky" if ctx == Context::HttpUpstream => crate::conf::once(before, d).and_then(|()| match d.args.split_first() {
+            Some((kind, args)) if kind == "cookie" => crate::unknown_variable::sticky_cookie(args, &d.at, &mut Vec::new()),
+            _ => Ok(()),
+        }).err(),
+        name if name.starts_with("image_filter") && crate::unknown_variable::loaded(main, "http_image_filter") => crate::image_filter::refuse(before, d).err(),
+        _ => None,
+    }
+}
+
 fn duplicate(before: &[Directive], d: &Directive, ctx: Context, defaults: &mut Vec<(String, usize)>) -> Option<String> {
     match d.name.as_str() {
         "root" | "alias" => {
@@ -331,7 +344,7 @@ fn note_block(block: &[Directive], ctx: Option<Context>, notes: &mut Notes) -> R
             continue;
         }
         note_unread(d, ctx, notes)?;
-        crate::image_filter::refuse(block, i)?;
+        crate::image_filter::refuse(&block[..i], d)?;
         refuse_unread_flag(block, i)?;
     }
     Ok(())
@@ -514,8 +527,8 @@ mod tests {
         }
         for (text, want) in [
             ("http {\n server {\n  listen 443 ssl;\n", "unexpected end of file, expecting \"}\" in t:4"),
-            ("http {\n server {\n  listen 443 ssl;\n  ssl_certificate a;\n }\n}\n}\n", "unexpected \"}\" in t:7"),
-            ("http {\n ssl_certificate a;\n server {\n  listen 443 ssl;\n }\n}\n}\n", "unexpected \"}\" in t:7"),
+            ("http {\n server {\n  listen 443 ssl;\n  ssl_certificate a;\n }\n}\n}\n", "no \"ssl_certificate_key\" is defined for certificate \"a\""),
+            ("http {\n ssl_certificate a;\n server {\n  listen 443 ssl;\n }\n}\n}\n", "no \"ssl_certificate_key\" is defined for certificate \"a\""),
             ("http {\n server {\n  listen 443 ssl default_server;\n }\n}\n}\n", "unexpected \"}\" in t:6"),
             ("http {\n server {\n  listen localhost:443 ssl;\n }\n}\n}\n", "unexpected \"}\" in t:6"),
             ("http {\n server {\n  server_name a;\n }\n server {\n  listen 443 ssl;\n }\n}\n}\n", "unexpected \"}\" in t:9"),

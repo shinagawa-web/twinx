@@ -1077,7 +1077,7 @@ pub fn skip_unimplemented(block: &[Directive], ctx: Option<Context>, skips: &mut
         if !directives().any(|s| s.0 == d.name) {
             let name = &d.name;
             note_unread(d, ctx, notes)?;
-            crate::image_filter::refuse(block, i)?;
+            crate::image_filter::refuse(&block[..i], d)?;
             crate::check::refuse_unread_flag(block, i)?;
             json::json_directive(block, i)?;
             if nginx_has(name) {

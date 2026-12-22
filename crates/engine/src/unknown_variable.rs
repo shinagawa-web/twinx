@@ -50,8 +50,12 @@ fn scripts<'a>(values: impl IntoIterator<Item = &'a String>, out: &mut Vec<&'a s
 }
 
 fn script<'a>(value: &'a str, out: &mut Vec<&'a str>) -> Result<(), String> {
+    script_at(value, "", out)
+}
+
+fn script_at<'a>(value: &'a str, at: &'a str, out: &mut Vec<&'a str>) -> Result<(), String> {
     let mut found = Vec::new();
-    script_variables(value, "", &mut found)?;
+    script_variables(value, at, &mut found)?;
     out.extend(found.into_iter().map(|(name, _)| name));
     Ok(())
 }
@@ -102,7 +106,7 @@ fn used<'a>(d: &'a Directive, out: &mut Vec<&'a str>) -> Result<(), String> {
         "location" if a.len() == 1 && since("1.31") => { out.extend(whole(a.first())); Ok(()) }
         "memcached_pass" => { out.push("memcached_key"); Ok(()) }
         "sticky" => match first {
-            "cookie" if a.len() > 1 => sticky_cookie(&a[1..], out),
+            "cookie" if a.len() > 1 => sticky_cookie(&a[1..], &d.at, out),
             "route" => { out.extend(a[1..].iter().filter_map(|v| v.strip_prefix('$'))); Ok(()) }
             "learn" => { out.extend(a[1..].iter().filter_map(|v| v.strip_prefix("create=$").or_else(|| v.strip_prefix("lookup=$")))); Ok(()) }
             _ => Ok(()),
@@ -115,11 +119,11 @@ fn used<'a>(d: &'a Directive, out: &mut Vec<&'a str>) -> Result<(), String> {
 fn filtered<'a>(d: &'a Directive, filters: &Filters, out: &mut Vec<&'a str>) -> Result<(), String> {
     match d.name.as_str() {
         "image_filter" if filters.image => {
-            if !crate::image_filter::takes(&d.args) { return Err("invalid parameter".into()) }
+            crate::image_filter::refuse(&[], d)?;
             scripts(d.args.iter().skip(1), out)
         }
         "image_filter_jpeg_quality" | "image_filter_webp_quality" | "image_filter_sharpen" if filters.image => {
-            crate::image_filter::refuse(std::slice::from_ref(d), 0)?;
+            crate::image_filter::refuse(&[], d)?;
             scripts(d.args.first(), out)
         }
         "xslt_param" | "xslt_string_param" if filters.xslt => scripts(d.args.get(1), out),
@@ -128,24 +132,54 @@ fn filtered<'a>(d: &'a Directive, filters: &Filters, out: &mut Vec<&'a str>) -> 
     }
 }
 
-fn sticky_cookie<'a>(args: &'a [String], out: &mut Vec<&'a str>) -> Result<(), String> {
-    let variable = |a: &str| ["domain=", "samesite="].into_iter().find(|k| a.starts_with(k) && a.contains('$'));
-    let fixed: Vec<String> = args.iter().enumerate().map(|(i, a)| variable(a).filter(|_| i > 0).map_or_else(|| a.clone(), |k| format!("{k}$uri"))).collect();
-    crate::upstream::StickyCookie::parse(&crate::vars::Names::default(), &fixed)?;
-    args.iter().skip(1).filter_map(|a| a.strip_prefix(variable(a)?)).try_for_each(|v| script(v, out))
+pub fn sticky_cookie<'a>(args: &'a [String], at: &'a str, out: &mut Vec<&'a str>) -> Result<(), String> {
+    let mut fixed: Vec<String> = Vec::new();
+    for (i, a) in args.iter().enumerate() {
+        let script = ["domain=", "samesite="].into_iter().filter(|_| i > 0 && a.contains('$')).find_map(|k| Some((k, a.strip_prefix(k)?)));
+        fixed.push(script.map_or_else(|| a.clone(), |(k, _)| format!("{k}$uri")));
+        crate::upstream::StickyCookie::parse(&crate::vars::Names::default(), &fixed).map_err(|e| format!("{e} in {at}"))?;
+        if let Some((_, value)) = script { script_at(value, at, out)? }
+    }
+    Ok(())
+}
+
+struct Certified<'a> {
+    certs: Vec<&'a String>,
+    keys: Vec<&'a String>,
+    ssl: Option<&'a Directive>,
+    rejects: bool,
+}
+
+fn certified(http: &[Directive]) -> impl Iterator<Item = Certified<'_>> {
+    http.iter().filter(|d| d.name == "server").filter_map(|d| d.block.as_deref()).map(move |server| {
+        let given = |name: &str| {
+            let block = if server.iter().any(|d| d.name == name) { server } else { http };
+            block.iter().filter(|d| d.name == name).collect::<Vec<_>>()
+        };
+        let values = |name: &str| given(name).into_iter().filter_map(|d| d.args.first()).collect();
+        let on = |name: &str| given(name).pop().filter(|d| crate::conf::ssl::ssl_on(Some(d)));
+        Certified { certs: values("ssl_certificate"), keys: values("ssl_certificate_key"), ssl: on("ssl"), rejects: on("ssl_reject_handshake").is_some() }
+    })
+}
+
+pub fn certificate_error(http: &[Directive], end: &str) -> Option<String> {
+    certified(http).find_map(|Certified { certs, keys, ssl, rejects }| {
+        let Some(last) = certs.last() else {
+            return ssl.filter(|_| !rejects).map(|d| format!("no \"ssl_certificate\" is defined for the \"ssl\" directive in {}", d.at))
+        };
+        if keys.len() < certs.len() {
+            return Some(match ssl {
+                Some(d) if keys.is_empty() => format!("no \"ssl_certificate_key\" is defined for the \"ssl\" directive in {}", d.at),
+                Some(d) => format!("no \"ssl_certificate_key\" is defined for certificate \"{last}\" and the \"ssl\" directive in {}", d.at),
+                None => format!("no \"ssl_certificate_key\" is defined for certificate \"{last}\""),
+            })
+        }
+        certs.into_iter().zip(keys).flat_map(|(cert, key)| [cert, key]).try_for_each(|v| script_at(v, end, &mut Vec::new())).err()
+    })
 }
 
 fn certificates<'a>(http: &'a [Directive], out: &mut Vec<&'a str>) -> Result<(), String> {
-    for server in http.iter().filter(|d| d.name == "server").filter_map(|d| d.block.as_deref()) {
-        let given = |name: &str| {
-            let at = |block: &'a [Directive]| block.iter().filter(|d| d.name == name).filter_map(|d| d.args.first()).collect::<Vec<_>>();
-            Some(at(server)).filter(|own| !own.is_empty()).unwrap_or_else(|| at(http))
-        };
-        let (certs, keys) = (given("ssl_certificate"), given("ssl_certificate_key"));
-        if keys.len() < certs.len() { return Err("no \"ssl_certificate_key\" is defined".into()) }
-        scripts(certs.into_iter().zip(keys).flat_map(|(cert, key)| [cert, key]), out)?;
-    }
-    Ok(())
+    certified(http).try_for_each(|c| scripts(c.certs.into_iter().zip(c.keys).flat_map(|(cert, key)| [cert, key]), out))
 }
 
 fn condition<'a>(args: &'a [String], out: &mut Vec<&'a str>) -> Result<(), String> {
@@ -315,7 +349,9 @@ mod tests {
         for minor in ["1.29", "1.30", "1.31"] {
             for (args, name) in [
                 ("s domain=.$a samesite=$b", Some("a")), ("s samesite=$b domain=$a", Some("b")), ("s expires=1h samesite=$b", Some("b")),
-                ("s path=/$a", None), ("$a path=/", None), ("s domain=$host samesite=lax", None), ("s domain=$a path=", None), ("s domain=$a other", None),
+                ("s path=/$a", None), ("$a path=/", None), ("s domain=$host samesite=lax", None), ("s domain=$a path=", Some("\"sticky\" directive no value for \"path\" in t:1")), ("s domain=$a other", Some("unknown parameter \"other\" in t:1")),
+                ("s domain=a$ samesite=bad", Some("invalid variable name in t:1")), ("s domain=$a samesite=bad", Some("\"sticky\" directive invalid \"samesite\" parameter value in t:1")),
+                ("s expires=x", Some("\"sticky\" directive invalid \"expires\" parameter value in t:1")), ("s; sticky cookie s expires=x", Some("\"sticky\" directive is duplicate in t:1")),
             ] {
                 assert_eq!(found(minor, &format!("upstream u {{ server 127.0.0.1:1; sticky cookie {args}; }}")).as_deref(), name, "{minor} {args}");
             }
@@ -328,13 +364,60 @@ mod tests {
             for (module, line, name) in [
                 ("image", "image_filter rotate $a", Some("a")), ("image", "image_filter resize 1 $a", Some("a")), ("image", "image_filter crop $a $b", Some("a")),
                 ("image", "image_filter_jpeg_quality $a", Some("a")), ("image", "image_filter_webp_quality $a", Some("a")), ("image", "image_filter_sharpen $a", Some("a")),
-                ("image", "image_filter resize 0 $a", None), ("image", "image_filter $a", None), ("image", "image_filter other $a", None), ("image", "image_filter rotate 90", None),
+                ("image", "image_filter rotate 90", None),
                 ("xslt", "xslt_param p $a", Some("a")), ("xslt", "xslt_string_param p $a", Some("a")), ("xslt", "xslt_param $a p", None), ("xslt", "xslt_stylesheet /s.xsl p=$a", Some("a")),
             ] {
                 let http = format!("http {{ server {{ location / {{ {line}; }} }} }}\n}}\n");
                 let expected = name.map_or("unexpected \"}\" in t:2".to_string(), |n| format!("unknown \"{n}\" variable"));
                 assert_eq!(reported(minor, &format!("load_module modules/ngx_http_{module}_filter_module.so; {http}")), expected, "{minor} {line}");
                 assert_eq!(reported(minor, &http), "unexpected \"}\" in t:2", "{minor} {line}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_bad_value_of_a_loaded_image_filter_comes_before_a_later_syntax_error() {
+        for minor in MINORS {
+            for (line, want) in [
+                ("image_filter resize 0 $a", "invalid parameter \"0\""), ("image_filter $a", "invalid parameter \"$a\""), ("image_filter other $a", "invalid parameter \"other\""),
+                ("image_filter rotate 45", "invalid parameter \"45\""), ("image_filter resize a$ 0", "invalid variable name"), ("image_filter resize 1", "invalid parameter \"resize\""),
+                ("image_filter_buffer x", "\"image_filter_buffer\" directive invalid value"), ("image_filter_buffer 1m; image_filter_buffer x", "\"image_filter_buffer\" directive is duplicate"),
+                ("image_filter_jpeg_quality 0", "invalid value \"0\""), ("image_filter_sharpen a$", "invalid variable name"),
+            ] {
+                let http = format!("http {{ server {{ location / {{ {line}; }} }} }}\n}}\n");
+                assert_eq!(reported(minor, &format!("load_module modules/ngx_http_image_filter_module.so; {http}")), format!("{want} in t:1"), "{minor} {line}");
+                assert_eq!(reported(minor, &http), "unexpected \"}\" in t:2", "{minor} {line}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_certificate_without_a_key_or_with_a_bad_variable_comes_before_a_later_syntax_error() {
+        let keyless = |cert: &str| Some(format!("no \"ssl_certificate_key\" is defined for certificate \"{cert}\""));
+        let invalid = Some("invalid variable name in t:1".to_string());
+        for minor in MINORS {
+            for (inner, want) in [
+                ("server { ssl_certificate a; }", keyless("a")),
+                ("server { ssl_certificate a; ssl_certificate b$; ssl_certificate_key k; }", keyless("b$")),
+                ("ssl_certificate a; server { }", keyless("a")),
+                ("ssl_certificate a;", None),
+                ("server { ssl_certificate a; proxy_buffers 1 4k; location /a { } location /a { } }", keyless("a")),
+                ("server { ssl_certificate a$; ssl_certificate_key k; }", invalid.clone()),
+                ("server { ssl_certificate $uri; ssl_certificate_key k$; proxy_buffers 1 4k; }", invalid.clone()),
+                ("server { ssl_certificate ${a; ssl_certificate_key k; }", Some("the closing bracket in \"a\" variable is missing in t:1".into())),
+                ("server { ssl_certificate a$; ssl_certificate_key k; connection_pool_size 64k; }", Some("the \"large_client_header_buffers\" size must be equal to or greater than \"connection_pool_size\" in t:1".into())),
+            ] {
+                assert_eq!(found(minor, inner), want, "{minor} {inner}");
+            }
+        }
+        for minor in &MINORS[..7] {
+            for (inner, want) in [
+                ("server { ssl on; ssl_certificate a; }", Some("no \"ssl_certificate_key\" is defined for the \"ssl\" directive in t:1")),
+                ("ssl on; server { ssl_certificate a; ssl_certificate b; ssl_certificate_key k; }", Some("no \"ssl_certificate_key\" is defined for certificate \"b\" and the \"ssl\" directive in t:1")),
+                ("server { ssl on; }", Some("no \"ssl_certificate\" is defined for the \"ssl\" directive in t:1")),
+                ("server { ssl off; }", None),
+            ] {
+                assert_eq!(found(minor, inner).as_deref(), want, "{minor} {inner}");
             }
         }
     }

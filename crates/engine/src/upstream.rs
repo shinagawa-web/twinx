@@ -73,7 +73,7 @@ impl StickyCookie {
             if seen.contains(&key) { return Err(format!("\"sticky\" directive parameter \"{key}\" is duplicate")) }
             seen.push(key);
             let value = value.unwrap_or_default();
-            if value.is_empty() && !flag { return Err(format!("\"sticky\" directive no value for \"{key}\"")) }
+            if value.is_empty() && matches!(key, "domain" | "path") { return Err(format!("\"sticky\" directive no value for \"{key}\"")) }
             let invalid = || format!("\"sticky\" directive invalid \"{key}\" parameter value");
             match key {
                 "expires" if value == "max" => c.expires = Some(Expires::Max),
@@ -178,6 +178,8 @@ mod tests {
         assert_eq!(err("s secure=1"), "unknown parameter \"secure=1\"");
         assert_eq!(err("s expires=-1"), "\"sticky\" directive invalid \"expires\" parameter value");
         assert_eq!(err("s samesite=bad"), "\"sticky\" directive invalid \"samesite\" parameter value");
+        assert_eq!(err("s samesite="), "\"sticky\" directive invalid \"samesite\" parameter value");
+        assert_eq!(err("s expires="), "\"sticky\" directive invalid \"expires\" parameter value");
         assert_eq!(err("s domain="), "\"sticky\" directive no value for \"domain\"");
         assert_eq!(err("s secure secure"), "\"sticky\" directive parameter \"secure\" is duplicate");
     }
