@@ -1,0 +1,163 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080 quic reuseport default_server;
+        listen 8080 ssl;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        return 200 "default";
+    }
+    server {
+        listen 8080 quic;
+        listen 8080 ssl;
+        server_name off;
+        http3 off;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        return 200 "off";
+    }
+}
+'''
+
+[[request]]
+path = "/"
+version = "3"
+method = "CONNECT"
+
+[[request]]
+path = "/"
+version = "3"
+method = "CONNECT"
+host = "off"
+
+[[request]]
+path = "/"
+version = "3"
+method = "CONNECT"
+headers = { Host = "off" }
+
+[[request]]
+path = "localhost:8080"
+version = "3"
+method = "CONNECT"
+
+[[request]]
+path = "/../x"
+version = "3"
+method = "CONNECT"
+
+[[request]]
+path = "/%zz"
+version = "3"
+method = "CONNECT"
+
+[[request]]
+path = "/"
+version = "3"
+method = "TRACE"
+
+[[request]]
+path = "/"
+version = "3"
+method = "TRACE"
+host = "off"
+
+[[request]]
+path = "/"
+version = "3"
+method = "TRACE"
+headers = { Host = "off" }
+
+[[request]]
+path = "localhost:8080"
+version = "3"
+method = "TRACE"
+
+[[request]]
+path = "/../x"
+version = "3"
+method = "TRACE"
+
+[[request]]
+path = "/%zz"
+version = "3"
+method = "TRACE"
+
+[[request]]
+path = "/"
+version = "3"
+headers = { Connection = "close" }
+
+[[request]]
+path = "/"
+version = "3"
+headers = { Keep-Alive = "1" }
+
+[[request]]
+path = "/"
+version = "3"
+headers = { Transfer-Encoding = "chunked" }
+
+[[request]]
+path = "/"
+version = "3"
+headers = { Transfer-Encoding = "gzip" }
+
+[[request]]
+path = "/"
+version = "3"
+headers = { Upgrade = "h2c" }
+
+[[request]]
+path = "/"
+version = "3"
+headers = { Proxy-Connection = "close" }
+
+[[request]]
+path = "/"
+version = "3"
+headers = { TE = "gzip" }
+
+[[request]]
+path = "/"
+version = "3"
+headers = { TE = "" }
+
+[[request]]
+path = "/"
+version = "3"
+headers = { TE = "trailers, gzip" }
+
+[[request]]
+path = "/"
+version = "3"
+headers = { TE = "trailers" }
+
+[[request]]
+path = "/"
+version = "3"
+headers = { TE = "Trailers" }
+
+[[request]]
+path = "/"
+version = "3"
+headers = { te = "trailers", TE = "trailers" }
+
+[[request]]
+path = "/"
+version = "3"
+method = "TRACE"
+headers = { Connection = "close" }
+
+[[request]]
+path = "/"
+version = "3"
+host = "off"
+headers = { Connection = "close" }
+
+[[request]]
+path = "/"
+version = "3"
+host = "off"
+headers = { TE = "gzip" }

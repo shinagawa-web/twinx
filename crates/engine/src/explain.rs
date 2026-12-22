@@ -119,6 +119,10 @@ pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>
             Err(Some(status)) => return Ok(Err(status)),
             Err(None) => return Err(H2_RESET.into()),
         }
+        if h2 {
+            let counted = kept.headers.iter().filter(|(n, _)| n != "cookie").count();
+            if crate::nginx_version::since("1.29") && counted > reading.max_headers as usize { return Ok(Err(400)) }
+        }
         if h2 && !ask.host_header && kept.headers.last().is_some_and(|(n, _)| n == "host") { reading = level_of(v) }
     }
     let ask = &kept;
@@ -140,8 +144,7 @@ pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>
     }
     let Ok(found) = named(host.as_deref(), &steps) else { return Ok(Err(parsed.err().unwrap_or(500))) };
     let server = found.as_ref().map_or_else(|| default, |f| f.0);
-    let counted = if h2 { ask.headers.iter().filter(|(n, _)| !n.eq_ignore_ascii_case("cookie")).count() } else { headers.len() };
-    if crate::nginx_version::since("1.29") && counted > server.level.max_headers as usize { return Ok(Err(400)) }
+    if !h2 && crate::nginx_version::since("1.29") && headers.len() > server.level.max_headers as usize { return Ok(Err(400)) }
     if h3 && host.is_some() && !server.level.http3 { return Ok(Err(421)) }
     if let Err(status) = compared.and(parsed) { return Ok(Err(status)) }
     if http2 && !speaks(server) { return Ok(Err(421)) }
@@ -394,12 +397,13 @@ mod tests {
             assert_eq!(status(minor, &method("TRACE", "/", with(3, "HTTP/1.1", 0))), Some(400), "{minor}");
             assert_eq!(status(minor, &method("TRACE", "/", with(3, "HTTP/2.0", 0))), Some(405), "{minor}");
             assert_eq!(status(minor, &method("TRACE", "/", with(4, "HTTP/2.0", 0))), Some(400), "{minor}");
-            assert_eq!(status(minor, &method("CONNECT", "a:443", with(3, "HTTP/2.0", 0))), Some(405), "{minor}");
-            assert_eq!(status(minor, &method("CONNECT", "a:443", with(4, "HTTP/2.0", 0))), Some(400), "{minor}");
+            assert_eq!(status(minor, &method("CONNECT", "/", with(3, "HTTP/2.0", 0))), Some(405), "{minor}");
+            assert_eq!(status(minor, &method("CONNECT", "a:443", with(3, "HTTP/2.0", 0))), Some(400), "{minor}");
+            assert_eq!(status(minor, &method("CONNECT", "/", with(4, "HTTP/2.0", 0))), Some(400), "{minor}");
             assert_eq!(status(minor, &method("CONNECT", "a:443", with(3, "HTTP/1.1", 0))), Some(400), "{minor}");
         }
         assert_eq!(status("1.28", &method("TRACE", "/", with(3, "HTTP/1.1", 0))), Some(405));
-        assert_eq!(status("1.28", &method("CONNECT", "a:443", with(4, "HTTP/2.0", 0))), Some(405));
+        assert_eq!(status("1.28", &method("CONNECT", "/", with(4, "HTTP/2.0", 0))), Some(405));
     }
 
     #[test]
@@ -454,6 +458,45 @@ mod tests {
         }
         let http2 = accepted(&format!("server {{ listen 80 quic; listen 80 ssl; http2 on; http3 off; {tls} }}"));
         assert_eq!(status(&http2, "1.31", &Ask { version: "HTTP/2.0".into(), ..ask("d", "GET", "/") }), Ok("t:3".into()));
+    }
+
+    #[test]
+    fn http3_refusals_follow_the_minor_and_the_order_of_nginx() {
+        let tls = "ssl_certificate c; ssl_certificate_key k;";
+        let a = accepted(&format!("max_headers 3;\nserver {{ listen 80 quic default_server; server_name d; {tls} }}\nserver {{ listen 80 quic; server_name few; max_headers 1; {tls} }}\nserver {{ listen 80 quic; server_name many; max_headers 5; {tls} }}\nserver {{ listen 80 quic; server_name off; http3 off; {tls} }}"));
+        for minor in ["1.25", "1.26", "1.27", "1.28", "1.29", "1.30", "1.31"] {
+            let sent = |method: &str, target: &str, authority: Option<&str>, headers: &[(&str, &str)]| {
+                let r = Ask { version: "HTTP/3.0".into(), host_header: authority.is_some(), authority: authority.unwrap_or_default().into(), headers: headers.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect(), ..ask("d", method, target) };
+                crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find(minor).unwrap()), || choose(&a.config, &r).unwrap().map(|c| c.server.at.clone()))
+            };
+            for method in ["CONNECT", "TRACE"] {
+                assert_eq!(sent(method, "/", Some("d"), &[]), Err(405), "{minor} {method}");
+                assert_eq!(sent(method, "/", Some("off"), &[]), Err(421), "{minor} {method}");
+                assert_eq!(sent(method, "/", Some("d"), &[("Host", "few")]), Err(400), "{minor} {method}");
+                for target in ["d:80", "/../x", "/%zz"] { assert_eq!(sent(method, target, Some("d"), &[]), Err(400), "{minor} {method} {target}"); }
+            }
+            let hop = minor == "1.31";
+            for (n, v) in [("Connection", "close"), ("Keep-Alive", "1"), ("Transfer-Encoding", "chunked"), ("Transfer-Encoding", "gzip"), ("Upgrade", "h2c"), ("Proxy-Connection", "close"), ("TE", "gzip"), ("TE", ""), ("TE", "trailers, gzip")] {
+                assert_eq!(sent("GET", "/", Some("d"), &[(n, v)]), if hop { Err(400) } else { Ok("t:4".into()) }, "{minor} {n} {v}");
+                assert_eq!(sent("TRACE", "/", Some("d"), &[(n, v)]), Err(if hop { 400 } else { 405 }), "{minor} {n} {v}");
+                assert_eq!(sent("GET", "/", Some("off"), &[(n, v)]), Err(if hop { 400 } else { 421 }), "{minor} {n} {v}");
+            }
+            assert_eq!(sent("GET", "/", Some("d"), &[("TE", "Trailers")]), Ok("t:4".into()), "{minor}");
+            assert_eq!(sent("GET", "/", Some("d"), &[("te", "trailers"), ("TE", "trailers")]), if hop { Err(400) } else { Ok("t:4".into()) }, "{minor}");
+            let limited = matches!(minor, "1.29" | "1.30" | "1.31");
+            let over = |line: &str| if limited { Err(400) } else { Ok(line.to_string()) };
+            let (one, two, three, four) = (("a", "1"), ("b", "1"), ("c", "1"), ("e", "1"));
+            assert_eq!(sent("GET", "/", Some("d"), &[one, two, three, ("Cookie", "x=y")]), Ok("t:4".into()), "{minor}");
+            assert_eq!(sent("GET", "/", Some("d"), &[one, two, three, four]), over("t:4"), "{minor}");
+            assert_eq!(sent("TRACE", "/", Some("d"), &[one, two, three, four]), Err(if limited { 400 } else { 405 }), "{minor}");
+            assert_eq!(sent("GET", "/", Some("few"), &[one]), Ok("t:5".into()), "{minor}");
+            assert_eq!(sent("GET", "/", Some("few"), &[one, two]), over("t:5"), "{minor}");
+            assert_eq!(sent("GET", "/", Some("many"), &[one, two, three, four]), Ok("t:6".into()), "{minor}");
+            assert_eq!(sent("GET", "/", None, &[one, two, ("Host", "few")]), Ok("t:5".into()), "{minor}");
+            assert_eq!(sent("GET", "/", None, &[("Host", "few"), one]), over("t:5"), "{minor}");
+            assert_eq!(sent("GET", "/", None, &[one, two, three, ("Host", "many")]), over("t:6"), "{minor}");
+            assert_eq!(sent("GET", "/", None, &[("Host", "many"), one, two, three, four]), Ok("t:6".into()), "{minor}");
+        }
     }
 
     #[test]

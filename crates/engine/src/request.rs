@@ -22,7 +22,7 @@ pub fn parse<K: Kind>(to: Head<'_>, head: &[u8], level: &LevelOf<K>, h2: bool) -
     let (method, target, version) = if before("1.21") { space_in_uri(&to.line).ok_or(400u16)? } else {
         match [(); 4].map(|()| words.next()) { [Some(m), Some(t), Some(v), None] => (m, t, v), [Some(m @ "GET"), Some(t), None, _] => (m, t, ""), _ => return Err(400) }
     };
-    let connect = method == "CONNECT" && (h2 && since("1.21") || since("1.29"));
+    let connect = method == "CONNECT" && !h2 && since("1.29");
     *to.method = method.to_string();
     let valid_method = method.bytes().all(|c| c.is_ascii_uppercase() || c == b'_' || c == b'-');
     if !valid_method { return Err(400); }
@@ -43,7 +43,7 @@ pub fn parse<K: Kind>(to: Head<'_>, head: &[u8], level: &LevelOf<K>, h2: bool) -
     let host = hosts.next();
     if hosts.next().is_some() || (host.is_none() && http11(&*to.line)) { return Err(400); }
     *to.host = host.map(|h| valid_host(h).ok_or(400u16)).transpose()?;
-    if connect { return Err(if !h2 && (target.starts_with('/') || !target.contains(':') || since("1.31") && target.ends_with(':')) { 400 } else { 405 }); }
+    if connect { return Err(if target.starts_with('/') || !target.contains(':') || since("1.31") && target.ends_with(':') { 400 } else { 405 }); }
     if target.bytes().any(|c| c == 0 || c == b'\r' || since("1.21") && (c < 0x20 || c == 0x7f)) { return Err(400); }
     let target = target.split('#').next().unwrap_or_default();
     if h2 && !target.starts_with('/') { return Err(400); }
@@ -326,7 +326,9 @@ mod tests {
         for minor in ["1.21", "1.22", "1.28", "1.29", "1.31"] {
             assert_eq!(at(minor, || run_h2(head)), Err(405), "{minor}");
         }
-        assert_eq!(at("1.20", || run_h2(b"CONNECT a:443 HTTP/2.0\r\nHost: a\r\n\r\n")), Err(400));
+        for minor in ["1.20", "1.21", "1.28", "1.31"] {
+            for head in [&b"CONNECT a:443 HTTP/2.0\r\nHost: a\r\n\r\n"[..], b"CONNECT /../x HTTP/2.0\r\nHost: a\r\n\r\n"] { assert_eq!(at(minor, || run_h2(head)), Err(400), "{minor}"); }
+        }
     }
 
     #[test]

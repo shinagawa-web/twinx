@@ -1,0 +1,104 @@
+conf = '''
+events { }
+http {
+    max_headers 3;
+    server {
+        listen 8080 quic reuseport default_server;
+        listen 8080 ssl;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        return 200 "default";
+    }
+    server {
+        listen 8080 quic;
+        listen 8080 ssl;
+        server_name few;
+        max_headers 1;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        return 200 "few";
+    }
+    server {
+        listen 8080 quic;
+        listen 8080 ssl;
+        server_name many;
+        max_headers 5;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        return 200 "many";
+    }
+    server {
+        listen 8080 quic;
+        listen 8080 ssl;
+        server_name off;
+        http3 off;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        return 200 "off";
+    }
+}
+'''
+
+[[request]]
+path = "/"
+version = "3"
+headers = { X-A = "1", X-B = "1", X-C = "1", Cookie = "x=y" }
+
+[[request]]
+path = "/"
+version = "3"
+headers = { X-A = "1", X-B = "1", X-C = "1", X-D = "1" }
+
+[[request]]
+path = "/"
+version = "3"
+method = "TRACE"
+headers = { X-A = "1", X-B = "1", X-C = "1", X-D = "1" }
+
+[[request]]
+path = "/"
+version = "3"
+host = "off"
+headers = { X-A = "1", X-B = "1", X-C = "1", X-D = "1" }
+
+[[request]]
+path = "/"
+version = "3"
+host = "few"
+headers = { X-A = "1" }
+
+[[request]]
+path = "/"
+version = "3"
+host = "few"
+headers = { X-A = "1", X-B = "1" }
+
+[[request]]
+path = "/"
+version = "3"
+host = "many"
+headers = { X-A = "1", X-B = "1", X-C = "1", X-D = "1" }
+
+[[request]]
+path = "/"
+version = "3"
+host = false
+headers = { X-A = "1", X-B = "1", Host = "few" }
+
+[[request]]
+path = "/"
+version = "3"
+host = false
+headers = { Host = "few", X-A = "1" }
+
+[[request]]
+path = "/"
+version = "3"
+host = false
+headers = { X-A = "1", X-B = "1", X-C = "1", Host = "many" }
+
+[[request]]
+path = "/"
+version = "3"
+host = false
+headers = { Host = "many", X-A = "1", X-B = "1", X-C = "1", X-D = "1" }

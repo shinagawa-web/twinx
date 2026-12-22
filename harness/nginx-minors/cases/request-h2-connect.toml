@@ -19,3 +19,13 @@ method = "CONNECT"
 path = "/"
 version = "2"
 method = "GET"
+
+[[request]]
+path = "localhost:8080"
+version = "2"
+method = "CONNECT"
+
+[[request]]
+path = "/../x"
+version = "2"
+method = "CONNECT"
