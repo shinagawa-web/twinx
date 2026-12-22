@@ -1,0 +1,20 @@
+conf = '''
+events { }
+http {
+    http2_idle_timeout 3m;
+    http2_push_preload on;
+    http2_max_field_size 8k;
+    gzip_types text/html text/css;
+    ssl_protocols TLSv1.2 TLSv1.2;
+    upstream a {
+        ip_hash;
+        least_conn;
+        server 127.0.0.1:9000;
+    }
+    server {
+        listen 8080 http2 nosuch;
+        allow 10.0.0.1/8;
+    }
+}
+}
+'''

@@ -192,8 +192,9 @@ pub fn analyze<T>(text: &[u8], file: &Path, files: &impl Files, host: &dyn Host,
         Ok(p) => p,
         Err(e) => {
             let (read, _) = crate::config::read_up_to_error(text, file, dir, files);
-            let e = wrapping(&read.directives).map_or_else(|| crate::check::first_refusal(&read.directives, Context::Main), |_| None).unwrap_or(e);
-            return Analysis { included: 0, wrapped: None, answer: Err(e.into()), notes: notes.into_vec(), warnings: Vec::new() }
+            let mut warnings = Vec::new();
+            let e = wrapping(&read.directives).map_or_else(|| crate::check::refusal_noting(&read.directives, Context::Main, &mut warnings), |_| None).unwrap_or(e);
+            return Analysis { included: 0, wrapped: None, answer: Err(e.into()), notes: notes.into_vec(), warnings }
         }
     };
     let included = parsed.read.len();
@@ -900,6 +901,13 @@ mod tests {
             let path = format!("{module}_cache_path /tmp/c keys_zone=z:1m use_temp_path=x;\n");
             assert_eq!(checked_at("1.31", &path).error, Some(said("invalid use_temp_path value \"use_temp_path=x\", it must be \"on\" or \"off\"", "/c/t.conf", 1)), "{module}");
         }
+    }
+
+    #[test]
+    fn the_warnings_before_a_syntax_error_are_reported() {
+        let report = checked("events { }\nhttp {\nsend_lowat 1k;\n;\nsend_lowat 1k;\n}\n", Vec::new());
+        assert_eq!(report.warnings, [said("\"send_lowat\" is not supported, ignored", "/c/t.conf", 3)]);
+        assert_eq!(report.error, Some(said("unexpected \";\"", "/c/t.conf", 4)));
     }
 
     #[test]

@@ -1,0 +1,18 @@
+conf = '''
+events { }
+stream {
+    proxy_downstream_buffer 1k;
+    upstream a {
+        least_conn;
+        random;
+        server 127.0.0.1:9000;
+    }
+    server {
+        listen 8080;
+        allow 10.0.0.1/8;
+        proxy_pass a;
+        ;
+        deny 10.0.0.1/8;
+    }
+}
+'''

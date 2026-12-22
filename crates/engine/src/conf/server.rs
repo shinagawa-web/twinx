@@ -1,5 +1,5 @@
 use super::*;
-use crate::nginx_version::{before, since};
+use crate::nginx_version::since;
 
 impl Builder<'_> {
     pub fn server(&mut self, block: &[Directive], parent: &ReadLevel, at: &str, end: &str) -> Result<ReadServer, String> {
@@ -18,8 +18,7 @@ impl Builder<'_> {
                     let valued = |a: &String| a.contains('=');
                     let params = http_listening(&d.args[1..], &d.at);
                     for a in d.args[1..].iter().take(params.as_ref().map_or_else(|(i, _)| i + 1, |_| usize::MAX)) {
-                        if a == "http2" && since("1.25") { self.obsolete.push(format!("the \"listen ... http2\" directive is deprecated, use the \"http2\" directive instead in {}", d.at)) }
-                        if a == "spdy" && before("1.19") { self.obsolete.push(format!("invalid parameter \"spdy\": ngx_http_spdy_module was superseded by ngx_http_v2_module in {}", d.at)) }
+                        self.obsolete.extend(crate::listen::superseded(a, &d.at));
                     }
                     let params = params.map_err(|(_, e)| e)?;
                     if let Some(a) = d.args[1..].iter().find(|a| a.starts_with("accept_filter=")) {

@@ -21,11 +21,15 @@ pub fn check(main: &[Directive]) -> Checked {
 }
 
 pub fn first_refusal(block: &[Directive], ctx: Context) -> Option<String> {
-    refusal_in(block, ctx, &mut Vec::new(), true)
+    refusal_noting(block, ctx, &mut Vec::new())
+}
+
+pub fn refusal_noting(block: &[Directive], ctx: Context, warnings: &mut Vec<String>) -> Option<String> {
+    refusal_in(block, ctx, &mut Vec::new(), true, warnings)
 }
 
 pub fn earliest(main: &[Directive], error: String) -> String {
-    let Some(first) = refusal_in(main, Context::Main, &mut Vec::new(), false) else { return error };
+    let Some(first) = refusal_in(main, Context::Main, &mut Vec::new(), false, &mut Vec::new()) else { return error };
     fn places<'a>(block: &'a [Directive], out: &mut Vec<&'a str>) {
         for d in block { out.push(&d.at); places(d.block.as_deref().unwrap_or_default(), out) }
     }
@@ -35,14 +39,55 @@ pub fn earliest(main: &[Directive], error: String) -> String {
     if line(&error).zip(line(&first)).is_some_and(|(e, f)| e < f || e == f && first.starts_with("unknown directive \"")) { error } else { first }
 }
 
-fn refusal_in(block: &[Directive], ctx: Context, defaults: &mut Vec<(String, usize)>, ends: bool) -> Option<String> {
+fn refusal_in(block: &[Directive], ctx: Context, defaults: &mut Vec<(String, usize)>, ends: bool, warnings: &mut Vec<String>) -> Option<String> {
     block.iter().enumerate().find_map(|(i, d)| {
         let refusal = nginx_refusal(&d.name, Some(ctx), d.args.len(), Some(d.block.is_some()));
-        refusal.map(|r| format!("{} in {}", r.text(&d.name), d.at)).or_else(|| crate::listen::listen_refusal(d, ctx)).or_else(|| bad_value(d, ctx)).or_else(|| duplicate(&block[..i], d, ctx, defaults)).or_else(|| {
+        refusal.map(|r| format!("{} in {}", r.text(&d.name), d.at)).or_else(|| {
+            let refusal = crate::listen::listen_refusal(d, ctx);
+            if ctx == Context::HttpServer && d.name == "listen" { listen_warnings(d, refusal.as_deref(), warnings) }
+            refusal
+        }).or_else(|| bad_value(d, ctx)).or_else(|| duplicate(&block[..i], d, ctx, defaults)).or_else(|| {
+            warnings_at(block, i, ctx, warnings);
             let inner = d.block.as_deref().filter(|_| !DATA_BLOCKS.contains(&d.name.as_str()))?;
-            refusal_in(inner, inner_context(ctx, &d.name)?, defaults, ends)
+            refusal_in(inner, inner_context(ctx, &d.name)?, defaults, ends, warnings)
         }).or_else(|| at_block_end(d, ctx).filter(|_| ends))
     })
+}
+
+fn listen_warnings(d: &Directive, refusal: Option<&str>, warnings: &mut Vec<String>) {
+    let params = &d.args[1..];
+    let read = match (crate::listen::http_listening(params, &d.at), refusal) {
+        (Ok(_), None) => params.len(),
+        (Err((i, e)), Some(refusal)) if e == refusal => i,
+        _ => return,
+    };
+    warnings.extend(params[..read].iter().filter_map(|a| crate::listen::superseded(a, &d.at)));
+}
+
+fn warnings_at(block: &[Directive], i: usize, ctx: Context, warnings: &mut Vec<String>) {
+    use Context::*;
+    let (before, d) = (&block[..i], &block[i]);
+    let stream = matches!(ctx, Stream | StreamServer | StreamUpstream);
+    let mail = matches!(ctx, Mail | MailServer);
+    let mut warn = |message: String| warnings.push(format!("{message} in {}", d.at));
+    match d.name.as_str() {
+        "ssl" if crate::units::flag(d).is_ok() => warn("the \"ssl\" directive is deprecated, use the \"listen ... ssl\" directive instead".into()),
+        "send_lowat" | "fastcgi_send_lowat" | "proxy_send_lowat" | "tunnel_send_lowat" if crate::units::size(&d.args[0]).is_ok() => warn(format!("\"{}\" is not supported, ignored", d.name)),
+        "proxy_downstream_buffer" | "proxy_upstream_buffer" if crate::units::size(&d.args[0]).is_ok() => warn(format!("the \"{}\" directive is deprecated, use the \"proxy_buffer_size\" directive instead", d.name)),
+        "server_name" if !mail => d.args.iter().take_while(|n| crate::server_name::invalid(n).is_none()).filter(|n| n.contains('/')).for_each(|n| warn(format!("server name \"{n}\" has suspicious symbols"))),
+        "index" => d.args.iter().rev().skip(1).filter(|a| a.starts_with('/')).for_each(|_| warn("only the last index in \"index\" directive should be absolute".into())),
+        "allow" | "deny" | "set_real_ip_from" => warnings.extend(crate::geo::low_bits(&d.args[0], &d.at)),
+        "addition_types" | "sub_filter_types" | "gzip_types" | "charset_types" | "ssi_types" => warnings.extend(crate::conf::filter::duplicate_types("text/html", block, i)),
+        n if n.ends_with("ssl_protocols") => { let _ = crate::tls_names::protocols_at(before, d, warnings); }
+        _ if matches!(ctx, HttpUpstream | StreamUpstream) => {
+            let redefined = crate::conf::upstream::balancing_redefined(&block[..=i], stream);
+            warnings.extend(redefined.into_iter().filter(|w| w.ends_with(&format!(" in {}", d.at))));
+        }
+        _ => match crate::conf::http2::obsolete(d) {
+            Some(w) => warnings.push(w),
+            None => crate::conf::bitmask::duplicate_values(before, d, warnings),
+        },
+    }
 }
 
 fn at_block_end(d: &Directive, ctx: Context) -> Option<String> {
@@ -472,6 +517,59 @@ mod tests {
             ("mail {\n server {\n  listen 993 ssl;\n }\n", "unexpected end of file, expecting \"}\" in t:5"),
         ] {
             assert_eq!(reported(text, ""), want, "{text}");
+        }
+    }
+
+    fn warned(minor: &str, text: &str) -> (Vec<String>, String) {
+        use crate::nginx_version::{NginxVersion, with};
+        with(Some(NginxVersion::find(minor).unwrap()), || {
+            let (parsed, error) = read_up_to_error(text, Path::new("t"), Path::new("/c"), &Included(""));
+            let mut warnings = Vec::new();
+            let first = refusal_noting(&parsed.directives, Context::Main, &mut warnings).or(error).unwrap();
+            (warnings, first)
+        })
+    }
+
+    #[test]
+    fn warnings_before_a_syntax_error_are_kept_in_order() {
+        let http2 = |line: usize| format!("the \"listen ... http2\" directive is deprecated, use the \"http2\" directive instead in t:{line}");
+        let ssl = |line: usize| format!("the \"ssl\" directive is deprecated, use the \"listen ... ssl\" directive instead in t:{line}");
+        let lowat = |line: usize| format!("\"send_lowat\" is not supported, ignored in t:{line}");
+        let text = "http {\n send_lowat 1k;\n server {\n  listen 80 http2;\n  server_name a/b c d/e;\n  ;\n  send_lowat 1k;\n }\n}\n";
+        let names = ["a/b", "d/e"].map(|n| format!("server name \"{n}\" has suspicious symbols in t:5"));
+        let error = "unexpected \";\" in t:6".to_string();
+        assert_eq!(warned("1.31", text), ([vec![lowat(2), http2(4)], names.to_vec()].concat(), error.clone()));
+        assert_eq!(warned("1.24", text), ([vec![lowat(2)], names.to_vec()].concat(), error));
+        let text = "http {\n send_lowat 1k;\n ssl off;\n send_lowat 1k;\n}\n}\n";
+        assert_eq!(warned("1.24", text), (vec![lowat(2), ssl(3), lowat(4)], "unexpected \"}\" in t:6".into()));
+        assert_eq!(warned("1.25", text), (vec![lowat(2)], "unknown directive \"ssl\" in t:3".into()));
+    }
+
+    #[test]
+    fn a_refused_listen_warns_only_of_the_parameters_before_the_refused_one() {
+        let http2 = "the \"listen ... http2\" directive is deprecated, use the \"http2\" directive instead in t:2".to_string();
+        for (args, warnings) in [("80 http2 nosuch", vec![http2]), ("80 nosuch http2", Vec::new()), ("80:x http2", Vec::new())] {
+            let (said, error) = warned("1.31", &format!("http {{ server {{\nlisten {args};\nlisten 81 http2;\n}} }}\n}}\n"));
+            assert_eq!(said, warnings, "{args}");
+            assert!(error.ends_with(" in t:2"), "{error}");
+        }
+    }
+
+    #[test]
+    fn each_kind_of_warning_is_read_before_a_syntax_error() {
+        for (minor, text, want) in [
+            ("1.31", "http {\nhttp2_idle_timeout 1m;\nhttp2_push off;\n;", vec!["the \"http2_idle_timeout\" directive is obsolete, use the \"keepalive_timeout\" directive instead in t:2", "the \"http2_push\" directive is obsolete, ignored in t:3"]),
+            ("1.24", "http {\nhttp2_push off;\n;", vec![]),
+            ("1.31", "http {\nindex /a /b c;\nallow 10.0.0.1/8;\ngzip_types text/html;\n;", vec!["only the last index in \"index\" directive should be absolute in t:2", "only the last index in \"index\" directive should be absolute in t:2", "low address bits of 10.0.0.1/8 are meaningless in t:3", "duplicate MIME type \"text/html\" in t:4"]),
+            ("1.31", "http {\nproxy_next_upstream error;\nproxy_next_upstream error;\n;", vec!["duplicate value \"error\" in t:3"]),
+            ("1.31", "http {\nssl_protocols TLSv1.2 TLSv1.2;\n;", vec!["duplicate value \"TLSv1.2\" in t:2"]),
+            ("1.31", "http {\nupstream a {\nip_hash;\nleast_conn;\nrandom;\n;", vec!["load balancing method redefined in t:4", "load balancing method redefined in t:5"]),
+            ("1.31", "stream {\nproxy_upstream_buffer 1k;\n;", vec!["the \"proxy_upstream_buffer\" directive is deprecated, use the \"proxy_buffer_size\" directive instead in t:2"]),
+            ("1.24", "mail {\nssl on;\n;", vec!["the \"ssl\" directive is deprecated, use the \"listen ... ssl\" directive instead in t:2"]),
+        ] {
+            let (said, error) = warned(minor, text);
+            assert_eq!(said, want, "{text}");
+            assert!(error.starts_with("unexpected \";\""), "{error}");
         }
     }
 

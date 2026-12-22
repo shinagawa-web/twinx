@@ -1,0 +1,14 @@
+conf = '''
+events { }
+http {
+    send_lowat 1k;
+    server {
+        listen 8080 http2;
+        server_name a.example/x b.example;
+        index /a b;
+        ;
+        listen 8081 http2;
+        send_lowat 1k;
+    }
+}
+'''

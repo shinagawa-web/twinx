@@ -78,6 +78,14 @@ pub fn http_listening(args: &[String], at: &str) -> Result<Listening, (usize, St
     listening(args, at, &allowed, |a, at| format!("invalid parameter \"{a}\" in {at}"))
 }
 
+pub fn superseded(param: &str, at: &str) -> Option<String> {
+    match param {
+        "http2" if since("1.25") => Some(format!("the \"listen ... http2\" directive is deprecated, use the \"http2\" directive instead in {at}")),
+        "spdy" if before("1.19") => Some(format!("invalid parameter \"spdy\": ngx_http_spdy_module was superseded by ngx_http_v2_module in {at}")),
+        _ => None,
+    }
+}
+
 pub fn stream_listening(args: &[String], at: &str) -> Result<Listening, String> {
     let allowed: Vec<&str> = ["udp", "bind", "backlog=", "rcvbuf=", "sndbuf=", "ipv6only=", "reuseport", "ssl", "so_keepalive=", "proxy_protocol"].into_iter()
         .chain(since("1.21").then_some("fastopen="))
