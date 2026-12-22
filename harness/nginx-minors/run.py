@@ -218,8 +218,8 @@ def load(path):
             sys.exit(f"{path.name}: a request needs path, may have {sorted(REQUEST_KEYS - {'path'})}; unknown keys {sorted(unknown)}")
         if "unix" in r and not (isinstance(r["unix"], str) and r["unix"].endswith(".sock") and "/" not in r["unix"]):
             sys.exit(f"{path.name}: unix must be a socket file name ending in .sock, made in the case directory")
-        if "sni" in r and not (isinstance(r["sni"], str) and r["sni"] and "unix" not in r and r.get("version") not in ("2", "3")):
-            sys.exit(f"{path.name}: sni must be a non-empty server name, on a request without unix or version 2 or 3")
+        if "sni" in r and not (isinstance(r["sni"], str) and r["sni"] and "unix" not in r and r.get("version") != "2"):
+            sys.exit(f"{path.name}: sni must be a non-empty server name, on a request without unix or version 2")
         if r.get("version") == "3" and "unix" in r:
             sys.exit(f"{path.name}: a version 3 request goes over UDP and cannot have unix")
     return data
@@ -333,6 +333,9 @@ def send_h3(ip, r):
     from aioquic.h3.events import DataReceived, HeadersReceived
     from aioquic.quic.configuration import QuicConfiguration
     from aioquic.quic.events import ConnectionTerminated, StreamReset
+    from aioquic.tls import AlertDescription
+
+    alerts = []
 
     class Client(QuicConnectionProtocol):
         def __init__(self, *args, **kwargs):
@@ -346,6 +349,8 @@ def send_h3(ip, r):
                 self.ended = f"stream reset {event.error_code}"
                 self.done.set()
             if isinstance(event, ConnectionTerminated):
+                if 0x100 <= event.error_code < 0x200:
+                    alerts.append(event.error_code - 0x100)
                 self.ended = self.ended or f"connection closed {event.error_code}"
                 self.done.set()
             for e in self.h3.handle_event(event):
@@ -374,6 +379,9 @@ def send_h3(ip, r):
     try:
         status, body, ended = asyncio.run(asyncio.wait_for(run(), 6))
     except (TimeoutError, ConnectionError) as e:
+        if alerts:
+            known = alerts[0] in AlertDescription._value2member_map_
+            return f"handshake alert {AlertDescription(alerts[0]).name if known else alerts[0]}"
         return f"no answer over QUIC ({type(e).__name__})"
     if status is None:
         return ended or "no answer over QUIC"

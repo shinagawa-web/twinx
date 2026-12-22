@@ -92,7 +92,7 @@ export interface ExplainLocation extends Place {
 export interface ExplainAnswer {
   error: Message | null;
   notes: Message[];
-  handshake: "unrecognized_name" | "access_denied" | null;
+  handshake: "unrecognized_name" | "access_denied" | "no_application_protocol" | null;
   status: number | null;
   server: ExplainServer | null;
   location: ExplainLocation | null;

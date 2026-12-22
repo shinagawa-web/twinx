@@ -1,0 +1,107 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080 quic reuseport default_server;
+        listen 8080 ssl;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        return 200 "default";
+    }
+    server {
+        listen 8080 quic;
+        listen 8080 ssl;
+        server_name off;
+        http3 off;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        return 200 "off";
+    }
+    server {
+        listen 8080 quic;
+        listen 8080 ssl;
+        server_name hq;
+        http3 off;
+        http3_hq on;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        return 200 "hq";
+    }
+    server {
+        listen 8080 quic;
+        listen 8080 ssl;
+        server_name both;
+        http3_hq on;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        return 200 "both";
+    }
+    server {
+        listen 8080 quic;
+        listen 8080 ssl;
+        server_name rejecting;
+        http3 off;
+        ssl_reject_handshake on;
+        return 200 "rejecting";
+    }
+}
+'''
+
+[[request]]
+path = "/"
+version = "3"
+host = "off"
+sni = "off"
+
+[[request]]
+path = "/"
+version = "3"
+host = "default"
+sni = "OFF"
+
+[[request]]
+path = "/"
+version = "3"
+host = "both"
+sni = "off"
+
+[[request]]
+path = "/"
+version = "3"
+host = "hq"
+sni = "hq"
+
+[[request]]
+path = "/"
+version = "3"
+host = "both"
+sni = "both"
+
+[[request]]
+path = "/"
+version = "3"
+host = "off"
+sni = "both"
+
+[[request]]
+path = "/"
+version = "3"
+host = "default"
+sni = "default"
+
+[[request]]
+path = "/"
+version = "3"
+host = "off"
+sni = "other"
+
+[[request]]
+path = "/"
+version = "3"
+host = "rejecting"
+sni = "rejecting"
+
+[[request]]
+path = "/"
+host = "off"
+sni = "off"

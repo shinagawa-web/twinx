@@ -170,7 +170,9 @@ pub fn handshake(config: &ReadConfig, ask: &Ask) -> Result<Option<&'static str>,
     let found = crate::request::valid_host(sni).and_then(|s| named(config, on, h3, Some(&s), &Default::default()).ok().flatten()).map(|f| f.0);
     let resumed = ask.resumed_hostname.as_deref().is_some_and(|h| h != sni);
     if resumed && found.is_some_and(|s| s.level.ssl_verify_client > 0) && crate::nginx_version::since("1.27") && crate::nginx_version::before("1.29") { return Ok(Some("access_denied")) }
-    Ok(found.unwrap_or_else(|| default_server(config, on, h3)).level.ssl_reject_handshake.then_some("unrecognized_name"))
+    let level = &found.unwrap_or_else(|| default_server(config, on, h3)).level;
+    if level.ssl_reject_handshake { return Ok(Some("unrecognized_name")) }
+    Ok((h3 && !level.http3).then_some("no_application_protocol"))
 }
 
 impl Chosen<'_> {
@@ -308,6 +310,31 @@ mod tests {
         for minor in ["1.26", "1.29", "1.31"] {
             assert_eq!(at(minor, &|| alert("v", Some("s"))), None);
             assert_eq!(at(minor, &|| alert("r", Some("v"))), Some("unrecognized_name"));
+        }
+    }
+
+    #[test]
+    fn refuses_h3_in_alpn_when_the_server_chosen_by_sni_has_http3_off() {
+        let tls = "ssl_certificate c; ssl_certificate_key k;";
+        let verify = "ssl_verify_client on; ssl_client_certificate ca;";
+        let a = accepted(&format!("server {{ listen 443 quic default_server; listen 443 ssl; server_name d; {tls} }}\nserver {{ listen 443 quic; listen 443 ssl; server_name off; http3 off; {tls} {verify} }}\nserver {{ listen 443 quic; server_name hq; http3 off; http3_hq on; {tls} }}\nserver {{ listen 443 quic; server_name both; http3_hq on; {tls} }}\nserver {{ listen 443 quic; server_name r; http3 off; ssl_reject_handshake on; }}"));
+        let b = accepted(&format!("http3 off;\nserver {{ listen 443 quic default_server; server_name d; {tls} }}\nserver {{ listen 443 quic; server_name on; http3 on; {tls} }}"));
+        let h3 = |sni: Option<&str>| Ask { version: "HTTP/3.0".into(), port: 443, sni: sni.map(Into::into), ..ask("d", "GET", "/") };
+        let refused = Some("no_application_protocol");
+        for minor in ["1.25", "1.26", "1.27", "1.28", "1.29", "1.30", "1.31"] {
+            let alert = |c: &crate::conf::Accepted, r: &Ask| crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find(minor).unwrap()), || handshake(&c.config, r).unwrap());
+            for (sni, expected) in [("off", refused), ("OFF", refused), ("hq", refused), ("both", None), ("d", None), ("x", None), ("r", Some("unrecognized_name"))] {
+                assert_eq!(alert(&a, &h3(Some(sni))), expected, "{minor} {sni}");
+            }
+            for (sni, expected) in [("d", refused), ("x", refused), ("a/b", refused), ("on", None)] {
+                assert_eq!(alert(&b, &h3(Some(sni))), expected, "{minor} {sni}");
+            }
+            assert_eq!(alert(&a, &h3(None)), None, "{minor}");
+            for version in ["HTTP/1.1", "HTTP/2.0"] {
+                assert_eq!(alert(&a, &Ask { version: version.into(), ..h3(Some("off")) }), None, "{minor} {version}");
+            }
+            let resumed = alert(&a, &Ask { resumed_hostname: Some("d".into()), ..h3(Some("off")) });
+            assert_eq!(resumed, if matches!(minor, "1.27" | "1.28") { Some("access_denied") } else { refused }, "{minor}");
         }
     }
 
