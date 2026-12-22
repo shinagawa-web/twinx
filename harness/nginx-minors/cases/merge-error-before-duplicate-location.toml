@@ -1,0 +1,19 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        location /a { }
+        location /a { }
+    }
+    server {
+        listen 8081;
+        location /b { proxy_buffers 1 4k; }
+    }
+    server {
+        listen 8082;
+        connection_pool_size 16k;
+    }
+}
+}
+'''

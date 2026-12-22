@@ -1,3 +1,4 @@
+use crate::conf::merge::merge_error;
 use crate::conf::same_locations;
 use crate::config::{Directive, Notes};
 use crate::directive_checks::{NOT_BUILT, Refusal, nginx_command, nginx_has, nginx_named, nginx_refusal, nginx_takes};
@@ -93,7 +94,9 @@ fn warnings_at(block: &[Directive], i: usize, ctx: Context, warnings: &mut Vec<S
 fn at_block_end(d: &Directive, ctx: Context) -> Option<String> {
     let block = d.block.as_deref().filter(|_| ctx == Context::Main && d.end != d.at)?;
     match d.name.as_str() {
-        "http" => servers(block).find_map(|s| same_locations(s.block.as_deref()?).err()).or_else(|| uncertified(block)),
+        "http" => merge_error(block).map(|e| format!("{e} in {}", d.end))
+            .or_else(|| servers(block).find_map(|s| same_locations(s.block.as_deref()?).err()))
+            .or_else(|| uncertified(block)),
         "stream" => at_stream_end(block),
         "mail" => at_mail_end(block),
         _ => None,
@@ -577,6 +580,8 @@ mod tests {
     fn a_duplicate_location_at_the_end_of_http_comes_before_a_later_syntax_error() {
         for (text, want) in [
             ("http {\n server {\n  listen 80;\n  location /a { }\n  location /a { }\n }\n}\n}\n", "duplicate location \"/a\" in t:5"),
+            ("http {\n server {\n  location /a { }\n  location /a { }\n }\n server {\n  connection_pool_size 16k;\n }\n}\n}\n", "the \"large_client_header_buffers\" size must be equal to or greater than \"connection_pool_size\" in t:9"),
+            ("http {\n server {\n  location /a { }\n  location /a { proxy_buffers 1 4k; }\n }\n}\n}\n", "there must be at least 2 \"proxy_buffers\" in t:6"),
             ("http {\n server {\n  listen 80;\n  location /a { }\n  location /a { }\n }\n}\nerror_log \"a;\n", "duplicate location \"/a\" in t:5"),
             ("http {\n server {\n  listen 80;\n  location /b { }\n  location /b { }\n  location /a { }\n  location ^~ /a { }\n }\n}\n}\n", "duplicate location \"/a\" in t:7"),
             ("http {\n server {\n  listen 80;\n  location /a-b { }\n  location /a-b { }\n  location /a/b { }\n  location /a/b { }\n }\n}\n}\n", "duplicate location \"/a/b\" in t:7"),
