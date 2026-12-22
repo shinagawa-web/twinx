@@ -1,0 +1,12 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        location / {
+            set $memcached_key $uri;
+            memcached_pass $uri;
+        }
+    }
+}
+'''

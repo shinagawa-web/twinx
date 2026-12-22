@@ -28,19 +28,20 @@ pub fn first_in_http(main: &[Directive], http: &Directive, error: String) -> Str
     error.rsplit_once(" in ").map_or(first.clone(), |(_, at)| format!("{first} in {at}"))
 }
 
-pub fn in_image_filters(main: &[Directive], http: &Directive) -> Option<String> {
+pub fn in_filters_and_memcached(main: &[Directive], http: &Directive) -> Option<String> {
     let i = main.iter().position(|d| d.name == "http" && d.at == http.at)?;
     let (before, block) = (&main[..i], main[i].block.as_deref()?);
-    if !loaded(before, "http_image_filter") { return None }
+    let filters = Filters { image: loaded(before, "http_image_filter"), xslt: false };
     let mut names = Vec::new();
-    image_filters(block, &mut names).ok()?;
+    filters_and_memcached(block, &filters, &mut names).ok()?;
     first_unknown(before, block, names)
 }
 
-fn image_filters<'a>(block: &'a [Directive], out: &mut Vec<&'a str>) -> Result<(), String> {
+fn filters_and_memcached<'a>(block: &'a [Directive], filters: &Filters, out: &mut Vec<&'a str>) -> Result<(), String> {
     for d in block.iter().filter(|d| !DATA_BLOCKS.contains(&d.name.as_str())) {
-        filtered(d, &Filters { image: true, xslt: false }, out)?;
-        image_filters(d.block.as_deref().unwrap_or_default(), out)?;
+        if d.name == "memcached_pass" { used(d, out)? }
+        filtered(d, filters, out)?;
+        filters_and_memcached(d.block.as_deref().unwrap_or_default(), filters, out)?;
     }
     Ok(())
 }
@@ -330,6 +331,56 @@ mod tests {
                 assert_eq!(error(&http, after).as_deref(), expected, "{} {http} {after}", v.minor);
             }
         }
+    }
+
+    fn alone(minor: &str, http: &str, location: &str) -> Option<String> {
+        let text = format!("events {{ }}\nhttp {{\n{http}\nserver {{\nlocation / {{\n{location}\n}}\n}}\n}}\n");
+        crate::report::tests::checked_at(minor, &text).error.map(|e| e.to_string())
+    }
+
+    #[test]
+    fn an_upstream_limit_rate_with_a_variable_is_refused_before_1_27_without_a_syntax_error() {
+        for minor in MINORS {
+            let old = crate::nginx_version::NginxVersion::find(minor).unwrap().minor < "1.27";
+            for module in ["proxy", "fastcgi", "uwsgi", "scgi"] {
+                let invalid = Some(format!("\"{module}_limit_rate\" directive invalid value in /c/t.conf:6"));
+                let error = |value: &str| alone(minor, "", &format!("{module}_limit_rate {value};"));
+                if old { assert_eq!(error("$rate"), invalid, "{minor} {module}") }
+                assert_eq!(error("$uri"), if old { invalid } else { None }, "{minor} {module}");
+                assert_eq!(error("1k"), None, "{minor} {module}");
+            }
+        }
+    }
+
+    #[test]
+    fn memcached_pass_needs_the_key_and_takes_no_variables_without_a_syntax_error() {
+        for minor in MINORS {
+            for (http, location, expected) in [
+                ("", "memcached_pass 127.0.0.1:11211;", Some("unknown \"memcached_key\" variable")),
+                ("", "if ($arg_a) { memcached_pass 127.0.0.1:11211; }", Some("unknown \"memcached_key\" variable")),
+                ("upstream u { server 127.0.0.1:1; }", "memcached_pass u;", Some("unknown \"memcached_key\" variable")),
+                ("", "memcached_pass 127.0.0.1:11211; add_header X $nosuch;", Some("unknown \"memcached_key\" variable")),
+                ("", "add_header X $nosuch; memcached_pass 127.0.0.1:11211;", Some("unknown \"nosuch\" variable")),
+                ("", "set $memcached_key $uri; memcached_pass 127.0.0.1:11211;", None),
+                ("map $uri $Memcached_Key { default a; }", "memcached_pass 127.0.0.1:11211;", None),
+                ("", "memcached_pass 127.0.0.1;", Some("no port in upstream \"127.0.0.1\" in /c/t.conf:6")),
+                ("", "memcached_pass $uri;", Some("no port in upstream \"$uri\" in /c/t.conf:6")),
+                ("", "set $memcached_key a; memcached_pass $uri;", Some("no port in upstream \"$uri\" in /c/t.conf:6")),
+                ("", "set $memcached_key a; memcached_pass $nosuch;", Some("no port in upstream \"$nosuch\" in /c/t.conf:6")),
+                ("", "set $memcached_key a; memcached_pass a$uri;", Some("no port in upstream \"a$uri\" in /c/t.conf:6")),
+                ("upstream $uri { server 127.0.0.1:1; }", "set $memcached_key a; memcached_pass $uri;", None),
+                ("", "set $memcached_key a; memcached_pass unix:/a$uri;", None),
+            ] {
+                assert_eq!(alone(minor, http, location).as_deref(), expected, "{minor} {http} {location}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_memcached_key_may_be_in_a_file_that_was_not_given() {
+        let server = "server { location / { include /d/key.conf; memcached_pass 127.0.0.1:11211; } }";
+        let text = format!("events {{ }}\nhttp {{\n{server}\n}}\n");
+        assert_eq!(crate::report::tests::checked_uploaded(&text, Vec::new()).error, None);
     }
 
     #[test]

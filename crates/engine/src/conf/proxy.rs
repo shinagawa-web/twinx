@@ -162,7 +162,7 @@ impl Builder<'_> {
             "proxy_pass_header" => passed.get_or_insert_default().push(d.args[0].to_ascii_lowercase()),
             "proxy_method" => level.proxy_method = Some(self.template(&d.args[0]).map_err(at)?),
             "proxy_set_body" => level.proxy_set_body = Some(self.template(&d.args[0]).map_err(at)?),
-            "proxy_limit_rate" => level.proxy_limit_rate = size_value(&self.names, &d.args[0]).map_err(at)?,
+            "proxy_limit_rate" => level.proxy_limit_rate = crate::units::upstream_rate(&self.names, &d.args[0]).map_err(at)?,
             _ => return Ok(false),
         }
         Ok(true)

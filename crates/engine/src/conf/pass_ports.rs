@@ -30,6 +30,10 @@ fn module(name: &str) -> Option<PassModule> {
     })
 }
 
+pub fn takes_variables(module: PassModule, a: &str) -> bool {
+    module != PassModule::Memcached && a.contains('$')
+}
+
 pub fn address(module: PassModule, a: &str) -> &str {
     let schemes: &[&str] = match module { PassModule::Proxy => &["http://", "https://"], PassModule::Grpc => &["grpc://", "grpcs://"], PassModule::Uwsgi => &["uwsgi://", "suwsgi://"], _ => &[] };
     schemes.iter().find_map(|s| a.strip_prefix(s)).unwrap_or(a)
@@ -47,7 +51,7 @@ fn host_and_port(rest: &str) -> (&str, Option<u16>) {
 
 fn passes<'a>(block: &'a [Directive], out: &mut Vec<(PassModule, &'a Directive)>) {
     for d in block {
-        if let Some(m) = module(&d.name).filter(|_| d.args.len() == 1 && !d.args[0].contains('$')) { out.push((m, d)) }
+        if let Some(m) = module(&d.name).filter(|m| d.args.len() == 1 && !takes_variables(*m, &d.args[0])) { out.push((m, d)) }
         if !DATA_BLOCKS.contains(&d.name.as_str()) { passes(d.block.as_deref().unwrap_or_default(), out) }
     }
 }

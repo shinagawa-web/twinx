@@ -1042,7 +1042,7 @@ pub fn fill(main: &[Directive], written: &[Directive], prefix: &Path, b: &mut Bu
                 config.warnings.extend(numbers_and_maps(b.host, block)?);
                 config.warnings.extend(level_hashes(b.host, block, Some(d.end.as_str()).filter(|_| !b.partial.contains(&Context::Http)))?);
                 config.warnings.extend(missing_cache_keys(block, &d.end));
-                if b.not_given.is_empty() && !b.partial.contains(&Context::Http) && let Some(e) = crate::unknown_variable::in_image_filters(written, d) { return Err(e) }
+                if b.not_given.is_empty() && !b.partial.contains(&Context::Http) && let Some(e) = crate::unknown_variable::in_filters_and_memcached(written, d) { return Err(e) }
                 variables_hash(b.host, block, false, &mut config.warnings)?;
                 if !b.notes.borrow().refused() { config.conflicts.extend(conflicting_names(b.host, block, &sockets)?) }
                 let names: Vec<Vec<String>> = block.iter().filter(|d| d.name == "server").map(|d| block_server_names(b.host, d)).collect();
@@ -1403,10 +1403,11 @@ impl Builder<'_> {
 
     fn pass(&self, module: PassModule, a: &str) -> Result<PlainPass, String> {
         let wrapped = |plain: &str, secure: &str| match (a.strip_prefix(plain), a.strip_prefix(secure)) { (Some(r), _) => format!("http://{r}"), (_, Some(r)) => format!("https://{r}"), _ => format!("http://{a}") };
-        if module != PassModule::Proxy && !a.contains('$') && let Some(e) = pass_ports::address_error(pass_ports::address(module, a), false) { return Err(e) }
+        if module != PassModule::Proxy && !pass_ports::takes_variables(module, a) && let Some(e) = pass_ports::address_error(pass_ports::address(module, a), false) { return Err(e) }
         let url = match module {
             PassModule::Proxy => return self.proxy(a),
-            PassModule::Fastcgi | PassModule::Memcached => return self.proxy(&format!("http://{a}")),
+            PassModule::Fastcgi => return self.proxy(&format!("http://{a}")),
+            PassModule::Memcached => return self.fixed_proxy(&format!("http://{a}")),
             PassModule::Grpc => wrapped("grpc://", "grpcs://"),
             PassModule::Uwsgi => wrapped("uwsgi://", "suwsgi://"),
             PassModule::Scgi | PassModule::Tunnel => format!("http://{a}"),
@@ -1444,6 +1445,10 @@ impl Builder<'_> {
         if template.0.iter().any(|p| matches!(p, Part::Var(_))) {
             return Ok(PlainPass { host: String::new(), ssl: false, uri: None, url: Some(template), grpc: false, group: PassGroup::Variable });
         }
+        self.fixed_proxy(url)
+    }
+
+    fn fixed_proxy(&self, url: &str) -> Result<PlainPass, String> {
         let (rest, ssl) = url.strip_prefix("http://").map(|r| (r, false)).or_else(|| Some((url.strip_prefix("https://")?, true))).ok_or("invalid URL prefix")?;
         if let Some(e) = pass_ports::address_error(rest, true) { return Err(e) }
         if let Some((path, uri)) = unix_url(rest) {
