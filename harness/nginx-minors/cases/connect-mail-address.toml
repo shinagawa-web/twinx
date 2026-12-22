@@ -1,0 +1,36 @@
+conf = '''
+events { }
+mail {
+    auth_http 127.0.0.1:9000;
+    server {
+        listen *:2525;
+        protocol smtp;
+        server_name wildcard.example;
+    }
+    server {
+        listen 172.30.0.10:2525;
+        protocol smtp;
+        server_name address.example;
+    }
+    server {
+        listen 127.0.0.1:2526;
+        protocol smtp;
+        server_name loopback.example;
+    }
+    server {
+        listen *:2526;
+        protocol smtp;
+        server_name other-wildcard.example;
+    }
+}
+'''
+
+[[connect]]
+scheme = "mail"
+address = "172.30.0.10"
+port = 2525
+
+[[connect]]
+scheme = "mail"
+address = "172.30.0.10"
+port = 2526

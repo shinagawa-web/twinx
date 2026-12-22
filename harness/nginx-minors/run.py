@@ -93,7 +93,7 @@ NGINX_VERSION = "nginx -V 2>&1; ldd \"$(command -v nginx)\" 2>&1 | grep -i -e pc
 CASE_KEYS = {"binary", "conf", "connect", "differs", "docroot", "files", "gzip", "mtime", "reason", "request"}
 REQUEST_KEYS = {"method", "path", "host", "headers", "version", "unix", "sni", "differs", "reason"}
 CONNECT_KEYS = {"scheme", "address", "port", "tls", "preread", "sni", "differs", "reason"}
-CONNECT_SCHEMES = {"stream"}
+CONNECT_SCHEMES = {"stream", "mail"}
 NETWORK = "twinx-minors"
 SUBNET = "172.30.0.0/24"
 ADDR = "172.30.0.10"
@@ -232,6 +232,8 @@ def load(path):
             sys.exit(f"{path.name}: tls and preread must be true or false, and not both true")
         if "sni" in c and not (isinstance(c["sni"], str) and c["sni"] and (c.get("tls") or c.get("preread"))):
             sys.exit(f"{path.name}: sni must be a non-empty server name, on a connect with tls = true or preread = true")
+        if c["scheme"] == "mail" and ("sni" in c or c.get("preread")):
+            sys.exit(f"{path.name}: a mail connect cannot have sni or preread")
     return data
 
 
@@ -520,6 +522,58 @@ def handshake_alert(e):
     return f"handshake alert {(e.reason or '').removeprefix('TLSV1_').removeprefix('SSLV3_ALERT_').lower()}"
 
 
+MAIL_GREETING = re.compile(r"(?P<smtp>220) (?P<name>\S+) ESMTP ready|(?P<imap>\* OK) IMAP4 ready|(?P<pop3>\+OK) POP3 ready.*")
+MAIL_ASK = {
+    "smtp": (b"EHLO client.example\r\n", re.compile(r"250 .*")),
+    "imap": (b"a CAPABILITY\r\n", re.compile(r"a (?:OK|NO|BAD)\b.*")),
+    "pop3": (b"CAPA\r\n", re.compile(r"\.|-ERR.*")),
+}
+MAIL_STARTTLS = re.compile(r"250[ -]STARTTLS|\* CAPABILITY .*\bSTARTTLS\b.*|STLS")
+MAIL_AUTH = {"smtp": re.compile(r"250[ -]AUTH .*"), "imap": re.compile(r"\* CAPABILITY (?!.*\bLOGINDISABLED\b).*"), "pop3": re.compile(r"SASL .*")}
+
+
+def mail_shown(protocol, name, secured, starttls):
+    return f"mail {protocol}{' ' + name if protocol == 'smtp' else ''} {'over TLS' if secured else 'starttls ' + starttls}"
+
+
+def mail_said(s, secured):
+    with s.makefile("rwb") as f:
+        greeting = f.readline().decode("utf-8", "replace").rstrip("\r\n")
+        m = MAIL_GREETING.fullmatch(greeting)
+        if not m:
+            return f"unknown greeting {greeting!r}"
+        protocol = next(p for p in MAIL_ASK if m.group(p))
+        ask, last = MAIL_ASK[protocol]
+        f.write(ask)
+        f.flush()
+        lines = []
+        while not lines or not last.fullmatch(lines[-1]):
+            line = f.readline()
+            if not line:
+                return f"closed after {lines}"
+            lines.append(line.decode("utf-8", "replace").rstrip("\r\n"))
+    offered = any(MAIL_STARTTLS.fullmatch(line) for line in lines)
+    auth = any(MAIL_AUTH[protocol].fullmatch(line) for line in lines)
+    if offered and secured or not offered and not auth:
+        return f"unexpected capabilities {lines}"
+    return mail_shown(protocol, m.group("name"), secured, "off" if not offered else "on" if auth else "only")
+
+
+def send_mail(c):
+    try:
+        with socket.create_connection((c["address"], c["port"]), timeout=3) as plain:
+            if not c.get("tls"):
+                return mail_said(plain, False)
+            try:
+                secured = tls(plain, None)
+            except ssl.SSLError as e:
+                return handshake_alert(e)
+            with secured as s:
+                return mail_said(s, True)
+    except OSError as e:
+        return f"no mail answer ({type(e).__name__}: {e})"
+
+
 def send_connect(c):
     out = b""
     try:
@@ -624,6 +678,31 @@ def connect_answer(answer):
         return "body " + text
     left = ", ".join(s["name"] for s in answer["not_evaluated"])
     return f"no text for the server at line {(answer.get('server') or {}).get('line')}, not evaluated: {left or '-'}"
+
+
+def mail_answer(answer, conf):
+    if answer.get("error"):
+        return "error " + answer["error"]["message"]
+    settings = collections.defaultdict(list)
+    for s in answer["settings"]:
+        settings[s["name"]].append(s["value"])
+    listens = {}
+    for value in settings["listen"]:
+        address, *parameters = value.split()
+        address = address if ":" in address else f"*:{address}"
+        listens[address.replace("*:", "0.0.0.0:")] = parameters
+    server = answer["server"]
+    if server["address"] not in listens:
+        return f"no listen for {server['address']} in the settings"
+    secured = "ssl" in listens[server["address"]] or settings["ssl"] == ["on"]
+    name = None
+    for text in conf.splitlines()[server["line"]:]:
+        if re.match(r"\s*server\s*\{", text):
+            break
+        if m := re.match(r"\s*server_name\s+([^\s;]+);", text):
+            name = m.group(1)
+            break
+    return mail_shown(settings["protocol"][0], name or "(no server_name in the case)", secured, (settings["starttls"] or ["off"])[0])
 
 
 def request_label(name, i, r):
@@ -786,8 +865,8 @@ def main():
                 explained = [json.loads(line.split("\t", 1)[1]) for line in out.splitlines()]
                 asked = [(request_label(name, i, r), r) for i, r in enumerate(requests)] + [(connect_label(name, i, c), c) for i, c in enumerate(connects)]
                 for (label, r), answer in zip(asked, explained):
-                    got = send_connect(r) if "scheme" in r else send_h3(ip, r) if r.get("version") == "3" else send_h2(ip, r) if r.get("version") == "2" else send(ip, request_bytes(r), root / name / r["unix"] if "unix" in r else None, r.get("sni"))
-                    said = connect_answer(answer) if "scheme" in r else twinx_answer(answer, data["conf"], r)
+                    got = send_mail(r) if r.get("scheme") == "mail" else send_connect(r) if "scheme" in r else send_h3(ip, r) if r.get("version") == "3" else send_h2(ip, r) if r.get("version") == "2" else send(ip, request_bytes(r), root / name / r["unix"] if "unix" in r else None, r.get("sni"))
+                    said = mail_answer(answer, data["conf"]) if r.get("scheme") == "mail" else connect_answer(answer) if "scheme" in r else twinx_answer(answer, data["conf"], r)
                     why = got != said
                     expected = minor in r.get("differs", [])
                     if why and not expected:

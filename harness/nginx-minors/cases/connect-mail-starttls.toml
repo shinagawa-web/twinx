@@ -1,0 +1,148 @@
+conf = '''
+events { }
+mail {
+    auth_http 127.0.0.1:9000;
+    server {
+        listen 2000;
+        protocol smtp;
+        server_name smtp.example;
+        starttls off;
+    }
+    server {
+        listen 2001;
+        protocol smtp;
+        server_name smtp.example;
+        starttls on;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+    }
+    server {
+        listen 2002;
+        protocol smtp;
+        server_name smtp.example;
+        starttls only;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+    }
+    server {
+        listen 2003 ssl;
+        protocol smtp;
+        server_name smtp.example;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+    }
+    server {
+        listen 3000;
+        protocol imap;
+        starttls off;
+    }
+    server {
+        listen 3001;
+        protocol imap;
+        starttls on;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+    }
+    server {
+        listen 3002;
+        protocol imap;
+        starttls only;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+    }
+    server {
+        listen 3003 ssl;
+        protocol imap;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+    }
+    server {
+        listen 4000;
+        protocol pop3;
+        starttls off;
+    }
+    server {
+        listen 4001;
+        protocol pop3;
+        starttls on;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+    }
+    server {
+        listen 4002;
+        protocol pop3;
+        starttls only;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+    }
+    server {
+        listen 4003 ssl;
+        protocol pop3;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+    }
+}
+'''
+
+[[connect]]
+scheme = "mail"
+address = "172.30.0.10"
+port = 2000
+
+[[connect]]
+scheme = "mail"
+address = "172.30.0.10"
+port = 2001
+
+[[connect]]
+scheme = "mail"
+address = "172.30.0.10"
+port = 2002
+
+[[connect]]
+scheme = "mail"
+address = "172.30.0.10"
+port = 2003
+tls = true
+
+[[connect]]
+scheme = "mail"
+address = "172.30.0.10"
+port = 3000
+
+[[connect]]
+scheme = "mail"
+address = "172.30.0.10"
+port = 3001
+
+[[connect]]
+scheme = "mail"
+address = "172.30.0.10"
+port = 3002
+
+[[connect]]
+scheme = "mail"
+address = "172.30.0.10"
+port = 3003
+tls = true
+
+[[connect]]
+scheme = "mail"
+address = "172.30.0.10"
+port = 4000
+
+[[connect]]
+scheme = "mail"
+address = "172.30.0.10"
+port = 4001
+
+[[connect]]
+scheme = "mail"
+address = "172.30.0.10"
+port = 4002
+
+[[connect]]
+scheme = "mail"
+address = "172.30.0.10"
+port = 4003
+tls = true
