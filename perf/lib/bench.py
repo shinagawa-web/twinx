@@ -39,6 +39,7 @@ import certs
 import websocket
 from scenarios import (ANY, BACKEND, BACKEND_H2, BACKEND_TLS, BACKEND_VERIFIED, DNS, ECHO, MTIME, POST_SIZE, SCENARIOS, SLOW,
                        SLOW_UPSTREAM, SLOW_UPSTREAM_DELAY, TEXT)
+from scenarios.body import PAGE
 
 WORK = "/work"
 PORTS = {"nginx": 8080, "twinx": 8082}
@@ -201,7 +202,7 @@ def answer(port, q):
             raise RuntimeError(f"{type(e).__name__}: {e}")
     head = f"{WORK}/head"
     cmd = ["curl", "-sSk", "--max-time", "10", http_version(q),
-           "-D", head, "-o", "/dev/null", "-w", "%{http_code} %{size_download} %{http_version}"]
+           "-D", head, "-o", f"{WORK}/got", "-w", "%{http_code} %{size_download} %{http_version}"]
     for h in q.get("headers", []) + (["Connection: close"] if q.get("close") else []):
         cmd += ["-H", h]
     if q.get("chunked"):
@@ -215,6 +216,7 @@ def answer(port, q):
         raise RuntimeError(f"curl: {out.stderr.strip()}")
     status, length, version = out.stdout.split()
     got = {"status": int(status), "length": int(length), "version": version}
+    got["sha256"] = hashlib.sha256(open(f"{WORK}/got", "rb").read()).hexdigest()
     for line in open(head, newline="").read().split("\r\n"):
         if ":" in line:
             k, v = line.split(":", 1)
@@ -349,6 +351,16 @@ class Server:
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+
+
+def io_of(server):
+    total = {"syscr": 0, "syscw": 0, "wchar": 0}
+    for pid in server.pids():
+        for line in open(f"/proc/{pid}/io"):
+            k, v = line.split(":")
+            if k in total:
+                total[k] += int(v)
+    return total
 
 
 def sockets(port):
@@ -771,7 +783,7 @@ def main():
     certs.make(WORK)
     backend_prefix = f"{WORK}/backend"
     write_prefix(backend_prefix, {"html/4k.bin": 4096, "html/1m.bin": 1 << 20, "html/10m.bin": 10 << 20,
-                                   "html/chunked.html": TEXT})
+                                   "html/chunked.html": TEXT, "html/dense.bin": TEXT, "html/page.bin": PAGE})
     backend = start(args.nginx, backend_prefix, BACKEND_CONF.format(
         prefix=backend_prefix, port=BACKEND, tls=BACKEND_TLS, h2=BACKEND_H2, verified=BACKEND_VERIFIED, work=WORK, body="b" * 100,
         headers=" ".join(f"add_header X-H{i} fifteen;" for i in range(1, 16)),
@@ -887,8 +899,12 @@ def main():
         s = servers[name]
         s.note_workers()
         accepts0 = upstream_accepts(upstream) if upstream else None
+        io0 = io_of(s)
         with Sampler(s) as sample:
             r = fn(s)
+        io1 = io_of(s)
+        if r.get("requests"):
+            r.update({f"{k}_per_request": round((io1[k] - io0[k]) / r["requests"], 3) for k in io0})
         accepts1 = upstream_accepts(upstream) if upstream else None
         if per_request and r.get("requests") and accepts0 is not None and accepts1 is not None:
             # One of the accepts is the second stub_status request itself.
@@ -906,6 +922,40 @@ def main():
         if not check(name):
             r["died"] = True
         return r
+
+    def both(q, name):
+        os.makedirs(profiles, exist_ok=True)
+        slug = f"{profiles}/{name}-" + re.sub(r"[^A-Za-z0-9_]+", "-", q["name"]).strip("-")
+        prepare(q, ["nginx"] if name == "nginx" else ["twinx"], {"nginx": {}})
+        s = servers[name]
+        load(s.port, q, warmup, load_cpu)
+        data = f"{WORK}/both.data"
+        record = subprocess.Popen(["perf", "record", "-N", "-F", "999", "-o", data, "-p", ",".join(str(p) for p in s.pids())],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        time.sleep(0.5)
+        load(s.port, q, 4, load_cpu)
+        record.send_signal(signal.SIGINT)
+        record.communicate()
+        stop(name)
+        report = subprocess.run(["perf", "report", "-i", data, "--stdio", "--no-children", "--sort", "dso,sym", "--percent-limit", "0.3"],
+                                capture_output=True, text=True, timeout=90)
+        open(f"{slug}.txt", "w").write(f"# {name}: {q['name']}\n" + (subprocess.run(["c++filt"], input=report.stdout, capture_output=True, text=True).stdout or report.stdout) + report.stderr)
+        prefix, out = f"{WORK}/{name}", f"{slug}-strace.log"
+        write_prefix(prefix, q.get("files", ()))
+        wrapper = f"{WORK}/ordered-{name}"
+        open(wrapper, "w").write(f'#!/bin/sh\nexec strace -f -s 24 -o {out} {binaries[name]} "$@"\n')
+        os.chmod(wrapper, 0o755)
+        s = start(wrapper, prefix, write_conf(name, q, prefix, len(server_cpu)), server_cpu, name)
+        s.wait()
+        for i in range(3):
+            answer(PORTS[name], q)
+            time.sleep(0.1)
+        for pid in s.children():
+            os.kill(pid, signal.SIGTERM)
+        try:
+            s.proc.wait(8)
+        except subprocess.TimeoutExpired:
+            s.stop()
 
     def profile(q, kept, run):
         """Writes where twinx spends its CPU in a round of q, by symbol."""
@@ -999,7 +1049,11 @@ def main():
             if not measuring:
                 break
         if args.profile and "not_measured" not in state["twinx"]:
-            profile(q, kept or {"nginx": state["nginx"]}, run)
+            for name in names if q.get("both") else ():
+                try:
+                    both(q, name)
+                except Exception as e:
+                    print(f"both of {name}: {e!r}", flush=True)
         sc["rounds"] = scenario_rounds
         sc["servers"] = {n: {**state[n], "median": median_of(runs[n]), "error_sums": error_sums(runs[n]), "runs": runs[n]} for n in here_names}
         scenarios.append(sc)
