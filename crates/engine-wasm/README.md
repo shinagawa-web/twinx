@@ -62,7 +62,7 @@ Give all the files a pattern such as `conf.d/*.conf` matches. With some of them 
 
 ## The answer of `explain`
 
-`explain(files, main, request)` says which server and location take a request, why, and the settings in force there.
+`explain(files, main, request)` says which server and location take a request, why, and the settings in force there. After the nginx version it takes an object with `mtimes`, as `check` does: with both times `explain` answers from the binary base `r.conf.bin` where nginx reads it instead of `r.conf`. Anything else in that object is an `error` in the answer.
 
 ```js
 const answer = explain(files, "nginx.conf", { scheme: "http", host: "example.com", method: "GET", path: "/a.php?b=c" });

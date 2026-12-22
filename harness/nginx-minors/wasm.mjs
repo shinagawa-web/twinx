@@ -18,17 +18,17 @@ const controlled = (path) => {
 for (const path of paths) {
   const files = JSON.parse(readFileSync(path, "utf8"));
   const conf = `${dir}/${basename(path, ".json")}/nginx.conf`;
+  const timed = path.replace(/\.json$/, ".mtime");
+  const lines = existsSync(timed) ? readFileSync(timed, "utf8").split("\n").filter(Boolean) : [];
+  const mtimes = Object.fromEntries(lines.map((line) => line.split("\t")).map(([file, seconds]) => [file, Number(seconds)]));
   if (command === "explain") {
     for (let i = 0; ; i++) {
       const asked = path.replace(/\.json$/, `.request${i}.json`);
       if (!existsSync(asked)) break;
-      console.log(`${asked}\t${JSON.stringify(engine.explain(files, conf, JSON.parse(readFileSync(asked, "utf8")), minor))}`);
+      console.log(`${asked}\t${JSON.stringify(engine.explain(files, conf, JSON.parse(readFileSync(asked, "utf8")), minor, { mtimes }))}`);
     }
     continue;
   }
-  const timed = path.replace(/\.json$/, ".mtime");
-  const lines = existsSync(timed) ? readFileSync(timed, "utf8").split("\n").filter(Boolean) : [];
-  const mtimes = Object.fromEntries(lines.map((line) => line.split("\t")).map(([file, seconds]) => [file, Number(seconds)]));
   const given = path.replace(/\.json$/, ".globals");
   const globals = existsSync(given) ? readFileSync(given, "utf8") : null;
   const held = path.replace(/\.json$/, ".taken");

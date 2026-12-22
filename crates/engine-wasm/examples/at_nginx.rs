@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use twinx_engine::nginx_version::VERSIONS;
-use twinx_engine_wasm::{at_nginx, check_failed, check_json_hosted, explain_failed, explain_json, Machine};
+use twinx_engine_wasm::{at_nginx, check_failed, check_json_hosted, explain_failed, explain_json_timed, Machine};
 
 const CONTAINER: &str = "bpf=no";
 
@@ -42,9 +42,10 @@ fn main() -> ExitCode {
         }
         Some("explain") if args.len() > 4 => {
             let Some(files) = read(&args[3]) else { return ExitCode::FAILURE };
+            let Some(mtimes) = mtimes(&Path::new(&args[3]).with_extension("mtime")) else { return ExitCode::FAILURE };
             for path in &args[4..] {
                 let Some(request) = read(path) else { return ExitCode::FAILURE };
-                println!("{path}\t{}", at_nginx(Some(&args[1]), explain_failed, || explain_json(&files, &args[2], &request)));
+                println!("{path}\t{}", at_nginx(Some(&args[1]), explain_failed, || explain_json_timed(&files, &args[2], &request, mtimes.clone())));
             }
             ExitCode::SUCCESS
         }

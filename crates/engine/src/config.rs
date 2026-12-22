@@ -617,7 +617,7 @@ pub(crate) mod tests {
         }
     }
 
-    struct Timed(Vec<(&'static str, Vec<u8>, i64)>);
+    pub(crate) struct Timed(pub(crate) Vec<(&'static str, Vec<u8>, i64)>);
 
     impl Files for Timed {
         fn read(&self, path: &Path) -> Result<(Vec<u8>, impl Sized), String> {
@@ -684,7 +684,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn geo_base(tail: &[u8], crc_off: u32) -> Vec<u8> {
+    pub(crate) fn geo_base(tail: &[u8], crc_off: u32) -> Vec<u8> {
         let ptr = size_of::<usize>();
         let mut body = 1u32.to_ne_bytes().to_vec();
         body.resize(ptr, 0);

@@ -33,6 +33,10 @@ export interface CheckHost {
   globals?: string | null;
 }
 
+export interface ExplainHost {
+  mtimes?: Record<string, number> | null;
+}
+
 export interface Place {
   file: string | null;
   line: number | null;
@@ -178,18 +182,23 @@ pub fn parse(#[wasm_bindgen(unchecked_param_type = "Files")] files: JsValue, mai
     json_parse(&at_nginx(nginx.as_deref(), |e| error_json(&e), || parse_json(&text, main)))
 }
 
+fn host_text(host: Option<JsValue>) -> String {
+    host.filter(|h| !h.is_null()).map_or("{}".into(), |h| json_stringify_any(&h).ok().and_then(|v| v.as_string()).unwrap_or_default())
+}
+
 #[wasm_bindgen(unchecked_return_type = "CheckAnswer")]
 pub fn check(#[wasm_bindgen(unchecked_param_type = "Files")] files: JsValue, main: &str, #[wasm_bindgen(unchecked_optional_param_type = "string | null")] nginx: Option<String>, #[wasm_bindgen(unchecked_optional_param_type = "boolean | null")] whole: Option<bool>, #[wasm_bindgen(unchecked_optional_param_type = "CheckHost | null")] host: Option<JsValue>) -> JsValue {
     let text = json_stringify(&files).as_string().unwrap_or_default();
-    let host = host.filter(|h| !h.is_null()).map_or("{}".into(), |h| json_stringify_any(&h).ok().and_then(|v| v.as_string()).unwrap_or_default());
+    let host = host_text(host);
     json_parse(&at_nginx(nginx.as_deref(), check_failed, || check_json_given(&text, main, whole.unwrap_or(false), &host)))
 }
 
 #[wasm_bindgen(unchecked_return_type = "ExplainAnswer")]
-pub fn explain(#[wasm_bindgen(unchecked_param_type = "Files")] files: JsValue, main: &str, #[wasm_bindgen(unchecked_param_type = "ExplainRequest")] request: JsValue, nginx: Option<String>) -> JsValue {
+pub fn explain(#[wasm_bindgen(unchecked_param_type = "Files")] files: JsValue, main: &str, #[wasm_bindgen(unchecked_param_type = "ExplainRequest")] request: JsValue, #[wasm_bindgen(unchecked_optional_param_type = "string | null")] nginx: Option<String>, #[wasm_bindgen(unchecked_optional_param_type = "ExplainHost | null")] host: Option<JsValue>) -> JsValue {
     let text = json_stringify(&files).as_string().unwrap_or_default();
     let request = json_stringify_any(&request).ok().and_then(|v| v.as_string()).unwrap_or_default();
-    json_parse(&at_nginx(nginx.as_deref(), explain_failed, || explain_json(&text, main, &request)))
+    let host = host_text(host);
+    json_parse(&at_nginx(nginx.as_deref(), explain_failed, || explain_json_given(&text, main, &request, &host)))
 }
 
 #[wasm_bindgen(unchecked_return_type = "NginxDirective[]")]
@@ -218,6 +227,8 @@ const READ_COST: usize = 64;
 const IMAGE_PREFIX: &str = "/etc/nginx";
 
 const NOT_HOST: &str = "host must be an object with perhaps mtimes, an object that maps paths to whole seconds since 1970, control_api and bpf, each true or false, taken, an array of port numbers, and globals, the text given to nginx -g";
+
+const NOT_EXPLAIN_HOST: &str = "host must be an object with perhaps mtimes, an object that maps paths to whole seconds since 1970";
 
 const NOT_FILES: &str = "files must be an object that maps paths to text or bytes";
 
@@ -472,6 +483,17 @@ pub fn read_host(json: &str) -> Option<(BTreeMap<String, i64>, Machine)> {
         _ => None,
     })?;
     (r.i == r.s.len()).then_some((out, machine))
+}
+
+pub fn read_explain_host(json: &str) -> Option<BTreeMap<String, i64>> {
+    let mut r = Reader { s: json.chars().collect(), i: 0 };
+    let mut out = BTreeMap::new();
+    r.object(|r, k| match k.as_str() {
+        "mtimes" if r.null().is_some() => Some(()),
+        "mtimes" => r.object(|r, k| { out.insert(k, r.integer()?); Some(()) }),
+        _ => None,
+    })?;
+    (r.i == r.s.len()).then_some(out)
 }
 
 pub enum Request {
@@ -978,9 +1000,20 @@ fn stream_json(accepted: &conf::Accepted, to: &Connect, notes: &[Note], unread: 
 }
 
 pub fn explain_json(files_json: &str, main: &str, request_json: &str) -> String {
+    explain_json_timed(files_json, main, request_json, BTreeMap::new())
+}
+
+pub fn explain_json_given(files_json: &str, main: &str, request_json: &str, host_json: &str) -> String {
+    match read_explain_host(host_json) {
+        Some(mtimes) => explain_json_timed(files_json, main, request_json, mtimes),
+        None => explain_failed(NOT_EXPLAIN_HOST.into()),
+    }
+}
+
+pub fn explain_json_timed(files_json: &str, main: &str, request_json: &str, mtimes: BTreeMap<String, i64>) -> String {
     let request = match read_request(request_json) { Ok(request) => request, Err(e) => return explain_failed(e) };
     let Some(map) = read_files(files_json) else { return explain_failed(NOT_FILES.into()) };
-    let files = MapFiles::new(map);
+    let files = MapFiles::new(map).timed(mtimes);
     let (text, _open) = match files.read(Path::new(main)) { Ok(read) => read, Err(e) => return explain_failed(e) };
     let Analysis { answer: accepted, notes, .. } = report::analyze(&text, Path::new(main), &files, &Page(&files), conf::accept);
     let accepted = match accepted { Ok(a) => a, Err(refused) => return answer(Some(&Said::from(refused.error)), &notes, None, None, NOTHING, &[], UNFOLLOWED, false) };
@@ -1146,6 +1179,29 @@ mod tests {
         assert!(said(&wide, older).contains("stale binary geo range base"), "{}", said(&wide, older));
         assert!(said(&wide, newer).contains("CRC32 mismatch in binary geo range base"), "{}", said(&wide, newer));
         assert!(said(&narrow, newer).contains("incompatible binary geo range base"), "{}", said(&narrow, newer));
+    }
+
+    #[test]
+    fn the_mtimes_given_to_explain_decide_which_geo_base_answers() {
+        let mut body = [&1u64.to_ne_bytes()[..], &32u64.to_ne_bytes(), b"b", &[0; 7], &[0; 16]].concat();
+        let ranges = body.len();
+        body.resize(ranges + 0x10000 * 8, 0);
+        let first = 16 + body.len() as u64;
+        body[ranges + 0x0a00 * 8..][..8].copy_from_slice(&first.to_ne_bytes());
+        body.extend([&16u64.to_ne_bytes()[..], &0u16.to_ne_bytes(), &255u16.to_ne_bytes(), &[0; 12]].concat());
+        let crc = !body.iter().fold(!0u32, |crc, &b| (0..8).fold(crc ^ u32::from(b), |c, _| (c >> 1) ^ (0xedb8_8320 & (c & 1).wrapping_neg())));
+        let base = [&b"GEORNG\0\x08"[..], &0x1234_5678u32.to_ne_bytes(), &crc.to_ne_bytes(), &body].concat();
+        let bin = base.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
+        let conf = "events { }\nhttp { geo $arg_a $g { ranges; default none; include r.conf; } server { listen 80; return 200 $g; } }\n";
+        let files = format!("{{\"m\":{},\"r.conf\":\"10.0.0.0-10.0.0.255 t;\",\"r.conf.bin\":[{bin}]}}", quote(conf));
+        let ask = |host: &str| explain_json_given(&files, "m", r#"{"scheme":"http","host":"a","method":"GET","path":"/?a=10.0.0.1"}"#, host);
+        assert!(ask(r#"{"mtimes":{"r.conf":1000,"r.conf.bin":1000}}"#).contains(r#""text":"b""#), "{}", ask(r#"{"mtimes":{"r.conf":1000,"r.conf.bin":1000}}"#));
+        for text in ["{}", r#"{"mtimes":null}"#, r#"{"mtimes":{"r.conf":1000,"r.conf.bin":999}}"#] {
+            assert!(ask(text).contains(r#""text":"t""#), "{text} {}", ask(text));
+        }
+        for bad in ["", "[]", r#"{"globals":""}"#, r#"{"mtimes":{"a":1.5}}"#, "{} x"] {
+            assert_eq!(ask(bad), explain_failed(NOT_EXPLAIN_HOST.into()), "{bad}");
+        }
     }
 
     #[test]

@@ -2,7 +2,7 @@ use std::path::Path;
 
 use crate::browser::REFUSED_SILENTLY;
 use crate::conf;
-use crate::config::{Directive, Files, Note, NoteKind, Notes, Unread, read_noting, read_parameter};
+use crate::config::{Directive, Files, Note, NoteKind, Notes, Unread, level, read_noting, read_parameter};
 use crate::directive_checks::{nginx_command, nginx_has};
 use crate::host::Host;
 use crate::nginx_directives::Context;
@@ -161,6 +161,8 @@ fn reported(analysis: Analysis<(conf::Checked, Vec<String>)>, file: &Path) -> Re
         Ok((c, start)) => (None, said(c.ignored), said(c.warnings), placed(c.conflicts), placed(c.advice), said(start)),
         Err(r) => (Some(Said::from(r.error)), Vec::new(), said(r.warnings), Vec::new(), Vec::new(), Vec::new()),
     };
+    let notices = read_warnings.iter().filter(|w| level(w) == "notice").cloned().collect();
+    start.splice(..0, said(notices));
     let warnings = said(read_warnings).into_iter().chain(warnings).collect();
     if let Some(block) = wrapped && error.as_ref().is_some_and(|e| e.message.ends_with("\" directive is not allowed here")) {
         notes.insert(0, Note::new(format!("{}:1", file.display()), read_inside(block)));
@@ -250,7 +252,7 @@ pub fn analyze_given<T>(globals: &str, text: &[u8], file: &Path, files: &impl Fi
 mod tests {
     use super::*;
     use crate::conf::tests::Literals;
-    use crate::config::tests::Mem;
+    use crate::config::tests::{Mem, Timed, geo_base};
 
     struct Holding<'a>(&'a Mem, usize);
 
@@ -636,6 +638,25 @@ mod tests {
             assert_eq!(start(&format!("master_process {off};\nworker_processes 3;\nevents {{ }}\n")), started("1.30.6", 0)[..2]);
         }
         assert_eq!(start("events { }\nhttp {\nproxy_timeout 1s;\n}\n"), Vec::<Said>::new());
+    }
+
+    #[test]
+    fn the_start_list_begins_with_the_binary_geo_bases_in_use() {
+        let start = |module: &str, time: i64, listens: &str| {
+            let files = Timed(vec![("/c/r.conf", b"10.0.0.0-10.0.0.255 t;\n".to_vec(), 100), ("/c/r.conf.bin", geo_base(&[], 0), time)]);
+            let geo = |name: &str| format!("geo ${name} {{\nranges;\ninclude r.conf;\n}}\n");
+            let text = format!("events {{ }}\n{module} {{\n{}{}{listens}}}\n", geo("a"), geo("b"));
+            check(text.as_bytes(), Path::new("/c/t.conf"), &files, &Literals).start
+        };
+        let using = |line: u64| said("using binary geo range base \"/c/r.conf.bin\"", "/c/t.conf", line);
+        for module in ["http", "stream"] {
+            assert_eq!(start(module, 100, ""), [vec![using(5), using(9)], started("1.30.6", 1)].concat(), "{module}");
+            assert_eq!(start(module, 99, ""), started("1.30.6", 1), "{module}");
+            assert_eq!(start(module, 100, "unknown;\n"), Vec::<Said>::new(), "{module}");
+        }
+        let clash = start("stream", 100, "server { listen 9000; return a; }\nserver { listen 127.0.0.1:9000 bind; return a; }\n");
+        assert_eq!(clash[..2], [using(5), using(9)]);
+        assert_eq!(clash.last().map(|s| s.message.as_str()), Some("still could not bind()"));
     }
 
     #[test]

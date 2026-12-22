@@ -102,7 +102,7 @@ STAMP = re.compile(r"^(?:\d{4}/\d\d/\d\d \d\d:\d\d:\d\d|nginx:) (\[\w+\]) (?:\d+
 STARTED = re.compile(r"\bstart [a-z ]+ (\d+)$")
 STOP = ("signal process started", "signal 15 (SIGTERM) received")
 LOUD = ("warn", "error", "crit", "alert", "emerg")
-MODELLED_NOTICES = re.compile(r'using the "[^"]*" event method|nginx/1\.\d+\.\d+|try again to bind\(\) after 500ms|start worker processes|start (?:worker|cache manager|cache loader) process <pid>|sched_setaffinity\(\): using cpu #\d+')
+MODELLED_NOTICES = re.compile(r'using the "[^"]*" event method|nginx/1\.\d+\.\d+|try again to bind\(\) after 500ms|start worker processes|start (?:worker|cache manager|cache loader) process <pid>|sched_setaffinity\(\): using cpu #\d+|using binary geo range base "[^"]*" in \S+:\d+')
 MACHINE_DEPENDENT = {
     "resolver send() failed": re.compile(r"send\(\) failed \(\d+: [^)]*\) while resolving, resolver: "),
     "resolver recv() failed": re.compile(r"recv\(\) failed \(\d+: [^)]*\) while resolving, resolver: "),
@@ -220,7 +220,8 @@ def repeated_once(counts):
 
 def start_diff(lines, answer, name):
     nginx = repeated_once(start_compared(lines, name))
-    twinx = repeated_once(collections.Counter(shown(placed(s, name)) for key in ("start", "warnings", "conflicts") for s in answer.get(key, []) if not machine_dependent(s["message"])))
+    said = [(key, shown(placed(s, name))) for key in ("start", "warnings", "conflicts") for s in answer.get(key, []) if not machine_dependent(s["message"])]
+    twinx = repeated_once(collections.Counter(line for key, line in said if key == "start" or not MODELLED_NOTICES.fullmatch(line)))
     return sorted((nginx - twinx).elements()), sorted((twinx - nginx).elements())
 
 

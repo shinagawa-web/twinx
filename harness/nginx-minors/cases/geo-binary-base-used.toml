@@ -1,7 +1,7 @@
 conf = '''
 events { }
 http {
-    geo $g {
+    geo $arg_a $g {
         ranges;
         default none;
         include /etc/nginx/case/geo-binary-base-used/r.conf;
@@ -12,6 +12,12 @@ http {
     }
 }
 '''
+
+[[request]]
+path = "/?a=10.0.0.1"
+
+[[request]]
+path = "/?a=10.0.1.1"
 
 [files]
 "/etc/nginx/case/geo-binary-base-used/r.conf" = '''
