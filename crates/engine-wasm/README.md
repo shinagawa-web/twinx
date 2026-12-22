@@ -105,6 +105,23 @@ The answer has the same fields. `location` and `status` are `null`, and:
 
 The server is not yet chosen by name. Where nginx 1.25 or later could choose another server by `sni` (on an address with `listen ... ssl`, or with `ssl_preread on` in the server), `not_evaluated` has a `server_name` with the names of each other server on that address, at the place of that server. On an address with `listen ... ssl` it also has an `ssl_reject_handshake on` of the server, at the place of the server, and an `ssl_preread on` when another server on the address has a name.
 
+### A connection to a `mail` server
+
+With the scheme `mail`, `explain` says which server of the `mail` block takes a connection, and with which protocol and TLS mode.
+
+```js
+const answer = explain(files, "nginx.conf", { scheme: "mail", host: "127.0.0.1", port: 143 });
+```
+
+`host` is the address connected to, and `port` is required. Every other field of a request is an error, `unix`, `udp` and `sni` too: the server is chosen by the address alone.
+
+The answer has the same fields. `location`, `status` and `answer` are `null`, `not_evaluated` is empty, and:
+
+| Field | Holds |
+|---|---|
+| `server` | the server of the address; `reason` is always `first`, and `name` and `default_at` are `null` |
+| `settings` | each `listen`, `protocol`, `starttls` when written, `ssl` when it is on (nginx 1.24 and earlier), and `auth_http`, as written; a `protocol` guessed from the port of `listen` has no place |
+
 ## Limits
 
 Blocks can be nested 32 deep, includes 128 deep, and the text read through all includes can be 4 MiB. Beyond that the answer is an error. A check blocks its thread: a typical configuration takes about a millisecond, 1 MB of `server` blocks 0.25 to 0.35 seconds and 4 MB about a second. A page that takes any text should call `check` in a worker.

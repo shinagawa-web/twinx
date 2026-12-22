@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use twinx_engine::addr::Socket;
 use twinx_engine::conf;
+use twinx_engine::conf::mail::MailRead;
 use twinx_engine::conf::stream::StreamRead;
 use twinx_engine::config::{self, Directive, Files, Note};
 use twinx_engine::explain::{self, Ask, Chosen, ChosenStream, Connect, Setting};
@@ -58,7 +59,7 @@ export interface CheckAnswer {
   wrapped: boolean;
 }
 
-export type ExplainRequest = HttpRequest | StreamRequest;
+export type ExplainRequest = HttpRequest | StreamRequest | MailRequest;
 
 export interface HttpRequest {
   scheme: "http" | "https";
@@ -83,6 +84,12 @@ export interface StreamRequest {
   unix?: string | null;
   sni?: string | null;
   udp?: boolean;
+}
+
+export interface MailRequest {
+  scheme: "mail";
+  host: string;
+  port: number;
 }
 
 export interface Setting extends Place {
@@ -448,6 +455,7 @@ pub fn read_mtimes(json: &str) -> Option<BTreeMap<String, i64>> {
 pub enum Request {
     Http(Ask),
     Stream(Connect, Option<String>),
+    Mail(Connect),
 }
 
 pub fn read_request(json: &str) -> Result<Request, String> {
@@ -455,10 +463,11 @@ pub fn read_request(json: &str) -> Result<Request, String> {
     let (mut scheme, mut host, mut method, mut path, mut port, mut headers) = (None, None, None, None, None, Vec::new());
     let (mut version, mut host_header, mut unix, mut authority, mut files) = (String::from("HTTP/1.1"), true, None, None, None);
     let (mut sni, mut resumed_hostname, mut udp) = (None, None, None);
-    let mut http_only = None;
+    let (mut http_only, mut not_mail) = (None, None);
     let read = r.object(|r, k| {
         let given = r.s.get(r.i..r.i + 4).is_none_or(|v| v != ['n', 'u', 'l', 'l']);
         if given && ["method", "path", "headers", "version", "host_header", "authority", "files", "resumed_hostname"].contains(&k.as_str()) { http_only.get_or_insert(k.clone()); }
+        if given && ["unix", "sni", "udp"].contains(&k.as_str()) { not_mail.get_or_insert(k.clone()); }
         match k.as_str() {
             "scheme" => scheme = Some(r.string()?),
             "host" => host = Some(r.string()?),
@@ -489,6 +498,14 @@ pub fn read_request(json: &str) -> Result<Request, String> {
         if let Some(path) = unix.as_deref().filter(|p| p.is_empty() || p.contains('\0')) { return Err(format!("invalid unix socket path \"{path}\" in the request")) }
         if [&host].into_iter().chain(&sni).any(|s| broken(s)) { return Err("line break in the request".into()) }
         return Ok(Request::Stream(Connect { host, port, unix, udp: udp.unwrap_or(false) }, sni))
+    }
+    if scheme.as_deref() == Some("mail") {
+        if let Some(name) = http_only.or(not_mail) { return Err(format!("\"{name}\" is not allowed in a request with scheme \"mail\"")) }
+        let (Some(()), Some(host), Some(port)) = (read, host, port) else {
+            return Err("request with scheme \"mail\" must be an object with scheme, host and port".into())
+        };
+        if broken(&host) { return Err("line break in the request".into()) }
+        return Ok(Request::Mail(Connect { host, port, unix: None, udp: false }))
     }
     let (Some(()), Some(scheme), Some(host), Some(method), Some(target), None) = (read, scheme, host, method, path, udp) else {
         return Err("request must be an object with scheme, host, method and path, and perhaps port, unix, headers, version, host_header, authority, files, sni and resumed_hostname".into())
@@ -895,20 +912,33 @@ fn stream_text(s: &StreamRead) -> Option<String> {
     s.level.ret.as_ref()?.iter().map(|p| match p { Piece::Text(t) => Some(t.as_str()), Piece::Var(_) => None }).collect()
 }
 
+fn connected_json(at: &str, on: &Socket, default_at: Option<&str>, settings: &[Setting]) -> String {
+    format!(
+        "\"server\":{{{},\"reason\":{},\"name\":null,\"address\":{},\"default_at\":{}}},\"location\":null,\"settings\":[{}]",
+        place_json(Some(at)),
+        quote(if default_at.is_some() { "default_server" } else { "first" }),
+        Some(on).filter(|a| !a.is_stand_in()).map_or("null".into(), |a| quote(&a.to_string())),
+        default_at.map_or("null".into(), |at| format!("{{{}}}", place_json(Some(at)))),
+        settings_json(settings)
+    )
+}
+
+fn mail_json(servers: &[MailRead], to: &Connect, notes: &[Note], unread: bool) -> String {
+    let c = match explain::choose_mail(servers, to) {
+        Ok(c) => c,
+        Err(e) => return answer(Some(&Said { message: e, at: None }), notes, None, None, NOTHING, &[], UNFOLLOWED, unread),
+    };
+    let addresses = servers.iter().flat_map(|s| &s.server.listen).any(|a| a.port() == to.port && Socket::from(*a) != c.on && Socket::from(*a).is_stand_in());
+    answer(None, notes, None, None, &connected_json(&c.server.at, &c.on, None, &c.settings()), &[], UNFOLLOWED, unread || addresses)
+}
+
 fn stream_json(servers: &[StreamRead], to: &Connect, sni: bool, notes: &[Note], unread: bool) -> String {
     let c = match explain::choose_stream(servers, to) {
         Ok(c) => c,
         Err(e) => return answer(Some(&Said { message: e, at: None }), notes, None, None, NOTHING, &[], UNFOLLOWED, unread),
     };
     let settings: Vec<Setting> = c.server.written.iter().map(|(name, w)| Setting { name, value: w.value.clone(), at: Some(w.at.clone()) }).collect();
-    let chosen = format!(
-        "\"server\":{{{},\"reason\":{},\"name\":null,\"address\":{},\"default_at\":{}}},\"location\":null,\"settings\":[{}]",
-        place_json(Some(&c.server.at)),
-        quote(if c.default_at.is_some() { "default_server" } else { "first" }),
-        Some(c.on).filter(|a| !a.is_stand_in()).map_or("null".into(), |a| quote(&a.to_string())),
-        c.default_at.map_or("null".into(), |at| format!("{{{}}}", place_json(Some(at)))),
-        settings_json(&settings)
-    );
+    let chosen = connected_json(&c.server.at, c.on, c.default_at, &settings);
     let open = stream_not_evaluated(servers, &c, to, sni);
     let text = stream_text(c.server).filter(|_| open.is_empty());
     let followed = text.map_or(UNFOLLOWED.into(), |t| format!("\"steps\":[],\"answer\":{{\"status\":null,\"text\":{},\"location\":null}}", quote(&t)));
@@ -927,6 +957,7 @@ pub fn explain_json(files_json: &str, main: &str, request_json: &str) -> String 
     let ask = match request {
         Request::Http(ask) => ask,
         Request::Stream(to, sni) => return stream_json(&accepted.stream, &to, sni.is_some(), &notes, unread),
+        Request::Mail(to) => return mail_json(&accepted.mail, &to, &notes, unread),
     };
     if let Ok(Some(alert)) = explain::handshake(&accepted.config, &ask) { return answer(None, &notes, Some(alert), None, NOTHING, &[], UNFOLLOWED, unread) }
     match explain::choose(&accepted.config, &ask) {
@@ -1215,7 +1246,7 @@ mod tests {
     }
 
     fn read_request(json: &str) -> Result<Ask, String> {
-        super::read_request(json).and_then(|r| match r { Request::Http(ask) => Ok(ask), Request::Stream(..) => Err("stream".into()) })
+        super::read_request(json).and_then(|r| match r { Request::Http(ask) => Ok(ask), Request::Stream(..) | Request::Mail(_) => Err("not http".into()) })
     }
 
     fn streamed(minor: &str, stream: &str, more: &str) -> String {
@@ -1276,7 +1307,7 @@ mod tests {
 
     #[test]
     fn a_stream_request_is_read_strictly() {
-        let read = |more: &str| super::read_request(&format!(r#"{{"scheme":"stream","host":"a"{more}}}"#)).map(|r| match r { Request::Stream(to, sni) => (to.port, to.unix, to.udp, sni), Request::Http(_) => panic!("http") });
+        let read = |more: &str| super::read_request(&format!(r#"{{"scheme":"stream","host":"a"{more}}}"#)).map(|r| match r { Request::Stream(to, sni) => (to.port, to.unix, to.udp, sni), _ => panic!("not stream") });
         assert_eq!(read(r#","port":1"#), Ok((1, None, false, None)));
         assert_eq!(read(r#","port":1,"unix":"/s","udp":true,"sni":"b","headers":null"#), Ok((1, Some("/s".into()), true, Some("b".into()))));
         for (name, value) in [("method", "\"GET\""), ("path", "\"/\""), ("headers", "{}"), ("version", "\"HTTP/1.1\""), ("host_header", "true"), ("authority", "\"a\""), ("files", "[]"), ("resumed_hostname", "\"a\"")] {
@@ -1286,7 +1317,52 @@ mod tests {
         let http = |more: &str| super::read_request(&format!(r#"{{"scheme":"http","host":"a","method":"GET","path":"/"{more}}}"#)).err();
         assert_eq!(http(""), None);
         assert_eq!(http(r#","udp":false"#), http(r#","extra":1"#));
-        assert_eq!(super::read_request(r#"{"scheme":"mail","host":"a","port":25,"method":"GET","path":"/"}"#).err(), Some("invalid scheme \"mail\" in the request".into()));
+    }
+
+    fn mailed(minor: &str, mail: &str, port: u16) -> String {
+        let conf = format!("{{\"m\":{}}}", quote(&format!("events {{ }}\nmail {{\nauth_http 127.0.0.1:9;\n{mail}\n}}\n")));
+        at_nginx(Some(minor), explain_failed, || explain_json(&conf, "m", &format!(r#"{{"scheme":"mail","host":"127.0.0.1","port":{port}}}"#)))
+    }
+
+    #[test]
+    fn a_mail_connection_is_explained_with_its_server_protocol_and_tls_mode() {
+        for minor in ["1.18", "1.31"] {
+            assert_eq!(
+                mailed(minor, "server {\nlisten 143;\n}\nserver {\nlisten 127.0.0.2:143;\nprotocol pop3;\n}", 143),
+                concat!(
+                    r#"{"error":null,"notes":[],"handshake":null,"status":null,"server":{"file":"m","line":4,"reason":"first","name":null,"address":"0.0.0.0:143","default_at":null},"location":null,"#,
+                    r#""settings":[{"name":"listen","value":"143","file":"m","line":5},{"name":"protocol","value":"imap","file":null,"line":null},{"name":"auth_http","value":"127.0.0.1:9","file":"m","line":3}],"#,
+                    r#""not_evaluated":[],"steps":[],"answer":null,"may_differ":false}"#
+                )
+            );
+        }
+        let keys = "ssl_certificate c;\nssl_certificate_key k;";
+        let only = mailed("1.31", &format!("{keys}\nserver {{\nlisten 2525;\nprotocol smtp;\nstarttls only;\n}}"), 2525);
+        assert!(only.contains(r#"{"name":"protocol","value":"smtp","file":"m","line":8},{"name":"starttls","value":"only","file":"m","line":9},{"name":"auth_http","#), "{only}");
+        let listen = mailed("1.31", &format!("{keys}\nserver {{\nlisten 993 ssl;\n}}"), 993);
+        assert!(listen.contains(r#""settings":[{"name":"listen","value":"993 ssl","file":"m","line":7},{"name":"protocol","value":"imap","file":null,"line":null},{"name":"auth_http","#), "{listen}");
+        let on = |minor: &str| mailed(minor, &format!("{keys}\nserver {{\nlisten 995;\nssl on;\n}}"), 995);
+        assert!(on("1.24").contains(r#"{"name":"protocol","value":"pop3","file":null,"line":null},{"name":"ssl","value":"on","file":"m","line":8},{"name":"auth_http","#), "{}", on("1.24"));
+        assert!(on("1.31").contains(r#""server":null"#), "{}", on("1.31"));
+        assert!(mailed("1.31", "server { listen 143; }", 25).contains(r#"{"error":{"message":"no server listens on port 25","#));
+    }
+
+    #[test]
+    fn a_mail_server_on_a_host_name_may_be_the_one() {
+        let named = "server { listen 143; }\nserver { listen a.example:143; }";
+        let both = mailed("1.31", named, 143);
+        assert!(both.contains(r#""address":"0.0.0.0:143""#) && both.contains(r#""may_differ":true"#), "{both}");
+    }
+
+    #[test]
+    fn a_mail_request_is_read_strictly() {
+        let read = |more: &str| super::read_request(&format!(r#"{{"scheme":"mail","host":"a"{more}}}"#)).map(|r| match r { Request::Mail(to) => (to.host, to.port), _ => panic!("not mail") });
+        assert_eq!(read(r#","port":25"#), Ok(("a".into(), 25)));
+        assert_eq!(read(r#","port":25,"sni":null,"unix":null,"headers":null"#), Ok(("a".into(), 25)));
+        for (name, value) in [("method", "\"GET\""), ("path", "\"/\""), ("headers", "{}"), ("version", "\"HTTP/1.1\""), ("host_header", "true"), ("authority", "\"a\""), ("files", "[]"), ("resumed_hostname", "\"a\""), ("sni", "\"a\""), ("udp", "false"), ("unix", "\"/s\"")] {
+            assert_eq!(read(&format!(r#","port":25,"{name}":{value}"#)), Err(format!("\"{name}\" is not allowed in a request with scheme \"mail\"")));
+        }
+        for bad in ["", r#","port":null"#, r#","port":"25""#, r#","port":25,"extra":1"#, r#","port":25,"host":"a\nb""#] { assert!(read(bad).is_err(), "{bad}") }
     }
 
     #[test]
@@ -1332,6 +1408,9 @@ mod tests {
         for key in ["scheme", "host", "port", "unix", "sni", "udp"] {
             assert!(block.contains(&format!("\n  {key}")), "{key}");
         }
+        let start = types.find("export interface MailRequest {").unwrap();
+        let block = &types[start..start + types[start..].find("\n}").unwrap()];
+        assert_eq!(block.lines().skip(1).collect::<Vec<_>>(), ["  scheme: \"mail\";", "  host: string;", "  port: number;"]);
     }
 
     fn glob(f: &MapFiles, pattern: &str) -> Vec<String> {

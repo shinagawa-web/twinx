@@ -1,6 +1,7 @@
 use core::net::IpAddr;
 
 use crate::addr::Socket;
+use crate::conf::mail::MailRead;
 use crate::conf::stream::StreamRead;
 use crate::conf::{OpOf, ReadConfig, ReadLevel, ReadLocation, ReadServer};
 use crate::location::Match;
@@ -46,6 +47,30 @@ pub fn choose_stream<'a>(servers: &'a [StreamRead], to: &Connect) -> Result<Chos
     let first = || servers.iter().find(|s| sockets(s).contains(on)).map(|s| (s, None));
     let (server, default_at) = marked.or_else(first).ok_or_else(|| format!("no server listens on {on}"))?;
     Ok(ChosenStream { on, server, default_at })
+}
+
+#[derive(Debug)]
+pub struct ChosenMail<'a> {
+    pub on: Socket,
+    pub server: &'a MailRead,
+}
+
+impl ChosenMail<'_> {
+    pub fn settings(&self) -> Vec<Setting> {
+        let mut out: Vec<Setting> = self.server.written.iter().map(|(name, w)| Setting { name, value: w.value.clone(), at: Some(w.at.clone()) }).collect();
+        if !out.iter().any(|s| s.name == "protocol") {
+            let after = out.iter().take_while(|s| s.name == "listen").count();
+            out.insert(after, Setting { name: "protocol", value: self.server.server.protocol.name().into(), at: None });
+        }
+        out
+    }
+}
+
+pub fn choose_mail<'a>(servers: &'a [MailRead], to: &Connect) -> Result<ChosenMail<'a>, String> {
+    let sockets: Vec<(Socket, &MailRead)> = servers.iter().flat_map(|s| s.server.listen.iter().map(move |a| (Socket::from(*a), s))).collect();
+    let on = listen_in(sockets.iter().map(|(a, _)| a), &to.host, to.port, to.unix.as_deref())?;
+    let server = sockets.iter().find(|(a, _)| a == on).map(|(_, s)| *s).ok_or_else(|| format!("no server listens on {on}"))?;
+    Ok(ChosenMail { on: on.clone(), server })
 }
 
 pub fn head(ask: &Ask) -> String {
@@ -347,6 +372,31 @@ mod tests {
         assert_eq!(streamed(&a, "127.0.0.1", 9000, true), took("127.0.0.1:9000", "t:5", None));
         assert_eq!(streamed(&a, "127.0.0.2", 9000, true), took("0.0.0.0:9000", "t:4", Some("t:4")));
         assert_eq!(streamed(&a, "127.0.0.1", 9001, true), Err("no server listens on port 9001 with udp".into()));
+    }
+
+    fn mailed(a: &crate::conf::Accepted, host: &str, port: u16) -> Result<(String, String), String> {
+        choose_mail(&a.mail, &Connect { host: host.into(), port, unix: None, udp: false }).map(|c| (c.on.to_string(), c.server.at.clone()))
+    }
+
+    #[test]
+    fn a_mail_connection_takes_the_exact_address_then_the_wildcard() {
+        for minor in ["1.18", "1.31"] {
+            let a = accepted_at(minor, "mail {\nauth_http 127.0.0.1:9;\nserver { listen 143; }\nserver { listen 127.0.0.1:143; protocol pop3; }\nserver { listen [::1]:143; listen 127.0.0.1:2525; protocol smtp; }\n}\nstream { server { listen 9000; return a; } }");
+            let took = |on: &str, at: &str| Ok((on.to_string(), at.to_string()));
+            assert_eq!(mailed(&a, "127.0.0.1", 143), took("127.0.0.1:143", "t:5"));
+            assert_eq!(mailed(&a, "127.0.0.2", 143), took("0.0.0.0:143", "t:4"));
+            assert_eq!(mailed(&a, "[::1]", 143), took("[::1]:143", "t:6"));
+            assert_eq!(mailed(&a, "127.0.0.1", 2525), took("127.0.0.1:2525", "t:6"));
+            assert_eq!(mailed(&a, "127.0.0.1", 9000), Err("no server listens on port 9000".into()));
+        }
+    }
+
+    #[test]
+    fn a_mail_protocol_guessed_from_the_port_is_a_setting_without_a_place() {
+        let a = accepted_at("1.31", "mail {\nauth_http 127.0.0.1:9;\nstarttls off;\nserver { listen 110; listen 2110; }\nserver { listen 143; protocol smtp; }\n}");
+        let said = |port: u16| choose_mail(&a.mail, &Connect { host: "127.0.0.1".into(), port, unix: None, udp: false }).unwrap().settings().into_iter().map(|s| format!("{} {} {}", s.at.unwrap_or_default(), s.name, s.value)).collect::<Vec<_>>();
+        for port in [110, 2110] { assert_eq!(said(port), ["t:5 listen 110", "t:5 listen 2110", " protocol pop3", "t:4 starttls off", "t:3 auth_http 127.0.0.1:9"]) }
+        assert_eq!(said(143), ["t:6 listen 143", "t:6 protocol smtp", "t:4 starttls off", "t:3 auth_http 127.0.0.1:9"]);
     }
 
     #[test]
