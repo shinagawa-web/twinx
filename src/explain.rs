@@ -1129,6 +1129,20 @@ mod tests {
     }
 
     #[test]
+    fn a_true_if_leaves_the_try_files_of_its_location() {
+        let dir = std::env::temp_dir().join(format!("twinx-explain-if-try-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.display().to_string();
+        let conf = format!("server {{ listen 127.0.0.1:8080; root {d};\nlocation /s/ {{ if ($arg_q) {{ }} try_files /none =418; }}\nlocation /p/ {{ if ($arg_q) {{ proxy_pass http://127.0.0.1:81; }} try_files /none =418; }}\n}}");
+        let run = |path: &str| explained(&conf, "GET", &format!("http://a:8080{path}"), &[])[2..].to_vec();
+        let (file, passed, not) = (run("/s/x?q=1"), run("/p/x?q=1"), run("/p/x"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(file, ["if t:4 ($arg_q)".to_string(), format!("root t:3 {d}"), format!("file {d}/s/x")]);
+        assert_eq!(passed[..3], ["if t:5 ($arg_q)", "upstream t:5 http://127.0.0.1:81", "uri t:5 /p/x?q=1"]);
+        assert_eq!(not, ["try_files t:5 /none =418 -> =418 (fallback)"]);
+    }
+
+    #[test]
     fn looks_for_a_file_as_serving_does_with_and_without_open_file_cache() {
         let dir = std::env::temp_dir().join(format!("twinx-explain-ofc-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
