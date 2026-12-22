@@ -90,8 +90,10 @@ MACHINE_DEPENDENT = {
 HOST_INPUTS = "ulimit -Sn; nproc; id -u"
 RLIMIT = re.compile(r"getrlimit\(RLIMIT_NOFILE\): (\d+):")
 NGINX_VERSION = "nginx -V 2>&1; ldd \"$(command -v nginx)\" 2>&1 | grep -i -e pcre -e libc.so; dpkg-query -W libpcre2-8-0 libpcre3 2>&1; getent ahosts localhost 2>&1"
-CASE_KEYS = {"binary", "conf", "differs", "docroot", "files", "gzip", "mtime", "reason", "request"}
+CASE_KEYS = {"binary", "conf", "connect", "differs", "docroot", "files", "gzip", "mtime", "reason", "request"}
 REQUEST_KEYS = {"method", "path", "host", "headers", "version", "unix", "sni", "differs", "reason"}
+CONNECT_KEYS = {"scheme", "address", "port", "tls", "sni", "differs", "reason"}
+CONNECT_SCHEMES = {"stream"}
 NETWORK = "twinx-minors"
 SUBNET = "172.30.0.0/24"
 ADDR = "172.30.0.10"
@@ -222,6 +224,14 @@ def load(path):
             sys.exit(f"{path.name}: sni must be a non-empty server name, on a request without unix or version 2")
         if r.get("version") == "3" and "unix" in r:
             sys.exit(f"{path.name}: a version 3 request goes over UDP and cannot have unix")
+    for c in data.get("connect", []):
+        unknown = set(c) - CONNECT_KEYS
+        if unknown or c.get("scheme") not in CONNECT_SCHEMES or not isinstance(c.get("address"), str) or type(c.get("port")) is not int:
+            sys.exit(f"{path.name}: a connect needs scheme (one of {sorted(CONNECT_SCHEMES)}), address and port, may have {sorted(CONNECT_KEYS - {'scheme', 'address', 'port'})}; unknown keys {sorted(unknown)}")
+        if not isinstance(c.get("tls", False), bool):
+            sys.exit(f"{path.name}: tls must be true or false")
+        if "sni" in c and not (isinstance(c["sni"], str) and c["sni"] and c.get("tls")):
+            sys.exit(f"{path.name}: sni must be a non-empty server name, on a connect with tls = true")
     return data
 
 
@@ -433,10 +443,14 @@ def request_json(name, r, docroot=None):
                        "version": "HTTP/" + r.get("version", "1.1"), "host_header": host is not False, **({"sni": r["sni"]} if "sni" in r else {})})
 
 
-def wait_port(ip, up):
+def connect_json(c):
+    return json.dumps({"scheme": c["scheme"], "host": c["address"], "port": c["port"], **({"sni": c["sni"]} if "sni" in c else {})})
+
+
+def wait_port(ip, up, port=8080):
     for _ in range(50):
         try:
-            socket.create_connection((ip, 8080), timeout=0.2).close()
+            socket.create_connection((ip, port), timeout=0.2).close()
             if up:
                 return True
         except OSError:
@@ -456,8 +470,6 @@ def connect(ip, unix):
 
 
 def tls(sock, sni):
-    if sni is None:
-        return sock
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
@@ -466,7 +478,8 @@ def tls(sock, sni):
 
 def send(ip, data, unix=None, sni=None):
     try:
-        secured = tls(connect(ip, unix), sni)
+        plain = connect(ip, unix)
+        secured = plain if sni is None else tls(plain, sni)
     except ssl.SSLError as e:
         return f"handshake alert {(e.reason or '').removeprefix('TLSV1_').removeprefix('SSLV3_ALERT_').lower()}"
     with secured as s:
@@ -488,6 +501,18 @@ def send(ip, data, unix=None, sni=None):
         location = next((line.split(b":", 1)[1].strip().decode("utf-8", "replace") for line in head.split(b"\r\n")[1:] if line.lower().startswith(b"location:")), None)
         return f"status {status} location {location}"
     return f"status {status}"
+
+
+def send_connect(c):
+    out = b""
+    try:
+        with socket.create_connection((c["address"], c["port"]), timeout=3) as plain:
+            with tls(plain, c.get("sni")) if c.get("tls") else plain as s:
+                while chunk := s.recv(65536):
+                    out += chunk
+    except OSError as e:
+        return f"no close ({type(e).__name__}: {e}) after {out[:60]!r}"
+    return "body " + out.decode("utf-8", "replace")
 
 
 class Uncompilable(Exception):
@@ -564,6 +589,27 @@ def twinx_answer(answer, conf, r):
     return f"chosen line {line} without return 200"
 
 
+def connect_answer(answer):
+    if answer.get("error"):
+        return "error " + answer["error"]["message"]
+    if answer.get("handshake"):
+        return f"handshake alert {answer['handshake']}"
+    text = (answer.get("answer") or {}).get("text")
+    if text is not None:
+        return "body " + text
+    left = ", ".join(s["name"] for s in answer["not_evaluated"])
+    return f"no text for the server at line {(answer.get('server') or {}).get('line')}, not evaluated: {left or '-'}"
+
+
+def request_label(name, i, r):
+    return f"{name} request {i + 1} ({r.get('method', 'GET')} {r['path']!r} HTTP/{r.get('version', '1.1')} Host {r.get('host', 'localhost')!r}{' on unix:' + r['unix'] if 'unix' in r else ''}{' over TLS with SNI ' + repr(r['sni']) if 'sni' in r else ''})"
+
+
+def connect_label(name, i, c):
+    secured = f" over TLS {'with SNI ' + repr(c['sni']) if 'sni' in c else 'without SNI'}" if c.get("tls") else ""
+    return f"{name} connect {i + 1} ({c['scheme']} {c['address']}:{c['port']}{secured})"
+
+
 def main():
     args = sys.argv[1:]
     strict = "--strict" in args
@@ -608,6 +654,8 @@ def main():
         (work / f"{name}.json").write_text(json.dumps(files))
         for i, r in enumerate(data.get("request", [])):
             (work / f"{name}.request{i}.json").write_text(request_json(name, r, docroot_files(data.get("docroot", {}))))
+        for i, c in enumerate(data.get("connect", [])):
+            (work / f"{name}.connect{i}.json").write_text(connect_json(c))
     failures = []
     beyond = []
     start_diffs = {}
@@ -691,35 +739,38 @@ def main():
                 said = next((line.split("] ", 1)[-1] for line in nginx_out.splitlines() if "[warn]" in line or "[emerg]" in line), "")
                 print(f"{'DIFF' if why else 'same'}{' (expected: ' + data.get('reason', '') + ')' if why and expected else ''}  {minor}  {name}  {said}".rstrip())
                 requests = data.get("request", [])
-                if not requests:
+                connects = data.get("connect", [])
+                if not requests and not connects:
                     continue
                 if not nginx_ok and not twinx_ok and not why:
-                    print(f"skipped  {minor}  {name} requests  nginx and twinx both refuse")
+                    print(f"skipped  {minor}  {name} {'requests' if requests else 'connects'}  nginx and twinx both refuse")
                     continue
                 if not nginx_ok:
-                    failures.append(f"{name} at {minor} ({image}): nginx -t refuses, requests not sent")
+                    failures.append(f"{name} at {minor} ({image}): nginx -t refuses, {'requests' if requests else 'connects'} not sent")
                     continue
                 conf = f"/cases/{name}/nginx.conf"
                 subprocess.run(["docker", "exec", cid, "sh", "-c", f'rm -f /cases/{name}/*.sock; if [ -d /cases/{name}/root ]; then cp -r --preserve=timestamps /cases/{name}/root/. /; fi; nginx -c {conf}'], check=True)
-                if not wait_port(ip, True):
-                    failures.append(f"{name} at {minor} ({image}): nginx did not listen on 8080")
+                port = 8080 if requests else connects[0]["port"]
+                if not wait_port(ip, True, port):
+                    failures.append(f"{name} at {minor} ({image}): nginx did not listen on {port}")
                     continue
-                out = subprocess.run([binary, "explain", minor, conf, str(work / f"{name}.json")] + [str(work / f"{name}.request{i}.json") for i in range(len(requests))],
+                out = subprocess.run([binary, "explain", minor, conf, str(work / f"{name}.json")] + [str(work / f"{name}.request{i}.json") for i in range(len(requests))]
+                                     + [str(work / f"{name}.connect{i}.json") for i in range(len(connects))],
                                      check=True, capture_output=True, text=True).stdout
                 explained = [json.loads(line.split("\t", 1)[1]) for line in out.splitlines()]
-                for i, (r, answer) in enumerate(zip(requests, explained)):
-                    got = send_h3(ip, r) if r.get("version") == "3" else send_h2(ip, r) if r.get("version") == "2" else send(ip, request_bytes(r), root / name / r["unix"] if "unix" in r else None, r.get("sni"))
-                    said = twinx_answer(answer, data["conf"], r)
+                asked = [(request_label(name, i, r), r) for i, r in enumerate(requests)] + [(connect_label(name, i, c), c) for i, c in enumerate(connects)]
+                for (label, r), answer in zip(asked, explained):
+                    got = send_connect(r) if "scheme" in r else send_h3(ip, r) if r.get("version") == "3" else send_h2(ip, r) if r.get("version") == "2" else send(ip, request_bytes(r), root / name / r["unix"] if "unix" in r else None, r.get("sni"))
+                    said = connect_answer(answer) if "scheme" in r else twinx_answer(answer, data["conf"], r)
                     why = got != said
                     expected = minor in r.get("differs", [])
-                    label = f"{name} request {i + 1} ({r.get('method', 'GET')} {r['path']!r} HTTP/{r.get('version', '1.1')} Host {r.get('host', 'localhost')!r}{' on unix:' + r['unix'] if 'unix' in r else ''}{' over TLS with SNI ' + repr(r['sni']) if 'sni' in r else ''})"
                     if why and not expected:
                         failures.append(f"{label} at {minor} ({image}): nginx {got}, twinx {said}")
                     elif expected and not why:
                         failures.append(f"{label} at {minor} ({image}): nginx and twinx agree now; remove {minor} from differs")
                     print(f"{'DIFF' if why else 'same'}{' (expected: ' + r.get('reason', '') + ')' if why and expected else ''}  {minor}  {label}  nginx {got}  twinx {said}")
                 subprocess.run(["docker", "exec", cid, "nginx", "-c", conf, "-s", "stop"], check=True, capture_output=True)
-                wait_port(ip, False)
+                wait_port(ip, False, port)
         finally:
             subprocess.run(["docker", "rm", "-f", cid, *helpers], capture_output=True)
     if beyond:

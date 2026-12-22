@@ -1,0 +1,31 @@
+conf = '''
+events { }
+stream {
+    server {
+        listen *:8080;
+        return wildcard;
+    }
+    server {
+        listen 172.30.0.10:8080;
+        return address;
+    }
+    server {
+        listen 127.0.0.1:8081;
+        return loopback;
+    }
+    server {
+        listen *:8081;
+        return "other wildcard";
+    }
+}
+'''
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8080
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8081
