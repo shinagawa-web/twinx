@@ -1023,6 +1023,7 @@ impl Builder<'_> {
                     self.keep(notes);
                 }
                 "proxy_ssl_conf_command" => {
+                    self.note_option(d);
                     let value = if conf_command_file(&d.args[0]) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() };
                     commands.get_or_insert_default().push((d.args[0].clone(), value));
                     proxy_ssl.get_or_insert(p.proxy_tls.slot.is_some());
@@ -1072,6 +1073,7 @@ impl Builder<'_> {
                     p.tls.ocsp_cache = zone.map(|z| z.0);
                 }
                 "ssl_conf_command" => {
+                    self.note_option(d);
                     let value = if conf_command_file(&d.args[0]) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() };
                     ssl_commands.get_or_insert_default().push((d.args[0].clone(), value));
                 }
@@ -1204,5 +1206,30 @@ mod tests {
                 assert_eq!(set(load, "server_name"), duplicate("server_name").filter(|_| version.number() >= (1, 25)), "{}", version.minor);
             }
         }
+    }
+
+    fn conf_command_notes(directive: &str) {
+        for (command, what) in [("Options PrioritizeChaCha", Some("Options PrioritizeChaCha")), ("NumTickets 2", Some("NumTickets")), ("Options SessionTicket", None)] {
+            let expected: Vec<String> = what.map(|w| format!("\"{w}\" in \"{directive}\" is not implemented by twinx")).into_iter().collect();
+            let command = format!("{directive} {command};");
+            for (outer, inner) in [(command.as_str(), ""), ("", command.as_str())] {
+                let text = format!("events {{ }}\nstream {{\n{outer}\nserver {{\nlisten 8443 ssl; ssl_certificate a.crt; ssl_certificate_key a.key; proxy_ssl on; proxy_pass 127.0.0.1:8081;\n{inner}\n}}\n}}\n");
+                let report = crate::report::tests::checked_at("1.31", &text);
+                assert_eq!(report.error.map(|e| e.to_string()), None, "{text}");
+                let notes: Vec<String> = report.notes.iter().map(|n| n.to_string()).filter(|n| n.contains("_conf_command")).collect();
+                assert_eq!(notes.len(), expected.len(), "{text}: {notes:?}");
+                assert!(notes.iter().zip(&expected).all(|(n, e)| n.ends_with(e)), "{text}: {notes:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_ssl_conf_command_twinx_does_not_implement_is_noted() {
+        conf_command_notes("ssl_conf_command");
+    }
+
+    #[test]
+    fn a_proxy_ssl_conf_command_twinx_does_not_implement_is_noted() {
+        conf_command_notes("proxy_ssl_conf_command");
     }
 }
