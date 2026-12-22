@@ -948,6 +948,116 @@ def main():
             r["died"] = True
         return r
 
+    def stacks(q, name):
+        os.makedirs(profiles, exist_ok=True)
+        prepare(q, ["nginx"] if name == "nginx" else ["twinx"], {"nginx": {}})
+        s = servers[name]
+        load(s.port, q, warmup, load_cpu)
+        counted = subprocess.Popen(["perf", "stat", "-x", ",", "-o", f"{profiles}/{name}-stat.csv", "-e",
+                                    "cycles:u,cycles:k,instructions:u,instructions:k,context-switches,cpu-migrations,cache-misses,task-clock",
+                                    "-p", ",".join(str(p) for p in s.pids())])
+        time.sleep(0.3)
+        accepts = upstream_accepts(BACKEND)
+        r = load(s.port, q, 3, load_cpu)
+        r["upstream_connections"] = upstream_accepts(BACKEND) - accepts - 1
+        counted.send_signal(signal.SIGINT)
+        counted.wait()
+        json.dump(r, open(f"{profiles}/{name}-stat-load.json", "w"), indent=1)
+        data = f"{WORK}/stacks.data"
+        record = subprocess.Popen(["perf", "record", "-N", "-F", "799", "-m", "16M", "--call-graph", "dwarf,16384", "-o", data,
+                                   "-p", ",".join(str(p) for p in s.pids())],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        time.sleep(0.5)
+        cpu0 = s.usage()[2]
+        r = load(s.port, q, 5, load_cpu)
+        cpu1 = s.usage()[2]
+        record.send_signal(signal.SIGINT)
+        recorded = record.communicate()[1]
+        stop(name)
+        r["user_ticks"], r["system_ticks"], r["perf"] = cpu1[0] - cpu0[0], cpu1[1] - cpu0[1], recorded
+        json.dump(r, open(f"{profiles}/{name}-load.json", "w"), indent=1)
+        with open(f"{profiles}/{name}-self.tsv", "w") as f:
+            subprocess.run(["perf", "report", "-i", data, "--stdio", "--no-children", "-g", "none", "--no-inline",
+                            "--sort", "dso,sym"], stdout=f, stderr=subprocess.STDOUT, timeout=120)
+        subprocess.run(f"perf script -i {data} --no-inline -F comm,event,period,ip,sym,dso 2>{profiles}/{name}-script.err"
+                       f" | gzip > {profiles}/{name}-stacks.gz", shell=True, timeout=240)
+        os.remove(data)
+
+    def allocations(q, name):
+        prefix, flag, out = f"{WORK}/{name}", f"{WORK}/flag-{name}", f"{WORK}/allocations-{name}"
+        write_prefix(prefix, q.get("files", ()), q.get("gzipped", False))
+        open(flag, "wb").write(b"\0")
+        wrapper = f"{WORK}/counted-{name}"
+        env = f"LD_PRELOAD=/perf/count.so COUNT_FLAG={flag} COUNT_OUT={out}"
+        open(wrapper, "w").write(f'#!/bin/sh\nexec env {env} {binaries[name]} "$@"\n')
+        os.chmod(wrapper, 0o755)
+        s = start(wrapper, prefix, write_conf(name, q, prefix, len(server_cpu)), server_cpu, name)
+        s.wait()
+        extra = "".join(h + "\r\n" for h in q.get("headers", []))
+        request = f"GET {q['path']} HTTP/1.1\r\nHost: 127.0.0.1:{s.port}\r\n{extra}\r\n".encode()
+        with socket.create_connection(("127.0.0.1", s.port)) as c:
+            for i in range(300):
+                if i == 100:
+                    time.sleep(0.2)
+                    with open(flag, "r+b") as f:
+                        f.write(b"\1")
+                c.sendall(request)
+                c.recv(65536)
+            time.sleep(0.05)
+            with open(flag, "r+b") as f:
+                f.write(b"\0")
+        with open(f"{profiles}/{name}-answers.txt", "wb") as f:
+            for source in ("127.0.0.1", "127.0.0.2"):
+                for path in [q["path"], *q.get("others", [])]:
+                    with socket.create_connection(("127.0.0.1", s.port), source_address=(source, 0)) as c:
+                        c.sendall(request.replace(q["path"].encode(), path.encode(), 1))
+                        time.sleep(0.05)
+                        f.write(f"== {source} {path}\n".encode() + c.recv(65536)[:600] + b"\n")
+        s.stop()
+        shutil.copy(out, f"{profiles}/{name}-allocations.log")
+        if name == "twinx":
+            subprocess.run(f"nm -n {binaries[name]} | gzip > {profiles}/twinx-nm.gz", shell=True)
+
+    def ordered(q, name):
+        prefix, out = f"{WORK}/{name}", f"{profiles}/{name}-ordered.log"
+        write_prefix(prefix, q.get("files", ()), q.get("gzipped", False))
+        wrapper = f"{WORK}/ordered-{name}"
+        open(wrapper, "w").write(f'#!/bin/sh\nexec strace -f -r -s 400 -o {out} {binaries[name]} "$@"\n')
+        os.chmod(wrapper, 0o755)
+        s = start(wrapper, prefix, write_conf(name, q, prefix, len(server_cpu)), server_cpu, name)
+        s.wait()
+        extra = "".join(h + "\r\n" for h in q.get("headers", []))
+        request = f"GET {q['path']} HTTP/1.1\r\nHost: 127.0.0.1:{s.port}\r\n{extra}\r\n".encode()
+        with socket.create_connection(("127.0.0.1", s.port)) as c:
+            for i in range(12):
+                c.sendall(request)
+                c.recv(65536)
+                time.sleep(0.05)
+        for pid in s.children():
+            os.kill(pid, signal.SIGTERM)
+        try:
+            s.proc.wait(8)
+        except subprocess.TimeoutExpired:
+            s.stop()
+
+    def syscalls(q, name):
+        prefix, out = f"{WORK}/{name}", f"{profiles}/{name}-syscalls.tsv"
+        write_prefix(prefix, q.get("files", ()), q.get("gzipped", False))
+        wrapper = f"{WORK}/traced-{name}"
+        open(wrapper, "w").write(f'#!/bin/sh\nexec strace -f -c -U name,calls,errors -o {out} {binaries[name]} "$@"\n')
+        os.chmod(wrapper, 0o755)
+        s = start(wrapper, prefix, write_conf(name, q, prefix, len(server_cpu)), server_cpu, name)
+        s.wait()
+        r = load(s.port, q, 4, load_cpu)
+        for pid in s.children():
+            os.kill(pid, signal.SIGTERM)
+        try:
+            s.proc.wait(8)
+        except subprocess.TimeoutExpired:
+            print(f"{name} under strace did not stop", flush=True)
+            s.stop()
+        json.dump(r, open(f"{profiles}/{name}-syscalls-load.json", "w"), indent=1)
+
     def profile(q, kept, run):
         """Writes where twinx spends its CPU in a round of q, by symbol."""
         os.makedirs(profiles, exist_ok=True)
@@ -1040,7 +1150,18 @@ def main():
             if not measuring:
                 break
         if args.profile and "not_measured" not in state["twinx"]:
-            profile(q, kept or {"nginx": state["nginx"]}, run)
+            root = profiles
+            profiles = f"{root}/{q['name'].replace(' ', '-')}"
+            os.makedirs(profiles, exist_ok=True)
+            steps = [allocations] + ([stacks] if q.get("stacks") else []) + ([ordered] if "auth" in q["name"] else [])
+            for step in steps:
+                for name in names:
+                    try:
+                        step(q, name)
+                    except Exception as e:
+                        print(f"{step.__name__} of {name}: {e!r}", flush=True)
+            profiles = root
+            open(f"{root}/none.txt", "w").write("# see the artifact\nnone\n")
         sc["rounds"] = scenario_rounds
         sc["servers"] = {n: {**state[n], "median": median_of(runs[n]), "error_sums": error_sums(runs[n]), "runs": runs[n]} for n in here_names}
         scenarios.append(sc)
