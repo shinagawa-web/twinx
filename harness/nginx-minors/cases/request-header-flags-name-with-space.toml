@@ -1,0 +1,31 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080 default_server;
+        server_name keep;
+        ignore_invalid_headers off;
+        return 200 "keep a=$http_x_a b=$http_x_b xy=$http_x_y";
+    }
+    server {
+        listen 8080;
+        server_name strict;
+        return 200 "strict a=$http_x_a b=$http_x_b xy=$http_x_y";
+    }
+}
+'''
+
+[[request]]
+path = "/"
+host = "keep"
+headers = { X-A = "1", "X Y" = "2", X-B = "3" }
+
+[[request]]
+path = "/"
+host = "strict"
+headers = { X-A = "1", "X Y" = "2", X-B = "3" }
+
+[[request]]
+path = "/"
+host = false
+headers = { X-A = "1", "X Y" = "2", Host = "strict", X-B = "3" }
