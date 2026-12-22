@@ -1,0 +1,13 @@
+conf = '''
+events { }
+mail {
+    auth_http 127.0.0.1:1;
+    ssl_conf_command Options Nope;
+    server {
+        listen 4650 ssl;
+        protocol smtp;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+    }
+}
+'''

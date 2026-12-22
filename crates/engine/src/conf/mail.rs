@@ -158,7 +158,8 @@ impl Builder<'_> {
             if !l.certificates.is_empty() && (ssl_at.is_some() || starttls.is_some() || ssl_on.is_some()) && self.analysis && !self.loading {
                 let ciphers = l.ciphers.as_ref().map(|c| crate::tls_names::server_ciphers(&c.0, l.protocols).map(drop)).filter(|r| r.as_ref().is_err_and(|e| !e.ends_with("is not implemented by twinx")));
                 let curves = l.curves.as_deref().map(crate::tls_names::server_curves);
-                if let Some(Err(error)) = ciphers.into_iter().chain(curves).find(Result::is_err) {
+                let commands = l.conf_commands.iter().filter(|_| keyless.is_none()).map(|c| conf_commands("ssl_conf_command", std::slice::from_ref(c), &mut { l.protocols }).map(drop)).filter(|r| r.as_ref().is_err_and(|e| !e.ends_with("is not implemented by twinx")));
+                if let Some(Err(error)) = ciphers.into_iter().chain(curves).chain(commands).find(Result::is_err) {
                     self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Mail), journal::Load::Tls(ssl::Load::Refused { error })));
                 }
             }
@@ -297,5 +298,63 @@ impl Builder<'_> {
             }
         }
         Ok(l)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::nginx_version::VERSIONS;
+
+    fn refused(minor: &str, outer: &str, inner: &str) -> Option<String> {
+        let text = format!("events {{ }}\nmail {{\nauth_http 127.0.0.1:1; {outer}\nserver {{\nprotocol imap; {inner}\n}}\n}}\n");
+        crate::report::tests::checked_at(minor, &text).error.map(|e| e.to_string())
+    }
+
+    fn failed(minor: &str, name: &str, value: &str) -> String {
+        let old = minor.trim_start_matches("1.").parse::<u8>().unwrap() < 25;
+        let (reason, code) = if name == "Nope" { ("unknown cmd name:cmd=Nope".to_string(), "182") } else { (format!("bad value:cmd={name}, value={value}"), "180") };
+        let queue = if old { format!("error:1414E{code}:SSL routines:SSL_CONF_cmd:{reason}") } else { format!("error:0A000{code}:SSL routines::{reason}") };
+        format!("SSL_CONF_cmd(\"{name}\", \"{value}\") failed (SSL: {queue})")
+    }
+
+    const TLS: &str = "listen 1993 ssl; ssl_certificate a.crt; ssl_certificate_key a.key;";
+
+    #[test]
+    fn a_bad_ssl_conf_command_is_refused_in_a_server_with_tls() {
+        for minor in VERSIONS.iter().map(|v| v.minor).filter(|m| *m != "1.18") {
+            for (name, value) in [("Nope", "on"), ("Options", "Nope")] {
+                let command = format!("ssl_conf_command {name} {value};");
+                let error = Some(failed(minor, name, value));
+                assert_eq!(refused(minor, "", &format!("{TLS} {command}")), error, "{minor}");
+                assert_eq!(refused(minor, &command, TLS), error, "{minor}");
+                assert_eq!(refused(minor, "", &format!("{} starttls on; {command}", TLS.replace(" ssl;", ";"))), error, "{minor}");
+                assert_eq!(refused(minor, &command, &format!("{TLS} ssl_conf_command MinProtocol TLSv1.2;")), None, "{minor}");
+                assert_eq!(refused(minor, &command, "listen 1143;"), None, "{minor}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_bad_ssl_conf_command_comes_after_the_other_tls_errors_of_its_server() {
+        for minor in ["1.19", "1.31"] {
+            let command = "ssl_conf_command Nope on;";
+            for (other, error) in [
+                ("ssl_ciphers ECCdraft;", "SSL_CTX_set_cipher_list(\"ECCdraft\") failed"),
+                ("ssl_ecdh_curve nope;", "SSL_CTX_set1_curves_list(\"nope\") failed"),
+                ("ssl_verify_client on;", "no ssl_client_certificate"),
+            ] {
+                let got = refused(minor, "", &format!("{TLS} {command} {other}")).unwrap();
+                assert!(got.starts_with(error), "{minor}: {got}");
+            }
+            let got = refused(minor, "", &format!("listen 1993 ssl; ssl_certificate a.crt; {command}")).unwrap();
+            assert!(got.starts_with("no \"ssl_certificate_key\" is defined"), "{minor}: {got}");
+        }
+    }
+
+    #[test]
+    fn an_ssl_conf_command_twinx_does_not_implement_hides_no_bad_one() {
+        let unimplemented = format!("{TLS} ssl_conf_command Options PrioritizeChaCha;");
+        assert_eq!(refused("1.31", "", &unimplemented), None);
+        assert_eq!(refused("1.31", "", &format!("{unimplemented} ssl_conf_command Nope on;")), Some(failed("1.31", "Nope", "on")));
     }
 }
