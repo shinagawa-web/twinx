@@ -53,16 +53,47 @@ pub struct Followed<'l, K: Kind> {
     pub location: Option<String>,
 }
 
-struct Going {
+pub struct Going {
     changes: usize,
     valid: bool,
     named: Option<usize>,
     paged: bool,
+    scripts_only: bool,
+    pub server_moved: bool,
+    pub location_moved: bool,
+}
+
+impl Default for Going {
+    fn default() -> Self {
+        Going { changes: URI_CHANGES, valid: true, named: None, paged: false, scripts_only: false, server_moved: false, location_moved: false }
+    }
+}
+
+impl Going {
+    pub fn redirected(&mut self, named: Option<usize>) -> bool {
+        self.changes -= 1;
+        (self.valid, self.named) = (true, named);
+        self.changes > 0
+    }
+}
+
+impl<'l, K: Kind> Followed<'l, K> {
+    fn new(server: &'l ServerOf<K>) -> Self {
+        Followed { steps: Vec::new(), level: &server.level, answer: Answer::Status(500), status: None, location: None }
+    }
+}
+
+pub fn scripts<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, steps: &Steps, going: &mut Going) -> Followed<'l, K> {
+    let mut out = Followed::new(server);
+    going.scripts_only = true;
+    let ended = going.named.is_none() && server_script(server, env, steps, &mut out, going);
+    if !ended { search(server, env, steps, &mut out, going) }
+    out
 }
 
 pub fn follow<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, steps: &Steps) -> Followed<'l, K> {
-    let mut out = Followed { steps: Vec::new(), level: &server.level, answer: Answer::Status(500), status: None, location: None };
-    let mut going = Going { changes: URI_CHANGES, valid: true, named: None, paged: false };
+    let mut out = Followed::new(server);
+    let mut going = Going::default();
     let mut ended = server_script(server, env, steps, &mut out, &mut going);
     loop {
         if !ended { search(server, env, steps, &mut out, &mut going) }
@@ -170,6 +201,7 @@ fn search<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, s
         out.steps.extend(s.said.take().unwrap_or_default().into_iter().map(Step::Said));
         out.level = s.level;
         going.valid &= !s.moved || s.changed;
+        going.location_moved |= s.moved;
         out.answer = match stop {
             Stop::Return(code, text) => Answer::Return(code, text),
             Stop::Redirect(code, location) => Answer::Redirect(code, location),
@@ -184,6 +216,7 @@ fn search<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, s
                 }
                 continue
             }
+            Stop::No | Stop::Yes if going.scripts_only => Answer::Location(found),
             Stop::No | Stop::Yes => match limited.map_or_else(|| tried(out.level, env, going.valid, steps), |_| None) {
                 Some(Tried::Rewritten) => {
                     rewritten(server, env, found);
@@ -245,6 +278,7 @@ fn server_script<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &m
     let stop = run(env, &server.level.script, &mut s, steps);
     out.steps.extend(s.said.take().unwrap_or_default().into_iter().map(Step::Said));
     going.valid &= !s.moved || s.changed;
+    going.server_moved |= s.moved;
     if !matches!(stop, Stop::No | Stop::Yes) { out.level = s.level }
     match stop {
         Stop::Return(code, text) => { out.answer = Answer::Return(code, text); true }
