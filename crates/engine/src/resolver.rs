@@ -165,7 +165,7 @@ mod tests {
         assert_eq!(parse("nosuch.invalid:5353"), (Err("host not found in resolver \"nosuch.invalid:5353\"".into()), 0));
         let files = crate::config::tests::Mem(Vec::new());
         for block in ["http {\nresolver nosuch.invalid;\n}\n", "stream {\nresolver nosuch.invalid;\n}\n", "mail {\nresolver nosuch.invalid;\n}\n"] {
-            let r = crate::report::check_loading(format!("events {{ }}\n{block}").as_bytes(), std::path::Path::new("t.conf"), &files, &Literals, &mut |_: crate::conf::ssl::Load| Ok(()));
+            let r = crate::report::check_loading(format!("events {{ }}\n{block}").as_bytes(), std::path::Path::new("t.conf"), &files, &Literals, &mut |_: crate::conf::ssl::Load, _: &str| Ok(()));
             assert_eq!(r.error.map(|e| (e.message, e.at.map(|a| a.1))), Some(("host not found in resolver \"nosuch.invalid\"".into(), Some(3))), "{block}");
         }
     }

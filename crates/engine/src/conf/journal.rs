@@ -32,22 +32,22 @@ pub enum Load {
     Opens(log::Opens),
 }
 
-pub type TlsLoader<'a> = &'a mut dyn FnMut(ssl::Load) -> Result<(), String>;
+pub type TlsLoader<'a> = &'a mut dyn FnMut(ssl::Load, &str) -> Result<(), String>;
 
 #[allow(dead_code)]
 pub enum Event {
     Load(Phase, Load),
-    End(Block),
+    End(Block, String),
     Refused { at: String, message: String },
 }
 
 impl Load {
-    fn check(self, trials: &mut zone::Trials<'_>, notes: &mut Vec<crate::config::Note>, warnings: &mut Vec<String>, tls: &mut Option<TlsLoader<'_>>) -> Result<(), String> {
+    fn check(self, trials: &mut zone::Trials<'_>, notes: &mut Vec<crate::config::Note>, warnings: &mut Vec<String>, tls: &mut Option<TlsLoader<'_>>, end: &str) -> Result<(), String> {
         let mut missing = |directive: &str, path: &Path, at: String| notes.push(crate::config::Note::new(at, crate::config::not_given(directive, path)));
         match self {
             Load::Tls(ssl::Load::OcspZone { name, size, at }) => trials.ocsp(name, size, &at),
             Load::Tls(l) => match tls {
-                Some(load) => load(l),
+                Some(load) => load(l, end),
                 None => l.check(),
             },
             Load::Cache(l) => trials.cache(l),
@@ -65,29 +65,29 @@ impl Load {
 
 pub fn check(journal: Vec<Event>, read: Result<(), String>, host: &dyn Host, notes: &mut Vec<crate::config::Note>, warnings: &mut Vec<String>, mut tls: Option<TlsLoader<'_>>) -> Result<(), String> {
     let mut trials = zone::Trials::new(host);
-    walk(journal, read, |load| load.check(&mut trials, notes, warnings, &mut tls))
+    walk(journal, read, |load, end| load.check(&mut trials, notes, warnings, &mut tls, end))
 }
 
-pub fn walk(journal: Vec<Event>, read: Result<(), String>, mut run: impl FnMut(Load) -> Result<(), String>) -> Result<(), String> {
+pub fn walk(journal: Vec<Event>, read: Result<(), String>, mut run: impl FnMut(Load, &str) -> Result<(), String>) -> Result<(), String> {
     let mut last = Vec::new();
     let mut open: Vec<(Block, Load)> = Vec::new();
     for event in journal {
         match event {
             Event::Load(Phase::CycleEnd, load) => last.push(load),
             Event::Load(Phase::BlockEnd(block), load) => open.push((block, load)),
-            Event::Load(Phase::Directive, load) => run(load)?,
-            Event::End(block) => {
+            Event::Load(Phase::Directive, load) => run(load, "")?,
+            Event::End(block, end) => {
                 let (mut ended, rest): (Vec<_>, Vec<_>) = open.into_iter().partition(|(b, _)| *b == block);
                 open = rest;
                 ended.sort_by_key(|(b, load)| merged(b, load));
-                ended.into_iter().try_for_each(|(_, load)| run(load))?;
+                ended.into_iter().try_for_each(|(_, load)| run(load, &end))?;
             }
             Event::Refused { at, message } => return Err(format!("{message} in {at}")),
         }
     }
     read?;
     last.sort_by_key(|load| match load { Load::Directory(_) => 0, Load::Log(_) | Load::Opens(_) => 1, _ => 2 });
-    last.into_iter().try_for_each(run)
+    last.into_iter().try_for_each(|load| run(load, ""))
 }
 
 fn merged(block: &Block, load: &Load) -> u8 {

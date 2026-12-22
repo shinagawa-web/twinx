@@ -23,6 +23,7 @@ use crate::conf::Config;
 use crate::stream::Stream;
 use crate::tls_names::{cipher, curve};
 use crate::vars::Render;
+use twinx_engine::tls_files::{no_start_line, Kind};
 
 const HANDSHAKE: Duration = Duration::from_secs(60);
 
@@ -95,8 +96,15 @@ fn certificates(pem: &[u8]) -> Option<Vec<CertificateDer<'static>>> {
 }
 
 fn chain(cert: &Path, kept: bool) -> Result<Vec<CertificateDer<'static>>, String> {
-    let pem = read(cert, kept).map_err(|e| format!("cannot load certificate \"{}\": {}", cert.display(), bio_failed(cert, &e)))?;
+    let pem = read(cert, kept).map_err(|e| format!("cannot load certificate \"{}\": {}", cert.display(), match e.kind() {
+        std::io::ErrorKind::IsADirectory => format!("PEM_read_bio_X509_AUX() failed (SSL: {})", no_start_line(Kind::Certificate)),
+        _ => bio_failed(cert, &e),
+    }))?;
     certificates(&pem).filter(|c| !c.is_empty()).ok_or_else(|| format!("cannot load certificate \"{}\"", cert.display()))
+}
+
+fn empty_directory(e: std::io::Error) -> std::io::Result<Vec<u8>> {
+    if e.kind() == std::io::ErrorKind::IsADirectory { Ok(Vec::new()) } else { Err(e) }
 }
 
 fn bio_failed(path: &Path, e: &std::io::Error) -> String {
@@ -138,8 +146,8 @@ pub fn certless(trust: &[&Path], options: &Options) -> Result<(), String> {
     options.crl.as_deref().map(crls).transpose().map(drop)
 }
 
-pub fn certless_tickets(options: &Options) -> Result<(), String> {
-    options.ticket_keys.iter().try_for_each(|f| TicketKey::load(f).map(drop))
+pub fn ticket_keys(files: &[PathBuf]) -> Result<(), String> {
+    files.iter().try_for_each(|f| TicketKey::load(f).map(drop))
 }
 
 fn private_key(key: &Path, passwords: Option<&Path>, kept: bool) -> Result<(Key, bool), String> {
@@ -268,7 +276,7 @@ fn trusted(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
 fn crls(path: &Path) -> Result<Arc<[Crl]>, String> {
     let lookup = twinx_engine::nginx_version::before("1.27");
     let failed = |why: String| if lookup { format!("X509_LOOKUP_load_file(\"{}\") failed{why}", path.display()) } else { format!("cannot load CRL \"{}\": {why}", path.display()) };
-    let pem = read(path, true).map_err(|e| if lookup { failed(fopen_failed(path, &e).map(|ssl| format!(" (SSL: {ssl})")).unwrap_or_default()) } else { failed(bio_failed(path, &e)) })?;
+    let pem = read(path, true).or_else(empty_directory).map_err(|e| if lookup { failed(fopen_failed(path, &e).map(|ssl| format!(" (SSL: {ssl})")).unwrap_or_default()) } else { failed(bio_failed(path, &e)) })?;
     let crls: Option<Vec<Crl>> = CertificateRevocationListDer::pem_slice_iter(&pem).map(|c| c.ok().and_then(|c| Crl::load(&c))).collect();
     let found = CertificateRevocationListDer::pem_slice_iter(&pem).next().is_some();
     crls.filter(|c| !c.is_empty()).map(Arc::from).ok_or_else(|| failed(crl_queue(lookup, found)))
@@ -1033,7 +1041,7 @@ fn name(name: &x509_parser::x509::X509Name, legacy: bool) -> String {
 }
 
 pub fn dhparam(file: &Path) -> Result<(), String> {
-    let text = std::fs::read(file).map_err(|e| match fopen_failed(file, &e) {
+    let text = std::fs::read(file).or_else(empty_directory).map_err(|e| match fopen_failed(file, &e) {
         Some(ssl) => format!("BIO_new_file(\"{}\") failed (SSL: {ssl})", file.display()),
         None => format!("BIO_new_file(\"{}\") failed", file.display()),
     })?;
@@ -1044,7 +1052,7 @@ pub fn dhparam(file: &Path) -> Result<(), String> {
         let x942 = match label { "DH PARAMETERS" => false, "X9.42 DH PARAMETERS" => true, _ => return None };
         Some((x942, rest.split_once(&format!("-----END {label}-----")).map(|(body, _)| body)))
     });
-    let Some((x942, body)) = block else { return Err(read("error:0480006C:PEM routines::no start line:Expecting: DH PARAMETERS")) };
+    let Some((x942, body)) = block else { return Err(read(&no_start_line(Kind::Dhparam))) };
     let der = body.and_then(|b| crate::vars::decode_base64(&b.split_whitespace().collect::<String>()));
     let ints = der.as_deref().and_then(der_integers).filter(|i| i.len() >= 2);
     let Some(ints) = ints else { return Err(read("error:0488000D:PEM routines::ASN1 lib")) };
@@ -2902,6 +2910,27 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert!(client_cert(&base, (&cert, &key, None), None).is_ok());
         assert!(client_cert(&base, (&cert, &other, None), Some(&cache)).unwrap_err().starts_with("SSL_use_PrivateKey("));
         assert!(client_cert(&base, (&dir.join("none"), &key, None), None).is_err());
+    }
+
+    #[test]
+    fn a_directory_as_a_certificate_dhparam_or_crl_is_refused_as_a_file_without_pem() {
+        use twinx_engine::nginx_version::{with, NginxVersion};
+        let dir = std::env::temp_dir();
+        let d = dir.display();
+        let old = "error:0909006C:PEM routines:get_name:no start line";
+        let new = "error:0480006C:PEM routines::no start line";
+        let lookup = |e: &str| format!("X509_LOOKUP_load_file(\"{d}\") failed (SSL: {e}:no certificate or crl found)");
+        for (minor, line, crl) in [
+            ("1.18", old, lookup("error:0B084088:x509 certificate routines:X509_load_cert_crl_file")),
+            ("1.25", new, lookup("error:05800088:x509 certificate routines:")),
+            ("1.31", new, format!("cannot load CRL \"{d}\": PEM_read_bio_X509_CRL() failed (SSL: {new}:Expecting: X509 CRL)")),
+        ] {
+            with(Some(NginxVersion::find(minor).unwrap()), || {
+                assert_eq!(chain(&dir, false).unwrap_err(), format!("cannot load certificate \"{d}\": PEM_read_bio_X509_AUX() failed (SSL: {line}:Expecting: TRUSTED CERTIFICATE)"), "{minor}");
+                assert_eq!(dhparam(&dir).unwrap_err(), format!("PEM_read_bio_DHparams(\"{d}\") failed (SSL: {line}:Expecting: DH PARAMETERS)"), "{minor}");
+                assert_eq!(crls(&dir).unwrap_err(), crl, "{minor}");
+            });
+        }
     }
 
     #[test]

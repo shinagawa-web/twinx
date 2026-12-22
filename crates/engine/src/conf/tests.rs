@@ -186,11 +186,11 @@ fn loading_resolves_the_names_that_offline_leaves() {
     for (text, error, line, noted) in cases {
         let offline = crate::report::check(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals);
         assert_eq!(said(offline), (None, noted), "{text}");
-        let loading = crate::report::check_loading(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals, &mut |_: ssl::Load| Ok(()));
+        let loading = crate::report::check_loading(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals, &mut |_: ssl::Load, _: &str| Ok(()));
         assert_eq!(said(loading), (Some((error.to_string(), line)), 0), "{text}");
     }
     let resolved = "upstream u {\nserver 127.0.0.1:1;\n}\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\nproxy_pass http://u;\n}\nlocation /f {\nfastcgi_pass 127.0.0.1:9000;\n}\n}\n";
-    assert_eq!(said(crate::report::check_loading(resolved.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals, &mut |_: ssl::Load| Ok(()))), (None, 0));
+    assert_eq!(said(crate::report::check_loading(resolved.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals, &mut |_: ssl::Load, _: &str| Ok(()))), (None, 0));
     let unix = [
         "events { }\nerror_log syslog:server=unix:/dev/log;\n",
         "server {\nlisten 127.0.0.1:8080;\naccess_log syslog:server=UNIX:/var/run/log.sock;\n}\n",
@@ -198,7 +198,7 @@ fn loading_resolves_the_names_that_offline_leaves() {
     ];
     for text in unix {
         let offline = crate::report::check(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals);
-        let loading = crate::report::check_loading(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals, &mut |_: ssl::Load| Ok(()));
+        let loading = crate::report::check_loading(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals, &mut |_: ssl::Load, _: &str| Ok(()));
         for r in [offline, loading] {
             assert_eq!(r.error.map(|e| e.message), None, "{text}");
             assert!(!r.notes.iter().any(|n| n.to_string().contains("unix")), "{text}");
@@ -216,11 +216,11 @@ fn loading_resolves_the_names_that_offline_leaves() {
     ];
     for (text, error, line) in refused {
         let offline = crate::report::check(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals);
-        let loading = crate::report::check_loading(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals, &mut |_: ssl::Load| Ok(()));
+        let loading = crate::report::check_loading(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals, &mut |_: ssl::Load, _: &str| Ok(()));
         for r in [offline, loading] { assert_eq!(said(r).0, Some((error.clone(), line)), "{text}"); }
     }
     let ipv6 = "mail {\nauth_http http://[::1]/auth;\nserver {\nlisten 127.0.0.1:8143;\nprotocol imap;\n}\n}\n";
-    assert_eq!(said(crate::report::check_loading(ipv6.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals, &mut |_: ssl::Load| Ok(()))), (None, 0));
+    assert_eq!(said(crate::report::check_loading(ipv6.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals, &mut |_: ssl::Load, _: &str| Ok(()))), (None, 0));
 }
 
 #[test]
@@ -766,7 +766,7 @@ fn check_as_root_looks_up_the_user_and_group_as_nginx_does() {
 #[test]
 fn http_listen_on_a_name_resolved_twice_is_refused_before_1_23() {
     use crate::nginx_version::with;
-    let error = |minor: &str, listen: &str| with(at_minor(minor), || crate::report::check_loading(format!("events {{ }} http {{ server {{ listen {listen}; }} }}\n").as_bytes(), Path::new("t.conf"), &NO_FILES, &Resolving, &mut |_: ssl::Load| Ok(())).error.map(|e| e.message));
+    let error = |minor: &str, listen: &str| with(at_minor(minor), || crate::report::check_loading(format!("events {{ }} http {{ server {{ listen {listen}; }} }}\n").as_bytes(), Path::new("t.conf"), &NO_FILES, &Resolving, &mut |_: ssl::Load, _: &str| Ok(())).error.map(|e| e.message));
     for minor in ["1.18", "1.20", "1.22"] {
         assert_eq!(error(minor, "twice.example:8080"), Some("a duplicate listen 127.0.0.1:8080".into()), "{minor}");
         assert_eq!(error(minor, "twice.example:8080 backlog=10"), Some("a duplicate listen 127.0.0.1:8080".into()), "{minor}");

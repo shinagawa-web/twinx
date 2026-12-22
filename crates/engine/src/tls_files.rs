@@ -254,7 +254,7 @@ fn read(kind: Kind, path: &Path, at: &str, files: &dyn Files) -> Result<bool, St
     match kind {
         Kind::Password if data.split(|&b| b == b'\n').any(|line| line.len() >= PASSWORD_BUFFER) => Err(format!("too long line in \"{p}\" in {at}")),
         Kind::TicketKey if data.len() != 48 && data.len() != 80 => Err(format!("\"{p}\" must be 48 or 80 bytes in {at}")),
-        Kind::Dhparam if !dh_block(&data) => Err(format!("PEM_read_bio_DHparams(\"{p}\") failed (SSL: {})", if since("1.25") { "error:0480006C:PEM routines::no start line:Expecting: DH PARAMETERS" } else { "error:0909006C:PEM routines:get_name:no start line:Expecting: DH PARAMETERS" })),
+        Kind::Dhparam if !dh_block(&data) => Err(format!("PEM_read_bio_DHparams(\"{p}\") failed (SSL: {})", no_start_line(kind))),
         Kind::Dhparam if let Some(e) = dh_der(&data) => Err(format!("PEM_read_bio_DHparams(\"{p}\") failed (SSL: {e})")),
         Kind::Stapling => match ocsp_der(&data) {
             Some(e) => Err(format!("d2i_OCSP_RESPONSE_bio(\"{p}\") failed{e}")),
@@ -369,10 +369,12 @@ fn no_such_file(path: &str) -> String {
     }
 }
 
-fn no_start_line(kind: Kind) -> String {
+pub fn no_start_line(kind: Kind) -> String {
     match (kind, since("1.25")) {
         (Kind::Certificate, false) => "error:0909006C:PEM routines:get_name:no start line:Expecting: TRUSTED CERTIFICATE".into(),
         (Kind::Certificate, true) => "error:0480006C:PEM routines::no start line:Expecting: TRUSTED CERTIFICATE".into(),
+        (Kind::Dhparam, false) => "error:0909006C:PEM routines:get_name:no start line:Expecting: DH PARAMETERS".into(),
+        (Kind::Dhparam, true) => "error:0480006C:PEM routines::no start line:Expecting: DH PARAMETERS".into(),
         (_, false) => "error:0909006C:PEM routines:get_name:no start line:Expecting: ANY PRIVATE KEY".into(),
         (_, true) => "error:1E08010C:DECODER routines::unsupported:No supported data to decode. Input type: PEM".into(),
     }

@@ -531,7 +531,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_pass_to_a_name_that_an_unseen_upstream_can_hold_is_a_note_when_loading() {
-        let loading = |text: &str| check_loading(text.as_bytes(), Path::new("/c/t.conf"), &Mem(Vec::new()), &Literals, &mut |_: conf::ssl::Load| Ok(()));
+        let loading = |text: &str| check_loading(text.as_bytes(), Path::new("/c/t.conf"), &Mem(Vec::new()), &Literals, &mut |_: conf::ssl::Load, _: &str| Ok(()));
         for text in [
             "server {\nlisten 80;\nlocation / {\nproxy_pass http://backend;\n}\n}",
             "location / {\nfastcgi_pass backend:9000;\n}",

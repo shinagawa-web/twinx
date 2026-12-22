@@ -9,7 +9,7 @@ fn replay_stops_at_the_first_failing_load() {
     let journal = vec![
         Event::Load(Phase::Directive, Load::Log(log::Load { log: 0, open: log::Open::Stderr, at: "a.conf:2".to_string(), analysis: false })),
         Event::Load(Phase::BlockEnd(Block::Http), Load::Tls(ssl::Load::Ciphers { list: "HIGH:!aNULL:!MD5".to_string(), protocols: [true, true], at: "a.conf:2".to_string() })),
-        Event::End(Block::Http),
+        Event::End(Block::Http, "a.conf:9".to_string()),
         Event::Load(Phase::Directive, file("first", "a.conf:3")),
         Event::Load(Phase::CycleEnd, file("second", "a.conf:4")),
         Event::Refused { at: "a.conf:5".to_string(), message: "refused".to_string() },
@@ -60,15 +60,51 @@ fn block_end_loads_run_at_their_end_marker() {
     let journal = || vec![
         Event::Load(Phase::BlockEnd(Block::Http), file("block", "a.conf:2")),
         Event::Load(Phase::Directive, file("directive", "a.conf:3")),
-        Event::End(Block::Http),
+        Event::End(Block::Http, "a.conf:9".to_string()),
     ];
     let e = replay(journal(), Ok(())).unwrap_err();
     assert!(e.contains("/nonexistent/twinx-journal/directive"), "{e}");
     let unended = vec![Event::Load(Phase::BlockEnd(Block::Http), file("block", "a.conf:2"))];
     assert_eq!(replay(unended, Err("reading".to_string())), Err("reading".to_string()));
-    let ended = vec![Event::Load(Phase::BlockEnd(Block::Http), file("block", "a.conf:2")), Event::End(Block::Http)];
+    let ended = vec![Event::Load(Phase::BlockEnd(Block::Http), file("block", "a.conf:2")), Event::End(Block::Http, "a.conf:9".to_string())];
     let e = replay(ended, Err("reading".to_string())).unwrap_err();
     assert!(e.contains("/nonexistent/twinx-journal/block"), "{e}");
+}
+
+#[test]
+fn a_password_file_that_cannot_be_read_names_its_line() {
+    let dir = std::env::temp_dir();
+    let missing = "open() \"/nonexistent/twinx-journal/p\" failed (2: No such file or directory)".to_string();
+    let directory = format!("read() \"{}\" failed (21: Is a directory)", dir.display());
+    for (path, error) in [("/nonexistent/twinx-journal/p", missing), (dir.to_str().unwrap(), directory)] {
+        for (text, line) in [
+            (format!("http {{\nssl_password_file {path};\nserver {{ listen 127.0.0.1:8080; }}\n}}"), 2),
+            (format!("http {{\nserver {{\nlisten 127.0.0.1:8080;\nssl_password_file {path};\n}}\n}}"), 4),
+            (format!("mail {{\nauth_http 127.0.0.1:80;\nssl_password_file {path};\nserver {{ listen 127.0.0.1:8143; protocol imap; }}\n}}"), 3),
+        ] {
+            assert_eq!(build_text(&text).unwrap_err(), format!("{error} in t.conf:{line}"), "{text}");
+        }
+    }
+}
+
+#[test]
+fn a_ticket_key_that_cannot_be_loaded_names_the_end_of_its_block() {
+    let dir = std::env::temp_dir().join(format!("twinx-conf-ticket-place-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.crt"), crate::http::tests::CERT).unwrap();
+    std::fs::write(dir.join("a.key"), crate::http::tests::KEY).unwrap();
+    std::fs::write(dir.join("short"), [7u8; 20]).unwrap();
+    let d = dir.display();
+    let certificate = format!("ssl_certificate {d}/a.crt; ssl_certificate_key {d}/a.key;");
+    let mut said = Vec::new();
+    for (block, inner) in [("http", ""), ("stream", "return ok;"), ("mail", "protocol imap; auth_http 127.0.0.1:80;")] {
+        for (file, error) in [("none", format!("open() \"{d}/none\" failed (2: No such file or directory)")), ("short", format!("\"{d}/short\" must be 48 or 80 bytes"))] {
+            let text = format!("{block} {{\nserver {{\nlisten 127.0.0.1:8443 ssl; {inner} {certificate}\nssl_session_ticket_key {d}/{file};\n}}\n}}");
+            said.push((build_text(&text).err().unwrap_or_default(), format!("{error} in t.conf:6")));
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    for (got, want) in said { assert_eq!(got, want) }
 }
 
 const BOGUS: &str = "invalid value \"bogus\" in \"log_not_found\" directive, it must be \"on\" or \"off\" in t.conf:1";

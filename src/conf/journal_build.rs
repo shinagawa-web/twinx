@@ -4,10 +4,10 @@ use super::journal::{Event, Load, walk};
 
 type Groups<'a> = (&'a upstream_build::BuiltUpstreams, &'a [Arc<crate::stream_proxy::Group>]);
 
-fn run(load: Load, names: &crate::vars::Names, built: &mut ssl_build::Built, zones: &cache_build::BuiltCacheZones, groups: Groups<'_>) -> Result<(), String> {
+fn run(load: Load, end: &str, names: &crate::vars::Names, built: &mut ssl_build::Built, zones: &cache_build::BuiltCacheZones, groups: Groups<'_>) -> Result<(), String> {
     match load {
         Load::Log(l) => log_build::run(l, built.logs()),
-        Load::Tls(l) => ssl_build::run(l, names, built),
+        Load::Tls(l) => ssl_build::run(l, end, names, built),
         Load::Cache(l) => zone_build::run_cache(l, zones),
         Load::Limit(l) => l.run(built.limit_zones()),
         Load::Session(l) => zone_build::run_session(l, built.session_zones()),
@@ -26,7 +26,7 @@ pub(super) fn replay(journal: Vec<Event>, read: Result<(), String>) -> Result<()
 }
 
 fn replay_in(journal: Vec<Event>, read: Result<(), String>, names: &crate::vars::Names, built: &mut ssl_build::Built, zones: &cache_build::BuiltCacheZones, groups: Groups<'_>) -> Result<(), String> {
-    walk(journal, read, |load| run(load, names, built, zones, groups))
+    walk(journal, read, |load, end| run(load, end, names, built, zones, groups))
 }
 
 pub(super) fn replay_names(journal: Vec<Event>, read: Result<(), String>, names: &crate::vars::Names, mut built: ssl_build::Built, zones: &cache_build::BuiltCacheZones, groups: Groups<'_>) -> (Result<(), String>, ssl_build::Built) {

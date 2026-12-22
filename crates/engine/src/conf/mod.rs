@@ -1021,7 +1021,7 @@ pub fn fill(main: &[Directive], written: &[Directive], prefix: &Path, b: &mut Bu
                 let servers = b.http(block, &d.end, errors).map_err(|e| hash_error_first(b.host, block, b.failed_at_http_end, e));
                 let bad_variable = |e: &&String| b.all_read(&[Context::Http, Context::HttpServer]) && !ssl::is_keyless(e) && crate::unknown_variable::certificate_error(block, &d.end).as_ref() == Some(*e);
                 if servers.as_ref().err().filter(bad_variable).is_some_and(|e| e.ends_with(&format!(" in {}", d.end)) && crate::check::earliest(written, e.clone()) == *e) {
-                    b.journal.push(journal::Event::End(journal::Block::Http));
+                    b.journal.push(journal::Event::End(journal::Block::Http, d.end.clone()));
                 }
                 config.servers = servers.map_err(|e| match b.raised_at_http_end.take() {
                     Some((raised, message)) if raised == e && !b.partial.contains(&Context::Http) => {
@@ -1032,7 +1032,7 @@ pub fn fill(main: &[Directive], written: &[Directive], prefix: &Path, b: &mut Bu
                     _ => e,
                 })?;
                 json::json_sources(b.skips.get(&(block.as_ptr() as usize)).map_or(&[][..], Vec::as_slice), &b.names)?;
-                b.journal.push(journal::Event::End(journal::Block::Http));
+                b.journal.push(journal::Event::End(journal::Block::Http, d.end.clone()));
                 config.ignored = std::mem::take(&mut b.ignored);
                 config.warnings.append(&mut b.obsolete);
                 let sockets: Vec<Vec<(Socket, bool)>> = config.servers.iter().map(|s| s.sockets.clone()).collect();
@@ -1053,7 +1053,7 @@ pub fn fill(main: &[Directive], written: &[Directive], prefix: &Path, b: &mut Bu
             "mail" => {
                 b.block_end.clone_from(&d.end);
                 b.mails = b.mail(d.block.as_deref().unwrap_or_default())?;
-                b.journal.push(journal::Event::End(journal::Block::Mail));
+                b.journal.push(journal::Event::End(journal::Block::Mail, d.end.clone()));
                 config.warnings.append(&mut b.obsolete);
             }
             "stream" => {
@@ -1061,7 +1061,7 @@ pub fn fill(main: &[Directive], written: &[Directive], prefix: &Path, b: &mut Bu
                 b.block_end.clone_from(&d.end);
                 b.streams = b.stream(block, crate::unknown_variable::loaded(&main[..i], "stream_geoip")).map_err(|e| hash_error_first(b.host, block, false, e))?;
                 let hashes = numbers_and_maps(b.host, block);
-                if b.analysis || hashes.is_ok() { b.journal.push(journal::Event::End(journal::Block::Stream)) }
+                if b.analysis || hashes.is_ok() { b.journal.push(journal::Event::End(journal::Block::Stream, d.end.clone())) }
                 config.warnings.extend(hashes?);
                 variables_hash(b.host, block, true, &mut config.warnings)?;
                 let names: Vec<Vec<String>> = b.streams.iter()
