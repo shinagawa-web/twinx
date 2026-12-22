@@ -1,6 +1,6 @@
 # twinx explain
 
-`twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...] [-s NAME] [--http VERSION] [--unix PATH] [-g DIRECTIVES] [--nginx VERSION] [-p PREFIX]` says where a request would go: which server and location take it, where `proxy_pass` sends it, with which URI and request headers, and which response headers `add_header` adds. It reads the configuration the way `twinx check` does, with no side effects, and picks the server and location with the same code twinx serves with, so it gives no second answer of its own. Like `twinx check`, it is in twinx since v0.7.0 ([installing](../README.md#installing)), and `twinx explain -h` prints the formats below.
+`twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...] [-s NAME] [--http VERSION] [--unix PATH] [--client ADDRESS] [-g DIRECTIVES] [--nginx VERSION] [-p PREFIX]` says where a request would go: which server and location take it, where `proxy_pass` sends it, with which URI and request headers, and which response headers `add_header` adds. It reads the configuration the way `twinx check` does, with no side effects, and picks the server and location with the same code twinx serves with, so it gives no second answer of its own. Like `twinx check`, it is in twinx since v0.7.0 ([installing](../README.md#installing)), and `twinx explain -h` prints the formats below.
 
 ## Options of a request
 
@@ -8,6 +8,7 @@
 - `-s NAME`: the server name (SNI) the client sends in its TLS ClientHello. It is read on an address with `listen ... ssl`, and with `--http 3`; elsewhere the client speaks no TLS and it has no effect. When nginx ends the handshake with an alert, as with `ssl_reject_handshake on`, the only line is `handshake unrecognized_name` (or `handshake no_application_protocol` for HTTP/3 on a server with `http3 off`). When NAME chooses a server and the host is another name, a server with `ssl_verify_client` answers 421. Without `-s`, HTTP/1 and HTTP/2 requests are taken as if the handshake succeeded.
 - `--http VERSION`: the HTTP version: `1.0`, `1.1` (the default), `2` or `3`. HTTP/2 is answered with 400 on an address without `http2`, and HTTP/3 needs a `listen ... quic` address.
 - `--unix PATH`: the request comes in on `listen unix:PATH`; the port of `<URL>` is then not used to choose the address. It cannot be given with `--http 3`.
+- `--client ADDRESS`: the IPv4 or IPv6 address the request comes from, without a port; it cannot be given with `--unix`. `allow`, `deny`, `$remote_addr` and a `geo` without a source variable then answer for it, as [below](#a-client-address-example). Without it, `$remote_addr` is `127.0.0.1` and an `allow` or `deny` by address is `unevaluated`. When a `set_real_ip_from` of the server or of one of its locations holds the address, nginx may replace it: then, or when it is not of the family of the address the request comes in on, what uses it is `unevaluated`, and so is each `map`, `geo`, `split_clients` and GeoIP variable. Where the server listens on both `80` and `[::]:80`, the request comes in on the first of them; for an IPv6 client, give `http://[::]/` as `<URL>` and the host with `-H 'Host: NAME'`. `stream` takes it too.
 - `-g DIRECTIVES`: global directives read before the configuration file, as `nginx -g` takes them. `stream` and `mail` take it too.
 - `--nginx VERSION`: the nginx version to answer for, from 1.18 to 1.31, such as `1.24`, as in [`twinx check`](check.md#another-nginx-version). `stream` and `mail` take it too.
 - `-p PREFIX`: the prefix a relative `load_module`, `*_cache_path`, `*_temp_path` and, from nginx 1.31, `working_directory` are resolved against, `/etc/nginx` by default, as in [`twinx check`](check.md#another-prefix). `stream` and `mail` take it too.
@@ -25,6 +26,7 @@ It prints one line for each of these, in this order, with `FILE:LINE` the direct
 - `server FILE:LINE listen ADDR[ default_server] ... server_name NAME ...`: the server, each address it listens on (a unix socket as `unix:PATH`, with `default_server` where it is the default server) and each of its names (`""` is the empty name).
 - `default_server FILE:LINE ADDR: no server_name matched "HOST"`, or `default_server implicit ADDR (the first server there): no server_name matched "HOST"`, only when none of the server names on ADDR, the address the request comes in on, matches the host: the server takes the request as the default server for ADDR, by the `listen ... default_server` directive at FILE:LINE, or as the first server listening on ADDR when none has `default_server`. A request that goes to the wrong site often goes there this way.
 - `location FILE:LINE MATCH`: the location, with its arguments as written, such as `= /a`, `^~ /b/`, `~* \.php$` or `/c/`; `location none` when no location takes the request.
+- `access status=403`, when `allow` and `deny` refuse every client, or the one `--client` gives: no `upstream` or `fastcgi` lines follow. `access unevaluated` when the first rule names addresses and `--client` is not given, or with `satisfy any`. There is no line when they let the client in.
 - `upstream FILE:LINE URL`, when the location has `proxy_pass`: the scheme and host it sends the request to, with the name of an `upstream` block or the address as written, or as its variables give them. When the URL is invalid, the line says `status=500` and why.
 - `uri FILE:LINE URI`: the path and query string of the request line sent upstream, as serving sends them: the URI as received when `proxy_pass` has no URI part, else its URI part in place of the part the location matched.
 - `proxy_header FILE:LINE[ unevaluated] NAME: VALUE`: the request headers sent upstream, in order. One for each `proxy_set_header` of the location, or the ones it inherits when it has none; an empty VALUE means the header is not sent, nor the request's own of that name. Then, unless `proxy_set_header` sets `Host`, `proxy_header default Host: ` and the value of `$proxy_host`. Then, when `proxy_pass_request_headers` is on, `proxy_header default *:` and the request's headers that are not passed on. `Content-Length`, `Transfer-Encoding` and the conditions of cache revalidation, which depend on the body and the cache, are not said.
@@ -37,7 +39,7 @@ A value is the one for this request. `unevaluated` marks one explain cannot know
 
 ## Stream and mail connections
 
-`twinx explain <config> stream|mail HOST:PORT [-s NAME] [-g DIRECTIVES] [--nginx VERSION] [-p PREFIX]` says which server of the `stream` or `mail` block takes a TCP connection to `HOST:PORT`, with the code the engine's WASM `explain` uses. The address is chosen as for a request. `-s NAME`, for `stream` only, is the server name the client sends in its TLS ClientHello: it chooses the server on an address with `listen ... ssl`, or where the default server of the address has `ssl_preread on`. For this `stream.conf`:
+`twinx explain <config> stream|mail HOST:PORT [-s NAME] [--client ADDRESS] [-g DIRECTIVES] [--nginx VERSION] [-p PREFIX]` says which server of the `stream` or `mail` block takes a TCP connection to `HOST:PORT`, with the code the engine's WASM `explain` uses. The address is chosen as for a request. `-s NAME`, for `stream` only, is the server name the client sends in its TLS ClientHello: it chooses the server on an address with `listen ... ssl`, or where the default server of the address has `ssl_preread on`. For this `stream.conf`:
 
 ```
 events { }
@@ -67,11 +69,43 @@ proxy_pass stream.conf:11 127.0.0.1:9002
 - `server FILE:LINE listen ADDR[ default_server][ udp] ... server_name NAME ...`: the server. A mail server has no `server_name` here, as its address alone chooses it.
 - `default_server FILE:LINE ADDR` or `default_server implicit ADDR (the first server there)`, for `stream` when no name chose the server; with `: no server_name matched "NAME"` when `-s` gives a name that could have chosen one.
 - `handshake unrecognized_name`, in place of the lines below, when the stream server has `ssl_reject_handshake on` and the address has `listen ... ssl`.
-- `SETTING FILE:LINE[ unevaluated] VALUE`: each setting as written, but `return` with the text the client gets. In `stream`: `listen`, `ssl_preread`, `proxy_pass`, `pass` and `return`. In `mail`: `listen`, `protocol`, `starttls`, `ssl` and `auth_http`, with `protocol default NAME` for a protocol taken from the port of `listen`. `unevaluated` marks `pass`, a `return` with a variable whose value is not known, and `ssl_preread` on an address with `listen ... ssl` where another server has a name. The variables known are `$server_addr` and `$server_port` (from the address connected to, or the one a `pass` names), `$protocol`, `$server_name` and `$nginx_version`, and a `map`, `geo` or `split_clients` of these; the address of the client is not known, so neither is `$remote_addr` or a `geo` without a source variable.
+- `SETTING FILE:LINE[ unevaluated] VALUE`: each setting as written, but `return` with the text the client gets. In `stream`: `listen`, `ssl_preread`, `proxy_pass`, `pass` and `return`. In `mail`: `listen`, `protocol`, `starttls`, `ssl` and `auth_http`, with `protocol default NAME` for a protocol taken from the port of `listen`. `unevaluated` marks `pass`, a `return` with a variable whose value is not known, and `ssl_preread` on an address with `listen ... ssl` where another server has a name. The variables known are `$server_addr` and `$server_port` (from the address connected to, or the one a `pass` names), `$protocol`, `$server_name` and `$nginx_version`, and a `map`, `geo` or `split_clients` of these; `$remote_addr` and a `geo` without a source variable are known with `--client`, unless a `set_real_ip_from` of the server holds the address.
 
 ## Exit status
 
 The exit status is 0 when it says where the request goes, 1 when nginx would refuse the configuration, the file cannot be read, the URL is invalid, no server listens on its port or the request would be refused before a server takes it, and 2 when the arguments are wrong, an invalid `HOST:PORT` or an `--nginx` version out of range among them. With too few arguments it prints only its usage line and `run "twinx explain -h" for more`. The URL must be absolute, with the scheme and the host: given a path, it says `invalid URL "/api/users": give an absolute URL such as http://example.com/api/users`.
+
+## A client address example
+
+For an admin site open to one network, this `admin.conf`:
+
+```
+server {
+    listen 80;
+    server_name admin.example.com;
+    location / {
+        allow 192.0.2.0/24;
+        deny all;
+        proxy_pass http://127.0.0.1:8080;
+    }
+}
+```
+
+lets in a client of that network and refuses another:
+
+```
+$ twinx explain admin.conf GET http://admin.example.com/ --client 192.0.2.7
+server admin.conf:1 listen 0.0.0.0:80 server_name admin.example.com
+location admin.conf:4 /
+upstream admin.conf:7 http://127.0.0.1:8080
+uri admin.conf:7 /
+proxy_header default Host: 127.0.0.1:8080
+proxy_header default *: the request's other headers but host, connection, content-length, transfer-encoding, keep-alive, te, expect, upgrade
+$ twinx explain admin.conf GET http://admin.example.com/ --client 198.51.100.1
+server admin.conf:1 listen 0.0.0.0:80 server_name admin.example.com
+location admin.conf:4 /
+access status=403
+```
 
 ## A FastCGI example
 

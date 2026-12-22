@@ -79,10 +79,10 @@ const TLS_LIBRARY: &str = "built with TLS by rustls, compatible with OpenSSL 3.5
 const USAGE: &str = "usage: twinx [-h] [-v|-V] [-t|-T] [-q] [-s signal] [-p prefix] [-c filename] [-e filename] [-g directives]
        twinx check [--offline] [--nginx VERSION] [-p PREFIX] <file>
        twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...] [-s NAME]
-                     [--http VERSION] [--unix PATH] [-g directives] [--nginx VERSION]
-                     [-p PREFIX]
-       twinx explain <config> stream|mail HOST:PORT [-s NAME] [-g directives]
+                     [--http VERSION] [--unix PATH] [--client ADDRESS] [-g directives]
                      [--nginx VERSION] [-p PREFIX]
+       twinx explain <config> stream|mail HOST:PORT [-s NAME] [--client ADDRESS]
+                     [-g directives] [--nginx VERSION] [-p PREFIX]
 
 Commands:
   check          read a configuration without side effects and say what was read and left out

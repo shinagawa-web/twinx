@@ -72,7 +72,7 @@ The exit status is 0 when it reads to the end with no unknown directive and no L
 
 ## Explaining a request
 
-`twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...] [-s NAME] [--http VERSION] [--unix PATH] [-g DIRECTIVES] [--nginx VERSION] [-p PREFIX]` says which server and location take a request, where `proxy_pass` sends it, with which URI and request headers, and which response headers `add_header` adds. For this `site.conf`:
+`twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...] [-s NAME] [--http VERSION] [--unix PATH] [--client ADDRESS] [-g DIRECTIVES] [--nginx VERSION] [-p PREFIX]` says which server and location take a request, where `proxy_pass` sends it, with which URI and request headers, and which response headers `add_header` adds. For this `site.conf`:
 
 ```
 server {

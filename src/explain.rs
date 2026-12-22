@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use crate::conf::LevelMethods;
 use crate::http::{Pass, Run};
@@ -12,8 +12,8 @@ use twinx_engine::follow::{self, Answer, Step};
 use twinx_engine::script::{At, Env, Value, Values};
 use twinx_engine::pass::PlainPass;
 
-pub const USAGE: &str = "usage: twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...] [-s NAME] [--http VERSION] [--unix PATH] [-g DIRECTIVES] [--nginx VERSION] [-p PREFIX]
-       twinx explain <config> stream|mail HOST:PORT [-s NAME] [-g DIRECTIVES] [--nginx VERSION] [-p PREFIX]
+pub const USAGE: &str = "usage: twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...] [-s NAME] [--http VERSION] [--unix PATH] [--client ADDRESS] [-g DIRECTIVES] [--nginx VERSION] [-p PREFIX]
+       twinx explain <config> stream|mail HOST:PORT [-s NAME] [--client ADDRESS] [-g DIRECTIVES] [--nginx VERSION] [-p PREFIX]
 
 Reads <config> as `twinx check` does and says which server and which location
 a request goes to, one line each, as below. The options are:
@@ -25,6 +25,8 @@ a request goes to, one line each, as below. The options are:
                     2 or 3
   --unix PATH       the request comes in on listen unix:PATH, not on the
                     address and port of <URL>
+  --client ADDRESS  the IPv4 or IPv6 address the request comes from, without a
+                    port; not with --unix
   -g DIRECTIVES     global directives out of the configuration file, as
                     nginx -g takes them
   --nginx VERSION   the nginx version to answer for, from 1.18 to 1.31; only
@@ -47,6 +49,13 @@ Without -s, HTTP/1 and HTTP/2 requests are taken as if the handshake
 succeeded. When NAME chooses a server and the host is another name, a server
 with ssl_verify_client answers 421. --http 2 is answered with 400 on an address
 without http2, and --http 3 needs a listen ... quic address.
+
+With --client, allow, deny, $remote_addr and a geo without a source variable
+answer for that address. Without it, $remote_addr is 127.0.0.1 and allow and
+deny by address are \"unevaluated\". When a set_real_ip_from of the server or of
+one of its locations holds the address, nginx may replace it; then, or when it
+is not of the family of the address the request comes in on, what uses it is
+\"unevaluated\", and so is each map, geo, split_clients and geoip variable.
 
 The lines are:
 
@@ -152,10 +161,10 @@ The limit_except level applies when the method is not one of METHODS, as
 written; GET lists HEAD too. Its level then replaces the location's, with its
 own proxy_pass, add_header, allow and deny, and the location's if blocks are
 not run. The access line is there when allow and deny of the level taken deny
-every client: the request is then answered with 403 and not passed on, so no
-upstream or fastcgi lines follow. When the first rule names addresses, or
-satisfy is any, the line says \"unevaluated\": the client's address or
-another check decides.
+every client, or the one of --client: the request is then answered with 403
+and not passed on, so no upstream or fastcgi lines follow. When satisfy is
+any, or the first rule names addresses and --client is not given, the line
+says \"unevaluated\": another check or the client's address decides.
 
 The server is chosen by the port of <URL> and by its host, or by a Host header
 given with -H. The address is the host of <URL> when it is an IP address a
@@ -197,8 +206,8 @@ $fastcgi_path_info come from the URI as fastcgi_split_path_info splits it, with
 fastcgi_index added to a script name that ends in \"/\"; $request_method,
 $query_string, $args, $uri, $document_uri, $request_uri, $host, $content_type,
 $content_length, $server_*, $scheme and $https are the request's, https on a
-listen ... ssl address, and $remote_addr is 127.0.0.1, as for proxy_header and
-access; a variable set gives a value to has that value. When the value uses another
+listen ... ssl address, and $remote_addr is the address of --client, or
+127.0.0.1 without it, as for proxy_header; a variable set gives a value to has that value. When the value uses another
 variable, the line says \"unevaluated\" and VALUE is the value as written. A
 parameter with if_not_empty whose value is empty is not sent and has no line.
 The request's headers, which nginx also sends as HTTP_* parameters, are not
@@ -232,13 +241,15 @@ stream only. It chooses the server on an address with listen ... ssl, or
 where the default server of the address has ssl_preread on. The
 default_server line is there when no name chose the stream server. The
 handshake line is there, in place of the settings, when that server has
-ssl_reject_handshake on. A mail server is chosen by address alone, and its
+ssl_reject_handshake on. --client, for stream only too, is the address the
+connection comes from, which $remote_addr and a geo without a source variable
+in the text of return then use. A mail server is chosen by address alone, and its
 server line has no server_name.
 
 SETTING is listen, ssl_preread, proxy_pass, pass or return in stream, and
 listen, protocol, starttls, ssl or auth_http in mail; \"protocol default
 NAME\" is the protocol nginx takes from the port of listen. pass, a return
-with a variable whose value is not known, such as $remote_addr, and
+with a variable whose value is not known, such as $remote_addr without --client, and
 ssl_preread where TLS ends on the address and another server there has a name
 are \"unevaluated\".";
 
@@ -252,6 +263,13 @@ pub struct Ask {
     pub sni: Option<String>,
     pub version: &'static str,
     pub unix: Option<String>,
+    pub client: Option<IpAddr>,
+}
+
+const UNKNOWN_CLIENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+
+fn client(given: &str) -> Result<IpAddr, String> {
+    given.parse().map_err(|_| format!("invalid client address \"{given}\": give an IPv4 or IPv6 address without a port such as 192.0.2.7"))
 }
 
 fn version(given: &str) -> Result<&'static str, String> {
@@ -283,13 +301,14 @@ pub fn missing() -> String {
 
 pub fn ask(list: &[String]) -> Result<Ask, String> {
     let [method, url, rest @ ..] = list else { return Err(missing()) };
-    let mut ask = Ask { method: method.clone(), url: url.clone(), headers: Vec::new(), sni: None, version: "HTTP/1.1", unix: None };
+    let mut ask = Ask { method: method.clone(), url: url.clone(), headers: Vec::new(), sni: None, version: "HTTP/1.1", unix: None, client: None };
     let mut it = rest.iter();
     while let Some(a) = it.next() {
-        if !["-H", "-s", "--http", "--unix"].contains(&a.as_str()) { return Err(format!("invalid option: \"{a}\"")) }
+        if !["-H", "-s", "--http", "--unix", "--client"].contains(&a.as_str()) { return Err(format!("invalid option: \"{a}\"")) }
         let given = it.next().ok_or_else(|| format!("option \"{a}\" requires an argument"))?;
         match a.as_str() {
             "-s" => ask.sni = Some(given.clone()),
+            "--client" => ask.client = Some(client(given)?),
             "--http" => ask.version = version(given)?,
             "--unix" => ask.unix = Some(given.strip_prefix("unix:").unwrap_or(given).to_string()),
             _ => {
@@ -299,27 +318,29 @@ pub fn ask(list: &[String]) -> Result<Ask, String> {
         }
     }
     if ask.unix.is_some() && ask.version == "HTTP/3.0" { return Err("--http 3 cannot be used with --unix: QUIC runs over UDP".into()) }
+    if ask.unix.is_some() && ask.client.is_some() { return Err("--client cannot be used with --unix: the client of a unix socket has no address".into()) }
     Ok(ask)
 }
 
 #[derive(Debug, PartialEq)]
 pub enum Asked {
     Http(Ask),
-    Stream { host: String, port: u16, sni: Option<String> },
+    Stream { host: String, port: u16, sni: Option<String>, client: Option<IpAddr> },
     Mail { host: String, port: u16 },
 }
 
 pub fn asked(list: &[String]) -> Result<Asked, String> {
     let [kind, address, rest @ ..] = list else { return Err(missing()) };
     if kind != "stream" && kind != "mail" { return ask(list).map(Asked::Http) }
-    let mut sni = None;
+    let (mut sni, mut from) = (None, None);
     let mut it = rest.iter();
     while let Some(a) = it.next() {
-        if a != "-s" || kind == "mail" { return Err(format!("invalid option: \"{a}\"")) }
-        sni = Some(it.next().ok_or("option \"-s\" requires an argument")?.clone());
+        if !["-s", "--client"].contains(&a.as_str()) || kind == "mail" { return Err(format!("invalid option: \"{a}\"")) }
+        let given = it.next().ok_or_else(|| format!("option \"{a}\" requires an argument"))?;
+        if a == "-s" { sni = Some(given.clone()) } else { from = Some(client(given)?) }
     }
     let (host, port) = host_port(address).ok_or_else(|| format!("invalid address \"{address}\": give HOST:PORT such as 127.0.0.1:9000"))?;
-    Ok(if kind == "mail" { Asked::Mail { host, port } } else { Asked::Stream { host, port, sni } })
+    Ok(if kind == "mail" { Asked::Mail { host, port } } else { Asked::Stream { host, port, sni, client: from } })
 }
 
 fn host_port(address: &str) -> Option<(String, u16)> {
@@ -332,7 +353,7 @@ fn host_port(address: &str) -> Option<(String, u16)> {
 pub fn answer(accepted: &Accepted, asked: &Asked) -> Result<Vec<String>, String> {
     match asked {
         Asked::Http(ask) => explain(accepted, ask),
-        Asked::Stream { host, port, sni } => stream_lines(accepted, &Connect { host: host.clone(), port: *port, unix: None, udp: false, sni: sni.clone(), client: None }),
+        Asked::Stream { host, port, sni, client } => stream_lines(accepted, &Connect { host: host.clone(), port: *port, unix: None, udp: false, sni: sni.clone(), client: *client }),
         Asked::Mail { host, port } => mail_lines(accepted, &Connect { host: host.clone(), port: *port, unix: None, udp: false, sni: None, client: None }),
     }
 }
@@ -395,7 +416,7 @@ pub fn explain(Accepted { config, passes, .. }: &Accepted, ask: &Ask) -> Result<
     };
     let sni = ask.sni.clone().filter(|_| tls);
     let sent = twinx_engine::explain::Ask {
-        method: ask.method.clone(), host: host.into(), authority: authority.into(), port, target, headers: ask.headers.clone(), bare: Vec::new(), version: ask.version.into(), host_header: true, unix: ask.unix.clone(), files: None, sni: sni.clone(), resumed_hostname: None, client: None,
+        method: ask.method.clone(), host: host.into(), authority: authority.into(), port, target, headers: ask.headers.clone(), bare: Vec::new(), version: ask.version.into(), host_header: true, unix: ask.unix.clone(), files: None, sni: sni.clone(), resumed_hostname: None, client: ask.client,
     };
     if let Some(alert) = twinx_engine::explain::handshake(config, &sent)? { return Ok(vec![format!("handshake {alert}")]) }
     let refused = |status: u16| format!("the request is answered with status {status}");
@@ -410,11 +431,13 @@ pub fn explain(Accepted { config, passes, .. }: &Accepted, ask: &Ask) -> Result<
         let alpn = match ask.version { "HTTP/2.0" => "h2", "HTTP/3.0" => "h3", _ => "" };
         r.ssl = Some(std::sync::Arc::new(crate::tls::Session { server_name: sni.unwrap_or_default(), alpn: alpn.into(), ..Default::default() }));
     }
+    let client = chosen.asked.client;
+    if ask.client.is_some() { r.peer = client.map_or(UNKNOWN_CLIENT, |ip| SocketAddr::new(ip, r.peer.port())) }
     let mut lines = vec![server_line(server)];
     lines.extend(default_line(&chosen, r.host.as_deref()));
     let mut to: std::borrow::Cow<'_, crate::vars::Request> = std::borrow::Cow::Owned(r);
     let shared = to.shared.clone();
-    let (mut followed, going) = follow::explained(server, &mut Explained(crate::http::Scope { to: &mut to, level: &server.level, now: crate::vars::Now::default() }), &shared.steps);
+    let (mut followed, going) = follow::explained(server, &mut Explained(crate::http::Scope { to: &mut to, level: &server.level, now: crate::vars::Now::default() }, client), &shared.steps);
     let first = followed.steps.iter().position(|s| matches!(s, Step::Location(_))).filter(|_| !going.server_moved).map(|i| followed.steps.remove(i));
     lines.push(location_line(server, if let Some(Step::Location(found)) = first { found } else { location }));
     lines.extend(followed.steps.into_iter().map(|s| match s { Step::Location(found) => location_line(server, found), Step::Said(line) => line }));
@@ -425,7 +448,7 @@ pub fn explain(Accepted { config, passes, .. }: &Accepted, ask: &Ask) -> Result<
     };
     let level = location.map(|_| followed.level);
     let r = &*to;
-    let access = level.filter(|_| !ended).and_then(access_line);
+    let access = level.filter(|_| !ended).and_then(|level| access_line(level, client));
     let denied = ended || access.as_ref().is_some_and(|a| a.ends_with("status=403"));
     lines.extend(access);
     if !denied {
@@ -451,7 +474,7 @@ fn location_line(server: &ReadServer, location: Option<usize>) -> String {
     location.map(|i| &server.locations[i]).map_or_else(|| "location none".to_string(), |l| format!("location {} {}", l.at, l.args.join(" ")))
 }
 
-struct Explained<'l, 'a, 'b>(crate::http::Scope<'l, 'a, 'b, Plain>);
+struct Explained<'l, 'a, 'b>(crate::http::Scope<'l, 'a, 'b, Plain>, Option<IpAddr>);
 
 impl<'l> At<'l, Plain> for Explained<'l, '_, '_> {
     fn enter(&mut self, level: &'l ReadLevel) { self.0.enter(level) }
@@ -462,7 +485,10 @@ impl Values for Explained<'_, '_, '_> {
 }
 
 impl Env for Explained<'_, '_, '_> {
-    fn set_var(&mut self, name: &str, value: Value) { self.0.set_var(name, value) }
+    fn set_var(&mut self, name: &str, value: Value) {
+        if matches!(value, Value::Unknown) && self.0.to.peer == UNKNOWN_CLIENT { return self.0.to.shared.vars.lock().unwrap().retain(|v| v.0 != name) }
+        self.0.set_var(name, value)
+    }
     fn set_captures(&mut self, captures: Vec<(String, Vec<u8>)>) { self.0.set_captures(captures) }
     fn clear_captures(&mut self) { self.0.clear_captures() }
     fn redirect(&mut self, uri: String, target: String) { self.0.redirect(uri, target) }
@@ -478,17 +504,17 @@ impl Env for Explained<'_, '_, '_> {
     }
     fn searched(&self, dir: &std::path::Path) -> bool { dir.is_dir() }
     fn picked(&mut self, uri: String, _: String) { self.0.to.to_mut().uri = uri }
-    fn denied(&self) -> bool { access_line(self.0.level).is_some_and(|a| a.ends_with("status=403")) }
+    fn denied(&self) -> bool { access_line(self.0.level, self.1).is_some_and(|a| a.ends_with("status=403")) }
     fn log(&mut self, severity: &str, message: &str) { self.0.log(severity, message) }
     fn uri(&self) -> String { self.0.uri() }
     fn request_uri(&self) -> String { self.0.request_uri() }
     fn args(&self) -> String { self.0.args() }
 }
 
-fn access_line(level: &ReadLevel) -> Option<String> {
+fn access_line(level: &ReadLevel, client: Option<IpAddr>) -> Option<String> {
     let (net, _) = level.access.first()?;
-    if net.is_some() || level.satisfy_any { return Some("access unevaluated".into()) }
-    crate::http::denied(level, IpAddr::from([127, 0, 0, 1])).then(|| "access status=403".into())
+    if net.is_some() && client.is_none() || level.satisfy_any { return Some("access unevaluated".into()) }
+    crate::http::denied(level, client.unwrap_or(Ipv4Addr::LOCALHOST.into())).then(|| "access status=403".into())
 }
 
 fn proxy_lines(passes: &HashMap<usize, PlainPass>, l: &ReadLocation, level: &ReadLevel, r: &crate::vars::Request, moved: bool, tried: bool) -> Vec<String> {
@@ -581,7 +607,8 @@ fn fastcgi_lines(names: &crate::vars::Names, level: &ReadLevel, r: &crate::vars:
         let [Part::Var(v)] = &t.0[..] else { return None };
         let request = matches!(v, Var::Uri | Var::RequestMethod | Var::Args | Var::IsArgs | Var::RequestUri | Var::Host | Var::Arg(_)
             | Var::ServerName | Var::ServerAddr | Var::ServerPort | Var::ServerProtocol | Var::Capture(_)
-            | Var::Scheme | Var::Https | Var::RemoteAddr | Var::ContentLength)
+            | Var::Scheme | Var::Https | Var::ContentLength)
+            || matches!(v, Var::RemoteAddr) && !later(v, r)
             || matches!(v, Var::Http(h) if h == "content-type" || h == "content-length")
             || matches!(v, Var::User(_)) && !later(v, r);
         request.then(|| t.render(r, &Sent::default()))
@@ -626,7 +653,8 @@ fn header_lines(level: &ReadLevel, r: &crate::vars::Request) -> Vec<String> {
 
 fn later(v: &Var, r: &crate::vars::Request) -> bool {
     if let Var::User(name) = v { return !r.shared.vars.lock().unwrap().iter().any(|v| v.0 == *name) }
-    matches!(v,
+    let of_client = matches!(v, Var::RemoteAddr | Var::BinaryRemoteAddr | Var::RealipRemote(_) | Var::ProxyAddXForwardedFor | Var::Geo(_) | Var::Geoip(_) | Var::Map(_) | Var::Split(_));
+    of_client && r.peer == UNKNOWN_CLIENT || matches!(v,
         Var::Status | Var::BytesSent | Var::BodyBytesSent | Var::RequestCompletion | Var::GzipRatio | Var::LimitReq | Var::LimitConn | Var::LimitRate
         | Var::UpstreamAddr | Var::UpstreamStatus | Var::UpstreamCacheStatus | Var::UpstreamTime(_) | Var::UpstreamBytes(_)
         | Var::UpstreamHttp(_) | Var::UpstreamCookie(_) | Var::UpstreamTrailer(_) | Var::SentHttp(_) | Var::SentTrailer(_)
@@ -653,7 +681,6 @@ fn names(names: &[twinx_engine::server_name::ServerName]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::SocketAddr;
 
     fn accepted(text: &str) -> Result<Accepted, String> {
         let main = crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap();
@@ -686,9 +713,9 @@ mod tests {
     #[test]
     fn reads_the_command_line() {
         let list: Vec<String> = ["GET", "http://a/", "-H", "Host: b", "-H", "X-A:1"].map(String::from).to_vec();
-        assert_eq!(ask(&list).unwrap(), Ask { method: "GET".into(), url: "http://a/".into(), headers: vec![("Host".into(), "b".into()), ("X-A".into(), "1".into())], sni: None, version: "HTTP/1.1", unix: None });
+        assert_eq!(ask(&list).unwrap(), Ask { method: "GET".into(), url: "http://a/".into(), headers: vec![("Host".into(), "b".into()), ("X-A".into(), "1".into())], sni: None, version: "HTTP/1.1", unix: None, client: None });
         assert_eq!(ask(&["GET".to_string()]).unwrap_err(), missing());
-        assert_eq!(missing(), "usage: twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...] [-s NAME] [--http VERSION] [--unix PATH] [-g DIRECTIVES] [--nginx VERSION] [-p PREFIX]\nrun \"twinx explain -h\" for more");
+        assert_eq!(missing(), "usage: twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...] [-s NAME] [--http VERSION] [--unix PATH] [--client ADDRESS] [-g DIRECTIVES] [--nginx VERSION] [-p PREFIX]\nrun \"twinx explain -h\" for more");
         assert!(ask(&["GET", "http://a/", "-X"].map(String::from)).is_err());
         assert_eq!(url("http://a.b:8080/x?y").unwrap(), ("a.b:8080", "a.b", 8080, "/x?y".to_string()));
         assert_eq!(url("https://[::1]?y").unwrap(), ("[::1]", "[::1]", 443, "/?y".to_string()));
@@ -713,11 +740,90 @@ mod tests {
         assert_eq!((got.sni.as_deref(), got.version, got.unix.as_deref()), (Some("b"), "HTTP/2.0", Some("/s")));
         assert_eq!(read(&["--http", "1.0"]).unwrap().version, "HTTP/1.0");
         assert_eq!(read(&["--http", "4"]).unwrap_err(), "invalid HTTP version \"4\": give 1.0, 1.1, 2 or 3");
-        for option in ["-H", "-s", "--http", "--unix"] {
+        for option in ["-H", "-s", "--http", "--unix", "--client"] {
             assert_eq!(read(&[option]).unwrap_err(), format!("option \"{option}\" requires an argument"));
             assert!(USAGE.contains(&format!("\n  {option} ")), "{option}");
         }
         assert!(read(&["--http", "3", "--unix", "/s"]).is_err());
+        assert_eq!(read(&["--client", "2001:db8::1"]).unwrap().client, Some("2001:db8::1".parse().unwrap()));
+        for bad in ["a", "", "192.0.2.7:80", "[::1]", "unix:"] {
+            assert_eq!(read(&["--client", bad]).unwrap_err(), format!("invalid client address \"{bad}\": give an IPv4 or IPv6 address without a port such as 192.0.2.7"));
+        }
+        for both in [["--unix", "/s", "--client", "192.0.2.7"], ["--client", "192.0.2.7", "--unix", "/s"]] {
+            assert!(read(&both).unwrap_err().starts_with("--client cannot be used with --unix"));
+        }
+    }
+
+    fn from_client(conf: &str, url: &str, options: &[&str]) -> Vec<String> {
+        let wanted = ["server ", "default_server ", "location ", "root ", "index ", "file "];
+        asked_with(conf, url, options).unwrap().into_iter().filter(|l| !wanted.iter().any(|w| l.starts_with(w))).collect()
+    }
+
+    #[test]
+    fn answers_an_allow_by_the_address_of_the_client() {
+        let conf = "server { listen 80; listen [::]:80 ipv6only=on;\nlocation / {\nallow 192.0.2.0/24;\nallow 2001:db8::/32;\ndeny all;\n}\n}";
+        let access = |url: &str, options: &[&str]| from_client(conf, url, options);
+        assert_eq!(access("http://a/", &[]), ["access unevaluated"]);
+        for http in ["1.0", "1.1"] {
+            assert_eq!(access("http://a/", &["--http", http, "--client", "192.0.2.7"]), Vec::<String>::new());
+            assert_eq!(access("http://a/", &["--http", http, "--client", "198.51.100.1"]), ["access status=403"]);
+        }
+        assert_eq!(access("http://[::]/", &["-H", "Host: a", "--client", "2001:db8::1"]), Vec::<String>::new());
+        assert_eq!(access("http://[::]/", &["-H", "Host: a", "--client", "2001:db9::1"]), ["access status=403"]);
+        assert_eq!(access("http://127.0.0.1/", &["--client", "2001:db8::1"]), ["access unevaluated"]);
+        assert_eq!(from_client("server { listen 80;\nlocation / {\nsatisfy any;\nallow 192.0.2.0/24;\ndeny all;\n}\n}", "http://a/", &["--client", "192.0.2.7"]), ["access unevaluated"]);
+    }
+
+    #[test]
+    fn answers_a_geo_by_the_address_of_the_client() {
+        let conf = "geo $g { default out; 192.0.2.0/24 in; }\nmap $g $m { in yes; default no; }\nserver { listen 80; listen 81 http2;\nif ($g = in) {\nreturn 200 \"$remote_addr $m\";\n}\nreturn 403 \"$remote_addr $m\";\n}";
+        for options in [&["--http", "1.1"][..], &["--http", "2"]] {
+            let url = if options[1] == "2" { "http://a:81/" } else { "http://a/" };
+            let text = |client: &str| from_client(conf, url, &[options, &["--client", client]].concat());
+            assert_eq!(text("192.0.2.7"), ["if t:6 ($g = in)", "return t:7 200 192.0.2.7 yes"]);
+            assert_eq!(text("198.51.100.1"), ["return t:9 403 198.51.100.1 no"]);
+        }
+        assert_eq!(from_client(conf, "http://a/", &[]), ["return t:9 403 127.0.0.1 no"]);
+    }
+
+    #[test]
+    fn answers_an_https_request_by_the_address_of_the_client() {
+        let conf = "server { listen 443 ssl;\nssl_reject_handshake off;\nssl_certificate $ssl_server_name.crt;\nssl_certificate_key $ssl_server_name.key;\nlocation / {\nallow 192.0.2.0/24;\ndeny all;\n}\n}";
+        assert_eq!(from_client(conf, "https://a/", &["-s", "a", "--client", "192.0.2.7"]), Vec::<String>::new());
+        assert_eq!(from_client(conf, "https://a/", &["-s", "a", "--client", "198.51.100.1"]), ["access status=403"]);
+    }
+
+    #[test]
+    fn leaves_a_client_address_nginx_may_replace_unevaluated() {
+        let conf = "geo $g { default out; 192.0.2.0/24 in; }\nmap $g $m { in yes; default no; }\nserver { listen 80;\nset_real_ip_from 192.0.2.0/24;\nset $a 1;\nset $a $remote_addr;\nlocation / {\nallow 192.0.2.0/24;\ndeny all;\nadd_header X-A $a;\nadd_header X-R $remote_addr;\nadd_header X-G $g;\nadd_header X-M $m;\nadd_header X-U $uri;\n}\n}";
+        let said = |client: &str| from_client(conf, "http://a/", &["--client", client]).into_iter().map(|l| l.replace(&format!("{ADDED_FOR} "), "")).collect::<Vec<_>>();
+        assert_eq!(said("192.0.2.7"), [
+            "access unevaluated", "header t:12 unevaluated X-A: $a", "header t:13 unevaluated X-R: $remote_addr",
+            "header t:14 unevaluated X-G: $g", "header t:15 unevaluated X-M: $m", "header t:16 X-U: /",
+        ]);
+        assert_eq!(said("198.51.100.1"), [
+            "access status=403", "header t:12 X-A: 198.51.100.1", "header t:13 X-R: 198.51.100.1", "header t:14 X-G: out", "header t:15 X-M: no", "header t:16 X-U: /",
+        ]);
+    }
+
+    #[test]
+    fn sends_the_address_of_the_client_upstream() {
+        let conf = "server { listen 80;\nlocation / {\nproxy_set_header Host a;\nproxy_set_header X-F $proxy_add_x_forwarded_for;\nproxy_pass http://127.0.0.1:9000;\n}\nlocation /f {\nfastcgi_param REMOTE_ADDR $remote_addr;\nfastcgi_pass 127.0.0.1:9000;\n}\n}";
+        let said = |conf: &str, url: &str, line: &str| from_client(conf, url, &["--client", "192.0.2.7"]).into_iter().find(|l| l.contains(line)).unwrap();
+        assert_eq!(said(conf, "http://a/", " X-F: "), "proxy_header t:6 X-F: 192.0.2.7");
+        assert_eq!(said(conf, "http://a/f", "fastcgi_param "), "fastcgi_param t:10 REMOTE_ADDR: 192.0.2.7");
+        let trusting = conf.replace("listen 80;", "listen 80; set_real_ip_from 192.0.2.7;");
+        assert_eq!(said(&trusting, "http://a/f", "fastcgi_param "), "fastcgi_param t:10 unevaluated REMOTE_ADDR: $remote_addr");
+    }
+
+    #[test]
+    fn answers_a_stream_return_by_the_address_of_the_client() {
+        let conf = "stream {\ngeo $g { default out; 192.0.2.0/24 in; }\nserver { listen 9000;\nreturn \"$remote_addr $g\"; }\nserver { listen 9001;\nset_real_ip_from 192.0.2.0/24;\nreturn $remote_addr; }\n}";
+        let text = |to: &str, options: &[&str]| connected(conf, &[&["stream", to], options].concat()).unwrap().pop().unwrap();
+        assert_eq!(text("127.0.0.1:9000", &["--client", "192.0.2.7"]), "return t:5 192.0.2.7 in");
+        assert_eq!(text("127.0.0.1:9000", &["--client", "198.51.100.1"]), "return t:5 198.51.100.1 out");
+        assert_eq!(text("127.0.0.1:9000", &[]), "return t:5 unevaluated $remote_addr $g");
+        assert_eq!(text("127.0.0.1:9001", &["--client", "192.0.2.7"]), "return t:8 unevaluated $remote_addr");
     }
 
     #[test]
@@ -772,9 +878,13 @@ mod tests {
     #[test]
     fn reads_the_command_line_of_a_connection() {
         let read = |list: &[&str]| asked(&list.iter().map(|a| a.to_string()).collect::<Vec<_>>());
-        assert_eq!(read(&["stream", "a:90", "-s", "b"]), Ok(Asked::Stream { host: "a".into(), port: 90, sni: Some("b".into()) }));
+        assert_eq!(read(&["stream", "a:90", "-s", "b"]), Ok(Asked::Stream { host: "a".into(), port: 90, sni: Some("b".into()), client: None }));
         assert_eq!(read(&["mail", "[::1]:25"]), Ok(Asked::Mail { host: "[::1]".into(), port: 25 }));
-        assert_eq!(read(&["GET", "http://a/"]), Ok(Asked::Http(Ask { method: "GET".into(), url: "http://a/".into(), headers: Vec::new(), sni: None, version: "HTTP/1.1", unix: None })));
+        assert_eq!(read(&["GET", "http://a/"]), Ok(Asked::Http(Ask { method: "GET".into(), url: "http://a/".into(), headers: Vec::new(), sni: None, version: "HTTP/1.1", unix: None, client: None })));
+        assert_eq!(read(&["stream", "a:90", "--client", "::1"]), Ok(Asked::Stream { host: "a".into(), port: 90, sni: None, client: Some("::1".parse().unwrap()) }));
+        assert_eq!(read(&["mail", "a:25", "--client", "::1"]), Err("invalid option: \"--client\"".into()));
+        assert_eq!(read(&["stream", "a:90", "--client"]), Err("option \"--client\" requires an argument".into()));
+        assert!(read(&["stream", "a:90", "--client", "a"]).unwrap_err().starts_with("invalid client address \"a\""));
         assert_eq!(read(&["stream"]), Err(missing()));
         assert_eq!(read(&["mail", "a:25", "-s", "b"]), Err("invalid option: \"-s\"".into()));
         assert_eq!(read(&["stream", "a:90", "-H", "A: b"]), Err("invalid option: \"-H\"".into()));
@@ -782,7 +892,7 @@ mod tests {
         for bad in ["a", ":90", "a:", "a:99999", "::1:90", "http://a:90"] {
             assert_eq!(read(&["stream", bad]), Err(format!("invalid address \"{bad}\": give HOST:PORT such as 127.0.0.1:9000")));
         }
-        assert!(USAGE.contains("\n       twinx explain <config> stream|mail HOST:PORT [-s NAME] [-g DIRECTIVES] [--nginx VERSION] [-p PREFIX]\n"));
+        assert!(USAGE.contains("\n       twinx explain <config> stream|mail HOST:PORT [-s NAME] [--client ADDRESS] [-g DIRECTIVES] [--nginx VERSION] [-p PREFIX]\n"));
     }
 
     #[test]
