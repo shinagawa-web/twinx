@@ -1,0 +1,42 @@
+conf = '''
+events { }
+http {
+    geo $arg_ip $net {
+        default outside;
+        10.0.0.0/8 inside;
+    }
+    split_clients $uri $half {
+        50% low;
+        * high;
+    }
+    server {
+        listen 8080;
+        server_name example.com;
+        if ($uri ~ ^/read) {
+            set $first "$net $half";
+        }
+        rewrite ^ /after?ip=192.168.0.1?;
+        return 200 "[$first] [$net $half]";
+    }
+}
+'''
+
+[[request]]
+path = "/read-a?ip=10.0.0.1"
+host = "example.com"
+
+[[request]]
+path = "/read-b?ip=10.0.0.1"
+host = "example.com"
+
+[[request]]
+path = "/read-c?ip=10.0.0.1"
+host = "example.com"
+
+[[request]]
+path = "/read-d?ip=10.0.0.1"
+host = "example.com"
+
+[[request]]
+path = "/other?ip=10.0.0.1"
+host = "example.com"

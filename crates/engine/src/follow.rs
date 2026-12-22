@@ -562,6 +562,15 @@ mod tests {
     }
 
     #[test]
+    fn a_geo_and_a_split_clients_read_by_an_if_of_the_server_keep_their_value_for_the_predicate() {
+        let server = "if ($v) { rewrite ^ /b?ip=1.1.1.1&k=; } location / { return 200 root; } location $v { return 200 v$uri; }";
+        let geo = |volatile: &str| format!("geo $arg_ip $v {{ {volatile} default 0; 10.0.0.0/8 1; }}");
+        assert_eq!(at_1_31(server, &geo(""), "/a?ip=10.0.0.1").0, "v/b");
+        assert_eq!(at_1_31(server, &geo("volatile;"), "/a?ip=10.0.0.1").0, "root");
+        assert_eq!(at_1_31(server, "split_clients $arg_k $v { 50% 0; * 1; }", "/a?k=a").0, "v/b");
+    }
+
+    #[test]
     fn a_location_without_a_script_is_the_answer() {
         let (answer, steps, _) = followed("location /a/ { } location / { }", "/a/x");
         assert_eq!((answer.as_str(), steps), ("location /a/", vec!["location /a/".to_string()]));

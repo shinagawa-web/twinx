@@ -1,0 +1,17 @@
+conf = '''
+events { }
+http {
+    map $uri $http3 {
+        default mapped;
+    }
+    server {
+        listen 8080;
+        server_name example.com;
+        return 200 "[$http3]";
+    }
+}
+'''
+
+[[request]]
+path = "/"
+host = "example.com"

@@ -7,7 +7,7 @@ http {
         server_name localhost;
         ssl_certificate /certs/cert.pem;
         ssl_certificate_key /certs/key.pem;
-        return 200 "$scheme|$https|$http2|$server_protocol|$remote_user|$content_length";
+        return 200 "$scheme|$https|$http2|$http3|$server_protocol|$remote_user|$content_length";
     }
 }
 '''

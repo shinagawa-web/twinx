@@ -327,7 +327,7 @@ pub struct Asked {
     pub server_name: String,
     pub server_port: u16,
     pub vars: RefCell<Vec<(String, Value)>>,
-    pub maps: RefCell<Vec<(*const crate::map::Map, Value)>>,
+    pub kept: RefCell<Vec<(*const (), Value)>>,
     pub document_root: Option<String>,
     pub nginx_version: String,
     pub internal: bool,
@@ -360,16 +360,21 @@ impl Asked {
     }
 
     fn mapped(&self, map: &crate::map::Map) -> Value {
-        let key = std::ptr::from_ref(map);
-        if let Some(kept) = self.maps.borrow().iter().find(|m| m.0 == key && !map.volatile) { return kept.1.clone() }
-        let (value, captures) = crate::map::evaluated(map, self, &Steps::default());
-        if !captures.is_empty() {
-            self.forget_captures();
-            captures.into_iter().for_each(|(name, value)| self.put(&name, Value::Known(bytes(&value))));
-        }
-        let mut maps = self.maps.borrow_mut();
-        maps.retain(|m| m.0 != key);
-        maps.push((key, value.clone()));
+        self.keep(std::ptr::from_ref(map).cast(), map.volatile, || {
+            let (value, captures) = crate::map::evaluated(map, self, &Steps::default());
+            if !captures.is_empty() {
+                self.forget_captures();
+                captures.into_iter().for_each(|(name, value)| self.put(&name, Value::Known(bytes(&value))));
+            }
+            value
+        })
+    }
+
+    fn keep(&self, key: *const (), volatile: bool, evaluate: impl FnOnce() -> Value) -> Value {
+        if volatile { return evaluate() }
+        if let Some(kept) = self.kept.borrow().iter().find(|k| k.0 == key) { return kept.1.clone() }
+        let value = evaluate();
+        self.kept.borrow_mut().push((key, value.clone()));
         value
     }
 
@@ -399,6 +404,7 @@ impl Values for Asked {
             Var::Scheme => known(if self.https { "https" } else { "http" }),
             Var::Https => known(if self.https { "on" } else { "" }),
             Var::Http2 => known(if !self.line.ends_with(" HTTP/2.0") { "" } else if self.https { "h2" } else { "h2c" }),
+            Var::Http3 => known(if self.line.ends_with(" HTTP/3.0") { "h3" } else { "" }),
             Var::RemoteUser => self.header("authorization").and_then(crate::vars::credentials).map_or(Value::NotFound, |(user, _)| Value::Known(user)),
             Var::ContentLength => found(self.header("content-length").filter(|_| self.header("transfer-encoding").is_none()).map(str::to_string)),
             Var::ServerName => known(&self.server_name),
@@ -410,8 +416,8 @@ impl Values for Asked {
             Var::NginxVersion => known(&self.nginx_version),
             Var::Unprovided(_) => Value::NotFound,
             Var::Map(slot) => slot.0.get().map_or(Value::Unknown, |map| self.mapped(map)),
-            Var::Split(slot) => slot.0.get().map_or(Value::Unknown, |split| crate::split::evaluate(split, self)),
-            Var::Geo(geo) => crate::geo::evaluate(geo, self),
+            Var::Split(slot) => slot.0.get().map_or(Value::Unknown, |split| self.keep(std::ptr::from_ref(split).cast(), false, || crate::split::evaluate(split, self))),
+            Var::Geo(geo) => self.keep(std::sync::Arc::as_ptr(geo).cast(), geo.volatile, || crate::geo::evaluate(geo, self)),
             _ => Value::Unknown,
         }
     }
@@ -630,6 +636,24 @@ mod tests {
         let mut s = Script::new(level, true);
         let stop = format!("{:?}", run(&mut env, &level.script, &mut s, &Steps::default()));
         (stop, s.said.unwrap_or_default())
+    }
+
+    #[test]
+    fn http3_is_h3_for_an_http3_request_only() {
+        for (version, expected) in [("HTTP/1.1", "[]"), ("HTTP/2.0", "[]"), ("HTTP/3.0", "[h3]")] {
+            let env = Asked { line: format!("GET / {version}"), https: true, ..asked() };
+            assert_eq!(rendered("[$http3]", &env).known(), Some(expected), "{version}");
+        }
+    }
+
+    #[test]
+    fn geo_and_split_clients_keep_the_first_read_unless_volatile() {
+        let http = |volatile: &str| format!("geo $arg_ip $g_v {{ {volatile} default no; 10.0.0.0/8 ten; }} split_clients $arg_k $s_v {{ 50% low; * high; }}");
+        let last = |http: &str, script: &str| decided(http, script, "/?ip=10.0.0.1&k=a", &[]).1.pop().unwrap();
+        let read = "if ($g_v$s_v) { } set $first $g_v-$s_v; set $args ip=1.1.1.1; return 200 $first:$g_v-$s_v;";
+        assert_eq!(last(&http(""), read), "return t:3 200 ten-high:ten-high");
+        assert_eq!(last(&http("volatile;"), read), "return t:3 200 ten-high:no-high");
+        assert_eq!(last(&http(""), "set $args ip=1.1.1.1; return 200 $g_v-$s_v;"), "return t:3 200 no-low");
     }
 
     #[test]

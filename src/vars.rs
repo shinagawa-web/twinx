@@ -349,6 +349,7 @@ impl Evaluate for Var {
             Var::Scheme => (if r.ssl.is_some() { "https" } else { "http" }).to_string(),
             Var::Https => (if r.ssl.is_some() { "on" } else { "" }).to_string(),
             Var::Http2 => (if !r.line.ends_with(" HTTP/2.0") { "" } else if r.ssl.is_some() { "h2" } else { "h2c" }).to_string(),
+            Var::Http3 => match r.ssl.as_ref().map(|s| &*s.alpn) { Some("h3") => "h3", Some("hq-interop") => "hq", _ => "" }.to_string(),
             Var::ServerProtocol => r.line.split(' ').filter(|w| !w.is_empty()).nth(2).unwrap_or_default().to_string(),
             Var::SslProtocol => r.ssl.as_ref()?.protocol.clone(),
             Var::SslServerName => r.ssl.as_ref().map(|s| s.resumed_name.clone().unwrap_or_else(|| s.server_name.clone()))?,
@@ -762,6 +763,17 @@ pub(crate) mod tests {
         r.headers.push(("X-Forwarded-For".into(), "192.0.2.1".into()));
         let s = Sent { proxy_host: Some("u".into()), ..Sent::default() };
         assert_eq!(t.render(&r, &s), "u|80|192.0.2.1, 127.0.0.1||");
+    }
+
+    #[test]
+    fn http3_is_the_protocol_of_a_quic_connection() {
+        let mut r = request();
+        let http3 = |r: &Request| Template::parse("[$http3]").unwrap().render(r, &Sent::default());
+        assert_eq!(http3(&r), "[]");
+        for (alpn, expected) in [("h3", "[h3]"), ("hq-interop", "[hq]"), ("h2", "[]"), ("", "[]")] {
+            r.ssl = Some(crate::tls::Session { alpn: alpn.into(), ..Default::default() }.into());
+            assert_eq!(http3(&r), expected, "{alpn}");
+        }
     }
 
     #[test]

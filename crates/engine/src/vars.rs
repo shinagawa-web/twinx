@@ -137,6 +137,7 @@ pub enum Var {
     Scheme,
     Https,
     Http2,
+    Http3,
     ServerProtocol,
     SslProtocol,
     SslServerName,
@@ -223,7 +224,7 @@ impl Var {
             ("upstream_connect_time", Var::UpstreamTime(0)), ("upstream_header_time", Var::UpstreamTime(1)), ("upstream_response_time", Var::UpstreamTime(2)),
             ("upstream_response_length", Var::UpstreamBytes(0)), ("upstream_bytes_received", Var::UpstreamBytes(1)), ("upstream_bytes_sent", Var::UpstreamBytes(2)),
             ("proxy_host", Var::ProxyHost), ("proxy_port", Var::ProxyPort), ("proxy_add_x_forwarded_for", Var::ProxyAddXForwardedFor),
-            ("server_name", Var::ServerName), ("scheme", Var::Scheme), ("https", Var::Https), ("http2", Var::Http2), ("server_protocol", Var::ServerProtocol), ("request_method", Var::RequestMethod), ("limit_rate", Var::LimitRate),
+            ("server_name", Var::ServerName), ("scheme", Var::Scheme), ("https", Var::Https), ("http2", Var::Http2), ("http3", Var::Http3), ("server_protocol", Var::ServerProtocol), ("request_method", Var::RequestMethod), ("limit_rate", Var::LimitRate),
             ("ssl_protocol", Var::SslProtocol), ("ssl_server_name", Var::SslServerName), ("ssl_session_reused", Var::SslSessionReused),
             ("ssl_client_verify", Var::SslClientVerify), ("ssl_client_s_dn", Var::SslClientSDn),
             ("ssl_session_id", Var::SslSessionId), ("ssl_cipher", Var::SslCipher), ("ssl_ciphers", Var::SslCiphers),
@@ -255,7 +256,7 @@ impl Var {
         let user = || (name.bytes().all(|c| c.is_ascii_digit()) || declared()).then(|| Var::User(name.to_string()));
         let last = names.and_then(|n| n.defined.iter().rfind(|d| d.0 == name)).map(|d| d.1);
         let defines = |kind: &str| last.is_none_or(|l| l == kind);
-        let var = found.or_else(|| known.into_iter().find(|(n, _)| *n == name).map(|(_, v)| v)).or_else(|| GEOIP.into_iter().find(|v| *v == name).map(Var::Geoip)).or_else(|| names.filter(|_| defines("geo")).and_then(|n| geo::find_in(&n.geos, name)).map(Var::Geo))
+        let var = found.or_else(|| known.into_iter().find(|(n, _)| *n == name && (name != "http3" || crate::nginx_version::since("1.25"))).map(|(_, v)| v)).or_else(|| GEOIP.into_iter().find(|v| *v == name).map(Var::Geoip)).or_else(|| names.filter(|_| defines("geo")).and_then(|n| geo::find_in(&n.geos, name)).map(Var::Geo))
             .or_else(|| names.filter(|_| defines("map")).and_then(|n| map::find_in(&n.maps, name)).map(Var::Map))
             .or_else(|| names.filter(|_| defines("split_clients")).and_then(|n| split::find_in(&n.splits, name)).map(Var::Split)).or_else(capture).or_else(user).or_else(|| (name == "uid_reset").then_some(Var::UidReset));
         let var = var.map(|v| if (kept(&v) || is_prefixed) && declared() { Var::Set(name.to_string(), Box::new(v)) } else { v });
@@ -339,5 +340,17 @@ mod tests {
         assert!(!matches!(Var::named_in(&names, "x"), Some(Var::Map(_))));
         names.defined.push(("x".into(), "map"));
         assert!(matches!(Var::named_in(&names, "x"), Some(Var::Map(_))));
+    }
+
+    #[test]
+    fn http3_is_a_builtin_variable_from_1_25() {
+        let mut names = Names::default();
+        names.maps.push(("http3".into(), std::sync::Arc::new(std::sync::OnceLock::new())));
+        let at = |minor: &str, read: &dyn Fn() -> Option<Var>| crate::nginx_version::with(crate::nginx_version::NginxVersion::find(minor).ok(), read);
+        for minor in ["1.18", "1.24"] {
+            assert_eq!(at(minor, &|| Var::named("http3")), None, "{minor}");
+            assert!(matches!(at(minor, &|| Var::named_in(&names, "http3")), Some(Var::Map(_))), "{minor}");
+        }
+        for minor in ["1.25", "1.31"] { assert_eq!(at(minor, &|| Var::named("http3")), Some(Var::Http3), "{minor}") }
     }
 }
