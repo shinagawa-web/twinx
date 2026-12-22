@@ -363,6 +363,10 @@ impl Notes {
         self.list.is_some()
     }
 
+    pub fn refused(&self) -> bool {
+        self.list.iter().flatten().any(|n| matches!(n.kind, NoteKind::Refused { .. }))
+    }
+
     pub fn note(&mut self, at: &str, what: String) {
         self.push(Note::new(at, what))
     }

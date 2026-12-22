@@ -480,6 +480,20 @@ fn tcp_certificate_is_refused_with_a_quic_listen_on_the_address() {
 }
 
 #[test]
+fn conflicting_names_are_not_reported_after_a_missing_certificate() {
+    use crate::nginx_version::with;
+    let conflicts = |servers: &str| {
+        let text = format!("events {{}}\nhttp {{\n{servers}\n}}\n");
+        let report = with(at_minor("1.30"), || crate::report::check(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals));
+        (report.refused, report.conflicts.len())
+    };
+    assert_eq!(conflicts("server { listen 8443 ssl; } server { listen 8443 ssl; ssl_reject_handshake on; }"), (true, 0));
+    assert_eq!(conflicts("server { listen 8443 quic; } server { listen 8443 quic; }"), (true, 0));
+    assert_eq!(conflicts("server { listen 8443 ssl; } server { listen 8080; } server { listen 8080; }"), (true, 0));
+    assert_eq!(conflicts("server { listen 8443 ssl; ssl_reject_handshake on; } server { listen 8443 ssl; ssl_reject_handshake on; }"), (false, 1));
+}
+
+#[test]
 fn json_set_is_checked_from_1_31() {
     use crate::nginx_version::with;
     let http = |lines: &str| format!("events {{}} http {{ {lines} server {{ listen 8080; return 200 $v; }} }}");

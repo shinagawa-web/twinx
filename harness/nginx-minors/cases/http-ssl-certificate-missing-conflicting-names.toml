@@ -1,0 +1,14 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+    }
+    server {
+        listen 8080;
+    }
+    server {
+        listen 8080;
+    }
+}
+'''
