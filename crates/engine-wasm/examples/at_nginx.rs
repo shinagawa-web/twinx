@@ -7,6 +7,8 @@ use std::process::ExitCode;
 use twinx_engine::nginx_version::VERSIONS;
 use twinx_engine_wasm::{at_nginx, check_failed, check_json_hosted, explain_failed, explain_json, Machine};
 
+const CONTAINER: &str = "bpf=no";
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -18,11 +20,11 @@ fn main() -> ExitCode {
         }
         Some("check") if args.len() > 3 => {
             let (machine, args) = match args.get(1).and_then(|a| a.strip_prefix("--host=")) {
-                Some(given) => match Machine::parse(given) {
+                Some(given) => match Machine::parse(&format!("{CONTAINER},{given}")) {
                     Ok(m) => (m, [&args[..1], &args[2..]].concat()),
                     Err(e) => { eprintln!("at_nginx: {e}"); return ExitCode::FAILURE }
                 },
-                None => (Machine::default(), args.clone()),
+                None => (Machine { bpf: false, ..Machine::default() }, args.clone()),
             };
             if args.len() < 4 { eprintln!("at_nginx: check needs a minor, a cases dir and a file"); return ExitCode::FAILURE }
             for path in &args[3..] {
@@ -45,7 +47,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         _ => {
-            eprintln!("usage: at_nginx versions | at_nginx check [--host=open_files=N,cpus=N,root=yes|no,arch=NAME,control_api=yes|no] <minor> <cases dir> <name.json>... | at_nginx explain <minor> <nginx.conf> <files.json> <request.json>...");
+            eprintln!("usage: at_nginx versions | at_nginx check [--host=open_files=N,cpus=N,root=yes|no,arch=NAME,control_api=yes|no,bpf=yes|no] <minor> <cases dir> <name.json>... | at_nginx explain <minor> <nginx.conf> <files.json> <request.json>...");
             ExitCode::FAILURE
         }
     }

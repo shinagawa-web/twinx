@@ -66,8 +66,8 @@ pub fn check_loading(text: &[u8], file: &Path, files: &impl Files, host: &dyn Ho
 
 fn starting((answer, notes): (Result<conf::Checked, Refused>, Vec<Note>), main: &[Directive], host: &dyn Host) -> (Result<(conf::Checked, Vec<String>), Refused>, Vec<Note>) {
     (answer.map(|mut c| {
-        let unbound = std::mem::take(&mut c.unbound);
-        let lines = if unbound.is_empty() { start(main, host) } else { unbound };
+        let stopped = std::mem::take(&mut c.stopped);
+        let lines = if stopped.is_empty() { start(main, host) } else { stopped };
         (c, lines)
     }), notes)
 }
@@ -701,6 +701,42 @@ mod tests {
             assert_eq!(start(v.minor, "on"), ["start worker processes", "start worker process <pid>"], "{}", v.minor);
         }
         assert_eq!(checked_at("1.31", "master_process off;\nevents { }\n").start.len(), 2);
+    }
+
+    struct Unprivileged<'a>(&'a Mem);
+
+    impl crate::host::Host for Unprivileged<'_> {
+        fn bpf(&self) -> bool { false }
+        fn root(&self) -> bool { Literals.root() }
+        fn cpus(&self) -> usize { Literals.cpus() }
+        fn page_size(&self) -> u64 { Literals.page_size() }
+        fn cacheline(&self) -> u64 { Literals.cacheline() }
+        fn hostname(&self) -> Option<String> { Literals.hostname() }
+        fn user(&self, name: &str) -> std::io::Result<u32> { Literals.user(name) }
+        fn group(&self, name: &str) -> std::io::Result<u32> { Literals.group(name) }
+        fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> { Literals.resolve(host, port) }
+        fn addrinfo(&self, name: &str) -> Vec<std::net::IpAddr> { Literals.addrinfo(name) }
+        fn trial_map(&self, size: u64) -> Result<Box<dyn core::any::Any>, String> { Literals.trial_map(size) }
+        fn files(&self) -> &dyn Files { self.0 }
+    }
+
+    #[test]
+    fn the_start_list_ends_at_the_bpf_map_without_the_right_to_make_one() {
+        let files = Mem(Vec::new());
+        let text = |bpf: &str, listens: &str| format!("worker_processes 2;\n{bpf}\nevents {{ }}\nhttp {{ server {{ ssl_reject_handshake on; {listens} }} }}\n");
+        let start = |text: &str| check(text.as_bytes(), Path::new("/c/t.conf"), &files, &Unprivileged(&files)).start;
+        let messages = |text: &str| start(text).into_iter().map(|s| s.message).collect::<Vec<_>>();
+        let refused = ["failed to create BPF map (1: Operation not permitted)", "ngx_quic_bpf_module failed to initialize, check limits"];
+        for listens in ["listen 8080 quic reuseport;", "listen 8080 quic reuseport; listen 8081 quic reuseport;"] {
+            let on = text("quic_bpf on;", listens);
+            assert_eq!(messages(&on), refused, "{listens}");
+            assert_eq!(checked(&on, Vec::new()).start, started("1.30.6", 2), "{listens}");
+        }
+        for (bpf, listens) in [("quic_bpf on;", "listen 8080 quic;"), ("quic_bpf on;", "listen 8080 quic; listen 8080 ssl reuseport;"), ("quic_bpf off;", "listen 8080 quic reuseport;"), ("", "listen 8080 quic reuseport;")] {
+            assert_eq!(start(&text(bpf, listens)), started("1.30.6", 2), "{bpf} {listens}");
+        }
+        let clash = messages(&text("quic_bpf on;", "listen 8080 quic reuseport; listen 127.0.0.1:9000 bind; listen 9000;"));
+        assert_eq!(clash.last().map(String::as_str), Some("still could not bind()"));
     }
 
     #[test]

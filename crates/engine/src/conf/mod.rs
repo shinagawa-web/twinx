@@ -732,7 +732,7 @@ pub struct Checked {
     pub warnings: Vec<String>,
     pub conflicts: Vec<(String, String)>,
     pub advice: Vec<(String, String)>,
-    pub unbound: Vec<String>,
+    pub stopped: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -745,13 +745,13 @@ pub struct Accepted {
 
 pub fn check(main: &[Directive], prefix: &Path, host: &dyn Host, notes: Vec<crate::config::Note>) -> (Result<Checked, Refused>, Vec<crate::config::Note>) {
     let (accepted, notes) = accept(main, prefix, host, notes);
-    if host.asks_system() { return checked(main, (accepted, notes)) }
-    checked(main, (open_file_limit(main, host, accepted), notes))
+    if host.asks_system() { return checked(main, host, (accepted, notes)) }
+    checked(main, host, (open_file_limit(main, host, accepted), notes))
 }
 
 pub fn check_loading(main: &[Directive], prefix: &Path, host: &dyn Host, notes: Vec<crate::config::Note>, tls: journal::TlsLoader<'_>) -> (Result<Checked, Refused>, Vec<crate::config::Note>) {
     let (accepted, notes) = accept_in(main, prefix, host, notes, Some(tls));
-    checked(main, (open_file_limit(main, host, accepted), notes))
+    checked(main, host, (open_file_limit(main, host, accepted), notes))
 }
 
 fn open_file_limit(main: &[Directive], host: &dyn Host, accepted: Result<Accepted, Refused>) -> Result<Accepted, Refused> {
@@ -763,11 +763,12 @@ fn open_file_limit(main: &[Directive], host: &dyn Host, accepted: Result<Accepte
     })
 }
 
-fn checked(main: &[Directive], (accepted, notes): (Result<Accepted, Refused>, Vec<crate::config::Note>)) -> (Result<Checked, Refused>, Vec<crate::config::Note>) {
+fn checked(main: &[Directive], host: &dyn Host, (accepted, notes): (Result<Accepted, Refused>, Vec<crate::config::Note>)) -> (Result<Checked, Refused>, Vec<crate::config::Note>) {
     (accepted.map(|a| {
         let unbound = unbound::bind_failures(main, &a);
+        let stopped = if unbound.is_empty() { quic::bpf_failure(&a.config, host) } else { unbound };
         let ReadConfig { ignored, warnings, conflicts, advice, .. } = a.config;
-        Checked { ignored, warnings, conflicts, advice, unbound }
+        Checked { ignored, warnings, conflicts, advice, stopped }
     }), notes)
 }
 

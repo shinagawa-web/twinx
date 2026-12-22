@@ -29,5 +29,5 @@ for (const path of paths) {
   const timed = path.replace(/\.json$/, ".mtime");
   const lines = existsSync(timed) ? readFileSync(timed, "utf8").split("\n").filter(Boolean) : [];
   const mtimes = Object.fromEntries(lines.map((line) => line.split("\t")).map(([file, seconds]) => [file, Number(seconds)]));
-  console.log(`${path}\t${JSON.stringify(engine.check(files, conf, minor, true, { mtimes, control_api: controlled(path.replace(/\.json$/, `.${minor}.args`)) }))}`);
+  console.log(`${path}\t${JSON.stringify(engine.check(files, conf, minor, true, { mtimes, bpf: false, control_api: controlled(path.replace(/\.json$/, `.${minor}.args`)) }))}`);
 }

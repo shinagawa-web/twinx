@@ -28,6 +28,7 @@ export type Files = Record<string, string | Uint8Array | number[]>;
 export interface CheckHost {
   mtimes?: Record<string, number> | null;
   control_api?: boolean | null;
+  bpf?: boolean | null;
 }
 
 export interface Place {
@@ -214,7 +215,7 @@ const READ_COST: usize = 64;
 
 const IMAGE_PREFIX: &str = "/etc/nginx";
 
-const NOT_HOST: &str = "host must be an object with perhaps mtimes, an object that maps paths to whole seconds since 1970, and control_api, true or false";
+const NOT_HOST: &str = "host must be an object with perhaps mtimes, an object that maps paths to whole seconds since 1970, and control_api and bpf, each true or false";
 
 const NOT_FILES: &str = "files must be an object that maps paths to text or bytes";
 
@@ -314,10 +315,11 @@ pub struct Machine {
     pub root: bool,
     pub arch: Option<String>,
     pub control_api: bool,
+    pub bpf: bool,
 }
 
 impl Default for Machine {
-    fn default() -> Self { Machine { open_files: None, cpus: 1, root: true, arch: None, control_api: false } }
+    fn default() -> Self { Machine { open_files: None, cpus: 1, root: true, arch: None, control_api: false, bpf: true } }
 }
 
 impl Machine {
@@ -331,6 +333,7 @@ impl Machine {
                 "cpus" => m.cpus = value.parse().ok().filter(|&n| n > 0).ok_or_else(bad)?,
                 "root" => m.root = match value { "yes" => true, "no" => false, _ => return Err(bad()) },
                 "control_api" => m.control_api = match value { "yes" => true, "no" => false, _ => return Err(bad()) },
+                "bpf" => m.bpf = match value { "yes" => true, "no" => false, _ => return Err(bad()) },
                 "arch" => m.arch = Some(Some(value.to_string()).filter(|a| !a.is_empty() && a.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')).ok_or_else(bad)?),
                 _ => return Err(format!("unknown host input \"{key}\"")),
             }
@@ -346,6 +349,7 @@ impl Host for Hosted<'_> {
     fn only_checks(&self) -> bool { true }
     fn open_files(&self) -> Option<u64> { self.1.open_files }
     fn control_api(&self) -> bool { self.1.control_api }
+    fn bpf(&self) -> bool { self.1.bpf }
     fn root(&self) -> bool { self.1.root }
     fn cpus(&self) -> usize { self.1.cpus }
     fn page_size(&self) -> u64 { Page(self.0).page_size() }
@@ -452,7 +456,8 @@ pub fn read_host(json: &str) -> Option<(BTreeMap<String, i64>, Machine)> {
     let mut r = Reader { s: json.chars().collect(), i: 0 };
     let (mut out, mut machine) = (BTreeMap::new(), Machine::default());
     r.object(|r, k| match k.as_str() {
-        "control_api" if r.null().is_some() => Some(()),
+        "control_api" | "bpf" if r.null().is_some() => Some(()),
+        "bpf" => { machine.bpf = r.boolean()?; Some(()) }
         "control_api" => { machine.control_api = r.boolean()?; Some(()) }
         "mtimes" if r.null().is_some() => Some(()),
         "mtimes" => r.object(|r, k| { out.insert(k, r.integer()?); Some(()) }),
@@ -1089,7 +1094,7 @@ mod tests {
     #[test]
     fn host_inputs_are_read_as_key_value_pairs() {
         assert_eq!(Machine::parse(""), Ok(Machine::default()));
-        assert_eq!(Machine::parse("open_files=20000,cpus=4,root=no"), Ok(Machine { open_files: Some(20000), cpus: 4, root: false, arch: None, control_api: false }));
+        assert_eq!(Machine::parse("open_files=20000,cpus=4,root=no"), Ok(Machine { open_files: Some(20000), cpus: 4, root: false, arch: None, control_api: false, bpf: true }));
         assert_eq!(Machine::parse("arch=aarch64").map(|m| m.arch), Ok(Some("aarch64".into())));
         assert!(Machine::parse("arch=").is_err() && Machine::parse("arch=a/b").is_err());
         assert!(Machine::parse("cpus=0").is_err());
@@ -1126,6 +1131,18 @@ mod tests {
             assert_eq!(read(bad), None, "{bad}");
             assert_eq!(check_json_given("{\"m\":\"\"}", "m", false, bad), check_failed(NOT_HOST.into()));
         }
+    }
+
+    #[test]
+    fn a_host_without_bpf_stops_the_start_list_at_the_quic_bpf_map() {
+        let files = r#"{"m":"quic_bpf on;\nevents { }\nhttp { server { listen 8080 quic reuseport; ssl_reject_handshake on; } }\n"}"#;
+        let stops = |host: &str| check_json_given(files, "m", true, host).contains("failed to create BPF map (1: Operation not permitted)");
+        assert!(stops(r#"{"bpf":false}"#));
+        for host in ["{}", r#"{"bpf":true}"#, r#"{"bpf":null}"#] { assert!(!stops(host), "{host}") }
+        assert_eq!(check_json_given("{\"m\":\"\"}", "m", false, r#"{"bpf":"no"}"#), check_failed(NOT_HOST.into()));
+        assert_eq!(Machine::parse("bpf=no").map(|m| m.bpf), Ok(false));
+        assert_eq!(Machine::parse("bpf=no,bpf=yes"), Ok(Machine::default()));
+        assert!(Machine::parse("bpf=0").is_err());
     }
 
     #[test]

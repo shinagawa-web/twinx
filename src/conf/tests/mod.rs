@@ -59,10 +59,10 @@ pub(super) fn checks_as_it_replays(main: &[Directive], prefix: &Path, host: &dyn
     let (mut replayed, unprovided) = (notes.clone(), Default::default());
     let built = read(main, prefix, host, Some(&mut replayed)).and_then(|read| build_read(read, &unprovided));
     note_unprovided(main, std::mem::take(&mut *unprovided.lock().unwrap()), &mut replayed);
-    let built = built.map(|c| Checked { ignored: c.ignored, warnings: c.warnings, conflicts: c.conflicts, advice: c.advice, unbound: Vec::new() });
+    let built = built.map(|c| Checked { ignored: c.ignored, warnings: c.warnings, conflicts: c.conflicts, advice: c.advice, stopped: Vec::new() });
     let accepted = built.is_ok();
     let (checked, noted) = check(main, prefix, host, notes);
-    assert_eq!((checked.map(|c| Checked { unbound: Vec::new(), ..c }), noted), (built, replayed));
+    assert_eq!((checked.map(|c| Checked { stopped: Vec::new(), ..c }), noted), (built, replayed));
     accepted
 }
 

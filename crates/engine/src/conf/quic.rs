@@ -72,3 +72,9 @@ macro_rules! quic_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($r
     pub http3_max_concurrent_streams: u64 = 128,
     pub quic_active_connection_id_limit: u64 = 2,
 } } }
+
+pub fn bpf_failure(config: &ReadConfig, host: &dyn Host) -> Vec<String> {
+    let steered = config.quic_bpf && config.servers.iter().any(|s| s.reuseport.iter().any(|&(_, quic)| quic));
+    if host.bpf() || !steered { return Vec::new() }
+    vec!["failed to create BPF map (1: Operation not permitted)".to_string(), "ngx_quic_bpf_module failed to initialize, check limits".to_string()]
+}
