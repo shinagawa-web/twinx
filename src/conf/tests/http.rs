@@ -227,7 +227,7 @@ fn ssi_on_flags_file_variables() {
 fn resolver_is_built_from_its_plain_value() {
     let args = ["127.0.0.1", "valid=30s", "ipv6=off"].map(String::from);
     let c = build_text("http { resolver 127.0.0.1 valid=30s ipv6=off; server { listen 127.0.0.1:8080; } }").unwrap();
-    assert_eq!(format!("{:?}", c.servers[0].level.resolver), format!("{:?}", Some(crate::resolver::Resolver::new(crate::resolver::Params::parse(&args, "t.conf:1", &mut crate::config::Notes::default()).unwrap()))));
+    assert_eq!(format!("{:?}", c.servers[0].level.resolver), format!("{:?}", Some(crate::resolver::Resolver::new(crate::resolver::Params::parse(&args, "t.conf:1", &crate::host::Os, false, &mut crate::config::Notes::default()).unwrap()))));
     assert!(build_text("http { resolver 127.0.0.1 ipv4=maybe; }").unwrap_err().contains("invalid parameter: ipv4=maybe in t.conf:1"));
 }
 
@@ -253,7 +253,7 @@ fn resolvers_are_read_as_parameters_and_built_once_per_directive() {
     std::fs::create_dir_all(&dir).unwrap();
     let read = super::super::read(&main, &dir, &crate::host::Os, None).unwrap_or_else(|r| panic!("{}", r.error));
     assert_eq!(read.error, Ok(()));
-    let params = |args: &[&str]| crate::resolver::Params::parse(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), "", &mut crate::config::Notes::default()).unwrap();
+    let params = |args: &[&str]| crate::resolver::Params::parse(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), "", &crate::host::Os, false, &mut crate::config::Notes::default()).unwrap();
     let level = read.config.servers[0].level.resolver_id.unwrap();
     let group = |name: &str| read.upstreams[name].resolver.unwrap().0;
     assert_eq!(group("u"), level);

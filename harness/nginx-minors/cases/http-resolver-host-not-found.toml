@@ -1,0 +1,10 @@
+unresolved = ["nosuch.invalid"]
+conf = '''
+events { }
+http {
+    resolver 127.0.0.1 nosuch.invalid:5353;
+    server {
+        listen 8080;
+    }
+}
+'''

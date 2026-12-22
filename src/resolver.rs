@@ -457,7 +457,7 @@ mod tests {
     }
 
     fn checked(args: &[String]) -> Result<Params, String> {
-        Params::parse(args, "", &mut crate::config::Notes::default())
+        Params::parse(args, "", &crate::host::Os, false, &mut crate::config::Notes::default())
     }
 
     struct Asking(Resolver, SocketAddr);

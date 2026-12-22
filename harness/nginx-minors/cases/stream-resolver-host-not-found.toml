@@ -1,0 +1,11 @@
+unresolved = ["nosuch.invalid"]
+conf = '''
+events { }
+stream {
+    server {
+        listen 8080;
+        resolver nosuch.invalid;
+        return x;
+    }
+}
+'''

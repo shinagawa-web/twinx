@@ -1264,7 +1264,7 @@ impl Builder<'_> {
 
     fn resolver_noting(&self, args: &[String], at: &str) -> Result<crate::resolver::Params, String> {
         let mut notes = self.notes();
-        let r = crate::resolver::Params::parse(args, at, &mut notes);
+        let r = crate::resolver::Params::parse(args, at, self.host, self.names_noted(), &mut notes);
         self.keep(notes);
         r
     }

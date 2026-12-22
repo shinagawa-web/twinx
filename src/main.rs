@@ -110,8 +110,8 @@ const CHECK_USAGE: &str = "usage: twinx check [--offline] [--nginx VERSION] [-p 
 
 Reads <file> as nginx 1.30.6 would, or the version of --nginx, loads the certificates, keys and other
 TLS files that nginx -t loads at start and resolves the host names of listen,
-upstream servers, the *_pass directives, auth_http and syslog servers as it
-does, and looks for the directories of the pid, error_log and access_log
+upstream servers, the *_pass directives, resolver, auth_http and syslog
+servers as it does, and looks for the directories of the pid, error_log and access_log
 files, without creating anything it names, such as log files, temporary
 directories or shared memory. It stops where nginx would refuse the
 configuration, with nginx's own message, and otherwise says what it read and
@@ -123,7 +123,8 @@ only locations and other directives of a server.
   --offline      load no TLS file, resolve none of these names and look for
                  none of these directories; in http,
                  the files and the names of listen, upstream servers and
-                 proxy_pass are listed as not loaded or not resolved; names
+                 proxy_pass are listed as not loaded or not resolved, as
+                 the names of resolver are everywhere; names
                  in stream upstreams, stream proxy_pass and pass, and
                  set_real_ip_from are still resolved
   --nginx VERSION

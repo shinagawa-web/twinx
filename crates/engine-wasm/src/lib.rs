@@ -1284,6 +1284,7 @@ mod tests {
             ("http { server { location / { proxy_pass http://foo.invalid:81; } } }", r#"host not found in upstream \"foo.invalid\""#),
             ("http { server { location / { fastcgi_pass foo.invalid:9000; } } }", r#"host not found in upstream \"foo.invalid\""#),
             ("stream { server { listen 8080; proxy_pass foo.invalid:81; } }", r#"host not found in upstream \"foo.invalid\""#),
+            ("http { resolver foo.invalid:5353; }", r#"host not found in resolver \"foo.invalid:5353\""#),
             ("error_log syslog:server=foo.invalid;", r#"host not found in syslog server \"foo.invalid\""#),
         ] {
             let text = format!("events {{ }}\n{text}\n");
@@ -1291,7 +1292,7 @@ mod tests {
             assert!(refused.contains(&format!(r#"{{"error":{{"message":"{message}"#)), "{text}: {refused}");
             for host in ["{}", r#"{"unresolved":null}"#, r#"{"unresolved":[]}"#, r#"{"unresolved":["invalid"]}"#] {
                 let said = error(&text, host);
-                assert!(said.contains(r#""error":null"#) && said.contains(r#"foo.invalid\""#), "{text} {host}: {said}");
+                assert!(said.contains(r#""error":null"#) && said.contains("foo.invalid"), "{text} {host}: {said}");
             }
         }
         for bad in ["\"foo\"", "[1]", "[\"foo\",]", "[\"foo\""] {
