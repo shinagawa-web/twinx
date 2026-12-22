@@ -98,13 +98,16 @@ impl Builder<'_> {
         }
         let client_ca = l.ssl_client_certificate.as_ref().filter(|_| l.ssl_verify_client > 0);
         let trust: Vec<&Path> = [l.ssl_trusted_certificate.as_ref(), client_ca].into_iter().flatten().map(PathBuf::as_path).collect();
+        if let Some(error) = bad_variable.as_ref().filter(|_| !since("1.21")) {
+            self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::Tls(ssl::Load::Refused { error: error.clone() })));
+        }
         if let Some((list, at)) = l.ssl_ciphers.as_ref().filter(|_| !l.ssl_certificate.is_empty() || l.ssl_reject_handshake) {
             match self.analysis.then(|| crate::tls_names::unimplemented_ciphers(list, l.ssl_protocols)).flatten() {
                 Some(e) => self.note(at, e),
                 None => self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::Tls(ssl::Load::Ciphers { list: list.clone(), protocols: l.ssl_protocols, at: at.clone() }))),
             }
         }
-        if let Some(error) = &bad_variable {
+        if let Some(error) = bad_variable.as_ref().filter(|_| since("1.21")) {
             self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::Tls(ssl::Load::Refused { error: error.clone() })));
         }
         if let Some(Err(e)) = l.ssl_ecdh_curve.as_deref().filter(|_| self.analysis && !self.loading && missing_ca.is_none() && (!l.ssl_certificate.is_empty() || l.ssl_reject_handshake)).map(crate::tls_names::server_curves) {

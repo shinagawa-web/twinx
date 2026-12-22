@@ -21,6 +21,13 @@ pub fn in_http(before: &[Directive], block: &[Directive]) -> Option<String> {
     first_unknown(before, block, names)
 }
 
+pub fn first_in_http(main: &[Directive], http: &Directive, error: String) -> String {
+    if !crate::conf::unplaced(error.clone()).ends_with("\" variable") || !error.starts_with("unknown \"") { return error }
+    let block = main.iter().position(|d| d.name == "http" && d.at == http.at).and_then(|i| Some((&main[..i], main[i].block.as_deref()?)));
+    let Some(first) = block.and_then(|(before, block)| in_http(before, block)) else { return error };
+    error.rsplit_once(" in ").map_or(first.clone(), |(_, at)| format!("{first} in {at}"))
+}
+
 pub fn in_image_filters(main: &[Directive], http: &Directive) -> Option<String> {
     let i = main.iter().position(|d| d.name == "http" && d.at == http.at)?;
     let (before, block) = (&main[..i], main[i].block.as_deref()?);
@@ -300,6 +307,46 @@ mod tests {
                 ("server { location ~ ^/(?<w>.)(.) { image_filter resize $w $2; } }".to_string(), None),
             ] {
                 assert_eq!(error(module, &body).as_deref(), expected, "{} {body}", v.minor);
+            }
+        }
+    }
+
+    #[test]
+    fn an_unknown_variable_in_an_image_filter_is_refused_beside_a_mask_that_matches_no_file() {
+        let server = "server { location / { image_filter_sharpen $nosuch; } }";
+        for v in crate::nginx_version::VERSIONS {
+            let error = |http: &str, after: &str| {
+                let text = format!("load_module modules/ngx_http_image_filter_module.so;\nevents {{ }}\nhttp {{\n{http}\n}}\n{after}\n");
+                with(Some(v), || crate::report::tests::checked_uploaded(&text, vec![("/etc/nginx/modules/ngx_http_image_filter_module.so", "")])).error.map(|e| e.to_string())
+            };
+            let nosuch = Some("unknown \"nosuch\" variable");
+            for (http, after, expected) in [
+                (format!("include /d/*.conf; {server}"), "", nosuch),
+                (server.replace("location /", "include /d/*.conf; location /"), "", nosuch),
+                (server.to_string(), "include /d/*.conf;", nosuch),
+                (format!("include /d/*.conf; map $uri $nosuch {{ }} {server}"), "", None),
+                (format!("include /d/a.conf; {server}"), "", None),
+            ] {
+                assert_eq!(error(&http, after).as_deref(), expected, "{} {http} {after}", v.minor);
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_of_two_unknown_variables_in_nginx_order_is_named() {
+        let module = "load_module modules/ngx_http_image_filter_module.so;";
+        for v in crate::nginx_version::VERSIONS {
+            for (body, first) in [
+                ("server { location / { image_filter_sharpen $a; } location /b { return 200 $b; } }", "a"),
+                ("server { location /b { return 200 $b; } location / { image_filter_sharpen $a; } }", "b"),
+                ("server { location / { image_filter_sharpen $a; charset $b; } }", "a"),
+                ("server { proxy_set_header X $a; location / { return 200 $b; } }", "b"),
+                ("server { return 200 $b; } map $a $x { default 1; }", "b"),
+                ("server { location /a { return 200 $a; } location /b { return 200 $b; } }", "a"),
+            ] {
+                let text = format!("{module}events {{ }}\nhttp {{\n{body}\n}}\nstream {{ nosuch 1; }}\n");
+                let error = crate::report::tests::checked_at(v.minor, &text).error.map(|e| e.to_string());
+                assert_eq!(error, Some(format!("unknown \"{first}\" variable")), "{} {body}", v.minor);
             }
         }
     }

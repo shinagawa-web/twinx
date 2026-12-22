@@ -173,7 +173,7 @@ pub fn ssl_on(d: Option<&Directive>) -> bool {
 }
 
 pub fn bad_variable(b: &Builder<'_>, l: &ReadLevel) -> Option<String> {
-    if l.ssl_certificate_key.len() < l.ssl_certificate.len() || !b.all_read(&[Context::Http, Context::HttpServer]) { return None }
+    if l.ssl_certificate_key.len() < l.ssl_certificate.len() || !b.all_given(&[Context::Http, Context::HttpServer]) { return None }
     let values = l.ssl_certificate.iter().zip(&l.ssl_certificate_key).flat_map(|(cert, key)| [cert, key]);
     values.map(|v| v.to_string_lossy()).find_map(|v| super::stream::script_variables(&v, &b.block_end, &mut Vec::new()).err())
 }
@@ -475,6 +475,34 @@ mod tests {
                 ] {
                     assert_eq!(error(v.minor, &http).as_deref(), expected, "{} {http}", v.minor);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_bad_variable_in_a_certificate_is_refused_beside_a_mask_that_matches_no_file() {
+        let pair = "ssl_certificate a$; ssl_certificate_key k;";
+        let invalid = "invalid variable name in /c/t.conf:4";
+        for v in VERSIONS {
+            let error = |include: &str, http: String| {
+                let text = format!("events {{ }}\nhttp {{\n{}\n}}\n", http.replace("MASK", include));
+                crate::nginx_version::with(Some(v), || crate::report::tests::checked_uploaded(&text, Vec::new())).error.map(|e| e.to_string())
+            };
+            for http in [format!("MASK server {{ listen 8443 ssl; {pair} }}"), format!("server {{ listen 8443 ssl; {pair} MASK }}")] {
+                assert_eq!(error("include /d/*.conf;", http.clone()).as_deref(), Some(invalid), "{} {http}", v.minor);
+                assert_eq!(error("include /d/a.conf;", http.clone()), None, "{} {http}", v.minor);
+            }
+        }
+    }
+
+    #[test]
+    fn a_bad_variable_in_a_certificate_comes_before_the_ciphers_until_1_20() {
+        for v in VERSIONS {
+            let variable = ["1.18", "1.19", "1.20"].contains(&v.minor);
+            for pair in ["ssl_certificate a$; ssl_certificate_key k;", "ssl_certificate c; ssl_certificate_key a$;"] {
+                let found = error(v.minor, &format!("server {{ listen 8443 ssl; {pair} ssl_ciphers NOSUCH; }}")).unwrap();
+                assert_eq!(found.starts_with("invalid variable name"), variable, "{} {pair} {found}", v.minor);
+                assert_eq!(found.starts_with("SSL_CTX_set_cipher_list(\"NOSUCH\") failed"), !variable, "{} {pair} {found}", v.minor);
             }
         }
     }
