@@ -168,12 +168,24 @@ fn ssi_value_length_min_file_chunk_and_recycled_buffers() {
 
 #[test]
 fn referer_directives_are_not_allowed_in_http() {
-    for d in ["valid_referers none", "referer_hash_max_size 2048", "referer_hash_bucket_size 64"] {
+    for d in ["valid_referers none a.com", "referer_hash_max_size 2048", "referer_hash_bucket_size 64"] {
         let name = d.split(' ').next().unwrap();
         assert_eq!(build_text(&format!("http {{ {d}; server {{ }} }}")).unwrap_err(), format!("\"{name}\" directive is not allowed here in t.conf:1"));
         assert!(build_text(&format!("http {{ server {{ {d}; }} }}")).is_ok(), "{d}");
         assert!(build_text(&format!("http {{ server {{ location / {{ {d}; }} }} }}")).is_ok(), "{d}");
     }
+}
+
+#[test]
+fn none_and_blocked_referers_need_a_valid_referer() {
+    let refused = "the \"none\" or \"blocked\" referers are specified in the \"valid_referers\" directive without any valid referer";
+    for d in ["none", "blocked", "none blocked", "none ~a", "server_names none; server_name ~a"] {
+        assert_eq!(build_text(&format!("http {{ server {{ valid_referers {d}; }} }}")).unwrap_err(), refused, "{d}");
+    }
+    assert_eq!(build_text("http { server { valid_referers a.com; location / { valid_referers none; } } }").unwrap_err(), refused);
+    assert_eq!(build_text("http { server { valid_referers none; valid_referers a..b; } }").unwrap_err(), "invalid hostname or wildcard \"a..b\" in t.conf:1");
+    assert_eq!(build_text("http { server { valid_referers a.com;\nvalid_referers a.com; } }").unwrap_err(), "conflicting parameter \"a.com\" in t.conf:2");
+    for d in ["~a", "none server_names", "none; valid_referers a.com"] { assert!(build_text(&format!("http {{ server {{ valid_referers {d}; }} }}")).is_ok(), "{d}"); }
 }
 
 #[test]
@@ -191,7 +203,7 @@ fn types_referer_and_map_hashes() {
     assert!(referers("", &format!("{e46}/path")).is_ok());
     assert_eq!(referers("", &format!("{e47}/path")).unwrap_err(), refused);
     assert_eq!(referers("", &format!(".{e47}")).unwrap_err(), refused);
-    assert!(referers("", &format!("~{e47}")).is_ok());
+    assert!(referers("", &format!("~{e47} a")).is_ok());
     assert_eq!(referers("", &format!("*.{e47}")).unwrap_err(), refused);
     assert!(referers("", &format!("*.{e46}.com")).is_ok());
     let c = referers("referer_hash_max_size 1;", "*.a.com *.b.com *.c.com *.d.com").unwrap();

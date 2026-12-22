@@ -65,7 +65,7 @@ fn listened(addr: Socket, udp: bool, bind: bool, given: Option<&Listening>) -> B
     Bound { reuseport: given.reuseport && matches!(addr, Socket::Inet(_)), addr, udp, bind, ipv6only: !given.ipv6only_off }
 }
 
-pub fn bind_failures(main: &[Directive], Accepted { config, stream, mail, .. }: &Accepted) -> Vec<String> {
+pub fn bind_failures(main: &[Directive], Accepted { config, stream, mail, .. }: &Accepted, taken: &[u16]) -> Vec<String> {
     let mut sockets: Vec<Bound> = Vec::new();
     for d in main {
         match d.name.as_str() {
@@ -87,11 +87,15 @@ pub fn bind_failures(main: &[Directive], Accepted { config, stream, mail, .. }: 
     let clones = if config.master_process { config.workers.saturating_sub(1).min(MAX_CLONES) } else { 0 };
     let cloned: Vec<Bound> = sockets.iter().filter(|b| b.reuseport && !b.udp).flat_map(|b| std::iter::repeat_n(b.clone(), clones)).collect();
     let (mut open, mut failed): (HashMap<u16, Vec<Bound>>, Vec<String>) = Default::default();
+    for &port in taken {
+        open.entry(port).or_default().push(Bound { addr: Socket::from(SocketAddr::from(([0, 0, 0, 0], port))), udp: false, bind: true, ipv6only: true, reuseport: false });
+    }
     for b in sockets.into_iter().chain(cloned) {
         let open = open.entry(b.port().0).or_default();
         if open.iter().any(|o| o.overlaps(&b)) { failed.push(format!("bind() to {} failed (98: Address already in use)", b.addr)) } else { open.push(b) }
     }
     if failed.is_empty() { return failed }
+    failed.push("try again to bind() after 500ms".to_string());
     let mut lines = vec![failed; TRIES].concat();
     lines.push("still could not bind()".to_string());
     lines

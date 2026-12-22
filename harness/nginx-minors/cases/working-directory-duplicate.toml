@@ -1,0 +1,5 @@
+conf = '''
+working_directory /tmp;
+working_directory /tmp;
+events { }
+'''

@@ -195,6 +195,9 @@ fn working_directory_must_be_a_directory_from_1_31() {
     assert_eq!(error("1.31", "/fake/host.key"), Some("\"/fake/host.key\" is not a directory".into()));
     assert_eq!(error("1.31", "/fake/none"), Some("stat() \"/fake/none\" failed (2: No such file or directory)".into()));
     assert_eq!(error("1.31", "/fake/directory"), None);
+    assert_eq!(error("1.31", "/fake/none; working_directory /fake/none"), Some("\"working_directory\" directive is duplicate".into()));
+    assert_eq!(error("1.31", "/fake/none; error_log /fake/none/e.log; worker_processes many"), Some("\"worker_processes\" directive invalid value".into()));
+    assert_eq!(error("1.31", "/fake/none; error_log /fake/none/e.log"), Some("stat() \"/fake/none\" failed (2: No such file or directory)".into()));
     assert_eq!(error("1.30", "/fake/host.key"), None);
     assert_eq!(error("1.30", "/fake/none"), None);
 }
@@ -326,7 +329,9 @@ fn name_lookups_go_through_host() {
 fn worker_processes() {
     assert_eq!(build_text("worker_processes 2; events { }").unwrap().workers, 2);
     assert!(build_text("worker_processes auto; events { }").unwrap().workers >= 1);
-    assert_eq!(build_text("worker_processes x;").unwrap_err(), "\"worker_processes\" directive invalid value in t.conf:1");
+    for bad in ["x", "many", "+2", "-1", "\"\""] {
+        assert_eq!(build_text(&format!("worker_processes {bad};")).unwrap_err(), "\"worker_processes\" directive invalid value in t.conf:1", "{bad}");
+    }
 }
 
 #[test]

@@ -1,0 +1,11 @@
+conf = '''
+worker_processes 2;
+quic_bpf on;
+events { }
+http {
+    server {
+        listen 8080 quic reuseport;
+        ssl_reject_handshake on;
+    }
+}
+'''

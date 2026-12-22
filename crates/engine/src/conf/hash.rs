@@ -193,6 +193,9 @@ pub fn level_hashes(host: &dyn Host, block: &[Directive]) -> Result<Vec<String>,
                 if a == "server_names" { names.iter().for_each(|n| keys.add(n, true)); continue }
                 keys.add(a.split('/').next().unwrap_or_default(), true);
             }
+            if keys.is_empty() && referers.iter().flat_map(|d| &d.args).any(|a| a == "none" || a == "blocked") {
+                return Err("the \"none\" or \"blocked\" referers are specified in the \"valid_referers\" directive without any valid referer".to_string());
+            }
             if !keys.is_empty() { out.extend(keys.build(host, "referer_hash", sizes.referer.0, sizes.referer.1)?) }
         }
         for d in block.iter().filter(|d| d.name == "location") {

@@ -1,0 +1,48 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080 default_server;
+        server_name default;
+        max_headers 3;
+        return 200 "default";
+    }
+    server {
+        listen 8080;
+        server_name keep;
+        max_headers 3;
+        ignore_invalid_headers off;
+        return 200 "keep";
+    }
+}
+'''
+
+[[request]]
+path = "/"
+host = false
+headers = { "Host" = "default", "X.0" = "1", "X.1" = "1" }
+
+[[request]]
+path = "/"
+host = false
+headers = { "Host" = "default", "X.0" = "1" }
+
+[[request]]
+path = "/"
+host = false
+headers = { "X.0" = "1", "X.1" = "1", "X.2" = "1", "Host" = "default" }
+
+[[request]]
+path = "/"
+host = false
+headers = { "Host" = "keep", "X.0" = "1", "X.1" = "1" }
+
+[[request]]
+path = "/"
+host = false
+headers = { "Host" = "keep", "X.0" = "1" }
+
+[[request]]
+path = "/"
+host = false
+headers = { "X.0" = "1", "X.1" = "1", "X.2" = "1", "Host" = "keep" }

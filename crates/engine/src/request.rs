@@ -14,7 +14,24 @@ pub struct Head<'a> {
     pub host: &'a mut Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NameFlags {
+    pub underscores: bool,
+    pub ignore_invalid: bool,
+}
+
+impl NameFlags {
+    pub fn of<K: Kind>(level: &LevelOf<K>) -> Self {
+        Self { underscores: level.underscores_in_headers, ignore_invalid: level.ignore_invalid_headers }
+    }
+}
+
 pub fn parse<K: Kind>(to: Head<'_>, head: &[u8], level: &LevelOf<K>, h2: bool) -> Result<(), u16> {
+    let flags = NameFlags::of(level);
+    parse_switching(to, head, level.merge_slashes, h2, flags, |_| flags)
+}
+
+pub fn parse_switching(to: Head<'_>, head: &[u8], merges_slashes: bool, h2: bool, mut flags: NameFlags, after_host: impl Fn(&str) -> NameFlags) -> Result<(), u16> {
     let text = std::str::from_utf8(head).map_or_else(|_| Cow::Owned(text(head)), Cow::Borrowed);
     let mut lines = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l));
     *to.line = lines.next().unwrap_or_default().to_string();
@@ -29,8 +46,10 @@ pub fn parse<K: Kind>(to: Head<'_>, head: &[u8], level: &LevelOf<K>, h2: bool) -
     if !connect && !target.starts_with(|c: char| c == '/' || c.is_ascii_alphabetic()) { return Err(400); }
     if !(h2 && ["HTTP/2.0", "HTTP/3.0"].contains(&version) || version.is_empty()) { http_version(version)?; }
     for line in lines.filter(|l| !l.is_empty()) {
-        let Some((name, value)) = header_line(line, level)? else { continue };
-        to.headers.push((name.to_string(), value.trim_matches(' ').to_string()));
+        let Some((name, value)) = header_line(line, flags)? else { continue };
+        let value = value.trim_matches(' ');
+        to.headers.push((name.to_string(), value.to_string()));
+        if name.eq_ignore_ascii_case("host") { flags = after_host(value) }
     }
     const UNIQUE: &[&str] = &["if-modified-since", "if-unmodified-since", "if-match", "if-none-match", "content-length",
                               "content-range", "if-range", "transfer-encoding", "expect", "authorization"];
@@ -61,7 +80,7 @@ pub fn parse<K: Kind>(to: Head<'_>, head: &[u8], level: &LevelOf<K>, h2: bool) -
     let marks = |u: &str| u.bytes().fold((false, false, false, 0), |(p, s, d, b), c| (p || c == b'%', s || b == b'/' && c == b'/', d || b == b'/' && c == b'.', c));
     let (percent, mut slashes, mut dot, _) = marks(&uri);
     if percent { uri = decode(&uri).filter(|u| !u.contains('\0')).ok_or(400u16)?.into(); (_, slashes, dot, _) = marks(&uri); }
-    if level.merge_slashes && slashes { uri = merge_slashes(&uri).into(); }
+    if merges_slashes && slashes { uri = merge_slashes(&uri).into(); }
     if dot { uri = dots(&uri).ok_or(400u16)?.into(); }
     *to.uri = uri.into_owned();
     *to.target = path;
@@ -121,13 +140,13 @@ fn space_in_uri(line: &str) -> Option<(&str, &str, &str)> {
     Some((method, target, version))
 }
 
-fn header_line<'a, K: Kind>(line: &'a str, level: &LevelOf<K>) -> Result<Option<(&'a str, &'a str)>, u16> {
+fn header_line(line: &str, flags: NameFlags) -> Result<Option<(&str, &str)>, u16> {
     let after = usize::from(before("1.21") && line.starts_with(':'));
     let (name, value) = match line[after..].find(':') { Some(i) => (&line[..after + i], &line[after + i + 1..]), None if before("1.31") => (line, ""), None => return Err(400) };
     let refused = |c: u8| if before("1.21") { c == 0 || c == b'\r' } else { c <= 0x20 || c == 0x7f };
     if name.is_empty() || name.bytes().any(refused) || value.bytes().any(|c| c == b'\r' || c == 0) { return Err(400); }
-    let valid = name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || (c == b'_' && level.underscores_in_headers));
-    Ok((valid || !level.ignore_invalid_headers).then_some((name, value)))
+    let valid = name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || (c == b'_' && flags.underscores));
+    Ok((valid || !flags.ignore_invalid).then_some((name, value)))
 }
 
 pub fn http_version(version: &str) -> Result<(u32, u32), u16> {
@@ -309,6 +328,29 @@ mod tests {
         assert_eq!(at("1.31", || run(head)), Err(400));
         for minor in ["1.29", "1.30", "1.31"] {
             assert_eq!(at(minor, || run(b"CONNECT a:443 HTTP/1.1\r\nHost: a\r\n\r\n")), Err(405), "{minor}");
+        }
+    }
+
+    #[test]
+    fn header_name_flags_switch_on_the_line_after_host() {
+        let strict = NameFlags { underscores: false, ignore_invalid: true };
+        let names = |head: &[u8], first: NameFlags, then: NameFlags| {
+            let (mut method, mut uri, mut target, mut line, mut headers, mut host) = Default::default();
+            let to = Head { method: &mut method, uri: &mut uri, target: &mut target, line: &mut line, headers: &mut headers, host: &mut host };
+            parse_switching(to, head, true, false, first, |h| if h == "a" { then } else { first }).unwrap();
+            headers.into_iter().map(|(n, _)| n).collect::<Vec<_>>()
+        };
+        let head = b"GET / HTTP/1.1\r\nA_1: 1\r\nA.1: 1\r\nhost:  a \r\nB_1: 1\r\nB.1: 1\r\n\r\n";
+        for minor in ["1.18", "1.31"] {
+            at(minor, || {
+                let underscores = NameFlags { underscores: true, ignore_invalid: true };
+                let keeps = NameFlags { underscores: false, ignore_invalid: false };
+                assert_eq!(names(head, strict, strict), ["host"], "{minor}");
+                assert_eq!(names(head, strict, underscores), ["host", "B_1"], "{minor}");
+                assert_eq!(names(head, strict, keeps), ["host", "B_1", "B.1"], "{minor}");
+                assert_eq!(names(head, underscores, strict), ["A_1", "host"], "{minor}");
+                assert_eq!(names(head, keeps, strict), ["A_1", "A.1", "host"], "{minor}");
+            });
         }
     }
 

@@ -1,6 +1,6 @@
 use crate::backtrack::Steps;
 use crate::pattern::{Failed, Regex};
-use crate::server_name::{ServerName, server_name};
+use crate::server_name::{ServerName, hash_declined};
 
 #[derive(Debug, Clone, Default)]
 pub struct Referers {
@@ -17,20 +17,24 @@ impl Referers {
         let mut r = Referers::default();
         for a in args {
             match a.as_str() {
+                "" => return Err("invalid referer \"\"".to_string()),
                 "none" => r.none = true,
                 "blocked" => r.blocked = true,
                 "server_names" => r.server_names = true,
                 _ => {
                     if let Some(re) = a.strip_prefix('~') {
+                        if re.is_empty() { return Err("empty regex in \"~\"".to_string()) }
                         let re = Regex::new(re, true)?;
                         crate::vars::add_captures(names, &re);
                         r.regexes.push(re);
                         continue;
                     }
                     let (host, uri) = match a.find('/') { Some(at) => (&a[..at], Some(a[at..].to_string())), None => (a.as_str(), None) };
-                    let names = server_name(host).ok().filter(|n| !host.is_empty() && !n.iter().any(|n| matches!(n, ServerName::Regex(_))));
-                    let names = names.ok_or_else(|| format!("invalid hostname or wildcard \"{a}\""))?;
-                    r.hosts.extend(names.into_iter().map(|n| (n, uri.clone())));
+                    if hash_declined(host) { return Err(format!("invalid hostname or wildcard \"{host}\"")) }
+                    let host = host.to_ascii_lowercase();
+                    let found = keys(&host);
+                    if found.iter().any(|n| r.hosts.iter().any(|(h, _)| same(h, n))) { return Err(format!("conflicting parameter \"{host}\"")) }
+                    r.hosts.extend(found.into_iter().map(|n| (n, uri.clone())));
                 }
             }
         }
@@ -72,6 +76,22 @@ impl Referers {
     }
 }
 
+fn keys(host: &str) -> Vec<ServerName> {
+    match (host.strip_prefix('.'), host.strip_prefix('*'), host.strip_suffix('*')) {
+        (Some(name), _, _) if !name.is_empty() => vec![ServerName::Exact(name.to_string()), ServerName::Leading(host.to_string())],
+        (_, Some(suffix), _) => vec![ServerName::Leading(suffix.to_string())],
+        (_, _, Some(prefix)) => vec![ServerName::Trailing(prefix.to_string())],
+        _ => vec![ServerName::Exact(host.to_string())],
+    }
+}
+
+fn same(a: &ServerName, b: &ServerName) -> bool {
+    match (a, b) {
+        (ServerName::Exact(a), ServerName::Exact(b)) | (ServerName::Leading(a), ServerName::Leading(b)) | (ServerName::Trailing(a), ServerName::Trailing(b)) => a == b,
+        _ => false,
+    }
+}
+
 fn strip_scheme(referer: &str) -> Option<&str> {
     let lower = |n: usize| referer.get(..n).map(str::to_ascii_lowercase);
     if lower(7).as_deref() == Some("http://") { return Some(&referer[7..]) }
@@ -82,6 +102,7 @@ fn strip_scheme(referer: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server_name::server_name;
 
     fn referers(args: &str) -> Referers {
         Referers::parse(&mut crate::vars::Names::default(), &args.split(' ').map(String::from).collect::<Vec<_>>()).unwrap()
@@ -108,5 +129,29 @@ mod tests {
         for ok in ["http://EXAmple.org", "http://x.org/u", "http://BAr/x", "http://LOC:1"] { assert!(r.valid(Some(ok), &Default::default(), &mut |_| {}), "{ok}"); }
         for bad in ["http://exaMple.org", "http://foobar", "loc", &format!("http://{}", "e".repeat(257))] { assert!(!r.valid(Some(bad), &Default::default(), &mut |_| {}), "{bad}"); }
         assert!(Referers::parse(&mut crate::vars::Names::default(), &["ex*ample".to_string()]).unwrap_err().contains("invalid hostname or wildcard \"ex*ample\""));
+    }
+
+    #[test]
+    fn refused_and_accepted_parameters() {
+        let parse = |args: &[&str]| Referers::parse(&mut crate::vars::Names::default(), &args.iter().map(|a| a.to_string()).collect::<Vec<_>>()).map(|_| ());
+        for (args, message) in [
+            (&["a.com", "a.com"][..], "conflicting parameter \"a.com\""),
+            (&["a.com", "A.com"], "conflicting parameter \"a.com\""),
+            (&["a.com/x", "a.com/y"], "conflicting parameter \"a.com\""),
+            (&["*.a.com", "*.a.com"], "conflicting parameter \"*.a.com\""),
+            (&["a.*", "b", "a.*"], "conflicting parameter \"a.*\""),
+            (&[".a.com", "a.com"], "conflicting parameter \"a.com\""),
+            (&["a.com", ".a.com"], "conflicting parameter \".a.com\""),
+            (&["*.a.com", ".a.com"], "conflicting parameter \".a.com\""),
+            (&["a..b"], "invalid hostname or wildcard \"a..b\""),
+            (&["a*b.com/x"], "invalid hostname or wildcard \"a*b.com\""),
+            (&["~"], "empty regex in \"~\""),
+            (&["none", ""], "invalid referer \"\""),
+        ] {
+            assert_eq!(parse(args), Err(message.to_string()), "{args:?}");
+        }
+        for args in [&["a.com", "*.a.com"][..], &["a.com", "a.com.*"], &["none", "none", "blocked", "blocked"], &["~a", "~a"], &["/x"], &["."], &[".a.*"]] {
+            assert_eq!(parse(args), Ok(()), "{args:?}");
+        }
     }
 }

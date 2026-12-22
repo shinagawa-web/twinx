@@ -17,8 +17,15 @@ const FACILITIES: &[&str] = &["kern", "user", "mail", "daemon", "auth", "intern"
 pub fn syslog(host: &dyn Host, params: &str, access: bool, noted: bool) -> Result<(crate::log::Syslog, Open), String> {
     let mut s = crate::log::Syslog { facility: 23, severity: access.then_some(6), tag: "nginx".into(), hostname: host.hostname().map(|h| h.to_lowercase()) };
     let mut server = None;
-    for p in params.split_terminator(',') {
-        let (name, value) = p.split_once('=').unwrap_or((p, ""));
+    let mut given = Vec::new();
+    for p in params.split(',') {
+        let Some((name, value)) = p.split_once('=').filter(|(n, _)| ["server", "facility", "severity", "tag"].contains(n)) else {
+            if p != "nohostname" { return Err(format!("unknown syslog parameter \"{p}\"")) }
+            s.hostname = None;
+            continue
+        };
+        if given.contains(&name) { return Err(format!("duplicate syslog \"{name}\"")) }
+        given.push(name);
         match name {
             "server" => {
                 if let Some(e) = crate::addr::url_error(value, false, false).or_else(|| crate::addr::unix_error(value, false)) { return Err(format!("{e} in syslog server \"{value}\"")) }
@@ -26,10 +33,9 @@ pub fn syslog(host: &dyn Host, params: &str, access: bool, noted: bool) -> Resul
             }
             "facility" => s.facility = FACILITIES.iter().position(|f| *f == value).ok_or_else(|| format!("unknown syslog facility \"{value}\""))?,
             "severity" => s.severity = Some(LEVELS.iter().position(|l| *l == value).map(|i| 7 - i).ok_or_else(|| format!("unknown syslog severity \"{value}\""))?).filter(|_| access).or(s.severity),
-            "tag" if value.len() > 32 || !value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => return Err(format!("syslog \"tag\" {}", if value.len() > 32 { "length exceeds 32" } else { "only allows alphanumeric characters and underscore" })),
-            "tag" => s.tag = value.to_string(),
-            "nohostname" => s.hostname = None,
-            _ => return Err(format!("unknown syslog parameter \"{p}\"")),
+            _ if value.len() > 32 => return Err("syslog tag length exceeds 32".into()),
+            _ if !value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => return Err("syslog \"tag\" only allows alphanumeric characters and underscore".into()),
+            _ => s.tag = value.to_string(),
         }
     }
     let server = server.ok_or("no syslog server specified")?;
@@ -143,6 +149,29 @@ pub fn log_escape(e: &str) -> Result<Escape, String> {
     modes.into_iter().find(|m| m.0 == e).map(|m| m.1).ok_or_else(|| format!("unknown log format escaping \"{e}\""))
 }
 
+pub fn log_format_args(args: &[String]) -> Result<(Escape, &[String]), String> {
+    let escape = args[1].strip_prefix("escape=").map(log_escape).transpose()?;
+    let texts = &args[1 + escape.is_some() as usize..];
+    for text in texts { log_format_syntax(text)? }
+    Ok((escape.unwrap_or(Escape::Default), texts))
+}
+
+fn log_format_syntax(text: &str) -> Result<(), String> {
+    let mut rest = text;
+    while let Some(i) = rest.find('$') {
+        let from = &rest[i..];
+        let braced = from.starts_with("${");
+        let body = &from[1 + braced as usize..];
+        let invalid = || format!("invalid parameter \"{from}\"");
+        if body.is_empty() { return Err(invalid()) }
+        let len = body.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(body.len());
+        if braced && !body[len..].starts_with('}') { return Err(format!("the closing bracket in \"{}\" variable is missing", &body[..len])) }
+        if len == 0 { return Err(invalid()) }
+        rest = &body[len + braced as usize..];
+    }
+    Ok(())
+}
+
 pub use crate::log::LogCachePlain;
 
 pub fn log_cache_params(args: &[String]) -> Result<Option<LogCachePlain>, String> {
@@ -167,10 +196,11 @@ impl Builder<'_> {
         match d.name.as_str() {
             "log_format" => {
                 if self.formats.contains_key(&d.args[0]) { return Err(at(format!("duplicate \"log_format\" name \"{}\"", d.args[0]))); }
-                let escape = d.args[1].strip_prefix("escape=").map(|e| log_escape(e).map_err(at)).transpose()?;
-                let line = self.template(&d.args[1 + escape.is_some() as usize..].concat()).map_err(at)?;
+                let (escape, texts) = log_format_args(&d.args).map_err(at)?;
+                let parts = texts.iter().map(|t| Ok(self.template(t)?.0)).collect::<Result<Vec<_>, String>>().map_err(at)?;
+                let line = Template::new(parts.concat());
                 self.format_names.entry(d.args[0].to_ascii_lowercase()).or_insert_with(|| d.args[0].clone());
-                self.formats.insert(d.args[0].clone(), Format { line, escape: escape.unwrap_or(Escape::Default) });
+                self.formats.insert(d.args[0].clone(), Format { line, escape });
             }
             "access_log" => {
                 let logs = logs.get_or_insert_default();
@@ -296,3 +326,70 @@ macro_rules! log_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($re
     pub log_not_found: bool = true,
     pub log_subrequest: bool,
 } } }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    fn error(minor: &str, text: &str) -> Option<String> {
+        let main = crate::config::parse(text, Path::new("t.conf"), &crate::config::tests::Mem(Vec::new())).unwrap();
+        let version = crate::nginx_version::NginxVersion::find(minor).ok();
+        crate::nginx_version::with(version, || crate::conf::check(&main, Path::new("/p"), &crate::conf::tests::Literals, Vec::new()).0.err().map(|r| r.error))
+    }
+
+    #[test]
+    fn log_format_names_the_text_from_a_broken_variable_on() {
+        let bracket = |name: &str| format!("the closing bracket in \"{name}\" variable is missing");
+        for minor in ["1.18", "1.31"] {
+            for (args, message) in [
+                ("\"$\"", "invalid parameter \"$\"".to_string()),
+                ("\"a $\" b", "invalid parameter \"$\"".to_string()),
+                ("\"a $-b\"", "invalid parameter \"$-b\"".to_string()),
+                ("\"${\"", "invalid parameter \"${\"".to_string()),
+                ("\"${}c\"", "invalid parameter \"${}c\"".to_string()),
+                ("\"${x\"", bracket("x")),
+                ("\"${x-y}\"", bracket("x")),
+                ("$nosuch \"$\"", "invalid parameter \"$\"".to_string()),
+                ("escape=x \"$\"", "unknown log format escaping \"x\"".to_string()),
+            ] {
+                let http = format!("events {{ }} http {{\nlog_format a {args};\naccess_log /tmp/a nosuch; server {{ listen 8080; }} }}");
+                assert_eq!(error(minor, &http), Some(format!("{message} in t.conf:2")), "{minor} {args}");
+                let stream = format!("events {{ }} stream {{\nlog_format a {args};\naccess_log /tmp/a nosuch; server {{ listen 9000; return a; }} }}");
+                assert_eq!(error(minor, &stream), Some(format!("{message} in t.conf:2")), "{minor} stream {args}");
+            }
+            let twice = "events { } stream {\nlog_format a b;\nlog_format a \"$\";\nserver { listen 9000; return a; } }";
+            assert_eq!(error(minor, twice), Some("duplicate \"log_format\" name \"a\" in t.conf:3".into()));
+        }
+    }
+
+    #[test]
+    fn log_format_variables_end_with_their_argument() {
+        for block in ["http { log_format a $status x; server { listen 8080; } }", "stream { log_format a $status x; server { listen 9000; return a; } }"] {
+            assert_eq!(error("1.31", &format!("events {{ }} {block}")), None, "{block}");
+        }
+    }
+
+    #[test]
+    fn syslog_parameters_are_checked_in_order_and_given_once() {
+        let long = "a".repeat(33);
+        for minor in ["1.18", "1.31"] {
+            for (params, message) in [
+                ("server=127.0.0.1,server=127.0.0.2", "duplicate syslog \"server\""),
+                ("server=127.0.0.1,facility=user,facility=nosuch", "duplicate syslog \"facility\""),
+                ("server=127.0.0.1,severity=info,severity=info", "duplicate syslog \"severity\""),
+                ("server=127.0.0.1,tag=a,tag=-", "duplicate syslog \"tag\""),
+                ("", "unknown syslog parameter \"\""),
+                ("server=127.0.0.1,", "unknown syslog parameter \"\""),
+                ("server=127.0.0.1,facility", "unknown syslog parameter \"facility\""),
+                ("server=127.0.0.1,nohostname=1", "unknown syslog parameter \"nohostname=1\""),
+                ("nohostname", "no syslog server specified"),
+                (&format!("server=127.0.0.1,tag={long}"), "syslog tag length exceeds 32"),
+                (&format!("server=127.0.0.1,tag={}", &long[1..]), ""),
+                ("server=127.0.0.1,nohostname,nohostname", ""),
+            ] {
+                let expected = (!message.is_empty()).then(|| format!("{message} in t.conf:2"));
+                assert_eq!(error(minor, &format!("events {{ }}\nerror_log syslog:{params};")), expected, "{minor} {params}");
+            }
+        }
+    }
+}

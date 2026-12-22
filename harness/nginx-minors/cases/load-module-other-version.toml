@@ -1,0 +1,7 @@
+conf = '''
+load_module /etc/nginx/case/old.so;
+events { }
+'''
+
+[gzip]
+"/etc/nginx/case/old.so" = "H4sIAAAAAAACA+1YMW/TQBR+dtw2pUihoEpdAC9IMORq0goQAwJV0A4ICWglFhTc2DSVYruyzyJZysLAT2BkA8EvYGOEDXVizILECAMIFsLZfpfar1iuEAyI+6TLd+/dPd/du3eR3nt49fo1XdNAogaXYE8CuIz8dDavuwBT4vcwzKRzDShHvVZkOJJRYjcpmtnIZPNkkYdakaWdXmUHRa4jG9g+6plM2YQiS7vbH7jzO3Y3hd0kHBx4PLiF6x30fNr43rK+9GtyS4YBuoZjCV48ebb2cq7xubPz6m3ZPk6INgvTMDSL+zqK+k9Er6FeOuC9/BB/sOX320HPaXuBE/dc8Df72I1y/bZve0IBlln03zv075Dod1Ev95E/X4L+/oXH95/seUK0lRvrSRy9NoitgoKCgoKCgoKCgsL/jS8/RkHCbzDRmkD9HcxDZI73DccPobyAPIM8jzyF/Fgv5jWryNNk/vdRtr7+l843Iiib9/xRo5CX/SvYrdjvyvLyRfP0+kbs89g8u8gWmdU8F6dia6e1xKwl1jqDAwAs6kY85PYGsE0/Zl076gJzBn408DLmIbDQ7dmJIHqBY3MbmNtt3w9FngvMD7ibmm6HwbYb8kFqZntbHdFJ53YCz3N9/qfOn8TfVxFD0g0yjiVbsFdXycejxBx+QydxLvkeqT/USfwexzGdvBvJC2Q9jcinMHfXybuRvFqy//ncO9Ry4zJ+JR+rWP88saf1Hwrqvyv45svszQr7NfyPkXWKcT2oUawD1Yi9rM/cpTUSE/YXcHKg++ngFIseFOuBzRL/5flXNZYm2vcq/P8T+iGIKaAUAAA="

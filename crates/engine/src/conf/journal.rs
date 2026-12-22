@@ -28,6 +28,7 @@ pub enum Load {
     File(quic::Load),
     TlsFiles(crate::tls_files::Load),
     Module(main::Load),
+    Directory(main::Directory),
 }
 
 pub type TlsLoader<'a> = &'a mut dyn FnMut(ssl::Load) -> Result<(), String>;
@@ -53,7 +54,8 @@ impl Load {
             Load::Session(l) => trials.session(l),
             Load::File(l) => l.read(trials.files()).map(|key| if key.is_none() { missing("quic_host_key", &l.path, l.at) }),
             Load::TlsFiles(l) => l.check(trials.files(), warnings).map(|unread| for (directive, path, at) in unread { missing(&directive, &path, at) }),
-            Load::Module(l) => l.run(trials.files()).map(|given| if !given { missing("load_module", &l.path, l.at) }),
+            Load::Module(l) => l.check(trials.files()).map(|given| if !given { missing("load_module", &l.path, l.at) }),
+            Load::Directory(l) => l.run(trials.files()).map(|given| if !given { missing("working_directory", &l.path, l.at) }),
             Load::Log(_) | Load::Upstream(_) | Load::StreamGroup(_) => Ok(()),
         }
     }
@@ -82,7 +84,7 @@ pub fn walk(journal: Vec<Event>, read: Result<(), String>, mut run: impl FnMut(L
         }
     }
     read?;
-    last.sort_by_key(|load| !matches!(load, Load::Log(_)));
+    last.sort_by_key(|load| match load { Load::Directory(_) => 0, Load::Log(_) => 1, _ => 2 });
     last.into_iter().try_for_each(run)
 }
 

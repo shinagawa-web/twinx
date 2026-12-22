@@ -1,0 +1,9 @@
+conf = '''
+events { }
+error_log syslog:server=127.0.0.1,facility=user,facility=user;
+http {
+    server {
+        listen 8080;
+    }
+}
+'''

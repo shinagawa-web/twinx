@@ -6,7 +6,7 @@ use crate::conf::stream::StreamRead;
 use crate::conf::{Accepted, OpOf, ReadConfig, ReadLevel, ReadLocation, ReadServer, Written};
 use crate::location::Match;
 use crate::piece::Piece;
-use crate::request::{Head, authority, h2_header, h2_hop, h3_authority, parse};
+use crate::request::{Head, NameFlags, authority, h2_header, h2_hop, h3_authority, parse_switching};
 use crate::route;
 use crate::server_name::ServerName;
 
@@ -288,26 +288,34 @@ fn named<'a>(config: &'a ReadConfig, on: &'a Socket, h3: bool, host: Option<&str
     if h3 { route::named_in(over_quic(config, on), host, steps) } else { route::named(config, on, host, steps) }
 }
 
-fn more_lines_than_max_headers<'a>(ask: &Ask, headers: &[(String, String)], sni: Option<&str>, default: &'a ReadServer, named: impl Fn(&str) -> Named<'a>) -> bool {
-    let limit_of = |host: &str| {
-        let server = named(host).ok()?.map_or(default, |f| f.0);
-        let refused = server.level.ssl_verify_client > 0 && sni.is_some_and(|s| s != host);
-        (!refused).then_some(server.level.max_headers as usize)
-    };
-    let in_line = if ask.method == "CONNECT" { Some(ask.target.as_str()) } else {
-        ask.target.split_once("://").filter(|_| !ask.target.starts_with('/')).map(|(_, rest)| rest.split(['/', '?']).next().unwrap_or_default())
-    };
-    let chosen = |host: &str| crate::request::valid_host(host).and_then(|h| limit_of(&h));
-    let mut limit = match in_line {
-        Some(host) => chosen(host),
-        None => sni.map_or(Some(default.level.max_headers as usize), limit_of),
-    };
-    for (i, (name, value)) in headers.iter().enumerate() {
-        let Some(max) = limit else { return false };
-        if i >= max { return true }
-        if in_line.is_none() && name.eq_ignore_ascii_case("host") { limit = chosen(value) }
+struct Reading<'a, F> {
+    first: Option<&'a ReadServer>,
+    host_in_line: bool,
+    server_of: F,
+}
+
+impl<'a, F: Fn(&str) -> Option<&'a ReadServer>> Reading<'a, F> {
+    fn new(ask: &Ask, sni: Option<&str>, default: &'a ReadServer, server_of: F) -> Self {
+        let in_line = if ask.method == "CONNECT" { Some(ask.target.as_str()) } else {
+            ask.target.split_once("://").filter(|_| !ask.target.starts_with('/')).map(|(_, rest)| rest.split(['/', '?']).next().unwrap_or_default())
+        };
+        let first = in_line.or(sni).map_or(Some(default), &server_of);
+        Self { first, host_in_line: in_line.is_some(), server_of }
     }
-    false
+
+    fn after_host(&self, host: &str) -> Option<&'a ReadServer> {
+        if self.host_in_line { self.first } else { (self.server_of)(host) }
+    }
+
+    fn more_lines_than_max_headers(&self, headers: &[(String, String)]) -> bool {
+        let mut server = self.first;
+        for (i, (name, value)) in headers.iter().enumerate() {
+            let Some(s) = server else { return false };
+            if i >= s.level.max_headers as usize { return true }
+            if name.eq_ignore_ascii_case("host") { server = self.after_host(value) }
+        }
+        false
+    }
 }
 
 pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>, u16>, String> {
@@ -345,7 +353,16 @@ pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>
     let compared = if h2 { compare(ask.host_header.then_some(ask.authority.as_str()), host_header) } else { Ok(()) };
     if !h3 && let Err(status) = compared { return Ok(Err(status)) }
     let head = head(ask);
-    let parsed = parse(to, head.as_bytes(), first, h2);
+    let sni = ask.sni.as_deref().and_then(crate::request::valid_host).filter(|s| matches!(named(Some(s), &steps), Ok(Some(_))));
+    let server_of = |host: &str| {
+        let host = crate::request::valid_host(host)?;
+        let server = named(Some(&host), &Default::default()).ok()?.map_or(default, |f| f.0);
+        let refused = server.level.ssl_verify_client > 0 && sni.as_deref().is_some_and(|s| s != host);
+        (!refused).then_some(server)
+    };
+    let reading = Reading::new(ask, sni.as_deref(), default, server_of);
+    let flags_of = |s: Option<&ReadServer>| NameFlags::of(s.filter(|_| !h2).map_or(first, |s| &s.level));
+    let parsed = parse_switching(to, head.as_bytes(), first.merge_slashes, h2, flags_of(reading.first), |host| flags_of(reading.after_host(host)));
     if let Err(status) = parsed && status != 405 { return Ok(Err(status)) }
     if h2 {
         headers.retain(|(n, _)| host_header.is_none() && n.eq_ignore_ascii_case("host"));
@@ -355,8 +372,7 @@ pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>
         host = crate::request::valid_host(&ask.authority);
         if host.is_none() { return Ok(Err(400)) }
     }
-    let sni = ask.sni.as_deref().and_then(crate::request::valid_host).filter(|s| matches!(named(Some(s), &steps), Ok(Some(_))));
-    if !h2 && crate::nginx_version::since("1.29") && more_lines_than_max_headers(ask, &headers, sni.as_deref(), default, |host| named(Some(host), &Default::default())) { return Ok(Err(400)) }
+    if !h2 && crate::nginx_version::since("1.29") && reading.more_lines_than_max_headers(&headers) { return Ok(Err(400)) }
     let Ok(found) = named(host.as_deref(), &steps) else { return Ok(Err(parsed.err().unwrap_or(500))) };
     let server = found.as_ref().map_or_else(|| default, |f| f.0);
     if h3 && host.is_some() && !server.level.http3 { return Ok(Err(421)) }
@@ -858,6 +874,31 @@ mod tests {
             assert_eq!(status(minor, &sni("many", lines(0, "v", 3))), Some(421), "{minor}");
         }
         assert_eq!(status("1.28", &lines(3, "few", 5)), None);
+    }
+
+    #[test]
+    fn http1_header_names_are_read_with_the_flags_of_the_server_chosen_so_far() {
+        let tls = "ssl_certificate c; ssl_certificate_key k;";
+        let a = accepted(&format!("server {{ listen 80 ssl; server_name d; {tls} }}\nserver {{ listen 80 ssl; server_name u; underscores_in_headers on; {tls} }}\nserver {{ listen 80 ssl; server_name k; ignore_invalid_headers off; {tls} }}"));
+        let lines = |host: &str| Ask {
+            version: "HTTP/1.1".into(), host_header: false,
+            headers: [("A_1", "1"), ("A.1", "1"), ("Host", host), ("B_1", "1"), ("B.1", "1")].map(|(n, v)| (n.to_string(), v.to_string())).to_vec(),
+            ..ask("d", "GET", "/")
+        };
+        let to = |target: &str, r: Ask| Ask { target: target.into(), ..r };
+        let sni = |name: &str, r: Ask| Ask { sni: Some(name.into()), ..r };
+        for minor in ["1.18", "1.21", "1.31"] {
+            let kept = |r: &Ask| crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find(minor).unwrap()), || {
+                choose(&a.config, r).unwrap().ok().unwrap().asked.headers.into_iter().map(|(n, _)| n).filter(|n| n != "Host").collect::<Vec<_>>()
+            });
+            for (r, wanted) in [
+                (lines("d"), &[][..]), (lines("other"), &[]), (lines("u"), &["B_1"]), (lines("k"), &["B_1", "B.1"]),
+                (to("http://u/", lines("k")), &["A_1", "B_1"]), (to("http://d/", lines("k")), &[]),
+                (sni("u", lines("d")), &["A_1"]), (sni("k", lines("u")), &["A_1", "A.1", "B_1"]), (sni("other", lines("u")), &["B_1"]),
+            ] {
+                assert_eq!(kept(&r), wanted, "{minor} {} {:?} {:?}", r.target, r.sni, r.headers[2]);
+            }
+        }
     }
 
     #[test]

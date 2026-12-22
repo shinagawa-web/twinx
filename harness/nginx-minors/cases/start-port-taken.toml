@@ -1,0 +1,10 @@
+taken = [8080]
+conf = '''
+worker_processes 2;
+events { }
+http {
+    server {
+        listen 8080;
+    }
+}
+'''
