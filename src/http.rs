@@ -1793,6 +1793,7 @@ pub fn denied<K: Kind>(level: &LevelOf<K>, ip: std::net::IpAddr) -> bool {
 }
 
 async fn access(server: &Server, level: &Level, to: &mut Cow<'_, Request>) -> Option<Box<Response>> {
+    if to.shared.subrequest { return None }
     let mut kept: Option<Box<Response>> = None;
     for step in 0..3 {
         let (on, resp) = match step {
@@ -1803,10 +1804,14 @@ async fn access(server: &Server, level: &Level, to: &mut Cow<'_, Request>) -> Op
         match resp {
             None if on && level.satisfy_any => return None,
             Some(resp) if !level.satisfy_any || !matches!(resp.status, 401 | 403) => return Some(resp),
-            Some(resp) if kept.as_ref().is_none_or(|k| k.status != 401) => kept = Some(resp),
-            _ => {}
+            Some(resp) => match kept.as_mut().filter(|k| k.status == 401) {
+                Some(first) => first.headers.extend(resp.headers),
+                None => kept = Some(resp),
+            },
+            None => {}
         }
     }
+    if kept.as_ref().is_some_and(|k| k.status == 403) { error_log(level, to, "access forbidden by rule"); }
     kept
 }
 
@@ -1893,7 +1898,7 @@ async fn subrequest_at<'a>(server: &'a Server, to: &Request, uri: &str, target: 
 }
 
 fn subrequest_of(to: &Request, uri: &str, target: &str) -> Request {
-    let shared = crate::vars::Shared { number: to.shared.number, fd: to.shared.fd, limit_req: to.shared.limit_req.clone(), limit_conn: to.shared.limit_conn.clone(), id: to.shared.id.clone(), ..Default::default() };
+    let shared = crate::vars::Shared { number: to.shared.number, fd: to.shared.fd, limit_req: to.shared.limit_req.clone(), limit_conn: to.shared.limit_conn.clone(), id: to.shared.id.clone(), subrequest: true, ..Default::default() };
     shared.unparsed.get_or_init(|| to.request_uri().to_string());
     let sub = Request {
         method: "GET".into(), uri: uri.to_string(), target: target.to_string(), length: 0, body: Vec::new(), body_file: None, upstream_past: None,
@@ -11003,6 +11008,37 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert!(s.locations[3].level.satisfy_any && !s.locations[5].level.satisfy_any);
         assert!(crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", "http { allow 1.2.3; }"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap_err().starts_with("invalid parameter \"1.2.3\""));
         assert!(crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", "http { satisfy some; }"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap_err().starts_with("invalid value \"some\" in t:"));
+    }
+
+    #[test]
+    fn a_subrequest_skips_the_access_phase_and_the_main_request_does_not() {
+        let text = "events { } http { server { location /a { auth_request /deny; } location = /deny { deny all; return 204; } location = /closed { deny all; } location = /basic { auth_basic r; auth_basic_user_file /none; } \
+                    location /named { try_files /none @n; } location @n { deny all; } } }";
+        let config = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
+        let s = &config.servers[0];
+        let of = |target: &str| request(&format!("GET {target} HTTP/1.0\n\n")).1;
+        let main = |target: &str| { let r = of(target); block_on(answer(s, &r, Ok(()), location(s, &r.uri), None)).0.status };
+        let sub = |target: &str| block_on(subrequest(s, &of("/a"), target)).0.status;
+        assert_eq!(["/a", "/closed", "/basic", "/named"].map(main), [404, 403, 401, 403]);
+        assert_eq!(["/a", "/closed", "/basic", "/named"].map(sub), [404; 4]);
+        for target in ["/closed", "/basic"] {
+            let mut to: Cow<'_, Request> = Cow::Owned(of(target));
+            to.set_internal();
+            assert!(block_on(access(s, location(s, target).1, &mut to)).is_some());
+        }
+    }
+
+    #[test]
+    fn satisfy_any_logs_a_final_403() {
+        let log = log_path("satisfy-any");
+        let text = format!("events {{ }} http {{ error_log {}; satisfy any; server {{ location /mixed {{ deny all; auth_request /401; }} location /deny {{ deny all; }} location = /401 {{ return 401; }} }} }}", log.display());
+        let config = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
+        let s = &config.servers[0];
+        let refused = |target: &str| { let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n")); block_on(respond(s, &r, Ok(()), location(s, &r.uri), None)).0 };
+        let logged = || std::fs::read_to_string(&log).unwrap_or_default().matches("access forbidden by rule").count();
+        assert_eq!((refused("/mixed").status, logged()), (401, 0));
+        assert_eq!((refused("/deny").status, logged()), (403, 1));
+        std::fs::remove_file(&log).unwrap();
     }
 
     #[test]

@@ -22,6 +22,7 @@ pub struct Shared {
     pub trailers: std::sync::Mutex<Vec<(String, String)>>,
     pub cache_status: std::sync::Mutex<Option<&'static str>>,
     pub updater: bool,
+    pub subrequest: bool,
     pub background: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     pub mirrors: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
     pub config: std::sync::OnceLock<std::sync::Arc<crate::conf::Config>>,
