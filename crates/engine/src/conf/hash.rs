@@ -84,7 +84,7 @@ const PROXY_SET_HEADERS: [&str; 8] = ["Host", "Connection", "Content-Length", "T
 
 const PROXY_CACHE_HEADERS: [&str; 14] = ["Host", "Connection", "Content-Length", "Transfer-Encoding", "TE", "Keep-Alive", "Expect", "Upgrade", "If-Modified-Since", "If-Unmodified-Since", "If-None-Match", "If-Match", "Range", "If-Range"];
 
-pub fn level_hashes(host: &dyn Host, block: &[Directive]) -> Result<Vec<String>, String> {
+pub fn level_hashes(host: &dyn Host, block: &[Directive], end: Option<&str>) -> Result<Vec<String>, String> {
     #[derive(Clone, Copy)]
     struct Sizes { types: (u64, u64), referer: (u64, u64), proxy: (u64, u64) }
     type Headers<'a> = (Vec<&'a str>, Vec<&'a str>, Vec<&'a str>);
@@ -134,7 +134,7 @@ pub fn level_hashes(host: &dyn Host, block: &[Directive]) -> Result<Vec<String>,
         Ok(sizes)
     }
     #[allow(clippy::too_many_arguments)]
-    fn walk<'a>(host: &dyn Host, phase: usize, block: &'a [Directive], sizes: Sizes, server: Option<&[String]>, names: &[String], http: &mut Http<'a>, around: &Headers<'a>, around_cache: (bool, bool), out: &mut Vec<String>) -> Result<(), String> {
+    fn walk<'a>(host: &dyn Host, end: Option<&str>, phase: usize, block: &'a [Directive], sizes: Sizes, server: Option<&[String]>, names: &[String], http: &mut Http<'a>, around: &Headers<'a>, around_cache: (bool, bool), out: &mut Vec<String>) -> Result<(), String> {
         let sizes = sizes_of(host, block, sizes)?;
         let some = |v: &[&'a str]| v.iter().map(|k| Some(*k)).collect::<Vec<_>>();
         let (types_size, proxy_size) = (sizes.types, sizes.proxy);
@@ -188,18 +188,19 @@ pub fn level_hashes(host: &dyn Host, block: &[Directive]) -> Result<Vec<String>,
         let names = server.unwrap_or(names);
         let referers: Vec<&Directive> = block.iter().filter(|d| d.name == "valid_referers").collect();
         if phase == 1 && !referers.is_empty() {
+            let args = || referers.iter().flat_map(|d| &d.args);
+            let hosts = || args().filter(|a| !a.starts_with('~') && !["none", "blocked", "server_names"].contains(&a.as_str())).map(|a| a.split('/').next().unwrap_or_default());
+            let names = if args().any(|a| a == "server_names") { names } else { &[] };
+            crate::referer::Referers::with_server_names(hosts(), names).map_err(|e| end.map_or_else(|| e.clone(), |end| format!("{e} in {end}")))?;
             let mut keys = HashKeys::default();
-            for a in referers.iter().flat_map(|d| &d.args).filter(|a| !a.starts_with('~') && !["none", "blocked"].contains(&a.as_str())) {
-                if a == "server_names" { names.iter().for_each(|n| keys.add(n, true)); continue }
-                keys.add(a.split('/').next().unwrap_or_default(), true);
-            }
-            if keys.is_empty() && referers.iter().flat_map(|d| &d.args).any(|a| a == "none" || a == "blocked") {
+            hosts().chain(names.iter().map(String::as_str)).for_each(|n| keys.add(n, true));
+            if keys.is_empty() && args().any(|a| a == "none" || a == "blocked") {
                 return Err("the \"none\" or \"blocked\" referers are specified in the \"valid_referers\" directive without any valid referer".to_string());
             }
             if !keys.is_empty() { out.extend(keys.build(host, "referer_hash", sizes.referer.0, sizes.referer.1)?) }
         }
         for d in block.iter().filter(|d| d.name == "location") {
-            walk(host, phase, d.block.as_deref().unwrap_or_default(), sizes, None, names, http, &headers, (cache, cache_built), out)?;
+            walk(host, end, phase, d.block.as_deref().unwrap_or_default(), sizes, None, names, http, &headers, (cache, cache_built), out)?;
         }
         Ok(())
     }
@@ -214,7 +215,7 @@ pub fn level_hashes(host: &dyn Host, block: &[Directive]) -> Result<Vec<String>,
         for d in block.iter().filter(|d| d.name == "server") {
             let names = block_server_names(d);
             let around = http.headers.clone();
-            walk(host, phase, d.block.as_deref().unwrap_or_default(), sizes, Some(&names), &names, &mut http, &around, (cache, false), &mut out)?;
+            walk(host, end, phase, d.block.as_deref().unwrap_or_default(), sizes, Some(&names), &names, &mut http, &around, (cache, false), &mut out)?;
         }
     }
     Ok(out)

@@ -997,11 +997,11 @@ pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut
                 config.ignored = std::mem::take(&mut b.ignored);
                 config.warnings.append(&mut b.obsolete);
                 let sockets: Vec<Vec<(Socket, bool)>> = config.servers.iter().map(|s| s.sockets.clone()).collect();
-                if !b.notes.borrow().refused() { config.conflicts.extend(conflicting_names(b.host, block, &sockets)?) }
                 config.warnings.extend(numbers_and_maps(b.host, block)?);
-                config.warnings.extend(level_hashes(b.host, block)?);
+                config.warnings.extend(level_hashes(b.host, block, Some(d.end.as_str()).filter(|_| !b.partial.contains(&Context::Http)))?);
                 config.warnings.extend(missing_cache_keys(block, &d.end));
                 variables_hash(b.host, block, false, &mut config.warnings)?;
+                if !b.notes.borrow().refused() { config.conflicts.extend(conflicting_names(b.host, block, &sockets)?) }
                 let names: Vec<Vec<String>> = block.iter().filter(|d| d.name == "server").map(block_server_names).collect();
                 config.warnings.extend(server_names_hash(b.host, block, &names, &sockets)?);
                 config.advice.extend(dropped_arrays(block));

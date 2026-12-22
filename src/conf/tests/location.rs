@@ -189,6 +189,27 @@ fn none_and_blocked_referers_need_a_valid_referer() {
 }
 
 #[test]
+fn server_names_in_valid_referers_conflict_at_the_end_of_http() {
+    let conf = |server: &str| build_text(&format!("http {{\nserver {{\n{server}\n}}\n}}"));
+    for (server, message) in [
+        ("server_name a.com; valid_referers server_names a.com;", "conflicting parameter \"a.com\""),
+        ("server_name A.com; valid_referers a.com/x; valid_referers server_names;", "conflicting parameter \"a.com\""),
+        ("server_name b.com; server_name c.com a.com; location / { valid_referers a.com server_names; }", "conflicting parameter \"a.com\""),
+        ("server_name .a.com; valid_referers server_names *.a.com;", "conflicting parameter \".a.com\""),
+        ("server_name a.*; valid_referers server_names a.*;", "conflicting parameter \"a.*\""),
+        ("server_name a.com a.com; valid_referers none server_names;", "conflicting parameter \"a.com\""),
+        ("valid_referers server_names /x;", "conflicting parameter \"\""),
+        ("server_name a..b; valid_referers server_names;", "invalid hostname or wildcard \"a..b\""),
+        ("server_name a..b; valid_referers server_names; } server {", "invalid hostname or wildcard \"a..b\""),
+    ] {
+        assert_eq!(conf(server).unwrap_err(), format!("{message} in t.conf:5"), "{server}");
+    }
+    for server in ["server_name a.com; valid_referers server_names server_names *.a.com;", "server_name a.com a.com; valid_referers a.com;", "server_name ~a.com; valid_referers server_names a.com;", "valid_referers server_names a.com; } server { server_name a.com;"] {
+        assert!(conf(server).is_ok(), "{server}");
+    }
+}
+
+#[test]
 fn types_referer_and_map_hashes() {
     if crate::host::Os.cacheline() != 64 { return }
     let (e46, e47) = ("e".repeat(46), "e".repeat(47));

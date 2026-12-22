@@ -30,15 +30,16 @@ impl Referers {
                         continue;
                     }
                     let (host, uri) = match a.find('/') { Some(at) => (&a[..at], Some(a[at..].to_string())), None => (a.as_str(), None) };
-                    if hash_declined(host) { return Err(format!("invalid hostname or wildcard \"{host}\"")) }
-                    let host = host.to_ascii_lowercase();
-                    let found = keys(&host);
-                    if found.iter().any(|n| r.hosts.iter().any(|(h, _)| same(h, n))) { return Err(format!("conflicting parameter \"{host}\"")) }
-                    r.hosts.extend(found.into_iter().map(|n| (n, uri.clone())));
+                    add_host(&mut r.hosts, host, uri)?;
                 }
             }
         }
         Ok(r)
+    }
+
+    pub fn with_server_names<'a>(given: impl Iterator<Item = &'a str>, names: &'a [String]) -> Result<(), String> {
+        let mut hosts = Vec::new();
+        given.chain(names.iter().map(String::as_str)).try_for_each(|host| add_host(&mut hosts, host, None))
     }
 
     pub fn add_server_names(&mut self, names: &[ServerName]) {
@@ -74,6 +75,15 @@ impl Referers {
         let mut valid = |re: &Regex, s: &str| re.is_match(s, steps).unwrap_or_else(|f| { failed(f); true });
         self.name_regexes.iter().any(|re| valid(re, &host)) || self.regexes.iter().any(|re| valid(re, rest))
     }
+}
+
+fn add_host(hosts: &mut Vec<(ServerName, Option<String>)>, host: &str, uri: Option<String>) -> Result<(), String> {
+    if hash_declined(host) { return Err(format!("invalid hostname or wildcard \"{host}\"")) }
+    let host = host.to_ascii_lowercase();
+    let found = keys(&host);
+    if found.iter().any(|n| hosts.iter().any(|(h, _)| same(h, n))) { return Err(format!("conflicting parameter \"{host}\"")) }
+    hosts.extend(found.into_iter().map(|n| (n, uri.clone())));
+    Ok(())
 }
 
 fn keys(host: &str) -> Vec<ServerName> {
@@ -129,6 +139,27 @@ mod tests {
         for ok in ["http://EXAmple.org", "http://x.org/u", "http://BAr/x", "http://LOC:1"] { assert!(r.valid(Some(ok), &Default::default(), &mut |_| {}), "{ok}"); }
         for bad in ["http://exaMple.org", "http://foobar", "loc", &format!("http://{}", "e".repeat(257))] { assert!(!r.valid(Some(bad), &Default::default(), &mut |_| {}), "{bad}"); }
         assert!(Referers::parse(&mut crate::vars::Names::default(), &["ex*ample".to_string()]).unwrap_err().contains("invalid hostname or wildcard \"ex*ample\""));
+    }
+
+    #[test]
+    fn server_names_that_repeat_a_host() {
+        let with = |given: &[&str], names: &[&str]| Referers::with_server_names(given.iter().copied(), &names.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+        for (given, names, message) in [
+            (&["a.com"][..], &["a.com"][..], "conflicting parameter \"a.com\""),
+            (&["b.com"], &["c.com", "b.com"], "conflicting parameter \"b.com\""),
+            (&["a.com"], &[".a.com"], "conflicting parameter \".a.com\""),
+            (&["*.a.com"], &[".a.com"], "conflicting parameter \".a.com\""),
+            (&[".a.com"], &["*.a.com"], "conflicting parameter \"*.a.com\""),
+            (&["a.*"], &["a.*"], "conflicting parameter \"a.*\""),
+            (&[""], &[""], "conflicting parameter \"\""),
+            (&[], &["a.com", "a.com"], "conflicting parameter \"a.com\""),
+            (&[], &["a..b"], "invalid hostname or wildcard \"a..b\""),
+        ] {
+            assert_eq!(with(given, names), Err(message.to_string()), "{given:?} {names:?}");
+        }
+        for (given, names) in [(&["a.com"][..], &["*.a.com", "a.com.*", "b.com"][..]), (&["*.a.com"], &["a.com"]), (&[], &[""])] {
+            assert_eq!(with(given, names), Ok(()), "{given:?} {names:?}");
+        }
     }
 
     #[test]
