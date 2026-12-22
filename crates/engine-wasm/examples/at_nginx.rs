@@ -30,7 +30,9 @@ fn main() -> ExitCode {
                 let Some(stem) = Path::new(path).file_stem().and_then(|s| s.to_str()) else { return ExitCode::FAILURE };
                 let conf = format!("{}/{stem}/nginx.conf", args[2]);
                 let Some(mtimes) = mtimes(&Path::new(path).with_extension("mtime")) else { return ExitCode::FAILURE };
-                println!("{path}\t{}", at_nginx(Some(&args[1]), check_failed, || check_json_hosted(&files, &conf, true, mtimes, machine.clone())));
+                let Some(controlled) = controlled(&Path::new(path).with_extension(format!("{}.args", args[1]))) else { return ExitCode::FAILURE };
+                let machine = Machine { control_api: machine.control_api || controlled, ..machine.clone() };
+                println!("{path}\t{}", at_nginx(Some(&args[1]), check_failed, || check_json_hosted(&files, &conf, true, mtimes, machine)));
             }
             ExitCode::SUCCESS
         }
@@ -43,7 +45,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         _ => {
-            eprintln!("usage: at_nginx versions | at_nginx check [--host=open_files=N,cpus=N,root=yes|no,arch=NAME] <minor> <cases dir> <name.json>... | at_nginx explain <minor> <nginx.conf> <files.json> <request.json>...");
+            eprintln!("usage: at_nginx versions | at_nginx check [--host=open_files=N,cpus=N,root=yes|no,arch=NAME,control_api=yes|no] <minor> <cases dir> <name.json>... | at_nginx explain <minor> <nginx.conf> <files.json> <request.json>...");
             ExitCode::FAILURE
         }
     }
@@ -53,6 +55,14 @@ fn mtimes(path: &Path) -> Option<BTreeMap<String, i64>> {
     let Ok(text) = fs::read_to_string(path) else { return Some(BTreeMap::new()) };
     text.lines().map(|line| line.split_once('\t').and_then(|(file, secs)| Some((file.to_string(), secs.parse().ok()?)))).collect::<Option<_>>()
         .or_else(|| { eprintln!("at_nginx: {}: each line must be a path, a tab and seconds", path.display()); None })
+}
+
+fn controlled(path: &Path) -> Option<bool> {
+    let Ok(text) = fs::read_to_string(path) else { return Some(false) };
+    let args: Vec<&str> = text.lines().collect();
+    if matches!(args[..], ["-l", _]) { return Some(true) }
+    eprintln!("at_nginx: {}: only -l and its address are read", path.display());
+    None
 }
 
 fn read(path: &str) -> Option<String> {

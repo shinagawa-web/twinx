@@ -9,11 +9,17 @@ if (command !== "check" || paths.length === 0) {
 }
 const engine = await import(pathToFileURL(join(pkg, "twinx_engine_wasm.js")).href);
 engine.initSync({ module: readFileSync(join(pkg, "twinx_engine_wasm_bg.wasm")) });
+const controlled = (path) => {
+  if (!existsSync(path)) return false;
+  const args = readFileSync(path, "utf8").split("\n").filter(Boolean);
+  if (args.length !== 2 || args[0] !== "-l") throw new Error(`${path}: only -l and its address are read`);
+  return true;
+};
 for (const path of paths) {
   const files = JSON.parse(readFileSync(path, "utf8"));
   const conf = `${dir}/${basename(path, ".json")}/nginx.conf`;
   const timed = path.replace(/\.json$/, ".mtime");
   const lines = existsSync(timed) ? readFileSync(timed, "utf8").split("\n").filter(Boolean) : [];
   const mtimes = Object.fromEntries(lines.map((line) => line.split("\t")).map(([file, seconds]) => [file, Number(seconds)]));
-  console.log(`${path}\t${JSON.stringify(engine.check(files, conf, minor, true, { mtimes }))}`);
+  console.log(`${path}\t${JSON.stringify(engine.check(files, conf, minor, true, { mtimes, control_api: controlled(path.replace(/\.json$/, `.${minor}.args`)) }))}`);
 }

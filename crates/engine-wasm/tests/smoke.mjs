@@ -147,6 +147,9 @@ assert.equal(timed(null), JSON.stringify(engine.check(geo, "nginx.conf", undefin
 assert.ok(timed({ "r.conf": 1000, "r.conf.bin": 999 }).includes("stale binary geo range base"));
 assert.ok(timed({ "r.conf": 1000, "r.conf.bin": 1001 }).includes("incompatible binary geo range base"));
 assert.match(timed({ "r.conf": 1.5 }), /host must be an object/);
+const controlled = (control_api) => engine.check({ "nginx.conf": "master_process off;\nevents { }\n" }, "nginx.conf", "1.31", true, { control_api }).start.map((s) => s.message);
+assert.equal(controlled(true)[2], "control API unavailable in single process mode");
+assert.equal(controlled(false).length, 2);
 
 const directives = engine.directives();
 const contexts = (name, module) => directives.find((d) => d.name === name && d.module === module).contexts;

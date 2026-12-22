@@ -11,6 +11,7 @@ pub trait Host {
     fn asks_system(&self) -> bool { true }
     fn only_checks(&self) -> bool { false }
     fn open_files(&self) -> Option<u64> { None }
+    fn control_api(&self) -> bool { false }
     fn root(&self) -> bool;
     fn cpus(&self) -> usize;
     fn page_size(&self) -> u64;

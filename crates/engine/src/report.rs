@@ -75,6 +75,7 @@ pub fn start(main: &[Directive], host: &dyn Host) -> Vec<String> {
     let method = main.iter().filter(|d| d.name == "events").flat_map(|d| d.block.iter().flatten()).rfind(|d| d.name == "use").and_then(|d| d.args.first()).map_or("epoll", String::as_str);
     let mut lines = vec![format!("using the \"{method}\" event method"), format!("nginx/{}", crate::nginx_version::chosen().tag.trim_start_matches("release-"))];
     if value("master_process").is_some_and(|v| v.eq_ignore_ascii_case("off")) {
+        if host.control_api() && crate::nginx_version::since("1.31") { lines.push("control API unavailable in single process mode".to_string()) }
         lines.extend(unsendable_names(main, host));
         return lines
     }
@@ -603,6 +604,39 @@ mod tests {
             assert_eq!(start(&format!("master_process {off};\nworker_processes 3;\nevents {{ }}\n")), started("1.30.6", 0)[..2]);
         }
         assert_eq!(start("events { }\nhttp {\nproxy_timeout 1s;\n}\n"), Vec::<Said>::new());
+    }
+
+    struct Controlled<'a>(&'a Mem);
+
+    impl crate::host::Host for Controlled<'_> {
+        fn control_api(&self) -> bool { true }
+        fn root(&self) -> bool { Literals.root() }
+        fn cpus(&self) -> usize { Literals.cpus() }
+        fn page_size(&self) -> u64 { Literals.page_size() }
+        fn cacheline(&self) -> u64 { Literals.cacheline() }
+        fn hostname(&self) -> Option<String> { Literals.hostname() }
+        fn user(&self, name: &str) -> std::io::Result<u32> { Literals.user(name) }
+        fn group(&self, name: &str) -> std::io::Result<u32> { Literals.group(name) }
+        fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> { Literals.resolve(host, port) }
+        fn addrinfo(&self, name: &str) -> Vec<std::net::IpAddr> { Literals.addrinfo(name) }
+        fn trial_map(&self, size: u64) -> Result<Box<dyn core::any::Any>, String> { Literals.trial_map(size) }
+        fn files(&self) -> &dyn Files { self.0 }
+    }
+
+    #[test]
+    fn the_start_list_has_the_control_api_warning_without_a_master_process_from_1_31() {
+        let files = Mem(Vec::new());
+        let start = |minor: &str, master: &str| {
+            let text = format!("master_process {master};\nevents {{ }}\n");
+            let report = crate::nginx_version::with(crate::nginx_version::NginxVersion::find(minor).ok(), || check(text.as_bytes(), Path::new("/c/t.conf"), &files, &Controlled(&files)));
+            report.start.into_iter().skip(2).map(|s| s.message).collect::<Vec<_>>()
+        };
+        for v in crate::nginx_version::VERSIONS {
+            let warning: &[&str] = if v.minor == "1.31" { &["control API unavailable in single process mode"] } else { &[] };
+            assert_eq!(start(v.minor, "off"), warning, "{}", v.minor);
+            assert_eq!(start(v.minor, "on"), ["start worker processes", "start worker process <pid>"], "{}", v.minor);
+        }
+        assert_eq!(checked_at("1.31", "master_process off;\nevents { }\n").start.len(), 2);
     }
 
     #[test]

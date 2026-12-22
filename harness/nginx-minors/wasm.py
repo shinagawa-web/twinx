@@ -28,6 +28,7 @@ def main():
         path.write_text(json.dumps(run.case_files(name, data, certs)))
         if data.get("mtime"):
             path.with_suffix(".mtime").write_text("".join(f"{file}\t{when}\n" for file, when in data["mtime"].items()))
+        run.write_args(work, name, data)
         paths.append(path)
     wasm = ["node", str(run.HERE / "wasm.mjs"), pkg]
     differ = 0

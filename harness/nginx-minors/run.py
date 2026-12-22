@@ -22,7 +22,7 @@ RETURN = re.compile(r'return\s+200\s+"([^"]*)"')
 NGINX_LOOP = (
     'for d in /cases/*/; do '
     'if [ -d "${d}root" ]; then cp -r --preserve=timestamps "${d}root/." /; fi; '
-    'nginx -t -c "${d}nginx.conf" > "${d}nginx-$1.out" 2>&1; '
+    'nginx -t -c "${d}nginx.conf" $(cat "${d}args-$1" 2>/dev/null) > "${d}nginx-$1.out" 2>&1; '
     'echo $? > "${d}nginx-$1.rc"; '
     'done'
 )
@@ -48,7 +48,7 @@ for d in "$@"; do
   log="${d}start-$m.log"
   rm -f "$log" "${d}"*.sock
   if [ -d "${d}root" ]; then cp -r --preserve=timestamps "${d}root/." /; fi
-  nginx -c "${d}nginx.conf" -g "error_log $log notice;" >> "${d}start-$m.out" 2>&1 &
+  nginx -c "${d}nginx.conf" $(cat "${d}args-$m" 2>/dev/null) -g "error_log $log notice;" >> "${d}start-$m.out" 2>&1 &
   launcher=$!
   how=timeout last=-1 still=0 seen=0 i=0
   while [ $i -lt 100 ]; do
@@ -90,7 +90,8 @@ MACHINE_DEPENDENT = {
 HOST_INPUTS = "ulimit -Sn; nproc; id -u"
 RLIMIT = re.compile(r"getrlimit\(RLIMIT_NOFILE\): (\d+):")
 NGINX_VERSION = "nginx -V 2>&1; ldd \"$(command -v nginx)\" 2>&1 | grep -i -e pcre -e libc.so; dpkg-query -W libpcre2-8-0 libpcre3 2>&1; getent ahosts localhost 2>&1"
-CASE_KEYS = {"binary", "conf", "connect", "differs", "docroot", "files", "gzip", "mtime", "reason", "request"}
+CASE_KEYS = {"args", "binary", "conf", "connect", "differs", "docroot", "files", "gzip", "mtime", "reason", "request"}
+ARGUMENT = re.compile(r"[\w./:-]+")
 REQUEST_KEYS = {"method", "path", "host", "headers", "version", "unix", "sni", "differs", "reason"}
 CONNECT_KEYS = {"scheme", "address", "port", "tls", "preread", "sni", "differs", "reason"}
 CONNECT_SCHEMES = {"stream", "mail"}
@@ -204,6 +205,9 @@ def load(path):
     unknown = set(data) - CASE_KEYS
     if unknown or "conf" not in data:
         sys.exit(f"{path.name}: needs conf, may have {sorted(CASE_KEYS - {'conf'})}; unknown keys {sorted(unknown)}")
+    for minor, given in data.get("args", {}).items():
+        if not re.fullmatch(r"1\.\d+", minor) or not isinstance(given, list) or not given or not all(isinstance(a, str) and ARGUMENT.fullmatch(a) for a in given):
+            sys.exit(f"{path.name}: args {minor} must map a minor to a list of nginx arguments, each made of letters, digits and _ . / : -")
     for name in [*data.get("files", {}), *data.get("binary", {}), *data.get("gzip", {})]:
         if not name.startswith("/") or name in CERTS:
             sys.exit(f"{path.name}: file {name} must be an absolute path other than {sorted(CERTS)}")
@@ -245,6 +249,11 @@ def make_certs(work):
     for f in certs.iterdir():
         f.chmod(0o644)
     return {path: (certs / name).read_text() for path, name in CERTS.items()}
+
+
+def write_args(work, name, data):
+    for minor, given in data.get("args", {}).items():
+        (work / f"{name}.{minor}.args").write_text("".join(f"{a}\n" for a in given))
 
 
 def case_files(name, data, certs):
@@ -756,6 +765,9 @@ def main():
             os.utime(d / "root" / path.lstrip("/"), (when, when))
         if data.get("mtime"):
             (work / f"{name}.mtime").write_text("".join(f"{path}\t{when}\n" for path, when in data["mtime"].items()))
+        for minor, given in data.get("args", {}).items():
+            (d / f"args-{minor}").write_text("".join(f"{a}\n" for a in given))
+        write_args(work, name, data)
         (work / f"{name}.json").write_text(json.dumps(files))
         for i, r in enumerate(data.get("request", [])):
             (work / f"{name}.request{i}.json").write_text(request_json(name, r, docroot_files(data.get("docroot", {}))))
@@ -854,7 +866,7 @@ def main():
                     failures.append(f"{name} at {minor} ({image}): nginx -t refuses, {'requests' if requests else 'connects'} not sent")
                     continue
                 conf = f"/cases/{name}/nginx.conf"
-                subprocess.run(["docker", "exec", cid, "sh", "-c", f'rm -f /cases/{name}/*.sock; if [ -d /cases/{name}/root ]; then cp -r --preserve=timestamps /cases/{name}/root/. /; fi; nginx -c {conf}'], check=True)
+                subprocess.run(["docker", "exec", cid, "sh", "-c", f'rm -f /cases/{name}/*.sock; if [ -d /cases/{name}/root ]; then cp -r --preserve=timestamps /cases/{name}/root/. /; fi; nginx -c {conf} $(cat /cases/{name}/args-{minor} 2>/dev/null)'], check=True)
                 port = 8080 if requests else connects[0]["port"]
                 if not wait_port(ip, True, port):
                     failures.append(f"{name} at {minor} ({image}): nginx did not listen on {port}")

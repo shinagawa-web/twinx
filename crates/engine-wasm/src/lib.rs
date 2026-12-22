@@ -27,6 +27,7 @@ export type Files = Record<string, string | Uint8Array | number[]>;
 
 export interface CheckHost {
   mtimes?: Record<string, number> | null;
+  control_api?: boolean | null;
 }
 
 export interface Place {
@@ -211,7 +212,7 @@ pub const MAX_TEXT: usize = 4 << 20;
 
 const READ_COST: usize = 64;
 
-const NOT_HOST: &str = "host must be an object with perhaps mtimes, an object that maps paths to whole seconds since 1970";
+const NOT_HOST: &str = "host must be an object with perhaps mtimes, an object that maps paths to whole seconds since 1970, and control_api, true or false";
 
 const NOT_FILES: &str = "files must be an object that maps paths to text or bytes";
 
@@ -309,10 +310,11 @@ pub struct Machine {
     pub cpus: usize,
     pub root: bool,
     pub arch: Option<String>,
+    pub control_api: bool,
 }
 
 impl Default for Machine {
-    fn default() -> Self { Machine { open_files: None, cpus: 1, root: true, arch: None } }
+    fn default() -> Self { Machine { open_files: None, cpus: 1, root: true, arch: None, control_api: false } }
 }
 
 impl Machine {
@@ -325,6 +327,7 @@ impl Machine {
                 "open_files" => m.open_files = Some(value.parse().map_err(|_| bad())?),
                 "cpus" => m.cpus = value.parse().ok().filter(|&n| n > 0).ok_or_else(bad)?,
                 "root" => m.root = match value { "yes" => true, "no" => false, _ => return Err(bad()) },
+                "control_api" => m.control_api = match value { "yes" => true, "no" => false, _ => return Err(bad()) },
                 "arch" => m.arch = Some(Some(value.to_string()).filter(|a| !a.is_empty() && a.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')).ok_or_else(bad)?),
                 _ => return Err(format!("unknown host input \"{key}\"")),
             }
@@ -339,6 +342,7 @@ impl Host for Hosted<'_> {
     fn asks_system(&self) -> bool { false }
     fn only_checks(&self) -> bool { true }
     fn open_files(&self) -> Option<u64> { self.1.open_files }
+    fn control_api(&self) -> bool { self.1.control_api }
     fn root(&self) -> bool { self.1.root }
     fn cpus(&self) -> usize { self.1.cpus }
     fn page_size(&self) -> u64 { Page(self.0).page_size() }
@@ -441,15 +445,17 @@ pub fn read_files(json: &str) -> Option<BTreeMap<String, Vec<u8>>> {
     (r.i == r.s.len()).then_some(out)
 }
 
-pub fn read_mtimes(json: &str) -> Option<BTreeMap<String, i64>> {
+pub fn read_host(json: &str) -> Option<(BTreeMap<String, i64>, Machine)> {
     let mut r = Reader { s: json.chars().collect(), i: 0 };
-    let mut out = BTreeMap::new();
+    let (mut out, mut machine) = (BTreeMap::new(), Machine::default());
     r.object(|r, k| match k.as_str() {
+        "control_api" if r.null().is_some() => Some(()),
+        "control_api" => { machine.control_api = r.boolean()?; Some(()) }
         "mtimes" if r.null().is_some() => Some(()),
         "mtimes" => r.object(|r, k| { out.insert(k, r.integer()?); Some(()) }),
         _ => None,
     })?;
-    (r.i == r.s.len()).then_some(out)
+    (r.i == r.s.len()).then_some((out, machine))
 }
 
 pub enum Request {
@@ -780,8 +786,8 @@ pub fn check_json_timed(files_json: &str, main: &str, whole: bool, mtimes: BTree
 }
 
 pub fn check_json_given(files_json: &str, main: &str, whole: bool, host_json: &str) -> String {
-    match read_mtimes(host_json) {
-        Some(mtimes) => check_json_timed(files_json, main, whole, mtimes),
+    match read_host(host_json) {
+        Some((mtimes, machine)) => check_json_hosted(files_json, main, whole, mtimes, machine),
         None => check_failed(NOT_HOST.into()),
     }
 }
@@ -1069,7 +1075,7 @@ mod tests {
     #[test]
     fn host_inputs_are_read_as_key_value_pairs() {
         assert_eq!(Machine::parse(""), Ok(Machine::default()));
-        assert_eq!(Machine::parse("open_files=20000,cpus=4,root=no"), Ok(Machine { open_files: Some(20000), cpus: 4, root: false, arch: None }));
+        assert_eq!(Machine::parse("open_files=20000,cpus=4,root=no"), Ok(Machine { open_files: Some(20000), cpus: 4, root: false, arch: None, control_api: false }));
         assert_eq!(Machine::parse("arch=aarch64").map(|m| m.arch), Ok(Some("aarch64".into())));
         assert!(Machine::parse("arch=").is_err() && Machine::parse("arch=a/b").is_err());
         assert!(Machine::parse("cpus=0").is_err());
@@ -1098,7 +1104,7 @@ mod tests {
 
     #[test]
     fn mtimes_are_read_as_whole_seconds_for_each_path() {
-        let read = |json: &str| read_mtimes(json).map(|m| m.into_iter().collect::<Vec<_>>());
+        let read = |json: &str| read_host(json).map(|(m, _)| m.into_iter().collect::<Vec<_>>());
         assert_eq!(read("{}"), Some(vec![]));
         assert_eq!(read(r#"{"mtimes":null}"#), Some(vec![]));
         assert_eq!(read(r#"{"mtimes":{"a":1000000000,"b":-1}}"#), Some(vec![("a".into(), 1_000_000_000), ("b".into(), -1)]));
@@ -1106,6 +1112,20 @@ mod tests {
             assert_eq!(read(bad), None, "{bad}");
             assert_eq!(check_json_given("{\"m\":\"\"}", "m", false, bad), check_failed(NOT_HOST.into()));
         }
+    }
+
+    #[test]
+    fn the_control_api_given_as_a_host_input_warns_in_the_start_list_from_1_31() {
+        let warned = |minor: &str, host: &str| at_nginx(Some(minor), check_failed, || check_json_given(r#"{"m":"master_process off;\nevents { }\n"}"#, "m", true, host)).contains("control API unavailable in single process mode");
+        assert!(warned("1.31", r#"{"control_api":true}"#) && warned("1.31", r#"{"mtimes":{"a":1},"control_api":true}"#));
+        assert!(!warned("1.30", r#"{"control_api":true}"#));
+        for host in ["{}", r#"{"control_api":false}"#, r#"{"control_api":null}"#] { assert!(!warned("1.31", host), "{host}") }
+        for bad in [r#"{"control_api":1}"#, r#"{"control_api":"yes"}"#] {
+            assert_eq!(check_json_given("{\"m\":\"\"}", "m", false, bad), check_failed(NOT_HOST.into()));
+        }
+        assert_eq!(Machine::parse("control_api=yes").map(|m| m.control_api), Ok(true));
+        assert_eq!(Machine::parse("control_api=no"), Ok(Machine::default()));
+        assert!(Machine::parse("control_api=1").is_err());
     }
 
     #[test]
