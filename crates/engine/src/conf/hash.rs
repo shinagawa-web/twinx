@@ -27,8 +27,16 @@ fn numbers_and_maps_at(host: &dyn Host, block: &[Directive]) -> Result<Vec<Strin
     Ok(out)
 }
 
+fn holds(d: &Directive, at: &str) -> bool { d.at == at || d.block.iter().flatten().any(|c| holds(c, at)) }
+
+pub fn earlier_hash_error(host: &dyn Host, main: &[Directive], e: String) -> String {
+    let Some(at) = e.rsplit_once(" in ").map(|(_, at)| at.to_string()) else { return e };
+    let Some(i) = main.iter().rposition(|d| holds(d, &at)) else { return e };
+    let read = main[..=i].iter().enumerate().filter(|(_, d)| d.name == "http" || d.name == "stream");
+    read.rev().fold(e, |e, (k, d)| hash_error_first(host, d.block.as_deref().unwrap_or_default(), k < i, e))
+}
+
 pub fn hash_error_first(host: &dyn Host, block: &[Directive], at_end: bool, e: String) -> String {
-    fn holds(d: &Directive, at: &str) -> bool { d.at == at || d.block.iter().flatten().any(|c| holds(c, at)) }
     let Err((i, early)) = numbers_and_maps_at(host, block) else { return e };
     let later = if at_end { Some(block.len()) } else { e.rsplit_once(" in ").and_then(|(_, at)| block.iter().rposition(|d| holds(d, at))) };
     if later.is_some_and(|k| k > i) { early } else { e }

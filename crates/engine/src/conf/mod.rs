@@ -96,7 +96,7 @@ use bitmask::duplicate_values;
 use analysis::{by_address, conflicting_names, dropped_arrays, location_order, missing_cache_keys, skipped_try_files};
 use backends::fastcgi_traps;
 use cache::cache_path;
-use hash::{block_server_names, hash_error_first, level_hashes, numbers_and_maps, server_names_hash, variables_hash};
+use hash::{block_server_names, earlier_hash_error, hash_error_first, level_hashes, numbers_and_maps, server_names_hash, variables_hash};
 use location::nested;
 pub use location::same_locations;
 use log::{log_cache_params, log_escape, log_level};
@@ -883,7 +883,7 @@ fn read_placed(main: &[Directive], prefix: &Path, host: &dyn Host, kept: Option<
     let formats = HashMap::from([("combined".to_string(), combined)]);
     let mut b = Builder { prefix, host, analysis, loading, unread, partial, notes: std::cell::RefCell::new(notes), formats, format_names: HashMap::from([("combined".to_string(), "combined".to_string())]), logs: Default::default(), upstreams: HashMap::new(), upstream_names: HashMap::new(), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_logs: Default::default(), stream_maps: Vec::new(), stream_tables: Default::default(), stream_groups: Vec::new(), stream_group_names: HashMap::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), mails: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), clients: Vec::new(), stream_clients: 0, names: crate::vars::Names { user, analyzing: analysis, ..Default::default() }, set: Vec::new(), skips, geoip: None, journal: Vec::new(), thread_pools, later: Later::default(), raised_at_http_end: None, failed_at_http_end: false, unknown_zones: Vec::new(), zero_zones: Vec::new(), ssl_on_in_http: false, block_end: String::new() };
     let mut config = ReadConfig { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), advice: Vec::new(), emerg_logs: Default::default(), alert_logs: Default::default(), crit_logs: Default::default(), notice_logs: Default::default(), warn_logs: Default::default(), logs: Default::default(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), mail: Default::default(), stream: Default::default(), upstreams: Default::default(), caches: Default::default(), user_variables: Vec::new(), capture_variables: Vec::new() };
-    let error = fill(main, prefix, &mut b, &mut config).map_err(|e| crate::check::earliest(written, e));
+    let error = fill(main, prefix, &mut b, &mut config).map_err(|e| earlier_hash_error(host, main, crate::check::earliest(written, e)));
     config.user_variables = b.names.user.clone();
     config.capture_variables = b.names.captures.clone();
     hand(kept, b.notes.take());

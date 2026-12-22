@@ -930,3 +930,16 @@ fn an_invalid_listen_parameter_before_an_unknown_directive_is_refused_first() {
     assert_eq!(error("1.30", "http", &["nosuch on;", "listen 8080 bogus;"]), Some("unknown directive \"nosuch\" in t.conf:3".into()));
     assert_eq!(error("1.30", "http", &["listen 8080 backlog=x bogus;"]), Some("invalid backlog \"backlog=x\" in t.conf:3".into()));
 }
+
+#[test]
+fn a_map_hash_error_is_ordered_with_the_refusals_around_it() {
+    let error = |text: String| crate::report::check(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals).error.map(|e| e.to_string());
+    let map = format!("map $uri $m {{\n/{} 1;\n}}", "a".repeat(100));
+    let hash = Some("could not build map_hash, you should increase map_hash_bucket_size: 64".to_string());
+    let listen = Some("invalid parameter \"bogus\" in t.conf:4".to_string());
+    assert_eq!(error(format!("events {{ }}\nhttp {{\n{map}\nserver {{\nkeepalive_requests x;\n}}\n}}\n")), hash);
+    assert_eq!(error(format!("events {{ }}\nhttp {{\n{map}\nserver {{\nlisten 8080 bogus;\n}}\n}}\n")), hash);
+    assert_eq!(error(format!("events {{ }}\nhttp {{\n{map}\n}}\nstream {{\nserver {{\nlisten 8080 bogus;\n}}\n}}\n")), hash);
+    assert_eq!(error(format!("events {{ }}\nhttp {{\nserver {{ listen 8080;\n}}\n{map}\nserver {{\nlisten 8081 bogus;\n}}\n}}\n")), hash);
+    assert_eq!(error(format!("events {{ }}\nhttp {{\nserver {{\nlisten 8080 bogus;\n}}\n{map}\n}}\n")), listen);
+}
