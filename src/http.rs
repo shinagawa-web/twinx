@@ -11338,7 +11338,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     #[test]
     fn sets_cookie_flags() {
         let text = "http { server { proxy_cookie_flags a secure SameSite=Lax samesite=strict; proxy_cookie_flags ~^B nosecure nosamesite $arg_f; \
-                    proxy_cookie_flags c; location /off/ { proxy_cookie_flags off; } } }";
+                    proxy_cookie_flags c foo; location /off/ { proxy_cookie_flags off; } } }";
         let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let (on, off) = (&config.servers[0].level, &config.servers[0].locations[0].level);
         let (_, r) = request("GET /?f=httponly HTTP/1.0\n\n");
@@ -11352,7 +11352,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let refused = |text: &str| crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap_err();
         assert_eq!(refused("http { proxy_cookie_flags a secure; proxy_cookie_flags off; }"), "\"proxy_cookie_flags\" directive is duplicate in t:1");
         assert_eq!(refused("http { proxy_cookie_flags off; proxy_cookie_flags a secure; }"), "\"proxy_cookie_flags\" directive is duplicate in t:1");
-        assert_eq!(refused("http { proxy_cookie_flags a sure; }"), "invalid parameter \"sure\" in t:1");
+        assert_eq!(refused("http { proxy_cookie_flags sure; }"), "invalid parameter \"sure\" in t:1");
     }
 
     #[test]

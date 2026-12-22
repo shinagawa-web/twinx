@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use crate::browser::REFUSED_SILENTLY;
 use crate::conf;
 use crate::config::{Directive, Files, Note, NoteKind, Notes, Unread, read_noting};
 use crate::directive_checks::{nginx_command, nginx_has};
@@ -167,7 +168,9 @@ fn reported(analysis: Analysis<(conf::Checked, Vec<String>)>, file: &Path) -> Re
             if notes[i].what == message { notes.remove(i); }
         }
     }
-    let refused = error.is_some() || notes.iter().any(refuses);
+    let silent = error.take_if(|e| e.message == REFUSED_SILENTLY);
+    if let Some(e) = &silent { notes.push(Note::new(e.at.as_ref().map_or(String::new(), |(file, line)| format!("{file}:{line}")), e.message.as_str())) }
+    let refused = error.is_some() || silent.is_some() || notes.iter().any(refuses);
     if refused { start.clear() }
     Report { included, wrapped, error, notes, ignored, warnings, conflicts, advice, start, refused }
 }
@@ -323,6 +326,15 @@ mod tests {
             assert_eq!(report.notes.iter().map(Note::to_string).collect::<Vec<_>>(), [format!("/c/t.conf:3: {what}")]);
             assert_eq!((report.error, report.refused), (None, refused), "{line}");
         }
+    }
+
+    #[test]
+    fn a_modern_browser_without_a_version_is_refused_with_a_note_and_no_error() {
+        let report = checked("events { }\nhttp {\nserver {\nmodern_browser msie;\n}\n}\n", Vec::new());
+        assert_eq!(report.notes.iter().map(Note::to_string).collect::<Vec<_>>(), [format!("/c/t.conf:4: {REFUSED_SILENTLY}")]);
+        assert_eq!((report.error, report.refused, report.start), (None, true, Vec::new()));
+        let version = checked("events { }\nhttp {\nserver {\nmodern_browser msie x;\n}\n}\n", Vec::new());
+        assert_eq!(version.error, Some(said("invalid browser version \"x\"", "/c/t.conf", 4)));
     }
 
     #[test]

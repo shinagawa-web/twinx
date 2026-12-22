@@ -6,6 +6,8 @@ const MASKS: [(&str, usize, usize, &str); 5] = [
     ("konqueror", "Mozilla/5.0 (compatible; ".len(), "Konqueror/".len(), "Konqueror/"),
 ];
 
+pub const REFUSED_SILENTLY: &str = "nginx refuses \"modern_browser\" with one parameter other than \"unlisted\" and prints no message";
+
 const UNREACHABLE_OPERA: u64 = 4_001_000_000;
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -44,7 +46,7 @@ impl Browser {
     pub fn directive(&mut self, name: &str, args: &[String]) -> Result<(), String> {
         match name {
             "modern_browser" if args.len() == 1 => {
-                if args[0] != "unlisted" { return Err(format!("invalid parameter \"{}\"", args[0])) }
+                if args[0] != "unlisted" { return Err(REFUSED_SILENTLY.into()) }
                 self.unlisted = true;
             }
             "modern_browser" => {
@@ -185,7 +187,7 @@ mod tests {
         let mut b = Browser::default();
         assert_eq!(b.directive("modern_browser", &["lynx".into(), "1".into()]).unwrap_err(), "unknown browser name \"lynx\"");
         assert_eq!(b.directive("modern_browser", &["msie".into(), "7a".into()]).unwrap_err(), "invalid browser version \"7a\"");
-        assert!(b.directive("modern_browser", &["msie".into()]).is_err());
+        assert_eq!(b.directive("modern_browser", &["msie".into()]).unwrap_err(), REFUSED_SILENTLY);
     }
 
     #[test]

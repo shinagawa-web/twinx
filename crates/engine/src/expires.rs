@@ -21,14 +21,24 @@ pub fn parse_time(s: &str) -> Option<i64> {
     total.checked_add(rest).filter(|_| !s.is_empty())
 }
 
+const INVALID: &str = "invalid value";
+
 pub fn parse(v: &str) -> Option<Expires> {
     let (modified, v) = v.strip_prefix("modified ").map_or((false, v), |rest| (true, rest.trim()));
+    read(v, modified).ok()
+}
+
+pub fn read(v: &str, modified: bool) -> Result<Expires, &'static str> {
     let fixed = [("epoch", Expires::Fixed(1, "no-cache")), ("max", Expires::Fixed(2_145_916_555, "max-age=315360000")), ("off", Expires::Off)];
-    if let Some((_, e)) = fixed.into_iter().find(|f| f.0 == v) { return (!modified).then_some(e); }
-    if let Some(daily) = v.strip_prefix('@') { return parse_time(daily).filter(|t| !modified && *t < 86_400).map(Expires::Daily); }
+    if let Some((_, e)) = fixed.into_iter().find(|f| f.0 == v) { return if modified { Err(INVALID) } else { Ok(e) }; }
+    if let Some(daily) = v.strip_prefix('@') {
+        if modified { return Err("daily time cannot be used with \"modified\" parameter"); }
+        let t = parse_time(daily).ok_or(INVALID)?;
+        return if t > 86_400 { Err("daily time value must be less than 24 hours") } else { Ok(Expires::Daily(t)) };
+    }
     let (sign, v) = v.strip_prefix('-').map_or((1, v.strip_prefix('+').unwrap_or(v)), |rest| (-1, rest));
-    let t = parse_time(v)? * sign;
-    Some(if modified { Expires::Modified(t) } else { Expires::Access(t) })
+    let t = parse_time(v).ok_or(INVALID)? * sign;
+    Ok(if modified { Expires::Modified(t) } else { Expires::Access(t) })
 }
 
 #[cfg(test)]
@@ -52,6 +62,17 @@ mod tests {
         assert_eq!(parse_time("1m  30"), Some(90));
         assert_eq!(parse_time("1 m"), None);
         assert_eq!(parse_time(" 1m"), None);
+    }
+
+    #[test]
+    fn a_refused_value_says_why() {
+        const LONG: &str = "daily time value must be less than 24 hours";
+        const MODIFIED: &str = "daily time cannot be used with \"modified\" parameter";
+        for (v, modified, why) in [
+            ("@25h", false, LONG), ("@24h1s", false, LONG), ("@x", false, "invalid value"), ("@", false, "invalid value"),
+            ("@1h", true, MODIFIED), ("@25h", true, MODIFIED), ("@x", true, MODIFIED), ("epoch", true, "invalid value"), ("1x", true, "invalid value"),
+        ] { assert_eq!(read(v, modified), Err(why), "{v} {modified}") }
+        assert_eq!(read("@24h", false), Ok(Expires::Daily(86_400)));
     }
 
     #[test]

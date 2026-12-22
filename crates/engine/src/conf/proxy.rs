@@ -93,8 +93,10 @@ impl Builder<'_> {
                 }
             }
             "proxy_cookie_flags" => {
+                let duplicate = || at("\"proxy_cookie_flags\" directive is duplicate".into());
+                if matches!(flags, Some(None)) { return Err(duplicate()); }
                 let rule = cookie_flags(&self.names, &d.args).map_err(at)?;
-                if rule.is_none() && flags.is_some() || matches!(flags, Some(None)) { return Err(at("\"proxy_cookie_flags\" directive is duplicate".into())); }
+                if rule.is_none() && flags.is_some() { return Err(duplicate()); }
                 *flags = Some(rule.map(|rule| flags.take().flatten().unwrap_or_default().into_iter().chain([rule]).collect()));
             }
             "proxy_pass" => {
