@@ -297,6 +297,7 @@ pub fn parse(args: &[String], block: &[Directive], at: &str, stream: bool) -> Re
 pub fn parse_in(names: &Names, args: &[String], block: &[Directive], at: &str, stream: bool, warnings: &mut Vec<String>) -> Result<(String, Geo), String> {
     let name = args.last().and_then(|a| a.strip_prefix('$')).ok_or_else(|| format!("invalid variable name \"{}\" in {at}", args.last().map_or("", |a| a.as_str())))?;
     let source = args.get(..args.len() - 1).and_then(|a| a.first()).map(|a| Template::parse_in(names, a)).transpose().map_err(|e| format!("{e} in {at}"))?;
+    crate::vars::definable(name, if stream { "stream" } else { "http" }).map_err(|e| format!("{e} in {at}"))?;
     let (mut ranges, mut tree) = (false, false);
     let mut geo = Geo { source, proxies: Vec::new(), recursive: false, volatile: false, default: None, kind: Kind::Nets(Vec::new()) };
     let (mut nets, mut all) = (Nets::default(), Chunks::new());
@@ -409,5 +410,23 @@ impl Geo {
             }
         };
         found.or_else(|| self.default.clone()).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_geo_of_a_builtin_variable_is_refused() {
+        let refused = |name: &str, stream: bool| parse(&[format!("${name}")], &[], "t:1", stream).err();
+        let duplicate = |name: &str| Some(format!("the duplicate \"{name}\" variable in t:1"));
+        for stream in [false, true] {
+            assert_eq!(refused("remote_addr", stream), duplicate("remote_addr"));
+            assert_eq!(refused("Remote_Addr", stream), duplicate("Remote_Addr"));
+            for name in ["x", "ssl_cipher", "geoip_city"] { assert_eq!(refused(name, stream), None, "{name}") }
+        }
+        assert_eq!((refused("uri", false), refused("uri", true)), (duplicate("uri"), None));
+        assert_eq!((refused("ssl_preread_protocol", false), refused("ssl_preread_protocol", true)), (None, duplicate("ssl_preread_protocol")));
     }
 }

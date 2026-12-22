@@ -1,0 +1,12 @@
+conf = '''
+events { }
+http {
+    geo $remote_addr {
+        default a;
+    }
+    server {
+        listen 8080;
+        return 204;
+    }
+}
+'''
