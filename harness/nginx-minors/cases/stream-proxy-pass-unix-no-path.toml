@@ -1,0 +1,9 @@
+conf = '''
+events { }
+stream {
+    server {
+        listen 9000;
+        proxy_pass unix:;
+    }
+}
+'''

@@ -10,6 +10,7 @@ pub fn check_stream_variables_with(block: &[Directive], builtin: impl Fn(&str) -
     stream_defined(block, &mut defined);
     let mut used = Vec::new();
     stream_used(block, &mut used)?;
+    stream_certificates_used(block, &mut used)?;
     for (name, at) in used {
         let lower = name.to_ascii_lowercase();
         if !builtin(&lower) && !defined.contains(&lower) {
@@ -92,9 +93,10 @@ fn stream_used<'a>(block: &'a [Directive], out: &mut Vec<(&'a str, &'a str)>) ->
         let a = &d.args;
         let args: Vec<&str> = match d.name.as_str() {
             "set" => a.get(1).into_iter().map(String::as_str).collect(),
-            "map" | "split_clients" | "return" | "pass" | "limit_conn_zone" | "hash" | "proxy_pass" | "ssl_certificate"
-            | "ssl_certificate_key" | "proxy_ssl_name" | "proxy_upload_rate" | "proxy_download_rate" => a.first().into_iter().map(String::as_str).collect(),
+            "map" | "split_clients" | "return" | "pass" | "limit_conn_zone" | "hash" | "proxy_pass"
+            | "proxy_ssl_name" | "proxy_upload_rate" | "proxy_download_rate" => a.first().into_iter().map(String::as_str).collect(),
             "proxy_ssl_certificate" | "proxy_ssl_certificate_key" if crate::nginx_version::since("1.21") => a.first().into_iter().map(String::as_str).collect(),
+            "proxy_ssl_alpn" if since("1.31") => a.iter().map(String::as_str).collect(),
             "proxy_bind" => a.first().filter(|v| *v != "off").into_iter().map(String::as_str).collect(),
             "geo" if a.len() == 2 => {
                 if let Some(name) = a[0].strip_prefix('$').filter(|n| !n.is_empty()) { out.push((name, &d.at)); }
@@ -116,6 +118,23 @@ fn stream_used<'a>(block: &'a [Directive], out: &mut Vec<(&'a str, &'a str)>) ->
             }
             (name, Some(inner)) if !DATA_BLOCKS.contains(&name) => stream_used(inner, out)?,
             _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn stream_certificates_used<'a>(block: &'a [Directive], out: &mut Vec<(&'a str, &'a str)>) -> Result<(), String> {
+    for server in block.iter().filter(|d| d.name == "server").filter_map(|d| d.block.as_deref()) {
+        let ssl = server.iter().any(|d| d.name == "listen" && d.args.iter().skip(1).any(|a| a == "ssl"));
+        if before("1.25") && !ssl { continue }
+        let given = |name: &str| {
+            let level = if server.iter().any(|d| d.name == name) { server } else { block };
+            level.iter().filter(|d| d.name == name).collect::<Vec<_>>()
+        };
+        let (certificates, keys) = (given("ssl_certificate"), given("ssl_certificate_key"));
+        if keys.len() < certificates.len() { continue }
+        for d in certificates.into_iter().zip(keys).flat_map(|(certificate, key)| [certificate, key]) {
+            if let Some(value) = d.args.first() { script_variables(value, &d.at, out)? }
         }
     }
     Ok(())
@@ -947,7 +966,7 @@ impl Builder<'_> {
                     Err(name) => self.unimplemented_stream(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
                 },
                 "proxy_pass" => {
-                    if let Some(e) = url_error(&d.args[0], false, false) { return Err(at(format!("{e} in upstream \"{}\"", d.args[0]))) }
+                    if let Some(e) = url_error(&d.args[0], false, false).or_else(|| crate::addr::unix_error(&d.args[0], false)) { return Err(at(format!("{e} in upstream \"{}\"", d.args[0]))) }
                     p.pass_name = Some(d.args[0].clone());
                     match self.stream_group_names.get(&d.args[0].to_ascii_lowercase()) {
                         Some(group) => p.pass_group = Some(group.clone()),
@@ -1166,7 +1185,7 @@ impl Builder<'_> {
 
 #[cfg(test)]
 mod tests {
-    use crate::nginx_version::{VERSIONS, with};
+    use crate::nginx_version::{NginxVersion, VERSIONS, with};
     use crate::config::tests::Mem;
     use crate::conf::{Host, tests::Literals};
     use std::net::{IpAddr, SocketAddr};
@@ -1205,6 +1224,58 @@ mod tests {
                 for name in ["remote_addr", "Status", "ssl_preread_protocol", "ssl_preread_server_name"] { assert_eq!(set(load, name), duplicate(name), "{} {name}", version.minor) }
                 for name in ["geoip_city", "GeoIP_Org"] { assert_eq!(set(load, name), duplicate(name).filter(|_| load == geoip), "{} {load} {name}", version.minor) }
                 assert_eq!(set(load, "server_name"), duplicate("server_name").filter(|_| version.number() >= (1, 25)), "{}", version.minor);
+            }
+        }
+    }
+
+    fn stream_errors(body: &str) -> Vec<(&'static str, Option<String>)> {
+        let text = format!("events {{ }}\nstream {{\n{body}\n}}\n");
+        VERSIONS.iter().map(|v| (v.minor, crate::report::tests::checked_at(v.minor, &text).error.map(|e| e.to_string()))).collect()
+    }
+
+    #[test]
+    fn a_proxy_pass_to_a_unix_socket_without_a_path_is_refused() {
+        let long = format!("unix:/{}", "a".repeat(107));
+        for (to, why) in [("unix:", Some("no path")), ("UNIX:", Some("no path")), (long.as_str(), Some("too long path")), (&long[..long.len() - 1], None), ("unix::/a", None)] {
+            for (minor, error) in stream_errors(&format!("server {{ listen 9000; proxy_pass {to}; }}")) {
+                let expected = why.map(|why| format!("{why} in the unix domain socket in upstream \"{to}\" in "));
+                assert_eq!(error.is_some(), expected.is_some(), "{minor} {to}: {error:?}");
+                assert!(expected.is_none_or(|e| error.as_ref().unwrap().starts_with(&e)), "{minor} {to}: {error:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_unknown_variable_in_a_stream_proxy_ssl_alpn_is_refused() {
+        let server = |line: &str| format!("server {{ listen 9000; proxy_pass 127.0.0.1:1; {line} }}");
+        for (body, refused) in [
+            (server("proxy_ssl_alpn $nosuch;"), true), (server("proxy_ssl on; proxy_ssl_alpn h2 a${NoSuch};"), true),
+            (format!("proxy_ssl_alpn $nosuch; {}", server("")), true), (server("proxy_ssl_alpn $remote_addr h2;"), false),
+        ] {
+            for (minor, error) in stream_errors(&body) {
+                if minor != "1.31" { assert!(error.unwrap().starts_with("unknown directive \"proxy_ssl_alpn\""), "{minor} {body}"); continue }
+                assert_eq!(error.as_deref(), Some("unknown \"nosuch\" variable").filter(|_| refused), "{body}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_variable_in_a_stream_certificate_is_looked_up_only_where_nginx_uses_the_certificate() {
+        let (cert, key) = ("ssl_certificate $uri;", "ssl_certificate_key $uri;");
+        let pair = format!("{cert} {key}");
+        let good = "ssl_certificate $server_addr; ssl_certificate_key $server_addr;";
+        for (outer, inner, uses) in [
+            ("", pair.as_str(), true), (&pair, "", true), (cert, key, true), (&pair, good, false), ("", &format!("{good} {key}"), false), ("", key, false), (key, "", false),
+        ] {
+            let certified = format!("{outer} {inner}").contains("ssl_certificate ");
+            for ssl in [false, true] {
+                let listen = if ssl { "listen 9000 ssl;" } else { "listen 9000;" };
+                for (minor, error) in stream_errors(&format!("{outer} server {{ {listen} proxy_pass 127.0.0.1:1; {inner} }}")) {
+                    let context = format!("{minor} {listen} {outer} {inner}: {error:?}");
+                    if ssl && !certified { assert!(error.unwrap().starts_with("no \"ssl_certificate\" is defined"), "{context}"); continue }
+                    let since_1_25 = NginxVersion::find(minor).unwrap().number() >= (1, 25);
+                    assert_eq!(error.as_deref(), Some("unknown \"uri\" variable").filter(|_| uses && (ssl || since_1_25)), "{context}");
+                }
             }
         }
     }
