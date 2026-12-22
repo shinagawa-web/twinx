@@ -1,0 +1,12 @@
+conf = '''
+load_module modules/ngx_http_image_filter_module.so;
+events { }
+http {
+    server {
+        listen 8080;
+        location / {
+            image_filter shrink;
+        }
+    }
+}
+'''

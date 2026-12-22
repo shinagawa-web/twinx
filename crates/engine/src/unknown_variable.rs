@@ -18,6 +18,27 @@ pub fn in_http(before: &[Directive], block: &[Directive]) -> Option<String> {
     parsed(block, &filters, &mut names).ok()?;
     certificates(block, &mut names).ok()?;
     merged(block, &mut names).ok()?;
+    first_unknown(before, block, names)
+}
+
+pub fn in_image_filters(main: &[Directive], http: &Directive) -> Option<String> {
+    let i = main.iter().position(|d| d.name == "http" && d.at == http.at)?;
+    let (before, block) = (&main[..i], main[i].block.as_deref()?);
+    if !loaded(before, "http_image_filter") { return None }
+    let mut names = Vec::new();
+    image_filters(block, &mut names).ok()?;
+    first_unknown(before, block, names)
+}
+
+fn image_filters<'a>(block: &'a [Directive], out: &mut Vec<&'a str>) -> Result<(), String> {
+    for d in block.iter().filter(|d| !DATA_BLOCKS.contains(&d.name.as_str())) {
+        filtered(d, &Filters { image: true, xslt: false }, out)?;
+        image_filters(d.block.as_deref().unwrap_or_default(), out)?;
+    }
+    Ok(())
+}
+
+fn first_unknown(before: &[Directive], block: &[Directive], names: Vec<&str>) -> Option<String> {
     let mut known = Vec::new();
     defined(block, &mut known);
     let names = names.into_iter().map(|n| n.to_ascii_lowercase());
@@ -252,6 +273,35 @@ mod tests {
         let error = reported(minor, &format!("http {{ {inner} }}\n}}\n"));
         if error == "unexpected \"}\" in t:2" { return None }
         Some(error.strip_prefix("unknown \"").and_then(|e| e.strip_suffix("\" variable")).unwrap_or(&error).to_string())
+    }
+
+    #[test]
+    fn an_unknown_variable_in_an_image_filter_is_refused_without_a_syntax_error() {
+        for v in crate::nginx_version::VERSIONS {
+            let error = |module: &str, body: &str| {
+                let text = format!("{module}events {{ }}\nhttp {{\n{body}\n}}\n");
+                crate::report::tests::checked_at(v.minor, &text).error.map(|e| e.to_string())
+            };
+            let module = "load_module modules/ngx_http_image_filter_module.so;";
+            for line in [
+                "image_filter resize $nosuch 10;", "image_filter crop 10 a${NoSuch};", "image_filter rotate $nosuch;",
+                "image_filter_jpeg_quality $nosuch;", "image_filter_webp_quality $nosuch;", "image_filter_sharpen $nosuch;",
+            ] {
+                let outer = [line.to_string(), format!("server {{ {line} }}")].into_iter().filter(|_| !line.starts_with("image_filter "));
+                for body in outer.chain([format!("server {{ location / {{ {line} }} }}")]) {
+                    assert_eq!(error(module, &body).as_deref(), Some("unknown \"nosuch\" variable"), "{} {body}", v.minor);
+                }
+            }
+            let nosuch = "image_filter_sharpen $nosuch;";
+            for (body, expected) in [
+                (format!("server {{ server_name a; {nosuch} }} server {{ server_name a; }}"), Some("unknown \"nosuch\" variable")),
+                (format!("server {{ location /a {{ {nosuch} }} location /a {{ }} }}"), Some("duplicate location \"/a\" in /c/t.conf:3")),
+                ("server { location / { image_filter resize $w $h; set $w 1; } } map $uri $h { }".to_string(), None),
+                ("server { location ~ ^/(?<w>.)(.) { image_filter resize $w $2; } }".to_string(), None),
+            ] {
+                assert_eq!(error(module, &body).as_deref(), expected, "{} {body}", v.minor);
+            }
+        }
     }
 
     #[test]
