@@ -128,10 +128,11 @@ only locations and other directives of a server.
                  the nginx version to answer for, from 1.18 to 1.31; only the
                  minor of a full version such as 1.24.0 counts (the default
                  is 1.30)
-  -p PREFIX      the prefix nginx is started with, which a relative load_module
-                 is resolved against (default: /etc/nginx, as in nginx.org's
-                 packages and images); other relative paths are resolved
-                 against the directory of <file>
+  -p PREFIX      the prefix nginx is started with, which a relative
+                 load_module, *_cache_path, *_temp_path and (from 1.31)
+                 working_directory are resolved against (default: /etc/nginx,
+                 as in nginx.org's packages and images); other relative paths
+                 are resolved against the directory of <file>
 
 The exit status is 0 when it reads to the end, 1 when nginx would refuse the
 configuration or the file cannot be read, and 2 when it is not given one file,
@@ -1379,6 +1380,54 @@ mod tests {
         }
         assert_eq!(check(&strings(&["-p"])), 2);
         assert_eq!(check(&strings(&["-p", p])), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn check_joins_cache_temp_and_working_directory_paths_to_the_prefix() {
+        let dir = std::env::temp_dir().join(format!("twinx-check-paths-{}", std::process::id()));
+        let (conf, prefix) = (dir.join("conf"), dir.join("prefix"));
+        std::fs::create_dir_all(conf.join("beside")).unwrap();
+        std::fs::create_dir_all(prefix.join("under")).unwrap();
+        let file = conf.join("n.conf");
+        let (name, beside, p) = (file.display(), conf.to_str().unwrap(), prefix.to_str().unwrap());
+        let error = |text: &str, at: Option<&str>, version: &str| {
+            std::fs::write(&file, text).unwrap();
+            let host = host::Prefixed(host::Os, disk::Prefixed(at.unwrap_or(NGINX_PREFIX).into()));
+            let version = nginx(version).unwrap();
+            let read = [report::check, conf::check_loading].map(|check| nginx_version::with(Some(version), || check(text.as_bytes(), &file, &host.1, &host)).error.map(|e| e.to_string()));
+            assert_eq!(read[0], read[1], "{text}");
+            let options = at.map_or(vec![], |at| vec!["-p", at]);
+            assert_eq!(check(&strings(&[&options[..], &[file.to_str().unwrap()]].concat())), i32::from(read[0].is_some()), "{text}");
+            read[0].clone()
+        };
+        for version in ["1.30", "1.31"] {
+            for (at, root) in [(None, NGINX_PREFIX), (Some(p), p)] {
+                let caches = |first: &str, module: &str, second: &str| error(&format!("events {{ }}\nhttp {{\nproxy_cache_path {first} keys_zone=a:1m;\n{module}_cache_path {second} keys_zone=b:1m;\n}}\n"), at, version);
+                let temps = |first: &str, module: &str, second: &str| error(&format!("events {{ }}\nhttp {{\nclient_body_temp_path {first} 1;\n{module}_temp_path {second} 2;\n}}\n"), at, version);
+                let (same, other) = (format!("{root}/c"), format!("{beside}/c"));
+                for module in ["proxy", "fastcgi", "scgi", "uwsgi"] {
+                    let cache = Some(format!("the same path name \"{same}\" used in {name}:3 and in {name}:4"));
+                    let temp = Some(format!("the same path name \"{same}\" in {name}:3 has the different levels than in {name}:4"));
+                    assert_eq!([caches(&same, module, "c"), caches("c", module, &same), caches(&other, module, "c")], [cache.clone(), cache, None], "{module} {version} {root}");
+                    assert_eq!([temps(&same, module, "c"), temps("c", module, &same), temps(&other, module, "c")], [temp.clone(), temp, None], "{module} {version} {root}");
+                }
+            }
+        }
+        let directory = |name: &str, at: Option<&str>, version: &str| {
+            std::fs::write(&file, format!("working_directory {name};\nevents {{ }}\n")).unwrap();
+            let host = host::Prefixed(host::Os, disk::Prefixed(at.unwrap_or(NGINX_PREFIX).into()));
+            let version = nginx(version).unwrap();
+            nginx_version::with(Some(version), || conf::check_loading(&std::fs::read(&file).unwrap(), &file, &host.1, &host)).error.map(|e| e.to_string())
+        };
+        let missing = |path: &str| Some(format!("stat() \"{path}\" failed (2: No such file or directory)"));
+        assert_eq!([directory("under", Some(p), "1.31"), directory(&format!("{beside}/beside"), Some(p), "1.31")], [None, None]);
+        assert_eq!(directory("beside", Some(p), "1.31"), missing(&format!("{p}/beside")));
+        assert_eq!(directory("twinx-none", None, "1.31"), missing("/etc/nginx/twinx-none"));
+        assert_eq!(directory("beside", Some(p), "1.30"), None);
+        let status = |options: &[&str]| check(&strings(&[&["--nginx", "1.31"], options, &[file.to_str().unwrap()]].concat()));
+        std::fs::write(&file, "working_directory under;\nevents { }\n").unwrap();
+        assert_eq!([status(&["-p", p]), status(&["-p", beside])], [0, 1]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

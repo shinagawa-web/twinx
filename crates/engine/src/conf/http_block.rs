@@ -2,7 +2,7 @@ use super::*;
 
 impl Builder<'_> {
     pub fn http(&mut self, block: &[Directive], end: &str, error_log_id: Option<usize>) -> Result<Vec<ReadServer>, String> {
-        let (temp, proxy_temp, fastcgi_temp, scgi_temp, uwsgi_temp) = (self.path("client_body_temp"), self.path("proxy_temp"), self.path("fastcgi_temp"), self.path("scgi_temp"), self.path("uwsgi_temp"));
+        let (temp, proxy_temp, fastcgi_temp, scgi_temp, uwsgi_temp) = (self.prefixed("client_body_temp"), self.prefixed("proxy_temp"), self.prefixed("fastcgi_temp"), self.prefixed("scgi_temp"), self.prefixed("uwsgi_temp"));
         let mut ssl = ReadSslTo { session_reuse: true, verify_depth: 1, protocols: crate::tls_names::default_protocols(), ..ReadSslTo::default() };
         self.ssl_to_tls(&mut ssl, true, "proxy", true);
         let mut level = ReadLevel { root: self.path("html"), proxy_temp_path: proxy_temp, index: vec![self.template("index.html")?], body_temp_path: temp, proxy_ssl: ssl.clone(), grpc_ssl: ssl.clone(), uwsgi_ssl: ssl, fastcgi_temp_path: fastcgi_temp, scgi_temp_path: scgi_temp, uwsgi_temp_path: uwsgi_temp, error_log_id, ..ReadLevel::nginx() };
@@ -69,7 +69,7 @@ impl Builder<'_> {
             let tag = cache_tag(&u.name);
             let name = match u.name.strip_prefix(tag).filter(|_| !tag.is_empty()) {
                 Some("_cache_path") => {
-                    if let Some(path) = u.args.first().map(|a| self.path(a.strip_suffix('/').unwrap_or(a))) {
+                    if let Some(path) = u.args.first().map(|a| self.prefixed(a.strip_suffix('/').unwrap_or(a))) {
                         if paths.contains(&path) { break }
                         paths.push(path);
                     }
@@ -83,7 +83,7 @@ impl Builder<'_> {
         for d in block.iter().filter(|d| ["proxy_cache_path", "fastcgi_cache_path", "scgi_cache_path", "uwsgi_cache_path"].contains(&d.name.as_str())) {
             self.check(d, HTTP)?;
             let ((name, size), levels, inactive, limits, manager) = cache_path(self.host, &d.args[1..]).map_err(|e| crate::units::at(d, e))?;
-            let path = self.path(d.args[0].strip_suffix('/').unwrap_or(&d.args[0]));
+            let path = self.prefixed(d.args[0].strip_suffix('/').unwrap_or(&d.args[0]));
             if let Some((_, first)) = cache_paths.iter().find(|p| p.0 == path) { return Err(format!("the same path name \"{}\" used in {first} and in {}", path.display(), d.at)); }
             let tag = cache_tag(&d.name);
             if self.zones.get(&name).is_some_and(|z| z.tag != tag) { return Err(format!("the shared memory zone \"{name}\" is already declared for a different use in {}", d.at)); }

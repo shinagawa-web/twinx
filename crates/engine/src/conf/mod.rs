@@ -952,7 +952,7 @@ pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut
             "timer_resolution" => config.timer_resolution = millis(&d.args[0]).map_err(|e| format!("\"timer_resolution\" directive {e} in {}", d.at))?,
             "worker_shutdown_timeout" => config.shutdown_timeout = Some(millis(&d.args[0]).map_err(|e| crate::units::at(d, e))?),
             "working_directory" if crate::nginx_version::since("1.31") => {
-                let path = prefix.join(&d.args[0]);
+                let path = b.prefixed(&d.args[0]);
                 b.journal.push(journal::Event::Load(journal::Phase::CycleEnd, journal::Load::Directory(main::Directory { path: path.clone(), at: d.at.clone() })));
                 config.working_directory = Some(path);
             }
@@ -1324,12 +1324,16 @@ impl Builder<'_> {
         self.prefix.join(p)
     }
 
+    fn prefixed(&self, p: &str) -> PathBuf {
+        self.host.files().nginx_prefix().unwrap_or(self.prefix).join(p)
+    }
+
     fn path_or_template(&self, p: &str) -> PathBuf {
         if p.contains('$') { PathBuf::from(p) } else { self.path(p) }
     }
 
     fn temp_path(&mut self, p: &str, levels: &[usize], at: Option<&str>) -> Result<(), String> {
-        let path = self.path(if p.starts_with('/') { p } else { p.strip_suffix('/').unwrap_or(p) });
+        let path = self.prefixed(if p.starts_with('/') { p } else { p.strip_suffix('/').unwrap_or(p) });
         let Some((_, other, first)) = self.temp_paths.iter().find(|t| t.0.as_os_str() == path.as_os_str()) else {
             self.temp_paths.push((path, levels.to_vec(), at.map(str::to_string)));
             return Ok(())

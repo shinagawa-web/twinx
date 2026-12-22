@@ -235,12 +235,12 @@ impl Builder<'_> {
         match d.name.as_str() {
             "open_log_file_cache" => level.open_log_file_cache = log_cache_params(&d.args).map_err(at)?.map(|params| (std::ptr::from_ref(d) as usize, params)),
             "scgi_temp_path" => {
-                level.scgi_temp_path = self.path(&d.args[0]);
+                level.scgi_temp_path = self.prefixed(&d.args[0]);
                 level.scgi_temp_levels = temp_levels(&d.args[1..]).ok_or_else(invalid)?;
                 self.temp_path(&d.args[0], &level.scgi_temp_levels, Some(&d.at))?;
             }
             "uwsgi_temp_path" => {
-                level.uwsgi_temp_path = self.path(&d.args[0]);
+                level.uwsgi_temp_path = self.prefixed(&d.args[0]);
                 level.uwsgi_temp_levels = temp_levels(&d.args[1..]).ok_or_else(invalid)?;
                 self.temp_path(&d.args[0], &level.uwsgi_temp_levels, Some(&d.at))?;
             }
@@ -302,17 +302,17 @@ impl Builder<'_> {
             }
             "proxy_max_temp_file_size" => level.proxy_max_temp_file_size = size(&d.args[0]).map_err(|_| invalid())?,
             "proxy_temp_path" => {
-                level.proxy_temp_path = self.path(&d.args[0]);
+                level.proxy_temp_path = self.prefixed(&d.args[0]);
                 level.proxy_temp_levels = temp_levels(&d.args[1..]).ok_or_else(invalid)?;
                 self.temp_path(&d.args[0], &level.proxy_temp_levels, Some(&d.at))?;
             }
             "fastcgi_temp_path" => {
-                level.fastcgi_temp_path = self.path(&d.args[0]);
+                level.fastcgi_temp_path = self.prefixed(&d.args[0]);
                 level.fastcgi_temp_levels = temp_levels(&d.args[1..]).ok_or_else(invalid)?;
                 self.temp_path(&d.args[0], &level.fastcgi_temp_levels, Some(&d.at))?;
             }
             "client_body_temp_path" => {
-                level.body_temp_path = self.path(&d.args[0]);
+                level.body_temp_path = self.prefixed(&d.args[0]);
                 level.body_temp_levels = temp_levels(&d.args[1..]).ok_or_else(invalid)?;
                 self.temp_path(&d.args[0], &level.body_temp_levels, Some(&d.at))?;
             }

@@ -31,9 +31,11 @@ a request goes to, one line each, as below. The options are:
                     the minor of a full version such as 1.24.0 counts (the
                     default is 1.30)
   -p PREFIX         the prefix nginx is started with, which a relative
-                    load_module is resolved against (default: /etc/nginx, as
-                    in nginx.org's packages and images); other relative paths
-                    are resolved against the directory of <config>
+                    load_module, *_cache_path, *_temp_path and (from 1.31)
+                    working_directory are resolved against (default:
+                    /etc/nginx, as in nginx.org's packages and images); other
+                    relative paths are resolved against the directory of
+                    <config>
 
 -s is read on an address with listen ... ssl, and with --http 3; elsewhere the
 client speaks no TLS and it has no effect. When nginx ends the handshake with

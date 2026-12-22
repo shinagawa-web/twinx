@@ -10,7 +10,7 @@
 - `--unix PATH`: the request comes in on `listen unix:PATH`; the port of `<URL>` is then not used to choose the address. It cannot be given with `--http 3`.
 - `-g DIRECTIVES`: global directives read before the configuration file, as `nginx -g` takes them. `stream` and `mail` take it too.
 - `--nginx VERSION`: the nginx version to answer for, from 1.18 to 1.31, such as `1.24`, as in [`twinx check`](check.md#another-nginx-version). `stream` and `mail` take it too.
-- `-p PREFIX`: the prefix a relative `load_module` is resolved against, `/etc/nginx` by default, as in [`twinx check`](check.md#another-prefix). `stream` and `mail` take it too.
+- `-p PREFIX`: the prefix a relative `load_module`, `*_cache_path`, `*_temp_path` and, from nginx 1.31, `working_directory` are resolved against, `/etc/nginx` by default, as in [`twinx check`](check.md#another-prefix). `stream` and `mail` take it too.
 
 The files `try_files` asks about, and the index files of a directory it finds, are looked up on the machine `twinx explain` runs on. Without `try_files`, the `file` lines name each index file nginx tries, whether it is there or not.
 
