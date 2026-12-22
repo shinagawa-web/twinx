@@ -104,7 +104,7 @@ fn errors() {
     let e = build_text("http { server { return x; } }").unwrap_err();
     assert_eq!(e, "invalid return code \"x\" in t.conf:1");
     let e = build_text("http { server { location / { proxy_pass ftp://x; } } }").unwrap_err();
-    assert_eq!(e, "invalid URL prefix in \"ftp://x\" in t.conf:1");
+    assert_eq!(e, "invalid URL prefix in t.conf:1");
     let e = build_text("http { server { listen 80; } upstream u { listen 80; } }").unwrap_err();
     assert_eq!(e, "\"listen\" directive is not allowed here in t.conf:1");
     let e = build_text("http { server { set limit_rate 1; } }").unwrap_err();

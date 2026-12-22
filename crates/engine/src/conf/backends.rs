@@ -333,7 +333,10 @@ impl Builder<'_> {
                 let all = block.iter().filter(|v| v.name == d.name).flat_map(|v| v.args.iter().map(move |a| (a, &v.at)));
                 *match d.name.as_str() { "proxy_ignore_headers" => &mut level.proxy_ignore_headers, "fastcgi_ignore_headers" => &mut level.fastcgi_ignore_headers, "scgi_ignore_headers" => &mut level.scgi_ignore_headers, "uwsgi_ignore_headers" => &mut level.uwsgi_ignore_headers, _ => &mut level.grpc_ignore_headers } = all.map(|(a, at)| Some(a.to_ascii_lowercase()).filter(|l| VALUES.contains(&l.as_str())).ok_or_else(|| format!("invalid value \"{a}\" in {at}"))).collect::<Result<_, _>>()?;
             }
-            "tunnel_pass" => self.note(&d.at, "\"tunnel_pass\" is accepted by nginx; twinx's server does not open tunnels for CONNECT requests".into()),
+            "tunnel_pass" => {
+                if !d.args.is_empty() { self.record_pass(PassModule::Tunnel, d).map_err(at)?; }
+                self.note(&d.at, "\"tunnel_pass\" is accepted by nginx; twinx's server does not open tunnels for CONNECT requests".into())
+            }
             "tunnel_bind" | "tunnel_buffer_size" | "tunnel_connect_timeout" | "tunnel_next_upstream" | "tunnel_next_upstream_timeout" | "tunnel_next_upstream_tries" | "tunnel_read_timeout" | "tunnel_send_timeout" | "tunnel_socket_keepalive" | "tunnel_socket_rcvbuf" | "tunnel_socket_sndbuf" => {
                 match d.name.as_str() {
                     "tunnel_bind" => { proxy_bind(&self.names, &d.args).map_err(at)?; }

@@ -37,7 +37,7 @@ fn the_last_stream_geo_map_or_split_clients_defines_a_name() {
 
 #[test]
 fn passes_are_recorded_by_directive() {
-    let mut b = Builder { prefix: Path::new("/p"), host: &Literals, analysis: false, loading: false, unread: Vec::new(), partial: Vec::new(), notes: Default::default(), formats: HashMap::new(), format_names: HashMap::new(), logs: Default::default(), upstreams: HashMap::new(), upstream_names: HashMap::from([("grp".into(), "grp".into())]), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: "/l/".into(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_logs: Default::default(), stream_maps: Vec::new(), stream_tables: Default::default(), stream_groups: Vec::new(), stream_group_names: HashMap::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), mails: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), clients: Vec::new(), stream_clients: 0, names: crate::vars::Names::default(), set: Vec::new(), skips: Skips::new(), geoip: None, journal: Vec::new(), thread_pools: Vec::new(), later: Later::default(), raised_at_http_end: None, failed_at_http_end: false, unknown_zones: Vec::new(), zero_zones: Vec::new(), ssl_on_in_http: false, block_end: String::new() };
+    let mut b = Builder { prefix: Path::new("/p"), host: &Literals, analysis: false, loading: false, unread: Vec::new(), partial: Vec::new(), notes: Default::default(), formats: HashMap::new(), format_names: HashMap::new(), logs: Default::default(), upstreams: HashMap::new(), upstream_names: HashMap::from([("grp".into(), "grp".into())]), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: "/l/".into(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_logs: Default::default(), stream_maps: Vec::new(), stream_tables: Default::default(), stream_groups: Vec::new(), stream_group_names: HashMap::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), mails: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), clients: Vec::new(), stream_clients: 0, names: crate::vars::Names::default(), set: Vec::new(), skips: Skips::new(), geoip: None, journal: Vec::new(), thread_pools: Vec::new(), later: Later::default(), raised_at_http_end: None, failed_at_http_end: false, pass_ports: Default::default(), unknown_zones: Vec::new(), zero_zones: Vec::new(), ssl_on_in_http: false, block_end: String::new() };
     b.upstreams.insert("grp".into(), upstream::HttpUpstream::default());
     let directive = |target: &str| Directive { name: "x_pass".into(), args: vec![target.to_string()], block: None, at: "t.conf:1".into(), end: "t.conf:1".into() };
     let targets = [(PassModule::Proxy, "http://grp/a"), (PassModule::Proxy, "https://127.0.0.1:8081"), (PassModule::Proxy, "http://unix:/tmp/s:/x"), (PassModule::Proxy, "http://$host"), (PassModule::Grpc, "grpcs://127.0.0.1:8082"), (PassModule::Grpc, "$host"), (PassModule::Uwsgi, "suwsgi://127.0.0.1:8083"), (PassModule::Scgi, "127.0.0.1:8084"), (PassModule::Fastcgi, "127.0.0.1:9000"), (PassModule::Memcached, "127.0.0.1:11211")];
@@ -53,7 +53,7 @@ fn passes_are_recorded_by_directive() {
     }
     let implicit = |key: &str| PassGroup::Implicit(key.into());
     assert_eq!(groups, [PassGroup::Named("grp".into()), implicit("127.0.0.1:8081"), PassGroup::Unix(Addr::Unix(Path::new("/tmp/s").into())), PassGroup::Variable, implicit("127.0.0.1:8082"), PassGroup::Variable, implicit("127.0.0.1:8083"), implicit("127.0.0.1:8084"), implicit("127.0.0.1:9000"), implicit("127.0.0.1:11211")]);
-    let errors = [(PassModule::Proxy, "ftp://x", "invalid URL prefix in \"ftp://x\""), (PassModule::Proxy, "http://127.0.0.1:0", "invalid port in upstream \"127.0.0.1:0\""), (PassModule::Grpc, "127.0.0.1:1/x", "invalid host in upstream \"127.0.0.1:1/x\"")];
+    let errors = [(PassModule::Proxy, "ftp://x", "invalid URL prefix"), (PassModule::Proxy, "http://127.0.0.1:0", "invalid port in upstream \"127.0.0.1:0\""), (PassModule::Grpc, "127.0.0.1:1/x", "invalid host in upstream \"127.0.0.1:1/x\"")];
     for (module, target, error) in errors {
         assert_eq!(b.pass(module, target).unwrap_err(), error);
         assert_eq!(b.record_pass(module, &directive(target)).unwrap_err(), error);
@@ -898,4 +898,48 @@ ssl off;
 ").mail;
     assert_eq!(said(&read[0].written), ["t.conf:8 listen 127.0.0.1:143", "t.conf:4 ssl on", "t.conf:3 auth_http 127.0.0.1:9000"]);
     assert_eq!(said(&read[1].written), ["t.conf:11 listen 127.0.0.1:110", "t.conf:3 auth_http 127.0.0.1:9000"]);
+}
+
+#[test]
+fn a_pass_without_a_port_is_refused_at_its_line() {
+    let error = |lines: &str| checked_alone(&format!("events {{}}\nhttp {{\nserver {{\n{lines}\n}}\n}}\n")).0.err();
+    for (lines, message) in [
+        ("location / { fastcgi_pass 127.0.0.1; }", "no port in upstream \"127.0.0.1\" in t.conf:4"),
+        ("location / { uwsgi_pass 127.0.0.1; }", "no port in upstream \"127.0.0.1\" in t.conf:4"),
+        ("location / { scgi_pass 127.0.0.1; }", "no port in upstream \"127.0.0.1\" in t.conf:4"),
+        ("location / { memcached_pass 127.0.0.1; }", "no port in upstream \"127.0.0.1\" in t.conf:4"),
+        ("location / { grpc_pass 127.0.0.1; }", "no port in upstream \"127.0.0.1\" in t.conf:4"),
+        ("location / { grpc_pass grpcs://[::1]; }", "no port in upstream \"[::1]\" in t.conf:4"),
+        ("location / { fastcgi_pass localhost; }", "no port in upstream \"localhost\" in t.conf:4"),
+        ("location / {\nfastcgi_pass a; }\nlocation /b { grpc_pass b; }", "no port in upstream \"a\" in t.conf:5"),
+        ("location / { fastcgi_pass 127.0.0.1; }\nlocation /b { fastcgi_pass 127.0.0.1:9000; }", "no port in upstream \"127.0.0.1\" in t.conf:4"),
+        ("location / { fastcgi_pass 127.0.0.1; }\nroot a; root b;", "\"root\" directive is duplicate in t.conf:5"),
+        ("location / { fastcgi_pass unix:; }", "no path in the unix domain socket in upstream \"unix:\" in t.conf:4"),
+    ] {
+        assert_eq!(error(lines).as_deref(), Some(message), "{lines}");
+    }
+    assert_eq!(error("location / { fastcgi_pass 127.0.0.1:9000; }\nlocation /b { fastcgi_pass 127.0.0.1; }"), None);
+    assert_eq!(error("location / { proxy_pass http://127.0.0.1; }\nlocation /b { grpc_pass 127.0.0.1; }"), None);
+    assert_eq!(error("location / { fastcgi_pass u; }\n}\nupstream U {\nserver 127.0.0.1:9000;"), None);
+    assert_eq!(error("location / { fastcgi_pass $host; }"), None);
+}
+
+#[test]
+fn a_tunnel_pass_address_is_read() {
+    let error = |to: &str| crate::nginx_version::with(at_minor("1.31"), || checked_alone(&format!("events {{}} http {{ upstream u {{ server 127.0.0.1:1; }} server {{ location / {{ tunnel_pass {to}; }} }} }}")).0.err());
+    assert_eq!(error("127.0.0.1").as_deref(), Some("no port in upstream \"127.0.0.1\" in t.conf:1"));
+    assert_eq!(error("http://a").as_deref(), Some("invalid host in upstream \"http://a\" in t.conf:1"));
+    assert_eq!(error("127.0.0.1:99999").as_deref(), Some("invalid port in upstream \"127.0.0.1:99999\" in t.conf:1"));
+    assert_eq!(error("u:1").as_deref(), Some("upstream \"u\" may not have port 1 in t.conf:1"));
+    for to in ["u", "127.0.0.1:3128", "unix:/tmp/s", "$host"] { assert_eq!(error(to), None, "{to}") }
+}
+
+#[test]
+fn a_proxy_pass_url_is_refused_as_nginx_refuses_it() {
+    let error = |to: &str| checked_alone(&format!("events {{}} http {{ server {{ location / {{ proxy_pass {to}; }} }} }}")).0.err();
+    for to in ["ftp://a", "127.0.0.1:1"] { assert_eq!(error(to).as_deref(), Some("invalid URL prefix in t.conf:1"), "{to}") }
+    for to in ["http://unix:", "http://unix::/a", "https://unix:"] {
+        assert_eq!(error(to), Some(format!("no path in the unix domain socket in upstream \"{}\" in t.conf:1", to.split_once("//").unwrap().1)), "{to}");
+    }
+    assert_eq!(error("http://unix:/tmp/s:/a"), None);
 }

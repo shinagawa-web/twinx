@@ -84,6 +84,7 @@ pub mod http_block;
 pub mod journal;
 pub mod mail;
 pub mod main;
+pub mod pass_ports;
 pub mod plain;
 pub mod server;
 pub mod stream;
@@ -654,6 +655,7 @@ pub struct Builder<'a> {
     later: Later,
     raised_at_http_end: Option<(String, String)>,
     failed_at_http_end: bool,
+    pass_ports: pass_ports::PassPorts,
     unknown_zones: Vec<cache::UnknownZone>,
     zero_zones: Vec<String>,
     ssl_on_in_http: bool,
@@ -882,7 +884,7 @@ fn read_placed(main: &[Directive], prefix: &Path, host: &dyn Host, kept: Option<
     };
     let combined = Format { line: Template::parse_in(&crate::vars::Names { analyzing: analysis, ..Default::default() }, COMBINED)?, escape: Escape::Default };
     let formats = HashMap::from([("combined".to_string(), combined)]);
-    let mut b = Builder { prefix, host, analysis, loading, unread, partial, notes: std::cell::RefCell::new(notes), formats, format_names: HashMap::from([("combined".to_string(), "combined".to_string())]), logs: Default::default(), upstreams: HashMap::new(), upstream_names: HashMap::new(), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_logs: Default::default(), stream_maps: Vec::new(), stream_tables: Default::default(), stream_groups: Vec::new(), stream_group_names: HashMap::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), mails: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), clients: Vec::new(), stream_clients: 0, names: crate::vars::Names { user, analyzing: analysis, ..Default::default() }, set: Vec::new(), skips, geoip: None, journal: Vec::new(), thread_pools, later: Later::default(), raised_at_http_end: None, failed_at_http_end: false, unknown_zones: Vec::new(), zero_zones: Vec::new(), ssl_on_in_http: false, block_end: String::new() };
+    let mut b = Builder { prefix, host, analysis, loading, unread, partial, notes: std::cell::RefCell::new(notes), formats, format_names: HashMap::from([("combined".to_string(), "combined".to_string())]), logs: Default::default(), upstreams: HashMap::new(), upstream_names: HashMap::new(), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_logs: Default::default(), stream_maps: Vec::new(), stream_tables: Default::default(), stream_groups: Vec::new(), stream_group_names: HashMap::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), mails: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), clients: Vec::new(), stream_clients: 0, names: crate::vars::Names { user, analyzing: analysis, ..Default::default() }, set: Vec::new(), skips, geoip: None, journal: Vec::new(), thread_pools, later: Later::default(), raised_at_http_end: None, failed_at_http_end: false, pass_ports: Default::default(), unknown_zones: Vec::new(), zero_zones: Vec::new(), ssl_on_in_http: false, block_end: String::new() };
     let mut config = ReadConfig { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), advice: Vec::new(), emerg_logs: Default::default(), alert_logs: Default::default(), crit_logs: Default::default(), notice_logs: Default::default(), warn_logs: Default::default(), logs: Default::default(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), mail: Default::default(), stream: Default::default(), upstreams: Default::default(), caches: Default::default(), user_variables: Vec::new(), capture_variables: Vec::new() };
     let error = fill(main, prefix, &mut b, &mut config);
     config.user_variables = b.names.user.clone();
@@ -1346,15 +1348,13 @@ impl Builder<'_> {
 
     fn pass(&self, module: PassModule, a: &str) -> Result<PlainPass, String> {
         let wrapped = |plain: &str, secure: &str| match (a.strip_prefix(plain), a.strip_prefix(secure)) { (Some(r), _) => format!("http://{r}"), (_, Some(r)) => format!("https://{r}"), _ => format!("http://{a}") };
-        let schemes: &[&str] = match module { PassModule::Grpc => &["grpc://", "grpcs://"], PassModule::Uwsgi => &["uwsgi://", "suwsgi://"], _ => &[] };
-        let rest = schemes.iter().find_map(|s| a.strip_prefix(s)).unwrap_or(a);
-        if module != PassModule::Proxy && !a.contains('$') && let Some(e) = url_error(rest, false, false) { return Err(format!("{e} in upstream \"{rest}\"")) }
+        if module != PassModule::Proxy && !a.contains('$') && let Some(e) = pass_ports::address_error(pass_ports::address(module, a), false) { return Err(e) }
         let url = match module {
             PassModule::Proxy => return self.proxy(a),
             PassModule::Fastcgi | PassModule::Memcached => return self.proxy(&format!("http://{a}")),
             PassModule::Grpc => wrapped("grpc://", "grpcs://"),
             PassModule::Uwsgi => wrapped("uwsgi://", "suwsgi://"),
-            PassModule::Scgi => format!("http://{a}"),
+            PassModule::Scgi | PassModule::Tunnel => format!("http://{a}"),
         };
         let mut proxy = self.proxy(&url).map_err(|e| e.replace(&url, a))?;
         if proxy.url.is_some() { (proxy.url, proxy.grpc) = (Some(self.template(if module == PassModule::Grpc { a } else { url.as_str() })?), module == PassModule::Grpc); }
@@ -1363,10 +1363,20 @@ impl Builder<'_> {
     }
 
     fn record_pass(&mut self, module: PassModule, d: &Directive) -> Result<PlainPass, String> {
-        let plain = self.pass(module, &d.args[0])?;
+        let plain = self.pass_to_port(module, d)?;
         if !self.host.asks_system() && module != PassModule::Proxy && let Some(name) = self.unresolved_name(&plain) { self.note(&d.at, unchecked_host(&name, &d.name)) }
         self.passes.insert(std::ptr::from_ref(d) as usize, plain.clone());
         Ok(plain)
+    }
+
+    fn pass_to_port(&self, module: PassModule, d: &Directive) -> Result<PlainPass, String> {
+        let a = &d.args[0];
+        let rest = pass_ports::address(module, a);
+        match self.pass_ports.of(d) {
+            Some(Some(port)) => Ok(PlainPass { host: rest.to_string(), ..self.pass(module, &format!("{a}:{port}"))? }),
+            Some(None) if self.pass_ports.missing.is_some() => Ok(PlainPass { host: rest.to_string(), ssl: false, uri: None, url: None, grpc: false, group: PassGroup::Variable }),
+            _ => self.pass(module, a),
+        }
     }
 
     fn unresolved_name(&self, pass: &PlainPass) -> Option<Arc<str>> {
@@ -1379,12 +1389,12 @@ impl Builder<'_> {
         if template.0.iter().any(|p| matches!(p, Part::Var(_))) {
             return Ok(PlainPass { host: String::new(), ssl: false, uri: None, url: Some(template), grpc: false, group: PassGroup::Variable });
         }
-        let (rest, ssl) = url.strip_prefix("http://").map(|r| (r, false)).or_else(|| Some((url.strip_prefix("https://")?, true))).ok_or_else(|| format!("invalid URL prefix in \"{url}\""))?;
+        let (rest, ssl) = url.strip_prefix("http://").map(|r| (r, false)).or_else(|| Some((url.strip_prefix("https://")?, true))).ok_or("invalid URL prefix")?;
+        if let Some(e) = pass_ports::address_error(rest, true) { return Err(e) }
         if let Some((path, uri)) = unix_url(rest) {
             return Ok(PlainPass { host: "localhost".into(), ssl, uri, url: None, grpc: false, group: PassGroup::Unix(Addr::Unix(Path::new(path).into())) });
         }
         let (host, uri) = rest.find('/').map_or((rest, None), |i| (&rest[..i], Some(rest[i..].to_string())));
-        if let Some(e) = url_error(rest, true, false) { return Err(format!("{e} in upstream \"{rest}\"")); }
         let implicit = || {
             let (name, port) = host_port(host, if ssl { 443 } else { 80 }).ok_or(())?;
             let key = format!("{}:{port}", name.to_ascii_lowercase());

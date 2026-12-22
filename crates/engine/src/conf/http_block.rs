@@ -141,6 +141,7 @@ impl Builder<'_> {
         let conn = if req.is_ok() { crate::limit::declare_conn_plain(block, &names, min, &mut self.record_limit_zone()) } else { Ok(Vec::new()) };
         self.names = names;
         (self.limit_zones, self.conn_zones) = (req?, conn?);
+        self.pass_ports(block);
         self.level(block, HTTP, &mut level)?;
         self.later = Later::of(block);
         self.ssl_on_in_http = ssl::ssl_on(ssl::last_ssl(block));
@@ -151,6 +152,7 @@ impl Builder<'_> {
         let wrapped = self.partial.contains(&Context::Http);
         let at_end = |e: String| if wrapped { e } else { format!("{e} in {end}") };
         if servers.iter().any(|s| s.level.large_header_buffers.1 < s.level.connection_pool) { self.failed_at_http_end = true; return Err(at_end("the \"large_client_header_buffers\" size must be equal to or greater than \"connection_pool_size\"".into())) }
+        if let Some(e) = self.pass_ports.missing.take() { self.failed_at_http_end = true; return Err(e) }
         ssl::ssl_on_certified(self, block, &servers)?;
         if analysis {
             let mut inherited = false;

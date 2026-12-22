@@ -202,7 +202,7 @@ fn recorded_passes_are_built() {
 
 #[test]
 fn passes_are_built_from_the_configuration() {
-    assert_eq!(build_text("http { server { location / { proxy_pass ftp://x; } } }").unwrap_err(), "invalid URL prefix in \"ftp://x\" in t.conf:1");
+    assert_eq!(build_text("http { server { location / { proxy_pass ftp://x; } } }").unwrap_err(), "invalid URL prefix in t.conf:1");
     assert!(build_text("http { server { location / { proxy_pass http://no-such-host.invalid; } } }").unwrap_err().starts_with("host not found in upstream \"no-such-host.invalid\" in t.conf:1"));
     assert_eq!(build_text("http { server { location ~ x { proxy_pass http://127.0.0.1:8081/u; } } }").unwrap_err(), "\"proxy_pass\" cannot have URI part in location given by regular expression, or inside named location, or inside \"if\" statement, or inside \"limit_except\" block in t.conf:1");
     let c = build_text("http { upstream grp { server 127.0.0.1:8081; } server { listen 127.0.0.1:8080; location /a/ { proxy_pass http://grp/b/; proxy_redirect default; } location /g { grpc_pass grpc://127.0.0.1:8082; } location /f { fastcgi_pass 127.0.0.1:9000; } location /m { memcached_pass 127.0.0.1:11211; } } }").unwrap();

@@ -1,0 +1,11 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8080;
+        location / {
+            tunnel_pass 127.0.0.1:99999;
+        }
+    }
+}
+'''
