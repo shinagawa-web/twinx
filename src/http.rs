@@ -2680,7 +2680,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     let (mut feeding, watching) = if streams { (client.as_deref_mut(), None) } else { (None, client.as_deref().filter(|_| watch)) };
     let pipes = stored.is_none() && r.method != "HEAD";
     let mut stalled;
-    let (mut out, headers, at, url, streamed) = loop {
+    let (mut out, headers, (at, status), url, streamed) = loop {
         let Some(i) = up.choose(&mut tried, &mut hashed).filter(|_| tries > 0) else {
             if tries > 0 && !up.name.is_empty() { seen.begin(up.name.clone()); seen.end(Some(502)); }
             let late = timed && tries == 0;
@@ -2729,7 +2729,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
                     if kind == crate::fastcgi::END_REQUEST { return Ok(true) }
                 }
                 if out.is_empty() && buf.is_empty() { emptied = received; }
-                let head = crate::fastcgi::head(&out);
+                let Ok(head) = crate::fastcgi::head(&out) else { return Ok(false) };
                 let room = if head.is_some() { chunk.len() } else { header_room(level.fastcgi_buffer_size, received - emptied, chunk.len()) };
                 big = head.as_ref().map_or(out.len(), |h| h.1) + 8 > level.fastcgi_buffer_size || room == 0;
                 if big { return Ok(false) }
@@ -2759,9 +2759,11 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         stalled = late && headed_at.is_some();
         if late && !stalled { log_at(level, r, "error", &format!("{TIMED_OUT} while {READING_HEAD}"), &format!("fastcgi://{}", up.peers[i].addr)); timed = true; seen.end(Some(504)); disabled(true); fail("timeout"); if next("timeout", true) { continue } return gave(504, &seen) }
         if ended.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::TimedOut) { log_at(level, r, "error", &format!("{TIMED_OUT} while {SENDING}"), &format!("fastcgi://{}", up.peers[i].addr)); timed = true; seen.end(Some(504)); disabled(true); fail("timeout"); if next("timeout", true) { continue } return gave(504, &seen) }
-        let big = big || crate::fastcgi::head(&out).is_some_and(|h| h.1 + 8 > level.fastcgi_buffer_size);
-        let head = crate::fastcgi::head(&out).filter(|_| ended.is_ok() && !caught && !big);
+        let (head, malformed) = match crate::fastcgi::head(&out) { Ok(h) => (h, None), Err(why) => (None, Some(why).filter(|_| ended.is_ok() && !caught)) };
+        let big = big || head.as_ref().is_some_and(|h| h.1 + 8 > level.fastcgi_buffer_size);
+        let head = head.filter(|_| ended.is_ok() && !caught && !big);
         if big { log_at(level, r, "error", "upstream sent too big header while reading response header from upstream", &url) }
+        else if let Some(why) = &malformed { log_at(level, r, "error", &format!("{why} while {READING_HEAD}"), &url); }
         else if head.is_none() && !caught {
             let why = match &ended {
                 Ok(true) => "upstream prematurely closed FastCGI stdout".to_string(),
@@ -2771,14 +2773,14 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
             let action = if why.starts_with("writev") { SENDING } else { READING_HEAD };
             log_at(level, r, "error", &format!("{why} while {action}"), &url);
         }
-        let status = head.as_ref().map(|h| crate::fastcgi::status(&h.0));
+        let status = head.as_ref().map(|h| h.2);
         seen.end(Some(status.unwrap_or(502)));
         if status.is_some() { seen.head_at(headed_at); }
         let again = status.filter(|s| tries > 0 && !streams && listed(&format!("http_{s}")));
         disabled(status.is_none() || again.is_some_and(|s| !matches!(s, 403 | 404)));
         if let Some(s) = again { fail(&format!("http_{s}")); if next(&format!("http_{s}"), true) { continue } return gave(s, &seen) }
-        let Some((headers, at)) = head else {
-            let cause = if big || caught || matches!(ended, Ok(true)) { "invalid_header" } else { "error" };
+        let Some((headers, at, status)) = head else {
+            let cause = if big || caught || malformed.is_some() || matches!(ended, Ok(true)) { "invalid_header" } else { "error" };
             fail(cause);
             timed = false;
             if kept && cause == "error" { tries += 1; }
@@ -2787,14 +2789,14 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         };
         let before = parts.iter().rev().find(|p| p.0 < at).map_or(0, |p| p.1 + at - p.0) as u64;
         let after = (received as u64).saturating_sub(before);
-        if headed { break (out, headers, at, url, Some((s, buf, up.peers[i].addr.clone(), (before, after)))) }
+        if headed { break (out, headers, (at, status), url, Some((s, buf, up.peers[i].addr.clone(), (before, after)))) }
         if r.method != "HEAD" && !headers.iter().any(|h| h.0.eq_ignore_ascii_case("x-accel-redirect") && !ignored("x-accel-redirect")) { seen.count([after, received as u64, wrote.get()]); }
         if level.fastcgi_keep_conn && matches!(ended, Ok(true)) && buf.is_empty() && r.method != "HEAD" { up.put(s, up.peers[i].addr.clone(), tag) }
-        break (out, headers, at, url, None);
+        break (out, headers, (at, status), url, None);
     };
     let ctype = headers.iter().find(|h| h.0.eq_ignore_ascii_case("content-type")).map(|h| h.1.clone());
     let kept: Vec<_> = headers.iter().filter(|h| !["status", "content-type", "content-length"].iter().any(|n| h.0.eq_ignore_ascii_case(n))).cloned().collect();
-    let (status, mut body) = (crate::fastcgi::status(&headers), out.split_off(at));
+    let mut body = out.split_off(at);
     if let (Some(z), Some(e), 304) = (zone, revalidate, status) {
         *r.shared.cache_status.lock().unwrap() = Some("REVALIDATED");
         if let Some(valid) = crate::cache::validity(&level.fastcgi_cache_valid, e.status) { z.renew(key, (crate::clock::seconds() + valid.as_secs() as i64, 0), None); }
@@ -5356,7 +5358,7 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
         };
         let mut head = crate::vars::text(&answer[..end]);
         let cgi = (level.scgi || level.uwsgi) && status_code(&answer[..end]).is_none();
-        if cgi { head = cgi_head(&head) }
+        if cgi { head = cgi_head(&head, crate::fastcgi::head(&answer[..end]).map_err(|why| invalid(&why))?.map_or(200, |h| h.2)) }
         let first = head.split('\n').next().unwrap_or_default().trim_end_matches('\r');
         let status = status_code(head.as_bytes()).unwrap_or_default();
         if status != 103 { break (head, end, status) }
@@ -5415,9 +5417,7 @@ fn upstream_lines(head: &str) -> impl Iterator<Item = &str> {
     head.split('\n').skip(1).take_while(|l| !matches!(*l, "" | "\r")).filter(|l| !l.starts_with("HTTP/")).map(|l| l.trim_end_matches('\r'))
 }
 
-fn cgi_head(head: &str) -> String {
-    let fields: Vec<(String, String)> = upstream_lines(&format!("\n{head}")).filter_map(upstream_header).map(|(n, v)| (n.to_string(), v.to_string())).collect();
-    let status = crate::fastcgi::status(&fields);
+fn cgi_head(head: &str, status: u16) -> String {
     let lines = head.split_inclusive('\n').filter(|l| !upstream_header(l.trim_end_matches(['\r', '\n'])).is_some_and(|(n, _)| n.eq_ignore_ascii_case("status")));
     format!("HTTP/1.0 {status}\r\n{}", lines.collect::<String>())
 }
@@ -7161,9 +7161,9 @@ pub(crate) mod tests {
 
     #[test]
     fn cgi_heads_become_status_lines() {
-        assert_eq!(cgi_head("Location: /x\nX: y\n\n"), "HTTP/1.0 302\r\nLocation: /x\nX: y\n\n");
-        assert_eq!(cgi_head("X: y\r\nstatus: 404 Not Found\r\n\r\n"), "HTTP/1.0 404\r\nX: y\r\n\r\n");
-        assert_eq!(cgi_head("Content-Type: text/html\n\n"), "HTTP/1.0 200\r\nContent-Type: text/html\n\n");
+        assert_eq!(cgi_head("Location: /x\nX: y\n\n", 302), "HTTP/1.0 302\r\nLocation: /x\nX: y\n\n");
+        assert_eq!(cgi_head("X: y\r\nstatus: 404 Not Found\r\n\r\n", 404), "HTTP/1.0 404\r\nX: y\r\n\r\n");
+        assert_eq!(cgi_head("Content-Type: text/html\n\n", 200), "HTTP/1.0 200\r\nContent-Type: text/html\n\n");
     }
 
     #[test]
@@ -7586,6 +7586,52 @@ pub(crate) mod tests {
         assert!(start.elapsed() >= Duration::from_millis(900), "{:?}", start.elapsed());
         assert!(exchanged(s, "/held").ends_with(&"x".repeat(10000)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_cgi_heads_answer_502_with_the_words_of_nginx() {
+        const HEADS: [(&str, &str, &str); 6] = [
+            ("PHP Warning something\r\n", "502", "upstream sent invalid header: \"PHP\\x20...\""),
+            ("nocolon\r\n", "502", "upstream sent invalid header: \"nocolon\\x0d...\""),
+            ("Status: abc\r\n", "502", "upstream sent invalid status \"abc\""),
+            ("Status: 404 Not Found\r\n", "404", ""),
+            ("Status: abc\r\nLocation: /x\r\n", "502", "upstream sent invalid status \"abc\""),
+            ("Status: 40\r\n", "502", "upstream sent invalid status \"40\""),
+        ];
+        let page = |i: usize| format!("{}Content-Type: text/plain\r\n\r\nthe page", HEADS[i % HEADS.len()].0);
+        let (fastcgi, _f) = listening(move |i, mut s, _: &Arc<Mutex<()>>| {
+            let (mut req, mut chunk) = (Vec::new(), [0u8; 1024]);
+            while !req.ends_with(&[1, 5, 0, 1, 0, 0, 0, 0]) {
+                let n = s.read(&mut chunk).unwrap();
+                if n == 0 { return }
+                req.extend_from_slice(&chunk[..n]);
+            }
+            let mut out = Vec::new();
+            crate::fastcgi::record(crate::fastcgi::STDOUT, page(i).as_bytes(), &mut out);
+            crate::fastcgi::record(crate::fastcgi::END_REQUEST, &[0; 8], &mut out);
+            s.write_all(&out).unwrap();
+        });
+        let (uwsgi, _u) = listening(move |i, mut s, _: &Arc<Mutex<()>>| {
+            let mut head = [0u8; 4];
+            s.read_exact(&mut head).unwrap();
+            s.read_exact(&mut vec![0; usize::from(u16::from_le_bytes([head[1], head[2]]))]).unwrap();
+            s.write_all(page(i).as_bytes()).unwrap();
+        });
+        let log = std::env::temp_dir().join(format!("twinx-invalid-cgi-heads-{}", std::process::id()));
+        let _ = std::fs::remove_file(&log);
+        let text = format!("events {{ }} http {{ error_log {}; server {{ location /f {{ fastcgi_pass {fastcgi}; }} location /u {{ uwsgi_pass {uwsgi}; }} }} }}", log.display());
+        let config = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
+        for target in ["/f", "/u"] {
+            for (head, status, why) in HEADS {
+                let before = std::fs::read_to_string(&log).unwrap_or_default().len();
+                let got = exchanged(&config.servers[0], target);
+                assert!(got.starts_with(&format!("HTTP/1.1 {status} ")) && got.contains("the page") == why.is_empty(), "{target} {head:?}: {got}");
+                let logged = std::fs::read_to_string(&log).unwrap_or_default().split_off(before);
+                assert_eq!(logged.lines().count(), usize::from(!why.is_empty()), "{target} {head:?}: {logged}");
+                assert!(why.is_empty() || logged.contains(&format!("{why} while reading response header from upstream")), "{target} {head:?}: {logged}");
+            }
+        }
+        let _ = std::fs::remove_file(&log);
     }
 
     #[test]
