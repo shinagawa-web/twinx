@@ -436,7 +436,7 @@ def wrk(port, q, seconds, load_cpu):
         cmd += ["-H", h]
     cmd.append(url(port, q))
     try:
-        out = subprocess.run(cmd, capture_output=True, text=True, timeout=seconds + 60).stdout
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=seconds + 60, env={**os.environ, "WRK_LOG": "/work/wrk.log"}).stdout
     except subprocess.TimeoutExpired:
         return {"error": "wrk did not finish"}
     lines = [l for l in out.splitlines() if l.startswith("{")]
@@ -451,7 +451,7 @@ def wrk(port, q, seconds, load_cpu):
         "mb_per_s": round(r["bytes"] / seconds_run / 1e6, 2),
         "p50_ms": r["p50_us"] / 1000, "p90_ms": r["p90_us"] / 1000, "p99_ms": r["p99_us"] / 1000,
         "max_ms": r["max_us"] / 1000,
-        "socket_errors": errors, "bad_status": r["bad_status"],
+        "socket_errors": errors, "bad_status": r["bad_status"], "log": open("/work/wrk.log").read(),
     }
 
 
@@ -894,7 +894,7 @@ def main():
     for q in wanted:
         sc = {k: v for k, v in q.items() if k != "files"}
         sc["definition"] = definition(q)
-        kept = kept_of(q)
+        kept = None
         here_names = ["twinx"] if kept else names
         if q.get("direct"):
             # The same load straight to the upstream, as what the proxy adds to.
