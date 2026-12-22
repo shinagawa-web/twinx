@@ -104,7 +104,7 @@ The answer has the same fields. `location` and `status` are `null`, and:
 | `not_evaluated` | `pass`, a `return` with a variable, and what is listed below |
 | `answer` | the text of a `return` without a variable in `text`, or `null` when there is none or something is in `not_evaluated` |
 
-nginx 1.25 or later chooses the server by `sni` on an address with `listen ... ssl`, where the client is taken to speak TLS; no `sni` is a handshake without a server name. The choice by `ssl_preread` is not made yet: with `ssl_preread on` in the server and no `ssl` on the address, `not_evaluated` has a `server_name` with the names of each other server on that address, at the place of that server, when there is an `sni`. With `ssl`, it has the `ssl_preread on` when another server on the address has a name.
+nginx 1.25 or later chooses the server by `sni` on an address with `listen ... ssl`, where the client is taken to speak TLS; no `sni` is a handshake without a server name. Without `ssl` on the address, it does so when the default server of the address has `ssl_preread on`; the `ssl_preread` of the other servers is not read, and `sni` is then the name in the ClientHello that passes through. `ssl_preread` is not evaluated on an address with `ssl`: `not_evaluated` has the `ssl_preread on` of the chosen server when another server on the address has a name.
 
 ### A connection to a `mail` server
 

@@ -1,0 +1,151 @@
+conf = '''
+events { }
+stream {
+    server {
+        listen 8080;
+        server_name a.example;
+        return exact;
+    }
+    server {
+        listen 8080 default_server;
+        server_name d.example;
+        ssl_preread on;
+        return default;
+    }
+    server {
+        listen 8080;
+        server_name ~^r\d+\.test$ ~^b\.;
+        return regex;
+    }
+    server {
+        listen 8080;
+        server_name *.example "www.*";
+        return wildcard;
+    }
+    server {
+        listen 8081;
+        server_name e.example;
+        return first;
+    }
+    server {
+        listen 8081;
+        server_name f.example;
+        ssl_preread on;
+        return second;
+    }
+    server {
+        listen 8082;
+        server_name g.example;
+        ssl_preread on;
+        return prereading;
+    }
+    server {
+        listen 8082;
+        server_name h.example;
+        ssl_preread off;
+        return named;
+    }
+}
+'''
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8080
+preread = true
+sni = "a.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8080
+preread = true
+sni = "A.Example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8080
+preread = true
+sni = "d.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8080
+preread = true
+sni = "b.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8080
+preread = true
+sni = "www.other"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8080
+preread = true
+sni = "r1.test"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8080
+preread = true
+sni = "b.test"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8080
+preread = true
+sni = "other.test"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8080
+preread = true
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8081
+preread = true
+sni = "f.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8081
+preread = true
+sni = "e.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8081
+preread = true
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8082
+preread = true
+sni = "h.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8082
+preread = true
+sni = "a.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8082
+preread = true

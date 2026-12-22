@@ -896,12 +896,8 @@ fn stream_not_evaluated(servers: &[StreamRead], c: &ChosenStream<'_>, to: &Conne
     let mut out = Vec::new();
     if nginx_version::since("1.25") && !to.udp {
         let ssl = servers.iter().any(|s| s.server.ssl_listen.contains(c.on));
-        let preread = c.server.level.preread;
-        let named = || servers.iter().filter(|s| !core::ptr::eq(*s, c.server) && !s.names.is_empty() && stream_listen(s, to).contains(c.on));
-        if to.sni.is_some() && !ssl && preread {
-            out.extend(named().map(|s| Setting { name: "server_name", value: s.names.iter().map(explain::name).collect::<Vec<_>>().join(" "), at: Some(s.at.clone()) }));
-        }
-        if ssl && preread && named().next().is_some() { out.extend(written("ssl_preread")) }
+        let named = || servers.iter().any(|s| !core::ptr::eq(s, c.server) && !s.names.is_empty() && stream_listen(s, to).contains(c.on));
+        if ssl && c.server.level.preread && named() { out.extend(written("ssl_preread")) }
     }
     out.extend(written("pass"));
     if stream_text(c.server).is_none() { out.extend(written("return")) }
@@ -1288,20 +1284,20 @@ mod tests {
     }
 
     #[test]
-    fn a_stream_choice_by_sni_is_made_over_tls_and_the_one_by_preread_is_said_not_to_be() {
-        let open = r#""not_evaluated":[{"name":"server_name","value":"b *.c","file":"m","line":4}],"steps":[],"answer":null,"may_differ":true"#;
+    fn a_stream_choice_by_sni_is_made_over_tls_and_by_preread_without_it() {
         let closed = r#""not_evaluated":[],"steps":[],"answer":{"status":null,"text":"a","location":null},"may_differ":false"#;
         let two = |listen: &str, more: &str| format!("server {{ listen 9000{listen}; server_name a; {more} return a; }}\nserver {{ listen 9000; server_name b *.c; return b; }}\nserver {{ listen 9001; server_name d; return d; }}");
         let (sni, none) = (r#""port":9000,"sni":"b""#, r#""port":9000,"sni":null"#);
         let ssl = two(" ssl", "ssl_certificate c; ssl_certificate_key k;");
         let preread = two("", "ssl_preread on;");
         for minor in ["1.25", "1.31"] {
-            assert!(streamed(minor, &preread, sni).contains(open), "{}", streamed(minor, &preread, sni));
-            let b = streamed(minor, &ssl, sni);
-            assert!(b.contains(r#""server":{"file":"m","line":4,"reason":"exact","name":"b","address":"0.0.0.0:9000","default_at":null}"#), "{b}");
-            assert!(b.contains(r#""not_evaluated":[],"steps":[],"answer":{"status":null,"text":"b","location":null},"may_differ":false"#), "{b}");
-            assert!(streamed(minor, &ssl, r#""port":9000,"sni":"x.c""#).contains(r#""reason":"wildcard","name":"*.c""#));
-            for conf in [&ssl, &preread] { assert!(streamed(minor, conf, none).contains(closed), "{}", streamed(minor, conf, none)) }
+            for conf in [&ssl, &preread] {
+                let b = streamed(minor, conf, sni);
+                assert!(b.contains(r#""server":{"file":"m","line":4,"reason":"exact","name":"b","address":"0.0.0.0:9000","default_at":null}"#), "{b}");
+                assert!(b.contains(r#""not_evaluated":[],"steps":[],"answer":{"status":null,"text":"b","location":null},"may_differ":false"#), "{b}");
+                assert!(streamed(minor, conf, r#""port":9000,"sni":"x.c""#).contains(r#""reason":"wildcard","name":"*.c""#));
+                assert!(streamed(minor, conf, none).contains(closed), "{}", streamed(minor, conf, none));
+            }
         }
         assert!(streamed("1.24", "server { listen 9000; ssl_preread on; return a; }", sni).contains(closed));
         let both = two(" ssl", "ssl_certificate c; ssl_certificate_key k; ssl_preread on;");

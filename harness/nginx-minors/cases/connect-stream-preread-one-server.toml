@@ -1,0 +1,40 @@
+conf = '''
+events { }
+stream {
+    server {
+        listen 8080;
+        ssl_preread on;
+        return prereading;
+    }
+    server {
+        listen 8081;
+        return plain;
+    }
+}
+'''
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8080
+preread = true
+sni = "a.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8080
+preread = true
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8081
+preread = true
+sni = "a.example"
+
+[[connect]]
+scheme = "stream"
+address = "172.30.0.10"
+port = 8081
+preread = true

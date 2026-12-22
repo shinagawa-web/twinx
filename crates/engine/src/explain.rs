@@ -49,8 +49,10 @@ pub fn choose_stream<'a>(servers: &'a [StreamRead], to: &Connect) -> Result<Chos
     let marked = servers.iter().find_map(|s| s.server.defaults_at.iter().find(|((a, udp), _)| a == on && *udp == to.udp).map(|(_, at)| (s, Some(at.as_str()))));
     let first = || servers.iter().find(|s| sockets(s).contains(on)).map(|s| (s, None));
     let (default, default_at) = marked.or_else(first).ok_or_else(|| format!("no server listens on {on}"))?;
-    let ssl = !to.udp && crate::nginx_version::since("1.25") && servers.iter().any(|s| s.server.ssl_listen.contains(on));
-    let sni = to.sni.as_deref().filter(|_| ssl).and_then(crate::request::valid_host);
+    let by_name = !to.udp && crate::nginx_version::since("1.25");
+    let ssl = by_name && servers.iter().any(|s| s.server.ssl_listen.contains(on));
+    let preread = by_name && !ssl && default.level.preread;
+    let sni = to.sni.as_deref().filter(|_| ssl || preread).and_then(crate::request::valid_host);
     let on_address = servers.iter().filter(|s| s.server.listen.contains(on)).map(|s| (s, &s.names[..]));
     let found = match &sni {
         Some(sni) => route::name_search(on_address, Some(sni), &Default::default()).map_err(|e| e.0.to_string())?,
@@ -421,6 +423,25 @@ mod tests {
         assert_eq!(by_sni("1.31", &a, 9000, Some("r")), ("t:5".into(), "exact", true));
         for sni in [Some("x"), None] { assert_eq!(by_sni("1.31", &a, 9000, sni), ("t:3".into(), "default_server", true)) }
         assert_eq!(by_sni("1.31", &a, 9001, None), ("t:6".into(), "first", false));
+    }
+
+    #[test]
+    fn a_stream_connection_takes_the_server_named_by_preread_when_the_default_server_prereads() {
+        let text = "stream {\nserver { listen 9000; server_name d; ssl_preread on; return d; }\nserver { listen 9000; server_name a.b; ssl_reject_handshake on; return a; }\nserver { listen 9000; server_name ~^x *.b; return w; }\nserver { listen 9001; server_name e; return e; }\nserver { listen 9001; server_name f; ssl_preread on; return f; }\nserver { listen 9002; server_name g; return g; }\nserver { listen 9002 default_server; server_name h; ssl_preread on; return h; }\n}";
+        for minor in ["1.25", "1.31"] {
+            let a = accepted_at(minor, text);
+            for (port, sni, at, reason) in [
+                (9000, Some("a.b"), "t:4", "exact"), (9000, Some("A.B."), "t:4", "exact"), (9000, Some("c.b"), "t:5", "wildcard"), (9000, Some("xz"), "t:5", "regex"), (9000, Some("d"), "t:3", "exact"),
+                (9000, Some("f"), "t:3", "first"), (9000, Some("a..b"), "t:3", "first"), (9000, Some(""), "t:3", "first"), (9000, None, "t:3", "first"),
+                (9001, Some("f"), "t:6", "first"), (9001, None, "t:6", "first"),
+                (9002, Some("g"), "t:8", "exact"), (9002, Some("z"), "t:9", "default_server"),
+            ] { assert_eq!(by_sni(minor, &a, port, sni), (at.into(), reason, false), "{minor} {port} {sni:?}") }
+        }
+        let a = accepted_at("1.31", "stream {\nssl_preread on;\nserver { listen 9000 udp; server_name d; return d; }\nserver { listen 9000 udp; server_name a; return a; }\n}");
+        let to = Connect { host: "127.0.0.1".into(), port: 9000, unix: None, udp: true, sni: Some("a".into()) };
+        assert_eq!(choose_stream(&a.stream, &to).map(|c| (c.server.at.as_str(), c.server_reason())), Ok(("t:4", "first")));
+        let a = accepted_at("1.24", "stream {\nserver { listen 9000; ssl_preread on; return a; }\n}");
+        assert_eq!(by_sni("1.24", &a, 9000, Some("a")), ("t:3".into(), "first", false));
     }
 
     fn mailed(a: &crate::conf::Accepted, host: &str, port: u16) -> Result<(String, String), String> {

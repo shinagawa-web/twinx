@@ -92,7 +92,7 @@ RLIMIT = re.compile(r"getrlimit\(RLIMIT_NOFILE\): (\d+):")
 NGINX_VERSION = "nginx -V 2>&1; ldd \"$(command -v nginx)\" 2>&1 | grep -i -e pcre -e libc.so; dpkg-query -W libpcre2-8-0 libpcre3 2>&1; getent ahosts localhost 2>&1"
 CASE_KEYS = {"binary", "conf", "connect", "differs", "docroot", "files", "gzip", "mtime", "reason", "request"}
 REQUEST_KEYS = {"method", "path", "host", "headers", "version", "unix", "sni", "differs", "reason"}
-CONNECT_KEYS = {"scheme", "address", "port", "tls", "sni", "differs", "reason"}
+CONNECT_KEYS = {"scheme", "address", "port", "tls", "preread", "sni", "differs", "reason"}
 CONNECT_SCHEMES = {"stream"}
 NETWORK = "twinx-minors"
 SUBNET = "172.30.0.0/24"
@@ -228,10 +228,10 @@ def load(path):
         unknown = set(c) - CONNECT_KEYS
         if unknown or c.get("scheme") not in CONNECT_SCHEMES or not isinstance(c.get("address"), str) or type(c.get("port")) is not int:
             sys.exit(f"{path.name}: a connect needs scheme (one of {sorted(CONNECT_SCHEMES)}), address and port, may have {sorted(CONNECT_KEYS - {'scheme', 'address', 'port'})}; unknown keys {sorted(unknown)}")
-        if not isinstance(c.get("tls", False), bool):
-            sys.exit(f"{path.name}: tls must be true or false")
-        if "sni" in c and not (isinstance(c["sni"], str) and c["sni"] and c.get("tls")):
-            sys.exit(f"{path.name}: sni must be a non-empty server name, on a connect with tls = true")
+        if not isinstance(c.get("tls", False), bool) or not isinstance(c.get("preread", False), bool) or (c.get("tls") and c.get("preread")):
+            sys.exit(f"{path.name}: tls and preread must be true or false, and not both true")
+        if "sni" in c and not (isinstance(c["sni"], str) and c["sni"] and (c.get("tls") or c.get("preread"))):
+            sys.exit(f"{path.name}: sni must be a non-empty server name, on a connect with tls = true or preread = true")
     return data
 
 
@@ -469,11 +469,24 @@ def connect(ip, unix):
     return s
 
 
-def tls(sock, sni):
+def tls_context():
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
-    return context.wrap_socket(sock, server_hostname=sni)
+    return context
+
+
+def tls(sock, sni):
+    return tls_context().wrap_socket(sock, server_hostname=sni)
+
+
+def client_hello(sni):
+    sent = ssl.MemoryBIO()
+    try:
+        tls_context().wrap_bio(ssl.MemoryBIO(), sent, server_hostname=sni).do_handshake()
+    except ssl.SSLWantReadError:
+        pass
+    return sent.read()
 
 
 def send(ip, data, unix=None, sni=None):
@@ -516,9 +529,13 @@ def send_connect(c):
             except ssl.SSLError as e:
                 return handshake_alert(e)
             with secured as s:
+                if c.get("preread"):
+                    s.sendall(client_hello(c.get("sni")))
                 while chunk := s.recv(65536):
                     out += chunk
     except OSError as e:
+        if c.get("preread") and out and isinstance(e, ConnectionResetError):
+            return "body " + out.decode("utf-8", "replace")
         return f"no close ({type(e).__name__}: {e}) after {out[:60]!r}"
     return "body " + out.decode("utf-8", "replace")
 
@@ -614,7 +631,8 @@ def request_label(name, i, r):
 
 
 def connect_label(name, i, c):
-    secured = f" over TLS {'with SNI ' + repr(c['sni']) if 'sni' in c else 'without SNI'}" if c.get("tls") else ""
+    how = " over TLS" if c.get("tls") else " sending a ClientHello" if c.get("preread") else ""
+    secured = f"{how} {'with SNI ' + repr(c['sni']) if 'sni' in c else 'without SNI'}" if how else ""
     return f"{name} connect {i + 1} ({c['scheme']} {c['address']}:{c['port']}{secured})"
 
 
