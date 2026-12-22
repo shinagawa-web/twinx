@@ -83,6 +83,7 @@ export interface HttpRequest {
   files?: string[] | null;
   sni?: string | null;
   resumed_hostname?: string | null;
+  client?: string | null;
 }
 
 export interface StreamRequest {
@@ -92,6 +93,7 @@ export interface StreamRequest {
   unix?: string | null;
   sni?: string | null;
   udp?: boolean;
+  client?: string | null;
 }
 
 export interface MailRequest {
@@ -506,12 +508,12 @@ pub fn read_request(json: &str) -> Result<Request, String> {
     let mut r = Reader { s: json.chars().collect(), i: 0 };
     let (mut scheme, mut host, mut method, mut path, mut port, mut headers, mut bare) = (None, None, None, None, None, Vec::new(), Vec::new());
     let (mut version, mut host_header, mut unix, mut authority, mut files) = (String::from("HTTP/1.1"), true, None, None, None);
-    let (mut sni, mut resumed_hostname, mut udp) = (None, None, None);
+    let (mut sni, mut resumed_hostname, mut udp, mut client) = (None, None, None, None);
     let (mut http_only, mut not_mail) = (None, None);
     let read = r.object(|r, k| {
         let given = r.s.get(r.i..r.i + 4).is_none_or(|v| v != ['n', 'u', 'l', 'l']);
         if given && ["method", "path", "headers", "version", "host_header", "authority", "files", "resumed_hostname"].contains(&k.as_str()) { http_only.get_or_insert(k.clone()); }
-        if given && ["unix", "sni", "udp"].contains(&k.as_str()) { not_mail.get_or_insert(k.clone()); }
+        if given && ["unix", "sni", "udp", "client"].contains(&k.as_str()) { not_mail.get_or_insert(k.clone()); }
         match k.as_str() {
             "scheme" => scheme = Some(r.string()?),
             "host" => host = Some(r.string()?),
@@ -526,8 +528,9 @@ pub fn read_request(json: &str) -> Result<Request, String> {
             "files" if r.null().is_none() => files = Some(r.strings()?),
             "sni" if r.null().is_none() => sni = Some(r.string()?),
             "resumed_hostname" if r.null().is_none() => resumed_hostname = Some(r.string()?),
+            "client" if r.null().is_none() => client = Some(r.string()?),
             "udp" => udp = Some(r.boolean()?),
-            "port" | "headers" | "unix" | "files" | "sni" | "resumed_hostname" => {}
+            "port" | "headers" | "unix" | "files" | "sni" | "resumed_hostname" | "client" => {}
             _ => return None,
         }
         Some(())
@@ -537,11 +540,11 @@ pub fn read_request(json: &str) -> Result<Request, String> {
     if scheme.as_deref() == Some("stream") {
         if let Some(name) = http_only { return Err(format!("\"{name}\" is not allowed in a request with scheme \"stream\"")) }
         let (Some(()), Some(host), Some(port)) = (read, host, port) else {
-            return Err("request with scheme \"stream\" must be an object with scheme, host and port, and perhaps unix, sni and udp".into())
+            return Err("request with scheme \"stream\" must be an object with scheme, host and port, and perhaps unix, sni, udp and client".into())
         };
         if let Some(path) = unix.as_deref().filter(|p| p.is_empty() || p.contains('\0')) { return Err(format!("invalid unix socket path \"{path}\" in the request")) }
         if [&host].into_iter().chain(&sni).any(|s| broken(s)) { return Err("line break in the request".into()) }
-        return Ok(Request::Stream(Connect { host, port, unix, udp: udp.unwrap_or(false), sni }))
+        return Ok(Request::Stream(Connect { client: client_address(client, &unix)?, host, port, unix, udp: udp.unwrap_or(false), sni }))
     }
     if scheme.as_deref() == Some("mail") {
         if let Some(name) = http_only.or(not_mail) { return Err(format!("\"{name}\" is not allowed in a request with scheme \"mail\"")) }
@@ -549,10 +552,10 @@ pub fn read_request(json: &str) -> Result<Request, String> {
             return Err("request with scheme \"mail\" must be an object with scheme, host and port".into())
         };
         if broken(&host) { return Err("line break in the request".into()) }
-        return Ok(Request::Mail(Connect { host, port, unix: None, udp: false, sni: None }))
+        return Ok(Request::Mail(Connect { host, port, unix: None, udp: false, sni: None, client: None }))
     }
     let (Some(()), Some(scheme), Some(host), Some(method), Some(target), None) = (read, scheme, host, method, path, udp) else {
-        return Err("request must be an object with scheme, host, method and path, and perhaps port, unix, headers, version, host_header, authority, files, sni and resumed_hostname".into())
+        return Err("request must be an object with scheme, host, method and path, and perhaps port, unix, headers, version, host_header, authority, files, sni, resumed_hostname and client".into())
     };
     let default = match scheme.as_str() { "http" => 80, "https" => 443, _ => return Err(format!("invalid scheme \"{scheme}\" in the request")) };
     if version == "HTTP/2" { version = "HTTP/2.0".into() }
@@ -567,7 +570,13 @@ pub fn read_request(json: &str) -> Result<Request, String> {
     if let Some(n) = headers.iter().map(|(n, _)| n).chain(&bare).find(|n| n.contains(':')) { return Err(format!("invalid header name \"{n}\" in the request")) }
     let host = if host.parse::<Ipv6Addr>().is_ok() { format!("[{host}]") } else { host };
     let authority = authority.unwrap_or_else(|| port.map_or_else(|| host.clone(), |p: u16| format!("{host}:{p}")));
-    Ok(Request::Http(Ask { method, host, authority, port: port.unwrap_or(default), target, headers, bare, version, host_header, unix, files, sni, resumed_hostname }))
+    Ok(Request::Http(Ask { client: client_address(client, &unix)?, method, host, authority, port: port.unwrap_or(default), target, headers, bare, version, host_header, unix, files, sni, resumed_hostname }))
+}
+
+fn client_address(client: Option<String>, unix: &Option<String>) -> Result<Option<IpAddr>, String> {
+    let Some(client) = client else { return Ok(None) };
+    if unix.is_some() { return Err("\"client\" is not allowed in a request with \"unix\"".into()) }
+    client.parse().map(Some).map_err(|_| format!("invalid client address \"{client}\" in the request"))
 }
 
 struct Reader {
@@ -1563,16 +1572,43 @@ mod tests {
     }
 
     #[test]
+    fn a_client_address_decides_a_geo_of_the_client() {
+        let conf = |more: &str, listen: &str| format!(r#"{{"m":"events {{ }}\nhttp {{\ngeo $g {{ default out; 192.0.2.0/24 in; }}\ngeo $p {{ default out; proxy 192.0.2.0/24; 203.0.113.0/24 forwarded; }}\nserver {{\nlisten {listen}; {more}\nlocation / {{ return 200 \"$remote_addr $g $p\"; }}\n}}\n}}"}}"#);
+        let ask = |more: &str, listen: &str, host: &str, given: &str| explain_json(&conf(more, listen), "m", &format!(r#"{{"scheme":"http","host":"{host}","method":"GET","path":"/"{given}}}"#));
+        let text = |given: &str| ask("", "80", "10.0.0.7", given);
+        assert!(text(r#","client":"192.0.2.7""#).contains(r#""text":"192.0.2.7 in out""#), "{}", text(r#","client":"192.0.2.7""#));
+        assert!(text(r#","client":"198.51.100.1""#).contains(r#""text":"198.51.100.1 out out""#));
+        assert!(text(r#","client":"192.0.2.7","headers":{"X-Forwarded-For":"203.0.113.5"}"#).contains(r#""text":"192.0.2.7 in forwarded""#));
+        let unknown = text("");
+        assert!(!unknown.contains(r#""text":"192"#) && unknown.contains(r#""text":null"#), "{unknown}");
+        for same in [text(r#","client":null"#), text(r#","client":"2001:db8::1""#)] { assert_eq!(same, unknown) }
+        assert!(ask("", "[::]:80", "::1", r#","client":"2001:db8::1""#).contains(r#""text":"2001:db8::1 out out""#));
+        let given = r#","client":"192.0.2.7""#;
+        for more in ["set_real_ip_from 192.0.2.0/24;", "location /x { set_real_ip_from 192.0.2.7; }"] { assert!(ask(more, "80", "10.0.0.7", given).contains(r#""text":null"#), "{more}") }
+        assert!(ask("set_real_ip_from 10.0.0.0/8;", "80", "10.0.0.7", given).contains(r#""text":"192.0.2.7 in out""#));
+        for bad in [r#","client":"a""#, r#","client":"192.0.2.7:80""#, r#","client":"""#] { assert!(text(bad).contains("invalid client address"), "{bad}") }
+        assert!(text(r#","client":"192.0.2.7","unix":"/s""#).contains(r#"\"client\" is not allowed in a request with \"unix\""#));
+    }
+
+    #[test]
+    fn a_client_address_gives_the_text_of_a_stream_return() {
+        let given = |client: &str| streamed("1.31", "geo $g { default out; 192.0.2.0/24 in; }\nserver { listen 9000; return \"$remote_addr $g\"; }", &format!(r#""port":9000,"client":"{client}""#));
+        assert!(given("192.0.2.7").contains(r#""answer":{"status":null,"text":"192.0.2.7 in","location":null},"may_differ":false"#), "{}", given("192.0.2.7"));
+        assert!(given("198.51.100.1").contains(r#""text":"198.51.100.1 out""#));
+        assert!(explain_json(r#"{"m":""}"#, "m", r#"{"scheme":"mail","host":"a","port":25,"client":"192.0.2.7"}"#).contains("is not allowed in a request with scheme"));
+    }
+
+    #[test]
     fn the_request_type_names_every_key_read() {
         let types = include_str!("lib.rs");
         let start = types.find("export interface HttpRequest {").unwrap();
         let block = &types[start..start + types[start..].find("\n}").unwrap()];
-        for key in ["scheme", "host", "port", "unix", "method", "path", "headers", "version", "host_header", "authority", "files", "sni", "resumed_hostname"] {
+        for key in ["scheme", "host", "port", "unix", "method", "path", "headers", "version", "host_header", "authority", "files", "sni", "resumed_hostname", "client"] {
             assert!(block.contains(&format!("\n  {key}")), "{key}");
         }
         let start = types.find("export interface StreamRequest {").unwrap();
         let block = &types[start..start + types[start..].find("\n}").unwrap()];
-        for key in ["scheme", "host", "port", "unix", "sni", "udp"] {
+        for key in ["scheme", "host", "port", "unix", "sni", "udp", "client"] {
             assert!(block.contains(&format!("\n  {key}")), "{key}");
         }
         let start = types.find("export interface MailRequest {").unwrap();

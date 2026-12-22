@@ -1,3 +1,5 @@
+use core::net::IpAddr;
+
 use crate::addr::Socket;
 use crate::conf::stream::StreamLevel;
 use crate::piece::Piece;
@@ -7,6 +9,7 @@ pub struct Connection<'a, G> {
     pub maps: &'a Maps<G>,
     pub level: &'a StreamLevel,
     pub local: Option<&'a Socket>,
+    pub client: Option<IpAddr>,
     pub udp: bool,
 }
 
@@ -53,8 +56,10 @@ impl<G> Connection<'_, G> {
             return self.eval(value, &captures, evaluating)
         }
         let (_, source, geo) = self.maps.1.iter().rfind(|g| g.0 == name)?;
-        let key = self.eval(source.as_deref()?, &[], evaluating)?;
-        Some(geo.lookup(crate::geo::addr(&key)))
+        Some(geo.lookup(match source {
+            Some(source) => crate::geo::addr(&self.eval(source, &[], evaluating)?),
+            None => crate::geo::mapped(self.client?),
+        }))
     }
 
     fn builtin(&self, name: &str) -> Option<String> {
@@ -62,6 +67,8 @@ impl<G> Connection<'_, G> {
             "protocol" => if self.udp { "UDP" } else { "TCP" }.into(),
             "nginx_version" => crate::nginx_version::chosen().tag.trim_start_matches("release-").into(),
             "server_name" => Some(&self.level.server_name).filter(|n| !n.contains(|c: char| c.is_ascii_uppercase() || "~$*".contains(c)))?.clone(),
+            "remote_addr" => self.client?.to_string(),
+            "binary_remote_addr" => crate::vars::text(&crate::geo::octets(self.client?)),
             "server_addr" => match self.local? { Socket::Inet(a) => a.ip().to_string(), unix @ Socket::Unix(_) => unix.to_string() },
             "server_port" => match self.local? { Socket::Inet(a) => a.port().to_string(), Socket::Unix(_) => String::new() },
             _ => return None,
@@ -75,7 +82,7 @@ mod tests {
     use crate::nginx_version::{NginxVersion, with};
 
     fn to(host: &str, port: u16) -> Connect {
-        Connect { host: host.into(), port, unix: None, udp: false, sni: None }
+        Connect { host: host.into(), port, unix: None, udp: false, sni: None, client: None }
     }
 
     fn text_at(minor: &str, stream: &str, to: &Connect) -> Option<String> {
@@ -157,6 +164,30 @@ mod tests {
         }
         assert_eq!(returned("map $protocol $m { UDP $remote_port; default a; }", "$m"), some("a"));
         assert_eq!(text_at("1.31", "map $protocol $m { default a; }\nserver { listen 9000; set $m b; return $m; }", &to("10.0.0.7", 9000)), None);
+    }
+
+    #[test]
+    fn a_given_client_address_is_known_unless_the_server_may_replace_it() {
+        let from = |ip: &str, host: &str, stream: &str| text_at("1.31", stream, &Connect { client: Some(ip.parse().unwrap()), ..to(host, 9000) });
+        let tables = "geo $g { default none; 192.0.2.0/24 near; 2001:db8::/32 six; }\ngeo $r { ranges; default none; 192.0.2.0-192.0.2.9 a; }\nmap $remote_addr $m { 192.0.2.7 me; default other; }";
+        let shown = |ip: &str, more: &str| from(ip, "10.0.0.7", &format!("{tables}\nserver {{ listen 9000; {more} return \"$remote_addr $g $r $m\"; }}"));
+        assert_eq!(shown("192.0.2.7", ""), some("192.0.2.7 near a me"));
+        assert_eq!(shown("192.0.2.10", ""), some("192.0.2.10 near none other"));
+        assert_eq!(shown("198.51.100.1", ""), some("198.51.100.1 none none other"));
+        assert_eq!(shown("192.0.2.7", "set_real_ip_from 192.0.2.0/24;"), None);
+        assert_eq!(shown("192.0.2.7", "set_real_ip_from 10.0.0.0/8;"), some("192.0.2.7 near a me"));
+        assert_eq!(shown("2001:db8::1", ""), None);
+        assert_eq!(from("2001:db8::1", "[::1]", &format!("{tables}\nserver {{ listen [::]:9000; return \"$remote_addr $g $r\"; }}")), some("2001:db8::1 six none"));
+        assert_eq!(from("65.66.67.200", "10.0.0.7", "server { listen 9000; return $binary_remote_addr; }"), some(&crate::vars::text(&[65, 66, 67, 200])));
+    }
+
+    #[test]
+    fn a_pass_keeps_the_client_address() {
+        let to = Connect { client: Some([192, 0, 2, 7].into()), ..to("10.0.0.7", 9000) };
+        let passed = |first: &str, second: &str| text_at("1.31", &format!("server {{ listen 9000; {first} pass 127.0.0.1:9001; }}\nserver {{ listen 9001; {second} return $remote_addr; }}"), &to);
+        assert_eq!(passed("", ""), some("192.0.2.7"));
+        assert_eq!(passed("set_real_ip_from 192.0.2.7;", ""), None);
+        assert_eq!(passed("", "set_real_ip_from 192.0.2.7;"), None);
     }
 
     #[test]

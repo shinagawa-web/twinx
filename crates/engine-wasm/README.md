@@ -87,6 +87,8 @@ The location is the last one the request reaches after rewrites and internal red
 
 The request can carry `files`, the list of every file and directory on the server, a directory with `/` at its end. With it, a missing file is answered with 404, and a directory without an index file and without `autoindex on` with 403, and `error_page` applies to both. Without it, or where an access rule or `gzip_static`, `mp4` or `flv` may decide, `status` in `answer` is `null`.
 
+`client` is the address the request comes from, an IPv4 or IPv6 address without a port, not allowed with `unix`. With it `$remote_addr`, `$binary_remote_addr` and a `geo` without a source variable are known; without it they are not. They stay unknown when a `set_real_ip_from` of the server or one of its locations holds the address, as nginx may then replace it, and when the address is not of the same family as the address the request comes in on, or that one is a host name.
+
 ### A connection to a `stream` server
 
 With the scheme `stream`, `explain` says which server of the `stream` block takes a connection.
@@ -95,7 +97,7 @@ With the scheme `stream`, `explain` says which server of the `stream` block take
 const answer = explain(files, "nginx.conf", { scheme: "stream", host: "127.0.0.1", port: 9000 });
 ```
 
-`host` is the address connected to, and `port` is required. `unix` (the path of a socket, in place of `host` and `port`), `udp` (`true` for a UDP listener) and `sni` are optional. `method`, `path`, `headers`, `version`, `host_header`, `authority`, `files` and `resumed_hostname` are an error.
+`host` is the address connected to, and `port` is required. `unix` (the path of a socket, in place of `host` and `port`), `udp` (`true` for a UDP listener), `sni` and `client` (the address the connection comes from, as for a request) are optional. `method`, `path`, `headers`, `version`, `host_header`, `authority`, `files` and `resumed_hostname` are an error.
 
 The answer has the same fields. `location` and `status` are `null`, and:
 
@@ -108,7 +110,7 @@ The answer has the same fields. `location` and `status` are `null`, and:
 | `steps` | for each `pass` followed, `pass ADDRESS` and then `stream server FILE:LINE`, `http default server FILE:LINE` (the `Host` header or `sni` may choose another server of that address) or `mail server FILE:LINE`; when nginx closes the connection instead, its reason: `port not found for "ADDRESS"`, `cannot pass udp connection`, `cannot pass connection with preread data` (`ssl_preread on` with `listen ... ssl`) or `stream pass cycle` (after 10 passes). As in nginx, a `pass` reaches a `mail` server only at the address its `listen` has, not through a wildcard |
 | `answer` | the text of a `return`, with the values of its variables, of the server the last `pass` reaches, in `text`; an empty `text` when nginx closes the connection at a `pass`; or `null` when there is none or something is in `not_evaluated` |
 
-The variables known in a `return` are `$server_addr` and `$server_port` (from the address connected to, or the one a `pass` names), `$protocol`, `$server_name` and `$nginx_version`, and a `map`, `geo` or `split_clients` of these. The address of the client is not in the request, so `$remote_addr` is not known, nor a `geo` without a source variable.
+The variables known in a `return` are `$server_addr` and `$server_port` (from the address connected to, or the one a `pass` names), `$protocol`, `$server_name` and `$nginx_version`, and a `map`, `geo` or `split_clients` of these. `$remote_addr`, `$binary_remote_addr` and a `geo` without a source variable are known when the request has `client`, unless a `set_real_ip_from` of a server the connection goes through holds it.
 
 nginx 1.25 or later chooses the server by `sni` on an address with `listen ... ssl`, where the client is taken to speak TLS; no `sni` is a handshake without a server name. Without `ssl` on the address, it does so when the default server of the address has `ssl_preread on`; the `ssl_preread` of the other servers is not read, and `sni` is then the name in the ClientHello that passes through. `ssl_preread` is not evaluated on an address with `ssl`: `not_evaluated` has the `ssl_preread on` of the chosen server when another server on the address has a name.
 
@@ -120,7 +122,7 @@ With the scheme `mail`, `explain` says which server of the `mail` block takes a 
 const answer = explain(files, "nginx.conf", { scheme: "mail", host: "127.0.0.1", port: 143 });
 ```
 
-`host` is the address connected to, and `port` is required. Every other field of a request is an error, `unix`, `udp` and `sni` too: the server is chosen by the address alone.
+`host` is the address connected to, and `port` is required. Every other field of a request is an error, `unix`, `udp`, `sni` and `client` too: the server is chosen by the address alone.
 
 The answer has the same fields. `location`, `status` and `answer` are `null`, `not_evaluated` is empty, and:
 

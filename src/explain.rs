@@ -332,8 +332,8 @@ fn host_port(address: &str) -> Option<(String, u16)> {
 pub fn answer(accepted: &Accepted, asked: &Asked) -> Result<Vec<String>, String> {
     match asked {
         Asked::Http(ask) => explain(accepted, ask),
-        Asked::Stream { host, port, sni } => stream_lines(accepted, &Connect { host: host.clone(), port: *port, unix: None, udp: false, sni: sni.clone() }),
-        Asked::Mail { host, port } => mail_lines(accepted, &Connect { host: host.clone(), port: *port, unix: None, udp: false, sni: None }),
+        Asked::Stream { host, port, sni } => stream_lines(accepted, &Connect { host: host.clone(), port: *port, unix: None, udp: false, sni: sni.clone(), client: None }),
+        Asked::Mail { host, port } => mail_lines(accepted, &Connect { host: host.clone(), port: *port, unix: None, udp: false, sni: None, client: None }),
     }
 }
 
@@ -395,7 +395,7 @@ pub fn explain(Accepted { config, passes, .. }: &Accepted, ask: &Ask) -> Result<
     };
     let sni = ask.sni.clone().filter(|_| tls);
     let sent = twinx_engine::explain::Ask {
-        method: ask.method.clone(), host: host.into(), authority: authority.into(), port, target, headers: ask.headers.clone(), bare: Vec::new(), version: ask.version.into(), host_header: true, unix: ask.unix.clone(), files: None, sni: sni.clone(), resumed_hostname: None,
+        method: ask.method.clone(), host: host.into(), authority: authority.into(), port, target, headers: ask.headers.clone(), bare: Vec::new(), version: ask.version.into(), host_header: true, unix: ask.unix.clone(), files: None, sni: sni.clone(), resumed_hostname: None, client: None,
     };
     if let Some(alert) = twinx_engine::explain::handshake(config, &sent)? { return Ok(vec![format!("handshake {alert}")]) }
     let refused = |status: u16| format!("the request is answered with status {status}");
