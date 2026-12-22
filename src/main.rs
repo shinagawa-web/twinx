@@ -226,7 +226,7 @@ fn load_unguarded(a: &Args) -> Result<(conf::Config, Vec<(PathBuf, Vec<u8>)>), S
     let refused = |main: &[config::Directive], error: String| twinx_engine::check::refusal_noting(main, nginx_directives::Context::Main, Some((&host::Os, &a.prefix)), &mut Vec::new()).unwrap_or(error);
     let (globals, error) = config::read_parameter(&a.globals, dir, &disk::Disk);
     if let Some(e) = error { return Err(refused(&globals.directives, e)) }
-    let text = std::fs::read(&file).map_err(|e| conf::command_line_error(&globals.directives, &a.prefix, &host::Os).unwrap_or_else(|| format!("open() \"{}\" failed ({e})", file.display())))?;
+    let text = std::fs::read(&file).map_err(|e| conf::command_line_error(&globals.directives, &a.prefix, &host::Os).unwrap_or_else(|| if e.kind() == std::io::ErrorKind::IsADirectory { unread_main(&file, &e) } else { format!("open() \"{}\" failed ({e})", file.display()) }))?;
     #[cfg(test)]
     if text.starts_with(b"#panic") {
         let _held = (cache::holding(), ocsp::holding(), shm::holding(), tls::holding());
@@ -837,7 +837,11 @@ fn nginx(given: &str) -> Result<&'static NginxVersion, String> {
 }
 
 fn read_main(file: &Path) -> Result<Vec<u8>, String> {
-    std::fs::read(file).map_err(|e| spool::failed("open()", file, &e))
+    std::fs::read(file).map_err(|e| unread_main(file, &e))
+}
+
+fn unread_main(file: &Path, e: &std::io::Error) -> String {
+    spool::failed(if e.kind() == std::io::ErrorKind::IsADirectory { "pread()" } else { "open()" }, file, e)
 }
 
 fn warnings(report: &report::Report) -> Vec<String> {
@@ -1413,6 +1417,33 @@ mod tests {
             assert_eq!([status(&[]), status(&["--offline"])], [i32::from(missing.is_some()), 0], "{text}");
         }
         assert_eq!((std::fs::read_dir(&dir).unwrap().count(), std::fs::read_dir(dir.join("logs")).unwrap().count()), (2, 0));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_directory_in_place_of_the_main_file_or_an_include_is_refused_at_the_read() {
+        let dir = std::env::temp_dir().join(format!("twinx-read-directory-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("d")).unwrap();
+        let (file, p) = (dir.join("n.conf"), dir.to_str().unwrap());
+        let failed = format!("pread() \"{p}/d\" failed (21: Is a directory)");
+        let load = |conf: &str, g: &str| load_unguarded(&args(&strings(&["-p", p, "-c", conf, "-g", g])).unwrap()).err();
+        assert_eq!([read_main(&dir.join("d")).err(), load("d", "")], [Some(failed.clone()), Some(failed.clone())]);
+        assert_eq!(load("d", "nosuch;").as_deref(), Some("unknown directive \"nosuch\" in command line"));
+        assert_eq!(read_main(&dir.join("none")), Err(format!("open() \"{p}/none\" failed (2: No such file or directory)")));
+        for (text, want) in [
+            ("events { }\ninclude d;\n", failed.clone()),
+            ("events { }\nhttp {\nserver {\ninclude d;\n}\n}\n", failed.clone()),
+            ("events { }\nhttp {\ngeo $g {\ninclude d;\n}\n}\n", failed.clone()),
+            ("events { }\nhttp {\ninclude [d];\n}\n", failed.clone()),
+            ("events { }\nnosuch;\ninclude d;\n", format!("unknown directive \"nosuch\" in {p}/n.conf:2")),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            let host = host::Prefixed(host::Os, disk::Prefixed(p.into()));
+            for report in [report::check(text.as_bytes(), &file, &host.1, &host), conf::check_loading(text.as_bytes(), &file, &host.1, &host)] {
+                assert_eq!((report.error.map(|e| e.to_string()), report.refused), (Some(want.clone()), true), "{text}");
+            }
+            assert_eq!(load("n.conf", ""), Some(want), "{text}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
