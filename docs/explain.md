@@ -1,6 +1,6 @@
 # twinx explain
 
-`twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...] [-s NAME] [--http VERSION] [--unix PATH] [-g DIRECTIVES] [--nginx VERSION]` says where a request would go: which server and location take it, where `proxy_pass` sends it, with which URI and request headers, and which response headers `add_header` adds. It reads the configuration the way `twinx check` does, with no side effects, and picks the server and location with the same code twinx serves with, so it gives no second answer of its own. Like `twinx check`, it is in twinx since v0.7.0 ([installing](../README.md#installing)), and `twinx explain -h` prints the formats below.
+`twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...] [-s NAME] [--http VERSION] [--unix PATH] [-g DIRECTIVES] [--nginx VERSION] [-p PREFIX]` says where a request would go: which server and location take it, where `proxy_pass` sends it, with which URI and request headers, and which response headers `add_header` adds. It reads the configuration the way `twinx check` does, with no side effects, and picks the server and location with the same code twinx serves with, so it gives no second answer of its own. Like `twinx check`, it is in twinx since v0.7.0 ([installing](../README.md#installing)), and `twinx explain -h` prints the formats below.
 
 ## Options of a request
 
@@ -10,6 +10,7 @@
 - `--unix PATH`: the request comes in on `listen unix:PATH`; the port of `<URL>` is then not used to choose the address. It cannot be given with `--http 3`.
 - `-g DIRECTIVES`: global directives read before the configuration file, as `nginx -g` takes them. `stream` and `mail` take it too.
 - `--nginx VERSION`: the nginx version to answer for, from 1.18 to 1.31, such as `1.24`, as in [`twinx check`](check.md#another-nginx-version). `stream` and `mail` take it too.
+- `-p PREFIX`: the prefix a relative `load_module` is resolved against, `/etc/nginx` by default, as in [`twinx check`](check.md#another-prefix). `stream` and `mail` take it too.
 
 The files `try_files` asks about, and the index files of a directory it finds, are looked up on the machine `twinx explain` runs on. Without `try_files`, the `file` lines name each index file nginx tries, whether it is there or not.
 
@@ -36,7 +37,7 @@ A value is the one for this request. `unevaluated` marks one explain cannot know
 
 ## Stream and mail connections
 
-`twinx explain <config> stream|mail HOST:PORT [-s NAME] [-g DIRECTIVES] [--nginx VERSION]` says which server of the `stream` or `mail` block takes a TCP connection to `HOST:PORT`, with the code the engine's WASM `explain` uses. The address is chosen as for a request. `-s NAME`, for `stream` only, is the server name the client sends in its TLS ClientHello: it chooses the server on an address with `listen ... ssl`, or where the default server of the address has `ssl_preread on`. For this `stream.conf`:
+`twinx explain <config> stream|mail HOST:PORT [-s NAME] [-g DIRECTIVES] [--nginx VERSION] [-p PREFIX]` says which server of the `stream` or `mail` block takes a TCP connection to `HOST:PORT`, with the code the engine's WASM `explain` uses. The address is chosen as for a request. `-s NAME`, for `stream` only, is the server name the client sends in its TLS ClientHello: it chooses the server on an address with `listen ... ssl`, or where the default server of the address has `ssl_preread on`. For this `stream.conf`:
 
 ```
 events { }
