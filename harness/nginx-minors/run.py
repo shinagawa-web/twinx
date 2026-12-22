@@ -481,7 +481,7 @@ def send(ip, data, unix=None, sni=None):
         plain = connect(ip, unix)
         secured = plain if sni is None else tls(plain, sni)
     except ssl.SSLError as e:
-        return f"handshake alert {(e.reason or '').removeprefix('TLSV1_').removeprefix('SSLV3_ALERT_').lower()}"
+        return handshake_alert(e)
     with secured as s:
         s.sendall(data)
         out = b""
@@ -503,11 +503,19 @@ def send(ip, data, unix=None, sni=None):
     return f"status {status}"
 
 
+def handshake_alert(e):
+    return f"handshake alert {(e.reason or '').removeprefix('TLSV1_').removeprefix('SSLV3_ALERT_').lower()}"
+
+
 def send_connect(c):
     out = b""
     try:
         with socket.create_connection((c["address"], c["port"]), timeout=3) as plain:
-            with tls(plain, c.get("sni")) if c.get("tls") else plain as s:
+            try:
+                secured = tls(plain, c.get("sni")) if c.get("tls") else plain
+            except ssl.SSLError as e:
+                return handshake_alert(e)
+            with secured as s:
                 while chunk := s.recv(65536):
                     out += chunk
     except OSError as e:

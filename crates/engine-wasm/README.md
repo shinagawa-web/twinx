@@ -98,12 +98,13 @@ The answer has the same fields. `location` and `status` are `null`, and:
 
 | Field | Holds |
 |---|---|
-| `server` | the `default_server` of the address, or else its first server; `reason` is `default_server` or `first`, and `name` is `null` |
+| `handshake` | `"unrecognized_name"` when the chosen server has `ssl_reject_handshake on` on an address with `listen ... ssl`; `server` is then `null` |
+| `server` | the server chosen by `sni`, with `reason` `exact`, `wildcard` or `regex` and the `name` that matched; or else the `default_server` of the address, or its first server, with `reason` `default_server` or `first` and `name` `null` |
 | `settings` | each `listen`, `ssl_preread`, and `proxy_pass`, `pass` or `return`, as written |
 | `not_evaluated` | `pass`, a `return` with a variable, and what is listed below |
 | `answer` | the text of a `return` without a variable in `text`, or `null` when there is none or something is in `not_evaluated` |
 
-The server is not yet chosen by name. Where nginx 1.25 or later could choose another server by `sni` (on an address with `listen ... ssl`, or with `ssl_preread on` in the server), `not_evaluated` has a `server_name` with the names of each other server on that address, at the place of that server. On an address with `listen ... ssl` it also has an `ssl_reject_handshake on` of the server, at the place of the server, and an `ssl_preread on` when another server on the address has a name.
+nginx 1.25 or later chooses the server by `sni` on an address with `listen ... ssl`, where the client is taken to speak TLS; no `sni` is a handshake without a server name. The choice by `ssl_preread` is not made yet: with `ssl_preread on` in the server and no `ssl` on the address, `not_evaluated` has a `server_name` with the names of each other server on that address, at the place of that server, when there is an `sni`. With `ssl`, it has the `ssl_preread on` when another server on the address has a name.
 
 ## Limits
 
