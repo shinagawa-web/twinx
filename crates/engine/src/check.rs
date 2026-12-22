@@ -328,7 +328,7 @@ fn plain_listens(server: &Directive) -> Option<Vec<PlainListen<'_>>> {
         let (first, rest) = l.args.split_first()?;
         if !rest.iter().all(|a| ["ssl", "http2", "proxy_protocol"].contains(&a.as_str())) { return None }
         let (host, port) = first.rsplit_once(':').unwrap_or(("*", first));
-        let host = match host { "*" => "0.0.0.0".to_string(), _ => host.parse::<std::net::Ipv4Addr>().ok().map(|a| a.to_string()).filter(|a| a == host)? };
+        let host = match host { "*" => "0.0.0.0".to_string(), _ => host.parse::<core::net::Ipv4Addr>().ok().map(|a| a.to_string()).filter(|a| a == host)? };
         let port = port.parse::<u16>().ok().filter(|p| *p > 0 && p.to_string() == port)?;
         Some(PlainListen { host, port, ssl: rest.iter().any(|a| a == "ssl"), at: &l.at })
     }).collect::<Option<_>>()?;
@@ -459,7 +459,7 @@ fn default_listen(args: &[String]) -> Option<String> {
     if !rest.iter().any(|a| a == "default_server" || a == "default") { return None }
     if !rest.iter().all(|a| ["default_server", "default", "ssl", "http2", "proxy_protocol"].contains(&a.as_str())) { return None }
     let (host, port) = first.rsplit_once(':').unwrap_or(("*", first));
-    let host = match host { "*" => "0.0.0.0".to_string(), _ => host.parse::<std::net::Ipv4Addr>().ok().map(|a| a.to_string()).filter(|a| a == host)? };
+    let host = match host { "*" => "0.0.0.0".to_string(), _ => host.parse::<core::net::Ipv4Addr>().ok().map(|a| a.to_string()).filter(|a| a == host)? };
     let port = port.parse::<u16>().ok().filter(|p| *p > 0 && p.to_string() == port)?;
     Some(format!("{host}:{port}"))
 }

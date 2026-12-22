@@ -61,8 +61,8 @@ mod tests {
         fn hostname(&self) -> Option<String> { self.0.map(Into::into) }
         fn user(&self, _: &str) -> std::io::Result<u32> { Err(std::io::ErrorKind::Unsupported.into()) }
         fn group(&self, _: &str) -> std::io::Result<u32> { Err(std::io::ErrorKind::Unsupported.into()) }
-        fn resolve(&self, _: &str, _: u16) -> std::io::Result<Vec<std::net::SocketAddr>> { Err(std::io::ErrorKind::Unsupported.into()) }
-        fn addrinfo(&self, _: &str) -> Vec<std::net::IpAddr> { Vec::new() }
+        fn resolve(&self, _: &str, _: u16) -> std::io::Result<Vec<core::net::SocketAddr>> { Err(std::io::ErrorKind::Unsupported.into()) }
+        fn addrinfo(&self, _: &str) -> Vec<core::net::IpAddr> { Vec::new() }
         fn trial_map(&self, _: u64) -> Result<Box<dyn core::any::Any>, String> { Ok(Box::new(())) }
         fn files(&self) -> &dyn crate::config::Files { unreachable!() }
     }

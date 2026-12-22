@@ -109,6 +109,8 @@ for (const [what, text] of Object.entries(deep)) {
   explain(text, `explain ${what}`, root);
 }
 let files = { [main]: "events { }\ninclude nginx.conf;\n" };
+assert.equal(engine.check(files, main).error.message, '"events" directive is duplicate');
+files = { [main]: "include nginx.conf;\n" };
 assert.match(engine.check(files, main).error.message, /Too many open files/);
 files = Object.fromEntries(Array.from({ length: 60 }, (_, i) => [i ? `/t/f${i}` : main, i < 59 ? `include f${i + 1};\n`.repeat(2) : "a;"]));
 assert.match(engine.check(files, main).error.message, /is too large to be read here/);

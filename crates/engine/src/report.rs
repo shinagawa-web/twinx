@@ -798,8 +798,8 @@ pub(crate) mod tests {
         fn hostname(&self) -> Option<String> { Literals.hostname() }
         fn user(&self, name: &str) -> std::io::Result<u32> { Literals.user(name) }
         fn group(&self, name: &str) -> std::io::Result<u32> { Literals.group(name) }
-        fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> { Literals.resolve(host, port) }
-        fn addrinfo(&self, name: &str) -> Vec<std::net::IpAddr> { Literals.addrinfo(name) }
+        fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<core::net::SocketAddr>> { Literals.resolve(host, port) }
+        fn addrinfo(&self, name: &str) -> Vec<core::net::IpAddr> { Literals.addrinfo(name) }
         fn trial_map(&self, size: u64) -> Result<Box<dyn core::any::Any>, String> { Literals.trial_map(size) }
         fn files(&self) -> &dyn Files { self.0 }
     }
@@ -858,8 +858,8 @@ pub(crate) mod tests {
         fn hostname(&self) -> Option<String> { Literals.hostname() }
         fn user(&self, name: &str) -> std::io::Result<u32> { Literals.user(name) }
         fn group(&self, name: &str) -> std::io::Result<u32> { Literals.group(name) }
-        fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> { Literals.resolve(host, port) }
-        fn addrinfo(&self, name: &str) -> Vec<std::net::IpAddr> { Literals.addrinfo(name) }
+        fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<core::net::SocketAddr>> { Literals.resolve(host, port) }
+        fn addrinfo(&self, name: &str) -> Vec<core::net::IpAddr> { Literals.addrinfo(name) }
         fn trial_map(&self, size: u64) -> Result<Box<dyn core::any::Any>, String> { Literals.trial_map(size) }
         fn files(&self) -> &dyn Files { self.0 }
     }
@@ -900,8 +900,8 @@ pub(crate) mod tests {
         fn hostname(&self) -> Option<String> { Literals.hostname() }
         fn user(&self, name: &str) -> std::io::Result<u32> { Literals.user(name) }
         fn group(&self, name: &str) -> std::io::Result<u32> { Literals.group(name) }
-        fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> { Literals.resolve(host, port) }
-        fn addrinfo(&self, name: &str) -> Vec<std::net::IpAddr> { Literals.addrinfo(name) }
+        fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<core::net::SocketAddr>> { Literals.resolve(host, port) }
+        fn addrinfo(&self, name: &str) -> Vec<core::net::IpAddr> { Literals.addrinfo(name) }
         fn trial_map(&self, size: u64) -> Result<Box<dyn core::any::Any>, String> { Literals.trial_map(size) }
         fn files(&self) -> &dyn Files { self.0 }
     }
