@@ -854,9 +854,8 @@ fn answer(error: Option<&Said>, notes: &[Note], handshake: Option<&str>, status:
 const UNFOLLOWED: &str = "\"steps\":[],\"answer\":null";
 
 fn followed_json(c: &mut Chosen<'_>) -> String {
-    if let Some(to) = c.slash_location() { return format!("\"steps\":[],\"answer\":{{\"status\":301,\"text\":null,\"location\":{}}}", quote(&to)) }
     if c.location.is_some_and(|l| error_page_for(&l.level.error_page, 404, true).is_some()) { c.status = None }
-    if c.adds_slash || c.status.is_some() { return UNFOLLOWED.into() }
+    if c.status.is_some() { return UNFOLLOWED.into() }
     let server = c.server;
     let f = follow::follow(server, &mut c.asked, &Default::default());
     let name = |i: Option<usize>| i.map_or("none".to_string(), |i| server.locations[i].path.clone());
@@ -864,6 +863,7 @@ fn followed_json(c: &mut Chosen<'_>) -> String {
     if let Some(&Step::Location(last)) = f.steps.iter().rev().find(|s| matches!(s, Step::Location(_))) {
         c.location = last.map(|i| &server.locations[i]);
         c.level = f.level;
+        c.adds_slash = f.adds_slash;
     }
     let text = |s: Option<String>| s.map_or("null".into(), |s| quote(&s));
     let (status, body, location) = match f.answer {
@@ -1179,7 +1179,12 @@ mod tests {
         assert!(ask("/r?z=1").contains(r#""answer":{"status":301,"text":null,"location":"/s?z=1"}"#));
         let slash = format!("{{\"m\":{}}}", quote("events { }\nhttp {\nserver {\nlisten 80;\nlocation \"/p q/\" {\nproxy_pass http://127.0.0.1:81;\n}\n}\n}\n"));
         let p = explain_json(&slash, "m", r#"{"scheme":"http","host":"a","method":"GET","path":"/p%20q?k=v"}"#);
-        assert!(p.contains(r#""steps":[],"answer":{"status":301,"text":null,"location":"/p%20q/?k=v"}"#), "{p}");
+        assert!(p.contains(r#""adds_slash":true}"#) && p.contains(r#""steps":["location /p q/","adds slash status=301 /p%20q/?k=v"],"answer":{"status":301,"text":null,"location":"/p%20q/?k=v"}"#), "{p}");
+        let moved = format!("{{\"m\":{}}}", quote("events { }\nhttp {\nserver {\nlisten 80;\nrewrite ^/o$ /p;\nrewrite ^/a$ /n;\nlocation /p/ {\nproxy_pass http://127.0.0.1:81;\n}\nlocation /a/ {\nproxy_pass http://127.0.0.1:81;\n}\nlocation /n {\nreturn 200 n;\n}\n}\n}\n"));
+        let at = |path: &str| explain_json(&moved, "m", &format!(r#"{{"scheme":"http","host":"a","method":"GET","path":"{path}"}}"#));
+        let (o, a) = (at("/o"), at("/a"));
+        assert!(o.contains(r#""line":7,"reason":"prefix","args":["/p/"],"adds_slash":true}"#) && o.contains(r#""answer":{"status":301,"text":null,"location":"/p/"}"#), "{o}");
+        assert!(a.contains(r#""args":["/n"],"adds_slash":false}"#) && a.contains(r#""answer":{"status":200,"text":"n","location":null}"#), "{a}");
         let i = ask("/i/");
         assert!(i.contains(r#""status":404,"#) && i.contains(r#""steps":[],"answer":null"#), "{i}");
         let server_script = format!("{{\"m\":{}}}", quote("events { }\nhttp {\nserver {\nlisten 80;\nset $x 1;\nrewrite ^/o(.*)$ /n$1;\nlocation /n {\nreturn 200 n$uri$x;\n}\n}\n}\n"));

@@ -12,23 +12,36 @@ pub const URI_CHANGES: usize = 11;
 
 pub type Captures = Vec<(String, Vec<u8>)>;
 
-pub fn located<K: Kind>(server: &ServerOf<K>, uri: &str, steps: &Steps) -> Result<(Option<usize>, Option<Captures>), Failed> {
-    let (_, found, regex, failed) = route::search(server, uri, steps);
+pub struct Located {
+    pub found: Option<usize>,
+    pub captures: Option<Captures>,
+    pub adds_slash: bool,
+}
+
+pub fn located<K: Kind>(server: &ServerOf<K>, uri: &str, steps: &Steps) -> Result<Located, Failed> {
+    let ((_, _, adds_slash), found, regex, failed) = route::search(server, uri, steps);
     if let Some(failed) = failed { return Err(failed) }
-    let Some((i, spans)) = regex else { return Ok((found, None)) };
-    let Match::Regex(re) = &server.locations[i].kind else { return Ok((found, None)) };
+    let plain = Located { found, captures: None, adds_slash };
+    let Some((i, spans)) = regex else { return Ok(plain) };
+    let Match::Regex(re) = &server.locations[i].kind else { return Ok(plain) };
     let subject = crate::vars::bytes(uri);
-    let Some(caps) = re.found(&subject, spans) else { return Ok((found, None)) };
+    let Some(caps) = re.found(&subject, spans) else { return Ok(plain) };
     let at = |i: usize| caps.get(i).to_vec();
     let mut captures: Captures = (0..caps.count()).map(|i| (i.to_string(), at(i))).collect();
     captures.extend(re.names().enumerate().filter_map(|(i, name)| Some((name?.to_string(), at(i)))));
-    Ok((found, Some(captures)))
+    Ok(Located { captures: Some(captures), ..plain })
 }
 
-pub fn relocated<K: Kind>(server: &ServerOf<K>, env: &mut impl Env, steps: &Steps) -> Result<Option<usize>, Failed> {
-    let (found, captures) = located(server, &env.uri(), steps)?;
+pub fn relocated<K: Kind>(server: &ServerOf<K>, env: &mut impl Env, steps: &Steps) -> Result<(Option<usize>, bool), Failed> {
+    let Located { found, captures, adds_slash } = located(server, &env.uri(), steps)?;
     if let Some(captures) = captures { env.set_captures(captures) }
-    Ok(found)
+    Ok((found, adds_slash))
+}
+
+fn slash_location(name: &str, args: &str) -> String {
+    let plain = |c: u8| c > 0x20 && c < 0x7f && !b"\"#%<>?\\^`{|}".contains(&c);
+    let path = if crate::nginx_version::since("1.21") { name.bytes().map(|c| if plain(c) { (c as char).to_string() } else { format!("%{c:02X}") }).collect() } else { name.to_string() };
+    if args.len() > 1 { format!("{path}{args}") } else { path }
 }
 
 #[derive(Debug, PartialEq)]
@@ -51,6 +64,7 @@ pub struct Followed<'l, K: Kind> {
     pub answer: Answer<'l>,
     pub status: Option<u16>,
     pub location: Option<String>,
+    pub adds_slash: bool,
 }
 
 pub struct Going {
@@ -73,7 +87,7 @@ impl Default for Going {
 
 impl<'l, K: Kind> Followed<'l, K> {
     fn new(server: &'l ServerOf<K>) -> Self {
-        Followed { steps: Vec::new(), level: &server.level, answer: Answer::Status(500), status: None, location: None }
+        Followed { steps: Vec::new(), level: &server.level, answer: Answer::Status(500), status: None, location: None, adds_slash: false }
     }
 }
 
@@ -158,8 +172,8 @@ fn renamed<K: Kind>(server: &ServerOf<K>, env: &mut impl Env, out: &mut Followed
 
 fn search<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, steps: &Steps, out: &mut Followed<'l, K>, going: &mut Going) {
     loop {
-        let found = match going.named.take() {
-            Some(i) => Some(i),
+        let (found, adds_slash) = match going.named.take() {
+            Some(i) => (Some(i), false),
             None => match relocated(server, env, steps) {
                 Ok(found) => found,
                 Err(failed) => {
@@ -171,6 +185,7 @@ fn search<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, s
             },
         };
         out.steps.push(Step::Location(found));
+        out.adds_slash = false;
         out.level = found.map_or(&server.level, |i| &server.locations[i].level);
         env.enter(out.level);
         if out.level.internal && !env.internal() {
@@ -178,7 +193,7 @@ fn search<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, s
             out.answer = Answer::Status(404);
             return
         }
-        if found.is_none() { out.answer = Answer::Location(None); return }
+        let Some(at) = found else { out.answer = Answer::Location(None); return };
         let mut limited = None;
         (going.tried, going.limited) = (false, false);
         if let Some((_, _, w)) = &out.level.limit_except {
@@ -192,6 +207,12 @@ fn search<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, s
                 out.level = limited;
                 env.enter(limited);
             }
+        }
+        if adds_slash {
+            let to = slash_location(&server.locations[at].path, &env.args());
+            out.steps.push(Step::Said(format!("adds slash status=301 {to}")));
+            (out.answer, out.adds_slash) = (Answer::Redirect(301, to), true);
+            return
         }
         let mut s = Script::new(out.level, true);
         let stop = run(env, &out.level.script, &mut s, steps);
@@ -441,6 +462,33 @@ mod tests {
     fn a_location_without_a_script_is_the_answer() {
         let (answer, steps, _) = followed("location /a/ { } location / { }", "/a/x");
         assert_eq!((answer.as_str(), steps), ("location /a/", vec!["location /a/".to_string()]));
+    }
+
+    #[test]
+    fn a_slash_is_added_to_the_location_found_after_the_rewrites() {
+        let server = "rewrite ^/old$ /new; rewrite ^/args$ /new?b=2; rewrite ^/app$ /open; location /new/ { proxy_pass http://127.0.0.1:81; rewrite ^ /x; } location /app/ { proxy_pass http://127.0.0.1:81; } location /in/ { rewrite ^/in/(.*)$ /$1 last; } location / { return 200 $uri; }";
+        let (answer, steps, _) = followed(server, "/old?a=1");
+        assert_eq!(answer, "redirect 301 /new/?a=1");
+        assert_eq!(steps, ["rewrite t:3 /old -> /new?a=1 (no flag)", "location /new/", "adds slash status=301 /new/?a=1"]);
+        assert_eq!(followed(server, "/args?a=1").0, "redirect 301 /new/?b=2&a=1");
+        assert_eq!(followed(server, "/app").0, "return 200 /open");
+        assert_eq!(followed(server, "/in/new").0, "redirect 301 /new/");
+        assert_eq!(followed(server, "/new?").0, "redirect 301 /new/");
+    }
+
+    #[test]
+    fn a_slash_is_added_after_the_internal_check_and_before_an_error_page() {
+        let server = "rewrite ^/o$ /i; location /i/ { internal; proxy_pass http://127.0.0.1:81; } location /e/ { error_page 301 =200 /page; proxy_pass http://127.0.0.1:81; } location /page { return 200 page; }";
+        assert_eq!(followed(server, "/i").0, "status 404");
+        assert_eq!(followed(server, "/o").0, "redirect 301 /i/");
+        assert_eq!(followed(server, "/e").0, "return 200 page as 200 to /e/");
+    }
+
+    #[test]
+    fn the_slash_redirect_names_the_location_escaped_from_1_21() {
+        let at = |minor: &str, target: &str| crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find(minor).unwrap()), || followed("rewrite ^/o$ \"/a b<c>\"; location \"/a b<c>/\" { proxy_pass http://127.0.0.1:81; }", target).0);
+        assert_eq!(at("1.20", "/o"), "redirect 301 /a b<c>/");
+        assert_eq!(at("1.21", "/o?x=1"), "redirect 301 /a%20b%3Cc%3E/?x=1");
     }
 
     #[test]
