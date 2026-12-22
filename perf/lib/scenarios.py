@@ -431,8 +431,8 @@ SCENARIOS = [
         # Long enough to show what grows.
         {"feature": "growth", "name": "return, a new connection per request, for 40 s", "path": "/return", "close": True,
          "seconds": 40, "rounds": 1, "server": RETURN, "expect": {**OK, "connection": "close"}},
-        {"feature": "growth", "name": "HTTP/2, 32 streams on each of 8 connections, for 40 s", "tool": "h2load",
-         "connections": 8, "streams": 32, "path": "/return", "listen": "ssl", "seconds": 40, "rounds": 1,
+        {"feature": "growth", "name": "HTTP/2, 32 streams on each of 8 connections, for 90 s, traced", "tool": "h2load",
+         "connections": 8, "streams": 32, "path": "/return", "listen": "ssl", "seconds": 90, "traced": True, "rounds": 1,
          "server": H2 + RETURN, "expect": OK2},
     ),
     *group("memory",

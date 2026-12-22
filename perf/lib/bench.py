@@ -572,6 +572,85 @@ def reloading(server, q, seconds, load_cpu):
     return r
 
 
+def traced_memory(server):
+    for pid in server.children():
+        try:
+            maps = []
+            for line in open(f"/proc/{pid}/smaps"):
+                f = line.split()
+                if re.match(r"^[0-9a-f]+-[0-9a-f]+$", f[0]):
+                    maps.append({"range": f[0], "perm": f[1], "name": " ".join(f[5:])})
+                elif f[0] in ("Size:", "Rss:"):
+                    maps[-1][f[0]] = int(f[1])
+            maps.sort(key=lambda m: -m["Rss:"])
+            print(f"TRACE {server.name} pid {pid} largest mappings (size KiB, rss KiB, name):",
+                  [(m["Size:"], m["Rss:"], m["name"]) for m in maps[:20]], flush=True)
+            if server.name != "twinx":
+                continue
+            found, before, after = 0, {}, {}
+            with open(f"/proc/{pid}/mem", "rb", 0) as mem:
+                for m in maps:
+                    if not m["perm"].startswith("rw") or m["name"] not in ("", "[heap]"):
+                        continue
+                    at, end = (int(x, 16) for x in m["range"].split("-"))
+                    while at < end:
+                        mem.seek(at)
+                        data = mem.read(min(end - at, 16 << 20))
+                        if not data:
+                            break
+                        at += len(data)
+                        for hit in re.finditer(rb"\0\0\0\0\x10\0", data):
+                            i = hit.start()
+                            found += 1
+                            for where, k in ((before, i - 4), (after, i + 8)):
+                                if 0 <= k <= len(data) - 4:
+                                    v = int.from_bytes(data[k:k + 4], "little")
+                                    if v & 1 and v < 1 << 26:
+                                        where[v] = where.get(v, 0) + 1
+            for label, d in (("key before", before), ("key after", after)):
+                print(f"TRACE {server.name} parent 0 weight 16 found {found}, {label}: odd ids {sum(d.values())}, "
+                      f"distinct {len(d)}, highest {sorted(d)[-3:]}, "
+                      f"ids by times found {sorted(statistics.multimode(d.values()))}, "
+                      f"found 8 times or more {sum(c >= 8 for c in d.values())}", flush=True)
+        except Exception as e:
+            print(f"TRACE {server.name} pid {pid}: {e!r}", flush=True)
+
+
+def traced(server, q, seconds, load_cpu):
+    def say(what):
+        print(f"TRACE {server.name} {what}: rss {server.usage()[0] / 1024:.1f} MB", flush=True)
+
+    result = None
+    for name, length, hold in (("first", seconds, True), ("second", 20, False)):
+        say(f"{name} load, before")
+        cmd = ["taskset", "-c", cpu_list(load_cpu), "h2load", "-t", str(max(1, min(len(load_cpu), q["connections"]))),
+               "-c", str(q["connections"]), "-m", str(q["streams"]), "-D", str(length), url(server.port, q)]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        began = time.monotonic()
+        while time.monotonic() - began < length - 3:
+            time.sleep(5 if name == "first" else 4)
+            say(f"{name} load, {time.monotonic() - began:.0f} s")
+        if hold:
+            proc.send_signal(signal.SIGSTOP)
+            time.sleep(2)
+            say("client stopped, connections open")
+            traced_memory(server)
+            say("client stopped, connections open, after reading")
+            proc.send_signal(signal.SIGCONT)
+        out = proc.communicate(timeout=60)[0]
+        for wait in (0.5, 1.5, 3, 5):
+            time.sleep(wait)
+            say(f"{name} load, closed, +{wait} s")
+        if hold:
+            traced_memory(server)
+        lines = [l for l in out.splitlines() if l.startswith(("finished", "requests:", "status codes"))]
+        print(f"TRACE {server.name} {name} h2load:", lines, flush=True)
+        counts = re.search(r"(\d+) done", out)
+        result = result or {"requests": int(counts[1]) if counts else 0, "rps": 0.0, "mb_per_s": 0.0,
+                            "socket_errors": 0, "bad_status": 0}
+    return result
+
+
 def held(port, q, seconds, load_cpu):
     """What perf/lib/clients.py does with connections held open."""
     spec = {k: q[k] for k in ("client", "count", "path", "tls", "h2") if k in q}
@@ -906,6 +985,8 @@ def main():
         wanted_seconds = seconds if args.quick else q.get("seconds", seconds)
 
         def run(s):
+            if q.get("traced"):
+                return traced(s, q, wanted_seconds, load_cpu)
             if q.get("reload"):
                 return reloading(s, q, wanted_seconds, load_cpu)
             if q["kind"] == "load":
