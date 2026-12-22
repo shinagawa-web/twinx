@@ -94,7 +94,7 @@ impl Builder<'_> {
         }
         if bad_variable.is_none() && missing_ca.is_none() && (!l.ssl_certificate.is_empty() || l.ssl_reject_handshake) {
             if l.ssl_ocsp.is_some() && l.ssl_verify_client == 3 { return Err("\"ssl_ocsp\" is incompatible with \"ssl_verify_client optional_no_ca\"".into()) }
-            if let Some(url) = l.ssl_ocsp_responder.as_ref().filter(|u| l.ssl_ocsp.is_some() && !u.starts_with("http://")) { return Err(format!("invalid URL prefix in OCSP responder \"{url}\" in resolver")) }
+            if let Some(e) = l.ssl_ocsp.and_then(|_| ssl::ocsp_responder_error(l.ssl_ocsp_responder.as_deref(), self.host)) { return Err(e) }
         }
         let client_ca = l.ssl_client_certificate.as_ref().filter(|_| l.ssl_verify_client > 0);
         let trust: Vec<&Path> = [l.ssl_trusted_certificate.as_ref(), client_ca].into_iter().flatten().map(PathBuf::as_path).collect();

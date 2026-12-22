@@ -513,10 +513,14 @@ fn ocsp_responder(der: &[u8]) -> Option<Option<String>> {
 }
 
 pub fn responder_error(url: &str, host: &dyn crate::host::Host) -> Option<String> {
+    responder_fault(url, host).map(|e| format!("{e} in the certificate"))
+}
+
+pub fn responder_fault(url: &str, host: &dyn crate::host::Host) -> Option<String> {
     let rest = url.get(..7).filter(|p| p.eq_ignore_ascii_case("http://")).map(|_| &url[7..]).filter(|r| !r.is_empty());
-    let Some(rest) = rest else { return Some(format!("invalid URL prefix in OCSP responder \"{url}\" in the certificate")) };
+    let Some(rest) = rest else { return Some(format!("invalid URL prefix in OCSP responder \"{url}\"")) };
     let error = crate::addr::unix_error(rest, true).or_else(|| crate::addr::url_error(rest, true, false)).or_else(|| not_found(rest, host).then_some("host not found"));
-    error.map(|e| format!("{e} in OCSP responder \"{rest}\" in the certificate"))
+    error.map(|e| format!("{e} in OCSP responder \"{rest}\""))
 }
 
 fn not_found(rest: &str, host: &dyn crate::host::Host) -> bool {

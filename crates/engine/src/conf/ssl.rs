@@ -136,11 +136,17 @@ pub fn cert_cache_params(name: &str, args: &[String]) -> Result<Option<[u64; 3]>
     Ok(Some([max, inactive, valid]))
 }
 
-pub fn ocsp_zone(value: &str) -> Result<Option<(String, u64)>, String> {
+pub fn ocsp_zone(value: &str, page_size: u64) -> Result<Option<(String, u64)>, String> {
     if value == "off" { return Ok(None) }
-    let zone = value.strip_prefix("shared:").and_then(|z| z.rsplit_once(':')).filter(|(name, n)| !name.is_empty() && size(n).is_ok());
-    let (name, n) = zone.ok_or_else(|| format!("invalid value \"{value}\""))?;
-    Ok(Some((name.to_string(), size(n)?)))
+    let zone = value.strip_prefix("shared:").and_then(|z| z.split_once(':')).filter(|(name, _)| !name.is_empty());
+    let (name, n) = zone.and_then(|(name, n)| Some((name, size(n).ok()?))).ok_or_else(|| format!("invalid OCSP cache \"{value}\""))?;
+    if n < 8 * page_size { return Err(format!("OCSP cache \"{value}\" is too small")) }
+    Ok(Some((name.to_string(), n)))
+}
+
+pub fn ocsp_responder_error(url: Option<&str>, host: &dyn crate::host::Host) -> Option<String> {
+    let error = crate::tls_keys::responder_fault(url.filter(|u| !u.is_empty())?, host)?;
+    Some(format!("{error} in \"ssl_ocsp_responder\""))
 }
 
 pub fn listens_on_a_name(block: &[Directive]) -> bool {
@@ -310,7 +316,7 @@ impl Builder<'_> {
             "ssl_stapling_verify" => level.ssl_stapling_verify = flag(d).map_err(at)?,
             "ssl_stapling_file" => level.ssl_stapling_file = Some(self.path(&d.args[0])),
             "ssl_ocsp_cache" => {
-                let zone = ocsp_zone(&d.args[0]).map_err(at)?;
+                let zone = ocsp_zone(&d.args[0], self.host.page_size()).map_err(at)?;
                 if let Some((name, size)) = zone.clone() {
                     let load = Load::OcspZone { name, size, at: d.at.clone() };
                     self.journal.push(journal::Event::Load(journal::Phase::Directive, journal::Load::Tls(load)));
@@ -384,6 +390,64 @@ macro_rules! ssl_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($re
 #[cfg(test)]
 mod tests {
     use crate::nginx_version::VERSIONS;
+
+    fn ocsp_error(minor: &str, block: &str, outer: &str, inner: &str) -> Option<String> {
+        let tls = "ssl_certificate a.crt; ssl_certificate_key a.key; ssl_client_certificate a.crt; ssl_verify_client on;";
+        let text = format!("events {{ }}\n{block} {{\n{outer}\nserver {{\nlisten 8443 ssl; {tls}\n{inner}\nreturn 200;\n}}\n}}\n");
+        crate::report::tests::checked_at(minor, &text).error.map(|e| e.to_string())
+    }
+
+    fn ocsp_blocks() -> impl Iterator<Item = (&'static str, &'static str)> {
+        let stream = |v: &&'static crate::nginx_version::NginxVersion| crate::nginx_version::with(Some(v), || crate::nginx_version::since("1.27"));
+        let http = VERSIONS.iter().filter(|v| v.minor != "1.18").map(|v| (v.minor, "http"));
+        http.chain(VERSIONS.iter().filter(stream).map(|v| (v.minor, "stream")))
+    }
+
+    #[test]
+    fn a_bad_ocsp_cache_is_refused_where_it_stands() {
+        for (minor, block) in ocsp_blocks() {
+            for (value, expected) in [
+                ("shared:ocsp:1k", Some("OCSP cache \"shared:ocsp:1k\" is too small")),
+                ("shared:ocsp:32767", Some("OCSP cache \"shared:ocsp:32767\" is too small")),
+                ("shared:ocsp:32k", None),
+                ("off", None),
+                ("ocsp:1m", Some("invalid OCSP cache \"ocsp:1m\"")),
+                ("shared:", Some("invalid OCSP cache \"shared:\"")),
+                ("shared:ocsp", Some("invalid OCSP cache \"shared:ocsp\"")),
+                ("shared:ocsp:", Some("invalid OCSP cache \"shared:ocsp:\"")),
+                ("shared::1m", Some("invalid OCSP cache \"shared::1m\"")),
+                ("shared:ocsp:x", Some("invalid OCSP cache \"shared:ocsp:x\"")),
+                ("shared:a:b:1m", Some("invalid OCSP cache \"shared:a:b:1m\"")),
+                ("builtin", Some("invalid OCSP cache \"builtin\"")),
+            ] {
+                let line = format!("ssl_ocsp_cache {value};");
+                let at = |n: u32| expected.map(|e| format!("{e} in /c/t.conf:{n}"));
+                assert_eq!(ocsp_error(minor, block, &line, ""), at(3), "{minor} {block} {value}");
+                assert_eq!(ocsp_error(minor, block, "", &line), at(6), "{minor} {block} {value}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_bad_ocsp_responder_is_refused_without_a_line_when_ocsp_is_on() {
+        for (minor, block) in ocsp_blocks() {
+            for (url, expected) in [
+                ("https://127.0.0.1/", Some("invalid URL prefix in OCSP responder \"https://127.0.0.1/\"")),
+                ("http://", Some("invalid URL prefix in OCSP responder \"http://\"")),
+                ("http://127.0.0.1:99999/", Some("invalid port in OCSP responder \"127.0.0.1:99999/\"")),
+                ("http://127.0.0.1:0/", Some("invalid port in OCSP responder \"127.0.0.1:0/\"")),
+                ("http:///x", Some("no host in OCSP responder \"/x\"")),
+                ("HTTP://127.0.0.1:8082/", None),
+                ("\"\"", None),
+            ] {
+                let expected = expected.map(|e| format!("{e} in \"ssl_ocsp_responder\""));
+                let line = format!("ssl_ocsp_responder {url};");
+                assert_eq!(ocsp_error(minor, block, &line, "ssl_ocsp on;"), expected, "{minor} {block} {url}");
+                assert_eq!(ocsp_error(minor, block, "ssl_ocsp on;", &line), expected, "{minor} {block} {url}");
+                assert_eq!(ocsp_error(minor, block, "", &line), None, "{minor} {block} {url}");
+            }
+        }
+    }
 
     fn error(minor: &str, http: &str) -> Option<String> {
         crate::report::tests::checked_at(minor, &format!("events {{ }}\nhttp {{\n{http}\n}}\n")).error.map(|e| e.to_string())

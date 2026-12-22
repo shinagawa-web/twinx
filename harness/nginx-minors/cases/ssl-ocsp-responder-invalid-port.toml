@@ -1,0 +1,14 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /certs/cert.pem;
+        ssl_certificate_key /certs/key.pem;
+        ssl_client_certificate /certs/cert.pem;
+        ssl_verify_client on;
+        ssl_ocsp on;
+        ssl_ocsp_responder http://127.0.0.1:99999/;
+    }
+}
+'''

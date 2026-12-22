@@ -467,10 +467,10 @@ pub struct StreamLogs {
     pub access: Vec<super::log::AccessPlain<Vec<crate::piece::Piece>>>,
 }
 
-fn stream_tls_conflict(tls: &StreamTls) -> Option<(ssl::Conflict, String)> {
+fn stream_tls_conflict(tls: &StreamTls, host: &dyn Host) -> Option<(ssl::Conflict, String)> {
     if let Some(e) = ssl::verify_client_missing_ca(tls.verify, tls.client_certificate.is_some(), tls.trusted_certificate.is_some()) { return Some((ssl::Conflict::Verify, e.into())) }
     if tls.ocsp.is_some() && tls.verify == 3 { return Some((ssl::Conflict::Ocsp, "\"ssl_ocsp\" is incompatible with \"ssl_verify_client optional_no_ca\"".into())) }
-    if let Some(url) = tls.ocsp_responder.as_ref().filter(|u| tls.ocsp.is_some() && !u.starts_with("http://")) { return Some((ssl::Conflict::Ocsp, format!("invalid URL prefix in OCSP responder \"{url}\" in resolver"))) }
+    if let Some(e) = tls.ocsp.and_then(|_| ssl::ocsp_responder_error(tls.ocsp_responder.as_deref(), host)) { return Some((ssl::Conflict::Ocsp, e)) }
     (tls.stapling.0 && tls.compress).then(|| (ssl::Conflict::Stapling, "\"ssl_stapling\" is incompatible with \"ssl_certificate_compression\"".into()))
 }
 
@@ -818,7 +818,7 @@ impl Builder<'_> {
                     None => self.stream_tls(ssl::Load::StreamCiphers { list: list.clone(), protocols: level.tls.protocols, at: at.clone() }),
                 }
             }
-            let conflict = stream_tls_conflict(&level.tls).filter(|_| used);
+            let conflict = stream_tls_conflict(&level.tls, self.host).filter(|_| used);
             let reads_files = used && self.analysis && !self.loading && !self.host.files().complete();
             let given = |name: &str| inner.iter().rfind(|e| e.name == name).or_else(|| block.iter().rfind(|e| e.name == name)).map_or(d.at.as_str(), |e| e.at.as_str()).to_string();
             let mut files = Vec::new();
@@ -1056,7 +1056,7 @@ impl Builder<'_> {
                 "ssl_ocsp" => p.tls.ocsp = crate::units::word(&d.args[0], &[("off", None), ("on", Some(false)), ("leaf", Some(true))]).map_err(at)?,
                 "ssl_ocsp_responder" => p.tls.ocsp_responder = Some(d.args[0].clone()),
                 "ssl_ocsp_cache" => {
-                    let zone = ssl::ocsp_zone(&d.args[0]).map_err(at)?;
+                    let zone = ssl::ocsp_zone(&d.args[0], self.host.page_size()).map_err(at)?;
                     if let Some((name, size)) = zone.clone() {
                         let load = ssl::Load::OcspZone { name, size, at: d.at.clone() };
                         self.journal.push(journal::Event::Load(journal::Phase::Directive, journal::Load::Tls(load)));

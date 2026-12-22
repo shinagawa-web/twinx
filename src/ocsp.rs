@@ -105,7 +105,7 @@ fn status(ocsp: &Ocsp, cert: &X509Certificate, issuer: &X509Certificate) -> Opti
     let (id, now) = (cert_id(cert, issuer), chrono::Utc::now().timestamp());
     let zone = ocsp.cache.as_deref().and_then(Zone::find);
     if let Some(status) = zone.and_then(|z| z.lookup(&id, now)) { return Some(status) }
-    let url = ocsp.responder.clone().or_else(|| responder(cert))?;
+    let url = ocsp.responder.clone().filter(|u| !u.is_empty()).or_else(|| responder(cert))?;
     let (status, next) = verify(&fetch(&url, &request(&id))?, &id, issuer, now, true)?;
     if let Some(z) = zone { z.store(&id, status, next.unwrap_or(now + 3600), now) }
     Some(status)
