@@ -35,8 +35,6 @@ host = "example.com"
 [[request]]
 path = "/x?beta=1"
 host = "example.com"
-differs = ["1.31"]
-reason = "explain does not evaluate predicate variables and takes every predicate location as not matching"
 
 [[request]]
 path = "/n/x?beta=1"

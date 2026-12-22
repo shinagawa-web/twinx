@@ -78,9 +78,9 @@ const answer = explain(files, "nginx.conf", { scheme: "http", host: "example.com
 | `notes` | as in `check` |
 | `status` | the status of the answer when the request is refused before a server is chosen, such as 400; or `null` |
 | `server` | `file` and `line`; `reason`: `exact`, `wildcard` or `regex` for the kind of server name that matched, `default_server` or `first` when none did; `name`: the name that matched, or `null`; `address`: the address the request comes in on, or `null` when it is a host name; `default_at`: the place of `listen ... default_server` when that is the reason |
-| `location` | `file`, `line` and `args` as written; `reason`: `exact` (`=`), `prefix`, `prefix_no_regex` (`^~`) or `regex`; `adds_slash`: `true` when the request is answered with a redirect to the URI with a slash at its end; `null` when no location matches |
+| `location` | `file`, `line` and `args` as written; `reason`: `exact` (`=`), `prefix`, `prefix_no_regex` (`^~`), `regex` or `predicate` (a variable, from nginx 1.31); `adds_slash`: `true` when the request is answered with a redirect to the URI with a slash at its end; `null` when no location matches |
 | `settings` | `root` or `alias`, `index`, `try_files`, `limit_except`, `add_header`, `add_trailer` and the proxy, gRPC and FastCGI settings for which reading keeps the place, each with `name`, `value` as written, `file` and `line`; a default has no place |
-| `not_evaluated` | each `rewrite`, `if`, `return`, `try_files` and `index` that may change the outcome, in the form of `settings` |
+| `not_evaluated` | each `rewrite`, `if`, `return`, `try_files` and `index` that may change the outcome, and each `location` with a variable whose value `explain` cannot know, taken as not matching, in the form of `settings` |
 | `may_differ` | `true` when the final server or location may be another one: something is in `not_evaluated`, an `include` was not read, or a server listens on a host name |
 
 The location is the last one the request reaches after rewrites and internal redirects. `explain` follows `error_page` to a URI, a named location or a URL, more than once only with `recursive_error_pages on`, and does not check the size of the request.

@@ -874,6 +874,7 @@ fn followed_json(c: &mut Chosen<'_>) -> String {
         c.level = f.level;
         c.adds_slash = f.adds_slash;
     }
+    c.predicates = f.predicates.unknown.iter().map(|&i| &server.locations[i]).collect();
     let text = |s: Option<String>| s.map_or("null".into(), |s| quote(&s));
     let (status, body, location) = match f.answer {
         Answer::Location(_) => (None, None, None),

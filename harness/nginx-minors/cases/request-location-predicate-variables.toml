@@ -1,0 +1,101 @@
+conf = '''
+events { }
+http {
+    map $uri $kept {
+        /kept 1;
+    }
+    map $uri $fresh {
+        volatile;
+        /fresh 1;
+    }
+    server {
+        listen 8080;
+        server_name example.com;
+        set $chosen 0;
+        if ($arg_set) {
+            set $chosen 1;
+        }
+        location / {
+            return 200 "root";
+        }
+        location ~ ^/r/(?<part>.*)$ {
+            return 200 "regex";
+            location $arg_in {
+                return 200 "in";
+            }
+            location $part {
+                return 200 "capture";
+            }
+        }
+        location $http_x_beta {
+            return 200 "header";
+        }
+        location $cookie_beta {
+            return 200 "cookie";
+        }
+        location $chosen {
+            return 200 "set";
+        }
+        location $kept {
+            rewrite ^/kept$ /elsewhere last;
+            return 200 "kept";
+        }
+        location $fresh {
+            rewrite ^/fresh$ /elsewhere last;
+            return 200 "fresh";
+        }
+    }
+}
+'''
+
+[[request]]
+path = "/x"
+host = "example.com"
+
+[[request]]
+path = "/x"
+host = "example.com"
+headers = { X-Beta = "1" }
+
+[[request]]
+path = "/x"
+host = "example.com"
+headers = { X-Beta = "0" }
+
+[[request]]
+path = "/x"
+host = "example.com"
+headers = { X-Beta = "00" }
+
+[[request]]
+path = "/x"
+host = "example.com"
+headers = { Cookie = "a=1; beta=yes" }
+
+[[request]]
+path = "/x?set=1"
+host = "example.com"
+
+[[request]]
+path = "/r/"
+host = "example.com"
+
+[[request]]
+path = "/r/0"
+host = "example.com"
+
+[[request]]
+path = "/r/v"
+host = "example.com"
+
+[[request]]
+path = "/r/v?in=1"
+host = "example.com"
+
+[[request]]
+path = "/kept"
+host = "example.com"
+
+[[request]]
+path = "/fresh"
+host = "example.com"
