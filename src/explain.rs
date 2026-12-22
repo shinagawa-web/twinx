@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 
-use crate::conf::{Fallback, LevelMethods, Match};
-use crate::http::Pass;
+use crate::conf::LevelMethods;
+use crate::http::{Pass, Run};
 use crate::vars::{Part, Render, Sent, Var};
 use twinx_engine::addr::Socket;
 use twinx_engine::conf::{Accepted, ReadConfig, ReadLevel, ReadLocation, ReadServer};
 use twinx_engine::conf::kind::Plain;
-use twinx_engine::follow::{self, Answer, Followed, Going, Step};
+use twinx_engine::follow::{self, Answer, Step};
 use twinx_engine::script::{At, Env, Value, Values};
 use twinx_engine::pass::PlainPass;
 use twinx_engine::route;
@@ -235,57 +235,25 @@ pub fn explain(Accepted { config, passes, .. }: &Accepted, ask: &Ask) -> Result<
     let mut lines = vec![server_line(server)];
     lines.extend(default_line(config, on, r.host.as_deref()));
     lines.push(location_line(server, location));
-    let mut to = std::borrow::Cow::Owned(r);
-    let mut going = Going::default();
-    let mut followed = scripts(server, &mut to, &mut going);
-    let mut steps = std::mem::take(&mut followed.steps);
-    if !going.server_moved && let Some(first) = steps.iter().position(|s| matches!(s, Step::Location(_))) { steps.remove(first); }
-    let (mut location, mut ended, mut tried);
-    loop {
-        lines.extend(steps.into_iter().map(|s| match s { Step::Location(found) => location_line(server, found), Step::Said(line) => line }));
-        (location, ended, tried) = match followed.answer {
-            Answer::Location(found) => (found.map(|i| &server.locations[i]), false, false),
-            _ => (None, true, false),
-        };
-        let lv = followed.level;
-        let Some(tf) = location.and(lv.try_files.as_deref()) else { break };
-        if access_line(lv).is_some_and(|a| a.ends_with("status=403")) { break }
-        if !crate::http::try_files_dir(lv, &to).is_dir() {
-            lines.push(format!("try_files {} unevaluated {}", tf.at, tf.written));
-            break
-        }
-        tried = true;
-        let head = format!("try_files {} {} ->", tf.at, tf.written);
-        let target = if let Some((name, path)) = crate::http::tried_file(tf, lv, &to) {
-            lines.push(format!("{head} {name} (file {})", path.display()));
-            to.to_mut().uri = name;
-            let passed = lv.proxy_id.is_some() || lv.skipped_here("fastcgi_pass").next().is_some();
-            match crate::http::index_target(lv, &to, &path).filter(|_| to.uri.ends_with('/') && !passed) {
-                Some(target) => { lines.push(format!("index -> {target}")); target }
-                None => break,
-            }
-        } else {
-            match &tf.fallback {
-                Fallback::Status(code) => { lines.push(format!("{head} ={code} (fallback)")); ended = true; break }
-                Fallback::Uri(t) => { let target = crate::http::try_files_name(t, &to); lines.push(format!("{head} {target} (fallback)")); target }
-            }
-        };
-        let named = server.locations.iter().position(|l| matches!(l.kind, Match::Named) && l.path == target);
-        if !going.redirected(named) { lines.push("rewrite cycles status=500".into()); ended = true; break }
-        to.set_internal();
-        if named.is_none() { to.to_mut().redirect(target.split('?').next().unwrap_or_default().to_string(), target.clone()) }
-        followed = scripts(server, &mut to, &mut going);
-        steps = std::mem::take(&mut followed.steps);
-    }
+    let mut to: std::borrow::Cow<'_, crate::vars::Request> = std::borrow::Cow::Owned(r);
+    let shared = to.shared.clone();
+    let (mut followed, going) = follow::explained(server, &mut Explained(crate::http::Scope { to: &mut to, level: &server.level, now: crate::vars::Now::default() }), &shared.steps);
+    if !going.server_moved && let Some(first) = followed.steps.iter().position(|s| matches!(s, Step::Location(_))) { followed.steps.remove(first); }
+    lines.extend(followed.steps.into_iter().map(|s| match s { Step::Location(found) => location_line(server, found), Step::Said(line) => line }));
+    to.shared.rewritten.store(!going.valid, std::sync::atomic::Ordering::Relaxed);
+    let (location, ended) = match followed.answer {
+        Answer::Location(found) => (found.map(|i| &server.locations[i]), false),
+        _ => (None, true),
+    };
     let level = location.map(|_| followed.level);
     let r = &*to;
     let access = level.filter(|_| !ended).and_then(access_line);
     let denied = ended || access.as_ref().is_some_and(|a| a.ends_with("status=403"));
     lines.extend(access);
     if !denied {
-        lines.extend(location.zip(level).map_or_else(Vec::new, |(l, level)| proxy_lines(passes, l, level, r, going.location_moved, tried)));
+        lines.extend(location.zip(level).map_or_else(Vec::new, |(l, level)| proxy_lines(passes, l, level, r, going.location_moved, going.tried || going.limited)));
         lines.extend(level.map_or_else(Vec::new, |level| fastcgi_lines(&names, level, r)));
-        lines.extend(location.zip(level).map_or_else(Vec::new, |(l, level)| file_lines(l, level, r)));
+        lines.extend(location.zip(level).map_or_else(Vec::new, |(l, level)| file_lines(l, level, r, going.limited)));
     }
     lines.extend(header_lines(followed.level, r));
     Ok(lines)
@@ -314,15 +282,19 @@ impl Env for Explained<'_, '_, '_> {
     fn set_internal(&mut self) { self.0.set_internal() }
     fn internal(&self) -> bool { self.0.internal() }
     fn file(&self, _: &str, _: char) -> Option<bool> { None }
+    fn tested(&self, path: &str, op: char) -> Option<bool> {
+        match Plain::tested(self.0.level, self.0.to, &twinx_engine::try_files::os_path(path)) {
+            Ok(meta) => Some(op != 'd' || meta.is_dir()),
+            Err(e) => (e.kind() == std::io::ErrorKind::NotFound).then_some(false),
+        }
+    }
+    fn searched(&self, dir: &std::path::Path) -> bool { dir.is_dir() }
+    fn picked(&mut self, uri: String, _: String) { self.0.to.to_mut().uri = uri }
+    fn denied(&self) -> bool { access_line(self.0.level).is_some_and(|a| a.ends_with("status=403")) }
     fn log(&mut self, severity: &str, message: &str) { self.0.log(severity, message) }
     fn uri(&self) -> String { self.0.uri() }
     fn request_uri(&self) -> String { self.0.request_uri() }
     fn args(&self) -> String { self.0.args() }
-}
-
-fn scripts<'l>(server: &'l ReadServer, to: &mut std::borrow::Cow<'_, crate::vars::Request>, going: &mut Going) -> Followed<'l, Plain> {
-    let shared = to.shared.clone();
-    follow::scripts(server, &mut Explained(crate::http::Scope { to, level: &server.level, now: crate::vars::Now::default() }), &shared.steps, going)
 }
 
 fn access_line(level: &ReadLevel) -> Option<String> {
@@ -354,8 +326,8 @@ fn proxy_lines(passes: &HashMap<usize, PlainPass>, l: &ReadLocation, level: &Rea
     lines
 }
 
-fn file_lines(l: &ReadLocation, level: &ReadLevel, r: &crate::vars::Request) -> Vec<String> {
-    if level.proxy_id.is_some() || level.fastcgi_id.is_some() || level.memcached_id.is_some() || level.try_files.is_some() { return Vec::new() }
+fn file_lines(l: &ReadLocation, level: &ReadLevel, r: &crate::vars::Request, limited: bool) -> Vec<String> {
+    if level.proxy_id.is_some() || level.fastcgi_id.is_some() || level.memcached_id.is_some() || level.try_files.is_some() && !limited { return Vec::new() }
     let mut lines = vec![match &level.root_written {
         Some((name, w)) => format!("{name} {} {}", w.at, w.value),
         None => format!("root default {}", level.root.display()),
@@ -809,6 +781,24 @@ mod tests {
             "location t:5 /".into(), format!("{tf} /index.html (file {}/index.html)", dir.display())]);
         assert_eq!(status, ["location t:13 /s/", "try_files t:14 $uri =404 -> =404 (fallback)"]);
         assert_eq!(away, ["location t:5 /", "try_files t:6 unevaluated $uri $uri/ /index.php?$args"]);
+    }
+
+    #[test]
+    fn leaves_try_files_and_alias_to_the_rules_of_the_engine() {
+        let dir = std::env::temp_dir().join(format!("twinx-explain-steps-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("f"), "f").unwrap();
+        std::fs::write(dir.join("index.html"), "i").unwrap();
+        let d = dir.display().to_string();
+        let conf = format!("server {{ listen 127.0.0.1:8080; root {d};\nlocation /a/ {{ alias {d}/; }}\nlocation /l/ {{ rewrite ^/l/(.*)$ /a/$1 last; }}\nlocation /b/ {{ alias {d}/; rewrite ^ /b/f break; try_files $uri =404; }}\nlocation /e/ {{ try_files /none /f; limit_except GET {{ }} }}\nlocation /n/ {{ try_files /none @no; }}\nlocation / {{ try_files $uri $uri/ =404; }}\n}}");
+        let run = |method: &str, path: &str| explained(&conf, method, &format!("http://a:8080{path}"), &[])[2..].to_vec();
+        let (last, broken, limited, unnamed, put) = (run("GET", "/l/f"), run("GET", "/b/f"), run("POST", "/e/x"), run("GET", "/n/x"), run("PUT", "/"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(last, ["rewrite t:5 /l/f -> /a/f (last)".to_string(), "location t:4 /a/".into(), format!("alias t:4 {d}/"), format!("file {d}/f")]);
+        assert_eq!(broken, ["rewrite t:6 /b/f -> /b/f (break)", "try_files t:6 status=500 alias where the URI was rewritten"]);
+        assert_eq!(limited, ["limit_except t:7 (GET) applies".to_string(), format!("root t:3 {d}"), format!("file {d}/e/x")]);
+        assert_eq!(unnamed, ["try_files t:8 /none @no -> @no (fallback)"]);
+        assert_eq!(put, [format!("try_files t:9 $uri $uri/ =404 -> / (file {d}/)")]);
     }
 
     #[test]

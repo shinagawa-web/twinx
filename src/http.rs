@@ -2998,16 +2998,12 @@ async fn try_files(tf: &TryFiles, level: &Level, r: &Request, prefix: &str, clie
     }
 }
 
-pub(crate) fn try_files_name(t: &Template, r: &Request) -> String {
+fn try_files_name(t: &Template, r: &Request) -> String {
     twinx_engine::try_files::name(t, |t| t.render(r, &Sent::default()))
 }
 
-pub(crate) fn try_files_dir<K: Kind>(level: &LevelOf<K>, r: &Request) -> PathBuf {
-    twinx_engine::try_files::dir(level, |t| t.render(r, &Sent::default()))
-}
-
-pub(crate) fn tried_file<K: Run>(tf: &TryFiles, level: &LevelOf<K>, r: &Request) -> Option<(String, PathBuf)> {
-    twinx_engine::try_files::tried(tf, level, &r.uri, |t| t.render(r, &Sent::default()), |p| K::tested(level, r, p).ok().map(|m| m.is_dir()))
+fn tried_file(tf: &TryFiles, level: &Level, r: &Request) -> Option<(String, PathBuf)> {
+    twinx_engine::try_files::tried(tf, level, &r.uri, |t| t.render(r, &Sent::default()), |p| tested(level, r, p).ok().map(|m| m.is_dir()))
 }
 
 fn nonblocking(p: &std::path::Path) -> crate::ofc::Opened {
@@ -4363,16 +4359,6 @@ pub(crate) fn file_path<K: Kind>(level: &LevelOf<K>, r: &Request, prefix: &str) 
         Some(alias) => os_path(&format!("{}{}", alias.display(), r.uri.get(level.alias_len.unwrap_or(prefix.len())..).unwrap_or_default())),
         None => os_path(&format!("{}{}", root(level, r).display(), r.uri)),
     }
-}
-
-pub(crate) fn index_target<K: Run>(level: &LevelOf<K>, r: &Request, dir: &std::path::Path) -> Option<String> {
-    let names = level.index.iter().map(|t| Some(t.render(r, &Sent::default())));
-    let exists = |name: &str| match K::tested(level, r, &dir.join(name)) {
-        Ok(_) => Some(true),
-        Err(e) => (e.kind() == std::io::ErrorKind::NotFound).then_some(false),
-    };
-    let target = twinx_engine::index::target(names, &r.uri, exists, || K::tested(level, r, dir).ok().map(|m| m.is_dir()))?;
-    Some(format!("{target}{}", args(r)))
 }
 
 fn index(level: &Level, r: &Request, dir: &std::path::Path) -> Response {

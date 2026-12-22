@@ -55,25 +55,19 @@ pub struct Followed<'l, K: Kind> {
 
 pub struct Going {
     changes: usize,
-    valid: bool,
     named: Option<usize>,
     paged: bool,
-    scripts_only: bool,
+    explained: bool,
+    pub valid: bool,
+    pub tried: bool,
+    pub limited: bool,
     pub server_moved: bool,
     pub location_moved: bool,
 }
 
 impl Default for Going {
     fn default() -> Self {
-        Going { changes: URI_CHANGES, valid: true, named: None, paged: false, scripts_only: false, server_moved: false, location_moved: false }
-    }
-}
-
-impl Going {
-    pub fn redirected(&mut self, named: Option<usize>) -> bool {
-        self.changes -= 1;
-        (self.valid, self.named) = (true, named);
-        self.changes > 0
+        Going { changes: URI_CHANGES, named: None, paged: false, explained: false, valid: true, tried: false, limited: false, server_moved: false, location_moved: false }
     }
 }
 
@@ -83,12 +77,13 @@ impl<'l, K: Kind> Followed<'l, K> {
     }
 }
 
-pub fn scripts<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, steps: &Steps, going: &mut Going) -> Followed<'l, K> {
+pub fn explained<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, steps: &Steps) -> (Followed<'l, K>, Going) {
     let mut out = Followed::new(server);
-    going.scripts_only = true;
-    let ended = going.named.is_none() && server_script(server, env, steps, &mut out, going);
-    if !ended { search(server, env, steps, &mut out, going) }
-    out
+    let mut going = Going { explained: true, ..Going::default() };
+    let ended = server_script(server, env, steps, &mut out, &mut going);
+    let server_moved = going.server_moved;
+    if !ended { search(server, env, steps, &mut out, &mut going) }
+    (out, Going { server_moved, ..going })
 }
 
 pub fn follow<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, steps: &Steps) -> Followed<'l, K> {
@@ -185,6 +180,7 @@ fn search<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, s
         }
         if found.is_none() { out.answer = Answer::Location(None); return }
         let mut limited = None;
+        (going.tried, going.limited) = (false, false);
         if let Some((_, _, w)) = &out.level.limit_except {
             limited = match env.value(&Var::RequestMethod) {
                 Value::Known(method) => route::limited(out.level, &text(&method)),
@@ -192,6 +188,7 @@ fn search<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, s
             };
             out.steps.push(Step::Said(format!("limit_except {} ({}) {}", w.at, w.value, if limited.is_some() { "applies" } else { "not applied" })));
             if let Some(limited) = limited {
+                going.limited = true;
                 out.level = limited;
                 env.enter(limited);
             }
@@ -216,8 +213,8 @@ fn search<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, s
                 }
                 continue
             }
-            Stop::No | Stop::Yes if going.scripts_only => Answer::Location(found),
-            Stop::No | Stop::Yes => match limited.map_or_else(|| tried(out.level, env, going.valid, steps), |_| None) {
+            Stop::No | Stop::Yes if env.denied() => Answer::Location(found),
+            Stop::No | Stop::Yes => match limited.map_or_else(|| tried(out.level, env, going, steps, &mut out.steps), |_| None) {
                 Some(Tried::Rewritten) => {
                     rewritten(server, env, found);
                     Answer::Status(500)
@@ -233,6 +230,7 @@ fn search<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, s
                     continue
                 }
                 Some(Tried::Unknown) => Answer::Location(found),
+                None if going.explained && !going.tried => Answer::Location(found),
                 None => match indexed(out.level, env, going.valid) {
                     Some(Indexed::Rewritten) => {
                         rewritten(server, env, found);
@@ -312,37 +310,50 @@ fn indexed<K: Kind>(level: &LevelOf<K>, env: &impl Env, valid: bool) -> Option<I
         (Some(alias), None) => level.alias_vars.as_ref().map_or_else(|| Some(alias.display().to_string()), known),
         (None, _) => level.root_vars.as_ref().map_or_else(|| Some(level.root.display().to_string()), known).map(|root| format!("{root}{uri}")),
     };
-    let ask = |name: &str, op: char| env.file(&format!("{}{name}", dir.as_ref()?), op);
+    let ask = |name: &str, op: char| env.tested(&format!("{}{name}", dir.as_ref()?), op);
     crate::index::target(level.index.iter().map(known), &uri, |name| ask(name, 'e'), || ask("", 'd')).map(Indexed::Uri)
 }
 
-fn tried<K: Kind>(level: &LevelOf<K>, env: &mut impl Env, valid: bool, steps: &Steps) -> Option<Tried> {
+fn tried<K: Kind>(level: &LevelOf<K>, env: &mut impl Env, going: &mut Going, steps: &Steps, said: &mut Vec<Step>) -> Option<Tried> {
     let tf = level.try_files.as_deref()?;
-    if level.alias.is_some() && !valid { return Some(Tried::Rewritten) }
-    if env.file("/", 'e').is_none() { return Some(Tried::Unknown) }
+    let mut say = |line: String| if going.explained { said.push(Step::Said(line)) };
+    if level.alias.is_some() && !going.valid {
+        say(format!("try_files {} status=500 alias where the URI was rewritten", tf.at));
+        return Some(Tried::Rewritten)
+    }
+    if !env.searched(&crate::try_files::dir(level, |t| crate::script::render(t, env).text)) {
+        say(format!("try_files {} unevaluated {}", tf.at, tf.written));
+        return Some(Tried::Unknown)
+    }
+    going.tried = true;
+    let head = format!("try_files {} {} ->", tf.at, tf.written);
     let mut maps = Vec::new();
     for (t, wants_dir) in &tf.files {
         let (opened, _) = name(t, level, env, &mut maps, steps);
         let dir = crate::try_files::dir(level, |t| crate::script::render(t, env).text);
         let path = format!("{}{opened}", dir.display());
-        if env.file(&path, 'e') == Some(true) && env.file(&path, 'd') == Some(*wants_dir) {
+        if env.tested(&path, 'e') == Some(true) && env.tested(&path, 'd') == Some(*wants_dir) {
             let uri = match (&level.alias, level.alias_len) {
                 (Some(_), Some(n)) => format!("{}{opened}", env.uri().get(..n).unwrap_or_default()),
                 (Some(_), None) if *wants_dir => env.uri(),
                 _ => opened,
             };
+            say(format!("{head} {uri} (file {path})"));
             if uri != env.uri() {
                 let target = format!("{uri}{}", env.args());
-                env.redirect(uri, target);
+                env.picked(uri, target);
             }
             return None
         }
     }
     Some(match &tf.fallback {
-        Fallback::Status(code) => Tried::Status(*code),
+        Fallback::Status(code) => {
+            say(format!("{head} ={code} (fallback)"));
+            Tried::Status(*code)
+        }
         Fallback::Uri(t) => {
             let (_, uri) = name(t, level, env, &mut maps, steps);
-            Tried::Uri(format!("try_files {} {} -> {uri} (fallback)", tf.at, tf.written), uri)
+            Tried::Uri(format!("{head} {uri} (fallback)"), uri)
         }
     })
 }

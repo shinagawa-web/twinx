@@ -26,6 +26,10 @@ pub trait Env: Values {
     fn set_internal(&mut self);
     fn internal(&self) -> bool;
     fn file(&self, path: &str, op: char) -> Option<bool>;
+    fn tested(&self, path: &str, op: char) -> Option<bool> { self.file(path, op) }
+    fn searched(&self, _: &std::path::Path) -> bool { self.file("/", 'e').is_some() }
+    fn picked(&mut self, uri: String, target: String) { self.redirect(uri, target) }
+    fn denied(&self) -> bool { false }
     fn log(&mut self, severity: &str, message: &str);
     fn uri(&self) -> String;
     fn request_uri(&self) -> String;
