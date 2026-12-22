@@ -110,7 +110,32 @@ pub struct Load {
     pub at: String,
 }
 
+pub struct Directory {
+    pub path: PathBuf,
+    pub at: String,
+}
+
+impl Directory {
+    pub fn run(&self, files: &dyn crate::config::Files) -> Result<bool, String> {
+        let path = self.path.display();
+        match is_dir(files, &self.path) {
+            Ok(true) => Ok(true),
+            Ok(false) => Err(format!("\"{path}\" is not a directory")),
+            Err(Unread::NotGiven) => Ok(false),
+            Err(Unread::Open(code, text) | Unread::Read(code, text)) => Err(format!("stat() \"{path}\" failed ({code}: {text})")),
+        }
+    }
+}
+
 impl Load {
+    pub fn check(&self, files: &dyn crate::config::Files) -> Result<bool, String> {
+        let given = self.run(files)?;
+        match files.bytes(&self.path, None).ok().and_then(|bytes| super::module::other_version(&bytes)) {
+            Some((module, nginx)) => Err(format!("module \"{}\" version {module} instead of {nginx} in {}", self.path.display(), self.at)),
+            None => Ok(given),
+        }
+    }
+
     pub fn run(&self, files: &dyn crate::config::Files) -> Result<bool, String> {
         use crate::config::Unread;
         let header = match files.bytes(&self.path, Some(64)) {

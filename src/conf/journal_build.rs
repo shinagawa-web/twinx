@@ -14,7 +14,8 @@ fn run(load: Load, names: &crate::vars::Names, built: &mut ssl_build::Built, zon
         Load::Upstream(l) => upstream_build::run(l, groups.0),
         Load::StreamGroup(l) => stream_build::run(l, groups.1),
         Load::File(l) => quic_build::run(l, &crate::disk::Disk, built.quic_keys()),
-        Load::Module(l) => l.run(&crate::disk::Disk).map(drop),
+        Load::Module(l) => l.check(&crate::disk::Disk).map(drop),
+        Load::Directory(l) => l.run(&crate::disk::Disk).map(drop),
         Load::TlsFiles(l) => l.check(&crate::disk::Disk, &mut Vec::new()).map(drop),
     }
 }

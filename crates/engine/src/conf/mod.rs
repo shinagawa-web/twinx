@@ -75,6 +75,7 @@ pub mod charset;
 pub mod dav;
 #[macro_use]
 pub mod mirror;
+mod module;
 #[macro_use]
 pub mod media;
 pub mod analysis;
@@ -907,17 +908,6 @@ pub fn inheritable(main: &[Directive]) -> Result<bool, String> {
     main.iter().find(|d| d.name == "ssl_object_cache_inheritable" && !d.args.is_empty()).map_or(Ok(true), |d| flag(d).map_err(|e| crate::units::at(d, e)))
 }
 
-fn working_directory(b: &Builder<'_>, d: &Directive, prefix: &Path) -> Result<PathBuf, String> {
-    let path = prefix.join(&d.args[0]);
-    match is_dir(b.host.files(), &path) {
-        Ok(true) => {}
-        Ok(false) => return Err(format!("\"{}\" is not a directory", path.display())),
-        Err(Unread::NotGiven) => if b.analysis { b.note(&d.at, crate::config::not_given(&d.name, &path)) },
-        Err(Unread::Open(code, text) | Unread::Read(code, text)) => return Err(format!("stat() \"{}\" failed ({code}: {text})", path.display())),
-    }
-    Ok(path)
-}
-
 pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut ReadConfig) -> Result<(), String> {
     inheritable(main)?;
     for d in main.iter().filter(|d| d.name == "error_log") {
@@ -950,7 +940,7 @@ pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut
             "pcre_jit" => _ = flag(d).map_err(|e| crate::units::at(d, e))?,
             "worker_rlimit_nofile" => config.rlimit_nofile = Some(crate::units::num(&d.args[0]).map_err(|()| format!("\"{}\" directive invalid number in {}", d.name, d.at))?),
             "worker_processes" if d.args[0] == "auto" => config.workers = b.host.cpus(),
-            "worker_processes" => config.workers = d.args[0].parse::<u32>().map_err(|_| format!("invalid value \"{}\" in \"worker_processes\" directive in {}", d.args[0], d.at))? as usize,
+            "worker_processes" => config.workers = crate::units::num(&d.args[0]).map_err(|()| format!("\"worker_processes\" directive invalid value in {}", d.at))?.min(u32::MAX.into()) as usize,
             "worker_cpu_affinity" => {
                 let (auto, masks) = cpu_affinity(b.host, d)?;
                 if unknown_workers && !auto && masks.len() != 1 { b.note(&d.at, "not checked: the number of \"worker_cpu_affinity\" masks, the number of CPUs is not known here".into()) }
@@ -960,7 +950,11 @@ pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut
             "quic_bpf" => config.quic_bpf = flag(d).map_err(|e| crate::units::at(d, e))?,
             "timer_resolution" => config.timer_resolution = millis(&d.args[0]).map_err(|e| format!("\"timer_resolution\" directive {e} in {}", d.at))?,
             "worker_shutdown_timeout" => config.shutdown_timeout = Some(millis(&d.args[0]).map_err(|e| crate::units::at(d, e))?),
-            "working_directory" if crate::nginx_version::since("1.31") => config.working_directory = Some(working_directory(b, d, prefix)?),
+            "working_directory" if crate::nginx_version::since("1.31") => {
+                let path = prefix.join(&d.args[0]);
+                b.journal.push(journal::Event::Load(journal::Phase::CycleEnd, journal::Load::Directory(main::Directory { path: path.clone(), at: d.at.clone() })));
+                config.working_directory = Some(path);
+            }
             "working_directory" => config.working_directory = Some(d.args[0].clone().into()),
             "env" => config.env.push(d.args[0].clone()),
             "user" if b.analysis && b.host.asks_system() => _ = user(b.host, d)?,

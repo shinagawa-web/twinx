@@ -1,0 +1,4 @@
+conf = '''
+worker_processes many;
+events { }
+'''
