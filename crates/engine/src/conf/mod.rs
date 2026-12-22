@@ -811,6 +811,7 @@ fn accept_in(main: &[Directive], prefix: &Path, host: &dyn Host, mut notes: Vec<
                 };
             }
             config.warnings.append(&mut obsolete);
+            config.warnings.extend(std::mem::take(&mut config.conflicts).into_iter().map(|(_, w)| w));
             Err(Refused { error, warnings: config.warnings })
         }
     };

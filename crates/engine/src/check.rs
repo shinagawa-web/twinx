@@ -9,7 +9,6 @@ use crate::host::Host;
 use crate::nginx_directives::Args;
 use crate::directive_notes::{not_implemented, unimplemented_note};
 use crate::nginx_directives::Context;
-use crate::refused::Refused;
 use crate::twinx_directives::{TWINX_DIRECTIVES, in_version, twinx_has};
 
 pub const DATA_BLOCKS: [&str; 5] = ["types", "map", "geo", "split_clients", "charset_map"];
@@ -35,15 +34,31 @@ pub fn first_refusal(block: &[Directive], ctx: Context) -> Option<String> {
 pub fn refusal_noting(block: &[Directive], ctx: Context, server: Server, warnings: &mut Vec<String>) -> Option<String> {
     let first = refusal_in(block, ctx, block, &mut Vec::new(), Some(server), warnings);
     let read = block.iter().take_while(|d| d.block.is_none() || !d.end.is_empty()).count().min(first.as_ref().map_or(block.len(), |f| f.0));
-    if let Some((host, prefix)) = server.filter(|_| ctx == Context::Main) && let Some(earlier) = read_refusal(&block[..read], host, prefix) {
-        *warnings = earlier.warnings;
-        return Some(earlier.error);
+    if let Some((host, prefix)) = server.filter(|_| ctx == Context::Main) && let Some((earlier, read_warnings)) = read_refusal(&block[..read], host, prefix) {
+        if earlier.is_some() {
+            *warnings = read_warnings;
+            return earlier;
+        }
+        add_missing(warnings, read_warnings);
     }
     if let Some((host, prefix)) = server.filter(|_| ctx == Context::Main && first.as_ref().is_none_or(|f| f.0 == read)) && let Some(earlier) = open_refusal(&block[..block.len().min(read + 1)], first.as_ref().map(|f| f.1.as_str()), host, prefix) {
-        *warnings = earlier.warnings;
-        return Some(earlier.error);
+        let (earlier, read_warnings) = earlier;
+        if earlier.is_some() {
+            *warnings = read_warnings;
+            return earlier;
+        }
+        add_missing(warnings, read_warnings);
     }
     first.map(|(_, error)| error)
+}
+
+fn add_missing(warnings: &mut Vec<String>, read: Vec<String>) {
+    let missing: Vec<String> = read.into_iter().filter(|w| !warnings.contains(w)).collect();
+    warnings.extend(missing);
+}
+
+fn placed(warning: &str) -> bool {
+    crate::report::Said::from(warning.to_string()).at.is_some()
 }
 
 const OPEN: &str = "the end of an open block";
@@ -68,13 +83,19 @@ fn up_to(block: &[Directive], at: &str) -> (Vec<Directive>, bool) {
     (read, false)
 }
 
-fn open_refusal(main: &[Directive], first: Option<&str>, host: &dyn Host, prefix: &Path) -> Option<Refused> {
+fn open_refusal(main: &[Directive], first: Option<&str>, host: &dyn Host, prefix: &Path) -> Option<(Option<String>, Vec<String>)> {
     main.last().filter(|d| d.block.is_some() && d.end.is_empty())?;
     let read = first.and_then(|e| e.rsplit_once(" in ")).map_or_else(|| main.to_vec(), |(_, at)| up_to(main, at).0);
     let main: Vec<Directive> = read.iter().map(closed).collect();
-    let refused = read_refusal(&main, host, prefix).filter(|r| on_own_line(&main, &r.error))?;
-    let warnings = refused.warnings.into_iter().filter(|w| !w.ends_with(OPEN)).collect();
-    Some(Refused { error: refused.error, warnings })
+    let (error, mut warnings) = read_refusal(&main, host, prefix)?;
+    warnings.retain(|w| !w.ends_with(OPEN));
+    let error = error.filter(|e| on_own_line(&main, e));
+    if error.is_none() {
+        warnings.retain(|w| placed(w));
+        let open = main.last().filter(|d| d.name == "http" || d.name == "stream");
+        warnings.extend(open.and_then(|d| crate::conf::hash::numbers_and_maps(host, inside(d)).ok()).into_iter().flatten());
+    }
+    Some((error, warnings))
 }
 
 fn on_own_line(main: &[Directive], error: &str) -> bool {
@@ -100,18 +121,19 @@ fn undeclared_pools(main: &[Directive]) -> Vec<Directive> {
     names.into_iter().filter(|name| !declared(name)).map(|name| Directive { name: "thread_pool".into(), args: vec![name.into(), "threads=1".into()], block: None, at: String::new(), end: String::new() }).collect()
 }
 
-fn read_refusal(before: &[Directive], host: &dyn Host, prefix: &Path) -> Option<Refused> {
+fn read_refusal(before: &[Directive], host: &dyn Host, prefix: &Path) -> Option<(Option<String>, Vec<String>)> {
     if before.is_empty() { return None }
     const STOP: &str = "the end of what is read";
     let stop = Directive { name: "worker_priority".into(), args: vec!["stop".into()], block: None, at: STOP.into(), end: String::new() };
     let main: Vec<Directive> = before.iter().cloned().chain([stop]).chain(undeclared_pools(before)).collect();
     let (answer, notes) = crate::conf::check(&main, prefix, host, Vec::new());
     let refused = answer.err()?;
-    if !refused.error.ends_with(STOP) { return Some(refused) }
-    notes.into_iter().find_map(|n| match n.kind {
-        NoteKind::Refused { error } => Some(Refused { error: format!("{error} in {}", n.at), warnings: refused.warnings.clone() }),
+    if !refused.error.ends_with(STOP) { return Some((Some(refused.error), refused.warnings)) }
+    let noted = notes.into_iter().find_map(|n| match n.kind {
+        NoteKind::Refused { error } => Some(format!("{error} in {}", n.at)),
         _ => None,
-    })
+    });
+    Some((noted, refused.warnings))
 }
 
 pub fn earliest(main: &[Directive], error: String) -> String {
@@ -144,6 +166,14 @@ pub fn before_later(main: &[Directive], error: &str, server: Server) -> Option<(
     let later = if message.starts_with("unknown thread pool \"") { main.len() } else { position(&named).or_else(|| position(&|d| d.at == at))? };
     let mut warnings = Vec::new();
     refusal_noting(&main[..later], Context::Main, server, &mut warnings).map(|first| (first, warnings))
+}
+
+pub fn warnings_before(main: &[Directive], error: &str, (host, prefix): (&dyn Host, &Path)) -> Option<Vec<String>> {
+    let (_, at) = error.rsplit_once(" in ")?;
+    let later = main.iter().position(|d| holds(d, &|d| d.at == at))?;
+    let mut warnings = Vec::new();
+    refusal_noting(&up_to(&main[..=later], at).0, Context::Main, Some((host, prefix)), &mut warnings);
+    Some(warnings)
 }
 
 fn refusal_in(block: &[Directive], ctx: Context, main: &[Directive], defaults: &mut Vec<(String, usize)>, ends: Option<Server>, warnings: &mut Vec<String>) -> Option<(usize, String)> {
@@ -617,6 +647,39 @@ mod tests {
             for (later, want) in [("nosuch 1;", "unknown directive \"nosuch\" in t:5"), ("}", "unexpected \"}\" in t:5"), ("", "unknown thread pool \"p\" in t:3")] {
                 let error = crate::report::tests::checked_at(v.minor, &format!("events {{ }}\nhttp {{\naio threads=p;\n}}\n{later}\n")).error;
                 assert_eq!(error.map(|e| e.to_string().replace("/c/t.conf:", "t:")).as_deref(), Some(want), "{} {later}", v.minor);
+            }
+        }
+    }
+
+    #[test]
+    fn warnings_of_a_closed_block_are_given_only_before_a_later_error() {
+        let http = "http {\nvariables_hash_max_size 8;\nserver { listen 8080; server_name a; }\nserver { listen 8080; server_name a; }\n";
+        let stream = "stream {\nserver { listen 9000 proxy_protocol; return a; }\nserver { listen 9000 backlog=5; return b; }\n";
+        let conflict = "conflicting server name \"a\" on 0.0.0.0:8080, ignored";
+        let hash = "could not build optimal variables_hash, you should increase either variables_hash_max_size: 8 or variables_hash_bucket_size: 64; ignoring variables_hash_bucket_size";
+        let map = "could not build optimal map_hash, you should increase either map_hash_max_size: 1 or map_hash_bucket_size: 64; ignoring map_hash_bucket_size";
+        let redefined = "protocol options redefined for 0.0.0.0:9000 in t:4";
+        for v in crate::nginx_version::VERSIONS {
+            let redefined: &[&str] = if crate::nginx_version::with(Some(v), || crate::nginx_version::since("1.25")) { &[redefined] } else { &[] };
+            for (text, want) in [
+                (format!("{http}}}\nnosuch on;\n"), &[conflict, hash][..]),
+                (format!("{http}}}\nworker_priority 1 2;\n"), &[conflict, hash]),
+                (format!("{http}}}\nworker_priority x;\n"), &[conflict, hash]),
+                (format!("{http}}}\n}}\n"), &[conflict, hash]),
+                (format!("{http}}}\nuser nobody"), &[conflict, hash]),
+                (format!("nosuch on;\n{http}}}\n"), &[]),
+                (format!("worker_priority 1 2;\n{http}}}\n"), &[]),
+                (format!("{http}nosuch on;\n}}\n"), &[]),
+                (format!("{http}root }}\n"), &[]),
+                (format!("{stream}root }}\n"), redefined),
+                ("http {\nmap_hash_max_size 1;\nmap $uri $m { a 1; b 2; c 3; d 4; e 5; f 6; g 7; h 8; }\nserver { listen 8080; }\nnosuch on;\n}\n".into(), &[map]),
+                ("http {\nserver { listen 8080; server_name a/b; }\nimage_filter_sharpen 1;\nserver { listen 8080; server_name c/d; }\n}\n}\n".into(), &["server name \"a/b\" has suspicious symbols in t:3"]),
+            ] {
+                let report = crate::report::tests::checked_at(v.minor, &format!("events {{ }}\n{text}"));
+                assert!(report.error.is_some(), "{} {text}", v.minor);
+                let mut said: Vec<String> = report.warnings.iter().chain(&report.conflicts).map(|w| w.to_string().replace("/c/t.conf:", "t:")).collect();
+                said.sort();
+                assert_eq!(said, want, "{} {text}", v.minor);
             }
         }
     }

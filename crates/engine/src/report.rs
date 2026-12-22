@@ -61,19 +61,30 @@ pub fn check(text: &[u8], file: &Path, files: &impl Files, host: &dyn Host) -> R
 }
 
 pub fn check_given(globals: &str, text: &[u8], file: &Path, files: &impl Files, host: &dyn Host) -> Report {
-    reported(analyze_given(globals, text, file, files, host, |main, dir, host, notes| starting(conf::check(main, dir, host, notes), main, host)), file)
+    reported(analyze_given(globals, text, file, files, host, |main, dir, host, notes| starting(conf::check(main, dir, host, notes), main, dir, host)), file)
 }
 
 pub fn check_loading(text: &[u8], file: &Path, files: &impl Files, host: &dyn Host, tls: conf::journal::TlsLoader<'_>) -> Report {
-    reported(analyze(text, file, files, host, |main, dir, host, notes| starting(conf::check_loading(main, dir, host, notes, tls), main, host)), file)
+    reported(analyze(text, file, files, host, |main, dir, host, notes| starting(conf::check_loading(main, dir, host, notes, tls), main, dir, host)), file)
 }
 
-fn starting((answer, notes): (Result<conf::Checked, Refused>, Vec<Note>), main: &[Directive], host: &dyn Host) -> (Result<(conf::Checked, Vec<String>), Refused>, Vec<Note>) {
+fn starting((answer, notes): (Result<conf::Checked, Refused>, Vec<Note>), main: &[Directive], dir: &Path, host: &dyn Host) -> (Result<(conf::Checked, Vec<String>), Refused>, Vec<Note>) {
+    let before = unknown_first(&notes).and_then(|e| crate::check::warnings_before(main, &e, (host, dir)));
     (answer.map(|mut c| {
+        if let Some(before) = before {
+            c.conflicts.retain(|(_, w)| before.contains(w));
+            c.warnings = before.into_iter().filter(|w| c.conflicts.iter().all(|(_, conflict)| conflict != w)).collect();
+        }
         let stopped = std::mem::take(&mut c.stopped);
         let lines = if stopped.is_empty() { start(main, host) } else { stopped };
         (c, lines)
     }), notes)
+}
+
+fn unknown_first(notes: &[Note]) -> Option<String> {
+    if conf::unread_includes(notes) || notes.iter().any(|n| matches!(n.kind, NoteKind::Partial { .. })) { return None }
+    let first = notes.iter().find(|n| matches!(n.kind, NoteKind::Refused { .. }) || refuses(n))?;
+    refuses(first).then(|| format!("{} in {}", first.what, first.at))
 }
 
 const MAX_PROCESSES: usize = 1024;
@@ -232,7 +243,7 @@ pub fn analyze_given<T>(globals: &str, text: &[u8], file: &Path, files: &impl Fi
             let e = wrapping(&read.directives).map_or_else(|| crate::check::refusal_noting(&after_globals(read.directives.clone()), Context::Main, Some((host, dir)), &mut warnings), |_| None).unwrap_or(e);
             let main = after_globals(read.directives);
             let notes = notes.into_vec();
-            let e = Some(&main).filter(|m| wrapping(m).is_none()).and_then(|m| missing_module(m, Some(&e), &notes)).map_or(e, |(e, _)| e);
+            let e = Some(&main).filter(|m| wrapping(m).is_none()).and_then(|m| missing_module(m, Some(&e), &notes)).map_or(e, |(e, earlier)| { warnings = earlier; e });
             return Analysis { included: 0, wrapped: None, answer: Err(e.into()), notes, warnings }
         }
     };

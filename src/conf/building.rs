@@ -175,6 +175,7 @@ pub(super) fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mute
         Err(e) => {
             config.warnings.append(&mut obsolete);
             config.warnings.append(&mut stapled);
+            config.warnings.extend(std::mem::take(&mut config.conflicts).into_iter().map(|(_, w)| w));
             Err(Refused { error: e, warnings: config.warnings })
         }
     }

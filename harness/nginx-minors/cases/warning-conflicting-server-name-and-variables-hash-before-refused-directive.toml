@@ -1,0 +1,15 @@
+conf = '''
+events { }
+http {
+    variables_hash_max_size 8;
+    server {
+        listen 8080;
+        server_name a.example;
+    }
+    server {
+        listen 8080;
+        server_name a.example;
+    }
+}
+worker_priority 1 2;
+'''
