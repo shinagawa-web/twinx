@@ -99,10 +99,12 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
 }
 
 pub fn body_headers(method: &str, version: &str, headers: &[(String, String)]) -> Result<(), u16> {
+    if !version.starts_with("HTTP/") { return Ok(()); }
     let (length, encoding) = (header(headers, "content-length"), header(headers, "transfer-encoding"));
     if length.is_some_and(|l| !l.bytes().all(|c| c.is_ascii_digit()) || l.parse::<i64>().is_err()) { return Err(400); }
     let encoding_unread = match version { "HTTP/3.0" => true, "HTTP/2.0" => since("1.28"), _ => false };
     if encoding.is_none() || encoding_unread || method == "TRACE" && before("1.21") { return Ok(()); }
+    if before("1.21") { return if encoding.is_some_and(|e| e.eq_ignore_ascii_case("chunked")) { Ok(()) } else { Err(501) }; }
     if !["HTTP/2.0", "HTTP/3.0"].contains(&version) && http_version(version)? < (1, 1) { return Err(400); }
     if encoding.is_some_and(|e| !e.eq_ignore_ascii_case("chunked")) { return Err(501); }
     if length.is_some() { return Err(400); }
@@ -403,14 +405,14 @@ mod tests {
         for v in crate::nginx_version::VERSIONS {
             let minor = v.minor;
             let from = |m: &str| at(minor, || since(m));
-            for (method, version) in [("CONNECT", "HTTP/1.1"), ("TRACE", "HTTP/1.0"), ("TRACE", "HTTP/1.1"), ("TRACE", "HTTP/2.0"), ("TRACE", "HTTP/3.0")] {
+            for (method, version) in [("TRACE", "HTTP/1.0"), ("TRACE", "HTTP/1.1"), ("TRACE", "HTTP/2.0"), ("TRACE", "HTTP/3.0")] {
                 for bad in ["abc", "", "-1", "+1", "9223372036854775808"] {
                     assert_eq!(read(minor, method, version, &[("content-length", bad)]), Err(400), "{minor} {method} {version} {bad}");
                 }
                 for good in ["0", "5", "0005", "9223372036854775807"] {
                     assert_eq!(read(minor, method, version, &[("Content-Length", good)]), Ok(()), "{minor} {method} {version} {good}");
                 }
-                let reads = (method == "CONNECT" || from("1.21")) && match version { "HTTP/3.0" => false, "HTTP/2.0" => !from("1.28"), _ => true };
+                let reads = from("1.21") && match version { "HTTP/3.0" => false, "HTTP/2.0" => !from("1.28"), _ => true };
                 let old = version == "HTTP/1.0";
                 let expected = |status| if reads { Err(if old { 400 } else { status }) } else { Ok(()) };
                 assert_eq!(read(minor, method, version, &[("Transfer-Encoding", "gzip")]), expected(501), "{minor} {method} {version}");
@@ -418,6 +420,34 @@ mod tests {
                 assert_eq!(read(minor, method, version, &[("Transfer-Encoding", "Chunked")]), if reads && old { Err(400) } else { Ok(()) }, "{minor} {method} {version}");
             }
         }
+    }
+
+    #[test]
+    fn an_encoding_is_read_for_every_method_and_checked_against_length_and_version_from_1_21() {
+        for v in crate::nginx_version::VERSIONS {
+            let minor = v.minor;
+            let new = at(minor, || since("1.21"));
+            for method in ["GET", "HEAD", "POST", "FOO", "CONNECT"] {
+                for version in ["HTTP/1.0", "HTTP/1.1"] {
+                    let read = |headers: &[(&str, &str)]| {
+                        let headers = headers.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect::<Vec<_>>();
+                        at(minor, || body_headers(method, version, &headers))
+                    };
+                    let old = version == "HTTP/1.0";
+                    for bad in ["abc", "", "-1", "9223372036854775808"] {
+                        assert_eq!(read(&[("Content-Length", bad)]), Err(400), "{minor} {method} {version} {bad}");
+                        assert_eq!(read(&[("Content-Length", bad), ("Transfer-Encoding", "chunked")]), Err(400), "{minor} {method} {version} {bad}");
+                    }
+                    assert_eq!(read(&[("Content-Length", "5")]), Ok(()), "{minor} {method} {version}");
+                    for unknown in ["gzip", "identity", ""] {
+                        assert_eq!(read(&[("Transfer-Encoding", unknown)]), Err(if new && old { 400 } else { 501 }), "{minor} {method} {version} {unknown}");
+                    }
+                    assert_eq!(read(&[("Transfer-Encoding", "Chunked")]), if new && old { Err(400) } else { Ok(()) }, "{minor} {method} {version}");
+                    assert_eq!(read(&[("Transfer-Encoding", "chunked"), ("Content-Length", "5")]), if new { Err(400) } else { Ok(()) }, "{minor} {method} {version}");
+                }
+            }
+        }
+        assert_eq!(body_headers("GET", "/", &[("Content-Length".into(), "abc".into())]), Ok(()));
     }
 
     #[test]

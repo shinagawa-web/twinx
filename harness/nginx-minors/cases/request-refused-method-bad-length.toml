@@ -67,24 +67,18 @@ method = "CONNECT"
 path = "/"
 host = "b"
 headers = { "Content-Length" = "abc" }
-differs = ["1.18", "1.19", "1.20"]
-reason = "a CONNECT is not refused below 1.21, and explain does not read these headers for a method that is not refused"
 
 [[request]]
 method = "CONNECT"
 path = "/"
 host = "b"
 headers = { "Content-Length" = "-1" }
-differs = ["1.18", "1.19", "1.20"]
-reason = "a CONNECT is not refused below 1.21, and explain does not read these headers for a method that is not refused"
 
 [[request]]
 method = "CONNECT"
 path = "/"
 host = "b"
 headers = { "Content-Length" = "9223372036854775808" }
-differs = ["1.18", "1.19", "1.20"]
-reason = "a CONNECT is not refused below 1.21, and explain does not read these headers for a method that is not refused"
 
 [[request]]
 method = "CONNECT"
@@ -97,8 +91,6 @@ method = "CONNECT"
 path = "/"
 host = "b"
 headers = { "Transfer-Encoding" = "gzip" }
-differs = ["1.18", "1.19", "1.20"]
-reason = "a CONNECT is not refused below 1.21, and explain does not read these headers for a method that is not refused"
 
 [[request]]
 method = "CONNECT"

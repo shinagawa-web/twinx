@@ -412,7 +412,7 @@ pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>
     if h3 && host.is_some() && !server.level.http3 { return Ok(Err(421)) }
     let tunnels = parsed == Err(405) && method == "CONNECT" && !h2 && server.allows_connect;
     let parsed = if tunnels { crate::request::connect_allowed(&line, &headers) } else {
-        parsed.map_err(|status| crate::request::body_headers(&method, line.trim_end_matches(' ').rsplit(' ').next().unwrap_or_default(), &headers).err().unwrap_or(status))
+        crate::request::body_headers(&method, line.trim_end_matches(' ').rsplit(' ').next().unwrap_or_default(), &headers).and(parsed)
     };
     if let Err(status) = compared.and(parsed) { return Ok(Err(status)) }
     if http2 && !speaks(server) { return Ok(Err(421)) }

@@ -1,0 +1,253 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 127.0.0.1:8081;
+        location / {
+            return 200 "upstream";
+        }
+    }
+    server {
+        listen 8080;
+        root /srv/www;
+        location / {
+            return 200 "returned";
+        }
+        location /proxied {
+            proxy_pass http://127.0.0.1:8081;
+        }
+        location /static {
+        }
+    }
+}
+'''
+
+[docroot]
+"/srv/www/static/a.txt" = "file a"
+
+[[request]]
+path = "/"
+headers = { "Content-Length" = "abc" }
+
+[[request]]
+path = "/"
+headers = { "Content-Length" = "" }
+
+[[request]]
+path = "/"
+headers = { "Content-Length" = "-1" }
+
+[[request]]
+path = "/"
+headers = { "Content-Length" = "9223372036854775808" }
+
+[[request]]
+path = "/"
+headers = { "Transfer-Encoding" = "gzip" }
+
+[[request]]
+path = "/"
+headers = { "Transfer-Encoding" = "identity" }
+
+[[request]]
+path = "/"
+headers = { "Transfer-Encoding" = "chunked", "Content-Length" = "5" }
+
+[[request]]
+path = "/"
+headers = { "Transfer-Encoding" = "chunked" }
+
+[[request]]
+path = "/"
+headers = { "Content-Length" = "0" }
+
+[[request]]
+method = "HEAD"
+path = "/"
+headers = { "Content-Length" = "abc" }
+
+[[request]]
+method = "HEAD"
+path = "/"
+headers = { "Transfer-Encoding" = "gzip" }
+
+[[request]]
+method = "POST"
+path = "/"
+headers = { "Content-Length" = "abc" }
+
+[[request]]
+method = "POST"
+path = "/"
+headers = { "Transfer-Encoding" = "gzip" }
+
+[[request]]
+method = "FOO"
+path = "/"
+headers = { "Content-Length" = "abc" }
+
+[[request]]
+method = "FOO"
+path = "/"
+headers = { "Transfer-Encoding" = "gzip" }
+
+[[request]]
+path = "/proxied"
+headers = { "Content-Length" = "abc" }
+
+[[request]]
+path = "/proxied"
+headers = { "Transfer-Encoding" = "gzip" }
+
+[[request]]
+method = "POST"
+path = "/proxied"
+headers = { "Content-Length" = "abc" }
+
+[[request]]
+method = "POST"
+path = "/proxied"
+headers = { "Transfer-Encoding" = "gzip" }
+
+[[request]]
+path = "/static/a.txt"
+headers = { "Content-Length" = "abc" }
+
+[[request]]
+path = "/static/a.txt"
+headers = { "Transfer-Encoding" = "gzip" }
+
+[[request]]
+method = "POST"
+path = "/static/a.txt"
+headers = { "Content-Length" = "abc" }
+
+[[request]]
+method = "POST"
+path = "/static/a.txt"
+headers = { "Transfer-Encoding" = "gzip" }
+
+[[request]]
+path = "/"
+version = "1.0"
+headers = { "Content-Length" = "abc" }
+
+[[request]]
+path = "/"
+version = "1.0"
+headers = { "Content-Length" = "" }
+
+[[request]]
+path = "/"
+version = "1.0"
+headers = { "Content-Length" = "-1" }
+
+[[request]]
+path = "/"
+version = "1.0"
+headers = { "Content-Length" = "9223372036854775808" }
+
+[[request]]
+path = "/"
+version = "1.0"
+headers = { "Transfer-Encoding" = "gzip" }
+
+[[request]]
+path = "/"
+version = "1.0"
+headers = { "Transfer-Encoding" = "identity" }
+
+[[request]]
+path = "/"
+version = "1.0"
+headers = { "Transfer-Encoding" = "chunked", "Content-Length" = "5" }
+
+[[request]]
+path = "/"
+version = "1.0"
+headers = { "Transfer-Encoding" = "chunked" }
+
+[[request]]
+path = "/"
+version = "1.0"
+headers = { "Content-Length" = "0" }
+
+[[request]]
+method = "HEAD"
+path = "/"
+version = "1.0"
+headers = { "Content-Length" = "abc" }
+
+[[request]]
+method = "HEAD"
+path = "/"
+version = "1.0"
+headers = { "Transfer-Encoding" = "gzip" }
+
+[[request]]
+method = "POST"
+path = "/"
+version = "1.0"
+headers = { "Content-Length" = "abc" }
+
+[[request]]
+method = "POST"
+path = "/"
+version = "1.0"
+headers = { "Transfer-Encoding" = "gzip" }
+
+[[request]]
+method = "FOO"
+path = "/"
+version = "1.0"
+headers = { "Content-Length" = "abc" }
+
+[[request]]
+method = "FOO"
+path = "/"
+version = "1.0"
+headers = { "Transfer-Encoding" = "gzip" }
+
+[[request]]
+path = "/proxied"
+version = "1.0"
+headers = { "Content-Length" = "abc" }
+
+[[request]]
+path = "/proxied"
+version = "1.0"
+headers = { "Transfer-Encoding" = "gzip" }
+
+[[request]]
+method = "POST"
+path = "/proxied"
+version = "1.0"
+headers = { "Content-Length" = "abc" }
+
+[[request]]
+method = "POST"
+path = "/proxied"
+version = "1.0"
+headers = { "Transfer-Encoding" = "gzip" }
+
+[[request]]
+path = "/static/a.txt"
+version = "1.0"
+headers = { "Content-Length" = "abc" }
+
+[[request]]
+path = "/static/a.txt"
+version = "1.0"
+headers = { "Transfer-Encoding" = "gzip" }
+
+[[request]]
+method = "POST"
+path = "/static/a.txt"
+version = "1.0"
+headers = { "Content-Length" = "abc" }
+
+[[request]]
+method = "POST"
+path = "/static/a.txt"
+version = "1.0"
+headers = { "Transfer-Encoding" = "gzip" }
