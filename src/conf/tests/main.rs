@@ -226,6 +226,40 @@ fn the_start_list_has_the_chdir_alert_of_each_process_before_1_31() {
     assert_eq!(start("1.31", "working_directory /fake/directory;"), [worker]);
 }
 
+#[test]
+fn the_start_list_has_the_upstream_names_no_query_can_carry_from_1_27() {
+    let check = |minor: &str, text: &str| twinx_engine::nginx_version::with(twinx_engine::nginx_version::NginxVersion::find(minor).ok(), || twinx_engine::report::check(text.as_bytes(), Path::new("/c/t.conf"), &FakeFiles, &Fake));
+    let conf = |top: &str, servers: &str| format!("{top}\nevents {{ }}\nhttp {{\nresolver 127.0.0.1;\nupstream u {{\nzone z 1m;\n{servers}\n}}\n}}\n");
+    let start = |minor: &str, top: &str, servers: &str| {
+        let report = check(minor, &conf(top, servers));
+        assert_eq!(report.error, None, "{minor} {servers}");
+        report.start.into_iter().skip(2).map(|s| s.message).collect::<Vec<_>>()
+    };
+    let (master, worker) = ("start worker processes", "start worker process <pid>");
+    let empty = "a..b could not be resolved (3: Host not found)";
+    let refused = check("1.26", &conf("", "server a..b:80 resolve;"));
+    assert_eq!(refused.error.map(|e| e.message).as_deref(), Some("invalid parameter \"resolve\""));
+    assert!(refused.start.is_empty());
+    let long = "x".repeat(256);
+    for minor in ["1.27", "1.31"] {
+        assert_eq!(start(minor, "worker_processes 2;", "server A..b:80 resolve;"), [master, worker, empty, worker], "{minor}");
+        assert_eq!(start(minor, "master_process off;", "server a..b:80 resolve;"), [empty], "{minor}");
+        assert_eq!(start(minor, "", "server c..d resolve backup;\nserver A..b service=http resolve;\nserver a..b resolve;"), [
+            master, worker, "service http of A..b could not be resolved (3: Host not found)", empty, "c..d could not be resolved (3: Host not found)",
+        ], "{minor}");
+        assert_eq!(start(minor, "", &format!("server {long}.b resolve;\nserver a.b.. resolve;\nserver a.b service=x..y resolve;")), [
+            master, worker, &format!("{long}.b could not be resolved (3: Host not found)"), "a.b. could not be resolved (3: Host not found)", "service x..y of a.b could not be resolved (3: Host not found)",
+        ], "{minor}");
+        for sent in ["server a.b resolve;", "server a.b. resolve;", "server a.b service=http resolve;", "server 127.0.0.1:80 resolve;"] {
+            assert_eq!(start(minor, "", sent), [master, worker], "{minor} {sent}");
+        }
+        let none = check(minor, &conf("", "server a..b resolve;").replace("resolver 127.0.0.1;", ""));
+        assert_eq!(none.error.map(|e| e.message).as_deref(), Some("no resolver defined to resolve names at run time in upstream \"u\""), "{minor}");
+        assert!(none.start.is_empty(), "{minor}");
+    }
+    assert_eq!(start("1.30", "working_directory /fake/none;", "server a..b resolve;").len(), 4);
+}
+
 fn build_fake(text: &str) -> Result<Config, String> {
     let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

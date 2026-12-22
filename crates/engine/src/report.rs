@@ -74,7 +74,10 @@ pub fn start(main: &[Directive], host: &dyn Host) -> Vec<String> {
     let value = |name: &str| main.iter().rfind(|d| d.name == name).and_then(|d| d.args.first()).map(String::as_str);
     let method = main.iter().filter(|d| d.name == "events").flat_map(|d| d.block.iter().flatten()).rfind(|d| d.name == "use").and_then(|d| d.args.first()).map_or("epoll", String::as_str);
     let mut lines = vec![format!("using the \"{method}\" event method"), format!("nginx/{}", crate::nginx_version::chosen().tag.trim_start_matches("release-"))];
-    if value("master_process").is_some_and(|v| v.eq_ignore_ascii_case("off")) { return lines }
+    if value("master_process").is_some_and(|v| v.eq_ignore_ascii_case("off")) {
+        lines.extend(unsendable_names(main, host));
+        return lines
+    }
     let workers = match value("worker_processes") {
         None => 1,
         Some("auto") => host.cpus(),
@@ -94,12 +97,36 @@ pub fn start(main: &[Directive], host: &dyn Host) -> Vec<String> {
         lines.push("start worker process <pid>".to_string());
         if let Some(cpus) = conf::worker_cpus(affinity.as_ref(), n) { lines.extend(affinity_lines(&cpus, host.cpus())) }
         lines.extend(stopped("worker process", true));
+        if n == 0 && chdir.is_none() { lines.extend(unsendable_names(main, host)) }
     }
     for (i, name) in cache.iter().take(MAX_PROCESSES - workers).enumerate() {
         lines.push(format!("start {name} <pid>"));
         lines.extend(stopped(name, i == 0));
     }
     lines
+}
+
+fn unsendable_names(main: &[Directive], host: &dyn Host) -> Vec<String> {
+    let blocks = main.iter().filter(|d| d.name == "http").flat_map(|d| d.block.iter().flatten()).filter(|d| d.name == "upstream").filter_map(|d| d.block.as_ref());
+    blocks.flat_map(|block| {
+        let servers = block.iter().filter(|d| d.name == "server" && d.args.iter().skip(1).any(|a| a == "resolve"));
+        let (backup, primary): (Vec<_>, Vec<_>) = servers.partition(|d| d.args[1..].iter().any(|a| a == "backup"));
+        primary.into_iter().chain(backup).filter_map(|d| unsendable_name(&d.args, host))
+    }).collect()
+}
+
+fn unsendable_name(args: &[String], host: &dyn Host) -> Option<String> {
+    let (name, _, _) = conf::upstream::http_peer(host, args, false).ok()?.0?;
+    let name = name.strip_suffix('.').unwrap_or(&name);
+    let service = args[1..].iter().rev().find_map(|a| a.strip_prefix("service="));
+    let query = match service {
+        None => name.to_string(),
+        Some(s) if s.contains('.') => format!("{s}.{name}"),
+        Some(s) => format!("_{s}._tcp.{name}"),
+    };
+    if query.split('.').all(|label| (1..=255).contains(&label.len())) { return None }
+    let what = service.map_or_else(|| name.to_ascii_lowercase(), |s| format!("service {s} of {name}"));
+    Some(format!("{what} could not be resolved (3: Host not found)"))
 }
 
 fn chdir_alert(dir: &str, host: &dyn Host) -> Option<String> {
