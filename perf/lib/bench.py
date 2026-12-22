@@ -31,6 +31,7 @@ import shutil
 import signal
 import socket
 import statistics
+import struct
 import subprocess
 import threading
 import time
@@ -499,6 +500,10 @@ def h2load(port, q, seconds, load_cpu):
         out = subprocess.run(cmd + [url(port, q)], capture_output=True, text=True, timeout=seconds + 60).stdout
     except subprocess.TimeoutExpired:
         return {"error": "h2load did not finish"}
+    if q.get("h3"):
+        os.makedirs("/results/profile", exist_ok=True)
+        with open("/results/profile/h2load.log", "a") as f:
+            f.write(f"port {port}\n{out}\n")
     finished = re.search(r"finished in [\d.]+\w+, ([\d.]+) req/s, ([\d.]+)([KMG]?)B/s", out)
     counts = re.search(r"requests: .*?(\d+) done, (\d+) succeeded, (\d+) failed, (\d+) errored, (\d+) timeout", out)
     codes = re.search(r"status codes: (\d+) 2xx, (\d+) 3xx, (\d+) 4xx, (\d+) 5xx", out)
@@ -907,6 +912,114 @@ def main():
             r["died"] = True
         return r
 
+    def stacks(q, name):
+        os.makedirs(profiles, exist_ok=True)
+        prepare(q, ["nginx"] if name == "nginx" else ["twinx"], {"nginx": {}})
+        s = servers[name]
+        load(s.port, q, warmup, load_cpu)
+        counted = subprocess.Popen(["perf", "stat", "-x", ",", "-o", f"{profiles}/{name}-stat.csv", "-e",
+                                    "cycles:u,cycles:k,instructions:u,instructions:k,context-switches,cpu-migrations,cache-misses,task-clock",
+                                    "-p", ",".join(str(p) for p in s.pids())])
+        time.sleep(0.3)
+        accepts = upstream_accepts(BACKEND)
+        r = load(s.port, q, 5, load_cpu)
+        r["upstream_connections"] = upstream_accepts(BACKEND) - accepts - 1
+        counted.send_signal(signal.SIGINT)
+        counted.wait()
+        json.dump(r, open(f"{profiles}/{name}-stat-load.json", "w"), indent=1)
+        data = f"{WORK}/stacks.data"
+        record = subprocess.Popen(["perf", "record", "-N", "-F", "999", "-m", "16M", "--call-graph", "dwarf,24576", "-o", data,
+                                   "-p", ",".join(str(p) for p in s.pids())],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        time.sleep(0.5)
+        cpu0 = s.usage()[2]
+        r = load(s.port, q, 12, load_cpu)
+        cpu1 = s.usage()[2]
+        record.send_signal(signal.SIGINT)
+        recorded = record.communicate()[1]
+        stop(name)
+        r["user_ticks"], r["system_ticks"], r["perf"] = cpu1[0] - cpu0[0], cpu1[1] - cpu0[1], recorded
+        json.dump(r, open(f"{profiles}/{name}-load.json", "w"), indent=1)
+        with open(f"{profiles}/{name}-self.tsv", "w") as f:
+            subprocess.run(["perf", "report", "-i", data, "--stdio", "--no-children", "-g", "none", "--no-inline",
+                            "--sort", "dso,sym"], stdout=f, stderr=subprocess.STDOUT, timeout=120)
+        subprocess.run(f"perf script -i {data} --no-inline -F comm,event,period,ip,sym,dso 2>{profiles}/{name}-script.err"
+                       f" | gzip > {profiles}/{name}-stacks.gz", shell=True, timeout=240)
+        os.remove(data)
+
+    def wrapped(q, name, tag, command):
+        prefix = f"{WORK}/{name}"
+        write_prefix(prefix, q.get("files", ()), q.get("gzipped", False))
+        wrapper = f"{WORK}/{tag}-{name}"
+        open(wrapper, "w").write(f'#!/bin/sh\nexec {command} {binaries[name]} "$@"\n')
+        os.chmod(wrapper, 0o755)
+        s = start(wrapper, prefix, write_conf(name, q, prefix, len(server_cpu)), server_cpu, name)
+        s.wait()
+        return s
+
+    def requests(s, q, n, file):
+        out = subprocess.run(["taskset", "-c", cpu_list(load_cpu), "h2load-h3", "--h3", "-t", "1", "-c", str(q["connections"]),
+                              "-m", str(q["streams"]), "-n", str(n), url(s.port, q)], capture_output=True, text=True, timeout=60).stdout
+        open(file, "w").write(out)
+
+    def allocations(q, name):
+        for n in (2048, 6144):
+            flag, out = f"{WORK}/flag-{name}", f"{WORK}/allocations-{name}-{n}"
+            open(flag, "wb").write(b"\0")
+            s = wrapped(q, name, "counted", f"env LD_PRELOAD=/perf/count.so COUNT_FLAG={flag} COUNT_OUT={out}")
+            requests(s, q, 512, f"{profiles}/{name}-allocations-warm.txt")
+            with open(flag, "r+b") as f:
+                f.write(b"\1")
+            requests(s, q, n, f"{profiles}/{name}-allocations-{n}.txt")
+            with open(flag, "r+b") as f:
+                f.write(b"\0")
+            s.stop()
+            subprocess.run(f"gzip < {out} > {profiles}/{name}-allocations-{n}.gz", shell=True)
+        if name == "twinx":
+            subprocess.run(f"nm -n {binaries[name]} | gzip > {profiles}/twinx-nm.gz", shell=True)
+
+    def datagrams(q, name):
+        out = f"{WORK}/io-{name}"
+        open(out, "wb").write(bytes(16384))
+        s = wrapped(q, name, "io", f"env LD_PRELOAD=/perf/io.so IO_OUT={out}")
+        load(s.port, q, 1, load_cpu)
+        time.sleep(0.2)
+        before = open(out, "rb").read()
+        r = load(s.port, q, 6, load_cpu)
+        after = open(out, "rb").read()
+        s.stop()
+        a, b = (struct.unpack("2048q", x) for x in (before, after))
+        json.dump({"load": r, "counts": [y - x for x, y in zip(a, b)][:300]}, open(f"{profiles}/{name}-io.json", "w"))
+
+    def ordered(q, name):
+        out = f"{profiles}/{name}-ordered.log"
+        s = wrapped(q, name, "ordered", f"strace -f -r -s 8 -o {out}")
+        requests(s, q, 2560, f"{profiles}/{name}-ordered-load.txt")
+        for pid in s.children():
+            os.kill(pid, signal.SIGTERM)
+        try:
+            s.proc.wait(8)
+        except subprocess.TimeoutExpired:
+            s.stop()
+
+    def syscalls(q, name):
+        prefix, out = f"{WORK}/{name}", f"{profiles}/{name}-syscalls.tsv"
+        write_prefix(prefix, q.get("files", ()), q.get("gzipped", False))
+        wrapper = f"{WORK}/traced-{name}"
+        open(wrapper, "w").write(f'#!/bin/sh\nexec strace -f -c -U name,calls,errors -o {out} {binaries[name]} "$@"\n')
+        os.chmod(wrapper, 0o755)
+        s = start(wrapper, prefix, write_conf(name, q, prefix, len(server_cpu)), server_cpu, name)
+        s.wait()
+        r = load(s.port, q, 4, load_cpu)
+        for pid in s.children():
+            os.kill(pid, signal.SIGTERM)
+        try:
+            s.proc.wait(8)
+        except subprocess.TimeoutExpired:
+            print(f"{name} under strace did not stop", flush=True)
+            s.stop()
+        json.dump(r, open(f"{profiles}/{name}-syscalls-load.json", "w"), indent=1)
+
     def profile(q, kept, run):
         """Writes where twinx spends its CPU in a round of q, by symbol."""
         os.makedirs(profiles, exist_ok=True)
@@ -999,6 +1112,31 @@ def main():
             if not measuring:
                 break
         if args.profile and "not_measured" not in state["twinx"]:
+            for name in names:
+                try:
+                    stacks(q, name)
+                except Exception as e:
+                    print(f"stacks of {name}: {e!r}", flush=True)
+            for name in names:
+                try:
+                    allocations(q, name)
+                except Exception as e:
+                    print(f"allocations of {name}: {e!r}", flush=True)
+            for name in names:
+                try:
+                    datagrams(q, name)
+                except Exception as e:
+                    print(f"datagrams of {name}: {e!r}", flush=True)
+            for name in names:
+                try:
+                    syscalls(q, name)
+                except Exception as e:
+                    print(f"syscalls of {name}: {e!r}", flush=True)
+            for name in names:
+                try:
+                    ordered(q, name)
+                except Exception as e:
+                    print(f"ordered of {name}: {e!r}", flush=True)
             profile(q, kept or {"nginx": state["nginx"]}, run)
         sc["rounds"] = scenario_rounds
         sc["servers"] = {n: {**state[n], "median": median_of(runs[n]), "error_sums": error_sums(runs[n]), "runs": runs[n]} for n in here_names}
