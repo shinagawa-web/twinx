@@ -103,6 +103,8 @@ header site.conf:8 always unevaluated X-Upstream: $upstream_status
 
 The location has an `add_header` of its own, so it does not inherit the server's `X-Frame-Options`, as in nginx. The output format, FastCGI and what it does not do yet are in [docs/explain.md](docs/explain.md).
 
+`twinx explain <config> stream|mail HOST:PORT [-s NAME]` says which server of the `stream` or `mail` block takes a connection, and its settings; NAME is the server name the client sends over TLS ([more](docs/explain.md#stream-and-mail-connections)).
+
 ## How it is built
 
 twinx is built by a loop: Claude Code sessions change the code, and CI compares twinx with nginx 1.30.6 through nginx's own tests, nginx-tests, before anything merges. [docs/experiment.md](docs/experiment.md) describes which files are judged, the loop and what a human decides.

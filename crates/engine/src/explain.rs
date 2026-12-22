@@ -3,8 +3,9 @@ use core::net::IpAddr;
 use crate::addr::Socket;
 use crate::conf::mail::MailRead;
 use crate::conf::stream::StreamRead;
-use crate::conf::{OpOf, ReadConfig, ReadLevel, ReadLocation, ReadServer};
+use crate::conf::{OpOf, ReadConfig, ReadLevel, ReadLocation, ReadServer, Written};
 use crate::location::Match;
+use crate::piece::Piece;
 use crate::request::{Head, authority, h2_header, h2_hop, h3_authority, parse};
 use crate::route;
 use crate::server_name::ServerName;
@@ -40,6 +41,7 @@ pub struct ChosenStream<'a> {
     pub server: &'a StreamRead,
     pub named: Option<&'a ServerName>,
     pub default_at: Option<&'a str>,
+    pub by_name: bool,
     pub rejects: bool,
 }
 
@@ -59,13 +61,38 @@ pub fn choose_stream<'a>(servers: &'a [StreamRead], to: &Connect) -> Result<Chos
         None => None,
     };
     let (server, named, default_at) = found.map_or((default, None, default_at), |(s, n, _)| (s, Some(n), None));
-    Ok(ChosenStream { on, server, named, default_at, rejects: ssl && server.level.tls.reject_handshake })
+    Ok(ChosenStream { on, server, named, default_at, by_name: ssl || preread, rejects: ssl && server.level.tls.reject_handshake })
 }
 
 impl ChosenStream<'_> {
     pub fn server_reason(&self) -> &'static str {
         reason(self.named, self.default_at)
     }
+
+    pub fn settings(&self) -> Vec<Setting> {
+        settings_of(&self.server.written)
+    }
+
+    pub fn not_evaluated(&self, servers: &[StreamRead], to: &Connect) -> Vec<Setting> {
+        let written = |name: &'static str| self.settings().into_iter().filter(move |s| s.name == name);
+        let mut out = Vec::new();
+        if crate::nginx_version::since("1.25") && !to.udp {
+            let ssl = servers.iter().any(|s| s.server.ssl_listen.contains(self.on));
+            let named = || servers.iter().any(|s| !core::ptr::eq(s, self.server) && !s.names.is_empty() && s.server.listen.contains(self.on));
+            if ssl && self.server.level.preread && named() { out.extend(written("ssl_preread")) }
+        }
+        out.extend(written("pass"));
+        if self.text().is_none() { out.extend(written("return")) }
+        out
+    }
+
+    pub fn text(&self) -> Option<String> {
+        self.server.level.ret.as_ref()?.iter().map(|p| match p { Piece::Text(t) => Some(t.as_str()), Piece::Var(_) => None }).collect()
+    }
+}
+
+fn settings_of(written: &[(&'static str, Written)]) -> Vec<Setting> {
+    written.iter().map(|(name, w)| Setting { name, value: w.value.clone(), at: Some(w.at.clone()) }).collect()
 }
 
 fn reason(named: Option<&ServerName>, default_at: Option<&str>) -> &'static str {
@@ -86,7 +113,7 @@ pub struct ChosenMail<'a> {
 
 impl ChosenMail<'_> {
     pub fn settings(&self) -> Vec<Setting> {
-        let mut out: Vec<Setting> = self.server.written.iter().map(|(name, w)| Setting { name, value: w.value.clone(), at: Some(w.at.clone()) }).collect();
+        let mut out = settings_of(&self.server.written);
         if !out.iter().any(|s| s.name == "protocol") {
             let after = out.iter().take_while(|s| s.name == "listen").count();
             out.insert(after, Setting { name: "protocol", value: self.server.server.protocol.name().into(), at: None });

@@ -78,10 +78,12 @@ const TLS_LIBRARY: &str = "built with TLS by rustls, compatible with OpenSSL 3.5
 const USAGE: &str = "usage: twinx [-h] [-v|-V] [-t|-T] [-q] [-s signal] [-p prefix] [-c filename] [-e filename] [-g directives]
        twinx check [--offline] <file>
        twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...]
+       twinx explain <config> stream|mail HOST:PORT [-s NAME]
 
 Commands:
   check          read a configuration without side effects and say what was read and left out
-  explain        say which server and location a request goes to, and what they do with it
+  explain        say which server and location a request goes to, and what they do with it,
+                 or which stream or mail server takes a connection
 
 Options, as nginx's:
   -h, --help     this help
@@ -806,9 +808,9 @@ fn explain(list: &[String]) -> i32 {
     if list.first().is_some_and(|a| a == "-h" || a == "--help") { to_stdout(&format!("{}\n", explain::USAGE)); return 0 }
     if list.len() < 3 { to_stderr(&format!("{}\n", explain::missing())); return 2 }
     let file = PathBuf::from(&list[0]);
-    let ask = match explain::ask(&list[1..]) { Ok(a) => a, Err(e) => { to_stderr(&format!("twinx: {e}\n")); return 2 } };
+    let ask = match explain::asked(&list[1..]) { Ok(a) => a, Err(e) => { to_stderr(&format!("twinx: {e}\n")); return 2 } };
     let read = read_main(&file).and_then(|text| report::analyze(&text, &file, &disk::Disk, &host::AsRoot, twinx_engine::conf::accept).answer.map_err(|r| r.error));
-    match read.and_then(|accepted| explain::explain(&accepted, &ask)) {
+    match read.and_then(|accepted| explain::answer(&accepted, &ask)) {
         Ok(lines) => { lines.iter().for_each(|l| to_stdout(&format!("{l}\n"))); 0 }
         Err(e) => { to_stderr(&format!("twinx: {e}\n")); 1 }
     }

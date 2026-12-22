@@ -8,10 +8,9 @@ use twinx_engine::conf;
 use twinx_engine::conf::mail::MailRead;
 use twinx_engine::conf::stream::StreamRead;
 use twinx_engine::config::{self, Directive, Files, Note};
-use twinx_engine::explain::{self, Ask, Chosen, ChosenStream, Connect, Setting};
+use twinx_engine::explain::{self, Ask, Chosen, Connect, Setting};
 use twinx_engine::follow::{self, Answer, Step};
 use twinx_engine::location::error_page_for;
-use twinx_engine::piece::Piece;
 use twinx_engine::server_name::ServerName;
 use twinx_engine::script;
 use twinx_engine::host::Host;
@@ -891,23 +890,6 @@ fn stream_listen<'a>(s: &'a StreamRead, to: &Connect) -> &'a [Socket] {
     if to.udp { &s.server.udp_listen } else { &s.server.listen }
 }
 
-fn stream_not_evaluated(servers: &[StreamRead], c: &ChosenStream<'_>, to: &Connect) -> Vec<Setting> {
-    let written = |name: &'static str| c.server.written.iter().filter(move |(n, _)| *n == name).map(|(n, w)| Setting { name: n, value: w.value.clone(), at: Some(w.at.clone()) });
-    let mut out = Vec::new();
-    if nginx_version::since("1.25") && !to.udp {
-        let ssl = servers.iter().any(|s| s.server.ssl_listen.contains(c.on));
-        let named = || servers.iter().any(|s| !core::ptr::eq(s, c.server) && !s.names.is_empty() && stream_listen(s, to).contains(c.on));
-        if ssl && c.server.level.preread && named() { out.extend(written("ssl_preread")) }
-    }
-    out.extend(written("pass"));
-    if stream_text(c.server).is_none() { out.extend(written("return")) }
-    out
-}
-
-fn stream_text(s: &StreamRead) -> Option<String> {
-    s.level.ret.as_ref()?.iter().map(|p| match p { Piece::Text(t) => Some(t.as_str()), Piece::Var(_) => None }).collect()
-}
-
 fn connected_json(at: &str, on: &Socket, reason: &str, named: Option<&ServerName>, default_at: Option<&str>, settings: &[Setting]) -> String {
     format!(
         "\"server\":{{{},\"reason\":{},\"name\":{},\"address\":{},\"default_at\":{}}},\"location\":null,\"settings\":[{}]",
@@ -936,10 +918,9 @@ fn stream_json(servers: &[StreamRead], to: &Connect, notes: &[Note], unread: boo
     };
     let addresses = to.unix.is_none() && servers.iter().flat_map(|s| stream_listen(s, to)).any(|a| a.is_stand_in() && a != c.on && matches!(a, Socket::Inet(a) if a.port() == to.port));
     if c.rejects { return answer(None, notes, Some("unrecognized_name"), None, NOTHING, &[], UNFOLLOWED, unread || addresses) }
-    let settings: Vec<Setting> = c.server.written.iter().map(|(name, w)| Setting { name, value: w.value.clone(), at: Some(w.at.clone()) }).collect();
-    let chosen = connected_json(&c.server.at, c.on, c.server_reason(), c.named, c.default_at, &settings);
-    let open = stream_not_evaluated(servers, &c, to);
-    let text = stream_text(c.server).filter(|_| open.is_empty());
+    let chosen = connected_json(&c.server.at, c.on, c.server_reason(), c.named, c.default_at, &c.settings());
+    let open = c.not_evaluated(servers, to);
+    let text = c.text().filter(|_| open.is_empty());
     let followed = text.map_or(UNFOLLOWED.into(), |t| format!("\"steps\":[],\"answer\":{{\"status\":null,\"text\":{},\"location\":null}}", quote(&t)));
     answer(None, notes, None, None, &chosen, &open, &followed, unread || addresses || !open.is_empty())
 }

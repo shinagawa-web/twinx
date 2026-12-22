@@ -23,9 +23,43 @@ It prints one line for each of these, in this order, with `FILE:LINE` the direct
 
 A value is the one for this request. `unevaluated` marks one explain cannot know: a variable known only once the response is made, such as `$status`, `$upstream_*` or `$sent_http_*`, or one that `set`, `rewrite` or other request processing gives. Such a line gives the value as written instead. When `proxy_pass` itself uses such a variable, the `upstream` line says `unevaluated` with the URL as written, and so does the `uri` line; when `rewrite`, `set` or `try_files` would run before proxying, the URI is `unevaluated`.
 
+## Stream and mail connections
+
+`twinx explain <config> stream|mail HOST:PORT [-s NAME]` says which server of the `stream` or `mail` block takes a TCP connection to `HOST:PORT`, with the code the engine's WASM `explain` uses. The address is chosen as for a request. `-s NAME`, for `stream` only, is the server name the client sends in its TLS ClientHello: it chooses the server on an address with `listen ... ssl`, or where the default server of the address has `ssl_preread on`. For this `stream.conf`:
+
+```
+events { }
+stream {
+    server {
+        listen 9000;
+        ssl_preread on;
+        proxy_pass 127.0.0.1:9001;
+    }
+    server {
+        listen 9000;
+        server_name b.example;
+        proxy_pass 127.0.0.1:9002;
+    }
+}
+```
+
+it prints:
+
+```
+$ twinx explain stream.conf stream 127.0.0.1:9000 -s b.example
+server stream.conf:8 listen 0.0.0.0:9000 server_name b.example
+listen stream.conf:9 9000
+proxy_pass stream.conf:11 127.0.0.1:9002
+```
+
+- `server FILE:LINE listen ADDR[ default_server][ udp] ... server_name NAME ...`: the server. A mail server has no `server_name` here, as its address alone chooses it.
+- `default_server FILE:LINE ADDR` or `default_server implicit ADDR (the first server there)`, for `stream` when no name chose the server; with `: no server_name matched "NAME"` when `-s` gives a name that could have chosen one.
+- `handshake unrecognized_name`, in place of the lines below, when the stream server has `ssl_reject_handshake on` and the address has `listen ... ssl`.
+- `SETTING FILE:LINE[ unevaluated] VALUE`: each setting as written. In `stream`: `listen`, `ssl_preread`, `proxy_pass`, `pass` and `return`. In `mail`: `listen`, `protocol`, `starttls`, `ssl` and `auth_http`, with `protocol default NAME` for a protocol taken from the port of `listen`. `unevaluated` marks `pass`, a `return` with a variable, and `ssl_preread` on an address with `listen ... ssl` where another server has a name.
+
 ## Exit status
 
-The exit status is 0 when it says where the request goes, 1 when nginx would refuse the configuration, the file cannot be read, the URL is invalid, no server listens on its port or the request would be refused before a server takes it, and 2 when the arguments are wrong. With too few arguments it prints only its usage line and `run "twinx explain -h" for more`. The URL must be absolute, with the scheme and the host: given a path, it says `invalid URL "/api/users": give an absolute URL such as http://example.com/api/users`.
+The exit status is 0 when it says where the request goes, 1 when nginx would refuse the configuration, the file cannot be read, the URL is invalid, no server listens on its port or the request would be refused before a server takes it, and 2 when the arguments are wrong, an invalid `HOST:PORT` among them. With too few arguments it prints only its usage line and `run "twinx explain -h" for more`. The URL must be absolute, with the scheme and the host: given a path, it says `invalid URL "/api/users": give an absolute URL such as http://example.com/api/users`.
 
 ## A FastCGI example
 
@@ -67,5 +101,6 @@ fastcgi_param site.conf:10 unevaluated HTTPS: $https
 
 ## What it does not do yet
 
+- For `stream`, it takes no UDP connection and no unix socket, and does not follow `pass` to the server it names.
 - It does not show the `if` and `limit_except` levels, nor the headers `add_header` adds inside them.
 - It does not run `set` or `rewrite`: values that depend on them are `unevaluated`, and so is the URI when they would run.
