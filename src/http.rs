@@ -5604,7 +5604,7 @@ fn escape_uri(s: &str) -> String {
     crate::vars::bytes(s).into_iter().map(|c| if plain(c) { (c as char).to_string() } else { format!("%{c:02X}") }).collect()
 }
 
-fn name_captures(r: &mut Request, captures: Vec<(String, String)>) {
+pub fn name_captures(r: &mut Request, captures: Vec<(String, String)>) {
     let (numbered, named): (Vec<_>, _) = captures.into_iter().partition(|c| c.0.bytes().all(|b| b.is_ascii_digit()));
     numbered.into_iter().for_each(|(n, v)| r.set_var(&n, v));
     r.captures = named;
@@ -5614,14 +5614,18 @@ pub fn server<'a>(config: &'a Config, listen: SocketAddr, host: Option<&str>, st
     route::server(config, &listen, host, steps)
 }
 
+pub fn unread(server_name: Arc<str>, local: SocketAddr, length: usize) -> Request {
+    Request {
+        method: String::new(), uri: String::new(), target: String::new(), line: String::new(), headers: Vec::new(), host: None,
+        server_name, peer: SocketAddr::from(([127, 0, 0, 1], 1)), local, started: crate::clock::Stamp::now(),
+        pipelined: false, connected: Instant::now(), requests: 1, length, body: Vec::new(), body_file: None,
+        upstream_past: None, upstream: Vec::new(), captures: Vec::new(), shared: Default::default(), ssl: None,
+    }
+}
+
 pub fn route<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr, local: SocketAddr, head: &str) -> Result<(&'a ServerOf<K>, Option<usize>, Request), u16> {
     let default = route::default_server(config, listen);
-    let mut r = Request {
-        method: String::new(), uri: String::new(), target: String::new(), line: String::new(), headers: Vec::new(), host: None,
-        server_name: default.name.clone(), peer: SocketAddr::from(([127, 0, 0, 1], 1)), local, started: crate::clock::Stamp::now(),
-        pipelined: false, connected: Instant::now(), requests: 1, length: head.len(), body: Vec::new(), body_file: None,
-        upstream_past: None, upstream: Vec::new(), captures: Vec::new(), shared: Default::default(), ssl: None,
-    };
+    let mut r = unread(default.name.clone(), local, head.len());
     parse(&mut r, head.as_bytes(), &default.level, false)?;
     let (server, captures, failed) = route::server(config, listen, r.host.as_deref(), &r.shared.steps);
     if failed.is_some() { return Err(500) }

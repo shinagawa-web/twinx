@@ -1,6 +1,16 @@
 # twinx explain
 
-`twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...]` says where a request would go: which server and location take it, where `proxy_pass` sends it, with which URI and request headers, and which response headers `add_header` adds. It reads the configuration the way `twinx check` does, with no side effects, and picks the server and location with the same code twinx serves with, so it gives no second answer of its own. Like `twinx check`, it is in twinx since v0.7.0 ([installing](../README.md#installing)), and `twinx explain -h` prints the formats below.
+`twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...] [-s NAME] [--http VERSION] [--unix PATH] [-g DIRECTIVES]` says where a request would go: which server and location take it, where `proxy_pass` sends it, with which URI and request headers, and which response headers `add_header` adds. It reads the configuration the way `twinx check` does, with no side effects, and picks the server and location with the same code twinx serves with, so it gives no second answer of its own. Like `twinx check`, it is in twinx since v0.7.0 ([installing](../README.md#installing)), and `twinx explain -h` prints the formats below.
+
+## Options of a request
+
+- `-H 'Name: value'`: a request header; it may be given more than once.
+- `-s NAME`: the server name (SNI) the client sends in its TLS ClientHello. It is read on an address with `listen ... ssl`, and with `--http 3`; elsewhere the client speaks no TLS and it has no effect. When nginx ends the handshake with an alert, as with `ssl_reject_handshake on`, the only line is `handshake unrecognized_name` (or `handshake no_application_protocol` for HTTP/3 on a server with `http3 off`). When NAME chooses a server and the host is another name, a server with `ssl_verify_client` answers 421. Without `-s`, HTTP/1 and HTTP/2 requests are taken as if the handshake succeeded.
+- `--http VERSION`: the HTTP version: `1.0`, `1.1` (the default), `2` or `3`. HTTP/2 is answered with 400 on an address without `http2`, and HTTP/3 needs a `listen ... quic` address.
+- `--unix PATH`: the request comes in on `listen unix:PATH`; the port of `<URL>` is then not used to choose the address. It cannot be given with `--http 3`.
+- `-g DIRECTIVES`: global directives read before the configuration file, as `nginx -g` takes them. `stream` and `mail` take it too.
+
+The files `try_files` asks about, and the index files of a directory it finds, are looked up on the machine `twinx explain` runs on. Without `try_files`, the `file` lines name each index file nginx tries, whether it is there or not.
 
 ## Choosing the server
 
@@ -25,7 +35,7 @@ A value is the one for this request. `unevaluated` marks one explain cannot know
 
 ## Stream and mail connections
 
-`twinx explain <config> stream|mail HOST:PORT [-s NAME]` says which server of the `stream` or `mail` block takes a TCP connection to `HOST:PORT`, with the code the engine's WASM `explain` uses. The address is chosen as for a request. `-s NAME`, for `stream` only, is the server name the client sends in its TLS ClientHello: it chooses the server on an address with `listen ... ssl`, or where the default server of the address has `ssl_preread on`. For this `stream.conf`:
+`twinx explain <config> stream|mail HOST:PORT [-s NAME] [-g DIRECTIVES]` says which server of the `stream` or `mail` block takes a TCP connection to `HOST:PORT`, with the code the engine's WASM `explain` uses. The address is chosen as for a request. `-s NAME`, for `stream` only, is the server name the client sends in its TLS ClientHello: it chooses the server on an address with `listen ... ssl`, or where the default server of the address has `ssl_preread on`. For this `stream.conf`:
 
 ```
 events { }

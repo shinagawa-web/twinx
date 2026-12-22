@@ -433,7 +433,7 @@ fn a_page_chooses_the_server_and_location_the_command_line_explains() {
             for (host, method, target) in [("localhost", "GET", "/"), ("127.0.0.1", "GET", "/a//../x.php?a"), ("www.example.com", "POST", within), ("a", "GET", within.trim_end_matches('/')), ("b", "GET", "/../x")] {
                 let target = if target.is_empty() { "/" } else { target };
                 let authority = format!("{host}:{port}");
-                let line = crate::explain::explain(&accepted, &crate::explain::Ask { method: method.into(), url: format!("http://{authority}{target}"), headers: Vec::new() })
+                let line = crate::explain::explain(&accepted, &crate::explain::Ask { method: method.into(), url: format!("http://{authority}{target}"), headers: Vec::new(), sni: None, version: "HTTP/1.1", unix: None })
                     .map(|lines| (lines[0].split(' ').nth(1).unwrap_or_default().to_string(), lines.iter().find(|l| l.starts_with("location ")).cloned().unwrap_or_default()));
                 let ask = twinx_engine::explain::Ask { method: method.into(), host: host.into(), authority, port, target: target.into(), headers: Vec::new(), bare: Vec::new(), version: "HTTP/1.1".into(), host_header: true, unix: None, files: None, sni: None, resumed_hostname: None };
                 let page = twinx_engine::explain::choose(&accepted.config, &ask).and_then(|c| c.map_err(|status| format!("the request is answered with status {status}")))

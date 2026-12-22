@@ -5,19 +5,41 @@ use crate::conf::LevelMethods;
 use crate::http::{Pass, Run};
 use crate::vars::{Part, Render, Sent, Var};
 use twinx_engine::addr::Socket;
-use twinx_engine::conf::{Accepted, ReadConfig, ReadLevel, ReadLocation, ReadServer};
+use twinx_engine::conf::{Accepted, ReadLevel, ReadLocation, ReadServer};
 use twinx_engine::conf::kind::Plain;
-use twinx_engine::explain::{Connect, Setting};
+use twinx_engine::explain::{Chosen, Connect, Setting};
 use twinx_engine::follow::{self, Answer, Step};
 use twinx_engine::script::{At, Env, Value, Values};
 use twinx_engine::pass::PlainPass;
-use twinx_engine::route;
 
-pub const USAGE: &str = "usage: twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...]
-       twinx explain <config> stream|mail HOST:PORT [-s NAME]
+pub const USAGE: &str = "usage: twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...] [-s NAME] [--http VERSION] [--unix PATH] [-g DIRECTIVES]
+       twinx explain <config> stream|mail HOST:PORT [-s NAME] [-g DIRECTIVES]
 
 Reads <config> as `twinx check` does and says which server and which location
-a request goes to, one line each:
+a request goes to, one line each, as below. The options are:
+
+  -H 'Name: value'  a request header; may be given more than once
+  -s NAME           the server name (SNI) the client sends in its TLS
+                    ClientHello
+  --http VERSION    the HTTP version of the request: 1.0, 1.1 (the default),
+                    2 or 3
+  --unix PATH       the request comes in on listen unix:PATH, not on the
+                    address and port of <URL>
+  -g DIRECTIVES     global directives out of the configuration file, as
+                    nginx -g takes them
+
+-s is read on an address with listen ... ssl, and with --http 3; elsewhere the
+client speaks no TLS and it has no effect. When nginx ends the handshake with
+an alert, that is the only line:
+
+  handshake unrecognized_name|no_application_protocol
+
+Without -s, HTTP/1 and HTTP/2 requests are taken as if the handshake
+succeeded. When NAME chooses a server and the host is another name, a server
+with ssl_verify_client answers 421. --http 2 is answered with 400 on an address
+without http2, and --http 3 needs a listen ... quic address.
+
+The lines are:
 
   server FILE:LINE listen ADDR[ default_server] ... server_name NAME ...
   location FILE:LINE MATCH
@@ -216,6 +238,32 @@ pub struct Ask {
     pub method: String,
     pub url: String,
     pub headers: Vec<(String, String)>,
+    pub sni: Option<String>,
+    pub version: &'static str,
+    pub unix: Option<String>,
+}
+
+fn version(given: &str) -> Result<&'static str, String> {
+    match given {
+        "1.0" => Ok("HTTP/1.0"),
+        "1.1" => Ok("HTTP/1.1"),
+        "2" | "2.0" => Ok("HTTP/2.0"),
+        "3" | "3.0" => Ok("HTTP/3.0"),
+        _ => Err(format!("invalid HTTP version \"{given}\": give 1.0, 1.1, 2 or 3")),
+    }
+}
+
+pub fn globals(list: &[String]) -> Result<(String, Vec<String>), String> {
+    let (first, options) = list.split_at(list.len().min(2));
+    let (mut globals, mut rest) = (String::new(), first.to_vec());
+    for option in options.chunks(2) {
+        match option {
+            [name, value] if name == "-g" => globals = value.clone(),
+            [name] if name == "-g" => return Err("option \"-g\" requires an argument".into()),
+            _ => rest.extend_from_slice(option),
+        }
+    }
+    Ok((globals, rest))
 }
 
 pub fn missing() -> String {
@@ -224,14 +272,23 @@ pub fn missing() -> String {
 
 pub fn ask(list: &[String]) -> Result<Ask, String> {
     let [method, url, rest @ ..] = list else { return Err(missing()) };
-    let mut headers = Vec::new();
+    let mut ask = Ask { method: method.clone(), url: url.clone(), headers: Vec::new(), sni: None, version: "HTTP/1.1", unix: None };
     let mut it = rest.iter();
     while let Some(a) = it.next() {
-        let h = match a.as_str() { "-H" => it.next().ok_or("option \"-H\" requires an argument")?, _ => return Err(format!("invalid option: \"{a}\"")) };
-        let (name, value) = h.split_once(':').ok_or_else(|| format!("invalid header \"{h}\""))?;
-        headers.push((name.trim().to_string(), value.trim().to_string()));
+        if !["-H", "-s", "--http", "--unix"].contains(&a.as_str()) { return Err(format!("invalid option: \"{a}\"")) }
+        let given = it.next().ok_or_else(|| format!("option \"{a}\" requires an argument"))?;
+        match a.as_str() {
+            "-s" => ask.sni = Some(given.clone()),
+            "--http" => ask.version = version(given)?,
+            "--unix" => ask.unix = Some(given.strip_prefix("unix:").unwrap_or(given).to_string()),
+            _ => {
+                let (name, value) = given.split_once(':').ok_or_else(|| format!("invalid header \"{given}\""))?;
+                ask.headers.push((name.trim().to_string(), value.trim().to_string()));
+            }
+        }
     }
-    Ok(Ask { method: method.clone(), url: url.clone(), headers })
+    if ask.unix.is_some() && ask.version == "HTTP/3.0" { return Err("--http 3 cannot be used with --unix: QUIC runs over UDP".into()) }
+    Ok(ask)
 }
 
 #[derive(Debug, PartialEq)]
@@ -317,15 +374,31 @@ fn url(u: &str) -> Result<(&str, &str, u16, String), String> {
 
 pub fn explain(Accepted { config, passes, .. }: &Accepted, ask: &Ask) -> Result<Vec<String>, String> {
     let (authority, host, port, target) = url(&ask.url)?;
-    let on = twinx_engine::explain::listen(config, host, port, None)?;
     let names = crate::vars::Names { user: config.user_variables.clone(), captures: config.capture_variables.clone(), ..Default::default() };
-    let head = twinx_engine::explain::head(&twinx_engine::explain::Ask {
-        method: ask.method.clone(), host: host.into(), authority: authority.into(), port, target, headers: ask.headers.clone(), bare: Vec::new(), version: "HTTP/1.1".into(), host_header: true, unix: None, files: None, sni: None, resumed_hostname: None,
-    });
-    let (server, location, mut r) = crate::http::route(config, on, crate::unix::of(on), &head).map_err(|status| format!("the request is answered with status {status}"))?;
-    if config.servers.iter().any(|s| s.ssl.contains(on)) { r.ssl = Some(Default::default()) }
+    let h3 = ask.version == "HTTP/3.0";
+    let tls = h3 || {
+        let on = twinx_engine::explain::listen(config, host, port, ask.unix.as_deref())?;
+        config.servers.iter().any(|s| s.ssl.contains(on))
+    };
+    let sni = ask.sni.clone().filter(|_| tls);
+    let sent = twinx_engine::explain::Ask {
+        method: ask.method.clone(), host: host.into(), authority: authority.into(), port, target, headers: ask.headers.clone(), bare: Vec::new(), version: ask.version.into(), host_header: true, unix: ask.unix.clone(), files: None, sni: sni.clone(), resumed_hostname: None,
+    };
+    if let Some(alert) = twinx_engine::explain::handshake(config, &sent)? { return Ok(vec![format!("handshake {alert}")]) }
+    let refused = |status: u16| format!("the request is answered with status {status}");
+    let chosen = twinx_engine::explain::choose(config, &sent)?.map_err(refused)?;
+    let head = twinx_engine::explain::head(&sent);
+    let (server, location, mut r) = if ask.version.starts_with("HTTP/1.") {
+        crate::http::route(config, chosen.on, crate::unix::of(chosen.on), &head)
+    } else {
+        multiplexed(&chosen, head.len())
+    }.map_err(refused)?;
+    if tls {
+        let alpn = match ask.version { "HTTP/2.0" => "h2", "HTTP/3.0" => "h3", _ => "" };
+        r.ssl = Some(std::sync::Arc::new(crate::tls::Session { server_name: sni.unwrap_or_default(), alpn: alpn.into(), ..Default::default() }));
+    }
     let mut lines = vec![server_line(server)];
-    lines.extend(default_line(config, on, r.host.as_deref()));
+    lines.extend(default_line(&chosen, r.host.as_deref()));
     lines.push(location_line(server, location));
     let mut to: std::borrow::Cow<'_, crate::vars::Request> = std::borrow::Cow::Owned(r);
     let shared = to.shared.clone();
@@ -349,6 +422,16 @@ pub fn explain(Accepted { config, passes, .. }: &Accepted, ask: &Ask) -> Result<
     }
     lines.extend(header_lines(followed.level, r));
     Ok(lines)
+}
+
+fn multiplexed<'a>(chosen: &Chosen<'a>, length: usize) -> Result<(&'a ReadServer, Option<usize>, crate::vars::Request), u16> {
+    let (server, asked) = (chosen.server, chosen.asked.clone());
+    let mut r = crate::http::unread(server.name.clone(), crate::unix::of(chosen.on), length);
+    (r.method, r.uri, r.target, r.line, r.headers, r.host) = (asked.method, asked.uri, asked.target, asked.line, asked.headers, asked.host);
+    let captures = asked.vars.into_iter().filter_map(|(n, v)| match v { Value::Known(v) => Some((n, crate::vars::text(&v))), _ => None });
+    crate::http::name_captures(&mut r, captures.collect());
+    let found = crate::http::relocated(server, &r).map_err(|_| 500u16)?;
+    Ok((server, found, r))
 }
 
 fn location_line(server: &ReadServer, location: Option<usize>) -> String {
@@ -540,10 +623,10 @@ fn later(v: &Var, r: &crate::vars::Request) -> bool {
         | Var::ProxyHost | Var::ProxyPort | Var::RequestFilename | Var::RealpathRoot | Var::Set(..))
 }
 
-fn default_line(config: &ReadConfig, on: &Socket, host: Option<&str>) -> Option<String> {
-    if !matches!(route::named(config, on, host, &Default::default()), Ok(None)) { return None }
-    let server = route::default_server(config, on);
-    let by = server.defaults_at.iter().find(|(a, _)| a == on).map_or_else(|| format!("implicit {on} (the first server there)"), |(_, at)| format!("{at} {on}"));
+fn default_line(chosen: &Chosen, host: Option<&str>) -> Option<String> {
+    if chosen.named.is_some() { return None }
+    let on = chosen.on;
+    let by = chosen.default_at().map_or_else(|| format!("implicit {on} (the first server there)"), |at| format!("{at} {on}"));
     Some(format!("default_server {by}: no server_name matched \"{}\"", host.unwrap_or_default()))
 }
 
@@ -593,9 +676,9 @@ mod tests {
     #[test]
     fn reads_the_command_line() {
         let list: Vec<String> = ["GET", "http://a/", "-H", "Host: b", "-H", "X-A:1"].map(String::from).to_vec();
-        assert_eq!(ask(&list).unwrap(), Ask { method: "GET".into(), url: "http://a/".into(), headers: vec![("Host".into(), "b".into()), ("X-A".into(), "1".into())] });
+        assert_eq!(ask(&list).unwrap(), Ask { method: "GET".into(), url: "http://a/".into(), headers: vec![("Host".into(), "b".into()), ("X-A".into(), "1".into())], sni: None, version: "HTTP/1.1", unix: None });
         assert_eq!(ask(&["GET".to_string()]).unwrap_err(), missing());
-        assert_eq!(missing(), "usage: twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...]\nrun \"twinx explain -h\" for more");
+        assert_eq!(missing(), "usage: twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...] [-s NAME] [--http VERSION] [--unix PATH] [-g DIRECTIVES]\nrun \"twinx explain -h\" for more");
         assert!(ask(&["GET", "http://a/", "-X"].map(String::from)).is_err());
         assert_eq!(url("http://a.b:8080/x?y").unwrap(), ("a.b:8080", "a.b", 8080, "/x?y".to_string()));
         assert_eq!(url("https://[::1]?y").unwrap(), ("[::1]", "[::1]", 443, "/?y".to_string()));
@@ -609,12 +692,79 @@ mod tests {
         answer(&accepted(&format!("events {{ }}\n{conf}")).unwrap(), &asked(&list)?)
     }
 
+    fn asked_with(conf: &str, url: &str, options: &[&str]) -> Result<Vec<String>, String> {
+        connected(&format!("http {{\n{conf}\n}}"), &[&["GET", url], options].concat())
+    }
+
+    #[test]
+    fn reads_the_options_of_a_request() {
+        let read = |options: &[&str]| ask(&[&["GET", "http://a/"], options].concat().iter().map(|a| a.to_string()).collect::<Vec<_>>());
+        let got = read(&["-s", "b", "--http", "2", "--unix", "unix:/s", "-H", "A: -g"]).unwrap();
+        assert_eq!((got.sni.as_deref(), got.version, got.unix.as_deref()), (Some("b"), "HTTP/2.0", Some("/s")));
+        assert_eq!(read(&["--http", "1.0"]).unwrap().version, "HTTP/1.0");
+        assert_eq!(read(&["--http", "4"]).unwrap_err(), "invalid HTTP version \"4\": give 1.0, 1.1, 2 or 3");
+        for option in ["-H", "-s", "--http", "--unix"] {
+            assert_eq!(read(&[option]).unwrap_err(), format!("option \"{option}\" requires an argument"));
+            assert!(USAGE.contains(&format!("\n  {option} ")), "{option}");
+        }
+        assert!(read(&["--http", "3", "--unix", "/s"]).is_err());
+    }
+
+    #[test]
+    fn takes_the_global_directives_out_of_the_options() {
+        let list = |l: &[&str]| l.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        assert_eq!(globals(&list(&["GET", "u", "-H", "-g", "-g", "user a;", "-s", "b"])), Ok(("user a;".into(), list(&["GET", "u", "-H", "-g", "-s", "b"]))));
+        assert_eq!(globals(&list(&["mail", "a:25"])), Ok((String::new(), list(&["mail", "a:25"]))));
+        assert_eq!(globals(&list(&["GET", "u", "-g"])), Err("option \"-g\" requires an argument".into()));
+    }
+
+    #[test]
+    fn takes_the_request_on_a_unix_socket() {
+        let conf = "server { listen 80; server_name a; }\nserver { listen unix:/s;\nlocation / { add_header X $server_protocol; } }";
+        assert_eq!(asked_with(conf, "http://a/", &["--unix", "/s"]).unwrap()[..3], [
+            "server t:4 listen unix:/s server_name \"\"", "default_server implicit unix:/s (the first server there): no server_name matched \"a\"", "location t:5 /",
+        ]);
+        assert_eq!(asked_with(conf, "http://a/", &["--unix", "/t"]), Err("no server listens on unix:/t".into()));
+    }
+
+    #[test]
+    fn says_what_the_server_name_of_the_handshake_changes() {
+        let conf = "server { listen 443 ssl; ssl_reject_handshake on; }\nserver { listen 443 ssl; server_name a; ssl_certificate c; ssl_certificate_key k; add_header X $ssl_server_name always; }\nserver { listen 443 ssl; server_name v; ssl_certificate c; ssl_certificate_key k; ssl_client_certificate c; ssl_verify_client on; }\nserver { listen 80; server_name a; }";
+        assert_eq!(asked_with(conf, "https://a/", &["-s", "x"]).unwrap(), ["handshake unrecognized_name"]);
+        let said = asked_with(conf, "https://a/", &["-s", "a"]).unwrap();
+        assert!(said[0].starts_with("server t:4 ") && said.contains(&"header t:4 always X: a".to_string()), "{said:?}");
+        assert_eq!(asked_with(conf, "https://v/", &["-s", "a"]), Err("the request is answered with status 421".into()));
+        assert!(asked_with(conf, "https://v/", &["-s", "v"]).unwrap()[0].starts_with("server t:5 "));
+        assert!(asked_with(conf, "http://a/", &["-s", "x"]).unwrap()[0].starts_with("server t:6 "));
+    }
+
+    #[test]
+    fn says_what_the_http_version_changes() {
+        let conf = "server { listen 80; server_name ~^(?<n>b)(.)$; http2 on;\nlocation / { add_header X \"$server_protocol $http2 $n $2 $http_x_a $host $request_uri\" always; } }\nserver { listen 81; }";
+        let header = |options: &[&str]| asked_with(conf, "http://b1/p?q", options).unwrap().last().unwrap().clone();
+        assert_eq!(header(&["-H", "X-A: v"]), "header t:4 always X: HTTP/1.1  b 1 v b1 /p?q");
+        assert_eq!(header(&["--http", "1.0"]), "header t:4 always X: HTTP/1.0  b 1  b1 /p?q");
+        assert_eq!(header(&["--http", "2", "-H", "X-A: v"]), "header t:4 always X: HTTP/2.0 h2c b 1 v b1 /p?q");
+        assert_eq!(asked_with(conf, "http://a:81/", &["--http", "2"]), Err("the request is answered with status 400".into()));
+        assert_eq!(asked_with(conf, "http://a/", &["--http", "3"]), Err("no server listens on port 80 with quic".into()));
+    }
+
+    #[test]
+    fn takes_an_http3_request_on_a_quic_address() {
+        let keys = "ssl_certificate c; ssl_certificate_key k;";
+        let conf = format!("server {{ listen 443 ssl; server_name a; {keys} }}\nserver {{ listen 443 quic; server_name b; {keys}\nlocation / {{ add_header X \"$server_protocol $https\" always; }} }}");
+        let said = asked_with(&conf, "https://a/", &["--http", "3"]).unwrap();
+        assert!(said[0].starts_with("server t:4 "), "{said:?}");
+        assert_eq!(said[1..3], ["default_server implicit 0.0.0.0:443 (the first server there): no server_name matched \"a\"", "location t:5 /"]);
+        assert_eq!(said.last().unwrap(), "header t:5 always X: HTTP/3.0 on");
+    }
+
     #[test]
     fn reads_the_command_line_of_a_connection() {
         let read = |list: &[&str]| asked(&list.iter().map(|a| a.to_string()).collect::<Vec<_>>());
         assert_eq!(read(&["stream", "a:90", "-s", "b"]), Ok(Asked::Stream { host: "a".into(), port: 90, sni: Some("b".into()) }));
         assert_eq!(read(&["mail", "[::1]:25"]), Ok(Asked::Mail { host: "[::1]".into(), port: 25 }));
-        assert_eq!(read(&["GET", "http://a/"]), Ok(Asked::Http(Ask { method: "GET".into(), url: "http://a/".into(), headers: Vec::new() })));
+        assert_eq!(read(&["GET", "http://a/"]), Ok(Asked::Http(Ask { method: "GET".into(), url: "http://a/".into(), headers: Vec::new(), sni: None, version: "HTTP/1.1", unix: None })));
         assert_eq!(read(&["stream"]), Err(missing()));
         assert_eq!(read(&["mail", "a:25", "-s", "b"]), Err("invalid option: \"-s\"".into()));
         assert_eq!(read(&["stream", "a:90", "-H", "A: b"]), Err("invalid option: \"-H\"".into()));
@@ -622,7 +772,7 @@ mod tests {
         for bad in ["a", ":90", "a:", "a:99999", "::1:90", "http://a:90"] {
             assert_eq!(read(&["stream", bad]), Err(format!("invalid address \"{bad}\": give HOST:PORT such as 127.0.0.1:9000")));
         }
-        assert!(USAGE.contains("\n       twinx explain <config> stream|mail HOST:PORT [-s NAME]\n"));
+        assert!(USAGE.contains("\n       twinx explain <config> stream|mail HOST:PORT [-s NAME] [-g DIRECTIVES]\n"));
     }
 
     #[test]

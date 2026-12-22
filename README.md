@@ -72,7 +72,7 @@ The exit status is 0 when it reads to the end with no unknown directive and no L
 
 ## Explaining a request
 
-`twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...]` says which server and location take a request, where `proxy_pass` sends it, with which URI and request headers, and which response headers `add_header` adds. For this `site.conf`:
+`twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...] [-s NAME] [--http VERSION] [--unix PATH] [-g DIRECTIVES]` says which server and location take a request, where `proxy_pass` sends it, with which URI and request headers, and which response headers `add_header` adds. For this `site.conf`:
 
 ```
 server {
@@ -101,9 +101,9 @@ proxy_header default *: the request's other headers but host, connection, conten
 header site.conf:8 always unevaluated X-Upstream: $upstream_status
 ```
 
-The location has an `add_header` of its own, so it does not inherit the server's `X-Frame-Options`, as in nginx. The output format, FastCGI and what it does not do yet are in [docs/explain.md](docs/explain.md).
+The location has an `add_header` of its own, so it does not inherit the server's `X-Frame-Options`, as in nginx. The options, the output format, FastCGI and what it does not do yet are in [docs/explain.md](docs/explain.md).
 
-`twinx explain <config> stream|mail HOST:PORT [-s NAME]` says which server of the `stream` or `mail` block takes a connection, and its settings; NAME is the server name the client sends over TLS ([more](docs/explain.md#stream-and-mail-connections)).
+`twinx explain <config> stream|mail HOST:PORT [-s NAME] [-g DIRECTIVES]` says which server of the `stream` or `mail` block takes a connection, and its settings; NAME is the server name the client sends over TLS ([more](docs/explain.md#stream-and-mail-connections)).
 
 ## How it is built
 
