@@ -68,11 +68,11 @@ $ echo $?
 1
 ```
 
-The exit status is 0 when it reads to the end with no unknown directive and no Lua, 1 when the configuration has an unknown directive (a misspelled one comes with `did you mean "proxy_pass"?`) or a Lua directive, as `nginx -t` refuses both, when nginx would refuse it in another way, or when the file cannot be read, and 2 when it is not given one file. `twinx check --offline <file>` loads no certificate, key or other TLS file and resolves no host name of `listen`, http `upstream` servers, the http `*_pass` directives, mail `auth_http` or syslog servers; in http it lists the files, and the names of `listen`, `upstream` servers and `proxy_pass`, as not loaded or not resolved. Names of stream upstreams, stream `proxy_pass` and `pass`, and `set_real_ip_from` are still resolved. It is meant for a configuration checked away from the server it is for. `twinx check --nginx VERSION <file>` answers for another nginx version, from 1.18 to 1.31, such as `1.24`; `twinx explain` takes the same option. `twinx check -p PREFIX <file>` names the prefix a relative `load_module` is resolved against, such as `/etc/nginx` for the official nginx image; the default is `/usr/local/twinx/`. More in [docs/check.md](docs/check.md).
+The exit status is 0 when it reads to the end with no unknown directive and no Lua, 1 when the configuration has an unknown directive (a misspelled one comes with `did you mean "proxy_pass"?`) or a Lua directive, as `nginx -t` refuses both, when nginx would refuse it in another way, or when the file cannot be read, and 2 when it is not given one file. `twinx check --offline <file>` loads no certificate, key or other TLS file and resolves no host name of `listen`, http `upstream` servers, the http `*_pass` directives, mail `auth_http` or syslog servers; in http it lists the files, and the names of `listen`, `upstream` servers and `proxy_pass`, as not loaded or not resolved. Names of stream upstreams, stream `proxy_pass` and `pass`, and `set_real_ip_from` are still resolved. It is meant for a configuration checked away from the server it is for. `twinx check --nginx VERSION <file>` answers for another nginx version, from 1.18 to 1.31, such as `1.24`; `twinx explain` takes the same option. `twinx check -p PREFIX <file>` names the prefix a relative `load_module` is resolved against, by default `/etc/nginx`, the one of nginx.org's packages and the official nginx image; `twinx explain` takes the same option. More in [docs/check.md](docs/check.md).
 
 ## Explaining a request
 
-`twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...] [-s NAME] [--http VERSION] [--unix PATH] [-g DIRECTIVES] [--nginx VERSION]` says which server and location take a request, where `proxy_pass` sends it, with which URI and request headers, and which response headers `add_header` adds. For this `site.conf`:
+`twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...] [-s NAME] [--http VERSION] [--unix PATH] [-g DIRECTIVES] [--nginx VERSION] [-p PREFIX]` says which server and location take a request, where `proxy_pass` sends it, with which URI and request headers, and which response headers `add_header` adds. For this `site.conf`:
 
 ```
 server {
@@ -103,7 +103,7 @@ header site.conf:8 always unevaluated X-Upstream: $upstream_status
 
 The location has an `add_header` of its own, so it does not inherit the server's `X-Frame-Options`, as in nginx. The options, the output format, FastCGI and what it does not do yet are in [docs/explain.md](docs/explain.md).
 
-`twinx explain <config> stream|mail HOST:PORT [-s NAME] [-g DIRECTIVES] [--nginx VERSION]` says which server of the `stream` or `mail` block takes a connection, and its settings; NAME is the server name the client sends over TLS ([more](docs/explain.md#stream-and-mail-connections)).
+`twinx explain <config> stream|mail HOST:PORT [-s NAME] [-g DIRECTIVES] [--nginx VERSION] [-p PREFIX]` says which server of the `stream` or `mail` block takes a connection, and its settings; NAME is the server name the client sends over TLS ([more](docs/explain.md#stream-and-mail-connections)).
 
 ## How it is built
 

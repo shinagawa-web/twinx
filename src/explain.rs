@@ -12,8 +12,8 @@ use twinx_engine::follow::{self, Answer, Step};
 use twinx_engine::script::{At, Env, Value, Values};
 use twinx_engine::pass::PlainPass;
 
-pub const USAGE: &str = "usage: twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...] [-s NAME] [--http VERSION] [--unix PATH] [-g DIRECTIVES] [--nginx VERSION]
-       twinx explain <config> stream|mail HOST:PORT [-s NAME] [-g DIRECTIVES] [--nginx VERSION]
+pub const USAGE: &str = "usage: twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...] [-s NAME] [--http VERSION] [--unix PATH] [-g DIRECTIVES] [--nginx VERSION] [-p PREFIX]
+       twinx explain <config> stream|mail HOST:PORT [-s NAME] [-g DIRECTIVES] [--nginx VERSION] [-p PREFIX]
 
 Reads <config> as `twinx check` does and says which server and which location
 a request goes to, one line each, as below. The options are:
@@ -30,6 +30,10 @@ a request goes to, one line each, as below. The options are:
   --nginx VERSION   the nginx version to answer for, from 1.18 to 1.31; only
                     the minor of a full version such as 1.24.0 counts (the
                     default is 1.30)
+  -p PREFIX         the prefix nginx is started with, which a relative
+                    load_module is resolved against (default: /etc/nginx, as
+                    in nginx.org's packages and images); other relative paths
+                    are resolved against the directory of <config>
 
 -s is read on an address with listen ... ssl, and with --http 3; elsewhere the
 client speaks no TLS and it has no effect. When nginx ends the handshake with
@@ -431,7 +435,7 @@ fn multiplexed<'a>(chosen: &Chosen<'a>, length: usize) -> Result<(&'a ReadServer
     let (server, asked) = (chosen.server, chosen.asked.clone());
     let mut r = crate::http::unread(server.name.clone(), crate::unix::of(chosen.on), length);
     (r.method, r.uri, r.target, r.line, r.headers, r.host) = (asked.method, asked.uri, asked.target, asked.line, asked.headers, asked.host);
-    let captures = asked.vars.into_iter().filter_map(|(n, v)| match v { Value::Known(v) => Some((n, crate::vars::text(&v))), _ => None });
+    let captures = asked.vars.into_inner().into_iter().filter_map(|(n, v)| match v { Value::Known(v) => Some((n, crate::vars::text(&v))), _ => None });
     crate::http::name_captures(&mut r, captures.collect());
     let found = crate::http::relocated(server, &r).map_err(|_| 500u16)?;
     Ok((server, found, r))
@@ -681,7 +685,7 @@ mod tests {
         let list: Vec<String> = ["GET", "http://a/", "-H", "Host: b", "-H", "X-A:1"].map(String::from).to_vec();
         assert_eq!(ask(&list).unwrap(), Ask { method: "GET".into(), url: "http://a/".into(), headers: vec![("Host".into(), "b".into()), ("X-A".into(), "1".into())], sni: None, version: "HTTP/1.1", unix: None });
         assert_eq!(ask(&["GET".to_string()]).unwrap_err(), missing());
-        assert_eq!(missing(), "usage: twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...] [-s NAME] [--http VERSION] [--unix PATH] [-g DIRECTIVES] [--nginx VERSION]\nrun \"twinx explain -h\" for more");
+        assert_eq!(missing(), "usage: twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...] [-s NAME] [--http VERSION] [--unix PATH] [-g DIRECTIVES] [--nginx VERSION] [-p PREFIX]\nrun \"twinx explain -h\" for more");
         assert!(ask(&["GET", "http://a/", "-X"].map(String::from)).is_err());
         assert_eq!(url("http://a.b:8080/x?y").unwrap(), ("a.b:8080", "a.b", 8080, "/x?y".to_string()));
         assert_eq!(url("https://[::1]?y").unwrap(), ("[::1]", "[::1]", 443, "/?y".to_string()));
@@ -775,7 +779,7 @@ mod tests {
         for bad in ["a", ":90", "a:", "a:99999", "::1:90", "http://a:90"] {
             assert_eq!(read(&["stream", bad]), Err(format!("invalid address \"{bad}\": give HOST:PORT such as 127.0.0.1:9000")));
         }
-        assert!(USAGE.contains("\n       twinx explain <config> stream|mail HOST:PORT [-s NAME] [-g DIRECTIVES] [--nginx VERSION]\n"));
+        assert!(USAGE.contains("\n       twinx explain <config> stream|mail HOST:PORT [-s NAME] [-g DIRECTIVES] [--nginx VERSION] [-p PREFIX]\n"));
     }
 
     #[test]
