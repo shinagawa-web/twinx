@@ -1,0 +1,16 @@
+conf = '''
+load_module modules/ngx_http_xslt_filter_module.so;
+events { }
+http {
+    server {
+        listen 8080;
+        location / {
+            xml_entities /x/a.dtd;
+            xml_entities /missing.dtd;
+        }
+    }
+}
+'''
+
+[files]
+"/x/a.dtd" = '''<!ENTITY a "b">'''

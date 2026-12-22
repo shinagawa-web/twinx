@@ -2,6 +2,7 @@ use super::*;
 
 impl Builder<'_> {
     pub fn http(&mut self, block: &[Directive], end: &str, error_log_id: Option<usize>) -> Result<Vec<ReadServer>, String> {
+        self.before_http = self.journal.len();
         let (temp, proxy_temp, fastcgi_temp, scgi_temp, uwsgi_temp) = (self.prefixed(&self.default_temp("client_body")), self.prefixed(&self.default_temp("proxy")), self.prefixed(&self.default_temp("fastcgi")), self.prefixed(&self.default_temp("scgi")), self.prefixed(&self.default_temp("uwsgi")));
         let mut ssl = ReadSslTo { session_reuse: true, verify_depth: 1, protocols: crate::tls_names::default_protocols(), ..ReadSslTo::default() };
         self.ssl_to_tls(&mut ssl, true, "proxy", true);
@@ -147,6 +148,7 @@ impl Builder<'_> {
         let servers = block.iter().enumerate().filter(|(_, d)| d.name == "server");
         let servers: Vec<ReadServer> = servers.map(|(i, d)| { self.later.after = i; self.server(d.block.as_deref().unwrap_or_default(), &level, &d.at, &d.end).map(|s| ReadServer { at: d.at.clone(), ..s }) }).collect::<Result<_, _>>()?;
         self.later = Later::default();
+        if let Some(e) = &self.sheet { return Err(e.clone()) }
         let analysis = self.analysis;
         let wrapped = self.partial.contains(&Context::Http);
         let http_end = (!wrapped).then_some(end);
