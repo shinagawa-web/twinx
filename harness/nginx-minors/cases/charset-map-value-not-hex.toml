@@ -1,0 +1,11 @@
+conf = '''
+events { }
+http {
+    charset_map a b {
+        zz 11;
+    }
+    server {
+        listen 8080;
+    }
+}
+'''

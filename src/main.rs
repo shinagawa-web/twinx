@@ -1202,7 +1202,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("ok.conf"), "events { }\n").unwrap();
         let load = |conf: &str, g: &str| load_unguarded(&args(&strings(&["-p", dir.to_str().unwrap(), "-c", conf, "-g", g])).unwrap()).err();
-        let invalid = "invalid value \"abc\" in \"worker_processes\" directive in command line";
+        let invalid = "\"worker_processes\" directive invalid value in command line";
         assert_eq!(load("ok.conf", "worker_processes abc;").as_deref(), Some(invalid));
         assert_eq!(load("missing.conf", "worker_processes abc;").as_deref(), Some(invalid));
         assert_eq!(load("missing.conf", "nosuch;").as_deref(), Some("unknown directive \"nosuch\" in command line"));

@@ -326,7 +326,7 @@ fn name_lookups_go_through_host() {
 fn worker_processes() {
     assert_eq!(build_text("worker_processes 2; events { }").unwrap().workers, 2);
     assert!(build_text("worker_processes auto; events { }").unwrap().workers >= 1);
-    assert_eq!(build_text("worker_processes x;").unwrap_err(), "invalid value \"x\" in \"worker_processes\" directive in t.conf:1");
+    assert_eq!(build_text("worker_processes x;").unwrap_err(), "\"worker_processes\" directive invalid value in t.conf:1");
 }
 
 #[test]

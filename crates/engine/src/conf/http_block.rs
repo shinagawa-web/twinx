@@ -179,6 +179,7 @@ impl Builder<'_> {
         if default("uwsgi_temp_path") { self.temp_path("uwsgi_temp", &[1, 2], None)?; }
         if default("scgi_temp_path") { self.temp_path("scgi_temp", &[1, 2], None)?; }
         block.iter().filter(|d| d.name == "server").try_for_each(|d| same_locations(d.block.as_deref().unwrap_or_default()))?;
+        if let Some(e) = crate::charset::without_map(block, &level.charset_maps).filter(|_| self.all_read(&[Context::Http, Context::HttpServer, Context::HttpLocation])) { self.failed_at_http_end = true; return Err(e) }
         Ok(servers)
     }
 }

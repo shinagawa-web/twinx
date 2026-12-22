@@ -11442,7 +11442,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let dir = std::env::temp_dir().join(format!("twinx-charset-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let text = format!("http {{ charset_map B A {{ 58 59; }} server {{ error_log {d}/e.log; location /r {{ charset A; source_charset B; }} \
-                            location /o {{ charset B; override_charset on; }} location /t {{ charset A; charset_types text/foo; }} location /n {{ charset C; source_charset B; }} }} }}", d = dir.display());
+                            location /o {{ charset B; override_charset on; }} location /t {{ charset A; charset_types text/foo; }} location /n {{ charset $arg_c; source_charset B; }} }} }}", d = dir.display());
         let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         let run = |target: &str, ctype: &str, status: u16, headers: Vec<(String, String)>| {
@@ -11459,7 +11459,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(run("/r", "text/html; charset=A", 200, vec![]), ("text/html; charset=A".into(), "XYZ".into()));
         assert_eq!(run("/o", "text/html; charset=\"A\"", 200, vec![]), ("text/html; charset=B".into(), "XXZ".into()));
         assert_eq!(run("/t", "text/foo", 200, vec![]), ("text/foo; charset=A".into(), "XYZ".into()));
-        assert_eq!(run("/n", "text/html", 200, vec![]), ("text/html".into(), "XYZ".into()));
+        assert_eq!(run("/n?c=C", "text/html", 200, vec![]), ("text/html".into(), "XYZ".into()));
         assert!(std::fs::read_to_string(dir.join("e.log")).unwrap().contains("no \"charset_map\" between the charsets \"B\" and \"C\""));
         let (_, r) = request("GET /x HTTP/1.0\n\n");
         let accel = |v: &str| vec![("X-Accel-Charset".to_string(), v.to_string())];

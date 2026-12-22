@@ -1,0 +1,13 @@
+conf = '''
+events { }
+http {
+    charset_map a c { }
+    server {
+        listen 8080;
+        location / {
+            charset a;
+            source_charset b;
+        }
+    }
+}
+'''
