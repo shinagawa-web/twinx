@@ -2280,15 +2280,17 @@ mod tests {
         {
             let feeding = async {
                 let mut server = Some(server);
+                let taken = async || for _ in 0..32 { tokio::task::yield_now().await; };
                 for piece in pieces {
                     if server.as_mut().unwrap().write_all(piece).await.is_err() { break }
-                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    taken().await;
                 }
                 if closes { server.take(); }
+                taken().await;
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 server
             };
-            let reading = async { let _ = crate::stream::within(Some(Duration::from_millis(50 + 2 * pieces.len() as u64)), ours.read_to_end(&mut answer)).await; };
+            let reading = async { let _ = ours.read_to_end(&mut answer).await; };
             tokio::pin!(feeding, reading);
             tokio::select! { _ = &mut feeding => {} () = &mut reading => {} }
         }
@@ -2708,6 +2710,7 @@ mod tests {
             assert_eq!(passed(&[&[head(&hints[..1]), head(&[ok, field])].concat()], false), ("HTTP/1.1 103 \r\n\r\n".to_string(), End::Failed, vec![]), "{field:?}");
             let trailers = framed(HEADERS, END_HEADERS | END_STREAM, 1, &block(&[("x-t", "1"), field]));
             assert_eq!(passed(&[&head(&[ok]), &framed(DATA, 0, 1, b"ok"), &trailers], false), ("HTTP/1.1 200 \r\n\r\nok".to_string(), End::Failed, vec![]), "{field:?}");
+            assert_eq!(passed(&[&[head(&[ok]), framed(DATA, 0, 1, b"ok"), trailers].concat()], false), ("HTTP/1.1 200 \r\n\r\n".to_string(), End::Failed, vec![]), "{field:?}");
         }
         for field in [(":status", "200"), (":x", "1")] {
             let trailers = framed(HEADERS, END_HEADERS | END_STREAM, 1, &block(&[field]));
