@@ -252,7 +252,12 @@ impl Upstream {
     }
 
     pub fn now(self: &Arc<Self>) -> Arc<Upstream> {
-        self.resolved.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone().unwrap_or_else(|| self.clone())
+        self.renewed().unwrap_or_else(|| self.clone())
+    }
+
+    pub fn renewed(&self) -> Option<Arc<Upstream>> {
+        if self.resolving.is_empty() { return None }
+        self.resolved.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     fn with(&self, resolved: &[Vec<Found>]) -> Upstream {
@@ -539,6 +544,8 @@ impl Upstream {
     }
 
     pub fn done(&self, i: usize, failed: bool) -> bool {
+        let sticky = !self.sticky_route.is_empty() || self.sticky_cookie.is_some() || self.sticky_learn.is_some();
+        if !failed && self.peers.len() == 1 && !sticky && matches!(self.balance, Balance::RoundRobin) { return false }
         let mut state = self.lock();
         let (p, s) = (&self.peers[i], &mut state[i]);
         if !failed {

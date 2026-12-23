@@ -178,6 +178,21 @@ have at most `http3_stream_buffer_size` bytes sent and not acknowledged.
 Upstream limits only the whole connection (`send_window`, 10 MB), so all answers
 of a connection were held in memory at once.
 
+## Change 9: a run of padding is one frame (#2438)
+
+`src/frame.rs`, `Iter::try_next`: the `FrameType::PADDING` arm skips all the
+zero bytes that follow and returns one `Frame::Padding` for them, as
+upstream's main branch does. Every reader of the frames skips `Frame::Padding`
+before it counts or logs anything, so only the time changes. The test
+`a_run_of_padding_is_one_frame` in the same file covers it. No place carries a
+comment.
+
+### Why
+
+nginx (`ngx_quic_parse_frame`) skips a run of padding in one loop. Upstream
+0.11.19 returned a frame for every zero byte, and with a client that pads its
+packets this took a third of the CPU of a request.
+
 ## Tests in ci
 
 ci's unit job runs `cargo test` for twinx only; the tests under `src/tests/`
@@ -193,6 +208,7 @@ memory and cover the patches instead:
   (change 5)
 - `an_acknowledgement_due_by_count_goes_with_the_answer` (change 7)
 - `a_stream_holds_no_more_unacknowledged_than_the_stream_buffer_size` (change 8)
+- `frames_before_between_and_after_runs_of_padding_are_all_read` (change 9)
 
 A patch that adds a test here adds its twin under twinx's `src/` and names it
 in this list; `harness/test_ci.py` checks that every name listed exists.
@@ -218,6 +234,7 @@ in this list; `harness/test_ci.py` checks that every name listed exists.
    change (`git show` the patch commit of #1413) and the reset event
    (`git show` the patch commit of #1503) and the ACK change (`git show` the
    patch commit of #2438) and the limit for a stream (`git show` the patch
-   commit of #2492), each in its own commit,
+   commit of #2492) and the padding change (`git show` the patch commit of
+   #2438 that changes `src/frame.rs`), each in its own commit,
    then update this file's version and checksum. `diff -r` against the
    unpacked crate must show only these changes and this file.

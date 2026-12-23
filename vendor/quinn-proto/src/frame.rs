@@ -576,7 +576,11 @@ impl Iter {
         let ty = self.bytes.get::<FrameType>()?;
         self.last_ty = Some(ty);
         Ok(match ty {
-            FrameType::PADDING => Frame::Padding,
+            FrameType::PADDING => {
+                let run = self.bytes.iter().take_while(|&&byte| byte == 0).count();
+                self.bytes.advance(run);
+                Frame::Padding
+            }
             FrameType::RESET_STREAM => Frame::ResetStream(ResetStream {
                 id: self.bytes.get()?,
                 error_code: self.bytes.get()?,
@@ -1004,5 +1008,24 @@ mod test {
         let frames = frames(buf);
         assert_eq!(frames.len(), 1);
         assert_matches!(&frames[0], Frame::ImmediateAck);
+    }
+
+    #[test]
+    fn a_run_of_padding_is_one_frame() {
+        let mut buf = vec![0; 40];
+        buf.push(1);
+        buf.push(0);
+        buf.push(1);
+        buf.resize(1200, 0);
+        assert_matches!(
+            frames(buf)[..],
+            [
+                Frame::Padding,
+                Frame::Ping,
+                Frame::Padding,
+                Frame::Ping,
+                Frame::Padding
+            ]
+        );
     }
 }
