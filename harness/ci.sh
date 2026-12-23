@@ -5,10 +5,11 @@ export NGINX_TESTS_ROWS=ci
 
 HARNESS=$(cd "$(dirname "$0")" && pwd)
 IMAGE=$(python3 -c "import sys; sys.path.insert(0, '$HARNESS'); import run_tests; print(run_tests.RUST_IMAGE)")
-CI_TESTS_IMAGE=python@sha256:d1f53c761efb83cc3c238a8ee02e85384c7482f2b282fcbc817e5a38e3d55cd7
+CI_TESTS_IMAGE=buildpack-deps@sha256:f72a59dae9cb6862c944362ab93ec2d99cda8d2b8dbbabfb4b0b8a2ae832ebae
 TWINX_PROFILE=ci
 TWINX_UNIT_PROFILE=unit
 TWINX_UNIT_THREADS=8
+SERVER_TEST_THREADS=16
 OUT="$CI_DIR/out"
 mkdir -p "$OUT" "$CI_DIR/cargo"
 cd "$TWINX_REPO"
@@ -86,9 +87,11 @@ for line in sys.stdin:
 }
 
 run_test_binaries() {
-  local tree=$1 name dir binary status=0 names=() pids=() i
+  local tree=$1 name dir binary threads status=0 names=() pids=() i
   while IFS=$'\t' read -r name dir binary; do
-    timed "$name" rust_in "$tree" none "$dir" "$binary" --test-threads="$TWINX_UNIT_THREADS" \
+    threads=$TWINX_UNIT_THREADS
+    [ "$name" != twinx ] || threads=$SERVER_TEST_THREADS
+    timed "$name" rust_in "$tree" none "$dir" "$binary" --test-threads="$threads" \
       > "$CI_DIR/unit-$name.log" 2>&1 < /dev/null &
     pids+=($!) names+=("$name")
   done
