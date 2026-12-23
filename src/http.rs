@@ -734,17 +734,21 @@ impl Turns {
         Turns { future: Box::pin(turns(steps.clone())), steps }
     }
 
-    async fn answer(client: Client, asked: Asked) -> Option<Client> {
-        let mut turns = TURNS.with_borrow_mut(Vec::pop).unwrap_or_else(Turns::new);
+    fn begin(client: Client, asked: Asked) -> Turns {
+        let turns = TURNS.with_borrow_mut(Vec::pop).unwrap_or_else(Turns::new);
         turns.steps.set(Some(Step::Asked(client, asked)));
+        turns
+    }
+
+    async fn answer(mut self) -> Option<Client> {
         let client = std::future::poll_fn(|cx| {
-            let _ = turns.future.as_mut().poll(cx);
-            match turns.steps.take() {
+            let _ = self.future.as_mut().poll(cx);
+            match self.steps.take() {
                 Some(Step::Answered(client)) => Poll::Ready(client),
-                other => { turns.steps.set(other); Poll::Pending }
+                other => { self.steps.set(other); Poll::Pending }
             }
         }).await;
-        TURNS.with_borrow_mut(|t| if t.len() < SPARE_TURNS { t.push(turns) });
+        TURNS.with_borrow_mut(|t| if t.len() < SPARE_TURNS { t.push(self) });
         client
     }
 }
@@ -794,17 +798,8 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
         };
         let mut timed_out = None;
         scan = Scan::default();
-        if let Some(o) = &mut origin && let Some(f) = &o.fields {
-            match spare_room(f, default.level.header_buffer, buffers) {
-                Some(room) => {
-                    phase.reading();
-                    if room > 0 && !f.ended { crate::stream::read_ready(&mut stream, &mut buf, room); }
-                }
-                None => { buf = f.text(); o.fields = None }
-            }
-        }
+        if let Some(f) = origin.as_mut().and_then(|o| o.fields.take()) { buf = f.text() }
         let (end, overflowed, room) = loop {
-            if origin.as_ref().is_some_and(|o| o.fields.is_some()) { break (0, None, 0) }
             if !buf.is_empty() && !(requests == 1 && crate::h2::PREFACE.starts_with(&buf[..buf.len().min(crate::h2::PREFACE.len())])) { phase.reading() }
             let empty = buf.iter().take_while(|&&c| c == b'\r' || c == b'\n').count();
             buf.drain(..empty);
@@ -876,9 +871,30 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
         drop(known);
         let client = Client { config: owned, stream, buf, addrs: (listen, local, peer, ssl), fresh, origin, connected, requests, piped, nodelay, to_https, idle, min_idle };
         let asked = Asked { default: at, end, overflowed, room, timed_out, started, pipelined, phase };
-        let Some(client) = Turns::answer(client, asked).await else { return };
+        let Some(client) = Turns::begin(client, asked).answer().await else { return };
         (owned, stream, buf, ssl, fresh, origin) = (client.config, client.stream, client.buf, client.addrs.3, client.fresh, client.origin);
         (nodelay, idle, min_idle) = (client.nodelay, client.idle, client.min_idle);
+    }
+}
+
+fn begun(config: Arc<Config>, mut stream: Stream, addrs: crate::h2::Addrs, origin: Box<Origin>) -> Result<Turns, impl Future<Output = ()>> {
+    let listen = addrs.0;
+    let at = config.servers.iter().position(|s| s.listen.contains(&listen)).unwrap_or(0);
+    let buffers = |host: Option<&str>| server(&config, listen, host, &Steps::default()).0.level.large_header_buffers;
+    let room = origin.fields.as_ref().and_then(|f| Some((spare_room(f, config.servers[at].level.header_buffer, buffers)?, f.ended)));
+    let Some((room, ended)) = room else { return Err(Box::pin(connection(config, stream, addrs, Busy::new(), Some(origin), Vec::new()))) };
+    let (started, mut phase, mut buf) = (crate::clock::Stamp::now(), Phase::default(), Vec::new());
+    phase.reading();
+    if room > 0 && !ended { crate::stream::read_ready(&mut stream, &mut buf, room); }
+    let asked = Asked { default: at, end: 0, overflowed: None, room: 0, timed_out: None, started, pipelined: false, phase };
+    let (connected, requests, nodelay) = (origin.connected, origin.number, nodelay_settled(&config, listen, addrs.3.is_some()));
+    Ok(Turns::begin(Client { config, stream, buf, addrs, fresh: Some(Busy::new()), origin: Some(origin), connected, requests, piped: false, nodelay, to_https: false, idle: None, min_idle: Duration::ZERO }, asked))
+}
+
+pub(crate) async fn asked(config: Arc<Config>, stream: Stream, addrs: crate::h2::Addrs, origin: Box<Origin>) {
+    match begun(config, stream, addrs, origin) {
+        Ok(turns) => drop(turns.answer().await),
+        Err(connection) => connection.await,
     }
 }
 
@@ -913,7 +929,7 @@ async fn turn(client: Client, asked: Asked, spare: &mut Spare) -> Option<Client>
             ssl: ssl.clone(),
         };
         let parsed = match origin.as_mut().and_then(|o| o.fields.take()) {
-            Some(f) => twinx_engine::request::parse_fields(head_of(&mut r), f.line, f.headers, &default.level),
+            Some(f) => twinx_engine::request::parse_fields(head_of(&mut r), f.line(), f.headers(), &default.level),
             None => parse(&mut r, &buf[..end], &default.level, matches!(stream, Stream::Pipe(_))),
         };
         phase.writing();
@@ -1106,10 +1122,10 @@ fn overflow(head: &[u8], first: usize, scan: &mut Scan, buffers: impl Fn(Option<
 
 fn spare_room(fields: &crate::h2::AskedHead, first: usize, buffers: impl Fn(Option<&str>) -> (usize, usize)) -> Option<usize> {
     let (mut start, mut cap, mut used, mut at, mut host) = (0, first, 0, 0, None);
-    let headers = fields.headers.iter().map(|(n, v)| (n.len() + v.len() + 4, Some(v).filter(|_| n == "host")));
-    for (len, named) in std::iter::once((fields.line.len() + 2, None)).chain(headers).chain([(2, None)]) {
+    let headers = fields.headers().map(|(n, v)| (n.len() + v.len() + 4, Some(v).filter(|_| n == "host")));
+    for (len, named) in std::iter::once((fields.line().len() + 2, None)).chain(headers).chain([(2, None)]) {
         while at + len > start + cap {
-            let (number, size) = buffers(host.and_then(|h: &String| valid_host(h.trim_matches([' ', '\t']))).as_deref());
+            let (number, size) = buffers(host.and_then(|h: &str| valid_host(h.trim_matches([' ', '\t']))).as_deref());
             if start + cap - at >= size || used >= number { return None }
             (start, cap, used) = (at, size, used + 1);
         }
@@ -1390,7 +1406,7 @@ impl Response {
 const PIECE: u64 = 32768;
 
 #[derive(Debug)]
-struct FileBody { file: std::fs::File, path: PathBuf, start: u64, len: u64, coder: Option<Box<Coder>>, directio: usize }
+struct FileBody { file: crate::ofc::Handle, path: PathBuf, start: u64, len: u64, coder: Option<Box<Coder>>, directio: usize }
 
 impl FileBody {
     fn read(&self, at: u64, buf: &mut [u8], asked: (&Request, &Level)) -> bool {
@@ -1442,14 +1458,15 @@ impl FileBody {
 
 fn from_cache(e: &mut crate::cache::Found) -> (Option<Arc<Vec<u8>>>, Option<Box<FileBody>>) {
     match e.source.take() {
-        Some(crate::cache::Source { file, path, start, len }) => (None, Some(Box::new(FileBody { file, path, start, len, coder: None, directio: 0 }))),
+        Some(crate::cache::Source { file, path, start, len }) => (None, Some(Box::new(FileBody { file: file.into(), path, start, len, coder: None, directio: 0 }))),
         None => (Some(e.body.clone()), None),
     }
 }
 
 fn load(r: &Request, level: &Level, resp: &mut Response) {
     let Some(mut file) = resp.file.take() else { return };
-    let mut body = Vec::with_capacity(file.len as usize);
+    let mut body = if file.len <= PIECE / 2 && file.coder.is_none() { buffer() } else { Vec::new() };
+    body.reserve_exact(file.len as usize);
     let read = (0..file.len).step_by(1 << 30).all(|at| file.read_spare(at, &mut body, (file.len - at).min(1 << 30) as usize, (r, level)));
     let coded = match file.coder.as_mut() { Some(coder) if read => code_whole(coder, &body), _ => Some(body) };
     match coded.filter(|_| read) {
@@ -1801,6 +1818,11 @@ fn note(resp: &mut Response, rest: &mut Rest, read: usize) {
 impl Rest {
     fn url(&self) -> String {
         self.to.as_ref().map_or_else(String::new, |(scheme, addr, uri)| format!("{scheme}://{}", addr.with_uri(uri)))
+    }
+
+    fn all_here(&self) -> bool {
+        let here = !self.chunked && self.length.is_some_and(|n| n > 0 && self.answer.len() - self.end == n);
+        here && self.slot.is_none() && self.coder.is_none() && self.store.is_none() && self.trailers.is_none() && self.conn.as_ref().is_some_and(|c| c.stream.tcp().is_some())
     }
 
     fn give_back(mut self, ended: bool, whole: bool) {
@@ -3390,14 +3412,14 @@ fn tried_file(tf: &TryFiles, level: &Level, r: &Request) -> Option<(String, Path
     twinx_engine::try_files::tried(tf, level, &r.uri, |t| t.render(r, &Sent::default()), |p| tested(level, r, p).ok().map(|m| m.is_dir()))
 }
 
-fn nonblocking(p: &std::path::Path) -> crate::ofc::Opened {
+fn nonblocking(p: &std::path::Path) -> crate::ofc::Fresh {
     std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(p).and_then(|f| f.metadata().map(|m| (f, m)))
 }
 
 fn opened(level: &Level, r: &Request, p: &std::path::Path) -> crate::ofc::Opened {
     unlinked(level, r, p, libc::O_RDONLY | libc::O_NONBLOCK)?;
     match &level.open_file_cache {
-        None => nonblocking(p),
+        None => nonblocking(p).map(|(file, meta)| (file.into(), meta)),
         Some(cache) => cache.open(p, level.open_file_cache_use, crate::clock::seconds() as u64, nonblocking),
     }
 }
@@ -3690,7 +3712,12 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     };
     let (mut written, mut bytes, mut body, mut trailers, mut data);
     if let Some(rest) = resp.rest.take() {
-        (written, (bytes, data), trailers) = Box::pin(pass(stream, rest, &mut resp, (&out, chunked), pace, (level, r), ending)).await;
+        (written, (bytes, data), trailers) = if !chunked && rest.all_here() {
+            let (written, bytes) = pass_whole(stream, rest, &mut resp, &out, pace, level).await;
+            (written, bytes, Vec::new())
+        } else {
+            Box::pin(pass(stream, rest, &mut resp, (&out, chunked), pace, (level, r), ending)).await
+        };
         (body, cut) = (bytes.saturating_sub(head_len), resp.cut.is_some());
         if let Some(failed) = resp.cut.as_ref().and_then(|c| c.failed.as_ref()) { error_log(level, r, failed); }
     } else if let Some(file) = resp.file.take().filter(|_| r.method != "HEAD" && !silent && !headed) {
@@ -3730,6 +3757,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         (bytes, body) = (bytes + passed, body + passed);
     }
     if written && level.post_action.is_some() { Box::pin(post_action(server, r, level, Some(stream))).await; }
+    if resp.body.capacity() >= 1024 { recycle(std::mem::take(&mut resp.body)); }
     if !level.access_log.is_empty() {
         let status = if resp.http09 { 9 } else { resp.logged.unwrap_or(resp.status) };
         let connection = (!multiplexed(&r.line)).then_some(if resp.status == 101 { "upgrade" } else if keepalive { "keep-alive" } else { "close" });
@@ -3961,6 +3989,34 @@ async fn pass<E: FnOnce(&Response, &mut Vec<u8>) -> Vec<(String, String)>>(strea
     };
     if let Some(mut rest) = rest { note(resp, &mut rest, read); }
     (written, (pace.sent, passed), trailers)
+}
+
+async fn pass_whole(stream: &mut Stream, mut rest: Box<Rest>, resp: &mut Response, head: &[u8], mut pace: Pace, level: &Level) -> (bool, (usize, usize)) {
+    let (answer, end) = (std::mem::take(&mut rest.answer), rest.end);
+    note(resp, &mut rest, answer.len() - end);
+    resp.cut = None;
+    rest.give_back(true, true);
+    let parts = [head, &answer[end..]];
+    let written = match send_now(stream, &parts, &mut pace).await {
+        Some(sent) => sent,
+        None => Box::pin(send_the_rest(stream, &parts, &mut pace, send_timeout(level))).await.unwrap_or_else(|| {
+            if pace.sent == 0 { resp.status = 499; }
+            false
+        }),
+    };
+    recycle(answer);
+    (written, (pace.sent, pace.sent.saturating_sub(head.len())))
+}
+
+async fn send_the_rest<const N: usize>(stream: &mut Stream, parts: &[&[u8]; N], pace: &mut Pace, time: Option<Duration>) -> Option<bool> {
+    let client = RefCell::new(stream);
+    let (mut to, watched) = (Writing(&client), Writing(&client));
+    tokio::select! {
+        biased;
+        sent = send_from(&mut to, parts, pace.sent, pace, time) => Some(sent),
+        () = watched.gone() => None,
+        () = halted() => Some(false),
+    }
 }
 
 struct Incoming<'a> { rest: &'a mut Option<Box<Rest>>, read: &'a mut usize, resp: &'a mut Response, buffers: Buffers, spool: Spool<'a>, of: (&'a Level, &'a Request), buf: Vec<u8>, intake: Intake, came: bool, ended: bool, failed: bool, malformed: bool, unbuffered: bool, why: String }
@@ -4535,9 +4591,9 @@ impl<K: Run> Env for Scope<'_, '_, '_, K> {
     }
 }
 
-use twinx_engine::try_files::os_path;
+use twinx_engine::try_files::{os_path, under};
 
-fn root<K: Kind>(level: &LevelOf<K>, r: &Request) -> PathBuf {
+fn root<'a, K: Kind>(level: &'a LevelOf<K>, r: &Request) -> Cow<'a, std::path::Path> {
     twinx_engine::try_files::dir(level, |t| t.render(r, &Sent::default()))
 }
 
@@ -4790,7 +4846,7 @@ fn mp4(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
     Some(Response { status: 200, ctype: Some(ctype), headers: headers.into_iter().map(field).collect(), body, file, ranges: true, single_range: start.is_some(), ..Response::default() })
 }
 
-fn media_file(level: &Level, r: &Request, path: &std::path::Path) -> Option<Result<(std::fs::File, std::fs::Metadata), Response>> {
+fn media_file(level: &Level, r: &Request, path: &std::path::Path) -> Option<Result<(crate::ofc::Handle, std::fs::Metadata), Response>> {
     match opened(level, r, path) {
         Ok((file, meta)) => meta.is_file().then_some(Ok((file, meta))),
         Err(e) => {
@@ -4837,9 +4893,9 @@ fn flv(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
 
 pub(crate) fn file_path<K: Kind>(level: &LevelOf<K>, r: &Request, prefix: &str) -> PathBuf {
     match &level.alias {
-        Some(_) if level.alias_len.is_none() => root(level, r),
-        Some(_) => os_path(&format!("{}{}", root(level, r).display(), r.uri.get(level.alias_len.unwrap_or(prefix.len())..).unwrap_or_default())),
-        None => os_path(&format!("{}{}", root(level, r).display(), r.uri)),
+        Some(_) if level.alias_len.is_none() => root(level, r).into_owned(),
+        Some(_) => under(&root(level, r), r.uri.get(level.alias_len.unwrap_or(prefix.len())..).unwrap_or_default()),
+        None => under(&root(level, r), &r.uri),
     }
 }
 
@@ -5030,23 +5086,23 @@ fn file_at(level: &Level, r: &Request, path: PathBuf) -> Response {
     let modified = expires::http_date(mtime as i64);
     let ctype = content_type(level, path.extension().and_then(|e| e.to_str()).unwrap_or_default());
     let mut headers = Vec::with_capacity(4);
-    headers.push(("Last-Modified".to_string(), modified));
+    headers.push(("Last-Modified".into(), modified.into()));
     headers.extend(gz.as_ref().map(|_| ("Content-Encoding".into(), "gzip".into())));
     if level.etag {
         let mut etag = String::with_capacity(36);
         let _ = std::fmt::Write::write_fmt(&mut etag, format_args!("\"{mtime:x}-{:x}\"", meta.len()));
-        headers.push(("ETag".to_string(), etag));
+        headers.push(("ETag".into(), etag.into()));
     }
-    headers.push(("Accept-Ranges".to_string(), "bytes".to_string()));
+    headers.push(("Accept-Ranges".into(), "bytes".into()));
     let path = gz.unwrap_or(path);
     let (file, directio) = match level.directio.filter(|&size| size <= meta.len()).map(|_| direct(&file)) {
-        Some(Ok(own)) => (own, (level.directio_alignment.max(1) as usize).next_power_of_two()),
+        Some(Ok(own)) => (own.into(), (level.directio_alignment.max(1) as usize).next_power_of_two()),
         Some(Err(e)) => { log_at(level, r, "alert", &format!("fcntl(O_DIRECT) \"{}\" failed {}", path.display(), os_error(&e)), ""); (file, 0) }
         None => (file, 0),
     };
     let pool_missing = level.aio_pool.as_ref().filter(|_| r.method != "HEAD" && meta.len() > 0).map(|(pool, pools)| (pool.render(r, &Sent::default()), pools)).filter(|(name, pools)| !pools.iter().any(|p| p == name)).map(|(name, _)| name);
     let file = Some(Box::new(FileBody { file, path, start: 0, len: meta.len(), coder: None, directio }));
-    Response { status: 200, ctype: Some(ctype), headers: headers.into_iter().map(field).collect(), file, vary, ranges: true, pool_missing, ..Response::default() }
+    Response { status: 200, ctype: Some(ctype), headers, file, vary, ranges: true, pool_missing, ..Response::default() }
 }
 
 #[cfg(target_os = "linux")]
@@ -5944,13 +6000,13 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
             let rest = Rest { conn: Some(conn), answer, end: 0, length: None, chunked: false, rate: 0, started: start, wait, keep: false, home: None, held: None, trailers: None, slot: None, sizes: Err(level.proxy_buffer_size), coder: None, to: None, store: None, raw: None };
             return Ok((Response { status: 200, proxied: true, http09: true, unbuffered: true, rest: Some(Box::new(rest)), ..Response::default() }, None));
         };
-        if let Some(given) = conn.slot.as_ref().and_then(|slot| slot.lock().unwrap().answered.take()) { break (Cow::Borrowed("HTTP/1.1"), given.fields, end, given.status) }
+        if let Some(given) = conn.slot.as_ref().and_then(|slot| slot.lock().unwrap().answered.take()) { break (Cow::Borrowed("HTTP/1.1"), Some(given.fields), end, given.status) }
         let mut head = std::str::from_utf8(&answer[..end]).map_or_else(|_| Cow::Owned(crate::vars::text(&answer[..end])), Cow::Borrowed);
         let cgi = (level.scgi || level.uwsgi) && status_code(&answer[..end]).is_none();
         if cgi { head = cgi_head(&head, crate::fastcgi::head(&answer[..end]).map_err(|why| invalid(&why))?.map_or(200, |h| h.2)).into() }
         let first = head.split('\n').next().unwrap_or_default().trim_end_matches('\r');
         let status = status_code(head.as_bytes()).unwrap_or_default();
-        if status != 103 { break (head, Vec::new(), end, status) }
+        if status != 103 { break (head, None, end, status) }
         if first.starts_with("HTTP/1.0") { return Err(invalid("upstream sent HTTP/1.0 response with early hints")) }
         let fields = upstream_lines(&head).map(|l| upstream_header(l).ok_or_else(|| invalid(&invalid_header(l)))).collect::<Result<Vec<_>, _>>()?;
         let lines: String = fields.iter().filter(|(n, _)| !hidden(&level.proxy_hide_header, &level.proxy_pass_header, n)).map(|(n, v)| format!("{n}: {v}\r\n")).collect();
@@ -5964,14 +6020,14 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
     let version = head.split(['\r', '\n', ' ']).next().unwrap_or_default();
     let mut resp = Response { status, proxied: true, status_line: (!level.proxy_h2 && status_code(&answer).is_some()).then(|| status_line(&answer)).filter(|l| !usual(l, status)).map(|l| Box::new(l.into())), ..Response::default() };
     const HOP: &[&str] = &["connection", "keep-alive", "transfer-encoding", "content-length"];
-    resp.upstream = if given.is_empty() {
+    resp.upstream = if let Some(given) = given { given.into() } else {
         let mut lines = crate::vars::Head::with_room(head.len());
         for line in upstream_lines(&head) {
             let (name, value) = upstream_header(line).ok_or_else(|| invalid(&invalid_header(line)))?;
             lines.push(name, value);
         }
         lines.into()
-    } else { given.into() };
+    };
     let mut shared = None;
     for (i, (name, value)) in resp.upstream.iter().enumerate() {
         if name.eq_ignore_ascii_case("content-type") { resp.ctype = Some(value.to_string().into()); continue; }
@@ -6407,7 +6463,7 @@ pub(crate) mod tests {
         let second = file_at(&without, &r, path.clone());
         assert_eq!(seen(&second), (0, 0));
         let mut buf = [0u8; 1000];
-        assert_eq!(std::os::unix::fs::FileExt::read_at(&second.file.as_ref().unwrap().file, &mut buf, 1001).unwrap(), 1000);
+        assert_eq!(std::os::unix::fs::FileExt::read_at(&*second.file.as_ref().unwrap().file, &mut buf, 1001).unwrap(), 1000);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -6730,7 +6786,7 @@ pub(crate) mod tests {
         let config = crate::conf::build(&crate::config::parse("events { } http { server { location /a { root /r/$arg_x; } location /b { root /s; } } }", std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let (_, r) = request("GET /a?x=y HTTP/1.0\n\n");
         let level = |i: usize| &config.servers[0].locations[i].level;
-        assert_eq!((root(level(0), &r), root(level(1), &r)), (PathBuf::from("/r/y"), PathBuf::from("/s")));
+        assert_eq!((root(level(0), &r).into_owned(), root(level(1), &r).into_owned()), (PathBuf::from("/r/y"), PathBuf::from("/s")));
         assert!(level(1).root_vars.is_none());
     }
 
@@ -7992,7 +8048,7 @@ pub(crate) mod tests {
                         assert_eq!(spare_room(&fields, first, sizes), overflow(&text, first, &mut Scan::default(), sizes).ok().map(|limit| limit - text.len()), "{first} {case:?}");
                     }
                     let (mut a, mut b) = (request("").1, request("").1);
-                    let read = (parse(&mut a, &text, &level, true), twinx_engine::request::parse_fields(head_of(&mut b), fields.line, fields.headers, &level));
+                    let read = (parse(&mut a, &text, &level, true), twinx_engine::request::parse_fields(head_of(&mut b), fields.line(), fields.headers(), &level));
                     assert_eq!(read.0, read.1, "{minor} {case:?}");
                     let all = |r: Request| (r.method, r.uri, r.target, r.line, r.headers, r.host);
                     assert_eq!(all(a), all(b), "{minor} {case:?}");
@@ -8072,6 +8128,13 @@ pub(crate) mod tests {
         use std::os::unix::ffi::OsStrExt;
         assert_eq!(os_path(&crate::vars::text(b"/a/f\xff")).as_os_str().as_bytes(), b"/a/f\xff");
         assert_eq!(os_path("/a/\u{e9}").as_os_str().as_bytes(), "/a/\u{e9}".as_bytes());
+        for base in ["", "/", "/r", "/r/", "/r\u{e9}", &crate::vars::text(b"/r\xff")] {
+            for rest in ["", "/", "/a//b/", "/\u{1f600}", &crate::vars::text(b"/f\xfe")] {
+                assert_eq!(under(std::path::Path::new(base), rest).as_os_str(), os_path(&format!("{base}{rest}")).as_os_str());
+            }
+        }
+        let raw = std::path::Path::new(std::ffi::OsStr::from_bytes(b"/r\xff"));
+        assert_eq!(under(raw, "/f").as_os_str(), os_path(&format!("{}/f", raw.display())).as_os_str());
     }
 
     #[test]
@@ -11574,7 +11637,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let mut table: [u8; 256] = std::array::from_fn(|i| i as u8);
         table[usize::from(b'X')] = b'Y';
         let coder = Some(Box::new(Coder::recode(&table)));
-        let file = Some(Box::new(FileBody { file: std::fs::File::open(&path).unwrap(), path: path.clone(), start: 0, len: 20, coder, directio: 0 }));
+        let file = Some(Box::new(FileBody { file: std::fs::File::open(&path).unwrap().into(), path: path.clone(), start: 0, len: 20, coder, directio: 0 }));
         let mut resp = Response { status: 200, ranges: true, file, ..Response::default() };
         range(&request("GET / HTTP/1.0\nRange: bytes=0-9, 10-19\n\n").1, &Level::default(), &mut resp);
         let body = String::from_utf8_lossy(&resp.body).into_owned();
@@ -12486,6 +12549,32 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
                 assert_eq!(*asked, format!("GET /v/{path} HTTP/1.1\r\n{set}Host: u\r\n\r\n"));
             }
         });
+    }
+
+    #[test]
+    fn a_whole_answer_waits_for_a_slow_client_and_ends_with_499_for_one_that_left() {
+        let level = Level::default();
+        for leaves in [false, true] {
+            block_on(async {
+                let (mut to, mut client) = pair().await;
+                let mut filled = 0;
+                while let Ok(n) = to.tcp().unwrap().try_write(&[b'-'; 65536]) { filled += n; }
+                let rest = Rest { conn: Some(Conn::new(pair().await.0, Instant::now())), answer: b"HTTP/1.1 200 OK\r\n\r\nhello".to_vec(), end: 19, length: Some(5), chunked: false, rate: 0, started: Instant::now(), wait: None, keep: false, home: None, held: None, trailers: None, slot: None, sizes: Err(4096), coder: None, to: None, store: None, raw: None };
+                assert!(rest.all_here());
+                let mut resp = Response { status: 200, upstream_bytes: Some(vec![[0; 3]]), ..Response::default() };
+                let passing = pass_whole(&mut to, Box::new(rest), &mut resp, b"head ", Pace::new(0, 0, 0), &level);
+                let reading = async {
+                    tokio::task::yield_now().await;
+                    if leaves { client.shutdown().await.unwrap(); return Vec::new() }
+                    let mut got = Vec::new();
+                    while got.len() < filled + 10 { assert!(client.read_buf(&mut got).await.unwrap() > 0); }
+                    got.split_off(filled)
+                };
+                let (passed, got) = tokio::join!(passing, reading);
+                assert_eq!((passed, &got[..], resp.status), if leaves { ((false, (0, 0)), &b""[..], 499) } else { ((true, (10, 5)), &b"head hello"[..], 200) });
+                assert_eq!(resp.upstream_bytes, Some(vec![[5, 24, 0]]));
+            });
+        }
     }
 
     #[test]

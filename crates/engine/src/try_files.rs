@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use crate::conf::LevelOf;
@@ -10,9 +11,19 @@ pub fn name(t: &Template, render: impl Fn(&Template) -> String) -> String {
     render(t)
 }
 
-pub fn dir<K: Kind>(level: &LevelOf<K>, render: impl Fn(&Template) -> String) -> PathBuf {
+pub fn dir<K: Kind>(level: &LevelOf<K>, render: impl Fn(&Template) -> String) -> Cow<'_, Path> {
     let (base, vars) = level.alias.as_ref().map_or((&level.root, &level.root_vars), |alias| (alias, &level.alias_vars));
-    vars.as_ref().map_or_else(|| base.clone(), |t| os_path(&full(base, t, render(t))))
+    vars.as_ref().map_or_else(|| Cow::Borrowed(base.as_path()), |t| Cow::Owned(os_path(&full(base, t, render(t)))))
+}
+
+pub fn under(base: &Path, rest: &str) -> PathBuf {
+    let Some(base) = base.to_str().filter(|base| [base, rest].iter().all(|part| crate::vars::plain(part.as_bytes()))) else {
+        return os_path(&format!("{}{rest}", base.display()))
+    };
+    let mut path = String::with_capacity(base.len() + rest.len());
+    path.push_str(base);
+    path.push_str(rest);
+    path.into()
 }
 
 pub fn full(prefix: &Path, t: &Template, value: String) -> String {
@@ -41,8 +52,8 @@ pub fn tried<K: Kind>(tf: &TryFiles, level: &LevelOf<K>, uri: &str, render: impl
     tf.files.iter().find_map(|(t, wants_dir)| {
         let name = name(t, &render);
         let rest = level.alias.as_ref().and(level.alias_len).and_then(|n| name.strip_prefix(uri.get(..n)?)).unwrap_or(&name);
-        let path = os_path(&format!("{}{rest}", dir(level, &render).display()));
-        (is_dir(&path) == Some(*wants_dir)).then(|| (name.to_string(), path))
+        let path = under(&dir(level, &render), rest);
+        (is_dir(&path) == Some(*wants_dir)).then_some((name, path))
     })
 }
 

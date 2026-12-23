@@ -54,16 +54,13 @@ pub fn parse<K: Kind>(to: Head<'_>, head: &[u8], level: &LevelOf<K>, h2: bool) -
     parse_switching(to, head, level.merge_slashes, h2, flags, |_| flags)
 }
 
-pub fn parse_fields<K: Kind>(to: Head<'_>, line: String, fields: Vec<(String, String)>, level: &LevelOf<K>) -> Result<(), u16> {
+pub fn parse_fields<'a, K: Kind>(to: Head<'_>, line: &str, fields: impl Iterator<Item = (&'a str, &'a str)>, level: &LevelOf<K>) -> Result<(), u16> {
     let flags = NameFlags::of(level);
-    *to.line = line;
     let mut spare = SPARE.take();
-    let parsed = parse_with(to, &mut spare, level.merge_slashes, true, |headers, _| {
-        *headers = fields;
-        headers.retain_mut(|(name, value)| {
-            if value.starts_with(' ') || value.ends_with(' ') { *value = value.trim_matches(' ').to_string(); }
-            !flags.ignore_invalid || valid_name(name, flags)
-        });
+    *to.line = copy(&mut spare, line);
+    let parsed = parse_with(to, &mut spare, level.merge_slashes, true, |headers, spare| {
+        let kept = fields.filter(|(name, _)| !flags.ignore_invalid || valid_name(name, flags));
+        headers.extend(kept.map(|(name, value)| (copy(spare, name), copy(spare, value.trim_matches(' ')))));
         Ok(())
     });
     SPARE.set(spare);

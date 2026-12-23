@@ -165,11 +165,15 @@ pub fn flush_all() {
     each(|b| b.out(&mut b.held.lock().unwrap_or_else(|e| e.into_inner())));
 }
 
+thread_local! { static LINE: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) }; }
+
 impl AccessLog {
     pub fn write(&self, level: &Level, r: &Request, s: &Sent) {
         let skip = self.condition.as_ref().map(|c| c.render(r, s)).is_some_and(|c| c.is_empty() || c == "0");
         if skip { return; }
-        let mut line = self.format.line.log_line(r, s, self.format.escape);
+        let mut line = LINE.take();
+        line.clear();
+        self.format.line.log_line(r, s, self.format.escape, &mut line);
         line.push(b'\n');
         let buffer = self.buffer.as_ref();
         if let (None, Some(level)) = (buffer, self.gzip) { line = gzip(&line, level) }
@@ -185,6 +189,7 @@ impl AccessLog {
                 }
             }
         }
+        if line.capacity() <= 4096 { LINE.set(line) }
     }
 }
 

@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
+use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -626,7 +627,9 @@ impl Now {
         self.0.get_or_init(crate::clock::local)
     }
 
-    pub fn text(&self, iso: bool) -> Vec<u8> {
+    pub fn text(&self, iso: bool) -> Vec<u8> { self.with_text(iso, <[u8]>::to_vec) }
+
+    fn with_text<T>(&self, iso: bool, take: impl FnOnce(&[u8]) -> T) -> T {
         thread_local! { static TEXT: RefCell<[(i64, String); 2]> = const { RefCell::new([(i64::MIN, String::new()), (i64::MIN, String::new())]) } }
         let now = self.get();
         TEXT.with_borrow_mut(|texts| {
@@ -634,7 +637,7 @@ impl Now {
             if *at != now.timestamp() {
                 (*at, *text) = (now.timestamp(), now.format(if iso { "%Y-%m-%dT%H:%M:%S%:z" } else { "%d/%b/%Y:%H:%M:%S %z" }).to_string());
             }
-            text.as_bytes().to_vec()
+            take(text.as_bytes())
         })
     }
 }
@@ -875,7 +878,7 @@ pub trait Render: Sized {
     fn requested(r: &Request, s: &str) -> Result<Self, String>;
     fn value(&self, r: &Request, s: &Sent) -> Cow<'_, str>;
     fn render(&self, r: &Request, s: &Sent) -> String;
-    fn log_line(&self, r: &Request, s: &Sent, escape: Escape) -> Vec<u8>;
+    fn log_line(&self, r: &Request, s: &Sent, escape: Escape, out: &mut Vec<u8>);
 }
 
 impl Render for Template {
@@ -900,25 +903,63 @@ impl Render for Template {
         out
     }
 
-    fn log_line(&self, r: &Request, s: &Sent, escape: Escape) -> Vec<u8> {
-        let (now, mut out) = (Now::default(), Vec::new());
+    fn log_line(&self, r: &Request, s: &Sent, escape: Escape, out: &mut Vec<u8>) {
+        let now = Now::default();
         for part in &self.0 {
-            let value = match part { Part::Text(t) => { out.extend_from_slice(t.as_bytes()); continue } Part::Var(v) => v.value(r, s, &now) };
-            match (value, escape) {
+            let var = match part { Part::Text(t) => { out.extend_from_slice(t.as_bytes()); continue } Part::Var(v) => v };
+            if log(var, r, s, &now, escape, out) { continue }
+            match (var.value(r, s, &now), escape) {
                 (None, Escape::Default) => out.push(b'-'),
                 (None, _) => {}
-                (Some(v), Escape::Default) => v.iter().for_each(|&b| escape_default(b, &mut out)),
-                (Some(v), Escape::Json) => v.iter().for_each(|&b| escape_json(b, &mut out)),
-                (Some(v), Escape::None) => out.extend(v),
+                (Some(v), _) => escaped(&v, escape, out),
             }
         }
-        out
+    }
+}
+
+fn log(var: &Var, r: &Request, s: &Sent, now: &Now, escape: Escape, out: &mut Vec<u8>) -> bool {
+    let value = match var {
+        Var::Uri if !r.method.is_empty() => r.uri.as_str(),
+        Var::RequestMethod if !r.method.is_empty() => r.method.as_str(),
+        Var::Request => r.line.as_str(),
+        Var::Host => r.host.as_deref().unwrap_or(&r.server_name),
+        Var::RequestUri if !r.request_uri().is_empty() => r.request_uri(),
+        Var::Http(name) => match twinx_engine::script::joined_or_only(&r.headers, name, ", ") { Some(Cow::Borrowed(value)) => value, _ => return false },
+        Var::Status => return write!(out, "{:03}", if s.status == 0 { r.shared.err_status.get() } else { s.status }).is_ok(),
+        Var::RequestLength => return write!(out, "{}", r.length).is_ok(),
+        Var::BytesSent => return write!(out, "{}", s.bytes).is_ok(),
+        Var::BodyBytesSent => return write!(out, "{}", s.body).is_ok(),
+        Var::RemoteAddr if !crate::unix::is(&r.peer.get()) => return write!(out, "{}", r.peer.get().ip()).is_ok(),
+        Var::TimeIso8601 | Var::TimeLocal => { now.with_text(matches!(var, Var::TimeIso8601), |text| out.extend_from_slice(text)); return true }
+        _ => return false,
+    };
+    let direct = plain(value.as_bytes());
+    if direct { escaped(value.as_bytes(), escape, out) }
+    direct
+}
+
+fn escaped(value: &[u8], escape: Escape, out: &mut Vec<u8>) {
+    let same = |&b: &u8| (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\';
+    match escape {
+        Escape::Default if !value.iter().all(same) => value.iter().for_each(|&b| escape_default(b, out)),
+        Escape::Json if !value.iter().all(same) => value.iter().for_each(|&b| escape_json(b, out)),
+        _ => out.extend_from_slice(value),
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    trait Logged { fn logged(&self, r: &Request, s: &Sent, escape: Escape) -> Vec<u8>; }
+
+    impl Logged for Template {
+        fn logged(&self, r: &Request, s: &Sent, escape: Escape) -> Vec<u8> {
+            let mut out = Vec::new();
+            self.log_line(r, s, escape, &mut out);
+            out
+        }
+    }
 
     #[test]
     fn a_kept_value_is_hidden_until_the_next_request_sets_it() {
@@ -1095,6 +1136,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_value_written_straight_into_a_log_line_is_the_value_of_its_variable() {
+        let mut odd = request();
+        (odd.uri, odd.line, odd.host) = ("/\u{e9}\"\\\n".into(), text(b"GET /\xff\x01 HTTP/1.0"), Some("h\u{e9}".into()));
+        odd.headers = vec![("X-A".into(), text(b"a\xffb\"")), ("X-B".into(), "1".into()), ("X-B".into(), "2".into()), ("Cookie".into(), "a=b".into()), ("Cookie".into(), "c=d".into()), ("X-C".into(), String::new())].into();
+        odd.peer.set("[2001:db8::1]:5".parse().unwrap());
+        let empty = Request { method: String::new(), uri: String::new(), target: String::new(), line: String::new(), ..request() };
+        let (now, s) = (Now::default(), Sent { status: 7, bytes: 12, body: 3, ..Sent::default() });
+        for r in [request(), odd, empty] {
+            for name in ["uri", "request_method", "request", "host", "request_uri", "status", "request_length", "bytes_sent", "body_bytes_sent", "remote_addr", "time_local", "time_iso8601", "http_x_a", "http_x_b", "http_x_c", "http_cookie", "http_user_agent", "http_none", "remote_user"] {
+                let var = Var::named(name).unwrap();
+                for sent in [&s, &Sent::default()] {
+                    for escape in [Escape::Default, Escape::Json, Escape::None] {
+                        let (mut out, mut want) = (Vec::new(), Vec::new());
+                        if !log(&var, &r, sent, &now, escape, &mut out) { assert!(out.is_empty(), "{name}"); continue }
+                        for b in var.value(&r, sent, &now).unwrap_or_else(|| panic!("{name}")) {
+                            match escape { Escape::Default => escape_default(b, &mut want), Escape::Json => escape_json(b, &mut want), Escape::None => want.push(b) }
+                        }
+                        assert_eq!(out, want, "{name}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn connections_variables() {
         let t = Template::parse("$connections_active $connections_reading $connections_writing $connections_waiting").unwrap();
         assert!(t.render(&request(), &Sent::default()).split(' ').all(|n| n.parse::<u64>().is_ok()));
@@ -1108,7 +1174,7 @@ pub(crate) mod tests {
         assert_eq!((t.fixed(), t.value(&request(), &s).as_ref()), (None, "/a 200x p 39 x\"y"));
         let fixed = Template::parse("ok").unwrap();
         assert_eq!((fixed.fixed(), fixed.value(&request(), &s).as_ref(), Template::default().fixed()), (Some("ok"), "ok", Some("")));
-        assert_eq!(t.log_line(&request(), &s, Escape::Default), b"/a 200x p 39 x\\x22y");
+        assert_eq!(t.logged(&request(), &s, Escape::Default), b"/a 200x p 39 x\\x22y");
     }
 
     #[test]
@@ -1154,8 +1220,8 @@ pub(crate) mod tests {
     fn not_found_variables() {
         let t = Template::parse("[$remote_user][$http_referer][$request_body_file]").unwrap();
         assert_eq!(t.render(&request(), &Sent::default()), "[][][]");
-        assert_eq!(t.log_line(&request(), &Sent::default(), Escape::Default), b"[-][-][-]");
-        assert_eq!(t.log_line(&request(), &Sent::default(), Escape::Json), b"[][][]");
+        assert_eq!(t.logged(&request(), &Sent::default(), Escape::Default), b"[-][-][-]");
+        assert_eq!(t.logged(&request(), &Sent::default(), Escape::Json), b"[][][]");
         let t = Template::parse("$request_uri $request_body").unwrap();
         assert_eq!(t.render(&request(), &Sent::default()), "/a?b xy");
         assert_eq!(Template::parse("[$args]").unwrap().render(&request(), &Sent::default()), "[b]");
@@ -1173,9 +1239,9 @@ pub(crate) mod tests {
         let t = Template::parse("$remote_addr:$remote_port:$server_addr:$server_port|$binary_remote_addr|$http_x").unwrap();
         let mut r = request();
         r.headers = vec![("X".into(), "\"\\\n\x01\u{e9}".into())].into();
-        assert_eq!(t.log_line(&r, &Sent::default(), Escape::Default), b"127.0.0.1:1234:127.0.0.1:8080|\\x7F\\x00\\x00\\x01|\\x22\\x5C\\x0A\\x01\\xC3\\xA9");
-        assert_eq!(t.log_line(&r, &Sent::default(), Escape::Json), b"127.0.0.1:1234:127.0.0.1:8080|\x7F\\u0000\\u0000\\u0001|\\\"\\\\\\n\\u0001\xC3\xA9".as_slice());
-        assert_eq!(t.log_line(&r, &Sent::default(), Escape::None), b"127.0.0.1:1234:127.0.0.1:8080|\x7F\x00\x00\x01|\"\\\n\x01\xC3\xA9");
+        assert_eq!(t.logged(&r, &Sent::default(), Escape::Default), b"127.0.0.1:1234:127.0.0.1:8080|\\x7F\\x00\\x00\\x01|\\x22\\x5C\\x0A\\x01\\xC3\\xA9");
+        assert_eq!(t.logged(&r, &Sent::default(), Escape::Json), b"127.0.0.1:1234:127.0.0.1:8080|\x7F\\u0000\\u0000\\u0001|\\\"\\\\\\n\\u0001\xC3\xA9".as_slice());
+        assert_eq!(t.logged(&r, &Sent::default(), Escape::None), b"127.0.0.1:1234:127.0.0.1:8080|\x7F\x00\x00\x01|\"\\\n\x01\xC3\xA9");
     }
 
     #[test]
@@ -1186,11 +1252,11 @@ pub(crate) mod tests {
         assert_eq!((bytes("\u{10fffd}\u{10fe00}"), bytes("\u{e9}a")), ([&b"\xfd"[..], "\u{10fe00}".as_bytes()].concat(), "\u{e9}a".as_bytes().to_vec()));
         let mut r = request();
         r.target = text(raw);
-        assert_eq!(Template::parse("$args").unwrap().log_line(&r, &Sent::default(), Escape::Default), b"q=\\xC3\\xA9\\xC3");
+        assert_eq!(Template::parse("$args").unwrap().logged(&r, &Sent::default(), Escape::Default), b"q=\\xC3\\xA9\\xC3");
         r.target = "/a?".into();
-        assert_eq!(Template::parse("[$args]").unwrap().log_line(&r, &Sent::default(), Escape::Default), b"[-]");
+        assert_eq!(Template::parse("[$args]").unwrap().logged(&r, &Sent::default(), Escape::Default), b"[-]");
         r.redirect("/b".into(), "/b?".into());
-        assert_eq!(Template::parse("[$args][$is_args]").unwrap().log_line(&r, &Sent::default(), Escape::Default), b"[][]");
+        assert_eq!(Template::parse("[$args][$is_args]").unwrap().logged(&r, &Sent::default(), Escape::Default), b"[][]");
     }
 
     #[test]
@@ -1233,7 +1299,7 @@ pub(crate) mod tests {
         assert_eq!(Template::parse("x${upstream_status}x").unwrap().render(&r, &Sent::default()), "x404, 404x");
         assert_eq!(Template::parse("$upstream_status").unwrap().render(&r, &Sent { upstream_status: Some("200".into()), ..Sent::default() }), "404, 404 : 200");
         let t = Template::parse("$upstream_response_time|$limit_rate").unwrap();
-        assert_eq!(t.log_line(&r, &Sent::default(), Escape::Default), b"-|0");
+        assert_eq!(t.logged(&r, &Sent::default(), Escape::Default), b"-|0");
         r.shared.limit_rate.set(5);
         assert_eq!(t.render(&r, &Sent { upstream_time: Some(vec![[Some(1), None, Some(1)], [None, None, Some(2040)]]), ..Sent::default() }), "0.001, 2.040|5");
         let t = Template::parse("$upstream_response_length:$upstream_bytes_received:$upstream_bytes_sent").unwrap();
@@ -1354,7 +1420,7 @@ pub(crate) mod tests {
         assert_eq!(t.render(&r, &Sent::default()), "[]");
         assert_eq!(t.render(&r, &Sent { complete: true, ..Sent::default() }), "[]");
         let t = Template::parse("[$gzip_ratio][$upstream_trailer_x_a]").unwrap();
-        assert_eq!(t.log_line(&r, &Sent::default(), Escape::Default), b"[-][-]");
+        assert_eq!(t.logged(&r, &Sent::default(), Escape::Default), b"[-][-]");
         *r.shared.gzip.borrow_mut() = Some((800, 44));
         r.shared.trailers.borrow_mut().push(("X-A".into(), "b".into()));
         assert_eq!(t.render(&r, &Sent::default()), "[18.18][b]");
@@ -1365,8 +1431,8 @@ pub(crate) mod tests {
     fn variables_of_a_request_not_read() {
         let r = Request { method: String::new(), target: String::new(), uri: String::new(), ..request() };
         let t = Template::parse("$request_method $request_uri $uri").unwrap();
-        assert_eq!(t.log_line(&r, &Sent::default(), Escape::Default), b"- - -");
+        assert_eq!(t.logged(&r, &Sent::default(), Escape::Default), b"- - -");
         let r = Request { target: String::new(), uri: String::new(), ..request() };
-        assert_eq!(t.log_line(&r, &Sent::default(), Escape::Default), b"GET - ");
+        assert_eq!(t.logged(&r, &Sent::default(), Escape::Default), b"GET - ");
     }
 }
