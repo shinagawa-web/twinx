@@ -6303,7 +6303,7 @@ impl<T> std::ops::DerefMut for Lent<'_, T> {
 }
 
 impl<T> Drop for Lent<'_, T> {
-    fn drop(&mut self) { self.home.replace(self.out.take()); }
+    fn drop(&mut self) { if self.out.is_some() || self.home.borrow().is_some() { self.home.replace(self.out.take()); } }
 }
 
 #[derive(Debug)]

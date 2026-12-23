@@ -90,6 +90,10 @@ impl Vars {
         self.set.retain(|v| v.0 != name);
     }
 
+    fn forget(&mut self) {
+        if self.set.capacity() > 0 || self.groups.capacity() > 0 || self.ends.capacity() > 0 { *self = Vars::default(); }
+    }
+
     fn clear_captures(&mut self) {
         self.set.retain(|v| !v.0.bytes().all(|c| c.is_ascii_digit()));
         self.groups.clear();
@@ -109,20 +113,32 @@ impl Vars {
 
 impl Shared {
     pub fn next(&mut self) {
-        *self = Shared {
-            referers: std::mem::take(&mut self.referers).unset(),
-            browser: std::mem::take(&mut self.browser).unset(),
-            secure_link: std::mem::take(&mut self.secure_link).unset(),
-            userid: std::mem::take(&mut self.userid).unset(),
-            tables: std::mem::take(&mut self.tables).unset(),
-            uninitialized: std::mem::take(&mut self.uninitialized).unset(),
-            ..Default::default()
-        };
+        let Shared {
+            number, unread, limit_rate, vars, geo, unparsed, trailers, cache_status, updater, subrequest, background, mirrors, config, err_status, files, id, fd, completion, gzip,
+            nodelay, rewritten, unlocated, steps, internal, body_read, timedout, reset_timedout, limit_req, limited, limit_conn, realip, held, referers, browser, secure_link,
+            secure_link_expires, slice_range, userid, userid_ctx, uninitialized, warned, tables,
+        } = self;
+        (*number, *limit_rate, *steps, *fd) = Default::default();
+        (*updater, *subrequest) = (false, false);
+        err_status.set(0);
+        for flag in [nodelay, rewritten, unlocated, internal, body_read, timedout, reset_timedout] { flag.set(false); }
+        vars.get_mut().forget();
+        (forget(geo), forget(trailers), forget(mirrors), forget(warned));
+        (*unread.get_mut(), *cache_status.get_mut(), *background.get_mut(), *files.get_mut(), *gzip.get_mut()) = Default::default();
+        (*limited.get_mut(), *secure_link_expires.get_mut(), *slice_range.get_mut(), *userid_ctx.get_mut()) = Default::default();
+        (*config, *unparsed, *completion, *limit_req, *limit_conn, *realip) = Default::default();
+        (id.0, held.0) = Default::default();
+        (referers.unset(), browser.unset(), secure_link.unset(), userid.unset(), uninitialized.unset(), tables.unset());
     }
 
     pub fn begin(&mut self, config: &Arc<crate::conf::Config>, number: u64, fd: Option<i32>, nodelay: bool, held: Lent<RefCell<Vec<crate::limit::Held>>>) {
         (self.config, self.number, self.fd, self.nodelay, self.held) = (config.clone().into(), number, fd, Cell::new(nodelay), held);
     }
+}
+
+fn forget<T>(list: &mut RefCell<Vec<T>>) {
+    let list = list.get_mut();
+    if list.capacity() > 0 { *list = Vec::new(); }
 }
 
 #[derive(Debug, Default)]
@@ -163,10 +179,7 @@ impl<T> Kept<T> {
         self.value.borrow().as_ref().filter(|_| self.set.get()).cloned()
     }
 
-    fn unset(self) -> Kept<T> {
-        self.set.set(false);
-        self
-    }
+    fn unset(&self) { self.set.set(false) }
 }
 
 type Logs = Vec<(Arc<crate::log::Log>, usize)>;
@@ -190,10 +203,7 @@ impl KeptLogs {
         self.set.get().then(|| self.logs.borrow().clone())
     }
 
-    fn unset(self) -> KeptLogs {
-        self.set.set(false);
-        self
-    }
+    fn unset(&self) { self.set.set(false) }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -494,10 +504,12 @@ impl Request {
     }
 
     pub fn recycle(&mut self) {
-        let take = std::mem::take::<String>;
-        let headers = std::rc::Rc::get_mut(&mut self.headers.0).into_iter().flat_map(|lines| lines.drain(..).rev().flat_map(|(name, value)| [value, name]));
-        let last = [take(&mut self.uri), take(&mut self.target)].into_iter().chain(self.host.take());
-        twinx_engine::request::recycle(last.chain(headers).chain([take(&mut self.method), take(&mut self.line)]));
+        twinx_engine::request::recycle(|spare| {
+            for text in [&mut self.uri, &mut self.target] { spare.keep(std::mem::take(text)); }
+            if let Some(host) = self.host.take() { spare.keep(host); }
+            for (name, value) in std::rc::Rc::get_mut(&mut self.headers.0).into_iter().flat_map(|lines| lines.drain(..).rev()) { (spare.keep(value), spare.keep(name)); }
+            for text in [&mut self.method, &mut self.line] { spare.keep(std::mem::take(text)); }
+        });
     }
 
     pub fn rewritten(&self) -> bool { self.shared.rewritten.get() }
@@ -1011,6 +1023,35 @@ pub(crate) mod tests {
         assert!(Arc::ptr_eq(&shared.tables.get().unwrap(), &two) && Arc::strong_count(&one) == 1);
         shared.tables.set(None);
         assert!(shared.tables.get().is_none());
+    }
+
+    #[test]
+    fn nothing_of_a_request_is_left_for_the_next() {
+        let mut shared = Shared::default();
+        let fresh = format!("{shared:?}");
+        (shared.number, shared.fd, shared.updater, shared.subrequest) = (7, Some(3), true, true);
+        shared.limit_rate.set(5);
+        shared.steps.set(1);
+        shared.err_status.set(502);
+        for flag in [&shared.nodelay, &shared.rewritten, &shared.unlocated, &shared.internal, &shared.body_read, &shared.timedout, &shared.reset_timedout] { flag.set(true); }
+        shared.vars.borrow_mut().put("a", "b".into());
+        shared.geo.borrow_mut().push((1, "g".into()));
+        shared.trailers.borrow_mut().push(("t".into(), "v".into()));
+        shared.warned.borrow_mut().push("w".into());
+        for cell in [&shared.limit_req, &shared.limit_conn] { cell.set("PASSED").unwrap(); }
+        shared.unparsed.set("/u".into()).unwrap();
+        shared.completion.set(true).unwrap();
+        shared.realip.set((([127, 0, 0, 1], 1).into(), ([127, 0, 0, 1], 2).into())).unwrap();
+        shared.id.set("i".into()).unwrap();
+        shared.held.borrow_mut().clear();
+        (*shared.cache_status.borrow_mut(), *shared.files.borrow_mut(), *shared.gzip.borrow_mut()) = (Some("HIT"), Some(Files::default()), Some((1, 2)));
+        (*shared.secure_link_expires.borrow_mut(), *shared.slice_range.borrow_mut()) = (Some(vec![1]), Some("r".into()));
+        *shared.limited.borrow_mut() = Some(Box::default());
+        shared.next();
+        assert_eq!(format!("{shared:?}"), fresh);
+        shared.vars.borrow_mut().capture(1, [None].into_iter(), |_| "c".into());
+        shared.next();
+        assert_eq!(format!("{shared:?}"), fresh);
     }
 
     #[test]

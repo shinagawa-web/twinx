@@ -31,15 +31,22 @@ thread_local! {
     static SPARE: Cell<Vec<String>> = const { Cell::new(Vec::new()) };
 }
 
-pub fn recycle(texts: impl Iterator<Item = String>) {
-    let mut spare = SPARE.take();
-    for mut text in texts {
-        if spare.len() >= 128 { break }
-        if !(24..=256).contains(&text.capacity()) { continue }
+pub struct Spare(Vec<String>);
+
+impl Spare {
+    #[inline]
+    pub fn keep(&mut self, mut text: String) {
+        if self.0.len() >= 128 || !(24..=256).contains(&text.capacity()) { return }
         text.clear();
-        spare.push(text);
+        self.0.push(text);
     }
-    SPARE.set(spare);
+}
+
+#[inline]
+pub fn recycle(give: impl FnOnce(&mut Spare)) {
+    let mut spare = Spare(SPARE.take());
+    give(&mut spare);
+    SPARE.set(spare.0);
 }
 
 pub fn lent(text: &str) -> String {
@@ -489,7 +496,7 @@ mod tests {
             for (head, fresh) in heads.into_iter().zip(&fresh) {
                 let again = read(head);
                 assert_eq!(&again, fresh);
-                recycle(again.1.into_iter().chain(again.2.into_iter().flat_map(|(n, v)| [n, v])));
+                recycle(|spare| again.1.into_iter().chain(again.2.into_iter().flat_map(|(n, v)| [n, v])).for_each(|text| spare.keep(text)));
             }
         }
     }
