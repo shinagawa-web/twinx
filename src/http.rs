@@ -235,11 +235,11 @@ static HALTED: AtomicBool = AtomicBool::new(false);
 static HALT: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 async fn halted() {
-    loop {
-        let halt = HALT.notified();
-        if HALTED.load(Ordering::SeqCst) { return }
-        halt.await;
-    }
+    let mut halt = std::pin::pin!(HALT.notified());
+    std::future::poll_fn(|cx| {
+        if HALTED.load(Ordering::SeqCst) { return Poll::Ready(()) }
+        SEAT.try_with(|s| s.0.halts(cx)).unwrap_or_else(|_| halt.as_mut().poll(cx))
+    }).await
 }
 
 pub(crate) fn shutting() -> bool {
@@ -285,9 +285,25 @@ struct Place {
     listed: std::cell::Cell<bool>,
     before: std::cell::Cell<Option<std::rc::Rc<Place>>>,
     after: std::cell::Cell<Option<std::rc::Rc<Place>>>,
+    halt: RefCell<Option<Halting>>,
+    timer: std::cell::Cell<crate::stream::Timer>,
 }
 
+type Halting = (std::pin::Pin<Box<tokio::sync::futures::Notified<'static>>>, std::task::Waker);
+
 impl Place {
+    fn halts(&self, cx: &mut std::task::Context) -> Poll<()> {
+        let mut halt = self.halt.borrow_mut();
+        if halt.as_ref().is_some_and(|(_, waker)| waker.will_wake(cx.waker())) { return Poll::Pending }
+        let (notified, waker) = halt.get_or_insert_with(|| (Box::pin(HALT.notified()), cx.waker().clone()));
+        waker.clone_from(cx.waker());
+        if notified.as_mut().poll(cx).is_ready() || HALTED.load(Ordering::SeqCst) {
+            *halt = None;
+            return Poll::Ready(())
+        }
+        Poll::Pending
+    }
+
     fn wake(&self) {
         if let Some(w) = self.waker.get() { w.borrow().wake_by_ref() }
     }
@@ -383,6 +399,14 @@ impl Seat {
             if waiting && !place.freed.get() { p.waiting.push_last(place) } else { p.waiting.remove(place) }
         })
     }
+}
+
+fn lend_timer(timer: &mut crate::stream::Timer) {
+    let _ = SEAT.try_with(|s| s.0.timer.set(std::mem::take(timer)));
+}
+
+fn borrow_timer(timer: &mut crate::stream::Timer) {
+    let _ = SEAT.try_with(|s| *timer = s.0.timer.take());
 }
 
 impl Drop for Seat {
@@ -867,7 +891,9 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
         drop(known);
         let client = Client { config: owned, stream, buf, addrs: (listen, local, peer, ssl), fresh, origin, connected, requests, piped, nodelay, to_https, idle, min_idle };
         let asked = Asked { default: at, end, overflowed, room, timed_out, started, pipelined, phase };
+        lend_timer(&mut timer);
         let Some(client) = Turns::begin(client, asked).answer().await else { return };
+        borrow_timer(&mut timer);
         (owned, stream, buf, ssl, fresh, origin) = (client.config, client.stream, client.buf, client.addrs.3, client.fresh, client.origin);
         (nodelay, idle, min_idle) = (client.nodelay, client.idle, client.min_idle);
     }
@@ -3055,6 +3081,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         let (mut drained, mut opening, mut parts, mut headed_at, mut invalid, mut parsed) = (0, None, Vec::new(), None, None, None);
         let (mut whole, mut lost) = (!streams, None);
         let held = level.fastcgi_buffer_size + level.fastcgi_buffers.0 * level.fastcgi_buffers.1;
+        borrow_timer(&mut s.timer);
         let ended = {
             let Conn { stream, timer, .. } = &mut s;
             let mut read = std::pin::pin!(async {
@@ -3143,6 +3170,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
             let mut gone = std::pin::pin!(async { match watching { Some(c) => crate::stream::gone(c).await, None => std::future::pending().await } });
             tokio::select! { biased; () = &mut gone => None, ended = &mut read => Some(ended) }
         };
+        lend_timer(&mut s.timer);
         seen.count([0, received as u64, wrote.get()]);
         seen.end(None);
         let Some(ended) = ended else {
@@ -5962,6 +5990,7 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
             Some((None, moved)) => (left(moved.map_or(passed(), |m| m.max(passed())), send), SENDING),
         }
     };
+    borrow_timer(&mut conn.timer);
     let (head, given, end, (status, code)) = loop {
         let (end, code) = loop {
             let buf = &answer[..answer.len().min(level.proxy_buffer_size)];
@@ -6023,6 +6052,7 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
         }
         answer.drain(..end);
     };
+    lend_timer(&mut conn.timer);
     time[1] = Some(crate::clock::since(start).as_millis());
     let version = &head[..head.bytes().position(|b| matches!(b, b'\r' | b'\n' | b' ')).unwrap_or(head.len())];
     let mut resp = Response { status, proxied: true, status_line: (!level.proxy_h2 && code.is_some()).then(|| status_line(&answer)).filter(|l| !usual(l, status)).map(|l| Box::new(l.into())), ..Response::default() };
@@ -14079,6 +14109,73 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let answered = async { ends(kept).await; assert!(!new.is_finished()); asked(&mut b).await; ends(new).await };
             tokio::join!(shut_down(Vec::new(), None), answered);
         });
+    }
+
+    async fn proxying(directives: &str) -> (Arc<Config>, SocketAddr, tokio::net::TcpListener) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let text = format!("events {{ }} http {{ upstream u {{ server {}; keepalive 4; }} server {{ listen {addr}; {directives} location / {{ proxy_pass http://u; }} }} }}", l.local_addr().unwrap());
+        (Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap()), addr, l)
+    }
+
+    async fn answers_once(server: &mut tokio::net::TcpStream) {
+        assert!(server.read(&mut [0; 4096]).await.unwrap() > 0);
+        server.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone").await.unwrap();
+    }
+
+    #[test]
+    fn the_wait_for_an_answer_ends_after_proxy_read_timeout_whatever_the_client_waited_for_before() {
+        let _on = serving_on();
+        places(64, 64);
+        block_on(async {
+            for keepalive in ["150ms", "75s"] {
+                let (config, addr, l) = proxying(&format!("keepalive_timeout {keepalive}; proxy_read_timeout 300ms;")).await;
+                let (_first, mut a) = kept_open(&config, addr).await;
+                let (_second, mut b) = kept_open(&config, addr).await;
+                let mut server = tokio::join!(asked(&mut a), async { let mut s = l.accept().await.unwrap().0; answers_once(&mut s).await; s }).1;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                tokio::join!(asked(&mut b), answers_once(&mut server));
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let start = Instant::now();
+                b.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n").await.unwrap();
+                let mut text = Vec::new();
+                tokio::time::timeout(Duration::from_secs(5), b.read_buf(&mut text)).await.unwrap().unwrap();
+                assert!(text.starts_with(b"HTTP/1.1 504 ") && start.elapsed() >= Duration::from_millis(300), "{:?}", start.elapsed());
+            }
+        });
+    }
+
+    #[test]
+    fn a_wait_for_an_answer_after_others_ends_when_the_time_to_shut_down_has_passed_in_its_own_process() {
+        let _busy = alone();
+        places(64, 64);
+        block_on(async {
+            let (config, addr, l) = proxying("").await;
+            let (task, mut a) = kept_open(&config, addr).await;
+            let mut server = tokio::join!(asked(&mut a), async { let mut s = l.accept().await.unwrap().0; answers_once(&mut s).await; s }).1;
+            tokio::join!(asked(&mut a), answers_once(&mut server));
+            a.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n").await.unwrap();
+            assert!(server.read(&mut [0; 4096]).await.unwrap() > 0);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(!task.is_finished());
+            HALTED.store(true, Ordering::SeqCst);
+            HALT.notify_waiters();
+            ends(task).await;
+            HALTED.store(false, Ordering::SeqCst);
+        });
+    }
+
+    #[test]
+    fn a_connection_registers_once_for_the_time_to_shut_down() {
+        let _on = serving_on();
+        places(64, 64);
+        block_on(SEAT.scope(seat().unwrap(), async {
+            let at = || SEAT.with(|s| s.0.halt.borrow().as_ref().map(|(n, _)| std::ptr::from_ref(&**n)));
+            assert!(at().is_none() && crate::stream::at_once(halted()).await.is_none());
+            let first = at();
+            assert!(first.is_some() && crate::stream::at_once(halted()).await.is_none());
+            assert_eq!(at(), first);
+        }));
     }
 
     #[test]
