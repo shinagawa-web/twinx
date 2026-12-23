@@ -42,6 +42,13 @@ pub fn recycle(texts: impl Iterator<Item = String>) {
     SPARE.set(spare);
 }
 
+pub fn lent(text: &str) -> String {
+    let mut spare = SPARE.take();
+    let own = copy(&mut spare, text);
+    SPARE.set(spare);
+    own
+}
+
 fn copy(spare: &mut Vec<String>, text: &str) -> String {
     if text.is_empty() { return String::new() }
     let mut own = spare.pop().unwrap_or_else(|| String::with_capacity(text.len().max(24)));

@@ -23,7 +23,7 @@ use twinx_engine::conf::{ConfigOf, LevelOf, OpOf, ServerOf};
 use twinx_engine::pass::PlainPass;
 use twinx_engine::backtrack::Steps;
 use twinx_engine::pattern::Failed;
-use twinx_engine::request::{Head, decode, http11, valid_host};
+use twinx_engine::request::{Head, decode, http11, lent, valid_host};
 use twinx_engine::location::{ErrorPageTarget, error_page_allowed, error_page_for, error_page_status, error_page_target};
 use twinx_engine::route;
 use twinx_engine::script::{At, Env, Scripted, Stop as Ran, Value, Values, joined_or_only, render, store};
@@ -2151,18 +2151,26 @@ fn auth_basic(level: &Level, r: &Request) -> Option<Box<Response>> {
 
 async fn auth_request(server: &Server, level: &Level, to: &mut Cow<'_, Request>) -> Option<Box<Response>> {
     let uri = level.auth_request.as_ref()?;
-    let (resp, _, done) = subrequest(server, to, uri).await;
-    for op in &level.auth_request_set {
-        if let Op::Set(name, value) = op {
-            let value = render(value, &Scope { to: &mut Cow::Borrowed(&done), level, now: crate::vars::Now::default() });
-            store(&mut Scope { to, level, now: crate::vars::Now::default() }, name, value);
+    let mut sub = subrequest_of(to, uri, uri);
+    let (mut resp, _, mut moved) = run_subrequest(server, &to.method, &mut sub).await;
+    if !level.auth_request_set.is_empty() {
+        let mut done = Cow::Borrowed(moved.as_deref().unwrap_or(&sub));
+        for op in &level.auth_request_set {
+            if let Op::Set(name, value) = op {
+                let value = render(value, &Scope { to: &mut done, level, now: crate::vars::Now::default() });
+                store(&mut Scope { to, level, now: crate::vars::Now::default() }, name, value);
+            }
         }
     }
+    if let Some(moved) = moved.as_mut() { moved.recycle(); }
+    sub.recycle();
+    recycle_tries((resp.upstream_addr.take(), resp.upstream_status.take(), resp.upstream_time.take(), resp.upstream_bytes.take()));
     let status = match resp.status { 200..300 => None, 401 | 403 => Some(resp.status), status => { error_log(level, to, &format!("auth request unexpected status: {status}")); Some(500) } };
     let headers = resp.headers.iter().filter(|h| resp.status == 401 && h.0.eq_ignore_ascii_case("www-authenticate")).cloned().collect();
     status.map(|status| Box::new(Response { headers, ..special(status) }))
 }
 
+#[cfg(test)]
 async fn subrequest<'a>(server: &'a Server, to: &Request, uri: &str) -> (Box<Response>, &'a Level, Request) {
     subrequest_at(server, to, uri, uri).await
 }
@@ -2178,41 +2186,44 @@ fn mirror(server: &Server, level: &Level, r: &Request) {
         let handle = crate::clock::spawn_local(async move {
             let server = &config.servers[at];
             let method = sub.method.clone();
-            let (mut resp, at, done) = run_subrequest(server, &method, sub).await;
-            finish_discarding(&mut resp, (at, &done)).await;
-            drain_slices(at, &done, &mut resp).await;
+            let (mut resp, at, moved) = run_subrequest(server, &method, &mut sub).await;
+            let done = moved.as_deref().unwrap_or(&sub);
+            finish_discarding(&mut resp, (at, done)).await;
+            drain_slices(at, done, &mut resp).await;
         });
         r.shared.mirrors.borrow_mut().push(handle);
     }
 }
 
 async fn subrequest_at<'a>(server: &'a Server, to: &Request, uri: &str, target: &str) -> (Box<Response>, &'a Level, Request) {
-    run_subrequest(server, &to.method, subrequest_of(to, uri, target)).await
+    let mut sub = subrequest_of(to, uri, target);
+    let (resp, at, moved) = run_subrequest(server, &to.method, &mut sub).await;
+    (resp, at, moved.map_or(sub, |m| *m))
 }
 
 fn subrequest_of(to: &Request, uri: &str, target: &str) -> Request {
     let shared = crate::vars::Shared { number: to.shared.number, fd: to.shared.fd, limit_req: to.shared.limit_req.clone(), limit_conn: to.shared.limit_conn.clone(), id: to.shared.id.clone(), subrequest: true, ..Default::default() };
-    shared.unparsed.get_or_init(|| to.request_uri().to_string());
     let sub = Request {
-        method: "GET".into(), uri: uri.to_string(), target: target.to_string(), line: to.line.clone(), headers: to.headers.clone(), host: to.host.clone(),
+        line: lent(&to.line), method: lent("GET"), host: to.host.as_deref().map(lent), target: lent(target), uri: lent(uri), headers: to.headers.clone(),
         server_name: to.server_name.clone(), peer: to.peer.clone(), local: to.local, started: to.started, pipelined: to.pipelined, connected: to.connected, requests: to.requests,
         length: 0, body: Default::default(), body_file: None, upstream_past: None, upstream: Default::default(), captures: Vec::new(), shared: Rc::new(shared), ssl: to.ssl.clone(),
     };
+    sub.shared.unparsed.get_or_init(|| lent(to.request_uri()));
     sub.set_internal();
     sub
 }
 
-async fn run_subrequest<'a>(server: &'a Server, method: &str, sub: Request) -> (Box<Response>, &'a Level, Request) {
+async fn run_subrequest<'a>(server: &'a Server, method: &str, sub: &mut Request) -> (Box<Response>, &'a Level, Option<Box<Request>>) {
     let named = server.locations.iter().find(|l| matches!(l.kind, Match::Named) && l.path == sub.uri);
-    let found = named.map_or_else(|| located(server, &sub, &sub.uri), |l| (l.path.as_str(), &l.level, false));
-    let (resp, at, moved) = answer(server, &sub, Ok(()), found, None).await;
-    let mut done = moved.map_or(sub, |m| *m);
+    let found = named.map_or_else(|| located(server, sub, &sub.uri), |l| (l.path.as_str(), &l.level, false));
+    let (resp, at, mut moved) = answer(server, sub, Ok(()), found, None).await;
+    let done = moved.as_deref_mut().unwrap_or(sub);
     done.upstream = resp.upstream.clone();
     if at.log_subrequest && !at.access_log.is_empty() {
         let (logged, sent) = (Request { method: method.to_string(), ..done.clone() }, Sent { status: resp.status, headers: resp.headers.clone(), ..Sent::default() });
         at.access_log.iter().for_each(|log| log.write(at, &logged, &sent));
     }
-    (resp, at, done)
+    (resp, at, moved)
 }
 
 async fn sub_body(server: &Server, r: &Request, (uri, target): (&str, &str), vars: &RefCell<crate::ssi::Vars>) -> Option<Vec<u8>> {
@@ -12264,7 +12275,8 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     #[test]
     fn auth_request_lets_through_or_denies() {
         let text = "http { server { location /a { auth_request /x/a; auth_request_set $who $uri; } location /b { auth_request @n; } \
-                    location /c { auth_request /missing; } location /d { auth_request off; } location = /x/a { return 204; } location @n { return 401; } } }";
+                    location /c { auth_request /missing; } location /d { auth_request off; } location = /x/a { return 204; } location @n { return 401; } \
+                    location /e { auth_request /x/e; auth_request_set $who '$uri $request_uri $request_method $request'; } location = /x/e { rewrite ^ /x/moved last; } location = /x/moved { return 204; } } }";
         let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         let answer = |target: &str| {
@@ -12272,7 +12284,10 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let status = block_on(respond(s, &r, Ok(()), location(s, &r.uri), None)).0.status;
             (status, r.shared.vars.borrow().clone())
         };
-        assert_eq!(answer("/a").1.get("who"), Some("/x/a"));
+        for target in ["/e?a=1", "/e/longer/than/the/one/before"] {
+            assert_eq!(answer(target).1.get("who"), Some(format!("/x/moved {target} GET GET {target} HTTP/1.0").as_str()));
+            assert_eq!(answer("/a").1.get("who"), Some("/x/a"));
+        }
         assert_eq!(answer("/b").0, 401);
         assert_eq!(answer("/c").0, 500);
         assert_eq!(answer("/d").0, 404);
