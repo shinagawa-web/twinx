@@ -1,0 +1,7815 @@
+{
+ "version": "v0.15.0",
+ "cpu": "implementer 0x41 part 0xd84",
+ "runs": 6,
+ "scenarios": {
+  "return, 64 connections": {
+   "definition": "b8df180d3aaf7d73",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.0,
+      -1.1,
+      0.5,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.1
+    },
+    "p50_ms": {
+     "differences": [
+      0.0,
+      1.0,
+      -1.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.0
+    },
+    "p99": {
+     "differences": [
+      -1.5,
+      1.7,
+      -0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.7
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.0,
+      1.0,
+      -0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.0
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "return, 1000 connections": {
+   "definition": "1084cd02b144f2bf",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.3,
+      2.6,
+      -0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 2.6
+    },
+    "p50_ms": {
+     "differences": [
+      0.3,
+      -1.4,
+      -0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.4
+    },
+    "p99": {
+     "differences": [
+      1.0,
+      -1.0,
+      -0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.0
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.3,
+      -2.3,
+      0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 2.3
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "return, a new connection per request, 64 connections": {
+   "definition": "0ccc6853fcd4ff5b",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.9,
+      -0.7,
+      -0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.9
+    },
+    "p50_ms": {
+     "differences": [
+      1.4,
+      1.0,
+      1.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.4
+    },
+    "p99": {
+     "differences": [
+      -2.7,
+      -3.2,
+      -3.7,
+      null,
+      null,
+      null
+     ],
+     "largest": 3.7
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      1.4,
+      0.5,
+      1.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.4
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "return, 64 connections, beside 1000 slow clients": {
+   "definition": "d6047d8bedbedb29",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.4,
+      -0.6,
+      0.9,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.9
+    },
+    "p50_ms": {
+     "differences": [
+      -0.4,
+      0.4,
+      -0.8,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.8
+    },
+    "p99": {
+     "differences": [
+      0.2,
+      0.8,
+      -1.7,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.7
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "regex location, rewrite and variables": {
+   "definition": "25f2c7ed9b7fed0e",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.3,
+      0.8,
+      0.8,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.8
+    },
+    "p50_ms": {
+     "differences": [
+      -0.4,
+      -0.6,
+      -0.7,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.7
+    },
+    "p99": {
+     "differences": [
+      -0.1,
+      0.1,
+      -0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.3,
+      -0.8,
+      -1.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.1
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "one of 200 locations": {
+   "definition": "945da651263010b4",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.5,
+      -0.1,
+      -0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "p50_ms": {
+     "differences": [
+      -0.5,
+      0.3,
+      0.5,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "p99": {
+     "differences": [
+      -0.6,
+      -0.1,
+      -0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.6,
+      0.4,
+      0.7,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.7
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.5,
+      -0.5,
+      0.5,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    }
+   }
+  },
+  "one of 1000 server names": {
+   "definition": "c8381363e43643da",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.3,
+      0.2,
+      0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.3
+    },
+    "p50_ms": {
+     "differences": [
+      -0.3,
+      -0.2,
+      -0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.3
+    },
+    "p99": {
+     "differences": [
+      -0.2,
+      -0.2,
+      -0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.3,
+      -0.1,
+      -0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.3
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "return, access_log on": {
+   "definition": "7d997a20dba8c9ed",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.9,
+      0.1,
+      -0.5,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.9
+    },
+    "p50_ms": {
+     "differences": [
+      -0.8,
+      -0.2,
+      0.5,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.8
+    },
+    "p99": {
+     "differences": [
+      -1.4,
+      1.6,
+      0.8,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.6
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.9,
+      0.2,
+      0.5,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.9
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.6,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    }
+   }
+  },
+  "one of 50 regex locations": {
+   "definition": "33f8b4954a8b5ebe",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.5,
+      0.5,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "p50_ms": {
+     "differences": [
+      -0.3,
+      -0.5,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "p99": {
+     "differences": [
+      -0.8,
+      0.4,
+      -0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.8
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.8,
+      -0.5,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.8
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "one of 50 wildcard and 50 regex server names": {
+   "definition": "05dd36a09e9c65cd",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.1,
+      0.2,
+      1.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.0
+    },
+    "p50_ms": {
+     "differences": [
+      0.3,
+      -0.1,
+      -1.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.0
+    },
+    "p99": {
+     "differences": [
+      0.0,
+      -0.4,
+      -0.7,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.7
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.5,
+      -0.2,
+      -1.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.0
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "error_page, to an internal redirect": {
+   "definition": "6c1c4462b37194d3",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.3,
+      -0.3,
+      -0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.3
+    },
+    "p50_ms": {
+     "differences": [
+      -0.5,
+      1.0,
+      0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.0
+    },
+    "p99": {
+     "differences": [
+      -0.6,
+      -0.6,
+      0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.4,
+      0.2,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "return, 18 headers and a 1 KB cookie": {
+   "definition": "93736c89b7c01949",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.5,
+      0.1,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "p50_ms": {
+     "differences": [
+      0.3,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.3
+    },
+    "p99": {
+     "differences": [
+      0.6,
+      -0.3,
+      0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.5,
+      -0.1,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.7,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.7
+    }
+   }
+  },
+  "return, access_log to a path with a variable": {
+   "definition": "b8d4e44a8209eb67",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.4,
+      0.0,
+      0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "p50_ms": {
+     "differences": [
+      -0.4,
+      -0.1,
+      -0.5,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "p99": {
+     "differences": [
+      -1.3,
+      1.7,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.7
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.4,
+      0.4,
+      -0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      -0.6,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    }
+   }
+  },
+  "return, access_log with a log_format of 12 variables": {
+   "definition": "e09e870560946c9f",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.8,
+      -0.5,
+      -0.7,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.8
+    },
+    "p50_ms": {
+     "differences": [
+      0.5,
+      0.5,
+      0.5,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "p99": {
+     "differences": [
+      2.3,
+      0.8,
+      1.7,
+      null,
+      null,
+      null
+     ],
+     "largest": 2.3
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.8,
+      0.3,
+      0.5,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.8
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    }
+   }
+  },
+  "index, alias, if and expires": {
+   "definition": "c3d2ae136cab656a",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.6,
+      -0.2,
+      0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    },
+    "p50_ms": {
+     "differences": [
+      0.1,
+      0.2,
+      -0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    },
+    "p99": {
+     "differences": [
+      1.8,
+      -2.0,
+      1.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 2.0
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.2,
+      0.1,
+      -0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.2
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    }
+   }
+  },
+  "static 1m, without sendfile": {
+   "definition": "df6a58395500e816",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.2,
+      0.7,
+      -0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.7
+    },
+    "p50_ms": {
+     "differences": [
+      -0.4,
+      -0.6,
+      0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    },
+    "p99": {
+     "differences": [
+      0.4,
+      -0.7,
+      0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.7
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.2,
+      -0.5,
+      0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      -0.7,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.7
+    }
+   }
+  },
+  "static 1m, 64 connections": {
+   "definition": "8a63676218fc647e",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -1.3,
+      -1.6,
+      2.5,
+      null,
+      null,
+      null
+     ],
+     "largest": 2.5
+    },
+    "p50_ms": {
+     "differences": [
+      0.5,
+      0.7,
+      -2.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 2.2
+    },
+    "p99": {
+     "differences": [
+      -0.5,
+      0.4,
+      -2.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 2.6
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.7,
+      1.0,
+      -2.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 2.0
+    },
+    "peak_rss_mb": {
+     "differences": [
+      -0.7,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.7
+    }
+   }
+  },
+  "static 4k": {
+   "definition": "fea538c75e1365ce",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.5,
+      -0.4,
+      0.5,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "p50_ms": {
+     "differences": [
+      0.5,
+      0.5,
+      -0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    },
+    "p99": {
+     "differences": [
+      0.4,
+      0.7,
+      0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.7
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.2,
+      0.5,
+      -0.7,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.7
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "try_files, to a 4k file": {
+   "definition": "d0870d20ff72eb48",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.0,
+      -0.3,
+      0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.3
+    },
+    "p50_ms": {
+     "differences": [
+      0.1,
+      0.4,
+      -0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "p99": {
+     "differences": [
+      0.1,
+      1.2,
+      -0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.2
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.2,
+      0.3,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.3
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "range, 4k of 1m": {
+   "definition": "ffd6f254c70ef542",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.3,
+      -0.5,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "p50_ms": {
+     "differences": [
+      0.4,
+      0.2,
+      -0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "p99": {
+     "differences": [
+      0.0,
+      1.0,
+      -0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.0
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.2,
+      0.5,
+      -0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "304": {
+   "definition": "8b228f4f8ffa808f",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.0,
+      0.0,
+      -0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "p50_ms": {
+     "differences": [
+      0.1,
+      0.0,
+      0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "p99": {
+     "differences": [
+      0.3,
+      0.0,
+      0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.0,
+      0.0,
+      0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.3
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "gzip, 64k of text": {
+   "definition": "dcf22a8b31b96f5d",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.8,
+      0.6,
+      -0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.8
+    },
+    "p50_ms": {
+     "differences": [
+      -0.7,
+      -0.5,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.7
+    },
+    "p99": {
+     "differences": [
+      -1.5,
+      -1.3,
+      0.8,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.5
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.8,
+      -0.2,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.8
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      -0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    }
+   }
+  },
+  "gunzip, 64k of text": {
+   "definition": "56e77f17f7ded692",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.2,
+      0.0,
+      -0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.2
+    },
+    "p50_ms": {
+     "differences": [
+      0.3,
+      0.0,
+      0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.3
+    },
+    "p99": {
+     "differences": [
+      0.1,
+      -0.3,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.3
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.5,
+      -0.3,
+      0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "gzip_static, 64k of text": {
+   "definition": "350070d2cecc9f49",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.1,
+      -0.2,
+      -0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.2
+    },
+    "p50_ms": {
+     "differences": [
+      -0.1,
+      0.1,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.1
+    },
+    "p99": {
+     "differences": [
+      -0.1,
+      -0.2,
+      0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.2
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.0,
+      -0.2,
+      0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.2
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "proxy, 64 connections": {
+   "definition": "3196f5ea4fe80099",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.1,
+      -1.3,
+      -2.9,
+      null,
+      null,
+      null
+     ],
+     "largest": 2.9
+    },
+    "p50_ms": {
+     "differences": [
+      0.8,
+      1.4,
+      0.5,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.4
+    },
+    "p99": {
+     "differences": [
+      -4.5,
+      0.0,
+      3.9,
+      null,
+      null,
+      null
+     ],
+     "largest": 4.5
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.1,
+      1.6,
+      3.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 3.3
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    }
+   }
+  },
+  "proxy, 64 connections, keepalive 64": {
+   "definition": "464ac6a4f6bcaa59",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -1.2,
+      0.4,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.2
+    },
+    "p50_ms": {
+     "differences": [
+      0.5,
+      -0.5,
+      -0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "p99": {
+     "differences": [
+      -0.2,
+      -0.7,
+      0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.7
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      1.2,
+      -0.2,
+      -0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.2
+    },
+    "peak_rss_mb": {
+     "differences": [
+      1.2,
+      0.0,
+      0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.2
+    }
+   }
+  },
+  "proxy to an upstream answering after 100 ms, 1000 connections": {
+   "definition": "45115f172fd82cf4",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.0,
+      0.0,
+      -0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.1
+    },
+    "p50_ms": {
+     "differences": [
+      0.0,
+      0.0,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.1
+    },
+    "p99": {
+     "differences": [
+      -1.4,
+      2.7,
+      0.5,
+      null,
+      null,
+      null
+     ],
+     "largest": 2.7
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.4,
+      -1.2,
+      2.9,
+      null,
+      null,
+      null
+     ],
+     "largest": 2.9
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.2,
+      0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.2
+    }
+   }
+  },
+  "proxy, 1m answer": {
+   "definition": "035dfee264763726",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -1.7,
+      -3.8,
+      -0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 3.8
+    },
+    "p50_ms": {
+     "differences": [
+      5.6,
+      4.6,
+      -0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 5.6
+    },
+    "p99": {
+     "differences": [
+      -19.2,
+      3.6,
+      8.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 19.2
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      1.7,
+      3.6,
+      0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 3.6
+    },
+    "peak_rss_mb": {
+     "differences": [
+      -2.1,
+      -1.0,
+      -2.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 2.6
+    }
+   }
+  },
+  "proxy, 64k POST": {
+   "definition": "64b80cd4037348bc",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.5,
+      -0.5,
+      1.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.0
+    },
+    "p50_ms": {
+     "differences": [
+      -0.6,
+      0.5,
+      -0.9,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.9
+    },
+    "p99": {
+     "differences": [
+      -0.3,
+      0.6,
+      -1.8,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.8
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.9,
+      0.5,
+      -1.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.0
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      -0.5,
+      1.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.1
+    }
+   }
+  },
+  "proxy, next_upstream": {
+   "definition": "bf67b4f4e197cee2",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.2,
+      0.4,
+      -0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "p50_ms": {
+     "differences": [
+      -0.1,
+      -0.3,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.3
+    },
+    "p99": {
+     "differences": [
+      0.0,
+      -0.5,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.0,
+      -0.4,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "peak_rss_mb": {
+     "differences": [
+      2.3,
+      -1.7,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 2.3
+    }
+   }
+  },
+  "WebSocket, 125 bytes there and back": {
+   "definition": "817d744320b6a717",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.9,
+      0.2,
+      2.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 2.1
+    },
+    "p50_ms": {
+     "differences": [
+      0.4,
+      -0.2,
+      -0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    },
+    "p99": {
+     "differences": [
+      1.6,
+      2.4,
+      -17.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 17.4
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.6,
+      -0.8,
+      -0.8,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.8
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.6,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    }
+   }
+  },
+  "proxy, 18 request headers, 4 set, 15 in the answer": {
+   "definition": "454179fe71c5aec9",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.4,
+      -0.1,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "p50_ms": {
+     "differences": [
+      -0.4,
+      0.1,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "p99": {
+     "differences": [
+      -0.3,
+      -0.1,
+      0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.1,
+      0.1,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.1
+    },
+    "peak_rss_mb": {
+     "differences": [
+      -1.1,
+      0.6,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.1
+    }
+   }
+  },
+  "proxy, cookies, redirects and headers rewritten": {
+   "definition": "1764b6486f9496e5",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.0,
+      1.3,
+      -0.8,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.3
+    },
+    "p50_ms": {
+     "differences": [
+      0.0,
+      -0.8,
+      0.7,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.8
+    },
+    "p99": {
+     "differences": [
+      -0.8,
+      -3.2,
+      -0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 3.2
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.1,
+      -1.3,
+      0.8,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.3
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.6,
+      0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    }
+   }
+  },
+  "proxy, errors answered by error_page": {
+   "definition": "ef7ceab9b5197d53",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.2,
+      -0.6,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    },
+    "p50_ms": {
+     "differences": [
+      0.2,
+      0.6,
+      -0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    },
+    "p99": {
+     "differences": [
+      0.2,
+      0.9,
+      1.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.3
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.4,
+      0.6,
+      -0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    },
+    "peak_rss_mb": {
+     "differences": [
+      -0.6,
+      -0.6,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    }
+   }
+  },
+  "proxy, 1m answer, proxy_buffering off": {
+   "definition": "3c120d57a5c1d245",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    },
+    "p50_ms": {
+     "differences": [
+      -0.1,
+      0.0,
+      0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.2
+    },
+    "p99": {
+     "differences": [
+      0.7,
+      -0.1,
+      2.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 2.0
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.0,
+      0.0,
+      0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.3
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      -0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    }
+   }
+  },
+  "proxy to a name looked up": {
+   "definition": "1c0ed553e7f015be",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.5,
+      0.6,
+      1.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.2
+    },
+    "p50_ms": {
+     "differences": [
+      -0.4,
+      -0.5,
+      -0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    },
+    "p99": {
+     "differences": [
+      -0.3,
+      -2.1,
+      -1.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 2.1
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.7,
+      -0.8,
+      -1.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.4
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "proxy, not kept alive": {
+   "definition": "f843ccdf48b38619",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.7,
+      -0.5,
+      0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.7
+    },
+    "p50_ms": {
+     "differences": [
+      0.6,
+      0.4,
+      -0.5,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    },
+    "p99": {
+     "differences": [
+      -0.4,
+      0.6,
+      -4.8,
+      null,
+      null,
+      null
+     ],
+     "largest": 4.8
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      1.0,
+      0.7,
+      -0.5,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.0
+    },
+    "peak_rss_mb": {
+     "differences": [
+      -0.6,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    }
+   }
+  },
+  "proxy, 64k POST, its body and headers not passed on": {
+   "definition": "79e91feb17f26143",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.7,
+      2.3,
+      -1.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 2.3
+    },
+    "p50_ms": {
+     "differences": [
+      -0.8,
+      -2.2,
+      1.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 2.2
+    },
+    "p99": {
+     "differences": [
+      -0.7,
+      -3.6,
+      1.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 3.6
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.4,
+      -1.9,
+      1.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.9
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      2.2,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 2.2
+    }
+   }
+  },
+  "proxy, a keepalive pool of 16, 1000 connections": {
+   "definition": "a92908ae98fc0b26",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      4.7,
+      -1.5,
+      4.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 4.7
+    },
+    "p50_ms": {
+     "differences": [
+      -1.8,
+      0.6,
+      -0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.8
+    },
+    "p99": {
+     "differences": [
+      -2.0,
+      1.0,
+      -1.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 2.0
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -5.1,
+      2.0,
+      -2.9,
+      null,
+      null,
+      null
+     ],
+     "largest": 5.1
+    },
+    "peak_rss_mb": {
+     "differences": [
+      -0.2,
+      -0.7,
+      -0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.7
+    }
+   }
+  },
+  "proxy to TLS, kept alive": {
+   "definition": "7e18521a3b77d322",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.2,
+      -0.2,
+      0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.2
+    },
+    "p50_ms": {
+     "differences": [
+      0.7,
+      -0.1,
+      -0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.7
+    },
+    "p99": {
+     "differences": [
+      3.5,
+      1.1,
+      3.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 3.6
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.2,
+      0.4,
+      -0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "proxy to TLS, kept alive, keepalive 64": {
+   "definition": "edc6dace89bf1d83",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.0,
+      0.5,
+      -0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "p50_ms": {
+     "differences": [
+      0.3,
+      0.1,
+      -0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.3
+    },
+    "p99": {
+     "differences": [
+      -0.4,
+      -10.4,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 10.4
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.7,
+      -0.1,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.7
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "proxy to TLS, not kept alive": {
+   "definition": "9918611048505bb9",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.2,
+      0.0,
+      0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "p50_ms": {
+     "differences": [
+      0.1,
+      0.1,
+      -0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.1
+    },
+    "p99": {
+     "differences": [
+      5.1,
+      -18.8,
+      -1.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 18.8
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.4,
+      -0.1,
+      -0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "proxy to HTTP/2, 64 connections": {
+   "definition": "a600dd1a6321ed17",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.1,
+      0.1,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.1
+    },
+    "p50_ms": {
+     "differences": [
+      -0.1,
+      -0.2,
+      -0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.2
+    },
+    "p99": {
+     "differences": [
+      -0.3,
+      -0.1,
+      -0.8,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.8
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.3,
+      0.3,
+      -0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.3
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.6,
+      -0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    }
+   }
+  },
+  "proxy to TLS, verified, with a client certificate": {
+   "definition": "4c1b9bcef46bee2a",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.6,
+      -1.5,
+      -1.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.5
+    },
+    "p50_ms": {
+     "differences": [
+      0.1,
+      0.0,
+      -0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.1
+    },
+    "p99": {
+     "differences": [
+      -0.1,
+      24.2,
+      16.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 24.2
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.1,
+      -0.4,
+      -0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "proxy to HTTP/2 over TLS, 64 connections": {
+   "definition": "0246219e69353ac1",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.2,
+      0.0,
+      -0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.3
+    },
+    "p50_ms": {
+     "differences": [
+      -0.1,
+      -0.1,
+      0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.2
+    },
+    "p99": {
+     "differences": [
+      -0.4,
+      0.2,
+      0.8,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.8
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.2,
+      0.1,
+      0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.3
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "proxy to HTTP/2, 64k POST": {
+   "definition": "3d8ad7d6be49d531",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -1.3,
+      0.9,
+      0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.3
+    },
+    "p50_ms": {
+     "differences": [
+      1.0,
+      -0.7,
+      -0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.0
+    },
+    "p99": {
+     "differences": [
+      1.3,
+      0.3,
+      0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.3
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      1.0,
+      -1.1,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.1
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.3,
+      1.4,
+      0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.4
+    }
+   }
+  },
+  "proxy, 64k chunked answer": {
+   "definition": "33c3518fe909a8e3",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.5,
+      -0.3,
+      0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "p50_ms": {
+     "differences": [
+      0.0,
+      0.2,
+      -0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.2
+    },
+    "p99": {
+     "differences": [
+      0.7,
+      0.9,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.9
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.2,
+      0.7,
+      -0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.7
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.6,
+      -1.2,
+      -0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.2
+    }
+   }
+  },
+  "proxy, 64k chunked answer, gzip": {
+   "definition": "df7ac71f4599c191",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -1.8,
+      -4.2,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 4.2
+    },
+    "p50_ms": {
+     "differences": [
+      2.0,
+      3.5,
+      -0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 3.5
+    },
+    "p99": {
+     "differences": [
+      2.6,
+      2.6,
+      2.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 2.6
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      1.6,
+      4.6,
+      -0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 4.6
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.6,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    }
+   }
+  },
+  "proxy, 1m chunked POST": {
+   "definition": "434c998ae458556e",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.8,
+      0.0,
+      -2.8,
+      null,
+      null,
+      null
+     ],
+     "largest": 2.8
+    },
+    "p50_ms": {
+     "differences": [
+      0.3,
+      -1.6,
+      3.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 3.1
+    },
+    "p99": {
+     "differences": [
+      -26.3,
+      18.1,
+      -16.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 26.3
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.5,
+      0.3,
+      2.7,
+      null,
+      null,
+      null
+     ],
+     "largest": 2.7
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.6,
+      -0.6,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    }
+   }
+  },
+  "TLS, proxied to plain HTTP": {
+   "definition": "7518eb0ea95e3f61",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.7,
+      -0.2,
+      1.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.1
+    },
+    "p50_ms": {
+     "differences": [
+      -0.5,
+      0.6,
+      -0.7,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.7
+    },
+    "p99": {
+     "differences": [
+      -0.7,
+      0.0,
+      -1.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.4
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.0,
+      0.5,
+      -1.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.0
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "proxy_cache, HIT": {
+   "definition": "b702b3ac32032982",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.3,
+      0.4,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "p50_ms": {
+     "differences": [
+      -0.2,
+      -0.4,
+      -0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "p99": {
+     "differences": [
+      0.4,
+      -0.5,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.1,
+      -0.8,
+      -0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.8
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "proxy_cache, HIT of 1m": {
+   "definition": "40c293bd32fe4b9f",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.3,
+      1.3,
+      -0.8,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.3
+    },
+    "p50_ms": {
+     "differences": [
+      -0.7,
+      -0.2,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.7
+    },
+    "p99": {
+     "differences": [
+      -0.6,
+      -3.1,
+      0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 3.1
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.6,
+      -1.3,
+      0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.3
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "proxy_cache, MISS stored, a key per request": {
+   "definition": "93f140adbae79275",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.1,
+      1.0,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.0
+    },
+    "p50_ms": {
+     "differences": [
+      0.2,
+      0.0,
+      -0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.3
+    },
+    "p99": {
+     "differences": [
+      -0.7,
+      -12.6,
+      -0.5,
+      null,
+      null,
+      null
+     ],
+     "largest": 12.6
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.0,
+      -0.8,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.8
+    },
+    "peak_rss_mb": {
+     "differences": [
+      -0.1,
+      0.5,
+      0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    }
+   }
+  },
+  "proxy_cache, 304 from a HIT": {
+   "definition": "a60acf72e9528110",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.2,
+      -0.6,
+      -0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    },
+    "p50_ms": {
+     "differences": [
+      -0.2,
+      0.6,
+      0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    },
+    "p99": {
+     "differences": [
+      -0.2,
+      0.7,
+      0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.7
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.2,
+      0.3,
+      0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "proxy_cache, range, 4k of a HIT of 1m": {
+   "definition": "d091e5c18bf9d870",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.1,
+      0.0,
+      -0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.2
+    },
+    "p50_ms": {
+     "differences": [
+      0.1,
+      0.1,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.1
+    },
+    "p99": {
+     "differences": [
+      -0.1,
+      -3.7,
+      0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 3.7
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.5,
+      0.0,
+      -0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "proxy_cache, bypassed and not stored": {
+   "definition": "4a1d1e73f47d11c4",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.2,
+      0.4,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "p50_ms": {
+     "differences": [
+      0.2,
+      0.0,
+      -0.5,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "p99": {
+     "differences": [
+      0.5,
+      -0.4,
+      -0.5,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.1,
+      -0.4,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "peak_rss_mb": {
+     "differences": [
+      -0.6,
+      0.0,
+      -0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    }
+   }
+  },
+  "proxy_cache_use_stale updating, background update, upstream answering after 100 ms": {
+   "definition": "32ecc971e9afc598",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.0,
+      -0.5,
+      -0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "p50_ms": {
+     "differences": [
+      0.0,
+      0.8,
+      0.5,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.8
+    },
+    "p99": {
+     "differences": [
+      0.5,
+      0.0,
+      -0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.0,
+      0.5,
+      0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      -0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    }
+   }
+  },
+  "proxy_cache_lock, a new key each second, upstream answering after 100 ms": {
+   "definition": "64916b8b5d82a179",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.1,
+      -1.2,
+      -0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.2
+    },
+    "p50_ms": {
+     "differences": [
+      -0.1,
+      -0.3,
+      -0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    },
+    "p99": {
+     "differences": [
+      0.6,
+      0.6,
+      -0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.6,
+      0.5,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "TLS, return, 64 connections": {
+   "definition": "19fa8daf413bb64f",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.4,
+      0.1,
+      -0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "p50_ms": {
+     "differences": [
+      -0.4,
+      -1.1,
+      0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.1
+    },
+    "p99": {
+     "differences": [
+      -1.5,
+      -0.3,
+      0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.5
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.1,
+      -0.3,
+      0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.3
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.6,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    }
+   }
+  },
+  "TLS, full handshakes": {
+   "definition": "87695adc7aa98648",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.3,
+      -0.3,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.3
+    },
+    "p50_ms": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "p99": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.1,
+      0.1,
+      0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.2
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "TLS, resumed handshakes": {
+   "definition": "9c701e46d5eae83e",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.2,
+      0.4,
+      0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "p50_ms": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "p99": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.3,
+      0.1,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.3
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "TLS, static 1m": {
+   "definition": "f3bfc41c2d472938",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.2,
+      0.1,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.2
+    },
+    "p50_ms": {
+     "differences": [
+      -0.2,
+      0.0,
+      -0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.2
+    },
+    "p99": {
+     "differences": [
+      -0.1,
+      0.1,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.1
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.1,
+      0.1,
+      -0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.2
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "TLS, full handshakes, ECDSA": {
+   "definition": "090d8fb6550789cb",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.6,
+      -1.4,
+      -0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.4
+    },
+    "p50_ms": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "p99": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.1,
+      -0.1,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.1
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "TLS, full handshakes with a client certificate, its chain and a CRL": {
+   "definition": "110b129a04aa36b6",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.0,
+      0.0,
+      -0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.1
+    },
+    "p50_ms": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "p99": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.0,
+      -0.1,
+      -0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.1
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "TLS 1.2, resumed handshakes by session": {
+   "definition": "22dd0146357d3b86",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.6,
+      0.5,
+      -0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    },
+    "p50_ms": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "p99": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.2,
+      -0.3,
+      -0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.3
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "TLS, full handshakes, the certificate named by a variable": {
+   "definition": "65479f66f01bbb77",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.4,
+      0.2,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "p50_ms": {
+     "differences": [
+      -0.6,
+      -1.5,
+      0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.5
+    },
+    "p99": {
+     "differences": [
+      -5.0,
+      -5.5,
+      1.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 5.5
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.2,
+      0.1,
+      0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.2
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "HTTP/2, one stream on each of 64 connections": {
+   "definition": "03da8872743271e9",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.2,
+      0.5,
+      -0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "p50_ms": {
+     "differences": [
+      0.3,
+      -0.3,
+      0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.3
+    },
+    "p99": {
+     "differences": [
+      -1.5,
+      0.6,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.5
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.5,
+      -0.1,
+      0.5,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "peak_rss_mb": {
+     "differences": [
+      -0.4,
+      5.3,
+      -10.8,
+      null,
+      null,
+      null
+     ],
+     "largest": 10.8
+    }
+   }
+  },
+  "HTTP/2, 32 streams on each of 8 connections": {
+   "definition": "f58270b51e6864a7",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.2,
+      0.2,
+      -0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.2
+    },
+    "p50_ms": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    },
+    "p99": {
+     "differences": [
+      -0.5,
+      -0.5,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.0,
+      0.0,
+      -0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.2
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "HTTP/2, 32 streams on each of 8 connections, new ones after 1000 requests": {
+   "definition": "fb98a1be0ee6d062",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.0,
+      0.0,
+      -0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.2
+    },
+    "p50_ms": {
+     "differences": [
+      0.1,
+      0.1,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.1
+    },
+    "p99": {
+     "differences": [
+      -0.2,
+      -0.1,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.2
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    }
+   }
+  },
+  "HTTP/2, static 1m, 8 streams on each of 8 connections": {
+   "definition": "167121f6f22cb6a3",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.2,
+      -1.6,
+      1.8,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.8
+    },
+    "p50_ms": {
+     "differences": [
+      0.4,
+      0.2,
+      -0.9,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.9
+    },
+    "p99": {
+     "differences": [
+      -1.8,
+      2.1,
+      -1.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 2.1
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.5,
+      1.9,
+      -1.5,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.9
+    },
+    "peak_rss_mb": {
+     "differences": [
+      1.6,
+      0.3,
+      1.9,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.9
+    }
+   }
+  },
+  "HTTP/2, 64k POST proxied, 8 streams on each of 8 connections": {
+   "definition": "b4c44de726c72799",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.1,
+      -0.4,
+      -0.5,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "p50_ms": {
+     "differences": [
+      -0.2,
+      0.0,
+      0.8,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.8
+    },
+    "p99": {
+     "differences": [
+      8.6,
+      5.3,
+      -7.7,
+      null,
+      null,
+      null
+     ],
+     "largest": 8.6
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.1,
+      0.5,
+      0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    },
+    "peak_rss_mb": {
+     "differences": [
+      -1.2,
+      -0.4,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.2
+    }
+   }
+  },
+  "HTTP/2, proxied, 32 streams on each of 8 connections": {
+   "definition": "ccc321fd71da78a6",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      1.2,
+      1.5,
+      0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.5
+    },
+    "p50_ms": {
+     "differences": [
+      -1.4,
+      -0.6,
+      -0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.4
+    },
+    "p99": {
+     "differences": [
+      -0.2,
+      -0.5,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -1.2,
+      -1.8,
+      -0.7,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.8
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.4,
+      0.0,
+      0.7,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.7
+    }
+   }
+  },
+  "HTTP/2, 18 headers in full, 32 streams on each of 8 connections": {
+   "definition": "a84a1511e09c88cb",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.2,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.2
+    },
+    "p50_ms": {
+     "differences": [
+      0.4,
+      0.0,
+      -0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "p99": {
+     "differences": [
+      0.3,
+      0.3,
+      -0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.3
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.0,
+      -0.1,
+      -0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.3
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      -0.9,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.9
+    }
+   }
+  },
+  "return, 64 connections, reloading": {
+   "definition": "7cb2e583a7014524",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.9,
+      0.1,
+      0.8,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.9
+    },
+    "p50_ms": {
+     "differences": [
+      -1.0,
+      -0.2,
+      -0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.0
+    },
+    "p99": {
+     "differences": [
+      -0.2,
+      0.5,
+      -1.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.1
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.6,
+      -0.1,
+      -0.8,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.8
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "TLS, return, reloading 200 servers with certificates": {
+   "definition": "b8d3759dada2176d",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.1,
+      0.5,
+      1.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.3
+    },
+    "p50_ms": {
+     "differences": [
+      0.2,
+      -0.3,
+      -1.8,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.8
+    },
+    "p99": {
+     "differences": [
+      22.3,
+      3.4,
+      3.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 22.3
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.2,
+      -0.1,
+      -1.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.1
+    },
+    "peak_rss_mb": {
+     "differences": [
+      5.7,
+      0.7,
+      0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 5.7
+    }
+   }
+  },
+  "return, 16 connections, beside gzip of 5m": {
+   "definition": "b31c7ccadd3e23df",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.0,
+      -0.1,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.1
+    },
+    "p50_ms": {
+     "differences": [
+      -0.1,
+      0.4,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "p99": {
+     "differences": [
+      -0.1,
+      1.8,
+      0.8,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.8
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.6,
+      0.0,
+      -0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    }
+   }
+  },
+  "TLS, return, 16 connections, beside full handshakes": {
+   "definition": "23eb4d4222592ef5",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.0,
+      1.1,
+      -0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.1
+    },
+    "p50_ms": {
+     "differences": [
+      -0.1,
+      -0.1,
+      0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.3
+    },
+    "p99": {
+     "differences": [
+      -0.1,
+      -0.9,
+      1.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.1
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.6,
+      -0.6,
+      0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    }
+   }
+  },
+  "first byte, return": {
+   "definition": "7aedeadf6e01aded",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "p50_ms": {
+     "differences": [
+      2.6,
+      -1.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 2.6
+    },
+    "p99": {
+     "differences": [
+      -2.3,
+      -0.4,
+      8.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 8.6
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "first byte, TLS": {
+   "definition": "507b0a1f0a8606fe",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "p50_ms": {
+     "differences": [
+      0.6,
+      1.4,
+      0.8,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.4
+    },
+    "p99": {
+     "differences": [
+      0.1,
+      0.4,
+      -0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "first byte, TLS, resumed": {
+   "definition": "cc0d64c5e2508924",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "p50_ms": {
+     "differences": [
+      -0.5,
+      0.2,
+      0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "p99": {
+     "differences": [
+      0.2,
+      1.4,
+      10.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 10.3
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "first byte, HTTP/2": {
+   "definition": "56d8dd0e21397067",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "p50_ms": {
+     "differences": [
+      0.0,
+      -1.4,
+      1.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.4
+    },
+    "p99": {
+     "differences": [
+      3.2,
+      0.0,
+      0.8,
+      null,
+      null,
+      null
+     ],
+     "largest": 3.2
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "first byte, proxied as it comes": {
+   "definition": "9381d9d26b533ca2",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "p50_ms": {
+     "differences": [
+      0.0,
+      -2.6,
+      -1.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 2.6
+    },
+    "p99": {
+     "differences": [
+      -0.2,
+      -7.4,
+      12.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 12.0
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "return, a new connection per request, for 40 s": {
+   "definition": "feee98116856171d",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.2,
+      0.0,
+      -0.8,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.8
+    },
+    "p50_ms": {
+     "differences": [
+      0.3,
+      0.0,
+      1.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.0
+    },
+    "p99": {
+     "differences": [
+      -1.6,
+      -1.8,
+      -0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.8
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.2,
+      0.0,
+      0.8,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.8
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "HTTP/2, 32 streams on each of 8 connections, for 40 s": {
+   "definition": "8a7f87d0b0782fc6",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.2,
+      0.1,
+      0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.3
+    },
+    "p50_ms": {
+     "differences": [
+      0.6,
+      -0.6,
+      -0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    },
+    "p99": {
+     "differences": [
+      0.0,
+      0.0,
+      -1.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.1
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.2,
+      0.0,
+      -0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.3
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.2,
+      -2.3,
+      -1.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 2.3
+    }
+   }
+  },
+  "static 10m, 50 slow readers": {
+   "definition": "5db6f55ccacce258",
+   "p99_corrected": true,
+   "measures": {
+    "rps": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "p50_ms": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "p99": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "proxied 10m, 50 slow readers": {
+   "definition": "3c28b3929eb235fb",
+   "p99_corrected": true,
+   "measures": {
+    "rps": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "p50_ms": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "p99": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.5,
+      0.5,
+      -0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    }
+   }
+  },
+  "TLS, static 10m, 50 slow readers": {
+   "definition": "99ca184168e4b53d",
+   "p99_corrected": true,
+   "measures": {
+    "rps": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "p50_ms": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "p99": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "peak_rss_mb": {
+     "differences": [
+      -0.5,
+      -0.5,
+      -0.5,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    }
+   }
+  },
+  "HTTP/2, static 10m, 50 slow readers": {
+   "definition": "6a8da89db8dffd1a",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "p50_ms": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "p99": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      -0.3,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.3
+    }
+   }
+  },
+  "10m uploads, 50 slow senders": {
+   "definition": "47a6fbb34a33612c",
+   "p99_corrected": true,
+   "measures": {
+    "rps": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "p50_ms": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "p99": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "10m uploads, 50 slow senders, proxy_request_buffering off": {
+   "definition": "5ee03f7ff520159c",
+   "p99_corrected": true,
+   "measures": {
+    "rps": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "p50_ms": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "p99": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      2.9,
+      0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 2.9
+    }
+   }
+  },
+  "1000 idle connections": {
+   "definition": "1cdb9515d1183fdc",
+   "p99_corrected": true,
+   "measures": {
+    "rps": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "p50_ms": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "p99": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "TLS, 1000 idle connections": {
+   "definition": "c7a338e8f168ec21",
+   "p99_corrected": true,
+   "measures": {
+    "rps": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "p50_ms": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "p99": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "HTTP/2, 1000 idle connections": {
+   "definition": "68a138eaa8f69164",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "p50_ms": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "p99": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "proxy, limit_req and limit_conn, below the limits": {
+   "definition": "74ad5a121040d183",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -1.0,
+      1.2,
+      -0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.2
+    },
+    "p50_ms": {
+     "differences": [
+      -1.3,
+      0.1,
+      1.5,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.5
+    },
+    "p99": {
+     "differences": [
+      6.9,
+      -1.1,
+      1.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 6.9
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.9,
+      -1.3,
+      0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.3
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.3,
+      0.8,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.8
+    }
+   }
+  },
+  "limit_req, most requests refused": {
+   "definition": "ac3fbd8d902f1e57",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.7,
+      0.2,
+      0.5,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.7
+    },
+    "p50_ms": {
+     "differences": [
+      0.0,
+      -0.7,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.7
+    },
+    "p99": {
+     "differences": [
+      -0.4,
+      -0.1,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.7,
+      0.1,
+      -0.5,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.7
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "proxy, auth_request to a proxied check": {
+   "definition": "5c6444c817f53799",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.6,
+      0.4,
+      0.5,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    },
+    "p50_ms": {
+     "differences": [
+      -0.4,
+      -0.4,
+      -0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "p99": {
+     "differences": [
+      -0.3,
+      0.1,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.3
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.5,
+      -0.4,
+      -0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.6,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    }
+   }
+  },
+  "static 4k, auth_basic": {
+   "definition": "1f514a2fdf20d9c1",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.1,
+      -0.1,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.1
+    },
+    "p50_ms": {
+     "differences": [
+      0.1,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.1
+    },
+    "p99": {
+     "differences": [
+      -0.1,
+      0.0,
+      0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.2
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.2,
+      0.0,
+      0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "static 4k, allow and deny with 1000 rules": {
+   "definition": "b869f47932de0c69",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.2,
+      0.2,
+      0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "p50_ms": {
+     "differences": [
+      -0.2,
+      -0.1,
+      -0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "p99": {
+     "differences": [
+      -0.3,
+      -0.8,
+      -0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.8
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.2,
+      -0.2,
+      -0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "return, map of 1000 keys": {
+   "definition": "f51a58f0807ff9d8",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.3,
+      -0.5,
+      0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "p50_ms": {
+     "differences": [
+      -0.4,
+      0.5,
+      -0.5,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "p99": {
+     "differences": [
+      -0.7,
+      0.5,
+      -0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.7
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.3,
+      0.3,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.3
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "return, geo of 1000 networks": {
+   "definition": "405e54fd7a3ad185",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.0,
+      1.0,
+      -0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.0
+    },
+    "p50_ms": {
+     "differences": [
+      -0.2,
+      -1.5,
+      0.5,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.5
+    },
+    "p99": {
+     "differences": [
+      0.9,
+      -0.3,
+      0.5,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.9
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.0,
+      -0.7,
+      0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.7
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "return, real_ip from X-Forwarded-For": {
+   "definition": "c14b1068343baefe",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.3,
+      -0.6,
+      0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    },
+    "p50_ms": {
+     "differences": [
+      0.3,
+      0.3,
+      0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.3
+    },
+    "p99": {
+     "differences": [
+      -0.5,
+      -0.2,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.4,
+      0.4,
+      -0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "grpc_pass, unary, 8 streams on each of 8 connections": {
+   "definition": "6ea0813a97740627",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.2,
+      0.0,
+      -0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.2
+    },
+    "p50_ms": {
+     "differences": [
+      0.5,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "p99": {
+     "differences": [
+      0.4,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.2,
+      -0.1,
+      -0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.2
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.4,
+      0.9,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.9
+    }
+   }
+  },
+  "fastcgi_pass, 100 bytes, kept alive": {
+   "definition": "e8c171b05d6457eb",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.3,
+      0.1,
+      0.5,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "p50_ms": {
+     "differences": [
+      -0.2,
+      -0.2,
+      -0.9,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.9
+    },
+    "p99": {
+     "differences": [
+      0.0,
+      -0.3,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.3
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.5,
+      -0.1,
+      -0.5,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "fastcgi_pass, 64k answer": {
+   "definition": "baad33d0f1f1b8ef",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      3.8,
+      -2.8,
+      0.9,
+      null,
+      null,
+      null
+     ],
+     "largest": 3.8
+    },
+    "p50_ms": {
+     "differences": [
+      -4.2,
+      3.5,
+      -2.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 4.2
+    },
+    "p99": {
+     "differences": [
+      -4.2,
+      5.7,
+      -1.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 5.7
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -3.8,
+      2.0,
+      -0.8,
+      null,
+      null,
+      null
+     ],
+     "largest": 3.8
+    },
+    "peak_rss_mb": {
+     "differences": [
+      1.8,
+      3.1,
+      -3.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 3.4
+    }
+   }
+  },
+  "fastcgi_cache, HIT": {
+   "definition": "cbfe8b6231d4aea0",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -1.3,
+      0.2,
+      -0.8,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.3
+    },
+    "p50_ms": {
+     "differences": [
+      1.2,
+      -0.3,
+      0.7,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.2
+    },
+    "p99": {
+     "differences": [
+      2.8,
+      -0.1,
+      1.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 2.8
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      1.0,
+      0.0,
+      0.9,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.0
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "uwsgi_pass, 100 bytes": {
+   "definition": "5a549a2405d7828c",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.1,
+      0.0,
+      -0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.2
+    },
+    "p50_ms": {
+     "differences": [
+      0.1,
+      0.0,
+      0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.3
+    },
+    "p99": {
+     "differences": [
+      -0.3,
+      0.5,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.3,
+      -0.4,
+      0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.6,
+      -0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    }
+   }
+  },
+  "HTTP/3, one stream on each of 64 connections": {
+   "definition": "572d1bc02443975f",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.3,
+      -0.9,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.9
+    },
+    "p50_ms": {
+     "differences": [
+      0.9,
+      0.9,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.9
+    },
+    "p99": {
+     "differences": [
+      1.4,
+      0.7,
+      -1.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.4
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.0,
+      0.7,
+      0.5,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.7
+    },
+    "peak_rss_mb": {
+     "differences": [
+      -0.4,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    }
+   }
+  },
+  "HTTP/3, 32 streams on each of 8 connections": {
+   "definition": "2a29b8c3ea6ca133",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.2,
+      -0.2,
+      0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.2
+    },
+    "p50_ms": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    },
+    "p99": {
+     "differences": [
+      -0.3,
+      0.0,
+      -0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.3
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.2,
+      0.3,
+      0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.3
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "HTTP/3, static 1m with quic_gso, 8 streams on each of 8 connections": {
+   "definition": "4aefdcaf23d8d153",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.7,
+      -0.9,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.9
+    },
+    "p50_ms": {
+     "differences": [
+      0.5,
+      0.3,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "p99": {
+     "differences": [
+      0.9,
+      2.3,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 2.3
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.7,
+      0.9,
+      -0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.9
+    },
+    "peak_rss_mb": {
+     "differences": [
+      1.9,
+      0.6,
+      0.8,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.9
+    }
+   }
+  },
+  "first byte, HTTP/3": {
+   "definition": "20ac42a7c7ca871b",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "p50_ms": {
+     "differences": [
+      -0.2,
+      -0.4,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "p99": {
+     "differences": [
+      -3.4,
+      -0.8,
+      0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 3.4
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+     ],
+     "largest": null
+    },
+    "peak_rss_mb": {
+     "differences": [
+      -0.6,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    }
+   }
+  },
+  "stream, TCP proxy, 64 connections": {
+   "definition": "bbbfba63064453e8",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.0,
+      -0.2,
+      0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    },
+    "p50_ms": {
+     "differences": [
+      0.0,
+      0.2,
+      -0.5,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "p99": {
+     "differences": [
+      0.0,
+      -0.6,
+      -2.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 2.3
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.0,
+      0.4,
+      -0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "stream, TCP proxy, a new connection per session": {
+   "definition": "edd1e802444808fb",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.6,
+      0.4,
+      -0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    },
+    "p50_ms": {
+     "differences": [
+      -0.7,
+      -0.1,
+      0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.7
+    },
+    "p99": {
+     "differences": [
+      -0.9,
+      0.0,
+      0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.9
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.6,
+      -0.1,
+      0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      -0.6,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    }
+   }
+  },
+  "stream, ssl_preread, the upstream by SNI": {
+   "definition": "42738358a92243b2",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -2.6,
+      2.9,
+      -12.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 12.0
+    },
+    "p50_ms": {
+     "differences": [
+      -3.1,
+      -2.1,
+      1.8,
+      null,
+      null,
+      null
+     ],
+     "largest": 3.1
+    },
+    "p99": {
+     "differences": [
+      -0.7,
+      0.4,
+      2.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 2.1
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.7,
+      -0.6,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.7
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "stream, TLS ended, plain TCP behind": {
+   "definition": "e9446406761e06bf",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.2,
+      -0.2,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.2
+    },
+    "p50_ms": {
+     "differences": [
+      -0.3,
+      -0.3,
+      -0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.3
+    },
+    "p99": {
+     "differences": [
+      0.7,
+      -1.2,
+      1.8,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.8
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.2,
+      0.0,
+      -0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.2
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "proxy, worker_processes 2 on 2 CPUs": {
+   "definition": "d3fadf9f291fb216",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.3,
+      0.0,
+      0.4,
+      -0.4,
+      -1.0,
+      -0.9
+     ],
+     "largest": 1.0
+    },
+    "p50_ms": {
+     "differences": [
+      0.2,
+      -0.2,
+      -0.5,
+      -0.4,
+      -1.1,
+      1.5
+     ],
+     "largest": 1.5
+    },
+    "p99": {
+     "differences": [
+      3.4,
+      6.9,
+      -8.0,
+      -4.1,
+      0.9,
+      4.6
+     ],
+     "largest": 8.0
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.4,
+      -0.7,
+      -0.6,
+      0.5,
+      0.0,
+      0.8
+     ],
+     "largest": 0.8
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.8,
+      0.8,
+      -1.2,
+      0.0,
+      0.0,
+      -0.4
+     ],
+     "largest": 1.2
+    }
+   }
+  },
+  "return, a new connection per request, worker_processes 2 on 2 CPUs": {
+   "definition": "4904af58ab92dbfe",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      3.1,
+      5.6,
+      3.2,
+      4.6,
+      null,
+      null
+     ],
+     "largest": 5.6
+    },
+    "p50_ms": {
+     "differences": [
+      -1.4,
+      -7.1,
+      -4.2,
+      0.7,
+      null,
+      null
+     ],
+     "largest": 7.1
+    },
+    "p99": {
+     "differences": [
+      -12.3,
+      -2.9,
+      -3.1,
+      0.4,
+      null,
+      null
+     ],
+     "largest": 12.3
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.5,
+      0.0,
+      -0.6,
+      -0.9,
+      null,
+      null
+     ],
+     "largest": 0.9
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      -0.5,
+      0.0,
+      0.0,
+      null,
+      null
+     ],
+     "largest": 0.5
+    }
+   }
+  },
+  "proxy to 8 servers, least_conn, with a zone": {
+   "definition": "fc2c22e17ab5d46b",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.1,
+      -0.4,
+      -0.8,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.8
+    },
+    "p50_ms": {
+     "differences": [
+      0.0,
+      0.3,
+      0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.3
+    },
+    "p99": {
+     "differences": [
+      0.0,
+      0.3,
+      0.8,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.8
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.0,
+      0.4,
+      0.7,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.7
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      -0.6,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    }
+   }
+  },
+  "proxy to 8 servers, hash consistent": {
+   "definition": "8bc475648a647401",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.2,
+      -0.4,
+      -0.9,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.9
+    },
+    "p50_ms": {
+     "differences": [
+      0.0,
+      -0.1,
+      0.7,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.7
+    },
+    "p99": {
+     "differences": [
+      0.4,
+      0.7,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.7
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.4,
+      0.4,
+      1.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.1
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      -0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    }
+   }
+  },
+  "sub_filter, 64k of text": {
+   "definition": "126da2124ee65822",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.1,
+      -0.2,
+      -0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.2
+    },
+    "p50_ms": {
+     "differences": [
+      0.1,
+      0.2,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.2
+    },
+    "p99": {
+     "differences": [
+      -0.1,
+      -0.1,
+      0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.2,
+      0.4,
+      0.5,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "mirror, 64k POST": {
+   "definition": "d9ce2fbd0d7396ef",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      0.4,
+      0.6,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    },
+    "p50_ms": {
+     "differences": [
+      -0.3,
+      -0.8,
+      0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.8
+    },
+    "p99": {
+     "differences": [
+      1.2,
+      -1.4,
+      -0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.4
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.2,
+      -0.8,
+      0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.8
+    },
+    "peak_rss_mb": {
+     "differences": [
+      -0.5,
+      0.0,
+      0.5,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    }
+   }
+  },
+  "slice, 1m from the cache in 4 slices": {
+   "definition": "947735e4fed6e5aa",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.7,
+      -1.0,
+      -1.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.0
+    },
+    "p50_ms": {
+     "differences": [
+      0.2,
+      1.2,
+      1.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.2
+    },
+    "p99": {
+     "differences": [
+      1.1,
+      1.1,
+      0.9,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.1
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.8,
+      1.1,
+      1.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.1
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.6,
+      -0.6,
+      0.6,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    }
+   }
+  },
+  "static 4k, open_file_cache": {
+   "definition": "beb3ac39783509d9",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.4,
+      0.0,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "p50_ms": {
+     "differences": [
+      0.5,
+      -0.2,
+      0.5,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    },
+    "p99": {
+     "differences": [
+      0.4,
+      0.0,
+      0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.4
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.1,
+      0.1,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.1
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "a site, its page proxied and gzipped": {
+   "definition": "82ec7bf36b263beb",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -6.6,
+      -7.6,
+      14.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 14.2
+    },
+    "p50_ms": {
+     "differences": [
+      28.4,
+      12.4,
+      -20.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 28.4
+    },
+    "p99": {
+     "differences": [
+      8.7,
+      0.9,
+      -5.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 8.7
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      6.8,
+      7.8,
+      -12.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 12.4
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.5,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    }
+   }
+  },
+  "a site, its 4k stylesheet": {
+   "definition": "cdcdf5410502bd60",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.1,
+      0.1,
+      -0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.1
+    },
+    "p50_ms": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    },
+    "p99": {
+     "differences": [
+      0.7,
+      0.4,
+      0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.7
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.3,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.3
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "a site, a 200k image": {
+   "definition": "17ffd5ecbb8b8835",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      1.1,
+      2.0,
+      -0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 2.0
+    },
+    "p50_ms": {
+     "differences": [
+      -0.8,
+      -2.7,
+      0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 2.7
+    },
+    "p99": {
+     "differences": [
+      -4.2,
+      -4.6,
+      0.8,
+      null,
+      null,
+      null
+     ],
+     "largest": 4.6
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -0.8,
+      -2.3,
+      0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 2.3
+    },
+    "peak_rss_mb": {
+     "differences": [
+      -0.3,
+      0.5,
+      -0.3,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.5
+    }
+   }
+  },
+  "listen proxy_protocol, a new connection per request": {
+   "definition": "80cb03511af4deb9",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      -0.6,
+      -0.4,
+      -0.2,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    },
+    "p50_ms": {
+     "differences": [
+      0.7,
+      0.4,
+      0.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.7
+    },
+    "p99": {
+     "differences": [
+      0.0,
+      0.9,
+      1.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 1.0
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      0.9,
+      0.7,
+      0.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.9
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      0.0,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.0
+    }
+   }
+  },
+  "stream, UDP, one datagram each way": {
+   "definition": "75c318b6b0a299ba",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      1.1,
+      3.7,
+      -5.1,
+      null,
+      null,
+      null
+     ],
+     "largest": 5.1
+    },
+    "p50_ms": {
+     "differences": [
+      -0.8,
+      -4.0,
+      5.8,
+      null,
+      null,
+      null
+     ],
+     "largest": 5.8
+    },
+    "p99": {
+     "differences": [
+      -1.0,
+      2.4,
+      6.7,
+      null,
+      null,
+      null
+     ],
+     "largest": 6.7
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      -1.0,
+      -2.9,
+      5.4,
+      null,
+      null,
+      null
+     ],
+     "largest": 5.4
+    },
+    "peak_rss_mb": {
+     "differences": [
+      0.0,
+      -0.6,
+      0.0,
+      null,
+      null,
+      null
+     ],
+     "largest": 0.6
+    }
+   }
+  },
+  "proxy, worker_processes 1 on 1 CPU, load on 2": {
+   "definition": "342f233a597e2bf8",
+   "p99_corrected": false,
+   "measures": {
+    "rps": {
+     "differences": [
+      null,
+      null,
+      null,
+      2.6,
+      -0.1,
+      0.8
+     ],
+     "largest": 2.6
+    },
+    "p50_ms": {
+     "differences": [
+      null,
+      null,
+      null,
+      -2.7,
+      0.8,
+      -0.7
+     ],
+     "largest": 2.7
+    },
+    "p99": {
+     "differences": [
+      null,
+      null,
+      null,
+      -3.6,
+      0.5,
+      -0.8
+     ],
+     "largest": 3.6
+    },
+    "cpu_ms_per_1k_requests": {
+     "differences": [
+      null,
+      null,
+      null,
+      -2.5,
+      -0.1,
+      -0.6
+     ],
+     "largest": 2.5
+    },
+    "peak_rss_mb": {
+     "differences": [
+      null,
+      null,
+      null,
+      0.0,
+      0.0,
+      0.0
+     ],
+     "largest": 0.0
+    }
+   }
+  }
+ }
+}
