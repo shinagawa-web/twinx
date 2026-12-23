@@ -4947,6 +4947,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     };
     let mut sending = crate::h2::Framing { authority: true, chunked: pass_body && chunked, length: length.unwrap_or(0) };
     let body = if pass_body && chunked && !body.is_empty() { Cow::Owned(chunk(body)) } else { Cow::Borrowed(body) };
+    let mut asked = None;
     let mut req = if level.uwsgi || level.scgi {
         let (set, headers) = if level.uwsgi { (&level.uwsgi_param, level.uwsgi_pass_request_headers) } else { (&level.scgi_param, level.scgi_pass_request_headers) };
         let params = crate::params::Params { set, headers, cached: level.proxy_cache.is_some(), conditions: stale.iter().filter(|_| revalidate).flat_map(|e| e.conditions()).collect() };
@@ -4967,22 +4968,36 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         sending.authority = !is_set("host");
         let method = level.proxy_method.as_ref().map_or_else(|| Cow::Borrowed(if cache.is_some() && level.proxy_cache_convert_head && r.method == "HEAD" { "GET" } else { &r.method }), |m| m.value(r, &sent));
         let room = method.len() + uri.len() + host.len() + body.len() + 128 + set.iter().map(|(n, v)| n.len() + v.len() + 4).sum::<usize>() + r.headers.iter().map(|(n, v)| n.len() + v.len() + 4).sum::<usize>();
-        let mut req = String::with_capacity(room);
-        req.extend([&*method, " ", uri.as_str(), if level.proxy_http_11 { " HTTP/1.1\r\n" } else { " HTTP/1.0\r\n" }]);
-        set.iter().filter(|h| !h.1.is_empty()).for_each(|(n, v)| req.extend([n, ": ", v, "\r\n"]));
-        if !is_set("host") { req.extend(["Host: ", host, "\r\n"]); }
-        stale.iter().filter(|_| revalidate).flat_map(|e| e.conditions()).filter(|(n, _)| !is_set(n)).for_each(|(n, v)| req.extend([n, ": ", v.as_str(), "\r\n"]));
-        if pass_body && chunked && !is_set("transfer-encoding") && !level.proxy_h2 { req += "Transfer-Encoding: chunked\r\n"; }
-        if let Some(n) = length.filter(|_| !is_set("content-length")) { let _ = std::fmt::Write::write_fmt(&mut req, format_args!("Content-Length: {n}\r\n")); }
         const WHOLE: &[&str] = &["if-modified-since", "if-unmodified-since", "if-none-match", "if-match", "range", "if-range"];
         let among = |names: &[&str], n: &str| names.iter().any(|d| d.eq_ignore_ascii_case(n));
         let dropped = |n: &str| among(PROXY_DROPPED, n) || cache.is_some() && !scarce && !far && among(WHOLE, n);
-        let passed = r.headers.iter().filter(|_| level.proxy_pass_request_headers).filter(|(n, _)| !dropped(n) && !is_set(n));
-        passed.for_each(|(n, v)| req.extend([n.as_str(), ": ", v.as_str(), "\r\n"]));
-        req.push_str("\r\n");
-        let req = if crate::vars::plain(req.as_bytes()) { req.into_bytes() } else { crate::vars::bytes(&req) };
-        if let Some(what) = level.proxy_h2.then(|| crate::h2::too_long(&req, sending.authority)).flatten() { error_log(level, r, &format!("too long http2 {what}")); return special(500) }
-        req
+        let fields = |put: &mut dyn FnMut(&str, &str)| {
+            set.iter().filter(|h| !h.1.is_empty()).for_each(|(n, v)| put(n, v));
+            if !is_set("host") { put("Host", host); }
+            stale.iter().filter(|_| revalidate).flat_map(|e| e.conditions()).filter(|(n, _)| !is_set(n)).for_each(|(n, v)| put(n, v.as_str()));
+            if pass_body && chunked && !is_set("transfer-encoding") && !level.proxy_h2 { put("Transfer-Encoding", "chunked"); }
+            if let Some(n) = length.filter(|_| !is_set("content-length")) { put("Content-Length", &n.to_string()); }
+            let passed = r.headers.iter().filter(|_| level.proxy_pass_request_headers).filter(|(n, _)| !dropped(n) && !is_set(n));
+            passed.for_each(|(n, v)| put(n, v));
+        };
+        if level.proxy_h2 && crate::h2::hands_heads() {
+            let mut head = crate::h2::AskedUp::new(&method, if p.ssl { "https" } else { "http" }, uri.as_str(), sending.authority.then_some(host), room);
+            fields(&mut |n, v| head.add(n, v));
+            asked = head.sound().map(Arc::new);
+        }
+        let too_long = |what: &str| { error_log(level, r, &format!("too long http2 {what}")); special(500) };
+        if let Some(asked) = &asked {
+            if let Some(what) = asked.long { return too_long(what) }
+            Vec::with_capacity(body.len())
+        } else {
+            let mut req = String::with_capacity(room);
+            req.extend([&*method, " ", uri.as_str(), if level.proxy_http_11 { " HTTP/1.1\r\n" } else { " HTTP/1.0\r\n" }]);
+            fields(&mut |n, v| req.extend([n, ": ", v, "\r\n"]));
+            req.push_str("\r\n");
+            let req = if crate::vars::plain(req.as_bytes()) { req.into_bytes() } else { crate::vars::bytes(&req) };
+            if let Some(what) = level.proxy_h2.then(|| crate::h2::too_long(&req, sending.authority)).flatten() { return too_long(what) }
+            req
+        }
     };
     req.extend_from_slice(&body);
     if let Some((n, _)) = file.as_ref().filter(|f| chunked && f.0 > 0) { req.extend_from_slice(format!("{n:x}\r\n").as_bytes()); }
@@ -5055,7 +5070,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
             (Ok(conn), Some(tls)) => secure(conn, &addr, (tls, name.as_deref()), level).await,
             (conn, _) => conn,
         };
-        let slot = level.proxy_h2.then(crate::h2::Slot::default);
+        let slot = level.proxy_h2.then(|| crate::h2::slot_for(asked.clone()));
         let conn = conn.map(|c| if let Some(slot) = &slot { let (ours, theirs) = tokio::io::duplex(65536); crate::clock::spawn_local(crate::h2::upstream(c, theirs, if p.ssl { "https" } else { "http" }, level.proxy_buffer_size, slot.clone(), sending)); let mut c = Conn::new(Stream::Pipe(ours.into()), connecting); c.slot = Some(slot.clone()); c } else { c });
         let begun = conn.is_ok();
         let mut fetched = match conn {
@@ -5503,7 +5518,9 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
     let s = &mut conn.stream;
     let (wait, send) = (Some(level.proxy_read_timeout).filter(|t| !t.is_zero()), Some(level.proxy_send_timeout).filter(|t| !t.is_zero()));
     let mut answer = Vec::new();
-    bytes[2] = send_with(s, req, file, send).await?;
+    let handed = conn.slot.as_ref().and_then(|slot| slot.lock().unwrap().asked.clone());
+    let head_method = handed.as_ref().map_or_else(|| req.starts_with(b"HEAD "), |h| h.head_method);
+    bytes[2] = handed.map_or(0, |h| h.length as u64) + send_with(s, req, file, send).await?;
     let mut cut = false;
     if let Some(u) = unread {
         let answered = match s { Stream::Tcp(tcp) => std::os::fd::AsFd::as_fd(tcp).try_clone_to_owned().ok().and_then(|fd| TcpStream::from_std(fd.into()).ok()), _ => None };
@@ -5520,11 +5537,13 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
             Some((None, moved)) => (left(moved.map_or(passed, |m| m.max(passed)), send), SENDING),
         }
     };
-    let (head, end, status) = loop {
+    let (head, given, end, status) = loop {
         let end = loop {
             let buf = &answer[..answer.len().min(level.proxy_buffer_size)];
-            if !(level.scgi || level.uwsgi) && line_end(buf).is_some_and(|at| status_code(&buf[..at]).is_none()) { break None }
-            if let Some(end) = line_end(buf).and_then(|at| lines_end(buf, at)) { break Some(end); }
+            let given = conn.slot.as_ref().and_then(|slot| slot.lock().unwrap().answered.as_ref().map(|a| a.length));
+            if let Some(end) = given.filter(|&n| n <= buf.len()) { break Some(end) }
+            if given.is_none() && !(level.scgi || level.uwsgi) && line_end(buf).is_some_and(|at| status_code(&buf[..at]).is_none()) { break None }
+            if let Some(end) = line_end(buf).filter(|_| given.is_none()).and_then(|at| lines_end(buf, at)) { break Some(end); }
             if answer.len() >= level.proxy_buffer_size { return Err(invalid("upstream sent too big header")); }
             let room = (level.proxy_buffer_size - answer.len()).min(4096);
             let closed = async { match client.as_deref().filter(|_| watch) { Some(c) => crate::stream::gone(c).await, None => std::future::pending().await } };
@@ -5554,12 +5573,13 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
             let rest = Rest { conn: Some(conn), answer, end: 0, length: None, chunked: false, rate: 0, started: start, wait, keep: false, home: None, held: None, trailers: None, slot: None, sizes: Err(level.proxy_buffer_size), coder: None, to: None, store: None, raw: None };
             return Ok((Response { status: 200, proxied: true, http09: true, unbuffered: true, rest: Some(Box::new(rest)), ..Response::default() }, None));
         };
+        if let Some(given) = conn.slot.as_ref().and_then(|slot| slot.lock().unwrap().answered.take()) { break (Cow::Borrowed("HTTP/1.1"), given.fields, end, given.status) }
         let mut head = std::str::from_utf8(&answer[..end]).map_or_else(|_| Cow::Owned(crate::vars::text(&answer[..end])), Cow::Borrowed);
         let cgi = (level.scgi || level.uwsgi) && status_code(&answer[..end]).is_none();
         if cgi { head = cgi_head(&head, crate::fastcgi::head(&answer[..end]).map_err(|why| invalid(&why))?.map_or(200, |h| h.2)).into() }
         let first = head.split('\n').next().unwrap_or_default().trim_end_matches('\r');
         let status = status_code(head.as_bytes()).unwrap_or_default();
-        if status != 103 { break (head, end, status) }
+        if status != 103 { break (head, Vec::new(), end, status) }
         if first.starts_with("HTTP/1.0") { return Err(invalid("upstream sent HTTP/1.0 response with early hints")) }
         let fields = upstream_lines(&head).map(|l| upstream_header(l).ok_or_else(|| invalid(&invalid_header(l)))).collect::<Result<Vec<_>, _>>()?;
         let lines: String = fields.iter().filter(|(n, _)| !hidden(&level.proxy_hide_header, &level.proxy_pass_header, n)).map(|(n, v)| format!("{n}: {v}\r\n")).collect();
@@ -5573,13 +5593,16 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
     let version = head.split(['\r', '\n', ' ']).next().unwrap_or_default();
     let mut resp = Response { status, proxied: true, status_line: (!level.proxy_h2 && status_code(&answer).is_some()).then(|| Box::new(status_line(&answer))), ..Response::default() };
     const HOP: &[&str] = &["connection", "keep-alive", "transfer-encoding", "content-length"];
+    resp.upstream = given.into();
     for line in upstream_lines(&head) {
         let (name, value) = upstream_header(line).ok_or_else(|| invalid(&invalid_header(line)))?;
         resp.upstream.push((name.to_string(), value.to_string()));
-        if name.eq_ignore_ascii_case("content-type") { resp.ctype = Some(value.to_string().into()); continue; }
+    }
+    for (name, value) in resp.upstream.iter() {
+        if name.eq_ignore_ascii_case("content-type") { resp.ctype = Some(value.clone().into()); continue; }
         if level.proxy_cache.is_none() && hidden(&[], &level.proxy_pass_header, name) { continue; }
         let again = ["expires", "etag", "last-modified"].iter().any(|h| name.eq_ignore_ascii_case(h)) && resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case(name));
-        if !again && !HOP.iter().any(|h| name.eq_ignore_ascii_case(h)) { resp.headers.push((name.to_string(), value.to_string())); }
+        if !again && !HOP.iter().any(|h| name.eq_ignore_ascii_case(h)) { resp.headers.push((name.clone(), value.clone())); }
     }
     if status == 101 && upgrade { return Ok((Response { body: answer[end..].to_vec(), tunnel: Some(Box::new((conn.stream, String::new(), start))), ..resp }, None)); }
     let values = |name: &'static str| resp.upstream.iter().filter(move |h| h.0.eq_ignore_ascii_case(name)).map(|h| h.1.as_str());
@@ -5591,7 +5614,7 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
         _ => return Err(invalid(&invalid_length(&resp.upstream))),
     };
     let accel = resp.upstream.iter().any(|h| h.0.eq_ignore_ascii_case("x-accel-redirect")) && !level.proxy_ignore_headers.iter().any(|i| i == "x-accel-redirect");
-    let no_body = req.starts_with(b"HEAD ") || [204, 304].contains(&status);
+    let no_body = head_method || [204, 304].contains(&status);
     let skipped = accel && !no_body && length != Some(0);
     let keep = status >= 200 && !closes(version, values("connection")) && !skipped && !cut;
     let told = no_body.then_some(length);

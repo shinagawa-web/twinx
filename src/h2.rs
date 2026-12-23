@@ -9,7 +9,7 @@ use tokio::sync::watch;
 
 use crate::conf::Config;
 use crate::http::{Busy, Origin, Reading};
-use crate::stream::{Pipe, Stream, at_once, buffer, recycle, within, write_all};
+use crate::stream::{Pipe, Stream, at_once, buffer, read_more, recycle, within, write_all};
 use crate::upstream::{Conn, Upstream};
 
 pub const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -166,6 +166,60 @@ pub(crate) fn integer(block: &[u8], at: &mut usize, bits: u8, length: usize) -> 
 }
 
 pub(crate) const MAX_FIELD: usize = 127 + (1 << 21) - 1;
+
+#[cfg(test)]
+thread_local! { pub(crate) static AS_TEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+pub(crate) fn hands_heads() -> bool {
+    #[cfg(test)]
+    if AS_TEXT.get() { return false }
+    true
+}
+
+#[derive(Debug)]
+pub struct AskedUp { block: Vec<u8>, authority: bool, pub(crate) length: usize, pub(crate) long: Option<&'static str>, pub(crate) head_method: bool, odd: bool }
+
+impl AskedUp {
+    pub(crate) fn new(method: &str, scheme: &str, path: &str, authority: Option<&str>, room: usize) -> AskedUp {
+        let plain = |s: &str| !s.contains([' ', '\n']) && crate::vars::plain(s.as_bytes());
+        let long = if method.len() > MAX_FIELD { Some("method") } else { (path.len() > MAX_FIELD).then_some("URI") };
+        let mut head = AskedUp { block: Vec::with_capacity(room), authority: authority.is_some(), length: method.len() + path.len() + 14, long, head_method: method == "HEAD", odd: !plain(method) || !plain(path) };
+        if !head.odd && long.is_none() {
+            let place = authority.map(|a| (":authority", a.trim_ascii()));
+            literals(&mut head.block, [(":method", method), (":scheme", scheme)].iter().chain(&place).chain(&[(":path", path)]));
+        }
+        head
+    }
+
+    pub(crate) fn add(&mut self, name: &str, value: &str) {
+        self.length += name.len() + value.len() + 4;
+        self.odd |= name.contains([':', '\n']) || value.contains('\n') || !crate::vars::plain(name.as_bytes()) || !crate::vars::plain(value.as_bytes());
+        if self.odd || self.long.is_some() { return }
+        let (value, host) = (value.trim_ascii(), self.authority && name.eq_ignore_ascii_case("host"));
+        if name.len() > MAX_FIELD || value.len() > MAX_FIELD {
+            self.long = Some(if name.len() > MAX_FIELD { "header name" } else if host { "host" } else { "header value" });
+        } else if !host { literals(&mut self.block, [(name, value)].iter()); }
+    }
+
+    pub(crate) fn sound(self) -> Option<AskedUp> { (!self.odd).then_some(self) }
+}
+
+#[derive(Debug)]
+pub struct AnsweredUp { pub(crate) length: usize, pub(crate) fields: Vec<(String, String)>, pub(crate) status: u16 }
+
+impl AnsweredUp {
+    fn new(status: u16, fields: Fields) -> AnsweredUp {
+        let mut length = 17;
+        let string = |b: Vec<u8>| String::from_utf8(b).unwrap_or_else(|e| crate::vars::text(e.as_bytes()));
+        let fields = fields.into_iter().filter(|f| !f.0.starts_with(b":")).map(|(name, value)| {
+            length += name.len() + value.len() + 4;
+            let value = string(value);
+            let trimmed = value.trim_matches(' ');
+            (string(name), if trimmed.len() == value.len() { value } else { trimmed.to_string() })
+        }).collect();
+        AnsweredUp { length, fields, status }
+    }
+}
 
 pub(crate) fn too_long(req: &[u8], authority: bool) -> Option<&'static str> {
     let head = req.windows(4).position(|w| w == b"\r\n\r\n").map_or(req, |end| &req[..end]);
@@ -1029,9 +1083,13 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
 pub enum End { Whole, #[default] Closed, Failed }
 
 #[derive(Debug, Default)]
-pub struct Ending { pub end: End, pub why: String, pub trailers: Vec<(String, String)>, pub bodiless: bool, pub ended: Arc<tokio::sync::Notify>, conn: Option<Conn>, home: Option<Home>, pub sent: Option<std::time::Instant>, pub moved: Option<std::time::Instant>, pub heard: Option<std::time::Instant> }
+pub struct Ending { pub asked: Option<Arc<AskedUp>>, pub hand: bool, pub answered: Option<AnsweredUp>, pub end: End, pub why: String, pub trailers: Vec<(String, String)>, pub bodiless: bool, pub ended: Arc<tokio::sync::Notify>, conn: Option<Conn>, home: Option<Home>, pub sent: Option<std::time::Instant>, pub moved: Option<std::time::Instant>, pub heard: Option<std::time::Instant> }
 
 type Home = (Arc<Upstream>, crate::upstream::Addr, usize, Option<Duration>);
+
+pub(crate) fn slot_for(asked: Option<Arc<AskedUp>>) -> Slot {
+    Slot::new(Ending { asked, hand: hands_heads(), ..Ending::default() }.into())
+}
 
 pub fn give_back(slot: &Slot, home: Home) {
     let mut ending = slot.lock().unwrap();
@@ -1060,34 +1118,31 @@ pub async fn upstream(mut conn: Conn, mut pipe: tokio::io::DuplexStream, scheme:
     let (up, mut out) = (&mut conn.stream, if kept.is_none() { PREFACE.to_vec() } else { Vec::new() });
     let Session { id, mut window, mut initial, mut recv, mut skipped } = kept.as_deref().copied().unwrap_or_default();
     let (mut buf, mut got) = (Vec::new(), Vec::new());
-    let end = loop {
-        if let Some(n) = buf.windows(4).position(|w| w == b"\r\n\r\n") { break n }
-        if pipe.read_buf(&mut buf).await.unwrap_or(0) == 0 { return }
-    };
-    let head = &buf[..end];
-    let mut lines = head.split(|&c| c == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l));
-    let mut line = lines.next().unwrap_or_default().split(|&c| c == b' ');
-    let (method, path) = (std::str::from_utf8(line.next().unwrap_or_default()).unwrap_or_default(), line.next().unwrap_or_default());
-    let mut fields = Vec::with_capacity(3 + head.iter().filter(|&&c| c == b'\n').count());
-    fields.extend([(&b":method"[..], method.as_bytes()), (&b":scheme"[..], scheme.as_bytes()), (&b":path"[..], path)]);
+    let (asked, hand) = { let slot = slot.lock().unwrap(); (slot.asked.clone(), slot.hand) };
     let mut body = if framing.chunked { Body::Chunked(0, false) } else { Body::Length(framing.length) };
-    for (name, value) in lines.filter_map(|l| l.iter().position(|&c| c == b':').map(|at| (&l[..at], l[at + 1..].trim_ascii()))) {
-        if framing.authority && name.eq_ignore_ascii_case(b"host") { fields.insert(2, (b":authority", value)) } else { fields.push((name, value)) }
-    }
-    let mut block = Vec::with_capacity(end + 64);
-    literals(&mut block, fields.iter());
-    let head_method = method == "HEAD";
-    buf.drain(..end + 4);
+    let (head_method, text);
+    let block = match &asked {
+        Some(asked) => {
+            head_method = asked.head_method;
+            if body != Body::Length(0) { let _ = at_once(read_more(&mut pipe, &mut buf, if framing.chunked { 4096 } else { framing.length.min(16384) as usize })).await; }
+            &asked.block
+        }
+        None => {
+            let Some(read) = asked_as_text(&mut pipe, &mut buf, scheme, framing.authority).await else { return };
+            (text, head_method) = read;
+            &text
+        }
+    };
     if kept.is_none() {
         frame(&mut out, SETTINGS, 0, 0, &[0, 1, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 4, 0x7f, 0xff, 0xff, 0xff]);
         frame(&mut out, WINDOW_UPDATE, 0, 0, &((MAX_WINDOW - 65535) as u32).to_be_bytes());
     }
     let mut ended = body == Body::Length(0);
-    header_frames(&mut out, id, &block, 16384, ended);
+    header_frames(&mut out, id, block, 16384, ended);
     let (mut stream_window, mut stream_recv, mut pending, mut finished) = (initial, MAX_WINDOW, Vec::new(), ended);
     let mut data_sent = 0;
     let (mut table, mut answer) = (Table { entries: VecDeque::new(), size: 0, used: 0, limit: 0 }, None::<(u8, Vec<u8>)>);
-    let (mut headed, mut size, mut deaf) = (false, 0, false);
+    let (mut headed, mut hinted, mut size, mut deaf) = (false, false, 0, false);
     let (mut no_body, mut bodiless, mut keep, mut rest) = (head_method, false, true, None);
     let mut left = None::<u64>;
     loop {
@@ -1193,6 +1248,14 @@ pub async fn upstream(mut conn: Conn, mut pipe: tokio::io::DuplexStream, scheme:
                         no_body |= matches!(status, 204 | 304);
                         if headed && no_body && !(done && got.is_empty()) { keep = false; }
                         (bodiless, slot.lock().unwrap().bodiless) = (headed && done, headed && done);
+                        hinted |= !headed;
+                        if hand && !hinted && fields.iter().all(|f| !f.0.is_empty()) {
+                            let answered = AnsweredUp::new(status, fields);
+                            head_end = to_pipe.len() + answered.length;
+                            to_pipe.resize(head_end, 0);
+                            slot.lock().unwrap().answered = Some(answered);
+                            continue
+                        }
                         let headers = fields.iter().filter(|f| !f.0.starts_with(b":"));
                         to_pipe.reserve(17 + headers.clone().map(|(n, v)| n.len() + v.len() + 4).sum::<usize>());
                         let _ = std::io::Write::write_fmt(&mut to_pipe, format_args!("HTTP/1.1 {status} \r\n"));
@@ -1252,6 +1315,27 @@ pub async fn upstream(mut conn: Conn, mut pipe: tokio::io::DuplexStream, scheme:
             return
         }
     }
+}
+
+async fn asked_as_text(pipe: &mut tokio::io::DuplexStream, buf: &mut Vec<u8>, scheme: &str, authority: bool) -> Option<(Vec<u8>, bool)> {
+    let end = loop {
+        if let Some(n) = buf.windows(4).position(|w| w == b"\r\n\r\n") { break n }
+        if pipe.read_buf(buf).await.unwrap_or(0) == 0 { return None }
+    };
+    let head = &buf[..end];
+    let mut lines = head.split(|&c| c == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l));
+    let mut line = lines.next().unwrap_or_default().split(|&c| c == b' ');
+    let (method, path) = (std::str::from_utf8(line.next().unwrap_or_default()).unwrap_or_default(), line.next().unwrap_or_default());
+    let mut fields = Vec::with_capacity(3 + head.iter().filter(|&&c| c == b'\n').count());
+    fields.extend([(&b":method"[..], method.as_bytes()), (&b":scheme"[..], scheme.as_bytes()), (&b":path"[..], path)]);
+    for (name, value) in lines.filter_map(|l| l.iter().position(|&c| c == b':').map(|at| (&l[..at], l[at + 1..].trim_ascii()))) {
+        if authority && name.eq_ignore_ascii_case(b"host") { fields.insert(2, (b":authority", value)) } else { fields.push((name, value)) }
+    }
+    let mut block = Vec::with_capacity(end + 64);
+    literals(&mut block, fields.iter());
+    let head_method = method == "HEAD";
+    buf.drain(..end + 4);
+    Some((block, head_method))
 }
 
 fn named(kind: u8) -> &'static str {
@@ -1602,6 +1686,121 @@ mod tests {
         let text: Vec<_> = fields.iter().map(|(n, v)| format!("{}: {}", String::from_utf8_lossy(n), String::from_utf8_lossy(v))).collect();
         assert_eq!(text, [":status: 301", "server: twinx", "location: /x", "x-a: b"]);
         assert_eq!(header_block(200, &[(b"Content-Length".to_vec(), b"12".to_vec())], false), [0x88, 0x5c, 0x02, b'1', b'2']);
+    }
+
+    #[test]
+    fn heads_for_servers_are_written_as_their_text_was_read() {
+        crate::stream::block_on(async {
+            let long = "a".repeat(MAX_FIELD + 1);
+            let sets: [&[(&str, &str)]; 9] = [&[], &[("Host", " h ")], &[("X-A", " \t b  c \t"), ("host", "h"), ("TE", "trailers"), ("X-A", "")], &[("", "v"), ("x y", "a\rb\r")], &[("X-\u{e9}", "\u{e9}")], &[("x", &long)], &[(&long, "v")], &[("host", &long)], &[("x", &long[1..])]];
+            for (method, path) in [("GET", "/a?b"), ("HEAD", ""), ("", "/"), (&long[..], "/"), ("GET", &long[..])] {
+                for authority in [true, false] {
+                    for fields in sets {
+                        let host = fields.iter().find(|f| f.0.eq_ignore_ascii_case("host")).map(|f| f.1);
+                        let mut head = AskedUp::new(method, "http", path, host.filter(|_| authority), 0);
+                        fields.iter().for_each(|(n, v)| head.add(n, v));
+                        let text = format!("{method} {path} HTTP/1.1\r\n{}\r\n", fields.iter().map(|(n, v)| format!("{n}: {v}\r\n")).collect::<String>());
+                        let head = head.sound().unwrap();
+                        assert_eq!((head.length, head.long), (text.len(), too_long(text.as_bytes(), authority)));
+                        if head.long.is_some() { continue }
+                        let (_ours, mut pipe) = tokio::io::duplex(1);
+                        let read = asked_as_text(&mut pipe, &mut text.into_bytes(), "http", authority).await.unwrap();
+                        assert!((head.block, head.head_method) == read, "{method} {path} {authority} {:?}", fields.first().map(|f| f.0));
+                    }
+                }
+            }
+        });
+        for (method, path, name, value) in [("G T", "/", "x", ""), ("GET", "/ a", "x", ""), ("GET", "/\n", "x", ""), ("GET", "/", "x:y", ""), ("GET", "/", "x", "a\nb: c"), ("GET", "/", "x", &crate::vars::text(b"\xff"))] {
+            let mut head = AskedUp::new(method, "http", path, None, 0);
+            head.add(name, value);
+            assert!(head.sound().is_none(), "{method} {path} {name} {value}");
+        }
+    }
+
+    #[test]
+    fn heads_go_to_and_from_servers_as_their_text_did() {
+        use std::io::{Read, Write};
+        let field = |name: &str, value: &[u8]| (name.as_bytes().to_vec(), value.to_vec());
+        let head = |status: u16, fields: &[(Vec<u8>, Vec<u8>)], flags: u8| framed(HEADERS, END_HEADERS | flags, 1, &header_block(status, fields, false));
+        let ok = [head(200, &[field("content-length", b"2")], 0), framed(DATA, END_STREAM, 1, b"ok")].concat();
+        let many = [field("x-a", b"  a b "), field("x-b", b"\xff\xc3"), field("etag", b"\"1\""), field("etag", b"\"2\""), field("content-type", b"a/b"), field("connection", b"close"), field("set-cookie", b"a"), field("set-cookie", b""), field("server", b"s"), field("cache-control", b"max-age=9")];
+        let trailers = framed(HEADERS, END_HEADERS | END_STREAM, 1, b"\x00\x0bgrpc-status\x010");
+        let big = |n: usize| [head(200, &[field("x-a", &vec![b'a'; n])], 0), framed(DATA, END_STREAM, 1, &[b'x'; 6000])].concat();
+        let answers: Vec<(&str, Vec<u8>)> = vec![
+            ("/ok", ok.clone()), ("/many", [head(201, &many, 0), framed(DATA, 0, 1, b"ab"), trailers.clone()].concat()), ("/ended", head(200, &[field("grpc-status", b"5")], END_STREAM)),
+            ("/none", head(204, &[], END_STREAM)), ("/hints", [head(103, &[field("link", b"</a>")], 0), head(200, &many, 0), framed(DATA, END_STREAM, 1, b"ok")].concat()),
+            ("/nameless", [head(200, &[field("", b"v")], 0), framed(DATA, END_STREAM, 1, b"ok")].concat()), ("/lengths", [head(200, &[field("content-length", b"2"), field("content-length", b"2")], 0), framed(DATA, END_STREAM, 1, b"ok")].concat()),
+            ("/length", [head(200, &[field("content-length", b"x")], 0), framed(DATA, END_STREAM, 1, b"ok")].concat()), ("/upper", head(200, &[field("a b", b"v")], END_STREAM)),
+            ("/fits", big(974)), ("/over", big(975)), ("/far", big(1500)), ("/reset", [ok.clone(), framed(RST_STREAM, 0, 1, &[0, 0, 0, 2])].concat()),
+            ("/short", [head(200, &[field("content-length", b"9")], 0), framed(DATA, END_STREAM, 1, b"ok")].concat()), ("/cut", head(200, &[field("x-a", b"b")], 0)), ("/away", framed(GOAWAY, 0, 0, &[0; 8])),
+        ];
+        let (up, came) = listening(move |_, mut s, came: &Arc<std::sync::Mutex<Vec<String>>>| {
+            let (answers, came) = (answers.clone(), came.clone());
+            std::thread::spawn(move || {
+                let (mut fields, mut body, mut ended) = (Vec::new(), Vec::new(), false);
+                if s.read_exact(&mut [0; 24]).is_err() { return }
+                while !ended {
+                    let mut head = [0; 9];
+                    if s.read_exact(&mut head).is_err() { return }
+                    let mut payload = vec![0; u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize];
+                    if s.read_exact(&mut payload).is_err() { return }
+                    if head[3] == DATA { body.extend_from_slice(&payload); }
+                    if head[3] == HEADERS { fields = Table { entries: VecDeque::new(), size: 0, used: 0, limit: 0 }.decode(&payload, payload.len(), (1000, 1 << 20)).unwrap(); }
+                    ended = matches!(head[3], HEADERS | DATA) && head[4] & END_STREAM != 0;
+                }
+                came.lock().unwrap().push(format!("{fields:?} {:?}", String::from_utf8_lossy(&body)));
+                let path = fields.iter().find(|f| f.0 == b":path").unwrap().1.clone();
+                let answer = answers.iter().find(|a| path.starts_with(a.0.as_bytes())).map_or(&answers[0].1, |a| &a.1);
+                let _ = s.write_all(answer);
+                let _ = s.shutdown(std::net::Shutdown::Write);
+                let _ = s.read_to_end(&mut Vec::new());
+            });
+        });
+        let _busy = serving_on();
+        let get = |path: &str| format!("GET {path} HTTP/1.1\r\nHost: a\r\nConnection: close, x\r\nX-Mixed: \u{e9} b\r\nTE: trailers\r\nUpgrade: x\r\nRange: bytes=0-0\r\nIf-None-Match: \"3\"\r\n\r\n").into_bytes();
+        let mut requests: Vec<(&str, Vec<u8>)> = ["/ok?a%20b", "/many", "/ended", "/none", "/hints", "/nameless", "/lengths", "/length", "/upper", "/fits", "/over", "/far", "/reset", "/short", "/cut", "/away"].iter().map(|p| ("", get(p))).collect();
+        for set in ["proxy_set_header Host x; proxy_set_header X-A \"a\nX-B: c\";", "proxy_set_header X-A \" $http_x_mixed \"; proxy_set_header Empty \"\"; proxy_set_header Connection close;", "proxy_method HEAD;", "proxy_method \"G T\";", "proxy_set_body abc;", "proxy_pass_request_headers off;", "proxy_pass_trailers on;", "early_hints 1;", "proxy_buffering off;", "proxy_hide_header X-A; proxy_pass_header Server;", "proxy_next_upstream off;"] {
+            for path in ["/many", "/hints", "/many"] { requests.push((set, get(path))); }
+        }
+        let again = String::from_utf8(get("/many")).unwrap().replace("Connection: close, x\r\n", "").into_bytes();
+        requests.push(("proxy_cache z; proxy_cache_valid 1m; proxy_ignore_headers Set-Cookie;", [again, get("/many")].concat()));
+        requests.push(("", b"HEAD /ok HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n".to_vec()));
+        requests.push(("", b"GET /ok HTTP/1.1\r\nHost: a\r\nConnection: close\r\nX-Raw: \xff\r\n\r\n".to_vec()));
+        requests.push(("", b"POST /many HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 5\r\n\r\nHEAD ".to_vec()));
+        for buffered in ["", "proxy_request_buffering off;"] { requests.push((buffered, b"POST /many HTTP/1.1\r\nHost: a\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n".to_vec())); }
+        let run = |text: bool| {
+            AS_TEXT.set(text);
+            let dir = std::env::temp_dir().join(format!("twinx-h2-up-{}-{text}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut all = Vec::new();
+            for (set, request) in &requests {
+                let pass = format!("proxy_http_version 2; proxy_buffer_size 1k; proxy_buffers 4 1k; proxy_read_timeout 5s; proxy_pass http://u; {set}");
+                for pass in [Some(pass), set.is_empty().then(|| "grpc_buffer_size 1k; grpc_read_timeout 5s; grpc_pass u;".to_string())].into_iter().flatten() {
+                    let directives = format!("log_format s '$status $bytes_sent $body_bytes_sent $request_completion $upstream_status $upstream_bytes_sent $upstream_bytes_received $upstream_response_length $upstream_cache_status $upstream_http_x_b $upstream_http_etag'; access_log {0}/a s; error_log {0}/e info; proxy_cache_path {0}/c keys_zone=z:1m; upstream u {{ server {up}; server {up} backup; }} server {{ location / {{ {pass} }} }}", dir.display());
+                    let answer = crate::stream::block_on(async {
+                        let (mut client, _task) = served_by(&directives).await;
+                        client.write_all(request).await.unwrap();
+                        let mut got = Vec::new();
+                        let _ = within(Some(Duration::from_secs(5)), client.read_to_end(&mut got)).await.expect("no answer");
+                        got
+                    });
+                    let answer: Vec<_> = String::from_utf8_lossy(&answer).lines().filter(|l| !l.starts_with("Date: ")).map(str::to_string).collect();
+                    let read = |name: &str| { let text = std::fs::read(dir.join(name)).unwrap_or_default(); let _ = std::fs::write(dir.join(name), ""); String::from_utf8_lossy(&text).into_owned() };
+                    let errors: Vec<_> = read("e").lines().map(|l| l.split_once('*').and_then(|l| l.1.split_once(' ')).map_or(String::new(), |l| l.1.to_string())).collect();
+                    all.push((pass, String::from_utf8_lossy(request).into_owned(), answer, read("a"), errors, std::mem::take(&mut *came.lock().unwrap())));
+                }
+            }
+            AS_TEXT.set(false);
+            let _ = std::fs::remove_dir_all(&dir);
+            all
+        };
+        let (old, new) = (run(true), run(false));
+        assert_eq!(old.len(), new.len());
+        for (old, new) in old.iter().zip(&new) { assert_eq!(new, old); }
+        let whole = new.iter().filter(|n| n.2.first().is_some_and(|l| l.contains(" 20"))).count();
+        assert!(whole > 40, "{whole} {:?}", new.iter().map(|n| &n.3).collect::<Vec<_>>());
+        assert!(new.iter().any(|n| !n.4.is_empty()) && new.iter().any(|n| n.3.contains(" HIT ")));
     }
 
     #[test]
