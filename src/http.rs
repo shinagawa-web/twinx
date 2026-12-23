@@ -752,7 +752,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
             upstream_past: None,
             upstream: Default::default(),
             captures: Vec::new(),
-            shared: spare.take().unwrap_or_else(|| Rc::new(crate::vars::Shared { number: peer.1, fd: stream.tcp().map(std::os::fd::AsRawFd::as_raw_fd), nodelay: Cell::new(nodelay), held: origin.as_ref().map(|o| o.held.clone()).unwrap_or_default(), ..Default::default() })),
+            shared: spare.take().unwrap_or_else(|| Rc::new(crate::vars::Shared { number: peer.1, fd: stream.tcp().map(std::os::fd::AsRawFd::as_raw_fd), nodelay: Cell::new(nodelay), held: origin.as_ref().map(|o| o.held.clone().into()).unwrap_or_default(), ..Default::default() })),
             ssl: ssl.clone(),
         };
         r.shared.config.get_or_init(|| config.clone());
@@ -3214,6 +3214,41 @@ fn args(r: &Request) -> &str {
     r.args_at().map(|i| &r.target[i..]).filter(|a| a.len() > 1).unwrap_or_default()
 }
 
+type Masked = (Option<Option<u128>>, Option<(u64, u64)>);
+
+fn lend(resp: &mut Response) -> (Sent, Masked) {
+    let mut sent = Sent {
+        status: resp.status, ctype: resp.ctype.take(), headers: std::mem::take(&mut resp.headers), upstream: std::mem::take(&mut resp.upstream),
+        upstream_addr: resp.upstream_addr.take(), upstream_status: resp.upstream_status.take(), upstream_time: resp.upstream_time.take(), upstream_bytes: resp.upstream_bytes.take(),
+        proxy_host: resp.proxy_host.take(), ..Sent::default()
+    };
+    if resp.generated { return (sent, (None, None)) }
+    let time = sent.upstream_time.as_mut().and_then(|t| t.last_mut()).map(|t| t[2].take());
+    let bytes = sent.upstream_bytes.as_mut().and_then(|b| b.last_mut()).map(|b| (std::mem::take(&mut b[0]), std::mem::take(&mut b[2])));
+    (sent, (time, bytes))
+}
+
+fn give_back(resp: &mut Response, (mut sent, (time, bytes)): (Sent, Masked)) {
+    if let Some((t, time)) = sent.upstream_time.as_mut().and_then(|t| t.last_mut()).zip(time) { t[2] = time; }
+    if let Some((b, bytes)) = sent.upstream_bytes.as_mut().and_then(|b| b.last_mut()).zip(bytes) { (b[0], b[2]) = bytes; }
+    (resp.ctype, resp.headers, resp.upstream, resp.proxy_host) = (sent.ctype, sent.headers, sent.upstream, sent.proxy_host);
+    (resp.upstream_addr, resp.upstream_status, resp.upstream_time, resp.upstream_bytes) = (sent.upstream_addr, sent.upstream_status, sent.upstream_time, sent.upstream_bytes);
+}
+
+fn add_headers(level: &Level, r: &Request, resp: &mut Response, added: bool, replaces: bool) {
+    let mut lent = None;
+    for (name, value, ..) in level.add_header.iter().filter(|h| h.2 || added) {
+        let value = match value.fixed() {
+            Some(text) => text.to_string(),
+            None => value.render(r, &lent.get_or_insert_with(|| lend(resp)).0),
+        };
+        let headers = lent.as_mut().map_or(&mut resp.headers, |l| &mut l.0.headers);
+        if replaces && ["etag", "last-modified"].iter().any(|n| name.eq_ignore_ascii_case(n)) { headers.retain(|h| !h.0.eq_ignore_ascii_case(name)); }
+        if !value.is_empty() { headers.push((name.clone(), value)); }
+    }
+    if let Some(lent) = lent { give_back(resp, lent); }
+}
+
 async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Result<(), u16>, found: Found<'_>, local: SocketAddr, ahead: &[u8]) -> Option<Duration> {
     let mut redirected: Option<Box<Request>> = None;
     let (mut resp, mut level, mut last) = answer(server, r, parsed, found, Some(&mut *stream)).await;
@@ -3308,25 +3343,11 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     }
     if let Some(to) = resp.ctype.as_deref().and_then(|t| overriding(level, r, &resp.upstream).unwrap_or_else(|| destination(level, r, t))) { set_charset(level, r, &mut resp, to); }
     let so_far = |resp: Response, trailers: Vec<(String, String)>| {
-        let mut headers = resp.headers;
-        if let Some(ctype) = resp.ctype { headers.insert(0, ("Content-Type".to_string(), ctype.into_owned())); }
-        Sent { status: resp.status, headers, upstream: resp.upstream, trailers, upstream_addr: resp.upstream_addr, upstream_status: resp.upstream_status, upstream_time: resp.upstream_time, upstream_bytes: resp.upstream_bytes, proxy_host: resp.proxy_host, ..Sent::default() }
+        Sent { status: resp.status, ctype: resp.ctype, headers: resp.headers, upstream: resp.upstream, trailers, upstream_addr: resp.upstream_addr, upstream_status: resp.upstream_status, upstream_time: resp.upstream_time, upstream_bytes: resp.upstream_bytes, proxy_host: resp.proxy_host, ..Sent::default() }
     };
     let copy = |resp: &Response| Response { status: resp.status, ctype: resp.ctype.clone(), headers: resp.headers.clone(), upstream: resp.upstream.clone(), upstream_addr: resp.upstream_addr.clone(), upstream_status: resp.upstream_status.clone(), upstream_time: resp.upstream_time.clone(), upstream_bytes: resp.upstream_bytes.clone(), proxy_host: resp.proxy_host.clone(), ..Response::default() };
-    let at_head = move |resp: &Response| {
-        let mut sent = so_far(copy(resp), Vec::new());
-        if !resp.generated {
-            sent.upstream_time.iter_mut().filter_map(|t| t.last_mut()).for_each(|t| t[2] = None);
-            sent.upstream_bytes.iter_mut().filter_map(|b| b.last_mut()).for_each(|b| (b[0], b[2]) = (0, 0));
-        }
-        sent
-    };
     resp.content_ranges = resp.headers.iter().filter(|h| h.0.eq_ignore_ascii_case("content-range")).count() as u32;
-    for (name, value, ..) in level.add_header.iter().filter(|h| h.2 || added) {
-        let value = value.render(r, &at_head(&resp));
-        if ["etag", "last-modified"].contains(&name.to_ascii_lowercase().as_str()) { resp.headers.retain(|h| !h.0.eq_ignore_ascii_case(name)); }
-        if !value.is_empty() { resp.headers.push((name.clone(), value)); }
-    }
+    add_headers(level, r, &mut resp, added, true);
     let (cookie, logs) = crate::userid::headers(&level.userid, r);
     logs.iter().for_each(|(severity, msg)| log_at(level, r, severity, msg, ""));
     resp.headers.extend(cookie);
@@ -3371,10 +3392,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         if !headed { *resp = special(444); }
     }
     if ranged != 416 && resp.status == 416 {
-        for (name, value, ..) in level.add_header.iter().filter(|h| h.2) {
-            let value = value.render(r, &at_head(&resp));
-            if !value.is_empty() { resp.headers.push((name.clone(), value)); }
-        }
+        add_headers(level, r, &mut resp, false, false);
     }
     let once = if level.sendfile && sends_files(stream) { PIECE / 2 } else { PIECE };
     let coded = resp.file.as_ref().is_some_and(|f| f.coder.is_some());
@@ -3417,10 +3435,19 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     let body_len = if r.method == "HEAD" || silent { 0 } else { resp.bytes().len() };
     if chunked && body_len > 0 { out.extend_from_slice(format!("{body_len:x}\r\n").as_bytes()); }
     let ending = |resp: &Response, to: &mut Vec<u8>| {
-        let mut trailers = r.shared.trailers.borrow().clone();
-        trailers.retain(|_| resp.proxied);
+        let mut trailers = if resp.proxied { r.shared.trailers.borrow().clone() } else { Vec::new() };
+        let mut view = None;
         for (name, value, ..) in level.add_trailer.iter().filter(|t| t.2 || added) {
-            let value = value.render(r, &so_far(copy(resp), trailers.clone()));
+            let value = match value.fixed() {
+                Some(text) => text.to_string(),
+                None => {
+                    let sent = view.get_or_insert_with(|| so_far(copy(resp), Vec::new()));
+                    std::mem::swap(&mut sent.trailers, &mut trailers);
+                    let value = value.render(r, sent);
+                    std::mem::swap(&mut sent.trailers, &mut trailers);
+                    value
+                }
+            };
             if !value.is_empty() { trailers.push((name.clone(), value)); }
         }
         to.extend_from_slice(b"0\r\n");
@@ -4707,7 +4734,8 @@ fn file_at(level: &Level, r: &Request, path: PathBuf) -> Response {
     let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
     let modified = expires::http_date(mtime as i64);
     let ctype = content_type(level, path.extension().and_then(|e| e.to_str()).unwrap_or_default());
-    let mut headers = vec![("Last-Modified".to_string(), modified)];
+    let mut headers = Vec::with_capacity(4);
+    headers.push(("Last-Modified".to_string(), modified));
     headers.extend(gz.as_ref().map(|_| ("Content-Encoding".to_string(), "gzip".to_string())));
     if level.etag {
         let mut etag = String::with_capacity(36);
@@ -10935,6 +10963,33 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             assert!(!send(&mut s, &[&vec![b'x'; 1 << 24]], &mut pace, Some(Duration::from_millis(200))).await);
             assert!((1..1 << 24).contains(&pace.sent));
         });
+    }
+
+    #[test]
+    fn added_headers_see_the_answer_and_the_lines_before_them() {
+        let text = "events { } http { server { add_header X-A fixed; add_header X-B \"$sent_http_x_a $sent_http_content_type $sent_http_etag $upstream_addr $upstream_response_time $upstream_bytes_received $upstream_bytes_sent\" always; \
+            add_header Content-Type b/c; add_header ETag \"$sent_http_etag+\"; add_header last-modified \"\"; add_header X-C \"$sent_http_x_b;$sent_http_content_type;$sent_http_etag;$sent_http_last_modified\"; add_header X-D $sent_http_none always; } }";
+        let config = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), std::path::Path::new("/")).unwrap();
+        let (_, r) = request("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+        let answered = |generated| Response {
+            status: 200, generated, ctype: Some("a/b".into()), headers: vec![("ETag".into(), "e".into()), ("Last-Modified".into(), "m".into())],
+            upstream_addr: Some("u".into()), upstream_time: Some(vec![[Some(1), Some(2), Some(3)]]), upstream_bytes: Some(vec![[4, 5, 6]]), ..Response::default()
+        };
+        for (generated, seen) in [(false, "u - 5 0"), (true, "u 0.003 5 6")] {
+            let level = &config.servers[0].level;
+            let mut resp = answered(generated);
+            let kept = |resp: &Response| (resp.ctype.clone(), resp.upstream_addr.clone(), resp.upstream_time.clone(), resp.upstream_bytes.clone());
+            let before = kept(&resp);
+            add_headers(level, &r, &mut resp, true, true);
+            assert_eq!(kept(&resp), before);
+            let lines: Vec<String> = resp.headers.iter().map(|(n, v)| format!("{n}: {v}")).collect();
+            let b = format!("fixed a/b e {seen}");
+            assert_eq!(lines, ["X-A: fixed", &format!("X-B: {b}"), "Content-Type: b/c", "ETag: e+", &format!("X-C: {b};a/b, b/c;e+;")]);
+            let mut resp = answered(generated);
+            add_headers(level, &r, &mut resp, false, false);
+            let names: Vec<_> = resp.headers.iter().map(|h| h.0.as_str()).collect();
+            assert_eq!(names, ["ETag", "Last-Modified", "X-B"]);
+        }
     }
 
     #[test]

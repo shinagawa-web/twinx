@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -29,7 +30,7 @@ pub struct Shared {
     pub config: OnceCell<std::sync::Arc<crate::conf::Config>>,
     pub err_status: Cell<u16>,
     pub files: RefCell<Option<Files>>,
-    pub id: std::rc::Rc<OnceCell<String>>,
+    pub id: Lent<OnceCell<String>>,
     pub fd: Option<i32>,
     pub completion: OnceCell<bool>,
     pub gzip: RefCell<Option<(u64, u64)>>,
@@ -45,7 +46,7 @@ pub struct Shared {
     pub limited: RefCell<Option<Box<crate::http::Response>>>,
     pub limit_conn: OnceCell<&'static str>,
     pub realip: OnceCell<(SocketAddr, SocketAddr)>,
-    pub held: std::rc::Rc<RefCell<Vec<crate::limit::Held>>>,
+    pub held: Lent<RefCell<Vec<crate::limit::Held>>>,
     pub referers: Kept<crate::referer::Referers>,
     pub browser: Kept<crate::browser::Browser>,
     pub secure_link: Kept<crate::secure_link::SecureLink>,
@@ -70,6 +71,22 @@ impl Shared {
         next.uninitialized = std::mem::take(&mut self.uninitialized).unset();
         *self = next;
     }
+}
+
+#[derive(Debug, Default)]
+pub struct Lent<T>(OnceCell<Rc<T>>);
+
+impl<T: Default> std::ops::Deref for Lent<T> {
+    type Target = T;
+    fn deref(&self) -> &T { self.0.get_or_init(Rc::default) }
+}
+
+impl<T: Default> Clone for Lent<T> {
+    fn clone(&self) -> Lent<T> { self.0.get_or_init(Rc::default).clone().into() }
+}
+
+impl<T> From<Rc<T>> for Lent<T> {
+    fn from(of: Rc<T>) -> Lent<T> { Lent(of.into()) }
 }
 
 #[derive(Debug)]
@@ -349,6 +366,7 @@ pub struct Sent {
     pub status: u16,
     pub bytes: usize,
     pub body: usize,
+    pub ctype: Option<Cow<'static, str>>,
     pub headers: Vec<(String, String)>,
     pub upstream: Lines,
     pub trailers: Vec<(String, String)>,
@@ -362,6 +380,12 @@ pub struct Sent {
 }
 
 impl Sent {
+    fn header(&self, name: &str) -> Option<String> {
+        let lines = joined(&self.headers, name, ", ");
+        let Some(ctype) = self.ctype.as_deref().filter(|_| name.eq_ignore_ascii_case("content-type")) else { return lines };
+        Some(lines.map_or_else(|| ctype.to_string(), |l| format!("{ctype}, {l}")))
+    }
+
     fn times(&self, i: usize) -> Option<String> {
         let time = |t: &[Option<u128>; 3]| t[i].map_or("-".to_string(), |ms| format!("{}.{:03}", ms / 1000, ms % 1000));
         Some(self.upstream_time.as_ref()?.iter().map(time).collect::<Vec<_>>().join(", "))
@@ -526,7 +550,7 @@ impl Evaluate for Var {
             Var::Http(name) => joined(&r.headers, name, if name.eq_ignore_ascii_case("cookie") { "; " } else { ", " })?,
             Var::Cookie(name) => cookie(&r.headers, name)?,
             Var::SentHttp(name) if name.eq_ignore_ascii_case("connection") && s.connection.is_some() => s.connection?.to_string(),
-            Var::SentHttp(name) => joined(&s.headers, name, ", ")?,
+            Var::SentHttp(name) => s.header(name)?,
             Var::SentTrailer(name) => joined(&s.trailers, name, ", ")?,
             Var::UpstreamHttp(name) => joined(if s.upstream.is_empty() { &r.upstream } else { &s.upstream }, name, ", ")?,
             Var::UpstreamCookie(name) => set_cookie(if s.upstream.is_empty() { &r.upstream } else { &s.upstream }, name)?,
