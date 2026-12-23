@@ -50,7 +50,7 @@ fn push_direct(var: &Var, r: &Request, out: &mut Vec<u8>) -> bool {
         Var::ServerProtocol => r.line.split(' ').filter(|w| !w.is_empty()).nth(2).unwrap_or_default(),
         Var::Scheme => if r.ssl.is_some() { "https" } else { "http" },
         Var::Https => if r.ssl.is_some() { "on" } else { "" },
-        Var::RemotePort => return port(r.peer.port(), out),
+        Var::RemotePort => return port(r.peer.get().port(), out),
         Var::ServerPort => return port(r.local.port(), out),
         _ => return false,
     };
@@ -308,7 +308,7 @@ mod tests {
             for (method, line, target) in [("GET", "GET /a?b=c&none= HTTP/1.1", "/a?b=c&none="), ("", "", ""), ("POST", "POST http://x:82/\u{10FFE9}? HTTP/1.0", "/\u{10FFE9}?")] {
                 let mut r = crate::vars::tests::request();
                 (r.method, r.line, r.target, r.uri) = (method.into(), line.into(), target.into(), target.split('?').next().unwrap().into());
-                (r.host, r.headers) = (host.map(String::from), headers.clone());
+                (r.host, r.headers) = (host.map(String::from), headers.clone().into());
                 all.push(r);
             }
         }
@@ -356,7 +356,7 @@ mod tests {
         let mut r = crate::vars::tests::request();
         (r.host, r.server_name) = (None, "".into());
         for n in [0, 1, 127, 128, 32758, 32759, 32760, 32761, 32768, 65530, 65531, 65535, 70000] {
-            r.headers = vec![h("X", &"v".repeat(n))];
+            r.headers = vec![h("X", &"v".repeat(n))].into();
             check(&params(&[]), &r);
         }
         r.headers.clear();
@@ -374,7 +374,7 @@ mod tests {
     #[test]
     fn records_are_padded_to_eight() {
         let mut r = crate::vars::tests::request();
-        (r.host, r.headers) = (Some("localhost".into()), Vec::new());
+        (r.host, r.headers) = (Some("localhost".into()), Vec::new().into());
         r.line = "GET / HTTP/1.0".into();
         let mut req = params(&[]).fastcgi(&r, &Sent::default(), false, 3);
         stdin(b"abc", true, &mut req);

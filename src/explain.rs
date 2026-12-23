@@ -453,7 +453,7 @@ pub fn explain(Accepted { config, passes, .. }: &Accepted, ask: &Ask) -> Result<
         r.ssl = Some(std::sync::Arc::new(crate::tls::Session { server_name: sni.unwrap_or_default(), alpn: alpn.into(), ..Default::default() }));
     }
     let client = chosen.asked.client;
-    if ask.client.is_some() { r.peer = client.map_or(UNKNOWN_CLIENT, |ip| SocketAddr::new(ip, r.peer.port())) }
+    if ask.client.is_some() { r.peer = std::cell::Cell::new(client.map_or(UNKNOWN_CLIENT, |ip| SocketAddr::new(ip, r.peer.get().port()))) }
     let mut lines = vec![server_line(server)];
     lines.extend(default_line(&chosen, r.host.as_deref()));
     let mut to: std::borrow::Cow<'_, crate::vars::Request> = std::borrow::Cow::Owned(r);
@@ -484,7 +484,7 @@ pub fn explain(Accepted { config, passes, .. }: &Accepted, ask: &Ask) -> Result<
 fn multiplexed<'a>(chosen: &Chosen<'a>, length: usize) -> Result<(&'a ReadServer, Option<usize>, crate::vars::Request), u16> {
     let (server, asked) = (chosen.server, chosen.asked.clone());
     let mut r = crate::http::unread(server.name.clone(), crate::unix::of(chosen.on), length);
-    (r.method, r.uri, r.target, r.line, r.headers, r.host) = (asked.method, asked.uri, asked.target, asked.line, asked.headers, asked.host);
+    (r.method, r.uri, r.target, r.line, r.headers, r.host) = (asked.method, asked.uri, asked.target, asked.line, asked.headers.into(), asked.host);
     let captures = asked.vars.into_inner().into_iter().filter_map(|(n, v)| match v { Value::Known(v) => Some((n, crate::vars::text(&v))), _ => None });
     crate::http::name_captures(&mut r, captures.collect());
     let found = crate::http::relocated(server, &r).map_err(|_| 500u16)?;
@@ -507,7 +507,7 @@ impl Values for Explained<'_, '_, '_> {
 
 impl Env for Explained<'_, '_, '_> {
     fn set_var(&mut self, name: &str, value: Value) {
-        if matches!(value, Value::Unknown) && self.0.to.peer == UNKNOWN_CLIENT { return self.0.to.shared.vars.borrow_mut().retain(|v| v.0 != name) }
+        if matches!(value, Value::Unknown) && self.0.to.peer.get() == UNKNOWN_CLIENT { return self.0.to.shared.vars.borrow_mut().retain(|v| v.0 != name) }
         self.0.set_var(name, value)
     }
     fn set_captures(&mut self, captures: Vec<(String, Vec<u8>)>) { self.0.set_captures(captures) }
@@ -692,7 +692,7 @@ fn header_lines(level: &ReadLevel, r: &crate::vars::Request) -> Vec<String> {
 fn later(v: &Var, r: &crate::vars::Request) -> bool {
     if let Var::User(name) = v { return !r.shared.vars.borrow().iter().any(|v| v.0 == *name) }
     let of_client = matches!(v, Var::RemoteAddr | Var::BinaryRemoteAddr | Var::RealipRemote(_) | Var::ProxyAddXForwardedFor | Var::Geo(_) | Var::Geoip(_) | Var::Map(_) | Var::Split(_));
-    of_client && r.peer == UNKNOWN_CLIENT || matches!(v,
+    of_client && r.peer.get() == UNKNOWN_CLIENT || matches!(v,
         Var::Status | Var::BytesSent | Var::BodyBytesSent | Var::RequestCompletion | Var::GzipRatio | Var::LimitReq | Var::LimitConn | Var::LimitRate
         | Var::UpstreamAddr | Var::UpstreamStatus | Var::UpstreamCacheStatus | Var::UpstreamTime(_) | Var::UpstreamBytes(_)
         | Var::UpstreamHttp(_) | Var::UpstreamCookie(_) | Var::UpstreamTrailer(_) | Var::SentHttp(_) | Var::SentTrailer(_)

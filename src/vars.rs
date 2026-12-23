@@ -115,16 +115,39 @@ fn request_id() -> String {
     id.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Headers(std::rc::Rc<Vec<(String, String)>>);
+
+impl Headers {
+    pub fn emptied(mut self) -> Option<Headers> {
+        *std::rc::Rc::get_mut(&mut self.0)? = Vec::new();
+        Some(self)
+    }
+}
+
+impl From<Vec<(String, String)>> for Headers {
+    fn from(headers: Vec<(String, String)>) -> Headers { Headers(headers.into()) }
+}
+
+impl std::ops::Deref for Headers {
+    type Target = Vec<(String, String)>;
+    fn deref(&self) -> &Self::Target { &self.0 }
+}
+
+impl std::ops::DerefMut for Headers {
+    fn deref_mut(&mut self) -> &mut Self::Target { std::rc::Rc::make_mut(&mut self.0) }
+}
+
 #[derive(Debug, Clone)]
 pub struct Request {
     pub method: String,
     pub uri: String,
     pub target: String,
     pub line: String,
-    pub headers: Vec<(String, String)>,
+    pub headers: Headers,
     pub host: Option<String>,
     pub server_name: std::sync::Arc<str>,
-    pub peer: SocketAddr,
+    pub peer: Cell<SocketAddr>,
     pub local: SocketAddr,
     pub started: crate::clock::Stamp,
     pub pipelined: bool,
@@ -144,8 +167,8 @@ impl Request {
     pub fn connection(peer: SocketAddr, local: SocketAddr, ssl: Option<std::sync::Arc<crate::tls::Session>>) -> Request {
         let now = Instant::now();
         Request {
-            method: String::new(), uri: String::new(), target: String::new(), line: String::new(), headers: Vec::new(), host: None,
-            server_name: "".into(), peer, local, started: crate::clock::Stamp::now(), pipelined: false, connected: now, requests: 0, length: 0,
+            method: String::new(), uri: String::new(), target: String::new(), line: String::new(), headers: Headers::default(), host: None,
+            server_name: "".into(), peer: Cell::new(peer), local, started: crate::clock::Stamp::now(), pipelined: false, connected: now, requests: 0, length: 0,
             body: Vec::new(), body_file: None, upstream_past: None, upstream: Vec::new(), captures: Vec::new(),
             shared: Default::default(), ssl,
         }
@@ -328,9 +351,9 @@ impl Evaluate for Var {
             Var::TimeIso8601 => return Some(now.text(true)),
             Var::TimeLocal => return Some(now.text(false)),
             Var::Date(gmt) => return crate::ssi::date(*gmt, crate::ssi::TIMEFMT),
-            Var::RemoteAddr => crate::unix::ip(&r.peer),
-            Var::RemotePort => if r.peer.port() == 0 { String::new() } else { r.peer.port().to_string() },
-            Var::BinaryRemoteAddr => return Some(match r.peer.ip() { IpAddr::V4(a) => a.octets().to_vec(), IpAddr::V6(a) => a.octets().to_vec() }),
+            Var::RemoteAddr => crate::unix::ip(&r.peer.get()),
+            Var::RemotePort => if r.peer.get().port() == 0 { String::new() } else { r.peer.get().port().to_string() },
+            Var::BinaryRemoteAddr => return Some(match r.peer.get().ip() { IpAddr::V4(a) => a.octets().to_vec(), IpAddr::V6(a) => a.octets().to_vec() }),
             Var::ServerAddr => crate::unix::ip(&r.local),
             Var::ServerPort => if r.local.port() == 0 { String::new() } else { r.local.port().to_string() },
             Var::RemoteUser => basic_user(r)?,
@@ -395,7 +418,7 @@ impl Evaluate for Var {
             Var::LimitReq => r.shared.limit_req.get()?.to_string(),
             Var::LimitConn => r.shared.limit_conn.get()?.to_string(),
             Var::ProxyProtocol(server, port) => { let p = crate::proxy_protocol::of(r.shared.number)?; let a = if *server { p.dst } else { p.src }?; if *port { a.port().to_string() } else { a.ip().to_string() } }
-            Var::RealipRemote(port) => { let a = r.shared.realip.get().map_or(r.peer, |a| a.0); if *port { a.port().to_string() } else { a.ip().to_string() } }
+            Var::RealipRemote(port) => { let a = r.shared.realip.get().map_or(r.peer.get(), |a| a.0); if *port { a.port().to_string() } else { a.ip().to_string() } }
             Var::GzipRatio => ratio((*r.shared.gzip.borrow_mut())?)?,
             Var::ProxyProtocolTlv(name) => return crate::proxy_protocol::of(r.shared.number)?.tlv(name),
             Var::SslClient(var) => r.ssl.as_ref()?.client_var(var),
@@ -413,7 +436,7 @@ impl Evaluate for Var {
             Var::UpstreamTime(i) => after(r.past(2 + *i), s.times(*i))?,
             Var::ProxyHost => s.proxy_host.clone()?,
             Var::ProxyPort => s.proxy_host.as_ref()?.rsplit_once(':').map_or("80", |(_, p)| p).to_string(),
-            Var::ProxyAddXForwardedFor => joined(&r.headers, "x-forwarded-for", ", ").map_or_else(|| r.peer.ip().to_string(), |x| format!("{x}, {}", r.peer.ip())),
+            Var::ProxyAddXForwardedFor => joined(&r.headers, "x-forwarded-for", ", ").map_or_else(|| r.peer.get().ip().to_string(), |x| format!("{x}, {}", r.peer.get().ip())),
             Var::Args => r.target.get(r.args_at()? + 1..).filter(|a| !a.is_empty() || r.shared.unparsed.get().is_some())?.to_string(),
             Var::RequestBody => (!r.body.is_empty() && r.body_file.is_none()).then(|| String::from_utf8_lossy(&r.body).into_owned())?,
             Var::RequestBodyFile => r.body_file.as_ref()?.display().to_string(),
@@ -607,10 +630,10 @@ pub(crate) mod tests {
             uri: "/a".into(),
             target: "/a?b".into(),
             line: "GET /a?b HTTP/1.0".into(),
-            headers: vec![("User-Agent".into(), "x\"y".into())],
+            headers: vec![("User-Agent".into(), "x\"y".into())].into(),
             host: None,
             server_name: "localhost".into(),
-            peer: "127.0.0.1:1234".parse().unwrap(),
+            peer: Cell::new("127.0.0.1:1234".parse().unwrap()),
             local: "127.0.0.1:8080".parse().unwrap(),
             started: crate::clock::Stamp::now(),
             pipelined: true,
@@ -735,7 +758,7 @@ pub(crate) mod tests {
     fn addresses_and_escaping() {
         let t = Template::parse("$remote_addr:$remote_port:$server_addr:$server_port|$binary_remote_addr|$http_x").unwrap();
         let mut r = request();
-        r.headers = vec![("X".into(), "\"\\\n\x01\u{e9}".into())];
+        r.headers = vec![("X".into(), "\"\\\n\x01\u{e9}".into())].into();
         assert_eq!(t.log_line(&r, &Sent::default(), Escape::Default), b"127.0.0.1:1234:127.0.0.1:8080|\\x7F\\x00\\x00\\x01|\\x22\\x5C\\x0A\\x01\\xC3\\xA9");
         assert_eq!(t.log_line(&r, &Sent::default(), Escape::Json), b"127.0.0.1:1234:127.0.0.1:8080|\x7F\\u0000\\u0000\\u0001|\\\"\\\\\\n\\u0001\xC3\xA9".as_slice());
         assert_eq!(t.log_line(&r, &Sent::default(), Escape::None), b"127.0.0.1:1234:127.0.0.1:8080|\x7F\x00\x00\x01|\"\\\n\x01\xC3\xA9");
@@ -809,7 +832,7 @@ pub(crate) mod tests {
         let port = |line: &str, host: &str| {
             let mut r = request();
             r.line = line.into();
-            r.headers = vec![("Host".into(), host.into())];
+            r.headers = vec![("Host".into(), host.into())].into();
             t.render(&r, &Sent::default())
         };
         assert_eq!(port("GET / HTTP/1.0", "a"), "[]");
@@ -865,13 +888,13 @@ pub(crate) mod tests {
     fn headers_cookies_and_users() {
         let mut r = request();
         let h = |n: &str, v: &str| (n.to_string(), v.to_string());
-        r.headers = vec![h("Cookie", "foo=1, qux=0; bar = 2"), h("cookie", "a; a=1; x=3"), h("X", "a"), h("x", "b"), h("Authorization", "basic dXNlcjpzZWNyZXQ=")];
+        r.headers = vec![h("Cookie", "foo=1, qux=0; bar = 2"), h("cookie", "a; a=1; x=3"), h("X", "a"), h("x", "b"), h("Authorization", "basic dXNlcjpzZWNyZXQ=")].into();
         let s = Sent { headers: vec![h("L", "1"), h("L", "2")], upstream: vec![h("Set-Cookie", "s = 5; path=/"), h("Set-Cookie", "t")], trailers: vec![h("T", "x")], ..Sent::default() };
         let t = Template::parse("$http_cookie|$http_x|$cookie_foo|$cookie_bar|[$cookie_qux]|[$cookie_a]|$cookie_x|$sent_http_l|$sent_trailer_t|$upstream_cookie_s|[$upstream_cookie_t]|$remote_user").unwrap();
         assert_eq!(t.render(&r, &s), "foo=1, qux=0; bar = 2; a; a=1; x=3|a, b|1, qux=0|2|[]|[]|3|1, 2|x|5|[]|user");
         assert_eq!(Template::parse("$upstream_http_set_cookie").unwrap().render(&r, &s), "s = 5; path=/, t");
         for (auth, user) in [("Basic dXNlcg==", None), ("Basic OnB3", None), ("Basic a", None), ("Basic !!!!", None), ("Basic ", None), ("Digest x", None), ("Basic dTpw", Some("u"))] {
-            r.headers = vec![h("Authorization", auth)];
+            r.headers = vec![h("Authorization", auth)].into();
             assert_eq!(basic_user(&r).as_deref(), user, "{auth}");
         }
     }

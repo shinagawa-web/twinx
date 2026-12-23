@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
 
 use crate::backtrack::Steps;
@@ -193,9 +194,15 @@ pub fn render(t: &Template, env: &impl Values) -> Rendered {
 }
 
 pub fn joined(headers: &[(String, String)], name: &str, sep: &str) -> Option<String> {
+    joined_or_only(headers, name, sep).map(Cow::into_owned)
+}
+
+pub fn joined_or_only<'a>(headers: &'a [(String, String)], name: &str, sep: &str) -> Option<Cow<'a, str>> {
     let same = |n: &str| n.len() == name.len() && n.bytes().zip(name.bytes()).all(|(a, b)| a.eq_ignore_ascii_case(&b) || a == b'_' && b == b'-');
-    let values: Vec<&str> = headers.iter().filter(|(n, _)| same(n)).map(|(_, v)| v.as_str()).collect();
-    (!values.is_empty()).then(|| values.join(sep))
+    let mut values = headers.iter().filter(|(n, _)| same(n)).map(|(_, v)| v.as_str());
+    let mut all = Cow::Borrowed(values.next()?);
+    values.for_each(|value| { let all = all.to_mut(); all.push_str(sep); all.push_str(value) });
+    Some(all)
 }
 
 pub fn cookie(headers: &[(String, String)], name: &str) -> Option<String> {

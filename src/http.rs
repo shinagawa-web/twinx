@@ -25,7 +25,7 @@ use twinx_engine::pattern::Failed;
 use twinx_engine::request::{Head, decode, http11, valid_host};
 use twinx_engine::location::{ErrorPageTarget, error_page_allowed, error_page_for, error_page_status, error_page_target};
 use twinx_engine::route;
-use twinx_engine::script::{At, Env, Scripted, Stop as Ran, Value, Values, render, store};
+use twinx_engine::script::{At, Env, Scripted, Stop as Ran, Value, Values, joined_or_only, render, store};
 pub(crate) use twinx_engine::script::Script;
 #[cfg(test)]
 use twinx_engine::script::{escape_args, unescape_redirect};
@@ -612,7 +612,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
     let mut buf = early;
     let ((connected, mut requests), mut idle) = (origin.as_ref().map_or((crate::clock::tick_instant(), 0), |o| (o.connected, o.number - 1)), None);
     let mut min_idle = Duration::ZERO;
-    let (mut piped, mut nodelay, mut spare) = (false, nodelay_settled(config, listen, ssl.is_some()), None);
+    let (mut piped, mut nodelay, mut spare, mut lines) = (false, nodelay_settled(config, listen, ssl.is_some()), None, None::<crate::vars::Headers>);
     let mut timer = None;
     let to_https = ssl.is_none() && !matches!(stream, Stream::Pipe(_)) && config.servers.iter().any(|s| s.ssl.contains(&listen));
     if ssl.as_ref().is_some_and(|s| s.alpn == "h2") && !matches!(stream, Stream::Pipe(_)) {
@@ -706,10 +706,10 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
             uri: String::new(),
             target: String::new(),
             line: String::new(),
-            headers: Vec::new(),
+            headers: lines.take().unwrap_or_default(),
             host: None,
             server_name: default.name.clone(),
-            peer: peer.0,
+            peer: Cell::new(peer.0),
             local,
             started,
             pipelined,
@@ -868,6 +868,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
             };
             return close(&mut stream, lingers.then(|| lingering(level))).await;
         }
+        lines = r.headers.emptied();
         let mut shared = r.shared;
         if let Some(s) = Rc::get_mut(&mut shared) {
             *s = crate::vars::Shared { number: s.number, fd: s.fd, nodelay: Cell::new(nodelay), ..Default::default() };
@@ -1767,15 +1768,16 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
         };
         *r.shared.files.borrow_mut() = Some(files);
     }
+    let before = r.peer.get();
+    realip(level, r);
     let mut to = Cow::Borrowed(r);
-    realip(level, &mut to);
     let mut s = Script::new(level, false);
     let stop = script(&mut to, &level.script, &mut s);
     let (level, moved) = (s.level, s.moved);
     uninitialized_warn(r, server, level);
-    if s.proxied && level.proxy.is_none() { log_at(level, r, "alert", "no upstream configuration", ""); return (Box::new(special(500)), level, None); }
+    if s.proxied && level.proxy.is_none() { log_at(level, r, "alert", "no upstream configuration", ""); r.peer.set(before); return (Box::new(special(500)), level, None); }
     if let Some(resp) = ended(&to, level, prefix, stop, client.as_deref_mut()).await { return (resp, level, owned(to)); }
-    if s.changed { let to = to.into_owned(); return (Box::new(Response { internal: Some(Box::new((to.target, Some(to.uri)))), rewritten: true, ..Response::default() }), level, None); }
+    if s.changed { r.peer.set(before); let to = to.into_owned(); return (Box::new(Response { internal: Some(Box::new((to.target, Some(to.uri)))), rewritten: true, ..Response::default() }), level, None); }
     if let Some(resp) = limit_req(level, &to, client.as_deref()).await.or_else(|| limit_conn(level, &to)) { return (resp, level, owned(to)); }
     let denied = access(server, level, &mut to).await;
     if let Some(resp) = denied {
@@ -1790,18 +1792,18 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
     (resp, level, owned(to))
 }
 
-fn realip(level: &Level, to: &mut Cow<'_, Request>) {
+fn realip(level: &Level, to: &Request) {
     if level.real_ip_from.is_empty() && to.shared.realip.get().is_none() { return }
-    let peer = to.shared.realip.get().map_or(to.peer, |a| a.0);
-    let trusted = level.real_ip_from.iter().any(|n| n.matches(crate::geo::mapped(peer.ip())));
+    let peer = to.shared.realip.get().map_or(to.peer.get(), |a| a.0);
+    let trusted = || level.real_ip_from.iter().any(|n| n.matches(crate::geo::mapped(peer.ip())));
     let found = match to.shared.realip.get() {
         Some(a) => Some(a.1),
-        None if level.real_ip_header.eq_ignore_ascii_case("proxy_protocol") => crate::proxy_protocol::of(to.shared.number).and_then(|p| p.src).filter(|a| trusted && !crate::geo::stand_in(a.ip())),
-        None => crate::vars::header(to, &level.real_ip_header).and_then(|xff| crate::geo::forwarded_from(peer.ip(), &xff, &level.real_ip_from, level.real_ip_recursive)).map(|ip| SocketAddr::new(ip, 0)),
+        None if level.real_ip_header.eq_ignore_ascii_case("proxy_protocol") => crate::proxy_protocol::of(to.shared.number).and_then(|p| p.src).filter(|a| trusted() && !crate::geo::stand_in(a.ip())),
+        None => joined_or_only(&to.headers, &level.real_ip_header, ", ").and_then(|xff| crate::geo::forwarded_from(peer.ip(), &xff, &level.real_ip_from, level.real_ip_recursive)).map(|ip| SocketAddr::new(ip, 0)),
     };
     let Some(addr) = found else { return };
     let _ = to.shared.realip.set((peer, addr));
-    if to.peer != addr { to.to_mut().peer = addr; }
+    to.peer.set(addr);
 }
 
 fn limit_conn(level: &Level, r: &Request) -> Option<Box<Response>> {
@@ -1820,9 +1822,11 @@ fn limit_conn(level: &Level, r: &Request) -> Option<Box<Response>> {
 
 async fn preaccess(server: &Server, (_, level, auto): Found<'_>, r: &Request, client: &Stream) -> bool {
     if auto || level.limit_req.is_empty() || level.internal && !r.internal() || !level.script.is_empty() || !server.level.script.is_empty() { return false }
-    let mut to = Cow::Borrowed(r);
-    realip(level, &mut to);
-    let Some(resp) = limit_req(level, &to, Some(client)).await else { return false };
+    let before = r.peer.get();
+    realip(level, r);
+    let limited = limit_req(level, r, Some(client)).await;
+    r.peer.set(before);
+    let Some(resp) = limited else { return false };
     *r.shared.limited.borrow_mut() = Some(resp);
     true
 }
@@ -1868,7 +1872,7 @@ async fn access(server: &Server, level: &Level, to: &mut Cow<'_, Request>) -> Op
     let mut kept: Option<Box<Response>> = None;
     for step in 0..3 {
         let (on, resp) = match step {
-            0 => { let verdict = crate::geo::verdict(&level.access, to.peer.ip()); (verdict.is_some(), access_rules(level, to, verdict)) }
+            0 => { let verdict = crate::geo::verdict(&level.access, to.peer.get().ip()); (verdict.is_some(), access_rules(level, to, verdict)) }
             1 => (level.auth_basic.as_ref().is_some_and(|t| t.render(to, &Sent::default()) != "off") && level.auth_basic_user_file.is_some(), auth_basic(level, to)),
             _ => (level.auth_request.is_some(), Box::pin(auth_request(server, level, to)).await),
         };
@@ -1972,8 +1976,9 @@ fn subrequest_of(to: &Request, uri: &str, target: &str) -> Request {
     let shared = crate::vars::Shared { number: to.shared.number, fd: to.shared.fd, limit_req: to.shared.limit_req.clone(), limit_conn: to.shared.limit_conn.clone(), id: to.shared.id.clone(), subrequest: true, ..Default::default() };
     shared.unparsed.get_or_init(|| to.request_uri().to_string());
     let sub = Request {
-        method: "GET".into(), uri: uri.to_string(), target: target.to_string(), length: 0, body: Vec::new(), body_file: None, upstream_past: None,
-        upstream: Vec::new(), captures: Vec::new(), shared: Rc::new(shared), ..to.clone()
+        method: "GET".into(), uri: uri.to_string(), target: target.to_string(), line: to.line.clone(), headers: to.headers.clone(), host: to.host.clone(),
+        server_name: to.server_name.clone(), peer: to.peer.clone(), local: to.local, started: to.started, pipelined: to.pipelined, connected: to.connected, requests: to.requests,
+        length: 0, body: Vec::new(), body_file: None, upstream_past: None, upstream: Vec::new(), captures: Vec::new(), shared: Rc::new(shared), ssl: to.ssl.clone(),
     };
     sub.set_internal();
     sub
@@ -2714,7 +2719,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     let limit = level.fastcgi_next_upstream_tries;
     let (mut tried, mut tries, mut timed, mut seen, first) = (vec![false; up.peers.len()], if limit > 0 { up.tries().min(limit) } else { up.tries() }, false, Seen::new(), Instant::now());
     if let Some(e) = up.missing_points() { log_at(level, r, "emerg", &e, ""); return special(500) }
-    let mut hashed = up.hashed(r.peer.ip(), &r.headers, |k| k.render(r, &Sent::default()));
+    let mut hashed = up.hashed(r.peer.get().ip(), &r.headers, |k| k.render(r, &Sent::default()));
     let gave = |status: u16, seen: &Seen| seen.on(special(status));
     let listed = |cond: &str| level.fastcgi_next_upstream.iter().any(|c| c == cond);
     let within = || level.fastcgi_next_upstream_timeout.is_zero() || first.elapsed() < level.fastcgi_next_upstream_timeout;
@@ -2960,7 +2965,7 @@ async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
     let mut seen = Seen::new();
     let (mut tried, mut tries, mut timed, first) = (vec![false; up.peers.len()], if limit > 0 { up.tries().min(limit) } else { up.tries() }, false, Instant::now());
     if let Some(e) = up.missing_points() { log_at(level, r, "emerg", &e, ""); return special(500) }
-    let mut hashed = up.hashed(r.peer.ip(), &r.headers, |k| k.render(r, &Sent::default()));
+    let mut hashed = up.hashed(r.peer.get().ip(), &r.headers, |k| k.render(r, &Sent::default()));
     let [connect_timeout, send_timeout, read_timeout] = level.memcached_timeouts;
     let within = || level.memcached_next_upstream_timeout.is_zero() || first.elapsed() < level.memcached_next_upstream_timeout;
     let next = |cond: &str| level.memcached_next_upstream.iter().any(|c| c == cond) && within();
@@ -3183,6 +3188,7 @@ fn args(r: &Request) -> &str {
 
 async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Result<(), u16>, found: Found<'_>, local: SocketAddr, ahead: &[u8]) -> Option<Duration> {
     let mut redirected: Option<Box<Request>> = None;
+    let connected = r.peer.get();
     let (mut resp, mut level, mut last) = answer(server, r, parsed, found, Some(&mut *stream)).await;
     if precondition_fails(r, &resp) { *resp = special(412); }
     let mut pages = 0;
@@ -3194,10 +3200,12 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         let auth = |h: &&(String, String)| resp.proxied && resp.status == 401 && h.0.eq_ignore_ascii_case("www-authenticate");
         let kept: Vec<_> = resp.headers.iter().filter(|h| auth(h) || !resp.proxied && h.0.eq_ignore_ascii_case("location")).cloned().collect();
         if !resp.generated { resp.upstream_bytes.iter_mut().filter_map(|b| b.last_mut()).for_each(|b| b[0] = 0); }
+        let known = from.peer.replace(connected);
         let url = ep.url.render(from, &Sent::default());
         let named = server.locations.iter().find(|l| matches!(l.kind, Match::Named) && l.path == url);
         let target = error_page_target(ep, &url, named.is_some());
         if let ErrorPageTarget::Failed | ErrorPageTarget::Redirect(_) = target {
+            from.peer.set(known);
             let page = if let ErrorPageTarget::Redirect(status) = target { redirect(status, url) } else { special(500) };
             *resp = Response { upstream_addr: resp.upstream_addr.take(), upstream_status: resp.upstream_status.take(), upstream_time: resp.upstream_time.take(), upstream_bytes: resp.upstream_bytes.take(), ..page };
             break;
@@ -3205,6 +3213,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         pages += 1;
         if !error_page_allowed(pages) {
             error_log(level, from, &format!("rewrite or internal redirection cycle while internally redirecting to \"{url}\""));
+            from.peer.set(known);
             *resp = special(500);
             break;
         }
@@ -4060,8 +4069,8 @@ fn browser(ua: &str) -> (bool, bool) {
 }
 
 async fn answer<'a, 'r>(server: &'a Server, r: &'r Request, parsed: Result<(), u16>, found: Found<'a>, mut client: Option<&mut Stream>) -> (Box<Response>, &'a Level, Option<Box<Request>>) {
+    realip(&server.level, r);
     let mut to = Cow::Borrowed(r);
-    realip(&server.level, &mut to);
     let rewrite = !server.level.script.is_empty() && !(server.named && server.locations.iter().any(|l| matches!(l.kind, Match::Named) && std::ptr::eq(&l.level, found.1)));
     let (mut resp, mut level, moved) = match parsed {
         Ok(()) if rewrite => match Box::pin(server_rewrite(server, &mut to, found, client.as_deref_mut())).await {
@@ -4631,7 +4640,7 @@ pub(crate) fn log_to(logs: &[(Arc<crate::log::Log>, usize)], r: &Request, severi
     let host = header(r, "host").map(|h| format!(", host: \"{h}\"")).unwrap_or_default();
     let upstream = if upstream.is_empty() { String::new() } else { format!(", upstream: \"{upstream}\"") };
     let number = if r.shared.number > 0 { format!("*{} ", r.shared.number) } else { String::new() };
-    let line = format!("{time} [{severity}] {}#0: {number}{msg}, client: {}, server: {}, request: \"{}\"{upstream}{host}\n", std::process::id(), r.peer.ip(), r.server_name, r.line);
+    let line = format!("{time} [{severity}] {}#0: {number}{msg}, client: {}, server: {}, request: \"{}\"{upstream}{host}\n", std::process::id(), r.peer.get().ip(), r.server_name, r.line);
     logs.for_each(|l| { let _ = l.0.write_all(line.as_bytes()); });
 }
 
@@ -4944,7 +4953,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let name = ((level.proxy_ssl.verify || level.proxy_ssl.server_name) && p.ssl).then(|| ssl_name(&level.proxy_ssl.name.as_ref().map_or(Cow::Borrowed(host), |t| t.value(r, &sent))).to_string());
     let tag = level as *const Level as usize;
     if let Some(e) = up.missing_points() { log_at(level, r, "emerg", &e, ""); return special(500) }
-    let mut hashed = up.hashed(r.peer.ip(), &r.headers, |k| k.render(r, &sent));
+    let mut hashed = up.hashed(r.peer.get().ip(), &r.headers, |k| k.render(r, &sent));
     let mut last = None;
     let scheme = match (level.scgi, level.uwsgi, level.grpc) {
         (true, ..) => "scgi",
@@ -5122,7 +5131,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
             Some(Ok(t)) => t,
             None => None,
         };
-        let store = Store { file: None, zone: Some(zone.clone()), keys: (main, key), head: (resp.status, kept.0, kept.1), told: (length, line, resp.upstream.clone()), times: (valid.0, valid.1, crate::cache::stale_if_error(&resp.upstream, &level.proxy_ignore_headers)), vary: (vary.unwrap_or_default(), r.headers.clone()), raw: Kept::default(), lock, temp };
+        let store = Store { file: None, zone: Some(zone.clone()), keys: (main, key), head: (resp.status, kept.0, kept.1), told: (length, line, resp.upstream.clone()), times: (valid.0, valid.1, crate::cache::stale_if_error(&resp.upstream, &level.proxy_ignore_headers)), vary: (vary.unwrap_or_default(), r.headers.to_vec()), raw: Kept::default(), lock, temp };
         if unsatisfiable {} else if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put_body(resp.body.clone()); }
     } else if let Some(to) = level.proxy_store.as_ref().filter(|_| cache.is_none() && r.method == "GET" && resp.status == 200 && !resp.unbuffered && !resp.generated) {
         let path = to.as_ref().map_or_else(|| file_path(level, r, prefix), |t| os_path(&t.render(r, &Sent::default())));
@@ -5808,8 +5817,8 @@ pub fn server<'a>(config: &'a Config, listen: SocketAddr, host: Option<&str>, st
 
 pub fn unread(server_name: Arc<str>, local: SocketAddr, length: usize) -> Request {
     Request {
-        method: String::new(), uri: String::new(), target: String::new(), line: String::new(), headers: Vec::new(), host: None,
-        server_name, peer: SocketAddr::from(([127, 0, 0, 1], 1)), local, started: crate::clock::Stamp::now(),
+        method: String::new(), uri: String::new(), target: String::new(), line: String::new(), headers: Default::default(), host: None,
+        server_name, peer: Cell::new(SocketAddr::from(([127, 0, 0, 1], 1))), local, started: crate::clock::Stamp::now(),
         pipelined: false, connected: Instant::now(), requests: 1, length, body: Vec::new(), body_file: None,
         upstream_past: None, upstream: Vec::new(), captures: Vec::new(), shared: Default::default(), ssl: None,
     }
@@ -5958,6 +5967,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn realip_sets_the_address_where_a_request_is_answered() {
+        let text = "events { } http { server { real_ip_header X-Real-IP; location / { set_real_ip_from 127.0.0.1; return 200 \"$remote_addr $realip_remote_addr\"; }
+            location /e { set_real_ip_from 127.0.0.1; error_page 404 =200 /p?$remote_addr; return 404; } location /p { return 200 \"$args $remote_addr $realip_remote_addr\"; }
+            location /r { set_real_ip_from 127.0.0.1; rewrite ^ /p?r last; } } }";
+        let config = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
+        let s = &config.servers[0];
+        let asked = |target: &str| request(&format!("GET {target} HTTP/1.0\nX-Real-IP: 192.0.2.1\n\n")).1;
+        for (target, body) in [("/", "192.0.2.1 127.0.0.1"), ("/e", "127.0.0.1 192.0.2.1 127.0.0.1"), ("/r", "r 192.0.2.1 127.0.0.1"), ("/p?x", "x 127.0.0.1 127.0.0.1")] {
+            let got = block_on(async {
+                let (mut stream, mut out) = pair().await;
+                let r = asked(target);
+                exchange(&mut stream, s, &r, Ok(()), location(s, &r.uri), "127.0.0.1:8080".parse().unwrap(), &[]).await;
+                drop(stream);
+                let mut got = String::new();
+                out.read_to_string(&mut got).await.unwrap();
+                got
+            });
+            assert!(got.ends_with(&format!("\r\n\r\n{body}")), "{target} {got}");
+        }
+        let r = asked("/r");
+        assert!(block_on(respond(s, &r, Ok(()), location(s, &r.uri), None)).0.internal.is_some());
+        assert_eq!((r.peer.get().to_string(), r.shared.realip.get().map(|a| a.1.to_string())), ("127.0.0.1:1".into(), Some("192.0.2.1:0".into())));
+    }
+
+    #[test]
+    fn a_subrequest_shares_the_headers_and_leaves_the_body_and_captures() {
+        let mut r = request("POST /a?b=1 HTTP/1.1\nHost: h\nX-A: 1\n\n").1;
+        (r.body, r.length, r.captures) = (b"body".to_vec(), 4, vec![("n".into(), "v".into())]);
+        r.peer.set("192.0.2.1:0".parse().unwrap());
+        let mut sub = subrequest_of(&r, "/s", "/s?c=2");
+        let shown = |r: &Request, t: &str| crate::vars::Template::parse(t).unwrap().render(r, &Sent::default());
+        assert_eq!(shown(&sub, "$request_method $uri $args $request_uri $http_x_a $host $remote_addr [$request_body] $request"), "GET /s c=2 /a?b=1 1 h 192.0.2.1 [] POST /a?b=1 HTTP/1.1");
+        assert!(std::ptr::eq(&sub.headers[..], &r.headers[..]));
+        assert!(sub.internal() && !r.internal() && sub.captures.is_empty() && sub.length == 0);
+        sub.headers.push(("X-B".into(), "2".into()));
+        sub.peer.set("192.0.2.2:0".parse().unwrap());
+        assert_eq!((r.headers.len(), sub.headers.len(), shown(&r, "$remote_addr")), (2, 3, "192.0.2.1".into()));
+    }
+
+    #[test]
     fn subrequests_and_cache_updaters_share_the_request_id_of_their_request() {
         let id = || crate::vars::Template::parse("$request_id").unwrap();
         let r = crate::vars::tests::request();
@@ -6047,18 +6096,15 @@ pub(crate) mod tests {
     fn realip_takes_the_address_given_by_trusted_proxies() {
         let level = Level { real_ip_from: vec![crate::geo::net("127.0.0.1/32").unwrap(), crate::geo::net("10.0.0.0/8").unwrap()], real_ip_header: "X-Forwarded-For".into(), real_ip_recursive: true, ..Level::default() };
         let mut r = crate::vars::tests::request();
-        r.headers = vec![("X-Forwarded-For".into(), "192.0.2.1, 10.0.0.1".into()), ("X-Forwarded-For".into(), "127.0.0.1".into())];
-        let mut to = Cow::Borrowed(&r);
-        realip(&level, &mut to);
-        assert_eq!((to.peer.to_string(), to.shared.realip.get().unwrap().0.to_string()), ("192.0.2.1:0".into(), "127.0.0.1:1234".into()));
-        let mut again = Cow::Borrowed(&r);
-        realip(&Level::default(), &mut again);
-        assert_eq!(again.peer.to_string(), "192.0.2.1:0");
+        r.headers = vec![("X-Forwarded-For".into(), "192.0.2.1, 10.0.0.1".into()), ("X-Forwarded-For".into(), "127.0.0.1".into())].into();
+        realip(&level, &r);
+        assert_eq!((r.peer.get().to_string(), r.shared.realip.get().unwrap().0.to_string()), ("192.0.2.1:0".into(), "127.0.0.1:1234".into()));
+        realip(&Level::default(), &r);
+        assert_eq!(r.peer.get().to_string(), "192.0.2.1:0");
         let untrusted = Level { real_ip_from: vec![crate::geo::net("10.0.0.0/8").unwrap()], ..Level::default() };
         let r = crate::vars::tests::request();
-        let mut to = Cow::Borrowed(&r);
-        realip(&untrusted, &mut to);
-        assert!(matches!(to, Cow::Borrowed(_)) && to.shared.realip.get().is_none());
+        realip(&untrusted, &r);
+        assert!(r.peer.get().port() == 1234 && r.shared.realip.get().is_none());
         let six = Level { real_ip_from: vec![crate::geo::net("::/0").unwrap()], real_ip_header: "X-Forwarded-For".into(), ..Level::default() };
         let ten = Level { real_ip_from: vec![crate::geo::net("10.0.0.0/8").unwrap()], real_ip_header: "X-Forwarded-For".into(), ..Level::default() };
         let cases = [
@@ -6069,12 +6115,11 @@ pub(crate) mod tests {
         ];
         for (level, peer, xff, expected) in cases.into_iter().map(|(l, p, x, e)| (l, p.parse().unwrap(), x, e)).chain([(&six, crate::unix::PEER, "10.1.1.1", None)]) {
             let mut r = crate::vars::tests::request();
-            r.headers = vec![("X-Forwarded-For".into(), xff.into())];
-            r.peer = peer;
-            let mut to = Cow::Borrowed(&r);
-            realip(level, &mut to);
-            assert_eq!(to.shared.realip.get().map(|a| a.1.to_string()), expected.map(String::from), "{peer} {xff}");
-            if let Some(e) = expected { assert_eq!(to.peer.to_string(), e) }
+            r.headers = vec![("X-Forwarded-For".into(), xff.into())].into();
+            r.peer = Cell::new(peer);
+            realip(level, &r);
+            assert_eq!(r.shared.realip.get().map(|a| a.1.to_string()), expected.map(String::from), "{peer} {xff}");
+            if let Some(e) = expected { assert_eq!(r.peer.get().to_string(), e) }
         }
     }
 
@@ -6502,7 +6547,7 @@ pub(crate) mod tests {
         let c = crate::conf::build(&crate::config::parse("events { } http { proxy_set_header X a; server { location / { grpc_pass 127.0.0.1:1; grpc_set_header Y b; grpc_buffer_size 8k; } location /p { proxy_pass http://127.0.0.1:1; } } }", std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let (grpc, plain) = (&c.servers[0].locations[0].level, &c.servers[0].locations[1].level);
         let mut r = crate::vars::tests::request();
-        r.headers = vec![("TE".into(), "deflate, trailers".into())];
+        r.headers = vec![("TE".into(), "deflate, trailers".into())].into();
         assert!(te_trailers(&grpc_level(grpc), &r) && !te_trailers(&grpc_level(plain), &r));
         let l = grpc_level(grpc);
         assert!(l.proxy_h2 && !l.proxy_buffering && !l.proxy_request_buffering && l.proxy_pass_trailers && l.proxy_buffer_size == 8 << 10);
@@ -7376,10 +7421,10 @@ pub(crate) mod tests {
             uri: String::new(),
             target: String::new(),
             line: String::new(),
-            headers: Vec::new(),
+            headers: Default::default(),
             host: None,
             server_name: "localhost".into(),
-            peer: "127.0.0.1:1".parse().unwrap(),
+            peer: Cell::new("127.0.0.1:1".parse().unwrap()),
             local: "127.0.0.1:8080".parse().unwrap(),
             started: crate::clock::Stamp::now(),
             pipelined: false,

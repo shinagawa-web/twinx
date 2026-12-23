@@ -12,7 +12,7 @@ pub fn cached(geo: &Geo, r: &Request, s: &Sent) -> String {
 pub fn value(geo: &Geo, r: &Request, s: &Sent) -> String {
     let found = match geo.source() {
         Some(t) => once(geo, || t.render(r, s)).and_then(|v| ip(&v)),
-        None => Some(mapped(r.peer.ip())).filter(|a| !unix().holds(*a)),
+        None => Some(mapped(r.peer.get().ip())).filter(|a| !unix().holds(*a)),
     };
     let addr = match found {
         Some(a) => forwarded(a, &crate::vars::header(r, "x-forwarded-for").unwrap_or_default(), &geo.proxies, geo.recursive),
@@ -32,7 +32,7 @@ mod tests {
 
     fn at(g: &Geo, addr: &str) -> String {
         let mut r = crate::vars::tests::request();
-        r.peer = std::net::SocketAddr::new(addr.parse().unwrap(), 1);
+        r.peer = std::cell::Cell::new(std::net::SocketAddr::new(addr.parse().unwrap(), 1));
         value(g, &r, &Sent::default())
     }
 
@@ -133,7 +133,7 @@ mod tests {
         let unix = crate::unix::PEER.ip().to_string();
         let g = geo(&["$g"], "default d; 255.255.255.255 none; proxy 0.0.0.0/0;").unwrap();
         let mut r = crate::vars::tests::request();
-        r.peer = crate::unix::PEER;
+        r.peer = std::cell::Cell::new(crate::unix::PEER);
         r.headers.push(("X-Forwarded-For".into(), "192.0.2.1".into()));
         assert_eq!(value(&g, &r, &Sent::default()), "none");
         let g = geo(&["$remote_addr", "$g"], "default d; 255.255.255.255 none;").unwrap();
@@ -228,12 +228,12 @@ mod tests {
         assert_eq!([forwarded(six, "10.0.0.1", &[net("::/0").unwrap()], false), forwarded(lo, "10.0.0.1", &[net("0.0.0.0/0").unwrap()], false), forwarded(six, "10.0.0.1", &[net("0.0.0.0/0").unwrap()], false)], [b, b, six]);
         let g = geo(&["$g"], "proxy ::/0; 10.0.0.0/8 ten; default d;").unwrap();
         let mut r = crate::vars::tests::request();
-        r.peer = std::net::SocketAddr::new([127, 0, 0, 1].into(), 1);
+        r.peer = std::cell::Cell::new(std::net::SocketAddr::new([127, 0, 0, 1].into(), 1));
         r.headers.push(("X-Forwarded-For".into(), "10.1.1.1".into()));
         assert_eq!(value(&g, &r, &Sent::default()), "d");
         let g = geo(&["$g"], "proxy 10.0.0.0/8; 10.0.0.0/8 in; default d;").unwrap();
-        r.peer = std::net::SocketAddr::new([10, 0, 0, 1].into(), 1);
-        r.headers = vec![("X-Forwarded-For".into(), "255.255.255.255".into())];
+        r.peer = std::cell::Cell::new(std::net::SocketAddr::new([10, 0, 0, 1].into(), 1));
+        r.headers = vec![("X-Forwarded-For".into(), "255.255.255.255".into())].into();
         assert_eq!(value(&g, &r, &Sent::default()), "in");
     }
 
