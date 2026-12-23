@@ -4509,10 +4509,13 @@ fn autoindex(level: &Level, r: &Request, dir: &std::path::Path) -> Response {
 }
 
 fn destination(level: &Level, r: &Request, ctype: &str) -> Option<String> {
-    let mime = crate::charset::mime(ctype);
-    let typed = level.charset_types.as_ref().map_or_else(|| crate::charset::TYPES.contains(&mime.as_str()), |t| t.iter().any(|t| t == "*" || *t == mime));
-    let set = if crate::charset::param(ctype).is_some() { level.override_charset } else { typed };
-    level.charset.as_ref().filter(|_| set).map(|t| t.render(r, &Sent::default()))
+    use crate::charset::{lowered_is, mime, param, TYPES};
+    let charset = level.charset.as_ref()?;
+    let set = if param(ctype).is_some() { level.override_charset } else {
+        let mime = mime(ctype);
+        level.charset_types.as_ref().map_or_else(|| TYPES.iter().any(|t| lowered_is(mime, t)), |t| t.iter().any(|t| t == "*" || lowered_is(mime, t)))
+    };
+    set.then(|| charset.render(r, &Sent::default()))
 }
 
 fn overriding(level: &Level, r: &Request, upstream: &[(String, String)]) -> Option<Option<String>> {
@@ -4529,7 +4532,7 @@ fn set_charset(level: &Level, r: &Request, resp: &mut Response, to: String) {
     if let Some(Err(from)) = table { return error_log(level, r, &format!("no \"charset_map\" between the charsets \"{from}\" and \"{to}\"")) }
     let coded = resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && !h.1.is_empty());
     if coded && table.is_some() { return }
-    let mime = crate::charset::mime(ctype);
+    let mime = crate::charset::mime(ctype).to_ascii_lowercase();
     resp.ctype = Some(if [301, 302].contains(&resp.status) { mime } else { format!("{mime}; charset={to}") }.into());
     let Some(Ok(table)) = table else { return };
     let coder = Some(Box::new(Coder::recode(table)));

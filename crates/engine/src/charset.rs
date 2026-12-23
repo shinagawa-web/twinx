@@ -81,12 +81,16 @@ pub fn known(maps: &[Map], name: &str) -> bool {
     maps.iter().any(|m| m.from.eq_ignore_ascii_case(name) || m.to.eq_ignore_ascii_case(name))
 }
 
-pub fn mime(ctype: &str) -> String {
-    ctype.split(';').next().unwrap_or_default().trim().to_ascii_lowercase()
+pub fn mime(ctype: &str) -> &str {
+    ctype.split(';').next().unwrap_or_default().trim()
+}
+
+pub fn lowered_is(mime: &str, lower: &str) -> bool {
+    mime.len() == lower.len() && mime.bytes().zip(lower.bytes()).all(|(m, l)| m.to_ascii_lowercase() == l)
 }
 
 pub fn param(ctype: &str) -> Option<&str> {
-    let at = ctype.to_ascii_lowercase().find("charset=")? + 8;
+    let at = ctype.as_bytes().windows(8).position(|w| w.eq_ignore_ascii_case(b"charset="))? + 8;
     let value = ctype[at..].split([';', ' ']).next().unwrap_or_default();
     Some(value.trim_matches('"')).filter(|v| !v.is_empty())
 }
@@ -156,9 +160,32 @@ mod tests {
 
     #[test]
     fn content_types() {
-        assert_eq!(mime("Text/HTML ; charset=x"), "text/html");
+        assert_eq!(mime("Text/HTML ; charset=x"), "Text/HTML");
         assert_eq!(param("text/html; Charset=\"koi8-r\"; a=b"), Some("koi8-r"));
         assert_eq!(param("text/html; charset="), None);
         assert_eq!(param("text/html"), None);
+    }
+
+    #[test]
+    fn content_types_read_as_from_a_lower_case_copy() {
+        fn old_mime(ctype: &str) -> String {
+            ctype.split(';').next().unwrap_or_default().trim().to_ascii_lowercase()
+        }
+        fn old_param(ctype: &str) -> Option<&str> {
+            let at = ctype.to_ascii_lowercase().find("charset=")? + 8;
+            let value = ctype[at..].split([';', ' ']).next().unwrap_or_default();
+            Some(value.trim_matches('"')).filter(|v| !v.is_empty())
+        }
+        let mimes = ["", " ", "text/html", "Text/HTML", " text/plain\t", "\u{a0}text/xml\u{3000}", "text/htm", "text/htmlx", "text/\u{212a}", "t\u{c9}xt/\u{e9}", "charset=a", "a b"];
+        let params = [
+            "", ";", ";;", "; charset", "; charset=", "; charset=;", "; charset= x", "; charset=utf-8", ";CHARSET=UTF-8", "; Charset=\"koi8-r\"; a=b", "; charset=\"\"",
+            "; charset=\"a b\"", "; a=b; charset=x; charset=y", "; charset=; charset=y", "; charset=charset=x", "; xcharset=z", "; charset =x", "; charsecharset=x", "; charset=\u{e9}\u{3042}; a", "; \u{3042}charset=\"\u{e9}", "; char\u{17f}et=x",
+        ];
+        let types = TYPES.iter().copied().chain(["Text/HTML", "*", "", "text/k", "text/\u{212a}", "t\u{c9}xt/\u{e9}", "t\u{e9}xt/\u{e9}", "charset=a"]);
+        for ctype in mimes.iter().flat_map(|m| params.iter().map(move |p| format!("{m}{p}"))) {
+            assert_eq!(mime(&ctype).to_ascii_lowercase(), old_mime(&ctype), "{ctype:?}");
+            assert_eq!(param(&ctype), old_param(&ctype), "{ctype:?}");
+            for t in types.clone() { assert_eq!(lowered_is(mime(&ctype), t), old_mime(&ctype) == t, "{ctype:?} {t:?}") }
+        }
     }
 }
