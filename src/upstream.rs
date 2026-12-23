@@ -99,7 +99,7 @@ impl Conn {
     }
 
     fn quiet(&mut self) -> bool {
-        self.stream.drained() && matches!(self.peek(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+        self.stream.drained() && matches!(self.peek(), Err(e) if e.raw_os_error() == Some(libc::EAGAIN))
     }
 
     fn peek(&self) -> std::io::Result<usize> {

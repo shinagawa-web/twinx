@@ -89,6 +89,10 @@ fn create(dir: &Path, levels: &[usize]) -> Result<(File, PathBuf), String> {
 }
 
 pub fn open_new(dir: &Path, levels: &[usize]) -> Result<(File, PathBuf), String> {
+    open_new_if(dir, levels, |_| Ok(()))
+}
+
+pub fn open_new_if(dir: &Path, levels: &[usize], there: impl Fn(&Path) -> Result<(), String>) -> Result<(File, PathBuf), String> {
     let mut path = temp_path(dir, levels);
     loop {
         match OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&path) {
@@ -98,6 +102,7 @@ pub fn open_new(dir: &Path, levels: &[usize]) -> Result<(File, PathBuf), String>
                 path = temp_path(dir, levels);
             }
             Err(e) => {
+                there(&path)?;
                 let parent = path.parent().filter(|p| e.kind() == ErrorKind::NotFound && !p.exists()).ok_or_else(|| failed("open()", &path, &e))?;
                 DirBuilder::new().recursive(true).mode(0o700).create(parent).map_err(|e| failed("mkdir()", parent, &e))?;
             }
