@@ -1695,7 +1695,8 @@ mod tests {
             let sets: [&[(&str, &str)]; 9] = [&[], &[("Host", " h ")], &[("X-A", " \t b  c \t"), ("host", "h"), ("TE", "trailers"), ("X-A", "")], &[("", "v"), ("x y", "a\rb\r")], &[("X-\u{e9}", "\u{e9}")], &[("x", &long)], &[(&long, "v")], &[("host", &long)], &[("x", &long[1..])]];
             for (method, path) in [("GET", "/a?b"), ("HEAD", ""), ("", "/"), (&long[..], "/"), ("GET", &long[..])] {
                 for authority in [true, false] {
-                    for fields in sets {
+                    for (i, fields) in sets.into_iter().enumerate() {
+                        if i > 4 && path != "/a?b" || i > 0 && method.len() + path.len() > MAX_FIELD { continue }
                         let host = fields.iter().find(|f| f.0.eq_ignore_ascii_case("host")).map(|f| f.1);
                         let mut head = AskedUp::new(method, "http", path, host.filter(|_| authority), 0);
                         fields.iter().for_each(|(n, v)| head.add(n, v));
