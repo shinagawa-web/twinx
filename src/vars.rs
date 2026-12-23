@@ -311,12 +311,15 @@ pub struct Head {
     count: usize,
     ends: [(u32, u32); 16],
     more: Vec<(u32, u32)>,
+    lengths: u32,
 }
 
 impl Head {
     pub fn with_room(length: usize) -> Head {
-        Head { text: String::with_capacity(length), count: 0, ends: Default::default(), more: Vec::new() }
+        Head { text: String::with_capacity(length), count: 0, ends: Default::default(), more: Vec::new(), lengths: 0 }
     }
+
+    fn length_bit(name: &str) -> u32 { 1 << (name.len() % 32) }
 
     pub fn push(&mut self, name: &str, value: &str) {
         self.text.push_str(name);
@@ -325,6 +328,7 @@ impl Head {
         let ends = (named as u32, self.text.len() as u32);
         match self.ends.get_mut(self.count) { Some(to) => *to = ends, None => self.more.push(ends) }
         self.count += 1;
+        self.lengths |= Head::length_bit(name);
     }
 
     fn ends(&self, i: usize) -> (usize, usize) {
@@ -357,6 +361,14 @@ impl Lines {
 
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&str, &str)> + ExactSizeIterator {
         (0..self.len()).map(|i| self.line(i))
+    }
+
+    pub fn named<'a>(&'a self, name: &'a str) -> impl DoubleEndedIterator<Item = &'a str> {
+        let count = match self.0.as_deref() {
+            Some(Held::Head(head)) if head.lengths & Head::length_bit(name) == 0 => 0,
+            _ => self.len(),
+        };
+        (0..count).map(|i| self.line(i)).filter(move |line| line.0.eq_ignore_ascii_case(name)).map(|line| line.1)
     }
 }
 
@@ -959,6 +971,20 @@ pub(crate) mod tests {
             self.log_line(r, s, escape, &mut out);
             out
         }
+    }
+
+    #[test]
+    fn lines_are_found_by_name_whatever_their_number() {
+        let mut head = Head::with_room(0);
+        for i in 0..20 { head.push(if i % 9 == 0 { "X-One" } else { "Other" }, &i.to_string()); }
+        head.push(&"n".repeat(37), "long");
+        let pairs = Lines::from(vec![("a".to_string(), "1".to_string()), ("A".to_string(), "2".to_string())]);
+        let head = Lines::from(head);
+        assert_eq!(head.named("x-one").collect::<Vec<_>>(), ["0", "9", "18"]);
+        assert_eq!(head.named("OTHER").next_back(), Some("19"));
+        assert_eq!(head.named(&"N".repeat(37)).next(), Some("long"));
+        assert_eq!((head.named("x-two").next(), head.named("x").next(), Lines::default().named("a").next()), (None, None, None));
+        assert_eq!(pairs.named("a").collect::<Vec<_>>(), ["1", "2"]);
     }
 
     #[test]

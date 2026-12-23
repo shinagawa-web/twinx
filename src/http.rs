@@ -3541,7 +3541,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         h.1 = format!("{scheme}://{host}{port}{}", h.1).into();
     }
     let (adding, mut subbing, including) = (adds(level, &resp), subs(level, r, &resp), ssis(level, &resp));
-    let encoded = resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && !h.1.is_empty());
+    let encoded = subbing.is_some() && resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && !h.1.is_empty());
     let recharsets = resp.ctype.as_deref().and_then(|t| overriding(level, r, &resp.upstream).unwrap_or_else(|| destination(level, r, t))).is_some();
     let gzipped = |resp: &Response| resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && h.1.eq_ignore_ascii_case("gzip"));
     let piecewise = [200, 206].contains(&resp.status) && !adding && subbing.is_none() && !including && !(level.gunzip && gzipped(&resp));
@@ -3555,9 +3555,9 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         finish(&mut resp, (level, r)).await;
         load(r, level, &mut resp);
     }
-    let gzipped = gzipped(&resp);
+    let gzipped = level.gunzip && gzipped(&resp);
     let streams = streams(r, &resp);
-    if level.gunzip && gzipped {
+    if gzipped {
         resp.vary = true;
         if !streams { finish(&mut resp, (level, r)).await; }
         if !gzip_ok(r, level, Some(&resp)) {
@@ -4922,7 +4922,7 @@ fn destination(level: &Level, r: &Request, ctype: &str) -> Option<String> {
 
 fn overriding(level: &Level, r: &Request, upstream: &crate::vars::Lines) -> Option<Option<String>> {
     if level.proxy_ignore_headers.iter().any(|i| i == "x-accel-charset") { return None }
-    let to = upstream.iter().rev().find(|h| h.0.eq_ignore_ascii_case("x-accel-charset") && !h.1.is_empty())?.1.to_string();
+    let to = upstream.named("x-accel-charset").rev().find(|v| !v.is_empty())?.to_string();
     if !crate::charset::known(&level.charset_maps, &to) { error_log(level, r, &format!("unknown charset \"{to}\" to override")); return Some(None) }
     Some(Some(to))
 }
@@ -5465,7 +5465,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
             let late = answer.as_ref().is_some_and(|a| a.generated);
             log_at(level, r, severity, &why, &if late { unmarked(&addr, &uri) } else { url(&addr, &uri) });
         }
-        if counted[0] > 0 && r.method != "HEAD" && answer.as_ref().is_some_and(|a| a.rest.is_none() && (ignored("x-accel-redirect") || !a.upstream.iter().any(|h| h.0.eq_ignore_ascii_case("x-accel-redirect")))) {
+        if counted[0] > 0 && r.method != "HEAD" && answer.as_ref().is_some_and(|a| a.rest.is_none() && (ignored("x-accel-redirect") || a.upstream.named("x-accel-redirect").next().is_none())) {
             log_at(level, r, "warn", &format!("{MORE} while {}", if level.proxy_buffering { "reading upstream" } else { READING_HEAD }), &url(&addr, &uri));
         }
         time[2] = Some(crate::clock::since(start).as_millis());
@@ -5523,7 +5523,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let (upstream_addr, upstream_status, upstream_time, upstream_bytes, proxy_host) = (Some(addrs), Some(statuses), Some(times), Some(bytes), sent.proxy_host.take());
     let Some(mut resp) = answer else { return Response { upstream_addr, upstream_status, upstream_time, upstream_bytes, proxy_host, ..special(502) } };
     (resp.upstream_addr, resp.upstream_status, resp.upstream_time, resp.upstream_bytes, resp.proxy_host) = (upstream_addr, upstream_status, upstream_time, upstream_bytes, proxy_host);
-    let accel = |name: &str| resp.upstream.iter().filter(|_| !ignored(name)).find(|h| h.0.eq_ignore_ascii_case(name)).map(|h| h.1.to_string());
+    let accel = |name: &str| resp.upstream.named(name).next().filter(|_| !ignored(name)).map(str::to_string);
     if let Some(rate) = accel("x-accel-limit-rate").and_then(|v| v.parse().ok()) { r.shared.limit_rate.set(rate); }
     if let Some(to) = accel("x-accel-redirect") { return accel_redirect(resp, to) }
     let untouched = cache.is_some() && !resp.headers.iter().any(|h| ["set-cookie", "location", "refresh"].iter().any(|n| h.0.eq_ignore_ascii_case(n)));
@@ -6037,7 +6037,7 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
         }
     }
     if status == 101 && upgrade { return Ok((Response { body: answer[end..].to_vec(), tunnel: Some(Box::new((conn.stream, String::new(), start))), ..resp }, None)); }
-    let values = |name: &'static str| resp.upstream.iter().filter(move |h| h.0.eq_ignore_ascii_case(name)).map(|h| h.1);
+    let values = |name: &'static str| resp.upstream.named(name);
     let two = |name: &'static str| { let mut found = values(name); [found.next(), found.next()] };
     let (length, chunked) = match (two("content-length"), two("transfer-encoding")) {
         ([None, _], [None, _]) => (None, false),
@@ -6045,7 +6045,7 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
         ([None, _], [Some(c), None]) if c.eq_ignore_ascii_case("chunked") => (None, !level.proxy_h2),
         _ => return Err(invalid(&invalid_length(&resp.upstream))),
     };
-    let accel = resp.upstream.iter().any(|h| h.0.eq_ignore_ascii_case("x-accel-redirect")) && !level.proxy_ignore_headers.iter().any(|i| i == "x-accel-redirect");
+    let accel = values("x-accel-redirect").next().is_some() && !level.proxy_ignore_headers.iter().any(|i| i == "x-accel-redirect");
     let no_body = head_method || [204, 304].contains(&status);
     let skipped = accel && !no_body && length != Some(0);
     let keep = status >= 200 && !closes(version, values("connection")) && !skipped && !cut;
