@@ -55,7 +55,7 @@ pub type Addrs = (SocketAddr, SocketAddr, (SocketAddr, u64), Option<Arc<crate::t
 #[derive(Debug, PartialEq)]
 pub(crate) enum Ended { Whole(Fields), Cut }
 #[derive(Debug, Default, PartialEq)]
-pub(crate) struct Part { pub hints: Vec<Vec<u8>>, pub head: Option<(Vec<u8>, bool)>, pub data: Vec<u8>, pub ended: Option<Ended> }
+pub(crate) struct Part { pub hints: Vec<Vec<u8>>, pub head: Option<(Vec<u8>, bool)>, pub data: Vec<u8>, pub ended: Option<Ended>, pub more: bool }
 pub(crate) type Encode = fn(u16, &[(&[u8], &[u8])]) -> Vec<u8>;
 enum Told { Reading(Reading, Duration, usize, bool), Widen, Answer(Part), Taken }
 
@@ -543,7 +543,7 @@ struct Open {
     send: i64, recv: i64, head: Option<(Asked, usize)>, ended: bool, reading: Option<Reading>,
     body: Option<UnboundedSender<Vec<u8>>>, taker: Option<UnboundedReceiver<Vec<u8>>>,
     declared: Option<u64>, got: u64, chunked: bool, bad: bool, pending: VecDeque<i64>, queued: i64,
-    answer: Option<Vec<u8>>, sent: usize, end: Option<Ended>, closed: bool, taken: Option<Taken>, untold: usize,
+    answer: Option<Vec<u8>>, sent: usize, end: Option<Ended>, closed: bool, more: bool, taken: Option<Taken>, untold: usize,
     number: u64, exchange: u32, block: usize,
     early: Option<bool>,
     at_once: bool,
@@ -949,14 +949,14 @@ impl Connection {
             body.drain(..std::mem::take(&mut s.sent));
             body.extend_from_slice(&part.data);
         }
-        s.end = part.ended;
+        (s.end, s.more) = (part.ended, part.more);
     }
 
     #[cfg(test)]
     fn told(&mut self, told: (u32, u32, Told)) {
         let sid = told.0;
         self.hold(told);
-        self.send(sid);
+        self.send(sid, 0);
     }
 
     fn hold(&mut self, (sid, number, told): (u32, u32, Told)) {
@@ -973,10 +973,14 @@ impl Connection {
     }
 
     fn send_data(&mut self) {
-        let waits = |s: &Open| s.answer.as_ref().is_some_and(|body| s.sent < body.len() || s.end.is_some());
+        let waits = |s: &Open| s.answer.as_ref().is_some_and(|body| s.sent < body.len() || s.end.is_some() || s.more);
         let mut order: Vec<_> = self.streams.iter().filter(|(_, s)| waits(s)).map(|(&sid, _)| (self.tree.rank(sid), sid)).collect();
         order.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        order.into_iter().for_each(|(_, sid)| self.send(sid));
+        let mut claimed = 0;
+        for (_, sid) in order {
+            self.send(sid, claimed);
+            if let Some(s) = self.streams.get(&sid).filter(|s| s.more) { claimed += s.send.min(WAITING as i64 - s.untold as i64).max(0); }
+        }
     }
 
     fn written(&mut self) {
@@ -988,13 +992,14 @@ impl Connection {
         }
     }
 
-    fn send(&mut self, sid: u32) {
+    fn send(&mut self, sid: u32, claimed: i64) {
         let Some(s) = self.streams.get_mut(&sid) else { return };
         let Some(body) = &mut s.answer else { return };
         let before = s.sent;
         while s.sent < body.len() {
-            let n = (body.len() - s.sent).min(self.frame_size).min(s.chunk).min(s.send.min(self.send).max(0) as usize);
-            if n == 0 { break }
+            let (rest, whole) = (body.len() - s.sent, self.frame_size.min(s.chunk));
+            let n = rest.min(whole).min(s.send.min(self.send - claimed).max(0) as usize);
+            if n == 0 || s.more && n == rest && n < whole { break }
             s.closed = s.sent + n == body.len() && s.end == Some(Ended::Whole(Vec::new()));
             frame(&mut self.out, DATA, if s.closed { END_STREAM } else { 0 }, sid, &body[s.sent..s.sent + n]);
             (s.sent, s.send, self.send, s.untold) = (s.sent + n, s.send - n as i64, self.send - n as i64, s.untold + n);
@@ -1698,7 +1703,7 @@ async fn exchanging(config: Arc<Config>, (request, encode): (Asked, Encode), (bo
     } else { (None, crate::stream::Asked::Nothing) };
     let theirs = Stream::Pipe(Pipe { end, reader: Some(Box::new(crate::stream::Reader { gone: reader, handing: Some(crate::stream::Handing { to: hands, head: None }), asked: Some(asked) })) });
     let connection = Box::pin(crate::http::connection(&config, theirs, (listen, local, peer, ssl), Busy::new(), Some(Box::new(origin)), Vec::new()));
-    let (mut reply, mut part, mut told) = (Reply { buf: buffer(), bodiless, comes: None, encode }, Part::default(), 0);
+    let (mut reply, mut part, mut told, mut got, mut promised) = (Reply { buf: buffer(), bodiless, comes: None, encode }, Part::default(), 0, 0, false);
     let passes = async move {
         let Some(feed) = feed else { return };
         if let Some(text) = text { feed.add(text).await; }
@@ -1725,10 +1730,20 @@ async fn exchanging(config: Arc<Config>, (request, encode): (Asked, Encode), (bo
                         reply.take(&mut part, false);
                     }
                 }
-                n = piece.read_buf(&mut reply.buf), if room > 0 => reply.take(&mut part, n.unwrap_or(0) == 0),
+                n = piece.read_buf(&mut reply.buf), if room > 0 => {
+                    let n = n.unwrap_or(0);
+                    got += n;
+                    reply.take(&mut part, n == 0);
+                }
                 () = std::future::ready(()), if some => {
                     told += part.data.len();
+                    promised = std::mem::take(&mut got) >= PIPE && told < sent.get() + WAITING;
+                    part.more = promised;
                     tell.tell(std::mem::take(&mut part));
+                }
+                () = tokio::task::yield_now(), if promised => {
+                    promised = false;
+                    tell.tell(Part::default());
                 }
                 more = sent.passed(seen) => if !more { return },
             }
@@ -2872,19 +2887,19 @@ mod tests {
         c.streams.insert(1, Open { send: 100, ended: true, chunk: 16384, ..Open::default() });
         c.answer(1, Part { hints: vec![header_block(103, &[], false)], ..Part::default() });
         assert_eq!((kinds(&std::mem::take(&mut c.out)), c.streams.len()), (vec![(HEADERS, END_HEADERS)], 1));
-        c.answer(1, Part { hints: vec![header_block(103, &[], false)], head: Some((header_block(200, &[], false), false)), data: Vec::new(), ended: Some(Ended::Whole(Vec::new())) });
+        c.answer(1, Part { hints: vec![header_block(103, &[], false)], head: Some((header_block(200, &[], false), false)), data: Vec::new(), ended: Some(Ended::Whole(Vec::new())), more: false });
         assert_eq!(kinds(&c.out), [(HEADERS, END_HEADERS), (HEADERS, END_HEADERS | END_STREAM)]);
     }
 
     #[test]
     fn parts_are_sent_as_the_windows_let() {
-        let part = |data: &[u8], ended| Part { hints: Vec::new(), head: None, data: data.to_vec(), ended };
+        let part = |data: &[u8], ended| Part { hints: Vec::new(), head: None, data: data.to_vec(), ended, more: false };
         let whole = || Some(Ended::Whole(Vec::new()));
         let kinds = |out: &mut Vec<u8>| frames_in(&std::mem::take(out)).iter().map(|f| (f.0, f.1, f.3.len())).collect::<Vec<_>>();
         let start = |send: i64| {
             let (mut c, (taken, sent)) = (connection(), sending(0));
             c.streams.insert(1, Open { send, ended: true, chunk: 16384, taken: Some(taken), ..Open::default() });
-            c.answer(1, Part { hints: Vec::new(), head: Some((header_block(200, &[], false), false)), data: b"abc".to_vec(), ended: None });
+            c.answer(1, Part { hints: Vec::new(), head: Some((header_block(200, &[], false), false)), data: b"abc".to_vec(), ended: None, more: false });
             c.send_data();
             (c, sent)
         };
@@ -3118,7 +3133,7 @@ mod tests {
         let mut c = connection();
         let opened = |exchange| Open { send: 100, ended: true, exchange, chunk: 8192, ..Open::default() };
         c.streams.extend([(1, opened(0)), (3, opened(1)), (5, opened(0))]);
-        let part = |data: &[u8], ended| Told::Answer(Part { hints: Vec::new(), head: Some((header_block(200, &[], false), false)), data: data.to_vec(), ended });
+        let part = |data: &[u8], ended| Told::Answer(Part { hints: Vec::new(), head: Some((header_block(200, &[], false), false)), data: data.to_vec(), ended, more: false });
         let whole = || Some(Ended::Whole(Vec::new()));
         c.told((5, 0, part(b"e", whole())));
         c.told((3, 0, part(b"old", whole())));
@@ -3129,6 +3144,41 @@ mod tests {
         let head = sent[0].3;
         assert_eq!(sent, [(HEADERS, END_HEADERS, 5, head), (DATA, END_STREAM, 5, 1), (HEADERS, END_HEADERS, 1, head), (DATA, 0, 1, 100), (HEADERS, END_HEADERS, 3, head), (DATA, 0, 3, 1)]);
         assert_eq!(c.streams.keys().collect::<Vec<_>>(), [&1, &3]);
+    }
+
+    #[test]
+    fn a_stream_with_more_to_come_keeps_its_claim_on_the_window() {
+        let mut c = connection();
+        for sid in [1, 3] { c.streams.insert(sid, Open { send: 1 << 20, ended: true, chunk: 8192, ..Open::default() }); }
+        let part = |head: bool, len: usize, more| Part { head: head.then(|| (header_block(200, &[], false), false)), data: vec![b'x'; len], more, ..Part::default() };
+        c.answer(1, part(true, PIPE, true));
+        c.answer(3, part(true, PIPE, true));
+        c.send_data();
+        assert_eq!((c.streams[&1].untold, c.streams[&3].untold, c.send), (PIPE, 0, 65535 - PIPE as i64));
+        c.answer(1, part(false, 0, false));
+        c.send_data();
+        assert_eq!((c.streams[&1].untold, c.streams[&3].untold), (PIPE, PIPE));
+        c.answer(3, part(false, 0, false));
+        c.answer(1, part(false, WAITING, false));
+        c.send_data();
+        assert_eq!((c.streams[&1].untold, c.streams[&3].untold, c.send), (65535 - PIPE, PIPE, 0));
+    }
+
+    #[test]
+    fn a_frame_waits_for_what_is_to_come() {
+        let mut c = connection();
+        c.frame_size = 32768;
+        c.streams.insert(1, Open { send: 1 << 20, ended: true, chunk: WAITING, ..Open::default() });
+        c.answer(1, Part { head: Some((header_block(200, &[], false), false)), data: vec![b'x'; PIPE], more: true, ..Part::default() });
+        c.send_data();
+        assert_eq!(c.streams[&1].untold, 0);
+        c.answer(1, Part { data: vec![b'x'; PIPE + 5], more: true, ..Part::default() });
+        c.send_data();
+        assert_eq!(c.streams[&1].untold, 32768);
+        c.answer(1, Part::default());
+        c.send_data();
+        let sizes: Vec<_> = frames_in(&c.out).iter().filter(|f| f.0 == DATA).map(|f| f.3.len()).collect();
+        assert_eq!(sizes, [32768, 5]);
     }
 
     #[test]
@@ -3355,6 +3405,17 @@ mod tests {
             assert!(all.ends_with("reset 2") && (1 << 20) - 32768 - 65535 <= all.len() && all.len() <= (1 << 20) + 7, "{}", all.len());
             c.close().await;
         });
+        crate::stream::block_on(async {
+            let mut c = asks(1 << 20).await;
+            c.get(1, "GET").await;
+            c.get(3, "GET").await;
+            let mut came = [0, 0];
+            while came[0] + came[1] < 65535 {
+                for (_, _, sid, payload) in c.next().await.into_iter().filter(|f| f.0 == DATA) { came[sid as usize / 2] += payload.len(); }
+            }
+            assert_eq!(came, [65535, 0]);
+            c.close().await;
+        });
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3457,7 +3518,7 @@ mod tests {
             let mut c = connection();
             c.streams.insert(1, Open { send: 65535, ended: true, chunk: 8192, ..Open::default() });
             let (chunked, trailers) = (trailers.is_some(), trailers.unwrap_or_default());
-            c.answer(1, Part { hints: Vec::new(), head: Some((header_block(200, &[], false), chunked)), data: body.to_vec(), ended: Some(Ended::Whole(trailers)) });
+            c.answer(1, Part { hints: Vec::new(), head: Some((header_block(200, &[], false), chunked)), data: body.to_vec(), ended: Some(Ended::Whole(trailers)), more: false });
             c.send_data();
             assert_eq!((sent(&c.out), c.streams.is_empty()), (want, true), "{body:?}");
         }
@@ -3812,7 +3873,7 @@ mod tests {
         c.reading(1, Reading::Discarded, true);
         assert_eq!(c.data(0, 1, &[0; 7]), Ok(()));
         assert!(c.out.is_empty());
-        c.answer(1, Part { hints: Vec::new(), head: Some((header_block(204, &[], false), false)), data: Vec::new(), ended: Some(Ended::Whole(Vec::new())) });
+        c.answer(1, Part { hints: Vec::new(), head: Some((header_block(204, &[], false), false)), data: Vec::new(), ended: Some(Ended::Whole(Vec::new())), more: false });
         c.send_data();
         assert!(c.out.ends_with(&[0, 0, 4, RST_STREAM, 0, 0, 0, 0, 1, 0, 0, 0, 0]) && c.streams.is_empty());
     }
@@ -3866,7 +3927,7 @@ mod tests {
         frame(&mut buf, DATA, 0, 1, &vec![0; PREREAD as usize + 10]);
         frame(&mut buf, HEADERS, END_HEADERS | END_STREAM, 3, &[0x82, 0x86, 0x84, 0x41, 0x01, b'h']);
         assert_eq!((c.read(&mut buf), c.paused, c.ready.clone()), (Ok(()), true, vec![1]));
-        c.answer(1, Part { hints: Vec::new(), head: Some((header_block(413, &[], false), false)), data: Vec::new(), ended: None });
+        c.answer(1, Part { hints: Vec::new(), head: Some((header_block(413, &[], false), false)), data: Vec::new(), ended: None, more: false });
         c.out.clear();
         assert_eq!((c.read(&mut buf), c.paused, c.ready.clone()), (Ok(()), false, vec![1, 3]));
         assert!(!c.streams.contains_key(&1) && c.out.starts_with(&[&[0, 0, 4, RST_STREAM, 0, 0, 0, 0, 1][..], &FLOW_CONTROL_ERROR.to_be_bytes()].concat()));
@@ -3891,7 +3952,7 @@ mod tests {
         let mut taker = s.taker.take().unwrap();
         let parts: Vec<_> = std::iter::from_fn(|| taker.try_recv().ok()).collect();
         assert_eq!((parts.concat(), s.body.is_none(), s.chunked, s.send), (b"1\r\na\r\n1\r\nb\r\n0\r\n\r\n".to_vec(), true, true, 65535 - 65525 + 5));
-        c.answer(1, Part { hints: Vec::new(), head: Some((header_block(200, &[(b"x".to_vec(), vec![b'y'; 20000])], false), false)), data: vec![b'z'; 20], ended: Some(Ended::Whole(Vec::new())) });
+        c.answer(1, Part { hints: Vec::new(), head: Some((header_block(200, &[(b"x".to_vec(), vec![b'y'; 20000])], false), false)), data: vec![b'z'; 20], ended: Some(Ended::Whole(Vec::new())), more: false });
         c.send_data();
         assert_eq!(c.streams[&1].sent, 15);
         assert!(c.window_update(1, 10).is_ok());
