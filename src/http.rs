@@ -5788,8 +5788,7 @@ async fn connect_within(peer: &Addr, socket: Option<socket2::Socket>, level: &Le
     let connect = async {
         match (peer, socket) {
             (Addr::Unix(path), _) => unix(path).await,
-            (Addr::Inet(a), Some(socket)) => { socket.set_nonblocking(true)?; tokio::net::TcpSocket::from_std_stream(socket.into()).connect(*a).await }
-            (Addr::Inet(a), None) => TcpStream::connect(a).await,
+            (Addr::Inet(a), socket) => reach(*a, socket).await,
             (Addr::Name(..), _) => Err(std::io::Error::other("host not resolved")),
         }
     };
@@ -5798,6 +5797,20 @@ async fn connect_within(peer: &Addr, socket: Option<socket2::Socket>, level: &Le
         let (severity, msg) = connect_failed(peer, matches!(peer, Addr::Unix(_)), &e);
         NoAnswer::Unconnected(severity, msg)
     })
+}
+
+async fn reach(to: SocketAddr, bound: Option<socket2::Socket>) -> std::io::Result<TcpStream> {
+    let socket = match bound {
+        Some(socket) => {
+            socket.set_nonblocking(true)?;
+            if let Err(e) = socket.connect(&to.into()) && e.raw_os_error() != Some(libc::EINPROGRESS) { return Err(e) }
+            socket.into()
+        }
+        None => mio::net::TcpStream::connect(to)?.into(),
+    };
+    let s = TcpStream::from_std(socket)?;
+    if s.peer_addr().is_err() { std::future::poll_fn(|cx| s.poll_write_ready(cx)).await?; }
+    s.take_error()?.map_or(Ok(s), Err)
 }
 
 pub(crate) fn connect_error(unix: bool, e: &std::io::Error) -> (&'static str, bool) {
@@ -5915,7 +5928,12 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
     let mut answer = Vec::new();
     let handed = conn.slot.as_ref().and_then(|slot| slot.lock().unwrap().asked.clone());
     let head_method = handed.as_ref().map_or_else(|| req.starts_with(b"HEAD "), |h| h.head_method);
-    bytes[2] += handed.map_or(0, |h| h.length as u64) + send_with(s, req, file, send).await?;
+    let sent = match if file.is_none() { ask_now(s, req)? } else { 0 } {
+        0 => send_with(s, req, file, send).await?,
+        n if n == req.len() => n as u64,
+        n => Box::pin(ask_on(s, req, n, send)).await?,
+    };
+    bytes[2] += handed.map_or(0, |h| h.length as u64) + sent;
     let mut cut = false;
     if let Some(u) = unread {
         let answered = match s { Stream::Tcp(tcp) => std::os::fd::AsFd::as_fd(tcp).try_clone_to_owned().ok().and_then(|fd| TcpStream::from_std(fd.into()).ok()), _ => None };
@@ -6239,10 +6257,26 @@ async fn send_with_file<W: AsyncWrite + Unpin>(to: &mut W, head: &[u8], (file, l
     Ok(sent)
 }
 
+fn ask_now(to: &Stream, data: &[u8]) -> Result<usize, NoAnswer> {
+    let Stream::Tcp(tcp) = to else { return Ok(0) };
+    match socket2::SockRef::from(tcp).send_with_flags(data, libc::MSG_NOSIGNAL) {
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => Ok(0),
+        sent => sent.map_err(unsent),
+    }
+}
+
+async fn ask_on(to: &mut Stream, data: &[u8], sent: usize, send: Option<Duration>) -> Result<u64, NoAnswer> {
+    send_up(to, &data[sent..], send).await?;
+    Ok(data.len() as u64)
+}
+
+fn unsent(e: std::io::Error) -> NoAnswer {
+    NoAnswer::Closed(format!("writev() failed {} while {SENDING}", os_error(&e)))
+}
+
 async fn send_up<W: AsyncWrite + Unpin>(to: &mut W, mut data: &[u8], send: Option<Duration>) -> Result<(), NoAnswer> {
-    let failed = |e: std::io::Error| NoAnswer::Closed(format!("writev() failed {} while {SENDING}", os_error(&e)));
-    while !data.is_empty() { data = &data[within(send, tokio::io::AsyncWriteExt::write(to, data)).await.ok_or(NoAnswer::TimedOut(SENDING))?.map_err(failed)?..]; }
-    within(send, tokio::io::AsyncWriteExt::flush(to)).await.ok_or(NoAnswer::TimedOut(SENDING))?.map_err(failed)
+    while !data.is_empty() { data = &data[within(send, tokio::io::AsyncWriteExt::write(to, data)).await.ok_or(NoAnswer::TimedOut(SENDING))?.map_err(unsent)?..]; }
+    within(send, tokio::io::AsyncWriteExt::flush(to)).await.ok_or(NoAnswer::TimedOut(SENDING))?.map_err(unsent)
 }
 
 enum Answered<'a> { Tcp(&'a TcpStream), Ended(Arc<tokio::sync::Notify>) }
@@ -8212,6 +8246,32 @@ pub(crate) mod tests {
         let s = connect(&(*addr).into(), socket, level).await.ok()?;
         time[0] = Some(start.elapsed().as_millis());
         fetch(Conn::new(Stream::Tcp(s), start), start, (b"GET / HTTP/1.0\r\n\r\n", None), level, None, (time, bytes), rate, None, 0, (false, false, true)).await.ok().map(|(resp, _)| resp)
+    }
+
+    #[test]
+    fn a_server_that_takes_the_connection_at_once_gets_the_request_without_a_wait() {
+        block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let to = listener.local_addr().unwrap();
+            for bind in [None, Some(([127, 0, 0, 1], 0).into())] {
+                let socket = bind.map(|b| bound(&to, (b, false)).unwrap());
+                let s = crate::stream::at_once(reach(to, socket)).await.unwrap().unwrap();
+                let (mut accepted, peer) = listener.accept().unwrap();
+                assert_eq!(peer, s.local_addr().unwrap());
+                let s = Stream::Tcp(s);
+                assert!(matches!(ask_now(&s, b"GET /"), Ok(5)));
+                let mut got = [0; 5];
+                accepted.read_exact(&mut got).unwrap();
+                assert_eq!(&got, b"GET /");
+                let full = vec![0; 1 << 20];
+                while !matches!(ask_now(&s, &full), Ok(0)) {}
+            }
+            drop(listener);
+            for bind in [None, Some(([127, 0, 0, 1], 0).into())] {
+                let socket = bind.map(|b| bound(&to, (b, false)).unwrap());
+                assert_eq!(reach(to, socket).await.unwrap_err().raw_os_error(), Some(libc::ECONNREFUSED));
+            }
+        });
     }
 
     #[test]
