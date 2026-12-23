@@ -1001,6 +1001,33 @@ def main():
         open(path, "w").write(f"# {q['name']}\n" + (report.stdout if report.returncode == 0 and report.stdout.strip()
                                                      else f"perf record: {recorded}\nperf report: {report.stderr}"))
 
+    def lines(q, name, reference, n):
+        os.makedirs(profiles, exist_ok=True)
+        for kind, options in (("flat", ["-F", "4000", "-e", "cycles:u,instructions:u"]),
+                              ("stacks", ["-F", "2000", "-e", "cycles:u", "--call-graph", "dwarf,8192"])):
+            prepare(q, [name], reference)
+            s = servers[name]
+            load(s.port, q, warmup, load_cpu)
+            base = f"{profiles}/{name}-{kind}-{n}"
+            for pid in s.pids():
+                shutil.copyfile(f"/proc/{pid}/maps", f"{base}-maps-{pid}")
+            data = f"{WORK}/lines.data"
+            record = subprocess.Popen(["perf", "record", "-N", "-m", "16M", *options, "-o", data,
+                                       "-p", ",".join(str(p) for p in s.pids())],
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            time.sleep(0.5)
+            r = load(s.port, q, 10, load_cpu)
+            record.send_signal(signal.SIGINT)
+            r["perf"] = record.communicate()[1]
+            stop(name)
+            json.dump(r, open(f"{base}-load.json", "w"), indent=1)
+            fields = "comm,pid,event,period,ip,sym,dso" + (",uregs" if kind == "stacks" else "")
+            subprocess.run(f"perf script -i {data} --no-inline -F {fields} 2>{base}.err | gzip -1 > {base}.gz",
+                           shell=True, timeout=300)
+            if kind == "stacks" and n == 1:
+                subprocess.run(f"gzip -1 < {data} > {base}.data.gz", shell=True)
+            os.remove(data)
+
     profiles = f"{os.path.dirname(os.path.abspath(args.out))}/profile"
     scenarios = []
     for q in wanted:
@@ -1066,6 +1093,13 @@ def main():
                 break
         if args.profile and "not_measured" not in state["twinx"]:
             profile(q, state["nginx"]["answer"], run)
+            for n in (1, 2):
+                for name in ("nginx", "twinx"):
+                    try:
+                        lines(q, name, state["nginx"]["answer"], n)
+                    except Exception as e:
+                        print(f"lines of {name}: {e!r}", flush=True)
+            subprocess.run(f"gzip -1 < {binaries['twinx']} > {profiles}/twinx-binary.gz", shell=True)
         sc["rounds"] = scenario_rounds
         sc["servers"] = {n: {**state[n], "median": median_of(runs[n]), "error_sums": error_sums(runs[n]), "runs": runs[n]} for n in names}
         scenarios.append(sc)
