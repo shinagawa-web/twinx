@@ -5651,69 +5651,86 @@ fn range_cacheable(r: &Request, max: Option<u64>) -> bool {
 
 fn rewrite_redirect(r: &Request, level: &Level, headers: &mut [Field]) -> bool {
     let rules = level.proxy_redirect.as_deref().unwrap_or_default();
+    if rules.is_empty() { return false }
     let mut changed = false;
     for (name, value) in headers.iter_mut() {
         let location = name.eq_ignore_ascii_case("location");
         let start = if location { Some(0) } else if name.eq_ignore_ascii_case("refresh") { value.to_ascii_lowercase().find("url=").map(|i| i + 4) } else { None };
         let Some(start) = start else { continue };
-        if let Some(new) = rules.iter().find_map(|rw| cookie_value(r, level, rw, &value[start..], false)) {
-            *value = format!("{}{new}", &value[..start]).into();
+        if let Some(new) = rules.iter().find_map(|rw| cookie_value(r, level, rw, value.split_at(start), false)) {
+            *value = new.into();
             changed |= location;
         }
     }
     changed
 }
 
+type Attribute<'a> = (&'a str, Option<Cow<'a, str>>);
+
 fn rewrite_cookie(r: &Request, cookie: &str, level: &Level) -> Result<Option<String>, Failed> {
-    let mut attrs: Vec<(String, Option<String>)> = cookie.split(';').map(|a| {
+    if level.proxy_cookie_domain.is_none() && level.proxy_cookie_path.is_none() && level.proxy_cookie_flags.is_none() { return Ok(None) }
+    let mut attrs: Vec<Attribute> = Vec::with_capacity(12);
+    for a in cookie.split(';') {
         let a = a.trim_start_matches(' ');
-        a.split_once('=').map_or((a.trim_end_matches(' ').to_string(), None), |(n, v)| (n.trim_end_matches(' ').to_string(), Some(v.trim_matches(' ').to_string())))
-    }).collect();
-    if attrs[0].1.is_none() { return Ok(None) }
+        let attr = a.split_once('=').map_or((a.trim_end_matches(' '), None), |(n, v)| (n.trim_end_matches(' '), Some(Cow::Borrowed(v.trim_matches(' ')))));
+        if attrs.is_empty() && attr.1.is_none() { return Ok(None) }
+        attrs.push(attr);
+    }
     let mut changed = false;
     for (name, value) in attrs.iter_mut().skip(1) {
-        let (domain, rules) = match name.to_ascii_lowercase().as_str() { "domain" => (true, &level.proxy_cookie_domain), "path" => (false, &level.proxy_cookie_path), _ => continue };
+        let (domain, rules) = if name.eq_ignore_ascii_case("domain") { (true, &level.proxy_cookie_domain) } else if name.eq_ignore_ascii_case("path") { (false, &level.proxy_cookie_path) } else { continue };
         let (Some(rules), Some(v)) = (rules, value.as_mut()) else { continue };
-        if let Some(new) = rules.iter().find_map(|rw| cookie_value(r, level, rw, v, domain)) { (*v, changed) = (new, true); }
+        if let Some(new) = rules.iter().find_map(|rw| cookie_value(r, level, rw, ("", v), domain)) { (*v, changed) = (new.into(), true); }
     }
     if let Some(rules) = &level.proxy_cookie_flags { changed |= cookie_flags(r, rules, level, &mut attrs)?; }
-    Ok(changed.then(|| attrs.iter().map(|(n, v)| v.as_ref().map_or(n.to_string(), |v| format!("{n}={v}"))).collect::<Vec<_>>().join("; ")))
+    if !changed { return Ok(None) }
+    let mut new = String::with_capacity(attrs.iter().map(|(n, v)| n.len() + v.as_ref().map_or(0, |v| v.len() + 1) + 2).sum());
+    for (i, (name, value)) in attrs.iter().enumerate() {
+        if i > 0 { new.push_str("; "); }
+        new.push_str(name);
+        if let Some(value) = value { new.push('='); new.push_str(value); }
+    }
+    Ok(Some(new))
 }
 
-fn cookie_flags(r: &Request, rules: &[CookieFlags], level: &Level, attrs: &mut Vec<(String, Option<String>)>) -> Result<bool, Failed> {
-    let (sent, name) = (Sent::default(), attrs[0].0.clone());
-    let matches = |rule: &CookieFlags| Ok(match &rule.cookie { CookiePattern::Regex(re) => re.captures(&name, &r.shared.steps)?.map(|c| r.set_captures(re, &c)).is_some(), CookiePattern::Text(t) => t.render(r, &sent).eq_ignore_ascii_case(&name) });
+fn cookie_flags(r: &Request, rules: &[CookieFlags], level: &Level, attrs: &mut Vec<Attribute>) -> Result<bool, Failed> {
+    let name = attrs[0].0;
+    let matches = |rule: &CookieFlags| Ok(match &rule.cookie { CookiePattern::Regex(re) => re.captures(name, &r.shared.steps)?.map(|c| r.set_captures(re, &c)).is_some(), CookiePattern::Text(t) => unsent(t, r).eq_ignore_ascii_case(name) });
     let mut found = None;
     for rule in rules { if matches(rule)? { found = Some(rule); break } }
     let Some(rule) = found else { return Ok(false) };
     let mut bits = 0;
-    for f in rule.flags.iter().map(|f| f.render(r, &sent)).filter(|f| !f.is_empty()) {
+    for f in rule.flags.iter().map(|f| unsent(f, r)).filter(|f| !f.is_empty()) {
         match crate::conf::COOKIE_FLAGS.iter().position(|k| k.eq_ignore_ascii_case(&f)) { Some(i) => bits |= 1 << i, None => error_log(level, r, &format!("invalid proxy_cookie_flags flag \"{f}\"")) }
     }
     let samesite = [6, 5, 4].into_iter().find(|i| bits & 1 << i != 0).map(|i| ["None", "Lax", "Strict"][i - 4]);
     let (mut set, removed) = ([bits & 1 != 0, bits & 2 != 0, samesite.is_some()], [bits & 4 != 0, bits & 8 != 0, bits & 128 != 0]);
     attrs.retain_mut(|(name, value)| {
         let Some(k) = ["secure", "httponly", "samesite"].iter().position(|k| k.eq_ignore_ascii_case(name)) else { return true };
-        if k == 2 && set[k] { *value = samesite.map(String::from); }
+        if k == 2 && set[k] { *value = samesite.map(Cow::Borrowed); }
         std::mem::take(&mut set[k]) || !removed[k]
     });
-    attrs.extend((0..3).filter(|&k| set[k]).map(|k| (["Secure", "HttpOnly", "SameSite"][k].to_string(), samesite.filter(|_| k == 2).map(String::from))));
+    attrs.extend((0..3).filter(|&k| set[k]).map(|k| (["Secure", "HttpOnly", "SameSite"][k], samesite.filter(|_| k == 2).map(Cow::Borrowed))));
     Ok(bits != 0)
 }
 
-fn cookie_value(r: &Request, level: &Level, rw: &CookieRewrite, value: &str, domain: bool) -> Option<String> {
-    let replacement = || rw.replacement.render(r, &Sent::default());
+fn unsent<'a>(text: &'a Template, r: &Request) -> Cow<'a, str> {
+    text.fixed().map_or_else(|| Cow::Owned(text.render(r, &Sent::default())), Cow::Borrowed)
+}
+
+fn cookie_value(r: &Request, level: &Level, rw: &CookieRewrite, (before, value): (&str, &str), domain: bool) -> Option<String> {
+    let replacement = || unsent(&rw.replacement, r);
     match &rw.pattern {
         CookiePattern::Regex(re) => {
             let caps = re.captures(value, &r.shared.steps).unwrap_or_else(|failed| { log_at(level, r, "alert", &failed.0, ""); None });
             r.set_captures(re, &caps?);
-            Some(replacement())
+            Some([before, &replacement()].concat())
         }
         CookiePattern::Text(p) if domain => {
             let (dot, rest) = value.strip_prefix('.').map_or(("", value), |rest| (".", rest));
-            rest.eq_ignore_ascii_case(&p.render(r, &Sent::default())).then(|| format!("{dot}{}", replacement()))
+            rest.eq_ignore_ascii_case(&unsent(p, r)).then(|| [before, dot, &replacement()].concat())
         }
-        CookiePattern::Text(p) => value.strip_prefix(p.render(r, &Sent::default()).as_str()).map(|rest| format!("{}{rest}", replacement())),
+        CookiePattern::Text(p) => value.strip_prefix(&*unsent(p, r)).map(|rest| [before, &replacement(), rest].concat()),
     }
 }
 
@@ -12458,6 +12475,8 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(rw("v=1; Path=/r/x", on).as_deref(), Some("v=1; Path=/x"));
         assert_eq!(rw("v=1; Path=/q/; Domain=c.org; Max-Age=1", on), None);
         assert_eq!(rw("v; Path=/p/", on), None);
+        assert_eq!(rw(" v = 1 = 2 ;; PATH = /p/a=b ; Domain", on).as_deref(), Some("v=1 = 2; ; PATH=/localhost/a=b; Domain"));
+        assert_eq!(rw("=1; Path=/p/; path=/R/\u{e9}", on).as_deref(), Some("=1; Path=/localhost/; path=/\u{e9}"));
         assert_eq!(rw("v=1; Path=/p/", off), None);
         let refused = |text: &str| crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap_err();
         assert_eq!(refused("http { proxy_cookie_path off; proxy_cookie_path /a /b; }"), "\"proxy_cookie_path\" directive is duplicate in t:1");
@@ -13030,6 +13049,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(rw(1, "Location", "http://a/localhost/b"), (true, "/x/b".into()));
         assert_eq!(rw(1, "Location", "http://b/re/c"), (true, "http://b/y/".into()));
         assert_eq!(rw(1, "Refresh", "7; URL=http://a/localhost/b"), (false, "7; URL=/x/b".into()));
+        assert_eq!(rw(1, "refresh", "7; url=http://b/re/c"), (false, "7; url=http://b/y/".into()));
         assert_eq!(rw(2, "Location", "http://a/localhost/"), (true, "/x/".into()));
         assert_eq!(rw(1, "Location", "/c"), (false, "/c".into()));
         assert_eq!(rw(1, "Refresh", "7"), (false, "7".into()));
@@ -13053,6 +13073,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(rw("A=1;HttpOnly;samesite", on).as_deref(), Some("A=1; HttpOnly; samesite=Strict; Secure"));
         assert_eq!(rw("bb=1; Secure; HttpOnly; SameSite=None", on).as_deref(), Some("bb=1; HttpOnly"));
         assert_eq!(rw("bb=1", on).as_deref(), Some("bb=1; HttpOnly"));
+        assert_eq!(rw("a=1; SameSite=None; secure; SECURE", on).as_deref(), Some("a=1; SameSite=Strict; secure; SECURE"));
         assert_eq!(rw("c=1;Secure", on), None);
         assert_eq!(rw("d=1;Secure", on), None);
         assert_eq!(rw("a=1", off), None);
