@@ -4977,7 +4977,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let cacheable = cache.is_some() && !bypass && !scarce && !far && !matches!(locked, Some(None));
     let set_body = level.proxy_set_body.as_ref().map(|b| b.render(r, &sent).into_bytes());
     let pass_body = level.proxy_pass_request_body && set_body.is_none();
-    let file = r.body_file.as_ref().filter(|_| pass_body).and_then(|f| std::fs::File::open(f).ok()).and_then(|f| Some((f.metadata().ok()?.len(), f)));
+    let file = r.body_file.as_ref().filter(|_| pass_body).and_then(|f| std::fs::File::open(f).ok()).and_then(|f| Some((f.metadata().ok()?.len(), Arc::new(f))));
     let body: &[u8] = match &set_body {
         Some(b) => b,
         None if pass_body && r.body_file.is_none() => &r.body[..],
@@ -5114,11 +5114,16 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
             }
         };
         let slot = level.proxy_h2.then(|| crate::h2::slot_for(asked.clone()));
-        let in_memory = !(pass_body && unread.is_some()) && file.as_ref().is_none_or(|f| f.0 == 0);
+        let all_here = !(pass_body && unread.is_some());
+        let in_memory = all_here && file.as_ref().is_none_or(|f| f.0 == 0);
+        let handed = file.as_ref().filter(|f| all_here && slot.is_some() && asked.is_some() && f.0 > 0 && f.0 == sending.length && req.is_empty()).map(|f| &f.1);
         let conn = conn.map(|c| {
             let Some(slot) = &slot else { return c };
-            let stream = match asked.as_ref().filter(|_| in_memory && crate::h2::goes_at_once(&c, req.len())) {
-                Some(asked) => Stream::Http2(crate::h2::Polled::new(c, asked, level.proxy_buffer_size, slot.clone(), sending)),
+            let stream = match asked.as_ref().filter(|_| handed.is_some() || in_memory && crate::h2::goes_at_once(&c, req.len())) {
+                Some(asked) => {
+                    let polled = crate::h2::Polled::new(c, asked, level.proxy_buffer_size, slot.clone(), sending);
+                    Stream::Http2(match handed { Some(file) => polled.with_file(file.clone()), None => polled })
+                }
                 None => {
                     let (ours, theirs) = tokio::io::duplex(65536);
                     crate::clock::spawn_local(crate::h2::upstream(c, theirs, if p.ssl { "https" } else { "http" }, level.proxy_buffer_size, slot.clone(), sending));
@@ -5133,7 +5138,8 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         let mut fetched = match conn {
             Ok(conn) => {
                 time[0] = Some(crate::clock::since(connecting).as_millis());
-                fetch(conn, connecting, (&req, file.as_ref().map(|(n, f)| (f, *n, chunked))), level, client.as_deref_mut(), (&mut time, &mut counted), &rate, unread.as_mut().filter(|_| pass_body), level.max_body, (upgrade, hints, !cacheable && !level.proxy_ignore_client_abort)).await
+                if handed.is_some() { counted[2] = sending.length; }
+                fetch(conn, connecting, (&req, file.as_ref().filter(|_| handed.is_none()).map(|(n, f)| (&**f, *n, chunked))), level, client.as_deref_mut(), (&mut time, &mut counted), &rate, unread.as_mut().filter(|_| pass_body), level.max_body, (upgrade, hints, !cacheable && !level.proxy_ignore_client_abort)).await
             }
             Err(e) => Err(e),
         };
@@ -5615,7 +5621,7 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
     let mut answer = Vec::new();
     let handed = conn.slot.as_ref().and_then(|slot| slot.lock().unwrap().asked.clone());
     let head_method = handed.as_ref().map_or_else(|| req.starts_with(b"HEAD "), |h| h.head_method);
-    bytes[2] = handed.map_or(0, |h| h.length as u64) + send_with(s, req, file, send).await?;
+    bytes[2] += handed.map_or(0, |h| h.length as u64) + send_with(s, req, file, send).await?;
     let mut cut = false;
     if let Some(u) = unread {
         let answered = match s { Stream::Tcp(tcp) => std::os::fd::AsFd::as_fd(tcp).try_clone_to_owned().ok().and_then(|fd| TcpStream::from_std(fd.into()).ok()), _ => None };
@@ -5664,6 +5670,7 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
                     let (left, action) = timer();
                     if conn.slot.is_none() || left.is_some_and(|t| t.is_zero()) { break Err(action) }
                 } } => match n.map_err(TimedOut)? {
+                    Ok(0) if conn.slot.as_ref().is_some_and(|slot| slot.lock().unwrap().unreadable) => return Err(Other(String::new())),
                     Ok(0) => return Err(Closed(format!("{PREMATURE} while {READING_HEAD}"))),
                     Ok(_) => {}
                     Err(e) => return Err(Closed(format!("{} while {READING_HEAD}", read_failed("recv", &e)))),

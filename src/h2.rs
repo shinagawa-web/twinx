@@ -45,6 +45,7 @@ const MAX_WINDOW: i64 = (1 << 31) - 1;
 const PREREAD: i64 = 65536;
 const CONCURRENT: usize = 128;
 const WAITING: usize = 65536;
+const FRAME: usize = 16384;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(60);
 const TABLE_SIZE: usize = 4096;
 const UNREAD_ALLOWANCE: u64 = 1 << 20;
@@ -1084,7 +1085,7 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
 pub enum End { Whole, #[default] Closed, Failed }
 
 #[derive(Debug, Default)]
-pub struct Ending { pub asked: Option<Arc<AskedUp>>, pub hand: bool, pub answered: Option<AnsweredUp>, pub end: End, pub why: String, pub trailers: Vec<(String, String)>, pub bodiless: bool, pub ended: Arc<tokio::sync::Notify>, conn: Option<Conn>, home: Option<Home>, pub sent: Option<std::time::Instant>, pub moved: Option<std::time::Instant>, pub heard: Option<std::time::Instant> }
+pub struct Ending { pub asked: Option<Arc<AskedUp>>, pub hand: bool, pub answered: Option<AnsweredUp>, pub end: End, pub why: String, pub trailers: Vec<(String, String)>, pub bodiless: bool, pub unreadable: bool, pub ended: Arc<tokio::sync::Notify>, conn: Option<Conn>, home: Option<Home>, pub sent: Option<std::time::Instant>, pub moved: Option<std::time::Instant>, pub heard: Option<std::time::Instant> }
 
 type Home = (Arc<Upstream>, crate::upstream::Addr, usize, Option<Duration>);
 
@@ -1133,7 +1134,7 @@ pub async fn upstream(mut conn: Conn, mut pipe: tokio::io::DuplexStream, scheme:
     let mut talk = Talk::new(kept, (block, head_method), (buf, framing), head_size, slot);
     let (up, mut deaf, mut rest) = (&mut conn.stream, false, None);
     loop {
-        talk.frames();
+        talk.frames(false);
         let (frames, had) = (std::mem::take(&mut talk.out), talk.buf.len());
         if !frames.is_empty() && !deaf {
             tokio::select! {
@@ -1171,7 +1172,7 @@ enum Heard { Part, Whole, Failed }
 struct Talk {
     slot: Slot, hand: bool, id: u32, head_size: usize,
     window: i64, initial: i64, recv: i64, skipped: u64, stream_window: i64, stream_recv: i64, data_sent: u64,
-    out: Vec<u8>, got: Vec<u8>, buf: Vec<u8>, pending: Vec<u8>, body: Body, finished: bool, ended: bool,
+    out: Vec<u8>, got: Vec<u8>, buf: Vec<u8>, pending: Vec<u8>, body: Body, file: Option<(Arc<std::fs::File>, u64)>, finished: bool, ended: bool,
     table: Table, answer: Option<(u8, Vec<u8>)>, headed: bool, hinted: bool, size: usize,
     head_method: bool, no_body: bool, bodiless: bool, keep: bool, left: Option<u64>,
 }
@@ -1192,7 +1193,7 @@ impl Talk {
         Talk {
             slot, hand, id, head_size,
             window, initial, recv, skipped, stream_window: initial, stream_recv: MAX_WINDOW, data_sent: 0,
-            out, got: Vec::new(), buf, pending: Vec::new(), body, finished: ended, ended,
+            out, got: Vec::new(), buf, pending: Vec::new(), body, file: None, finished: ended, ended,
             table: Table { entries: VecDeque::new(), size: 0, used: 0, limit: 0 }, answer: None, headed: false, hinted: false, size: 0,
             head_method, no_body: head_method, bodiless: false, keep: true, left: None,
         }
@@ -1228,11 +1229,46 @@ impl Talk {
         }
     }
 
-    fn frames(&mut self) {
+    fn room(&self) -> u64 { self.window.min(self.stream_window).max(0) as u64 }
+
+    fn goes(&self) -> bool { self.file.is_some() && !self.ended && self.room() > 0 }
+
+    fn frame_of_file(&mut self, deaf: bool) {
+        let room = self.room();
+        let (Some((file, at)), Body::Length(left)) = (&mut self.file, &mut self.body) else { return };
+        let n = (*left).min(room).min(if deaf { u64::MAX } else { FRAME as u64 });
+        if self.ended || n == 0 { return }
+        if !deaf {
+            let from = self.out.len() + 9;
+            self.out.reserve(9 + n as usize);
+            self.out.extend_from_slice(&(n as u32).to_be_bytes()[1..]);
+            self.out.extend_from_slice(&[DATA, if n == *left { END_STREAM } else { 0 }]);
+            self.out.extend_from_slice(&self.id.to_be_bytes());
+            self.out.resize(from + n as usize, 0);
+            if std::os::unix::fs::FileExt::read_exact_at(&**file, &mut self.out[from..], *at).is_err() {
+                self.slot.lock().unwrap().unreadable = true;
+                self.out.truncate(from - 9);
+                return
+            }
+        }
+        (*at, *left, self.window, self.stream_window, self.data_sent) = (*at + n, *left - n, self.window - n as i64, self.stream_window - n as i64, self.data_sent + 9 + n);
+        self.ended = *left == 0;
+        self.finished = self.ended;
+    }
+
+    fn frames(&mut self, deaf: bool) {
+        if self.file.is_some() { return if deaf || self.out.len() < FRAME { self.frame_of_file(deaf) } }
         let Talk { id, window, stream_window, data_sent, out, buf, pending, body, finished, ended, .. } = self;
         let id = *id;
         if *finished { buf.clear(); }
-        *finished |= body.take(buf, pending);
+        match body {
+            Body::Length(left) if !*finished && pending.is_empty() && buf.len() as u64 <= *left => {
+                std::mem::swap(buf, pending);
+                *left -= pending.len() as u64;
+                *finished = *left == 0;
+            }
+            _ => *finished |= body.take(buf, pending),
+        }
         let can = pending.len().min((*window).min(*stream_window).max(0) as usize);
         out.reserve(can + can.div_ceil(16384) * 9);
         let mut at = 0;
@@ -1390,6 +1426,11 @@ impl Polled {
         Polled(Some(Box::new(Polling { conn: Some(conn), talk, at: 0, deaf: false, given: Vec::new(), taken: 0 })))
     }
 
+    pub fn with_file(mut self, file: Arc<std::fs::File>) -> Polled {
+        if let Some(p) = &mut self.0 { p.talk.file = Some((file, 0)); }
+        self
+    }
+
     pub fn poll_read(&mut self, cx: &mut Context, out: &mut ReadBuf) -> Poll<std::io::Result<()>> {
         self.0.as_mut().map_or(Poll::Ready(()), |p| p.poll_read(cx, out)).map(Ok)
     }
@@ -1447,22 +1488,29 @@ impl Polling {
             }
             self.talk.moved();
         }
+        if !matches!(ready!(Pin::new(&mut conn.stream).poll_flush(cx)), Ok(())) { return Poll::Ready(false) }
         self.talk.out.clear();
         self.at = 0;
         Poll::Ready(true)
     }
 
     fn poll_turn(&mut self, cx: &mut Context) -> Poll<()> {
-        self.talk.frames();
-        if !self.deaf && !self.talk.out.is_empty() && !ready!(self.poll_sent(cx)) {
-            self.deaf = true;
-            self.talk.moved();
-        }
-        if self.deaf { self.talk.out.clear(); self.at = 0; }
-        self.talk.sent();
-        let Some(conn) = &mut self.conn else { return Poll::Ready(()) };
-        self.talk.got.reserve(4096);
-        let n = ready!(std::pin::pin!(conn.stream.read_buf(&mut self.talk.got)).poll(cx)).unwrap_or(0);
+        let n = loop {
+            self.talk.frames(self.deaf);
+            if self.talk.file.is_some() && self.talk.slot.lock().unwrap().unreadable { self.conn = None; }
+            let sent = if self.deaf || self.talk.out.is_empty() { Poll::Ready(true) } else { self.poll_sent(cx) };
+            if sent == Poll::Ready(false) {
+                self.deaf = true;
+                self.talk.moved();
+            }
+            if self.deaf { self.talk.out.clear(); self.at = 0; }
+            if sent.is_ready() { self.talk.sent(); } else if self.talk.out.len() > WAITING { return Poll::Pending }
+            let Some(conn) = &mut self.conn else { return Poll::Ready(()) };
+            self.talk.got.reserve(4096);
+            let read = std::pin::pin!(conn.stream.read_buf(&mut self.talk.got)).poll(cx);
+            if read.is_pending() && sent.is_ready() && self.talk.goes() { continue }
+            break ready!(read).unwrap_or(0)
+        };
         if n == 0 {
             self.given.extend_from_slice(self.talk.cut_short().unwrap_or_default());
             self.conn = None;
@@ -1477,11 +1525,7 @@ impl Polling {
 
     fn settle(&mut self, cx: &mut Context) {
         let Some(session) = self.talk.over(self.deaf) else { return };
-        if !self.talk.out.is_empty() {
-            if self.poll_sent(cx) != Poll::Ready(true) { return }
-            let flushed = self.conn.as_mut().map(|c| Pin::new(&mut c.stream).poll_flush(cx));
-            if !matches!(flushed, Some(Poll::Ready(Ok(())))) { return }
-        }
+        if !self.talk.out.is_empty() && self.poll_sent(cx) != Poll::Ready(true) { return }
         if let Some(conn) = self.conn.take() { self.talk.release(conn, session); }
     }
 }
@@ -1976,6 +2020,7 @@ mod tests {
         requests.push(("", b"GET /ok HTTP/1.1\r\nHost: a\r\nConnection: close\r\nX-Raw: \xff\r\n\r\n".to_vec()));
         requests.push(("", b"POST /many HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 5\r\n\r\nHEAD ".to_vec()));
         for buffered in ["", "proxy_request_buffering off;"] { requests.push((buffered, b"POST /many HTTP/1.1\r\nHost: a\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n".to_vec())); }
+        requests.push(("client_body_in_file_only clean;", [&b"POST /many HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 40000\r\n\r\n"[..], &[b'x'; 40000]].concat()));
         let run = |text: bool| {
             AS_TEXT.set(text);
             let dir = std::env::temp_dir().join(format!("twinx-h2-up-{}-{text}", std::process::id()));
@@ -2600,6 +2645,66 @@ mod tests {
                 let fields = t.decode(&got[at + 9..at + 9 + len], len, (100, 100)).unwrap();
                 let text: Vec<_> = fields.iter().map(|(n, v)| format!("{}: {}", String::from_utf8_lossy(n), String::from_utf8_lossy(v))).collect();
                 assert!(text.contains(&want.to_string()) && text.contains(&"transfer-encoding: chunked".to_string()) && text.contains(&"te: trailers".to_string()), "{text:?}");
+            });
+        }
+    }
+
+    #[test]
+    fn a_body_in_a_file_goes_as_the_windows_let() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!("twinx-h2-file-{}", std::process::id()));
+        let body: Vec<u8> = (0..200_000u32).map(|n| (n % 251) as u8).collect();
+        std::fs::File::create(&path).unwrap().write_all(&body).unwrap();
+        let file = Arc::new(std::fs::File::open(&path).unwrap());
+        std::fs::remove_file(&path).unwrap();
+        let answer = [framed(HEADERS, END_HEADERS, 1, &header_block(200, &[], false)), framed(DATA, END_STREAM, 1, b"ok")].concat();
+        let asked = |up: tokio::io::DuplexStream, slot: &Slot, length: u64| Stream::Http2(Polled::new(Conn::new(Stream::Pipe(up.into()), Instant::now()), &asks("POST"), 4096, slot.clone(), Framing { length, ..GET }).with_file(file.clone()));
+        for (room, step) in [(1 << 20, 65535), (100, 30_000), (20_000, 1000)] {
+            crate::stream::block_on(async {
+                let ((up, mut server), slot) = (tokio::io::duplex(room), Slot::default());
+                let mut s = asked(up, &slot, 200_000);
+                let serve = async {
+                    let (mut got, mut at, mut came, mut open) = (Vec::new(), PREFACE.len(), Vec::new(), 65535);
+                    loop {
+                        assert!(server.read_buf(&mut got).await.unwrap() > 0);
+                        while let Some(&[a, b, c, kind, flags, ..]) = got.get(at..at + 9) {
+                            let len = u32::from_be_bytes([0, a, b, c]) as usize;
+                            if got.len() < at + 9 + len { break }
+                            if kind == DATA { came.extend_from_slice(&got[at + 9..at + 9 + len]); }
+                            at += 9 + len;
+                            assert!(len <= 16384 && came.len() <= open);
+                            if kind == DATA && flags == END_STREAM { server.write_all(&answer).await.unwrap(); return (came, server) }
+                        }
+                        if came.len() == open {
+                            open += step;
+                            for sid in [0, 1] { server.write_all(&framed(WINDOW_UPDATE, 0, sid, &(step as u32).to_be_bytes())).await.unwrap(); }
+                        }
+                    }
+                };
+                let mut answered = Vec::new();
+                let ((came, _server), read) = within(Some(Duration::from_secs(5)), async { tokio::join!(serve, s.read_to_end(&mut answered)) }).await.expect("it stands still");
+                read.unwrap();
+                assert!(came == body && answered.ends_with(b"\r\n\r\nok"), "{room} {step}");
+                let ending = slot.lock().unwrap();
+                assert!(ending.end == End::Whole && ending.conn.is_some() && ending.sent.is_some());
+            });
+        }
+        for (closes, length, want) in [(false, 200_000, true), (true, 200_000, true), (false, 200_001, false)] {
+            crate::stream::block_on(async {
+                let ((up, mut server), slot) = (tokio::io::duplex(1 << 10), Slot::default());
+                let mut s = asked(up, &slot, length);
+                let (mut answered, mut _held) = (Vec::new(), None);
+                if want {
+                    server.write_all(&answer).await.unwrap();
+                    if !closes { _held = Some(server); }
+                } else {
+                    let raised = [framed(SETTINGS, 0, 0, &[0, 4, 0, 16, 0, 0]), framed(WINDOW_UPDATE, 0, 0, &(1u32 << 20).to_be_bytes())].concat();
+                    server.write_all(&raised).await.unwrap();
+                    crate::clock::spawn_local(async move { let _ = tokio::io::copy(&mut server, &mut tokio::io::sink()).await; });
+                }
+                within(Some(Duration::from_secs(5)), s.read_to_end(&mut answered)).await.expect("it stands still").unwrap();
+                let ending = slot.lock().unwrap();
+                assert_eq!((answered.ends_with(b"ok"), ending.unreadable, ending.conn.is_some()), (want, !want, false), "{closes} {length}");
             });
         }
     }
