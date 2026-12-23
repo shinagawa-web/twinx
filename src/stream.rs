@@ -18,7 +18,10 @@ pub enum Stream {
 }
 
 #[derive(Debug)]
-pub struct Pipe { pub end: tokio::io::DuplexStream, pub reader: Option<Box<tokio::sync::watch::Receiver<()>>>, pub failed: Option<Failed>, pub handing: Option<Box<Handing>> }
+pub struct Pipe { pub end: tokio::io::DuplexStream, pub reader: Option<Box<Reader>>, pub failed: Option<Failed> }
+
+#[derive(Debug)]
+pub struct Reader { pub gone: tokio::sync::watch::Receiver<()>, pub handing: Option<Handing> }
 
 #[derive(Debug)]
 pub struct Handing { pub to: tokio::sync::oneshot::Sender<crate::h2::Answered>, pub head: Option<(crate::h2::Answered, usize)> }
@@ -27,7 +30,7 @@ pub type Failed = std::sync::Arc<std::sync::OnceLock<(Option<i32>, std::io::Erro
 
 impl From<tokio::io::DuplexStream> for Pipe {
     fn from(end: tokio::io::DuplexStream) -> Pipe {
-        Pipe { end, reader: None, failed: None, handing: None }
+        Pipe { end, reader: None, failed: None }
     }
 }
 
@@ -46,7 +49,7 @@ impl Pipe {
     }
 
     fn poll_hand(&mut self, cx: &mut Context, bufs: &[IoSlice]) -> Option<Poll<std::io::Result<usize>>> {
-        let left = &mut self.handing.as_mut()?.head.as_mut()?.1;
+        let left = &mut self.reader.as_mut()?.handing.as_mut()?.head.as_mut()?.1;
         let mut rest = [IoSlice::new(&[]); 8];
         let count = bufs.len().min(rest.len());
         rest[..count].copy_from_slice(&bufs[..count]);
@@ -59,14 +62,14 @@ impl Pipe {
             other => return Some(other),
         };
         *left -= taken;
-        if *left == 0 && let Some(Handing { to, head: Some((head, _)) }) = self.handing.take().map(|h| *h) { let _ = to.send(head); }
+        if *left == 0 && let Some(Handing { to, head: Some((head, _)) }) = self.reader.as_mut()?.handing.take() { let _ = to.send(head); }
         Some(Poll::Ready(Ok(taken + wrote)))
     }
 }
 
 impl Stream {
-    pub fn handing(&mut self) -> Option<&mut Option<Box<Handing>>> {
-        match self { Stream::Pipe(p) if p.handing.is_some() => Some(&mut p.handing), _ => None }
+    pub fn handing(&mut self) -> Option<&mut Option<Handing>> {
+        match self { Stream::Pipe(p) => p.reader.as_mut().map(|r| &mut r.handing).filter(|h| h.is_some()), _ => None }
     }
 
     pub fn tcp(&self) -> Option<&TcpStream> {
@@ -323,7 +326,7 @@ impl AsyncRead for Writing<'_, '_> {
 impl Writing<'_, '_> {
     pub async fn gone(&self) {
         use std::os::fd::AsRawFd;
-        let reader = match &**self.0.borrow() { Stream::Pipe(pipe) => pipe.reader.clone(), _ => None };
+        let reader = match &**self.0.borrow() { Stream::Pipe(pipe) => pipe.reader.as_ref().map(|r| Box::new(r.gone.clone())), _ => None };
         if let Some(mut reader) = reader { while reader.changed().await.is_ok() {} return }
         loop {
             let readable = |cx: &mut Context| self.0.borrow().tcp().map_or(Poll::Pending, |tcp| tcp.poll_read_ready(cx));
@@ -354,7 +357,7 @@ pub async fn closed(tcp: &TcpStream) {
 
 pub async fn gone(client: &Stream) {
     match client {
-        Stream::Pipe(pipe) => match pipe.reader.clone() {
+        Stream::Pipe(pipe) => match pipe.reader.as_ref().map(|r| Box::new(r.gone.clone())) {
             Some(mut reader) => Box::pin(async move { while reader.changed().await.is_ok() {} }).await,
             None => std::future::pending().await,
         },
