@@ -82,11 +82,15 @@ pub async fn read(stream: &mut TcpStream) -> Result<Proxied, String> {
     }
 }
 
-pub async fn read_ahead(stream: &mut TcpStream, size: usize) -> Result<(Proxied, Vec<u8>), String> {
+pub async fn read_ahead(stream: &mut TcpStream, size: usize, mut at_once: bool) -> Result<(Proxied, Vec<u8>), String> {
     let mut buf = Vec::new();
     loop {
-        stream.readable().await.map_err(|_| String::new())?;
-        if crate::stream::read_more(stream, &mut buf, size.max(1)).await.map_err(|_| String::new())? == 0 { return Err(String::new()) }
+        let first = if std::mem::take(&mut at_once) { crate::stream::read_first(stream, &mut buf, size).await } else { None };
+        let read = if let Some(n) = first { n } else {
+            stream.readable().await.map_err(|_| String::new())?;
+            crate::stream::read_more(stream, &mut buf, size.max(1)).await.map_err(|_| String::new())?
+        };
+        if read == 0 { return Err(String::new()) }
         if let Some(end) = end(&buf) {
             let proxied = whole(&buf[..end])?;
             buf.drain(..end);
@@ -183,7 +187,7 @@ mod tests {
         };
         let read = async {
             let (got, mut rest) = match ahead {
-                Some(size) => match read_ahead(&mut server, size).await { Ok((p, rest)) => (Ok(p), rest), Err(e) => return (Err(e), Vec::new()) },
+                Some(size) => match read_ahead(&mut server, size, true).await { Ok((p, rest)) => (Ok(p), rest), Err(e) => return (Err(e), Vec::new()) },
                 None => (read(&mut server).await, Vec::new()),
             };
             assert!(rest.len() <= ahead.unwrap_or(0));

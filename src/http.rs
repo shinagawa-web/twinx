@@ -37,7 +37,7 @@ use crate::shm::{Counted, Phase, Stat};
 use crate::upstream::{Addr, Conn, Held, Peer, Upstream};
 use crate::vars::{Field, Request, Sent, Text};
 use crate::spool::{Spool, open_new};
-use crate::stream::{Flush, Pipe, Stream, Writing, at_once, buffer, read_into, read_more, read_until, recycle, unless_closed, within, write_all};
+use crate::stream::{Flush, Pipe, Stream, Writing, at_once, buffer, read_into, read_more, read_until, read_first, recycle, unless_closed, within, write_all};
 
 pub const NAME: &str = concat!("twinx/", env!("CARGO_PKG_VERSION"));
 
@@ -547,7 +547,7 @@ fn serving(config: Arc<Config>, stream: TcpStream, tls: bool, (addr, local, peer
         let proxied = if config.servers.iter().any(|s| s.proxy_protocol.contains(&addr)) {
             let begun = Instant::now();
             let level = &default_server(&config, addr).level;
-            let read = async { if tls { crate::proxy_protocol::read(&mut stream).await.map(|p| (p, Vec::new())) } else { crate::proxy_protocol::read_ahead(&mut stream, level.header_buffer).await } };
+            let read = async { if tls { crate::proxy_protocol::read(&mut stream).await.map(|p| (p, Vec::new())) } else { crate::proxy_protocol::read_ahead(&mut stream, level.header_buffer, !level.client_header_timeout.is_zero()).await } };
             let read = tokio::time::timeout(level.client_header_timeout, read).await.map_err(|_| String::new()).and_then(|r| r);
             match read {
                 Ok((p, rest)) => { ahead = rest; Some(crate::proxy_protocol::keep(peer.1, p, begun)) }
@@ -830,7 +830,11 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
             let wait = wait.map(|w| w.saturating_sub(held.unwrap_or_default()));
             let pipe = matches!(stream, Stream::Pipe(_));
             let head_by = (!pipe && !(first && requests > 1)).then(|| (if requests == 1 { head_from(config, listen, peer.1, connected) } else { started.instant() }).checked_add(header_timeout(config, listen, ssl.as_deref(), default, requests))).flatten();
-            let got = if let Some(n) = early { n } else {
+            let at_once = match &stream {
+                Stream::Tcp(tcp) if first && requests == 1 && !to_https && ssl.is_none() && head_by.is_none_or(|d| crate::clock::coarse() < d) => read_first(tcp, &mut buf, max).await,
+                _ => None,
+            };
+            let got = if let Some(n) = early.or(at_once) { n } else {
                 let counted = first && !matches!(stream, Stream::Pipe(_));
                 let place = if counted { SEAT.try_with(|s| s.0.clone()).ok() } else { None };
                 let mut waiting = None;
@@ -3699,7 +3703,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         trailers = if chunked && !cut && slices.is_none() { ending(&resp, &mut tail) } else { Vec::new() };
         (bytes, body) = (out.len() + body_len + tail.len(), body_len + if cut { out.len() - head_len + tail.len() } else { 0 });
         let mut pace = pace;
-        written = send_watched(stream, &[&out, &resp.bytes()[..body_len], &tail], &mut pace, send_timeout(level)).await;
+        written = send_first(stream, [&out, &resp.bytes()[..body_len], &tail], &mut pace, (send_timeout(level), r.requests == 1)).await;
         data = body_len;
         if let Some(s) = slices.filter(|_| written) {
             let (window, coded) = (s.window.1 - s.window.0, !s.coders.is_empty());
@@ -4304,6 +4308,24 @@ async fn send_watched<const N: usize>(stream: &mut Stream, parts: &[&[u8]; N], p
     let client = RefCell::new(stream);
     let (mut to, watched) = (Writing(&client), Writing(&client));
     tokio::select! { biased; sent = send_from(&mut to, parts, pace.sent - start, pace, time) => sent, () = watched.gone() => false }
+}
+
+async fn send_first<const N: usize>(stream: &mut Stream, mut parts: [&[u8]; N], pace: &mut Pace, (time, first): (Option<Duration>, bool)) -> bool {
+    if first && pace.rate == 0 && let Stream::Tcp(tcp) = stream {
+        match socket2::SockRef::from(&*tcp).send_vectored(&parts.map(std::io::IoSlice::new)) {
+            Ok(mut n) => {
+                pace.wrote(n);
+                for p in &mut parts {
+                    let taken = n.min(p.len());
+                    (*p, n) = (&p[taken..], n - taken);
+                }
+                if parts.iter().all(|p| p.is_empty()) { return true }
+            }
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => {}
+            Err(_) => return false,
+        }
+    }
+    send_watched(stream, &parts, pace, time).await
 }
 
 async fn send_now<const N: usize>(stream: &mut Stream, parts: &[&[u8]; N], pace: &mut Pace) -> Option<bool> {

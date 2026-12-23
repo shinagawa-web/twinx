@@ -346,6 +346,28 @@ pub async fn read_until<S: AsyncRead + Unpin>(s: &mut S, buf: &mut Vec<u8>, max:
     reset_until(timer, deadline, lend(s, buf, max.max(1))).await.and_then(Result::ok).unwrap_or(0)
 }
 
+pub async fn read_first(tcp: &TcpStream, buf: &mut Vec<u8>, max: usize) -> Option<usize> {
+    let (at, room) = (buf.len(), max.clamp(1, 4096));
+    if buf.capacity() == 0 { *buf = buffer(); }
+    buf.resize(at + room, 0);
+    let got = loop {
+        match std::io::Read::read(&mut &*socket2::SockRef::from(tcp), &mut buf[at..]) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            got => break got,
+        }
+    };
+    buf.truncate(at + got.as_ref().map_or(0, |n| *n));
+    if buf.is_empty() { recycle(std::mem::take(buf)); }
+    match got {
+        Ok(n) => {
+            if n == room { let _ = std::future::poll_fn(|cx| tcp.poll_write_ready(cx)).await; }
+            Some(n)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => None,
+        Err(_) => Some(0),
+    }
+}
+
 pub fn read_ready<S: AsyncRead + Unpin>(s: &mut S, buf: &mut Vec<u8>, max: usize) -> usize {
     match std::pin::pin!(lend(s, buf, max.max(1))).poll(&mut Context::from_waker(std::task::Waker::noop())) {
         Poll::Ready(Ok(n)) => n,
@@ -766,6 +788,24 @@ mod tests {
                 assert!(read.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
             }
             assert_eq!(tokio::time::timeout(Duration::from_secs(5), read_until(&mut s, &mut buf, 1, &mut timer, || Some(by))).await, Ok(0));
+        });
+    }
+
+    #[test]
+    fn read_first_takes_what_is_there_and_leaves_the_rest_known_to_the_loop() {
+        block_on(async {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut other = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let accepted = listener.accept().unwrap().0;
+            accepted.set_nonblocking(true).unwrap();
+            let s = TcpStream::from_std(accepted).unwrap();
+            let mut buf = Vec::new();
+            assert_eq!(read_first(&s, &mut buf, 4).await, None);
+            assert!(buf.is_empty());
+            std::io::Write::write_all(&mut other, b"GET /").unwrap();
+            assert_eq!(read_first(&s, &mut buf, 4).await, Some(4));
+            assert!(Stream::Tcp(s).waiting());
+            assert_eq!(buf, b"GET ");
         });
     }
 
