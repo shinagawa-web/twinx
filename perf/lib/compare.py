@@ -1,12 +1,11 @@
 """Summarizes one run's measurements in Markdown.
 
-    python3 perf/lib/compare.py perf/results/aarch64/v0.4.0.json [--nginx perf/results/aarch64/nginx.json] [--limit 60000]
+    python3 perf/lib/compare.py perf/results/aarch64/v0.4.0.json [--limit 60000]
 
 It starts with the scenarios with errors, then in how many scenarios twinx is better, the same
 or worse in each of MEASURES, the scenarios furthest from nginx in each, and a table a group
-with all of them for each scenario. Each cell holds nginx / twinx: from the same run, or, where the run
-measured twinx alone, nginx's from --nginx (perf/lib/keep.py). Results recorded with the
-twinx before beside them have it too; it is left out. With --limit, whole tables are left out,
+with all of them for each scenario. Each cell holds nginx / twinx, from
+the same run; the errors have the base between them, if there was one. With --limit, whole tables are left out,
 the folded ones first, until the summary has no more characters than that, and it names them.
 
 Where the run measured another twinx too, the base, what changed from it comes before the
@@ -51,18 +50,15 @@ def share(s, part, whole):
 def error_count(server):
     keys = ("socket_errors", "bad_status")
     if "error_sums" in server:
-        return sum(server["error_sums"][k] for k in keys), True
-    if server.get("runs"):
-        return sum(r.get(k) or 0 for r in server["runs"] for k in keys), True
-    return sum(server["median"].get(k) or 0 for k in keys), False
+        return sum(server["error_sums"][k] for k in keys)
+    return sum(r.get(k) or 0 for r in server["runs"] for k in keys)
 
 
-def errors(s):
+def errors(s, names):
     cells = []
-    for n in NAMES:
+    for n in names:
         server = s["servers"][n]
-        count, summed = error_count(server)
-        cells.append((fmt(count) + ("" if summed else " (median)") if server["median"] else "–")
+        cells.append((fmt(error_count(server)) if server["median"] else "–")
                      + (" (died)" if server["median"].get("died") else ""))
     return " / ".join(cells)
 
@@ -161,7 +157,7 @@ def base_counts(results, noise):
 
 
 def has_errors(s, names=NAMES):
-    return any(error_count(s["servers"][n])[0] or median(s, n).get("died") for n in names if n in s["servers"])
+    return any(error_count(s["servers"][n]) or median(s, n).get("died") for n in names if n in s["servers"])
 
 
 def cell(s, key, digits):
@@ -224,20 +220,12 @@ def fit(parts, limit, last=()):
     return text()
 
 
-def main(path, kept_path=None, limit=None, noise_path=None):
+def main(path, limit=None, noise_path=None):
     now = json.load(open(path))
-    kept = json.load(open(kept_path)) if kept_path else {"scenarios": {}}
-    taken = 0
-    for s in now["scenarios"]:
-        if "nginx" not in s["servers"]:
-            k = kept["scenarios"].get(s["name"])
-            if not k:
-                raise SystemExit(f"nginx was not measured in {s['name']}, and --nginx does not have it")
-            s["servers"] = {"nginx": k["nginx"], **s["servers"]}
-            taken += 1
     labels = now.get("labels", {})
     has_base = any("base" in s["servers"] for s in now["scenarios"])
     measured = ("nginx", "base", "twinx") if has_base else NAMES
+    called = {n: labels.get(n, n) + (" (base)" if n == "base" else "") for n in measured}
     order = " / ".join(labels.get(n, n) for n in NAMES)
     m = now["machine"]
     load = [s for s in now["scenarios"] if s["kind"] == "load"]
@@ -260,16 +248,15 @@ def main(path, kept_path=None, limit=None, noise_path=None):
         + (" (a CPU for each worker in the scenarios with more, and the load on the others)" if any(s.get("workers") for s in now["scenarios"]) else "") + ", "
         f"load on {m['load_cpus']}; median of {now['rounds']} rounds of {now['seconds']} s unless a scenario says otherwise. "
         f"Each cell is {order}"
-        + (f"; in {taken} of the {len(now['scenarios'])} scenarios, nginx's are those kept from {kept['tag']} "
-           f"({kept['date']}), on another runner" if taken else "") + ".\n")
-    failed = [(s["name"], labels.get(n, n), e) for s in now["scenarios"] for n in measured
+        + (f"; {called['base']} was measured in the same rounds" if has_base else "") + ".\n")
+    failed = [(s["name"], called[n], e) for s in now["scenarios"] for n in measured
               for e in median(s, n).get("errors", [])]
     trouble = [f"{n}: {len(now['panics'][n])} panics, {now['restarts'][n]} restarts"
                for n in measured if now["panics"].get(n) or now["restarts"].get(n)]
     put(("Trouble: " + "; ".join(trouble)) if trouble else "No panics, no restarts.")
     put()
 
-    missing = [(s["name"], labels.get(n, n), s["servers"][n]["not_measured"])
+    missing = [(s["name"], called[n], s["servers"][n]["not_measured"])
                for s in now["scenarios"] for n in measured if "not_measured" in s["servers"].get(n, {})]
     if failed:
         part("Rounds that gave no result")
@@ -281,12 +268,11 @@ def main(path, kept_path=None, limit=None, noise_path=None):
                   [[a, b, " ".join(why.split()).replace("|", "\\|")] for a, b, why in missing])
 
     part("Errors")
-    wrong = [s for s in now["scenarios"] if has_errors(s)]
+    wrong = [s for s in now["scenarios"] if has_errors(s, measured)]
     if wrong:
         put("Socket errors and answers with a wrong status, added up over the rounds of each scenario"
-            + ("; (median) marks nginx's kept from a run that recorded only the median of the rounds" if taken and
-               any(not error_count(s["servers"]["nginx"])[1] for s in wrong) else "") + ".\n")
-        put_table(["Scenario", "errors"], [[s["name"], errors(s)] for s in wrong])
+            + (", of " + " / ".join(called.values()) if has_base else "") + ".\n")
+        put_table(["Scenario", "errors"], [[s["name"], errors(s, measured)] for s in wrong])
     else:
         put("No errors in any scenario.\n")
 
@@ -412,10 +398,9 @@ def main(path, kept_path=None, limit=None, noise_path=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("results")
-    parser.add_argument("--nginx", help="nginx's kept measurements, for the scenarios the run measured twinx alone in")
     parser.add_argument("--limit", type=int, help="the most characters the summary may have")
     parser.add_argument("--noise", help="the noise of each scenario, for the change from the base")
     args = parser.parse_args()
     if args.noise and not Path(args.noise).exists():
         parser.error(f"there is no {args.noise}")
-    main(args.results, args.nginx, args.limit, args.noise)
+    main(args.results, args.limit, args.noise)

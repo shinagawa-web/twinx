@@ -12,8 +12,11 @@ on:
       ref:
         description: Or a twinx commit or branch, such as main
         required: false
+      base:
+        description: A second twinx, a tag, commit or branch, to measure in the same rounds; nothing is recorded then
+        required: false
       scenarios:
-        description: Names of scenarios of perf/lib/scenarios/, separated by commas, or all (a tag only, and the default for one)
+        description: Names of scenarios of perf/lib/scenarios/, separated by commas, or all (a tag, or with a base; the default for a tag)
         required: false
       profile:
         description: Profile twinx's CPU in each scenario named, in a round of its own after the measurements
@@ -47,6 +50,7 @@ jobs:
       profile: ${{ steps.what.outputs.profile }}
       pr: ${{ inputs.pr }}
       ref: ${{ inputs.ref }}
+      base: ${{ inputs.base }}
       cpu: ${{ github.event_name != 'pull_request' && '0xd84' || '' }}
     steps:
       - uses: actions/checkout@v7
@@ -60,6 +64,7 @@ jobs:
           TAG: ${{ inputs.tag }}
           PR: ${{ inputs.pr }}
           REF: ${{ inputs.ref }}
+          BASE: ${{ inputs.base }}
           SCENARIOS: ${{ inputs.scenarios }}
           PROFILE: ${{ inputs.profile }}
         run: |
@@ -76,7 +81,7 @@ jobs:
             echo 'groups=["http"]' >> "$GITHUB_OUTPUT"
             echo 'only=^return, 64 connections$' >> "$GITHUB_OUTPUT"
           elif [ "$SCENARIOS" = all ] || [ -z "$SCENARIOS$PR$REF" ]; then
-            [ -z "$PR$REF" ] || { echo "all is taken only with a tag; name the scenarios"; exit 2; }
+            [ -z "$PR$REF" ] || [ -n "$BASE" ] || { echo "all is taken only with a tag or a base; name the scenarios"; exit 2; }
             groups=$(PYTHONPATH=perf/lib python3 -c 'import json, scenarios; print(json.dumps(scenarios.GROUPS))')
             echo "groups=$groups" >> "$GITHUB_OUTPUT"
             echo 'all=true' >> "$GITHUB_OUTPUT"
@@ -130,7 +135,6 @@ jobs:
       TAG: ${{ needs.what.outputs.tag }}
       PR: ${{ inputs.pr }}
       REF: ${{ inputs.ref }}
-      ALL: ${{ needs.what.outputs.all }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -156,8 +160,7 @@ jobs:
           name=${TAG:-pr-$PR}; [ -z "$REF" ] || name=ref-${REF//\//-}
           mkdir -p merged/aarch64
           python3 perf/lib/merge.py "merged/aarch64/$name.json" parts/*.json
-          [ -z "$ALL" ] || python3 perf/lib/keep.py "merged/aarch64/$name.json" merged/aarch64/nginx.json
-          python3 perf/lib/compare.py "merged/aarch64/$name.json" --nginx perf/results/aarch64/nginx.json >> "$GITHUB_STEP_SUMMARY"
+          python3 perf/lib/compare.py "merged/aarch64/$name.json" >> "$GITHUB_STEP_SUMMARY"
           if [ -d parts/profile ]; then
             cp -r parts/profile merged/aarch64/
             for f in parts/profile/*.txt; do
@@ -174,7 +177,7 @@ jobs:
 
   record:
     needs: [what, merge]
-    if: github.event_name == 'workflow_dispatch' && inputs.tag != '' && needs.what.outputs.all == 'true'
+    if: github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.base == '' && needs.what.outputs.all == 'true'
     runs-on: ubuntu-24.04
     concurrency: perf-record
     permissions:

@@ -1,18 +1,17 @@
-"""Measures nginx and twinx under the same load, in one container.
+"""Measures nginx, twinx and, with --base, a second twinx under the same load, in one container.
 
     python3 /perf/bench.py --twinx /twinx/twinx --tag v0.4.0 --out /results/v0.4.0.json [--group tls] [--scenario <name>]... [--quick]
-        [--kept-nginx /kept/nginx.json] [--profile]
+        [--base /twinx/base --base-label <text>] [--profile]
 
 The servers run the same configuration, pinned to the machine's first CPU, or to as many as
 the scenario has workers; wrk, the slow clients and the upstreams run on the others.
 Each scenario in scenarios.py is there for one feature. Its servers are started for it alone,
 again for each round, with only the configuration it needs, and each one's answer is checked before any
-load: nginx's against what the scenario expects, twinx's against nginx's. It is
+load: nginx's against what the scenario expects, the others' against nginx's. It is
 then measured on every server in turn, a few rounds in a different order each round,
 and the median is kept: absolute numbers move with the machine, servers measured in
 the same run much less.
-With --kept-nginx, nginx is measured only in the scenarios that file does not have:
-in the others twinx is checked against the answer kept, and measured alone.
+With --base, a second twinx, of another version or the same, is measured in turn with them as "base".
 Every measurement records latency percentiles, errors, CPU time and its kernel
 share, memory, threads, socket queues and TCP counters.
 With --profile, twinx runs one more round of each scenario under perf record, not
@@ -42,11 +41,11 @@ from scenarios import (ANY, BACKEND, BACKEND_H2, BACKEND_TLS, BACKEND_VERIFIED, 
                        SLOW_UPSTREAM, SLOW_UPSTREAM_DELAY, TEXT)
 
 WORK = "/work"
-PORTS = {"nginx": 8080, "twinx": 8082}
+PORTS = {"nginx": 8080, "base": 8081, "twinx": 8082}
 TICK = os.sysconf("SC_CLK_TCK")
 AFTER_CLIENTS = 2
 
-# Both servers get enough connections per worker for 1000 clients plus their
+# The servers get enough connections per worker for 1000 clients plus their
 # upstream connections.
 MAIN = """worker_processes {workers};
 events {{ worker_connections 8192; }}
@@ -185,7 +184,7 @@ def write_conf(name, q, prefix, workers):
 
 
 def definition(q):
-    """What scenario q is, short: nginx's kept measurements of it hold while this stays the same."""
+    """What scenario q is, short: measurements of it compare with others while this stays the same."""
     return hashlib.sha256(json.dumps({k: v for k, v in q.items() if k != "feature"}, sort_keys=True).encode()).hexdigest()[:16]
 
 
@@ -787,12 +786,12 @@ def main():
     parser.add_argument("--tag", required=True)
     parser.add_argument("--out", required=True)
     parser.add_argument("--twinx-label", help="what --twinx is, for the summary (default: the tag)")
+    parser.add_argument("--base", help="a second twinx, measured in the same rounds")
+    parser.add_argument("--base-label", help="what --base is, for the summary (default: base)")
     parser.add_argument("--group", help="only the scenarios of this group")
     parser.add_argument("--only", help="only the scenarios whose name this regular expression is found in")
     parser.add_argument("--scenario", action="append", help="only the scenario of this exact name; can be given more than once")
     parser.add_argument("--quick", action="store_true", help="one short round, to try things out")
-    parser.add_argument("--kept-nginx", help="nginx's measurements kept from a tag (perf/lib/keep.py): nginx is "
-                        "measured only in the scenarios not there")
     parser.add_argument("--profile", action="store_true", help="a round of twinx alone in each scenario under perf record, "
                         "not measured, its symbols written to profile/ beside --out")
     args = parser.parse_args()
@@ -800,18 +799,8 @@ def main():
     if unknown:
         raise SystemExit("no such scenario: " + "; ".join(unknown))
 
-    binaries = {"nginx": args.nginx, "twinx": args.twinx}
+    binaries = {"nginx": args.nginx, **({"base": args.base} if args.base else {}), "twinx": args.twinx}
     names = list(binaries)
-    kept_nginx = json.load(open(args.kept_nginx))["scenarios"] if args.kept_nginx else {}
-
-    def kept_of(q):
-        """nginx's kept measurements of q, unless nginx was not measured in it or q has changed since."""
-        k = kept_nginx.get(q["name"])
-        if not k or "not_measured" in k["nginx"] or k.get("definition", definition(q)) != definition(q):
-            return None
-        if q["kind"] == "memory" and "after_rss_mb" not in k["nginx"]["median"]:
-            return None
-        return k
 
     rounds, seconds, warmup = (1, 2, 1) if args.quick else (5, 3, 1)
     mine = sorted(os.sched_getaffinity(0))
@@ -872,10 +861,11 @@ def main():
             time.sleep(0.05)
         return False
 
-    def prepare(q, names, kept):
+    def prepare(q, names, reference=None):
         """Starts the servers for a round of a scenario and checks their answers. Returns, for each,
-        its idle state and listen backlog, or why it is not measured."""
-        state, reference = {}, kept and kept["nginx"].get("answer")
+        its idle state and listen backlog, or why it is not measured. reference is nginx's answer, for
+        when nginx is not among them."""
+        state = {}
         for name in names:
             prefix = f"{WORK}/{name}"
             write_prefix(prefix, q.get("files", ()), q.get("gzipped", False))
@@ -908,10 +898,6 @@ def main():
                 if isinstance(got, dict):
                     want.update({k: got[k] for k, v in want.items() if v == ANY})
                 state[name]["answer"] = got
-            elif kept and reference is None:
-                # Kept from before nginx's answers were: what the scenario expects, and
-                # whatever twinx gives where nginx's could be anything.
-                want = {k: got.get(k) if v == ANY and isinstance(got, dict) else v for k, v in q["expect"].items()}
             else:
                 want = reference
             if got == want and q.get("log") and not logged(log_of(name, q)):
@@ -919,7 +905,7 @@ def main():
             if got != want:
                 state[name] = {"not_measured": f"answered {got}, not {want}"}
                 stop(name)
-        if "nginx" not in servers and not kept:
+        if "nginx" in names and "nginx" not in servers:
             # Nothing to compare with: the scenario itself is wrong.
             for name in list(servers):
                 state[name] = {"not_measured": "nginx is not measured"}
@@ -966,11 +952,11 @@ def main():
             r["died"] = True
         return r
 
-    def profile(q, kept, run):
+    def profile(q, reference, run):
         """Writes where twinx spends its CPU in a round of q, by symbol."""
         os.makedirs(profiles, exist_ok=True)
         path = f"{profiles}/{re.sub(r'[^A-Za-z0-9_]+', '-', q['name']).strip('-')}.txt"
-        if "not_measured" in prepare(q, ["twinx"], kept)["twinx"]:
+        if "not_measured" in prepare(q, ["twinx"], reference)["twinx"]:
             open(path, "w").write(f"# {q['name']}\nnot profiled: twinx did not answer as it should\n")
             return
         s = servers["twinx"]
@@ -1001,14 +987,12 @@ def main():
             f.write(q.get("body", "p" * POST_SIZE).encode())
         sc = {k: v for k, v in q.items() if k != "files"}
         sc["definition"] = definition(q)
-        kept = kept_of(q)
-        here_names = ["twinx"] if kept else names
         if q.get("direct"):
             # The same load straight to the upstream, as what the proxy adds to.
             straight = {**q, "path": "/"}
             load(q["direct"], straight, warmup, load_cpu)
             sc["direct_load"] = load(q["direct"], straight, seconds, load_cpu)
-        runs, state, measuring = {n: [] for n in here_names}, {}, here_names
+        runs, state, measuring = {n: [] for n in names}, {}, names
         scenario_rounds = 1 if args.quick else q.get("rounds", rounds)
         wanted_seconds = seconds if args.quick else q.get("seconds", seconds)
 
@@ -1034,10 +1018,10 @@ def main():
         for r in range(scenario_rounds):
             # Started again for each round: what a process is like (where its memory lies,
             # say) holds for all of its rounds, and is not what the scenario is about.
-            now = prepare(q, measuring, kept)
+            now = prepare(q, measuring)
             if not state:
                 state = now
-                measuring = [n for n in here_names if n in servers]
+                measuring = [n for n in names if n in servers]
             for name in measuring:
                 if name not in servers:
                     runs[name].append({"error": now[name]["not_measured"]})
@@ -1058,14 +1042,13 @@ def main():
             if not measuring:
                 break
         if args.profile and "not_measured" not in state["twinx"]:
-            profile(q, kept or {"nginx": state["nginx"]}, run)
+            profile(q, state["nginx"]["answer"], run)
         sc["rounds"] = scenario_rounds
-        sc["servers"] = {n: {**state[n], "median": median_of(runs[n]), "error_sums": error_sums(runs[n]), "runs": runs[n]} for n in here_names}
+        sc["servers"] = {n: {**state[n], "median": median_of(runs[n]), "error_sums": error_sums(runs[n]), "runs": runs[n]} for n in names}
         scenarios.append(sc)
         print(q["name"] + ": " + ", ".join(
             f"{n} " + (f"not measured ({state[n]['not_measured']})" if "not_measured" in state[n]
-                       else f"{sc['servers'][n]['median'].get('rps')} rps") for n in here_names)
-              + (", nginx kept" if kept else ""), flush=True)
+                       else f"{sc['servers'][n]['median'].get('rps')} rps") for n in names), flush=True)
 
     backend.stop()
     slow_upstream.terminate()
@@ -1087,7 +1070,7 @@ def main():
         "only": args.only,
         "names": args.scenario,
         "servers": names,
-        "labels": {"nginx": "nginx", "twinx": args.twinx_label or args.tag},
+        "labels": {"nginx": "nginx", **({"base": args.base_label or "base"} if args.base else {}), "twinx": args.twinx_label or args.tag},
         "date": time.strftime("%Y-%m-%d", time.gmtime()),
         "machine": {"arch": platform.machine(), "cpu": model, "server_cpus": cpus(mine)[0], "load_cpus": cpus(mine)[1]},
         "nginx": nginx_version,

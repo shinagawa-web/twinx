@@ -30,9 +30,8 @@ trap 'rm -f "$body"' EXIT
     [ -f "$f" ] || continue
     found=1
     echo
-    kept=(); [ ! -f "$(dirname "$f")/nginx.json" ] || kept=(--nginx "$(dirname "$f")/nginx.json")
     noise=(); [ ! -f "$(dirname "$f")/noise.json" ] || noise=(--noise "$(dirname "$f")/noise.json")
-    python3 "$root/lib/compare.py" "$f" --limit $((64000 / ${#files[@]})) ${kept[@]+"${kept[@]}"} ${noise[@]+"${noise[@]}"}
+    python3 "$root/lib/compare.py" "$f" --limit $((64000 / ${#files[@]})) ${noise[@]+"${noise[@]}"}
   done
   [ -n "$found" ] || { echo; echo "No measurements were recorded for $tag."; }
 } > "$body"

@@ -5,18 +5,17 @@
 #
 # With --group tls, only the scenarios of that group (perf/lib/scenarios/) are measured;
 # with --scenario <name>, given once for each, only the scenarios of those exact names.
+# With --base <tag, commit or branch>, a second twinx, the same version or another, is
+# measured in the same rounds.
 #
 # A tag: fetches its binary for this architecture from its release or, when the
 # release has none, builds it from the tag's source in twinx's pinned Rust image.
-# A pull request: builds its head the same way; a ref, its commit.
-# Then runs nginx, twinx and perf/lib/bench.py in one container with no network.
+# A pull request: builds its head the same way; a ref, its commit. The base: as a tag or a ref.
+# Then runs nginx, twinx, the base and perf/lib/bench.py in one container with no network.
 # On macOS everything runs in the Lima VM named by $VM (default twinx), in the directory
 # $VM_DIR of its home (default perf-run).
-# Writes perf/results/<arch>/<tag>.json, and nginx's of it to perf/results/<arch>/nginx.json.
-# With --pr, --ref, --group or --scenario, only perf/work/<what>/<arch>/<group, or scenarios,
-# or what>.json, which is not committed, and nginx is measured only in the scenarios that
-# perf/results/<arch>/nginx.json does not have, unless --measure-nginx is given (a group of
-# a tag's run of all the scenarios in CI).
+# Writes perf/results/<arch>/<tag>.json. With --pr, --ref, --base, --group or --scenario, only
+# perf/work/<what>/<arch>/<group, or scenarios, or what>.json, which is not committed.
 set -euo pipefail
 pr= ref=
 if [ "${1:-}" = --pr ]; then
@@ -33,10 +32,13 @@ else
   name=${1:?usage: perf/run.sh <tag> [--group <group>] [bench arguments], or perf/run.sh --pr <number>, or perf/run.sh --ref <commit or branch>}
   shift
 fi
-tag=$name group= named= measure_nginx= rest=()
+tag=$name group= named= base= rest=()
 while [ $# -gt 0 ]; do
   case "$1" in
-    --measure-nginx) measure_nginx=1; shift ;;
+    --base)
+      base=${2:?--base takes a tag, a commit or a branch}
+      [[ "$base" =~ ^[A-Za-z0-9._/-]+$ && "$base" != *..* ]] || { echo "not a tag, commit or branch: $base" >&2; exit 2; }
+      shift 2 ;;
     --group) group=${2:?--group takes a group}; rest+=(--group "$group"); shift 2 ;;
     --scenario) named=scenarios; rest+=(--scenario "${2:?--scenario takes the name of a scenario}"); shift 2 ;;
     *) rest+=("$1"); shift ;;
@@ -60,30 +62,20 @@ else
   arch=$(uname -m)
 fi
 work=$root/work/$name/$arch
-if [ -n "$pr$ref$group$named" ]; then
+if [ -n "$pr$ref$base$group$named" ]; then
   results=$work
 else
   results=$root/results/$arch
 fi
 mkdir -p "$work" "$results"
 out=${group:-${named:-$name}}.json
-rm -f "$work/kept/nginx.json"
-if [ "$results" = "$work" ] && [ -z "$measure_nginx" ]; then
-  if [ -f "$root/results/$arch/nginx.json" ]; then
-    mkdir -p "$work/kept"
-    cp "$root/results/$arch/nginx.json" "$work/kept/nginx.json"
-    set -- "$@" --kept-nginx /kept/nginx.json
-  else
-    echo "no perf/results/$arch/nginx.json: nginx is measured too" >&2
-  fi
-fi
 
 # Fetched with the local gh login; nothing inside the container reaches the network.
-# Puts twinx at $1 (a tag or a commit): its release's binary in $work/twinx, or its
-# source in $work/twinx.tar.gz. kind and at say which.
+# Puts twinx at $2 (a tag or a commit): its release's binary in $work/$1, or its
+# source in $work/$1.tar.gz. kind and at say which.
 kind= at=
 fetch() {
-  local ref=$1 file=$work/twinx
+  local ref=$2 file=$work/$1
   kind=source at=$ref
   if [[ "$ref" == v* ]] && grep -qx "twinx-$ref-$arch-linux-gnu" <<<"$(gh release view "$ref" -R "$repo" --json assets -q '.assets[].name' 2>/dev/null)"; then
     kind=binary
@@ -102,44 +94,64 @@ fetch() {
 
 if [ -n "$pr" ]; then
   head=$(gh pr view "$pr" -R "$repo" --json headRefOid -q .headRefOid)
-  fetch "$head"
+  fetch twinx "$head"
   labels=(--twinx-label "#$pr ${head:0:7}")
 elif [ -n "$ref" ]; then
   head=$(gh api "repos/$repo/commits/$ref" -q .sha)
-  fetch "$head"
+  fetch twinx "$head"
   labels=(--twinx-label "$ref ${head:0:7}")
 else
-  fetch "$tag"
+  fetch twinx "$tag"
   labels=()
 fi
+twinx_kind=$kind twinx_at=$at base_kind=none base_at=none
+if [[ "$base" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  fetch base "$base"
+  base_kind=$kind base_at=$at labels+=(--base-label "$base")
+elif [ -n "$base" ]; then
+  head=$(gh api "repos/$repo/commits/$base" -q .sha)
+  fetch base "$head"
+  base_kind=$kind base_at=$at labels+=(--base-label "$base ${head:0:7}")
+fi
+set -- "$name" "$twinx_kind" "$twinx_at" "$base_kind" "$base_at" "$rust_image" "$reserved_ports" ${labels[@]+"${labels[@]}"} "$@"
 
 inside='
 set -euo pipefail
-cd "$1"; name=$2; kind=$3; at=$4; rust_image=$5; reserved_ports=$6; shift 6
+cd "$1"; name=$2; twinx_kind=$3; twinx_at=$4; base_kind=$5; base_at=$6; rust_image=$7; reserved_ports=$8; shift 8
 work=work/$name/$(uname -m)
-# Builds the source in tarball $1 into binary $2, unless $2 was already built from it ($3, a commit).
+# Without fat LTO, twinx compiles in two thirds of the time, and its CPU per request is a
+# few percent above that of a release build, which does not hide a scenario far above nginx.
+# A tag is recorded, and a base is compared with, so with those it is built as it is released.
+settings=release lto=()
+case $base_kind:$name in
+  none:pr-*|none:ref-*) settings=quick lto=(-e CARGO_PROFILE_RELEASE_LTO=false -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16) ;;
+esac
+# Builds the source in tarball $1 into binary $2, unless $2 was already built from it ($3, a commit)
+# with the same settings.
 # The registry and target/ are kept in perf/work/build, between runs and, by perf.yml, between
 # jobs: only twinx itself is compiled again.
 build() {
-  [ -f "$2" ] && [ "$(cat "$2.built" 2>/dev/null)" = "$3" ] && return
-  local src=$work/src-$(basename "$2") cache=work/build/$(uname -m) lto=()
+  [ -f "$2" ] && [ "$(cat "$2.built" 2>/dev/null)" = "$settings:$3" ] && return
+  local src=$work/src-$(basename "$2") cache=work/build/$(uname -m)
   rm -rf "$src" && mkdir -p "$src" "$cache/cargo" "$cache/target"
   # Dated now (-m): cargo takes a source older than the last build in target/ as built.
   tar -xzmf "$1" -C "$src" --strip-components 1
-  # Without fat LTO, twinx compiles in two thirds of the time, and its CPU per request is a
-  # few percent above that of a release build, which does not hide a scenario far above nginx.
-  # A tag is recorded, so it is built as it is released.
-  case $name in pr-*|ref-*) lto=(-e CARGO_PROFILE_RELEASE_LTO=false -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16) ;; esac
   docker run --rm --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
     -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target "${lto[@]}" --tmpfs /tmp:rw,exec \
     -v "$PWD/$cache/cargo:/cargo" -v "$PWD/$cache/target:/target" -v "$PWD/$src:/src" -w /src \
     "$rust_image" cargo build --release --locked -q
   cp "$cache/target/release/twinx" "$2"
-  echo "$3" > "$2.built"
+  echo "$settings:$3" > "$2.built"
 }
 binary=$work/twinx
-[ "$kind" = binary ] || { build "$work/twinx.tar.gz" "$work/twinx-built" "$at"; binary=$work/twinx-built; }
-rm -rf "$work/out" && mkdir -p "$work/out" "$work/kept"
+[ "$twinx_kind" = binary ] || { build "$work/twinx.tar.gz" "$work/twinx-built" "$twinx_at"; binary=$work/twinx-built; }
+mounts=(-v "$PWD/$binary:/twinx/twinx:ro") servers=(--twinx /twinx/twinx)
+if [ "$base_kind" != none ]; then
+  base=$work/base
+  [ "$base_kind" = binary ] || { build "$work/base.tar.gz" "$work/base-built" "$base_at"; base=$work/base-built; }
+  mounts+=(-v "$PWD/$base:/twinx/base:ro") servers+=(--base /twinx/base)
+fi
+rm -rf "$work/out" && mkdir -p "$work/out"
 # Pushed by .github/workflows/perf-image.yml from main. Built here when it cannot be pulled:
 # with no way to ghcr.io, or when perf/lib/Dockerfile or what it copies is not on main yet.
 image=ghcr.io/shinagawa-web/twinx/perf:$(bash lib/image-tag.sh)
@@ -152,33 +164,31 @@ exec docker run --rm --network none --user "$(id -u):$(id -g)" --cap-drop ALL "$
   --memory 4g --pids-limit 32768 --ulimit nofile=65536:65536 \
   --sysctl net.ipv4.ip_local_port_range="1024 65535" --sysctl net.ipv4.ip_local_reserved_ports="$reserved_ports" --sysctl net.ipv4.tcp_tw_reuse=1 \
   --tmpfs /work:rw,exec,size=2g \
-  -v "$PWD/$binary:/twinx/twinx:ro" -v "$PWD/$work/out:/results" -v "$PWD/$work/kept:/kept:ro" \
-  "$image" python3 /perf/bench.py --twinx /twinx/twinx \
+  "${mounts[@]}" -v "$PWD/$work/out:/results" \
+  "$image" python3 /perf/bench.py "${servers[@]}" \
   --tag "$name" --out "/results/$name.json" "$@"
 '
 
 if [ "$(uname -s)" = Darwin ]; then
   limactl shell "$vm" -- bash -c 'rm -rf ~/"$0"/lib && mkdir -p ~/"$0"' "$vm_dir"
   (cd "$root" && { git ls-files -z -co --exclude-standard -- . ':!results' | while IFS= read -r -d '' f; do [ -e "$f" ] && printf '%s\0' "$f"; done
-                   for f in "work/$name/$arch/"{twinx,twinx.tar.gz,kept/nginx.json}; do
+                   for f in "work/$name/$arch/"{twinx,twinx.tar.gz,base,base.tar.gz}; do
                      [ -f "$f" ] && printf '%s\0' "$f"; done; true; } |
      COPYFILE_DISABLE=1 tar --no-xattrs --null -T - -cf - 2>/dev/null) |
     limactl shell "$vm" -- bash -c 'tar -C ~/"$0" -xf -' "$vm_dir"
   set +e
-  limactl shell "$vm" -- bash -c 'cd ~/"$1" && s=$0 && shift && bash -c "$s" bash "$PWD" "$@"' "$inside" "$vm_dir" "$name" "$kind" "$at" "$rust_image" "$reserved_ports" ${labels[@]+"${labels[@]}"} "$@"
+  limactl shell "$vm" -- bash -c 'cd ~/"$1" && s=$0 && shift && bash -c "$s" bash "$PWD" "$@"' "$inside" "$vm_dir" "$@"
   rc=$?
   set -e
   limactl shell "$vm" -- bash -c 'cat ~/"$2"/work/"$0"/"$1"/out/"$0".json' "$name" "$arch" "$vm_dir" > "$results/$out"
 else
   set +e
-  bash -c "$inside" bash "$root" "$name" "$kind" "$at" "$rust_image" "$reserved_ports" ${labels[@]+"${labels[@]}"} "$@"
+  bash -c "$inside" bash "$root" "$@"
   rc=$?
   set -e
   cp "$work/out/$name.json" "$results/$out"
 fi
 if [ "$results" = "$work" ]; then
   echo "wrote $results/$out"
-elif [ "$rc" = 0 ]; then
-  python3 "$root/lib/keep.py" "$results/$out" "$results/nginx.json"
 fi
 exit "$rc"

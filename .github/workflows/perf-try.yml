@@ -21,7 +21,7 @@ permissions:
 jobs:
   measure:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+    timeout-minutes: 45
     outputs:
       measured: ${{ steps.cpu.outputs.measured }}
     env:
@@ -29,10 +29,10 @@ jobs:
       TAG: ${{ fromJSON(inputs.what).tag }}
       PR: ${{ fromJSON(inputs.what).pr }}
       REF: ${{ fromJSON(inputs.what).ref }}
+      BASE: ${{ fromJSON(inputs.what).base }}
       GROUP: ${{ inputs.group }}
       ONLY: ${{ fromJSON(inputs.what).only }}
       NAMES: ${{ fromJSON(inputs.what).names }}
-      ALL: ${{ fromJSON(inputs.what).all }}
       PROFILE: ${{ fromJSON(inputs.what).profile }}
     steps:
       - name: Go on only on the wanted CPU model
@@ -57,7 +57,7 @@ jobs:
       - name: Take the Rust image of the build
         id: rust
         if: steps.cpu.outputs.measured == 'true' && (env.PR != '' || env.REF != '')
-        run: echo "digest=$(sed -n 's/^rust_image=rust@sha256://p' perf/run.sh)" >> "$GITHUB_OUTPUT"
+        run: echo "digest=${BASE:+release-}$(sed -n 's/^rust_image=rust@sha256://p' perf/run.sh)" >> "$GITHUB_OUTPUT"
 
       - uses: actions/cache/restore@v6
         id: build
@@ -77,7 +77,7 @@ jobs:
           if [ -n "$NAMES" ]; then
             pick=(); while IFS= read -r n; do pick+=(--scenario "$n"); done < <(jq -r '.[]' <<<"$NAMES")
           fi
-          perf/run.sh "${what[@]}" "${pick[@]}" ${ONLY:+--only "$ONLY" --quick} ${ALL:+--measure-nginx} ${PROFILE:+--profile}
+          perf/run.sh "${what[@]}" "${pick[@]}" ${ONLY:+--only "$ONLY" --quick} ${BASE:+--base "$BASE"} ${PROFILE:+--profile}
           mkdir -p part && cp perf/work/*/aarch64/"$GROUP".json part/
           [ -z "$PROFILE" ] || cp -r perf/work/*/aarch64/out/profile part/
 
