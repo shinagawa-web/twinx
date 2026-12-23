@@ -216,10 +216,14 @@ pub struct AnsweredUp { pub(crate) length: usize, pub(crate) fields: crate::vars
 impl AnsweredUp {
     fn new(status: u16, block: &Block) -> AnsweredUp {
         let (mut length, mut fields) = (17, crate::vars::Head::with_room(block.bytes.len()));
-        let string = |b| std::str::from_utf8(b).map_or_else(|_| Cow::Owned(crate::vars::text(b)), Cow::Borrowed);
-        for (name, value) in block.fields().filter(|f| !f.0.starts_with(b":")) {
-            length += name.len() + value.len() + 4;
-            fields.push(&string(name), string(value).trim_matches(' '));
+        let whole = std::str::from_utf8(&block.bytes).unwrap_or_default();
+        let string = |from: usize, to: usize| whole.get(from..to).map_or_else(|| Cow::Owned(crate::vars::text(&block.bytes[from..to])), Cow::Borrowed);
+        let mut start = 0;
+        for &(name, end) in &block.ends {
+            let from = std::mem::replace(&mut start, end);
+            if block.bytes[from..name].starts_with(b":") { continue }
+            length += end - from + 4;
+            fields.push(&string(from, name), string(name, end).trim_matches(' '));
         }
         AnsweredUp { length, fields, status }
     }
@@ -387,7 +391,7 @@ fn drops(name: &[u8], value: &[u8], seen: &mut [bool; 4]) -> bool {
 }
 
 pub(crate) fn refused(name: &[u8], value: &[u8]) -> bool {
-    name.strip_prefix(b":").unwrap_or(name).iter().any(|&c| c <= 0x20 || c == 0x7f || c == b':' || c.is_ascii_uppercase()) || value.iter().any(|c| matches!(c, 0 | b'\n' | b'\r'))
+    name.strip_prefix(b":").unwrap_or(name).iter().fold(false, |bad, &c| bad | (c <= 0x20) | (c == 0x7f) | (c == b':') | c.is_ascii_uppercase()) || value.iter().fold(false, |bad, &c| bad | (c == 0) | (c == b'\n') | (c == b'\r'))
 }
 
 fn status<'a>(fields: impl Iterator<Item = (&'a [u8], &'a [u8])>) -> Option<u16> {
@@ -1165,7 +1169,15 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
 pub enum End { Whole, #[default] Closed, Failed }
 
 #[derive(Debug, Default)]
-pub struct Ending { pub asked: Option<Arc<AskedUp>>, pub hand: bool, pub answered: Option<AnsweredUp>, pub end: End, pub why: String, pub trailers: Vec<(String, String)>, pub bodiless: bool, pub unreadable: bool, pub ended: Arc<tokio::sync::Notify>, conn: Option<Conn>, home: Option<Home>, pub sent: Option<std::time::Instant>, pub moved: Option<std::time::Instant>, pub heard: Option<std::time::Instant> }
+pub struct Ending { pub asked: Option<Arc<AskedUp>>, pub hand: bool, pub answered: Option<AnsweredUp>, pub end: End, pub why: String, pub trailers: Vec<(String, String)>, pub bodiless: bool, pub unreadable: bool, ended: Option<Arc<tokio::sync::Notify>>, conn: Option<Conn>, home: Option<Home>, pub sent: Option<std::time::Instant>, pub moved: Option<std::time::Instant>, pub heard: Option<std::time::Instant> }
+
+impl Ending {
+    pub fn ended(&mut self) -> Arc<tokio::sync::Notify> {
+        let ended = self.ended.get_or_insert_default().clone();
+        if self.end != End::Closed { ended.notify_one(); }
+        ended
+    }
+}
 
 type Home = (Arc<Upstream>, crate::upstream::Addr, usize, Option<Duration>);
 
@@ -1253,7 +1265,7 @@ enum Heard { Part, Whole, Failed }
 struct Talk {
     slot: Slot, hand: bool, id: u32, head_size: usize,
     window: i64, initial: i64, recv: i64, skipped: u64, stream_window: i64, stream_recv: i64, data_sent: u64,
-    out: Vec<u8>, got: Vec<u8>, buf: Vec<u8>, pending: Vec<u8>, body: Body, file: Option<(Arc<std::fs::File>, u64)>, finished: bool, ended: bool,
+    out: Vec<u8>, got: Vec<u8>, buf: Vec<u8>, pending: Vec<u8>, body: Body, file: Option<(Arc<std::fs::File>, u64)>, finished: bool, ended: bool, told: bool,
     table: Table, answer: Option<(u8, Vec<u8>)>, headed: bool, hinted: bool, size: usize,
     head_method: bool, no_body: bool, bodiless: bool, keep: bool, left: Option<u64>, kept: Option<Box<Session>>,
 }
@@ -1275,16 +1287,18 @@ impl Talk {
         Talk {
             slot, hand, id, head_size,
             window, initial, recv, skipped, stream_window: initial, stream_recv: MAX_WINDOW, data_sent: 0,
-            out, got: buffer(), buf, pending: Vec::new(), body, file: None, finished: ended, ended,
+            out, got: buffer(), buf, pending: Vec::new(), body, file: None, finished: ended, ended, told: false,
             table: Table { entries: VecDeque::new(), size: 0, used: 0, limit: 0 }, answer: None, headed: false, hinted: false, size: 0,
             head_method, no_body: head_method, bodiless: false, keep: true, left: None, kept,
         }
     }
 
-    fn moved(&self) { self.slot.lock().unwrap().moved = Some(Instant::now()); }
+    fn moved(&self) {
+        if !self.told { self.slot.lock().unwrap().moved = Some(Instant::now()); }
+    }
 
-    fn sent(&self) {
-        if self.ended { self.slot.lock().unwrap().sent.get_or_insert_with(Instant::now); }
+    fn sent(&mut self) {
+        if self.ended && !std::mem::replace(&mut self.told, true) { self.slot.lock().unwrap().sent = Some(Instant::now()); }
     }
 
     fn cut_short(&self) -> Option<&[u8]> {
@@ -1368,10 +1382,9 @@ impl Talk {
     }
 
     fn read(&mut self, to_pipe: &mut Vec<u8>) -> Heard {
-        self.slot.lock().unwrap().heard = Some(Instant::now());
         let (id, head_size, head_method, hand) = (self.id, self.head_size, self.head_method, self.hand);
         let (mut head_end, mut done, mut reset, mut failed) = (to_pipe.len(), false, false, false);
-        let mut why = String::new();
+        let (mut why, mut moved, mut answered, mut trailers) = (String::new(), false, None, Vec::new());
         let (mut got, mut at) = (std::mem::take(&mut self.got), 0);
         to_pipe.reserve(got.len());
         while let Some(&[a, b, c, kind, flags, d, e, f, g]) = got[at..].first_chunk::<9>() {
@@ -1414,7 +1427,7 @@ impl Talk {
                     *of += i64::from(word(0) & 0x7fff_ffff);
                     failed = *of > MAX_WINDOW;
                     if failed { why = "upstream sent too large window update".to_string(); }
-                    if !self.ended { self.slot.lock().unwrap().moved = Some(std::time::Instant::now()); }
+                    moved |= !self.ended;
                 }
                 HEADERS | CONTINUATION if sid == id => {
                     let before = self.answer.take();
@@ -1434,7 +1447,7 @@ impl Talk {
                     if self.headed {
                         failed = !done || fields.any(|(n, v)| n.starts_with(b":") || refused(n, v));
                         if failed { why = (if done { "upstream sent invalid trailer" } else { "upstream sent trailer without end stream flag" }).to_string(); break }
-                        self.slot.lock().unwrap().trailers.extend(decoded.fields().map(|(n, v)| (crate::vars::text(n), crate::vars::text(v))));
+                        trailers.extend(decoded.fields().map(|(n, v)| (crate::vars::text(n), crate::vars::text(v))));
                     } else {
                         let Some(status) = status(fields).filter(|s| *s != 103 || !done) else { failed = true; break };
                         (self.headed, self.size) = (status != 103, 0);
@@ -1442,14 +1455,14 @@ impl Talk {
                         self.left = length.and_then(|f| std::str::from_utf8(f.1).ok()?.parse().ok());
                         self.no_body |= matches!(status, 204 | 304);
                         if self.headed && self.no_body && !(done && at == got.len()) { self.keep = false; }
-                        (self.bodiless, self.slot.lock().unwrap().bodiless) = (self.headed && done, self.headed && done);
+                        self.bodiless = self.headed && done;
                         self.hinted |= !self.headed;
                         if hand && !self.hinted && decoded.fields().all(|f| !f.0.is_empty()) {
-                            let answered = AnsweredUp::new(status, &decoded);
-                            head_end = to_pipe.len() + answered.length;
-                            to_pipe.reserve(answered.length + got.len() - at);
+                            let head = AnsweredUp::new(status, &decoded);
+                            head_end = to_pipe.len() + head.length;
+                            to_pipe.reserve(head.length + got.len() - at);
                             to_pipe.resize(head_end, 0);
-                            self.slot.lock().unwrap().answered = Some(answered);
+                            answered = Some(head);
                             continue
                         }
                         let headers = decoded.fields().filter(|f| !f.0.starts_with(b":"));
@@ -1491,12 +1504,18 @@ impl Talk {
         self.got = got;
         if !failed && done && self.left.is_some_and(|n| n > 0) { (failed, why) = (true, "upstream prematurely closed stream".to_string()); }
         if failed { to_pipe.truncate(head_end); }
+        let mut ending = self.slot.lock().unwrap();
+        ending.heard = Some(Instant::now());
+        if moved { ending.moved = ending.heard; }
+        ending.bodiless = self.bodiless;
+        if answered.is_some() { ending.answered = answered; }
+        if !trailers.is_empty() { ending.trailers.append(&mut trailers); }
         if failed || done {
-            let mut ending = self.slot.lock().unwrap();
             ending.end = if failed { End::Failed } else { End::Whole };
             if failed { ending.why = if why.is_empty() { "upstream sent invalid header".to_string() } else { why }; }
-            ending.ended.notify_one();
+            if let Some(ended) = &ending.ended { ended.notify_one(); }
         }
+        drop(ending);
         if done { self.ended |= reset; }
         if failed { Heard::Failed } else if done { Heard::Whole } else { Heard::Part }
     }
@@ -1588,14 +1607,17 @@ impl Polling {
 
     fn poll_sent(&mut self, cx: &mut Context) -> Poll<bool> {
         let Some(conn) = &mut self.conn else { return Poll::Ready(false) };
-        while self.at < self.talk.out.len() {
-            match ready!(Pin::new(&mut conn.stream).poll_write(cx, &self.talk.out[self.at..])) {
-                Ok(n) if n > 0 => self.at += n,
-                _ => return Poll::Ready(false),
+        let mut moved = false;
+        let flushed = loop {
+            if self.at == self.talk.out.len() { break Pin::new(&mut conn.stream).poll_flush(cx) }
+            match Pin::new(&mut conn.stream).poll_write(cx, &self.talk.out[self.at..]) {
+                Poll::Ready(Ok(n)) if n > 0 => (self.at, moved) = (self.at + n, true),
+                Poll::Ready(_) => return Poll::Ready(false),
+                Poll::Pending => break Poll::Pending,
             }
-            self.talk.moved();
-        }
-        if !matches!(ready!(Pin::new(&mut conn.stream).poll_flush(cx)), Ok(())) { return Poll::Ready(false) }
+        };
+        if moved && (flushed.is_pending() || !self.talk.ended) { self.talk.moved(); }
+        if ready!(flushed).is_err() { return Poll::Ready(false) }
         self.talk.out.clear();
         self.at = 0;
         Poll::Ready(true)
@@ -2324,6 +2346,56 @@ mod tests {
         let text = |b: &[u8]| std::str::from_utf8(b).map_or_else(|_| crate::vars::text(b), str::to_string);
         let wanted: Vec<_> = fields[1..].iter().map(|(n, v)| (text(n), text(v).trim_matches(' ').to_string())).collect();
         assert_eq!(crate::vars::Lines::from(answered.fields), wanted.into());
+    }
+
+    #[test]
+    fn fields_are_text_each_for_itself() {
+        for fields in [&[(&b"a"[..], &b" b "[..]), (b"c", "\u{e9}".as_bytes())][..], &[(b"a\xc3", b"\xa9"), (b"b", b"c")], &[(b"a", b"\xff"), (b"b", "\u{e9}".as_bytes())], &[(b"a", b"")]] {
+            let mut block = Block::default();
+            block.add(&[b":status"], &[b"200"]);
+            for (n, v) in fields { block.add(&[n], &[v]); }
+            let mut want = crate::vars::Head::with_room(0);
+            for (n, v) in fields { want.push(&crate::vars::text(n), crate::vars::text(v).trim_matches(' ')); }
+            let got = AnsweredUp::new(200, &block);
+            assert_eq!(format!("{:?}", got.fields), format!("{want:?}"));
+            assert_eq!(got.length, 17 + fields.iter().map(|(n, v)| n.len() + v.len() + 4).sum::<usize>());
+        }
+    }
+
+    #[test]
+    fn bytes_refused_in_names_and_values() {
+        for c in 0..=255u8 {
+            let bad = c <= 0x20 || c == 0x7f || c == b':' || c.is_ascii_uppercase();
+            assert_eq!((refused(&[b'a', c, b'b'], b"v"), refused(b"n", &[b'a', c, b'b'])), (bad, [0, b'\n', b'\r'].contains(&c)), "{c}");
+        }
+        assert!(!refused(b":status", b"200") && refused(b"::", b""));
+    }
+
+    #[test]
+    fn who_asks_for_the_end_late_hears_of_it_too() {
+        for (end, told) in [(End::Closed, false), (End::Whole, true), (End::Failed, true)] {
+            let ended = Ending { end, ..Ending::default() }.ended();
+            assert_eq!(polled(ended.notified()).is_some(), told, "{end:?}");
+        }
+        let slot = Slot::default();
+        let ended = slot.lock().unwrap().ended();
+        let mut talk = Talk::new(None, (b"", false), (Vec::new(), GET), 4096, slot.clone());
+        talk.got = framed(HEADERS, END_HEADERS | END_STREAM, 1, &header_block(200, &[], false));
+        assert!(polled(ended.notified()).is_none() && talk.read(&mut Vec::new()) == Heard::Whole);
+        assert!(polled(ended.notified()).is_some() && slot.lock().unwrap().heard.is_some());
+    }
+
+    #[test]
+    fn a_polled_request_tells_when_it_was_sent_and_when_a_part_of_it_was() {
+        crate::stream::block_on(async {
+            for (room, whole) in [(1 << 16, true), (16, false)] {
+                let ((up, _server), slot) = (tokio::io::duplex(room), Slot::default());
+                let mut s = Stream::Http2(Polled::new(Conn::new(Stream::Pipe(up.into()), Instant::now()), &asks("GET"), 4096, slot.clone(), GET));
+                assert!(polled(s.read_buf(&mut Vec::new())).is_none());
+                let ending = slot.lock().unwrap();
+                assert_eq!((ending.sent.is_some(), ending.moved.is_some(), ending.heard), (whole, !whole, None));
+            }
+        });
     }
 
     #[test]
