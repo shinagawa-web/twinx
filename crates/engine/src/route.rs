@@ -1,6 +1,7 @@
-use std::cmp::{Ordering, Reverse};
+use std::cmp::Ordering;
 
 use crate::backtrack::{Spans, Steps};
+use crate::by_name::{ByName, names_of};
 use crate::conf::kind::Kind;
 use crate::conf::{ConfigOf, LevelOf, LocationOf, ServerOf};
 use crate::loc_tree::{self, Kind as Tree, Loc};
@@ -20,43 +21,26 @@ pub fn server<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr, host: Opti
     }
 }
 
-pub fn named<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr, host: Option<&str>, steps: &Steps) -> Result<Option<(&'a ServerOf<K>, &'a ServerName, Captures)>, Failed> {
-    named_in(config.servers.iter().filter(|s| s.listen.contains(listen)), host, steps)
+pub type Named<'a, K> = Result<Option<(&'a ServerOf<K>, &'a ServerName, Captures)>, Failed>;
+
+pub fn named<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr, host: Option<&str>, steps: &Steps) -> Named<'a, K> {
+    let Some(on) = config.by_address.all(&config.servers).get(listen) else { return Ok(None) };
+    let found = on.by_name.search(|i| names_of(&config.servers[i]), host, steps)?;
+    Ok(found.map(|(i, name, captures)| (&config.servers[i], name, captures)))
 }
 
-pub fn named_in<'a, K: Kind>(servers: impl Iterator<Item = &'a ServerOf<K>> + Clone, host: Option<&str>, steps: &Steps) -> Result<Option<(&'a ServerOf<K>, &'a ServerName, Captures)>, Failed> {
-    name_search(servers.map(|s| (s, if s.names.is_empty() { &UNNAMED[..] } else { &s.names[..] })), host, steps)
+pub fn named_in<'a, K: Kind>(servers: impl Iterator<Item = &'a ServerOf<K>>, host: Option<&str>, steps: &Steps) -> Named<'a, K> {
+    name_search(servers.map(|s| (s, names_of(s))), host, steps)
 }
 
-static UNNAMED: [ServerName; 1] = [ServerName::Exact(String::new())];
-
-pub fn name_search<'a, T: Copy>(on: impl Iterator<Item = (T, &'a [ServerName])> + Clone, host: Option<&str>, steps: &Steps) -> Result<Option<(T, &'a ServerName, Captures)>, Failed> {
-    let on = || on.clone();
-    let host = host.unwrap_or_default();
-    let mut best: Option<(u8, Reverse<usize>, T, &ServerName)> = None;
-    for (s, n) in on().flat_map(|(s, names)| names.iter().map(move |n| (s, n))) {
-        let found = match n {
-            ServerName::Exact(name) => (name == host).then_some((0, 0)),
-            ServerName::Leading(suffix) => (host.len() > suffix.len() && host.ends_with(suffix.as_str())).then_some((1, suffix.len())),
-            ServerName::Trailing(prefix) => (host.len() > prefix.len() && host.starts_with(prefix.as_str())).then_some((2, prefix.len())),
-            ServerName::Regex(_) => None,
-        };
-        let found = found.map(|(rank, len)| (rank, Reverse(len), s, n));
-        if found.as_ref().is_some_and(|f| best.as_ref().is_none_or(|b| (f.0, f.1) < (b.0, b.1))) { best = found; }
-    }
-    if let Some((_, _, s, n)) = best { return Ok(Some((s, n, Vec::new()))); }
-    for (s, n) in on().flat_map(|(s, names)| names.iter().map(move |n| (s, n))).filter(|_| !host.is_empty()) {
-        let ServerName::Regex(re) = n else { continue };
-        let Some(c) = re.captures(host, steps)? else { continue };
-        let captures = re.names().enumerate().flat_map(|(i, name)| { let v = c.get(i); [Some(i.to_string()), name.map(String::from)].into_iter().flatten().map(move |n| (n, v.to_string())) }).collect();
-        return Ok(Some((s, n, captures)));
-    }
-    Ok(None)
+pub fn name_search<'a, T: Copy>(on: impl Iterator<Item = (T, &'a [ServerName])>, host: Option<&str>, steps: &Steps) -> Result<Option<(T, &'a ServerName, Captures)>, Failed> {
+    let on: Vec<(T, &'a [ServerName])> = on.collect();
+    let by_name = ByName::new(on.iter().enumerate().map(|(i, (_, names))| (i, *names)));
+    Ok(by_name.search(|i| on[i].1, host, steps)?.map(|(i, name, captures)| (on[i].0, name, captures)))
 }
 
 pub fn default_server<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr) -> &'a ServerOf<K> {
-    let on = || config.servers.iter().filter(|s| s.listen.contains(listen));
-    on().find(|s| s.defaults.contains(listen)).or_else(|| on().next()).unwrap_or(&config.servers[0])
+    &config.servers[config.by_address.all(&config.servers).get(listen).map_or(0, |on| on.default)]
 }
 
 pub fn limited<'a, K: Kind>(level: &'a LevelOf<K>, method: &str) -> Option<&'a LevelOf<K>> {

@@ -2,6 +2,7 @@ pub mod addr;
 pub mod autoindex;
 pub mod backtrack;
 pub mod browser;
+pub mod by_name;
 pub mod cache;
 pub mod charset;
 pub mod check;

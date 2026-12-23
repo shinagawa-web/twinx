@@ -170,6 +170,7 @@ pub(super) fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mute
             config.warnings.append(&mut stapled);
             let tables = Arc::new(crate::vars::Tables { names, set, geoip: geoip.map(Arc::new) });
             for server in &mut config.servers { server.tables = tables.clone() }
+            config.by_address.all(&config.servers);
             Ok(config)
         }
         Err(e) => {

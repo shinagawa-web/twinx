@@ -2,7 +2,7 @@ use std::fmt::Debug;
 
 pub trait Kind {
     type Size: Debug + Clone + Copy + Default + PartialEq;
-    type Addr: Debug + Clone + PartialEq;
+    type Addr: Debug + Clone + Eq + std::hash::Hash;
     type LimitReq: Debug + Clone + Default;
     type LimitConn: Debug + Clone + Default;
     type AccessLog: Debug + Clone + Default;

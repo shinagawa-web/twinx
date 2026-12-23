@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use quinn::{Connection, RecvStream, SendStream};
 use tokio::sync::{Notify, mpsc, watch};
+use twinx_engine::by_name::ByName;
 
 use crate::conf::Config;
 use crate::h2::{Ended, Fields, Part, unhuffman, write_integer, write_prefixed};
@@ -131,10 +132,10 @@ fn endpoint(config: &Arc<Config>, socket: UdpSocket, addr: SocketAddr) -> Option
     };
     let default = quic(tls)?;
     let choice = |s: &crate::conf::Server| Choice { names: s.names.clone(), reject: s.level.ssl_reject_handshake, quic: tls_of(s).and_then(quic) };
-    let servers = config.servers.iter().filter(|s| s.listen.contains(&addr)).map(choice).collect();
+    let servers: Vec<Choice> = config.servers.iter().filter(|s| s.listen.contains(&addr)).map(choice).collect();
     let level = &default_server.level;
     let id_limit = level.quic_active_connection_id_limit.min(5);
-    let crypto = Crypto { default, servers, fallback: Some(choice(default_server)), id_limit };
+    let crypto = Crypto { default, by_name: by_name(&servers), servers, fallback: Some(choice(default_server)), id_limit };
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     let mut transport = transport(level.http3_stream_buffer_size);
     transport.max_concurrent_bidi_streams(quinn::VarInt::from_u64(level.http3_max_concurrent_streams).unwrap_or(quinn::VarInt::MAX));
@@ -392,9 +393,14 @@ type Quic = (Arc<quinn::crypto::rustls::QuicServerConfig>, bool, Arc<rustls::Ser
 
 struct Choice { names: Vec<crate::conf::ServerName>, reject: bool, quic: Option<Quic> }
 
+fn by_name(servers: &[Choice]) -> ByName {
+    ByName::new(servers.iter().enumerate().map(|(i, c)| (i, &c.names[..])))
+}
+
 struct Crypto {
     default: Quic,
     servers: Vec<Choice>,
+    by_name: ByName,
     fallback: Option<Choice>,
     id_limit: u64,
 }
@@ -403,10 +409,9 @@ impl Crypto {
     fn chosen(&self, hello: &[u8]) -> Result<&Quic, quinn_proto::TransportError> {
         let Some(fallback) = &self.fallback else { return Ok(&self.default) };
         let name = crate::tls::hello_name(hello).map(|n| n.strip_suffix('.').unwrap_or(&n).to_ascii_lowercase());
-        let on = self.servers.iter().map(|c| (c, &c.names[..]));
-        let found = twinx_engine::route::name_search(on, name.as_deref(), &Default::default());
+        let found = self.by_name.search(|i| &self.servers[i].names, name.as_deref(), &Default::default());
         let found = found.map_err(|failed| quinn_proto::TransportError { code: quinn_proto::TransportErrorCode::crypto(0x50), frame: None, reason: failed.0 })?;
-        let server = found.map_or(fallback, |(c, _, _)| c);
+        let server = found.map_or(fallback, |(i, _, _)| &self.servers[i]);
         if server.reject {
             return Err(quinn_proto::TransportError { code: quinn_proto::TransportErrorCode::crypto(0x70), frame: None, reason: "unrecognized name".into() });
         }
@@ -1503,7 +1508,7 @@ mod tests {
         client.alpn_protocols = vec![b"h3".to_vec(), HQ.to_vec()];
         let _busy = crate::http::tests::serving_on();
         crate::stream::block_on(async {
-            let server = quinn::ServerConfig::with_crypto(Arc::new(Crypto { default: quic_of(tls, false), servers: Vec::new(), fallback: None, id_limit: 2 }));
+            let server = quinn::ServerConfig::with_crypto(Arc::new(Crypto { default: quic_of(tls, false), servers: Vec::new(), by_name: ByName::default(), fallback: None, id_limit: 2 }));
             let endpoint = quinn::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap();
             let at = endpoint.local_addr().unwrap();
             let serving = endpoint.clone();
@@ -1533,7 +1538,7 @@ mod tests {
         let mut client = (*crate::tls::client((false, false, [false, true]), None, None).unwrap()).clone();
         client.alpn_protocols = vec![b"h3".to_vec()];
         crate::stream::block_on(async {
-            let server = quinn::ServerConfig::with_crypto(Arc::new(Crypto { default: quic_of(tls, false), servers: Vec::new(), fallback: None, id_limit: 2 }));
+            let server = quinn::ServerConfig::with_crypto(Arc::new(Crypto { default: quic_of(tls, false), servers: Vec::new(), by_name: ByName::default(), fallback: None, id_limit: 2 }));
             let endpoint = quinn::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap();
             let at = endpoint.local_addr().unwrap();
             crate::clock::spawn_local(accept(config, endpoint.clone(), "127.0.0.1:1".parse().unwrap(), false));
@@ -1581,13 +1586,15 @@ mod tests {
         };
         let exact = |n: &str| vec![crate::conf::ServerName::Exact(n.into())];
         let (default, virtual_) = (quic(false), quic(true));
+        let servers = vec![
+            Choice { names: exact("localhost"), reject: true, quic: None },
+            Choice { names: exact("virtual"), reject: false, quic: Some(virtual_.clone()) },
+            Choice { names: exact("bare"), reject: false, quic: None },
+        ];
         let crypto = Crypto {
             default: default.clone(),
-            servers: vec![
-                Choice { names: exact("localhost"), reject: true, quic: None },
-                Choice { names: exact("virtual"), reject: false, quic: Some(virtual_.clone()) },
-                Choice { names: exact("bare"), reject: false, quic: None },
-            ],
+            by_name: by_name(&servers),
+            servers,
             fallback: Some(Choice { names: Vec::new(), reject: true, quic: None }),
             id_limit: 2,
         };
@@ -1615,7 +1622,7 @@ mod tests {
         client.enable_early_data = true;
         client.resumption = rustls::client::Resumption::in_memory_sessions(8);
         let seen = crate::stream::block_on(async {
-            let server = quinn::ServerConfig::with_crypto(Arc::new(Crypto { default: quic_of(tls, true), servers: Vec::new(), fallback: None, id_limit: 2 }));
+            let server = quinn::ServerConfig::with_crypto(Arc::new(Crypto { default: quic_of(tls, true), servers: Vec::new(), by_name: ByName::default(), fallback: None, id_limit: 2 }));
             let endpoint = quinn::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap();
             let at = endpoint.local_addr().unwrap();
             let (tell, mut told) = mpsc::unbounded_channel();
