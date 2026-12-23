@@ -2408,6 +2408,38 @@ mod tests {
     }
 
     #[test]
+    fn frames_before_between_and_after_runs_of_padding_are_all_read() {
+        let (mut client, mut server, now) = quic_peers(None);
+        assert!(quic_send(&mut client, &mut server, now));
+        let packet = &mut server.inbound[0].1;
+        let suite = rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256.tls13().unwrap().quic_suite().unwrap();
+        let id = packet[6..6 + packet[5] as usize].to_vec();
+        let keys = suite.keys(&id, rustls::Side::Client, rustls::quic::Version::V1).local;
+        let source = 6 + id.len();
+        let number = source + 1 + packet[source] as usize + 1 + 2;
+        let sample = packet[number + 4..number + 4 + keys.header.sample_len()].to_vec();
+        let (first, rest) = packet.split_first_mut().unwrap();
+        keys.header.decrypt_in_place(&sample, first, &mut rest[number - 1..number + 3]).unwrap();
+        let header = number + (packet[0] & 3) as usize + 1;
+        let count = packet[number..header].iter().fold(0, |n, byte| n << 8 | u64::from(*byte));
+        let (head, payload) = packet.split_at_mut(header);
+        let len = keys.packet.decrypt_in_place(count, head, payload).unwrap().len();
+        assert!(payload[len - 100..len].iter().all(|byte| *byte == 0));
+        payload[..len].rotate_right(50);
+        payload[40] = 1;
+        let tag = keys.packet.encrypt_in_place(count, head, &mut payload[..len]).unwrap();
+        payload[len..].copy_from_slice(tag.as_ref());
+        let sample = packet[number + 4..number + 4 + keys.header.sample_len()].to_vec();
+        let (first, rest) = packet.split_first_mut().unwrap();
+        keys.header.encrypt_in_place(&sample, first, &mut rest[number - 1..header - 1]).unwrap();
+        assert!(quic_receive(&mut server, &mut client, now));
+        let stats = server.conn.as_ref().unwrap().1.stats().frame_rx;
+        assert_eq!((stats.ping, stats.crypto), (1, 1));
+        quic_drive(&mut client, &mut server, now);
+        assert!(!server.conn.as_ref().unwrap().1.is_handshaking());
+    }
+
+    #[test]
     fn the_server_keeps_the_client_first_connection_id_after_new_connection_id() {
         let (mut client, mut server, now) = quic_peers(None);
         assert!(quic_send(&mut client, &mut server, now));
