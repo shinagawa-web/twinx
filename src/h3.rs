@@ -1121,10 +1121,8 @@ async fn read_frame(recv: &mut RecvStream, frames: &mut Frames) -> Option<Result
 async fn read_checked(recv: &mut RecvStream, frames: &mut Frames, mut scan: Option<&mut Scan<'_>>, heads: bool) -> Option<Result<(u64, Vec<u8>), Broken>> {
     loop {
         if let Some(next) = frames.next(&mut scan, heads) { return Some(next) }
-        let mut chunks = [Default::default(), Default::default()];
-        let most = if heads { 2 } else { 1 };
-        match recv.read_chunks(&mut chunks[..most]).await {
-            Ok(Some(n)) => chunks[..n].iter().for_each(|chunk| frames.buf.extend_from_slice(chunk)),
+        match recv.read_chunk(usize::MAX, true).await {
+            Ok(Some(chunk)) => frames.buf.extend_from_slice(&chunk.bytes),
             Ok(None) if frames.idle() => return None,
             Err(quinn::ReadError::Reset(_)) => return Some(Err(Broken::Reset)),
             _ => return Some(Err(Broken::Bad)),
