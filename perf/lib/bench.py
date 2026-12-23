@@ -1042,6 +1042,8 @@ def main():
 
     def allocations(q, name):
         prefix, flag, out = f"{WORK}/{name}", f"{WORK}/flag-{name}", f"{WORK}/allocations-{name}"
+        if os.path.exists(out):
+            os.remove(out)
         write_prefix(prefix, q.get("files", ()), q.get("gzipped", False))
         open(flag, "wb").write(b"\0")
         wrapper = f"{WORK}/counted-{name}"
@@ -1129,7 +1131,9 @@ def main():
         out = []
         for label, path, zone in (("100 bytes", "/proxy", "10m"), ("4k", "/4k.bin", "10m"), ("100 bytes, zone of 1m", "/proxy", "1m")):
             v = {**q, "path": path, "expect": {**q["expect"], "content-length": "4096", "length": 4096} if path == "/4k.bin" else q["expect"], "before": q["before"].replace("10m", zone)}
-            prepare(v, [name], {"nginx": {}})
+            got = prepare(v, ["nginx"])["nginx"]["answer"]
+            stop("nginx")
+            prepare(v, [name], got)
             s = servers[name]
             total = 0
             for step in range(6):
@@ -1243,7 +1247,7 @@ def main():
             if "MISS stored" in q["name"]:
                 steps = [growth, allocations]
             else:
-                steps = [lambda q, n: lines(q, n, {"nginx": {}}, 1), lambda q, n: lines(q, n, {"nginx": {}}, 2), allocations, syscalls, ordered]
+                steps = [lambda q, n: lines(q, n, state["nginx"]["answer"], 1), lambda q, n: lines(q, n, state["nginx"]["answer"], 2), allocations, syscalls, ordered]
             for step in steps:
                 for name in ("nginx", "twinx"):
                     try:
