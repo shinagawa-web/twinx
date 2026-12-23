@@ -64,7 +64,7 @@ struct Tick { wall_ms: u64, mono_ms: u64 }
 
 thread_local! { static TICK: Cell<Option<Tick>> = const { Cell::new(None) } }
 
-pub fn refresh() {
+fn refresh() {
     TICK.set(Some(Tick { wall_ms: kept().as_millis() as u64, mono_ms: msec() }));
 }
 
@@ -101,13 +101,18 @@ pub fn since(at: Instant) -> Duration {
 
 #[allow(clippy::disallowed_methods)]
 pub fn spawn_local<F>(fut: F) -> tokio::task::JoinHandle<F::Output> where F: Future + 'static, F::Output: 'static {
-    tokio::task::spawn_local(Ticking::new(fut))
+    tokio::task::spawn_local(Box::pin(fut))
 }
 
-pub struct Ticking<F>(std::pin::Pin<Box<F>>);
+pub fn block_on<F: Future>(runtime: &tokio::runtime::Runtime, fut: F) -> F::Output {
+    let set = tokio::task::LocalSet::new();
+    runtime.block_on(Ticking::new(set.run_until(fut)))
+}
+
+struct Ticking<F>(std::pin::Pin<Box<F>>);
 
 impl<F: Future> Ticking<F> {
-    pub fn new(fut: F) -> Self { Ticking(Box::pin(fut)) }
+    fn new(fut: F) -> Self { Ticking(Box::pin(fut)) }
 }
 
 impl<F: Future> Future for Ticking<F> {
@@ -165,14 +170,14 @@ mod tests {
     }
 
     fn local(test: impl Future<Output = ()> + 'static) {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().on_thread_unpark(refresh).build().unwrap();
-        tokio::task::LocalSet::new().block_on(&runtime, async { crate::clock::spawn_local(test).await.unwrap() });
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        block_on(&runtime, async { crate::clock::spawn_local(test).await.unwrap() });
     }
 
     #[test]
     fn every_local_task_is_spawned_through_the_wrapper() {
         let raw = concat!("tokio::task::", "spawn_local");
-        let wrapper = format!("    {raw}(Ticking::new(fut))");
+        let wrapper = format!("    {raw}(Box::pin(fut))");
         let mut found = Vec::new();
         let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
         while let Some(dir) = dirs.pop() {
@@ -203,6 +208,18 @@ mod tests {
             busy(20);
             assert_eq!((now(), tick_msec()), (wall, mono));
             assert!(fresh() >= wall + Duration::from_millis(20) && msec() >= mono + 20);
+        });
+    }
+
+    #[test]
+    fn tasks_of_one_turn_read_one_time() {
+        local(async {
+            let read = || async { let at = (now(), tick_msec()); busy(5); at };
+            let (a, b) = (crate::clock::spawn_local(read()), crate::clock::spawn_local(read()));
+            let (a, b) = (a.await.unwrap(), b.await.unwrap());
+            assert_eq!(a, b);
+            tokio::task::yield_now().await;
+            assert!(tick_msec() >= b.1 + 10);
         });
     }
 

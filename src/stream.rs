@@ -227,7 +227,7 @@ pub async fn until<F: Future>(deadline: impl Fn() -> Option<Instant>, f: F) -> O
     }).await
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Timer {
     sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     wakes: Option<Waker>,
@@ -246,7 +246,7 @@ impl Timer {
     }
 }
 
-async fn reset_until<F: Future>(timer: &mut Timer, deadline: impl Fn() -> Option<Instant>, f: F) -> Option<F::Output> {
+pub async fn reset_until<F: Future>(timer: &mut Timer, deadline: impl Fn() -> Option<Instant>, f: F) -> Option<F::Output> {
     let (mut f, mut at) = (std::pin::pin!(f), None);
     std::future::poll_fn(|cx| {
         if let Poll::Ready(out) = f.as_mut().poll(cx) { return Poll::Ready(Some(out)) }
@@ -415,10 +415,7 @@ fn hung_up(fd: std::os::fd::RawFd) -> bool {
 pub async fn closed(tcp: &TcpStream) {
     use std::os::fd::AsRawFd;
     loop {
-        match tcp.ready(tokio::io::Interest::READABLE).await {
-            Ok(ready) if !ready.is_read_closed() => {}
-            _ => return,
-        }
+        if std::future::poll_fn(|cx| tcp.poll_read_ready(cx)).await.is_err() { return }
         if hung_up(tcp.as_raw_fd()) { return }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -441,7 +438,7 @@ pub async fn unless_closed<F: Future>(client: &Stream, f: F) -> Option<F::Output
 #[cfg(test)]
 pub fn block_on<F: Future>(f: F) -> F::Output {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    tokio::task::LocalSet::new().block_on(&rt, f)
+    crate::clock::block_on(&rt, f)
 }
 
 #[cfg(test)]

@@ -659,8 +659,8 @@ fn set_environment(config: &conf::Config) {
 
 fn serve(config: &Arc<conf::Config>, listeners: &[http::Listener], set: &sigset_t, worker: usize, single: Option<&Args>) {
     crate::clock::keep_for(config.timer_resolution);
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().on_thread_unpark(crate::clock::refresh).build().unwrap_or_else(|e| fail(&e.to_string(), None));
-    tokio::task::LocalSet::new().block_on(&runtime, async {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap_or_else(|e| fail(&e.to_string(), None));
+    crate::clock::block_on(&runtime, async {
         let accepting = http::accept(config.clone(), listeners, worker).unwrap_or_else(|e| fail(&e, None));
         let signals = signal_fd(set).unwrap_or_else(|e| fail(&format!("signalfd() failed ({e})"), None));
         let mut sig = SIGHUP;

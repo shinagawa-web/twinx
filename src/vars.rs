@@ -896,8 +896,8 @@ pub(crate) mod tests {
 
     #[test]
     fn request_time_in_one_poll_is_zero_after_a_busy_wait() {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().on_thread_unpark(crate::clock::refresh).build().unwrap();
-        let (now, later) = tokio::task::LocalSet::new().block_on(&runtime, async {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (now, later) = crate::clock::block_on(&runtime, async {
             crate::clock::spawn_local(async {
                 let t = Template::parse("$request_time").unwrap();
                 let r = Request { started: crate::clock::Stamp::now(), ..request() };
@@ -914,8 +914,8 @@ pub(crate) mod tests {
 
     #[test]
     fn connection_time_in_one_poll_is_zero_after_a_busy_wait() {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().on_thread_unpark(crate::clock::refresh).build().unwrap();
-        let (now, later) = tokio::task::LocalSet::new().block_on(&runtime, async {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (now, later) = crate::clock::block_on(&runtime, async {
             crate::clock::spawn_local(async {
                 let t = Template::parse("$connection_time").unwrap();
                 let r = Request { connected: crate::clock::tick_instant(), ..request() };
@@ -938,8 +938,8 @@ pub(crate) mod tests {
 
     #[test]
     fn date_time_local_and_msec_in_one_poll_keep_one_second_over_a_boundary() {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().on_thread_unpark(crate::clock::refresh).build().unwrap();
-        let (second, date, local, msec, real) = tokio::task::LocalSet::new().block_on(&runtime, async {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (second, date, local, msec, real) = crate::clock::block_on(&runtime, async {
             crate::clock::spawn_local(async {
                 let second = crate::clock::seconds();
                 while chrono::Utc::now().timestamp() <= second { std::hint::spin_loop() }

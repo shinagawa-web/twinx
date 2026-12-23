@@ -90,11 +90,12 @@ pub struct Conn {
     requests: u64,
     pub slot: Option<crate::h2::Slot>,
     pub seat: Option<crate::http::Seat>,
+    pub timer: crate::stream::Timer,
 }
 
 impl Conn {
     pub fn new(stream: Stream, opened: Instant) -> Conn {
-        Conn { stream, h2: None, opened, requests: 1, slot: None, seat: None }
+        Conn { stream, h2: None, opened, requests: 1, slot: None, seat: None, timer: Default::default() }
     }
 
     fn quiet(&mut self) -> bool {
@@ -552,7 +553,7 @@ impl Upstream {
 
     pub fn take_for(&self, addr: &Addr, tag: usize, h2: bool) -> Option<Conn> {
         let keepalive = self.keepalive.as_ref()?;
-        let (mut cache, now) = (self.cache.lock().unwrap(), Instant::now());
+        let (mut cache, now) = (self.cache.lock().unwrap(), crate::clock::tick_instant());
         let mut from = 0;
         loop {
             from += cache.idle.iter().skip(from).position(|i| i.addr == *addr && (!keepalive.local || i.tag == tag) && i.conn.h2.is_some() == h2)?;
@@ -565,13 +566,13 @@ impl Upstream {
 
     pub fn put(self: &Arc<Self>, mut conn: Conn, addr: Addr, tag: usize) {
         let Some(keepalive) = &self.keepalive else { return };
-        let now = Instant::now();
+        let now = crate::clock::tick_instant();
         if conn.requests >= keepalive.requests || now.duration_since(conn.opened) > keepalive.time { return }
         if CLOSING.get() || !conn.stream.drained() { return }
         let mut cache = self.cache.lock().unwrap();
         if cache.waker.as_ref().is_some_and(|w| !conn.register(w)) { return }
         if cache.idle.len() as u64 >= keepalive.max { cache.idle.pop_back(); }
-        cache.idle.push_front(Idle { conn, addr, tag, until: now.checked_add(keepalive.timeout) });
+        cache.idle.push_front(Idle { conn, addr, tag, until: now.checked_add(keepalive.timeout.saturating_add(Duration::from_millis(1))) });
         if cache.waker.is_some() { return }
         cache.waker = Some(Waker::noop().clone());
         drop(cache);
@@ -1074,6 +1075,7 @@ mod tests {
             let ((a, a_other, _), (b, b_other, _)) = (open(&l).await, open(&l).await);
             u.put(a, addr.into(), 0);
             pause(60);
+            tokio::task::yield_now().await;
             assert!(u.take(&addr, 0).is_none());
             assert!(idle(&u) == 0 && closed(&a_other));
             u.put(b, addr.into(), 0);

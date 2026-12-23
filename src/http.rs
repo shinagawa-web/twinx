@@ -5040,7 +5040,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         None => { many.resize(up.peers.len(), false); &mut many[..] }
     };
     let (mut addrs, mut times, mut bytes) = (String::new(), Vec::with_capacity(1), Vec::with_capacity(1));
-    let (mut statuses, limit, first, mut failed) = (String::new(), level.proxy_next_upstream_tries, Instant::now(), "error");
+    let (mut statuses, limit, first, mut failed) = (String::new(), level.proxy_next_upstream_tries, crate::clock::tick_instant(), "error");
     let (mut tries, next) = (if limit > 0 { up.tries().min(limit) } else { up.tries() }, |cond: &str| level.proxy_next_upstream.iter().any(|c| c == cond));
     let next_status = |status: u16| level.proxy_next_upstream.iter().any(|c| c.strip_prefix("http_").is_some_and(|c| c.parse() == Ok(status)));
     let resend = !(pass_body && unread.is_some()) && (!matches!(r.method.as_str(), "POST" | "LOCK" | "PATCH") || next("non_idempotent"));
@@ -5145,7 +5145,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         if unanswered { listed(&mut statuses, "-") } else { listed(&mut statuses, status.unwrap_or(502)) }
         let timeout = level.proxy_next_upstream_timeout;
         let timed_out = answer.as_ref().is_some_and(|a| a.generated);
-        let again = if timed_out { next("timeout") } else { status.map_or(next(failure), |s| tries > 0 && next_status(s)) } && (timeout.is_zero() || first.elapsed() < timeout) && (resend || !begun);
+        let again = if timed_out { next("timeout") } else { status.map_or(next(failure), |s| tries > 0 && next_status(s)) } && (timeout.is_zero() || crate::clock::since(first) < timeout) && (resend || !begun);
         match kept.filter(|_| !again) {
             Some(conn) if level.proxy_h2 => if let Some(slot) = slot.as_ref().filter(|slot| answer.as_ref().is_some_and(|a| a.rest.is_none()) && (conn.is_some() || slot.lock().unwrap().bodiless)) {
                 crate::h2::give_back(slot, (up.clone(), addr.clone(), tag, Some(level.proxy_read_timeout).filter(|t| !t.is_zero())));
@@ -5578,14 +5578,16 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
         bytes[2] += Box::pin(pass_body(u, client.as_deref_mut().ok_or(Other(String::new()))?, max, (s, send), answered.as_ref().map(Answered::Tcp).or(ended.map(Answered::Ended)))).await?;
         cut = u.cut;
     }
-    let passed = Instant::now();
+    let begun = std::cell::OnceCell::new();
+    let passed = || *begun.get_or_init(Instant::now);
+    if conn.slot.is_some() { passed(); }
     let timer = || {
         let state = conn.slot.as_ref().map(|slot| { let e = slot.lock().unwrap(); (e.sent, e.moved) });
         let left = |from: Instant, time: Option<Duration>| time.map(|t| t.saturating_sub(from.elapsed()));
         match state {
-            None => (left(passed, wait), READING_HEAD),
+            None => (left(passed(), wait), READING_HEAD),
             Some((Some(at), _)) => (left(at, wait), READING_HEAD),
-            Some((None, moved)) => (left(moved.map_or(passed, |m| m.max(passed)), send), SENDING),
+            Some((None, moved)) => (left(moved.map_or(passed(), |m| m.max(passed())), send), SENDING),
         }
     };
     let (head, given, end, status) = loop {
@@ -5606,8 +5608,12 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
                     let action = if answer.is_empty() { "sending request to upstream" } else { READING_HEAD };
                     return Err(Gone(watched.and_then(|c| client_gone(c, action)).unwrap_or_default()))
                 }
-                () = &mut halt => return Err(Gone(String::new())),
+                () = std::future::poll_fn(|_| if HALTED.load(Ordering::SeqCst) { Poll::Ready(()) } else { Poll::Pending }) => return Err(Gone(String::new())),
                 n = async { loop {
+                    if conn.slot.is_none() {
+                        let by = || wait.and_then(|t| passed().checked_add(t));
+                        break crate::stream::reset_until(&mut conn.timer, by, crate::stream::lend(s, &mut answer, room)).await.ok_or(READING_HEAD)
+                    }
                     let (left, action) = timer();
                     let time = if action == SENDING { left.into_iter().chain(wait).min() } else { left };
                     if let Some(n) = within(time, crate::stream::lend(s, &mut answer, room)).await { break Ok(n) }
@@ -5618,6 +5624,7 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
                     Ok(_) => {}
                     Err(e) => return Err(Closed(format!("{} while {READING_HEAD}", read_failed("recv", &e)))),
                 },
+                () = &mut halt => return Err(Gone(String::new())),
             }
             bytes[1] = answer.len() as u64;
         };
@@ -6427,9 +6434,6 @@ pub(crate) mod tests {
             let future = std::mem::ManuallyDrop::new(serving(Arc::new(config), stream, false, (addr, addr, (addr, 0)), Busy));
             let size = size_of_val(&*future);
             assert!(size < 4096, "{size} bytes");
-            let wrapped = std::mem::ManuallyDrop::new(crate::clock::Ticking::new(std::mem::ManuallyDrop::into_inner(future)));
-            let spawned = size_of_val(&*wrapped);
-            assert!(spawned <= size + 16, "{spawned} bytes spawned for a {size} byte connection");
         });
     }
 
@@ -6517,7 +6521,7 @@ pub(crate) mod tests {
     }
 
     fn exchanged_bytes(s: &Server, target: &str) -> Vec<u8> {
-        block_on(crate::clock::Ticking::new(async {
+        block_on(async {
             let (mut stream, mut out) = pair().await;
             let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n"));
             exchange(&mut stream, s, &r, Ok(()), location(s, &r.uri), "127.0.0.1:8080".parse().unwrap(), &[]).await;
@@ -6525,7 +6529,7 @@ pub(crate) mod tests {
             let mut got = Vec::new();
             out.read_to_end(&mut got).await.unwrap();
             got
-        }))
+        })
     }
 
     #[test]
@@ -7826,8 +7830,8 @@ pub(crate) mod tests {
     fn upstream_times_in_one_poll_are_equal_after_a_busy_wait() {
         let _busy = serving_on();
         let level = Level { proxy_buffer_size: 4096, proxy_read_timeout: Duration::from_secs(1), ..Level::default() };
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().on_thread_unpark(crate::clock::refresh).build().unwrap();
-        let (time, took, fetched) = tokio::task::LocalSet::new().block_on(&runtime, async move {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (time, took, fetched) = crate::clock::block_on(&runtime, async move {
             crate::clock::spawn_local(async move {
                 let (ours, mut theirs) = tokio::io::duplex(65536);
                 tokio::io::AsyncWriteExt::write_all(&mut theirs, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await.unwrap();
@@ -7842,6 +7846,27 @@ pub(crate) mod tests {
         });
         assert!(fetched && took >= Duration::from_millis(30));
         assert_eq!(time, [Some(0); 3]);
+    }
+
+    #[test]
+    fn a_kept_timer_of_a_connection_does_not_shorten_proxy_read_timeout() {
+        let _busy = serving_on();
+        let level = Level { proxy_buffer_size: 4096, proxy_read_timeout: Duration::from_millis(60), ..Level::default() };
+        block_on(async {
+            for armed in [0, 20] {
+                let (ours, _theirs) = tokio::io::duplex(65536);
+                let start = Instant::now();
+                let mut conn = Conn::new(Stream::Pipe(ours.into()), start);
+                let by = || Some(start + Duration::from_millis(armed));
+                {
+                    let mut waits = std::pin::pin!(crate::stream::reset_until(&mut conn.timer, by, std::future::pending::<()>()));
+                    if armed == 0 { assert!(waits.as_mut().await.is_none()) } else { assert!(crate::stream::at_once(waits.as_mut()).await.is_none()) }
+                }
+                let asked = Instant::now();
+                let fetched = fetch(conn, start, (b"GET / HTTP/1.0\r\n\r\n", None), &level, None, (&mut [None; 3], &mut [0; 3]), &|_| 0, None, 0, (false, false, true)).await;
+                assert!(matches!(fetched, Err(NoAnswer::TimedOut(READING_HEAD))) && asked.elapsed() >= Duration::from_millis(60));
+            }
+        });
     }
 
     #[test]
