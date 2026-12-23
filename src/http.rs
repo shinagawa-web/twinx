@@ -5371,7 +5371,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let named = !(level.scgi || level.uwsgi || level.proxy_h2 && cache.is_none());
     let url = |peer: &Addr, uri: &str| format!("{scheme}://{}", peer.with_uri(if named { uri } else { "" }));
     let unmarked = |peer: &dyn std::fmt::Display, uri: &str| format!("{scheme}://{peer}{}", if named { uri } else { "" });
-    let answer = loop {
+    let got = loop {
         let Some(i) = up.choose(tried, &mut hashed) else {
             log_at(level, r, "error", "no live upstreams while connecting to upstream", &unmarked(&host, &uri));
             listed(&mut addrs, if up.name.is_empty() { host } else { &up.name });
@@ -5381,12 +5381,14 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         let (addr, mut held) = (up.peers[i].addr.clone(), Some(up.held(i)));
         last = Some(i);
         listed(&mut addrs, up.addr_text(i));
-        let taken = up.take_for(&addr, tag, level.proxy_h2);
-        let cached = taken.is_some();
-        let socket = bind.filter(|_| taken.is_none()).and_then(|b| if let Addr::Inet(a) = &addr { Some(bound(a, b)) } else { None });
+        let (taken, cached, handshake) = {
+            let taken = up.take_for(&addr, tag, level.proxy_h2);
+            let (cached, handshake) = (taken.is_some(), p.ssl && taken.as_ref().is_none_or(|c| matches!(c.stream, Stream::Tcp(_))));
+            (taken, cached, handshake)
+        };
+        let socket = bind.filter(|_| !cached).and_then(|b| if let Addr::Inet(a) = &addr { Some(bound(a, b)) } else { None });
         if socket.as_ref().is_some_and(Option::is_none) { return special(500); }
         let (start, mut time, mut counted) = (crate::clock::tick_instant(), [None; 3], [0; 3]);
-        let handshake = p.ssl && taken.as_ref().is_none_or(|c| matches!(c.stream, Stream::Tcp(_)));
         let names = level.proxy_ssl.certificate_vars.as_ref().filter(|_| handshake).map(|(c, k, prefix)| (c.render(r, &Sent::default()), k.render(r, &Sent::default()), prefix));
         let tls = match (names.filter(|(c, ..)| !c.is_empty()), level.proxy_ssl.client().filter(|_| handshake)) {
             (Some((c, k, prefix)), Some(base)) => match crate::tls::client_cert(base, (&prefix.join(c), &crate::tls::key_path(prefix, &k), level.proxy_ssl.password_file.as_deref()), level.proxy_ssl.certificate_cache.as_deref()) {
@@ -5399,7 +5401,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         let conn = match (taken, &tls) {
             (Some(conn), None) => Ok(conn),
             (taken, tls) => {
-                let seat = match taken.is_none().then(seat).transpose() {
+                let seat = match (!cached).then(seat).transpose() {
                     Ok(seat) => seat,
                     Err(n) => { log_at(level, r, "alert", &format!("{n} worker_connections are not enough while {CONNECTING}"), &url(&addr, &uri)); return special(500) }
                 };
@@ -5428,7 +5430,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
             c
         });
         let begun = conn.is_ok();
-        let mut fetched = match conn {
+        let fetched = match conn {
             Ok(conn) => {
                 time[0] = Some(crate::clock::since(connecting).as_millis());
                 if handed.is_some() { counted[2] = sending.length; }
@@ -5436,6 +5438,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
             }
             Err(e) => Err(e),
         };
+        let mut fetched = fetched;
         if cacheable && fetched.is_ok() && client.as_deref().is_some_and(went) { fetched = Err(NoAnswer::Gone(String::new())); }
         let trailers = slot.as_ref().filter(|_| level.proxy_pass_trailers).map(|slot| Trailers { slot: slot.clone(), hide: level.proxy_hide_header.clone(), pass: level.proxy_pass_header.clone(), to: r.shared.clone() });
         if let (Some(t), Ok((_, Some(c)))) = (&trailers, &mut fetched) { Box::pin(t.take(&mut c.stream, Some(level.proxy_read_timeout))).await; }
@@ -5498,6 +5501,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         }
         if !again || tries == 0 { break answer }
     };
+    let answer = got;
     recycle_asked(req);
     if let (Some(zone), Some(a), Some(e)) = (cache, answer.as_ref().filter(|a| a.status == 304 && !a.generated), stale.as_ref().filter(|_| revalidate)) {
         noted("REVALIDATED");
@@ -6891,7 +6895,7 @@ pub(crate) mod tests {
         let (_, r) = request("GET / HTTP/1.0\n\n");
         let level = &config.servers[0].locations[0].level;
         let size = size_of_val(&proxy(level.proxy.as_ref().unwrap(), level, &r, "/", None));
-        assert!(size < 4096, "{size} bytes");
+        assert!(size < 3328, "{size} bytes");
         let size = size_of_val(&handled(level, &r, "/", None, || special(404)));
         assert!(size < 256, "{size} bytes");
     }
