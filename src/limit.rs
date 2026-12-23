@@ -2,7 +2,7 @@ use std::sync::{Arc, OnceLock};
 
 pub use twinx_engine::limit::*;
 
-use crate::vars::{Render, Request, Sent, Template};
+use crate::vars::{Evaluate, Now, Part, Render, Request, Sent, Template};
 
 #[derive(Debug)]
 pub struct Zone {
@@ -113,8 +113,15 @@ pub fn built_conn<K>(plain: &[ConnPlain], zones: &[Arc<ConnZone<K>>]) -> Vec<Con
     plain.iter().filter_map(|p| zones.iter().find(|z| z.name == p.zone).map(|zone| ConnLimit { zone: Arc::clone(zone), max: p.max })).collect()
 }
 
+fn key(of: &Template, r: &Request) -> Vec<u8> {
+    let sent = Sent::default();
+    let [Part::Var(var)] = of.0.as_slice() else { return crate::vars::into_bytes(of.render(r, &sent)) };
+    let value = var.value(r, &sent, &Now::default()).unwrap_or_default();
+    if crate::vars::plain(&value) { value } else { crate::vars::bytes(&crate::vars::text(&value)) }
+}
+
 pub fn hold<'a>(limits: &'a [ConnLimit], r: &Request) -> Option<Result<Vec<Held>, &'a str>> {
-    hold_with(limits, |k| crate::vars::bytes(&k.render(r, &Sent::default())))
+    hold_with(limits, |k| key(k, r))
 }
 
 pub fn hold_with<'a, K>(limits: &'a [ConnLimit<K>], key: impl Fn(&K) -> Vec<u8>) -> Option<Result<Vec<Held>, &'a str>> {
@@ -147,7 +154,7 @@ pub fn verdict<'a>(limits: &'a [Limit], r: &Request) -> Option<Verdict<'a>> {
     let now = crate::clock::tick_msec();
     let mut found = Vec::new();
     for (i, limit) in limits.iter().enumerate() {
-        let key = crate::vars::bytes(&limit.zone.key.render(r, &Sent::default()));
+        let key = key(&limit.zone.key, r);
         if key.is_empty() || key.len() > usize::from(u16::MAX) { continue }
         let (mut over, last) = (0, i + 1 == limits.len());
         shm(&limit.zone.shm).update(&key, |v| {
@@ -259,6 +266,19 @@ mod tests {
         assert_eq!(hold_with(&both, |k| k.clone()).unwrap().unwrap_err(), "conn_with_a");
         let held = hold_with(std::slice::from_ref(&a), |k| k.clone()).unwrap().unwrap();
         assert_eq!(held.len(), 1);
+    }
+
+    #[test]
+    fn a_key_is_what_its_template_renders() {
+        let mut r = crate::vars::tests::request();
+        r.shared = Default::default();
+        for ip in ["192.168.0.1", "244.143.188.128", "1.2.3.4", "0.0.0.0", "f48f:bc80::1", "2001:db8::f4"] {
+            r.peer.set((ip.parse::<std::net::IpAddr>().unwrap(), 1).into());
+            for text in ["$binary_remote_addr", "$remote_addr", "$uri", "$arg_none", "$arg_b", "$limit_req_status", "a", "$uri$binary_remote_addr"] {
+                let of = Template::parse(text).unwrap();
+                assert_eq!(key(&of, &r), crate::vars::bytes(&of.render(&r, &Sent::default())), "{text} {ip}");
+            }
+        }
     }
 
     #[test]

@@ -55,7 +55,7 @@ pub fn bind(path: &Path, backlog: i32) -> std::io::Result<TcpListener> {
     Ok(unsafe { TcpListener::from_raw_fd(socket.into_raw_fd()) })
 }
 
-pub fn accept(listener: &TcpListener) -> std::io::Result<(TcpStream, SocketAddr)> {
+pub fn accept(listener: &impl std::os::fd::AsFd) -> std::io::Result<(TcpStream, SocketAddr)> {
     let socket = socket2::SockRef::from(listener).accept()?.0;
     Ok((unsafe { TcpStream::from_raw_fd(socket.into_raw_fd()) }, PEER))
 }
