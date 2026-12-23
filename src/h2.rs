@@ -1,9 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll, Waker, ready};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::conf::Config;
@@ -1113,17 +1115,13 @@ pub struct Framing { pub authority: bool, pub chunked: bool, pub length: u64 }
 pub type Slot = Arc<std::sync::Mutex<Ending>>;
 
 pub async fn upstream(mut conn: Conn, mut pipe: tokio::io::DuplexStream, scheme: &str, head_size: usize, slot: Slot, framing: Framing) {
-    let kept = conn.h2.take();
-    let (up, mut out) = (&mut conn.stream, if kept.is_none() { PREFACE.to_vec() } else { Vec::new() });
-    let Session { id, mut window, mut initial, mut recv, mut skipped } = kept.as_deref().copied().unwrap_or_default();
-    let (mut buf, mut got) = (Vec::new(), Vec::new());
-    let (asked, hand) = { let slot = slot.lock().unwrap(); (slot.asked.clone(), slot.hand) };
-    let mut body = if framing.chunked { Body::Chunked(0, false) } else { Body::Length(framing.length) };
+    let (kept, mut buf) = (conn.h2.take(), Vec::new());
+    let asked = slot.lock().unwrap().asked.clone();
     let (head_method, text);
     let block = match &asked {
         Some(asked) => {
             head_method = asked.head_method;
-            if body != Body::Length(0) { let _ = at_once(read_more(&mut pipe, &mut buf, if framing.chunked { 4096 } else { framing.length.min(16384) as usize })).await; }
+            if framing.chunked || framing.length > 0 { let _ = at_once(read_more(&mut pipe, &mut buf, if framing.chunked { 4096 } else { framing.length.min(16384) as usize })).await; }
             &asked.block
         }
         None => {
@@ -1132,127 +1130,194 @@ pub async fn upstream(mut conn: Conn, mut pipe: tokio::io::DuplexStream, scheme:
             &text
         }
     };
-    if kept.is_none() {
-        frame(&mut out, SETTINGS, 0, 0, &[0, 1, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 4, 0x7f, 0xff, 0xff, 0xff]);
-        frame(&mut out, WINDOW_UPDATE, 0, 0, &((MAX_WINDOW - 65535) as u32).to_be_bytes());
-    }
-    let mut ended = body == Body::Length(0);
-    header_frames(&mut out, id, block, 16384, ended);
-    let (mut stream_window, mut stream_recv, mut pending, mut finished) = (initial, MAX_WINDOW, Vec::new(), ended);
-    let mut data_sent = 0;
-    let (mut table, mut answer) = (Table { entries: VecDeque::new(), size: 0, used: 0, limit: 0 }, None::<(u8, Vec<u8>)>);
-    let (mut headed, mut hinted, mut size, mut deaf) = (false, false, 0, false);
-    let (mut no_body, mut bodiless, mut keep, mut rest) = (head_method, false, true, None);
-    let mut left = None::<u64>;
+    let mut talk = Talk::new(kept, (block, head_method), (buf, framing), head_size, slot);
+    let (up, mut deaf, mut rest) = (&mut conn.stream, false, None);
     loop {
-        if finished { buf.clear(); }
-        finished |= body.take(&mut buf, &mut pending);
-        let can = pending.len().min(window.min(stream_window).max(0) as usize);
-        out.reserve(can + can.div_ceil(16384) * 9);
-        let mut at = 0;
-        loop {
-            let n = (pending.len() - at).min(16384).min(window.min(stream_window).max(0) as usize);
-            let last = finished && at + n == pending.len();
-            if ended || n == 0 && !last { break }
-            ended = last;
-            frame(&mut out, DATA, if ended { END_STREAM } else { 0 }, id, &pending[at..at + n]);
-            (at, window, stream_window, data_sent) = (at + n, window - n as i64, stream_window - n as i64, data_sent + 9 + n as u64);
-        }
-        pending.drain(..at);
-        let (frames, had) = (std::mem::take(&mut out), buf.len());
+        talk.frames();
+        let (frames, had) = (std::mem::take(&mut talk.out), talk.buf.len());
         if !frames.is_empty() && !deaf {
             tokio::select! {
-                sent = within(rest.flatten(), up.write_all(&frames)) => { deaf = !matches!(sent, Some(Ok(()))); slot.lock().unwrap().moved = Some(std::time::Instant::now()); }
-                () = unwanted(&mut pipe, &mut buf), if rest.is_none() => return,
+                sent = within(rest.flatten(), up.write_all(&frames)) => { deaf = !matches!(sent, Some(Ok(()))); talk.moved(); }
+                () = unwanted(&mut pipe, &mut talk.buf), if rest.is_none() => return,
             }
-            if buf.len() > had { continue }
+            if talk.buf.len() > had { continue }
         }
-        if ended { slot.lock().unwrap().sent.get_or_insert_with(std::time::Instant::now); }
-        got.reserve(4096);
+        talk.sent();
+        talk.got.reserve(4096);
         tokio::select! {
-            n = pipe.read_buf(&mut buf), if rest.is_none() => if n.unwrap_or(0) == 0 {
-                rest = slot.lock().unwrap().home.as_ref().map(|h| h.3);
-                if rest.is_none() || !keep || !ended { return }
+            n = pipe.read_buf(&mut talk.buf), if rest.is_none() => if n.unwrap_or(0) == 0 {
+                rest = talk.slot.lock().unwrap().home.as_ref().map(|h| h.3);
+                if rest.is_none() || !talk.keep || !talk.ended { return }
             },
-            n = within(rest.flatten(), up.read_buf(&mut got)) => if n.and_then(Result::ok).unwrap_or(0) == 0 {
-                if let Some(&[a, b, c, DATA, flags, ..]) = got.get(..9).filter(|f| headed && f[5..] == id.to_be_bytes()) {
-                    let (p, padded) = (&got[9..], usize::from(flags & PADDED != 0));
-                    let padding = if padded == 1 { p.first().copied().unwrap_or(0) } else { 0 };
-                    let end = (u32::from_be_bytes([0, a, b, c]) as usize).saturating_sub(padding.into());
-                    let _ = pipe.write_all(p.get(padded..end.min(p.len())).unwrap_or_default()).await;
-                }
+            n = within(rest.flatten(), up.read_buf(&mut talk.got)) => if n.and_then(Result::ok).unwrap_or(0) == 0 {
+                if let Some(data) = talk.cut_short() { let _ = pipe.write_all(data).await; }
                 return
             },
         }
-        slot.lock().unwrap().heard = Some(std::time::Instant::now());
+        let (to_pipe, came) = talk.read();
+        if pipe.write_all(&to_pipe).await.is_err() || came == Heard::Failed { return }
+        if came == Heard::Whole {
+            let Some(session) = talk.over(deaf) else { return };
+            let mut sent = async || talk.out.is_empty() || at_once(async { up.write_all(&talk.out).await.is_ok() && up.flush().await.is_ok() }).await == Some(true);
+            if !sent().await { return }
+            return talk.release(conn, session)
+        }
+    }
+}
+
+#[derive(PartialEq)]
+enum Heard { Part, Whole, Failed }
+
+struct Talk {
+    slot: Slot, hand: bool, id: u32, head_size: usize,
+    window: i64, initial: i64, recv: i64, skipped: u64, stream_window: i64, stream_recv: i64, data_sent: u64,
+    out: Vec<u8>, got: Vec<u8>, buf: Vec<u8>, pending: Vec<u8>, body: Body, finished: bool, ended: bool,
+    table: Table, answer: Option<(u8, Vec<u8>)>, headed: bool, hinted: bool, size: usize,
+    head_method: bool, no_body: bool, bodiless: bool, keep: bool, left: Option<u64>,
+}
+
+impl Talk {
+    fn new(kept: Option<Box<Session>>, (block, head_method): (&[u8], bool), (buf, framing): (Vec<u8>, Framing), head_size: usize, slot: Slot) -> Talk {
+        let Session { id, window, initial, recv, skipped } = kept.as_deref().copied().unwrap_or_default();
+        let body = if framing.chunked { Body::Chunked(0, false) } else { Body::Length(framing.length) };
+        let mut out = Vec::with_capacity(block.len() + 96);
+        if kept.is_none() {
+            out.extend_from_slice(PREFACE);
+            frame(&mut out, SETTINGS, 0, 0, &[0, 1, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 4, 0x7f, 0xff, 0xff, 0xff]);
+            frame(&mut out, WINDOW_UPDATE, 0, 0, &((MAX_WINDOW - 65535) as u32).to_be_bytes());
+        }
+        let ended = body == Body::Length(0);
+        header_frames(&mut out, id, block, 16384, ended);
+        let hand = slot.lock().unwrap().hand;
+        Talk {
+            slot, hand, id, head_size,
+            window, initial, recv, skipped, stream_window: initial, stream_recv: MAX_WINDOW, data_sent: 0,
+            out, got: Vec::new(), buf, pending: Vec::new(), body, finished: ended, ended,
+            table: Table { entries: VecDeque::new(), size: 0, used: 0, limit: 0 }, answer: None, headed: false, hinted: false, size: 0,
+            head_method, no_body: head_method, bodiless: false, keep: true, left: None,
+        }
+    }
+
+    fn moved(&self) { self.slot.lock().unwrap().moved = Some(Instant::now()); }
+
+    fn sent(&self) {
+        if self.ended { self.slot.lock().unwrap().sent.get_or_insert_with(Instant::now); }
+    }
+
+    fn cut_short(&self) -> Option<&[u8]> {
+        let &[a, b, c, _, flags, ..] = self.got.get(..9).filter(|f| self.headed && f[3] == DATA && f[5..] == self.id.to_be_bytes())? else { return None };
+        let (p, padded) = (&self.got[9..], usize::from(flags & PADDED != 0));
+        let padding = if padded == 1 { p.first().copied().unwrap_or(0) } else { 0 };
+        let end = (u32::from_be_bytes([0, a, b, c]) as usize).saturating_sub(padding.into());
+        p.get(padded..end.min(p.len()))
+    }
+
+    fn over(&mut self, deaf: bool) -> Option<Session> {
+        self.skipped += self.data_sent;
+        self.keep &= self.skipped < 4 << 20;
+        let clean = self.keep && !deaf && self.ended && self.got.is_empty() && (!self.bodiless || self.out.is_empty());
+        clean.then_some(Session { id: self.id + 2, window: self.window, initial: self.initial, recv: self.recv, skipped: self.skipped })
+    }
+
+    fn release(&self, mut conn: Conn, session: Session) {
+        conn.h2 = Some(Box::new(session));
+        let mut ending = self.slot.lock().unwrap();
+        match ending.home.take() {
+            Some((up, addr, tag, _)) => up.put(conn, addr, tag),
+            None => ending.conn = Some(conn),
+        }
+    }
+
+    fn frames(&mut self) {
+        let Talk { id, window, stream_window, data_sent, out, buf, pending, body, finished, ended, .. } = self;
+        let id = *id;
+        if *finished { buf.clear(); }
+        *finished |= body.take(buf, pending);
+        let can = pending.len().min((*window).min(*stream_window).max(0) as usize);
+        out.reserve(can + can.div_ceil(16384) * 9);
+        let mut at = 0;
+        loop {
+            let n = (pending.len() - at).min(16384).min((*window).min(*stream_window).max(0) as usize);
+            let last = *finished && at + n == pending.len();
+            if *ended || n == 0 && !last { break }
+            *ended = last;
+            frame(out, DATA, if *ended { END_STREAM } else { 0 }, id, &pending[at..at + n]);
+            (at, *window, *stream_window, *data_sent) = (at + n, *window - n as i64, *stream_window - n as i64, *data_sent + 9 + n as u64);
+        }
+        pending.drain(..at);
+    }
+
+    fn read(&mut self) -> (Vec<u8>, Heard) {
+        self.slot.lock().unwrap().heard = Some(Instant::now());
+        let (id, head_size, head_method, hand) = (self.id, self.head_size, self.head_method, self.hand);
         let (mut to_pipe, mut head_end, mut done, mut reset, mut failed) = (Vec::new(), 0, false, false, false);
         let mut why = String::new();
-        while got.len() >= 9 {
-            let (len, kind, flags, sid) = (u32::from_be_bytes([0, got[0], got[1], got[2]]) as usize, got[3], got[4], u32::from_be_bytes([got[5], got[6], got[7], got[8]]) & 0x7fff_ffff);
-            let block = sid == id && matches!(kind, HEADERS | CONTINUATION) && !headed;
+        while self.got.len() >= 9 {
+            let (len, kind, flags, sid) = (u32::from_be_bytes([0, self.got[0], self.got[1], self.got[2]]) as usize, self.got[3], self.got[4], u32::from_be_bytes([self.got[5], self.got[6], self.got[7], self.got[8]]) & 0x7fff_ffff);
+            let block = sid == id && matches!(kind, HEADERS | CONTINUATION) && !self.headed;
             let misplaced = if sid == 0 { matches!(kind, DATA | HEADERS | CONTINUATION | RST_STREAM) } else { matches!(kind, SETTINGS | PING | GOAWAY) };
-            failed = wrong_length(kind, flags, len) || block && size + 9 + len > head_size || sid == id && (kind == DATA && !headed || done && !matches!(kind, RST_STREAM | WINDOW_UPDATE)) || sid != id && sid != 0 && !(sid < id && matches!(kind, RST_STREAM | WINDOW_UPDATE)) || misplaced || kind == PUSH_PROMISE || kind == DATA && len as i64 > recv.min(stream_recv) || answer.is_some() != (kind == CONTINUATION);
+            failed = wrong_length(kind, flags, len) || block && self.size + 9 + len > head_size || sid == id && (kind == DATA && !self.headed || done && !matches!(kind, RST_STREAM | WINDOW_UPDATE)) || sid != id && sid != 0 && !(sid < id && matches!(kind, RST_STREAM | WINDOW_UPDATE)) || misplaced || kind == PUSH_PROMISE || kind == DATA && len as i64 > self.recv.min(self.stream_recv) || self.answer.is_some() != (kind == CONTINUATION);
             if failed {
                 why = if len > 16384 { format!("upstream sent too large http2 frame: {len}") }
                     else if wrong_length(kind, flags, len) { format!("upstream sent {} frame with invalid length: {len}", named(kind)) }
                     else if kind == PUSH_PROMISE { "upstream sent unexpected push promise frame".to_string() }
-                    else if block && size + 9 + len > head_size { "upstream sent too big header".to_string() }
+                    else if block && self.size + 9 + len > head_size { "upstream sent too big header".to_string() }
                     else if sid != id && sid != 0 { format!("upstream sent frame for unknown stream {sid}") }
                     else if sid == id && done { format!("upstream sent frame for closed stream {sid}") }
-                    else if kind == DATA && headed && len as i64 > recv.min(stream_recv) {
-                        let (of, window) = if stream_recv < recv { ("stream", stream_recv) } else { ("connection", recv) };
+                    else if kind == DATA && self.headed && len as i64 > self.recv.min(self.stream_recv) {
+                        let (of, window) = if self.stream_recv < self.recv { ("stream", self.stream_recv) } else { ("connection", self.recv) };
                         format!("upstream violated {of} flow control, received {len} data frame with window {window}")
                     }
                     else { format!("upstream sent unexpected http2 frame: {kind}") };
             }
-            if failed || got.len() < 9 + len { break }
-            if block { size += 9 + len; }
-            let p: Vec<u8> = got.drain(..9 + len).skip(9).collect();
+            if failed || self.got.len() < 9 + len { break }
+            if block { self.size += 9 + len; }
+            let p: Vec<u8> = self.got.drain(..9 + len).skip(9).collect();
             let word = |at: usize| u32::from_be_bytes([p[at], p[at + 1], p[at + 2], p[at + 3]]);
             match kind {
                 SETTINGS if flags & ACK == 0 => {
                     for s in p.chunks_exact(6).filter(|s| s[..2] == [0, 4]) {
                         let value = i64::from(u32::from_be_bytes([s[2], s[3], s[4], s[5]]));
-                        (stream_window, initial) = (stream_window + value - initial, value);
-                        failed |= value > MAX_WINDOW || stream_window > MAX_WINDOW;
+                        (self.stream_window, self.initial) = (self.stream_window + value - self.initial, value);
+                        failed |= value > MAX_WINDOW || self.stream_window > MAX_WINDOW;
                         if failed { why = format!("upstream sent settings frame with too large initial window size: {value}"); }
                     }
-                    frame(&mut out, SETTINGS, ACK, 0, &[]);
+                    frame(&mut self.out, SETTINGS, ACK, 0, &[]);
                 }
-                PING if flags & ACK == 0 => frame(&mut out, PING, ACK, 0, &p),
+                PING if flags & ACK == 0 => frame(&mut self.out, PING, ACK, 0, &p),
                 PING => failed = true,
                 WINDOW_UPDATE if sid == 0 || sid == id => {
-                    let of = if sid == 0 { &mut window } else { &mut stream_window };
+                    let of = if sid == 0 { &mut self.window } else { &mut self.stream_window };
                     *of += i64::from(word(0) & 0x7fff_ffff);
                     failed = *of > MAX_WINDOW;
                     if failed { why = "upstream sent too large window update".to_string(); }
-                    if !ended { slot.lock().unwrap().moved = Some(std::time::Instant::now()); }
+                    if !self.ended { self.slot.lock().unwrap().moved = Some(std::time::Instant::now()); }
                 }
                 HEADERS | CONTINUATION if sid == id => {
-                    let (first, mut so_far) = answer.take().unwrap_or((flags, Vec::new()));
+                    let (first, mut so_far) = self.answer.take().unwrap_or((flags, Vec::new()));
                     let Some(part) = unpadded(kind, flags, &p) else { failed = true; break };
                     so_far.extend_from_slice(part);
-                    if flags & END_HEADERS == 0 { answer = Some((first, so_far)); continue }
-                    let Ok(fields) = table.decode(&so_far, so_far.len(), (1000, 1 << 20)) else { failed = true; break };
+                    if flags & END_HEADERS == 0 { self.answer = Some((first, so_far)); continue }
+                    let Ok(fields) = self.table.decode(&so_far, so_far.len(), (1000, 1 << 20)) else { failed = true; break };
                     done |= first & END_STREAM != 0;
-                    if headed {
+                    if self.headed {
                         failed = !done || fields.iter().any(|(n, v)| n.starts_with(b":") || refused(n, v));
                         if failed { why = (if done { "upstream sent invalid trailer" } else { "upstream sent trailer without end stream flag" }).to_string(); break }
-                        slot.lock().unwrap().trailers.extend(fields.iter().map(|(n, v)| (crate::vars::text(n), crate::vars::text(v))));
+                        self.slot.lock().unwrap().trailers.extend(fields.iter().map(|(n, v)| (crate::vars::text(n), crate::vars::text(v))));
                     } else {
                         let Some(status) = status(&fields).filter(|s| *s != 103 || !done) else { failed = true; break };
-                        (headed, size) = (status != 103, 0);
+                        (self.headed, self.size) = (status != 103, 0);
                         let length = fields.iter().find(|f| f.0 == b"content-length" && !head_method && ![103, 204, 304].contains(&status));
-                        left = length.and_then(|f| std::str::from_utf8(&f.1).ok()?.parse().ok());
-                        no_body |= matches!(status, 204 | 304);
-                        if headed && no_body && !(done && got.is_empty()) { keep = false; }
-                        (bodiless, slot.lock().unwrap().bodiless) = (headed && done, headed && done);
-                        hinted |= !headed;
-                        if hand && !hinted && fields.iter().all(|f| !f.0.is_empty()) {
+                        self.left = length.and_then(|f| std::str::from_utf8(&f.1).ok()?.parse().ok());
+                        self.no_body |= matches!(status, 204 | 304);
+                        if self.headed && self.no_body && !(done && self.got.is_empty()) { self.keep = false; }
+                        (self.bodiless, self.slot.lock().unwrap().bodiless) = (self.headed && done, self.headed && done);
+                        self.hinted |= !self.headed;
+                        if hand && !self.hinted && fields.iter().all(|f| !f.0.is_empty()) {
                             let answered = AnsweredUp::new(status, fields);
                             head_end = to_pipe.len() + answered.length;
                             to_pipe.resize(head_end, 0);
-                            slot.lock().unwrap().answered = Some(answered);
+                            self.slot.lock().unwrap().answered = Some(answered);
                             continue
                         }
                         let headers = fields.iter().filter(|f| !f.0.starts_with(b":"));
@@ -1265,14 +1330,14 @@ pub async fn upstream(mut conn: Conn, mut pipe: tokio::io::DuplexStream, scheme:
                 }
                 DATA if sid == id => {
                     let Some(data) = unpadded(kind, flags, &p) else { failed = true; break };
-                    if left.is_some_and(|n| n < data.len() as u64) { (failed, why) = (true, "upstream sent response body larger than indicated content length".to_string()); break }
-                    left = left.map(|n| n - data.len() as u64);
+                    if self.left.is_some_and(|n| n < data.len() as u64) { (failed, why) = (true, "upstream sent response body larger than indicated content length".to_string()); break }
+                    self.left = self.left.map(|n| n - data.len() as u64);
                     to_pipe.extend_from_slice(data);
                     done |= flags & END_STREAM != 0;
-                    (recv, stream_recv) = (recv - len as i64, stream_recv - len as i64);
-                    if recv.min(stream_recv) < MAX_WINDOW / 4 {
-                        for (sid, window) in [(0, &mut recv), (id, &mut stream_recv)] {
-                            frame(&mut out, WINDOW_UPDATE, 0, sid, &((MAX_WINDOW - *window) as u32).to_be_bytes());
+                    (self.recv, self.stream_recv) = (self.recv - len as i64, self.stream_recv - len as i64);
+                    if self.recv.min(self.stream_recv) < MAX_WINDOW / 4 {
+                        for (sid, window) in [(0, &mut self.recv), (id, &mut self.stream_recv)] {
+                            frame(&mut self.out, WINDOW_UPDATE, 0, sid, &((MAX_WINDOW - *window) as u32).to_be_bytes());
                             *window = MAX_WINDOW;
                         }
                     }
@@ -1283,36 +1348,141 @@ pub async fn upstream(mut conn: Conn, mut pipe: tokio::io::DuplexStream, scheme:
                     reset = true;
                 }
                 GOAWAY => {
-                    (failed, keep) = (word(0) & 0x7fff_ffff < id, false);
+                    (failed, self.keep) = (word(0) & 0x7fff_ffff < id, false);
                     if failed { why = format!("upstream sent goaway with error {}", word(4)); }
                 }
                 _ => {}
             }
             if failed { break }
         }
-        if !failed && done && left.is_some_and(|n| n > 0) { (failed, why) = (true, "upstream prematurely closed stream".to_string()); }
+        if !failed && done && self.left.is_some_and(|n| n > 0) { (failed, why) = (true, "upstream prematurely closed stream".to_string()); }
         if failed { to_pipe.truncate(head_end); }
         if failed || done {
-            let mut ending = slot.lock().unwrap();
+            let mut ending = self.slot.lock().unwrap();
             ending.end = if failed { End::Failed } else { End::Whole };
             if failed { ending.why = if why.is_empty() { "upstream sent invalid header".to_string() } else { why }; }
             ending.ended.notify_one();
         }
-        if pipe.write_all(&to_pipe).await.is_err() || failed { return }
-        if done {
-            skipped += data_sent;
-            ended |= reset;
-            keep &= skipped < 4 << 20;
-            let mut sent = async || out.is_empty() || at_once(async { up.write_all(&out).await.is_ok() && up.flush().await.is_ok() }).await == Some(true);
-            if !keep || deaf || !ended || !got.is_empty() || bodiless && !out.is_empty() || !sent().await { return }
-            conn.h2 = Some(Box::new(Session { id: id + 2, window, initial, recv, skipped }));
-            let mut ending = slot.lock().unwrap();
-            match ending.home.take() {
-                Some((up, addr, tag, _)) => up.put(conn, addr, tag),
-                None => ending.conn = Some(conn),
+        if done { self.ended |= reset; }
+        (to_pipe, if failed { Heard::Failed } else if done { Heard::Whole } else { Heard::Part })
+    }
+}
+
+pub struct Polled(Option<Box<Polling>>);
+
+struct Polling { conn: Option<Conn>, talk: Talk, at: usize, deaf: bool, given: Vec<u8>, taken: usize }
+
+impl std::fmt::Debug for Polled {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("Polled") }
+}
+
+impl Session {
+    fn lets_go(&self, n: usize) -> bool { n as i64 <= self.window.min(self.initial).min(WAITING as i64) }
+}
+
+pub fn goes_at_once(conn: &Conn, body: usize) -> bool {
+    conn.h2.as_deref().copied().unwrap_or_default().lets_go(body)
+}
+
+impl Polled {
+    pub fn new(mut conn: Conn, asked: &AskedUp, head_size: usize, slot: Slot, framing: Framing) -> Polled {
+        let talk = Talk::new(conn.h2.take(), (&asked.block, asked.head_method), (Vec::new(), framing), head_size, slot);
+        Polled(Some(Box::new(Polling { conn: Some(conn), talk, at: 0, deaf: false, given: Vec::new(), taken: 0 })))
+    }
+
+    pub fn poll_read(&mut self, cx: &mut Context, out: &mut ReadBuf) -> Poll<std::io::Result<()>> {
+        self.0.as_mut().map_or(Poll::Ready(()), |p| p.poll_read(cx, out)).map(Ok)
+    }
+
+    pub fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let open = self.0.as_mut().filter(|p| p.conn.is_some()).ok_or(std::io::ErrorKind::BrokenPipe)?;
+        if !open.talk.finished { open.talk.buf.extend_from_slice(data); }
+        Ok(data.len())
+    }
+
+    pub fn shutdown(&mut self) {
+        if let Some(p) = &mut self.0 { p.conn = None; }
+    }
+}
+
+impl Drop for Polled {
+    fn drop(&mut self) {
+        let Some(mut p) = self.0.take().filter(|p| p.conn.is_some() && p.talk.keep && p.talk.ended) else { return };
+        let Some(wait) = p.talk.slot.lock().unwrap().home.as_ref().map(|h| h.3) else { return };
+        p.given.clear();
+        if p.poll_rest(&mut Context::from_waker(Waker::noop())).is_ready() || tokio::runtime::Handle::try_current().is_err() { return }
+        crate::clock::spawn_local(async move {
+            while p.conn.is_some() && within(wait, std::future::poll_fn(|cx| p.poll_turn(cx))).await.is_some() && p.given.is_empty() {}
+        });
+    }
+}
+
+impl Polling {
+    fn poll_read(&mut self, cx: &mut Context, out: &mut ReadBuf) -> Poll<()> {
+        while self.conn.is_some() && out.remaining() > self.given.len() - self.taken && (self.given.is_empty() || !self.talk.got.is_empty()) {
+            if self.poll_turn(cx).is_pending() {
+                if self.given.is_empty() { return Poll::Pending }
+                break
             }
-            return
         }
+        let n = out.remaining().min(self.given.len() - self.taken);
+        out.put_slice(&self.given[self.taken..self.taken + n]);
+        self.taken += n;
+        if self.taken == self.given.len() { (self.given, self.taken) = (Vec::new(), 0); }
+        Poll::Ready(())
+    }
+
+    fn poll_rest(&mut self, cx: &mut Context) -> Poll<()> {
+        while self.conn.is_some() && self.given.is_empty() { ready!(self.poll_turn(cx)); }
+        self.conn = None;
+        Poll::Ready(())
+    }
+
+    fn poll_sent(&mut self, cx: &mut Context) -> Poll<bool> {
+        let Some(conn) = &mut self.conn else { return Poll::Ready(false) };
+        while self.at < self.talk.out.len() {
+            match ready!(Pin::new(&mut conn.stream).poll_write(cx, &self.talk.out[self.at..])) {
+                Ok(n) if n > 0 => self.at += n,
+                _ => return Poll::Ready(false),
+            }
+            self.talk.moved();
+        }
+        self.talk.out.clear();
+        self.at = 0;
+        Poll::Ready(true)
+    }
+
+    fn poll_turn(&mut self, cx: &mut Context) -> Poll<()> {
+        self.talk.frames();
+        if !self.deaf && !self.talk.out.is_empty() && !ready!(self.poll_sent(cx)) {
+            self.deaf = true;
+            self.talk.moved();
+        }
+        if self.deaf { self.talk.out.clear(); self.at = 0; }
+        self.talk.sent();
+        let Some(conn) = &mut self.conn else { return Poll::Ready(()) };
+        self.talk.got.reserve(4096);
+        let n = ready!(std::pin::pin!(conn.stream.read_buf(&mut self.talk.got)).poll(cx)).unwrap_or(0);
+        if n == 0 {
+            self.given.extend_from_slice(self.talk.cut_short().unwrap_or_default());
+            self.conn = None;
+            return Poll::Ready(())
+        }
+        let (given, came) = self.talk.read();
+        if self.given.is_empty() { self.given = given; } else { self.given.extend_from_slice(&given); }
+        if came == Heard::Whole { self.settle(cx); }
+        if came != Heard::Part { self.conn = None; }
+        Poll::Ready(())
+    }
+
+    fn settle(&mut self, cx: &mut Context) {
+        let Some(session) = self.talk.over(self.deaf) else { return };
+        if !self.talk.out.is_empty() {
+            if self.poll_sent(cx) != Poll::Ready(true) { return }
+            let flushed = self.conn.as_mut().map(|c| Pin::new(&mut c.stream).poll_flush(cx));
+            if !matches!(flushed, Some(Poll::Ready(Ok(())))) { return }
+        }
+        if let Some(conn) = self.conn.take() { self.talk.release(conn, session); }
     }
 }
 
@@ -1932,27 +2102,51 @@ mod tests {
         (answer, told.end, told.trailers)
     }
 
+    fn asks(method: &str) -> AskedUp {
+        let mut asked = AskedUp::new(method, "http", "/", Some("h"), 64);
+        if method == "POST" { asked.add("Content-Length", "5"); }
+        asked
+    }
+
     fn ran(pieces: &[&[u8]], closes: bool) -> (String, Ending) {
-        let ((mut ours, theirs), (up, server)) = (tokio::io::duplex(1 << 16), tokio::io::duplex(1 << 20));
-        let slot = Slot::default();
+        let (bridged, polled) = crate::stream::block_on(async { tokio::join!(ran_so(pieces, closes, false), ran_so(pieces, closes, true)) });
+        let told = |(answer, e): &(String, Ending)| (answer.clone(), e.end, e.why.clone(), e.trailers.clone(), e.bodiless, e.conn.as_ref().map(|c| c.h2.as_deref().copied()));
+        assert_eq!(told(&bridged), told(&polled), "{pieces:?}");
+        bridged
+    }
+
+    async fn ran_so(pieces: &[&[u8]], closes: bool, direct: bool) -> (String, Ending) {
+        let (up, server) = tokio::io::duplex(1 << 20);
+        let (slot, up) = (Slot::default(), Stream::Pipe(up.into()));
         let told = slot.clone();
-        let answer = crate::stream::block_on(async {
-            let bridge = crate::clock::spawn_local(upstream(Stream::Pipe(up.into()), theirs, "http", 4096, slot));
+        let (mut ours, bridge) = if direct {
+            (Stream::Http2(Polled::new(Conn::new(up, Instant::now()), &asks("GET"), 4096, slot, GET)), None)
+        } else {
+            let (mut ours, theirs) = tokio::io::duplex(1 << 16);
+            let bridge = crate::clock::spawn_local(upstream(up, theirs, "http", 4096, slot));
             ours.write_all(b"GET / HTTP/1.1\r\nHost: h\r\n\r\n").await.unwrap();
-            let mut server = Some(server);
-            for piece in pieces {
-                if server.as_mut().unwrap().write_all(piece).await.is_err() { break }
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
-            if closes { server.take(); }
-            let mut answer = Vec::new();
-            let _ = crate::stream::within(Some(Duration::from_millis(50)), ours.read_to_end(&mut answer)).await;
-            drop(ours);
-            crate::stream::within(Some(Duration::from_secs(1)), bridge).await.expect("the bridge stays").unwrap();
-            String::from_utf8_lossy(&answer).into_owned()
-        });
+            (Stream::Pipe(ours.into()), Some(bridge))
+        };
+        let mut answer = Vec::new();
+        {
+            let feeding = async {
+                let mut server = Some(server);
+                for piece in pieces {
+                    if server.as_mut().unwrap().write_all(piece).await.is_err() { break }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                if closes { server.take(); }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                server
+            };
+            let reading = async { let _ = crate::stream::within(Some(Duration::from_millis(50 + 2 * pieces.len() as u64)), ours.read_to_end(&mut answer)).await; };
+            tokio::pin!(feeding, reading);
+            tokio::select! { _ = &mut feeding => {} () = &mut reading => {} }
+        }
+        drop(ours);
+        if let Some(bridge) = bridge { crate::stream::within(Some(Duration::from_secs(1)), bridge).await.expect("the bridge stays").unwrap(); }
         let told = std::mem::take(&mut *told.lock().unwrap());
-        (answer, told)
+        (String::from_utf8_lossy(&answer).into_owned(), told)
     }
 
     #[test]
@@ -2107,10 +2301,36 @@ mod tests {
     }
 
     #[test]
+    fn a_polled_answer_goes_on_only_for_a_reader_that_wants_its_connection_back() {
+        let frames = |sid: u32| [framed(HEADERS, END_HEADERS, sid, &header_block(200, &[(b"content-length".to_vec(), b"2".to_vec())], false)), framed(DATA, 0, sid, b"ok")].concat();
+        for (home, last, back) in [(true, &b""[..], true), (true, b"more", false), (false, b"", false)] {
+            crate::stream::block_on(async {
+                let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = l.local_addr().unwrap();
+                let (up, server) = tokio::join!(tokio::net::TcpStream::connect(addr), l.accept());
+                let (mut server, slot) = (server.unwrap().0, Slot::default());
+                let mut s = Stream::Http2(Polled::new(Conn::new(Stream::Tcp(up.unwrap()), Instant::now()), &asks("GET"), 4096, slot.clone(), GET));
+                server.write_all(&frames(1)).await.unwrap();
+                let mut got = Vec::new();
+                while !got.ends_with(b"ok") { assert!(s.read_buf(&mut got).await.unwrap() > 0); }
+                let mut pool = Upstream::new(vec![crate::upstream::Peer::new(addr)]);
+                pool.keepalive = Some(Default::default());
+                let pool = Arc::new(pool);
+                if home { give_back(&slot, (pool.clone(), crate::upstream::Addr::Inet(addr), 0, Some(Duration::from_secs(1)))); }
+                drop(s);
+                let _ = server.write_all(&framed(DATA, END_STREAM, 1, last)).await;
+                let mut came = false;
+                for _ in 0..30 { tokio::time::sleep(Duration::from_millis(1)).await; came |= pool.take_for(&crate::upstream::Addr::Inet(addr), 0, true).is_some(); }
+                assert_eq!(came, back, "{home} {last:?}");
+            });
+        }
+    }
+
+    #[test]
     fn what_stays_with_a_connection() {
         let head = |sid: u32, end: u8| framed(HEADERS, END_HEADERS | end, sid, &header_block(200, &[], false));
         let word = |n: u32| n.to_be_bytes();
-        let exchange = |session: Option<Session>, request: &'static str, frames: Vec<u8>| crate::stream::block_on(async move {
+        let exchange_so = |session: Option<Session>, request: &'static str, frames: Vec<u8>, direct: bool| crate::stream::block_on(async move {
             let ((mut ours, theirs), (up, mut server)) = (tokio::io::duplex(1 << 16), tokio::io::duplex(1 << 16));
             let slot = Slot::default();
             let mut conn = Conn::new(Stream::Pipe(up.into()), Instant::now());
@@ -2118,7 +2338,13 @@ mod tests {
             ours.write_all(request.as_bytes()).await.unwrap();
             server.write_all(&frames).await.unwrap();
             let framing = Framing { length: if request.starts_with("POST") { 5 } else { 0 }, ..GET };
-            super::upstream(conn, theirs, "http", 4096, slot.clone(), framing).await;
+            if direct {
+                let mut s = Stream::Http2(Polled::new(conn, &asks(&request[..request.find(' ').unwrap()]), 4096, slot.clone(), framing));
+                if framing.length > 0 { s.write_all(b"abcde").await.unwrap(); }
+                s.read_to_end(&mut Vec::new()).await.unwrap();
+            } else {
+                super::upstream(conn, theirs, "http", 4096, slot.clone(), framing).await;
+            }
             let mut ending = slot.lock().unwrap();
             let kept = ending.conn.take().map(|c| *c.h2.unwrap());
             let mut sent = vec![0; 1 << 16];
@@ -2126,6 +2352,11 @@ mod tests {
             sent.truncate(n);
             (sent, ending.end, kept)
         });
+        let exchange = |session: Option<Session>, request: &'static str, frames: Vec<u8>| {
+            let bridged = exchange_so(session, request, frames.clone(), false);
+            assert_eq!(bridged, exchange_so(session, request, frames, true));
+            bridged
+        };
         let get = "GET / HTTP/1.1\r\nHost: h\r\n\r\n";
         let post = "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nabcde";
         let settings = framed(SETTINGS, 0, 0, &[&[0, 4][..], &word(3), &[0, 1], &word(0)].concat());

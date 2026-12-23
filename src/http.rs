@@ -5096,7 +5096,21 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
             }
         };
         let slot = level.proxy_h2.then(|| crate::h2::slot_for(asked.clone()));
-        let conn = conn.map(|c| if let Some(slot) = &slot { let (ours, theirs) = tokio::io::duplex(65536); crate::clock::spawn_local(crate::h2::upstream(c, theirs, if p.ssl { "https" } else { "http" }, level.proxy_buffer_size, slot.clone(), sending)); let mut c = Conn::new(Stream::Pipe(ours.into()), connecting); c.slot = Some(slot.clone()); c } else { c });
+        let in_memory = !(pass_body && unread.is_some()) && file.as_ref().is_none_or(|f| f.0 == 0);
+        let conn = conn.map(|c| {
+            let Some(slot) = &slot else { return c };
+            let stream = match asked.as_ref().filter(|_| in_memory && crate::h2::goes_at_once(&c, req.len())) {
+                Some(asked) => Stream::Http2(crate::h2::Polled::new(c, asked, level.proxy_buffer_size, slot.clone(), sending)),
+                None => {
+                    let (ours, theirs) = tokio::io::duplex(65536);
+                    crate::clock::spawn_local(crate::h2::upstream(c, theirs, if p.ssl { "https" } else { "http" }, level.proxy_buffer_size, slot.clone(), sending));
+                    Stream::Pipe(ours.into())
+                }
+            };
+            let mut c = Conn::new(stream, connecting);
+            c.slot = Some(slot.clone());
+            c
+        });
         let begun = conn.is_ok();
         let mut fetched = match conn {
             Ok(conn) => {
