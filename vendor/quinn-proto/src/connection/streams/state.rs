@@ -127,6 +127,7 @@ pub struct StreamsState {
     ///
     /// Note this may be less than `buffered_data` if the user has set a new value.
     pub(super) send_window: u64,
+    pub(super) stream_send_window: u64,
     /// Configured upper bound for how much unacked data the peer can send us per stream
     pub(super) stream_receive_window: u64,
 
@@ -180,6 +181,7 @@ impl StreamsState {
             data_recvd: 0,
             buffered_data: 0,
             send_window,
+            stream_send_window: u64::MAX,
             stream_receive_window: stream_receive_window.into(),
             initial_max_stream_data_uni: 0u32.into(),
             initial_max_stream_data_bidi_local: 0u32.into(),
@@ -195,6 +197,11 @@ impl StreamsState {
         }
 
         this
+    }
+
+    pub(crate) fn with_stream_send_window(mut self, stream_send_window: u64) -> Self {
+        self.stream_send_window = stream_send_window;
+        self
     }
 
     pub(crate) fn set_params(&mut self, params: &TransportParameters) {
@@ -720,6 +727,14 @@ impl StreamsState {
         let buffered = stream.pending.buffered();
         let finished = stream.ack(frame);
         self.buffered_data -= buffered - stream.pending.buffered();
+        if stream.window_blocked
+            && stream.is_writable()
+            && stream.max_data > stream.offset()
+            && stream.pending.unacked() < self.stream_send_window
+        {
+            stream.window_blocked = false;
+            self.events.push_back(StreamEvent::Writable { id });
+        }
         if !finished {
             // The stream is unfinished or may still need retransmits
             return;

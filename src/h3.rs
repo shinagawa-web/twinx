@@ -445,6 +445,7 @@ impl<F: Future<Output = ()> + Unpin> Future for OncePerPass<F> {
 fn transport(stream_buffer_size: u64) -> quinn::TransportConfig {
     let mut transport = quinn::TransportConfig::default();
     transport.stream_receive_window(quinn::VarInt::from_u64(stream_buffer_size).unwrap_or(quinn::VarInt::MAX));
+    transport.stream_send_window(stream_buffer_size);
     transport
 }
 
@@ -859,7 +860,7 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
                 },
                 _ = send.stopped() => return,
             };
-            let Some(part) = part else { return };
+            let Some(mut part) = part else { return };
             started.set(true);
             let mut out = Vec::new();
             part.hints.iter().for_each(|hint| frame(&mut out, HEADERS, hint));
@@ -870,8 +871,10 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
                 trailers.iter().for_each(|(n, v)| literal(&mut block, n, v));
                 frame(&mut out, HEADERS, &block);
             }
+            let len = std::mem::take(&mut part.data).len();
             if send.write_all(&out).await.is_err() { return }
-            taken.send_modify(|t| *t += part.data.len());
+            drop(out);
+            taken.send_modify(|t| *t += len);
             match part.ended {
                 Some(Ended::Whole(_)) => { let _ = send.finish(); return }
                 Some(Ended::Cut) => { let _ = send.reset(INTERNAL_ERROR.into()); return }
@@ -1497,6 +1500,7 @@ mod tests {
         let shown = |size| format!("{:?}", transport(size));
         assert!(shown(64 << 10).contains("stream_receive_window: 65536"), "{}", shown(64 << 10));
         assert!(shown(u64::MAX).contains(&format!("stream_receive_window: {}", quinn::VarInt::MAX)));
+        assert!(shown(64 << 10).contains("stream_send_window: 65536"), "{}", shown(64 << 10));
     }
 
     #[test]
@@ -2122,7 +2126,8 @@ mod tests {
         tls.alpn_protocols = vec![b"h3".to_vec()];
         let mut client = (*crate::tls::client((false, false, [false, true]), None, None).unwrap()).clone();
         client.alpn_protocols = vec![b"h3".to_vec()];
-        let server = quinn_proto::ServerConfig::with_crypto(Arc::new(quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap()));
+        let mut server = quinn_proto::ServerConfig::with_crypto(Arc::new(quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap()));
+        server.transport_config(Arc::new(transport(64 << 10)));
         let mut config = quinn_proto::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(client)).unwrap()));
         if let Some(token) = token {
             let store = quinn_proto::TokenMemoryCache::default();
@@ -2215,6 +2220,67 @@ mod tests {
         server.conn.as_mut().unwrap().1.ping();
         assert!(quic_send(&mut server, &mut client, now));
         assert_eq!((client.inbound.len(), server.conn.as_ref().unwrap().1.stats().frame_tx.acks), (1, acks + 1));
+    }
+
+    #[test]
+    fn a_stream_holds_no_more_unacknowledged_than_the_stream_buffer_size() {
+        const WINDOW: usize = 64 << 10;
+        let (mut client, mut server, mut now) = quic_peers(None);
+        quic_drive(&mut client, &mut server, now);
+        let ids = [(); 2].map(|()| {
+            let conn = &mut client.conn.as_mut().unwrap().1;
+            let id = conn.streams().open(quinn_proto::Dir::Bi).unwrap();
+            conn.send_stream(id).write(b"x").unwrap();
+            id
+        });
+        quic_drive(&mut client, &mut server, now);
+        let answer: Vec<u8> = (0..5 * WINDOW + 7).map(|i| (i % 251) as u8).collect();
+        let (mut written, mut got) = (0, Vec::new());
+        {
+            let conn = &mut server.conn.as_mut().unwrap().1;
+            while conn.poll().is_some() {}
+            assert_eq!(conn.send_stream(ids[1]).write(&answer[..100]), Ok(100));
+            written += conn.send_stream(ids[0]).write(&answer).unwrap();
+            assert_eq!(written, WINDOW);
+            assert_eq!(conn.send_stream(ids[0]).write(&answer[written..]), Err(quinn_proto::WriteError::Blocked));
+            assert_eq!(conn.send_stream(ids[1]).write(&answer[100..]), Ok(WINDOW - 100));
+            assert!(conn.poll().is_none());
+        }
+        let mut other = 0;
+        for _ in 0..500 {
+            quic_drive(&mut client, &mut server, now);
+            now += std::time::Duration::from_millis(30);
+            for peer in [&mut client, &mut server] {
+                let conn = &mut peer.conn.as_mut().unwrap().1;
+                if conn.poll_timeout().is_some_and(|at| at <= now) { conn.handle_timeout(now); }
+            }
+            let conn = &mut client.conn.as_mut().unwrap().1;
+            for id in ids {
+                let mut stream = conn.recv_stream(id);
+                let Ok(mut chunks) = stream.read(true) else { continue };
+                while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+                    if id == ids[0] { got.extend_from_slice(&chunk.bytes) } else { other += chunk.bytes.len() }
+                }
+                let _ = chunks.finalize();
+            }
+            let conn = &mut server.conn.as_mut().unwrap().1;
+            let mut told = 0;
+            while let Some(event) = conn.poll() {
+                if matches!(event, quinn_proto::Event::Stream(quinn_proto::StreamEvent::Writable { id }) if id == ids[0]) { told += 1; }
+            }
+            assert!(told <= 1);
+            if told == 1 {
+                while written < answer.len() {
+                    let Ok(n) = conn.send_stream(ids[0]).write(&answer[written..]) else { break };
+                    written += n;
+                }
+            }
+            assert!(written - got.len() <= WINDOW, "{written} {}", got.len());
+            if got.len() == answer.len() { break }
+        }
+        assert!(got == answer, "{written} {}", got.len());
+        assert_eq!(other, WINDOW);
+        assert_eq!(server.conn.as_ref().unwrap().1.stats().frame_tx.stream_data_blocked, 0);
     }
 
     #[test]

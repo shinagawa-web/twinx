@@ -160,6 +160,24 @@ again; twinx puts that second poll at the end of the runtime's pass
 (`Passes` in `src/h3.rs`), where the answers are ready. With nothing to answer
 the ACK goes alone in that poll.
 
+## Change 8: a limit on what a stream has queued and unacknowledged (#2492)
+
+`TransportConfig::stream_send_window` (new, no limit by default) bounds the
+bytes a stream holds that were written and not acknowledged. `Send::write`
+takes no more than the room left (`SendBuffer::unacked`) and otherwise returns
+`Blocked` and marks the stream (`window_blocked`); `StreamsState::received_ack_of`
+queues one `StreamEvent::Writable` for a marked stream as soon as an
+acknowledgement leaves room. A stream blocked this way sends no
+STREAM_DATA_BLOCKED. Acknowledged bytes count as room in any order. No place
+carries a comment.
+
+### Why
+
+nginx (`ngx_quic_stream_send_chain`, `ngx_quic_handle_stream_ack`) lets a stream
+have at most `http3_stream_buffer_size` bytes sent and not acknowledged.
+Upstream limits only the whole connection (`send_window`, 10 MB), so all answers
+of a connection were held in memory at once.
+
 ## Tests in ci
 
 ci's unit job runs `cargo test` for twinx only; the tests under `src/tests/`
@@ -174,6 +192,7 @@ memory and cover the patches instead:
 - `the_server_keeps_the_client_first_connection_id_after_new_connection_id`
   (change 5)
 - `an_acknowledgement_due_by_count_goes_with_the_answer` (change 7)
+- `a_stream_holds_no_more_unacknowledged_than_the_stream_buffer_size` (change 8)
 
 A patch that adds a test here adds its twin under twinx's `src/` and names it
 in this list; `harness/test_ci.py` checks that every name listed exists.
@@ -198,6 +217,7 @@ in this list; `harness/test_ci.py` checks that every name listed exists.
    token changes (`git show` the patch commit of #906) and the connection ID
    change (`git show` the patch commit of #1413) and the reset event
    (`git show` the patch commit of #1503) and the ACK change (`git show` the
-   patch commit of #2438), each in its own commit,
+   patch commit of #2438) and the limit for a stream (`git show` the patch
+   commit of #2492), each in its own commit,
    then update this file's version and checksum. `diff -r` against the
    unpacked crate must show only these changes and this file.

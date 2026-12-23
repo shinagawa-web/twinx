@@ -201,6 +201,10 @@ impl SendBuffer {
     pub(super) fn buffered(&self) -> u64 {
         (self.unacked_len + self.front_trimmed) as u64
     }
+
+    pub(super) fn unacked(&self) -> u64 {
+        self.unacked_len as u64 - self.acks.iter().map(|r| r.end - r.start).sum::<u64>()
+    }
 }
 
 #[cfg(test)]

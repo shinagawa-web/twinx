@@ -241,6 +241,7 @@ impl<'a> SendStream<'a> {
         }
 
         let limit = self.state.write_limit();
+        let window = self.state.stream_send_window;
 
         let max_send_data = self.state.max_send_data(self.id);
 
@@ -271,10 +272,12 @@ impl<'a> SendStream<'a> {
         }
 
         let was_pending = stream.is_pending();
-        let written = match stream.write(source, limit) {
+        let written = match stream.write(source, limit, window) {
             Ok(written) => written,
             Err(WriteError::Blocked) => {
-                if stream.data_blocked_limit != Some(stream.max_data) {
+                if stream.offset() == stream.max_data
+                    && stream.data_blocked_limit != Some(stream.max_data)
+                {
                     stream.data_blocked_limit = Some(stream.max_data);
                     self.pending.stream_data_blocked.insert(self.id);
                 }

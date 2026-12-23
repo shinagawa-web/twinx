@@ -13,6 +13,7 @@ pub(super) struct Send {
     pub(super) fin_pending: bool,
     /// Whether this stream is in the `connection_blocked` list of `Streams`
     pub(super) connection_blocked: bool,
+    pub(super) window_blocked: bool,
     /// Value of `max_data` for which a `STREAM_DATA_BLOCKED` frame was most recently queued
     ///
     /// A new frame is only queued once the peer has raised the limit.
@@ -30,6 +31,7 @@ impl Send {
             priority: 0,
             fin_pending: false,
             connection_blocked: false,
+            window_blocked: false,
             data_blocked_limit: None,
             stop_reason: None,
         })
@@ -58,6 +60,7 @@ impl Send {
         &mut self,
         source: &mut S,
         limit: u64,
+        window: u64,
     ) -> Result<Written, WriteError> {
         if !self.is_writable() {
             return Err(WriteError::ClosedStream);
@@ -69,7 +72,12 @@ impl Send {
         if budget == 0 {
             return Err(WriteError::Blocked);
         }
-        let mut limit = limit.min(budget) as usize;
+        let room = window.saturating_sub(self.pending.unacked());
+        self.window_blocked = room == 0;
+        if self.window_blocked {
+            return Err(WriteError::Blocked);
+        }
+        let mut limit = limit.min(budget).min(room) as usize;
 
         let mut result = Written::default();
         loop {
