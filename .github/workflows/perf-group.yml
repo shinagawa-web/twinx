@@ -1,0 +1,149 @@
+name: perf-group
+
+on:
+  workflow_call:
+    inputs:
+      group:
+        type: string
+        required: true
+      what:
+        description: The outputs of the what job of perf.yml, as JSON
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  try-1:
+    uses: ./.github/workflows/perf-try.yml
+    with: &with
+      group: ${{ inputs.group }}
+      what: ${{ inputs.what }}
+
+  try-2:
+    needs: try-1
+    if: needs.try-1.outputs.measured != 'true'
+    uses: ./.github/workflows/perf-try.yml
+    with: *with
+
+  try-3:
+    needs: try-2
+    if: needs.try-2.outputs.measured != 'true'
+    uses: ./.github/workflows/perf-try.yml
+    with: *with
+
+  try-4:
+    needs: try-3
+    if: needs.try-3.outputs.measured != 'true'
+    uses: ./.github/workflows/perf-try.yml
+    with: *with
+
+  try-5:
+    needs: try-4
+    if: needs.try-4.outputs.measured != 'true'
+    uses: ./.github/workflows/perf-try.yml
+    with: *with
+
+  try-6:
+    needs: try-5
+    if: needs.try-5.outputs.measured != 'true'
+    uses: ./.github/workflows/perf-try.yml
+    with: *with
+
+  try-7:
+    needs: try-6
+    if: needs.try-6.outputs.measured != 'true'
+    uses: ./.github/workflows/perf-try.yml
+    with: *with
+
+  try-8:
+    needs: try-7
+    if: needs.try-7.outputs.measured != 'true'
+    uses: ./.github/workflows/perf-try.yml
+    with: *with
+
+  try-9:
+    needs: try-8
+    if: needs.try-8.outputs.measured != 'true'
+    uses: ./.github/workflows/perf-try.yml
+    with: *with
+
+  try-10:
+    needs: try-9
+    if: needs.try-9.outputs.measured != 'true'
+    uses: ./.github/workflows/perf-try.yml
+    with: *with
+
+  try-11:
+    needs: try-10
+    if: needs.try-10.outputs.measured != 'true'
+    uses: ./.github/workflows/perf-try.yml
+    with: *with
+
+  try-12:
+    needs: try-11
+    if: needs.try-11.outputs.measured != 'true'
+    uses: ./.github/workflows/perf-try.yml
+    with: *with
+
+  try-13:
+    needs: try-12
+    if: needs.try-12.outputs.measured != 'true'
+    uses: ./.github/workflows/perf-try.yml
+    with: *with
+
+  try-14:
+    needs: try-13
+    if: needs.try-13.outputs.measured != 'true'
+    uses: ./.github/workflows/perf-try.yml
+    with: *with
+
+  try-15:
+    needs: try-14
+    if: needs.try-14.outputs.measured != 'true'
+    uses: ./.github/workflows/perf-try.yml
+    with: *with
+
+  try-16:
+    needs: try-15
+    if: needs.try-15.outputs.measured != 'true'
+    uses: ./.github/workflows/perf-try.yml
+    with: *with
+
+  try-17:
+    needs: try-16
+    if: needs.try-16.outputs.measured != 'true'
+    uses: ./.github/workflows/perf-try.yml
+    with: *with
+
+  try-18:
+    needs: try-17
+    if: needs.try-17.outputs.measured != 'true'
+    uses: ./.github/workflows/perf-try.yml
+    with: *with
+
+  try-19:
+    needs: try-18
+    if: needs.try-18.outputs.measured != 'true'
+    uses: ./.github/workflows/perf-try.yml
+    with: *with
+
+  try-20:
+    needs: try-19
+    if: needs.try-19.outputs.measured != 'true'
+    uses: ./.github/workflows/perf-try.yml
+    with: *with
+
+  not-measured:
+    needs: try-20
+    if: needs.try-20.outputs.measured != 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Fail, since no runner had the wanted CPU model
+        env:
+          GROUP: ${{ inputs.group }}
+          CPU: ${{ fromJSON(inputs.what).cpu }}
+        run: |
+          echo "::error::$GROUP was not measured: none of 20 runners had CPU part $CPU"
+          exit 1

@@ -24,6 +24,8 @@ on:
     paths:
       - perf/**
       - .github/workflows/perf.yml
+      - .github/workflows/perf-group.yml
+      - .github/workflows/perf-try.yml
       - .github/workflows/perf-image.yml
 
 permissions:
@@ -43,6 +45,9 @@ jobs:
       names: ${{ steps.what.outputs.names }}
       all: ${{ steps.what.outputs.all }}
       profile: ${{ steps.what.outputs.profile }}
+      pr: ${{ inputs.pr }}
+      ref: ${{ inputs.ref }}
+      cpu: ${{ github.event_name != 'pull_request' && '0xd84' || '' }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -109,68 +114,14 @@ jobs:
 
   measure:
     needs: what
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         group: ${{ fromJSON(needs.what.outputs.groups) }}
-    env:
-      TAG: ${{ needs.what.outputs.tag }}
-      PR: ${{ inputs.pr }}
-      REF: ${{ inputs.ref }}
-      GROUP: ${{ matrix.group }}
-      ONLY: ${{ needs.what.outputs.only }}
-      NAMES: ${{ needs.what.outputs.names }}
-      ALL: ${{ needs.what.outputs.all }}
-      PROFILE: ${{ needs.what.outputs.profile }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: Let perf in the measuring container read twinx's CPU events and the kernel's symbols
-        if: env.PROFILE != ''
-        run: sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
-
-      - name: Take the Rust image of the build
-        id: rust
-        if: env.PR != '' || env.REF != ''
-        run: echo "digest=$(sed -n 's/^rust_image=rust@sha256://p' perf/run.sh)" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/cache/restore@v6
-        id: build
-        if: steps.rust.outputs.digest != ''
-        with:
-          path: perf/work/build
-          key: perf-build-${{ runner.arch }}-${{ steps.rust.outputs.digest }}-
-          restore-keys: perf-build-${{ runner.arch }}-${{ steps.rust.outputs.digest }}-
-
-      - name: Measure
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          what=("$TAG"); [ -z "$PR" ] || what=(--pr "$PR"); [ -z "$REF" ] || what=(--ref "$REF")
-          pick=(--group "$GROUP")
-          if [ -n "$NAMES" ]; then
-            pick=(); while IFS= read -r n; do pick+=(--scenario "$n"); done < <(jq -r '.[]' <<<"$NAMES")
-          fi
-          perf/run.sh "${what[@]}" "${pick[@]}" ${ONLY:+--only "$ONLY" --quick} ${ALL:+--measure-nginx} ${PROFILE:+--profile}
-          mkdir -p part && cp perf/work/*/aarch64/"$GROUP".json part/
-          [ -z "$PROFILE" ] || cp -r perf/work/*/aarch64/out/profile part/
-
-      - uses: actions/cache/save@v6
-        if: >-
-          steps.rust.outputs.digest != '' && hashFiles('perf/work/*/*/src-twinx-built/Cargo.lock') != '' &&
-          steps.build.outputs.cache-matched-key != format('perf-build-{0}-{1}-{2}', runner.arch, steps.rust.outputs.digest, hashFiles('perf/work/*/*/src-twinx-built/Cargo.lock'))
-        with:
-          path: perf/work/build
-          key: perf-build-${{ runner.arch }}-${{ steps.rust.outputs.digest }}-${{ hashFiles('perf/work/*/*/src-twinx-built/Cargo.lock') }}
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: part-${{ matrix.group }}
-          path: part/
+    uses: ./.github/workflows/perf-group.yml
+    with:
+      group: ${{ matrix.group }}
+      what: ${{ toJSON(needs.what.outputs) }}
 
   merge:
     needs: [what, measure]
@@ -190,6 +141,15 @@ jobs:
           pattern: part-*
           path: parts
           merge-multiple: true
+
+      - name: Check that every group is there, measured on the same CPU model
+        env:
+          GROUPS_WANTED: ${{ needs.what.outputs.groups }}
+          CPU: ${{ needs.what.outputs.cpu }}
+        run: |
+          jq -r '"\(.group // "scenarios"): \(.machine.cpu)"' parts/*.json | tee cpus
+          [ "$(wc -l < cpus)" -eq "$(jq length <<<"$GROUPS_WANTED")" ] || { echo "::error::not every group was measured"; exit 1; }
+          [ -z "$CPU" ] || ! grep -v " part $CPU\$" cpus || { echo "::error::these groups were not measured on CPU part $CPU"; exit 1; }
 
       - name: Merge and summarize
         run: |

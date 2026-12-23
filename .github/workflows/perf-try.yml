@@ -1,0 +1,97 @@
+name: perf-try
+
+on:
+  workflow_call:
+    inputs:
+      group:
+        type: string
+        required: true
+      what:
+        description: The outputs of the what job of perf.yml, as JSON
+        type: string
+        required: true
+    outputs:
+      measured:
+        description: true when the runner had the wanted CPU, and the group was measured
+        value: ${{ jobs.measure.outputs.measured }}
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    outputs:
+      measured: ${{ steps.cpu.outputs.measured }}
+    env:
+      CPU: ${{ fromJSON(inputs.what).cpu }}
+      TAG: ${{ fromJSON(inputs.what).tag }}
+      PR: ${{ fromJSON(inputs.what).pr }}
+      REF: ${{ fromJSON(inputs.what).ref }}
+      GROUP: ${{ inputs.group }}
+      ONLY: ${{ fromJSON(inputs.what).only }}
+      NAMES: ${{ fromJSON(inputs.what).names }}
+      ALL: ${{ fromJSON(inputs.what).all }}
+      PROFILE: ${{ fromJSON(inputs.what).profile }}
+    steps:
+      - name: Go on only on the wanted CPU model
+        id: cpu
+        run: |
+          part=$(sed -n 's/^CPU part[[:space:]]*: //p' /proc/cpuinfo | sort -u)
+          if [ -z "$CPU" ] || [ "$part" = "$CPU" ]; then
+            echo "measured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::CPU part $part, not $CPU: $GROUP is tried again on another runner"
+          fi
+
+      - uses: actions/checkout@v7
+        if: steps.cpu.outputs.measured == 'true'
+        with:
+          persist-credentials: false
+
+      - name: Let perf in the measuring container read twinx's CPU events and the kernel's symbols
+        if: steps.cpu.outputs.measured == 'true' && env.PROFILE != ''
+        run: sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+
+      - name: Take the Rust image of the build
+        id: rust
+        if: steps.cpu.outputs.measured == 'true' && (env.PR != '' || env.REF != '')
+        run: echo "digest=$(sed -n 's/^rust_image=rust@sha256://p' perf/run.sh)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache/restore@v6
+        id: build
+        if: steps.cpu.outputs.measured == 'true' && steps.rust.outputs.digest != ''
+        with:
+          path: perf/work/build
+          key: perf-build-${{ runner.arch }}-${{ steps.rust.outputs.digest }}-
+          restore-keys: perf-build-${{ runner.arch }}-${{ steps.rust.outputs.digest }}-
+
+      - name: Measure
+        if: steps.cpu.outputs.measured == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          what=("$TAG"); [ -z "$PR" ] || what=(--pr "$PR"); [ -z "$REF" ] || what=(--ref "$REF")
+          pick=(--group "$GROUP")
+          if [ -n "$NAMES" ]; then
+            pick=(); while IFS= read -r n; do pick+=(--scenario "$n"); done < <(jq -r '.[]' <<<"$NAMES")
+          fi
+          perf/run.sh "${what[@]}" "${pick[@]}" ${ONLY:+--only "$ONLY" --quick} ${ALL:+--measure-nginx} ${PROFILE:+--profile}
+          mkdir -p part && cp perf/work/*/aarch64/"$GROUP".json part/
+          [ -z "$PROFILE" ] || cp -r perf/work/*/aarch64/out/profile part/
+
+      - uses: actions/cache/save@v6
+        if: >-
+          steps.cpu.outputs.measured == 'true' &&
+          steps.rust.outputs.digest != '' && hashFiles('perf/work/*/*/src-twinx-built/Cargo.lock') != '' &&
+          steps.build.outputs.cache-matched-key != format('perf-build-{0}-{1}-{2}', runner.arch, steps.rust.outputs.digest, hashFiles('perf/work/*/*/src-twinx-built/Cargo.lock'))
+        with:
+          path: perf/work/build
+          key: perf-build-${{ runner.arch }}-${{ steps.rust.outputs.digest }}-${{ hashFiles('perf/work/*/*/src-twinx-built/Cargo.lock') }}
+
+      - uses: actions/upload-artifact@v7
+        if: steps.cpu.outputs.measured == 'true'
+        with:
+          name: part-${{ inputs.group }}
+          path: part/
