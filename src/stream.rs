@@ -269,7 +269,7 @@ pub fn read_ready<S: AsyncRead + Unpin>(s: &mut S, buf: &mut Vec<u8>, max: usize
     }
 }
 
-fn lend<'a, S: AsyncRead + Unpin>(s: &'a mut S, buf: &'a mut Vec<u8>, max: usize) -> impl Future<Output = std::io::Result<usize>> + 'a {
+pub fn lend<'a, S: AsyncRead + Unpin>(s: &'a mut S, buf: &'a mut Vec<u8>, max: usize) -> impl Future<Output = std::io::Result<usize>> + 'a {
     std::future::poll_fn(move |cx| {
         let lent = buf.capacity() == 0;
         if lent { *buf = buffer(); }
