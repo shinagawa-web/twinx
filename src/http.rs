@@ -7559,7 +7559,7 @@ pub(crate) mod tests {
         const CLOSED: &[u8] = b"GET /l HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
         const HELLO: &[u8] = b"\x16\x03\x01\x00\x01\x00";
         const UPGRADE: &[u8] = b"GET /up HTTP/1.1\r\nHost: a\r\nUpgrade: x\r\nConnection: upgrade\r\n\r\n";
-        let (up, _) = plays(&vec![(0, b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: upgrade\r\n\r\n".to_vec())], true);
+        let (up, told) = plays(&vec![(0, b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: upgrade\r\n\r\n".to_vec())], true);
         block_on(async {
             for (server, location, tls, sent, set) in [
                 ("", "", false, KEPT, true),
@@ -7572,10 +7572,11 @@ pub(crate) mod tests {
                 ("", "", false, UPGRADE, true),
                 ("tcp_nodelay off;", "", false, UPGRADE, false),
             ] {
-                let directives = format!("server {{ {server} location /l {{ {location} return 200 a; }} location /up {{ proxy_pass http://{up}; proxy_http_version 1.1; proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection upgrade; }} }}");
+                let directives = format!("server {{ {server} location /l {{ {location} return 200 a; }} location /up {{ proxy_pass http://{up}; proxy_http_version 1.1; proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection upgrade; proxy_ignore_client_abort on; }} }}");
                 assert_eq!(nodelay_after(&directives, tls, sent).await, set, "{server} {location} {tls} {}", String::from_utf8_lossy(sent));
             }
         });
+        assert_eq!(told.lock().unwrap()[0], 2);
     }
 
     #[test]
