@@ -3045,6 +3045,9 @@ impl Connection {
                 .set(Timer::MaxAckDelay, now + self.ack_frequency.max_ack_delay);
             self.next_bundled_ack_time = Some(now);
         }
+        if space.pending_acks.threshold_exceeded() {
+            self.timers.set(Timer::MaxAckDelay, now);
+        }
 
         // Issue stream ID credit due to ACKs of outgoing finish/resets and incoming finish/resets
         // on stopped streams. Incoming finishes/resets on open streams are not handled here as they

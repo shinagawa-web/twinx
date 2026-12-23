@@ -719,7 +719,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
             body: Vec::new(),
             body_file: None,
             upstream_past: None,
-            upstream: Vec::new(),
+            upstream: Default::default(),
             captures: Vec::new(),
             shared: spare.take().unwrap_or_else(|| Rc::new(crate::vars::Shared { number: peer.1, fd: stream.tcp().map(std::os::fd::AsRawFd::as_raw_fd), nodelay: Cell::new(nodelay), held: origin.as_ref().map(|o| o.held.clone()).unwrap_or_default(), ..Default::default() })),
             ssl: ssl.clone(),
@@ -1155,7 +1155,7 @@ pub(crate) struct Response {
     vary: bool,
     tunnel: Option<Box<(Stream, String, Instant)>>,
     generated: bool,
-    upstream: Vec<(String, String)>,
+    upstream: crate::vars::Lines,
     internal: Option<Box<(String, Option<String>)>>,
     upstream_addr: Option<String>,
     upstream_status: Option<String>,
@@ -1249,13 +1249,10 @@ impl FileBody {
     }
 }
 
-fn from_cache(body: Arc<Vec<u8>>, source: Option<Arc<crate::cache::Source>>) -> (Option<Arc<Vec<u8>>>, Option<Box<FileBody>>) {
-    let Some(source) = source else { return (Some(body), None) };
-    let (start, len) = (source.start, source.len);
-    let (file, path) = match Arc::try_unwrap(source) { Ok(s) => (Ok(s.file), s.path), Err(s) => (s.file.try_clone(), s.path.clone()) };
-    match file {
-        Ok(file) => (None, Some(Box::new(FileBody { file, path, start, len, coder: None, directio: 0 }))),
-        Err(_) => (None, None),
+fn from_cache(e: &mut crate::cache::Found) -> (Option<Arc<Vec<u8>>>, Option<Box<FileBody>>) {
+    match e.source.take() {
+        Some(crate::cache::Source { file, path, start, len }) => (None, Some(Box::new(FileBody { file, path, start, len, coder: None, directio: 0 }))),
+        None => (Some(e.body.clone()), None),
     }
 }
 
@@ -1407,7 +1404,7 @@ struct Raw { came: Arc<std::sync::atomic::AtomicU64>, before: u64, start: Instan
 struct Rest { conn: Option<Conn>, answer: Vec<u8>, end: usize, length: Option<usize>, chunked: bool, rate: u64, started: Instant, wait: Option<Duration>, keep: bool, home: Option<(Arc<Upstream>, Addr, usize)>, held: Option<Held>, trailers: Option<Trailers>, slot: Option<crate::h2::Slot>, sizes: Result<Sizes, usize>, coder: Option<Box<Coder>>, to: Option<(&'static str, Addr, String)>, store: Option<Box<Store>>, raw: Option<Raw> }
 
 #[derive(Debug)]
-struct Store { file: Option<Box<StoreFile>>, zone: Option<Arc<crate::cache::Zone>>, keys: (String, String), head: (u16, Option<String>, Vec<(String, String)>), told: (Option<usize>, Option<String>, Vec<(String, String)>), times: (i64, i64, i64), vary: (Vec<String>, Vec<(String, String)>), raw: Kept, lock: Option<crate::cache::Held>, temp: Option<crate::cache::Temp> }
+struct Store { file: Option<Box<StoreFile>>, zone: Option<Arc<crate::cache::Zone>>, keys: (String, String), head: (u16, Option<String>, Vec<(String, String)>), told: (Option<usize>, Option<String>, crate::vars::Lines), times: (i64, i64, i64), vary: (Vec<String>, Vec<(String, String)>), raw: Kept, lock: Option<crate::cache::Held>, temp: Option<crate::cache::Temp> }
 
 #[derive(Debug, Default)]
 struct Kept { body: Option<Body>, data: Vec<u8>, file: Option<Spooled>, seen: usize, failed: bool, ended: bool }
@@ -1978,7 +1975,7 @@ fn subrequest_of(to: &Request, uri: &str, target: &str) -> Request {
     let sub = Request {
         method: "GET".into(), uri: uri.to_string(), target: target.to_string(), line: to.line.clone(), headers: to.headers.clone(), host: to.host.clone(),
         server_name: to.server_name.clone(), peer: to.peer.clone(), local: to.local, started: to.started, pipelined: to.pipelined, connected: to.connected, requests: to.requests,
-        length: 0, body: Vec::new(), body_file: None, upstream_past: None, upstream: Vec::new(), captures: Vec::new(), shared: Rc::new(shared), ssl: to.ssl.clone(),
+        length: 0, body: Vec::new(), body_file: None, upstream_past: None, upstream: Default::default(), captures: Vec::new(), shared: Rc::new(shared), ssl: to.ssl.clone(),
     };
     sub.set_internal();
     sub
@@ -2595,15 +2592,15 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request, client: Option<&mut Stre
     let bypass = zone.is_some() && any_set(&level.fastcgi_cache_bypass);
     let (key, found) = cache_look(zone, bypass, &main, r);
     let noted = |status| { if zone.is_some() { *r.shared.cache_status.borrow_mut() = Some(status); } };
-    let stale = match found { Some(e) if e.fresh() => { noted("HIT"); return fastcgi_hit(e) } found => found };
+    let mut stale = match found { Some(e) if e.fresh() => { noted("HIT"); return fastcgi_hit(e) } found => found };
     let updating = |e: &crate::cache::Entry| e.updating() || level.fastcgi_cache_use_stale.iter().any(|c| c == "updating");
     let refresh = zone.filter(|_| stale.is_some() && !r.shared.updater).map(|z| z.refresh(&key));
-    if let Some(e) = stale.clone().filter(|e| matches!(refresh, Some(None)) && updating(e)) { noted("UPDATING"); return fastcgi_hit(e) }
-    if let Some(e) = stale.clone().filter(|e| level.fastcgi_cache_background_update && !r.shared.updater && updating(e)) {
+    if let Some(e) = stale.take_if(|e| matches!(refresh, Some(None)) && updating(e)) { noted("UPDATING"); return fastcgi_hit(e) }
+    if let Some(e) = stale.take_if(|e| level.fastcgi_cache_background_update && !r.shared.updater && updating(e)) {
         noted("STALE");
         let (f, level, update) = (f.clone(), level.clone(), updater(r));
         if let Some(Some(noted)) = refresh { noted.hand_over(); }
-        let (zone, key) = (zone.cloned(), key.clone());
+        let (zone, key) = (zone.cloned(), key.to_string());
         *r.shared.background.borrow_mut() = Some(crate::clock::spawn_local(async move {
             Box::pin(fastcgi(&f, &level, &update, None)).await;
             if let Some(zone) = zone { zone.release(&key); }
@@ -2646,9 +2643,9 @@ fn fastcgi_store(level: &Level, r: &Request, prefix: &str, resp: &mut Response) 
     if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put_body(resp.body.clone()); }
 }
 
-fn fastcgi_hit(e: crate::cache::Entry) -> Response {
-    let (cached, file) = from_cache(e.body, e.source);
-    Response { status: e.status, ctype: e.ctype.map(Into::into), headers: e.headers, cached, file, from_cache: true, upstream: e.upstream, fastcgi: true, ..Response::default() }
+fn fastcgi_hit(mut e: crate::cache::Found) -> Response {
+    let (cached, file) = from_cache(&mut e);
+    Response { status: e.status, ctype: e.ctype.clone().map(Into::into), headers: e.headers.clone(), cached, file, from_cache: true, upstream: e.upstream.clone(), fastcgi: true, ..Response::default() }
 }
 
 struct Seen { addrs: Vec<String>, statuses: Vec<String>, times: Vec<[Option<u128>; 3]>, bytes: Vec<[u64; 3]>, start: Instant }
@@ -2697,7 +2694,7 @@ fn pass_states(resp: &mut Response, to: &mut Request) {
     to.keep_states(&now);
 }
 
-type FastcgiCache<'a> = (Option<&'a Arc<crate::cache::Zone>>, &'a str, Option<&'a Arc<crate::cache::Zone>>, Option<&'a crate::cache::Entry>);
+type FastcgiCache<'a> = (Option<&'a Arc<crate::cache::Zone>>, &'a str, Option<&'a Arc<crate::cache::Zone>>, Option<&'a crate::cache::Found>);
 
 async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option<&mut Stream>, (zone, key, stored, revalidate): FastcgiCache<'_>, failed: &RefCell<String>) -> Response {
     let fail = |cause: &str| { *failed.borrow_mut() = cause.to_string(); };
@@ -2890,11 +2887,12 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     };
     let ctype = headers.iter().find(|h| h.0.eq_ignore_ascii_case("content-type")).map(|h| h.1.clone());
     let kept: Vec<_> = headers.iter().filter(|h| !["status", "content-type", "content-length"].iter().any(|n| h.0.eq_ignore_ascii_case(n))).cloned().collect();
+    let headers = crate::vars::Lines::from(headers);
     let mut body = out.split_off(at);
     if let (Some(z), Some(e), 304) = (zone, revalidate, status) {
         *r.shared.cache_status.borrow_mut() = Some("REVALIDATED");
         if let Some(valid) = crate::cache::validity(&level.fastcgi_cache_valid, e.status) { z.renew(key, (crate::clock::seconds() + valid.as_secs() as i64, 0), None); }
-        return seen.on(fastcgi_hit(e.clone()));
+        return seen.on(fastcgi_hit(e.again()));
     }
     let accel = |name: &str| headers.iter().filter(|_| !ignored(name)).find(|h| h.0.eq_ignore_ascii_case(name)).map(|h| h.1.clone());
     if let Some(rate) = accel("x-accel-limit-rate").and_then(|v| v.parse().ok()) { r.shared.limit_rate.set(rate); }
@@ -4611,11 +4609,11 @@ fn cache_zone<'a>(zone: Option<&'a crate::conf::CacheZone>, level: &Level, r: &R
     }
 }
 
-fn cache_look(zone: Option<&Arc<crate::cache::Zone>>, bypass: bool, main: &str, r: &Request) -> (String, Option<crate::cache::Entry>) {
+fn cache_look<'a>(zone: Option<&Arc<crate::cache::Zone>>, bypass: bool, main: &'a str, r: &Request) -> (Cow<'a, str>, Option<crate::cache::Found>) {
     match zone {
         Some(z) if bypass => (z.resolve(main, &r.headers), None),
         Some(z) => z.look(main, &r.headers),
-        None => (String::new(), None),
+        None => (Cow::Borrowed(""), None),
     }
 }
 
@@ -4844,10 +4842,10 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let bypass = cache.is_some() && any_set(&level.proxy_cache_bypass, &sent);
     let (key, found) = cache_look(cache, bypass, &main, r);
     let ignored = |name: &str| level.proxy_ignore_headers.iter().any(|i| i == name);
-    let hit = |e: crate::cache::Entry| {
-        let status_line = e.line.map(|l| Box::new(crate::vars::bytes(&l).into_boxed_slice()));
-        let (cached, file) = from_cache(e.body, e.source);
-        let mut resp = Response { status: e.status, ctype: e.ctype.map(Into::into), headers: e.headers, cached, file, from_cache: true, proxied: true, proxy_host: Some(host.to_string()), status_line, upstream: e.upstream, ..Response::default() };
+    let hit = |mut e: crate::cache::Found| {
+        let status_line = e.line.as_ref().map(|l| Box::new(crate::vars::bytes(l).into_boxed_slice()));
+        let (cached, file) = from_cache(&mut e);
+        let mut resp = Response { status: e.status, ctype: e.ctype.clone().map(Into::into), headers: e.headers.clone(), cached, file, from_cache: true, proxied: true, proxy_host: Some(host.to_string()), status_line, upstream: e.upstream.clone(), ..Response::default() };
         location_headers(r, level, &mut resp);
         if let Some(n) = e.length.filter(|&n| n != resp.len()) { load(r, level, &mut resp); resp.told = Some(Some(n)); }
         resp.unknown_length = e.length.is_none();
@@ -4856,15 +4854,15 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         resp
     };
     let noted = |status| { if cache.is_some() { *r.shared.cache_status.borrow_mut() = Some(status); } };
-    let stale = match found { Some(e) if e.fresh() => { noted("HIT"); return hit(e) } found => found };
+    let mut stale = match found { Some(e) if e.fresh() => { noted("HIT"); return hit(e) } found => found };
     let updating = |e: &crate::cache::Entry| e.updating() || level.proxy_cache_use_stale.iter().any(|c| c == "updating");
     let refresh = cache.filter(|_| stale.is_some() && !r.shared.updater).map(|z| z.refresh(&key));
-    if let Some(e) = stale.clone().filter(|e| matches!(refresh, Some(None)) && updating(e)) { noted("UPDATING"); return hit(e) }
-    if let Some(e) = stale.clone().filter(|e| level.proxy_cache_background_update && !r.shared.updater && updating(e)) {
+    if let Some(e) = stale.take_if(|e| matches!(refresh, Some(None)) && updating(e)) { noted("UPDATING"); return hit(e) }
+    if let Some(e) = stale.take_if(|e| level.proxy_cache_background_update && !r.shared.updater && updating(e)) {
         noted("STALE");
         let (p, level, update, prefix) = (p.clone(), level.clone(), updater(r), prefix.to_string());
         if let Some(Some(noted)) = refresh { noted.hand_over(); }
-        let (zone, key) = (cache.cloned(), key.clone());
+        let (zone, key) = (cache.cloned(), key.to_string());
         *r.shared.background.borrow_mut() = Some(crate::clock::spawn_local(async move {
             Box::pin(proxy(&p, &level, &update, &prefix, None)).await;
             if let Some(zone) = zone { zone.release(&key); }
@@ -5084,7 +5082,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         let valid = said(&a.upstream).or_else(|| said(&e.upstream)).or_else(|| crate::cache::validity(&level.proxy_cache_valid, e.status).map(|t| (now.saturating_add(t.as_secs() as i64), 0)));
         let vary = a.upstream.iter().any(|h| h.0.eq_ignore_ascii_case("vary")).then(|| crate::cache::vary(&a.upstream)).flatten().filter(|_| !level.proxy_ignore_headers.iter().any(|i| i == "vary"));
         if let Some(valid) = valid { zone.renew(&key, valid, vary.map(|v| (v, &r.headers[..]))); }
-        let mut kept = hit(e.clone());
+        let mut kept = hit(e.again());
         (kept.upstream_addr, kept.upstream_status, kept.upstream_time, kept.upstream_bytes) = (Some(addrs), Some(statuses), Some(times), Some(bytes));
         return kept;
     }
@@ -5092,7 +5090,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         let condition = answer.as_ref().map_or(Cow::Borrowed(failed), |a| if a.generated { "timeout".into() } else { format!("http_{}", a.status).into() });
         level.proxy_cache_use_stale.iter().any(|c| *c == condition) || answer.as_ref().is_none_or(|a| a.generated) && e.erring()
     };
-    if let Some(e) = stale.filter(usable) {
+    if let Some(e) = stale.filter(|e| usable(e)) {
         noted("STALE");
         let mut kept = hit(e);
         (kept.upstream_addr, kept.upstream_status, kept.upstream_time, kept.upstream_bytes) = (Some(addrs), Some(statuses), Some(times), Some(bytes));
@@ -5131,6 +5129,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
             Some(Ok(t)) => t,
             None => None,
         };
+        let key = key.into_owned();
         let store = Store { file: None, zone: Some(zone.clone()), keys: (main, key), head: (resp.status, kept.0, kept.1), told: (length, line, resp.upstream.clone()), times: (valid.0, valid.1, crate::cache::stale_if_error(&resp.upstream, &level.proxy_ignore_headers)), vary: (vary.unwrap_or_default(), r.headers.to_vec()), raw: Kept::default(), lock, temp };
         if unsatisfiable {} else if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put_body(resp.body.clone()); }
     } else if let Some(to) = level.proxy_store.as_ref().filter(|_| cache.is_none() && r.method == "GET" && resp.status == 200 && !resp.unbuffered && !resp.generated) {
@@ -5820,7 +5819,7 @@ pub fn unread(server_name: Arc<str>, local: SocketAddr, length: usize) -> Reques
         method: String::new(), uri: String::new(), target: String::new(), line: String::new(), headers: Default::default(), host: None,
         server_name, peer: Cell::new(SocketAddr::from(([127, 0, 0, 1], 1))), local, started: crate::clock::Stamp::now(),
         pipelined: false, connected: Instant::now(), requests: 1, length, body: Vec::new(), body_file: None,
-        upstream_past: None, upstream: Vec::new(), captures: Vec::new(), shared: Default::default(), ssl: None,
+        upstream_past: None, upstream: Default::default(), captures: Vec::new(), shared: Default::default(), ssl: None,
     }
 }
 
@@ -7434,7 +7433,7 @@ pub(crate) mod tests {
             body: Vec::new(),
             body_file: None,
             upstream_past: None,
-            upstream: Vec::new(),
+            upstream: Default::default(),
             captures: Vec::new(),
             shared: Default::default(),
             ssl: None,

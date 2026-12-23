@@ -1,11 +1,14 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
 use std::net::{SocketAddr, UdpSocket};
+use std::pin::Pin;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
-use quinn::{Connection, RecvStream, SendStream};
+use quinn::{Connection, RecvStream, Runtime, SendStream};
 use tokio::sync::{Notify, mpsc, watch};
 use twinx_engine::by_name::ByName;
 
@@ -148,7 +151,7 @@ fn endpoint(config: &Arc<Config>, socket: UdpSocket, addr: SocketAddr) -> Option
     let socket = segmenting(quinn::Runtime::wrap_udp_socket(&quinn::TokioRuntime, socket).ok()?, level.quic_gso);
     let mut ends = quinn::EndpointConfig::new(reset);
     ends.cid_generator(move || Box::new(ids.clone()));
-    quinn::Endpoint::new_with_abstract_socket(ends, Some(server), socket, Arc::new(quinn::TokioRuntime)).ok()
+    quinn::Endpoint::new_with_abstract_socket(ends, Some(server), socket, Arc::new(Passes)).ok()
 }
 
 const SERVER_CID_LEN: usize = 20;
@@ -374,6 +377,68 @@ impl quinn::crypto::Session for Tls {
 
     fn export_keying_material(&self, output: &mut [u8], label: &[u8], context: &[u8]) -> Result<(), quinn::crypto::ExportKeyingMaterialError> {
         self.tls.export_keying_material(output, label, Some(context)).map(drop).map_err(|_| quinn::crypto::ExportKeyingMaterialError)
+    }
+}
+
+#[derive(Debug)]
+struct Passes;
+
+impl quinn::Runtime for Passes {
+    fn new_timer(&self, at: Instant) -> Pin<Box<dyn quinn::AsyncTimer>> {
+        quinn::TokioRuntime.new_timer(at)
+    }
+
+    fn spawn(&self, driver: Pin<Box<dyn Future<Output = ()> + Send>>) {
+        tokio::spawn(OncePerPass { driver, waker: None });
+    }
+
+    fn wrap_udp_socket(&self, socket: UdpSocket) -> std::io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
+        quinn::TokioRuntime.wrap_udp_socket(socket)
+    }
+
+    fn now(&self) -> Instant {
+        quinn::TokioRuntime.now()
+    }
+}
+
+thread_local! {
+    static DRIVING: Cell<*const PassEnd> = const { Cell::new(std::ptr::null()) };
+}
+
+struct PassEnd { task: Waker, waiting: AtomicBool }
+
+impl std::task::Wake for PassEnd {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let driving = DRIVING.try_with(Cell::get).unwrap_or(std::ptr::null());
+        if !driving.is_null() && driving != Arc::as_ptr(self) {
+            self.task.wake_by_ref();
+        } else if !self.waiting.swap(true, Ordering::AcqRel) {
+            let _ = std::pin::pin!(tokio::task::yield_now()).poll(&mut Context::from_waker(&self.task));
+        }
+    }
+}
+
+struct OncePerPass<F> { driver: F, waker: Option<(Arc<PassEnd>, Waker)> }
+
+impl<F: Future<Output = ()> + Unpin> Future for OncePerPass<F> {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = &mut *self;
+        if this.waker.as_ref().is_none_or(|(end, _)| !end.task.will_wake(cx.waker())) {
+            let end = Arc::new(PassEnd { task: cx.waker().clone(), waiting: AtomicBool::new(false) });
+            this.waker = Some((end.clone(), Waker::from(end)));
+        }
+        let Some((end, waker)) = &this.waker else { return Poll::Pending };
+        end.waiting.store(false, Ordering::Release);
+        let before = DRIVING.replace(Arc::as_ptr(end));
+        let polled = Pin::new(&mut this.driver).poll(&mut Context::from_waker(waker));
+        DRIVING.set(before);
+        polled
     }
 }
 
@@ -2117,6 +2182,69 @@ mod tests {
             }
         }
         panic!("the QUIC peers kept sending");
+    }
+
+    #[test]
+    fn an_acknowledgement_due_by_count_goes_with_the_answer() {
+        let (mut client, mut server, now) = quic_peers(None);
+        quic_drive(&mut client, &mut server, now);
+        while let Some(at) = server.conn.as_mut().unwrap().1.poll_timeout().filter(|at| *at <= now) {
+            server.conn.as_mut().unwrap().1.handle_timeout(at);
+            quic_drive(&mut client, &mut server, now);
+        }
+        let two_packets = |client: &mut Peer, server: &mut Peer| {
+            for _ in 0..2 {
+                client.conn.as_mut().unwrap().1.ping();
+                assert!(quic_send(client, server, now));
+            }
+            assert!(quic_receive(server, client, now));
+            let acks = server.conn.as_ref().unwrap().1.stats().frame_tx.acks;
+            while quic_send(server, client, now) {}
+            let conn = &mut server.conn.as_mut().unwrap().1;
+            assert_eq!(conn.stats().frame_tx.acks, acks);
+            assert!(conn.poll_timeout().is_some_and(|at| at <= now));
+            conn.handle_timeout(now);
+            client.inbound.clear();
+            acks
+        };
+        let acks = two_packets(&mut client, &mut server);
+        assert!(quic_send(&mut server, &mut client, now));
+        assert_eq!(server.conn.as_ref().unwrap().1.stats().frame_tx.acks, acks + 1);
+
+        let acks = two_packets(&mut client, &mut server);
+        server.conn.as_mut().unwrap().1.ping();
+        assert!(quic_send(&mut server, &mut client, now));
+        assert_eq!((client.inbound.len(), server.conn.as_ref().unwrap().1.stats().frame_tx.acks), (1, acks + 1));
+    }
+
+    #[test]
+    fn a_driver_woken_by_several_tasks_runs_once_after_them() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        tokio::task::LocalSet::new().block_on(&runtime, async {
+            let (woken, seen) = (Arc::new(Mutex::new(None::<Waker>)), Arc::new(Mutex::new(Vec::new())));
+            let written = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (kept, polls, count) = (woken.clone(), seen.clone(), written.clone());
+            Passes.spawn(Box::pin(std::future::poll_fn(move |cx| {
+                *kept.lock().unwrap() = Some(cx.waker().clone());
+                polls.lock().unwrap().push(count.load(Ordering::Relaxed));
+                Poll::Pending
+            })));
+            while woken.lock().unwrap().is_none() {
+                tokio::task::yield_now().await;
+            }
+            for _ in 0..8 {
+                let (woken, written) = (woken.clone(), written.clone());
+                crate::clock::spawn_local(async move {
+                    written.fetch_add(1, Ordering::Relaxed);
+                    woken.lock().unwrap().as_ref().unwrap().wake_by_ref();
+                });
+            }
+            while seen.lock().unwrap().len() < 2 {
+                tokio::task::yield_now().await;
+            }
+            tokio::task::yield_now().await;
+            assert_eq!(*seen.lock().unwrap(), [0, 8]);
+        });
     }
 
     #[test]
