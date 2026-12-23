@@ -204,6 +204,7 @@ pub struct Zone {
     pub tag: &'static str,
     entries: Mutex<Recent>,
     keys: OnceLock<Keys>,
+    bsize: OnceLock<u64>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -381,7 +382,7 @@ impl Zone {
     }
 
     pub fn unshared(dir: std::path::PathBuf, levels: &[usize], inactive: i64, limits: (u64, u64), (manager, loader, use_temp): (Manager, Manager, bool)) -> Zone {
-        Zone { keys: OnceLock::new(), dir: Some(dir), levels: levels.to_vec(), inactive, limits, manager, loader, pending: Mutex::default(), use_temp, tag: "", entries: Mutex::default() }
+        Zone { keys: OnceLock::new(), bsize: OnceLock::new(), dir: Some(dir), levels: levels.to_vec(), inactive, limits, manager, loader, pending: Mutex::default(), use_temp, tag: "", entries: Mutex::default() }
     }
 
     pub fn share(&self, name: &str, size: u64) -> Result<(), String> {
@@ -392,6 +393,12 @@ impl Zone {
 
     fn keys(&self) -> Keys {
         *self.keys.get().expect("a cache zone is used before it is shared")
+    }
+
+    fn block_size(&self) -> Option<u64> {
+        if let Some(&bsize) = self.bsize.get() { return Some(bsize) }
+        let bsize = fs(self.dir.as_deref()?)?.0;
+        Some(*self.bsize.get_or_init(|| bsize))
     }
 
     pub fn load(&self) -> Option<Duration> {
@@ -413,7 +420,7 @@ impl Zone {
     fn add_file(&self, file: &std::path::Path) {
         let Some(md5) = loaded_key(file) else { return };
         let Ok(meta) = std::fs::symlink_metadata(file) else { return };
-        let bsize = self.dir.as_deref().and_then(fs).map_or(512, |f| f.0);
+        let bsize = self.block_size().unwrap_or(512);
         let added = md5.filter(|_| meta.len() >= 8).is_some_and(|md5| self.keys().locked(|t| {
             let now = crate::clock::seconds();
             if let Some(i) = t.find(&md5) { t.slots[i].accessed = now; t.push(i); return true }
@@ -485,7 +492,7 @@ impl Zone {
             if paced() { break 0 }
         };
         if wait == 0 { return self.manager.sleep }
-        let bsize = self.dir.as_deref().and_then(fs).map_or(512, |f| f.0);
+        let bsize = self.block_size().unwrap_or(512);
         loop {
             let (size, count, watermark) = self.keys().locked(|t| (t.head.size, t.head.count, t.head.watermark));
             if size < self.limits.0 / bsize && (watermark == 0 || count < watermark) {
@@ -576,10 +583,14 @@ impl Zone {
         }
     }
 
-    fn save(&self, key: &str, e: &Entry) {
-        let Some(dir) = &self.dir else { return };
-        let file = self.file(dir, key);
-        let _ = owner_dirs(file.parent().unwrap_or(dir)).and_then(|()| write_numbered(&file, &encode(key, e))).and_then(|temp| std::fs::rename(&temp, &file).inspect_err(|_| { let _ = std::fs::remove_file(&temp); }));
+    fn save(&self, file: &std::path::Path, key: &str, e: &Entry) -> Option<std::fs::Metadata> {
+        let data = encode(key, e);
+        let (written, temp) = write_numbered(file, &data).or_else(|err| {
+            if err.kind() != std::io::ErrorKind::NotFound { return Err(err) }
+            owner_dirs(file.parent().unwrap_or(file)).and_then(|()| write_numbered(file, &data))
+        }).ok()?;
+        std::fs::rename(&temp, file).inspect_err(|_| { let _ = std::fs::remove_file(&temp); }).ok()?;
+        written.metadata().ok()
     }
 
     pub fn renew(&self, key: &str, (until, updating): (i64, i64), vary: Option<(Vec<String>, &[(String, String)])>) {
@@ -592,26 +603,31 @@ impl Zone {
         let mut head = encode(key, &e);
         let end = head.len();
         head[end - 8..].copy_from_slice(&len.to_le_bytes());
-        let _ = write_numbered(&file, &head).and_then(|temp| {
-            let done = std::fs::OpenOptions::new().append(true).open(&temp)
-                .and_then(|mut to| { std::io::Seek::seek(&mut &old, std::io::SeekFrom::Start(at))?; copied(&old, &mut to, len) })
+        let _ = write_numbered(&file, &head).and_then(|(mut to, temp)| {
+            let done = std::io::Seek::seek(&mut &old, std::io::SeekFrom::Start(at))
+                .and_then(|_| copied(&old, &mut to, len))
                 .and_then(|()| std::fs::rename(&temp, &file));
             if done.is_err() { let _ = std::fs::remove_file(&temp); }
             done
         });
     }
 
-    fn save_through(&self, key: &str, e: &Entry, mut temp: Temp) -> Result<(), String> {
-        let Some(dir) = &self.dir else { return Ok(()) };
-        let file = self.file(dir, key);
-        let moved = std::io::Write::write_all(&mut temp.0, &encode(key, e)).and_then(|()| owner_dirs(file.parent().unwrap_or(dir)))
-            .and_then(|()| std::fs::rename(&temp.1, &file).or_else(|_| {
-                let part = numbered(&file, 1);
-                let copied = std::fs::copy(&temp.1, &part).and_then(|_| std::fs::rename(&part, &file));
-                if copied.is_err() { let _ = std::fs::remove_file(&part); }
-                copied
-            }));
-        moved.map_err(|err| crate::spool::failed("rename()", &temp.1, &err))
+    fn save_through(&self, file: &std::path::Path, key: &str, e: &Entry, mut temp: Temp) -> Result<Option<std::fs::Metadata>, String> {
+        let copied = |_| {
+            let part = numbered(file, 1);
+            let copied = std::fs::copy(&temp.1, &part).and_then(|_| std::fs::rename(&part, file));
+            if copied.is_err() { let _ = std::fs::remove_file(&part); }
+            copied.map(|()| false)
+        };
+        let renamed = || std::fs::rename(&temp.1, file).map(|()| true);
+        let moved = std::io::Write::write_all(&mut &temp.0, &encode(key, e)).and_then(|()| match renamed() {
+            Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => copied(err),
+            Err(_) => owner_dirs(file.parent().unwrap_or(file)).and_then(|()| renamed().or_else(copied)),
+            done => done,
+        });
+        let renamed = moved.map_err(|err| crate::spool::failed("rename()", &temp.1, &err))?;
+        if renamed { temp.1.clear(); }
+        Ok(temp.0.metadata().ok().filter(|_| renamed))
     }
 
     #[cfg(test)]
@@ -644,31 +660,48 @@ impl Zone {
 
     pub fn temp_open(&self, (temp_dir, levels): (&std::path::Path, &[usize])) -> Result<Option<Temp>, String> {
         if self.dir.is_none() { return Ok(None) }
-        temp_dir_there(temp_dir, levels)?;
-        crate::spool::open_new(temp_dir, levels).map(|(file, path)| Some(Temp(file, path)))
+        crate::spool::open_new_if(temp_dir, levels, |at| temp_dir_there(temp_dir, levels, at)).map(|(file, path)| Some(Temp(file, path)))
     }
 
     pub fn put<U: Into<Lines>>(&self, (key, at): (&str, &str), (status, ctype, headers, body): (u16, Option<String>, Vec<(String, String)>, Vec<u8>), (length, line, upstream): (Option<usize>, Option<String>, U), (until, updating, error): (i64, i64, i64), (vary, request): (Vec<String>, &[(String, String)]), temp: Option<Temp>) -> Option<String> {
         let variant = variant(&vary, request);
         let key = if at == key || (!vary.is_empty() && at == format!("{key}\n{variant}")) { at } else { key };
         let e = Entry { status, ctype, headers, body: Arc::new(body), length, line, upstream: upstream.into(), until, updating, error, vary, variant, stamp: None, at: 0 };
-        match temp {
-            Some(temp) => if let Err(msg) = self.save_through(key, &e, temp) { return Some(msg) },
-            None => self.save(key, &e),
-        }
-        self.touched(digest(key));
-        let mut entries = self.entries.lock().unwrap();
-        if self.dir.is_some() { entries.remove(key) } else { entries.insert(key.to_string(), Arc::new(e)) }
-        drop(entries);
-        self.record(key);
+        let md5 = digest(key);
+        let Some(dir) = &self.dir else {
+            self.touched(md5);
+            self.entries.lock().unwrap().insert(key.to_string(), Arc::new(e));
+            return None;
+        };
+        let file = self.named(dir, &md5);
+        let saved = match temp {
+            Some(temp) => match self.save_through(&file, key, &e, temp) { Ok(saved) => saved, Err(msg) => return Some(msg) },
+            None => self.save(&file, key, &e),
+        };
+        self.entries.lock().unwrap().remove(key);
+        let blocks = self.blocks_of(dir, &file, saved);
+        let now = crate::clock::seconds();
+        self.with_digest(md5, |t, i| {
+            t.push(i);
+            t.slots[i].accessed = now;
+            if let Some(blocks) = blocks { t.slots[i].exists = true; t.set_blocks(i, blocks); }
+        });
         None
+    }
+
+    fn blocks_of(&self, dir: &std::path::Path, file: &std::path::Path, known: Option<std::fs::Metadata>) -> Option<u64> {
+        let bsize = self.block_size()?;
+        match known.or_else(|| std::fs::metadata(file).ok()) {
+            Some(m) => Some(blocks(&m, bsize)),
+            None => fs(dir).map(|_| 0),
+        }
     }
 
     fn record(&self, key: &str) {
         let Some(dir) = &self.dir else { return };
-        let Some((bsize, _)) = fs(dir) else { return };
-        let blocks = std::fs::metadata(self.file(dir, key)).map_or(0, |m| blocks(&m, bsize));
-        self.with(key, |t, i| { t.slots[i].exists = true; t.set_blocks(i, blocks) });
+        let md5 = digest(key);
+        let Some(blocks) = self.blocks_of(dir, &self.named(dir, &md5), None) else { return };
+        self.with_digest(md5, |t, i| { t.slots[i].exists = true; t.set_blocks(i, blocks) });
     }
 
     pub async fn lock(&self, key: &str, wait: Duration, age: Duration) -> Option<Option<Held>> {
@@ -698,14 +731,13 @@ pub struct Temp(std::fs::File, std::path::PathBuf);
 
 impl Drop for Temp {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.1);
+        if !self.1.as_os_str().is_empty() { let _ = std::fs::remove_file(&self.1); }
     }
 }
 
-fn temp_dir_there(temp_dir: &std::path::Path, levels: &[usize]) -> Result<(), String> {
+fn temp_dir_there(temp_dir: &std::path::Path, levels: &[usize], at: &std::path::Path) -> Result<(), String> {
     if temp_dir.is_dir() { return Ok(()) }
-    let at = crate::spool::temp_path(temp_dir, levels);
-    let first = at.strip_prefix(temp_dir).ok().and_then(|p| p.components().next()).map_or_else(|| at.clone(), |c| temp_dir.join(c));
+    let first = at.strip_prefix(temp_dir).ok().and_then(|p| p.components().next()).map_or_else(|| at.to_path_buf(), |c| temp_dir.join(c));
     let call = if levels.is_empty() { "open()" } else { "mkdir()" };
     Err(crate::spool::failed(call, &first, &std::io::Error::from_raw_os_error(2)))
 }
@@ -716,11 +748,14 @@ fn numbered(file: &std::path::Path, add: u64) -> std::path::PathBuf {
     name.into()
 }
 
-fn write_numbered(file: &std::path::Path, data: &[u8]) -> std::io::Result<std::path::PathBuf> {
+fn write_numbered(file: &std::path::Path, data: &[u8]) -> std::io::Result<(std::fs::File, std::path::PathBuf)> {
     let mut temp = numbered(file, 1);
     loop {
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&temp) {
-            Ok(mut f) => return std::io::Write::write_all(&mut f, data).map(|()| temp.clone()).inspect_err(|_| { let _ = std::fs::remove_file(&temp); }),
+            Ok(mut f) => return match std::io::Write::write_all(&mut f, data) {
+                Ok(()) => Ok((f, temp)),
+                Err(e) => { let _ = std::fs::remove_file(&temp); Err(e) }
+            },
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => temp = numbered(file, std::process::id().into()),
             Err(e) => return Err(e),
         }
@@ -802,13 +837,28 @@ fn fs(dir: &std::path::Path) -> Option<(u64, u64)> {
 }
 
 fn encode(key: &str, e: &Entry) -> Vec<u8> {
-    let mut fields = vec![key.to_string(), e.status.to_string(), e.until.to_string(), e.updating.to_string(), e.error.to_string(), e.vary.join(","), e.variant.clone(), e.ctype.is_some().to_string(), e.ctype.clone().unwrap_or_default(), e.length.map_or_else(String::new, |n| n.to_string()), e.line.is_some().to_string(), e.line.clone().unwrap_or_default(), e.headers.len().to_string()];
-    fields.extend(e.headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).chain(e.upstream.iter()).flat_map(|(n, v)| [n.to_string(), v.to_string()]));
-    let mut out = (fields.len() as u64).to_le_bytes().to_vec();
-    for f in fields.iter().map(String::as_bytes).chain([e.body.as_slice()]) {
+    let headers = || e.headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).chain(e.upstream.iter());
+    let (count, size) = headers().fold((13, 0), |(count, size), (n, v)| (count + 2, size + n.len() + v.len()));
+    let (ctype, line) = (e.ctype.as_deref().unwrap_or_default(), e.line.as_deref().unwrap_or_default());
+    let mut out = Vec::with_capacity(8 * (count + 2) + size + key.len() + 2 * e.variant.len() + ctype.len() + line.len() + e.body.len() + 128);
+    out.extend_from_slice(&(count as u64).to_le_bytes());
+    let mut field = |f: &[u8]| {
         out.extend_from_slice(&(f.len() as u64).to_le_bytes());
         out.extend_from_slice(f);
-    }
+    };
+    field(key.as_bytes());
+    field(e.status.to_string().as_bytes());
+    for n in [e.until, e.updating, e.error] { field(n.to_string().as_bytes()); }
+    field(e.vary.join(",").as_bytes());
+    field(e.variant.as_bytes());
+    field(e.ctype.is_some().to_string().as_bytes());
+    field(ctype.as_bytes());
+    field(e.length.map_or_else(String::new, |n| n.to_string()).as_bytes());
+    field(e.line.is_some().to_string().as_bytes());
+    field(line.as_bytes());
+    field(e.headers.len().to_string().as_bytes());
+    for (n, v) in headers() { field(n.as_bytes()); field(v.as_bytes()); }
+    field(&e.body);
     out
 }
 
@@ -858,7 +908,7 @@ mod tests {
 
     impl Default for Zone {
         fn default() -> Zone {
-            Zone { dir: None, levels: Vec::new(), inactive: 600, limits: (u64::MAX, 0), manager: Manager::default(), loader: Manager::default(), pending: Mutex::default(), use_temp: false, tag: "", entries: Mutex::default(), keys: OnceLock::from(Keys::new(1 << 20).unwrap()) }
+            Zone { dir: None, levels: Vec::new(), inactive: 600, limits: (u64::MAX, 0), manager: Manager::default(), loader: Manager::default(), pending: Mutex::default(), use_temp: false, tag: "", entries: Mutex::default(), keys: OnceLock::from(Keys::new(1 << 20).unwrap()), bsize: OnceLock::new() }
         }
     }
 
@@ -1302,6 +1352,45 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_answer_leaves_no_temporary_file_and_counts_its_blocks() {
+        let (z, dir) = zone("stored-once", 1 << 20, (u64::MAX, 0), Manager::default());
+        let temp_dir = dir.join("temp");
+        let at = (temp_dir.as_path(), [1usize, 2].as_slice());
+        assert!(z.temp_open(at).unwrap_err().starts_with(&format!("mkdir() \"{}/", temp_dir.display())));
+        assert!(!temp_dir.exists());
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let valid = (crate::clock::seconds() + 60, 0, 0);
+        for (through, key, n) in [(true, "a", 9000), (false, "b", 9000), (true, "a", 1), (false, "b", 1)] {
+            let temp = through.then(|| z.temp_open(at).unwrap()).flatten();
+            let temp_path = temp.as_ref().map(|t| t.1.clone());
+            assert!(z.put((key, key), (200, None, Vec::new(), vec![b'x'; n]), (None, None, Vec::new()), valid, (Vec::new(), &[]), temp).is_none());
+            assert!(temp_path.is_none_or(|p| !p.exists()));
+            let file = z.file(&dir, key);
+            let (meta, bsize) = (std::fs::metadata(&file).unwrap(), fs(&dir).unwrap().0);
+            assert_eq!(z.with(key, |t, i| (t.slots[i].exists, t.slots[i].blocks)), (true, blocks(&meta, bsize)));
+            let name = file.file_name().unwrap().to_string_lossy();
+            assert_eq!(std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(&*name)).count(), 1);
+            assert_eq!(z.get(key).unwrap().body.len(), n);
+        }
+        let blocked = z.file(&dir, "c");
+        std::fs::create_dir(&blocked).unwrap();
+        let temp = z.temp_open(at).unwrap().unwrap();
+        let temp_path = temp.1.clone();
+        let msg = z.put(("c", "c"), (200, None, Vec::new(), Vec::new()), (None, None, Vec::new()), valid, (Vec::new(), &[]), Some(temp)).unwrap();
+        assert!(msg.starts_with(&format!("rename() \"{}\" failed (", temp_path.display())) && !temp_path.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_head_of_a_stored_file_keeps_its_form() {
+        let e = Entry { status: 200, ctype: Some("a/b".into()), headers: h(&[("X", "1")]), body: Arc::new(b"body".to_vec()), length: Some(4), line: None, upstream: h(&[("Y", "2")]).into(), until: 7, updating: 0, error: -1, vary: vec!["a".into(), "b".into()], variant: "v".into(), stamp: None, at: 0 };
+        let fields = ["k", "200", "7", "0", "-1", "a,b", "v", "true", "a/b", "4", "false", "", "1", "X", "1", "Y", "2"];
+        let mut form = 17u64.to_le_bytes().to_vec();
+        for f in fields.into_iter().chain(["body"]) { form.extend((f.len() as u64).to_le_bytes()); form.extend(f.as_bytes()); }
+        assert_eq!(encode("k", &e), form);
+    }
+
+    #[test]
     fn refreshes_handed_over_last_until_released() {
         let z = Zone::default();
         let first = z.refresh("k").unwrap();
@@ -1467,7 +1556,7 @@ mod tests {
         assert_eq!((temp.parent(), entry), (file.parent(), file.file_name().unwrap().as_bytes()));
         assert!(number[0] == b'.' && number[1..].iter().all(u8::is_ascii_digit));
         assert_eq!(loaded_key(&temp), None);
-        let written = write_numbered(&file, b"x").unwrap();
+        let written = write_numbered(&file, b"x").unwrap().1;
         assert!(written != temp && written.as_os_str().len() == temp.as_os_str().len() && std::fs::read(&written).unwrap() == b"x");
         std::fs::remove_file(&written).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
