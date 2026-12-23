@@ -269,20 +269,60 @@ impl Drop for Busy {
 struct Places {
     total: usize,
     free: usize,
-    waiting: std::collections::VecDeque<std::rc::Rc<Place>>,
+    waiting: Waiting,
     warned: i64,
     logs: Vec<Arc<crate::log::Log>>,
     retired: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct Place {
     freed: std::cell::Cell<bool>,
     close: tokio::sync::Notify,
+    listed: std::cell::Cell<bool>,
+    before: std::cell::Cell<Option<std::rc::Rc<Place>>>,
+    after: std::cell::Cell<Option<std::rc::Rc<Place>>>,
 }
 
-#[derive(Debug)]
+#[derive(Default)]
+struct Waiting {
+    first: Option<std::rc::Rc<Place>>,
+    last: Option<std::rc::Rc<Place>>,
+    len: usize,
+}
+
+impl Waiting {
+    fn push_last(&mut self, place: &std::rc::Rc<Place>) {
+        self.remove(place);
+        let before = self.last.replace(place.clone());
+        match &before { Some(b) => b.after.set(Some(place.clone())), None => self.first = Some(place.clone()) }
+        place.before.set(before);
+        place.listed.set(true);
+        self.len += 1;
+    }
+
+    fn remove(&mut self, place: &std::rc::Rc<Place>) {
+        if !place.listed.replace(false) { return }
+        let (before, after) = (place.before.take(), place.after.take());
+        match &before { Some(b) => b.after.set(after.clone()), None => self.first = after.clone() }
+        match after { Some(a) => a.before.set(before), None => self.last = before }
+        self.len -= 1;
+    }
+
+    fn pop_first(&mut self) -> Option<std::rc::Rc<Place>> {
+        let place = self.first.clone()?;
+        self.remove(&place);
+        Some(place)
+    }
+}
+
 pub(crate) struct Seat(std::rc::Rc<Place>);
+
+impl std::fmt::Debug for Seat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Seat").field("freed", &self.0.freed.get()).finish_non_exhaustive()
+    }
+}
 
 thread_local! {
     static PLACES: RefCell<Places> = RefCell::new(Places { total: 512, free: usize::MAX, waiting: Default::default(), warned: 0, logs: Vec::new(), retired: false });
@@ -295,15 +335,15 @@ tokio::task_local! {
 pub(crate) fn seat() -> Result<Seat, usize> {
     PLACES.with_borrow_mut(|p| {
         if p.retired { return Err(p.total) }
-        if p.free <= p.total / 16 && !p.waiting.is_empty() {
+        if p.free <= p.total / 16 && p.waiting.len > 0 {
             let now = crate::clock::local();
             if p.warned != now.timestamp() {
                 p.warned = now.timestamp();
                 let line = format!("{} [warn] {}#0: {} worker_connections are not enough, reusing connections\n", now.format("%Y/%m/%d %H:%M:%S"), std::process::id(), p.total);
                 p.logs.iter().for_each(|f| { let _ = (&**f).write_all(line.as_bytes()); });
             }
-            for _ in 0..(p.waiting.len() / 8).clamp(1, 32) {
-                let Some(place) = p.waiting.pop_front() else { break };
+            for _ in 0..(p.waiting.len / 8).clamp(1, 32) {
+                let Some(place) = p.waiting.pop_first() else { break };
                 place.freed.set(true);
                 place.close.notify_one();
                 p.free += 1;
@@ -318,8 +358,7 @@ pub(crate) fn seat() -> Result<Seat, usize> {
 impl Seat {
     fn waiting(place: &std::rc::Rc<Place>, waiting: bool) {
         PLACES.with_borrow_mut(|p| {
-            p.waiting.retain(|w| !std::rc::Rc::ptr_eq(w, place));
-            if waiting && !place.freed.get() { p.waiting.push_back(place.clone()) }
+            if waiting && !place.freed.get() { p.waiting.push_last(place) } else { p.waiting.remove(place) }
         })
     }
 }
@@ -12674,5 +12713,107 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let resp = special(status);
             assert_eq!((resp.status, resp.ctype, resp.body.len(), reason(status)), (status, None, 0, ""));
         }
+    }
+
+    fn places(total: usize, free: usize) {
+        PLACES.with_borrow_mut(|p| *p = Places { total, free, waiting: Default::default(), warned: 0, logs: Vec::new(), retired: false });
+    }
+
+    fn listed() -> Vec<*const Place> {
+        PLACES.with_borrow(|p| {
+            let (mut found, mut before, mut at) = (Vec::new(), None::<std::rc::Rc<Place>>, p.waiting.first.clone());
+            while let Some(place) = at {
+                let back = place.before.take();
+                assert_eq!(back.as_ref().map(std::rc::Rc::as_ptr), before.as_ref().map(std::rc::Rc::as_ptr));
+                place.before.set(back);
+                let after = place.after.take();
+                place.after.set(after.clone());
+                found.push(std::rc::Rc::as_ptr(&place));
+                (before, at) = (Some(place), after);
+            }
+            assert_eq!(p.waiting.last.as_ref().map(std::rc::Rc::as_ptr), before.as_ref().map(std::rc::Rc::as_ptr));
+            assert_eq!(p.waiting.len, found.len());
+            found
+        })
+    }
+
+    #[test]
+    fn frees_the_longest_waiting_connections_first() {
+        places(16, 24);
+        let seats: Vec<Seat> = (0..24).map(|_| seat().unwrap()).collect();
+        let freed = || (0..24).filter(|i| seats[*i].0.freed.get()).collect::<Vec<_>>();
+        assert_eq!(seat().unwrap_err(), 16);
+        for s in &seats { Seat::waiting(&s.0, true) }
+        Seat::waiting(&seats[0].0, true);
+        Seat::waiting(&seats[2].0, false);
+        let _a = seat().unwrap();
+        assert_eq!(freed(), [1, 3]);
+        assert_eq!(PLACES.with_borrow(|p| p.free), 1);
+        Seat::waiting(&seats[1].0, true);
+        assert!(!listed().contains(&std::rc::Rc::as_ptr(&seats[1].0)));
+        let _b = seat().unwrap();
+        assert_eq!(freed(), [1, 3, 4, 5]);
+    }
+
+    #[test]
+    fn removes_a_waiting_connection_from_anywhere() {
+        places(512, 512);
+        let mut seats: Vec<Seat> = (0..5).map(|_| seat().unwrap()).collect();
+        let at: Vec<_> = seats.iter().map(|s| std::rc::Rc::as_ptr(&s.0)).collect();
+        for s in &seats { Seat::waiting(&s.0, true) }
+        Seat::waiting(&seats[2].0, false);
+        Seat::waiting(&seats[2].0, false);
+        assert_eq!(listed(), [at[0], at[1], at[3], at[4]]);
+        let place = seats[1].0.clone();
+        drop(seats.remove(1));
+        assert_eq!(listed(), [at[0], at[3], at[4]]);
+        assert_eq!(std::rc::Rc::strong_count(&place), 1);
+        assert_eq!(PLACES.with_borrow(|p| p.free), 508);
+        Seat::waiting(&seats[0].0, false);
+        Seat::waiting(&seats[3].0, false);
+        assert_eq!(listed(), [at[3]]);
+        drop(seats);
+        assert!(listed().is_empty());
+        assert_eq!(PLACES.with_borrow(|p| p.free), 512);
+    }
+
+    #[test]
+    fn waiting_connections_keep_the_order_of_a_plain_list() {
+        places(64, 64);
+        let (mut seats, mut plain, mut free, mut seed) = (Vec::<Seat>::new(), Vec::<*const Place>::new(), 64usize, 1u64);
+        let mut random = |n: usize| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed % n as u64) as usize };
+        let mut reused = 0;
+        for _ in 0..5000 {
+            let kind = random(8);
+            if kind < 3 || seats.is_empty() {
+                if free <= 4 && !plain.is_empty() {
+                    let n = (plain.len() / 8).clamp(1, 32);
+                    for place in plain.drain(..n) {
+                        let s = seats.iter().find(|s| std::rc::Rc::as_ptr(&s.0) == place).unwrap();
+                        assert!(!s.0.freed.get());
+                        reused += 1;
+                    }
+                    free += n;
+                }
+                match seat() {
+                    Ok(s) => { assert!(free > 0); free -= 1; seats.push(s) }
+                    Err(_) => assert_eq!(free, 0),
+                }
+            } else {
+                let i = random(seats.len());
+                let at = std::rc::Rc::as_ptr(&seats[i].0);
+                plain.retain(|p| *p != at);
+                if kind == 7 {
+                    let s = seats.swap_remove(i);
+                    if !s.0.freed.get() { free += 1 }
+                } else {
+                    if kind < 6 && !seats[i].0.freed.get() { plain.push(at) }
+                    Seat::waiting(&seats[i].0, kind < 6);
+                }
+            }
+            assert_eq!(listed(), plain);
+            assert_eq!(PLACES.with_borrow(|p| p.free), free);
+        }
+        assert!(reused > 100);
     }
 }
