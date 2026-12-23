@@ -3,6 +3,7 @@ use libz_sys::{Z_FINISH as FINISH, Z_NO_FLUSH as NO_FLUSH, Z_SYNC_FLUSH as SYNC}
 
 const BUFFER: usize = 4096;
 const ALL: usize = 32 * BUFFER;
+const NGINX_STATE: usize = 8192 + 16 + (1 << 17) + 131072 + (5 << 14);
 
 #[derive(Debug)]
 pub struct Coder { coding: Coding, out: Vec<u8>, ready: usize, taken: usize, begun: bool, flush: bool, to: Option<std::rc::Rc<crate::vars::Shared>> }
@@ -30,8 +31,14 @@ unsafe extern "C" fn zfree(_: libz_sys::voidpf, address: libz_sys::voidpf) {
     unsafe { libc::free(address) }
 }
 
+fn keep_freed_memory() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| drop(std::hint::black_box(Vec::<u8>::with_capacity(NGINX_STATE))));
+}
+
 impl Deflate {
     fn new(level: i32, window: u8, memory: u8) -> Deflate {
+        keep_freed_memory();
         let null: *mut std::ffi::c_void = std::ptr::null_mut();
         let mut stream = Box::new(libz_sys::z_stream { next_in: null.cast(), avail_in: 0, total_in: 0, next_out: null.cast(), avail_out: 0, total_out: 0, msg: null.cast(), state: null.cast(), zalloc, zfree, opaque: null, data_type: 0, adler: 0, reserved: 0 });
         let size = std::mem::size_of::<libz_sys::z_stream>() as i32;
@@ -350,6 +357,25 @@ mod tests {
         assert!(size((1, 15, 8), Some(data.len() as u64)) == default);
         assert!(size((1, 15, 8), Some(100)) > 8000);
         assert!(size((1, 15, 1), None) > default);
+    }
+
+    #[test]
+    fn gzip_takes_no_new_memory_from_the_kernel_for_each_answer() {
+        let faults = || {
+            let stat = std::fs::read_to_string("/proc/thread-self/stat").unwrap();
+            stat.rsplit(')').next().unwrap().split_whitespace().nth(7).unwrap().parse::<usize>().unwrap()
+        };
+        let data = text(65536);
+        let answer = || {
+            let mut coder = Coder::gzip_at(None, (1, 15, 8), Some(data.len() as u64));
+            coder.code(&data, false, false).unwrap();
+            coder.end().unwrap();
+        };
+        for _ in 0..5 { answer(); }
+        let before = faults();
+        for _ in 0..50 { answer(); }
+        let came = faults() - before;
+        assert!(came < 500, "{came}");
     }
 
     #[test]
