@@ -542,18 +542,21 @@ fn serving(config: Arc<Config>, stream: TcpStream, tls: bool, (addr, local, peer
     async move {
         let _active = Counted::new(Stat::Active);
         let mut stream = stream;
+        let mut ahead = Vec::new();
         let proxied = if config.servers.iter().any(|s| s.proxy_protocol.contains(&addr)) {
             let begun = Instant::now();
-            let read = tokio::time::timeout(default_server(&config, addr).level.client_header_timeout, crate::proxy_protocol::read(&mut stream)).await.map_err(|_| String::new()).and_then(|r| r);
+            let level = &default_server(&config, addr).level;
+            let read = async { if tls { crate::proxy_protocol::read(&mut stream).await.map(|p| (p, Vec::new())) } else { crate::proxy_protocol::read_ahead(&mut stream, level.header_buffer).await } };
+            let read = tokio::time::timeout(level.client_header_timeout, read).await.map_err(|_| String::new()).and_then(|r| r);
             match read {
-                Ok(p) => Some(crate::proxy_protocol::keep(peer.1, p, begun)),
+                Ok((p, rest)) => { ahead = rest; Some(crate::proxy_protocol::keep(peer.1, p, begun)) }
                 Err(line) => { if !line.is_empty() { broken(&config, addr, peer, &line) } return }
             }
         } else { None };
         let _proxied = proxied;
         let Some(plain) = (if tls { Box::pin(crate::tls::plain(&stream)).await } else { Some(true) }) else { return };
         if !plain && !crate::unix::is(&addr) && nodelay_settled(&config, addr, true) { let _ = stream.set_nodelay(true); }
-        let accepted = if !plain { Box::pin(crate::tls::accept(stream, &config, addr, peer)).await.map(|(s, mut ssl)| (s, std::mem::take(&mut ssl.early_data), Some(Arc::new(ssl)))) } else { Some((Stream::Tcp(stream), Vec::new(), None)) };
+        let accepted = if !plain { Box::pin(crate::tls::accept(stream, &config, addr, peer)).await.map(|(s, mut ssl)| (s, std::mem::take(&mut ssl.early_data), Some(Arc::new(ssl)))) } else { Some((Stream::Tcp(stream), ahead, None)) };
         let Some((stream, early, ssl)) = accepted else { return };
         connection(&config, stream, (addr, local, peer, ssl), fresh, None, early).await
     }
@@ -640,7 +643,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         return Box::pin(crate::h2::serve(config.clone(), stream, buf, (listen, local, peer, ssl), fresh.take())).await;
     }
     loop {
-        let pipelined = !buf.is_empty();
+        let pipelined = !buf.is_empty() && (requests > 0 || ssl.is_some() || !matches!(stream, Stream::Tcp(_)));
         let mut started = crate::clock::Stamp::now();
         piped |= pipelined;
         requests += 1;
@@ -9564,6 +9567,62 @@ pub(crate) mod tests {
             within(Some(Duration::from_secs(2)), task).await.unwrap().unwrap();
             assert!(closed && !String::from_utf8_lossy(&answer).contains(" 200 "), "{}", String::from_utf8_lossy(&answer));
             assert!(took >= Duration::from_millis(1800) && took < Duration::from_millis(3000), "{took:?}");
+        });
+    }
+
+    #[test]
+    fn proxy_protocol_headers_split_at_any_byte_are_read_before_plain_and_tls_requests() {
+        let _busy = serving_on();
+        let dir = crate::tls::tests::dir();
+        const HEAD: &[u8] = b"PROXY TCP4 192.0.2.1 192.0.2.2 1 2\r\n";
+        const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
+        block_on(async {
+            for ssl in ["", "ssl"] {
+                let text = format!("events {{ }} http {{ server {{ listen 127.0.0.1:80 proxy_protocol {ssl}; ssl_certificate c.pem; ssl_certificate_key k.pem; location / {{ return 200 \"$proxy_protocol_addr $request_length $pipe $connection_requests\"; }} }} }}");
+                let config = Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &dir).unwrap());
+                let mut tasks = Vec::new();
+                for at in 0..=HEAD.len() {
+                    let config = config.clone();
+                    tasks.push(crate::clock::spawn_local(async move {
+                        let (Stream::Tcp(stream), mut client) = pair().await else { unreachable!() };
+                        let addr = "127.0.0.1:80".parse().unwrap();
+                        let task = crate::clock::spawn_local(serving(config, stream, !ssl.is_empty(), (addr, addr, (addr, 1 << 40 | at as u64)), Busy::new()));
+                        client.write_all(&HEAD[..at]).await.unwrap();
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                        let mut answer = Vec::new();
+                        if ssl.is_empty() {
+                            client.write_all(&[&HEAD[at..], REQUEST].concat()).await.unwrap();
+                            client.read_to_end(&mut answer).await.unwrap();
+                        } else {
+                            client.write_all(&HEAD[at..]).await.unwrap();
+                            let tls = crate::tls::client((true, false, [true, true]), None, None).unwrap();
+                            let mut client = crate::tls::connect(client, (addr.ip(), Some("localhost")), Duration::from_secs(5), &tls).await.unwrap();
+                            client.write_all(REQUEST).await.unwrap();
+                            let _ = client.read_to_end(&mut answer).await;
+                        }
+                        task.await.unwrap();
+                        String::from_utf8(answer).unwrap()
+                    }));
+                }
+                for (at, task) in tasks.into_iter().enumerate() {
+                    let answer = task.await.unwrap();
+                    assert!(answer.ends_with(&format!("\r\n\r\n192.0.2.1 {} . 1", REQUEST.len())), "{ssl} {at} {answer}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn an_http2_preface_may_follow_a_proxy_protocol_header_at_once() {
+        let _busy = serving_on();
+        block_on(async {
+            let (mut client, task) = served_by("server { listen 127.0.0.1:80 proxy_protocol; http2 on; location / { return 200; } }").await;
+            client.write_all(&[b"PROXY TCP4 192.0.2.1 192.0.2.2 1 2\r\n", crate::h2::PREFACE, &[0, 0, 0, 4, 0, 0, 0, 0, 0]].concat()).await.unwrap();
+            let mut frame = [0; 9];
+            within(Some(Duration::from_secs(5)), client.read_exact(&mut frame)).await.unwrap().unwrap();
+            assert_eq!(frame[3], 4);
+            drop(client);
+            within(Some(Duration::from_secs(5)), task).await.unwrap().unwrap();
         });
     }
 

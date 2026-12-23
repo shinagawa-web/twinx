@@ -1697,6 +1697,28 @@ mod tests {
     }
 
     #[test]
+    fn a_proxy_protocol_header_split_at_any_byte_takes_nothing_from_what_is_passed_on() {
+        const HEAD: &[u8] = b"PROXY TCP4 192.0.2.1 192.0.2.2 1 2\r\n";
+        crate::stream::block_on(async {
+            let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (pass, local) = (backend.local_addr().unwrap(), front.local_addr().unwrap());
+            let server = Arc::new(Server { listen: vec![local], proxy_protocol_listen: vec![local], pass: Some(pass), ..Server::default() });
+            for at in 0..=HEAD.len() {
+                let mut client = TcpStream::connect(local).await.unwrap();
+                let (accepted, peer) = front.accept().await.unwrap();
+                crate::clock::spawn_local(serve(server.clone(), accepted, (local, peer, local)));
+                client.write_all(&HEAD[..at]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                client.write_all(&[&HEAD[at..], b"ping"].concat()).await.unwrap();
+                let mut got = [0; 4];
+                backend.accept().await.unwrap().0.read_exact(&mut got).await.unwrap();
+                assert_eq!(&got, b"ping", "{at}");
+            }
+        });
+    }
+
+    #[test]
     fn a_connection_is_passed_on_in_tls_after_a_plain_proxy_protocol_header() {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
         let key = PrivateKeyDer::from_pem_slice(crate::http::tests::KEY.as_bytes()).unwrap();

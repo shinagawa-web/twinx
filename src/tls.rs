@@ -2136,7 +2136,7 @@ zj0EAwIDSQAwRgIhAKrH2gSMjnYnNwAuqh5X34wyu2L1YI9k8XkzT+cGx1t6AiEA
         assert!(verify(None, None, 1).unwrap().check(&der(END), &[der(INT)], &name("end")).is_err());
     }
 
-    fn dir() -> std::path::PathBuf {
+    pub(crate) fn dir() -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("twinx-tls-{}", std::process::id()));
         static WRITTEN: std::sync::Once = std::sync::Once::new();
         WRITTEN.call_once(|| {
