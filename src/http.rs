@@ -846,11 +846,7 @@ impl Turns {
 async fn turns(steps: Handover) {
     let mut spare = Spare::default();
     loop {
-        let (client, asked) = std::future::poll_fn(|_| match steps.take() {
-            Some(Step::Asked(client, asked)) => Poll::Ready((client, asked)),
-            other => { steps.set(other); Poll::Pending }
-        }).await;
-        let client = turn(client, asked, &mut spare).await;
+        let client = turn(&steps, &mut spare).await;
         steps.set(Some(Step::Answered(client)));
     }
 }
@@ -987,9 +983,14 @@ pub(crate) async fn asked(config: Arc<Config>, stream: Stream, addrs: crate::h2:
     }
 }
 
-async fn turn(client: Client, asked: Asked, spare: &mut Spare) -> Option<Client> {
-    let Client { config: owned, mut stream, mut buf, addrs: (listen, local, peer, mut ssl), mut fresh, mut origin, connected, requests, piped, to_https, .. } = client;
-    let Asked { default, end, ends, overflowed, mut room, timed_out, started, pipelined, mut phase } = asked;
+async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
+    let (
+        Client { config: owned, mut stream, mut buf, addrs: (listen, local, peer, mut ssl), mut fresh, mut origin, connected, requests, piped, nodelay: undelayed, to_https, .. },
+        Asked { default, end, ends, overflowed, mut room, timed_out, started, pipelined, mut phase },
+    ) = std::future::poll_fn(|_| match steps.take() {
+        Some(Step::Asked(client, asked)) => Poll::Ready((client, asked)),
+        other => { steps.set(other); Poll::Pending }
+    }).await;
     let (idle, min_idle, nodelay);
     {
         let config = &owned;
@@ -1014,7 +1015,7 @@ async fn turn(client: Client, asked: Asked, spare: &mut Spare) -> Option<Client>
             upstream_past: None,
             upstream: Default::default(),
             captures: Vec::new(),
-            shared: spare.lend(config, peer.1, stream.tcp().map(std::os::fd::AsRawFd::as_raw_fd), client.nodelay, origin.as_ref().map(|o| o.held.clone().into()).unwrap_or_default()),
+            shared: spare.lend(config, peer.1, stream.tcp().map(std::os::fd::AsRawFd::as_raw_fd), undelayed, origin.as_ref().map(|o| o.held.clone().into()).unwrap_or_default()),
             ssl: ssl.take(),
         };
         let parsed = match origin.as_mut().and_then(|o| o.fields.take()) {
@@ -1128,6 +1129,7 @@ async fn turn(client: Client, asked: Asked, spare: &mut Spare) -> Option<Client>
                 }
             }
         };
+        if buf.is_empty() { recycle(std::mem::take(&mut buf)); }
         let busy = fresh.take().unwrap_or_else(Busy::new);
         r.shared.reset_timedout.set(level.reset_timedout_connection);
         idle = exchange(&mut stream, server, &r, parsed, found, local, &buf).await;
@@ -7068,12 +7070,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_request_waiting_for_its_upstream_leaves_the_room_of_its_head_to_others() {
+        let _busy = serving_on();
+        block_on(async {
+            let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (mut client, _task) = served(&format!("location / {{ proxy_pass http://{}; }}", upstream.local_addr().unwrap())).await;
+            let mut room = Vec::new();
+            room.reserve_exact(5000);
+            while crate::stream::buffer().capacity() > 0 {}
+            crate::stream::recycle(room);
+            client.write_all(b"GET /a HTTP/1.1\r\nHost: h\r\n\r\n").await.unwrap();
+            let (mut up, _) = upstream.accept().await.unwrap();
+            let mut asked = Vec::new();
+            while !asked.ends_with(b"\r\n\r\n") { assert!(up.read_buf(&mut asked).await.unwrap() > 0); }
+            tokio::task::yield_now().await;
+            assert_eq!([(); 2].map(|()| crate::stream::buffer().capacity()), [5000, 0]);
+            up.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await.unwrap();
+            let mut got = Vec::new();
+            while !got.ends_with(b"\r\n\r\nok") { assert!(client.read_buf(&mut got).await.unwrap() > 0); }
+        });
+    }
+
+    #[test]
     fn the_future_of_an_answer_is_small() {
         let config = crate::conf::build(&crate::config::parse("events { } http { server { } }", std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let (_, r) = request("GET / HTTP/1.0\n\n");
         let server = &config.servers[0];
         let size = size_of_val(&respond(server, &r, Ok(()), located(server, &r, &r.uri), None));
         assert!(size < 1024, "{size} bytes");
+        let size = size_of_val(&turns(Handover::default()));
+        assert!(size < 2816, "{size} bytes");
     }
 
     #[test]
