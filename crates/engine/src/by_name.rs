@@ -84,6 +84,9 @@ pub fn names_of<K: Kind>(server: &ServerOf<K>) -> &[ServerName] {
 #[derive(Debug)]
 pub struct OnAddress {
     pub default: usize,
+    pub ssl: bool,
+    pub http2: bool,
+    pub proxy_protocol: bool,
     pub by_name: ByName,
 }
 
@@ -103,7 +106,8 @@ impl<A: Clone + Eq + Hash> ByAddress<A> {
             crate::conf::by_address(servers.iter().map(|s| &s.listen[..])).into_iter().map(|(address, on)| {
                 let default = on.iter().copied().find(|&i| servers[i].defaults.contains(address)).unwrap_or(on[0]);
                 let by_name = ByName::new(on.iter().map(|&i| (i, names_of(&servers[i]))));
-                (address.clone(), OnAddress { default, by_name })
+                let any = |marked: fn(&ServerOf<K>) -> &[A]| on.iter().any(|&i| marked(&servers[i]).contains(address));
+                (address.clone(), OnAddress { default, ssl: any(|s| &s.ssl), http2: any(|s| &s.http2), proxy_protocol: any(|s| &s.proxy_protocol), by_name })
             }).collect()
         })
     }

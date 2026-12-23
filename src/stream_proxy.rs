@@ -1,7 +1,8 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -10,9 +11,11 @@ use tokio::net::TcpStream;
 
 use twinx_engine::addr::Socket;
 use twinx_engine::backtrack::Steps;
+use twinx_engine::by_name::ByName;
 pub use twinx_engine::piece::{Format, Piece};
 #[cfg(test)]
 pub use twinx_engine::piece::template_with;
+use twinx_engine::server_name::ServerName;
 pub use twinx_engine::stream_upstream::{Balance, Maps, Peer, Resolving, chash_points, missing_points, points};
 
 use crate::vars::Escape;
@@ -639,7 +642,7 @@ impl Session<'_> {
                             None => Vec::new(),
                         }
                     }
-                    (None, Some((_, source, geo))) => geo.lookup(self.geo_addr(source.as_deref(), now)).into_bytes(),
+                    (None, Some((_, source, geo))) => geo.lookup(self.geo_addr(source.as_deref(), now)).as_bytes().to_vec(),
                     (None, None) => Vec::new(),
                 };
                 self.evaluating.borrow_mut().retain(|n| n != name);
@@ -707,49 +710,112 @@ pub fn pass_addr(value: &str) -> Option<SocketAddr> {
 
 type Captures = Vec<(String, Vec<u8>)>;
 
-fn named<'a>(servers: &'a [Arc<Server>], name: &str, steps: &Steps) -> Result<Option<(&'a Arc<Server>, Captures)>, twinx_engine::pattern::Failed> {
-    let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
-    if let Some(found) = by_name(servers, &name) { return Ok(Some((found, Vec::new()))) }
-    for (s, r) in servers.iter().flat_map(|s| s.name_regexes.iter().map(move |r| (s, r))) {
-        let Some(c) = r.captures(&name, steps)? else { continue };
-        let named = r.names().enumerate().filter_map(|(i, n)| Some((n?.to_string(), crate::vars::bytes(&c.get(i)))));
-        let numbered = (0..c.count()).map(|i| (i.to_string(), crate::vars::bytes(&c.get(i))));
-        return Ok(Some((s, numbered.chain(named).collect())));
-    }
-    Ok(None)
+#[derive(Debug)]
+pub struct Named {
+    servers: Vec<Arc<Server>>,
+    names: Vec<(usize, ServerName)>,
+    by_name: ByName,
 }
 
-fn by_name<'a>(servers: &'a [Arc<Server>], name: &str) -> Option<&'a Arc<Server>> {
-    let rank = |n: &str| -> Option<(u8, std::cmp::Reverse<usize>)> {
-        if n == name { return Some((0, std::cmp::Reverse(0))) }
-        if let Some(suffix) = n.strip_prefix('*').or_else(|| n.starts_with('.').then_some(n)) {
-            let whole = n.starts_with('.') && name == &n[1..];
-            return (whole || name.len() > suffix.len() && name.ends_with(suffix)).then_some((1, std::cmp::Reverse(suffix.len())))
+impl Named {
+    fn new(servers: Vec<Arc<Server>>) -> Named {
+        let (mut names, mut bare) = (Vec::new(), Vec::new());
+        for (i, s) in servers.iter().enumerate() {
+            for n in &s.names {
+                names.push((i, ServerName::Exact(n.clone())));
+                if let Some(suffix) = n.strip_prefix('*') {
+                    names.push((i, ServerName::Leading(suffix.into())));
+                } else if let Some(name) = n.strip_prefix('.') {
+                    names.push((i, ServerName::Leading(n.clone())));
+                    bare.push((i, ServerName::Exact(name.into())));
+                } else if let Some(prefix) = n.strip_suffix('*') {
+                    names.push((i, ServerName::Trailing(prefix.into())));
+                }
+            }
+            names.extend(s.name_regexes.iter().map(|r| (i, ServerName::Regex(r.clone()))));
         }
-        let prefix = n.strip_suffix('*')?;
-        (name.len() > prefix.len() && name.starts_with(prefix)).then_some((2, std::cmp::Reverse(prefix.len())))
-    };
-    servers.iter().flat_map(|s| s.names.iter().filter_map(move |n| Some((rank(n)?, s)))).min_by_key(|(r, _)| *r).map(|(_, s)| s)
+        names.append(&mut bare);
+        let by_name = ByName::new(names.iter().enumerate().map(|(at, (_, name))| (at, std::slice::from_ref(name))));
+        Named { servers, names, by_name }
+    }
+
+    fn named(&self, name: &str, steps: &Steps) -> Result<Option<(&Arc<Server>, Captures)>, twinx_engine::pattern::Failed> {
+        let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
+        let found = self.by_name.search(|at| std::slice::from_ref(&self.names[at].1), Some(&name), steps)?;
+        Ok(found.map(|(at, _, captures)| (&self.servers[self.names[at].0], captures.into_iter().map(|(n, c)| (n, crate::vars::bytes(&c))).collect())))
+    }
+}
+
+#[derive(Debug)]
+pub struct ByAddress {
+    tcp: HashMap<SocketAddr, Arc<Named>>,
+    udp: HashMap<SocketAddr, Arc<Server>>,
+}
+
+#[derive(Debug, Default)]
+pub struct Servers {
+    all: Vec<Arc<Server>>,
+    by_address: OnceLock<ByAddress>,
+}
+
+impl From<Vec<Arc<Server>>> for Servers {
+    fn from(all: Vec<Arc<Server>>) -> Servers { Servers { all, by_address: OnceLock::new() } }
+}
+
+impl std::ops::Deref for Servers {
+    type Target = Vec<Arc<Server>>;
+    fn deref(&self) -> &Vec<Arc<Server>> { &self.all }
+}
+
+impl std::ops::DerefMut for Servers {
+    fn deref_mut(&mut self) -> &mut Vec<Arc<Server>> {
+        self.by_address.take();
+        &mut self.all
+    }
+}
+
+fn grouped(servers: &[Arc<Server>], listen: fn(&Server) -> &[SocketAddr], defaults: fn(&Server) -> &[SocketAddr]) -> HashMap<SocketAddr, Vec<Arc<Server>>> {
+    let mut on: HashMap<SocketAddr, Vec<Arc<Server>>> = HashMap::new();
+    for s in servers {
+        for addr in listen(s) {
+            let on = on.entry(*addr).or_default();
+            if on.last().is_none_or(|last| !Arc::ptr_eq(last, s)) { on.push(s.clone()) }
+        }
+    }
+    for (addr, on) in &mut on { on.sort_by_key(|s| !defaults(s).contains(addr)) }
+    on
+}
+
+impl Servers {
+    pub fn by_address(&self) -> &ByAddress {
+        self.by_address.get_or_init(|| ByAddress {
+            tcp: grouped(&self.all, |s| &s.listen, |s| &s.defaults).into_iter().map(|(addr, on)| (addr, Arc::new(Named::new(on)))).collect(),
+            udp: grouped(&self.all, |s| &s.udp_listen, |s| &s.udp_defaults).into_iter().map(|(addr, mut on)| (addr, on.swap_remove(0))).collect(),
+        })
+    }
+
+    pub fn on(&self, addr: &SocketAddr) -> Option<&Arc<Named>> {
+        self.by_address().tcp.get(addr)
+    }
 }
 
 #[cfg(test)]
 pub async fn serve(server: Arc<Server>, client: TcpStream, addrs: (SocketAddr, SocketAddr, SocketAddr)) {
-    serve_with(vec![server], None, client, addrs).await
+    serve_with(Arc::new(Named::new(vec![server])), None, client, addrs).await
 }
 
 pub async fn serve_in(config: Arc<crate::conf::Config>, client: TcpStream, addrs: (SocketAddr, SocketAddr, SocketAddr)) {
-    let mut servers: Vec<_> = config.stream.iter().filter(|s| s.listen.contains(&addrs.0)).cloned().collect();
-    servers.sort_by_key(|s| !s.defaults.contains(&addrs.0));
-    serve_with(servers, Some(config), client, addrs).await
+    let Some(on) = config.stream.on(&addrs.0).cloned() else { return };
+    serve_with(on, Some(config), client, addrs).await
 }
 
-async fn serve_with(servers: Vec<Arc<Server>>, config: Option<Arc<crate::conf::Config>>, client: TcpStream, (addr, peer, local): (SocketAddr, SocketAddr, SocketAddr)) {
-    let Some(first) = servers.first() else { return };
+async fn serve_with(on: Arc<Named>, config: Option<Arc<crate::conf::Config>>, client: TcpStream, (addr, peer, local): (SocketAddr, SocketAddr, SocketAddr)) {
+    let first = &on.servers[0];
     let mut session = Session::new(&first.maps, (addr, peer, local), false);
     *session.owner.borrow_mut() = Some(first.clone());
     session.error(&first.error_log, INFO, &format!("client {} connected to {}", crate::unix::show(&peer), crate::unix::show(&addr)), false);
     let mut server = first.clone();
-    let (mut client, end) = session_with(&servers, config.as_deref(), &mut server, client, addr, &mut session).await;
+    let (mut client, end) = session_with(&on, config.as_deref(), &mut server, client, addr, &mut session).await;
     if let End::Pass(to) = end && let (Some(stream), Some(config)) = (client.take(), config) {
         let number = session.number;
         drop(session);
@@ -817,7 +883,7 @@ async fn preread(client: &mut crate::stream::Stream, size: usize, timeout: Durat
     }
 }
 
-async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Config>, server: &mut Arc<Server>, mut tcp: TcpStream, addr: SocketAddr, session: &mut Session<'_>) -> (Option<crate::stream::Stream>, End) {
+async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: &mut Arc<Server>, mut tcp: TcpStream, addr: SocketAddr, session: &mut Session<'_>) -> (Option<crate::stream::Stream>, End) {
     if server.proxy_protocol_listen.contains(&addr) {
         let proxied = match tokio::time::timeout(server.proxy_protocol_timeout, crate::proxy_protocol::read(&mut tcp)).await {
             Ok(Ok(proxied)) => proxied,
@@ -854,13 +920,13 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
     }
     let mut client = if server.ssl_listen.contains(&addr) {
         let choose = |name: Option<&str>| {
-            let found = match name.map_or(Ok(None), |n| named(servers, n, &session.steps)) {
+            let found = match name.map_or(Ok(None), |n| on.named(n, &session.steps)) {
                 Ok(found) => found,
                 Err(failed) => { session.error(&server.error_log, ALERT, &format!("{} while SSL handshaking", failed.0), true); return None }
             };
-            let (chosen, captures) = found.unwrap_or((&servers[0], Vec::new()));
+            let (chosen, captures) = found.unwrap_or((&on.servers[0], Vec::new()));
             if chosen.reject_handshake { return Some(None) }
-            let owner = if chosen.tls.is_some() { chosen } else { &servers[0] };
+            let owner = if chosen.tls.is_some() { chosen } else { &on.servers[0] };
             let tls = owner.tls.as_ref()?;
             let config = match &owner.cert_vars {
                 Some((files, prefix)) => {
@@ -887,7 +953,7 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
                     *session.ssl_cipher.borrow_mut() = s.get_ref().1.negotiated_cipher_suite().map(|c| crate::tls_names::cipher(u16::from(c.suite())));
                     *session.ssl_alpn.borrow_mut() = Some(String::from_utf8_lossy(s.get_ref().1.alpn_protocol().unwrap_or_default()).into_owned());
                 }
-                let owner = if chosen.tls.is_some() { &chosen } else { &servers[0] };
+                let owner = if chosen.tls.is_some() { &chosen } else { &on.servers[0] };
                 if let Some(tls) = owner.tls.as_ref() {
                     let verify = crate::tls::client_verify(&stream, tls).await;
                     let cert = match &stream { crate::stream::Stream::Server(s, _) => s.get_ref().1.peer_certificates().and_then(|c| c.first()).map(|c| c.clone().into_owned()), _ => None };
@@ -922,7 +988,7 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
         read = got;
         let name = hello.as_ref().and_then(|h| h.server_name.clone()).filter(|n| !n.is_empty());
         *session.preread.borrow_mut() = hello;
-        let found = match name.map_or(Ok(None), |n| named(servers, &n, &session.steps)) {
+        let found = match name.map_or(Ok(None), |n| on.named(&n, &session.steps)) {
             Ok(found) => found,
             Err(failed) => {
                 session.error(&server.error_log, ALERT, &failed.0, true);
@@ -1219,9 +1285,7 @@ impl Drop for Datagrams {
 }
 
 pub async fn serve_udp(config: Arc<crate::conf::Config>, datagrams: Datagrams, (addr, peer, local): (SocketAddr, SocketAddr, SocketAddr)) {
-    let mut servers: Vec<_> = config.stream.iter().filter(|s| s.udp_listen.contains(&addr)).collect();
-    servers.sort_by_key(|s| !s.udp_defaults.contains(&addr));
-    let Some(server) = servers.first() else { return };
+    let Some(server) = config.stream.by_address().udp.get(&addr) else { return };
     let session = Session::new(&server.maps, (addr, peer, local), true);
     *session.owner.borrow_mut() = Some(Arc::clone(server));
     let _busy = crate::http::Busy::new();
@@ -1426,12 +1490,30 @@ mod tests {
     #[test]
     fn a_server_is_named_exactly_then_by_the_longest_wildcard() {
         let server = |names: &[&str]| Arc::new(Server { names: names.iter().map(|n| n.to_string()).collect(), ..Server::default() });
-        let servers = [server(&["default"]), server(&["*.example.com", "www.*"]), server(&["*.b.example.com", "a.example.com"]), server(&[".example.org"])];
-        let found = |name: &str| named(&servers, name, &Steps::default()).unwrap().map(|(s, _)| servers.iter().position(|t| Arc::ptr_eq(s, t)).unwrap());
+        let servers = [server(&["default", ".example.net"]), server(&["*.example.com", "www.*"]), server(&["*.b.example.com", "a.example.com"]), server(&[".example.org", "example.net", "default"])];
+        let on = Named::new(servers.to_vec());
+        let found = |name: &str| on.named(name, &Steps::default()).unwrap().map(|(s, _)| servers.iter().position(|t| Arc::ptr_eq(s, t)).unwrap());
         assert_eq!([found("Default."), found("a.example.com"), found("x.b.example.com"), found("c.example.com"), found("www.x.net"), found("example.org"), found("x.example.org"), found("other")], [Some(0), Some(2), Some(2), Some(1), Some(1), Some(3), Some(3), None]);
+        assert_eq!([found("example.net"), found("x.example.net"), found(".example.org"), found("*.example.com")], [Some(3), Some(0), Some(3), Some(1)]);
         assert_eq!(pass_addr("127.0.0.1:8080"), Some("127.0.0.1:8080".parse().unwrap()));
         assert_eq!(pass_addr("unix:/tmp/s"), Some(crate::unix::addr(std::path::Path::new("/tmp/s"))));
         assert_eq!(pass_addr("127.0.0.1"), None);
+    }
+
+    #[test]
+    fn the_servers_of_an_address_are_shared_with_its_default_first() {
+        let [a, b, c]: [SocketAddr; 3] = ["127.0.0.1:1", "127.0.0.1:2", "127.0.0.1:3"].map(|a| a.parse().unwrap());
+        let mut servers = Servers::from(vec![
+            Arc::new(Server { listen: vec![a, a, b], udp_listen: vec![a], names: vec!["same".into()], ..Server::default() }),
+            Arc::new(Server { listen: vec![a], udp_listen: vec![a], defaults: vec![a], udp_defaults: vec![b], names: vec!["same".into()], ..Server::default() }),
+            Arc::new(Server { listen: vec![b], udp_listen: vec![b, a], udp_defaults: vec![a], ..Server::default() }),
+        ]);
+        let order = |servers: &Servers, addr| servers.on(addr).map(|on| on.servers.iter().map(|s| servers.iter().position(|t| Arc::ptr_eq(s, t)).unwrap()).collect::<Vec<_>>());
+        assert_eq!([order(&servers, &a), order(&servers, &b), order(&servers, &c)], [Some(vec![1, 0]), Some(vec![0, 2]), None]);
+        assert!(Arc::ptr_eq(servers.on(&a).unwrap().named("same", &Steps::default()).unwrap().unwrap().0, &servers[1]));
+        assert!([a, b].iter().all(|addr| Arc::ptr_eq(&servers.by_address().udp[addr], &servers[2])));
+        servers.push(Arc::new(Server { listen: vec![c], ..Server::default() }));
+        assert_eq!(order(&servers, &c), Some(vec![3]));
     }
 
     #[test]
@@ -2050,11 +2132,12 @@ mod tests {
     fn a_server_is_named_by_a_regex_last_with_its_captures() {
         let regex = |r: &str| twinx_engine::pattern::Regex::new(r, true).unwrap();
         let servers = [Arc::new(Server { names: vec!["*.example.com".into()], ..Server::default() }), Arc::new(Server { name_regexes: vec![regex("^EXAMPLE\\.COM$"), regex("^(?P<name>[a-z]+)\\.example\\.net$")], ..Server::default() })];
-        assert!(named(&servers, "a.example.com", &Steps::default()).unwrap().is_some_and(|(s, c)| Arc::ptr_eq(s, &servers[0]) && c.is_empty()));
-        assert!(named(&servers, "Example.com", &Steps::default()).unwrap().is_some_and(|(s, _)| Arc::ptr_eq(s, &servers[1])));
-        let (_, captures) = named(&servers, "BLAH.example.net", &Steps::default()).unwrap().unwrap();
+        let on = Named::new(servers.to_vec());
+        assert!(on.named("a.example.com", &Steps::default()).unwrap().is_some_and(|(s, c)| Arc::ptr_eq(s, &servers[0]) && c.is_empty()));
+        assert!(on.named("Example.com", &Steps::default()).unwrap().is_some_and(|(s, _)| Arc::ptr_eq(s, &servers[1])));
+        let (_, captures) = on.named("BLAH.example.net", &Steps::default()).unwrap().unwrap();
         assert!(captures.contains(&("name".into(), b"blah".to_vec())) && captures.contains(&("1".into(), b"blah".to_vec())));
-        assert!(named(&servers, "other", &Steps::default()).unwrap().is_none());
+        assert!(on.named("other", &Steps::default()).unwrap().is_none());
     }
 
     #[test]

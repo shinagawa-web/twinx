@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 
 use crate::backtrack::{Spans, Steps};
-use crate::by_name::{ByName, names_of};
+use crate::by_name::{ByName, OnAddress, names_of};
 use crate::conf::kind::Kind;
 use crate::conf::{ConfigOf, LevelOf, LocationOf, ServerOf};
 use crate::loc_tree::{self, Kind as Tree, Loc, Node};
@@ -21,10 +21,14 @@ pub fn server<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr, host: Opti
     }
 }
 
+pub fn on_address<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr) -> Option<&'a OnAddress> {
+    config.by_address.all(&config.servers).get(listen)
+}
+
 pub type Named<'a, K> = Result<Option<(&'a ServerOf<K>, &'a ServerName, Captures)>, Failed>;
 
 pub fn named<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr, host: Option<&str>, steps: &Steps) -> Named<'a, K> {
-    let Some(on) = config.by_address.all(&config.servers).get(listen) else { return Ok(None) };
+    let Some(on) = on_address(config, listen) else { return Ok(None) };
     let found = on.by_name.search(|i| names_of(&config.servers[i]), host, steps)?;
     Ok(found.map(|(i, name, captures)| (&config.servers[i], name, captures)))
 }
@@ -40,7 +44,7 @@ pub fn name_search<'a, T: Copy>(on: impl Iterator<Item = (T, &'a [ServerName])>,
 }
 
 pub fn default_server<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr) -> &'a ServerOf<K> {
-    &config.servers[config.by_address.all(&config.servers).get(listen).map_or(0, |on| on.default)]
+    &config.servers[on_address(config, listen).map_or(0, |on| on.default)]
 }
 
 pub fn limited<'a, K: Kind>(level: &'a LevelOf<K>, method: &str) -> Option<&'a LevelOf<K>> {

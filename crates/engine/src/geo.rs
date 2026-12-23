@@ -487,7 +487,7 @@ pub fn evaluate(geo: &Geo, env: &impl crate::script::Values) -> crate::script::V
         Value::Unknown => return Value::Unknown,
     };
     let addr = ip(&key).map_or_else(|| addr(""), |a| forwarded(a, &xff, &geo.proxies, geo.recursive));
-    Value::Known(crate::vars::bytes(&geo.lookup(addr)))
+    Value::Known(crate::vars::bytes(geo.lookup(addr)))
 }
 
 impl Geo {
@@ -495,15 +495,15 @@ impl Geo {
         self.source.0.get()
     }
 
-    pub fn lookup(&self, addr: u128) -> String {
+    pub fn lookup(&self, addr: u128) -> &str {
         let found = match &self.kind {
-            Kind::Nets(v4, v6) => if addr >> 32 == 0xffff { v4.find(addr as u32) } else { v6.find(addr) }.map(str::to_string),
+            Kind::Nets(v4, v6) => if addr >> 32 == 0xffff { v4.find(addr as u32) } else { v6.find(addr) },
             Kind::Ranges(ranges) => {
                 let addr = if addr >> 32 == 0xffff { addr } else { self::addr("") };
-                ranges.get(ranges.partition_point(|e| e.1 < addr)).filter(|e| e.0 <= addr).map(|e| e.2.to_string())
+                ranges.get(ranges.partition_point(|e| e.1 < addr)).filter(|e| e.0 <= addr).map(|e| &*e.2)
             }
         };
-        found.or_else(|| self.default.clone()).unwrap_or_default()
+        found.or(self.default.as_deref()).unwrap_or_default()
     }
 }
 
