@@ -101,7 +101,7 @@ pub fn since(at: Instant) -> Duration {
 
 #[allow(clippy::disallowed_methods)]
 pub fn spawn_local<F>(fut: F) -> tokio::task::JoinHandle<F::Output> where F: Future + 'static, F::Output: 'static {
-    tokio::task::spawn_local(Box::pin(fut))
+    if const { size_of::<F>() <= 64 } { tokio::task::spawn_local(fut) } else { tokio::task::spawn_local(Box::pin(fut)) }
 }
 
 pub fn block_on<F: Future>(runtime: &tokio::runtime::Runtime, fut: F) -> F::Output {
@@ -132,6 +132,17 @@ pub fn date(give: impl FnOnce(&str)) {
     })
 }
 
+pub fn log_time(out: &mut String) {
+    thread_local! { static TIME: RefCell<(i64, String)> = const { RefCell::new((i64::MIN, String::new())) } }
+    TIME.with_borrow_mut(|(at, text)| {
+        if *at != seconds() {
+            let now = local();
+            (*at, *text) = (now.timestamp(), now.format("%Y/%m/%d %H:%M:%S").to_string());
+        }
+        out.push_str(text);
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,6 +168,17 @@ mod tests {
     }
 
     #[test]
+    fn the_time_of_a_log_line_follows_the_clock() {
+        for _ in 0..2 {
+            let (before, mut text) = (super::local().timestamp(), "a ".to_string());
+            log_time(&mut text);
+            let shown = |at| chrono::DateTime::from_timestamp(at, 0).unwrap().with_timezone(&chrono::Local).format("a %Y/%m/%d %H:%M:%S").to_string();
+            assert!((before..=super::local().timestamp()).any(|at| shown(at) == text), "{text}");
+            std::thread::sleep(Duration::from_millis(1100));
+        }
+    }
+
+    #[test]
     fn a_kept_time_stays_until_the_interval_ends() {
         keep_for(Duration::from_millis(300));
         let kept = now();
@@ -177,7 +199,7 @@ mod tests {
     #[test]
     fn every_local_task_is_spawned_through_the_wrapper() {
         let raw = concat!("tokio::task::", "spawn_local");
-        let wrapper = format!("    {raw}(Box::pin(fut))");
+        let wrapper = format!("    if const {{ size_of::<F>() <= 64 }} {{ {raw}(fut) }} else {{ {raw}(Box::pin(fut)) }}");
         let mut found = Vec::new();
         let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
         while let Some(dir) = dirs.pop() {

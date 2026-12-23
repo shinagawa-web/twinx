@@ -18,6 +18,7 @@ cryptoki = "0.12.1"
 flate2 = "1.1.11"
 libz-sys = { version = "1.1", default-features = false, features = ["static", "libc"] }
 libc = "0.2"
+mio = { version = "1", default-features = false, features = ["net"] }
 pkcs8 = { version = "0.11.0", features = ["encryption", "pem", "std"] }
 md-5 = "0.10"
 ring = "0.17.14"
