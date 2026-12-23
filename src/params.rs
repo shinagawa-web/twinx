@@ -173,24 +173,23 @@ impl Params<'_> {
         }
     }
 
-    pub fn fastcgi(&self, r: &Request, sent: &Sent, keep: bool, body: usize) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.room(r) + body + body / FASTCGI_CONTENT * 8);
-        record(BEGIN_REQUEST, &[0, 1, u8::from(keep), 0, 0, 0, 0, 0], &mut out);
+    pub fn fastcgi(&self, out: &mut Vec<u8>, r: &Request, sent: &Sent, keep: bool, body: usize) {
+        out.reserve_exact(self.room(r) + body + body / FASTCGI_CONTENT * 8);
+        record(BEGIN_REQUEST, &[0, 1, u8::from(keep), 0, 0, 0, 0, 0], out);
         let start = out.len();
         out.extend_from_slice(&[1, PARAMS, 0, 1, 0, 0, 0, 0]);
-        self.write(Form::Fastcgi, r, sent, &mut out);
+        self.write(Form::Fastcgi, r, sent, out);
         let len = out.len() - FASTCGI_PAIRS;
         if len == 0 || len > FASTCGI_CONTENT {
             let pairs = out.split_off(FASTCGI_PAIRS);
             out.truncate(start);
-            pairs.chunks(FASTCGI_CONTENT).for_each(|c| record(PARAMS, c, &mut out));
+            pairs.chunks(FASTCGI_CONTENT).for_each(|c| record(PARAMS, c, out));
         } else {
             let pad = (8 - len % 8) % 8;
             out[start + 4..start + 7].copy_from_slice(&[(len >> 8) as u8, len as u8, pad as u8]);
             out.resize(out.len() + pad, 0);
         }
-        record(PARAMS, &[], &mut out);
-        out
+        record(PARAMS, &[], out);
     }
 
     pub fn uwsgi(&self, r: &Request, sent: &Sent, [modifier1, modifier2]: [u8; 2], body: usize) -> Result<Vec<u8>, usize> {
@@ -319,12 +318,18 @@ mod tests {
 
     fn set(name: &str, value: &str, skip: bool) -> (String, Template, bool) { (name.into(), Template::parse(value).unwrap(), skip) }
 
+    fn asked(p: &Params, r: &Request, sent: &Sent, keep: bool, body: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        p.fastcgi(&mut out, r, sent, keep, body);
+        out
+    }
+
     fn h(n: &str, v: &str) -> (String, String) { (n.into(), v.into()) }
 
     fn check(p: &Params, r: &Request) {
         let sent = Sent { proxy_host: Some("up:81".into()), ..Sent::default() };
         let old = old_params(p, r, &sent);
-        for keep in [false, true] { assert!(p.fastcgi(r, &sent, keep, 0) == old_fastcgi(&old, keep), "{old:?}"); }
+        for keep in [false, true] { assert!(asked(p, r, &sent, keep, 0) == old_fastcgi(&old, keep), "{old:?}"); }
         assert!(p.uwsgi(r, &sent, [5, 1], 0) == packet(&old, [5, 1]), "{old:?}");
         for length in [0, 12345] { assert!(p.scgi(r, &sent, length, 0) == netstring(length, &old), "{old:?}"); }
     }
@@ -438,7 +443,7 @@ mod tests {
             check(&params(&[]), &r);
         }
         r.headers.clear();
-        assert_eq!(params(&[]).fastcgi(&r, &Sent::default(), true, 0), [1, BEGIN_REQUEST, 0, 1, 0, 8, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 1, PARAMS, 0, 1, 0, 0, 0, 0]);
+        assert_eq!(asked(&params(&[]), &r, &Sent::default(), true, 0), [1, BEGIN_REQUEST, 0, 1, 0, 8, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 1, PARAMS, 0, 1, 0, 0, 0, 0]);
         assert_eq!(params(&[]).uwsgi(&r, &Sent::default(), [0, 0], 0), Ok(vec![0, 0, 0, 0]));
         assert_eq!(params(&[]).scgi(&r, &Sent::default(), 0, 0), b"17:CONTENT_LENGTH\x000\x00,");
         let big = [set("A", &"x".repeat(70000), false)];
@@ -454,7 +459,7 @@ mod tests {
         let mut r = crate::vars::tests::request();
         (r.host, r.headers) = (Some("localhost".into()), Vec::new().into());
         r.line = "GET / HTTP/1.0".into();
-        let mut req = params(&[]).fastcgi(&r, &Sent::default(), false, 3);
+        let mut req = asked(&params(&[]), &r, &Sent::default(), false, 3);
         stdin(b"abc", true, &mut req);
         let (kind, content, total) = whole(&req).unwrap();
         assert_eq!((kind, &req[content], total), (BEGIN_REQUEST, &[0, 1, 0, 0, 0, 0, 0, 0][..], 16));

@@ -7,6 +7,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, ReadBuf};
 
 use crate::upstream::{Addr, Conn, Upstream};
+use crate::vars::Lines;
 
 pub const BEGIN_REQUEST: u8 = 1;
 pub const END_REQUEST: u8 = 3;
@@ -63,22 +64,25 @@ pub(crate) fn whole(buf: &[u8]) -> Option<Record> {
     (buf.len() >= total).then_some((buf[1], 8..8 + len, total))
 }
 
-pub type Head = (Vec<(String, String)>, usize, u16);
+pub type Head = (Lines, usize, u16);
 
 pub fn head(out: &[u8]) -> Result<Option<Head>, String> {
-    let mut headers = Vec::new();
+    let mut headers = crate::vars::Head::with_room(out.len().min(512));
     let mut at = 0;
     loop {
         let end = out[at..].iter().position(|&c| c == b'\n').map(|n| at + n);
         let line = &out[at..end.unwrap_or(out.len())];
-        if matches!(line, b"" | b"\r") { return end.map(|end| status(&headers).map(|status| (headers, end + 1, status))).transpose() }
+        if matches!(line, b"" | b"\r") {
+            let headers = Lines::from(headers);
+            return end.map(|end| status(&headers).map(|status| (headers, end + 1, status))).transpose()
+        }
         if let Some(n) = invalid(line, end.is_some()) {
             return Err(format!("upstream sent invalid header: \"{}\\x{:02x}...\"", String::from_utf8_lossy(&line[..n]), line.get(n).unwrap_or(&b'\n')))
         }
         let Some(end) = end else { return Ok(None) };
         let line = String::from_utf8_lossy(line);
         let (name, value) = line.split_once(':').unwrap_or((&line, ""));
-        headers.push((name.to_string(), value.trim().to_string()));
+        headers.push(name, value.trim());
         at = end + 1;
     }
 }
@@ -90,8 +94,8 @@ fn invalid(line: &[u8], ended: bool) -> Option<usize> {
     line[colon..text].iter().position(|&c| matches!(c, 0 | b'\r')).map(|n| colon + n)
 }
 
-fn status(headers: &[(String, String)]) -> Result<u16, String> {
-    let named = |n: &str| headers.iter().find(|h| h.0.eq_ignore_ascii_case(n)).map(|h| h.1.as_str());
+fn status(headers: &Lines) -> Result<u16, String> {
+    let named = |n: &str| headers.iter().find(|h| h.0.eq_ignore_ascii_case(n)).map(|h| h.1);
     let Some(given) = named("status") else { return Ok(if named("location").is_some() { 302 } else { 200 }) };
     given.get(..3).filter(|s| s.bytes().all(|c| c.is_ascii_digit())).and_then(|s| s.parse().ok()).ok_or_else(|| format!("upstream sent invalid status \"{given}\""))
 }
@@ -130,7 +134,11 @@ impl Stdout {
 
 impl Drop for Stdout {
     fn drop(&mut self) {
-        if self.settle() || tokio::runtime::Handle::try_current().is_err() { return }
+        if self.settle() {
+            if let Some(reading) = &mut self.0 { crate::stream::recycle(std::mem::take(&mut reading.buf)); }
+            return
+        }
+        if tokio::runtime::Handle::try_current().is_err() { return }
         let Some(mut reading) = self.0.take() else { return };
         crate::clock::spawn_local(async move { std::future::poll_fn(|cx| reading.poll_end(cx, true)).await });
     }
@@ -205,11 +213,8 @@ impl Reading {
 
     fn fill(&mut self, cx: &mut Context, invalid: Option<Invalid>, timed: bool) -> Poll<()> {
         self.buf.drain(..std::mem::take(&mut self.at));
-        let held = self.buf.len();
-        self.buf.resize(held + CHUNK, 0);
-        let mut spare = ReadBuf::new(&mut self.buf[held..]);
-        let read = self.conn.as_mut().map_or(Poll::Ready(Ok(())), |c| Pin::new(&mut c.stream).poll_read(cx, &mut spare)).map_ok(|()| spare.filled().len());
-        self.buf.truncate(held + if let Poll::Ready(Ok(n)) = read { n } else { 0 });
+        if !self.done { self.buf.reserve(CHUNK); }
+        let read = self.conn.as_mut().map_or(Poll::Ready(Ok(0)), |c| std::pin::pin!(crate::stream::lend(&mut c.stream, &mut self.buf, CHUNK)).poll(cx));
         self.received(cx, read, invalid, timed)
     }
 
