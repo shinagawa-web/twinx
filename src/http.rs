@@ -1713,7 +1713,7 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
     }
     mirror(server, level, &to);
     let resp = match level.proxy.as_deref().filter(|p| moved && p.uri.is_some() && level.try_files.is_none()) {
-        Some(p) => Box::new(Box::pin(async { proxy(&Proxy { uri: None, ..p.clone() }, &grpc_level(level, &to), &to, prefix, client).await }).await),
+        Some(p) => Box::new(Box::pin(async { proxy(&Proxy { uri: None, ..p.clone() }, &grpc_level(level), &to, prefix, client).await }).await),
         None => serve(&to, level, prefix, None, client).await,
     };
     (resp, level, owned(to))
@@ -2211,7 +2211,7 @@ async fn upstream(level: &Level, r: &Request, prefix: &str, client: Option<&mut 
 
 async fn handled(level: &Level, r: &Request, prefix: &str, client: Option<&mut Stream>, otherwise: impl FnOnce() -> Response) -> Response {
     match (&level.proxy, &level.fastcgi, &level.memcached) {
-        (Some(p), ..) => Box::pin(proxy(p, &grpc_level(level, r), r, prefix, client)).await,
+        (Some(p), ..) => Box::pin(proxy(p, &grpc_level(level), r, prefix, client)).await,
         (None, Some(f), _) => {
             let mut resp = Box::pin(fastcgi(f, level, r, client)).await;
             fastcgi_store(level, r, prefix, &mut resp);
@@ -2391,9 +2391,22 @@ async fn sent_slices(stream: &mut Stream, mut s: Box<Slices>, chunked: bool, pac
     (bytes, data)
 }
 
-fn grpc_level<'a>(level: &'a Level, r: &Request) -> Cow<'a, Level> {
+fn grpc_level(level: &Level) -> Cow<'_, Level> {
+    match &level.passed {
+        Some(passed) => Cow::Borrowed(&passed.0),
+        None => passed_level(level).map_or(Cow::Borrowed(level), Cow::Owned),
+    }
+}
+
+fn te_trailers(level: &Level, r: &Request) -> bool {
+    level.grpc && !level.scgi && !level.uwsgi
+        && header(r, "te").is_some_and(|te| te.split(',').any(|t| t.split(';').next().unwrap_or_default().trim().eq_ignore_ascii_case("trailers")))
+        && !level.proxy_set_header.iter().any(|h| h.0.eq_ignore_ascii_case("te"))
+}
+
+pub(crate) fn passed_level(level: &Level) -> Option<Level> {
     if level.scgi {
-        return Cow::Owned(Level {
+        return Some(Level {
             proxy_h2: false, proxy_http_11: false, proxy_set_header: Vec::new(), proxy_method: None, proxy_set_body: None, proxy_redirect: None,
             proxy_pass_request_headers: level.scgi_pass_request_headers, proxy_pass_request_body: level.scgi_pass_request_body, proxy_store: level.scgi_store.clone(), proxy_store_access: level.scgi_store_access,
             proxy_hide_header: level.scgi_hide_header.clone(), proxy_pass_header: level.scgi_pass_header.clone(), proxy_ignore_headers: level.scgi_ignore_headers.clone(), proxy_intercept_errors: level.scgi_intercept_errors,
@@ -2406,11 +2419,11 @@ fn grpc_level<'a>(level: &'a Level, r: &Request) -> Cow<'a, Level> {
             proxy_next_upstream: level.scgi_next_upstream.0.clone(), proxy_next_upstream_tries: level.scgi_next_upstream.1, proxy_next_upstream_timeout: level.scgi_next_upstream.2,
             proxy_buffer_size: level.scgi_buffer_size, proxy_buffers: level.scgi_buffers, proxy_busy_buffers_size: level.scgi_busy_buffers_size, proxy_temp_file_write_size: level.scgi_temp_file_write_size,
             proxy_max_temp_file_size: level.scgi_max_temp_file_size, proxy_temp_path: level.scgi_temp_path.clone(), proxy_temp_levels: level.scgi_temp_levels.clone(), proxy_limit_rate: level.scgi_limit_rate.clone(),
-            ..level.clone()
+            passed: None, ..level.clone()
         })
     }
     if level.uwsgi {
-        return Cow::Owned(Level {
+        return Some(Level {
             proxy_h2: false, proxy_http_11: false, proxy_set_header: Vec::new(), proxy_method: None, proxy_set_body: None, proxy_redirect: None,
             proxy_cache: level.uwsgi_cache.clone(), proxy_cache_key: level.uwsgi_cache_key.clone(), proxy_cache_valid: level.uwsgi_cache_valid.clone(),
             proxy_cache_bypass: level.uwsgi_cache_bypass.clone(), proxy_no_cache: level.uwsgi_no_cache.clone(), proxy_cache_post: level.uwsgi_cache_post, proxy_cache_min_uses: level.uwsgi_cache_min_uses, proxy_cache_revalidate: level.uwsgi_cache_revalidate,
@@ -2424,21 +2437,18 @@ fn grpc_level<'a>(level: &'a Level, r: &Request) -> Cow<'a, Level> {
             proxy_buffering: level.uwsgi_buffering, proxy_request_buffering: level.uwsgi_request_buffering,
             proxy_buffer_size: level.uwsgi_buffer_size, proxy_buffers: level.uwsgi_buffers, proxy_busy_buffers_size: level.uwsgi_busy_buffers_size, proxy_temp_file_write_size: level.uwsgi_temp_file_write_size,
             proxy_max_temp_file_size: level.uwsgi_max_temp_file_size, proxy_temp_path: level.uwsgi_temp_path.clone(), proxy_temp_levels: level.uwsgi_temp_levels.clone(), proxy_limit_rate: level.uwsgi_limit_rate.clone(),
-            ..level.clone()
+            passed: None, ..level.clone()
         })
     }
-    if !level.grpc { return Cow::Borrowed(level) }
-    let mut headers = level.grpc_set_header.clone();
-    let trailers = header(r, "te").is_some_and(|te| te.split(',').any(|t| t.split(';').next().unwrap_or_default().trim().eq_ignore_ascii_case("trailers")));
-    if trailers && !headers.iter().any(|h| h.0.eq_ignore_ascii_case("te")) { headers.push(("TE".into(), Template::new(vec![Part::Text("trailers".into())]), crate::conf::Written::default())) }
+    if !level.grpc { return None }
     let [connect, read, send] = level.grpc_timeouts;
-    Cow::Owned(Level {
-        proxy_h2: true, proxy_http_11: true, proxy_set_header: headers, proxy_buffer_size: level.grpc_buffer_size, proxy_buffering: false, proxy_request_buffering: false,
+    Some(Level {
+        proxy_h2: true, proxy_http_11: true, proxy_set_header: level.grpc_set_header.clone(), proxy_buffer_size: level.grpc_buffer_size, proxy_buffering: false, proxy_request_buffering: false,
         proxy_pass_trailers: true, proxy_connect_timeout: connect, proxy_read_timeout: read, proxy_send_timeout: send, proxy_cache: None, proxy_method: None, proxy_set_body: None,
         proxy_pass_request_headers: true, proxy_pass_request_body: true, proxy_redirect: None, proxy_hide_header: level.grpc_hide_header.clone(), proxy_pass_header: level.grpc_pass_header.clone(), proxy_intercept_errors: level.grpc_intercept_errors,
         proxy_ignore_headers: level.grpc_ignore_headers.clone(), proxy_bind: level.grpc_bind.clone(), proxy_socket_keepalive: level.grpc_socket_keepalive,
         proxy_ssl: level.grpc_ssl.clone(), proxy_next_upstream: level.grpc_next_upstream.0.clone(), proxy_next_upstream_tries: level.grpc_next_upstream.1, proxy_next_upstream_timeout: level.grpc_next_upstream.2, proxy_store: None,
-        ..level.clone()
+        passed: None, ..level.clone()
     })
 }
 
@@ -4824,7 +4834,9 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         None if pass_body && r.body_file.is_none() => r.body.clone(),
         None => Vec::new(),
     };
-    let set = proxy_set_headers(level, r, &sent);
+    let te = te_trailers(level, r).then(|| "TE".to_string());
+    let mut set = proxy_set_headers(level, r, &sent);
+    set.extend(te.iter().map(|name| (name, "trailers".to_string())));
     let is_set = |name: &str| set.iter().any(|(n, _)| n.eq_ignore_ascii_case(name));
     let method = level.proxy_method.as_ref().map_or_else(|| if cache.is_some() && level.proxy_cache_convert_head && r.method == "HEAD" { "GET".to_string() } else { r.method.clone() }, |m| m.render(r, &sent));
     let room = method.len() + uri.len() + host.len() + body.len() + 128 + set.iter().map(|(n, v)| n.len() + v.len() + 4).sum::<usize>() + r.headers.iter().map(|(n, v)| n.len() + v.len() + 4).sum::<usize>();
@@ -6434,24 +6446,54 @@ pub(crate) mod tests {
         let (grpc, plain) = (&c.servers[0].locations[0].level, &c.servers[0].locations[1].level);
         let mut r = crate::vars::tests::request();
         r.headers = vec![("TE".into(), "deflate, trailers".into())];
-        let l = grpc_level(grpc, &r);
+        assert!(te_trailers(&grpc_level(grpc), &r) && !te_trailers(&grpc_level(plain), &r));
+        let l = grpc_level(grpc);
         assert!(l.proxy_h2 && !l.proxy_buffering && !l.proxy_request_buffering && l.proxy_pass_trailers && l.proxy_buffer_size == 8 << 10);
-        assert_eq!(l.proxy_set_header.iter().map(|h| h.0.as_str()).collect::<Vec<_>>(), ["Y", "TE"]);
+        assert_eq!(l.proxy_set_header.iter().map(|h| h.0.as_str()).collect::<Vec<_>>(), ["Y"]);
+        let own = Level { proxy_set_header: vec![("te".into(), Template::default(), crate::conf::Written::default())], ..Level::clone(&l) };
+        assert!(!te_trailers(&own, &r));
         r.headers.clear();
-        assert_eq!(grpc_level(grpc, &r).proxy_set_header.len(), 1);
-        assert!(matches!(grpc_level(plain, &r), Cow::Borrowed(_)));
+        assert!(!te_trailers(&l, &r));
+        assert!(matches!(grpc_level(grpc), Cow::Borrowed(l) if !std::ptr::eq(l, grpc)));
+        assert!(matches!(grpc_level(plain), Cow::Borrowed(l) if std::ptr::eq(l, plain)));
         let c = crate::conf::build(&crate::config::parse("events { } http { proxy_ssl_server_name on; grpc_ssl_name n; server { location / { grpc_pass grpcs://127.0.0.1:1; } } }", std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
-        let l = grpc_level(&c.servers[0].locations[0].level, &r);
+        let l = grpc_level(&c.servers[0].locations[0].level);
         assert!(!l.proxy_ssl.server_name && l.proxy_ssl.name.is_some());
     }
 
     #[test]
+    fn a_passed_level_is_made_once_for_each_level_with_the_settings_of_that_level() {
+        let text = "events { } http { uwsgi_read_timeout 3s; grpc_read_timeout 4s; scgi_read_timeout 5s; server { \
+            location /u { uwsgi_pass 127.0.0.1:1; if ($arg_a) { uwsgi_pass 127.0.0.1:2; } limit_except GET { deny all; } location /u/in { uwsgi_read_timeout 8s; uwsgi_pass 127.0.0.1:3; } } \
+            location /g { grpc_ssl_name n; grpc_pass grpcs://127.0.0.1:1; } location /s { scgi_pass 127.0.0.1:1; } location /f { fastcgi_pass 127.0.0.1:1; } location /p { proxy_pass http://127.0.0.1:1; } } }";
+        let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
+        let level = |path: &str| &c.servers[0].locations.iter().find(|l| l.path == path).unwrap().level;
+        let same = |level: &Level, secs: u64| {
+            let (first, again) = (grpc_level(level), grpc_level(level));
+            assert!(matches!((&first, &again), (Cow::Borrowed(a), Cow::Borrowed(b)) if std::ptr::eq(*a, *b) && !std::ptr::eq(*a, level)));
+            assert_eq!(first.proxy_read_timeout, Duration::from_secs(secs));
+            assert_eq!(format!("{first:?}"), format!("{:?}", passed_level(level).unwrap()));
+        };
+        same(level("/u"), 3);
+        same(level("/u/in"), 8);
+        same(level("/g"), 4);
+        same(level("/s"), 5);
+        let Some(crate::conf::Op::If(_, _, inner, _)) = level("/u").script.first() else { panic!() };
+        let limited = &level("/u").limit_except.as_ref().unwrap().1;
+        for (own, host) in [(&**inner, "127.0.0.1:2"), (&**limited, "127.0.0.1:1")] {
+            same(own, 3);
+            assert_eq!(grpc_level(own).proxy.as_ref().unwrap().host, host);
+        }
+        assert!(level("/g").passed.as_ref().unwrap().0.proxy_ssl.client().is_some());
+        for path in ["/f", "/p"] { assert!(level(path).passed.is_none() && std::ptr::eq(&*grpc_level(level(path)), level(path))); }
+    }
+
+    #[test]
     fn uwsgi_buffering_settings_are_apart_from_proxy() {
-        let (_, r) = request("GET / HTTP/1.0\n\n");
         let text = "events { } http { proxy_buffers 16 8k; proxy_buffering off; uwsgi_temp_path /u 1 2; server { location / { uwsgi_pass 127.0.0.1:1; uwsgi_buffer_size 2k; uwsgi_buffers 4 4k; uwsgi_busy_buffers_size 8k; uwsgi_temp_file_write_size 16k; uwsgi_max_temp_file_size 0; uwsgi_limit_rate 40k; uwsgi_request_buffering off; } location /p { proxy_pass http://127.0.0.1:1; } } }";
         let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let level = &c.servers[0].locations[0].level;
-        let l = grpc_level(level, &r);
+        let l = grpc_level(level);
         assert_eq!((l.proxy_buffer_size, l.proxy_buffers, l.proxy_busy_buffers_size, l.proxy_temp_file_write_size, l.proxy_max_temp_file_size), (2 << 10, (4, 4 << 10), Some(8 << 10), Some(16 << 10), 0));
         assert_eq!((l.proxy_temp_path.as_path(), l.proxy_temp_levels.as_slice()), (std::path::Path::new("/u"), &[1, 2][..]));
         assert_eq!((l.proxy_limit_rate.fixed().as_deref(), l.proxy_buffering, l.proxy_request_buffering), (Some("40k"), true, false));
@@ -6462,10 +6504,9 @@ pub(crate) mod tests {
 
     #[test]
     fn scgi_buffering_settings_are_apart_from_proxy() {
-        let (_, r) = request("GET / HTTP/1.0\n\n");
         let text = "events { } http { proxy_buffers 16 8k; scgi_temp_path /s 1 2; server { location / { scgi_pass 127.0.0.1:1; scgi_buffer_size 2k; scgi_buffers 4 4k; scgi_busy_buffers_size 8k; scgi_temp_file_write_size 16k; scgi_max_temp_file_size 0; scgi_limit_rate 40k; } } }";
         let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
-        let l = grpc_level(&c.servers[0].locations[0].level, &r);
+        let l = grpc_level(&c.servers[0].locations[0].level);
         assert_eq!((l.proxy_buffer_size, l.proxy_buffers, l.proxy_busy_buffers_size, l.proxy_temp_file_write_size, l.proxy_max_temp_file_size), (2 << 10, (4, 4 << 10), Some(8 << 10), Some(16 << 10), 0));
         assert_eq!((l.proxy_temp_path.as_path(), l.proxy_temp_levels.as_slice()), (std::path::Path::new("/s"), &[1, 2][..]));
         assert_eq!(l.proxy_limit_rate.fixed().as_deref(), Some("40k"));
@@ -6485,26 +6526,24 @@ pub(crate) mod tests {
 
     #[test]
     fn scgi_cache_settings_are_apart_from_proxy() {
-        let (_, r) = request("GET / HTTP/1.0\n\n");
         let text = "events { } http { proxy_cache_bypass $arg_p; proxy_cache_min_uses 3; proxy_cache_revalidate on; proxy_cache_methods POST; server { location / { scgi_pass 127.0.0.1:1; scgi_cache_bypass $arg_a $arg_b; scgi_no_cache $arg_n; scgi_cache_min_uses 2; scgi_cache_methods GET; } location /r { scgi_pass 127.0.0.1:1; scgi_cache_revalidate on; scgi_cache_methods POST; } } }";
         let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
-        let l = grpc_level(&c.servers[0].locations[0].level, &r);
+        let l = grpc_level(&c.servers[0].locations[0].level);
         assert_eq!((l.proxy_cache_bypass.len(), l.proxy_no_cache.len(), l.proxy_cache_min_uses, l.proxy_cache_post, l.proxy_cache_revalidate), (2, 1, 2, false, false));
-        let l = grpc_level(&c.servers[0].locations[1].level, &r);
+        let l = grpc_level(&c.servers[0].locations[1].level);
         assert_eq!((l.proxy_cache_bypass.len(), l.proxy_no_cache.len(), l.proxy_cache_min_uses, l.proxy_cache_post, l.proxy_cache_revalidate), (0, 0, 1, true, true));
     }
 
     #[test]
     fn uwsgi_cache_settings_are_apart_from_proxy() {
-        let (_, r) = request("GET / HTTP/1.0\n\n");
         let dir = std::env::temp_dir().join(format!("twinx-uwsgi-level-{}", std::process::id()));
         let text = format!("events {{ }} http {{ uwsgi_cache_path {}/u keys_zone=u:1m; proxy_cache_path {}/p keys_zone=p:1m; proxy_cache p; proxy_cache_min_uses 3; proxy_cache_revalidate on; proxy_cache_lock on; proxy_cache_use_stale error; \
             server {{ location / {{ uwsgi_pass 127.0.0.1:1; uwsgi_cache u; uwsgi_cache_key $uri; uwsgi_cache_valid 1m; uwsgi_cache_bypass $arg_a $arg_b; uwsgi_no_cache $arg_n; uwsgi_cache_min_uses 2; uwsgi_cache_methods POST; }} location /o {{ uwsgi_pass 127.0.0.1:1; }} }} }}", dir.display(), dir.display());
         let c = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
-        let l = grpc_level(&c.servers[0].locations[0].level, &r);
+        let l = grpc_level(&c.servers[0].locations[0].level);
         assert!(l.proxy_cache.is_some() && l.proxy_cache_key.is_some() && l.proxy_cache_valid.len() == 3);
         assert_eq!((l.proxy_cache_bypass.len(), l.proxy_no_cache.len(), l.proxy_cache_min_uses, l.proxy_cache_post, l.proxy_cache_revalidate, l.proxy_cache_lock, l.proxy_cache_use_stale.len()), (2, 1, 2, true, false, false, 0));
-        let l = grpc_level(&c.servers[0].locations[1].level, &r);
+        let l = grpc_level(&c.servers[0].locations[1].level);
         assert!(l.proxy_cache.is_none() && l.proxy_cache_key.is_none());
         assert_eq!((l.proxy_cache_min_uses, l.proxy_cache_post), (1, false));
         let _ = std::fs::remove_dir_all(dir);
@@ -6519,14 +6558,13 @@ pub(crate) mod tests {
 
     #[test]
     fn uwsgi_header_settings_are_apart_from_proxy() {
-        let (_, r) = request("GET / HTTP/1.0\n\n");
         let text = "events { } http { proxy_hide_header X-P; proxy_force_ranges on; proxy_ignore_client_abort on; proxy_intercept_errors on; uwsgi_hide_header X-A; server { location / { uwsgi_pass 127.0.0.1:1; uwsgi_pass_header X-Accel-Expires; uwsgi_ignore_headers X-Accel-Redirect; uwsgi_intercept_errors on; uwsgi_force_ranges on; uwsgi_ignore_client_abort on; uwsgi_string $uri; } location /d { uwsgi_pass 127.0.0.1:1; } } }";
         let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
-        let l = grpc_level(&c.servers[0].locations[0].level, &r);
+        let l = grpc_level(&c.servers[0].locations[0].level);
         assert_eq!((l.proxy_hide_header.as_slice(), l.proxy_pass_header.as_slice(), l.proxy_ignore_headers.as_slice()), (&["x-a".to_string()][..], &["x-accel-expires".to_string()][..], &["x-accel-redirect".to_string()][..]));
         assert_eq!((l.proxy_intercept_errors, l.proxy_force_ranges, l.proxy_ignore_client_abort, l.uwsgi_string.as_deref()), (true, true, true, Some("$uri")));
         assert!(ignores_client_abort(&c.servers[0].locations[0].level));
-        let l = grpc_level(&c.servers[0].locations[1].level, &r);
+        let l = grpc_level(&c.servers[0].locations[1].level);
         assert_eq!((l.proxy_hide_header.as_slice(), l.proxy_pass_header.len(), l.proxy_ignore_headers.len()), (&["x-a".to_string()][..], 0, 0));
         assert_eq!((l.proxy_intercept_errors, l.proxy_force_ranges, l.proxy_ignore_client_abort, l.uwsgi_string.is_none()), (false, false, false, true));
         assert!(!ignores_client_abort(&c.servers[0].locations[1].level));
@@ -6534,76 +6572,70 @@ pub(crate) mod tests {
 
     #[test]
     fn scgi_header_and_store_settings_are_apart_from_proxy() {
-        let (_, r) = request("GET / HTTP/1.0\n\n");
         let text = "events { } http { proxy_hide_header X-P; proxy_store on; proxy_force_ranges on; proxy_ignore_client_abort on; scgi_hide_header X-A; server { location / { scgi_pass 127.0.0.1:1; scgi_pass_header X-Accel-Expires; scgi_ignore_headers X-Accel-Redirect; scgi_intercept_errors on; scgi_force_ranges on; scgi_ignore_client_abort on; scgi_store on; scgi_store_access user:rw group:r; } location /d { scgi_pass 127.0.0.1:1; } } }";
         let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
-        let l = grpc_level(&c.servers[0].locations[0].level, &r);
+        let l = grpc_level(&c.servers[0].locations[0].level);
         assert_eq!((l.proxy_hide_header.as_slice(), l.proxy_pass_header.as_slice(), l.proxy_ignore_headers.as_slice()), (&["x-a".to_string()][..], &["x-accel-expires".to_string()][..], &["x-accel-redirect".to_string()][..]));
         assert_eq!((l.proxy_intercept_errors, l.proxy_force_ranges, l.proxy_ignore_client_abort, l.proxy_store.is_some(), l.proxy_store_access), (true, true, true, true, 0o640));
-        let l = grpc_level(&c.servers[0].locations[1].level, &r);
+        let l = grpc_level(&c.servers[0].locations[1].level);
         assert_eq!((l.proxy_hide_header.as_slice(), l.proxy_pass_header.len(), l.proxy_ignore_headers.len()), (&["x-a".to_string()][..], 0, 0));
         assert_eq!((l.proxy_intercept_errors, l.proxy_force_ranges, l.proxy_ignore_client_abort, l.proxy_store.is_none(), l.proxy_store_access), (false, false, false, true, 0o600));
     }
 
     #[test]
     fn uwsgi_store_settings_are_apart_from_proxy() {
-        let (_, r) = request("GET / HTTP/1.0\n\n");
         let text = "events { } http { proxy_store on; proxy_store_access all:rw; server { location / { uwsgi_pass 127.0.0.1:1; uwsgi_store /s$uri; uwsgi_store_access user:rw group:rw all:r; } location /d { uwsgi_pass 127.0.0.1:1; } } }";
         let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
-        let l = grpc_level(&c.servers[0].locations[0].level, &r);
+        let l = grpc_level(&c.servers[0].locations[0].level);
         assert_eq!((matches!(l.proxy_store, Some(Some(_))), l.proxy_store_access), (true, 0o664));
-        let l = grpc_level(&c.servers[0].locations[1].level, &r);
+        let l = grpc_level(&c.servers[0].locations[1].level);
         assert_eq!((l.proxy_store.is_none(), l.proxy_store_access), (true, 0o600));
     }
 
     #[test]
     fn scgi_connection_settings_are_apart_from_proxy() {
-        let (_, r) = request("GET / HTTP/1.0\n\n");
         let text = "events { } http { proxy_read_timeout 5s; proxy_next_upstream off; proxy_socket_keepalive on; proxy_bind 127.0.0.2; server { location / { scgi_pass 127.0.0.1:1; scgi_bind 127.0.0.3; scgi_socket_keepalive on; scgi_connect_timeout 1s; scgi_read_timeout 2s; scgi_send_timeout 3s; scgi_next_upstream http_500 non_idempotent; scgi_next_upstream_tries 2; scgi_next_upstream_timeout 4s; } location /d { scgi_pass 127.0.0.1:1; } } }";
         let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
-        let l = grpc_level(&c.servers[0].locations[0].level, &r);
+        let l = grpc_level(&c.servers[0].locations[0].level);
         assert_eq!((l.proxy_connect_timeout, l.proxy_read_timeout, l.proxy_send_timeout, l.proxy_next_upstream_timeout), (Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(3), Duration::from_secs(4)));
         assert_eq!((l.proxy_next_upstream.as_slice(), l.proxy_next_upstream_tries, l.proxy_socket_keepalive), (&["http_500".to_string(), "non_idempotent".to_string()][..], 2, true));
         assert_eq!(l.proxy_bind.as_ref().and_then(|b| b.0.fixed()).as_deref(), Some("127.0.0.3"));
-        let l = grpc_level(&c.servers[0].locations[1].level, &r);
+        let l = grpc_level(&c.servers[0].locations[1].level);
         assert_eq!((l.proxy_read_timeout, l.proxy_next_upstream.len(), l.proxy_socket_keepalive, l.proxy_bind.is_none()), (Duration::from_secs(60), 2, false, true));
     }
 
     #[test]
     fn uwsgi_connection_settings_are_apart_from_proxy() {
-        let (_, r) = request("GET / HTTP/1.0\n\n");
         let text = "events { } http { proxy_read_timeout 5s; proxy_next_upstream off; proxy_socket_keepalive on; proxy_bind 127.0.0.2; scgi_read_timeout 7s; server { location / { uwsgi_pass 127.0.0.1:1; uwsgi_bind 127.0.0.3; uwsgi_socket_keepalive on; uwsgi_connect_timeout 1s; uwsgi_read_timeout 2s; uwsgi_send_timeout 3s; uwsgi_next_upstream http_500 non_idempotent; uwsgi_next_upstream_tries 2; uwsgi_next_upstream_timeout 4s; } location /d { uwsgi_pass 127.0.0.1:1; } } }";
         let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
-        let l = grpc_level(&c.servers[0].locations[0].level, &r);
+        let l = grpc_level(&c.servers[0].locations[0].level);
         assert_eq!((l.proxy_connect_timeout, l.proxy_read_timeout, l.proxy_send_timeout, l.proxy_next_upstream_timeout), (Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(3), Duration::from_secs(4)));
         assert_eq!((l.proxy_next_upstream.as_slice(), l.proxy_next_upstream_tries, l.proxy_socket_keepalive), (&["http_500".to_string(), "non_idempotent".to_string()][..], 2, true));
         assert_eq!(l.proxy_bind.as_ref().and_then(|b| b.0.fixed()).as_deref(), Some("127.0.0.3"));
-        let l = grpc_level(&c.servers[0].locations[1].level, &r);
+        let l = grpc_level(&c.servers[0].locations[1].level);
         assert_eq!((l.proxy_read_timeout, l.proxy_next_upstream.len(), l.proxy_socket_keepalive, l.proxy_bind.is_none()), (Duration::from_secs(60), 2, false, true));
     }
 
     #[test]
     fn scgi_stale_and_lock_settings_are_apart_from_proxy() {
-        let (_, r) = request("GET / HTTP/1.0\n\n");
         let text = "events { } http { proxy_cache_use_stale error; proxy_cache_lock on; proxy_cache_max_range_offset 9; server { location / { scgi_pass 127.0.0.1:1; scgi_cache_use_stale updating http_500; scgi_cache_background_update on; scgi_cache_lock_timeout 300ms; scgi_cache_lock_age 2s; scgi_cache_max_range_offset 2; } location /l { scgi_pass 127.0.0.1:1; scgi_cache_lock on; } } }";
         let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
-        let l = grpc_level(&c.servers[0].locations[0].level, &r);
+        let l = grpc_level(&c.servers[0].locations[0].level);
         assert_eq!((l.proxy_cache_use_stale.as_slice(), l.proxy_cache_background_update, l.proxy_cache_lock, l.proxy_cache_max_range_offset), (&["updating".to_string(), "http_500".to_string()][..], true, false, Some(2)));
         assert_eq!((l.proxy_cache_lock_timeout, l.proxy_cache_lock_age), (Duration::from_millis(300), Duration::from_secs(2)));
-        let l = grpc_level(&c.servers[0].locations[1].level, &r);
+        let l = grpc_level(&c.servers[0].locations[1].level);
         assert_eq!((l.proxy_cache_use_stale.len(), l.proxy_cache_background_update, l.proxy_cache_lock, l.proxy_cache_max_range_offset), (0, false, true, None));
         assert_eq!(l.proxy_cache_lock_timeout, crate::cache::LOCK_TIMEOUT);
     }
 
     #[test]
     fn uwsgi_stale_lock_and_revalidate_settings_are_apart_from_proxy() {
-        let (_, r) = request("GET / HTTP/1.0\n\n");
         let text = "events { } http { proxy_cache_use_stale error; proxy_cache_lock on; proxy_cache_max_range_offset 9; proxy_cache_revalidate on; server { location / { uwsgi_pass 127.0.0.1:1; uwsgi_cache_use_stale updating http_500; uwsgi_cache_background_update on; uwsgi_cache_lock_timeout 300ms; uwsgi_cache_lock_age 2s; uwsgi_cache_max_range_offset 2; uwsgi_cache_revalidate on; } location /l { uwsgi_pass 127.0.0.1:1; uwsgi_cache_lock on; } } }";
         let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
-        let l = grpc_level(&c.servers[0].locations[0].level, &r);
+        let l = grpc_level(&c.servers[0].locations[0].level);
         assert_eq!((l.proxy_cache_use_stale.as_slice(), l.proxy_cache_background_update, l.proxy_cache_lock, l.proxy_cache_max_range_offset, l.proxy_cache_revalidate), (&["updating".to_string(), "http_500".to_string()][..], true, false, Some(2), true));
         assert_eq!((l.proxy_cache_lock_timeout, l.proxy_cache_lock_age), (Duration::from_millis(300), Duration::from_secs(2)));
-        let l = grpc_level(&c.servers[0].locations[1].level, &r);
+        let l = grpc_level(&c.servers[0].locations[1].level);
         assert_eq!((l.proxy_cache_use_stale.len(), l.proxy_cache_background_update, l.proxy_cache_lock, l.proxy_cache_max_range_offset, l.proxy_cache_revalidate), (0, false, true, None, false));
         assert_eq!(l.proxy_cache_lock_timeout, crate::cache::LOCK_TIMEOUT);
     }

@@ -72,6 +72,7 @@ pub mod kind {
         type FileCache = Option<Arc<crate::ofc::Cache>>;
         type CacheZone = Option<super::CacheZone>;
         type Proxy = Option<Arc<super::Proxy>>;
+        type Passed = Option<Arc<super::Passed>>;
         type CertCache = Option<Arc<crate::tls::CertCache>>;
         type ClientTls = Option<super::ssl_build::ClientSlot>;
         type ServerTls = Option<crate::tls::ServerTls>;
@@ -93,6 +94,10 @@ pub mod kind {
 }
 
 pub type Level = LevelOf<kind::Runtime>;
+
+#[derive(Debug)]
+pub struct Passed(pub Level);
+
 pub type Op = OpOf<kind::Runtime>;
 pub type SslTo = SslToOf<kind::Runtime>;
 pub type Location = LocationOf<kind::Runtime>;

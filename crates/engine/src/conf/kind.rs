@@ -13,6 +13,7 @@ pub trait Kind {
     type FileCache: Debug + Clone + Default;
     type CacheZone: Debug + Clone + Default;
     type Proxy: Debug + Clone + Default;
+    type Passed: Debug + Clone + Default;
     type CertCache: Debug + Clone + Default;
     type ClientTls: Debug + Clone + Default;
     type ServerTls: Debug + Default;
@@ -41,6 +42,7 @@ impl Kind for Plain {
     type FileCache = ();
     type CacheZone = ();
     type Proxy = ();
+    type Passed = ();
     type CertCache = ();
     type ClientTls = ();
     type ServerTls = ();
