@@ -20,6 +20,7 @@ measured, and the symbols it spent its CPU in are written to profile/ beside --o
 
 import argparse
 import asyncio
+import glob
 import gzip
 import hashlib
 import json
@@ -802,6 +803,51 @@ def error_sums(runs):
     return {key: sum(r.get(key) or 0 for r in runs) for key in ("socket_errors", "bad_status")}
 
 
+COUNTED = {
+    "cycles": 0x11, "instructions": 0x08, "instructions_spec": 0x1B,
+    "l1i_refill": 0x01, "l1i_access": 0x14, "l1i_lmiss": 0x4006, "l1d_refill": 0x03, "l1d_access": 0x04, "l1d_lmiss_rd": 0x39,
+    "l2_access": 0x16, "l2_refill": 0x17, "l2_lmiss_rd": 0x4009, "l2_refill_rd": 0x52, "l3_access": 0x2B, "l3_refill": 0x2A,
+    "l3_lmiss_rd": 0x400B, "ll_read": 0x36, "ll_miss_read": 0x37, "bus_access": 0x19, "mem_access": 0x13,
+    "l1i_tlb_refill": 0x02, "l1d_tlb_refill": 0x05, "l2_tlb_access": 0x2F, "l2_tlb_refill": 0x2D, "itlb_walk": 0x35, "dtlb_walk": 0x34,
+    "branches": 0x21, "branch_miss_retired": 0x22, "branch_miss_spec": 0x10,
+    "stall_frontend": 0x23, "stall_backend": 0x24, "stall": 0x3C, "stall_backend_mem": 0x4005,
+    "stall_frontend_membound": 0x8158, "stall_frontend_l1i": 0x8159, "stall_frontend_mem": 0x815B, "stall_frontend_tlb": 0x815C,
+    "stall_frontend_cpubound": 0x8160, "stall_frontend_flow": 0x8161, "stall_frontend_flush": 0x8162,
+    "stall_backend_membound": 0x8164, "stall_backend_l1d": 0x8165, "stall_backend_l2d": 0x8166, "stall_backend_tlb": 0x8167,
+    "stall_backend_st": 0x8168, "stall_backend_cpubound": 0x816A, "stall_backend_busy": 0x816B,
+    "stall_backend_ilock": 0x816C, "stall_backend_rename": 0x816D,
+}
+
+
+def stat_rows(path):
+    rows = []
+    for line in open(path):
+        f = line.strip().split(",")
+        if len(f) > 4 and not line.startswith("#"):
+            rows.append({"event": f[2], "count": int(f[0]) if f[0].isdigit() else None,
+                         "running": float(f[4]) if f[4] else None, "text": f[0]})
+    return rows
+
+
+def spec(name, mode):
+    return f"r{COUNTED[name]:x}:{mode}"
+
+
+def counters_at_once():
+    out, most = {}, 0
+    busy = ["python3", "-c", "import time\nt=time.time()\nwhile time.time()-t<.3: open('/dev/null').close()"]
+    for n in range(2, 13):
+        events = [spec(e, m) for e in ("instructions", "l1i_refill", "l1d_refill", "l2_refill", "branches", "stall_backend")
+                  for m in "uk"][:n]
+        subprocess.run(["perf", "stat", "-x", ",", "-o", f"{WORK}/probe.csv", "-e", ",".join(events), "--"] + busy)
+        out[n] = stat_rows(f"{WORK}/probe.csv")
+        if out[n] and all(r["running"] == 100 and r["count"] is not None for r in out[n]):
+            most = n
+        else:
+            break
+    return most, out
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--twinx", required=True)
@@ -975,6 +1021,45 @@ def main():
             r["died"] = True
         return r
 
+    def counters(q):
+        os.makedirs(profiles, exist_ok=True)
+        slug = re.sub(r'[^A-Za-z0-9_]+', '-', q['name']).strip('-')
+        most, probes = counters_at_once()
+        listed = {}
+        for d in glob.glob("/sys/bus/event_source/devices/*/events"):
+            listed[d] = {e: open(f"{d}/{e}").read().strip() for e in sorted(os.listdir(d))}
+        out = {"scenario": q["name"], "counters": most, "probes": probes, "listed": listed, "rounds": [],
+               "cpuinfo": open("/proc/cpuinfo").read().split("\n\n")[0], "kernel": platform.release()}
+        print(f"counters at once: {most}", flush=True)
+        open(f"{profiles}/{slug}.txt", "w").write(f"# {q['name']}\ncounters at once: {most}\n" + json.dumps(listed, indent=1))
+        size = max(1, most // 2)
+        events = list(COUNTED)
+        groups = [events[i:i + size] for i in range(0, len(events), size)]
+        for n in range(4):
+            order = ["nginx", "twinx"] if n % 2 == 0 else ["twinx", "nginx"]
+            state = prepare(q, ["nginx", "twinx"])
+            for name in order:
+                if name not in servers:
+                    print(f"counters: {name}: {state[name]}", flush=True)
+                    continue
+                s = servers[name]
+                load(s.port, q, 2, load_cpu)
+                for g in groups:
+                    path = f"{WORK}/counted.csv"
+                    stat = subprocess.Popen(["perf", "stat", "-x", ",", "-o", path, "-e",
+                                             ",".join(spec(e, m) for e in g for m in "uk"),
+                                             "-p", ",".join(str(p) for p in s.pids())])
+                    time.sleep(0.2)
+                    r = load(s.port, q, 1, load_cpu)
+                    stat.send_signal(signal.SIGINT)
+                    stat.wait()
+                    out["rounds"].append({"round": n, "server": name, "events": g, "requests": r.get("requests"),
+                                          "bad": r.get("bad_status"), "errors": r.get("socket_errors"), "rps": r.get("rps"),
+                                          "error": r.get("error"), "rows": stat_rows(path)})
+            for name in list(servers):
+                stop(name)
+            json.dump(out, open(f"{profiles}/{slug}-counters.json", "w"), indent=1)
+
     def profile(q, reference, run):
         """Writes where twinx spends its CPU in a round of q, by symbol."""
         os.makedirs(profiles, exist_ok=True)
@@ -1016,7 +1101,7 @@ def main():
             load(q["direct"], straight, warmup, load_cpu)
             sc["direct_load"] = load(q["direct"], straight, seconds, load_cpu)
         runs, state, measuring = {n: [] for n in names}, {}, names
-        scenario_rounds = 1 if args.quick else q.get("rounds", rounds)
+        scenario_rounds = 1
         wanted_seconds = seconds if args.quick else q.get("seconds", seconds)
 
         def run(s):
@@ -1065,7 +1150,7 @@ def main():
             if not measuring:
                 break
         if args.profile and "not_measured" not in state["twinx"]:
-            profile(q, state["nginx"]["answer"], run)
+            counters(q)
         sc["rounds"] = scenario_rounds
         sc["servers"] = {n: {**state[n], "median": median_of(runs[n]), "error_sums": error_sums(runs[n]), "runs": runs[n]} for n in names}
         scenarios.append(sc)
