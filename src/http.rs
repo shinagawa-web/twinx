@@ -7192,6 +7192,7 @@ pub(crate) mod tests {
 
     #[test]
     fn ssi_in_memory_includes_past_the_buffer_size_are_still_cached() {
+        let _busy = serving_on();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let upstream = thread::spawn(move || {
@@ -9295,6 +9296,7 @@ pub(crate) mod tests {
 
     #[test]
     fn passes_the_lines_of_an_answer_on_as_they_were() {
+        let _busy = serving_on();
         let dir = std::env::temp_dir().join(format!("twinx-lines-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         const MANY: &str = "HTTP/1.1 200 OK\r\nServer: up\r\nX-Pad: p\r\nx-ODD-Case:   a  b  \r\nX-Empty:\r\nContent-Type: text/plain\r\nCache-Control: max-age=60\r\nEtag: \"e\"\r\nETag: \"f\"\r\nExpires: Thu, 31 Dec 2037 23:55:55 GMT\r\nLast-Modified: Mon, 28 Sep 1970 06:00:00 GMT\r\nX-A: 1\r\nx-a: caf\u{e9}\r\nKeep-Alive: timeout=5\r\nX_Under: u\nLink: </a>; rel=x\r\nX-Accel-Limit-Rate: 0\r\nX-Colon: a:b: c\r\nX-Tab:\t1\t\r\nContent-Length: 2\r\n\r\nok";
