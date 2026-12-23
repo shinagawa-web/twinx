@@ -101,6 +101,12 @@ impl<A> std::fmt::Debug for ByAddress<A> {
 }
 
 impl<A: Clone + Eq + Hash> ByAddress<A> {
+    pub fn find<K: Kind<Addr = A>>(&self, servers: &[ServerOf<K>], address: &A) -> Option<&OnAddress> {
+        let all = self.all(servers);
+        if all.len() > 4 { return all.get(address) }
+        all.iter().find(|(a, _)| *a == address).map(|(_, on)| on)
+    }
+
     pub fn all<K: Kind<Addr = A>>(&self, servers: &[ServerOf<K>]) -> &HashMap<A, OnAddress> {
         self.0.get_or_init(|| {
             crate::conf::by_address(servers.iter().map(|s| &s.listen[..])).into_iter().map(|(address, on)| {

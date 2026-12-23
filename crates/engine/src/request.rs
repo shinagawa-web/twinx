@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::Cell;
 
 use crate::conf::LevelOf;
 use crate::conf::kind::Kind;
@@ -26,6 +27,28 @@ impl NameFlags {
     }
 }
 
+thread_local! {
+    static SPARE: Cell<Vec<String>> = const { Cell::new(Vec::new()) };
+}
+
+pub fn recycle(texts: impl Iterator<Item = String>) {
+    let mut spare = SPARE.take();
+    for mut text in texts {
+        if spare.len() >= 128 { break }
+        if !(24..=256).contains(&text.capacity()) { continue }
+        text.clear();
+        spare.push(text);
+    }
+    SPARE.set(spare);
+}
+
+fn copy(spare: &mut Vec<String>, text: &str) -> String {
+    if text.is_empty() { return String::new() }
+    let mut own = spare.pop().unwrap_or_else(|| String::with_capacity(text.len().max(24)));
+    own.push_str(text);
+    own
+}
+
 pub fn parse<K: Kind>(to: Head<'_>, head: &[u8], level: &LevelOf<K>, h2: bool) -> Result<(), u16> {
     let flags = NameFlags::of(level);
     parse_switching(to, head, level.merge_slashes, h2, flags, |_| flags)
@@ -34,60 +57,99 @@ pub fn parse<K: Kind>(to: Head<'_>, head: &[u8], level: &LevelOf<K>, h2: bool) -
 pub fn parse_fields<K: Kind>(to: Head<'_>, line: String, fields: Vec<(String, String)>, level: &LevelOf<K>) -> Result<(), u16> {
     let flags = NameFlags::of(level);
     *to.line = line;
-    parse_with(to, level.merge_slashes, true, |headers| {
+    let mut spare = SPARE.take();
+    let parsed = parse_with(to, &mut spare, level.merge_slashes, true, |headers, _| {
         *headers = fields;
         headers.retain_mut(|(name, value)| {
             if value.starts_with(' ') || value.ends_with(' ') { *value = value.trim_matches(' ').to_string(); }
             !flags.ignore_invalid || valid_name(name, flags)
         });
         Ok(())
-    })
+    });
+    SPARE.set(spare);
+    parsed
 }
 
 pub fn parse_switching(to: Head<'_>, head: &[u8], merges_slashes: bool, h2: bool, mut flags: NameFlags, after_host: impl Fn(&str) -> NameFlags) -> Result<(), u16> {
     let text = std::str::from_utf8(head).map_or_else(|_| Cow::Owned(text(head)), Cow::Borrowed);
     let mut lines = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l));
-    *to.line = lines.next().unwrap_or_default().to_string();
-    parse_with(to, merges_slashes, h2, |headers| {
+    let mut spare = SPARE.take();
+    *to.line = copy(&mut spare, lines.next().unwrap_or_default());
+    let parsed = parse_with(to, &mut spare, merges_slashes, h2, |headers, spare| {
         for line in lines.filter(|l| !l.is_empty()) {
             let Some((name, value)) = header_line(line, flags)? else { continue };
             let value = value.trim_matches(' ');
-            headers.push((name.to_string(), value.to_string()));
+            headers.push((copy(spare, name), copy(spare, value)));
             if name.eq_ignore_ascii_case("host") { flags = after_host(value) }
         }
         Ok(())
-    })
+    });
+    SPARE.set(spare);
+    parsed
 }
 
-fn parse_with(to: Head<'_>, merges_slashes: bool, h2: bool, read: impl FnOnce(&mut Vec<(String, String)>) -> Result<(), u16>) -> Result<(), u16> {
+fn plain_line(line: &str) -> Option<(&str, &str, &str)> {
+    let (method, target) = line.strip_suffix(" HTTP/1.1")?.split_once(' ')?;
+    (!method.is_empty() && !target.is_empty() && !target.as_bytes().contains(&b' ')).then_some((method, target, "HTTP/1.1"))
+}
+
+fn plain_path(target: &str) -> Option<usize> {
+    let refused = |c: u8| c <= 0x20 || c == 0x7f || c == b'#';
+    let mut before = 0;
+    for (i, c) in target.bytes().enumerate() {
+        match c {
+            b'?' if i > 0 => return (!target.as_bytes()[i..].iter().any(|&c| refused(c))).then_some(i),
+            b'%' => return None,
+            b'/' | b'.' if before == b'/' => return None,
+            _ if refused(c) || i == 0 && c != b'/' => return None,
+            _ => before = c,
+        }
+    }
+    (!target.is_empty()).then_some(target.len())
+}
+
+fn parse_with(to: Head<'_>, spare: &mut Vec<String>, merges_slashes: bool, h2: bool, read: impl FnOnce(&mut Vec<(String, String)>, &mut Vec<String>) -> Result<(), u16>) -> Result<(), u16> {
     let mut words = to.line.split(' ').filter(|w| !w.is_empty());
-    let (method, target, version) = if before("1.21") { space_in_uri(&to.line).ok_or(400u16)? } else {
+    let (method, target, version) = if let Some(plain) = plain_line(to.line) { plain } else if before("1.21") { space_in_uri(&to.line).ok_or(400u16)? } else {
         match [(); 4].map(|()| words.next()) { [Some(m), Some(t), Some(v), None] => (m, t, v), [Some(m @ "GET"), Some(t), None, _] => (m, t, ""), _ => return Err(400) }
     };
     let connect = method == "CONNECT" && !h2 && since("1.29");
-    *to.method = method.to_string();
+    *to.method = copy(spare, method);
     let valid_method = method.bytes().all(|c| c.is_ascii_uppercase() || c == b'_' || c == b'-');
     if !valid_method { return Err(400); }
     if !connect && !target.starts_with(|c: char| c == '/' || c.is_ascii_alphabetic()) { return Err(400); }
     if !(h2 && ["HTTP/2.0", "HTTP/3.0"].contains(&version) || version.is_empty()) { http_version(version)?; }
-    read(to.headers)?;
+    read(to.headers, spare)?;
     const UNIQUE: &[&str] = &["if-modified-since", "if-unmodified-since", "if-match", "if-none-match", "content-length",
                               "content-range", "if-range", "transfer-encoding", "expect", "authorization"];
     let mut seen = 0u16;
-    for i in to.headers.iter().filter_map(|(n, _)| UNIQUE.iter().position(|u| n.eq_ignore_ascii_case(u))) {
+    for i in to.headers.iter().filter(|(n, _)| matches!(n.len(), 6 | 8 | 13 | 14 | 17 | 19)).filter_map(|(n, _)| UNIQUE.iter().position(|u| n.eq_ignore_ascii_case(u))) {
         if seen & 1 << i != 0 { return Err(400); }
         seen |= 1 << i;
     }
     let mut hosts = to.headers.iter().filter(|(n, _)| n.eq_ignore_ascii_case("host")).map(|(_, v)| v);
     let host = hosts.next();
     if hosts.next().is_some() || (host.is_none() && http11(&*to.line)) { return Err(400); }
-    *to.host = host.map(|h| valid_host(h).ok_or(400u16)).transpose()?;
+    *to.host = match host {
+        Some(h) => {
+            let mut name = copy(spare, &h[..host_length(h).ok_or(400u16)?]);
+            name.make_ascii_lowercase();
+            Some(name)
+        }
+        None => None,
+    };
     if connect {
         if target.starts_with('/') || !target.contains(':') || since("1.31") && target.ends_with(':') { return Err(400); }
         *to.host = Some(valid_host(target).ok_or(400u16)?);
         *to.uri = "/".to_string();
         *to.target = "/".to_string();
         return Err(405);
+    }
+    let refused = if method == "TRACE" || method == "CONNECT" && since("1.21") { Err(405) } else { Ok(()) };
+    if let Some(end) = plain_path(target) {
+        *to.target = copy(spare, target);
+        *to.uri = copy(spare, &target[..end]);
+        return refused;
     }
     let controls_refused = since("1.21");
     if target.bytes().any(|c| c == 0 || c == b'\r' || controls_refused && (c < 0x20 || c == 0x7f)) { return Err(400); }
@@ -111,8 +173,7 @@ fn parse_with(to: Head<'_>, merges_slashes: bool, h2: bool, read: impl FnOnce(&m
     if dot { uri = dots(&uri).ok_or(400u16)?.into(); }
     *to.uri = uri.into_owned();
     *to.target = path;
-    if method == "TRACE" || method == "CONNECT" && since("1.21") { return Err(405); }
-    Ok(())
+    refused
 }
 
 fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -198,7 +259,22 @@ fn valid_name(name: &str, flags: NameFlags) -> bool {
     name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || (c == b'_' && flags.underscores))
 }
 
+const NAME: [bool; 256] = {
+    let mut name = [false; 256];
+    let mut c = 0;
+    while c < 256 {
+        name[c] = (c as u8).is_ascii_alphanumeric() || c as u8 == b'-';
+        c += 1;
+    }
+    name
+};
+
 fn header_line(line: &str, flags: NameFlags) -> Result<Option<(&str, &str)>, u16> {
+    let named = line.bytes().take_while(|&c| NAME[usize::from(c)]).count();
+    if named > 0 && line.as_bytes().get(named) == Some(&b':') {
+        let value = &line[named + 1..];
+        return if value.bytes().fold(false, |found, c| found | (c == b'\r') | (c == 0)) { Err(400) } else { Ok(Some((&line[..named], value))) };
+    }
     let before_1_21 = before("1.21");
     let after = usize::from(before_1_21 && line.starts_with(':'));
     let (name, value) = match line[after..].find(':') { Some(i) => (&line[..after + i], &line[after + i + 1..]), None if before("1.31") => (line, ""), None => return Err(400) };
@@ -208,6 +284,7 @@ fn header_line(line: &str, flags: NameFlags) -> Result<Option<(&str, &str)>, u16
 }
 
 pub fn http_version(version: &str) -> Result<(u32, u32), u16> {
+    if version == "HTTP/1.1" { return Ok((1, 1)) }
     let v = version.strip_prefix("HTTP/").ok_or(400u16)?.as_bytes();
     if !matches!(v.first(), Some(b'1'..=b'9')) { return Err(400) }
     let mut major = 0;
@@ -223,7 +300,7 @@ pub fn http_version(version: &str) -> Result<(u32, u32), u16> {
 }
 
 pub fn http11(line: &str) -> bool {
-    line.rsplit(' ').next().and_then(|v| http_version(v).ok()).is_some_and(|v| v.1 >= 1)
+    line.ends_with(" HTTP/1.1") || line.rsplit(' ').next().and_then(|v| http_version(v).ok()).is_some_and(|v| v.1 >= 1)
 }
 
 pub fn decode(s: &str) -> Option<String> {
@@ -258,10 +335,14 @@ pub fn dots(path: &str) -> Option<String> {
 }
 
 pub fn valid_host(h: &str) -> Option<String> {
+    host_length(h).map(|len| h[..len].to_ascii_lowercase())
+}
+
+fn host_length(h: &str) -> Option<usize> {
     let b = h.as_bytes();
     let (mut len, dot) = if since("1.29") { host_end(b)? } else { host_end_before_1_29(b)? };
     if len > 0 && dot == len - 1 { len -= 1; }
-    (len > 0).then(|| h[..len].to_ascii_lowercase())
+    (len > 0).then_some(len)
 }
 
 fn host_end(b: &[u8]) -> Option<(usize, usize)> {
@@ -355,6 +436,56 @@ mod tests {
         for minor in ["1.18", "1.28", "1.29"] {
             for bad in ["", ".", "a..", "a/b"] {
                 assert_eq!(at(minor, || valid_host(bad)), None, "{minor} {bad:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_plain_path_has_nothing_to_decode_merge_or_refuse() {
+        let alphabet = b"/.%#?a\x01 ";
+        let mut plain = 0;
+        for mut n in 0..alphabet.len().pow(5) {
+            let mut target = String::new();
+            while n > 0 { target.push(alphabet[n % alphabet.len()] as char); n /= alphabet.len(); }
+            let Some(end) = plain_path(&target) else { continue };
+            plain += 1;
+            let path = &target[..end];
+            assert!(!target.contains(['#', '\x01', ' ']) && Some(path) == target.split('?').next(), "{target:?}");
+            assert_eq!((decode(path).as_deref(), merge_slashes(path).as_str(), dots(path).as_deref()), (Some(path), path, Some(path)), "{target:?}");
+        }
+        assert!(plain > 100);
+        assert_eq!((plain_path("/a?b//%2"), plain_path("/a?b#"), plain_path("/a/"), plain_path("?a"), plain_path("")), (Some(2), None, Some(3), None, None));
+    }
+
+    #[test]
+    fn a_plain_line_is_split_as_any_other() {
+        for line in ["GET / HTTP/1.1", "GET  / HTTP/1.1", " GET / HTTP/1.1", "GET /  HTTP/1.1", "GET /a b HTTP/1.1", "GET HTTP/1.1", "GET / HTTP/1.1 ", " HTTP/1.1", "a / HTTP/1.1", "GET / HTTP/1.0"] {
+            let Some(plain) = plain_line(line) else { continue };
+            assert_eq!(space_in_uri(line), Some(plain), "{line:?}");
+            assert_eq!(line.split(' ').filter(|w| !w.is_empty()).collect::<Vec<_>>(), [plain.0, plain.1, plain.2], "{line:?}");
+        }
+        assert_eq!(plain_line("GET /a HTTP/1.1"), Some(("GET", "/a", "HTTP/1.1")));
+    }
+
+    #[test]
+    fn texts_used_again_keep_nothing_of_the_request_before() {
+        let read = |head: &[u8]| {
+            let (mut method, mut uri, mut target, mut line, mut headers, mut host) = Default::default();
+            let to = Head { method: &mut method, uri: &mut uri, target: &mut target, line: &mut line, headers: &mut headers, host: &mut host };
+            let flags = NameFlags { underscores: false, ignore_invalid: true };
+            let status = parse_switching(to, head, true, false, flags, |_| flags);
+            (status, [method, uri, target, line, host.unwrap_or_default()], headers)
+        };
+        let heads: [&[u8]; 6] = [b"DELETE /a/long/path/of/some/file?with=arguments HTTP/1.1\r\nHost: WWW.Example.com:80\r\nX-Long-Name: a long value\r\n\r\n", b"GET / HTTP/1.1\r\nHost: a\r\nE:\r\n\r\n",
+            b"GET /%61//b/../c?d HTTP/1.0\r\n\r\n", b"GET http://B/x HTTP/1.1\r\nHost: a\r\n\r\n", b"GET / HTTP/1.1\r\nA b: c\r\n\r\n", b"TRACE / HTTP/1.1\r\nHost: a\r\n\r\n"];
+        let fresh = heads.map(|head| { SPARE.take(); read(head) });
+        assert_eq!(fresh[1], (Ok(()), ["GET", "/", "/", "GET / HTTP/1.1", "a"].map(String::from), vec![("Host".into(), "a".into()), ("E".into(), String::new())]));
+        assert_eq!((&fresh[2].1[1], fresh[4].0, fresh[5].0), (&"/a/c".to_string(), Err(400), Err(405)));
+        for _ in 0..2 {
+            for (head, fresh) in heads.into_iter().zip(&fresh) {
+                let again = read(head);
+                assert_eq!(&again, fresh);
+                recycle(again.1.into_iter().chain(again.2.into_iter().flat_map(|(n, v)| [n, v])));
             }
         }
     }

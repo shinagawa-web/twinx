@@ -15,14 +15,15 @@ pub type Captures = Vec<(String, String)>;
 pub type Found<'a, K> = (&'a str, &'a LevelOf<K>, bool);
 
 pub fn server<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr, host: Option<&str>, steps: &Steps) -> (&'a ServerOf<K>, Captures, Option<Failed>) {
-    match named(config, listen, host, steps) {
-        Ok(Some((s, _, c))) => (s, c, None),
-        found => (default_server(config, listen), Vec::new(), found.err()),
+    let Some(on) = on_address(config, listen) else { return (&config.servers[0], Vec::new(), None) };
+    match on.by_name.search(|i| names_of(&config.servers[i]), host, steps) {
+        Ok(Some((i, _, captures))) => (&config.servers[i], captures, None),
+        found => (&config.servers[on.default], Vec::new(), found.err()),
     }
 }
 
 pub fn on_address<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr) -> Option<&'a OnAddress> {
-    config.by_address.all(&config.servers).get(listen)
+    config.by_address.find(&config.servers, listen)
 }
 
 pub type Named<'a, K> = Result<Option<(&'a ServerOf<K>, &'a ServerName, Captures)>, Failed>;

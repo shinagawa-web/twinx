@@ -476,6 +476,13 @@ impl Request {
         Some(self.body_file.as_ref().map_or(self.body.len() as u64, |f| std::fs::metadata(f).map_or(0, |m| m.len())))
     }
 
+    pub fn recycle(&mut self) {
+        let take = std::mem::take::<String>;
+        let headers = std::rc::Rc::get_mut(&mut self.headers.0).into_iter().flat_map(|lines| lines.drain(..).rev().flat_map(|(name, value)| [value, name]));
+        let last = [take(&mut self.uri), take(&mut self.target)].into_iter().chain(self.host.take());
+        twinx_engine::request::recycle(last.chain(headers).chain([take(&mut self.method), take(&mut self.line)]));
+    }
+
     pub fn rewritten(&self) -> bool { self.shared.rewritten.get() }
 
     fn past(&self, i: usize) -> Option<&str> { self.upstream_past.as_ref()?[i].as_deref() }
