@@ -250,10 +250,28 @@ pub(crate) fn write_integer(out: &mut Vec<u8>, first: u8, bits: u8, mut value: u
 struct Table { entries: VecDeque<(Vec<u8>, Vec<u8>)>, size: usize, used: usize, limit: usize }
 
 #[derive(Debug, Default)]
-struct Block { bytes: Vec<u8>, ends: Vec<(usize, usize)> }
+pub(crate) struct Block { pub bytes: Vec<u8>, pub ends: Vec<(usize, usize)> }
+
+type Room = (Vec<u8>, Vec<(usize, usize)>);
+
+thread_local! { static ROOMS: std::cell::RefCell<Vec<Room>> = const { std::cell::RefCell::new(Vec::new()) }; }
+
+impl Drop for Block {
+    fn drop(&mut self) {
+        let (mut bytes, mut ends) = (std::mem::take(&mut self.bytes), std::mem::take(&mut self.ends));
+        if !(256..=2048).contains(&bytes.capacity()) || !(16..=64).contains(&ends.capacity()) { return }
+        (bytes.clear(), ends.clear());
+        let _ = ROOMS.try_with(|rooms| if let Ok(mut rooms) = rooms.try_borrow_mut() && rooms.len() < 32 { rooms.push((bytes, ends)) });
+    }
+}
 
 impl Block {
-    fn fields(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
+    pub(crate) fn spare() -> Block {
+        let (bytes, ends) = ROOMS.with_borrow_mut(Vec::pop).unwrap_or_else(|| (Vec::with_capacity(256), Vec::with_capacity(16)));
+        Block { bytes, ends }
+    }
+
+    pub(crate) fn fields(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
         let starts = std::iter::once(0).chain(self.ends.iter().map(|e| e.1));
         starts.zip(&self.ends).map(|(start, &(name, value))| (&self.bytes[start..name], &self.bytes[name..value]))
     }
@@ -282,7 +300,7 @@ impl Table {
     }
 
     fn block(&mut self, block: &[u8], length: usize, (number, size): (usize, usize), mut dropped: Option<&mut bool>) -> Result<Block, u32> {
-        let (mut fields, mut at, mut left) = (Block { bytes: Vec::with_capacity(256), ends: Vec::with_capacity(16) }, 0, number * size);
+        let (mut fields, mut at, mut left) = (Block::spare(), 0, number * size);
         let (mut seen, mut last) = ([false; 4], usize::MAX);
         let string = |at: &mut usize, to: &mut Vec<u8>| -> Result<(), u32> {
             let huff = block.get(*at).ok_or(if *at < length { AGAIN } else { FRAME_SIZE_ERROR })? & 0x80 != 0;
@@ -444,7 +462,7 @@ pub struct Answered { status: u16, block: Block }
 
 impl Answered {
     pub(crate) fn new(status: u16) -> Answered {
-        Answered { status, block: Block { bytes: Vec::with_capacity(256), ends: Vec::with_capacity(12) } }
+        Answered { status, block: Block::spare() }
     }
 
     pub(crate) fn add(&mut self, name: &str, value: &[&str]) {

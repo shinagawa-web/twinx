@@ -13,7 +13,7 @@ use tokio::sync::{Notify, mpsc};
 use twinx_engine::by_name::ByName;
 
 use crate::conf::Config;
-use crate::h2::{Ended, Fields, Part, unhuffman, write_integer, write_prefixed};
+use crate::h2::{Block, Ended, Part, unhuffman, write_integer, write_prefixed};
 use crate::http::{Busy, Origin};
 
 const DATA: u64 = 0;
@@ -721,10 +721,23 @@ fn goaway(next: u64) -> Vec<u8> {
     out
 }
 
+thread_local! {
+    static HEADS: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn small() -> Vec<u8> {
+    HEADS.with_borrow_mut(Vec::pop).unwrap_or_else(|| Vec::with_capacity(256))
+}
+
+fn recycle_small(mut buf: Vec<u8>) {
+    buf.clear();
+    HEADS.with_borrow_mut(|spare| if (256..=2048).contains(&buf.capacity()) && spare.len() < 64 { spare.push(buf) });
+}
+
 async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStream), addrs: crate::h2::Addrs, session: &Session, (connected, number): (Instant, u64)) {
     let conn = &session.conn;
     let sid = u64::from(recv.id());
-    let mut frames = Frames::default();
+    let mut frames = Frames { buf: small(), ..Frames::default() };
     let (number_of, size) = session.limits;
     let mut scan = Scan::new(&session.table, size, number_of * size, session.headers);
     let (block, over, skip) = loop {
@@ -757,21 +770,25 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
             None => return,
         }
     };
-    let fields = if skip { Vec::new() } else {
+    let fields = if skip { Block::default() } else {
         match session.fields(&block, sid, &mut recv).await {
             Ok(Some(fields)) => fields,
-            Ok(None) => Vec::new(),
+            Ok(None) => Block::default(),
             Err(code) => {
                 let _ = send.reset(code.into());
                 return session.cancel(sid);
             }
         }
     };
-    let ended = fields.is_empty() || frames.idle() && finished(&mut recv, &mut frames.buf).await;
-    let first = first_refusal(&fields, number_of * size, session.headers);
+    let length = block.len();
+    recycle_small(block);
+    let empty = fields.ends.is_empty();
+    let ended = empty || frames.idle() && finished(&mut recv, &mut frames.buf).await;
+    let first = first_refusal(fields.fields(), number_of * size, session.headers);
     let large = over || first == Some(Broken::Large);
-    let declared: Option<u64> = fields.iter().find(|f| f.0 == b"content-length").and_then(|f| std::str::from_utf8(&f.1).ok()?.parse().ok());
-    let head = if large || first.is_some() || fields.is_empty() { None } else { crate::h2::request(fields.into_iter(), ended, b"HTTP/3.0") };
+    let declared: Option<u64> = fields.fields().find(|f| f.0 == b"content-length").and_then(|f| std::str::from_utf8(f.1).ok()?.parse().ok());
+    let head = if large || first.is_some() || empty { None } else { crate::h2::request(fields.fields(), ended, b"HTTP/3.0") };
+    drop(fields);
     let (request, made, chunked) = head.map_or_else(|| (crate::h2::Asked::refused(), 0, false), |h| (h.asked, h.made, h.chunked));
     let (body, taker) = if ended { (None, None) } else { let (tx, rx) = mpsc::unbounded_channel(); (Some(tx), Some(rx)) };
     let turns = &Rc::new(Turns::default());
@@ -780,26 +797,26 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
         let turns = turns.clone();
         Box::new(move |r, timeout, _, _| { if r != crate::http::Reading::Discarded { turns.timing.set(Some(timeout)); turns.reading.ring(); } None }) as Box<dyn FnOnce(crate::http::Reading, std::time::Duration, usize, bool) -> Option<Box<dyn FnOnce()>>>
     };
-    let origin = |made, refuse| Origin { connected, number, made, length: block.len(), reading: (!ended).then(tell), held: Default::default(), refuse, expired: expired.clone(), fields: None };
+    let origin = |made, refuse| Origin { connected, number, made, length, reading: (!ended).then(tell), held: Default::default(), refuse, expired: expired.clone(), fields: None };
     let (taken, sent) = crate::h2::sending(0);
-    let telling = |at: u8| move |part| if turns.current.get() == at && !turns.answered.get() { turns.parts.borrow_mut().push_back(part); };
+    let telling = |at: u8| move |part| if turns.current.get() == at && !turns.answered.get() { turns.parts.borrow_mut().push(part); };
     let taken_part = || { turns.queued.set(turns.queued.get().saturating_sub(1)); turns.reading.ring(); };
-    let first = crate::h2::exchange(config.clone(), (request, encode), (taker, taken_part), addrs.clone(), origin(made, large.then_some(494)), telling(0), sent.clone());
+    let mut first = std::pin::pin!(Some(crate::h2::exchange(config.clone(), (request, encode), (taker, taken_part), addrs.clone(), origin(made, large.then_some(494)), telling(0), sent.clone())));
     let exchanging = async move {
         tokio::select! {
             biased;
             () = turns.exchanging.until(|| turns.wrong.get()), if !ended => {
+                first.set(None);
                 if turns.started.get() { telling(1)(Part { ended: Some(Ended::Cut), ..Part::default() }); } else {
-                    crate::h2::exchange(config, (crate::h2::Asked::refused(), encode), (None, || {}), addrs, origin(0, None), telling(1), sent).await;
+                    Box::pin(crate::h2::exchange(config, (crate::h2::Asked::refused(), encode), (None, || {}), addrs, origin(0, None), telling(1), sent)).await;
                 }
             }
-            () = first => {}
+            () = std::future::poll_fn(|cx| first.as_mut().as_pin_mut().map_or(Poll::Ready(()), |f| f.poll(cx))) => {}
         }
         turns.over.set(true);
     };
     let expired = expired.clone();
-    let reading = async move {
-        let Some(body) = body else { return };
+    let reading = move |body: mpsc::UnboundedSender<Vec<u8>>| async move {
         let refuse = || { turns.current.set(1); turns.wrong.set(true); turns.exchanging.ring(); };
         let (mut got, mut heard) = (0u64, Instant::now());
         loop {
@@ -842,18 +859,32 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
         if declared.is_some_and(|n| got < n) { return refuse() }
         if chunked { let _ = body.send(b"0\r\n\r\n".to_vec()); }
     };
+    let reading = async move { if let Some(body) = body { Box::pin(reading(body)).await } };
     let writing = async move {
         turns.write(send, taken).await;
         turns.answered.set(true);
-        turns.parts.borrow_mut().clear();
+        *turns.parts.borrow_mut() = Parts::default();
         turns.reading.ring();
     };
     tokio::join!(biased; exchanging, reading, writing);
 }
 
 #[derive(Default)]
+struct Parts { first: Option<Part>, rest: VecDeque<Part> }
+
+impl Parts {
+    fn push(&mut self, part: Part) {
+        if self.first.is_none() && self.rest.is_empty() { self.first = Some(part) } else { self.rest.push_back(part) }
+    }
+
+    fn pop(&mut self) -> Option<Part> {
+        self.first.take().or_else(|| self.rest.pop_front())
+    }
+}
+
+#[derive(Default)]
 struct Turns {
-    parts: RefCell<VecDeque<Part>>,
+    parts: RefCell<Parts>,
     over: Cell<bool>,
     reset: Cell<Option<u32>>,
     wrong: Cell<bool>,
@@ -874,7 +905,7 @@ impl Turns {
         loop {
             let next = std::future::poll_fn(|cx| {
                 if let Some(code) = self.reset.take() { return Poll::Ready(Next::Reset(code)) }
-                if let Some(part) = self.parts.borrow_mut().pop_front() { return Poll::Ready(Next::Part(part)) }
+                if let Some(part) = self.parts.borrow_mut().pop() { return Poll::Ready(Next::Part(part)) }
                 if self.over.get() { return Poll::Ready(Next::Over) }
                 stopped.as_mut().poll(cx).map(|_| Next::Over)
             }).await;
@@ -885,9 +916,13 @@ impl Turns {
             };
             self.started.set(true);
             let len = part.data.len();
-            let mut out = Vec::with_capacity(len + part.head.as_ref().map_or(0, |h| h.0.len()) + 32);
+            let room = part.hints.iter().chain(part.head.as_ref().map(|h| &h.0)).map(Vec::len).chain((len > 0).then_some(len)).map(framed).sum();
+            let mut out = Vec::with_capacity(room);
             part.hints.iter().for_each(|hint| frame(&mut out, HEADERS, hint));
-            if let Some((block, _)) = &part.head { frame(&mut out, HEADERS, block); }
+            if let Some((block, _)) = part.head {
+                frame(&mut out, HEADERS, &block);
+                recycle_small(block);
+            }
             if len > 0 { frame(&mut out, DATA, &part.data); }
             if let Some(Ended::Whole(trailers)) = part.ended.as_ref().filter(|e| matches!(e, Ended::Whole(t) if !t.is_empty())) {
                 let mut block = vec![0, 0];
@@ -896,8 +931,7 @@ impl Turns {
             }
             let ended = part.ended;
             drop(part.data);
-            if send.write_all(&out).await.is_err() { return }
-            drop(out);
+            if !out.is_empty() && send.write_chunk(out.into()).await.is_err() { return }
             match ended {
                 Some(Ended::Whole(_)) => { let _ = send.finish(); return }
                 Some(Ended::Cut) => { let _ = send.reset(INTERNAL_ERROR.into()); return }
@@ -922,7 +956,7 @@ async fn finished(recv: &mut RecvStream, buf: &mut Vec<u8>) -> bool {
 #[derive(Debug, PartialEq)]
 enum Broken { Reset, Bad, Field(u32), Large, Blocked(u64), Invalid }
 
-fn first_refusal(fields: &[(Vec<u8>, Vec<u8>)], mut left: usize, mut headers: usize) -> Option<Broken> {
+fn first_refusal<'a>(fields: impl Iterator<Item = (&'a [u8], &'a [u8])>, mut left: usize, mut headers: usize) -> Option<Broken> {
     for (name, value) in fields {
         let Some(rest) = left.checked_sub(name.len() + value.len()) else { return Some(Broken::Large) };
         left = rest;
@@ -957,14 +991,17 @@ impl<'a> Scan<'a> {
             }
         };
         if required > table.inserted() { return Err(Broken::Blocked(required)) }
+        let mut read = Block::default();
         loop {
             let mut at = self.at;
-            match line(payload, &mut at, self.limit, &table, base) {
-                Ok((name, value)) => {
+            (read.bytes.clear(), read.ends.clear());
+            match line(payload, &mut at, self.limit, &table, base, &mut read) {
+                Ok(()) => {
+                    let (name, value) = read.fields().next().unwrap_or_default();
                     self.at = at;
                     self.left = self.left.checked_sub(name.len() + value.len()).ok_or(Broken::Large)?;
-                    if crate::h2::refused(&name, &value) { return Err(Broken::Invalid) }
-                    if header(&name) { self.headers = self.headers.checked_sub(1).ok_or(Broken::Large)? }
+                    if crate::h2::refused(name, value) { return Err(Broken::Invalid) }
+                    if header(name) { self.headers = self.headers.checked_sub(1).ok_or(Broken::Large)? }
                 }
                 Err(Short::More) => return Ok(()),
                 Err(Short::Bad(code)) => return Err(Broken::Field(code)),
@@ -973,26 +1010,35 @@ impl<'a> Scan<'a> {
     }
 }
 
-fn line(buf: &[u8], at: &mut usize, limit: usize, table: &Table, base: u64) -> Result<(Vec<u8>, Vec<u8>), Short> {
-    let fixed = |index: u64| STATIC.get(usize::try_from(index).unwrap_or(usize::MAX)).map(|(n, v)| (n.as_bytes().to_vec(), v.as_bytes().to_vec())).ok_or(Short::Bad(DECOMPRESSION_FAILED));
-    let field = |index: Option<u64>| index.and_then(|i| table.get(i)).cloned().ok_or(Short::Bad(DECOMPRESSION_FAILED));
+fn line(buf: &[u8], at: &mut usize, limit: usize, table: &Table, base: u64, to: &mut Block) -> Result<(), Short> {
+    let fixed = |index: u64| STATIC.get(usize::try_from(index).unwrap_or(usize::MAX)).map(|(n, v)| (n.as_bytes(), v.as_bytes())).ok_or(Short::Bad(DECOMPRESSION_FAILED));
+    let field = |index: Option<u64>| index.and_then(|i| table.get(i)).map(|(n, v)| (&n[..], &v[..])).ok_or(Short::Bad(DECOMPRESSION_FAILED));
     let before = |index: u64| base.checked_sub(index).and_then(|i| i.checked_sub(1));
     let first = *buf.get(*at).ok_or(Short::More)?;
-    if first & 0x80 != 0 {
+    let (known, whole) = if first & 0x80 != 0 {
         let index = prefixed(buf, at, 6)?;
-        return if first & 0x40 != 0 { fixed(index) } else { field(before(index)) };
-    }
-    let name = if first & 0x40 != 0 {
+        (Some(if first & 0x40 != 0 { fixed(index)? } else { field(before(index))? }), true)
+    } else if first & 0x40 != 0 {
         let index = prefixed(buf, at, 4)?;
-        if first & 0x10 != 0 { fixed(index)?.0 } else { field(before(index))?.0 }
+        (Some(if first & 0x10 != 0 { fixed(index)? } else { field(before(index))? }), false)
     } else if first & 0x20 != 0 {
-        string(buf, at, 3, limit)?
+        (None, false)
     } else if first & 0x10 != 0 {
-        return field(base.checked_add(prefixed(buf, at, 4)?));
+        (Some(field(base.checked_add(prefixed(buf, at, 4)?))?), true)
     } else {
-        field(base.checked_add(prefixed(buf, at, 3)?))?.0
+        (Some(field(base.checked_add(prefixed(buf, at, 3)?))?), false)
     };
-    Ok((name, string(buf, at, 7, limit)?))
+    match known {
+        Some((name, _)) => to.bytes.extend_from_slice(name),
+        None => string(buf, at, 3, limit, &mut to.bytes)?,
+    }
+    let named = to.bytes.len();
+    match known {
+        Some((_, value)) if whole => to.bytes.extend_from_slice(value),
+        _ => string(buf, at, 7, limit, &mut to.bytes)?,
+    }
+    to.ends.push((named, to.bytes.len()));
+    Ok(())
 }
 
 fn header(name: &[u8]) -> bool {
@@ -1012,7 +1058,7 @@ impl Frames {
             if self.buf.is_empty() { return None }
             let piece = usize::try_from(self.data).unwrap_or(usize::MAX).min(self.buf.len());
             self.data -= piece as u64;
-            return Some(Ok((DATA, self.buf.drain(..piece).collect())));
+            return Some(Ok((DATA, self.cut(piece))));
         }
         let mut at = 0;
         let (kind, len) = read_varint(&self.buf, &mut at).zip(read_varint(&self.buf, &mut at))?;
@@ -1024,12 +1070,16 @@ impl Frames {
         let len = usize::try_from(len).ok()?;
         if self.buf.len() >= at + len {
             self.buf.drain(..at);
-            return Some(Ok((kind, self.buf.drain(..len).collect())));
+            return Some(Ok((kind, self.cut(len))));
         }
         if let Some(scan) = scan.as_deref_mut() && let Err(broken) = scan.check(&self.buf[at..]) {
             return Some(Err(broken));
         }
         None
+    }
+
+    fn cut(&mut self, len: usize) -> Vec<u8> {
+        if len == self.buf.len() { std::mem::take(&mut self.buf) } else { self.buf.drain(..len).collect() }
     }
 
     fn idle(&self) -> bool {
@@ -1068,6 +1118,10 @@ fn varint(out: &mut Vec<u8>, v: u64) {
         16384..1_073_741_824 => out.extend_from_slice(&(v as u32 | 0x8000_0000).to_be_bytes()),
         _ => out.extend_from_slice(&(v | 0xc000_0000_0000_0000).to_be_bytes()),
     }
+}
+
+fn framed(len: usize) -> usize {
+    1 + len + match len { 0..64 => 1, 64..16384 => 2, 16384..1_073_741_824 => 4, _ => 8 }
 }
 
 fn frame(out: &mut Vec<u8>, kind: u64, payload: &[u8]) {
@@ -1127,6 +1181,10 @@ impl Session {
 
     async fn wait(&self, required: u64, recv: &mut RecvStream) -> Result<bool, u32> {
         if required <= self.table.borrow().inserted() { return Ok(true) }
+        Box::pin(self.grown(required, recv)).await
+    }
+
+    async fn grown(&self, required: u64, recv: &mut RecvStream) -> Result<bool, u32> {
         if self.blocked.get() == MAX_BLOCKED_STREAMS {
             self.conn.close(DECOMPRESSION_FAILED.into(), b"too many blocked streams");
             return Err(DECOMPRESSION_FAILED);
@@ -1147,7 +1205,7 @@ impl Session {
         waited
     }
 
-    async fn fields(&self, block: &[u8], sid: u64, recv: &mut RecvStream) -> Result<Option<Fields>, u32> {
+    async fn fields(&self, block: &[u8], sid: u64, recv: &mut RecvStream) -> Result<Option<Block>, u32> {
         let (required, base, at) = self.table.borrow().prefix(block)?;
         if !self.wait(required, recv).await? { return Ok(None) }
         let fields = self.table.borrow().fields(block, at, base, self.limits.1)?;
@@ -1228,11 +1286,11 @@ impl Table {
             } else {
                 self.relative(index)?.0.clone()
             };
-            let value = string(buf, at, 7, limit)?;
+            let value = owned(buf, at, 7, limit)?;
             self.insert(name, value)
         } else if first & 0x40 != 0 {
-            let name = string(buf, at, 5, limit)?;
-            let value = string(buf, at, 7, limit)?;
+            let name = owned(buf, at, 5, limit)?;
+            let value = owned(buf, at, 7, limit)?;
             self.insert(name, value)
         } else if first & 0x20 != 0 {
             let capacity = usize::try_from(prefixed(buf, at, 5)?).unwrap_or(usize::MAX);
@@ -1271,30 +1329,10 @@ impl Table {
         (required != 0).then_some(required)
     }
 
-    fn fields(&self, block: &[u8], mut at: usize, base: u64, limit: usize) -> Result<Fields, u32> {
-        let failed = |short: Short| match short { Short::Bad(code) => code, Short::More => DECOMPRESSION_FAILED };
-        let field = |index: Option<u64>| index.and_then(|i| self.get(i)).cloned().ok_or(DECOMPRESSION_FAILED);
-        let fixed = |index: u64| STATIC.get(usize::try_from(index).unwrap_or(usize::MAX)).map(|(n, v)| (n.as_bytes().to_vec(), v.as_bytes().to_vec())).ok_or(DECOMPRESSION_FAILED);
-        let mut fields = Vec::new();
+    fn fields(&self, block: &[u8], mut at: usize, base: u64, limit: usize) -> Result<Block, u32> {
+        let mut fields = Block::spare();
         while at < block.len() {
-            let first = block[at];
-            let pair = if first & 0x80 != 0 {
-                let index = prefixed(block, &mut at, 6).map_err(failed)?;
-                if first & 0x40 != 0 { fixed(index)? } else { field(base.checked_sub(index + 1))? }
-            } else if first & 0x40 != 0 {
-                let index = prefixed(block, &mut at, 4).map_err(failed)?;
-                let name = if first & 0x10 != 0 { fixed(index)?.0 } else { field(base.checked_sub(index + 1))?.0 };
-                (name, string(block, &mut at, 7, limit).map_err(failed)?)
-            } else if first & 0x20 != 0 {
-                let name = string(block, &mut at, 3, limit).map_err(failed)?;
-                (name, string(block, &mut at, 7, limit).map_err(failed)?)
-            } else if first & 0x10 != 0 {
-                field(base.checked_add(prefixed(block, &mut at, 4).map_err(failed)?))?
-            } else {
-                let name = field(base.checked_add(prefixed(block, &mut at, 3).map_err(failed)?))?.0;
-                (name, string(block, &mut at, 7, limit).map_err(failed)?)
-            };
-            fields.push(pair);
+            line(block, &mut at, limit, self, base, &mut fields).map_err(|short| match short { Short::Bad(code) => code, Short::More => DECOMPRESSION_FAILED })?;
         }
         Ok(fields)
     }
@@ -1314,20 +1352,26 @@ fn prefixed(buf: &[u8], at: &mut usize, bits: u8) -> Result<u64, Short> {
     Err(Short::Bad(DECOMPRESSION_FAILED))
 }
 
-fn string(buf: &[u8], at: &mut usize, bits: u8, limit: usize) -> Result<Vec<u8>, Short> {
+fn string(buf: &[u8], at: &mut usize, bits: u8, limit: usize, out: &mut Vec<u8>) -> Result<(), Short> {
     let huffman = *buf.get(*at).ok_or(Short::More)? & 1 << bits != 0;
     let len = usize::try_from(prefixed(buf, at, bits)?).unwrap_or(usize::MAX);
     if len > limit { return Err(Short::Bad(EXCESSIVE_LOAD)) }
     let raw = buf.get(*at..*at + len).ok_or(Short::More)?;
     *at += len;
-    let mut out = Vec::with_capacity(len);
-    if !huffman { out.extend_from_slice(raw) } else if !unhuffman(raw, &mut out) { return Err(Short::Bad(INTERNAL_ERROR)) }
+    if !huffman { out.extend_from_slice(raw) } else if !unhuffman(raw, out) { return Err(Short::Bad(INTERNAL_ERROR)) }
+    Ok(())
+}
+
+fn owned(buf: &[u8], at: &mut usize, bits: u8, limit: usize) -> Result<Vec<u8>, Short> {
+    let mut out = Vec::new();
+    string(buf, at, bits, limit, &mut out)?;
     Ok(out)
 }
 
 fn encode(status: u16, headers: &[(&[u8], &[u8])]) -> Vec<u8> {
-    let mut out = vec![0, 0, 0x5f, 0x09, 0x03];
-    out.extend_from_slice(format!("{status:03}").as_bytes());
+    let mut out = small();
+    out.extend_from_slice(&[0, 0, 0x5f, 0x09, 0x03]);
+    out.extend_from_slice(&[100, 10, 1].map(|d| b'0' + (status / d % 10) as u8));
     headers.iter().for_each(|(n, v)| literal(&mut out, n, v));
     out
 }
@@ -1340,6 +1384,7 @@ fn literal(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::h2::Fields;
 
     #[test]
     fn server_ids_are_20_bytes_and_start_with_the_socket_cookie() {
@@ -2014,6 +2059,46 @@ mod tests {
     }
 
     #[test]
+    fn requests_of_one_connection_share_nothing_but_their_buffers() {
+        let dir = std::env::temp_dir().join(format!("twinx-h3-buffers-{}", std::process::id()));
+        let long = "v".repeat(3000);
+        let cases = [("/a", "one", ""), ("/bb", "", "x"), ("/c", &long, "third"), ("/d", "4", &long), ("/eee", "", "")];
+        over_quic(configured(&dir, "location / { add_header X-U $uri; add_header X-A $http_x_a; return 200 $http_x_b$request_method; }"), |conn| async move {
+            for (path, a, b) in cases.into_iter().chain(cases) {
+                let (mut send, mut recv) = conn.open_bi().await.unwrap();
+                let named = [("x-a", a), ("x-b", b)];
+                send.write_all(&head(path, &named)).await.unwrap();
+                send.finish().unwrap();
+                let mut frames = Frames::default();
+                let Some(Ok((HEADERS, block))) = read_checked(&mut recv, &mut frames, None, true).await else { panic!("no head") };
+                let fields = decode(&Table::default(), &block).unwrap();
+                let value = |name: &str| fields.iter().find(|f| f.0 == name.as_bytes()).map(|f| String::from_utf8(f.1.clone()).unwrap());
+                assert_eq!((value(":status").as_deref(), value("x-u").as_deref(), value("x-a").as_deref()), (Some("200"), Some(path), Some(a).filter(|a| !a.is_empty())));
+                let mut body = Vec::new();
+                while let Some(Ok((DATA, data))) = read_frame(&mut recv, &mut frames).await { body.extend(data); }
+                assert_eq!(body, format!("{b}GET").into_bytes());
+            }
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parts_are_taken_in_the_order_they_came() {
+        let part = |n: u8| Part { data: vec![n], ..Part::default() };
+        let mut parts = Parts::default();
+        parts.push(part(1));
+        parts.push(part(2));
+        assert_eq!(parts.pop(), Some(part(1)));
+        parts.push(part(3));
+        assert_eq!([parts.pop(), parts.pop(), parts.pop()], [Some(part(2)), Some(part(3)), None]);
+        for len in [0, 63, 64, 16383, 16384] {
+            let mut out = Vec::new();
+            frame(&mut out, HEADERS, &vec![0; len]);
+            assert_eq!(out.len(), framed(len));
+        }
+    }
+
+    #[test]
     fn varints() {
         for v in [0, 63, 64, 16383, 16384, 1 << 30, (1 << 62) - 1] {
             let mut out = Vec::new();
@@ -2028,7 +2113,7 @@ mod tests {
 
     fn decode(table: &Table, block: &[u8]) -> Result<Fields, u32> {
         let (_, base, at) = table.prefix(block)?;
-        table.fields(block, at, base, 8192)
+        table.fields(block, at, base, 8192).map(|b| b.fields().map(|(n, v)| (n.to_vec(), v.to_vec())).collect())
     }
 
     fn texts(fields: &Fields) -> Vec<String> {
@@ -2069,8 +2154,8 @@ mod tests {
         let invalid = [0x00, 0x00, 0xd1, 0x23, b'x', b'-', b'A', 0x01, b'b', 0x23, b'x', b'-', b'a', 0x7f, 0x00];
         assert_eq!(Scan::new(&empty, 512, 14, usize::MAX).check(&invalid), Err(Broken::Invalid));
         assert_eq!(Scan::new(&empty, 512, 13, usize::MAX).check(&invalid), Err(Broken::Large));
-        assert_eq!(first_refusal(&[(b"x-A".to_vec(), b"b".to_vec()), (b"x-a".to_vec(), vec![b'v'; 600])], 512, usize::MAX), Some(Broken::Invalid));
-        assert_eq!(first_refusal(&[(b"x-a".to_vec(), vec![b'v'; 600]), (b"x-A".to_vec(), b"b".to_vec())], 512, usize::MAX), Some(Broken::Large));
+        assert_eq!(first_refusal([(&b"x-A"[..], &b"b"[..]), (b"x-a", &[b'v'; 600])].into_iter(), 512, usize::MAX), Some(Broken::Invalid));
+        assert_eq!(first_refusal([(&b"x-a"[..], &[b'v'; 600][..]), (b"x-A", b"b")].into_iter(), 512, usize::MAX), Some(Broken::Large));
         let answer = encode(103, &[(b"Link", b"</a>")]);
         assert_eq!(decode(&table, &answer).unwrap(), [(b":status".to_vec(), b"103".to_vec()), (b"link".to_vec(), b"</a>".to_vec())]);
         let long = encode(200, &[(b"x-a-long-name", &[b'v'; 200])]);
