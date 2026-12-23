@@ -195,6 +195,21 @@ def stand_out(scenarios):
     return ["Measure", "worst", "best"], rows
 
 
+def workers_rows(scenarios, names, called):
+    """A row for each server of each scenario with workers, beside the one that is the same on 1 CPU, if any."""
+    rows = []
+    for s in (s for s in scenarios if s.get("workers", 1) > 1):
+        alone = next((a for a in scenarios if a.get("scales_to") == s["name"]), None)
+        for n in names:
+            two, one = median(s, n), median(alone, n) if alone else {}
+            times = f"{two['rps'] / one['rps']:.2f}×" if one.get("rps") and two.get("rps") is not None else "–"
+            cpu, busiest = two.get("cpu_percent"), two.get("busiest_worker_percent")
+            rows.append([s["name"], called[n], fmt(one.get("rps")), fmt(two.get("rps")), times,
+                         f"{fmt(cpu)}% of {s['workers'] * 100}%" if cpu is not None else "–",
+                         f"{fmt(busiest, 1)}%" if busiest is not None else "–"])
+    return rows
+
+
 def table(header, rows):
     lines = [header, ["---"] * len(header), *rows]
     return "".join("| " + " | ".join(r) + " |\n" for r in lines) + "\n"
@@ -331,6 +346,13 @@ def main(path, limit=None, noise_path=None):
         put("Of requests beside another load, or of the first byte on a connection of its own. " + P99_NOTE + "\n")
         put_table(["Scenario", "p50 ms", "p99 ms, uncorrected", "p99 ms, corrected", "longest ms"],
                   [[s["name"], pair(s, "p50_ms", 2), p99(s, False), p99(s, True), pair(s, "max_ms", 2)] for s in latency])
+
+    workers = workers_rows(now["scenarios"], measured, called)
+    if workers:
+        part("Workers")
+        put("What a second CPU and a second worker give, where the scenario is measured with one of each too, with the load on "
+            "the same number of CPUs; and the busiest worker's share of the CPU time of all of them, 50% being an even split for 2.\n")
+        put_table(["Scenario", "server", "rps on 1 CPU", "rps on 2 CPUs", "times as many", "CPU used on 2", "busiest worker"], workers)
 
     for group in dict.fromkeys(s.get("group") or "scenarios" for s in now["scenarios"]):
         part(f"Group {group}")

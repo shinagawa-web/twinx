@@ -139,9 +139,10 @@ http {{
 """
 
 
-def cpus(mine, workers=1):
-    """A CPU for each worker of the servers, the others of mine for the load."""
-    return mine[:workers], mine[workers:] or mine
+def cpus(mine, workers=1, load=None):
+    """A CPU for each worker of the servers, the others of mine, or the last load of them, for the load."""
+    others = mine[workers:] or mine
+    return mine[:workers], others[-load:] if load else others
 
 
 def pin_all(cpu):
@@ -333,6 +334,17 @@ class Server:
                 pass
         return rss, threads, (user, system)
 
+    def worker_ticks(self):
+        """The CPU ticks of each worker, by its PID."""
+        ticks = {}
+        for pid in self.children():
+            try:
+                fields = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
+                ticks[pid] = int(fields[11]) + int(fields[12])
+            except (OSError, IndexError, ValueError):
+                pass
+        return ticks
+
     def new_panics(self):
         try:
             lines = open(self.stderr, errors="replace").read().splitlines()
@@ -402,6 +414,13 @@ def listen_backlog(port):
     return int(out[2]) if len(out) > 2 else None
 
 
+def worker_shares(before, after):
+    """The CPU seconds each worker took between two worker_ticks, the busiest first, and its share of them all."""
+    took = sorted((max(0, ticks - before.get(pid, 0)) for pid, ticks in after.items()), reverse=True)
+    return {"worker_cpu_seconds": [round(t / TICK, 2) for t in took],
+            "busiest_worker_percent": round(took[0] / sum(took) * 100, 1) if sum(took) else None}
+
+
 class Sampler:
     """Peak memory, threads and socket queues of a server while something runs,
     and the CPU time and TCP counters it took."""
@@ -413,6 +432,7 @@ class Sampler:
 
     def __enter__(self):
         _, _, self.ticks0 = self.server.usage()
+        self.workers0 = self.server.worker_ticks() if len(self.server.cpu) > 1 else None
         self.counters0, self.started = tcp_counters(), time.monotonic()
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
@@ -433,12 +453,15 @@ class Sampler:
         self.stop_event.set()
         self.thread.join()
         _, _, ticks1 = self.server.usage()
+        workers1 = self.server.worker_ticks() if self.workers0 is not None else None
         seconds = time.monotonic() - self.started
         user, system = (max(0, b - a) / TICK for a, b in zip(self.ticks0, ticks1))
         self.cpu = {"cpu_seconds": round(user + system, 2), "user_seconds": round(user, 2),
                     "system_seconds": round(system, 2),
                     # Of one CPU: the servers are pinned to len(server_cpus) CPUs.
                     "cpu_percent": round((user + system) / seconds * 100, 1)}
+        if workers1 is not None:
+            self.cpu.update(worker_shares(self.workers0, workers1))
         counters1 = tcp_counters()
         self.counters = {k: counters1[k] - self.counters0[k] for k in counters1
                          if counters1[k] is not None and self.counters0[k] is not None}
@@ -981,7 +1004,7 @@ def main():
     profiles = f"{os.path.dirname(os.path.abspath(args.out))}/profile"
     scenarios = []
     for q in wanted:
-        server_cpu, load_cpu = cpus(mine, q.get("workers", 1))
+        server_cpu, load_cpu = cpus(mine, q.get("workers", 1), q.get("load_cpus"))
         pin_all(load_cpu)
         with open(f"{WORK}/body", "wb") as f:
             f.write(q.get("body", "p" * POST_SIZE).encode())

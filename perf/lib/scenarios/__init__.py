@@ -49,6 +49,8 @@ backend   a program of perf/lib and its arguments, started for the scenarios tha
           prints "ready" once it listens. Its ports must be in reserved_ports of perf/run.sh, or an
           outgoing connection can take them.
 workers   worker_processes of the servers, and the CPUs they get, when not 1; the load gets the others.
+load_cpus how many of the other CPUs the load and the upstreams get, the last ones, when not all.
+scales_to the name of the scenario that is the same but for the servers' CPUs, to compare it with.
 host      in the URL and SNI, when not 127.0.0.1.
 """
 
