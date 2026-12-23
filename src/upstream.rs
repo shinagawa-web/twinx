@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::mem::MaybeUninit;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -138,6 +138,7 @@ impl Idle {
 struct Cache {
     idle: VecDeque<Idle>,
     waker: Option<Waker>,
+    crowded: Option<Instant>,
 }
 
 impl Drop for Cache {
@@ -200,6 +201,7 @@ pub struct Upstream {
     state: Mutex<Vec<State>>,
     zone: OnceLock<Zone>,
     cache: Mutex<Cache>,
+    out: AtomicUsize,
 }
 
 type Found = (SocketAddr, i64, bool);
@@ -244,7 +246,7 @@ impl Upstream {
     pub fn new(peers: Vec<Peer>) -> Upstream {
         let state = peers.iter().map(|p| State { effective: p.weight, ..State::default() }).collect();
         let addrs = peers.iter().map(|p| p.addr.to_string().into()).collect();
-        Upstream { addrs, name: String::new(), sticky_route: Vec::new(), sticky_cookie: None, sticky_learn: None, peers, keepalive: None, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, memory: OnceLock::new(), resolved: RwLock::default(), state: Mutex::new(state), zone: OnceLock::new(), cache: Mutex::default() }
+        Upstream { addrs, name: String::new(), sticky_route: Vec::new(), sticky_cookie: None, sticky_learn: None, peers, keepalive: None, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, memory: OnceLock::new(), resolved: RwLock::default(), out: AtomicUsize::new(0), state: Mutex::new(state), zone: OnceLock::new(), cache: Mutex::default() }
     }
 
     pub fn addr_text(&self, i: usize) -> &str {
@@ -546,6 +548,7 @@ impl Upstream {
     }
 
     pub fn held(self: &Arc<Self>, i: usize) -> Held {
+        self.out.fetch_add(1, Ordering::Relaxed);
         Held(self.clone(), i, None)
     }
 
@@ -583,11 +586,20 @@ impl Upstream {
         }
     }
 
-    pub async fn take_in_turn(&self, addr: &Addr, tag: usize, h2: bool) -> Option<Conn> {
+    pub async fn take_in_turn(&self, addr: &Addr, tag: usize, h2: bool, waited: &mut bool) -> Option<Conn> {
         let taken = self.take_for(addr, tag, h2);
-        if taken.is_some() || h2 || self.keepalive.is_none() || self.cache.lock().unwrap().waker.is_none() { return taken }
+        if taken.is_some() || h2 || *waited || !self.crowded() { return taken }
+        *waited = true;
+        let waiting = Waiting::new(&self.out);
         tokio::task::yield_now().await;
+        drop(waiting);
         self.take_for(addr, tag, h2)
+    }
+
+    fn crowded(&self) -> bool {
+        let Some(keepalive) = &self.keepalive else { return false };
+        self.out.load(Ordering::Relaxed) as u64 > keepalive.max
+            && self.cache.lock().unwrap().crowded.is_some_and(|at| crate::clock::since(at) < CROWDED)
     }
 
     pub fn put(self: &Arc<Self>, mut conn: Conn, addr: Addr, tag: usize) {
@@ -597,7 +609,10 @@ impl Upstream {
         if CLOSING.get() || !conn.stream.drained() { return }
         let mut cache = self.cache.lock().unwrap();
         if cache.waker.as_ref().is_some_and(|w| !conn.register(w)) { return }
-        if cache.idle.len() as u64 >= keepalive.max { cache.idle.pop_back(); }
+        if cache.idle.len() as u64 >= keepalive.max {
+            cache.idle.pop_back();
+            cache.crowded = Some(now);
+        }
         cache.idle.push_front(Idle { conn, addr, tag, until: now.checked_add(keepalive.timeout.saturating_add(Duration::from_millis(1))) });
         if cache.waker.is_some() { return }
         cache.waker = Some(Waker::noop().clone());
@@ -615,11 +630,29 @@ impl Upstream {
     }
 }
 
+const CROWDED: Duration = Duration::from_secs(1);
+
+struct Waiting<'a>(&'a AtomicUsize);
+
+impl Waiting<'_> {
+    fn new(out: &AtomicUsize) -> Waiting<'_> {
+        out.fetch_sub(1, Ordering::Relaxed);
+        Waiting(out)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 #[derive(Debug)]
 pub struct Held(Arc<Upstream>, usize, Option<(String, bool, String)>);
 
 impl Drop for Held {
     fn drop(&mut self) {
+        self.0.out.fetch_sub(1, Ordering::Relaxed);
         if !self.0.uncounted() { self.0.lock()[self.1].conns -= 1; }
         if let (Some(l), Some((id, create, sid))) = (&self.0.sticky_learn, self.2.take()) { l.learn(&id, create, &sid) }
     }
@@ -1179,19 +1212,44 @@ mod tests {
         })).join().unwrap();
     }
 
+    fn waits(u: &Upstream, addr: SocketAddr, waited: &mut bool) -> bool {
+        std::pin::pin!(u.take_in_turn(&addr.into(), 0, false, waited)).poll(&mut Context::from_waker(Waker::noop())).is_pending()
+    }
+
     #[test]
-    fn a_connection_given_back_in_the_same_turn_is_taken() {
+    fn after_a_full_pool_closed_one_a_request_takes_what_the_same_turn_gives_back() {
         block_on(async {
             let (l, addr) = server();
             let u = keeping(Keepalive { max: 1, ..Keepalive::default() });
-            assert!(std::pin::pin!(u.take_in_turn(&addr.into(), 0, false)).poll(&mut Context::from_waker(Waker::noop())).is_ready());
-            let ((one, _a, one_port), (two, _b, two_port)) = (open(&l).await, open(&l).await);
+            let ((one, _a, _), (two, _b, _), (three, _c, three_port)) = (open(&l).await, open(&l).await, open(&l).await);
             u.put(one, addr.into(), 0);
-            assert_eq!(port(&u.take_in_turn(&addr.into(), 0, false).await), Some(one_port));
-            let (other, mut two) = (u.clone(), Some(two));
-            crate::clock::spawn_local(async move { other.put(two.take().unwrap(), addr.into(), 0) });
-            assert_eq!(port(&u.take_in_turn(&addr.into(), 0, false).await), Some(two_port));
-            assert!(u.take_in_turn(&addr.into(), 0, false).await.is_none());
+            u.put(two, addr.into(), 0);
+            assert!(u.take(&addr, 0).is_some());
+            let (_mine, others) = (u.held(0), u.held(0));
+            let (other, mut three, mut waited) = (u.clone(), Some(three), false);
+            crate::clock::spawn_local(async move { other.put(three.take().unwrap(), addr.into(), 0) });
+            assert_eq!(port(&u.take_in_turn(&addr.into(), 0, false, &mut waited).await), Some(three_port));
+            assert!(waited && !waits(&u, addr, &mut waited));
+            assert!(waits(&u, addr, &mut false));
+            assert_eq!(u.out.load(Ordering::Relaxed), 2);
+            drop(others);
+            assert!(!waits(&u, addr, &mut false));
+        });
+    }
+
+    #[test]
+    fn a_request_connects_at_once_when_no_full_pool_closed_one_lately() {
+        block_on(async {
+            let (l, addr) = server();
+            let u = keeping(Keepalive { max: 1, ..Keepalive::default() });
+            let _held = [u.held(0), u.held(0), u.held(0)];
+            assert!(!waits(&u, addr, &mut false));
+            let (one, _a, _) = open(&l).await;
+            u.put(one, addr.into(), 0);
+            assert!(u.take(&addr, 0).is_some());
+            assert!(!waits(&u, addr, &mut false));
+            u.cache.lock().unwrap().crowded = crate::clock::tick_instant().checked_sub(CROWDED);
+            assert!(!waits(&u, addr, &mut false));
         });
     }
 

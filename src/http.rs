@@ -5451,7 +5451,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let tag = level as *const Level as usize;
     if let Some(e) = up.missing_points() { log_at(level, r, "emerg", &e, ""); return special(500) }
     let mut hashed = up.hashed(r.peer.get().ip(), &r.headers, |k| k.render(r, &sent));
-    let mut last = None;
+    let (mut last, mut waited) = (None, false);
     let scheme = match (level.scgi, level.uwsgi, level.grpc) {
         (true, ..) => "scgi",
         (_, true, _) => if p.ssl { "suwsgi" } else { "uwsgi" },
@@ -5471,7 +5471,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         let (addr, mut held) = (up.peers[i].addr.clone(), Some(up.held(i)));
         last = Some(i);
         listed(&mut addrs, up.addr_text(i));
-        let taken = up.take_in_turn(&addr, tag, level.proxy_h2).await;
+        let taken = up.take_in_turn(&addr, tag, level.proxy_h2, &mut waited).await;
         let cached = taken.is_some();
         let socket = bind.filter(|_| taken.is_none()).and_then(|b| if let Addr::Inet(a) = &addr { Some(bound(a, b)) } else { None });
         if socket.as_ref().is_some_and(Option::is_none) { return special(500); }
