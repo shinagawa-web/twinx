@@ -140,14 +140,18 @@ pub struct Files {
 }
 
 impl Files {
-    fn fastcgi_split(&self, r: &Request) -> (String, String) {
-        let (mut script, path_info) = match self.fastcgi_split.as_ref().map_or(Ok(None), |re| re.captures(&r.uri, &Default::default())) {
-            Ok(Some(c)) if c.count() >= 3 => (c.get(1).into_owned(), c.get(2).into_owned()),
-            Err(failed) => { regex_failed(r, &failed); return Default::default() }
-            _ => (r.uri.clone(), String::new()),
-        };
-        if script.ends_with('/') && let Some(index) = &self.fastcgi_index { script += index; }
-        (script, path_info)
+    pub fn fastcgi_split<T>(&self, r: &Request, with: impl FnOnce(&str, &str, &str) -> T) -> T {
+        let index = |script: &str| self.fastcgi_index.as_deref().filter(|_| script.ends_with('/')).unwrap_or_default();
+        match self.fastcgi_split.as_ref().map_or(Ok(None), |re| re.captures(&r.uri, &Default::default())) {
+            Ok(Some(c)) if c.count() >= 3 => { let script = c.get(1); with(&script, index(&script), &c.get(2)) }
+            Err(failed) => { regex_failed(r, &failed); with("", "", "") }
+            _ => with(&r.uri, index(&r.uri), ""),
+        }
+    }
+
+    pub fn fixed_root(&self) -> Option<&str> {
+        let (base, vars) = self.alias.as_ref().map_or((&self.root, &self.root_vars), |alias| (alias, &self.alias_vars));
+        base.to_str().filter(|_| vars.is_none())
     }
 
     fn root(&self, r: &Request, s: &Sent) -> String {
@@ -155,11 +159,15 @@ impl Files {
         vars.as_ref().map_or_else(|| base.display().to_string(), |t| twinx_engine::try_files::full(base, t, t.render(r, s)))
     }
 
+    pub fn below_root<'a>(&self, r: &'a Request) -> Option<&'a str> {
+        if self.alias.is_none() { return Some(&r.uri) }
+        if r.rewritten() { return None }
+        Some(self.alias_len.and_then(|n| r.uri.get(n..)).unwrap_or_default())
+    }
+
     fn filename(&self, r: &Request, s: &Sent) -> Option<String> {
-        if self.alias.is_some() && r.rewritten() { return None }
-        let whole = self.alias_len.is_none();
-        let rest = if self.alias.is_none() { &r.uri[..] } else if whole { "" } else { r.uri.get(self.alias_len.unwrap_or(self.prefix.len())..).unwrap_or_default() };
-        Some(format!("{}{rest}", self.root(r, s)))
+        let rest = self.below_root(r)?;
+        Some(self.root(r, s) + rest)
     }
 }
 
@@ -481,11 +489,11 @@ impl Evaluate for Var {
             Var::SslAlpnProtocol => r.ssl.as_ref()?.alpn.clone(),
             Var::SslNone => { r.ssl.as_ref()?; String::new() }
             Var::SslEarlyData => if r.ssl.as_ref()?.early && r.requests == 1 { "1".to_string() } else { String::new() },
-            Var::DocumentRoot => r.shared.files.borrow().clone()?.root(r, s),
-            Var::FastcgiScriptName => r.shared.files.borrow().clone()?.fastcgi_split(r).0,
-            Var::FastcgiPathInfo => r.shared.files.borrow().clone()?.fastcgi_split(r).1,
-            Var::RealpathRoot => std::fs::canonicalize(r.shared.files.borrow().clone()?.root(r, s)).ok()?.display().to_string(),
-            Var::RequestFilename => r.shared.files.borrow().clone()?.filename(r, s)?,
+            Var::DocumentRoot => r.shared.files.borrow().as_ref()?.root(r, s),
+            Var::FastcgiScriptName => r.shared.files.borrow().as_ref()?.fastcgi_split(r, |script, index, _| [script, index].concat()),
+            Var::FastcgiPathInfo => r.shared.files.borrow().as_ref()?.fastcgi_split(r, |_, _, info| info.to_string()),
+            Var::RealpathRoot => std::fs::canonicalize(r.shared.files.borrow().as_ref()?.root(r, s)).ok()?.display().to_string(),
+            Var::RequestFilename => r.shared.files.borrow().as_ref()?.filename(r, s)?,
             Var::RequestId => r.shared.id.get_or_init(request_id).clone(),
             Var::InvalidReferer => {
                 let referers = r.shared.referers.get();
@@ -579,6 +587,7 @@ pub fn header(r: &Request, name: &str) -> Option<String> {
 }
 
 use twinx_engine::script::joined;
+pub(crate) use twinx_engine::script::named;
 pub use twinx_engine::script::cookie;
 
 fn set_cookie(headers: &[(String, String)], name: &str) -> Option<String> {
