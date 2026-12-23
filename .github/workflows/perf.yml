@@ -51,7 +51,7 @@ jobs:
       pr: ${{ inputs.pr }}
       ref: ${{ inputs.ref }}
       base: ${{ inputs.base }}
-      cpu: ${{ github.event_name != 'pull_request' && '0xd84' || '' }}
+      cpu: ${{ github.event_name != 'pull_request' && '0xd49' || '' }}
     steps:
       - uses: actions/checkout@v7
         with:
