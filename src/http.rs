@@ -8,6 +8,7 @@ use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
@@ -279,10 +280,20 @@ struct Places {
 #[derive(Default)]
 struct Place {
     freed: std::cell::Cell<bool>,
-    close: tokio::sync::Notify,
+    waker: std::cell::OnceCell<RefCell<std::task::Waker>>,
     listed: std::cell::Cell<bool>,
     before: std::cell::Cell<Option<std::rc::Rc<Place>>>,
     after: std::cell::Cell<Option<std::rc::Rc<Place>>>,
+}
+
+impl Place {
+    fn wake(&self) {
+        if let Some(w) = self.waker.get() { w.borrow().wake_by_ref() }
+    }
+
+    fn wakes(&self, waker: &std::task::Waker) {
+        self.waker.get_or_init(|| RefCell::new(waker.clone())).borrow_mut().clone_from(waker)
+    }
 }
 
 #[derive(Default)]
@@ -308,6 +319,15 @@ impl Waiting {
         match &before { Some(b) => b.after.set(after.clone()), None => self.first = after.clone() }
         match after { Some(a) => a.before.set(before), None => self.last = before }
         self.len -= 1;
+    }
+
+    fn wake_all(&self) {
+        let mut at = self.first.clone();
+        while let Some(place) = at {
+            place.wake();
+            at = place.after.take();
+            place.after.set(at.clone());
+        }
     }
 
     fn pop_first(&mut self) -> Option<std::rc::Rc<Place>> {
@@ -346,7 +366,7 @@ pub(crate) fn seat() -> Result<Seat, usize> {
             for _ in 0..(p.waiting.len / 8).clamp(1, 32) {
                 let Some(place) = p.waiting.pop_first() else { break };
                 place.freed.set(true);
-                place.close.notify_one();
+                place.wake();
                 p.free += 1;
             }
         }
@@ -375,6 +395,7 @@ pub async fn shut_down(accepting: Vec<JoinHandle<()>>, timeout: Option<Duration>
     let start = Instant::now();
     SHUTTING.store(true, Ordering::SeqCst);
     SHUTDOWN.notify_waiters();
+    PLACES.with_borrow(|p| p.waiting.wake_all());
     crate::upstream::close_idle();
     accepting.iter().for_each(JoinHandle::abort);
     for task in accepting { let _ = task.await; }
@@ -613,7 +634,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
     let ((connected, mut requests), mut idle) = (origin.as_ref().map_or((crate::clock::tick_instant(), 0), |o| (o.connected, o.number - 1)), None);
     let mut min_idle = Duration::ZERO;
     let (mut piped, mut nodelay, mut spare) = (false, nodelay_settled(config, listen, ssl.is_some()), None);
-    let mut timer = None;
+    let mut timer = crate::stream::Timer::default();
     let to_https = ssl.is_none() && !matches!(stream, Stream::Pipe(_)) && config.servers.iter().any(|s| s.ssl.contains(&listen));
     if ssl.as_ref().is_some_and(|s| s.alpn == "h2") && !matches!(stream, Stream::Pipe(_)) {
         return Box::pin(crate::h2::serve(config.clone(), stream, buf, (listen, local, peer, ssl), fresh.take())).await;
@@ -673,13 +694,23 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
             let pipe = matches!(stream, Stream::Pipe(_));
             let head_by = (!pipe && !(first && requests > 1)).then(|| (if requests == 1 { head_from(config, listen, peer.1, connected) } else { started.instant() }).checked_add(header_timeout(config, listen, ssl.as_deref(), default, requests))).flatten();
             let got = if let Some(n) = early { n } else {
-                let place = SEAT.try_with(|s| s.0.clone()).ok().filter(|_| first && !matches!(stream, Stream::Pipe(_)));
-                place.iter().for_each(|p| Seat::waiting(p, true));
-                let waiting = (first && !matches!(stream, Stream::Pipe(_))).then(|| Counted::new(Stat::Waiting));
-                let read = read_until(&mut stream, &mut buf, max, &mut timer, || head_by.or_else(|| wait.and_then(|t| crate::clock::coarse().checked_add(t))));
-                let shut = async { if kept { shut().await } else { std::future::pending().await } };
-                let got = match &place { Some(p) => tokio::select! { n = read => n, () = p.close.notified() => 0, () = shut => 0 }, None => tokio::select! { n = read => n, () = shut => 0 } };
-                place.iter().for_each(|p| Seat::waiting(p, false));
+                let counted = first && !matches!(stream, Stream::Pipe(_));
+                let place = if counted { SEAT.try_with(|s| s.0.clone()).ok() } else { None };
+                let mut waiting = None;
+                let mut read = std::pin::pin!(read_until(&mut stream, &mut buf, max, &mut timer, || head_by.or_else(|| wait.and_then(|t| crate::clock::coarse().checked_add(t)))));
+                let mut shut = std::pin::pin!(async { if kept && place.is_none() { shut().await } else { std::future::pending().await } });
+                let got = std::future::poll_fn(|cx| {
+                    if let Poll::Ready(n) = read.as_mut().poll(cx) { return Poll::Ready(n) }
+                    if counted && waiting.is_none() {
+                        place.iter().for_each(|p| Seat::waiting(p, true));
+                        waiting = Some(Counted::new(Stat::Waiting));
+                    }
+                    let Some(p) = &place else { return shut.as_mut().poll(cx).map(|()| 0) };
+                    if p.freed.get() || kept && shutting() { return Poll::Ready(0) }
+                    p.wakes(cx.waker());
+                    Poll::Pending
+                }).await;
+                if waiting.is_some() { place.iter().for_each(|p| Seat::waiting(p, false)); }
                 drop(waiting);
                 got
             };
@@ -12910,6 +12941,90 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         drop(seats);
         assert!(listed().is_empty());
         assert_eq!(PLACES.with_borrow(|p| p.free), 512);
+    }
+
+    async fn kept_open(config: &Arc<Config>, addr: SocketAddr) -> (tokio::task::JoinHandle<()>, tokio::net::TcpStream) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = tokio::net::TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+        let (stream, peer) = l.accept().await.unwrap();
+        let (config, seat) = (config.clone(), seat().unwrap());
+        let task = crate::clock::spawn_local(SEAT.scope(seat, async move {
+            connection(&config, Stream::Tcp(stream), (addr, addr, (peer, 1), None), Busy::new(), None, Vec::new()).await
+        }));
+        (task, client)
+    }
+
+    async fn asked(client: &mut tokio::net::TcpStream) {
+        client.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n").await.unwrap();
+        let mut text = Vec::new();
+        while !text.ends_with(b"done") { assert!(client.read_buf(&mut text).await.unwrap() > 0); }
+    }
+
+    fn keeping(timeouts: &str) -> (Arc<Config>, SocketAddr) {
+        let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let text = format!("events {{ }} http {{ server {{ listen {addr}; {timeouts} location / {{ return 200 done; }} }} }}");
+        (Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap()), addr)
+    }
+
+    async fn ends(task: tokio::task::JoinHandle<()>) {
+        tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_kept_connection_closes_when_its_place_is_taken() {
+        let _on = serving_on();
+        places(64, 64);
+        let (config, addr) = keeping("");
+        block_on(async {
+            let (first, mut a) = kept_open(&config, addr).await;
+            let (second, mut b) = kept_open(&config, addr).await;
+            for _ in 0..3 { asked(&mut a).await; }
+            asked(&mut b).await;
+            while listed().len() < 2 { tokio::time::sleep(Duration::from_millis(1)).await; }
+            PLACES.with_borrow_mut(|p| p.free = 4);
+            let _new = seat().unwrap();
+            ends(first).await;
+            asked(&mut b).await;
+            assert!(!second.is_finished());
+        });
+    }
+
+    #[test]
+    fn a_kept_connection_closes_at_shutdown_and_a_new_one_is_answered_in_its_own_process() {
+        let _busy = alone();
+        places(64, 64);
+        let (config, addr) = keeping("");
+        block_on(async {
+            let (kept, mut a) = kept_open(&config, addr).await;
+            let (new, mut b) = kept_open(&config, addr).await;
+            asked(&mut a).await;
+            while listed().len() < 2 { tokio::time::sleep(Duration::from_millis(1)).await; }
+            let answered = async { ends(kept).await; assert!(!new.is_finished()); asked(&mut b).await; ends(new).await };
+            tokio::join!(shut_down(Vec::new(), None), answered);
+        });
+    }
+
+    #[test]
+    fn a_kept_connection_closes_when_its_time_is_over() {
+        let _on = serving_on();
+        places(64, 64);
+        let (config, addr) = keeping("keepalive_timeout 300ms;");
+        block_on(async {
+            let (task, mut a) = kept_open(&config, addr).await;
+            for _ in 0..3 { asked(&mut a).await; tokio::time::sleep(Duration::from_millis(120)).await; }
+            let asked_at = Instant::now();
+            asked(&mut a).await;
+            ends(task).await;
+            assert!(asked_at.elapsed() >= Duration::from_millis(280));
+            let (config, addr) = keeping("client_header_timeout 100ms;");
+            let (task, mut a) = kept_open(&config, addr).await;
+            asked(&mut a).await;
+            a.write_all(b"GET / HT").await.unwrap();
+            let mut text = Vec::new();
+            tokio::time::timeout(Duration::from_secs(4), a.read_to_end(&mut text)).await.unwrap().unwrap();
+            drop(a);
+            ends(task).await;
+        });
     }
 
     #[test]
