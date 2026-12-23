@@ -141,6 +141,25 @@ that sent GOAWAY close (`ngx_quic_shutdown_quic`). twinx waits on
 `Finished` and `Stopped` only, so for a stream twinx had reset it did not
 complete until the connection closed.
 
+## Change 7: an acknowledgement due by count waits for the next poll (#2438)
+
+`src/connection/spaces.rs`, `PendingAcks::packet_received` no longer asks for
+an ACK-only packet when more ack-eliciting packets than the threshold have
+arrived; `PendingAcks::threshold_exceeded` (new) reports it, and
+`src/connection/mod.rs`, `Connection::process_payload`, then sets the
+`MaxAckDelay` timer to the present instead. ACKs for packets out of order are
+still asked for at once. No place carries a comment.
+
+### Why
+
+nginx (`ngx_quic_ack_packet`) posts its push event, so the ACK is written after
+the requests of the same packets have been handled and goes with their answers.
+Upstream sent it alone while it handled the packets, before a request could
+run. quinn's driver transmits, then handles the timers that are due and polls
+again; twinx puts that second poll at the end of the runtime's pass
+(`Passes` in `src/h3.rs`), where the answers are ready. With nothing to answer
+the ACK goes alone in that poll.
+
 ## Tests in ci
 
 ci's unit job runs `cargo test` for twinx only; the tests under `src/tests/`
@@ -154,6 +173,7 @@ memory and cover the patches instead:
 - `an_undecryptable_token_is_refused_with_invalid_token` (change 4)
 - `the_server_keeps_the_client_first_connection_id_after_new_connection_id`
   (change 5)
+- `an_acknowledgement_due_by_count_goes_with_the_answer` (change 7)
 
 A patch that adds a test here adds its twin under twinx's `src/` and names it
 in this list; `harness/test_ci.py` checks that every name listed exists.
@@ -177,6 +197,7 @@ in this list; `harness/test_ci.py` checks that every name listed exists.
    the probe change (`git show` the patch commit of #890) and the address and
    token changes (`git show` the patch commit of #906) and the connection ID
    change (`git show` the patch commit of #1413) and the reset event
-   (`git show` the patch commit of #1503), each in its own commit,
+   (`git show` the patch commit of #1503) and the ACK change (`git show` the
+   patch commit of #2438), each in its own commit,
    then update this file's version and checksum. `diff -r` against the
    unpacked crate must show only these changes and this file.

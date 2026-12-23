@@ -673,6 +673,11 @@ impl PendingAcks {
         self.immediate_ack_required = self.ack_eliciting_since_last_ack_sent > 0;
     }
 
+    pub(super) fn threshold_exceeded(&self) -> bool {
+        !self.immediate_ack_required
+            && self.ack_eliciting_since_last_ack_sent > self.ack_eliciting_threshold
+    }
+
     pub(super) fn max_ack_delay_timeout(&self, max_ack_delay: Duration) -> Option<Instant> {
         self.earliest_ack_eliciting_since_last_ack_sent
             .map(|earliest_unacked| earliest_unacked + max_ack_delay)
@@ -719,8 +724,6 @@ impl PendingAcks {
 
         // Handle ack_eliciting_threshold
         self.ack_eliciting_since_last_ack_sent += 1;
-        self.immediate_ack_required |=
-            self.ack_eliciting_since_last_ack_sent > self.ack_eliciting_threshold;
 
         // Handle out-of-order packets
         self.immediate_ack_required |=
