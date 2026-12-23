@@ -87,7 +87,7 @@ fn reading_alone_yields_a_plain_config() {
     assert_eq!((c.workers, c.servers.len(), c.stream.len(), c.mail.len(), c.upstreams.len()), (3, 2, 1, 1, 1));
     let s = &c.servers[0];
     assert_eq!(s.locations.iter().map(|l| l.path.as_str()).collect::<Vec<_>>(), ["/a", "/a/b", "@n"]);
-    assert_eq!((&s.children, &s.locations[0].children), (&vec![0, 2], &vec![1]));
+    assert_eq!((&s.children[..], &s.locations[0].children[..]), (&[0, 2][..], &[1][..]));
     assert!(matches!(&s.names[..], [ServerName::Exact(n)] if n == "a.test") && matches!(s.locations[2].kind, Match::Named));
     let a = &s.locations[0].level;
     let log = &a.access_log[0];

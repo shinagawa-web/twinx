@@ -4,7 +4,7 @@ use crate::server_name::host_named;
 
 impl Builder<'_> {
     pub fn server(&mut self, block: &[Directive], parent: &ReadLevel, at: &str, end: &str, nth: usize) -> Result<ReadServer, String> {
-        let mut s = ReadServer { listen: Vec::new(), names: Vec::new(), name: "".into(), level: parent.clone(), locations: Vec::new(), children: Vec::new(), ssl: Vec::new(), tls: Default::default(), defaults: Vec::new(), defaults_at: Vec::new(), quic_defaults: Vec::new(), backlogs: Vec::new(), buffers: Vec::new(), ipv6only_off: Vec::new(), sockopts: Vec::new(), reuseport: Vec::new(), http2: Vec::new(), proxy_protocol: Vec::new(), sockets: Vec::new(), binds: Vec::new(), named: false, allows_connect: super::pass_ports::tunnels(block), at: String::new(), tables: Default::default() };
+        let mut s = ReadServer { listen: Vec::new(), names: Vec::new(), name: "".into(), level: parent.clone(), locations: Vec::new(), children: Default::default(), ssl: Vec::new(), tls: Default::default(), defaults: Vec::new(), defaults_at: Vec::new(), quic_defaults: Vec::new(), backlogs: Vec::new(), buffers: Vec::new(), ipv6only_off: Vec::new(), sockopts: Vec::new(), reuseport: Vec::new(), http2: Vec::new(), proxy_protocol: Vec::new(), sockets: Vec::new(), binds: Vec::new(), named: false, allows_connect: super::pass_ports::tunnels(block), at: String::new(), tables: Default::default() };
         self.level(block, SRV, &mut s.level)?;
         self.inherited_zones_check(&s.level)?;
         let (mut listens, mut listed) = (Vec::new(), HashSet::new());
@@ -175,7 +175,7 @@ impl Builder<'_> {
         Ok(s)
     }
 
-    pub fn locations(&mut self, block: &[Directive], around: Option<(Kind, &str)>, parent: &ReadLevel, out: &mut Vec<ReadLocation>) -> Result<Vec<usize>, String> {
+    pub fn locations(&mut self, block: &[Directive], around: Option<(Kind, &str)>, parent: &ReadLevel, out: &mut Vec<ReadLocation>) -> Result<crate::route::Children, String> {
         let mut children = Vec::new();
         for d in block.iter().filter(|d| d.name == "location") {
             let mut level = ReadLevel { proxy_id: None, pass_facts: None, grpc: false, scgi: false, fastcgi_id: None, memcached_id: None, stub_status: false, empty_gif: false, mp4: false, flv: false, try_files: None, script: Vec::new(), limit_except: None, ..parent.clone() };
@@ -193,11 +193,11 @@ impl Builder<'_> {
             let name = path.clone();
             let around = match &kind { Match::Exact => Kind::Exact, Match::Named => Kind::Named, Match::Regex(_) => Kind::Regex, Match::Predicate(_) => Kind::Predicate, _ => Kind::Prefix };
             let index = out.len();
-            out.push(ReadLocation { kind, path, level: level.clone(), auto_redirect, children: Vec::new(), at: d.at.clone(), args: d.args.clone() });
+            out.push(ReadLocation { kind, path, level: level.clone(), auto_redirect, children: Default::default(), at: d.at.clone(), args: d.args.clone() });
             out[index].children = self.locations(inner, Some((around, &name)), &level, out)?;
             children.push(index);
         }
-        Ok(children)
+        Ok(crate::route::Children::new(out, children))
     }
 
     pub fn level(&mut self, block: &[Directive], ctx: u16, level: &mut ReadLevel) -> Result<(), String> {

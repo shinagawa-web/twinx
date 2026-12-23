@@ -28,12 +28,18 @@ impl Loc {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Node {
     pub name: Vec<u8>,
-    pub len: usize,
     pub exact: Option<usize>,
     pub inclusive: Option<usize>,
     pub left: Option<Box<Node>>,
     pub right: Option<Box<Node>>,
     pub tree: Option<Box<Node>>,
+}
+
+impl Node {
+    pub fn compared_len(&self) -> usize {
+        let len = self.name.len();
+        if len > 255 && crate::nginx_version::before("1.23") { len % 256 } else { len }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -178,7 +184,6 @@ fn create_locations_tree(mut locations: Vec<Queue>, prefix: usize) -> Option<Box
     let len = lq.name.len() - prefix;
     Some(Box::new(Node {
         name: lq.name[prefix..].to_vec(),
-        len: if crate::nginx_version::before("1.23") { len % 256 } else { len },
         exact: lq.exact,
         inclusive: lq.inclusive,
         left: create_locations_tree(locations, prefix),
@@ -207,7 +212,7 @@ mod tests {
                     (Some(_), None) => "=",
                     _ => "^",
                 };
-                let mut s = format!("{}{}:{}", mark, String::from_utf8_lossy(&n.name), n.len);
+                let mut s = format!("{}{}:{}", mark, String::from_utf8_lossy(&n.name), n.compared_len());
                 if n.left.is_some() || n.right.is_some() || n.tree.is_some() {
                     s.push_str(&format!(
                         "(L{} R{} T{})",
@@ -319,13 +324,14 @@ mod tests {
         let locs = [Loc::new(Prefix, &long), Loc::new(Prefix, &format!("{long}/b")), Loc::new(Prefix, "/")];
         for (minor, len) in [("1.18", 44), ("1.22", 44), ("1.23", 300), ("1.31", 300)] {
             let version = Some(crate::nginx_version::NginxVersion::find(minor).unwrap());
-            let root = crate::nginx_version::with(version, || build(&locs)).unwrap().unwrap();
-            assert_eq!(root.len, 1, "{minor}");
+            let compared = |n: &Node| crate::nginx_version::with(version, || n.compared_len());
+            let root = build(&locs).unwrap().unwrap();
+            assert_eq!(compared(&root), 1, "{minor}");
             let child = root.tree.unwrap();
-            assert_eq!(child.len, len, "{minor}");
+            assert_eq!(compared(&child), len, "{minor}");
             assert_eq!(child.name, "a".repeat(300).into_bytes(), "{minor}");
             let grandchild = child.tree.unwrap();
-            assert_eq!((grandchild.name, grandchild.len), (b"/b".to_vec(), 2), "{minor}");
+            assert_eq!((grandchild.name.clone(), compared(&grandchild)), (b"/b".to_vec(), 2), "{minor}");
         }
     }
 }

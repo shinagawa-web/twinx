@@ -3,7 +3,7 @@ use std::cmp::{Ordering, Reverse};
 use crate::backtrack::{Spans, Steps};
 use crate::conf::kind::Kind;
 use crate::conf::{ConfigOf, LevelOf, LocationOf, ServerOf};
-use crate::loc_tree::{self, Kind as Tree, Loc};
+use crate::loc_tree::{self, Kind as Tree, Loc, Node};
 use crate::location::Match;
 use crate::pattern::Failed;
 use crate::server_name::ServerName;
@@ -84,7 +84,7 @@ enum Ended { Exact, Redirect, Error, Other }
 struct Search<'a> { steps: &'a Steps, test: Test<'a>, found: Option<usize>, regex: Option<Hit>, failed: Option<Failed> }
 
 impl Search<'_> {
-    fn level<K: Kind>(&mut self, locs: &[LocationOf<K>], inside: &[usize], uri: &str) -> Ended {
+    fn level<K: Kind>(&mut self, locs: &[LocationOf<K>], inside: &Children, uri: &str) -> Ended {
         let found = static_location(locs, inside, uri);
         if let Static::Exact(i) | Static::Redirect(i) = found {
             self.found = Some(i);
@@ -98,7 +98,7 @@ impl Search<'_> {
             if step != Ended::Other { return step; }
         }
         if noregex { return Ended::Other; }
-        for &i in inside {
+        for &i in inside.iter() {
             let Match::Regex(re) = &locs[i].kind else { continue };
             let spans = match re.search(&bytes(uri), self.steps) {
                 Ok(None) => continue,
@@ -109,7 +109,7 @@ impl Search<'_> {
             let step = self.level(locs, &locs[i].children, uri);
             return if step == Ended::Error { step } else if self.failed.is_some() { Ended::Other } else { Ended::Exact };
         }
-        for &i in inside {
+        for &i in inside.iter() {
             let Match::Predicate(t) = &locs[i].kind else { continue };
             match (self.test)(i, t, self.regex.as_ref()) {
                 Some(false) => continue,
@@ -126,22 +126,43 @@ impl Search<'_> {
 
 enum Static { Exact(usize), Redirect(usize), Inclusive(usize), None }
 
-fn static_location<K: Kind>(locs: &[LocationOf<K>], inside: &[usize], uri: &str) -> Static {
-    let tree: Vec<Loc> = inside.iter().map(|&i| {
-        let kind = match &locs[i].kind { Match::Exact => Tree::Exact, Match::Prefix | Match::NoRegex => Tree::Prefix, Match::Regex(_) => Tree::Regex, Match::Named => Tree::Named, Match::Predicate(_) => Tree::Predicate };
-        Loc { name: locs[i].path.as_bytes().to_vec(), kind }
-    }).collect();
-    let root = loc_tree::build(&tree).unwrap_or(None);
-    let (mut node, mut uri, mut rv) = (root.as_deref(), uri.as_bytes(), Static::None);
+#[derive(Debug, Default)]
+pub struct Children {
+    inside: Vec<usize>,
+    tree: Option<Box<Node>>,
+}
+
+impl Children {
+    pub fn new<K: Kind>(locs: &[LocationOf<K>], inside: Vec<usize>) -> Self {
+        let names: Vec<Loc> = inside.iter().map(|&i| {
+            let kind = match &locs[i].kind { Match::Exact => Tree::Exact, Match::Prefix | Match::NoRegex => Tree::Prefix, Match::Regex(_) => Tree::Regex, Match::Named => Tree::Named, Match::Predicate(_) => Tree::Predicate };
+            Loc::new(kind, &locs[i].path)
+        }).collect();
+        let tree = loc_tree::build(&names).unwrap_or(None);
+        Children { inside, tree }
+    }
+}
+
+impl std::ops::Deref for Children {
+    type Target = [usize];
+
+    fn deref(&self) -> &[usize] {
+        &self.inside
+    }
+}
+
+fn static_location<K: Kind>(locs: &[LocationOf<K>], inside: &Children, uri: &str) -> Static {
+    let (mut node, mut uri, mut rv) = (inside.tree.as_deref(), uri.as_bytes(), Static::None);
     let empty = uri.is_empty();
     while let Some(n) = node {
-        let len = uri.len().min(n.len);
+        let name_len = n.compared_len();
+        let len = uri.len().min(name_len);
         match loc_tree::filename_cmp(uri, &n.name, len) {
             Ordering::Less => { node = n.left.as_deref(); continue }
             Ordering::Greater => { node = n.right.as_deref(); continue }
             Ordering::Equal => {}
         }
-        if uri.len() > n.len {
+        if uri.len() > name_len {
             if let Some(i) = n.inclusive {
                 rv = Static::Inclusive(inside[i]);
                 node = n.tree.as_deref();
@@ -151,11 +172,11 @@ fn static_location<K: Kind>(locs: &[LocationOf<K>], inside: &[usize], uri: &str)
             }
             continue;
         }
-        if uri.len() == n.len {
+        if uri.len() == name_len {
             return match (n.exact, n.inclusive) { (Some(i), _) => Static::Exact(inside[i]), (None, Some(i)) => Static::Inclusive(inside[i]), (None, None) => rv };
         }
         let redirect = [n.exact, n.inclusive].into_iter().flatten().any(|i| locs[inside[i]].auto_redirect);
-        if uri.len() + 1 == n.len && redirect && !empty {
+        if uri.len() + 1 == name_len && redirect && !empty {
             rv = Static::Redirect(inside[n.exact.or(n.inclusive).unwrap_or_default()]);
         }
         node = n.left.as_deref();
@@ -265,6 +286,17 @@ mod tests {
         assert_eq!(["/", "/x", "/x-1", "/x/", "/x/a", "/x/yz", "/z", "/za", "/xa"].map(found), ["/", "/x", "/x-", "/x/", "/x/", "/x/y", "/z", "/", "/x"]);
         assert_eq!(found(&format!("/{}b", "a".repeat(43))), "/");
         assert_eq!(found(&format!("/{long}b")), format!("/{long}"));
+    }
+
+    #[test]
+    fn each_level_searches_its_own_tree() {
+        let mut config = read("server {\nlisten 127.0.0.1:80;\nlocation /p/ { location /p/a { location /p/a/x { } } location /p/b/ { } location = /p/c { } }\nlocation /q { }\nlocation @n { }\n}\nserver {\nlisten 127.0.0.1:81;\n}");
+        let found = |config: &ReadConfig, server: usize, uri: &str| { let ((path, _, redirect), ..) = search(&config.servers[server], uri, &Default::default()); (path.to_string(), redirect) };
+        let paths = |config: &ReadConfig| ["/p/z", "/p/a/y", "/p/a/x", "/p/b", "/p/c", "/p/cc", "/q/a", "/z"].map(|uri| found(config, 0, uri).0);
+        assert_eq!(paths(&config), ["/p/", "/p/a", "/p/a/x", "/p/", "/p/c", "/p/", "/q", ""]);
+        assert_eq!(found(&config, 1, "/q"), (String::new(), false));
+        config.servers[0].locations.iter_mut().find(|l| l.path == "/p/b/").unwrap().auto_redirect = true;
+        assert_eq!(found(&config, 0, "/p/b"), ("/p/b/".to_string(), true));
     }
 
     #[test]
