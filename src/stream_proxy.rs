@@ -1304,22 +1304,16 @@ enum Sent {
 }
 
 async fn pass_back(up: &tokio::net::UdpSocket, client: &tokio::net::UdpSocket, (peer, source): (SocketAddr, Option<std::net::IpAddr>)) -> std::io::Result<(usize, Sent)> {
-    loop {
-        up.readable().await?;
-        let got: std::io::Result<_> = DATAGRAM.with_borrow_mut(|buf| {
-            let n = up.try_recv(buf)?;
-            let sent = match crate::stream_udp::try_send(client, &buf[..n], peer, source) {
-                Ok(_) => Sent::Whole,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Sent::Waiting(buf[..n].to_vec()),
-                Err(_) => Sent::Failed,
-            };
-            Ok((n, sent))
-        });
-        match got {
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-            got => return got,
-        }
-    }
+    let readable = tokio::io::Interest::READABLE | tokio::io::Interest::ERROR;
+    up.async_io(readable, || DATAGRAM.with_borrow_mut(|buf| {
+        let n = std::io::Read::read(&mut &*socket2::SockRef::from(up), buf)?;
+        let sent = match crate::stream_udp::try_send(client, &buf[..n], peer, source) {
+            Ok(_) => Sent::Whole,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Sent::Waiting(buf[..n].to_vec()),
+            Err(_) => Sent::Failed,
+        };
+        Ok((n, sent))
+    })).await
 }
 
 pub async fn serve_udp(config: Arc<crate::conf::Config>, datagrams: Datagrams, (addr, peer, local): (SocketAddr, SocketAddr, SocketAddr)) {
@@ -1681,6 +1675,20 @@ mod tests {
             unready.send(&held, peer).await.unwrap();
             assert_eq!(client.recv(&mut got).await.unwrap(), 4);
             assert_eq!(&got[..4], b"held");
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_datagram_ends_the_wait_with_the_error() {
+        crate::stream::block_on(async {
+            let bound = || async { tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap() };
+            let (closed, up, client) = (bound().await, bound().await, bound().await);
+            up.connect(closed.local_addr().unwrap()).await.unwrap();
+            drop(closed);
+            up.send(b"x").await.unwrap();
+            let got = tokio::time::timeout(Duration::from_secs(5), pass_back(&up, &client, (client.local_addr().unwrap(), None))).await.unwrap();
+            assert_eq!(got.unwrap_err().kind(), std::io::ErrorKind::ConnectionRefused);
         });
     }
 
