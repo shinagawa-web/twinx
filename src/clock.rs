@@ -167,6 +167,27 @@ mod tests {
     }
 
     #[test]
+    fn what_begins_runs_at_once_and_goes_on_alone_if_it_waits() {
+        crate::stream::block_on(async {
+            let (seen, bell) = (std::rc::Rc::new(RefCell::new(Vec::new())), std::rc::Rc::new(crate::stream::Bell::default()));
+            let (first, second, rung) = (seen.clone(), seen.clone(), bell.clone());
+            begin(Box::pin(async move { first.borrow_mut().push("at once"); })).await;
+            begin(Box::pin(async move {
+                second.borrow_mut().push("begun");
+                rung.until(|| second.borrow().contains(&"rung")).await;
+                second.borrow_mut().push("ended");
+            })).await;
+            begin(Box::pin(async { panic!("only this one ends") })).await;
+            assert_eq!(*seen.borrow(), ["at once", "begun"]);
+            tokio::task::yield_now().await;
+            seen.borrow_mut().push("rung");
+            bell.ring();
+            while seen.borrow().len() < 4 { tokio::task::yield_now().await; }
+            assert_eq!(*seen.borrow(), ["at once", "begun", "rung", "ended"]);
+        });
+    }
+
+    #[test]
     fn date_is_the_time_of_day() {
         let get = || { let mut text = String::new(); date(|d| text += d); text };
         let time = crate::expires::http_time(&get()).unwrap();
