@@ -86,7 +86,7 @@ fn push_direct(var: &Var, r: &Request, out: &mut Vec<u8>) -> bool {
         Var::ContentLength if crate::vars::named(&r.headers, "content-length").next().is_some() => return put_header(&r.headers, "content-length", out),
         Var::ContentLength => return r.read_length().is_none_or(|n| write!(out, "{n}").is_ok()),
         Var::DocumentRoot | Var::RequestFilename | Var::FastcgiScriptName | Var::FastcgiPathInfo => return r.shared.files.borrow().as_ref().is_none_or(|files| put_file(var, files, r, out)),
-        Var::User(name) => return r.shared.vars.borrow().iter().find(|v| v.0 == *name).is_some_and(|v| put([v.1.as_str()], out)),
+        Var::User(name) => return r.shared.vars.borrow().get(name).is_some_and(|v| put([v], out)),
         _ => return false,
     };
     put([text], out)

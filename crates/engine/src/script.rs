@@ -5,7 +5,7 @@ use crate::backtrack::Steps;
 use crate::conf::OpOf;
 use crate::conf::kind::{Kind, Plain};
 use crate::conf::LevelOf;
-use crate::pattern::Failed;
+use crate::pattern::{Captures, Failed, Regex};
 use crate::rewrite::{Condition, Flag, Rewrite};
 use crate::vars::{Part, Template, Var, bytes, push_text, text};
 
@@ -18,11 +18,19 @@ pub enum Value {
 
 pub trait Values {
     fn value(&self, var: &Var) -> Value;
+    fn put(&self, _: &Var, _: &mut String) -> bool { false }
 }
 
 pub trait Env: Values {
     fn set_var(&mut self, name: &str, value: Value);
+    fn set_text(&mut self, name: &str, value: String) { self.set_var(name, Value::Known(bytes(&value))) }
     fn set_captures(&mut self, captures: Vec<(String, Vec<u8>)>);
+    fn matched(&mut self, re: &Regex, caps: &Captures) {
+        let at = |i: usize| bytes(&caps.get(i));
+        let mut captures: Vec<(String, Vec<u8>)> = (0..caps.count()).map(|i| (i.to_string(), at(i))).collect();
+        captures.extend(re.names().enumerate().filter_map(|(i, name)| Some((name?.to_string(), at(i)))));
+        self.set_captures(captures);
+    }
     fn clear_captures(&mut self);
     fn redirect(&mut self, uri: String, target: String);
     fn set_method(&mut self, method: &str);
@@ -129,11 +137,8 @@ pub fn run<'l, K: Scripted, E: At<'l, K>>(env: &mut E, ops: &'l [OpOf<K>], s: &m
             continue
         };
         notice(env, format!("\"{}\" matches \"{}\"", rw.regex.as_str(), uri));
-        let at = |i: usize| bytes(&caps.get(i));
-        let mut captures: Vec<(String, Vec<u8>)> = (0..caps.count()).map(|i| (i.to_string(), at(i))).collect();
-        captures.extend(rw.regex.names().enumerate().filter_map(|(i, name)| Some((name?.to_string(), at(i)))));
-        env.set_captures(captures);
-        let (new, new_args) = replacement(rw, &env.request_uri(), |p| render(&Template::new(vec![p.clone()]), &*env).text);
+        env.matched(&rw.regex, &caps);
+        let (new, new_args) = replacement(rw, &env.request_uri(), |v, out| { render_var(v, &*env, out); });
         s.is_args |= new_args.is_some();
         let new = if rw.redirect { unescape_redirect(&new) } else { new };
         let old = env.args().get(1..).unwrap_or_default().to_string();
@@ -183,14 +188,20 @@ pub fn render(t: &Template, env: &impl Values) -> Rendered {
     for part in &t.0 {
         match part {
             Part::Text(s) => out.text.push_str(s),
-            Part::Var(v) => match env.value(v) {
-                Value::Known(b) => push_text(&mut out.text, b),
-                Value::NotFound => {}
-                Value::Unknown => out.unknown.push(v.clone()),
-            },
+            Part::Var(v) => if !render_var(v, env, &mut out.text) { out.unknown.push(v.clone()) },
         }
     }
     out
+}
+
+fn render_var(v: &Var, env: &impl Values, out: &mut String) -> bool {
+    if env.put(v, out) { return true }
+    match env.value(v) {
+        Value::Known(b) => push_text(out, b),
+        Value::NotFound => {}
+        Value::Unknown => return false,
+    }
+    true
 }
 
 pub fn named<'a>(headers: &'a [(String, String)], name: &str) -> impl Iterator<Item = &'a str> {
@@ -231,22 +242,22 @@ pub fn cookie(headers: &[(String, String)], name: &str) -> Option<String> {
     None
 }
 
-pub fn replacement(rw: &Rewrite, request_uri: &str, render: impl Fn(&Part) -> String) -> (String, Option<String>) {
+pub fn replacement(rw: &Rewrite, request_uri: &str, put: impl Fn(&Var, &mut String)) -> (String, Option<String>) {
     let quoted = request_uri.split('?').next().unwrap_or_default().contains(['%', '+']);
     let (mut uri, mut args) = (String::new(), None::<String>);
     for part in &rw.url.0 {
-        let value = match part {
+        match part {
             Part::Text(t) => match t.split_once('?').filter(|_| args.is_none()) {
-                Some((u, a)) => { uri += u; args = Some(a.to_string()); continue }
-                None => t.clone(),
+                Some((u, a)) => { uri += u; args = Some(a.to_string()) }
+                None => args.as_mut().unwrap_or(&mut uri).push_str(t),
             },
-            Part::Var(v) => {
-                let value = render(part);
-                let capture = is_capture(v);
-                if capture && quoted && (args.is_some() || rw.redirect) { escape_args(&value) } else { value }
+            Part::Var(v) if quoted && is_capture(v) && (args.is_some() || rw.redirect) => {
+                let mut value = String::new();
+                put(v, &mut value);
+                args.as_mut().unwrap_or(&mut uri).push_str(&escape_args(&value));
             }
-        };
-        args.as_mut().unwrap_or(&mut uri).push_str(&value);
+            Part::Var(v) => put(v, args.as_mut().unwrap_or(&mut uri)),
+        }
     }
     (uri, args)
 }
@@ -301,7 +312,7 @@ pub fn store(env: &mut impl Env, name: &str, value: Rendered) {
             let target = if value.text.is_empty() { uri.clone() } else { format!("{uri}?{}", value.text) };
             env.redirect(uri, target);
         }
-        _ => env.set_var(name, Value::Known(bytes(&value.text))),
+        _ => env.set_text(name, value.text),
     }
 }
 
@@ -313,10 +324,7 @@ pub fn holds(env: &mut impl Env, cond: &Condition, steps: &Steps) -> Result<bool
             let value = render(var, &*env).text;
             match re.captures(&value, steps)? {
                 Some(c) => {
-                    let at = |i: usize| bytes(&c.get(i));
-                    let mut captures: Vec<(String, Vec<u8>)> = (0..c.count()).map(|i| (i.to_string(), at(i))).collect();
-                    captures.extend(re.names().enumerate().filter_map(|(i, name)| Some((name?.to_string(), at(i)))));
-                    env.set_captures(captures);
+                    env.matched(re, &c);
                     !*not
                 }
                 None => { env.clear_captures(); *not }

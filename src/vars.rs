@@ -9,7 +9,7 @@ use std::time::Instant;
 use chrono::{DateTime, Local};
 
 use twinx_engine::pattern::{BytesCaptures, BytesRegex, Captures, Failed, Regex};
-pub use twinx_engine::vars::{bytes, decode_base64, plain, push_text, text, Names, Part, Template, Var};
+pub use twinx_engine::vars::{bytes, decode_base64, plain, push_text, raw, text, Names, Part, Template, Var};
 #[cfg(test)]
 pub use twinx_engine::vars::{add_set, add_user, builtin_in, changeable, nginx_has};
 
@@ -18,7 +18,7 @@ pub struct Shared {
     pub number: u64,
     pub unread: RefCell<Option<crate::http::Unread>>,
     pub limit_rate: Rate,
-    pub vars: RefCell<Vec<(String, String)>>,
+    pub vars: RefCell<Vars>,
     pub geo: RefCell<Vec<(usize, String)>>,
     pub unparsed: OnceCell<String>,
     pub trailers: RefCell<Vec<(String, String)>>,
@@ -57,6 +57,53 @@ pub struct Shared {
     pub uninitialized: KeptLogs,
     pub warned: RefCell<Vec<String>>,
     pub tables: Kept<Tables>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Vars {
+    set: Vec<(String, String)>,
+    groups: String,
+    ends: Vec<usize>,
+}
+
+impl Vars {
+    pub fn get(&self, name: &str) -> Option<&str> {
+        if let Some(v) = self.set.iter().find(|v| v.0 == name) { return Some(&v.1) }
+        let i = match name.as_bytes() {
+            [c @ b'0'..=b'9'] => usize::from(c - b'0'),
+            [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit) => name.parse().ok()?,
+            _ => return None,
+        };
+        let end = *self.ends.get(i)?;
+        Some(&self.groups[i.checked_sub(1).map_or(0, |before| self.ends[before])..end])
+    }
+
+    pub fn put(&mut self, name: &str, value: String) {
+        match self.set.iter_mut().find(|v| v.0 == name) {
+            Some(v) => v.1 = value,
+            None => self.set.push((name.to_string(), value)),
+        }
+    }
+
+    pub fn remove(&mut self, name: &str) {
+        self.set.retain(|v| v.0 != name);
+    }
+
+    fn clear_captures(&mut self) {
+        self.set.retain(|v| !v.0.bytes().all(|c| c.is_ascii_digit()));
+        self.groups.clear();
+        self.ends.clear();
+    }
+
+    fn capture<'n, 'c>(&mut self, count: usize, names: impl Iterator<Item = Option<&'n str>>, group: impl Fn(usize) -> Cow<'c, str>) {
+        self.clear_captures();
+        self.ends.reserve(count);
+        for i in 0..count {
+            self.groups.push_str(&group(i));
+            self.ends.push(self.groups.len());
+        }
+        names.enumerate().for_each(|(i, name)| if let Some(name) = name { self.put(name, group(i).into_owned()) });
+    }
 }
 
 impl Shared {
@@ -425,27 +472,20 @@ impl Request {
     }
 
     pub fn set_var(&self, name: &str, value: String) {
-        let mut vars = self.shared.vars.borrow_mut();
-        vars.retain(|v| v.0 != name);
-        vars.push((name.to_string(), value));
+        self.shared.vars.borrow_mut().put(name, value);
     }
 
     pub fn set_captures(&self, re: &Regex, caps: &Captures) {
-        self.clear_captures();
-        let value = |i: usize| caps.get(i).into_owned();
-        (0..caps.count()).for_each(|i| self.set_var(&i.to_string(), value(i)));
-        re.names().enumerate().for_each(|(i, name)| if let Some(name) = name { self.set_var(name, value(i)) });
+        self.shared.vars.borrow_mut().capture(caps.count(), re.names(), |i| caps.get(i));
     }
 
     pub fn clear_captures(&self) {
-        self.shared.vars.borrow_mut().retain(|v| !v.0.bytes().all(|c| c.is_ascii_digit()));
+        self.shared.vars.borrow_mut().clear_captures();
     }
 
     pub fn set_byte_captures(&self, re: &BytesRegex, caps: &BytesCaptures) {
-        self.clear_captures();
-        let value = |i: usize| text(caps.get(i));
-        (0..caps.count()).for_each(|i| self.set_var(&i.to_string(), value(i)));
-        re.names().enumerate().for_each(|(i, name)| if let Some(name) = name { self.set_var(name, value(i)) });
+        let group = |i: usize| std::str::from_utf8(caps.get(i)).map_or_else(|_| Cow::Owned(text(caps.get(i))), Cow::Borrowed);
+        self.shared.vars.borrow_mut().capture(caps.count(), re.names(), group);
     }
 }
 
@@ -561,7 +601,7 @@ impl Evaluate for Var {
     }
 
     fn value(&self, r: &Request, s: &Sent, now: &Now) -> Option<Vec<u8>> {
-        Some(bytes(match self {
+        Some(into_bytes(match self {
             Var::Uri | Var::RequestMethod if r.method.is_empty() => return None,
             Var::Uri => r.uri.clone(),
             Var::RequestMethod => r.method.clone(),
@@ -650,7 +690,7 @@ impl Evaluate for Var {
             Var::Capture(name) => r.captures.iter().find(|c| c.0 == *name)?.1.clone(),
             Var::Unprovided(_) => return None,
             Var::User(name) => {
-                let found = r.shared.vars.borrow().iter().find(|v| v.0 == *name).map(|v| v.1.clone());
+                let found = r.shared.vars.borrow().get(name).map(str::to_string);
                 found.or_else(|| { uninitialized(r, name); None })?
             }
             Var::UpstreamAddr => after(r.past(0), s.upstream_addr.clone())?,
@@ -661,14 +701,11 @@ impl Evaluate for Var {
             Var::ProxyHost => s.proxy_host.clone()?,
             Var::ProxyPort => s.proxy_host.as_ref()?.rsplit_once(':').map_or("80", |(_, p)| p).to_string(),
             Var::ProxyAddXForwardedFor => joined(&r.headers, "x-forwarded-for", ", ").map_or_else(|| r.peer.get().ip().to_string(), |x| format!("{x}, {}", r.peer.get().ip())),
-            Var::Args => r.target.get(r.args_at()? + 1..).filter(|a| !a.is_empty() || r.shared.unparsed.get().is_some())?.to_string(),
+            Var::Args => args(r)?.to_string(),
             Var::RequestBody => (!r.body.is_empty() && r.body_file.is_none()).then(|| String::from_utf8_lossy(&r.body).into_owned())?,
             Var::RequestBodyFile => r.body_file.as_ref()?.display().to_string(),
             Var::ContentLength => joined(&r.headers, "content-length", ", ").or_else(|| r.read_length().map(|n| n.to_string()))?,
-            Var::Arg(name) => {
-                let args = r.target.get(r.args_at()? + 1..)?.split('&');
-                args.filter_map(|a| a.split_once('=')).find(|(n, _)| n.eq_ignore_ascii_case(name))?.1.to_string()
-            }
+            Var::Arg(name) => arg(r, name)?.to_string(),
             Var::Http(name) => joined(&r.headers, name, if name.eq_ignore_ascii_case("cookie") { "; " } else { ", " })?,
             Var::Cookie(name) => cookie(&r.headers, name)?,
             Var::SentHttp(name) if name.eq_ignore_ascii_case("connection") && s.connection.is_some() => s.connection?.to_string(),
@@ -682,11 +719,43 @@ impl Evaluate for Var {
             Var::Map(map) => return crate::map::value(map, r, s),
             Var::Split(split) => crate::split::value(split, r, s)?,
             Var::Set(name, var) => {
-                let found = r.shared.vars.borrow().iter().find(|v| v.0 == *name).map(|v| v.1.clone());
+                let found = r.shared.vars.borrow().get(name).map(str::to_string);
                 match found { Some(v) => v, None => return var.value(r, s, now) }
             }
-        }.as_str()))
+        }))
     }
+}
+
+fn into_bytes(value: String) -> Vec<u8> {
+    if plain(value.as_bytes()) { value.into_bytes() } else { bytes(&value) }
+}
+
+fn args(r: &Request) -> Option<&str> {
+    r.target.get(r.args_at()? + 1..).filter(|a| !a.is_empty() || r.shared.unparsed.get().is_some())
+}
+
+fn arg<'r>(r: &'r Request, name: &str) -> Option<&'r str> {
+    let args = r.target.get(r.args_at()? + 1..)?.split('&');
+    Some(args.filter_map(|a| a.split_once('=')).find(|(n, _)| n.eq_ignore_ascii_case(name))?.1)
+}
+
+pub fn put(var: &Var, r: &Request, out: &mut String) -> bool {
+    let vars;
+    let value = match var {
+        Var::Uri if !r.method.is_empty() => r.uri.as_str(),
+        Var::Host => r.host.as_deref().unwrap_or(&r.server_name),
+        Var::Args => args(r).unwrap_or_default(),
+        Var::Arg(name) => arg(r, name).unwrap_or_default(),
+        Var::User(name) => {
+            vars = r.shared.vars.borrow();
+            let Some(value) = vars.get(name) else { return false };
+            value
+        }
+        _ => return false,
+    };
+    let direct = plain(value.as_bytes());
+    if direct { out.push_str(value) }
+    direct
 }
 
 fn seconds(took: std::time::Duration) -> String {
@@ -769,6 +838,7 @@ impl Render for Template {
         for part in &self.0 {
             match part {
                 Part::Text(t) => out.push_str(t),
+                Part::Var(v) if put(v, r, &mut out) => {}
                 Part::Var(v) => if let Some(v) = v.value(r, s, &now) { push_text(&mut out, v) },
             }
         }
@@ -804,10 +874,10 @@ pub(crate) mod tests {
         shared.tables.set(Some(&one));
         shared.tables.set(Some(&one));
         shared.uninitialized.set(Some(&Vec::new()));
-        shared.vars.borrow_mut().push(("a".into(), "b".into()));
+        shared.vars.borrow_mut().put("a", "b".into());
         assert_eq!(Arc::strong_count(&one), 2);
         shared.next(true);
-        assert!(shared.tables.get().is_none() && shared.uninitialized.get().is_none() && shared.vars.borrow().is_empty());
+        assert!(shared.tables.get().is_none() && shared.uninitialized.get().is_none() && *shared.vars.borrow() == Vars::default());
         assert_eq!((shared.number, shared.fd, shared.nodelay.get()), (7, Some(3), true));
         assert!(Arc::ptr_eq(shared.config.get().unwrap(), &config) && Arc::strong_count(&config) == 2);
         shared.tables.set(Some(&one));
@@ -923,6 +993,31 @@ pub(crate) mod tests {
         assert_eq!(t.render(&r, &Sent::default()), "[own]");
         r.set_var("http_x_set_test", "set".into());
         assert_eq!(t.render(&r, &Sent::default()), "[set]");
+    }
+
+    #[test]
+    fn captures_are_kept_until_the_next_regular_expression() {
+        let r = request();
+        let shown = |text: &str| Template::parse(text).unwrap().render(&r, &Sent::default());
+        let get = |name: &str| r.shared.vars.borrow().get(name).map(str::to_string);
+        let run = |pattern: &str, subject: &str| {
+            let re = Regex::new(pattern, false).unwrap();
+            r.set_captures(&re, &re.captures(subject, &Default::default()).unwrap().unwrap());
+        };
+        r.set_var("n", "before".into());
+        run("(?<n>a)(x)?(b)()()()()()()(c)", "-abc-");
+        assert_eq!(["0", "1", "2", "3", "10", "n"].map(|n| get(n).unwrap()), ["abc", "a", "", "b", "c", "a"]);
+        assert_eq!(["11", "01", "", "99999999999999999999999"].map(get), [None, None, None, None]);
+        r.set_var("1", "set".into());
+        assert_eq!(get("1").as_deref(), Some("set"));
+        run("(z)", "yz");
+        assert_eq!((shown("$1"), get("2"), get("n").as_deref()), ("z".into(), None, Some("a")));
+        r.clear_captures();
+        assert_eq!((get("0"), get("1"), get("n").as_deref()), (None, None, Some("a")));
+        let re = twinx_engine::pattern::bytes_regex("^/(.)(?<m>.*)$", false).unwrap();
+        r.set_byte_captures(&re, &re.captures(b"/\xff\xc3\xa9", &Default::default()).unwrap().unwrap());
+        assert_eq!(["1", "2", "m"].map(|n| bytes(&get(n).unwrap())), [&b"\xff"[..], b"\xc3\xa9", b"\xc3\xa9"]);
+        assert_eq!(bytes(&Template::parse_with("$1-$m", |n| Ok(Var::User(n.into()))).unwrap().render(&r, &Sent::default())), b"\xff-\xc3\xa9");
     }
 
     #[test]

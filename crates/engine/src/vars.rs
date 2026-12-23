@@ -328,6 +328,10 @@ pub fn bytes(s: &str) -> Vec<u8> {
     out
 }
 
+pub fn raw(s: &str) -> std::borrow::Cow<'_, [u8]> {
+    if plain(s.as_bytes()) { s.as_bytes().into() } else { bytes(s).into() }
+}
+
 pub fn push_text(out: &mut String, b: Vec<u8>) {
     match String::from_utf8(b) {
         Ok(s) if out.is_empty() => *out = s,

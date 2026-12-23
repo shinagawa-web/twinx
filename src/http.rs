@@ -3002,7 +3002,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
 }
 
 async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
-    let set = r.shared.vars.borrow().iter().find(|v| v.0 == "memcached_key").map(|v| crate::vars::bytes(&v.1));
+    let set = r.shared.vars.borrow().get("memcached_key").map(crate::vars::bytes);
     let Some(key) = set else { error_log(level, r, "the \"$memcached_key\" variable is not set"); return special(500) };
     let key = crate::memcached::escape(&key);
     let req = crate::memcached::request(&key);
@@ -4205,6 +4205,10 @@ impl<K: Run> Values for Scope<'_, '_, '_, K> {
     fn value(&self, var: &crate::vars::Var) -> Value {
         var.value(self.to, &Sent::default(), &self.now).map_or(Value::NotFound, Value::Known)
     }
+
+    fn put(&self, var: &crate::vars::Var, out: &mut String) -> bool {
+        crate::vars::put(var, self.to, out)
+    }
 }
 
 impl<K: Run> Env for Scope<'_, '_, '_, K> {
@@ -4214,6 +4218,15 @@ impl<K: Run> Env for Scope<'_, '_, '_, K> {
             "limit_rate" => if let Ok(rate) = crate::conf::size(&value) { self.to.shared.limit_rate.set(rate); },
             _ => self.to.set_var(name, value),
         }
+    }
+
+    fn set_text(&mut self, name: &str, value: String) {
+        if name == "limit_rate" || !crate::vars::plain(value.as_bytes()) { return self.set_var(name, Value::Known(crate::vars::bytes(&value))) }
+        self.to.set_var(name, value);
+    }
+
+    fn matched(&mut self, re: &twinx_engine::pattern::Regex, caps: &twinx_engine::pattern::Captures) {
+        self.to.set_captures(re, caps);
     }
 
     fn set_captures(&mut self, captures: Vec<(String, Vec<u8>)>) {
@@ -5972,7 +5985,7 @@ pub fn relocated<K: Kind>(server: &ServerOf<K>, r: &Request) -> Result<Option<us
 
 fn location_captures<K: Kind>(server: &ServerOf<K>, regex: Option<route::Hit>, r: &Request, uri: &str) {
     let Some((i, spans)) = regex else { return };
-    if let Match::Regex(re) = &server.locations[i].kind && let Some(caps) = re.found(&crate::vars::bytes(uri), spans) { r.set_byte_captures(re, &caps) }
+    if let Match::Regex(re) = &server.locations[i].kind && let Some(caps) = re.found(&crate::vars::raw(uri), spans) { r.set_byte_captures(re, &caps) }
 }
 
 pub fn http2(config: &Config, listen: SocketAddr, server: &Server) -> bool {
@@ -6272,7 +6285,7 @@ pub(crate) mod tests {
         let u = updater(&r);
         assert!(u.shared.updater && !Rc::ptr_eq(&u.shared, &r.shared));
         let vars = u.shared.vars.borrow().clone();
-        for (n, v) in [("1", "reg"), ("name", "exp"), ("v", "1")] { assert!(vars.contains(&(n.to_string(), v.to_string())), "{n}"); }
+        for (n, v) in [("1", "reg"), ("name", "exp"), ("v", "1")] { assert_eq!(vars.get(n), Some(v), "{n}"); }
     }
 
     pub(crate) fn serving_on() -> std::sync::RwLockReadGuard<'static, ()> {
@@ -11719,7 +11732,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let status = block_on(respond(s, &r, Ok(()), location(s, &r.uri), None)).0.status;
             (status, r.shared.vars.borrow().clone())
         };
-        assert_eq!(answer("/a").1, [("who".to_string(), "/x/a".to_string())]);
+        assert_eq!(answer("/a").1.get("who"), Some("/x/a"));
         assert_eq!(answer("/b").0, 401);
         assert_eq!(answer("/c").0, 500);
         assert_eq!(answer("/d").0, 404);
@@ -12663,7 +12676,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let (_, r) = request(&format!("GET {uri} HTTP/1.0\n\n"));
             let (path, level, _) = located(s, &r, uri);
             let i = s.locations.iter().position(|l| std::ptr::eq(&l.level, level)).unwrap();
-            let capture = r.shared.vars.borrow().iter().find(|v| v.0 == "1").map(|v| v.1.clone());
+            let capture = r.shared.vars.borrow().get("1").map(str::to_string);
             (path.to_string(), i, capture)
         };
         let path = |uri: &str| found(uri).0;

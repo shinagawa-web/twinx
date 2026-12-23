@@ -8,7 +8,7 @@ use crate::loc_tree::{self, Kind as Tree, Loc, Node};
 use crate::location::Match;
 use crate::pattern::Failed;
 use crate::server_name::ServerName;
-use crate::vars::{Template, bytes};
+use crate::vars::{Template, raw};
 
 pub type Captures = Vec<(String, String)>;
 
@@ -88,7 +88,7 @@ impl Search<'_> {
         if noregex { return Ended::Other; }
         for &i in inside.iter() {
             let Match::Regex(re) = &locs[i].kind else { continue };
-            let spans = match re.search(&bytes(uri), self.steps) {
+            let spans = match re.search(&raw(uri), self.steps) {
                 Ok(None) => continue,
                 Ok(Some(spans)) => spans,
                 Err(failed) => { self.failed = Some(failed); return if crate::nginx_version::since("1.31") { Ended::Error } else { Ended::Other } }

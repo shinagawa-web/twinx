@@ -507,7 +507,7 @@ impl Values for Explained<'_, '_, '_> {
 
 impl Env for Explained<'_, '_, '_> {
     fn set_var(&mut self, name: &str, value: Value) {
-        if matches!(value, Value::Unknown) && self.0.to.peer.get() == UNKNOWN_CLIENT { return self.0.to.shared.vars.borrow_mut().retain(|v| v.0 != name) }
+        if matches!(value, Value::Unknown) && self.0.to.peer.get() == UNKNOWN_CLIENT { return self.0.to.shared.vars.borrow_mut().remove(name) }
         self.0.set_var(name, value)
     }
     fn set_captures(&mut self, captures: Vec<(String, Vec<u8>)>) { self.0.set_captures(captures) }
@@ -690,7 +690,7 @@ fn header_lines(level: &ReadLevel, r: &crate::vars::Request) -> Vec<String> {
 }
 
 fn later(v: &Var, r: &crate::vars::Request) -> bool {
-    if let Var::User(name) = v { return !r.shared.vars.borrow().iter().any(|v| v.0 == *name) }
+    if let Var::User(name) = v { return r.shared.vars.borrow().get(name).is_none() }
     let of_client = matches!(v, Var::RemoteAddr | Var::BinaryRemoteAddr | Var::RealipRemote(_) | Var::ProxyAddXForwardedFor | Var::Geo(_) | Var::Geoip(_) | Var::Map(_) | Var::Split(_));
     of_client && r.peer.get() == UNKNOWN_CLIENT || matches!(v,
         Var::Status | Var::BytesSent | Var::BodyBytesSent | Var::RequestCompletion | Var::GzipRatio | Var::LimitReq | Var::LimitConn | Var::LimitRate
