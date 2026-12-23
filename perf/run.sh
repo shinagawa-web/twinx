@@ -137,7 +137,7 @@ build() {
   # Dated now (-m): cargo takes a source older than the last build in target/ as built.
   tar -xzmf "$1" -C "$src" --strip-components 1
   docker run --rm --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
-    -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target "${lto[@]}" --tmpfs /tmp:rw,exec \
+    -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target -e CARGO_PROFILE_RELEASE_DEBUG=line-tables-only -e CARGO_PROFILE_RELEASE_STRIP=none "${lto[@]}" --tmpfs /tmp:rw,exec \
     -v "$PWD/$cache/cargo:/cargo" -v "$PWD/$cache/target:/target" -v "$PWD/$src:/src" -w /src \
     "$rust_image" cargo build --release --locked -q
   cp "$cache/target/release/twinx" "$2"
@@ -157,7 +157,7 @@ rm -rf "$work/out" && mkdir -p "$work/out"
 image=ghcr.io/shinagawa-web/twinx/perf:$(bash lib/image-tag.sh)
 docker image inspect "$image" >/dev/null 2>&1 || docker pull -q "$image" >/dev/null 2>&1 ||
   docker build -q -t "$image" lib >/dev/null
-caps=(); for a in "$@"; do [ "$a" != --profile ] || caps=(--cap-add PERFMON); done
+caps=(); for a in "$@"; do [ "$a" != --profile ] || caps=(--cap-add PERFMON --cap-add SYS_PTRACE); done
 # Loopback only. 1000 clients and their proxied connections need file
 # descriptors, local ports and, up to v0.3.0, a thread per connection.
 exec docker run --rm --network none --user "$(id -u):$(id -g)" --cap-drop ALL "${caps[@]}" --security-opt no-new-privileges \
