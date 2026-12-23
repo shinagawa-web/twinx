@@ -1,36 +1,15 @@
-const BEGIN_REQUEST: u8 = 1;
+pub const BEGIN_REQUEST: u8 = 1;
 pub const END_REQUEST: u8 = 3;
-const PARAMS: u8 = 4;
-const STDIN: u8 = 5;
+pub const PARAMS: u8 = 4;
+pub const STDIN: u8 = 5;
 pub const STDOUT: u8 = 6;
 pub const STDERR: u8 = 7;
-const RESPONDER: u8 = 1;
 
 pub(crate) fn record(kind: u8, content: &[u8], out: &mut Vec<u8>) {
     let pad = (8 - content.len() % 8) % 8;
     out.extend_from_slice(&[1, kind, 0, 1, (content.len() >> 8) as u8, content.len() as u8, pad as u8, 0]);
     out.extend_from_slice(content);
     out.resize(out.len() + pad, 0);
-}
-
-fn length(n: usize, out: &mut Vec<u8>) {
-    if n < 128 { out.push(n as u8) } else { out.extend_from_slice(&(n as u32 | 0x8000_0000).to_be_bytes()) }
-}
-
-pub fn request(params: &[(String, Vec<u8>)], body: &[u8], (keep, ended): (bool, bool)) -> Vec<u8> {
-    let mut out = Vec::with_capacity(body.len() + 256);
-    record(BEGIN_REQUEST, &[0, RESPONDER, u8::from(keep), 0, 0, 0, 0, 0], &mut out);
-    let mut pairs = Vec::new();
-    for (name, value) in params {
-        length(name.len(), &mut pairs);
-        length(value.len(), &mut pairs);
-        pairs.extend_from_slice(name.as_bytes());
-        pairs.extend_from_slice(value);
-    }
-    pairs.chunks(32768).for_each(|c| record(PARAMS, c, &mut out));
-    record(PARAMS, &[], &mut out);
-    stdin(body, ended, &mut out);
-    out
 }
 
 pub fn stdin(body: &[u8], ended: bool, out: &mut Vec<u8>) {
@@ -112,20 +91,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn records_are_padded_to_eight() {
-        let req = request(&[("HTTP_HOST".into(), b"localhost".to_vec())], b"abc", (false, true));
-        let (kind, content, total) = whole(&req).unwrap();
-        assert_eq!((kind, &req[content], total), (BEGIN_REQUEST, &[0, 1, 0, 0, 0, 0, 0, 0][..], 16));
-        let (kind, content, total) = whole(&req[16..]).unwrap();
-        assert_eq!((kind, &req[16..][content]), (PARAMS, &b"\x09\x09HTTP_HOSTlocalhost"[..]));
-        assert_eq!(total, 8 + 20 + 4);
-        assert_eq!(req.len() % 8, 0);
-        assert_eq!(&req[req.len() - 8..], &[1, STDIN, 0, 1, 0, 0, 0, 0]);
-        assert!(whole(&req[..10]).is_none());
-        assert!(whole(&req[..3]).is_none());
-    }
-
-    #[test]
     fn invalid_record_headers_are_refused_at_their_first_wrong_byte() {
         let refused = |buf: &[u8], why: &str| assert_eq!(next(buf), Err(Invalid(format!("upstream sent {why}"))), "{buf:?}");
         refused(b"H", "unsupported FastCGI protocol version: 72");
@@ -148,21 +113,6 @@ mod tests {
     #[test]
     fn the_buffer_that_holds_a_byte_is_full_at_its_end() {
         assert_eq!([0, 99, 100, 129, 130, 131].map(|at| filled(at, (100, 30))), [100, 100, 130, 130, 160, 160]);
-    }
-
-    #[test]
-    fn keep_conn_sets_the_flag() {
-        let req = request(&[], b"", (true, true));
-        assert_eq!(&req[8..16], &[0, RESPONDER, 1, 0, 0, 0, 0, 0]);
-        assert_eq!(request(&[], b"ab", (false, false)).len(), 16 + 8 + 16);
-    }
-
-    #[test]
-    fn long_lengths_take_four_bytes() {
-        let mut out = Vec::new();
-        length(127, &mut out);
-        length(300, &mut out);
-        assert_eq!(out, [127, 0x80, 0, 1, 44]);
     }
 
     #[test]
