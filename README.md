@@ -31,7 +31,7 @@ docker run --rm --entrypoint twinx -v "$PWD/site.conf:/site.conf:ro" ghcr.io/shi
 
 **In place of nginx in docker-compose.** The image has its files where the official `nginx` image has them, so a compose file for `nginx:1.30.6` runs twinx when its `image:` line names `ghcr.io/shinagawa-web/twinx:<tag>` instead, with the same volumes. [docs/compose.md](docs/compose.md) has three such files, a static site, a proxy to an app and PHP-FPM, and how to run `twinx explain` in the running container. `<tag>` is the next release; until then the page shows how to build the image from main.
 
-**From source**, on Linux: `cargo build --release --locked` in a clone of this repository builds `target/release/twinx`. `rust-toolchain.toml` pins Rust 1.100.0, which rustup installs on the first build.
+**From source**, on Linux: `cargo build --release --locked` in a clone of this repository builds `target/release/twinx`; the binaries of the releases after v0.15.0 are also profile-guided (`packaging/pgo`), which that build is not. `rust-toolchain.toml` pins Rust 1.100.0, which rustup installs on the first build.
 
 ## Checking a configuration
 

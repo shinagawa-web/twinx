@@ -106,6 +106,8 @@ jobs:
     timeout-minutes: 40
     permissions:
       contents: read
+    outputs:
+      guided: ${{ steps.binary.outputs.guided }}
     env:
       TAG: ${{ needs.release-tag.outputs.tag }}
       ARCH: ${{ matrix.arch }}
@@ -124,17 +126,24 @@ jobs:
       - name: Load the kernel's TLS module
         run: sudo modprobe tls && test -r /proc/net/tls_stat
 
-      - name: Build twinx in CI's Rust image
+      - name: Build twinx in CI's Rust image, profile-guided when this tree has the script for it
+        id: binary
         run: |
           image=$(python3 -c "import sys; sys.path.insert(0, 'harness'); import run_tests; print(run_tests.RUST_IMAGE)")
           tree="$RUNNER_TEMP/tree"
           mkdir -p "$tree" "$RUNNER_TEMP/cargo"
           git archive HEAD | tar -x -C "$tree"
-          docker run --rm --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
-            -e HOME=/tmp -e CARGO_HOME=/cargo --tmpfs /tmp:rw,exec \
-            -v "$RUNNER_TEMP/cargo:/cargo" -v "$tree:$tree" -w "$tree" "$image" cargo build --release --locked
           mkdir -p dist
-          cp "$tree/target/release/twinx" "dist/twinx-$TAG-$ARCH-linux-gnu"
+          if [ -f packaging/pgo/build.sh ]; then
+            packaging/pgo/build.sh "$image" "$tree" "dist/twinx-$TAG-$ARCH-linux-gnu"
+            echo "guided=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "this tree has no packaging/pgo/build.sh; its binary is built without a profile"
+            docker run --rm --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
+              -e HOME=/tmp -e CARGO_HOME=/cargo --tmpfs /tmp:rw,exec \
+              -v "$RUNNER_TEMP/cargo:/cargo" -v "$tree:$tree" -w "$tree" "$image" cargo build --release --locked
+            cp "$tree/target/release/twinx" "dist/twinx-$TAG-$ARCH-linux-gnu"
+          fi
 
       - name: Run nginx-tests against nginx and against this twinx
         run: |
@@ -245,6 +254,8 @@ jobs:
           path: dist
 
       - name: Write the release notes
+        env:
+          GUIDED: ${{ needs.build.outputs.guided }}
         run: |
           python3 - <<'PY' > notes.md
           import os, subprocess, sys
@@ -252,7 +263,8 @@ jobs:
           print(flush=True)
           subprocess.run([sys.executable, "workflow/harness/release_counts.py", "dist"], check=True)
           print()
-          print("The binaries are built in rust:1.100-slim-bookworm (glibc 2.36). The JSON files hold every "
+          guided = " with a profile of twinx under load (profile-guided optimization, packaging/pgo)" if os.environ["GUIDED"] == "true" else ""
+          print(f"The binaries are built in rust:1.100-slim-bookworm (glibc 2.36){guided}. The JSON files hold every "
                 "subtest's result for nginx and for each binary.")
           wasm = f"twinx-engine-wasm-{os.environ['TAG'].removeprefix('v')}.tgz"
           url = f"https://github.com/{os.environ['GH_REPO']}/releases/download/{os.environ['TAG']}"
