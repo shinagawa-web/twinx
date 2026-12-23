@@ -2129,7 +2129,7 @@ mod tests {
             quinn_proto::TokenStore::insert(&store, "localhost", token.into());
             config.token_store(Arc::new(store));
         }
-        let endpoint = |server| quinn_proto::Endpoint::new(Arc::new(quinn_proto::EndpointConfig::default()), server, false, None);
+        let endpoint = |server| quinn_proto::Endpoint::new(Arc::new(quinn_proto::EndpointConfig::default()), server, false, Some([0; 32]));
         let now = std::time::Instant::now();
         let mut client = Peer { endpoint: endpoint(None), conn: None, addr: "127.0.0.1:4433".parse().unwrap(), inbound: Vec::new() };
         let server = Peer { endpoint: endpoint(Some(Arc::new(server))), conn: None, addr: "127.0.0.1:443".parse().unwrap(), inbound: Vec::new() };
