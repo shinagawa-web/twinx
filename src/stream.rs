@@ -501,7 +501,7 @@ mod tests {
 
     #[test]
     fn a_timer_is_moved_only_when_it_would_fire_late() {
-        block_on(async {
+        block_on(async { crate::clock::spawn_local(async {
             let (mut s, mut other) = pair().await;
             let (mut buf, mut timer) = (Vec::new(), Timer::default());
             let start = Instant::now();
@@ -515,7 +515,7 @@ mod tests {
                 assert_eq!(tokio::join!(read_until(&mut s, &mut buf, 1, &mut timer, || at(by)), send).0, 1);
                 assert_eq!(set(&timer), at(left));
             }
-        });
+        }).await.unwrap() });
     }
 
     #[test]
