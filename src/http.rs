@@ -755,7 +755,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
             shared: spare.take().unwrap_or_else(|| Rc::new(crate::vars::Shared { number: peer.1, fd: stream.tcp().map(std::os::fd::AsRawFd::as_raw_fd), nodelay: Cell::new(nodelay), held: origin.as_ref().map(|o| o.held.clone()).unwrap_or_default(), ..Default::default() })),
             ssl: ssl.clone(),
         };
-        let _ = r.shared.config.set(config.clone());
+        r.shared.config.get_or_init(|| config.clone());
         let parsed = match origin.as_mut().and_then(|o| o.fields.take()) {
             Some(f) => twinx_engine::request::parse_fields(head_of(&mut r), f.line, f.headers, &default.level),
             None => parse(&mut r, &buf[..end], &default.level, matches!(stream, Stream::Pipe(_))),
@@ -777,7 +777,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         let parsed = parsed.and_then(|()| if misdirected(r.ssl.as_deref(), r.host.as_deref(), server.level.ssl_verify_client) { Err(421) } else { Ok(()) });
         let parsed = parsed.and_then(|()| if matches!(stream, Stream::Pipe(_)) && !r.line.ends_with(" HTTP/3.0") && r.ssl.as_ref().is_none_or(|s| s.alpn != "hq-interop") && !http2(config, listen, server) { Err(421) } else { Ok(()) });
         let parsed = parsed.and_then(|()| cert_error(server.level.ssl_verify_client, r.ssl.as_deref()));
-        r.server_name = server.name.clone();
+        if !Arc::ptr_eq(&r.server_name, &server.name) { r.server_name = server.name.clone(); }
         let found = located(server, &r, &r.uri);
         let level = found.1;
         let framing = parsed.and_then(|()| framing(&r)).and_then(|n| if n.unwrap_or(0) > level.max_body { Err(413) } else { Ok(n) });
@@ -901,7 +901,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         }
         let mut shared = r.shared;
         if let Some(s) = Rc::get_mut(&mut shared) {
-            *s = crate::vars::Shared { number: s.number, fd: s.fd, nodelay: Cell::new(nodelay), ..Default::default() };
+            s.next(nodelay);
             spare = Some(shared);
         }
         if buf.is_empty() { recycle(std::mem::take(&mut buf)); }
@@ -1771,7 +1771,7 @@ pub(crate) fn script<'a, K: Run>(to: &mut Cow<'_, Request>, ops: &'a [OpOf<K>], 
     }
 }
 
-async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (prefix, level, auto): Found<'a>, mut client: Option<&mut Stream>) -> (Box<Response>, &'a Level, Option<Request>) {
+async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (prefix, level, auto): Found<'a>, client: Option<&mut Stream>) -> (Box<Response>, &'a Level, Option<Request>) {
     let unlocated = r.shared.unlocated.replace(false);
     match parsed {
         Err(CLOSED) => return (Box::new(Response { logged: Some(500), ..special(CLOSED) }), level, None),
@@ -1782,11 +1782,11 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
         Ok(()) => {}
     }
     r.shared.rewritten.set(false);
-    r.shared.referers.borrow_mut().clone_from(&level.referers);
-    r.shared.browser.borrow_mut().clone_from(&level.browser);
+    r.shared.referers.set(level.referers.as_ref());
+    r.shared.browser.set(level.browser.as_ref());
     uninitialized_warn(r, server, level);
-    r.shared.secure_link.borrow_mut().clone_from(&level.secure_link);
-    *r.shared.userid.borrow_mut() = Some(level.userid.clone());
+    r.shared.secure_link.set(level.secure_link.as_ref());
+    r.shared.userid.set(Some(&level.userid));
     if server.tables.names.files_used() {
         let files = crate::vars::Files {
             root: level.root.clone(), root_vars: level.root_vars.clone(), alias: level.alias.clone(), alias_vars: level.alias_vars.clone(),
@@ -1802,18 +1802,18 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
     let (level, moved) = (s.level, s.moved);
     uninitialized_warn(r, server, level);
     if s.proxied && level.proxy.is_none() { log_at(level, r, "alert", "no upstream configuration", ""); return (Box::new(special(500)), level, None); }
-    if let Some(resp) = ended(&to, level, prefix, stop, client.as_deref_mut()).await { return (resp, level, owned(to)); }
+    if let Some(resp) = ended(&to, level, stop) { return (resp, level, owned(to)); }
     if s.changed { let to = to.into_owned(); return (Box::new(Response { internal: Some(Box::new((to.target, Some(to.uri)))), rewritten: true, ..Response::default() }), level, None); }
     if let Some(resp) = limit_req(level, &to, client.as_deref()).await.or_else(|| limit_conn(level, &to)) { return (resp, level, owned(to)); }
     let denied = access(server, level, &mut to).await;
     if let Some(resp) = denied {
-        if resp.status == 401 && !level.auth_delay.is_zero() { tokio::time::sleep(level.auth_delay).await; }
+        if resp.status == 401 && !level.auth_delay.is_zero() { Box::pin(tokio::time::sleep(level.auth_delay)).await; }
         return (resp, level, owned(to));
     }
     mirror(server, level, &to);
     let resp = match level.proxy.as_deref().filter(|p| moved && p.uri.is_some() && level.try_files.is_none()) {
         Some(p) => Box::new(Box::pin(async { proxy(&Proxy { uri: None, ..p.clone() }, &grpc_level(level), &to, prefix, client).await }).await),
-        None => serve(&to, level, prefix, None, client).await,
+        None => serve(&to, level, prefix, client).await,
     };
     (resp, level, owned(to))
 }
@@ -1863,7 +1863,7 @@ async fn limit_req(level: &Level, r: &Request, client: Option<&Stream>) -> Optio
         crate::limit::Verdict::Pass(0, ..) => "PASSED",
         crate::limit::Verdict::Pass(ms, e, zone) => {
             log_at(level, r, crate::conf::LEVELS[severity.saturating_sub(1).max(1)], &format!("delaying request{dry}, excess: {}, by zone \"{zone}\"", excess(e)), "");
-            if !level.limit_req_dry_run && !delayed(Duration::from_millis(ms), client).await {
+            if !level.limit_req_dry_run && !Box::pin(delayed(Duration::from_millis(ms), client)).await {
                 let _ = r.shared.limit_req.set("DELAYED");
                 log_at(level, r, "info", "client prematurely closed connection", "");
                 return Some(Box::new(Response { status: 499, ..Response::default() }));
@@ -1898,7 +1898,8 @@ async fn access(server: &Server, level: &Level, to: &mut Cow<'_, Request>) -> Op
         let (on, resp) = match step {
             0 => { let verdict = crate::geo::verdict(&level.access, to.peer.ip()); (verdict.is_some(), access_rules(level, to, verdict)) }
             1 => (level.auth_basic.as_ref().is_some_and(|t| t.render(to, &Sent::default()) != "off") && level.auth_basic_user_file.is_some(), auth_basic(level, to)),
-            _ => (level.auth_request.is_some(), Box::pin(auth_request(server, level, to)).await),
+            _ if level.auth_request.is_some() => (true, Box::pin(auth_request(server, level, to)).await),
+            _ => (false, None),
         };
         match resp {
             None if on && level.satisfy_any => return None,
@@ -2290,16 +2291,17 @@ fn owned(to: Cow<'_, Request>) -> Option<Request> {
     match to { Cow::Borrowed(_) => None, Cow::Owned(to) => Some(to) }
 }
 
-async fn serve(r: &Request, level: &Level, prefix: &str, ret: Option<(u16, &Template)>, client: Option<&mut Stream>) -> Box<Response> {
-    Box::new(match (ret, &level.proxy, level.try_files.as_deref()) {
-        (Some((code, text)), _, _) if REDIRECTS.contains(&code) => redirect(code, text.render(r, &Sent::default())),
-        (Some((code, text)), _, _) if text.0.is_empty() && code >= 400 => special(code),
-        (Some((code, text)), _, _) => {
-            let (ctype, body) = ((code != 204).then(|| content_type(level, exten(&r.uri))), crate::vars::bytes(&text.value(r, &Sent::default())));
-            Response { status: code, ctype, told: (code == 304).then_some(Some(body.len())), body, ..Response::default() }
-        }
-        (None, _, Some(tf)) => try_files(tf, level, r, prefix, client).await,
-        (None, _, None) => upstream(level, r, prefix, client, || dav(level, r, prefix).or_else(|| mp4(level, r, prefix)).or_else(|| flv(level, r, prefix)).unwrap_or_else(|| file(level, r, prefix))).await,
+fn returned(r: &Request, level: &Level, code: u16, text: &Template) -> Response {
+    if REDIRECTS.contains(&code) { return redirect(code, text.render(r, &Sent::default())) }
+    if text.0.is_empty() && code >= 400 { return special(code) }
+    let (ctype, body) = ((code != 204).then(|| content_type(level, exten(&r.uri))), crate::vars::bytes(&text.value(r, &Sent::default())));
+    Response { status: code, ctype, told: (code == 304).then_some(Some(body.len())), body, ..Response::default() }
+}
+
+async fn serve(r: &Request, level: &Level, prefix: &str, client: Option<&mut Stream>) -> Box<Response> {
+    Box::new(match level.try_files.as_deref() {
+        Some(tf) => Box::pin(try_files(tf, level, r, prefix, client)).await,
+        None => upstream(level, r, prefix, client, || dav(level, r, prefix).or_else(|| mp4(level, r, prefix)).or_else(|| flv(level, r, prefix)).unwrap_or_else(|| file(level, r, prefix))).await,
     })
 }
 
@@ -2308,20 +2310,22 @@ async fn upstream(level: &Level, r: &Request, prefix: &str, client: Option<&mut 
     handled(level, r, prefix, client, otherwise).await
 }
 
+async fn fastcgi_answer(f: &Proxy, level: &Level, r: &Request, prefix: &str, client: Option<&mut Stream>) -> Response {
+    let mut resp = fastcgi(f, level, r, client).await;
+    fastcgi_store(level, r, prefix, &mut resp);
+    resp.headers.retain(|h| !fastcgi_hidden(level, &h.0));
+    if fastcgi_hidden(level, "content-type") && !resp.generated { resp.ctype = None; }
+    if level.fastcgi_force_ranges && !resp.ranges {
+        if resp.status == 200 && header(r, "range").is_some() { finish(&mut resp, (level, r)).await; }
+        allow_ranges(&mut resp, true, true);
+    }
+    resp
+}
+
 async fn handled(level: &Level, r: &Request, prefix: &str, client: Option<&mut Stream>, otherwise: impl FnOnce() -> Response) -> Response {
     match (&level.proxy, &level.fastcgi, &level.memcached) {
-        (Some(p), ..) => Box::pin(proxy(p, &grpc_level(level), r, prefix, client)).await,
-        (None, Some(f), _) => {
-            let mut resp = Box::pin(fastcgi(f, level, r, client)).await;
-            fastcgi_store(level, r, prefix, &mut resp);
-            resp.headers.retain(|h| !fastcgi_hidden(level, &h.0));
-            if fastcgi_hidden(level, "content-type") && !resp.generated { resp.ctype = None; }
-            if level.fastcgi_force_ranges && !resp.ranges {
-                if resp.status == 200 && header(r, "range").is_some() { finish(&mut resp, (level, r)).await; }
-                allow_ranges(&mut resp, true, true);
-            }
-            resp
-        }
+        (Some(p), ..) => Box::pin(async { proxy(p, &grpc_level(level), r, prefix, client).await }).await,
+        (None, Some(f), _) => Box::pin(fastcgi_answer(f, level, r, prefix, client)).await,
         (None, None, Some(m)) => Box::pin(memcached(m, level, r)).await,
         _ if level.stub_status => stub_status(r),
         _ if level.empty_gif => empty_gif(r),
@@ -4093,7 +4097,7 @@ async fn answer<'a, 'r>(server: &'a Server, r: &'r Request, parsed: Result<(), u
     realip(&server.level, &mut to);
     let rewrite = !server.level.script.is_empty() && !(server.named && server.locations.iter().any(|l| matches!(l.kind, Match::Named) && std::ptr::eq(&l.level, found.1)));
     let (mut resp, mut level, moved) = match parsed {
-        Ok(()) if rewrite => match Box::pin(server_rewrite(server, &mut to, found, client.as_deref_mut())).await {
+        Ok(()) if rewrite => match server_rewrite(server, &mut to, found) {
             Ok(found) => Box::pin(respond(server, &to, parsed, found, client.as_deref_mut())).await,
             Err((resp, level)) => (resp, level, None),
         },
@@ -4116,7 +4120,7 @@ async fn answer<'a, 'r>(server: &'a Server, r: &'r Request, parsed: Result<(), u
             if resp.as_get && next.method != "HEAD" { next.method = "GET".to_string(); }
             next.redirect(uri.unwrap_or_else(|| target.split('?').next().unwrap_or_default().to_string()), target.clone());
             let found = located(server, &to, &to.uri);
-            if rewritten || redirects > 10 { Ok(found) } else { Box::pin(server_rewrite(server, &mut to, found, client.as_deref_mut())).await }
+            if rewritten || redirects > 10 { Ok(found) } else { server_rewrite(server, &mut to, found) }
         };
         let moved;
         (resp, level, moved) = match found {
@@ -4134,25 +4138,25 @@ async fn answer<'a, 'r>(server: &'a Server, r: &'r Request, parsed: Result<(), u
     (resp, level, match to { Cow::Borrowed(_) => None, Cow::Owned(to) => Some(Box::new(to)) })
 }
 
-async fn server_rewrite<'a>(server: &'a Server, to: &mut Cow<'_, Request>, found: Found<'a>, client: Option<&mut Stream>) -> Result<Found<'a>, (Box<Response>, &'a Level)> {
+fn server_rewrite<'a>(server: &'a Server, to: &mut Cow<'_, Request>, found: Found<'a>) -> Result<Found<'a>, (Box<Response>, &'a Level)> {
     if server.level.script.is_empty() { return Ok(found); }
-    to.shared.referers.borrow_mut().clone_from(&server.level.referers);
-    to.shared.browser.borrow_mut().clone_from(&server.level.browser);
+    to.shared.referers.set(server.level.referers.as_ref());
+    to.shared.browser.set(server.level.browser.as_ref());
     uninitialized_warn(&**to, server, &server.level);
-    to.shared.secure_link.borrow_mut().clone_from(&server.level.secure_link);
-    *to.shared.userid.borrow_mut() = Some(server.level.userid.clone());
+    to.shared.secure_link.set(server.level.secure_link.as_ref());
+    to.shared.userid.set(Some(&server.level.userid));
     let mut s = Script { proxied: false, ..Script::new(&server.level, false) };
     let stop = script(to, &server.level.script, &mut s);
-    match ended(to, s.level, "", stop, client).await {
+    match ended(to, s.level, stop) {
         Some(resp) => { to.shared.unlocated.set(false); Err((resp, s.level)) }
         None if s.moved => Ok(located(server, to, &to.uri)),
         None => Ok(found),
     }
 }
 
-async fn ended(to: &Request, level: &Level, prefix: &str, stop: Stop<'_>, client: Option<&mut Stream>) -> Option<Box<Response>> {
+fn ended(to: &Request, level: &Level, stop: Stop<'_>) -> Option<Box<Response>> {
     match stop {
-        Stop::Return(code, text) => Some(serve(to, level, prefix, Some((code, text)), client).await),
+        Stop::Return(code, text) => Some(Box::new(returned(to, level, code, text))),
         Stop::Answer(resp) => Some(resp),
         Stop::No | Stop::Yes => None,
     }
@@ -4644,8 +4648,8 @@ fn error_log(level: &Level, r: &Request, msg: &str) {
 }
 
 fn uninitialized_warn(r: &Request, server: &Server, level: &Level) {
-    *r.shared.tables.borrow_mut() = Some(server.tables.clone());
-    if !server.tables.set.is_empty() { *r.shared.uninitialized.borrow_mut() = level.uninitialized_variable_warn.then(|| level.error_log.clone()); }
+    r.shared.tables.set(Some(&server.tables));
+    if !server.tables.set.is_empty() { r.shared.uninitialized.set(level.uninitialized_variable_warn.then_some(&level.error_log)); }
 }
 
 fn log_at(level: &Level, r: &Request, severity: &str, msg: &str, upstream: &str) {
@@ -6275,6 +6279,15 @@ pub(crate) mod tests {
             let spawned = size_of_val(&*wrapped);
             assert!(spawned <= size + 16, "{spawned} bytes spawned for a {size} byte connection");
         });
+    }
+
+    #[test]
+    fn the_future_of_an_answer_is_small() {
+        let config = crate::conf::build(&crate::config::parse("events { } http { server { } }", std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
+        let (_, r) = request("GET / HTTP/1.0\n\n");
+        let server = &config.servers[0];
+        let size = size_of_val(&respond(server, &r, Ok(()), located(server, &r, &r.uri), None));
+        assert!(size < 1024, "{size} bytes");
     }
 
     #[test]

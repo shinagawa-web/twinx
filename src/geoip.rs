@@ -127,7 +127,7 @@ fn float(v: f32) -> Vec<u8> {
 }
 
 pub fn value(name: &str, r: &Request) -> Option<Vec<u8>> {
-    let conf = r.shared.tables.borrow().as_ref()?.geoip.clone()?;
+    let conf = r.shared.tables.get()?.geoip.clone()?;
     let peer = crate::geo::mapped(r.peer.ip());
     let addr = match crate::vars::header(r, "x-forwarded-for") { Some(xff) if !conf.proxies.is_empty() => crate::geo::forwarded(peer, &xff, &conf.proxies, conf.recursive), _ => peer };
     lookup(&conf, name, addr)
