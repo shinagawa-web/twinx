@@ -1176,8 +1176,8 @@ impl FileBody {
 
 fn from_cache(body: Arc<Vec<u8>>, source: Option<Arc<crate::cache::Source>>) -> (Option<Arc<Vec<u8>>>, Option<Box<FileBody>>) {
     let Some(source) = source else { return (Some(body), None) };
-    let (start, len, path) = (source.start, source.len, source.path.clone());
-    let file = match Arc::try_unwrap(source) { Ok(s) => Ok(s.file), Err(s) => s.file.try_clone() };
+    let (start, len) = (source.start, source.len);
+    let (file, path) = match Arc::try_unwrap(source) { Ok(s) => (Ok(s.file), s.path), Err(s) => (s.file.try_clone(), s.path.clone()) };
     match file {
         Ok(file) => (None, Some(Box::new(FileBody { file, path, start, len, coder: None, directio: 0 }))),
         Err(_) => (None, None),
@@ -2539,12 +2539,12 @@ fn hidden_params(set: &[(String, Template, bool)], cached: bool) -> Vec<&str> {
 async fn fastcgi(f: &Proxy, level: &Level, r: &Request, client: Option<&mut Stream>) -> Response {
     let get = matches!(r.method.as_str(), "GET" | "HEAD") || r.method == "POST" && level.fastcgi_cache_post;
     let Ok(zone) = cache_zone(level.fastcgi_cache.as_ref().filter(|_| get), level, r) else { return special(500) };
-    let key = zone.map(|z| z.resolve(&level.fastcgi_cache_key.as_ref().map_or_else(String::new, |k| k.render(r, &Sent::default())), &r.headers)).unwrap_or_default();
+    let main = zone.and(level.fastcgi_cache_key.as_ref()).map_or_else(String::new, |k| k.render(r, &Sent::default()));
     let any_set = |t: &[Template]| t.iter().any(|t| !matches!(t.render(r, &Sent::default()).as_str(), "" | "0"));
     let bypass = zone.is_some() && any_set(&level.fastcgi_cache_bypass);
+    let (key, found) = cache_look(zone, bypass, &main, r);
     let noted = |status| { if zone.is_some() { *r.shared.cache_status.lock().unwrap() = Some(status); } };
-    if let Some(e) = zone.filter(|_| !bypass).and_then(|z| z.get_open(&key)) { noted("HIT"); return fastcgi_hit(e) }
-    let stale = zone.filter(|_| !bypass).and_then(|z| z.stale_open(&key));
+    let stale = match found { Some(e) if e.fresh() => { noted("HIT"); return fastcgi_hit(e) } found => found };
     let updating = |e: &crate::cache::Entry| e.updating() || level.fastcgi_cache_use_stale.iter().any(|c| c == "updating");
     let refresh = zone.filter(|_| stale.is_some() && !r.shared.updater).map(|z| z.refresh(&key));
     if let Some(e) = stale.clone().filter(|e| matches!(refresh, Some(None)) && updating(e)) { noted("UPDATING"); return fastcgi_hit(e) }
@@ -4553,6 +4553,14 @@ fn cache_zone<'a>(zone: Option<&'a crate::conf::CacheZone>, level: &Level, r: &R
     }
 }
 
+fn cache_look(zone: Option<&Arc<crate::cache::Zone>>, bypass: bool, main: &str, r: &Request) -> (String, Option<crate::cache::Entry>) {
+    match zone {
+        Some(z) if bypass => (z.resolve(main, &r.headers), None),
+        Some(z) => z.look(main, &r.headers),
+        None => (String::new(), None),
+    }
+}
+
 fn error_log(level: &Level, r: &Request, msg: &str) {
     log_at(level, r, "error", msg, "")
 }
@@ -4773,9 +4781,9 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let Ok(cache) = cache_zone(level.proxy_cache.as_ref().filter(|_| get), level, r) else { return special(500) };
     let to_host = Sent { proxy_host: Some(host.clone()), ..Sent::default() };
     let main = if cache.is_some() { level.proxy_cache_key.as_ref().map_or_else(|| format!("{}://{host}{uri}", if p.ssl { "https" } else { "http" }), |k| k.render(r, &to_host)) } else { String::new() };
-    let key = cache.map_or_else(String::new, |z| z.resolve(&main, &r.headers));
     let any_set = |t: &[Template]| t.iter().any(|t| !matches!(t.render(r, &to_host).as_str(), "" | "0"));
     let bypass = cache.is_some() && any_set(&level.proxy_cache_bypass);
+    let (key, found) = cache_look(cache, bypass, &main, r);
     let ignored = |name: &str| level.proxy_ignore_headers.iter().any(|i| i == name);
     let hit = |e: crate::cache::Entry| {
         let status_line = e.line.map(|l| Box::new(crate::vars::bytes(&l).into_boxed_slice()));
@@ -4789,8 +4797,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         resp
     };
     let noted = |status| { if cache.is_some() { *r.shared.cache_status.lock().unwrap() = Some(status); } };
-    if let Some(e) = cache.filter(|_| !bypass).and_then(|z| z.get_open(&key)) { noted("HIT"); return hit(e) }
-    let stale = cache.filter(|_| !bypass).and_then(|z| z.stale_open(&key));
+    let stale = match found { Some(e) if e.fresh() => { noted("HIT"); return hit(e) } found => found };
     let updating = |e: &crate::cache::Entry| e.updating() || level.proxy_cache_use_stale.iter().any(|c| c == "updating");
     let refresh = cache.filter(|_| stale.is_some() && !r.shared.updater).map(|z| z.refresh(&key));
     if let Some(e) = stale.clone().filter(|e| matches!(refresh, Some(None)) && updating(e)) { noted("UPDATING"); return hit(e) }

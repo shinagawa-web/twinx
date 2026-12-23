@@ -42,6 +42,16 @@ impl Entry {
         modified.into_iter().chain(header("etag").filter(|e| !e.is_empty()).map(|e| ("If-None-Match", e))).collect()
     }
 
+    pub fn fresh(&self) -> bool {
+        self.until >= crate::clock::seconds()
+    }
+
+    fn other_key(&self, key: &str, request: &[(String, String)]) -> Option<String> {
+        if self.vary.is_empty() { return None }
+        let v = variant(&self.vary, request);
+        (v != self.variant).then(|| format!("{key}\n{v}"))
+    }
+
     pub fn erring(&self) -> bool {
         self.until.saturating_add(self.error) >= crate::clock::seconds()
     }
@@ -354,7 +364,10 @@ impl Zone {
     }
 
     fn with<R>(&self, key: &str, f: impl FnOnce(&mut Table, usize) -> R) -> R {
-        let md5 = digest(key);
+        self.with_digest(digest(key), f)
+    }
+
+    fn with_digest<R>(&self, md5: [u8; 16], f: impl FnOnce(&mut Table, usize) -> R) -> R {
         self.keys().locked(|t| {
             let i = match t.find(&md5) {
                 Some(i) => i,
@@ -421,9 +434,9 @@ impl Zone {
         Duration::from_secs(wait)
     }
 
-    fn touched(&self, key: &str) {
+    fn touched(&self, md5: [u8; 16]) -> bool {
         let now = crate::clock::seconds();
-        self.with(key, |t, i| { t.push(i); t.slots[i].accessed = now })
+        self.with_digest(md5, |t, i| { t.push(i); t.slots[i].accessed = now; !t.head.warm || t.slots[i].exists })
     }
 
     fn file(&self, dir: &std::path::Path, key: &str) -> std::path::PathBuf {
@@ -431,24 +444,34 @@ impl Zone {
     }
 
     fn named(&self, dir: &std::path::Path, md5: &[u8; 16]) -> std::path::PathBuf {
-        let name = md5.iter().map(|b| format!("{b:02x}")).collect::<String>();
-        let (mut path, mut end) = (dir.to_path_buf(), name.len());
+        let mut hex = [0; 32];
+        for (two, b) in hex.chunks_exact_mut(2).zip(md5) {
+            two.copy_from_slice(&[b"0123456789abcdef"[usize::from(b >> 4)], b"0123456789abcdef"[usize::from(b & 15)]]);
+        }
+        let name = std::str::from_utf8(&hex).unwrap_or_default();
+        let mut path = std::path::PathBuf::with_capacity(dir.as_os_str().len() + 1 + self.levels.iter().map(|l| l + 1).sum::<usize>() + name.len());
+        path.push(dir);
+        let mut end = name.len();
         for &l in &self.levels { path.push(&name[end - l..end]); end -= l; }
-        path.join(name)
+        path.push(name);
+        path
     }
 
-    fn kept<'a>(&self, entries: &'a mut HashMap<String, Entry>, key: &str) -> Option<&'a Entry> {
-        self.touched(key);
-        let Some(dir) = &self.dir else { return entries.get(key) };
+    fn kept<'a>(&self, entries: &'a mut HashMap<String, Entry>, key: &str) -> Option<Kept<'a>> {
         let md5 = digest(key);
-        if !self.keys().locked(|t| !t.head.warm || t.find(&md5).is_some_and(|i| t.slots[i].exists)) { entries.remove(key); return None }
-        let file = std::fs::File::open(self.file(dir, key)).ok();
-        let stamp = file.as_ref().and_then(stamped);
-        if stamp.is_none() || entries.get(key).and_then(|e| e.stamp) != stamp {
+        let there = self.touched(md5);
+        let Some(dir) = &self.dir else { return entries.get(key).map(|e| (e, None)) };
+        if !there { entries.remove(key); return None }
+        let path = self.named(dir, &md5);
+        let opened = std::fs::File::open(&path).ok().and_then(|f| stamped(&f).map(|s| (f, s)));
+        let Some((file, stamp)) = opened else { entries.remove(key); return None };
+        if entries.get(key).and_then(|e| e.stamp) != Some(stamp) {
             entries.remove(key);
-            if let (Some(f), Some(s)) = (file, stamp) && let Some((e, at, _)) = located(&f, key, s.3) { entries.insert(key.to_string(), Entry { stamp, at, ..e }); self.record(key); }
+            let (e, at, _) = located(&file, key, stamp.3)?;
+            entries.insert(key.to_string(), Entry { stamp: Some(stamp), at, ..e });
+            self.record(key);
         }
-        entries.get(key)
+        entries.get(key).map(|e| (e, Some((file, path))))
     }
 
     #[cfg(test)]
@@ -464,9 +487,19 @@ impl Zone {
     }
 
     pub fn resolve(&self, key: &str, request: &[(String, String)]) -> String {
-        match self.kept(&mut self.entries.lock().unwrap(), key).map(|e| (variant(&e.vary, request), e)) {
-            Some((v, e)) if !e.vary.is_empty() && v != e.variant => format!("{key}\n{v}"),
-            _ => key.to_string(),
+        self.kept(&mut self.entries.lock().unwrap(), key).and_then(|(e, _)| e.other_key(key, request)).unwrap_or_else(|| key.to_string())
+    }
+
+    pub fn look(&self, key: &str, request: &[(String, String)]) -> (String, Option<Entry>) {
+        let mut entries = self.entries.lock().unwrap();
+        let found = self.kept(&mut entries, key);
+        match found.as_ref().and_then(|(e, _)| e.other_key(key, request)) {
+            None => (key.to_string(), found.and_then(opened)),
+            Some(other) => {
+                drop(found);
+                let e = self.kept(&mut entries, &other).and_then(opened);
+                (other, e)
+            }
         }
     }
 
@@ -508,34 +541,18 @@ impl Zone {
 
     #[cfg(test)]
     pub fn get(&self, key: &str) -> Option<Entry> {
-        let e = self.kept(&mut self.entries.lock().unwrap(), key).filter(|e| e.until >= crate::clock::seconds()).cloned()?;
+        let e = self.kept(&mut self.entries.lock().unwrap(), key).map(|k| k.0).filter(|e| e.fresh()).cloned()?;
         self.filled(key, e)
     }
 
     #[cfg(test)]
     pub fn stale(&self, key: &str) -> Option<Entry> {
-        let e = self.kept(&mut self.entries.lock().unwrap(), key).cloned()?;
+        let e = self.kept(&mut self.entries.lock().unwrap(), key).map(|k| k.0).cloned()?;
         self.filled(key, e)
     }
 
     pub fn get_open(&self, key: &str) -> Option<Entry> {
-        let e = self.kept(&mut self.entries.lock().unwrap(), key).filter(|e| e.until >= crate::clock::seconds()).cloned()?;
-        self.opened(key, e)
-    }
-
-    pub fn stale_open(&self, key: &str) -> Option<Entry> {
-        let e = self.kept(&mut self.entries.lock().unwrap(), key).cloned()?;
-        self.opened(key, e)
-    }
-
-    fn opened(&self, key: &str, e: Entry) -> Option<Entry> {
-        let (Some(dir), Some(stamp)) = (&self.dir, e.stamp) else { return Some(e) };
-        let path = self.file(dir, key);
-        let file = std::fs::File::open(&path).ok()?;
-        if stamped(&file) != Some(stamp) { return None }
-        let len = stamp.3.checked_sub(e.at)?;
-        let start = e.at;
-        Some(Entry { source: Some(Arc::new(Source { file, path, start, len })), ..e })
+        self.kept(&mut self.entries.lock().unwrap(), key).filter(|k| k.0.fresh()).and_then(opened)
     }
 
     pub fn refresh(&self, key: &str) -> Option<Refresh<'_>> {
@@ -575,7 +592,7 @@ impl Zone {
             Some(temp) => if let Err(msg) = self.save_through(key, &e, temp) { return Some(msg) },
             None => self.save(key, &e),
         }
-        self.touched(key);
+        self.touched(digest(key));
         self.entries.lock().unwrap().insert(key.to_string(), e);
         self.record(key);
         None
@@ -642,6 +659,14 @@ fn write_numbered(file: &std::path::Path, data: &[u8]) -> std::io::Result<std::p
             Err(e) => return Err(e),
         }
     }
+}
+
+type Kept<'a> = (&'a Entry, Option<(std::fs::File, std::path::PathBuf)>);
+
+fn opened((e, file): Kept) -> Option<Entry> {
+    let (Some((file, path)), Some(stamp)) = (file, e.stamp) else { return Some(e.clone()) };
+    let (start, len) = (e.at, stamp.3.checked_sub(e.at)?);
+    Some(Entry { source: Some(Arc::new(Source { file, path, start, len })), ..e.clone() })
 }
 
 fn stamped(f: &std::fs::File) -> Option<(u64, i64, i64, u64)> {
@@ -1037,13 +1062,60 @@ mod tests {
         z.put(("k", "k"), (200, None, Vec::new(), body.clone()), (Some(body.len()), None, Vec::new()), (crate::clock::seconds() - 1, 0, 0), (Vec::new(), &[]), None);
         z.entries.lock().unwrap().clear();
         assert!(z.get_open("k").is_none());
-        let e = z.stale_open("k").unwrap();
+        let (key, e) = z.look("k", &[]);
+        let e = e.unwrap();
+        assert!(key == "k" && !e.fresh());
         let source = e.source.as_ref().unwrap();
         assert!(e.body.is_empty() && source.len == body.len() as u64);
         let mut read = vec![0; body.len()];
         std::os::unix::fs::FileExt::read_exact_at(&source.file, &mut read, source.start).unwrap();
         assert!(read == body && source.path == z.file(&dir, "k"));
         assert!(z.entries.lock().unwrap().get("k").unwrap().source.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sent(e: &Entry) -> Vec<u8> {
+        let source = e.source.as_ref().unwrap();
+        let mut read = vec![0; source.len as usize];
+        std::os::unix::fs::FileExt::read_exact_at(&source.file, &mut read, source.start).unwrap();
+        read
+    }
+
+    #[test]
+    fn one_look_finds_the_variant() {
+        let (z, dir) = zone("look", 1 << 20, (u64::MAX, 0), Manager::default());
+        let valid = (crate::clock::seconds() + 60, 0, 0);
+        let (one, two, three) = (h(&[("Foo", "1")]), h(&[("Foo", "2")]), h(&[("Foo", "3")]));
+        let put = |at: &str, body: &str, request: &[(String, String)]| assert!(z.put(("k", at), (200, None, Vec::new(), body.as_bytes().to_vec()), (None, None, Vec::new()), valid, (vec!["foo".into()], request), None).is_none());
+        let (key, none) = z.look("k", &one);
+        assert!(key == "k" && none.is_none());
+        put("k", "one", &one);
+        put("k\nfoo:2\n", "two", &two);
+        for (request, at, body) in [(&one, "k", Some("one")), (&two, "k\nfoo:2\n", Some("two")), (&three, "k\nfoo:3\n", None)] {
+            let (key, e) = z.look("k", request);
+            assert_eq!((key.as_str(), e.as_ref().map(sent)), (at, body.map(|b| b.as_bytes().to_vec())));
+            assert!(key == z.resolve("k", request) && e.is_none_or(|e| e.fresh()));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn found_file_outlives_its_replacement() {
+        let (z, dir) = zone("replaced", 1 << 20, (u64::MAX, 0), Manager::default());
+        let other = Zone::at(dir.clone(), &[], ("replaced", 1 << 20), 600, (u64::MAX, 0), (Manager::default(), Manager::default(), false)).unwrap();
+        let put = |z: &Zone, body: &str| assert!(z.put(("k", "k"), (200, None, Vec::new(), body.as_bytes().to_vec()), (None, None, Vec::new()), (crate::clock::seconds() + 60, 0, 0), (Vec::new(), &[]), None).is_none());
+        put(&z, "first");
+        let first = z.look("k", &[]).1.unwrap();
+        put(&other, "the second");
+        assert_eq!((sent(&first), sent(&z.look("k", &[]).1.unwrap())), (b"first".to_vec(), b"the second".to_vec()));
+        let second = z.look("k", &[]).1.unwrap();
+        other.with("k", |t, i| other.remove(t, i));
+        assert!(z.look("k", &[]).1.is_none() && z.entries.lock().unwrap().is_empty());
+        assert_eq!(sent(&second), b"the second");
+        put(&z, "third");
+        std::fs::copy(z.file(&dir, "k"), z.file(&dir, "j")).unwrap();
+        z.with("j", |t, i| t.slots[i].exists = true);
+        assert!(z.look("j", &[]).1.is_none() && z.look("k", &[]).1.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
