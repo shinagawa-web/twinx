@@ -133,26 +133,35 @@ pub fn built(plain: &[ReqPlain], zones: &[Arc<Zone>]) -> Vec<Limit> {
     plain.iter().filter_map(|p| zones.iter().find(|z| z.name == p.zone).map(|zone| Limit { zone: Arc::clone(zone), burst: p.burst, delay: p.delay })).collect()
 }
 
-fn excess(limit: &Limit, key: &[u8], now: u64) -> u64 {
-    let Some(v) = shm(&limit.zone.shm).get(key, 0) else { return 0 };
-    let (excess, last) = (u64::from_le_bytes(v[..8].try_into().unwrap()), u64::from_le_bytes(v[8..16].try_into().unwrap()));
+fn excess(limit: &Limit, stored: Option<[u8; 16]>, now: u64) -> u64 {
+    let Some(v) = stored.map(u128::from_le_bytes) else { return 0 };
+    let (excess, last) = (v as u64, (v >> 64) as u64);
     (excess + 1000).saturating_sub(limit.zone.rate.saturating_mul(now.saturating_sub(last)) / 1000)
+}
+
+fn stored(excess: u64, now: u64) -> [u8; 16] {
+    (u128::from(now) << 64 | u128::from(excess)).to_le_bytes()
 }
 
 pub fn verdict<'a>(limits: &'a [Limit], r: &Request) -> Option<Verdict<'a>> {
     let now = crate::clock::tick_msec();
     let mut found = Vec::new();
-    for limit in limits {
+    for (i, limit) in limits.iter().enumerate() {
         let key = crate::vars::bytes(&limit.zone.key.render(r, &Sent::default()));
         if key.is_empty() || key.len() > usize::from(u16::MAX) { continue }
-        let excess = excess(limit, &key, now);
+        let (mut over, last) = (0, i + 1 == limits.len());
+        shm(&limit.zone.shm).update(&key, |v| {
+            over = excess(limit, v, now);
+            (last && over <= limit.burst).then(|| stored(over, now))
+        });
+        let excess = over;
         if excess > limit.burst { return Some(Verdict::Reject(excess, &limit.zone.name)) }
-        found.push((limit, key, excess));
+        found.push((limit, key, excess, last));
     }
-    for (limit, key, excess) in &found {
-        shm(&limit.zone.shm).put(key, &[excess.to_le_bytes(), now.to_le_bytes()].concat(), u64::MAX);
+    for (limit, key, excess, _) in found.iter().filter(|f| !f.3) {
+        shm(&limit.zone.shm).put(key, &stored(*excess, now), u64::MAX);
     }
-    let delay = |(l, _, e): &&(&Limit, Vec<u8>, u64)| e.saturating_sub(l.delay) * 1000 / l.zone.rate;
+    let delay = |(l, _, e, _): &&(&Limit, Vec<u8>, u64, bool)| e.saturating_sub(l.delay) * 1000 / l.zone.rate;
     let last = found.last()?;
     let most = found.iter().rev().fold(last, |most, f| if delay(&f) > delay(&most) { f } else { most });
     Some(Verdict::Pass(delay(&most), most.2, &most.0.zone.name))
@@ -263,5 +272,23 @@ mod tests {
         assert_eq!(verdicts[3].2, "z");
         let none = [Limit { zone: Arc::new(Zone { name: "n".into(), key: Template::parse("$arg_none").unwrap(), rate: 1000, shm }), burst: 0, delay: 0 }];
         assert!(verdict(&none, &r).is_none());
+    }
+
+    #[test]
+    fn a_request_refused_by_one_zone_counts_in_none() {
+        let limit = |name: &str, key: &str, burst: u64| Limit { zone: Arc::new(Zone { name: name.into(), key: Template::parse(key).unwrap(), rate: 1, shm: Shm::from(crate::shm::zone(name, 64 << 10).unwrap()) }), burst, delay: burst };
+        let (a, b, none) = (limit("req_two_a", "$remote_addr", 5000), limit("req_two_b", "$remote_addr", 1000), limit("req_two_none", "$arg_none", 0));
+        let r = crate::vars::tests::request();
+        let key = crate::vars::bytes(&a.zone.key.render(&r, &Sent::default()));
+        let kept = |l: &Limit| l.zone.shm.get().unwrap().get(&key, 0).map(|v| excess(l, v.try_into().ok(), 0) - 1000);
+        let both = [a.clone(), b.clone()];
+        assert!(matches!(verdict(&both, &r), Some(Verdict::Pass(0, 0, _))) && matches!(verdict(&both, &r), Some(Verdict::Pass(..))));
+        let before = (kept(&a), kept(&b));
+        assert!(before.0.is_some_and(|e| e > 0) && before.1.is_some_and(|e| e > 0));
+        assert!(matches!(verdict(&both, &r), Some(Verdict::Reject(_, "req_two_b"))));
+        assert_eq!((kept(&a), kept(&b)), before);
+        assert!(matches!(verdict(&[a.clone(), none], &r), Some(Verdict::Pass(..))));
+        assert!(kept(&a) > before.0);
+        assert_eq!(kept(&b), before.1);
     }
 }
