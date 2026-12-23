@@ -634,7 +634,7 @@ def udp_load(port, q, seconds, load_cpu):
 
 def gap_load(port, q, seconds, load_cpu):
     cmd = ["taskset", "-c", cpu_list(load_cpu), "python3", "/perf/gap.py", str(port), str(q["connections"]), str(seconds),
-           str(len(load_cpu)), "2" if q.get("burst") else "1" if q.get("close") else "0", q["path"]]
+           str(len(load_cpu)), "2" if q.get("burst") else "1" if q.get("close") else "0", q["path"], "1" if q.get("nodelay") else "0"]
     out = subprocess.run(cmd, capture_output=True, text=True, timeout=seconds + 60)
     try:
         return json.loads(out.stdout)
@@ -1022,11 +1022,13 @@ def main():
             return servers[name]
 
         if q.get("tool") != "udp":
-            for turn in range(2):
+            closing = q
+            for turn, (nodelay, tickets) in enumerate([(True, False), (False, False), (False, True), (True, True)]):
+                q = {**closing, "server": closing["server"].replace("ssl_session_tickets off;", "ssl_session_tickets on;" if tickets else "ssl_session_tickets off;")}
                 for name in ("nginx", "twinx"):
                     s = up(name)
-                    r = load(s.port, {**q, "tool": "gap", "burst": True}, 6, load_cpu)
-                    say(q["name"], name, turn, json.dumps(r))
+                    r = load(s.port, {**q, "tool": "gap", "burst": True, "nodelay": nodelay}, 6, load_cpu)
+                    say("nodelay", nodelay, "tickets", tickets, name, json.dumps(r))
                     stop(name)
             return
         wrapper, plain = f"{WORK}/tuned", binaries["twinx"]

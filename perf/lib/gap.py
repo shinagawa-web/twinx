@@ -79,6 +79,8 @@ def burst(port, count, rounds, path, start):
         for _ in range(count):
             raw = socket.socket()
             raw.setblocking(False)
+            if len(sys.argv) > 7 and sys.argv[7] == "1":
+                raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             raw.connect_ex(("127.0.0.1", port))
             s = context.wrap_socket(raw, server_hostname="localhost", do_handshake_on_connect=False)
             slots[s.fileno()] = [s, 0, 0]
