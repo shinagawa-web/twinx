@@ -34,7 +34,7 @@ use crate::vars::{Evaluate, Part, Render, Template};
 use crate::expires;
 use crate::shm::{Counted, Phase, Stat};
 use crate::upstream::{Addr, Conn, Held, Peer, Upstream};
-use crate::vars::{Request, Sent};
+use crate::vars::{Field, Request, Sent, Text};
 use crate::spool::{Spool, open_new};
 use crate::stream::{Flush, Pipe, Stream, Writing, at_once, buffer, read_into, read_more, read_until, recycle, unless_closed, within, write_all};
 
@@ -1178,7 +1178,7 @@ fn header<'a>(r: &'a Request, name: &str) -> Option<&'a str> {
 pub(crate) struct Response {
     status: u16,
     ctype: Option<Cow<'static, str>>,
-    headers: Vec<(String, String)>,
+    headers: Vec<Field>,
     body: Vec<u8>,
     cached: Option<Arc<Vec<u8>>>,
     file: Option<Box<FileBody>>,
@@ -1725,7 +1725,7 @@ const TO_HTTPS: &str = "The plain HTTP request was sent to HTTPS port";
 
 fn redirect(status: u16, location: String) -> Response {
     let mut resp = special(status);
-    resp.headers.push(("Location".to_string(), location));
+    resp.headers.push(("Location".into(), location.into()));
     resp
 }
 
@@ -1932,7 +1932,7 @@ fn auth_basic(level: &Level, r: &Request) -> Option<Box<Response>> {
     if realm == "off" { return None }
     let challenge = || {
         let mut resp = special(401);
-        resp.headers.push(("WWW-Authenticate".into(), format!("Basic realm=\"{realm}\"")));
+        resp.headers.push(("WWW-Authenticate".into(), format!("Basic realm=\"{realm}\"").into()));
         Some(Box::new(resp))
     };
     let Some((user, key)) = crate::vars::basic_credentials(r) else {
@@ -2085,7 +2085,7 @@ fn ssis(level: &Level, resp: &Response) -> bool {
 async fn ssi(server: &Server, level: &Level, r: &Request, resp: &mut Response) {
     let kept = |name: &str| !["content-length", "accept-ranges"].iter().chain(if level.ssi_last_modified { &[][..] } else { &["last-modified", "etag"][..] }).any(|n| name.eq_ignore_ascii_case(n));
     resp.headers.retain(|h| kept(&h.0));
-    resp.headers.retain_mut(|h| !h.0.eq_ignore_ascii_case("etag") || h.1.starts_with("W/") || h.1.starts_with('"') && { h.1.insert_str(0, "W/"); true });
+    resp.headers.retain_mut(|h| !h.0.eq_ignore_ascii_case("etag") || h.1.starts_with("W/") || h.1.starts_with('"') && { h.1 = format!("W/{}", h.1).into(); true });
     (resp.told, resp.unknown_length, resp.ranges) = (None, true, false);
     if r.method == "HEAD" { return; }
     let url = resp.rest.as_ref().map(|rest| rest.url());
@@ -2266,7 +2266,7 @@ fn sub_filter(level: &Level, r: &Request, resp: &mut Response, m: Box<crate::sub
     let dropped = |name: &str| name.eq_ignore_ascii_case("content-length") || !proxied && name.eq_ignore_ascii_case("accept-ranges")
         || !level.sub_filter_last_modified && (name.eq_ignore_ascii_case("last-modified") || name.eq_ignore_ascii_case("etag"));
     resp.headers.retain(|h| !dropped(&h.0));
-    resp.headers.retain_mut(|h| !h.0.eq_ignore_ascii_case("etag") || h.1.starts_with("W/") || h.1.starts_with('"') && { h.1.insert_str(0, "W/"); true });
+    resp.headers.retain_mut(|h| !h.0.eq_ignore_ascii_case("etag") || h.1.starts_with("W/") || h.1.starts_with('"') && { h.1 = format!("W/{}", h.1).into(); true });
     (resp.told, resp.unknown_length, resp.ranges) = (None, true, false);
     if r.method == "HEAD" { return; }
     if streamed {
@@ -2278,7 +2278,7 @@ fn sub_filter(level: &Level, r: &Request, resp: &mut Response, m: Box<crate::sub
 
 async fn addition(server: &Server, level: &Level, r: &Request, resp: &mut Response) {
     resp.headers.retain(|h| !h.0.eq_ignore_ascii_case("content-length") && !h.0.eq_ignore_ascii_case("accept-ranges"));
-    resp.headers.retain_mut(|h| !h.0.eq_ignore_ascii_case("etag") || h.1.starts_with("W/") || h.1.starts_with('"') && { h.1.insert_str(0, "W/"); true });
+    resp.headers.retain_mut(|h| !h.0.eq_ignore_ascii_case("etag") || h.1.starts_with("W/") || h.1.starts_with('"') && { h.1 = format!("W/{}", h.1).into(); true });
     (resp.told, resp.unknown_length, resp.ranges) = (None, true, false);
     if r.method == "HEAD" { return; }
     let before = if level.addition[0].is_empty() { Some(Vec::new()) } else { sub_body(server, r, (&level.addition[0], &level.addition[0]), &RefCell::default()).await };
@@ -2397,7 +2397,7 @@ async fn sliced(level: &Level, r: &Request, prefix: &str) -> Response {
     let start = size * (slice_start(r) / size);
     let mut first = slice_at(level, r, prefix, start).await;
     if first.status != 206 { return first }
-    let etag = first.headers.iter().find(|h| h.0.eq_ignore_ascii_case("etag")).map(|h| h.1.clone());
+    let etag = first.headers.iter().find(|h| h.0.eq_ignore_ascii_case("etag")).map(|h| h.1.to_string());
     let Ok((mut next, complete)) = slice_checked(level, r, &first, (start, None)) else { return special(444) };
     first.headers.retain(|h| !h.0.eq_ignore_ascii_case("content-range") && !h.0.eq_ignore_ascii_case("accept-ranges"));
     (first.status, first.status_line, first.told, first.ranges, first.single_range) = (200, None, None, true, true);
@@ -2420,7 +2420,7 @@ async fn sliced(level: &Level, r: &Request, prefix: &str) -> Response {
     let window = wanted.unwrap_or((at, end));
     first.body = if at == start { windowed(got, start, window) } else { Vec::new() };
     if let Some((from, to)) = wanted {
-        first.headers.push(("Content-Range".into(), format!("bytes {from}-{}/{complete}", to - 1)));
+        first.headers.push(("Content-Range".into(), format!("bytes {from}-{}/{complete}", to - 1).into()));
         (first.status, first.ranges) = (206, false);
     }
     if next < end {
@@ -2571,7 +2571,7 @@ const GIF: [u8; 43] = *b"GIF89a\x01\x00\x01\x00\x80\x01\x00\x00\x00\x00\xff\xff\
 fn empty_gif(r: &Request) -> Response {
     if r.method != "GET" && r.method != "HEAD" { return special(405) }
     let headers = vec![("Last-Modified".to_string(), expires::http_date(23_349_600))];
-    Response { status: 200, ctype: Some("image/gif".into()), headers, body: GIF.to_vec(), ..Response::default() }
+    Response { status: 200, ctype: Some("image/gif".into()), headers: headers.into_iter().map(field).collect(), body: GIF.to_vec(), ..Response::default() }
 }
 
 async fn send_within<W: AsyncWrite + Unpin>(to: &mut W, mut data: &[u8], wait: Duration, sent: &Cell<u64>) -> std::io::Result<()> {
@@ -2681,7 +2681,7 @@ fn fastcgi_store(level: &Level, r: &Request, prefix: &str, resp: &mut Response) 
 
 fn fastcgi_hit(mut e: crate::cache::Found) -> Response {
     let (cached, file) = from_cache(&mut e);
-    Response { status: e.status, ctype: e.ctype.clone().map(Into::into), headers: e.headers.clone(), cached, file, from_cache: true, upstream: e.upstream.clone(), fastcgi: true, ..Response::default() }
+    Response { status: e.status, ctype: e.ctype.clone().map(Into::into), headers: e.headers.iter().cloned().map(field).collect(), cached, file, from_cache: true, upstream: e.upstream.clone(), fastcgi: true, ..Response::default() }
 }
 
 struct Seen { addrs: Vec<String>, statuses: Vec<String>, times: Vec<[Option<u128>; 3]>, bytes: Vec<[u64; 3]>, start: Instant }
@@ -2924,6 +2924,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     };
     let ctype = headers.iter().find(|h| h.0.eq_ignore_ascii_case("content-type")).map(|h| h.1.clone());
     let kept: Vec<_> = headers.iter().filter(|h| !["status", "content-type", "content-length"].iter().any(|n| h.0.eq_ignore_ascii_case(n))).cloned().collect();
+    let buffered = !unbuffered(&headers);
     let headers = crate::vars::Lines::from(headers);
     let mut body = out.split_off(at);
     if let (Some(z), Some(e), 304) = (zone, revalidate, status) {
@@ -2931,18 +2932,17 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         if let Some(valid) = crate::cache::validity(&level.fastcgi_cache_valid, e.status) { z.renew(key, (crate::clock::seconds() + valid.as_secs() as i64, 0), None); }
         return seen.on(fastcgi_hit(e.again()));
     }
-    let accel = |name: &str| headers.iter().filter(|_| !ignored(name)).find(|h| h.0.eq_ignore_ascii_case(name)).map(|h| h.1.clone());
+    let accel = |name: &str| headers.iter().filter(|_| !ignored(name)).find(|h| h.0.eq_ignore_ascii_case(name)).map(|h| h.1.to_string());
     if let Some(rate) = accel("x-accel-limit-rate").and_then(|v| v.parse().ok()) { r.shared.limit_rate.set(rate); }
     if let Some(to) = accel("x-accel-redirect") {
-        return accel_redirect(seen.on(Response { status, ctype: ctype.map(Into::into), headers: kept, upstream: headers, fastcgi: true, ..Response::default() }), to);
+        return accel_redirect(seen.on(Response { status, ctype: ctype.map(Into::into), headers: kept.into_iter().map(field).collect(), upstream: headers, fastcgi: true, ..Response::default() }), to);
     }
     let length = headers.iter().rev().find(|h| h.0.eq_ignore_ascii_case("content-length")).and_then(|h| h.1.trim().parse::<usize>().ok());
     if let Some((conn, buf, addr, (before, after), whole)) = streamed {
         let raw = Raw { came: Arc::new(std::sync::atomic::AtomicU64::new(after)), before, start: seen.start };
-        let buffered = !unbuffered(&headers);
         if let Some(why) = invalid.filter(|_| r.method != "HEAD" && (level.fastcgi_keep_conn || !buffered)) {
             log_at(level, r, "error", &format!("{why} while {}", if buffered { "reading upstream" } else { READING_HEAD }), &url);
-            return seen.on(Response { status, ctype: ctype.map(Into::into), headers: kept, upstream: headers, cut: Some(Box::new(Cut { length, malformed: true, failed: None })), fastcgi: true, ..Response::default() });
+            return seen.on(Response { status, ctype: ctype.map(Into::into), headers: kept.into_iter().map(field).collect(), upstream: headers, cut: Some(Box::new(Cut { length, malformed: true, failed: None })), fastcgi: true, ..Response::default() });
         }
         let home = Some((up.clone(), addr.clone(), tag)).filter(|_| level.fastcgi_keep_conn && whole);
         let logs: Vec<_> = level.error_log.iter().filter(|l| crate::conf::LEVELS.iter().position(|v| *v == "error") >= Some(l.1)).cloned().collect();
@@ -2954,7 +2954,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         let sizes = fastcgi_sizes(level, buffered);
         out.append(&mut body);
         let rest = Rest { conn: Some(Conn::new(Stream::Fastcgi(stdout), Instant::now())), answer: out, end: at, length, chunked: false, rate: if buffered { rate } else { 0 }, started: crate::clock::tick_instant(), wait: None, keep: false, home: None, held: None, trailers: None, slot: None, sizes, coder: None, to: Some(("fastcgi", addr, String::new())), store: None, raw: Some(raw) };
-        return seen.on(Response { status, ctype: ctype.map(Into::into), headers: kept, upstream: headers, rest: Some(Box::new(rest)), unbuffered: !buffered, fastcgi: true, ..Response::default() });
+        return seen.on(Response { status, ctype: ctype.map(Into::into), headers: kept.into_iter().map(field).collect(), upstream: headers, rest: Some(Box::new(rest)), unbuffered: !buffered, fastcgi: true, ..Response::default() });
     }
     let short = length.filter(|n| *n > body.len());
     if stalled && r.method != "HEAD" { log_at(level, r, "error", &format!("{TIMED_OUT} while reading upstream"), &url); }
@@ -2982,7 +2982,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
             log_at(level, r, "crit", &msg, "");
         }
     }
-    let mut resp = seen.on(Response { status, ctype: ctype.map(Into::into), headers: kept, upstream: headers, body, cut, fastcgi: true, ..Response::default() });
+    let mut resp = seen.on(Response { status, ctype: ctype.map(Into::into), headers: kept.into_iter().map(field).collect(), upstream: headers, body, cut, fastcgi: true, ..Response::default() });
     if resp.cut.is_none() { hold(&mut resp, (level, r), (&url, length)); }
     resp
 }
@@ -3095,7 +3095,7 @@ async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
                 if r.method != "HEAD" { seen.count([(buf.len() - at) as u64, buf.len() as u64, req.len() as u64]); }
                 disabled(false);
                 let mut headers = Vec::new();
-                if flags & level.memcached_gzip_flag != 0 { headers.push(("Content-Encoding".to_string(), "gzip".to_string())) }
+                if flags & level.memcached_gzip_flag != 0 { headers.push(("Content-Encoding".into(), "gzip".into())) }
                 let ctype = Some(content_type(level, exten(&r.uri)));
                 let body = buf.get(at..at + length).map(<[u8]>::to_vec);
                 if r.method == "HEAD" { return seen.on(Response { status: 200, ctype, headers, told: Some(Some(length)), ..Response::default() }) }
@@ -3212,7 +3212,7 @@ fn add_headers(level: &Level, r: &Request, resp: &mut Response, added: bool, rep
         };
         let headers = lent.as_mut().map_or(&mut resp.headers, |l| &mut l.0.headers);
         if replaces && ["etag", "last-modified"].iter().any(|n| name.eq_ignore_ascii_case(n)) { headers.retain(|h| !h.0.eq_ignore_ascii_case(name)); }
-        if !value.is_empty() { headers.push((name.clone(), value)); }
+        if !value.is_empty() { headers.push((name.clone().into(), value.into())); }
     }
     if let Some(lent) = lent { give_back(resp, lent); }
 }
@@ -3228,7 +3228,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         let intercepted = if resp.fastcgi { level.fastcgi_intercept_errors } else { !resp.proxied || if level.grpc { level.grpc_intercept_errors } else if level.scgi { level.scgi_intercept_errors } else if level.uwsgi { level.uwsgi_intercept_errors } else { level.proxy_intercept_errors } };
         let Some(ep) = error_page_for(&level.error_page, resp.status, intercepted) else { break };
         let recursive = level.recursive_error_pages;
-        let auth = |h: &&(String, String)| resp.proxied && resp.status == 401 && h.0.eq_ignore_ascii_case("www-authenticate");
+        let auth = |h: &&Field| resp.proxied && resp.status == 401 && h.0.eq_ignore_ascii_case("www-authenticate");
         let kept: Vec<_> = resp.headers.iter().filter(|h| auth(h) || !resp.proxied && h.0.eq_ignore_ascii_case("location")).cloned().collect();
         if !resp.generated { resp.upstream_bytes.iter_mut().filter_map(|b| b.last_mut()).for_each(|b| b[0] = 0); }
         let known = from.peer.replace(connected);
@@ -3278,7 +3278,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         let host = if level.server_name_in_redirect { r.server_name.to_string() } else { r.host.clone().unwrap_or_else(|| local.ip().to_string()) };
         let (scheme, default) = if r.ssl.is_some() { ("https", 443) } else { ("http", 80) };
         let port = if level.port_in_redirect && local.port() != default { format!(":{}", local.port()) } else { String::new() };
-        h.1 = format!("{scheme}://{host}{port}{}", h.1);
+        h.1 = format!("{scheme}://{host}{port}{}", h.1).into();
     }
     let (adding, mut subbing, including) = (adds(level, &resp), subs(level, r, &resp), ssis(level, &resp));
     let encoded = resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && !h.1.is_empty());
@@ -3311,7 +3311,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     let modified = |resp: &Response| resp.headers.iter().find(|h| h.0.eq_ignore_ascii_case("last-modified")).and_then(|h| chrono::DateTime::parse_from_rfc2822(&h.1).ok()).map(|t| t.timestamp());
     if let Some((e, cc)) = expires.and_then(|e| expires::headers(e, modified(&resp))) {
         resp.headers.retain(|h| !h.0.eq_ignore_ascii_case("expires") && !h.0.eq_ignore_ascii_case("cache-control"));
-        resp.headers.extend([("Expires".to_string(), e), ("Cache-Control".to_string(), cc)]);
+        resp.headers.extend([("Expires".into(), e.into()), ("Cache-Control".into(), cc.into())]);
     }
     if let Some(to) = resp.ctype.as_deref().and_then(|t| overriding(level, r, &resp.upstream).unwrap_or_else(|| destination(level, r, t))) { set_charset(level, r, &mut resp, to); }
     let so_far = |resp: Response, trailers: Vec<(String, String)>| {
@@ -3322,7 +3322,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     add_headers(level, r, &mut resp, added, true);
     let (cookie, logs) = crate::userid::headers(&level.userid, r);
     logs.iter().for_each(|(severity, msg)| log_at(level, r, severity, msg, ""));
-    resp.headers.extend(cookie);
+    resp.headers.extend(cookie.into_iter().map(field));
     if let Some(m) = subbing.take() { sub_filter(level, r, &mut resp, m, streamed_sub); }
     if adding { Box::pin(addition(server, level, r, &mut resp)).await; }
     if including { Box::pin(ssi(server, level, r, &mut resp)).await; }
@@ -3338,7 +3338,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
             resp.vary = true;
             if gzip_ok(r, level, Some(&resp)) {
                 coded(&mut resp, Coder::gzip_at(Some(r.shared.clone()), level.gzip_deflate(), length.map(|n| n as u64)).shaped((level.postpone_gzipping, level.gzip_no_buffer, level.gzip_buffers)));
-                resp.headers.push(("Content-Encoding".to_string(), "gzip".to_string()));
+                resp.headers.push(("Content-Encoding".into(), "gzip".into()));
             }
         },
         None => {
@@ -3348,7 +3348,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
                     if resp.len() as u64 > PIECE || r.method == "HEAD" {
                         let length = resp.len() as u64;
                         coded(&mut resp, Coder::gzip_at(Some(r.shared.clone()), level.gzip_deflate(), Some(length)).shaped((level.postpone_gzipping, level.gzip_no_buffer, level.gzip_buffers)));
-                        resp.headers.push(("Content-Encoding".to_string(), "gzip".to_string()));
+                        resp.headers.push(("Content-Encoding".into(), "gzip".into()));
                     } else { load(r, level, &mut resp); }
                 }
             }
@@ -3607,7 +3607,7 @@ fn range(r: &Request, level: &Level, resp: &mut Response) {
         Err(()) => {
             let mut headers = std::mem::take(&mut resp.headers);
             headers.retain(|h| !["etag", "last-modified", "accept-ranges", "content-range"].contains(&h.0.to_ascii_lowercase().as_str()));
-            headers.push(("Content-Range".into(), format!("bytes */{len}")));
+            headers.push(("Content-Range".into(), format!("bytes */{len}").into()));
             *resp = Response { headers, ..special(416) };
             return
         }
@@ -3617,7 +3617,7 @@ fn range(r: &Request, level: &Level, resp: &mut Response) {
     let given = resp.content_ranges.checked_sub(1).and_then(|n| resp.headers.iter().enumerate().filter(|h| h.1.0.eq_ignore_ascii_case("content-range")).nth(n as usize).map(|h| h.0));
     if let Some(i) = given { resp.headers.remove(i); }
     if let [(start, end)] = ranges[..] {
-        resp.headers.insert(given.unwrap_or(resp.headers.len()), ("Content-Range".into(), format!("bytes {start}-{}/{len}", end - 1)));
+        resp.headers.insert(given.unwrap_or(resp.headers.len()), ("Content-Range".into(), format!("bytes {start}-{}/{len}", end - 1).into()));
         match &mut resp.file {
             Some(file) => (file.start, file.len) = (file.start + start, end - start),
             None if resp.told.is_some() => resp.told = Some(Some((end - start) as usize)),
@@ -4284,7 +4284,7 @@ fn depth(level: &Level, r: &Request, default: u8) -> u8 {
 }
 
 fn created(r: &Request) -> Response {
-    Response { status: 201, headers: vec![("Location".to_string(), escape_uri(&r.uri))], ..Response::default() }
+    Response { status: 201, headers: vec![("Location".into(), escape_uri(&r.uri).into())], ..Response::default() }
 }
 
 fn no_content() -> Response {
@@ -4503,7 +4503,7 @@ fn mp4(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
     if level.etag { headers.push(("ETag".to_string(), format!("\"{mtime:x}-{len:x}\""))) }
     headers.push(("Accept-Ranges".to_string(), "bytes".to_string()));
     let file = whole.then(|| Box::new(FileBody { file, path, start: 0, len, coder: None, directio: 0 }));
-    Some(Response { status: 200, ctype: Some(ctype), headers, body, file, ranges: true, single_range: start.is_some(), ..Response::default() })
+    Some(Response { status: 200, ctype: Some(ctype), headers: headers.into_iter().map(field).collect(), body, file, ranges: true, single_range: start.is_some(), ..Response::default() })
 }
 
 fn media_file(level: &Level, r: &Request, path: &std::path::Path) -> Option<Result<(std::fs::File, std::fs::Metadata), Response>> {
@@ -4548,7 +4548,7 @@ fn flv(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
     let mut headers = vec![("Last-Modified".to_string(), expires::http_date(mtime as i64))];
     if level.etag { headers.push(("ETag".to_string(), format!("\"{mtime:x}-{len:x}\""))) }
     headers.push(("Accept-Ranges".to_string(), "bytes".to_string()));
-    Some(Response { status: 200, ctype: Some(ctype), headers, body, file, ranges: true, ..Response::default() })
+    Some(Response { status: 200, ctype: Some(ctype), headers: headers.into_iter().map(field).collect(), body, file, ranges: true, ..Response::default() })
 }
 
 pub(crate) fn file_path<K: Kind>(level: &LevelOf<K>, r: &Request, prefix: &str) -> PathBuf {
@@ -4602,9 +4602,9 @@ fn destination(level: &Level, r: &Request, ctype: &str) -> Option<String> {
     set.then(|| charset.render(r, &Sent::default()))
 }
 
-fn overriding(level: &Level, r: &Request, upstream: &[(String, String)]) -> Option<Option<String>> {
+fn overriding(level: &Level, r: &Request, upstream: &crate::vars::Lines) -> Option<Option<String>> {
     if level.proxy_ignore_headers.iter().any(|i| i == "x-accel-charset") { return None }
-    let to = upstream.iter().rev().find(|h| h.0.eq_ignore_ascii_case("x-accel-charset") && !h.1.is_empty())?.1.clone();
+    let to = upstream.iter().rev().find(|h| h.0.eq_ignore_ascii_case("x-accel-charset") && !h.1.is_empty())?.1.to_string();
     if !crate::charset::known(&level.charset_maps, &to) { error_log(level, r, &format!("unknown charset \"{to}\" to override")); return Some(None) }
     Some(Some(to))
 }
@@ -4730,7 +4730,7 @@ fn file_at(level: &Level, r: &Request, path: PathBuf) -> Response {
     let ctype = content_type(level, path.extension().and_then(|e| e.to_str()).unwrap_or_default());
     let mut headers = Vec::with_capacity(4);
     headers.push(("Last-Modified".to_string(), modified));
-    headers.extend(gz.as_ref().map(|_| ("Content-Encoding".to_string(), "gzip".to_string())));
+    headers.extend(gz.as_ref().map(|_| ("Content-Encoding".into(), "gzip".into())));
     if level.etag {
         let mut etag = String::with_capacity(36);
         let _ = std::fmt::Write::write_fmt(&mut etag, format_args!("\"{mtime:x}-{:x}\"", meta.len()));
@@ -4745,7 +4745,7 @@ fn file_at(level: &Level, r: &Request, path: PathBuf) -> Response {
     };
     let pool_missing = level.aio_pool.as_ref().filter(|_| r.method != "HEAD" && meta.len() > 0).map(|(pool, pools)| (pool.render(r, &Sent::default()), pools)).filter(|(name, pools)| !pools.iter().any(|p| p == name)).map(|(name, _)| name);
     let file = Some(Box::new(FileBody { file, path, start: 0, len: meta.len(), coder: None, directio }));
-    Response { status: 200, ctype: Some(ctype), headers, file, vary, ranges: true, pool_missing, ..Response::default() }
+    Response { status: 200, ctype: Some(ctype), headers: headers.into_iter().map(field).collect(), file, vary, ranges: true, pool_missing, ..Response::default() }
 }
 
 #[cfg(target_os = "linux")]
@@ -4819,7 +4819,7 @@ fn gzip_ok(r: &Request, level: &Level, resp: Option<&Response>) -> bool {
 
 fn recoded(resp: &mut Response) {
     resp.headers.retain(|h| !h.0.eq_ignore_ascii_case("content-encoding") && !h.0.eq_ignore_ascii_case("accept-ranges"));
-    resp.headers.retain_mut(|h| !h.0.eq_ignore_ascii_case("etag") || h.1.starts_with("W/") || h.1.starts_with('"') && { h.1.insert_str(0, "W/"); true });
+    resp.headers.retain_mut(|h| !h.0.eq_ignore_ascii_case("etag") || h.1.starts_with("W/") || h.1.starts_with('"') && { h.1 = format!("W/{}", h.1).into(); true });
 }
 
 fn gzip(r: &Request, level: &Level, resp: &mut Response) {
@@ -4827,7 +4827,7 @@ fn gzip(r: &Request, level: &Level, resp: &mut Response) {
     resp.vary = true;
     if !gzip_ok(r, level, Some(resp)) { return; }
     recoded(resp);
-    resp.headers.push(("Content-Encoding".to_string(), "gzip".to_string()));
+    resp.headers.push(("Content-Encoding".into(), "gzip".into()));
     let (mut coder, mut body) = (Coder::gzip_at(Some(r.shared.clone()), level.gzip_deflate(), Some(resp.bytes().len() as u64)).shaped((level.postpone_gzipping, level.gzip_no_buffer, level.gzip_buffers)), Vec::new());
     loop {
         let all = coder.code(resp.bytes(), false, false).unwrap_or(true);
@@ -4893,7 +4893,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let hit = |mut e: crate::cache::Found| {
         let status_line = e.line.as_ref().map(|l| Box::new(crate::vars::bytes(l).into_boxed_slice()));
         let (cached, file) = from_cache(&mut e);
-        let mut resp = Response { status: e.status, ctype: e.ctype.clone().map(Into::into), headers: e.headers.clone(), cached, file, from_cache: true, proxied: true, proxy_host: Some(host.to_string()), status_line, upstream: e.upstream.clone(), ..Response::default() };
+        let mut resp = Response { status: e.status, ctype: e.ctype.clone().map(Into::into), headers: e.headers.iter().cloned().map(field).collect(), cached, file, from_cache: true, proxied: true, proxy_host: Some(host.to_string()), status_line, upstream: e.upstream.clone(), ..Response::default() };
         location_headers(r, level, &mut resp);
         if let Some(n) = e.length.filter(|&n| n != resp.len()) { load(r, level, &mut resp); resp.told = Some(Some(n)); }
         resp.unknown_length = e.length.is_none();
@@ -5146,7 +5146,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     if let (Some(zone), Some(a), Some(e)) = (cache, answer.as_ref().filter(|a| a.status == 304 && !a.generated), stale.as_ref().filter(|_| revalidate)) {
         noted("REVALIDATED");
         let now = crate::clock::seconds();
-        let said = |headers: &[(String, String)]| crate::cache::said(headers, &level.proxy_ignore_headers, now).and_then(|(until, updating)| until.map(|u| (u, updating)));
+        let said = |headers: &crate::vars::Lines| crate::cache::said(headers, &level.proxy_ignore_headers, now).and_then(|(until, updating)| until.map(|u| (u, updating)));
         let valid = said(&a.upstream).or_else(|| said(&e.upstream)).or_else(|| crate::cache::validity(&level.proxy_cache_valid, e.status).map(|t| (now.saturating_add(t.as_secs() as i64), 0)));
         let vary = a.upstream.iter().any(|h| h.0.eq_ignore_ascii_case("vary")).then(|| crate::cache::vary(&a.upstream)).flatten().filter(|_| !level.proxy_ignore_headers.iter().any(|i| i == "vary"));
         if let Some(valid) = valid { zone.renew(&key, valid, vary.map(|v| (v, &r.headers[..]))); }
@@ -5167,13 +5167,13 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let (upstream_addr, upstream_status, upstream_time, upstream_bytes, proxy_host) = (Some(addrs), Some(statuses), Some(times), Some(bytes), sent.proxy_host.take());
     let Some(mut resp) = answer else { return Response { upstream_addr, upstream_status, upstream_time, upstream_bytes, proxy_host, ..special(502) } };
     (resp.upstream_addr, resp.upstream_status, resp.upstream_time, resp.upstream_bytes, resp.proxy_host) = (upstream_addr, upstream_status, upstream_time, upstream_bytes, proxy_host);
-    let accel = |name: &str| resp.upstream.iter().filter(|_| !ignored(name)).find(|h| h.0.eq_ignore_ascii_case(name)).map(|h| h.1.clone());
+    let accel = |name: &str| resp.upstream.iter().filter(|_| !ignored(name)).find(|h| h.0.eq_ignore_ascii_case(name)).map(|h| h.1.to_string());
     if let Some(rate) = accel("x-accel-limit-rate").and_then(|v| v.parse().ok()) { r.shared.limit_rate.set(rate); }
     if let Some(to) = accel("x-accel-redirect") { return accel_redirect(resp, to) }
     let kept = cache.map(|_| (resp.ctype.as_deref().map(str::to_string), resp.headers.clone()));
     if up.sticky_cookie.is_some() || !level.proxy_no_cache.is_empty() { sent.proxy_host.clone_from(&resp.proxy_host); }
     location_headers(r, level, &mut resp);
-    if let (Some(c), Some(i)) = (&up.sticky_cookie, last) { resp.headers.insert(0, ("Set-Cookie".into(), crate::upstream::cookie_header(c, &crate::upstream::sticky_id(&up.peers[i]), |t| t.render(r, &sent), crate::clock::seconds()))) }
+    if let (Some(c), Some(i)) = (&up.sticky_cookie, last) { resp.headers.insert(0, ("Set-Cookie".into(), crate::upstream::cookie_header(c, &crate::upstream::sticky_id(&up.peers[i]), |t| t.render(r, &sent), crate::clock::seconds()).into())) }
     resp.unconditional = cache.is_none() || scarce;
     let no_cache = any_set(&level.proxy_no_cache, &sent);
     let vary = if ignored("vary") { Some(Vec::new()) } else { crate::cache::vary(&resp.upstream) };
@@ -5198,7 +5198,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
             None => None,
         };
         let key = key.into_owned();
-        let store = Store { file: None, zone: Some(zone.clone()), keys: (main, key), head: (resp.status, kept.0, kept.1), told: (length, line, resp.upstream.clone()), times: (valid.0, valid.1, crate::cache::stale_if_error(&resp.upstream, &level.proxy_ignore_headers)), vary: (vary.unwrap_or_default(), r.headers.to_vec()), raw: Kept::default(), lock, temp };
+        let store = Store { file: None, zone: Some(zone.clone()), keys: (main, key), head: (resp.status, kept.0, kept.1.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect()), told: (length, line, resp.upstream.clone()), times: (valid.0, valid.1, crate::cache::stale_if_error(&resp.upstream, &level.proxy_ignore_headers)), vary: (vary.unwrap_or_default(), r.headers.to_vec()), raw: Kept::default(), lock, temp };
         if unsatisfiable {} else if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put_body(resp.body.clone()); }
     } else if let Some(to) = level.proxy_store.as_ref().filter(|_| cache.is_none() && r.method == "GET" && resp.status == 200 && !resp.unbuffered && !resp.generated) {
         let path = to.as_ref().map_or_else(|| file_path(level, r, prefix), |t| os_path(&t.render(r, &Sent::default())));
@@ -5239,7 +5239,7 @@ fn location_headers(r: &Request, level: &Level, resp: &mut Response) {
     if hidden("content-type") && !resp.generated { resp.ctype = None; }
     for h in resp.headers.iter_mut().filter(|h| h.0.eq_ignore_ascii_case("set-cookie")) {
         match rewrite_cookie(r, &h.1, level) {
-            Ok(cookie) => if let Some(cookie) = cookie { h.1 = cookie; },
+            Ok(cookie) => if let Some(cookie) = cookie { h.1 = cookie.into(); },
             Err(failed) => {
                 log_at(level, r, "alert", &failed.0, "");
                 *resp = Response { upstream: std::mem::take(&mut resp.upstream), logged: Some(resp.status), ..special(CLOSED) };
@@ -5250,6 +5250,8 @@ fn location_headers(r: &Request, level: &Level, resp: &mut Response) {
     resp.relative = !rewrite_redirect(r, level, &mut resp.headers);
 }
 
+fn field((name, value): (String, String)) -> Field { (name.into(), value.into()) }
+
 fn has_header(resp: &Response, name: &str) -> bool {
     resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case(name))
 }
@@ -5257,7 +5259,7 @@ fn has_header(resp: &Response, name: &str) -> bool {
 fn allow_ranges(resp: &mut Response, single: bool, known: bool) {
     resp.headers.retain(|h| !h.0.eq_ignore_ascii_case("accept-ranges"));
     if !known { return; }
-    if resp.status == 200 { resp.headers.push(("Accept-Ranges".to_string(), "bytes".to_string())); }
+    if resp.status == 200 { resp.headers.push(("Accept-Ranges".into(), "bytes".into())); }
     (resp.ranges, resp.single_range) = (true, single);
 }
 
@@ -5270,7 +5272,7 @@ fn range_cacheable(r: &Request, max: Option<u64>) -> bool {
     digits.parse::<u64>().ok().filter(|&o| o <= i64::MAX as u64).is_none_or(|o| o < max)
 }
 
-fn rewrite_redirect(r: &Request, level: &Level, headers: &mut [(String, String)]) -> bool {
+fn rewrite_redirect(r: &Request, level: &Level, headers: &mut [Field]) -> bool {
     let rules = level.proxy_redirect.as_deref().unwrap_or_default();
     let mut changed = false;
     for (name, value) in headers.iter_mut() {
@@ -5278,7 +5280,7 @@ fn rewrite_redirect(r: &Request, level: &Level, headers: &mut [(String, String)]
         let start = if location { Some(0) } else if name.eq_ignore_ascii_case("refresh") { value.to_ascii_lowercase().find("url=").map(|i| i + 4) } else { None };
         let Some(start) = start else { continue };
         if let Some(new) = rules.iter().find_map(|rw| cookie_value(r, level, rw, &value[start..], false)) {
-            *value = format!("{}{new}", &value[..start]);
+            *value = format!("{}{new}", &value[..start]).into();
             changed |= location;
         }
     }
@@ -5495,9 +5497,9 @@ fn invalid_header(line: &str) -> String {
     format!("upstream sent invalid header: \"{}\\x{:02x}...\"", &line[..at], line.as_bytes().get(at).unwrap_or(&b'\r'))
 }
 
-fn invalid_length(headers: &[(String, String)]) -> String {
-    let (mut length, mut coding): (Option<&(String, String)>, Option<&(String, String)>) = (None, None);
-    for h in headers {
+fn invalid_length(headers: &crate::vars::Lines) -> String {
+    let (mut length, mut coding): (Option<(&str, &str)>, Option<(&str, &str)>) = (None, None);
+    for h in headers.iter() {
         let is_length = h.0.eq_ignore_ascii_case("content-length");
         if !is_length && !h.0.eq_ignore_ascii_case("transfer-encoding") { continue }
         let (same, other) = if is_length { (&mut length, coding) } else { (&mut coding, length) };
@@ -5593,21 +5595,26 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
     let version = head.split(['\r', '\n', ' ']).next().unwrap_or_default();
     let mut resp = Response { status, proxied: true, status_line: (!level.proxy_h2 && status_code(&answer).is_some()).then(|| Box::new(status_line(&answer))), ..Response::default() };
     const HOP: &[&str] = &["connection", "keep-alive", "transfer-encoding", "content-length"];
-    resp.upstream = given.into();
-    for line in upstream_lines(&head) {
-        let (name, value) = upstream_header(line).ok_or_else(|| invalid(&invalid_header(line)))?;
-        resp.upstream.push((name.to_string(), value.to_string()));
-    }
-    for (name, value) in resp.upstream.iter() {
-        if name.eq_ignore_ascii_case("content-type") { resp.ctype = Some(value.clone().into()); continue; }
+    resp.upstream = if given.is_empty() {
+        let mut lines = crate::vars::Head::with_room(head.len());
+        for line in upstream_lines(&head) {
+            let (name, value) = upstream_header(line).ok_or_else(|| invalid(&invalid_header(line)))?;
+            lines.push(name, value);
+        }
+        lines.into()
+    } else { given.into() };
+    let shared = Rc::new(resp.upstream.clone());
+    resp.headers.reserve(shared.len());
+    for (i, (name, value)) in shared.iter().enumerate() {
+        if name.eq_ignore_ascii_case("content-type") { resp.ctype = Some(value.to_string().into()); continue; }
         if level.proxy_cache.is_none() && hidden(&[], &level.proxy_pass_header, name) { continue; }
         let again = ["expires", "etag", "last-modified"].iter().any(|h| name.eq_ignore_ascii_case(h)) && resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case(name));
-        if !again && !HOP.iter().any(|h| name.eq_ignore_ascii_case(h)) { resp.headers.push((name.clone(), value.clone())); }
+        if !again && !HOP.iter().any(|h| name.eq_ignore_ascii_case(h)) { resp.headers.push(Text::line(&shared, i)); }
     }
     if status == 101 && upgrade { return Ok((Response { body: answer[end..].to_vec(), tunnel: Some(Box::new((conn.stream, String::new(), start))), ..resp }, None)); }
-    let values = |name: &'static str| resp.upstream.iter().filter(move |h| h.0.eq_ignore_ascii_case(name)).map(|h| h.1.as_str());
-    let (mut lengths, mut codings) = (values("content-length"), values("transfer-encoding"));
-    let (length, chunked) = match ([lengths.next(), lengths.next()], [codings.next(), codings.next()]) {
+    let values = |name: &'static str| resp.upstream.iter().filter(move |h| h.0.eq_ignore_ascii_case(name)).map(|h| h.1);
+    let two = |name: &'static str| { let mut found = values(name); [found.next(), found.next()] };
+    let (length, chunked) = match (two("content-length"), two("transfer-encoding")) {
         ([None, _], [None, _]) => (None, false),
         ([Some(l), None], [None, _]) => (Some(l.bytes().all(|b| b.is_ascii_digit()).then(|| l.parse::<usize>().ok()).flatten().ok_or_else(|| invalid(&invalid_length(&resp.upstream)))?), false),
         ([None, _], [Some(c), None]) if c.eq_ignore_ascii_case("chunked") => (None, !level.proxy_h2),
@@ -6381,9 +6388,9 @@ pub(crate) mod tests {
     fn ranges_replace_the_content_range_of_the_proxied_server() {
         let ranged = |h: &str| {
             let headers = [("Content-Range", "stub"), ("X", "1"), ("Content-Range", "added")].map(|(n, v)| (n.to_string(), v.to_string())).to_vec();
-            let mut resp = Response { status: 200, body: b"0123456789".to_vec(), ranges: true, headers, content_ranges: 1, ..Response::default() };
+            let mut resp = Response { status: 200, body: b"0123456789".to_vec(), ranges: true, headers: headers.into_iter().map(field).collect(), content_ranges: 1, ..Response::default() };
             range(&request(&format!("GET / HTTP/1.0\nRange: {h}\n\n")).1, &Level::default(), &mut resp);
-            (resp.status, resp.headers.into_iter().map(|h| h.1).collect::<Vec<_>>())
+            (resp.status, resp.headers.into_iter().map(|h| h.1.to_string()).collect::<Vec<_>>())
         };
         assert_eq!(ranged("bytes=0-1"), (206, vec!["bytes 0-1/10".to_string(), "1".into(), "added".into()]));
         assert_eq!(ranged("bytes=0-1,3-4"), (206, vec!["1".to_string(), "added".into()]));
@@ -7475,7 +7482,7 @@ pub(crate) mod tests {
             assert_eq!(resp.status, status);
             if status == 200 {
                 assert_eq!((resp.ctype.as_deref(), resp.body.len(), &resp.body[..6]), (Some("image/gif"), 43, &b"GIF89a"[..]));
-                assert_eq!(resp.headers, [("Last-Modified".to_string(), "Mon, 28 Sep 1970 06:00:00 GMT".to_string())]);
+                assert_eq!(resp.headers, [("Last-Modified".into(), "Mon, 28 Sep 1970 06:00:00 GMT".into())]);
             }
         }
     }
@@ -7736,14 +7743,14 @@ pub(crate) mod tests {
         assert_eq!(resp.upstream_bytes.unwrap(), [[4, 86, 18]]);
         assert_eq!((resp.status, resp.ctype.as_deref(), resp.body.as_slice()), (201, Some("a/b"), &b"body"[..]));
         assert_eq!(resp.headers.iter().map(|h| h.0.as_str()).collect::<Vec<_>>(), ["Server", "X-A"]);
-        assert_eq!(resp.upstream.iter().map(|h| h.0.as_str()).collect::<Vec<_>>(), ["Server", "Content-Type", "X-A", "X-Accel-Charset"]);
+        assert_eq!(resp.upstream.iter().map(|h| h.0).collect::<Vec<_>>(), ["Server", "Content-Type", "X-A", "X-Accel-Charset"]);
         let mut sent = Response { headers: resp.headers.clone(), ctype: resp.ctype.clone(), ..Response::default() };
         location_headers(&request("GET / HTTP/1.1\n\n").1, &level, &mut sent);
-        assert_eq!((sent.headers, sent.ctype.as_deref()), (vec![("Server".to_string(), "x".to_string()), ("X-A".to_string(), "1".to_string())], Some("a/b")));
+        assert_eq!((sent.headers, sent.ctype.as_deref()), (vec![("Server".into(), "x".into()), ("X-A".into(), "1".into())], Some("a/b")));
         let passing = Level { proxy_hide_header: vec!["x-a".into(), "content-type".into()], ..level };
         let mut sent = Response { headers: resp.headers, ctype: resp.ctype, ..Response::default() };
         location_headers(&request("GET / HTTP/1.1\n\n").1, &passing, &mut sent);
-        assert_eq!((sent.headers, sent.ctype), (vec![("Server".to_string(), "x".to_string())], None));
+        assert_eq!((sent.headers, sent.ctype), (vec![("Server".into(), "x".into())], None));
     }
 
     #[test]
@@ -8572,6 +8579,45 @@ pub(crate) mod tests {
 
     fn head(line: &str, connection: &str) -> String {
         format!("HTTP/1.1 200 OK\r\nServer: {NAME}\r\nContent-Type: text/html\r\n{line}Connection: {connection}\r\n\r\n")
+    }
+
+    #[test]
+    fn passes_the_lines_of_an_answer_on_as_they_were() {
+        let dir = std::env::temp_dir().join(format!("twinx-lines-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        const MANY: &str = "HTTP/1.1 200 OK\r\nServer: up\r\nX-Pad: p\r\nx-ODD-Case:   a  b  \r\nX-Empty:\r\nContent-Type: text/plain\r\nCache-Control: max-age=60\r\nEtag: \"e\"\r\nETag: \"f\"\r\nExpires: Thu, 31 Dec 2037 23:55:55 GMT\r\nLast-Modified: Mon, 28 Sep 1970 06:00:00 GMT\r\nX-A: 1\r\nx-a: caf\u{e9}\r\nKeep-Alive: timeout=5\r\nX_Under: u\nLink: </a>; rel=x\r\nX-Accel-Limit-Rate: 0\r\nX-Colon: a:b: c\r\nX-Tab:\t1\t\r\nContent-Length: 2\r\n\r\nok";
+        const MOVED: &str = "HTTP/1.1 302 Found\r\nLocation: http://u/x/y\r\nRefresh: 5; url=http://u/x/z\r\nSet-Cookie: a=1; Domain=u; Path=/x\r\nSet-Cookie: b=2\r\nset-cookie: c=3; path=/x/d\r\nContent-Length: 0\r\n\r\n";
+        const TO: &str = "HTTP/1.1 200 OK\r\nX-Accel-Redirect: /e\r\nSet-Cookie: a=1\r\nX-A: 1\r\nCache-Control: no-cache\r\nContent-Type: a/b\r\nContent-Length: 0\r\n\r\n";
+        const GET: &str = "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
+        let twice = format!("GET / HTTP/1.1\r\nHost: a\r\n\r\n{GET}");
+        let shown = "add_header X-Up \"$upstream_http_x_a|$upstream_http_server|$upstream_http_etag|$upstream_cookie_b\" always; add_header X-Sent \"$sent_http_x_a|$sent_http_etag|$sent_http_content_type|$sent_http_location\" always;";
+        let cases: Vec<(&str, String, &str, &str)> = vec![
+            (MANY, String::new(), GET, "HTTP/1.1 200 OK\r\nServer: NAME\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\nx-ODD-Case: a  b\r\nX-Empty: \r\nCache-Control: max-age=60\r\nEtag: \"e\"\r\nExpires: Thu, 31 Dec 2037 23:55:55 GMT\r\nLast-Modified: Mon, 28 Sep 1970 06:00:00 GMT\r\nX-A: 1\r\nx-a: café\r\nX_Under: u\r\nLink: </a>; rel=x\r\nX-Colon: a:b: c\r\nX-Tab: \t1\t\r\n\r\nok"),
+            (MANY, shown.to_string(), GET, "HTTP/1.1 200 OK\r\nServer: NAME\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\nx-ODD-Case: a  b\r\nX-Empty: \r\nCache-Control: max-age=60\r\nEtag: \"e\"\r\nExpires: Thu, 31 Dec 2037 23:55:55 GMT\r\nLast-Modified: Mon, 28 Sep 1970 06:00:00 GMT\r\nX-A: 1\r\nx-a: café\r\nX_Under: u\r\nLink: </a>; rel=x\r\nX-Colon: a:b: c\r\nX-Tab: \t1\t\r\nX-Up: 1, café|up|\"e\", \"f\"|\r\nX-Sent: 1, café|\"e\"|text/plain|\r\n\r\nok"),
+            (MANY, format!("{shown} proxy_hide_header X-A; proxy_hide_header Content-Type; proxy_pass_header Server; proxy_pass_header X-Accel-Limit-Rate;"), GET, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\nServer: up\r\nx-ODD-Case: a  b\r\nX-Empty: \r\nCache-Control: max-age=60\r\nEtag: \"e\"\r\nExpires: Thu, 31 Dec 2037 23:55:55 GMT\r\nLast-Modified: Mon, 28 Sep 1970 06:00:00 GMT\r\nX_Under: u\r\nLink: </a>; rel=x\r\nX-Accel-Limit-Rate: 0\r\nX-Colon: a:b: c\r\nX-Tab: \t1\t\r\nX-Up: 1, café|up|\"e\", \"f\"|\r\nX-Sent: |\"e\"||\r\n\r\nok"),
+            (MANY, "expires epoch; etag off; gzip on; gzip_types text/plain; gzip_min_length 1; add_header ETag new;".into(), GET, "HTTP/1.1 200 OK\r\nServer: NAME\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\nx-ODD-Case: a  b\r\nX-Empty: \r\nLast-Modified: Mon, 28 Sep 1970 06:00:00 GMT\r\nX-A: 1\r\nx-a: café\r\nX_Under: u\r\nLink: </a>; rel=x\r\nX-Colon: a:b: c\r\nX-Tab: \t1\t\r\nExpires: Thu, 01 Jan 1970 00:00:01 GMT\r\nCache-Control: no-cache\r\nETag: new\r\n\r\nok"),
+            (MANY, format!("{shown} proxy_cache lines; proxy_cache_valid 1m; add_header X-Cache $upstream_cache_status;"), &twice, "HTTP/1.1 200 OK\r\nServer: NAME\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: keep-alive\r\nx-ODD-Case: a  b\r\nX-Empty: \r\nCache-Control: max-age=60\r\nEtag: \"e\"\r\nExpires: Thu, 31 Dec 2037 23:55:55 GMT\r\nLast-Modified: Mon, 28 Sep 1970 06:00:00 GMT\r\nX-A: 1\r\nx-a: café\r\nX_Under: u\r\nLink: </a>; rel=x\r\nX-Colon: a:b: c\r\nX-Tab: \t1\t\r\nX-Up: 1, café|up|\"e\", \"f\"|\r\nX-Sent: 1, café|\"e\"|text/plain|\r\nX-Cache: MISS\r\n\r\nokHTTP/1.1 200 OK\r\nServer: NAME\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\nx-ODD-Case: a  b\r\nX-Empty: \r\nCache-Control: max-age=60\r\nEtag: \"e\"\r\nExpires: Thu, 31 Dec 2037 23:55:55 GMT\r\nLast-Modified: Mon, 28 Sep 1970 06:00:00 GMT\r\nX-A: 1\r\nx-a: café\r\nX_Under: u\r\nLink: </a>; rel=x\r\nX-Colon: a:b: c\r\nX-Tab: \t1\t\r\nX-Up: 1, café|up|\"e\", \"f\"|\r\nX-Sent: 1, café|\"e\"|text/plain|\r\nX-Cache: HIT\r\n\r\nok"),
+            (MANY, "auth_request /in/; auth_request_set $got \"$upstream_http_x_a $upstream_http_x_odd_case\"; add_header X-Got $got;".into(), GET, "HTTP/1.1 200 OK\r\nServer: NAME\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\nx-ODD-Case: a  b\r\nX-Empty: \r\nCache-Control: max-age=60\r\nEtag: \"e\"\r\nExpires: Thu, 31 Dec 2037 23:55:55 GMT\r\nLast-Modified: Mon, 28 Sep 1970 06:00:00 GMT\r\nX-A: 1\r\nx-a: café\r\nX_Under: u\r\nLink: </a>; rel=x\r\nX-Colon: a:b: c\r\nX-Tab: \t1\t\r\nX-Got: 1, café a  b\r\n\r\nok"),
+            (MANY, "proxy_force_ranges on;".into(), "GET / HTTP/1.1\r\nHost: a\r\nRange: bytes=1-1\r\nConnection: close\r\n\r\n", "HTTP/1.1 206 Partial Content\r\nServer: NAME\r\nContent-Type: text/plain\r\nContent-Length: 1\r\nConnection: close\r\nx-ODD-Case: a  b\r\nX-Empty: \r\nCache-Control: max-age=60\r\nEtag: \"e\"\r\nExpires: Thu, 31 Dec 2037 23:55:55 GMT\r\nLast-Modified: Mon, 28 Sep 1970 06:00:00 GMT\r\nX-A: 1\r\nx-a: café\r\nX_Under: u\r\nLink: </a>; rel=x\r\nX-Colon: a:b: c\r\nX-Tab: \t1\t\r\nContent-Range: bytes 1-1/2\r\n\r\nk"),
+            (MANY, "proxy_intercept_errors on; proxy_buffering off;".into(), "HEAD / HTTP/1.0\r\n\r\n", "HTTP/1.1 200 OK\r\nServer: NAME\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\nx-ODD-Case: a  b\r\nX-Empty: \r\nCache-Control: max-age=60\r\nEtag: \"e\"\r\nExpires: Thu, 31 Dec 2037 23:55:55 GMT\r\nLast-Modified: Mon, 28 Sep 1970 06:00:00 GMT\r\nX-A: 1\r\nx-a: café\r\nX_Under: u\r\nLink: </a>; rel=x\r\nX-Colon: a:b: c\r\nX-Tab: \t1\t\r\n\r\n"),
+            (MOVED, shown.to_string(), GET, "HTTP/1.1 302 Found\r\nServer: NAME\r\nContent-Length: 0\r\nConnection: close\r\nLocation: http://u/x/y\r\nRefresh: 5; url=http://u/x/z\r\nSet-Cookie: a=1; Domain=u; Path=/x\r\nSet-Cookie: b=2\r\nset-cookie: c=3; path=/x/d\r\nX-Up: |||2\r\nX-Sent: |||http://u/x/y\r\n\r\n"),
+            (MOVED, format!("{shown} proxy_redirect http://u/x/ /n/; proxy_cookie_domain u v; proxy_cookie_path /x /p; proxy_cookie_flags b secure;"), GET, "HTTP/1.1 302 Found\r\nServer: NAME\r\nContent-Length: 0\r\nConnection: close\r\nLocation: http://a/n/y\r\nRefresh: 5; url=/n/z\r\nSet-Cookie: a=1; Domain=v; Path=/p\r\nSet-Cookie: b=2; Secure\r\nset-cookie: c=3; path=/p/d\r\nX-Up: |||2\r\nX-Sent: |||http://a/n/y\r\n\r\n"),
+            (TO, shown.to_string(), GET, "HTTP/1.1 200 OK\r\nServer: NAME\r\nContent-Type: a/b\r\nContent-Length: 1\r\nConnection: close\r\nSet-Cookie: a=1\r\nCache-Control: no-cache\r\n\r\ne"),
+            (TO, format!("{shown} proxy_ignore_headers X-Accel-Redirect; proxy_pass_header X-Accel-Redirect;"), GET, "HTTP/1.1 200 OK\r\nServer: NAME\r\nContent-Type: a/b\r\nContent-Length: 0\r\nConnection: close\r\nX-Accel-Redirect: /e\r\nSet-Cookie: a=1\r\nX-A: 1\r\nCache-Control: no-cache\r\nX-Up: 1|||\r\nX-Sent: 1||a/b|\r\n\r\n"),
+            ("HTTP/1.1 200 OK\r\nX-A: 1\r\n folded\r\nX-B: 2\r\nContent-Length: 0\r\n\r\n", String::new(), GET, "HTTP/1.1 502 Bad Gateway\r\nServer: NAME\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>502 Bad Gateway</title></head>\r\n<body>\r\n<center><h1>502 Bad Gateway</h1></center>\r\n<hr><center>NAME</center>\r\n</body>\r\n</html>\r\n"),
+            ("HTTP/1.1 200 OK\r\nX-A: 1\r\nfolded\r\nHTTP/1.1 201 Again\r\nX-B: 2\r\nContent-Length: 0\r\n\r\n", shown.to_string(), GET, "HTTP/1.1 200 OK\r\nServer: NAME\r\nContent-Length: 0\r\nConnection: close\r\nX-A: 1\r\nfolded: \r\nX-B: 2\r\nX-Up: 1|||\r\nX-Sent: 1|||\r\n\r\n"),
+            ("HTTP/1.1 200 OK\r\nX A: 1\r\nContent-Length: 0\r\n\r\n", shown.to_string(), GET, "HTTP/1.1 502 Bad Gateway\r\nServer: NAME\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\nX-Up: |||\r\nX-Sent: ||text/html|\r\n\r\n<html>\r\n<head><title>502 Bad Gateway</title></head>\r\n<body>\r\n<center><h1>502 Bad Gateway</h1></center>\r\n<hr><center>NAME</center>\r\n</body>\r\n</html>\r\n"),
+            ("HTTP/1.1 200 OK\r\nX-A: 1\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n", String::new(), GET, "HTTP/1.1 502 Bad Gateway\r\nServer: NAME\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>502 Bad Gateway</title></head>\r\n<body>\r\n<center><h1>502 Bad Gateway</h1></center>\r\n<hr><center>NAME</center>\r\n</body>\r\n</html>\r\n"),
+            ("HTTP/1.1 401 No\r\nWWW-Authenticate: Basic\r\nX-A: 1\r\nContent-Length: 0\r\n\r\n", "proxy_intercept_errors on; error_page 401 /e;".into(), GET, "HTTP/1.1 401 Unauthorized\r\nServer: NAME\r\nContent-Type: text/plain\r\nContent-Length: 1\r\nConnection: close\r\nWWW-Authenticate: Basic\r\n\r\ne"),
+            ("HTTP/1.1 200 OK\r\n\r\nab", shown.to_string(), GET, "HTTP/1.1 200 OK\r\nServer: NAME\r\nTransfer-Encoding: chunked\r\nConnection: close\r\nX-Up: |||\r\nX-Sent: |||\r\n\r\n2\r\nab\r\n0\r\n\r\n"),
+        ];
+        for (answer, directives, requests, want) in cases {
+            let (addr, _came) = closing(answer.to_string().leak());
+            let conf = format!("proxy_cache_path {} keys_zone=lines:1m; server {{ location /e {{ return 200 e; }} location /in/ {{ proxy_pass http://{addr}; }} location / {{ proxy_pass http://{addr}; {directives} }} }}", dir.display());
+            let got = block_on(received(&conf, requests));
+            assert_eq!(String::from_utf8_lossy(&got).replace(NAME, "NAME"), want, "{answer} {directives}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -10832,7 +10878,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             finish(&mut resp, (&Level::default(), &request("GET / HTTP/1.1\n\n").1)).await;
             resp
         });
-        assert_eq!((resp.body.as_slice(), resp.headers), (&b"ab"[..], vec![("Expires".to_string(), "a".to_string())]));
+        assert_eq!((resp.body.as_slice(), resp.headers), (&b"ab"[..], vec![("Expires".into(), "a".into())]));
         for _ in 1..answers.len() {
             assert!(block_on(fetched(&addr, None, &level, (&mut [None; 3], &mut [0; 3]), &|_| 0)).is_none());
         }
@@ -10883,7 +10929,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         ranged(&mut resp, "Range: bytes=2-4");
         assert_eq!((resp.status, resp.told, resp.headers.last().map(|h| h.1.as_str())), (206, Some(Some(3)), Some("bytes 2-4/10")));
         let headers = ["X-Foo", "ETag", "Last-Modified", "Accept-Ranges", "Content-Range"].map(|n| (n.to_string(), "v".to_string())).to_vec();
-        let mut resp = Response { status: 200, ranges: true, body: b"0123".to_vec(), headers, ..Response::default() };
+        let mut resp = Response { status: 200, ranges: true, body: b"0123".to_vec(), headers: headers.into_iter().map(field).collect(), ..Response::default() };
         ranged(&mut resp, "Range: bytes=9-");
         assert_eq!((resp.status, resp.headers), (416, vec![("X-Foo".into(), "v".into()), ("Content-Range".into(), "bytes */4".into())]));
         let file = Response { status: 200, body: b"0123".to_vec(), headers: vec![("ETag".into(), "\"e\"".into())], ..Response::default() };
@@ -10926,7 +10972,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let file = || Response { status: 200, body: b"0123456789".to_vec(), ranges: true, headers: vec![
             ("Last-Modified".into(), "Sun, 06 Nov 1994 08:49:37 GMT".into()), ("ETag".into(), "\"e\"".into()), ("Accept-Ranges".into(), "bytes".into())], ..Response::default() };
         let ranged = |h: &str| { let mut resp = file(); range(&request(&format!("GET / HTTP/1.0\n{h}\n\n")).1, &Level::default(), &mut resp); resp };
-        let part = |resp: Response| (resp.status, String::from_utf8_lossy(&resp.body).into_owned(), resp.headers.last().map(|h| h.1.clone()).unwrap_or_default());
+        let part = |resp: Response| (resp.status, String::from_utf8_lossy(&resp.body).into_owned(), resp.headers.last().map(|h| h.1.to_string()).unwrap_or_default());
         assert_eq!(part(ranged("Range: bytes=2-4")), (206, "234".into(), "bytes 2-4/10".into()));
         assert_eq!(part(ranged("Range: BYTES=7-")), (206, "789".into(), "bytes 7-9/10".into()));
         assert_eq!(part(ranged("Range: bytes=-3")), (206, "789".into(), "bytes 7-9/10".into()));
@@ -10937,7 +10983,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(single("Range: bytes=4-5"), (206, b"45".to_vec()));
         assert_eq!(part(ranged("Range: bytes=10-")).2, "bytes */10");
         assert_eq!(ranged("Range: bytes=5-3").status, 416);
-        assert!(!ranged("Range: bytes=1-2").headers.iter().any(|h| h.0 == "Accept-Ranges"));
+        assert!(!ranged("Range: bytes=1-2").headers.iter().any(|h| h.0.as_str() == "Accept-Ranges"));
         for h in ["Range: bytes=a-2", "Range: bytes=12", "Range: bytes=1-2x", "Range: bytes=99999999999999999999-"] {
             assert_eq!(ranged(h).status, 416, "{h}");
         }
@@ -11084,7 +11130,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let (_, r) = request("GET / HTTP/1.0\n\n");
         let resp = block_on(proxy(&p, &level, &r, "/", None));
         assert_eq!(resp.upstream_addr, Some(addr.to_string()));
-        assert_eq!((resp.ctype, resp.headers), (None, vec![("X-B".to_string(), "2".to_string())]));
+        assert_eq!((resp.ctype, resp.headers), (None, vec![("X-B".into(), "2".into())]));
     }
 
     async fn resolved_url(url: &str, p: &Proxy, level: &Level, r: &Request) -> Result<(String, String, Arc<Upstream>), u16> {
@@ -11506,7 +11552,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let answer = |target: &str| {
             let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n"));
             let resp = block_on(respond(s, &r, Ok(()), location(s, &r.uri), None)).0;
-            (resp.status, resp.headers[0].1.clone())
+            (resp.status, resp.headers[0].1.to_string())
         };
         assert_eq!(answer("/a?x=1"), (302, "http://e/1?x=1".to_string()));
         assert_eq!(answer("/b?x=1"), (302, "http://e/?y=1&x=1".to_string()));
@@ -11527,7 +11573,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let get = |target: &str| {
             let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n"));
             let resp = block_on(answer(s, &r, Ok(()), location(s, &r.uri), None)).0;
-            (resp.status, String::from_utf8(resp.body).unwrap(), resp.headers.first().map(|h| h.1.clone()))
+            (resp.status, String::from_utf8(resp.body).unwrap(), resp.headers.first().map(|h| h.1.to_string()))
         };
         assert_eq!(get("/a/%25?x=1").1, "/c:c=/%25&x=1");
         assert_eq!(get("/a/x").1, "/c:c=/x");
@@ -12208,8 +12254,8 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let level = |i: usize| &config.servers[0].locations[i].level;
         let (_, r) = request("GET / HTTP/1.0\n\n");
         let rw = |i: usize, name: &str, value: &str| {
-            let mut headers = vec![(name.to_string(), value.to_string())];
-            (rewrite_redirect(&r, level(i), &mut headers), headers.remove(0).1)
+            let mut headers = vec![field((name.to_string(), value.to_string()))];
+            (rewrite_redirect(&r, level(i), &mut headers), headers.remove(0).1.to_string())
         };
         assert_eq!(rw(0, "Location", "http://127.0.0.1:1/u/a"), (true, "/d/a".into()));
         assert_eq!(rw(5, "location", "http://127.0.0.1:1/a"), (true, "/a".into()));
@@ -12270,10 +12316,10 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let member = gz.finish().unwrap();
         let headers = [("Content-Encoding", "gzip"), ("ETag", "\"1-2\""), ("Accept-Ranges", "bytes"), ("X", "y")];
         let mut resp = Response { body: [member.clone(), member].concat(), ..Response::default() };
-        resp.headers = headers.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect();
+        resp.headers = headers.iter().map(|(n, v)| field((n.to_string(), v.to_string()))).collect();
         assert!(gunzip(&mut resp));
         assert_eq!(resp.body, b"abcabc");
-        assert_eq!(resp.headers, vec![("ETag".to_string(), "W/\"1-2\"".to_string()), ("X".to_string(), "y".to_string())]);
+        assert_eq!(resp.headers, vec![("ETag".into(), "W/\"1-2\"".into()), ("X".into(), "y".into())]);
         assert!(!gunzip(&mut Response::default()));
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         gz.write_all(b"abc").unwrap();
@@ -12287,7 +12333,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let (_, r) = request("GET / HTTP/1.1\nHost: a\nAccept-Encoding: gzip\n\n");
         let make = |status, ctype: &str, len| {
             let headers = vec![("ETag".to_string(), "\"1-2\"".to_string()), ("Accept-Ranges".to_string(), "bytes".to_string())];
-            Response { status, ctype: Some(ctype.to_string().into()), headers, body: vec![b'X'; len], ..Response::default() }
+            Response { status, ctype: Some(ctype.to_string().into()), headers: headers.into_iter().map(field).collect(), body: vec![b'X'; len], ..Response::default() }
         };
         let mut resp = make(404, "text/plain; charset=utf-8", 64);
         gzip(&r, &level, &mut resp);
@@ -12297,7 +12343,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         flate2::read::GzDecoder::new(resp.body.as_slice()).read_to_end(&mut plain).unwrap();
         assert_eq!(plain, vec![b'X'; 64]);
         let etag = ("ETag".to_string(), "W/\"1-2\"".to_string());
-        assert_eq!(resp.headers, vec![etag, ("Content-Encoding".to_string(), "gzip".to_string())]);
+        assert_eq!(resp.headers, vec![field(etag), ("Content-Encoding".into(), "gzip".into())]);
         for (mut resp, level) in [(make(200, "text/html", 19), &level), (make(200, "image/gif", 64), &level),
                                   (make(301, "text/html", 64), &level), (make(200, "text/html", 64), &Level::default())] {
             gzip(&r, level, &mut resp);
@@ -12341,7 +12387,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let run = |target: &str, ctype: &str, status: u16, headers: Vec<(String, String)>| {
             let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n"));
             let level = location(s, &r.uri).1;
-            let mut resp = Response { status, ctype: Some(ctype.to_string().into()), body: b"XYZ".to_vec(), headers, ..Response::default() };
+            let mut resp = Response { status, ctype: Some(ctype.to_string().into()), body: b"XYZ".to_vec(), headers: headers.into_iter().map(field).collect(), ..Response::default() };
             if let Some(to) = destination(level, &r, ctype) { set_charset(level, &r, &mut resp, to); }
             (resp.ctype.unwrap_or_default().into_owned(), String::from_utf8(resp.body).unwrap())
         };
@@ -12356,10 +12402,10 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert!(std::fs::read_to_string(dir.join("e.log")).unwrap().contains("no \"charset_map\" between the charsets \"B\" and \"C\""));
         let (_, r) = request("GET /x HTTP/1.0\n\n");
         let accel = |v: &str| vec![("X-Accel-Charset".to_string(), v.to_string())];
-        assert_eq!([overriding(&s.level, &r, &accel("A")), overriding(&s.level, &r, &accel("")), overriding(&s.level, &r, &accel("D"))], [Some(Some("A".into())), None, Some(None)]);
+        assert_eq!([overriding(&s.level, &r, &accel("A").into()), overriding(&s.level, &r, &accel("").into()), overriding(&s.level, &r, &accel("D").into())], [Some(Some("A".into())), None, Some(None)]);
         assert!(std::fs::read_to_string(dir.join("e.log")).unwrap().contains("unknown charset \"D\" to override"));
         let ignoring = crate::conf::build(&crate::config::parse("events { } http { charset_map B A { } proxy_ignore_headers X-Accel-Charset; server { } }", std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
-        assert_eq!(overriding(&ignoring.servers[0].level, &r, &accel("A")), None);
+        assert_eq!(overriding(&ignoring.servers[0].level, &r, &accel("A").into()), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

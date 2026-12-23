@@ -233,27 +233,126 @@ impl std::ops::DerefMut for Headers {
     fn deref_mut(&mut self) -> &mut Self::Target { std::rc::Rc::make_mut(&mut self.0) }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Lines(Option<Arc<Vec<(String, String)>>>);
+#[derive(Clone, Debug, Default)]
+pub struct Lines(Option<Arc<Held>>);
 
-impl std::ops::Deref for Lines {
-    type Target = [(String, String)];
-
-    fn deref(&self) -> &[(String, String)] {
-        self.0.as_ref().map_or(&[], |lines| lines.as_slice())
-    }
+#[derive(Debug)]
+enum Held {
+    Pairs(Vec<(String, String)>),
+    Head(Head),
 }
 
-impl From<Vec<(String, String)>> for Lines {
-    fn from(lines: Vec<(String, String)>) -> Lines {
-        Lines((!lines.is_empty()).then(|| Arc::new(lines)))
+#[derive(Debug)]
+pub struct Head {
+    text: String,
+    ends: Vec<(usize, usize)>,
+}
+
+impl Head {
+    pub fn with_room(length: usize) -> Head {
+        Head { text: String::with_capacity(length), ends: Vec::with_capacity(16) }
+    }
+
+    pub fn push(&mut self, name: &str, value: &str) {
+        self.text.push_str(name);
+        let named = self.text.len();
+        self.text.push_str(value);
+        self.ends.push((named, self.text.len()));
     }
 }
 
 impl Lines {
-    pub fn push(&mut self, line: (String, String)) {
-        Arc::make_mut(self.0.get_or_insert_default()).push(line);
+    pub fn len(&self) -> usize {
+        match self.0.as_deref() {
+            None => 0,
+            Some(Held::Pairs(pairs)) => pairs.len(),
+            Some(Held::Head(head)) => head.ends.len(),
+        }
     }
+
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+
+    fn line(&self, i: usize) -> (&str, &str) {
+        match self.0.as_deref() {
+            None => ("", ""),
+            Some(Held::Pairs(pairs)) => (&pairs[i].0, &pairs[i].1),
+            Some(Held::Head(Head { text, ends })) => {
+                let (start, (named, end)) = (i.checked_sub(1).map_or(0, |before| ends[before].1), ends[i]);
+                (&text[start..named], &text[named..end])
+            }
+        }
+    }
+
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&str, &str)> + ExactSizeIterator {
+        (0..self.len()).map(|i| self.line(i))
+    }
+}
+
+impl PartialEq for Lines {
+    fn eq(&self, other: &Lines) -> bool { self.iter().eq(other.iter()) }
+}
+
+impl From<Vec<(String, String)>> for Lines {
+    fn from(lines: Vec<(String, String)>) -> Lines {
+        Lines((!lines.is_empty()).then(|| Arc::new(Held::Pairs(lines))))
+    }
+}
+
+impl From<Head> for Lines {
+    fn from(head: Head) -> Lines {
+        Lines((!head.ends.is_empty()).then(|| Arc::new(Held::Head(head))))
+    }
+}
+
+pub type Field = (Text, Text);
+
+#[derive(Clone)]
+pub enum Text {
+    Fixed(&'static str),
+    Own(String),
+    Name(std::rc::Rc<Lines>, u32),
+    Value(std::rc::Rc<Lines>, u32),
+}
+
+impl Text {
+    pub fn line(of: &std::rc::Rc<Lines>, i: usize) -> Field {
+        (Text::Name(of.clone(), i as u32), Text::Value(of.clone(), i as u32))
+    }
+
+    pub fn as_str(&self) -> &str { self }
+}
+
+impl std::ops::Deref for Text {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        match self {
+            Text::Fixed(text) => text,
+            Text::Own(text) => text,
+            Text::Name(of, i) => of.line(*i as usize).0,
+            Text::Value(of, i) => of.line(*i as usize).1,
+        }
+    }
+}
+
+impl std::fmt::Debug for Text {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.as_str().fmt(f) }
+}
+
+impl std::fmt::Display for Text {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self) }
+}
+
+impl PartialEq for Text {
+    fn eq(&self, other: &Text) -> bool { self.as_str() == other.as_str() }
+}
+
+impl From<&'static str> for Text {
+    fn from(text: &'static str) -> Text { Text::Fixed(text) }
+}
+
+impl From<String> for Text {
+    fn from(text: String) -> Text { Text::Own(text) }
 }
 
 #[derive(Debug, Clone)]
@@ -390,7 +489,7 @@ pub struct Sent {
     pub bytes: usize,
     pub body: usize,
     pub ctype: Option<Cow<'static, str>>,
-    pub headers: Vec<(String, String)>,
+    pub headers: Vec<Field>,
     pub upstream: Lines,
     pub trailers: Vec<(String, String)>,
     pub upstream_addr: Option<String>,
@@ -404,7 +503,7 @@ pub struct Sent {
 
 impl Sent {
     fn header(&self, name: &str) -> Option<String> {
-        let lines = joined(&self.headers, name, ", ");
+        let lines = joined_lines(self.headers.iter().map(|(n, v)| (n.as_str(), v.as_str())), name, ", ");
         let Some(ctype) = self.ctype.as_deref().filter(|_| name.eq_ignore_ascii_case("content-type")) else { return lines };
         Some(lines.map_or_else(|| ctype.to_string(), |l| format!("{ctype}, {l}")))
     }
@@ -575,7 +674,7 @@ impl Evaluate for Var {
             Var::SentHttp(name) if name.eq_ignore_ascii_case("connection") && s.connection.is_some() => s.connection?.to_string(),
             Var::SentHttp(name) => s.header(name)?,
             Var::SentTrailer(name) => joined(&s.trailers, name, ", ")?,
-            Var::UpstreamHttp(name) => joined(if s.upstream.is_empty() { &r.upstream } else { &s.upstream }, name, ", ")?,
+            Var::UpstreamHttp(name) => joined_lines(if s.upstream.is_empty() { &r.upstream } else { &s.upstream }.iter(), name, ", ")?,
             Var::UpstreamCookie(name) => set_cookie(if s.upstream.is_empty() { &r.upstream } else { &s.upstream }, name)?,
             Var::UpstreamTrailer(name) => joined(&r.shared.trailers.borrow_mut(), name, ", ")?,
             Var::Geo(geo) => return Some(crate::geo::cached(geo, r, s)),
@@ -614,7 +713,14 @@ use twinx_engine::script::joined;
 pub(crate) use twinx_engine::script::named;
 pub use twinx_engine::script::cookie;
 
-fn set_cookie(headers: &[(String, String)], name: &str) -> Option<String> {
+fn joined_lines<'a>(lines: impl Iterator<Item = (&'a str, &'a str)>, name: &str, sep: &str) -> Option<String> {
+    let mut values = lines.filter(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v);
+    let mut all = values.next()?.to_string();
+    values.for_each(|value| { all.push_str(sep); all.push_str(value) });
+    Some(all)
+}
+
+fn set_cookie(headers: &Lines, name: &str) -> Option<String> {
     headers.iter().filter(|(n, _)| n.eq_ignore_ascii_case("set-cookie")).find_map(|(_, v)| {
         let starts = v.len() > name.len() && v.as_bytes()[..name.len()].eq_ignore_ascii_case(name.as_bytes());
         let value = v.get(name.len()..).filter(|_| starts)?.trim_start_matches(' ').strip_prefix('=')?.trim_start_matches(' ');
@@ -1044,7 +1150,7 @@ pub(crate) mod tests {
         let mut r = request();
         let h = |n: &str, v: &str| (n.to_string(), v.to_string());
         r.headers = vec![h("Cookie", "foo=1, qux=0; bar = 2"), h("cookie", "a; a=1; x=3"), h("X", "a"), h("x", "b"), h("Authorization", "basic dXNlcjpzZWNyZXQ=")].into();
-        let s = Sent { headers: vec![h("L", "1"), h("L", "2")], upstream: vec![h("Set-Cookie", "s = 5; path=/"), h("Set-Cookie", "t")].into(), trailers: vec![h("T", "x")], ..Sent::default() };
+        let s = Sent { headers: vec![("L".into(), "1".into()), ("L".into(), "2".into())], upstream: vec![h("Set-Cookie", "s = 5; path=/"), h("Set-Cookie", "t")].into(), trailers: vec![h("T", "x")], ..Sent::default() };
         let t = Template::parse("$http_cookie|$http_x|$cookie_foo|$cookie_bar|[$cookie_qux]|[$cookie_a]|$cookie_x|$sent_http_l|$sent_trailer_t|$upstream_cookie_s|[$upstream_cookie_t]|$remote_user").unwrap();
         assert_eq!(t.render(&r, &s), "foo=1, qux=0; bar = 2; a; a=1; x=3|a, b|1, qux=0|2|[]|[]|3|1, 2|x|5|[]|user");
         assert_eq!(Template::parse("$upstream_http_set_cookie").unwrap().render(&r, &s), "s = 5; path=/, t");
@@ -1057,7 +1163,7 @@ pub(crate) mod tests {
     #[test]
     fn sent_connection_is_the_one_answered() {
         let (r, t) = (request(), Template::parse("$sent_http_connection").unwrap());
-        let h = vec![("Connection".to_string(), "x".to_string())];
+        let h: Vec<Field> = vec![("Connection".into(), "x".into())];
         assert_eq!(t.render(&r, &Sent { connection: Some("upgrade"), headers: h.clone(), ..Sent::default() }), "upgrade");
         assert_eq!(t.render(&r, &Sent { headers: h, ..Sent::default() }), "x");
         assert_eq!(t.render(&r, &Sent::default()), "");

@@ -84,9 +84,9 @@ impl Entry {
     }
 }
 
-pub fn said(headers: &[(String, String)], ignored: &[String], now: i64) -> Option<(Option<i64>, i64)> {
+pub fn said(headers: &Lines, ignored: &[String], now: i64) -> Option<(Option<i64>, i64)> {
     let (mut valid, mut updating, mut accel, mut no_cache, mut expired) = (None, 0, false, false, false);
-    for (name, value) in headers {
+    for (name, value) in headers.iter() {
         let name = name.to_ascii_lowercase();
         if ignored.contains(&name) { continue; }
         let lower = value.to_ascii_lowercase();
@@ -120,7 +120,7 @@ pub fn said(headers: &[(String, String)], ignored: &[String], now: i64) -> Optio
     (!no_cache && !expired).then_some((valid.filter(|&v| v != 0), updating))
 }
 
-pub fn stale_if_error(headers: &[(String, String)], ignored: &[String]) -> i64 {
+pub fn stale_if_error(headers: &Lines, ignored: &[String]) -> i64 {
     let controls = headers.iter().filter(|h| h.0.eq_ignore_ascii_case("cache-control") && !ignored.iter().any(|i| i == "cache-control"));
     controls.filter_map(|h| { let lower = h.1.to_ascii_lowercase(); lower.find("stale-if-error=").and_then(|i| seconds(&lower[i + 15..])) }).last().unwrap_or(0)
 }
@@ -130,8 +130,8 @@ fn seconds(s: &str) -> Option<i64> {
     digits.bytes().try_fold(0i64, |n, c| c.is_ascii_digit().then(|| n.saturating_mul(10).saturating_add((c - b'0') as i64)))
 }
 
-pub fn vary(headers: &[(String, String)]) -> Option<Vec<String>> {
-    let lines: Vec<&str> = headers.iter().filter(|h| h.0.eq_ignore_ascii_case("vary")).map(|h| h.1.as_str()).collect();
+pub fn vary(headers: &Lines) -> Option<Vec<String>> {
+    let lines: Vec<&str> = headers.iter().filter(|h| h.0.eq_ignore_ascii_case("vary")).map(|h| h.1).collect();
     let all = lines.join(", ");
     if lines.contains(&"*") || all.len() > 128 { return None }
     Some(words(&all).map(str::to_ascii_lowercase).collect())
@@ -768,7 +768,7 @@ fn fs(dir: &std::path::Path) -> Option<(u64, u64)> {
 
 fn encode(key: &str, e: &Entry) -> Vec<u8> {
     let mut fields = vec![key.to_string(), e.status.to_string(), e.until.to_string(), e.updating.to_string(), e.error.to_string(), e.vary.join(","), e.variant.clone(), e.ctype.is_some().to_string(), e.ctype.clone().unwrap_or_default(), e.length.map_or_else(String::new, |n| n.to_string()), e.line.is_some().to_string(), e.line.clone().unwrap_or_default(), e.headers.len().to_string()];
-    fields.extend(e.headers.iter().chain(e.upstream.iter()).flat_map(|(n, v)| [n.clone(), v.clone()]));
+    fields.extend(e.headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).chain(e.upstream.iter()).flat_map(|(n, v)| [n.to_string(), v.to_string()]));
     let mut out = (fields.len() as u64).to_le_bytes().to_vec();
     for f in fields.iter().map(String::as_bytes).chain([e.body.as_slice()]) {
         out.extend_from_slice(&(f.len() as u64).to_le_bytes());
@@ -881,7 +881,7 @@ mod tests {
     #[test]
     fn headers_say_how_long() {
         let none: &[String] = &[];
-        let said = |list: &[(&str, &str)]| said(&h(list), none, 1000);
+        let said = |list: &[(&str, &str)]| said(&h(list).into(), none, 1000);
         assert_eq!(said(&[]), Some((None, 0)));
         assert_eq!(said(&[("Cache-Control", "max-age=60")]), Some((Some(1060), 0)));
         assert_eq!(said(&[("Cache-Control", "s-maxage=5, max-age=60")]), Some((Some(1005), 0)));
@@ -907,11 +907,11 @@ mod tests {
         assert_eq!(said(&[("X-Accel-Expires", "@1"), ("Cache-Control", "no-cache, stale-while-revalidate=50")]), Some((Some(1), 50)));
         assert_eq!(said(&[("Cache-Control", "stale-while-revalidate=50"), ("X-Accel-Expires", "@1")]), Some((Some(1), 50)));
         assert_eq!(said(&[("Set-Cookie", "a"), ("Cache-Control", "max-age=60")]), None);
-        assert_eq!(stale_if_error(&h(&[("Cache-Control", "max-age=1, stale-if-error=60")]), none), 60);
-        assert_eq!(stale_if_error(&h(&[("Cache-Control", "stale-if-error=60")]), &["cache-control".to_string()]), 0);
-        assert_eq!(stale_if_error(&h(&[("Expires", "0")]), none), 0);
+        assert_eq!(stale_if_error(&h(&[("Cache-Control", "max-age=1, stale-if-error=60")]).into(), none), 60);
+        assert_eq!(stale_if_error(&h(&[("Cache-Control", "stale-if-error=60")]).into(), &["cache-control".to_string()]), 0);
+        assert_eq!(stale_if_error(&h(&[("Expires", "0")]).into(), none), 0);
         let ignored = ["set-cookie".to_string(), "cache-control".to_string()];
-        assert_eq!(super::said(&h(&[("Set-Cookie", "a"), ("Cache-Control", "no-cache")]), &ignored, 1000), Some((None, 0)));
+        assert_eq!(super::said(&h(&[("Set-Cookie", "a"), ("Cache-Control", "no-cache")]).into(), &ignored, 1000), Some((None, 0)));
     }
 
     #[test]
@@ -935,13 +935,13 @@ mod tests {
 
     #[test]
     fn variants_by_vary() {
-        assert_eq!(vary(&h(&[("Vary", ",, Accept-encoding , ,"), ("vary", "Foo")])), Some(vec!["accept-encoding".to_string(), "foo".to_string()]));
-        assert_eq!(vary(&h(&[("Vary", "Foo, *")])), Some(vec!["foo".to_string(), "*".to_string()]));
-        assert_eq!(vary(&h(&[("Vary", "*"), ("Vary", "Foo")])), None);
-        assert_eq!(vary(&h(&[("Vary", "Foo Bar\t,\tBaz")])), Some(vec!["foo".to_string(), "bar\t".to_string(), "\tbaz".to_string()]));
-        assert!(vary(&h(&[("Vary", "Foo"), ("Vary", &"a".repeat(123))])).is_some());
-        assert_eq!(vary(&h(&[("Vary", "Foo"), ("Vary", &"a".repeat(124))])), None);
-        assert_eq!(vary(&[]), Some(Vec::new()));
+        assert_eq!(vary(&h(&[("Vary", ",, Accept-encoding , ,"), ("vary", "Foo")]).into()), Some(vec!["accept-encoding".to_string(), "foo".to_string()]));
+        assert_eq!(vary(&h(&[("Vary", "Foo, *")]).into()), Some(vec!["foo".to_string(), "*".to_string()]));
+        assert_eq!(vary(&h(&[("Vary", "*"), ("Vary", "Foo")]).into()), None);
+        assert_eq!(vary(&h(&[("Vary", "Foo Bar\t,\tBaz")]).into()), Some(vec!["foo".to_string(), "bar\t".to_string(), "\tbaz".to_string()]));
+        assert!(vary(&h(&[("Vary", "Foo"), ("Vary", &"a".repeat(123))]).into()).is_some());
+        assert_eq!(vary(&h(&[("Vary", "Foo"), ("Vary", &"a".repeat(124))]).into()), None);
+        assert_eq!(vary(&Lines::default()), Some(Vec::new()));
         let foo = vec!["foo".to_string()];
         assert_ne!(variant(&foo, &h(&[("Foo", "a, b")])), variant(&foo, &h(&[("Foo", "a,b")])));
         assert_eq!(variant(&foo, &h(&[("Foo", "a"), ("Foo", "b")])), variant(&foo, &h(&[("Foo", "a,b")])));
