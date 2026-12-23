@@ -6787,6 +6787,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn serving_on() -> std::sync::RwLockReadGuard<'static, ()> {
+        std::fs::create_dir_all(std::env::temp_dir().join("proxy_temp")).unwrap();
         SERVING.read().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
