@@ -22,10 +22,10 @@ pub enum Stream {
 }
 
 #[derive(Debug)]
-pub struct Pipe { pub end: tokio::io::DuplexStream, pub reader: Option<Box<Reader>> }
+pub enum Pipe { Duplex(tokio::io::DuplexStream), Answer(Box<Answer>) }
 
 #[derive(Debug)]
-pub struct Reader { pub gone: Gone, pub handing: Option<Handing>, pub asked: Option<Asked> }
+pub struct Answer { to: Held, handing: Option<Handing>, asked: Asked }
 
 #[derive(Debug)]
 pub enum Asked { Nothing, Parts(Parts) }
@@ -101,20 +101,20 @@ impl Drop for Parts {
 }
 
 #[derive(Debug, Default)]
-struct Link { gone: bool, waiting: Vec<Waker>, handed: Option<crate::h2::Answered>, unhanded: bool, taker: Option<Waker> }
-
-#[derive(Debug)]
-pub struct Reads(Arc<Mutex<Link>>);
+struct Hold { bytes: Vec<u8>, most: usize, head: Option<crate::h2::Answered>, ended: bool, gone: bool, reader: Option<Waker>, writer: Option<Waker>, waiting: Vec<Waker> }
 
 #[derive(Clone, Debug)]
-pub struct Gone(Arc<Mutex<Link>>);
+struct Held(Arc<Mutex<Hold>>);
 
 #[derive(Debug)]
-pub struct Hand(Option<Arc<Mutex<Link>>>);
+pub struct Reads(Held);
 
-pub fn link() -> (Reads, Gone, Hand) {
-    let link = Arc::new(Mutex::new(Link::default()));
-    (Reads(link.clone()), Gone(link.clone()), Hand(Some(link)))
+pub enum Came { Head(crate::h2::Answered), Bytes(usize) }
+
+pub fn answer(most: usize, asked: Asked, hands: bool) -> (Reads, Stream) {
+    let held = Held(Arc::new(Mutex::new(Hold { most, ..Hold::default() })));
+    let handing = hands.then(Handing::default);
+    (Reads(held.clone()), Stream::Pipe(Pipe::Answer(Box::new(Answer { to: held, handing, asked }))))
 }
 
 fn listen(waits: &mut Option<Waker>, cx: &Context) {
@@ -122,46 +122,89 @@ fn listen(waits: &mut Option<Waker>, cx: &Context) {
 }
 
 impl Reads {
-    pub fn handed(&self) -> impl Future<Output = Option<crate::h2::Answered>> {
-        std::future::poll_fn(|cx| {
-            let mut link = self.0.lock().unwrap();
-            if link.handed.is_some() || link.unhanded { return Poll::Ready(link.handed.take()) }
-            listen(&mut link.taker, cx);
-            Poll::Pending
-        })
+    pub fn next<'a>(&'a mut self, buf: &'a mut Vec<u8>, room: usize) -> impl Future<Output = Came> + 'a {
+        std::future::poll_fn(move |cx| self.poll_next(cx, buf, room))
+    }
+
+    fn poll_next(&mut self, cx: &mut Context, buf: &mut Vec<u8>, room: usize) -> Poll<Came> {
+        let mut hold = self.0.0.lock().unwrap();
+        if let Some(head) = hold.head.take() { return Poll::Ready(Came::Head(head)) }
+        let n = hold.bytes.len().min(room);
+        if n == 0 {
+            if hold.ended && room > 0 {
+                recycle(std::mem::take(&mut hold.bytes));
+                return Poll::Ready(Came::Bytes(0));
+            }
+            listen(&mut hold.reader, cx);
+            return Poll::Pending;
+        }
+        if buf.is_empty() && n == hold.bytes.len() { std::mem::swap(buf, &mut hold.bytes); hold.bytes.clear(); } else { buf.extend(hold.bytes.drain(..n)); }
+        let writer = hold.writer.take();
+        drop(hold);
+        if let Some(writer) = writer { writer.wake(); }
+        Poll::Ready(Came::Bytes(n))
     }
 }
 
 impl Drop for Reads {
     fn drop(&mut self) {
-        let waiting = { let mut link = self.0.lock().unwrap(); link.gone = true; std::mem::take(&mut link.waiting) };
-        waiting.into_iter().for_each(Waker::wake);
+        let (writer, waiting) = { let mut hold = self.0.0.lock().unwrap(); hold.gone = true; (hold.writer.take(), std::mem::take(&mut hold.waiting)) };
+        writer.into_iter().chain(waiting).for_each(Waker::wake);
     }
 }
 
-impl Gone {
-    fn wait(&self) -> impl Future<Output = ()> {
+impl Held {
+    fn gone(&self) -> impl Future<Output = ()> {
         std::future::poll_fn(|cx| {
-            let mut link = self.0.lock().unwrap();
-            if link.gone { return Poll::Ready(()) }
-            if !link.waiting.iter().any(|w| w.will_wake(cx.waker())) { link.waiting.push(cx.waker().clone()); }
+            let mut hold = self.0.lock().unwrap();
+            if hold.gone { return Poll::Ready(()) }
+            if !hold.waiting.iter().any(|w| w.will_wake(cx.waker())) { hold.waiting.push(cx.waker().clone()); }
             Poll::Pending
         })
     }
-}
 
-impl Hand {
-    pub fn give(mut self, head: crate::h2::Answered) { self.end(Some(head)); }
-
-    fn end(&mut self, head: Option<crate::h2::Answered>) {
-        let Some(link) = self.0.take() else { return };
-        let taker = { let mut link = link.lock().unwrap(); (link.handed, link.unhanded) = (head, true); link.taker.take() };
-        if let Some(taker) = taker { taker.wake(); }
+    fn end(&self) {
+        let reader = { let mut hold = self.0.lock().unwrap(); hold.ended = true; hold.reader.take() };
+        if let Some(reader) = reader { reader.wake(); }
     }
 }
 
-impl Drop for Hand {
-    fn drop(&mut self) { self.end(None); }
+impl Drop for Answer {
+    fn drop(&mut self) { self.to.end(); }
+}
+
+impl Answer {
+    fn poll_write(&mut self, cx: &mut Context, bufs: &[IoSlice]) -> Poll<std::io::Result<usize>> {
+        let mut hold = self.to.0.lock().unwrap();
+        if hold.gone || hold.ended { return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into())) }
+        let given = self.handing.as_mut().and_then(|h| h.head.as_mut());
+        let whole: usize = bufs.iter().map(|b| b.len()).sum();
+        let taken = given.as_ref().map_or(0, |(_, left)| whole.min(*left));
+        let room = hold.most - hold.bytes.len();
+        if room == 0 && taken == 0 {
+            listen(&mut hold.writer, cx);
+            return Poll::Pending;
+        }
+        let (mut skip, wrote) = (taken, room.min(whole - taken));
+        let mut left = wrote;
+        if wrote > 0 && hold.bytes.capacity() == 0 { hold.bytes = buffer(); }
+        hold.bytes.reserve(wrote);
+        for buf in bufs {
+            let part = &buf[skip.min(buf.len())..];
+            skip -= buf.len() - part.len();
+            let part = &part[..part.len().min(left)];
+            hold.bytes.extend_from_slice(part);
+            left -= part.len();
+        }
+        if let Some((_, left)) = given {
+            *left -= taken;
+            if *left == 0 { hold.head = self.handing.take().and_then(|h| h.head).map(|h| h.0); }
+        }
+        let reader = if wrote > 0 || hold.head.is_some() { hold.reader.take() } else { None };
+        drop(hold);
+        if let Some(reader) = reader { reader.wake(); }
+        Poll::Ready(Ok(taken + wrote))
+    }
 }
 
 #[derive(Default)]
@@ -183,46 +226,43 @@ impl Bell {
     }
 }
 
-#[derive(Debug)]
-pub struct Handing { pub to: Hand, pub head: Option<(crate::h2::Answered, usize)> }
+#[derive(Debug, Default)]
+pub struct Handing { pub head: Option<(crate::h2::Answered, usize)> }
 
 impl From<tokio::io::DuplexStream> for Pipe {
-    fn from(end: tokio::io::DuplexStream) -> Pipe {
-        Pipe { end, reader: None }
+    fn from(end: tokio::io::DuplexStream) -> Pipe { Pipe::Duplex(end) }
+}
+
+impl AsyncRead for Pipe {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context, buf: &mut ReadBuf) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Pipe::Duplex(end) => Pin::new(end).poll_read(cx, buf),
+            Pipe::Answer(answer) => match &mut answer.asked { Asked::Nothing => Poll::Ready(Ok(())), Asked::Parts(parts) => parts.poll_read(cx, buf) },
+        }
     }
 }
 
-impl Pipe {
-    fn poll_read(&mut self, cx: &mut Context, buf: &mut ReadBuf) -> Poll<std::io::Result<()>> {
-        match self.reader.as_mut().and_then(|r| r.asked.as_mut()) {
-            Some(Asked::Nothing) => Poll::Ready(Ok(())),
-            Some(Asked::Parts(parts)) => parts.poll_read(cx, buf),
-            None => Pin::new(&mut self.end).poll_read(cx, buf),
-        }
+impl AsyncWrite for Pipe {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        self.poll_write_vectored(cx, &[IoSlice::new(buf)])
     }
 
-    fn poll_hand(&mut self, cx: &mut Context, bufs: &[IoSlice]) -> Option<Poll<std::io::Result<usize>>> {
-        let left = &mut self.reader.as_mut()?.handing.as_mut()?.head.as_mut()?.1;
-        let mut rest = [IoSlice::new(&[]); 8];
-        let count = bufs.len().min(rest.len());
-        rest[..count].copy_from_slice(&bufs[..count]);
-        let mut rest = &mut rest[..count];
-        let taken = rest.iter().map(|b| b.len()).sum::<usize>().min(*left);
-        IoSlice::advance_slices(&mut rest, taken);
-        let wrote = match Pin::new(&mut self.end).poll_write_vectored(cx, rest) {
-            Poll::Ready(Ok(n)) => n,
-            Poll::Pending if taken > 0 => 0,
-            other => return Some(other),
-        };
-        *left -= taken;
-        if *left == 0 && let Some(Handing { to, head: Some((head, _)) }) = self.reader.as_mut()?.handing.take() { to.give(head); }
-        Some(Poll::Ready(Ok(taken + wrote)))
+    fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context, bufs: &[IoSlice]) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() { Pipe::Duplex(end) => Pin::new(end).poll_write_vectored(cx, bufs), Pipe::Answer(answer) => answer.poll_write(cx, bufs) }
+    }
+
+    fn is_write_vectored(&self) -> bool { true }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context) -> Poll<std::io::Result<()>> { Poll::Ready(Ok(())) }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context) -> Poll<std::io::Result<()>> {
+        match self.get_mut() { Pipe::Duplex(end) => Pin::new(end).poll_shutdown(cx), Pipe::Answer(answer) => { answer.to.end(); Poll::Ready(Ok(())) } }
     }
 }
 
 impl Stream {
     pub fn handing(&mut self) -> Option<&mut Option<Handing>> {
-        match self { Stream::Pipe(p) => p.reader.as_mut().map(|r| &mut r.handing).filter(|h| h.is_some()), _ => None }
+        match self { Stream::Pipe(Pipe::Answer(a)) => Some(&mut a.handing).filter(|h| h.is_some()), _ => None }
     }
 
     pub fn tcp(&self) -> Option<&TcpStream> {
@@ -255,14 +295,14 @@ impl Stream {
 
 macro_rules! each {
     ($self:ident, $s:ident => $e:expr) => {
-        match $self.get_mut() { Stream::Tcp($s) => $e, Stream::Server($s, _) => $e, Stream::Client($s) => $e, Stream::Ktls($s) => $e, Stream::Pipe(Pipe { end: $s, .. }) => $e, Stream::Fastcgi(_) | Stream::Http2(_) => Poll::Ready(Err(std::io::ErrorKind::Unsupported.into())) }
+        match $self.get_mut() { Stream::Tcp($s) => $e, Stream::Server($s, _) => $e, Stream::Client($s) => $e, Stream::Ktls($s) => $e, Stream::Pipe($s) => $e, Stream::Fastcgi(_) | Stream::Http2(_) => Poll::Ready(Err(std::io::ErrorKind::Unsupported.into())) }
     };
 }
 
 impl AsyncRead for Stream {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context, buf: &mut ReadBuf) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        let read = match this { Stream::Tcp(s) => Pin::new(s).poll_read(cx, buf), Stream::Server(s, _) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Client(s) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Ktls(s) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Pipe(s) => s.poll_read(cx, buf), Stream::Fastcgi(s) => s.poll_read(cx, buf), Stream::Http2(s) => s.poll_read(cx, buf) };
+        let read = match this { Stream::Tcp(s) => Pin::new(s).poll_read(cx, buf), Stream::Server(s, _) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Client(s) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Ktls(s) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Pipe(s) => Pin::new(s).poll_read(cx, buf), Stream::Fastcgi(s) => s.poll_read(cx, buf), Stream::Http2(s) => s.poll_read(cx, buf) };
         let wants = match this { Stream::Tcp(_) | Stream::Pipe(_) | Stream::Fastcgi(_) | Stream::Http2(_) | Stream::Ktls(_) => false, Stream::Server(s, _) => s.get_ref().1.wants_write(), Stream::Client(s) => s.get_ref().1.wants_write() };
         if wants { let _ = Pin::new(&mut *this).poll_flush(cx); }
         match read {
@@ -276,18 +316,16 @@ impl AsyncWrite for Stream {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context, buf: &[u8]) -> Poll<std::io::Result<usize>> {
         let buf = &buf[..buf.len().min(self.most())];
         if let Stream::Http2(s) = &mut *self { return Poll::Ready(s.write(buf)) }
-        if let Stream::Pipe(p) = &mut *self && let Some(handed) = p.poll_hand(cx, &[IoSlice::new(buf)]) { return handed }
         each!(self, s => Pin::new(s).poll_write(cx, buf))
     }
 
-    fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context, bufs: &[IoSlice]) -> Poll<std::io::Result<usize>> {
+    fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context, bufs: &[IoSlice]) -> Poll<std::io::Result<usize>> {
         if self.most() < usize::MAX || matches!(*self, Stream::Http2(_)) { return self.poll_write(cx, bufs.iter().find(|b| !b.is_empty()).map_or(&[][..], |b| &**b)) }
-        if let Stream::Pipe(p) = &mut *self && let Some(handed) = p.poll_hand(cx, bufs) { return handed }
         each!(self, s => Pin::new(s).poll_write_vectored(cx, bufs))
     }
 
     fn is_write_vectored(&self) -> bool {
-        match self { Stream::Tcp(s) => s.is_write_vectored(), Stream::Server(s, most) => most.is_none() && s.is_write_vectored(), Stream::Client(s) => s.is_write_vectored(), Stream::Ktls(s) => s.is_write_vectored(), Stream::Pipe(s) => s.end.is_write_vectored(), Stream::Fastcgi(_) | Stream::Http2(_) => false }
+        match self { Stream::Tcp(s) => s.is_write_vectored(), Stream::Server(s, most) => most.is_none() && s.is_write_vectored(), Stream::Client(s) => s.is_write_vectored(), Stream::Ktls(s) => s.is_write_vectored(), Stream::Pipe(s) => s.is_write_vectored(), Stream::Fastcgi(_) | Stream::Http2(_) => false }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context) -> Poll<std::io::Result<()>> {
@@ -482,8 +520,8 @@ impl AsyncRead for Writing<'_, '_> {
 impl Writing<'_, '_> {
     pub async fn gone(&self) {
         use std::os::fd::AsRawFd;
-        let reader = match &**self.0.borrow() { Stream::Pipe(pipe) => pipe.reader.as_ref().map(|r| r.gone.clone()), _ => None };
-        if let Some(reader) = reader { return reader.wait().await }
+        let held = match &**self.0.borrow() { Stream::Pipe(Pipe::Answer(answer)) => Some(answer.to.clone()), _ => None };
+        if let Some(held) = held { return held.gone().await }
         loop {
             let readable = |cx: &mut Context| self.0.borrow().tcp().map_or(Poll::Pending, |tcp| tcp.poll_read_ready(cx));
             if std::future::poll_fn(readable).await.is_err() { return }
@@ -510,10 +548,8 @@ pub async fn closed(tcp: &TcpStream) {
 
 pub async fn gone(client: &Stream) {
     match client {
-        Stream::Pipe(pipe) => match &pipe.reader {
-            Some(reader) => reader.gone.wait().await,
-            None => std::future::pending().await,
-        },
+        Stream::Pipe(Pipe::Answer(answer)) => answer.to.gone().await,
+        Stream::Pipe(Pipe::Duplex(_)) => std::future::pending().await,
         _ => if let Some(tcp) = client.tcp() { closed(tcp).await },
     }
 }
@@ -533,9 +569,48 @@ mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
 
-    fn asked(asked: Asked) -> Stream {
-        let (end, gone) = (tokio::io::duplex(1).0, link().1);
-        Stream::Pipe(Pipe { end, reader: Some(Box::new(Reader { gone, handing: None, asked: Some(asked) })) })
+    fn asked(asked: Asked) -> Stream { answer(1, asked, false).1 }
+
+    #[test]
+    fn an_answer_is_held_up_to_its_most_and_ends_with_either_side() {
+        block_on(async {
+            let (mut reads, mut s) = answer(4, Asked::Nothing, false);
+            let mut got = Vec::new();
+            assert!(at_once(reads.next(&mut got, 9)).await.is_none());
+            assert_eq!(s.write_vectored(&[IoSlice::new(b"ab"), IoSlice::new(b"cde")]).await.unwrap(), 4);
+            assert!(at_once(s.write(b"e")).await.is_none() && at_once(reads.next(&mut got, 0)).await.is_none());
+            assert!(matches!(at_once(reads.next(&mut got, 3)).await, Some(Came::Bytes(3))) && got == b"abc");
+            assert_eq!(s.write(b"ef").await.unwrap(), 2);
+            assert!(matches!(at_once(reads.next(&mut got, 9)).await, Some(Came::Bytes(3))) && got == b"abcdef");
+            let (wrote, came) = tokio::join!(write_all(&mut s, b"0123456789", None), async {
+                let mut all = Vec::new();
+                while all.len() < 10 { got.clear(); reads.next(&mut got, 9).await; all.append(&mut got); }
+                all
+            });
+            assert!(wrote && came == b"0123456789");
+            assert_eq!(s.write(b"z").await.unwrap(), 1);
+            assert!(at_once(gone(&s)).await.is_none());
+            drop(s);
+            got.clear();
+            assert!(matches!(reads.next(&mut got, 9).await, Came::Bytes(1)) && got == b"z");
+            assert!(matches!(reads.next(&mut got, 9).await, Came::Bytes(0)));
+            let (mut reads, mut s) = answer(4, Asked::Nothing, false);
+            s.shutdown().await.unwrap();
+            assert!(matches!(reads.next(&mut got, 9).await, Came::Bytes(0)) && s.write(b"a").await.is_err());
+        });
+    }
+
+    #[test]
+    fn a_reader_that_goes_fails_the_write_that_waits_and_is_seen() {
+        block_on(async {
+            let (reads, mut s) = answer(1, Asked::Nothing, false);
+            let (wrote, ()) = tokio::join!(write_all(&mut s, b"ab", None), async { drop(reads) });
+            assert!(!wrote);
+            assert_eq!(s.write(b"a").await.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+            assert!(unless_closed(&s, std::future::pending::<()>()).await.is_none());
+            let (reads, s) = answer(1, Asked::Nothing, false);
+            assert!(tokio::join!(unless_closed(&s, std::future::pending::<()>()), async { drop(reads) }).0.is_none());
+        });
     }
 
     #[test]

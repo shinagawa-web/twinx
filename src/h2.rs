@@ -11,7 +11,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::conf::Config;
 use crate::http::{Busy, Origin, Reading};
-use crate::stream::{Pipe, Stream, at_once, buffer, lend, read_more, recycle, within, write_all};
+use crate::stream::{Came, Stream, at_once, buffer, lend, read_more, recycle, within, write_all};
 use crate::upstream::{Conn, Upstream};
 
 pub const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -1849,7 +1849,6 @@ pub(crate) async fn exchange(config: Arc<Config>, request: (Asked, Encode), body
 }
 
 async fn exchanging(config: Arc<Config>, (request, encode): (Asked, Encode), (body, taken): (Option<UnboundedReceiver<Vec<u8>>>, impl Fn()), (listen, local, peer, ssl): Addrs, mut origin: Origin, tell: impl Fn(Part), sent: Sent) {
-    let ((mut ours, end), (reads, reader, hands)) = (tokio::io::duplex(PIPE), crate::stream::link());
     let (text, bodiless) = match request {
         Asked::Text(text) => { let head = text.starts_with(b"HEAD "); (Some(text), head) }
         Asked::Fields(fields) => { let head = fields.line().starts_with("HEAD "); origin.fields = Some(fields); (None, head) }
@@ -1858,7 +1857,7 @@ async fn exchanging(config: Arc<Config>, (request, encode): (Asked, Encode), (bo
         let (feed, parts) = crate::stream::parts(WAITING + 16384);
         (Some(feed), crate::stream::Asked::Parts(parts))
     } else { (None, crate::stream::Asked::Nothing) };
-    let theirs = Stream::Pipe(Pipe { end, reader: Some(Box::new(crate::stream::Reader { gone: reader, handing: Some(crate::stream::Handing { to: hands, head: None }), asked: Some(asked) })) });
+    let (mut ours, theirs) = crate::stream::answer(PIPE, asked, true);
     let connection = crate::http::asked(config, theirs, (listen, local, peer, ssl), Box::new(origin));
     let (mut reply, mut part, mut told, mut got, mut promised) = (Reply { buf: buffer(), bodiless, comes: None, encode }, Part::default(), 0, 0, false);
     let passes = async move {
@@ -1872,26 +1871,21 @@ async fn exchanging(config: Arc<Config>, (request, encode): (Asked, Encode), (bo
     };
     let mut tell = Telling { tell, ended: false };
     let reads = async move {
-        let (reads, mut handing) = (reads, true);
         while part.ended.is_none() {
             let seen = sent.get();
             let (room, some) = ((seen + WAITING).saturating_sub(told + part.data.len()), part != Part::default());
-            reply.buf.reserve(8192);
-            let mut piece = (&mut ours).take(room as u64);
             tokio::select! {
                 biased;
-                answered = reads.handed(), if handing => {
-                    handing = false;
-                    if let Some(answered) = answered {
+                came = ours.next(&mut reply.buf, room) => match came {
+                    Came::Head(answered) => {
                         reply.hand(&mut part, &answered);
                         reply.take(&mut part, false);
                     }
-                }
-                n = piece.read_buf(&mut reply.buf), if room > 0 => {
-                    let n = n.unwrap_or(0);
-                    got += n;
-                    reply.take(&mut part, n == 0);
-                }
+                    Came::Bytes(n) => {
+                        got += n;
+                        reply.take(&mut part, n == 0);
+                    }
+                },
                 () = std::future::ready(()), if some => {
                     told += part.data.len();
                     promised = std::mem::take(&mut got) >= PIPE && told < sent.get() + WAITING;
@@ -1906,7 +1900,8 @@ async fn exchanging(config: Arc<Config>, (request, encode): (Asked, Encode), (bo
             }
         }
         tell.tell(part);
-        while ours.read_buf(&mut reply.buf).await.is_ok_and(|n| n > 0) { reply.buf.clear(); }
+        reply.buf.clear();
+        while !matches!(ours.next(&mut reply.buf, usize::MAX).await, Came::Bytes(0)) { reply.buf.clear(); }
         recycle(reply.buf);
     };
     tokio::join!(biased; passes, connection, reads);
@@ -3069,14 +3064,13 @@ mod tests {
         crate::stream::block_on(async {
             for request in requests {
                 let name = String::from_utf8_lossy(&request).into_owned();
-                let (mut ours, end) = tokio::io::duplex(1 << 20);
-                ours.write_all(&request).await.unwrap();
-                ours.shutdown().await.unwrap();
-                let (_reads, reader, _) = crate::stream::link();
-                let pipe = Stream::Pipe(Pipe { end, reader: Some(Box::new(crate::stream::Reader { gone: reader, handing: None, asked: None })) });
+                let (feed, parts) = crate::stream::parts(1 << 20);
+                feed.add(request.clone()).await;
+                drop(feed);
+                let (mut ours, pipe) = crate::stream::answer(1 << 20, crate::stream::Asked::Parts(parts), false);
                 Box::pin(crate::http::connection(config.clone(), pipe, addrs.clone(), Busy::new(), Some(Box::new(origin())), Vec::new())).await;
                 let mut reply = Reply { buf: Vec::new(), bodiless: name.starts_with("HEAD "), comes: None, encode: shown };
-                ours.read_to_end(&mut reply.buf).await.unwrap();
+                while !matches!(ours.next(&mut reply.buf, usize::MAX).await, Came::Bytes(0)) {}
                 let mut old = Part::default();
                 reply.take(&mut old, true);
                 let old_log = logged();
@@ -3148,22 +3142,20 @@ mod tests {
     #[test]
     fn a_head_is_handed_over_once_all_of_it_is_written() {
         crate::stream::block_on(async {
-            let (mut ours, end) = tokio::io::duplex(8);
-            let (reads, gone, to) = crate::stream::link();
+            let (mut ours, mut pipe) = crate::stream::answer(8, crate::stream::Asked::Nothing, true);
             let mut head = Answered::new(200);
             head.add("X-A", b"bc");
             let mut text = Vec::new();
             head.text(&mut text);
             assert_eq!((text.as_slice(), head.length()), (&b"X-A: bc\r\n\r\n"[..], text.len()));
-            let mut pipe = Stream::Pipe(Pipe { end, reader: Some(Box::new(crate::stream::Reader { gone, handing: Some(crate::stream::Handing { to, head: Some((head, 10)) }), asked: None })) });
+            pipe.handing().unwrap().as_mut().unwrap().head = Some((head, 10));
+            let mut got = Vec::new();
             assert_eq!(pipe.write(&[0; 4]).await.unwrap(), 4);
-            assert!(polled(reads.handed()).is_none());
+            assert!(polled(ours.next(&mut got, 9)).is_none());
             let parts = [&[0; 6][..], b"abcde", b"fghij"].map(std::io::IoSlice::new);
             assert_eq!(pipe.write_vectored(&parts).await.unwrap(), 14);
-            assert_eq!(polled(reads.handed()).unwrap().unwrap().fields().0, [(&b"X-A"[..], &b"bc"[..])]);
-            let mut got = [0; 8];
-            ours.read_exact(&mut got).await.unwrap();
-            assert_eq!(&got, b"abcdefgh");
+            assert!(matches!(polled(ours.next(&mut got, 9)), Some(Came::Head(head)) if head.fields().0 == [(&b"X-A"[..], &b"bc"[..])]));
+            assert!(matches!(polled(ours.next(&mut got, 9)), Some(Came::Bytes(8))) && got == b"abcdefgh");
         });
     }
 
