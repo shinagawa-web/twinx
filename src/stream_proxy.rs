@@ -539,6 +539,10 @@ fn seconds(d: Duration) -> String {
 }
 
 impl Session<'_> {
+    fn info(&self, logs: &[(Arc<crate::log::Log>, usize)], text: impl FnOnce() -> String, context: bool) {
+        if logs.iter().any(|l| l.1 <= INFO) { self.error(logs, INFO, &text(), context) }
+    }
+
     fn error(&self, logs: &[(Arc<crate::log::Log>, usize)], level: usize, text: &str, context: bool) {
         if !logs.iter().any(|l| l.1 <= level) { return }
         let mut line = format!("{} [{}] {}#0: *{} {text}", crate::clock::local().format("%Y/%m/%d %H:%M:%S"), crate::conf::LEVELS[level], std::process::id(), self.number);
@@ -1209,8 +1213,10 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
             match udp_to(addr, local) {
                 Ok(s) => {
                     session.upstream.borrow_mut().connect = Some(started.elapsed());
-                    let local = s.local_addr().map(|a| a.to_string()).unwrap_or_default();
-                    session.error(&server.error_log, INFO, &format!("udp proxy {local} connected to {}", crate::unix::show(&addr)), true);
+                    session.info(&server.error_log, || {
+                        let local = s.local_addr().map(|a| a.to_string()).unwrap_or_default();
+                        format!("udp proxy {local} connected to {}", crate::unix::show(&addr))
+                    }, true);
                     return Some((Up::Udp(s), started))
                 }
                 Err(e) => { session.unconnected(server, &addr, &e); session.free(true); continue }
@@ -1238,8 +1244,10 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
             Ok(Ok(up)) => {
                 session.free(false);
                 session.upstream.borrow_mut().connect = Some(started.elapsed());
-                let local = match &up { Up::Tcp(s) => s.local_addr().map(|a| a.to_string()).unwrap_or_default(), Up::Unix(_) | Up::Tls(_) | Up::Udp(_) => "unix:".into() };
-                session.error(&server.error_log, INFO, &format!("proxy {local} connected to {}", crate::unix::show(&addr)), true);
+                session.info(&server.error_log, || {
+                    let local = match &up { Up::Tcp(s) => s.local_addr().map(|a| a.to_string()).unwrap_or_default(), Up::Unix(_) | Up::Tls(_) | Up::Udp(_) => "unix:".into() };
+                    format!("proxy {local} connected to {}", crate::unix::show(&addr))
+                }, true);
                 return Some((up, started))
             }
             Ok(Err(e)) => { session.unconnected(server, &addr, &e); session.free(true) }
@@ -1284,12 +1292,42 @@ impl Drop for Datagrams {
     fn drop(&mut self) { self.detach() }
 }
 
+thread_local! {
+    static DATAGRAM: RefCell<Box<[u8]>> = RefCell::new(vec![0; 65536].into());
+}
+
+#[derive(Debug, PartialEq)]
+enum Sent {
+    Whole,
+    Failed,
+    Waiting(Vec<u8>),
+}
+
+async fn pass_back(up: &tokio::net::UdpSocket, client: &tokio::net::UdpSocket, (peer, source): (SocketAddr, Option<std::net::IpAddr>)) -> std::io::Result<(usize, Sent)> {
+    loop {
+        up.readable().await?;
+        let got: std::io::Result<_> = DATAGRAM.with_borrow_mut(|buf| {
+            let n = up.try_recv(buf)?;
+            let sent = match crate::stream_udp::try_send(client, &buf[..n], peer, source) {
+                Ok(_) => Sent::Whole,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Sent::Waiting(buf[..n].to_vec()),
+                Err(_) => Sent::Failed,
+            };
+            Ok((n, sent))
+        });
+        match got {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            got => return got,
+        }
+    }
+}
+
 pub async fn serve_udp(config: Arc<crate::conf::Config>, datagrams: Datagrams, (addr, peer, local): (SocketAddr, SocketAddr, SocketAddr)) {
     let Some(server) = config.stream.by_address().udp.get(&addr) else { return };
     let session = Session::new(&server.maps, (addr, peer, local), true);
     *session.owner.borrow_mut() = Some(Arc::clone(server));
     let _busy = crate::http::Busy::new();
-    session.error(&server.error_log, INFO, &format!("udp client {} connected to {}", crate::unix::show(&peer), crate::unix::show(&addr)), false);
+    session.info(&server.error_log, || format!("udp client {} connected to {}", crate::unix::show(&peer), crate::unix::show(&addr)), false);
     udp_session(server, &session, datagrams).await;
     session.log(&server.logs, server.log_cache.as_deref());
 }
@@ -1331,7 +1369,7 @@ async fn udp_session(server: &Server, session: &Session<'_>, mut d: Datagrams) {
     let (mut requests, mut responses) = (1usize, 0usize);
     let mut reading = true;
     if up.send(&d.first).await.is_ok() { t.upstream_sent.set(d.first.len() as u64) }
-    let mut buf = vec![0u8; 65536];
+    let (client, to) = (d.socket.clone(), (session.peer, d.source));
     let rate = |pieces: &[Piece]| crate::conf::size(&String::from_utf8_lossy(&session.eval(pieces, &now))).unwrap_or(0);
     let (mut upload, mut download) = (Pace::new(rate(&server.upload_rate)), Pace::new(rate(&server.download_rate)));
     upload.done = d.first.len() as u64;
@@ -1340,7 +1378,7 @@ async fn udp_session(server: &Server, session: &Session<'_>, mut d: Datagrams) {
         if server.requests > 0 && requests >= server.requests { d.detach() }
         let answered = |responses: usize| server.responses.is_none_or(|n| responses >= n.saturating_mul(requests));
         if (server.requests == 0 || requests >= server.requests) && server.responses.is_some() && answered(responses) {
-            session.error(&server.error_log, INFO, &format!("udp done, {}", counts(requests, responses)), false);
+            session.info(&server.error_log, || format!("udp done, {}", counts(requests, responses)), false);
             break
         }
         tokio::select! {
@@ -1353,14 +1391,19 @@ async fn udp_session(server: &Server, session: &Session<'_>, mut d: Datagrams) {
                 }
                 None => d.detach(),
             },
-            got = async { download.allow(1).await; up.recv(&mut buf).await }, if reading => {
+            got = async { download.allow(1).await; pass_back(&up, &client, to).await }, if reading => {
                 responses += 1;
                 match got {
-                    Ok(n) => {
+                    Ok((n, sent)) => {
                         download.read(n);
                         if t.first_byte.get().is_none() { t.first_byte.set(Some(Instant::now())) }
                         t.upstream_received.set(t.upstream_received.get() + n as u64);
-                        if d.send(&buf[..n], session.peer).await.is_ok() { t.sent.set(t.sent.get() + n as u64) }
+                        let sent = match sent {
+                            Sent::Whole => true,
+                            Sent::Failed => false,
+                            Sent::Waiting(data) => d.send(&data, session.peer).await.is_ok(),
+                        };
+                        if sent { t.sent.set(t.sent.get() + n as u64) }
                     }
                     Err(e) => {
                         reading = false;
@@ -1374,7 +1417,7 @@ async fn udp_session(server: &Server, session: &Session<'_>, mut d: Datagrams) {
             }
             () = tokio::time::sleep(server.timeout) => {
                 if answered(responses) {
-                    session.error(&server.error_log, INFO, &format!("udp timed out, {}", counts(requests, responses)), false);
+                    session.info(&server.error_log, || format!("udp timed out, {}", counts(requests, responses)), false);
                 } else {
                     session.error(&server.error_log, ERROR, "upstream timed out (110: Connection timed out) while proxying connection", true);
                     session.status.set(502);
@@ -1606,6 +1649,54 @@ mod tests {
             assert!(started.elapsed() >= Duration::from_millis(200));
             assert_eq!(run(None, 0, None).await.0, 200);
         });
+    }
+
+    #[test]
+    fn a_datagram_of_the_largest_size_goes_back_whole_and_waits_as_a_copy() {
+        crate::stream::block_on(async {
+            let bound = || async { tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap() };
+            let (backend, up, client) = (bound().await, bound().await, bound().await);
+            up.connect(backend.local_addr().unwrap()).await.unwrap();
+            let (to, peer) = (up.local_addr().unwrap(), client.local_addr().unwrap());
+            let datagrams = |front| Datagrams { socket: std::rc::Rc::new(front), first: Vec::new(), more: tokio::sync::mpsc::unbounded_channel().1, detach: None, source: None };
+            let ready = datagrams(bound().await);
+            ready.socket.writable().await.unwrap();
+            let large: Vec<u8> = (0..65507u32).map(|i| (i % 251) as u8).collect();
+            let mut got = vec![0; 65536];
+
+            backend.send_to(&large, to).await.unwrap();
+            assert_eq!(pass_back(&up, &ready.socket, (peer, None)).await.unwrap(), (65507, Sent::Whole));
+            assert_eq!(client.recv(&mut got).await.unwrap(), 65507);
+            assert!(got[..65507] == large);
+
+            backend.send_to(b"held", to).await.unwrap();
+            backend.send_to(b"next", to).await.unwrap();
+            up.readable().await.unwrap();
+            let unready = datagrams(bound().await);
+            let (n, Sent::Waiting(held)) = pass_back(&up, &unready.socket, (peer, None)).await.unwrap() else { panic!("sent at once") };
+            assert_eq!(pass_back(&up, &ready.socket, (peer, None)).await.unwrap(), (4, Sent::Whole));
+            assert_eq!(client.recv(&mut got).await.unwrap(), 4);
+            assert_eq!(&got[..4], b"next");
+            assert_eq!((n, &held[..]), (4, &b"held"[..]));
+            unready.send(&held, peer).await.unwrap();
+            assert_eq!(client.recv(&mut got).await.unwrap(), 4);
+            assert_eq!(&got[..4], b"held");
+        });
+    }
+
+    #[test]
+    fn an_info_line_is_made_only_for_a_log_that_takes_it() {
+        let path = std::env::temp_dir().join(format!("twinx-stream-info-{}", std::process::id()));
+        let log = Arc::new(crate::log::Log::file(std::fs::File::create(&path).unwrap()));
+        let maps = Maps::default();
+        let addr: SocketAddr = "127.0.0.1:9000".parse().unwrap();
+        let session = Session::new(&maps, (addr, addr, addr), true);
+        session.info(&[(log.clone(), INFO + 1)], || panic!("made for no log"), false);
+        session.info(&[(log.clone(), ERROR), (log, INFO)], || "udp done".into(), false);
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        assert!(text.contains(" [info] ") && text.ends_with(" udp done\n"), "{text}");
     }
 
     #[test]

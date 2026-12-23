@@ -113,6 +113,20 @@ pub async fn send(socket: &tokio::net::UdpSocket, data: &[u8], peer: SocketAddr,
     socket.send_to(data, peer).await
 }
 
+pub fn try_send(socket: &tokio::net::UdpSocket, data: &[u8], peer: SocketAddr, source: Option<IpAddr>) -> std::io::Result<usize> {
+    if crate::unix::is(&peer) {
+        let to = crate::unix::path(&peer).map(socket2::SockAddr::unix).transpose()?.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotConnected))?;
+        return socket.try_io(tokio::io::Interest::WRITABLE, || socket2::SockRef::from(socket).send_to(data, &to))
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(source) = source {
+        use std::os::fd::AsRawFd;
+        return socket.try_io(tokio::io::Interest::WRITABLE, || sys::send(socket.as_raw_fd(), data, peer, source))
+    }
+    let _ = source;
+    socket.try_send_to(data, peer)
+}
+
 #[cfg(target_os = "linux")]
 mod sys {
     use std::io;
