@@ -604,7 +604,33 @@ fn admitted(incoming: quinn::Incoming, retry: bool, exiting: bool) -> Option<qui
     Some(incoming)
 }
 
-struct Active { count: Cell<usize>, done: Notify }
+struct Active<F> { count: Cell<usize>, done: crate::stream::Bell, unheard: RefCell<Unheard<F>> }
+
+const UNHEARD: usize = 32;
+
+struct Unheard<F> { first: Pin<Box<Option<F>>>, rest: VecDeque<F> }
+
+impl<F: Future> Unheard<F> {
+    fn new() -> Self {
+        Unheard { first: Box::pin(None), rest: VecDeque::new() }
+    }
+
+    fn add(&mut self, stopped: F) {
+        self.rest.push_back(stopped);
+        while self.rest.len() > UNHEARD {
+            if self.first.as_mut().as_pin_mut().is_some_and(|f| f.poll(&mut Context::from_waker(Waker::noop())).is_pending()) { return }
+            self.first.set(self.rest.pop_front());
+        }
+    }
+
+    async fn all(mut self) {
+        loop {
+            if let Some(stopped) = self.first.as_mut().as_pin_mut() { stopped.await; }
+            let Some(next) = self.rest.pop_front() else { return };
+            self.first.set(Some(next));
+        }
+    }
+}
 
 async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: SocketAddr, _busy: Busy) {
     let Ok(mut connecting) = incoming.accept() else { return };
@@ -635,7 +661,6 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
     let early = Arc::new(crate::tls::Session { early: true, ..session.clone() });
     let addrs: crate::h2::Addrs = (listen, local, (peer, crate::shm::connection_number()), Some(Arc::new(session)));
     if data.alpn == HQ { return hq(config, conn, addrs).await }
-    let session_for = move |addrs: &crate::h2::Addrs, peer| (addrs.0, addrs.1, (peer, addrs.2.1), if handshaking.get() { Some(early.clone()) } else { addrs.3.clone() });
     let Ok(mut control) = conn.open_uni().await else { return };
     let mut settings = vec![CONTROL];
     let mut values = Vec::new();
@@ -643,14 +668,14 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
     frame(&mut settings, SETTINGS, &values);
     if control.write_all(&settings).await.is_err() { return }
     let level = &crate::http::default_server(&config, listen).level;
-    let session = Rc::new(Session { table: RefCell::new(Table::default()), grew: Notify::new(), decoder: RefCell::new(None), blocked: Cell::new(0), limits: level.large_header_buffers, headers: level.max_headers, timeout: level.client_header_timeout, conn: conn.clone() });
+    let session = Rc::new(Session { table: RefCell::new(Table::default()), grew: Notify::new(), decoder: RefCell::new(None), blocked: Cell::new(0), limits: level.large_header_buffers, headers: level.max_headers, timeout: level.client_header_timeout, conn: conn.clone(), config: config.clone(), addrs, early });
     let (peers, uni_session) = (conn.clone(), session.clone());
     crate::clock::spawn_local(async move {
         while let Ok(uni) = peers.accept_uni().await {
             crate::clock::spawn_local(unidirectional(uni_session.clone(), uni));
         }
     });
-    let (connected, active) = (crate::clock::tick_instant(), Rc::new(Active { count: Cell::new(0), done: Notify::new() }));
+    let (connected, active) = (crate::clock::tick_instant(), Rc::new(Active { count: Cell::new(0), done: crate::stream::Bell::default(), unheard: RefCell::new(Unheard::new()) }));
     let (mut number, mut next) = (0, 0);
     let (requests, time) = (level.keepalive_requests, level.keepalive_time);
     loop {
@@ -666,19 +691,20 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
         next = next.max(index + 1);
         let last = closing(index, requests, crate::clock::since(connected), time);
         active.count.set(active.count.get() + 1);
-        let (config, addrs, session, active) = (config.clone(), session_for(&addrs, conn.remote_address()), session.clone(), active.clone());
+        let (from, session, active) = ((conn.remote_address(), handshaking.get()), session.clone(), active.clone());
         let stopped = send.stopped();
         crate::clock::spawn_local(async move {
-            request(config, (send, recv), addrs, &session, (connected, number)).await;
-            let _ = stopped.await;
+            request((send, recv), from, &session, (connected, number)).await;
+            active.unheard.borrow_mut().add(stopped);
             active.count.set(active.count.get() - 1);
-            active.done.notify_one();
+            active.done.ring();
         });
         if last { break }
     }
     let sent = conn.stats().frame_tx.stream;
     let _ = control.write_all(&goaway(next)).await;
-    while active.count.get() > 0 { active.done.notified().await; }
+    active.done.until(|| active.count.get() == 0).await;
+    active.unheard.replace(Unheard::new()).all().await;
     let grace = conn.rtt() * 3 + std::time::Duration::from_millis(100);
     let _ = tokio::time::timeout(grace, async {
         while conn.stats().frame_tx.stream == sent { tokio::time::sleep(std::time::Duration::from_millis(1)).await; }
@@ -734,7 +760,7 @@ fn recycle_small(mut buf: Vec<u8>) {
     HEADS.with_borrow_mut(|spare| if (256..=2048).contains(&buf.capacity()) && spare.len() < 64 { spare.push(buf) });
 }
 
-async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStream), addrs: crate::h2::Addrs, session: &Session, (connected, number): (Instant, u64)) {
+async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAddr, bool), session: &Session, (connected, number): (Instant, u64)) {
     let conn = &session.conn;
     let sid = u64::from(recv.id());
     let mut frames = Frames { buf: small(), ..Frames::default() };
@@ -801,14 +827,14 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
     let (taken, sent) = crate::h2::sending(0);
     let telling = |at: u8| move |part| if turns.current.get() == at && !turns.answered.get() { turns.parts.borrow_mut().push(part); };
     let taken_part = || { turns.queued.set(turns.queued.get().saturating_sub(1)); turns.reading.ring(); };
-    let mut first = std::pin::pin!(Some(crate::h2::exchange(config.clone(), (request, encode), (taker, taken_part), addrs.clone(), origin(made, large.then_some(494)), telling(0), sent.clone())));
+    let mut first = std::pin::pin!(Some(crate::h2::exchange(session.config.clone(), (request, encode), (taker, taken_part), session.addrs(from), origin(made, large.then_some(494)), telling(0), sent.clone())));
     let exchanging = async move {
         tokio::select! {
             biased;
             () = turns.exchanging.until(|| turns.wrong.get()), if !ended => {
                 first.set(None);
                 if turns.started.get() { telling(1)(Part { ended: Some(Ended::Cut), ..Part::default() }); } else {
-                    Box::pin(crate::h2::exchange(config, (crate::h2::Asked::refused(), encode), (None, || {}), addrs, origin(0, None), telling(1), sent)).await;
+                    Box::pin(crate::h2::exchange(session.config.clone(), (crate::h2::Asked::refused(), encode), (None, || {}), session.addrs(from), origin(0, None), telling(1), sent)).await;
                 }
             }
             () = std::future::poll_fn(|cx| first.as_mut().as_pin_mut().map_or(Poll::Ready(()), |f| f.poll(cx))) => {}
@@ -901,13 +927,14 @@ enum Next { Part(Part), Reset(u32), Over }
 
 impl Turns {
     async fn write(&self, mut send: SendStream, taken: crate::h2::Taken) {
-        let mut stopped = std::pin::pin!(send.stopped());
+        let mut stopped = std::pin::pin!(None);
         loop {
             let next = std::future::poll_fn(|cx| {
                 if let Some(code) = self.reset.take() { return Poll::Ready(Next::Reset(code)) }
                 if let Some(part) = self.parts.borrow_mut().pop() { return Poll::Ready(Next::Part(part)) }
                 if self.over.get() { return Poll::Ready(Next::Over) }
-                stopped.as_mut().poll(cx).map(|_| Next::Over)
+                if stopped.is_none() { stopped.set(Some(send.stopped())); }
+                stopped.as_mut().as_pin_mut().map_or(Poll::Pending, |s| s.poll(cx)).map(|_| Next::Over)
             }).await;
             let part = match next {
                 Next::Part(part) => part,
@@ -933,7 +960,7 @@ impl Turns {
             drop(part.data);
             if !out.is_empty() && send.write_chunk(out.into()).await.is_err() { return }
             match ended {
-                Some(Ended::Whole(_)) => { let _ = send.finish(); return }
+                Some(Ended::Whole(_)) => return,
                 Some(Ended::Cut) => { let _ = send.reset(INTERNAL_ERROR.into()); return }
                 None => taken.add(len),
             }
@@ -1094,8 +1121,10 @@ async fn read_frame(recv: &mut RecvStream, frames: &mut Frames) -> Option<Result
 async fn read_checked(recv: &mut RecvStream, frames: &mut Frames, mut scan: Option<&mut Scan<'_>>, heads: bool) -> Option<Result<(u64, Vec<u8>), Broken>> {
     loop {
         if let Some(next) = frames.next(&mut scan, heads) { return Some(next) }
-        match recv.read_chunk(usize::MAX, true).await {
-            Ok(Some(chunk)) => frames.buf.extend_from_slice(&chunk.bytes),
+        let mut chunks = [Default::default(), Default::default()];
+        let most = if heads { 2 } else { 1 };
+        match recv.read_chunks(&mut chunks[..most]).await {
+            Ok(Some(n)) => chunks[..n].iter().for_each(|chunk| frames.buf.extend_from_slice(chunk)),
             Ok(None) if frames.idle() => return None,
             Err(quinn::ReadError::Reset(_)) => return Some(Err(Broken::Reset)),
             _ => return Some(Err(Broken::Bad)),
@@ -1133,38 +1162,60 @@ fn frame(out: &mut Vec<u8>, kind: u64, payload: &[u8]) {
 struct Session {
     table: RefCell<Table>,
     grew: Notify,
-    decoder: RefCell<Option<mpsc::UnboundedSender<Vec<u8>>>>,
+    decoder: RefCell<Option<Rc<Outbox>>>,
     blocked: Cell<usize>,
     limits: (usize, usize),
     headers: usize,
     timeout: std::time::Duration,
     conn: Connection,
+    config: Arc<Config>,
+    addrs: crate::h2::Addrs,
+    early: Arc<crate::tls::Session>,
+}
+
+#[derive(Default)]
+struct Outbox { bytes: RefCell<Vec<u8>>, closed: Cell<bool>, bell: crate::stream::Bell }
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(decoder) = self.decoder.get_mut() {
+            decoder.closed.set(true);
+            decoder.bell.ring();
+        }
+    }
 }
 
 impl Session {
-    fn instruct(&self, bytes: Vec<u8>) {
+    fn addrs(&self, (peer, early): (SocketAddr, bool)) -> crate::h2::Addrs {
+        (self.addrs.0, self.addrs.1, (peer, self.addrs.2.1), if early { Some(self.early.clone()) } else { self.addrs.3.clone() })
+    }
+
+    fn instruct(&self, bytes: &[u8]) {
         let mut decoder = self.decoder.borrow_mut();
-        let tx = decoder.get_or_insert_with(|| {
-            let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
-            let conn = self.conn.clone();
+        let outbox = decoder.get_or_insert_with(|| {
+            let outbox = Rc::new(Outbox::default());
+            let (conn, waiting) = (self.conn.clone(), outbox.clone());
             crate::clock::spawn_local(async move {
                 let Ok(mut stream) = conn.open_uni().await else { return };
                 let mut out = vec![DECODER];
-                while let Some(bytes) = rx.recv().await {
-                    out.extend_from_slice(&bytes);
+                loop {
+                    waiting.bell.until(|| waiting.closed.get() || !waiting.bytes.borrow().is_empty()).await;
+                    if waiting.bytes.borrow().is_empty() { return }
+                    out.append(&mut waiting.bytes.borrow_mut());
                     if stream.write_all(&out).await.is_err() { return }
                     out.clear();
                 }
             });
-            tx
+            outbox
         });
-        let _ = tx.send(bytes);
+        outbox.bytes.borrow_mut().extend_from_slice(bytes);
+        outbox.bell.ring();
     }
 
     fn cancel(&self, sid: u64) {
         let mut out = Vec::new();
         write_integer(&mut out, 0x40, 6, sid as usize);
-        self.instruct(out);
+        self.instruct(&out);
     }
 
     fn inserted(&self) {
@@ -1175,7 +1226,7 @@ impl Session {
         drop(table);
         let mut out = Vec::new();
         write_integer(&mut out, 0, 6, count as usize);
-        self.instruct(out);
+        self.instruct(&out);
         self.grew.notify_waiters();
     }
 
@@ -1212,7 +1263,7 @@ impl Session {
         if required > 0 {
             let mut out = Vec::new();
             write_integer(&mut out, 0x80, 7, sid as usize);
-            self.instruct(out);
+            self.instruct(&out);
             let mut table = self.table.borrow_mut();
             table.acked = table.acked.max(required);
         }
@@ -2550,5 +2601,27 @@ mod tests {
         });
         assert_eq!(lost, Some(quinn_proto::TransportErrorCode::INVALID_TOKEN));
         assert_eq!(server.endpoint.open_connections(), 0);
+    }
+
+    #[test]
+    fn a_connection_waits_for_every_stream_not_yet_heard_of() {
+        crate::stream::block_on(async {
+            let mut unheard = Unheard::new();
+            let mut tells: Vec<_> = (0..UNHEARD + 8).map(|_| {
+                let (tell, told) = tokio::sync::oneshot::channel::<()>();
+                unheard.add(told);
+                tell
+            }).collect();
+            assert_eq!(unheard.rest.len(), UNHEARD + 7);
+            for tell in tells.drain(..4) { let _ = tell.send(()); }
+            unheard.add(tokio::sync::oneshot::channel().1);
+            assert_eq!(unheard.rest.len(), UNHEARD + 4);
+            let last = tells.pop();
+            tells.into_iter().for_each(|tell| drop(tell.send(())));
+            let mut all = std::pin::pin!(unheard.all());
+            assert!(all.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+            drop(last);
+            all.await;
+        });
     }
 }
