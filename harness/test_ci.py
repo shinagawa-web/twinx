@@ -1305,8 +1305,8 @@ class BuildCopyTest(unittest.TestCase):
                 (ci_dir / "pr/harness/test_ci.py").write_text("")
             script = "\n".join([
                 "set -euo pipefail", 'OUT="$CI_DIR/out"',
-                self.function("unit"), self.function("ci_tests"),
-                "copy_tree() { :; }", "fetch() { :; }", "compile_unit_tests() { :; }", "unit_tests() { :; }",
+                self.function("unit"), self.function("ci_tests"), self.function("timed"),
+                "copy_tree() { :; }", "fetch() { :; }", "unit_tests() { :; }",
                 "docker() { :; }", f"same_as_main() {{ {'true' if docs_only else 'false'}; }}", "unit"])
             subprocess.run(["bash", "-c", script], check=True, capture_output=True,
                            env={**os.environ, "CI_DIR": str(ci_dir), "IMAGE": "i", "CI_TESTS_IMAGE": "j"})
@@ -1326,10 +1326,9 @@ class BuildCopyTest(unittest.TestCase):
             (ci_dir / "pr/Cargo.toml").write_text("")
             script = "\n".join([
                 "set -euo pipefail", 'OUT="$CI_DIR/out"',
-                self.function("unit"), self.function("ci_tests"),
+                self.function("unit"), self.function("ci_tests"), self.function("timed"),
                 "copy_tree() { :; }", "fetch() { :; }", "same_as_main() { false; }",
-                'compile_unit_tests() { touch "$CI_DIR/compiled"; }',
-                'unit_tests() { [ -f "$CI_DIR/compiled" ] || exit 9; touch "$CI_DIR/unit-started"; false; }',
+                'unit_tests() { touch "$CI_DIR/unit-started"; false; }',
                 'docker() { [ "$1" != run ] && return 0; for _ in $(seq 50); do '
                 '[ -f "$CI_DIR/unit-started" ] && { echo ci-tests-ran; return 0; }; sleep 0.1; done; return 1; }',
                 "unit"])
@@ -1338,6 +1337,45 @@ class BuildCopyTest(unittest.TestCase):
             status = (ci_dir / "out/unit-status").read_text().splitlines()
             self.assertEqual(status, ["test=failure", "ci_tests=success"])
             self.assertIn("ci-tests-ran", run.stdout)
+
+    def run_unit_tests(self, compile, failing=""):
+        with tempfile.TemporaryDirectory() as tmp:
+            artifact = {name: json.dumps({"reason": "compiler-artifact", "profile": {"test": True},
+                                          "target": {"name": name}, "manifest_path": f"/crates/{name}/Cargo.toml",
+                                          "executable": f"/target/{name}"}) for name in ("lib", "main", "twinx")}
+            script = "\n".join([
+                "set -euo pipefail", *map(self.function, ("unit_tests", "test_binaries", "start_tests", "run_test_binaries", "timed")),
+                f"compile_unit_tests() {{ {compile}; }}",
+                'cargo_in() { echo "ran doc-tests"; }',
+                'rust_in() { touch "$CI_DIR/${4##*/}-started"; echo "ran $4 in $3${6:+ ${*:6}}"; [ "${4##*/}" != "$FAILING" ]; }',
+                'unit_tests /tree && echo passed || echo failed'])
+            run = subprocess.run(["bash", "-c", script], check=True, capture_output=True, text=True,
+                                 env={**os.environ, "CI_DIR": tmp, "TWINX_UNIT_THREADS": "8", "TWINX_UNIT_PROFILE": "unit",
+                                      "FAILING": failing, "LIB": artifact["lib"], "MAIN": artifact["main"],
+                                      "TWINX": artifact["twinx"], "SERVER_TEST_THREADS": "16", "OWN_PROCESS": "_own"})
+            return [line for line in run.stdout.splitlines() if not line.startswith("ci: ")]
+
+    def test_every_test_binary_runs_and_a_failure_of_one_fails(self):
+        both = 'echo "$LIB"; echo "$MAIN"'
+        ran = ["ran /target/lib in /crates/lib", "ran /target/main in /crates/main", "ran doc-tests"]
+        self.assertEqual(self.run_unit_tests(both), ran + ["passed"])
+        for failing in ("lib", "main"):
+            self.assertEqual(self.run_unit_tests(both, failing), ran + ["failed"])
+
+    def test_twinx_runs_what_needs_its_own_process_apart_and_the_rest_together(self):
+        self.assertEqual(self.run_unit_tests('echo "$TWINX"'),
+                         ["ran /target/twinx in /crates/twinx _own", "ran /target/twinx in /crates/twinx --skip _own",
+                          "ran doc-tests", "passed"])
+        self.assertEqual(self.run_unit_tests('echo "$TWINX"', "twinx")[-1], "failed")
+
+    def test_a_test_binary_runs_while_the_next_one_is_compiled(self):
+        waits = ('echo "$LIB"; for _ in $(seq 50); do [ ! -f "$CI_DIR/lib-started" ] || { echo "$MAIN"; return 0; }; '
+                 'sleep 0.1; done; return 1')
+        self.assertEqual(self.run_unit_tests(waits)[-1], "passed")
+
+    def test_unit_tests_that_do_not_compile_fail(self):
+        self.assertEqual(self.run_unit_tests('echo "$LIB"; return 101')[-1], "failed")
+        self.assertEqual(self.run_unit_tests(":"), ["failed"])
 
     def test_manifests_never_read_through_a_link(self):
         with tempfile.TemporaryDirectory() as tmp:

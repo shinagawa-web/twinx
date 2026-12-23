@@ -31,10 +31,35 @@ pub fn parse<K: Kind>(to: Head<'_>, head: &[u8], level: &LevelOf<K>, h2: bool) -
     parse_switching(to, head, level.merge_slashes, h2, flags, |_| flags)
 }
 
+pub fn parse_fields<K: Kind>(to: Head<'_>, line: String, fields: Vec<(String, String)>, level: &LevelOf<K>) -> Result<(), u16> {
+    let flags = NameFlags::of(level);
+    *to.line = line;
+    parse_with(to, level.merge_slashes, true, |headers| {
+        *headers = fields;
+        headers.retain_mut(|(name, value)| {
+            if value.starts_with(' ') || value.ends_with(' ') { *value = value.trim_matches(' ').to_string(); }
+            !flags.ignore_invalid || valid_name(name, flags)
+        });
+        Ok(())
+    })
+}
+
 pub fn parse_switching(to: Head<'_>, head: &[u8], merges_slashes: bool, h2: bool, mut flags: NameFlags, after_host: impl Fn(&str) -> NameFlags) -> Result<(), u16> {
     let text = std::str::from_utf8(head).map_or_else(|_| Cow::Owned(text(head)), Cow::Borrowed);
     let mut lines = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l));
     *to.line = lines.next().unwrap_or_default().to_string();
+    parse_with(to, merges_slashes, h2, |headers| {
+        for line in lines.filter(|l| !l.is_empty()) {
+            let Some((name, value)) = header_line(line, flags)? else { continue };
+            let value = value.trim_matches(' ');
+            headers.push((name.to_string(), value.to_string()));
+            if name.eq_ignore_ascii_case("host") { flags = after_host(value) }
+        }
+        Ok(())
+    })
+}
+
+fn parse_with(to: Head<'_>, merges_slashes: bool, h2: bool, read: impl FnOnce(&mut Vec<(String, String)>) -> Result<(), u16>) -> Result<(), u16> {
     let mut words = to.line.split(' ').filter(|w| !w.is_empty());
     let (method, target, version) = if before("1.21") { space_in_uri(&to.line).ok_or(400u16)? } else {
         match [(); 4].map(|()| words.next()) { [Some(m), Some(t), Some(v), None] => (m, t, v), [Some(m @ "GET"), Some(t), None, _] => (m, t, ""), _ => return Err(400) }
@@ -45,12 +70,7 @@ pub fn parse_switching(to: Head<'_>, head: &[u8], merges_slashes: bool, h2: bool
     if !valid_method { return Err(400); }
     if !connect && !target.starts_with(|c: char| c == '/' || c.is_ascii_alphabetic()) { return Err(400); }
     if !(h2 && ["HTTP/2.0", "HTTP/3.0"].contains(&version) || version.is_empty()) { http_version(version)?; }
-    for line in lines.filter(|l| !l.is_empty()) {
-        let Some((name, value)) = header_line(line, flags)? else { continue };
-        let value = value.trim_matches(' ');
-        to.headers.push((name.to_string(), value.to_string()));
-        if name.eq_ignore_ascii_case("host") { flags = after_host(value) }
-    }
+    read(to.headers)?;
     const UNIQUE: &[&str] = &["if-modified-since", "if-unmodified-since", "if-match", "if-none-match", "content-length",
                               "content-range", "if-range", "transfer-encoding", "expect", "authorization"];
     let mut seen = 0u16;
@@ -174,14 +194,17 @@ fn space_in_uri(line: &str) -> Option<(&str, &str, &str)> {
     Some((method, target, version))
 }
 
+fn valid_name(name: &str, flags: NameFlags) -> bool {
+    name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || (c == b'_' && flags.underscores))
+}
+
 fn header_line(line: &str, flags: NameFlags) -> Result<Option<(&str, &str)>, u16> {
     let before_1_21 = before("1.21");
     let after = usize::from(before_1_21 && line.starts_with(':'));
     let (name, value) = match line[after..].find(':') { Some(i) => (&line[..after + i], &line[after + i + 1..]), None if before("1.31") => (line, ""), None => return Err(400) };
     let refused = |c: u8| if before_1_21 { c == 0 || c == b'\r' } else { c <= 0x20 || c == 0x7f };
     if name.is_empty() || name.bytes().any(refused) || value.bytes().any(|c| c == b'\r' || c == 0) { return Err(400); }
-    let valid = name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || (c == b'_' && flags.underscores));
-    Ok((valid || !flags.ignore_invalid).then_some((name, value)))
+    Ok((valid_name(name, flags) || !flags.ignore_invalid).then_some((name, value)))
 }
 
 pub fn http_version(version: &str) -> Result<(u32, u32), u16> {

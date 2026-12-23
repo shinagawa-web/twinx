@@ -5,10 +5,12 @@ export NGINX_TESTS_ROWS=ci
 
 HARNESS=$(cd "$(dirname "$0")" && pwd)
 IMAGE=$(python3 -c "import sys; sys.path.insert(0, '$HARNESS'); import run_tests; print(run_tests.RUST_IMAGE)")
-CI_TESTS_IMAGE=python@sha256:d1f53c761efb83cc3c238a8ee02e85384c7482f2b282fcbc817e5a38e3d55cd7
+CI_TESTS_IMAGE=buildpack-deps@sha256:f72a59dae9cb6862c944362ab93ec2d99cda8d2b8dbbabfb4b0b8a2ae832ebae
 TWINX_PROFILE=ci
 TWINX_UNIT_PROFILE=unit
 TWINX_UNIT_THREADS=8
+SERVER_TEST_THREADS=16
+OWN_PROCESS=_in_its_own_process
 OUT="$CI_DIR/out"
 mkdir -p "$OUT" "$CI_DIR/cargo"
 cd "$TWINX_REPO"
@@ -36,13 +38,19 @@ start_pulls() {
 for target in sys.argv[2:]: run_tests.build_base_image(target)" "$HARNESS" "$@"
 }
 
-cargo_in() {
-  local tree=$1 network=$2
-  shift 2
+rust_in() {
+  local tree=$1 network=$2 dir=$3
+  shift 3
   docker run --rm --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
     --network "$([ "$network" = net ] && echo bridge || echo none)" \
     -e HOME=/tmp -e CARGO_HOME=/cargo --tmpfs /tmp:rw,exec \
-    -v "$CI_DIR/cargo:/cargo" -v "$tree:$tree" -w "$tree" "$IMAGE" cargo "$@"
+    -v "$CI_DIR/cargo:/cargo" -v "$tree:$tree" -w "$dir" "$IMAGE" "$@"
+}
+
+cargo_in() {
+  local tree=$1 network=$2
+  shift 2
+  rust_in "$tree" "$network" "$tree" cargo "$@"
 }
 
 ci_tests() {
@@ -59,12 +67,64 @@ ci_tests() {
 }
 
 compile_unit_tests() {
-  cargo_in "$1" none test --workspace --profile "$TWINX_UNIT_PROFILE" --offline --no-run
+  local tree=$1
+  shift
+  cargo_in "$tree" none test --workspace --profile "$TWINX_UNIT_PROFILE" --offline --no-run "$@"
 }
 
 unit_tests() {
-  cargo_in "$1" none test --workspace --profile "$TWINX_UNIT_PROFILE" --offline \
-    -- --test-threads="$TWINX_UNIT_THREADS"
+  compile_unit_tests "$1" --message-format=json-render-diagnostics | test_binaries | run_test_binaries "$1"
+}
+
+test_binaries() {
+  python3 -I -c '
+import json, os, sys
+for line in sys.stdin:
+    if not line.startswith("{"):
+        continue
+    built = json.loads(line)
+    if built.get("reason") == "compiler-artifact" and built["profile"]["test"] and built.get("executable"):
+        print(built["target"]["name"], os.path.dirname(built["manifest_path"]), built["executable"], sep="\t", flush=True)'
+}
+
+start_tests() {
+  local name=$1 dir=$2
+  shift 2
+  timed "$name" rust_in "$tree" none "$dir" "$@" > "$CI_DIR/unit-$name.log" 2>&1 < /dev/null &
+  pids+=($!) names+=("$name")
+}
+
+run_test_binaries() {
+  local tree=$1 name dir binary status=0 names=() pids=() i
+  while IFS=$'\t' read -r name dir binary; do
+    if [ "$name" = twinx ]; then
+      start_tests twinx-own-process "$dir" "$binary" --test-threads=1 "$OWN_PROCESS"
+      start_tests twinx "$dir" "$binary" --test-threads="$SERVER_TEST_THREADS" --skip "$OWN_PROCESS"
+    else
+      start_tests "$name" "$dir" "$binary" --test-threads="$TWINX_UNIT_THREADS"
+    fi
+  done
+  echo "ci: the compiler ended at ${SECONDS} s"
+  if [ "${#pids[@]}" -eq 0 ]; then
+    echo "ci: cargo built no test binary" >&2
+    return 1
+  fi
+  timed doc-tests cargo_in "$tree" none test --workspace --profile "$TWINX_UNIT_PROFILE" --offline --doc \
+    > "$CI_DIR/unit-doc-tests.log" 2>&1 < /dev/null &
+  pids+=($!) names+=(doc-tests)
+  for i in "${!pids[@]}"; do
+    wait "${pids[$i]}" || { status=1; echo "ci: the tests of ${names[$i]} failed" >&2; }
+    cat "$CI_DIR/unit-${names[$i]}.log"
+  done
+  return "$status"
+}
+
+timed() {
+  local name=$1 from=$SECONDS status=0
+  shift
+  "$@" || status=$?
+  echo "ci: $name ran from $from to $SECONDS s"
+  return "$status"
 }
 
 start_unit_tests() {
@@ -247,15 +307,11 @@ unit() {
   fi
   local tree="$CI_DIR/pr" test=skipped ci_tests=failure
   copy_tree "$tree"
-  docker pull -q "$CI_TESTS_IMAGE" >/dev/null 2>&1 &
-  docker pull -q "$IMAGE" >/dev/null
-  if [ -f "$tree/Cargo.toml" ]; then
-    fetch "$tree" && compile_unit_tests "$tree" || test=failure
-  fi
-  ci_tests "$tree" > "$CI_DIR/ci-tests.log" 2>&1 &
+  timed test_ci.py ci_tests "$tree" > "$CI_DIR/ci-tests.log" 2>&1 &
   local ci_tests_pid=$!
-  if [ -f "$tree/Cargo.toml" ] && [ "$test" != failure ]; then
-    unit_tests "$tree" && test=success || test=failure
+  timed rust-image docker pull -q "$IMAGE"
+  if [ -f "$tree/Cargo.toml" ]; then
+    fetch "$tree" && unit_tests "$tree" && test=success || test=failure
   fi
   wait "$ci_tests_pid" && ci_tests=success || ci_tests=failure
   cat "$CI_DIR/ci-tests.log"
