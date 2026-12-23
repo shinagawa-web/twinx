@@ -464,7 +464,7 @@ pub async fn handed(config: Arc<Config>, client: Stream, addr: SocketAddr, (loca
         Stream::Tcp(tcp) => serving(config, tcp, tls, (addr, local, (peer, number)), Busy::new()).await,
         stream => {
             let _active = Counted::new(Stat::Active);
-            connection(&config, stream, (addr, local, (peer, number), None), Busy::new(), None, Vec::new()).await
+            connection(config, stream, (addr, local, (peer, number), None), Busy::new(), None, Vec::new()).await
         }
     }
 }
@@ -559,7 +559,7 @@ fn serving(config: Arc<Config>, stream: TcpStream, tls: bool, (addr, local, peer
         if !plain && !crate::unix::is(&addr) && nodelay_settled(&config, addr, true) { let _ = stream.set_nodelay(true); }
         let accepted = if !plain { Box::pin(crate::tls::accept(stream, &config, addr, peer)).await.map(|(s, mut ssl)| (s, std::mem::take(&mut ssl.early_data), Some(Arc::new(ssl)))) } else { Some((Stream::Tcp(stream), ahead, None)) };
         let Some((stream, early, ssl)) = accepted else { return };
-        connection(&config, stream, (addr, local, peer, ssl), fresh, None, early).await
+        connection(config, stream, (addr, local, peer, ssl), fresh, None, early).await
     }
 }
 
@@ -665,24 +665,124 @@ pub(crate) struct Origin {
     pub fields: Option<crate::h2::AskedHead>,
 }
 
-pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen, local, peer, ssl): crate::h2::Addrs, fresh: Busy, mut origin: Option<Box<Origin>>, early: Vec<u8>) {
+struct Client {
+    config: Arc<Config>,
+    stream: Stream,
+    buf: Vec<u8>,
+    addrs: crate::h2::Addrs,
+    fresh: Option<Busy>,
+    origin: Option<Box<Origin>>,
+    connected: Instant,
+    requests: u64,
+    piped: bool,
+    nodelay: bool,
+    to_https: bool,
+    idle: Option<Duration>,
+    min_idle: Duration,
+}
+
+struct Asked {
+    default: usize,
+    end: usize,
+    overflowed: Option<u16>,
+    room: u32,
+    timed_out: Option<bool>,
+    started: crate::clock::Stamp,
+    pipelined: bool,
+    phase: Phase,
+}
+
+#[derive(Default)]
+struct Spare {
+    shared: Option<Rc<crate::vars::Shared>>,
+    headers: Option<crate::vars::Headers>,
+}
+
+impl Spare {
+    fn lend(&mut self, config: &Arc<Config>, number: u64, fd: Option<i32>, nodelay: bool, held: crate::vars::Lent<RefCell<Vec<crate::limit::Held>>>) -> Rc<crate::vars::Shared> {
+        let mut shared = self.shared.take().unwrap_or_default();
+        if let Some(s) = Rc::get_mut(&mut shared) { s.begin(config, number, fd, nodelay, held); }
+        shared
+    }
+
+    fn give_back(&mut self, mut shared: Rc<crate::vars::Shared>) {
+        if let Some(s) = Rc::get_mut(&mut shared) {
+            s.next();
+            self.shared = Some(shared);
+        }
+    }
+}
+
+enum Step { Asked(Client, Asked), Answered(Option<Client>) }
+
+type Handover = Rc<Cell<Option<Step>>>;
+
+struct Turns {
+    steps: Handover,
+    future: std::pin::Pin<Box<dyn Future<Output = ()>>>,
+}
+
+const SPARE_TURNS: usize = 8;
+
+thread_local! {
+    static TURNS: RefCell<Vec<Turns>> = const { RefCell::new(Vec::new()) };
+}
+
+impl Turns {
+    fn new() -> Turns {
+        let steps = Handover::default();
+        Turns { future: Box::pin(turns(steps.clone())), steps }
+    }
+
+    async fn answer(client: Client, asked: Asked) -> Option<Client> {
+        let mut turns = TURNS.with_borrow_mut(Vec::pop).unwrap_or_else(Turns::new);
+        turns.steps.set(Some(Step::Asked(client, asked)));
+        let client = std::future::poll_fn(|cx| {
+            let _ = turns.future.as_mut().poll(cx);
+            match turns.steps.take() {
+                Some(Step::Answered(client)) => Poll::Ready(client),
+                other => { turns.steps.set(other); Poll::Pending }
+            }
+        }).await;
+        TURNS.with_borrow_mut(|t| if t.len() < SPARE_TURNS { t.push(turns) });
+        client
+    }
+}
+
+async fn turns(steps: Handover) {
+    let mut spare = Spare::default();
+    loop {
+        let (client, asked) = std::future::poll_fn(|_| match steps.take() {
+            Some(Step::Asked(client, asked)) => Poll::Ready((client, asked)),
+            other => { steps.set(other); Poll::Pending }
+        }).await;
+        let client = turn(client, asked, &mut spare).await;
+        steps.set(Some(Step::Answered(client)));
+    }
+}
+
+pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, local, peer, ssl): crate::h2::Addrs, fresh: Busy, mut origin: Option<Box<Origin>>, early: Vec<u8>) {
+    let (mut stream, mut ssl) = (stream, ssl);
     let mut fresh = Some(fresh);
     let mut buf = early;
     let ((connected, mut requests), mut idle) = (origin.as_ref().map_or((crate::clock::tick_instant(), 0), |o| (o.connected, o.number - 1)), None);
     let mut min_idle = Duration::ZERO;
-    let (mut piped, mut nodelay, mut spare, mut lines) = (false, nodelay_settled(config, listen, ssl.is_some()), None, None::<crate::vars::Headers>);
+    let (mut piped, mut nodelay) = (false, nodelay_settled(&config, listen, ssl.is_some()));
+    let mut owned = config;
     let (mut timer, mut scan) = (crate::stream::Timer::default(), Box::<Scan>::default());
-    let to_https = ssl.is_none() && !matches!(stream, Stream::Pipe(_)) && config.servers.iter().any(|s| s.ssl.contains(&listen));
+    let to_https = ssl.is_none() && !matches!(stream, Stream::Pipe(_)) && owned.servers.iter().any(|s| s.ssl.contains(&listen));
     if ssl.as_ref().is_some_and(|s| s.alpn == "h2") && !matches!(stream, Stream::Pipe(_)) {
-        return Box::pin(crate::h2::serve(config.clone(), stream, buf, (listen, local, peer, ssl), fresh.take())).await;
+        return Box::pin(crate::h2::serve(owned, stream, buf, (listen, local, peer, ssl), fresh.take())).await;
     }
     loop {
+        let config = &owned;
         let pipelined = !buf.is_empty() && (requests > 0 || ssl.is_some() || !matches!(stream, Stream::Tcp(_)));
         let mut started = crate::clock::Stamp::now();
         piped |= pipelined;
         requests += 1;
         let mut phase = Phase::default();
-        let default = config.servers.iter().find(|s| s.listen.contains(&listen)).unwrap_or(&config.servers[0]);
+        let at = config.servers.iter().position(|s| s.listen.contains(&listen)).unwrap_or(0);
+        let default = &config.servers[at];
         let known = std::sync::Mutex::new(None::<Box<(String, (usize, usize))>>);
         let buffers = |host: Option<&str>| {
             let mut known = known.lock().unwrap();
@@ -703,7 +803,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
                 None => { buf = f.text(); o.fields = None }
             }
         }
-        let (end, overflowed, mut room) = loop {
+        let (end, overflowed, room) = loop {
             if origin.as_ref().is_some_and(|o| o.fields.is_some()) { break (0, None, 0) }
             if !buf.is_empty() && !(requests == 1 && crate::h2::PREFACE.starts_with(&buf[..buf.len().min(crate::h2::PREFACE.len())])) { phase.reading() }
             let empty = buf.iter().take_while(|&&c| c == b'\r' || c == b'\n').count();
@@ -769,12 +869,28 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         if requests == 1 && ssl.is_none() && !to_https && http2(config, listen, default) && buf.starts_with(crate::h2::PREFACE) && !matches!(stream, Stream::Pipe(_)) {
             return Box::pin(crate::h2::serve(config.clone(), stream, buf, (listen, local, peer, None), fresh.take())).await;
         }
+        drop(known);
+        let client = Client { config: owned, stream, buf, addrs: (listen, local, peer, ssl), fresh, origin, connected, requests, piped, nodelay, to_https, idle, min_idle };
+        let asked = Asked { default: at, end, overflowed, room, timed_out, started, pipelined, phase };
+        let Some(client) = Turns::answer(client, asked).await else { return };
+        (owned, stream, buf, ssl, fresh, origin) = (client.config, client.stream, client.buf, client.addrs.3, client.fresh, client.origin);
+        (nodelay, idle, min_idle) = (client.nodelay, client.idle, client.min_idle);
+    }
+}
+
+async fn turn(client: Client, asked: Asked, spare: &mut Spare) -> Option<Client> {
+    let Client { config: owned, mut stream, mut buf, addrs: (listen, local, peer, ssl), mut fresh, mut origin, connected, requests, piped, to_https, .. } = client;
+    let Asked { default, end, overflowed, mut room, timed_out, started, pipelined, mut phase } = asked;
+    let (idle, min_idle, nodelay);
+    {
+        let config = &owned;
+        let default = &config.servers[default];
         let mut r = Request {
             method: String::new(),
             uri: String::new(),
             target: String::new(),
             line: String::new(),
-            headers: lines.take().unwrap_or_default().roomy(),
+            headers: spare.headers.take().unwrap_or_default().roomy(),
             host: None,
             server_name: default.name.clone(),
             peer: Cell::new(peer.0),
@@ -789,10 +905,9 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
             upstream_past: None,
             upstream: Default::default(),
             captures: Vec::new(),
-            shared: spare.take().unwrap_or_else(|| Rc::new(crate::vars::Shared { number: peer.1, fd: stream.tcp().map(std::os::fd::AsRawFd::as_raw_fd), nodelay: Cell::new(nodelay), held: origin.as_ref().map(|o| o.held.clone().into()).unwrap_or_default(), ..Default::default() })),
+            shared: spare.lend(config, peer.1, stream.tcp().map(std::os::fd::AsRawFd::as_raw_fd), client.nodelay, origin.as_ref().map(|o| o.held.clone().into()).unwrap_or_default()),
             ssl: ssl.clone(),
         };
-        r.shared.config.get_or_init(|| config.clone());
         let parsed = match origin.as_mut().and_then(|o| o.fields.take()) {
             Some(f) => twinx_engine::request::parse_fields(head_of(&mut r), f.line, f.headers, &default.level),
             None => parse(&mut r, &buf[..end], &default.level, matches!(stream, Stream::Pipe(_))),
@@ -897,7 +1012,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
                     let (asked, wait) = (Instant::now(), (!matches!(stream, Stream::Pipe(_))).then_some(level.client_body_timeout));
                     if read_into(&mut stream, &mut buf, wait).await == 0 {
                         if let Some(s) = spill.take() { s.remove(level); }
-                        if !origin.as_ref().and_then(|o| o.expired.as_ref()).is_some_and(|e| e.load(Ordering::Relaxed)) && wait.is_none_or(|w| asked.elapsed() < w) { return; }
+                        if !origin.as_ref().and_then(|o| o.expired.as_ref()).is_some_and(|e| e.load(Ordering::Relaxed)) && wait.is_none_or(|w| asked.elapsed() < w) { return None; }
                         r.shared.timedout.set(true);
                         break Err(408);
                     }
@@ -920,30 +1035,29 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         let closing = idle.is_none() || SHUTTING.load(Ordering::SeqCst);
         let reset = r.shared.reset_timedout.get() && idle.is_none() && r.shared.timedout.get() && stream.tcp().is_some();
         if let Some(mut u) = unread.filter(|u| !u.cut && !(late && closing) && !reset) {
-            let drained = if late { discard(&mut u, &mut stream, level.max_body, lingering(level)).await } else { pass_body(&mut u, &mut stream, level.max_body, (&mut tokio::io::sink(), None), None).await.is_ok() };
-            if !drained { return; }
+            let drained = if late { Box::pin(discard(&mut u, &mut stream, level.max_body, lingering(level))).await } else { Box::pin(pass_body(&mut u, &mut stream, level.max_body, (&mut tokio::io::sink(), None), None)).await.is_ok() };
+            if !drained { return None; }
             buf = u.rest;
         }
         if !level.body_in_file_only || level.body_clean { r.body_file.map(std::fs::remove_file); }
         if reset {
             if let Some(tcp) = stream.tcp() { let _ = socket2::SockRef::from(tcp).set_linger(Some(Duration::ZERO)); }
-            return;
+            return None;
         }
         if idle.is_none() || cut || SHUTTING.load(Ordering::SeqCst) || matches!(stream, Stream::Pipe(_)) {
             let lingers = match level.lingering_close {
                 Some(false) => !discarded && (parsed.is_err() || unbuffered || piped || !buf.is_empty() || stream.waiting()),
                 always => always.is_some(),
             };
-            return close(&mut stream, lingers.then(|| lingering(level))).await;
+            close(&mut stream, lingers.then(|| lingering(level))).await;
+            spare.give_back(r.shared);
+            return None;
         }
-        lines = r.headers.emptied();
-        let mut shared = r.shared;
-        if let Some(s) = Rc::get_mut(&mut shared) {
-            s.next(nodelay);
-            spare = Some(shared);
-        }
+        spare.headers = r.headers.emptied();
+        spare.give_back(r.shared);
         if buf.is_empty() { recycle(std::mem::take(&mut buf)); }
     }
+    Some(Client { config: owned, stream, buf, addrs: (listen, local, peer, ssl), fresh, origin, connected, requests, piped, nodelay, to_https, idle, min_idle })
 }
 
 #[derive(Default)]
@@ -6522,7 +6636,37 @@ pub(crate) mod tests {
             let addr = "127.0.0.1:80".parse().unwrap();
             let future = std::mem::ManuallyDrop::new(serving(Arc::new(config), stream, false, (addr, addr, (addr, 0)), Busy));
             let size = size_of_val(&*future);
-            assert!(size < 4096, "{size} bytes");
+            assert!(size < 1536, "{size} bytes");
+        });
+    }
+
+    #[test]
+    fn a_turn_lent_to_another_connection_shows_nothing_of_the_one_before() {
+        let _busy = serving_on();
+        let text = "events { } http { server { client_body_buffer_size 1k; location /a { set $v $arg_v; return 200 \"$connection [$v] [$http_x]\"; } location /b { return 200 \"$connection [$v] [$http_x]\"; } location /c { proxy_pass http://127.0.0.1:1; } } }";
+        let configs = [(); 2].map(|()| Arc::new(crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap()));
+        let addr: SocketAddr = "127.0.0.1:80".parse().unwrap();
+        block_on(async {
+            let mut clients = Vec::new();
+            for number in 1..=2 {
+                let (Stream::Tcp(stream), client) = pair().await else { unreachable!() };
+                let config = configs[number as usize - 1].clone();
+                clients.push((client, crate::clock::spawn_local(serving(config, stream, false, (addr, addr, (addr, number)), Busy::new()))));
+            }
+            for (at, ask, want) in [(0, "/a?v=one HTTP/1.1\r\nX: x", "1 [one] [x]"), (1, "/b HTTP/1.1", "2 [] []"), (1, "/a?v=two HTTP/1.1", "2 [two] []"), (0, "/b HTTP/1.1", "1 [] []")] {
+                let client = &mut clients[at].0;
+                client.write_all(format!("GET {ask}\r\nHost: h\r\n\r\n").as_bytes()).await.unwrap();
+                let mut got = Vec::new();
+                while !got.ends_with(want.as_bytes()) { assert!(client.read_buf(&mut got).await.unwrap() > 0, "{}", String::from_utf8_lossy(&got)); }
+                tokio::task::yield_now().await;
+                assert_eq!(TURNS.with_borrow(Vec::len), 1);
+            }
+            let (mut client, task) = clients.remove(0);
+            client.write_all(b"POST /c HTTP/1.1\r\nHost: h\r\nContent-Length: 9\r\n\r\nabc").await.unwrap();
+            while TURNS.with_borrow(Vec::len) == 1 { tokio::time::sleep(Duration::from_millis(1)).await; }
+            task.abort();
+            assert!(task.await.is_err());
+            assert_eq!(TURNS.with_borrow(Vec::len), 0);
         });
     }
 
@@ -9850,7 +9994,7 @@ pub(crate) mod tests {
                 let config = Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap());
                 let (stream, mut client) = pair().await;
                 let (addr, ssl) = ("127.0.0.1:8443".parse().unwrap(), Arc::new(crate::tls::Session { server_name: "sni".into(), ..Default::default() }));
-                let task = crate::clock::spawn_local(async move { connection(&config, stream, (addr, addr, (addr, 0), Some(ssl)), Busy::new(), None, Vec::new()).await });
+                let task = crate::clock::spawn_local(async move { connection(config, stream, (addr, addr, (addr, 0), Some(ssl)), Busy::new(), None, Vec::new()).await });
                 if keepalive { client.write_all(b"GET / HTTP/1.1\r\nHost: sni\r\n\r\n").await.unwrap(); }
                 client.write_all(b"GET /x").await.unwrap();
                 let mut answer = Vec::new();
@@ -13517,7 +13661,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let (stream, peer) = l.accept().await.unwrap();
         let (config, seat) = (config.clone(), seat().unwrap());
         let task = crate::clock::spawn_local(SEAT.scope(seat, async move {
-            connection(&config, Stream::Tcp(stream), (addr, addr, (peer, 1), None), Busy::new(), None, Vec::new()).await
+            connection(config.clone(), Stream::Tcp(stream), (addr, addr, (peer, 1), None), Busy::new(), None, Vec::new()).await
         }));
         (task, client)
     }

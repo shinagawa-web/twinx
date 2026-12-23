@@ -1686,7 +1686,7 @@ async fn exchanging(config: Arc<Config>, (request, encode): (Asked, Encode), (bo
         (Some(feed), crate::stream::Asked::Parts(parts))
     } else { (None, crate::stream::Asked::Nothing) };
     let theirs = Stream::Pipe(Pipe { end, reader: Some(Box::new(crate::stream::Reader { gone: reader, handing: Some(crate::stream::Handing { to: hands, head: None }), asked: Some(asked) })) });
-    let connection = Box::pin(crate::http::connection(&config, theirs, (listen, local, peer, ssl), Busy::new(), Some(Box::new(origin)), Vec::new()));
+    let connection = Box::pin(crate::http::connection(config, theirs, (listen, local, peer, ssl), Busy::new(), Some(Box::new(origin)), Vec::new()));
     let (mut reply, mut part, mut told) = (Reply { buf: buffer(), bodiless, comes: None, encode }, Part::default(), 0);
     let passes = async move {
         let Some(feed) = feed else { return };
@@ -2763,7 +2763,7 @@ mod tests {
                 ours.shutdown().await.unwrap();
                 let (_reads, reader, _) = crate::stream::link();
                 let pipe = Stream::Pipe(Pipe { end, reader: Some(Box::new(crate::stream::Reader { gone: reader, handing: None, asked: None })) });
-                Box::pin(crate::http::connection(&config, pipe, addrs.clone(), Busy::new(), Some(Box::new(origin())), Vec::new())).await;
+                Box::pin(crate::http::connection(config.clone(), pipe, addrs.clone(), Busy::new(), Some(Box::new(origin())), Vec::new())).await;
                 let mut reply = Reply { buf: Vec::new(), bodiless: name.starts_with("HEAD "), comes: None, encode: shown };
                 ours.read_to_end(&mut reply.buf).await.unwrap();
                 let mut old = Part::default();
