@@ -1,5 +1,6 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use crate::backtrack::Steps;
@@ -13,10 +14,36 @@ pub struct Map<T = Template> {
     pub volatile: bool,
     hostnames: bool,
     default: Option<T>,
-    exact: Vec<(String, T)>,
-    heads: Vec<(String, bool, T)>,
-    tails: Vec<(String, T)>,
+    exact: Keys<T>,
+    heads: Keys<(bool, T)>,
+    tails: Keys<T>,
     regexes: Vec<(Regex, T)>,
+}
+
+struct Keys<V> {
+    values: HashMap<String, V>,
+    longest: usize,
+}
+
+impl<V> Default for Keys<V> {
+    fn default() -> Self {
+        Keys { values: HashMap::new(), longest: 0 }
+    }
+}
+
+impl<V> Keys<V> {
+    fn add(&mut self, key: &str, value: V) {
+        self.longest = self.longest.max(key.len());
+        self.values.insert(key.to_string(), value);
+    }
+
+    fn has(&self, key: &str) -> bool {
+        self.values.contains_key(key)
+    }
+
+    fn get(&self, key: &str) -> Option<&V> {
+        if self.values.is_empty() || key.len() > self.longest { None } else { self.values.get(key) }
+    }
 }
 
 #[derive(Clone)]
@@ -68,8 +95,7 @@ fn hostname_or_wildcard(key: &str) -> bool {
 pub fn parse<T>(source: &str, block: &[Directive], template: &dyn Fn(&str) -> Result<T, String>) -> Result<Map<T>, String> {
     let source = template(source)?;
     let hostnames = block.iter().any(|d| d.name == "hostnames" && d.args.is_empty());
-    let mut map = Map { source, volatile: false, hostnames, default: None, exact: Vec::new(), heads: Vec::new(), tails: Vec::new(), regexes: Vec::new() };
-    let mut seen: [HashSet<String>; 3] = Default::default();
+    let mut map = Map { source, volatile: false, hostnames, default: None, exact: Keys::default(), heads: Keys::default(), tails: Keys::default(), regexes: Vec::new() };
     let mut checked = false;
     for d in block {
         let at = &d.at;
@@ -94,12 +120,12 @@ pub fn parse<T>(source: &str, block: &[Directive], template: &dyn Fn(&str) -> Re
         let key = key.to_ascii_lowercase();
         let star = hostnames.then(|| key.strip_prefix("*.").map(|k| (k, false)).or_else(|| key.strip_prefix('.').map(|k| (k, true)))).flatten();
         let tail = hostnames.then(|| key.strip_suffix('*').filter(|k| k.ends_with('.'))).flatten();
-        let taken = seen[0].contains(&key) || star.is_some_and(|s| seen[1].contains(s.0)) || tail.is_some_and(|t| seen[2].contains(t));
+        let taken = map.exact.has(&key) || star.is_some_and(|s| map.heads.has(s.0)) || tail.is_some_and(|t| map.tails.has(t));
         if taken { return Err(format!("conflicting parameter \"{key}\" in {at}")) }
         match (star, tail) {
-            (Some((head, bare)), _) => { seen[1].insert(head.to_string()); map.heads.push((head.to_string(), bare, value)) }
-            (None, Some(tail)) => { seen[2].insert(tail.to_string()); map.tails.push((tail.to_string(), value)) }
-            (None, None) => { seen[0].insert(key.clone()); map.exact.push((key, value)) }
+            (Some((head, bare)), _) => map.heads.add(head, (bare, value)),
+            (None, Some(tail)) => map.tails.add(tail, value),
+            (None, None) => map.exact.add(&key, value),
         }
     }
     Ok(map)
@@ -108,11 +134,19 @@ pub fn parse<T>(source: &str, block: &[Directive], template: &dyn Fn(&str) -> Re
 impl<T> Map<T> {
     pub fn lookup(&self, key: &str, steps: &Steps, failed: &mut dyn FnMut(Failed)) -> Option<(&T, Vec<(String, String)>)> {
         let key = if self.hostnames { key.strip_suffix('.').unwrap_or(key) } else { key };
-        let low = key.to_ascii_lowercase();
-        let name = low.as_str();
-        let exact = self.exact.iter().find(|e| e.0 == name).map(|e| &e.1);
-        let head = || self.heads.iter().filter(|h| name.strip_suffix(h.0.as_str()).is_some_and(|rest| rest.ends_with('.') || h.1 && rest.is_empty())).max_by_key(|h| h.0.len()).map(|h| &h.2);
-        let tail = || self.tails.iter().filter(|t| name.len() > t.0.len() && name.starts_with(t.0.as_str())).max_by_key(|t| t.0.len()).map(|t| &t.1);
+        let low = if key.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Owned(key.to_ascii_lowercase()) } else { Cow::Borrowed(key) };
+        let name = &*low;
+        let exact = self.exact.get(name);
+        let head = || {
+            if self.heads.values.is_empty() { return None }
+            let whole = self.heads.get(name).filter(|h| h.0);
+            let from = name.len().saturating_sub(self.heads.longest + 1);
+            whole.or_else(|| (from..name.len()).filter(|&i| name.as_bytes()[i] == b'.').find_map(|i| self.heads.get(&name[i + 1..]))).map(|h| &h.1)
+        };
+        let tail = || {
+            let to = name.len().saturating_sub(1).min(self.tails.longest);
+            (0..to).rev().filter(|&i| name.as_bytes()[i] == b'.').find_map(|i| self.tails.get(&name[..=i]))
+        };
         let regex = || {
             if name.is_empty() { return None }
             for (re, value) in &self.regexes {
@@ -251,6 +285,69 @@ mod tests {
         }
         for name in ["x", "arg_", "arg_a", "msie", "uid_reset", "args", "limit_rate", "ssl_protocol", "geoip_city"] {
             assert_eq!(declared(name), Err("invalid number of the map parameters in t:2".into()), "{name}");
+        }
+    }
+
+    fn random(state: &mut u64) -> impl FnMut(usize) -> usize {
+        move |n| {
+            *state ^= *state << 13;
+            *state ^= *state >> 7;
+            *state ^= *state << 17;
+            (*state >> 16) as usize % n
+        }
+    }
+
+    fn scanned<'a>(entries: &'a [(String, String)], hostnames: bool, key: &str) -> Option<&'a str> {
+        let key = if hostnames { key.strip_suffix('.').unwrap_or(key) } else { key }.to_ascii_lowercase();
+        let (mut exact, mut heads, mut tails) = (Vec::new(), Vec::new(), Vec::new());
+        for (k, v) in entries {
+            let k = k.to_ascii_lowercase();
+            let star = k.strip_prefix("*.").map(|h| (h, false)).or_else(|| k.strip_prefix('.').map(|h| (h, true))).filter(|_| hostnames);
+            let tail = k.strip_suffix('*').filter(|t| hostnames && t.ends_with('.'));
+            match (star, tail) {
+                (Some((h, bare)), _) => heads.push((h.to_string(), bare, v.as_str())),
+                (None, Some(t)) => tails.push((t.to_string(), v.as_str())),
+                (None, None) => exact.push((k, v.as_str())),
+            }
+        }
+        let head = heads.iter().filter(|h| key.strip_suffix(h.0.as_str()).is_some_and(|rest| rest.ends_with('.') || h.1 && rest.is_empty())).max_by_key(|h| h.0.len());
+        let tail = tails.iter().filter(|t| key.len() > t.0.len() && key.starts_with(t.0.as_str())).max_by_key(|t| t.0.len());
+        exact.iter().find(|e| e.0 == key).map(|e| e.1).or(head.map(|h| h.2)).or(tail.map(|t| t.1))
+    }
+
+    #[test]
+    fn a_lookup_finds_what_going_through_every_key_finds() {
+        let mut state = 0x9e37_79b9_7f4a_7c15;
+        let mut random = random(&mut state);
+        let mut kinds = [0; 2];
+        for round in 0..300 {
+            let hostnames = round % 4 != 0;
+            let mut name = |labels: usize| (0..random(labels + 1)).map(|_| ["a", "b", "B", "cc", "", "é"][random(6)]).collect::<Vec<_>>().join(".");
+            let mut keys: Vec<(String, String)> = Vec::new();
+            let mut text = if hostnames { vec!["hostnames;".to_string()] } else { Vec::new() };
+            for i in 0..24 {
+                let base = name(4);
+                let key = match i % 4 { 0 => base, 1 => format!("*.{base}"), 2 => format!(".{base}"), _ => format!("{base}.*") };
+                let line = format!("\"{key}\" v{i};");
+                text.push(line);
+                if refused(&text.join("\n")).is_some() { text.pop(); } else { keys.push((key, format!("v{i}"))) }
+            }
+            let map = parse("a", &entries(&text.join("\n")), &|s: &str| Ok(s.to_string())).unwrap();
+            for _ in 0..60 {
+                let key = name(6);
+                let found = map.lookup(&key, &Steps::default(), &mut |_| {}).map(|(v, _)| v.as_str());
+                assert_eq!(found, scanned(&keys, hostnames, &key), "{key:?} in {text:?}");
+                kinds[usize::from(found.is_some())] += 1;
+            }
+        }
+        assert!(kinds.iter().all(|n| *n > 1000), "{kinds:?}");
+    }
+
+    #[test]
+    fn the_exact_key_then_the_longest_wildcard_is_taken() {
+        let map = parse("a", &entries("hostnames; ~x re; *.c h1; .b.c h2; a.* t1; a.b.* t2; A.b.c e; default d;"), &|s: &str| Ok(s.to_string())).unwrap();
+        for (key, value) in [("a.B.c.", "e"), ("b.c", "h2"), ("x.b.c", "h2"), ("a.x.c", "h1"), ("c", "d"), ("a.b.x", "t2"), ("a.x", "t1"), ("a.b", "t1"), ("a", "d"), ("x", "re"), ("xb.c", "h1")] {
+            assert_eq!(map.lookup(key, &Steps::default(), &mut |_| {}).unwrap().0, value, "{key}");
         }
     }
 }

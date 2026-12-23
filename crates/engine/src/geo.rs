@@ -27,6 +27,10 @@ impl Net {
         self.len == 0 || (self.addr ^ addr) >> (128 - self.len) == 0
     }
 
+    fn end(&self) -> u128 {
+        self.addr | u128::MAX.checked_shr(self.len).unwrap_or(0)
+    }
+
     pub fn matches(&self, addr: u128) -> bool {
         self.family == family_of(addr) && (self.family == Family::Unix || self.holds(addr))
     }
@@ -38,8 +42,44 @@ fn family_of(addr: u128) -> Family {
 
 #[derive(Debug, PartialEq)]
 enum Kind {
-    Nets(Vec<(bool, Net, String)>),
+    Nets(Segments<u32>, Segments<u128>),
     Ranges(Vec<(u128, u128, Arc<str>)>),
+}
+
+#[derive(Debug, PartialEq)]
+struct Segments<A> {
+    starts: Vec<A>,
+    values: Vec<Option<Arc<str>>>,
+}
+
+impl<A: Ord> Segments<A> {
+    fn new(mut nets: Vec<(Net, Arc<str>)>, last: u128, address: impl Fn(u128) -> A) -> Self {
+        nets.sort_by_key(|(n, _)| (n.addr, n.len));
+        let mut found: Vec<(u128, Option<Arc<str>>)> = Vec::new();
+        let mut set = |start: u128, value: Option<Arc<str>>| match found.last_mut() {
+            Some(end) if end.0 == start => end.1 = value,
+            _ => found.push((start, value)),
+        };
+        let mut open: Vec<(u128, Arc<str>)> = Vec::new();
+        for (net, value) in nets {
+            while let Some((end, _)) = open.pop_if(|o| o.0 < net.addr) {
+                set(end + 1, open.last().map(|o| o.1.clone()));
+            }
+            set(net.addr, Some(value.clone()));
+            open.push((net.end(), value));
+        }
+        while let Some((end, _)) = open.pop() {
+            if end < last { set(end + 1, open.last().map(|o| o.1.clone())) }
+        }
+        found.dedup_by(|next, before| next.1 == before.1);
+        let (starts, values) = found.into_iter().map(|(start, value)| (address(start), value)).unzip();
+        Segments { starts, values }
+    }
+
+    fn find(&self, addr: A) -> Option<&str> {
+        let after = self.starts.partition_point(|s| *s <= addr);
+        self.values[after.checked_sub(1)?].as_deref()
+    }
 }
 
 #[derive(Default)]
@@ -328,7 +368,7 @@ pub fn parse_in(args: &[String], block: &[Directive], at: &str, stream: bool, wa
     let name = args.last().and_then(|a| a.strip_prefix('$')).ok_or_else(|| format!("invalid variable name \"{}\" in {at}", args.last().map_or("", |a| a.as_str())))?;
     crate::vars::definable(name, if stream { "stream" } else { "http" }).map_err(|e| format!("{e} in {at}"))?;
     let (mut ranges, mut tree) = (false, false);
-    let mut geo = Geo { source: Source::default(), proxies: Vec::new(), recursive: false, volatile: !stream && crate::vars::uncached(name), default: None, kind: Kind::Nets(Vec::new()) };
+    let mut geo = Geo { source: Source::default(), proxies: Vec::new(), recursive: false, volatile: !stream && crate::vars::uncached(name), default: None, kind: Kind::Ranges(Vec::new()) };
     let (mut nets, mut all) = (Nets::default(), Chunks::new());
     for d in block {
         let at = &d.at;
@@ -378,7 +418,9 @@ pub fn parse_in(args: &[String], block: &[Directive], at: &str, stream: bool, wa
         }
         Kind::Ranges(merged)
     } else {
-        Kind::Nets(nets.given.into_iter().flatten().map(|((v6, n), v)| (v6, n, v)).collect())
+        let (v6, v4): (Vec<_>, Vec<_>) = nets.given.into_iter().flatten().partition(|((v6, _), _)| *v6);
+        let plain = |nets: Vec<(Key, String)>| nets.into_iter().map(|((_, n), v)| (n, v.into())).collect();
+        Kind::Nets(Segments::new(plain(v4), mapped(IpAddr::V4(Ipv4Addr::BROADCAST)), |a| a as u32), Segments::new(plain(v6), u128::MAX, |a| a))
     };
     Ok((name.to_ascii_lowercase(), geo))
 }
@@ -455,10 +497,7 @@ impl Geo {
 
     pub fn lookup(&self, addr: u128) -> String {
         let found = match &self.kind {
-            Kind::Nets(nets) => {
-                let v6 = addr >> 32 != 0xffff;
-                nets.iter().filter(|e| e.0 == v6 && e.1.holds(addr)).max_by_key(|e| e.1.len).map(|e| e.2.clone())
-            }
+            Kind::Nets(v4, v6) => if addr >> 32 == 0xffff { v4.find(addr as u32) } else { v6.find(addr) }.map(str::to_string),
             Kind::Ranges(ranges) => {
                 let addr = if addr >> 32 == 0xffff { addr } else { self::addr("") };
                 ranges.get(ranges.partition_point(|e| e.1 < addr)).filter(|e| e.0 <= addr).map(|e| e.2.to_string())
@@ -506,5 +545,65 @@ mod tests {
         }
         assert_eq!((refused("uri", false), refused("uri", true)), (duplicate("uri"), None));
         assert_eq!((refused("ssl_preread_protocol", false), refused("ssl_preread_protocol", true)), (None, duplicate("ssl_preread_protocol")));
+    }
+
+    fn built(lines: &[String]) -> Geo {
+        let block = crate::config::parse(&lines.join("\n"), std::path::Path::new("t"), &crate::config::tests::Mem(Vec::new())).unwrap();
+        parse(&["$g".to_string()], &block, "t:1", false).unwrap().1
+    }
+
+    #[test]
+    fn a_lookup_finds_what_going_through_every_network_finds() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = |n: u128| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            u128::from(state >> 16) % n
+        };
+        let mut kinds = [0; 2];
+        for round in 0..300 {
+            let (mut lines, mut nets) = (Vec::new(), Nets::default());
+            let mut edges = vec![0, 1, u128::MAX, mapped(IpAddr::V4(Ipv4Addr::UNSPECIFIED)), mapped(IpAddr::V4(Ipv4Addr::BROADCAST)), 0xffff << 32 | 0x0a00_0001, 0xfffe_ffff_ffff, 1 << 48];
+            if round % 3 == 0 {
+                lines.push("default d;".to_string());
+                for net in ["0.0.0.0/0", "::/0"] { nets.add(cidr_key(net, "t").unwrap(), "d", net, "t", &mut Vec::new()) }
+            }
+            for i in 0..random(40) {
+                let text = if random(2) == 0 {
+                    let octet = [0, 10, 128, 255][random(4) as usize];
+                    format!("{octet}.{}.{}.{}/{}", random(2) * 255, random(4), random(256), random(33))
+                } else {
+                    let head = ["::", "2001:db8::", "::ffff:", "ffff:ffff:ffff:ffff:ffff:ffff:"][random(4) as usize];
+                    format!("{head}{:x}:{:x}/{}", random(4) * 0x5555, random(0x10000), random(129))
+                };
+                let key = cidr_key(&text, "t").unwrap();
+                edges.extend([key.1.addr, key.1.addr.wrapping_sub(1), key.1.end(), key.1.end().wrapping_add(1)]);
+                if random(6) == 0 {
+                    lines.push(format!("delete {text};"));
+                    nets.delete(key);
+                } else {
+                    let value = format!("v{}", i % 7);
+                    lines.push(format!("{text} {value};"));
+                    nets.add(key, &value, &text, "t", &mut Vec::new());
+                }
+            }
+            let geo = built(&lines);
+            for addr in edges {
+                let v6 = addr >> 32 != 0xffff;
+                let scanned = nets.given.iter().flatten().filter(|((six, n), _)| *six == v6 && n.holds(addr)).max_by_key(|((_, n), _)| n.len).map_or("", |e| e.1.as_str());
+                assert_eq!(geo.lookup(addr), scanned, "{} in {lines:?}", Ipv6Addr::from(addr));
+                kinds[usize::from(v6)] += 1;
+            }
+        }
+        assert!(kinds.iter().all(|n| *n > 1000), "{kinds:?}");
+    }
+
+    #[test]
+    fn a_range_holds_both_its_ends_and_nothing_beside() {
+        let geo = built(&["ranges; default d; 10.0.0.5-10.2.0.9 a; 10.0.1.0-10.0.1.255 b;".to_string()]);
+        for (text, value) in [("10.0.0.4", "d"), ("10.0.0.5", "a"), ("10.0.1.0", "b"), ("10.0.1.255", "b"), ("10.0.2.0", "a"), ("10.2.0.9", "a"), ("10.2.0.10", "d"), ("::1", "d")] {
+            assert_eq!(geo.lookup(addr(text)), value, "{text}");
+        }
     }
 }
