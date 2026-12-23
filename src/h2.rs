@@ -2641,6 +2641,7 @@ mod tests {
             ("no content", "GET", |i| (head(i, 204, END_STREAM), None), kept_all),
             ("HEAD", "HEAD", |i| (fields(i, &[("content-length", "2")], END_STREAM), None), kept_all),
             ("no length in the head", "GET", |i| ([fields(i, &[("content-length", "0")], 0), framed(DATA, END_STREAM, i, b"")].concat(), None), kept_all),
+            ("a length and the end with the data", "GET", |i| ([fields(i, &[("content-length", "2")], 0), framed(DATA, END_STREAM, i, b"ok")].concat(), None), kept_all),
             ("the end after the length", "GET", |i| ([fields(i, &[("content-length", "2")], 0), framed(DATA, 0, i, b"ok")].concat(), Some(framed(DATA, END_STREAM, i, b""))), kept_all),
             ("trailers", "GET", |i| ([head(i, 200, 0), framed(DATA, 0, i, b"ok"), framed(HEADERS, END_HEADERS | END_STREAM, i, b"\x00\x01x\x011")].concat(), None), kept_all),
             ("a reset after the end", "GET", |i| with(i, rst(i)), kept_all),

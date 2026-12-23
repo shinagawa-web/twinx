@@ -1818,7 +1818,8 @@ impl Rest {
 
     fn all_here(&self) -> bool {
         let here = !self.chunked && self.length.is_some_and(|n| n > 0 && self.answer.len() - self.end == n);
-        here && self.slot.is_none() && self.coder.is_none() && self.store.is_none() && self.trailers.is_none() && self.conn.as_ref().is_some_and(|c| c.stream.tcp().is_some())
+        let ended = || self.slot.as_ref().map_or_else(|| self.conn.as_ref().is_some_and(|c| c.stream.tcp().is_some()), |slot| slot.lock().unwrap().end == crate::h2::End::Whole);
+        here && self.coder.is_none() && self.store.is_none() && self.trailers.is_none() && ended()
     }
 
     fn give_back(mut self, ended: bool, whole: bool) {
@@ -12574,6 +12575,19 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
                 assert_eq!(*asked, format!("GET /v/{path} HTTP/1.1\r\n{set}Host: u\r\n\r\n"));
             }
         });
+    }
+
+    #[test]
+    fn an_http2_answer_is_all_here_once_its_stream_ended_whole() {
+        use crate::h2::End;
+        for (end, length, trailers, here) in [(End::Whole, 5, false, true), (End::Closed, 5, false, false), (End::Failed, 5, false, false), (End::Whole, 6, false, false), (End::Whole, 5, true, false)] {
+            let slot = crate::h2::slot_for(None);
+            slot.lock().unwrap().end = end;
+            let trailers = trailers.then(|| Trailers { slot: slot.clone(), hide: Vec::new(), pass: Vec::new(), to: Rc::default() });
+            let conn = Conn::new(Stream::Pipe(tokio::io::duplex(1).0.into()), Instant::now());
+            let rest = Rest { conn: Some(conn), answer: b"head hello".to_vec(), end: 5, length: Some(length), chunked: false, rate: 0, started: Instant::now(), wait: None, keep: true, home: None, held: None, trailers, slot: Some(slot), sizes: Err(4096), coder: None, to: None, store: None, raw: None };
+            assert_eq!(rest.all_here(), here, "{end:?} {length}");
+        }
     }
 
     #[test]
