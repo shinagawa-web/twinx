@@ -1032,9 +1032,8 @@ def main():
                "cpuinfo": open("/proc/cpuinfo").read().split("\n\n")[0], "kernel": platform.release()}
         print(f"counters at once: {most}", flush=True)
         open(f"{profiles}/{slug}.txt", "w").write(f"# {q['name']}\ncounters at once: {most}\n" + json.dumps(listed, indent=1))
-        size = max(1, most // 2)
-        events = list(COUNTED)
-        groups = [events[i:i + size] for i in range(0, len(events), size)]
+        groups = [["cycles", "instructions", "l1i_refill"], ["cycles", "l1d_refill", "l2_refill"], ["cycles", "ll_read", "dtlb_walk"],
+                  ["cycles", "stall_frontend", "stall_backend"], ["cycles", "stall_backend_mem", "branch_miss_retired"]]
         for n in range(4):
             order = ["nginx", "twinx"] if n % 2 == 0 else ["twinx", "nginx"]
             state = prepare(q, ["nginx", "twinx"])
@@ -1050,12 +1049,14 @@ def main():
                                              ",".join(spec(e, m) for e in g for m in "uk"),
                                              "-p", ",".join(str(p) for p in s.pids())])
                     time.sleep(0.2)
+                    accepts = upstream_accepts(q["accepts"]) if q.get("accepts") else 0
                     r = load(s.port, q, 1, load_cpu)
+                    r["new"] = upstream_accepts(q["accepts"]) - accepts - 1 if q.get("accepts") else 0
                     stat.send_signal(signal.SIGINT)
                     stat.wait()
                     out["rounds"].append({"round": n, "server": name, "events": g, "requests": r.get("requests"),
                                           "bad": r.get("bad_status"), "errors": r.get("socket_errors"), "rps": r.get("rps"),
-                                          "error": r.get("error"), "rows": stat_rows(path)})
+                                          "error": r.get("error"), "new": r["new"], "rows": stat_rows(path)})
             for name in list(servers):
                 stop(name)
             json.dump(out, open(f"{profiles}/{slug}-counters.json", "w"), indent=1)
