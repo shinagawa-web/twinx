@@ -360,7 +360,20 @@ impl Upstream {
         self.peers.iter().filter(|p| !p.down).count()
     }
 
+    fn lone(&self) -> bool {
+        let sticky = !self.sticky_route.is_empty() || self.sticky_cookie.is_some() || self.sticky_learn.is_some();
+        self.peers.len() == 1 && !sticky && matches!(self.balance, Balance::RoundRobin)
+    }
+
+    fn uncounted(&self) -> bool {
+        self.lone() && self.peers[0].max_conns == 0 && self.zone.get().is_none()
+    }
+
     pub fn pick(&self, tried: &mut [bool]) -> Option<usize> {
+        if self.uncounted() {
+            tried[0] |= !self.peers[0].down;
+            return Some(0).filter(|_| !self.peers[0].down)
+        }
         self.pick_stuck(tried, None)
     }
 
@@ -544,8 +557,7 @@ impl Upstream {
     }
 
     pub fn done(&self, i: usize, failed: bool) -> bool {
-        let sticky = !self.sticky_route.is_empty() || self.sticky_cookie.is_some() || self.sticky_learn.is_some();
-        if !failed && self.peers.len() == 1 && !sticky && matches!(self.balance, Balance::RoundRobin) { return false }
+        if !failed && self.lone() { return false }
         let mut state = self.lock();
         let (p, s) = (&self.peers[i], &mut state[i]);
         if !failed {
@@ -601,7 +613,7 @@ pub struct Held(Arc<Upstream>, usize, Option<(String, bool, String)>);
 
 impl Drop for Held {
     fn drop(&mut self) {
-        self.0.lock()[self.1].conns -= 1;
+        if !self.0.uncounted() { self.0.lock()[self.1].conns -= 1; }
         if let (Some(l), Some((id, create, sid))) = (&self.0.sticky_learn, self.2.take()) { l.learn(&id, create, &sid) }
     }
 }
@@ -685,6 +697,20 @@ mod tests {
         assert_eq!(sticky_id(&p), "df2b80dc43705d28db9be6f29fe58da3");
         p.route = Some("a".into());
         assert_eq!(sticky_id(&p), "a");
+    }
+
+    #[test]
+    fn a_server_alone_is_counted_only_for_its_limit_and_always_chosen_without_one() {
+        for (max_conns, down, picks) in [(0, false, [Some(0); 3]), (2, false, [Some(0), Some(0), None]), (0, true, [None; 3])] {
+            let mut u = peers(1, 1);
+            (u.peers[0].max_conns, u.peers[0].down) = (max_conns, down);
+            let u = Arc::new(u);
+            for _ in 0..2 {
+                let mut held = Vec::new();
+                assert_eq!([(); 3].map(|_| { let i = u.pick(&mut [false]); held.extend(i.map(|i| u.held(i))); assert!(i.is_none_or(|i| !u.done(i, true))); i }), picks);
+            }
+            assert_eq!(u.lock()[0].conns, 0);
+        }
     }
 
     #[test]

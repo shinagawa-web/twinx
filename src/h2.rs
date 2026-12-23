@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -135,12 +136,14 @@ pub(crate) fn write_prefixed(out: &mut Vec<u8>, s: &[u8], lower: bool, (first, h
         return out.extend(s.iter().map(|&c| octet(c)));
     }
     write_integer(out, first | huffman, bits, len);
+    out.reserve(len);
     let (mut acc, mut bits) = (0u64, 0);
     for &c in s {
         let (code, len) = HUFFMAN[usize::from(octet(c))];
         (acc, bits) = (acc << len | u64::from(code), bits + len);
-        while bits >= 8 { bits -= 8; out.push((acc >> bits) as u8); }
+        if bits >= 32 { bits -= 32; out.extend_from_slice(&((acc >> bits) as u32).to_be_bytes()); }
     }
+    while bits >= 8 { bits -= 8; out.push((acc >> bits) as u8); }
     if bits > 0 { out.push((acc << (8 - bits)) as u8 | 0xff >> bits); }
 }
 
@@ -208,18 +211,16 @@ impl AskedUp {
 }
 
 #[derive(Debug)]
-pub struct AnsweredUp { pub(crate) length: usize, pub(crate) fields: Vec<(String, String)>, pub(crate) status: u16 }
+pub struct AnsweredUp { pub(crate) length: usize, pub(crate) fields: crate::vars::Head, pub(crate) status: u16 }
 
 impl AnsweredUp {
-    fn new(status: u16, fields: Fields) -> AnsweredUp {
-        let mut length = 17;
-        let string = |b: Vec<u8>| String::from_utf8(b).unwrap_or_else(|e| crate::vars::text(e.as_bytes()));
-        let fields = fields.into_iter().filter(|f| !f.0.starts_with(b":")).map(|(name, value)| {
+    fn new(status: u16, block: &Block) -> AnsweredUp {
+        let (mut length, mut fields) = (17, crate::vars::Head::with_room(block.bytes.len()));
+        let string = |b| std::str::from_utf8(b).map_or_else(|_| Cow::Owned(crate::vars::text(b)), Cow::Borrowed);
+        for (name, value) in block.fields().filter(|f| !f.0.starts_with(b":")) {
             length += name.len() + value.len() + 4;
-            let value = string(value);
-            let trimmed = value.trim_matches(' ');
-            (string(name), if trimmed.len() == value.len() { value } else { trimmed.to_string() })
-        }).collect();
+            fields.push(&string(name), string(value).trim_matches(' '));
+        }
         AnsweredUp { length, fields, status }
     }
 }
@@ -389,11 +390,11 @@ pub(crate) fn refused(name: &[u8], value: &[u8]) -> bool {
     name.strip_prefix(b":").unwrap_or(name).iter().any(|&c| c <= 0x20 || c == 0x7f || c == b':' || c.is_ascii_uppercase()) || value.iter().any(|c| matches!(c, 0 | b'\n' | b'\r'))
 }
 
-fn status(fields: &[(Vec<u8>, Vec<u8>)]) -> Option<u16> {
+fn status<'a>(fields: impl Iterator<Item = (&'a [u8], &'a [u8])>) -> Option<u16> {
     let mut status = None;
     for (name, value) in fields {
         if refused(name, value) { return None }
-        match (&name[..], status) {
+        match (name, status) {
             (b":status", None) if value.len() == 3 && value.iter().all(u8::is_ascii_digit) => status = std::str::from_utf8(value).ok()?.parse().ok().filter(|s| *s == 103 || *s >= 200),
             (b"content-length" | b"transfer-encoding", Some(200..)) if value.contains(&b' ') => return None,
             _ if name.starts_with(b":") => return None,
@@ -1221,7 +1222,8 @@ pub async fn upstream(mut conn: Conn, mut pipe: tokio::io::DuplexStream, scheme:
                 return
             },
         }
-        let (to_pipe, came) = talk.read();
+        let mut to_pipe = Vec::new();
+        let came = talk.read(&mut to_pipe);
         if pipe.write_all(&to_pipe).await.is_err() || came == Heard::Failed { return }
         if came == Heard::Whole {
             let Some(session) = talk.over(deaf) else { return };
@@ -1240,14 +1242,15 @@ struct Talk {
     window: i64, initial: i64, recv: i64, skipped: u64, stream_window: i64, stream_recv: i64, data_sent: u64,
     out: Vec<u8>, got: Vec<u8>, buf: Vec<u8>, pending: Vec<u8>, body: Body, file: Option<(Arc<std::fs::File>, u64)>, finished: bool, ended: bool,
     table: Table, answer: Option<(u8, Vec<u8>)>, headed: bool, hinted: bool, size: usize,
-    head_method: bool, no_body: bool, bodiless: bool, keep: bool, left: Option<u64>,
+    head_method: bool, no_body: bool, bodiless: bool, keep: bool, left: Option<u64>, kept: Option<Box<Session>>,
 }
 
 impl Talk {
     fn new(kept: Option<Box<Session>>, (block, head_method): (&[u8], bool), (buf, framing): (Vec<u8>, Framing), head_size: usize, slot: Slot) -> Talk {
         let Session { id, window, initial, recv, skipped } = kept.as_deref().copied().unwrap_or_default();
         let body = if framing.chunked { Body::Chunked(0, false) } else { Body::Length(framing.length) };
-        let mut out = Vec::with_capacity(block.len() + 96);
+        let mut out = buffer();
+        out.reserve(block.len() + 96);
         if kept.is_none() {
             out.extend_from_slice(PREFACE);
             frame(&mut out, SETTINGS, 0, 0, &[0, 1, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 4, 0x7f, 0xff, 0xff, 0xff]);
@@ -1259,9 +1262,9 @@ impl Talk {
         Talk {
             slot, hand, id, head_size,
             window, initial, recv, skipped, stream_window: initial, stream_recv: MAX_WINDOW, data_sent: 0,
-            out, got: Vec::new(), buf, pending: Vec::new(), body, file: None, finished: ended, ended,
+            out, got: buffer(), buf, pending: Vec::new(), body, file: None, finished: ended, ended,
             table: Table { entries: VecDeque::new(), size: 0, used: 0, limit: 0 }, answer: None, headed: false, hinted: false, size: 0,
-            head_method, no_body: head_method, bodiless: false, keep: true, left: None,
+            head_method, no_body: head_method, bodiless: false, keep: true, left: None, kept,
         }
     }
 
@@ -1286,8 +1289,10 @@ impl Talk {
         clean.then_some(Session { id: self.id + 2, window: self.window, initial: self.initial, recv: self.recv, skipped: self.skipped })
     }
 
-    fn release(&self, mut conn: Conn, session: Session) {
-        conn.h2 = Some(Box::new(session));
+    fn release(&mut self, mut conn: Conn, session: Session) {
+        let mut kept = self.kept.take().unwrap_or_default();
+        *kept = session;
+        conn.h2 = Some(kept);
         let mut ending = self.slot.lock().unwrap();
         match ending.home.take() {
             Some((up, addr, tag, _)) => up.put(conn, addr, tag),
@@ -1349,13 +1354,15 @@ impl Talk {
         pending.drain(..at);
     }
 
-    fn read(&mut self) -> (Vec<u8>, Heard) {
+    fn read(&mut self, to_pipe: &mut Vec<u8>) -> Heard {
         self.slot.lock().unwrap().heard = Some(Instant::now());
         let (id, head_size, head_method, hand) = (self.id, self.head_size, self.head_method, self.hand);
-        let (mut to_pipe, mut head_end, mut done, mut reset, mut failed) = (Vec::new(), 0, false, false, false);
+        let (mut head_end, mut done, mut reset, mut failed) = (to_pipe.len(), false, false, false);
         let mut why = String::new();
-        while self.got.len() >= 9 {
-            let (len, kind, flags, sid) = (u32::from_be_bytes([0, self.got[0], self.got[1], self.got[2]]) as usize, self.got[3], self.got[4], u32::from_be_bytes([self.got[5], self.got[6], self.got[7], self.got[8]]) & 0x7fff_ffff);
+        let (mut got, mut at) = (std::mem::take(&mut self.got), 0);
+        to_pipe.reserve(got.len());
+        while let Some(&[a, b, c, kind, flags, d, e, f, g]) = got[at..].first_chunk::<9>() {
+            let (len, sid) = (u32::from_be_bytes([0, a, b, c]) as usize, u32::from_be_bytes([d, e, f, g]) & 0x7fff_ffff);
             let block = sid == id && matches!(kind, HEADERS | CONTINUATION) && !self.headed;
             let misplaced = if sid == 0 { matches!(kind, DATA | HEADERS | CONTINUATION | RST_STREAM) } else { matches!(kind, SETTINGS | PING | GOAWAY) };
             failed = wrong_length(kind, flags, len) || block && self.size + 9 + len > head_size || sid == id && (kind == DATA && !self.headed || done && !matches!(kind, RST_STREAM | WINDOW_UPDATE)) || sid != id && sid != 0 && !(sid < id && matches!(kind, RST_STREAM | WINDOW_UPDATE)) || misplaced || kind == PUSH_PROMISE || kind == DATA && len as i64 > self.recv.min(self.stream_recv) || self.answer.is_some() != (kind == CONTINUATION);
@@ -1372,9 +1379,10 @@ impl Talk {
                     }
                     else { format!("upstream sent unexpected http2 frame: {kind}") };
             }
-            if failed || self.got.len() < 9 + len { break }
+            if failed || got.len() < at + 9 + len { break }
             if block { self.size += 9 + len; }
-            let p: Vec<u8> = self.got.drain(..9 + len).skip(9).collect();
+            let p = &got[at + 9..at + 9 + len];
+            at += 9 + len;
             let word = |at: usize| u32::from_be_bytes([p[at], p[at + 1], p[at + 2], p[at + 3]]);
             match kind {
                 SETTINGS if flags & ACK == 0 => {
@@ -1386,7 +1394,7 @@ impl Talk {
                     }
                     frame(&mut self.out, SETTINGS, ACK, 0, &[]);
                 }
-                PING if flags & ACK == 0 => frame(&mut self.out, PING, ACK, 0, &p),
+                PING if flags & ACK == 0 => frame(&mut self.out, PING, ACK, 0, p),
                 PING => failed = true,
                 WINDOW_UPDATE if sid == 0 || sid == id => {
                     let of = if sid == 0 { &mut self.window } else { &mut self.stream_window };
@@ -1396,42 +1404,51 @@ impl Talk {
                     if !self.ended { self.slot.lock().unwrap().moved = Some(std::time::Instant::now()); }
                 }
                 HEADERS | CONTINUATION if sid == id => {
-                    let (first, mut so_far) = self.answer.take().unwrap_or((flags, Vec::new()));
-                    let Some(part) = unpadded(kind, flags, &p) else { failed = true; break };
-                    so_far.extend_from_slice(part);
-                    if flags & END_HEADERS == 0 { self.answer = Some((first, so_far)); continue }
-                    let Ok(fields) = self.table.decode(&so_far, so_far.len(), (1000, 1 << 20)) else { failed = true; break };
+                    let before = self.answer.take();
+                    let first = before.as_ref().map_or(flags, |b| b.0);
+                    let Some(part) = unpadded(kind, flags, p) else { failed = true; break };
+                    let joined;
+                    let whole = if before.is_none() && flags & END_HEADERS != 0 { part } else {
+                        let mut so_far = before.map_or_else(Vec::new, |b| b.1);
+                        so_far.extend_from_slice(part);
+                        if flags & END_HEADERS == 0 { self.answer = Some((first, so_far)); continue }
+                        joined = so_far;
+                        &joined
+                    };
+                    let Ok(decoded) = self.table.block(whole, whole.len(), (1000, 1 << 20), None) else { failed = true; break };
+                    let mut fields = decoded.fields();
                     done |= first & END_STREAM != 0;
                     if self.headed {
-                        failed = !done || fields.iter().any(|(n, v)| n.starts_with(b":") || refused(n, v));
+                        failed = !done || fields.any(|(n, v)| n.starts_with(b":") || refused(n, v));
                         if failed { why = (if done { "upstream sent invalid trailer" } else { "upstream sent trailer without end stream flag" }).to_string(); break }
-                        self.slot.lock().unwrap().trailers.extend(fields.iter().map(|(n, v)| (crate::vars::text(n), crate::vars::text(v))));
+                        self.slot.lock().unwrap().trailers.extend(decoded.fields().map(|(n, v)| (crate::vars::text(n), crate::vars::text(v))));
                     } else {
-                        let Some(status) = status(&fields).filter(|s| *s != 103 || !done) else { failed = true; break };
+                        let Some(status) = status(fields).filter(|s| *s != 103 || !done) else { failed = true; break };
                         (self.headed, self.size) = (status != 103, 0);
-                        let length = fields.iter().find(|f| f.0 == b"content-length" && !head_method && ![103, 204, 304].contains(&status));
-                        self.left = length.and_then(|f| std::str::from_utf8(&f.1).ok()?.parse().ok());
+                        let length = decoded.fields().find(|f| f.0 == b"content-length" && !head_method && ![103, 204, 304].contains(&status));
+                        self.left = length.and_then(|f| std::str::from_utf8(f.1).ok()?.parse().ok());
                         self.no_body |= matches!(status, 204 | 304);
-                        if self.headed && self.no_body && !(done && self.got.is_empty()) { self.keep = false; }
+                        if self.headed && self.no_body && !(done && at == got.len()) { self.keep = false; }
                         (self.bodiless, self.slot.lock().unwrap().bodiless) = (self.headed && done, self.headed && done);
                         self.hinted |= !self.headed;
-                        if hand && !self.hinted && fields.iter().all(|f| !f.0.is_empty()) {
-                            let answered = AnsweredUp::new(status, fields);
+                        if hand && !self.hinted && decoded.fields().all(|f| !f.0.is_empty()) {
+                            let answered = AnsweredUp::new(status, &decoded);
                             head_end = to_pipe.len() + answered.length;
+                            to_pipe.reserve(answered.length + got.len() - at);
                             to_pipe.resize(head_end, 0);
                             self.slot.lock().unwrap().answered = Some(answered);
                             continue
                         }
-                        let headers = fields.iter().filter(|f| !f.0.starts_with(b":"));
+                        let headers = decoded.fields().filter(|f| !f.0.starts_with(b":"));
                         to_pipe.reserve(17 + headers.clone().map(|(n, v)| n.len() + v.len() + 4).sum::<usize>());
-                        let _ = std::io::Write::write_fmt(&mut to_pipe, format_args!("HTTP/1.1 {status} \r\n"));
-                        headers.for_each(|(n, v)| [&n[..], b": ", v, b"\r\n"].iter().for_each(|part| to_pipe.extend_from_slice(part)));
+                        let _ = std::io::Write::write_fmt(to_pipe, format_args!("HTTP/1.1 {status} \r\n"));
+                        headers.for_each(|(n, v)| [n, b": ", v, b"\r\n"].iter().for_each(|part| to_pipe.extend_from_slice(part)));
                         to_pipe.extend_from_slice(b"\r\n");
                         head_end = to_pipe.len();
                     }
                 }
                 DATA if sid == id => {
-                    let Some(data) = unpadded(kind, flags, &p) else { failed = true; break };
+                    let Some(data) = unpadded(kind, flags, p) else { failed = true; break };
                     if self.left.is_some_and(|n| n < data.len() as u64) { (failed, why) = (true, "upstream sent response body larger than indicated content length".to_string()); break }
                     self.left = self.left.map(|n| n - data.len() as u64);
                     to_pipe.extend_from_slice(data);
@@ -1457,6 +1474,8 @@ impl Talk {
             }
             if failed { break }
         }
+        got.drain(..at);
+        self.got = got;
         if !failed && done && self.left.is_some_and(|n| n > 0) { (failed, why) = (true, "upstream prematurely closed stream".to_string()); }
         if failed { to_pipe.truncate(head_end); }
         if failed || done {
@@ -1466,7 +1485,7 @@ impl Talk {
             ending.ended.notify_one();
         }
         if done { self.ended |= reset; }
-        (to_pipe, if failed { Heard::Failed } else if done { Heard::Whole } else { Heard::Part })
+        if failed { Heard::Failed } else if done { Heard::Whole } else { Heard::Part }
     }
 }
 
@@ -1524,6 +1543,12 @@ impl Drop for Polled {
     }
 }
 
+impl Drop for Polling {
+    fn drop(&mut self) {
+        for buf in [&mut self.talk.out, &mut self.talk.got, &mut self.given] { recycle(std::mem::take(buf)); }
+    }
+}
+
 impl Polling {
     fn poll_read(&mut self, cx: &mut Context, out: &mut ReadBuf) -> Poll<()> {
         while self.conn.is_some() && out.remaining() > self.given.len() - self.taken && (self.given.is_empty() || !self.talk.got.is_empty()) {
@@ -1535,7 +1560,10 @@ impl Polling {
         let n = out.remaining().min(self.given.len() - self.taken);
         out.put_slice(&self.given[self.taken..self.taken + n]);
         self.taken += n;
-        if self.taken == self.given.len() { (self.given, self.taken) = (Vec::new(), 0); }
+        if self.taken == self.given.len() && self.given.capacity() > 0 {
+            recycle(std::mem::take(&mut self.given));
+            self.taken = 0;
+        }
         Poll::Ready(())
     }
 
@@ -1582,8 +1610,8 @@ impl Polling {
             self.conn = None;
             return Poll::Ready(())
         }
-        let (given, came) = self.talk.read();
-        if self.given.is_empty() { self.given = given; } else { self.given.extend_from_slice(&given); }
+        if self.given.capacity() == 0 { self.given = buffer(); }
+        let came = self.talk.read(&mut self.given);
         if came == Heard::Whole { self.settle(cx); }
         if came != Heard::Part { self.conn = None; }
         Poll::Ready(())
@@ -2268,6 +2296,19 @@ mod tests {
         if let Some(bridge) = bridge { crate::stream::within(Some(Duration::from_secs(1)), bridge).await.expect("the bridge stays").unwrap(); }
         let told = std::mem::take(&mut *told.lock().unwrap());
         (String::from_utf8_lossy(&answer).into_owned(), told)
+    }
+
+    #[test]
+    fn answered_heads_keep_every_field_as_it_was_read() {
+        let mut fields = vec![(b":status".to_vec(), b"200".to_vec()), (b"a".to_vec(), b"  b c ".to_vec()), (b"x".to_vec(), vec![0xe9, b'\t']), (b"e".to_vec(), Vec::new())];
+        fields.extend((0..20).map(|n| (b"set-cookie".to_vec(), format!("n={n}").into_bytes())));
+        let coded = header_block(200, &fields[1..], false);
+        let read = Table { entries: VecDeque::new(), size: 0, used: 0, limit: 0 }.block(&coded, coded.len(), (1000, 1 << 20), None).unwrap();
+        let answered = AnsweredUp::new(200, &read);
+        assert_eq!(answered.length, 17 + fields[1..].iter().map(|(n, v)| n.len() + v.len() + 4).sum::<usize>());
+        let text = |b: &[u8]| std::str::from_utf8(b).map_or_else(|_| crate::vars::text(b), str::to_string);
+        let wanted: Vec<_> = fields[1..].iter().map(|(n, v)| (text(n), text(v).trim_matches(' ').to_string())).collect();
+        assert_eq!(crate::vars::Lines::from(answered.fields), wanted.into());
     }
 
     #[test]

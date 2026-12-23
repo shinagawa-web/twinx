@@ -1815,6 +1815,11 @@ impl Rest {
         self.to.as_ref().map_or_else(String::new, |(scheme, addr, uri)| format!("{scheme}://{}", addr.with_uri(uri)))
     }
 
+    fn all_here(&self) -> bool {
+        let here = !self.chunked && self.length.is_some_and(|n| n > 0 && self.answer.len() - self.end == n);
+        here && self.slot.is_none() && self.coder.is_none() && self.store.is_none() && self.trailers.is_none() && self.conn.as_ref().is_some_and(|c| c.stream.tcp().is_some())
+    }
+
     fn give_back(mut self, ended: bool, whole: bool) {
         if self.store.is_none() { recycle(std::mem::take(&mut self.answer)); }
         match (self.home.take(), &self.slot) {
@@ -3702,7 +3707,12 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     };
     let (mut written, mut bytes, mut body, mut trailers, mut data);
     if let Some(rest) = resp.rest.take() {
-        (written, (bytes, data), trailers) = Box::pin(pass(stream, rest, &mut resp, (&out, chunked), pace, (level, r), ending)).await;
+        (written, (bytes, data), trailers) = if !chunked && rest.all_here() {
+            let (written, bytes) = pass_whole(stream, rest, &mut resp, &out, pace, level).await;
+            (written, bytes, Vec::new())
+        } else {
+            Box::pin(pass(stream, rest, &mut resp, (&out, chunked), pace, (level, r), ending)).await
+        };
         (body, cut) = (bytes.saturating_sub(head_len), resp.cut.is_some());
         if let Some(failed) = resp.cut.as_ref().and_then(|c| c.failed.as_ref()) { error_log(level, r, failed); }
     } else if let Some(file) = resp.file.take().filter(|_| r.method != "HEAD" && !silent && !headed) {
@@ -3973,6 +3983,34 @@ async fn pass<E: FnOnce(&Response, &mut Vec<u8>) -> Vec<(String, String)>>(strea
     };
     if let Some(mut rest) = rest { note(resp, &mut rest, read); }
     (written, (pace.sent, passed), trailers)
+}
+
+async fn pass_whole(stream: &mut Stream, mut rest: Box<Rest>, resp: &mut Response, head: &[u8], mut pace: Pace, level: &Level) -> (bool, (usize, usize)) {
+    let (answer, end) = (std::mem::take(&mut rest.answer), rest.end);
+    note(resp, &mut rest, answer.len() - end);
+    resp.cut = None;
+    rest.give_back(true, true);
+    let parts = [head, &answer[end..]];
+    let written = match send_now(stream, &parts, &mut pace).await {
+        Some(sent) => sent,
+        None => Box::pin(send_the_rest(stream, &parts, &mut pace, send_timeout(level))).await.unwrap_or_else(|| {
+            if pace.sent == 0 { resp.status = 499; }
+            false
+        }),
+    };
+    recycle(answer);
+    (written, (pace.sent, pace.sent.saturating_sub(head.len())))
+}
+
+async fn send_the_rest<const N: usize>(stream: &mut Stream, parts: &[&[u8]; N], pace: &mut Pace, time: Option<Duration>) -> Option<bool> {
+    let client = RefCell::new(stream);
+    let (mut to, watched) = (Writing(&client), Writing(&client));
+    tokio::select! {
+        biased;
+        sent = send_from(&mut to, parts, pace.sent, pace, time) => Some(sent),
+        () = watched.gone() => None,
+        () = halted() => Some(false),
+    }
 }
 
 struct Incoming<'a> { rest: &'a mut Option<Box<Rest>>, read: &'a mut usize, resp: &'a mut Response, buffers: Buffers, spool: Spool<'a>, of: (&'a Level, &'a Request), buf: Vec<u8>, intake: Intake, came: bool, ended: bool, failed: bool, malformed: bool, unbuffered: bool, why: String }
@@ -5938,13 +5976,13 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
             let rest = Rest { conn: Some(conn), answer, end: 0, length: None, chunked: false, rate: 0, started: start, wait, keep: false, home: None, held: None, trailers: None, slot: None, sizes: Err(level.proxy_buffer_size), coder: None, to: None, store: None, raw: None };
             return Ok((Response { status: 200, proxied: true, http09: true, unbuffered: true, rest: Some(Box::new(rest)), ..Response::default() }, None));
         };
-        if let Some(given) = conn.slot.as_ref().and_then(|slot| slot.lock().unwrap().answered.take()) { break (Cow::Borrowed("HTTP/1.1"), given.fields, end, given.status) }
+        if let Some(given) = conn.slot.as_ref().and_then(|slot| slot.lock().unwrap().answered.take()) { break (Cow::Borrowed("HTTP/1.1"), Some(given.fields), end, given.status) }
         let mut head = std::str::from_utf8(&answer[..end]).map_or_else(|_| Cow::Owned(crate::vars::text(&answer[..end])), Cow::Borrowed);
         let cgi = (level.scgi || level.uwsgi) && status_code(&answer[..end]).is_none();
         if cgi { head = cgi_head(&head, crate::fastcgi::head(&answer[..end]).map_err(|why| invalid(&why))?.map_or(200, |h| h.2)).into() }
         let first = head.split('\n').next().unwrap_or_default().trim_end_matches('\r');
         let status = status_code(head.as_bytes()).unwrap_or_default();
-        if status != 103 { break (head, Vec::new(), end, status) }
+        if status != 103 { break (head, None, end, status) }
         if first.starts_with("HTTP/1.0") { return Err(invalid("upstream sent HTTP/1.0 response with early hints")) }
         let fields = upstream_lines(&head).map(|l| upstream_header(l).ok_or_else(|| invalid(&invalid_header(l)))).collect::<Result<Vec<_>, _>>()?;
         let lines: String = fields.iter().filter(|(n, _)| !hidden(&level.proxy_hide_header, &level.proxy_pass_header, n)).map(|(n, v)| format!("{n}: {v}\r\n")).collect();
@@ -5958,14 +5996,14 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
     let version = head.split(['\r', '\n', ' ']).next().unwrap_or_default();
     let mut resp = Response { status, proxied: true, status_line: (!level.proxy_h2 && status_code(&answer).is_some()).then(|| status_line(&answer)).filter(|l| !usual(l, status)).map(|l| Box::new(l.into())), ..Response::default() };
     const HOP: &[&str] = &["connection", "keep-alive", "transfer-encoding", "content-length"];
-    resp.upstream = if given.is_empty() {
+    resp.upstream = if let Some(given) = given { given.into() } else {
         let mut lines = crate::vars::Head::with_room(head.len());
         for line in upstream_lines(&head) {
             let (name, value) = upstream_header(line).ok_or_else(|| invalid(&invalid_header(line)))?;
             lines.push(name, value);
         }
         lines.into()
-    } else { given.into() };
+    };
     let mut shared = None;
     for (i, (name, value)) in resp.upstream.iter().enumerate() {
         if name.eq_ignore_ascii_case("content-type") { resp.ctype = Some(value.to_string().into()); continue; }
@@ -12480,6 +12518,32 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
                 assert_eq!(*asked, format!("GET /v/{path} HTTP/1.1\r\n{set}Host: u\r\n\r\n"));
             }
         });
+    }
+
+    #[test]
+    fn a_whole_answer_waits_for_a_slow_client_and_ends_with_499_for_one_that_left() {
+        let level = Level::default();
+        for leaves in [false, true] {
+            block_on(async {
+                let (mut to, mut client) = pair().await;
+                let mut filled = 0;
+                while let Ok(n) = to.tcp().unwrap().try_write(&[b'-'; 65536]) { filled += n; }
+                let rest = Rest { conn: Some(Conn::new(pair().await.0, Instant::now())), answer: b"HTTP/1.1 200 OK\r\n\r\nhello".to_vec(), end: 19, length: Some(5), chunked: false, rate: 0, started: Instant::now(), wait: None, keep: false, home: None, held: None, trailers: None, slot: None, sizes: Err(4096), coder: None, to: None, store: None, raw: None };
+                assert!(rest.all_here());
+                let mut resp = Response { status: 200, upstream_bytes: Some(vec![[0; 3]]), ..Response::default() };
+                let passing = pass_whole(&mut to, Box::new(rest), &mut resp, b"head ", Pace::new(0, 0, 0), &level);
+                let reading = async {
+                    tokio::task::yield_now().await;
+                    if leaves { client.shutdown().await.unwrap(); return Vec::new() }
+                    let mut got = Vec::new();
+                    while got.len() < filled + 10 { assert!(client.read_buf(&mut got).await.unwrap() > 0); }
+                    got.split_off(filled)
+                };
+                let (passed, got) = tokio::join!(passing, reading);
+                assert_eq!((passed, &got[..], resp.status), if leaves { ((false, (0, 0)), &b""[..], 499) } else { ((true, (10, 5)), &b"head hello"[..], 200) });
+                assert_eq!(resp.upstream_bytes, Some(vec![[5, 24, 0]]));
+            });
+        }
     }
 
     #[test]
