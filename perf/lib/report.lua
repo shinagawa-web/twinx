@@ -21,6 +21,8 @@ local function uncorrected_p99(latency, summary)
       end
     end
   end
+  held = 0
+  for i = math.min(max, 20000), max do if i >= 20000 then held = held + counts[i] end end
   local total = 0
   for i = 0, max do
     if counts[i] < 0 then return nil end
@@ -41,8 +43,8 @@ done = function(summary, latency, requests)
   io.write(string.format(
     '{"requests":%d,"duration_us":%d,"bytes":%d,"connect_errors":%d,"read_errors":%d,' ..
     '"write_errors":%d,"bad_status":%d,"timeouts":%d,"p50_us":%d,"p90_us":%d,"p99_us":%d,' ..
-    '"p99_uncorrected_us":%s,"max_us":%d}\n',
+    '"p99_uncorrected_us":%s,"max_us":%d,"held":%d}\n',
     summary.requests, summary.duration, summary.bytes, e.connect, e.read, e.write, e.status, e.timeout,
     latency:percentile(50), latency:percentile(90), latency:percentile(99),
-    uncorrected and string.format("%d", uncorrected) or "null", latency.max))
+    uncorrected and string.format("%d", uncorrected) or "null", latency.max, held or -1))
 end

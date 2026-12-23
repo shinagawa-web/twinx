@@ -334,6 +334,19 @@ class Server:
                 pass
         return rss, threads, (user, system)
 
+    def split(self):
+        out = {}
+        for pid in self.pids():
+            try:
+                for line in open(f"/proc/{pid}/status"):
+                    if line.startswith(("RssAnon:", "RssFile:", "RssShmem:", "VmData:")):
+                        k = line.split(":")[0]
+                        out[k] = out.get(k, 0) + int(line.split()[1])
+                out["exe"] = os.stat(f"/proc/{pid}/exe").st_size
+            except (OSError, IndexError, ValueError):
+                pass
+        return out
+
     def worker_ticks(self):
         """The CPU ticks of each worker, by its PID."""
         ticks = {}
@@ -510,6 +523,7 @@ def wrk(port, q, seconds, load_cpu):
         "p50_ms": r["p50_us"] / 1000, "p90_ms": r["p90_us"] / 1000, "p99_ms": r["p99_us"] / 1000,
         "p99_uncorrected_ms": None if uncorrected is None else uncorrected / 1000,
         "max_ms": r["max_us"] / 1000,
+        "held_20ms": r.get("held"),
         "socket_errors": errors, "bad_status": r["bad_status"],
     }
 
@@ -902,6 +916,8 @@ def main():
         time.sleep(0.5)
         for name in list(servers):
             rss, threads, _ = servers[name].usage()
+            state[name]["split"] = servers[name].split()
+            print("SPLIT", q["name"], name, state[name]["split"], flush=True)
             state[name].update(idle_rss_mb=round(rss / 1024, 1), idle_threads=threads,
                                listen_backlog=listen_backlog(PORTS[name]))
         for name in list(servers):
