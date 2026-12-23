@@ -5962,13 +5962,16 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
             Some((None, moved)) => (left(moved.map_or(passed(), |m| m.max(passed())), send), SENDING),
         }
     };
-    let (head, given, end, status) = loop {
-        let end = loop {
+    let (head, given, end, (status, code)) = loop {
+        let (end, code) = loop {
             let buf = &answer[..answer.len().min(level.proxy_buffer_size)];
             let given = conn.slot.as_ref().and_then(|slot| slot.lock().unwrap().answered.as_ref().map(|a| a.length));
-            if let Some(end) = given.filter(|&n| n <= buf.len()) { break Some(end) }
-            if given.is_none() && !(level.scgi || level.uwsgi) && line_end(buf).is_some_and(|at| status_code(&buf[..at]).is_none()) { break None }
-            if let Some(end) = line_end(buf).filter(|_| given.is_none()).and_then(|at| lines_end(buf, at)) { break Some(end); }
+            if let Some(end) = given.filter(|&n| n <= buf.len()) { break (Some(end), None) }
+            if let Some(at) = line_end(buf).filter(|_| given.is_none()) {
+                let code = status_code(&buf[..at]);
+                if code.is_none() && !(level.scgi || level.uwsgi) { break (None, None) }
+                if let Some(end) = lines_end(buf, at) { break (Some(end), code) }
+            }
             if answer.len() >= level.proxy_buffer_size { return Err(invalid("upstream sent too big header")); }
             let room = (level.proxy_buffer_size - answer.len()).min(4096);
             let watched = client.as_deref().filter(|_| watch);
@@ -6006,14 +6009,12 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
             let rest = Rest { conn: Some(conn), answer, end: 0, length: None, chunked: false, rate: 0, started: start, wait, keep: false, home: None, held: None, trailers: None, slot: None, sizes: Err(level.proxy_buffer_size), coder: None, to: None, store: None, raw: None };
             return Ok((Response { status: 200, proxied: true, http09: true, unbuffered: true, rest: Some(Box::new(rest)), ..Response::default() }, None));
         };
-        if let Some(given) = conn.slot.as_ref().and_then(|slot| slot.lock().unwrap().answered.take()) { break (Cow::Borrowed("HTTP/1.1"), Some(given.fields), end, given.status) }
+        if let Some(given) = conn.slot.as_ref().and_then(|slot| slot.lock().unwrap().answered.take()) { break (Cow::Borrowed("HTTP/1.1"), Some(given.fields), end, (given.status, status_code(&answer))) }
         let mut head = std::str::from_utf8(&answer[..end]).map_or_else(|_| Cow::Owned(crate::vars::text(&answer[..end])), Cow::Borrowed);
-        let cgi = (level.scgi || level.uwsgi) && status_code(&answer[..end]).is_none();
-        if cgi { head = cgi_head(&head, crate::fastcgi::head(&answer[..end]).map_err(|why| invalid(&why))?.map_or(200, |h| h.2)).into() }
-        let first = head.split('\n').next().unwrap_or_default().trim_end_matches('\r');
-        let status = status_code(head.as_bytes()).unwrap_or_default();
-        if status != 103 { break (head, None, end, status) }
-        if first.starts_with("HTTP/1.0") { return Err(invalid("upstream sent HTTP/1.0 response with early hints")) }
+        if code.is_none() { head = cgi_head(&head, crate::fastcgi::head(&answer[..end]).map_err(|why| invalid(&why))?.map_or(200, |h| h.2)).into() }
+        let status = code.or_else(|| status_code(head.as_bytes())).unwrap_or_default();
+        if status != 103 { break (head, None, end, (status, code)) }
+        if head.starts_with("HTTP/1.0") { return Err(invalid("upstream sent HTTP/1.0 response with early hints")) }
         let fields = upstream_lines(&head).map(|l| upstream_header(l).ok_or_else(|| invalid(&invalid_header(l)))).collect::<Result<Vec<_>, _>>()?;
         let lines: String = fields.iter().filter(|(n, _)| !hidden(&level.proxy_hide_header, &level.proxy_pass_header, n)).map(|(n, v)| format!("{n}: {v}\r\n")).collect();
         if let Some(c) = client.as_deref_mut().filter(|c| hints && !lines.is_empty() && !matches!(c, Stream::Pipe(Pipe { reader: None, .. }))) {
@@ -6023,8 +6024,8 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
         answer.drain(..end);
     };
     time[1] = Some(crate::clock::since(start).as_millis());
-    let version = head.split(['\r', '\n', ' ']).next().unwrap_or_default();
-    let mut resp = Response { status, proxied: true, status_line: (!level.proxy_h2 && status_code(&answer).is_some()).then(|| status_line(&answer)).filter(|l| !usual(l, status)).map(|l| Box::new(l.into())), ..Response::default() };
+    let version = &head[..head.bytes().position(|b| matches!(b, b'\r' | b'\n' | b' ')).unwrap_or(head.len())];
+    let mut resp = Response { status, proxied: true, status_line: (!level.proxy_h2 && code.is_some()).then(|| status_line(&answer)).filter(|l| !usual(l, status)).map(|l| Box::new(l.into())), ..Response::default() };
     const HOP: &[&str] = &["connection", "keep-alive", "transfer-encoding", "content-length"];
     resp.upstream = if let Some(given) = given { given.into() } else {
         let mut lines = crate::vars::Head::with_room(head.len());
@@ -6083,7 +6084,12 @@ fn hidden(hide: &[String], pass: &[String], name: &str) -> bool {
 }
 
 fn upstream_lines(head: &str) -> impl Iterator<Item = &str> {
-    head.split('\n').skip(1).take_while(|l| !matches!(*l, "" | "\r")).filter(|l| !l.starts_with("HTTP/")).map(|l| l.trim_end_matches('\r'))
+    let mut rest = head;
+    std::iter::from_fn(move || {
+        let (line, after) = rest.split_at(line_end(rest.as_bytes()).unwrap_or(rest.len()));
+        rest = after;
+        (!line.is_empty()).then(|| line.strip_suffix('\n').unwrap_or(line))
+    }).skip(1).take_while(|l| !matches!(*l, "" | "\r")).filter(|l| !l.starts_with("HTTP/")).map(|l| l.trim_end_matches('\r'))
 }
 
 fn cgi_head(head: &str, status: u16) -> String {
@@ -6092,9 +6098,13 @@ fn cgi_head(head: &str, status: u16) -> String {
 }
 
 fn upstream_header(line: &str) -> Option<(&str, &str)> {
-    let (name, value) = line.split_once(':').unwrap_or((line, ""));
-    let invalid = name.is_empty() || name.bytes().any(|c| c <= 0x20 || c == 0x7f) || value.contains(['\0', '\r']);
-    (!invalid).then(|| (name, value.trim_matches(' ')))
+    let named = line.bytes().position(|c| c == b':' || c <= 0x20 || c == 0x7f).unwrap_or(line.len());
+    let (name, value) = line.split_at(named);
+    let mut value = match value.as_bytes() { [] => value, [b':', ..] => &value[1..], _ => return None };
+    if name.is_empty() || value.bytes().fold(false, |bad, c| bad | (c == 0) | (c == b'\r')) { return None }
+    while let Some(rest) = value.strip_prefix(' ') { value = rest; }
+    while let Some(rest) = value.strip_suffix(' ') { value = rest; }
+    Some((name, value))
 }
 
 async fn read_body(s: &mut Stream, after: &[u8], (length, chunked, keep, max): (Option<usize>, bool, bool, usize), rate: u64, wait: Option<Duration>, slot: Option<&crate::h2::Slot>) -> (Vec<u8>, usize, bool, Option<Box<Cut>>, String) {
@@ -8093,6 +8103,9 @@ pub(crate) mod tests {
         for bad in [" Folded: yes", ": a", "X a: 1", "X-A: a\rB: c", "X-A: a\0b", "X\x7f: a"] { assert_eq!(upstream_header(bad), None, "{bad:?}"); }
         assert_eq!(upstream_lines("HTTP/1.1 200\r\nA: b\r\r\nHTTP/1.1 301 x: \0\r\n\r\r\nC\n\r\n").collect::<Vec<_>>(), ["A: b", "", "C"]);
         assert_eq!(upstream_lines("HTTP/1.1 200\nHTTP: b\n\n").collect::<Vec<_>>(), ["HTTP: b"]);
+        assert_eq!(upstream_lines("HTTP/1.1 200\r\nA: \u{e9}\nB").collect::<Vec<_>>(), ["A: \u{e9}", "B"]);
+        assert_eq!(upstream_header("X-\u{e9}:  \u{e9}:  "), Some(("X-\u{e9}", "\u{e9}:")));
+        assert_eq!((upstream_header("A:"), upstream_header("A:   "), upstream_header("")), (Some(("A", "")), Some(("A", "")), None));
     }
 
     #[test]
