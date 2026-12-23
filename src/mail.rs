@@ -1489,7 +1489,7 @@ mod tests {
     async fn smtp_backend(replies: &'static [&'static str]) -> (SocketAddr, tokio::task::JoinHandle<Vec<u8>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let seen = tokio::spawn(async move {
+        let seen = crate::clock::spawn_local(async move {
             let (tcp, _) = listener.accept().await.unwrap();
             let mut io = Io::new(Stream::Tcp(tcp), Duration::from_secs(5));
             let mut seen = Vec::new();
@@ -1505,33 +1505,37 @@ mod tests {
         (addr, seen)
     }
 
-    #[tokio::test]
-    async fn smtp_logs_in_to_the_backend_with_xclient_and_auth_plain() {
-        let mut s = server(Protocol::Smtp, &[], PLAIN, Starttls::Off);
-        (s.smtp_auth, s.send_proxy_protocol) = (true, true);
-        let (addr, seen) = smtp_backend(&["220 ready\r\n", "", "250-hi\r\n250 ok\r\n", "220 xclient ok\r\n", "250 hello\r\n", "235 auth ok\r\n"]).await;
-        let state = Smtp { helo: b"example.com".to_vec(), esmtp: true, ..Smtp::default() };
-        let (_, reply) = smtp_login(Context::new(&s, &client(None), b"u", false), addr, &state, (Some(b"p"), false)).await.unwrap();
-        assert_eq!(reply, b"235 2.0.0 OK\r\n");
-        assert_eq!(String::from_utf8(seen.await.unwrap()).unwrap(),
-            "PROXY TCP4 127.0.0.2 127.0.0.1 5000 8025|EHLO mx.example|XCLIENT ADDR=127.0.0.2 NAME=[UNAVAILABLE]|EHLO example.com|AUTH PLAIN AHUAcA==|");
+    #[test]
+    fn smtp_logs_in_to_the_backend_with_xclient_and_auth_plain() {
+        crate::stream::block_on(async {
+            let mut s = server(Protocol::Smtp, &[], PLAIN, Starttls::Off);
+            (s.smtp_auth, s.send_proxy_protocol) = (true, true);
+            let (addr, seen) = smtp_backend(&["220 ready\r\n", "", "250-hi\r\n250 ok\r\n", "220 xclient ok\r\n", "250 hello\r\n", "235 auth ok\r\n"]).await;
+            let state = Smtp { helo: b"example.com".to_vec(), esmtp: true, ..Smtp::default() };
+            let (_, reply) = smtp_login(Context::new(&s, &client(None), b"u", false), addr, &state, (Some(b"p"), false)).await.unwrap();
+            assert_eq!(reply, b"235 2.0.0 OK\r\n");
+            assert_eq!(String::from_utf8(seen.await.unwrap()).unwrap(),
+                "PROXY TCP4 127.0.0.2 127.0.0.1 5000 8025|EHLO mx.example|XCLIENT ADDR=127.0.0.2 NAME=[UNAVAILABLE]|EHLO example.com|AUTH PLAIN AHUAcA==|");
+        });
     }
 
-    #[tokio::test]
-    async fn smtp_without_auth_sends_the_envelope_and_passes_the_last_reply() {
-        let mut s = server(Protocol::Smtp, &[], NONE, Starttls::Off);
-        (s.xclient, s.pass_error_message) = (false, true);
-        let (addr, seen) = smtp_backend(&["220 ready\r\n", "250 hi\r\n", "250 from ok\r\n", "550 no\r\n"]).await;
-        let state = Smtp { from: b"MAIL FROM:<a@b>".to_vec(), to: b"RCPT TO:<c@d>".to_vec(), ..Smtp::default() };
-        let (_, reply) = smtp_login(Context::new(&s, &client(None), b"", false), addr, &state, (Some(b""), true)).await.unwrap();
-        assert_eq!(reply, b"550 no\r\n");
-        assert_eq!(seen.await.unwrap(), b"HELO mx.example|MAIL FROM:<a@b>|RCPT TO:<c@d>|");
-        let mut auth = server(Protocol::Smtp, &[], EXTERNAL, Starttls::Off);
-        (auth.xclient, auth.smtp_auth) = (false, true);
-        let (addr, seen) = smtp_backend(&["220 ready\r\n", "250 hi\r\n"]).await;
-        assert_eq!(smtp_login(Context::new(&auth, &client(None), b"u", false), addr, &Smtp::default(), (None, false)).await.err(), Some(None));
-        assert_eq!(seen.await.unwrap(), b"HELO mx.example|");
-        let (addr, _) = smtp_backend(&["220 ready\r\n", "500 who\r\n"]).await;
-        assert_eq!(smtp_login(Context::new(&s, &client(None), b"", false), addr, &state, (Some(b""), true)).await.err(), Some(Some(b"500 who\r\n".to_vec())));
+    #[test]
+    fn smtp_without_auth_sends_the_envelope_and_passes_the_last_reply() {
+        crate::stream::block_on(async {
+            let mut s = server(Protocol::Smtp, &[], NONE, Starttls::Off);
+            (s.xclient, s.pass_error_message) = (false, true);
+            let (addr, seen) = smtp_backend(&["220 ready\r\n", "250 hi\r\n", "250 from ok\r\n", "550 no\r\n"]).await;
+            let state = Smtp { from: b"MAIL FROM:<a@b>".to_vec(), to: b"RCPT TO:<c@d>".to_vec(), ..Smtp::default() };
+            let (_, reply) = smtp_login(Context::new(&s, &client(None), b"", false), addr, &state, (Some(b""), true)).await.unwrap();
+            assert_eq!(reply, b"550 no\r\n");
+            assert_eq!(seen.await.unwrap(), b"HELO mx.example|MAIL FROM:<a@b>|RCPT TO:<c@d>|");
+            let mut auth = server(Protocol::Smtp, &[], EXTERNAL, Starttls::Off);
+            (auth.xclient, auth.smtp_auth) = (false, true);
+            let (addr, seen) = smtp_backend(&["220 ready\r\n", "250 hi\r\n"]).await;
+            assert_eq!(smtp_login(Context::new(&auth, &client(None), b"u", false), addr, &Smtp::default(), (None, false)).await.err(), Some(None));
+            assert_eq!(seen.await.unwrap(), b"HELO mx.example|");
+            let (addr, _) = smtp_backend(&["220 ready\r\n", "500 who\r\n"]).await;
+            assert_eq!(smtp_login(Context::new(&s, &client(None), b"", false), addr, &state, (Some(b""), true)).await.err(), Some(Some(b"500 who\r\n".to_vec())));
+        });
     }
 }

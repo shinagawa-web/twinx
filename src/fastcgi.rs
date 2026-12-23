@@ -1,3 +1,13 @@
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll, Waker, ready};
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, ReadBuf};
+
+use crate::upstream::{Addr, Conn, Upstream};
+
 pub const BEGIN_REQUEST: u8 = 1;
 pub const END_REQUEST: u8 = 3;
 pub const PARAMS: u8 = 4;
@@ -86,6 +96,187 @@ fn status(headers: &[(String, String)]) -> Result<u16, String> {
     given.get(..3).filter(|s| s.bytes().all(|c| c.is_ascii_digit())).and_then(|s| s.parse().ok()).ok_or_else(|| format!("upstream sent invalid status \"{given}\""))
 }
 
+type Lost = Option<(Option<i32>, std::io::ErrorKind, Option<Invalid>)>;
+pub type Home = Option<(Arc<Upstream>, Addr, usize)>;
+pub type Log = Option<Box<dyn Fn(&[u8])>>;
+
+const CHUNK: usize = 16384;
+const DIRECT: usize = 4096;
+const BEYOND: usize = 512;
+
+enum Step { Stdout, End, More, Invalid(Invalid) }
+
+struct Reading { conn: Option<Conn>, buf: Vec<u8>, at: usize, left: usize, pad: usize, skip: usize, done: bool, over: Option<Lost>, wait: Duration, sleep: Option<Pin<Box<tokio::time::Sleep>>>, home: Home, stderr: Log, buffers: Option<(usize, usize)>, came: Arc<AtomicU64>, before: usize }
+
+pub struct Stdout(Option<Box<Reading>>);
+
+impl std::fmt::Debug for Stdout {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("Stdout") }
+}
+
+impl Stdout {
+    pub fn new(conn: Conn, buf: Vec<u8>, wait: Duration, (home, stderr): (Home, Log), buffers: Option<(usize, usize)>, (came, before): (Arc<AtomicU64>, usize)) -> Stdout {
+        Stdout(Some(Box::new(Reading { conn: Some(conn), buf, at: 0, left: 0, pad: 0, skip: 0, done: false, over: None, wait, sleep: None, home, stderr, buffers, came, before })))
+    }
+
+    pub fn poll_read(&mut self, cx: &mut Context, out: &mut ReadBuf) -> Poll<std::io::Result<()>> {
+        self.0.as_mut().map_or(Poll::Ready(Ok(())), |r| r.poll_read(cx, out))
+    }
+
+    pub fn settle(&mut self) -> bool {
+        self.0.as_mut().is_none_or(|r| r.poll_end(&mut Context::from_waker(Waker::noop()), false).is_ready())
+    }
+}
+
+impl Drop for Stdout {
+    fn drop(&mut self) {
+        if self.settle() || tokio::runtime::Handle::try_current().is_err() { return }
+        let Some(mut reading) = self.0.take() else { return };
+        crate::clock::spawn_local(async move { std::future::poll_fn(|cx| reading.poll_end(cx, true)).await });
+    }
+}
+
+impl Reading {
+    fn step(&mut self) -> Step {
+        loop {
+            let n = self.skip.min(self.buf.len() - self.at);
+            (self.at, self.skip) = (self.at + n, self.skip - n);
+            if self.skip > 0 { return Step::More }
+            if self.left > 0 { return Step::Stdout }
+            let held = &self.buf[self.at..];
+            let record = match next(held) { Ok(record) => record, Err(why) => return Step::Invalid(why) };
+            if let [_, STDOUT, _, _, high, low, pad, _, ..] = *held {
+                let len = usize::from(u16::from_be_bytes([high, low]));
+                self.at += 8;
+                if self.done || len == 0 { self.skip = len + usize::from(pad); } else { (self.left, self.pad) = (len, usize::from(pad)); }
+                self.done |= len == 0 && self.buffers.is_some() && self.home.is_none();
+                continue
+            }
+            let Some((kind, content, total)) = record else { return Step::More };
+            if kind == STDERR && let Some(log) = &self.stderr { log(&held[content]) }
+            self.at += total;
+            if kind == END_REQUEST { return Step::End }
+        }
+    }
+
+    fn took(&mut self, n: usize) {
+        self.left -= n;
+        if self.left == 0 { self.skip = std::mem::take(&mut self.pad); }
+    }
+
+    fn end(&mut self) {
+        let clean = self.at == self.buf.len();
+        if let (Some(conn), Some((up, addr, tag))) = (self.conn.take(), self.home.take().filter(|_| clean)) { up.put(conn, addr, tag) }
+        self.over = Some(None);
+    }
+
+    fn full(&self) -> bool {
+        let received = self.before + self.came.load(Ordering::Relaxed) as usize;
+        self.buffers.filter(|_| self.home.is_none()).is_none_or(|sizes| received >= filled(received - (self.buf.len() - self.at), sizes))
+    }
+
+    fn refused(&mut self, why: Invalid) -> Option<Invalid> {
+        if !self.done && !self.full() { return Some(why) }
+        self.over = Some((!self.done).then_some((None, std::io::ErrorKind::InvalidData, Some(why))));
+        None
+    }
+
+    fn received(&mut self, cx: &mut Context, read: Poll<std::io::Result<usize>>, invalid: Option<Invalid>, timed: bool) -> Poll<()> {
+        self.over = Some(match read {
+            Poll::Pending => {
+                if !timed { return Poll::Pending }
+                let wait = self.wait;
+                ready!(self.sleep.get_or_insert_with(|| Box::pin(tokio::time::sleep(wait))).as_mut().poll(cx));
+                Some((None, std::io::ErrorKind::TimedOut, None))
+            }
+            Poll::Ready(Ok(0)) if invalid.is_some() => Some((None, std::io::ErrorKind::InvalidData, invalid)),
+            Poll::Ready(Ok(0)) => (self.buffers.is_some() && self.home.is_some()).then_some((None, std::io::ErrorKind::UnexpectedEof, None)),
+            Poll::Ready(Ok(n)) => {
+                self.came.fetch_add(n as u64, Ordering::Relaxed);
+                self.sleep = None;
+                return Poll::Ready(())
+            }
+            Poll::Ready(Err(_)) if self.done => None,
+            Poll::Ready(Err(e)) => Some((e.raw_os_error(), e.kind(), None)),
+        });
+        self.conn = None;
+        Poll::Ready(())
+    }
+
+    fn fill(&mut self, cx: &mut Context, invalid: Option<Invalid>, timed: bool) -> Poll<()> {
+        self.buf.drain(..std::mem::take(&mut self.at));
+        self.buf.reserve(CHUNK);
+        let mut spare = ReadBuf::uninit(&mut self.buf.spare_capacity_mut()[..CHUNK]);
+        let read = self.conn.as_mut().map_or(Poll::Ready(Ok(())), |c| Pin::new(&mut c.stream).poll_read(cx, &mut spare)).map_ok(|()| spare.filled().len());
+        if let Poll::Ready(Ok(n)) = read { unsafe { self.buf.set_len(self.buf.len() + n) } }
+        self.received(cx, read, invalid, timed)
+    }
+
+    fn pass(&mut self, cx: &mut Context, out: &mut ReadBuf) -> Poll<()> {
+        let mut spare = out.take(self.left + BEYOND);
+        let read = self.conn.as_mut().map_or(Poll::Ready(Ok(())), |c| Pin::new(&mut c.stream).poll_read(cx, &mut spare)).map_ok(|()| spare.filled().len());
+        if let Poll::Ready(Ok(n)) = read {
+            let content = n.min(self.left);
+            self.buf.clear();
+            self.at = 0;
+            self.buf.extend_from_slice(&spare.filled()[content..]);
+            unsafe { out.assume_init(content) };
+            out.advance(content);
+            if content > 0 { self.took(content); }
+        }
+        self.received(cx, read, None, true)
+    }
+
+    fn poll_read(&mut self, cx: &mut Context, out: &mut ReadBuf) -> Poll<std::io::Result<()>> {
+        let before = out.filled().len();
+        loop {
+            let some = out.filled().len() > before;
+            if out.remaining() == 0 { return Poll::Ready(Ok(())) }
+            if let Some(lost) = &self.over {
+                return Poll::Ready(match lost.as_ref().filter(|_| !some) {
+                    None => Ok(()),
+                    Some((_, kind, Some(why))) => Err(std::io::Error::new(*kind, why.clone())),
+                    Some((Some(code), ..)) => Err(std::io::Error::from_raw_os_error(*code)),
+                    Some((None, kind, None)) => Err((*kind).into()),
+                })
+            }
+            let invalid = match self.step() {
+                Step::Stdout => {
+                    let held = &self.buf[self.at..];
+                    let n = held.len().min(self.left).min(out.remaining());
+                    if n > 0 {
+                        out.put_slice(&held[..n]);
+                        self.at += n;
+                        self.took(n);
+                        continue
+                    }
+                    if some { return Poll::Ready(Ok(())) }
+                    if self.left.min(out.remaining()) >= DIRECT { ready!(self.pass(cx, out)); continue }
+                    None
+                }
+                Step::End => { self.end(); continue }
+                Step::More => None,
+                Step::Invalid(why) => match self.refused(why) { Some(why) => Some(why), None => continue },
+            };
+            if some { return Poll::Ready(Ok(())) }
+            ready!(self.fill(cx, invalid, true));
+        }
+    }
+
+    fn poll_end(&mut self, cx: &mut Context, timed: bool) -> Poll<()> {
+        while self.over.is_none() {
+            let invalid = match self.step() {
+                Step::Stdout => { (self.conn, self.over) = (None, Some(None)); continue }
+                Step::End => { self.end(); continue }
+                Step::More => None,
+                Step::Invalid(why) => match self.refused(why) { Some(why) => Some(why), None => continue },
+            };
+            ready!(self.fill(cx, invalid, timed));
+        }
+        Poll::Ready(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,5 +334,95 @@ mod tests {
         for (lines, shown) in [("Status: abc\r\n", "abc"), ("Status: abc\r\nLocation: /x\r\n", "abc"), ("Status: 40\r\n", "40"), ("Status: +40\r\n", "+40"), ("Status: 4x4\n", "4x4"), ("Status:\r\n", "")] {
             assert_eq!(head(format!("{lines}\r\nbody").as_bytes()), Err(format!("upstream sent invalid status \"{shown}\"")), "{lines:?}");
         }
+    }
+
+    use std::time::Instant;
+    use crate::stream::{Stream, read_more};
+
+    type Said = Arc<std::sync::Mutex<Vec<String>>>;
+
+    fn stdout(from: tokio::io::DuplexStream, buf: &[u8], buffers: Option<(usize, usize)>, home: Home) -> (Stream, Said) {
+        let (said, came) = (Said::default(), Arc::new(AtomicU64::new(buf.len() as u64)));
+        let log = { let said = said.clone(); Box::new(move |s: &[u8]| said.lock().unwrap().push(String::from_utf8_lossy(s).into_owned())) };
+        (Stream::Fastcgi(Stdout::new(Conn::new(Stream::Pipe(from.into()), Instant::now()), buf.to_vec(), Duration::from_millis(50), (home, Some(log)), buffers, (came, 0))), said)
+    }
+
+    async fn all(s: &mut Stream, max: usize) -> (Vec<u8>, Option<std::io::Error>) {
+        let mut got = Vec::new();
+        loop { match read_more(s, &mut got, max).await { Ok(0) => return (got, None), Ok(_) => {} Err(e) => return (got, Some(e)) } }
+    }
+
+    fn records(parts: &[(u8, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (kind, content) in parts { record(*kind, content, &mut out); }
+        out
+    }
+
+    #[test]
+    fn stdout_is_the_same_wherever_its_records_are_split() {
+        let sent = records(&[(STDOUT, b"ab"), (STDERR, b"e"), (STDOUT, b"cde"), (STDERR, b"f"), (STDOUT, b""), (END_REQUEST, &[0; 8]), (STDOUT, b"late")]);
+        crate::stream::block_on(async {
+            for at in 0..sent.len() {
+                let (mut upstream, from) = tokio::io::duplex(1024);
+                let (first, rest) = sent[at / 2..].split_at(at - at / 2);
+                let (mut s, said) = stdout(from, &sent[..at / 2], Some((4096, 4096)), None);
+                let send = async { for part in [first, rest] { tokio::io::AsyncWriteExt::write_all(&mut upstream, part).await.unwrap(); tokio::task::yield_now().await; } };
+                let ((got, error), ()) = tokio::join!(all(&mut s, 2), send);
+                assert_eq!((got.as_slice(), error.is_none()), (&b"abcde"[..], true), "{at}");
+                assert_eq!(*said.lock().unwrap(), ["e", "f"], "{at}");
+            }
+        });
+    }
+
+    #[test]
+    fn long_stdout_goes_straight_to_its_reader() {
+        let body: Vec<u8> = (0..150_000u32).map(|i| (i % 251) as u8).collect();
+        let mut sent = Vec::new();
+        for piece in body.chunks(65_001) { record(STDOUT, piece, &mut sent); }
+        record(END_REQUEST, &[0; 8], &mut sent);
+        crate::stream::block_on(async {
+            for (pipe, max) in [(1 << 20, 65536), (5000, 65536), (30_000, 9000), (1 << 20, 100)] {
+                let (mut upstream, from) = tokio::io::duplex(pipe);
+                let (mut s, _) = stdout(from, &[], None, None);
+                let ((got, error), sent) = tokio::join!(all(&mut s, max), tokio::io::AsyncWriteExt::write_all(&mut upstream, &sent));
+                assert!(got == body && error.is_none() && sent.is_ok(), "{pipe} {max}");
+            }
+        });
+    }
+
+    #[test]
+    fn stdout_that_stops_early_tells_why() {
+        let bad = [records(&[(STDOUT, b"ab")]), b"HTTP".to_vec()].concat();
+        crate::stream::block_on(async {
+            for (sent, buffers, closed, want) in [
+                (records(&[(STDOUT, b"ab")]), None, true, None),
+                (records(&[(STDOUT, b"ab")]), None, false, Some(std::io::ErrorKind::TimedOut)),
+                (bad.clone(), None, false, Some(std::io::ErrorKind::InvalidData)),
+                (bad.clone(), Some((4096, 4096)), true, Some(std::io::ErrorKind::InvalidData)),
+                (bad, Some((4096, 4096)), false, Some(std::io::ErrorKind::TimedOut)),
+            ] {
+                let (mut upstream, from) = tokio::io::duplex(1024);
+                tokio::io::AsyncWriteExt::write_all(&mut upstream, &sent).await.unwrap();
+                let open = (!closed).then_some(upstream);
+                let (got, error) = all(&mut stdout(from, &[], buffers, None).0, 100).await;
+                assert_eq!((got.as_slice(), error.map(|e| e.kind())), (&b"ab"[..], want));
+                drop(open);
+            }
+        });
+    }
+
+    #[test]
+    fn what_follows_the_body_is_still_read_when_its_reader_has_gone() {
+        crate::stream::block_on(async {
+            for late in [false, true] {
+                let (mut upstream, from) = tokio::io::duplex(1024);
+                let (mut s, said) = stdout(from, &records(&[(STDOUT, b"ab")]), None, None);
+                assert_eq!(read_more(&mut s, &mut Vec::new(), 2).await.unwrap(), 2);
+                let rest = records(&[(STDERR, b"e"), (END_REQUEST, &[0; 8])]);
+                if late { drop(s); tokio::io::AsyncWriteExt::write_all(&mut upstream, &rest).await.unwrap(); tokio::time::sleep(Duration::from_millis(5)).await; }
+                else { tokio::io::AsyncWriteExt::write_all(&mut upstream, &rest).await.unwrap(); drop(s); }
+                assert_eq!(*said.lock().unwrap(), ["e"], "{late}");
+            }
+        });
     }
 }

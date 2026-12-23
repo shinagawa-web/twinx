@@ -13,12 +13,13 @@ pub enum Stream {
     Server(Box<tokio_rustls::server::TlsStream<TcpStream>>, Option<usize>),
     Client(Box<tokio_rustls::client::TlsStream<TcpStream>>),
     Pipe(Pipe),
+    Fastcgi(crate::fastcgi::Stdout),
     #[allow(dead_code)]
     Ktls(Box<crate::ktls::Ktls>),
 }
 
 #[derive(Debug)]
-pub struct Pipe { pub end: tokio::io::DuplexStream, pub reader: Option<Box<Reader>>, pub failed: Option<Failed> }
+pub struct Pipe { pub end: tokio::io::DuplexStream, pub reader: Option<Box<Reader>> }
 
 #[derive(Debug)]
 pub struct Reader { pub gone: tokio::sync::watch::Receiver<()>, pub handing: Option<Handing> }
@@ -26,28 +27,13 @@ pub struct Reader { pub gone: tokio::sync::watch::Receiver<()>, pub handing: Opt
 #[derive(Debug)]
 pub struct Handing { pub to: tokio::sync::oneshot::Sender<crate::h2::Answered>, pub head: Option<(crate::h2::Answered, usize)> }
 
-pub type Failed = std::sync::Arc<std::sync::OnceLock<(Option<i32>, std::io::ErrorKind, Option<crate::fastcgi::Invalid>)>>;
-
 impl From<tokio::io::DuplexStream> for Pipe {
     fn from(end: tokio::io::DuplexStream) -> Pipe {
-        Pipe { end, reader: None, failed: None }
+        Pipe { end, reader: None }
     }
 }
 
 impl Pipe {
-    fn poll_read(&mut self, cx: &mut Context, buf: &mut ReadBuf) -> Poll<std::io::Result<()>> {
-        let before = buf.filled().len();
-        match Pin::new(&mut self.end).poll_read(cx, buf) {
-            Poll::Ready(Ok(())) if buf.filled().len() == before && buf.remaining() > 0 => match self.failed.as_ref().and_then(|f| f.get()) {
-                Some((_, kind, Some(why))) => Poll::Ready(Err(std::io::Error::new(*kind, why.clone()))),
-                Some((Some(code), ..)) => Poll::Ready(Err(std::io::Error::from_raw_os_error(*code))),
-                Some((None, kind, None)) => Poll::Ready(Err((*kind).into())),
-                None => Poll::Ready(Ok(())),
-            },
-            read => read,
-        }
-    }
-
     fn poll_hand(&mut self, cx: &mut Context, bufs: &[IoSlice]) -> Option<Poll<std::io::Result<usize>>> {
         let left = &mut self.reader.as_mut()?.handing.as_mut()?.head.as_mut()?.1;
         let mut rest = [IoSlice::new(&[]); 8];
@@ -73,12 +59,12 @@ impl Stream {
     }
 
     pub fn tcp(&self) -> Option<&TcpStream> {
-        match self { Stream::Tcp(s) => Some(s), Stream::Server(s, _) => Some(s.get_ref().0), Stream::Client(s) => Some(s.get_ref().0), Stream::Ktls(s) => Some(s.tcp()), Stream::Pipe(_) => None }
+        match self { Stream::Tcp(s) => Some(s), Stream::Server(s, _) => Some(s.get_ref().0), Stream::Client(s) => Some(s.get_ref().0), Stream::Ktls(s) => Some(s.tcp()), Stream::Pipe(_) | Stream::Fastcgi(_) => None }
     }
 
     pub fn drained(&mut self) -> bool {
         let state = match self {
-            Stream::Tcp(_) | Stream::Pipe(_) => return true,
+            Stream::Tcp(_) | Stream::Pipe(_) | Stream::Fastcgi(_) => return true,
             Stream::Ktls(s) => return s.drained(),
             Stream::Server(s, _) => s.get_mut().1.process_new_packets(),
             Stream::Client(s) => s.get_mut().1.process_new_packets(),
@@ -102,15 +88,15 @@ impl Stream {
 
 macro_rules! each {
     ($self:ident, $s:ident => $e:expr) => {
-        match $self.get_mut() { Stream::Tcp($s) => $e, Stream::Server($s, _) => $e, Stream::Client($s) => $e, Stream::Ktls($s) => $e, Stream::Pipe(Pipe { end: $s, .. }) => $e }
+        match $self.get_mut() { Stream::Tcp($s) => $e, Stream::Server($s, _) => $e, Stream::Client($s) => $e, Stream::Ktls($s) => $e, Stream::Pipe(Pipe { end: $s, .. }) => $e, Stream::Fastcgi(_) => Poll::Ready(Err(std::io::ErrorKind::Unsupported.into())) }
     };
 }
 
 impl AsyncRead for Stream {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context, buf: &mut ReadBuf) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        let read = match this { Stream::Tcp(s) => Pin::new(s).poll_read(cx, buf), Stream::Server(s, _) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Client(s) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Ktls(s) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Pipe(s) => s.poll_read(cx, buf) };
-        let wants = match this { Stream::Tcp(_) | Stream::Pipe(_) | Stream::Ktls(_) => false, Stream::Server(s, _) => s.get_ref().1.wants_write(), Stream::Client(s) => s.get_ref().1.wants_write() };
+        let read = match this { Stream::Tcp(s) => Pin::new(s).poll_read(cx, buf), Stream::Server(s, _) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Client(s) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Ktls(s) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Pipe(s) => Pin::new(&mut s.end).poll_read(cx, buf), Stream::Fastcgi(s) => s.poll_read(cx, buf) };
+        let wants = match this { Stream::Tcp(_) | Stream::Pipe(_) | Stream::Fastcgi(_) | Stream::Ktls(_) => false, Stream::Server(s, _) => s.get_ref().1.wants_write(), Stream::Client(s) => s.get_ref().1.wants_write() };
         if wants { let _ = Pin::new(&mut *this).poll_flush(cx); }
         match read {
             Poll::Ready(Err(e)) if matches!(this, Stream::Client(_)) && e.kind() == std::io::ErrorKind::UnexpectedEof => Poll::Ready(Ok(())),
@@ -133,7 +119,7 @@ impl AsyncWrite for Stream {
     }
 
     fn is_write_vectored(&self) -> bool {
-        match self { Stream::Tcp(s) => s.is_write_vectored(), Stream::Server(s, most) => most.is_none() && s.is_write_vectored(), Stream::Client(s) => s.is_write_vectored(), Stream::Ktls(s) => s.is_write_vectored(), Stream::Pipe(s) => s.end.is_write_vectored() }
+        match self { Stream::Tcp(s) => s.is_write_vectored(), Stream::Server(s, most) => most.is_none() && s.is_write_vectored(), Stream::Client(s) => s.is_write_vectored(), Stream::Ktls(s) => s.is_write_vectored(), Stream::Pipe(s) => s.end.is_write_vectored(), Stream::Fastcgi(_) => false }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context) -> Poll<std::io::Result<()>> {

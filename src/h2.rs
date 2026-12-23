@@ -1389,7 +1389,7 @@ pub(crate) async fn exchange(config: Arc<Config>, request: (Asked, Encode), body
 async fn exchanging(config: Arc<Config>, (request, encode): (Asked, Encode), (body, taken): (Option<UnboundedReceiver<Vec<u8>>>, impl Fn()), (listen, local, peer, ssl): Addrs, mut origin: Origin, tell: impl Fn(Part), mut sent: watch::Receiver<usize>) {
     let ((ours, end), (reads, reader)) = (tokio::io::duplex(WAITING + 16384), watch::channel(()));
     let (hands, handed) = tokio::sync::oneshot::channel();
-    let theirs = Stream::Pipe(Pipe { end, reader: Some(Box::new(crate::stream::Reader { gone: reader, handing: Some(crate::stream::Handing { to: hands, head: None }) })), failed: None });
+    let theirs = Stream::Pipe(Pipe { end, reader: Some(Box::new(crate::stream::Reader { gone: reader, handing: Some(crate::stream::Handing { to: hands, head: None }) })) });
     let (text, bodiless) = match request {
         Asked::Text(text) => { let head = text.starts_with(b"HEAD "); (Some(text), head) }
         Asked::Fields(fields) => { let head = fields.line.starts_with("HEAD "); origin.fields = Some(fields); (None, head) }
@@ -2294,7 +2294,7 @@ mod tests {
                 ours.write_all(&request).await.unwrap();
                 ours.shutdown().await.unwrap();
                 let (_reads, reader) = watch::channel(());
-                let pipe = Stream::Pipe(Pipe { end, reader: Some(Box::new(crate::stream::Reader { gone: reader, handing: None })), failed: None });
+                let pipe = Stream::Pipe(Pipe { end, reader: Some(Box::new(crate::stream::Reader { gone: reader, handing: None })) });
                 Box::pin(crate::http::connection(&config, pipe, addrs.clone(), Busy::new(), Some(Box::new(origin())), Vec::new())).await;
                 let mut reply = Reply { buf: Vec::new(), bodiless: name.starts_with("HEAD "), comes: None, encode: shown };
                 ours.read_to_end(&mut reply.buf).await.unwrap();
@@ -2327,7 +2327,7 @@ mod tests {
             let mut text = Vec::new();
             head.text(&mut text);
             assert_eq!((text.as_slice(), head.length()), (&b"X-A: bc\r\n\r\n"[..], text.len()));
-            let mut pipe = Stream::Pipe(Pipe { end, reader: Some(Box::new(crate::stream::Reader { gone: watch::channel(()).1, handing: Some(crate::stream::Handing { to, head: Some((head, 10)) }) })), failed: None });
+            let mut pipe = Stream::Pipe(Pipe { end, reader: Some(Box::new(crate::stream::Reader { gone: watch::channel(()).1, handing: Some(crate::stream::Handing { to, head: Some((head, 10)) }) })) });
             assert_eq!(pipe.write(&[0; 4]).await.unwrap(), 4);
             assert!(handed.try_recv().is_err());
             let parts = [&[0; 6][..], b"abcde", b"fghij"].map(std::io::IoSlice::new);
