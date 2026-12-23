@@ -583,12 +583,45 @@ fn lines_end(buf: &[u8], mut at: usize) -> Option<usize> {
     }
 }
 
-fn status_line(answer: &[u8]) -> Box<[u8]> {
+fn status_line(answer: &[u8]) -> &[u8] {
     let line = &answer[..line_end(answer).unwrap_or(answer.len())];
     let line = line.strip_suffix(b"\n").unwrap_or(line);
     let line = line.strip_suffix(b"\r").unwrap_or(line);
     let after = line.get("HTTP/1.x".len()..).unwrap_or_default();
-    after[after.iter().take_while(|&&b| b == b' ').count()..].into()
+    &after[after.iter().take_while(|&&b| b == b' ').count()..]
+}
+
+fn usual(line: &[u8], status: u16) -> bool {
+    line.strip_prefix(decimal(&mut [0; 20], status.into()).as_bytes()).and_then(|l| l.strip_prefix(b" ")) == Some(reason(status).as_bytes())
+}
+
+type Tries = (String, String, Vec<[Option<u128>; 3]>, Vec<[u64; 3]>);
+
+thread_local! {
+    static TRIES: RefCell<Vec<Tries>> = const { RefCell::new(Vec::new()) };
+    static ASKED: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn no_tries() -> Tries {
+    TRIES.with_borrow_mut(Vec::pop).unwrap_or_else(|| (String::new(), String::new(), Vec::with_capacity(1), Vec::with_capacity(1)))
+}
+
+fn recycle_tries((addrs, statuses, times, bytes): (Option<String>, Option<String>, Option<Vec<[Option<u128>; 3]>>, Option<Vec<[u64; 3]>>)) {
+    let (Some(mut addrs), Some(mut statuses), Some(mut times), Some(mut bytes)) = (addrs, statuses, times, bytes) else { return };
+    if addrs.capacity() > 128 || statuses.capacity() > 128 || times.capacity() > 4 || bytes.capacity() > 4 { return }
+    (addrs.clear(), statuses.clear(), times.clear(), bytes.clear());
+    TRIES.with_borrow_mut(|spare| if spare.len() < 32 { spare.push((addrs, statuses, times, bytes)) });
+}
+
+fn asking(room: usize) -> String {
+    let mut req = String::from_utf8(ASKED.with_borrow_mut(Vec::pop).unwrap_or_default()).unwrap_or_default();
+    req.reserve_exact(room);
+    req
+}
+
+fn recycle_asked(mut req: Vec<u8>) {
+    req.clear();
+    ASKED.with_borrow_mut(|spare| if (1..=1024).contains(&req.capacity()) && spare.len() < 32 { spare.push(req) });
 }
 
 fn status_code(answer: &[u8]) -> Option<u16> {
@@ -638,7 +671,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
     let ((connected, mut requests), mut idle) = (origin.as_ref().map_or((crate::clock::tick_instant(), 0), |o| (o.connected, o.number - 1)), None);
     let mut min_idle = Duration::ZERO;
     let (mut piped, mut nodelay, mut spare, mut lines) = (false, nodelay_settled(config, listen, ssl.is_some()), None, None::<crate::vars::Headers>);
-    let mut timer = crate::stream::Timer::default();
+    let (mut timer, mut scan) = (crate::stream::Timer::default(), Box::<Scan>::default());
     let to_https = ssl.is_none() && !matches!(stream, Stream::Pipe(_)) && config.servers.iter().any(|s| s.ssl.contains(&listen));
     if ssl.as_ref().is_some_and(|s| s.alpn == "h2") && !matches!(stream, Stream::Pipe(_)) {
         return Box::pin(crate::h2::serve(config.clone(), stream, buf, (listen, local, peer, ssl), fresh.take())).await;
@@ -660,7 +693,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
             found
         };
         let mut timed_out = None;
-        let mut scan = Box::<Scan>::default();
+        *scan = Scan::default();
         if let Some(o) = &mut origin && let Some(f) = &o.fields {
             match spare_room(f, default.level.header_buffer, buffers) {
                 Some(room) => {
@@ -741,7 +774,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
             uri: String::new(),
             target: String::new(),
             line: String::new(),
-            headers: lines.take().unwrap_or_default(),
+            headers: lines.take().unwrap_or_default().roomy(),
             host: None,
             server_name: default.name.clone(),
             peer: Cell::new(peer.0),
@@ -918,7 +951,7 @@ struct Scan {
     start: usize,
     cap: usize,
     used: usize,
-    host: Option<String>,
+    host: Option<(usize, usize)>,
     line: usize,
     searched: usize,
 }
@@ -935,13 +968,14 @@ fn overflow(head: &[u8], first: usize, scan: &mut Scan, buffers: impl Fn(Option<
             let text = &head[*line..end];
             if let Some(colon) = text.iter().position(|&c| c == b':').filter(|_| *line > 0) {
                 if text[..colon].eq_ignore_ascii_case(b"host") {
-                    *host = valid_host(String::from_utf8_lossy(&text[colon + 1..]).trim_matches([' ', '\t', '\r', '\n']));
+                    *host = Some((*line + colon + 1, end));
                 }
             }
             *line = end;
             continue;
         }
-        let (number, size) = buffers(host.as_deref());
+        let named = host.and_then(|(from, to)| valid_host(String::from_utf8_lossy(&head[from..to]).trim_matches([' ', '\t', '\r', '\n'])));
+        let (number, size) = buffers(named.as_deref());
         if *start + *cap - *line >= size || *used >= number { return Err((if *line == 0 { 414 } else { 494 }, *line)); }
         (*start, *cap, *used) = (*line, size, *used + 1);
     }
@@ -3409,11 +3443,11 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     let keepalive = parsed.is_ok() && keepalive(r) && keeps_alive(r, level) && !shutting() && ![400, 413, 414, 500, 501].contains(&status) && (chunked || !unknown) && !upgraded;
     let mut out = buffer();
     if !silent && !http09(r.line.as_bytes()) && !resp.http09 {
-        let line = resp.status_line.as_deref().map(|l| &**l).filter(|line| line.starts_with(format!("{status:03}").as_bytes()));
+        let line = resp.status_line.as_deref().map(|l| &**l).filter(|line| line.starts_with(&[100, 10, 1].map(|d| b'0' + (status / d % 10) as u8)));
         let handing = stream.handing().filter(|_| line.is_none_or(|l| l.get(3).is_none_or(|&c| c == b' ') && !l.contains(&b'\n')));
         let mut fields = handing.is_some().then(|| crate::h2::Answered::new(status));
         match line {
-            Some(line) => out.extend_from_slice(&[b"HTTP/1.1 ", line, b"\r\n"].concat()),
+            Some(line) => [b"HTTP/1.1 ", line, b"\r\n"].iter().for_each(|p| out.extend_from_slice(p)),
             None => [b"HTTP/1.1 ", decimal(&mut [0; 20], status as u64).as_bytes(), b" ", reason(status).as_bytes(), b"\r\n"].iter().for_each(|p| out.extend_from_slice(p)),
         }
         let mut add = |name: &str, value: &[&str]| match &mut fields {
@@ -3518,7 +3552,8 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         let connection = (!multiplexed(&r.line)).then_some(if resp.status == 101 { "upgrade" } else if keepalive { "keep-alive" } else { "close" });
         let sent = Sent { status, bytes, body, complete: written && !cut && !silent && !headed, connection, ..so_far(*resp, trailers) };
         level.access_log.iter().for_each(|log| log.write(level, r, &sent));
-    }
+        recycle_tries((sent.upstream_addr, sent.upstream_status, sent.upstream_time, sent.upstream_bytes));
+    } else { recycle_tries((resp.upstream_addr, resp.upstream_status, resp.upstream_time, resp.upstream_bytes)); }
     if status == 444 || !written && !cut { r.shared.timedout.set(true); }
     r.shared.reset_timedout.set(level.reset_timedout_connection);
     recycle(out);
@@ -4923,12 +4958,13 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let secured = (ssl != p.ssl).then(|| Box::new(Proxy { ssl, ..p.clone() }));
     let p = secured.as_deref().unwrap_or(p);
     let (host, mut uri, up) = match &p.url {
-        None => (host, uri, p.upstream.now()),
+        None => (host, uri, p.upstream.renewed()),
         Some(_) => match Box::pin(resolved(&host, uri, p, level)).await {
-            Ok(t) => t,
+            Ok((host, uri, up)) => (host, uri, Some(up)),
             Err(status) => return special(status),
         },
     };
+    let up = up.as_ref().unwrap_or(&p.upstream);
     let get = matches!(r.method.as_str(), "GET" | "HEAD") || r.method == "POST" && level.proxy_cache_post;
     let Ok(cache) = cache_zone(level.proxy_cache.as_ref().filter(|_| get), level, r) else { return special(500) };
     let mut sent = Sent { proxy_host: Some(host), ..Sent::default() };
@@ -5010,8 +5046,13 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
             params.scgi(r, &sent, if pass_body { length.unwrap_or(0) } else { 0 }, body.len())
         }
     } else {
-        let mut set: Vec<(&str, Cow<str>)> = level.proxy_set_header.iter().map(|(n, v, _)| (n.as_str(), v.value(r, &sent))).collect();
-        if te_trailers(level, r) { set.push(("TE", "trailers".into())); }
+        let lines = level.proxy_set_header.iter().map(|(n, v, _)| (n.as_str(), v.value(r, &sent))).chain(te_trailers(level, r).then(|| ("TE", "trailers".into())));
+        let (mut few, mut many): ([(&str, Cow<str>); 8], Vec<_>) = Default::default();
+        let set = if level.proxy_set_header.len() < few.len() {
+            let mut count = 0;
+            for (to, line) in few.iter_mut().zip(lines) { (*to, count) = (line, count + 1); }
+            &few[..count]
+        } else { many.extend(lines); &many[..] };
         let is_set = |name: &str| set.iter().any(|(n, _)| n.eq_ignore_ascii_case(name));
         sending.authority = !is_set("host");
         let method = level.proxy_method.as_ref().map_or_else(|| Cow::Borrowed(if cache.is_some() && level.proxy_cache_convert_head && r.method == "HEAD" { "GET" } else { &r.method }), |m| m.value(r, &sent));
@@ -5038,7 +5079,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
             if let Some(what) = asked.long { return too_long(what) }
             Vec::with_capacity(body.len())
         } else {
-            let mut req = String::with_capacity(room);
+            let mut req = asking(room);
             req.extend([&*method, " ", uri.as_str(), if level.proxy_http_11 { " HTTP/1.1\r\n" } else { " HTTP/1.0\r\n" }]);
             fields(&mut |n, v| req.extend([n, ": ", v, "\r\n"]));
             req.push_str("\r\n");
@@ -5051,14 +5092,14 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     if let Some((n, _)) = file.as_ref().filter(|f| chunked && f.0 > 0) { req.extend_from_slice(format!("{n:x}\r\n").as_bytes()); }
     let bind = level.proxy_bind.as_ref().map(|(a, t)| (a.render(r, &Sent::default()), *t)).filter(|(a, _)| !a.is_empty());
     let Some(bind) = bind.map(|(a, t)| crate::conf::local_addr(&a).map(|a| (a, t))).map_or(Some(None), |b| b.map(Some)) else { return special(500) };
-    let rate = |resp: &Response| crate::conf::size(&level.proxy_limit_rate.fixed().map_or_else(|| Cow::Owned(level.proxy_limit_rate.render(r, &Sent { upstream: resp.upstream.clone(), ..Sent::default() })), Cow::Borrowed)).unwrap_or(0);
+    let rate = |resp: &Response| if level.proxy_limit_rate.0.is_empty() { 0 } else { crate::conf::size(&level.proxy_limit_rate.fixed().map_or_else(|| Cow::Owned(level.proxy_limit_rate.render(r, &Sent { upstream: resp.upstream.clone(), ..Sent::default() })), Cow::Borrowed)).unwrap_or(0) };
     let (mut few, mut many) = ([false; 16], Vec::new());
     let tried = match few.get_mut(..up.peers.len()) {
         Some(tried) => tried,
         None => { many.resize(up.peers.len(), false); &mut many[..] }
     };
-    let (mut addrs, mut times, mut bytes) = (String::new(), Vec::with_capacity(1), Vec::with_capacity(1));
-    let (mut statuses, limit, first, mut failed) = (String::new(), level.proxy_next_upstream_tries, crate::clock::tick_instant(), "error");
+    let (mut addrs, mut statuses, mut times, mut bytes) = no_tries();
+    let (limit, first, mut failed) = (level.proxy_next_upstream_tries, crate::clock::tick_instant(), "error");
     let (mut tries, next) = (if limit > 0 { up.tries().min(limit) } else { up.tries() }, |cond: &str| level.proxy_next_upstream.iter().any(|c| c == cond));
     let next_status = |status: u16| level.proxy_next_upstream.iter().any(|c| c.strip_prefix("http_").is_some_and(|c| c.parse() == Ok(status)));
     let resend = !(pass_body && unread.is_some()) && (!matches!(r.method.as_str(), "POST" | "LOCK" | "PATCH") || next("non_idempotent"));
@@ -5185,6 +5226,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         }
         if !again || tries == 0 { break answer }
     };
+    recycle_asked(req);
     if let (Some(zone), Some(a), Some(e)) = (cache, answer.as_ref().filter(|a| a.status == 304 && !a.generated), stale.as_ref().filter(|_| revalidate)) {
         noted("REVALIDATED");
         let now = crate::clock::seconds();
@@ -5420,8 +5462,8 @@ impl<'a> From<&'a PlainPass> for Pass<'a> {
 
 pub fn upstream_uri(p: Pass<'_>, r: &Request, prefix: &str) -> Result<(String, String, bool), String> {
     let Some(url) = p.url else {
-        let rest = escape_uri(r.uri.get(prefix.len()..).unwrap_or_default());
-        return Ok((p.host.to_string(), p.uri.map_or_else(|| passed(r), |u| format!("{u}{rest}{}", args(r))), p.ssl));
+        let rest = || escape_uri(r.uri.get(prefix.len()..).unwrap_or_default());
+        return Ok((p.host.to_string(), p.uri.map_or_else(|| passed(r), |u| format!("{u}{}{}", rest(), args(r))), p.ssl));
     };
     let url = url.render(r, &Sent::default());
     let schemes: &[(&str, bool)] = if p.grpc { &[("grpc://", false), ("grpcs://", true), ("", false)] } else { &[("http://", false), ("https://", true)] };
@@ -5669,7 +5711,7 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
     };
     time[1] = Some(crate::clock::since(start).as_millis());
     let version = head.split(['\r', '\n', ' ']).next().unwrap_or_default();
-    let mut resp = Response { status, proxied: true, status_line: (!level.proxy_h2 && status_code(&answer).is_some()).then(|| Box::new(status_line(&answer))), ..Response::default() };
+    let mut resp = Response { status, proxied: true, status_line: (!level.proxy_h2 && status_code(&answer).is_some()).then(|| status_line(&answer)).filter(|l| !usual(l, status)).map(|l| Box::new(l.into())), ..Response::default() };
     const HOP: &[&str] = &["connection", "keep-alive", "transfer-encoding", "content-length"];
     resp.upstream = if given.is_empty() {
         let mut lines = crate::vars::Head::with_room(head.len());
@@ -5679,13 +5721,18 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
         }
         lines.into()
     } else { given.into() };
-    let shared = Rc::new(resp.upstream.clone());
-    resp.headers.reserve(shared.len());
-    for (i, (name, value)) in shared.iter().enumerate() {
+    let mut shared = None;
+    for (i, (name, value)) in resp.upstream.iter().enumerate() {
         if name.eq_ignore_ascii_case("content-type") { resp.ctype = Some(value.to_string().into()); continue; }
         if level.proxy_cache.is_none() && hidden(&[], &level.proxy_pass_header, name) { continue; }
         let again = ["expires", "etag", "last-modified"].iter().any(|h| name.eq_ignore_ascii_case(h)) && resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case(name));
-        if !again && !HOP.iter().any(|h| name.eq_ignore_ascii_case(h)) { resp.headers.push(Text::line(&shared, i)); }
+        if !again && !HOP.iter().any(|h| name.eq_ignore_ascii_case(h)) {
+            let shared = shared.get_or_insert_with(|| {
+                resp.headers.reserve(resp.upstream.len() - i);
+                Rc::new(resp.upstream.clone())
+            });
+            resp.headers.push(Text::line(shared, i));
+        }
     }
     if status == 101 && upgrade { return Ok((Response { body: answer[end..].to_vec(), tunnel: Some(Box::new((conn.stream, String::new(), start))), ..resp }, None)); }
     let values = |name: &'static str| resp.upstream.iter().filter(move |h| h.0.eq_ignore_ascii_case(name)).map(|h| h.1);
@@ -12054,6 +12101,39 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert!(sent[2].contains("Content-Length: 3\r\n") && sent[2].ends_with("\r\n\r\n"), "{sent:?}");
         assert!(sent[0].contains("Content-Length: 3\r\n") && sent[0].ends_with("\r\n\r\nb=1"), "{sent:?}");
         assert!(sent[1].contains("Content-Length: 7\r\n") && !sent[1].contains("Content-Length: 3") && sent[1].ends_with("\r\n\r\nxyz"), "{sent:?}");
+    }
+
+    #[test]
+    fn requests_of_one_connection_share_nothing_but_their_buffers() {
+        let _busy = serving_on();
+        let lines = ["200 OK", "200 Fine", "404 Not Found", "299 ", "299 Odd", "200 OK"];
+        block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let asked = thread::spawn(move || {
+                let ((mut s, _), mut b) = (listener.accept().unwrap(), [0; 4096]);
+                lines.map(|line| {
+                    let n = s.read(&mut b).unwrap();
+                    s.write_all(format!("HTTP/1.1 {line}\r\nX-A: {line}\r\nContent-Length: 5\r\n\r\nhello").as_bytes()).unwrap();
+                    String::from_utf8_lossy(&b[..n]).into_owned()
+                })
+            });
+            let set: String = (0..9).map(|i| format!("proxy_set_header X-{i} $request_uri-{i};")).collect();
+            let (mut c, _task) = served_by(&format!("upstream u {{ server {addr}; keepalive 2; }} server {{ location / {{ proxy_pass http://u/v/; proxy_http_version 1.1; proxy_set_header Connection ''; {set} add_header X-U '$upstream_addr $upstream_status' always; }} }}")).await;
+            for (i, line) in lines.iter().enumerate() {
+                c.write_all(format!("GET /{}%20b HTTP/1.1\r\nHost: a\r\n\r\n", "a".repeat(6 - i)).as_bytes()).await.unwrap();
+                let mut got = Vec::new();
+                while !got.ends_with(b"hello") { assert!(c.read_buf(&mut got).await.unwrap() > 0) }
+                let got = String::from_utf8(got).unwrap();
+                assert!(got.starts_with(&format!("HTTP/1.1 {line}\r\n")) && got.contains(&format!("\r\nX-A: {}\r\n", line.trim())), "{got}");
+                assert!(got.contains(&format!("\r\nX-U: {addr} {}\r\n", &line[..3])), "{got}");
+            }
+            for (i, asked) in asked.join().unwrap().iter().enumerate() {
+                let path = format!("{}%20b", "a".repeat(6 - i));
+                let set: String = (0..9).map(|n| format!("X-{n}: /{path}-{n}\r\n")).collect();
+                assert_eq!(*asked, format!("GET /v/{path} HTTP/1.1\r\n{set}Host: u\r\n\r\n"));
+            }
+        });
     }
 
     #[test]

@@ -262,9 +262,20 @@ pub struct Headers(std::rc::Rc<Vec<(String, String)>>);
 
 impl Headers {
     pub fn emptied(mut self) -> Option<Headers> {
-        *std::rc::Rc::get_mut(&mut self.0)? = Vec::new();
+        let mut lines = std::mem::take(std::rc::Rc::get_mut(&mut self.0)?);
+        lines.clear();
+        LINES.with_borrow_mut(|spare| if (1..=32).contains(&lines.capacity()) && spare.len() < 32 { spare.push(lines) });
         Some(self)
     }
+
+    pub fn roomy(mut self) -> Headers {
+        if let Some(lines) = std::rc::Rc::get_mut(&mut self.0).filter(|lines| lines.capacity() == 0) { *lines = LINES.with_borrow_mut(Vec::pop).unwrap_or_default(); }
+        self
+    }
+}
+
+thread_local! {
+    static LINES: std::cell::RefCell<Vec<Vec<(String, String)>>> = const { std::cell::RefCell::new(Vec::new()) }
 }
 
 impl From<Vec<(String, String)>> for Headers {
@@ -292,19 +303,28 @@ enum Held {
 #[derive(Debug)]
 pub struct Head {
     text: String,
-    ends: Vec<(usize, usize)>,
+    count: usize,
+    ends: [(u32, u32); 16],
+    more: Vec<(u32, u32)>,
 }
 
 impl Head {
     pub fn with_room(length: usize) -> Head {
-        Head { text: String::with_capacity(length), ends: Vec::with_capacity(16) }
+        Head { text: String::with_capacity(length), count: 0, ends: Default::default(), more: Vec::new() }
     }
 
     pub fn push(&mut self, name: &str, value: &str) {
         self.text.push_str(name);
         let named = self.text.len();
         self.text.push_str(value);
-        self.ends.push((named, self.text.len()));
+        let ends = (named as u32, self.text.len() as u32);
+        match self.ends.get_mut(self.count) { Some(to) => *to = ends, None => self.more.push(ends) }
+        self.count += 1;
+    }
+
+    fn ends(&self, i: usize) -> (usize, usize) {
+        let (named, end) = self.ends.get(i).copied().unwrap_or_else(|| self.more[i - self.ends.len()]);
+        (named as usize, end as usize)
     }
 }
 
@@ -313,7 +333,7 @@ impl Lines {
         match self.0.as_deref() {
             None => 0,
             Some(Held::Pairs(pairs)) => pairs.len(),
-            Some(Held::Head(head)) => head.ends.len(),
+            Some(Held::Head(head)) => head.count,
         }
     }
 
@@ -323,9 +343,9 @@ impl Lines {
         match self.0.as_deref() {
             None => ("", ""),
             Some(Held::Pairs(pairs)) => (&pairs[i].0, &pairs[i].1),
-            Some(Held::Head(Head { text, ends })) => {
-                let (start, (named, end)) = (i.checked_sub(1).map_or(0, |before| ends[before].1), ends[i]);
-                (&text[start..named], &text[named..end])
+            Some(Held::Head(head)) => {
+                let (start, (named, end)) = (i.checked_sub(1).map_or(0, |before| head.ends(before).1), head.ends(i));
+                (&head.text[start..named], &head.text[named..end])
             }
         }
     }
@@ -347,7 +367,7 @@ impl From<Vec<(String, String)>> for Lines {
 
 impl From<Head> for Lines {
     fn from(head: Head) -> Lines {
-        Lines((!head.ends.is_empty()).then(|| Arc::new(Held::Head(head))))
+        Lines((head.count > 0).then(|| Arc::new(Held::Head(head))))
     }
 }
 
