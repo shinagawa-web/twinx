@@ -1525,7 +1525,7 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_shutting_down_waits_until_its_quic_connections_are_closed() {
+    fn a_worker_shutting_down_waits_until_its_quic_connections_are_closed_in_its_own_process() {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
         let _alone = crate::http::tests::alone();
         let dir = std::env::temp_dir().join(format!("twinx-h3-drain-{}", std::process::id()));

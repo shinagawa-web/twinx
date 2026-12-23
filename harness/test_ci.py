@@ -1342,16 +1342,17 @@ class BuildCopyTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             artifact = {name: json.dumps({"reason": "compiler-artifact", "profile": {"test": True},
                                           "target": {"name": name}, "manifest_path": f"/crates/{name}/Cargo.toml",
-                                          "executable": f"/target/{name}"}) for name in ("lib", "main")}
+                                          "executable": f"/target/{name}"}) for name in ("lib", "main", "twinx")}
             script = "\n".join([
-                "set -euo pipefail", *map(self.function, ("unit_tests", "test_binaries", "run_test_binaries", "timed")),
+                "set -euo pipefail", *map(self.function, ("unit_tests", "test_binaries", "start_tests", "run_test_binaries", "timed")),
                 f"compile_unit_tests() {{ {compile}; }}",
                 'cargo_in() { echo "ran doc-tests"; }',
-                'rust_in() { touch "$CI_DIR/${4##*/}-started"; echo "ran $4 in $3"; [ "${4##*/}" != "$FAILING" ]; }',
+                'rust_in() { touch "$CI_DIR/${4##*/}-started"; echo "ran $4 in $3${6:+ ${*:6}}"; [ "${4##*/}" != "$FAILING" ]; }',
                 'unit_tests /tree && echo passed || echo failed'])
             run = subprocess.run(["bash", "-c", script], check=True, capture_output=True, text=True,
                                  env={**os.environ, "CI_DIR": tmp, "TWINX_UNIT_THREADS": "8", "TWINX_UNIT_PROFILE": "unit",
-                                      "FAILING": failing, "LIB": artifact["lib"], "MAIN": artifact["main"]})
+                                      "FAILING": failing, "LIB": artifact["lib"], "MAIN": artifact["main"],
+                                      "TWINX": artifact["twinx"], "SERVER_TEST_THREADS": "16", "OWN_PROCESS": "_own"})
             return [line for line in run.stdout.splitlines() if not line.startswith("ci: ")]
 
     def test_every_test_binary_runs_and_a_failure_of_one_fails(self):
@@ -1360,6 +1361,12 @@ class BuildCopyTest(unittest.TestCase):
         self.assertEqual(self.run_unit_tests(both), ran + ["passed"])
         for failing in ("lib", "main"):
             self.assertEqual(self.run_unit_tests(both, failing), ran + ["failed"])
+
+    def test_twinx_runs_what_needs_its_own_process_apart_and_the_rest_together(self):
+        self.assertEqual(self.run_unit_tests('echo "$TWINX"'),
+                         ["ran /target/twinx in /crates/twinx _own", "ran /target/twinx in /crates/twinx --skip _own",
+                          "ran doc-tests", "passed"])
+        self.assertEqual(self.run_unit_tests('echo "$TWINX"', "twinx")[-1], "failed")
 
     def test_a_test_binary_runs_while_the_next_one_is_compiled(self):
         waits = ('echo "$LIB"; for _ in $(seq 50); do [ ! -f "$CI_DIR/lib-started" ] || { echo "$MAIN"; return 0; }; '

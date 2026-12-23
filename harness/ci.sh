@@ -10,6 +10,7 @@ TWINX_PROFILE=ci
 TWINX_UNIT_PROFILE=unit
 TWINX_UNIT_THREADS=8
 SERVER_TEST_THREADS=16
+OWN_PROCESS=_in_its_own_process
 OUT="$CI_DIR/out"
 mkdir -p "$OUT" "$CI_DIR/cargo"
 cd "$TWINX_REPO"
@@ -86,14 +87,22 @@ for line in sys.stdin:
         print(built["target"]["name"], os.path.dirname(built["manifest_path"]), built["executable"], sep="\t", flush=True)'
 }
 
+start_tests() {
+  local name=$1 dir=$2
+  shift 2
+  timed "$name" rust_in "$tree" none "$dir" "$@" > "$CI_DIR/unit-$name.log" 2>&1 < /dev/null &
+  pids+=($!) names+=("$name")
+}
+
 run_test_binaries() {
-  local tree=$1 name dir binary threads status=0 names=() pids=() i
+  local tree=$1 name dir binary status=0 names=() pids=() i
   while IFS=$'\t' read -r name dir binary; do
-    threads=$TWINX_UNIT_THREADS
-    [ "$name" != twinx ] || threads=$SERVER_TEST_THREADS
-    timed "$name" rust_in "$tree" none "$dir" "$binary" --test-threads="$threads" \
-      > "$CI_DIR/unit-$name.log" 2>&1 < /dev/null &
-    pids+=($!) names+=("$name")
+    if [ "$name" = twinx ]; then
+      start_tests twinx-own-process "$dir" "$binary" --test-threads=1 "$OWN_PROCESS"
+      start_tests twinx "$dir" "$binary" --test-threads="$SERVER_TEST_THREADS" --skip "$OWN_PROCESS"
+    else
+      start_tests "$name" "$dir" "$binary" --test-threads="$TWINX_UNIT_THREADS"
+    fi
   done
   echo "ci: the compiler ended at ${SECONDS} s"
   if [ "${#pids[@]}" -eq 0 ]; then
