@@ -1025,8 +1025,6 @@ def main():
             fields = "comm,pid,event,period,ip,sym,dso" + (",uregs" if kind == "stacks" else "")
             subprocess.run(f"perf script -i {data} --no-inline -F {fields} 2>{base}.err | gzip -1 > {base}.gz",
                            shell=True, timeout=300)
-            if kind == "stacks" and n == 1:
-                subprocess.run(f"gzip -1 < {data} > {base}.data.gz", shell=True)
             os.remove(data)
 
     def datagrams(q, name):
@@ -1123,7 +1121,8 @@ def main():
                         datagrams(q, name)
                     except Exception as e:
                         print(f"datagrams of {name}: {e!r}", flush=True)
-            subprocess.run(f"gzip -1 < {binaries['twinx']} > {profiles}/twinx-binary.gz", shell=True)
+            import lzma
+            open(f"{profiles}/twinx-binary.gz", "wb").write(lzma.compress(open(binaries["twinx"], "rb").read(), preset=4))
         sc["rounds"] = scenario_rounds
         sc["servers"] = {n: {**state[n], "median": median_of(runs[n]), "error_sums": error_sums(runs[n]), "runs": runs[n]} for n in names}
         scenarios.append(sc)
