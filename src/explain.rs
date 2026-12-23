@@ -527,9 +527,9 @@ impl Env for Explained<'_, '_, '_> {
     fn picked(&mut self, uri: String, _: String) { self.0.to.to_mut().uri = uri }
     fn denied(&self) -> bool { access_line(self.0.level, self.1).is_some_and(|a| a.ends_with("status=403")) }
     fn log(&mut self, severity: &str, message: &str) { self.0.log(severity, message) }
-    fn uri(&self) -> String { self.0.uri() }
-    fn request_uri(&self) -> String { self.0.request_uri() }
-    fn args(&self) -> String { self.0.args() }
+    fn uri(&self) -> std::borrow::Cow<'_, str> { self.0.uri() }
+    fn request_uri(&self) -> std::borrow::Cow<'_, str> { self.0.request_uri() }
+    fn args(&self) -> std::borrow::Cow<'_, str> { self.0.args() }
 }
 
 fn access_line(level: &ReadLevel, client: Option<IpAddr>) -> Option<String> {

@@ -7,7 +7,7 @@ use crate::conf::kind::{Kind, Plain};
 use crate::conf::LevelOf;
 use crate::pattern::{Captures, Failed, Regex};
 use crate::rewrite::{Condition, Flag, Rewrite};
-use crate::vars::{Part, Template, Var, bytes, push_text, text};
+use crate::vars::{Part, Template, Var, bytes, push_text, raw, text};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -31,6 +31,12 @@ pub trait Env: Values {
         captures.extend(re.names().enumerate().filter_map(|(i, name)| Some((name?.to_string(), at(i)))));
         self.set_captures(captures);
     }
+    fn matches(&mut self, re: &Regex, steps: &Steps) -> Result<bool, Failed> {
+        let uri = self.uri().into_owned();
+        let caps = re.captures(&uri, steps)?;
+        match &caps { Some(caps) => self.matched(re, caps), None => self.clear_captures() }
+        Ok(caps.is_some())
+    }
     fn clear_captures(&mut self);
     fn redirect(&mut self, uri: String, target: String);
     fn set_method(&mut self, method: &str);
@@ -43,9 +49,9 @@ pub trait Env: Values {
     fn denied(&self) -> bool { false }
     fn searching(&mut self) {}
     fn log(&mut self, severity: &str, message: &str);
-    fn uri(&self) -> String;
-    fn request_uri(&self) -> String;
-    fn args(&self) -> String;
+    fn uri(&self) -> Cow<'_, str>;
+    fn request_uri(&self) -> Cow<'_, str>;
+    fn args(&self) -> Cow<'_, str>;
 }
 
 pub trait At<'l, K: Kind>: Env {
@@ -125,45 +131,46 @@ pub fn run<'l, K: Scripted, E: At<'l, K>>(env: &mut E, ops: &'l [OpOf<K>], s: &m
             OpOf::Rewrite(rw) => rw,
         };
         let logged = s.level.rewrite_log;
-        let notice = |env: &mut E, msg: String| if logged { env.log("notice", &msg) };
-        let uri = env.uri();
-        let caps = match rw.regex.captures(&uri, steps) {
-            Ok(caps) => caps,
+        let matched = match env.matches(&rw.regex, steps) {
+            Ok(matched) => matched,
             Err(failed) => { env.log("alert", &failed.0); return Stop::Fail }
         };
-        let Some(caps) = caps else {
-            notice(env, format!("\"{}\" does not match \"{}\"", rw.regex.as_str(), uri));
-            env.clear_captures();
-            continue
-        };
-        notice(env, format!("\"{}\" matches \"{}\"", rw.regex.as_str(), uri));
-        env.matched(&rw.regex, &caps);
-        let (new, new_args) = replacement(rw, &env.request_uri(), |v, out| { render_var(v, &*env, out); });
-        s.is_args |= new_args.is_some();
-        let new = if rw.redirect { unescape_redirect(&new) } else { new };
-        let old = env.args().get(1..).unwrap_or_default().to_string();
-        let args = match new_args {
-            Some(a) if rw.add_args && !old.is_empty() => format!("?{a}&{old}"),
-            Some(a) => format!("?{a}"),
-            None if rw.add_args && !old.is_empty() => format!("?{old}"),
-            None if !rw.redirect && !old.is_empty() => "?".to_string(),
-            None => String::new(),
-        };
+        if logged {
+            let msg = format!("\"{}\" {} \"{}\"", rw.regex.as_str(), if matched { "matches" } else { "does not match" }, env.uri());
+            env.log("notice", &msg);
+        }
+        if !matched { continue }
+        let (mut target, mut at) = replacement(rw, &env.request_uri(), |v, out| { render_var(v, &*env, out); });
+        s.is_args |= at.is_some();
+        if rw.redirect {
+            let mut new = unescape_redirect(&target[..at.unwrap_or(target.len())]);
+            if let Some(at) = &mut at { new.push_str(&target[*at..]); *at = new.len() - (target.len() - *at); }
+            target = new;
+        }
+        let end = at.unwrap_or(target.len());
+        let old = env.args();
+        let old = old.get(1..).unwrap_or_default();
+        if rw.add_args && !old.is_empty() {
+            target.reserve(old.len() + 1);
+            target.push(if at.is_some() { '&' } else { '?' });
+            target.push_str(old);
+        } else if at.is_none() && !rw.redirect && !old.is_empty() {
+            target.push('?');
+        }
         if let Some(said) = &mut s.said {
             let flag = match (rw.redirect, rw.flag) {
                 (true, _) if rw.status == 301 => "permanent", (true, _) => "redirect",
                 (_, Flag::Last) => "last", (_, Flag::Break) => "break", (_, Flag::Next) => "no flag",
             };
-            said.push(format!("rewrite {} {uri} -> {new}{args} ({flag})", rw.written.at));
+            said.push(format!("rewrite {} {} -> {target} ({flag})", rw.written.at, env.uri()));
         }
         if rw.redirect {
-            notice(env, format!("rewritten redirect: \"{new}{args}\""));
-            return Stop::Redirect(rw.status, format!("{new}{args}"));
+            if logged { env.log("notice", &format!("rewritten redirect: \"{target}\"")); }
+            return Stop::Redirect(rw.status, target);
         }
-        notice(env, format!("rewritten data: \"{new}\", args: \"{}\"", args.get(1..).unwrap_or_default()));
-        if new.is_empty() { env.log("error", "the rewritten URI has a zero length"); return Stop::Fail }
-        let target = format!("{new}{args}");
-        env.redirect(new, target);
+        if logged { env.log("notice", &format!("rewritten data: \"{}\", args: \"{}\"", &target[..end], target.get(end + 1..).unwrap_or_default())); }
+        if end == 0 { env.log("error", "the rewritten URI has a zero length"); return Stop::Fail }
+        env.redirect(target[..end].to_string(), target);
         env.set_internal();
         (s.changed, s.moved) = (rw.flag != Flag::Break, true);
         if rw.flag != Flag::Next { return Stop::Yes }
@@ -242,24 +249,26 @@ pub fn cookie(headers: &[(String, String)], name: &str) -> Option<String> {
     None
 }
 
-pub fn replacement(rw: &Rewrite, request_uri: &str, put: impl Fn(&Var, &mut String)) -> (String, Option<String>) {
+pub fn replacement(rw: &Rewrite, request_uri: &str, put: impl Fn(&Var, &mut String)) -> (String, Option<usize>) {
     let quoted = request_uri.split('?').next().unwrap_or_default().contains(['%', '+']);
-    let (mut uri, mut args) = (String::new(), None::<String>);
+    let (mut target, mut at) = (String::new(), None);
     for part in &rw.url.0 {
         match part {
-            Part::Text(t) => match t.split_once('?').filter(|_| args.is_none()) {
-                Some((u, a)) => { uri += u; args = Some(a.to_string()) }
-                None => args.as_mut().unwrap_or(&mut uri).push_str(t),
-            },
-            Part::Var(v) if quoted && is_capture(v) && (args.is_some() || rw.redirect) => {
-                let mut value = String::new();
-                put(v, &mut value);
-                args.as_mut().unwrap_or(&mut uri).push_str(&escape_args(&value));
+            Part::Text(t) => {
+                if at.is_none() { at = t.find('?').map(|i| target.len() + i); }
+                target.push_str(t);
             }
-            Part::Var(v) => put(v, args.as_mut().unwrap_or(&mut uri)),
+            Part::Var(v) => {
+                let from = target.len();
+                put(v, &mut target);
+                if quoted && is_capture(v) && (at.is_some() || rw.redirect) && !target.as_bytes()[from..].iter().all(|&c| plain_in_args(c)) {
+                    let value = target.split_off(from);
+                    escape_into(&mut target, &value, plain_in_args);
+                }
+            }
         }
     }
-    (uri, args)
+    (target, at)
 }
 
 fn is_capture(v: &Var) -> bool {
@@ -279,9 +288,25 @@ pub fn stale_args(t: &Template, env: &impl Env) -> Rendered {
     Rendered { text: text(&b), unknown: vec![] }
 }
 
-pub fn escape_args(s: &str) -> String {
-    let plain = |c: u8| c > 0x20 && c < 0x7f && !b"\"#%&+;<>?\\^`{|}".contains(&c);
-    bytes(s).into_iter().map(|c| if plain(c) { (c as char).to_string() } else { format!("%{c:02X}") }).collect()
+fn plain_in_args(c: u8) -> bool { c > 0x20 && c < 0x7f && !b"\"#%&+;<>?\\^`{|}".contains(&c) }
+
+fn plain_in_uri(c: u8) -> bool { c > 0x20 && c < 0x7f && !b"\"#%<>?\\^`{|}".contains(&c) }
+
+pub fn escape_args(s: &str) -> String { escaped(s, plain_in_args) }
+
+pub fn escape_uri(s: &str) -> String { escaped(s, plain_in_uri) }
+
+fn escaped(s: &str, plain: fn(u8) -> bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    escape_into(&mut out, s, plain);
+    out
+}
+
+fn escape_into(out: &mut String, s: &str, plain: fn(u8) -> bool) {
+    let hex = |n: u8| char::from(b"0123456789ABCDEF"[usize::from(n)]);
+    for &c in raw(s).iter() {
+        if plain(c) { out.push(char::from(c)) } else { out.extend(['%', hex(c >> 4), hex(c & 15)]) }
+    }
 }
 
 pub fn unescape_redirect(url: &str) -> String {
@@ -508,16 +533,16 @@ impl Env for Asked {
         self.logged.push((severity.to_string(), message.to_string()));
     }
 
-    fn uri(&self) -> String {
-        self.uri.clone()
+    fn uri(&self) -> Cow<'_, str> {
+        self.uri.as_str().into()
     }
 
-    fn request_uri(&self) -> String {
-        self.unparsed.clone().unwrap_or_else(|| self.target.clone())
+    fn request_uri(&self) -> Cow<'_, str> {
+        self.unparsed.as_ref().unwrap_or(&self.target).into()
     }
 
-    fn args(&self) -> String {
-        self.args_at().map(|i| &self.target[i..]).filter(|a| a.len() > 1).unwrap_or_default().to_string()
+    fn args(&self) -> Cow<'_, str> {
+        self.args_at().map(|i| &self.target[i..]).filter(|a| a.len() > 1).unwrap_or_default().into()
     }
 }
 

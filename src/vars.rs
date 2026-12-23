@@ -402,6 +402,18 @@ impl From<String> for Text {
     fn from(text: String) -> Text { Text::Own(text) }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct Body(Option<std::rc::Rc<Vec<u8>>>);
+
+impl From<Vec<u8>> for Body {
+    fn from(body: Vec<u8>) -> Body { Body((!body.is_empty()).then(|| body.into())) }
+}
+
+impl std::ops::Deref for Body {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] { self.0.as_ref().map_or(&[], |b| b.as_slice()) }
+}
+
 #[derive(Debug, Clone)]
 pub struct Request {
     pub method: String,
@@ -418,7 +430,7 @@ pub struct Request {
     pub connected: Instant,
     pub requests: u64,
     pub length: usize,
-    pub body: Vec<u8>,
+    pub body: Body,
     pub body_file: Option<PathBuf>,
     pub upstream_past: Option<Box<[Option<String>; 8]>>,
     pub upstream: Lines,
@@ -433,7 +445,7 @@ impl Request {
         Request {
             method: String::new(), uri: String::new(), target: String::new(), line: String::new(), headers: Headers::default(), host: None,
             server_name: "".into(), peer: Cell::new(peer), local, started: crate::clock::Stamp::now(), pipelined: false, connected: now, requests: 0, length: 0,
-            body: Vec::new(), body_file: None, upstream_past: None, upstream: Lines::default(), captures: Vec::new(),
+            body: Body::default(), body_file: None, upstream_past: None, upstream: Lines::default(), captures: Vec::new(),
             shared: Default::default(), ssl,
         }
     }
@@ -469,6 +481,16 @@ impl Request {
         let old = std::mem::replace(&mut self.target, target);
         self.shared.unparsed.get_or_init(|| old);
         self.uri = uri;
+    }
+
+    pub fn redirected(&self, uri: String, target: String) -> Request {
+        self.shared.unparsed.get_or_init(|| self.target.clone());
+        Request {
+            method: self.method.clone(), uri, target, line: self.line.clone(), headers: self.headers.clone(), host: self.host.clone(),
+            server_name: self.server_name.clone(), peer: self.peer.clone(), local: self.local, started: self.started, pipelined: self.pipelined, connected: self.connected,
+            requests: self.requests, length: self.length, body: self.body.clone(), body_file: self.body_file.clone(), upstream_past: self.upstream_past.clone(),
+            upstream: self.upstream.clone(), captures: self.captures.clone(), shared: self.shared.clone(), ssl: self.ssl.clone(),
+        }
     }
 
     pub fn set_var(&self, name: &str, value: String) {
@@ -971,7 +993,7 @@ pub(crate) mod tests {
             connected: Instant::now(),
             requests: 2,
             length: 39,
-            body: b"xy".to_vec(),
+            body: b"xy".to_vec().into(),
             body_file: None,
             upstream_past: None,
             upstream: Lines::default(),
@@ -1029,7 +1051,7 @@ pub(crate) mod tests {
         assert_eq!(t.render(&r, &Sent::default()), "[]");
         r.shared.body_read.set(true);
         assert_eq!(t.render(&r, &Sent::default()), "[2]");
-        r.body.clear();
+        r.body = Default::default();
         assert_eq!(t.render(&r, &Sent::default()), "[0]");
         let mut r = request();
         r.headers.push(("Content-Length".into(), "7".into()));

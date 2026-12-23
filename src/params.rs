@@ -418,7 +418,7 @@ mod tests {
         (r.peer, r.local) = (std::cell::Cell::new("[::1]:5".parse().unwrap()), "[::ffff:1.2.3.4]:80".parse().unwrap());
         r.set_var("mine", "value".into());
         r.set_var("raw", "a\u{10FFE9}".into());
-        r.body = b"12345".to_vec();
+        r.body = b"12345".to_vec().into();
         r.headers = vec![h("Transfer-Encoding", "chunked")].into();
         ["remote_addr", "server_addr", "mine", "raw", "missing", "content_length"].iter().for_each(|name| same(&r, name));
         r.shared.body_read.set(true);

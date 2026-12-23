@@ -62,7 +62,7 @@ impl Predicates {
 }
 
 pub fn relocated<K: Kind>(server: &ServerOf<K>, env: &mut impl Env, predicates: &mut Predicates, steps: &Steps) -> Result<(Option<usize>, bool), Failed> {
-    let uri = env.uri();
+    let uri = env.uri().into_owned();
     let state = RefCell::new((env, predicates, None));
     let ((_, _, adds_slash), found, regex, failed) = route::search_with(server, &uri, steps, &|i, t, hit| {
         let (env, predicates, set) = &mut *state.borrow_mut();
@@ -415,7 +415,7 @@ fn tried<K: Kind>(level: &LevelOf<K>, env: &mut impl Env, going: &mut Going, sai
         if env.tested(&path, 'e') == Some(true) && env.tested(&path, 'd') == Some(*wants_dir) {
             let uri = match (&level.alias, level.alias_len) {
                 (Some(_), Some(n)) => format!("{}{opened}", env.uri().get(..n).unwrap_or_default()),
-                (Some(_), None) if *wants_dir => env.uri(),
+                (Some(_), None) if *wants_dir => env.uri().into_owned(),
                 _ => opened,
             };
             say(format!("{head} {uri} (file {path})"));
