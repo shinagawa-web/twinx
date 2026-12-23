@@ -5,7 +5,7 @@ const BUFFER: usize = 4096;
 const ALL: usize = 32 * BUFFER;
 
 #[derive(Debug)]
-pub struct Coder { coding: Coding, out: Vec<u8>, ready: usize, taken: usize, begun: bool, flush: bool, to: Option<std::sync::Arc<crate::vars::Shared>> }
+pub struct Coder { coding: Coding, out: Vec<u8>, ready: usize, taken: usize, begun: bool, flush: bool, to: Option<std::rc::Rc<crate::vars::Shared>> }
 
 #[derive(Debug)]
 enum Coding { Gzip(Gzip), Gunzip(Gunzip), Recode(Box<[u8; 256]>), Sub(Box<crate::sub::Streaming>) }
@@ -79,11 +79,11 @@ enum At { Head, ExtraLength, Extra, Name, Comment, HeadSum, Data, Trailer, End }
 
 impl Coder {
     #[cfg(test)]
-    pub fn gzip(to: Option<std::sync::Arc<crate::vars::Shared>>) -> Coder {
+    pub fn gzip(to: Option<std::rc::Rc<crate::vars::Shared>>) -> Coder {
         Coder::gzip_at(to, (1, 15, 8), None)
     }
 
-    pub fn gzip_at(to: Option<std::sync::Arc<crate::vars::Shared>>, (level, mut window, mut memory): (u32, u8, u8), length: Option<u64>) -> Coder {
+    pub fn gzip_at(to: Option<std::rc::Rc<crate::vars::Shared>>, (level, mut window, mut memory): (u32, u8, u8), length: Option<u64>) -> Coder {
         if let Some(length) = length.filter(|n| *n > 0) {
             while (length as i64) < (1i64 << (window - 1)) - 262 { (window, memory) = (window - 1, memory.saturating_sub(1)); }
         }
@@ -165,7 +165,7 @@ impl Coder {
                 gzip.code(&mut self.out, waiting.get(gzip.from..).unwrap_or_default(), &mut 0, FINISH)?;
                 self.out.extend(gzip.crc.sum().to_le_bytes());
                 self.out.extend(gzip.crc.amount().to_le_bytes());
-                if let Some(to) = &self.to { *to.gzip.lock().unwrap() = Some((gzip.deflate.total_in(), 10 + gzip.deflate.total_out() + 8)); }
+                if let Some(to) = &self.to { *to.gzip.borrow_mut() = Some((gzip.deflate.total_in(), 10 + gzip.deflate.total_out() + 8)); }
             }
             Coding::Gunzip(gunzip) => if gunzip.at != At::End { return Err("inflate() returned -5 on response end".to_string()) },
             Coding::Recode(_) => {}

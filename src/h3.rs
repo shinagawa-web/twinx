@@ -722,7 +722,7 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
         let (timing, told) = (timing.clone(), told.clone());
         Box::new(move |r, timeout, _, _| { if r != crate::http::Reading::Discarded { timing.set(Some(timeout)); told.notify_one(); } None }) as Box<dyn FnOnce(crate::http::Reading, std::time::Duration, usize, bool) -> Option<Box<dyn FnOnce()>>>
     };
-    let origin = |made, refuse| Origin { connected, number, made, length: block.len(), reading: Some(tell(&timing, &told)), held: Arc::default(), refuse, expired: Some(expired.clone()) };
+    let origin = |made, refuse| Origin { connected, number, made, length: block.len(), reading: Some(tell(&timing, &told)), held: Default::default(), refuse, expired: Some(expired.clone()) };
     let (tx, mut rx) = mpsc::unbounded_channel::<Part>();
     let (taken, sent) = watch::channel(0);
     let (reset, cancelled) = tokio::sync::oneshot::channel::<u32>();
@@ -1451,7 +1451,7 @@ mod tests {
         let config = Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &dir).unwrap());
         let at: SocketAddr = "127.0.0.1:1".parse().unwrap();
         let addrs: crate::h2::Addrs = (at, at, (at, 1), None);
-        let origin = || Origin { connected: Instant::now(), number: 1, made: 0, length: 0, reading: None, held: Arc::default(), refuse: None, expired: None };
+        let origin = || Origin { connected: Instant::now(), number: 1, made: 0, length: 0, reading: None, held: Default::default(), refuse: None, expired: None };
         let head = b"PUT /x HTTP/3.0\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
         crate::stream::block_on(async {
             let (_taken, sent) = watch::channel(0);

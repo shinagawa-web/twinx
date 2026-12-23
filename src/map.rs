@@ -22,7 +22,7 @@ pub fn value(slot: &Slot, r: &Request, s: &Sent) -> Option<String> {
 
 fn cached(map: &Map, r: &Request, s: &Sent) -> String {
     let key = std::ptr::from_ref(map) as usize;
-    if let Some(v) = r.shared.geo.lock().unwrap().iter().find(|v| v.0 == key && !map.volatile) { return v.1.clone() }
+    if let Some(v) = r.shared.geo.borrow().iter().find(|v| v.0 == key && !map.volatile) { return v.1.clone() }
     if EVALUATING.with_borrow(|e| e.contains(&key)) { return String::new() }
     EVALUATING.with_borrow_mut(|e| e.push(key));
     let own = Default::default();
@@ -35,7 +35,7 @@ fn cached(map: &Map, r: &Request, s: &Sent) -> String {
         Picked::Found(None, _) | Picked::Unknown => String::new(),
     };
     EVALUATING.with_borrow_mut(|e| e.retain(|&k| k != key));
-    if !map.volatile { r.shared.geo.lock().unwrap().push((key, value.clone())) }
+    if !map.volatile { r.shared.geo.borrow_mut().push((key, value.clone())) }
     value
 }
 

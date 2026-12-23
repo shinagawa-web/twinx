@@ -3,6 +3,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::sync::Arc;
@@ -600,7 +601,7 @@ pub(crate) struct Origin {
     pub made: usize,
     pub length: usize,
     pub reading: Option<Box<dyn FnOnce(Reading, Duration, usize, bool) -> Option<Box<dyn FnOnce()>>>>,
-    pub held: Arc<std::sync::Mutex<Vec<crate::limit::Held>>>,
+    pub held: Rc<RefCell<Vec<crate::limit::Held>>>,
     pub refuse: Option<u16>,
     pub expired: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
@@ -709,7 +710,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
             upstream_past: None,
             upstream: Vec::new(),
             captures: Vec::new(),
-            shared: spare.take().unwrap_or_else(|| Arc::new(crate::vars::Shared { number: peer.1, fd: stream.tcp().map(std::os::fd::AsRawFd::as_raw_fd), nodelay: AtomicBool::new(nodelay), held: origin.as_ref().map(|o| o.held.clone()).unwrap_or_default(), ..Default::default() })),
+            shared: spare.take().unwrap_or_else(|| Rc::new(crate::vars::Shared { number: peer.1, fd: stream.tcp().map(std::os::fd::AsRawFd::as_raw_fd), nodelay: Cell::new(nodelay), held: origin.as_ref().map(|o| o.held.clone()).unwrap_or_default(), ..Default::default() })),
             ssl: ssl.clone(),
         };
         let _ = r.shared.config.set(config.clone());
@@ -719,7 +720,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         let parsed = overflowed.map_or(parsed, Err);
         let parsed = origin.as_ref().and_then(|o| o.refuse).map_or(parsed, Err);
         if let Some(line_read) = timed_out {
-            r.shared.timedout.store(true, Ordering::Relaxed);
+            r.shared.timedout.set(true);
             let action = if line_read { "request headers" } else if pipelined { "pipelined request line" } else { "request line" };
             log_at(&default.level, &r, "info", &format!("client timed out (110: Connection timed out) while reading client {action}"), "");
         }
@@ -756,25 +757,25 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
             Ok(_) if discarded || limited => Ok(()),
             Ok(Some(n)) if late && (buf.len() as u64) < n => {
                 r.length += buf.len();
-                *r.shared.unread.lock().unwrap() = Some(Unread { left: n - buf.len() as u64, chunked: None, rest: Vec::new(), cut: false, wait: None, expired: None });
+                *r.shared.unread.borrow_mut() = Some(Unread { left: n - buf.len() as u64, chunked: None, rest: Vec::new(), cut: false, wait: None, expired: None });
                 buf.clear();
                 Ok(())
             }
             Ok(None) if late && matches!(dechunk(&buf, level.max_body), Ok(None)) => {
-                *r.shared.unread.lock().unwrap() = Some(Unread { left: 0, chunked: Some(Chunked::new(std::mem::take(&mut buf))), rest: Vec::new(), cut: false, wait: None, expired: None });
+                *r.shared.unread.borrow_mut() = Some(Unread { left: 0, chunked: Some(Chunked::new(std::mem::take(&mut buf))), rest: Vec::new(), cut: false, wait: None, expired: None });
                 Ok(())
             }
             Err(status) => Err(status),
             Ok(Some(n)) if !mirrored(level) && (level.proxy.is_some() && (level.grpc || streams_body(level, false)) && (buf.len() as u64) < n || level.fastcgi.is_some() && !level.fastcgi_request_buffering && ((buf.len() as u64) < n || origin.is_some() && buf.len() as u64 == n)) => {
                 r.length += n as usize;
                 r.body = std::mem::take(&mut buf);
-                *r.shared.unread.lock().unwrap() = Some(Unread { left: n - r.body.len() as u64, chunked: None, rest: Vec::new(), cut: false, wait: between, expired: origin.as_ref().and_then(|o| o.expired.clone()) });
+                *r.shared.unread.borrow_mut() = Some(Unread { left: n - r.body.len() as u64, chunked: None, rest: Vec::new(), cut: false, wait: between, expired: origin.as_ref().and_then(|o| o.expired.clone()) });
                 Ok(())
             }
             Ok(None) if !mirrored(level) && (level.proxy.is_some() && (level.grpc || streams_body(level, true)) || level.fastcgi.is_some() && !level.fastcgi_request_buffering) && matches!(dechunk(&buf, level.max_body), Ok(None)) => {
                 let (body, chunked) = Chunked::after(std::mem::take(&mut buf), level.max_body);
                 r.body = body;
-                *r.shared.unread.lock().unwrap() = Some(Unread { left: 0, chunked: Some(chunked), rest: Vec::new(), cut: false, wait: between, expired: origin.as_ref().and_then(|o| o.expired.clone()) });
+                *r.shared.unread.borrow_mut() = Some(Unread { left: 0, chunked: Some(chunked), rest: Vec::new(), cut: false, wait: between, expired: origin.as_ref().and_then(|o| o.expired.clone()) });
                 Ok(())
             }
             Ok(length) => {
@@ -815,7 +816,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
                     if read_into(&mut stream, &mut buf, wait).await == 0 {
                         if let Some(s) = spill.take() { s.remove(level); }
                         if !origin.as_ref().and_then(|o| o.expired.as_ref()).is_some_and(|e| e.load(Ordering::Relaxed)) && wait.is_none_or(|w| asked.elapsed() < w) { return; }
-                        r.shared.timedout.store(true, Ordering::Relaxed);
+                        r.shared.timedout.set(true);
                         break Err(408);
                     }
                 }
@@ -823,19 +824,19 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         };
         let busy = Busy::new();
         drop(fresh.take());
-        r.shared.reset_timedout.store(level.reset_timedout_connection, Ordering::Relaxed);
+        r.shared.reset_timedout.set(level.reset_timedout_connection);
         idle = exchange(&mut stream, server, &r, parsed, found, local, &buf).await;
         min_idle = level.keepalive_min_timeout;
-        nodelay = r.shared.nodelay.load(Ordering::Relaxed);
+        nodelay = r.shared.nodelay.get();
         drop(busy);
-        let background = r.shared.background.lock().unwrap().take();
+        let background = r.shared.background.borrow_mut().take();
         if let Some(update) = background { let _ = update.await; }
-        let mirrors = std::mem::take(&mut *r.shared.mirrors.lock().unwrap());
+        let mirrors = std::mem::take(&mut *r.shared.mirrors.borrow_mut());
         for m in mirrors { let _ = m.await; }
-        let unread = r.shared.unread.lock().unwrap().take();
+        let unread = r.shared.unread.borrow_mut().take();
         let (unbuffered, cut) = (unread.is_some(), unread.as_ref().is_some_and(|u| u.cut));
         let closing = idle.is_none() || SHUTTING.load(Ordering::SeqCst);
-        let reset = r.shared.reset_timedout.load(Ordering::Relaxed) && idle.is_none() && r.shared.timedout.load(Ordering::Relaxed) && stream.tcp().is_some();
+        let reset = r.shared.reset_timedout.get() && idle.is_none() && r.shared.timedout.get() && stream.tcp().is_some();
         if let Some(mut u) = unread.filter(|u| !u.cut && !(late && closing) && !reset) {
             let drained = if late { discard(&mut u, &mut stream, level.max_body, lingering(level)).await } else { pass_body(&mut u, &mut stream, level.max_body, (&mut tokio::io::sink(), None), None).await.is_ok() };
             if !drained { return; }
@@ -854,8 +855,8 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
             return close(&mut stream, lingers.then(|| lingering(level))).await;
         }
         let mut shared = r.shared;
-        if let Some(s) = Arc::get_mut(&mut shared) {
-            *s = crate::vars::Shared { number: s.number, fd: s.fd, nodelay: AtomicBool::new(nodelay), ..Default::default() };
+        if let Some(s) = Rc::get_mut(&mut shared) {
+            *s = crate::vars::Shared { number: s.number, fd: s.fd, nodelay: Cell::new(nodelay), ..Default::default() };
             spare = Some(shared);
         }
         if buf.is_empty() { recycle(std::mem::take(&mut buf)); }
@@ -1363,7 +1364,7 @@ fn ssl_sendfile_severity(errno: i32) -> &'static str {
 }
 
 fn set_nodelay(tcp: &TcpStream, r: &Request) {
-    if !r.shared.nodelay.load(Ordering::Relaxed) && tcp.set_nodelay(true).is_ok() { r.shared.nodelay.store(true, Ordering::Relaxed); }
+    if !r.shared.nodelay.get() && tcp.set_nodelay(true).is_ok() { r.shared.nodelay.set(true); }
 }
 
 #[derive(Debug)]
@@ -1460,7 +1461,7 @@ impl Store {
 }
 
 #[derive(Debug)]
-struct Trailers { slot: crate::h2::Slot, hide: Vec<String>, pass: Vec<String>, to: Arc<crate::vars::Shared> }
+struct Trailers { slot: crate::h2::Slot, hide: Vec<String>, pass: Vec<String>, to: Rc<crate::vars::Shared> }
 
 impl Trailers {
     async fn take(&self, s: &mut Stream, wait: Option<Duration>) -> bool {
@@ -1469,7 +1470,7 @@ impl Trailers {
         let whole = ending.end == crate::h2::End::Whole;
         let passed: Vec<_> = std::mem::take(&mut ending.trailers).into_iter().filter(|(n, _)| whole && !hidden(&self.hide, &self.pass, n)).collect();
         let any = !passed.is_empty();
-        *self.to.trailers.lock().unwrap() = passed;
+        *self.to.trailers.borrow_mut() = passed;
         any
     }
 }
@@ -1717,7 +1718,7 @@ pub(crate) fn script<'a, K: Run>(to: &mut Cow<'_, Request>, ops: &'a [OpOf<K>], 
 }
 
 async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (prefix, level, auto): Found<'a>, mut client: Option<&mut Stream>) -> (Box<Response>, &'a Level, Option<Request>) {
-    let unlocated = r.shared.unlocated.swap(false, std::sync::atomic::Ordering::Relaxed);
+    let unlocated = r.shared.unlocated.replace(false);
     match parsed {
         Err(CLOSED) => return (Box::new(Response { logged: Some(500), ..special(CLOSED) }), level, None),
         Err(status) => return (Box::new(special(status)), level, None),
@@ -1726,19 +1727,19 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
         Ok(()) if auto => return (Box::new(redirect(301, format!("{}/{}", escape_uri(&r.uri), args(r)))), level, None),
         Ok(()) => {}
     }
-    r.shared.rewritten.store(false, std::sync::atomic::Ordering::Relaxed);
-    r.shared.referers.lock().unwrap().clone_from(&level.referers);
-    r.shared.browser.lock().unwrap().clone_from(&level.browser);
+    r.shared.rewritten.set(false);
+    r.shared.referers.borrow_mut().clone_from(&level.referers);
+    r.shared.browser.borrow_mut().clone_from(&level.browser);
     uninitialized_warn(r, server, level);
-    r.shared.secure_link.lock().unwrap().clone_from(&level.secure_link);
-    *r.shared.userid.lock().unwrap() = Some(level.userid.clone());
+    r.shared.secure_link.borrow_mut().clone_from(&level.secure_link);
+    *r.shared.userid.borrow_mut() = Some(level.userid.clone());
     if server.tables.names.files_used() {
         let files = crate::vars::Files {
             root: level.root.clone(), root_vars: level.root_vars.clone(), alias: level.alias.clone(), alias_vars: level.alias_vars.clone(),
             alias_len: level.alias_len, prefix: prefix.to_string(),
             fastcgi_split: level.fastcgi_split_path_info.clone(), fastcgi_index: level.fastcgi_index.clone(),
         };
-        *r.shared.files.lock().unwrap() = Some(files);
+        *r.shared.files.borrow_mut() = Some(files);
     }
     let mut to = Cow::Borrowed(r);
     realip(level, &mut to);
@@ -1781,7 +1782,7 @@ fn limit_conn(level: &Level, r: &Request) -> Option<Box<Response>> {
     if r.shared.limit_conn.get().is_some() { return None }
     let dry = level.limit_conn_dry_run;
     let status = match crate::limit::hold(&level.limit_conn, r)? {
-        Ok(held) => { *r.shared.held.lock().unwrap() = held; "PASSED" }
+        Ok(held) => { *r.shared.held.borrow_mut() = held; "PASSED" }
         Err(zone) => {
             log_at(level, r, crate::conf::LEVELS[level.limit_conn_log_level], &format!("limiting connections{} by zone \"{zone}\"", if dry { ", dry run" } else { "" }), "");
             if dry { "REJECTED_DRY_RUN" } else { "REJECTED" }
@@ -1796,12 +1797,12 @@ async fn preaccess(server: &Server, (_, level, auto): Found<'_>, r: &Request, cl
     let mut to = Cow::Borrowed(r);
     realip(level, &mut to);
     let Some(resp) = limit_req(level, &to, Some(client)).await else { return false };
-    *r.shared.limited.lock().unwrap() = Some(resp);
+    *r.shared.limited.borrow_mut() = Some(resp);
     true
 }
 
 async fn limit_req(level: &Level, r: &Request, client: Option<&Stream>) -> Option<Box<Response>> {
-    if r.shared.limit_req.get().is_some() { return r.shared.limited.lock().unwrap().take() }
+    if r.shared.limit_req.get().is_some() { return r.shared.limited.borrow_mut().take() }
     let (dry, severity) = (if level.limit_req_dry_run { ", dry run" } else { "" }, level.limit_req_log_level);
     let excess = |e: u64| format!("{}.{:03}", e / 1000, e % 1000);
     let status = match crate::limit::verdict(&level.limit_req, r)? {
@@ -1933,7 +1934,7 @@ fn mirror(server: &Server, level: &Level, r: &Request) {
             finish_discarding(&mut resp, (at, &done)).await;
             drain_slices(at, &done, &mut resp).await;
         });
-        r.shared.mirrors.lock().unwrap().push(handle);
+        r.shared.mirrors.borrow_mut().push(handle);
     }
 }
 
@@ -1946,7 +1947,7 @@ fn subrequest_of(to: &Request, uri: &str, target: &str) -> Request {
     shared.unparsed.get_or_init(|| to.request_uri().to_string());
     let sub = Request {
         method: "GET".into(), uri: uri.to_string(), target: target.to_string(), length: 0, body: Vec::new(), body_file: None, upstream_past: None,
-        upstream: Vec::new(), captures: Vec::new(), shared: std::sync::Arc::new(shared), ..to.clone()
+        upstream: Vec::new(), captures: Vec::new(), shared: Rc::new(shared), ..to.clone()
     };
     sub.set_internal();
     sub
@@ -2275,7 +2276,7 @@ async fn handled(level: &Level, r: &Request, prefix: &str, client: Option<&mut S
 }
 
 async fn slice_at(level: &Level, r: &Request, prefix: &str, start: u64) -> Response {
-    *r.shared.slice_range.lock().unwrap() = Some(format!("bytes={start}-{}", start + level.slice - 1));
+    *r.shared.slice_range.borrow_mut() = Some(format!("bytes={start}-{}", start + level.slice - 1));
     let mut resp = Box::pin(handled(level, r, prefix, None, || special(404))).await;
     finish(&mut resp, (level, r)).await;
     load(r, level, &mut resp);
@@ -2597,7 +2598,7 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request, client: Option<&mut Stre
     let any_set = |t: &[Template]| t.iter().any(|t| !matches!(t.render(r, &Sent::default()).as_str(), "" | "0"));
     let bypass = zone.is_some() && any_set(&level.fastcgi_cache_bypass);
     let (key, found) = cache_look(zone, bypass, &main, r);
-    let noted = |status| { if zone.is_some() { *r.shared.cache_status.lock().unwrap() = Some(status); } };
+    let noted = |status| { if zone.is_some() { *r.shared.cache_status.borrow_mut() = Some(status); } };
     let stale = match found { Some(e) if e.fresh() => { noted("HIT"); return fastcgi_hit(e) } found => found };
     let updating = |e: &crate::cache::Entry| e.updating() || level.fastcgi_cache_use_stale.iter().any(|c| c == "updating");
     let refresh = zone.filter(|_| stale.is_some() && !r.shared.updater).map(|z| z.refresh(&key));
@@ -2607,7 +2608,7 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request, client: Option<&mut Stre
         let (f, level, update) = (f.clone(), level.clone(), updater(r));
         if let Some(Some(noted)) = refresh { noted.hand_over(); }
         let (zone, key) = (zone.cloned(), key.clone());
-        *r.shared.background.lock().unwrap() = Some(crate::clock::spawn_local(async move {
+        *r.shared.background.borrow_mut() = Some(crate::clock::spawn_local(async move {
             Box::pin(fastcgi(&f, &level, &update, None)).await;
             if let Some(zone) = zone { zone.release(&key); }
         }));
@@ -2712,7 +2713,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     params.extend(asked.filter(|(n, _)| !level.fastcgi_param.iter().any(|p| p.0 == *n)).collect::<Vec<_>>());
     let file = r.body_file.as_ref().filter(|_| level.fastcgi_pass_request_body).map(|f| std::fs::read(f).unwrap_or_default());
     let body = file.as_deref().unwrap_or(if level.fastcgi_pass_request_body { &r.body } else { &[] });
-    let mut unread = r.shared.unread.lock().unwrap();
+    let mut unread = Lent::from(&r.shared.unread);
     let streams = level.fastcgi_pass_request_body && unread.is_some();
     let req = crate::fastcgi::request(&params, body, (level.fastcgi_keep_conn, !streams));
     let tag = level as *const Level as usize;
@@ -2851,7 +2852,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
             return seen.on(Response { status: 499, ..Response::default() });
         };
         if streams && unread.as_ref().is_some_and(|u| u.cut) {
-            r.shared.timedout.store(true, Ordering::Relaxed);
+            r.shared.timedout.set(true);
             return seen.on(Response { status: 408, ..Response::default() });
         }
         if let Some(u) = unread.as_mut().filter(|_| !whole && (ended.is_ok() || lost.is_some())) { u.cut = true; }
@@ -2898,7 +2899,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     let kept: Vec<_> = headers.iter().filter(|h| !["status", "content-type", "content-length"].iter().any(|n| h.0.eq_ignore_ascii_case(n))).cloned().collect();
     let mut body = out.split_off(at);
     if let (Some(z), Some(e), 304) = (zone, revalidate, status) {
-        *r.shared.cache_status.lock().unwrap() = Some("REVALIDATED");
+        *r.shared.cache_status.borrow_mut() = Some("REVALIDATED");
         if let Some(valid) = crate::cache::validity(&level.fastcgi_cache_valid, e.status) { z.renew(key, (crate::clock::seconds() + valid.as_secs() as i64, 0), None); }
         return seen.on(fastcgi_hit(e.clone()));
     }
@@ -2960,7 +2961,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
 }
 
 async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
-    let set = r.shared.vars.lock().unwrap().iter().find(|v| v.0 == "memcached_key").map(|v| crate::vars::bytes(&v.1));
+    let set = r.shared.vars.borrow().iter().find(|v| v.0 == "memcached_key").map(|v| crate::vars::bytes(&v.1));
     let Some(key) = set else { error_log(level, r, "the \"$memcached_key\" variable is not set"); return special(500) };
     let key = crate::memcached::escape(&key);
     let req = crate::memcached::request(&key);
@@ -3228,7 +3229,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
             to.method = if from.method == "HEAD" { "HEAD" } else { "GET" }.to_string();
         }
         let status = error_page_status(ep, resp.status);
-        to.shared.err_status.store(status, std::sync::atomic::Ordering::Relaxed);
+        to.shared.err_status.set(status);
         to.set_internal();
         let found = named.map_or_else(|| located(server, &to, &to.uri), |l| (l.path.as_str(), &l.level, false));
         (resp, level, last) = Box::pin(answer(server, &to, Ok(()), found, Some(&mut *stream))).await;
@@ -3366,7 +3367,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     let unknown = length.is_none() && r.method != "HEAD" && ![204, 304].contains(&status);
     let trailing = level.add_trailer.iter().any(|t| t.2 || added) && r.method != "HEAD" && ![204, 304].contains(&status);
     let upgraded = resp.tunnel.is_some();
-    let passed = resp.proxied && (!r.shared.trailers.lock().unwrap().is_empty() || resp.rest.as_ref().is_some_and(|rest| rest.trailers.is_some() || rest.slot.is_some())) && r.method != "HEAD" && ![204, 304].contains(&status);
+    let passed = resp.proxied && (!r.shared.trailers.borrow().is_empty() || resp.rest.as_ref().is_some_and(|rest| rest.trailers.is_some() || rest.slot.is_some())) && r.method != "HEAD" && ![204, 304].contains(&status);
     let h2 = (unknown || trailing || passed) && !upgraded && multiplexed(&r.line);
     let chunked = (unknown || trailing) && http11(&r.line) && level.chunked && !upgraded && !resp.http09 && status >= 200 || h2;
     let keepalive = parsed.is_ok() && keepalive(r) && keeps_alive(r, level) && !shutting() && ![400, 413, 414, 500, 501].contains(&status) && (chunked || !unknown) && !upgraded;
@@ -3395,7 +3396,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     let body_len = if r.method == "HEAD" || silent { 0 } else { resp.bytes().len() };
     if chunked && body_len > 0 { out.extend_from_slice(format!("{body_len:x}\r\n").as_bytes()); }
     let ending = |resp: &Response, to: &mut Vec<u8>| {
-        let mut trailers = r.shared.trailers.lock().unwrap().clone();
+        let mut trailers = r.shared.trailers.borrow().clone();
         trailers.retain(|_| resp.proxied);
         for (name, value, ..) in level.add_trailer.iter().filter(|t| t.2 || added) {
             let value = value.render(r, &so_far(copy(resp), trailers.clone()));
@@ -3459,8 +3460,8 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         let sent = Sent { status, bytes, body, complete: written && !cut && !silent && !headed, connection, ..so_far(*resp, trailers) };
         level.access_log.iter().for_each(|log| log.write(level, r, &sent));
     }
-    if status == 444 || !written && !cut { r.shared.timedout.store(true, Ordering::Relaxed); }
-    r.shared.reset_timedout.store(level.reset_timedout_connection, Ordering::Relaxed);
+    if status == 444 || !written && !cut { r.shared.timedout.set(true); }
+    r.shared.reset_timedout.set(level.reset_timedout_connection);
     recycle(out);
     let kept = written && keepalive && !silent && !cut && !headed;
     if let Some(tcp) = stream.tcp().filter(|_| kept && level.tcp_nodelay) { set_nodelay(tcp, r); }
@@ -3732,7 +3733,7 @@ impl Incoming<'_> {
         if let Some(t) = from.trailers.as_ref().filter(|_| self.resp.cut.is_none()) { t.take(&mut from.conn.stream, Some(from.wait.unwrap_or_default())).await; }
         let (level, r) = self.of;
         let kept = self.buffers.trailers();
-        if !kept.is_empty() { *r.shared.trailers.lock().unwrap() = kept.into_iter().filter(|(n, _)| !hidden(&level.proxy_hide_header, &level.proxy_pass_header, n)).collect(); }
+        if !kept.is_empty() { *r.shared.trailers.borrow_mut() = kept.into_iter().filter(|(n, _)| !hidden(&level.proxy_hide_header, &level.proxy_pass_header, n)).collect(); }
         if self.resp.cut.is_none() { from.keep(&[]); }
         if let Some(store) = from.store.take().filter(|_| self.resp.cut.is_none()) { store.put(); }
         note(self.resp, from, *self.read);
@@ -4118,15 +4119,15 @@ async fn answer<'a, 'r>(server: &'a Server, r: &'r Request, parsed: Result<(), u
 
 async fn server_rewrite<'a>(server: &'a Server, to: &mut Cow<'_, Request>, found: Found<'a>, client: Option<&mut Stream>) -> Result<Found<'a>, (Box<Response>, &'a Level)> {
     if server.level.script.is_empty() { return Ok(found); }
-    to.shared.referers.lock().unwrap().clone_from(&server.level.referers);
-    to.shared.browser.lock().unwrap().clone_from(&server.level.browser);
+    to.shared.referers.borrow_mut().clone_from(&server.level.referers);
+    to.shared.browser.borrow_mut().clone_from(&server.level.browser);
     uninitialized_warn(&**to, server, &server.level);
-    to.shared.secure_link.lock().unwrap().clone_from(&server.level.secure_link);
-    *to.shared.userid.lock().unwrap() = Some(server.level.userid.clone());
+    to.shared.secure_link.borrow_mut().clone_from(&server.level.secure_link);
+    *to.shared.userid.borrow_mut() = Some(server.level.userid.clone());
     let mut s = Script { proxied: false, ..Script::new(&server.level, false) };
     let stop = script(to, &server.level.script, &mut s);
     match ended(to, s.level, "", stop, client).await {
-        Some(resp) => { to.shared.unlocated.store(false, std::sync::atomic::Ordering::Relaxed); Err((resp, s.level)) }
+        Some(resp) => { to.shared.unlocated.set(false); Err((resp, s.level)) }
         None if s.moved => Ok(located(server, to, &to.uri)),
         None => Ok(found),
     }
@@ -4186,7 +4187,7 @@ impl<K: Run> Env for Scope<'_, '_, '_, K> {
 
     fn set_internal(&mut self) {
         self.to.set_internal();
-        self.to.shared.rewritten.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.to.shared.rewritten.set(true);
     }
 
     fn internal(&self) -> bool {
@@ -4626,8 +4627,8 @@ fn error_log(level: &Level, r: &Request, msg: &str) {
 }
 
 fn uninitialized_warn(r: &Request, server: &Server, level: &Level) {
-    *r.shared.tables.lock().unwrap() = Some(server.tables.clone());
-    if !server.tables.set.is_empty() { *r.shared.uninitialized.lock().unwrap() = level.uninitialized_variable_warn.then(|| level.error_log.clone()); }
+    *r.shared.tables.borrow_mut() = Some(server.tables.clone());
+    if !server.tables.set.is_empty() { *r.shared.uninitialized.borrow_mut() = level.uninitialized_variable_warn.then(|| level.error_log.clone()); }
 }
 
 fn log_at(level: &Level, r: &Request, severity: &str, msg: &str, upstream: &str) {
@@ -4822,7 +4823,7 @@ fn passed(r: &Request) -> String {
 }
 
 fn body_read(r: &Request) {
-    if r.shared.unread.lock().unwrap().is_none() { r.shared.body_read.store(true, std::sync::atomic::Ordering::Relaxed) }
+    if r.shared.unread.borrow().is_none() { r.shared.body_read.set(true) }
 }
 
 async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: Option<&mut Stream>) -> Response {
@@ -4856,7 +4857,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         if let Some(rate) = resp.upstream.iter().filter(|_| !ignored("x-accel-limit-rate")).find(|h| h.0.eq_ignore_ascii_case("x-accel-limit-rate")).and_then(|h| h.1.parse().ok()) { r.shared.limit_rate.set(rate); }
         resp
     };
-    let noted = |status| { if cache.is_some() { *r.shared.cache_status.lock().unwrap() = Some(status); } };
+    let noted = |status| { if cache.is_some() { *r.shared.cache_status.borrow_mut() = Some(status); } };
     let stale = match found { Some(e) if e.fresh() => { noted("HIT"); return hit(e) } found => found };
     let updating = |e: &crate::cache::Entry| e.updating() || level.proxy_cache_use_stale.iter().any(|c| c == "updating");
     let refresh = cache.filter(|_| stale.is_some() && !r.shared.updater).map(|z| z.refresh(&key));
@@ -4866,7 +4867,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         let (p, level, update, prefix) = (p.clone(), level.clone(), updater(r), prefix.to_string());
         if let Some(Some(noted)) = refresh { noted.hand_over(); }
         let (zone, key) = (cache.cloned(), key.clone());
-        *r.shared.background.lock().unwrap() = Some(crate::clock::spawn_local(async move {
+        *r.shared.background.borrow_mut() = Some(crate::clock::spawn_local(async move {
             Box::pin(proxy(&p, &level, &update, &prefix, None)).await;
             if let Some(zone) = zone { zone.release(&key); }
         }));
@@ -4903,7 +4904,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     if !is_set("host") { req.extend(["Host: ", host.as_str(), "\r\n"]); }
     let revalidate = stale.is_some() && level.proxy_cache_revalidate && !bypass && !scarce && !far;
     stale.iter().filter(|_| revalidate).flat_map(|e| e.conditions()).filter(|(n, _)| !is_set(n)).for_each(|(n, v)| req.extend([n, ": ", v.as_str(), "\r\n"]));
-    let mut unread = r.shared.unread.lock().unwrap();
+    let mut unread = Lent::from(&r.shared.unread);
     let chunked = unread.as_ref().is_some_and(|u| u.chunked.is_some());
     let length = match &set_body {
         Some(b) => Some(b.len() as u64),
@@ -5039,7 +5040,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
                 Some(Response { status: 499, ..Response::default() })
             }
             Err(NoAnswer::TimedOut(action)) => { why = format!("{TIMED_OUT} while {action}"); Some(special(504)) }
-            Err(NoAnswer::Late) => { r.shared.timedout.store(true, Ordering::Relaxed); Some(Response { status: 408, ..Response::default() }) }
+            Err(NoAnswer::Late) => { r.shared.timedout.set(true); Some(Response { status: 408, ..Response::default() }) }
             Err(NoAnswer::Closed(msg) | NoAnswer::Other(msg)) => { why = msg; None }
             Err(NoAnswer::Unconnected(how, msg)) => { (severity, why) = (how, msg); None }
         };
@@ -5159,8 +5160,8 @@ fn accel_redirect(mut resp: Response, to: String) -> Response {
 }
 
 fn updater(r: &Request) -> Request {
-    let shared = crate::vars::Shared { number: r.shared.number, updater: true, vars: r.shared.vars.lock().unwrap().clone().into(), id: r.shared.id.clone(), ..Default::default() };
-    Request { shared: Arc::new(shared), ..r.clone() }
+    let shared = crate::vars::Shared { number: r.shared.number, updater: true, vars: r.shared.vars.borrow().clone().into(), id: r.shared.id.clone(), ..Default::default() };
+    Request { shared: Rc::new(shared), ..r.clone() }
 }
 
 fn location_headers(r: &Request, level: &Level, resp: &mut Response) {
@@ -5670,6 +5671,25 @@ pub fn bound(peer: &SocketAddr, (local, transparent): (SocketAddr, bool)) -> Opt
     Some(s)
 }
 
+struct Lent<'a, T> { home: &'a RefCell<Option<T>>, out: Option<T> }
+
+impl<'a, T> From<&'a RefCell<Option<T>>> for Lent<'a, T> {
+    fn from(home: &'a RefCell<Option<T>>) -> Self { Lent { out: home.take(), home } }
+}
+
+impl<T> std::ops::Deref for Lent<'_, T> {
+    type Target = Option<T>;
+    fn deref(&self) -> &Option<T> { &self.out }
+}
+
+impl<T> std::ops::DerefMut for Lent<'_, T> {
+    fn deref_mut(&mut self) -> &mut Option<T> { &mut self.out }
+}
+
+impl<T> Drop for Lent<'_, T> {
+    fn drop(&mut self) { self.home.replace(self.out.take()); }
+}
+
 #[derive(Debug)]
 pub struct Unread { left: u64, chunked: Option<Chunked>, rest: Vec<u8>, cut: bool, wait: Option<Duration>, expired: Option<Arc<std::sync::atomic::AtomicBool>> }
 
@@ -5853,7 +5873,7 @@ type Found<'a> = route::Found<'a, Runtime>;
 fn located<'a>(server: &'a Server, r: &Request, uri: &str) -> Found<'a> {
     let (found, _, regex, failed) = route::search(server, uri, &r.shared.steps);
     location_captures(server, regex, r, uri);
-    r.shared.unlocated.store(failed.is_some(), std::sync::atomic::Ordering::Relaxed);
+    r.shared.unlocated.set(failed.is_some());
     if let Some(failed) = failed { log_at(found.1, r, "alert", &failed.0, ""); }
     (found.0, route::limited(found.1, &r.method).unwrap_or(found.1), found.2)
 }
@@ -6061,14 +6081,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_lent_value_goes_back_changed_and_leaves_its_cell_free() {
+        let home = RefCell::new(Some(4));
+        let mut lent = Lent::from(&home);
+        assert!(home.try_borrow_mut().is_ok_and(|h| h.is_none()));
+        if let Some(n) = lent.as_mut() { *n -= 1; }
+        drop(lent);
+        assert_eq!(home.take(), Some(3));
+        let mut waiting = Box::pin(async { let _lent = Lent::from(&home); std::future::pending::<()>().await });
+        home.replace(Some(5));
+        assert!(waiting.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending() && home.borrow().is_none());
+        drop(waiting);
+        assert_eq!(home.take(), Some(5));
+    }
+
+    #[test]
     fn a_background_update_keeps_the_captures_and_variables() {
         let r = crate::vars::tests::request();
         let re = twinx_engine::pattern::Regex::new("/(reg)(?P<name>exp)", false).unwrap();
         r.set_captures(&re, &re.captures("/regexp.html", &Default::default()).unwrap().unwrap());
         r.set_var("v", "1".to_string());
         let u = updater(&r);
-        assert!(u.shared.updater && !Arc::ptr_eq(&u.shared, &r.shared));
-        let vars = u.shared.vars.lock().unwrap().clone();
+        assert!(u.shared.updater && !Rc::ptr_eq(&u.shared, &r.shared));
+        let vars = u.shared.vars.borrow().clone();
         for (n, v) in [("1", "reg"), ("name", "exp"), ("v", "1")] { assert!(vars.contains(&(n.to_string(), v.to_string())), "{n}"); }
     }
 
@@ -10224,7 +10259,7 @@ pub(crate) mod tests {
             let (mut client, mut out) = pair().await;
             if let Some(u) = &rest { out.write_all(if u.chunked.is_some() { b"1\r\nc\r\n0\r\n\r\n" } else { b"c" }).await.unwrap(); }
             let (parsed, r) = request(head);
-            *r.shared.unread.lock().unwrap() = rest;
+            *r.shared.unread.borrow_mut() = rest;
             let found = located(&config.servers[0], &r, &r.uri);
             answer(&config.servers[0], &r, parsed, found, Some(&mut client)).await.0.status
         })
@@ -11398,7 +11433,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let answer = |target: &str| {
             let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n"));
             let status = block_on(respond(s, &r, Ok(()), location(s, &r.uri), None)).0.status;
-            (status, r.shared.vars.lock().unwrap().clone())
+            (status, r.shared.vars.borrow().clone())
         };
         assert_eq!(answer("/a").1, [("who".to_string(), "/x/a".to_string())]);
         assert_eq!(answer("/b").0, 401);
@@ -12304,7 +12339,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let (_, r) = request(&format!("GET {uri} HTTP/1.0\n\n"));
             let (path, level, _) = located(s, &r, uri);
             let i = s.locations.iter().position(|l| std::ptr::eq(&l.level, level)).unwrap();
-            let capture = r.shared.vars.lock().unwrap().iter().find(|v| v.0 == "1").map(|v| v.1.clone());
+            let capture = r.shared.vars.borrow().iter().find(|v| v.0 == "1").map(|v| v.1.clone());
             (path.to_string(), i, capture)
         };
         let path = |uri: &str| found(uri).0;

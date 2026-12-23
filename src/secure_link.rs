@@ -12,7 +12,7 @@ pub fn value(link: &SecureLink, r: &Request, s: &Sent) -> Option<Vec<u8>> {
         Some(at) => {
             let text = &value[at + 1..];
             let expires = seconds(text).filter(|&t| t > 0)?;
-            *r.shared.secure_link_expires.lock().unwrap() = Some(text.to_vec());
+            *r.shared.secure_link_expires.borrow_mut() = Some(text.to_vec());
             (&value[..at], expires)
         }
         None => (&value[..], 0),

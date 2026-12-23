@@ -462,7 +462,7 @@ pub fn explain(Accepted { config, passes, .. }: &Accepted, ask: &Ask) -> Result<
     let first = followed.steps.iter().position(|s| matches!(s, Step::Location(_))).filter(|_| !going.server_moved).map(|i| followed.steps.remove(i));
     lines.push(location_line(server, if let Some(Step::Location(found)) = first { found } else { location }));
     lines.extend(followed.steps.into_iter().map(|s| match s { Step::Location(found) => location_line(server, found), Step::Said(line) => line }));
-    to.shared.rewritten.store(!going.valid, std::sync::atomic::Ordering::Relaxed);
+    to.shared.rewritten.set(!going.valid);
     let (location, ended) = match followed.answer {
         Answer::Location(found) => (found.map(|i| &server.locations[i]), false),
         _ => (None, true),
@@ -507,7 +507,7 @@ impl Values for Explained<'_, '_, '_> {
 
 impl Env for Explained<'_, '_, '_> {
     fn set_var(&mut self, name: &str, value: Value) {
-        if matches!(value, Value::Unknown) && self.0.to.peer == UNKNOWN_CLIENT { return self.0.to.shared.vars.lock().unwrap().retain(|v| v.0 != name) }
+        if matches!(value, Value::Unknown) && self.0.to.peer == UNKNOWN_CLIENT { return self.0.to.shared.vars.borrow_mut().retain(|v| v.0 != name) }
         self.0.set_var(name, value)
     }
     fn set_captures(&mut self, captures: Vec<(String, Vec<u8>)>) { self.0.set_captures(captures) }
@@ -690,7 +690,7 @@ fn header_lines(level: &ReadLevel, r: &crate::vars::Request) -> Vec<String> {
 }
 
 fn later(v: &Var, r: &crate::vars::Request) -> bool {
-    if let Var::User(name) = v { return !r.shared.vars.lock().unwrap().iter().any(|v| v.0 == *name) }
+    if let Var::User(name) = v { return !r.shared.vars.borrow().iter().any(|v| v.0 == *name) }
     let of_client = matches!(v, Var::RemoteAddr | Var::BinaryRemoteAddr | Var::RealipRemote(_) | Var::ProxyAddXForwardedFor | Var::Geo(_) | Var::Geoip(_) | Var::Map(_) | Var::Split(_));
     of_client && r.peer == UNKNOWN_CLIENT || matches!(v,
         Var::Status | Var::BytesSent | Var::BodyBytesSent | Var::RequestCompletion | Var::GzipRatio | Var::LimitReq | Var::LimitConn | Var::LimitRate
@@ -1102,7 +1102,7 @@ mod tests {
         let local: SocketAddr = "127.0.0.1:8080".parse().unwrap();
         for (host, uri) in [("a", "/rs"), ("a", "//rs"), ("a", "/"), ("b1", "/x"), ("b1", "//p/"), ("b1", "/p"), ("other", "/rs?q"), ("other", "/../x")] {
             let head = format!("GET {uri} HTTP/1.1\r\nHost: {host}\r\n\r\n");
-            let seen = |at: &str, found: Option<usize>, r: crate::vars::Request| (at.to_string(), found, r.uri.clone(), r.captures.clone(), r.shared.vars.lock().unwrap().clone());
+            let seen = |at: &str, found: Option<usize>, r: crate::vars::Request| (at.to_string(), found, r.uri.clone(), r.captures.clone(), r.shared.vars.borrow().clone());
             let plain = crate::http::route(&read, &local.into(), local, &head).map(|(s, i, r)| seen(&s.at, i, r));
             assert_eq!(plain, crate::http::route(&built, &local, local, &head).map(|(s, i, r)| seen(&s.at, i, r)), "{host} {uri}");
         }

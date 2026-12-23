@@ -11,11 +11,12 @@ pub struct Ctx {
     set: Option<[u32; 4]>,
     cookie: String,
     reset: bool,
+    nested: bool,
     pub logs: Vec<(&'static str, String)>,
 }
 
 fn ctx<R>(of: &Userid, r: &Request, f: impl FnOnce(&mut Ctx) -> R) -> R {
-    let mut held = r.shared.userid_ctx.lock().unwrap();
+    let Ok(mut held) = r.shared.userid_ctx.try_borrow_mut() else { return f(&mut Ctx { nested: true, ..got(of, r) }) };
     let ctx = held.get_or_insert_with(|| got(of, r));
     f(ctx)
 }
@@ -36,7 +37,7 @@ fn got(of: &Userid, r: &Request) -> Ctx {
 }
 
 fn create(of: &Userid, r: &Request, ctx: &mut Ctx) {
-    if ctx.set.is_some() { return }
+    if ctx.set.is_some() || ctx.nested { return }
     if let Some(got) = ctx.got {
         let reset = Template::requested(r, "$uid_reset").map(|t| t.render(r, &Sent::default())).unwrap_or_default();
         if reset.is_empty() || reset == "0" {
@@ -145,5 +146,15 @@ mod tests {
         let mut again = crate::vars::tests::request();
         again.headers = back.headers.clone();
         assert!(headers(&marked, &again).0[0].1.starts_with(&format!("uid={}t=; path=/", &cookie[4..26])));
+    }
+
+    #[test]
+    fn a_reset_that_reads_the_cookie_again_finds_it() {
+        let (u, mut r) = (conf(&[]), crate::vars::tests::request());
+        r.headers.push(("Cookie".into(), "uid=fwAAAVhvYWRkMDAwAwMDAg==".into()));
+        let first = got_value(&u, &r);
+        assert!(first.is_some());
+        ctx(&u, &r, |_| assert_eq!((got_value(&u, &r), set_value(&u, &r)), (first.clone(), None)));
+        assert_eq!(got_value(&u, &r), first);
     }
 }

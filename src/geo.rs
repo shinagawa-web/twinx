@@ -3,9 +3,9 @@ use crate::vars::{Render, Request, Sent};
 
 pub fn cached(geo: &Geo, r: &Request, s: &Sent) -> String {
     let key = std::ptr::from_ref(geo) as usize;
-    if let Some(v) = r.shared.geo.lock().unwrap().iter().find(|v| v.0 == key && !geo.volatile) { return v.1.clone() }
+    if let Some(v) = r.shared.geo.borrow().iter().find(|v| v.0 == key && !geo.volatile) { return v.1.clone() }
     let value = value(geo, r, s);
-    if !geo.volatile { r.shared.geo.lock().unwrap().push((key, value.clone())) }
+    if !geo.volatile { r.shared.geo.borrow_mut().push((key, value.clone())) }
     value
 }
 

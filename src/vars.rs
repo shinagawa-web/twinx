@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -14,47 +14,47 @@ pub use twinx_engine::vars::{add_set, add_user, builtin_in, changeable, nginx_ha
 #[derive(Debug, Default)]
 pub struct Shared {
     pub number: u64,
-    pub unread: std::sync::Mutex<Option<crate::http::Unread>>,
+    pub unread: RefCell<Option<crate::http::Unread>>,
     pub limit_rate: Rate,
-    pub vars: std::sync::Mutex<Vec<(String, String)>>,
-    pub geo: std::sync::Mutex<Vec<(usize, String)>>,
-    pub unparsed: std::sync::OnceLock<String>,
-    pub trailers: std::sync::Mutex<Vec<(String, String)>>,
-    pub cache_status: std::sync::Mutex<Option<&'static str>>,
+    pub vars: RefCell<Vec<(String, String)>>,
+    pub geo: RefCell<Vec<(usize, String)>>,
+    pub unparsed: OnceCell<String>,
+    pub trailers: RefCell<Vec<(String, String)>>,
+    pub cache_status: RefCell<Option<&'static str>>,
     pub updater: bool,
     pub subrequest: bool,
-    pub background: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-    pub mirrors: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
-    pub config: std::sync::OnceLock<std::sync::Arc<crate::conf::Config>>,
-    pub err_status: std::sync::atomic::AtomicU16,
-    pub files: std::sync::Mutex<Option<Files>>,
-    pub id: std::sync::Arc<std::sync::OnceLock<String>>,
+    pub background: RefCell<Option<tokio::task::JoinHandle<()>>>,
+    pub mirrors: RefCell<Vec<tokio::task::JoinHandle<()>>>,
+    pub config: OnceCell<std::sync::Arc<crate::conf::Config>>,
+    pub err_status: Cell<u16>,
+    pub files: RefCell<Option<Files>>,
+    pub id: std::rc::Rc<OnceCell<String>>,
     pub fd: Option<i32>,
-    pub completion: std::sync::OnceLock<bool>,
-    pub gzip: std::sync::Mutex<Option<(u64, u64)>>,
-    pub nodelay: std::sync::atomic::AtomicBool,
-    pub rewritten: std::sync::atomic::AtomicBool,
-    pub unlocated: std::sync::atomic::AtomicBool,
+    pub completion: OnceCell<bool>,
+    pub gzip: RefCell<Option<(u64, u64)>>,
+    pub nodelay: Cell<bool>,
+    pub rewritten: Cell<bool>,
+    pub unlocated: Cell<bool>,
     pub steps: twinx_engine::backtrack::Steps,
-    pub internal: std::sync::atomic::AtomicBool,
-    pub body_read: std::sync::atomic::AtomicBool,
-    pub timedout: std::sync::atomic::AtomicBool,
-    pub reset_timedout: std::sync::atomic::AtomicBool,
-    pub limit_req: std::sync::OnceLock<&'static str>,
-    pub limited: std::sync::Mutex<Option<Box<crate::http::Response>>>,
-    pub limit_conn: std::sync::OnceLock<&'static str>,
-    pub realip: std::sync::OnceLock<(SocketAddr, SocketAddr)>,
-    pub held: std::sync::Arc<std::sync::Mutex<Vec<crate::limit::Held>>>,
-    pub referers: std::sync::Mutex<Option<std::sync::Arc<crate::referer::Referers>>>,
-    pub browser: std::sync::Mutex<Option<std::sync::Arc<crate::browser::Browser>>>,
-    pub secure_link: std::sync::Mutex<Option<std::sync::Arc<crate::secure_link::SecureLink>>>,
-    pub secure_link_expires: std::sync::Mutex<Option<Vec<u8>>>,
-    pub slice_range: std::sync::Mutex<Option<String>>,
-    pub userid: std::sync::Mutex<Option<std::sync::Arc<crate::userid::Userid>>>,
-    pub userid_ctx: std::sync::Mutex<Option<crate::userid::Ctx>>,
-    pub uninitialized: std::sync::Mutex<Option<Vec<(std::sync::Arc<crate::log::Log>, usize)>>>,
-    pub warned: std::sync::Mutex<Vec<String>>,
-    pub tables: std::sync::Mutex<Option<std::sync::Arc<Tables>>>,
+    pub internal: Cell<bool>,
+    pub body_read: Cell<bool>,
+    pub timedout: Cell<bool>,
+    pub reset_timedout: Cell<bool>,
+    pub limit_req: OnceCell<&'static str>,
+    pub limited: RefCell<Option<Box<crate::http::Response>>>,
+    pub limit_conn: OnceCell<&'static str>,
+    pub realip: OnceCell<(SocketAddr, SocketAddr)>,
+    pub held: std::rc::Rc<RefCell<Vec<crate::limit::Held>>>,
+    pub referers: RefCell<Option<std::sync::Arc<crate::referer::Referers>>>,
+    pub browser: RefCell<Option<std::sync::Arc<crate::browser::Browser>>>,
+    pub secure_link: RefCell<Option<std::sync::Arc<crate::secure_link::SecureLink>>>,
+    pub secure_link_expires: RefCell<Option<Vec<u8>>>,
+    pub slice_range: RefCell<Option<String>>,
+    pub userid: RefCell<Option<std::sync::Arc<crate::userid::Userid>>>,
+    pub userid_ctx: RefCell<Option<crate::userid::Ctx>>,
+    pub uninitialized: RefCell<Option<Vec<(std::sync::Arc<crate::log::Log>, usize)>>>,
+    pub warned: RefCell<Vec<String>>,
+    pub tables: RefCell<Option<std::sync::Arc<Tables>>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -136,7 +136,7 @@ pub struct Request {
     pub upstream_past: Option<Box<[Option<String>; 8]>>,
     pub upstream: Vec<(String, String)>,
     pub captures: Vec<(String, String)>,
-    pub shared: std::sync::Arc<Shared>,
+    pub shared: std::rc::Rc<Shared>,
     pub ssl: Option<std::sync::Arc<crate::tls::Session>>,
 }
 
@@ -153,11 +153,11 @@ impl Request {
 
     pub fn read_length(&self) -> Option<u64> {
         let chunked = self.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("transfer-encoding"));
-        if !chunked || !self.shared.body_read.load(std::sync::atomic::Ordering::Relaxed) { return None }
+        if !chunked || !self.shared.body_read.get() { return None }
         Some(self.body_file.as_ref().map_or(self.body.len() as u64, |f| std::fs::metadata(f).map_or(0, |m| m.len())))
     }
 
-    pub fn rewritten(&self) -> bool { self.shared.rewritten.load(std::sync::atomic::Ordering::Relaxed) }
+    pub fn rewritten(&self) -> bool { self.shared.rewritten.get() }
 
     fn past(&self, i: usize) -> Option<&str> { self.upstream_past.as_ref()?[i].as_deref() }
 
@@ -167,9 +167,9 @@ impl Request {
         past.iter_mut().zip(states).for_each(|(past, now)| *past = after(past.as_deref(), now));
     }
 
-    pub fn internal(&self) -> bool { self.shared.internal.load(std::sync::atomic::Ordering::Relaxed) }
+    pub fn internal(&self) -> bool { self.shared.internal.get() }
 
-    pub fn set_internal(&self) { self.shared.internal.store(true, std::sync::atomic::Ordering::Relaxed) }
+    pub fn set_internal(&self) { self.shared.internal.set(true) }
 
     pub fn request_uri(&self) -> &str { self.shared.unparsed.get().unwrap_or(&self.target) }
 
@@ -185,7 +185,7 @@ impl Request {
     }
 
     pub fn set_var(&self, name: &str, value: String) {
-        let mut vars = self.shared.vars.lock().unwrap();
+        let mut vars = self.shared.vars.borrow_mut();
         vars.retain(|v| v.0 != name);
         vars.push((name.to_string(), value));
     }
@@ -198,7 +198,7 @@ impl Request {
     }
 
     pub fn clear_captures(&self) {
-        self.shared.vars.lock().unwrap().retain(|v| !v.0.bytes().all(|c| c.is_ascii_digit()));
+        self.shared.vars.borrow_mut().retain(|v| !v.0.bytes().all(|c| c.is_ascii_digit()));
     }
 
     pub fn set_byte_captures(&self, re: &BytesRegex, caps: &BytesCaptures) {
@@ -210,15 +210,15 @@ impl Request {
 }
 
 #[derive(Debug)]
-pub struct Rate(std::sync::atomic::AtomicU64);
+pub struct Rate(Cell<u64>);
 
 impl Default for Rate {
-    fn default() -> Rate { Rate(std::sync::atomic::AtomicU64::new(u64::MAX)) }
+    fn default() -> Rate { Rate(Cell::new(u64::MAX)) }
 }
 
 impl Rate {
-    pub fn set(&self, rate: u64) { self.0.store(rate, std::sync::atomic::Ordering::Relaxed) }
-    pub fn get(&self) -> Option<u64> { Some(self.0.load(std::sync::atomic::Ordering::Relaxed)).filter(|r| *r != u64::MAX) }
+    pub fn set(&self, rate: u64) { self.0.set(rate) }
+    pub fn get(&self) -> Option<u64> { Some(self.0.get()).filter(|r| *r != u64::MAX) }
 }
 
 #[derive(Default)]
@@ -233,13 +233,13 @@ impl std::fmt::Debug for Tables {
 }
 
 fn uninitialized(r: &Request, name: &str) {
-    if !r.shared.tables.lock().unwrap().as_ref().is_some_and(|t| t.set.iter().any(|n| n == name)) { return }
+    if !r.shared.tables.borrow().as_ref().is_some_and(|t| t.set.iter().any(|n| n == name)) { return }
     {
-        let mut warned = r.shared.warned.lock().unwrap();
+        let mut warned = r.shared.warned.borrow_mut();
         if warned.iter().any(|n| n == name) { return }
         warned.push(name.to_string());
     }
-    let Some(logs) = r.shared.uninitialized.lock().unwrap().clone() else { return };
+    let Some(logs) = r.shared.uninitialized.borrow().clone() else { return };
     crate::http::log_to(&logs, r, "warn", &format!("using uninitialized \"{name}\" variable"), "");
 }
 
@@ -306,7 +306,7 @@ pub trait Evaluate: Sized {
 
 impl Evaluate for Var {
     fn requested(r: &Request, name: &str) -> Option<Var> {
-        let tables = r.shared.tables.lock().unwrap().clone();
+        let tables = r.shared.tables.borrow().clone();
         match tables {
             Some(t) => Var::named_in(&t.names, name),
             None => Var::named(name),
@@ -318,7 +318,7 @@ impl Evaluate for Var {
             Var::Uri | Var::RequestMethod if r.method.is_empty() => return None,
             Var::Uri => r.uri.clone(),
             Var::RequestMethod => r.method.clone(),
-            Var::Status => format!("{:03}", if s.status == 0 { r.shared.err_status.load(std::sync::atomic::Ordering::Relaxed) } else { s.status }),
+            Var::Status => format!("{:03}", if s.status == 0 { r.shared.err_status.get() } else { s.status }),
             Var::RequestLength => r.length.to_string(),
             Var::RequestTime => seconds(crate::clock::tick_instant().saturating_duration_since(r.started.instant())),
             Var::BytesSent => s.bytes.to_string(),
@@ -365,28 +365,28 @@ impl Evaluate for Var {
             Var::SslAlpnProtocol => r.ssl.as_ref()?.alpn.clone(),
             Var::SslNone => { r.ssl.as_ref()?; String::new() }
             Var::SslEarlyData => if r.ssl.as_ref()?.early && r.requests == 1 { "1".to_string() } else { String::new() },
-            Var::DocumentRoot => r.shared.files.lock().unwrap().clone()?.root(r, s),
-            Var::FastcgiScriptName => r.shared.files.lock().unwrap().clone()?.fastcgi_split(r).0,
-            Var::FastcgiPathInfo => r.shared.files.lock().unwrap().clone()?.fastcgi_split(r).1,
-            Var::RealpathRoot => std::fs::canonicalize(r.shared.files.lock().unwrap().clone()?.root(r, s)).ok()?.display().to_string(),
-            Var::RequestFilename => r.shared.files.lock().unwrap().clone()?.filename(r, s)?,
+            Var::DocumentRoot => r.shared.files.borrow().clone()?.root(r, s),
+            Var::FastcgiScriptName => r.shared.files.borrow().clone()?.fastcgi_split(r).0,
+            Var::FastcgiPathInfo => r.shared.files.borrow().clone()?.fastcgi_split(r).1,
+            Var::RealpathRoot => std::fs::canonicalize(r.shared.files.borrow().clone()?.root(r, s)).ok()?.display().to_string(),
+            Var::RequestFilename => r.shared.files.borrow().clone()?.filename(r, s)?,
             Var::RequestId => r.shared.id.get_or_init(request_id).clone(),
             Var::InvalidReferer => {
-                let referers = r.shared.referers.lock().unwrap().clone();
+                let referers = r.shared.referers.borrow().clone();
                 let referer = r.headers.iter().find(|h| h.0.eq_ignore_ascii_case("referer")).map(|h| h.1.as_str());
                 if referers.is_none_or(|v| v.valid(referer, &Default::default(), &mut |failed| regex_failed(r, &failed))) { String::new() } else { "1".to_string() }
             }
             Var::Browser(modern) => {
-                let browser = r.shared.browser.lock().unwrap().clone();
+                let browser = r.shared.browser.borrow().clone();
                 crate::browser::Browser::value(browser.as_deref(), r.headers.iter().find(|h| h.0.eq_ignore_ascii_case("user-agent")).map(|h| h.1.as_str()), *modern)
             }
             Var::Msie => if r.headers.iter().find(|h| h.0.eq_ignore_ascii_case("user-agent")).is_some_and(|h| crate::browser::msie(&h.1)) { "1".to_string() } else { String::new() },
-            Var::SecureLink => { let link = r.shared.secure_link.lock().unwrap().clone(); return crate::secure_link::value(link.as_deref()?, r, s) }
-            Var::SecureLinkExpires => return r.shared.secure_link_expires.lock().unwrap().clone(),
-            Var::UidGot => { let u = r.shared.userid.lock().unwrap().clone(); return crate::userid::got_value(u.as_deref()?, r).map(String::into_bytes) }
-            Var::UidSet => { let u = r.shared.userid.lock().unwrap().clone(); return crate::userid::set_value(u.as_deref()?, r).map(String::into_bytes) }
+            Var::SecureLink => { let link = r.shared.secure_link.borrow().clone(); return crate::secure_link::value(link.as_deref()?, r, s) }
+            Var::SecureLinkExpires => return r.shared.secure_link_expires.borrow().clone(),
+            Var::UidGot => { let u = r.shared.userid.borrow().clone(); return crate::userid::got_value(u.as_deref()?, r).map(String::into_bytes) }
+            Var::UidSet => { let u = r.shared.userid.borrow().clone(); return crate::userid::set_value(u.as_deref()?, r).map(String::into_bytes) }
             Var::UidReset => String::new(),
-            Var::SliceRange => r.shared.slice_range.lock().unwrap().clone()?,
+            Var::SliceRange => r.shared.slice_range.borrow().clone()?,
             Var::IsArgs => (if Var::Args.value(r, s, now).is_some_and(|a| !a.is_empty()) { "?" } else { "" }).to_string(),
             Var::NginxVersion => env!("CARGO_PKG_VERSION").to_string(),
             Var::Hostname => hostname().to_string(),
@@ -396,19 +396,19 @@ impl Evaluate for Var {
             Var::LimitConn => r.shared.limit_conn.get()?.to_string(),
             Var::ProxyProtocol(server, port) => { let p = crate::proxy_protocol::of(r.shared.number)?; let a = if *server { p.dst } else { p.src }?; if *port { a.port().to_string() } else { a.ip().to_string() } }
             Var::RealipRemote(port) => { let a = r.shared.realip.get().map_or(r.peer, |a| a.0); if *port { a.port().to_string() } else { a.ip().to_string() } }
-            Var::GzipRatio => ratio((*r.shared.gzip.lock().unwrap())?)?,
+            Var::GzipRatio => ratio((*r.shared.gzip.borrow_mut())?)?,
             Var::ProxyProtocolTlv(name) => return crate::proxy_protocol::of(r.shared.number)?.tlv(name),
             Var::SslClient(var) => r.ssl.as_ref()?.client_var(var),
             Var::LimitRate => r.shared.limit_rate.get().unwrap_or(0).to_string(),
             Var::Capture(name) => r.captures.iter().find(|c| c.0 == *name)?.1.clone(),
             Var::Unprovided(_) => return None,
             Var::User(name) => {
-                let found = r.shared.vars.lock().unwrap().iter().find(|v| v.0 == *name).map(|v| v.1.clone());
+                let found = r.shared.vars.borrow().iter().find(|v| v.0 == *name).map(|v| v.1.clone());
                 found.or_else(|| { uninitialized(r, name); None })?
             }
             Var::UpstreamAddr => after(r.past(0), s.upstream_addr.clone())?,
             Var::UpstreamStatus => after(r.past(1), s.upstream_status.clone())?,
-            Var::UpstreamCacheStatus => r.shared.cache_status.lock().unwrap().map(str::to_string)?,
+            Var::UpstreamCacheStatus => r.shared.cache_status.borrow().map(str::to_string)?,
             Var::UpstreamBytes(i) => after(r.past(5 + *i), s.lengths(*i))?,
             Var::UpstreamTime(i) => after(r.past(2 + *i), s.times(*i))?,
             Var::ProxyHost => s.proxy_host.clone()?,
@@ -429,12 +429,15 @@ impl Evaluate for Var {
             Var::SentTrailer(name) => joined(&s.trailers, name, ", ")?,
             Var::UpstreamHttp(name) => joined(if s.upstream.is_empty() { &r.upstream } else { &s.upstream }, name, ", ")?,
             Var::UpstreamCookie(name) => set_cookie(if s.upstream.is_empty() { &r.upstream } else { &s.upstream }, name)?,
-            Var::UpstreamTrailer(name) => joined(&r.shared.trailers.lock().unwrap(), name, ", ")?,
+            Var::UpstreamTrailer(name) => joined(&r.shared.trailers.borrow_mut(), name, ", ")?,
             Var::Geo(geo) => crate::geo::cached(geo, r, s),
             Var::Geoip(name) => return crate::geoip::value(name, r),
             Var::Map(map) => crate::map::value(map, r, s)?,
             Var::Split(split) => crate::split::value(split, r, s)?,
-            Var::Set(name, var) => match r.shared.vars.lock().unwrap().iter().find(|v| v.0 == *name) { Some(v) => v.1.clone(), None => return var.value(r, s, now) },
+            Var::Set(name, var) => {
+                let found = r.shared.vars.borrow().iter().find(|v| v.0 == *name).map(|v| v.1.clone());
+                match found { Some(v) => v, None => return var.value(r, s, now) }
+            }
         }.as_str()))
     }
 }
@@ -645,7 +648,7 @@ pub(crate) mod tests {
         assert_eq!(t.render(&r, &Sent::default()), "[]");
         r.headers.push(("Transfer-Encoding".into(), "chunked".into()));
         assert_eq!(t.render(&r, &Sent::default()), "[]");
-        r.shared.body_read.store(true, std::sync::atomic::Ordering::Relaxed);
+        r.shared.body_read.set(true);
         assert_eq!(t.render(&r, &Sent::default()), "[2]");
         r.body.clear();
         assert_eq!(t.render(&r, &Sent::default()), "[0]");
@@ -676,32 +679,32 @@ pub(crate) mod tests {
         let r = request();
         let t = Template::parse("[$document_root][$request_filename][$realpath_root]").unwrap();
         assert_eq!(t.render(&r, &Sent::default()), "[][][]");
-        *r.shared.files.lock().unwrap() = Some(Files { root: "/no/such/root".into(), ..Files::default() });
+        *r.shared.files.borrow_mut() = Some(Files { root: "/no/such/root".into(), ..Files::default() });
         assert_eq!(t.render(&r, &Sent::default()), "[/no/such/root][/no/such/root/a][]");
         let alias = |alias_vars: Option<Template>, alias_len| Files { alias: Some("/al/".into()), alias_vars, alias_len, prefix: "/".into(), ..Files::default() };
-        *r.shared.files.lock().unwrap() = Some(alias(None, Some(1)));
+        *r.shared.files.borrow_mut() = Some(alias(None, Some(1)));
         assert_eq!(t.render(&r, &Sent::default()), "[/al/][/al/a][]");
-        *r.shared.files.lock().unwrap() = Some(alias(None, None));
+        *r.shared.files.borrow_mut() = Some(alias(None, None));
         assert_eq!(t.render(&r, &Sent::default()), "[/al/][/al/][]");
-        *r.shared.files.lock().unwrap() = Some(alias(Some(Template::parse("/x$uri").unwrap()), None));
+        *r.shared.files.borrow_mut() = Some(alias(Some(Template::parse("/x$uri").unwrap()), None));
         assert_eq!(t.render(&r, &Sent::default()), "[/x/a][/x/a][]");
-        r.shared.rewritten.store(true, std::sync::atomic::Ordering::Relaxed);
+        r.shared.rewritten.set(true);
         assert_eq!(t.render(&r, &Sent::default()), "[/x/a][][]");
-        r.shared.rewritten.store(false, std::sync::atomic::Ordering::Relaxed);
-        *r.shared.files.lock().unwrap() = Some(Files { root: "/".into(), ..Files::default() });
+        r.shared.rewritten.set(false);
+        *r.shared.files.borrow_mut() = Some(Files { root: "/".into(), ..Files::default() });
         assert_eq!(Template::parse("$realpath_root").unwrap().render(&r, &Sent::default()), "/");
         let fcgi = Template::parse("[$fastcgi_script_name][$fastcgi_path_info]").unwrap();
         assert_eq!(fcgi.render(&r, &Sent::default()), "[/a][]");
         let split = |uri: &str| {
             let mut r = r.clone();
             r.uri = uri.into();
-            *r.shared.files.lock().unwrap() = Some(Files { fastcgi_split: Regex::new(r"^(.+\.php)(/.+)$", false).ok(), fastcgi_index: Some("index.php".into()), ..Files::default() });
+            *r.shared.files.borrow_mut() = Some(Files { fastcgi_split: Regex::new(r"^(.+\.php)(/.+)$", false).ok(), fastcgi_index: Some("index.php".into()), ..Files::default() });
             fcgi.render(&r, &Sent::default())
         };
         assert_eq!(split("/info.php/extra/path"), "[/info.php][/extra/path]");
         assert_eq!(split("/index.php"), "[/index.php][]");
         assert_eq!(split("/dir/"), "[/dir/index.php][]");
-        *r.shared.files.lock().unwrap() = Some(Files { root: "/".into(), ..Files::default() });
+        *r.shared.files.borrow_mut() = Some(Files { root: "/".into(), ..Files::default() });
         let t = Template::parse("$request_id $request_id").unwrap().render(&r, &Sent::default());
         assert!(t.len() == 65 && t[..32] == t[33..] && t[..32] != *request_id(), "{t}");
         let t = Template::parse("$is_args|$document_uri|$query_string|$request_completion|$proxy_protocol_addr|$tcpinfo_rtt").unwrap();
@@ -885,7 +888,7 @@ pub(crate) mod tests {
     #[test]
     fn connection_variables() {
         let t = Template::parse("$connection:$connection_requests:$connection_time").unwrap();
-        let r = Request { shared: std::sync::Arc::new(Shared { number: 7, ..Default::default() }), ..request() };
+        let r = Request { shared: std::rc::Rc::new(Shared { number: 7, ..Default::default() }), ..request() };
         assert!(t.render(&r, &Sent::default()).starts_with("7:2:0."));
     }
 
@@ -915,8 +918,8 @@ pub(crate) mod tests {
         assert_eq!(t.render(&r, &Sent { complete: true, ..Sent::default() }), "[]");
         let t = Template::parse("[$gzip_ratio][$upstream_trailer_x_a]").unwrap();
         assert_eq!(t.log_line(&r, &Sent::default(), Escape::Default), b"[-][-]");
-        *r.shared.gzip.lock().unwrap() = Some((800, 44));
-        r.shared.trailers.lock().unwrap().push(("X-A".into(), "b".into()));
+        *r.shared.gzip.borrow_mut() = Some((800, 44));
+        r.shared.trailers.borrow_mut().push(("X-A".into(), "b".into()));
         assert_eq!(t.render(&r, &Sent::default()), "[18.18][b]");
         assert_eq!([(1000, 3), (2000, 1001), (1999, 1000), (1, 0), (2, 3)].map(ratio), [Some("333.33".into()), Some("2.00".into()), Some("2.00".into()), None, Some("0.67".into())]);
     }

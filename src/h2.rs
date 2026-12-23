@@ -419,7 +419,7 @@ struct Open {
     body_timeout: Duration,
     heard: Option<Instant>,
     stalled: Option<Instant>,
-    held: Arc<std::sync::Mutex<Vec<crate::limit::Held>>>,
+    held: std::rc::Rc<std::cell::RefCell<Vec<crate::limit::Held>>>,
 }
 
 const CLOSED_NODES: usize = 32;

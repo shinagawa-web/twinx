@@ -11,16 +11,16 @@ const ENDS: usize = 1 << 20;
 const LONGEST_VARYING_BEHIND: usize = 255;
 
 #[derive(Debug)]
-pub struct Steps(std::sync::atomic::AtomicUsize);
+pub struct Steps(std::cell::Cell<usize>);
 
 impl Default for Steps {
     fn default() -> Steps { Steps(STEPS.into()) }
 }
 
 impl Steps {
-    pub fn left(&self) -> usize { self.0.load(std::sync::atomic::Ordering::Relaxed) }
+    pub fn left(&self) -> usize { self.0.get() }
 
-    pub fn set(&self, left: usize) { self.0.store(left, std::sync::atomic::Ordering::Relaxed) }
+    pub fn set(&self, left: usize) { self.0.set(left) }
 }
 
 type Set = [u64; 4];
