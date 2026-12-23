@@ -6016,13 +6016,13 @@ fn invalid_length(headers: &crate::vars::Lines) -> String {
 async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std::fs::File, u64, bool)>), level: &Level, mut client: Option<&mut Stream>, (time, bytes): (&mut [Option<u128>; 3], &mut [u64; 3]), rate: &dyn Fn(&Response) -> u64, unread: Option<&mut Unread>, max: u64, (upgrade, hints, watch): (bool, bool, bool)) -> Result<(Response, Option<Conn>), NoAnswer> {
     use NoAnswer::{Closed, Gone, Other, TimedOut};
     let invalid = |msg: &str| Other(format!("{msg} while {READING_HEAD}"));
-    let ended = conn.slot.as_ref().map(|slot| slot.lock().unwrap().ended.clone());
+    let ended = conn.slot.as_ref().filter(|_| unread.is_some()).map(|slot| slot.lock().unwrap().ended());
     let s = &mut conn.stream;
     let (wait, send) = (Some(level.proxy_read_timeout).filter(|t| !t.is_zero()), Some(level.proxy_send_timeout).filter(|t| !t.is_zero()));
     let mut answer = Vec::new();
-    let handed = conn.slot.as_ref().and_then(|slot| slot.lock().unwrap().asked.clone());
-    let head_method = handed.as_ref().map_or_else(|| req.starts_with(b"HEAD "), |h| h.head_method);
-    bytes[2] += handed.map_or(0, |h| h.length as u64) + send_with(s, req, file, send).await?;
+    let handed = conn.slot.as_ref().and_then(|slot| slot.lock().unwrap().asked.as_ref().map(|h| (h.head_method, h.length)));
+    let head_method = handed.map_or_else(|| req.starts_with(b"HEAD "), |h| h.0);
+    bytes[2] += handed.map_or(0, |h| h.1 as u64) + send_with(s, req, file, send).await?;
     let mut cut = false;
     if let Some(u) = unread {
         let answered = match s { Stream::Tcp(tcp) => std::os::fd::AsFd::as_fd(tcp).try_clone_to_owned().ok().and_then(|fd| TcpStream::from_std(fd.into()).ok()), _ => None };
@@ -6045,7 +6045,7 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
     let (head, given, end, (status, code)) = loop {
         let (end, code) = loop {
             let buf = &answer[..answer.len().min(level.proxy_buffer_size)];
-            let given = conn.slot.as_ref().and_then(|slot| slot.lock().unwrap().answered.as_ref().map(|a| a.length));
+            let given = conn.slot.as_ref().filter(|_| !buf.is_empty()).and_then(|slot| slot.lock().unwrap().answered.as_ref().map(|a| a.length));
             if let Some(end) = given.filter(|&n| n <= buf.len()) { break (Some(end), None) }
             if let Some(at) = line_end(buf).filter(|_| given.is_none()) {
                 let code = status_code(&buf[..at]);
@@ -6303,7 +6303,7 @@ impl<T> std::ops::DerefMut for Lent<'_, T> {
 }
 
 impl<T> Drop for Lent<'_, T> {
-    fn drop(&mut self) { self.home.replace(self.out.take()); }
+    fn drop(&mut self) { if self.out.is_some() || self.home.borrow().is_some() { self.home.replace(self.out.take()); } }
 }
 
 #[derive(Debug)]
