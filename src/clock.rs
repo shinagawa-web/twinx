@@ -53,12 +53,6 @@ pub fn msec() -> u64 {
     read(libc::CLOCK_MONOTONIC).as_millis() as u64
 }
 
-pub fn coarse() -> Instant {
-    static BASE: OnceLock<(Duration, Instant)> = OnceLock::new();
-    let (read_at, base) = BASE.get_or_init(|| (read(libc::CLOCK_MONOTONIC), Instant::now()));
-    *base + read(libc::CLOCK_MONOTONIC_COARSE).saturating_sub(*read_at)
-}
-
 #[derive(Clone, Copy)]
 struct Tick { wall_ms: u64, mono_ms: u64 }
 
@@ -160,14 +154,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn coarse_clocks_follow_the_precise_ones() {
+    fn seconds_follow_the_precise_clock() {
         let before = chrono::Utc::now().timestamp();
         let now = seconds();
         assert!((before - 1..=before + 1).contains(&now));
-        let first = coarse();
-        std::thread::sleep(Duration::from_millis(50));
-        let second = coarse();
-        assert!(second <= Instant::now() + Duration::from_millis(1) && second - first >= Duration::from_millis(30));
+    }
+
+    #[test]
+    fn what_begins_runs_at_once_and_goes_on_alone_if_it_waits() {
+        crate::stream::block_on(async {
+            let (seen, bell) = (std::rc::Rc::new(RefCell::new(Vec::new())), std::rc::Rc::new(crate::stream::Bell::default()));
+            let (first, second, rung) = (seen.clone(), seen.clone(), bell.clone());
+            begin(Box::pin(async move { first.borrow_mut().push("at once"); })).await;
+            begin(Box::pin(async move {
+                second.borrow_mut().push("begun");
+                rung.until(|| second.borrow().contains(&"rung")).await;
+                second.borrow_mut().push("ended");
+            })).await;
+            begin(Box::pin(async { panic!("only this one ends") })).await;
+            assert_eq!(*seen.borrow(), ["at once", "begun"]);
+            tokio::task::yield_now().await;
+            seen.borrow_mut().push("rung");
+            bell.ring();
+            while seen.borrow().len() < 4 { tokio::task::yield_now().await; }
+            assert_eq!(*seen.borrow(), ["at once", "begun", "rung", "ended"]);
+        });
     }
 
     #[test]

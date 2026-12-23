@@ -693,12 +693,12 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
         active.count.set(active.count.get() + 1);
         let (from, session, active) = ((conn.remote_address(), handshaking.get()), session.clone(), active.clone());
         let stopped = send.stopped();
-        crate::clock::spawn_local(async move {
+        crate::clock::begin(Box::pin(async move {
             request((send, recv), from, &session, (connected, number)).await;
             active.unheard.borrow_mut().add(stopped);
             active.count.set(active.count.get() - 1);
             active.done.ring();
-        });
+        })).await;
         if last { break }
     }
     let sent = conn.stats().frame_tx.stream;
@@ -2105,6 +2105,39 @@ mod tests {
         });
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(*got.borrow(), Some((true, true)));
+    }
+
+    #[test]
+    fn requests_that_come_together_are_answered_while_one_of_them_waits_for_its_head() {
+        let dir = std::env::temp_dir().join(format!("twinx-h3-together-{}", std::process::id()));
+        over_quic(configured(&dir, "location / { return 200 $uri; }"), |conn| async move {
+            let (mut asked, mut late) = (Vec::new(), None);
+            for i in 0..32 {
+                let (mut send, recv) = conn.open_bi().await.unwrap();
+                let head = head(&format!("/{i}"), &[]);
+                if i == 7 {
+                    send.write_all(&head[..9]).await.unwrap();
+                    late = Some((send, recv, head));
+                } else {
+                    send.write_all(&head).await.unwrap();
+                    send.finish().unwrap();
+                    asked.push((i, recv));
+                }
+            }
+            let answered = |i: usize, mut recv: RecvStream| async move {
+                let mut frames = Frames::default();
+                assert!(matches!(read_checked(&mut recv, &mut frames, None, true).await, Some(Ok((HEADERS, _)))));
+                let mut body = Vec::new();
+                while let Some(Ok((DATA, data))) = read_frame(&mut recv, &mut frames).await { body.extend(data); }
+                assert_eq!(body, format!("/{i}").into_bytes());
+            };
+            for (i, recv) in asked { answered(i, recv).await; }
+            let (mut send, recv, head) = late.unwrap();
+            send.write_all(&head[9..]).await.unwrap();
+            send.finish().unwrap();
+            answered(7, recv).await;
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

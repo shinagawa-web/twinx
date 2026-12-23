@@ -587,8 +587,8 @@ impl Upstream {
     }
 
     pub async fn take_in_turn(&self, addr: &Addr, tag: usize, h2: bool, waited: &mut bool) -> Option<Conn> {
-        let taken = self.take_for(addr, tag, h2);
-        if taken.is_some() || h2 || *waited || !self.crowded() { return taken }
+        if let Some(conn) = self.take_for(addr, tag, h2) { return Some(conn) }
+        if h2 || *waited || !self.crowded() { return None }
         *waited = true;
         let waiting = Waiting::new(&self.out);
         tokio::task::yield_now().await;
@@ -598,7 +598,8 @@ impl Upstream {
 
     fn crowded(&self) -> bool {
         let Some(keepalive) = &self.keepalive else { return false };
-        self.out.load(Ordering::Relaxed) as u64 > keepalive.max
+        let others = (self.out.load(Ordering::Relaxed) as u64).saturating_sub(1);
+        others > keepalive.max.saturating_mul(2)
             && self.cache.lock().unwrap().crowded.is_some_and(|at| crate::clock::since(at) < CROWDED)
     }
 
@@ -1217,7 +1218,7 @@ mod tests {
     }
 
     #[test]
-    fn after_a_full_pool_closed_one_a_request_takes_what_the_same_turn_gives_back() {
+    fn a_request_waits_a_turn_after_a_full_pool_closed_one_with_more_than_twice_its_size_out() {
         block_on(async {
             let (l, addr) = server();
             let u = keeping(Keepalive { max: 1, ..Keepalive::default() });
@@ -1225,14 +1226,14 @@ mod tests {
             u.put(one, addr.into(), 0);
             u.put(two, addr.into(), 0);
             assert!(u.take(&addr, 0).is_some());
-            let (_mine, others) = (u.held(0), u.held(0));
+            let (_held, one_more) = ([u.held(0), u.held(0), u.held(0)], u.held(0));
             let (other, mut three, mut waited) = (u.clone(), Some(three), false);
             crate::clock::spawn_local(async move { other.put(three.take().unwrap(), addr.into(), 0) });
             assert_eq!(port(&u.take_in_turn(&addr.into(), 0, false, &mut waited).await), Some(three_port));
             assert!(waited && !waits(&u, addr, &mut waited));
             assert!(waits(&u, addr, &mut false));
-            assert_eq!(u.out.load(Ordering::Relaxed), 2);
-            drop(others);
+            assert_eq!(u.out.load(Ordering::Relaxed), 4);
+            drop(one_more);
             assert!(!waits(&u, addr, &mut false));
         });
     }
@@ -1242,7 +1243,7 @@ mod tests {
         block_on(async {
             let (l, addr) = server();
             let u = keeping(Keepalive { max: 1, ..Keepalive::default() });
-            let _held = [u.held(0), u.held(0), u.held(0)];
+            let _held = [u.held(0), u.held(0), u.held(0), u.held(0)];
             assert!(!waits(&u, addr, &mut false));
             let (one, _a, _) = open(&l).await;
             u.put(one, addr.into(), 0);

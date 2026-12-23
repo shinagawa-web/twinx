@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::task::{Context, Poll, Waker, ready};
 use std::time::{Duration, Instant};
 
@@ -115,13 +115,43 @@ static HUFFMAN: [(u32, u8); 256] = [
     (0x7ffffeb, 27), (0xffffffe, 28), (0x7ffffec, 27), (0x7ffffed, 27), (0x7ffffee, 27), (0x7ffffef, 27), (0x7fffff0, 27), (0x3ffffee, 26),
 ];
 
-fn symbols() -> &'static [(u32, u32, u32, Vec<u8>)] {
-    static SYMBOLS: OnceLock<Vec<(u32, u32, u32, Vec<u8>)>> = OnceLock::new();
-    SYMBOLS.get_or_init(|| (5..=30).filter_map(|len| {
-        let mut of: Vec<_> = (0..=255u8).map(|c| (HUFFMAN[usize::from(c)], c)).filter(|(code, _)| u32::from(code.1) == len).map(|(code, c)| (code.0, c)).collect();
-        of.sort();
-        Some((len, of.first()?.0, (of.last()?.0 + 1) << (32 - len), of.into_iter().map(|(_, c)| c).collect()))
-    }).collect())
+struct Longer { len: u8, first: u32, limit: u32, at: usize }
+
+static SHORT: [(u8, u8); 256] = short();
+static LONG: ([Longer; 17], [u8; 256]) = long();
+
+const fn short() -> [(u8, u8); 256] {
+    let (mut table, mut c) = ([(0, u8::MAX); 256], 0);
+    while c < 256 {
+        let (code, len) = HUFFMAN[c];
+        if len <= 8 {
+            let (mut at, end) = ((code as usize) << (8 - len), (code as usize + 1) << (8 - len));
+            while at < end { table[at] = (c as u8, len); at += 1; }
+        }
+        c += 1;
+    }
+    table
+}
+
+const fn long() -> ([Longer; 17], [u8; 256]) {
+    let (mut lengths, mut octets) = ([const { Longer { len: 0, first: 0, limit: 0, at: 0 } }; 17], [0; 256]);
+    let (mut len, mut i, mut at) = (9, 0, 0);
+    while len <= 30 {
+        let (mut first, mut count, mut c) = (u32::MAX, 0, 0);
+        while c < 256 {
+            if HUFFMAN[c].1 == len { count += 1; if HUFFMAN[c].0 < first { first = HUFFMAN[c].0; } }
+            c += 1;
+        }
+        if count > 0 {
+            c = 0;
+            while c < 256 { if HUFFMAN[c].1 == len { octets[at + (HUFFMAN[c].0 - first) as usize] = c as u8; } c += 1; }
+            lengths[i] = Longer { len, first, limit: (first + count) << (32 - len), at };
+            (i, at) = (i + 1, at + count as usize);
+        }
+        len += 1;
+    }
+    assert!(i == lengths.len());
+    (lengths, octets)
 }
 
 fn write_string(out: &mut Vec<u8>, s: &[u8], lower: bool) {
@@ -147,16 +177,32 @@ pub(crate) fn write_prefixed(out: &mut Vec<u8>, s: &[u8], lower: bool, (first, h
     if bits > 0 { out.push((acc << (8 - bits)) as u8 | 0xff >> bits); }
 }
 
-pub(crate) fn unhuffman(src: &[u8], out: &mut Vec<u8>) -> bool {
-    let (mut src, mut acc, mut bits) = (src.iter(), 0u64, 0u32);
-    loop {
-        while bits < 32 && let Some(&b) = src.next() { (acc, bits) = (acc << 8 | u64::from(b), bits + 8); }
-        let next = if bits < 32 { (acc << (32 - bits)) as u32 | u32::MAX >> bits } else { (acc >> (bits - 32)) as u32 };
-        match symbols().iter().find(|s| next < s.2 && s.0 <= bits) {
-            Some((len, first, _, octets)) => { out.push(octets[((next >> (32 - len)) - first) as usize]); bits -= len; }
-            None => return bits < 30 && next == u32::MAX,
+pub(crate) fn unhuffman(mut src: &[u8], out: &mut Vec<u8>) -> bool {
+    let start = out.len();
+    out.resize(start + src.len() * 8 / 5, 0);
+    let (room, mut n, mut acc, mut bits) = (&mut out[start..], 0, 0u64, 0u32);
+    let whole = loop {
+        if let Some(word) = src.first_chunk::<8>() {
+            let taken = (63 - bits) / 8;
+            acc |= u64::from_be_bytes(*word) >> bits;
+            (bits, src) = (bits + 8 * taken, &src[taken as usize..]);
+        } else {
+            while bits <= 56 && let Some((&b, rest)) = src.split_first() { (acc, bits, src) = (acc | u64::from(b) << (56 - bits), bits + 8, rest); }
         }
-    }
+        loop {
+            let (octet, len) = SHORT[(acc >> 56) as usize];
+            if u32::from(len) > bits { break }
+            room[n] = octet;
+            (n, acc, bits) = (n + 1, acc << len, bits - u32::from(len));
+        }
+        if bits < 30 && !src.is_empty() { continue }
+        let next = (acc >> 32) as u32 | u32::MAX.checked_shr(bits).unwrap_or(0);
+        let Some(of) = LONG.0.iter().find(|of| next < of.limit && u32::from(of.len) <= bits) else { break bits < 30 && next == u32::MAX };
+        room[n] = LONG.1[of.at + ((next >> (32 - of.len)) - of.first) as usize];
+        (n, acc, bits) = (n + 1, acc << of.len, bits - u32::from(of.len));
+    };
+    out.truncate(start + n);
+    whole
 }
 
 pub(crate) fn integer(block: &[u8], at: &mut usize, bits: u8, length: usize) -> Result<usize, u32> {
@@ -253,7 +299,7 @@ pub(crate) fn write_integer(out: &mut Vec<u8>, first: u8, bits: u8, mut value: u
 }
 
 #[derive(Clone)]
-struct Table { entries: VecDeque<(Vec<u8>, Vec<u8>)>, size: usize, used: usize, limit: usize }
+struct Table { entries: VecDeque<(Vec<u8>, usize)>, size: usize, used: usize, limit: usize }
 
 #[derive(Debug, Default)]
 pub(crate) struct Block { pub bytes: Vec<u8>, pub ends: Vec<(usize, usize)> }
@@ -293,18 +339,18 @@ impl Block {
 impl Table {
     fn field(&self, index: usize) -> Option<(&[u8], &[u8])> {
         if index <= STATIC.len() { return index.checked_sub(1).map(|i| (STATIC[i].0.as_bytes(), STATIC[i].1.as_bytes())) }
-        self.entries.get(index - STATIC.len() - 1).map(|(n, v)| (&n[..], &v[..]))
+        self.entries.get(index - STATIC.len() - 1).map(|(field, name)| field.split_at(*name))
     }
 
     fn evict(&mut self, size: usize) {
-        while self.used > size { let (n, v) = self.entries.pop_back().unwrap_or_default(); self.used -= n.len() + v.len() + 32; }
+        while self.used > size { let (field, _) = self.entries.pop_back().unwrap_or_default(); self.used -= field.len() + 32; }
     }
 
-    fn add(&mut self, name: &[u8], value: &[u8]) {
-        let size = name.len() + value.len() + 32;
+    fn add(&mut self, field: &[u8], name: usize) {
+        let size = field.len() + 32;
         self.evict(self.size.saturating_sub(size));
         if size > self.size { return }
-        self.entries.push_front((name.to_vec(), value.to_vec()));
+        self.entries.push_front((field.to_vec(), name));
         self.used += size;
     }
 
@@ -334,20 +380,22 @@ impl Table {
                 continue;
             }
             let (to, start) = (&mut fields.bytes, fields.ends.last().map_or(0, |e| e.1));
+            let (known, value) = if index == 0 && bits != 7 { Default::default() } else { self.field(index).ok_or(COMPRESSION_ERROR)? };
+            to.extend_from_slice(known);
             let skip = dropped.as_deref() == Some(&true) && !add;
             if index == 0 && bits != 7 {
                 string(&mut at, to)?;
                 if skip && last == 0 { return Err(PROTOCOL_ERROR) }
                 last = if skip { last } else { to.len() - start };
-            } else { to.extend_from_slice(self.field(index).ok_or(COMPRESSION_ERROR)?.0); }
+            }
             let name = to.len();
-            if bits == 7 { to.extend_from_slice(self.field(index).ok_or(COMPRESSION_ERROR)?.1); } else {
+            if bits == 7 { to.extend_from_slice(value); } else {
                 if name == start { return Err(PROTOCOL_ERROR) }
                 string(&mut at, to)?;
                 last = if skip { last } else { to.len() - name };
             }
             left = left.checked_sub(to.len() - start).ok_or(ENHANCE_YOUR_CALM)?;
-            if add { self.add(&to[start..name], &to[name..]); }
+            if add { self.add(&to[start..], name - start); }
             if let Some(d) = dropped.as_deref_mut().filter(|d| !**d) { *d = drops(&to[start..name], &to[name..], &mut seen); }
             fields.ends.push((name, to.len()));
         }
@@ -458,10 +506,14 @@ fn head_text<T: AsRef<[u8]>>(line: &[u8], headers: impl Iterator<Item = (T, T)>)
 pub(crate) struct Decoded { pub asked: Asked, pub made: usize, pub chunked: bool }
 
 pub(crate) fn request<'a>(fields: impl Iterator<Item = (&'a [u8], &'a [u8])> + Clone, end: bool, version: &[u8]) -> Option<Decoded> {
+    request_of(fields, end, version, false)
+}
+
+fn request_of<'a>(fields: impl Iterator<Item = (&'a [u8], &'a [u8])> + Clone, end: bool, version: &[u8], sound: bool) -> Option<Decoded> {
     let mut pseudo: [Option<&[u8]>; 4] = [None; 4];
     let (mut cookies, mut host, mut length) = (false, None, None);
     for (name, value) in fields.clone() {
-        if refused(name, value) { return None }
+        if !sound && refused(name, value) { return None }
         if let Some(own) = name.strip_prefix(b":") {
             let i = [&b"method"[..], b"scheme", b"path", b"authority"].iter().position(|p| *p == own)?;
             if value.is_empty() || pseudo[i].replace(value).is_some() { return None }
@@ -884,7 +936,7 @@ impl Connection {
         let (fields, error) = match fields { Err(code) if dropped && !refused => (Block::default(), Some(code)), fields => (fields?, None) };
         if refused { if self.dropped != Some(sid) { self.rst(sid, REFUSED_STREAM); } return Ok(()) }
         let ended = flags & END_STREAM != 0;
-        let head = request(fields.fields(), ended, b"HTTP/2.0");
+        let head = if dropped { None } else { request_of(fields.fields(), ended, b"HTTP/2.0", true) };
         let declared = fields.fields().find(|f| f.0 == b"content-length").and_then(|f| std::str::from_utf8(f.1).ok()?.parse().ok());
         let chunked = head.as_ref().is_some_and(|h| h.chunked);
         let head = head.map(|h| (h.asked, h.made));
@@ -2005,6 +2057,48 @@ mod tests {
         assert_eq!(decoded(&coded(&all)), Some(all));
     }
 
+    fn bit_by_bit(octets: &std::collections::HashMap<(u32, u8), u8>, src: &[u8]) -> Option<Vec<u8>> {
+        let (mut out, mut code, mut len) = (Vec::new(), 0, 0);
+        for bit in src.iter().flat_map(|b| (0..8).rev().map(move |i| u32::from(b >> i & 1))) {
+            (code, len) = (code << 1 | bit, len + 1);
+            if let Some(&c) = octets.get(&(code, len)) { out.push(c); (code, len) = (0, 0); }
+            if len == 30 { return None }
+        }
+        (code == (1 << len) - 1).then_some(out)
+    }
+
+    #[test]
+    fn huffman_beside_a_reading_bit_by_bit() {
+        let packed = |codes: &[(u32, u8)], end: u8| {
+            let bits: Vec<u8> = codes.iter().flat_map(|&(code, len)| (0..len).rev().map(move |i| (code >> i & 1) as u8)).collect();
+            bits.chunks(8).map(|b| (0..8).fold(0, |octet, i| octet << 1 | b.get(i).copied().unwrap_or(end))).collect::<Vec<u8>>()
+        };
+        let octets = HUFFMAN.iter().zip(0..=255u8).map(|(&code, c)| (code, c)).collect();
+        let same = |src: &[u8]| { let read = decoded(src); assert_eq!(read, bit_by_bit(&octets, src), "{src:02x?}"); read };
+        let eos = (0x3fff_ffff, 30);
+        for c in 0..=255u8 {
+            for before in 0..12 {
+                let codes = [&vec![HUFFMAN[usize::from(b'0')]; before][..], &[HUFFMAN[usize::from(c)]]].concat();
+                let (coded, plain) = (packed(&codes, 1), [&vec![b'0'; before][..], &[c]].concat());
+                assert_eq!(same(&coded), Some(plain));
+                same(&packed(&codes, 0));
+                same(&coded[..coded.len() - 1]);
+                for more in 1..6 { same(&[&coded[..], &vec![0xff; more]].concat()); }
+                assert_eq!(same(&packed(&[&codes[..], &[eos, HUFFMAN[0x61]]].concat(), 1)), None);
+            }
+        }
+        let mut seed = 2445u64;
+        let mut random = |below: usize| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed >> 20) as usize % below };
+        for round in 0..3000 {
+            let text: Vec<u8> = (0..random(60)).map(|_| if round % 3 == 0 { random(256) } else { 0x20 + random(95) } as u8).collect();
+            let mut coded = packed(&text.iter().map(|&c| HUFFMAN[usize::from(c)]).collect::<Vec<_>>(), 1);
+            assert_eq!(same(&coded), Some(text));
+            if !coded.is_empty() { let at = random(coded.len()); coded[at] = if round % 2 == 0 { 0xff } else { random(256) as u8 }; }
+            same(&coded);
+            same(&(0..random(24)).map(|_| if random(3) == 0 { random(256) as u8 } else { 0xff }).collect::<Vec<_>>());
+        }
+    }
+
     #[test]
     fn integers() {
         let mut out = Vec::new();
@@ -2032,7 +2126,7 @@ mod tests {
         assert_eq!(t.decode(&[0x3f, 0xe2, 0x1f], 3, (4, 8192)), Err(COMPRESSION_ERROR));
         assert_eq!(t.decode(&[0x3f, 0x03], 2, (4, 8192)), Ok(Vec::new()));
         assert_eq!((t.entries.len(), t.used), (1, 34));
-        t.add(b"long name", b"long value");
+        t.add(b"long namelong value", 9);
         assert_eq!((t.entries.len(), t.used), (0, 0));
     }
 
