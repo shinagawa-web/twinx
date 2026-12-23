@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::io::IoSlice;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -128,15 +128,30 @@ pub async fn until<F: Future>(deadline: impl Fn() -> Option<Instant>, f: F) -> O
     }).await
 }
 
-async fn reset_until<F: Future>(timer: &mut Option<Pin<Box<tokio::time::Sleep>>>, deadline: impl Fn() -> Option<Instant>, f: F) -> Option<F::Output> {
-    let (mut f, mut armed) = (std::pin::pin!(f), false);
+#[derive(Default)]
+pub struct Timer {
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    wakes: Option<Waker>,
+}
+
+impl Timer {
+    fn poll_at(&mut self, at: tokio::time::Instant, cx: &mut Context) -> Poll<()> {
+        let sleep = self.sleep.get_or_insert_with(|| Box::pin(tokio::time::sleep_until(at)));
+        let (set, elapsed) = (sleep.deadline(), sleep.is_elapsed());
+        let wakes = self.wakes.as_ref().is_some_and(|w| w.will_wake(cx.waker()));
+        if wakes && elapsed && set >= at { return Poll::Ready(()) }
+        if wakes && !elapsed && set <= at { return Poll::Pending }
+        if set != at { sleep.as_mut().reset(at); }
+        if !tokio::task::coop::has_budget_remaining() { self.wakes = None } else if !wakes { self.wakes = Some(cx.waker().clone()) }
+        sleep.as_mut().poll(cx)
+    }
+}
+
+async fn reset_until<F: Future>(timer: &mut Timer, deadline: impl Fn() -> Option<Instant>, f: F) -> Option<F::Output> {
+    let (mut f, mut at) = (std::pin::pin!(f), None);
     std::future::poll_fn(|cx| {
         if let Poll::Ready(out) = f.as_mut().poll(cx) { return Poll::Ready(Some(out)) }
-        if !armed && let Some(d) = deadline() {
-            armed = true;
-            match timer { Some(t) => t.as_mut().reset(d.into()), None => *timer = Some(Box::pin(tokio::time::sleep_until(d.into()))) }
-        }
-        match timer.as_mut().filter(|_| armed) { Some(t) => t.as_mut().poll(cx).map(|()| None), None => Poll::Pending }
+        match *at.get_or_insert_with(|| deadline().map(Into::into)) { Some(at) => timer.poll_at(at, cx).map(|()| None), None => Poll::Pending }
     }).await
 }
 
@@ -144,7 +159,7 @@ pub async fn read_into<S: AsyncRead + Unpin>(s: &mut S, buf: &mut Vec<u8>, time:
     until(|| time.and_then(|t| Instant::now().checked_add(t)), lend(s, buf, usize::MAX)).await.and_then(Result::ok).unwrap_or(0)
 }
 
-pub async fn read_until<S: AsyncRead + Unpin>(s: &mut S, buf: &mut Vec<u8>, max: usize, timer: &mut Option<Pin<Box<tokio::time::Sleep>>>, deadline: impl Fn() -> Option<Instant>) -> usize {
+pub async fn read_until<S: AsyncRead + Unpin>(s: &mut S, buf: &mut Vec<u8>, max: usize, timer: &mut Timer, deadline: impl Fn() -> Option<Instant>) -> usize {
     reset_until(timer, deadline, lend(s, buf, max.max(1))).await.and_then(Result::ok).unwrap_or(0)
 }
 
@@ -475,7 +490,7 @@ mod tests {
         block_on(async {
             let (mut s, mut other) = pair().await;
             other.write_all(b"GET /0123456789").await.unwrap();
-            let (mut buf, mut timer) = (b"x".to_vec(), None);
+            let (mut buf, mut timer) = (b"x".to_vec(), Timer::default());
             assert_eq!(read_until(&mut s, &mut buf, 4, &mut timer, || None).await, 4);
             assert_eq!(read_until(&mut s, &mut buf, 0, &mut timer, || None).await, 1);
             assert_eq!(buf, b"xGET /");
@@ -485,11 +500,63 @@ mod tests {
     }
 
     #[test]
+    fn a_timer_is_moved_only_when_it_would_fire_late() {
+        block_on(async { crate::clock::spawn_local(async {
+            let (mut s, mut other) = pair().await;
+            let (mut buf, mut timer) = (Vec::new(), Timer::default());
+            let start = Instant::now();
+            let at = |ms| Some(start + Duration::from_millis(ms));
+            let set = |timer: &Timer| timer.sleep.as_ref().map(|s| s.deadline().into_std());
+            other.write_all(b"a").await.unwrap();
+            assert_eq!(read_until(&mut s, &mut buf, 1, &mut timer, || at(0)).await, 1);
+            assert_eq!(set(&timer), None);
+            for (after, by, left) in [(20, 60_000, 60_000), (20, 70_000, 60_000), (20, 50_000, 50_000), (20, 50_100, 50_000)] {
+                let send = async { tokio::time::sleep(Duration::from_millis(after)).await; other.write_all(b"a").await.unwrap() };
+                assert_eq!(tokio::join!(read_until(&mut s, &mut buf, 1, &mut timer, || at(by)), send).0, 1);
+                assert_eq!(set(&timer), at(left));
+            }
+        }).await.unwrap() });
+    }
+
+    #[test]
+    fn a_kept_timer_that_fires_early_is_set_for_the_deadline() {
+        block_on(async {
+            let (mut s, mut other) = pair().await;
+            let (mut buf, mut timer) = (Vec::new(), Timer::default());
+            let start = Instant::now();
+            let send = async { tokio::time::sleep(Duration::from_millis(10)).await; other.write_all(b"a").await.unwrap() };
+            assert_eq!(tokio::join!(read_until(&mut s, &mut buf, 1, &mut timer, || Some(start + Duration::from_millis(60))), send).0, 1);
+            for ms in [150, 250] {
+                let by = start + Duration::from_millis(ms);
+                assert_eq!(tokio::time::timeout(Duration::from_secs(5), read_until(&mut s, &mut buf, 1, &mut timer, || Some(by))).await, Ok(0));
+                assert!(Instant::now() >= by);
+            }
+            let past = start + Duration::from_millis(100);
+            assert_eq!(tokio::time::timeout(Duration::from_secs(5), read_until(&mut s, &mut buf, 1, &mut timer, || Some(past))).await, Ok(0));
+            assert_eq!(buf, b"a");
+        });
+    }
+
+    #[test]
+    fn a_timer_wakes_the_task_that_waits_on_it_now() {
+        block_on(async {
+            let (mut s, _other) = pair().await;
+            let (mut buf, mut timer) = (Vec::new(), Timer::default());
+            let by = Instant::now() + Duration::from_millis(50);
+            {
+                let mut read = std::pin::pin!(read_until(&mut s, &mut buf, 1, &mut timer, || Some(by)));
+                assert!(read.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+            }
+            assert_eq!(tokio::time::timeout(Duration::from_secs(5), read_until(&mut s, &mut buf, 1, &mut timer, || Some(by))).await, Ok(0));
+        });
+    }
+
+    #[test]
     fn read_ready_takes_what_came_with_the_head_without_waiting() {
         block_on(async {
             let (mut s, mut other) = pair().await;
             other.write_all(b"GET / HTTP/1.1\r\nContent-Length: 6\r\n\r\nbody").await.unwrap();
-            let (mut buf, mut timer) = (Vec::new(), None);
+            let (mut buf, mut timer) = (Vec::new(), Timer::default());
             assert_eq!(read_until(&mut s, &mut buf, 37, &mut timer, || None).await, 37);
             assert_eq!(read_ready(&mut s, &mut buf, 2), 2);
             assert_eq!(read_ready(&mut s, &mut buf, 6), 2);
