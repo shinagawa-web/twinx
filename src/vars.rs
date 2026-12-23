@@ -107,16 +107,20 @@ impl Vars {
 }
 
 impl Shared {
-    pub fn next(&mut self, nodelay: bool) {
-        let mut next = Shared { number: self.number, fd: self.fd, nodelay: Cell::new(nodelay), ..Default::default() };
-        next.config = std::mem::take(&mut self.config);
-        next.referers = std::mem::take(&mut self.referers).unset();
-        next.browser = std::mem::take(&mut self.browser).unset();
-        next.secure_link = std::mem::take(&mut self.secure_link).unset();
-        next.userid = std::mem::take(&mut self.userid).unset();
-        next.tables = std::mem::take(&mut self.tables).unset();
-        next.uninitialized = std::mem::take(&mut self.uninitialized).unset();
-        *self = next;
+    pub fn next(&mut self) {
+        *self = Shared {
+            referers: std::mem::take(&mut self.referers).unset(),
+            browser: std::mem::take(&mut self.browser).unset(),
+            secure_link: std::mem::take(&mut self.secure_link).unset(),
+            userid: std::mem::take(&mut self.userid).unset(),
+            tables: std::mem::take(&mut self.tables).unset(),
+            uninitialized: std::mem::take(&mut self.uninitialized).unset(),
+            ..Default::default()
+        };
+    }
+
+    pub fn begin(&mut self, config: &Arc<crate::conf::Config>, number: u64, fd: Option<i32>, nodelay: bool, held: Lent<RefCell<Vec<crate::limit::Held>>>) {
+        (self.config, self.number, self.fd, self.nodelay, self.held) = (config.clone().into(), number, fd, Cell::new(nodelay), held);
     }
 }
 
@@ -911,16 +915,19 @@ pub(crate) mod tests {
     fn a_kept_value_is_hidden_until_the_next_request_sets_it() {
         let (one, two) = (Arc::new(Tables::default()), Arc::new(Tables::default()));
         let config = Arc::new(crate::conf::build(&crate::config::parse("events { } http { server { } }", std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap());
-        let mut shared = Shared { number: 7, fd: Some(3), ..Default::default() };
-        shared.config.get_or_init(|| config.clone());
+        let mut shared = Shared::default();
+        shared.begin(&config, 7, Some(3), true, Lent::default());
         shared.tables.set(Some(&one));
         shared.tables.set(Some(&one));
         shared.uninitialized.set(Some(&Vec::new()));
         shared.vars.borrow_mut().put("a", "b".into());
         assert_eq!(Arc::strong_count(&one), 2);
-        shared.next(true);
+        shared.next();
+        assert_eq!((shared.number, shared.fd, shared.nodelay.get()), (0, None, false));
+        assert!(shared.config.get().is_none() && Arc::strong_count(&config) == 1);
+        shared.begin(&config, 8, Some(4), true, Lent::default());
         assert!(shared.tables.get().is_none() && shared.uninitialized.get().is_none() && *shared.vars.borrow() == Vars::default());
-        assert_eq!((shared.number, shared.fd, shared.nodelay.get()), (7, Some(3), true));
+        assert_eq!((shared.number, shared.fd, shared.nodelay.get()), (8, Some(4), true));
         assert!(Arc::ptr_eq(shared.config.get().unwrap(), &config) && Arc::strong_count(&config) == 2);
         shared.tables.set(Some(&one));
         assert!(Arc::ptr_eq(&shared.tables.get().unwrap(), &one) && Arc::strong_count(&one) == 2);
