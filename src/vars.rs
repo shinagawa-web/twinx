@@ -779,7 +779,7 @@ impl Evaluate for Var {
     }
 }
 
-fn into_bytes(value: String) -> Vec<u8> {
+pub(crate) fn into_bytes(value: String) -> Vec<u8> {
     if plain(value.as_bytes()) { value.into_bytes() } else { bytes(&value) }
 }
 
@@ -799,6 +799,8 @@ pub fn put(var: &Var, r: &Request, out: &mut String) -> bool {
         Var::Host => r.host.as_deref().unwrap_or(&r.server_name),
         Var::Args => args(r).unwrap_or_default(),
         Var::Arg(name) => arg(r, name).unwrap_or_default(),
+        Var::LimitReq => r.shared.limit_req.get().copied().unwrap_or_default(),
+        Var::LimitConn => r.shared.limit_conn.get().copied().unwrap_or_default(),
         Var::User(name) => {
             vars = r.shared.vars.borrow();
             let Some(value) = vars.get(name) else { return false };

@@ -132,6 +132,17 @@ pub fn date(give: impl FnOnce(&str)) {
     })
 }
 
+pub fn log_time(out: &mut String) {
+    thread_local! { static TIME: RefCell<(i64, String)> = const { RefCell::new((i64::MIN, String::new())) } }
+    TIME.with_borrow_mut(|(at, text)| {
+        if *at != seconds() {
+            let now = local();
+            (*at, *text) = (now.timestamp(), now.format("%Y/%m/%d %H:%M:%S").to_string());
+        }
+        out.push_str(text);
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,6 +165,17 @@ mod tests {
         assert!((seconds() - time).abs() <= 1);
         let (a, b) = (get(), get());
         assert!(a.len() == 29 && (a == b || seconds() > time));
+    }
+
+    #[test]
+    fn the_time_of_a_log_line_follows_the_clock() {
+        for _ in 0..2 {
+            let (before, mut text) = (super::local().timestamp(), "a ".to_string());
+            log_time(&mut text);
+            let shown = |at| chrono::DateTime::from_timestamp(at, 0).unwrap().with_timezone(&chrono::Local).format("a %Y/%m/%d %H:%M:%S").to_string();
+            assert!((before..=super::local().timestamp()).any(|at| shown(at) == text), "{text}");
+            std::thread::sleep(Duration::from_millis(1100));
+        }
     }
 
     #[test]

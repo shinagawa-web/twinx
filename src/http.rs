@@ -2006,7 +2006,7 @@ fn limit_conn(level: &Level, r: &Request) -> Option<Box<Response>> {
     let status = match crate::limit::hold(&level.limit_conn, r)? {
         Ok(held) => { *r.shared.held.borrow_mut() = held; "PASSED" }
         Err(zone) => {
-            log_at(level, r, crate::conf::LEVELS[level.limit_conn_log_level], &format!("limiting connections{} by zone \"{zone}\"", if dry { ", dry run" } else { "" }), "");
+            log_to(&level.error_log, r, crate::conf::LEVELS[level.limit_conn_log_level], &format_args!("limiting connections{} by zone \"{zone}\"", if dry { ", dry run" } else { "" }), "");
             if dry { "REJECTED_DRY_RUN" } else { "REJECTED" }
         }
     };
@@ -2028,11 +2028,10 @@ async fn preaccess(server: &Server, (_, level, auto): Found<'_>, r: &Request, cl
 async fn limit_req(level: &Level, r: &Request, client: Option<&Stream>) -> Option<Box<Response>> {
     if r.shared.limit_req.get().is_some() { return r.shared.limited.borrow_mut().take() }
     let (dry, severity) = (if level.limit_req_dry_run { ", dry run" } else { "" }, level.limit_req_log_level);
-    let excess = |e: u64| format!("{}.{:03}", e / 1000, e % 1000);
     let status = match crate::limit::verdict(&level.limit_req, r)? {
         crate::limit::Verdict::Pass(0, ..) => "PASSED",
         crate::limit::Verdict::Pass(ms, e, zone) => {
-            log_at(level, r, crate::conf::LEVELS[severity.saturating_sub(1).max(1)], &format!("delaying request{dry}, excess: {}, by zone \"{zone}\"", excess(e)), "");
+            log_to(&level.error_log, r, crate::conf::LEVELS[severity.saturating_sub(1).max(1)], &format_args!("delaying request{dry}, excess: {}.{:03}, by zone \"{zone}\"", e / 1000, e % 1000), "");
             if !level.limit_req_dry_run && !Box::pin(delayed(Duration::from_millis(ms), client)).await {
                 let _ = r.shared.limit_req.set("DELAYED");
                 log_at(level, r, "info", "client prematurely closed connection", "");
@@ -2041,7 +2040,7 @@ async fn limit_req(level: &Level, r: &Request, client: Option<&Stream>) -> Optio
             if level.limit_req_dry_run { "DELAYED_DRY_RUN" } else { "DELAYED" }
         }
         crate::limit::Verdict::Reject(e, zone) => {
-            log_at(level, r, crate::conf::LEVELS[severity], &format!("limiting requests{dry}, excess: {} by zone \"{zone}\"", excess(e)), "");
+            log_to(&level.error_log, r, crate::conf::LEVELS[severity], &format_args!("limiting requests{dry}, excess: {}.{:03} by zone \"{zone}\"", e / 1000, e % 1000), "");
             if level.limit_req_dry_run { "REJECTED_DRY_RUN" } else { "REJECTED" }
         }
     };
@@ -3183,7 +3182,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         let home = Some((up.clone(), addr.clone(), tag)).filter(|_| level.fastcgi_keep_conn && whole);
         let logs: Vec<_> = level.error_log.iter().filter(|l| crate::conf::LEVELS.iter().position(|v| *v == "error") >= Some(l.1)).cloned().collect();
         let stderr = (!logs.is_empty()).then(|| {
-            let (number, about) = (r.shared.number, about(r, &url()));
+            let (number, about) = (r.shared.number, About(r, &url()).to_string());
             Box::new(move |said: &[u8]| log_about(&logs, "error", &format!("FastCGI sent in stderr: \"{}\" while reading upstream", String::from_utf8_lossy(said).trim_end()), (number, &about))) as Box<dyn Fn(&[u8])>
         });
         let stdout = crate::fastcgi::Stdout::new(conn, buf, level.fastcgi_read_timeout, (home, stderr), buffered.then_some((level.fastcgi_buffer_size, level.fastcgi_buffers.1)), (raw.came.clone(), before as usize));
@@ -3485,14 +3484,14 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
             *resp = special(500);
             break;
         }
-        let mut to = Box::new(from.clone());
+        let mut to = Box::new(match named {
+            Some(_) => from.clone(),
+            None => from.redirected(url.split('?').next().unwrap_or_default().to_string(), url),
+        });
         if let Some(last) = &last { to.upstream_past.clone_from(&last.upstream_past); }
         pass_states(&mut resp, &mut to);
         to.upstream = std::mem::take(&mut resp.upstream);
-        if named.is_none() {
-            to.redirect(url.split('?').next().unwrap_or_default().to_string(), url);
-            to.method = if from.method == "HEAD" { "HEAD" } else { "GET" }.to_string();
-        }
+        if named.is_none() && !["HEAD", "GET"].contains(&to.method.as_str()) { to.method = "GET".to_string(); }
         let status = error_page_status(ep, resp.status);
         to.shared.err_status.set(status);
         to.set_internal();
@@ -4927,27 +4926,44 @@ fn uninitialized_warn(r: &Request, server: &Server, level: &Level) {
 }
 
 fn log_at(level: &Level, r: &Request, severity: &str, msg: &str, upstream: &str) {
-    log_to(&level.error_log, r, severity, msg, upstream)
+    log_to(&level.error_log, r, severity, &msg, upstream)
 }
 
-pub(crate) fn log_to(logs: &[(Arc<crate::log::Log>, usize)], r: &Request, severity: &str, msg: &str, upstream: &str) {
+pub(crate) fn log_to(logs: &[(Arc<crate::log::Log>, usize)], r: &Request, severity: &str, msg: &dyn std::fmt::Display, upstream: &str) {
     let least = crate::conf::LEVELS.iter().position(|l| *l == severity);
     if !logs.iter().any(|l| least >= Some(l.1)) { return }
-    log_about(logs, severity, msg, (r.shared.number, &about(r, upstream)))
+    log_line(logs, severity, r.shared.number, format_args!("{msg}{}", About(r, upstream)))
 }
 
-fn about(r: &Request, upstream: &str) -> String {
-    let host = header(r, "host").map(|h| format!(", host: \"{h}\"")).unwrap_or_default();
-    let upstream = if upstream.is_empty() { String::new() } else { format!(", upstream: \"{upstream}\"") };
-    format!(", client: {}, server: {}, request: \"{}\"{upstream}{host}\n", r.peer.get().ip(), r.server_name, r.line)
+struct About<'a>(&'a Request, &'a str);
+
+impl std::fmt::Display for About<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let About(r, upstream) = self;
+        write!(f, ", client: {}, server: {}, request: \"{}\"", r.peer.get().ip(), r.server_name, r.line)?;
+        if !upstream.is_empty() { write!(f, ", upstream: \"{upstream}\"")?; }
+        if let Some(host) = header(r, "host") { write!(f, ", host: \"{host}\"")?; }
+        f.write_str("\n")
+    }
 }
 
 fn log_about(logs: &[(Arc<crate::log::Log>, usize)], severity: &str, msg: &str, (number, about): (u64, &str)) {
+    log_line(logs, severity, number, format_args!("{msg}{about}"))
+}
+
+fn log_line(logs: &[(Arc<crate::log::Log>, usize)], severity: &str, number: u64, text: std::fmt::Arguments) {
+    use std::fmt::Write;
+    thread_local! { static LINE: Cell<String> = const { Cell::new(String::new()) } }
     let least = crate::conf::LEVELS.iter().position(|l| *l == severity);
-    let time = crate::clock::local().format("%Y/%m/%d %H:%M:%S");
-    let number = if number > 0 { format!("*{number} ") } else { String::new() };
-    let line = format!("{time} [{severity}] {}#0: {number}{msg}{about}", std::process::id());
+    let mut line = LINE.take();
+    crate::clock::log_time(&mut line);
+    let _ = write!(line, " [{severity}] {}#0: ", crate::log::pid());
+    if number > 0 { let _ = write!(line, "*{number} "); }
+    let _ = line.write_fmt(text);
     logs.iter().filter(|l| least >= Some(l.1)).for_each(|l| { let _ = l.0.write_all(line.as_bytes()); });
+    if line.capacity() > 4096 { return }
+    line.clear();
+    LINE.set(line);
 }
 
 pub(crate) fn log_connection(logs: &[(Arc<crate::log::Log>, usize)], severity: &str, msg: &str, (peer, number): (SocketAddr, u64), listen: SocketAddr) {
@@ -6310,7 +6326,13 @@ fn location<'a>(server: &'a Server, uri: &str) -> Found<'a> {
 }
 
 fn page(status: u16) -> String {
-    page_with(status, page_reason(status), "")
+    thread_local! { static PAGES: RefCell<Vec<(u16, String)>> = const { RefCell::new(Vec::new()) } }
+    PAGES.with_borrow_mut(|pages| {
+        if let Some((_, page)) = pages.iter().find(|p| p.0 == status) { return page.clone() }
+        let page = page_with(status, page_reason(status), "");
+        pages.push((status, page.clone()));
+        page
+    })
 }
 
 fn page_reason(status: u16) -> &'static str {
@@ -12419,6 +12441,54 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
                 assert_eq!(*asked, format!("GET /v/{path} HTTP/1.1\r\n{set}Host: u\r\n\r\n"));
             }
         });
+    }
+
+    #[test]
+    fn refusals_of_one_connection_are_answered_and_logged_each_for_itself() {
+        let _busy = serving_on();
+        let errors = std::env::temp_dir().join(format!("twinx-refused-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&errors);
+        let limit = "limit_req zone=http_test_refused;";
+        let http = format!("limit_req_zone $binary_remote_addr zone=http_test_refused:1m rate=1r/m; error_log {}; server {{ server_name s; root /twinx-none; log_not_found off; \
+            location / {{ {limit} limit_req_status 429; error_page 429 =200 /busy; }} location = /busy {{ add_header X-L \"$limit_req_status $request_uri $uri $args $request_method\"; return 200 ok; }} \
+            location /page {{ {limit} }} location /quiet {{ {limit} limit_req_log_level warn; }} location /dry {{ {limit} limit_req_dry_run on; }} location /named {{ {limit} error_page 503 @n; }} location @n {{ return 503 \"n $uri\"; }} }}", errors.display());
+        let (long, page) = ("h".repeat(300), page(503));
+        let cases = [
+            ("GET", "/page", "a", 404, ""), ("GET", "/x?b=1", "a", 200, "ok"), ("GET", "/page/2", long.as_str(), 503, page.as_str()), ("GET", "/quiet", "a", 503, page.as_str()),
+            ("POST", "/y", "b", 200, "ok"), ("GET", "/named/1", "a", 503, "n /named/1"), ("GET", "/dry", "c", 404, ""), ("GET", "/page", "a", 503, page.as_str()),
+        ];
+        block_on(async {
+            let (mut c, _task) = served_by(&http).await;
+            for (method, target, host, status, body) in cases {
+                c.write_all(format!("{method} {target} HTTP/1.1\r\nHost: {host}\r\nContent-Length: 0\r\n\r\n").as_bytes()).await.unwrap();
+                let whole = |got: &[u8]| {
+                    let (head, body) = std::str::from_utf8(got).unwrap().split_once("\r\n\r\n")?;
+                    let length: usize = head.split("Content-Length: ").nth(1)?.lines().next()?.parse().unwrap();
+                    (body.len() == length).then(|| (head.to_string(), body.to_string()))
+                };
+                let mut got = Vec::new();
+                let (head, sent) = loop {
+                    if let Some(whole) = whole(&got) { break whole }
+                    assert!(c.read_buf(&mut got).await.unwrap() > 0);
+                };
+                assert!(head.starts_with(&format!("HTTP/1.1 {status} ")), "{target}: {head}");
+                if status != 404 { assert_eq!(sent, body, "{target}"); }
+                let told = (body == "ok").then(|| format!("REJECTED {target} /busy  GET"));
+                assert_eq!(head.split("X-L: ").nth(1), told.as_deref(), "{head}");
+            }
+        });
+        let logged = std::fs::read_to_string(&errors).unwrap();
+        let _ = std::fs::remove_file(&errors);
+        let refused = cases[1..].iter().filter(|c| c.1 != "/quiet");
+        assert_eq!(logged.lines().count(), refused.clone().count(), "{logged}");
+        for (line, (method, target, host, ..)) in logged.lines().zip(refused) {
+            let (time, rest) = line.split_at("2026/12/23 01:00:00".len());
+            assert!(chrono::NaiveDateTime::parse_from_str(time, "%Y/%m/%d %H:%M:%S").is_ok(), "{line}");
+            let dry = if *target == "/dry" { ", dry run" } else { "" };
+            let excess = line.split("excess: ").nth(1).and_then(|l| l.split(' ').next()).unwrap();
+            assert!(excess.len() == 5 && excess.parse::<f64>().is_ok_and(|e| (0.5..=1.0).contains(&e)), "{line}");
+            assert_eq!(rest, format!(" [error] {}#0: limiting requests{dry}, excess: {excess} by zone \"http_test_refused\", client: 127.0.0.1, server: s, request: \"{method} {target} HTTP/1.1\", host: \"{host}\"", std::process::id()));
+        }
     }
 
     #[test]

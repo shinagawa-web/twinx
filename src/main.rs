@@ -606,6 +606,7 @@ fn forked(child: pid_t, config: &Arc<conf::Config>, listeners: &[http::Listener]
 }
 
 fn worker(config: &Arc<conf::Config>, listeners: &[http::Listener], set: &sigset_t, n: usize) -> ! {
+    log::keep_pid();
     set_environment(config);
     if config.priority != 0 && unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, config.priority) } == -1 {
         alert(config, &format!("setpriority({}) failed {}", config.priority, http::os_error(&std::io::Error::last_os_error())));

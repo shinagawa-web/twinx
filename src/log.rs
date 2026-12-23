@@ -20,6 +20,16 @@ pub struct Log {
     pub alerts: std::sync::OnceLock<Vec<std::sync::Weak<Log>>>,
 }
 
+static PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn keep_pid() {
+    PID.store(std::process::id(), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn pid() -> u32 {
+    match PID.load(std::sync::atomic::Ordering::Relaxed) { 0 => std::process::id(), kept => kept }
+}
+
 thread_local! {
     static BUSY: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
