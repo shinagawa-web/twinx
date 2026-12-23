@@ -143,15 +143,50 @@ build() {
   cp "$cache/target/release/twinx" "$2"
   echo "$settings:$3" > "$2.built"
 }
-binary=$work/twinx
-[ "$twinx_kind" = binary ] || { build "$work/twinx.tar.gz" "$work/twinx-built" "$twinx_at"; binary=$work/twinx-built; }
+image=ghcr.io/shinagawa-web/twinx/perf:$(bash lib/image-tag.sh)
+docker image inspect "$image" >/dev/null 2>&1 || docker pull -q "$image" >/dev/null 2>&1 ||
+  docker build -q -t "$image" lib >/dev/null
+notes=$work/pgo.txt
+echo "# profile-guided build" > "$notes"
+guided() {
+  local flags=$1 to=$2 began=$SECONDS src=$work/src-$2 target=$work/target-$2
+  mkdir -p "$src" "$target" "$work/prof" work/build/$(uname -m)/cargo
+  tar -xzmf "$work/twinx.tar.gz" -C "$src" --strip-components 1
+  docker run --rm --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
+    -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target -e RUSTFLAGS="$flags" --tmpfs /tmp:rw,exec \
+    -v "$PWD/work/build/$(uname -m)/cargo:/cargo" -v "$PWD/$target:/target" -v "$PWD/$src:/src" -v "$PWD/$work/prof:/prof" -w /src \
+    "$rust_image" cargo build --release --locked -q
+  cp "$target/release/twinx" "$work/$to"
+  echo "$to: built in $((SECONDS - began)) s, $(stat -c %s "$work/$to") bytes" | tee -a "$notes"
+}
+began=$SECONDS
+guided -Cprofile-generate=/prof twinx-generate & generating=$!
+build "$work/base.tar.gz" "$work/base-built" "$base_at"
+echo "plain: built in $((SECONDS - began)) s with its dependencies cached, $(stat -c %s "$work/base-built") bytes" | tee -a "$notes"
+wait "$generating"
+began=$SECONDS
+docker run --rm --network none --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
+  --memory 4g --pids-limit 32768 --ulimit nofile=65536:65536 --tmpfs /work:rw,exec,size=2g \
+  -v "$PWD/$work/twinx-generate:/twinx/twinx:ro" -v "$PWD/pgo/bench.py:/perf/bench.py:ro" -v "$PWD/$work/prof:/prof" \
+  "$image" python3 /perf/bench.py --twinx /twinx/twinx --tag train --out /work/train.json --train \
+  --scenario "return, 64 connections" --scenario "proxy, 64 connections, keepalive 64" --scenario "static 4k" \
+  --scenario "HTTP/2, 32 streams on each of 8 connections"
+echo "trained in $((SECONDS - began)) s" | tee -a "$notes"
+ls -l "$work/prof" | tee -a "$notes"
+docker run --rm -v "$PWD/$work/prof:/prof" -w / "$rust_image" sh -c "
+  rustup component add llvm-tools
+  tool=\$(ls \$(rustc --print sysroot)/lib/rustlib/*/bin/llvm-profdata)
+  \$tool merge -o /prof/merged.profdata /prof/*.profraw && \$tool show --topn=15 /prof/merged.profdata" | tee -a "$notes"
+guided -Cprofile-use=/prof/merged.profdata twinx-guided
+binary=$work/twinx-guided
 mounts=(-v "$PWD/$binary:/twinx/twinx:ro") servers=(--twinx /twinx/twinx)
 if [ "$base_kind" != none ]; then
   base=$work/base
   [ "$base_kind" = binary ] || { build "$work/base.tar.gz" "$work/base-built" "$base_at"; base=$work/base-built; }
   mounts+=(-v "$PWD/$base:/twinx/base:ro") servers+=(--base /twinx/base)
 fi
-rm -rf "$work/out" && mkdir -p "$work/out"
+mounts+=(-v "$PWD/pgo/bench.py:/perf/bench.py:ro")
+rm -rf "$work/out" && mkdir -p "$work/out/profile" && cp "$notes" "$work/out/profile/pgo.txt"
 # Pushed by .github/workflows/perf-image.yml from main. Built here when it cannot be pulled:
 # with no way to ghcr.io, or when perf/lib/Dockerfile or what it copies is not on main yet.
 image=ghcr.io/shinagawa-web/twinx/perf:$(bash lib/image-tag.sh)
