@@ -5386,7 +5386,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         let Some(i) = up.choose(tried, &mut hashed) else {
             log_at(level, r, "error", "no live upstreams while connecting to upstream", &unmarked(&host, &uri));
             listed(&mut addrs, if up.name.is_empty() { host } else { &up.name });
-            (listed(&mut statuses, 502), times.push([None, None, Some(0)]), bytes.push([0; 3]));
+            (listed(&mut statuses, "502"), times.push([None, None, Some(0)]), bytes.push([0; 3]));
             break None
         };
         let (addr, mut held) = (up.peers[i].addr.clone(), Some(up.held(i)));
@@ -5484,7 +5484,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         bytes.push(counted);
         if !(cached && closed && failure == "error") { tries -= 1; }
         let status = answer.as_ref().map(|a| a.status);
-        if unanswered { listed(&mut statuses, "-") } else { listed(&mut statuses, status.unwrap_or(502)) }
+        if unanswered { listed(&mut statuses, "-") } else { listed(&mut statuses, decimal(&mut [0; 20], status.unwrap_or(502).into())) }
         let timeout = level.proxy_next_upstream_timeout;
         let timed_out = answer.as_ref().is_some_and(|a| a.generated);
         let again = if timed_out { next("timeout") } else { status.map_or(next(failure), |s| tries > 0 && next_status(s)) } && (timeout.is_zero() || crate::clock::since(first) < timeout) && (resend || !begun);
@@ -5602,9 +5602,9 @@ async fn kept_answer(mut resp: Response, (level, r, prefix): (&Level, &Request, 
     resp
 }
 
-fn listed(list: &mut String, item: impl std::fmt::Display) {
+fn listed(list: &mut String, item: &str) {
     if !list.is_empty() { list.push_str(", "); }
-    let _ = std::fmt::Write::write_fmt(list, format_args!("{item}"));
+    list.push_str(item);
 }
 
 fn accel_redirect(mut resp: Response, to: String) -> Response {
