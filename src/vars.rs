@@ -46,16 +46,85 @@ pub struct Shared {
     pub limit_conn: OnceCell<&'static str>,
     pub realip: OnceCell<(SocketAddr, SocketAddr)>,
     pub held: std::rc::Rc<RefCell<Vec<crate::limit::Held>>>,
-    pub referers: RefCell<Option<std::sync::Arc<crate::referer::Referers>>>,
-    pub browser: RefCell<Option<std::sync::Arc<crate::browser::Browser>>>,
-    pub secure_link: RefCell<Option<std::sync::Arc<crate::secure_link::SecureLink>>>,
+    pub referers: Kept<crate::referer::Referers>,
+    pub browser: Kept<crate::browser::Browser>,
+    pub secure_link: Kept<crate::secure_link::SecureLink>,
     pub secure_link_expires: RefCell<Option<Vec<u8>>>,
     pub slice_range: RefCell<Option<String>>,
-    pub userid: RefCell<Option<std::sync::Arc<crate::userid::Userid>>>,
+    pub userid: Kept<crate::userid::Userid>,
     pub userid_ctx: RefCell<Option<crate::userid::Ctx>>,
-    pub uninitialized: RefCell<Option<Vec<(std::sync::Arc<crate::log::Log>, usize)>>>,
+    pub uninitialized: KeptLogs,
     pub warned: RefCell<Vec<String>>,
-    pub tables: RefCell<Option<std::sync::Arc<Tables>>>,
+    pub tables: Kept<Tables>,
+}
+
+impl Shared {
+    pub fn next(&mut self, nodelay: bool) {
+        let mut next = Shared { number: self.number, fd: self.fd, nodelay: Cell::new(nodelay), ..Default::default() };
+        next.config = std::mem::take(&mut self.config);
+        next.referers = std::mem::take(&mut self.referers).unset();
+        next.browser = std::mem::take(&mut self.browser).unset();
+        next.secure_link = std::mem::take(&mut self.secure_link).unset();
+        next.userid = std::mem::take(&mut self.userid).unset();
+        next.tables = std::mem::take(&mut self.tables).unset();
+        next.uninitialized = std::mem::take(&mut self.uninitialized).unset();
+        *self = next;
+    }
+}
+
+#[derive(Debug)]
+pub struct Kept<T> {
+    value: RefCell<Option<Arc<T>>>,
+    set: Cell<bool>,
+}
+
+impl<T> Default for Kept<T> {
+    fn default() -> Kept<T> { Kept { value: RefCell::new(None), set: Cell::new(false) } }
+}
+
+impl<T> Kept<T> {
+    pub fn set(&self, value: Option<&Arc<T>>) {
+        self.set.set(value.is_some());
+        let Some(value) = value else { return };
+        let mut kept = self.value.borrow_mut();
+        if !kept.as_ref().is_some_and(|k| Arc::ptr_eq(k, value)) { *kept = Some(value.clone()); }
+    }
+
+    pub fn get(&self) -> Option<Arc<T>> {
+        self.value.borrow().as_ref().filter(|_| self.set.get()).cloned()
+    }
+
+    fn unset(self) -> Kept<T> {
+        self.set.set(false);
+        self
+    }
+}
+
+type Logs = Vec<(Arc<crate::log::Log>, usize)>;
+
+#[derive(Debug, Default)]
+pub struct KeptLogs {
+    logs: RefCell<Logs>,
+    set: Cell<bool>,
+}
+
+impl KeptLogs {
+    pub fn set(&self, logs: Option<&Logs>) {
+        self.set.set(logs.is_some());
+        let Some(logs) = logs else { return };
+        let mut kept = self.logs.borrow_mut();
+        let same = kept.len() == logs.len() && kept.iter().zip(logs).all(|(a, b)| Arc::ptr_eq(&a.0, &b.0) && a.1 == b.1);
+        if !same { kept.clone_from(logs); }
+    }
+
+    pub fn get(&self) -> Option<Logs> {
+        self.set.get().then(|| self.logs.borrow().clone())
+    }
+
+    fn unset(self) -> KeptLogs {
+        self.set.set(false);
+        self
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -280,13 +349,13 @@ impl std::fmt::Debug for Tables {
 }
 
 fn uninitialized(r: &Request, name: &str) {
-    if !r.shared.tables.borrow().as_ref().is_some_and(|t| t.set.iter().any(|n| n == name)) { return }
+    if !r.shared.tables.get().is_some_and(|t| t.set.iter().any(|n| n == name)) { return }
     {
         let mut warned = r.shared.warned.borrow_mut();
         if warned.iter().any(|n| n == name) { return }
         warned.push(name.to_string());
     }
-    let Some(logs) = r.shared.uninitialized.borrow().clone() else { return };
+    let Some(logs) = r.shared.uninitialized.get() else { return };
     crate::http::log_to(&logs, r, "warn", &format!("using uninitialized \"{name}\" variable"), "");
 }
 
@@ -353,7 +422,7 @@ pub trait Evaluate: Sized {
 
 impl Evaluate for Var {
     fn requested(r: &Request, name: &str) -> Option<Var> {
-        let tables = r.shared.tables.borrow().clone();
+        let tables = r.shared.tables.get();
         match tables {
             Some(t) => Var::named_in(&t.names, name),
             None => Var::named(name),
@@ -419,19 +488,19 @@ impl Evaluate for Var {
             Var::RequestFilename => r.shared.files.borrow().clone()?.filename(r, s)?,
             Var::RequestId => r.shared.id.get_or_init(request_id).clone(),
             Var::InvalidReferer => {
-                let referers = r.shared.referers.borrow().clone();
+                let referers = r.shared.referers.get();
                 let referer = r.headers.iter().find(|h| h.0.eq_ignore_ascii_case("referer")).map(|h| h.1.as_str());
                 if referers.is_none_or(|v| v.valid(referer, &Default::default(), &mut |failed| regex_failed(r, &failed))) { String::new() } else { "1".to_string() }
             }
             Var::Browser(modern) => {
-                let browser = r.shared.browser.borrow().clone();
+                let browser = r.shared.browser.get();
                 crate::browser::Browser::value(browser.as_deref(), r.headers.iter().find(|h| h.0.eq_ignore_ascii_case("user-agent")).map(|h| h.1.as_str()), *modern)
             }
             Var::Msie => if r.headers.iter().find(|h| h.0.eq_ignore_ascii_case("user-agent")).is_some_and(|h| crate::browser::msie(&h.1)) { "1".to_string() } else { String::new() },
-            Var::SecureLink => { let link = r.shared.secure_link.borrow().clone(); return crate::secure_link::value(link.as_deref()?, r, s) }
+            Var::SecureLink => { let link = r.shared.secure_link.get(); return crate::secure_link::value(link.as_deref()?, r, s) }
             Var::SecureLinkExpires => return r.shared.secure_link_expires.borrow().clone(),
-            Var::UidGot => { let u = r.shared.userid.borrow().clone(); return crate::userid::got_value(u.as_deref()?, r).map(String::into_bytes) }
-            Var::UidSet => { let u = r.shared.userid.borrow().clone(); return crate::userid::set_value(u.as_deref()?, r).map(String::into_bytes) }
+            Var::UidGot => { let u = r.shared.userid.get(); return crate::userid::got_value(u.as_deref()?, r).map(String::into_bytes) }
+            Var::UidSet => { let u = r.shared.userid.get(); return crate::userid::set_value(u.as_deref()?, r).map(String::into_bytes) }
             Var::UidReset => String::new(),
             Var::SliceRange => r.shared.slice_range.borrow().clone()?,
             Var::IsArgs => (if Var::Args.value(r, s, now).is_some_and(|a| !a.is_empty()) { "?" } else { "" }).to_string(),
@@ -586,6 +655,29 @@ impl Render for Template {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_kept_value_is_hidden_until_the_next_request_sets_it() {
+        let (one, two) = (Arc::new(Tables::default()), Arc::new(Tables::default()));
+        let config = Arc::new(crate::conf::build(&crate::config::parse("events { } http { server { } }", std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap());
+        let mut shared = Shared { number: 7, fd: Some(3), ..Default::default() };
+        shared.config.get_or_init(|| config.clone());
+        shared.tables.set(Some(&one));
+        shared.tables.set(Some(&one));
+        shared.uninitialized.set(Some(&Vec::new()));
+        shared.vars.borrow_mut().push(("a".into(), "b".into()));
+        assert_eq!(Arc::strong_count(&one), 2);
+        shared.next(true);
+        assert!(shared.tables.get().is_none() && shared.uninitialized.get().is_none() && shared.vars.borrow().is_empty());
+        assert_eq!((shared.number, shared.fd, shared.nodelay.get()), (7, Some(3), true));
+        assert!(Arc::ptr_eq(shared.config.get().unwrap(), &config) && Arc::strong_count(&config) == 2);
+        shared.tables.set(Some(&one));
+        assert!(Arc::ptr_eq(&shared.tables.get().unwrap(), &one) && Arc::strong_count(&one) == 2);
+        shared.tables.set(Some(&two));
+        assert!(Arc::ptr_eq(&shared.tables.get().unwrap(), &two) && Arc::strong_count(&one) == 1);
+        shared.tables.set(None);
+        assert!(shared.tables.get().is_none());
+    }
 
     #[test]
     fn request_time_counts_whole_milliseconds_only() {
