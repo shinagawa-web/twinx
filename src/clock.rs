@@ -104,6 +104,14 @@ pub fn spawn_local<F>(fut: F) -> tokio::task::JoinHandle<F::Output> where F: Fut
     if const { size_of::<F>() <= 64 } { tokio::task::spawn_local(fut) } else { tokio::task::spawn_local(Box::pin(fut)) }
 }
 
+pub async fn begin<F: Future<Output = ()> + 'static>(mut fut: std::pin::Pin<Box<F>>) {
+    let first = std::future::poll_fn(|cx| {
+        let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fut.as_mut().poll(cx).is_ready()));
+        std::task::Poll::Ready(polled.unwrap_or(true))
+    });
+    if !tokio::task::coop::unconstrained(first).await { crate::clock::spawn_local(fut); }
+}
+
 pub fn block_on<F: Future>(runtime: &tokio::runtime::Runtime, fut: F) -> F::Output {
     let set = tokio::task::LocalSet::new();
     runtime.block_on(Ticking::new(set.run_until(fut)))

@@ -11,7 +11,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::conf::Config;
 use crate::http::{Busy, Origin, Reading};
-use crate::stream::{Pipe, Stream, at_once, buffer, read_more, recycle, within, write_all};
+use crate::stream::{Pipe, Stream, at_once, buffer, lend, read_more, recycle, within, write_all};
 use crate::upstream::{Conn, Upstream};
 
 pub const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -1087,7 +1087,7 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
     frame(&mut c.out, SETTINGS, 0, 0, &[&[0, 3][..], &(concurrent as u32).to_be_bytes(), &[0, 4], &(c.preread as u32).to_be_bytes(), &[0, 5, 0, 0xff, 0xff, 0xff]].concat());
     frame(&mut c.out, WINDOW_UPDATE, 0, 0, &((MAX_WINDOW - 65535) as u32).to_be_bytes());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let (mut preface, mut failed, mut partial) = (false, None, None::<(u32, Instant)>);
+    let (mut preface, mut failed, mut partial, mut reads) = (false, None, None::<(u32, Instant)>, true);
     if let Some(tcp) = stream.tcp().filter(|_| level.tcp_nodelay && !crate::http::nodelay_settled(&config, addrs.0, addrs.3.is_some())) { let _ = tcp.set_nodelay(true); }
     loop {
         if crate::http::shutting() && !c.goaway { c.goaway(); }
@@ -1115,8 +1115,15 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
             let taken = tx.clone();
             let taken = move || { let _ = taken.send((sid, number, Told::Taken)); };
             let tell = move |part| { let _ = tx.send((sid, number, Told::Answer(part))); };
-            crate::clock::spawn_local(exchanging(config, (request, header_block), (taker, taken), addrs, origin, tell, sent));
+            crate::clock::begin(Box::pin(exchanging(config, (request, header_block), (taker, taken), addrs, origin, tell, sent))).await;
         }
+        let mut heard = false;
+        while read.is_ok() && let Ok(told) = rx.try_recv() {
+            if c.out.capacity() == 0 { c.out = buffer(); }
+            c.hold(told);
+            heard = true;
+        }
+        if heard && c.paused { continue }
         c.send_data();
         let started = c.block.as_ref().map(|b| b.0).or_else(|| buf.get(..9).filter(|h| preface && h[3] == HEADERS).map(|h| u32::from_be_bytes([h[5], h[6], h[7], h[8]]) & 0x7fff_ffff));
         partial = started.filter(|&sid| c.dropped != Some(sid)).map(|sid| partial.filter(|p| p.0 == sid).unwrap_or((sid, Instant::now())));
@@ -1129,13 +1136,19 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
             if !write_all(&mut stream, &c.out, send).await { return }
             return crate::http::close(&mut stream, lingers).await;
         }
+        if buf.is_empty() { recycle(std::mem::take(&mut buf)); }
+        if reads && failed.is_none() && !c.paused && (1..WAITING).contains(&c.out.len()) && let Some(n) = at_once(lend(&mut stream, &mut buf, usize::MAX)).await {
+            match n { Ok(n) if n > 0 => c.received += n as u64, _ => return }
+            continue;
+        }
+        reads = false;
         let out = std::mem::take(&mut c.out);
         if !out.is_empty() && !write_all(&mut stream, &out, send).await { return }
         recycle(out);
         c.written();
         if c.goaway && c.streams.is_empty() { return crate::http::close(&mut stream, lingers).await }
         tokio::select! {
-            n = stream.read_buf(&mut buf), if failed.is_none() && !c.paused => match n { Ok(n) if n > 0 => c.received += n as u64, _ => return },
+            n = lend(&mut stream, &mut buf, usize::MAX), if failed.is_none() && !c.paused => match n { Ok(n) if n > 0 => { c.received += n as u64; reads = true; } _ => return },
             Some(told) = rx.recv() => {
                 c.out = buffer();
                 c.hold(told);
@@ -3423,6 +3436,27 @@ mod tests {
         c.send_data();
         let sizes: Vec<_> = frames_in(&c.out).iter().filter(|f| f.0 == DATA).map(|f| f.3.len()).collect();
         assert_eq!(sizes, [32768, 5]);
+    }
+
+    #[test]
+    fn requests_read_together_are_answered_in_the_turn_that_reads_them() {
+        let _busy = serving_on();
+        crate::stream::block_on(async {
+            let main = crate::config::parse("events { } http { server { listen 80; http2 on; location / { return 200 ok; } } }", std::path::Path::new("t"), &crate::disk::Disk).unwrap();
+            let config = Arc::new(crate::conf::build(&main, &std::env::temp_dir()).unwrap());
+            let addr: SocketAddr = "127.0.0.1:80".parse().unwrap();
+            let (ours, mut client) = tokio::io::duplex(1 << 16);
+            let block = [&[0x86, 0x84, 0x41, 0x01, b'h', 0x82][..], &[0x00, 0x01, b'x', 0x7f, 0x79], &[b'v'; 248]].concat();
+            let asked: Vec<u8> = (0..32).flat_map(|i| framed(HEADERS, END_HEADERS | END_STREAM, 2 * i + 1, &block)).collect();
+            client.write_all(&[PREFACE, &framed(SETTINGS, 0, 0, &[]), &asked].concat()).await.unwrap();
+            let mut served = Box::pin(serve(config, Stream::Pipe(ours.into()), Vec::new(), (addr, addr, (addr, 0), None), None));
+            assert!(crate::stream::at_once(&mut served).await.is_none());
+            let mut got = Vec::new();
+            crate::stream::at_once(client.read_buf(&mut got)).await.unwrap().unwrap();
+            while crate::stream::at_once(client.read_buf(&mut got)).await.is_some() {}
+            let ended: Vec<u32> = frames_in(&got).iter().filter(|f| f.0 == DATA && f.1 & END_STREAM != 0).map(|f| f.2).collect();
+            assert_eq!(ended, (0..32).map(|i| 2 * i + 1).collect::<Vec<_>>());
+        });
     }
 
     #[test]
