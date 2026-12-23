@@ -632,7 +632,17 @@ def udp_load(port, q, seconds, load_cpu):
         return {"error": "the UDP load printed no result"}
 
 
-TOOLS = {"wrk": wrk, "h2load": h2load, "s_time": s_time, "websocket": websocket_load, "udp": udp_load}
+def gap_load(port, q, seconds, load_cpu):
+    cmd = ["taskset", "-c", cpu_list(load_cpu), "python3", "/perf/gap.py", str(port), str(q["connections"]), str(seconds),
+           str(len(load_cpu)), "1" if q.get("close") else "0", q["path"]]
+    out = subprocess.run(cmd, capture_output=True, text=True, timeout=seconds + 60)
+    try:
+        return json.loads(out.stdout)
+    except ValueError:
+        return {"error": out.stderr[-600:]}
+
+
+TOOLS = {"gap": gap_load, "wrk": wrk, "h2load": h2load, "s_time": s_time, "websocket": websocket_load, "udp": udp_load}
 
 
 def load(port, q, seconds, load_cpu):
@@ -1001,6 +1011,78 @@ def main():
         open(path, "w").write(f"# {q['name']}\n" + (report.stdout if report.returncode == 0 and report.stdout.strip()
                                                      else f"perf record: {recorded}\nperf report: {report.stderr}"))
 
+    def look(q):
+        def say(*a):
+            print("LOOK", *a, flush=True)
+
+        def up(name):
+            state = prepare(q, [name], answers)[name]
+            if "not_measured" in state:
+                raise RuntimeError(state["not_measured"])
+            return servers[name]
+
+        if q.get("tool") != "udp":
+            for turn in range(2):
+                for name in ("nginx", "twinx"):
+                    s = up(name)
+                    g = {**q, "tool": "gap"}
+                    r = reloading(s, g, 6, load_cpu) if q.get("reload") else load(s.port, g, 5, load_cpu)
+                    say(q["name"], name, turn, json.dumps(r))
+                    stop(name)
+            return
+        for turn in range(10):
+            for name in ("twinx", "nginx") if turn < 3 else ("twinx",):
+                s = up(name)
+                pids = ",".join(str(p) for p in s.pids())
+                load(s.port, q, 1, load_cpu)
+                p = subprocess.Popen(["perf", "stat", "-x", ",", "-e", "cycles:u,cycles:k,instructions:u,instructions:k,l1d_cache_refill,l2d_cache_refill,context-switches,task-clock,page-faults",
+                                      "-p", pids], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                time.sleep(0.3)
+                r = load(s.port, q, 2, load_cpu)
+                p.send_signal(signal.SIGINT)
+                n = max(1, r.get("requests", 1))
+                counts = {l.split(",")[2]: l.split(",")[0] for l in p.communicate()[0].splitlines() if l.count(",") > 3}
+                say("group", name, turn, r.get("rps"), r.get("p50_ms"), {k: round(float(v) / n, 3) if re.fullmatch(r"[0-9.]+", v) else v for k, v in counts.items()},
+                    [l.split(None, 1)[1].strip() for pid in s.pids() for l in open(f"/proc/{pid}/status") if l.startswith("RssAnon")])
+                stop(name)
+        for name in ("nginx", "twinx"):
+            s = up(name)
+            load(s.port, q, 1, load_cpu)
+            data = f"{WORK}/look.data"
+            p = subprocess.Popen(["perf", "record", "-N", "-F", "4999", "-g", "-o", data, "-p", ",".join(str(p) for p in s.pids())],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            time.sleep(0.5)
+            r = load(s.port, q, 6, load_cpu)
+            p.send_signal(signal.SIGINT)
+            p.communicate()
+            say("record", name, json.dumps(r))
+            stop(name)
+            for extra in (["--no-children", "--percent-limit", "0.4"], ["--children", "--percent-limit", "1.2"]):
+                text = subprocess.run(["perf", "report", "-i", data, "--stdio", "-g", "none", "--sort", "sym", *extra], capture_output=True, text=True).stdout
+                text = subprocess.run(["c++filt"], input=text, capture_output=True, text=True).stdout or text
+                say("report", name, extra[0])
+                print("\n".join(l[:190] for l in text.splitlines() if l.strip() and not l.startswith("#")), flush=True)
+        for name in ("nginx", "twinx"):
+            for options in (["-c", "-U", "name,calls,errors"], ["-r", "-s", "16"]):
+                prefix, out = f"{WORK}/{name}", f"{WORK}/look-strace"
+                write_prefix(prefix, q.get("files", ()), q.get("gzipped", False))
+                wrapper = f"{WORK}/look-{name}"
+                open(wrapper, "w").write(f'#!/bin/sh\nexec strace -f {" ".join(options)} -o {out} {binaries[name]} "$@"\n')
+                os.chmod(wrapper, 0o755)
+                s = start(wrapper, prefix, write_conf(name, q, prefix, len(server_cpu)), server_cpu, name)
+                s.wait()
+                r = load(s.port, {**q, "connections": 64 if "-c" in options else 1}, 1, load_cpu)
+                for pid in s.children():
+                    os.kill(pid, signal.SIGTERM)
+                try:
+                    s.proc.wait(5)
+                except subprocess.TimeoutExpired:
+                    s.stop()
+                lines = open(out, errors="replace").read().splitlines()
+                say("strace", name, options[0], json.dumps(r))
+                print("\n".join(l[:200] for l in (lines[:40] if "-c" in options else lines[len(lines) // 2:len(lines) // 2 + 45])), flush=True)
+
+    answers = None
     profiles = f"{os.path.dirname(os.path.abspath(args.out))}/profile"
     scenarios = []
     for q in wanted:
@@ -1016,7 +1098,7 @@ def main():
             load(q["direct"], straight, warmup, load_cpu)
             sc["direct_load"] = load(q["direct"], straight, seconds, load_cpu)
         runs, state, measuring = {n: [] for n in names}, {}, names
-        scenario_rounds = 1 if args.quick else q.get("rounds", rounds)
+        scenario_rounds = 1 if args.quick or args.profile else q.get("rounds", rounds)
         wanted_seconds = seconds if args.quick else q.get("seconds", seconds)
 
         def run(s):
@@ -1065,7 +1147,13 @@ def main():
             if not measuring:
                 break
         if args.profile and "not_measured" not in state["twinx"]:
-            profile(q, state["nginx"]["answer"], run)
+            answers = state["nginx"]["answer"]
+            os.makedirs(profiles, exist_ok=True)
+            open(f"{profiles}/none", "w").write("printed in the job")
+            try:
+                look(q)
+            except Exception as e:
+                print(f"LOOK failed {e!r}", flush=True)
         sc["rounds"] = scenario_rounds
         sc["servers"] = {n: {**state[n], "median": median_of(runs[n]), "error_sums": error_sums(runs[n]), "runs": runs[n]} for n in names}
         scenarios.append(sc)
