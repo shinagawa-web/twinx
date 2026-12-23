@@ -230,7 +230,6 @@ fn sockopts(socket: &socket2::Socket, addr: SocketAddr, opts: crate::conf::SockO
 }
 
 static SHUTTING: AtomicBool = AtomicBool::new(false);
-static BUSY: AtomicUsize = AtomicUsize::new(0);
 pub(crate) static SHUTDOWN: tokio::sync::Notify = tokio::sync::Notify::const_new();
 static HALTED: AtomicBool = AtomicBool::new(false);
 static HALT: tokio::sync::Notify = tokio::sync::Notify::const_new();
@@ -255,18 +254,22 @@ async fn shut() {
     }
 }
 
-pub(crate) struct Busy;
+thread_local! {
+    static BUSY: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(crate) struct Busy(std::marker::PhantomData<*const ()>);
 
 impl Busy {
     pub(crate) fn new() -> Busy {
-        BUSY.fetch_add(1, Ordering::SeqCst);
-        Busy
+        BUSY.set(BUSY.get() + 1);
+        Busy(std::marker::PhantomData)
     }
 }
 
 impl Drop for Busy {
     fn drop(&mut self) {
-        BUSY.fetch_sub(1, Ordering::SeqCst);
+        BUSY.set(BUSY.get() - 1);
     }
 }
 
@@ -283,9 +286,7 @@ struct Places {
 struct Place {
     freed: std::cell::Cell<bool>,
     waker: std::cell::OnceCell<RefCell<std::task::Waker>>,
-    listed: std::cell::Cell<bool>,
-    before: std::cell::Cell<Option<std::rc::Rc<Place>>>,
-    after: std::cell::Cell<Option<std::rc::Rc<Place>>>,
+    at: usize,
     halt: RefCell<Option<Halting>>,
     timer: std::cell::Cell<crate::stream::Timer>,
 }
@@ -314,42 +315,75 @@ impl Place {
     }
 }
 
-#[derive(Default)]
 struct Waiting {
-    first: Option<std::rc::Rc<Place>>,
-    last: Option<std::rc::Rc<Place>>,
+    links: Vec<Link>,
+    places: Vec<Option<std::rc::Rc<Place>>>,
+    unused: Vec<usize>,
     len: usize,
 }
 
+#[derive(Clone, Copy)]
+struct Link { before: u32, after: u32 }
+
+impl Link {
+    fn alone(at: usize) -> Link {
+        Link { before: at as u32, after: at as u32 }
+    }
+}
+
+impl Default for Waiting {
+    fn default() -> Waiting {
+        Waiting { links: vec![Link::alone(0)], places: vec![None], unused: Vec::new(), len: 0 }
+    }
+}
+
 impl Waiting {
-    fn push_last(&mut self, place: &std::rc::Rc<Place>) {
+    fn enter(&mut self) -> std::rc::Rc<Place> {
+        let at = self.unused.pop().unwrap_or_else(|| {
+            self.links.push(Link::alone(self.links.len()));
+            self.places.push(None);
+            self.places.len() - 1
+        });
+        let place = std::rc::Rc::new(Place { at, ..Place::default() });
+        self.places[at] = Some(place.clone());
+        place
+    }
+
+    fn leave(&mut self, place: &Place) {
         self.remove(place);
-        let before = self.last.replace(place.clone());
-        match &before { Some(b) => b.after.set(Some(place.clone())), None => self.first = Some(place.clone()) }
-        place.before.set(before);
-        place.listed.set(true);
+        self.places[place.at] = None;
+        self.unused.push(place.at);
+    }
+
+    fn push_last(&mut self, place: &Place) {
+        self.remove(place);
+        let last = self.links[0].before;
+        self.links[last as usize].after = place.at as u32;
+        self.links[place.at] = Link { before: last, after: 0 };
+        self.links[0].before = place.at as u32;
         self.len += 1;
     }
 
-    fn remove(&mut self, place: &std::rc::Rc<Place>) {
-        if !place.listed.replace(false) { return }
-        let (before, after) = (place.before.take(), place.after.take());
-        match &before { Some(b) => b.after.set(after.clone()), None => self.first = after.clone() }
-        match after { Some(a) => a.before.set(before), None => self.last = before }
+    fn remove(&mut self, place: &Place) {
+        let Link { before, after } = self.links[place.at];
+        if after as usize == place.at { return }
+        self.links[before as usize].after = after;
+        self.links[after as usize].before = before;
+        self.links[place.at] = Link::alone(place.at);
         self.len -= 1;
     }
 
+    fn listed(&self) -> impl Iterator<Item = &std::rc::Rc<Place>> {
+        let next = |at: usize| Some(self.links[at].after as usize).filter(|&at| at != 0);
+        std::iter::successors(next(0), move |&at| next(at)).filter_map(|at| self.places[at].as_ref())
+    }
+
     fn wake_all(&self) {
-        let mut at = self.first.clone();
-        while let Some(place) = at {
-            place.wake();
-            at = place.after.take();
-            place.after.set(at.clone());
-        }
+        self.listed().for_each(|place| place.wake());
     }
 
     fn pop_first(&mut self) -> Option<std::rc::Rc<Place>> {
-        let place = self.first.clone()?;
+        let place = self.listed().next()?.clone();
         self.remove(&place);
         Some(place)
     }
@@ -390,12 +424,12 @@ pub(crate) fn seat() -> Result<Seat, usize> {
         }
         if p.free == 0 { return Err(p.total) }
         p.free -= 1;
-        Ok(Seat(Default::default()))
+        Ok(Seat(p.waiting.enter()))
     })
 }
 
 impl Seat {
-    fn waiting(place: &std::rc::Rc<Place>, waiting: bool) {
+    fn waiting(place: &Place, waiting: bool) {
         PLACES.with_borrow_mut(|p| {
             if waiting && !place.freed.get() { p.waiting.push_last(place) } else { p.waiting.remove(place) }
         })
@@ -412,8 +446,10 @@ fn borrow_timer(timer: &mut crate::stream::Timer) {
 
 impl Drop for Seat {
     fn drop(&mut self) {
-        Seat::waiting(&self.0, false);
-        if !self.0.freed.replace(true) { PLACES.with_borrow_mut(|p| p.free += 1) }
+        PLACES.with_borrow_mut(|p| {
+            p.waiting.leave(&self.0);
+            if !self.0.freed.replace(true) { p.free += 1 }
+        })
     }
 }
 
@@ -425,11 +461,11 @@ pub async fn shut_down(accepting: Vec<JoinHandle<()>>, timeout: Option<Duration>
     crate::upstream::close_idle();
     accepting.iter().for_each(JoinHandle::abort);
     for task in accepting { let _ = task.await; }
-    while BUSY.load(Ordering::SeqCst) > 0 && timeout.is_none_or(|t| start.elapsed() < t) { tokio::time::sleep(Duration::from_millis(10)).await; }
-    if BUSY.load(Ordering::SeqCst) == 0 { return }
+    while BUSY.get() > 0 && timeout.is_none_or(|t| start.elapsed() < t) { tokio::time::sleep(Duration::from_millis(10)).await; }
+    if BUSY.get() == 0 { return }
     HALTED.store(true, Ordering::SeqCst);
     HALT.notify_waiters();
-    for _ in 0..100 { if BUSY.load(Ordering::SeqCst) == 0 { break } tokio::task::yield_now().await; }
+    for _ in 0..100 { if BUSY.get() == 0 { break } tokio::task::yield_now().await; }
 }
 
 fn number() -> u64 {
@@ -592,10 +628,35 @@ pub(crate) fn nodelay_settled(config: &Config, listen: SocketAddr, tls: bool) ->
     crate::unix::is(&listen) || tls && default_server(config, listen).level.tcp_nodelay
 }
 
+#[derive(Default)]
+struct Ends { noted: usize, at: [u16; 24] }
+
+impl Ends {
+    fn note(&mut self, end: usize) {
+        if let (Some(at), Ok(end)) = (self.at.get_mut(self.noted), u16::try_from(end)) { (*at, self.noted) = (end, self.noted + 1) }
+    }
+
+    fn noted(&self) -> &[u16] {
+        &self.at[..self.noted]
+    }
+}
+
+#[cfg(test)]
 fn head_end(buf: &[u8]) -> Option<usize> {
-    let at = line_end(buf)?;
+    noted_end(buf, &mut Ends::default())
+}
+
+fn noted_end(buf: &[u8], ends: &mut Ends) -> Option<usize> {
+    ends.noted = 0;
+    let mut at = line_end(buf)?;
+    ends.note(at);
     if http09(&buf[..at]) { return Some(at) }
-    lines_end(buf, at)
+    loop {
+        let blank = match buf[at..] { [b'\n', ..] => 1, [b'\r', b'\n', ..] => 2, _ => 0 };
+        at += if blank > 0 { blank } else { line_end(&buf[at..])? };
+        ends.note(at);
+        if blank > 0 { return Some(at) }
+    }
 }
 
 fn lines_end(buf: &[u8], mut at: usize) -> Option<usize> {
@@ -672,6 +733,9 @@ fn line_end(buf: &[u8]) -> Option<usize> {
 }
 
 fn http09(line: &[u8]) -> bool {
+    let asked = line.strip_suffix(b" HTTP/1.1\r\n").unwrap_or_default();
+    let method = asked.iter().take_while(|c| !c.is_ascii_whitespace()).count();
+    if method > 0 && asked.get(method + 1).is_some_and(|c| !c.is_ascii_whitespace()) { return false }
     line.split(u8::is_ascii_whitespace).filter(|w| !w.is_empty()).take(3).count() == 2
 }
 
@@ -709,6 +773,7 @@ struct Client {
 struct Asked {
     default: usize,
     end: usize,
+    ends: Ends,
     overflowed: Option<u16>,
     room: u32,
     timed_out: Option<bool>,
@@ -822,7 +887,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
             if let Some(host) = host.filter(|_| steps.left() < twinx_engine::backtrack::STEPS) { *known = Some(Box::new((host.to_string(), found))) }
             found
         };
-        let mut timed_out = None;
+        let (mut timed_out, mut ends) = (None, Ends::default());
         scan = Scan::default();
         if let Some(f) = origin.as_mut().and_then(|o| o.fields.take()) { buf = f.text() }
         let (end, overflowed, room) = loop {
@@ -830,7 +895,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
             let empty = buf.iter().take_while(|&&c| c == b'\r' || c == b'\n').count();
             buf.drain(..empty);
             if empty > 0 { scan = Scan::default() }
-            let end = head_end(&buf);
+            let end = noted_end(&buf, &mut ends);
             let max = match (overflow(&buf[..end.unwrap_or(buf.len())], default.level.header_buffer, &mut scan, buffers), end) {
                 (Err((status, at)), _) => break (at, Some(status), 0),
                 (Ok(limit), Some(end)) => break (end, None, u32::try_from(limit.saturating_sub(end)).unwrap_or(u32::MAX)),
@@ -893,7 +958,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
         }
         drop(known);
         let client = Client { config: owned, stream, buf, addrs: (listen, local, peer, ssl), fresh, origin, connected, requests, piped, nodelay, to_https, idle, min_idle };
-        let asked = Asked { default: at, end, overflowed, room, timed_out, started, pipelined, phase };
+        let asked = Asked { default: at, end, ends, overflowed, room, timed_out, started, pipelined, phase };
         lend_timer(&mut timer);
         let Some(client) = Turns::begin(client, asked).answer().await else { return };
         borrow_timer(&mut timer);
@@ -910,7 +975,7 @@ fn begun(config: Arc<Config>, mut stream: Stream, addrs: crate::h2::Addrs, origi
     let Some((room, ended)) = room else { return Err(Box::pin(connection(config, stream, addrs, Busy::new(), Some(origin), Vec::new()))) };
     let (started, phase, mut buf) = (crate::clock::Stamp::now(), Phase::default(), Vec::new());
     if room > 0 && !ended { crate::stream::read_ready(&mut stream, &mut buf, room); }
-    let asked = Asked { default: at, end: 0, overflowed: None, room: 0, timed_out: None, started, pipelined: false, phase };
+    let asked = Asked { default: at, end: 0, ends: Ends::default(), overflowed: None, room: 0, timed_out: None, started, pipelined: false, phase };
     let (connected, requests, nodelay) = (origin.connected, origin.number, nodelay_settled(&config, listen, addrs.3.is_some()));
     Ok(Turns::begin(Client { config, stream, buf, addrs, fresh: Some(Busy::new()), origin: Some(origin), connected, requests, piped: false, nodelay, to_https: false, idle: None, min_idle: Duration::ZERO }, asked))
 }
@@ -924,7 +989,7 @@ pub(crate) async fn asked(config: Arc<Config>, stream: Stream, addrs: crate::h2:
 
 async fn turn(client: Client, asked: Asked, spare: &mut Spare) -> Option<Client> {
     let Client { config: owned, mut stream, mut buf, addrs: (listen, local, peer, mut ssl), mut fresh, mut origin, connected, requests, piped, to_https, .. } = client;
-    let Asked { default, end, overflowed, mut room, timed_out, started, pipelined, mut phase } = asked;
+    let Asked { default, end, ends, overflowed, mut room, timed_out, started, pipelined, mut phase } = asked;
     let (idle, min_idle, nodelay);
     {
         let config = &owned;
@@ -954,7 +1019,7 @@ async fn turn(client: Client, asked: Asked, spare: &mut Spare) -> Option<Client>
         };
         let parsed = match origin.as_mut().and_then(|o| o.fields.take()) {
             Some(f) => twinx_engine::request::parse_fields(head_of(&mut r), f.line(), f.headers(), &default.level),
-            None => parse(&mut r, &buf[..end], &default.level, matches!(stream, Stream::Pipe(_))),
+            None => twinx_engine::request::parse_at_ends(head_of(&mut r), &buf[..end], ends.noted(), &default.level, matches!(stream, Stream::Pipe(_))),
         };
         phase.writing();
         buf.drain(..end);
@@ -6928,7 +6993,7 @@ pub(crate) mod tests {
         block_on(async {
             let Stream::Tcp(stream) = pair().await.0 else { unreachable!() };
             let addr = "127.0.0.1:80".parse().unwrap();
-            let future = std::mem::ManuallyDrop::new(serving(Arc::new(config), stream, false, (addr, addr, (addr, 0)), Busy));
+            let future = std::mem::ManuallyDrop::new(serving(Arc::new(config), stream, false, (addr, addr, (addr, 0)), Busy(std::marker::PhantomData)));
             let size = size_of_val(&*future);
             assert!(size < 1536, "{size} bytes");
         });
@@ -8036,7 +8101,7 @@ pub(crate) mod tests {
         });
         block_on(async {
             let accepting = accept(config, &[(l, addr, Module::Http)], 0).unwrap();
-            while BUSY.load(Ordering::SeqCst) == 0 { tokio::time::sleep(Duration::from_millis(1)).await; }
+            while BUSY.get() == 0 { tokio::time::sleep(Duration::from_millis(1)).await; }
             let started = Instant::now();
             shut_down(accepting, None).await;
             assert!(started.elapsed() >= Duration::from_millis(200));
@@ -8049,7 +8114,7 @@ pub(crate) mod tests {
         let _idle = TcpStream::connect(addr).unwrap();
         block_on(async {
             let accepting = accept(config, &[(l, addr, Module::Http)], 0).unwrap();
-            while BUSY.load(Ordering::SeqCst) == 0 { tokio::time::sleep(Duration::from_millis(1)).await; }
+            while BUSY.get() == 0 { tokio::time::sleep(Duration::from_millis(1)).await; }
             let started = Instant::now();
             shut_down(accepting, Some(Duration::from_millis(100))).await;
             assert!(started.elapsed() < Duration::from_secs(2));
@@ -8080,7 +8145,7 @@ pub(crate) mod tests {
             let started = Instant::now();
             shut_down(accepting, None).await;
             assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
-            assert_eq!(BUSY.load(Ordering::SeqCst), 0);
+            assert_eq!(BUSY.get(), 0);
         });
         client.join().unwrap();
         let logged = std::fs::read_to_string(&log).unwrap();
@@ -8275,6 +8340,37 @@ pub(crate) mod tests {
         }
         let raw = std::path::Path::new(std::ffi::OsStr::from_bytes(b"/r\xff"));
         assert_eq!(under(raw, "/f").as_os_str(), os_path(&format!("{}/f", raw.display())).as_os_str());
+    }
+
+    #[test]
+    fn a_head_is_read_the_same_with_its_line_ends_noted() {
+        let long = |lines: usize, width: usize| format!("GET /a HTTP/1.1\r\nHost: a\r\n{}\r\n", (0..lines).map(|i| format!("X-{i}: {}\r\n", "v".repeat(width))).collect::<String>());
+        let (many, wide) = (long(40, 3), long(3, 30000));
+        let heads: [&[u8]; 12] = [b"GET / HTTP/1.1\r\nHost: a\r\nX: \xff\xfe b\r\nY: c\r\n\r\n", b"GET / HTTP/1.0\nHost: a\nA:  b \n\nrest", b"GET /\r\nHost: a\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\n\r\nGET /b HTTP/1.1\r\n\r\n", b"GET / HTTP/1.1\r\nHost: a\r\nbad\r\n\r\n", b"GET / HTTP/1.1\r\nHost: a\r\nA: b\rc\r\n\r\n", b"GET HTTP/1.1\r\nHost: a\r\n\r\n",
+            b"GET / HTTP/1.1\r\n\r\n", b"GET  / HTTP/1.1\r\nHost: \xc3\xa9\r\n\r\n", b"GET / HTTP/1.1\r\nHost: a\r\nA: b\n\r\n", many.as_bytes(), wide.as_bytes()];
+        for head in heads {
+            let mut ends = Ends::default();
+            let end = noted_end(head, &mut ends).unwrap();
+            let read = |ends: &[u16], end: usize| {
+                let mut r = crate::vars::tests::request();
+                r.headers = Default::default();
+                let parsed = twinx_engine::request::parse_at_ends(head_of(&mut r), &head[..end], ends, &Level::default(), false);
+                (parsed, r.line.clone(), r.uri.clone(), r.headers.iter().cloned().collect::<Vec<_>>())
+            };
+            assert!(!ends.noted().is_empty());
+            assert_eq!(read(ends.noted(), end), read(&[], end));
+            let first = usize::from(ends.noted()[0]);
+            assert_eq!(read(ends.noted(), first), read(&[], first));
+        }
+    }
+
+    #[test]
+    fn a_line_of_two_words_is_http_0_9() {
+        for (line, short) in [("GET /\r\n", true), ("GET / HTTP/1.1\r\n", false), ("GET HTTP/1.1\r\n", true), ("GET  HTTP/1.1\r\n", true), (" GET HTTP/1.1\r\n", true),
+            (" GET / HTTP/1.1\r\n", false), ("GET  / HTTP/1.1\r\n", false), (" HTTP/1.1\r\n", false), ("GET / HTTP/1.1\n", false), ("GET \t HTTP/1.1\r\n", true), ("GET /a b HTTP/1.1\r\n", false)] {
+            assert_eq!(http09(line.as_bytes()), short, "{line:?}");
+        }
     }
 
     #[test]
@@ -14132,17 +14228,14 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
 
     fn listed() -> Vec<*const Place> {
         PLACES.with_borrow(|p| {
-            let (mut found, mut before, mut at) = (Vec::new(), None::<std::rc::Rc<Place>>, p.waiting.first.clone());
-            while let Some(place) = at {
-                let back = place.before.take();
-                assert_eq!(back.as_ref().map(std::rc::Rc::as_ptr), before.as_ref().map(std::rc::Rc::as_ptr));
-                place.before.set(back);
-                let after = place.after.take();
-                place.after.set(after.clone());
-                found.push(std::rc::Rc::as_ptr(&place));
-                (before, at) = (Some(place), after);
+            let found: Vec<_> = p.waiting.listed().map(std::rc::Rc::as_ptr).collect();
+            let (mut back, mut at) = (Vec::new(), p.waiting.links[0].before as usize);
+            while at != 0 {
+                back.push(std::rc::Rc::as_ptr(p.waiting.places[at].as_ref().unwrap()));
+                at = p.waiting.links[at].before as usize;
             }
-            assert_eq!(p.waiting.last.as_ref().map(std::rc::Rc::as_ptr), before.as_ref().map(std::rc::Rc::as_ptr));
+            back.reverse();
+            assert_eq!(found, back);
             assert_eq!(p.waiting.len, found.len());
             found
         })

@@ -64,8 +64,12 @@ fn copy(spare: &mut Vec<String>, text: &str) -> String {
 }
 
 pub fn parse<K: Kind>(to: Head<'_>, head: &[u8], level: &LevelOf<K>, h2: bool) -> Result<(), u16> {
+    parse_at_ends(to, head, &[], level, h2)
+}
+
+pub fn parse_at_ends<K: Kind>(to: Head<'_>, head: &[u8], ends: &[u16], level: &LevelOf<K>, h2: bool) -> Result<(), u16> {
     let flags = NameFlags::of(level);
-    parse_switching(to, head, level.merge_slashes, h2, flags, |_| flags)
+    parse_noted(to, head, ends, level.merge_slashes, h2, flags, |_| flags)
 }
 
 pub fn parse_fields<'a, K: Kind>(to: Head<'_>, line: &str, fields: impl Iterator<Item = (&'a str, &'a str)>, level: &LevelOf<K>) -> Result<(), u16> {
@@ -81,9 +85,21 @@ pub fn parse_fields<'a, K: Kind>(to: Head<'_>, line: &str, fields: impl Iterator
     parsed
 }
 
-pub fn parse_switching(to: Head<'_>, head: &[u8], merges_slashes: bool, h2: bool, mut flags: NameFlags, after_host: impl Fn(&str) -> NameFlags) -> Result<(), u16> {
-    let text = std::str::from_utf8(head).map_or_else(|_| Cow::Owned(text(head)), Cow::Borrowed);
-    let mut lines = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l));
+pub fn parse_switching(to: Head<'_>, head: &[u8], merges_slashes: bool, h2: bool, flags: NameFlags, after_host: impl Fn(&str) -> NameFlags) -> Result<(), u16> {
+    parse_noted(to, head, &[], merges_slashes, h2, flags, after_host)
+}
+
+fn split_lines<'a>(text: &'a str, ends: &'a [u16]) -> impl Iterator<Item = &'a str> {
+    let ends = &ends[..ends.partition_point(|&end| usize::from(end) <= text.len())];
+    let rest = &text[ends.last().map_or(0, |&end| end.into())..];
+    let mut from = 0;
+    let noted = ends.iter().map(move |&end| &text[std::mem::replace(&mut from, end.into())..usize::from(end) - 1]);
+    noted.chain(rest.split('\n'))
+}
+
+fn parse_noted(to: Head<'_>, head: &[u8], ends: &[u16], merges_slashes: bool, h2: bool, mut flags: NameFlags, after_host: impl Fn(&str) -> NameFlags) -> Result<(), u16> {
+    let (text, ends) = std::str::from_utf8(head).map_or_else(|_| (Cow::Owned(text(head)), &[][..]), |text| (Cow::Borrowed(text), ends));
+    let mut lines = split_lines(&text, ends).map(|l| l.strip_suffix('\r').unwrap_or(l));
     let mut spare = SPARE.take();
     *to.line = copy(&mut spare, lines.next().unwrap_or_default());
     let parsed = parse_with(to, &mut spare, merges_slashes, h2, |headers, spare| {
