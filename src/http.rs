@@ -1384,7 +1384,7 @@ impl Response {
 const PIECE: u64 = 32768;
 
 #[derive(Debug)]
-struct FileBody { file: std::fs::File, path: PathBuf, start: u64, len: u64, coder: Option<Box<Coder>>, directio: usize }
+struct FileBody { file: crate::ofc::Handle, path: PathBuf, start: u64, len: u64, coder: Option<Box<Coder>>, directio: usize }
 
 impl FileBody {
     fn read(&self, at: u64, buf: &mut [u8], asked: (&Request, &Level)) -> bool {
@@ -1436,14 +1436,15 @@ impl FileBody {
 
 fn from_cache(e: &mut crate::cache::Found) -> (Option<Arc<Vec<u8>>>, Option<Box<FileBody>>) {
     match e.source.take() {
-        Some(crate::cache::Source { file, path, start, len }) => (None, Some(Box::new(FileBody { file, path, start, len, coder: None, directio: 0 }))),
+        Some(crate::cache::Source { file, path, start, len }) => (None, Some(Box::new(FileBody { file: file.into(), path, start, len, coder: None, directio: 0 }))),
         None => (Some(e.body.clone()), None),
     }
 }
 
 fn load(r: &Request, level: &Level, resp: &mut Response) {
     let Some(mut file) = resp.file.take() else { return };
-    let mut body = Vec::with_capacity(file.len as usize);
+    let mut body = if file.len <= PIECE / 2 && file.coder.is_none() { buffer() } else { Vec::new() };
+    body.reserve_exact(file.len as usize);
     let read = (0..file.len).step_by(1 << 30).all(|at| file.read_spare(at, &mut body, (file.len - at).min(1 << 30) as usize, (r, level)));
     let coded = match file.coder.as_mut() { Some(coder) if read => code_whole(coder, &body), _ => Some(body) };
     match coded.filter(|_| read) {
@@ -3384,14 +3385,14 @@ fn tried_file(tf: &TryFiles, level: &Level, r: &Request) -> Option<(String, Path
     twinx_engine::try_files::tried(tf, level, &r.uri, |t| t.render(r, &Sent::default()), |p| tested(level, r, p).ok().map(|m| m.is_dir()))
 }
 
-fn nonblocking(p: &std::path::Path) -> crate::ofc::Opened {
+fn nonblocking(p: &std::path::Path) -> crate::ofc::Fresh {
     std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(p).and_then(|f| f.metadata().map(|m| (f, m)))
 }
 
 fn opened(level: &Level, r: &Request, p: &std::path::Path) -> crate::ofc::Opened {
     unlinked(level, r, p, libc::O_RDONLY | libc::O_NONBLOCK)?;
     match &level.open_file_cache {
-        None => nonblocking(p),
+        None => nonblocking(p).map(|(file, meta)| (file.into(), meta)),
         Some(cache) => cache.open(p, level.open_file_cache_use, crate::clock::seconds() as u64, nonblocking),
     }
 }
@@ -3724,6 +3725,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         (bytes, body) = (bytes + passed, body + passed);
     }
     if written && level.post_action.is_some() { Box::pin(post_action(server, r, level, Some(stream))).await; }
+    if resp.body.capacity() >= 1024 { recycle(std::mem::take(&mut resp.body)); }
     if !level.access_log.is_empty() {
         let status = if resp.http09 { 9 } else { resp.logged.unwrap_or(resp.status) };
         let connection = (!multiplexed(&r.line)).then_some(if resp.status == 101 { "upgrade" } else if keepalive { "keep-alive" } else { "close" });
@@ -4511,9 +4513,9 @@ impl<K: Run> Env for Scope<'_, '_, '_, K> {
     }
 }
 
-use twinx_engine::try_files::os_path;
+use twinx_engine::try_files::{os_path, under};
 
-fn root<K: Kind>(level: &LevelOf<K>, r: &Request) -> PathBuf {
+fn root<'a, K: Kind>(level: &'a LevelOf<K>, r: &Request) -> Cow<'a, std::path::Path> {
     twinx_engine::try_files::dir(level, |t| t.render(r, &Sent::default()))
 }
 
@@ -4766,7 +4768,7 @@ fn mp4(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
     Some(Response { status: 200, ctype: Some(ctype), headers: headers.into_iter().map(field).collect(), body, file, ranges: true, single_range: start.is_some(), ..Response::default() })
 }
 
-fn media_file(level: &Level, r: &Request, path: &std::path::Path) -> Option<Result<(std::fs::File, std::fs::Metadata), Response>> {
+fn media_file(level: &Level, r: &Request, path: &std::path::Path) -> Option<Result<(crate::ofc::Handle, std::fs::Metadata), Response>> {
     match opened(level, r, path) {
         Ok((file, meta)) => meta.is_file().then_some(Ok((file, meta))),
         Err(e) => {
@@ -4813,9 +4815,9 @@ fn flv(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
 
 pub(crate) fn file_path<K: Kind>(level: &LevelOf<K>, r: &Request, prefix: &str) -> PathBuf {
     match &level.alias {
-        Some(_) if level.alias_len.is_none() => root(level, r),
-        Some(_) => os_path(&format!("{}{}", root(level, r).display(), r.uri.get(level.alias_len.unwrap_or(prefix.len())..).unwrap_or_default())),
-        None => os_path(&format!("{}{}", root(level, r).display(), r.uri)),
+        Some(_) if level.alias_len.is_none() => root(level, r).into_owned(),
+        Some(_) => under(&root(level, r), r.uri.get(level.alias_len.unwrap_or(prefix.len())..).unwrap_or_default()),
+        None => under(&root(level, r), &r.uri),
     }
 }
 
@@ -5006,23 +5008,23 @@ fn file_at(level: &Level, r: &Request, path: PathBuf) -> Response {
     let modified = expires::http_date(mtime as i64);
     let ctype = content_type(level, path.extension().and_then(|e| e.to_str()).unwrap_or_default());
     let mut headers = Vec::with_capacity(4);
-    headers.push(("Last-Modified".to_string(), modified));
+    headers.push(("Last-Modified".into(), modified.into()));
     headers.extend(gz.as_ref().map(|_| ("Content-Encoding".into(), "gzip".into())));
     if level.etag {
         let mut etag = String::with_capacity(36);
         let _ = std::fmt::Write::write_fmt(&mut etag, format_args!("\"{mtime:x}-{:x}\"", meta.len()));
-        headers.push(("ETag".to_string(), etag));
+        headers.push(("ETag".into(), etag.into()));
     }
-    headers.push(("Accept-Ranges".to_string(), "bytes".to_string()));
+    headers.push(("Accept-Ranges".into(), "bytes".into()));
     let path = gz.unwrap_or(path);
     let (file, directio) = match level.directio.filter(|&size| size <= meta.len()).map(|_| direct(&file)) {
-        Some(Ok(own)) => (own, (level.directio_alignment.max(1) as usize).next_power_of_two()),
+        Some(Ok(own)) => (own.into(), (level.directio_alignment.max(1) as usize).next_power_of_two()),
         Some(Err(e)) => { log_at(level, r, "alert", &format!("fcntl(O_DIRECT) \"{}\" failed {}", path.display(), os_error(&e)), ""); (file, 0) }
         None => (file, 0),
     };
     let pool_missing = level.aio_pool.as_ref().filter(|_| r.method != "HEAD" && meta.len() > 0).map(|(pool, pools)| (pool.render(r, &Sent::default()), pools)).filter(|(name, pools)| !pools.iter().any(|p| p == name)).map(|(name, _)| name);
     let file = Some(Box::new(FileBody { file, path, start: 0, len: meta.len(), coder: None, directio }));
-    Response { status: 200, ctype: Some(ctype), headers: headers.into_iter().map(field).collect(), file, vary, ranges: true, pool_missing, ..Response::default() }
+    Response { status: 200, ctype: Some(ctype), headers, file, vary, ranges: true, pool_missing, ..Response::default() }
 }
 
 #[cfg(target_os = "linux")]
@@ -6383,7 +6385,7 @@ pub(crate) mod tests {
         let second = file_at(&without, &r, path.clone());
         assert_eq!(seen(&second), (0, 0));
         let mut buf = [0u8; 1000];
-        assert_eq!(std::os::unix::fs::FileExt::read_at(&second.file.as_ref().unwrap().file, &mut buf, 1001).unwrap(), 1000);
+        assert_eq!(std::os::unix::fs::FileExt::read_at(&*second.file.as_ref().unwrap().file, &mut buf, 1001).unwrap(), 1000);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -6704,7 +6706,7 @@ pub(crate) mod tests {
         let config = crate::conf::build(&crate::config::parse("events { } http { server { location /a { root /r/$arg_x; } location /b { root /s; } } }", std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let (_, r) = request("GET /a?x=y HTTP/1.0\n\n");
         let level = |i: usize| &config.servers[0].locations[i].level;
-        assert_eq!((root(level(0), &r), root(level(1), &r)), (PathBuf::from("/r/y"), PathBuf::from("/s")));
+        assert_eq!((root(level(0), &r).into_owned(), root(level(1), &r).into_owned()), (PathBuf::from("/r/y"), PathBuf::from("/s")));
         assert!(level(1).root_vars.is_none());
     }
 
@@ -8027,6 +8029,13 @@ pub(crate) mod tests {
         use std::os::unix::ffi::OsStrExt;
         assert_eq!(os_path(&crate::vars::text(b"/a/f\xff")).as_os_str().as_bytes(), b"/a/f\xff");
         assert_eq!(os_path("/a/\u{e9}").as_os_str().as_bytes(), "/a/\u{e9}".as_bytes());
+        for base in ["", "/", "/r", "/r/", "/r\u{e9}", &crate::vars::text(b"/r\xff")] {
+            for rest in ["", "/", "/a//b/", "/\u{1f600}", &crate::vars::text(b"/f\xfe")] {
+                assert_eq!(under(std::path::Path::new(base), rest).as_os_str(), os_path(&format!("{base}{rest}")).as_os_str());
+            }
+        }
+        let raw = std::path::Path::new(std::ffi::OsStr::from_bytes(b"/r\xff"));
+        assert_eq!(under(raw, "/f").as_os_str(), os_path(&format!("{}/f", raw.display())).as_os_str());
     }
 
     #[test]
@@ -11529,7 +11538,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let mut table: [u8; 256] = std::array::from_fn(|i| i as u8);
         table[usize::from(b'X')] = b'Y';
         let coder = Some(Box::new(Coder::recode(&table)));
-        let file = Some(Box::new(FileBody { file: std::fs::File::open(&path).unwrap(), path: path.clone(), start: 0, len: 20, coder, directio: 0 }));
+        let file = Some(Box::new(FileBody { file: std::fs::File::open(&path).unwrap().into(), path: path.clone(), start: 0, len: 20, coder, directio: 0 }));
         let mut resp = Response { status: 200, ranges: true, file, ..Response::default() };
         range(&request("GET / HTTP/1.0\nRange: bytes=0-9, 10-19\n\n").1, &Level::default(), &mut resp);
         let body = String::from_utf8_lossy(&resp.body).into_owned();
