@@ -491,10 +491,15 @@ fn serving(config: Arc<Config>, stream: TcpStream, tls: bool, (addr, local, peer
         } else { None };
         let _proxied = proxied;
         let Some(plain) = (if tls { Box::pin(crate::tls::plain(&stream)).await } else { Some(true) }) else { return };
+        if !plain && !crate::unix::is(&addr) && nodelay_settled(&config, addr, true) { let _ = stream.set_nodelay(true); }
         let accepted = if !plain { Box::pin(crate::tls::accept(stream, &config, addr, peer)).await.map(|(s, mut ssl)| (s, std::mem::take(&mut ssl.early_data), Some(Arc::new(ssl)))) } else { Some((Stream::Tcp(stream), Vec::new(), None)) };
         let Some((stream, early, ssl)) = accepted else { return };
         connection(&config, stream, (addr, local, peer, ssl), fresh, None, early).await
     }
+}
+
+pub(crate) fn nodelay_settled(config: &Config, listen: SocketAddr, tls: bool) -> bool {
+    crate::unix::is(&listen) || tls && default_server(config, listen).level.tcp_nodelay
 }
 
 fn head_end(buf: &[u8]) -> Option<usize> {
@@ -566,7 +571,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
     let mut buf = early;
     let ((connected, mut requests), mut idle) = (origin.as_ref().map_or((crate::clock::tick_instant(), 0), |o| (o.connected, o.number - 1)), None);
     let mut min_idle = Duration::ZERO;
-    let (mut piped, mut nodelay, mut spare) = (false, false, None);
+    let (mut piped, mut nodelay, mut spare) = (false, nodelay_settled(config, listen, ssl.is_some()), None);
     let mut timer = None;
     let to_https = ssl.is_none() && !matches!(stream, Stream::Pipe(_)) && config.servers.iter().any(|s| s.ssl.contains(&listen));
     if ssl.as_ref().is_some_and(|s| s.alpn == "h2") && !matches!(stream, Stream::Pipe(_)) {
@@ -3390,6 +3395,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     if h2 { (bytes, body) = (bytes.min(head_len).saturating_sub("Transfer-Encoding: chunked\r\n".len()) + data + trailers.iter().map(|(n, v)| n.len() + v.len() + 4).sum::<usize>(), data); }
     if let Some(up) = resp.tunnel.take().filter(|_| written) {
         let (up, url, start) = *up;
+        if let Some(tcp) = stream.tcp().filter(|_| level.tcp_nodelay) { set_nodelay(tcp, r); }
         let times = [level.proxy_read_timeout, level.proxy_send_timeout, level.send_timeout].map(|t| Some(t).filter(|t| !t.is_zero()));
         let (passed, late, [received, sent]) = Box::pin(tunnel(stream, up, ahead, times)).await;
         if let Some(t) = resp.upstream_time.as_mut().and_then(|t| t.last_mut()) { t[2] = Some(crate::clock::since(start).as_millis()); }
@@ -3407,7 +3413,9 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     if status == 444 || !written && !cut { r.shared.timedout.store(true, Ordering::Relaxed); }
     r.shared.reset_timedout.store(level.reset_timedout_connection, Ordering::Relaxed);
     recycle(out);
-    (written && keepalive && !silent && !cut && !headed).then_some(level.keepalive_timeout)
+    let kept = written && keepalive && !silent && !cut && !headed;
+    if let Some(tcp) = stream.tcp().filter(|_| kept && level.tcp_nodelay) { set_nodelay(tcp, r); }
+    kept.then_some(level.keepalive_timeout)
 }
 
 fn decimal(space: &mut [u8; 20], mut n: u64) -> &str {
@@ -6721,6 +6729,57 @@ pub(crate) mod tests {
         let (Stream::Tcp(stream), client) = pair().await else { unreachable!() };
         let addr = "127.0.0.1:80".parse().unwrap();
         (client, crate::clock::spawn_local(serving(Arc::new(config), stream, false, (addr, addr, (addr, 0)), Busy::new())))
+    }
+
+    async fn nodelay_after(directives: &str, tls: bool, sent: &[u8]) -> bool {
+        let text = format!("events {{ }} http {{ {directives} }}");
+        let config = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
+        let (Stream::Tcp(stream), mut client) = pair().await else { unreachable!() };
+        let socket = socket2::SockRef::from(&stream).try_clone().unwrap();
+        let addr = "127.0.0.1:80".parse().unwrap();
+        let task = crate::clock::spawn_local(serving(Arc::new(config), stream, tls, (addr, addr, (addr, 0)), Busy::new()));
+        client.write_all(sent).await.unwrap();
+        client.shutdown().await.unwrap();
+        within(Some(Duration::from_secs(5)), task).await.unwrap().unwrap();
+        std::net::TcpStream::from(socket).nodelay().unwrap()
+    }
+
+    #[test]
+    fn tcp_nodelay_is_set_before_a_tls_handshake_and_when_a_connection_is_kept_or_upgraded() {
+        let _busy = serving_on();
+        const KEPT: &[u8] = b"GET /l HTTP/1.1\r\nHost: a\r\n\r\n";
+        const CLOSED: &[u8] = b"GET /l HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
+        const HELLO: &[u8] = b"\x16\x03\x01\x00\x01\x00";
+        const UPGRADE: &[u8] = b"GET /up HTTP/1.1\r\nHost: a\r\nUpgrade: x\r\nConnection: upgrade\r\n\r\n";
+        let (up, _) = plays(&vec![(0, b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: upgrade\r\n\r\n".to_vec())], true);
+        block_on(async {
+            for (server, location, tls, sent, set) in [
+                ("", "", false, KEPT, true),
+                ("tcp_nodelay off;", "", false, KEPT, false),
+                ("tcp_nodelay off;", "tcp_nodelay on;", false, KEPT, true),
+                ("", "tcp_nodelay off;", false, KEPT, false),
+                ("", "", false, CLOSED, false),
+                ("", "tcp_nodelay off;", true, HELLO, true),
+                ("tcp_nodelay off;", "tcp_nodelay on;", true, HELLO, false),
+                ("", "", false, UPGRADE, true),
+                ("tcp_nodelay off;", "", false, UPGRADE, false),
+            ] {
+                let directives = format!("server {{ {server} location /l {{ {location} return 200 a; }} location /up {{ proxy_pass http://{up}; proxy_http_version 1.1; proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection upgrade; }} }}");
+                assert_eq!(nodelay_after(&directives, tls, sent).await, set, "{server} {location} {tls} {}", String::from_utf8_lossy(sent));
+            }
+        });
+    }
+
+    #[test]
+    fn tcp_nodelay_is_left_alone_on_unix_sockets() {
+        let unix = crate::unix::addr(std::path::Path::new("/tmp/twinx-nodelay.sock"));
+        for (flag, on) in [("on", true), ("off", false)] {
+            let text = format!("events {{ }} http {{ server {{ listen 127.0.0.1:80; listen unix:/tmp/twinx-nodelay.sock; tcp_nodelay {flag}; }} }}");
+            let config = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
+            let settled = |addr, tls| nodelay_settled(&config, addr, tls);
+            assert_eq!([settled(unix, false), settled(unix, true)], [true; 2]);
+            assert_eq!([false, true].map(|tls| settled("127.0.0.1:80".parse().unwrap(), tls)), [false, on]);
+        }
     }
 
     #[test]
