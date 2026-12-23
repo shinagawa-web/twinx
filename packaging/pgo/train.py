@@ -1,4 +1,6 @@
+import gzip
 import os
+import random
 import re
 import signal
 import socket
@@ -9,8 +11,13 @@ import time
 WORK = "/work"
 SECONDS = 2
 LEAST = 500
+ARTICLE = 40 << 10
 PLAIN = "http://127.0.0.1:8080"
 SECURE = "https://127.0.0.1:8443"
+WORDS = """the a of to and in for with on from that this it is are was when after before each every server page order customer
+invoice garden river market kitchen window letter train morning evening winter summer price table coffee bread harbour bridge
+library teacher student doctor engine bicycle mountain village station ticket journey weather report account delivery address
+opens closes arrives leaves carries writes reads sends finds keeps brings follows small large quiet early late green narrow""".split()
 GZIP = ["Accept-Encoding: gzip"]
 BROWSER = [
     "User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
@@ -35,6 +42,7 @@ LOADS = [
     ("a proxy with kept connections", "wrk", PLAIN + "/proxy", [], ""),
     ("a proxy with many headers", "wrk", PLAIN + "/headers", BROWSER, "x-runtime: 0.012345"),
     ("gzip", "wrk", PLAIN + "/gzip/page.html", GZIP, "content-encoding: gzip"),
+    ("gunzip", "wrk", PLAIN + "/gunzip/article.html", [], f"size-download: {ARTICLE}\n"),
     ("a cache HIT", "wrk", PLAIN + "/cached", [], "x-cache-status: hit"),
     ("TLS", "wrk", SECURE + "/static/4k.bin", [], "content-length: 4096"),
     ("TLS handshakes", "wrk", SECURE + "/return", ["Connection: close"], ""),
@@ -62,14 +70,25 @@ def with_headers(headers):
     return [part for header in headers for part in ("-H", header)]
 
 
+def article():
+    chosen = random.Random(2530)
+    text = "<!DOCTYPE html>\n<title>Notes from the harbour</title>\n"
+    while len(text) < ARTICLE:
+        sentences = (" ".join(chosen.choices(WORDS, k=chosen.randint(6, 18))).capitalize() + "." for _ in range(chosen.randint(2, 6)))
+        text += f"<p>{' '.join(sentences)}</p>\n"
+    return text[:ARTICLE].encode()
+
+
 def prepare():
     for name in ("twinx", "upstream"):
-        for directory in ("logs", "html/static", "html/gzip"):
+        for directory in ("logs", "html/static", "html/gzip", "html/gunzip"):
             os.makedirs(f"{WORK}/{name}/{directory}")
     with open(f"{WORK}/twinx/html/static/4k.bin", "wb") as file:
         file.write(bytes(range(256)) * 16)
     with open(f"{WORK}/twinx/html/gzip/page.html", "w") as file:
         file.write(" ".join(f"word{i * 7919 % 5000} <li>item {i}</li>" for i in range(1000))[:16 << 10])
+    with open(f"{WORK}/twinx/html/gunzip/article.html.gz", "wb") as file:
+        file.write(gzip.compress(article(), mtime=0))
     code, out = run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "2",
                      "-subj", "/CN=localhost", "-keyout", f"{WORK}/cert.key", "-out", f"{WORK}/cert.pem"])
     if code:
@@ -113,12 +132,13 @@ def stop(name, server):
 
 def check(label, tool, url, headers, expected):
     option, version = CURL[tool]
-    command = ["curl", "-sSk", "--max-time", "10", option, "-D", "-", "-o", "/dev/null", "-w", "\n%{http_code} %{http_version}",
+    command = ["curl", "-sSk", "--max-time", "10", option, "-D", "-", "-o", "/dev/null", "-w", "\nsize-download: %{size_download}\n%{http_code} %{http_version}",
                *with_headers(headers), url]
     if "/cached" in url:
         run(command)
     code, out = run(command)
-    if code or out.splitlines()[-1] != f"200 {version}" or expected not in out.lower():
+    if code or out.splitlines()[-1] != f"200 {version}" or expected not in out.lower() or \
+            ("content-encoding:" in out.lower()) != ("content-encoding:" in expected):
         fail(f"{label}: a request was not answered as expected (curl ended with {code}):\n{out}")
 
 
