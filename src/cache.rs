@@ -260,6 +260,20 @@ pub fn holding() -> impl Sized {
     TABLES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Looked {
+    pub md5: [u8; 16],
+    uses: Option<u64>,
+}
+
+pub struct At<'k>(pub &'k str, pub &'k str, pub Option<[u8; 16]>);
+
+impl<'k> From<(&'k str, &'k str)> for At<'k> {
+    fn from((key, at): (&'k str, &'k str)) -> At<'k> {
+        At(key, at, None)
+    }
+}
+
 fn digest(key: &str) -> [u8; 16] {
     use md5::Digest;
     md5::Md5::digest(key.as_bytes()).into()
@@ -506,9 +520,14 @@ impl Zone {
         Duration::from_secs(wait)
     }
 
-    fn touched(&self, md5: [u8; 16]) -> bool {
+    fn touched(&self, md5: [u8; 16], counts: bool) -> (bool, Option<u64>) {
         let now = crate::clock::seconds();
-        self.with_digest(md5, |t, i| { t.push(i); t.slots[i].accessed = now; !t.head.warm || t.slots[i].exists })
+        self.with_digest(md5, |t, i| {
+            t.push(i);
+            t.slots[i].accessed = now;
+            let there = !t.head.warm || t.slots[i].exists;
+            (there, (counts && !there).then(|| { t.slots[i].uses += 1; t.slots[i].uses }))
+        })
     }
 
     fn file(&self, dir: &std::path::Path, key: &str) -> std::path::PathBuf {
@@ -531,7 +550,16 @@ impl Zone {
 
     fn kept(&self, key: &str) -> Option<Kept> {
         let md5 = digest(key);
-        let there = self.touched(md5);
+        self.kept_at(key, md5, self.touched(md5, false).0)
+    }
+
+    fn looked(&self, key: &str) -> (Looked, Option<Kept>) {
+        let md5 = digest(key);
+        let (there, uses) = self.touched(md5, self.dir.is_some());
+        (Looked { md5, uses }, self.kept_at(key, md5, there))
+    }
+
+    fn kept_at(&self, key: &str, md5: [u8; 16], there: bool) -> Option<Kept> {
         let Some(dir) = &self.dir else { return self.entries.lock().unwrap().get(key).map(|e| (e, None)) };
         let opened = there.then(|| self.named(dir, &md5)).and_then(|path| { let file = std::fs::File::open(&path).ok()?; Some((stamped(&file)?, file, path)) });
         let stamp = opened.as_ref().map(|o| o.0);
@@ -567,18 +595,30 @@ impl Zone {
         (body.len() as u64 == len).then(|| Entry { body: Arc::new(body), ..e })
     }
 
-    pub fn resolve<'k>(&self, key: &'k str, request: &[(String, String)]) -> Cow<'k, str> {
-        self.kept(key).and_then(|(e, _)| e.other_key(key, request)).map_or(Cow::Borrowed(key), Cow::Owned)
+    #[cfg(test)]
+    fn resolve<'k>(&self, key: &'k str, request: &[(String, String)]) -> Cow<'k, str> {
+        self.resolved(key, request).0
     }
 
-    pub fn look<'k>(&self, key: &'k str, request: &[(String, String)]) -> (Cow<'k, str>, Option<Found>) {
-        let found = self.kept(key);
+    pub fn resolved<'k>(&self, key: &'k str, request: &[(String, String)]) -> (Cow<'k, str>, Looked) {
+        let (looked, found) = self.looked(key);
+        match found.and_then(|(e, _)| e.other_key(key, request)) {
+            None => (Cow::Borrowed(key), looked),
+            Some(other) => {
+                let md5 = digest(&other);
+                (Cow::Owned(other), Looked { md5, uses: None })
+            }
+        }
+    }
+
+    pub fn look<'k>(&self, key: &'k str, request: &[(String, String)]) -> (Cow<'k, str>, Option<Found>, Looked) {
+        let (looked, found) = self.looked(key);
         match found.as_ref().and_then(|(e, _)| e.other_key(key, request)) {
-            None => (Cow::Borrowed(key), found.and_then(opened)),
+            None => (Cow::Borrowed(key), found.and_then(opened), looked),
             Some(other) => {
                 drop(found);
-                let e = self.kept(&other).and_then(opened);
-                (Cow::Owned(other), e)
+                let (looked, e) = self.looked(&other);
+                (Cow::Owned(other), e.and_then(opened), looked)
             }
         }
     }
@@ -654,8 +694,8 @@ impl Zone {
         self.keys().existing(key, |s| s.refreshing = false);
     }
 
-    pub fn used(&self, key: &str) -> u64 {
-        self.with(key, |t, i| { t.slots[i].uses += 1; t.slots[i].uses })
+    pub fn used(&self, looked: &Looked) -> u64 {
+        looked.uses.unwrap_or_else(|| self.with_digest(looked.md5, |t, i| { t.slots[i].uses += 1; t.slots[i].uses }))
     }
 
     pub fn temp_open(&self, (temp_dir, levels): (&std::path::Path, &[usize])) -> Result<Option<Temp>, String> {
@@ -663,13 +703,14 @@ impl Zone {
         crate::spool::open_new_if(temp_dir, levels, |at| temp_dir_there(temp_dir, levels, at)).map(|(file, path)| Some(Temp(file, path)))
     }
 
-    pub fn put<U: Into<Lines>>(&self, (key, at): (&str, &str), (status, ctype, headers, body): (u16, Option<String>, Vec<(String, String)>, Vec<u8>), (length, line, upstream): (Option<usize>, Option<String>, U), (until, updating, error): (i64, i64, i64), (vary, request): (Vec<String>, &[(String, String)]), temp: Option<Temp>) -> Option<String> {
+    pub fn put<'k, U: Into<Lines>>(&self, key: impl Into<At<'k>>, (status, ctype, headers, body): (u16, Option<String>, Vec<(String, String)>, Vec<u8>), (length, line, upstream): (Option<usize>, Option<String>, U), (until, updating, error): (i64, i64, i64), (vary, request): (Vec<String>, &[(String, String)]), temp: Option<Temp>) -> Option<String> {
+        let At(key, at, md5) = key.into();
         let variant = variant(&vary, request);
-        let key = if at == key || (!vary.is_empty() && at == format!("{key}\n{variant}")) { at } else { key };
+        let (key, md5) = if at == key || (!vary.is_empty() && at == format!("{key}\n{variant}")) { (at, md5) } else { (key, None) };
         let e = Entry { status, ctype, headers, body: Arc::new(body), length, line, upstream: upstream.into(), until, updating, error, vary, variant, stamp: None, at: 0 };
-        let md5 = digest(key);
+        let md5 = md5.unwrap_or_else(|| digest(key));
         let Some(dir) = &self.dir else {
-            self.touched(md5);
+            self.touched(md5, false);
             self.entries.lock().unwrap().insert(key.to_string(), Arc::new(e));
             return None;
         };
@@ -1046,9 +1087,9 @@ mod tests {
         assert_eq!(z.resolve("k", &gzip), "k");
         let other = z.resolve("k", &deflate);
         assert_ne!(other, "k");
-        z.put(("k", &other), answer("d"), (None, None, Vec::new()), valid, (names.clone(), &deflate), None);
+        z.put(("k", &*other), answer("d"), (None, None, Vec::new()), valid, (names.clone(), &deflate), None);
         assert_eq!((&**z.get("k").unwrap().body, &**z.get(&other).unwrap().body), (b"g".as_slice(), b"d".as_slice()));
-        z.put(("k", &other), answer("n"), (None, None, Vec::new()), valid, (Vec::new(), &deflate), None);
+        z.put(("k", &*other), answer("n"), (None, None, Vec::new()), valid, (Vec::new(), &deflate), None);
         assert_eq!((z.resolve("k", &deflate), &**z.get("k").unwrap().body), ("k".into(), b"n".as_slice()));
     }
 
@@ -1180,7 +1221,7 @@ mod tests {
         z.put(("k", "k"), (200, None, Vec::new(), body.clone()), (Some(body.len()), None, Vec::new()), (crate::clock::seconds() - 1, 0, 0), (Vec::new(), &[]), None);
         *z.entries.lock().unwrap() = Recent::default();
         assert!(z.get_open("k").is_none());
-        let (key, e) = z.look("k", &[]);
+        let (key, e, _) = z.look("k", &[]);
         let e = e.unwrap();
         assert!(key == "k" && !e.fresh());
         let source = e.source.as_ref().unwrap();
@@ -1280,12 +1321,12 @@ mod tests {
         let valid = (crate::clock::seconds() + 60, 0, 0);
         let (one, two, three) = (h(&[("Foo", "1")]), h(&[("Foo", "2")]), h(&[("Foo", "3")]));
         let put = |at: &str, body: &str, request: &[(String, String)]| assert!(z.put(("k", at), (200, None, Vec::new(), body.as_bytes().to_vec()), (None, None, Vec::new()), valid, (vec!["foo".into()], request), None).is_none());
-        let (key, none) = z.look("k", &one);
+        let (key, none, _) = z.look("k", &one);
         assert!(key == "k" && none.is_none());
         put("k", "one", &one);
         put("k\nfoo:2\n", "two", &two);
         for (request, at, body) in [(&one, "k", Some("one")), (&two, "k\nfoo:2\n", Some("two")), (&three, "k\nfoo:3\n", None)] {
-            let (key, e) = z.look("k", request);
+            let (key, e, _) = z.look("k", request);
             assert_eq!((key.as_ref(), e.as_ref().map(sent)), (at, body.map(|b| b.as_bytes().to_vec())));
             assert!(key == z.resolve("k", request) && e.is_none_or(|e| e.fresh()));
         }
@@ -1405,7 +1446,34 @@ mod tests {
     #[test]
     fn uses_counted_by_key() {
         let z = Zone::default();
-        assert_eq!((z.used("k"), z.used("k"), z.used("other")), (1, 2, 1));
+        let used = |key: &str| z.used(&z.look(key, &[]).2);
+        assert_eq!((used("k"), used("k"), used("other")), (1, 2, 1));
+    }
+
+    #[test]
+    fn a_look_counts_a_use_only_of_a_key_known_to_have_no_file() {
+        let (z, dir) = zone("counted", 1 << 20, (u64::MAX, 0), Manager::default());
+        let slot = |key: &str| z.with(key, |t, i| t.slots[i].uses);
+        let (key, none, cold) = z.look("k", &[]);
+        assert!(key == "k" && none.is_none() && cold.uses.is_none() && slot("k") == 0);
+        assert_eq!((z.used(&cold), slot("k")), (1, 1));
+        while z.load().is_some() {}
+        let (_, none, miss) = z.look("k", &[]);
+        assert!(none.is_none() && miss.md5 == digest("k") && slot("k") == 2);
+        assert_eq!((z.used(&miss), slot("k")), (2, 2));
+        assert_eq!((z.used(&z.resolved("k", &[]).1), slot("k")), (3, 3));
+        let put = |at: At, request: &[(String, String)]| assert!(z.put(at, (200, None, Vec::new(), b"x".to_vec()), (None, None, Vec::new()), (crate::clock::seconds() + 60, 0, 0), (vec!["foo".into()], request), None).is_none());
+        let (one, two) = (h(&[("Foo", "1")]), h(&[("Foo", "2")]));
+        put(At("k", "k", Some(miss.md5)), &one);
+        let (_, found, hit) = z.look("k", &one);
+        assert!(found.is_some() && hit.uses.is_none() && z.get_open("k").is_some() && slot("k") == 3);
+        let (key, none, miss) = z.look("k", &two);
+        assert_eq!((key.as_ref(), none.is_none(), z.used(&miss), slot("k"), slot(&key)), ("k\nfoo:2\n", true, 1, 3, 1));
+        put(At("k", &key, Some(miss.md5)), &two);
+        assert!(z.look("k", &two).1.is_some() && z.file(&dir, &key).exists());
+        put(At("k", "gone\nfoo:2\n", Some(digest("gone"))), &one);
+        assert!(z.look("k", &one).1.is_some() && !z.file(&dir, "gone").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

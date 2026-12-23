@@ -1701,7 +1701,7 @@ struct Raw { came: Arc<std::sync::atomic::AtomicU64>, before: u64, start: Instan
 struct Rest { conn: Option<Conn>, answer: Vec<u8>, end: usize, length: Option<usize>, chunked: bool, rate: u64, started: Instant, wait: Option<Duration>, keep: bool, home: Option<(Arc<Upstream>, Addr, usize)>, held: Option<Held>, trailers: Option<Trailers>, slot: Option<crate::h2::Slot>, sizes: Result<Sizes, usize>, coder: Option<Box<Coder>>, to: Option<(&'static str, Addr, String)>, store: Option<Box<Store>>, raw: Option<Raw> }
 
 #[derive(Debug)]
-struct Store { file: Option<Box<StoreFile>>, zone: Option<Arc<crate::cache::Zone>>, keys: (String, String), head: (u16, Option<String>, Vec<(String, String)>), told: (Option<usize>, Option<String>, crate::vars::Lines), times: (i64, i64, i64), vary: (Vec<String>, Vec<(String, String)>), raw: Kept, lock: Option<crate::cache::Held>, temp: Option<crate::cache::Temp> }
+struct Store { file: Option<Box<StoreFile>>, zone: Option<Arc<crate::cache::Zone>>, keys: (String, String, [u8; 16]), head: (u16, Option<String>, Vec<(String, String)>), told: (Option<usize>, Option<String>, crate::vars::Lines), times: (i64, i64, i64), vary: (Vec<String>, Vec<(String, String)>), raw: Kept, lock: Option<crate::cache::Held>, temp: Option<crate::cache::Temp> }
 
 #[derive(Debug, Default)]
 struct Kept { body: Option<Body>, data: Vec<u8>, file: Option<Spooled>, seen: usize, failed: bool, ended: bool }
@@ -1779,7 +1779,7 @@ impl Store {
         let Some(zone) = &self.zone else { return };
         let (status, ctype, headers) = self.head;
         let body = std::mem::take(&mut self.raw.data);
-        let _ = zone.put((&self.keys.0, &self.keys.1), (status, ctype, headers, body), self.told, self.times, (self.vary.0, &self.vary.1), self.temp);
+        let _ = zone.put(crate::cache::At(&self.keys.0, &self.keys.1, Some(self.keys.2)), (status, ctype, headers, body), self.told, self.times, (self.vary.0, &self.vary.1), self.temp);
         drop(self.lock);
     }
 }
@@ -2943,7 +2943,7 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request, client: Option<&mut Stre
     let main = zone.and(level.fastcgi_cache_key.as_ref()).map_or_else(String::new, |k| k.render(r, &Sent::default()));
     let any_set = |t: &[Template]| t.iter().any(|t| !matches!(t.render(r, &Sent::default()).as_str(), "" | "0"));
     let bypass = zone.is_some() && any_set(&level.fastcgi_cache_bypass);
-    let (key, found) = cache_look(zone, bypass, &main, r);
+    let (key, found, looked) = cache_look(zone, bypass, &main, r);
     let noted = |status| { if zone.is_some() { *r.shared.cache_status.borrow_mut() = Some(status); } };
     let mut stale = match found { Some(e) if e.fresh() => { noted("HIT"); return fastcgi_hit(e) } found => found };
     let updating = |e: &crate::cache::Entry| e.updating() || level.fastcgi_cache_use_stale.iter().any(|c| c == "updating");
@@ -2961,7 +2961,7 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request, client: Option<&mut Stre
         return fastcgi_hit(e);
     }
     noted(if bypass { "BYPASS" } else if stale.is_some() { "EXPIRED" } else { "MISS" });
-    let uses = zone.map_or(0, |z| z.used(&key));
+    let uses = zone.map_or(0, |z| z.used(&looked));
     let locked = match zone.filter(|_| level.fastcgi_cache_lock && !bypass && stale.is_none()) {
         Some(z) => Some(Box::pin(z.lock(&key, level.fastcgi_cache_lock_timeout, level.fastcgi_cache_lock_age)).await),
         None => None,
@@ -4163,7 +4163,21 @@ async fn send_the_rest<const N: usize>(stream: &mut Stream, parts: &[&[u8]; N], 
     }
 }
 
-struct Incoming<'a> { rest: &'a mut Option<Box<Rest>>, read: &'a mut usize, resp: &'a mut Response, buffers: Buffers, spool: Spool<'a>, of: (&'a Level, &'a Request), buf: Vec<u8>, intake: Intake, came: bool, ended: bool, failed: bool, malformed: bool, unbuffered: bool, why: String }
+struct Late(Option<Box<Store>>);
+
+impl Late {
+    fn put(&mut self) {
+        if let Some(store) = self.0.take() { store.put(); }
+    }
+}
+
+impl Drop for Late {
+    fn drop(&mut self) {
+        self.put();
+    }
+}
+
+struct Incoming<'a> { rest: &'a mut Option<Box<Rest>>, read: &'a mut usize, resp: &'a mut Response, buffers: Buffers, spool: Spool<'a>, of: (&'a Level, &'a Request), buf: Vec<u8>, intake: Intake, came: bool, ended: bool, failed: bool, malformed: bool, unbuffered: bool, why: String, late: Late }
 
 impl Incoming<'_> {
     async fn next(&mut self, waits: bool) -> bool {
@@ -4212,7 +4226,7 @@ impl Incoming<'_> {
         let kept = self.buffers.trailers();
         if !kept.is_empty() { *r.shared.trailers.borrow_mut() = kept.into_iter().filter(|(n, _)| !hidden(&level.proxy_hide_header, &level.proxy_pass_header, n)).collect(); }
         if self.resp.cut.is_none() { from.keep(&[]); }
-        if let Some(store) = from.store.take().filter(|_| self.resp.cut.is_none()) { store.put(); }
+        self.late.0 = from.store.take().filter(|_| self.resp.cut.is_none());
         note(self.resp, from, *self.read);
         self.log();
         if let Some(rest) = self.rest.take() { rest.give_back(self.buffers.came() == Came::Whole { followed: false }, self.resp.cut.is_none()); }
@@ -4235,7 +4249,7 @@ impl Incoming<'_> {
     }
 
     async fn ahead(&mut self) -> Result<(), Option<bool>> {
-        if self.ended { self.finish().await; }
+        if self.ended { self.finish().await; self.late.put(); }
         if self.ended || self.unbuffered { std::future::pending::<()>().await; }
         let paced = self.intake.rate > 0;
         while self.buffers.came() == Came::More && !self.ended {
@@ -4245,7 +4259,7 @@ impl Incoming<'_> {
             }
             if self.came && paced || !self.next(!self.came).await { break }
         }
-        if self.pause() { self.finish().await; }
+        if self.pause() { self.finish().await; self.late.put(); }
         if self.malformed { Err(Some(true)) } else { Ok(()) }
     }
 
@@ -4305,7 +4319,7 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
         _ => Spool::new((&level.proxy_temp_path, &level.proxy_temp_levels), level.proxy_max_temp_file_size, level.proxy_temp_file_write_size.unwrap_or(2 * level.proxy_buffer_size.max(level.proxy_buffers.1))),
     };
     let intake = Intake::new(rate, *read);
-    let mut incoming = Incoming { rest, read, resp, buffers, spool, of, buf: Vec::new(), intake, came, ended: false, failed: false, malformed: false, unbuffered, why: String::new() };
+    let mut incoming = Incoming { rest, read, resp, buffers, spool, of, buf: Vec::new(), intake, came, ended: false, failed: false, malformed: false, unbuffered, why: String::new(), late: Late(None) };
     let postponed = !matches!(stream, Stream::Pipe(_)) && (head.len() as u64) < level.postpone_output && (!unbuffered || came);
     while incoming.rest.is_some() {
         while incoming.buffers.came() == Came::More && !incoming.ended {
@@ -4367,7 +4381,12 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
             if let Some(ending) = ending.take_if(|_| last) { if chunked && incoming.resp.cut.is_none() { ending(incoming.resp, &mut tail); } }
             if goes {
                 let (before, lead, mut length) = (pace.sent, head.len() + size.len(), part.len());
-                let written = match send_now(stream, &[head, &size, part, &tail], pace).await {
+                let sent = {
+                    let (parts, late) = ([head, &size, part, &tail], &mut incoming.late);
+                    let mut sending = std::pin::pin!(send_now(stream, &parts, pace));
+                    std::future::poll_fn(|cx| { let sent = sending.as_mut().poll(cx); late.put(); sent }).await
+                };
+                let written = match sent {
                     Some(sent) => if sent { Ok(()) } else { Err(Some(false)) },
                     None => {
                         let (mut done, mut first) = (pace.sent - before, [head, size.as_slice()]);
@@ -5136,11 +5155,11 @@ fn cache_zone<'a>(zone: Option<&'a crate::conf::CacheZone>, level: &Level, r: &R
     }
 }
 
-fn cache_look<'a>(zone: Option<&Arc<crate::cache::Zone>>, bypass: bool, main: &'a str, r: &Request) -> (Cow<'a, str>, Option<crate::cache::Found>) {
+fn cache_look<'a>(zone: Option<&Arc<crate::cache::Zone>>, bypass: bool, main: &'a str, r: &Request) -> (Cow<'a, str>, Option<crate::cache::Found>, crate::cache::Looked) {
     match zone {
-        Some(z) if bypass => (z.resolve(main, &r.headers), None),
+        Some(z) if bypass => { let (key, looked) = z.resolved(main, &r.headers); (key, None, looked) }
         Some(z) => z.look(main, &r.headers),
-        None => (Cow::Borrowed(""), None),
+        None => (Cow::Borrowed(""), None, crate::cache::Looked::default()),
     }
 }
 
@@ -5394,7 +5413,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let main = if cache.is_some() { level.proxy_cache_key.as_ref().map_or_else(|| [if p.ssl { "https://" } else { "http://" }, host, uri.as_str()].concat(), |k| k.render(r, &sent)) } else { String::new() };
     let any_set = |t: &[Template], sent: &Sent| t.iter().any(|t| !matches!(t.render(r, sent).as_str(), "" | "0"));
     let bypass = cache.is_some() && any_set(&level.proxy_cache_bypass, &sent);
-    let (mut key, found) = cache_look(cache.filter(|_| !bypass), false, &main, r);
+    let (mut key, found, looked) = cache_look(cache.filter(|_| !bypass), false, &main, r);
     let ignored = |name: &str| level.proxy_ignore_headers.iter().any(|i| i == name);
     let hit = |mut e: crate::cache::Found| {
         let status_line = e.line.as_ref().map(|l| Box::new(crate::vars::bytes(l).into_boxed_slice()));
@@ -5424,7 +5443,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         return hit(e);
     }
     noted(if bypass { "BYPASS" } else if stale.is_some() { "EXPIRED" } else { "MISS" });
-    let mut uses = cache.filter(|_| !bypass).map_or(0, |z| z.used(&key));
+    let (mut uses, mut md5) = (cache.filter(|_| !bypass).map_or(0, |z| z.used(&looked)), looked.md5);
     let locked = match cache.filter(|_| level.proxy_cache_lock && !bypass && stale.is_none()) {
         Some(zone) => Some(Box::pin(zone.lock(&key, level.proxy_cache_lock_timeout, level.proxy_cache_lock_age)).await),
         None => None,
@@ -5716,16 +5735,16 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let discarded = if cache.is_some() { no_cache } else { level.proxy_store.is_none() };
     if discarded && !r.shared.updater && !level.proxy_force_ranges { return resp }
     if let Some(zone) = cache.filter(|_| bypass && !no_cache) {
-        key = zone.resolve(&main, &r.headers);
-        uses = zone.used(&key);
+        let (name, looked) = zone.resolved(&main, &r.headers);
+        (key, uses, md5) = (name, zone.used(&looked), looked.md5);
     }
-    let keys = (key.into_owned(), main);
+    let keys = (key.into_owned(), main, md5);
     Box::pin(kept_answer(resp, (level, r, prefix), cache.zip(kept), keys, (locked, uses, far, no_cache))).await
 }
 
 type Unmasked = (Option<String>, Vec<Field>);
 
-async fn kept_answer(mut resp: Response, (level, r, prefix): (&Level, &Request, &str), cache: Option<(&Arc<crate::cache::Zone>, Unmasked)>, (key, main): (String, String), (locked, uses, far, no_cache): (Option<Option<Option<crate::cache::Held>>>, u64, bool, bool)) -> Response {
+async fn kept_answer(mut resp: Response, (level, r, prefix): (&Level, &Request, &str), cache: Option<(&Arc<crate::cache::Zone>, Unmasked)>, (key, main, md5): (String, String, [u8; 16]), (locked, uses, far, no_cache): (Option<Option<Option<crate::cache::Held>>>, u64, bool, bool)) -> Response {
     let ignored = |name: &str| level.proxy_ignore_headers.iter().any(|i| i == name);
     let (cache, kept) = cache.unzip();
     let vary = if ignored("vary") { Some(Vec::new()) } else { crate::cache::vary(&resp.upstream) };
@@ -5749,7 +5768,7 @@ async fn kept_answer(mut resp: Response, (level, r, prefix): (&Level, &Request, 
             Some(Ok(t)) => t,
             None => None,
         };
-        let store = Store { file: None, zone: Some(zone.clone()), keys: (main, key), head: (resp.status, kept.0, kept.1.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect()), told: (length, line, resp.upstream.clone()), times: (valid.0, valid.1, crate::cache::stale_if_error(&resp.upstream, &level.proxy_ignore_headers)), vary: vary.filter(|names| !names.is_empty()).map_or_else(Default::default, |names| (names, r.headers.to_vec())), raw: Kept::default(), lock, temp };
+        let store = Store { file: None, zone: Some(zone.clone()), keys: (main, key, md5), head: (resp.status, kept.0, kept.1.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect()), told: (length, line, resp.upstream.clone()), times: (valid.0, valid.1, crate::cache::stale_if_error(&resp.upstream, &level.proxy_ignore_headers)), vary: vary.filter(|names| !names.is_empty()).map_or_else(Default::default, |names| (names, r.headers.to_vec())), raw: Kept::default(), lock, temp };
         if unsatisfiable {} else if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put_body(resp.body.clone()); }
     } else if let Some(to) = level.proxy_store.as_ref().filter(|_| cache.is_none() && r.method == "GET" && resp.status == 200 && !resp.unbuffered && !resp.generated) {
         let path = to.as_ref().map_or_else(|| file_path(level, r, prefix), |t| os_path(&t.render(r, &Sent::default())));
