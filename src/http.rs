@@ -895,7 +895,7 @@ pub(crate) async fn asked(config: Arc<Config>, stream: Stream, addrs: crate::h2:
 }
 
 async fn turn(client: Client, asked: Asked, spare: &mut Spare) -> Option<Client> {
-    let Client { config: owned, mut stream, mut buf, addrs: (listen, local, peer, ssl), mut fresh, mut origin, connected, requests, piped, to_https, .. } = client;
+    let Client { config: owned, mut stream, mut buf, addrs: (listen, local, peer, mut ssl), mut fresh, mut origin, connected, requests, piped, to_https, .. } = client;
     let Asked { default, end, overflowed, mut room, timed_out, started, pipelined, mut phase } = asked;
     let (idle, min_idle, nodelay);
     {
@@ -922,7 +922,7 @@ async fn turn(client: Client, asked: Asked, spare: &mut Spare) -> Option<Client>
             upstream: Default::default(),
             captures: Vec::new(),
             shared: spare.lend(config, peer.1, stream.tcp().map(std::os::fd::AsRawFd::as_raw_fd), client.nodelay, origin.as_ref().map(|o| o.held.clone().into()).unwrap_or_default()),
-            ssl: ssl.clone(),
+            ssl: ssl.take(),
         };
         let parsed = match origin.as_mut().and_then(|o| o.fields.take()) {
             Some(f) => twinx_engine::request::parse_fields(head_of(&mut r), f.line(), f.headers(), &default.level),
@@ -1035,8 +1035,7 @@ async fn turn(client: Client, asked: Asked, spare: &mut Spare) -> Option<Client>
                 }
             }
         };
-        let busy = Busy::new();
-        drop(fresh.take());
+        let busy = fresh.take().unwrap_or_else(Busy::new);
         r.shared.reset_timedout.set(level.reset_timedout_connection);
         idle = exchange(&mut stream, server, &r, parsed, found, local, &buf).await;
         min_idle = level.keepalive_min_timeout;
@@ -1072,6 +1071,7 @@ async fn turn(client: Client, asked: Asked, spare: &mut Spare) -> Option<Client>
             spare.give_back(r.shared);
             return None;
         }
+        ssl = r.ssl;
         spare.headers = r.headers.emptied();
         spare.give_back(r.shared);
         if buf.is_empty() { recycle(std::mem::take(&mut buf)); }

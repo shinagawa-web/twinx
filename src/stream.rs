@@ -110,11 +110,11 @@ pub struct Reads(Arc<Mutex<Link>>);
 pub struct Gone(Arc<Mutex<Link>>);
 
 #[derive(Debug)]
-pub struct Hand(Arc<Mutex<Link>>);
+pub struct Hand(Option<Arc<Mutex<Link>>>);
 
 pub fn link() -> (Reads, Gone, Hand) {
     let link = Arc::new(Mutex::new(Link::default()));
-    (Reads(link.clone()), Gone(link.clone()), Hand(link))
+    (Reads(link.clone()), Gone(link.clone()), Hand(Some(link)))
 }
 
 fn listen(waits: &mut Option<Waker>, cx: &Context) {
@@ -151,14 +151,17 @@ impl Gone {
 }
 
 impl Hand {
-    pub fn give(self, head: crate::h2::Answered) { self.0.lock().unwrap().handed = Some(head); }
+    pub fn give(mut self, head: crate::h2::Answered) { self.end(Some(head)); }
+
+    fn end(&mut self, head: Option<crate::h2::Answered>) {
+        let Some(link) = self.0.take() else { return };
+        let taker = { let mut link = link.lock().unwrap(); (link.handed, link.unhanded) = (head, true); link.taker.take() };
+        if let Some(taker) = taker { taker.wake(); }
+    }
 }
 
 impl Drop for Hand {
-    fn drop(&mut self) {
-        let taker = { let mut link = self.0.lock().unwrap(); link.unhanded = true; link.taker.take() };
-        if let Some(taker) = taker { taker.wake(); }
-    }
+    fn drop(&mut self) { self.end(None); }
 }
 
 #[derive(Default)]
@@ -288,7 +291,7 @@ impl AsyncWrite for Stream {
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context) -> Poll<std::io::Result<()>> {
-        if let Stream::Http2(_) = &*self { return Poll::Ready(Ok(())) }
+        if let Stream::Http2(_) | Stream::Pipe(_) = &*self { return Poll::Ready(Ok(())) }
         each!(self, s => Pin::new(s).poll_flush(cx))
     }
 
