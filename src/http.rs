@@ -5904,13 +5904,13 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
             let rest = Rest { conn: Some(conn), answer, end: 0, length: None, chunked: false, rate: 0, started: start, wait, keep: false, home: None, held: None, trailers: None, slot: None, sizes: Err(level.proxy_buffer_size), coder: None, to: None, store: None, raw: None };
             return Ok((Response { status: 200, proxied: true, http09: true, unbuffered: true, rest: Some(Box::new(rest)), ..Response::default() }, None));
         };
-        if let Some(given) = conn.slot.as_ref().and_then(|slot| slot.lock().unwrap().answered.take()) { break (Cow::Borrowed("HTTP/1.1"), given.fields, end, given.status) }
+        if let Some(given) = conn.slot.as_ref().and_then(|slot| slot.lock().unwrap().answered.take()) { break (Cow::Borrowed("HTTP/1.1"), Some(given.fields), end, given.status) }
         let mut head = std::str::from_utf8(&answer[..end]).map_or_else(|_| Cow::Owned(crate::vars::text(&answer[..end])), Cow::Borrowed);
         let cgi = (level.scgi || level.uwsgi) && status_code(&answer[..end]).is_none();
         if cgi { head = cgi_head(&head, crate::fastcgi::head(&answer[..end]).map_err(|why| invalid(&why))?.map_or(200, |h| h.2)).into() }
         let first = head.split('\n').next().unwrap_or_default().trim_end_matches('\r');
         let status = status_code(head.as_bytes()).unwrap_or_default();
-        if status != 103 { break (head, Vec::new(), end, status) }
+        if status != 103 { break (head, None, end, status) }
         if first.starts_with("HTTP/1.0") { return Err(invalid("upstream sent HTTP/1.0 response with early hints")) }
         let fields = upstream_lines(&head).map(|l| upstream_header(l).ok_or_else(|| invalid(&invalid_header(l)))).collect::<Result<Vec<_>, _>>()?;
         let lines: String = fields.iter().filter(|(n, _)| !hidden(&level.proxy_hide_header, &level.proxy_pass_header, n)).map(|(n, v)| format!("{n}: {v}\r\n")).collect();
@@ -5924,14 +5924,14 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
     let version = head.split(['\r', '\n', ' ']).next().unwrap_or_default();
     let mut resp = Response { status, proxied: true, status_line: (!level.proxy_h2 && status_code(&answer).is_some()).then(|| status_line(&answer)).filter(|l| !usual(l, status)).map(|l| Box::new(l.into())), ..Response::default() };
     const HOP: &[&str] = &["connection", "keep-alive", "transfer-encoding", "content-length"];
-    resp.upstream = if given.is_empty() {
+    resp.upstream = if let Some(given) = given { given.into() } else {
         let mut lines = crate::vars::Head::with_room(head.len());
         for line in upstream_lines(&head) {
             let (name, value) = upstream_header(line).ok_or_else(|| invalid(&invalid_header(line)))?;
             lines.push(name, value);
         }
         lines.into()
-    } else { given.into() };
+    };
     let mut shared = None;
     for (i, (name, value)) in resp.upstream.iter().enumerate() {
         if name.eq_ignore_ascii_case("content-type") { resp.ctype = Some(value.to_string().into()); continue; }
