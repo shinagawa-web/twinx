@@ -1750,6 +1750,7 @@ dependencies = [
  "libc",
  "libz-sys",
  "md-5 0.10.6",
+ "mio",
  "pkcs8",
  "pwhash",
  "quinn",

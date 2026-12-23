@@ -425,7 +425,7 @@ pub fn accept(config: Arc<Config>, listeners: &[Listener], worker: usize) -> Res
             let (i, accepted) = listening.next().await;
             let (addr, tls, module) = addrs[i];
             if accepted.is_ok() { crate::shm::count(Stat::Accepted) }
-            let Ok((stream, peer)) = accepted.and_then(|(s, peer)| s.set_nonblocking(true).and_then(|()| TcpStream::from_std(s)).map(|s| (s, peer))) else { tokio::time::sleep(Duration::from_millis(10)).await; continue };
+            let Ok((stream, peer)) = accepted.and_then(|(s, peer)| TcpStream::from_std(s).map(|s| (s, peer))) else { tokio::time::sleep(Duration::from_millis(10)).await; continue };
             let seat = match seat() {
                 Ok(seat) => seat,
                 Err(n) if retired() => { if let Ok(s) = stream.into_std() { let _ = std::io::Write::write(&mut &s, not_enough(n).as_bytes()); } continue }
@@ -471,7 +471,7 @@ pub async fn handed(config: Arc<Config>, client: Stream, addr: SocketAddr, (loca
 
 struct Listening {
     epoll: tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
-    sockets: Vec<(TcpListener, u64, bool)>,
+    sockets: Vec<(mio::net::TcpListener, u64, bool)>,
 }
 
 impl Listening {
@@ -480,7 +480,7 @@ impl Listening {
         let fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
         if fd < 0 { return Err(std::io::Error::last_os_error()) }
         let epoll = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
-        let sockets = listeners.iter().map(|(l, a, _)| l.try_clone().and_then(|l| l.set_nonblocking(true).map(|()| (l, 0, crate::unix::is(a))))).collect::<std::io::Result<Vec<_>>>()?;
+        let sockets = listeners.iter().map(|(l, a, _)| l.try_clone().and_then(|l| l.set_nonblocking(true).map(|()| (mio::net::TcpListener::from_std(l), 0, crate::unix::is(a))))).collect::<std::io::Result<Vec<_>>>()?;
         for (i, (l, ..)) in sockets.iter().enumerate() { watch(&epoll, l, i, libc::EPOLL_CTL_ADD)? }
         let epoll = unsafe { tokio::io::unix::AsyncFd::register_with_interest(epoll, tokio::io::Interest::READABLE) }.map_err(|e| e.into_parts().1)?;
         Ok(Self { epoll, sockets })
@@ -494,7 +494,7 @@ impl Listening {
             if unsafe { libc::epoll_wait(self.epoll.as_raw_fd(), &mut event, 1, 0) } < 1 { ready.clear_ready(); continue }
             let i = event.u64 as usize;
             let (listener, accepts, unix) = &mut self.sockets[i];
-            match if *unix { crate::unix::accept(listener) } else { listener.accept() } {
+            match if *unix { crate::unix::accept(listener).and_then(|(s, peer)| s.set_nonblocking(true).map(|()| (s, peer))) } else { listener.accept().map(|(s, peer)| (s.into(), peer)) } {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
                 Err(e) => return (i, Err(e)),
                 Ok(got) => {
@@ -507,7 +507,7 @@ impl Listening {
     }
 }
 
-fn watch(epoll: &std::os::fd::OwnedFd, listener: &TcpListener, i: usize, op: i32) -> std::io::Result<()> {
+fn watch(epoll: &std::os::fd::OwnedFd, listener: &mio::net::TcpListener, i: usize, op: i32) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
     let mut event = libc::epoll_event { events: (libc::EPOLLIN | libc::EPOLLEXCLUSIVE) as u32, u64: i as u64 };
     if unsafe { libc::epoll_ctl(epoll.as_raw_fd(), op, listener.as_raw_fd(), &mut event) } < 0 { return Err(std::io::Error::last_os_error()) }
@@ -769,7 +769,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
     let mut min_idle = Duration::ZERO;
     let (mut piped, mut nodelay) = (false, nodelay_settled(&config, listen, ssl.is_some()));
     let mut owned = config;
-    let (mut timer, mut scan) = (crate::stream::Timer::default(), Box::<Scan>::default());
+    let (mut timer, mut scan) = (crate::stream::Timer::default(), Scan::default());
     let to_https = ssl.is_none() && !matches!(stream, Stream::Pipe(_)) && owned.servers.iter().any(|s| s.ssl.contains(&listen));
     if ssl.as_ref().is_some_and(|s| s.alpn == "h2") && !matches!(stream, Stream::Pipe(_)) {
         return Box::pin(crate::h2::serve(owned, stream, buf, (listen, local, peer, ssl), fresh.take())).await;
@@ -793,7 +793,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
             found
         };
         let mut timed_out = None;
-        *scan = Scan::default();
+        scan = Scan::default();
         if let Some(o) = &mut origin && let Some(f) = &o.fields {
             match spare_room(f, default.level.header_buffer, buffers) {
                 Some(room) => {
@@ -808,7 +808,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
             if !buf.is_empty() && !(requests == 1 && crate::h2::PREFACE.starts_with(&buf[..buf.len().min(crate::h2::PREFACE.len())])) { phase.reading() }
             let empty = buf.iter().take_while(|&&c| c == b'\r' || c == b'\n').count();
             buf.drain(..empty);
-            if empty > 0 { *scan = Scan::default() }
+            if empty > 0 { scan = Scan::default() }
             let end = head_end(&buf);
             let max = match (overflow(&buf[..end.unwrap_or(buf.len())], default.level.header_buffer, &mut scan, buffers), end) {
                 (Err((status, at)), _) => break (at, Some(status), 0),
@@ -1050,7 +1050,9 @@ async fn turn(client: Client, asked: Asked, spare: &mut Spare) -> Option<Client>
                 Some(false) => !discarded && (parsed.is_err() || unbuffered || piped || !buf.is_empty() || stream.waiting()),
                 always => always.is_some(),
             };
+            recycle(std::mem::take(&mut buf));
             close(&mut stream, lingers.then(|| lingering(level))).await;
+            spare.headers = r.headers.emptied();
             spare.give_back(r.shared);
             return None;
         }
@@ -6661,7 +6663,9 @@ pub(crate) mod tests {
             for _ in 0..17 {
                 let client = TcpStream::connect(addrs[0]).unwrap();
                 let (i, got) = listening.next().await;
-                assert_eq!((i, got.unwrap().1), (0, client.local_addr().unwrap()));
+                let (accepted, peer) = got.unwrap();
+                assert_eq!((i, peer), (0, client.local_addr().unwrap()));
+                assert!(socket2::SockRef::from(&accepted).nonblocking().unwrap());
             }
         });
     }
@@ -6708,6 +6712,25 @@ pub(crate) mod tests {
             let future = std::mem::ManuallyDrop::new(serving(Arc::new(config), stream, false, (addr, addr, (addr, 0)), Busy));
             let size = size_of_val(&*future);
             assert!(size < 1536, "{size} bytes");
+        });
+    }
+
+    #[test]
+    fn a_closed_connection_leaves_its_room_and_nothing_else_to_the_next() {
+        let _busy = serving_on();
+        let config = "server { location / { return 200 \"[$http_x] [$http_y] $connection_requests\"; } }";
+        block_on(async {
+            for (ask, want) in [("X: one\r\nY: two", "[one] [two] 1"), ("Y: three", "[] [three] 1"), ("Z: z", "[] [] 1")] {
+                let (mut client, task) = served_by(config).await;
+                client.write_all(format!("GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\n{ask}\r\n\r\n").as_bytes()).await.unwrap();
+                let mut got = String::new();
+                client.read_to_string(&mut got).await.unwrap();
+                assert!(got.ends_with(&format!("\r\n\r\n{want}")), "{got}");
+                task.await.unwrap();
+                let room = crate::stream::buffer();
+                assert!(room.is_empty() && room.capacity() > 0);
+                crate::stream::recycle(room);
+            }
         });
     }
 

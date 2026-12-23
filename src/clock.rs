@@ -101,7 +101,7 @@ pub fn since(at: Instant) -> Duration {
 
 #[allow(clippy::disallowed_methods)]
 pub fn spawn_local<F>(fut: F) -> tokio::task::JoinHandle<F::Output> where F: Future + 'static, F::Output: 'static {
-    tokio::task::spawn_local(Box::pin(fut))
+    if const { size_of::<F>() <= 64 } { tokio::task::spawn_local(fut) } else { tokio::task::spawn_local(Box::pin(fut)) }
 }
 
 pub fn block_on<F: Future>(runtime: &tokio::runtime::Runtime, fut: F) -> F::Output {
@@ -177,7 +177,7 @@ mod tests {
     #[test]
     fn every_local_task_is_spawned_through_the_wrapper() {
         let raw = concat!("tokio::task::", "spawn_local");
-        let wrapper = format!("    {raw}(Box::pin(fut))");
+        let wrapper = format!("    if const {{ size_of::<F>() <= 64 }} {{ {raw}(fut) }} else {{ {raw}(Box::pin(fut)) }}");
         let mut found = Vec::new();
         let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
         while let Some(dir) = dirs.pop() {
