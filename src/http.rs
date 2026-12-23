@@ -4933,10 +4933,10 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let Ok(cache) = cache_zone(level.proxy_cache.as_ref().filter(|_| get), level, r) else { return special(500) };
     let mut sent = Sent { proxy_host: Some(host), ..Sent::default() };
     let host = sent.proxy_host.as_deref().unwrap_or_default();
-    let main = if cache.is_some() { level.proxy_cache_key.as_ref().map_or_else(|| format!("{}://{host}{uri}", if p.ssl { "https" } else { "http" }), |k| k.render(r, &sent)) } else { String::new() };
+    let main = if cache.is_some() { level.proxy_cache_key.as_ref().map_or_else(|| [if p.ssl { "https://" } else { "http://" }, host, uri.as_str()].concat(), |k| k.render(r, &sent)) } else { String::new() };
     let any_set = |t: &[Template], sent: &Sent| t.iter().any(|t| !matches!(t.render(r, sent).as_str(), "" | "0"));
     let bypass = cache.is_some() && any_set(&level.proxy_cache_bypass, &sent);
-    let (key, found) = cache_look(cache, bypass, &main, r);
+    let (mut key, found) = cache_look(cache.filter(|_| !bypass), false, &main, r);
     let ignored = |name: &str| level.proxy_ignore_headers.iter().any(|i| i == name);
     let hit = |mut e: crate::cache::Found| {
         let status_line = e.line.as_ref().map(|l| Box::new(crate::vars::bytes(l).into_boxed_slice()));
@@ -4966,7 +4966,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         return hit(e);
     }
     noted(if bypass { "BYPASS" } else if stale.is_some() { "EXPIRED" } else { "MISS" });
-    let uses = cache.map_or(0, |z| z.used(&key));
+    let mut uses = cache.filter(|_| !bypass).map_or(0, |z| z.used(&key));
     let locked = match cache.filter(|_| level.proxy_cache_lock && !bypass && stale.is_none()) {
         Some(zone) => Some(Box::pin(zone.lock(&key, level.proxy_cache_lock_timeout, level.proxy_cache_lock_age)).await),
         None => None,
@@ -5212,13 +5212,25 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let accel = |name: &str| resp.upstream.iter().filter(|_| !ignored(name)).find(|h| h.0.eq_ignore_ascii_case(name)).map(|h| h.1.to_string());
     if let Some(rate) = accel("x-accel-limit-rate").and_then(|v| v.parse().ok()) { r.shared.limit_rate.set(rate); }
     if let Some(to) = accel("x-accel-redirect") { return accel_redirect(resp, to) }
-    let kept = cache.map(|_| (resp.ctype.as_deref().map(str::to_string), resp.headers.clone()));
-    if up.sticky_cookie.is_some() || !level.proxy_no_cache.is_empty() { sent.proxy_host.clone_from(&resp.proxy_host); }
+    let untouched = cache.is_some() && !resp.headers.iter().any(|h| ["set-cookie", "location", "refresh"].iter().any(|n| h.0.eq_ignore_ascii_case(n)));
+    let early = untouched.then(|| {
+        std::mem::swap(&mut sent.proxy_host, &mut resp.proxy_host);
+        let set = any_set(&level.proxy_no_cache, &sent);
+        std::mem::swap(&mut sent.proxy_host, &mut resp.proxy_host);
+        set
+    });
+    let kept = cache.map(|_| if early == Some(true) { Unmasked::default() } else { (resp.ctype.as_deref().map(str::to_string), resp.headers.clone()) });
+    if up.sticky_cookie.is_some() || early.is_none() && !level.proxy_no_cache.is_empty() { sent.proxy_host.clone_from(&resp.proxy_host); }
     location_headers(r, level, &mut resp);
     if let (Some(c), Some(i)) = (&up.sticky_cookie, last) { resp.headers.insert(0, ("Set-Cookie".into(), crate::upstream::cookie_header(c, &crate::upstream::sticky_id(&up.peers[i]), |t| t.render(r, &sent), crate::clock::seconds()).into())) }
     resp.unconditional = cache.is_none() || scarce;
-    let no_cache = any_set(&level.proxy_no_cache, &sent);
-    if cache.is_none() && level.proxy_store.is_none() && !r.shared.updater && !level.proxy_force_ranges { return resp }
+    let no_cache = early.unwrap_or_else(|| any_set(&level.proxy_no_cache, &sent));
+    let discarded = if cache.is_some() { no_cache } else { level.proxy_store.is_none() };
+    if discarded && !r.shared.updater && !level.proxy_force_ranges { return resp }
+    if let Some(zone) = cache.filter(|_| bypass && !no_cache) {
+        key = zone.resolve(&main, &r.headers);
+        uses = zone.used(&key);
+    }
     let keys = (key.into_owned(), main);
     Box::pin(kept_answer(resp, (level, r, prefix), cache.zip(kept), keys, (locked, uses, far, no_cache))).await
 }
@@ -5249,7 +5261,7 @@ async fn kept_answer(mut resp: Response, (level, r, prefix): (&Level, &Request, 
             Some(Ok(t)) => t,
             None => None,
         };
-        let store = Store { file: None, zone: Some(zone.clone()), keys: (main, key), head: (resp.status, kept.0, kept.1.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect()), told: (length, line, resp.upstream.clone()), times: (valid.0, valid.1, crate::cache::stale_if_error(&resp.upstream, &level.proxy_ignore_headers)), vary: (vary.unwrap_or_default(), r.headers.to_vec()), raw: Kept::default(), lock, temp };
+        let store = Store { file: None, zone: Some(zone.clone()), keys: (main, key), head: (resp.status, kept.0, kept.1.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect()), told: (length, line, resp.upstream.clone()), times: (valid.0, valid.1, crate::cache::stale_if_error(&resp.upstream, &level.proxy_ignore_headers)), vary: vary.filter(|names| !names.is_empty()).map_or_else(Default::default, |names| (names, r.headers.to_vec())), raw: Kept::default(), lock, temp };
         if unsatisfiable {} else if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put_body(resp.body.clone()); }
     } else if let Some(to) = level.proxy_store.as_ref().filter(|_| cache.is_none() && r.method == "GET" && resp.status == 200 && !resp.unbuffered && !resp.generated) {
         let path = to.as_ref().map_or_else(|| file_path(level, r, prefix), |t| os_path(&t.render(r, &Sent::default())));
@@ -8475,6 +8487,41 @@ pub(crate) mod tests {
         exchanged(s, "/n");
         exchanged(s, "/n");
         assert_eq!(count(), 6);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn proxied_answers_bypassed_and_not_stored_leave_the_zone_alone() {
+        let (addr, told) = listening(|i, mut s, n: &Arc<Mutex<usize>>| {
+            let (mut req, mut chunk) = (Vec::new(), [0u8; 1024]);
+            while !req.ends_with(b"\r\n\r\n") {
+                let k = s.read(&mut chunk).unwrap();
+                if k == 0 { return }
+                req.extend_from_slice(&chunk[..k]);
+            }
+            *n.lock().unwrap() += 1;
+            let more = if req.starts_with(b"GET /c") { "Set-Cookie: a=1; path=/x\r\n" } else if req.starts_with(b"GET /v") { "Vary: X-A\r\n" } else { "" };
+            s.write_all(format!("HTTP/1.0 200 OK\r\n{more}\r\n{i}\n").as_bytes()).unwrap();
+        });
+        let dir = log_path("proxy-bypass");
+        let text = format!("events {{ }} http {{ proxy_cache_path {} keys_zone=B:1m; server {{ proxy_cache B; proxy_cache_key $uri; proxy_cache_valid 1m; \
+            proxy_cache_bypass $arg_b; proxy_no_cache $arg_n $arg_m; add_header X-S $upstream_cache_status; \
+            location / {{ proxy_pass http://{addr}; }} location /m {{ proxy_cache_min_uses 2; proxy_pass http://{addr}; }} \
+            location /c {{ proxy_no_cache $1; proxy_cookie_path ~^/(x)$ /y; proxy_pass http://{addr}; }} }} }}", dir.display());
+        let config = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
+        crate::spool::make_dirs(&config.temp_paths, None).unwrap();
+        let s = &config.servers[0];
+        for (target, status, body) in [
+            ("/a", "MISS", 0), ("/a?b=1&n=1", "BYPASS", 1), ("/a?b=1&n=0&m=1", "BYPASS", 2), ("/a", "HIT", 0),
+            ("/a?b=1&n=0", "BYPASS", 3), ("/a", "HIT", 3), ("/a?b=0", "HIT", 3),
+            ("/v", "MISS", 4), ("/v?b=1", "BYPASS", 5), ("/v", "HIT", 5),
+            ("/m?b=1&n=1", "BYPASS", 6), ("/m", "MISS", 7), ("/m?b=1", "BYPASS", 8), ("/m", "HIT", 8),
+            ("/c", "MISS", 9), ("/c", "MISS", 10),
+        ] {
+            let got = exchanged(s, target);
+            assert!(got.contains(&format!("\r\nX-S: {status}\r\n")) && got.ends_with(&format!("\r\n\r\n{body}\n")), "{target} {got}");
+        }
+        assert_eq!(*told.told.lock().unwrap(), 11);
         let _ = std::fs::remove_dir_all(dir);
     }
 
