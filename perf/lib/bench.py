@@ -1098,6 +1098,26 @@ def main():
         json.dump(r, open(f"{at(q)}/{name}-syscalls-load.json", "w"), indent=1)
 
 
+    def loaded(q, name):
+        prefix, out = f"{WORK}/{name}", f"{at(q)}/{name}-loaded.log"
+        write_prefix(prefix, q.get("files", ()), q.get("gzipped", False))
+        wrapper = f"{WORK}/loadtraced-{name}"
+        open(wrapper, "w").write(f'#!/bin/sh\nexec strace -f -r -s 8 -e trace=accept4,recvfrom,sendto,writev,connect,close,epoll_pwait,epoll_ctl -o {out} {binaries[name]} "$@"\n')
+        os.chmod(wrapper, 0o755)
+        s = start(wrapper, prefix, write_conf(name, q, prefix, len(server_cpu)), server_cpu, name)
+        s.wait()
+        r = load(s.port, q, 1, load_cpu)
+        for pid in s.children():
+            os.kill(pid, signal.SIGTERM)
+        try:
+            s.proc.wait(8)
+        except subprocess.TimeoutExpired:
+            print(f"{name} under strace did not stop", flush=True)
+            s.stop()
+        subprocess.run(f"gzip -1 {out}", shell=True)
+        json.dump(r, open(f"{at(q)}/{name}-loaded-load.json", "w"), indent=1)
+
+
     def profile(q, reference, run):
         """Writes where twinx spends its CPU in a round of q, by symbol."""
         os.makedirs(profiles, exist_ok=True)
@@ -1215,7 +1235,7 @@ def main():
             if not measuring:
                 break
         if args.profile and "not_measured" not in state["twinx"]:
-            for what in (stacks, allocations, syscalls, ordered):
+            for what in (stacks, allocations, syscalls, loaded, ordered):
                 for name in ("nginx", "twinx"):
                     try:
                         what(q, name, *([state["nginx"]["answer"]] if what is stacks else []))
