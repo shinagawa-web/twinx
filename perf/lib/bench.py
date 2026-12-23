@@ -634,7 +634,7 @@ def udp_load(port, q, seconds, load_cpu):
 
 def gap_load(port, q, seconds, load_cpu):
     cmd = ["taskset", "-c", cpu_list(load_cpu), "python3", "/perf/gap.py", str(port), str(q["connections"]), str(seconds),
-           str(len(load_cpu)), "1" if q.get("close") else "0", q["path"]]
+           str(len(load_cpu)), "2" if q.get("burst") else "1" if q.get("close") else "0", q["path"]]
     out = subprocess.run(cmd, capture_output=True, text=True, timeout=seconds + 60)
     try:
         return json.loads(out.stdout)
@@ -1025,13 +1025,16 @@ def main():
             for turn in range(2):
                 for name in ("nginx", "twinx"):
                     s = up(name)
-                    g = {**q, "tool": "gap"}
-                    r = reloading(s, g, 6, load_cpu) if q.get("reload") else load(s.port, g, 5, load_cpu)
+                    r = load(s.port, {**q, "tool": "gap", "burst": True}, 6, load_cpu)
                     say(q["name"], name, turn, json.dumps(r))
                     stop(name)
             return
-        for turn in range(10):
-            for name in ("twinx", "nginx") if turn < 3 else ("twinx",):
+        wrapper, plain = f"{WORK}/tuned", binaries["twinx"]
+        open(wrapper, "w").write(f'#!/bin/sh\nexec env GLIBC_TUNABLES=glibc.malloc.trim_threshold=67108864:glibc.malloc.top_pad=8388608 {plain} "$@"\n')
+        os.chmod(wrapper, 0o755)
+        for turn in range(14):
+            for name in ("twinx",):
+                binaries["twinx"] = wrapper if turn % 2 else plain
                 s = up(name)
                 pids = ",".join(str(p) for p in s.pids())
                 load(s.port, q, 1, load_cpu)
@@ -1042,45 +1045,10 @@ def main():
                 p.send_signal(signal.SIGINT)
                 n = max(1, r.get("requests", 1))
                 counts = {l.split(",")[2]: l.split(",")[0] for l in p.communicate()[0].splitlines() if l.count(",") > 3}
-                say("group", name, turn, r.get("rps"), r.get("p50_ms"), {k: round(float(v) / n, 3) if re.fullmatch(r"[0-9.]+", v) else v for k, v in counts.items()},
+                say("group", "tuned" if turn % 2 else "plain", turn, r.get("rps"), r.get("p50_ms"), {k: round(float(v) / n, 3) if re.fullmatch(r"[0-9.]+", v) else v for k, v in counts.items()},
                     [l.split(None, 1)[1].strip() for pid in s.pids() for l in open(f"/proc/{pid}/status") if l.startswith("RssAnon")])
                 stop(name)
-        for name in ("nginx", "twinx"):
-            s = up(name)
-            load(s.port, q, 1, load_cpu)
-            data = f"{WORK}/look.data"
-            p = subprocess.Popen(["perf", "record", "-N", "-F", "4999", "-g", "-o", data, "-p", ",".join(str(p) for p in s.pids())],
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-            time.sleep(0.5)
-            r = load(s.port, q, 6, load_cpu)
-            p.send_signal(signal.SIGINT)
-            p.communicate()
-            say("record", name, json.dumps(r))
-            stop(name)
-            for extra in (["--no-children", "--percent-limit", "0.4"], ["--children", "--percent-limit", "1.2"]):
-                text = subprocess.run(["perf", "report", "-i", data, "--stdio", "-g", "none", "--sort", "sym", *extra], capture_output=True, text=True).stdout
-                text = subprocess.run(["c++filt"], input=text, capture_output=True, text=True).stdout or text
-                say("report", name, extra[0])
-                print("\n".join(l[:190] for l in text.splitlines() if l.strip() and not l.startswith("#")), flush=True)
-        for name in ("nginx", "twinx"):
-            for options in (["-c", "-U", "name,calls,errors"], ["-r", "-s", "16"]):
-                prefix, out = f"{WORK}/{name}", f"{WORK}/look-strace"
-                write_prefix(prefix, q.get("files", ()), q.get("gzipped", False))
-                wrapper = f"{WORK}/look-{name}"
-                open(wrapper, "w").write(f'#!/bin/sh\nexec strace -f {" ".join(options)} -o {out} {binaries[name]} "$@"\n')
-                os.chmod(wrapper, 0o755)
-                s = start(wrapper, prefix, write_conf(name, q, prefix, len(server_cpu)), server_cpu, name)
-                s.wait()
-                r = load(s.port, {**q, "connections": 64 if "-c" in options else 1}, 1, load_cpu)
-                for pid in s.children():
-                    os.kill(pid, signal.SIGTERM)
-                try:
-                    s.proc.wait(5)
-                except subprocess.TimeoutExpired:
-                    s.stop()
-                lines = open(out, errors="replace").read().splitlines()
-                say("strace", name, options[0], json.dumps(r))
-                print("\n".join(l[:200] for l in (lines[:40] if "-c" in options else lines[len(lines) // 2:len(lines) // 2 + 45])), flush=True)
+        binaries["twinx"] = plain
 
     answers = None
     profiles = f"{os.path.dirname(os.path.abspath(args.out))}/profile"

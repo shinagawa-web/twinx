@@ -66,7 +66,54 @@ def run(port, count, seconds, close, path):
     return out
 
 
+def burst(port, count, rounds, path, start):
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    ask = f"GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode()
+    out = {"total": [], "handshake": [], "request": [], "gap": [], "errors": 0}
+    for n in range(rounds):
+        time.sleep(max(0, start + n * 0.3 - time.monotonic()))
+        poll, slots = select.epoll(), {}
+        t0 = time.monotonic()
+        for _ in range(count):
+            raw = socket.socket()
+            raw.setblocking(False)
+            raw.connect_ex(("127.0.0.1", port))
+            s = context.wrap_socket(raw, server_hostname="localhost", do_handshake_on_connect=False)
+            slots[s.fileno()] = [s, 0, 0]
+            poll.register(s.fileno(), select.EPOLLOUT)
+        left = count
+        while left and time.monotonic() < t0 + 0.28:
+            for fd, _ in poll.poll(0.05):
+                c = slots[fd]
+                try:
+                    if c[1] == 0:
+                        c[0].do_handshake()
+                        c[1], c[2] = 1, time.monotonic()
+                        out["handshake"].append(c[2] - t0)
+                        c[0].send(ask)
+                        poll.modify(fd, select.EPOLLIN)
+                    else:
+                        c[0].recv(4096)
+                        t = time.monotonic()
+                        out["request"].append(t - c[2])
+                        out["total"].append(t - t0)
+                        poll.unregister(fd)
+                        left -= 1
+                except ssl.SSLWantReadError:
+                    poll.modify(fd, select.EPOLLIN)
+                except OSError:
+                    out["errors"] += 1
+                    poll.unregister(fd)
+                    left -= 1
+        for c in slots.values():
+            c[0].close()
+    return out
+
+
 def main():
+    start = time.monotonic() + 0.4
     port, count, seconds, processes, close, path = int(sys.argv[1]), int(sys.argv[2]), float(sys.argv[3]), int(sys.argv[4]), sys.argv[5] == "1", sys.argv[6]
     pipes = []
     for i in range(processes):
@@ -74,7 +121,8 @@ def main():
         if os.fork() == 0:
             os.close(r)
             with os.fdopen(w, "w") as f:
-                json.dump(run(port, count // processes + (i < count % processes), seconds, close, path), f)
+                mine = count // processes + (i < count % processes)
+                json.dump(burst(port, mine, int(seconds / 0.3), path, start) if sys.argv[5] == "2" else run(port, mine, seconds, close, path), f)
             os._exit(0)
         os.close(w)
         pipes.append(r)
