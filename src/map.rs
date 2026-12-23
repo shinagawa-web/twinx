@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 
 pub use twinx_engine::map::*;
-use crate::vars::{Evaluate, Now, Render, Request, Sent, Var};
+use crate::vars::{Evaluate, Now, Render, Request, Sent, Var, bytes};
 use twinx_engine::script::{Value, Values};
 
 struct Sending<'a>(&'a Request, &'a Sent, Now);
@@ -16,14 +16,14 @@ thread_local! {
     static EVALUATING: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
 
-pub fn value(slot: &Slot, r: &Request, s: &Sent) -> Option<String> {
+pub fn value(slot: &Slot, r: &Request, s: &Sent) -> Option<Vec<u8>> {
     slot.0.get().map(|m| cached(m, r, s))
 }
 
-fn cached(map: &Map, r: &Request, s: &Sent) -> String {
+fn cached(map: &Map, r: &Request, s: &Sent) -> Vec<u8> {
     let key = std::ptr::from_ref(map) as usize;
-    if let Some(v) = r.shared.geo.borrow().iter().find(|v| v.0 == key && !map.volatile) { return v.1.clone() }
-    if EVALUATING.with_borrow(|e| e.contains(&key)) { return String::new() }
+    if let Some(v) = r.shared.geo.borrow().iter().find(|v| v.0 == key && !map.volatile) { return bytes(&v.1) }
+    if EVALUATING.with_borrow(|e| e.contains(&key)) { return Vec::new() }
     EVALUATING.with_borrow_mut(|e| e.push(key));
     let own = Default::default();
     let value = match pick(map, &Sending(r, s, Now::default()), if map.volatile { &own } else { &r.shared.steps }, &mut |failed| crate::vars::regex_failed(r, &failed)) {
@@ -35,8 +35,9 @@ fn cached(map: &Map, r: &Request, s: &Sent) -> String {
         Picked::Found(None, _) | Picked::Unknown => String::new(),
     };
     EVALUATING.with_borrow_mut(|e| e.retain(|&k| k != key));
-    if !map.volatile { r.shared.geo.borrow_mut().push((key, value.clone())) }
-    value
+    let out = bytes(&value);
+    if !map.volatile { r.shared.geo.borrow_mut().push((key, value)) }
+    out
 }
 
 #[cfg(test)]
@@ -56,7 +57,7 @@ mod tests {
     fn get(maps: &Declared, name: &str, args: &str) -> String {
         let mut r = crate::vars::tests::request();
         r.target = format!("/?{args}");
-        value(&find_in(maps, name).unwrap(), &r, &Sent::default()).unwrap()
+        String::from_utf8(value(&find_in(maps, name).unwrap(), &r, &Sent::default()).unwrap()).unwrap()
     }
 
     #[test]
@@ -96,7 +97,7 @@ mod tests {
         let (cached, volatile) = (find_in(&maps, "map_cached").unwrap(), find_in(&maps, "map_volatile").unwrap());
         assert_eq!((value(&cached, &r, &Sent::default()), value(&volatile, &r, &Sent::default())), (Some("one".into()), Some("one".into())));
         r.target = "/?2".into();
-        assert_eq!((value(&cached, &r, &Sent::default()), value(&volatile, &r, &Sent::default())), (Some("one".into()), Some(String::new())));
+        assert_eq!((value(&cached, &r, &Sent::default()), value(&volatile, &r, &Sent::default())), (Some("one".into()), Some(Vec::new())));
     }
 
     #[test]

@@ -1,15 +1,15 @@
 pub use twinx_engine::geo::*;
 use crate::vars::{Render, Request, Sent};
 
-pub fn cached(geo: &Geo, r: &Request, s: &Sent) -> String {
+pub fn cached(geo: &Geo, r: &Request, s: &Sent) -> Vec<u8> {
     let key = std::ptr::from_ref(geo) as usize;
-    if let Some(v) = r.shared.geo.borrow().iter().find(|v| v.0 == key && !geo.volatile) { return v.1.clone() }
+    if let Some(v) = r.shared.geo.borrow().iter().find(|v| v.0 == key && !geo.volatile) { return crate::vars::bytes(&v.1) }
     let value = value(geo, r, s);
-    if !geo.volatile { r.shared.geo.borrow_mut().push((key, value.clone())) }
-    value
+    if !geo.volatile { r.shared.geo.borrow_mut().push((key, value.to_string())) }
+    crate::vars::bytes(value)
 }
 
-pub fn value(geo: &Geo, r: &Request, s: &Sent) -> String {
+pub fn value<'a>(geo: &'a Geo, r: &Request, s: &Sent) -> &'a str {
     let found = match geo.source() {
         Some(t) => once(geo, || t.render(r, s)).and_then(|v| ip(&v)),
         None => Some(mapped(r.peer.ip())).filter(|a| !unix().holds(*a)),
@@ -33,7 +33,7 @@ mod tests {
     fn at(g: &Geo, addr: &str) -> String {
         let mut r = crate::vars::tests::request();
         r.peer = std::net::SocketAddr::new(addr.parse().unwrap(), 1);
-        value(g, &r, &Sent::default())
+        value(g, &r, &Sent::default()).to_string()
     }
 
     #[test]

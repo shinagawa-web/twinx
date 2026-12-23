@@ -328,6 +328,14 @@ pub fn bytes(s: &str) -> Vec<u8> {
     out
 }
 
+pub fn push_text(out: &mut String, b: Vec<u8>) {
+    match String::from_utf8(b) {
+        Ok(s) if out.is_empty() => *out = s,
+        Ok(s) => out.push_str(&s),
+        Err(e) => out.push_str(&text(e.as_bytes())),
+    }
+}
+
 pub fn text(b: &[u8]) -> String {
     if let Ok(s) = std::str::from_utf8(b) { return s.to_string() }
     let mut out = String::with_capacity(b.len());

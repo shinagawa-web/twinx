@@ -7,7 +7,7 @@ use std::time::Instant;
 use chrono::{DateTime, Local};
 
 use twinx_engine::pattern::{BytesCaptures, BytesRegex, Captures, Failed, Regex};
-pub use twinx_engine::vars::{bytes, decode_base64, plain, text, Names, Part, Template, Var};
+pub use twinx_engine::vars::{bytes, decode_base64, plain, push_text, text, Names, Part, Template, Var};
 #[cfg(test)]
 pub use twinx_engine::vars::{add_set, add_user, builtin_in, changeable, nginx_has};
 
@@ -430,9 +430,9 @@ impl Evaluate for Var {
             Var::UpstreamHttp(name) => joined(if s.upstream.is_empty() { &r.upstream } else { &s.upstream }, name, ", ")?,
             Var::UpstreamCookie(name) => set_cookie(if s.upstream.is_empty() { &r.upstream } else { &s.upstream }, name)?,
             Var::UpstreamTrailer(name) => joined(&r.shared.trailers.borrow_mut(), name, ", ")?,
-            Var::Geo(geo) => crate::geo::cached(geo, r, s),
+            Var::Geo(geo) => return Some(crate::geo::cached(geo, r, s)),
             Var::Geoip(name) => return crate::geoip::value(name, r),
-            Var::Map(map) => crate::map::value(map, r, s)?,
+            Var::Map(map) => return crate::map::value(map, r, s),
             Var::Split(split) => crate::split::value(split, r, s)?,
             Var::Set(name, var) => {
                 let found = r.shared.vars.borrow().iter().find(|v| v.0 == *name).map(|v| v.1.clone());
@@ -510,8 +510,14 @@ impl Render for Template {
 
     fn render(&self, r: &Request, s: &Sent) -> String {
         let now = Now::default();
-        let value = |v: &Var| v.value(r, s, &now).map(|v| text(&v)).unwrap_or_default();
-        self.0.iter().map(|p| match p { Part::Text(t) => t.clone(), Part::Var(v) => value(v) }).collect()
+        let mut out = String::new();
+        for part in &self.0 {
+            match part {
+                Part::Text(t) => out.push_str(t),
+                Part::Var(v) => if let Some(v) = v.value(r, s, &now) { push_text(&mut out, v) },
+            }
+        }
+        out
     }
 
     fn log_line(&self, r: &Request, s: &Sent, escape: Escape) -> Vec<u8> {

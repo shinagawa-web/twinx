@@ -80,7 +80,7 @@ pub mod kind {
         type MainLogs = Vec<Arc<crate::log::Log>>;
         type LogPaths = Vec<(std::path::PathBuf, Arc<crate::log::Log>)>;
         type Mail = Vec<Arc<crate::mail::Server>>;
-        type Stream = Vec<Arc<crate::stream_proxy::Server>>;
+        type Stream = crate::stream_proxy::Servers;
         type Upstreams = Vec<Arc<crate::upstream::Upstream>>;
         type Caches = Vec<Arc<crate::cache::Zone>>;
     }
@@ -163,7 +163,7 @@ pub(super) fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mute
     config.mail = mail_build::build_servers(mail, &logs, &resolvers);
     let stream_groups = stream_build::build_groups(stream_groups, &resolvers);
     let stream_clients = ssl_build::client_slots(stream_clients);
-    config.stream = stream_build::build_servers(stream, &limit_zones.stream_conn, (stream_logs, &logs), stream_maps, &stream_groups, (&cert_caches, &session_zones, &stream_clients, &resolvers));
+    config.stream = stream_build::build_servers(stream, &limit_zones.stream_conn, (stream_logs, &logs), stream_maps, &stream_groups, (&cert_caches, &session_zones, &stream_clients, &resolvers)).into();
     plain_build::install(&mut config.servers, plain_build::Shared { passes: &passes, limits: &limits, access_logs: &access_logs, error_logs: &error_logs, quic_keys: &quic_keys, cert_caches: &cert_caches, resolvers: &resolvers, zones: &zones, names: &names, files: HashMap::new(), logs: HashMap::new(), caches: HashMap::new() });
     let clients = ssl_build::client_slots(clients);
     plain_build::install_clients(&mut config.servers, &clients, &cert_caches);
@@ -176,6 +176,7 @@ pub(super) fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mute
             let tables = Arc::new(crate::vars::Tables { names, set, geoip: geoip.map(Arc::new) });
             for server in &mut config.servers { server.tables = tables.clone() }
             config.by_address.all(&config.servers);
+            config.stream.by_address();
             Ok(config)
         }
         Err(e) => {

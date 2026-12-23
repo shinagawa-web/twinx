@@ -6,7 +6,7 @@ use crate::conf::kind::{Kind, Plain};
 use crate::conf::LevelOf;
 use crate::pattern::Failed;
 use crate::rewrite::{Condition, Flag, Rewrite};
-use crate::vars::{Part, Template, Var, bytes, text};
+use crate::vars::{Part, Template, Var, bytes, push_text, text};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -183,7 +183,7 @@ pub fn render(t: &Template, env: &impl Values) -> Rendered {
         match part {
             Part::Text(s) => out.text.push_str(s),
             Part::Var(v) => match env.value(v) {
-                Value::Known(b) => out.text.push_str(&text(&b)),
+                Value::Known(b) => push_text(&mut out.text, b),
                 Value::NotFound => {}
                 Value::Unknown => out.unknown.push(v.clone()),
             },

@@ -93,7 +93,7 @@ impl<G> Connection<'_, G> {
         Some(geo.lookup(match source {
             Some(source) => crate::geo::addr(&self.eval(source, &[], state)?),
             None => crate::geo::mapped(self.client?),
-        }))
+        }).to_string())
     }
 
     fn builtin(&self, name: &str, level: &StreamLevel) -> Option<String> {

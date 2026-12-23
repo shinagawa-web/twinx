@@ -419,13 +419,13 @@ pub fn accept(config: Arc<Config>, listeners: &[Listener], worker: usize) -> Res
             if module == Module::Stream {
                 let local = if addr.ip().is_unspecified() { stream.local_addr().unwrap_or(addr) } else { addr };
                 let found = SocketAddr::new(local.ip(), addr.port());
-                let addr = if found != addr && config.stream.iter().any(|s| s.listen.contains(&found)) { found } else { addr };
+                let addr = if found != addr && config.stream.on(&found).is_some() { found } else { addr };
                 crate::clock::spawn_local(SEAT.scope(seat, crate::stream_proxy::serve_in(config.clone(), stream, (addr, peer, local))));
                 continue
             }
             let (config, fresh) = (config.clone(), Busy::new());
             let local = if addr.ip().is_unspecified() { stream.local_addr().unwrap_or(addr) } else { addr };
-            let (addr, tls) = if local != addr && config.servers.iter().any(|s| s.listen.contains(&local)) { (local, config.servers.iter().any(|s| s.ssl.contains(&local))) } else { (addr, tls) };
+            let (addr, tls) = if local != addr && let Some(on) = route::on_address(&config, &local) { (local, on.ssl) } else { (addr, tls) };
             crate::clock::spawn_local(SEAT.scope(seat, Box::pin(serving(config, stream, tls, (addr, local, (peer, number())), fresh))));
         }
     })]).collect())
@@ -5842,7 +5842,7 @@ fn location_captures<K: Kind>(server: &ServerOf<K>, regex: Option<route::Hit>, r
 }
 
 pub fn http2(config: &Config, listen: SocketAddr, server: &Server) -> bool {
-    server.level.http2 || config.servers.iter().any(|s| s.http2.contains(&listen))
+    server.level.http2 || route::on_address(config, &listen).is_some_and(|on| on.http2)
 }
 
 pub fn default_server(config: &Config, listen: SocketAddr) -> &Server {
@@ -5850,7 +5850,7 @@ pub fn default_server(config: &Config, listen: SocketAddr) -> &Server {
 }
 
 fn head_from(config: &Config, listen: SocketAddr, number: u64, connected: Instant) -> Instant {
-    if !config.servers.iter().any(|s| s.proxy_protocol.contains(&listen)) { return connected }
+    if !route::on_address(config, &listen).is_some_and(|on| on.proxy_protocol) { return connected }
     crate::proxy_protocol::accepted(number).unwrap_or(connected)
 }
 
