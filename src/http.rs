@@ -803,6 +803,8 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
     if ssl.as_ref().is_some_and(|s| s.alpn == "h2") && !matches!(stream, Stream::Pipe(_)) {
         return Box::pin(crate::h2::serve(owned, stream, buf, (listen, local, peer, ssl), fresh.take())).await;
     }
+    let at = owned.servers.iter().position(|s| s.listen.contains(&listen)).unwrap_or(0);
+    let seat = SEAT.try_with(|s| s.0.clone()).ok();
     loop {
         let config = &owned;
         let pipelined = !buf.is_empty() && (requests > 0 || ssl.is_some() || !matches!(stream, Stream::Tcp(_)));
@@ -810,7 +812,6 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
         piped |= pipelined;
         requests += 1;
         let mut phase = Phase::default();
-        let at = config.servers.iter().position(|s| s.listen.contains(&listen)).unwrap_or(0);
         let default = &config.servers[at];
         let known = std::sync::Mutex::new(None::<Box<(String, (usize, usize))>>);
         let buffers = |host: Option<&str>| {
@@ -825,7 +826,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
         scan = Scan::default();
         if let Some(f) = origin.as_mut().and_then(|o| o.fields.take()) { buf = f.text() }
         let (end, overflowed, room) = loop {
-            if !buf.is_empty() && !(requests == 1 && crate::h2::PREFACE.starts_with(&buf[..buf.len().min(crate::h2::PREFACE.len())])) { phase.reading() }
+            let begun = !buf.is_empty() && !(requests == 1 && crate::h2::PREFACE.starts_with(&buf[..buf.len().min(crate::h2::PREFACE.len())]));
             let empty = buf.iter().take_while(|&&c| c == b'\r' || c == b'\n').count();
             buf.drain(..empty);
             if empty > 0 { scan = Scan::default() }
@@ -836,6 +837,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
                 (Ok(_), None) if bad_method(&buf) => break (buf.len(), None, 0),
                 (Ok(limit), None) => limit.saturating_sub(buf.len()),
             };
+            if begun { phase.reading() }
             let first = buf.is_empty();
             let wait = idle.filter(|_| first);
             let kept = wait.is_some() && !matches!(stream, Stream::Pipe(_));
@@ -852,22 +854,22 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
             let head_by = (!pipe && !(first && requests > 1)).then(|| (if requests == 1 { head_from(config, listen, peer.1, connected) } else { started.instant() }).checked_add(header_timeout(config, listen, ssl.as_deref(), default, requests))).flatten();
             let got = if let Some(n) = early { n } else {
                 let counted = first && !matches!(stream, Stream::Pipe(_));
-                let place = if counted { SEAT.try_with(|s| s.0.clone()).ok() } else { None };
+                let place = seat.as_ref().filter(|_| counted);
                 let mut waiting = None;
-                let mut read = std::pin::pin!(read_until(&mut stream, &mut buf, max, &mut timer, || head_by.or_else(|| wait.and_then(|t| crate::clock::coarse().checked_add(t)))));
+                let mut read = std::pin::pin!(read_until(&mut stream, &mut buf, max, &mut timer, || head_by.or_else(|| wait.and_then(|t| crate::clock::tick_instant().checked_add(t)))));
                 let mut shut = std::pin::pin!(async { if kept && place.is_none() { shut().await } else { std::future::pending().await } });
                 let got = std::future::poll_fn(|cx| {
                     if let Poll::Ready(n) = read.as_mut().poll(cx) { return Poll::Ready(n) }
                     if counted && waiting.is_none() {
-                        place.iter().for_each(|p| Seat::waiting(p, true));
+                        if let Some(p) = place { Seat::waiting(p, true); }
                         waiting = Some(Counted::new(Stat::Waiting));
                     }
-                    let Some(p) = &place else { return shut.as_mut().poll(cx).map(|()| 0) };
+                    let Some(p) = place else { return shut.as_mut().poll(cx).map(|()| 0) };
                     if p.freed.get() || kept && shutting() { return Poll::Ready(0) }
                     p.wakes(cx.waker());
                     Poll::Pending
                 }).await;
-                if waiting.is_some() { place.iter().for_each(|p| Seat::waiting(p, false)); }
+                if let Some(p) = place.filter(|_| waiting.is_some()) { Seat::waiting(p, false); }
                 drop(waiting);
                 got
             };
@@ -906,8 +908,7 @@ fn begun(config: Arc<Config>, mut stream: Stream, addrs: crate::h2::Addrs, origi
     let buffers = |host: Option<&str>| server(&config, listen, host, &Steps::default()).0.level.large_header_buffers;
     let room = origin.fields.as_ref().and_then(|f| Some((spare_room(f, config.servers[at].level.header_buffer, buffers)?, f.ended)));
     let Some((room, ended)) = room else { return Err(Box::pin(connection(config, stream, addrs, Busy::new(), Some(origin), Vec::new()))) };
-    let (started, mut phase, mut buf) = (crate::clock::Stamp::now(), Phase::default(), Vec::new());
-    phase.reading();
+    let (started, phase, mut buf) = (crate::clock::Stamp::now(), Phase::default(), Vec::new());
     if room > 0 && !ended { crate::stream::read_ready(&mut stream, &mut buf, room); }
     let asked = Asked { default: at, end: 0, overflowed: None, room: 0, timed_out: None, started, pipelined: false, phase };
     let (connected, requests, nodelay) = (origin.connected, origin.number, nodelay_settled(&config, listen, addrs.3.is_some()));
@@ -1006,7 +1007,7 @@ async fn turn(client: Client, asked: Asked, spare: &mut Spare) -> Option<Client>
                 Ok(())
             }
             Err(status) => Err(status),
-            Ok(Some(n)) if !mirrored(level) && (level.proxy.is_some() && (level.grpc || streams_body(level, false)) && (buf.len() as u64) < n || level.fastcgi.is_some() && !level.fastcgi_request_buffering && ((buf.len() as u64) < n || origin.is_some() && buf.len() as u64 == n)) => {
+            Ok(Some(n)) if (n > 0 || origin.is_some()) && !mirrored(level) && (level.proxy.is_some() && (level.grpc || streams_body(level, false)) && (buf.len() as u64) < n || level.fastcgi.is_some() && !level.fastcgi_request_buffering && ((buf.len() as u64) < n || origin.is_some() && buf.len() as u64 == n)) => {
                 r.length += n as usize;
                 r.body = std::mem::take(&mut buf).into();
                 *r.shared.unread.borrow_mut() = Some(Unread { left: n - r.body.len() as u64, chunked: None, rest: Vec::new(), cut: false, wait: between, expired: origin.as_ref().and_then(|o| o.expired.clone()) });
@@ -1269,8 +1270,8 @@ pub fn send_timeout(level: &Level) -> Option<Duration> {
 }
 
 fn keep_body(r: &mut Request, level: &Level, body: Vec<u8>, fits: bool) -> Result<(), u16> {
-    let framed = header(r, "content-length").is_some() || header(r, "transfer-encoding").is_some();
-    let to_file = (!body.is_empty() || framed) && (level.body_in_file_only || !fits);
+    let framed = || header(r, "content-length").is_some() || header(r, "transfer-encoding").is_some();
+    let to_file = (level.body_in_file_only || !fits) && (!body.is_empty() || framed());
     if !to_file { r.body = body.into(); return Ok(()); }
     let written = open_new(&level.body_temp_path, &level.body_temp_levels).and_then(|(mut file, path)| match file.write_all(&body) {
         Ok(()) => Ok(path),
@@ -2005,12 +2006,13 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
         *r.shared.files.borrow_mut() = Some(files);
     }
     let before = r.peer.get();
-    realip(level, r);
+    if !level.unguarded || r.shared.realip.get().is_some() { realip(level, r); }
     let mut to = Cow::Borrowed(r);
     let mut s = Script::new(level, false);
-    let stop = script(&mut to, &level.script, &mut s);
+    let scripted = !level.script.is_empty();
+    let stop = if scripted { script(&mut to, &level.script, &mut s) } else { Stop::No };
     let (level, moved) = (s.level, s.moved);
-    uninitialized_warn(r, server, level);
+    if scripted { uninitialized_warn(r, server, level); }
     if s.proxied && level.proxy.is_none() { log_at(level, r, "alert", "no upstream configuration", ""); r.peer.set(before); return (Box::new(special(500)), level, None); }
     if let Some(resp) = ended(&to, level, stop) { return (resp, level, owned(to)); }
     if s.changed {
@@ -2021,13 +2023,15 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
         let internal = Some(Box::new((std::mem::take(&mut to.target), Some(std::mem::take(&mut to.uri)))));
         return (Box::new(Response { internal, rewritten: true, ..Response::default() }), level, (!to_named).then_some(to));
     }
-    if let Some(resp) = limit_req(level, &to, client.as_deref()).await.or_else(|| limit_conn(level, &to)) { return (resp, level, owned(to)); }
-    let denied = access(server, level, &mut to).await;
-    if let Some(resp) = denied {
-        if resp.status == 401 && !level.auth_delay.is_zero() { Box::pin(tokio::time::sleep(level.auth_delay)).await; }
-        return (resp, level, owned(to));
+    if !level.unguarded {
+        if let Some(resp) = limit_req(level, &to, client.as_deref()).await.or_else(|| limit_conn(level, &to)) { return (resp, level, owned(to)); }
+        let denied = access(server, level, &mut to).await;
+        if let Some(resp) = denied {
+            if resp.status == 401 && !level.auth_delay.is_zero() { Box::pin(tokio::time::sleep(level.auth_delay)).await; }
+            return (resp, level, owned(to));
+        }
+        mirror(server, level, &to);
     }
-    mirror(server, level, &to);
     let resp = match level.proxy.as_deref().filter(|p| moved && p.uri.is_some() && level.try_files.is_none()) {
         Some(p) => {
             let (p, own) = (Box::new(Proxy { uri: None, ..p.clone() }), own_level(level));
@@ -2036,6 +2040,11 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
         None => serve(&to, level, prefix, client).await,
     };
     (resp, level, owned(to))
+}
+
+pub(crate) fn unguarded(level: &Level) -> bool {
+    level.real_ip_from.is_empty() && level.limit_req.is_empty() && level.limit_conn.is_empty()
+        && level.access.is_empty() && level.auth_basic.is_none() && level.auth_request.is_none() && level.mirror.is_empty()
 }
 
 fn realip(level: &Level, to: &Request) {
@@ -2534,12 +2543,17 @@ fn returned(r: &Request, level: &Level, code: u16, text: &Template) -> Response 
 async fn serve(r: &Request, level: &Level, prefix: &str, client: Option<&mut Stream>) -> Box<Response> {
     Box::new(match level.try_files.as_deref() {
         Some(tf) => Box::pin(try_files(tf, level, r, prefix, client)).await,
-        None => upstream(level, r, prefix, client, || dav(level, r, prefix).or_else(|| mp4(level, r, prefix)).or_else(|| flv(level, r, prefix)).unwrap_or_else(|| file(level, r, prefix))).await,
+        None if in_slices(level) => Box::pin(sliced(level, r, prefix)).await,
+        None => handled(level, r, prefix, client, || dav(level, r, prefix).or_else(|| mp4(level, r, prefix)).or_else(|| flv(level, r, prefix)).unwrap_or_else(|| file(level, r, prefix))).await,
     })
 }
 
+fn in_slices(level: &Level) -> bool {
+    level.slice > 0 && (level.proxy.is_some() || level.fastcgi.is_some())
+}
+
 async fn upstream(level: &Level, r: &Request, prefix: &str, client: Option<&mut Stream>, otherwise: impl FnOnce() -> Response) -> Response {
-    if level.slice > 0 && (level.proxy.is_some() || level.fastcgi.is_some()) { return Box::pin(sliced(level, r, prefix)).await }
+    if in_slices(level) { return Box::pin(sliced(level, r, prefix)).await }
     handled(level, r, prefix, client, otherwise).await
 }
 
@@ -2738,6 +2752,7 @@ fn grpc_level(level: &Level) -> Cow<'_, Level> {
 }
 
 fn own_level(level: &Level) -> Result<&Level, Box<Level>> {
+    if !level.grpc && !level.scgi && !level.uwsgi { return Ok(level) }
     match grpc_level(level) {
         Cow::Borrowed(level) => Ok(level),
         Cow::Owned(own) => Err(Box::new(own)),
@@ -7259,6 +7274,23 @@ pub(crate) mod tests {
         let c = crate::conf::build(&crate::config::parse("events { } http { proxy_ssl_server_name on; grpc_ssl_name n; server { location / { grpc_pass grpcs://127.0.0.1:1; } } }", std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let l = grpc_level(&c.servers[0].locations[0].level);
         assert!(!l.proxy_ssl.server_name && l.proxy_ssl.name.is_some());
+    }
+
+    #[test]
+    fn only_a_level_without_rules_limits_mirrors_and_real_addresses_is_unguarded() {
+        let text = "events { } http { limit_req_zone $uri zone=r:64k rate=1r/s; limit_conn_zone $uri zone=c:64k; server { \
+            location /none { satisfy any; auth_basic_user_file f; limit_req_status 429; real_ip_header X; mirror off; if ($arg_a) { return 204; } limit_except GET { deny all; } } \
+            location /access { allow all; location /access/in { } } location /basic { auth_basic off; } location /request { auth_request /a; } \
+            location /req { limit_req zone=r; } location /conn { limit_conn c 1; } location /mirror { mirror /m; } location /real { set_real_ip_from 127.0.0.1; if ($arg_a) { return 204; } } } \
+            server { deny all; location / { } } }";
+        let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
+        let level = |path: &str| &c.servers[0].locations.iter().find(|l| l.path == path).unwrap().level;
+        let inner = |path: &str| match level(path).script.first() { Some(crate::conf::Op::If(_, _, inner, _)) => inner.unguarded, _ => panic!("{path}") };
+        assert!(c.servers[0].level.unguarded && level("/none").unguarded && inner("/none"));
+        assert!(!level("/none").limit_except.as_ref().unwrap().1.unguarded && !inner("/real"));
+        for path in ["/access", "/access/in", "/request", "/req", "/conn", "/mirror", "/real"] { assert!(!level(path).unguarded, "{path}"); }
+        assert_eq!(level("/basic").unguarded, level("/basic").auth_basic.is_none());
+        assert!(!c.servers[1].level.unguarded && !c.servers[1].locations[0].level.unguarded);
     }
 
     #[test]

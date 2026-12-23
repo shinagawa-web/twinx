@@ -155,6 +155,7 @@ level! {
     pub script: Vec<OpOf<K>>,
     pub limit_except: Option<(Vec<String>, Arc<LevelOf<K>>, Written)>,
     pub passed: K::Passed,
+    pub unguarded: bool,
 }
 
 impl<K: kind::Kind> LevelOf<K> {
