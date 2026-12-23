@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -422,6 +422,122 @@ struct Open {
     held: Arc<std::sync::Mutex<Vec<crate::limit::Held>>>,
 }
 
+const CLOSED_NODES: usize = 32;
+
+#[derive(Default)]
+struct Node { parent: Option<u32>, weight: u16, rank: usize, share: f64, children: BTreeSet<u32>, closed: Option<u64> }
+
+struct Priorities {
+    nodes: HashMap<u32, Node>,
+    closed: BTreeMap<u64, u32>,
+    turn: u64,
+}
+
+impl Priorities {
+    fn new() -> Priorities {
+        Priorities { nodes: HashMap::from([(0, Node { share: 1.0, ..Node::default() })]), closed: BTreeMap::new(), turn: 0 }
+    }
+
+    fn open(&mut self, sid: u32, depends: Option<(u32, u16)>) {
+        self.make(sid);
+        let Some(node) = self.nodes.get_mut(&sid) else { return };
+        let new = node.parent.is_none();
+        if let Some(turn) = node.closed.take() { self.closed.remove(&turn); }
+        if new || depends.is_some() { let (on, weight) = depends.unwrap_or((0, 16)); self.depend(sid, on, weight); }
+    }
+
+    fn prioritize(&mut self, sid: u32, on: u32, weight: u16) {
+        self.make(sid);
+        if self.nodes.get(&sid).is_some_and(|n| n.closed.is_some() || n.parent.is_none()) { self.queue(sid); }
+        self.depend(sid, on, weight);
+    }
+
+    fn close(&mut self, sid: u32) {
+        if self.nodes.get(&sid).is_some_and(|n| n.closed.is_none() && n.parent.is_some()) { self.queue(sid); }
+    }
+
+    fn rank(&self, sid: u32) -> (usize, f64) {
+        self.nodes.get(&sid).map_or((0, -1.0), |n| (n.rank, -n.share))
+    }
+
+    fn make(&mut self, sid: u32) {
+        if self.nodes.contains_key(&sid) { return }
+        if self.closed.len() >= CLOSED_NODES { self.forget(); }
+        self.nodes.insert(sid, Node::default());
+    }
+
+    fn queue(&mut self, sid: u32) {
+        let Some(node) = self.nodes.get_mut(&sid) else { return };
+        if let Some(turn) = node.closed.replace(self.turn) { self.closed.remove(&turn); }
+        self.closed.insert(self.turn, sid);
+        self.turn += 1;
+    }
+
+    fn forget(&mut self) {
+        let Some(gone) = self.closed.pop_first().and_then(|(_, sid)| {
+            let gone = self.nodes.remove(&sid)?;
+            self.nodes.get_mut(&gone.parent?)?.children.remove(&sid);
+            Some(gone)
+        }) else { return };
+        let total: u32 = gone.children.iter().filter_map(|c| self.nodes.get(c)).map(|n| u32::from(n.weight)).sum();
+        for &child in &gone.children {
+            if let Some(n) = self.nodes.get_mut(&child) { n.weight = (u32::from(gone.weight) * u32::from(n.weight) / total).max(1) as u16; }
+            self.place(child, gone.parent.unwrap_or(0));
+            self.spread(child);
+        }
+    }
+
+    fn depend(&mut self, sid: u32, on: u32, weight: u16) {
+        let (exclusive, on) = (on >> 31 == 1, on & 0x7fff_ffff);
+        let parent = if self.nodes.contains_key(&on) { on } else { 0 };
+        let exclusive = exclusive && parent == on;
+        let Some(node) = self.nodes.get_mut(&sid) else { return };
+        node.weight = weight;
+        if let Some(was) = node.parent.filter(|_| self.under(parent, sid)) {
+            self.place(parent, was);
+            self.spread(parent);
+        }
+        if self.nodes.get(&parent).is_some_and(|n| n.closed.is_some()) { self.queue(parent); }
+        if exclusive {
+            let mut children = self.nodes.get_mut(&parent).map(|n| std::mem::take(&mut n.children)).unwrap_or_default();
+            children.remove(&sid);
+            for child in &children { if let Some(n) = self.nodes.get_mut(child) { n.parent = Some(sid); } }
+            if let Some(n) = self.nodes.get_mut(&sid) { n.children.append(&mut children); }
+        }
+        self.place(sid, parent);
+        self.spread(sid);
+    }
+
+    fn under(&self, mut sid: u32, top: u32) -> bool {
+        let rank = self.rank(top).0;
+        while let Some(parent) = self.nodes.get(&sid).and_then(|n| n.parent).filter(|&p| self.rank(p).0 >= rank) {
+            if parent == top { return true }
+            sid = parent;
+        }
+        false
+    }
+
+    fn place(&mut self, sid: u32, parent: u32) {
+        let (rank, share) = self.nodes.get(&parent).map_or((0, 1.0), |n| (n.rank, n.share));
+        let Some(node) = self.nodes.get_mut(&sid) else { return };
+        (node.rank, node.share) = (rank + 1, share / 256.0 * f64::from(node.weight));
+        let was = node.parent.replace(parent);
+        if let Some(n) = was.and_then(|was| self.nodes.get_mut(&was)) { n.children.remove(&sid); }
+        if let Some(n) = self.nodes.get_mut(&parent) { n.children.insert(sid); }
+    }
+
+    fn spread(&mut self, sid: u32) {
+        let mut above = vec![sid];
+        while let Some((rank, share, children)) = above.pop().and_then(|sid| self.nodes.get(&sid)).map(|n| (n.rank, n.share, n.children.iter().copied().collect::<Vec<_>>())) {
+            for child in children {
+                let Some(n) = self.nodes.get_mut(&child) else { continue };
+                (n.rank, n.share) = (rank + 1, share / 256.0 * f64::from(n.weight));
+                if !n.children.is_empty() { above.push(child); }
+            }
+        }
+    }
+}
+
 struct Connection {
     out: Vec<u8>,
     streams: BTreeMap<u32, Open>,
@@ -430,7 +546,7 @@ struct Connection {
     block: Option<(u32, u8, Vec<u8>, bool)>,
     last_sid: u32,
     table: Table,
-    nodes: HashMap<u32, (u32, u16)>,
+    tree: Priorities,
     limits: (usize, usize),
     send: i64,
     window: i64,
@@ -455,25 +571,9 @@ struct Connection {
 }
 
 impl Connection {
-    fn depend(&mut self, sid: u32, on: u32, weight: u16) {
-        let (exclusive, on) = (on >> 31 == 1, on & 0x7fff_ffff);
-        let parent = if self.nodes.contains_key(&on) { on } else { 0 };
-        let exclusive = exclusive && (parent != 0 || on == 0);
-        if let Some(&(was, _)) = self.nodes.get(&sid).filter(|_| self.ancestors(parent).contains(&sid)) { self.nodes.entry(parent).and_modify(|n| n.0 = was); }
-        if exclusive { self.nodes.values_mut().filter(|n| n.0 == parent).for_each(|n| n.0 = sid); }
-        self.nodes.insert(sid, (parent, weight));
-    }
-
-    fn ancestors(&self, mut sid: u32) -> Vec<u32> {
-        let mut list = Vec::new();
-        while let Some(&(parent, _)) = self.nodes.get(&sid).filter(|_| sid != 0 && list.len() <= self.nodes.len()) { list.push(parent); sid = parent; }
-        list
-    }
-
-    fn rank(&self, sid: u32) -> (usize, f64) {
-        let path = [&[sid][..], &self.ancestors(sid)].concat();
-        let share = path.iter().filter_map(|s| self.nodes.get(s)).map(|n| f64::from(n.1) / 256.0).product::<f64>();
-        (path.len() - 1, -share)
+    fn close(&mut self, sid: u32) {
+        self.streams.remove(&sid);
+        self.tree.close(sid);
     }
 
     fn flooded(&self) -> bool {
@@ -495,7 +595,7 @@ impl Connection {
     fn rst(&mut self, sid: u32, code: u32) {
         frame(&mut self.out, RST_STREAM, 0, sid, &code.to_be_bytes());
         self.received += 13;
-        self.streams.remove(&sid);
+        self.close(sid);
     }
 
     fn read(&mut self, buf: &mut Vec<u8>) -> Result<(), u32> {
@@ -540,13 +640,13 @@ impl Connection {
             PRIORITY => {
                 self.priorities -= 1;
                 if self.priorities == 0 { return Err(ENHANCE_YOUR_CALM) }
-                self.depend(sid, word(0), u16::from(p[4]) + 1);
+                self.tree.prioritize(sid, word(0), u16::from(p[4]) + 1);
                 Ok(())
             }
             SETTINGS => self.settings(flags, sid, p),
             WINDOW_UPDATE => self.window_update(sid, i64::from(word(0) & 0x7fff_ffff)),
             _ => {
-                if kind == RST_STREAM { self.streams.remove(&sid); }
+                if kind == RST_STREAM { self.close(sid); }
                 if kind == PING && flags & ACK == 0 { frame(&mut self.out, PING, ACK, 0, p); self.received += 17; }
                 Ok(())
             }
@@ -575,13 +675,12 @@ impl Connection {
         let depends = (priority > 0).then(|| (u32::from_be_bytes([p[pad], p[pad + 1], p[pad + 2], p[pad + 3]]), u16::from(p[pad + 4]) + 1));
         if sid % 2 == 0 || sid <= self.last_sid || depends.is_some_and(|d| d.0 & 0x7fff_ffff == sid) { return Err(PROTOCOL_ERROR) }
         self.last_sid = sid;
-        if depends.is_some() || !self.nodes.contains_key(&sid) { let (on, weight) = depends.unwrap_or((0, 16)); self.depend(sid, on, weight); }
         let early = !self.acked && flags & END_STREAM == 0 && self.preread < 65535;
         let refused = self.streams.len() >= self.concurrent || self.dropped == Some(sid) || early;
         self.refused += usize::from(refused);
         if self.refused > CONCURRENT + 1 { return Err(NO_ERROR) }
         self.requests += u64::from(!refused);
-        if !refused { self.priorities += self.concurrent; }
+        if !refused { self.priorities += self.concurrent; self.tree.open(sid, depends); }
         let (requests, timeout, time) = self.keepalive;
         if !refused && (timeout.is_zero() || self.requests >= requests || crate::clock::since(self.started) > time) { self.goaway(); }
         self.block = Some((sid, flags, Vec::new(), refused));
@@ -740,7 +839,7 @@ impl Connection {
 
     fn send_data(&mut self) {
         let waits = |s: &Open| s.answer.as_ref().is_some_and(|body| s.sent < body.len() || s.end.is_some());
-        let mut order: Vec<_> = self.streams.iter().filter(|(_, s)| waits(s)).map(|(&sid, _)| (self.rank(sid), sid)).collect();
+        let mut order: Vec<_> = self.streams.iter().filter(|(_, s)| waits(s)).map(|(&sid, _)| (self.tree.rank(sid), sid)).collect();
         order.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         order.into_iter().for_each(|(_, sid)| self.send(sid));
     }
@@ -773,7 +872,7 @@ impl Connection {
         }
         if !s.closed { return }
         if !s.ended { frame(&mut self.out, RST_STREAM, 0, sid, &NO_ERROR.to_be_bytes()); }
-        self.streams.remove(&sid);
+        self.close(sid);
     }
 }
 
@@ -784,7 +883,7 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
     let send = crate::http::send_timeout(level);
     let (concurrent, header_timeout) = (level.http2_max_concurrent_streams, level.client_header_timeout);
     let table = Table { entries: VecDeque::new(), size: TABLE_SIZE, used: 0, limit: TABLE_SIZE };
-    let mut c = Connection { out: Vec::new(), streams: BTreeMap::new(), ready: Vec::new(), bad: Vec::new(), block: None, last_sid: 0, table, nodes: HashMap::new(), limits, send: 65535, window: 65535, frame_size: 16384, recv: MAX_WINDOW, table_update: false, started: crate::clock::tick_instant(), requests: 0, goaway: false, keepalive, priorities: concurrent.max(100), refused: 0, concurrent, chunk: level.http2_chunk_size, dropped: None, send_timeout: send, preread: level.http2_body_preread_size, acked: false, paused: false, received: buf.len() as u64, payload: 0 };
+    let mut c = Connection { out: Vec::new(), streams: BTreeMap::new(), ready: Vec::new(), bad: Vec::new(), block: None, last_sid: 0, table, tree: Priorities::new(), limits, send: 65535, window: 65535, frame_size: 16384, recv: MAX_WINDOW, table_update: false, started: crate::clock::tick_instant(), requests: 0, goaway: false, keepalive, priorities: concurrent.max(100), refused: 0, concurrent, chunk: level.http2_chunk_size, dropped: None, send_timeout: send, preread: level.http2_body_preread_size, acked: false, paused: false, received: buf.len() as u64, payload: 0 };
     frame(&mut c.out, SETTINGS, 0, 0, &[&[0, 3][..], &(concurrent as u32).to_be_bytes(), &[0, 4], &(c.preread as u32).to_be_bytes(), &[0, 5, 0, 0xff, 0xff, 0xff]].concat());
     frame(&mut c.out, WINDOW_UPDATE, 0, 0, &((MAX_WINDOW - 65535) as u32).to_be_bytes());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2659,22 +2758,91 @@ mod tests {
 
     fn connection() -> Connection {
         let table = Table { entries: VecDeque::new(), size: TABLE_SIZE, used: 0, limit: TABLE_SIZE };
-        Connection { out: Vec::new(), streams: BTreeMap::new(), ready: Vec::new(), bad: Vec::new(), block: None, last_sid: 0, table, nodes: HashMap::new(), limits: (4, 8192), send: 65535, window: 65535, frame_size: 16384, recv: MAX_WINDOW, table_update: false, started: Instant::now(), requests: 0, goaway: false, keepalive: (2, Duration::from_secs(75), Duration::from_secs(3600)), priorities: CONCURRENT.max(100), refused: 0, concurrent: CONCURRENT, chunk: 8192, dropped: None, send_timeout: None, preread: PREREAD, acked: true, paused: false, received: 0, payload: 0 }
+        Connection { out: Vec::new(), streams: BTreeMap::new(), ready: Vec::new(), bad: Vec::new(), block: None, last_sid: 0, table, tree: Priorities::new(), limits: (4, 8192), send: 65535, window: 65535, frame_size: 16384, recv: MAX_WINDOW, table_update: false, started: Instant::now(), requests: 0, goaway: false, keepalive: (2, Duration::from_secs(75), Duration::from_secs(3600)), priorities: CONCURRENT.max(100), refused: 0, concurrent: CONCURRENT, chunk: 8192, dropped: None, send_timeout: None, preread: PREREAD, acked: true, paused: false, received: 0, payload: 0 }
+    }
+
+    fn parents(t: &Priorities, sids: &[u32]) -> Vec<Option<u32>> {
+        sids.iter().map(|sid| t.nodes.get(sid).and_then(|n| n.parent)).collect()
     }
 
     #[test]
     fn priorities() {
+        let mut t = Priorities::new();
+        t.open(3, None);
+        t.open(1, Some((3, 16)));
+        t.open(5, Some((0, 256)));
+        assert_eq!((t.rank(1), t.rank(3), t.rank(5)), ((2, -1.0 / 256.0), (1, -1.0 / 16.0), (1, -1.0)));
+        t.prioritize(3, 1, 16);
+        assert_eq!(parents(&t, &[1, 3]), [Some(0), Some(1)]);
+        assert_eq!((t.rank(1), t.rank(3)), ((1, -1.0 / 16.0), (2, -1.0 / 256.0)));
+        t.open(7, Some((1 << 31, 16)));
+        assert_eq!(parents(&t, &[1, 5, 7]), [Some(7), Some(7), Some(0)]);
+        assert_eq!((t.rank(1), t.rank(3).0, t.rank(5)), ((2, -1.0 / 256.0), 3, (2, -1.0 / 16.0)));
+        t.open(9, Some((11 | 1 << 31, 16)));
+        assert_eq!(parents(&t, &[7, 9]), [Some(0), Some(0)]);
+        t.prioritize(7, 3 | 1 << 31, 256);
+        assert_eq!(parents(&t, &[1, 3, 5, 7]), [Some(7), Some(0), Some(7), Some(3)]);
+        assert_eq!((t.rank(3), t.rank(7), t.rank(1)), ((1, -1.0 / 16.0), (2, -1.0 / 16.0), (3, -1.0 / 256.0)));
+    }
+
+    #[test]
+    fn priorities_of_finished_streams_are_forgotten() {
         let mut c = connection();
-        c.depend(3, 0, 16);
-        c.depend(1, 3, 16);
-        c.depend(5, 0, 256);
-        assert_eq!((c.rank(1), c.rank(3), c.rank(5)), ((2, -1.0 / 256.0), (1, -1.0 / 16.0), (1, -1.0)));
-        c.depend(3, 1, 16);
-        assert_eq!((c.nodes[&1].0, c.nodes[&3].0), (0, 1));
-        c.depend(7, 1 << 31, 16);
-        assert_eq!((c.nodes[&1].0, c.nodes[&5].0, c.nodes[&7].0), (7, 7, 0));
-        c.depend(9, 11, 16);
-        assert_eq!(c.nodes[&9].0, 0);
+        c.keepalive.0 = u64::MAX;
+        for sid in (1..20_000).step_by(2) {
+            assert_eq!(c.frame(HEADERS, END_HEADERS | END_STREAM, sid, &[0x82, 0x86, 0x84, 0x41, 0x01, b'h']), Ok(()));
+            assert!(c.tree.nodes[&sid].closed.is_none());
+            if sid > 8 { assert_eq!(c.frame(RST_STREAM, 0, sid - 8, &[0; 4]), Ok(())); }
+            assert!(c.tree.nodes.len() <= CLOSED_NODES + 6 && c.tree.closed.len() <= CLOSED_NODES);
+        }
+        assert_eq!(c.tree.nodes[&0].children.len(), c.tree.nodes.len() - 1);
+        for sid in (20_001..20_201).step_by(2) { c.tree.prioritize(sid, sid - 2, 16); }
+        assert!(c.tree.nodes.len() <= CLOSED_NODES + 6);
+    }
+
+    #[test]
+    fn refused_streams_take_no_priority() {
+        let mut c = connection();
+        c.concurrent = 0;
+        assert_eq!(c.frame(HEADERS, END_HEADERS | END_STREAM, 1, &[0x82, 0x86, 0x84, 0x41, 0x01, b'h']), Ok(()));
+        assert!(!c.tree.nodes.contains_key(&1));
+    }
+
+    #[test]
+    fn streams_depend_on_closed_ones_until_these_are_forgotten() {
+        let mut t = Priorities::new();
+        for sid in 1..=32 { t.open(sid, Some((0, 128))); t.close(sid); }
+        t.open(33, Some((1, 256)));
+        assert_eq!((parents(&t, &[1, 33]), t.rank(33)), (vec![None, Some(0)], (1, -1.0)));
+        t.close(33);
+        t.open(34, Some((3, 256)));
+        assert_eq!((parents(&t, &[2, 3, 34]), t.rank(34)), (vec![None, Some(0), Some(3)], (2, -0.5)));
+        t.close(34);
+        for sid in 35..=64 { t.open(sid, None); t.close(sid); }
+        assert_eq!(parents(&t, &[33, 3, 34]), [None, Some(0), Some(3)]);
+        t.open(65, None);
+        assert_eq!((parents(&t, &[3, 34]), t.rank(34)), (vec![None, Some(0)], (1, -0.5)));
+    }
+
+    #[test]
+    fn children_of_a_forgotten_stream_go_to_its_parent() {
+        let mut t = Priorities::new();
+        t.open(1, Some((0, 128)));
+        t.open(3, Some((1, 64)));
+        t.open(5, Some((3, 30)));
+        t.open(7, Some((3, 10)));
+        t.open(9, Some((3, 1)));
+        t.open(11, Some((5, 256)));
+        t.close(3);
+        t.forget();
+        assert_eq!(parents(&t, &[3, 5, 7, 9, 11]), [None, Some(1), Some(1), Some(1), Some(5)]);
+        assert_eq!([5, 7, 9].map(|sid| t.nodes[&sid].weight), [46, 15, 1]);
+        assert_eq!((t.rank(5), t.rank(11)), ((2, -46.0 / 512.0), (3, -46.0 / 512.0)));
+        t.close(1);
+        t.forget();
+        assert_eq!(parents(&t, &[5, 7, 9, 11]), [Some(0), Some(0), Some(0), Some(5)]);
+        assert_eq!(t.nodes[&0].children, BTreeSet::from([5, 7, 9]));
+        assert_eq!((t.nodes[&5].weight, t.rank(5), t.rank(11)), (94, (1, -94.0 / 256.0), (2, -94.0 / 256.0)));
     }
 
     #[test]
