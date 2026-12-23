@@ -604,6 +604,7 @@ pub(crate) struct Origin {
     pub held: Rc<RefCell<Vec<crate::limit::Held>>>,
     pub refuse: Option<u16>,
     pub expired: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub fields: Option<crate::h2::AskedHead>,
 }
 
 pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen, local, peer, ssl): crate::h2::Addrs, fresh: Busy, mut origin: Option<Box<Origin>>, early: Vec<u8>) {
@@ -635,7 +636,17 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         };
         let mut timed_out = None;
         let mut scan = Box::<Scan>::default();
+        if let Some(o) = &mut origin && let Some(f) = &o.fields {
+            match spare_room(f, default.level.header_buffer, buffers) {
+                Some(room) => {
+                    phase.reading();
+                    if room > 0 && !f.ended { crate::stream::read_ready(&mut stream, &mut buf, room); }
+                }
+                None => { buf = f.text(); o.fields = None }
+            }
+        }
         let (end, overflowed, mut room) = loop {
+            if origin.as_ref().is_some_and(|o| o.fields.is_some()) { break (0, None, 0) }
             if !buf.is_empty() && !(requests == 1 && crate::h2::PREFACE.starts_with(&buf[..buf.len().min(crate::h2::PREFACE.len())])) { phase.reading() }
             let empty = buf.iter().take_while(|&&c| c == b'\r' || c == b'\n').count();
             buf.drain(..empty);
@@ -714,7 +725,10 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
             ssl: ssl.clone(),
         };
         let _ = r.shared.config.set(config.clone());
-        let parsed = parse(&mut r, &buf[..end], &default.level, matches!(stream, Stream::Pipe(_)));
+        let parsed = match origin.as_mut().and_then(|o| o.fields.take()) {
+            Some(f) => twinx_engine::request::parse_fields(head_of(&mut r), f.line, f.headers, &default.level),
+            None => parse(&mut r, &buf[..end], &default.level, matches!(stream, Stream::Pipe(_))),
+        };
         phase.writing();
         buf.drain(..end);
         let parsed = overflowed.map_or(parsed, Err);
@@ -896,6 +910,21 @@ fn overflow(head: &[u8], first: usize, scan: &mut Scan, buffers: impl Fn(Option<
         (*start, *cap, *used) = (*line, size, *used + 1);
     }
     Ok(*start + *cap)
+}
+
+fn spare_room(fields: &crate::h2::AskedHead, first: usize, buffers: impl Fn(Option<&str>) -> (usize, usize)) -> Option<usize> {
+    let (mut start, mut cap, mut used, mut at, mut host) = (0, first, 0, 0, None);
+    let headers = fields.headers.iter().map(|(n, v)| (n.len() + v.len() + 4, Some(v).filter(|_| n == "host")));
+    for (len, named) in std::iter::once((fields.line.len() + 2, None)).chain(headers).chain([(2, None)]) {
+        while at + len > start + cap {
+            let (number, size) = buffers(host.and_then(|h: &String| valid_host(h.trim_matches([' ', '\t']))).as_deref());
+            if start + cap - at >= size || used >= number { return None }
+            (start, cap, used) = (at, size, used + 1);
+        }
+        host = named.or(host);
+        at += len;
+    }
+    Some(start + cap - at)
 }
 
 fn framing(r: &Request) -> Result<Option<u64>, u16> {
@@ -5731,8 +5760,11 @@ async fn pass_body<C: AsyncRead + Unpin, W: AsyncWrite + Unpin>(u: &mut Unread, 
 }
 
 fn parse<K: Kind>(r: &mut Request, head: &[u8], level: &LevelOf<K>, h2: bool) -> Result<(), u16> {
-    let to = Head { method: &mut r.method, uri: &mut r.uri, target: &mut r.target, line: &mut r.line, headers: &mut r.headers, host: &mut r.host };
-    twinx_engine::request::parse(to, head, level, h2)
+    twinx_engine::request::parse(head_of(r), head, level, h2)
+}
+
+fn head_of(r: &mut Request) -> Head<'_> {
+    Head { method: &mut r.method, uri: &mut r.uri, target: &mut r.target, line: &mut r.line, headers: &mut r.headers, host: &mut r.host }
 }
 
 fn multiplexed(line: &str) -> bool {
@@ -7350,6 +7382,40 @@ pub(crate) mod tests {
             ssl: None,
         };
         (parse(&mut r, head.as_bytes(), &Level::default(), false), r)
+    }
+
+    #[test]
+    fn fields_of_http2_and_http3_are_read_as_their_text_is() {
+        let base = [(":method", "GET"), (":scheme", "https"), (":path", "/a//b/../c%20d?e=%2f"), (":authority", "Host:443")];
+        let path = |path| vec![base[0], base[1], (":path", path), base[3]];
+        let with = |more: &[(&'static str, &'static str)]| [&base[..], more].concat();
+        let long = "123456789012345678901234567890";
+        let cases = [
+            with(&[]), with(&[("x-a", "  b\t "), ("x_b", "1"), ("x.c", "2"), ("é", "ü"), ("cookie", "a=b"), ("cookie", "c=d")]), with(&[("x-a", ""), ("x-b", "   ")]),
+            with(&[("accept", long), ("user-agent", long), ("x-long", long), ("cookie", long)]), with(&[("range", "bytes=0-1"), ("if-match", "a"), ("if-match", "b")]),
+            with(&[("content-length", "3")]), with(&[("content-length", "x")]), with(&[("transfer-encoding", "gzip")]),
+            path("/%zz"), path("/../a"), path("*"), path("/a#b"), path("/%00"), path("http://other/x"), path(long), path("/123456789012345678901234567890"),
+            vec![(":method", "CONNECT"), base[1], base[2], base[3]], vec![(":method", "TRACE"), base[1], base[2], base[3]], vec![(":method", "A-_"), base[1], base[2], base[3]],
+            vec![base[0], base[1], base[2], (":authority", "a b")], vec![base[0], base[1], base[2], ("host", " big "), ("x-a", long)], vec![base[0], base[1], base[2], ("host", "a"), ("host", "b")],
+        ];
+        let sizes = |h: Option<&str>| if h == Some("big") { (4, 64) } else { (3, 40) };
+        for minor in ["1.20", "1.21", "1.28", "1.31"] {
+            twinx_engine::nginx_version::with(Some(twinx_engine::nginx_version::NginxVersion::find(minor).unwrap()), || for case in &cases {
+                for (version, ended, flags) in [("HTTP/2.0", true, 0), ("HTTP/2.0", false, 1), ("HTTP/3.0", false, 2), ("HTTP/3.0", true, 3)] {
+                    let Some(crate::h2::Decoded { asked: crate::h2::Asked::Fields(fields), .. }) = crate::h2::request(case.iter().map(|(n, v)| (n.as_bytes(), v.as_bytes())), ended, version.as_bytes()) else { continue };
+                    let level = Level { ignore_invalid_headers: flags & 1 == 0, underscores_in_headers: flags & 2 != 0, merge_slashes: flags != 1, ..Level::default() };
+                    let text = fields.text();
+                    for first in [8, 32, 64, 1024] {
+                        assert_eq!(spare_room(&fields, first, sizes), overflow(&text, first, &mut Scan::default(), sizes).ok().map(|limit| limit - text.len()), "{first} {case:?}");
+                    }
+                    let (mut a, mut b) = (request("").1, request("").1);
+                    let read = (parse(&mut a, &text, &level, true), twinx_engine::request::parse_fields(head_of(&mut b), fields.line, fields.headers, &level));
+                    assert_eq!(read.0, read.1, "{minor} {case:?}");
+                    let all = |r: Request| (r.method, r.uri, r.target, r.line, r.headers, r.host);
+                    assert_eq!(all(a), all(b), "{minor} {case:?}");
+                }
+            });
+        }
     }
 
     #[test]

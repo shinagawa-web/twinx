@@ -322,32 +322,65 @@ fn status(fields: &[(Vec<u8>, Vec<u8>)]) -> Option<u16> {
     status
 }
 
-pub(crate) fn request<'a>(fields: impl Iterator<Item = (&'a [u8], &'a [u8])>, end: bool, version: &[u8]) -> Option<(Vec<u8>, bool, usize)> {
-    let mut pseudo: [Option<&[u8]>; 4] = [None; 4];
-    let (mut lines, mut cookies, mut host, mut length) = (Vec::new(), Vec::new(), None, None);
+#[derive(Debug)]
+pub(crate) struct AskedHead { pub line: String, pub headers: Vec<(String, String)>, pub ended: bool }
+
+impl AskedHead {
+    pub fn text(&self) -> Vec<u8> { head_text(self.line.as_bytes(), &self.headers) }
+}
+
+#[derive(Debug)]
+pub(crate) enum Asked { Fields(AskedHead), Text(Vec<u8>) }
+
+impl Asked {
+    pub fn refused() -> Asked { Asked::Text(b"-\r\n\r\n".to_vec()) }
+
+    fn new(line: Vec<u8>, headers: Vec<(Vec<u8>, Vec<u8>)>, ended: bool) -> Asked {
+        let plain = |b: &[u8]| std::str::from_utf8(b).is_ok();
+        if !plain(&line) || !headers.iter().all(|(n, v)| !n.is_empty() && plain(n) && plain(v)) { return Asked::Text(head_text(&line, &headers)) }
+        let string = |b| String::from_utf8(b).unwrap_or_default();
+        Asked::Fields(AskedHead { line: string(line), headers: headers.into_iter().map(|(n, v)| (string(n), string(v))).collect(), ended })
+    }
+}
+
+fn head_text<T: AsRef<[u8]>>(line: &[u8], headers: &[(T, T)]) -> Vec<u8> {
+    let mut head = Vec::with_capacity(512);
+    head.extend_from_slice(line);
+    head.extend_from_slice(b"\r\n");
+    for (name, value) in headers { [name.as_ref(), b": ", value.as_ref(), b"\r\n"].iter().for_each(|part| head.extend_from_slice(part)); }
+    head.extend_from_slice(b"\r\n");
+    head
+}
+
+pub(crate) struct Decoded { pub asked: Asked, pub made: usize, pub chunked: bool }
+
+pub(crate) fn request<T: AsRef<[u8]> + Into<Vec<u8>>>(fields: impl Iterator<Item = (T, T)>, end: bool, version: &[u8]) -> Option<Decoded> {
+    let mut pseudo: [Option<T>; 4] = [const { None }; 4];
+    let (mut headers, mut cookies, mut host, mut length) = (Vec::with_capacity(fields.size_hint().0), Vec::new(), None, None);
     for (name, value) in fields {
-        if refused(name, value) { return None }
-        if let Some(own) = name.strip_prefix(b":") {
+        if refused(name.as_ref(), value.as_ref()) { return None }
+        if let Some(own) = name.as_ref().strip_prefix(b":") {
             let i = [&b"method"[..], b"scheme", b"path", b"authority"].iter().position(|p| *p == own)?;
-            if pseudo[i].replace(value).is_some() || value.is_empty() { return None }
+            if value.as_ref().is_empty() || pseudo[i].replace(value).is_some() { return None }
             continue;
         }
-        match name { b"cookie" => { cookies.push(value); continue } b"host" => host = Some(value), b"content-length" => length = Some(value), _ => {} }
-        lines.push((name, value));
+        match name.as_ref() { b"cookie" => { cookies.push(value); continue } b"host" => host = Some(headers.len()), b"content-length" => length = Some(headers.len()), _ => {} }
+        headers.push((name.into(), value.into()));
     }
     let [Some(method), Some(scheme), Some(path), authority] = pseudo else { return None };
+    let (method, scheme, path) = (method.as_ref(), scheme.as_ref(), path.as_ref());
+    let sent = |at: Option<usize>| at.map(|i| -> &[u8] { &headers[i].1 });
     if !method.iter().all(|&c| c.is_ascii_uppercase() || c == b'_' || c == b'-') { return None }
     let scheme_char = |(i, &c): (usize, &u8)| c.is_ascii_alphabetic() || i > 0 && (c.is_ascii_digit() || b"+-.".contains(&c));
     let valid = scheme.iter().enumerate().all(scheme_char) && path.iter().all(|&c| c > 0x20 && c != 0x7f);
-    let missing = end && length.and_then(|l| std::str::from_utf8(l).ok()?.parse::<u64>().ok()).is_some_and(|n| n > 0);
-    if !valid || missing || host.or(authority).is_none() || authority.zip(host).is_some_and(|(a, h)| a != h) { return None }
-    let mut head = Vec::with_capacity(512);
-    let mut write = |parts: &[&[u8]]| parts.iter().for_each(|part| head.extend_from_slice(part));
-    write(&[method, b" ", path, b" ", version, b"\r\n"]);
-    lines.iter().for_each(|(n, v)| write(&[n, b": ", v, b"\r\n"]));
-    if !cookies.is_empty() { write(&[b"cookie: ", &cookies.join(&b"; "[..]), b"\r\n"]); }
-    if let (Some(a), None) = (authority, host) { write(&[b"host: ", a, b"\r\n"]); }
-    Some((head, length.is_some(), usize::from(!cookies.is_empty()) + usize::from(host.is_none())))
+    let missing = end && sent(length).and_then(|l| std::str::from_utf8(l).ok()?.parse::<u64>().ok()).is_some_and(|n| n > 0);
+    if !valid || missing || host.is_none() && authority.is_none() || authority.as_ref().zip(sent(host)).is_some_and(|(a, h)| a.as_ref() != h) { return None }
+    let (line, sent, chunked) = ([method, b" ", path, b" ", version].concat(), headers.len(), length.is_none() && !end);
+    if !cookies.is_empty() { headers.push((b"cookie".to_vec(), cookies.iter().map(AsRef::as_ref).collect::<Vec<&[u8]>>().join(&b"; "[..]))); }
+    if let (Some(a), None) = (authority, host) { headers.push((b"host".to_vec(), a.into())); }
+    if chunked { headers.push((b"transfer-encoding".to_vec(), b"chunked".to_vec())); }
+    let made = headers.len() - sent;
+    Some(Decoded { asked: Asked::new(line, headers, end), made, chunked })
 }
 
 fn answer_head(head: &[u8]) -> Option<(u16, Vec<(&[u8], &[u8])>)> {
@@ -407,7 +440,7 @@ fn frame(out: &mut Vec<u8>, kind: u8, flags: u8, sid: u32, payload: &[u8]) {
 
 #[derive(Default)]
 struct Open {
-    send: i64, recv: i64, head: Option<(Vec<u8>, bool, usize)>, ended: bool, reading: Option<Reading>,
+    send: i64, recv: i64, head: Option<(Asked, usize)>, ended: bool, reading: Option<Reading>,
     body: Option<UnboundedSender<Vec<u8>>>, taker: Option<UnboundedReceiver<Vec<u8>>>,
     declared: Option<u64>, got: u64, chunked: bool, bad: bool, pending: VecDeque<i64>, queued: i64,
     answer: Option<Vec<u8>>, sent: usize, end: Option<Ended>, closed: bool, taken: Option<watch::Sender<usize>>, untold: usize,
@@ -696,7 +729,8 @@ impl Connection {
         let ended = flags & END_STREAM != 0;
         let head = request(fields.fields(), ended, b"HTTP/2.0");
         let declared = fields.fields().find(|f| f.0 == b"content-length").and_then(|f| std::str::from_utf8(f.1).ok()?.parse().ok());
-        let chunked = head.as_ref().is_some_and(|h| !h.1) && !ended;
+        let chunked = head.as_ref().is_some_and(|h| h.chunked);
+        let head = head.map(|h| (h.asked, h.made));
         let (body, taker) = (!ended).then(tokio::sync::mpsc::unbounded_channel).unzip();
         self.payload += block.len() as u64;
         self.streams.insert(sid, Open { send: self.window, recv: self.preread, at_once: head.is_none(), head, ended, body, taker, declared, chunked, number: self.requests, block: block.len(), chunk: self.chunk, ..Open::default() });
@@ -904,16 +938,12 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
             let Some(s) = c.streams.get_mut(&sid) else { continue };
             if s.bad && !bad { continue }
             let (request, made, taker) = match s.head.take().filter(|_| !bad) {
-                Some((mut head, _, made)) => {
-                    if s.chunked { head.extend_from_slice(b"transfer-encoding: chunked\r\n"); }
-                    head.extend_from_slice(b"\r\n");
-                    (head, made + usize::from(s.chunked), s.taker.take())
-                }
-                None => (b"-\r\n\r\n".to_vec(), 0, None),
+                Some((asked, made)) => (asked, made, s.taker.take()),
+                None => (Asked::refused(), 0, None),
             };
             let (tx, config, addrs, number) = (tx.clone(), config.clone(), addrs.clone(), s.exchange);
             let told = tx.clone();
-            let origin = Origin { connected: c.started, number: s.number, made, length: s.block, reading: Some(Box::new(move |r, timeout, chunk, at_once| { let _ = told.send((sid, number, Told::Reading(r, timeout, chunk, at_once))); Some(Box::new(move || { let _ = told.send((sid, number, Told::Widen)); }) as Box<dyn FnOnce()>) })), held: s.held.clone(), refuse: None, expired: None };
+            let origin = Origin { connected: c.started, number: s.number, made, length: s.block, reading: Some(Box::new(move |r, timeout, chunk, at_once| { let _ = told.send((sid, number, Told::Reading(r, timeout, chunk, at_once))); Some(Box::new(move || { let _ = told.send((sid, number, Told::Widen)); }) as Box<dyn FnOnce()>) })), held: s.held.clone(), refuse: None, expired: None, fields: None };
             let (taken, sent) = watch::channel(0);
             s.taken = Some(taken);
             let taken = tx.clone();
@@ -1299,18 +1329,22 @@ impl Reply {
     }
 }
 
-pub(crate) async fn exchange(config: Arc<Config>, request: (Vec<u8>, Encode), body: (Option<UnboundedReceiver<Vec<u8>>>, impl Fn()), addrs: Addrs, origin: Origin, tell: impl Fn(Part), sent: watch::Receiver<usize>) {
+pub(crate) async fn exchange(config: Arc<Config>, request: (Asked, Encode), body: (Option<UnboundedReceiver<Vec<u8>>>, impl Fn()), addrs: Addrs, origin: Origin, tell: impl Fn(Part), sent: watch::Receiver<usize>) {
     exchanging(config, request, body, addrs, origin, tell, sent).await;
 }
 
-async fn exchanging(config: Arc<Config>, (request, encode): (Vec<u8>, Encode), (body, taken): (Option<UnboundedReceiver<Vec<u8>>>, impl Fn()), (listen, local, peer, ssl): Addrs, origin: Origin, tell: impl Fn(Part), mut sent: watch::Receiver<usize>) {
+async fn exchanging(config: Arc<Config>, (request, encode): (Asked, Encode), (body, taken): (Option<UnboundedReceiver<Vec<u8>>>, impl Fn()), (listen, local, peer, ssl): Addrs, mut origin: Origin, tell: impl Fn(Part), mut sent: watch::Receiver<usize>) {
     let ((ours, end), (reads, reader)) = (tokio::io::duplex(WAITING + 16384), watch::channel(()));
     let theirs = Stream::Pipe(Pipe { end, reader: Some(Box::new(reader)), failed: None });
+    let (text, bodiless) = match request {
+        Asked::Text(text) => { let head = text.starts_with(b"HEAD "); (Some(text), head) }
+        Asked::Fields(fields) => { let head = fields.line.starts_with("HEAD "); origin.fields = Some(fields); (None, head) }
+    };
     let connection = Box::pin(crate::http::connection(&config, theirs, (listen, local, peer, ssl), Busy::new(), Some(Box::new(origin)), Vec::new()));
-    let (mut reply, mut part, mut told) = (Reply { buf: buffer(), bodiless: request.starts_with(b"HEAD "), comes: None, encode }, Part::default(), 0);
+    let (mut reply, mut part, mut told) = (Reply { buf: buffer(), bodiless, comes: None, encode }, Part::default(), 0);
     let (mut ours, mut to) = tokio::io::split(ours);
     let passes = async move {
-        let _ = to.write_all(&request).await;
+        if let Some(text) = text { let _ = to.write_all(&text).await; }
         let mut body = body;
         while let Some(part) = match body.as_mut() { Some(b) => b.recv().await, None => None } {
             if to.write_all(&part).await.is_err() { return }
@@ -1470,10 +1504,17 @@ mod tests {
     fn requests() {
         let request = |list: &[(&str, &str)], end| request(list.iter().map(|(n, v)| (n.as_bytes(), v.as_bytes())), end, b"HTTP/2.0");
         let base = [(":method", "GET"), (":scheme", "http"), (":path", "/a?b"), (":authority", "h")];
-        let (head, length, made) = request(&[&base[..], &[("cookie", "a=b"), ("x-a", "1"), ("cookie", "c=d")]].concat(), true).unwrap();
-        assert_eq!((String::from_utf8(head).unwrap().as_str(), length, made), ("GET /a?b HTTP/2.0\r\nx-a: 1\r\ncookie: a=b; c=d\r\nhost: h\r\n", false, 2));
-        assert_eq!(request(&[&base[..], &[("host", "h")]].concat(), true).unwrap().2, 0);
-        assert!(request(&[&base[..], &[("host", "h"), ("content-length", "1")]].concat(), false).unwrap().1);
+        let text = |d: &Decoded| match &d.asked { Asked::Fields(f) => String::from_utf8(f.text()).unwrap(), Asked::Text(_) => panic!("text") };
+        let cookies = [&base[..], &[("cookie", "a=b"), ("x-a", "1"), ("cookie", "c=d")]].concat();
+        let d = request(&cookies, true).unwrap();
+        assert_eq!((text(&d).as_str(), d.chunked, d.made), ("GET /a?b HTTP/2.0\r\nx-a: 1\r\ncookie: a=b; c=d\r\nhost: h\r\n\r\n", false, 2));
+        let d = request(&cookies, false).unwrap();
+        assert_eq!((text(&d).as_str(), d.chunked, d.made), ("GET /a?b HTTP/2.0\r\nx-a: 1\r\ncookie: a=b; c=d\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n", true, 3));
+        assert!(matches!(request(&[&base[..], &[("", "1")]].concat(), true).unwrap().asked, Asked::Text(t) if t == b"GET /a?b HTTP/2.0\r\n: 1\r\nhost: h\r\n\r\n"));
+        let raw = [(&b":method"[..], &b"GET"[..]), (b":scheme", b"http"), (b":path", b"/"), (b"host", b"h"), (b"x-a", b"\xff")];
+        assert!(matches!(super::request(raw.into_iter(), true, b"HTTP/2.0").unwrap().asked, Asked::Text(t) if t == b"GET / HTTP/2.0\r\nhost: h\r\nx-a: \xff\r\n\r\n"));
+        assert_eq!(request(&[&base[..], &[("host", "h")]].concat(), true).unwrap().made, 0);
+        assert!(request(&[&base[..], &[("host", "h"), ("content-length", "1")]].concat(), false).is_some_and(|d| !d.chunked));
         assert!(request(&[&base[..], &[("content-length", "1")]].concat(), true).is_none());
         assert!(request(&[&base[..], &[("host", "other")]].concat(), true).is_none());
         assert!(request(&[&base[..], &[("X-A", "1")]].concat(), true).is_none());

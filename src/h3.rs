@@ -704,25 +704,17 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
     let ended = fields.is_empty() || frames.idle() && finished(&mut recv, &mut frames.buf).await;
     let first = first_refusal(&fields, number_of * size, session.headers);
     let large = over || first == Some(Broken::Large);
-    let head = if large || first.is_some() || fields.is_empty() { None } else { crate::h2::request(fields.iter().map(|(n, v)| (&n[..], &v[..])), ended, b"HTTP/3.0") };
-    let (request, made, chunked) = match head {
-        Some((mut head, length, made)) => {
-            let chunked = !length && !ended;
-            if chunked { head.extend_from_slice(b"transfer-encoding: chunked\r\n"); }
-            head.extend_from_slice(b"\r\n");
-            (head, made + usize::from(chunked), chunked)
-        }
-        None => (b"-\r\n\r\n".to_vec(), 0, false),
-    };
-    let (body, taker) = if ended { (None, None) } else { let (tx, rx) = mpsc::unbounded_channel(); (Some(tx), Some(rx)) };
     let declared: Option<u64> = fields.iter().find(|f| f.0 == b"content-length").and_then(|f| std::str::from_utf8(&f.1).ok()?.parse().ok());
+    let head = if large || first.is_some() || fields.is_empty() { None } else { crate::h2::request(fields.into_iter(), ended, b"HTTP/3.0") };
+    let (request, made, chunked) = head.map_or_else(|| (crate::h2::Asked::refused(), 0, false), |h| (h.asked, h.made, h.chunked));
+    let (body, taker) = if ended { (None, None) } else { let (tx, rx) = mpsc::unbounded_channel(); (Some(tx), Some(rx)) };
     let (timing, told) = (Rc::new(Cell::new(None)), Rc::new(Notify::new()));
     let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let tell = |timing: &Rc<Cell<Option<std::time::Duration>>>, told: &Rc<Notify>| {
         let (timing, told) = (timing.clone(), told.clone());
         Box::new(move |r, timeout, _, _| { if r != crate::http::Reading::Discarded { timing.set(Some(timeout)); told.notify_one(); } None }) as Box<dyn FnOnce(crate::http::Reading, std::time::Duration, usize, bool) -> Option<Box<dyn FnOnce()>>>
     };
-    let origin = |made, refuse| Origin { connected, number, made, length: block.len(), reading: Some(tell(&timing, &told)), held: Default::default(), refuse, expired: Some(expired.clone()) };
+    let origin = |made, refuse| Origin { connected, number, made, length: block.len(), reading: Some(tell(&timing, &told)), held: Default::default(), refuse, expired: Some(expired.clone()), fields: None };
     let (tx, mut rx) = mpsc::unbounded_channel::<Part>();
     let (taken, sent) = watch::channel(0);
     let (reset, cancelled) = tokio::sync::oneshot::channel::<u32>();
@@ -740,7 +732,7 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
             Ok(()) = bad => {
                 if writing_started.get() { return drop(tx.send(Part { ended: Some(Ended::Cut), ..Part::default() })) }
                 drop(tx);
-                crate::h2::exchange(config, (b"-\r\n\r\n".to_vec(), encode), (None, || {}), addrs, origin(0, None), again, sent).await;
+                crate::h2::exchange(config, (crate::h2::Asked::refused(), encode), (None, || {}), addrs, origin(0, None), again, sent).await;
             }
             () = first => {}
         }
@@ -1451,19 +1443,19 @@ mod tests {
         let config = Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &dir).unwrap());
         let at: SocketAddr = "127.0.0.1:1".parse().unwrap();
         let addrs: crate::h2::Addrs = (at, at, (at, 1), None);
-        let origin = || Origin { connected: Instant::now(), number: 1, made: 0, length: 0, reading: None, held: Default::default(), refuse: None, expired: None };
+        let origin = || Origin { connected: Instant::now(), number: 1, made: 0, length: 0, reading: None, held: Default::default(), refuse: None, expired: None, fields: None };
         let head = b"PUT /x HTTP/3.0\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
         crate::stream::block_on(async {
             let (_taken, sent) = watch::channel(0);
             let (body, taker) = mpsc::unbounded_channel();
             let _ = body.send(b"0\r\n\r\n".to_vec());
             drop(body);
-            crate::h2::exchange(config.clone(), (head.clone(), encode), (Some(taker), || {}), addrs.clone(), origin(), |_| {}, sent).await;
+            crate::h2::exchange(config.clone(), (crate::h2::Asked::Text(head.clone()), encode), (Some(taker), || {}), addrs.clone(), origin(), |_| {}, sent).await;
             let (taken, sent) = watch::channel(0);
             let (body, taker) = mpsc::unbounded_channel::<Vec<u8>>();
             let reset = async { tokio::time::sleep(std::time::Duration::from_millis(200)).await; drop((taken, body)) };
             let started = Instant::now();
-            tokio::join!(crate::h2::exchange(config, (head, encode), (Some(taker), || {}), addrs, origin(), |_| {}, sent), reset);
+            tokio::join!(crate::h2::exchange(config, (crate::h2::Asked::Text(head), encode), (Some(taker), || {}), addrs, origin(), |_| {}, sent), reset);
             assert!(started.elapsed() < std::time::Duration::from_secs(5));
         });
         let logged = std::fs::read_to_string(&log).unwrap();
