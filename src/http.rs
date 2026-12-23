@@ -40,6 +40,7 @@ use crate::spool::{Spool, open_new};
 use crate::stream::{Flush, Pipe, Stream, Writing, at_once, buffer, read_into, read_more, read_until, recycle, unless_closed, within, write_all};
 
 pub const NAME: &str = concat!("twinx/", env!("CARGO_PKG_VERSION"));
+const SERVER_LINE: &str = concat!("Server: twinx/", env!("CARGO_PKG_VERSION"), "\r\n");
 
 const REASONS: &[(u16, &str)] = &[
     (200, "OK"), (201, "Created"), (202, "Accepted"), (204, "No Content"), (206, "Partial Content"),
@@ -616,7 +617,7 @@ fn status_line(answer: &[u8]) -> &[u8] {
 }
 
 fn usual(line: &[u8], status: u16) -> bool {
-    line.strip_prefix(decimal(&mut [0; 20], status.into()).as_bytes()).and_then(|l| l.strip_prefix(b" ")) == Some(reason(status).as_bytes())
+    line.strip_prefix(digits(&mut [0; 20], status.into())).and_then(|l| l.strip_prefix(b" ")) == Some(reason(status).as_bytes())
 }
 
 type Tries = (String, String, Vec<[Option<u128>; 3]>, Vec<[u64; 3]>);
@@ -3619,9 +3620,11 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     let copy = |resp: &Response| Response { status: resp.status, ctype: resp.ctype.clone(), headers: resp.headers.clone(), upstream: resp.upstream.clone(), upstream_addr: resp.upstream_addr.clone(), upstream_status: resp.upstream_status.clone(), upstream_time: resp.upstream_time.clone(), upstream_bytes: resp.upstream_bytes.clone(), proxy_host: resp.proxy_host.clone(), ..Response::default() };
     resp.content_ranges = resp.headers.iter().filter(|h| h.0.eq_ignore_ascii_case("content-range")).count() as u32;
     add_headers(level, r, &mut resp, added, true);
-    let (cookie, logs) = crate::userid::headers(&level.userid, r);
-    logs.iter().for_each(|(severity, msg)| log_at(level, r, severity, msg, ""));
-    resp.headers.extend(cookie.into_iter().map(field));
+    if level.userid.enable >= crate::userid::Enable::V1 {
+        let (cookie, logs) = crate::userid::headers(&level.userid, r);
+        logs.iter().for_each(|(severity, msg)| log_at(level, r, severity, msg, ""));
+        resp.headers.extend(cookie.into_iter().map(field));
+    }
     if let Some(m) = subbing.take() { sub_filter(level, r, &mut resp, m, streamed_sub); }
     if adding { Box::pin(addition(server, level, r, &mut resp)).await; }
     if including { Box::pin(ssi(server, level, r, &mut resp)).await; }
@@ -3687,24 +3690,24 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         let handing = stream.handing().filter(|_| line.is_none_or(|l| l.get(3).is_none_or(|&c| c == b' ') && !l.contains(&b'\n')));
         let mut fields = handing.is_some().then(|| crate::h2::Answered::new(status));
         match line {
-            Some(line) => [b"HTTP/1.1 ", line, b"\r\n"].iter().for_each(|p| out.extend_from_slice(p)),
-            None => [b"HTTP/1.1 ", decimal(&mut [0; 20], status as u64).as_bytes(), b" ", reason(status).as_bytes(), b"\r\n"].iter().for_each(|p| out.extend_from_slice(p)),
+            Some(line) => { out.extend_from_slice(b"HTTP/1.1 "); out.extend_from_slice(line); out.extend_from_slice(b"\r\n"); }
+            None if status == 200 => out.extend_from_slice(b"HTTP/1.1 200 OK\r\n"),
+            None => [b"HTTP/1.1 ", digits(&mut [0; 20], status as u64), b" ", reason(status).as_bytes(), b"\r\n"].iter().for_each(|p| out.extend_from_slice(p)),
         }
-        let mut add = |name: &str, value: &[&str]| match &mut fields {
-            Some(f) => f.add(name, value),
-            None => [name, ": "].iter().chain(value).chain(&["\r\n"]).for_each(|p| out.extend_from_slice(p.as_bytes())),
+        let mut to = HeadLines { out: &mut out, fields: &mut fields };
+        let (server, date) = if !resp.proxied || level.proxy_pass_header.is_empty() { (true, true) } else {
+            let passes = |name: &str| level.proxy_pass_header.iter().any(|p| p == name);
+            (!passes("server"), !passes("date"))
         };
-        let server = if level.server_tokens { NAME } else { "twinx" };
-        let passes = |name: &str| resp.proxied && level.proxy_pass_header.iter().any(|p| p == name);
-        if !passes("server") { add("Server", &[server]); }
-        if !passes("date") { crate::clock::date(|date| add("Date", &[date])); }
-        if let Some(ctype) = &resp.ctype { add("Content-Type", &[ctype]); }
-        if chunked { add("Transfer-Encoding", &["chunked"]); }
-        if let Some(n) = length.filter(|_| (!chunked || h2) && (![204, 304].contains(&status) || resp.told.is_some() && (status == 304 || !multiplexed(&r.line))) && !upgraded) { add("Content-Length", &[decimal(&mut [0; 20], n as u64)]); }
-        add("Connection", &[if upgraded || status == 101 { "upgrade" } else if keepalive { "keep-alive" } else { "close" }]);
-        if let Some(t) = level.keepalive_header.filter(|_| keepalive) { add("Keep-Alive", &["timeout=", decimal(&mut [0; 20], t)]); }
-        if resp.vary && level.gzip_vary { add("Vary", &["Accept-Encoding"]); }
-        resp.headers.iter().for_each(|(n, v)| add(n, &[v]));
+        if server { to.ready("Server".len(), if level.server_tokens { SERVER_LINE } else { "Server: twinx\r\n" }); }
+        if date { crate::clock::date_line(|line| to.ready("Date".len(), line)); }
+        if let Some(ctype) = &resp.ctype { to.add("Content-Type", ctype.as_bytes()); }
+        if chunked { to.ready("Transfer-Encoding".len(), "Transfer-Encoding: chunked\r\n"); }
+        if let Some(n) = length.filter(|_| (!chunked || h2) && (![204, 304].contains(&status) || resp.told.is_some() && (status == 304 || !multiplexed(&r.line))) && !upgraded) { to.add("Content-Length", digits(&mut [0; 20], n as u64)); }
+        to.ready("Connection".len(), if upgraded || status == 101 { "Connection: upgrade\r\n" } else if keepalive { "Connection: keep-alive\r\n" } else { "Connection: close\r\n" });
+        if let Some(t) = level.keepalive_header.filter(|_| keepalive) { to.add("Keep-Alive", format!("timeout={t}").as_bytes()); }
+        if resp.vary && level.gzip_vary { to.ready("Vary".len(), "Vary: Accept-Encoding\r\n"); }
+        resp.headers.iter().for_each(|(n, v)| to.add(n, v.as_bytes()));
         match (fields, handing) {
             (Some(f), Some(Some(handing))) if f.sound() && crate::vars::plain(&out) => {
                 let length = out.len() + f.length();
@@ -3808,7 +3811,31 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     kept.then_some(level.keepalive_timeout)
 }
 
-fn decimal(space: &mut [u8; 20], mut n: u64) -> &str {
+struct HeadLines<'a> { out: &'a mut Vec<u8>, fields: &'a mut Option<crate::h2::Answered> }
+
+impl HeadLines<'_> {
+    fn add(&mut self, name: &str, value: &[u8]) {
+        if let Some(fields) = &mut self.fields { return fields.add(name, value) }
+        self.out.reserve(name.len() + value.len() + 4);
+        self.out.extend_from_slice(name.as_bytes());
+        self.out.extend_from_slice(b": ");
+        self.out.extend_from_slice(value);
+        self.out.extend_from_slice(b"\r\n");
+    }
+
+    fn ready(&mut self, named: usize, line: &str) {
+        match &mut self.fields {
+            Some(fields) => fields.add(&line[..named], &line.as_bytes()[named + 2..line.len() - 2]),
+            None => self.out.extend_from_slice(line.as_bytes()),
+        }
+    }
+}
+
+fn decimal(space: &mut [u8; 20], n: u64) -> &str {
+    std::str::from_utf8(digits(space, n)).unwrap_or_default()
+}
+
+fn digits(space: &mut [u8; 20], mut n: u64) -> &[u8] {
     let mut at = space.len();
     loop {
         at -= 1;
@@ -3816,7 +3843,7 @@ fn decimal(space: &mut [u8; 20], mut n: u64) -> &str {
         n /= 10;
         if n == 0 { break }
     }
-    std::str::from_utf8(&space[at..]).unwrap_or_default()
+    &space[at..]
 }
 
 async fn tunnel(client: &mut Stream, mut up: Stream, ahead: &[u8], [read, send_up, send]: [Option<Duration>; 3]) -> (usize, bool, [u64; 2]) {
@@ -3905,8 +3932,9 @@ fn precondition_fails(r: &Request, resp: &Response) -> bool {
 
 fn range(r: &Request, level: &Level, resp: &mut Response) {
     let ok = resp.status == 200 && resp.ranges && resp.cut.is_none() && !resp.unknown_length && !http09(r.line.as_bytes()) && !resp.http09;
-    if ok && level.max_ranges == Some(0) { resp.headers.retain(|h| !h.0.eq_ignore_ascii_case("accept-ranges")); return; }
-    let Some((len, asked)) = ranges_asked(r, resp).filter(|_| ok) else { return };
+    if !ok { return }
+    if level.max_ranges == Some(0) { resp.headers.retain(|h| !h.0.eq_ignore_ascii_case("accept-ranges")); return; }
+    let Some((len, asked)) = ranges_asked(r, resp) else { return };
     let ranges = match asked {
         Ok(Some(ranges)) if !(resp.single_range && ranges.len() > 1) && level.max_ranges.is_none_or(|max| ranges.len() <= max) => ranges,
         Ok(_) => return,
@@ -4401,8 +4429,30 @@ async fn send_watched<const N: usize>(stream: &mut Stream, parts: &[&[u8]; N], p
     tokio::select! { biased; sent = send_from(&mut to, parts, pace.sent - start, pace, time) => sent, () = watched.gone() => false }
 }
 
+fn poll_parts<const N: usize>(stream: &mut Stream, cx: &mut std::task::Context, parts: &[&[u8]; N]) -> Poll<std::io::Result<usize>> {
+    let (mut used, mut bufs) = (0, [std::io::IoSlice::new(&[]); N]);
+    for p in parts.iter().filter(|p| !p.is_empty()) {
+        bufs[used] = std::io::IoSlice::new(p);
+        used += 1;
+    }
+    std::pin::Pin::new(stream).poll_write_vectored(cx, &bufs[..used])
+}
+
 async fn send_now<const N: usize>(stream: &mut Stream, parts: &[&[u8]; N], pace: &mut Pace) -> Option<bool> {
     let start = pace.sent;
+    if pace.rate == 0 && !stream.needs_flush() {
+        let total: usize = parts.iter().map(|p| p.len()).sum();
+        let first = std::future::poll_fn(|cx| Poll::Ready(if total == 0 { Poll::Pending } else { poll_parts(stream, cx, parts) })).await;
+        match first {
+            Poll::Ready(Ok(0)) => return Some(false),
+            Poll::Ready(Ok(n)) => {
+                pace.sent += n;
+                if n == total { return Some(true) }
+            }
+            Poll::Ready(Err(e)) if e.kind() != std::io::ErrorKind::Interrupted => return Some(false),
+            _ => {}
+        }
+    }
     loop {
         let sent = at_once(std::pin::pin!(send_from(stream, parts, pace.sent - start, pace, None))).await;
         if sent.is_some() || tokio::task::coop::has_budget_remaining() { return sent }
@@ -11726,6 +11776,40 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         not_modified(&request("GET / HTTP/1.0\nIf-None-Match: *\n\n").1, &level, &mut resp);
         assert_eq!((resp.ctype, resp.body.len(), resp.headers.len()), (None, 0, 2));
         assert!(etag_match("*", None, true) && etag_match("*", None, false) && !etag_match("\"x\"", None, false));
+    }
+
+    #[test]
+    fn a_ready_line_is_the_header_added_in_parts() {
+        let text = |handed: bool, ready: bool| {
+            let (mut out, mut fields) = (Vec::new(), handed.then(|| crate::h2::Answered::new(200)));
+            let mut to = HeadLines { out: &mut out, fields: &mut fields };
+            if ready {
+                to.ready("Server".len(), SERVER_LINE);
+                to.ready("Vary".len(), "Vary: Accept-Encoding\r\n");
+            } else {
+                to.add("Server", NAME.as_bytes());
+                to.add("Vary", b"Accept-Encoding");
+            }
+            match fields { Some(f) => f.text(&mut out), None => out.extend_from_slice(b"\r\n") }
+            String::from_utf8(out).unwrap()
+        };
+        let want = format!("Server: {NAME}\r\nVary: Accept-Encoding\r\n\r\n");
+        for (handed, ready) in [(false, false), (false, true), (true, false), (true, true)] { assert_eq!(text(handed, ready), want); }
+    }
+
+    #[test]
+    fn sends_now_what_fits_and_nothing_when_nothing_is_there() {
+        block_on(async {
+            let (mut s, mut client) = pair().await;
+            let mut pace = Pace::new(0, 0, 0);
+            assert_eq!(send_now(&mut s, &[b"", b"ab", b"", b"cd"], &mut pace).await, Some(true));
+            assert_eq!((send_now(&mut s, &[b"", b""], &mut pace).await, pace.sent), (Some(true), 4));
+            let mut got = [0; 4];
+            client.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"abcd");
+            assert_eq!(send_now(&mut s, &[b"x", &vec![b'x'; 1 << 24]], &mut pace).await, None);
+            assert!((5..1 << 24).contains(&pace.sent));
+        });
     }
 
     #[test]

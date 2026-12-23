@@ -499,11 +499,11 @@ impl Answered {
         Answered { status, block: Block::spare() }
     }
 
-    pub(crate) fn add(&mut self, name: &str, value: &[&str]) {
+    pub(crate) fn add(&mut self, name: &str, value: &[u8]) {
         let Block { bytes, ends } = &mut self.block;
         bytes.extend_from_slice(name.as_bytes());
         let named = bytes.len();
-        value.iter().for_each(|v| bytes.extend_from_slice(v.as_bytes()));
+        bytes.extend_from_slice(value);
         ends.push((named, bytes.len()));
     }
 
@@ -3065,7 +3065,7 @@ mod tests {
             let (mut ours, end) = tokio::io::duplex(8);
             let (reads, gone, to) = crate::stream::link();
             let mut head = Answered::new(200);
-            head.add("X-A", &["b", "c"]);
+            head.add("X-A", b"bc");
             let mut text = Vec::new();
             head.text(&mut text);
             assert_eq!((text.as_slice(), head.length()), (&b"X-A: bc\r\n\r\n"[..], text.len()));

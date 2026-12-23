@@ -124,10 +124,14 @@ impl<F: Future> Future for Ticking<F> {
 }
 
 pub fn date(give: impl FnOnce(&str)) {
+    date_line(|line| give(&line["Date: ".len()..line.len() - 2]))
+}
+
+pub fn date_line(give: impl FnOnce(&str)) {
     thread_local! { static DATE: RefCell<(i64, String)> = const { RefCell::new((i64::MIN, String::new())) } }
     let now = seconds();
     DATE.with_borrow_mut(|(at, date)| {
-        if *at != now { (*at, *date) = (now, crate::expires::http_date(now)); }
+        if *at != now { (*at, *date) = (now, format!("Date: {}\r\n", crate::expires::http_date(now))); }
         give(date);
     })
 }
