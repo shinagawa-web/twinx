@@ -2901,7 +2901,7 @@ impl Seen {
         Seen { addrs, statuses, last: 0, times, bytes, start: crate::clock::tick_instant() }
     }
 
-    fn begin(&mut self, addr: impl std::fmt::Display) {
+    fn begin(&mut self, addr: &str) {
         self.start = crate::clock::tick_instant();
         listed(&mut self.addrs, addr);
         listed(&mut self.statuses, "-");
@@ -3278,11 +3278,11 @@ async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
         let Some(i) = up.choose(&mut tried, &mut hashed).filter(|_| tries > 0) else {
             if tries > 0 || !tried.contains(&true) {
                 log_at(level, r, "error", "no live upstreams while connecting to upstream", &format!("memcached://{}", if up.name.is_empty() { &m.host } else { &up.name }));
-                if !up.name.is_empty() { seen.begin(up.name.clone()); seen.end(Some(502)); }
+                if !up.name.is_empty() { seen.begin(&up.name); seen.end(Some(502)); }
             }
             return seen.on(special(if timed && tries == 0 { 504 } else { 502 }))
         };
-        seen.begin(up.peers[i].addr.to_string());
+        seen.begin(&up.peers[i].addr.to_string());
         let (addr, _held) = (up.peers[i].addr.clone(), up.held(i));
         let url = format!("memcached://{}", addr.with_uri(""));
         tries -= 1;
