@@ -8,12 +8,19 @@ with all of them for each scenario. Each cell holds nginx / twinx: from the same
 measured twinx alone, nginx's from --nginx (perf/lib/keep.py). Results recorded with the
 twinx before beside them have it too; it is left out. With --limit, whole tables are left out,
 the folded ones first, until the summary has no more characters than that, and it names them.
+
+Where the run measured another twinx too, the base, what changed from it comes before the
+comparison with nginx, and is left out last. A difference is a change only when it is larger than
+the largest one of --noise (perf/lib/noise.py), by default noise.json in perf/results/<arch>/.
 """
 
 import argparse
 import json
+from pathlib import Path
 
 NAMES = ("nginx", "twinx")
+PAIR = ("base", "twinx")
+RESULTS = Path(__file__).resolve().parent.parent / "results"
 P99_NOTE = ("p99 uncorrected is of the requests as they were timed; corrected is after wrk added, for each slow answer, "
             "the requests its connection would have sent while it waited (coordinated omission).")
 MEASURES = (("rps", "requests per second", 0, True), ("p50_ms", "p50 ms", 2, False), ("p99", "p99 ms", 2, False),
@@ -77,17 +84,21 @@ def change(s, name, than, key="cpu_ms_per_1k_requests"):
     return f"{(a / b - 1) * 100:+.0f}%" if a is not None and b else "–"
 
 
-def is_corrected(s):
+def median(s, name):
+    return s["servers"].get(name, {}).get("median", {})
+
+
+def is_corrected(s, names=NAMES):
     """Whether only wrk's corrected p99 is there for both servers."""
     return (s.get("tool", "wrk") == "wrk" and s["kind"] != "first"
-            and any(s["servers"][n]["median"].get("p99_uncorrected_ms") is None for n in NAMES))
+            and any(median(s, n).get("p99_uncorrected_ms") is None for n in names))
 
 
-def values(s, key):
+def values(s, key, names=NAMES, corrected=False):
     """A measure of both servers. A server that answered nothing has no latency."""
     if key == "p99":
-        key = "p99_ms" if is_corrected(s) or s.get("tool", "wrk") != "wrk" or s["kind"] == "first" else "p99_uncorrected_ms"
-    medians = [s["servers"][n]["median"] for n in NAMES]
+        key = "p99_ms" if corrected or is_corrected(s, names) or s.get("tool", "wrk") != "wrk" or s["kind"] == "first" else "p99_uncorrected_ms"
+    medians = [median(s, n) for n in names]
     return [None if key.startswith("p") and key.endswith("_ms") and m.get("rps") == 0 else m.get(key) for m in medians]
 
 
@@ -97,8 +108,60 @@ def ratio(s, key):
     return round(b / a, 2) if a and b is not None else None
 
 
-def has_errors(s):
-    return any(error_count(s["servers"][n])[0] or s["servers"][n]["median"].get("died") for n in NAMES)
+def difference(before, after):
+    """How much more after is than before, in percent, as it is shown."""
+    return round((after / before - 1) * 100, 1) + 0.0 if before and after is not None else None
+
+
+def cpu_model(results, s):
+    """The CPU model a scenario was measured on: each group has a runner of its own."""
+    machines = results.get("machines") or {}
+    return (machines.get(s.get("group")) or machines.get("scenarios") or results["machine"])["cpu"]
+
+
+def largest_noise(results, s, key, noise):
+    """The largest difference of a scenario's measure without a change of twinx, if it is known for this run."""
+    known = noise["scenarios"].get(s["name"]) if noise else None
+    if not known or not s.get("definition") or known["definition"] != s["definition"] or noise["cpu"] != cpu_model(results, s):
+        return None
+    if key == "p99" and known["p99_corrected"] != is_corrected(s, PAIR):
+        return None
+    return known["measures"][key]["largest"]
+
+
+def verdict(results, s, key, more_is_better, noise):
+    found, largest = difference(*values(s, key, PAIR)), largest_noise(results, s, key, noise)
+    if found is None or largest is None:
+        return "not known"
+    if abs(found) <= largest:
+        return "no change"
+    return "better" if (found > 0) == more_is_better else "worse"
+
+
+def base_cell(results, s, key, digits, more_is_better, noise):
+    a, b = values(s, key, PAIR)
+    if a is None and b is None:
+        return "–"
+    found, largest = difference(a, b), largest_noise(results, s, key, noise)
+    text = f"{fmt(a, digits)} → {fmt(b, digits)}" + (f" ({found:+.1f} %)" if found is not None else "")
+    judged = verdict(results, s, key, more_is_better, noise)
+    if judged in ("better", "worse"):
+        text = f"**{text} {judged}**"
+    return (text + (f" ±{largest:.1f} %" if largest is not None else " ±?" if found is not None else "")
+            + (" †" if key == "p99" and is_corrected(s, PAIR) else ""))
+
+
+def base_counts(results, noise):
+    verdicts = ("better", "no change", "worse", "not known")
+    rows = []
+    for key, label, _, more_is_better in MEASURES:
+        found = [verdict(results, s, key, more_is_better, noise) for s in results["scenarios"]]
+        rows.append([label] + [str(found.count(v)) for v in verdicts])
+    return ["Measure", *verdicts], rows
+
+
+def has_errors(s, names=NAMES):
+    return any(error_count(s["servers"][n])[0] or median(s, n).get("died") for n in names if n in s["servers"])
 
 
 def cell(s, key, digits):
@@ -110,8 +173,8 @@ def cell(s, key, digits):
             + (" †" if key == "p99" and is_corrected(s) else ""))
 
 
-def named(s):
-    return s["name"] + (" ⚠" if has_errors(s) else "")
+def named(s, names=NAMES):
+    return s["name"] + (" ⚠" if has_errors(s, names) else "")
 
 
 def counts(scenarios):
@@ -141,8 +204,9 @@ def table(header, rows):
     return "".join("| " + " | ".join(r) + " |\n" for r in lines) + "\n"
 
 
-def fit(parts, limit):
-    """The parts, of (title, text, folded), in one text, without as many as it takes to be within limit."""
+def fit(parts, limit, last=()):
+    """The parts, of (title, text, folded), in one text, without as many as it takes to be within limit.
+    Those with a title in last are left out after all the others."""
     left_out = []
 
     def text():
@@ -154,12 +218,13 @@ def fit(parts, limit):
 
     removable = ([title for title, _, folded in reversed(parts) if folded]
                  + [title for title, _, folded in reversed(parts) if title and not folded])
+    removable.sort(key=lambda title: title in last)
     while limit and len(text()) > limit and removable:
         left_out.append(removable.pop(0))
     return text()
 
 
-def main(path, kept_path=None, limit=None):
+def main(path, kept_path=None, limit=None, noise_path=None):
     now = json.load(open(path))
     kept = json.load(open(kept_path)) if kept_path else {"scenarios": {}}
     taken = 0
@@ -171,6 +236,8 @@ def main(path, kept_path=None, limit=None):
             s["servers"] = {"nginx": k["nginx"], **s["servers"]}
             taken += 1
     labels = now.get("labels", {})
+    has_base = any("base" in s["servers"] for s in now["scenarios"])
+    measured = ("nginx", "base", "twinx") if has_base else NAMES
     order = " / ".join(labels.get(n, n) for n in NAMES)
     m = now["machine"]
     load = [s for s in now["scenarios"] if s["kind"] == "load"]
@@ -195,15 +262,15 @@ def main(path, kept_path=None, limit=None):
         f"Each cell is {order}"
         + (f"; in {taken} of the {len(now['scenarios'])} scenarios, nginx's are those kept from {kept['tag']} "
            f"({kept['date']}), on another runner" if taken else "") + ".\n")
-    failed = [(s["name"], labels.get(n, n), e) for s in now["scenarios"] for n in NAMES
-              for e in s["servers"][n]["median"].get("errors", [])]
+    failed = [(s["name"], labels.get(n, n), e) for s in now["scenarios"] for n in measured
+              for e in median(s, n).get("errors", [])]
     trouble = [f"{n}: {len(now['panics'][n])} panics, {now['restarts'][n]} restarts"
-               for n in NAMES if now["panics"][n] or now["restarts"][n]]
+               for n in measured if now["panics"].get(n) or now["restarts"].get(n)]
     put(("Trouble: " + "; ".join(trouble)) if trouble else "No panics, no restarts.")
     put()
 
     missing = [(s["name"], labels.get(n, n), s["servers"][n]["not_measured"])
-               for s in now["scenarios"] for n in NAMES if "not_measured" in s["servers"][n]]
+               for s in now["scenarios"] for n in measured if "not_measured" in s["servers"].get(n, {})]
     if failed:
         part("Rounds that gave no result")
         put_table(["Scenario", "server", "why"], [[a, b, " ".join(e.split()).replace("|", "\\|")] for a, b, e in failed])
@@ -222,6 +289,32 @@ def main(path, kept_path=None, limit=None):
         put_table(["Scenario", "errors"], [[s["name"], errors(s)] for s in wrong])
     else:
         put("No errors in any scenario.\n")
+
+    last = []
+    if has_base:
+        noise_path = noise_path or RESULTS / m["arch"] / "noise.json"
+        noise = json.load(open(noise_path)) if Path(noise_path).exists() else None
+        base, twinx = labels.get("base", "base"), labels.get("twinx", "twinx")
+        part(f"Change from the base, {base} → {twinx}")
+        last.append(parts[-1][0])
+        put(f"In how many of the scenarios {twinx} is better or worse than {base}. A difference is a change only when it is "
+            "larger than the largest one seen between two measurements of the same version in the scenario (±), and not known "
+            "where that, or the measure itself, is not there. "
+            + (f"The noise is from {noise['runs']} runs of {noise['version']} on {noise['cpu']}; it is not known for another "
+               "CPU model or a scenario changed since." if noise else "No noise is recorded yet.") + "\n")
+        put_table(*base_counts(now, noise))
+        put("Each cell of the tables below is the base → twinx (the difference) ± the noise, ±? where it is not known; a change "
+            "is in bold. More requests per second are better, and less of the others."
+            + (" † marks the corrected p99, where not both have the uncorrected one."
+               if any(is_corrected(s, PAIR) and values(s, "p99", PAIR) != [None, None] for s in now["scenarios"]) else "")
+            + (" ⚠ marks a scenario with errors of either." if any(has_errors(s, PAIR) for s in now["scenarios"]) else "") + "\n")
+        for group in dict.fromkeys(s.get("group") or "scenarios" for s in now["scenarios"]):
+            part(f"Change from the base, group {group}")
+            last.append(parts[-1][0])
+            put_table(["Scenario"] + [label for _, label, _, _ in MEASURES],
+                      [[named(s, PAIR)] + [base_cell(now, s, key, digits, more_is_better, noise)
+                                           for key, _, digits, more_is_better in MEASURES]
+                       for s in now["scenarios"] if (s.get("group") or "scenarios") == group])
 
     part("twinx against nginx, by measure")
     put("In how many of the scenarios twinx is better, within 5% of nginx, or worse; not given is where the scenario or "
@@ -313,7 +406,7 @@ def main(path, kept_path=None, limit=None):
                 pair(s, "peak_send_q_kb", 0), pair(s, "listen_overflows"), pair(s, "retransmitted_segments")]
                for s in now["scenarios"]])
 
-    print(fit(parts, limit), end="")
+    print(fit(parts, limit, last), end="")
 
 
 if __name__ == "__main__":
@@ -321,5 +414,8 @@ if __name__ == "__main__":
     parser.add_argument("results")
     parser.add_argument("--nginx", help="nginx's kept measurements, for the scenarios the run measured twinx alone in")
     parser.add_argument("--limit", type=int, help="the most characters the summary may have")
+    parser.add_argument("--noise", help="the noise of each scenario, for the change from the base")
     args = parser.parse_args()
-    main(args.results, args.nginx, args.limit)
+    if args.noise and not Path(args.noise).exists():
+        parser.error(f"there is no {args.noise}")
+    main(args.results, args.nginx, args.limit, args.noise)
