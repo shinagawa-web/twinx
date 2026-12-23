@@ -1001,6 +1001,87 @@ def main():
         open(path, "w").write(f"# {q['name']}\n" + (report.stdout if report.returncode == 0 and report.stdout.strip()
                                                      else f"perf record: {recorded}\nperf report: {report.stderr}"))
 
+    def kernel_calls(q, reference):
+        """nginx beside twinx: calls, sockets, wake-ups and kernel cycles by function."""
+        top = f"{profiles}/{re.sub(r'[^A-Za-z0-9_]+', '-', q['name']).strip('-')}"
+        os.makedirs(top, exist_ok=True)
+        open(f"{top}/uname", "w").write(" ".join(platform.uname()) + "\n")
+
+        def under(command, port, seconds):
+            p = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            time.sleep(0.4)
+            accepts = upstream_accepts(BACKEND)
+            r = load(port, q, seconds, load_cpu)
+            r["upstream_connections"] = upstream_accepts(BACKEND) - accepts - 1
+            p.send_signal(signal.SIGINT)
+            r["said"] = p.communicate()[0][-1500:]
+            return r
+
+        for turn in range(3):
+            for name in (["nginx", "twinx"] if turn % 2 == 0 else ["twinx", "nginx"]):
+                at = f"{top}/{name}-{turn}"
+                try:
+                    state = prepare(q, [name], reference)[name]
+                    if "not_measured" in state:
+                        raise RuntimeError(state["not_measured"])
+                    s = servers[name]
+                    pids = ",".join(str(p) for p in s.pids())
+                    load(s.port, q, warmup, load_cpu)
+                    got = {}
+                    got["stat"] = under(["perf", "stat", "-x", ",", "-o", at + "-stat.csv", "-e",
+                                         "cycles:u,cycles:k,instructions:u,instructions:k,context-switches,cpu-migrations", "-p", pids], s.port, 4)
+                    trace = ["perf", "stat", "-x", ",", "-o", at + "-trace.csv"]
+                    for call in ("epoll_pwait", "writev", "sendto", "recvfrom", "write", "read", "epoll_ctl", "getsockopt", "futex"):
+                        trace += ["-e", f"syscalls:sys_enter_{call}"]
+                    trace += ["-e", "sched:sched_waking"]
+                    for comm in ("wrk", "nginx", "twinx"):
+                        trace += ["-e", "sched:sched_waking", "--filter", f'comm == "{comm}"']
+                    got["trace"] = under(trace + ["-e", "sched:sched_switch", "-p", pids], s.port, 3)
+                    data = f"{WORK}/k.data"
+                    got["record"] = under(["perf", "record", "-N", "-F", "4999", "-m", "8M", "-e", "cycles:k", "--call-graph", "fp",
+                                           "--kernel-callchains", "-o", data, "-p", pids], s.port, 7)
+                    subprocess.run(f"perf script -i {data} -F period,ip,sym 2>{at}-script.err | gzip > {at}-stacks.gz", shell=True, timeout=120)
+                    os.remove(data)
+                    if turn == 0:
+                        got["epoll"] = under(["perf", "record", "-N", "-m", "8M", "-e", "syscalls:sys_exit_epoll_pwait", "-o", data, "-p", pids], s.port, 2)
+                        subprocess.run(f"perf script -i {data} -F event,trace 2>{at}-epoll.err | sort | uniq -c > {at}-epoll.txt", shell=True, timeout=120)
+                        os.remove(data)
+                        during = threading.Thread(target=load, args=(s.port, q, 4, load_cpu))
+                        during.start()
+                        with open(f"{at}-ss.txt", "w") as f:
+                            for _ in range(5):
+                                time.sleep(0.6)
+                                f.write("=== snapshot\n")
+                                f.flush()
+                                subprocess.run(["ss", "-tamineO"], stdout=f, stderr=subprocess.STDOUT)
+                        during.join()
+                    json.dump(got, open(at + "-load.json", "w"), indent=1)
+                except Exception as e:
+                    print(f"kernel calls of {name}, turn {turn}: {e!r}", flush=True)
+                finally:
+                    if name in servers:
+                        stop(name)
+        for name in ("nginx", "twinx"):
+            try:
+                prefix, out = f"{WORK}/{name}", f"{WORK}/{name}-strace.log"
+                write_prefix(prefix, q.get("files", ()), q.get("gzipped", False))
+                wrapper = f"{WORK}/traced-{name}"
+                open(wrapper, "w").write(f'#!/bin/sh\nexec strace -f -s 48 -o {out} {binaries[name]} "$@"\n')
+                os.chmod(wrapper, 0o755)
+                s = start(wrapper, prefix, write_conf(name, q, prefix, len(server_cpu)), server_cpu, name)
+                s.wait()
+                r = load(s.port, q, 1, load_cpu)
+                json.dump(r, open(f"{top}/{name}-strace-load.json", "w"), indent=1)
+                for pid in s.children():
+                    os.kill(pid, signal.SIGTERM)
+                try:
+                    s.proc.wait(5)
+                except subprocess.TimeoutExpired:
+                    s.stop()
+                subprocess.run(f"gzip -c {out} > {top}/{name}-strace.gz", shell=True)
+            except Exception as e:
+                print(f"strace of {name}: {e!r}", flush=True)
+
     profiles = f"{os.path.dirname(os.path.abspath(args.out))}/profile"
     scenarios = []
     for q in wanted:
@@ -1016,7 +1097,7 @@ def main():
             load(q["direct"], straight, warmup, load_cpu)
             sc["direct_load"] = load(q["direct"], straight, seconds, load_cpu)
         runs, state, measuring = {n: [] for n in names}, {}, names
-        scenario_rounds = 1 if args.quick else q.get("rounds", rounds)
+        scenario_rounds = 1 if args.quick or args.profile else q.get("rounds", rounds)
         wanted_seconds = seconds if args.quick else q.get("seconds", seconds)
 
         def run(s):
@@ -1065,7 +1146,7 @@ def main():
             if not measuring:
                 break
         if args.profile and "not_measured" not in state["twinx"]:
-            profile(q, state["nginx"]["answer"], run)
+            kernel_calls(q, state["nginx"]["answer"])
         sc["rounds"] = scenario_rounds
         sc["servers"] = {n: {**state[n], "median": median_of(runs[n]), "error_sums": error_sums(runs[n]), "runs": runs[n]} for n in names}
         scenarios.append(sc)

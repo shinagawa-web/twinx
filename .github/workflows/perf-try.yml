@@ -52,7 +52,12 @@ jobs:
 
       - name: Let perf in the measuring container read twinx's CPU events and the kernel's symbols
         if: steps.cpu.outputs.measured == 'true' && env.PROFILE != ''
-        run: sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+        run: |
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          sudo mount -o remount,mode=755,gid=$(id -g) /sys/kernel/tracing || true
+          sudo chmod a+rx /sys/kernel/tracing /sys/kernel/tracing/events || true
+          sudo chmod -R a+rX /sys/kernel/tracing/events/sched /sys/kernel/tracing/events/syscalls /sys/kernel/tracing/events/raw_syscalls || true
+          ls -ld /sys/kernel/tracing/events /sys/kernel/tracing/events/sched/sched_waking/id
 
       - name: Take the Rust image of the build
         id: rust
