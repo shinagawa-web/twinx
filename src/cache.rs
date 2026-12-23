@@ -149,6 +149,48 @@ pub fn variant(names: &[String], request: &[(String, String)]) -> String {
     }).collect()
 }
 
+const RECENT: usize = 4096;
+const RECENT_BYTES: usize = 4 << 20;
+
+#[derive(Debug, Default)]
+struct Recent {
+    new: HashMap<String, Arc<Entry>>,
+    old: HashMap<String, Arc<Entry>>,
+    bytes: usize,
+}
+
+impl Recent {
+    fn get(&mut self, key: &str) -> Option<Arc<Entry>> {
+        if let Some(e) = self.new.get(key) { return Some(e.clone()) }
+        let (key, e) = self.old.remove_entry(key)?;
+        self.push(key, e.clone());
+        Some(e)
+    }
+
+    fn insert(&mut self, key: String, e: Arc<Entry>) {
+        self.remove(&key);
+        self.push(key, e);
+    }
+
+    fn push(&mut self, key: String, e: Arc<Entry>) {
+        self.bytes += weight(&key, &e);
+        self.new.insert(key, e);
+        if self.new.len() >= RECENT || self.bytes >= RECENT_BYTES {
+            self.old = std::mem::take(&mut self.new);
+            self.bytes = 0;
+        }
+    }
+
+    fn remove(&mut self, key: &str) {
+        if let Some(e) = self.new.remove(key) { self.bytes -= weight(key, &e); }
+        self.old.remove(key);
+    }
+}
+
+fn weight(key: &str, e: &Entry) -> usize {
+    size_of::<Entry>() + key.len() + 2 * e.at as usize
+}
+
 #[derive(Debug)]
 pub struct Zone {
     dir: Option<std::path::PathBuf>,
@@ -160,7 +202,7 @@ pub struct Zone {
     pending: Mutex<Option<Vec<std::fs::ReadDir>>>,
     pub use_temp: bool,
     pub tag: &'static str,
-    entries: Mutex<HashMap<String, Arc<Entry>>>,
+    entries: Mutex<Recent>,
     keys: OnceLock<Keys>,
 }
 
@@ -483,12 +525,12 @@ impl Zone {
     fn kept(&self, key: &str) -> Option<Kept> {
         let md5 = digest(key);
         let there = self.touched(md5);
-        let Some(dir) = &self.dir else { return self.entries.lock().unwrap().get(key).map(|e| (e.clone(), None)) };
+        let Some(dir) = &self.dir else { return self.entries.lock().unwrap().get(key).map(|e| (e, None)) };
         let opened = there.then(|| self.named(dir, &md5)).and_then(|path| { let file = std::fs::File::open(&path).ok()?; Some((stamped(&file)?, file, path)) });
         let stamp = opened.as_ref().map(|o| o.0);
         let known = {
             let mut entries = self.entries.lock().unwrap();
-            let known = entries.get(key).filter(|e| stamp.is_some() && e.stamp == stamp).cloned();
+            let known = entries.get(key).filter(|e| stamp.is_some() && e.stamp == stamp);
             if known.is_none() { entries.remove(key); }
             known
         };
@@ -540,12 +582,14 @@ impl Zone {
         let _ = owner_dirs(file.parent().unwrap_or(dir)).and_then(|()| write_numbered(&file, &encode(key, e))).and_then(|temp| std::fs::rename(&temp, &file).inspect_err(|_| { let _ = std::fs::remove_file(&temp); }));
     }
 
-    fn rewrite(&self, key: &str, e: &Entry) {
+    pub fn renew(&self, key: &str, (until, updating): (i64, i64), vary: Option<(Vec<String>, &[(String, String)])>) {
         let Some(dir) = &self.dir else { return };
         let file = self.file(dir, key);
         let Ok(old) = std::fs::File::open(&file) else { return };
-        let Some((_, at, len)) = old.metadata().ok().and_then(|m| located(&old, key, m.len())) else { return };
-        let mut head = encode(key, e);
+        let Some((mut e, at, len)) = old.metadata().ok().and_then(|m| located(&old, key, m.len())) else { return };
+        (e.until, e.updating) = (until, updating);
+        if let Some((names, request)) = vary { e.variant = variant(&names, request); e.vary = names; }
+        let mut head = encode(key, &e);
         let end = head.len();
         head[end - 8..].copy_from_slice(&len.to_le_bytes());
         let _ = write_numbered(&file, &head).and_then(|temp| {
@@ -598,17 +642,6 @@ impl Zone {
         self.with(key, |t, i| { t.slots[i].uses += 1; t.slots[i].uses })
     }
 
-    pub fn renew(&self, key: &str, (until, updating): (i64, i64), vary: Option<(Vec<String>, &[(String, String)])>) {
-        let e = {
-            let mut entries = self.entries.lock().unwrap();
-            let Some(e) = entries.get_mut(key).map(Arc::make_mut) else { return };
-            (e.until, e.updating) = (until, updating);
-            if let Some((names, request)) = vary { e.variant = variant(&names, request); e.vary = names; }
-            Entry { body: Arc::default(), ..e.clone() }
-        };
-        self.rewrite(key, &e);
-    }
-
     pub fn temp_open(&self, (temp_dir, levels): (&std::path::Path, &[usize])) -> Result<Option<Temp>, String> {
         if self.dir.is_none() { return Ok(None) }
         temp_dir_there(temp_dir, levels)?;
@@ -624,7 +657,9 @@ impl Zone {
             None => self.save(key, &e),
         }
         self.touched(digest(key));
-        self.entries.lock().unwrap().insert(key.to_string(), Arc::new(e));
+        let mut entries = self.entries.lock().unwrap();
+        if self.dir.is_some() { entries.remove(key) } else { entries.insert(key.to_string(), Arc::new(e)) }
+        drop(entries);
         self.record(key);
         None
     }
@@ -923,7 +958,7 @@ mod tests {
         assert!(entry(201, &both).conditions().is_empty());
         assert!(entry(200, &[("Last-Modified", "never")]).conditions().is_empty());
         assert!(entry(200, &[("ETag", "")]).conditions().is_empty());
-        let z = Zone::default();
+        let (z, dir) = zone("conditions", 1 << 20, (u64::MAX, 0), Manager::default());
         z.put(("k", "k"), (200, None, Vec::new(), Vec::new()), (None, None, Vec::new()), (0, 0, 0), (Vec::new(), &[]), None);
         assert!(z.get("k").is_none());
         z.renew("k", (crate::clock::seconds() + 60, 0), None);
@@ -931,6 +966,7 @@ mod tests {
         assert!(z.get("k").is_some() && z.stale("other").is_none());
         z.renew("k", (crate::clock::seconds() + 60, 0), Some((vec!["foo".into()], &h(&[("Foo", "a")]))));
         assert_eq!((z.resolve("k", &h(&[("Foo", "a")])), z.resolve("k", &[])), ("k".into(), "k\nfoo:\n".into()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1013,7 +1049,6 @@ mod tests {
         let body: Vec<u8> = (0..(3 << 20) + 7).map(|i: usize| (i * 31 % 251) as u8).collect();
         let headers = h(&[("ETag", "\"x\"")]);
         z.put(("k", "k"), (200, Some("text/plain".into()), headers.clone(), body.clone()), (Some(body.len()), None, Vec::new()), (now - 10, 0, 0), (Vec::new(), &[]), None);
-        Arc::make_mut(z.entries.lock().unwrap().get_mut("k").unwrap()).body = Arc::default();
         z.renew("k", (now + 60, 5), Some((vec!["foo".into()], &h(&[("Foo", "1")]))));
         let file = z.file(&dir, "k");
         let (key, e) = decode(&std::fs::read(&file).unwrap()).unwrap();
@@ -1070,7 +1105,7 @@ mod tests {
         let valid = (crate::clock::seconds() + 60, 0, 0);
         let body: Vec<u8> = (0..8 << 20).map(|i: usize| (i % 251) as u8).collect();
         z.put(("k", "k"), (200, None, h(&[("Vary", "Foo")]), body.clone()), (Some(body.len()), None, Vec::new()), valid, (vec!["foo".into()], &h(&[("Foo", "1")])), None);
-        z.entries.lock().unwrap().clear();
+        *z.entries.lock().unwrap() = Recent::default();
         assert_eq!(z.resolve("k", &h(&[("Foo", "2")])), "k\nfoo:2\n");
         assert_eq!(z.resolve("k", &h(&[("Foo", "1")])), "k");
         assert!(z.entries.lock().unwrap().get("k").unwrap().body.is_empty());
@@ -1093,7 +1128,7 @@ mod tests {
         let z = Zone::at(dir.clone(), &[1, 2], ("open", 1 << 20), 600, (u64::MAX, 0), (Manager::default(), Manager::default(), false)).unwrap();
         let body: Vec<u8> = (0..1 << 20).map(|i: usize| (i % 251) as u8).collect();
         z.put(("k", "k"), (200, None, Vec::new(), body.clone()), (Some(body.len()), None, Vec::new()), (crate::clock::seconds() - 1, 0, 0), (Vec::new(), &[]), None);
-        z.entries.lock().unwrap().clear();
+        *z.entries.lock().unwrap() = Recent::default();
         assert!(z.get_open("k").is_none());
         let (key, e) = z.look("k", &[]);
         let e = e.unwrap();
@@ -1110,6 +1145,75 @@ mod tests {
         assert!(e.until == until && sent(&next.again()) == body);
         let renewed = z.look("k", &[]).1.unwrap();
         assert!(renewed.until == until + 60 && sent(&renewed) == body);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn held(z: &Zone) -> usize {
+        let entries = z.entries.lock().unwrap();
+        entries.new.len() + entries.old.len()
+    }
+
+    #[test]
+    fn stored_answers_leave_the_memory() {
+        let (z, dir) = zone("stored", 1 << 20, (u64::MAX, 0), Manager::default());
+        (0..100).for_each(|n| store(&z, &n.to_string()));
+        assert_eq!(held(&z), 0);
+        assert!(z.look("7", &[]).1.is_some() && held(&z) == 1);
+        store(&z, "7");
+        assert!(held(&z) == 0 && z.look("7", &[]).1.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn heads_in_memory_are_bounded() {
+        let z = Zone::default();
+        store(&z, "k");
+        let entry = |at| Arc::new(Entry { at, ..z.get("k").unwrap() });
+        let (small, large) = (entry(100), entry(64 << 10));
+        let mut r = Recent::default();
+        for n in 0..3 * RECENT {
+            r.insert(n.to_string(), small.clone());
+            assert!(r.get("0").is_some() && r.new.len() + r.old.len() <= 2 * RECENT);
+        }
+        assert!(r.get("1").is_none() && r.get(&(3 * RECENT - 1).to_string()).is_some());
+        let mut r = Recent::default();
+        for n in 0..200 {
+            r.insert(n.to_string(), large.clone());
+            assert!(r.bytes < RECENT_BYTES && (r.new.len() + r.old.len()) * weight("", &large) <= 2 * RECENT_BYTES + weight("199", &large));
+        }
+        (0..200).for_each(|n| r.remove(&n.to_string()));
+        assert_eq!((r.new.len(), r.old.len(), r.bytes), (0, 0, 0));
+    }
+
+    #[test]
+    fn answers_right_after_another_worker_evicts() {
+        let (z, dir) = zone("evicted", 16 << 10, (u64::MAX, 0), Manager::default());
+        let other = Zone::at(dir.clone(), &[], ("evicted", 16 << 10), 600, (u64::MAX, 0), (Manager::default(), Manager::default(), false)).unwrap();
+        store(&z, "k");
+        assert!(z.look("k", &[]).1.is_some() && held(&z) == 1);
+        (0..63).for_each(|n| store(&other, &n.to_string()));
+        assert!(!z.file(&dir, "k").exists());
+        assert!(z.look("k", &[]).1.is_none() && held(&z) == 0);
+        store(&other, "k");
+        assert_eq!(sent(&z.look("k", &[]).1.unwrap()), b"x");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renew_after_a_put_in_between_keeps_the_new_answer() {
+        let (z, dir) = zone("between", 1 << 20, (u64::MAX, 0), Manager::default());
+        let other = Zone::at(dir.clone(), &[], ("between", 1 << 20), 600, (u64::MAX, 0), (Manager::default(), Manager::default(), false)).unwrap();
+        let now = crate::clock::seconds();
+        let put = |z: &Zone, body: &str| assert!(z.put(("k", "k"), (200, None, h(&[("ETag", body)]), body.as_bytes().to_vec()), (Some(body.len()), None, Vec::new()), (now - 1, 0, 0), (Vec::new(), &[]), None).is_none());
+        put(&z, "first");
+        for (by, body) in [(&z, "the second"), (&other, "third")] {
+            assert!(z.look("k", &[]).1.is_some());
+            put(by, body);
+            z.renew("k", (now + 60, 0), None);
+            let e = z.look("k", &[]).1.unwrap();
+            assert!(e.fresh() && sent(&e) == body.as_bytes());
+            assert_eq!((e.headers.clone(), e.length), (h(&[("ETag", body)]), Some(body.len())));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1149,7 +1253,7 @@ mod tests {
         assert_eq!((sent(&first), sent(&z.look("k", &[]).1.unwrap())), (b"first".to_vec(), b"the second".to_vec()));
         let second = z.look("k", &[]).1.unwrap();
         other.with("k", |t, i| other.remove(t, i));
-        assert!(z.look("k", &[]).1.is_none() && z.entries.lock().unwrap().is_empty());
+        assert!(z.look("k", &[]).1.is_none() && held(&z) == 0);
         assert_eq!(sent(&second), b"the second");
         put(&z, "third");
         std::fs::copy(z.file(&dir, "k"), z.file(&dir, "j")).unwrap();
