@@ -2944,7 +2944,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         crate::clock::spawn_local(fastcgi_stdout(conn, buf, mine, level.fastcgi_read_timeout, (home, stderr), (failed.clone(), buffered.then_some((level.fastcgi_buffer_size, level.fastcgi_buffers.1))), (raw.came.clone(), before as usize)));
         let sizes = fastcgi_sizes(level, buffered);
         out.append(&mut body);
-        let rest = Rest { conn: Some(Conn::new(Stream::Pipe(Pipe { end: theirs, reader: None, failed: Some(failed) }), Instant::now())), answer: out, end: at, length, chunked: false, rate: if buffered { rate } else { 0 }, started: crate::clock::tick_instant(), wait: None, keep: false, home: None, held: None, trailers: None, slot: None, sizes, coder: None, to: Some(("fastcgi", addr, String::new())), store: None, raw: Some(raw) };
+        let rest = Rest { conn: Some(Conn::new(Stream::Pipe(Pipe { end: theirs, reader: None, failed: Some(failed), handing: None }), Instant::now())), answer: out, end: at, length, chunked: false, rate: if buffered { rate } else { 0 }, started: crate::clock::tick_instant(), wait: None, keep: false, home: None, held: None, trailers: None, slot: None, sizes, coder: None, to: Some(("fastcgi", addr, String::new())), store: None, raw: Some(raw) };
         return seen.on(Response { status, ctype: ctype.map(Into::into), headers: kept, upstream: headers, rest: Some(Box::new(rest)), unbuffered: !buffered, fastcgi: true, ..Response::default() });
     }
     let short = length.filter(|n| *n > body.len());
@@ -3390,23 +3390,37 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     let keepalive = parsed.is_ok() && keepalive(r) && keeps_alive(r, level) && !shutting() && ![400, 413, 414, 500, 501].contains(&status) && (chunked || !unknown) && !upgraded;
     let mut out = buffer();
     if !silent && !http09(r.line.as_bytes()) && !resp.http09 {
-        match resp.status_line.as_deref().map(|l| &**l).filter(|line| line.starts_with(format!("{status:03}").as_bytes())) {
+        let line = resp.status_line.as_deref().map(|l| &**l).filter(|line| line.starts_with(format!("{status:03}").as_bytes()));
+        let handing = stream.handing().filter(|_| line.is_none_or(|l| l.get(3).is_none_or(|&c| c == b' ') && !l.contains(&b'\n')));
+        let mut fields = handing.is_some().then(|| crate::h2::Answered::new(status));
+        match line {
             Some(line) => out.extend_from_slice(&[b"HTTP/1.1 ", line, b"\r\n"].concat()),
             None => [b"HTTP/1.1 ", decimal(&mut [0; 20], status as u64).as_bytes(), b" ", reason(status).as_bytes(), b"\r\n"].iter().for_each(|p| out.extend_from_slice(p)),
         }
-        let mut add = |parts: &[&str]| parts.iter().for_each(|p| out.extend_from_slice(p.as_bytes()));
+        let mut add = |name: &str, value: &[&str]| match &mut fields {
+            Some(f) => f.add(name, value),
+            None => [name, ": "].iter().chain(value).chain(&["\r\n"]).for_each(|p| out.extend_from_slice(p.as_bytes())),
+        };
         let server = if level.server_tokens { NAME } else { "twinx" };
         let passes = |name: &str| resp.proxied && level.proxy_pass_header.iter().any(|p| p == name);
-        if !passes("server") { add(&["Server: ", server, "\r\n"]); }
-        if !passes("date") { crate::clock::date(|date| add(&["Date: ", date, "\r\n"])); }
-        if let Some(ctype) = &resp.ctype { add(&["Content-Type: ", ctype, "\r\n"]); }
-        if chunked { add(&["Transfer-Encoding: chunked\r\n"]); }
-        if let Some(n) = length.filter(|_| (!chunked || h2) && (![204, 304].contains(&status) || resp.told.is_some() && (status == 304 || !multiplexed(&r.line))) && !upgraded) { add(&["Content-Length: ", decimal(&mut [0; 20], n as u64), "\r\n"]); }
-        add(&["Connection: ", if upgraded || status == 101 { "upgrade" } else if keepalive { "keep-alive" } else { "close" }, "\r\n"]);
-        if let Some(t) = level.keepalive_header.filter(|_| keepalive) { add(&["Keep-Alive: timeout=", decimal(&mut [0; 20], t), "\r\n"]); }
-        if resp.vary && level.gzip_vary { add(&["Vary: Accept-Encoding\r\n"]); }
-        resp.headers.iter().for_each(|(n, v)| add(&[n, ": ", v, "\r\n"]));
-        add(&["\r\n"]);
+        if !passes("server") { add("Server", &[server]); }
+        if !passes("date") { crate::clock::date(|date| add("Date", &[date])); }
+        if let Some(ctype) = &resp.ctype { add("Content-Type", &[ctype]); }
+        if chunked { add("Transfer-Encoding", &["chunked"]); }
+        if let Some(n) = length.filter(|_| (!chunked || h2) && (![204, 304].contains(&status) || resp.told.is_some() && (status == 304 || !multiplexed(&r.line))) && !upgraded) { add("Content-Length", &[decimal(&mut [0; 20], n as u64)]); }
+        add("Connection", &[if upgraded || status == 101 { "upgrade" } else if keepalive { "keep-alive" } else { "close" }]);
+        if let Some(t) = level.keepalive_header.filter(|_| keepalive) { add("Keep-Alive", &["timeout=", decimal(&mut [0; 20], t)]); }
+        if resp.vary && level.gzip_vary { add("Vary", &["Accept-Encoding"]); }
+        resp.headers.iter().for_each(|(n, v)| add(n, &[v]));
+        match (fields, handing) {
+            (Some(f), Some(Some(handing))) if f.sound() && crate::vars::plain(&out) => {
+                let length = out.len() + f.length();
+                out.resize(length, 0);
+                handing.head = Some((f, length));
+            }
+            (Some(f), _) => f.text(&mut out),
+            _ => out.extend_from_slice(b"\r\n"),
+        }
         if !crate::vars::plain(&out) { out = crate::vars::bytes(&String::from_utf8_lossy(&out)); }
     }
     let head_len = out.len();
@@ -5533,6 +5547,7 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
         let fields = upstream_lines(&head).map(|l| upstream_header(l).ok_or_else(|| invalid(&invalid_header(l)))).collect::<Result<Vec<_>, _>>()?;
         let lines: String = fields.iter().filter(|(n, _)| !hidden(&level.proxy_hide_header, &level.proxy_pass_header, n)).map(|(n, v)| format!("{n}: {v}\r\n")).collect();
         if let Some(c) = client.as_deref_mut().filter(|c| hints && !lines.is_empty() && !matches!(c, Stream::Pipe(Pipe { reader: None, .. }))) {
+            if let Some(handing) = c.handing() { *handing = None; }
             write_all(c, format!("HTTP/1.1 103 Early Hints\r\n{lines}\r\n").as_bytes(), send_timeout(level)).await;
         }
         answer.drain(..end);

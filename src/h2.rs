@@ -193,7 +193,7 @@ pub(crate) fn write_integer(out: &mut Vec<u8>, first: u8, bits: u8, mut value: u
 #[derive(Clone)]
 struct Table { entries: VecDeque<(Vec<u8>, Vec<u8>)>, size: usize, used: usize, limit: usize }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Block { bytes: Vec<u8>, ends: Vec<(usize, usize)> }
 
 impl Block {
@@ -383,6 +383,50 @@ pub(crate) fn request<T: AsRef<[u8]> + Into<Vec<u8>>>(fields: impl Iterator<Item
     Some(Decoded { asked: Asked::new(line, headers, end), made, chunked })
 }
 
+#[derive(Debug)]
+pub struct Answered { status: u16, block: Block }
+
+impl Answered {
+    pub(crate) fn new(status: u16) -> Answered {
+        Answered { status, block: Block { bytes: Vec::with_capacity(256), ends: Vec::with_capacity(12) } }
+    }
+
+    pub(crate) fn add(&mut self, name: &str, value: &[&str]) {
+        let Block { bytes, ends } = &mut self.block;
+        bytes.extend_from_slice(name.as_bytes());
+        let named = bytes.len();
+        value.iter().for_each(|v| bytes.extend_from_slice(v.as_bytes()));
+        ends.push((named, bytes.len()));
+    }
+
+    pub(crate) fn length(&self) -> usize {
+        self.block.bytes.len() + 4 * self.block.ends.len() + 2
+    }
+
+    pub(crate) fn sound(&self) -> bool {
+        !self.block.bytes.contains(&b'\n') && self.block.fields().all(|(name, _)| !name.contains(&b':')) && crate::vars::plain(&self.block.bytes)
+    }
+
+    pub(crate) fn text(&self, to: &mut Vec<u8>) {
+        self.block.fields().for_each(|(name, value)| [name, b": ", value, b"\r\n"].iter().for_each(|p| to.extend_from_slice(p)));
+        to.extend_from_slice(b"\r\n");
+    }
+
+    fn fields(&self) -> (Vec<(&[u8], &[u8])>, bool) {
+        let mut chunked = false;
+        let mut headers = Vec::with_capacity(self.block.ends.len());
+        for (name, value) in self.block.fields() {
+            chunked |= name.eq_ignore_ascii_case(b"transfer-encoding") && value.get(..7).is_some_and(|v| v.eq_ignore_ascii_case(b"chunked"));
+            if !own_to_a_connection(name) { headers.push((name, value.trim_ascii())); }
+        }
+        (headers, chunked)
+    }
+}
+
+fn own_to_a_connection(name: &[u8]) -> bool {
+    ["connection", "keep-alive", "transfer-encoding"].iter().any(|h| name.eq_ignore_ascii_case(h.as_bytes()))
+}
+
 fn answer_head(head: &[u8]) -> Option<(u16, Vec<(&[u8], &[u8])>)> {
     let mut lines = head.split(|&c| c == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l));
     let status = std::str::from_utf8(lines.next()?.split(|&c| c == b' ').nth(1)?).ok()?.parse().ok()?;
@@ -390,7 +434,7 @@ fn answer_head(head: &[u8]) -> Option<(u16, Vec<(&[u8], &[u8])>)> {
     for line in lines {
         let at = line.iter().position(|&c| c == b':')?;
         let (name, value) = (&line[..at], line[at + 1..].trim_ascii());
-        if !["connection", "keep-alive", "transfer-encoding"].iter().any(|h| name.eq_ignore_ascii_case(h.as_bytes())) { headers.push((name, value)); }
+        if !own_to_a_connection(name) { headers.push((name, value)); }
     }
     Some((status, headers))
 }
@@ -1286,27 +1330,36 @@ struct Reply { buf: Vec<u8>, bodiless: bool, comes: Option<Comes>, encode: Encod
 
 enum Comes { Nothing, Body(Body), Trailers, Unframed }
 
+fn begun(part: &mut Part, (status, mut headers, chunked): (u16, Vec<(&[u8], &[u8])>, bool), bodiless: bool, encode: Encode) -> Option<Comes> {
+    if status == 103 {
+        part.hints.push(encode(status, &headers));
+        return None
+    }
+    headers.retain(|h| status != 204 || !h.0.eq_ignore_ascii_case(b"content-type") && !h.0.eq_ignore_ascii_case(b"content-length"));
+    let length = headers.iter().find(|h| h.0.eq_ignore_ascii_case(b"content-length")).and_then(|h| std::str::from_utf8(h.1).ok()?.parse().ok());
+    let comes = match length {
+        _ if bodiless || [204, 304].contains(&status) => Comes::Nothing,
+        _ if chunked => Comes::Body(Body::Chunked(0, false)),
+        Some(n) => Comes::Body(Body::Length(n)),
+        None => Comes::Unframed,
+    };
+    part.head = Some((encode(status, &headers), chunked));
+    Some(comes)
+}
+
 impl Reply {
+    fn hand(&mut self, part: &mut Part, answered: &Answered) {
+        let (headers, chunked) = answered.fields();
+        self.comes = begun(part, (answered.status, headers, chunked), self.bodiless, self.encode);
+    }
+
     fn take(&mut self, part: &mut Part, closed: bool) {
         while self.comes.is_none() {
             let Some(end) = self.buf.windows(4).position(|w| w == b"\r\n\r\n") else { break };
-            let Some((status, mut headers)) = answer_head(&self.buf[..end]) else { return part.ended = Some(Ended::Cut) };
-            if status == 103 {
-                part.hints.push((self.encode)(status, &headers));
-                self.buf.drain(..end + 4);
-                continue;
-            }
-            headers.retain(|h| status != 204 || !h.0.eq_ignore_ascii_case(b"content-type") && !h.0.eq_ignore_ascii_case(b"content-length"));
+            let Some((status, headers)) = answer_head(&self.buf[..end]) else { return part.ended = Some(Ended::Cut) };
             const CHUNKED: &[u8] = b"\r\ntransfer-encoding: chunked";
             let chunked = self.buf[..end].windows(CHUNKED.len()).any(|w| w.eq_ignore_ascii_case(CHUNKED));
-            let length = headers.iter().find(|h| h.0.eq_ignore_ascii_case(b"content-length")).and_then(|h| std::str::from_utf8(h.1).ok()?.parse().ok());
-            self.comes = Some(match length {
-                _ if self.bodiless || [204, 304].contains(&status) => Comes::Nothing,
-                _ if chunked => Comes::Body(Body::Chunked(0, false)),
-                Some(n) => Comes::Body(Body::Length(n)),
-                None => Comes::Unframed,
-            });
-            part.head = Some(((self.encode)(status, &headers), chunked));
+            self.comes = begun(part, (status, headers, chunked), self.bodiless, self.encode);
             self.buf.drain(..end + 4);
         }
         if let Some(Comes::Body(body)) = &mut self.comes {
@@ -1335,7 +1388,8 @@ pub(crate) async fn exchange(config: Arc<Config>, request: (Asked, Encode), body
 
 async fn exchanging(config: Arc<Config>, (request, encode): (Asked, Encode), (body, taken): (Option<UnboundedReceiver<Vec<u8>>>, impl Fn()), (listen, local, peer, ssl): Addrs, mut origin: Origin, tell: impl Fn(Part), mut sent: watch::Receiver<usize>) {
     let ((ours, end), (reads, reader)) = (tokio::io::duplex(WAITING + 16384), watch::channel(()));
-    let theirs = Stream::Pipe(Pipe { end, reader: Some(Box::new(reader)), failed: None });
+    let (hands, handed) = tokio::sync::oneshot::channel();
+    let theirs = Stream::Pipe(Pipe { end, reader: Some(Box::new(reader)), failed: None, handing: Some(Box::new(crate::stream::Handing { to: hands, head: None })) });
     let (text, bodiless) = match request {
         Asked::Text(text) => { let head = text.starts_with(b"HEAD "); (Some(text), head) }
         Asked::Fields(fields) => { let head = fields.line.starts_with("HEAD "); origin.fields = Some(fields); (None, head) }
@@ -1355,12 +1409,20 @@ async fn exchanging(config: Arc<Config>, (request, encode): (Asked, Encode), (bo
     let mut tell = Telling { tell, ended: false };
     let reads = async move {
         let _reads = reads;
+        let mut handed = Some(handed);
         while part.ended.is_none() {
             let (room, some) = ((*sent.borrow() + WAITING).saturating_sub(told + part.data.len()), part != Part::default());
             reply.buf.reserve(8192);
             let mut piece = (&mut ours).take(room as u64);
             tokio::select! {
                 biased;
+                answered = async { match handed.as_mut() { Some(h) => h.await.ok(), None => None } }, if handed.is_some() => {
+                    handed = None;
+                    if let Some(answered) = answered {
+                        reply.hand(&mut part, &answered);
+                        reply.take(&mut part, false);
+                    }
+                }
                 n = piece.read_buf(&mut reply.buf), if room > 0 => reply.take(&mut part, n.unwrap_or(0) == 0),
                 () = std::future::ready(()), if some => {
                     told += part.data.len();
@@ -2158,6 +2220,123 @@ mod tests {
             if all.ended.is_some() { break }
         }
         all
+    }
+
+    fn shown(status: u16, headers: &[(&[u8], &[u8])]) -> Vec<u8> {
+        let mut out = format!("{status}\n").into_bytes();
+        for (n, v) in headers { [&n.to_ascii_lowercase()[..], b"=", if n.eq_ignore_ascii_case(b"date") { b"now" } else { v }, b"\n"].iter().for_each(|p| out.extend_from_slice(p)); }
+        out
+    }
+
+    #[test]
+    fn answers_are_handed_over_as_their_text_was_read() {
+        let dir = std::env::temp_dir().join(format!("twinx-h2-handed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("f.txt"), "0123456789".repeat(30)).unwrap();
+        std::fs::write(dir.join("big.txt"), "0123456789".repeat(20_000)).unwrap();
+        let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let up = upstream.local_addr().unwrap();
+        let hinted = "HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-A: \t b \r\n\r\nok";
+        let chunked = "HTTP/1.1 201 Made Up\r\nTransfer-Encoding: chunked\r\nTrailer: x-t\r\n\r\n2\r\nab\r\n0\r\nX-T: 1\r\n\r\n";
+        let sent = [("/hints", hinted), ("/chunked", chunked), ("/short", "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nabc"), ("/odd", "HTTP/1.1 200\r\nX-B: \u{e9}\r\nConnection: close\r\n\r\nto the end"), ("/named", "HTTP/1.1 200 \u{10fe41}\r\nContent-Length: 2\r\n\r\nok"), ("/none", "")];
+        std::thread::spawn(move || for conn in upstream.incoming() {
+            let (mut conn, mut asked) = (conn.unwrap(), Vec::new());
+            let mut byte = [0];
+            while !asked.ends_with(b"\r\n\r\n") && std::io::Read::read(&mut conn, &mut byte).is_ok_and(|n| n > 0) { asked.push(byte[0]); }
+            let asked = String::from_utf8_lossy(&asked).into_owned();
+            let answer = sent.iter().find(|s| asked.split(' ').nth(1) == Some(s.0)).map_or("", |s| s.1);
+            let _ = std::io::Write::write_all(&mut conn, answer.as_bytes());
+        });
+        let log = dir.join("access.log");
+        let text = format!("events {{ }} http {{ log_format s '$request_method $uri $status $bytes_sent $body_bytes_sent $request_completion $sent_http_x_a'; access_log {} s; error_log /dev/null; keepalive_timeout 65 60; server {{ listen 127.0.0.1:1; http2 on; root {};
+            location = /said {{ add_header X-A \" b \"; add_header Empty \"\"; add_header X-A c; return 200 hello; }}
+            location = /empty {{ return 204; }}
+            location = /moved {{ return 301 /x; }}
+            location = /same {{ return 304; }}
+            location = /early {{ return 103; }}
+            location = /lines {{ add_header X-A \"a\nX-B: c\"; return 200 hello; }}
+            location = /broken {{ add_header X-A \"a\nb\"; return 200 hello; }}
+            location = /colon {{ add_header X:A b; return 200 hello; }}
+            location = /bytes {{ add_header X-A \u{e9}$arg_a; return 200 hello; }}
+            location = /coded {{ add_header Transfer-Encoding chunked; return 200 hello; }}
+            location = /f.txt {{ add_trailer X-T v; add_header X-A $http_x_a; }}
+            location = /gz {{ gzip on; gzip_min_length 1; gzip_types *; gzip_vary on; alias {}/f.txt; }}
+            location = /slow.txt {{ alias {}/f.txt; limit_rate 1000k; }}
+            location = /drop {{ return 444; }}
+            location ~ ^/(hints|chunked|short|odd|named|none)$ {{ proxy_pass http://{up}; proxy_http_version 1.1; proxy_pass_trailers on; early_hints 1; }}
+        }} }}", log.display(), dir.display(), dir.display(), dir.display());
+        let config = Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &dir).unwrap());
+        let at: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let addrs: Addrs = (at, at, (at, 1), None);
+        let origin = || Origin { connected: Instant::now(), number: 1, made: 0, length: 0, reading: None, held: Default::default(), refuse: None, expired: None, fields: None };
+        let add = |all: &mut Part, part: Part| {
+            assert!(part.head.is_none() || all.head.is_none());
+            all.head = part.head.or(all.head.take());
+            all.hints.extend(part.hints);
+            all.data.extend(part.data);
+            all.ended = part.ended;
+        };
+        let asked = |method: &str, path: &str, version: &str, more: &str| format!("{method} {path} {version}\r\nhost: a\r\n{more}\r\n").into_bytes();
+        let mut requests = Vec::new();
+        for path in ["/said", "/empty", "/moved", "/same", "/early", "/lines", "/broken", "/colon", "/bytes", "/bytes?a=%ff", "/coded", "/f.txt", "/big.txt", "/gz", "/slow.txt", "/drop", "/missing", "/hints", "/chunked", "/short", "/odd", "/named", "/none"] {
+            for (method, version) in [("GET", "HTTP/2.0"), ("HEAD", "HTTP/3.0")] { requests.push(asked(method, path, version, "accept-encoding: gzip\r\nx-a: z\r\n")); }
+        }
+        requests.push(asked("GET", "/f.txt", "HTTP/2.0", "range: bytes=1-3\r\n"));
+        requests.push(asked("GET", "/f.txt", "HTTP/2.0", "range: bytes=1-3,5-6\r\n"));
+        requests.push(asked("GET", "/f.txt", "HTTP/3.0", "range: bytes=999-\r\n"));
+        requests.push(b"-\r\n\r\n".to_vec());
+        let logged = || std::mem::take(&mut std::fs::read_to_string(&log).unwrap_or_default()).lines().last().map(str::to_string);
+        let mut heads = 0;
+        crate::stream::block_on(async {
+            for request in requests {
+                let name = String::from_utf8_lossy(&request).into_owned();
+                let (mut ours, end) = tokio::io::duplex(1 << 20);
+                ours.write_all(&request).await.unwrap();
+                ours.shutdown().await.unwrap();
+                let (_reads, reader) = watch::channel(());
+                let pipe = Stream::Pipe(Pipe { end, reader: Some(Box::new(reader)), failed: None, handing: None });
+                Box::pin(crate::http::connection(&config, pipe, addrs.clone(), Busy::new(), Some(Box::new(origin())), Vec::new())).await;
+                let mut reply = Reply { buf: Vec::new(), bodiless: name.starts_with("HEAD "), comes: None, encode: shown };
+                ours.read_to_end(&mut reply.buf).await.unwrap();
+                let mut old = Part::default();
+                reply.take(&mut old, true);
+                let old_log = logged();
+                let (_taken, sent) = watch::channel(1 << 20);
+                let new = std::cell::RefCell::new(Part::default());
+                exchange(config.clone(), (Asked::Text(request), shown), (None, || {}), addrs.clone(), origin(), |part| add(&mut new.borrow_mut(), part), sent).await;
+                let (new, new_log) = (new.into_inner(), logged());
+                let boundary = |p: &Part| p.head.as_ref().is_some_and(|h| h.0.windows(10).any(|w| w == b"multipart/"));
+                if boundary(&old) {
+                    assert!(boundary(&new) && new.data.len() == old.data.len() && new.ended == old.ended, "{name}");
+                } else { assert_eq!(new, old, "{name}"); }
+                assert_eq!(new_log, old_log, "{name}");
+                heads += usize::from(new.head.is_some());
+            }
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(heads > 35, "{heads}");
+    }
+
+    #[test]
+    fn a_head_is_handed_over_once_all_of_it_is_written() {
+        crate::stream::block_on(async {
+            let (mut ours, end) = tokio::io::duplex(8);
+            let (to, mut handed) = tokio::sync::oneshot::channel();
+            let mut head = Answered::new(200);
+            head.add("X-A", &["b", "c"]);
+            let mut text = Vec::new();
+            head.text(&mut text);
+            assert_eq!((text.as_slice(), head.length()), (&b"X-A: bc\r\n\r\n"[..], text.len()));
+            let mut pipe = Stream::Pipe(Pipe { end, reader: None, failed: None, handing: Some(Box::new(crate::stream::Handing { to, head: Some((head, 10)) })) });
+            assert_eq!(pipe.write(&[0; 4]).await.unwrap(), 4);
+            assert!(handed.try_recv().is_err());
+            let parts = [&[0; 6][..], b"abcde", b"fghij"].map(std::io::IoSlice::new);
+            assert_eq!(pipe.write_vectored(&parts).await.unwrap(), 14);
+            assert_eq!(handed.try_recv().unwrap().fields().0, [(&b"X-A"[..], &b"bc"[..])]);
+            let mut got = [0; 8];
+            ours.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"abcdefgh");
+        });
     }
 
     #[test]
