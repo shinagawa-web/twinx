@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
@@ -7,6 +8,8 @@ use std::time::{Duration, Instant};
 
 pub use twinx_engine::cache::*;
 
+use crate::vars::Lines;
+
 #[derive(Debug, Clone)]
 pub struct Entry {
     pub status: u16,
@@ -15,7 +18,7 @@ pub struct Entry {
     pub body: Arc<Vec<u8>>,
     pub length: Option<usize>,
     pub line: Option<String>,
-    pub upstream: Vec<(String, String)>,
+    pub upstream: Lines,
     until: i64,
     updating: i64,
     error: i64,
@@ -23,7 +26,6 @@ pub struct Entry {
     variant: String,
     stamp: Option<(u64, i64, i64, u64)>,
     at: u64,
-    pub source: Option<Arc<Source>>,
 }
 
 #[derive(Debug)]
@@ -32,6 +34,27 @@ pub struct Source {
     pub path: std::path::PathBuf,
     pub start: u64,
     pub len: u64,
+}
+
+#[derive(Debug)]
+pub struct Found {
+    entry: Arc<Entry>,
+    pub source: Option<Source>,
+}
+
+impl std::ops::Deref for Found {
+    type Target = Entry;
+
+    fn deref(&self) -> &Entry {
+        &self.entry
+    }
+}
+
+impl Found {
+    pub fn again(&self) -> Found {
+        let source = self.source.as_ref().and_then(|s| s.file.try_clone().ok().map(|file| Source { file, path: s.path.clone(), ..*s }));
+        Found { entry: self.entry.clone(), source }
+    }
 }
 
 impl Entry {
@@ -137,7 +160,7 @@ pub struct Zone {
     pending: Mutex<Option<Vec<std::fs::ReadDir>>>,
     pub use_temp: bool,
     pub tag: &'static str,
-    entries: Mutex<HashMap<String, Entry>>,
+    entries: Mutex<HashMap<String, Arc<Entry>>>,
     keys: OnceLock<Keys>,
 }
 
@@ -457,21 +480,30 @@ impl Zone {
         path
     }
 
-    fn kept<'a>(&self, entries: &'a mut HashMap<String, Entry>, key: &str) -> Option<Kept<'a>> {
+    fn kept(&self, key: &str) -> Option<Kept> {
         let md5 = digest(key);
         let there = self.touched(md5);
-        let Some(dir) = &self.dir else { return entries.get(key).map(|e| (e, None)) };
-        if !there { entries.remove(key); return None }
-        let path = self.named(dir, &md5);
-        let opened = std::fs::File::open(&path).ok().and_then(|f| stamped(&f).map(|s| (f, s)));
-        let Some((file, stamp)) = opened else { entries.remove(key); return None };
-        if entries.get(key).and_then(|e| e.stamp) != Some(stamp) {
-            entries.remove(key);
-            let (e, at, _) = located(&file, key, stamp.3)?;
-            entries.insert(key.to_string(), Entry { stamp: Some(stamp), at, ..e });
-            self.record(key);
-        }
-        entries.get(key).map(|e| (e, Some((file, path))))
+        let Some(dir) = &self.dir else { return self.entries.lock().unwrap().get(key).map(|e| (e.clone(), None)) };
+        let opened = there.then(|| self.named(dir, &md5)).and_then(|path| { let file = std::fs::File::open(&path).ok()?; Some((stamped(&file)?, file, path)) });
+        let stamp = opened.as_ref().map(|o| o.0);
+        let known = {
+            let mut entries = self.entries.lock().unwrap();
+            let known = entries.get(key).filter(|e| stamp.is_some() && e.stamp == stamp).cloned();
+            if known.is_none() { entries.remove(key); }
+            known
+        };
+        let (stamp, file, path) = opened?;
+        let e = match known {
+            Some(e) => e,
+            None => {
+                let (e, at, _) = located(&file, key, stamp.3)?;
+                let e = Arc::new(Entry { stamp: Some(stamp), at, ..e });
+                self.entries.lock().unwrap().insert(key.to_string(), e.clone());
+                self.record(key);
+                e
+            }
+        };
+        Some((e, Some((file, path))))
     }
 
     #[cfg(test)]
@@ -486,19 +518,18 @@ impl Zone {
         (body.len() as u64 == len).then(|| Entry { body: Arc::new(body), ..e })
     }
 
-    pub fn resolve(&self, key: &str, request: &[(String, String)]) -> String {
-        self.kept(&mut self.entries.lock().unwrap(), key).and_then(|(e, _)| e.other_key(key, request)).unwrap_or_else(|| key.to_string())
+    pub fn resolve<'k>(&self, key: &'k str, request: &[(String, String)]) -> Cow<'k, str> {
+        self.kept(key).and_then(|(e, _)| e.other_key(key, request)).map_or(Cow::Borrowed(key), Cow::Owned)
     }
 
-    pub fn look(&self, key: &str, request: &[(String, String)]) -> (String, Option<Entry>) {
-        let mut entries = self.entries.lock().unwrap();
-        let found = self.kept(&mut entries, key);
+    pub fn look<'k>(&self, key: &'k str, request: &[(String, String)]) -> (Cow<'k, str>, Option<Found>) {
+        let found = self.kept(key);
         match found.as_ref().and_then(|(e, _)| e.other_key(key, request)) {
-            None => (key.to_string(), found.and_then(opened)),
+            None => (Cow::Borrowed(key), found.and_then(opened)),
             Some(other) => {
                 drop(found);
-                let e = self.kept(&mut entries, &other).and_then(opened);
-                (other, e)
+                let e = self.kept(&other).and_then(opened);
+                (Cow::Owned(other), e)
             }
         }
     }
@@ -541,18 +572,18 @@ impl Zone {
 
     #[cfg(test)]
     pub fn get(&self, key: &str) -> Option<Entry> {
-        let e = self.kept(&mut self.entries.lock().unwrap(), key).map(|k| k.0).filter(|e| e.fresh()).cloned()?;
+        let e = self.kept(key).map(|k| Entry::clone(&k.0)).filter(Entry::fresh)?;
         self.filled(key, e)
     }
 
     #[cfg(test)]
     pub fn stale(&self, key: &str) -> Option<Entry> {
-        let e = self.kept(&mut self.entries.lock().unwrap(), key).map(|k| k.0).cloned()?;
+        let e = self.kept(key).map(|k| Entry::clone(&k.0))?;
         self.filled(key, e)
     }
 
-    pub fn get_open(&self, key: &str) -> Option<Entry> {
-        self.kept(&mut self.entries.lock().unwrap(), key).filter(|k| k.0.fresh()).and_then(opened)
+    pub fn get_open(&self, key: &str) -> Option<Found> {
+        self.kept(key).filter(|k| k.0.fresh()).and_then(opened)
     }
 
     pub fn refresh(&self, key: &str) -> Option<Refresh<'_>> {
@@ -570,7 +601,7 @@ impl Zone {
     pub fn renew(&self, key: &str, (until, updating): (i64, i64), vary: Option<(Vec<String>, &[(String, String)])>) {
         let e = {
             let mut entries = self.entries.lock().unwrap();
-            let Some(e) = entries.get_mut(key) else { return };
+            let Some(e) = entries.get_mut(key).map(Arc::make_mut) else { return };
             (e.until, e.updating) = (until, updating);
             if let Some((names, request)) = vary { e.variant = variant(&names, request); e.vary = names; }
             Entry { body: Arc::default(), ..e.clone() }
@@ -584,16 +615,16 @@ impl Zone {
         crate::spool::open_new(temp_dir, levels).map(|(file, path)| Some(Temp(file, path)))
     }
 
-    pub fn put(&self, (key, at): (&str, &str), (status, ctype, headers, body): (u16, Option<String>, Vec<(String, String)>, Vec<u8>), (length, line, upstream): (Option<usize>, Option<String>, Vec<(String, String)>), (until, updating, error): (i64, i64, i64), (vary, request): (Vec<String>, &[(String, String)]), temp: Option<Temp>) -> Option<String> {
+    pub fn put<U: Into<Lines>>(&self, (key, at): (&str, &str), (status, ctype, headers, body): (u16, Option<String>, Vec<(String, String)>, Vec<u8>), (length, line, upstream): (Option<usize>, Option<String>, U), (until, updating, error): (i64, i64, i64), (vary, request): (Vec<String>, &[(String, String)]), temp: Option<Temp>) -> Option<String> {
         let variant = variant(&vary, request);
         let key = if at == key || (!vary.is_empty() && at == format!("{key}\n{variant}")) { at } else { key };
-        let e = Entry { status, ctype, headers, body: Arc::new(body), length, line, upstream, until, updating, error, vary, variant, stamp: None, at: 0, source: None };
+        let e = Entry { status, ctype, headers, body: Arc::new(body), length, line, upstream: upstream.into(), until, updating, error, vary, variant, stamp: None, at: 0 };
         match temp {
             Some(temp) => if let Err(msg) = self.save_through(key, &e, temp) { return Some(msg) },
             None => self.save(key, &e),
         }
         self.touched(digest(key));
-        self.entries.lock().unwrap().insert(key.to_string(), e);
+        self.entries.lock().unwrap().insert(key.to_string(), Arc::new(e));
         self.record(key);
         None
     }
@@ -661,12 +692,14 @@ fn write_numbered(file: &std::path::Path, data: &[u8]) -> std::io::Result<std::p
     }
 }
 
-type Kept<'a> = (&'a Entry, Option<(std::fs::File, std::path::PathBuf)>);
+type Kept = (Arc<Entry>, Option<(std::fs::File, std::path::PathBuf)>);
 
-fn opened((e, file): Kept) -> Option<Entry> {
-    let (Some((file, path)), Some(stamp)) = (file, e.stamp) else { return Some(e.clone()) };
-    let (start, len) = (e.at, stamp.3.checked_sub(e.at)?);
-    Some(Entry { source: Some(Arc::new(Source { file, path, start, len })), ..e.clone() })
+fn opened((entry, file): Kept) -> Option<Found> {
+    let source = match (file, entry.stamp) {
+        (Some((file, path)), Some(stamp)) => Some(Source { file, path, start: entry.at, len: stamp.3.checked_sub(entry.at)? }),
+        _ => None,
+    };
+    Some(Found { entry, source })
 }
 
 fn stamped(f: &std::fs::File) -> Option<(u64, i64, i64, u64)> {
@@ -735,7 +768,7 @@ fn fs(dir: &std::path::Path) -> Option<(u64, u64)> {
 
 fn encode(key: &str, e: &Entry) -> Vec<u8> {
     let mut fields = vec![key.to_string(), e.status.to_string(), e.until.to_string(), e.updating.to_string(), e.error.to_string(), e.vary.join(","), e.variant.clone(), e.ctype.is_some().to_string(), e.ctype.clone().unwrap_or_default(), e.length.map_or_else(String::new, |n| n.to_string()), e.line.is_some().to_string(), e.line.clone().unwrap_or_default(), e.headers.len().to_string()];
-    fields.extend(e.headers.iter().chain(&e.upstream).flat_map(|(n, v)| [n.clone(), v.clone()]));
+    fields.extend(e.headers.iter().chain(e.upstream.iter()).flat_map(|(n, v)| [n.clone(), v.clone()]));
     let mut out = (fields.len() as u64).to_le_bytes().to_vec();
     for f in fields.iter().map(String::as_bytes).chain([e.body.as_slice()]) {
         out.extend_from_slice(&(f.len() as u64).to_le_bytes());
@@ -777,7 +810,7 @@ fn entry(strings: Vec<String>, body: Arc<Vec<u8>>) -> Option<(String, Entry)> {
     let mut headers: Vec<(String, String)> = strings[13..].chunks_exact(2).map(|h| (h[0].clone(), h[1].clone())).collect();
     let upstream = headers.split_off(count.parse::<usize>().ok()?.min(headers.len()));
     let vary = vary.split(',').filter(|n| !n.is_empty()).map(str::to_string).collect();
-    Some((key, Entry { status: status.parse().ok()?, ctype: (typed == "true").then_some(ctype), headers, body, length: length.parse().ok(), line: (lined == "true").then_some(line), upstream, until: until.parse().ok()?, updating: updating.parse().ok()?, error: error.parse().ok()?, vary, variant, stamp: None, at: 0, source: None }))
+    Some((key, Entry { status: status.parse().ok()?, ctype: (typed == "true").then_some(ctype), headers, body, length: length.parse().ok(), line: (lined == "true").then_some(line), upstream: upstream.into(), until: until.parse().ok()?, updating: updating.parse().ok()?, error: error.parse().ok()?, vary, variant, stamp: None, at: 0 }))
 }
 
 pub fn validity(valid: &[(Option<u16>, Duration)], status: u16) -> Option<Duration> {
@@ -883,7 +916,7 @@ mod tests {
 
     #[test]
     fn conditions_of_what_is_kept() {
-        let entry = |status, headers: &[(&str, &str)]| Entry { status, ctype: None, headers: h(headers), body: Arc::default(), length: None, line: None, upstream: Vec::new(), until: 0, updating: 0, error: 0, vary: Vec::new(), variant: String::new(), stamp: None, at: 0, source: None };
+        let entry = |status, headers: &[(&str, &str)]| Entry { status, ctype: None, headers: h(headers), body: Arc::default(), length: None, line: None, upstream: Lines::default(), until: 0, updating: 0, error: 0, vary: Vec::new(), variant: String::new(), stamp: None, at: 0 };
         let both = [("Last-Modified", "Mon, 02 Mar 2015 17:20:58 GMT"), ("ETag", "\"x\"")];
         assert_eq!(entry(200, &both).conditions(), [("If-Modified-Since", "Mon, 02 Mar 2015 17:20:58 GMT".to_string()), ("If-None-Match", "\"x\"".to_string())]);
         assert_eq!(entry(206, &both[1..]).conditions(), [("If-None-Match", "\"x\"".to_string())]);
@@ -897,7 +930,7 @@ mod tests {
         z.renew("other", (0, 0), None);
         assert!(z.get("k").is_some() && z.stale("other").is_none());
         z.renew("k", (crate::clock::seconds() + 60, 0), Some((vec!["foo".into()], &h(&[("Foo", "a")]))));
-        assert_eq!((z.resolve("k", &h(&[("Foo", "a")])), z.resolve("k", &[])), ("k".to_string(), "k\nfoo:\n".to_string()));
+        assert_eq!((z.resolve("k", &h(&[("Foo", "a")])), z.resolve("k", &[])), ("k".into(), "k\nfoo:\n".into()));
     }
 
     #[test]
@@ -930,7 +963,7 @@ mod tests {
         z.put(("k", &other), answer("d"), (None, None, Vec::new()), valid, (names.clone(), &deflate), None);
         assert_eq!((&**z.get("k").unwrap().body, &**z.get(&other).unwrap().body), (b"g".as_slice(), b"d".as_slice()));
         z.put(("k", &other), answer("n"), (None, None, Vec::new()), valid, (Vec::new(), &deflate), None);
-        assert_eq!((z.resolve("k", &deflate), &**z.get("k").unwrap().body), ("k".to_string(), b"n".as_slice()));
+        assert_eq!((z.resolve("k", &deflate), &**z.get("k").unwrap().body), ("k".into(), b"n".as_slice()));
     }
 
     #[test]
@@ -949,7 +982,7 @@ mod tests {
         assert_eq!((e.status, e.ctype.as_deref(), e.headers.clone(), (*e.body).clone(), e.updating, e.error), (200, Some("text/plain"), headers, b"body".to_vec(), 5, 7));
         assert_eq!(again.resolve("k", &h(&[("Foo", "2")])), "k\nfoo:2\n");
         assert_eq!(again.get("n").map(|e| (e.status, e.ctype, e.until, e.length)), Some((404, None, valid.0 + 1, Some(3))));
-        assert_eq!(again.get("n").map(|e| (e.line, e.upstream)), Some((Some("404 Gone".into()), h(&[("X-A", "a"), ("X-A", "b")]))));
+        assert_eq!(again.get("n").map(|e| (e.line, e.upstream)), Some((Some("404 Gone".into()), h(&[("X-A", "a"), ("X-A", "b")]).into())));
         assert_eq!(e.length, None);
         assert!(decode(&encode("k", &e)[..20]).is_none());
         let whole = encode("k", &e);
@@ -980,7 +1013,7 @@ mod tests {
         let body: Vec<u8> = (0..(3 << 20) + 7).map(|i: usize| (i * 31 % 251) as u8).collect();
         let headers = h(&[("ETag", "\"x\"")]);
         z.put(("k", "k"), (200, Some("text/plain".into()), headers.clone(), body.clone()), (Some(body.len()), None, Vec::new()), (now - 10, 0, 0), (Vec::new(), &[]), None);
-        z.entries.lock().unwrap().get_mut("k").unwrap().body = Arc::default();
+        Arc::make_mut(z.entries.lock().unwrap().get_mut("k").unwrap()).body = Arc::default();
         z.renew("k", (now + 60, 5), Some((vec!["foo".into()], &h(&[("Foo", "1")]))));
         let file = z.file(&dir, "k");
         let (key, e) = decode(&std::fs::read(&file).unwrap()).unwrap();
@@ -1016,7 +1049,7 @@ mod tests {
         let (key, e, at, length) = head(&mut file).unwrap();
         assert_eq!((key.as_str(), length, at + length, file.1), ("k", body.len() as u64, size, at));
         assert!(at < 4096 && e.body.is_empty());
-        assert_eq!((e.status, e.ctype.as_deref(), e.headers, e.upstream, e.length), (200, Some("text/plain"), headers, h(&[("X-A", "a")]), Some(body.len())));
+        assert_eq!((e.status, e.ctype.as_deref(), e.headers, e.upstream, e.length), (200, Some("text/plain"), headers, h(&[("X-A", "a")]).into(), Some(body.len())));
         assert_eq!((e.until, e.updating, e.error, e.vary, e.variant.as_str()), (valid.0, 5, 7, vec!["foo".to_string()], "foo:1\n"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1070,11 +1103,17 @@ mod tests {
         let mut read = vec![0; body.len()];
         std::os::unix::fs::FileExt::read_exact_at(&source.file, &mut read, source.start).unwrap();
         assert!(read == body && source.path == z.file(&dir, "k"));
-        assert!(z.entries.lock().unwrap().get("k").unwrap().source.is_none());
+        let next = z.look("k", &[]).1.unwrap();
+        assert!(Arc::ptr_eq(&e.entry, &next.entry));
+        let until = e.until;
+        z.renew("k", (until + 60, 5), None);
+        assert!(e.until == until && sent(&next.again()) == body);
+        let renewed = z.look("k", &[]).1.unwrap();
+        assert!(renewed.until == until + 60 && sent(&renewed) == body);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn sent(e: &Entry) -> Vec<u8> {
+    fn sent(e: &Found) -> Vec<u8> {
         let source = e.source.as_ref().unwrap();
         let mut read = vec![0; source.len as usize];
         std::os::unix::fs::FileExt::read_exact_at(&source.file, &mut read, source.start).unwrap();
@@ -1093,7 +1132,7 @@ mod tests {
         put("k\nfoo:2\n", "two", &two);
         for (request, at, body) in [(&one, "k", Some("one")), (&two, "k\nfoo:2\n", Some("two")), (&three, "k\nfoo:3\n", None)] {
             let (key, e) = z.look("k", request);
-            assert_eq!((key.as_str(), e.as_ref().map(sent)), (at, body.map(|b| b.as_bytes().to_vec())));
+            assert_eq!((key.as_ref(), e.as_ref().map(sent)), (at, body.map(|b| b.as_bytes().to_vec())));
             assert!(key == z.resolve("k", request) && e.is_none_or(|e| e.fresh()));
         }
         let _ = std::fs::remove_dir_all(&dir);

@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::{DateTime, Local};
@@ -115,6 +116,29 @@ fn request_id() -> String {
     id.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Lines(Option<Arc<Vec<(String, String)>>>);
+
+impl std::ops::Deref for Lines {
+    type Target = [(String, String)];
+
+    fn deref(&self) -> &[(String, String)] {
+        self.0.as_ref().map_or(&[], |lines| lines.as_slice())
+    }
+}
+
+impl From<Vec<(String, String)>> for Lines {
+    fn from(lines: Vec<(String, String)>) -> Lines {
+        Lines((!lines.is_empty()).then(|| Arc::new(lines)))
+    }
+}
+
+impl Lines {
+    pub fn push(&mut self, line: (String, String)) {
+        Arc::make_mut(self.0.get_or_insert_default()).push(line);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Request {
     pub method: String,
@@ -134,7 +158,7 @@ pub struct Request {
     pub body: Vec<u8>,
     pub body_file: Option<PathBuf>,
     pub upstream_past: Option<Box<[Option<String>; 8]>>,
-    pub upstream: Vec<(String, String)>,
+    pub upstream: Lines,
     pub captures: Vec<(String, String)>,
     pub shared: std::rc::Rc<Shared>,
     pub ssl: Option<std::sync::Arc<crate::tls::Session>>,
@@ -146,7 +170,7 @@ impl Request {
         Request {
             method: String::new(), uri: String::new(), target: String::new(), line: String::new(), headers: Vec::new(), host: None,
             server_name: "".into(), peer, local, started: crate::clock::Stamp::now(), pipelined: false, connected: now, requests: 0, length: 0,
-            body: Vec::new(), body_file: None, upstream_past: None, upstream: Vec::new(), captures: Vec::new(),
+            body: Vec::new(), body_file: None, upstream_past: None, upstream: Lines::default(), captures: Vec::new(),
             shared: Default::default(), ssl,
         }
     }
@@ -249,7 +273,7 @@ pub struct Sent {
     pub bytes: usize,
     pub body: usize,
     pub headers: Vec<(String, String)>,
-    pub upstream: Vec<(String, String)>,
+    pub upstream: Lines,
     pub trailers: Vec<(String, String)>,
     pub upstream_addr: Option<String>,
     pub upstream_status: Option<String>,
@@ -620,7 +644,7 @@ pub(crate) mod tests {
             body: b"xy".to_vec(),
             body_file: None,
             upstream_past: None,
-            upstream: Vec::new(),
+            upstream: Lines::default(),
             captures: Vec::new(),
             shared: Default::default(),
             ssl: None,
@@ -866,7 +890,7 @@ pub(crate) mod tests {
         let mut r = request();
         let h = |n: &str, v: &str| (n.to_string(), v.to_string());
         r.headers = vec![h("Cookie", "foo=1, qux=0; bar = 2"), h("cookie", "a; a=1; x=3"), h("X", "a"), h("x", "b"), h("Authorization", "basic dXNlcjpzZWNyZXQ=")];
-        let s = Sent { headers: vec![h("L", "1"), h("L", "2")], upstream: vec![h("Set-Cookie", "s = 5; path=/"), h("Set-Cookie", "t")], trailers: vec![h("T", "x")], ..Sent::default() };
+        let s = Sent { headers: vec![h("L", "1"), h("L", "2")], upstream: vec![h("Set-Cookie", "s = 5; path=/"), h("Set-Cookie", "t")].into(), trailers: vec![h("T", "x")], ..Sent::default() };
         let t = Template::parse("$http_cookie|$http_x|$cookie_foo|$cookie_bar|[$cookie_qux]|[$cookie_a]|$cookie_x|$sent_http_l|$sent_trailer_t|$upstream_cookie_s|[$upstream_cookie_t]|$remote_user").unwrap();
         assert_eq!(t.render(&r, &s), "foo=1, qux=0; bar = 2; a; a=1; x=3|a, b|1, qux=0|2|[]|[]|3|1, 2|x|5|[]|user");
         assert_eq!(Template::parse("$upstream_http_set_cookie").unwrap().render(&r, &s), "s = 5; path=/, t");
