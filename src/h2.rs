@@ -1387,24 +1387,27 @@ pub(crate) async fn exchange(config: Arc<Config>, request: (Asked, Encode), body
 }
 
 async fn exchanging(config: Arc<Config>, (request, encode): (Asked, Encode), (body, taken): (Option<UnboundedReceiver<Vec<u8>>>, impl Fn()), (listen, local, peer, ssl): Addrs, mut origin: Origin, tell: impl Fn(Part), mut sent: watch::Receiver<usize>) {
-    let ((ours, end), (reads, reader)) = (tokio::io::duplex(WAITING + 16384), watch::channel(()));
+    let ((mut ours, end), (reads, reader)) = (tokio::io::duplex(WAITING + 16384), watch::channel(()));
     let (hands, handed) = tokio::sync::oneshot::channel();
-    let theirs = Stream::Pipe(Pipe { end, reader: Some(Box::new(crate::stream::Reader { gone: reader, handing: Some(crate::stream::Handing { to: hands, head: None }) })) });
     let (text, bodiless) = match request {
         Asked::Text(text) => { let head = text.starts_with(b"HEAD "); (Some(text), head) }
         Asked::Fields(fields) => { let head = fields.line.starts_with("HEAD "); origin.fields = Some(fields); (None, head) }
     };
+    let (feed, asked) = if text.is_some() || body.is_some() {
+        let (feed, parts) = crate::stream::parts(WAITING + 16384);
+        (Some(feed), crate::stream::Asked::Parts(parts))
+    } else { (None, crate::stream::Asked::Nothing) };
+    let theirs = Stream::Pipe(Pipe { end, reader: Some(Box::new(crate::stream::Reader { gone: reader, handing: Some(crate::stream::Handing { to: hands, head: None }), asked: Some(asked) })) });
     let connection = Box::pin(crate::http::connection(&config, theirs, (listen, local, peer, ssl), Busy::new(), Some(Box::new(origin)), Vec::new()));
     let (mut reply, mut part, mut told) = (Reply { buf: buffer(), bodiless, comes: None, encode }, Part::default(), 0);
-    let (mut ours, mut to) = tokio::io::split(ours);
     let passes = async move {
-        if let Some(text) = text { let _ = to.write_all(&text).await; }
-        let mut body = body;
-        while let Some(part) = match body.as_mut() { Some(b) => b.recv().await, None => None } {
-            if to.write_all(&part).await.is_err() { return }
+        let Some(feed) = feed else { return };
+        if let Some(text) = text { feed.add(text).await; }
+        let Some(mut body) = body else { return };
+        while let Some(part) = body.recv().await {
+            if !feed.add(part).await { return }
             taken();
         }
-        let _ = to.shutdown().await;
     };
     let mut tell = Telling { tell, ended: false };
     let reads = async move {
@@ -2294,7 +2297,7 @@ mod tests {
                 ours.write_all(&request).await.unwrap();
                 ours.shutdown().await.unwrap();
                 let (_reads, reader) = watch::channel(());
-                let pipe = Stream::Pipe(Pipe { end, reader: Some(Box::new(crate::stream::Reader { gone: reader, handing: None })) });
+                let pipe = Stream::Pipe(Pipe { end, reader: Some(Box::new(crate::stream::Reader { gone: reader, handing: None, asked: None })) });
                 Box::pin(crate::http::connection(&config, pipe, addrs.clone(), Busy::new(), Some(Box::new(origin())), Vec::new())).await;
                 let mut reply = Reply { buf: Vec::new(), bodiless: name.starts_with("HEAD "), comes: None, encode: shown };
                 ours.read_to_end(&mut reply.buf).await.unwrap();
@@ -2327,7 +2330,7 @@ mod tests {
             let mut text = Vec::new();
             head.text(&mut text);
             assert_eq!((text.as_slice(), head.length()), (&b"X-A: bc\r\n\r\n"[..], text.len()));
-            let mut pipe = Stream::Pipe(Pipe { end, reader: Some(Box::new(crate::stream::Reader { gone: watch::channel(()).1, handing: Some(crate::stream::Handing { to, head: Some((head, 10)) }) })) });
+            let mut pipe = Stream::Pipe(Pipe { end, reader: Some(Box::new(crate::stream::Reader { gone: watch::channel(()).1, handing: Some(crate::stream::Handing { to, head: Some((head, 10)) }), asked: None })) });
             assert_eq!(pipe.write(&[0; 4]).await.unwrap(), 4);
             assert!(handed.try_recv().is_err());
             let parts = [&[0; 6][..], b"abcde", b"fghij"].map(std::io::IoSlice::new);

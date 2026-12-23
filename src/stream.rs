@@ -1,6 +1,8 @@
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::io::IoSlice;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -22,7 +24,80 @@ pub enum Stream {
 pub struct Pipe { pub end: tokio::io::DuplexStream, pub reader: Option<Box<Reader>> }
 
 #[derive(Debug)]
-pub struct Reader { pub gone: tokio::sync::watch::Receiver<()>, pub handing: Option<Handing> }
+pub struct Reader { pub gone: tokio::sync::watch::Receiver<()>, pub handing: Option<Handing>, pub asked: Option<Asked> }
+
+#[derive(Debug)]
+pub enum Asked { Nothing, Parts(Parts) }
+
+#[derive(Debug)]
+pub struct Parts(Arc<Mutex<Queue>>);
+
+#[derive(Debug, Default)]
+struct Queue { parts: VecDeque<Vec<u8>>, at: usize, held: usize, most: usize, ended: bool, closed: bool, reader: Option<Waker>, feeder: Option<Waker> }
+
+#[derive(Debug)]
+pub struct Feed(Arc<Mutex<Queue>>);
+
+pub fn parts(most: usize) -> (Feed, Parts) {
+    let queue = Arc::new(Mutex::new(Queue { most, ..Queue::default() }));
+    (Feed(queue.clone()), Parts(queue))
+}
+
+impl Feed {
+    pub async fn add(&self, part: Vec<u8>) -> bool {
+        if part.is_empty() { return true }
+        let reader = {
+            let mut q = self.0.lock().unwrap();
+            if q.closed { return false }
+            q.held += part.len();
+            q.parts.push_back(part);
+            q.reader.take()
+        };
+        if let Some(reader) = reader { reader.wake(); }
+        std::future::poll_fn(|cx| {
+            let mut q = self.0.lock().unwrap();
+            if q.held <= q.most { return Poll::Ready(true) }
+            if q.closed { return Poll::Ready(false) }
+            q.feeder = Some(cx.waker().clone());
+            Poll::Pending
+        }).await
+    }
+}
+
+impl Drop for Feed {
+    fn drop(&mut self) {
+        let reader = { let mut q = self.0.lock().unwrap(); q.ended = true; q.reader.take() };
+        if let Some(reader) = reader { reader.wake(); }
+    }
+}
+
+impl Parts {
+    fn poll_read(&mut self, cx: &mut Context, buf: &mut ReadBuf) -> Poll<std::io::Result<()>> {
+        let mut q = self.0.lock().unwrap();
+        if q.parts.is_empty() {
+            if q.ended { return Poll::Ready(Ok(())) }
+            q.reader = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
+        while buf.remaining() > 0 && let Some(part) = q.parts.front() {
+            let n = buf.remaining().min(part.len() - q.at);
+            buf.put_slice(&part[q.at..q.at + n]);
+            if q.at + n == part.len() { q.parts.pop_front(); q.at = 0; } else { q.at += n; }
+            q.held -= n;
+        }
+        let feeder = if q.held <= q.most { q.feeder.take() } else { None };
+        drop(q);
+        if let Some(feeder) = feeder { feeder.wake(); }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl Drop for Parts {
+    fn drop(&mut self) {
+        let feeder = { let mut q = self.0.lock().unwrap(); q.closed = true; q.parts.clear(); q.feeder.take() };
+        if let Some(feeder) = feeder { feeder.wake(); }
+    }
+}
 
 #[derive(Debug)]
 pub struct Handing { pub to: tokio::sync::oneshot::Sender<crate::h2::Answered>, pub head: Option<(crate::h2::Answered, usize)> }
@@ -34,6 +109,14 @@ impl From<tokio::io::DuplexStream> for Pipe {
 }
 
 impl Pipe {
+    fn poll_read(&mut self, cx: &mut Context, buf: &mut ReadBuf) -> Poll<std::io::Result<()>> {
+        match self.reader.as_mut().and_then(|r| r.asked.as_mut()) {
+            Some(Asked::Nothing) => Poll::Ready(Ok(())),
+            Some(Asked::Parts(parts)) => parts.poll_read(cx, buf),
+            None => Pin::new(&mut self.end).poll_read(cx, buf),
+        }
+    }
+
     fn poll_hand(&mut self, cx: &mut Context, bufs: &[IoSlice]) -> Option<Poll<std::io::Result<usize>>> {
         let left = &mut self.reader.as_mut()?.handing.as_mut()?.head.as_mut()?.1;
         let mut rest = [IoSlice::new(&[]); 8];
@@ -95,7 +178,7 @@ macro_rules! each {
 impl AsyncRead for Stream {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context, buf: &mut ReadBuf) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        let read = match this { Stream::Tcp(s) => Pin::new(s).poll_read(cx, buf), Stream::Server(s, _) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Client(s) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Ktls(s) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Pipe(s) => Pin::new(&mut s.end).poll_read(cx, buf), Stream::Fastcgi(s) => s.poll_read(cx, buf) };
+        let read = match this { Stream::Tcp(s) => Pin::new(s).poll_read(cx, buf), Stream::Server(s, _) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Client(s) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Ktls(s) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Pipe(s) => s.poll_read(cx, buf), Stream::Fastcgi(s) => s.poll_read(cx, buf) };
         let wants = match this { Stream::Tcp(_) | Stream::Pipe(_) | Stream::Fastcgi(_) | Stream::Ktls(_) => false, Stream::Server(s, _) => s.get_ref().1.wants_write(), Stream::Client(s) => s.get_ref().1.wants_write() };
         if wants { let _ = Pin::new(&mut *this).poll_flush(cx); }
         match read {
@@ -365,6 +448,44 @@ pub fn block_on<F: Future>(f: F) -> F::Output {
 mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
+
+    fn asked(asked: Asked) -> Stream {
+        let (end, gone) = (tokio::io::duplex(1).0, tokio::sync::watch::channel(()).1);
+        Stream::Pipe(Pipe { end, reader: Some(Box::new(Reader { gone, handing: None, asked: Some(asked) })) })
+    }
+
+    #[test]
+    fn parts_are_read_in_order_and_let_go_once_they_fit() {
+        block_on(async {
+            assert_eq!(asked(Asked::Nothing).read(&mut [0; 4]).await.unwrap(), 0);
+            let (feed, parts) = parts(4);
+            let mut s = asked(Asked::Parts(parts));
+            let mut buf = [0; 3];
+            assert!(at_once(s.read(&mut buf)).await.is_none());
+            assert!(feed.add(b"ab".to_vec()).await && feed.add(Vec::new()).await && feed.add(b"cd".to_vec()).await);
+            let mut over = Box::pin(feed.add(b"efgh".to_vec()));
+            assert!(at_once(over.as_mut()).await.is_none());
+            assert_eq!((s.read(&mut buf).await.unwrap(), &buf), (3, b"abc"));
+            assert!(at_once(over.as_mut()).await.is_none());
+            assert_eq!((s.read(&mut buf[..1]).await.unwrap(), buf[0]), (1, b'd'));
+            assert!(over.as_mut().await);
+            drop(over);
+            drop(feed);
+            let mut rest = Vec::new();
+            s.read_to_end(&mut rest).await.unwrap();
+            assert_eq!(rest, b"efgh");
+        });
+    }
+
+    #[test]
+    fn parts_nobody_reads_any_more_are_refused() {
+        block_on(async {
+            let (feed, parts) = parts(1);
+            let s = asked(Asked::Parts(parts));
+            let (added, ()) = tokio::join!(feed.add(b"ab".to_vec()), async { drop(s) });
+            assert!(!added && feed.add(Vec::new()).await && !feed.add(b"a".to_vec()).await);
+        });
+    }
 
     async fn pair() -> (TcpStream, TcpStream) {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
