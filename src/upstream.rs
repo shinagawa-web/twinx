@@ -194,6 +194,7 @@ pub struct Upstream {
     pub resolving: Vec<Resolving>,
     pub resolver: Option<(Arc<crate::resolver::Resolver>, Duration)>,
     pub memory: OnceLock<&'static crate::shm::Zone>,
+    addrs: Vec<Box<str>>,
     resolved: RwLock<Option<Arc<Upstream>>>,
     state: Mutex<Vec<State>>,
     zone: OnceLock<Zone>,
@@ -241,7 +242,12 @@ fn now() -> u64 {
 impl Upstream {
     pub fn new(peers: Vec<Peer>) -> Upstream {
         let state = peers.iter().map(|p| State { effective: p.weight, ..State::default() }).collect();
-        Upstream { name: String::new(), sticky_route: Vec::new(), sticky_cookie: None, sticky_learn: None, peers, keepalive: None, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, memory: OnceLock::new(), resolved: RwLock::default(), state: Mutex::new(state), zone: OnceLock::new(), cache: Mutex::default() }
+        let addrs = peers.iter().map(|p| p.addr.to_string().into()).collect();
+        Upstream { addrs, name: String::new(), sticky_route: Vec::new(), sticky_cookie: None, sticky_learn: None, peers, keepalive: None, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, memory: OnceLock::new(), resolved: RwLock::default(), state: Mutex::new(state), zone: OnceLock::new(), cache: Mutex::default() }
+    }
+
+    pub fn addr_text(&self, i: usize) -> &str {
+        &self.addrs[i]
     }
 
     pub fn now(self: &Arc<Self>) -> Arc<Upstream> {
@@ -398,7 +404,8 @@ impl Upstream {
                 let hash = points.partition_point(|p| p.0 < crc32fast::hash(&addr)) as u64;
                 Hashed { addr, hash, rehash: 0, tries: 0, hint: None, session: None }
             }
-            _ => Hashed::new(client),
+            Balance::IpHash => Hashed::new(client),
+            _ => Hashed { addr: Vec::new(), hash: 0, rehash: 0, tries: 0, hint: None, session: None },
         };
         Hashed { hint, session, ..hashed }
     }
