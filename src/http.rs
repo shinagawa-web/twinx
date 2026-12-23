@@ -734,17 +734,21 @@ impl Turns {
         Turns { future: Box::pin(turns(steps.clone())), steps }
     }
 
-    async fn answer(client: Client, asked: Asked) -> Option<Client> {
-        let mut turns = TURNS.with_borrow_mut(Vec::pop).unwrap_or_else(Turns::new);
+    fn begin(client: Client, asked: Asked) -> Turns {
+        let turns = TURNS.with_borrow_mut(Vec::pop).unwrap_or_else(Turns::new);
         turns.steps.set(Some(Step::Asked(client, asked)));
+        turns
+    }
+
+    async fn answer(mut self) -> Option<Client> {
         let client = std::future::poll_fn(|cx| {
-            let _ = turns.future.as_mut().poll(cx);
-            match turns.steps.take() {
+            let _ = self.future.as_mut().poll(cx);
+            match self.steps.take() {
                 Some(Step::Answered(client)) => Poll::Ready(client),
-                other => { turns.steps.set(other); Poll::Pending }
+                other => { self.steps.set(other); Poll::Pending }
             }
         }).await;
-        TURNS.with_borrow_mut(|t| if t.len() < SPARE_TURNS { t.push(turns) });
+        TURNS.with_borrow_mut(|t| if t.len() < SPARE_TURNS { t.push(self) });
         client
     }
 }
@@ -794,17 +798,8 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
         };
         let mut timed_out = None;
         *scan = Scan::default();
-        if let Some(o) = &mut origin && let Some(f) = &o.fields {
-            match spare_room(f, default.level.header_buffer, buffers) {
-                Some(room) => {
-                    phase.reading();
-                    if room > 0 && !f.ended { crate::stream::read_ready(&mut stream, &mut buf, room); }
-                }
-                None => { buf = f.text(); o.fields = None }
-            }
-        }
+        if let Some(f) = origin.as_mut().and_then(|o| o.fields.take()) { buf = f.text() }
         let (end, overflowed, room) = loop {
-            if origin.as_ref().is_some_and(|o| o.fields.is_some()) { break (0, None, 0) }
             if !buf.is_empty() && !(requests == 1 && crate::h2::PREFACE.starts_with(&buf[..buf.len().min(crate::h2::PREFACE.len())])) { phase.reading() }
             let empty = buf.iter().take_while(|&&c| c == b'\r' || c == b'\n').count();
             buf.drain(..empty);
@@ -872,9 +867,30 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
         drop(known);
         let client = Client { config: owned, stream, buf, addrs: (listen, local, peer, ssl), fresh, origin, connected, requests, piped, nodelay, to_https, idle, min_idle };
         let asked = Asked { default: at, end, overflowed, room, timed_out, started, pipelined, phase };
-        let Some(client) = Turns::answer(client, asked).await else { return };
+        let Some(client) = Turns::begin(client, asked).answer().await else { return };
         (owned, stream, buf, ssl, fresh, origin) = (client.config, client.stream, client.buf, client.addrs.3, client.fresh, client.origin);
         (nodelay, idle, min_idle) = (client.nodelay, client.idle, client.min_idle);
+    }
+}
+
+fn begun(config: Arc<Config>, mut stream: Stream, addrs: crate::h2::Addrs, origin: Box<Origin>) -> Result<Turns, impl Future<Output = ()>> {
+    let listen = addrs.0;
+    let at = config.servers.iter().position(|s| s.listen.contains(&listen)).unwrap_or(0);
+    let buffers = |host: Option<&str>| server(&config, listen, host, &Steps::default()).0.level.large_header_buffers;
+    let room = origin.fields.as_ref().and_then(|f| Some((spare_room(f, config.servers[at].level.header_buffer, buffers)?, f.ended)));
+    let Some((room, ended)) = room else { return Err(Box::pin(connection(config, stream, addrs, Busy::new(), Some(origin), Vec::new()))) };
+    let (started, mut phase, mut buf) = (crate::clock::Stamp::now(), Phase::default(), Vec::new());
+    phase.reading();
+    if room > 0 && !ended { crate::stream::read_ready(&mut stream, &mut buf, room); }
+    let asked = Asked { default: at, end: 0, overflowed: None, room: 0, timed_out: None, started, pipelined: false, phase };
+    let (connected, requests, nodelay) = (origin.connected, origin.number, nodelay_settled(&config, listen, addrs.3.is_some()));
+    Ok(Turns::begin(Client { config, stream, buf, addrs, fresh: Some(Busy::new()), origin: Some(origin), connected, requests, piped: false, nodelay, to_https: false, idle: None, min_idle: Duration::ZERO }, asked))
+}
+
+pub(crate) async fn asked(config: Arc<Config>, stream: Stream, addrs: crate::h2::Addrs, origin: Box<Origin>) {
+    match begun(config, stream, addrs, origin) {
+        Ok(turns) => drop(turns.answer().await),
+        Err(connection) => connection.await,
     }
 }
 
@@ -909,7 +925,7 @@ async fn turn(client: Client, asked: Asked, spare: &mut Spare) -> Option<Client>
             ssl: ssl.clone(),
         };
         let parsed = match origin.as_mut().and_then(|o| o.fields.take()) {
-            Some(f) => twinx_engine::request::parse_fields(head_of(&mut r), f.line, f.headers, &default.level),
+            Some(f) => twinx_engine::request::parse_fields(head_of(&mut r), f.line(), f.headers(), &default.level),
             None => parse(&mut r, &buf[..end], &default.level, matches!(stream, Stream::Pipe(_))),
         };
         phase.writing();
@@ -1051,6 +1067,7 @@ async fn turn(client: Client, asked: Asked, spare: &mut Spare) -> Option<Client>
                 always => always.is_some(),
             };
             close(&mut stream, lingers.then(|| lingering(level))).await;
+            spare.headers = r.headers.emptied();
             spare.give_back(r.shared);
             return None;
         }
@@ -1100,10 +1117,10 @@ fn overflow(head: &[u8], first: usize, scan: &mut Scan, buffers: impl Fn(Option<
 
 fn spare_room(fields: &crate::h2::AskedHead, first: usize, buffers: impl Fn(Option<&str>) -> (usize, usize)) -> Option<usize> {
     let (mut start, mut cap, mut used, mut at, mut host) = (0, first, 0, 0, None);
-    let headers = fields.headers.iter().map(|(n, v)| (n.len() + v.len() + 4, Some(v).filter(|_| n == "host")));
-    for (len, named) in std::iter::once((fields.line.len() + 2, None)).chain(headers).chain([(2, None)]) {
+    let headers = fields.headers().map(|(n, v)| (n.len() + v.len() + 4, Some(v).filter(|_| n == "host")));
+    for (len, named) in std::iter::once((fields.line().len() + 2, None)).chain(headers).chain([(2, None)]) {
         while at + len > start + cap {
-            let (number, size) = buffers(host.and_then(|h: &String| valid_host(h.trim_matches([' ', '\t']))).as_deref());
+            let (number, size) = buffers(host.and_then(|h: &str| valid_host(h.trim_matches([' ', '\t']))).as_deref());
             if start + cap - at >= size || used >= number { return None }
             (start, cap, used) = (at, size, used + 1);
         }
@@ -7925,7 +7942,7 @@ pub(crate) mod tests {
                         assert_eq!(spare_room(&fields, first, sizes), overflow(&text, first, &mut Scan::default(), sizes).ok().map(|limit| limit - text.len()), "{first} {case:?}");
                     }
                     let (mut a, mut b) = (request("").1, request("").1);
-                    let read = (parse(&mut a, &text, &level, true), twinx_engine::request::parse_fields(head_of(&mut b), fields.line, fields.headers, &level));
+                    let read = (parse(&mut a, &text, &level, true), twinx_engine::request::parse_fields(head_of(&mut b), fields.line(), fields.headers(), &level));
                     assert_eq!(read.0, read.1, "{minor} {case:?}");
                     let all = |r: Request| (r.method, r.uri, r.target, r.line, r.headers, r.host);
                     assert_eq!(all(a), all(b), "{minor} {case:?}");
