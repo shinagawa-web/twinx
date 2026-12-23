@@ -80,7 +80,7 @@ fn push_direct(var: &Var, r: &Request, out: &mut Vec<u8>) -> bool {
         Var::Https => if r.ssl.is_some() { "on" } else { "" },
         Var::RemotePort => return port(r.peer.get().port(), out),
         Var::ServerPort => return port(r.local.port(), out),
-        Var::RemoteAddr => return ip(&r.peer, out),
+        Var::RemoteAddr => return ip(&r.peer.get(), out),
         Var::ServerAddr => return ip(&r.local, out),
         Var::Http(name) => return put_header(&r.headers, name, out),
         Var::ContentLength if crate::vars::named(&r.headers, "content-length").next().is_some() => return put_header(&r.headers, "content-length", out),
@@ -415,17 +415,17 @@ mod tests {
             }
         }
         let mut r = crate::vars::tests::request();
-        (r.peer, r.local) = ("[::1]:5".parse().unwrap(), "[::ffff:1.2.3.4]:80".parse().unwrap());
+        (r.peer, r.local) = (std::cell::Cell::new("[::1]:5".parse().unwrap()), "[::ffff:1.2.3.4]:80".parse().unwrap());
         r.set_var("mine", "value".into());
         r.set_var("raw", "a\u{10FFE9}".into());
         r.body = b"12345".to_vec();
-        r.headers = vec![h("Transfer-Encoding", "chunked")];
+        r.headers = vec![h("Transfer-Encoding", "chunked")].into();
         ["remote_addr", "server_addr", "mine", "raw", "missing", "content_length"].iter().for_each(|name| same(&r, name));
         r.shared.body_read.set(true);
         same(&r, "content_length");
         r.headers.push(h("Content-Length", "7"));
         same(&r, "content_length");
-        r.peer = SocketAddr::V6(std::net::SocketAddrV6::new(std::net::Ipv6Addr::UNSPECIFIED, 0, 0, 0));
+        r.peer.set(SocketAddr::V6(std::net::SocketAddrV6::new(std::net::Ipv6Addr::UNSPECIFIED, 0, 0, 0)));
         same(&r, "remote_addr");
     }
 
