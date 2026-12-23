@@ -583,6 +583,13 @@ impl Upstream {
         }
     }
 
+    pub async fn take_in_turn(&self, addr: &Addr, tag: usize, h2: bool) -> Option<Conn> {
+        let taken = self.take_for(addr, tag, h2);
+        if taken.is_some() || h2 || self.keepalive.is_none() || self.cache.lock().unwrap().waker.is_none() { return taken }
+        tokio::task::yield_now().await;
+        self.take_for(addr, tag, h2)
+    }
+
     pub fn put(self: &Arc<Self>, mut conn: Conn, addr: Addr, tag: usize) {
         let Some(keepalive) = &self.keepalive else { return };
         let now = crate::clock::tick_instant();
@@ -1170,6 +1177,22 @@ mod tests {
             assert!(idle(&u) == 0 && closed(&c_other));
             wait(|| tasks(&u) + tasks(&u2) == 0).await;
         })).join().unwrap();
+    }
+
+    #[test]
+    fn a_connection_given_back_in_the_same_turn_is_taken() {
+        block_on(async {
+            let (l, addr) = server();
+            let u = keeping(Keepalive { max: 1, ..Keepalive::default() });
+            assert!(std::pin::pin!(u.take_in_turn(&addr.into(), 0, false)).poll(&mut Context::from_waker(Waker::noop())).is_ready());
+            let ((one, _a, one_port), (two, _b, two_port)) = (open(&l).await, open(&l).await);
+            u.put(one, addr.into(), 0);
+            assert_eq!(port(&u.take_in_turn(&addr.into(), 0, false).await), Some(one_port));
+            let (other, mut two) = (u.clone(), Some(two));
+            crate::clock::spawn_local(async move { other.put(two.take().unwrap(), addr.into(), 0) });
+            assert_eq!(port(&u.take_in_turn(&addr.into(), 0, false).await), Some(two_port));
+            assert!(u.take_in_turn(&addr.into(), 0, false).await.is_none());
+        });
     }
 
     #[test]

@@ -5471,7 +5471,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         let (addr, mut held) = (up.peers[i].addr.clone(), Some(up.held(i)));
         last = Some(i);
         listed(&mut addrs, up.addr_text(i));
-        let taken = up.take_for(&addr, tag, level.proxy_h2);
+        let taken = up.take_in_turn(&addr, tag, level.proxy_h2).await;
         let cached = taken.is_some();
         let socket = bind.filter(|_| taken.is_none()).and_then(|b| if let Addr::Inet(a) = &addr { Some(bound(a, b)) } else { None });
         if socket.as_ref().is_some_and(Option::is_none) { return special(500); }
