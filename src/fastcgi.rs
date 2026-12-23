@@ -205,22 +205,23 @@ impl Reading {
 
     fn fill(&mut self, cx: &mut Context, invalid: Option<Invalid>, timed: bool) -> Poll<()> {
         self.buf.drain(..std::mem::take(&mut self.at));
-        self.buf.reserve(CHUNK);
-        let mut spare = ReadBuf::uninit(&mut self.buf.spare_capacity_mut()[..CHUNK]);
+        let held = self.buf.len();
+        self.buf.resize(held + CHUNK, 0);
+        let mut spare = ReadBuf::new(&mut self.buf[held..]);
         let read = self.conn.as_mut().map_or(Poll::Ready(Ok(())), |c| Pin::new(&mut c.stream).poll_read(cx, &mut spare)).map_ok(|()| spare.filled().len());
-        if let Poll::Ready(Ok(n)) = read { unsafe { self.buf.set_len(self.buf.len() + n) } }
+        self.buf.truncate(held + if let Poll::Ready(Ok(n)) = read { n } else { 0 });
         self.received(cx, read, invalid, timed)
     }
 
     fn pass(&mut self, cx: &mut Context, out: &mut ReadBuf) -> Poll<()> {
-        let mut spare = out.take(self.left + BEYOND);
+        let room = out.remaining().min(self.left + BEYOND);
+        let mut spare = ReadBuf::new(out.initialize_unfilled_to(room));
         let read = self.conn.as_mut().map_or(Poll::Ready(Ok(())), |c| Pin::new(&mut c.stream).poll_read(cx, &mut spare)).map_ok(|()| spare.filled().len());
         if let Poll::Ready(Ok(n)) = read {
             let content = n.min(self.left);
             self.buf.clear();
             self.at = 0;
             self.buf.extend_from_slice(&spare.filled()[content..]);
-            unsafe { out.assume_init(content) };
             out.advance(content);
             if content > 0 { self.took(content); }
         }
