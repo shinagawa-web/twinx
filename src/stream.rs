@@ -24,7 +24,7 @@ pub enum Stream {
 pub struct Pipe { pub end: tokio::io::DuplexStream, pub reader: Option<Box<Reader>> }
 
 #[derive(Debug)]
-pub struct Reader { pub gone: tokio::sync::watch::Receiver<()>, pub handing: Option<Handing>, pub asked: Option<Asked> }
+pub struct Reader { pub gone: Gone, pub handing: Option<Handing>, pub asked: Option<Asked> }
 
 #[derive(Debug)]
 pub enum Asked { Nothing, Parts(Parts) }
@@ -99,8 +99,88 @@ impl Drop for Parts {
     }
 }
 
+#[derive(Debug, Default)]
+struct Link { gone: bool, waiting: Vec<Waker>, handed: Option<crate::h2::Answered>, unhanded: bool, taker: Option<Waker> }
+
 #[derive(Debug)]
-pub struct Handing { pub to: tokio::sync::oneshot::Sender<crate::h2::Answered>, pub head: Option<(crate::h2::Answered, usize)> }
+pub struct Reads(Arc<Mutex<Link>>);
+
+#[derive(Clone, Debug)]
+pub struct Gone(Arc<Mutex<Link>>);
+
+#[derive(Debug)]
+pub struct Hand(Arc<Mutex<Link>>);
+
+pub fn link() -> (Reads, Gone, Hand) {
+    let link = Arc::new(Mutex::new(Link::default()));
+    (Reads(link.clone()), Gone(link.clone()), Hand(link))
+}
+
+fn listen(waits: &mut Option<Waker>, cx: &Context) {
+    if waits.as_ref().is_none_or(|w| !w.will_wake(cx.waker())) { *waits = Some(cx.waker().clone()); }
+}
+
+impl Reads {
+    pub fn handed(&self) -> impl Future<Output = Option<crate::h2::Answered>> {
+        std::future::poll_fn(|cx| {
+            let mut link = self.0.lock().unwrap();
+            if link.handed.is_some() || link.unhanded { return Poll::Ready(link.handed.take()) }
+            listen(&mut link.taker, cx);
+            Poll::Pending
+        })
+    }
+}
+
+impl Drop for Reads {
+    fn drop(&mut self) {
+        let waiting = { let mut link = self.0.lock().unwrap(); link.gone = true; std::mem::take(&mut link.waiting) };
+        waiting.into_iter().for_each(Waker::wake);
+    }
+}
+
+impl Gone {
+    fn wait(&self) -> impl Future<Output = ()> {
+        std::future::poll_fn(|cx| {
+            let mut link = self.0.lock().unwrap();
+            if link.gone { return Poll::Ready(()) }
+            if !link.waiting.iter().any(|w| w.will_wake(cx.waker())) { link.waiting.push(cx.waker().clone()); }
+            Poll::Pending
+        })
+    }
+}
+
+impl Hand {
+    pub fn give(self, head: crate::h2::Answered) { self.0.lock().unwrap().handed = Some(head); }
+}
+
+impl Drop for Hand {
+    fn drop(&mut self) {
+        let taker = { let mut link = self.0.lock().unwrap(); link.unhanded = true; link.taker.take() };
+        if let Some(taker) = taker { taker.wake(); }
+    }
+}
+
+#[derive(Default)]
+pub struct Bell(std::cell::Cell<Option<Waker>>);
+
+impl Bell {
+    pub fn ring(&self) {
+        if let Some(waker) = self.0.take() { waker.wake(); }
+    }
+
+    pub fn until(&self, ready: impl Fn() -> bool) -> impl Future<Output = ()> {
+        std::future::poll_fn(move |cx| {
+            if ready() { return Poll::Ready(()) }
+            let mut waits = self.0.take();
+            listen(&mut waits, cx);
+            self.0.set(waits);
+            Poll::Pending
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct Handing { pub to: Hand, pub head: Option<(crate::h2::Answered, usize)> }
 
 impl From<tokio::io::DuplexStream> for Pipe {
     fn from(end: tokio::io::DuplexStream) -> Pipe {
@@ -131,7 +211,7 @@ impl Pipe {
             other => return Some(other),
         };
         *left -= taken;
-        if *left == 0 && let Some(Handing { to, head: Some((head, _)) }) = self.reader.as_mut()?.handing.take() { let _ = to.send(head); }
+        if *left == 0 && let Some(Handing { to, head: Some((head, _)) }) = self.reader.as_mut()?.handing.take() { to.give(head); }
         Some(Poll::Ready(Ok(taken + wrote)))
     }
 }
@@ -395,8 +475,8 @@ impl AsyncRead for Writing<'_, '_> {
 impl Writing<'_, '_> {
     pub async fn gone(&self) {
         use std::os::fd::AsRawFd;
-        let reader = match &**self.0.borrow() { Stream::Pipe(pipe) => pipe.reader.as_ref().map(|r| Box::new(r.gone.clone())), _ => None };
-        if let Some(mut reader) = reader { while reader.changed().await.is_ok() {} return }
+        let reader = match &**self.0.borrow() { Stream::Pipe(pipe) => pipe.reader.as_ref().map(|r| r.gone.clone()), _ => None };
+        if let Some(reader) = reader { return reader.wait().await }
         loop {
             let readable = |cx: &mut Context| self.0.borrow().tcp().map_or(Poll::Pending, |tcp| tcp.poll_read_ready(cx));
             if std::future::poll_fn(readable).await.is_err() { return }
@@ -426,8 +506,8 @@ pub async fn closed(tcp: &TcpStream) {
 
 pub async fn gone(client: &Stream) {
     match client {
-        Stream::Pipe(pipe) => match pipe.reader.as_ref().map(|r| Box::new(r.gone.clone())) {
-            Some(mut reader) => Box::pin(async move { while reader.changed().await.is_ok() {} }).await,
+        Stream::Pipe(pipe) => match &pipe.reader {
+            Some(reader) => reader.gone.wait().await,
             None => std::future::pending().await,
         },
         _ => if let Some(tcp) = client.tcp() { closed(tcp).await },
@@ -450,7 +530,7 @@ mod tests {
     use tokio::io::AsyncReadExt;
 
     fn asked(asked: Asked) -> Stream {
-        let (end, gone) = (tokio::io::duplex(1).0, tokio::sync::watch::channel(()).1);
+        let (end, gone) = (tokio::io::duplex(1).0, link().1);
         Stream::Pipe(Pipe { end, reader: Some(Box::new(Reader { gone, handing: None, asked: Some(asked) })) })
     }
 

@@ -5,7 +5,6 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-use tokio::sync::watch;
 
 use crate::conf::Config;
 use crate::http::{Busy, Origin, Reading};
@@ -541,7 +540,7 @@ struct Open {
     send: i64, recv: i64, head: Option<(Asked, usize)>, ended: bool, reading: Option<Reading>,
     body: Option<UnboundedSender<Vec<u8>>>, taker: Option<UnboundedReceiver<Vec<u8>>>,
     declared: Option<u64>, got: u64, chunked: bool, bad: bool, pending: VecDeque<i64>, queued: i64,
-    answer: Option<Vec<u8>>, sent: usize, end: Option<Ended>, closed: bool, taken: Option<watch::Sender<usize>>, untold: usize,
+    answer: Option<Vec<u8>>, sent: usize, end: Option<Ended>, closed: bool, taken: Option<Taken>, untold: usize,
     number: u64, exchange: u32, block: usize,
     early: Option<bool>,
     at_once: bool,
@@ -988,7 +987,7 @@ impl Connection {
             (s.sent, s.send, self.send, s.untold) = (s.sent + n, s.send - n as i64, self.send - n as i64, s.untold + n);
         }
         let held = s.untold > 0 && s.untold + body.len() - s.sent >= WAITING;
-        if let Some(taken) = s.taken.as_ref().filter(|_| held) { taken.send_modify(|t| *t += std::mem::take(&mut s.untold)); }
+        if let Some(taken) = s.taken.as_ref().filter(|_| held) { taken.add(std::mem::take(&mut s.untold)); }
         s.stalled = (s.sent < body.len()).then(|| s.stalled.filter(|_| s.sent == before).unwrap_or_else(Instant::now));
         if s.sent < body.len() { return }
         (*body, s.sent) = (Vec::new(), 0);
@@ -1042,7 +1041,7 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
             let (tx, config, addrs, number) = (tx.clone(), config.clone(), addrs.clone(), s.exchange);
             let told = tx.clone();
             let origin = Origin { connected: c.started, number: s.number, made, length: s.block, reading: Some(Box::new(move |r, timeout, chunk, at_once| { let _ = told.send((sid, number, Told::Reading(r, timeout, chunk, at_once))); Some(Box::new(move || { let _ = told.send((sid, number, Told::Widen)); }) as Box<dyn FnOnce()>) })), held: s.held.clone(), refuse: None, expired: None, fields: None };
-            let (taken, sent) = watch::channel(0);
+            let (taken, sent) = sending(0);
             s.taken = Some(taken);
             let taken = tx.clone();
             let taken = move || { let _ = taken.send((sid, number, Told::Taken)); };
@@ -1466,13 +1465,48 @@ impl Reply {
     }
 }
 
-pub(crate) async fn exchange(config: Arc<Config>, request: (Asked, Encode), body: (Option<UnboundedReceiver<Vec<u8>>>, impl Fn()), addrs: Addrs, origin: Origin, tell: impl Fn(Part), sent: watch::Receiver<usize>) {
+#[derive(Default)]
+struct Count { sent: std::cell::Cell<usize>, closed: std::cell::Cell<bool>, bell: crate::stream::Bell }
+
+pub(crate) struct Taken(std::rc::Rc<Count>);
+
+#[derive(Clone)]
+pub(crate) struct Sent(std::rc::Rc<Count>);
+
+pub(crate) fn sending(from: usize) -> (Taken, Sent) {
+    let count = std::rc::Rc::new(Count { sent: from.into(), ..Count::default() });
+    (Taken(count.clone()), Sent(count))
+}
+
+impl Taken {
+    pub(crate) fn add(&self, more: usize) {
+        self.0.sent.set(self.0.sent.get() + more);
+        self.0.bell.ring();
+    }
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        self.0.closed.set(true);
+        self.0.bell.ring();
+    }
+}
+
+impl Sent {
+    fn get(&self) -> usize { self.0.sent.get() }
+
+    async fn passed(&self, seen: usize) -> bool {
+        self.0.bell.until(|| self.get() != seen || self.0.closed.get()).await;
+        self.get() != seen
+    }
+}
+
+pub(crate) async fn exchange(config: Arc<Config>, request: (Asked, Encode), body: (Option<UnboundedReceiver<Vec<u8>>>, impl Fn()), addrs: Addrs, origin: Origin, tell: impl Fn(Part), sent: Sent) {
     exchanging(config, request, body, addrs, origin, tell, sent).await;
 }
 
-async fn exchanging(config: Arc<Config>, (request, encode): (Asked, Encode), (body, taken): (Option<UnboundedReceiver<Vec<u8>>>, impl Fn()), (listen, local, peer, ssl): Addrs, mut origin: Origin, tell: impl Fn(Part), mut sent: watch::Receiver<usize>) {
-    let ((mut ours, end), (reads, reader)) = (tokio::io::duplex(WAITING + 16384), watch::channel(()));
-    let (hands, handed) = tokio::sync::oneshot::channel();
+async fn exchanging(config: Arc<Config>, (request, encode): (Asked, Encode), (body, taken): (Option<UnboundedReceiver<Vec<u8>>>, impl Fn()), (listen, local, peer, ssl): Addrs, mut origin: Origin, tell: impl Fn(Part), sent: Sent) {
+    let ((mut ours, end), (reads, reader, hands)) = (tokio::io::duplex(WAITING + 16384), crate::stream::link());
     let (text, bodiless) = match request {
         Asked::Text(text) => { let head = text.starts_with(b"HEAD "); (Some(text), head) }
         Asked::Fields(fields) => { let head = fields.line.starts_with("HEAD "); origin.fields = Some(fields); (None, head) }
@@ -1495,16 +1529,16 @@ async fn exchanging(config: Arc<Config>, (request, encode): (Asked, Encode), (bo
     };
     let mut tell = Telling { tell, ended: false };
     let reads = async move {
-        let _reads = reads;
-        let mut handed = Some(handed);
+        let (reads, mut handing) = (reads, true);
         while part.ended.is_none() {
-            let (room, some) = ((*sent.borrow() + WAITING).saturating_sub(told + part.data.len()), part != Part::default());
+            let seen = sent.get();
+            let (room, some) = ((seen + WAITING).saturating_sub(told + part.data.len()), part != Part::default());
             reply.buf.reserve(8192);
             let mut piece = (&mut ours).take(room as u64);
             tokio::select! {
                 biased;
-                answered = async { match handed.as_mut() { Some(h) => h.await.ok(), None => None } }, if handed.is_some() => {
-                    handed = None;
+                answered = reads.handed(), if handing => {
+                    handing = false;
                     if let Some(answered) = answered {
                         reply.hand(&mut part, &answered);
                         reply.take(&mut part, false);
@@ -1515,14 +1549,14 @@ async fn exchanging(config: Arc<Config>, (request, encode): (Asked, Encode), (bo
                     told += part.data.len();
                     tell.tell(std::mem::take(&mut part));
                 }
-                gone = sent.changed() => if gone.is_err() { return },
+                more = sent.passed(seen) => if !more { return },
             }
         }
         tell.tell(part);
         while ours.read_buf(&mut reply.buf).await.is_ok_and(|n| n > 0) { reply.buf.clear(); }
         recycle(reply.buf);
     };
-    tokio::join!(passes, connection, reads);
+    tokio::join!(biased; passes, connection, reads);
 }
 
 struct Telling<F: Fn(Part)> { tell: F, ended: bool }
@@ -2496,7 +2530,7 @@ mod tests {
                 let (mut ours, end) = tokio::io::duplex(1 << 20);
                 ours.write_all(&request).await.unwrap();
                 ours.shutdown().await.unwrap();
-                let (_reads, reader) = watch::channel(());
+                let (_reads, reader, _) = crate::stream::link();
                 let pipe = Stream::Pipe(Pipe { end, reader: Some(Box::new(crate::stream::Reader { gone: reader, handing: None, asked: None })) });
                 Box::pin(crate::http::connection(&config, pipe, addrs.clone(), Busy::new(), Some(Box::new(origin())), Vec::new())).await;
                 let mut reply = Reply { buf: Vec::new(), bodiless: name.starts_with("HEAD "), comes: None, encode: shown };
@@ -2504,7 +2538,7 @@ mod tests {
                 let mut old = Part::default();
                 reply.take(&mut old, true);
                 let old_log = logged();
-                let (_taken, sent) = watch::channel(1 << 20);
+                let (_taken, sent) = sending(1 << 20);
                 let new = std::cell::RefCell::new(Part::default());
                 exchange(config.clone(), (Asked::Text(request), shown), (None, || {}), addrs.clone(), origin(), |part| add(&mut new.borrow_mut(), part), sent).await;
                 let (new, new_log) = (new.into_inner(), logged());
@@ -2520,22 +2554,26 @@ mod tests {
         assert!(heads > 35, "{heads}");
     }
 
+    fn polled<F: Future>(f: F) -> Option<F::Output> {
+        match std::pin::pin!(f).poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) { std::task::Poll::Ready(out) => Some(out), std::task::Poll::Pending => None }
+    }
+
     #[test]
     fn a_head_is_handed_over_once_all_of_it_is_written() {
         crate::stream::block_on(async {
             let (mut ours, end) = tokio::io::duplex(8);
-            let (to, mut handed) = tokio::sync::oneshot::channel();
+            let (reads, gone, to) = crate::stream::link();
             let mut head = Answered::new(200);
             head.add("X-A", &["b", "c"]);
             let mut text = Vec::new();
             head.text(&mut text);
             assert_eq!((text.as_slice(), head.length()), (&b"X-A: bc\r\n\r\n"[..], text.len()));
-            let mut pipe = Stream::Pipe(Pipe { end, reader: Some(Box::new(crate::stream::Reader { gone: watch::channel(()).1, handing: Some(crate::stream::Handing { to, head: Some((head, 10)) }), asked: None })) });
+            let mut pipe = Stream::Pipe(Pipe { end, reader: Some(Box::new(crate::stream::Reader { gone, handing: Some(crate::stream::Handing { to, head: Some((head, 10)) }), asked: None })) });
             assert_eq!(pipe.write(&[0; 4]).await.unwrap(), 4);
-            assert!(handed.try_recv().is_err());
+            assert!(polled(reads.handed()).is_none());
             let parts = [&[0; 6][..], b"abcde", b"fghij"].map(std::io::IoSlice::new);
             assert_eq!(pipe.write_vectored(&parts).await.unwrap(), 14);
-            assert_eq!(handed.try_recv().unwrap().fields().0, [(&b"X-A"[..], &b"bc"[..])]);
+            assert_eq!(polled(reads.handed()).unwrap().unwrap().fields().0, [(&b"X-A"[..], &b"bc"[..])]);
             let mut got = [0; 8];
             ours.read_exact(&mut got).await.unwrap();
             assert_eq!(&got, b"abcdefgh");
@@ -2602,7 +2640,7 @@ mod tests {
         let whole = || Some(Ended::Whole(Vec::new()));
         let kinds = |out: &mut Vec<u8>| frames_in(&std::mem::take(out)).iter().map(|f| (f.0, f.1, f.3.len())).collect::<Vec<_>>();
         let start = |send: i64| {
-            let (mut c, (taken, sent)) = (connection(), watch::channel(0));
+            let (mut c, (taken, sent)) = (connection(), sending(0));
             c.streams.insert(1, Open { send, ended: true, chunk: 16384, taken: Some(taken), ..Open::default() });
             c.answer(1, Part { hints: Vec::new(), head: Some((header_block(200, &[], false), false)), data: b"abc".to_vec(), ended: None });
             c.send_data();
@@ -2639,20 +2677,20 @@ mod tests {
         c.streams.insert(1, Open::default());
         c.answer(1, part(b"", Some(Ended::Cut)));
         assert_eq!((kinds(&mut c.out), c.streams.len()), (vec![(RST_STREAM, 0, 4)], 0));
-        let (mut c, mut sent) = start(1 << 20);
+        let (mut c, sent) = start(1 << 20);
         c.send = 1 << 20;
         c.answer(1, part(&vec![b'x'; WAITING - 4], None));
         c.send_data();
-        assert!(!sent.has_changed().unwrap());
+        assert_eq!((sent.get(), sent.0.closed.get()), (0, false));
         c.answer(1, part(b"y", None));
         c.send_data();
-        assert_eq!(*sent.borrow_and_update(), WAITING);
+        assert_eq!(sent.get(), WAITING);
         c.streams.get_mut(&1).unwrap().send = 1;
         c.answer(1, part(&vec![b'x'; WAITING], None));
         c.send_data();
-        assert_eq!(*sent.borrow_and_update(), WAITING + 1);
+        assert_eq!(sent.get(), WAITING + 1);
         assert_eq!(c.frame(RST_STREAM, 0, 1, &[0, 0, 0, 8]), Ok(()));
-        assert!(sent.has_changed().is_err());
+        assert!(sent.0.closed.get());
     }
 
     fn frames_in(mut buf: &[u8]) -> Vec<(u8, u8, u32, Vec<u8>)> {

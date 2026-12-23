@@ -9,7 +9,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
 use quinn::{Connection, RecvStream, Runtime, SendStream};
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, mpsc};
 use twinx_engine::by_name::ByName;
 
 use crate::conf::Config;
@@ -774,57 +774,51 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
     let head = if large || first.is_some() || fields.is_empty() { None } else { crate::h2::request(fields.into_iter(), ended, b"HTTP/3.0") };
     let (request, made, chunked) = head.map_or_else(|| (crate::h2::Asked::refused(), 0, false), |h| (h.asked, h.made, h.chunked));
     let (body, taker) = if ended { (None, None) } else { let (tx, rx) = mpsc::unbounded_channel(); (Some(tx), Some(rx)) };
-    let (timing, told) = (Rc::new(Cell::new(None)), Rc::new(Notify::new()));
-    let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let tell = |timing: &Rc<Cell<Option<std::time::Duration>>>, told: &Rc<Notify>| {
-        let (timing, told) = (timing.clone(), told.clone());
-        Box::new(move |r, timeout, _, _| { if r != crate::http::Reading::Discarded { timing.set(Some(timeout)); told.notify_one(); } None }) as Box<dyn FnOnce(crate::http::Reading, std::time::Duration, usize, bool) -> Option<Box<dyn FnOnce()>>>
+    let turns = &Rc::new(Turns::default());
+    let expired = (!ended).then(|| Arc::new(AtomicBool::new(false)));
+    let tell = || {
+        let turns = turns.clone();
+        Box::new(move |r, timeout, _, _| { if r != crate::http::Reading::Discarded { turns.timing.set(Some(timeout)); turns.reading.ring(); } None }) as Box<dyn FnOnce(crate::http::Reading, std::time::Duration, usize, bool) -> Option<Box<dyn FnOnce()>>>
     };
-    let origin = |made, refuse| Origin { connected, number, made, length: block.len(), reading: Some(tell(&timing, &told)), held: Default::default(), refuse, expired: Some(expired.clone()), fields: None };
-    let (tx, mut rx) = mpsc::unbounded_channel::<Part>();
-    let (taken, sent) = watch::channel(0);
-    let (reset, cancelled) = tokio::sync::oneshot::channel::<u32>();
-    let (wrong, bad) = tokio::sync::oneshot::channel::<()>();
-    let (answered, done) = tokio::sync::oneshot::channel::<()>();
-    let (current, started) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(false)));
-    let telling = |at: u8| { let (tx, current) = (tx.clone(), current.clone()); move |part| if current.get() == at { let _ = tx.send(part); } };
-    let (queued, freed) = (Rc::new(Cell::new(0usize)), Rc::new(Notify::new()));
-    let taken_part = { let (queued, freed) = (queued.clone(), freed.clone()); move || { queued.set(queued.get().saturating_sub(1)); freed.notify_one(); } };
+    let origin = |made, refuse| Origin { connected, number, made, length: block.len(), reading: (!ended).then(tell), held: Default::default(), refuse, expired: expired.clone(), fields: None };
+    let (taken, sent) = crate::h2::sending(0);
+    let telling = |at: u8| move |part| if turns.current.get() == at && !turns.answered.get() { turns.parts.borrow_mut().push_back(part); };
+    let taken_part = || { turns.queued.set(turns.queued.get().saturating_sub(1)); turns.reading.ring(); };
     let first = crate::h2::exchange(config.clone(), (request, encode), (taker, taken_part), addrs.clone(), origin(made, large.then_some(494)), telling(0), sent.clone());
-    let (again, writing_started, refused) = (telling(1), started.clone(), current.clone());
     let exchanging = async move {
         tokio::select! {
             biased;
-            Ok(()) = bad => {
-                if writing_started.get() { return drop(tx.send(Part { ended: Some(Ended::Cut), ..Part::default() })) }
-                drop(tx);
-                crate::h2::exchange(config, (crate::h2::Asked::refused(), encode), (None, || {}), addrs, origin(0, None), again, sent).await;
+            () = turns.exchanging.until(|| turns.wrong.get()), if !ended => {
+                if turns.started.get() { telling(1)(Part { ended: Some(Ended::Cut), ..Part::default() }); } else {
+                    crate::h2::exchange(config, (crate::h2::Asked::refused(), encode), (None, || {}), addrs, origin(0, None), telling(1), sent).await;
+                }
             }
             () = first => {}
         }
+        turns.over.set(true);
     };
-    let (timing, told, expired) = (timing.clone(), told.clone(), expired.clone());
+    let expired = expired.clone();
     let reading = async move {
         let Some(body) = body else { return };
-        let (mut done, mut got, mut heard) = (done, 0u64, Instant::now());
+        let refuse = || { turns.current.set(1); turns.wrong.set(true); turns.exchanging.ring(); };
+        let (mut got, mut heard) = (0u64, Instant::now());
         loop {
-            let late = timing.get().map(|timeout| tokio::time::Instant::from_std(heard + timeout));
-            let room = queued.get() == 0;
+            let late = turns.timing.get().map(|timeout| tokio::time::Instant::from_std(heard + timeout));
+            let room = turns.queued.get() == 0;
             let frame = tokio::select! {
                 biased;
                 frame = read_frame(&mut recv, &mut frames), if room => frame,
-                () = freed.notified(), if !room => { heard = Instant::now(); continue }
-                _ = &mut done => {
+                () = turns.reading.until(|| turns.queued.get() == 0), if !room => { heard = Instant::now(); continue }
+                () = turns.reading.until(|| turns.answered.get()) => {
                     let _ = recv.stop(NO_ERROR.into());
                     return session.cancel(sid);
                 }
-                () = told.notified(), if late.is_none() => { heard = Instant::now(); continue }
+                () = turns.reading.until(|| turns.timing.get().is_some()), if late.is_none() => { heard = Instant::now(); continue }
                 () = tokio::time::sleep_until(late.unwrap_or_else(tokio::time::Instant::now)), if room && late.is_some() => {
-                    expired.store(true, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(expired) = &expired { expired.store(true, Ordering::Relaxed); }
                     let _ = recv.stop(GENERAL_PROTOCOL_ERROR.into());
                     session.cancel(sid);
-                    let _ = reset.send(GENERAL_PROTOCOL_ERROR);
-                    return;
+                    return turns.reset.set(Some(GENERAL_PROTOCOL_ERROR));
                 }
             };
             heard = Instant::now();
@@ -832,57 +826,85 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
                 Some(Ok((DATA, data))) if data.is_empty() => {}
                 Some(Ok((DATA, data))) => {
                     got += data.len() as u64;
-                    if declared.is_some_and(|n| got > n) { refused.set(1); let _ = wrong.send(()); return }
-                    queued.set(queued.get() + 1);
-                    if chunked && !data.is_empty() { let _ = body.send([format!("{:x}\r\n", data.len()).as_bytes(), &data, b"\r\n"].concat()); } else { let _ = body.send(data); }
+                    if declared.is_some_and(|n| got > n) { return refuse() }
+                    turns.queued.set(turns.queued.get() + 1);
+                    if chunked { let _ = body.send([format!("{:x}\r\n", data.len()).as_bytes(), &data, b"\r\n"].concat()); } else { let _ = body.send(data); }
                 }
                 Some(Ok(_)) => {}
                 Some(Err(Broken::Reset)) => {
                     session.cancel(sid);
-                    let _ = reset.send(NO_ERROR);
-                    return;
+                    return turns.reset.set(Some(NO_ERROR));
                 }
                 Some(Err(_)) => return,
                 None => break,
             }
         }
-        if declared.is_some_and(|n| got < n) { refused.set(1); let _ = wrong.send(()); return }
+        if declared.is_some_and(|n| got < n) { return refuse() }
         if chunked { let _ = body.send(b"0\r\n\r\n".to_vec()); }
     };
     let writing = async move {
-        let (mut cancelled, mut watching, _answered) = (cancelled, true, answered);
+        turns.write(send, taken).await;
+        turns.answered.set(true);
+        turns.parts.borrow_mut().clear();
+        turns.reading.ring();
+    };
+    tokio::join!(biased; exchanging, reading, writing);
+}
+
+#[derive(Default)]
+struct Turns {
+    parts: RefCell<VecDeque<Part>>,
+    over: Cell<bool>,
+    reset: Cell<Option<u32>>,
+    wrong: Cell<bool>,
+    started: Cell<bool>,
+    answered: Cell<bool>,
+    current: Cell<u8>,
+    queued: Cell<usize>,
+    timing: Cell<Option<std::time::Duration>>,
+    exchanging: crate::stream::Bell,
+    reading: crate::stream::Bell,
+}
+
+enum Next { Part(Part), Reset(u32), Over }
+
+impl Turns {
+    async fn write(&self, mut send: SendStream, taken: crate::h2::Taken) {
+        let mut stopped = std::pin::pin!(send.stopped());
         loop {
-            let part = tokio::select! {
-                part = rx.recv() => part,
-                gone = &mut cancelled, if watching => match gone {
-                    Ok(code) => { let _ = send.reset(code.into()); return }
-                    Err(_) => { watching = false; continue }
-                },
-                _ = send.stopped() => return,
+            let next = std::future::poll_fn(|cx| {
+                if let Some(code) = self.reset.take() { return Poll::Ready(Next::Reset(code)) }
+                if let Some(part) = self.parts.borrow_mut().pop_front() { return Poll::Ready(Next::Part(part)) }
+                if self.over.get() { return Poll::Ready(Next::Over) }
+                stopped.as_mut().poll(cx).map(|_| Next::Over)
+            }).await;
+            let part = match next {
+                Next::Part(part) => part,
+                Next::Reset(code) => { let _ = send.reset(code.into()); return }
+                Next::Over => return,
             };
-            let Some(mut part) = part else { return };
-            started.set(true);
-            let mut out = Vec::new();
+            self.started.set(true);
+            let len = part.data.len();
+            let mut out = Vec::with_capacity(len + part.head.as_ref().map_or(0, |h| h.0.len()) + 32);
             part.hints.iter().for_each(|hint| frame(&mut out, HEADERS, hint));
             if let Some((block, _)) = &part.head { frame(&mut out, HEADERS, block); }
-            if !part.data.is_empty() { frame(&mut out, DATA, &part.data); }
+            if len > 0 { frame(&mut out, DATA, &part.data); }
             if let Some(Ended::Whole(trailers)) = part.ended.as_ref().filter(|e| matches!(e, Ended::Whole(t) if !t.is_empty())) {
                 let mut block = vec![0, 0];
                 trailers.iter().for_each(|(n, v)| literal(&mut block, n, v));
                 frame(&mut out, HEADERS, &block);
             }
-            let len = std::mem::take(&mut part.data).len();
+            let ended = part.ended;
+            drop(part.data);
             if send.write_all(&out).await.is_err() { return }
             drop(out);
-            taken.send_modify(|t| *t += len);
-            match part.ended {
+            match ended {
                 Some(Ended::Whole(_)) => { let _ = send.finish(); return }
                 Some(Ended::Cut) => { let _ = send.reset(INTERNAL_ERROR.into()); return }
-                None => {}
+                None => taken.add(len),
             }
         }
-    };
-    tokio::join!(exchanging, reading, writing);
+    }
 }
 
 async fn finished(recv: &mut RecvStream, buf: &mut Vec<u8>) -> bool {
@@ -1515,12 +1537,12 @@ mod tests {
         let origin = || Origin { connected: Instant::now(), number: 1, made: 0, length: 0, reading: None, held: Default::default(), refuse: None, expired: None, fields: None };
         let head = b"PUT /x HTTP/3.0\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
         crate::stream::block_on(async {
-            let (_taken, sent) = watch::channel(0);
+            let (_taken, sent) = crate::h2::sending(0);
             let (body, taker) = mpsc::unbounded_channel();
             let _ = body.send(b"0\r\n\r\n".to_vec());
             drop(body);
             crate::h2::exchange(config.clone(), (crate::h2::Asked::Text(head.clone()), encode), (Some(taker), || {}), addrs.clone(), origin(), |_| {}, sent).await;
-            let (taken, sent) = watch::channel(0);
+            let (taken, sent) = crate::h2::sending(0);
             let (body, taker) = mpsc::unbounded_channel::<Vec<u8>>();
             let reset = async { tokio::time::sleep(std::time::Duration::from_millis(200)).await; drop((taken, body)) };
             let started = Instant::now();
@@ -1750,6 +1772,43 @@ mod tests {
         let logged = std::fs::read_to_string(&log).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(logged, "/x:499:\n");
+    }
+
+    #[test]
+    fn a_stream_reset_in_its_body_or_stopped_in_its_answer_ends_the_request() {
+        let dir = std::env::temp_dir().join(format!("twinx-h3-ends-{}", std::process::id()));
+        let log = dir.join("access.log");
+        let watched = log.clone();
+        let config = configured(&dir, &format!("location / {{ root {}; dav_methods PUT; }}", dir.display()));
+        std::fs::write(dir.join("large"), vec![b'x'; 4 << 20]).unwrap();
+        let got = Rc::new(RefCell::new(None));
+        let seen = got.clone();
+        over_quic(config, |conn| async move {
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            send.write_all(&head("/large", &[])).await.unwrap();
+            send.finish().unwrap();
+            let answered = status(&mut recv).await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            recv.stop(0x10c_u32.into()).unwrap();
+            for _ in 0..500 {
+                if std::fs::read_to_string(&watched).is_ok_and(|l| !l.is_empty()) { break }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            let mut out = Vec::new();
+            let mut block = vec![0, 0];
+            for (n, v) in [(":method", "PUT"), (":scheme", "https"), (":path", "/put"), (":authority", "localhost"), ("content-length", "10")] { literal(&mut block, n.as_bytes(), v.as_bytes()); }
+            frame(&mut out, HEADERS, &block);
+            frame(&mut out, DATA, b"four");
+            send.write_all(&out).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            send.reset(0x10c_u32.into()).unwrap();
+            let reset = tokio::time::timeout(std::time::Duration::from_secs(5), recv.received_reset()).await.ok().and_then(|r| r.ok().flatten()).map(u64::from);
+            *seen.borrow_mut() = Some((answered, reset));
+        });
+        let logged = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((got.borrow().clone(), logged.as_str()), (Some((Some("200".to_string()), Some(u64::from(NO_ERROR)))), "/large:200:\n"));
     }
 
     #[test]
