@@ -1,7 +1,8 @@
 use std::io::Write;
+use std::net::SocketAddr;
 
 use crate::fastcgi::{BEGIN_REQUEST, PARAMS, record};
-use crate::vars::{Evaluate, Now, Part, Request, Sent, Template, Var};
+use crate::vars::{Evaluate, Files, Now, Part, Request, Sent, Template, Var};
 
 const CACHE_HIDDEN: [&str; 6] = ["HTTP_IF_MODIFIED_SINCE", "HTTP_IF_UNMODIFIED_SINCE", "HTTP_IF_NONE_MATCH", "HTTP_IF_MATCH", "HTTP_RANGE", "HTTP_IF_RANGE"];
 const FASTCGI_PAIRS: usize = 24;
@@ -36,15 +37,42 @@ fn push_text(text: &str, out: &mut Vec<u8>) {
     if crate::vars::plain(text.as_bytes()) { out.extend_from_slice(text.as_bytes()) } else { out.extend(crate::vars::bytes(text)) }
 }
 
+fn put<'a>(texts: impl IntoIterator<Item = &'a str>, out: &mut Vec<u8>) -> bool {
+    let start = out.len();
+    for text in texts {
+        if !crate::vars::plain(text.as_bytes()) { out.truncate(start); return false }
+        out.extend_from_slice(text.as_bytes());
+    }
+    true
+}
+
+fn put_header(headers: &[(String, String)], name: &str, out: &mut Vec<u8>) -> bool {
+    let sep = if name.eq_ignore_ascii_case("cookie") { "; " } else { ", " };
+    put(crate::vars::named(headers, name).enumerate().flat_map(|(i, v)| [if i == 0 { "" } else { sep }, v]), out)
+}
+
+fn put_file(var: &Var, files: &Files, r: &Request, out: &mut Vec<u8>) -> bool {
+    match var {
+        Var::FastcgiScriptName => files.fastcgi_split(r, |script, index, _| put([script, index], out)),
+        Var::FastcgiPathInfo => files.fastcgi_split(r, |_, _, info| put([info], out)),
+        Var::DocumentRoot => files.fixed_root().is_some_and(|root| put([root], out)),
+        _ => files.below_root(r).is_none_or(|rest| files.fixed_root().is_some_and(|root| put([root, rest], out))),
+    }
+}
+
 fn push_direct(var: &Var, r: &Request, out: &mut Vec<u8>) -> bool {
     let port = |port: u16, out: &mut Vec<u8>| port == 0 || write!(out, "{port}").is_ok();
+    let ip = |addr: &SocketAddr, out: &mut Vec<u8>| !crate::unix::is(addr) && write!(out, "{}", addr.ip()).is_ok();
+    let args = || r.args_at().and_then(|at| r.target.get(at + 1..)).unwrap_or_default();
     let text = match var {
         Var::Uri | Var::RequestMethod if r.method.is_empty() => "",
         Var::Uri => &r.uri,
         Var::RequestMethod => &r.method,
         Var::Request => &r.line,
         Var::RequestUri => r.request_uri(),
-        Var::Args => r.args_at().and_then(|at| r.target.get(at + 1..)).unwrap_or_default(),
+        Var::Args => args(),
+        Var::IsArgs => if args().is_empty() { "" } else { "?" },
+        Var::NginxVersion => env!("CARGO_PKG_VERSION"),
         Var::Host => r.host.as_deref().unwrap_or(&r.server_name),
         Var::ServerName => &r.server_name,
         Var::ServerProtocol => r.line.split(' ').filter(|w| !w.is_empty()).nth(2).unwrap_or_default(),
@@ -52,11 +80,16 @@ fn push_direct(var: &Var, r: &Request, out: &mut Vec<u8>) -> bool {
         Var::Https => if r.ssl.is_some() { "on" } else { "" },
         Var::RemotePort => return port(r.peer.port(), out),
         Var::ServerPort => return port(r.local.port(), out),
+        Var::RemoteAddr => return ip(&r.peer, out),
+        Var::ServerAddr => return ip(&r.local, out),
+        Var::Http(name) => return put_header(&r.headers, name, out),
+        Var::ContentLength if crate::vars::named(&r.headers, "content-length").next().is_some() => return put_header(&r.headers, "content-length", out),
+        Var::ContentLength => return r.read_length().is_none_or(|n| write!(out, "{n}").is_ok()),
+        Var::DocumentRoot | Var::RequestFilename | Var::FastcgiScriptName | Var::FastcgiPathInfo => return r.shared.files.borrow().as_ref().is_none_or(|files| put_file(var, files, r, out)),
+        Var::User(name) => return r.shared.vars.borrow().iter().find(|v| v.0 == *name).is_some_and(|v| put([v.1.as_str()], out)),
         _ => return false,
     };
-    let plain = crate::vars::plain(text.as_bytes());
-    if plain { out.extend_from_slice(text.as_bytes()) }
-    plain
+    put([text], out)
 }
 
 fn push_value(value: &Template, r: &Request, sent: &Sent, out: &mut Vec<u8>) {
@@ -160,9 +193,8 @@ impl Params<'_> {
         out
     }
 
-    pub fn uwsgi(&self, r: &Request, sent: &Sent, [modifier1, modifier2]: [u8; 2], mut out: Vec<u8>) -> Result<Vec<u8>, usize> {
-        out.clear();
-        out.reserve(self.room(r));
+    pub fn uwsgi(&self, r: &Request, sent: &Sent, [modifier1, modifier2]: [u8; 2], body: usize) -> Result<Vec<u8>, usize> {
+        let mut out = Vec::with_capacity(self.room(r) + body);
         out.extend_from_slice(&[modifier1, 0, 0, modifier2]);
         self.write(Form::Uwsgi, r, sent, &mut out);
         let size = out.len() - 4;
@@ -171,13 +203,14 @@ impl Params<'_> {
         Ok(out)
     }
 
-    pub fn scgi(&self, r: &Request, sent: &Sent, length: u64, mut out: Vec<u8>) -> Vec<u8> {
-        out.clear();
-        out.reserve(self.room(r));
+    pub fn scgi(&self, r: &Request, sent: &Sent, length: u64, body: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.room(r) + body);
         let _ = write!(out, "CONTENT_LENGTH\0{length}\0");
         self.write(Form::Scgi, r, sent, &mut out);
-        let size = format!("{}:", out.len());
-        out.splice(0..0, size.into_bytes());
+        let size = out.len();
+        let _ = write!(out, "{size}:");
+        let prefix = out.len() - size;
+        out.rotate_right(prefix);
         out.push(b',');
         out
     }
@@ -292,8 +325,8 @@ mod tests {
         let sent = Sent { proxy_host: Some("up:81".into()), ..Sent::default() };
         let old = old_params(p, r, &sent);
         for keep in [false, true] { assert!(p.fastcgi(r, &sent, keep, 0) == old_fastcgi(&old, keep), "{old:?}"); }
-        assert!(p.uwsgi(r, &sent, [5, 1], b"left".to_vec()) == packet(&old, [5, 1]), "{old:?}");
-        for length in [0, 12345] { assert!(p.scgi(r, &sent, length, b"left".to_vec()) == netstring(length, &old), "{old:?}"); }
+        assert!(p.uwsgi(r, &sent, [5, 1], 0) == packet(&old, [5, 1]), "{old:?}");
+        for length in [0, 12345] { assert!(p.scgi(r, &sent, length, 0) == netstring(length, &old), "{old:?}"); }
     }
 
     fn requests() -> Vec<Request> {
@@ -342,13 +375,58 @@ mod tests {
     #[test]
     fn variables_written_directly_have_their_usual_value() {
         for r in &requests() {
-            for name in ["uri", "request_method", "request", "request_uri", "args", "host", "server_name", "server_protocol", "scheme", "https", "remote_port", "server_port"] {
+            for name in ["uri", "request_method", "request", "request_uri", "args", "host", "server_name", "server_protocol", "scheme", "https", "remote_port", "server_port", "is_args", "nginx_version", "remote_addr", "server_addr", "http_x_foo", "http_cookie", "http_x_raw", "http_none", "http_empty", "content_type", "content_length", "document_root", "request_filename", "fastcgi_script_name", "fastcgi_path_info"] {
                 let t = Template::parse(&format!("${name}")).unwrap();
                 let mut out = Vec::new();
                 push_value(&t, r, &Sent::default(), &mut out);
                 assert_eq!(out, crate::vars::bytes(&t.render(r, &Sent::default())), "{name}");
             }
         }
+    }
+
+    #[test]
+    fn files_lengths_and_set_variables_have_their_usual_value() {
+        let t = |v: &str| Some(Template::parse(v).unwrap());
+        let split = |re: &str| twinx_engine::pattern::Regex::new(re, false).ok();
+        let all = [
+            Files { root: "/r".into(), fastcgi_index: Some("index.php".into()), ..Files::default() },
+            Files { root: "/\u{10FFE9}".into(), fastcgi_split: split(r"^(.+\.php)(/.*)$"), fastcgi_index: Some("i\u{10FFE9}".into()), ..Files::default() },
+            Files { root: "/r".into(), root_vars: t("/r/$host"), fastcgi_split: split(r"^(/a/)(.*)$"), fastcgi_index: Some("i".into()), ..Files::default() },
+            Files { alias: Some("/al/".into()), alias_len: Some(3), ..Files::default() },
+            Files { alias: Some("/al".into()), alias_len: Some(100), ..Files::default() },
+            Files { alias: Some("/al".into()), ..Files::default() },
+            Files { alias: Some("/al".into()), alias_vars: t("$host/x"), alias_len: Some(1), ..Files::default() },
+        ];
+        let same = |r: &Request, name: &str| {
+            let t = Template { 0: vec![Part::Var(Var::named(name).unwrap_or(Var::User(name.into())))] };
+            let mut out = b"before".to_vec();
+            push_value(&t, r, &Sent::default(), &mut out);
+            assert_eq!(out[6..], crate::vars::bytes(&t.render(r, &Sent::default())), "{name} {}", r.uri);
+        };
+        for files in all {
+            for uri in ["/", "/a/", "/a/b.php/info", "/a/\u{10FFE9}.php/\u{10FFE9}", "/a.php"] {
+                for rewritten in [false, true] {
+                    let mut r = crate::vars::tests::request();
+                    r.uri = uri.into();
+                    r.shared.rewritten.set(rewritten);
+                    *r.shared.files.borrow_mut() = Some(files.clone());
+                    ["document_root", "request_filename", "fastcgi_script_name", "fastcgi_path_info"].iter().for_each(|name| same(&r, name));
+                }
+            }
+        }
+        let mut r = crate::vars::tests::request();
+        (r.peer, r.local) = ("[::1]:5".parse().unwrap(), "[::ffff:1.2.3.4]:80".parse().unwrap());
+        r.set_var("mine", "value".into());
+        r.set_var("raw", "a\u{10FFE9}".into());
+        r.body = b"12345".to_vec();
+        r.headers = vec![h("Transfer-Encoding", "chunked")];
+        ["remote_addr", "server_addr", "mine", "raw", "missing", "content_length"].iter().for_each(|name| same(&r, name));
+        r.shared.body_read.set(true);
+        same(&r, "content_length");
+        r.headers.push(h("Content-Length", "7"));
+        same(&r, "content_length");
+        r.peer = SocketAddr::V6(std::net::SocketAddrV6::new(std::net::Ipv6Addr::UNSPECIFIED, 0, 0, 0));
+        same(&r, "remote_addr");
     }
 
     #[test]
@@ -361,14 +439,14 @@ mod tests {
         }
         r.headers.clear();
         assert_eq!(params(&[]).fastcgi(&r, &Sent::default(), true, 0), [1, BEGIN_REQUEST, 0, 1, 0, 8, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 1, PARAMS, 0, 1, 0, 0, 0, 0]);
-        assert_eq!(params(&[]).uwsgi(&r, &Sent::default(), [0, 0], Vec::new()), Ok(vec![0, 0, 0, 0]));
-        assert_eq!(params(&[]).scgi(&r, &Sent::default(), 0, Vec::new()), b"17:CONTENT_LENGTH\x000\x00,");
+        assert_eq!(params(&[]).uwsgi(&r, &Sent::default(), [0, 0], 0), Ok(vec![0, 0, 0, 0]));
+        assert_eq!(params(&[]).scgi(&r, &Sent::default(), 0, 0), b"17:CONTENT_LENGTH\x000\x00,");
         let big = [set("A", &"x".repeat(70000), false)];
-        assert_eq!(params(&big).uwsgi(&r, &Sent::default(), [0, 0], Vec::new()), Err(70005));
+        assert_eq!(params(&big).uwsgi(&r, &Sent::default(), [0, 0], 0), Err(70005));
         let two = [set("A", "bc", false), set("QUERY_STRING", "", false)];
-        assert_eq!(params(&two).uwsgi(&r, &Sent::default(), [5, 1], Vec::new()).unwrap(), b"\x05\x17\x00\x01\x01\x00A\x02\x00bc\x0c\x00QUERY_STRING\x00\x00");
+        assert_eq!(params(&two).uwsgi(&r, &Sent::default(), [5, 1], 0).unwrap(), b"\x05\x17\x00\x01\x01\x00A\x02\x00bc\x0c\x00QUERY_STRING\x00\x00");
         let two = [set("SCGI", "1", false), set("HTTP_X", "", false)];
-        assert_eq!(params(&two).scgi(&r, &Sent::default(), 12, Vec::new()), b"33:CONTENT_LENGTH\x0012\x00SCGI\x001\x00HTTP_X\x00\x00,");
+        assert_eq!(params(&two).scgi(&r, &Sent::default(), 12, 0), b"33:CONTENT_LENGTH\x0012\x00SCGI\x001\x00HTTP_X\x00\x00,");
     }
 
     #[test]

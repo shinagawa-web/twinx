@@ -4909,17 +4909,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         None if pass_body && r.body_file.is_none() => &r.body,
         None => &[],
     };
-    let mut set: Vec<(&str, Cow<str>)> = level.proxy_set_header.iter().map(|(n, v, _)| (n.as_str(), v.value(r, &sent))).collect();
-    if te_trailers(level, r) { set.push(("TE", "trailers".into())); }
-    let is_set = |name: &str| set.iter().any(|(n, _)| n.eq_ignore_ascii_case(name));
-    let method = level.proxy_method.as_ref().map_or_else(|| Cow::Borrowed(if cache.is_some() && level.proxy_cache_convert_head && r.method == "HEAD" { "GET" } else { &r.method }), |m| m.value(r, &sent));
-    let room = method.len() + uri.len() + host.len() + body.len() + 128 + set.iter().map(|(n, v)| n.len() + v.len() + 4).sum::<usize>() + r.headers.iter().map(|(n, v)| n.len() + v.len() + 4).sum::<usize>();
-    let mut req = String::with_capacity(room);
-    req.extend([&*method, " ", uri.as_str(), if level.proxy_http_11 { " HTTP/1.1\r\n" } else { " HTTP/1.0\r\n" }]);
-    set.iter().filter(|h| !h.1.is_empty()).for_each(|(n, v)| req.extend([n, ": ", v, "\r\n"]));
-    if !is_set("host") { req.extend(["Host: ", host, "\r\n"]); }
     let revalidate = stale.is_some() && level.proxy_cache_revalidate && !bypass && !scarce && !far;
-    stale.iter().filter(|_| revalidate).flat_map(|e| e.conditions()).filter(|(n, _)| !is_set(n)).for_each(|(n, v)| req.extend([n, ": ", v.as_str(), "\r\n"]));
     let mut unread = Lent::from(&r.shared.unread);
     let chunked = unread.as_ref().is_some_and(|u| u.chunked.is_some());
     let length = match &set_body {
@@ -4929,30 +4919,45 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
             (!chunked && (pass_body || !level.proxy_h2) && (framing(r) != Ok(Some(0)) || header(r, "content-length").is_some())).then(|| had + unread.as_ref().map_or(0, |u| u.left))
         }
     };
-    if pass_body && chunked && !is_set("transfer-encoding") && !level.proxy_h2 { req += "Transfer-Encoding: chunked\r\n"; }
-    if let Some(n) = length.filter(|_| !is_set("content-length")) { let _ = std::fmt::Write::write_fmt(&mut req, format_args!("Content-Length: {n}\r\n")); }
-    let sending = crate::h2::Framing { authority: !is_set("host"), chunked: pass_body && chunked, length: length.unwrap_or(0) };
+    let mut sending = crate::h2::Framing { authority: true, chunked: pass_body && chunked, length: length.unwrap_or(0) };
     let body = if pass_body && chunked && !body.is_empty() { Cow::Owned(chunk(body)) } else { Cow::Borrowed(body) };
-    const WHOLE: &[&str] = &["if-modified-since", "if-unmodified-since", "if-none-match", "if-match", "range", "if-range"];
-    let among = |names: &[&str], n: &str| names.iter().any(|d| d.eq_ignore_ascii_case(n));
-    let dropped = |n: &str| among(PROXY_DROPPED, n) || cache.is_some() && !scarce && !far && among(WHOLE, n);
-    let passed = r.headers.iter().filter(|_| level.proxy_pass_request_headers).filter(|(n, _)| !dropped(n) && !is_set(n));
-    passed.for_each(|(n, v)| req.extend([n.as_str(), ": ", v.as_str(), "\r\n"]));
-    req.push_str("\r\n");
-    let mut req = if crate::vars::plain(req.as_bytes()) { req.into_bytes() } else { crate::vars::bytes(&req) };
-    if let Some(what) = level.proxy_h2.then(|| crate::h2::too_long(&req, sending.authority)).flatten() { error_log(level, r, &format!("too long http2 {what}")); return special(500) }
-    if level.uwsgi {
-        let params = crate::params::Params { set: &level.uwsgi_param, headers: level.uwsgi_pass_request_headers, cached: level.proxy_cache.is_some(), conditions: stale.iter().filter(|_| revalidate).flat_map(|e| e.conditions()).collect() };
-        req = match params.uwsgi(r, &sent, level.uwsgi_modifier, req) {
-            Ok(packet) => packet,
-            Err(n) => { error_log(level, r, &format!("uwsgi request is too big: {n}")); return special(500) }
-        };
-        if let Some(t) = &level.uwsgi_string { req.extend_from_slice(t.as_bytes()) }
-    }
-    if level.scgi {
-        let params = crate::params::Params { set: &level.scgi_param, headers: level.scgi_pass_request_headers, cached: level.proxy_cache.is_some(), conditions: stale.iter().filter(|_| revalidate).flat_map(|e| e.conditions()).collect() };
-        req = params.scgi(r, &sent, if pass_body { length.unwrap_or(0) } else { 0 }, req);
-    }
+    let mut req = if level.uwsgi || level.scgi {
+        let (set, headers) = if level.uwsgi { (&level.uwsgi_param, level.uwsgi_pass_request_headers) } else { (&level.scgi_param, level.scgi_pass_request_headers) };
+        let params = crate::params::Params { set, headers, cached: level.proxy_cache.is_some(), conditions: stale.iter().filter(|_| revalidate).flat_map(|e| e.conditions()).collect() };
+        if level.uwsgi {
+            let mut packet = match params.uwsgi(r, &sent, level.uwsgi_modifier, body.len()) {
+                Ok(packet) => packet,
+                Err(n) => { error_log(level, r, &format!("uwsgi request is too big: {n}")); return special(500) }
+            };
+            if let Some(t) = &level.uwsgi_string { packet.extend_from_slice(t.as_bytes()) }
+            packet
+        } else {
+            params.scgi(r, &sent, if pass_body { length.unwrap_or(0) } else { 0 }, body.len())
+        }
+    } else {
+        let mut set: Vec<(&str, Cow<str>)> = level.proxy_set_header.iter().map(|(n, v, _)| (n.as_str(), v.value(r, &sent))).collect();
+        if te_trailers(level, r) { set.push(("TE", "trailers".into())); }
+        let is_set = |name: &str| set.iter().any(|(n, _)| n.eq_ignore_ascii_case(name));
+        sending.authority = !is_set("host");
+        let method = level.proxy_method.as_ref().map_or_else(|| Cow::Borrowed(if cache.is_some() && level.proxy_cache_convert_head && r.method == "HEAD" { "GET" } else { &r.method }), |m| m.value(r, &sent));
+        let room = method.len() + uri.len() + host.len() + body.len() + 128 + set.iter().map(|(n, v)| n.len() + v.len() + 4).sum::<usize>() + r.headers.iter().map(|(n, v)| n.len() + v.len() + 4).sum::<usize>();
+        let mut req = String::with_capacity(room);
+        req.extend([&*method, " ", uri.as_str(), if level.proxy_http_11 { " HTTP/1.1\r\n" } else { " HTTP/1.0\r\n" }]);
+        set.iter().filter(|h| !h.1.is_empty()).for_each(|(n, v)| req.extend([n, ": ", v, "\r\n"]));
+        if !is_set("host") { req.extend(["Host: ", host, "\r\n"]); }
+        stale.iter().filter(|_| revalidate).flat_map(|e| e.conditions()).filter(|(n, _)| !is_set(n)).for_each(|(n, v)| req.extend([n, ": ", v.as_str(), "\r\n"]));
+        if pass_body && chunked && !is_set("transfer-encoding") && !level.proxy_h2 { req += "Transfer-Encoding: chunked\r\n"; }
+        if let Some(n) = length.filter(|_| !is_set("content-length")) { let _ = std::fmt::Write::write_fmt(&mut req, format_args!("Content-Length: {n}\r\n")); }
+        const WHOLE: &[&str] = &["if-modified-since", "if-unmodified-since", "if-none-match", "if-match", "range", "if-range"];
+        let among = |names: &[&str], n: &str| names.iter().any(|d| d.eq_ignore_ascii_case(n));
+        let dropped = |n: &str| among(PROXY_DROPPED, n) || cache.is_some() && !scarce && !far && among(WHOLE, n);
+        let passed = r.headers.iter().filter(|_| level.proxy_pass_request_headers).filter(|(n, _)| !dropped(n) && !is_set(n));
+        passed.for_each(|(n, v)| req.extend([n.as_str(), ": ", v.as_str(), "\r\n"]));
+        req.push_str("\r\n");
+        let req = if crate::vars::plain(req.as_bytes()) { req.into_bytes() } else { crate::vars::bytes(&req) };
+        if let Some(what) = level.proxy_h2.then(|| crate::h2::too_long(&req, sending.authority)).flatten() { error_log(level, r, &format!("too long http2 {what}")); return special(500) }
+        req
+    };
     req.extend_from_slice(&body);
     if let Some((n, _)) = file.as_ref().filter(|f| chunked && f.0 > 0) { req.extend_from_slice(format!("{n:x}\r\n").as_bytes()); }
     let bind = level.proxy_bind.as_ref().map(|(a, t)| (a.render(r, &Sent::default()), *t)).filter(|(a, _)| !a.is_empty());

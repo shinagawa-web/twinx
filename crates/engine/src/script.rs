@@ -192,10 +192,16 @@ pub fn render(t: &Template, env: &impl Values) -> Rendered {
     out
 }
 
-pub fn joined(headers: &[(String, String)], name: &str, sep: &str) -> Option<String> {
+pub fn named<'a>(headers: &'a [(String, String)], name: &str) -> impl Iterator<Item = &'a str> {
     let same = |n: &str| n.len() == name.len() && n.bytes().zip(name.bytes()).all(|(a, b)| a.eq_ignore_ascii_case(&b) || a == b'_' && b == b'-');
-    let values: Vec<&str> = headers.iter().filter(|(n, _)| same(n)).map(|(_, v)| v.as_str()).collect();
-    (!values.is_empty()).then(|| values.join(sep))
+    headers.iter().filter(move |(n, _)| same(n)).map(|(_, v)| v.as_str())
+}
+
+pub fn joined(headers: &[(String, String)], name: &str, sep: &str) -> Option<String> {
+    let mut values = named(headers, name);
+    let mut out = values.next()?.to_string();
+    values.for_each(|v| out.extend([sep, v]));
+    Some(out)
 }
 
 pub fn cookie(headers: &[(String, String)], name: &str) -> Option<String> {
