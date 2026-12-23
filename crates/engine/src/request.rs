@@ -69,7 +69,8 @@ pub fn parse_switching(to: Head<'_>, head: &[u8], merges_slashes: bool, h2: bool
         *to.target = "/".to_string();
         return Err(405);
     }
-    if target.bytes().any(|c| c == 0 || c == b'\r' || since("1.21") && (c < 0x20 || c == 0x7f)) { return Err(400); }
+    let controls_refused = since("1.21");
+    if target.bytes().any(|c| c == 0 || c == b'\r' || controls_refused && (c < 0x20 || c == 0x7f)) { return Err(400); }
     let target = target.split('#').next().unwrap_or_default();
     if h2 && !target.starts_with('/') { return Err(400); }
     let path = match (!target.starts_with('/')).then(|| target.split_once("://")).flatten() {
@@ -139,7 +140,8 @@ pub fn h3_authority(authority: Option<&str>, host: Option<&str>) -> Result<(), u
 }
 
 pub fn h2_header(name: &str, value: &str, underscores: bool, ignore: bool) -> Result<bool, Option<u16>> {
-    let refused = |c: u8| c == 0 || c == b'\n' || c == b'\r' || c == b':' || since("1.21") && (c <= 0x20 || c == 0x7f);
+    let controls_refused = since("1.21");
+    let refused = |c: u8| c == 0 || c == b'\n' || c == b'\r' || c == b':' || controls_refused && (c <= 0x20 || c == 0x7f);
     if name.bytes().any(refused) || value.bytes().any(|c| c == 0 || c == b'\n' || c == b'\r') { return Err(since("1.23").then_some(400)) }
     let valid = name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_' && underscores);
     Ok(valid || !ignore)
@@ -173,9 +175,10 @@ fn space_in_uri(line: &str) -> Option<(&str, &str, &str)> {
 }
 
 fn header_line(line: &str, flags: NameFlags) -> Result<Option<(&str, &str)>, u16> {
-    let after = usize::from(before("1.21") && line.starts_with(':'));
+    let before_1_21 = before("1.21");
+    let after = usize::from(before_1_21 && line.starts_with(':'));
     let (name, value) = match line[after..].find(':') { Some(i) => (&line[..after + i], &line[after + i + 1..]), None if before("1.31") => (line, ""), None => return Err(400) };
-    let refused = |c: u8| if before("1.21") { c == 0 || c == b'\r' } else { c <= 0x20 || c == 0x7f };
+    let refused = |c: u8| if before_1_21 { c == 0 || c == b'\r' } else { c <= 0x20 || c == 0x7f };
     if name.is_empty() || name.bytes().any(refused) || value.bytes().any(|c| c == b'\r' || c == 0) { return Err(400); }
     let valid = name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || (c == b'_' && flags.underscores));
     Ok((valid || !flags.ignore_invalid).then_some((name, value)))
@@ -278,6 +281,7 @@ fn host_end_before_1_29(b: &[u8]) -> Option<(usize, usize)> {
     #[derive(PartialEq)]
     enum State { Usual, Literal, Rest }
     let (mut len, mut dot, mut state) = (b.len(), b.len(), State::Usual);
+    let controls_refused = since("1.21");
     for (i, &c) in b.iter().enumerate() {
         match c {
             b'.' => { if dot.wrapping_add(1) == i { return None } dot = i }
@@ -285,7 +289,7 @@ fn host_end_before_1_29(b: &[u8]) -> Option<(usize, usize)> {
             b'[' if i == 0 => state = State::Literal,
             b']' if state == State::Literal => { len = i + 1; state = State::Rest }
             b'\0' | b'/' => return None,
-            _ if (c <= 0x20 || c == 0x7f) && since("1.21") => return None,
+            _ if (c <= 0x20 || c == 0x7f) && controls_refused => return None,
             _ => {}
         }
     }

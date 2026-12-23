@@ -45,30 +45,70 @@ impl NginxVersion {
     }
 }
 
-#[track_caller]
-fn known(minor: &str) -> (u32, u32) {
-    match VERSIONS.iter().find(|v| v.minor == minor) {
-        Some(v) => v.number(),
-        None => panic!("unknown nginx minor \"{minor}\""),
+const fn rank(minor: &str) -> Option<u32> {
+    match *minor.as_bytes() {
+        [major @ b'1'..=b'9', b'.', tens @ b'1'..=b'9', units @ b'0'..=b'9'] => Some((major - b'0') as u32 * 100 + (tens - b'0') as u32 * 10 + (units - b'0') as u32),
+        _ => None,
     }
 }
 
+const FIRST: u32 = rank(VERSIONS[0].minor).unwrap();
+const LAST: u32 = FIRST + VERSIONS.len() as u32 - 1;
+
+const _: () = {
+    let mut i = 0;
+    while i < VERSIONS.len() {
+        assert!(rank(VERSIONS[i].minor).unwrap() == FIRST + i as u32, "VERSIONS skips a minor or is out of order");
+        i += 1;
+    }
+};
+
+#[cold]
+#[inline(never)]
 #[track_caller]
-pub fn since(minor: &str) -> bool {
-    chosen().number() >= known(minor)
+fn unknown(minor: &str) -> ! {
+    panic!("unknown nginx minor \"{minor}\"")
 }
 
+#[inline(always)]
+#[track_caller]
+fn known(minor: &str) -> u32 {
+    match rank(minor) {
+        Some(n) if n >= FIRST && n <= LAST => n,
+        _ => unknown(minor),
+    }
+}
+
+#[inline(always)]
+#[track_caller]
+pub fn since(minor: &str) -> bool {
+    CHOSEN.with(Cell::get).rank >= known(minor)
+}
+
+#[inline(always)]
 #[track_caller]
 pub fn before(minor: &str) -> bool {
     !since(minor)
 }
 
+#[derive(Clone, Copy)]
+struct Chosen {
+    version: &'static NginxVersion,
+    rank: u32,
+}
+
+impl Chosen {
+    const fn new(version: &'static NginxVersion) -> Chosen {
+        Chosen { version, rank: rank(version.minor).unwrap() }
+    }
+}
+
 thread_local! {
-    static CHOSEN: Cell<&'static NginxVersion> = const { Cell::new(&DEFAULT) };
+    static CHOSEN: Cell<Chosen> = const { Cell::new(Chosen::new(&DEFAULT)) };
 }
 
 pub fn chosen() -> &'static NginxVersion {
-    CHOSEN.with(Cell::get)
+    CHOSEN.with(Cell::get).version
 }
 
 pub fn directives() -> &'static [Directive] {
@@ -80,13 +120,13 @@ pub fn variables() -> &'static [NginxVariable] {
 }
 
 pub fn with<R>(version: Option<&'static NginxVersion>, f: impl FnOnce() -> R) -> R {
-    struct Restore(&'static NginxVersion);
+    struct Restore(Chosen);
     impl Drop for Restore {
         fn drop(&mut self) {
             CHOSEN.with(|c| c.set(self.0));
         }
     }
-    let _restore = Restore(CHOSEN.with(|c| c.replace(version.unwrap_or(&DEFAULT))));
+    let _restore = Restore(CHOSEN.with(|c| c.replace(Chosen::new(version.unwrap_or(&DEFAULT)))));
     f()
 }
 
@@ -166,6 +206,21 @@ mod tests {
     #[should_panic(expected = "unknown nginx minor \"1.250\"")]
     fn unknown_minor_panics() {
         since("1.250");
+    }
+
+    #[test]
+    fn only_the_minors_of_versions_are_known() {
+        for minor in ["", "1", "1.", "1.3", "1.9", "1.17", "1.32", "1.018", "01.18", "1.18.0", " 1.18", "1.1a", "1,18", "0.18", "2.18", "1.99"] {
+            assert!(std::panic::catch_unwind(|| since(minor)).is_err(), "{minor}");
+            assert!(std::panic::catch_unwind(|| before(minor)).is_err(), "{minor}");
+        }
+        for major in 0..=3 {
+            for minor in 0..=130 {
+                let name = format!("{major}.{minor}");
+                let expected = VERSIONS.iter().any(|v| v.minor == name);
+                assert_eq!(rank(&name).is_some_and(|n| (FIRST..=LAST).contains(&n)), expected, "{name}");
+            }
+        }
     }
 
     #[test]
