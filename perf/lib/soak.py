@@ -191,6 +191,14 @@ def connections(name):
         return sum(1 for line in f if (c := line.split())[3] == "01" and c[1].endswith(ports))
 
 
+def title(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
 def open_files(server):
     n = 0
     for pid in server.pids():
@@ -246,13 +254,14 @@ def latencies(name, kinds, began, seconds, errors, unanswered):
                 at, status, us, *cache = line.split()
                 if "tool" not in k and kinds is CHURN and status != "200":
                     errors[name, kind] += 1
-                if status == "-1":
+                second = max(0, int(int(at) / 1e6 - began))
+                if status == "-1" or second >= seconds:
                     continue
                 done += 1
                 if cache and cache[0] != "-":
                     caches[cache[0]] += 1
                 if not k.get("leaves"):
-                    mine[min(seconds - 1, max(0, int(int(at) / 1e6 - began)))].append(int(us))
+                    mine[second].append(int(us))
         for second, values in mine.items():
             every[second] += values
         p99s = [p99(v) for v in mine.values()]
@@ -350,8 +359,7 @@ def measure(args):
             servers[name].wait()
         check_answers(kinds)
         for s in servers.values():
-            s.workers = set()
-            s.note_workers()
+            s.workers = {pid for pid in s.children() if "cache loader" not in title(pid)}
         samples, load, failures = {n: [] for n in NAMES}, [], []
         errors, unanswered = collections.Counter(), collections.Counter()
         began, begun = time.time(), time.monotonic()
