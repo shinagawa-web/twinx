@@ -1138,7 +1138,7 @@ mod tests {
         let worker = log.split("start worker process ").nth(1).unwrap().lines().next().unwrap();
         std::fs::write(s.dir.join("hold"), format!("{worker}.")).unwrap();
         s.until("held", |s| s.dir.join("held").exists());
-        assert!(std::process::Command::new("kill").args(["-9", worker]).status().unwrap().success());
+        assert!(std::process::Command::new("sh").args(["-c", &format!("kill -9 {worker}")]).status().unwrap().success());
         for zone in ["k", "l", "o"] {
             s.until("released", |s| s.logged(&format!("shared memory zone \"{zone}\" was locked by {worker}\n")) == 1);
         }
