@@ -3,6 +3,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
@@ -3206,7 +3207,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         seen.mark(0);
         let (mut received, mut emptied, mut body_from, wrote) = (0usize, 0usize, None, Cell::new(0));
         let (mut drained, mut opening, mut parts, mut headed_at, mut invalid, mut parsed) = (0, None, Vec::new(), None, None, None);
-        let (mut whole, mut lost, mut owed) = (!streams, None, (0, 0));
+        let (mut whole, mut lost, mut owed) = (false, None, (0, 0));
         refused = None;
         let held = level.fastcgi_buffer_size + level.fastcgi_buffers.0 * level.fastcgi_buffers.1;
         borrow_timer(&mut s.timer);
@@ -3215,9 +3216,11 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
             let mut read = std::pin::pin!(async {
                 let link = RefCell::new(stream);
                 let mut from = Writing(&link);
-                send_within(&mut from, &req, level.fastcgi_send_timeout, &wrote).await?;
-                let (mut sending, mut over) = (streams && feeding.is_some(), false);
+                let went = crate::stream::at_once(send_within(&mut from, &req, level.fastcgi_send_timeout, &wrote)).await.transpose()?.is_some();
+                whole = went && !streams;
+                let (mut sending, mut over) = (!went || streams && feeding.is_some(), false);
                 let mut upload = std::pin::pin!(async {
+                    if !went { Box::pin(send_within(&mut Writing(&link), &req[wrote.get() as usize..], level.fastcgi_send_timeout, &wrote)).await.map_err(Unsent::Server)?; }
                     let (Some(u), Some(c)) = (unread.as_mut(), feeding.as_deref_mut()) else { return Ok(()) };
                     Box::pin(stream_stdin(u, c, &mut Writing(&link), level.max_body, (level.fastcgi_send_timeout, &wrote))).await
                 });
@@ -6207,12 +6210,24 @@ fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std::fs::
         let mut answer = Vec::new();
         let handed = conn.slot.as_ref().and_then(|slot| slot.lock().unwrap().asked.as_ref().map(|h| (h.head_method, h.length)));
         let head_method = handed.map_or_else(|| req.starts_with(b"HEAD "), |h| h.0);
-        bytes[2] += handed.map_or(0, |h| h.1 as u64) + send_with(s, req, file, send).await?;
         let mut cut = false;
-        if let Some(u) = unread {
-            let answered = match s { Stream::Tcp(tcp) => std::os::fd::AsFd::as_fd(tcp).try_clone_to_owned().ok().and_then(|fd| TcpStream::from_std(fd.into()).ok()), _ => None };
-            bytes[2] += Box::pin(pass_body(u, client.as_deref_mut().ok_or(Other(String::new()))?, max, (s, send), answered.as_ref().map(Answered::Tcp).or(ended.map(Answered::Ended)))).await?;
-            cut = u.cut;
+        if conn.slot.is_some() {
+            bytes[2] += handed.map_or(0, |h| h.1 as u64) + send_with(s, req, file, send).await?;
+            if let Some(u) = unread {
+                bytes[2] += Box::pin(pass_body(u, client.as_deref_mut().ok_or(Other(String::new()))?, max, (s, send), ended)).await?;
+                cut = u.cut;
+            }
+        } else {
+            let alone = unread.is_none() && file.is_none_or(|f| f.1 == 0);
+            let went = if alone { send_at_once(s, req).await? } else { Some(0) };
+            bytes[2] += went.unwrap_or(req.len()) as u64;
+            if let Some(went) = went {
+                let body = match unread { Some(u) => Some((u, client.as_deref_mut().ok_or(Other(String::new()))?, max)), None => None };
+                let sent;
+                (sent, cut) = Box::pin(send_until_answered(s, (&req[went..], file, body), send, (&mut answer, level.proxy_buffer_size, level.scgi || level.uwsgi))).await?;
+                bytes[2] += sent;
+                bytes[1] = answer.len() as u64;
+            }
         }
         let begun = std::cell::OnceCell::new();
         let passed = || *begun.get_or_init(Instant::now);
@@ -6553,12 +6568,85 @@ async fn send_up<W: AsyncWrite + Unpin>(to: &mut W, mut data: &[u8], send: Optio
     within(send, tokio::io::AsyncWriteExt::flush(to)).await.ok_or(NoAnswer::TimedOut(SENDING))?.map_err(failed)
 }
 
-enum Answered<'a> { Tcp(&'a TcpStream), Ended(Arc<tokio::sync::Notify>) }
+async fn send_at_once(to: &mut Stream, data: &[u8]) -> Result<Option<usize>, NoAnswer> {
+    let failed = |e: std::io::Error| NoAnswer::Closed(format!("writev() failed {} while {SENDING}", os_error(&e)));
+    let went = crate::stream::at_once(tokio::io::AsyncWriteExt::write(to, data)).await.transpose().map_err(failed)?.unwrap_or(0);
+    if went < data.len() { return Ok(Some(went)) }
+    Ok(crate::stream::at_once(tokio::io::AsyncWriteExt::flush(to)).await.transpose().map_err(failed)?.is_none().then_some(went))
+}
 
-async fn pass_body<C: AsyncRead + Unpin, W: AsyncWrite + Unpin>(u: &mut Unread, client: &mut C, max: u64, (to, send): (&mut W, Option<Duration>), answered: Option<Answered<'_>>) -> Result<u64, NoAnswer> {
+struct Sending<'a, 'b> { to: Writing<'a, 'b>, sent: &'a Cell<u64>, failed: &'a Cell<bool> }
+
+impl AsyncWrite for Sending<'_, '_> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut std::task::Context, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        let wrote = Pin::new(&mut self.to).poll_write(cx, buf);
+        match &wrote { Poll::Ready(Ok(n)) => self.sent.set(self.sent.get() + *n as u64), Poll::Ready(Err(_)) => self.failed.set(true), Poll::Pending => {} }
+        wrote
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut std::task::Context) -> Poll<std::io::Result<()>> {
+        let flushed = Pin::new(&mut self.to).poll_flush(cx);
+        if matches!(flushed, Poll::Ready(Err(_))) { self.failed.set(true); }
+        flushed
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut std::task::Context) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.to).poll_shutdown(cx)
+    }
+}
+
+fn head_came(mut buf: &[u8], cgi: bool) -> bool {
+    loop {
+        let Some(at) = line_end(buf) else { return false };
+        let code = status_code(&buf[..at]);
+        if code.is_none() && !cgi { return true }
+        let Some(end) = lines_end(buf, at) else { return false };
+        if code != Some(103) { return true }
+        buf = &buf[end..];
+    }
+}
+
+type Upload<'a> = (&'a [u8], Option<(&'a std::fs::File, u64, bool)>, Option<(&'a mut Unread, &'a mut Stream, u64)>);
+
+async fn send_until_answered(s: &mut Stream, (head, file, mut body): Upload<'_>, send: Option<Duration>, (answer, most, cgi): (&mut Vec<u8>, usize, bool)) -> Result<(u64, bool), NoAnswer> {
+    let (link, sent, failed) = (RefCell::new(s), Cell::new(0), Cell::new(false));
+    let answered = {
+        let mut sending = std::pin::pin!(async {
+            let mut to = Sending { to: Writing(&link), sent: &sent, failed: &failed };
+            send_with(&mut to, head, file, send).await?;
+            if let Some((u, client, max)) = &mut body { pass_body(u, *client, *max, (&mut to, send), None).await?; }
+            Ok(())
+        });
+        let mut reading = std::pin::pin!(async {
+            let mut from = Writing(&link);
+            while answer.len() < most && !head_came(answer, cgi) {
+                let room = (most - answer.len()).min(4096);
+                match crate::stream::lend(&mut from, answer, room).await {
+                    Ok(0) => return Err(NoAnswer::Closed(format!("{PREMATURE} while {READING_HEAD}"))),
+                    Ok(_) => {}
+                    Err(e) => return Err(NoAnswer::Closed(format!("{} while {READING_HEAD}", read_failed("recv", &e)))),
+                }
+            }
+            Ok(())
+        });
+        tokio::select! {
+            biased;
+            done = &mut sending => match done {
+                Ok(()) => return Ok((sent.get(), false)),
+                Err(e) if failed.get() => if matches!(within(send, &mut reading).await, Some(Ok(()))) { Ok(()) } else { return Err(e) },
+                Err(e) => return Err(e),
+            },
+            read = &mut reading => read,
+        }
+    };
+    if let Some((u, ..)) = body { u.cut = u.left > 0 || u.chunked.is_some(); }
+    answered.map(|()| (sent.get(), true))
+}
+
+async fn pass_body<C: AsyncRead + Unpin, W: AsyncWrite + Unpin>(u: &mut Unread, client: &mut C, max: u64, (to, send): (&mut W, Option<Duration>), ended: Option<Arc<tokio::sync::Notify>>) -> Result<u64, NoAnswer> {
     let (mut buf, mut written) = (vec![0u8; 4096], 0);
     let quiet = |e: NoAnswer| if matches!(e, NoAnswer::TimedOut(_)) { e } else { NoAnswer::Other(String::new()) };
-    let early = || async { match &answered { Some(Answered::Tcp(s)) => drop(s.readable().await), Some(Answered::Ended(n)) => n.notified().await, None => std::future::pending().await } };
+    let early = || async { match &ended { Some(n) => n.notified().await, None => std::future::pending().await } };
     let wait = u.wait;
     let Some(c) = &mut u.chunked else {
         while u.left > 0 {
@@ -7674,6 +7762,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_head_has_come_after_its_empty_line_and_early_hints() {
+        for (buf, cgi, came) in [("HTTP/1.1 200 OK\r\n", false, false), ("HTTP/1.1 200 OK\r\nA: b\r\n\r\n", false, true), ("hello\n", false, true),
+            ("Status: 413\r\n", true, false), ("Status: 413\r\n\r\n", true, true), ("HTTP/1.1 103 Early Hints\r\nA: b\r\n\r\n", false, false),
+            ("HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\n\r\n", false, true)] {
+            assert_eq!(head_came(buf.as_bytes(), cgi), came, "{buf}");
+        }
+    }
+
+    #[test]
+    fn an_answer_ends_the_sending_of_a_body_the_server_does_not_read() {
+        crate::stream::block_on(async {
+            let body = vec![b'x'; 1 << 20];
+            for (said, sent) in [("HTTP/1.1 413 X\r\n\r\n", true), ("HTTP/1.1 413 X\r\n", false)] {
+                let (ours, mut theirs) = tokio::io::duplex(4096);
+                let mut s = Stream::Pipe(ours.into());
+                tokio::io::AsyncWriteExt::write_all(&mut theirs, said.as_bytes()).await.unwrap();
+                if !sent { drop(theirs); }
+                let mut answer = Vec::new();
+                let went = send_until_answered(&mut s, (&body, None, None), Some(Duration::from_secs(5)), (&mut answer, 4096, false)).await;
+                assert_eq!(answer, said.as_bytes());
+                match went { Ok(went) => assert!(sent && went == (4096, true)), Err(e) => assert!(!sent && matches!(e, NoAnswer::Closed(_))) }
+            }
+        });
+    }
+
+    #[test]
     fn a_body_stops_when_the_http2_answer_has_ended() {
         crate::stream::block_on(async {
             let (mut client, mut from) = tokio::io::duplex(64);
@@ -7681,7 +7795,7 @@ pub(crate) mod tests {
             ended.notify_one();
             let mut u = Unread { left: 10, chunked: None, rest: Vec::new(), cut: false, wait: None, expired: None };
             tokio::io::AsyncWriteExt::write_all(&mut client, b"ab").await.unwrap();
-            let sent = pass_body(&mut u, &mut from, 100, (&mut tokio::io::sink(), None), Some(Answered::Ended(ended))).await;
+            let sent = pass_body(&mut u, &mut from, 100, (&mut tokio::io::sink(), None), Some(ended)).await;
             assert!(sent.is_ok() && u.cut);
         });
     }
@@ -13524,13 +13638,13 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let mut u = unread(5, None);
             assert_eq!(pass_body(&mut u, &mut client, 100, (&mut to, None), None).await.ok(), None);
             assert_eq!(u.left, 5);
-            let ((mut client, _out), (server, mut answer)) = (pair().await, pair().await);
-            answer.write_all(b"HTTP/1.1 200 OK\r\n").await.unwrap();
+            let (mut client, _out) = pair().await;
+            let ended = || { let n = Arc::new(tokio::sync::Notify::new()); n.notify_one(); Some(n) };
             let mut u = unread(5, None);
-            assert_eq!(pass_body(&mut u, &mut client, 100, (&mut to, None), server.tcp().map(Answered::Tcp)).await.ok(), Some(0));
+            assert_eq!(pass_body(&mut u, &mut client, 100, (&mut to, None), ended()).await.ok(), Some(0));
             assert!(u.cut && u.left == 5);
             let mut u = unread(0, Some(b"3\r\nx"));
-            assert_eq!(pass_body(&mut u, &mut client, 100, (&mut to, None), server.tcp().map(Answered::Tcp)).await.ok(), Some(0));
+            assert_eq!(pass_body(&mut u, &mut client, 100, (&mut to, None), ended()).await.ok(), Some(0));
             assert!(u.cut && u.chunked.is_some());
             let ((mut client, mut out), (mut up, _held)) = (pair().await, tokio::io::duplex(2));
             out.write_all(b"abcd").await.unwrap();
