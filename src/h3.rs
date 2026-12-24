@@ -120,8 +120,7 @@ pub fn serve(config: &Arc<Config>, worker: usize) {
     let sockets = own(&SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner), worker);
     for (socket, addr) in sockets {
         let Some(endpoint) = endpoint(config, socket, addr) else { continue };
-        let retry = crate::http::default_server(config, addr).level.quic_retry;
-        crate::clock::spawn_local(accept(config.clone(), endpoint, addr, retry));
+        crate::clock::spawn_local(accept(config.clone(), endpoint, addr));
     }
 }
 
@@ -140,7 +139,7 @@ fn endpoint(config: &Arc<Config>, socket: UdpSocket, addr: SocketAddr) -> Option
     let id_limit = level.quic_active_connection_id_limit.min(5);
     let crypto = Crypto { default, by_name: by_name(&servers), servers, fallback: Some(choice(default_server)), id_limit };
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-    let mut transport = transport(level.http3_stream_buffer_size);
+    let mut transport = transport(level.http3_stream_buffer_size, level.keepalive_timeout);
     transport.max_concurrent_bidi_streams(quinn::VarInt::from_u64(level.http3_max_concurrent_streams).unwrap_or(quinn::VarInt::MAX));
     server.transport_config(Arc::new(transport));
     let random = *HOST_KEY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -442,8 +441,9 @@ impl<F: Future<Output = ()> + Unpin> Future for OncePerPass<F> {
     }
 }
 
-fn transport(stream_buffer_size: u64) -> quinn::TransportConfig {
+fn transport(stream_buffer_size: u64, idle: std::time::Duration) -> quinn::TransportConfig {
     let mut transport = quinn::TransportConfig::default();
+    transport.max_idle_timeout(Some(idle.try_into().unwrap_or(quinn::VarInt::MAX.into())));
     transport.stream_receive_window(quinn::VarInt::from_u64(stream_buffer_size).unwrap_or(quinn::VarInt::MAX));
     transport.stream_send_window(stream_buffer_size);
     transport
@@ -576,8 +576,10 @@ impl quinn::crypto::Session for Tracked {
     }
 }
 
-async fn accept(config: Arc<Config>, endpoint: quinn::Endpoint, addr: SocketAddr, retry: bool) {
+async fn accept(config: Arc<Config>, endpoint: quinn::Endpoint, addr: SocketAddr) {
     let _busy = Busy::new();
+    let level = &crate::http::default_server(&config, addr).level;
+    let (retry, expired) = (level.quic_retry, level.keepalive_timeout.is_zero());
     loop {
         let incoming = tokio::select! {
             i = endpoint.accept() => i,
@@ -588,6 +590,10 @@ async fn accept(config: Arc<Config>, endpoint: quinn::Endpoint, addr: SocketAddr
         let Some(incoming) = admitted(incoming, retry, crate::http::shutting()) else { continue };
         crate::shm::count(crate::shm::Stat::Accepted);
         crate::shm::count(crate::shm::Stat::Handled);
+        if expired {
+            incoming.ignore();
+            continue;
+        }
         crate::clock::spawn_local(connection(config.clone(), incoming, addr, Busy::new()));
     }
 }
@@ -1618,10 +1624,17 @@ mod tests {
 
     #[test]
     fn the_stream_receive_window_is_the_stream_buffer_size() {
-        let shown = |size| format!("{:?}", transport(size));
+        let shown = |size| format!("{:?}", transport(size, std::time::Duration::from_secs(75)));
         assert!(shown(64 << 10).contains("stream_receive_window: 65536"), "{}", shown(64 << 10));
         assert!(shown(u64::MAX).contains(&format!("stream_receive_window: {}", quinn::VarInt::MAX)));
         assert!(shown(64 << 10).contains("stream_send_window: 65536"), "{}", shown(64 << 10));
+    }
+
+    #[test]
+    fn the_idle_timeout_is_keepalive_timeout() {
+        let shown = |idle| format!("{:?}", transport(64 << 10, idle));
+        assert!(shown(std::time::Duration::from_millis(7500)).contains("max_idle_timeout: Some(7500)"), "{}", shown(std::time::Duration::from_millis(7500)));
+        assert!(shown(std::time::Duration::MAX).contains(&format!("max_idle_timeout: Some({})", quinn::VarInt::MAX)));
     }
 
     #[test]
@@ -1723,7 +1736,7 @@ mod tests {
             let server = quinn::ServerConfig::with_crypto(Arc::new(Crypto { default: quic_of(tls, false), servers: Vec::new(), by_name: ByName::default(), fallback: None, id_limit: 2 }));
             let endpoint = quinn::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap();
             let at = endpoint.local_addr().unwrap();
-            crate::clock::spawn_local(accept(config, endpoint.clone(), "127.0.0.1:1".parse().unwrap(), false));
+            crate::clock::spawn_local(accept(config, endpoint.clone(), "127.0.0.1:1".parse().unwrap()));
             let mut ours = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
             ours.set_default_client_config(quinn::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(client)).unwrap())));
             let conn = ours.connect(at, "localhost").unwrap().await.unwrap();
@@ -2362,7 +2375,7 @@ mod tests {
         let mut client = (*crate::tls::client((false, false, [false, true]), None, None).unwrap()).clone();
         client.alpn_protocols = vec![b"h3".to_vec()];
         let mut server = quinn_proto::ServerConfig::with_crypto(Arc::new(quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap()));
-        server.transport_config(Arc::new(transport(64 << 10)));
+        server.transport_config(Arc::new(transport(64 << 10, std::time::Duration::from_secs(75))));
         let mut config = quinn_proto::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(client)).unwrap()));
         if let Some(token) = token {
             let store = quinn_proto::TokenMemoryCache::default();
