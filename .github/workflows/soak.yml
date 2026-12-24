@@ -1,0 +1,125 @@
+name: soak
+
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: How long each load runs, a whole number from 1 to 60
+        default: "5"
+        required: true
+      ref:
+        description: The commit, branch or tag of twinx
+        default: main
+        required: true
+  pull_request:
+    paths:
+      - .github/workflows/soak.yml
+      - perf/soak.sh
+      - perf/lib/soak.py
+
+permissions:
+  contents: read
+
+concurrency:
+  group: soak-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  binary:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    outputs:
+      seconds: ${{ steps.length.outputs.seconds }}
+    steps:
+      - name: Read the length
+        id: length
+        env:
+          MINUTES: ${{ inputs.minutes }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            seconds=20
+          elif [[ "$MINUTES" =~ ^([1-9]|[1-5][0-9]|60)$ ]]; then
+            seconds=$((MINUTES * 60))
+          else
+            echo "::error::minutes must be a whole number from 1 to 60"
+            exit 1
+          fi
+          echo "seconds=$seconds" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Take the binary of the latest release
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download -p 'twinx-v*-aarch64-linux-gnu' -O twinx
+
+      - uses: actions/checkout@v7
+        if: github.event_name != 'pull_request'
+        with:
+          ref: ${{ inputs.ref }}
+          path: src
+          persist-credentials: false
+
+      - name: Take the Rust image of the build
+        id: rust
+        if: github.event_name != 'pull_request'
+        run: echo "digest=$(sed -n 's/^rust_image=rust@sha256://p' perf/run.sh)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache/restore@v6
+        if: github.event_name != 'pull_request'
+        with:
+          path: perf/work/build
+          key: perf-build-${{ runner.arch }}-release-${{ steps.rust.outputs.digest }}-
+          restore-keys: perf-build-${{ runner.arch }}-release-${{ steps.rust.outputs.digest }}-
+
+      - name: Build a release
+        if: github.event_name != 'pull_request'
+        run: |
+          perf/soak.sh build src twinx
+          echo "twinx at $(git -C src rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: twinx
+          path: twinx
+          retention-days: 7
+
+  soak:
+    needs: binary
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 80
+    strategy:
+      fail-fast: false
+      matrix:
+        load: [steady, churn, reload]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: twinx
+
+      - name: Measure
+        env:
+          LOAD: ${{ matrix.load }}
+          SECONDS_EACH: ${{ needs.binary.outputs.seconds }}
+        run: |
+          chmod +x twinx
+          perf/soak.sh run twinx "$LOAD" "$SECONDS_EACH" out
+
+      - name: Write the summary
+        if: always()
+        env:
+          LOAD: ${{ matrix.load }}
+        run: cat "out/$LOAD.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: soak-${{ matrix.load }}
+          path: out/

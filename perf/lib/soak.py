@@ -1,0 +1,405 @@
+import argparse
+import asyncio
+import collections
+import json
+import os
+import re
+import signal
+import ssl
+import statistics
+import subprocess
+import sys
+import threading
+import time
+
+import bench
+import certs
+from scenarios import BACKEND, BACKEND_H2, BACKEND_TLS, BACKEND_VERIFIED, POST_SIZE, TEXT
+from scenarios.shared import CERT, UNLIMITED
+
+WORK = bench.WORK
+NAMES = ("nginx", "twinx")
+LIMIT = 5
+SEGMENT = 5
+FILES = {"html/static/4k.bin": 4096, "html/static/64k.txt": TEXT}
+LOCATIONS = """
+root @prefix@/html;
+location /static/ { }
+location = /static/64k.txt { default_type text/plain; types { } gzip on; gzip_types text/plain; }
+location = /proxy { proxy_pass http://backend/; }
+location = /big { proxy_pass http://backend/1m.bin; }
+location = /upload { proxy_pass http://backend/upload; }
+location = /cache { proxy_pass http://backend/4k.bin; proxy_cache C; proxy_cache_key $args; proxy_cache_valid 200 10s;
+    add_header X-Cache-Status $upstream_cache_status; }
+"""
+GZIP = ["Accept-Encoding: gzip"]
+STEADY = {
+    "static 4k": {"path": "/static/4k.bin", "rate": 2000, "length": 4096},
+    "gzip 64k": {"path": "/static/64k.txt", "rate": 160, "headers": GZIP, "length": None},
+    "proxy": {"path": "/proxy", "rate": 1000, "length": 100},
+    "HTTP/2 static 4k": {"path": "/static/4k.bin", "rate": 1000, "tls": True, "tool": "h2load", "length": 4096},
+    "HTTP/3 static 4k": {"path": "/static/4k.bin", "rate": 400, "tls": True, "tool": "h2load", "h3": True, "length": 4096},
+}
+CHURN = {
+    "new connection": {"path": "/static/4k.bin", "rate": 100, "length": 4096},
+    "full TLS handshake": {"path": "/static/4k.bin", "rate": 40, "tls": True, "length": 4096},
+    "cache, changing keys": {"path": "/cache?0", "rate": 200, "length": 4096},
+    "upload 64k": {"path": "/upload", "rate": 20, "post": True, "length": 100},
+    "client leaves in the answer": {"path": "/big", "rate": 10, "length": 1 << 20, "leaves": True},
+    "client leaves in the upload": {"path": "/upload", "rate": 10, "post": True, "length": 100, "leaves": True},
+}
+
+
+def tls_port(port):
+    return port + 100
+
+
+def port_of(name, k):
+    return tls_port(bench.PORTS[name]) if k.get("tls") else bench.PORTS[name]
+
+
+def scenario(name):
+    tls = tls_port(bench.PORTS[name])
+    return {"files": FILES, "server": UNLIMITED + LOCATIONS,
+            "before": "proxy_cache_path @prefix@/cache levels=1:2 keys_zone=C:128k max_size=2m inactive=10s;",
+            "http": f"upstream backend {{ server 127.0.0.1:{BACKEND}; keepalive 64; }} server {{ listen 127.0.0.1:{tls} ssl; "
+                    f"listen 127.0.0.1:{tls} quic; http2 on; http3 on; {CERT}{UNLIMITED}{LOCATIONS} }}"}
+
+
+def check_answers(kinds):
+    for kind, k in kinds.items():
+        version = "3" if k.get("h3") else "2" if k.get("tool") else "1.1"
+        fields = ["status", "length", "version"] if k["length"] is not None else ["status", "content-encoding", "version"]
+        q = {**k, "https": k.get("tls"), "expect": fields}
+        got = {n: bench.answer(port_of(n, k), q) for n in NAMES}
+        want = {"status": 200, "version": version,
+                **({"length": k["length"]} if k["length"] is not None else {"content-encoding": "gzip"})}
+        for n in NAMES:
+            if got[n] != want:
+                raise SystemExit(f"{kind}: {n} answered {got[n]}, not {want}")
+
+
+def log_of(name, kind):
+    return f"{WORK}/{name}-{re.sub('[^a-z0-9]+', '-', kind.lower())}.log"
+
+
+def h2load(name, kind, k, seconds, segment, cpu, totals, failures):
+    deadline = time.monotonic() + seconds
+    while (left := round(deadline - time.monotonic())) >= 1:
+        cmd = ["taskset", "-c", bench.cpu_list(cpu), "h2load", "-t", "1", "-c", "8", "-m", "4", "-D", str(min(left, segment)),
+               "--rps", str(k["rate"] / 8), f"--log-file={log_of(name, kind)}"]
+        cmd += [] if k.get("tool") else ["--h1"]
+        cmd += ["--h3"] if k.get("h3") else []
+        for h in k.get("headers", []):
+            cmd += ["-H", h]
+        q = {**k, "https": k.get("tls")}
+        try:
+            r = subprocess.run(cmd + [bench.url(port_of(name, k), q)], capture_output=True, text=True, timeout=seconds + 60)
+        except subprocess.TimeoutExpired:
+            failures.append(f"{name}, {kind}: h2load did not finish")
+            return
+        counts = re.search(r"requests: .*?(\d+) done, \d+ succeeded, (\d+) failed, (\d+) errored, (\d+) timeout", r.stdout)
+        if r.returncode or not counts or "finished in" not in r.stdout:
+            failures.append(f"{name}, {kind}: h2load failed: {(r.stdout + r.stderr).strip()[-300:]}")
+            return
+        done, failed, errored, timeouts = map(int, counts.groups())
+        totals[name, kind] += max(failed, errored, timeouts)
+
+
+async def respond(reader):
+    head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1").lower()
+    length = int(re.search(r"content-length: (\d+)", head)[1])
+    cache = re.search(r"x-cache-status: (\w+)", head)
+    return int(head.split()[1]), length, cache[1] if cache else "-", "connection: close" in head
+
+
+async def clients(name, seconds):
+    context = ssl.create_default_context()
+    context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
+    idle, body, running = [], b"m" * POST_SIZE, set()
+
+    async def exchange(kind, k, n):
+        kept = "cache" in kind
+        path = f"/cache?{n // 2 % 1500}" if kept else k["path"]
+        if kept and idle:
+            reader, writer = idle.pop()
+        else:
+            reader, writer = await asyncio.open_connection("127.0.0.1", port_of(name, k), ssl=context if k.get("tls") else None)
+        reuse = False
+        try:
+            method = f"POST {path} HTTP/1.1\r\nContent-Length: {POST_SIZE}" if k.get("post") else f"GET {path} HTTP/1.1"
+            writer.write(f"{method}\r\nHost: localhost\r\n{'' if kept else 'Connection: close' + chr(13) + chr(10)}\r\n".encode())
+            if k.get("post"):
+                writer.write(body[:POST_SIZE // 4] if k.get("leaves") else body)
+            await writer.drain()
+            if k.get("post") and k.get("leaves"):
+                await asyncio.sleep(0.05)
+                return 200, "-"
+            status, length, cache, closes = await respond(reader)
+            if k.get("leaves"):
+                await reader.readexactly(16 << 10)
+                return status, "-"
+            await reader.readexactly(length)
+            reuse = kept and not closes
+            return (status if length == k["length"] else -1), cache
+        finally:
+            if reuse:
+                idle.append((reader, writer))
+            elif k.get("leaves"):
+                writer.transport.abort()
+            else:
+                writer.close()
+
+    async def one(kind, k, n, log):
+        at, begun = time.time(), time.monotonic()
+        try:
+            status, cache = await asyncio.wait_for(exchange(kind, k, n), 10)
+        except (OSError, EOFError, asyncio.TimeoutError, asyncio.LimitOverrunError, ValueError, TypeError) as e:
+            status, cache = -1, type(e).__name__
+        log.write(f"{int(at * 1e6)}\t{status}\t{int((time.monotonic() - begun) * 1e6)}\t{cache}\n")
+
+    async def paced(kind, k):
+        begun = time.monotonic()
+        with open(log_of(name, kind), "w") as log:
+            mine = set()
+            for n in range(seconds * k["rate"]):
+                await asyncio.sleep(max(0, begun + n / k["rate"] - time.monotonic()))
+                task = asyncio.create_task(one(kind, k, n, log))
+                mine.add(task)
+                task.add_done_callback(mine.discard)
+            if mine:
+                await asyncio.wait(mine)
+
+    await asyncio.gather(*(paced(kind, k) for kind, k in CHURN.items()))
+
+
+def python_clients(name, seconds, cpu, failures):
+    try:
+        r = subprocess.run(["taskset", "-c", bench.cpu_list(cpu), "python3", __file__, "--clients", name, "--seconds", str(seconds)],
+                           capture_output=True, text=True, timeout=seconds + 60)
+        if r.returncode:
+            failures.append(f"{name}: the clients failed: {r.stderr.strip()[-600:]}")
+    except subprocess.TimeoutExpired:
+        failures.append(f"{name}: the clients did not finish")
+
+
+def connections(name):
+    ports = tuple(f":{p:04X}" for p in (bench.PORTS[name], tls_port(bench.PORTS[name])))
+    with open("/proc/net/tcp") as f:
+        return sum(1 for line in f if (c := line.split())[3] == "01" and c[1].endswith(ports))
+
+
+def open_files(server):
+    n = 0
+    for pid in server.pids():
+        try:
+            n += len(os.listdir(f"/proc/{pid}/fd"))
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+    return n
+
+
+def cpu_busy(cpu):
+    busy = 0
+    with open("/proc/stat") as f:
+        for line in f:
+            c = line.split()
+            if c[0] in {f"cpu{n}" for n in cpu}:
+                busy += sum(map(int, c[1:9])) - int(c[4]) - int(c[5])
+    return busy
+
+
+def watch(servers, seconds, every, load_cpu, begun, samples, load, failures):
+    ticks, at, busy = {n: sum(s.usage()[2]) for n, s in servers.items()}, time.monotonic(), cpu_busy(load_cpu)
+    for i in range(1, seconds + 1):
+        time.sleep(max(0, begun + i - time.monotonic()))
+        now, b = time.monotonic(), cpu_busy(load_cpu)
+        load.append(round((b - busy) / bench.TICK / (now - at) / len(load_cpu) * 100, 1))
+        for name, s in servers.items():
+            if s.proc.poll() is not None:
+                failures.append(f"{name} died after {i} s")
+                return
+            rss, threads, used = s.usage()
+            samples[name].append({"second": i, "rss_mb": round(rss / 1024, 2),
+                                  "cpu_percent": round((sum(used) - ticks[name]) / bench.TICK / (now - at) * 100, 1),
+                                  "open_files": open_files(s), "threads": threads, "connections": connections(name)})
+            ticks[name] = sum(used)
+        at, busy = now, b
+        if every and i % every == 0 and i < seconds:
+            for s in servers.values():
+                os.kill(s.proc.pid, signal.SIGHUP)
+
+
+def p99(values):
+    return sorted(values)[int(len(values) * .99)] / 1000
+
+
+def latencies(name, kinds, began, seconds, errors):
+    every, per_kind, caches = collections.defaultdict(list), {}, collections.Counter()
+    for kind, k in kinds.items():
+        mine, done = collections.defaultdict(list), 0
+        path = log_of(name, kind)
+        with open(path) if os.path.exists(path) else open(os.devnull) as f:
+            for line in f:
+                at, status, us, *cache = line.split()
+                if "tool" not in k and kinds is CHURN and status != "200":
+                    errors[name, kind] += 1
+                if status == "-1":
+                    continue
+                done += 1
+                if cache and cache[0] != "-":
+                    caches[cache[0]] += 1
+                if not k.get("leaves"):
+                    mine[min(seconds - 1, max(0, int(int(at) / 1e6 - began)))].append(int(us))
+        for second, values in mine.items():
+            every[second] += values
+        per_kind[kind] = {"wanted_rate": k["rate"], "rate": round(done / seconds, 1), "errors": errors[name, kind],
+                          **({"p99_ms": round(statistics.median(map(p99, mine.values())), 3),
+                              "slowest_ms": max(map(max, mine.values())) / 1000} if mine else {})}
+    return ([{"second": s + 1, "p99_ms": p99(v), "slowest_ms": max(v) / 1000, "requests": len(v)} for s, v in sorted(every.items())],
+            per_kind, dict(caches))
+
+
+def slope(points):
+    if len(points) < 2:
+        return 0.0
+    return statistics.linear_regression([s for s, _ in points], [v for _, v in points]).slope * 60
+
+
+def summary(r):
+    seconds = r["seconds"]
+    settled = 60 if seconds >= 120 else seconds // 4
+    columns = {}
+    for name in NAMES:
+        samples, second = r["samples"][name], r["latency"][name]
+        rss, cpu = [s["rss_mb"] for s in samples], [s["cpu_percent"] for s in samples]
+        tail = [(s["second"], s["rss_mb"]) for s in samples if s["second"] >= settled]
+        if not tail or not second:
+            columns[name] = None
+            continue
+        p99s = [s["p99_ms"] for s in second]
+        usual, limit = statistics.median(cpu), statistics.median(p99s) * LIMIT
+        slowest = max(second, key=lambda s: s["slowest_ms"])
+        columns[name] = {
+            f"Memory after {settled} s, MB": f"{tail[0][1]:.1f}",
+            "Memory at the end, MB": f"{rss[-1]:.1f}",
+            "Memory, highest, MB": f"{max(rss):.1f}",
+            f"Memory, slope after {settled} s, MB a minute": f"{slope(tail):+.2f}",
+            "CPU, median second, % of one CPU": f"{usual:.1f}",
+            "CPU, highest second, %": f"{max(cpu):.1f}",
+            "CPU, seconds above twice the median": sum(c > 2 * usual for c in cpu),
+            "Latency, median of the p99 of each second, ms": f"{statistics.median(p99s):.2f}",
+            "Latency, highest p99 of a second, ms": f"{max(p99s):.2f}",
+            f"Latency, seconds with a p99 above {LIMIT} times that median": sum(p > limit for p in p99s),
+            "Latency, slowest request, ms (second)": f"{slowest['slowest_ms']:.1f} ({slowest['second']})",
+            "Open files, start and end": f"{samples[0]['open_files']}, {samples[-1]['open_files']}",
+            "Threads, start and end": f"{samples[0]['threads']}, {samples[-1]['threads']}",
+            "TCP connections, start and end": f"{samples[0]['connections']}, {samples[-1]['connections']}",
+            "Requests answered": sum(s["requests"] for s in second),
+            "Errors": sum(k["errors"] for k in r["kinds"][name].values()),
+            "Samples taken": f"{len(samples)} of {seconds}",
+        }
+    lines = [f"## {r['load']}, {seconds} s", "", f"CPU part {r['cpu_part']}. The measuring took {r['took_seconds']} s."]
+    if r["load_cpu_percent"]:
+        lines += [f"The CPUs of the load and the upstream: median second {statistics.median(r['load_cpu_percent']):.1f} % busy, "
+                  f"highest {max(r['load_cpu_percent']):.1f} %."]
+    lines += [f"FAILED: {f}" for f in r["failures"]]
+    if all(columns.values()):
+        lines += ["", "| | nginx | twinx |", "|---|--:|--:|"]
+        lines += [f"| {label} | {columns['nginx'][label]} | {columns['twinx'][label]} |" for label in columns["nginx"]]
+    lines += ["", "| nginx / twinx | wanted a second | answered a second | errors | median p99, ms | slowest, ms |", "|---|--:|--:|--:|--:|--:|"]
+    for kind, k in r["kinds"]["nginx"].items():
+        pair = [k, r["kinds"]["twinx"][kind]]
+        both = lambda key: " / ".join(str(p.get(key, "-")) for p in pair)
+        lines.append(f"| {kind} | {k['wanted_rate']} | {both('rate')} | {both('errors')} | {both('p99_ms')} | {both('slowest_ms')} |")
+    if any(r["cache"].values()):
+        lines += [""] + [f"Cache, {n}: " + ", ".join(f"{c} {v}" for v, c in sorted(r["cache"][n].items())) for n in NAMES]
+    return "\n".join(lines) + "\n"
+
+
+def measure(args):
+    kinds, reloads = CHURN if args.load == "churn" else STEADY, args.load == "reload"
+    mine = sorted(os.sched_getaffinity(0))
+    if len(mine) < 4:
+        raise SystemExit("four CPUs are needed")
+    load_cpu = mine[2:4]
+    os.sched_setaffinity(0, load_cpu)
+    certs.make(WORK)
+    with open(f"{WORK}/body", "wb") as f:
+        f.write(b"m" * POST_SIZE)
+    prefix = f"{WORK}/backend"
+    bench.write_prefix(prefix, {"html/4k.bin": 4096, "html/1m.bin": 1 << 20})
+    backend = bench.start(args.nginx, prefix, bench.BACKEND_CONF.format(
+        prefix=prefix, port=BACKEND, tls=BACKEND_TLS, h2=BACKEND_H2, verified=BACKEND_VERIFIED, work=WORK, body="b" * 100,
+        headers="", only=bench.NGINX_HTTP.format(prefix=prefix)), load_cpu, "backend")
+    servers = {}
+    try:
+        backend.wait()
+        for i, name in enumerate(NAMES):
+            prefix, q = f"{WORK}/{name}", scenario(name)
+            bench.write_prefix(prefix, q["files"])
+            servers[name] = bench.start(getattr(args, name), prefix, bench.write_conf(name, q, prefix, 1), [mine[i]], name)
+            servers[name].wait()
+        check_answers(kinds)
+        for s in servers.values():
+            s.workers = set()
+            s.note_workers()
+        samples, load, failures, errors = {n: [] for n in NAMES}, [], [], collections.Counter()
+        began, begun = time.time(), time.monotonic()
+        threads = []
+        for name in NAMES:
+            if args.load == "churn":
+                threads.append(threading.Thread(target=python_clients, args=(name, args.seconds, load_cpu, failures)))
+            else:
+                segment = SEGMENT if reloads else args.seconds
+                threads += [threading.Thread(target=h2load, args=(name, kind, k, args.seconds, segment, load_cpu, errors, failures))
+                            for kind, k in kinds.items()]
+        for t in threads:
+            t.start()
+        watch(servers, args.seconds, min(60, args.seconds // 2) if reloads else 0, load_cpu, begun, samples, load, failures)
+        for t in threads:
+            t.join()
+        took = round(time.monotonic() - begun, 1)
+        for name, s in servers.items():
+            if s.proc.poll() is not None or not (reloads or s.alive()):
+                failures.append(f"{name} died, or lost a worker: {s.error_text()}")
+            failures += [f"{name} panicked at {p}" for p in s.new_panics()]
+            with open(f"{s.prefix}/logs/error.log", errors="replace") as f:
+                failures += [f"{name}: {line.strip()}" for line in f
+                             if re.search(r"exited on signal|exited with (fatal )?code [1-9]|panicked at", line)]
+            if len(samples[name]) < args.seconds * .9:
+                failures.append(f"{name}: {len(samples[name])} samples of {args.seconds}")
+    finally:
+        for s in [*servers.values(), backend]:
+            s.stop()
+    r = {"load": args.load, "seconds": args.seconds, "took_seconds": took, "failures": failures, "load_cpu_percent": load,
+         "samples": samples, "latency": {}, "kinds": {}, "cache": {}}
+    with open("/proc/cpuinfo") as f:
+        r["cpu_part"] = ", ".join(sorted(set(re.findall(r"^CPU part\s*: (\S+)", f.read(), re.M)))) or "unknown"
+    for name in NAMES:
+        r["latency"][name], r["kinds"][name], r["cache"][name] = latencies(name, kinds, began, args.seconds, errors)
+    with open(f"{args.out}/{args.load}.json", "w") as f:
+        json.dump(r, f)
+    with open(f"{args.out}/{args.load}.md", "w") as f:
+        f.write(summary(r))
+    print(summary(r))
+    return 1 if failures else 0
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--load", choices=("steady", "churn", "reload"))
+    parser.add_argument("--seconds", type=int, required=True)
+    parser.add_argument("--twinx")
+    parser.add_argument("--nginx", default="/usr/sbin/nginx")
+    parser.add_argument("--out")
+    parser.add_argument("--clients", choices=NAMES)
+    args = parser.parse_args()
+    if args.clients:
+        asyncio.run(clients(args.clients, args.seconds))
+        return 0
+    return measure(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
