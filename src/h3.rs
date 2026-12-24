@@ -269,7 +269,59 @@ fn session(quic: &Quic, version: u32, params: &quinn_proto::transport_parameters
     };
     match rustls::quic::ServerConnection::new(quic.2.clone(), quic_version, with_parameter(&written, 0x0e, id_limit)) {
         Ok(tls) => Box::new(Tls { tls: rustls::quic::Connection::Server(tls), version, initial: quic.0.clone(), next: None, got_handshake_data: false }),
-        Err(_) => quinn::crypto::ServerConfig::start_session(quic.0.clone(), version, params),
+        Err(e) => Box::new(Refused { version, initial: quic.0.clone(), reason: e.to_string() }),
+    }
+}
+
+struct Refused { version: u32, initial: Arc<quinn::crypto::rustls::QuicServerConfig>, reason: String }
+
+impl quinn::crypto::Session for Refused {
+    fn initial_keys(&self, dst_cid: &quinn::ConnectionId, _: quinn::Side) -> quinn::crypto::Keys {
+        quinn::crypto::ServerConfig::initial_keys(&*self.initial, self.version, dst_cid).unwrap_or_else(|_| unreachable!("the version was accepted"))
+    }
+
+    fn handshake_data(&self) -> Option<Box<dyn std::any::Any>> {
+        None
+    }
+
+    fn peer_identity(&self) -> Option<Box<dyn std::any::Any>> {
+        None
+    }
+
+    fn early_crypto(&self) -> Option<(Box<dyn quinn::crypto::HeaderKey>, Box<dyn quinn::crypto::PacketKey>)> {
+        None
+    }
+
+    fn early_data_accepted(&self) -> Option<bool> {
+        None
+    }
+
+    fn is_handshaking(&self) -> bool {
+        true
+    }
+
+    fn read_handshake(&mut self, _: &[u8]) -> Result<bool, quinn_proto::TransportError> {
+        Err(quinn_proto::TransportError { code: quinn_proto::TransportErrorCode::crypto(0x46), frame: None, reason: self.reason.clone() })
+    }
+
+    fn transport_parameters(&self) -> Result<Option<quinn_proto::transport_parameters::TransportParameters>, quinn_proto::TransportError> {
+        Ok(None)
+    }
+
+    fn write_handshake(&mut self, _: &mut Vec<u8>) -> Option<quinn::crypto::Keys> {
+        None
+    }
+
+    fn next_1rtt_keys(&mut self) -> Option<quinn::crypto::KeyPair<Box<dyn quinn::crypto::PacketKey>>> {
+        None
+    }
+
+    fn is_valid_retry(&self, _: &quinn::ConnectionId, _: &[u8], _: &[u8]) -> bool {
+        false
+    }
+
+    fn export_keying_material(&self, _: &mut [u8], _: &[u8], _: &[u8]) -> Result<(), quinn::crypto::ExportKeyingMaterialError> {
+        Err(quinn::crypto::ExportKeyingMaterialError)
     }
 }
 
