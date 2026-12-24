@@ -26,6 +26,7 @@ pub struct Shared {
     pub cache_status: RefCell<Option<&'static str>>,
     pub updater: bool,
     pub subrequest: bool,
+    pub depth: u8,
     pub background: RefCell<Option<tokio::task::JoinHandle<()>>>,
     pub mirrors: RefCell<Vec<tokio::task::JoinHandle<()>>>,
     pub config: OnceCell<std::sync::Arc<crate::conf::Config>>,
@@ -114,12 +115,12 @@ impl Vars {
 impl Shared {
     pub fn next(&mut self) {
         let Shared {
-            number, unread, limit_rate, vars, geo, unparsed, trailers, cache_status, updater, subrequest, background, mirrors, config, err_status, files, id, fd, completion, gzip,
+            number, unread, limit_rate, vars, geo, unparsed, trailers, cache_status, updater, subrequest, depth, background, mirrors, config, err_status, files, id, fd, completion, gzip,
             nodelay, rewritten, unlocated, steps, internal, body_read, timedout, reset_timedout, limit_req, limited, limit_conn, realip, held, referers, browser, secure_link,
             secure_link_expires, slice_range, userid, userid_ctx, uninitialized, warned, tables,
         } = self;
         (*number, *limit_rate, *steps, *fd) = Default::default();
-        (*updater, *subrequest) = (false, false);
+        (*updater, *subrequest, *depth) = (false, false, 0);
         err_status.set(0);
         for flag in [nodelay, rewritten, unlocated, internal, body_read, timedout, reset_timedout] { flag.set(false); }
         vars.get_mut().forget();
@@ -1029,7 +1030,7 @@ pub(crate) mod tests {
     fn nothing_of_a_request_is_left_for_the_next() {
         let mut shared = Shared::default();
         let fresh = format!("{shared:?}");
-        (shared.number, shared.fd, shared.updater, shared.subrequest) = (7, Some(3), true, true);
+        (shared.number, shared.fd, shared.updater, shared.subrequest, shared.depth) = (7, Some(3), true, true, 1);
         shared.limit_rate.set(5);
         shared.steps.set(1);
         shared.err_status.set(502);
