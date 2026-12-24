@@ -119,7 +119,7 @@ sub announced {
 	while (length $tp) {
 		(my $id, $tp) = varint($tp);
 		(my $length, $tp) = varint($tp);
-		return (varint($tp))[0] if $id == 0;
+		return (varint($tp))[0] if $id == 1;
 		$tp = substr($tp, $length);
 	}
 	return;
