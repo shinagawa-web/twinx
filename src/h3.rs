@@ -806,7 +806,7 @@ async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAd
             }
         }
     };
-    let length = block.len();
+    let length = framed(block.len());
     recycle_small(block);
     let empty = fields.ends.is_empty();
     let ended = empty || frames.idle() && finished(&mut recv, &mut frames.buf).await;
@@ -819,11 +819,12 @@ async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAd
     let (body, taker) = if ended { (None, None) } else { let (tx, rx) = mpsc::unbounded_channel(); (Some(tx), Some(rx)) };
     let turns = &Rc::new(Turns::default());
     let expired = (!ended).then(|| Arc::new(AtomicBool::new(false)));
+    let received = (!ended).then(|| Rc::new(Cell::new(0)));
     let tell = || {
         let turns = turns.clone();
         Box::new(move |r, timeout, _, _| { if r != crate::http::Reading::Discarded { turns.timing.set(Some(timeout)); turns.reading.ring(); } None }) as Box<dyn FnOnce(crate::http::Reading, std::time::Duration, usize, bool) -> Option<Box<dyn FnOnce()>>>
     };
-    let origin = |made, refuse| Origin { connected, number, made, length, reading: (!ended).then(tell), held: Default::default(), refuse, expired: expired.clone(), fields: None };
+    let origin = |made, refuse| Origin { connected, number, made, length, reading: (!ended).then(tell), held: Default::default(), refuse, expired: expired.clone(), received: received.clone(), fields: None };
     let (taken, sent) = crate::h2::sending(0);
     let telling = |at: u8| move |part| if turns.current.get() == at && !turns.answered.get() { turns.parts.borrow_mut().push(part); };
     let taken_part = || { turns.queued.set(turns.queued.get().saturating_sub(1)); turns.reading.ring(); };
@@ -841,7 +842,7 @@ async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAd
         }
         turns.over.set(true);
     };
-    let expired = expired.clone();
+    let (expired, received) = (expired.clone(), received.clone());
     let reading = move |body: mpsc::UnboundedSender<Vec<u8>>| async move {
         let refuse = || { turns.current.set(1); turns.wrong.set(true); turns.exchanging.ring(); };
         let (mut got, mut heard) = (0u64, Instant::now());
@@ -865,6 +866,10 @@ async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAd
                 }
             };
             heard = Instant::now();
+            if let (Some(received), Some(Ok((_, data)))) = (&received, &frame) {
+                let payload = frames.data.max(frames.skip) as usize;
+                received.set(received.get() + if data.is_empty() { framed(payload) - payload } else { data.len() });
+            }
             match frame {
                 Some(Ok((DATA, data))) if data.is_empty() => {}
                 Some(Ok((DATA, data))) => {
@@ -1628,7 +1633,7 @@ mod tests {
         let config = Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &dir).unwrap());
         let at: SocketAddr = "127.0.0.1:1".parse().unwrap();
         let addrs: crate::h2::Addrs = (at, at, (at, 1), None);
-        let origin = || Origin { connected: Instant::now(), number: 1, made: 0, length: 0, reading: None, held: Default::default(), refuse: None, expired: None, fields: None };
+        let origin = || Origin { connected: Instant::now(), number: 1, made: 0, length: 0, reading: None, held: Default::default(), refuse: None, expired: None, received: None, fields: None };
         let head = b"PUT /x HTTP/3.0\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
         crate::stream::block_on(async {
             let (_taken, sent) = crate::h2::sending(0);
@@ -1898,11 +1903,15 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             send.reset(0x10c_u32.into()).unwrap();
             let reset = tokio::time::timeout(std::time::Duration::from_secs(5), recv.received_reset()).await.ok().and_then(|r| r.ok().flatten()).map(u64::from);
+            for _ in 0..500 {
+                if std::fs::read_to_string(&watched).is_ok_and(|l| l.lines().count() == 2) { break }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
             *seen.borrow_mut() = Some((answered, reset));
         });
         let logged = std::fs::read_to_string(&log).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!((got.borrow().clone(), logged.as_str()), (Some((Some("200".to_string()), Some(u64::from(NO_ERROR)))), "/large:200:\n"));
+        assert_eq!((got.borrow().clone(), logged.as_str()), (Some((Some("200".to_string()), Some(u64::from(NO_ERROR)))), "/large:200:\n/put:400:\n"));
     }
 
     #[test]

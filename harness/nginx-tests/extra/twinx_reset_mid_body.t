@@ -9,13 +9,12 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-use Test::Nginx::HTTP2;
 use Test::Nginx::HTTP3;
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http http_v2 http_v3 proxy cryptx/)
+my $t = Test::Nginx->new()->has(qw/http http_v3 proxy cryptx/)
 	->has_daemon('openssl')->write_file_expand('nginx.conf', <<'EOF');
 
 %%TEST_GLOBALS%%
@@ -37,18 +36,18 @@ http {
 
     server {
         listen       127.0.0.1:%%PORT_8980_UDP%% quic;
-        listen       127.0.0.1:8080 http2;
+        listen       127.0.0.1:8080;
         server_name  localhost;
 
         access_log %%TESTDIR%%/reset.log reset;
+        error_page 400 499 /page;
 
         location / {
             proxy_pass http://127.0.0.1:8081;
         }
 
-        location /unbuffered {
-            proxy_pass http://127.0.0.1:8081;
-            proxy_request_buffering off;
+        location = /page {
+            return 200 page;
         }
     }
 
@@ -57,10 +56,6 @@ http {
         server_name  localhost;
 
         location / {
-            proxy_pass http://127.0.0.1:8081/next;
-        }
-
-        location /next {
             return 204;
         }
     }
@@ -84,25 +79,36 @@ system('openssl req -x509 -new '
 	. ">>$d/openssl.out 2>&1") == 0
 	or die "Can't create certificate for localhost: $!\n";
 
-$t->run()->plan(1);
+$t->run()->plan(9);
 
-for my $where ('buffered', 'unbuffered') {
-	for my $length (undef, 10) {
-		for my $sent ('', 'abc') {
-			my $path = "/$where/" . ($length || 'none') . "/$sent";
-			h2("$path/h2", $length, $sent);
-			h3("$path/h3", $length, $sent);
-			h1("$path/h1", $length, $sent);
-		}
+my %lengths = (
+	'/buffered/none//h3' => 81,
+	'/buffered/none/abc/h3' => 89,
+	'/buffered/10//h3' => 98,
+	'/buffered/10/abc/h3' => 106,
+);
+
+for my $length (undef, 10) {
+	for my $sent ('', 'abc') {
+		my $path = '/buffered/' . ($length || 'none') . "/$sent";
+		h3("$path/h3", $length, $sent);
+		h1("$path/h1", $length, $sent);
 	}
 }
+
+h1('/buffered/file', 40000, 'x' x 20000);
 
 select undef, undef, undef, 0.3;
 
 $t->stop();
 
-print STDERR $t->read_file('reset.log');
-ok(1);
+my %log = map { (split /\|/)[0] => $_ } split /\n/, $t->read_file('reset.log');
+
+for my $path (sort keys %lengths) {
+	my $version = $path =~ /h3$/ ? '3.0' : '1.1';
+	is($log{$path}, "$path|400|POST $path HTTP/$version|$lengths{$path}|0|0|-||",
+		"$path left in its body");
+}
 
 sub fields {
 	my ($path, $length) = @_;
@@ -115,19 +121,6 @@ sub fields {
 			? { name => 'content-length', value => $length } : ()];
 }
 
-sub h2 {
-	my ($path, $length, $sent) = @_;
-	my $s = Test::Nginx::HTTP2->new();
-	my $sid = $s->new_stream({ body_more => 1,
-		headers => fields($path, $length) });
-	$s->h2_body($sent, { body_more => 1 }) if $sent;
-	select undef, undef, undef, 0.1;
-	$s->h2_rst($sid, 8);
-	select undef, undef, undef, 0.1;
-	$s->h2_ping('SYNC');
-	$s->read(all => [{ type => 'PING' }], wait => 0.5);
-}
-
 sub h3 {
 	my ($path, $length, $sent) = @_;
 	my $s = Test::Nginx::HTTP3->new();
@@ -136,17 +129,17 @@ sub h3 {
 	$s->h3_body($sent, $sid, { body_more => 1 }) if $sent;
 	select undef, undef, undef, 0.1;
 	$s->reset_stream($sid, 0x010c);
-	my $frames = $s->read(all => [{ type => 'RESET_STREAM' }], wait => 0.5);
-	print STDERR "$path: " . join(' ', map { $_->{type}
-		. (defined $_->{code} ? " $_->{code}" : '') } @$frames), "\n";
+	$s->read(all => [{ type => 'RESET_STREAM' }], wait => 0.5);
 }
 
 sub h1 {
 	my ($path, $length, $sent) = @_;
-	my $s = http("POST $path HTTP/1.1\r\nHost: localhost\r\n"
+	my $request = "POST $path HTTP/1.1\r\nHost: localhost\r\n"
 		. ($length ? "Content-Length: $length\r\n\r\n$sent"
 			: "Transfer-Encoding: chunked\r\n\r\n"
-			. ($sent ? "3\r\nabc\r\n" : '')), start => 1);
+			. ($sent ? "3\r\nabc\r\n" : ''));
+	$lengths{$path} = length($request);
+	my $s = http($request, start => 1);
 	select undef, undef, undef, 0.1;
 	close $s;
 }

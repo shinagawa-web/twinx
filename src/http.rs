@@ -751,6 +751,7 @@ pub(crate) struct Origin {
     pub held: Rc<RefCell<Vec<crate::limit::Held>>>,
     pub refuse: Option<u16>,
     pub expired: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub received: Option<Rc<std::cell::Cell<usize>>>,
     pub fields: Option<crate::h2::AskedHead>,
 }
 
@@ -1123,8 +1124,15 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
                     } }
                     let (asked, wait) = (Instant::now(), (!matches!(stream, Stream::Pipe(_))).then_some(level.client_body_timeout));
                     if read_into(&mut stream, &mut buf, wait).await == 0 {
+                        let spilled = spill.as_ref().map_or(0, |s| s.length - s.left);
                         if let Some(s) = spill.take() { s.remove(level); }
-                        if !origin.as_ref().and_then(|o| o.expired.as_ref()).is_some_and(|e| e.load(Ordering::Relaxed)) && wait.is_none_or(|w| asked.elapsed() < w) { return None; }
+                        if !origin.as_ref().and_then(|o| o.expired.as_ref()).is_some_and(|e| e.load(Ordering::Relaxed)) && wait.is_none_or(|w| asked.elapsed() < w) {
+                            r.length += match &origin {
+                                None => spilled as usize + buf.len(),
+                                Some(o) => o.received.as_ref()?.get(),
+                            };
+                            break Err(LEFT);
+                        }
                         r.shared.timedout.set(true);
                         break Err(408);
                     }
@@ -1998,6 +2006,7 @@ fn special(status: u16) -> Response {
 
 const REDIRECTS: &[u16] = &[301, 302, 303, 307, 308];
 const CLOSED: u16 = 444;
+const LEFT: u16 = 499;
 const TO_HTTPS: &str = "The plain HTTP request was sent to HTTPS port";
 
 fn redirect(status: u16, location: String) -> Response {
@@ -2054,6 +2063,7 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
     let unlocated = r.shared.unlocated.replace(false);
     match parsed {
         Err(CLOSED) => return (Box::new(Response { logged: Some(500), ..special(CLOSED) }), level, None),
+        Err(LEFT) => return (Box::new(Response { status: LEFT, logged: Some(400), ..Response::default() }), level, None),
         Err(status) => return (Box::new(special(status)), level, None),
         Ok(()) if unlocated => return (Box::new(special(500)), level, None),
         Ok(()) if level.internal && !r.internal() => return (Box::new(special(404)), level, None),
@@ -3657,7 +3667,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     loop {
         let from = redirected.as_deref().unwrap_or(r);
         let intercepted = if resp.fastcgi { level.fastcgi_intercept_errors } else { !resp.proxied || if level.grpc { level.grpc_intercept_errors } else if level.scgi { level.scgi_intercept_errors } else if level.uwsgi { level.uwsgi_intercept_errors } else { level.proxy_intercept_errors } };
-        let Some(ep) = error_page_for(&level.error_page, resp.status, intercepted) else { break };
+        let Some(ep) = error_page_for(&level.error_page, resp.status, intercepted && parsed != Err(LEFT)) else { break };
         let recursive = level.recursive_error_pages;
         let auth = |h: &&Field| resp.proxied && resp.status == 401 && h.0.eq_ignore_ascii_case("www-authenticate");
         let kept: Vec<_> = resp.headers.iter().filter(|h| auth(h) || !resp.proxied && h.0.eq_ignore_ascii_case("location")).cloned().collect();
