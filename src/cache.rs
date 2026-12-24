@@ -654,11 +654,12 @@ impl Zone {
             copied.map(|()| false)
         };
         let renamed = || std::fs::rename(&temp.1, file).map(|()| true);
-        let moved = std::io::Write::write_all(&mut &temp.0, &encode(key, e)).and_then(|()| match renamed() {
+        std::io::Write::write_all(&mut &temp.0, &encode(key, e)).map_err(|err| crate::spool::failed("write()", &temp.1, &err))?;
+        let moved = match renamed() {
             Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => copied(err),
             Err(_) => owner_dirs(file.parent().unwrap_or(file)).and_then(|()| renamed().or_else(copied)),
             done => done,
-        });
+        };
         let renamed = moved.map_err(|err| crate::spool::failed(&format!("rename() \"{}\" to", temp.1.display()), file, &err))?;
         if renamed { temp.1.clear(); }
         Ok(temp.0.metadata().ok().filter(|_| renamed))
@@ -1442,6 +1443,10 @@ mod tests {
         let temp_path = temp.1.clone();
         let msg = z.put(("c", "c"), (200, None, Vec::new(), Vec::new()), (None, None, Vec::new()), valid, (Vec::new(), &[]), Some(temp)).unwrap();
         assert!(msg.starts_with(&format!("rename() \"{}\" to \"{}\" failed (", temp_path.display(), blocked.display())) && !temp_path.exists());
+        let full = Temp(std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap(), dir.join("full"));
+        let msg = z.put(("d", "d"), (200, None, Vec::new(), Vec::new()), (None, None, Vec::new()), valid, (Vec::new(), &[]), Some(full)).unwrap();
+        assert_eq!(msg, format!("write() \"{}\" failed (28: No space left on device)", dir.join("full").display()));
+        assert!(!z.file(&dir, "d").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
