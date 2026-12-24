@@ -504,7 +504,7 @@ def wrk(port, q, seconds, load_cpu):
     errors = r["connect_errors"] + r["read_errors"] + r["write_errors"] + r["timeouts"]
     uncorrected = r["p99_uncorrected_us"]
     return {
-        "requests": r["requests"],
+        "requests": r["requests"], "dist": r["dist"],
         "rps": round((r["requests"] - r["bad_status"]) / seconds_run, 1),
         "mb_per_s": round(r["bytes"] / seconds_run / 1e6, 2),
         "p50_ms": r["p50_us"] / 1000, "p90_ms": r["p90_us"] / 1000, "p99_ms": r["p99_us"] / 1000,
@@ -975,6 +975,65 @@ def main():
             r["died"] = True
         return r
 
+    def traced(q, reference, name, again):
+        os.makedirs(profiles, exist_ok=True)
+        slug = re.sub(r"[^A-Za-z0-9_]+", "-", q["name"]).strip("-")
+        out, flag = f"{WORK}/trace-{name}", f"{WORK}/trace-flag"
+        with open(flag, "wb") as f:
+            f.write(b"\0")
+        wrapper, plain = f"{WORK}/traced-{name}", binaries[name]
+        with open(wrapper, "w") as f:
+            f.write(f'#!/bin/sh\nexec env LD_PRELOAD=/perf/trace.so TRACE_FLAG={flag} TRACE_OUT={out} {plain} "$@"\n')
+        os.chmod(wrapper, 0o755)
+        binaries[name] = wrapper
+        try:
+            state = prepare(q, [name], reference)[name]
+        finally:
+            binaries[name] = plain
+        if "not_measured" in state:
+            print(f"{name} was not traced: {state['not_measured']}", flush=True)
+            return
+        s = servers[name]
+        load(s.port, q, warmup, load_cpu)
+
+        def switch():
+            for b in (b"\1", b"\0"):
+                time.sleep(1)
+                with open(flag, "r+b") as f:
+                    f.write(b)
+        switching = threading.Thread(target=switch)
+        switching.start()
+        r = load(s.port, q, 3, load_cpu)
+        switching.join()
+        stop(name)
+        for f in os.listdir(WORK):
+            if f.startswith(f"trace-{name}."):
+                with open(f"{WORK}/{f}", "rb") as raw:
+                    n = min(int.from_bytes(raw.read(8), "little"), 3000000)
+                    raw.seek(0)
+                    kept = raw.read(24 + 24 * n)
+                if n:
+                    with gzip.open(f"{profiles}/{slug}-{name}-{again}.trace.gz", "wb", 3) as z:
+                        z.write(kept)
+                os.remove(f"{WORK}/{f}")
+        with open(f"{profiles}/{slug}-{name}-{again}.json", "w") as f:
+            json.dump(r, f)
+        print(q["name"], name, "traced", r, flush=True)
+
+    def spread(q, reference, name):
+        slug = re.sub(r"[^A-Za-z0-9_]+", "-", q["name"]).strip("-")
+        if "not_measured" in prepare(q, [name], reference)[name]:
+            return
+        s = servers[name]
+        load(s.port, q, warmup, load_cpu)
+        if q.get("tool") == "h2load":
+            log = f"{WORK}/spread.log"
+            h2load_once(s.port, q, 3, load_cpu, log)
+            with open(log, "rb") as f, gzip.open(f"{profiles}/{slug}-{name}.log.gz", "wb", 3) as z:
+                shutil.copyfileobj(f, z)
+            os.remove(log)
+        stop(name)
+
     def profile(q, reference, run):
         """Writes where twinx spends its CPU in a round of q, by symbol."""
         os.makedirs(profiles, exist_ok=True)
@@ -1016,7 +1075,7 @@ def main():
             load(q["direct"], straight, warmup, load_cpu)
             sc["direct_load"] = load(q["direct"], straight, seconds, load_cpu)
         runs, state, measuring = {n: [] for n in names}, {}, names
-        scenario_rounds = 1 if args.quick else q.get("rounds", rounds)
+        scenario_rounds = 3
         wanted_seconds = seconds if args.quick else q.get("seconds", seconds)
 
         def run(s):
@@ -1064,8 +1123,11 @@ def main():
                 stop(name)
             if not measuring:
                 break
-        if args.profile and "not_measured" not in state["twinx"]:
-            profile(q, state["nginx"]["answer"], run)
+        if args.profile and not q.get("untraced") and "not_measured" not in state["twinx"]:
+            for name in ("nginx", "twinx"):
+                for again in range(2):
+                    traced(q, state["nginx"]["answer"], name, again)
+                spread(q, state["nginx"]["answer"], name)
         sc["rounds"] = scenario_rounds
         sc["servers"] = {n: {**state[n], "median": median_of(runs[n]), "error_sums": error_sums(runs[n]), "runs": runs[n]} for n in names}
         scenarios.append(sc)

@@ -98,8 +98,12 @@ if [ -n "$pr" ]; then
   labels=(--twinx-label "#$pr ${head:0:7}")
 elif [ -n "$ref" ]; then
   head=$(gh api "repos/$repo/commits/$ref" -q .sha)
-  fetch twinx "$head"
-  labels=(--twinx-label "$ref ${head:0:7}")
+  gh run download 51469624214 -R "$repo" -n "dist-$arch" -D "$work/dist"
+  cp "$work/dist/twinx-v0.15.0-$arch-linux-gnu" "$work/twinx"
+  chmod +x "$work/twinx"
+  echo "dbe2047ab6cb4f97fde43e6e5da68d208c7b9734b0e66cc1f34cc4facedb86b6  $work/twinx" | sha256sum -c -
+  kind=binary at=$head
+  labels=(--twinx-label "guided ${head:0:7}")
 else
   fetch twinx "$tag"
   labels=()
@@ -154,7 +158,9 @@ fi
 rm -rf "$work/out" && mkdir -p "$work/out"
 # Pushed by .github/workflows/perf-image.yml from main. Built here when it cannot be pulled:
 # with no way to ghcr.io, or when perf/lib/Dockerfile or what it copies is not on main yet.
-image=ghcr.io/shinagawa-web/twinx/perf:$(bash lib/image-tag.sh)
+image=ghcr.io/shinagawa-web/twinx/perf:f534ba4f138048b0
+gcc -O2 -U_FORTIFY_SOURCE -fPIC -shared -o "$work/trace.so" lib/trace.c -ldl
+mounts+=(-v "$PWD/$work/trace.so:/perf/trace.so:ro" -v "$PWD/lib/bench.py:/perf/bench.py:ro" -v "$PWD/lib/report.lua:/perf/report.lua:ro" -v "$PWD/lib/scenarios:/perf/scenarios:ro")
 docker image inspect "$image" >/dev/null 2>&1 || docker pull -q "$image" >/dev/null 2>&1 ||
   docker build -q -t "$image" lib >/dev/null
 caps=(); for a in "$@"; do [ "$a" != --profile ] || caps=(--cap-add PERFMON); done

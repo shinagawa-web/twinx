@@ -38,8 +38,12 @@ end
 done = function(summary, latency, requests)
   local e = summary.errors
   local uncorrected = uncorrected_p99(latency, summary)
+  local dist = {}
+  for _, p in ipairs({1, 10, 25, 50, 75, 90, 95, 97, 98, 98.5, 99, 99.5, 99.9, 99.99}) do
+    dist[#dist + 1] = string.format('[%g,%d]', p, latency:percentile(p))
+  end
   io.write(string.format(
-    '{"requests":%d,"duration_us":%d,"bytes":%d,"connect_errors":%d,"read_errors":%d,' ..
+    '{"dist":[' .. table.concat(dist, ",") .. '],"requests":%d,"duration_us":%d,"bytes":%d,"connect_errors":%d,"read_errors":%d,' ..
     '"write_errors":%d,"bad_status":%d,"timeouts":%d,"p50_us":%d,"p90_us":%d,"p99_us":%d,' ..
     '"p99_uncorrected_us":%s,"max_us":%d}\n',
     summary.requests, summary.duration, summary.bytes, e.connect, e.read, e.write, e.status, e.timeout,
