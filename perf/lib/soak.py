@@ -200,6 +200,10 @@ def title(pid):
         return ""
 
 
+def workers(server):
+    return {pid for pid in server.children() if not re.search("cache (loader|manager)", title(pid))}
+
+
 def open_files(server):
     n = 0
     for pid in server.pids():
@@ -220,8 +224,9 @@ def cpu_busy(cpu):
     return busy
 
 
-def watch(servers, seconds, every, load_cpu, begun, samples, load, failures):
+def watch(servers, seconds, reload_at, load_cpu, begun, samples, load, failures):
     ticks, at, busy = {n: sum(s.usage()[2]) for n, s in servers.items()}, time.monotonic(), cpu_busy(load_cpu)
+    old = {n: set() for n in servers}
     for i in range(1, seconds + 1):
         time.sleep(max(0, begun + i - time.monotonic()))
         now, b = time.monotonic(), cpu_busy(load_cpu)
@@ -233,11 +238,15 @@ def watch(servers, seconds, every, load_cpu, begun, samples, load, failures):
             rss, threads, used = s.usage()
             samples[name].append({"second": i, "rss_mb": round(rss / 1024, 2),
                                   "cpu_percent": round((sum(used) - ticks[name]) / bench.TICK / (now - at) * 100, 1),
-                                  "open_files": open_files(s), "threads": threads, "connections": connections(name)})
+                                  "open_files": open_files(s), "threads": threads, "connections": connections(name),
+                                  **({"old_worker": bool(old[name])} if reload_at else {})})
+            if old[name]:
+                old[name] &= workers(s)
             ticks[name] = sum(used)
         at, busy = now, b
-        if every and i % every == 0 and i < seconds:
-            for s in servers.values():
+        if i in reload_at:
+            for name, s in servers.items():
+                old[name] = workers(s)
                 os.kill(s.proc.pid, signal.SIGHUP)
 
 
@@ -268,7 +277,7 @@ def latencies(name, kinds, began, seconds, errors, unanswered):
         p99s = [p99(v) for v in mine.values()]
         per_kind[kind] = {"wanted_rate": k["rate"], "rate": round(done / seconds, 1), "errors": errors[name, kind],
                           "unanswered": unanswered[name, kind],
-                          "seconds": {s + 1: {"requests": len(v), "p99_ms": p99(v)} for s, v in sorted(mine.items())},
+                          "seconds": {s + 1: {"requests": len(v), "p99_ms": p99(v), "slowest_ms": max(v) / 1000} for s, v in sorted(mine.items())},
                           **({"p99_ms": round(statistics.median(p99s), 3),
                               "slow_seconds": sum(p > LIMIT * statistics.median(p99s) for p in p99s),
                               "slowest_ms": max(map(max, mine.values())) / 1000} if mine else {})}
@@ -280,6 +289,43 @@ def slope(points):
     if len(points) < 2:
         return 0.0
     return statistics.linear_regression([s for s, _ in points], [v for _, v in points]).slope * 60
+
+
+def old_worker_rows(r, name):
+    old, rss = ({s["second"]: s[key] for s in r["samples"][name]} for key in ("old_worker", "rss_mb"))
+    stayed = []
+    for at, end in zip(r["reload_at"], [*r["reload_at"][1:], r["seconds"]]):
+        n = sum(old.get(s, False) for s in range(at + 1, end + 1))
+        stayed.append(f"{n} or more" if n == end - at else str(n))
+    return {"Memory in the last second before each reload and the end, MB":
+                ", ".join(f"{rss[s]:.1f}" for s in [*r["reload_at"], r["seconds"]] if s in rss),
+            "Seconds without and with an old worker": f"{len(old) - sum(old.values())}, {sum(old.values())}",
+            "Old worker, seconds it stayed after each reload": ", ".join(stayed)}
+
+
+def part_of_kind(r, name, kind, part):
+    old = {s["second"]: s["old_worker"] for s in r["samples"][name]}
+    seconds = r["kinds"][name][kind]["seconds"]
+    without = [v["p99_ms"] for s, v in seconds.items() if old.get(s) is False]
+    wanted = [s for s in old if old[s] == part]
+    mine = [seconds[s] for s in wanted if s in seconds]
+    if not wanted:
+        return ["-"] * 4
+    slow = sum(v["p99_ms"] > LIMIT * statistics.median(without) for v in mine) + len(wanted) - len(mine) if without else "-"
+    return [round(sum(v["requests"] for v in mine) / len(wanted), 1),
+            round(statistics.median(v["p99_ms"] for v in mine), 3) if mine else "-", slow,
+            max((v["slowest_ms"] for v in mine), default="-")]
+
+
+def old_worker_table(r):
+    lines = ["", "| nginx / twinx | old worker | answered a second | median p99, ms | "
+             f"seconds with no answer or above {LIMIT} times the median without an old worker | slowest, ms |",
+             "|---|---|--:|--:|--:|--:|"]
+    for kind in r["kinds"]["nginx"]:
+        for part in (False, True):
+            cells = zip(*(part_of_kind(r, n, kind, part) for n in NAMES))
+            lines.append(f"| {kind} | {'yes' if part else 'no'} | " + " | ".join(f"{a} / {b}" for a, b in cells) + " |")
+    return lines
 
 
 def summary(r):
@@ -301,6 +347,7 @@ def summary(r):
             "Memory at the end, MB": f"{rss[-1]:.1f}",
             "Memory, highest, MB": f"{max(rss):.1f}",
             f"Memory, slope after {settled} s, MB a minute": f"{slope(tail):+.2f}",
+            **(old_worker_rows(r, name) if r["reload_at"] else {}),
             "CPU, median second, % of one CPU": f"{usual:.1f}",
             "CPU, highest second, %": f"{max(cpu):.1f}",
             "CPU, seconds above twice the median": sum(c > 2 * usual for c in cpu),
@@ -330,6 +377,8 @@ def summary(r):
         both = lambda key: " / ".join(str(p.get(key, "-")) for p in pair)
         lines.append(f"| {kind} | {k['wanted_rate']} | {both('rate')} | {both('errors')} | {both('unanswered')} | "
                      f"{both('p99_ms')} | {both('slow_seconds')} | {both('slowest_ms')} |")
+    if r["reload_at"]:
+        lines += old_worker_table(r)
     if any(r["cache"].values()):
         lines += [""] + [f"Cache, {n}: " + ", ".join(f"{c} {v}" for v, c in sorted(r["cache"][n].items())) for n in NAMES]
     return "\n".join(lines) + "\n"
@@ -337,6 +386,8 @@ def summary(r):
 
 def measure(args):
     kinds, reloads = CHURN if args.load == "churn" else STEADY, args.load == "reload"
+    every = min(60, args.seconds // 2)
+    reload_at = list(range(every, args.seconds, every)) if reloads else []
     mine = sorted(os.sched_getaffinity(0))
     if len(mine) < 4:
         raise SystemExit("four CPUs are needed")
@@ -374,7 +425,7 @@ def measure(args):
                             for kind, k in kinds.items()]
         for t in threads:
             t.start()
-        watch(servers, args.seconds, min(60, args.seconds // 2) if reloads else 0, load_cpu, begun, samples, load, failures)
+        watch(servers, args.seconds, reload_at, load_cpu, begun, samples, load, failures)
         for t in threads:
             t.join()
         took = round(time.monotonic() - begun, 1)
@@ -390,7 +441,7 @@ def measure(args):
     finally:
         for s in [*servers.values(), backend]:
             s.stop()
-    r = {"load": args.load, "seconds": args.seconds, "took_seconds": took, "failures": failures, "load_cpu_percent": load,
+    r = {"load": args.load, "seconds": args.seconds, "took_seconds": took, "failures": failures, "reload_at": reload_at, "load_cpu_percent": load,
          "samples": samples, "latency": {}, "kinds": {}, "cache": {}}
     with open("/proc/cpuinfo") as f:
         r["cpu_part"] = ", ".join(sorted(set(re.findall(r"^CPU part\s*: (\S+)", f.read(), re.M)))) or "unknown"
