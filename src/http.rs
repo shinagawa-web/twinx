@@ -2257,7 +2257,7 @@ async fn auth_request(server: &Server, level: &Level, to: &mut Cow<'_, Request>)
     let uri = level.auth_request.as_ref()?;
     let mut sub = subrequest_of(to, uri, uri);
     let (mut resp, at, mut moved) = run_subrequest(server, &mut sub).await;
-    log_subrequest(at, moved.as_deref().unwrap_or(&sub), &to.method, &mut resp);
+    log_subrequest(at, moved.as_deref().unwrap_or(&sub), &to.method, &mut resp, true);
     if !level.auth_request_set.is_empty() {
         let mut done = Cow::Borrowed(moved.as_deref().unwrap_or(&sub));
         for op in &level.auth_request_set {
@@ -2293,9 +2293,11 @@ fn mirror(server: &Server, level: &Level, r: &Request) {
             let method = sub.method.clone();
             let (mut resp, at, moved) = run_subrequest(server, &mut sub).await;
             let done = moved.as_deref().unwrap_or(&sub);
+            let head_only = resp.rest.as_ref().is_some_and(|rest| rest.store.is_none());
+            if head_only { log_subrequest(at, done, &method, &mut resp, true); }
             finish_discarding(&mut resp, (at, done)).await;
             drain_slices(at, done, &mut resp).await;
-            log_subrequest(at, done, &method, &mut resp);
+            if !head_only { log_subrequest(at, done, &method, &mut resp, true); }
         });
         r.shared.mirrors.borrow_mut().push(handle);
     }
@@ -2328,11 +2330,12 @@ async fn run_subrequest<'a>(server: &'a Server, sub: &mut Request) -> (Box<Respo
     (resp, at, moved)
 }
 
-fn log_subrequest(at: &Level, done: &Request, method: &str, resp: &mut Response) {
+fn log_subrequest(at: &Level, done: &Request, method: &str, resp: &mut Response, head_only: bool) {
     if !at.log_subrequest || at.access_log.is_empty() { return }
     if let Some(mut rest) = resp.rest.take() {
         let came = rest.answer.len() - rest.end;
         note(resp, &mut rest, came);
+        if head_only && rest.store.is_none() && let Some(b) = resp.upstream_bytes.as_mut().and_then(|b| b.last_mut()) { b[0] = 0; }
         resp.rest = Some(rest);
     }
     let logged = Request { method: method.to_string(), ..done.clone() };
@@ -2351,9 +2354,9 @@ async fn sub_body(server: &Server, r: &Request, (uri, target): (&str, &str), var
 async fn sub_answer(server: &Server, r: &Request, (uri, target): (&str, &str), vars: &RefCell<crate::ssi::Vars>, in_memory: bool) -> (Result<Vec<u8>, Failure>, bool, usize) {
     let (mut resp, at, done) = subrequest_at(server, r, uri, target).await;
     let sliced = resp.slices.is_some();
-    if sliced { log_subrequest(at, &done, &r.method, &mut resp); }
+    if sliced { log_subrequest(at, &done, &r.method, &mut resp, false); }
     let got = sub_read(server, (at, &done), &mut resp, vars, in_memory).await;
-    if !sliced { log_subrequest(at, &done, &r.method, &mut resp); }
+    if !sliced { log_subrequest(at, &done, &r.method, &mut resp, false); }
     got
 }
 
