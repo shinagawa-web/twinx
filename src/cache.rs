@@ -2,7 +2,6 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -243,7 +242,7 @@ const _: () = assert!(size_of::<Head>() == HEAD && size_of::<Slot>() == SLOT);
 
 #[derive(Debug, Clone, Copy)]
 struct Keys {
-    lock: &'static AtomicBool,
+    lock: &'static crate::shm::Lock,
     head: *mut Head,
     slots: *mut Slot,
     n: usize,
@@ -287,25 +286,23 @@ impl Keys {
     fn shared(dir: &std::path::Path, name: &str, size: u64) -> Result<Keys, String> {
         let (id, mut tables) = (format!("{name}:{size}:{}", dir.display()), TABLES.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         if let Some(t) = tables.iter().find(|t| t.0 == id) { return Ok(t.1) }
-        let keys = Keys::new(size)?;
+        let keys = Keys::new(name, size)?;
         tables.push((id, keys));
         Ok(keys)
     }
 
-    fn new(size: u64) -> Result<Keys, String> {
+    fn new(name: &str, size: u64) -> Result<Keys, String> {
         let page = crate::conf::page_size();
         let (capacity, n) = (capacity(size, page), slots(size, page));
         let memory = crate::shm::zeroed(memory(size, page) as usize)?;
         let slots = unsafe { memory.cast::<u8>().add(size_of::<Head>()) }.cast();
-        Ok(Keys { lock: crate::shm::shared(AtomicBool::new(false))?, head: memory.cast(), slots, n, capacity })
+        Ok(Keys { lock: crate::shm::Lock::shared(name)?, head: memory.cast(), slots, n, capacity })
     }
 
     fn locked<R>(self, f: impl FnOnce(&mut Table) -> R) -> R {
-        while self.lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() { std::thread::yield_now() }
+        let _locked = self.lock.lock();
         let mut table = unsafe { Table { head: &mut *self.head, slots: std::slice::from_raw_parts_mut(self.slots, self.n), capacity: self.capacity } };
-        let r = f(&mut table);
-        self.lock.store(false, Ordering::Release);
-        r
+        f(&mut table)
     }
 
     fn existing(self, key: &str, f: impl FnOnce(&mut Slot)) {
@@ -968,7 +965,7 @@ mod tests {
 
     impl Default for Zone {
         fn default() -> Zone {
-            Zone { dir: None, levels: Vec::new(), inactive: 600, limits: (u64::MAX, 0), manager: Manager::default(), loader: Manager::default(), pending: Mutex::default(), use_temp: false, tag: "", entries: Mutex::default(), keys: OnceLock::from(Keys::new(1 << 20).unwrap()), bsize: OnceLock::new() }
+            Zone { dir: None, levels: Vec::new(), inactive: 600, limits: (u64::MAX, 0), manager: Manager::default(), loader: Manager::default(), pending: Mutex::default(), use_temp: false, tag: "", entries: Mutex::default(), keys: OnceLock::from(Keys::new("test", 1 << 20).unwrap()), bsize: OnceLock::new() }
         }
     }
 

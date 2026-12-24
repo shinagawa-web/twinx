@@ -1,7 +1,7 @@
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use x509_parser::prelude::*;
 
@@ -25,14 +25,10 @@ struct Entry {
 
 const _: () = assert!(size_of::<Entry>() == twinx_engine::ocsp::ENTRY);
 
-struct Head {
-    lock: AtomicBool,
-    stored: AtomicU64,
-}
-
 #[derive(Clone, Copy)]
 struct Zone {
-    head: &'static Head,
+    lock: &'static crate::shm::Lock,
+    stored: &'static AtomicU64,
     entries: *mut Entry,
     n: usize,
 }
@@ -49,11 +45,11 @@ pub fn holding() -> impl Sized {
 pub fn zone(name: &str, size: u64) -> Result<(), String> {
     let mut zones = ZONES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if zones.iter().any(|z| z.0 == name && z.1 == size) { return Ok(()) }
-    let head = crate::shm::shared(Head { lock: AtomicBool::new(false), stored: AtomicU64::new(0) })?;
+    let (lock, stored) = (crate::shm::Lock::shared(name)?, crate::shm::shared(AtomicU64::new(0))?);
     let entries = crate::shm::zeroed(memory(size) as usize)?.cast::<Entry>();
     let n = memory(size) as usize / size_of::<Entry>();
     zones.retain(|z| z.0 != name);
-    zones.push((name.to_string(), size, Zone { head, entries, n }));
+    zones.push((name.to_string(), size, Zone { lock, stored, entries, n }));
     Ok(())
 }
 
@@ -63,10 +59,8 @@ impl Zone {
     }
 
     fn locked<R>(&self, f: impl FnOnce(&mut [Entry]) -> R) -> R {
-        while self.head.lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() { std::thread::yield_now() }
-        let r = f(unsafe { std::slice::from_raw_parts_mut(self.entries, self.n) });
-        self.head.lock.store(false, Ordering::Release);
-        r
+        let _locked = self.lock.lock();
+        f(unsafe { std::slice::from_raw_parts_mut(self.entries, self.n) })
     }
 
     fn lookup(&self, key: &[u8], now: i64) -> Option<Status> {
@@ -80,7 +74,7 @@ impl Zone {
 
     fn store(&self, key: &[u8], status: Status, valid: i64, now: i64) {
         if valid < now || key.len() > 128 { return }
-        let stored = self.head.stored.fetch_add(1, Ordering::Relaxed) + 1;
+        let stored = self.stored.fetch_add(1, Ordering::Relaxed) + 1;
         self.locked(|entries| {
             let same = entries.iter().position(|e| e.len > 0 && &e.key[..e.len] == key);
             let Some(at) = same.or_else(|| entries.iter().position(|e| e.len == 0)).or_else(|| (0..entries.len()).min_by_key(|&i| entries[i].stored)) else { return };

@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::mem::MaybeUninit;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -224,27 +224,26 @@ fn same(a: &[Found], b: &[Found]) -> bool {
 }
 
 #[derive(Debug)]
-struct Zone(&'static AtomicU32, *mut State);
+struct Zone(&'static crate::shm::Lock, *mut State);
 
 unsafe impl Send for Zone {}
 unsafe impl Sync for Zone {}
 
-struct Locked<'a>(&'a Upstream, MutexGuard<'a, Vec<State>>);
+struct Locked<'a>(&'a Upstream, #[expect(dead_code)] Option<crate::shm::Locked<'a>>, MutexGuard<'a, Vec<State>>);
 
 impl std::ops::Deref for Locked<'_> {
     type Target = Vec<State>;
-    fn deref(&self) -> &Vec<State> { &self.1 }
+    fn deref(&self) -> &Vec<State> { &self.2 }
 }
 
 impl std::ops::DerefMut for Locked<'_> {
-    fn deref_mut(&mut self) -> &mut Vec<State> { &mut self.1 }
+    fn deref_mut(&mut self) -> &mut Vec<State> { &mut self.2 }
 }
 
 impl Drop for Locked<'_> {
     fn drop(&mut self) {
-        let Some(Zone(lock, states)) = self.0.zone.get() else { return };
-        unsafe { std::ptr::copy_nonoverlapping(self.1.as_ptr(), *states, self.1.len()) }
-        lock.store(0, Ordering::Release);
+        let Some(Zone(_, states)) = self.0.zone.get() else { return };
+        unsafe { std::ptr::copy_nonoverlapping(self.2.as_ptr(), *states, self.2.len()) }
     }
 }
 
@@ -350,22 +349,24 @@ impl Upstream {
     pub fn share(&self) -> Result<(), String> {
         let state = self.state.lock().unwrap();
         if state.is_empty() { return Ok(()) }
+        let lock = crate::shm::Lock::shared(&self.name)?;
         let p = crate::shm::zeroed(8 + state.len() * size_of::<State>())?;
         unsafe {
             let states = p.cast::<u8>().add(8).cast::<State>();
             std::ptr::copy_nonoverlapping(state.as_ptr(), states, state.len());
-            let _ = self.zone.set(Zone(&*p.cast::<AtomicU32>(), states));
+            let _ = self.zone.set(Zone(lock, states));
         }
         Ok(())
     }
 
     fn lock(&self) -> Locked<'_> {
         let mut state = self.state.lock().unwrap();
-        if let Some(Zone(lock, states)) = self.zone.get() {
-            while lock.compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed).is_err() { std::thread::yield_now() }
+        let held = self.zone.get().map(|Zone(lock, states)| {
+            let held = lock.lock();
             unsafe { std::ptr::copy_nonoverlapping(*states, state.as_mut_ptr(), state.len()) }
-        }
-        Locked(self, state)
+            held
+        });
+        Locked(self, held, state)
     }
 
     pub fn tries(&self) -> usize {
