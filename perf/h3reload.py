@@ -20,8 +20,8 @@ FILES = {"html/static/4k.bin": 4096}
 
 def config(name):
     port = soak.tls_port(bench.PORTS[name])
-    quic = "quic reuseport" if CASE in ("reuseport", "bpf") else "quic"
-    body = soak.UNLIMITED + "root @prefix@/html;"
+    quic = "quic reuseport" if CASE .removesuffix("2") in ("reuseport", "bpf") else "quic"
+    body = soak.UNLIMITED + "root @prefix@/html;" + ("keepalive_timeout 5s;" if CASE == "keepalive" else "")
     return {"files": FILES, "server": body, "http":
             f"server {{ listen 127.0.0.1:{port} ssl; listen 127.0.0.1:{port} {quic}; http2 on; http3 on; {soak.CERT}{body} }}"}
 
@@ -55,7 +55,7 @@ def loads(name, begun, runs):
 def held(name, begun, wall, runs):
     log = f"{bench.WORK}/{name}-held.log"
     at = time.monotonic() - begun
-    r = subprocess.run(command(name, 1, 1, SECONDS - 4, 5, log), capture_output=True, text=True)
+    r = subprocess.run(command(name, 8 if CASE == "held8" else 1, 1, SECONDS - 4, 50 if CASE == "held8" else 5, log), capture_output=True, text=True)
     seconds = collections.Counter(int(int(line.split()[0]) / 1e6 - wall) for line in open(log) if line.split()[1] == "200")
     runs.append({"held": True, "begin": round(at, 2), "took": round(time.monotonic() - begun - at, 2),
                  "answers_by_second": dict(sorted(seconds.items())), "output": r.stdout[-900:]})
@@ -81,6 +81,8 @@ def main():
     main_before = bench.MAIN
     if CASE == "bpf":
         bench.MAIN = "user root;\nquic_bpf on;\n" + main_before
+    if CASE == "shutdown":
+        bench.MAIN = "worker_shutdown_timeout 2s;\n" + main_before
     servers = {}
     binaries = {"nginx": "/usr/sbin/nginx", "twinx": "/twinx/twinx"}
     print(CASE, subprocess.run(["nginx", "-v"], capture_output=True, text=True).stderr.strip(),
@@ -96,7 +98,7 @@ def main():
         begun, wall, threads = time.monotonic(), time.time(), []
         for name in soak.NAMES:
             result[name] = {"runs": [], "probes": [], "workers": []}
-            if CASE == "held":
+            if CASE in ("held", "held8"):
                 threads.append(threading.Thread(target=held, args=(name, begun, wall, result[name]["runs"])))
             elif CASE != "idle":
                 threads.append(threading.Thread(target=loads, args=(name, begun, result[name]["runs"])))

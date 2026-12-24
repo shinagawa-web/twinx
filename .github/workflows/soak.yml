@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [load, killed, held, idle, reuseport, bpf]
+        case: [load2, held8, reuseport2, shutdown, keepalive]
     steps:
       - uses: actions/checkout@v7
         with:
