@@ -853,19 +853,19 @@ impl Up {
 enum Preread {
     Read(Vec<u8>, Option<crate::tls::Hello>),
     Full,
-    Ended,
+    Ended(Option<std::io::Error>),
 }
 
-async fn more_to_peek(tcp: &TcpStream, deadline: Instant) {
+async fn closed_at_next_event(tcp: &TcpStream, deadline: Instant) -> bool {
     let readable = tokio::io::Interest::READABLE;
     let _ = tcp.try_io(readable, || Err::<(), _>(std::io::ErrorKind::WouldBlock.into()));
-    let Ok(ready) = tokio::time::timeout_at(deadline.into(), tcp.ready(readable)).await else { return };
-    if ready.is_ok_and(|r| r.is_read_closed()) { tokio::time::sleep(Duration::from_millis(5)).await }
+    matches!(tokio::time::timeout_at(deadline.into(), tcp.ready(readable)).await, Ok(Ok(ready)) if ready.is_read_closed())
 }
 
 async fn preread(client: &mut crate::stream::Stream, size: usize, timeout: Duration) -> Preread {
     let deadline = Instant::now() + timeout;
     let mut buf = Vec::new();
+    let (mut closed, mut failed) = (false, None);
     loop {
         let more = match &mut *client {
             crate::stream::Stream::Tcp(tcp) => {
@@ -874,7 +874,8 @@ async fn preread(client: &mut crate::stream::Stream, size: usize, timeout: Durat
                 let n = loop {
                     match tokio::time::timeout_at(deadline.into(), tcp.peek(&mut peeked)).await {
                         Ok(Ok(n)) if n > before || n == 0 || n == size => break n,
-                        Ok(Ok(_)) if Instant::now() < deadline => more_to_peek(tcp, deadline).await,
+                        Ok(Ok(_)) if !closed && Instant::now() < deadline => closed = closed_at_next_event(tcp, deadline).await,
+                        Ok(Err(e)) => { failed = Some(e); break 0 }
                         _ => break 0,
                     }
                 };
@@ -890,7 +891,7 @@ async fn preread(client: &mut crate::stream::Stream, size: usize, timeout: Durat
         let read = if matches!(*client, crate::stream::Stream::Tcp(_)) { Vec::new() } else { buf.clone() };
         if let Some(found) = crate::tls::preread(&buf) { return Preread::Read(read, found) }
         if buf.len() >= size { return Preread::Full }
-        if !more { return Preread::Ended }
+        if !more { return Preread::Ended(failed) }
     }
 }
 
@@ -994,7 +995,10 @@ async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: 
                 session.status.set(400);
                 return (Some(client), End::Done)
             }
-            Preread::Ended => return (Some(client), End::Done),
+            Preread::Ended(failed) => {
+                if let Some(e) = failed { session.error(&server.error_log, INFO, &format!("recv() failed {} while prereading client data", crate::http::os_error(&e)), true) }
+                return (Some(client), End::Done)
+            }
         };
         read = got;
         let name = hello.as_ref().and_then(|h| h.server_name.clone()).filter(|n| !n.is_empty());
@@ -1772,12 +1776,12 @@ mod tests {
             let mut s = crate::stream::Stream::Tcp(l.accept().await.unwrap().0);
             partial.write_all(&[0x16, 3, 1, 0, 200, 1, 0, 0, 196]).await.unwrap();
             assert!(matches!(preread(&mut s, 8, Duration::from_secs(5)).await, Preread::Full));
-            assert!(matches!(preread(&mut s, 16384, Duration::from_millis(50)).await, Preread::Ended));
+            assert!(matches!(preread(&mut s, 16384, Duration::from_millis(50)).await, Preread::Ended(None)));
         });
     }
 
     #[test]
-    fn preread_waits_for_the_rest_of_a_hello_and_until_the_timeout_when_the_client_ends_early() {
+    fn preread_waits_for_the_rest_of_a_hello_and_ends_when_the_client_closes() {
         crate::stream::block_on(async {
             let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mut other = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
@@ -1796,8 +1800,25 @@ mod tests {
             other.write_all(&hello[..6]).await.unwrap();
             other.shutdown().await.unwrap();
             let begun = Instant::now();
-            assert!(matches!(preread(&mut s, 16384, Duration::from_millis(30)).await, Preread::Ended));
-            assert!(begun.elapsed() >= Duration::from_millis(30));
+            assert!(matches!(preread(&mut s, 16384, Duration::from_secs(5)).await, Preread::Ended(None)));
+            let mut other = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+            let mut s = crate::stream::Stream::Tcp(l.accept().await.unwrap().0);
+            let (got, ()) = tokio::join!(preread(&mut s, 16384, Duration::from_secs(5)), async {
+                other.write_all(&hello[..6]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                other.write_all(&hello[6..]).await.unwrap();
+                other.shutdown().await.unwrap();
+            });
+            assert!(matches!(got, Preread::Read(_, None)));
+            let other = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+            let mut s = crate::stream::Stream::Tcp(l.accept().await.unwrap().0);
+            let (got, ()) = tokio::join!(preread(&mut s, 16384, Duration::from_secs(5)), async {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                other.set_zero_linger().unwrap();
+                drop(other);
+            });
+            assert!(matches!(got, Preread::Ended(Some(e)) if e.kind() == std::io::ErrorKind::ConnectionReset));
+            assert!(begun.elapsed() < Duration::from_secs(4));
         });
     }
 
