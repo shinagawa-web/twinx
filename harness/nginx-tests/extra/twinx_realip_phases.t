@@ -27,7 +27,6 @@ events {
 http {
     %%TEST_GLOBALS_HTTP%%
 
-    root %%TESTDIR%%;
     real_ip_header X-Real-IP;
 
     server {
