@@ -3146,7 +3146,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         let socket = bind.filter(|_| taken.is_none()).and_then(|b| if let Addr::Inet(a) = &up.peers[i].addr { Some(bound(a, b)) } else { None });
         if socket.as_ref().is_some_and(Option::is_none) { return gave(500, &mut seen) }
         let mut s = match taken { Some(c) => c, None => match Box::pin(connect_within(&up.peers[i].addr, socket.flatten(), level, level.fastcgi_connect_timeout)).await {
-            Ok(s) => { if level.fastcgi_socket_keepalive { let _ = socket2::SockRef::from(&s).set_keepalive(true); } Conn::new(Stream::Tcp(s), Instant::now()) }
+            Ok(s) => { if level.fastcgi_socket_keepalive { let _ = socket2::SockRef::from(&s).set_keepalive(true); } let mut conn = Conn::new(Stream::Tcp(s), Instant::now()); conn.nodelay = matches!(up.peers[i].addr, Addr::Unix(_)); conn }
             Err(e) => {
                 let late = matches!(e, NoAnswer::TimedOut(_));
                 match e { NoAnswer::Unconnected(severity, m) => log_at(level, r, severity, &m, &url()), _ => log_at(level, r, "error", &format!("{TIMED_OUT} while {CONNECTING}"), &format!("fastcgi://{}", up.peers[i].addr)) }
@@ -3159,6 +3159,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
                 return gave(if late { 504 } else { 502 }, &mut seen)
             }
         } };
+        if streams && level.tcp_nodelay { s.set_nodelay(); }
         let (mut buf, mut out, mut caught, mut headed, mut big, mut late) = (Vec::new(), Vec::new(), false, false, false, false);
         seen.mark(0);
         let (mut received, mut emptied, mut body_from, wrote) = (0usize, 0usize, None, Cell::new(0));
@@ -5603,7 +5604,8 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         let all_here = !(pass_body && unread.is_some());
         let in_memory = all_here && file.as_ref().is_none_or(|f| f.0 == 0);
         let handed = file.as_ref().filter(|f| all_here && slot.is_some() && asked.is_some() && f.0 > 0 && f.0 == sending.length && req.is_empty()).map(|f| &f.1);
-        let conn = conn.map(|c| {
+        let conn = conn.map(|mut c| {
+            if !all_here && level.tcp_nodelay { c.set_nodelay(); }
             let Some(slot) = &slot else { return c };
             let stream = match asked.as_ref().filter(|_| handed.is_some() || in_memory && crate::h2::goes_at_once(&c, req.len())) {
                 Some(asked) => {
@@ -6031,14 +6033,15 @@ pub async fn unix(path: &std::path::Path) -> std::io::Result<TcpStream> {
 }
 
 async fn opened_to(taken: Option<Conn>, peer: &Addr, (socket, seat, connecting): (Option<socket2::Socket>, Option<Seat>, Instant), (tls, name): (Option<&Arc<rustls::ClientConfig>>, Option<&str>), level: &Level) -> Result<Conn, NoAnswer> {
-    let conn = match taken {
+    let mut conn = match taken {
         Some(conn) => conn,
         None => {
             let mut conn = Conn::new(Stream::Tcp(connect(peer, socket, level).await?), connecting);
-            conn.seat = seat;
+            (conn.seat, conn.nodelay) = (seat, matches!(peer, Addr::Unix(_)));
             conn
         }
     };
+    if tls.is_some() && level.tcp_nodelay && matches!(conn.stream, Stream::Tcp(_)) { conn.set_nodelay(); }
     match tls {
         Some(tls) if level.proxy_h2 => secure(conn, peer, (&crate::tls::h2(tls), name), level).await,
         Some(tls) => secure(conn, peer, (tls, name), level).await,
@@ -6235,7 +6238,10 @@ fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std::fs::
                 resp.headers.push(Text::line(shared, i));
             }
         }
-        if status == 101 && upgrade { return Ok((Response { body: answer[end..].to_vec(), tunnel: Some(Box::new((conn.stream, String::new(), start))), ..resp }, None)); }
+        if status == 101 && upgrade {
+            if level.tcp_nodelay { conn.set_nodelay(); }
+            return Ok((Response { body: answer[end..].to_vec(), tunnel: Some(Box::new((conn.stream, String::new(), start))), ..resp }, None));
+        }
         let values = |name: &'static str| resp.upstream.named(name);
         let two = |name: &'static str| { let mut found = values(name); [found.next(), found.next()] };
         let (length, chunked) = match (two("content-length"), two("transfer-encoding")) {
@@ -7723,6 +7729,63 @@ pub(crate) mod tests {
             }
         });
         assert_eq!(told.lock().unwrap()[0], 2);
+    }
+
+    #[test]
+    fn tcp_nodelay_is_set_once_on_connections_to_upstreams_over_tls_of_unbuffered_bodies_and_upgraded() {
+        let _busy = serving_on();
+        const GET: &str = "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+        const PART: &str = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n12345";
+        const WHOLE: &str = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\n12345";
+        const UPGRADE: &str = "GET / HTTP/1.1\r\nHost: a\r\nUpgrade: x\r\nConnection: upgrade\r\n\r\n";
+        let (closing, asked) = listening(|_, mut s, asked: &Arc<Mutex<usize>>| { let _ = s.read(&mut [0; 4096]); *asked.lock().unwrap() += 1; });
+        let (up, _up) = plays(&vec![(0, b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: upgrade\r\n\r\n".to_vec())], true);
+        let path = std::env::temp_dir().join(format!("twinx-nodelay-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let unix = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let told = asked.told.clone();
+        thread::spawn(move || { let _ = unix.accept().unwrap().0.read(&mut [0; 4096]); *told.lock().unwrap() += 1; });
+        let upgrading = format!("proxy_pass http://{up}; proxy_http_version 1.1; proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection upgrade;");
+        let cases = [
+            (format!("proxy_pass http://{closing};"), GET, 0),
+            (format!("proxy_pass http://{closing}; proxy_request_buffering off;"), WHOLE, 0),
+            (format!("proxy_pass http://{closing}; proxy_request_buffering off;"), PART, 1),
+            (format!("proxy_pass http://{closing}; proxy_request_buffering off; tcp_nodelay off;"), PART, 0),
+            (format!("proxy_pass http://unix:{}:/; proxy_request_buffering off;", path.display()), PART, 0),
+            (format!("proxy_pass https://{closing};"), GET, 1),
+            (format!("proxy_pass https://{closing}; proxy_http_version 2;"), GET, 1),
+            (format!("proxy_pass https://{closing}; tcp_nodelay off;"), GET, 0),
+            (format!("grpc_pass grpc://{closing};"), GET, 0),
+            (format!("grpc_pass grpc://{closing};"), PART, 1),
+            (format!("grpc_pass grpc://{closing}; tcp_nodelay off;"), PART, 0),
+            (format!("fastcgi_pass {closing}; fastcgi_request_buffering off;"), PART, 1),
+            (format!("fastcgi_pass {closing}; fastcgi_request_buffering off; tcp_nodelay off;"), PART, 0),
+            (format!("uwsgi_pass {closing}; uwsgi_request_buffering off;"), PART, 1),
+            (format!("scgi_pass {closing}; scgi_request_buffering off;"), PART, 1),
+            (upgrading.clone(), UPGRADE, 1),
+            (format!("{upgrading} tcp_nodelay off;"), UPGRADE, 0),
+        ];
+        block_on(async {
+            for (location, sent, times) in cases {
+                let (before, came) = (crate::upstream::NODELAYS.get(), *asked.lock().unwrap());
+                let (mut client, task) = served(&format!("location / {{ {location} }}")).await;
+                client.write_all(sent.as_bytes()).await.unwrap();
+                let seen = within(Some(Duration::from_secs(5)), async {
+                    if sent == UPGRADE { return client.read_exact(&mut [0; 12]).await.is_ok() }
+                    while *asked.lock().unwrap() == came { tokio::time::sleep(Duration::from_millis(1)).await }
+                    true
+                }).await;
+                assert_eq!(seen, Some(true), "{location} {sent}");
+                assert_eq!(crate::upstream::NODELAYS.get() - before, times, "{location} {sent}");
+                task.abort();
+            }
+            let (stream, _other) = pair().await;
+            let (mut conn, before) = (Conn::new(stream, Instant::now()), crate::upstream::NODELAYS.get());
+            for _ in 0..2 { conn.set_nodelay(); }
+            assert!(conn.stream.tcp().unwrap().nodelay().unwrap());
+            assert_eq!(crate::upstream::NODELAYS.get() - before, 1);
+        });
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

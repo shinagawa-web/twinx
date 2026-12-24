@@ -87,15 +87,24 @@ pub struct Conn {
     pub stream: Stream,
     pub h2: Option<Box<crate::h2::Session>>,
     opened: Instant,
-    requests: u64,
+    requests: u32,
     pub slot: Option<crate::h2::Slot>,
     pub seat: Option<crate::http::Seat>,
     pub timer: crate::stream::Timer,
+    pub nodelay: bool,
 }
 
 impl Conn {
     pub fn new(stream: Stream, opened: Instant) -> Conn {
-        Conn { stream, h2: None, opened, requests: 1, slot: None, seat: None, timer: Default::default() }
+        Conn { stream, h2: None, opened, requests: 1, slot: None, seat: None, timer: Default::default(), nodelay: false }
+    }
+
+    pub fn set_nodelay(&mut self) {
+        if self.nodelay { return }
+        let Some(tcp) = self.stream.tcp() else { return };
+        self.nodelay = tcp.set_nodelay(true).is_ok();
+        #[cfg(test)]
+        NODELAYS.set(NODELAYS.get() + usize::from(self.nodelay));
     }
 
     fn quiet(&mut self) -> bool {
@@ -155,6 +164,7 @@ thread_local! {
 #[cfg(test)]
 thread_local! {
     static POLLS: Cell<usize> = const { Cell::new(0) };
+    pub(crate) static NODELAYS: Cell<usize> = const { Cell::new(0) };
 }
 
 pub fn close_idle() {
@@ -581,7 +591,7 @@ impl Upstream {
             from += cache.idle.iter().skip(from).position(|i| i.addr == *addr && (!keepalive.local || i.tag == tag) && i.conn.h2.is_some() == h2)?;
             let mut idle = cache.idle.remove(from)?;
             if !idle.fresh(now) || !idle.conn.quiet() { continue }
-            idle.conn.requests += 1;
+            idle.conn.requests = idle.conn.requests.saturating_add(1);
             return Some(idle.conn);
         }
     }
@@ -606,7 +616,7 @@ impl Upstream {
     pub fn put(self: &Arc<Self>, mut conn: Conn, addr: Addr, tag: usize) {
         let Some(keepalive) = &self.keepalive else { return };
         let now = crate::clock::tick_instant();
-        if conn.requests >= keepalive.requests || now.duration_since(conn.opened) > keepalive.time { return }
+        if u64::from(conn.requests) >= keepalive.requests || now.duration_since(conn.opened) > keepalive.time { return }
         if CLOSING.get() || !conn.stream.drained() { return }
         let mut cache = self.cache.lock().unwrap();
         if cache.waker.as_ref().is_some_and(|w| !conn.register(w)) { return }
