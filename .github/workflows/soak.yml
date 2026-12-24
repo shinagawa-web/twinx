@@ -37,7 +37,7 @@ jobs:
           MINUTES: ${{ inputs.minutes }}
         run: |
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            seconds=80
+            seconds=20
           elif [[ "$MINUTES" =~ ^([1-9]|[1-5][0-9]|60)$ ]]; then
             seconds=$((MINUTES * 60))
           else

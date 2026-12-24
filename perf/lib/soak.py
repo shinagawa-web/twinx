@@ -61,7 +61,7 @@ def port_of(name, k):
 def scenario(name):
     tls = tls_port(bench.PORTS[name])
     return {"files": FILES, "server": UNLIMITED + LOCATIONS,
-            "before": "proxy_cache_path @prefix@/cache levels=1:2 keys_zone=C:128k max_size=2m inactive=10s;",
+            "before": "proxy_cache_path @prefix@/cache levels=1:2 keys_zone=C:256k max_size=12m inactive=30s;",
             "http": f"upstream backend {{ server 127.0.0.1:{BACKEND}; keepalive 64; }} server {{ listen 127.0.0.1:{tls} ssl; "
                     f"listen 127.0.0.1:{tls} quic; http2 on; http3 on; {CERT}{UNLIMITED}{LOCATIONS} }}"}
 
@@ -122,7 +122,8 @@ async def clients(name, seconds):
 
     async def exchange(kind, k, n):
         kept = "cache" in kind
-        path = f"/cache?{n // 2 % 1500}" if kept else k["path"]
+        pair = n // 2
+        path = f"/cache?{pair % 1500 if pair % 4 else 2000 + pair // 4 % 300}" if kept else k["path"]
         if kept and idle:
             reader, writer = idle.pop()
         else:
