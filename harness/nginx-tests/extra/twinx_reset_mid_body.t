@@ -82,15 +82,16 @@ system('openssl req -x509 -new '
 $t->run()->plan(9);
 
 my %lengths = (
-	'/buffered/none//h3' => 81,
+	'/buffered/none/h3' => 80,
 	'/buffered/none/abc/h3' => 89,
-	'/buffered/10//h3' => 98,
+	'/buffered/10/h3' => 97,
 	'/buffered/10/abc/h3' => 106,
 );
 
 for my $length (undef, 10) {
 	for my $sent ('', 'abc') {
-		my $path = '/buffered/' . ($length || 'none') . "/$sent";
+		my $path = '/buffered/' . ($length || 'none')
+			. ($sent ? "/$sent" : '');
 		h3("$path/h3", $length, $sent);
 		h1("$path/h1", $length, $sent);
 	}
