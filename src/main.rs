@@ -390,6 +390,7 @@ fn run(a: &Args) -> Result<(), String> {
     let daemonized = inheriting || config.daemon;
     DAEMONIZED.store(daemonized, std::sync::atomic::Ordering::Relaxed);
     if config.daemon && !inheriting { parent = std::process::id() as pid_t; daemon()? }
+    log::keep_pid();
     let pid = config.pid.clone();
     std::fs::write(&pid, format!("{}\n", std::process::id())).map_err(|e| format!("open() \"{}\" failed ({e})", pid.display()))?;
     log(&config.notice_logs, "notice", http::NAME);
@@ -597,6 +598,7 @@ fn exited(config: &conf::Config, name: &str, pid: pid_t, status: c_int) {
     } else {
         log(&config.notice_logs, "notice", &format!("{name} {pid} exited with code {}", libc::WEXITSTATUS(status)))
     }
+    for zone in shm::release_locks(pid as u32) { alert(config, &format!("shared memory zone \"{zone}\" was locked by {pid}")) }
 }
 
 #[inline(never)]
@@ -1116,6 +1118,32 @@ mod tests {
             assert!(log.rfind("reconfiguring").is_some_and(|r| r < again), "{mode}: {log}");
             s.stop();
         }
+    }
+
+    #[test]
+    fn the_zones_a_killed_worker_had_locked_are_released() {
+        if let Some(dir) = std::env::var_os(SERVED).map(PathBuf::from) {
+            std::thread::spawn(move || loop {
+                if let Some(pid) = std::fs::read_to_string(dir.join("hold")).ok().and_then(|p| p.trim_end_matches('.').parse().ok().filter(|_| p.ends_with('.'))) {
+                    shm::hold_locks(pid);
+                    return std::fs::write(dir.join("held"), "").unwrap()
+                }
+                std::thread::sleep(Duration::from_millis(5))
+            });
+            assert!(served());
+            return
+        }
+        let mut s = Served::start("the_zones_a_killed_worker_had_locked_are_released", "on", std::process::Stdio::null());
+        let log = s.log();
+        let worker = log.split("start worker process ").nth(1).unwrap().lines().next().unwrap();
+        std::fs::write(s.dir.join("hold"), format!("{worker}.")).unwrap();
+        s.until("held", |s| s.dir.join("held").exists());
+        assert!(std::process::Command::new("kill").args(["-9", worker]).status().unwrap().success());
+        for zone in ["k", "l", "o"] {
+            s.until("released", |s| s.logged(&format!("shared memory zone \"{zone}\" was locked by {worker}\n")) == 1);
+        }
+        s.until("answered", |s| s.get().ends_with("one"));
+        s.stop();
     }
 
     #[test]

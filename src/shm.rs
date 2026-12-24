@@ -23,6 +23,72 @@ pub fn zeroed(size: usize) -> Result<*mut libc::c_void, String> {
     Ok(p)
 }
 
+static LOCKS: std::sync::Mutex<Vec<(String, &'static Lock)>> = std::sync::Mutex::new(Vec::new());
+
+#[derive(Debug, Default)]
+pub struct Lock {
+    owner: AtomicU32,
+    taken_from: AtomicU32,
+}
+
+pub struct Locked<'a>(&'a Lock);
+
+impl Lock {
+    pub fn shared(name: &str) -> Result<&'static Lock, String> {
+        let lock = shared(Lock::default())?;
+        LOCKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((name.to_string(), lock));
+        Ok(lock)
+    }
+
+    #[inline]
+    pub fn lock(&self) -> Locked<'_> {
+        let pid = crate::log::pid();
+        if self.owner.compare_exchange_weak(0, pid, Ordering::Acquire, Ordering::Relaxed).is_err() { self.wait(pid) }
+        Locked(self)
+    }
+
+    #[cold]
+    fn wait(&self, pid: u32) {
+        for tried in 1u32.. {
+            std::thread::yield_now();
+            let owner = self.owner.load(Ordering::Relaxed);
+            let dead = owner != 0 && tried.is_multiple_of(4096) && ended(owner);
+            if (owner == 0 || dead) && self.owner.compare_exchange_weak(owner, pid, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+                if dead { self.taken_from.store(owner, Ordering::Relaxed) }
+                return
+            }
+        }
+    }
+
+    fn release(&self, pid: u32) -> bool {
+        let held = self.owner.compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok();
+        self.taken_from.compare_exchange(pid, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok() || held
+    }
+}
+
+impl Drop for Locked<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.owner.store(0, Ordering::Release);
+    }
+}
+
+fn ended(pid: u32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { return false };
+    let mut fields = stat.rsplit(')').next().unwrap_or_default().split_whitespace();
+    fields.next() == Some("Z") && fields.nth(16) == Some("1")
+}
+
+pub fn release_locks(pid: u32) -> Vec<String> {
+    let locks = LOCKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    locks.iter().filter(|(_, lock)| lock.release(pid)).map(|(name, _)| name.clone()).collect()
+}
+
+#[cfg(test)]
+pub fn hold_locks(pid: u32) {
+    for (_, lock) in LOCKS.lock().unwrap().iter() { lock.owner.store(pid, Ordering::Relaxed) }
+}
+
 pub struct Trial(*mut libc::c_void, usize);
 
 impl Trial {
@@ -131,6 +197,7 @@ struct State {
 }
 
 pub struct Zone {
+    lock: &'static Lock,
     base: *mut u8,
     slot: usize,
     slots: usize,
@@ -179,7 +246,7 @@ pub fn zone_of(name: &str, size: u64, slot: usize) -> Result<&'static Zone, Stri
     let slots = len.saturating_sub(HEAD + size_of::<State>()) / (slot + 8);
     let p = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_ANONYMOUS | libc::MAP_SHARED, -1, 0) };
     if p == libc::MAP_FAILED { return Err(format!("mmap(MAP_ANON|MAP_SHARED, {len}) failed ({})", std::io::Error::last_os_error())) }
-    let z: &'static Zone = Box::leak(Box::new(Zone { base: p.cast(), slot, slots, seed: std::hash::RandomState::new() }));
+    let z: &'static Zone = Box::leak(Box::new(Zone { lock: Lock::shared(name.rsplit(' ').next().unwrap_or(name))?, base: p.cast(), slot, slots, seed: std::hash::RandomState::new() }));
     zones.push((name.to_string(), size, z));
     Ok(z)
 }
@@ -365,20 +432,17 @@ impl Zone {
     }
 
     fn locked<R>(&self, f: impl FnOnce(&mut Parts) -> R) -> R {
+        let _locked = self.lock.lock();
         unsafe {
-            let lock = &*self.base.cast::<AtomicU32>();
-            while lock.compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed).is_err() { std::thread::yield_now() }
             let index = self.base.add(HEAD + size_of::<State>()).cast::<u32>();
-            let r = f(&mut Parts {
+            f(&mut Parts {
                 state: &mut *self.base.add(HEAD).cast::<State>(),
                 heads: std::slice::from_raw_parts_mut(index, self.slots),
                 links: std::slice::from_raw_parts_mut(index.add(self.slots), self.slots),
                 data: std::slice::from_raw_parts_mut(index.add(2 * self.slots).cast::<u8>(), self.slot * self.slots),
                 slot: self.slot,
                 bucket: &|key| self.bucket(key),
-            });
-            lock.store(0, Ordering::Release);
-            r
+            })
         }
     }
 
@@ -694,6 +758,36 @@ mod tests {
             check(z);
             assert_eq!(forgotten > 0, slots == 64, "{name}");
         }
+    }
+
+    fn zombie() -> std::process::Child {
+        let child = std::process::Command::new("true").spawn().unwrap();
+        while !ended(child.id()) { std::thread::yield_now() }
+        child
+    }
+
+    #[test]
+    fn the_lock_of_a_dead_process_is_released_when_it_is_reaped() {
+        let z = limits("zone reaped", CONN_SLOT, 8);
+        let mut dead = zombie();
+        z.lock.owner.store(dead.id(), Ordering::Relaxed);
+        dead.wait().unwrap();
+        assert!(release_locks(dead.id() ^ 1 << 30).is_empty());
+        assert_eq!(z.lock.owner.load(Ordering::Relaxed), dead.id());
+        assert_eq!(release_locks(dead.id()), ["reaped"]);
+        assert!(z.count(b"a", true, 1) && release_locks(dead.id()).is_empty());
+    }
+
+    #[test]
+    fn the_lock_of_a_dead_process_is_taken_over_before_it_is_reaped() {
+        let z = limits("zone taken over", CONN_SLOT, 8);
+        let mut dead = zombie();
+        z.lock.owner.store(dead.id(), Ordering::Relaxed);
+        assert!(z.count(b"a", true, 1));
+        assert_eq!(z.lock.owner.load(Ordering::Relaxed), 0);
+        dead.wait().unwrap();
+        assert_eq!(release_locks(dead.id()), ["over"]);
+        assert!(!ended(std::process::id()));
     }
 
     #[test]
