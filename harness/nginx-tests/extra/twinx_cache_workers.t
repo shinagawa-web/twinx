@@ -15,7 +15,7 @@ select STDOUT; $| = 1;
 
 use IO::Select;
 
-my $t = Test::Nginx->new()->has(qw/http proxy cache/)->plan(13);
+my $t = Test::Nginx->new()->has(qw/http proxy cache/)->plan(15);
 my $d = $t->testdir();
 
 $t->run_daemon(\&http_daemon, port(8081), $d);
@@ -102,6 +102,9 @@ select undef, undef, undef, 1.5;
 is(state(get($b, '/bg/slow')), 'HIT /bg/slow 2', 'background update, updated');
 is(asked('bg_slow'), 2, 'background update, upstream asked twice');
 
+is(hits('/at/once'), 100, 'other worker, hit right after a short answer');
+is(hits('/at/unsized'), 100, 'other worker, hit right after a chunked answer');
+
 sub workers {
 	my ($s, $first) = worker() or return;
 
@@ -164,6 +167,17 @@ sub read_response {
 
 	my ($length) = $buf =~ /^Content-Length: (\d+)\r$/mi;
 	$length = 0 if $buf =~ /^HTTP\/1.1 204/;
+
+	if ($buf =~ /^Transfer-Encoding: chunked\r$/mi) {
+		while ($buf !~ /\r\n0\r\n\r\n\z/) {
+			$sel->can_read(5) or return;
+			$s->sysread($buf, 4096, length $buf) or return;
+		}
+
+		Test::Nginx::log_core('<<', $buf);
+		return $buf;
+	}
+
 	return unless defined $length;
 	my $end = index($buf, "\r\n\r\n") + 4 + $length;
 
@@ -182,6 +196,19 @@ sub state {
 	my ($c) = $r =~ /^X-C: (\S+)\r$/m;
 	my ($body) = $r =~ /\r\n\r\n(.*)\z/s;
 	return ($c // '-') . ' ' . ($body // '');
+}
+
+sub hits {
+	my ($uri) = @_;
+	my $n = 0;
+
+	for (1 .. 100) {
+		get($a, "$uri$_");
+		my $r = get($b, "$uri$_");
+		$n++ if defined $r && $r =~ /^X-C: HIT\r$/m;
+	}
+
+	return $n;
 }
 
 sub asked {
@@ -225,6 +252,13 @@ sub http_daemon {
 
 		my $body = "$uri " . ++$count{$uri};
 		my $length = length $body;
+
+		if ($uri =~ /unsized/) {
+			print $client "HTTP/1.1 200 OK\r\n"
+				. "Connection: close\r\n\r\n"
+				. $body . 'x' x 4000;
+			next;
+		}
 
 		print $client "HTTP/1.1 200 OK\r\n"
 			. "Connection: close\r\n"
