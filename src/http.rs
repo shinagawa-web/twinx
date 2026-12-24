@@ -1427,6 +1427,10 @@ fn streams_body(level: &Level, chunked: bool) -> bool {
     !level.proxy_request_buffering && (!chunked || level.proxy_http_11)
 }
 
+fn body_came_apart(level: &Level, r: &Request) -> bool {
+    r.line.ends_with(" HTTP/2.0") && !mirrored(level) && framing(r).is_ok_and(|n| n != Some(0) && streams_body(level, n.is_none()))
+}
+
 fn bad_method(buf: &[u8]) -> bool {
     let Some(start) = buf.iter().position(|c| !matches!(c, b'\r' | b'\n')) else { return false };
     let line = &buf[start..];
@@ -5641,7 +5645,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         let in_memory = all_here && file.as_ref().is_none_or(|f| f.0 == 0);
         let handed = file.as_ref().filter(|f| all_here && slot.is_some() && asked.is_some() && f.0 > 0 && f.0 == sending.length && req.is_empty()).map(|f| &f.1);
         let conn = conn.map(|mut c| {
-            if !all_here && level.tcp_nodelay { c.set_nodelay(); }
+            if level.tcp_nodelay && !c.nodelay && (!all_here || pass_body && body_came_apart(level, r)) { c.set_nodelay(); }
             let Some(slot) = &slot else { return c };
             let stream = match asked.as_ref().filter(|_| handed.is_some() || in_memory && crate::h2::goes_at_once(&c, req.len())) {
                 Some(asked) => {
@@ -7814,6 +7818,23 @@ pub(crate) mod tests {
                 }).await;
                 assert_eq!(seen, Some(true), "{location} {sent}");
                 assert_eq!(crate::upstream::NODELAYS.get() - before, times, "{location} {sent}");
+                task.abort();
+            }
+            const NO_BODY: &[u8] = &[0, 0, 6, 1, 5, 0, 0, 0, 1, 0x82, 0x86, 0x84, 0x41, 1, b'a'];
+            const BODY: &[u8] = &[0, 0, 6, 1, 4, 0, 0, 0, 1, 0x83, 0x86, 0x84, 0x41, 1, b'a', 0, 0, 5, 0, 1, 0, 0, 0, 1, b'1', b'2', b'3', b'4', b'5'];
+            for (location, frames, times) in [
+                (format!("grpc_pass grpc://{closing};"), BODY, 1),
+                (format!("grpc_pass grpc://{closing};"), NO_BODY, 0),
+                (format!("grpc_pass grpc://{closing}; tcp_nodelay off;"), BODY, 0),
+                (format!("proxy_pass http://{closing};"), BODY, 0),
+                (format!("proxy_pass http://{closing}; proxy_http_version 1.1; proxy_request_buffering off;"), BODY, 1),
+            ] {
+                let (before, came) = (crate::upstream::NODELAYS.get(), *asked.lock().unwrap());
+                let (mut client, task) = served(&format!("http2 on; location / {{ {location} }}")).await;
+                client.write_all(&[&b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0"[..], frames].concat()).await.unwrap();
+                let seen = within(Some(Duration::from_secs(5)), async { while *asked.lock().unwrap() == came { tokio::time::sleep(Duration::from_millis(1)).await } }).await;
+                assert_eq!(seen, Some(()), "{location} {frames:?}");
+                assert_eq!(crate::upstream::NODELAYS.get() - before, times, "{location} {frames:?}");
                 task.abort();
             }
             let (stream, _other) = pair().await;
