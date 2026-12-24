@@ -1022,17 +1022,13 @@ def main():
             return servers[name]
 
         if q.get("reload"):
-            many = {**q, "server": "keepalive_requests 100000000; " + q["server"]}
             for turn in range(2):
-                for label, v in (("default 1000 requests", q), ("no limit of requests", many)):
-                    for name in ("nginx", "twinx"):
-                        s = up(name, v)
-                        r = reloading(s, v, 6, load_cpu)
-                        say(turn, label, name, "WRK", json.dumps(r))
-                        stop(name)
-                        s = up(name, v)
-                        timeline(say, turn, label, name, s, v)
-                        stop(name)
+                for name in ("nginx", "twinx"):
+                    s = up(name)
+                    r = load(s.port, {**q, "tool": "gap"}, 6, load_cpu)
+                    r.pop("events", None)
+                    say(turn, name, "STEADY", json.dumps(r))
+                    stop(name)
         else:
             for turn in range(2):
                 for name in ("nginx", "twinx"):

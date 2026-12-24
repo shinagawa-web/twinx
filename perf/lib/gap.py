@@ -145,6 +145,8 @@ def main():
                          "over5": sum(x > 5 for x in v), "over5_sum": round(sum(x for x in v if x > 5)), "over20": sum(x > 20 for x in v), "over40": sum(x > 40 for x in v)}
     result["events"] = [e for g in got for e in g.get("events", [])]
     served = [n for g in got for _, n in g.get("served", [])]
+    times = sorted(at for g in got for at, _ in g.get("served", []))
+    result["spread_ms"] = [round((times[k + count - 1] - times[k]) * 1000, 1) for k in range(0, len(times) - count + 1, count)]
     result["closed_after_1000"] = sum(n == 1000 for n in served)
     result["closed_after_fewer"] = sum(n < 1000 for n in served)
     result["closed_after_more"] = sum(n > 1000 for n in served)
