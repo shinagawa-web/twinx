@@ -868,7 +868,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
     let seat = SEAT.try_with(|s| s.0.clone()).ok();
     loop {
         let config = &owned;
-        let pipelined = !buf.is_empty() && (requests > 0 || ssl.is_some() || !matches!(stream, Stream::Tcp(_)));
+        let pipelined = !buf.is_empty() && requests > 0;
         let mut started = crate::clock::Stamp::now();
         piped |= pipelined;
         requests += 1;
