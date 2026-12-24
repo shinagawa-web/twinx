@@ -57,17 +57,25 @@ my $backend = IO::Socket::INET->new(
 
 $t->run();
 
-my @old = session();
+my @old = session(8080);
 is(exchange(@old, 'one', 'two'), 'one two', 'session before reload');
 
+(my $second = $conf) =~ s/8080/8082/;
 $t->write_file_expand('nginx.conf',
-	"worker_shutdown_timeout 1500ms;\n" . $conf);
+	"worker_shutdown_timeout 1500ms;\n" . $second);
 $t->reload();
+
+for (1 .. 100) {
+	last if $t->read_file('error.log') =~ /gracefully shutting down/;
+	select undef, undef, undef, 0.05;
+}
+
+select undef, undef, undef, 0.2;
 
 is(exchange(@old, 'three', 'four'), 'three four', 'session after reload');
 is(sessions(0), '', 'open session not logged');
 
-my @new = session();
+my @new = session(8082);
 is(exchange(@new, 'five', 'six'), 'five six', 'new session after reload');
 
 close $old[0];
@@ -97,9 +105,10 @@ ok($exited, 'exit after worker_shutdown_timeout');
 like(sessions(2), qr/^\d+ 200 8 7\n\d+ 200 9 8\n$/, 'cut session logged');
 
 sub session {
+	my ($port) = @_;
 	my $client = IO::Socket::INET->new(
 		Proto => 'tcp',
-		PeerAddr => '127.0.0.1:' . port(8080)
+		PeerAddr => '127.0.0.1:' . port($port)
 	)
 		or die "Can't connect: $!\n";
 	IO::Select->new($backend)->can_read(5) or die "No connection\n";
