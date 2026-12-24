@@ -77,8 +77,8 @@ for (['/up/', '/aaa../bob/', 'data/alice', 'data/bob'],
 
 			like(dav($method, $uri . $name, $outside . $name), qr/ 400 /,
 				"$method $uri$name outside");
-			is(content("$own/$file"), 'own', 'source kept');
-			is(content("$other/$file"), 'other', 'destination kept');
+			is(content($t, "$own/$file"), 'own', 'source kept');
+			is(content($t, "$other/$file"), 'other', 'destination kept');
 		}
 	}
 
@@ -86,10 +86,10 @@ for (['/up/', '/aaa../bob/', 'data/alice', 'data/bob'],
 		"COPY $uri within");
 	like(dav('MOVE', "${uri}g.txt", "${uri}h.txt"), qr/ 204 /,
 		"MOVE $uri within");
-	is(content("$own/h.txt"), 'own', 'moved');
+	is(content($t, "$own/h.txt"), 'own', 'moved');
 	like(dav('MOVE', "${uri}c/", "${uri}e/"), qr/ 201 /,
 		"MOVE $uri collection within");
-	is(content("$own/e/f.txt"), 'own', 'collection moved');
+	is(content($t, "$own/e/f.txt"), 'own', 'collection moved');
 	like(dav('COPY', "${uri}f.txt", "${uri}\xc3\xa9.txt"), qr/ 204 /,
 		"COPY $uri multibyte name");
 }
@@ -100,7 +100,7 @@ my $n = () = $t->read_file('error.log')
 	=~ /"Destination" URI "[^"]+" must be within location prefix/g;
 is($n, 8, 'logged');
 
-is(content('etc/h.txt'), undef, 'nothing outside');
+is(content($t, 'etc/h.txt'), undef, 'nothing outside');
 
 sub dav {
 	my ($method, $uri, $destination) = @_;
@@ -114,6 +114,6 @@ EOF
 }
 
 sub content {
-	my ($name) = @_;
-	return -e "$d/$name" ? $t->read_file($name) : undef;
+	my ($t, $name) = @_;
+	return -e $t->testdir() . "/$name" ? $t->read_file($name) : undef;
 }
