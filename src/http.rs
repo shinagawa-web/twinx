@@ -2946,20 +2946,28 @@ async fn send_within<W: AsyncWrite + Unpin>(to: &mut W, mut data: &[u8], wait: D
 }
 
 #[derive(Debug)]
-enum Unsent { Client(std::io::Error), Server(std::io::Error) }
+enum Unsent { Client(u16), Server(std::io::Error) }
+
+fn broken_body(r: &Request, status: u16) -> Response {
+    match status {
+        408 => { r.shared.timedout.set(true); Response { status, ..Response::default() } }
+        LEFT => Response { status, logged: Some(400), ..Response::default() },
+        _ => special(status),
+    }
+}
 
 async fn stream_stdin<W: AsyncWrite + Unpin>(u: &mut Unread, client: &mut Stream, to: &mut W, max: u64, (send, count): (Duration, &Cell<u64>)) -> Result<(), Unsent> {
     let (mut buf, wait) = (vec![0u8; 16384], u.wait);
-    if let Some(c) = &mut u.chunked {
+    if u.chunked.is_some() {
         loop {
-            let (data, ended) = c.decode(max).map_err(|_| Unsent::Client(std::io::ErrorKind::InvalidData.into()))?;
+            let Some(c) = &mut u.chunked else { return Ok(()) };
+            let (data, ended) = match c.decode(max) { Ok(got) => got, Err(status) => return Err(Unsent::Client(u.fail(status))) };
             let mut out = Vec::new();
             crate::fastcgi::stdin(&data, ended, &mut out);
             send_within(to, &out, send, count).await.map_err(Unsent::Server)?;
             if ended { u.rest = std::mem::take(&mut c.tail); u.chunked = None; return Ok(()) }
-            let Some(got) = within(wait, client.read(&mut buf)).await else { u.cut = true; return Err(Unsent::Client(std::io::ErrorKind::TimedOut.into())) };
-            let got = got.map_err(Unsent::Client)?;
-            if got == 0 { return Err(Unsent::Client(std::io::ErrorKind::UnexpectedEof.into())) }
+            let got = match u.came(within(wait, client.read(&mut buf)).await) { Ok(got) => got, Err(status) => return Err(Unsent::Client(status)) };
+            let Some(c) = &mut u.chunked else { return Ok(()) };
             c.tail.extend_from_slice(&buf[..got]);
         }
     }
@@ -2968,11 +2976,11 @@ async fn stream_stdin<W: AsyncWrite + Unpin>(u: &mut Unread, client: &mut Stream
         let waiting = u.left == 0 && !out.is_empty();
         let got = tokio::select! {
             biased;
-            got = within(wait, client.read(&mut buf[..u.left.clamp(1, 16384) as usize])) => match got { Some(got) => got.map_err(Unsent::Client)?, None => { u.cut = true; return Err(Unsent::Client(std::io::ErrorKind::TimedOut.into())) } },
+            got = within(wait, client.read(&mut buf[..u.left.clamp(1, 16384) as usize])) => if u.left == 0 && matches!(got, Some(Ok(0))) { 0 } else { u.came(got).map_err(Unsent::Client)? },
             () = std::future::ready(()), if waiting => { send_within(to, &std::mem::take(&mut out), send, count).await.map_err(Unsent::Server)?; continue }
         };
         if got == 0 && u.left == 0 { break }
-        if got == 0 || u.left == 0 { return Err(Unsent::Client(std::io::ErrorKind::InvalidData.into())) }
+        if u.left == 0 { return Err(Unsent::Client(u.fail(400))) }
         u.left -= got as u64;
         crate::fastcgi::stdin(&buf[..got], u.left == 0 && !streamed, &mut out);
         if u.left > 0 || !streamed { send_within(to, &std::mem::take(&mut out), send, count).await.map_err(Unsent::Server)? }
@@ -3133,7 +3141,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     let file = r.body_file.as_ref().filter(|_| level.fastcgi_pass_request_body).map(|f| std::fs::read(f).unwrap_or_default());
     let body = file.as_deref().unwrap_or(if level.fastcgi_pass_request_body { &r.body[..] } else { &[] });
     let mut unread = Lent::from(&r.shared.unread);
-    let streams = level.fastcgi_pass_request_body && unread.is_some();
+    let streams = level.fastcgi_pass_request_body && unread.as_ref().is_some_and(|u| !u.broken());
     let params = crate::params::Params { set: &level.fastcgi_param, headers: level.fastcgi_pass_request_headers, cached: level.fastcgi_cache.is_some(), conditions: revalidate.map(|e| e.conditions()).unwrap_or_default() };
     let mut req = ASKED.with_borrow_mut(Vec::pop).unwrap_or_default();
     params.fastcgi(&mut req, r, &Sent::default(), level.fastcgi_keep_conn, body.len());
@@ -3210,7 +3218,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         seen.mark(0);
         let (mut received, mut emptied, mut body_from, wrote) = (0usize, 0usize, None, Cell::new(0));
         let (mut drained, mut opening, mut parts, mut headed_at, mut invalid, mut parsed) = (0, None, Vec::new(), None, None, None);
-        let (mut whole, mut lost, mut owed) = (false, None, (0, 0));
+        let (mut whole, mut lost, mut owed, mut client_failed) = (false, None, (0, 0), None);
         refused = None;
         let held = level.fastcgi_buffer_size + level.fastcgi_buffers.0 * level.fastcgi_buffers.1;
         borrow_timer(&mut s.timer);
@@ -3298,7 +3306,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
                                 asked.set(None);
                                 match sent {
                                     Ok(()) => whole = true,
-                                    Err(Unsent::Client(e)) => return Err(e),
+                                    Err(Unsent::Client(status)) => { client_failed = Some(status); return Ok(false) }
                                     Err(Unsent::Server(e)) if head.is_none() && e.kind() == std::io::ErrorKind::TimedOut => return Err(e),
                                     Err(Unsent::Server(e)) => lost = Some(e),
                                 }
@@ -3330,9 +3338,9 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
             if let Some(why) = watching.and_then(|c| client_gone(c, READING_HEAD)) { log_at(level, r, "info", &why, &url()) }
             return seen.on(Response { status: 499, ..Response::default() });
         };
-        if streams && unread.as_ref().is_some_and(|u| u.cut) {
-            r.shared.timedout.set(true);
-            return seen.on(Response { status: 408, ..Response::default() });
+        if let Some(status) = client_failed {
+            disabled(false);
+            return seen.on(broken_body(r, status));
         }
         if let Some(u) = unread.as_mut().filter(|_| !whole && (ended.is_ok() || lost.is_some())) { u.cut = true; }
         stalled = late && headed_at.is_some();
@@ -3679,7 +3687,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     loop {
         let from = redirected.as_deref().unwrap_or(r);
         let intercepted = if resp.fastcgi { level.fastcgi_intercept_errors } else { !resp.proxied || if level.grpc { level.grpc_intercept_errors } else if level.scgi { level.scgi_intercept_errors } else if level.uwsgi { level.uwsgi_intercept_errors } else { level.proxy_intercept_errors } };
-        let Some(ep) = error_page_for(&level.error_page, resp.status, intercepted && parsed != Err(LEFT)) else { break };
+        let Some(ep) = error_page_for(&level.error_page, resp.status, intercepted && (resp.status, resp.logged) != (LEFT, Some(400))) else { break };
         let recursive = level.recursive_error_pages;
         let auth = |h: &&Field| resp.proxied && resp.status == 401 && h.0.eq_ignore_ascii_case("www-authenticate");
         let kept: Vec<_> = resp.headers.iter().filter(|h| auth(h) || !resp.proxied && h.0.eq_ignore_ascii_case("location")).cloned().collect();
@@ -3834,7 +3842,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     let passed = resp.proxied && (!r.shared.trailers.borrow().is_empty() || resp.rest.as_ref().is_some_and(|rest| rest.trailers.is_some() || rest.slot.is_some())) && r.method != "HEAD" && ![204, 304].contains(&status);
     let h2 = (unknown || trailing || passed) && !upgraded && multiplexed(&r.line);
     let chunked = (unknown || trailing) && http11(&r.line) && level.chunked && !upgraded && !resp.http09 && status >= 200 || h2;
-    let keepalive = parsed.is_ok() && keepalive(r) && keeps_alive(r, level) && !shutting() && ![400, 413, 414, 500, 501].contains(&status) && (chunked || !unknown) && !upgraded;
+    let keepalive = parsed.is_ok() && keepalive(r) && keeps_alive(r, level) && !shutting() && ![400, 413, 414, 500, 501].contains(&status) && (chunked || !unknown) && !upgraded && !r.shared.unread.borrow().as_ref().is_some_and(Unread::broken);
     let mut out = buffer();
     if !silent && !http09(r.line.as_bytes()) && !resp.http09 {
         let line = resp.status_line.as_deref().map(|l| &**l).filter(|line| line.starts_with(&[100, 10, 1].map(|d| b'0' + (status / d % 10) as u8)));
@@ -5729,7 +5737,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         let trailers = slot.as_ref().filter(|_| level.proxy_pass_trailers).map(|slot| Trailers { slot: slot.clone(), hide: level.proxy_hide_header.clone(), pass: level.proxy_pass_header.clone(), to: r.shared.clone() });
         if let (Some(t), Ok((_, Some(c)))) = (&trailers, &mut fetched) { Box::pin(t.take(&mut c.stream, Some(level.proxy_read_timeout))).await; }
         let closed = matches!(fetched, Err(NoAnswer::Closed(_)));
-        let unanswered = matches!(fetched, Err(NoAnswer::Gone(_) | NoAnswer::Late));
+        let unanswered = matches!(fetched, Err(NoAnswer::Gone(_)));
         let stream_failed = slot.as_ref().is_some_and(|slot| slot.lock().unwrap().end == crate::h2::End::Failed);
         let failure = if stream_failed || matches!(fetched, Err(NoAnswer::Other(_))) { "invalid_header" } else { "error" };
         failed = failure;
@@ -5745,7 +5753,14 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
                 Some(Response { status: 499, ..Response::default() })
             }
             Err(NoAnswer::TimedOut(action)) => { why = format!("{TIMED_OUT} while {action}"); Some(special(504)) }
-            Err(NoAnswer::Late) => { r.shared.timedout.set(true); Some(Response { status: 408, ..Response::default() }) }
+            Err(NoAnswer::Client(status)) => {
+                time[2] = Some(crate::clock::since(start).as_millis());
+                times.push(time);
+                bytes.push(counted);
+                listed(&mut statuses, "-");
+                up.done(i, false);
+                return Response { upstream_addr: Some(addrs), upstream_status: Some(statuses), upstream_time: Some(times), upstream_bytes: Some(bytes), ..broken_body(r, status) };
+            }
             Err(NoAnswer::Closed(msg) | NoAnswer::Other(msg)) => { why = msg; None }
             Err(NoAnswer::Unconnected(how, msg)) => { (severity, why) = (how, msg); None }
         };
@@ -6158,7 +6173,7 @@ enum NoAnswer {
     TimedOut(&'static str),
     Gone(String),
     Other(String),
-    Late,
+    Client(u16),
 }
 
 const CONNECTING: &str = "connecting to upstream";
@@ -6524,6 +6539,23 @@ impl<T> Drop for Lent<'_, T> {
 #[derive(Debug)]
 pub struct Unread { left: u64, chunked: Option<Chunked>, rest: Vec<u8>, cut: bool, wait: Option<Duration>, expired: Option<Arc<std::sync::atomic::AtomicBool>> }
 
+impl Unread {
+    fn fail(&mut self, status: u16) -> u16 {
+        (self.left, self.chunked, self.cut) = (0, None, true);
+        status
+    }
+
+    fn broken(&self) -> bool { self.cut && self.left == 0 && self.chunked.is_none() }
+
+    fn came(&mut self, got: Option<std::io::Result<usize>>) -> Result<usize, u16> {
+        match got {
+            Some(Ok(got)) if got > 0 => Ok(got),
+            Some(_) if !self.expired.as_ref().is_some_and(|e| e.load(Ordering::Relaxed)) => Err(self.fail(LEFT)),
+            _ => Err(self.fail(408)),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Chunked { tail: Vec<u8>, dechunk: Dechunk, had: u64 }
 
@@ -6650,7 +6682,7 @@ async fn send_until_answered(s: &mut Stream, (head, file, mut body): Upload<'_>,
             read = &mut reading => read,
         }
     };
-    if let Some((u, ..)) = body { u.cut = u.left > 0 || u.chunked.is_some(); }
+    if let Some((u, ..)) = body { u.cut |= u.left > 0 || u.chunked.is_some(); }
     answered.map(|()| (sent.get(), true))
 }
 
@@ -6659,30 +6691,27 @@ async fn pass_body<C: AsyncRead + Unpin, W: AsyncWrite + Unpin>(u: &mut Unread, 
     let quiet = |e: NoAnswer| if matches!(e, NoAnswer::TimedOut(_)) { e } else { NoAnswer::Other(String::new()) };
     let early = || async { match &ended { Some(n) => n.notified().await, None => std::future::pending().await } };
     let wait = u.wait;
-    let Some(c) = &mut u.chunked else {
+    if u.chunked.is_none() {
         while u.left > 0 {
             let got = tokio::select! { biased; got = within(wait, client.read(&mut buf[..u.left.min(4096) as usize])) => got, () = early() => { u.cut = true; return Ok(written) } };
-            let Some(got) = got else { u.cut = true; return Err(NoAnswer::Late) };
-            if u.expired.as_ref().is_some_and(|e| e.load(Ordering::Relaxed)) && !got.as_ref().is_ok_and(|g| *g > 0) { u.cut = true; return Err(NoAnswer::Late) }
-            let got = got.ok().filter(|g| *g > 0).ok_or(NoAnswer::Other(String::new()))?;
+            let got = u.came(got).map_err(NoAnswer::Client)?;
             u.left -= got as u64;
             send_up(to, &buf[..got], send).await.map_err(quiet)?;
             written += got as u64;
         }
         return Ok(written);
-    };
+    }
     loop {
-        let (data, ended) = c.decode(max).map_err(|_| NoAnswer::Other(String::new()))?;
+        let Some(c) = &mut u.chunked else { return Ok(written) };
+        let (data, ended) = match c.decode(max) { Ok(got) => got, Err(status) => return Err(NoAnswer::Client(u.fail(status))) };
         let mut out = if data.is_empty() { Vec::new() } else { chunk(&data) };
         if ended { out.extend_from_slice(b"0\r\n\r\n"); }
         send_up(to, &out, send).await.map_err(quiet)?;
         written += out.len() as u64;
         if ended { u.rest = std::mem::take(&mut c.tail); u.chunked = None; return Ok(written); }
         let got = tokio::select! { biased; got = within(wait, client.read(&mut buf)) => got, () = early() => { u.cut = true; return Ok(written) } };
-        let Some(got) = got else { u.cut = true; return Err(NoAnswer::Late) };
-        if u.expired.as_ref().is_some_and(|e| e.load(Ordering::Relaxed)) && !got.as_ref().is_ok_and(|g| *g > 0) { u.cut = true; return Err(NoAnswer::Late) }
-        let got = got.ok().filter(|g| *g > 0).ok_or(NoAnswer::Other(String::new()))?;
-        c.tail.extend_from_slice(&buf[..got]);
+        let got = u.came(got).map_err(NoAnswer::Client)?;
+        if let Some(c) = &mut u.chunked { c.tail.extend_from_slice(&buf[..got]); }
     }
 }
 
@@ -13646,11 +13675,16 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             out.write_all(b"\r\n4\r\nmany\r\n0\r\n\r\nGET").await.unwrap();
             assert_eq!(pass_body(&mut u, &mut client, 100, (&mut to, None), None).await.ok(), Some(16));
             assert_eq!((String::from_utf8_lossy(&to), u.rest.as_slice()), ("6\r\nefmany\r\n0\r\n\r\n".into(), &b"GET"[..]));
-            assert_eq!(pass_body(&mut unread(0, Some(b"z\r\n")), &mut client, 100, (&mut to, None), None).await.ok(), None);
+            for (raw, status) in [(&b"z\r\n"[..], 400), (b"65\r\n", 413)] {
+                let mut u = unread(0, None);
+                u.chunked = Some(Chunked::new(raw.to_vec()));
+                assert!(matches!(pass_body(&mut u, &mut client, 100, (&mut to, None), None).await, Err(NoAnswer::Client(s)) if s == status));
+                assert!(u.broken() && u.rest.is_empty());
+            }
             drop(out);
             let mut u = unread(5, None);
             assert_eq!(pass_body(&mut u, &mut client, 100, (&mut to, None), None).await.ok(), None);
-            assert_eq!(u.left, 5);
+            assert!(u.broken());
             let (mut client, _out) = pair().await;
             let ended = || { let n = Arc::new(tokio::sync::Notify::new()); n.notify_one(); Some(n) };
             let mut u = unread(5, None);

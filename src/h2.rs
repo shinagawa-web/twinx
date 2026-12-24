@@ -660,6 +660,7 @@ struct Open {
     body_timeout: Duration,
     heard: Option<Instant>,
     stalled: Option<Instant>,
+    expired: Option<Arc<std::sync::atomic::AtomicBool>>,
     held: std::rc::Rc<std::cell::RefCell<Vec<crate::limit::Held>>>,
 }
 
@@ -831,7 +832,10 @@ impl Connection {
         if let Some(sid) = header { frame(&mut self.out, RST_STREAM, 0, sid, &PROTOCOL_ERROR.to_be_bytes()); self.dropped = Some(sid); }
         let stalled = |s: &Open| s.stalled.zip(self.send_timeout).is_some_and(|(at, t)| at.elapsed() >= t);
         let late: Vec<u32> = self.streams.iter().filter(|(_, s)| s.body.is_some() && s.heard.is_some_and(|h| h.elapsed() >= s.body_timeout) || stalled(s)).map(|(&sid, _)| sid).collect();
-        late.into_iter().for_each(|sid| self.rst(sid, PROTOCOL_ERROR));
+        for sid in late {
+            if let Some(expired) = self.streams.get(&sid).and_then(|s| s.expired.as_ref()) { expired.store(true, std::sync::atomic::Ordering::Relaxed); }
+            self.rst(sid, PROTOCOL_ERROR);
+        }
     }
 
     fn rst(&mut self, sid: u32, code: u32) {
@@ -1165,7 +1169,8 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
             };
             let (tx, config, addrs, number) = (tx.clone(), config.clone(), addrs.clone(), s.exchange);
             let told = tx.clone();
-            let origin = Origin { connected: c.started, number: s.number, made, length: s.block, reading: Some(Box::new(move |r, timeout, chunk, at_once| { let _ = told.send((sid, number, Told::Reading(r, timeout, chunk, at_once))); Some(Box::new(move || { let _ = told.send((sid, number, Told::Widen)); }) as Box<dyn FnOnce()>) })), held: s.held.clone(), refuse: None, expired: None, received: None, fields: None };
+            if taker.is_some() { s.expired = Some(Arc::default()); }
+            let origin = Origin { connected: c.started, number: s.number, made, length: s.block, reading: Some(Box::new(move |r, timeout, chunk, at_once| { let _ = told.send((sid, number, Told::Reading(r, timeout, chunk, at_once))); Some(Box::new(move || { let _ = told.send((sid, number, Told::Widen)); }) as Box<dyn FnOnce()>) })), held: s.held.clone(), refuse: None, expired: s.expired.clone(), received: None, fields: None };
             let (taken, sent) = sending(0);
             s.taken = Some(taken);
             let taken = tx.clone();
