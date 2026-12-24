@@ -4939,7 +4939,8 @@ fn dav_copy(level: &Level, r: &Request, prefix: &str, moving: bool) -> Result<Re
         error_log(level, r, &format!("both URI \"{}\" and \"Destination\" URI \"{dest}\" should be either collections or non-collections", r.uri));
         return Err(409);
     }
-    if level.alias.is_some() && level.alias_vars.is_none() && !duri.starts_with(&r.uri[..prefix.len().min(r.uri.len())]) {
+    let within = |n: usize| duri.as_bytes().get(..n).is_some_and(|d| r.uri.as_bytes().get(..n) == Some(d));
+    if level.alias.as_ref().and(level.alias_len).is_some_and(|n| !within(n)) {
         error_log(level, r, &format!("\"Destination\" URI \"{dest}\" must be within location prefix when using \"alias\""));
         return Err(400);
     }
