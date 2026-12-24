@@ -901,6 +901,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
             };
             if begun { phase.reading() }
             let first = buf.is_empty();
+            if !first && fresh.is_none() { fresh = Some(Busy::new()) }
             let wait = idle.filter(|_| first);
             let kept = wait.is_some() && !matches!(stream, Stream::Pipe(_));
             let held = Some(min_idle).filter(|m| kept && !m.is_zero()).map(|m| m.min(wait.unwrap_or(m)));
@@ -992,6 +993,7 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
         Some(Step::Asked(client, asked)) => Poll::Ready((client, asked)),
         other => { steps.set(other); Poll::Pending }
     }).await;
+    let _busy = fresh.take().unwrap_or_else(Busy::new);
     let (idle, min_idle, nodelay);
     {
         let config = &owned;
@@ -1140,12 +1142,10 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
             }
         };
         if buf.is_empty() { recycle(std::mem::take(&mut buf)); }
-        let busy = fresh.take().unwrap_or_else(Busy::new);
         r.shared.reset_timedout.set(level.reset_timedout_connection);
         idle = exchange(&mut stream, server, &r, parsed, found, local, &buf).await;
         min_idle = level.keepalive_min_timeout;
         nodelay = r.shared.nodelay.get();
-        drop(busy);
         let background = r.shared.background.borrow_mut().take();
         if let Some(update) = background { let _ = update.await; }
         let mirrors = std::mem::take(&mut *r.shared.mirrors.borrow_mut());
