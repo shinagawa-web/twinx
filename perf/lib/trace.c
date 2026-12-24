@@ -47,7 +47,7 @@ static void note(int op, int fd, long got, uint64_t from) {
 #define WRAP(op, ret, name, params, args, fd) \
     ret traced_##name params __asm__(#name); \
     ret traced_##name params { static ret (*real) params; if (!real) real = dlsym(RTLD_NEXT, #name); \
-        if (!on || !*on) return real args; uint64_t t = now(); ret r = real args; int e = errno; note(op, fd, r, t); errno = e; return r; }
+        if (!on || !*on) return real args; uint64_t t = now(); ret r = real args; int kept = errno; note(op, fd, r, t); errno = kept; return r; }
 WRAP(1, int, epoll_wait, (int e, struct epoll_event *v, int m, int t_), (e, v, m, t_), m)
 WRAP(1, int, epoll_pwait, (int e, struct epoll_event *v, int m, int t_, const sigset_t *s), (e, v, m, t_, s), m)
 WRAP(2, ssize_t, read, (int f, void *b, size_t n), (f, b, n), f)
@@ -58,7 +58,7 @@ ssize_t traced_recv(int f, void *b, size_t n, int g) __asm__("recv");
 ssize_t traced_recv(int f, void *b, size_t n, int g) {
     static ssize_t (*real)(int, void *, size_t, int); if (!real) real = dlsym(RTLD_NEXT, "recv");
     if (!on || !*on) return real(f, b, n, g);
-    uint64_t t = now(); ssize_t r = real(f, b, n, g); int e = errno; note(g & MSG_PEEK ? 3 : 2, f, r, t); errno = e; return r;
+    uint64_t t = now(); ssize_t r = real(f, b, n, g); int kept = errno; note(g & MSG_PEEK ? 3 : 2, f, r, t); errno = kept; return r;
 }
 WRAP(4, ssize_t, write, (int f, const void *b, size_t n), (f, b, n), f)
 WRAP(4, ssize_t, writev, (int f, const struct iovec *b, int n), (f, b, n), f)
