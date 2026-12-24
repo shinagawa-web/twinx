@@ -246,7 +246,7 @@ pub(crate) fn shutting() -> bool {
     SHUTTING.load(Ordering::SeqCst)
 }
 
-async fn shut() {
+pub(crate) async fn shut() {
     loop {
         let notified = SHUTDOWN.notified();
         if shutting() { return }

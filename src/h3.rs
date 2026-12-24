@@ -639,23 +639,30 @@ impl<F: Future> Unheard<F> {
 }
 
 async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: SocketAddr, _busy: Busy) {
-    let Ok(mut connecting) = incoming.accept() else { return };
-    let Ok(data) = connecting.handshake_data().await else { return };
-    let Ok(data) = data.downcast::<Handshake>() else { return };
-    let handshaking = Rc::new(Cell::new(false));
-    let conn = if data.early {
-        let Ok((conn, accepted)) = connecting.into_0rtt() else { return };
-        handshaking.set(true);
-        let done = handshaking.clone();
-        crate::clock::spawn_local(async move {
-            accepted.await;
-            done.set(false);
-        });
-        conn
-    } else {
-        let Ok(conn) = connecting.await else { return };
-        conn
+    let handshake = async {
+        let mut connecting = incoming.accept().ok()?;
+        let data = connecting.handshake_data().await.ok()?.downcast::<Handshake>().ok()?;
+        let handshaking = Rc::new(Cell::new(false));
+        let conn = if data.early {
+            let (conn, accepted) = connecting.into_0rtt().ok()?;
+            handshaking.set(true);
+            let done = handshaking.clone();
+            crate::clock::spawn_local(async move {
+                accepted.await;
+                done.set(false);
+            });
+            conn
+        } else {
+            connecting.await.ok()?
+        };
+        Some((data, handshaking, conn))
     };
+    let shaken = tokio::select! {
+        biased;
+        h = handshake => h,
+        () = crate::http::shut() => None,
+    };
+    let Some((data, handshaking, conn)) = shaken else { return };
     let peer = conn.remote_address();
     let local = conn.local_ip().filter(|_| listen.ip().is_unspecified()).map_or(listen, |ip| SocketAddr::new(ip, listen.port()));
     let mut session = crate::tls::Session { protocol: "TLSv1.3".into(), server_name: data.server_name.clone().unwrap_or_default(), reused: data.reused, alpn: String::from_utf8_lossy(&data.alpn).into(), cipher: data.cipher.clone(), ciphers: data.ciphers.clone(), ..crate::tls::Session::default() };
@@ -1740,13 +1747,53 @@ mod tests {
             let mut ours = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
             ours.set_default_client_config(quinn::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(client)).unwrap())));
             let conn = ours.connect(at, "localhost").unwrap().await.unwrap();
-            while endpoint.open_connections() == 0 { tokio::task::yield_now().await; }
+            let _control = conn.accept_uni().await.unwrap();
             crate::http::shut_down(Vec::new(), None).await;
             assert_eq!(endpoint.open_connections(), 0);
             let closed = tokio::time::timeout(std::time::Duration::from_secs(2), conn.closed()).await.unwrap();
             assert!(matches!(closed, quinn::ConnectionError::ApplicationClosed(ref c) if c.error_code == quinn::VarInt::from(NO_ERROR)), "{closed:?}");
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_worker_shutting_down_closes_a_quic_connection_in_its_handshake_in_its_own_process() {
+        let _alone = crate::http::tests::alone();
+        let dir = std::env::temp_dir().join(format!("twinx-h3-half-hello-{}", std::process::id()));
+        let config = configured(&dir, "location / { return 200 ok; }");
+        let (mut client, _, now) = quic_peers_offering(None, 10);
+        let (mut buf, conn) = (Vec::new(), &mut client.conn.as_mut().unwrap().1);
+        let first = conn.poll_transmit(now, 1, &mut buf).unwrap().size;
+        assert!(conn.poll_transmit(now, 1, &mut Vec::new()).is_some());
+        crate::stream::block_on(async {
+            let (mut server, _) = quic_server();
+            let mut transport = transport(64 << 10, std::time::Duration::from_secs(75));
+            transport.initial_rtt(std::time::Duration::from_millis(10));
+            server.transport_config(Arc::new(transport));
+            let endpoint = quinn::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap();
+            crate::clock::spawn_local(accept(config, endpoint.clone(), "127.0.0.1:1".parse().unwrap()));
+            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket.send_to(&buf[..first], endpoint.local_addr().unwrap()).unwrap();
+            while endpoint.open_connections() == 0 { tokio::time::sleep(std::time::Duration::from_millis(1)).await; }
+            tokio::time::timeout(std::time::Duration::from_secs(5), crate::http::shut_down(Vec::new(), None)).await.unwrap();
+            assert_eq!(endpoint.open_connections(), 0);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_connection_whose_client_falls_silent_after_its_hello_ends_at_the_smaller_idle_timeout() {
+        let (mut client, mut server, now) = quic_peers(None);
+        quic_send(&mut client, &mut server, now);
+        quic_receive(&mut server, &mut client, now);
+        let mut at = now;
+        while !server.conn.as_ref().unwrap().1.is_drained() {
+            quic_send(&mut server, &mut client, at);
+            let conn = &mut server.conn.as_mut().unwrap().1;
+            at = conn.poll_timeout().unwrap();
+            conn.handle_timeout(at);
+        }
+        assert_eq!((at - now).as_secs(), 30);
     }
 
     fn hello(name: Option<&str>) -> Vec<u8> {
@@ -2365,7 +2412,7 @@ mod tests {
         inbound: Vec<(SocketAddr, Vec<u8>)>,
     }
 
-    fn quic_peers(token: Option<Vec<u8>>) -> (Peer, Peer, std::time::Instant) {
+    fn quic_server() -> (quinn_proto::ServerConfig, rustls::ClientConfig) {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let key = PrivateKeyDer::from_pem_slice(crate::http::tests::KEY.as_bytes()).unwrap();
@@ -2374,7 +2421,16 @@ mod tests {
         tls.alpn_protocols = vec![b"h3".to_vec()];
         let mut client = (*crate::tls::client((false, false, [false, true]), None, None).unwrap()).clone();
         client.alpn_protocols = vec![b"h3".to_vec()];
-        let mut server = quinn_proto::ServerConfig::with_crypto(Arc::new(quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap()));
+        (quinn_proto::ServerConfig::with_crypto(Arc::new(quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap())), client)
+    }
+
+    fn quic_peers(token: Option<Vec<u8>>) -> (Peer, Peer, std::time::Instant) {
+        quic_peers_offering(token, 0)
+    }
+
+    fn quic_peers_offering(token: Option<Vec<u8>>, others: usize) -> (Peer, Peer, std::time::Instant) {
+        let (mut server, mut client) = quic_server();
+        client.alpn_protocols.extend(vec![vec![b'x'; 200]; others]);
         server.transport_config(Arc::new(transport(64 << 10, std::time::Duration::from_secs(75))));
         let mut config = quinn_proto::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(client)).unwrap()));
         if let Some(token) = token {
