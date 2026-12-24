@@ -274,6 +274,10 @@ impl<'k> From<(&'k str, &'k str)> for At<'k> {
     }
 }
 
+fn aimed<'k>(At(key, at, md5): At<'k>, vary: &[String], variant: &str) -> (&'k str, Option<[u8; 16]>) {
+    if at == key || (!vary.is_empty() && at == format!("{key}\n{variant}")) { (at, md5) } else { (key, None) }
+}
+
 fn digest(key: &str) -> [u8; 16] {
     use md5::Digest;
     md5::Md5::digest(key.as_bytes()).into()
@@ -623,16 +627,6 @@ impl Zone {
         }
     }
 
-    fn save(&self, file: &std::path::Path, key: &str, e: &Entry) -> Option<std::fs::Metadata> {
-        let data = encode(key, e);
-        let (written, temp) = write_numbered(file, &data).or_else(|err| {
-            if err.kind() != std::io::ErrorKind::NotFound { return Err(err) }
-            owner_dirs(file.parent().unwrap_or(file)).and_then(|()| write_numbered(file, &data))
-        }).ok()?;
-        std::fs::rename(&temp, file).inspect_err(|_| { let _ = std::fs::remove_file(&temp); }).ok()?;
-        written.metadata().ok()
-    }
-
     pub fn renew(&self, key: &str, (until, updating): (i64, i64), vary: Option<(Vec<String>, &[(String, String)])>) {
         let Some(dir) = &self.dir else { return };
         let file = self.file(dir, key);
@@ -665,7 +659,7 @@ impl Zone {
             Err(_) => owner_dirs(file.parent().unwrap_or(file)).and_then(|()| renamed().or_else(copied)),
             done => done,
         });
-        let renamed = moved.map_err(|err| crate::spool::failed("rename()", &temp.1, &err))?;
+        let renamed = moved.map_err(|err| crate::spool::failed(&format!("rename() \"{}\" to", temp.1.display()), file, &err))?;
         if renamed { temp.1.clear(); }
         Ok(temp.0.metadata().ok().filter(|_| renamed))
     }
@@ -703,10 +697,36 @@ impl Zone {
         crate::spool::open_new_if(temp_dir, levels, |at| temp_dir_there(temp_dir, levels, at)).map(|(file, path)| Some(Temp(file, path)))
     }
 
+    pub fn temp_beside(&self, at: At, (vary, request): (&[String], &[(String, String)])) -> Result<Option<Temp>, String> {
+        let Some(dir) = &self.dir else { return Ok(None) };
+        let (key, md5) = aimed(at, vary, &variant(vary, request));
+        self.beside(dir, &self.named(dir, &md5.unwrap_or_else(|| digest(key)))).map(Some)
+    }
+
+    fn beside(&self, dir: &std::path::Path, file: &std::path::Path) -> Result<Temp, String> {
+        let mut temp = numbered(file, 1);
+        loop {
+            match std::os::unix::fs::OpenOptionsExt::mode(std::fs::OpenOptions::new().write(true).create_new(true), 0o600).open(&temp) {
+                Ok(f) => return Ok(Temp(f, temp)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => temp = numbered(file, std::process::id().into()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !self.levels.is_empty() => {
+                    let mut level = dir.to_path_buf();
+                    for name in file.strip_prefix(dir).unwrap_or(file).iter().take(self.levels.len()) {
+                        level.push(name);
+                        match std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&level) {
+                            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(crate::spool::failed("mkdir()", &level, &e)),
+                            _ => {}
+                        }
+                    }
+                }
+                Err(e) => return Err(crate::spool::failed("open()", &temp, &e)),
+            }
+        }
+    }
+
     pub fn put<'k, U: Into<Lines>>(&self, key: impl Into<At<'k>>, (status, ctype, headers, body): (u16, Option<String>, Vec<(String, String)>, Vec<u8>), (length, line, upstream): (Option<usize>, Option<String>, U), (until, updating, error): (i64, i64, i64), (vary, request): (Vec<String>, &[(String, String)]), temp: Option<Temp>) -> Option<String> {
-        let At(key, at, md5) = key.into();
         let variant = variant(&vary, request);
-        let (key, md5) = if at == key || (!vary.is_empty() && at == format!("{key}\n{variant}")) { (at, md5) } else { (key, None) };
+        let (key, md5) = aimed(key.into(), &vary, &variant);
         let e = Entry { status, ctype, headers, body: Arc::new(body), length, line, upstream: upstream.into(), until, updating, error, vary, variant, stamp: None, at: 0 };
         let md5 = md5.unwrap_or_else(|| digest(key));
         let Some(dir) = &self.dir else {
@@ -715,10 +735,8 @@ impl Zone {
             return None;
         };
         let file = self.named(dir, &md5);
-        let saved = match temp {
-            Some(temp) => match self.save_through(&file, key, &e, temp) { Ok(saved) => saved, Err(msg) => return Some(msg) },
-            None => self.save(&file, key, &e),
-        };
+        let temp = temp.map_or_else(|| self.beside(dir, &file), Ok);
+        let saved = match temp.and_then(|temp| self.save_through(&file, key, &e, temp)) { Ok(saved) => saved, Err(msg) => return Some(msg) };
         self.entries.lock().unwrap().remove(key);
         let blocks = self.blocks_of(dir, &file, saved);
         let now = crate::clock::seconds();
@@ -1097,6 +1115,7 @@ mod tests {
     fn kept_in_files() {
         let dir = std::env::temp_dir().join(format!("twinx-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let z = Zone::at(dir.clone(), &[1, 2], ("t", 1 << 20), 600, (u64::MAX, 0), (Manager::default(), Manager::default(), false)).unwrap();
         let valid = (crate::clock::seconds() + 60, 5, 7);
         let headers = h(&[("ETag", "\"x\""), ("Vary", "Foo")]);
@@ -1135,6 +1154,7 @@ mod tests {
     fn renewed_body_copied_from_the_file() {
         let dir = std::env::temp_dir().join(format!("twinx-cache-renew-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let z = Zone::at(dir.clone(), &[1, 2], ("r", 1 << 20), 600, (u64::MAX, 0), (Manager::default(), Manager::default(), false)).unwrap();
         let now = crate::clock::seconds();
         let body: Vec<u8> = (0..(3 << 20) + 7).map(|i: usize| (i * 31 % 251) as u8).collect();
@@ -1164,6 +1184,7 @@ mod tests {
         }
         let dir = std::env::temp_dir().join(format!("twinx-cache-head-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let z = Zone::at(dir.clone(), &[1, 2], ("head", 1 << 20), 600, (u64::MAX, 0), (Manager::default(), Manager::default(), false)).unwrap();
         let valid = (crate::clock::seconds() + 60, 5, 7);
         let body = vec![b'x'; 8 << 20];
@@ -1192,6 +1213,7 @@ mod tests {
         }
         let dir = std::env::temp_dir().join(format!("twinx-cache-resolve-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let z = Zone::at(dir.clone(), &[1, 2], ("resolve", 1 << 20), 600, (u64::MAX, 0), (Manager::default(), Manager::default(), false)).unwrap();
         let valid = (crate::clock::seconds() + 60, 0, 0);
         let body: Vec<u8> = (0..8 << 20).map(|i: usize| (i % 251) as u8).collect();
@@ -1216,6 +1238,7 @@ mod tests {
     fn hits_open_the_file_at_the_body() {
         let dir = std::env::temp_dir().join(format!("twinx-cache-open-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let z = Zone::at(dir.clone(), &[1, 2], ("open", 1 << 20), 600, (u64::MAX, 0), (Manager::default(), Manager::default(), false)).unwrap();
         let body: Vec<u8> = (0..1 << 20).map(|i: usize| (i % 251) as u8).collect();
         z.put(("k", "k"), (200, None, Vec::new(), body.clone()), (Some(body.len()), None, Vec::new()), (crate::clock::seconds() - 1, 0, 0), (Vec::new(), &[]), None);
@@ -1418,7 +1441,7 @@ mod tests {
         let temp = z.temp_open(at).unwrap().unwrap();
         let temp_path = temp.1.clone();
         let msg = z.put(("c", "c"), (200, None, Vec::new(), Vec::new()), (None, None, Vec::new()), valid, (Vec::new(), &[]), Some(temp)).unwrap();
-        assert!(msg.starts_with(&format!("rename() \"{}\" failed (", temp_path.display())) && !temp_path.exists());
+        assert!(msg.starts_with(&format!("rename() \"{}\" to \"{}\" failed (", temp_path.display(), blocked.display())) && !temp_path.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1516,6 +1539,7 @@ mod tests {
     fn zone(name: &str, size: u64, limits: (u64, u64), manager: Manager) -> (Zone, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("twinx-cache-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         (Zone::at(dir.clone(), &[], (name, size), 600, limits, (manager, Manager::default(), false)).unwrap(), dir)
     }
 

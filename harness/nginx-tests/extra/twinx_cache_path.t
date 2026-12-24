@@ -8,7 +8,7 @@ use Test::More;
 BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
-use Test::Nginx;
+use Test::Nginx qw/ :DEFAULT http_end /;
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -16,7 +16,7 @@ select STDOUT; $| = 1;
 use Digest::MD5 qw/ md5_hex /;
 use POSIX qw/ WNOHANG /;
 
-my $t = Test::Nginx->new()->has(qw/http proxy cache/)->plan(34);
+my $t = Test::Nginx->new()->has(qw/http proxy cache/)->plan(44);
 
 $t->run_daemon(\&http_daemon, port(8081));
 $t->waitforsocket('127.0.0.1:' . port(8081));
@@ -40,6 +40,11 @@ http {
     proxy_cache_path   %%TESTDIR%%/l212  keys_zone=l212:1m levels=2:1:2;
     proxy_cache_path   %%TESTDIR%%/temp  keys_zone=temp:1m levels=1:2
                        use_temp_path=off;
+    proxy_cache_path   %%TESTDIR%%/off0  keys_zone=off0:1m use_temp_path=off;
+    proxy_cache_path   %%TESTDIR%%/off1  keys_zone=off1:1m levels=1:2
+                       use_temp_path=off;
+    proxy_cache_path   %%TESTDIR%%/off2  keys_zone=off2:1m levels=1:2
+                       use_temp_path=off;
     proxy_cache_path   %%TESTDIR%%/on  keys_zone=on:1m levels=1:2;
 
     proxy_cache_key    $uri;
@@ -62,6 +67,11 @@ http {
             proxy_cache $arg_z;
             proxy_temp_path %%TESTDIR%%/gone 1 2;
             access_log %%TESTDIR%%/gone.log status;
+        }
+        location /off {
+            proxy_pass http://127.0.0.1:8081;
+            proxy_cache $arg_z;
+            access_log %%TESTDIR%%/off.log status;
         }
         location /flat {
             proxy_pass http://127.0.0.1:8081;
@@ -95,6 +105,31 @@ is(state('/gone/a?z=temp'), 'HIT 1', 'use_temp_path=off, temp path gone, cached'
 is(get('/gone/b?z=on'), '', 'use_temp_path=on, temp path gone, no answer');
 unlike(get('/gone/b?z=on'), qr/X-C: HIT/, 'use_temp_path=on, temp path gone, not cached');
 like(logged($t, 'gone.log'), qr{^/gone/b 200$}m, 'use_temp_path=on, temp path gone, upstream status logged');
+
+rmdir "$d/$_" or die "rmdir: $!" for qw/off0 off1 off2/;
+$t->write_file('off2', '');
+
+my ($m0, $m1, $m2) = map { md5_hex("/off/$_") } 0 .. 2;
+
+is(get("/off/$_?z=off$_"), '', "use_temp_path=off, $_, no answer") for 0 .. 2;
+ok(!-e "$d/off0" && !-e "$d/off1", 'use_temp_path=off, cache path not made again');
+like(logged($t, 'off.log'), qr{^/off/0 200$}m, 'use_temp_path=off, upstream status logged');
+
+my $l1 = substr($m1, -1);
+
+like($t->read_file('error.log'), qr{\[crit\] .*open\(\) "\Q$d\E/off0/$m0\.\d{10}" failed \(2: },
+	'use_temp_path=off, cache path gone, logged');
+like($t->read_file('error.log'), qr{\[crit\] .*mkdir\(\) "\Q$d\E/off1/$l1" failed \(2: },
+	'use_temp_path=off, cache path gone, levels, logged');
+like($t->read_file('error.log'), qr{\[crit\] .*open\(\) "\Q$d\E/off2/[^"]*/$m2\.\d{10}" failed \(20: },
+	'use_temp_path=off, cache path is a file, logged');
+
+my $held = http("GET /flat/held?d=1 HTTP/1.0\x0d\x0aHost: localhost\x0d\x0a\x0d\x0a", start => 1);
+select undef, undef, undef, 0.3;
+mkdir file('/flat/held') or die "mkdir: $!";
+is(brief(http_end($held)), 'MISS 1', 'file cannot be put in place, answer');
+like(crit($t, 'rename'), qr{rename\(\) "[^"]+" to "\Q$d\E/flat/@{[md5_hex('/flat/held')]}" failed \(\d+: },
+	'file cannot be put in place, logged');
 
 is(state('/flat/a'), 'MISS 1', 'file');
 is(state('/flat/a'), 'HIT 1', 'file cached');
@@ -187,6 +222,16 @@ sub logged {
 		select undef, undef, undef, 0.1;
 	}
 	return $t->read_file($name);
+}
+
+sub crit {
+	my ($t, $call) = @_;
+	for (1 .. 50) {
+		my ($line) = $t->read_file('error.log') =~ /^(.*\[crit\] .*$call\(\).*)$/m;
+		return $line if defined $line;
+		select undef, undef, undef, 0.1;
+	}
+	return '';
 }
 
 sub file {
