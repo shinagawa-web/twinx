@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [load2, held8, reuseport2, shutdown, keepalive]
+        case: [load-3, load-4, load-5, bpf-2, bpf-3, shutdown-2, shutdown-3, shutdown-4, keepalive-2, keepalive-3, keepalive-4, kill-1, kill-2, kill-3]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -39,7 +39,7 @@ jobs:
           image=ghcr.io/shinagawa-web/twinx/perf:$(bash perf/lib/image-tag.sh)
           docker pull -q "$image"
           as=(--user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges)
-          [ "$CASE" != bpf ] || as=(--privileged)
+          [ "$CASE" != "bpf-${CASE#*-}" ] || as=(--privileged)
           docker run --rm "${as[@]}" --network none --ulimit nofile=65536:65536 --tmpfs /work:rw,exec,size=1g \
             -v "$PWD/twinx:/twinx/twinx:ro" -v "$PWD/perf/lib/soak.py:/perf/soak.py:ro" -v "$PWD/perf/h3reload.py:/perf/h3reload.py:ro" \
             -v "$PWD/out:/results" "$image" python3 /perf/h3reload.py "$CASE"

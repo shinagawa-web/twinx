@@ -13,14 +13,14 @@ import bench
 import certs
 import soak
 
-CASE = sys.argv[1]
+CASE = sys.argv[1].split("-")[0]
 SECONDS, RELOAD = 62, 12
 FILES = {"html/static/4k.bin": 4096}
 
 
 def config(name):
     port = soak.tls_port(bench.PORTS[name])
-    quic = "quic reuseport" if CASE .removesuffix("2") in ("reuseport", "bpf") else "quic"
+    quic = "quic reuseport" if CASE  in ("reuseport", "bpf") else "quic"
     body = soak.UNLIMITED + "root @prefix@/html;" + ("keepalive_timeout 5s;" if CASE == "keepalive" else "")
     return {"files": FILES, "server": body, "http":
             f"server {{ listen 127.0.0.1:{port} ssl; listen 127.0.0.1:{port} {quic}; http2 on; http3 on; {soak.CERT}{body} }}"}
@@ -108,8 +108,14 @@ def main():
         for n in range(1, SECONDS * 2):
             time.sleep(max(0, begun + n / 2 - time.monotonic()))
             if n == RELOAD * 2:
+                old = {name: set(s.children()) for name, s in servers.items()}
                 for s in servers.values():
                     os.kill(s.proc.pid, signal.SIGHUP)
+            if CASE == "kill" and n == RELOAD * 2 + 16:
+                for name, s in servers.items():
+                    for pid in old[name] & set(s.children()):
+                        print("killed the old worker", name, pid)
+                        os.kill(pid, signal.SIGKILL)
             for name, s in servers.items():
                 if n < (SECONDS - 9) * 2:
                     t = threading.Thread(target=fresh, args=(name, begun, n / 2, result[name]["probes"]))
