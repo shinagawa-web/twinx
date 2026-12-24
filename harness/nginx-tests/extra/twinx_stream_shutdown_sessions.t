@@ -73,14 +73,14 @@ for (1 .. 100) {
 select undef, undef, undef, 0.2;
 
 is(exchange(@old, 'three', 'four'), 'three four', 'session after reload');
-is(sessions(0), '', 'open session not logged');
+is(sessions($t, 0), '', 'open session not logged');
 
 my @new = session(8082);
 is(exchange(@new, 'five', 'six'), 'five six', 'new session after reload');
 
 close $old[0];
 is(receive($old[1]), 'EOF', 'old session closed');
-like(sessions(1), qr/^\d+ 200 8 7\n$/, 'old session logged');
+like(sessions($t, 1), qr/^\d+ 200 8 7\n$/, 'old session logged');
 
 my $master = $t->read_file('nginx.pid');
 chomp $master;
@@ -102,7 +102,7 @@ for (1 .. 100) {
 $t->{_started} = 0 if $exited;
 
 ok($exited, 'exit after worker_shutdown_timeout');
-like(sessions(2), qr/^\d+ 200 8 7\n\d+ 200 9 8\n$/, 'cut session logged');
+like(sessions($t, 2), qr/^\d+ 200 8 7\n\d+ 200 9 8\n$/, 'cut session logged');
 
 sub session {
 	my ($port) = @_;
@@ -131,7 +131,7 @@ sub receive {
 }
 
 sub sessions {
-	my ($count) = @_;
+	my ($t, $count) = @_;
 	my $log = '';
 	for (1 .. 50) {
 		$log = $t->read_file('sessions.log');
