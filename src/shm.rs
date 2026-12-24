@@ -111,6 +111,8 @@ pub fn last_temp_number() -> u64 {
 }
 
 const SLOT: usize = 256;
+pub const REQ_SLOT: usize = 120;
+pub const CONN_SLOT: usize = 56;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -123,10 +125,14 @@ struct RawKey {
 struct State {
     keys: [RawKey; 3],
     next: usize,
+    used: usize,
+    newest: u32,
+    oldest: u32,
 }
 
 pub struct Zone {
     base: *mut u8,
+    slot: usize,
     slots: usize,
     seed: std::hash::RandomState,
 }
@@ -136,6 +142,7 @@ struct Parts<'a> {
     heads: &'a mut [u32],
     links: &'a mut [u32],
     data: &'a mut [u8],
+    slot: usize,
     bucket: &'a dyn Fn(&[u8]) -> usize,
 }
 
@@ -152,6 +159,7 @@ const HEAD: usize = 64;
 const DEAD: u32 = 0;
 const LAST: u32 = 1;
 const FIRST: u32 = 2;
+const REST: u32 = u32::MAX;
 
 static ZONES: std::sync::Mutex<Vec<(String, u64, &'static Zone)>> = std::sync::Mutex::new(Vec::new());
 
@@ -161,19 +169,23 @@ pub fn holding() -> impl Sized {
 }
 
 pub fn zone(name: &str, size: u64) -> Result<&'static Zone, String> {
+    zone_of(name, size, SLOT)
+}
+
+pub fn zone_of(name: &str, size: u64, slot: usize) -> Result<&'static Zone, String> {
     let mut zones = ZONES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(z) = zones.iter().find(|z| z.0 == name && z.1 == size) { return Ok(z.2) }
+    if let Some(z) = zones.iter().find(|z| z.0 == name && z.1 == size && z.2.slot == slot) { return Ok(z.2) }
     let len = size as usize;
-    let slots = len.saturating_sub(HEAD + size_of::<State>()) / (SLOT + 8);
+    let slots = len.saturating_sub(HEAD + size_of::<State>()) / (slot + 8);
     let p = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_ANONYMOUS | libc::MAP_SHARED, -1, 0) };
     if p == libc::MAP_FAILED { return Err(format!("mmap(MAP_ANON|MAP_SHARED, {len}) failed ({})", std::io::Error::last_os_error())) }
-    let z: &'static Zone = Box::leak(Box::new(Zone { base: p.cast(), slots, seed: std::hash::RandomState::new() }));
+    let z: &'static Zone = Box::leak(Box::new(Zone { base: p.cast(), slot, slots, seed: std::hash::RandomState::new() }));
     zones.push((name.to_string(), size, z));
     Ok(z)
 }
 
-fn needed(key: &[u8], value: &[u8]) -> usize {
-    (12 + key.len() + value.len()).div_ceil(SLOT)
+fn needed(slot: usize, key: &[u8], value: &[u8]) -> usize {
+    (12 + key.len() + value.len()).div_ceil(slot)
 }
 
 fn followed(link: u32) -> Option<usize> {
@@ -182,21 +194,21 @@ fn followed(link: u32) -> Option<usize> {
 
 impl Parts<'_> {
     fn lengths(&self, i: usize) -> (usize, usize) {
-        let e = &self.data[i * SLOT..];
+        let e = &self.data[i * self.slot..];
         (usize::from(u16::from_le_bytes([e[8], e[9]])), usize::from(u16::from_le_bytes([e[10], e[11]])))
     }
 
     fn key(&self, i: usize) -> &[u8] {
-        &self.data[i * SLOT + 12..][..self.lengths(i).0]
+        &self.data[i * self.slot + 12..][..self.lengths(i).0]
     }
 
     fn value(&self, i: usize) -> &[u8] {
         let (key, value) = self.lengths(i);
-        &self.data[i * SLOT + 12 + key..][..value]
+        &self.data[i * self.slot + 12 + key..][..value]
     }
 
     fn expire(&self, i: usize) -> u64 {
-        u64::from_le_bytes(self.data[i * SLOT..][..8].try_into().unwrap())
+        u64::from_le_bytes(self.data[i * self.slot..][..8].try_into().unwrap())
     }
 
     fn find(&self, bucket: usize, key: &[u8]) -> Option<usize> {
@@ -227,13 +239,15 @@ impl Parts<'_> {
     }
 
     fn remove(&mut self, i: usize) {
-        let n = needed(self.key(i), self.value(i));
+        let n = self.held(i);
         self.unlink(i);
-        if i + n == self.state.next { self.state.next = i }
+        self.links[i..i + n].fill(DEAD);
+        self.state.used -= n;
+        self.state.next = i;
     }
 
     fn write(&mut self, i: usize, key: &[u8], value: &[u8], expire: u64) {
-        let e = &mut self.data[i * SLOT..];
+        let e = &mut self.data[i * self.slot..];
         e[..8].copy_from_slice(&expire.to_le_bytes());
         e[8..10].copy_from_slice(&(key.len() as u16).to_le_bytes());
         e[10..12].copy_from_slice(&(value.len() as u16).to_le_bytes());
@@ -241,14 +255,88 @@ impl Parts<'_> {
         e[12 + key.len()..12 + key.len() + value.len()].copy_from_slice(value);
     }
 
+    fn held(&self, i: usize) -> usize {
+        needed(self.slot, self.key(i), self.value(i))
+    }
+
+    fn order(&mut self, i: usize) -> [&mut [u8]; 2] {
+        let (newer, older) = self.data[i * self.slot..][..8].split_at_mut(4);
+        [newer, older]
+    }
+
+    fn detach(&mut self, i: usize) {
+        let [newer, older] = self.order(i).map(|b| u32::from_le_bytes((&*b).try_into().unwrap()));
+        match followed(newer) {
+            Some(j) => self.order(j)[1].copy_from_slice(&older.to_le_bytes()),
+            None => self.state.newest = older,
+        }
+        match followed(older) {
+            Some(j) => self.order(j)[0].copy_from_slice(&newer.to_le_bytes()),
+            None => self.state.oldest = newer,
+        }
+    }
+
+    fn attach(&mut self, i: usize) {
+        let (this, older) = (i as u32 + FIRST, self.state.newest);
+        let [a, b] = self.order(i);
+        a.copy_from_slice(&DEAD.to_le_bytes());
+        b.copy_from_slice(&older.to_le_bytes());
+        match followed(older) {
+            Some(j) => self.order(j)[0].copy_from_slice(&this.to_le_bytes()),
+            None => self.state.oldest = this,
+        }
+        self.state.newest = this;
+    }
+
+    fn renew(&mut self, i: usize) {
+        if self.state.newest != i as u32 + FIRST {
+            self.detach(i);
+            self.attach(i);
+        }
+    }
+
+    fn room(&self, n: usize) -> Option<usize> {
+        let (slots, next) = (self.links.len(), self.state.next);
+        if self.state.used + n > slots { return None }
+        let run = |range: std::ops::Range<usize>| {
+            let mut free = 0;
+            for i in range {
+                free = if self.links[i] == DEAD { free + 1 } else { 0 };
+                if free == n { return Some(i + 1 - n) }
+            }
+            None
+        };
+        run(next..slots).or_else(|| run(0..(next + n - 1).min(slots)))
+    }
+
+    fn evict(&mut self, n: usize) -> Option<usize> {
+        while let Some(i) = followed(self.state.oldest) {
+            self.detach(i);
+            self.remove(i);
+            let start = i - self.links[..i].iter().rev().take(n).take_while(|&&l| l == DEAD).count();
+            if self.links[start..].iter().take(n).take_while(|&&l| l == DEAD).count() == n { return Some(start) }
+        }
+        None
+    }
+
+    fn insert(&mut self, at: usize, bucket: usize, key: &[u8], value: &[u8]) {
+        let n = needed(self.slot, key, value);
+        self.write(at, key, value, 0);
+        self.links[at] = self.heads[bucket].max(LAST);
+        self.links[at + 1..at + n].fill(REST);
+        self.heads[bucket] = at as u32 + FIRST;
+        self.state.used += n;
+        self.state.next = at + n;
+    }
+
     fn stays(&self, i: usize, n: usize) -> bool {
-        let (slots, held) = (self.links.len(), needed(self.key(i), self.value(i)));
+        let (slots, held) = (self.links.len(), self.held(i));
         let age = (self.state.next + slots - i - 1) % slots + 1;
         n <= held && age <= held.max(slots / 16)
     }
 
     fn store(&mut self, found: Option<usize>, bucket: usize, (key, value, expire): (&[u8], &[u8], u64)) {
-        let (n, slots) = (needed(key, value), self.links.len());
+        let (n, slots) = (needed(self.slot, key, value), self.links.len());
         if let Some(i) = found {
             if self.stays(i, n) { return self.write(i, key, value, expire) }
             self.unlink(i);
@@ -273,7 +361,7 @@ impl Zone {
     }
 
     fn fits(&self, key: &[u8], value: &[u8]) -> bool {
-        needed(key, value) <= self.slots && key.len() <= usize::from(u16::MAX) && value.len() <= usize::from(u16::MAX)
+        needed(self.slot, key, value) <= self.slots && key.len() <= usize::from(u16::MAX) && value.len() <= usize::from(u16::MAX)
     }
 
     fn locked<R>(&self, f: impl FnOnce(&mut Parts) -> R) -> R {
@@ -285,7 +373,8 @@ impl Zone {
                 state: &mut *self.base.add(HEAD).cast::<State>(),
                 heads: std::slice::from_raw_parts_mut(index, self.slots),
                 links: std::slice::from_raw_parts_mut(index.add(self.slots), self.slots),
-                data: std::slice::from_raw_parts_mut(index.add(2 * self.slots).cast::<u8>(), SLOT * self.slots),
+                data: std::slice::from_raw_parts_mut(index.add(2 * self.slots).cast::<u8>(), self.slot * self.slots),
+                slot: self.slot,
                 bucket: &|key| self.bucket(key),
             });
             lock.store(0, Ordering::Release);
@@ -304,23 +393,40 @@ impl Zone {
         let bucket = self.bucket(key);
         self.locked(|p| {
             let found = p.find(bucket, key);
+            if let Some(i) = found { p.renew(i) }
             let Some(value) = change(found.and_then(|i| p.value(i).try_into().ok())) else { return };
-            if self.fits(key, &value) { p.store(found, bucket, (key, &value, u64::MAX)) }
+            if let Some(i) = found {
+                let at = i * p.slot + 12 + key.len();
+                return p.data[at..at + N].copy_from_slice(&value);
+            }
+            if !self.fits(key, &value) { return }
+            let n = needed(self.slot, key, &value);
+            let kept = if n > 1 { self.slots / 16 } else { 0 };
+            let free = if p.state.used + kept > self.slots { None } else { p.room(n) };
+            if let Some(at) = free.or_else(|| p.evict(n)) {
+                p.insert(at, bucket, key, &value);
+                p.attach(at);
+            }
         });
     }
 
     pub fn count(&self, key: &[u8], up: bool, max: u32) -> bool {
-        if 16 + key.len() > SLOT * self.slots { return true }
+        if !self.fits(key, &[0; 4]) { return false }
         let bucket = self.bucket(key);
         self.locked(|p| {
-            let found = p.find(bucket, key);
-            let n = found.map_or(0, |i| u32::from_le_bytes(p.value(i).try_into().unwrap()));
+            let Some(i) = p.find(bucket, key) else {
+                let at = if up && max > 0 { p.room(needed(self.slot, key, &[0; 4])) } else { None };
+                if let Some(at) = at { p.insert(at, bucket, key, &1u32.to_le_bytes()) }
+                return !up || at.is_some();
+            };
+            let n = u32::from_le_bytes(p.value(i).try_into().unwrap());
             if up && n >= max { return false }
-            match (if up { n + 1 } else { n.saturating_sub(1) }, found) {
-                (0, Some(i)) => p.remove(i),
-                (0, None) => {}
-                (n, _) => p.store(found, bucket, (key, &n.to_le_bytes(), u64::MAX)),
+            if !up && n <= 1 {
+                p.remove(i);
+                return true;
             }
+            let at = i * p.slot + 12 + key.len();
+            p.data[at..at + 4].copy_from_slice(&(if up { n + 1 } else { n - 1 }).to_le_bytes());
             true
         })
     }
@@ -392,7 +498,7 @@ mod tests {
                 let mut at = followed(p.heads[bucket]);
                 while let Some(i) = at {
                     assert_eq!((p.bucket)(p.key(i)), bucket);
-                    let n = needed(p.key(i), p.value(i));
+                    let n = p.held(i);
                     assert!(i + n <= p.links.len() && p.links[i + 1..i + n].iter().all(|&l| l == DEAD));
                     reached += 1;
                     assert!(reached <= p.links.len());
@@ -430,7 +536,7 @@ mod tests {
     #[test]
     fn an_entry_is_updated_in_place_while_it_is_recent() {
         let z = made("zone place", 64);
-        for i in 0..200u32 { z.update::<4>(b"k", |v| { assert_eq!(v.map(u32::from_le_bytes), i.checked_sub(1)); Some(i.to_le_bytes()) }) }
+        for i in 0..200u32 { assert!(z.put(b"k", &i.to_le_bytes(), 9)) }
         assert_eq!(next(z), 1);
         assert!(z.put(b"w", &[1; 600], 9) && z.put(b"w", &[2; 10], 9));
         assert_eq!((next(z), z.get(b"w", 9)), (4, Some(vec![2; 10])));
@@ -438,8 +544,6 @@ mod tests {
         assert_eq!((next(z), z.get(b"w", 9)), (7, Some(vec![3; 600])));
         assert!(z.put(b"k", b"moved", 9));
         assert_eq!((next(z), z.get(b"k", 9)), (8, Some(b"moved".to_vec())));
-        z.update::<5>(b"k", |v| { assert_eq!(v, Some(*b"moved")); None });
-        assert_eq!(z.get(b"k", 9), Some(b"moved".to_vec()));
         for i in 0..1000u32 { assert!(z.put(&i.to_le_bytes(), b"x", 9) && z.put(b"k", b"moved", 9)) }
         assert_eq!(z.get(b"k", 9), Some(b"moved".to_vec()));
         check(z);
@@ -450,27 +554,116 @@ mod tests {
         let z = made("zone bucket", 32);
         let keys: Vec<[u8; 4]> = (0u32..).map(u32::to_le_bytes).filter(|k| z.bucket(k) == 5).take(6).collect();
         for k in &keys { assert!(z.put(k, k, 9)) }
-        assert_eq!(z.count(b"other", true, 1), true);
+        assert!(z.put(b"other", b"", 9));
         for gone in [2, 0, 5] {
-            z.locked(|p| { let i = p.find(5, &keys[gone]).unwrap(); p.remove(i) });
+            z.locked(|p| { let i = p.find(5, &keys[gone]).unwrap(); p.unlink(i) });
             check(z);
             assert_eq!(z.get(&keys[gone], 9), None);
         }
         assert_eq!([1, 3, 4].map(|i| z.get(&keys[i], 9)), [1, 3, 4].map(|i| Some(keys[i].to_vec())));
     }
 
+    fn limits(name: &str, slot: usize, slots: usize) -> &'static Zone {
+        let z = zone_of(name, (HEAD + size_of::<State>() + slots * (slot + 8)) as u64, slot).unwrap();
+        assert_eq!(z.slots, slots);
+        z
+    }
+
+    fn check_limits(z: &Zone, ordered: bool) {
+        z.locked(|p| {
+            let mut covered = vec![false; p.links.len()];
+            let mut entries = 0;
+            for bucket in 0..p.heads.len() {
+                let mut at = followed(p.heads[bucket]);
+                while let Some(i) = at {
+                    assert_eq!((p.bucket)(p.key(i)), bucket);
+                    for (j, c) in covered[i..i + p.held(i)].iter_mut().enumerate() {
+                        assert!(!std::mem::replace(c, true) && (j == 0 || p.links[i + j] == REST));
+                    }
+                    entries += 1;
+                    at = followed(p.links[i]);
+                }
+            }
+            assert!(covered.iter().zip(p.links.iter()).all(|(&c, &l)| c == (l != DEAD)));
+            assert_eq!(p.state.used, covered.iter().filter(|&&c| c).count());
+            if !ordered { return }
+            let (mut at, mut last, mut listed) = (p.state.newest, DEAD, 0);
+            while let Some(i) = followed(at) {
+                let [newer, older] = p.order(i).map(|b| u32::from_le_bytes((&*b).try_into().unwrap()));
+                assert_eq!(newer, last);
+                (last, at, listed) = (at, older, listed + 1);
+                assert!(listed <= entries);
+            }
+            assert_eq!((listed, p.state.oldest), (entries, last));
+        });
+    }
+
     #[test]
-    fn a_count_that_falls_to_0_frees_its_slot() {
-        let z = made("zone count", 8);
+    fn a_count_lives_while_it_is_held_and_a_full_zone_refuses() {
+        let z = limits("zone count", CONN_SLOT, 8);
         assert_eq!([(true, 2), (true, 2), (true, 2)].map(|(up, max)| z.count(b"a", up, max)), [true, true, false]);
-        for _ in 0..50 { assert!(z.count(b"b", true, 1) && !z.count(b"b", true, 1) && z.count(b"b", false, 0)) }
-        assert_eq!((next(z), z.get(b"b", 0)), (1, None));
-        assert!(!z.count(b"a", true, 2) && z.count(b"a", false, 0) && z.count(b"a", false, 0) && z.count(b"a", false, 0));
-        assert_eq!((next(z), z.get(b"a", 0)), (0, None));
-        check(z);
+        for i in 0..200u32 {
+            assert!(z.count(&i.to_le_bytes(), true, 1) && !z.count(&i.to_le_bytes(), true, 1));
+            assert!(i == 0 || z.count(&(i - 1).to_le_bytes(), false, 0));
+            check_limits(z, false);
+        }
+        assert!(!z.count(b"a", true, 2) && z.count(&199u32.to_le_bytes(), false, 0));
+        assert!((0..7u8).all(|i| z.count(&[i], true, 1)) && !z.count(b"new", true, 1));
+        assert!(z.count(&[3], false, 0) && z.count(&[5], false, 0) && !z.count(&[9; 60], true, 1) && z.count(b"new", true, 1));
+        assert!(z.count(&[4], false, 0) && z.count(&[9; 60], true, 1) && !z.count(b"a", true, 2));
+        check_limits(z, false);
+        assert!(z.count(b"a", false, 0) && z.count(b"a", false, 0) && z.count(b"a", false, 0));
+        assert_eq!(z.get(b"a", 0), None);
         let none = zone("zone of no slots", 300).unwrap();
-        assert!(none.count(b"a", true, 1) && !none.put(b"a", b"", 0) && none.get(b"a", 0).is_none());
+        assert!(!none.count(b"a", true, 1) && !none.put(b"a", b"", 0) && none.get(b"a", 0).is_none());
         none.update::<1>(b"a", |v| { assert_eq!(v, None); Some([1]) });
+    }
+
+    #[test]
+    fn a_full_zone_forgets_the_entry_used_longest_ago() {
+        let z = limits("zone oldest", REQ_SLOT, 8);
+        let set = |k: &[u8]| z.update::<16>(k, |_| Some([1; 16]));
+        for i in 0..8u8 { set(&[i]) }
+        for i in 8..200u8 {
+            z.update::<16>(&[0], |v| { assert_eq!(v, Some([1; 16])); None });
+            set(&[i]);
+            check_limits(z, true);
+            assert!(z.get(&[i - 6], 0).is_some() && z.get(&[i - 7], 0).is_none());
+        }
+        let long = [7; 300];
+        set(&long);
+        check_limits(z, true);
+        assert!(z.get(&long, 0).is_some() && z.get(&[199], 0).is_some());
+        set(&[8; 8 * REQ_SLOT - 28]);
+        check_limits(z, true);
+        assert!(z.get(&[8; 8 * REQ_SLOT - 28], 0).is_some() && z.get(&long, 0).is_none());
+        set(b"a");
+        check_limits(z, true);
+        assert!(z.get(b"a", 0).is_some());
+    }
+
+    #[test]
+    fn limits_are_kept_as_a_map_keeps_them_while_there_is_room() {
+        let (counts, rates) = (limits("zone random counts", CONN_SLOT, 600), limits("zone random rates", REQ_SLOT, 600));
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = |n: u64| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed % n };
+        let mut model = std::collections::HashMap::<Vec<u8>, u32>::new();
+        for step in 0..6000u32 {
+            let id = random(200);
+            let key = [&id.to_le_bytes()[..], &vec![b'k'; if id % 9 == 0 { 100 } else { 0 }]].concat();
+            let (up, n) = (random(2) == 0, model.get(&key).copied().unwrap_or(0));
+            assert_eq!(counts.count(&key, up, 3), !up || n < 3, "step {step}");
+            let n = if up { (n + 1).min(3) } else { n.saturating_sub(1) };
+            if n == 0 { model.remove(&key); } else { model.insert(key.clone(), n); }
+            assert_eq!(counts.get(&key, 0), (n > 0).then(|| n.to_le_bytes().to_vec()));
+            rates.update::<16>(&key, |_| Some([step as u8; 16]));
+            assert_eq!(rates.get(&key, 0), Some(vec![step as u8; 16]));
+            if step % 16 == 0 {
+                check_limits(counts, false);
+                check_limits(rates, true);
+                assert!(model.iter().all(|(k, n)| counts.get(k, 0) == Some(n.to_le_bytes().to_vec()) && rates.get(k, 0).is_some()));
+            }
+        }
     }
 
     #[test]
@@ -482,9 +675,8 @@ mod tests {
             let mut model = std::collections::HashMap::<Vec<u8>, (Vec<u8>, usize)>::new();
             let (mut stored, mut forgotten) = (0usize, 0);
             for step in 0..6000 {
-                let kind = random(4);
                 let id = random(keys);
-                let key = [&[kind as u8 / 2][..], &id.to_le_bytes(), &vec![b'k'; if id % 9 == 0 { 300 } else { 0 }]].concat();
+                let key = [&id.to_le_bytes()[..], &vec![b'k'; if id % 9 == 0 { 300 } else { 0 }]].concat();
                 let got = z.get(&key, 0);
                 if got.is_none() {
                     if let Some((_, at)) = model.remove(&key) {
@@ -493,22 +685,10 @@ mod tests {
                     }
                 }
                 assert_eq!(got.as_ref(), model.get(&key).map(|m| &m.0), "{name}: step {step}");
-                let value = if kind < 2 {
-                    let value = vec![step as u8; random(if id % 5 == 0 { 700 } else { 30 }) as usize];
-                    assert!(z.put(&key, &value, 1));
-                    Some(value)
-                } else {
-                    let old = got.map_or(0, |v| u32::from_le_bytes(v.try_into().unwrap()));
-                    let up = kind == 2;
-                    assert_eq!(z.count(&key, up, 3), !up || old < 3);
-                    let n = if up { (old + 1).min(3) } else { old.saturating_sub(1) };
-                    if up && old == 3 { continue }
-                    (n > 0).then(|| n.to_le_bytes().to_vec())
-                };
-                match value {
-                    Some(value) => { stored += needed(&key, &value); model.insert(key, (value, stored)); }
-                    None => { model.remove(&key); }
-                }
+                let value = vec![step as u8; random(if id % 5 == 0 { 700 } else { 30 }) as usize];
+                assert!(z.put(&key, &value, 1));
+                stored += needed(SLOT, &key, &value);
+                model.insert(key, (value, stored));
                 if step % 16 == 0 { check(z) }
             }
             check(z);
@@ -518,7 +698,7 @@ mod tests {
 
     #[test]
     fn processes_share_the_counts_of_a_zone() {
-        let z = made("zone processes", 32);
+        let z = limits("zone processes", CONN_SLOT, 32);
         let children: Vec<libc::pid_t> = (0..3u8).map(|c| match unsafe { libc::fork() } {
             0 => {
                 for i in 0..2000u32 {
@@ -535,6 +715,6 @@ mod tests {
             assert_eq!((unsafe { libc::waitpid(pid, &mut status, 0) }, status), (pid, 0));
         }
         assert_eq!(z.get(b"all", 0), Some(6000u32.to_le_bytes().to_vec()));
-        check(z);
+        check_limits(z, false);
     }
 }

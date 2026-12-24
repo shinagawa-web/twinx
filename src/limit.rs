@@ -72,7 +72,8 @@ pub struct Zones {
 }
 
 fn memory(load: &ZoneLoad) -> Result<&'static crate::shm::Zone, String> {
-    crate::shm::zone(&load.name(), load.size).map_err(|e| format!("{e} in {}", load.at))
+    let slot = match load.kind { Kind::Req => crate::shm::REQ_SLOT, Kind::Conn | Kind::StreamConn => crate::shm::CONN_SLOT };
+    crate::shm::zone_of(&load.name(), load.size, slot).map_err(|e| format!("{e} in {}", load.at))
 }
 
 pub trait Fill {
@@ -166,7 +167,7 @@ pub fn verdict<'a>(limits: &'a [Limit], r: &Request) -> Option<Verdict<'a>> {
         found.push((limit, key, excess, last));
     }
     for (limit, key, excess, _) in found.iter().filter(|f| !f.3) {
-        shm(&limit.zone.shm).put(key, &stored(*excess, now), u64::MAX);
+        shm(&limit.zone.shm).update(key, |_| Some(stored(*excess, now)));
     }
     let delay = |(l, _, e, _): &&(&Limit, Vec<u8>, u64, bool)| e.saturating_sub(l.delay) * 1000 / l.zone.rate;
     let last = found.last()?;
