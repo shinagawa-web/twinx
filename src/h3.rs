@@ -638,7 +638,41 @@ impl<F: Future> Unheard<F> {
     }
 }
 
+thread_local! {
+    static PHASES: RefCell<std::collections::BTreeMap<SocketAddr, &'static str>> = const { RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+struct Phase(SocketAddr);
+
+impl Phase {
+    fn is(&self, phase: &'static str) { PHASES.with_borrow_mut(|p| p.insert(self.0, phase)); }
+}
+
+impl Drop for Phase {
+    fn drop(&mut self) { PHASES.with_borrow_mut(|p| p.remove(&self.0)); }
+}
+
+pub(crate) fn stay(busy: usize, since: std::time::Duration, last: bool) {
+    use std::fmt::Write;
+    let now = std::time::Instant::now();
+    let ago = |t: Option<std::time::Instant>| t.map_or("-".into(), |t| format!("{:.1}", now.saturating_duration_since(t).as_secs_f64()));
+    let left = |t: Option<std::time::Instant>| t.map_or("-".into(), |t| format!("{:.1}", t.saturating_duration_since(now).as_secs_f64()));
+    let (all, phases) = (quinn_proto::staytrace::all(), PHASES.with_borrow(Clone::clone));
+    let head = format!("STAY t={} pid={} exiting_for={:.1}", crate::clock::local().format("%H:%M:%S"), std::process::id(), since.as_secs_f64());
+    let mut out = format!("{head} {} busy={busy} tasks={} quic={}\n", if last { "END" } else { "still" }, phases.len(), all.len());
+    for (id, t) in &all {
+        let _ = writeln!(out, "{head} conn={id} port={} made_ago={} state={} task={} recv_ago={} authed_ago={} sent_ago={} in={} authed={} out={} idle_local={} idle_peer={} idle_used={:?} idle_left={} close_left={} next={} rtt={:?} pto={:?} pto_count={} amp_blocked={}",
+            t.remote.port(), ago(Some(t.made)), t.state, phases.get(&t.remote).unwrap_or(&"gone"), ago(t.received), ago(t.authed_at), ago(t.sent), t.packets_in, t.authed, t.packets_out, t.local, t.peer, t.negotiated, left(t.idle), left(t.close), left(t.next), t.rtt, t.pto, t.pto_count, t.blocked);
+    }
+    for (addr, phase) in phases.iter().filter(|(a, _)| !all.iter().any(|(_, t)| t.remote == **a)) {
+        let _ = writeln!(out, "{head} task without connection port={} phase={phase}", addr.port());
+    }
+    eprint!("{out}");
+}
+
 async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: SocketAddr, _busy: Busy) {
+    let phase = Phase(incoming.remote_address());
+    phase.is("handshake");
     let handshake = async {
         let mut connecting = incoming.accept().ok()?;
         let data = connecting.handshake_data().await.ok()?.downcast::<Handshake>().ok()?;
@@ -663,6 +697,7 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
         () = crate::http::shut() => None,
     };
     let Some((data, handshaking, conn)) = shaken else { return };
+    phase.is("serving");
     let peer = conn.remote_address();
     let local = conn.local_ip().filter(|_| listen.ip().is_unspecified()).map_or(listen, |ip| SocketAddr::new(ip, listen.port()));
     let mut session = crate::tls::Session { protocol: "TLSv1.3".into(), server_name: data.server_name.clone().unwrap_or_default(), reused: data.reused, alpn: String::from_utf8_lossy(&data.alpn).into(), cipher: data.cipher.clone(), ciphers: data.ciphers.clone(), ..crate::tls::Session::default() };
@@ -715,9 +750,13 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
         if last { break }
     }
     let sent = conn.stats().frame_tx.stream;
+    phase.is("goaway");
     let _ = control.write_all(&goaway(next)).await;
+    phase.is("requests");
     active.done.until(|| active.count.get() == 0).await;
+    phase.is("unheard");
     active.unheard.replace(Unheard::new()).all().await;
+    phase.is("grace");
     let grace = conn.rtt() * 3 + std::time::Duration::from_millis(100);
     let _ = tokio::time::timeout(grace, async {
         while conn.stats().frame_tx.stream == sent { tokio::time::sleep(std::time::Duration::from_millis(1)).await; }

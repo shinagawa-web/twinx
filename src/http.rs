@@ -461,7 +461,16 @@ pub async fn shut_down(accepting: Vec<JoinHandle<()>>, timeout: Option<Duration>
     crate::upstream::close_idle();
     accepting.iter().for_each(JoinHandle::abort);
     for task in accepting { let _ = task.await; }
-    while BUSY.get() > 0 && timeout.is_none_or(|t| start.elapsed() < t) { tokio::time::sleep(Duration::from_millis(10)).await; }
+    let mut told = Duration::ZERO;
+    crate::h3::stay(BUSY.get(), start.elapsed(), false);
+    while BUSY.get() > 0 && timeout.is_none_or(|t| start.elapsed() < t) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        if start.elapsed() >= told + Duration::from_secs(5) {
+            told = start.elapsed();
+            crate::h3::stay(BUSY.get(), told, false);
+        }
+    }
+    crate::h3::stay(BUSY.get(), start.elapsed(), true);
     if BUSY.get() == 0 { return }
     HALTED.store(true, Ordering::SeqCst);
     HALT.notify_waiters();

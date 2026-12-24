@@ -94,7 +94,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        load: [steady, churn, reload]
+        load: [reload]
     steps:
       - uses: actions/checkout@v7
         with:

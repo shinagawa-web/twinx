@@ -441,6 +441,11 @@ def measure(args):
     finally:
         for s in [*servers.values(), backend]:
             s.stop()
+        for name, s in servers.items():
+            for source in (s.stderr, f"{s.prefix}/logs/error.log"):
+                if os.path.exists(source):
+                    with open(source, "rb") as f, open(f"{args.out}/{name}-{os.path.basename(source)}.txt", "wb") as g:
+                        g.write(f.read())
     r = {"load": args.load, "seconds": args.seconds, "took_seconds": took, "failures": failures, "reload_at": reload_at, "load_cpu_percent": load,
          "samples": samples, "latency": {}, "kinds": {}, "cache": {}}
     with open("/proc/cpuinfo") as f:

@@ -27,6 +27,8 @@ use std::{
 };
 
 mod cid_queue;
+#[allow(missing_docs)]
+pub mod staytrace;
 pub mod coding;
 mod constant_time;
 mod range_set;

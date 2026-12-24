@@ -189,6 +189,7 @@ pub struct Connection {
     accepted_0rtt: bool,
     /// Whether the idle timer should be reset the next time an ack-eliciting packet is transmitted.
     permit_idle_reset: bool,
+    trace: crate::staytrace::Guard,
     /// Negotiated idle timeout
     idle_timeout: Option<Duration>,
     /// The time we send next bundled ACK
@@ -322,6 +323,7 @@ impl Connection {
             next_crypto: None,
             accepted_0rtt: false,
             permit_idle_reset: true,
+            trace: crate::staytrace::Guard::new(remote),
             idle_timeout: match config.max_idle_timeout {
                 None | Some(VarInt(0)) => None,
                 Some(dur) => Some(Duration::from_millis(dur.0)),
@@ -460,7 +462,44 @@ impl Connection {
     /// `max_datagrams` specifies how many datagrams can be returned inside a
     /// single Transmit using GSO. This must be at least 1.
     #[must_use]
-    pub fn poll_transmit(
+    pub fn poll_transmit(&mut self, now: Instant, max_datagrams: usize, buf: &mut Vec<u8>) -> Option<Transmit> {
+        let sent = self.poll_transmit_inner(now, max_datagrams, buf);
+        self.note(now, false, sent.is_some());
+        sent
+    }
+
+    fn note(&self, now: Instant, received: bool, sent: bool) {
+        let state = match self.state {
+            State::Handshake(_) => "handshake",
+            State::Established => "established",
+            State::Closed(_) => "closed",
+            State::Draining => "draining",
+            State::Drained => "drained",
+        };
+        let peer = self.peer_params.max_idle_timeout.0;
+        let local = self.config.max_idle_timeout.map_or(0, |v| v.0);
+        let pto = self.pto(self.highest_space);
+        let blocked = self.path.anti_amplification_blocked(1);
+        self.trace.with(|t| {
+            t.state = state;
+            t.remote = self.path.remote;
+            if received { t.received = Some(now); t.packets_in += 1; }
+            if sent { t.sent = Some(now); t.packets_out += 1; }
+            if t.authed != self.total_authed_packets { t.authed = self.total_authed_packets; t.authed_at = Some(now); }
+            t.local = local;
+            t.peer = peer;
+            t.negotiated = self.idle_timeout;
+            t.idle = self.timers.get(Timer::Idle);
+            t.close = self.timers.get(Timer::Close);
+            t.next = self.timers.next_timeout();
+            t.rtt = self.path.rtt.get();
+            t.pto = pto;
+            t.pto_count = self.pto_count;
+            t.blocked = blocked;
+        });
+    }
+
+    fn poll_transmit_inner(
         &mut self,
         now: Instant,
         max_datagrams: usize,
@@ -1123,6 +1162,15 @@ impl Connection {
     /// (including application `Event`s, `EndpointEvent`s and outgoing datagrams) that should be
     /// extracted through the relevant methods.
     pub fn handle_event(&mut self, event: ConnectionEvent) {
+        let at = match &event.0 {
+            ConnectionEventInner::Datagram(d) => Some(d.now),
+            _ => None,
+        };
+        self.handle_event_inner(event);
+        if let Some(now) = at { self.note(now, true, false); }
+    }
+
+    fn handle_event_inner(&mut self, event: ConnectionEvent) {
         use ConnectionEventInner::*;
         match event.0 {
             Datagram(DatagramConnectionEvent {
@@ -1195,6 +1243,11 @@ impl Connection {
     /// `Instant` that was output by `poll_timeout`; however spurious extra calls will simply
     /// no-op and therefore are safe.
     pub fn handle_timeout(&mut self, now: Instant) {
+        self.handle_timeout_inner(now);
+        self.note(now, false, false);
+    }
+
+    fn handle_timeout_inner(&mut self, now: Instant) {
         for &timer in &Timer::VALUES {
             if !self.timers.is_expired(timer, now) {
                 continue;
@@ -1284,6 +1337,7 @@ impl Connection {
             self.set_close_timer(now);
             self.close = true;
             self.state = State::Closed(state::Closed { reason });
+            self.note(now, false, false);
         }
     }
 
