@@ -61,15 +61,15 @@ $ports{silent} = client('', 'reset');
 $ports{whole} = client($whole, 'shutdown');
 
 for (1 .. 30) {
-	last if lines() >= 5;
+	last if lines($t) >= 5;
 	sleep(0.1);
 }
 
 for my $name (qw/shutdown close reset silent/) {
-	like(logged($name), qr/^\d+ 200 0 0 [01]\.\d+$/, "$name ends at once");
+	like(logged($t, $name), qr/^\d+ 200 0 0 [01]\.\d+$/, "$name ends at once");
 }
 
-like(logged('whole'), qr/^\d+ 200 0 8 /, 'whole hello answered');
+like(logged($t, 'whole'), qr/^\d+ 200 0 8 /, 'whole hello answered');
 
 my $log = $t->read_file('preread.log');
 my $failed = qr/\[info\] .*recv\(\) failed \(104: Connection reset by peer\)/;
@@ -78,7 +78,7 @@ like($log, qr/$failed while prereading client data, client: 127\.0\.0\.1, /,
 	'reset without data logged');
 unlike($log, qr/\[error\]/, 'no error logged');
 unlike($log, qr/preread buffer full/, 'buffer not full');
-is(scalar(lines()), 5, 'one line for each session');
+is(scalar(lines($t)), 5, 'one line for each session');
 
 sub client {
 	my ($data, $end) = @_;
@@ -108,11 +108,12 @@ sub client {
 }
 
 sub lines {
+	my ($t) = @_;
 	return split /\n/, $t->read_file('access.log');
 }
 
 sub logged {
-	my ($name) = @_;
-	my ($line) = grep { /^$ports{$name} / } lines();
+	my ($t, $name) = @_;
+	my ($line) = grep { /^$ports{$name} / } lines($t);
 	return $line // '';
 }
