@@ -40,7 +40,7 @@ http {
         server_name  localhost;
 
         access_log %%TESTDIR%%/reset.log reset;
-        error_page 400 499 /page;
+        error_page 400 /page;
 
         location / {
             proxy_pass http://127.0.0.1:8081;
