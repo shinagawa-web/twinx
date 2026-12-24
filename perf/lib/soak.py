@@ -258,6 +258,7 @@ def latencies(name, kinds, began, seconds, errors, unanswered):
         p99s = [p99(v) for v in mine.values()]
         per_kind[kind] = {"wanted_rate": k["rate"], "rate": round(done / seconds, 1), "errors": errors[name, kind],
                           "unanswered": unanswered[name, kind],
+                          "seconds": {s + 1: {"requests": len(v), "p99_ms": p99(v)} for s, v in sorted(mine.items())},
                           **({"p99_ms": round(statistics.median(p99s), 3),
                               "slow_seconds": sum(p > LIMIT * statistics.median(p99s) for p in p99s),
                               "slowest_ms": max(map(max, mine.values())) / 1000} if mine else {})}
