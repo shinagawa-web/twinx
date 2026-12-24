@@ -1,5 +1,8 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
+#include <signal.h>
+#include <sys/types.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -42,19 +45,20 @@ static void note(int op, int fd, long got, uint64_t from) {
     if (i < MOST) recs[i] = (struct rec){from, now() - from, got, fd, op, 0};
 }
 #define WRAP(op, ret, name, params, args, fd) \
-    ret name params { static ret (*real) params; if (!real) real = dlsym(RTLD_NEXT, #name); \
-        if (!on || !*on) return real args; uint64_t t = now(); ret r = real args; int e = *__errno_location(); note(op, fd, r, t); *__errno_location() = e; return r; }
-extern int *__errno_location(void);
+    ret traced_##name params __asm__(#name); \
+    ret traced_##name params { static ret (*real) params; if (!real) real = dlsym(RTLD_NEXT, #name); \
+        if (!on || !*on) return real args; uint64_t t = now(); ret r = real args; int e = errno; note(op, fd, r, t); errno = e; return r; }
 WRAP(1, int, epoll_wait, (int e, struct epoll_event *v, int m, int t_), (e, v, m, t_), m)
 WRAP(1, int, epoll_pwait, (int e, struct epoll_event *v, int m, int t_, const sigset_t *s), (e, v, m, t_, s), m)
 WRAP(2, ssize_t, read, (int f, void *b, size_t n), (f, b, n), f)
 WRAP(2, ssize_t, readv, (int f, const struct iovec *b, int n), (f, b, n), f)
 WRAP(2, ssize_t, recvfrom, (int f, void *b, size_t n, int g, struct sockaddr *a, socklen_t *l), (f, b, n, g, a, l), f)
 WRAP(2, ssize_t, recvmsg, (int f, struct msghdr *b, int g), (f, b, g), f)
-ssize_t recv(int f, void *b, size_t n, int g) {
+ssize_t traced_recv(int f, void *b, size_t n, int g) __asm__("recv");
+ssize_t traced_recv(int f, void *b, size_t n, int g) {
     static ssize_t (*real)(int, void *, size_t, int); if (!real) real = dlsym(RTLD_NEXT, "recv");
     if (!on || !*on) return real(f, b, n, g);
-    uint64_t t = now(); ssize_t r = real(f, b, n, g); int e = *__errno_location(); note(g & MSG_PEEK ? 3 : 2, f, r, t); *__errno_location() = e; return r;
+    uint64_t t = now(); ssize_t r = real(f, b, n, g); int e = errno; note(g & MSG_PEEK ? 3 : 2, f, r, t); errno = e; return r;
 }
 WRAP(4, ssize_t, write, (int f, const void *b, size_t n), (f, b, n), f)
 WRAP(4, ssize_t, writev, (int f, const struct iovec *b, int n), (f, b, n), f)
