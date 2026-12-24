@@ -81,13 +81,13 @@ my $post = "POST /body HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n
 
 my $s = kept();
 syswrite($s, $post . '12345');
-reload('body');
+reload($t, 'body');
 syswrite($s, '67890');
 like(answer($s), qr/ 200 .*ok$/s, 'body of a second request');
 
 $s = kept();
 syswrite($s, "GET / HTTP/1.1\r\nHost: loc");
-reload('header');
+reload($t, 'header');
 syswrite($s, "alhost\r\n\r\n");
 like(answer($s), qr/ 200 .*ok$/s, 'header of a second request');
 
@@ -95,7 +95,7 @@ $s = connected();
 syswrite($s, "GET /mirrored HTTP/1.1\r\nHost: localhost\r\n\r\n");
 my $m = IO::Select->new($backend)->can_read(5) && $backend->accept();
 answer($s);
-reload('mirror');
+reload($t, 'mirror');
 ok($m && $m->sysread(my $asked, 4096)
 	&& !IO::Select->new($m)->can_read(0.1), 'mirror subrequest');
 $m->close() if $m;
@@ -104,21 +104,21 @@ $s = connected();
 syswrite($s, "POST / HTTP/1.1\r\nHost: localhost\r\n"
 	. "Content-Length: 300\r\n\r\n" . 'x' x 100);
 answer($s);
-reload('discard');
+reload($t, 'discard');
 ok(writes($s), 'body being discarded');
 
 $s = connected();
 syswrite($s, "GET /linger HTTP/1.1\r\nHost: localhost\r\n"
 	. "Connection: close\r\n\r\n");
 answer($s);
-reload('linger');
+reload($t, 'linger');
 ok(writes($s), 'lingering close');
 $s->close();
 
 $s = kept();
 syswrite($s, $post . '12345');
 my $from = time();
-reload('timeout');
+reload($t, 'timeout');
 IO::Select->new($s)->can_read(8);
 my $took = time() - $from;
 ok($took > 2 && $took < 7, 'worker_shutdown_timeout')
@@ -127,11 +127,12 @@ ok($took > 2 && $took < 7, 'worker_shutdown_timeout')
 like(http_get('/'), qr/ 200 .*ok$/s, 'new worker');
 
 sub connected {
-	return IO::Socket::INET->new(
+	my $s = IO::Socket::INET->new(
 		Proto => 'tcp',
 		PeerAddr => '127.0.0.1:' . port(8080)
 	)
 		or die "Can't connect to nginx: $!\n";
+	return $s;
 }
 
 sub kept {
@@ -151,7 +152,7 @@ sub answer {
 }
 
 sub reload {
-	my ($name) = @_;
+	my ($t, $name) = @_;
 	my $idle = kept();
 	sleep 0.1;
 	kill 'HUP', $t->read_file('nginx.pid');
