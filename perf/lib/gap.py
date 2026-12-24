@@ -9,7 +9,7 @@ def run(port, count, seconds, close, path):
     poll = select.epoll()
     slots = {}
     now = time.monotonic
-    out = {"total": [], "handshake": [], "request": [], "gap": [], "events": [], "errors": 0}
+    out = {"total": [], "handshake": [], "request": [], "gap": [], "events": [], "served": [], "errors": 0}
     last = [None] * count
 
     def open_(i):
@@ -18,11 +18,13 @@ def run(port, count, seconds, close, path):
         raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         raw.connect_ex(("127.0.0.1", port))
         s = context.wrap_socket(raw, server_hostname="localhost", do_handshake_on_connect=False)
-        slots[s.fileno()] = [s, i, 0, now(), 0, 1]
+        slots[s.fileno()] = [s, i, 0, now(), 0, 1, 0]
         poll.register(s.fileno(), select.EPOLLOUT)
 
     def again(fd):
-        s, i = slots.pop(fd)[:2]
+        gone = slots.pop(fd)
+        s, i = gone[:2]
+        out["served"].append([now(), gone[6]])
         poll.unregister(fd)
         s.close()
         open_(i)
@@ -53,6 +55,7 @@ def run(port, count, seconds, close, path):
                         fresh = c[5]
                         out["events"].append([last[c[1]], t, fresh, c[3], c[4]])
                 c[5] = 0
+                c[6] += 1
                 last[c[1]] = t
                 if close:
                     out["total"].append(t - c[3])
@@ -141,6 +144,10 @@ def main():
             result[k] = {"mean": round(sum(v) / len(v), 3), **{f"p{p}": round(v[min(len(v) - 1, int(len(v) * p / 100))], 3) for p in (50, 90, 99)}, "max": round(v[-1], 3),
                          "over5": sum(x > 5 for x in v), "over5_sum": round(sum(x for x in v if x > 5)), "over20": sum(x > 20 for x in v), "over40": sum(x > 40 for x in v)}
     result["events"] = [e for g in got for e in g.get("events", [])]
+    served = [n for g in got for _, n in g.get("served", [])]
+    result["closed_after_1000"] = sum(n == 1000 for n in served)
+    result["closed_after_fewer"] = sum(n < 1000 for n in served)
+    result["closed_after_more"] = sum(n > 1000 for n in served)
     print(json.dumps(result))
 
 

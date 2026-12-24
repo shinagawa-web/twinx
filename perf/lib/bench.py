@@ -1022,10 +1022,14 @@ def main():
             return servers[name]
 
         if q.get("reload"):
-            one = {**q, "http": q["http"].split(" server {")[0]}
+            many = {**q, "server": "keepalive_requests 100000000; " + q["server"]}
             for turn in range(2):
-                for label, v in (("200 certificates", q), ("1 certificate", one)):
+                for label, v in (("default 1000 requests", q), ("no limit of requests", many)):
                     for name in ("nginx", "twinx"):
+                        s = up(name, v)
+                        r = reloading(s, v, 6, load_cpu)
+                        say(turn, label, name, "WRK", json.dumps(r))
+                        stop(name)
                         s = up(name, v)
                         timeline(say, turn, label, name, s, v)
                         stop(name)
