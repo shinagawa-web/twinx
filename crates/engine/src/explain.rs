@@ -782,7 +782,7 @@ server { listen 9000; server_name star.a; return a; }
 }";
         for minor in ["1.26", "1.31"] {
             let a = accepted_at(minor, text);
-            for (name, at) in [("dup.a", 3), ("b.wild.a", 5), ("c.wild.a", 4), (".wild.a", 4), ("plain.a", 3), ("c.plain.a", 5), ("dot.a", 3), ("c.dot.a", 3), ("c.star.a", 3), ("star.a", 5), ("xa.r", 3), ("y.r", 4)] {
+            for (name, at) in [("dup.a", 4), ("b.wild.a", 6), ("c.wild.a", 5), (".wild.a", 5), ("plain.a", 4), ("c.plain.a", 6), ("dot.a", 4), ("c.dot.a", 4), ("c.star.a", 4), ("star.a", 6), ("xa.r", 4), ("y.r", 5)] {
                 let to = Connect { sni: Some(name.into()), ..stream_from(None) };
                 assert_eq!(choose_stream(&a.stream, &to).unwrap().server.at, format!("t:{at}"), "{minor} {name}");
             }
