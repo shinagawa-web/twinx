@@ -2256,7 +2256,8 @@ fn auth_basic(level: &Level, r: &Request) -> Option<Box<Response>> {
 async fn auth_request(server: &Server, level: &Level, to: &mut Cow<'_, Request>) -> Option<Box<Response>> {
     let uri = level.auth_request.as_ref()?;
     let mut sub = subrequest_of(to, uri, uri);
-    let (mut resp, _, mut moved) = run_subrequest(server, &to.method, &mut sub).await;
+    let (mut resp, at, mut moved) = run_subrequest(server, &mut sub).await;
+    log_subrequest(at, moved.as_deref().unwrap_or(&sub), &to.method, &mut resp);
     if !level.auth_request_set.is_empty() {
         let mut done = Cow::Borrowed(moved.as_deref().unwrap_or(&sub));
         for op in &level.auth_request_set {
@@ -2290,10 +2291,11 @@ fn mirror(server: &Server, level: &Level, r: &Request) {
         let handle = crate::clock::spawn_local(async move {
             let server = &config.servers[at];
             let method = sub.method.clone();
-            let (mut resp, at, moved) = run_subrequest(server, &method, &mut sub).await;
+            let (mut resp, at, moved) = run_subrequest(server, &mut sub).await;
             let done = moved.as_deref().unwrap_or(&sub);
             finish_discarding(&mut resp, (at, done)).await;
             drain_slices(at, done, &mut resp).await;
+            log_subrequest(at, done, &method, &mut resp);
         });
         r.shared.mirrors.borrow_mut().push(handle);
     }
@@ -2301,7 +2303,7 @@ fn mirror(server: &Server, level: &Level, r: &Request) {
 
 async fn subrequest_at<'a>(server: &'a Server, to: &Request, uri: &str, target: &str) -> (Box<Response>, &'a Level, Request) {
     let mut sub = subrequest_of(to, uri, target);
-    let (resp, at, moved) = run_subrequest(server, &to.method, &mut sub).await;
+    let (resp, at, moved) = run_subrequest(server, &mut sub).await;
     (resp, at, moved.map_or(sub, |m| *m))
 }
 
@@ -2317,17 +2319,29 @@ fn subrequest_of(to: &Request, uri: &str, target: &str) -> Request {
     sub
 }
 
-async fn run_subrequest<'a>(server: &'a Server, method: &str, sub: &mut Request) -> (Box<Response>, &'a Level, Option<Box<Request>>) {
+async fn run_subrequest<'a>(server: &'a Server, sub: &mut Request) -> (Box<Response>, &'a Level, Option<Box<Request>>) {
     let named = server.locations.iter().find(|l| matches!(l.kind, Match::Named) && l.path == sub.uri);
     let found = named.map_or_else(|| located(server, sub, &sub.uri), |l| (l.path.as_str(), &l.level, false));
     let (resp, at, mut moved) = answer(server, sub, Ok(()), found, None).await;
     let done = moved.as_deref_mut().unwrap_or(sub);
     done.upstream = resp.upstream.clone();
-    if at.log_subrequest && !at.access_log.is_empty() {
-        let (logged, sent) = (Request { method: method.to_string(), ..done.clone() }, Sent { status: resp.status, headers: resp.headers.clone(), ..Sent::default() });
-        at.access_log.iter().for_each(|log| log.write(at, &logged, &sent));
-    }
     (resp, at, moved)
+}
+
+fn log_subrequest(at: &Level, done: &Request, method: &str, resp: &mut Response) {
+    if !at.log_subrequest || at.access_log.is_empty() { return }
+    if let Some(mut rest) = resp.rest.take() {
+        let came = rest.answer.len() - rest.end;
+        note(resp, &mut rest, came);
+        resp.rest = Some(rest);
+    }
+    let logged = Request { method: method.to_string(), ..done.clone() };
+    let sent = Sent {
+        status: resp.logged.unwrap_or(resp.status), ctype: resp.ctype.clone(), headers: resp.headers.clone(), upstream: resp.upstream.clone(),
+        upstream_addr: resp.upstream_addr.clone(), upstream_status: resp.upstream_status.clone(), upstream_time: resp.upstream_time.clone(), upstream_bytes: resp.upstream_bytes.clone(),
+        proxy_host: resp.proxy_host.clone(), ..Sent::default()
+    };
+    at.access_log.iter().for_each(|log| log.write(at, &logged, &sent));
 }
 
 async fn sub_body(server: &Server, r: &Request, (uri, target): (&str, &str), vars: &RefCell<crate::ssi::Vars>) -> Option<Vec<u8>> {
@@ -2336,34 +2350,42 @@ async fn sub_body(server: &Server, r: &Request, (uri, target): (&str, &str), var
 
 async fn sub_answer(server: &Server, r: &Request, (uri, target): (&str, &str), vars: &RefCell<crate::ssi::Vars>, in_memory: bool) -> (Result<Vec<u8>, Failure>, bool, usize) {
     let (mut resp, at, done) = subrequest_at(server, r, uri, target).await;
+    let sliced = resp.slices.is_some();
+    if sliced { log_subrequest(at, &done, &r.method, &mut resp); }
+    let got = sub_read(server, (at, &done), &mut resp, vars, in_memory).await;
+    if !sliced { log_subrequest(at, &done, &r.method, &mut resp); }
+    got
+}
+
+async fn sub_read(server: &Server, (at, done): (&Level, &Request), resp: &mut Response, vars: &RefCell<crate::ssi::Vars>, in_memory: bool) -> (Result<Vec<u8>, Failure>, bool, usize) {
     let limit = at.subrequest_output_buffer_size;
     let gzipped = at.gunzip && resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && h.1.eq_ignore_ascii_case("gzip"));
-    let held = if in_memory && !gzipped && subs(at, &done, &resp).is_none() && !ssis(at, &resp) { limit as u64 + 1 } else { u64::MAX };
-    held_slices(at, &done, &mut resp, held).await;
+    let held = if in_memory && !gzipped && subs(at, done, resp).is_none() && !ssis(at, resp) { limit as u64 + 1 } else { u64::MAX };
+    held_slices(at, done, resp, held).await;
     if resp.slices.take().is_some() {
         return (Err(Some(TOO_BIG.to_string())), false, limit);
     }
     if let Some(name) = resp.pool_missing.take().filter(|_| [200, 206].contains(&resp.status)) {
-        error_log(at, &done, &format!("thread pool \"{name}\" not found"));
+        error_log(at, done, &format!("thread pool \"{name}\" not found"));
         return (Err(None), false, limit);
     }
     let failed = resp.status >= 300 && !resp.proxied && !resp.fastcgi;
     if gzipped {
-        finish(&mut resp, (at, &done)).await;
-        load(&done, at, &mut resp);
-        if !gunzip(&mut resp) && ![204, 304].contains(&resp.status) { unended(at, &done, &mut resp); }
+        finish(resp, (at, done)).await;
+        load(done, at, resp);
+        if !gunzip(resp) && ![204, 304].contains(&resp.status) { unended(at, done, resp); }
     }
-    let (subbing, nested) = (subs(at, &done, &resp), ssis(at, &resp));
+    let (subbing, nested) = (subs(at, done, resp), ssis(at, resp));
     let plain = in_memory && !gzipped && subbing.is_none() && !nested;
     let stored = resp.rest.as_ref().is_some_and(|rest| rest.store.is_some());
-    if let Some(n) = told_length(&resp).filter(|&n| plain && n > limit) {
-        if stored { finish_discarding(&mut resp, (at, &done)).await; }
+    if let Some(n) = told_length(resp).filter(|&n| plain && n > limit) {
+        if stored { finish_discarding(resp, (at, done)).await; }
         return (Err(Some(format!("{TOO_BIG}: {n}"))), failed, limit);
     }
-    finish_within(&mut resp, (at, &done), if plain { limit } else { usize::MAX }).await;
-    load(&done, at, &mut resp);
-    let body = match subbing { Some(m) => m.replace(resp.bytes(), at.sub_filter_once, |i| crate::vars::bytes(&at.sub_filter[i].1.render(&done, &Sent::default()))), None => resp.bytes().to_vec() };
-    match if nested { Box::pin(ssi_body(server, at, &done, body, vars)).await } else { Ok(body) } {
+    finish_within(resp, (at, done), if plain { limit } else { usize::MAX }).await;
+    load(done, at, resp);
+    let body = match subbing { Some(m) => m.replace(resp.bytes(), at.sub_filter_once, |i| crate::vars::bytes(&at.sub_filter[i].1.render(done, &Sent::default()))), None => resp.bytes().to_vec() };
+    match if nested { Box::pin(ssi_body(server, at, done, body, vars)).await } else { Ok(body) } {
         Ok(body) if in_memory && body.len() > limit => (Err(Some(TOO_BIG.to_string())), failed, limit),
         got => (got, failed, limit),
     }
