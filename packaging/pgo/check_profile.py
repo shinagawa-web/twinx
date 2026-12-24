@@ -8,7 +8,7 @@ PATHS = {
     "the proxy": "5twinx4http5proxy",
     "the proxy cache": "5twinx5cache",
     "gzip": "4Gzip4code",
-    "gunzip": "6Gunzip4code",
+    "gunzip": "11miniz_oxide7inflate",
     "HTTP/2": "5twinx2h2",
     "HTTP/3": "5twinx2h3",
     "TLS": "_6rustls",
