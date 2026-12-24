@@ -4431,6 +4431,7 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
             if let Some(ending) = ending.take_if(|_| last) { if chunked && incoming.resp.cut.is_none() { ending(incoming.resp, &mut tail); } }
             if goes {
                 let (before, lead, mut length) = (pace.sent, head.len() + size.len(), part.len());
+                if last && ends_after_the_store(!tail.is_empty(), lead + length, level.postpone_output) { incoming.late.put(); }
                 let sent = {
                     let (parts, late) = ([head, &size, part, &tail], &mut incoming.late);
                     let mut sending = std::pin::pin!(send_now(stream, &parts, pace));
@@ -4467,6 +4468,10 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
     }
     recycle(std::mem::take(&mut incoming.buffers.data));
     Some(true)
+}
+
+fn ends_after_the_store(chunked: bool, unsent: usize, postponed: u64) -> bool {
+    chunked || (unsent as u64) < postponed
 }
 
 async fn unless_aborted<F: Future>(level: &Level, client: &Stream, f: F) -> Option<F::Output> {
@@ -10800,6 +10805,12 @@ pub(crate) mod tests {
         });
         let _ = std::fs::remove_dir_all(&dir);
         got
+    }
+
+    #[test]
+    fn answers_nginx_holds_to_their_end_are_stored_before_it() {
+        assert!(ends_after_the_store(false, 1459, 1460) && ends_after_the_store(true, 100_000, 1460) && ends_after_the_store(true, 5, 0));
+        assert!(!ends_after_the_store(false, 1460, 1460) && !ends_after_the_store(false, 1, 0));
     }
 
     #[test]
