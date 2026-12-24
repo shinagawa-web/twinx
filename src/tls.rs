@@ -1180,6 +1180,19 @@ fn kernel(stream: tokio_rustls::server::TlsStream<TcpStream>, on: bool, most: Op
     Some(Stream::Ktls(Box::new(crate::ktls::Ktls::server(tcp, early, traffic))))
 }
 
+fn issues_tickets(config: &ServerConfig) -> bool {
+    config.ticketer.enabled() || config.session_storage.can_cache()
+}
+
+fn acknowledge(stream: &tokio_rustls::server::TlsStream<TcpStream>, tickets: bool) {
+    let (tcp, conn) = stream.get_ref();
+    let answered = match conn.protocol_version() {
+        Some(rustls::ProtocolVersion::TLSv1_3) => tickets,
+        _ => conn.handshake_kind() != Some(rustls::HandshakeKind::Resumed),
+    };
+    if !answered { let _ = tcp.set_quickack(true); }
+}
+
 async fn record_exact(accepted: rustls::server::Accepted, mut tcp: TcpStream, config: Arc<ServerConfig>, id: &mut Vec<u8>) -> Option<tokio_rustls::server::TlsStream<TcpStream>> {
     let mut conn = match accepted.into_connection(config.clone()) {
         Ok(conn) => conn,
@@ -1236,6 +1249,7 @@ pub async fn accept_fixed(mut tcp: TcpStream, tls: &ServerTls, timeout: Duration
     } else {
         tokio::time::timeout(timeout, tokio_rustls::TlsAcceptor::from(tls.config.clone()).accept(tcp)).await.ok()?.ok()?
     };
+    acknowledge(&stream, issues_tickets(&tls.config));
     let conn = stream.get_ref().1;
     let protocol = conn.protocol_version().map(|v| format!("{v:?}").replace('_', ".")).unwrap_or_default();
     let cipher = conn.negotiated_cipher_suite().map(|c| cipher(u16::from(c.suite()))).unwrap_or_default();
@@ -1434,6 +1448,7 @@ pub async fn accept_choosing<T>(mut tcp: TcpStream, timeout: Duration, choose: i
             return None
         };
         let mut id = Vec::new();
+        let tickets = issues_tickets(&config);
         let stream = if config.enable_secret_extraction {
             Box::pin(record_exact(accepted, tcp, config, &mut id)).await?
         } else {
@@ -1442,6 +1457,7 @@ pub async fn accept_choosing<T>(mut tcp: TcpStream, timeout: Duration, choose: i
                 conn.set_resumption_data(&id);
             }).await.ok()?
         };
+        acknowledge(&stream, tickets);
         Some((Stream::Server(Box::new(stream), None), chosen, id.iter().map(|b| format!("{b:02x}")).collect()))
     };
     tokio::time::timeout(timeout, handshake).await.ok().flatten()
@@ -1487,6 +1503,7 @@ async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, (listen, client):
     for_connection.session_storage = Arc::new(Renamed(for_connection.session_storage.clone(), current, was.clone()));
     for_connection.alpn_protocols = h2.into_iter().chain([&b"http/1.1"[..], b"http/1.0", b"http/0.9"]).map(<[u8]>::to_vec).collect();
     let mut id = Vec::new();
+    let tickets = issues_tickets(&for_connection);
     let stream = if tls.ktls {
         Box::pin(record_exact(accepted, tcp, Arc::new(for_connection), &mut id)).await?
     } else {
@@ -1497,6 +1514,7 @@ async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, (listen, client):
         }).await.ok()?
     };
     if id.is_empty() { return None }
+    acknowledge(&stream, tickets);
     let conn = stream.get_ref().1;
     let protocol = conn.protocol_version().map(|v| format!("{v:?}").replace('_', ".")).unwrap_or_default();
     let cipher = conn.negotiated_cipher_suite().map(|c| cipher(u16::from(c.suite()))).unwrap_or_default();
@@ -3083,6 +3101,26 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
                 stream.flush().await.unwrap();
                 assert_eq!(accepted.await.unwrap(), (false, 0x17, true), "{protocols}");
                 drop(stream);
+            }
+        });
+    }
+
+    #[test]
+    fn a_handshake_that_ends_with_nothing_to_send_is_acknowledged_at_once() {
+        let dir = dir();
+        crate::stream::block_on(async {
+            for (tickets, at_once) in [("off", true), ("on", false)] {
+                let (l, addr) = listener().await;
+                let text = format!("events {{ }} stream {{ server {{ listen {addr} ssl; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_protocols TLSv1.3; ssl_session_tickets {tickets}; return x; }} }}");
+                let config = crate::conf::build(&crate::config::parse(&text, Path::new("t"), &crate::disk::Disk).unwrap(), &dir).unwrap();
+                let server = config.stream[0].tls.as_ref().unwrap().config.clone();
+                let accepted = crate::clock::spawn_local(async move {
+                    let tcp = l.accept().await.unwrap().0;
+                    accept_choosing(tcp, Duration::from_secs(5), |_| Some(Some((server, ())))).await.unwrap().0
+                });
+                let client = client((true, false, [true, true]), None, None).unwrap();
+                let _stream = connect(TcpStream::connect(addr).await.unwrap(), (addr.ip(), None), Duration::from_secs(5), &client).await.unwrap();
+                assert_eq!(accepted.await.unwrap().tcp().unwrap().quickack().unwrap(), at_once, "{tickets}");
             }
         });
     }
