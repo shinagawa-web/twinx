@@ -2968,9 +2968,8 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request, client: Option<&mut Stre
     let get = matches!(r.method.as_str(), "GET" | "HEAD") || r.method == "POST" && level.fastcgi_cache_post;
     let Ok(zone) = cache_zone(level.fastcgi_cache.as_ref().filter(|_| get), level, r) else { return special(500) };
     let main = zone.and(level.fastcgi_cache_key.as_ref()).map_or_else(String::new, |k| k.render(r, &Sent::default()));
-    let any_set = |t: &[Template]| t.iter().any(|t| !matches!(t.render(r, &Sent::default()).as_str(), "" | "0"));
-    let bypass = zone.is_some() && any_set(&level.fastcgi_cache_bypass);
-    let (key, found, looked) = cache_look(zone, bypass, &main, r);
+    let bypass = zone.is_some() && any_set(&level.fastcgi_cache_bypass, r, &Sent::default());
+    let (key, found, looked) = cache_look(zone.filter(|_| !bypass), &main, r);
     let noted = |status| { if zone.is_some() { *r.shared.cache_status.borrow_mut() = Some(status); } };
     let mut stale = match found { Some(e) if e.fresh() => { noted("HIT"); return fastcgi_hit(e) } found => found };
     let updating = |e: &crate::cache::Entry| e.updating() || level.fastcgi_cache_use_stale.iter().any(|c| c == "updating");
@@ -2988,7 +2987,7 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request, client: Option<&mut Stre
         return fastcgi_hit(e);
     }
     noted(if bypass { "BYPASS" } else if stale.is_some() { "EXPIRED" } else { "MISS" });
-    let uses = zone.map_or(0, |z| z.used(&looked));
+    let uses = zone.filter(|_| !bypass).map_or(0, |z| z.used(&looked));
     let locked = match zone.filter(|_| level.fastcgi_cache_lock && !bypass && stale.is_none()) {
         Some(z) => Some(Box::pin(z.lock(&key, level.fastcgi_cache_lock_timeout, level.fastcgi_cache_lock_age)).await),
         None => None,
@@ -2997,9 +2996,9 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request, client: Option<&mut Stre
     let scarce = zone.is_some() && !bypass && uses < level.fastcgi_cache_min_uses;
     let far = zone.is_some() && !bypass && !scarce && !range_cacheable(r, level.fastcgi_cache_max_range_offset);
     let revalidate = stale.as_ref().filter(|_| level.fastcgi_cache_revalidate && !scarce && !far);
-    let stored = zone.filter(|_| !scarce && !far && !matches!(locked, Some(None)) && !any_set(&level.fastcgi_no_cache));
+    let stored = zone.filter(|_| !scarce && !far && !matches!(locked, Some(None)));
     let failed = Cell::new(Cause::Named("error"));
-    let resp = fastcgi_fetch(f, level, r, client, (zone, &key, stored, revalidate), &failed).await;
+    let resp = fastcgi_fetch(f, level, r, client, (zone, if bypass { Err(&main) } else { Ok(&key) }, stored, revalidate), &failed).await;
     drop(locked);
     let failed = if resp.generated { failed.get() } else { Cause::Answered(resp.status) };
     if let Some(e) = stale.filter(|e| failed.among(&level.fastcgi_cache_use_stale) || resp.generated && e.erring()) {
@@ -3109,7 +3108,7 @@ fn came_with(at: usize, opening: Option<(usize, usize)>, parts: &[(usize, usize)
     parts.iter().rev().chain(&opening).find(|p| p.0 < at).map_or(0, |p| p.1 + at - p.0)
 }
 
-type FastcgiCache<'a> = (Option<&'a Arc<crate::cache::Zone>>, &'a str, Option<&'a Arc<crate::cache::Zone>>, Option<&'a crate::cache::Found>);
+type FastcgiCache<'a> = (Option<&'a Arc<crate::cache::Zone>>, Result<&'a str, &'a str>, Option<&'a Arc<crate::cache::Zone>>, Option<&'a crate::cache::Found>);
 
 async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option<&mut Stream>, (zone, key, stored, revalidate): FastcgiCache<'_>, failed: &Cell<Cause>) -> Response {
     let fail = |cause: &'static str| failed.set(Cause::Named(cause));
@@ -3148,10 +3147,14 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     let rate = if level.fastcgi_limit_rate.0.is_empty() { 0 } else { crate::conf::size(&level.fastcgi_limit_rate.render(r, &Sent::default())).unwrap_or(0) };
     let watch = !level.fastcgi_ignore_client_abort && stored.is_none();
     let (mut feeding, watching) = if streams { (client.as_deref_mut(), None) } else { (None, client.as_deref().filter(|_| watch)) };
-    let pipes = stored.is_none() && r.method != "HEAD";
     let mut stalled;
     let mut torn;
     let mut broken = None;
+    let refuses = |(headers, _, status): &(crate::vars::Lines, usize, u16), seen: &Seen| !level.fastcgi_no_cache.is_empty() && {
+        let statuses = format!("{}{status}", &seen.statuses[..seen.last]);
+        any_set(&level.fastcgi_no_cache, r, &Sent { status: *status, upstream: headers.clone(), upstream_addr: Some(seen.addrs.clone()), upstream_status: Some(statuses), ..Sent::default() })
+    };
+    let mut refused;
     let url_of = |i: usize| format!("fastcgi://{}", up.peers[i].addr.with_uri(""));
     let (mut out, headers, (at, status), i, streamed, invalid) = loop {
         let Some(i) = up.choose(tried, &mut hashed).filter(|_| tries > 0) else {
@@ -3191,6 +3194,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         let (mut received, mut emptied, mut body_from, wrote) = (0usize, 0usize, None, Cell::new(0));
         let (mut drained, mut opening, mut parts, mut headed_at, mut invalid, mut parsed) = (0, None, Vec::new(), None, None, None);
         let (mut whole, mut lost, mut owed) = (!streams, None, (0, 0));
+        refused = None;
         let held = level.fastcgi_buffer_size + level.fastcgi_buffers.0 * level.fastcgi_buffers.1;
         borrow_timer(&mut s.timer);
         let ended = {
@@ -3250,6 +3254,8 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
                     if out.is_empty() && buf.is_empty() && owed == (0, 0) { emptied = received; }
                     if parsed.is_none() { let Ok(head) = crate::fastcgi::head(&out) else { return Ok(false) }; parsed = head; }
                     let head = &parsed;
+                    if let Some(h) = head.as_ref().filter(|_| stored.is_some() && refused.is_none()) { refused = Some(refuses(h, &seen)); }
+                    let unstored = stored.is_none() || refused == Some(true);
                     if invalid.is_some() && head.is_none() { return Ok(false) }
                     let room = if head.is_some() { 16384 } else { header_room(level.fastcgi_buffer_size, received - emptied, 16384) };
                     big = head.as_ref().map_or(out.len(), |h| h.1) + 8 > level.fastcgi_buffer_size || room == 0;
@@ -3259,9 +3265,9 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
                         headed_at.get_or_insert_with(crate::clock::tick_instant);
                         if rate > 0 { body_from.get_or_insert_with(|| (Instant::now(), came_with(h.1, opening, &parts))); }
                     }
-                    headed = head.as_ref().is_some_and(|h| pipes || unbuffered(&h.0));
+                    headed = head.as_ref().is_some_and(|h| unstored && r.method != "HEAD" || unbuffered(&h.0));
                     if headed && (!sending || invalid.is_some()) { return Ok(false) }
-                    if invalid.is_some() && (level.fastcgi_keep_conn || r.method == "HEAD" && stored.is_none() || received >= crate::fastcgi::filled(drained, (level.fastcgi_buffer_size, level.fastcgi_buffers.1))) { return Ok(false) }
+                    if invalid.is_some() && (level.fastcgi_keep_conn || r.method == "HEAD" && unstored || received >= crate::fastcgi::filled(drained, (level.fastcgi_buffer_size, level.fastcgi_buffers.1))) { return Ok(false) }
                     let before = buf.len();
                     let n = if sending {
                         let full = headed && out.len() + buf.len() >= held;
@@ -3334,6 +3340,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         let again = status.filter(|&s| tries > 0 && !streams && Cause::Answered(s).among(&level.fastcgi_next_upstream));
         disabled(status.is_none() || again.is_some_and(|s| !matches!(s, 403 | 404)));
         if let Some(s) = again { failed.set(Cause::Answered(s)); if next(&format!("http_{s}"), true) { continue } return gave(s, &mut seen) }
+        if let Some(h) = head.as_ref().filter(|_| stored.is_some() && refused.is_none()) { refused = Some(refuses(h, &seen)); }
         let Some((headers, at, status)) = head else {
             let cause = if big || caught || malformed.is_some() || matches!(ended, Ok(true)) { "invalid_header" } else { "error" };
             fail(cause);
@@ -3347,7 +3354,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         if headed { break (out, headers, (at, status), i, Some((s, (buf, owed), up.peers[i].addr.clone(), (before, after), whole)), invalid) }
         if r.method != "HEAD" && !headers.iter().any(|h| h.0.eq_ignore_ascii_case("x-accel-redirect") && !ignored("x-accel-redirect")) { seen.count([after, received as u64, wrote.get()]); }
         if level.fastcgi_keep_conn && whole && matches!(ended, Ok(true)) && buf.is_empty() && r.method != "HEAD" { up.put(s, up.peers[i].addr.clone(), tag) }
-        broken = invalid.filter(|_| !stalled && (r.method != "HEAD" || stored.is_some())).map(|why| (why, drained));
+        broken = invalid.filter(|_| !stalled && (r.method != "HEAD" || stored.is_some() && refused != Some(true))).map(|why| (why, drained));
         break (out, headers, (at, status), i, None, None);
     };
     recycle_asked(req);
@@ -3356,7 +3363,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     let buffered = !unbuffered(&headers);
     if let (Some(z), Some(e), 304) = (zone, revalidate, status) {
         *r.shared.cache_status.borrow_mut() = Some("REVALIDATED");
-        if let Some(valid) = crate::cache::validity(&level.fastcgi_cache_valid, e.status) { z.renew(key, (crate::clock::seconds() + valid.as_secs() as i64, 0), None); }
+        if let Some(valid) = crate::cache::validity(&level.fastcgi_cache_valid, e.status) { z.renew(key.unwrap_or_else(|main| main), (crate::clock::seconds() + valid.as_secs() as i64, 0), None); }
         return seen.on(fastcgi_hit(e.again()));
     }
     let accel = |name: &str| headers.iter().filter(|_| !ignored(name)).find(|h| h.0.eq_ignore_ascii_case(name)).map(|h| h.1.to_string());
@@ -3395,9 +3402,10 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     let open = (stalled || torn) && length.is_none() && r.method != "HEAD";
     let cut = (short.is_some() || open || broken.is_some()).then(|| Box::new(Cut { length: if broken.is_some() { length } else { short }, malformed: broken.is_some_and(|b| b.1 < level.fastcgi_buffer_size), failed: None }));
     let now = crate::clock::seconds();
-    let stored = stored.filter(|_| !stalled && cut.is_none());
+    let stored = stored.filter(|_| refused != Some(true) && !stalled && cut.is_none());
     let valid = stored.and_then(|_| crate::cache::said(&headers, &level.fastcgi_ignore_headers, now)).and_then(|(until, updating)| until.or_else(|| crate::cache::validity(&level.fastcgi_cache_valid, status).map(|t| now.saturating_add(t.as_secs() as i64))).map(|u| (u, updating)));
     if let (Some(z), Some((until, updating))) = (stored, valid) {
+        let key = key.map_or_else(|main| { let (key, looked) = z.resolved(main, &r.headers); z.used(&looked); key }, Cow::Borrowed);
         let temp = match z.use_temp.then(|| z.temp_open((level.fastcgi_temp_path.as_path(), level.fastcgi_temp_levels.as_slice()))) {
             Some(Err(msg)) => {
                 log_at(level, r, "crit", &msg, "");
@@ -3406,7 +3414,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
             Some(Ok(t)) => t,
             None => None,
         };
-        if let Some(msg) = z.put((key, key), (status, ctype.clone(), fastcgi_fields(&headers).iter().map(|h| (h.0.to_string(), h.1.to_string())).collect(), body.clone()), (Some(body.len()), None, headers.clone()), (until, updating, crate::cache::stale_if_error(&headers, &level.fastcgi_ignore_headers)), (Vec::new(), &r.headers), temp) {
+        if let Some(msg) = z.put((&*key, &*key), (status, ctype.clone(), fastcgi_fields(&headers).iter().map(|h| (h.0.to_string(), h.1.to_string())).collect(), body.clone()), (Some(body.len()), None, headers.clone()), (until, updating, crate::cache::stale_if_error(&headers, &level.fastcgi_ignore_headers)), (Vec::new(), &r.headers), temp) {
             log_at(level, r, "crit", &msg, "");
         }
     }
@@ -5202,9 +5210,21 @@ fn cache_zone<'a>(zone: Option<&'a crate::conf::CacheZone>, level: &Level, r: &R
     }
 }
 
-fn cache_look<'a>(zone: Option<&Arc<crate::cache::Zone>>, bypass: bool, main: &'a str, r: &Request) -> (Cow<'a, str>, Option<crate::cache::Found>, crate::cache::Looked) {
+fn any_set(templates: &[Template], r: &Request, sent: &Sent) -> bool {
+    templates.iter().any(|t| !matches!(t.render(r, sent).as_str(), "" | "0"))
+}
+
+fn proxy_no_cache(level: &Level, r: &Request, resp: &mut Response) -> bool {
+    if level.proxy_no_cache.is_empty() { return false }
+    use std::mem::take;
+    let sent = Sent { status: resp.status, upstream: take(&mut resp.upstream), upstream_addr: resp.upstream_addr.take(), upstream_status: resp.upstream_status.take(), upstream_time: resp.upstream_time.take(), upstream_bytes: resp.upstream_bytes.take(), proxy_host: resp.proxy_host.take(), ..Sent::default() };
+    let set = any_set(&level.proxy_no_cache, r, &sent);
+    (resp.upstream, resp.upstream_addr, resp.upstream_status, resp.upstream_time, resp.upstream_bytes, resp.proxy_host) = (sent.upstream, sent.upstream_addr, sent.upstream_status, sent.upstream_time, sent.upstream_bytes, sent.proxy_host);
+    set
+}
+
+fn cache_look<'a>(zone: Option<&Arc<crate::cache::Zone>>, main: &'a str, r: &Request) -> (Cow<'a, str>, Option<crate::cache::Found>, crate::cache::Looked) {
     match zone {
-        Some(z) if bypass => { let (key, looked) = z.resolved(main, &r.headers); (key, None, looked) }
         Some(z) => z.look(main, &r.headers),
         None => (Cow::Borrowed(""), None, crate::cache::Looked::default()),
     }
@@ -5458,9 +5478,8 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let mut sent = Sent { proxy_host: Some(host), ..Sent::default() };
     let host = sent.proxy_host.as_deref().unwrap_or_default();
     let main = if cache.is_some() { level.proxy_cache_key.as_ref().map_or_else(|| [if p.ssl { "https://" } else { "http://" }, host, uri.as_str()].concat(), |k| k.render(r, &sent)) } else { String::new() };
-    let any_set = |t: &[Template], sent: &Sent| t.iter().any(|t| !matches!(t.render(r, sent).as_str(), "" | "0"));
-    let bypass = cache.is_some() && any_set(&level.proxy_cache_bypass, &sent);
-    let (mut key, found, looked) = cache_look(cache.filter(|_| !bypass), false, &main, r);
+    let bypass = cache.is_some() && any_set(&level.proxy_cache_bypass, r, &sent);
+    let (mut key, found, looked) = cache_look(cache.filter(|_| !bypass), &main, r);
     let ignored = |name: &str| level.proxy_ignore_headers.iter().any(|i| i == name);
     let hit = |mut e: crate::cache::Found| {
         let status_line = e.line.as_ref().map(|l| Box::new(crate::vars::bytes(l).into_boxed_slice()));
@@ -5768,18 +5787,13 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     if let Some(rate) = accel("x-accel-limit-rate").and_then(|v| v.parse().ok()) { r.shared.limit_rate.set(rate); }
     if let Some(to) = accel("x-accel-redirect") { return accel_redirect(resp, to) }
     let untouched = cache.is_some() && !resp.headers.iter().any(|h| ["set-cookie", "location", "refresh"].iter().any(|n| h.0.eq_ignore_ascii_case(n)));
-    let early = untouched.then(|| {
-        std::mem::swap(&mut sent.proxy_host, &mut resp.proxy_host);
-        let set = any_set(&level.proxy_no_cache, &sent);
-        std::mem::swap(&mut sent.proxy_host, &mut resp.proxy_host);
-        set
-    });
+    let early = untouched.then(|| proxy_no_cache(level, r, &mut resp));
     let kept = cache.map(|_| if early == Some(true) { Unmasked::default() } else { (resp.ctype.as_deref().map(str::to_string), resp.headers.clone()) });
-    if up.sticky_cookie.is_some() || early.is_none() && !level.proxy_no_cache.is_empty() { sent.proxy_host.clone_from(&resp.proxy_host); }
+    if up.sticky_cookie.is_some() { sent.proxy_host.clone_from(&resp.proxy_host); }
     location_headers(r, level, &mut resp);
     if let (Some(c), Some(i)) = (&up.sticky_cookie, last) { resp.headers.insert(0, ("Set-Cookie".into(), crate::upstream::cookie_header(c, &crate::upstream::sticky_id(&up.peers[i]), |t| t.render(r, &sent), crate::clock::seconds()).into())) }
     resp.unconditional = cache.is_none() || scarce;
-    let no_cache = early.unwrap_or_else(|| any_set(&level.proxy_no_cache, &sent));
+    let no_cache = early.unwrap_or_else(|| cache.is_some() && proxy_no_cache(level, r, &mut resp));
     let discarded = if cache.is_some() { no_cache } else { level.proxy_store.is_none() };
     if discarded && !r.shared.updater && !level.proxy_force_ranges { return resp }
     if let Some(zone) = cache.filter(|_| bypass && !no_cache) {
@@ -9333,8 +9347,8 @@ pub(crate) mod tests {
         });
         let dir = std::env::temp_dir().join(format!("twinx-fastcgi-cache-uses-{}", std::process::id()));
         let text = format!("http {{ fastcgi_cache_path {} keys_zone=F:1m; server {{ fastcgi_cache_key $uri; fastcgi_cache F; fastcgi_cache_valid 1m; \
-            location /m {{ fastcgi_cache_min_uses 2; fastcgi_pass {addr}; }} location /b {{ fastcgi_cache_bypass $arg_b; fastcgi_pass {addr}; }} \
-            location /n {{ fastcgi_no_cache $arg_n; fastcgi_pass {addr}; }} }} }}", dir.display());
+            location /m {{ fastcgi_cache_min_uses 2; fastcgi_cache_bypass $arg_b; fastcgi_no_cache $arg_n; fastcgi_pass {addr}; }} location /b {{ fastcgi_cache_bypass $arg_b; fastcgi_pass {addr}; }} \
+            location /n {{ fastcgi_no_cache $arg_n; fastcgi_pass {addr}; }} location /u {{ fastcgi_no_cache $upstream_http_content_type; fastcgi_pass {addr}; }} }} }}", dir.display());
         let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         crate::spool::make_dirs(&config.temp_paths, None).unwrap();
         let s = &config.servers[0];
@@ -9352,6 +9366,14 @@ pub(crate) mod tests {
         exchanged(s, "/n");
         exchanged(s, "/n");
         assert_eq!(count(), 6);
+        exchanged(s, "/u");
+        exchanged(s, "/u");
+        assert_eq!(count(), 8);
+        exchanged(s, "/m2?b=1&n=1");
+        exchanged(s, "/m2");
+        exchanged(s, "/m2");
+        exchanged(s, "/m2");
+        assert_eq!(count(), 11);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -9365,13 +9387,14 @@ pub(crate) mod tests {
                 req.extend_from_slice(&chunk[..k]);
             }
             *n.lock().unwrap() += 1;
-            let more = if req.starts_with(b"GET /c") { "Set-Cookie: a=1; path=/x\r\n" } else if req.starts_with(b"GET /v") { "Vary: X-A\r\n" } else { "" };
+            let more = if req.starts_with(b"GET /c") { "Set-Cookie: a=1; path=/x\r\n" } else if req.starts_with(b"GET /v") { "Vary: X-A\r\n" } else if req.starts_with(b"GET /u?x") { "X-No: 1\r\n" } else { "" };
             s.write_all(format!("HTTP/1.0 200 OK\r\n{more}\r\n{i}\n").as_bytes()).unwrap();
         });
         let dir = log_path("proxy-bypass");
         let text = format!("events {{ }} http {{ proxy_cache_path {} keys_zone=B:1m; server {{ proxy_cache B; proxy_cache_key $uri; proxy_cache_valid 1m; \
             proxy_cache_bypass $arg_b; proxy_no_cache $arg_n $arg_m; add_header X-S $upstream_cache_status; \
             location / {{ proxy_pass http://{addr}; }} location /m {{ proxy_cache_min_uses 2; proxy_pass http://{addr}; }} \
+            location /u {{ proxy_no_cache $upstream_http_x_no; proxy_pass http://{addr}; }} \
             location /c {{ proxy_no_cache $1; proxy_cookie_path ~^/(x)$ /y; proxy_pass http://{addr}; }} }} }}", dir.display());
         let config = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         crate::spool::make_dirs(&config.temp_paths, None).unwrap();
@@ -9381,12 +9404,12 @@ pub(crate) mod tests {
             ("/a?b=1&n=0", "BYPASS", 3), ("/a", "HIT", 3), ("/a?b=0", "HIT", 3),
             ("/v", "MISS", 4), ("/v?b=1", "BYPASS", 5), ("/v", "HIT", 5),
             ("/m?b=1&n=1", "BYPASS", 6), ("/m", "MISS", 7), ("/m?b=1", "BYPASS", 8), ("/m", "HIT", 8),
-            ("/c", "MISS", 9), ("/c", "MISS", 10),
+            ("/c", "MISS", 9), ("/c", "MISS", 10), ("/u?x", "MISS", 11), ("/u", "MISS", 12), ("/u?x", "HIT", 12),
         ] {
             let got = exchanged(s, target);
             assert!(got.contains(&format!("\r\nX-S: {status}\r\n")) && got.ends_with(&format!("\r\n\r\n{body}\n")), "{target} {got}");
         }
-        assert_eq!(*told.told.lock().unwrap(), 11);
+        assert_eq!(*told.told.lock().unwrap(), 13);
         let _ = std::fs::remove_dir_all(dir);
     }
 
