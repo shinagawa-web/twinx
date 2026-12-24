@@ -235,7 +235,7 @@ pub(crate) static SHUTDOWN: tokio::sync::Notify = tokio::sync::Notify::const_new
 static HALTED: AtomicBool = AtomicBool::new(false);
 static HALT: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
-async fn halted() {
+pub(crate) async fn halted() {
     let mut halt = std::pin::pin!(HALT.notified());
     std::future::poll_fn(|cx| {
         if HALTED.load(Ordering::SeqCst) { return Poll::Ready(()) }
