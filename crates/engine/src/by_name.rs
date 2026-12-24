@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::OnceLock;
 
@@ -36,12 +36,20 @@ pub struct ByName {
 
 impl ByName {
     pub fn new<'a>(servers: impl Iterator<Item = (usize, &'a [ServerName])>) -> ByName {
-        let mut out = ByName::default();
+        let (mut out, mut taken) = (ByName::default(), HashSet::new());
         for (server, names) in servers {
-            for (i, name) in names.iter().enumerate() {
+            let mut names = names.iter().enumerate();
+            while let Some((i, name)) = names.next() {
                 let at = (server, i);
                 match name {
-                    ServerName::Exact(name) => { out.exact.entry(name.as_str().into()).or_insert(at); }
+                    ServerName::Exact(name) => if taken.insert(name.as_str()) { out.exact.insert(name.as_str().into(), at); },
+                    ServerName::Bare(name) => {
+                        if taken.insert(name) && !out.leading.names.contains_key(format!(".{name}").as_str()) {
+                            out.exact.insert(name.as_str().into(), at);
+                        } else {
+                            names.next();
+                        }
+                    }
                     ServerName::Leading(suffix) => out.leading.add(suffix, suffix.bytes().next(), at),
                     ServerName::Trailing(prefix) => out.trailing.add(prefix, prefix.bytes().last(), at),
                     ServerName::Regex(_) => out.regexes.push(at),
@@ -54,7 +62,7 @@ impl ByName {
     fn without_regexes(&self, host: &str) -> Option<At> {
         if let Some(&at) = self.exact.get(host) { return Some(at) }
         let (bytes, leading, trailing) = (host.as_bytes(), &self.leading, &self.trailing);
-        let suffixes = (host.len().saturating_sub(leading.longest).max(1)..host.len()).filter(|&i| leading.inner_ends.contains(&bytes[i]));
+        let suffixes = (host.len().saturating_sub(leading.longest)..host.len()).filter(|&i| leading.inner_ends.contains(&bytes[i]));
         if let Some(&at) = suffixes.filter_map(|i| host.get(i..)).find_map(|suffix| leading.names.get(suffix)) { return Some(at) }
         let prefixes = (1..host.len().min(trailing.longest + 1)).rev().filter(|&i| trailing.inner_ends.contains(&bytes[i - 1]));
         prefixes.filter_map(|i| host.get(..i)).find_map(|prefix| trailing.names.get(prefix)).copied()
@@ -127,11 +135,24 @@ mod tests {
 
     fn one_by_one(servers: &[Vec<ServerName>], host: &str) -> Option<At> {
         let all = || servers.iter().enumerate().flat_map(|(s, names)| names.iter().enumerate().map(move |(i, n)| ((s, i), n)));
-        let mut best: Option<(u8, Reverse<usize>, At)> = None;
+        let (mut kept, mut taken) = (Vec::new(), Vec::<String>::new());
         for (at, n) in all() {
+            let same = |suffix: &str| kept.iter().any(|(_, k)| matches!(k, ServerName::Leading(s) if s == suffix));
+            match n {
+                ServerName::Exact(name) if taken.contains(name) => continue,
+                ServerName::Bare(name) if taken.contains(name) => continue,
+                ServerName::Leading(suffix) if at.1 > 0 && matches!(&servers[at.0][at.1 - 1], ServerName::Bare(b) if suffix[1..] == *b) && !kept.last().is_some_and(|&(k, _)| k == (at.0, at.1 - 1)) => continue,
+                ServerName::Bare(name) => { taken.push(name.clone()); if same(&format!(".{name}")) { continue } }
+                ServerName::Exact(name) => taken.push(name.clone()),
+                _ => {}
+            }
+            kept.push((at, n));
+        }
+        let mut best: Option<(u8, Reverse<usize>, At)> = None;
+        for (at, n) in kept {
             let found = match n {
-                ServerName::Exact(name) => (name == host).then_some((0, 0)),
-                ServerName::Leading(suffix) => (host.len() > suffix.len() && host.ends_with(suffix.as_str())).then_some((1, suffix.len())),
+                ServerName::Exact(name) | ServerName::Bare(name) => (name == host).then_some((0, 0)),
+                ServerName::Leading(suffix) => host.ends_with(suffix.as_str()).then_some((1, suffix.len())),
                 ServerName::Trailing(prefix) => (host.len() > prefix.len() && host.starts_with(prefix.as_str())).then_some((2, prefix.len())),
                 ServerName::Regex(_) => None,
             };
@@ -172,6 +193,7 @@ mod tests {
         assert_eq!(found(Some(&format!("{dots}a.test"))), Some((7, "Leading(\".a.test\")".into(), 0)));
         assert_eq!(found(Some(&format!("w.{dots}"))), Some((7, "Trailing(\"w.\")".into(), 0)));
         assert_eq!(found(Some(&dots)).unwrap().2, 2);
-        assert_eq!((found(None), found(Some("")), found(Some(".a.test"))), (None, None, None));
+        assert_eq!((found(None), found(Some("")), found(Some(".test"))), (None, None, None));
+        assert_eq!(found(Some(".a.test")), Some((7, "Leading(\".a.test\")".into(), 0)));
     }
 }

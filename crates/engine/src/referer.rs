@@ -55,6 +55,7 @@ impl Referers {
         for n in names {
             match n {
                 ServerName::Regex(re) => self.name_regexes.push(re.clone()),
+                ServerName::Bare(name) if self.server_names => self.hosts.push((ServerName::Exact(name.clone()), None)),
                 n if self.server_names => self.hosts.push((n.clone(), None)),
                 _ => {}
             }

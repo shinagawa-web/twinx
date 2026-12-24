@@ -7,6 +7,7 @@ use crate::vars::{Names, add_captures};
 #[derive(Debug, Clone)]
 pub enum ServerName {
     Exact(String),
+    Bare(String),
     Leading(String),
     Trailing(String),
     Regex(Regex),
@@ -42,7 +43,7 @@ pub fn server_name(n: &str) -> Result<Vec<ServerName>, String> {
     Ok(match (lower.strip_prefix('*'), lower.strip_suffix('*'), lower.strip_prefix('.')) {
         (Some(suffix), _, _) => vec![ServerName::Leading(suffix.to_string())],
         (_, Some(prefix), _) => vec![ServerName::Trailing(prefix.to_string())],
-        (_, _, Some(name)) => vec![ServerName::Exact(name.to_string()), ServerName::Leading(lower.clone())],
+        (_, _, Some(name)) => vec![ServerName::Bare(name.to_string()), ServerName::Leading(lower.clone())],
         _ => vec![ServerName::Exact(lower)],
     })
 }
@@ -82,7 +83,7 @@ mod tests {
         assert_eq!(named("WWW.a"), "[Exact(\"www.a\")]");
         assert_eq!(named("*.A"), "[Leading(\".a\")]");
         assert_eq!(named("a.*"), "[Trailing(\"a.\")]");
-        assert_eq!(named(".a"), "[Exact(\"a\"), Leading(\".a\")]");
+        assert_eq!(named(".a"), "[Bare(\"a\"), Leading(\".a\")]");
         assert_eq!(server_name("a*").unwrap_err(), "invalid server name or wildcard \"a*\"");
         assert!(["a*b", "*.a.*", "a..b", "a*"].iter().all(|n| hash_declined(n)));
         assert!(!["*.a", ".a", "a.*", "a.b", ""].iter().any(|n| hash_declined(n)));
