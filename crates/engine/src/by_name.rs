@@ -135,7 +135,7 @@ mod tests {
 
     fn one_by_one(servers: &[Vec<ServerName>], host: &str) -> Option<At> {
         let all = || servers.iter().enumerate().flat_map(|(s, names)| names.iter().enumerate().map(move |(i, n)| ((s, i), n)));
-        let (mut kept, mut taken) = (Vec::new(), Vec::<String>::new());
+        let (mut kept, mut taken) = (Vec::<(At, &ServerName)>::new(), Vec::<String>::new());
         for (at, n) in all() {
             let same = |suffix: &str| kept.iter().any(|(_, k)| matches!(k, ServerName::Leading(s) if s == suffix));
             match n {
