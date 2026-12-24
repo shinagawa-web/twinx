@@ -1042,7 +1042,9 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
         if !Arc::ptr_eq(&r.server_name, &server.name) { r.server_name = server.name.clone(); }
         let found = located(server, &r, &r.uri);
         let level = found.1;
-        let framing = parsed.and_then(|()| framing(&r)).and_then(|n| if n.unwrap_or(0) > level.max_body { Err(413) } else { Ok(n) });
+        let framing = parsed.and_then(|()| framing(&r));
+        if framing.is_ok() { realip(&server.level, &r); }
+        let framing = framing.and_then(|n| if n.unwrap_or(0) > level.max_body { Err(413) } else { Ok(n) });
         let expect = header(&r, "expect").is_some_and(|e| e.eq_ignore_ascii_case("100-continue"));
         if framing.is_ok() && expect && http11(&r.line) { write_all(&mut stream, b"HTTP/1.1 100 Continue\r\n\r\n", send_timeout(level)).await; }
         let reading = if !(reads_body(level, &server.level.script) || r.method == "PUT" && level.dav_methods & 1 != 0) { Reading::Discarded } else if !mirrored(level) && (level.proxy.is_some() && (level.grpc || streams_body(level, (level.scgi || level.uwsgi) && matches!(framing, Ok(None)))) || level.fastcgi.is_some() && !level.fastcgi_request_buffering) { Reading::Unbuffered } else { Reading::Buffered };
@@ -2072,25 +2074,22 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
         };
         *r.shared.files.borrow_mut() = Some(files);
     }
-    let before = r.peer.get();
-    if !level.unguarded || r.shared.realip.get().is_some() { realip(level, r); }
     let mut to = Cow::Borrowed(r);
     let mut s = Script::new(level, false);
     let scripted = !level.script.is_empty();
     let stop = if scripted { script(&mut to, &level.script, &mut s) } else { Stop::No };
     let (level, moved) = (s.level, s.moved);
     if scripted { uninitialized_warn(r, server, level); }
-    if s.proxied && level.proxy.is_none() { log_at(level, r, "alert", "no upstream configuration", ""); r.peer.set(before); return (Box::new(special(500)), level, None); }
+    if s.proxied && level.proxy.is_none() { log_at(level, r, "alert", "no upstream configuration", ""); return (Box::new(special(500)), level, None); }
     if let Some(resp) = ended(&to, level, stop) { return (resp, level, owned(to)); }
     if s.changed {
-        r.peer.set(before);
         let mut to = to.into_owned();
-        to.peer.set(before);
         let to_named = to.target.starts_with('@');
         let internal = Some(Box::new((std::mem::take(&mut to.target), Some(std::mem::take(&mut to.uri)))));
         return (Box::new(Response { internal, rewritten: true, ..Response::default() }), level, (!to_named).then_some(to));
     }
     if !level.unguarded {
+        realip(level, &to);
         if let Some(resp) = limit_req(level, &to, client.as_deref()).await.or_else(|| limit_conn(level, &to)) { return (resp, level, owned(to)); }
         let denied = access(server, level, &mut to).await;
         if let Some(resp) = denied {
@@ -2144,11 +2143,8 @@ fn limit_conn(level: &Level, r: &Request) -> Option<Box<Response>> {
 
 async fn preaccess(server: &Server, (_, level, auto): Found<'_>, r: &Request, client: &Stream) -> bool {
     if auto || level.limit_req.is_empty() || level.internal && !r.internal() || !level.script.is_empty() || !server.level.script.is_empty() { return false }
-    let before = r.peer.get();
     realip(level, r);
-    let limited = limit_req(level, r, Some(client)).await;
-    r.peer.set(before);
-    let Some(resp) = limited else { return false };
+    let Some(resp) = limit_req(level, r, Some(client)).await else { return false };
     *r.shared.limited.borrow_mut() = Some(resp);
     true
 }
@@ -3644,7 +3640,6 @@ fn add_headers(level: &Level, r: &Request, resp: &mut Response, added: bool, rep
 
 async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Result<(), u16>, found: Found<'_>, local: SocketAddr, ahead: &[u8]) -> Option<Duration> {
     let mut redirected: Option<Box<Request>> = None;
-    let connected = r.peer.get();
     let (mut resp, mut level, mut last) = answer(server, r, parsed, found, Some(&mut *stream)).await;
     if precondition_fails(r, &resp) { *resp = special(412); }
     let mut pages = 0;
@@ -3656,12 +3651,11 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         let auth = |h: &&Field| resp.proxied && resp.status == 401 && h.0.eq_ignore_ascii_case("www-authenticate");
         let kept: Vec<_> = resp.headers.iter().filter(|h| auth(h) || !resp.proxied && h.0.eq_ignore_ascii_case("location")).cloned().collect();
         if !resp.generated { resp.upstream_bytes.iter_mut().filter_map(|b| b.last_mut()).for_each(|b| b[0] = 0); }
-        let known = from.peer.replace(connected);
+        if let Some(known) = from.shared.realip.get() { from.peer.set(known.1); }
         let url = ep.url.render(from, &Sent::default());
         let named = server.locations.iter().find(|l| matches!(l.kind, Match::Named) && l.path == url);
         let target = error_page_target(ep, &url, named.is_some());
         if let ErrorPageTarget::Failed | ErrorPageTarget::Redirect(_) = target {
-            from.peer.set(known);
             let page = if let ErrorPageTarget::Redirect(status) = target { redirect(status, url) } else { special(500) };
             *resp = Response { upstream_addr: resp.upstream_addr.take(), upstream_status: resp.upstream_status.take(), upstream_time: resp.upstream_time.take(), upstream_bytes: resp.upstream_bytes.take(), ..page };
             break;
@@ -3669,7 +3663,6 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         pages += 1;
         if !error_page_allowed(pages) {
             error_log(level, from, &format!("rewrite or internal redirection cycle while internally redirecting to \"{url}\""));
-            from.peer.set(known);
             *resp = special(500);
             break;
         }
@@ -4634,7 +4627,6 @@ fn browser(ua: &str) -> (bool, bool) {
 }
 
 async fn answer<'a, 'r>(server: &'a Server, r: &'r Request, parsed: Result<(), u16>, found: Found<'a>, mut client: Option<&mut Stream>) -> (Box<Response>, &'a Level, Option<Box<Request>>) {
-    realip(&server.level, r);
     let mut to = Cow::Borrowed(r);
     let rewrite = !server.level.script.is_empty() && !(server.named && server.locations.iter().any(|l| matches!(l.kind, Match::Named) && std::ptr::eq(&l.level, found.1)));
     let (mut resp, mut level, moved) = match parsed {
@@ -6741,12 +6733,13 @@ pub(crate) mod tests {
     #[test]
     fn realip_sets_the_address_where_a_request_is_answered() {
         let text = "events { } http { server { real_ip_header X-Real-IP; location / { set_real_ip_from 127.0.0.1; return 200 \"$remote_addr $realip_remote_addr\"; }
+            location /d { set_real_ip_from 127.0.0.1; deny all; error_page 403 =200 /p?$remote_addr; }
             location /e { set_real_ip_from 127.0.0.1; error_page 404 =200 /p?$remote_addr; return 404; } location /p { return 200 \"$args $remote_addr $realip_remote_addr\"; }
             location /r { set_real_ip_from 127.0.0.1; rewrite ^ /p?r last; } } }";
         let config = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         let asked = |target: &str| request(&format!("GET {target} HTTP/1.0\nX-Real-IP: 192.0.2.1\n\n")).1;
-        for (target, body) in [("/", "192.0.2.1 127.0.0.1"), ("/e", "127.0.0.1 192.0.2.1 127.0.0.1"), ("/r", "r 192.0.2.1 127.0.0.1"), ("/p?x", "x 127.0.0.1 127.0.0.1")] {
+        for (target, body) in [("/", "127.0.0.1 127.0.0.1"), ("/d", "192.0.2.1 192.0.2.1 127.0.0.1"), ("/e", "127.0.0.1 127.0.0.1 127.0.0.1"), ("/r", "r 127.0.0.1 127.0.0.1"), ("/p?x", "x 127.0.0.1 127.0.0.1")] {
             let got = block_on(async {
                 let (mut stream, mut out) = pair().await;
                 let r = asked(target);
@@ -6760,10 +6753,10 @@ pub(crate) mod tests {
         }
         let r = asked("/r");
         let kept = block_on(answer(s, &r, Ok(()), location(s, &r.uri), None)).2.unwrap();
-        assert_eq!((kept.uri.as_str(), kept.target.as_str(), kept.request_uri(), kept.peer.get().to_string()), ("/p", "/p?r", "/r", "192.0.2.1:0".into()));
+        assert_eq!((kept.uri.as_str(), kept.target.as_str(), kept.request_uri(), kept.peer.get().to_string()), ("/p", "/p?r", "/r", "127.0.0.1:1".into()));
         let r = asked("/r");
         assert!(block_on(respond(s, &r, Ok(()), location(s, &r.uri), None)).0.internal.is_some());
-        assert_eq!((r.peer.get().to_string(), r.shared.realip.get().map(|a| a.1.to_string())), ("127.0.0.1:1".into(), Some("192.0.2.1:0".into())));
+        assert_eq!((r.peer.get().to_string(), r.shared.realip.get()), ("127.0.0.1:1".into(), None));
     }
 
     #[test]

@@ -82,9 +82,9 @@ http {
         location /if {
             set_real_ip_from 127.0.0.1;
             if ($remote_addr = 192.0.2.1) {
-                return 200 "- taken";
+                return 200 "taken";
             }
-            try_files /none /page?from=$remote_addr;
+            return 200 "not taken";
         }
 
         location /page { return 200 "$arg_from $remote_addr $realip_remote_addr"; }
@@ -116,7 +116,7 @@ is(body(8081, '/return'), $none, 'location, return before realip');
 is(body(8081, '/text'), '- 127.0.0.1 127.0.0.1', 'location, text before realip');
 is(body(8081, '/rewrite'), 'rewrite 127.0.0.1 127.0.0.1',
 	'location, rewrite before realip');
-is(body(8081, '/if'), $both, 'location, if before realip');
+is(body(8081, '/if'), 'not taken', 'location, if before realip');
 
 sub get {
 	my ($port, $uri, $headers, $method, $body) = @_;
