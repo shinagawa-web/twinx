@@ -193,6 +193,21 @@ nginx (`ngx_quic_parse_frame`) skips a run of padding in one loop. Upstream
 0.11.19 returned a frame for every zero byte, and with a client that pads its
 packets this took a third of the CPU of a request.
 
+## Change 10: a first packet that closes the connection starts the close timer (#2707)
+
+`src/connection/mod.rs`, `Connection::handle_first_packet`: when the first
+packet left the connection closed or draining, the timers are stopped and the
+close timer is set, as `handle_packet` does for every later packet. No place
+carries a comment.
+
+### Why
+
+Upstream only sets the state to `Draining`. Such a connection has no close
+timer, so it stays until its idle timeout, which is the server's own because
+the client's was never read. After a reload a new worker gets such packets: the
+CONNECTION_CLOSE of a client whose first packets went to the old worker. They
+then held that worker for up to 75 s at the next reload.
+
 ## Tests in ci
 
 ci's unit job runs `cargo test` for twinx only; the tests under `src/tests/`
@@ -209,6 +224,8 @@ memory and cover the patches instead:
 - `an_acknowledgement_due_by_count_goes_with_the_answer` (change 7)
 - `a_stream_holds_no_more_unacknowledged_than_the_stream_buffer_size` (change 8)
 - `frames_before_between_and_after_runs_of_padding_are_all_read` (change 9)
+- `a_connection_whose_first_packet_closes_it_ends_after_three_probe_timeouts`
+  (change 10)
 
 A patch that adds a test here adds its twin under twinx's `src/` and names it
 in this list; `harness/test_ci.py` checks that every name listed exists.
@@ -235,6 +252,7 @@ in this list; `harness/test_ci.py` checks that every name listed exists.
    (`git show` the patch commit of #1503) and the ACK change (`git show` the
    patch commit of #2438) and the limit for a stream (`git show` the patch
    commit of #2492) and the padding change (`git show` the patch commit of
-   #2438 that changes `src/frame.rs`), each in its own commit,
+   #2438 that changes `src/frame.rs`) and the close timer of a first packet
+   (`git show` the patch commit of #2707), each in its own commit,
    then update this file's version and checksum. `diff -r` against the
    unpacked crate must show only these changes and this file.

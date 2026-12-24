@@ -1796,6 +1796,24 @@ mod tests {
         assert_eq!((at - now).as_secs(), 30);
     }
 
+    #[test]
+    fn a_connection_whose_first_packet_closes_it_ends_after_three_probe_timeouts() {
+        let (mut client, mut server, now) = quic_peers(None);
+        let conn = &mut client.conn.as_mut().unwrap().1;
+        while conn.poll_transmit(now, 1, &mut Vec::new()).is_some() {}
+        conn.close(now, 0u32.into(), Vec::new().into());
+        assert!(quic_send(&mut client, &mut server, now));
+        quic_receive(&mut server, &mut client, now);
+        let mut at = now;
+        while !server.conn.as_ref().unwrap().1.is_drained() {
+            quic_send(&mut server, &mut client, at);
+            let conn = &mut server.conn.as_mut().unwrap().1;
+            at = conn.poll_timeout().unwrap();
+            conn.handle_timeout(at);
+        }
+        assert!((at - now).as_secs() < 4, "{:?}", at - now);
+    }
+
     fn hello(name: Option<&str>) -> Vec<u8> {
         let mut ext = Vec::new();
         if let Some(name) = name {
