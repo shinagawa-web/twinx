@@ -16,7 +16,7 @@ select STDOUT; $| = 1;
 use Digest::MD5 qw/ md5_hex /;
 use POSIX qw/ WNOHANG /;
 
-my $t = Test::Nginx->new()->has(qw/http proxy cache/)->plan(44);
+my $t = Test::Nginx->new()->has(qw/http proxy cache/)->plan(45);
 
 $t->run_daemon(\&http_daemon, port(8081));
 $t->waitforsocket('127.0.0.1:' . port(8081));
@@ -163,6 +163,7 @@ my @paths = (
 	'inactive' => '%%TESTDIR%%/c keys_zone=A:1m inactive=x',
 	'max_size' => '%%TESTDIR%%/c keys_zone=A:1m max_size=x',
 	'unknown parameter' => '%%TESTDIR%%/c keys_zone=A:1m nosuch=1',
+	'path in a directory that is not there' => '%%TESTDIR%%/no/c keys_zone=A:1m',
 	'one zone twice' => '%%TESTDIR%%/c keys_zone=A:1m; '
 		. 'proxy_cache_path %%TESTDIR%%/e keys_zone=A:1m',
 	'one path twice' => '%%TESTDIR%%/c keys_zone=A:1m; '

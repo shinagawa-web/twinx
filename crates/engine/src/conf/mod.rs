@@ -1102,7 +1102,7 @@ pub fn fill(main: &[Directive], written: &[Directive], prefix: &Path, b: &mut Bu
     }
     if b.analysis && !b.host.asks_system() { listening.retain(|s| !matches!(s, Socket::Inet(SocketAddr::V4(a)) if a.ip().octets()[0] == 0 && !a.ip().is_unspecified())) }
     if config.connections < listening.len() as u64 + 1 { return Err(format!("{} worker_connections are not enough for {} listening sockets", config.connections, listening.len())); }
-    config.temp_paths = std::mem::take(&mut b.temp_paths).into_iter().filter(|t| t.1.is_some()).map(|t| t.0).collect();
+    config.temp_paths = std::mem::take(&mut b.temp_paths).into_iter().map(|t| t.0).collect();
     if let Some((false, masks)) = &config.cpu_affinity && masks.len() != 1 && masks.len() != config.workers && !unknown_workers {
         config.warnings.push("the number of \"worker_processes\" is not equal to the number of \"worker_cpu_affinity\" masks, using last mask for remaining worker processes".into());
     }
