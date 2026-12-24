@@ -64,6 +64,13 @@ pub(crate) fn whole(buf: &[u8]) -> Option<Record> {
     (buf.len() >= total).then_some((buf[1], 8..8 + len, total))
 }
 
+pub type Sizes = (usize, usize);
+
+pub fn stdout(buf: &[u8]) -> Option<Sizes> {
+    let [_, STDOUT, _, _, high, low, pad, _, ..] = *buf else { return None };
+    Some((usize::from(u16::from_be_bytes([high, low])), usize::from(pad)))
+}
+
 pub type Head = (Lines, usize, u16);
 
 pub fn head(out: &[u8]) -> Result<Option<Head>, String> {
@@ -119,8 +126,9 @@ impl std::fmt::Debug for Stdout {
 }
 
 impl Stdout {
-    pub fn new(conn: Conn, buf: Vec<u8>, wait: Duration, (home, stderr): (Home, Log), buffers: Option<(usize, usize)>, (came, before): (Arc<AtomicU64>, usize)) -> Stdout {
-        Stdout(Some(Box::new(Reading { conn: Some(conn), buf, at: 0, left: 0, pad: 0, skip: 0, done: false, over: None, wait, sleep: None, home, stderr, buffers, came, before })))
+    pub fn new(conn: Conn, (buf, (left, pad)): (Vec<u8>, Sizes), wait: Duration, (home, stderr): (Home, Log), buffers: Option<(usize, usize)>, (came, before): (Arc<AtomicU64>, usize)) -> Stdout {
+        let (pad, skip) = if left > 0 { (pad, 0) } else { (0, pad) };
+        Stdout(Some(Box::new(Reading { conn: Some(conn), buf, at: 0, left, pad, skip, done: false, over: None, wait, sleep: None, home, stderr, buffers, came, before })))
     }
 
     pub fn poll_read(&mut self, cx: &mut Context, out: &mut ReadBuf) -> Poll<std::io::Result<()>> {
@@ -153,10 +161,9 @@ impl Reading {
             if self.left > 0 { return Step::Stdout }
             let held = &self.buf[self.at..];
             let record = match next(held) { Ok(record) => record, Err(why) => return Step::Invalid(why) };
-            if let [_, STDOUT, _, _, high, low, pad, _, ..] = *held {
-                let len = usize::from(u16::from_be_bytes([high, low]));
+            if let Some((len, pad)) = stdout(held) {
                 self.at += 8;
-                if self.done || len == 0 { self.skip = len + usize::from(pad); } else { (self.left, self.pad) = (len, usize::from(pad)); }
+                if self.done || len == 0 { self.skip = len + pad; } else { (self.left, self.pad) = (len, pad); }
                 self.done |= len == 0 && self.buffers.is_some() && self.home.is_none();
                 continue
             }
@@ -347,10 +354,10 @@ mod tests {
 
     type Said = Arc<std::sync::Mutex<Vec<String>>>;
 
-    fn stdout(from: tokio::io::DuplexStream, buf: &[u8], buffers: Option<(usize, usize)>, home: Home) -> (Stream, Said) {
+    fn reading(from: tokio::io::DuplexStream, buf: &[u8], buffers: Option<(usize, usize)>, home: Home) -> (Stream, Said) {
         let (said, came) = (Said::default(), Arc::new(AtomicU64::new(buf.len() as u64)));
         let log = { let said = said.clone(); Box::new(move |s: &[u8]| said.lock().unwrap().push(String::from_utf8_lossy(s).into_owned())) };
-        (Stream::Fastcgi(Stdout::new(Conn::new(Stream::Pipe(from.into()), Instant::now()), buf.to_vec(), Duration::from_millis(50), (home, Some(log)), buffers, (came, 0))), said)
+        (Stream::Fastcgi(Stdout::new(Conn::new(Stream::Pipe(from.into()), Instant::now()), (buf.to_vec(), (0, 0)), Duration::from_millis(50), (home, Some(log)), buffers, (came, 0))), said)
     }
 
     async fn all(s: &mut Stream, max: usize) -> (Vec<u8>, Option<std::io::Error>) {
@@ -371,7 +378,7 @@ mod tests {
             for at in 0..sent.len() {
                 let (mut upstream, from) = tokio::io::duplex(1024);
                 let (first, rest) = sent[at / 2..].split_at(at - at / 2);
-                let (mut s, said) = stdout(from, &sent[..at / 2], Some((4096, 4096)), None);
+                let (mut s, said) = reading(from, &sent[..at / 2], Some((4096, 4096)), None);
                 let send = async { for part in [first, rest] { tokio::io::AsyncWriteExt::write_all(&mut upstream, part).await.unwrap(); tokio::task::yield_now().await; } };
                 let ((got, error), ()) = tokio::join!(all(&mut s, 2), send);
                 assert_eq!((got.as_slice(), error.is_none()), (&b"abcde"[..], true), "{at}");
@@ -389,7 +396,7 @@ mod tests {
         crate::stream::block_on(async {
             for (pipe, max) in [(1 << 20, 65536), (5000, 65536), (30_000, 9000), (1 << 20, 100)] {
                 let (mut upstream, from) = tokio::io::duplex(pipe);
-                let (mut s, _) = stdout(from, &[], None, None);
+                let (mut s, _) = reading(from, &[], None, None);
                 let ((got, error), sent) = tokio::join!(all(&mut s, max), tokio::io::AsyncWriteExt::write_all(&mut upstream, &sent));
                 assert!(got == body && error.is_none() && sent.is_ok(), "{pipe} {max}");
             }
@@ -410,7 +417,7 @@ mod tests {
                 let (mut upstream, from) = tokio::io::duplex(1024);
                 tokio::io::AsyncWriteExt::write_all(&mut upstream, &sent).await.unwrap();
                 let open = (!closed).then_some(upstream);
-                let (got, error) = all(&mut stdout(from, &[], buffers, None).0, 100).await;
+                let (got, error) = all(&mut reading(from, &[], buffers, None).0, 100).await;
                 assert_eq!((got.as_slice(), error.map(|e| e.kind())), (&b"ab"[..], want));
                 drop(open);
             }
@@ -422,7 +429,7 @@ mod tests {
         crate::stream::block_on(async {
             for late in [false, true] {
                 let (mut upstream, from) = tokio::io::duplex(1024);
-                let (mut s, said) = stdout(from, &records(&[(STDOUT, b"ab")]), None, None);
+                let (mut s, said) = reading(from, &records(&[(STDOUT, b"ab")]), None, None);
                 assert_eq!(read_more(&mut s, &mut Vec::new(), 2).await.unwrap(), 2);
                 let rest = records(&[(STDERR, b"e"), (END_REQUEST, &[0; 8])]);
                 if late { drop(s); tokio::io::AsyncWriteExt::write_all(&mut upstream, &rest).await.unwrap(); tokio::time::sleep(Duration::from_millis(5)).await; }

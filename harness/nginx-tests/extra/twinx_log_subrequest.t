@@ -14,7 +14,7 @@ select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
 my $t = Test::Nginx->new()->has(qw/http addition auth_request map mirror proxy ssi/)
-	->plan(12);
+	->plan(14);
 
 $t->write_file_expand('nginx.conf', <<'END');
 
@@ -76,6 +76,14 @@ http {
             access_log off;
             auth_request /up/auth;
         }
+        location /n/ {
+            access_log off;
+            mirror /stored/mirror;
+        }
+        location /v/ {
+            access_log off;
+            auth_request /stored/auth;
+        }
         location /s/ {
             access_log off;
             ssi on;
@@ -89,6 +97,12 @@ http {
             access_log %%TESTDIR%%/up.log up if=$answered;
             proxy_pass http://127.0.0.1:8081;
         }
+        location /stored/ {
+            log_subrequest on;
+            access_log %%TESTDIR%%/up.log up if=$answered;
+            proxy_store %%TESTDIR%%$uri;
+            proxy_pass http://127.0.0.1:8081;
+        }
     }
 }
 
@@ -96,7 +110,7 @@ END
 
 my $d = $t->testdir();
 
-for my $n (qw/ a b c m u p /) {
+for my $n (qw/ a b c m n p u v /) {
 	mkdir "$d/$n";
 	$t->write_file("$n/x.html", $n);
 }
@@ -119,7 +133,8 @@ like(http_get('/c/x.html'), qr/^HTTP\/1\.1 200 .*c$/s,
 like(http_head('/a/x.html'), qr/^HTTP\/1\.1 200 /, 'HEAD, let through');
 
 like(http_get('/m/x.html') . http_get('/u/x.html') . http_get('/s/x.html')
-	. http_get('/p/x.html'), qr/\x0d\x0am.*\x0d\x0au.*xbodybody.*\x0d\x0a.*pbody/s,
+	. http_get('/p/x.html') . http_get('/n/x.html') . http_get('/v/x.html'),
+	qr/\x0d\x0am.*\x0d\x0au.*xbodybody.*\x0d\x0a.*pbody.*\x0d\x0an.*\x0d\x0av/s,
 	'subrequests passed to an upstream');
 
 $t->stop();
@@ -139,12 +154,16 @@ my $log = $t->read_file('up.log');
 my ($addr, $length) = ('127.0.0.1:' . port(8081), length($answer));
 my $time = qr/\d+\.\d{3}/;
 
-for my $n (qw/ mirror auth ssi set addition /) {
-	like($log, qr!^/up/$n 200 200 $addr 4 $length [1-9]\d* $time $time $time text/x-up$!m,
-		"upstream variables of a subrequest, $n");
+for (
+	['/up/mirror', 0], ['/up/auth', 0], ['/up/ssi', 4], ['/up/set', 4],
+	['/up/addition', 4], ['/stored/mirror', 4], ['/stored/auth', 4]
+) {
+	my ($uri, $n) = @$_;
+	like($log, qr!^$uri 200 200 $addr $n $length [1-9]\d* $time $time $time text/x-up$!m,
+		"upstream variables of a subrequest, $uri");
 }
 
-is(scalar(split(/\n/, $log)), 5, 'one line for each subrequest');
+is(scalar(split(/\n/, $log)), 7, 'one line for each subrequest');
 
 sub http_daemon {
 	my ($port, $answer) = @_;
