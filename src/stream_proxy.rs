@@ -802,24 +802,34 @@ impl Servers {
 
 #[cfg(test)]
 pub async fn serve(server: Arc<Server>, client: TcpStream, addrs: (SocketAddr, SocketAddr, SocketAddr)) {
-    serve_with(Arc::new(Named::new((vec![server], 0))), None, client, addrs).await
+    serve_with(Arc::new(Named::new((vec![server], 0))), None, client, addrs, crate::http::Busy::new()).await
 }
 
-pub async fn serve_in(config: Arc<crate::conf::Config>, client: TcpStream, addrs: (SocketAddr, SocketAddr, SocketAddr)) {
-    let Some(on) = config.stream.on(&addrs.0).cloned() else { return };
-    serve_with(on, Some(config), client, addrs).await
+pub fn serve_in(config: Arc<crate::conf::Config>, client: TcpStream, addrs: (SocketAddr, SocketAddr, SocketAddr)) -> impl Future<Output = ()> {
+    let busy = crate::http::Busy::new();
+    async move {
+        let Some(on) = config.stream.on(&addrs.0).cloned() else { return };
+        serve_with(on, Some(config), client, addrs, busy).await
+    }
 }
 
-async fn serve_with(on: Arc<Named>, config: Option<Arc<crate::conf::Config>>, client: TcpStream, (addr, peer, local): (SocketAddr, SocketAddr, SocketAddr)) {
+async fn serve_with(on: Arc<Named>, config: Option<Arc<crate::conf::Config>>, client: TcpStream, (addr, peer, local): (SocketAddr, SocketAddr, SocketAddr), busy: crate::http::Busy) {
     let first = on.default();
     let mut session = Session::new(&first.maps, (addr, peer, local), false);
     *session.owner.borrow_mut() = Some(first.clone());
     session.error(&first.error_log, INFO, &format!("client {} connected to {}", crate::unix::show(&peer), crate::unix::show(&addr)), false);
     let mut server = first.clone();
-    let (mut client, end) = session_with(&on, config.as_deref(), &mut server, client, addr, &mut session).await;
+    let (mut client, end) = tokio::select! {
+        biased;
+        ended = session_with(&on, config.as_deref(), &mut server, client, addr, &mut session) => ended,
+        () = crate::http::halted() => {
+            session.error(&server.error_log, INFO, "shutdown timeout", true);
+            (None, End::Done)
+        }
+    };
     if let End::Pass(to) = end && let (Some(stream), Some(config)) = (client.take(), config) {
         let number = session.number;
-        drop(session);
+        drop((session, busy));
         Box::pin(crate::http::handed(config, stream, to, (local, peer, number))).await;
         return
     }
@@ -1093,25 +1103,32 @@ async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: 
     let upstream_ended = match &mut up {
         Up::Tcp(s) => {
             if !first.is_empty() && s.write_all(&first).await.is_err() { return (Some(client), End::Up(up)) }
-            pipe(&mut client, s, server.timeout, rates, traffic, (server.half_close, server.buffer)).await
+            until_halted(pipe(&mut client, s, server.timeout, rates, traffic, (server.half_close, server.buffer))).await
         }
         Up::Unix(s) => {
             if !first.is_empty() && s.write_all(&first).await.is_err() { return (Some(client), End::Up(up)) }
-            pipe(&mut client, s, server.timeout, rates, traffic, (server.half_close, server.buffer)).await
+            until_halted(pipe(&mut client, s, server.timeout, rates, traffic, (server.half_close, server.buffer))).await
         }
         Up::Tls(s) => {
             if !first.is_empty() && (s.write_all(&first).await.is_err() || s.flush().await.is_err()) { return (Some(client), End::Up(up)) }
-            pipe(&mut client, &mut **s, server.timeout, rates, traffic, (server.half_close, server.buffer)).await
+            until_halted(pipe(&mut client, &mut **s, server.timeout, rates, traffic, (server.half_close, server.buffer))).await
         }
         Up::Udp(_) => return (Some(client), End::Up(up)),
     };
     let t = traffic;
-    let text = format!("{} disconnected, bytes from/to client:{}/{}, bytes from/to upstream:{}/{}", if upstream_ended { "upstream" } else { "client" }, t.received.get(), t.sent.get(), t.upstream_received.get(), t.upstream_sent.get());
-    session.error(&server.error_log, INFO, &text, false);
+    let ended = |upstream| format!("{} disconnected, bytes from/to client:{}/{}, bytes from/to upstream:{}/{}", if upstream { "upstream" } else { "client" }, t.received.get(), t.sent.get(), t.upstream_received.get(), t.upstream_sent.get());
+    match upstream_ended {
+        Some(upstream) => session.error(&server.error_log, INFO, &ended(upstream), false),
+        None => session.error(&server.error_log, INFO, "shutdown timeout", true),
+    }
     let mut u = session.upstream.borrow_mut();
     u.first_byte = traffic.first_byte.get().map(|t| t - started);
     u.session = Some(started.elapsed());
     (Some(client), End::Up(up))
+}
+
+async fn until_halted(piping: impl Future<Output = bool>) -> Option<bool> {
+    tokio::select! { biased; upstream = piping => Some(upstream), () = crate::http::halted() => None }
 }
 
 pub fn resolving(config: &crate::conf::Config) -> Vec<tokio::task::JoinHandle<()>> {
