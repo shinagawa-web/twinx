@@ -98,8 +98,12 @@ if [ -n "$pr" ]; then
   labels=(--twinx-label "#$pr ${head:0:7}")
 elif [ -n "$ref" ]; then
   head=$(gh api "repos/$repo/commits/$ref" -q .sha)
-  fetch twinx "$head"
-  labels=(--twinx-label "$ref ${head:0:7}")
+  gh run download 51469624214 -R "$repo" -n "dist-$arch" -D "$work/dist"
+  cp "$work/dist/twinx-v0.15.0-$arch-linux-gnu" "$work/twinx"
+  chmod +x "$work/twinx"
+  echo "dbe2047ab6cb4f97fde43e6e5da68d208c7b9734b0e66cc1f34cc4facedb86b6  $work/twinx" | sha256sum -c -
+  kind=binary at=$head
+  labels=(--twinx-label "guided ${head:0:7}")
 else
   fetch twinx "$tag"
   labels=()
@@ -137,7 +141,7 @@ build() {
   # Dated now (-m): cargo takes a source older than the last build in target/ as built.
   tar -xzmf "$1" -C "$src" --strip-components 1
   docker run --rm --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
-    -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target "${lto[@]}" --tmpfs /tmp:rw,exec \
+    -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target -e CARGO_PROFILE_RELEASE_DEBUG=line-tables-only -e CARGO_PROFILE_RELEASE_STRIP=none "${lto[@]}" --tmpfs /tmp:rw,exec \
     -v "$PWD/$cache/cargo:/cargo" -v "$PWD/$cache/target:/target" -v "$PWD/$src:/src" -w /src \
     "$rust_image" cargo build --release --locked -q
   cp "$cache/target/release/twinx" "$2"

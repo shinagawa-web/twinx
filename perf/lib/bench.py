@@ -30,6 +30,7 @@ import shutil
 import signal
 import socket
 import statistics
+import struct
 import subprocess
 import threading
 import time
@@ -1001,6 +1002,50 @@ def main():
         open(path, "w").write(f"# {q['name']}\n" + (report.stdout if report.returncode == 0 and report.stdout.strip()
                                                      else f"perf record: {recorded}\nperf report: {report.stderr}"))
 
+    def lines(q, name, reference, n):
+        os.makedirs(profiles, exist_ok=True)
+        for kind, options in (("flat", ["-F", "4000", "-e", "cycles:u,cycles:k,instructions:u"]),
+                              ("stacks", ["-F", "2000", "-e", "cycles:u", "--call-graph", "dwarf,8192"])):
+            prepare(q, [name], reference)
+            s = servers[name]
+            load(s.port, q, warmup, load_cpu)
+            base = f"{profiles}/{name}-{kind}-{n}"
+            for pid in s.pids():
+                shutil.copyfile(f"/proc/{pid}/maps", f"{base}-maps-{pid}")
+            data = f"{WORK}/lines.data"
+            record = subprocess.Popen(["perf", "record", "-N", "-m", "16M", *options, "-o", data,
+                                       "-p", ",".join(str(p) for p in s.pids())],
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            time.sleep(0.5)
+            r = load(s.port, q, 10, load_cpu)
+            record.send_signal(signal.SIGINT)
+            r["perf"] = record.communicate()[1]
+            stop(name)
+            json.dump(r, open(f"{base}-load.json", "w"), indent=1)
+            fields = "comm,pid,event,period,ip,sym,dso" + (",uregs" if kind == "stacks" else "")
+            subprocess.run(f"perf script -i {data} --no-inline -F {fields} 2>{base}.err | gzip -1 > {base}.gz",
+                           shell=True, timeout=300)
+            os.remove(data)
+
+    def datagrams(q, name):
+        out = f"{WORK}/io-{name}"
+        open(out, "wb").write(bytes(16384))
+        prefix = f"{WORK}/{name}"
+        write_prefix(prefix, q.get("files", ()), q.get("gzipped", False))
+        wrapper = f"{WORK}/datagrams-{name}"
+        open(wrapper, "w").write(f'#!/bin/sh\nexec env LD_PRELOAD=/perf/io.so IO_OUT={out} {binaries[name]} "$@"\n')
+        os.chmod(wrapper, 0o755)
+        s = start(wrapper, prefix, write_conf(name, q, prefix, len(server_cpu)), server_cpu, name)
+        s.wait()
+        load(s.port, q, 1, load_cpu)
+        time.sleep(0.2)
+        before = open(out, "rb").read()
+        r = load(s.port, q, 6, load_cpu)
+        after = open(out, "rb").read()
+        s.stop()
+        a, b = (struct.unpack("2048q", x) for x in (before, after))
+        json.dump({"load": r, "counts": [y - x for x, y in zip(a, b)][:300]}, open(f"{profiles}/{name}-io.json", "w"))
+
     profiles = f"{os.path.dirname(os.path.abspath(args.out))}/profile"
     scenarios = []
     for q in wanted:
@@ -1066,6 +1111,16 @@ def main():
                 break
         if args.profile and "not_measured" not in state["twinx"]:
             profile(q, state["nginx"]["answer"], run)
+            for n in (1,):
+                for name in ("nginx", "twinx"):
+                    try:
+                        lines(q, name, state["nginx"]["answer"], n)
+                    except Exception as e:
+                        print(f"lines of {name}: {e!r}", flush=True)
+                    try:
+                        datagrams(q, name)
+                    except Exception as e:
+                        print(f"datagrams of {name}: {e!r}", flush=True)
         sc["rounds"] = scenario_rounds
         sc["servers"] = {n: {**state[n], "median": median_of(runs[n]), "error_sums": error_sums(runs[n]), "runs": runs[n]} for n in names}
         scenarios.append(sc)
