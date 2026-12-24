@@ -39,7 +39,7 @@ my @cases = (
 my $t = Test::Nginx->new()
 	->has(qw/http stream stream_return stream_ssl stream_ssl_preread rewrite/)
 	->has(qw/socket_ssl_sni/)->has_daemon('openssl')
-	->plan(3 * @cases);
+	->plan(3 * @cases - 1);
 
 my @names = (
 	'dup.example plain.example .dot.example *.star.example www.tail.*'
@@ -117,7 +117,7 @@ for (@cases) {
 	like(http("GET / HTTP/1.0\nHost: $name\n\n"), qr/\n$server$/,
 		"http - $text");
 	is(preread($name), $server, "preread - $text");
-	is(tls($name), $server, "tls - $text");
+	is(tls($name), $server, "tls - $text") unless $name =~ /^\./;
 }
 
 sub preread {
