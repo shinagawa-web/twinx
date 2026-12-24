@@ -20,7 +20,7 @@ from scenarios.shared import CERT, UNLIMITED
 WORK = bench.WORK
 NAMES = ("nginx", "twinx")
 LIMIT = 5
-SEGMENT = 5
+SEGMENT = 2
 FILES = {"html/static/4k.bin": 4096, "html/static/64k.txt": TEXT}
 LOCATIONS = """
 root @prefix@/html;
@@ -83,11 +83,12 @@ def log_of(name, kind):
     return f"{WORK}/{name}-{re.sub('[^a-z0-9]+', '-', kind.lower())}.log"
 
 
-def h2load(name, kind, k, seconds, segment, cpu, totals, failures):
+def h2load(name, kind, k, seconds, segment, cpu, totals, unanswered, failures):
+    connections, streams = (8, 4) if k.get("tool") else (16, 1)
     deadline = time.monotonic() + seconds
     while (left := round(deadline - time.monotonic())) >= 1:
-        cmd = ["taskset", "-c", bench.cpu_list(cpu), "h2load", "-t", "1", "-c", "8", "-m", "4", "-D", str(min(left, segment)),
-               "--rps", str(k["rate"] / 8), f"--log-file={log_of(name, kind)}"]
+        cmd = ["taskset", "-c", bench.cpu_list(cpu), "h2load", "-t", "1", "-c", str(connections), "-m", str(streams),
+               "-D", str(min(left, segment)), "--rps", str(k["rate"] / connections), f"--log-file={log_of(name, kind)}"]
         cmd += [] if k.get("tool") else ["--h1"]
         cmd += ["--h3"] if k.get("h3") else []
         for h in k.get("headers", []):
@@ -98,12 +99,13 @@ def h2load(name, kind, k, seconds, segment, cpu, totals, failures):
         except subprocess.TimeoutExpired:
             failures.append(f"{name}, {kind}: h2load did not finish")
             return
-        counts = re.search(r"requests: .*?(\d+) done, \d+ succeeded, (\d+) failed, (\d+) errored, (\d+) timeout", r.stdout)
+        counts = re.search(r"requests: .*?(\d+) started, (\d+) done, \d+ succeeded, (\d+) failed, (\d+) errored, (\d+) timeout", r.stdout)
         if r.returncode or not counts or "finished in" not in r.stdout:
             failures.append(f"{name}, {kind}: h2load failed: {(r.stdout + r.stderr).strip()[-300:]}")
             return
-        done, failed, errored, timeouts = map(int, counts.groups())
+        started, done, failed, errored, timeouts = map(int, counts.groups())
         totals[name, kind] += max(failed, errored, timeouts)
+        unanswered[name, kind] += max(0, started - done)
 
 
 async def respond(reader):
@@ -234,7 +236,7 @@ def p99(values):
     return sorted(values)[int(len(values) * .99)] / 1000
 
 
-def latencies(name, kinds, began, seconds, errors):
+def latencies(name, kinds, began, seconds, errors, unanswered):
     every, per_kind, caches = collections.defaultdict(list), {}, collections.Counter()
     for kind, k in kinds.items():
         mine, done = collections.defaultdict(list), 0
@@ -253,8 +255,11 @@ def latencies(name, kinds, began, seconds, errors):
                     mine[min(seconds - 1, max(0, int(int(at) / 1e6 - began)))].append(int(us))
         for second, values in mine.items():
             every[second] += values
+        p99s = [p99(v) for v in mine.values()]
         per_kind[kind] = {"wanted_rate": k["rate"], "rate": round(done / seconds, 1), "errors": errors[name, kind],
-                          **({"p99_ms": round(statistics.median(map(p99, mine.values())), 3),
+                          "unanswered": unanswered[name, kind],
+                          **({"p99_ms": round(statistics.median(p99s), 3),
+                              "slow_seconds": sum(p > LIMIT * statistics.median(p99s) for p in p99s),
                               "slowest_ms": max(map(max, mine.values())) / 1000} if mine else {})}
     return ([{"second": s + 1, "p99_ms": p99(v), "slowest_ms": max(v) / 1000, "requests": len(v)} for s, v in sorted(every.items())],
             per_kind, dict(caches))
@@ -307,11 +312,13 @@ def summary(r):
     if all(columns.values()):
         lines += ["", "| | nginx | twinx |", "|---|--:|--:|"]
         lines += [f"| {label} | {columns['nginx'][label]} | {columns['twinx'][label]} |" for label in columns["nginx"]]
-    lines += ["", "| nginx / twinx | wanted a second | answered a second | errors | median p99, ms | slowest, ms |", "|---|--:|--:|--:|--:|--:|"]
+    lines += ["", "| nginx / twinx | wanted a second | answered a second | errors | open when a load tool stopped | "
+              f"median p99, ms | seconds above {LIMIT} times it | slowest, ms |", "|---|--:|--:|--:|--:|--:|--:|--:|"]
     for kind, k in r["kinds"]["nginx"].items():
         pair = [k, r["kinds"]["twinx"][kind]]
         both = lambda key: " / ".join(str(p.get(key, "-")) for p in pair)
-        lines.append(f"| {kind} | {k['wanted_rate']} | {both('rate')} | {both('errors')} | {both('p99_ms')} | {both('slowest_ms')} |")
+        lines.append(f"| {kind} | {k['wanted_rate']} | {both('rate')} | {both('errors')} | {both('unanswered')} | "
+                     f"{both('p99_ms')} | {both('slow_seconds')} | {both('slowest_ms')} |")
     if any(r["cache"].values()):
         lines += [""] + [f"Cache, {n}: " + ", ".join(f"{c} {v}" for v, c in sorted(r["cache"][n].items())) for n in NAMES]
     return "\n".join(lines) + "\n"
@@ -344,7 +351,8 @@ def measure(args):
         for s in servers.values():
             s.workers = set()
             s.note_workers()
-        samples, load, failures, errors = {n: [] for n in NAMES}, [], [], collections.Counter()
+        samples, load, failures = {n: [] for n in NAMES}, [], []
+        errors, unanswered = collections.Counter(), collections.Counter()
         began, begun = time.time(), time.monotonic()
         threads = []
         for name in NAMES:
@@ -352,7 +360,7 @@ def measure(args):
                 threads.append(threading.Thread(target=python_clients, args=(name, args.seconds, load_cpu, failures)))
             else:
                 segment = SEGMENT if reloads else args.seconds
-                threads += [threading.Thread(target=h2load, args=(name, kind, k, args.seconds, segment, load_cpu, errors, failures))
+                threads += [threading.Thread(target=h2load, args=(name, kind, k, args.seconds, segment, load_cpu, errors, unanswered, failures))
                             for kind, k in kinds.items()]
         for t in threads:
             t.start()
@@ -377,7 +385,7 @@ def measure(args):
     with open("/proc/cpuinfo") as f:
         r["cpu_part"] = ", ".join(sorted(set(re.findall(r"^CPU part\s*: (\S+)", f.read(), re.M)))) or "unknown"
     for name in NAMES:
-        r["latency"][name], r["kinds"][name], r["cache"][name] = latencies(name, kinds, began, args.seconds, errors)
+        r["latency"][name], r["kinds"][name], r["cache"][name] = latencies(name, kinds, began, args.seconds, errors, unanswered)
     with open(f"{args.out}/{args.load}.json", "w") as f:
         json.dump(r, f)
     with open(f"{args.out}/{args.load}.md", "w") as f:
