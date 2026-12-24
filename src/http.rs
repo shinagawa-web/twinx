@@ -37,7 +37,7 @@ use crate::shm::{Counted, Phase, Stat};
 use crate::upstream::{Addr, Conn, Held, Peer, Upstream};
 use crate::vars::{Field, Request, Sent, Text};
 use crate::spool::{Spool, open_new};
-use crate::stream::{Flush, Pipe, Stream, Writing, at_once, buffer, read_into, read_more, read_until, recycle, unless_closed, within, write_all};
+use crate::stream::{Flush, Pipe, Stream, Writing, at_once, body_buffer, buffer, read_into, read_more, read_until, recycle, recycle_body, unless_closed, within, write_all};
 
 pub const NAME: &str = concat!("twinx/", env!("CARGO_PKG_VERSION"));
 const SERVER_LINE: &str = concat!("Server: twinx/", env!("CARGO_PKG_VERSION"), "\r\n");
@@ -4249,6 +4249,7 @@ impl Incoming<'_> {
         let size = from.sizes.map_or_else(|n| n, |s| 65536.min(s.first.saturating_add(s.count.saturating_mul(s.size)))).max(1);
         let part = if self.intake.rate > 0 { self.buffers.at_once() } else { self.buffers.room() }.min(size);
         self.buf.clear();
+        if self.buf.capacity() == 0 { self.buf = body_buffer(); }
         let got = if waits {
             read_piece(&mut from.conn.as_mut().unwrap().stream, &mut self.buf, part, (&mut self.intake, *self.read), from.wait, from.slot.as_ref()).await
         } else {
@@ -4294,7 +4295,7 @@ impl Incoming<'_> {
         note(self.resp, from, *self.read);
         self.log();
         if let Some(rest) = self.rest.take() { rest.give_back(self.buffers.came() == Came::Whole { followed: false }, self.resp.cut.is_none()); }
-        self.buf = Vec::new();
+        recycle_body(std::mem::take(&mut self.buf));
     }
 
     fn log(&self) {
@@ -4369,7 +4370,7 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
     let (mut size, mut tail, mut lent, mut ending) = (Vec::new(), Vec::new(), Vec::new(), Some(ending));
     let body = Body::new(from.length.filter(|_| from.slot.is_none()).map(|n| n as u64), from.chunked).keep_trailers(level.proxy_pass_trailers);
     let whole_at = from.length.filter(|_| from.slot.is_some());
-    let mut buffers = Buffers::new(body, from.slot.is_some(), from.sizes.ok(), from.end, buffer());
+    let mut buffers = Buffers::new(body, from.slot.is_some(), from.sizes.ok(), from.end, body_buffer());
     let (mut coder, unbuffered, rate) = (from.coder.take(), from.sizes.is_err(), from.rate);
     let came = from.answer.len() > from.end;
     let alone = unbuffered && !came;
@@ -4464,6 +4465,7 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
                                     incoming.buffers.written(whole);
                                     (done, first) = (done - lead - whole, [&[][..]; 2]);
                                 }
+                                if lent.capacity() == 0 { lent = body_buffer(); }
                                 incoming.buffers.lend(length - whole, &mut lent);
                                 owned = true;
                             }
@@ -4480,7 +4482,8 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
             match &mut coder { Some(c) => c.written(), None => release(&mut incoming.buffers, &mut lent, owned, end) }
         }
     }
-    recycle(std::mem::take(&mut incoming.buffers.data));
+    recycle_body(std::mem::take(&mut incoming.buffers.data));
+    recycle_body(lent);
     Some(true)
 }
 

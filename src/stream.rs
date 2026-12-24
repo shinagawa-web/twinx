@@ -430,7 +430,25 @@ pub async fn read_more_within<S: AsyncRead + Unpin>(s: &mut S, buf: &mut Vec<u8>
 }
 
 thread_local! {
-    static SPARE: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) }
+    static SPARE: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+    static BODIES: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) }
+}
+
+const BODY: usize = 68 << 10;
+const SPARE_BODIES: usize = 8;
+
+pub fn body_buffer() -> Vec<u8> {
+    BODIES.with_borrow_mut(Vec::pop).unwrap_or_else(buffer)
+}
+
+pub fn recycle_body(mut buf: Vec<u8>) {
+    if buf.capacity() <= 16384 { return recycle(buf) }
+    if buf.capacity() > BODY { return }
+    buf.clear();
+    BODIES.with_borrow_mut(|spare| if spare.len() < SPARE_BODIES {
+        buf.reserve_exact(BODY);
+        spare.push(buf);
+    });
 }
 
 pub fn buffer() -> Vec<u8> {
@@ -717,6 +735,20 @@ mod tests {
             recycle(Vec::with_capacity(1 << 20));
             assert_eq!(buffer().capacity(), 0);
         });
+    }
+
+    #[test]
+    fn keeps_a_few_body_buffers() {
+        for _ in 0..SPARE_BODIES + 4 { recycle_body(vec![b'x'; 40000]); }
+        recycle_body(Vec::with_capacity(BODY + 1));
+        assert_eq!(buffer().capacity(), 0);
+        for _ in 0..SPARE_BODIES {
+            let buf = body_buffer();
+            assert!(buf.is_empty() && buf.capacity() == BODY);
+        }
+        assert_eq!(body_buffer().capacity(), 0);
+        recycle_body(Vec::with_capacity(8000));
+        assert_eq!(body_buffer().capacity(), 8000);
     }
 
     #[test]
