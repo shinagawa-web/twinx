@@ -1397,11 +1397,11 @@ impl Builder<'_> {
     }
 
     fn path(&self, p: &str) -> PathBuf {
-        self.prefix.join(p)
+        self.prefix.join(crate::try_files::os_path(p))
     }
 
     fn prefixed(&self, p: &str) -> PathBuf {
-        self.host.files().nginx_prefix().unwrap_or(self.prefix).join(p)
+        self.host.files().nginx_prefix().unwrap_or(self.prefix).join(crate::try_files::os_path(p))
     }
 
     fn path_or_template(&self, p: &str) -> PathBuf {
@@ -1471,7 +1471,7 @@ impl Builder<'_> {
         let (rest, ssl) = url.strip_prefix("http://").map(|r| (r, false)).or_else(|| Some((url.strip_prefix("https://")?, true))).ok_or("invalid URL prefix")?;
         if let Some(e) = pass_ports::address_error(rest, true) { return Err(e) }
         if let Some((path, uri)) = unix_url(rest) {
-            return Ok(PlainPass { host: "localhost".into(), ssl, uri, url: None, grpc: false, group: PassGroup::Unix(Addr::Unix(Path::new(path).into())) });
+            return Ok(PlainPass { host: "localhost".into(), ssl, uri, url: None, grpc: false, group: PassGroup::Unix(Addr::Unix(crate::try_files::os_path(path).into())) });
         }
         let (host, uri) = rest.find('/').map_or((rest, None), |i| (&rest[..i], Some(rest[i..].to_string())));
         let implicit = || {

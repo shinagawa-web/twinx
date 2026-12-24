@@ -26,20 +26,20 @@ pub enum Head {
 pub fn head(buf: &[u8], key: &[u8]) -> Option<Head> {
     let end = buf.iter().position(|&b| b == b'\n')?;
     let line = &buf[..end];
-    let shown = || String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(line)).into_owned();
+    let shown = || crate::vars::as_text(line.strip_suffix(b"\r").unwrap_or(line)).into_owned();
     if line == b"END\r" { return Some(Head::NotFound { at: end + 1 }) }
     let Some(rest) = line.strip_prefix(b"VALUE ") else { return Some(Head::Invalid(format!("memcached sent invalid response: \"{}\"", shown()))) };
     let Some(rest) = rest.strip_prefix(key).and_then(|r| r.strip_prefix(b" ")) else {
-        return Some(Head::Invalid(format!("memcached sent invalid key in response \"{}\" for key \"{}\"", shown(), String::from_utf8_lossy(key))));
+        return Some(Head::Invalid(format!("memcached sent invalid key in response \"{}\" for key \"{}\"", shown(), crate::vars::as_text(key))));
     };
     let Some(space) = rest.iter().position(|&b| b == b' ') else { return Some(Head::Invalid(format!("memcached sent invalid response: \"{}\"", shown()))) };
     let Some(flags) = std::str::from_utf8(&rest[..space]).ok().and_then(|f| f.parse().ok()) else {
-        return Some(Head::Invalid(format!("memcached sent invalid flags in response \"{}\" for key \"{}\"", shown(), String::from_utf8_lossy(key))));
+        return Some(Head::Invalid(format!("memcached sent invalid flags in response \"{}\" for key \"{}\"", shown(), crate::vars::as_text(key))));
     };
     let rest = &rest[space + 1..];
     let digits = rest.iter().position(|&b| b == b'\r' || b == b' ').unwrap_or(rest.len());
     let Some(length) = std::str::from_utf8(&rest[..digits]).ok().filter(|d| !d.is_empty() && d.bytes().all(|c| c.is_ascii_digit())).and_then(|d| d.parse().ok()) else {
-        return Some(Head::Invalid(format!("memcached sent invalid length in response \"{}\" for key \"{}\"", shown(), String::from_utf8_lossy(key))));
+        return Some(Head::Invalid(format!("memcached sent invalid length in response \"{}\" for key \"{}\"", shown(), crate::vars::as_text(key))));
     };
     Some(Head::Value { flags, length, at: end + 1 })
 }

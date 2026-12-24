@@ -183,7 +183,7 @@ fn metadata(data: &[u8]) -> Result<(), &'static str> {
 
 fn open(files: &dyn Files, d: &Directive, kinds: &[u8], what: &str, notes: &mut Notes) -> Result<Option<Db>, String> {
     let path = &d.args[0];
-    let data = match files.bytes(Path::new(path), None) {
+    let data = match files.bytes(&crate::try_files::os_path(path), None) {
         Ok(data) => Some(data),
         Err(Unread::NotGiven) if notes.analyzing() => { notes.note(&d.at, crate::config::not_given(&d.name, Path::new(path))); None }
         Err(Unread::Open(code @ (2 | 20), text)) if crate::nginx_version::since("1.31") => return Err(format!("stat() \"{path}\" failed ({code}: {text}) in {}", d.at)),

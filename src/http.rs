@@ -1217,7 +1217,7 @@ fn overflow(head: &[u8], first: usize, scan: &mut Scan, buffers: impl Fn(Option<
             *line = end;
             continue;
         }
-        let named = host.and_then(|(from, to)| valid_host(String::from_utf8_lossy(&head[from..to]).trim_matches([' ', '\t', '\r', '\n'])));
+        let named = host.and_then(|(from, to)| valid_host(crate::vars::as_text(&head[from..to]).trim_matches([' ', '\t', '\r', '\n'])));
         let (number, size) = buffers(named.as_deref());
         if *start + *cap - *line >= size || *used >= number { return Err((if *line == 0 { 414 } else { 494 }, *line)); }
         (*start, *cap, *used) = (*line, size, *used + 1);
@@ -1401,7 +1401,7 @@ impl Spill {
 
     fn put(&mut self, r: &Request, level: &Level, data: &[u8]) {
         if let Some(Err(e)) = self.file.as_mut().map(|f| f.write_all(data)) {
-            error_log(level, r, &format!("open() \"{}\" failed ({e})", self.path.display()));
+            error_log(level, r, &format!("open() \"{}\" failed ({e})", path_text(&self.path)));
             self.file = None;
         }
     }
@@ -1533,7 +1533,7 @@ impl FileBody {
             if let Ok(n) = got { buf[..n].copy_from_slice(&aligned[..n]); }
             return got
         }
-        let path = self.path.display();
+        let path = path_text(&self.path);
         if let Err(e) = directio_set(&self.file, false) { log_at(level, r, "alert", &format!("fcntl(!O_DIRECT) \"{path}\" failed {}", os_error(&e)), ""); }
         let got = self.file.read_at(buf, from);
         if let Err(e) = directio_set(&self.file, true) { log_at(level, r, "alert", &format!("fcntl(O_DIRECT) \"{path}\" failed {}", os_error(&e)), ""); }
@@ -1555,7 +1555,7 @@ impl FileBody {
     }
 
     fn got(&self, got: std::io::Result<usize>, len: usize, (r, level): (&Request, &Level)) -> bool {
-        let path = self.path.display();
+        let path = path_text(&self.path);
         match got {
             Ok(n) if n == len => return true,
             Ok(n) => log_at(level, r, "alert", &format!("pread() read only {n} of {len} from \"{path}\" while sending response to client"), ""),
@@ -1675,7 +1675,7 @@ async fn send_direct(stream: &Stream, (before, after): (&[&[u8]; 2], &[u8]), fil
                 Some(e) if e.raw_os_error() == Some(libc::EBUSY) && !ssl.is_empty() => tokio::task::yield_now().await,
                 Some(e) if e.kind() == std::io::ErrorKind::WouldBlock => if !matches!(within(send_timeout(level), tcp.writable()).await, Some(Ok(()))) { return false },
                 Some(e) => {
-                    let path = file.path.display();
+                    let path = path_text(&file.path);
                     match (e.raw_os_error(), ssl) {
                         (None, _) => log_at(level, r, "alert", &format!("{ssl}sendfile() reported that \"{path}\" was truncated at {} while sending response to client", file.start + at.saturating_sub(lead) as u64), ""),
                         (Some(libc::EPIPE | libc::ECONNRESET | libc::ENOTCONN | libc::ETIMEDOUT | libc::EHOSTUNREACH | libc::ENETUNREACH | libc::ENETDOWN | libc::EHOSTDOWN), "") => {}
@@ -1884,7 +1884,7 @@ fn hold(resp: &mut Response, (level, r): (&Level, &Request), (url, length): (&st
     let end = memory + (spool.room() as usize).min(resp.body.len() - memory);
     let failed = match spool.write(&resp.body[memory..end], 1) {
         Ok(path) => {
-            if let Some(path) = path { log_at(level, r, "warn", &format!("an upstream response is buffered to a temporary file {} while reading upstream", path.display()), url); }
+            if let Some(path) = path { log_at(level, r, "warn", &format!("an upstream response is buffered to a temporary file {} while reading upstream", path_text(&path)), url); }
             let (mut at, mut piece) = (memory, Vec::new());
             loop {
                 if let Err(msg) = spool.read(&mut piece) { break Some(msg) }
@@ -2248,25 +2248,25 @@ fn auth_basic(level: &Level, r: &Request) -> Option<Box<Response>> {
         log_at(level, r, "info", "no user/password was provided for basic authentication", "");
         return challenge();
     };
-    let path = prefix.join(file.render(r, &Sent::default()));
+    let path = prefix.join(os_path(&file.render(r, &Sent::default())));
     let mut text = Vec::new();
     let mut opened = match std::fs::File::open(&path) {
         Ok(file) => file,
         Err(e) => {
             let missing = e.kind() == std::io::ErrorKind::NotFound;
-            log_at(level, r, if missing { "error" } else { "crit" }, &format!("open() \"{}\" failed {}", path.display(), os_error(&e)), "");
+            log_at(level, r, if missing { "error" } else { "crit" }, &format!("open() \"{}\" failed {}", path_text(&path), os_error(&e)), "");
             return Some(Box::new(special(if missing { 403 } else { 500 })));
         }
     };
     if let Err(e) = std::io::Read::read_to_end(&mut opened, &mut text) {
-        log_at(level, r, "crit", &format!("pread() \"{}\" failed {}", path.display(), os_error(&e)), "");
+        log_at(level, r, "crit", &format!("pread() \"{}\" failed {}", path_text(&path), os_error(&e)), "");
         return Some(Box::new(special(500)));
     }
-    let user_text = String::from_utf8_lossy(&user);
+    let user_text = crate::vars::as_text(&user);
     match crate::auth::password(&text, &user) {
         Some(stored) if crate::auth::verify(&key, stored) => None,
         Some(_) => { error_log(level, r, &format!("user \"{user_text}\": password mismatch")); challenge() }
-        None => { error_log(level, r, &format!("user \"{user_text}\" was not found in \"{}\"", path.display())); challenge() }
+        None => { error_log(level, r, &format!("user \"{user_text}\" was not found in \"{}\"", path_text(&path))); challenge() }
     }
 }
 
@@ -2474,7 +2474,7 @@ async fn ssi_body(server: &Server, level: &Level, r: &Request, body: Vec<u8>, va
             }),
             crate::ssi::Piece::Command(..) if !state.output => Ok(()),
             crate::ssi::Piece::Command(name, params) if name == "config" => params.into_iter().try_for_each(|(k, v)| match k.as_str() {
-                "errmsg" => { errmsg = v.into_bytes(); Ok(()) }
+                "errmsg" => { errmsg = crate::vars::into_bytes(v); Ok(()) }
                 "timefmt" => { timefmt = v; Ok(()) }
                 _ => Err(()),
             }),
@@ -2556,7 +2556,7 @@ fn ssi_command<'a>(server: &'a Server, r: &'a Request, (name, params): (&str, &[
     let param = |k: &str| params.iter().find(|p| p.0 == k).map(|p| p.1.as_str());
     match name {
         "echo" => {
-            let value = ssi_variable(server, r, vars, param("var").ok_or(())?, timefmt).or_else(|| param("default").map(|d| d.as_bytes().to_vec())).unwrap_or_else(|| b"(none)".to_vec());
+            let value = ssi_variable(server, r, vars, param("var").ok_or(())?, timefmt).or_else(|| param("default").map(crate::vars::bytes)).unwrap_or_else(|| b"(none)".to_vec());
             out.extend(crate::ssi::encode(&value, param("encoding").unwrap_or("entity")).ok_or(())?);
         }
         "set" => {
@@ -2565,7 +2565,7 @@ fn ssi_command<'a>(server: &'a Server, r: &'a Request, (name, params): (&str, &[
         }
         _ => {
             let given = match (param("virtual"), param("file")) { (Some(v), None) | (None, Some(v)) => v, _ => return Err(()) };
-            let mut target = String::from_utf8_lossy(&crate::ssi::evaluate(given, |n| ssi_variable(server, r, vars, n, timefmt))?).into_owned();
+            let mut target = crate::vars::text(&crate::ssi::evaluate(given, |n| ssi_variable(server, r, vars, n, timefmt))?);
             if !target.starts_with('/') { target.insert_str(0, &r.uri[..r.uri.rfind('/').map_or(0, |i| i + 1)]) }
             let wait = match param("wait") { None => false, Some(w) if w.eq_ignore_ascii_case("no") => false, Some(w) if w.eq_ignore_ascii_case("yes") => true, Some(_) => return Err(()) };
             let (uri, args) = unsafe_uri(&target).ok_or(())?;
@@ -3262,8 +3262,8 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
                             continue
                         };
                         drained += total;
-                        if kind == crate::fastcgi::STDERR { log_at(level, r, "error", &format!("FastCGI sent in stderr: \"{}\" while reading response header from upstream", String::from_utf8_lossy(&buf[content.clone()]).trim_end()), &url()); }
-                        caught = kind == crate::fastcgi::STDERR && level.fastcgi_catch_stderr.iter().any(|c| buf[content.clone()].windows(c.len()).any(|w| w == c.as_bytes()));
+                        if kind == crate::fastcgi::STDERR { log_at(level, r, "error", &format!("FastCGI sent in stderr: \"{}\" while reading response header from upstream", crate::vars::as_text(&buf[content.clone()]).trim_end()), &url()); }
+                        caught = kind == crate::fastcgi::STDERR && level.fastcgi_catch_stderr.iter().any(|c| buf[content.clone()].windows(crate::vars::raw(c).len()).any(|w| w == &*crate::vars::raw(c)));
                         if caught { return Ok::<bool, std::io::Error>(false) }
                         buf.drain(..total);
                         over = kind == crate::fastcgi::END_REQUEST;
@@ -3401,7 +3401,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         let logs: Vec<_> = level.error_log.iter().filter(|l| crate::conf::LEVELS.iter().position(|v| *v == "error") >= Some(l.1)).cloned().collect();
         let stderr = (!logs.is_empty()).then(|| {
             let (number, about) = (r.shared.number, About(r, &url()).to_string());
-            Box::new(move |said: &[u8]| log_about(&logs, "error", &format!("FastCGI sent in stderr: \"{}\" while reading upstream", String::from_utf8_lossy(said).trim_end()), (number, &about))) as Box<dyn Fn(&[u8])>
+            Box::new(move |said: &[u8]| log_about(&logs, "error", &format!("FastCGI sent in stderr: \"{}\" while reading upstream", crate::vars::as_text(said).trim_end()), (number, &about))) as Box<dyn Fn(&[u8])>
         });
         let stdout = crate::fastcgi::Stdout::new(conn, held, level.fastcgi_read_timeout, (home, stderr), buffered.then_some((level.fastcgi_buffer_size, level.fastcgi_buffers.1)), (raw.came.clone(), before as usize));
         let sizes = fastcgi_sizes(level, buffered);
@@ -3535,7 +3535,7 @@ async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
             None => { log_at(level, r, "error", "upstream prematurely closed connection while reading response header from upstream", &url); disabled(true); tries += usize::from(kept); if (more || kept) && next("error") { continue } return seen.on(special(502)) }
             Some(crate::memcached::Head::Invalid(e)) => { log_at(level, r, "error", &e, &url); disabled(true); if more && next("invalid_response") { continue } return seen.on(special(502)) }
             Some(crate::memcached::Head::NotFound { at }) => {
-                log_at(level, r, "info", &format!("key: \"{}\" was not found by memcached while {READING_HEAD}", String::from_utf8_lossy(&key)), &url);
+                log_at(level, r, "info", &format!("key: \"{}\" was not found by memcached while {READING_HEAD}", crate::vars::as_text(&key)), &url);
                 seen.end(Some(404));
                 seen.head_at(headed_at);
                 disabled(false);
@@ -3845,6 +3845,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
             None if status == 200 => out.extend_from_slice(b"HTTP/1.1 200 OK\r\n"),
             None => [b"HTTP/1.1 ", digits(&mut [0; 20], status as u64), b" ", reason(status).as_bytes(), b"\r\n"].iter().for_each(|p| out.extend_from_slice(p)),
         }
+        let lines = out.len();
         let mut to = HeadLines { out: &mut out, fields: &mut fields };
         let (server, date) = if !resp.proxied || level.proxy_pass_header.is_empty() { (true, true) } else {
             let passes = |name: &str| level.proxy_pass_header.iter().any(|p| p == name);
@@ -3868,7 +3869,10 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
             (Some(f), _) => f.text(&mut out),
             _ => out.extend_from_slice(b"\r\n"),
         }
-        if !crate::vars::plain(&out) { out = crate::vars::bytes(&String::from_utf8_lossy(&out)); }
+        if !crate::vars::plain(&out[lines..]) {
+            let text = String::from_utf8(out.split_off(lines)).unwrap_or_default();
+            out.extend(crate::vars::bytes(&text));
+        }
     }
     let head_len = out.len();
     let body_len = if r.method == "HEAD" || silent { 0 } else { resp.bytes().len() };
@@ -4339,7 +4343,7 @@ impl Incoming<'_> {
         if end == 0 { return Ok(false) }
         let (severity, msg) = match self.spool.write(&self.buffers.data[..end], buffers) {
             Ok(None) => ("", String::new()),
-            Ok(Some(path)) => ("warn", format!("an upstream response is buffered to a temporary file {}", path.display())),
+            Ok(Some(path)) => ("warn", format!("an upstream response is buffered to a temporary file {}", path_text(&path))),
             Err(msg) => ("crit", msg),
         };
         if !severity.is_empty() {
@@ -4814,7 +4818,8 @@ impl<K: Run> Env for Scope<'_, '_, '_, K> {
 
     fn file(&self, path: &str, op: char) -> Option<bool> {
         use std::os::unix::fs::PermissionsExt;
-        let meta = unlinked(self.level, self.to, std::path::Path::new(path), libc::O_PATH).and_then(|()| std::fs::metadata(path));
+        let path = os_path(path);
+        let meta = unlinked(self.level, self.to, &path, libc::O_PATH).and_then(|()| std::fs::metadata(&path));
         Some(meta.is_ok_and(|m| match op { 'f' => m.is_file(), 'd' => m.is_dir(), 'x' => m.permissions().mode() & 0o111 != 0, _ => true }))
     }
 
@@ -4835,7 +4840,7 @@ impl<K: Run> Env for Scope<'_, '_, '_, K> {
     }
 }
 
-use twinx_engine::try_files::{os_path, under};
+use twinx_engine::try_files::{os_path, path_text, under};
 
 fn root<'a, K: Kind>(level: &'a LevelOf<K>, r: &Request) -> Cow<'a, std::path::Path> {
     twinx_engine::try_files::dir(level, |t| t.render(r, &Sent::default()))
@@ -4880,13 +4885,13 @@ fn dav_put(level: &Level, r: &Request, prefix: &str) -> Result<Response, u16> {
     if header(r, "content-range").is_some() { error_log(level, r, "PUT with range is unsupported"); return Err(501); }
     let path = file_path(level, r, prefix);
     let exists = std::fs::metadata(&path).ok();
-    if exists.as_ref().is_some_and(|m| m.is_dir()) { log_at(level, r, "error", &format!("\"{}\" could not be created (21: Is a directory)", path.display()), ""); return Err(409); }
+    if exists.as_ref().is_some_and(|m| m.is_dir()) { log_at(level, r, "error", &format!("\"{}\" could not be created (21: Is a directory)", path_text(&path)), ""); return Err(409); }
     let (mut file, temp) = crate::spool::open_new(&level.body_temp_path, &level.body_temp_levels).map_err(|e| { log_at(level, r, "crit", &e, ""); 500u16 })?;
     let written = match &r.body_file { Some(from) => std::fs::File::open(from).and_then(|mut f| std::io::copy(&mut f, &mut file)).map(|_| ()), None => file.write_all(&r.body) };
     drop(file);
     let undo = |what: String, e: std::io::Error| { let _ = std::fs::remove_file(&temp); dav_failed(level, r, (what, e), 500) };
-    written.map_err(|e| undo(format!("write() \"{}\"", temp.display()), e))?;
-    crate::dav::chmod(&temp, level.dav_access).map_err(|e| undo(format!("chmod() \"{}\"", temp.display()), e))?;
+    written.map_err(|e| undo(format!("write() \"{}\"", path_text(&temp)), e))?;
+    crate::dav::chmod(&temp, level.dav_access).map_err(|e| undo(format!("chmod() \"{}\"", path_text(&temp)), e))?;
     if let Some(time) = header(r, "date").and_then(expires::http_time) { let _ = crate::dav::set_mtime(&temp, time); }
     crate::dav::rename(&temp, &path, level.dav_access, level.create_full_put_path).map_err(|(what, e)| undo(what, e))?;
     Ok(if exists.is_some() { no_content() } else { created(r) })
@@ -4901,11 +4906,11 @@ fn dav_delete(level: &Level, r: &Request, prefix: &str) -> Result<Response, u16>
     let path = file_path(level, r, prefix);
     let meta = std::fs::symlink_metadata(&path).map_err(|e| {
         let missing = if e.raw_os_error() == Some(libc::ENOTDIR) { 409 } else { 404 };
-        dav_failed(level, r, (format!("lstat() \"{}\"", path.display()), e), missing)
+        dav_failed(level, r, (format!("lstat() \"{}\"", path_text(&path)), e), missing)
     })?;
-    let failed = |what: &str, p: &std::path::Path, e| dav_failed(level, r, (format!("{what}() \"{}\"", p.display()), e), 404);
+    let failed = |what: &str, p: &std::path::Path, e| dav_failed(level, r, (format!("{what}() \"{}\"", path_text(&p)), e), 404);
     if meta.is_dir() {
-        if !r.uri.ends_with('/') { log_at(level, r, "error", &format!("DELETE \"{}\" failed (21: Is a directory)", path.display()), ""); return Err(409); }
+        if !r.uri.ends_with('/') { log_at(level, r, "error", &format!("DELETE \"{}\" failed (21: Is a directory)", path_text(&path)), ""); return Err(409); }
         if depth(level, r, 2) != 2 { error_log(level, r, "\"Depth\" header must be infinity"); return Err(400); }
         crate::dav::delete_tree(&path, &mut |what, e| { dav_failed(level, r, (what, e), 0); }).map_err(|e| failed("rmdir", &path, e))?;
     } else {
@@ -4920,7 +4925,7 @@ fn dav_mkcol(level: &Level, r: &Request, prefix: &str) -> Result<Response, u16> 
     if !r.uri.ends_with('/') { error_log(level, r, "MKCOL can create a collection only"); return Err(409); }
     let path = file_path(level, r, prefix);
     let made = std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), crate::dav::dir_access(level.dav_access)).create(&path);
-    made.map_err(|e| dav_failed(level, r, (format!("mkdir() \"{}\"", path.display()), e), 409))?;
+    made.map_err(|e| dav_failed(level, r, (format!("mkdir() \"{}\"", path_text(&path)), e), 409))?;
     Ok(created(r))
 }
 
@@ -4959,8 +4964,8 @@ fn dav_copy(level: &Level, r: &Request, prefix: &str, moving: bool) -> Result<Re
     let path = file_path(level, r, prefix);
     let to = file_path(level, &Request { uri: duri, ..r.clone() }, prefix);
     let slash = to.as_os_str().as_encoded_bytes().ends_with(b"/");
-    let to = if slash { std::path::PathBuf::from(to.to_string_lossy().trim_end_matches('/')) } else { to };
-    let lstat = |p: &std::path::Path| std::fs::symlink_metadata(p).map_err(|e| (format!("lstat() \"{}\"", p.display()), e));
+    let to = if slash { os_path(path_text(&to).trim_end_matches('/')) } else { to };
+    let lstat = |p: &std::path::Path| std::fs::symlink_metadata(p).map_err(|e| (format!("lstat() \"{}\"", path_text(&p)), e));
     let dir = match lstat(&to) {
         Err((_, e)) if e.raw_os_error() == Some(libc::ENOENT) => { overwrite = false; false }
         Err(failed) => return Err(dav_failed(level, r, failed, 404)),
@@ -4969,7 +4974,7 @@ fn dav_copy(level: &Level, r: &Request, prefix: &str, moving: bool) -> Result<Re
                 error_log(level, r, &format!("\"{}\" could not be {}ed to collection \"{dest}\"", r.uri, r.method));
                 return Err(409);
             }
-            if !overwrite { log_at(level, r, "error", &format!("\"{}\" could not be created (17: File exists)", to.display()), ""); return Err(412); }
+            if !overwrite { log_at(level, r, "error", &format!("\"{}\" could not be created (17: File exists)", path_text(&to)), ""); return Err(412); }
             meta.is_dir()
         }
     };
@@ -4978,14 +4983,14 @@ fn dav_copy(level: &Level, r: &Request, prefix: &str, moving: bool) -> Result<Re
         if !r.uri.ends_with('/') { error_log(level, r, &format!("\"{}\" is collection", r.uri)); return Err(400); }
         if overwrite {
             let deleted = if dir { crate::dav::delete_tree(&to, &mut |what, e| { dav_failed(level, r, (what, e), 0); }) } else { std::fs::remove_file(&to) };
-            deleted.map_err(|e| dav_failed(level, r, (format!("delete \"{}\"", to.display()), e), 404))?;
+            deleted.map_err(|e| dav_failed(level, r, (format!("delete \"{}\"", path_text(&to)), e), 404))?;
         }
-        let path = std::path::PathBuf::from(path.to_string_lossy().trim_end_matches('/'));
+        let path = os_path(path_text(&path).trim_end_matches('/'));
         if moving && std::fs::rename(&path, &to).is_ok() { return Ok(Response { status: 201, ..Response::default() }); }
         let made = std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), std::os::unix::fs::MetadataExt::mode(&meta) & 0o7777).create(&to);
-        made.map_err(|e| dav_failed(level, r, (format!("mkdir() \"{}\"", to.display()), e), 404))?;
+        made.map_err(|e| dav_failed(level, r, (format!("mkdir() \"{}\"", path_text(&to)), e), 404))?;
         crate::dav::copy_tree(&path, &to, &mut |what, e| { dav_failed(level, r, (what, e), 0); }).map_err(|_| 500u16)?;
-        if moving { crate::dav::delete_tree(&path, &mut |what, e| { dav_failed(level, r, (what, e), 0); }).map_err(|e| dav_failed(level, r, (format!("rmdir() \"{}\"", path.display()), e), 404))?; }
+        if moving { crate::dav::delete_tree(&path, &mut |what, e| { dav_failed(level, r, (what, e), 0); }).map_err(|e| dav_failed(level, r, (format!("rmdir() \"{}\"", path_text(&path)), e), 404))?; }
         return Ok(Response { status: 201, ..Response::default() });
     }
     let done = if moving { crate::dav::rename(&path, &to, level.dav_access, true) } else {
@@ -5012,12 +5017,12 @@ fn file(level: &Level, r: &Request, prefix: &str) -> Response {
 fn random_index(level: &Level, r: &Request, dir: &std::path::Path) -> Option<Response> {
     if !level.random_index { return None }
     let dir = std::path::Path::new(dir.as_os_str().to_str().map_or(dir.as_os_str(), |d| std::ffi::OsStr::new(d.trim_end_matches('/'))));
-    let failed = |what: &str, at: &std::path::Path, e: &std::io::Error| log_at(level, r, "crit", &format!("{what} \"{}\" failed {}", at.display(), os_error(e)), "");
+    let failed = |what: &str, at: &std::path::Path, e: &std::io::Error| log_at(level, r, "crit", &format!("{what} \"{}\" failed {}", path_text(&at), os_error(e)), "");
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) => {
             let (status, at) = match e.raw_os_error() { Some(libc::ENOENT | libc::ENOTDIR | libc::ENAMETOOLONG) => (404, "error"), Some(libc::EACCES) => (403, "error"), _ => (500, "crit") };
-            log_at(level, r, at, &format!("opendir() \"{}\" failed {}", dir.display(), os_error(&e)), "");
+            log_at(level, r, at, &format!("opendir() \"{}\" failed {}", path_text(&dir), os_error(&e)), "");
             return Some(special(status));
         }
     };
@@ -5040,8 +5045,8 @@ fn random_index(level: &Level, r: &Request, dir: &std::path::Path) -> Option<Res
     if names.is_empty() { return None }
     let mut random = [0u8; 4];
     let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random);
-    let name = names[u32::from_le_bytes(random) as usize % names.len()].to_string_lossy().into_owned();
-    Some(Response { internal: Some(Box::new((format!("{}{name}{}", r.uri, args(r)), None))), ..Response::default() })
+    let name = names[u32::from_le_bytes(random) as usize % names.len()].as_encoded_bytes();
+    Some(Response { internal: Some(Box::new((format!("{}{}{}", r.uri, crate::vars::as_text(name), args(r)), None))), ..Response::default() })
 }
 
 fn mp4(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
@@ -5063,7 +5068,7 @@ fn mp4(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
     let (mut body, mut whole) = (Vec::new(), true);
     if let Some(start) = start {
         let asked = crate::mp4::Asked { start: start as u64, length: length as u64, buffer_size: level.mp4_buffer_size, max_buffer_size: level.mp4_max_buffer_size, start_key_frame: level.mp4_start_key_frame };
-        match crate::mp4::cut(&file, meta.len(), &path.display().to_string(), &asked) {
+        match crate::mp4::cut(&file, meta.len(), &path_text(&path), &asked) {
             Ok(None) => {}
             Ok(Some(cut)) => {
                 let (from, to) = cut.data;
@@ -5071,7 +5076,7 @@ fn mp4(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
                 let at = body.len();
                 body.resize(at + (to - from) as usize, 0);
                 if let Err(e) = file.read_exact_at(&mut body[at..], from) {
-                    log_at(level, r, "crit", &format!("pread() \"{}\" failed {}", path.display(), os_error(&e)), "");
+                    log_at(level, r, "crit", &format!("pread() \"{}\" failed {}", path_text(&path), os_error(&e)), "");
                     return Some(special(500));
                 }
                 (len, whole) = (body.len() as u64, false);
@@ -5099,7 +5104,7 @@ fn media_file(level: &Level, r: &Request, path: &std::path::Path) -> Option<Resu
                 libc::EACCES | libc::EMLINK | libc::ELOOP => (403, "error"),
                 _ => (500, "crit"),
             };
-            if code != 404 || level.log_not_found { log_at(level, r, severity, &format!("open() \"{}\" failed {}", path.display(), os_error(&e)), ""); }
+            if code != 404 || level.log_not_found { log_at(level, r, severity, &format!("open() \"{}\" failed {}", path_text(&path), os_error(&e)), ""); }
             Some(Err(special(code)))
         }
     }
@@ -5123,7 +5128,7 @@ fn flv(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
         body = FLV_HEADER.to_vec();
         body.resize(FLV_HEADER.len() + (size - start) as usize, 0);
         if let Err(e) = rest.read_exact_at(&mut body[FLV_HEADER.len()..], start) {
-            log_at(level, r, "crit", &format!("pread() \"{}\" failed {}", path.display(), os_error(&e)), "");
+            log_at(level, r, "crit", &format!("pread() \"{}\" failed {}", path_text(&path), os_error(&e)), "");
             return Some(special(500));
         }
         len = body.len() as u64;
@@ -5148,7 +5153,7 @@ fn index(level: &Level, r: &Request, dir: &std::path::Path) -> Response {
     let mut dir_tested = false;
     for name in level.index.iter().map(|t| t.render(r, &Sent::default())) {
         if name.starts_with('/') { return Response { internal: Some(Box::new((format!("{name}{}", args(r)), None))), ..Response::default() }; }
-        let file = dir.join(&name);
+        let file = dir.join(os_path(&name));
         let err = match tested(level, r, &file) {
             Ok(_) => return Response { internal: Some(Box::new((format!("{}{name}{}", r.uri, args(r)), None))), ..Response::default() },
             Err(e) => e,
@@ -5159,7 +5164,7 @@ fn index(level: &Level, r: &Request, dir: &std::path::Path) -> Response {
         dir_tested = true;
     }
     if level.autoindex && r.method != "POST" { return autoindex(level, r, dir); }
-    error_log(level, r, &format!("directory index of \"{}/\" is forbidden", dir.display().to_string().trim_end_matches('/')));
+    error_log(level, r, &format!("directory index of \"{}/\" is forbidden", path_text(&dir).trim_end_matches('/')));
     special(403)
 }
 
@@ -5172,7 +5177,7 @@ fn autoindex(level: &Level, r: &Request, dir: &std::path::Path) -> Response {
     let utf8 = destination(level, r, ctype).is_some_and(|c| c.eq_ignore_ascii_case("utf-8"));
     let offset = if level.autoindex_localtime { i64::from(crate::clock::local().offset().local_minus_utc()) } else { 0 };
     let html = crate::autoindex::Html { utf8, exact_size: level.autoindex_exact_size, offset };
-    let listed = crate::autoindex::list(dir, &crate::vars::bytes(&r.uri), level.autoindex_format, html, &callback).map_err(|e| { log_at(level, r, "error", &format!("opendir() \"{}\" failed {}", dir.display(), os_error(&e)), ""); special(if e.kind() == std::io::ErrorKind::PermissionDenied { 403 } else { 404 }) });
+    let listed = crate::autoindex::list(dir, &crate::vars::bytes(&r.uri), level.autoindex_format, html, &callback).map_err(|e| { log_at(level, r, "error", &format!("opendir() \"{}\" failed {}", path_text(&dir), os_error(&e)), ""); special(if e.kind() == std::io::ErrorKind::PermissionDenied { 403 } else { 404 }) });
     listed.map(|body| Response { status: 200, ctype: Some(ctype.into()), body, unknown_length: true, generated: true, ..Response::default() }).unwrap_or_else(|e| e)
 }
 
@@ -5210,10 +5215,10 @@ fn set_charset(level: &Level, r: &Request, resp: &mut Response, to: String) {
 fn index_error(level: &Level, r: &Request, path: &std::path::Path, err: &std::io::Error) -> Response {
     let reason = os_error(err);
     if err.kind() == std::io::ErrorKind::PermissionDenied {
-        error_log(level, r, &format!("\"{}\" is forbidden {reason}", path.display()));
+        error_log(level, r, &format!("\"{}\" is forbidden {reason}", path_text(&path)));
         return special(403);
     }
-    if level.log_not_found { error_log(level, r, &format!("\"{}\" is not found {reason}", path.display())); }
+    if level.log_not_found { error_log(level, r, &format!("\"{}\" is not found {reason}", path_text(&path))); }
     special(404)
 }
 
@@ -5296,7 +5301,9 @@ fn log_line(logs: &[(Arc<crate::log::Log>, usize)], severity: &str, number: u64,
     let _ = write!(line, " [{severity}] {}#0: ", crate::log::pid());
     if number > 0 { let _ = write!(line, "*{number} "); }
     let _ = line.write_fmt(text);
-    logs.iter().filter(|l| least >= Some(l.1)).for_each(|l| { let _ = l.0.write_all(line.as_bytes()); });
+    let said = crate::vars::raw(&line);
+    logs.iter().filter(|l| least >= Some(l.1)).for_each(|l| { let _ = l.0.write_all(&said); });
+    drop(said);
     if line.capacity() > 4096 { return }
     line.clear();
     LINE.set(line);
@@ -5331,7 +5338,7 @@ fn file_at(level: &Level, r: &Request, path: PathBuf) -> Response {
                 libc::EACCES | libc::EMLINK | libc::ELOOP => (403, "error"),
                 _ => (500, "crit"),
             };
-            if code != 404 || level.log_not_found { log_at(level, r, severity, &format!("open() \"{}\" failed {}", path.display(), os_error(&e)), ""); }
+            if code != 404 || level.log_not_found { log_at(level, r, severity, &format!("open() \"{}\" failed {}", path_text(&path), os_error(&e)), ""); }
             return special(code);
         }
     };
@@ -5353,7 +5360,7 @@ fn file_at(level: &Level, r: &Request, path: PathBuf) -> Response {
     let path = gz.unwrap_or(path);
     let (file, directio) = match level.directio.filter(|&size| size <= meta.len()).map(|_| direct(&file)) {
         Some(Ok(own)) => (own.into(), (level.directio_alignment.max(1) as usize).next_power_of_two()),
-        Some(Err(e)) => { log_at(level, r, "alert", &format!("fcntl(O_DIRECT) \"{}\" failed {}", path.display(), os_error(&e)), ""); (file, 0) }
+        Some(Err(e)) => { log_at(level, r, "alert", &format!("fcntl(O_DIRECT) \"{}\" failed {}", path_text(&path), os_error(&e)), ""); (file, 0) }
         None => (file, 0),
     };
     let pool_missing = level.aio_pool.as_ref().filter(|_| r.method != "HEAD" && meta.len() > 0).map(|(pool, pools)| (pool.render(r, &Sent::default()), pools)).filter(|(name, pools)| !pools.iter().any(|p| p == name)).map(|(name, _)| name);
@@ -5540,7 +5547,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let scarce = cache.is_some() && !bypass && uses < level.proxy_cache_min_uses;
     let far = cache.is_some() && !bypass && !scarce && !range_cacheable(r, level.proxy_cache_max_range_offset);
     let cacheable = cache.is_some() && !bypass && !scarce && !far && !matches!(locked, Some(None));
-    let set_body = level.proxy_set_body.as_ref().map(|b| b.render(r, &sent).into_bytes());
+    let set_body = level.proxy_set_body.as_ref().map(|b| crate::vars::into_bytes(b.render(r, &sent)));
     let pass_body = level.proxy_pass_request_body && set_body.is_none();
     let file = r.body_file.as_ref().filter(|_| pass_body).and_then(|f| std::fs::File::open(f).ok()).and_then(|f| Some((f.metadata().ok()?.len(), Arc::new(f))));
     let body: &[u8] = match &set_body {
@@ -5569,7 +5576,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
                 Ok(packet) => packet,
                 Err(n) => { error_log(level, r, &format!("uwsgi request is too big: {n}")); return special(500) }
             };
-            if let Some(t) = &level.uwsgi_string { packet.extend_from_slice(t.as_bytes()) }
+            if let Some(t) = &level.uwsgi_string { packet.extend_from_slice(&crate::vars::raw(t)) }
             packet
         } else {
             params.scgi(r, &sent, if pass_body { length.unwrap_or(0) } else { 0 }, body.len())
@@ -5668,7 +5675,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         let (start, mut time, mut counted) = (crate::clock::tick_instant(), [None; 3], [0; 3]);
         let names = level.proxy_ssl.certificate_vars.as_ref().filter(|_| handshake).map(|(c, k, prefix)| (c.render(r, &Sent::default()), k.render(r, &Sent::default()), prefix));
         let tls = match (names.filter(|(c, ..)| !c.is_empty()), level.proxy_ssl.client().filter(|_| handshake)) {
-            (Some((c, k, prefix)), Some(base)) => match crate::tls::client_cert(base, (&prefix.join(c), &crate::tls::key_path(prefix, &k), level.proxy_ssl.password_file.as_deref()), level.proxy_ssl.certificate_cache.as_deref()) {
+            (Some((c, k, prefix)), Some(base)) => match crate::tls::client_cert(base, (&prefix.join(os_path(&c)), &crate::tls::key_path(prefix, &k), level.proxy_ssl.password_file.as_deref()), level.proxy_ssl.certificate_cache.as_deref()) {
                 Ok(tls) => Some(tls),
                 Err(e) => { error_log(level, r, &e); return special(500) }
             },
@@ -6056,7 +6063,7 @@ pub fn upstream_uri(p: Pass<'_>, r: &Request, prefix: &str) -> Result<(String, S
 }
 
 async fn resolved(host: &str, uri: String, p: &Proxy, level: &Level) -> Result<(String, String, Arc<Upstream>), u16> {
-    if let Some(path) = host.strip_prefix("unix:") { return Ok(("localhost".into(), uri, Arc::new(Upstream::new(vec![Peer::new(Addr::Unix(std::path::Path::new(path).into()))])))) }
+    if let Some(path) = host.strip_prefix("unix:") { return Ok(("localhost".into(), uri, Arc::new(Upstream::new(vec![Peer::new(Addr::Unix(os_path(path).into()))])))) }
     if let Some(up) = p.groups.iter().find(|g| g.0.eq_ignore_ascii_case(host)).map(|g| g.1) { return Ok((host.to_string(), uri, up.now())); }
     let (name, port) = crate::conf::host_port(host, if p.ssl { 443 } else { 80 }).ok_or(500u16)?;
     let implicit = p.implicit.lock().unwrap().get(&format!("{}:{port}", name.to_ascii_lowercase())).cloned();
@@ -6293,7 +6300,7 @@ fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std::fs::
                 return Ok((Response { status: 200, proxied: true, http09: true, unbuffered: true, rest: Some(Box::new(rest)), ..Response::default() }, None));
             };
             if let Some(given) = conn.slot.as_ref().and_then(|slot| slot.lock().unwrap().answered.take()) { break (Cow::Borrowed("HTTP/1.1"), Some(given.fields), end, (given.status, status_code(&answer))) }
-            let mut head = std::str::from_utf8(&answer[..end]).map_or_else(|_| Cow::Owned(crate::vars::text(&answer[..end])), Cow::Borrowed);
+            let mut head = crate::vars::as_text(&answer[..end]);
             if code.is_none() { head = cgi_head(&head, crate::fastcgi::head(&answer[..end]).map_err(|why| invalid(&why))?.map_or(200, |h| h.2)).into() }
             let status = code.or_else(|| status_code(head.as_bytes())).unwrap_or_default();
             if status != 103 { break (head, None, end, (status, code)) }
@@ -6302,7 +6309,7 @@ fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std::fs::
             let lines: String = fields.iter().filter(|(n, _)| !hidden(&level.proxy_hide_header, &level.proxy_pass_header, n)).map(|(n, v)| format!("{n}: {v}\r\n")).collect();
             if let Some(c) = client.as_deref_mut().filter(|c| hints && !lines.is_empty() && !matches!(c, Stream::Pipe(Pipe::Duplex(_)))) {
                 if let Some(handing) = c.handing() { *handing = None; }
-                Box::pin(write_all(c, format!("HTTP/1.1 103 Early Hints\r\n{lines}\r\n").as_bytes(), send_timeout(level))).await;
+                Box::pin(write_all(c, &crate::vars::raw(&format!("HTTP/1.1 103 Early Hints\r\n{lines}\r\n")), send_timeout(level))).await;
             }
             answer.drain(..end);
         };
@@ -7373,12 +7380,12 @@ pub(crate) mod tests {
 
     #[test]
     fn writes_the_head() {
-        let byte = crate::vars::text(b"/\xff");
+        let byte = "/\u{10FFFF}";
         let text = format!("http {{ server {{ keepalive_timeout 5 9; location / {{ add_header X \"\u{e9}\"; return 302 {byte}; }} location /a {{ return 200 ok; }} }} }}");
         let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let got = exchanged_bytes(&config.servers[0], "/");
         let has = |part: &[u8]| got.windows(part.len()).any(|w| w == part);
-        assert!(has(b"HTTP/1.1 302 Moved Temporarily\r\nServer: ") && has(b":8080/\xff\r\n") && has("X: \u{e9}\r\n\r\n".as_bytes()), "{}", String::from_utf8_lossy(&got));
+        assert!(has(b"HTTP/1.1 302 Moved Temporarily\r\nServer: ") && has(b":8080/\xf4\x8f\xbf\xbf\r\n") && has("X: \u{e9}\r\n\r\n".as_bytes()), "{}", String::from_utf8_lossy(&got));
         let got = exchanged(&config.servers[0], "/a");
         let (head, date) = got.split_once("Date: ").unwrap();
         assert_eq!((head, &date[29..]), (format!("HTTP/1.1 200 OK\r\nServer: {NAME}\r\n").as_str(), "\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"));
@@ -8655,11 +8662,12 @@ pub(crate) mod tests {
         assert_eq!(os_path("/a/\u{e9}").as_os_str().as_bytes(), "/a/\u{e9}".as_bytes());
         for base in ["", "/", "/r", "/r/", "/r\u{e9}", &crate::vars::text(b"/r\xff")] {
             for rest in ["", "/", "/a//b/", "/\u{1f600}", &crate::vars::text(b"/f\xfe")] {
-                assert_eq!(under(std::path::Path::new(base), rest).as_os_str(), os_path(&format!("{base}{rest}")).as_os_str());
+                assert_eq!(under(std::path::Path::new(base), rest).as_os_str(), os_path(&format!("{}{rest}", path_text(std::path::Path::new(base)))).as_os_str());
             }
         }
         let raw = std::path::Path::new(std::ffi::OsStr::from_bytes(b"/r\xff"));
-        assert_eq!(under(raw, "/f").as_os_str(), os_path(&format!("{}/f", raw.display())).as_os_str());
+        assert_eq!(under(raw, "/f").as_os_str().as_bytes(), b"/r\xff/f");
+        assert_eq!(under(raw, &crate::vars::text(b"/\xf4\x8f\xbc\xae")).as_os_str().as_bytes(), b"/r\xff/\xf4\x8f\xbc\xae");
     }
 
     #[test]
@@ -12895,6 +12903,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(get("/e").0, 500);
         assert_eq!(get("/e/").1, "x");
         assert_eq!(crate::vars::bytes(&decode("/%C3%A9%FF").unwrap()), b"/\xc3\xa9\xff");
+        assert_eq!(crate::vars::bytes(&decode(&crate::vars::text(b"/\xff%41\xf4\x8f\xbc\xae%F4%8F%BC%AF")).unwrap()), b"/\xffA\xf4\x8f\xbc\xae\xf4\x8f\xbc\xaf");
     }
 
     #[test]

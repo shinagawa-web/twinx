@@ -8,7 +8,7 @@ pub fn value(slot: &Slot, r: &Request, s: &Sent) -> Option<String> {
 fn cached(split: &Split, r: &Request, s: &Sent) -> String {
     let key = std::ptr::from_ref(split) as usize;
     if let Some(v) = r.shared.geo.borrow().iter().find(|v| v.0 == key && !split.volatile) { return v.1.clone() }
-    let value = split.find(murmur2(split.source.render(r, s).as_bytes())).to_string();
+    let value = split.find(murmur2(&crate::vars::into_bytes(split.source.render(r, s)))).to_string();
     if !split.volatile { r.shared.geo.borrow_mut().push((key, value.clone())) }
     value
 }

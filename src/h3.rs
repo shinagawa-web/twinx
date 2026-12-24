@@ -717,7 +717,7 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
     let Some((data, handshaking, conn)) = shaken else { return };
     let peer = conn.remote_address();
     let local = conn.local_ip().filter(|_| listen.ip().is_unspecified()).map_or(listen, |ip| SocketAddr::new(ip, listen.port()));
-    let mut session = crate::tls::Session { protocol: "TLSv1.3".into(), server_name: data.server_name.clone().unwrap_or_default(), reused: data.reused, alpn: String::from_utf8_lossy(&data.alpn).into(), cipher: data.cipher.clone(), ciphers: data.ciphers.clone(), ..crate::tls::Session::default() };
+    let mut session = crate::tls::Session { protocol: "TLSv1.3".into(), server_name: data.server_name.clone().unwrap_or_default(), reused: data.reused, alpn: crate::vars::text(&data.alpn), cipher: data.cipher.clone(), ciphers: data.ciphers.clone(), ..crate::tls::Session::default() };
     let chain = conn.peer_identity().and_then(|p| p.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>().ok()).map(|c| *c).unwrap_or_default();
     let server = crate::http::server(&config, listen, data.server_name.as_deref(), &Default::default()).0;
     if let Some(tls) = server.tls.as_ref().or(crate::http::default_server(&config, listen).tls.as_ref()) {

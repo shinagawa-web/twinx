@@ -117,8 +117,7 @@ pub fn built_conn<K>(plain: &[ConnPlain], zones: &[Arc<ConnZone<K>>]) -> Vec<Con
 fn key(of: &Template, r: &Request) -> Vec<u8> {
     let sent = Sent::default();
     let [Part::Var(var)] = of.0.as_slice() else { return crate::vars::into_bytes(of.render(r, &sent)) };
-    let value = var.value(r, &sent, &Now::default()).unwrap_or_default();
-    if crate::vars::plain(&value) { value } else { crate::vars::bytes(&crate::vars::text(&value)) }
+    var.value(r, &sent, &Now::default()).unwrap_or_default()
 }
 
 pub fn hold<'a>(limits: &'a [ConnLimit], r: &Request) -> Option<Result<Vec<Held>, &'a str>> {

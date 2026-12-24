@@ -430,9 +430,9 @@ impl Upstream {
         let learned = self.sticky_learn.as_ref().zip(session.as_deref()).and_then(|(l, id)| l.server(id));
         let hint = first(&self.sticky_route).or(cookie).or(learned);
         let hashed = match &self.balance {
-            Balance::Hash(k) => Hashed { addr: key(k).into_bytes(), hash: 0, rehash: 0, tries: 0, hint: None, session: None },
+            Balance::Hash(k) => Hashed { addr: crate::vars::into_bytes(key(k)), hash: 0, rehash: 0, tries: 0, hint: None, session: None },
             Balance::Consistent(k, points) => {
-                let addr = key(k).into_bytes();
+                let addr = crate::vars::into_bytes(key(k));
                 let hash = points.partition_point(|p| p.0 < crc32fast::hash(&addr)) as u64;
                 Hashed { addr, hash, rehash: 0, tries: 0, hint: None, session: None }
             }
