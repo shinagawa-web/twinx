@@ -92,6 +92,7 @@ for my $where ('buffered', 'unbuffered') {
 			my $path = "/$where/" . ($length || 'none') . "/$sent";
 			h2("$path/h2", $length, $sent);
 			h3("$path/h3", $length, $sent);
+			h1("$path/h1", $length, $sent);
 		}
 	}
 }
@@ -100,7 +101,7 @@ select undef, undef, undef, 0.3;
 
 $t->stop();
 
-diag($t->read_file('reset.log'));
+print STDERR $t->read_file('reset.log');
 ok(1);
 
 sub fields {
@@ -136,6 +137,16 @@ sub h3 {
 	select undef, undef, undef, 0.1;
 	$s->reset_stream($sid, 0x010c);
 	my $frames = $s->read(all => [{ type => 'RESET_STREAM' }], wait => 0.5);
-	diag("$path: " . join ' ', map { $_->{type}
-		. (defined $_->{code} ? " $_->{code}" : '') } @$frames);
+	print STDERR "$path: " . join(' ', map { $_->{type}
+		. (defined $_->{code} ? " $_->{code}" : '') } @$frames), "\n";
+}
+
+sub h1 {
+	my ($path, $length, $sent) = @_;
+	my $s = http("POST $path HTTP/1.1\r\nHost: localhost\r\n"
+		. ($length ? "Content-Length: $length\r\n\r\n$sent"
+			: "Transfer-Encoding: chunked\r\n\r\n"
+			. ($sent ? "3\r\nabc\r\n" : '')), start => 1);
+	select undef, undef, undef, 0.1;
+	close $s;
 }
