@@ -209,7 +209,7 @@ def open_files(server):
     for pid in server.pids():
         try:
             n += len(os.listdir(f"/proc/{pid}/fd"))
-        except (FileNotFoundError, ProcessLookupError):
+        except (FileNotFoundError, PermissionError, ProcessLookupError):
             pass
     return n
 
