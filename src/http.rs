@@ -256,20 +256,37 @@ pub(crate) async fn shut() {
 
 thread_local! {
     static BUSY: Cell<usize> = const { Cell::new(0) };
+    static HOLDERS: RefCell<std::collections::BTreeMap<u64, (&'static std::panic::Location<'static>, Instant)>> = const { RefCell::new(std::collections::BTreeMap::new()) };
+    static HOLDER: Cell<u64> = const { Cell::new(0) };
+    static TOLD_AT: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
-pub(crate) struct Busy(std::marker::PhantomData<*const ()>);
+pub(crate) fn exiting_for() -> Option<Duration> { TOLD_AT.get().map(|t| t.elapsed()) }
+
+pub(crate) fn holders() -> Vec<(u64, String, Duration)> {
+    HOLDERS.with_borrow(|h| h.iter().map(|(id, (at, made))| (*id, format!("{}:{}", at.file(), at.line()), made.elapsed())).collect())
+}
+
+pub(crate) struct Busy(u64, std::marker::PhantomData<*const ()>);
 
 impl Busy {
+    #[track_caller]
     pub(crate) fn new() -> Busy {
         BUSY.set(BUSY.get() + 1);
-        Busy(std::marker::PhantomData)
+        HOLDER.set(HOLDER.get() + 1);
+        let at = std::panic::Location::caller();
+        HOLDERS.with_borrow_mut(|h| h.insert(HOLDER.get(), (at, Instant::now())));
+        Busy(HOLDER.get(), std::marker::PhantomData)
     }
 }
 
 impl Drop for Busy {
     fn drop(&mut self) {
         BUSY.set(BUSY.get() - 1);
+        let held = HOLDERS.with_borrow_mut(|h| h.remove(&self.0));
+        if let (Some(t), Some((at, made))) = (exiting_for().filter(|t| t.as_secs() >= 33), held) {
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("STAY pid={} exiting_for={:.2} RELEASED holder={} at={}:{} held_for={:.1}\n", std::process::id(), t.as_secs_f64(), self.0, at.file(), at.line(), made.elapsed().as_secs_f64()).as_bytes());
+        }
     }
 }
 
@@ -455,6 +472,7 @@ impl Drop for Seat {
 
 pub async fn shut_down(accepting: Vec<JoinHandle<()>>, timeout: Option<Duration>) {
     let start = Instant::now();
+    TOLD_AT.set(Some(start));
     SHUTTING.store(true, Ordering::SeqCst);
     SHUTDOWN.notify_waiters();
     PLACES.with_borrow(|p| p.waiting.wake_all());
@@ -465,7 +483,7 @@ pub async fn shut_down(accepting: Vec<JoinHandle<()>>, timeout: Option<Duration>
     crate::h3::stay(BUSY.get(), start.elapsed(), false);
     while BUSY.get() > 0 && timeout.is_none_or(|t| start.elapsed() < t) {
         tokio::time::sleep(Duration::from_millis(10)).await;
-        if start.elapsed() >= told + Duration::from_secs(5) {
+        if start.elapsed() >= told + Duration::from_secs(if told.as_secs() >= 33 { 1 } else if told.as_secs() >= 30 { 3 } else { 5 }) {
             told = start.elapsed();
             crate::h3::stay(BUSY.get(), told, false);
         }
@@ -1149,7 +1167,7 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
             }
         };
         if buf.is_empty() { recycle(std::mem::take(&mut buf)); }
-        let busy = fresh.take().unwrap_or_else(Busy::new);
+        let busy = fresh.take().unwrap_or_else(|| Busy::new());
         r.shared.reset_timedout.set(level.reset_timedout_connection);
         idle = exchange(&mut stream, server, &r, parsed, found, local, &buf).await;
         min_idle = level.keepalive_min_timeout;
@@ -7106,7 +7124,7 @@ pub(crate) mod tests {
         block_on(async {
             let Stream::Tcp(stream) = pair().await.0 else { unreachable!() };
             let addr = "127.0.0.1:80".parse().unwrap();
-            let future = std::mem::ManuallyDrop::new(serving(Arc::new(config), stream, false, (addr, addr, (addr, 0)), Busy(std::marker::PhantomData)));
+            let future = std::mem::ManuallyDrop::new(serving(Arc::new(config), stream, false, (addr, addr, (addr, 0)), Busy(0, std::marker::PhantomData)));
             let size = size_of_val(&*future);
             assert!(size < 1536, "{size} bytes");
         });

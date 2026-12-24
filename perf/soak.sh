@@ -22,7 +22,7 @@ case "${1:-}" in
     ports=$(sed -n 's/^reserved_ports=//p' "$root/run.sh")
     docker run "${common[@]}" --network none --memory 4g --pids-limit 32768 --ulimit nofile=65536:65536 \
       --sysctl net.ipv4.ip_local_port_range="1024 65535" --sysctl net.ipv4.ip_local_reserved_ports="$ports" \
-      --sysctl net.ipv4.tcp_tw_reuse=1 --tmpfs /work:rw,exec,size=2g \
+      -e RELOAD_EVERY="${RELOAD_EVERY:-60}" --sysctl net.ipv4.tcp_tw_reuse=1 --tmpfs /work:rw,exec,size=2g \
       -v "$binary:/twinx/twinx:ro" -v "$root/lib/soak.py:/perf/soak.py:ro" -v "$out:/results" \
       "$image" python3 /perf/soak.py --twinx /twinx/twinx --load "$load" --seconds "$seconds" --out /results
     ;;

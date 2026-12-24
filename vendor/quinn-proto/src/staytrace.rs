@@ -25,6 +25,12 @@ pub struct Trace {
     pub pto: Duration,
     pub pto_count: u32,
     pub blocked: bool,
+    pub space: String,
+    pub handshaking: bool,
+    pub last_in: usize,
+    pub in_flight: u64,
+    pub noted: Option<Instant>,
+    pub timers: Vec<(String, Instant)>,
 }
 
 static ALL: Mutex<BTreeMap<u64, Trace>> = Mutex::new(BTreeMap::new());
@@ -39,7 +45,7 @@ pub(crate) struct Guard(u64);
 impl Guard {
     pub(crate) fn new(remote: SocketAddr) -> Self {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let t = Trace { made: Instant::now(), state: "new", remote, received: None, sent: None, authed_at: None, authed: 0, packets_in: 0, packets_out: 0, local: 0, peer: 0, negotiated: None, idle: None, close: None, next: None, rtt: Duration::ZERO, pto: Duration::ZERO, pto_count: 0, blocked: false };
+        let t = Trace { made: Instant::now(), state: "new", remote, received: None, sent: None, authed_at: None, authed: 0, packets_in: 0, packets_out: 0, local: 0, peer: 0, negotiated: None, idle: None, close: None, next: None, rtt: Duration::ZERO, pto: Duration::ZERO, pto_count: 0, blocked: false, space: String::new(), handshaking: true, last_in: 0, in_flight: 0, noted: None, timers: Vec::new() };
         ALL.lock().unwrap().insert(id, t);
         Self(id)
     }

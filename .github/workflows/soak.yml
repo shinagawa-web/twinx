@@ -11,11 +11,6 @@ on:
         description: The commit, branch or tag of twinx
         default: main
         required: true
-  pull_request:
-    paths:
-      - .github/workflows/soak.yml
-      - perf/soak.sh
-      - perf/lib/soak.py
 
 permissions:
   contents: read
@@ -95,6 +90,12 @@ jobs:
       fail-fast: false
       matrix:
         load: [reload]
+        case:
+          - { job: 1, every: 60 }
+          - { job: 2, every: 45 }
+          - { job: 3, every: 45 }
+          - { job: 4, every: 90 }
+          - { job: 5, every: 90 }
     steps:
       - uses: actions/checkout@v7
         with:
@@ -107,10 +108,16 @@ jobs:
       - name: Measure
         env:
           LOAD: ${{ matrix.load }}
+          RELOAD_EVERY: ${{ matrix.case.every }}
           SECONDS_EACH: ${{ needs.binary.outputs.seconds }}
         run: |
           chmod +x twinx
           perf/soak.sh run twinx "$LOAD" "$SECONDS_EACH" out
+
+      - name: Show the trace after 33 s
+        if: always()
+        run: |
+          cat out/twinx-*.txt | grep -a '^STAY' | grep -aE 'END|EXIT|SIGNAL|RELEASED|exiting_for=(3[3-9]|[4-9][0-9]|1[0-9][0-9])[.]' || true
 
       - name: Write the summary
         if: always()
@@ -121,5 +128,5 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: soak-${{ matrix.load }}
+          name: soak-${{ matrix.case.job }}-every-${{ matrix.case.every }}
           path: out/

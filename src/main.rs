@@ -703,7 +703,8 @@ async fn quit(config: &conf::Config, signals: &tokio::io::unix::AsyncFd<std::os:
             }
         }
     };
-    tokio::select! { biased; () = terminate => {}, () = shutting => {} }
+    let why = tokio::select! { biased; () = terminate => "a terminating signal", () = shutting => "shut_down returned" };
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("STAY pid={} exiting_for={:.2} EXIT why={why}\n", std::process::id(), http::exiting_for().unwrap_or_default().as_secs_f64()).as_bytes());
 }
 
 fn reopen(config: &conf::Config, owner: Option<libc::uid_t>) {
@@ -758,6 +759,7 @@ fn signal_fd(set: &sigset_t) -> std::io::Result<tokio::io::unix::AsyncFd<std::os
 
 async fn heard(config: &conf::Config, signals: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>, single: bool) -> c_int {
     let (sig, from) = next_signal(signals).await;
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("STAY pid={} exiting_for={:.2} SIGNAL {sig} from={from}\n", std::process::id(), http::exiting_for().unwrap_or_default().as_secs_f64()).as_bytes());
     let daemonized = DAEMONIZED.load(std::sync::atomic::Ordering::Relaxed);
     if single {
         log(&config.notice_logs, "notice", &signal_line(sig, from, master_action(sig, daemonized, false)));

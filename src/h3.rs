@@ -578,6 +578,8 @@ impl quinn::crypto::Session for Tracked {
 
 async fn accept(config: Arc<Config>, endpoint: quinn::Endpoint, addr: SocketAddr) {
     let _busy = Busy::new();
+    ENDPOINTS.with_borrow_mut(|e| e.push((addr, endpoint.clone())));
+    let _known = Known(addr);
     let level = &crate::http::default_server(&config, addr).level;
     let (retry, expired) = (level.quic_retry, level.keepalive_timeout.is_zero());
     loop {
@@ -642,6 +644,19 @@ thread_local! {
     static PHASES: RefCell<std::collections::BTreeMap<SocketAddr, &'static str>> = const { RefCell::new(std::collections::BTreeMap::new()) };
 }
 
+thread_local! {
+    static ENDPOINTS: RefCell<Vec<(SocketAddr, quinn::Endpoint)>> = const { RefCell::new(Vec::new()) };
+}
+
+struct Known(SocketAddr);
+
+impl Drop for Known {
+    fn drop(&mut self) {
+        let gone = ENDPOINTS.with_borrow_mut(|e| e.iter().position(|(a, _)| *a == self.0).map(|i| e.remove(i)));
+        drop(gone);
+    }
+}
+
 struct Phase(SocketAddr);
 
 impl Phase {
@@ -660,14 +675,20 @@ pub(crate) fn stay(busy: usize, since: std::time::Duration, last: bool) {
     let (all, phases) = (quinn_proto::staytrace::all(), PHASES.with_borrow(Clone::clone));
     let head = format!("STAY t={} pid={} exiting_for={:.1}", crate::clock::local().format("%H:%M:%S"), std::process::id(), since.as_secs_f64());
     let mut out = format!("{head} {} busy={busy} tasks={} quic={}\n", if last { "END" } else { "still" }, phases.len(), all.len());
+    ENDPOINTS.with_borrow(|e| for (addr, endpoint) in e {
+        let _ = writeln!(out, "{head} endpoint={addr} open_connections={}", endpoint.open_connections());
+    });
+    for (id, at, held) in crate::http::holders() {
+        let _ = writeln!(out, "{head} holder={id} at={at} held_for={:.1}", held.as_secs_f64());
+    }
     for (id, t) in &all {
-        let _ = writeln!(out, "{head} conn={id} port={} made_ago={} state={} task={} recv_ago={} authed_ago={} sent_ago={} in={} authed={} out={} idle_local={} idle_peer={} idle_used={:?} idle_left={} close_left={} next={} rtt={:?} pto={:?} pto_count={} amp_blocked={}",
-            t.remote.port(), ago(Some(t.made)), t.state, phases.get(&t.remote).unwrap_or(&"gone"), ago(t.received), ago(t.authed_at), ago(t.sent), t.packets_in, t.authed, t.packets_out, t.local, t.peer, t.negotiated, left(t.idle), left(t.close), left(t.next), t.rtt, t.pto, t.pto_count, t.blocked);
+        let _ = writeln!(out, "{head} conn={id} port={} made_ago={} state={} task={} recv_ago={} authed_ago={} sent_ago={} in={} authed={} out={} idle_local={} idle_peer={} idle_used={:?} idle_left={} close_left={} next={} rtt={:?} pto={:?} pto_count={} amp_blocked={} space={} tls_handshaking={} last_in_bytes={} unacked_bytes={} noted_ago={} timers=[{}]",
+            t.remote.port(), ago(Some(t.made)), t.state, phases.get(&t.remote).unwrap_or(&"gone"), ago(t.received), ago(t.authed_at), ago(t.sent), t.packets_in, t.authed, t.packets_out, t.local, t.peer, t.negotiated, left(t.idle), left(t.close), left(t.next), t.rtt, t.pto, t.pto_count, t.blocked, t.space, t.handshaking, t.last_in, t.in_flight, ago(t.noted), t.timers.iter().map(|(n, at)| format!("{n}:{:+.2}", if *at > now { (*at - now).as_secs_f64() } else { -(now - *at).as_secs_f64() })).collect::<Vec<_>>().join(" "));
     }
     for (addr, phase) in phases.iter().filter(|(a, _)| !all.iter().any(|(_, t)| t.remote == **a)) {
         let _ = writeln!(out, "{head} task without connection port={} phase={phase}", addr.port());
     }
-    eprint!("{out}");
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), out.as_bytes());
 }
 
 async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: SocketAddr, _busy: Busy) {

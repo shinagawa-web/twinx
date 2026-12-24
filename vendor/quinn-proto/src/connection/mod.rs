@@ -496,6 +496,11 @@ impl Connection {
             t.pto = pto;
             t.pto_count = self.pto_count;
             t.blocked = blocked;
+            t.space = format!("{:?}", self.highest_space);
+            t.handshaking = self.crypto.is_handshaking();
+            t.in_flight = self.path.in_flight.bytes;
+            t.noted = Some(now);
+            t.timers = Timer::VALUES.iter().filter_map(|&k| self.timers.get(k).map(|at| (format!("{k:?}"), at))).collect();
         });
     }
 
@@ -1163,7 +1168,11 @@ impl Connection {
     /// extracted through the relevant methods.
     pub fn handle_event(&mut self, event: ConnectionEvent) {
         let at = match &event.0 {
-            ConnectionEventInner::Datagram(d) => Some(d.now),
+            ConnectionEventInner::Datagram(d) => {
+                let len = d.first_decode.len() + d.remaining.as_ref().map_or(0, |r| r.len());
+                self.trace.with(|t| t.last_in = len);
+                Some(d.now)
+            }
             _ => None,
         };
         self.handle_event_inner(event);

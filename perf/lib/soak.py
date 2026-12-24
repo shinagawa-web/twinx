@@ -242,11 +242,20 @@ def watch(servers, seconds, reload_at, load_cpu, begun, samples, load, failures)
                                   **({"old_worker": bool(old[name])} if reload_at else {})})
             if old[name]:
                 old[name] &= workers(s)
+                if (since := i - max(r for r in reload_at if r < i)) >= 33:
+                    for pid in old[name]:
+                        try:
+                            with open(f"/proc/{pid}/status") as f:
+                                state = re.findall(r"^(?:State|VmRSS):.*", f.read(), re.M)
+                            print(f"OLD {name} pid={pid} second={i} since_reload={since} {state}", flush=True)
+                        except OSError:
+                            pass
             ticks[name] = sum(used)
         at, busy = now, b
         if i in reload_at:
             for name, s in servers.items():
                 old[name] = workers(s)
+                print(f"RELOAD {name} second={i} at={time.strftime('%H:%M:%S')} workers={sorted(old[name])}", flush=True)
                 os.kill(s.proc.pid, signal.SIGHUP)
 
 
@@ -386,7 +395,7 @@ def summary(r):
 
 def measure(args):
     kinds, reloads = CHURN if args.load == "churn" else STEADY, args.load == "reload"
-    every = min(60, args.seconds // 2)
+    every = min(int(os.environ.get("RELOAD_EVERY", "60")), args.seconds // 2)
     reload_at = list(range(every, args.seconds, every)) if reloads else []
     mine = sorted(os.sched_getaffinity(0))
     if len(mine) < 4:
