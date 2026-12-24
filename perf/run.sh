@@ -98,8 +98,12 @@ if [ -n "$pr" ]; then
   labels=(--twinx-label "#$pr ${head:0:7}")
 elif [ -n "$ref" ]; then
   head=$(gh api "repos/$repo/commits/$ref" -q .sha)
-  fetch twinx "$head"
-  labels=(--twinx-label "$ref ${head:0:7}")
+  gh run download 51469624214 -R "$repo" -n "dist-$arch" -D "$work/dist"
+  cp "$work/dist/twinx-v0.15.0-$arch-linux-gnu" "$work/twinx"
+  chmod +x "$work/twinx"
+  echo "dbe2047ab6cb4f97fde43e6e5da68d208c7b9734b0e66cc1f34cc4facedb86b6  $work/twinx" | sha256sum -c -
+  kind=binary at=$head
+  labels=(--twinx-label "guided ${head:0:7}")
 else
   fetch twinx "$tag"
   labels=()
@@ -157,7 +161,7 @@ rm -rf "$work/out" && mkdir -p "$work/out"
 image=ghcr.io/shinagawa-web/twinx/perf:$(bash lib/image-tag.sh)
 docker image inspect "$image" >/dev/null 2>&1 || docker pull -q "$image" >/dev/null 2>&1 ||
   docker build -q -t "$image" lib >/dev/null
-caps=(); for a in "$@"; do [ "$a" != --profile ] || caps=(--cap-add PERFMON); done
+caps=(); for a in "$@"; do [ "$a" != --profile ] || caps=(--cap-add PERFMON --cap-add SYS_PTRACE); done
 # Loopback only. 1000 clients and their proxied connections need file
 # descriptors, local ports and, up to v0.3.0, a thread per connection.
 exec docker run --rm --network none --user "$(id -u):$(id -g)" --cap-drop ALL "${caps[@]}" --security-opt no-new-privileges \

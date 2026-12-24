@@ -632,7 +632,17 @@ def udp_load(port, q, seconds, load_cpu):
         return {"error": "the UDP load printed no result"}
 
 
-TOOLS = {"wrk": wrk, "h2load": h2load, "s_time": s_time, "websocket": websocket_load, "udp": udp_load}
+def gap_load(port, q, seconds, load_cpu):
+    cmd = ["taskset", "-c", cpu_list(load_cpu), "python3", "/perf/gap.py", str(port), str(q["connections"]), str(seconds),
+           str(len(load_cpu)), "2" if q.get("burst") else "1" if q.get("close") else "0", q["path"], "1" if q.get("nodelay") else "0"]
+    out = subprocess.run(cmd, capture_output=True, text=True, timeout=seconds + 60)
+    try:
+        return json.loads(out.stdout)
+    except ValueError:
+        return {"error": out.stderr[-600:]}
+
+
+TOOLS = {"gap": gap_load, "wrk": wrk, "h2load": h2load, "s_time": s_time, "websocket": websocket_load, "udp": udp_load}
 
 
 def load(port, q, seconds, load_cpu):
@@ -1001,6 +1011,100 @@ def main():
         open(path, "w").write(f"# {q['name']}\n" + (report.stdout if report.returncode == 0 and report.stdout.strip()
                                                      else f"perf record: {recorded}\nperf report: {report.stderr}"))
 
+    def look(q):
+        def say(*a):
+            print("LOOK", *a, flush=True)
+
+        def up(name, q=q):
+            state = prepare(q, [name], answers)[name]
+            if "not_measured" in state:
+                raise RuntimeError(state["not_measured"])
+            return servers[name]
+
+        if q.get("reload"):
+            one = {**q, "http": q["http"].split(" server {")[0]}
+            for turn in range(2):
+                for label, v in (("200 certificates", q), ("1 certificate", one)):
+                    for name in ("nginx", "twinx"):
+                        s = up(name, v)
+                        timeline(say, turn, label, name, s, v)
+                        stop(name)
+        else:
+            for turn in range(2):
+                for name in ("nginx", "twinx"):
+                    s = up(name)
+                    r = load(s.port, {**q, "tool": "gap"}, 6, load_cpu)
+                    r.pop("events", None)
+                    say("closed", turn, name, json.dumps(r))
+                    stop(name)
+
+    def timeline(say, turn, label, name, s, q):
+        def spent(pid):
+            try:
+                a = open(f"/proc/{pid}/schedstat").read().split()
+                return int(a[0]) / 1e6, int(a[1]) / 1e6
+            except (OSError, IndexError, ValueError):
+                return None
+
+        master, hups, samples, over = s.proc.pid, [], [], threading.Event()
+
+        def watch():
+            time.sleep(1)
+            due = time.monotonic()
+            for _ in range(6):
+                time.sleep(max(0, due - time.monotonic()))
+                due += 0.8
+                old = s.children()
+                hups.append(time.monotonic())
+                os.kill(master, signal.SIGHUP)
+                rows = []
+                while time.monotonic() < hups[-1] + 0.6:
+                    kids = open(f"/proc/{master}/task/{master}/children").read().split()
+                    rows.append((round((time.monotonic() - hups[-1]) * 1000, 1), spent(master), {int(k): spent(k) for k in kids}))
+                    time.sleep(0.001)
+                samples.append((old, rows))
+            over.set()
+
+        thread = threading.Thread(target=watch)
+        thread.start()
+        r = load(s.port, {**q, "tool": "gap"}, 7, load_cpu)
+        thread.join()
+        events = r.pop("events", [])
+        say(turn, label, name, "ALL", json.dumps(r))
+        parts = {}
+        for n, (old, rows) in enumerate(samples):
+            first = rows[0]
+            born = next((t for t, _, kids in rows if set(kids) - set(old)), None)
+            new = next((k for _, _, kids in rows for k in kids if k not in old), None)
+            gone = next((t for t, _, kids in rows if born and t > born and not set(kids) & set(old)), None)
+            at = lambda ms, who: next((v for t, m, kids in reversed(rows) if t <= ms for v in [m if who == master else kids.get(who)] if v), (0, 0))
+            olds = [k for k in old if k in first[2]]
+            row = {"born": born, "old_gone": gone,
+                   "master_cpu_wait_to_born": [round(a - b, 1) for a, b in zip(at(born or 0, master), first[1])],
+                   "master_cpu_wait_all": [round(a - b, 1) for a, b in zip(at(600, master), first[1])],
+                   "old_cpu_wait_to_born": [round(a - b, 1) for a, b in zip(at(born or 0, olds[0]), first[2][olds[0]])] if olds and first[2][olds[0]] else None,
+                   "new_cpu_wait_at": {ms: [round(x, 1) for x in at((born or 0) + ms, new)] for ms in (5, 10, 20, 50, 90, 110, 130, 160)}}
+            say(turn, label, name, "reload", n, json.dumps(row))
+            mine = [e for e in events if hups[n] - 0.02 <= e[1] < hups[n] + 0.7]
+            kept = [e for e in mine if not e[2]]
+            fresh = [e for e in mine if e[2]]
+            ms = lambda v: round(1000 * sum(v), 1)
+            before = [e for e in kept if (e[0] - hups[n]) * 1000 < (born or 0)]
+            after = [e for e in kept if (e[0] - hups[n]) * 1000 >= (born or 0)]
+            row = {"kept_before_fork": [len(before), ms(e[1] - e[0] for e in before)], "kept_after_fork": [len(after), ms(e[1] - e[0] for e in after)],
+                   "kept_after_at": sorted(round((e[0] - hups[n]) * 1000) for e in after)[::8],
+                   "fresh": [len(fresh), ms(e[1] - e[0] for e in fresh)], "fresh_until_reconnect": ms(e[3] - e[0] for e in fresh),
+                   "fresh_handshake": ms(e[4] - e[3] for e in fresh), "fresh_request": ms(e[1] - e[4] for e in fresh),
+                   "fresh_from_to": [round((min(e[0] for e in fresh) - hups[n]) * 1000, 1), round((max(e[1] for e in fresh) - hups[n]) * 1000, 1)] if fresh else None,
+                   "longest": round(max([(e[1] - e[0]) * 1000 for e in mine] or [0]), 1)}
+            say(turn, label, name, "waits", n, json.dumps(row))
+            for k in ("kept_before_fork", "kept_after_fork", "fresh"):
+                parts.setdefault(k, []).append(row[k][1])
+            for k in ("fresh_until_reconnect", "fresh_handshake", "fresh_request", "longest"):
+                parts.setdefault(k, []).append(row[k])
+        say(turn, label, name, "MEAN", json.dumps({k: round(sum(v) / len(v), 1) for k, v in parts.items()}))
+
+    answers = None
     profiles = f"{os.path.dirname(os.path.abspath(args.out))}/profile"
     scenarios = []
     for q in wanted:
@@ -1016,7 +1120,7 @@ def main():
             load(q["direct"], straight, warmup, load_cpu)
             sc["direct_load"] = load(q["direct"], straight, seconds, load_cpu)
         runs, state, measuring = {n: [] for n in names}, {}, names
-        scenario_rounds = 1 if args.quick else q.get("rounds", rounds)
+        scenario_rounds = 1 if args.quick or args.profile else q.get("rounds", rounds)
         wanted_seconds = seconds if args.quick else q.get("seconds", seconds)
 
         def run(s):
@@ -1065,7 +1169,13 @@ def main():
             if not measuring:
                 break
         if args.profile and "not_measured" not in state["twinx"]:
-            profile(q, state["nginx"]["answer"], run)
+            answers = state["nginx"]["answer"]
+            os.makedirs(profiles, exist_ok=True)
+            open(f"{profiles}/none", "w").write("printed in the job")
+            try:
+                look(q)
+            except Exception as e:
+                print(f"LOOK failed {e!r}", flush=True)
         sc["rounds"] = scenario_rounds
         sc["servers"] = {n: {**state[n], "median": median_of(runs[n]), "error_sums": error_sums(runs[n]), "runs": runs[n]} for n in names}
         scenarios.append(sc)
