@@ -334,6 +334,7 @@ pub fn raw(s: &str) -> std::borrow::Cow<'_, [u8]> {
 
 pub fn push_text(out: &mut String, b: Vec<u8>) {
     match String::from_utf8(b) {
+        Ok(s) if odd(s.as_bytes()) => out.push_str(&text(s.as_bytes())),
         Ok(s) if out.is_empty() => *out = s,
         Ok(s) => out.push_str(&s),
         Err(e) => out.push_str(&text(e.as_bytes())),
@@ -341,13 +342,33 @@ pub fn push_text(out: &mut String, b: Vec<u8>) {
 }
 
 pub fn text(b: &[u8]) -> String {
-    if let Ok(s) = std::str::from_utf8(b) { return s.to_string() }
+    as_text(b).into_owned()
+}
+
+pub fn as_text(b: &[u8]) -> std::borrow::Cow<'_, str> {
+    match std::str::from_utf8(b) {
+        Ok(s) if !odd(b) => s.into(),
+        _ => escaped(b).into(),
+    }
+}
+
+#[cold]
+fn escaped(b: &[u8]) -> String {
     let mut out = String::with_capacity(b.len());
+    let kept = |out: &mut String, bytes: &[u8]| out.extend(bytes.iter().filter_map(|&c| char::from_u32(0x10FF00 + c as u32)));
     for chunk in b.utf8_chunks() {
-        out.push_str(chunk.valid());
-        out.extend(chunk.invalid().iter().filter_map(|&c| char::from_u32(0x10FF00 + c as u32)));
+        for piece in chunk.valid().split_inclusive(|c| c >= '\u{10FF00}') {
+            let own = piece.char_indices().next_back().filter(|c| c.1 >= '\u{10FF00}').map_or(piece.len(), |c| c.0);
+            out.push_str(&piece[..own]);
+            kept(&mut out, &piece.as_bytes()[own..]);
+        }
+        kept(&mut out, chunk.invalid());
     }
     out
+}
+
+pub fn odd(utf8: &[u8]) -> bool {
+    !utf8.is_ascii() && !plain(utf8) && utf8.windows(3).any(|w| w[0] == 0xf4 && w[1] == 0x8f && w[2] >= 0xbc)
 }
 
 pub fn plain(utf8: &[u8]) -> bool {
@@ -357,6 +378,28 @@ pub fn plain(utf8: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_byte_is_kept_as_text() {
+        let kept = |b: &[u8]| {
+            let t = text(b);
+            assert_eq!((bytes(&t), &*raw(&t), &*as_text(b)), (b.to_vec(), b, &*t), "{b:x?}");
+            let mut pushed = String::new();
+            for part in [b, b] { push_text(&mut pushed, part.to_vec()) }
+            assert_eq!(bytes(&pushed), [b, b].concat(), "{b:x?}");
+            assert!(t.chars().filter(|c| *c >= '\u{10FF00}').all(|c| b.contains(&(c as u32 as u8))), "{b:x?}");
+        };
+        for n in 0x10FEFE..=0x10FFFF {
+            let c = char::from_u32(n).unwrap().to_string();
+            let c = c.as_bytes();
+            assert_eq!(odd(c), n >= 0x10FF00, "{n:x}");
+            for b in [c.to_vec(), [b"/a", c, b"b"].concat(), [c, c].concat(), [b"\xff", c, b"\xf4\x8f"].concat(), [&c[1..], c, &c[..3]].concat(), ["\u{e9}\u{10FEFF}".as_bytes(), c, "\u{1f600}".as_bytes()].concat()] { kept(&b) }
+        }
+        for b in [&b""[..], b"/a?b=c", "\u{e9}\u{1f600}\u{100000}".as_bytes(), b"\xf4", b"\xf4\x8f\xbc", b"\xf4\x90\x80\x80\x00", b"\xc3(\xf0\x9f"] { kept(b) }
+        for a in 0..=255 { for b in 0..=255 { kept(&[a, b]) } }
+        assert!(matches!(as_text(b"/a?b=c"), std::borrow::Cow::Borrowed(_)));
+        assert_eq!(text("\u{10FF2E}".as_bytes()), "\u{10FFF4}\u{10FF8F}\u{10FFBC}\u{10FFAE}");
+    }
 
     #[test]
     fn the_last_of_geo_map_and_split_clients_defines_a_name() {

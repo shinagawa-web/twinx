@@ -262,7 +262,7 @@ pub struct AnsweredUp { pub(crate) length: usize, pub(crate) fields: crate::vars
 impl AnsweredUp {
     fn new(status: u16, block: &Block) -> AnsweredUp {
         let (mut length, mut fields) = (17, crate::vars::Head::with_room(block.bytes.len()));
-        let whole = std::str::from_utf8(&block.bytes).unwrap_or_default();
+        let whole = std::str::from_utf8(&block.bytes).ok().filter(|_| !twinx_engine::vars::odd(&block.bytes)).unwrap_or_default();
         let string = |from: usize, to: usize| whole.get(from..to).map_or_else(|| Cow::Owned(crate::vars::text(&block.bytes[from..to])), Cow::Borrowed);
         let mut start = 0;
         for &(name, end) in &block.ends {
@@ -484,7 +484,7 @@ impl Asked {
 
     fn new(mut head: Block, ended: bool) -> Asked {
         let named = head.fields().skip(1).all(|(name, _)| !name.is_empty());
-        let plain = std::str::from_utf8(&head.bytes).is_ok_and(|text| head.ends.iter().all(|e| text.is_char_boundary(e.0) && text.is_char_boundary(e.1)));
+        let plain = std::str::from_utf8(&head.bytes).is_ok_and(|text| head.ends.iter().all(|e| text.is_char_boundary(e.0) && text.is_char_boundary(e.1))) && !twinx_engine::vars::odd(&head.bytes);
         if !named || !plain {
             let line = head.fields().next().map_or(&[][..], |(line, _)| line);
             return Asked::Text(head_text(line, head.fields().skip(1)))
@@ -2439,7 +2439,7 @@ mod tests {
 
     #[test]
     fn fields_are_text_each_for_itself() {
-        for fields in [&[(&b"a"[..], &b" b "[..]), (b"c", "\u{e9}".as_bytes())][..], &[(b"a\xc3", b"\xa9"), (b"b", b"c")], &[(b"a", b"\xff"), (b"b", "\u{e9}".as_bytes())], &[(b"a", b"")]] {
+        for fields in [&[(&b"a"[..], &b" b "[..]), (b"c", "\u{e9}".as_bytes())][..], &[(b"a\xc3", b"\xa9"), (b"b", b"c")], &[(b"a", b"\xff"), (b"b", "\u{e9}".as_bytes())], &[(b"a", b"")], &[(b"a", "\u{10FF2E}".as_bytes()), (b"b", b"c")]] {
             let mut block = Block::default();
             block.add(&[b":status"], &[b"200"]);
             for (n, v) in fields { block.add(&[n], &[v]); }
@@ -2448,6 +2448,20 @@ mod tests {
             let got = AnsweredUp::new(200, &block);
             assert_eq!(format!("{:?}", got.fields), format!("{want:?}"));
             assert_eq!(got.length, 17 + fields.iter().map(|(n, v)| n.len() + v.len() + 4).sum::<usize>());
+        }
+    }
+
+    #[test]
+    fn a_request_of_the_last_characters_is_read_from_its_bytes() {
+        for (value, handed) in [("\u{10FEFF}\u{e9}", true), ("\u{10FF0A}", false), ("a\u{10FFFF}", false)] {
+            let path = format!("/{value}");
+            for fields in [[(":path", path.as_str()), ("x", "a")], [(":path", "/"), ("x", value)]] {
+                let fields = [(":method", "GET"), (":scheme", "http"), (":authority", "a"), fields[0], fields[1]];
+                let asked = request(fields.iter().map(|(n, v)| (n.as_bytes(), v.as_bytes())), true, b"HTTP/2.0").unwrap().asked;
+                let text = match &asked { Asked::Fields(f) => f.text(), Asked::Text(t) => t.clone() };
+                assert_eq!(matches!(asked, Asked::Fields(_)), handed, "{fields:?}");
+                assert!(text.windows(value.len()).any(|w| w == value.as_bytes()), "{fields:?}");
+            }
         }
     }
 

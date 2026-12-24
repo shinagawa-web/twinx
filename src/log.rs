@@ -182,7 +182,7 @@ impl AccessLog {
             (Target::File(file), None) => drop(file.write_all(&line)),
             (Target::Path(_), _) if !level.alias.as_deref().unwrap_or(&level.root).is_dir() => {}
             (Target::Path(path), _) => {
-                let path = PathBuf::from(path.render(r, s));
+                let path = twinx_engine::try_files::os_path(&path.render(r, s));
                 match &level.log_cache {
                     Some(cache) => cache.write(&path, &line),
                     None => drop(open(&path).and_then(|mut f| f.write_all(&line))),

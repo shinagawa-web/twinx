@@ -65,7 +65,7 @@ fn command(b: &[u8], value_len: usize) -> Option<(Piece, usize)> {
                 c => { value.push(c); j += 1 }
             }
         }
-        params.push((String::from_utf8_lossy(&b[after..key_end]).to_ascii_lowercase(), String::from_utf8_lossy(&value).into_owned()));
+        params.push((String::from_utf8_lossy(&b[after..key_end]).to_ascii_lowercase(), crate::vars::text(&value)));
         i = j + 1;
     }
 }
@@ -75,7 +75,7 @@ pub fn evaluate(s: &str, lookup: impl Fn(&str) -> Option<Vec<u8>>) -> Result<Vec
 }
 
 fn expand(s: &str, lookup: &impl Fn(&str) -> Option<Vec<u8>>, strict: bool) -> Result<Vec<u8>, ()> {
-    let (b, mut out, mut i) = (s.as_bytes(), Vec::new(), 0);
+    let (b, mut out, mut i) = (crate::vars::raw(s), Vec::new(), 0);
     while i < b.len() {
         match b[i] {
             b'\\' if b.get(i + 1) == Some(&b'$') => { out.push(b'$'); i += 2 }
@@ -85,7 +85,7 @@ fn expand(s: &str, lookup: &impl Fn(&str) -> Option<Vec<u8>>, strict: bool) -> R
                 let to = from + b[from..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_').count();
                 if !strict && to == from { out.push(b'$'); i += 1; continue }
                 if to == from || braced && b.get(to) != Some(&b'}') { return Err(()) }
-                out.extend(lookup(&s[from..to]).unwrap_or_default());
+                out.extend(lookup(std::str::from_utf8(&b[from..to]).unwrap_or_default()).unwrap_or_default());
                 i = to + braced as usize;
             }
             c => { out.push(c); i += 1 }
@@ -122,7 +122,7 @@ pub fn test(expr: &str, steps: &twinx_engine::backtrack::Steps, lookup: impl Fn(
     let right = right.trim_start_matches([' ', '\t']);
     let (matched, captures) = match right.strip_prefix('/').and_then(|r| r.strip_suffix('/')) {
         Some(pattern) => {
-            let pattern = String::from_utf8(expand(pattern, &lookup, false)?).map_err(|_| ())?;
+            let pattern = crate::vars::text(&expand(pattern, &lookup, false)?);
             let re = twinx_engine::pattern::BytesRegex::as_written(&pattern).map_err(|_| ())?;
             match re.captures(&left, steps).map_err(|_| ())? {
                 Some(c) => {

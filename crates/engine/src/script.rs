@@ -310,7 +310,7 @@ fn escape_into(out: &mut String, s: &str, plain: fn(u8) -> bool) {
 }
 
 pub fn unescape_redirect(url: &str) -> String {
-    let (b, mut out, mut i) = (url.as_bytes(), Vec::new(), 0);
+    let (b, mut out, mut i) = (raw(url), Vec::new(), 0);
     let hex = |at: usize| b.get(at).and_then(|&c| (c as char).to_digit(16)).map(|d| d as u8);
     while i < b.len() {
         if b[i] == b'?' { break; }
@@ -321,7 +321,7 @@ pub fn unescape_redirect(url: &str) -> String {
         i = (i + n).min(b.len());
     }
     out.extend_from_slice(&b[i..]);
-    String::from_utf8_lossy(&out).into_owned()
+    text(&out)
 }
 
 pub fn assign(env: &mut impl Env, name: &str, value: &Template) {

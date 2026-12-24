@@ -199,7 +199,7 @@ fn default_temp(host: &dyn Host, module: &str) -> String {
 }
 
 fn compared_path(host: &dyn Host, prefix: &Path, p: &str) -> PathBuf {
-    host.files().nginx_prefix().unwrap_or(prefix).join(if p.starts_with('/') { p } else { p.strip_suffix('/').unwrap_or(p) })
+    host.files().nginx_prefix().unwrap_or(prefix).join(crate::try_files::os_path(if p.starts_with('/') { p } else { p.strip_suffix('/').unwrap_or(p) }))
 }
 
 pub fn place(paths: &mut TempPaths, path: PathBuf, levels: Option<&[usize]>, at: Option<&str>) -> Result<(), String> {

@@ -19,7 +19,7 @@ fn numbered(dir: &Path, levels: &[usize], n: u32) -> PathBuf {
 
 pub fn failed(call: &str, path: &Path, e: &Error) -> String {
     let text = e.to_string();
-    format!("{call} \"{}\" failed ({}: {})", path.display(), e.raw_os_error().unwrap_or(0), text.split(" (os error").next().unwrap_or_default())
+    format!("{call} \"{}\" failed ({}: {})", twinx_engine::try_files::path_text(path), e.raw_os_error().unwrap_or(0), text.split(" (os error").next().unwrap_or_default())
 }
 
 pub fn make_dirs(dirs: &[PathBuf], owner: Option<u32>) -> Result<(), String> {

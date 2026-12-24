@@ -635,10 +635,10 @@ impl Session<'_> {
                 if self.evaluating.borrow().iter().any(|n| n == name) { return None }
                 self.evaluating.borrow_mut().push(name.to_string());
                 let value = match (map, geo) {
-                    _ if let Some((_, source, parts)) = split => crate::split::pick(parts, crate::split::murmur2(&self.eval(source, now))).as_bytes().to_vec(),
+                    _ if let Some((_, source, parts)) = split => crate::vars::bytes(crate::split::pick(parts, crate::split::murmur2(&self.eval(source, now)))),
                     (Some(map), _) => {
                         let key = self.eval(&map.source, now);
-                        match map.lookup(&String::from_utf8_lossy(&key), &Default::default(), &mut |failed| if let Some(s) = &*self.owner.borrow() { self.error(&s.error_log, ALERT, &failed.0, true) }) {
+                        match map.lookup(&crate::vars::as_text(&key), &Default::default(), &mut |failed| if let Some(s) = &*self.owner.borrow() { self.error(&s.error_log, ALERT, &failed.0, true) }) {
                             Some((v, captures)) => {
                                 if !captures.is_empty() { *self.captures.borrow_mut() = captures.into_iter().map(|(n, c)| (n, if crate::vars::plain(c.as_bytes()) { c.into_bytes() } else { crate::vars::bytes(&c) })).collect() }
                                 self.eval(v, now)
@@ -646,7 +646,7 @@ impl Session<'_> {
                             None => Vec::new(),
                         }
                     }
-                    (None, Some((_, source, geo))) => geo.lookup(self.geo_addr(source.as_deref(), now)).as_bytes().to_vec(),
+                    (None, Some((_, source, geo))) => crate::vars::bytes(geo.lookup(self.geo_addr(source.as_deref(), now))),
                     (None, None) => Vec::new(),
                 };
                 self.evaluating.borrow_mut().retain(|n| n != name);
@@ -664,13 +664,13 @@ impl Session<'_> {
     }
 
     fn eval(&self, pieces: &[Piece], now: &crate::vars::Now) -> Vec<u8> {
-        pieces.iter().flat_map(|p| match p { Piece::Text(t) => t.as_bytes().to_vec(), Piece::Var(v) => self.value(v, now).unwrap_or_default() }).collect()
+        pieces.iter().flat_map(|p| match p { Piece::Text(t) => crate::vars::bytes(t), Piece::Var(v) => self.value(v, now).unwrap_or_default() }).collect()
     }
 
     fn line(&self, format: &Format, now: &crate::vars::Now) -> Vec<u8> {
         let mut out = Vec::new();
         for p in &format.line {
-            let value = match p { Piece::Text(t) => { out.extend_from_slice(t.as_bytes()); continue } Piece::Var(v) => self.value(v, now) };
+            let value = match p { Piece::Text(t) => { out.extend_from_slice(&crate::vars::raw(t)); continue } Piece::Var(v) => self.value(v, now) };
             match (value, format.escape) {
                 (None, Escape::Default) => out.push(b'-'),
                 (None, _) => {}
@@ -695,7 +695,7 @@ impl Session<'_> {
                 (Target::File(_), Some(buffer)) => buffer.write(&line),
                 (Target::File(file), None) => drop(file.write_all(&line)),
                 (Target::Path(path), _) => {
-                    let path = std::path::PathBuf::from(String::from_utf8_lossy(&self.eval(path, &now)).into_owned());
+                    let path = twinx_engine::try_files::os_path(&crate::vars::as_text(&self.eval(path, &now)));
                     match cache {
                         Some(cache) => cache.write(&path, &line),
                         None => drop(std::fs::OpenOptions::new().create(true).append(true).open(path).and_then(|mut f| f.write_all(&line))),
@@ -941,8 +941,8 @@ async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: 
                 Some((files, prefix)) => {
                     *session.ssl_server_name.borrow_mut() = name.map(str::to_string);
                     let now = crate::vars::Now::default();
-                    let value = |p: &[Piece]| String::from_utf8_lossy(&session.eval(p, &now)).into_owned();
-                    match tls.with_files(&files.iter().map(|(c, k)| (prefix.join(value(c)), crate::tls::key_path(prefix, &value(k)))).collect::<Vec<_>>())? {
+                    let value = |p: &[Piece]| crate::vars::text(&session.eval(p, &now));
+                    match tls.with_files(&files.iter().map(|(c, k)| (prefix.join(twinx_engine::try_files::os_path(&value(c))), crate::tls::key_path(prefix, &value(k)))).collect::<Vec<_>>())? {
                         Ok(config) => config,
                         Err(e) => { session.error(&server.error_log, ERROR, &format!("{e} while SSL handshaking"), true); return None }
                     }
@@ -1052,9 +1052,9 @@ async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: 
         (Up::Tcp(mut s), Some(base)) => {
             if let Some(h) = head.take() && s.write_all(&h).await.is_err() { session.status.set(502); return (Some(client), End::Done) }
             let now = crate::vars::Now::default();
-            let names = server.proxy_ssl_vars.as_ref().map(|(c, k, prefix)| (String::from_utf8_lossy(&session.eval(c, &now)).into_owned(), String::from_utf8_lossy(&session.eval(k, &now)).into_owned(), prefix));
+            let names = server.proxy_ssl_vars.as_ref().map(|(c, k, prefix)| (crate::vars::text(&session.eval(c, &now)), crate::vars::text(&session.eval(k, &now)), prefix));
             let tls = match names.filter(|(c, ..)| !c.is_empty()) {
-                Some((c, k, prefix)) => match crate::tls::client_cert(base, (&prefix.join(c), &crate::tls::key_path(prefix, &k), server.proxy_ssl_files.2.as_deref()), server.proxy_ssl_cache.as_deref()) {
+                Some((c, k, prefix)) => match crate::tls::client_cert(base, (&prefix.join(twinx_engine::try_files::os_path(&c)), &crate::tls::key_path(prefix, &k), server.proxy_ssl_files.2.as_deref()), server.proxy_ssl_cache.as_deref()) {
                     Ok(tls) => tls,
                     Err(e) => { session.error(&server.error_log, ERROR, &e, true); session.status.set(500); return (Some(client), End::Done) }
                 },

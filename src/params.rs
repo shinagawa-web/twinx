@@ -23,14 +23,14 @@ enum Form { Fastcgi, Uwsgi, Scgi }
 #[derive(Clone, Copy)]
 enum Name<'a> { Given(&'a str), Header(&'a str) }
 
-fn upper(name: &str) -> impl Iterator<Item = u8> {
-    name.bytes().map(|c| if c == b'-' { b'_' } else { c.to_ascii_uppercase() })
+fn upper(name: &[u8]) -> impl Iterator<Item = u8> {
+    name.iter().map(|&c| if c == b'-' { b'_' } else { c.to_ascii_uppercase() })
 }
 
-fn same(a: &str, b: &str) -> bool { a.len() == b.len() && upper(a).eq(upper(b)) }
+fn same(a: &str, b: &str) -> bool { a.len() == b.len() && upper(a.as_bytes()).eq(upper(b.as_bytes())) }
 
 fn names(param: &str, header: &str) -> bool {
-    param.strip_prefix("HTTP_").is_some_and(|p| p.len() == header.len() && p.bytes().eq(upper(header)))
+    param.strip_prefix("HTTP_").is_some_and(|p| p.len() == header.len() && p.bytes().eq(upper(header.as_bytes())))
 }
 
 fn push_text(text: &str, out: &mut Vec<u8>) {
@@ -99,8 +99,7 @@ fn push_value(value: &Template, r: &Request, sent: &Sent, out: &mut Vec<u8>) {
             Part::Text(t) => push_text(t, out),
             Part::Var(v) if push_direct(v, r, out) => {}
             Part::Var(v) => match v.value(r, sent, &now) {
-                Some(v) if crate::vars::plain(&v) => out.extend_from_slice(&v),
-                Some(v) => push_text(&crate::vars::text(&v), out),
+                Some(v) => out.extend_from_slice(&v),
                 None => {}
             },
         }
@@ -110,7 +109,8 @@ fn push_value(value: &Template, r: &Request, sent: &Sent, out: &mut Vec<u8>) {
 impl Form {
     fn pair(self, name: Name, skip_empty: bool, out: &mut Vec<u8>, value: impl FnOnce(&mut Vec<u8>)) {
         let start = out.len();
-        let len = match name { Name::Given(n) => n.len(), Name::Header(n) => 5 + n.len() };
+        let written = crate::vars::raw(match name { Name::Given(n) | Name::Header(n) => n });
+        let len = written.len() + if matches!(name, Name::Header(_)) { 5 } else { 0 };
         let long = |n: usize| (n as u32 | 0x8000_0000).to_be_bytes();
         match self {
             Form::Fastcgi if len < 128 => out.extend_from_slice(&[len as u8, 0]),
@@ -120,8 +120,8 @@ impl Form {
         }
         let named = out.len();
         match name {
-            Name::Given(n) => out.extend_from_slice(n.as_bytes()),
-            Name::Header(n) => { out.extend_from_slice(b"HTTP_"); out.extend(upper(n)) }
+            Name::Given(_) => out.extend_from_slice(&written),
+            Name::Header(_) => { out.extend_from_slice(b"HTTP_"); out.extend(upper(&written)) }
         }
         match self { Form::Fastcgi => {} Form::Uwsgi => out.extend_from_slice(&[0, 0]), Form::Scgi => out.push(0) }
         let at = out.len();
@@ -154,7 +154,7 @@ impl Params<'_> {
         }
         if self.headers { self.write_headers(form, &r.headers, out) }
         for (n, v) in self.conditions.iter().filter(|(n, _)| !self.set.iter().any(|p| names(&p.0, n))) {
-            form.pair(Name::Header(n), false, out, |out| out.extend_from_slice(v.as_bytes()));
+            form.pair(Name::Header(n), false, out, |out| push_text(v, out));
         }
     }
 
@@ -278,7 +278,7 @@ mod tests {
     fn old_params(p: &Params, r: &Request, sent: &Sent) -> Pairs {
         let mut params = own_params(p.set, r, sent);
         if p.headers { params.extend(header_params(&r.headers, &hidden_params(p.set, p.cached))) }
-        let asked = p.conditions.iter().map(|(n, v)| (format!("HTTP_{}", n.to_ascii_uppercase().replace('-', "_")), v.clone().into_bytes()));
+        let asked = p.conditions.iter().map(|(n, v)| (format!("HTTP_{}", n.to_ascii_uppercase().replace('-', "_")), crate::vars::bytes(v)));
         params.extend(asked.filter(|(n, _)| !p.set.iter().any(|p| p.0 == *n)));
         params
     }

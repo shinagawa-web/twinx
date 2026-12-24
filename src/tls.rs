@@ -978,7 +978,7 @@ impl ServerTls {
         let sent = crate::vars::Sent::default();
         let mut keys = Vec::new();
         for (cert, key) in &n.files {
-            let (cert, key) = (PathBuf::from(cert.render(&r, &sent)), key_path(&n.prefix, &key.render(&r, &sent)));
+            let (cert, key) = (twinx_engine::try_files::os_path(&cert.render(&r, &sent)), key_path(&n.prefix, &key.render(&r, &sent)));
             match cached((&cert, &key, n.passwords.as_deref()), n.cache.as_deref(), &certified) {
                 Ok(Ok(k)) => keys.push(k),
                 Ok(Err(_)) => return None,
@@ -1324,7 +1324,7 @@ pub fn hello_name(msg: &[u8]) -> Option<String> {
     while at + 4 <= end {
         let (kind, len) = (u16_at(take(&mut at, 2)?), u16_at(take(&mut at, 2)?));
         let ext = take(&mut at, len)?;
-        if let (0, [_, _, 0, hi, lo, name @ ..]) = (kind, ext) { return name.get(..u16_at(&[*hi, *lo])).map(|n| String::from_utf8_lossy(n).into_owned()) }
+        if let (0, [_, _, 0, hi, lo, name @ ..]) = (kind, ext) { return name.get(..u16_at(&[*hi, *lo])).map(crate::vars::text) }
     }
     None
 }
@@ -1393,7 +1393,7 @@ fn client_hello(msg: &[u8]) -> Result<Option<Hello>, ()> {
                 let head = take!(r, 3);
                 let n = usize::from(u16::from_be_bytes([head[1], head[2]]));
                 if head[0] != 0 || list < 3 + n { return Err(()) }
-                hello.server_name = Some(String::from_utf8_lossy(take!(r, n)).into_owned());
+                hello.server_name = Some(crate::vars::text(take!(r, n)));
                 take!(r, list - 3 - n);
             }
             16 if hello.alpn.is_none() => {
@@ -1404,7 +1404,7 @@ fn client_hello(msg: &[u8]) -> Result<Option<Hello>, ()> {
                     let n = usize::from(take!(r, 1)[0]);
                     if n == 0 || list < 1 + n { return Err(()) }
                     list -= 1 + n;
-                    alpn.push_str(&String::from_utf8_lossy(take!(r, n)));
+                    alpn.push_str(&crate::vars::as_text(take!(r, n)));
                     if list == 0 { break }
                     alpn.push(',');
                 }
@@ -1520,7 +1520,7 @@ async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, (listen, client):
     let cipher = conn.negotiated_cipher_suite().map(|c| cipher(u16::from(c.suite()))).unwrap_or_default();
     let curve = conn.negotiated_key_exchange_group().map(|g| curve(u16::from(g.name()))).unwrap_or_default();
     let reused = conn.handshake_kind() == Some(rustls::HandshakeKind::Resumed);
-    let alpn = String::from_utf8_lossy(conn.alpn_protocol().unwrap_or_default()).into_owned();
+    let alpn = crate::vars::text(conn.alpn_protocol().unwrap_or_default());
     let id = id.iter().map(|b| format!("{b:02x}")).collect();
     let resumed_name = (reused && protocol == "TLSv1.2").then(|| was.lock().unwrap().take()).flatten();
     let mut stream = stream;

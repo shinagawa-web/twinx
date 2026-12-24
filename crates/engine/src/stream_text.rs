@@ -78,7 +78,7 @@ impl<G> Connection<'_, G> {
     fn looked_up(&self, name: &str, state: &mut State) -> Option<String> {
         if let Some((_, source, parts)) = self.maps.2.iter().rfind(|s| s.0 == name) {
             let key = self.eval(source, &[], state)?;
-            return Some(crate::split::pick(parts, crate::split::murmur2(key.as_bytes())).into())
+            return Some(crate::split::pick(parts, crate::split::murmur2(&crate::vars::raw(&key))).into())
         }
         if let Some((_, map)) = self.maps.0.iter().rfind(|m| m.0 == name) {
             let key = self.eval(&map.source, &[], state)?;
