@@ -232,9 +232,13 @@ fn listen_on(host: &dyn Host, arg: &str, default_port: u16) -> Result<SocketAddr
     listen_all(host, arg, default_port)?.into_iter().next().ok_or_else(|| format!("host not found in \"{arg}\" of the \"listen\" directive"))
 }
 
-fn listen_all(host: &dyn Host, arg: &str, default_port: u16) -> Result<Vec<SocketAddr>, String> {
+pub fn host_addrs(host: &dyn Host, arg: &str, default_port: u16) -> Vec<SocketAddr> {
     let with_port = if arg.parse::<u16>().is_ok() { format!("0.0.0.0:{arg}") } else if arg.contains(':') && !arg.ends_with(']') { arg.to_string() } else { format!("{arg}:{default_port}") };
-    let mut addrs = socket_addrs(host, &with_port).unwrap_or_default();
+    socket_addrs(host, &with_port).unwrap_or_default()
+}
+
+fn listen_all(host: &dyn Host, arg: &str, default_port: u16) -> Result<Vec<SocketAddr>, String> {
+    let mut addrs = host_addrs(host, arg, default_port);
     if crate::nginx_version::since("1.23") {
         let mut kept = Vec::new();
         addrs.retain(|a| if kept.contains(a) { false } else { kept.push(*a); true });
