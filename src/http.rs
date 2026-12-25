@@ -2635,7 +2635,10 @@ async fn sub_read(server: &Server, (at, done): (&Level, &Request), resp: &mut Re
     if gzipped {
         finish(resp, (at, done)).await;
         load(done, at, resp);
-        if !gunzip(resp) && ![204, 304].contains(&resp.status) { unended(at, done, resp); }
+        if let Err(why) = gunzip(resp) && ![204, 304].contains(&resp.status) {
+            error_log(at, done, &why);
+            return (Err(None), false, limit);
+        }
     }
     let (subbing, nested) = (subs(at, done, resp), ssis(at, resp));
     let plain = in_memory && !gzipped && subbing.is_none() && !nested;
@@ -4089,7 +4092,10 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         if !streams { finish(&mut resp, (level, r)).await; }
         if !gzip_ok(r, level, Some(&resp)) {
             if streams || resp.told.is_some() || resp.file.is_some() { coded(&mut resp, Coder::gunzip()); }
-            else if !gunzip(&mut resp) && r.method != "HEAD" && ![204, 304].contains(&resp.status) { unended(level, r, &mut resp); }
+            else if let Err(why) = gunzip(&mut resp) && r.method != "HEAD" && ![204, 304].contains(&resp.status) {
+                error_log(level, r, &why);
+                resp.cut = Some(Box::new(Cut { length: None, malformed: true, failed: None }));
+            }
         }
     }
     const ADDED: &[u16] = &[200, 201, 204, 206, 301, 302, 303, 304, 307, 308];
@@ -5860,19 +5866,18 @@ fn gzips(level: &Level, resp: &Response) -> bool {
     typed && !resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && !h.1.is_empty())
 }
 
-fn gunzip(resp: &mut Response) -> bool {
+fn gunzip(resp: &mut Response) -> Result<(), String> {
     recoded(resp);
-    let mut body = Vec::new();
-    let read = flate2::read::MultiGzDecoder::new(resp.bytes()).read_to_end(&mut body);
-    let ended = !resp.bytes().is_empty() && !read.is_err_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof);
+    let (mut coder, mut body) = (Coder::gunzip(), Vec::new());
+    let read = loop {
+        let all = coder.code(resp.bytes(), false, false);
+        body.extend_from_slice(coder.ready());
+        coder.written();
+        match all { Ok(false) => {} Ok(true) => break if resp.cut.is_none() { coder.end() } else { Ok(()) }, Err(why) => break Err(why) }
+    };
     (resp.body, resp.cached) = (body, None);
     if let Some(cut) = &mut resp.cut { cut.length = None; }
-    ended
-}
-
-fn unended(level: &Level, r: &Request, resp: &mut Response) {
-    error_log(level, r, "inflate() returned -5 on response end");
-    resp.cut = Some(Box::new(Cut { length: None, malformed: true, failed: None }));
+    read
 }
 
 fn passed(r: &Request) -> String {
@@ -14418,14 +14423,23 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let headers = [("Content-Encoding", "gzip"), ("ETag", "\"1-2\""), ("Accept-Ranges", "bytes"), ("X", "y")];
         let mut resp = Response { body: [member.clone(), member].concat(), ..Response::default() };
         resp.headers = headers.iter().map(|(n, v)| field((n.to_string(), v.to_string()))).collect();
-        assert!(gunzip(&mut resp));
+        assert_eq!(gunzip(&mut resp), Ok(()));
         assert_eq!(resp.body, b"abcabc");
         assert_eq!(resp.headers, vec![("ETag".into(), "W/\"1-2\"".into()), ("X".into(), "y".into())]);
-        assert!(!gunzip(&mut Response::default()));
+        let ended = Err("inflate() returned -5 on response end".to_string());
+        assert_eq!(gunzip(&mut Response::default()), ended);
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         gz.write_all(b"abc").unwrap();
         let member = gz.finish().unwrap();
-        assert!(!gunzip(&mut Response { body: member[..member.len() - 3].to_vec(), ..Response::default() }));
+        let read = |body: &[u8]| gunzip(&mut Response { body: body.to_vec(), ..Response::default() });
+        assert_eq!(read(&member[..member.len() - 3]), ended);
+        let failed = Err("inflate() failed: 0, -3".to_string());
+        for at in [0, 10, member.len() - 8, member.len() - 4] {
+            let mut changed = member.clone();
+            changed[at] ^= 0x55;
+            assert_eq!(read(&changed), failed, "{at}");
+        }
+        assert_eq!(read(b"not gzip"), failed);
     }
 
     #[test]
