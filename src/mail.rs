@@ -259,7 +259,22 @@ impl Io {
         }
     }
 
-    async fn send(&mut self, data: &[u8]) -> Result<(), Closed> {
+    async fn send(&mut self, mut data: &[u8]) -> Result<(), Closed> {
+        let broken = |e| Closed::Broken("send()", e);
+        while !data.is_empty() {
+            match tokio::time::timeout(self.timeout, self.stream.write(data)).await.map_err(|_| Closed::Timeout)?.map_err(broken)? {
+                0 => return Err(broken(std::io::ErrorKind::WriteZero.into())),
+                n => data = &data[n..],
+            }
+        }
+        tokio::time::timeout(self.timeout, self.stream.flush()).await.map_err(|_| Closed::Timeout)?.map_err(broken)
+    }
+
+    async fn close(&mut self) {
+        let _ = tokio::time::timeout(self.timeout, self.stream.shutdown()).await;
+    }
+
+    async fn pass(&mut self, data: &[u8]) -> Result<(), Closed> {
         self.stream.write_all(data).await.map_err(|e| Closed::Broken("send()", e))
     }
 
@@ -275,7 +290,7 @@ impl Io {
         let (stream, session) = tokio::time::timeout_at(self.deadline, Box::pin(crate::tls::accept_fixed(tcp, tls, self.timeout))).await.ok().flatten().ok_or(Closed::Error)?;
         let mut io = Io { stream, buf: Vec::new(), pos: 0, ssl: None, timeout: self.timeout, deadline: self.deadline, limit: self.limit };
         if let Err(status) = crate::http::cert_error(server.verify, Some(&session)) {
-            let _ = io.send(cert_reply(server.protocol, status == 496)).await;
+            io.send(cert_reply(server.protocol, status == 496)).await?;
             return Err(Closed::Error)
         }
         io.ssl = Some(Box::new(session));
@@ -459,6 +474,7 @@ const SENDING_USER: &str = "sending user name to upstream";
 const SENDING_PASSWORD: &str = "sending password to upstream";
 const HTTP_AUTH: &str = "in http auth state";
 const SENDING_AUTH: &str = "sending AUTH to upstream";
+const TIMED_OUT: &str = "client timed out (110: Connection timed out)";
 const LOG_LINE: usize = 2048;
 const AUTH_ANSWER: usize = 1024;
 
@@ -493,6 +509,10 @@ impl<'a> Context<'a> {
         line.truncate(LOG_LINE - 1);
         line.push(b'\n');
         self.server.error_log.iter().filter(|l| l.1 <= level).for_each(|l| { let _ = l.0.write_all(&line); });
+    }
+
+    async fn refuse(&self, io: &mut Io, reply: &[u8], action: &str) {
+        if let Err(Closed::Timeout) = io.send(reply).await { self.log("info", TIMED_OUT, action) }
     }
 
     fn broken(&self, call: &str, e: &std::io::Error, action: &str) {
@@ -791,7 +811,7 @@ impl Backend<'_> {
 
     async fn send(&mut self, action: &'static str, data: &[u8]) -> Option<()> {
         self.action = action;
-        self.io.send(data).await.map_err(|e| self.failed(e)).ok()
+        self.io.pass(data).await.map_err(|e| self.failed(e)).ok()
     }
 
     async fn ask(&mut self, action: &'static str, data: &[u8], answer: impl Fn(&[u8]) -> Answer) -> Result<Vec<u8>, Refusal> {
@@ -853,11 +873,11 @@ async fn imap_login(of: Context<'_>, tag: &[u8], addr: SocketAddr, passwd: &[u8]
 async fn proxy(of: Context<'_>, addr: SocketAddr, mut client: Io, (mut up, reply): (Io, Vec<u8>)) -> Result<(), Closed> {
     let of = Context { upstream: Some(addr), ..of };
     of.log("info", "client logged in", "");
-    client.send(&reply).await?;
+    client.pass(&reply).await?;
     let pending = client.rest();
-    if up.send(&pending).await.is_err() { return Ok(()) }
+    if up.pass(&pending).await.is_err() { return Ok(()) }
     let pending = up.rest();
-    if client.send(&pending).await.is_err() { return Ok(()) }
+    if client.pass(&pending).await.is_err() { return Ok(()) }
     let (mut a, mut b) = ([0u8; BUFFER], [0u8; BUFFER]);
     loop {
         let moved = tokio::time::timeout(of.server.proxy_timeout, async {
@@ -889,14 +909,14 @@ async fn imap(server: &Server, mut io: Io, salt: &str, client: &Client) -> Resul
             Err(Closed::TooLong) => {
                 info(server, "client sent too long command");
                 let tag = started.map_or_else(|| b"* ".to_vec(), |t| [t.as_slice(), b" "].concat());
-                let _ = io.send(&[tag.as_slice(), b"BAD invalid command\r\n"].concat()).await;
-                let _ = io.stream.shutdown().await;
+                io.send(&[tag.as_slice(), b"BAD invalid command\r\n"].concat()).await?;
+                io.close().await;
                 return Ok(())
             }
             Err(Closed::LiteralFollows) => {
                 too_many(server, &mut errors);
-                let _ = io.send(b"* BAD invalid command\r\n").await;
-                let _ = io.stream.shutdown().await;
+                io.send(b"* BAD invalid command\r\n").await?;
+                io.close().await;
                 return Ok(())
             }
             words => words?,
@@ -915,7 +935,7 @@ async fn imap(server: &Server, mut io: Io, salt: &str, client: &Client) -> Resul
                 match next {
                     Next::Stay => continue,
                     Next::Invalid if !too_many(server, &mut errors) => continue,
-                    Next::Quit | Next::Invalid => { let _ = io.stream.shutdown().await; return Ok(()) }
+                    Next::Quit | Next::Invalid => { io.close().await; return Ok(()) }
                     Next::Tls => { io = io.secure(server).await?; continue }
                 }
             }
@@ -928,17 +948,17 @@ async fn imap(server: &Server, mut io: Io, salt: &str, client: &Client) -> Resul
         match auth_http(server, &c, (salt, attempt, client), io.ssl.as_deref(), None).await {
             Auth::Fail { message, wait, .. } => {
                 let reply = [tag.as_slice(), b"NO ", &message, b"\r\n"].concat();
-                if wait == 0 { let _ = io.send(&reply).await; return Ok(()) }
+                if wait == 0 { Context::new(server, client, &c.login, io.ssl.is_some()).refuse(&mut io, &reply, HTTP_AUTH).await; return Ok(()) }
                 tokio::time::sleep(Duration::from_secs(wait)).await;
                 io.send(&reply).await?;
                 io.restart();
             }
-            Auth::Error | Auth::Wait(_) => { let _ = io.send(INTERNAL).await; return Ok(()) }
+            Auth::Error | Auth::Wait(_) => { Context::new(server, client, &c.login, io.ssl.is_some()).refuse(&mut io, INTERNAL, HTTP_AUTH).await; return Ok(()) }
             Auth::Ok { addr, login, passwd } => {
                 let of = Context::new(server, client, &login, io.ssl.is_some());
                 match imap_login(of, &tag, addr, &passwd.unwrap_or_default()).await {
                     Ok(up) => proxy(of, addr, io, up).await?,
-                    Err(refusal) => { let _ = io.send(refusal.as_deref().unwrap_or(INTERNAL)).await; }
+                    Err(refusal) => { Context { upstream: Some(addr), ..of }.refuse(&mut io, refusal.as_deref().unwrap_or(INTERNAL), READING).await; }
                 }
                 return Ok(())
             }
@@ -976,7 +996,7 @@ async fn pop3(server: &Server, mut io: Io, salt: &str, client: &Client) -> Resul
                 match next {
                     Next::Stay => continue,
                     Next::Invalid if !too_many(server, &mut errors) => continue,
-                    Next::Quit | Next::Invalid => { let _ = io.stream.shutdown().await; return Ok(()) }
+                    Next::Quit | Next::Invalid => { io.close().await; return Ok(()) }
                     Next::Tls => { io = io.secure(server).await?; continue }
                 }
             }
@@ -986,17 +1006,17 @@ async fn pop3(server: &Server, mut io: Io, salt: &str, client: &Client) -> Resul
         match auth_http(server, &c, (salt, attempt, client), io.ssl.as_deref(), None).await {
             Auth::Fail { message, wait, .. } => {
                 let reply = [b"-ERR ", message.as_slice(), b"\r\n"].concat();
-                if wait == 0 { let _ = io.send(&reply).await; return Ok(()) }
+                if wait == 0 { Context::new(server, client, &c.login, io.ssl.is_some()).refuse(&mut io, &reply, HTTP_AUTH).await; return Ok(()) }
                 tokio::time::sleep(Duration::from_secs(wait)).await;
                 io.send(&reply).await?;
                 io.restart();
             }
-            Auth::Error | Auth::Wait(_) => { let _ = io.send(POP3_INTERNAL).await; return Ok(()) }
+            Auth::Error | Auth::Wait(_) => { Context::new(server, client, &c.login, io.ssl.is_some()).refuse(&mut io, POP3_INTERNAL, HTTP_AUTH).await; return Ok(()) }
             Auth::Ok { addr, login, passwd } => {
                 let of = Context::new(server, client, &login, io.ssl.is_some());
                 match pop3_login(of, addr, &passwd.unwrap_or_default()).await {
                     Ok(up) => proxy(of, addr, io, up).await?,
-                    Err(refusal) => { let _ = io.send(refusal.as_deref().unwrap_or(POP3_INTERNAL)).await; }
+                    Err(refusal) => { Context { upstream: Some(addr), ..of }.refuse(&mut io, refusal.as_deref().unwrap_or(POP3_INTERNAL), READING).await; }
                 }
                 return Ok(())
             }
@@ -1021,7 +1041,7 @@ async fn smtp(server: &Server, mut io: Io, salt: &str, client: &Client, log: &dy
     io.limit = server.client_buffer;
     loop {
         let line = match io.line().await {
-            Err(Closed::TooLong) => { io.send(INVALID).await?; let _ = io.stream.shutdown().await; return Ok(()) }
+            Err(Closed::TooLong) => { io.send(INVALID).await?; io.close().await; return Ok(()) }
             line => line?,
         };
         let words = words(&line);
@@ -1061,7 +1081,7 @@ async fn smtp(server: &Server, mut io: Io, salt: &str, client: &Client, log: &dy
                 match next {
                     Next::Stay => {}
                     Next::Invalid if !too_many(server, &mut errors) => {}
-                    Next::Quit | Next::Invalid => { let _ = io.stream.shutdown().await; return Ok(()) }
+                    Next::Quit | Next::Invalid => { io.close().await; return Ok(()) }
                     Next::Tls => { io = io.secure(server).await?; state = Smtp { esmtp: state.esmtp, ..Smtp::default() }; }
                 }
                 continue
@@ -1077,18 +1097,18 @@ async fn login(server: &Server, mut io: Io, c: Credentials, (salt, attempt, clie
         Auth::Fail { message, wait, code } => {
             let code = if code.is_empty() { b"535 5.7.0".to_vec() } else { code };
             let reply = [code.as_slice(), b" ", &message, b"\r\n"].concat();
-            if wait == 0 { let _ = io.send(&reply).await; return Ok(None) }
+            if wait == 0 { Context::new(server, client, &c.login, io.ssl.is_some()).refuse(&mut io, &reply, HTTP_AUTH).await; return Ok(None) }
             tokio::time::sleep(Duration::from_secs(wait)).await;
             io.send(&reply).await?;
             io.restart();
             Ok(Some(io))
         }
-        Auth::Error | Auth::Wait(_) => { let _ = io.send(SMTP_INTERNAL).await; Ok(None) }
+        Auth::Error | Auth::Wait(_) => { Context::new(server, client, &c.login, io.ssl.is_some()).refuse(&mut io, SMTP_INTERNAL, HTTP_AUTH).await; Ok(None) }
         Auth::Ok { addr, login, passwd } => {
             let of = Context::new(server, client, &login, io.ssl.is_some());
             match smtp_login(of, addr, state, (passwd.as_deref(), c.method == "none")).await {
                 Ok(up) => proxy(of, addr, io, up).await?,
-                Err(refusal) => { let _ = io.send(refusal.as_deref().unwrap_or(SMTP_INTERNAL)).await; }
+                Err(refusal) => { Context { upstream: Some(addr), ..of }.refuse(&mut io, refusal.as_deref().unwrap_or(SMTP_INTERNAL), READING).await; }
             }
             Ok(None)
         }
@@ -1145,31 +1165,41 @@ pub async fn serve(server: Arc<Server>, mut tcp: TcpStream, (peer, addr, number)
     let trusted = server.real_ip_from.iter().any(|n| n.matches(crate::geo::mapped(peer.ip())));
     let peer = proxied.as_ref().and_then(|p| p.src).filter(|a| trusted && !crate::geo::stand_in(a.ip())).unwrap_or(peer);
     let mut client = Client { number, peer, local, addr, proxied, host: String::new() };
-    let state = |what: &str| info(&server, &format!("*{number} {what} while in auth state, client: {}, server: {addr}", peer.ip()));
+    let during = |what: &str, action: &str| info(&server, &format!("*{number} {what} while {action}, client: {}, server: {addr}", peer.ip()));
+    let state = |what: &str| during(what, "in auth state");
     let salt = salt(&server);
     let mut io = Io::new(Stream::Tcp(tcp), server.timeout);
     io.deadline = deadline;
     if server.ssl.contains(&addr) {
-        let Ok(secured) = io.secure(&server).await else { return };
-        io = secured;
+        io = match io.secure(&server).await {
+            Ok(secured) => secured,
+            Err(Closed::Timeout) => return during(TIMED_OUT, "SSL handshaking"),
+            Err(_) => return,
+        };
     }
     if server.protocol == Protocol::Smtp { client.host = client_host(&server, peer.ip()).await }
     io.restart();
+    let mut action = "sending client greeting line";
     if server.protocol == Protocol::Smtp && !server.greeting_delay.is_zero() {
+        action = "in delay pipelining state";
         io.deadline = tokio::time::Instant::now() + server.greeting_delay;
         match io.fill().await {
             Err(Closed::Timeout) => io.restart(),
             Ok(()) => {
                 let sent: Vec<u8> = io.rest().iter().map(|&b| if b == b'\r' || b == b'\n' { b'_' } else { b }).collect();
                 state(&format!("client was rejected before greeting: \"{}\"", String::from_utf8_lossy(&sent)));
-                let _ = io.send(b"554 5.7.0 Improper use of SMTP command pipelining\r\n").await;
-                let _ = io.stream.shutdown().await;
+                if let Err(Closed::Timeout) = io.send(b"554 5.7.0 Improper use of SMTP command pipelining\r\n").await { return during(TIMED_OUT, action) }
+                io.close().await;
                 return
             }
             Err(_) => return,
         }
     }
-    if io.send(&greeting(&server, &salt)).await.is_err() { return }
+    match io.send(&greeting(&server, &salt)).await {
+        Ok(()) => {}
+        Err(Closed::Timeout) => return during(TIMED_OUT, action),
+        Err(_) => return,
+    }
     let done = match server.protocol {
         Protocol::Imap => imap(&server, io, &salt, &client).await,
         Protocol::Pop3 => pop3(&server, io, &salt, &client).await,
@@ -1177,7 +1207,7 @@ pub async fn serve(server: Arc<Server>, mut tcp: TcpStream, (peer, addr, number)
     };
     match done {
         Err(Closed::Eof) => state("client closed connection"),
-        Err(Closed::Timeout) => state("client timed out (110: Connection timed out)"),
+        Err(Closed::Timeout) => state(TIMED_OUT),
         _ => {}
     }
 }
@@ -1283,6 +1313,16 @@ mod tests {
             io.limit = limit;
             read(&mut io).await
         })
+    }
+
+    #[tokio::test]
+    async fn an_answer_the_client_does_not_read_ends_with_the_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _theirs = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let mut io = Io::new(Stream::Tcp(listener.accept().await.unwrap().0), Duration::from_millis(200));
+        let answer = vec![b'x'; 64 << 20];
+        let sent = tokio::time::timeout(Duration::from_secs(5), io.send(&answer)).await;
+        assert!(matches!(sent, Ok(Err(Closed::Timeout))), "{sent:?}");
     }
 
     #[test]
