@@ -1857,14 +1857,19 @@ impl StoreFile {
         crate::spool::open_new(&self.temp.0, &self.temp.1).map(|(file, temp)| Spooled(file, Some(temp))).map_err(std::io::Error::other)
     }
 
-    fn place(&self, spooled: Spooled) -> std::io::Result<()> {
+    fn place(&self, spooled: Spooled, log: &Logged) {
         let mut spooled = spooled;
         let temp = spooled.1.take().unwrap_or_default();
         drop(spooled);
-        let placed = crate::dav::chmod(&temp, self.access)
-            .and_then(|()| { if let Some(t) = self.mtime { let _ = crate::dav::set_mtime(&temp, t); } crate::dav::rename(&temp, &self.path, self.access, true).map_err(|e| e.1) });
-        if placed.is_err() { let _ = std::fs::remove_file(&temp); }
-        placed
+        let placed = crate::dav::chmod(&temp, self.access).map_err(|e| crate::dav::Failed::Os(format!("chmod() \"{}\"", path_text(&temp)), e))
+            .and_then(|()| { if let Some(t) = self.mtime { let _ = crate::dav::set_mtime(&temp, t); } crate::dav::rename(&temp, &self.path, self.access, true) });
+        let Err(failed) = placed else { return };
+        let _ = std::fs::remove_file(&temp);
+        let (severity, msg) = match failed {
+            crate::dav::Failed::Os(what, e) => ("crit", format!("{what} failed {}", os_error(&e))),
+            crate::dav::Failed::Told(severity, msg) => (severity, msg),
+        };
+        log_about(&log.0, severity, &msg, (log.1, &log.2));
     }
 }
 
@@ -1907,7 +1912,7 @@ impl Store {
         if let Some(f) = &self.file {
             if self.raw.failed { return }
             let spooled = match self.raw.file.take() { Some(s) => Ok(s), None => f.open() };
-            let _ = spooled.and_then(|s| f.place(s));
+            if let Ok(s) = spooled { f.place(s, &self.log); }
             return;
         }
         let Some(zone) = &self.zone else { return };
@@ -3342,7 +3347,7 @@ fn fastcgi_store(level: &Level, r: &Request, prefix: &str, resp: &mut Response) 
     let Some(to) = level.fastcgi_store.as_ref().filter(|_| level.fastcgi_cache.is_none() && r.method == "GET" && resp.status == 200 && resp.internal.is_none() && !resp.unbuffered && !resp.generated && !resp.from_cache) else { return };
     let path = to.as_ref().map_or_else(|| file_path(level, r, prefix), |t| os_path(&t.render(r, &Sent::default())));
     let mtime = resp.upstream.iter().find(|h| h.0.eq_ignore_ascii_case("last-modified")).and_then(|h| expires::http_time(&h.1));
-    let store = Store::file(StoreFile { path, temp: (level.fastcgi_temp_path.clone(), level.fastcgi_temp_levels.clone()), access: level.fastcgi_store_access, mtime });
+    let store = Store { log: (level.error_log.clone(), r.shared.number, About(r, "", None).to_string()), ..Store::file(StoreFile { path, temp: (level.fastcgi_temp_path.clone(), level.fastcgi_temp_levels.clone()), access: level.fastcgi_store_access, mtime }) };
     if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put_body(&resp.body); }
 }
 
@@ -5278,6 +5283,13 @@ fn dav_failed(level: &Level, r: &Request, (what, e): (String, std::io::Error), m
     status
 }
 
+fn rename_failed(level: &Level, r: &Request, failed: crate::dav::Failed) -> u16 {
+    match failed {
+        crate::dav::Failed::Os(what, e) => dav_failed(level, r, (what, e), 500),
+        crate::dav::Failed::Told(severity, msg) => { log_at(level, r, severity, &msg, ""); 500 }
+    }
+}
+
 fn has_body(r: &Request) -> bool {
     header(r, "content-length").is_some_and(|n| n.trim().parse::<u64>().is_ok_and(|n| n > 0)) || header(r, "transfer-encoding").is_some()
 }
@@ -5317,7 +5329,10 @@ fn dav_put(level: &Level, r: &Request, prefix: &str) -> Result<Response, u16> {
     };
     crate::dav::chmod(&temp, level.dav_access).map_err(|e| undo(&temp, format!("chmod() \"{}\"", path_text(&temp)), e))?;
     if let Some(time) = header(r, "date").and_then(expires::http_time) { let _ = crate::dav::set_mtime(&temp, time); }
-    crate::dav::rename(&temp, &path, level.dav_access, level.create_full_put_path).map_err(|(what, e)| undo(&temp, what, e))?;
+    crate::dav::rename(&temp, &path, level.dav_access, level.create_full_put_path).map_err(|failed| {
+        if r.body_file.is_none() { let _ = std::fs::remove_file(&temp); }
+        rename_failed(level, r, failed)
+    })?;
     Ok(if exists.is_some() { no_content() } else { created(r) })
 }
 
@@ -5418,9 +5433,11 @@ fn dav_copy(level: &Level, r: &Request, prefix: &str, moving: bool) -> Result<Re
         if moving { crate::dav::delete_tree(&path, &mut |what, e| { dav_failed(level, r, (what, e), 0); }).map_err(|e| dav_failed(level, r, (format!("rmdir() \"{}\"", path_text(&path)), e), 404))?; }
         return Ok(Response { status: 201, ..Response::default() });
     }
-    let done = if moving { crate::dav::rename(&path, &to, level.dav_access, true) } else {
-        crate::dav::copy_file(&path, &to, std::os::unix::fs::MetadataExt::mode(&meta) & 0o7777, std::os::unix::fs::MetadataExt::mtime(&meta))
-    };
+    if moving {
+        crate::dav::rename(&path, &to, level.dav_access, true).map_err(|failed| { rename_failed(level, r, failed); 500u16 })?;
+        return Ok(no_content());
+    }
+    let done = crate::dav::copy_file(&path, &to, std::os::unix::fs::MetadataExt::mode(&meta) & 0o7777, std::os::unix::fs::MetadataExt::mtime(&meta));
     done.map_err(|failed| { dav_failed(level, r, failed, 500); 500u16 })?;
     Ok(no_content())
 }
@@ -6302,7 +6319,7 @@ async fn kept_answer(mut resp: Response, (level, r, prefix): (&Level, &Request, 
     } else if let Some(to) = level.proxy_store.as_ref().filter(|_| cache.is_none() && r.method == "GET" && resp.status == 200 && !resp.unbuffered && !resp.generated) {
         let path = to.as_ref().map_or_else(|| file_path(level, r, prefix), |t| os_path(&t.render(r, &Sent::default())));
         let mtime = resp.upstream.iter().find(|h| h.0.eq_ignore_ascii_case("last-modified")).and_then(|h| expires::http_time(&h.1));
-        let store = Store::file(StoreFile { path, temp: (level.proxy_temp_path.clone(), level.proxy_temp_levels.clone()), access: level.proxy_store_access, mtime });
+        let store = Store { log: (level.error_log.clone(), r.shared.number, About(r, "", None).to_string()), ..Store::file(StoreFile { path, temp: (level.proxy_temp_path.clone(), level.proxy_temp_levels.clone()), access: level.proxy_store_access, mtime }) };
         if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put_body(&resp.body); }
     }
     if r.shared.updater { finish_discarding(&mut resp, (level, r)).await; }
