@@ -329,7 +329,7 @@ mod tests {
     fn h(n: &str, v: &str) -> (String, String) { (n.into(), v.into()) }
 
     fn check(p: &Params, r: &Request) {
-        let sent = Sent { proxy_host: Some("up:81".into()), ..Sent::default() };
+        let sent = Sent { proxy_host: Some(crate::vars::ProxyHost { host: "up:81".into(), ..Default::default() }), ..Sent::default() };
         let old = old_params(p, r, &sent);
         for keep in [false, true] { assert!(asked(p, r, &sent, keep, 0) == old_fastcgi(&old, keep), "{old:?}"); }
         assert!(p.uwsgi(r, &sent, [5, 1], 0) == packet(&old, [5, 1]), "{old:?}");

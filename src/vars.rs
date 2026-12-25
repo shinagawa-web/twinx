@@ -732,9 +732,24 @@ pub struct Sent {
     pub upstream_status: Option<String>,
     pub upstream_time: Option<Vec<[Option<u128>; 3]>>,
     pub upstream_bytes: Option<Vec<[u64; 3]>>,
-    pub proxy_host: Option<String>,
+    pub proxy_host: Option<ProxyHost>,
     pub complete: bool,
     pub connection: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProxyHost {
+    pub host: Box<str>,
+    pub ssl: bool,
+    pub unix: bool,
+}
+
+impl ProxyHost {
+    fn port(&self) -> &str {
+        let (default, number) = if self.ssl { ("443", 443) } else { ("80", 80) };
+        if self.unix { return "" }
+        self.host.rsplit_once(':').map(|(_, p)| p).filter(|p| !p.contains(']') && p.parse() != Ok(number)).unwrap_or(default)
+    }
 }
 
 impl Sent {
@@ -913,8 +928,8 @@ impl Evaluate for Var {
             Var::UpstreamCacheStatus => r.shared.cache_status.borrow().map(str::to_string)?,
             Var::UpstreamBytes(i) => after(r.past(5 + *i), s.lengths(*i))?,
             Var::UpstreamTime(i) => after(r.past(2 + *i), s.times(*i))?,
-            Var::ProxyHost => s.proxy_host.clone()?,
-            Var::ProxyPort => s.proxy_host.as_ref()?.rsplit_once(':').map_or("80", |(_, p)| p).to_string(),
+            Var::ProxyHost => s.proxy_host.as_ref()?.host.to_string(),
+            Var::ProxyPort => s.proxy_host.as_ref()?.port().to_string(),
             Var::ProxyAddXForwardedFor => joined(&r.headers, "x-forwarded-for", ", ").map_or_else(|| r.peer.get().ip().to_string(), |x| format!("{x}, {}", r.peer.get().ip())),
             Var::Args => args(r)?.to_string(),
             Var::RequestBody => return (!r.body.is_empty() && r.body_file.is_none()).then(|| r.body.to_vec()),
@@ -1468,10 +1483,10 @@ pub(crate) mod tests {
     fn proxy_variables() {
         let t = Template::parse("$proxy_host|$proxy_port|$proxy_add_x_forwarded_for|$upstream_connect_time|$upstream_header_time").unwrap();
         let mut r = request();
-        let s = Sent { proxy_host: Some("h:81".into()), upstream_time: Some(vec![[Some(2), None, None], [Some(1001), Some(1002), None]]), ..Sent::default() };
+        let s = Sent { proxy_host: Some(ProxyHost { host: "h:81".into(), ..ProxyHost::default() }), upstream_time: Some(vec![[Some(2), None, None], [Some(1001), Some(1002), None]]), ..Sent::default() };
         assert_eq!(t.render(&r, &s), "h:81|81|127.0.0.1|0.002, 1.001|-, 1.002");
         r.headers.push(("X-Forwarded-For".into(), "192.0.2.1".into()));
-        let s = Sent { proxy_host: Some("u".into()), ..Sent::default() };
+        let s = Sent { proxy_host: Some(ProxyHost { host: "u".into(), ..ProxyHost::default() }), ..Sent::default() };
         assert_eq!(t.render(&r, &s), "u|80|192.0.2.1, 127.0.0.1||");
     }
 
