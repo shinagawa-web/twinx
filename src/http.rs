@@ -1940,7 +1940,7 @@ impl Trailers {
         while read_into(s, &mut Vec::new(), wait).await > 0 {}
         let mut ending = self.slot.lock().unwrap();
         let whole = ending.end == crate::h2::End::Whole;
-        let passed: Vec<_> = std::mem::take(&mut ending.trailers).into_iter().filter(|(n, _)| whole && !hidden(&self.hide, &self.pass, n)).collect();
+        let passed: Vec<_> = std::mem::take(&mut ending.trailers).into_iter().filter(|(n, _)| whole && !hidden(HIDDEN, &self.hide, &self.pass, n)).collect();
         let any = !passed.is_empty();
         *self.to.trailers.borrow_mut() = passed;
         any
@@ -4386,9 +4386,13 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
         }
         let lines = out.len();
         let mut to = HeadLines { out: &mut out, fields: &mut fields };
-        let passed = if level.scgi { &level.scgi_pass_header } else if level.uwsgi { &level.uwsgi_pass_header } else if level.grpc { &level.grpc_pass_header } else { &level.proxy_pass_header };
-        let (server, date) = if !resp.proxied || passed.is_empty() { (true, true) } else {
-            let adds = level.scgi || level.uwsgi || level.grpc || level.proxy_h2;
+        let passed = if level.grpc { &level.grpc_pass_header } else { &level.proxy_pass_header };
+        let cgi = if level.scgi { Some((&level.scgi_hide_header, &level.scgi_pass_header)) } else if level.uwsgi { Some((&level.uwsgi_hide_header, &level.uwsgi_pass_header)) } else { None };
+        let (server, date) = if let Some((hide, pass)) = cgi.filter(|_| resp.proxied) {
+            let own = |name: &str| hidden(CGI_HIDDEN, hide, pass, name) || resp.upstream.named(name).next().is_none();
+            (own("server"), own("date"))
+        } else if !resp.proxied || passed.is_empty() { (true, true) } else {
+            let adds = level.grpc || level.proxy_h2;
             let passes = |name: &str| passed.iter().any(|p| p == name) && !(adds && resp.upstream.named(name).next().is_none());
             (!passes("server"), !passes("date"))
         };
@@ -4926,7 +4930,7 @@ impl Incoming<'_> {
         if let Some(t) = from.trailers.as_ref().filter(|_| self.resp.cut.is_none()) { t.take(&mut from.conn.as_mut().unwrap().stream, Some(from.wait.unwrap_or_default())).await; }
         let (level, r) = self.of;
         let kept = self.buffers.trailers();
-        if !kept.is_empty() { *r.shared.trailers.borrow_mut() = kept.into_iter().filter(|(n, _)| !hidden(&level.proxy_hide_header, &level.proxy_pass_header, n)).collect(); }
+        if !kept.is_empty() { *r.shared.trailers.borrow_mut() = kept.into_iter().filter(|(n, _)| !hidden(always_hidden(level), &level.proxy_hide_header, &level.proxy_pass_header, n)).collect(); }
         if self.resp.cut.is_none() { from.keep(&[]); }
         self.late.0 = from.whole_store().filter(|_| self.resp.cut.is_none());
         note(self.resp, from, *self.read);
@@ -6560,7 +6564,7 @@ fn updater(r: &Request) -> Request {
 }
 
 fn location_headers(r: &Request, level: &Level, resp: &mut Response) {
-    let hidden = |name: &str| hidden(&level.proxy_hide_header, &level.proxy_pass_header, name);
+    let hidden = |name: &str| hidden(always_hidden(level), &level.proxy_hide_header, &level.proxy_pass_header, name);
     resp.headers.retain(|h| !hidden(&h.0));
     if hidden("content-type") && !resp.generated { resp.ctype = None; }
     for h in resp.headers.iter_mut().filter(|h| h.0.eq_ignore_ascii_case("set-cookie")) {
@@ -6992,7 +6996,7 @@ fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<Whole<'_>>)
             if status != 103 { break (head, None, end, (status, code)) }
             if head.starts_with("HTTP/1.0") { return Err(invalid("upstream sent HTTP/1.0 response with early hints")) }
             let fields = upstream_lines(&head).map(|l| upstream_header(l).ok_or_else(|| invalid(&invalid_header(l)))).collect::<Result<Vec<_>, _>>()?;
-            let lines: String = fields.iter().filter(|(n, _)| !hidden(&level.proxy_hide_header, &level.proxy_pass_header, n)).map(|(n, v)| format!("{n}: {v}\r\n")).collect();
+            let lines: String = fields.iter().filter(|(n, _)| !hidden(always_hidden(level), &level.proxy_hide_header, &level.proxy_pass_header, n)).map(|(n, v)| format!("{n}: {v}\r\n")).collect();
             if let Some(c) = client.as_deref_mut().filter(|c| hints && !lines.is_empty() && !matches!(c, Stream::Pipe(Pipe::Duplex(..)))) {
                 if let Some(handing) = c.handing() { *handing = None; }
                 Box::pin(write_all(c, &crate::vars::raw(&format!("HTTP/1.1 103 Early Hints\r\n{lines}\r\n")), send_timeout(level))).await;
@@ -7015,7 +7019,7 @@ fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<Whole<'_>>)
         let mut shared = None;
         for (i, (name, value)) in resp.upstream.iter().enumerate() {
             if name.eq_ignore_ascii_case("content-type") { resp.ctype = Some(value.to_string().into()); continue; }
-            if level.proxy_cache.is_none() && hidden(&[], &level.proxy_pass_header, name) { continue; }
+            if level.proxy_cache.is_none() && hidden(always_hidden(level), &[], &level.proxy_pass_header, name) { continue; }
             let again = ["expires", "etag", "last-modified"].iter().any(|h| name.eq_ignore_ascii_case(h)) && resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case(name));
             if !again && !HOP.iter().any(|h| name.eq_ignore_ascii_case(h)) {
                 let shared = shared.get_or_insert_with(|| {
@@ -7058,10 +7062,14 @@ fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<Whole<'_>>)
     }
 }
 
-fn hidden(hide: &[String], pass: &[String], name: &str) -> bool {
-    const HIDDEN: &[&str] = &["date", "server", "x-pad", "x-accel-expires", "x-accel-redirect", "x-accel-limit-rate", "x-accel-buffering", "x-accel-charset"];
+const HIDDEN: &[&str] = &["date", "server", "x-pad", "x-accel-expires", "x-accel-redirect", "x-accel-limit-rate", "x-accel-buffering", "x-accel-charset"];
+const CGI_HIDDEN: &[&str] = &["x-accel-expires", "x-accel-redirect", "x-accel-limit-rate", "x-accel-buffering", "x-accel-charset"];
+
+fn always_hidden(level: &Level) -> &'static [&'static str] { if level.scgi || level.uwsgi { CGI_HIDDEN } else { HIDDEN } }
+
+fn hidden(always: &[&str], hide: &[String], pass: &[String], name: &str) -> bool {
     let is = |h: &String| h.eq_ignore_ascii_case(name);
-    (HIDDEN.iter().any(|h| h.eq_ignore_ascii_case(name)) || hide.iter().any(is)) && !pass.iter().any(is)
+    (always.iter().any(|h| h.eq_ignore_ascii_case(name)) || hide.iter().any(is)) && !pass.iter().any(is)
 }
 
 fn upstream_lines(head: &str) -> impl Iterator<Item = &str> {
@@ -9599,9 +9607,9 @@ pub(crate) mod tests {
         assert_eq!(head_end(b"GET / HTTP/1.0\nHost: a\n\nrest"), Some(24));
         assert_eq!(head_end(b"GET / HTTP/1.0\r\n\r\n"), Some(18));
         let level = Level { proxy_hide_header: vec!["x-b".into()], ..Level::default() };
-        assert_eq!(["Date", "X-Accel-Redirect", "x-pad", "X-B", "Link", "X-Accel-A"].map(|n| hidden(&level.proxy_hide_header, &[], n)), [true, true, true, true, false, false]);
+        assert_eq!(["Date", "X-Accel-Redirect", "x-pad", "X-B", "Link", "X-Accel-A"].map(|n| hidden(HIDDEN, &level.proxy_hide_header, &[], n)), [true, true, true, true, false, false]);
         let pass = ["date".to_string(), "x-b".into()];
-        assert_eq!(["Date", "Server", "X-B"].map(|n| hidden(&level.proxy_hide_header, &pass, n)), [false, true, false]);
+        assert_eq!(["Date", "Server", "X-B"].map(|n| hidden(HIDDEN, &level.proxy_hide_header, &pass, n)), [false, true, false]);
         let answer = b"HTTP/1.1 103 \r\nLink: a\r\n\r\nHTTP/1.1 200 \r\n";
         assert_eq!((head_end(answer), line_end(answer).and_then(|at| lines_end(answer, at))), (Some(15), Some(26)));
         assert_eq!(head_end(b"GET / HTTP/1.0\r\n"), None);
