@@ -159,7 +159,8 @@ pub(super) fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mute
     logs.install_main(&mut config, paths, &main_logs);
     for zone in &limit_zones.req { let _ = zone.alerts.set(config.alert_logs.clone()); }
     let main_errors: Vec<_> = main_logs.iter().map(|&(log, level)| (log, level.unwrap_or(4))).collect();
-    for resolver in resolvers.values() { let _ = resolver.logs.set(logs.errors(&main_errors)); }
+    let main_errors = logs.errors(&main_errors);
+    for resolver in resolvers.values() { let _ = resolver.logs.set(main_errors.clone()); }
     let access = logs.access(access, formats);
     let access_logs: plain_build::BuiltAccessLogs = access_logs.into_iter().map(|(id, l)| (id, l.into_iter().map(|i| Arc::clone(&access[i])).collect())).collect();
     let error_logs: plain_build::BuiltErrorLogs = error_logs.into_iter().map(|(id, l)| (id, logs.errors(&l))).collect();
@@ -173,6 +174,8 @@ pub(super) fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mute
     let (filled, mut built) = journal_build::replay_names(journal, error, &names, ssl_build::Built::with_cert_caches(cert_caches).with_quic_keys(quic_keys).with_limit_zones(limit_zones).with_session_zones(session_zones).with_clients(clients, stream_clients).with_logs(logs.files), &zones, (&groups, &stream_groups));
     let mut stapled = built.take_warnings();
     built.install(&mut config);
+    let stream_tls = config.stream.iter().filter_map(|s| s.tls.as_deref());
+    for tls in config.servers.iter().filter_map(|s| s.tls.as_ref()).chain(stream_tls) { let _ = tls.main_logs.set(main_errors.clone()); }
     match filled {
         Ok(()) => {
             config.warnings.append(&mut stapled);
