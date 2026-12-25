@@ -341,10 +341,7 @@ impl Group {
         let usable = |backup: bool| (0..self.peers.len()).filter(|&i| self.peers[i].backup == backup && !self.peers[i].down && !tried.contains(&i) && !resting(i, &failed[i]) && !self.full(i, &conns)).collect::<Vec<_>>();
         let primary = usable(false);
         let live = if primary.is_empty() { usable(true) } else { primary };
-        if live.is_empty() {
-            if tried.is_empty() { failed.iter_mut().for_each(|f| f.fails = 0) }
-            return None
-        }
+        if live.is_empty() { return None }
         let mut current = self.current.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let weight = |i: usize| i64::try_from(self.peers[i].weight).unwrap_or(i64::MAX);
         live.iter().for_each(|&i| current[i] += weight(i));
@@ -2527,8 +2524,7 @@ mod tests {
         g.free(1, true);
         assert_eq!(g.pick(&[]), Some(1));
         g.free(1, true);
-        assert_eq!(g.pick(&[]), None);
-        assert!(g.pick(&[]).is_some());
+        assert_eq!([g.pick(&[]), g.pick(&[])], [None, None]);
         let g = Group::new("z".into(), vec![peer(1, 1, 0), peer(2, 0, 10)]);
         g.free(1, true);
         g.free(1, true);
