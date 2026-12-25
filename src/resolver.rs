@@ -12,6 +12,7 @@ pub use twinx_engine::resolver::*;
 
 const RESEND: Duration = Duration::from_secs(5);
 const EMPTY: Duration = Duration::from_secs(10);
+const STEPS: usize = 128;
 const FOREVER: Duration = Duration::from_secs(u32::MAX as u64);
 
 const PTR: u16 = 12;
@@ -285,12 +286,10 @@ fn encode(id: u16, name: &str, qtype: u16) -> Vec<u8> {
 }
 
 fn name(msg: &[u8], mut at: usize) -> Option<(String, usize)> {
-    let (mut labels, mut end, mut hops) = (Vec::new(), None, 0);
-    loop {
+    let (mut labels, mut end) = (Vec::new(), None);
+    for _ in 0..STEPS {
         let len = *msg.get(at)? as usize;
         if len & 0xc0 == 0xc0 {
-            hops += 1;
-            if hops > 64 { return None; }
             end = end.or(Some(at + 2));
             at = ((len & 0x3f) << 8) | *msg.get(at + 1)? as usize;
             continue;
@@ -299,6 +298,7 @@ fn name(msg: &[u8], mut at: usize) -> Option<(String, usize)> {
         labels.push(String::from_utf8_lossy(msg.get(at + 1..at + 1 + len)?).into_owned());
         at += 1 + len;
     }
+    None
 }
 
 fn skip(msg: &[u8], mut at: usize) -> Option<usize> {
@@ -342,7 +342,7 @@ fn answer(msg: &[u8], id: u16, asked: &str, qtype: u16) -> Option<Reply> {
         ttl = if [qtype, 5].contains(&kind) { ttl.min(record_ttl) } else { ttl };
         at = next + 10 + len;
     }
-    let cname = match alias { Some(at) => Some(name(msg, at)?.0), None => None };
+    let cname = match alias.filter(|_| addrs.is_empty() && records.is_empty()) { Some(at) => Some(name(msg, at)?.0), None => None };
     if qtype == SRV { return Some(Reply::Services(records, cname, ttl)) }
     Some(Reply::Found(addrs, cname, ttl))
 }
@@ -454,6 +454,60 @@ mod tests {
     fn pointer_loops_end() {
         assert_eq!(name(&[0xc0, 0], 0), None);
         assert_eq!(name(&[1, b'A', 0xc0, 4, 0], 0), Some(("a".into(), 4)));
+    }
+
+    fn labels(count: usize) -> Vec<u8> {
+        [1, b'c'].repeat(count).into_iter().chain([0]).collect()
+    }
+
+    fn target(name: &[u8]) -> Vec<u8> {
+        [&[0, 1, 0, 5, 0, 80], name].concat()
+    }
+
+    #[test]
+    fn names_have_at_most_the_labels_and_pointers_nginx_takes() {
+        let named = |n: usize| vec!["c"; n].join(".");
+        assert_eq!(name(&labels(127), 0), Some((named(127), 255)));
+        assert_eq!(name(&labels(128), 0), None);
+        let pointed = |n: usize| [labels(n), vec![0xc0, 0]].concat();
+        assert_eq!(name(&pointed(126), 253), Some((named(126), 255)));
+        assert_eq!(name(&pointed(127), 255), None);
+        let pointers = |n: usize| (0..n).fold(vec![0, 0], |m, i| [m, vec![0xc0, 2 * i as u8]].concat());
+        assert_eq!(name(&pointers(127), 254), Some((String::new(), 256)));
+        assert_eq!(name(&pointers(128), 256), None);
+        assert_eq!(name(&[63; 64 * 127], 0), None);
+        let long = [[&[63][..], &[b'c'; 63]].concat().repeat(127), vec![0]].concat();
+        assert_eq!(name(&long, 0).map(|(n, end)| (n.len(), end)), Some((64 * 127 - 1, long.len())));
+        assert_eq!(name(&long[..long.len() - 1], 0), None);
+    }
+
+    #[test]
+    fn an_answer_with_a_name_of_too_many_labels_is_ignored() {
+        let services = |rdata: &[u8]| decode(&reply(0x8180, &[(SRV, 30, &srv(1, 5, 80)), (SRV, 30, rdata)]), 7, "a.b", SRV);
+        assert!(matches!(services(&target(&labels(127))), Reply::Services(r, None, 30) if r.len() == 2));
+        assert_eq!(services(&target(&labels(128))), Reply::Ignore);
+        let compressed = services(&target(&[1, b't', 0xc0, 14]));
+        assert_eq!(compressed, Reply::Services(vec![(1, 5, 80, "a.b".into()), (1, 5, 80, "t.b".into())], None, 30));
+        let alias = labels(128);
+        assert_eq!(decode(&reply(0x8180, &[(5, 30, &alias)]), 7, "a.b", A), Reply::Ignore);
+        assert_eq!(decode(&reply(0x8180, &[(5, 30, &alias), (A, 30, &[127, 0, 0, 1])]), 7, "a.b", A), Reply::Found(vec!["127.0.0.1".parse().unwrap()], None, 30));
+        assert!(matches!(decode(&reply(0x8180, &[(5, 30, &alias), (SRV, 30, &srv(1, 5, 80))]), 7, "a.b", SRV), Reply::Services(r, None, 30) if r.len() == 1));
+    }
+
+    #[test]
+    fn services_that_point_into_one_long_chain_of_labels_are_ignored() {
+        let chain = labels(8000);
+        let to = |at: usize| target(&(0xc000 | at as u16).to_be_bytes());
+        let answer = |at: usize| {
+            let mut records: Vec<(u16, u32, &[u8])> = vec![(16, 30, &chain)];
+            let rdata = to(at);
+            records.extend(std::iter::repeat_n((SRV, 30, &rdata[..]), 200));
+            decode(&reply(0x8180, &records), 7, "a.b", SRV)
+        };
+        let start = reply(0x8180, &[]).len() + 12;
+        assert_eq!(answer(start), Reply::Ignore);
+        assert_eq!(answer(start + 2 * (8000 - 127)), Reply::Ignore);
+        assert!(matches!(answer(start + 2 * (8000 - 126)), Reply::Services(r, None, 30) if r.len() == 200));
     }
 
     fn checked(args: &[String]) -> Result<Params, String> {
