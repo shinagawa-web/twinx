@@ -1732,7 +1732,7 @@ struct Raw { came: Arc<std::sync::atomic::AtomicU64>, before: u64, start: Instan
 struct Rest { conn: Option<Conn>, answer: Vec<u8>, end: usize, length: Option<usize>, chunked: bool, rate: u64, started: Instant, wait: Option<Duration>, keep: bool, home: Option<(Arc<Upstream>, Addr, usize)>, held: Option<Held>, trailers: Option<Trailers>, slot: Option<crate::h2::Slot>, sizes: Result<Sizes, usize>, coder: Option<Box<Coder>>, to: Option<(&'static str, Addr, String)>, store: Option<Box<Store>>, raw: Option<Raw> }
 
 #[derive(Debug)]
-struct Store { file: Option<Box<StoreFile>>, zone: Option<Arc<crate::cache::Zone>>, keys: (String, String, [u8; 16]), head: (u16, Option<String>, Vec<(String, String)>), told: (Option<usize>, Option<String>, crate::vars::Lines), times: (i64, i64, i64), vary: (Vec<String>, Vec<(String, String)>), raw: Kept, lock: Option<crate::cache::Held>, temp: Option<crate::cache::Temp>, log: Logged }
+struct Store { file: Option<Box<StoreFile>>, zone: Option<Arc<crate::cache::Zone>>, keys: (String, String, [u8; 16]), head: (u16, Option<String>, Vec<(String, String)>), told: (Option<usize>, Option<String>, crate::vars::Lines), times: (i64, i64, i64), vary: (Vec<String>, Vec<(String, String)>), raw: Kept, lock: Option<crate::cache::Held>, temp: Option<crate::cache::Temp>, filling: Option<Result<crate::cache::Filling, String>>, log: Logged }
 
 type Logged = (Vec<(Arc<crate::log::Log>, usize)>, u64, String);
 
@@ -1793,12 +1793,12 @@ impl Kept {
 
 impl Store {
     fn file(file: StoreFile) -> Self {
-        Store { file: Some(Box::new(file)), zone: None, keys: Default::default(), head: Default::default(), told: Default::default(), times: Default::default(), vary: Default::default(), raw: Kept::default(), lock: None, temp: None, log: Default::default() }
+        Store { file: Some(Box::new(file)), zone: None, keys: Default::default(), head: Default::default(), told: Default::default(), times: Default::default(), vary: Default::default(), raw: Kept::default(), lock: None, temp: None, filling: None, log: Default::default() }
     }
 
-    fn put_body(mut self, body: Vec<u8>) {
+    fn put_body(mut self, body: &[u8]) {
         self.raw.body = Some(Body::new(None, false));
-        self.keep(&body);
+        for piece in body.chunks(65536) { self.keep(piece); }
         self.put();
     }
 
@@ -1812,7 +1812,7 @@ impl Store {
         let Some(zone) = &self.zone else { return };
         let (status, ctype, headers) = self.head;
         let body = std::mem::take(&mut self.raw.data);
-        let failed = zone.put(crate::cache::At(&self.keys.0, &self.keys.1, Some(self.keys.2)), (status, ctype, headers, body), self.told, self.times, (self.vary.0, &self.vary.1), self.temp);
+        let failed = if let Some(filling) = self.filling { filling.map_or_else(Some, |f| zone.finish(f)) } else { zone.put(crate::cache::At(&self.keys.0, &self.keys.1, Some(self.keys.2)), (status, ctype, headers, body), self.told, self.times, (self.vary.0, &self.vary.1), self.temp) };
         drop(self.lock);
         if let Some(msg) = failed { log_about(&self.log.0, "crit", &msg, (self.log.1, &self.log.2)); }
     }
@@ -1856,7 +1856,7 @@ async fn finish_with(resp: &mut Response, (level, r): (&Level, &Request), (keep,
         resp.unknown_length |= any && rest.length.is_none();
     }
     if resp.cut.is_none() && (resp.proxied || resp.fastcgi) && rest.sizes.is_ok() && rest.slot.is_none() { hold(resp, (level, r), (&rest.url(), rest.length)); }
-    if let Some(store) = rest.store.take().filter(|_| resp.cut.is_none()) { store.put_body(resp.body.clone()); }
+    if let Some(store) = rest.store.take().filter(|_| resp.cut.is_none()) { store.put_body(&resp.body); }
     note(resp, &mut rest, read);
     if !why.is_empty() { log_at(level, r, "error", &why, &rest.url()); }
     rest.give_back(ended, resp.cut.is_none());
@@ -1983,7 +1983,24 @@ impl Drop for Rest {
 
 impl Store {
     fn keep(&mut self, piece: &[u8]) -> Came {
-        self.raw.take(piece, self.file.as_deref())
+        let came = self.raw.take(piece, self.file.as_deref());
+        if !self.raw.data.is_empty() { self.fill(); }
+        came
+    }
+
+    fn fill(&mut self) {
+        let Some(zone) = &self.zone else { return };
+        let data = &self.raw.data;
+        match (&mut self.filling, self.temp.take()) {
+            (Some(Ok(f)), _) => if let Err(msg) = f.write(data) { self.filling = Some(Err(msg)); },
+            (Some(Err(_)), _) => {}
+            (None, Some(temp)) => {
+                let (keys, vary) = (&self.keys, std::mem::take(&mut self.vary));
+                self.filling = Some(zone.start(crate::cache::At(&keys.0, &keys.1, Some(keys.2)), std::mem::take(&mut self.head), std::mem::take(&mut self.told), self.times, (vary.0, &vary.1), temp, data));
+            }
+            (None, None) => return,
+        }
+        self.raw.data.clear();
     }
 }
 
@@ -3077,7 +3094,7 @@ fn fastcgi_store(level: &Level, r: &Request, prefix: &str, resp: &mut Response) 
     let path = to.as_ref().map_or_else(|| file_path(level, r, prefix), |t| os_path(&t.render(r, &Sent::default())));
     let mtime = resp.upstream.iter().find(|h| h.0.eq_ignore_ascii_case("last-modified")).and_then(|h| expires::http_time(&h.1));
     let store = Store::file(StoreFile { path, temp: (level.fastcgi_temp_path.clone(), level.fastcgi_temp_levels.clone()), access: level.fastcgi_store_access, mtime });
-    if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put_body(resp.body.clone()); }
+    if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put_body(&resp.body); }
 }
 
 fn fastcgi_hit(mut e: crate::cache::Found) -> Response {
@@ -5909,13 +5926,13 @@ async fn kept_answer(mut resp: Response, (level, r, prefix): (&Level, &Request, 
             }
             Ok(t) => t,
         };
-        let store = Store { file: None, zone: Some(zone.clone()), keys: (main, key, md5), head: (resp.status, kept.0, kept.1.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect()), told: (length, line, resp.upstream.clone()), times: (valid.0, valid.1, crate::cache::stale_if_error(&resp.upstream, &level.proxy_ignore_headers)), vary: vary.filter(|names| !names.is_empty()).map_or_else(Default::default, |names| (names, r.headers.to_vec())), raw: Kept::default(), lock, temp, log: (level.error_log.clone(), r.shared.number, About(r, "", None).to_string()) };
-        if unsatisfiable {} else if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put_body(resp.body.clone()); }
+        let store = Store { file: None, zone: Some(zone.clone()), keys: (main, key, md5), head: (resp.status, kept.0, kept.1.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect()), told: (length, line, resp.upstream.clone()), times: (valid.0, valid.1, crate::cache::stale_if_error(&resp.upstream, &level.proxy_ignore_headers)), vary: vary.filter(|names| !names.is_empty()).map_or_else(Default::default, |names| (names, r.headers.to_vec())), raw: Kept::default(), lock, temp, filling: None, log: (level.error_log.clone(), r.shared.number, About(r, "", None).to_string()) };
+        if unsatisfiable {} else if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put_body(&resp.body); }
     } else if let Some(to) = level.proxy_store.as_ref().filter(|_| cache.is_none() && r.method == "GET" && resp.status == 200 && !resp.unbuffered && !resp.generated) {
         let path = to.as_ref().map_or_else(|| file_path(level, r, prefix), |t| os_path(&t.render(r, &Sent::default())));
         let mtime = resp.upstream.iter().find(|h| h.0.eq_ignore_ascii_case("last-modified")).and_then(|h| expires::http_time(&h.1));
         let store = Store::file(StoreFile { path, temp: (level.proxy_temp_path.clone(), level.proxy_temp_levels.clone()), access: level.proxy_store_access, mtime });
-        if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put_body(resp.body.clone()); }
+        if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put_body(&resp.body); }
     }
     if r.shared.updater { finish_discarding(&mut resp, (level, r)).await; }
     if level.proxy_force_ranges && !resp.ranges {
