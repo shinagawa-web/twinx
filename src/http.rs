@@ -5145,22 +5145,14 @@ fn flv(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
     let start = if args(r).is_empty() { None } else { Template::requested(r, "$arg_start").ok().map(|t| t.render(r, &Sent::default())) };
     let start = start.filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())).and_then(|v| v.parse::<u64>().ok()).filter(|s| (1..size).contains(s));
     let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-    let (mut body, mut file, mut len) = (Vec::new(), Some(Box::new(FileBody { file, path: path.clone(), start: 0, len: size, coder: None, directio: 0 })), size);
-    if let Some(start) = start {
-        let rest = file.take().map(|f| f.file)?;
-        body = FLV_HEADER.to_vec();
-        body.resize(FLV_HEADER.len() + (size - start) as usize, 0);
-        if let Err(e) = rest.read_exact_at(&mut body[FLV_HEADER.len()..], start) {
-            log_at(level, r, "crit", &format!("pread() \"{}\" failed {}", path_text(&path), os_error(&e)), "");
-            return Some(special(500));
-        }
-        len = body.len() as u64;
-    }
+    let (lead, from) = start.map_or((Vec::new(), 0), |start| (FLV_HEADER.to_vec(), start));
+    let len = lead.len() as u64 + size - from;
     let ctype = content_type(level, path.extension().and_then(|e| e.to_str()).unwrap_or_default());
     let mut headers = vec![("Last-Modified".to_string(), expires::http_date(mtime as i64))];
     if level.etag { headers.push(("ETag".to_string(), format!("\"{mtime:x}-{len:x}\""))) }
     headers.push(("Accept-Ranges".to_string(), "bytes".to_string()));
-    Some(Response { status: 200, ctype: Some(ctype), headers: headers.into_iter().map(field).collect(), body, file, ranges: true, ..Response::default() })
+    let file = Some(Box::new(FileBody { file, path, start: from, len: size - from, coder: None, directio: 0 }));
+    Some(Response { status: 200, ctype: Some(ctype), headers: headers.into_iter().map(field).collect(), file, lead, ranges: true, ..Response::default() })
 }
 
 pub(crate) fn file_path<K: Kind>(level: &LevelOf<K>, r: &Request, prefix: &str) -> PathBuf {
@@ -14069,7 +14061,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             block_on(answer(s, &r, Ok(()), location(s, &r.uri), None)).0
         };
         let cut = answer("GET /v.flv?start=7");
-        assert_eq!((cut.status, cut.bytes()), (200, &b"FLV\x01\x05\0\0\0\x09\0\0\0\0789"[..]));
+        assert_eq!((cut.status, &cut.lead[..], cut.file.as_ref().map(|f| (f.start, f.len))), (200, FLV_HEADER, Some((7, 3))));
         for whole in ["GET /v.flv", "GET /v.flv?start=10", "GET /v.flv?start=x", "GET /v.flv?start=0"] {
             let resp = answer(whole);
             assert_eq!((resp.status, resp.file.as_ref().map(|f| f.len)), (200, Some(10)), "{whole}");
