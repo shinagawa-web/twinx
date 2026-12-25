@@ -240,6 +240,13 @@ impl Builder<'_> {
         log
     }
 
+    pub fn default_access_log(&mut self, servers: &[ReadServer]) {
+        if !servers.iter().any(|s| s.level.access_log_id == Some(DEFAULT_ACCESS_LOG_ID)) { return }
+        let log = self.log_file(self.host.default_access_log(), "");
+        self.logs.access.push(AccessPlain { target: TargetPlain::Log(log), format: "combined".to_string(), condition: None, gzip: None });
+        self.access_logs.insert(DEFAULT_ACCESS_LOG_ID, vec![self.logs.access.len() - 1]);
+    }
+
     fn syslog_log(&mut self, params: &str, access: bool, at: &str) -> Result<usize, String> {
         let (syslog, open) = syslog(self.host, params, access, self.names_noted())?;
         if let Open::Syslog(_, server) = &open && let Some(name) = not_looked_up(self.host, server) { self.note(at, unchecked_host(name, "syslog:server")) }
@@ -334,8 +341,10 @@ struct Opened {
 
 pub struct Opens(Vec<Opened>);
 
+pub const DEFAULT_ACCESS_LOG_ID: usize = 0;
+
 const DEFAULT_ERROR_LOG: &str = "/var/log/nginx/error.log";
-const DEFAULT_ACCESS_LOG: &str = "/var/log/nginx/access.log";
+pub const DEFAULT_ACCESS_LOG: &str = "/var/log/nginx/access.log";
 
 fn default_pid() -> &'static str {
     if crate::nginx_version::since("1.27") { "/run/nginx.pid" } else { "/var/run/nginx.pid" }

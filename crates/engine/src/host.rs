@@ -17,6 +17,7 @@ pub trait Host {
     fn unresolved(&self) -> &[String] { &[] }
     fn cannot_open(&self, _: &std::path::Path) -> Option<(i32, &'static str)> { None }
     fn cannot_open_default(&self, _: &std::path::Path) -> Option<(i32, &'static str)> { None }
+    fn default_access_log(&self) -> &str { crate::conf::log::DEFAULT_ACCESS_LOG }
     fn dangles(&self, _: &std::path::Path, _made: &[&std::path::Path]) -> bool { false }
     fn root(&self) -> bool;
     fn cpus(&self) -> usize;

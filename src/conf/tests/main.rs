@@ -140,6 +140,7 @@ fn a_server_without_listen_takes_port_80_as_root() {
 struct Fake;
 
 impl Host for Fake {
+    fn default_access_log(&self) -> &str { "/dev/null" }
     fn open_files(&self) -> Option<u64> { Some(1024) }
     fn root(&self) -> bool { true }
     fn cpus(&self) -> usize { 6 }

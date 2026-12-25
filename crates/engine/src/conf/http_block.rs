@@ -180,6 +180,7 @@ impl Builder<'_> {
         }
         block.iter().filter(|d| d.name == "server").try_for_each(|d| same_locations(d.block.as_deref().unwrap_or_default()))?;
         if let Some(e) = crate::charset::without_map(block, &level.charset_maps).filter(|_| self.all_read(&[Context::Http, Context::HttpServer, Context::HttpLocation])) { self.failed_at_http_end = true; return Err(e) }
+        self.default_access_log(&servers);
         Ok(servers)
     }
 }
