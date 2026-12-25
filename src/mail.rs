@@ -205,7 +205,7 @@ fn info(server: &Server, text: &str) {
 }
 
 #[derive(Debug)]
-enum Closed { Eof, Timeout, Error, TooLong, LiteralFollows, Broken(&'static str, std::io::Error) }
+enum Closed { Eof, Timeout, Error, TooLong, Invalid, LiteralFollows, Broken(&'static str, std::io::Error) }
 
 struct Io {
     stream: Stream,
@@ -215,11 +215,12 @@ struct Io {
     timeout: Duration,
     deadline: tokio::time::Instant,
     limit: usize,
+    cr_ends: bool,
 }
 
 impl Io {
     fn new(stream: Stream, timeout: Duration) -> Io {
-        Io { stream, buf: Vec::new(), pos: 0, ssl: None, timeout, deadline: tokio::time::Instant::now() + timeout, limit: BUFFER }
+        Io { stream, buf: Vec::new(), pos: 0, ssl: None, timeout, deadline: tokio::time::Instant::now() + timeout, limit: BUFFER, cr_ends: false }
     }
 
     fn restart(&mut self) {
@@ -252,6 +253,7 @@ impl Io {
                 let line = &self.buf[self.pos..self.pos + i];
                 let line = line.strip_suffix(b"\r").unwrap_or(line).to_vec();
                 self.pos += i + 1;
+                if self.cr_ends && line.contains(&b'\r') { return Err(Closed::Invalid) }
                 return Ok(line)
             }
             if self.buf.len() - self.pos >= self.limit { return Err(Closed::TooLong) }
@@ -288,7 +290,7 @@ impl Io {
     async fn secure(self, server: &Server) -> Result<Io, Closed> {
         let (Stream::Tcp(tcp), Some(tls)) = (self.stream, server.tls.as_deref()) else { return Err(Closed::Error) };
         let (stream, session) = tokio::time::timeout_at(self.deadline, Box::pin(crate::tls::accept_fixed(tcp, tls, self.timeout))).await.ok().flatten().ok_or(Closed::Error)?;
-        let mut io = Io { stream, buf: Vec::new(), pos: 0, ssl: None, timeout: self.timeout, deadline: self.deadline, limit: self.limit };
+        let mut io = Io { stream, buf: Vec::new(), pos: 0, ssl: None, timeout: self.timeout, deadline: self.deadline, limit: self.limit, cr_ends: self.cr_ends };
         if let Err(status) = crate::http::cert_error(server.verify, Some(&session)) {
             io.send(cert_reply(server.protocol, status == 496)).await?;
             return Err(Closed::Error)
@@ -774,7 +776,7 @@ impl Backend<'_> {
             Closed::Broken("recv()", e) => self.of.broken("recv()", &e, READING),
             Closed::Broken(call, e) => self.of.broken(call, &e, self.action),
             Closed::Timeout => self.of.log("info", "upstream timed out (110: Connection timed out)", self.action),
-            Closed::Eof | Closed::Error | Closed::TooLong | Closed::LiteralFollows => {}
+            Closed::Eof | Closed::Error | Closed::TooLong | Closed::Invalid | Closed::LiteralFollows => {}
         }
     }
 
@@ -1039,9 +1041,15 @@ async fn smtp(server: &Server, mut io: Io, salt: &str, client: &Client, log: &dy
     const OK: &[u8] = b"250 2.0.0 OK\r\n";
     let (mut attempt, mut errors, mut state) = (0, 0, Smtp::default());
     io.limit = server.client_buffer;
+    io.cr_ends = true;
     loop {
         let line = match io.line().await {
             Err(Closed::TooLong) => { io.send(INVALID).await?; io.close().await; return Ok(()) }
+            Err(Closed::Invalid) => {
+                io.send(INVALID).await?;
+                if too_many(server, &mut errors) { io.close().await; return Ok(()) }
+                continue
+            }
             line => line?,
         };
         let words = words(&line);
@@ -1057,9 +1065,12 @@ async fn smtp(server: &Server, mut io: Io, salt: &str, client: &Client, log: &dy
             }
             "AUTH" if only => INVALID,
             "AUTH" if args.is_empty() => ARGUMENT,
-            "AUTH" => match authenticate(server, &mut io, &args, salt, "334 ").await? {
-                Some(c) => match login(server, io, c, (salt, &mut attempt, client), &state).await? { Some(back) => { io = back; continue } None => return Ok(()) },
-                None => INVALID,
+            "AUTH" => match authenticate(server, &mut io, &args, salt, "334 ").await {
+                Ok(Some(c)) => match login(server, io, c, (salt, &mut attempt, client), &state).await? { Some(back) => { io = back; continue } None => return Ok(()) },
+                Ok(None) => INVALID,
+                Err(Closed::Invalid) if !too_many(server, &mut errors) => INVALID,
+                Err(Closed::Invalid) => { io.send(INVALID).await?; io.close().await; return Ok(()) }
+                Err(e) => return Err(e),
             },
             "MAIL" if server.auth & NONE == 0 => {
                 log(&format!("client was rejected: \"{}__\"", String::from_utf8_lossy(&line)));
