@@ -14,6 +14,7 @@ pub enum Stream {
     Tcp(TcpStream),
     Server(Box<tokio_rustls::server::TlsStream<TcpStream>>, Option<usize>),
     Client(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+    Unbuffered(Box<crate::unbuffered::Client>),
     Pipe(Pipe),
     Fastcgi(crate::fastcgi::Stdout),
     Memcached(crate::memcached::Value),
@@ -312,17 +313,18 @@ impl Stream {
     }
 
     pub fn tcp(&self) -> Option<&TcpStream> {
-        match self { Stream::Tcp(s) => Some(s), Stream::Server(s, _) => Some(s.get_ref().0), Stream::Client(s) => Some(s.get_ref().0), Stream::Ktls(s) => Some(s.tcp()), Stream::Pipe(_) | Stream::Fastcgi(_) | Stream::Memcached(_) | Stream::Http2(_) => None }
+        match self { Stream::Tcp(s) => Some(s), Stream::Server(s, _) => Some(s.get_ref().0), Stream::Client(s) => Some(s.get_ref().0), Stream::Ktls(s) => Some(s.tcp()), Stream::Unbuffered(s) => Some(s.tcp()), Stream::Pipe(_) | Stream::Fastcgi(_) | Stream::Memcached(_) | Stream::Http2(_) => None }
     }
 
     pub fn buffered(&self) -> bool {
-        match self { Stream::Server(s, _) => s.get_ref().1.wants_write(), Stream::Client(s) => s.get_ref().1.wants_write(), Stream::Ktls(s) => s.blocked(), Stream::Tcp(_) | Stream::Pipe(_) | Stream::Fastcgi(_) | Stream::Memcached(_) | Stream::Http2(_) => false }
+        match self { Stream::Server(s, _) => s.get_ref().1.wants_write(), Stream::Client(s) => s.get_ref().1.wants_write(), Stream::Ktls(s) => s.blocked(), Stream::Unbuffered(s) => s.wants_write(), Stream::Tcp(_) | Stream::Pipe(_) | Stream::Fastcgi(_) | Stream::Memcached(_) | Stream::Http2(_) => false }
     }
 
     pub fn drained(&mut self) -> bool {
         let state = match self {
             Stream::Tcp(_) | Stream::Pipe(_) | Stream::Fastcgi(_) | Stream::Memcached(_) | Stream::Http2(_) => return true,
             Stream::Ktls(s) => return s.drained(),
+            Stream::Unbuffered(s) => return s.drained(),
             Stream::Server(s, _) => s.get_mut().1.process_new_packets(),
             Stream::Client(s) => s.get_mut().1.process_new_packets(),
         };
@@ -345,15 +347,15 @@ impl Stream {
 
 macro_rules! each {
     ($self:ident, $s:ident => $e:expr) => {
-        match $self.get_mut() { Stream::Tcp($s) => $e, Stream::Server($s, _) => $e, Stream::Client($s) => $e, Stream::Ktls($s) => $e, Stream::Pipe($s) => $e, Stream::Fastcgi(_) | Stream::Memcached(_) | Stream::Http2(_) => Poll::Ready(Err(std::io::ErrorKind::Unsupported.into())) }
+        match $self.get_mut() { Stream::Tcp($s) => $e, Stream::Server($s, _) => $e, Stream::Client($s) => $e, Stream::Ktls($s) => $e, Stream::Unbuffered($s) => $e, Stream::Pipe($s) => $e, Stream::Fastcgi(_) | Stream::Memcached(_) | Stream::Http2(_) => Poll::Ready(Err(std::io::ErrorKind::Unsupported.into())) }
     };
 }
 
 impl AsyncRead for Stream {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context, buf: &mut ReadBuf) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        let read = match this { Stream::Tcp(s) => Pin::new(s).poll_read(cx, buf), Stream::Server(s, _) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Client(s) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Ktls(s) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Pipe(s) => Pin::new(s).poll_read(cx, buf), Stream::Fastcgi(s) => s.poll_read(cx, buf), Stream::Memcached(s) => s.poll_read(cx, buf), Stream::Http2(s) => s.poll_read(cx, buf) };
-        let wants = match this { Stream::Tcp(_) | Stream::Pipe(_) | Stream::Fastcgi(_) | Stream::Memcached(_) | Stream::Http2(_) | Stream::Ktls(_) => false, Stream::Server(s, _) => s.get_ref().1.wants_write(), Stream::Client(s) => s.get_ref().1.wants_write() };
+        let read = match this { Stream::Tcp(s) => Pin::new(s).poll_read(cx, buf), Stream::Server(s, _) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Client(s) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Ktls(s) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Unbuffered(s) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Pipe(s) => Pin::new(s).poll_read(cx, buf), Stream::Fastcgi(s) => s.poll_read(cx, buf), Stream::Memcached(s) => s.poll_read(cx, buf), Stream::Http2(s) => s.poll_read(cx, buf) };
+        let wants = match this { Stream::Tcp(_) | Stream::Pipe(_) | Stream::Fastcgi(_) | Stream::Memcached(_) | Stream::Http2(_) | Stream::Ktls(_) | Stream::Unbuffered(_) => false, Stream::Server(s, _) => s.get_ref().1.wants_write(), Stream::Client(s) => s.get_ref().1.wants_write() };
         if wants { let _ = Pin::new(&mut *this).poll_flush(cx); }
         match read {
             Poll::Ready(Err(e)) if matches!(this, Stream::Client(_)) && e.kind() == std::io::ErrorKind::UnexpectedEof => Poll::Ready(Ok(())),
@@ -375,7 +377,7 @@ impl AsyncWrite for Stream {
     }
 
     fn is_write_vectored(&self) -> bool {
-        match self { Stream::Tcp(s) => s.is_write_vectored(), Stream::Server(s, most) => most.is_none() && s.is_write_vectored(), Stream::Client(s) => s.is_write_vectored(), Stream::Ktls(s) => s.is_write_vectored(), Stream::Pipe(s) => s.is_write_vectored(), Stream::Fastcgi(_) | Stream::Memcached(_) | Stream::Http2(_) => false }
+        match self { Stream::Tcp(s) => s.is_write_vectored(), Stream::Server(s, most) => most.is_none() && s.is_write_vectored(), Stream::Client(s) => s.is_write_vectored(), Stream::Ktls(s) => s.is_write_vectored(), Stream::Unbuffered(s) => s.is_write_vectored(), Stream::Pipe(s) => s.is_write_vectored(), Stream::Fastcgi(_) | Stream::Memcached(_) | Stream::Http2(_) => false }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context) -> Poll<std::io::Result<()>> {
