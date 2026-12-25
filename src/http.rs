@@ -2943,10 +2943,11 @@ async fn sub_read<'a>(server: &'a Server, (at, done): (&Level, &Request), resp: 
         error_log(at, done, &format!("thread pool \"{name}\" not found"));
         return (Err(None), false, limit);
     }
-    let failed = resp.status >= 300 && !resp.proxied && !resp.fastcgi;
+    let mut stubbed = resp.status >= 300 && !resp.proxied && !resp.fastcgi;
     if gzipped {
         finish(resp, (at, done)).await;
         load(done, at, resp);
+        stubbed |= no_output(resp);
         if let Err(why) = gunzip(resp) && ![204, 304].contains(&resp.status) {
             error_log(at, done, &why);
             return (Err(None), false, limit);
@@ -2957,17 +2958,22 @@ async fn sub_read<'a>(server: &'a Server, (at, done): (&Level, &Request), resp: 
     let stored = resp.rest.as_ref().is_some_and(|rest| rest.store.is_some());
     if let Some(n) = told_length(resp).filter(|&n| plain && n > limit) {
         if stored { finish_discarding(resp, (at, done)).await; }
-        return (Err(Some(format!("{TOO_BIG}: {n}"))), failed, limit);
+        return (Err(Some(format!("{TOO_BIG}: {n}"))), stubbed, limit);
     }
     finish_within(resp, (at, done), if plain { limit } else { usize::MAX }).await;
     load(done, at, resp);
+    stubbed |= !gzipped && no_output(resp);
     let body = match subbing { Some(m) => { sub_clears(at, resp); substituted(at, done, resp, &m) }, None => resp.bytes().to_vec() };
     if !nested { flow.borrow_mut().push(Passing::Out(body.len())); }
     match if nested { Box::pin(ssi_answered(server, (at, done), resp, body, vars, flow)).await } else { Ok(body) } {
-        Ok(body) if in_memory && body.len() > limit => (Err(Some(TOO_BIG.to_string())), failed, limit),
-        Ok(_) if in_memory && resp.status >= 300 => (Ok(Vec::new()), failed, limit),
-        got => (got, failed, limit),
+        Ok(body) if in_memory && body.len() > limit => (Err(Some(TOO_BIG.to_string())), stubbed, limit),
+        Ok(_) if in_memory && resp.status >= 300 => (Ok(Vec::new()), stubbed, limit),
+        got => (got, stubbed, limit),
     }
+}
+
+fn no_output(resp: &Response) -> bool {
+    resp.bytes().is_empty() && resp.cut.is_none()
 }
 
 const MAX_SUBREQUESTS: u8 = 50;
@@ -3157,9 +3163,9 @@ fn ssi_command<'a, 's: 'a>(server: &'s Server, (level, r, sent): (&Level, &'a Re
             let steps = Flow::default();
             let flow = steps.clone();
             let body = Box::pin(async move {
-                let (body, failed, limit) = sub_answer(server, r, (&uri, &target), vars, in_memory, &flow).await;
+                let (body, stubbed, limit) = sub_answer(server, r, (&uri, &target), vars, in_memory, &flow).await;
                 let body = body.and_then(|b| if in_memory && b.len() > limit { Err(Some(TOO_BIG.to_string())) } else { Ok(b) })?;
-                let Some(stub) = stub.filter(|_| failed) else { return Ok(body) };
+                let Some(stub) = stub.filter(|_| stubbed) else { return Ok(body) };
                 let mut steps = flow.borrow_mut();
                 steps.retain(|s| !matches!(s, Passing::Out(_)));
                 steps.insert(0, Passing::Out(stub.len()));
