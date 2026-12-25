@@ -557,12 +557,11 @@ fn ssl_headers(server: &Server, ssl: Option<&crate::tls::Session>) -> String {
     let Some(s) = ssl else { return String::new() };
     let mut fields = vec![("", "on".to_string())];
     if server.verify > 0 {
-        let subject = s.subject.clone().unwrap_or_default();
-        fields.extend([("-Verify", s.verify.clone()), ("-Subject", escape(subject.as_bytes())), ("-Issuer", escape(s.client_var("i_dn").as_bytes()))]);
+        fields.extend([("-Verify", s.verify.clone()), ("-Subject", s.subject.clone().unwrap_or_default()), ("-Issuer", s.client_var("i_dn"))]);
         fields.extend([("-Serial", s.client_var("serial")), ("-Fingerprint", s.client_var("fingerprint"))]);
-        if server.pass_client_cert { fields.push(("-Cert", s.client_var("escaped_cert"))) }
+        if server.pass_client_cert { fields.push(("-Cert", escape(s.client_var("raw_cert").as_bytes()))) }
     }
-    fields.extend([("-Cipher", escape(s.cipher.as_bytes())), ("-Protocol", escape(s.protocol.as_bytes()))]);
+    fields.extend([("-Cipher", s.cipher.clone()), ("-Protocol", s.protocol.clone())]);
     fields.iter().filter(|f| !f.1.is_empty()).map(|(name, value)| format!("Auth-SSL{name}: {value}\r\n")).collect()
 }
 
@@ -1465,7 +1464,7 @@ mod tests {
         s.verify = 2;
         assert_eq!(ssl_headers(&s, Some(&plain)), "Auth-SSL: on\r\nAuth-SSL-Verify: NONE\r\nAuth-SSL-Cipher: TLS_AES_256_GCM_SHA384\r\nAuth-SSL-Protocol: TLSv1.3\r\n");
         let signed = crate::tls::Session { subject: Some("CN=a b".into()), verify: "SUCCESS".into(), ..plain };
-        assert!(ssl_headers(&s, Some(&signed)).contains("Auth-SSL-Verify: SUCCESS\r\nAuth-SSL-Subject: CN=a%20b\r\n"));
+        assert!(ssl_headers(&s, Some(&signed)).contains("Auth-SSL-Verify: SUCCESS\r\nAuth-SSL-Subject: CN=a b\r\n"));
         assert_eq!(cert_reply(Protocol::Imap, true), b"* BYE No required SSL certificate\r\n");
         assert_eq!(cert_reply(Protocol::Smtp, false), b"421 4.7.1 SSL certificate error\r\n");
     }
