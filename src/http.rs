@@ -2292,14 +2292,11 @@ fn prepare(server: &Server, level: &Level, prefix: &str, r: &Request) {
     uninitialized_warn(r, server, level);
     r.shared.secure_link.set(level.secure_link.as_ref());
     r.shared.userid.set(Some(&level.userid));
-    if server.tables.names.files_used() {
-        let files = crate::vars::Files {
-            root: level.root.clone(), root_vars: level.root_vars.clone(), alias: level.alias.clone(), alias_vars: level.alias_vars.clone(),
-            alias_len: level.alias_len, prefix: prefix.to_string(),
-            fastcgi_split: level.fastcgi_split_path_info.clone(), fastcgi_index: level.fastcgi_index.clone(),
-        };
-        *r.shared.files.borrow_mut() = Some(files);
-    }
+    keep_files(server, level, prefix, r);
+}
+
+fn keep_files(server: &Server, level: &Level, prefix: &str, r: &Request) {
+    if server.tables.names.files_used() { *r.shared.files.borrow_mut() = Some(crate::vars::Files::of(level, prefix)); }
 }
 
 async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (prefix, level, auto): Found<'a>, client: Option<&mut Stream>) -> (Box<Response>, &'a Level, Option<Request>) {
@@ -5170,6 +5167,7 @@ fn server_rewrite<'a>(server: &'a Server, to: &mut Cow<'_, Request>, found: Foun
     uninitialized_warn(&**to, server, &server.level);
     to.shared.secure_link.set(server.level.secure_link.as_ref());
     to.shared.userid.set(Some(&server.level.userid));
+    keep_files(server, &server.level, "", to);
     let mut s = Script { proxied: false, ..Script::new(&server.level, false) };
     let stop = script(to, &server.level.script, &mut s);
     match ended(to, s.level, stop) {
