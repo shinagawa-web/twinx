@@ -6,9 +6,9 @@ use crate::conf::kind::Kind;
 use crate::location::TryFiles;
 use crate::vars::{Part, Template};
 
-pub fn name(t: &Template, render: impl Fn(&Template) -> String) -> (String, usize) {
-    let measured = crate::vars::bytes(&render(t)).len();
-    (render(t), measured)
+pub fn name(t: &Template, render: impl Fn(&Template) -> String) -> String {
+    render(t);
+    render(t)
 }
 
 pub fn dir<K: Kind>(level: &LevelOf<K>, render: impl Fn(&Template) -> String) -> Cow<'_, Path> {
@@ -56,10 +56,10 @@ pub fn alias_refused<K: Kind>(level: &LevelOf<K>, rewritten: bool) -> bool {
 
 pub fn tried<K: Kind>(tf: &TryFiles, level: &LevelOf<K>, uri: &str, render: impl Fn(&Template) -> String, is_dir: impl Fn(&Path) -> Option<bool>) -> Option<(String, PathBuf)> {
     tf.files.iter().find_map(|(t, wants_dir)| {
-        let (name, measured) = name(t, &render);
+        let name = name(t, &render);
         let alias = level.alias.as_ref().and(level.alias_len).filter(|_| t.0.iter().any(|p| matches!(p, Part::Var(_))));
-        let opened = alias.map_or(Cow::Borrowed(name.as_str()), |n| Cow::Owned(unaliased(&name, measured, Some(n), uri).0));
-        let path = under(&dir(level, &render), &opened);
+        let rest = alias.and_then(|n| name.strip_prefix(uri.get(..n)?)).unwrap_or(&name);
+        let path = under(&dir(level, &render), rest);
         (is_dir(&path) == Some(*wants_dir)).then_some((name, path))
     })
 }
@@ -144,7 +144,7 @@ mod tests {
     fn a_name_is_rendered_twice_and_the_second_value_kept() {
         let calls = Cell::new(0);
         let t = Template::parse("/n").unwrap();
-        assert_eq!(name(&t, |_| { calls.set(calls.get() + 1); format!("/{}", "n".repeat(calls.get())) }), ("/nn".to_string(), 2));
+        assert_eq!(name(&t, |_| { calls.set(calls.get() + 1); format!("/{}", calls.get()) }), "/2");
     }
 
     #[test]
