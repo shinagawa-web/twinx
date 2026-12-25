@@ -29,6 +29,8 @@ const GENERAL_PROTOCOL_ERROR: u32 = 0x101;
 const INTERNAL_ERROR: u32 = 0x102;
 const FRAME_UNEXPECTED: u32 = 0x105;
 const EXCESSIVE_LOAD: u32 = 0x107;
+const TOO_MANY: &[u8] = b"too many requests per connection";
+const REQUEST_REJECTED: u32 = 0x10b;
 const DECOMPRESSION_FAILED: u32 = 0x200;
 const ENCODER_STREAM_ERROR: u32 = 0x201;
 const MAX_TABLE_CAPACITY: usize = 4096;
@@ -819,17 +821,24 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
 }
 
 async fn hq(config: Arc<Config>, conn: Connection, addrs: crate::h2::Addrs, seat: Rc<crate::http::Seat>) {
-    let count = Rc::new(Cell::new(0usize));
-    loop {
+    let level = &crate::http::server_when_read(&config, addrs.0, addrs.3.as_deref(), None).level;
+    let (requests, time) = (level.keepalive_requests, level.keepalive_time);
+    let (connected, active) = (crate::clock::tick_instant(), Rc::new(Active { count: Cell::new(0), since: Cell::new(crate::clock::tick_instant()), done: crate::stream::Bell::default(), unheard: RefCell::new(Unheard::new()) }));
+    let excessive = |recv: &RecvStream| u64::from(recv.id()) >> 2 >= requests.saturating_mul(2);
+    let reason: &[u8] = loop {
         let accepted = tokio::select! {
             biased;
             () = seat.reused() => return conn.close(NO_ERROR.into(), REUSED),
             s = conn.accept_bi() => s,
+            () = crate::http::SHUTDOWN.notified(), if !crate::http::shutting() => continue,
+            () = std::future::ready(()), if crate::http::shutting() => break b"connection shutdown",
         };
         let Ok((mut send, mut recv)) = accepted else { return };
-        count.set(count.get() + 1);
+        if excessive(&recv) { return conn.close(EXCESSIVE_LOAD.into(), TOO_MANY) }
+        let last = closing(u64::from(recv.id()) >> 2, requests, crate::clock::since(connected), time);
+        active.count.set(active.count.get() + 1);
         seat.idle(false);
-        let (count, seat) = (count.clone(), seat.clone());
+        let (active, seat, stopped) = (active.clone(), seat.clone(), send.stopped());
         let (config, addrs) = (config.clone(), (addrs.0, addrs.1, (conn.remote_address(), addrs.2.1), addrs.3.clone()));
         crate::clock::spawn_local(async move {
             let (ours, theirs) = tokio::io::duplex(1 << 16);
@@ -848,10 +857,25 @@ async fn hq(config: Arc<Config>, conn: Connection, addrs: crate::h2::Addrs, seat
                 _ = async { tokio::join!(serving, answering) } => {}
                 () = asking => {}
             }
-            count.set(count.get() - 1);
-            if count.get() == 0 { seat.idle(true); }
+            active.unheard.borrow_mut().add(stopped);
+            active.count.set(active.count.get() - 1);
+            if active.count.get() == 0 { seat.idle(true); }
+            active.done.ring();
         });
+        if last { break b"reached maximum number of requests" }
+    };
+    while let Some(Ok((mut send, mut recv))) = tokio::select! {
+        biased;
+        s = conn.accept_bi() => Some(s),
+        () = std::future::ready(()) => None,
+    } {
+        if excessive(&recv) { return conn.close(EXCESSIVE_LOAD.into(), TOO_MANY) }
+        let _ = send.reset(REQUEST_REJECTED.into());
+        let _ = recv.stop(NO_ERROR.into());
     }
+    active.done.until(|| active.count.get() == 0).await;
+    active.unheard.replace(Unheard::new()).all().await;
+    conn.close(NO_ERROR.into(), reason);
 }
 
 fn closing(index: u64, requests: u64, elapsed: std::time::Duration, time: std::time::Duration) -> bool {
