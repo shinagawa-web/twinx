@@ -1211,7 +1211,7 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
             if !drained { return None; }
             buf = u.rest;
         }
-        if !level.body_in_file_only || level.body_clean { if let Some(file) = r.body_file.take() { file.remove(); } }
+        if let Some(file) = r.body_file.take().filter(|_| !level.body_in_file_only || level.body_clean) { file.remove(); }
         if reset {
             if let Some(tcp) = stream.tcp() { let _ = socket2::SockRef::from(tcp).set_linger(Some(Duration::ZERO)); }
             return None;
@@ -1419,11 +1419,11 @@ fn keep_body(r: &mut Request, level: &Level, body: Vec<u8>, fits: bool) -> Resul
     let to_file = (level.body_in_file_only || !fits) && (!body.is_empty() || framed());
     if !to_file { r.body = body.into(); return Ok(()); }
     let written = open_new(&level.body_temp_path, &level.body_temp_levels).and_then(|(mut file, path)| match file.write_all(&body) {
-        Ok(()) => Ok(path),
+        Ok(()) => Ok((path, file)),
         Err(e) => Err(crate::spool::failed("write()", &path, &e)),
     });
     match written {
-        Ok(path) => r.body_file = Some(path.into()),
+        Ok(kept) => r.body_file = Some(kept.into()),
         Err(e) => { error_log(level, r, &e); return Err(500); }
     }
     Ok(())
@@ -1477,8 +1477,8 @@ impl Spill {
     }
 
     fn done(self, r: &mut Request) -> Result<(), u16> {
-        if self.file.is_none() { let _ = std::fs::remove_file(&self.path); return Err(500); }
-        r.body_file = Some(self.path.into());
+        let Some(file) = self.file else { let _ = std::fs::remove_file(&self.path); return Err(500) };
+        r.body_file = Some((self.path, file).into());
         Ok(())
     }
 
@@ -3440,7 +3440,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         log_at(level, r, "crit", &format!("{call} \"{}\" failed {}", path.map(|p| p.as_ref().display().to_string()).unwrap_or_default(), os_error(&e)), "");
         special(500)
     };
-    let file = match path.map(|f| f.open().and_then(|f| Ok((f.metadata()?.len(), f)))).transpose() { Ok(file) => file, Err(e) => return unreadable("open()", e) };
+    let file = match path.map(crate::vars::BodyFile::opened).transpose() { Ok(file) => file, Err(e) => return unreadable("fstat()", e) };
     let body = if level.fastcgi_pass_request_body && file.is_none() { &r.body[..] } else { &[] };
     let mut unread = Lent::from(&r.shared.unread);
     let streams = level.fastcgi_pass_request_body && unread.as_ref().is_some_and(|u| !u.broken());
@@ -5245,7 +5245,7 @@ fn root<'a, K: Kind>(level: &'a LevelOf<K>, r: &Request) -> Cow<'a, std::path::P
 
 fn dav(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
     let method = crate::dav::method(&r.method).filter(|m| level.dav_methods & m != 0)?;
-    let resp = match method { 1 => dav_put(level, r, prefix).inspect_err(|_| if let Some(file) = &r.body_file { file.hold(); let _ = std::fs::remove_file(file); }), 2 => dav_delete(level, r, prefix), 4 => dav_mkcol(level, r, prefix), _ => dav_copy(level, r, prefix, method == 16) };
+    let resp = match method { 1 => dav_put(level, r, prefix).inspect_err(|_| if let Some(file) = &r.body_file { file.moved(); let _ = std::fs::remove_file(file); }), 2 => dav_delete(level, r, prefix), 4 => dav_mkcol(level, r, prefix), _ => dav_copy(level, r, prefix, method == 16) };
     Some(resp.unwrap_or_else(special))
 }
 
@@ -5285,7 +5285,7 @@ fn dav_put(level: &Level, r: &Request, prefix: &str) -> Result<Response, u16> {
     if exists.as_ref().is_some_and(|m| m.is_dir()) { log_at(level, r, "error", &format!("\"{}\" could not be created (21: Is a directory)", path_text(&path)), ""); return Err(409); }
     let undo = |temp: &std::path::Path, what: String, e: std::io::Error| { if r.body_file.is_none() { let _ = std::fs::remove_file(temp); } dav_failed(level, r, (what, e), 500) };
     let temp = match &r.body_file {
-        Some(from) => { from.hold(); std::path::PathBuf::from(from.as_ref()) }
+        Some(from) => { from.moved(); std::path::PathBuf::from(from.as_ref()) }
         None => {
             let (mut file, temp) = crate::spool::open_new(&level.body_temp_path, &level.body_temp_levels).map_err(|e| { log_at(level, r, "crit", &e, ""); 500u16 })?;
             file.write_all(&r.body).map_err(|e| undo(&temp, format!("write() \"{}\"", path_text(&temp)), e))?;
@@ -5946,7 +5946,10 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let cacheable = cache.is_some() && !bypass && !scarce && !far && !matches!(locked, Some(None));
     let set_body = level.proxy_set_body.as_ref().map(|b| crate::vars::into_bytes(b.render(r, &sent)));
     let pass_body = level.proxy_pass_request_body && set_body.is_none();
-    let file = r.body_file.as_ref().filter(|_| pass_body).and_then(|f| f.open().ok()).and_then(|f| Some((f.metadata().ok()?.len(), f)));
+    let file = match r.body_file.as_ref().filter(|_| pass_body).map(|f| f.opened().map_err(|e| crate::spool::failed("fstat()", f.as_ref(), &e))).transpose() {
+        Ok(file) => file,
+        Err(e) => { log_at(level, r, "crit", &e, ""); return special(500) }
+    };
     let body: &[u8] = match &set_body {
         Some(b) => b,
         None if pass_body && r.body_file.is_none() => &r.body[..],
