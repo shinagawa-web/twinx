@@ -294,6 +294,7 @@ fn crl_queue(lookup: bool, found: bool) -> String {
 struct Crl {
     der: Vec<u8>,
     issuer: Vec<u8>,
+    last_update: ASN1Time,
     next_update: Option<ASN1Time>,
     revoked: HashSet<Vec<u8>>,
 }
@@ -302,7 +303,12 @@ impl Crl {
     fn load(der: &[u8]) -> Option<Crl> {
         let (_, crl) = CertificateRevocationList::from_der(der).ok()?;
         let revoked = crl.iter_revoked_certificates().map(|r| r.raw_serial().to_vec()).collect();
-        Some(Crl { der: der.to_vec(), issuer: crl.issuer().as_raw().to_vec(), next_update: crl.next_update(), revoked })
+        Some(Crl { der: der.to_vec(), issuer: crl.issuer().as_raw().to_vec(), last_update: crl.last_update(), next_update: crl.next_update(), revoked })
+    }
+
+    fn time_errors(&self, now: ASN1Time) -> impl Iterator<Item = &'static str> {
+        let early = (self.last_update > now).then_some("CRL is not yet valid");
+        early.into_iter().chain(self.next_update.is_some_and(|t| t <= now).then_some("CRL has expired"))
     }
 
     fn signed_by(&self, key: &SubjectPublicKeyInfo) -> bool {
@@ -1699,8 +1705,10 @@ fn verify_chain<'a>(end: &'a [u8], sent: &'a [CertificateDer], trusted: &'a [Cer
     }
     for (i, c) in chain.iter().enumerate().filter(|_| crls.is_some()) {
         let issuer = chain.get(i + 1).unwrap_or(c);
-        let Some(crl) = crls.into_iter().flatten().find(|l| l.issuer == c.issuer().as_raw() && l.signed_by(issuer.public_key())) else { errors.push("unable to get certificate CRL"); continue };
-        if crl.next_update.is_some_and(|t| t < ASN1Time::now()) { errors.push("CRL has expired") }
+        let now = ASN1Time::now();
+        let found = crls.into_iter().flatten().filter(|l| l.issuer == c.issuer().as_raw() && l.signed_by(issuer.public_key()));
+        let Some(crl) = found.rev().max_by_key(|l| (l.time_errors(now).next().is_none(), l.last_update)) else { errors.push("unable to get certificate CRL"); continue };
+        errors.extend(crl.time_errors(now));
         if crl.revoked.contains(c.raw_serial()) { errors.push("certificate revoked") }
     }
     let usage = "key usage does not include certificate signing";
