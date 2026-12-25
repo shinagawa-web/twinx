@@ -1122,7 +1122,7 @@ impl Session {
             "v_end" => time(cert.validity().not_after),
             "raw_cert" => pem(self.cert.as_deref().unwrap_or_default()),
             "escaped_cert" => escape(&pem(self.cert.as_deref().unwrap_or_default())),
-            "cert" => { let pem = pem(self.cert.as_deref().unwrap_or_default()); format!("{}\n", pem.trim_end().replace('\n', "\n\t")) }
+            "cert" => pem(self.cert.as_deref().unwrap_or_default()).trim_end().replace('\n', "\n\t"),
             _ => ((cert.validity().not_after.timestamp() - now() as i64) / 86400).max(0).to_string(),
         }
     }
@@ -2409,7 +2409,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert!(escaped.ends_with("wYWN%0A-----END%20CERTIFICATE-----%0A"));
         assert_eq!(pem(b"ab"), "-----BEGIN CERTIFICATE-----\nYWI=\n-----END CERTIFICATE-----\n");
         assert_eq!(Session::default().client_var("raw_cert"), "");
-        assert_eq!(session.client_var("cert"), format!("{}\n", CERT.trim_end().replace('\n', "\n\t")));
+        assert_eq!(session.client_var("cert"), CERT.trim_end().replace('\n', "\n\t"));
     }
 
     #[test]
