@@ -39,18 +39,17 @@ pub fn conflicting_names(host: &dyn Host, block: &[Directive], sockets: &[Vec<(S
     };
     let mut conflicts = Vec::new();
     for (socket, on) in by_address(sockets.iter().map(|s| &s[..])) {
-        let (addr, mut taken) = (&socket.0, HashMap::<(u8, String), usize>::new());
+        let (addr, mut taken) = (&socket.0, HashSet::<(u8, String)>::new());
         if on.len() < 2 && !on.iter().any(|&i| captures[i]) { continue }
         for i in on {
             for n in &names[i] {
                 if crate::server_name::hash_declined(n) { return Err(format!("invalid server name or wildcard \"{n}\" on {}", written(blocks[i], addr))) }
                 let keys = keys(n);
-                if keys.iter().any(|k| taken.get(k).is_some_and(|&j| j != i)) {
+                if keys.iter().any(|k| taken.contains(k)) {
                     conflicts.push((String::new(), format!("conflicting server name \"{n}\" on {}, ignored", written(blocks[i], addr))));
                 }
                 for k in keys {
-                    if taken.contains_key(&k) { break }
-                    taken.insert(k, i);
+                    if !taken.insert(k) { break }
                 }
             }
         }
