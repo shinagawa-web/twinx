@@ -1,4 +1,5 @@
 use std::ffi::CString;
+use std::fs::{File, Metadata};
 use std::io::{Error, Result};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
@@ -44,6 +45,16 @@ pub fn from(path: &[u8], from: &[u8]) -> Option<usize> {
     if from.len() == path.len() { return Some(from.len()) }
     if path[from.len()] == b'/' { return Some(from.len()) }
     (from[from.len() - 1] == b'/').then(|| from.len() - 1)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Walk { pub mode: u8, pub from: Option<usize> }
+
+impl Walk {
+    pub fn open(self, path: &Path, last: i32) -> Result<(File, Metadata)> {
+        let file = File::from(open(path, self.mode, self.from, last)?);
+        file.metadata().map(|meta| (file, meta))
+    }
 }
 
 pub fn open(path: &Path, mode: u8, from: Option<usize>, last: i32) -> Result<OwnedFd> {
