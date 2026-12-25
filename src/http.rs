@@ -1467,6 +1467,7 @@ pub(crate) struct Response {
     body: Vec<u8>,
     cached: Option<Arc<Vec<u8>>>,
     file: Option<Box<FileBody>>,
+    lead: Vec<u8>,
     from_cache: bool,
     vary: bool,
     tunnel: Option<Box<(Stream, String, Instant)>>,
@@ -1504,7 +1505,7 @@ struct Slices { prefix: String, next: u64, end: u64, window: (u64, u64), etag: O
 
 impl Response {
     fn len(&self) -> usize {
-        self.file.as_ref().map_or(self.bytes().len(), |f| f.len as usize)
+        self.file.as_ref().map_or(self.bytes().len(), |f| self.lead.len() + f.len as usize)
     }
 
     fn bytes(&self) -> &[u8] {
@@ -1575,7 +1576,9 @@ fn from_cache(e: &mut crate::cache::Found) -> (Option<Arc<Vec<u8>>>, Option<Box<
 fn load(r: &Request, level: &Level, resp: &mut Response) {
     let Some(mut file) = resp.file.take() else { return };
     let mut body = if file.len <= PIECE / 2 && file.coder.is_none() { buffer() } else { Vec::new() };
-    body.reserve_exact(file.len as usize);
+    let lead = std::mem::take(&mut resp.lead);
+    body.reserve_exact(lead.len() + file.len as usize);
+    body.extend_from_slice(&lead);
     let read = (0..file.len).step_by(1 << 30).all(|at| file.read_spare(at, &mut body, (file.len - at).min(1 << 30) as usize, (r, level)));
     let coded = match file.coder.as_mut() { Some(coder) if read => code_whole(coder, &body), _ => Some(body) };
     match coded.filter(|_| read) {
@@ -1598,23 +1601,26 @@ fn code_whole(coder: &mut Coder, data: &[u8]) -> Option<Vec<u8>> {
 async fn send_file<E: FnOnce(&Response, &mut Vec<u8>) -> Vec<(String, String)>>(stream: &mut Stream, mut file: Box<FileBody>, resp: &Response, (mut head, chunked): (&[u8], bool), mut pace: Pace, asked: (&Request, &Level), ending: E) -> (bool, (usize, usize), Vec<(String, String)>) {
     let direct = asked.1.sendfile && file.coder.is_none() && file.directio == 0 && sends_files(stream);
     let (mut buf, mut size, mut tail, mut passed, mut trailers) = (vec![0; if direct { 0 } else { file.len.min(PIECE) as usize }], Vec::new(), Vec::new(), 0, Vec::new());
-    let (time, mut ending) = (send_timeout(asked.1), Some(ending));
+    let (time, mut ending, mut lead) = (send_timeout(asked.1), Some(ending), &resp.lead[..]);
     let written = async {
         if direct {
-            in_chunk(chunked, file.len as usize, &mut size, &mut tail);
+            in_chunk(chunked, lead.len() + file.len as usize, &mut size, &mut tail);
             if let Some(ending) = ending.take().filter(|_| chunked) { trailers = ending(resp, &mut tail); }
-            let sent = send_direct(stream, (&[head, &size], &tail), &file, &mut pace, asked).await;
-            passed = pace.sent.saturating_sub(head.len() + size.len()).min(file.len as usize);
+            let sent = send_direct(stream, (&[head, &size, lead], &tail), &file, &mut pace, asked).await;
+            passed = pace.sent.saturating_sub(head.len() + size.len()).min(lead.len() + file.len as usize);
             return sent
         }
         loop {
             let align = file.directio as u64;
             let n = if align > 0 && !file.start.is_multiple_of(align) { (align - file.start % align).min(file.len).min(PIECE) } else { file.len.min(PIECE) };
-            let piece = &mut buf[..n as usize];
-            if !file.read(0, piece, asked) { return false }
-            (file.start, file.len) = (file.start + n, file.len - n);
+            let piece = if lead.is_empty() {
+                let piece = &mut buf[..n as usize];
+                if !file.read(0, piece, asked) { return false }
+                (file.start, file.len) = (file.start + n, file.len - n);
+                &*piece
+            } else { std::mem::take(&mut lead) };
             loop {
-                let (mut part, mut all) = (&*piece, true);
+                let (mut part, mut all) = (piece, true);
                 if let Some(c) = &mut file.coder {
                     let Ok(is) = c.code(piece, false, false) else { return false };
                     all = is;
@@ -1640,9 +1646,9 @@ async fn send_file<E: FnOnce(&Response, &mut Vec<u8>) -> Vec<(String, String)>>(
     (written, (pace.sent, passed), trailers)
 }
 
-async fn send_direct(stream: &Stream, (before, after): (&[&[u8]; 2], &[u8]), file: &FileBody, pace: &mut Pace, (r, level): (&Request, &Level)) -> bool {
+async fn send_direct(stream: &Stream, (before, after): (&[&[u8]; 3], &[u8]), file: &FileBody, pace: &mut Pace, (r, level): (&Request, &Level)) -> bool {
     let (tcp, ssl) = match stream { Stream::Tcp(tcp) => (tcp, ""), Stream::Ktls(k) => (k.tcp(), "SSL_"), _ => return false };
-    let lead = before[0].len() + before[1].len();
+    let lead = before.iter().map(|b| b.len()).sum::<usize>();
     let (end, total) = (lead + file.len as usize, lead + file.len as usize + after.len());
     let chunk = if level.sendfile_max_chunk == 0 { usize::MAX } else { level.sendfile_max_chunk as usize };
     let sent = async {
@@ -1652,8 +1658,13 @@ async fn send_direct(stream: &Stream, (before, after): (&[&[u8]; 2], &[u8]), fil
             let failed = loop {
                 if at >= to { break None }
                 let sent = if at < lead {
-                    let first = before[0].len().min(to);
-                    tcp.try_write_vectored(&[std::io::IoSlice::new(&before[0][at.min(first)..first]), std::io::IoSlice::new(&before[1][at.saturating_sub(first)..to.min(lead) - first])])
+                    let mut past = 0;
+                    tcp.try_write_vectored(&before.map(|b| {
+                        let within = |n: usize| n.saturating_sub(past).min(b.len());
+                        let part = &b[within(at)..within(to)];
+                        past += b.len();
+                        std::io::IoSlice::new(part)
+                    }))
                 } else if at < end {
                     let start = file.start as usize + at - lead;
                     let n = ((start + to.min(end) - at).next_multiple_of(4096) - start).min(end - at);
@@ -2418,7 +2429,7 @@ type Failure = Option<String>;
 fn told_length(resp: &Response) -> Option<usize> {
     match (&resp.rest, &resp.file) {
         (Some(rest), _) => rest.length,
-        (_, Some(file)) => Some(file.len as usize),
+        (_, Some(_)) => Some(resp.len()),
         _ => resp.told.flatten(),
     }
 }
@@ -2595,7 +2606,7 @@ fn adds(level: &Level, resp: &Response) -> bool {
 fn bodiless(resp: &Response) -> bool {
     match (&resp.rest, &resp.file) {
         (Some(rest), _) => rest.length == Some(0),
-        (_, Some(file)) => file.len == 0,
+        (_, Some(_)) => resp.len() == 0,
         _ => resp.told.map_or(resp.bytes().is_empty(), |told| told == Some(0)),
     }
 }
@@ -3803,7 +3814,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
             }
         },
         None => {
-            if resp.file.as_ref().is_some_and(|f| f.len >= level.gzip_min_length) && gzips(level, &resp) {
+            if resp.file.is_some() && resp.len() as u64 >= level.gzip_min_length && gzips(level, &resp) {
                 resp.vary = true;
                 if gzip_ok(r, level, Some(&resp)) {
                     if resp.len() as u64 > PIECE || r.method == "HEAD" {
@@ -4116,7 +4127,12 @@ fn range(r: &Request, level: &Level, resp: &mut Response) {
     if let [(start, end)] = ranges[..] {
         resp.headers.insert(given.unwrap_or(resp.headers.len()), ("Content-Range".into(), format!("bytes {start}-{}/{len}", end - 1).into()));
         match &mut resp.file {
-            Some(file) => (file.start, file.len) = (file.start + start, end - start),
+            Some(file) => {
+                let lead = resp.lead.len() as u64;
+                (file.start, file.len) = (file.start + start.saturating_sub(lead), end.saturating_sub(lead) - start.saturating_sub(lead));
+                resp.lead.truncate(end.min(lead) as usize);
+                resp.lead.drain(..start.min(lead) as usize);
+            }
             None if resp.told.is_some() => resp.told = Some(Some((end - start) as usize)),
             None => (resp.body, resp.cached) = (resp.bytes()[start as usize..end as usize].to_vec(), None),
         }
@@ -5073,35 +5089,26 @@ fn mp4(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
     }
     start = start.filter(|s| *s >= 0);
     let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-    let mut len = meta.len();
-    let (mut body, mut whole) = (Vec::new(), true);
+    let (mut lead, mut data) = (Vec::new(), (0, meta.len()));
     if let Some(start) = start {
         let asked = crate::mp4::Asked { start: start as u64, length: length as u64, buffer_size: level.mp4_buffer_size, max_buffer_size: level.mp4_max_buffer_size, start_key_frame: level.mp4_start_key_frame };
         match crate::mp4::cut(&file, meta.len(), &path_text(&path), &asked) {
             Ok(None) => {}
-            Ok(Some(cut)) => {
-                let (from, to) = cut.data;
-                body = cut.head;
-                let at = body.len();
-                body.resize(at + (to - from) as usize, 0);
-                if let Err(e) = file.read_exact_at(&mut body[at..], from) {
-                    log_at(level, r, "crit", &format!("pread() \"{}\" failed {}", path_text(&path), os_error(&e)), "");
-                    return Some(special(500));
-                }
-                (len, whole) = (body.len() as u64, false);
-            }
+            Ok(Some(cut)) => (lead, data) = (cut.head, cut.data),
             Err(msg) => {
                 error_log(level, r, &msg);
                 return Some(special(500));
             }
         }
     }
+    let (from, to) = data;
+    let len = lead.len() as u64 + to - from;
     let ctype = content_type(level, path.extension().and_then(|e| e.to_str()).unwrap_or_default());
     let mut headers = vec![("Last-Modified".to_string(), expires::http_date(mtime as i64))];
     if level.etag { headers.push(("ETag".to_string(), format!("\"{mtime:x}-{len:x}\""))) }
     headers.push(("Accept-Ranges".to_string(), "bytes".to_string()));
-    let file = whole.then(|| Box::new(FileBody { file, path, start: 0, len, coder: None, directio: 0 }));
-    Some(Response { status: 200, ctype: Some(ctype), headers: headers.into_iter().map(field).collect(), body, file, ranges: true, single_range: start.is_some(), ..Response::default() })
+    let file = Some(Box::new(FileBody { file, path, start: from, len: to - from, coder: None, directio: 0 }));
+    Some(Response { status: 200, ctype: Some(ctype), headers: headers.into_iter().map(field).collect(), file, lead, ranges: true, single_range: start.is_some(), ..Response::default() })
 }
 
 fn media_file(level: &Level, r: &Request, path: &std::path::Path) -> Option<Result<(crate::ofc::Handle, std::fs::Metadata), Response>> {
