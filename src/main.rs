@@ -40,6 +40,7 @@ mod log;
 mod mail;
 mod stream_proxy;
 mod mp4;
+mod name_constraints;
 mod ofc;
 #[allow(dead_code)]
 mod pkcs11;
