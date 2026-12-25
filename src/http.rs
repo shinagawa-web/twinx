@@ -3795,9 +3795,9 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         let status = head.as_ref().map(|h| h.2);
         seen.end(Some(status.unwrap_or(502)));
         if status.is_some() { seen.head_at(headed_at); }
-        let again = status.filter(|&s| tries > 0 && !streams && Cause::Answered(s).among(&level.fastcgi_next_upstream));
+        let again = status.filter(|&s| tries > 0 && Cause::Answered(s).among(&level.fastcgi_next_upstream) && next(&format!("http_{s}"), true));
         disabled(status.is_none() || again.is_some_and(|s| !matches!(s, 403 | 404)));
-        if let Some(s) = again { failed.set(Cause::Answered(s)); if next(&format!("http_{s}"), true) { continue } return gave(s, &mut seen) }
+        if let Some(s) = again { failed.set(Cause::Answered(s)); continue }
         if let Some(h) = head.as_ref().filter(|_| stored.is_some() && refused.is_none()) { refused = Some(refuses(h, &seen)); }
         let Some((headers, at, status)) = head else {
             let cause = if big || caught || malformed.is_some() || matches!(ended, Ok(true)) { "invalid_header" } else { "error" };
