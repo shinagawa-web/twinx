@@ -432,7 +432,7 @@ fn run(a: &Args) -> Result<(), String> {
         if sig == SIGCHLD { reap(&config, &mut listeners, &set, &mut workers, &mut old, &mut up); continue }
         if sig == SIGUSR1 {
             reopen(&config, config.user.as_ref().map(|u| u.uid));
-            workers.iter().for_each(|&(w, _)| unsafe { libc::kill(w, SIGUSR1); });
+            workers.iter().map(|(w, _)| w).chain(&old).for_each(|&w| unsafe { libc::kill(w, SIGUSR1); });
             continue
         }
         if sig == SIGUSR2 {
