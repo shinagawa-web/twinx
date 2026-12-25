@@ -1,5 +1,5 @@
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 struct Counters {
     connections: AtomicU64,
@@ -89,17 +89,23 @@ pub fn hold_locks(pid: u32) {
     for (_, lock) in LOCKS.lock().unwrap().iter() { lock.owner.store(pid, Ordering::Relaxed) }
 }
 
-pub struct Trial(*mut libc::c_void, usize);
+#[derive(Debug)]
+pub struct Trial(AtomicPtr<libc::c_void>, usize);
 
 impl Trial {
     pub fn new(size: usize) -> Result<Trial, String> {
-        Ok(Trial(zeroed(size)?, size.max(1)))
+        Ok(Trial(AtomicPtr::new(zeroed(size)?), size.max(1)))
+    }
+
+    pub fn start(&self) -> *mut libc::c_void {
+        self.0.load(Ordering::Relaxed)
     }
 }
 
 impl Drop for Trial {
     fn drop(&mut self) {
-        unsafe { libc::munmap(self.0, self.1) };
+        let start = self.start();
+        unsafe { libc::munmap(start, self.1) };
     }
 }
 

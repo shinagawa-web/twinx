@@ -224,7 +224,17 @@ fn same(a: &[Found], b: &[Found]) -> bool {
 }
 
 #[derive(Debug)]
-struct Zone(&'static crate::shm::Lock, *mut State);
+struct Zone(&'static crate::shm::Lock, *mut State, #[expect(dead_code)] crate::shm::Trial);
+
+static LOCKS: Mutex<Vec<(String, &'static crate::shm::Lock)>> = Mutex::new(Vec::new());
+
+fn lock_of(name: &str) -> Result<&'static crate::shm::Lock, String> {
+    let mut locks = LOCKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(known) = locks.iter().find(|l| l.0 == name) { return Ok(known.1) }
+    let lock = crate::shm::Lock::shared(name)?;
+    locks.push((name.to_string(), lock));
+    Ok(lock)
+}
 
 unsafe impl Send for Zone {}
 unsafe impl Sync for Zone {}
@@ -242,7 +252,7 @@ impl std::ops::DerefMut for Locked<'_> {
 
 impl Drop for Locked<'_> {
     fn drop(&mut self) {
-        let Some(Zone(_, states)) = self.0.zone.get() else { return };
+        let Some(Zone(_, states, _)) = self.0.zone.get() else { return };
         unsafe { std::ptr::copy_nonoverlapping(self.2.as_ptr(), *states, self.2.len()) }
     }
 }
@@ -349,19 +359,20 @@ impl Upstream {
     pub fn share(&self) -> Result<(), String> {
         let state = self.state.lock().unwrap();
         if state.is_empty() { return Ok(()) }
-        let lock = crate::shm::Lock::shared(&self.name)?;
-        let p = crate::shm::zeroed(8 + state.len() * size_of::<State>())?;
+        let lock = lock_of(&self.name)?;
+        let memory = crate::shm::Trial::new(8 + state.len() * size_of::<State>())?;
+        let p = memory.start();
         unsafe {
             let states = p.cast::<u8>().add(8).cast::<State>();
             std::ptr::copy_nonoverlapping(state.as_ptr(), states, state.len());
-            let _ = self.zone.set(Zone(lock, states));
+            let _ = self.zone.set(Zone(lock, states, memory));
         }
         Ok(())
     }
 
     fn lock(&self) -> Locked<'_> {
         let mut state = self.state.lock().unwrap();
-        let held = self.zone.get().map(|Zone(lock, states)| {
+        let held = self.zone.get().map(|Zone(lock, states, _)| {
             let held = lock.lock();
             unsafe { std::ptr::copy_nonoverlapping(*states, state.as_mut_ptr(), state.len()) }
             held
