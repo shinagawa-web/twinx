@@ -828,6 +828,7 @@ pub(crate) struct Origin {
     pub refuse: Option<u16>,
     pub expired: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub received: Option<Rc<std::cell::Cell<usize>>>,
+    pub reset: Option<Rc<std::cell::Cell<Option<usize>>>>,
     pub fields: Option<crate::h2::AskedHead>,
     pub sending: Option<Arc<std::sync::OnceLock<Answering>>>,
 }
@@ -1320,7 +1321,7 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
                         if !origin.as_ref().and_then(|o| o.expired.as_ref()).is_some_and(|e| e.load(Ordering::Relaxed)) && wait.is_none_or(|w| asked.elapsed() < w) {
                             r.length += match &origin {
                                 None => spilled as usize + buf.len(),
-                                Some(o) => o.received.as_ref()?.get(),
+                                Some(o) => o.received.as_ref().map(|n| n.get()).or_else(|| o.reset.as_ref()?.get())?,
                             };
                             break Err(LEFT);
                         }
@@ -2543,7 +2544,7 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
     let decided = r.shared.accessed.take().then(|| r.shared.limited.take());
     match parsed {
         Err(CLOSED) => return (Box::new(Response { logged: Some(500), ..special(CLOSED) }), level, None),
-        Err(LEFT) => return (Box::new(Response { status: LEFT, logged: Some(400), ..Response::default() }), level, None),
+        Err(LEFT) => return (Box::new(Response { status: LEFT, logged: Some(if r.line.ends_with(" HTTP/2.0") { LEFT } else { 400 }), ..Response::default() }), level, None),
         Err(status) => return (Box::new(special(status)), level, None),
         Ok(()) if unlocated => return (Box::new(special(500)), level, None),
         Ok(()) if level.internal && !r.internal() => return (Box::new(special(404)), level, None),
