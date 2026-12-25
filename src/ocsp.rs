@@ -459,7 +459,9 @@ mod tests {
 
     #[test]
     fn asks_the_next_address_until_one_answers() {
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let unlistened = tokio::net::TcpSocket::new_v4().unwrap();
+        unlistened.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let closed = unlistened.local_addr().unwrap();
         let answering = |text: &'static str| responder_at(move |mut s| {
             let mut asked = Vec::new();
             while !asked.ends_with(b"\r\n\r\n") {
