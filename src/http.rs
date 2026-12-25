@@ -4161,20 +4161,44 @@ fn header_filters(level: &Level, r: &Request, resp: &mut Response, added: bool, 
     if let Some((ctype, streamed)) = uncharset { sub_filter(level, r, resp, ctype, streamed); }
 }
 
-async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Result<(), u16>, found: Found<'_>, local: SocketAddr, ahead: &[u8]) -> Option<Duration> {
-    let mut redirected: Option<Box<Request>> = None;
-    let (mut resp, mut level, mut last) = answer(server, r, parsed, found, Some(&mut *stream)).await;
-    if precondition_fails(r, &resp) { *resp = special(412); }
-    let mut pages = 0;
-    let mut own = false;
-    loop {
+type Answered<'a> = (Box<Response>, &'a Level, Option<Box<Request>>);
+
+#[derive(Default)]
+struct Followed {
+    redirected: Option<Box<Request>>,
+    pages: usize,
+    spent: bool,
+    unsatisfied: bool,
+    own: bool,
+}
+
+enum Begun<'a> {
+    Found(Found<'a>),
+    Answered(Box<(Answered<'a>, Followed)>),
+}
+
+fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Result<(), u16>, found: Found<'_>, local: SocketAddr, ahead: &[u8]) -> impl Future<Output = Option<Duration>> {
+    exchange_from(stream, server, r, parsed, Begun::Found(found), local, ahead)
+}
+
+async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, parsed: Result<(), u16>, begun: Begun<'_>, local: SocketAddr, ahead: &[u8]) -> Option<Duration> {
+    let ((mut resp, mut level, mut last), Followed { mut redirected, mut pages, mut spent, unsatisfied, mut own }) = match begun {
+        Begun::Answered(answered) => *answered,
+        Begun::Found(found) => {
+            let mut answered = answer(server, first, parsed, found, Some(&mut *stream)).await;
+            if precondition_fails(first, &answered.0) { *answered.0 = special(412); }
+            (answered, Followed::default())
+        }
+    };
+    let r = first;
+    while !spent {
         let from = redirected.as_deref().unwrap_or(r);
         let intercepted = if resp.fastcgi { level.fastcgi_intercept_errors } else { !resp.proxied || if level.grpc { level.grpc_intercept_errors } else if level.scgi { level.scgi_intercept_errors } else if level.uwsgi { level.uwsgi_intercept_errors } else { level.proxy_intercept_errors } };
         let Some(ep) = error_page_for(&level.error_page, resp.status, intercepted && (resp.status, resp.logged) != (LEFT, Some(400))) else { break };
         own |= matches!(resp.status, 400 | 413 | 414 | 495..=497 | 500 | 501);
         let recursive = level.recursive_error_pages;
         let auth = |h: &&Field| resp.proxied && resp.status == 401 && h.0.eq_ignore_ascii_case("www-authenticate");
-        let kept: Vec<_> = resp.headers.iter().filter(|h| auth(h) || !resp.proxied && h.0.eq_ignore_ascii_case("location")).cloned().collect();
+        let kept: Vec<_> = resp.headers.iter().filter(|h| auth(h) || unsatisfied && resp.generated || !resp.proxied && h.0.eq_ignore_ascii_case("location")).cloned().collect();
         if !resp.generated { resp.upstream_bytes.iter_mut().filter_map(|b| b.last_mut()).for_each(|b| b[0] = 0); }
         if let Some(known) = from.shared.realip.get() { from.peer.set(known.1); }
         let url = ep.url.render(from, &Sent::default());
@@ -4183,6 +4207,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         if let ErrorPageTarget::Failed | ErrorPageTarget::Redirect(_) = target {
             let page = if let ErrorPageTarget::Redirect(status) = target { redirect(status, url) } else { special(500) };
             *resp = Response { upstream_addr: resp.upstream_addr.take(), upstream_status: resp.upstream_status.take(), upstream_time: resp.upstream_time.take(), upstream_bytes: resp.upstream_bytes.take(), ..page };
+            if unsatisfied { resp.headers.splice(0..0, kept.into_iter().filter(|h| !h.0.eq_ignore_ascii_case("location"))); }
             break;
         }
         pages += 1;
@@ -4209,7 +4234,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         if !resp.proxied { resp.headers.retain(|h| !(h.0.eq_ignore_ascii_case("last-modified") && ![200, 206, 304].contains(&resp.status) || h.0.eq_ignore_ascii_case("accept-ranges") && resp.status != 200)); }
         let own = resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("location"));
         resp.headers.splice(0..0, kept.into_iter().filter(|h| !own || !h.0.eq_ignore_ascii_case("location")));
-        if !recursive { break }
+        spent = !recursive;
     }
     let base = redirected.as_deref().unwrap_or(r);
     own |= resp.generated;
@@ -4311,6 +4336,9 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         if !headed { *resp = special(444); }
     }
     if ranged != 416 && resp.status == 416 {
+        if !spent && error_page_for(&level.error_page, 416, true).is_some() {
+            return Box::pin(exchange_from(stream, server, first, parsed, Begun::Answered(Box::new(((resp, level, last), Followed { redirected, pages, spent, unsatisfied: true, own }))), local, ahead)).await;
+        }
         add_headers(level, r, &mut resp, false, false);
     }
     if [204, 304].contains(&resp.status) { without_body(&mut resp); }
