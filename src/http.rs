@@ -1216,7 +1216,7 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
             log_gone(&default.level, &r, Gone::TimedOut, line_read);
         }
         let (server, captures, failed) = server(config, listen, r.host.as_deref(), &r.shared.steps);
-        let server = if r.host.is_none() && (matches!(gone, Some(Gone::Closed | Gone::Failed(_) | Gone::Broken)) || origin.as_ref().is_some_and(|o| o.refuse == Some(408))) { server_when_read(config, listen, r.ssl.as_deref(), None) } else { server };
+        let server = if r.host.is_none() && (matches!(gone, Some(Gone::Closed | Gone::Failed(_) | Gone::Broken)) || origin.as_ref().is_some_and(|o| matches!(o.refuse, Some(408 | LEFT)))) { server_when_read(config, listen, r.ssl.as_deref(), None) } else { server };
         name_captures(&mut r, captures);
         let parsed = if let Some(failed) = failed.filter(|_| parsed.is_ok()) { log_at(&server.level, &r, "alert", &failed.0, ""); Err(CLOSED) } else { parsed };
         let parsed = parsed.and_then(|()| if r.headers.len().saturating_sub(origin.as_ref().map_or(0, |o| o.made)) > server.level.max_headers { Err(400) } else { Ok(()) });
