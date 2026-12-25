@@ -708,11 +708,21 @@ impl Session<'_> {
 }
 
 pub fn pass_addr(value: &str) -> Result<(SocketAddr, Option<crate::unix::Held>), String> {
-    use std::net::ToSocketAddrs;
     if let Some(held) = crate::unix::Held::read(value) {
         return held.map(|h| (h.addr(), Some(h))).map_err(|e| format!("{e} in pass \"{value}\""))
     }
-    value.to_socket_addrs().ok().and_then(|mut a| a.next()).map(|a| (a, None)).ok_or_else(|| format!("invalid address \"{value}\""))
+    let refused = |e: &str| format!("{e} in pass \"{value}\"");
+    if let Some(e) = twinx_engine::addr::url_error(value, false, false) { return Err(refused(e)) }
+    let (host, port) = match value.strip_prefix('[').and_then(|v| v.split_once(']')) {
+        Some((host, port)) => (host.parse().ok().map(IpAddr::V6), port.strip_prefix(':')),
+        None => {
+            let (host, port) = value.split_once(':').map_or((value, None), |(h, p)| (h, Some(p)));
+            (crate::geo::inet_addr(host).map(|a| IpAddr::V4(a.into())), port)
+        }
+    };
+    let host = host.ok_or_else(|| refused("no addresses"))?;
+    let port = port.and_then(|p| p.parse().ok()).ok_or_else(|| refused("no port"))?;
+    Ok((SocketAddr::new(host, port), None))
 }
 
 type Captures = Vec<(String, Vec<u8>)>;
@@ -1042,11 +1052,12 @@ async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: 
                 return (Some(client), End::Done)
             }
         };
+        session.status.set(200);
         let Some(listen) = config.and_then(|c| crate::http::listener(c, target)) else {
-            session.error(&server.error_log, ERROR, &format!("port not found for \"{value}\" while passing connection to port"), true);
+            let name = if crate::unix::is(&target) { value } else { target.to_string() };
+            session.error(&server.error_log, ERROR, &format!("port not found for \"{name}\" while passing connection to port"), true);
             return (Some(client), End::Done)
         };
-        session.status.set(200);
         return (Some(client), End::Pass(listen, held))
     }
     if let Some(ret) = &server.ret {
@@ -1576,7 +1587,10 @@ mod tests {
         assert_eq!([found("example.net"), found("x.example.net"), found(".example.org"), found("*.example.com")], [Some(0), Some(0), Some(3), Some(1)]);
         assert_eq!(pass_addr("127.0.0.1:8080").unwrap().0, "127.0.0.1:8080".parse().unwrap());
         assert_eq!(pass_addr("unix:/tmp/s").unwrap().0, crate::unix::addr(std::path::Path::new("/tmp/s")));
-        assert_eq!(pass_addr("127.0.0.1").unwrap_err(), "invalid address \"127.0.0.1\"");
+        assert_eq!(pass_addr("[0:0::1]:8080").unwrap().0, "[::1]:8080".parse().unwrap());
+        for (value, e) in [("localhost:8080", "no addresses"), ("localhost", "no addresses"), ("255.255.255.255:80", "no addresses"), ("127.0.0.1", "no port"), ("[::1]", "no port"), ("127.0.0.1:x", "invalid port"), ("::1", "invalid port"), ("", "no host"), ("[x]:80", "invalid IPv6 address"), ("127.0.0.1:80/", "invalid host")] {
+            assert_eq!(pass_addr(value).unwrap_err(), format!("{e} in pass \"{value}\""));
+        }
         let long = format!("unix:/{}", "a".repeat(107));
         assert_eq!(pass_addr(&long).unwrap_err(), format!("too long path in the unix domain socket in pass \"{long}\""));
     }
