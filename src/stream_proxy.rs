@@ -820,6 +820,7 @@ async fn serve_with(on: Arc<Named>, config: Option<Arc<crate::conf::Config>>, cl
     let first = on.default();
     let mut session = Session::new(&first.maps, (addr, peer, local), false);
     *session.owner.borrow_mut() = Some(first.clone());
+    *session.server_name.borrow_mut() = first.server_name.clone();
     session.error(&first.error_log, INFO, &format!("client {} connected to {}", crate::unix::show(&peer), crate::unix::show(&addr)), false);
     let mut server = first.clone();
     let (mut client, end) = tokio::select! {
@@ -947,6 +948,7 @@ async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: 
                 Err(failed) => { session.error(&server.error_log, ALERT, &format!("{} while SSL handshaking", failed.0), true); return None }
             };
             let (chosen, captures) = found.unwrap_or((on.default(), Vec::new()));
+            *session.server_name.borrow_mut() = chosen.server_name.clone();
             if chosen.reject_handshake { return Some(None) }
             let owner = if chosen.tls.is_some() { chosen } else { on.default() };
             let tls = owner.tls.as_ref()?;
@@ -1362,6 +1364,7 @@ pub async fn serve_udp(config: Arc<crate::conf::Config>, datagrams: Datagrams, (
     let Some(server) = config.stream.by_address().udp.get(&addr) else { return };
     let session = Session::new(&server.maps, (addr, peer, local), true);
     *session.owner.borrow_mut() = Some(Arc::clone(server));
+    *session.server_name.borrow_mut() = server.server_name.clone();
     let _busy = crate::http::Busy::new();
     session.info(&server.error_log, || format!("udp client {} connected to {}", crate::unix::show(&peer), crate::unix::show(&addr)), false);
     udp_session(server, &session, datagrams).await;
