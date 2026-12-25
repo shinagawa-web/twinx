@@ -31,6 +31,8 @@ http {
         listen       127.0.0.1:8080;
         server_name  localhost;
 
+        error_log %%TESTDIR%%/rewritten.log;
+
         rewrite ^/a/(.*)$ /i/$1 break;
         rewrite ^/p/(.*)$ /q/$1 break;
         rewrite ^/r/(.*)$ /e/$1 break;
@@ -75,7 +77,6 @@ EOC
 my $d = $t->testdir();
 mkdir("$d/data");
 $t->write_file('data/f.html', 'FILE');
-$t->todo_alerts();
 $t->run();
 
 like(http_get('/i/f.html'), qr/ 200 .*FILE/s, 'alias');
