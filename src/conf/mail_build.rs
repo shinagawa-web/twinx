@@ -1,4 +1,5 @@
 use super::*;
+use super::build::{addrs, keyed};
 use super::building::Resolver;
 use super::mail::{MailRead, MailServer};
 
@@ -10,13 +11,13 @@ pub(super) fn build_servers(read: Vec<MailRead>, logs: &super::log_build::BuiltL
 }
 
 fn built(plain: MailServer, error_log: Vec<(Arc<crate::log::Log>, usize)>, resolver: Option<Arc<Resolver>>) -> crate::mail::Server {
-    let mut server = crate::mail::Server::new(plain.listen, plain.protocol, plain.name, &plain.capabilities, plain.auth);
-    (server.sockets, server.binds) = (plain.sockets, plain.binds);
+    let mut server = crate::mail::Server::new(addrs(plain.listen), plain.protocol, plain.name, &plain.capabilities, plain.auth);
+    (server.sockets, server.binds) = (keyed(plain.sockets), addrs(plain.binds));
     server.timeout = plain.timeout;
     server.proxy_timeout = plain.proxy_timeout;
     server.pass_error_message = plain.pass_error_message;
     server.max_errors = plain.max_errors;
-    (server.proxy_protocol, server.send_proxy_protocol, server.smtp_auth, server.xclient) = (plain.proxy_protocol, plain.send_proxy_protocol, plain.smtp_auth, plain.xclient);
+    (server.proxy_protocol, server.send_proxy_protocol, server.smtp_auth, server.xclient) = (addrs(plain.proxy_protocol), plain.send_proxy_protocol, plain.smtp_auth, plain.xclient);
     server.auth_http_headers = plain.auth_http_headers;
     server.real_ip_from = plain.real_ip_from;
     server.resolver = resolver.map(|r| (r, plain.resolver_timeout));
@@ -26,6 +27,6 @@ fn built(plain: MailServer, error_log: Vec<(Arc<crate::log::Log>, usize)>, resol
     server.auth_http = plain.auth_http;
     server.error_log = error_log;
     server.starttls = plain.starttls;
-    (server.ssl, server.verify, server.pass_client_cert) = (plain.ssl, plain.verify, plain.pass_client_cert);
+    (server.ssl, server.verify, server.pass_client_cert) = (addrs(plain.ssl), plain.verify, plain.pass_client_cert);
     server
 }

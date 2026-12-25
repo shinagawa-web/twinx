@@ -999,7 +999,7 @@ fn mail_json(servers: &[MailRead], to: &Connect, notes: &[Note], unread: bool) -
         Ok(c) => c,
         Err(e) => return answer(Some(&Said { message: e, at: None }), notes, None, None, NOTHING, &[], UNFOLLOWED, unread),
     };
-    let addresses = servers.iter().flat_map(|s| &s.server.listen).any(|a| a.port() == to.port && Socket::from(*a) != c.on && Socket::from(*a).is_stand_in());
+    let addresses = servers.iter().flat_map(|s| &s.server.listen).any(|a| a.is_stand_in() && *a != c.on && matches!(a, Socket::Inet(a) if a.port() == to.port));
     answer(None, notes, None, None, &connected_json(&c.server.at, &c.on, "first", None, None, &c.settings()), &[], UNFOLLOWED, unread || addresses)
 }
 

@@ -2,15 +2,15 @@ use super::*;
 
 #[derive(Debug, Clone)]
 pub struct MailServer {
-    pub listen: Vec<SocketAddr>,
-    pub sockets: Vec<(SocketAddr, Listening)>,
-    pub binds: Vec<SocketAddr>,
+    pub listen: Vec<Socket>,
+    pub sockets: Vec<(Socket, Listening)>,
+    pub binds: Vec<Socket>,
     pub protocol: crate::mail::Protocol,
     pub name: String,
     pub capabilities: Vec<String>,
     pub auth: u8,
     pub starttls: crate::mail::Starttls,
-    pub ssl: Vec<SocketAddr>,
+    pub ssl: Vec<Socket>,
     pub verify: u8,
     pub pass_client_cert: bool,
     pub max_errors: u64,
@@ -18,7 +18,7 @@ pub struct MailServer {
     pub proxy_timeout: Duration,
     pub auth_http: Option<crate::mail::AuthHttp>,
     pub pass_error_message: bool,
-    pub proxy_protocol: Vec<SocketAddr>,
+    pub proxy_protocol: Vec<Socket>,
     pub real_ip_from: Vec<crate::geo::Net>,
     pub send_proxy_protocol: bool,
     pub smtp_auth: bool,
@@ -41,7 +41,7 @@ pub struct MailRead {
     pub written: Vec<(&'static str, Written)>,
 }
 
-pub fn mail_server(host: &dyn Host, d: &Directive, l: &MailLevel, seen: &mut Vec<SocketAddr>, analysis: bool) -> Result<(MailServer, Option<String>), String> {
+pub fn mail_server(host: &dyn Host, d: &Directive, l: &MailLevel, seen: &mut Vec<Socket>, analysis: bool) -> Result<(MailServer, Option<String>), String> {
     use crate::mail::{Protocol, Starttls};
     let inner = d.block.as_deref().unwrap_or_default();
     let mut listen = Vec::new();
@@ -49,17 +49,17 @@ pub fn mail_server(host: &dyn Host, d: &Directive, l: &MailLevel, seen: &mut Vec
     let (mut ssl, mut ssl_at, mut proxy_protocol) = (Vec::new(), None, Vec::new());
     let (mut sockets, mut binds) = (Vec::new(), Vec::new());
     for e in inner.iter().filter(|e| e.name == "listen") {
-        let addrs = mail_listen_ports(host, &e.args[0], analysis).map_err(|m| crate::units::at(e, m))?;
+        let addrs = listen_ports(host, &e.args[0], analysis, 0).map_err(|m| crate::units::at(e, m))?;
         let params = mail_listening(&e.args[1..], &e.at)?;
-        if guessed.is_none() { guessed = addrs.first().and_then(|a| Protocol::by_port(a.port())) }
+        if guessed.is_none() { guessed = addrs.first().and_then(|a| match a { Socket::Inet(a) => Protocol::by_port(a.port()), Socket::Unix(_) => None }) }
         for addr in addrs {
-            if seen.contains(&addr) { return Err(format!("duplicate \"{}\" address and port pair in {}", shown(host, &e.args[0], &addr.into()), e.at)) }
-            seen.push(addr);
-            if params != Listening::default() { sockets.push((addr, params)) }
-            if e.args[1..].iter().any(|p| p != "ssl" && p != "proxy_protocol") { binds.push(addr) }
+            if seen.contains(&addr) { return Err(format!("duplicate \"{}\" address and port pair in {}", shown(host, &e.args[0], &addr), e.at)) }
+            seen.push(addr.clone());
+            if params != Listening::default() { sockets.push((addr.clone(), params)) }
+            if e.args[1..].iter().any(|p| p != "ssl" && p != "proxy_protocol") { binds.push(addr.clone()) }
+            if e.args[1..].iter().any(|p| p == "ssl") { ssl.push(addr.clone()); ssl_at = Some(e.at.clone()); }
+            if e.args[1..].iter().any(|p| p == "proxy_protocol") { proxy_protocol.push(addr.clone()) }
             listen.push(addr);
-            if e.args[1..].iter().any(|p| p == "ssl") { ssl.push(addr); ssl_at = Some(e.at.clone()); }
-            if e.args[1..].iter().any(|p| p == "proxy_protocol") { proxy_protocol.push(addr) }
         }
     }
     if listen.is_empty() { return Err(format!("no \"listen\" is defined for server in {}", d.at)) }
@@ -92,7 +92,7 @@ impl Builder<'_> {
         use crate::mail::Starttls;
         let top = self.mail_level(block, MAIL, MailLevel::default())?;
         let mut servers = Vec::new();
-        let mut seen: Vec<SocketAddr> = Vec::new();
+        let mut seen: Vec<Socket> = Vec::new();
         for (nth, d) in block.iter().filter(|d| d.name == "server").enumerate() {
             let all_read = self.block_read(&[Context::Mail], Context::MailServer, nth);
             let inner = d.block.as_deref().unwrap_or_default();
@@ -190,7 +190,7 @@ impl Builder<'_> {
             let protocol = |n: &str| Protocol::named(n.split('_').next().unwrap_or_default());
             match d.name.as_str() {
                 "server_name" => l.server_name = Some(d.args[0].clone()),
-                "listen" if ctx == MSRV => { mail_listen_ports(self.host, &d.args[0], self.names_noted()).map_err(at)?; }
+                "listen" if ctx == MSRV => { listen_ports(self.host, &d.args[0], self.names_noted(), 0).map_err(at)?; }
                 "timeout" => l.timeout = millis(&d.args[0]).map_err(at)?,
                 "proxy_timeout" => l.proxy_timeout = millis(&d.args[0]).map_err(at)?,
                 "proxy_pass_error_message" => l.pass_error_message = flag(d).map_err(at)?,

@@ -16,7 +16,7 @@ pub use crate::gzip::GZIP_PROXIED;
 use crate::host::Host;
 use crate::inherit::inherited;
 pub use crate::inherit::Inherit;
-use crate::listen::{http_listening, listen, listen_name, listen_ports, mail_listen_ports, mail_listening, not_looked_up, shown, stream_listening, unchecked_host};
+use crate::listen::{http_listening, listen, listen_name, listen_ports, mail_listening, not_looked_up, shown, stream_listening, unchecked_host};
 pub use crate::listen::{LISTEN_BACKLOG, Listening, SockOpts};
 use crate::location::{error_page, location, try_files};
 pub use crate::location::{ErrorPage, Fallback, Match, TryFiles};
@@ -1092,7 +1092,7 @@ pub fn fill(main: &[Directive], written: &[Directive], prefix: &Path, b: &mut Bu
         config.servers.iter().flat_map(|s| &s.listen).cloned().collect(),
         b.streams.iter().flat_map(|s| &s.server.listen).cloned().collect(),
         b.streams.iter().flat_map(|s| &s.server.udp_listen).cloned().collect(),
-        b.mails.iter().flat_map(|s| &s.server.listen).map(|a| Socket::Inet(*a)).collect(),
+        b.mails.iter().flat_map(|s| &s.server.listen).cloned().collect(),
     ];
     let mut listening: Vec<Socket> = Vec::new();
     for mut sockets in modules {

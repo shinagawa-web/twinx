@@ -244,7 +244,7 @@ fn stream_or_http(accepted: &Accepted) -> impl Iterator<Item = &Socket> {
 }
 
 pub fn follow_pass<'a>(accepted: &'a Accepted, first: ChosenStream<'a>, to: &Connect) -> Result<Passed<'a>, String> {
-    let mail: Vec<(Socket, &MailRead)> = accepted.mail.iter().flat_map(|s| s.server.listen.iter().map(move |a| (Socket::from(*a), s))).collect();
+    let mail: Vec<(Socket, &MailRead)> = accepted.mail.iter().flat_map(|s| s.server.listen.iter().map(move |a| (a.clone(), s))).collect();
     let listening = |takes: &dyn Fn(&Socket) -> bool| stream_or_http(accepted).any(takes) || mail.iter().any(|(a, _)| takes(a));
     let stream = || accepted.stream.iter().flat_map(|s| &s.server.listen);
     let http = || accepted.config.servers.iter().flat_map(|s| &s.listen);
@@ -261,7 +261,7 @@ pub fn follow_pass<'a>(accepted: &'a Accepted, first: ChosenStream<'a>, to: &Con
         if passes > MAX_PASSES { break Taken::Closed("stream pass cycle".into()) }
         let exact = listening(&|a| *a == addr);
         may_differ |= !exact && listening(&|a| a.is_stand_in() && same_port(a, &addr));
-        let own_mail = |a: &Socket, s: &MailRead| *a == addr && (s.server.binds.iter().any(|b| Socket::from(*b) == *a) || !mail.iter().any(|(w, _)| w != a && wildcard_of(w, a)));
+        let own_mail = |a: &Socket, s: &MailRead| *a == addr && (s.server.binds.contains(a) || !mail.iter().any(|(w, _)| w != a && wildcard_of(w, a)));
         let takes = |a: &Socket| if exact { *a == addr } else { wildcard_of(a, &addr) };
         secured |= c.ssl;
         if let Some(on) = stream().find(|a| takes(a)) {
@@ -292,7 +292,7 @@ pub fn follow_pass<'a>(accepted: &'a Accepted, first: ChosenStream<'a>, to: &Con
 }
 
 pub fn choose_mail<'a>(servers: &'a [MailRead], to: &Connect) -> Result<ChosenMail<'a>, String> {
-    let sockets: Vec<(Socket, &MailRead)> = servers.iter().flat_map(|s| s.server.listen.iter().map(move |a| (Socket::from(*a), s))).collect();
+    let sockets: Vec<(Socket, &MailRead)> = servers.iter().flat_map(|s| s.server.listen.iter().map(move |a| (a.clone(), s))).collect();
     let on = listen_in(sockets.iter().map(|(a, _)| a), &to.host, to.port, to.unix.as_deref(), to.client)?;
     let server = sockets.iter().find(|(a, _)| a == on).map(|(_, s)| *s).ok_or_else(|| format!("no server listens on {on}"))?;
     Ok(ChosenMail { on: on.clone(), server })

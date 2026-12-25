@@ -173,9 +173,9 @@ fn a_mail_server_block_is_read_into_plain_data() {
     let level = MailLevel { server_name: Some("mx".into()), auth_http: Some("127.0.0.1:80/auth".into()), protocol: Some(Protocol::Imap), starttls: Some((Starttls::Only, "t.conf:1".into())), max_errors: 3, imap_client_buffer: 8192, ..MailLevel::default() };
     let mut seen = Vec::new();
     let (server, ssl_at) = mail_server(&crate::host::Os, &block[0], &level, &mut seen, false).unwrap();
-    let a: SocketAddr = "127.0.0.1:8993".parse().unwrap();
-    let b: SocketAddr = "127.0.0.1:8143".parse().unwrap();
-    assert_eq!((server.listen.clone(), server.ssl.clone(), server.proxy_protocol.clone(), server.binds.clone()), (vec![a, b], vec![a], vec![b], vec![b]));
+    let a = twinx_engine::addr::Socket::Inet("127.0.0.1:8993".parse().unwrap());
+    let b = twinx_engine::addr::Socket::Inet("127.0.0.1:8143".parse().unwrap());
+    assert_eq!((server.listen.clone(), server.ssl.clone(), server.proxy_protocol.clone(), server.binds.clone()), (vec![a.clone(), b.clone()], vec![a.clone()], vec![b.clone()], vec![b.clone()]));
     assert_eq!(seen, [a, b]);
     assert_eq!(ssl_at.as_deref(), Some("t.conf:2"));
     assert_eq!((server.protocol, server.name.as_str(), server.starttls, server.max_errors, server.imap_client_buffer), (Protocol::Imap, "mx", Starttls::Only, 3, 8192));
