@@ -1032,9 +1032,10 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
         };
         let authority = origin.as_ref().and_then(|o| o.authority);
         let flags_for = |host: Option<&str>| name_flags(config, listen, ssl.as_deref(), host);
+        let merges_for = |host: Option<&str>| merges_slashes(config, listen, ssl.as_deref(), host);
         let parsed = match origin.as_mut().and_then(|o| o.fields.take()) {
-            Some(f) => twinx_engine::request::parse_fields(head_of(&mut r), f.line(), f.headers(), default.level.merge_slashes, authority, flags_for),
-            None => twinx_engine::request::parse_at_ends(head_of(&mut r), &buf[..end], ends.noted(), default.level.merge_slashes, matches!(stream, Stream::Pipe(_)), authority, flags_for),
+            Some(f) => twinx_engine::request::parse_fields(head_of(&mut r), f.line(), f.headers(), merges_for, authority, flags_for),
+            None => twinx_engine::request::parse_at_ends(head_of(&mut r), &buf[..end], ends.noted(), merges_for, matches!(stream, Stream::Pipe(_)), authority, flags_for),
         };
         r.ssl = ssl.take();
         phase.writing();
@@ -2070,11 +2071,19 @@ fn negotiated<'a>(config: &'a Config, listen: SocketAddr, sni: &str) -> Option<&
 
 fn name_flags(config: &Config, listen: SocketAddr, ssl: Option<&crate::tls::Session>, host: Option<&str>) -> NameFlags {
     if let Some(flags) = route::on_address(config, &listen).and_then(|on| on.name_flags) { return flags }
-    let found = match host {
+    NameFlags::of(&server_when_read(config, listen, ssl, host).level)
+}
+
+fn merges_slashes(config: &Config, listen: SocketAddr, ssl: Option<&crate::tls::Session>, host: Option<&str>) -> bool {
+    let agreed = route::on_address(config, &listen).and_then(|on| on.merge_slashes);
+    agreed.unwrap_or_else(|| server_when_read(config, listen, ssl, host).level.merge_slashes)
+}
+
+fn server_when_read<'a>(config: &'a Config, listen: SocketAddr, ssl: Option<&crate::tls::Session>, host: Option<&str>) -> &'a Server {
+    match host {
         Some(host) => server(config, listen, valid_host(host).as_deref(), &Steps::default()).0,
         None => ssl.filter(|s| !s.server_name.is_empty()).and_then(|s| negotiated(config, listen, &s.server_name)).unwrap_or_else(|| default_server(config, listen)),
-    };
-    NameFlags::of(&found.level)
+    }
 }
 
 fn misdirected(config: &Config, listen: SocketAddr, ssl: Option<&crate::tls::Session>, host: Option<&str>, verify: u8) -> bool {
@@ -8792,7 +8801,7 @@ pub(crate) mod tests {
                         assert_eq!(spare_room(&fields, first, sizes), overflow(&text, first, &mut Scan::default(), sizes).ok().map(|limit| limit - text.len()), "{first} {case:?}");
                     }
                     let (mut a, mut b) = (request("").1, request("").1);
-                    let read = (parse(&mut a, &text, &level, true), twinx_engine::request::parse_fields(head_of(&mut b), fields.line(), fields.headers(), level.merge_slashes, None, |_| NameFlags::of(&level)));
+                    let read = (parse(&mut a, &text, &level, true), twinx_engine::request::parse_fields(head_of(&mut b), fields.line(), fields.headers(), |_| level.merge_slashes, None, |_| NameFlags::of(&level)));
                     assert_eq!(read.0, read.1, "{minor} {case:?}");
                     let all = |r: Request| (r.method, r.uri, r.target, r.line, r.headers, r.host);
                     assert_eq!(all(a), all(b), "{minor} {case:?}");
@@ -8898,7 +8907,7 @@ pub(crate) mod tests {
             let read = |ends: &[u16], end: usize| {
                 let mut r = crate::vars::tests::request();
                 r.headers = Default::default();
-                let parsed = twinx_engine::request::parse_at_ends(head_of(&mut r), &head[..end], ends, true, false, None, |_| NameFlags::of(&Level::default()));
+                let parsed = twinx_engine::request::parse_at_ends(head_of(&mut r), &head[..end], ends, |_| true, false, None, |_| NameFlags::of(&Level::default()));
                 (parsed, r.line.clone(), r.uri.clone(), r.headers.iter().cloned().collect::<Vec<_>>())
             };
             assert!(!ends.noted().is_empty());

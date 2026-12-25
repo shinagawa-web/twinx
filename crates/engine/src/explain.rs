@@ -458,7 +458,8 @@ pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>
     };
     let reading = Reading::new(ask, sni.as_deref(), default, server_of);
     let flags_of = |s: Option<&ReadServer>| NameFlags::of(s.filter(|_| !h2).map_or(first, |s| &s.level));
-    let parsed = parse_at_ends(to, head.as_bytes(), &[], first.merge_slashes, h2, None, |host| flags_of(host.map_or(reading.first, |h| reading.after_host(h))));
+    let merges_slashes = |_: Option<&str>| if http2 && ask.host_header { level_of(&ask.authority) } else { sni.as_deref().map_or(first, level_of) }.merge_slashes;
+    let parsed = parse_at_ends(to, head.as_bytes(), &[], merges_slashes, h2, None, |host| flags_of(host.map_or(reading.first, |h| reading.after_host(h))));
     if let Err(status) = parsed && status != 405 { return Ok(Err(status)) }
     if h2 {
         headers.retain(|(n, _)| host_header.is_none() && n.eq_ignore_ascii_case("host"));
@@ -1187,6 +1188,26 @@ server { listen 9000; server_name star.a; return a; }
             ] {
                 assert_eq!(kept(&r), wanted, "{minor} {} {:?} {:?}", r.target, r.sni, r.headers[2]);
             }
+        }
+    }
+
+    #[test]
+    fn merge_slashes_is_that_of_the_server_when_the_uri_is_read() {
+        let a = accepted("ssl_certificate c; ssl_certificate_key k; http2 on;\nserver { listen 80 ssl; listen 80 quic; server_name on; }\nserver { listen 80 ssl default_server; listen 80 quic default_server; server_name off; merge_slashes off; }");
+        let uri = |version: &str, sni: Option<&str>, target: &str, host: &str| {
+            let r = Ask { version: version.into(), sni: sni.map(Into::into), host_header: true, authority: host.into(), ..ask(host, "GET", target) };
+            choose(&a.config, &r).unwrap().map(|c| c.uri)
+        };
+        for (version, sni, target, host, want) in [
+            ("HTTP/1.1", None, "//a", "on", "//a"),
+            ("HTTP/1.1", None, "http://on//a", "on", "//a"),
+            ("HTTP/1.1", Some("on"), "//a", "off", "/a"),
+            ("HTTP/2.0", None, "//a", "on", "/a"),
+            ("HTTP/2.0", Some("on"), "//a", "off", "//a"),
+            ("HTTP/3.0", Some("on"), "//a", "off", "/a"),
+            ("HTTP/3.0", Some("off"), "//a", "on", "//a"),
+        ] {
+            assert_eq!(uri(version, sni, target, host), Ok(want.into()), "{version} {sni:?} {target} {host}");
         }
     }
 
