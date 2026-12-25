@@ -1140,7 +1140,7 @@ async fn login(server: &Server, mut io: Io, c: Credentials, (salt, attempt, clie
 }
 
 fn xtext(value: &[u8]) -> String {
-    value.iter().map(|&b| if b <= b' ' || b == b'+' || b == b'=' || b >= 0x7f { format!("%{b:02X}") } else { (b as char).to_string() }).collect()
+    value.iter().map(|&b| if b <= b' ' || b == b'+' || b == b'=' || b >= 0x7f { format!("+{b:02X}") } else { (b as char).to_string() }).collect()
 }
 
 fn hello(esmtp: bool, name: &[u8]) -> Vec<u8> {
@@ -1580,7 +1580,7 @@ mod tests {
     #[test]
     fn xclient_tells_the_address_and_the_login_in_xtext() {
         let mut s = server(Protocol::Smtp, &[], PLAIN, Starttls::Off);
-        assert_eq!(xclient(&s, &client(None), b"a+b=c d"), b"XCLIENT ADDR=127.0.0.2 LOGIN=a%2Bb%3Dc%20d NAME=[UNAVAILABLE]\r\n");
+        assert_eq!(xclient(&s, &client(None), b"a+b=c d%20"), b"XCLIENT ADDR=127.0.0.2 LOGIN=a+2Bb+3Dc+20d%20 NAME=[UNAVAILABLE]\r\n");
         let six = Client { peer: "[::1]:1".parse().unwrap(), ..client(None) };
         assert_eq!(xclient(&s, &six, b""), b"XCLIENT ADDR=IPV6:::1 NAME=[UNAVAILABLE]\r\n");
         s.smtp_auth = true;
