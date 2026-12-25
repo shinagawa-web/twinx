@@ -969,7 +969,7 @@ pub fn fill(main: &[Directive], written: &[Directive], prefix: &Path, b: &mut Bu
         match d.name.as_str() {
             "daemon" => config.daemon = flag(d).map_err(|e| crate::units::at(d, e))?,
             "pid" => config.pid = b.path(&d.args[0]),
-            "worker_rlimit_core" => config.rlimit_core = Some(size(&d.args[0]).map_err(|_| format!("\"worker_rlimit_core\" directive invalid value in {}", d.at))?),
+            "worker_rlimit_core" => config.rlimit_core = Some(offset(&d.args[0]).map_err(|_| format!("\"worker_rlimit_core\" directive invalid value in {}", d.at))?),
             "worker_priority" => {
                 let (minus, digits) = match d.args[0].as_bytes().first() { Some(b'-') => (true, &d.args[0][1..]), Some(b'+') => (false, &d.args[0][1..]), _ => (false, &d.args[0][..]) };
                 let n: i32 = digits.parse().ok().filter(|_| digits.bytes().all(|b| b.is_ascii_digit())).ok_or_else(|| format!("\"worker_priority\" directive invalid number in {}", d.at))?;
