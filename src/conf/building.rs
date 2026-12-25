@@ -11,6 +11,7 @@ pub struct Proxy {
     pub host: String,
     pub scheme: String,
     pub ssl: bool,
+    pub unix: bool,
     pub upstream: Arc<Upstream>,
     pub uri: Option<String>,
     pub url: Option<Template>,
@@ -48,7 +49,7 @@ pub(super) fn build_passes(passes: HashMap<usize, PlainPass>, groups: &HashMap<S
         };
         let upstream = upstream.unwrap_or_else(|| Arc::new(Upstream::new(Vec::new())));
         let (groups, implicit) = if p.group == PassGroup::Variable { (Arc::clone(&every), implicit.clone()) } else { Default::default() };
-        (id, Arc::new(Proxy { host: p.host, scheme: p.scheme, ssl: p.ssl, upstream, uri: p.uri, url: p.url, grpc: p.grpc, groups, implicit }))
+        (id, Arc::new(Proxy { host: p.host, scheme: p.scheme, ssl: p.ssl, unix: matches!(p.group, PassGroup::Unix(_)), upstream, uri: p.uri, url: p.url, grpc: p.grpc, groups, implicit }))
     }).collect()
 }
 

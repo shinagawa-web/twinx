@@ -3,7 +3,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use crate::conf::LevelMethods;
 use crate::http::{Pass, Run};
-use crate::vars::{Part, Render, Sent, Var};
+use crate::vars::{Part, ProxyHost, Render, Sent, Var};
 use twinx_engine::addr::Socket;
 use twinx_engine::conf::{Accepted, ReadLevel, ReadLocation, ReadServer};
 use twinx_engine::conf::kind::Plain;
@@ -563,7 +563,8 @@ fn proxy_lines(passes: &HashMap<usize, PlainPass>, l: &ReadLocation, level: &Rea
     };
     let uri = if level.try_files.is_some() && !tried { "unevaluated".to_string() } else { uri };
     let mut lines = vec![format!("upstream {} {upstream}", w.at), format!("uri {} {uri}", w.at)];
-    lines.extend(proxy_header_lines(level, r, Some(host)));
+    let unix = p.unix || host.starts_with("unix:");
+    lines.extend(proxy_header_lines(level, r, Some(ProxyHost { host: host.into(), ssl, unix })));
     lines
 }
 
@@ -603,7 +604,7 @@ fn file_lines(l: &ReadLocation, level: &ReadLevel, r: &crate::vars::Request, lim
     lines
 }
 
-fn proxy_header_lines(level: &ReadLevel, r: &crate::vars::Request, host: Option<String>) -> Vec<String> {
+fn proxy_header_lines(level: &ReadLevel, r: &crate::vars::Request, host: Option<ProxyHost>) -> Vec<String> {
     let known = host.is_some();
     let sent = Sent { proxy_host: host.clone(), ..Sent::default() };
     let values = crate::http::proxy_set_headers(level, r, &sent);
@@ -617,7 +618,7 @@ fn proxy_header_lines(level: &ReadLevel, r: &crate::vars::Request, host: Option<
     if !level.proxy_set_header.iter().any(|h| h.0.eq_ignore_ascii_case("host")) {
         let host = match &level.proxy_default_host {
             Some(own) => Some(own).filter(|t| !t.0.iter().any(|p| matches!(p, Part::Var(v) if later(v, r)))).map(|t| t.render(r, &sent)),
-            None => host,
+            None => host.map(|h| h.host.into_string()),
         };
         lines.push(host.map_or_else(|| "proxy_header default unevaluated Host: $proxy_host".to_string(), |h| format!("proxy_header default Host: {h}")));
     }
