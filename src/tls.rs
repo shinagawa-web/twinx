@@ -1640,11 +1640,12 @@ fn verify_chain<'a>(end: &'a [u8], sent: &'a [CertificateDer], trusted: &'a [Cer
         chain.push(issuer);
     }
     let mut errors = Vec::new();
+    let signs = |c: &X509Certificate| c.key_usage().is_ok_and(|u| u.is_none_or(|u| u.value.key_cert_sign()));
     let purpose = |c: &&X509Certificate| c.extended_key_usage().ok().flatten().is_some_and(|u| !if last { u.value.client_auth } else { u.value.server_auth });
     let self_issued = |c: &X509Certificate| c.subject().as_raw() == c.issuer().as_raw();
     let mut below = 0;
     for (i, c) in chain.iter().enumerate() {
-        if i > 0 && !c.is_ca() && (c.version() != X509Version::V1 || !self_issued(c)) {
+        if i > 0 && (!signs(c) || !c.is_ca() && (c.version() != X509Version::V1 || !self_issued(c))) {
             errors.extend(["invalid CA certificate", "unsuitable certificate purpose"]);
         } else if !is_trusted(c) && purpose(&c) {
             errors.push("unsuitable certificate purpose");
@@ -1659,8 +1660,12 @@ fn verify_chain<'a>(end: &'a [u8], sent: &'a [CertificateDer], trusted: &'a [Cer
         if crl.next_update.is_some_and(|t| t < ASN1Time::now()) { errors.push("CRL has expired") }
         if crl.revoked.contains(c.raw_serial()) { errors.push("certificate revoked") }
     }
-    errors.extend(chain.iter().rev().filter(|c| !c.validity().is_valid()).map(|c| if c.validity().not_before > ASN1Time::now() { "certificate is not yet valid" } else { "certificate has expired" }));
-    match if last { errors.last() } else { errors.first() } { Some(e) => Err(e), None => Ok(chain) }
+    let usage = "key usage does not include certificate signing";
+    for (i, c) in chain.iter().enumerate().rev() {
+        if chain.get(i + 1).is_some_and(|issuer| !signs(issuer)) { errors.push(usage) }
+        if !c.validity().is_valid() { errors.push(if c.validity().not_before > ASN1Time::now() { "certificate is not yet valid" } else { "certificate has expired" }) }
+    }
+    match if last || errors.contains(&usage) { errors.last() } else { errors.first() } { Some(e) => Err(e), None => Ok(chain) }
 }
 
 fn for_name(cert: &X509Certificate, name: &str) -> bool {
