@@ -4652,7 +4652,7 @@ fn range(r: &Request, level: &Level, resp: &mut Response) {
     if level.max_ranges == Some(0) { resp.headers.retain(|h| !h.0.eq_ignore_ascii_case("accept-ranges")); return; }
     let Some((len, asked)) = ranges_asked(r, resp) else { return };
     let ranges = match asked {
-        Ok(Some(ranges)) if !(resp.single_range && ranges.len() > 1) && level.max_ranges.is_none_or(|max| ranges.len() <= max) => ranges,
+        Ok(Some(ranges)) if !(resp.single_range && ranges.len() > 1) && level.max_ranges.map_or_else(|| parts_fit(&ranges, len), |max| ranges.len() <= max) => ranges,
         Ok(_) => return,
         Err(()) => {
             let mut headers = std::mem::take(&mut resp.headers);
@@ -4747,8 +4747,11 @@ fn byte_ranges(spec: &str, len: u64) -> Result<Option<Vec<(u64, u64)>>, ()> {
         i += 1;
     }
     if ranges.is_empty() { return Err(()) }
-    let parts = 256 * ranges.len() as u64;
-    Ok(Some(ranges).filter(|_| size <= len && size.saturating_add(parts) <= len.saturating_add(4096)))
+    Ok(Some(ranges).filter(|_| size <= len))
+}
+
+fn parts_fit(ranges: &[(u64, u64)], len: u64) -> bool {
+    ranges.iter().fold(0, |size: u64, (start, end)| size.saturating_add(end - start + 256)) <= len.saturating_add(4096)
 }
 
 fn etag_match(list: &str, etag: Option<&str>, weak: bool) -> bool {
@@ -8179,16 +8182,14 @@ pub(crate) mod tests {
     #[test]
     fn too_many_ranges_for_the_length_give_the_whole() {
         let singles = |n: u64| (0..n).map(|i| format!("{i}-{i}")).collect::<Vec<_>>().join(",");
-        assert_eq!(byte_ranges(&singles(16), 100).map(|r| r.map(|r| r.len())), Ok(Some(16)));
-        assert_eq!(byte_ranges(&singles(17), 100), Ok(None));
-        assert_eq!(byte_ranges(&singles(54), 10000).map(|r| r.map(|r| r.len())), Ok(Some(54)));
-        assert_eq!(byte_ranges(&singles(55), 10000), Ok(None));
+        let fit = |n, len| parts_fit(&byte_ranges(&singles(n), len).unwrap().unwrap(), len);
+        assert_eq!([(16, 100), (17, 100), (54, 10000), (55, 10000)].map(|(n, len)| fit(n, len)), [true, false, true, false]);
     }
 
     #[test]
     fn max_ranges_limits_ranges() {
         let ranged = |max, h: &str| {
-            let mut resp = Response { status: 200, body: b"0123456789".to_vec(), ranges: true, headers: vec![("Accept-Ranges".into(), "bytes".into())], ..Response::default() };
+            let mut resp = Response { status: 200, body: vec![0; 20], ranges: true, headers: vec![("Accept-Ranges".into(), "bytes".into())], ..Response::default() };
             range(&request(&format!("GET / HTTP/1.0\n{h}\n\n")).1, &Level { max_ranges: max, ..Level::default() }, &mut resp);
             (resp.status, resp.headers.len())
         };
@@ -8196,6 +8197,8 @@ pub(crate) mod tests {
         assert_eq!(ranged(Some(1), "Range: bytes=1-2,4-5"), (200, 1));
         assert_eq!(ranged(Some(2), "Range: bytes=1-2,4-5").0, 206);
         assert_eq!(ranged(None, "Range: bytes=1-2").0, 206);
+        let many = format!("Range: bytes={}", ["0-0"; 17].join(","));
+        assert_eq!([None, Some(16), Some(17)].map(|max| ranged(max, &many).0), [200, 200, 206]);
     }
 
     #[test]
