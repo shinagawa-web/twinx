@@ -130,6 +130,8 @@ impl Inbox {
 
     pub fn limit(&self, rate: u64) { self.taken.borrow_mut().pace.rate = rate }
 
+    pub fn pause(&self) -> Option<tokio::time::Instant> { self.taken.borrow().pace.ready }
+
     pub fn bytes(&self) -> usize { self.taken.borrow().bytes }
 
     pub fn is_empty(&self) -> bool { self.taken.borrow().queue.is_empty() }
