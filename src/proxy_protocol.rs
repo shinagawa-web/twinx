@@ -128,7 +128,7 @@ pub fn header(src: SocketAddr, dst: SocketAddr) -> Vec<u8> {
 fn parse_v2(version: u8, family: u8, body: &[u8]) -> Option<Proxied> {
     if version & 0xf0 != 0x20 { return None }
     let none = Proxied { src: None, dst: None, tlvs: Vec::new() };
-    if version & 0x0f != 1 { return Some(none) }
+    if version & 0x0f != 1 || family & 0x0f != 1 { return Some(none) }
     let ip = |b: &[u8]| match b.len() { 4 => IpAddr::from(<[u8; 4]>::try_from(b).unwrap()), _ => IpAddr::from(<[u8; 16]>::try_from(b).unwrap()) };
     let half = match family >> 4 { 1 => 4, 2 => 16, _ => return Some(none) };
     if body.len() < 2 * half + 4 { return None }
@@ -288,7 +288,7 @@ mod tests {
         assert_eq!([tlv("netns"), tlv("0x"), tlv("0xzz"), tlv("0x100"), tlv("bogus"), tlv("ssl_version")], [None, None, None, None, None, None]);
         let six = [[0; 15].as_slice(), &[1], &[0; 15], &[2], &[0, 1, 0, 2]].concat();
         assert_eq!(read_all(v2(0x21, 0x21, &six)).0.unwrap().dst.unwrap().to_string(), "[::2]:2");
-        for (version, family, body) in [(0x20, 0x11, &[][..]), (0x21, 0x31, &[]), (0x21, 0x00, &[])] { assert_eq!(read_all(v2(version, family, body)).0.unwrap(), Proxied { src: None, dst: None, tlvs: Vec::new() }) }
+        for (version, family, body) in [(0x20, 0x11, &[][..]), (0x21, 0x31, &[]), (0x21, 0x00, &[]), (0x21, 0x10, &[]), (0x21, 0x12, &body), (0x21, 0x13, &body), (0x21, 0x20, &six), (0x21, 0x22, &[0; 12])] { assert_eq!(read_all(v2(version, family, body)).0.unwrap(), Proxied { src: None, dst: None, tlvs: Vec::new() }) }
         assert!(read_all(v2(0x31, 0x11, &body)).0.is_err());
         assert!(read_all(v2(0x21, 0x11, &[0; 11])).0.is_err());
         assert_eq!(lookup(&[1, 0, 5, 0], 1), None);
