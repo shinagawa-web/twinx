@@ -122,20 +122,18 @@ pub fn listen_refusal(d: &Directive, ctx: Context) -> Option<String> {
     listen_url(addr).map_err(|e| crate::units::at(d, e)).and_then(|()| read(params, &d.at)).err()
 }
 
-pub fn listen_ports(host: &dyn Host, arg: &str, analysis: bool) -> Result<Vec<Socket>, String> {
+pub fn listen_ports(host: &dyn Host, arg: &str, analysis: bool, default_port: u16) -> Result<Vec<Socket>, String> {
     listen_url(arg)?;
     if let Some(socket) = Socket::unix(arg) { return Ok(vec![socket]) }
     let at = arg.rfind([':', ']']).map_or(0, |i| i + 1);
-    let Some((from, to)) = arg[at..].split_once('-').filter(|_| arg[at..].bytes().all(|b| b.is_ascii_digit() || b == b'-')) else {
-        let addrs = listen_addr(host, arg, analysis, 80)?;
-        return if addrs.iter().any(|a| a.port() == 0) { Err(format!("invalid port in \"{arg}\" of the \"listen\" directive")) } else { Ok(addrs.into_iter().map(Socket::from).collect()) };
+    let port = |p: &str| p.parse::<u16>().ok().filter(|_| atoi(p));
+    let Some((from, to)) = arg[at..].split_once('-').and_then(|(from, to)| port(from).zip(port(to))) else {
+        let addrs = listen_addr(host, arg, analysis, default_port)?;
+        return if default_port > 0 && addrs.iter().any(|a| a.port() == 0) { Err(format!("invalid port in \"{arg}\" of the \"listen\" directive")) } else { Ok(addrs.into_iter().map(Socket::from).collect()) };
     };
-    let port = |p: &str| p.parse::<u16>().ok().filter(|p| *p > 0);
-    let (from, to) = port(from).zip(port(to)).ok_or_else(|| format!("invalid port in \"{arg}\" of the \"listen\" directive"))?;
     let name = arg[..at].strip_suffix(':').unwrap_or(&arg[..at]);
-    (from <= to).then_some(()).ok_or_else(|| format!("invalid port range in \"{arg}\" of the \"listen\" directive"))?;
     let first = if name.is_empty() { from.to_string() } else { format!("{name}:{from}") };
-    let addrs = listen_addr(host, &first, analysis, 80).map_err(|e| e.replace(&format!("\"{first}\""), &format!("\"{arg}\"")))?;
+    let addrs = listen_addr(host, &first, analysis, default_port).map_err(|e| e.replace(&format!("\"{first}\""), &format!("\"{arg}\"")))?;
     Ok((from..=to).flat_map(|p| addrs.iter().map(move |a| { let mut a = *a; a.set_port(p); Socket::from(a) })).collect())
 }
 

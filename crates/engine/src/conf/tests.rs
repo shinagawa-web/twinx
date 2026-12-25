@@ -668,7 +668,7 @@ impl Host for Resolving {
 #[test]
 fn listen_takes_every_resolved_address_and_drops_repeats_from_1_23() {
     use crate::nginx_version::with;
-    let ports = |arg: &str| crate::listen::listen_ports(&Resolving, arg, false).map(|a| a.iter().map(ToString::to_string).collect::<Vec<_>>());
+    let ports = |arg: &str| crate::listen::listen_ports(&Resolving, arg, false, 80).map(|a| a.iter().map(ToString::to_string).collect::<Vec<_>>());
     assert_eq!(with(at_minor("1.22"), || ports("twice.example:8080")), Ok(vec!["127.0.0.1:8080".to_string(), "127.0.0.1:8080".to_string()]));
     assert_eq!(with(at_minor("1.23"), || ports("twice.example:8080")), Ok(vec!["127.0.0.1:8080".to_string()]));
     for minor in ["1.22", "1.23"] {
