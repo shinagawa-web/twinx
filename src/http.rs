@@ -4169,7 +4169,7 @@ struct Followed {
     pages: usize,
     spent: bool,
     unsatisfied: bool,
-    own: bool,
+    closes: bool,
 }
 
 enum Begun<'a> {
@@ -4182,7 +4182,7 @@ fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Result<()
 }
 
 async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, parsed: Result<(), u16>, begun: Begun<'_>, local: SocketAddr, ahead: &[u8]) -> Option<Duration> {
-    let ((mut resp, mut level, mut last), Followed { mut redirected, mut pages, mut spent, unsatisfied, mut own }) = match begun {
+    let ((mut resp, mut level, mut last), Followed { mut redirected, mut pages, mut spent, unsatisfied, mut closes }) = match begun {
         Begun::Answered(answered) => *answered,
         Begun::Found(found) => {
             let mut answered = answer(server, first, parsed, found, Some(&mut *stream)).await;
@@ -4195,7 +4195,7 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
         let from = redirected.as_deref().unwrap_or(r);
         let intercepted = if resp.fastcgi { level.fastcgi_intercept_errors } else { !resp.proxied || if level.grpc { level.grpc_intercept_errors } else if level.scgi { level.scgi_intercept_errors } else if level.uwsgi { level.uwsgi_intercept_errors } else { level.proxy_intercept_errors } };
         let Some(ep) = error_page_for(&level.error_page, resp.status, intercepted && (resp.status, resp.logged) != (LEFT, Some(400))) else { break };
-        own |= matches!(resp.status, 400 | 413 | 414 | 495..=497 | 500 | 501);
+        closes |= matches!(resp.status, 400 | 413 | 414 | 495..=497 | 500 | 501);
         let recursive = level.recursive_error_pages;
         let auth = |h: &&Field| resp.proxied && resp.status == 401 && h.0.eq_ignore_ascii_case("www-authenticate");
         let kept: Vec<_> = resp.headers.iter().filter(|h| auth(h) || unsatisfied && resp.generated || !resp.proxied && h.0.eq_ignore_ascii_case("location")).cloned().collect();
@@ -4237,8 +4237,8 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
         spent = !recursive;
     }
     let base = redirected.as_deref().unwrap_or(r);
-    own |= resp.generated;
     if (495..=497).contains(&resp.status) && resp.generated { resp.status = 400; }
+    closes |= resp.generated && [400, 413, 414, 500, 501].contains(&resp.status);
     let r = last.as_deref().unwrap_or(base);
     if level.msie_refresh && resp.generated && [301, 302].contains(&resp.status) && header(r, "user-agent").is_some_and(crate::browser::msie) { refresh(&mut resp); }
     not_modified(r, level, &mut resp);
@@ -4337,7 +4337,7 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
     }
     if ranged != 416 && resp.status == 416 {
         if !spent && error_page_for(&level.error_page, 416, true).is_some() {
-            return Box::pin(exchange_from(stream, server, first, parsed, Begun::Answered(Box::new(((resp, level, last), Followed { redirected, pages, spent, unsatisfied: true, own }))), local, ahead)).await;
+            return Box::pin(exchange_from(stream, server, first, parsed, Begun::Answered(Box::new(((resp, level, last), Followed { redirected, pages, spent, unsatisfied: true, closes }))), local, ahead)).await;
         }
         add_headers(level, r, &mut resp, false, false);
     }
@@ -4357,7 +4357,7 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
     let passed = resp.proxied && (!r.shared.trailers.borrow().is_empty() || resp.rest.as_ref().is_some_and(|rest| rest.trailers.is_some() || rest.slot.is_some())) && r.method != "HEAD" && ![204, 304].contains(&status);
     let h2 = (unknown || trailing || passed) && !upgraded && multiplexed(&r.line);
     let chunked = (unknown || trailing) && http11(&r.line) && level.chunked && !upgraded && !resp.http09 && status >= 200 || h2;
-    let keepalive = parsed.is_ok() && keepalive(r) && keeps_alive(r, level) && !shutting() && !(own && [400, 413, 414, 500, 501].contains(&status)) && (chunked || !unknown) && !upgraded && !r.shared.unread.borrow().as_ref().is_some_and(Unread::broken);
+    let keepalive = parsed.is_ok() && keepalive(r) && keeps_alive(r, level) && !shutting() && !closes && (chunked || !unknown) && !upgraded && !r.shared.unread.borrow().as_ref().is_some_and(Unread::broken);
     let mut out = buffer();
     if !silent && !http09(r.line.as_bytes()) && !resp.http09 {
         let line = resp.status_line.as_deref().map(|l| &**l).filter(|line| line.starts_with(&[100, 10, 1].map(|d| b'0' + (status / d % 10) as u8)));
