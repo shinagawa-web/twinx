@@ -916,8 +916,8 @@ impl Connection {
     }
 
     fn early(&mut self, [kind, flags]: [u8; 2], sid: u32, p: &[u8], len: usize) -> Result<(), u32> {
-        if kind == PUSH_PROMISE { return Err(PROTOCOL_ERROR) }
-        let skip = usize::from(flags & PADDED != 0) + if flags & PRIORITY_FLAG != 0 { 5 } else { 0 };
+        if kind <= CONTINUATION { self.header([kind, flags], sid, len)?; }
+        let skip = Self::skip(flags);
         if kind != HEADERS || self.block.is_some() || p.len() <= skip { return Ok(()) }
         let length = len.saturating_sub(skip + if flags & PADDED != 0 { usize::from(p[0]) } else { 0 });
         let whole = if flags & END_HEADERS != 0 { length } else { usize::MAX };
@@ -928,12 +928,31 @@ impl Connection {
         }
     }
 
+    fn skip(flags: u8) -> usize {
+        usize::from(flags & PADDED != 0) + if flags & PRIORITY_FLAG != 0 { 5 } else { 0 }
+    }
+
+    fn header(&self, [kind, flags]: [u8; 2], sid: u32, len: usize) -> Result<(), u32> {
+        if let Some(b) = &self.block { return if kind == CONTINUATION && b.0 == sid { Ok(()) } else { Err(PROTOCOL_ERROR) } }
+        let size = match kind {
+            HEADERS => len > Self::skip(flags),
+            PRIORITY => len == 5,
+            RST_STREAM | WINDOW_UPDATE => len == 4,
+            SETTINGS if sid != 0 => return Err(PROTOCOL_ERROR),
+            SETTINGS if flags == ACK => len == 0,
+            SETTINGS => len % 6 == 0,
+            PING => len == 8,
+            GOAWAY => len >= 8,
+            PUSH_PROMISE | CONTINUATION => return Err(PROTOCOL_ERROR),
+            _ => true,
+        };
+        if size { Ok(()) } else { Err(FRAME_SIZE_ERROR) }
+    }
+
     fn frame(&mut self, kind: u8, flags: u8, sid: u32, p: &[u8]) -> Result<(), u32> {
-        if self.block.as_ref().is_some_and(|b| kind != CONTINUATION || b.0 != sid) { return Err(PROTOCOL_ERROR) }
+        self.header([kind, flags], sid, p.len())?;
         if self.block.is_some() { return self.header_block(flags, p) }
-        let size = match kind { PRIORITY => p.len() == 5, RST_STREAM | WINDOW_UPDATE => p.len() == 4, PING => p.len() == 8, GOAWAY => p.len() >= 8, _ => true };
-        if !size { return Err(FRAME_SIZE_ERROR) }
-        let stray = matches!(kind, PRIORITY | RST_STREAM) && sid == 0 || matches!(kind, PING | GOAWAY) && sid != 0 || matches!(kind, PUSH_PROMISE | CONTINUATION);
+        let stray = matches!(kind, PRIORITY | RST_STREAM) && sid == 0 || matches!(kind, PING | GOAWAY) && sid != 0;
         let word = |at: usize| u32::from_be_bytes([p[at], p[at + 1], p[at + 2], p[at + 3]]);
         if stray || kind == PRIORITY && word(0) & 0x7fff_ffff == sid { return Err(PROTOCOL_ERROR) }
         match kind {
@@ -945,7 +964,7 @@ impl Connection {
                 self.tree.prioritize(sid, word(0), u16::from(p[4]) + 1);
                 Ok(())
             }
-            SETTINGS => self.settings(flags, sid, p),
+            SETTINGS => self.settings(flags, p),
             WINDOW_UPDATE => self.window_update(sid, i64::from(word(0) & 0x7fff_ffff)),
             _ => {
                 if kind == RST_STREAM { self.close(sid); }
@@ -970,7 +989,6 @@ impl Connection {
 
     fn headers(&mut self, flags: u8, sid: u32, p: &[u8]) -> Result<(), u32> {
         let (pad, priority) = (usize::from(flags & PADDED != 0), if flags & PRIORITY_FLAG != 0 { 5 } else { 0 });
-        if p.len() <= pad + priority { return Err(FRAME_SIZE_ERROR) }
         if self.goaway { return Ok(()) }
         let padding = if pad == 1 { usize::from(p[0]) } else { 0 };
         if padding > p.len() - pad - priority { return Err(PROTOCOL_ERROR) }
@@ -1068,10 +1086,8 @@ impl Connection {
         if !s.ended && s.recv < to { frame(&mut self.out, WINDOW_UPDATE, 0, sid, &((to - s.recv).min(MAX_WINDOW) as u32).to_be_bytes()); s.recv = to.min(s.recv + MAX_WINDOW); }
     }
 
-    fn settings(&mut self, flags: u8, sid: u32, p: &[u8]) -> Result<(), u32> {
-        if sid != 0 { return Err(PROTOCOL_ERROR) }
-        if flags == ACK { self.acked = true; return if p.is_empty() { Ok(()) } else { Err(FRAME_SIZE_ERROR) } }
-        if p.len() % 6 != 0 { return Err(FRAME_SIZE_ERROR) }
+    fn settings(&mut self, flags: u8, p: &[u8]) -> Result<(), u32> {
+        if flags == ACK { self.acked = true; return Ok(()) }
         let mut delta = 0;
         for s in p.chunks(6) {
             let (id, value) = (u16::from_be_bytes([s[0], s[1]]), u32::from_be_bytes([s[2], s[3], s[4], s[5]]));
@@ -4263,7 +4279,7 @@ mod tests {
         frame(&mut buf, HEADERS, END_HEADERS, 3, &post);
         assert_eq!(c.read(&mut buf), Ok(()));
         assert_eq!((c.ready.clone(), c.out.ends_with(&[&3u32.to_be_bytes()[..], &REFUSED_STREAM.to_be_bytes()].concat())), (vec![1], true));
-        assert_eq!(c.settings(ACK, 0, &[]), Ok(()));
+        assert_eq!(c.settings(ACK, &[]), Ok(()));
         c.out.clear();
         frame(&mut buf, HEADERS, END_HEADERS, 5, &post);
         frame(&mut buf, DATA, 0, 5, b"abc");
