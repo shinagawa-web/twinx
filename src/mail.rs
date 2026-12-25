@@ -1227,7 +1227,7 @@ async fn session(server: Arc<Server>, mut tcp: TcpStream, (peer, addr, number): 
             Ok(()) => {
                 let sent: Vec<u8> = io.rest().iter().map(|&b| if b == b'\r' || b == b'\n' { b'_' } else { b }).collect();
                 state(&format!("client was rejected before greeting: \"{}\"", String::from_utf8_lossy(&sent)));
-                if let Err(Closed::Timeout) = io.send(b"554 5.7.0 Improper use of SMTP command pipelining\r\n").await { return during(TIMED_OUT, action) }
+                if let Err(Closed::Timeout) = io.send(b"503 5.5.0 Improper use of SMTP command pipelining\r\n").await { return during(TIMED_OUT, action) }
                 io.close().await;
                 return
             }
@@ -1542,7 +1542,7 @@ mod tests {
         let mut seen = Vec::new();
         let ((), read) = tokio::join!(serve(s.clone(), tcp, (peer, addr, 1)), early.read_to_end(&mut seen));
         read.unwrap();
-        assert_eq!(seen, b"554 5.7.0 Improper use of SMTP command pipelining\r\n");
+        assert_eq!(seen, b"503 5.5.0 Improper use of SMTP command pipelining\r\n");
         let mut patient = TcpStream::connect(addr).await.unwrap();
         let (tcp, peer) = listener.accept().await.unwrap();
         let started = std::time::Instant::now();
