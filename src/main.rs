@@ -433,7 +433,12 @@ fn run(a: &Args) -> Result<(), String> {
         let sig = got.0;
         let ignored = sig == SIGUSR2 && (unsafe { libc::getppid() } == parent || up.new_binary > 0);
         received(&config, got, daemonized, ignored);
-        if sig == SIGCHLD { reap(&config, &mut listeners, &set, &mut workers, &mut old, &mut up); continue }
+        if sig == SIGCHLD {
+            let noaccepting = up.noaccepting;
+            reap(&config, &mut listeners, &set, &mut workers, &mut old, &mut up);
+            if noaccepting && !up.noaccepting { (managing, loading) = (manager_start(&config), loader_start(&config)) }
+            continue
+        }
         if sig == SIGUSR1 {
             reopen(&config, config.user.as_ref().map(|u| u.uid));
             workers.iter().map(|(w, _)| w).chain(&old).for_each(|&w| unsafe { libc::kill(w, SIGUSR1); });
