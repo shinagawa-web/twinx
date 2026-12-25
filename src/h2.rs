@@ -45,6 +45,7 @@ const AGAIN: u32 = u32::MAX;
 
 const MAX_WINDOW: i64 = (1 << 31) - 1;
 const PREREAD: i64 = 65536;
+#[cfg(test)]
 const CONCURRENT: usize = 128;
 pub(crate) const WAITING: usize = 65536;
 pub(crate) const PIPE: usize = 16384;
@@ -1004,7 +1005,7 @@ impl Connection {
         let early = !self.acked && flags & END_STREAM == 0 && self.preread < 65535;
         let refused = self.streams.len() >= self.concurrent || self.dropped == Some(sid) || early;
         self.refused += usize::from(refused);
-        if self.refused > CONCURRENT + 1 { return Err(NO_ERROR) }
+        if self.refused > self.concurrent.max(100) + 1 { return Err(NO_ERROR) }
         self.requests += u64::from(!refused);
         if !refused { self.priorities += self.concurrent; self.tree.open(sid, depends); }
         let (requests, timeout, time) = self.keepalive;
