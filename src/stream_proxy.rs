@@ -736,7 +736,7 @@ impl Named {
         Named { servers, default, names, by_name }
     }
 
-    fn default(&self) -> &Arc<Server> {
+    pub(crate) fn default(&self) -> &Arc<Server> {
         &self.servers[self.default]
     }
 
