@@ -3211,7 +3211,7 @@ impl Cause {
 }
 
 fn fastcgi_fields(lines: &crate::vars::Lines) -> Vec<Field> {
-    let kept = |name: &str| !["status", "content-type", "content-length"].iter().any(|n| name.eq_ignore_ascii_case(n));
+    let kept = |name: &str| !["status", "content-type", "content-length", "transfer-encoding", "connection", "keep-alive"].iter().any(|n| name.eq_ignore_ascii_case(n));
     let (mut shared, mut fields) = (None, Vec::new());
     for (i, _) in lines.iter().enumerate().filter(|(_, h)| kept(h.0)) {
         let shared = shared.get_or_insert_with(|| {
@@ -6317,7 +6317,7 @@ fn invalid_header(line: &str) -> String {
     format!("upstream sent invalid header: \"{}\\x{:02x}...\"", &line[..at], line.as_bytes().get(at).unwrap_or(&b'\r'))
 }
 
-fn invalid_length(headers: &crate::vars::Lines) -> String {
+pub fn invalid_length(headers: &crate::vars::Lines) -> String {
     let (mut length, mut coding): (Option<(&str, &str)>, Option<(&str, &str)>) = (None, None);
     for h in headers.iter() {
         let is_length = h.0.eq_ignore_ascii_case("content-length");
