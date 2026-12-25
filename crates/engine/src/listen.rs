@@ -137,6 +137,11 @@ pub fn listen_ports(host: &dyn Host, arg: &str, analysis: bool, default_port: u1
     Ok((from..=to).flat_map(|p| addrs.iter().map(move |a| { let mut a = *a; a.set_port(p); Socket::from(a) })).collect())
 }
 
+pub fn mail_listen_ports(host: &dyn Host, arg: &str, analysis: bool) -> Result<Vec<SocketAddr>, String> {
+    if crate::addr::unix_path(arg).is_some() { return listen_addr(host, arg, analysis, 0) }
+    Ok(listen_ports(host, arg, analysis, 0)?.into_iter().filter_map(|s| match s { Socket::Inet(a) => Some(a), Socket::Unix(_) => None }).collect())
+}
+
 pub fn listen_url(arg: &str) -> Result<(), String> {
     match url_error(arg, false, true).or_else(|| unix_error(arg, false)) {
         Some(e) => Err(format!("{e} in \"{arg}\" of the \"listen\" directive")),
