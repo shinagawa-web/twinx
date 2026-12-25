@@ -521,6 +521,7 @@ struct Session<'a> {
     resumed: RefCell<Option<(Arc<Group>, usize)>>,
     held: RefCell<Option<Held>>,
     owner: RefCell<Option<Arc<Server>>>,
+    path: RefCell<Option<crate::unix::Held>>,
     steps: Steps,
 }
 
@@ -530,7 +531,7 @@ impl<'a> Session<'a> {
     }
 
     fn new(maps: &'a Maps<crate::geoip::Conf>, (listen, peer, local): (SocketAddr, SocketAddr, SocketAddr), udp: bool) -> Session<'a> {
-        Session { remote: peer, peer, local, proxied: None, number: crate::shm::connection_number(), start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), tries: RefCell::default(), evaluating: RefCell::default(), listen, upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default(), udp, picked: RefCell::default(), resumed: RefCell::default(), held: RefCell::default(), owner: RefCell::default(), steps: Steps::default() }
+        Session { remote: peer, peer, local, proxied: None, number: crate::shm::connection_number(), start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), tries: RefCell::default(), evaluating: RefCell::default(), listen, upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default(), udp, picked: RefCell::default(), resumed: RefCell::default(), held: RefCell::default(), owner: RefCell::default(), path: RefCell::default(), steps: Steps::default() }
     }
 }
 
@@ -706,10 +707,12 @@ impl Session<'_> {
     }
 }
 
-pub fn pass_addr(value: &str) -> Option<SocketAddr> {
+pub fn pass_addr(value: &str) -> Result<(SocketAddr, Option<crate::unix::Held>), String> {
     use std::net::ToSocketAddrs;
-    if let Some(path) = value.strip_prefix("unix:") { return Some(crate::unix::addr(std::path::Path::new(path))) }
-    value.to_socket_addrs().ok()?.next()
+    if let Some(held) = crate::unix::Held::read(value) {
+        return held.map(|h| (h.addr(), Some(h))).map_err(|e| format!("{e} in pass \"{value}\""))
+    }
+    value.to_socket_addrs().ok().and_then(|mut a| a.next()).map(|a| (a, None)).ok_or_else(|| format!("invalid address \"{value}\""))
 }
 
 type Captures = Vec<(String, Vec<u8>)>;
@@ -1032,9 +1035,12 @@ async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: 
             return (Some(client), End::Done)
         }
         let value = String::from_utf8_lossy(&session.eval(to, &crate::vars::Now::default())).into_owned();
-        let Some(target) = pass_addr(&value) else {
-            session.error(&server.error_log, ERROR, &format!("invalid address \"{value}\" while passing connection to port"), true);
-            return (Some(client), End::Done)
+        let (target, _held) = match pass_addr(&value) {
+            Ok(target) => target,
+            Err(e) => {
+                session.error(&server.error_log, ERROR, &format!("{e} while passing connection to port"), true);
+                return (Some(client), End::Done)
+            }
         };
         let Some(listen) = config.and_then(|c| crate::http::listener(c, target)) else {
             session.error(&server.error_log, ERROR, &format!("port not found for \"{value}\" while passing connection to port"), true);
@@ -1181,9 +1187,21 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
             let value = String::from_utf8_lossy(&session.eval(pieces, &crate::vars::Now::default())).into_owned();
             match server.groups.iter().find(|g| g.name.eq_ignore_ascii_case(&value)) {
                 Some(group) => (Some(group.clone()), Vec::new()),
-                None => match value.strip_prefix("unix:").map(|p| crate::unix::addr(std::path::Path::new(p))).or_else(|| value.parse().ok()) {
-                    Some(addr) => (None, vec![addr]),
-                    None => (None, resolve(server, session, &value).await?),
+                None => match crate::unix::Held::read(&value) {
+                    Some(Ok(held)) => {
+                        let addr = held.addr();
+                        *session.path.borrow_mut() = Some(held);
+                        (None, vec![addr])
+                    }
+                    Some(Err(e)) => {
+                        session.error(&server.error_log, ERROR, &format!("{e} in upstream \"{value}\""), true);
+                        session.status.set(500);
+                        return None
+                    }
+                    None => match value.parse() {
+                        Ok(addr) => (None, vec![addr]),
+                        Err(_) => (None, resolve(server, session, &value).await?),
+                    },
                 },
             }
         }
@@ -1556,9 +1574,11 @@ mod tests {
         let found = |name: &str| on.named(name, &Steps::default()).unwrap().map(|(s, _)| servers.iter().position(|t| Arc::ptr_eq(s, t)).unwrap());
         assert_eq!([found("Default."), found("a.example.com"), found("x.b.example.com"), found("c.example.com"), found("www.x.net"), found("example.org"), found("x.example.org"), found("other")], [Some(0), Some(2), Some(2), Some(1), Some(1), Some(3), Some(3), None]);
         assert_eq!([found("example.net"), found("x.example.net"), found(".example.org"), found("*.example.com")], [Some(0), Some(0), Some(3), Some(1)]);
-        assert_eq!(pass_addr("127.0.0.1:8080"), Some("127.0.0.1:8080".parse().unwrap()));
-        assert_eq!(pass_addr("unix:/tmp/s"), Some(crate::unix::addr(std::path::Path::new("/tmp/s"))));
-        assert_eq!(pass_addr("127.0.0.1"), None);
+        assert_eq!(pass_addr("127.0.0.1:8080").unwrap().0, "127.0.0.1:8080".parse().unwrap());
+        assert_eq!(pass_addr("unix:/tmp/s").unwrap().0, crate::unix::addr(std::path::Path::new("/tmp/s")));
+        assert_eq!(pass_addr("127.0.0.1").unwrap_err(), "invalid address \"127.0.0.1\"");
+        let long = format!("unix:/{}", "a".repeat(107));
+        assert_eq!(pass_addr(&long).unwrap_err(), format!("too long path in the unix domain socket in pass \"{long}\""));
     }
 
     #[test]
@@ -1943,7 +1963,7 @@ mod tests {
 
     fn session<'a>(maps: &'a Maps<crate::geoip::Conf>) -> Session<'a> {
         let at = |s: &str| s.parse::<SocketAddr>().unwrap();
-        Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), tries: RefCell::default(), evaluating: RefCell::default(), listen: at("127.0.0.1:9000"), upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default(), udp: false, picked: RefCell::default(), resumed: RefCell::default(), held: RefCell::default(), owner: RefCell::default(), steps: Steps::default() }
+        Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), tries: RefCell::default(), evaluating: RefCell::default(), listen: at("127.0.0.1:9000"), upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default(), udp: false, picked: RefCell::default(), resumed: RefCell::default(), held: RefCell::default(), owner: RefCell::default(), path: RefCell::default(), steps: Steps::default() }
     }
 
     #[test]
