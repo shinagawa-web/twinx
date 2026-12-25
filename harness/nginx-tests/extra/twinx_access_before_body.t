@@ -158,6 +158,9 @@ is(h2_status($h, $h->new_stream(
 is(h2_status($h, $h->new_stream({ path => '/next' })), 200,
 	'http2 - next request');
 
+undef $s;
+undef $h;
+
 $t->stop();
 
 my $log = $t->read_file('body.log');

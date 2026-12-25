@@ -47,6 +47,7 @@ pub struct Shared {
     pub timedout: Cell<bool>,
     pub reset_timedout: Cell<bool>,
     pub limit_req: OnceCell<&'static str>,
+    pub counted: Lent<Counted>,
     pub accessed: Cell<bool>,
     pub limited: RefCell<Option<Box<crate::http::Response>>>,
     pub limit_conn: OnceCell<&'static str>,
@@ -119,11 +120,17 @@ impl Vars {
     }
 }
 
+#[derive(Debug, Default)]
+pub struct Counted {
+    pub req: OnceCell<&'static str>,
+    pub conn: OnceCell<&'static str>,
+}
+
 impl Shared {
     pub fn next(&mut self) {
         let Shared {
             number, unread, limit_rate, vars, geo, unparsed, trailers, cache_status, updater, updated, subrequest, depth, background, mirrors, config, err_status, files, id, fd, completion, gzip,
-            nodelay, rewritten, unlocated, steps, internal, body_read, timedout, reset_timedout, limit_req, accessed, limited, limit_conn, realip, held, referers, browser, secure_link,
+            nodelay, rewritten, unlocated, steps, internal, body_read, timedout, reset_timedout, limit_req, counted, accessed, limited, limit_conn, realip, held, referers, browser, secure_link,
             secure_link_expires, slice_range, userid, userid_ctx, uninitialized, warned, errors, evaluating, cycled, cycle_values, tables, sent,
         } = self;
         (*number, *limit_rate, *steps, *fd) = Default::default();
@@ -135,7 +142,7 @@ impl Shared {
         (*unread.get_mut(), *cache_status.get_mut(), *background.get_mut(), *files.get_mut(), *gzip.get_mut()) = Default::default();
         (*limited.get_mut(), *secure_link_expires.get_mut(), *slice_range.get_mut(), *userid_ctx.get_mut()) = Default::default();
         (*config, *unparsed, *completion, *limit_req, *limit_conn, *realip) = Default::default();
-        (id.0, held.0) = Default::default();
+        (id.0, held.0, counted.0) = Default::default();
         (referers.unset(), browser.unset(), secure_link.unset(), userid.unset(), uninitialized.unset(), errors.unset(), tables.unset());
     }
 
@@ -1158,6 +1165,7 @@ pub(crate) mod tests {
         shared.trailers.borrow_mut().push(("t".into(), "v".into()));
         shared.warned.borrow_mut().push("w".into());
         for cell in [&shared.limit_req, &shared.limit_conn] { cell.set("PASSED").unwrap(); }
+        for cell in [&shared.counted.req, &shared.counted.conn] { cell.set("PASSED").unwrap(); }
         shared.unparsed.set("/u".into()).unwrap();
         shared.completion.set(true).unwrap();
         shared.realip.set((([127, 0, 0, 1], 1).into(), ([127, 0, 0, 1], 2).into())).unwrap();
