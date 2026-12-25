@@ -148,7 +148,7 @@ pub fn encode(value: &[u8], encoding: &str) -> Option<Vec<u8>> {
             b'"' => b"&quot;".to_vec(),
             c => vec![c],
         }).collect()),
-        "url" => Some(value.iter().flat_map(|&c| if c.is_ascii_alphanumeric() || b"-._~/:@!$&'()*+,;=".contains(&c) { vec![c] } else { format!("%{c:02X}").into_bytes() }).collect()),
+        "url" => Some(value.iter().flat_map(|&c| if c.is_ascii_graphic() && !b"\"#%'<>\\^`{|}".contains(&c) { vec![c] } else { format!("%{c:02X}").into_bytes() }).collect()),
         _ => None,
     }
 }
@@ -207,6 +207,16 @@ mod tests {
         assert_eq!(captures, [("0".to_string(), b"reee".to_vec()), ("1".into(), b"r".to_vec()), ("2".into(), b"eee".to_vec()), ("n".into(), b"eee".to_vec())]);
         assert!(test("", &Default::default(), lookup).is_err() && test("$a ~ b", &Default::default(), lookup).is_err() && test("$a = /(/", &Default::default(), lookup).is_err());
         assert_eq!(test("$a = /(e)\\1(?!e)/", &Default::default(), lookup).unwrap().1[0].1, b"ee");
+    }
+
+    #[test]
+    fn url_encoding_escapes_the_bytes_of_the_html_table() {
+        let table: [u32; 8] = [0xffffffff, 0x500000ad, 0x50000000, 0xb8000001, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff];
+        for c in 0..=255u8 {
+            let escaped = table[usize::from(c >> 5)] >> (c & 31) & 1 == 1;
+            let expected = if escaped { format!("%{c:02X}").into_bytes() } else { vec![c] };
+            assert_eq!(encode(&[c], "url").unwrap(), expected, "{c:#04x}");
+        }
     }
 
     #[test]
