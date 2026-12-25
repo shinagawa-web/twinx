@@ -676,7 +676,7 @@ async fn accept(config: Arc<Config>, endpoint: quinn::Endpoint, addr: SocketAddr
 
 fn admitted(incoming: quinn::Incoming, retry: bool, exiting: bool) -> Option<quinn::Incoming> {
     if retry && (exiting || !incoming.remote_address_validated()) {
-        _ = incoming.retry();
+        if let Err(e) = incoming.retry() { e.into_incoming().ignore(); }
         return None;
     }
     if exiting {
