@@ -159,6 +159,14 @@ struct Args {
     signal: Option<c_int>,
 }
 
+const STDERR: &str = "stderr";
+
+impl Args {
+    fn log(&self) -> PathBuf {
+        if self.error_log.as_os_str() == STDERR { STDERR.into() } else { self.prefix.join(&self.error_log) }
+    }
+}
+
 const SIGNALS: [(&str, c_int); 4] = [("stop", SIGTERM), ("quit", SIGQUIT), ("reopen", SIGUSR1), ("reload", SIGHUP)];
 
 fn args(list: &[String]) -> Result<Args, String> {
@@ -249,19 +257,19 @@ fn load_unguarded(a: &Args) -> Result<(conf::Config, Vec<(PathBuf, Vec<u8>)>), S
     let (parsed, error) = config::read_up_to_error(&text, &file, dir, &disk::Disk);
     main.extend(parsed.directives);
     if let Some(e) = error { return Err(refused(&main, e)) }
-    parsed.warnings.iter().for_each(|w| report(config::level(w), w, Some(&a.prefix.join(&a.error_log))));
+    parsed.warnings.iter().for_each(|w| report(config::level(w), w, Some(&a.log())));
     let mut read = vec![(file.clone(), text)];
     read.extend(globals.read.into_iter().chain(parsed.read));
     if !main.iter().any(|d| d.name == "error_log") { main.extend(config::parse(&format!("error_log \"{}\" error;", a.error_log.display()), &file, &disk::Disk)?); }
     let config = conf::build_refusing(&main, &a.prefix, &host).map_err(|r| {
         let first = twinx_engine::check::before_later(&main, &r.error, Some((&host, &a.prefix)));
         let r = first.map_or(r, |(error, warnings)| twinx_engine::refused::Refused { error, warnings });
-        r.warnings.iter().for_each(|w| report("warn", w, Some(&a.prefix.join(&a.error_log))));
+        r.warnings.iter().for_each(|w| report("warn", w, Some(&a.log())));
         r.error
     })?;
-    config.ignored.iter().for_each(|w| report("emerg", w, Some(&a.prefix.join(&a.error_log))));
+    config.ignored.iter().for_each(|w| report("emerg", w, Some(&a.log())));
     let warnings = config.warnings.iter().chain(config.conflicts.iter().map(|(_, w)| w));
-    warnings.for_each(|w| report("warn", w, Some(&a.prefix.join(&a.error_log))));
+    warnings.for_each(|w| report("warn", w, Some(&a.log())));
     spool::make_dirs(&config.temp_paths, config.user.as_ref().map(|u| u.uid))?;
     Ok((config, read))
 }
@@ -393,7 +401,7 @@ fn run(a: &Args) -> Result<(), String> {
         log(logs, level, msg)
     }
     bpf::import(inherited.is_some()).map_err(|(level, msg)| {
-        report(level, &msg, Some(&a.prefix.join(&a.error_log)));
+        report(level, &msg, Some(&a.log()));
         "ngx_quic_bpf_module failed to initialize, check limits".to_string()
     })?;
     if let Some(i) = &inherited { h3::inherit(&i.datagram); stream_udp::inherit(&i.datagram) }
@@ -401,7 +409,7 @@ fn run(a: &Args) -> Result<(), String> {
     open_files(&config, true);
     log(&config.notice_logs, "notice", EVENT_METHOD);
     bpf::build(&config, &h3::sockets()).map_err(|(level, msg)| {
-        report(level, &msg, Some(&a.prefix.join(&a.error_log)));
+        report(level, &msg, Some(&a.log()));
         "ngx_quic_bpf_module failed to initialize, check limits".to_string()
     })?;
     let inheriting = inherited.is_some();
@@ -491,7 +499,7 @@ fn run(a: &Args) -> Result<(), String> {
         }).and_then(|c| {
             move_pid(&config, &up.pid, &c.pid)?;
             Ok((c.clone(), bind(&c, &listeners, false)?))
-        }).map_err(|e| emerg(&e, Some(&a.prefix.join(&a.error_log)))) else { continue };
+        }).map_err(|e| emerg(&e, Some(&a.log()))) else { continue };
         up.pid.clone_from(&new.pid);
         open_files(&new, false);
         log(&new.notice_logs, "notice", EVENT_METHOD);
@@ -916,7 +924,7 @@ fn command(list: &[String]) {
     }
     if a.test { std::process::exit(test(&a)) }
     if let Some(sig) = a.signal { std::process::exit(signal(&a, sig)) }
-    if let Err(e) = run(&a) { fail(&e, Some(&a.prefix.join(&a.error_log))) }
+    if let Err(e) = run(&a) { fail(&e, Some(&a.log())) }
 }
 
 fn check(list: &[String]) -> i32 {
@@ -1010,7 +1018,7 @@ fn test(a: &Args) -> i32 {
         Err(e) => {
             match logs {
                 Some(logs) => { log(&logs, "emerg", &e); to_stderr(&format!("twinx: [emerg] {e}\n")) }
-                None => emerg(&e, Some(&a.prefix.join(&a.error_log))),
+                None => emerg(&e, Some(&a.log())),
             }
             to_stderr(&format!("twinx: configuration file {} test failed\n", file.display()));
             return 1
@@ -1029,7 +1037,7 @@ fn test(a: &Args) -> i32 {
 }
 
 fn signal(a: &Args, sig: c_int) -> i32 {
-    let log = a.prefix.join(&a.error_log);
+    let log = a.log();
     let config = load(a).unwrap_or_else(|e| fail(&e, Some(&log)));
     let pid = &config.pid;
     let text = match std::fs::read(pid) {
@@ -1092,6 +1100,7 @@ fn emerg(msg: &str, log: Option<&Path>) {
 fn report(level: &str, msg: &str, log: Option<&Path>) {
     let time = crate::clock::local().format("%Y/%m/%d %H:%M:%S");
     let line = format!("{time} [{level}] {}#0: {msg}\n", std::process::id());
+    if log.is_some_and(|p| p.as_os_str() == STDERR) { return to_stderr(&line) }
     let file = log.and_then(|p| log::open(p).ok());
     let _ = file.map(|mut f| f.write_all(line.as_bytes()));
     to_stderr(&format!("twinx: [{level}] {msg}\n"));
