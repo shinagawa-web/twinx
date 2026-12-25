@@ -4668,7 +4668,8 @@ impl Incoming<'_> {
         };
         let part = &self.buf[..];
         self.ended = !matches!(got, Ok(1..));
-        let all = got.is_ok() || self.came;
+        let closed = got.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof) && matches!(from.conn, Some(Conn { stream: Stream::Fastcgi(_), .. }));
+        let all = got.is_ok() || self.came || closed;
         self.failed = got.is_err();
         self.malformed |= got.as_ref().is_err_and(crate::fastcgi::Invalid::is);
         if let Err(e) = &got { self.why = read_failed(if self.unbuffered { "recv" } else { "readv" }, e); }
@@ -4680,18 +4681,23 @@ impl Incoming<'_> {
         if let Some(slot) = from.slot.as_ref().filter(|_| self.ended && !self.failed) { (self.failed, self.malformed) = ended_over_h2(slot); }
         if self.ended && all { self.buffers.let_go(); }
         if self.ended && !all {
-            self.buffers.drop_held();
+            self.buffers.drop_held(self.spool.left() == 0);
             self.spool.drop_unseen();
         }
         true
     }
 
     fn pause(&mut self) -> bool {
-        if !self.ended { self.buffers.pause(); }
+        if !self.ended { self.buffers.pause(); self.stand(); }
         self.malformed |= self.buffers.came() == Came::Malformed;
         self.ended |= self.buffers.came() != Came::More;
         self.came = false;
         self.ended
+    }
+
+    fn stand(&mut self) {
+        let Some(Conn { stream: Stream::Fastcgi(stdout), .. }) = self.rest.as_ref().and_then(|from| from.conn.as_ref()) else { return };
+        if let Some(standing) = stdout.standing() { self.buffers.stand(standing); }
     }
 
     async fn finish(&mut self) {
@@ -4797,6 +4803,7 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
     };
     let intake = Intake::new(rate, *read);
     let mut incoming = Incoming { rest, read, resp, buffers, spool, of, buf: Vec::new(), intake, came, ended: false, failed: false, malformed: false, unbuffered, why: String::new(), late: Late(None) };
+    incoming.stand();
     let postponed = !matches!(stream, Stream::Pipe(_)) && (head.len() as u64) < level.postpone_output && (!unbuffered || came);
     while incoming.rest.is_some() {
         while incoming.buffers.came() == Came::More && !incoming.ended {
