@@ -226,7 +226,7 @@ impl Resolver {
     async fn lookup(&self, name: &str, deadline: Instant, depth: usize) -> Option<(Vec<IpAddr>, Instant)> {
         if depth > 10 { return None; }
         let cached = self.cache.lock().unwrap().get(name, Instant::now());
-        if cached.is_some() { return cached }
+        if let Some((addrs, until)) = cached { return Some((rotated(addrs, random()), until)) }
         let (addrs, cname, until) = shared(&self.asking, name, deadline, || self.ask(name, deadline)).await.flatten()?;
         let (addrs, until) = match cname.filter(|_| addrs.is_empty()) {
             Some(alias) => Box::pin(self.lookup(&alias, deadline, depth + 1)).await.map(|(a, u)| (a, u.min(until)))?,
@@ -247,6 +247,7 @@ impl Resolver {
             ttl = if found.is_empty() && cname.is_none() { ttl } else { ttl.min(t) };
             addrs.extend(found);
         }
+        addrs.sort_by_key(IpAddr::is_ipv6);
         let valid = if ttl == u32::MAX { EMPTY } else { Duration::from_secs(ttl as u64) };
         Some((addrs, cname, after(self.valid.unwrap_or(valid))))
     }
@@ -359,6 +360,23 @@ fn ordered(records: &[Record], found: &[Option<Vec<IpAddr>>], random: u64) -> Ve
         i = j;
     }
     out
+}
+
+fn random() -> [u32; 3] {
+    let mut bytes = [0u8; 12];
+    let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes);
+    std::array::from_fn(|i| u32::from_le_bytes(std::array::from_fn(|j| bytes[i * 4 + j])))
+}
+
+fn rotated(addrs: Vec<IpAddr>, [all, four, six]: [u32; 3]) -> Vec<IpAddr> {
+    let by = |random: u32, len: usize| (random as usize).checked_rem(len).unwrap_or(0);
+    let (mut v4, mut v6): (Vec<_>, Vec<_>) = addrs.into_iter().partition(IpAddr::is_ipv4);
+    let (fours, sixes) = (v4.len(), v6.len());
+    v4.rotate_left(by(four, fours));
+    v6.rotate_left(by(six, sixes));
+    v4.append(&mut v6);
+    v4.rotate_right(by(all, fours + sixes));
+    v4
 }
 
 fn arpa(ip: IpAddr) -> String {
@@ -780,6 +798,17 @@ mod tests {
         assert_eq!(block_on(empty.resolve("a.b", Duration::from_secs(5))), None);
         let alias = server(|t| if t == A { reply(0x8180, &[(5, 60, &[1, b'c', 0xc0, 14])]) } else { reply(0x8180, &[]) });
         assert_eq!(block_on(alias.resolve("a.b", Duration::from_secs(5))), None);
+    }
+
+    #[test]
+    fn cached_addresses_rotate_in_each_family_and_together() {
+        let ips = |text: &str| text.split(' ').map(|a| a.parse().unwrap()).collect::<Vec<IpAddr>>();
+        let kept = ips("127.0.0.1 127.0.0.2 127.0.0.3 ::1 ::2");
+        assert_eq!(rotated(kept.clone(), [0, 0, 0]), kept);
+        assert_eq!(rotated(kept.clone(), [5, 4, 3]), ips("127.0.0.2 127.0.0.3 127.0.0.1 ::2 ::1"));
+        assert_eq!(rotated(kept.clone(), [3, 1, 0]), ips("127.0.0.1 ::1 ::2 127.0.0.2 127.0.0.3"));
+        assert_eq!(rotated(ips("::1 ::2"), [0, 7, 1]), ips("::2 ::1"));
+        assert_eq!(rotated(Vec::new(), [1, 2, 3]), Vec::<IpAddr>::new());
     }
 
     #[test]
