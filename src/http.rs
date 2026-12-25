@@ -3942,8 +3942,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     let buffered = !unbuffered(&headers);
     if let (Some(z), Some(e), 304) = (zone, revalidate, status) {
         *r.shared.cache_status.borrow_mut() = Some("REVALIDATED");
-        let vary = headers.iter().any(|h| h.0.eq_ignore_ascii_case("vary")).then(|| crate::cache::vary(&headers)).flatten().filter(|_| !ignored("vary"));
-        if let Some(valid) = crate::cache::validity(&level.fastcgi_cache_valid, e.status) { z.renew(key.1.unwrap_or(key.0), e, (crate::clock::seconds() + valid.as_secs() as i64, 0), vary.map(|v| (v, &r.headers[..]))); }
+        renew((z, key.1.unwrap_or(key.0), e), &headers, (&level.fastcgi_ignore_headers, &level.fastcgi_cache_valid), r);
         return seen.on(fastcgi_hit(e.again()));
     }
     let accel = |name: &str| headers.iter().filter(|_| !ignored(name)).find(|h| h.0.eq_ignore_ascii_case(name)).map(|h| h.1.to_string());
@@ -6572,11 +6571,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     recycle_asked(req);
     if let (Some(zone), Some(a), Some(e)) = (cache, answer.as_ref().filter(|a| a.status == 304 && !a.generated), stale.as_ref().filter(|_| revalidate)) {
         noted("REVALIDATED");
-        let now = crate::clock::seconds();
-        let said = |headers: &crate::vars::Lines| crate::cache::said(headers, &level.proxy_ignore_headers, now).and_then(|(until, updating)| until.map(|u| (u, updating)));
-        let valid = said(&a.upstream).or_else(|| said(&e.upstream)).or_else(|| crate::cache::validity(&level.proxy_cache_valid, e.status).map(|t| (now.saturating_add(t.as_secs() as i64), 0)));
-        let vary = a.upstream.iter().any(|h| h.0.eq_ignore_ascii_case("vary")).then(|| crate::cache::vary(&a.upstream)).flatten().filter(|_| !level.proxy_ignore_headers.iter().any(|i| i == "vary"));
-        if let Some(valid) = valid { zone.renew(&key, e, valid, vary.map(|v| (v, &r.headers[..]))); }
+        renew((zone, &key, e), &a.upstream, (&level.proxy_ignore_headers, &level.proxy_cache_valid), r);
         let mut kept = hit(e.again());
         (kept.upstream_addr, kept.upstream_status, kept.upstream_time, kept.upstream_bytes) = (Some(addrs), Some(statuses), Some(times), Some(bytes));
         return kept;
@@ -6614,6 +6609,14 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     }
     let keys = (key.into_owned(), main, md5);
     Box::pin(kept_answer(resp, (level, r, prefix), cache.zip(kept), keys, (locked, uses, far, no_cache))).await
+}
+
+fn renew((zone, key, e): (&crate::cache::Zone, &str, &crate::cache::Found), headers: &crate::vars::Lines, (ignored, valid): (&[String], &[(Option<u16>, Duration)]), r: &Request) {
+    let now = crate::clock::seconds();
+    let said = |headers: &crate::vars::Lines| crate::cache::said(headers, ignored, now).and_then(|(until, updating)| until.map(|u| (u, updating)));
+    let Some(times) = said(headers).or_else(|| said(&e.upstream)).or_else(|| crate::cache::validity(valid, e.status).map(|t| (now.saturating_add(t.as_secs() as i64), 0))) else { return };
+    let vary = headers.iter().any(|h| h.0.eq_ignore_ascii_case("vary")).then(|| crate::cache::vary(headers)).flatten().filter(|_| !ignored.iter().any(|i| i == "vary"));
+    zone.renew(key, e, times, vary.map(|v| (v, &r.headers[..])));
 }
 
 type Unmasked = (Option<String>, Vec<Field>);
