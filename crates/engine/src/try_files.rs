@@ -57,7 +57,8 @@ pub fn alias_refused<K: Kind>(level: &LevelOf<K>, rewritten: bool) -> bool {
 pub fn tried<K: Kind>(tf: &TryFiles, level: &LevelOf<K>, uri: &str, render: impl Fn(&Template) -> String, is_dir: impl Fn(&Path) -> Option<bool>) -> Option<(String, PathBuf)> {
     tf.files.iter().find_map(|(t, wants_dir)| {
         let name = name(t, &render);
-        let rest = level.alias.as_ref().and(level.alias_len).and_then(|n| name.strip_prefix(uri.get(..n)?)).unwrap_or(&name);
+        let alias = level.alias.as_ref().and(level.alias_len).filter(|_| t.0.iter().any(|p| matches!(p, Part::Var(_))));
+        let rest = alias.and_then(|n| name.strip_prefix(uri.get(..n)?)).unwrap_or(&name);
         let path = under(&dir(level, &render), rest);
         (is_dir(&path) == Some(*wants_dir)).then_some((name, path))
     })
@@ -105,10 +106,15 @@ mod tests {
     }
 
     #[test]
-    fn alias_strips_the_location_prefix_and_root_variables_are_rendered() {
-        let tf = try_files(&Default::default(), &["/l/f".into(), "=404".into()]).unwrap();
+    fn alias_strips_the_location_prefix_from_names_with_variables_and_root_variables_are_rendered() {
+        let tf = try_files(&Default::default(), &["/l/f".into(), "$uri".into(), "=404".into()]).unwrap();
         let level = LevelOf::<Plain> { alias: Some("/al/".into()), alias_len: Some(3), ..LevelOf::default() };
-        assert_eq!(tried(&tf, &level, "/l/f", rendered, files(&[("/al/f", false)])), Some(("/l/f".to_string(), PathBuf::from("/al/f"))));
+        let named = |value: &'static str| move |t: &Template| if matches!(t.0.first(), Some(Part::Var(_))) { value.to_string() } else { rendered(t) };
+        let test = files(&[("/al/f", false), ("/al//l", false)]);
+        assert_eq!(tried(&tf, &level, "/l/x", named("/l/f"), &test), Some(("/l/f".to_string(), PathBuf::from("/al/f"))));
+        assert_eq!(tried(&tf, &level, "/l/x", named("/l"), &test), Some(("/l".to_string(), PathBuf::from("/al//l"))));
+        assert_eq!(tried(&tf, &level, "/l/x", named("/none"), &test), None);
+        assert_eq!(tried(&tf, &level, "/l/x", named("/l/f"), files(&[("/al//l/f", false)])), Some(("/l/f".to_string(), PathBuf::from("/al//l/f"))));
         assert_eq!(dir(&level, rendered), PathBuf::from("/al/"));
         let level = LevelOf::<Plain> { root: "/fixed".into(), root_vars: Some(Template::parse("/w$uri").unwrap()), ..LevelOf::default() };
         assert_eq!(dir(&level, rendered), PathBuf::from("/w/v"));
