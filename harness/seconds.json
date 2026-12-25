@@ -1327,7 +1327,7 @@
       "seconds": 2.0
     },
     "twinx_access_before_body.t": {
-      "seconds": 31.2
+      "seconds": 3.4
     },
     "twinx_access_family.t": {
       "seconds": 1.4
@@ -1563,6 +1563,9 @@
     "twinx_connection_counter.t": {
       "seconds": 1.7
     },
+    "twinx_content_type_of_uri.t": {
+      "seconds": 3.1
+    },
     "twinx_continue_after_access.t": {
       "seconds": 2.8
     },
@@ -1610,6 +1613,9 @@
     },
     "twinx_env.t": {
       "seconds": 2.0
+    },
+    "twinx_error_page_416.t": {
+      "seconds": 1.6
     },
     "twinx_events.t": {
       "seconds": 3.5
@@ -1659,6 +1665,9 @@
     "twinx_fastcgi_keep_conn_cut.t": {
       "seconds": 4.4
     },
+    "twinx_fastcgi_next_upstream_refused.t": {
+      "seconds": 3.4
+    },
     "twinx_fastcgi_no_body.t": {
       "seconds": 6.2
     },
@@ -1697,6 +1706,9 @@
     },
     "twinx_grpc_proxy_force_ranges.t": {
       "seconds": 2.4
+    },
+    "twinx_grpc_proxy_ignore_client_abort.t": {
+      "seconds": 4.1
     },
     "twinx_grpc_proxy_limit_rate.t": {
       "seconds": 6.5
@@ -1863,8 +1875,14 @@
     "twinx_inet_addr.t": {
       "seconds": 2.1
     },
+    "twinx_innermost_pass.t": {
+      "seconds": 1.7
+    },
     "twinx_internal.t": {
       "seconds": 2.3
+    },
+    "twinx_keepalive_error_page_status.t": {
+      "seconds": 2.1
     },
     "twinx_keepalive_options.t": {
       "seconds": 4.4
@@ -1907,6 +1925,9 @@
     },
     "twinx_limit_req_kept.t": {
       "seconds": 1.1
+    },
+    "twinx_limit_subrequests.t": {
+      "seconds": 5.0
     },
     "twinx_listen_accept_filter.t": {
       "seconds": 1.5
@@ -1969,7 +1990,7 @@
       "seconds": 1.1
     },
     "twinx_mail_options.t": {
-      "seconds": 64.6
+      "seconds": 4.4
     },
     "twinx_mail_pop3_cr_in_line.t": {
       "seconds": 3.7
@@ -1993,7 +2014,7 @@
       "seconds": 2.7
     },
     "twinx_mail_ssl_options.t": {
-      "seconds": 26.4
+      "seconds": 3.5
     },
     "twinx_mail_timeout.t": {
       "seconds": 6.1
@@ -2012,6 +2033,9 @@
     },
     "twinx_master_signal_log.t": {
       "seconds": 2.4
+    },
+    "twinx_max_ranges_explicit.t": {
+      "seconds": 2.9
     },
     "twinx_memcached_length.t": {
       "seconds": 1.4
@@ -2084,6 +2108,9 @@
     },
     "twinx_proxy_h2_frames.t": {
       "seconds": 2.3
+    },
+    "twinx_proxy_h2_own_headers.t": {
+      "seconds": 1.8
     },
     "twinx_proxy_h2_request.t": {
       "seconds": 0.8
@@ -2670,6 +2697,9 @@
     "twinx_upstream_variables.t": {
       "seconds": 3.6
     },
+    "twinx_upstream_variables_refused.t": {
+      "seconds": 1.5
+    },
     "twinx_upstream_zone_reload_memory.t": {
       "seconds": 7.1
     },
@@ -2696,6 +2726,9 @@
     },
     "twinx_uwsgi_headers.t": {
       "seconds": 4.6
+    },
+    "twinx_uwsgi_scgi_close.t": {
+      "seconds": 3.3
     },
     "twinx_uwsgi_store_ssl.t": {
       "seconds": 2.2

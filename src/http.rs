@@ -2448,13 +2448,8 @@ fn realip(level: &Level, to: &Request) {
     to.peer.set(addr);
 }
 
-fn already_counted(own: &std::cell::OnceCell<&'static str>, page: &std::cell::OnceCell<&'static str>) -> bool {
-    if let Some(status) = page.get() { let _ = own.set(status); }
-    own.get().is_some()
-}
-
 fn limit_conn(level: &Level, r: &Request) -> Option<Box<Response>> {
-    if already_counted(&r.shared.limit_conn, &r.shared.counted.conn) { return r.shared.limited.borrow_mut().take() }
+    if r.shared.counted.conn.get().is_some() { return r.shared.limited.borrow_mut().take() }
     let dry = level.limit_conn_dry_run;
     let status = match crate::limit::hold(&level.limit_conn, r)? {
         Ok(held) => { *r.shared.held.borrow_mut() = held; "PASSED" }
@@ -2463,7 +2458,7 @@ fn limit_conn(level: &Level, r: &Request) -> Option<Box<Response>> {
             if dry { "REJECTED_DRY_RUN" } else { "REJECTED" }
         }
     };
-    let _ = (r.shared.limit_conn.set(status), r.shared.counted.conn.set(status));
+    let _ = r.shared.counted.conn.set(status);
     (status == "REJECTED").then(|| Box::new(special(level.limit_conn_status)))
 }
 
@@ -2497,7 +2492,7 @@ fn page_reads_body(server: &Server, level: &Level, r: &Request, status: u16) -> 
 }
 
 async fn limit_req(level: &Level, r: &Request, client: Option<&Stream>) -> Option<Box<Response>> {
-    if already_counted(&r.shared.limit_req, &r.shared.counted.req) { return r.shared.limited.borrow_mut().take() }
+    if r.shared.counted.req.get().is_some() { return r.shared.limited.borrow_mut().take() }
     let (dry, severity) = (if level.limit_req_dry_run { ", dry run" } else { "" }, level.limit_req_log_level);
     let status = match crate::limit::verdict(&level.limit_req, r)? {
         crate::limit::Verdict::Pass(0, ..) => "PASSED",
@@ -2506,7 +2501,6 @@ async fn limit_req(level: &Level, r: &Request, client: Option<&Stream>) -> Optio
             let status = if level.limit_req_dry_run { "DELAYED_DRY_RUN" } else { "DELAYED" };
             let _ = r.shared.counted.req.set(status);
             if !level.limit_req_dry_run && !Box::pin(delayed(Duration::from_millis(ms), client)).await {
-                let _ = r.shared.limit_req.set("DELAYED");
                 log_at(level, r, "info", "client prematurely closed connection", "");
                 return Some(Box::new(Response { status: 499, ..Response::default() }));
             }
@@ -2521,7 +2515,7 @@ async fn limit_req(level: &Level, r: &Request, client: Option<&Stream>) -> Optio
             if level.limit_req_dry_run { "REJECTED_DRY_RUN" } else { "REJECTED" }
         }
     };
-    let _ = (r.shared.limit_req.set(status), r.shared.counted.req.set(status));
+    let _ = r.shared.counted.req.set(status);
     (status == "REJECTED").then(|| Box::new(special(level.limit_req_status)))
 }
 
@@ -2662,7 +2656,7 @@ async fn subrequest_at<'a>(server: &'a Server, to: &Request, uri: &str, target: 
 }
 
 fn subrequest_of(to: &Request, uri: &str, target: &str) -> Request {
-    let shared = crate::vars::Shared { number: to.shared.number, fd: to.shared.fd, limit_req: to.shared.limit_req.clone(), limit_conn: to.shared.limit_conn.clone(), counted: to.shared.counted.clone(), held: to.shared.held.clone(), id: to.shared.id.clone(), vars: to.shared.vars.clone(), subrequest: true, depth: to.shared.depth.saturating_add(1), ..Default::default() };
+    let shared = crate::vars::Shared { number: to.shared.number, fd: to.shared.fd, counted: to.shared.counted.clone(), held: to.shared.held.clone(), id: to.shared.id.clone(), vars: to.shared.vars.clone(), subrequest: true, depth: to.shared.depth.saturating_add(1), ..Default::default() };
     let sub = Request {
         line: lent(&to.line), method: lent("GET"), host: to.host.as_deref().map(lent), target: lent(target), uri: lent(uri), headers: to.headers.clone(),
         server_name: to.server_name.clone(), peer: to.peer.clone(), local: to.local, started: to.started, pipelined: to.pipelined, connected: to.connected, requests: to.requests,
@@ -3209,11 +3203,11 @@ async fn sliced(level: &Level, r: &Request, prefix: &str) -> Response {
         Some((_, Err(()))) => return first,
         _ => None,
     };
-    let got = first.cached.take().map_or_else(|| std::mem::take(&mut first.body), |c| c.to_vec());
     if r.method == "HEAD" {
-        first.body = got;
+        (first.body, first.cached, first.told) = (Vec::new(), None, Some(Some(complete as usize)));
         return first
     }
+    let got = first.cached.take().map_or_else(|| std::mem::take(&mut first.body), |c| c.to_vec());
     let end = wanted.map_or(complete, |w| w.1);
     let mut at = start;
     if let Some((from, _)) = wanted.filter(|w| next + size <= w.0) { (next, at) = (size * (from / size), size * (from / size)); }
@@ -4450,9 +4444,10 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
         }
         let lines = out.len();
         let mut to = HeadLines { out: &mut out, fields: &mut fields };
-        let (server, date) = if !resp.proxied || level.proxy_pass_header.is_empty() { (true, true) } else {
-            let adds = level.proxy_h2 && !level.grpc && !level.scgi && !level.uwsgi;
-            let passes = |name: &str| level.proxy_pass_header.iter().any(|p| p == name) && !(adds && resp.upstream.named(name).next().is_none());
+        let passed = if level.scgi { &level.scgi_pass_header } else if level.uwsgi { &level.uwsgi_pass_header } else if level.grpc { &level.grpc_pass_header } else { &level.proxy_pass_header };
+        let (server, date) = if !resp.proxied || passed.is_empty() { (true, true) } else {
+            let adds = level.scgi || level.uwsgi || level.grpc || level.proxy_h2;
+            let passes = |name: &str| passed.iter().any(|p| p == name) && !(adds && resp.upstream.named(name).next().is_none());
             (!passes("server"), !passes("date"))
         };
         if server { to.ready("Server".len(), if level.server_tokens { SERVER_LINE } else { "Server: twinx\r\n" }); }
@@ -6618,7 +6613,7 @@ fn accel_redirect(mut resp: Response, to: String) -> Response {
 }
 
 fn updater(r: &Request) -> Request {
-    let shared = crate::vars::Shared { number: r.shared.number, updater: true, vars: r.shared.vars.borrow().clone().into(), id: r.shared.id.clone(), ..Default::default() };
+    let shared = crate::vars::Shared { number: r.shared.number, updater: true, vars: r.shared.vars.borrow().clone().into(), counted: r.shared.counted.clone(), id: r.shared.id.clone(), ..Default::default() };
     Request { shared: Rc::new(shared), ..r.clone() }
 }
 

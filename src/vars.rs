@@ -47,11 +47,9 @@ pub struct Shared {
     pub body_read: Cell<bool>,
     pub timedout: Cell<bool>,
     pub reset_timedout: Cell<bool>,
-    pub limit_req: OnceCell<&'static str>,
     pub counted: Lent<Counted>,
     pub accessed: Cell<bool>,
     pub limited: RefCell<Option<Box<crate::http::Response>>>,
-    pub limit_conn: OnceCell<&'static str>,
     pub realip: OnceCell<(SocketAddr, SocketAddr)>,
     pub held: Lent<RefCell<Vec<crate::limit::Held>>>,
     pub referers: Kept<crate::referer::Referers>,
@@ -131,7 +129,7 @@ impl Shared {
     pub fn next(&mut self) {
         let Shared {
             number, unread, finished, limit_rate, vars, geo, unparsed, trailers, cache_status, updater, updated, subrequest, depth, background, mirrors, config, err_status, files, id, fd, completion, gzip,
-            nodelay, rewritten, unlocated, steps, internal, body_read, timedout, reset_timedout, limit_req, counted, accessed, limited, limit_conn, realip, held, referers, browser, secure_link,
+            nodelay, rewritten, unlocated, steps, internal, body_read, timedout, reset_timedout, counted, accessed, limited, realip, held, referers, browser, secure_link,
             secure_link_expires, slice_range, userid, userid_ctx, uninitialized, warned, errors, evaluating, cycled, cycle_values, tables, sent,
         } = self;
         (*number, *limit_rate, *steps, *fd) = Default::default();
@@ -142,7 +140,7 @@ impl Shared {
         (forget(geo), forget(trailers), forget(mirrors), forget(warned), forget(cycle_values));
         (*unread.get_mut(), *finished.get_mut(), *cache_status.get_mut(), *background.get_mut(), *files.get_mut(), *gzip.get_mut()) = Default::default();
         (*limited.get_mut(), *secure_link_expires.get_mut(), *slice_range.get_mut(), *userid_ctx.get_mut()) = Default::default();
-        (*config, *unparsed, *completion, *limit_req, *limit_conn, *realip) = Default::default();
+        (*config, *unparsed, *completion, *realip) = Default::default();
         (id.0, held.0, counted.0) = Default::default();
         (referers.unset(), browser.unset(), secure_link.unset(), userid.unset(), uninitialized.unset(), errors.unset(), tables.unset());
     }
@@ -886,8 +884,8 @@ impl Evaluate for Var {
             Var::Hostname => hostname().to_string(),
             Var::TcpInfo(which) => tcpinfo(r.shared.fd?, *which)?.to_string(),
             Var::RequestCompletion => (if *r.shared.completion.get_or_init(|| s.complete) { "OK" } else { "" }).to_string(),
-            Var::LimitReq => r.shared.limit_req.get()?.to_string(),
-            Var::LimitConn => r.shared.limit_conn.get()?.to_string(),
+            Var::LimitReq => r.shared.counted.req.get()?.to_string(),
+            Var::LimitConn => r.shared.counted.conn.get()?.to_string(),
             Var::ProxyProtocol(server, port) => { let p = crate::proxy_protocol::of(r.shared.number)?; let a = if *server { p.dst } else { p.src }?; if *port { a.port().to_string() } else { a.ip().to_string() } }
             Var::RealipRemote(port) => { let a = r.shared.realip.get().map_or(r.peer.get(), |a| a.0); if *port { a.port().to_string() } else { a.ip().to_string() } }
             Var::GzipRatio => ratio((*r.shared.gzip.borrow_mut())?)?,
@@ -953,8 +951,8 @@ pub fn put(var: &Var, r: &Request, out: &mut String) -> bool {
         Var::Host => r.host.as_deref().unwrap_or(&r.server_name),
         Var::Args => args(r).unwrap_or_default(),
         Var::Arg(name) => arg(r, name).unwrap_or_default(),
-        Var::LimitReq => r.shared.limit_req.get().copied().unwrap_or_default(),
-        Var::LimitConn => r.shared.limit_conn.get().copied().unwrap_or_default(),
+        Var::LimitReq => r.shared.counted.req.get().copied().unwrap_or_default(),
+        Var::LimitConn => r.shared.counted.conn.get().copied().unwrap_or_default(),
         Var::User(name) => {
             vars = r.shared.vars.borrow();
             let Some(value) = vars.get(name) else { return false };
@@ -1165,7 +1163,6 @@ pub(crate) mod tests {
         shared.geo.borrow_mut().push((1, "g".into()));
         shared.trailers.borrow_mut().push(("t".into(), "v".into()));
         shared.warned.borrow_mut().push("w".into());
-        for cell in [&shared.limit_req, &shared.limit_conn] { cell.set("PASSED").unwrap(); }
         for cell in [&shared.counted.req, &shared.counted.conn] { cell.set("PASSED").unwrap(); }
         shared.unparsed.set("/u".into()).unwrap();
         shared.completion.set(true).unwrap();
