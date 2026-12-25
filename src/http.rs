@@ -1202,7 +1202,7 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
             if !drained { return None; }
             buf = u.rest;
         }
-        if !level.body_in_file_only || level.body_clean { r.body_file.take().map(std::fs::remove_file); }
+        if !level.body_in_file_only || level.body_clean { if let Some(file) = r.body_file.take() { file.remove(); } }
         if reset {
             if let Some(tcp) = stream.tcp() { let _ = socket2::SockRef::from(tcp).set_linger(Some(Duration::ZERO)); }
             return None;
@@ -1398,7 +1398,7 @@ fn keep_body(r: &mut Request, level: &Level, body: Vec<u8>, fits: bool) -> Resul
         Err(e) => Err(crate::spool::failed("write()", &path, &e)),
     });
     match written {
-        Ok(path) => r.body_file = Some(path),
+        Ok(path) => r.body_file = Some(path.into()),
         Err(e) => { error_log(level, r, &e); return Err(500); }
     }
     Ok(())
@@ -1447,7 +1447,7 @@ impl Spill {
 
     fn done(self, r: &mut Request) -> Result<(), u16> {
         if self.file.is_none() { let _ = std::fs::remove_file(&self.path); return Err(500); }
-        r.body_file = Some(self.path);
+        r.body_file = Some(self.path.into());
         Ok(())
     }
 
@@ -3406,10 +3406,10 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     body_read(r);
     let path = r.body_file.as_ref().filter(|_| level.fastcgi_pass_request_body);
     let unreadable = |call: &str, e: std::io::Error| {
-        log_at(level, r, "crit", &format!("{call} \"{}\" failed {}", path.map(|p| p.display().to_string()).unwrap_or_default(), os_error(&e)), "");
+        log_at(level, r, "crit", &format!("{call} \"{}\" failed {}", path.map(|p| p.as_ref().display().to_string()).unwrap_or_default(), os_error(&e)), "");
         special(500)
     };
-    let file = match path.map(|f| std::fs::File::open(f).and_then(|f| Ok((f.metadata()?.len(), f)))).transpose() { Ok(file) => file, Err(e) => return unreadable("open()", e) };
+    let file = match path.map(|f| f.open().and_then(|f| Ok((f.metadata()?.len(), f)))).transpose() { Ok(file) => file, Err(e) => return unreadable("open()", e) };
     let body = if level.fastcgi_pass_request_body && file.is_none() { &r.body[..] } else { &[] };
     let mut unread = Lent::from(&r.shared.unread);
     let streams = level.fastcgi_pass_request_body && unread.as_ref().is_some_and(|u| !u.broken());
@@ -5214,7 +5214,7 @@ fn root<'a, K: Kind>(level: &'a LevelOf<K>, r: &Request) -> Cow<'a, std::path::P
 
 fn dav(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
     let method = crate::dav::method(&r.method).filter(|m| level.dav_methods & m != 0)?;
-    let resp = match method { 1 => dav_put(level, r, prefix), 2 => dav_delete(level, r, prefix), 4 => dav_mkcol(level, r, prefix), _ => dav_copy(level, r, prefix, method == 16) };
+    let resp = match method { 1 => dav_put(level, r, prefix).inspect_err(|_| if let Some(file) = &r.body_file { file.hold(); let _ = std::fs::remove_file(file); }), 2 => dav_delete(level, r, prefix), 4 => dav_mkcol(level, r, prefix), _ => dav_copy(level, r, prefix, method == 16) };
     Some(resp.unwrap_or_else(special))
 }
 
@@ -5252,14 +5252,18 @@ fn dav_put(level: &Level, r: &Request, prefix: &str) -> Result<Response, u16> {
     let path = file_path(level, r, prefix);
     let exists = std::fs::metadata(&path).ok();
     if exists.as_ref().is_some_and(|m| m.is_dir()) { log_at(level, r, "error", &format!("\"{}\" could not be created (21: Is a directory)", path_text(&path)), ""); return Err(409); }
-    let (mut file, temp) = crate::spool::open_new(&level.body_temp_path, &level.body_temp_levels).map_err(|e| { log_at(level, r, "crit", &e, ""); 500u16 })?;
-    let written = match &r.body_file { Some(from) => std::fs::File::open(from).and_then(|mut f| std::io::copy(&mut f, &mut file)).map(|_| ()), None => file.write_all(&r.body) };
-    drop(file);
-    let undo = |what: String, e: std::io::Error| { let _ = std::fs::remove_file(&temp); dav_failed(level, r, (what, e), 500) };
-    written.map_err(|e| undo(format!("write() \"{}\"", path_text(&temp)), e))?;
-    crate::dav::chmod(&temp, level.dav_access).map_err(|e| undo(format!("chmod() \"{}\"", path_text(&temp)), e))?;
+    let undo = |temp: &std::path::Path, what: String, e: std::io::Error| { if r.body_file.is_none() { let _ = std::fs::remove_file(temp); } dav_failed(level, r, (what, e), 500) };
+    let temp = match &r.body_file {
+        Some(from) => { from.hold(); std::path::PathBuf::from(from.as_ref()) }
+        None => {
+            let (mut file, temp) = crate::spool::open_new(&level.body_temp_path, &level.body_temp_levels).map_err(|e| { log_at(level, r, "crit", &e, ""); 500u16 })?;
+            file.write_all(&r.body).map_err(|e| undo(&temp, format!("write() \"{}\"", path_text(&temp)), e))?;
+            temp
+        }
+    };
+    crate::dav::chmod(&temp, level.dav_access).map_err(|e| undo(&temp, format!("chmod() \"{}\"", path_text(&temp)), e))?;
     if let Some(time) = header(r, "date").and_then(expires::http_time) { let _ = crate::dav::set_mtime(&temp, time); }
-    crate::dav::rename(&temp, &path, level.dav_access, level.create_full_put_path).map_err(|(what, e)| undo(what, e))?;
+    crate::dav::rename(&temp, &path, level.dav_access, level.create_full_put_path).map_err(|(what, e)| undo(&temp, what, e))?;
     Ok(if exists.is_some() { no_content() } else { created(r) })
 }
 
@@ -5911,7 +5915,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let cacheable = cache.is_some() && !bypass && !scarce && !far && !matches!(locked, Some(None));
     let set_body = level.proxy_set_body.as_ref().map(|b| crate::vars::into_bytes(b.render(r, &sent)));
     let pass_body = level.proxy_pass_request_body && set_body.is_none();
-    let file = r.body_file.as_ref().filter(|_| pass_body).and_then(|f| std::fs::File::open(f).ok()).and_then(|f| Some((f.metadata().ok()?.len(), Arc::new(f))));
+    let file = r.body_file.as_ref().filter(|_| pass_body).and_then(|f| f.open().ok()).and_then(|f| Some((f.metadata().ok()?.len(), f)));
     let body: &[u8] = match &set_body {
         Some(b) => b,
         None if pass_body && r.body_file.is_none() => &r.body[..],
@@ -5923,7 +5927,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let length = match &set_body {
         Some(b) => Some(b.len() as u64),
         None => {
-            let had = if pass_body { body.len() as u64 + file.as_ref().map_or(0, |f| f.0) } else { r.body_file.as_ref().map_or(r.body.len() as u64, |f| std::fs::metadata(f).map_or(0, |m| m.len())) };
+            let had = if pass_body { body.len() as u64 + file.as_ref().map_or(0, |f| f.0) } else { r.body_file.as_ref().map_or(r.body.len() as u64, crate::vars::BodyFile::len) };
             (!chunked && (pass_body || !level.proxy_h2) && (framing(r) != Ok(Some(0)) || header(r, "content-length").is_some())).then(|| had + unread.as_ref().map_or(0, |u| u.left))
         }
     };
@@ -13044,7 +13048,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let (_, mut r) = request("POST / HTTP/1.0\nContent-Length: 3\n\n");
         let (mut s, mut buf) = (Spill::open(&r, &level, Some(3)), b"abc".to_vec());
         assert_eq!(s.write(&r, &level, &mut buf), Ok(true));
-        assert_eq!((buf.len(), s.done(&mut r), r.body_file), (0, Err(500), None));
+        assert_eq!((buf.len(), s.done(&mut r), r.body_file.is_none()), (0, Err(500), true));
     }
 
     #[test]
@@ -13081,12 +13085,12 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let level = Level { body_buffer: 4, body_temp_path: dir.clone(), ..Level::default() };
         let (_, mut r) = request("GET / HTTP/1.0\n\n");
         keep_body(&mut r, &level, b"abcde".to_vec(), false).unwrap();
-        let kept = r.body_file.unwrap();
+        let kept = r.body_file.unwrap().as_ref().to_path_buf();
         let (_, mut r) = request("POST / HTTP/1.0\nContent-Length: 3\n\n");
         let (mut s, mut buf) = (Spill::open(&r, &level, Some(3)), b"abc".to_vec());
         assert_eq!(s.write(&r, &level, &mut buf), Ok(true));
         s.done(&mut r).unwrap();
-        let spilled = r.body_file.unwrap();
+        let spilled = r.body_file.unwrap().as_ref().to_path_buf();
         assert_eq!((std::fs::read(&kept).unwrap(), std::fs::read(&spilled).unwrap()), (b"abcde".to_vec(), b"abc".to_vec()));
         assert!(!taken.contains(&kept) && !taken.contains(&spilled));
         for p in &taken { assert_eq!(std::fs::read(p).unwrap(), b"x"); }
