@@ -67,7 +67,7 @@ pub fn mail_server(host: &dyn Host, d: &Directive, l: &MailLevel, seen: &mut Vec
     if l.auth_http.is_none() { return Err(format!("no \"auth_http\" is defined for server in {}", d.at)) }
     let i = protocol as usize;
     let capabilities = l.capabilities[i].clone().unwrap_or_else(|| protocol.default_capabilities());
-    let name = l.server_name.clone().unwrap_or_else(|| host.hostname().unwrap_or_default().to_lowercase());
+    let name = l.server_name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| host.hostname().unwrap_or_default().to_lowercase());
     let auth = l.auth[i].unwrap_or_else(|| protocol.default_auth());
     let auth_http = l.auth_http.as_deref().and_then(crate::mail::AuthHttp::parse).filter(|_| !analysis).and_then(|(host_name, uri)| match crate::addr::Socket::unix(&host_name) {
         Some(addr) => Some(crate::mail::AuthHttp { addr, host: "localhost".into(), uri }),
