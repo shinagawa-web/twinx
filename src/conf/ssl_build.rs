@@ -1,5 +1,6 @@
 use super::*;
 use super::tls_load::*;
+use crate::tls::{Client, Passwords};
 
 pub(super) fn cert_cache_of([max, inactive, valid]: [u64; 3]) -> Arc<crate::tls::CertCache> {
     Arc::new(crate::tls::CertCache::new(max as usize, valid, inactive))
@@ -16,23 +17,24 @@ pub(super) fn server_conf_commands(directive: &str, commands: &[(String, String)
     Ok(done.files)
 }
 
-pub type ClientSlot = Arc<std::sync::OnceLock<Arc<rustls::ClientConfig>>>;
+pub type ClientSlot = Arc<std::sync::OnceLock<Client>>;
 
 pub(super) fn client_slots(count: usize) -> Vec<ClientSlot> {
     (0..count).map(|_| ClientSlot::default()).collect()
 }
 
-fn client(load: &ClientLoad) -> Result<Option<Arc<rustls::ClientConfig>>, String> {
-    match configured(load) {
+fn client(load: &ClientLoad, built: &mut Built) -> Result<Option<Client>, String> {
+    match configured(load, built) {
         Ok(tls) => Ok(Some(tls)),
         Err(e) if load.used => Err(e),
         Err(_) => Ok(None),
     }
 }
 
-fn configured(load: &ClientLoad) -> Result<Arc<rustls::ClientConfig>, String> {
+fn configured(load: &ClientLoad, built: &mut Built) -> Result<Client, String> {
     let (verify, trusted, crl, depth) = &load.verify;
-    let password = load.password.as_deref();
+    let passwords = built.passwords(load.password.as_deref())?;
+    let password = passwords.as_deref();
     let certificate = || match load.fixed.as_ref().filter(|_| *verify || !load.commands.is_empty()) {
         Some((cert, key)) => crate::tls::client((true, true, [true, true]), Some((cert.as_path(), key.as_path(), password)), None).map(drop),
         None => Ok(()),
@@ -40,7 +42,8 @@ fn configured(load: &ClientLoad) -> Result<Arc<rustls::ClientConfig>, String> {
     let (plan, verify) = planned(load, certificate, || verify.then(|| crate::tls::verify(trusted.as_deref(), crl.as_deref(), *depth as usize)).transpose())?;
     let cert = plan.files.as_ref().map(|(c, k)| (c.as_path(), k.as_path(), password));
     let commanded = crate::tls::Commanded { suites: plan.suites, groups: plan.groups, no_tickets: plan.no_tickets, ktls: plan.ktls };
-    crate::tls::client_suites((load.reuse, load.server_name, plan.protocols), commanded, cert, verify)
+    let config = crate::tls::client_suites((load.reuse, load.server_name, plan.protocols), commanded, cert, verify)?;
+    Ok((config, passwords))
 }
 
 pub(super) fn built_options(options: ServerOptions, zones: &super::plain_build::BuiltSessionZones) -> crate::tls::Options {
@@ -51,6 +54,7 @@ pub(super) fn built_options(options: ServerOptions, zones: &super::plain_build::
 
 fn commanded_server(load: ServerLoad, commands: &[(String, String)], strict: bool, dhparam: Option<PathBuf>, cache: Option<usize>, names: &crate::vars::Names, built: &mut Built) -> Result<Option<crate::tls::ServerTls>, String> {
     let ServerLoad { mut files, passwords, named, trust, options } = load;
+    let passwords = built.passwords(passwords.as_deref().filter(|_| !files.is_empty() || !commands.is_empty()))?;
     let mut options = built_options(options, &built.session_zones);
     let named = named.map(|prefix| (cache.and_then(|id| built.cert_caches.get(&id).cloned().flatten()), prefix));
     let plain = options.clone();
@@ -64,7 +68,7 @@ fn commanded_server(load: ServerLoad, commands: &[(String, String)], strict: boo
     let mut said = None;
     if later && !files.is_empty() && !variable(&files) {
         let first: Vec<(&Path, &Path)> = files.iter().map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
-        said = Some(crate::tls::server((&first, passwords.as_deref()), None, &trust, plain)?.warnings);
+        said = Some(crate::tls::server((&first, passwords.as_ref()), None, &trust, plain)?.warnings);
     }
     if let Some(file) = dhparam.as_ref().filter(|_| later) { crate::tls::dhparam(file)? }
     let first = said.is_some();
@@ -79,7 +83,7 @@ fn commanded_server(load: ServerLoad, commands: &[(String, String)], strict: boo
     let certless = files.is_empty() && strict;
     if certless { crate::tls::certless(&trust, &options)? }
     let tickets = if certless { crate::tls::ticket_keys(&options.ticket_keys) } else { Ok(()) };
-    let mut tls = (!files.is_empty()).then(|| crate::tls::server((&files, passwords.as_deref()), named, &trust, options)).transpose()?;
+    let mut tls = (!files.is_empty()).then(|| crate::tls::server((&files, passwords.as_ref()), named, &trust, options)).transpose()?;
     if let Some(file) = dhparam.filter(|_| !later) { crate::tls::dhparam(&file)? }
     if let Some(tls) = tls.as_mut().filter(|_| !first) { built.warnings.append(&mut tls.warnings) }
     tickets?;
@@ -88,6 +92,7 @@ fn commanded_server(load: ServerLoad, commands: &[(String, String)], strict: boo
 
 #[derive(Default)]
 pub(super) struct Built {
+    passwords: HashMap<PathBuf, Arc<Passwords>>,
     cert_caches: super::plain_build::BuiltCertCaches,
     quic_keys: super::quic_build::BuiltKeys,
     limit_zones: crate::limit::Zones,
@@ -125,6 +130,14 @@ impl Built {
 
     pub(super) fn with_session_zones(self, session_zones: super::plain_build::BuiltSessionZones) -> Built {
         Built { session_zones, ..self }
+    }
+
+    fn passwords(&mut self, path: Option<&Path>) -> Result<Option<Arc<Passwords>>, String> {
+        let Some(path) = path else { return Ok(None) };
+        if let Some(read) = self.passwords.get(path) { return Ok(Some(read.clone())) }
+        let read = Arc::new(Passwords::read(path)?);
+        self.passwords.insert(path.to_path_buf(), read.clone());
+        Ok(Some(read))
     }
 
     pub(super) fn with_clients(self, clients: Vec<ClientSlot>, stream_clients: Vec<ClientSlot>) -> Built {
@@ -220,7 +233,7 @@ fn loaded_alone(plain: Load, names: &crate::vars::Names, built_tls: &mut Built) 
         Load::Client { load, id, after } => {
             let built = match after.and_then(|a| built_tls.clients.get(a)).and_then(|a| a.get()) {
                 Some(config) => Some(config.clone()),
-                None => client(&load)?,
+                None => client(&load, built_tls)?,
             };
             if let Some((slot, config)) = built_tls.clients.get(id).zip(built) { let _ = slot.set(config); }
             Ok(())
@@ -229,6 +242,7 @@ fn loaded_alone(plain: Load, names: &crate::vars::Names, built_tls: &mut Built) 
         Load::Mail(l) => {
             let MailLoad { index, ciphers, commands, dhparam, alpn, server } = *l;
             let ServerLoad { mut files, passwords, trust, options, .. } = server;
+            let passwords = built_tls.passwords(passwords.as_deref())?;
             let mut options = built_options(options, &built_tls.session_zones);
             if let Some((list, at)) = ciphers {
                 crate::tls_names::server_ciphers(&list, options.protocols).map_err(|e| if e.ends_with("is not implemented by twinx") { format!("{e} in {at}") } else { e })?;
@@ -240,14 +254,14 @@ fn loaded_alone(plain: Load, names: &crate::vars::Names, built_tls: &mut Built) 
             let later = !extra.as_ref().is_ok_and(|e| e[0].is_empty());
             if later {
                 let first: Vec<(&Path, &Path)> = files.iter().map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
-                crate::tls::server((&first, passwords.as_deref()), None, &trust, plain)?;
+                crate::tls::server((&first, passwords.as_ref()), None, &trust, plain)?;
                 if let Some(file) = &dhparam { crate::tls::dhparam(file)? }
             }
             let extra = extra?;
             crate::tls::conf_command_files(&extra)?;
             files.extend(extra[0].iter().cloned().zip(extra[1].iter().cloned()));
             let files: Vec<(&Path, &Path)> = files.iter().map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
-            let tls = crate::tls::server((&files, passwords.as_deref()), None, &trust, options)?.with_alpn(alpn);
+            let tls = crate::tls::server((&files, passwords.as_ref()), None, &trust, options)?.with_alpn(alpn);
             if let Some(file) = dhparam.filter(|_| !later) { crate::tls::dhparam(&file)? }
             built_tls.mail.push((index, Arc::new(tls)));
             Ok(())
@@ -262,10 +276,9 @@ fn loaded_alone(plain: Load, names: &crate::vars::Names, built_tls: &mut Built) 
             Ok(())
         }
         Load::StreamClient { load, id } => {
-            let slot = built_tls.stream_clients.get(id);
-            if slot.is_some_and(|s| s.get().is_some()) { return Ok(()) }
-            let config = configured(&(*load).into())?;
-            if let Some(slot) = slot { let _ = slot.set(config); }
+            if built_tls.stream_clients.get(id).is_some_and(|s| s.get().is_some()) { return Ok(()) }
+            let config = configured(&(*load).into(), built_tls)?;
+            if let Some(slot) = built_tls.stream_clients.get(id) { let _ = slot.set(config); }
             Ok(())
         }
     }

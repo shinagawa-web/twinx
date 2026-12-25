@@ -403,7 +403,7 @@ pub struct Server {
     pub next_upstream: bool,
     pub next_upstream_tries: usize,
     pub next_upstream_timeout: Duration,
-    pub proxy_ssl: Option<Arc<std::sync::OnceLock<Arc<rustls::ClientConfig>>>>,
+    pub proxy_ssl: Option<Arc<std::sync::OnceLock<crate::tls::Client>>>,
     pub proxy_ssl_reuse: bool,
     pub proxy_ssl_files: (Option<Vec<Piece>>, Option<Vec<Piece>>, Option<std::path::PathBuf>),
     pub proxy_ssl_vars: Option<(Vec<Piece>, Vec<Piece>, std::path::PathBuf)>,
@@ -1150,15 +1150,15 @@ enum Unsecured {
 }
 
 async fn secure(server: &Server, session: &Session<'_>, up: Up) -> Result<Up, Unsecured> {
-    let (mut s, base) = match (up, server.proxy_ssl.as_ref().and_then(|s| s.get())) {
-        (Up::Tcp(s), Some(base)) => (s, base),
+    let (mut s, (base, passwords)) = match (up, server.proxy_ssl.as_ref().and_then(|s| s.get())) {
+        (Up::Tcp(s), Some((base, passwords))) => (s, (base, passwords)),
         (up, _) => return Ok(up),
     };
     if server.proxy_protocol && s.write_all(&crate::proxy_protocol::header(session.remote, session.local)).await.is_err() { return Err(Unsecured::End) }
     let now = crate::vars::Now::default();
     let names = server.proxy_ssl_vars.as_ref().map(|(c, k, prefix)| (crate::vars::text(&session.eval(c, &now)), crate::vars::text(&session.eval(k, &now)), prefix));
     let tls = match names.filter(|(c, ..)| !c.is_empty()) {
-        Some((c, k, prefix)) => match crate::tls::client_cert(base, (&crate::tls::certificate_path(prefix, &c), &crate::tls::key_path(prefix, &k), server.proxy_ssl_files.2.as_deref()), server.proxy_ssl_cache.as_deref()) {
+        Some((c, k, prefix)) => match crate::tls::client_cert(base, (&crate::tls::certificate_path(prefix, &c), &crate::tls::key_path(prefix, &k), passwords.as_deref()), server.proxy_ssl_cache.as_deref()) {
             Ok(tls) => tls,
             Err(e) => { session.error(&server.error_log, ERROR, &e, true); session.status.set(500); return Err(Unsecured::End) }
         },
@@ -2100,7 +2100,7 @@ mod tests {
             let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let (pass, local) = (backend.local_addr().unwrap(), front.local_addr().unwrap());
-            let proxy_ssl = Some(Arc::new(std::sync::OnceLock::from(crate::tls::client((true, false, [true, true]), None, None).unwrap())));
+            let proxy_ssl = Some(Arc::new(std::sync::OnceLock::from((crate::tls::client((true, false, [true, true]), None, None).unwrap(), None))));
             let server = Arc::new(Server { listen: vec![local], pass: Some(pass), proxy_protocol: true, proxy_ssl, ..Server::default() });
             let mut client = TcpStream::connect(local).await.unwrap();
             let (accepted, peer) = front.accept().await.unwrap();

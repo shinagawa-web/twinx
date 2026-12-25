@@ -651,7 +651,7 @@ fn stream_client_tls_loads_name_the_slot_they_fill() {
 #[test]
 fn stream_servers_share_the_client_tls_they_inherit() {
     let config = build_text(STREAM_CLIENTS).unwrap();
-    let client = |i: usize| config.stream[i].proxy_ssl.as_ref().map(|s| s.get().unwrap());
+    let client = |i: usize| config.stream[i].proxy_ssl.as_ref().map(|s| &s.get().unwrap().0);
     assert!(Arc::ptr_eq(client(0).unwrap(), client(1).unwrap()) && !Arc::ptr_eq(client(0).unwrap(), client(2).unwrap()));
     assert!(client(2).unwrap().enable_sni && !client(0).unwrap().enable_sni && client(3).is_none());
     let config = analyzed(STREAM_CLIENTS).0.unwrap();
