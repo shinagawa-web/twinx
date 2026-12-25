@@ -46,6 +46,7 @@ pub struct Shared {
     pub steps: twinx_engine::backtrack::Steps,
     pub internal: Cell<bool>,
     pub body_read: Cell<bool>,
+    pub preread: Cell<u64>,
     pub timedout: Cell<bool>,
     pub reset_timedout: Cell<bool>,
     pub counted: Lent<Counted>,
@@ -132,11 +133,11 @@ impl Shared {
         let Shared {
             number, unread, finished, limit_rate, vars, geo, unparsed, trailers, cache_status, updater, updated, subrequest, depth, background, mirrors, config, err_status, files, id, fd, completion, gzip,
             nodelay, rewritten, prefix_lost, unlocated, steps, internal, body_read, timedout, reset_timedout, counted, accessed, limited, realip, client, held, referers, browser, secure_link,
-            secure_link_expires, slice_range, userid, userid_ctx, uninitialized, warned, errors, evaluating, cycled, cycle_values, tables, sent,
+            secure_link_expires, slice_range, userid, userid_ctx, uninitialized, warned, errors, evaluating, cycled, cycle_values, tables, sent, preread,
         } = self;
         (*number, *limit_rate, *steps, *fd) = Default::default();
         (*updater, *updated, *subrequest, *depth) = (false, None, false, 0);
-        (err_status.set(0), evaluating.set(0), sent.set(0));
+        (err_status.set(0), evaluating.set(0), sent.set(0), preread.set(0));
         for flag in [nodelay, rewritten, prefix_lost, unlocated, internal, body_read, timedout, reset_timedout, accessed, cycled] { flag.set(false); }
         vars.get_mut().forget();
         (forget(geo), forget(trailers), forget(mirrors), forget(warned), forget(cycle_values));
