@@ -1138,6 +1138,7 @@ impl Connection {
             body.drain(..std::mem::take(&mut s.sent));
             body.extend_from_slice(&part.data);
         }
+        if part.ended == Some(Ended::Cut) && s.sent == body.len() { return self.rst(sid, INTERNAL_ERROR) }
         (s.end, s.more) = (part.ended, part.more);
     }
 
@@ -3457,6 +3458,27 @@ mod tests {
         assert_eq!((kinds(&std::mem::take(&mut c.out)), c.streams.len()), (vec![(HEADERS, END_HEADERS)], 1));
         c.answer(1, Part { hints: vec![header_block(103, &[], false)], head: Some((header_block(200, &[], false), false)), data: Vec::new(), ended: Some(Ended::Whole(Vec::new())), more: false });
         assert_eq!(kinds(&c.out), [(HEADERS, END_HEADERS), (HEADERS, END_HEADERS | END_STREAM)]);
+    }
+
+    #[test]
+    fn a_cut_answer_is_reset_before_a_later_head() {
+        let part = |head: bool, data: &[u8], ended| Part { hints: Vec::new(), head: head.then(|| (header_block(200, &[], false), true)), data: data.to_vec(), ended, more: false };
+        let sent = |c: &mut Connection| { c.send_data(); frames_in(&std::mem::take(&mut c.out)).iter().map(|f| (f.0, f.2)).collect::<Vec<_>>() };
+        let start = || {
+            let mut c = connection();
+            for sid in [1, 3] { c.streams.insert(sid, Open { send: 100, chunk: 16384, ..Open::default() }); }
+            c.hold((1, 0, Told::Answer(part(true, b"", None))));
+            assert_eq!(sent(&mut c), [(HEADERS, 1)]);
+            c
+        };
+        let mut c = start();
+        c.hold((1, 0, Told::Answer(part(false, b"", Some(Ended::Cut)))));
+        c.hold((3, 0, Told::Answer(part(true, b"", None))));
+        assert_eq!(sent(&mut c), [(RST_STREAM, 1), (HEADERS, 3)]);
+        let mut c = start();
+        c.hold((1, 0, Told::Answer(part(false, b"ab", Some(Ended::Cut)))));
+        c.hold((3, 0, Told::Answer(part(true, b"", None))));
+        assert_eq!(sent(&mut c), [(HEADERS, 3), (DATA, 1), (RST_STREAM, 1)]);
     }
 
     #[test]
