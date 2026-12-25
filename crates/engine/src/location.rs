@@ -68,6 +68,7 @@ pub fn error_page(names: &Names, args: &[String]) -> Result<ErrorPage, String> {
     let (url, rest) = args.split_last().unwrap();
     let (status, codes) = match rest.split_last() {
         Some((last, codes)) if last.starts_with('=') => {
+            if codes.is_empty() { return Err(format!("invalid value \"{last}\"")); }
             let status = if last.len() == 1 { 0 } else { last[1..].parse::<u16>().map_err(|_| format!("invalid value \"{last}\""))? };
             (Some(status), codes)
         }
