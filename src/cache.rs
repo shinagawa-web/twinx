@@ -1722,11 +1722,13 @@ mod tests {
     #[test]
     fn manager_removes_inactive() {
         let (z, dir) = zone("inactive", 1 << 20, (u64::MAX, 0), Manager::default());
-        store(&z, "old");
-        store(&z, "new");
-        z.with("old", |t, i| t.slots[i].accessed -= 600);
-        z.with("new", |t, i| t.slots[i].accessed -= 595);
-        assert_eq!(z.manage(), Duration::from_secs(5));
+        crate::clock::Held::now().during(|| {
+            store(&z, "old");
+            store(&z, "new");
+            z.with("old", |t, i| t.slots[i].accessed -= 600);
+            z.with("new", |t, i| t.slots[i].accessed -= 595);
+            assert_eq!(z.manage(), Duration::from_secs(5));
+        });
         assert_eq!(files(&dir), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
