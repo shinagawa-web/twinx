@@ -34,9 +34,13 @@ pub fn takes_variables(module: PassModule, a: &str) -> bool {
     module != PassModule::Memcached && a.contains('$')
 }
 
+pub fn strip_scheme<'a>(url: &'a str, scheme: &str) -> Option<&'a str> {
+    url.get(..scheme.len()).filter(|s| s.eq_ignore_ascii_case(scheme)).map(|s| &url[s.len()..])
+}
+
 pub fn address(module: PassModule, a: &str) -> &str {
     let schemes: &[&str] = match module { PassModule::Proxy => &["http://", "https://"], PassModule::Grpc => &["grpc://", "grpcs://"], PassModule::Uwsgi => &["uwsgi://", "suwsgi://"], _ => &[] };
-    schemes.iter().find_map(|s| a.strip_prefix(s)).unwrap_or(a)
+    schemes.iter().find_map(|s| strip_scheme(a, s)).unwrap_or(a)
 }
 
 pub fn address_error(rest: &str, uri_part: bool) -> Option<String> {
@@ -72,7 +76,7 @@ impl Builder<'_> {
             let (host, written) = host_and_port(rest);
             let host = host.to_ascii_lowercase();
             if self.upstream_names.contains_key(&host) { continue }
-            let port = written.or(match module { PassModule::Proxy if d.args[0].starts_with("https://") => Some(443), PassModule::Proxy => Some(80), _ => None });
+            let port = written.or(match module { PassModule::Proxy if strip_scheme(&d.args[0], "https://").is_some() => Some(443), PassModule::Proxy => Some(80), _ => None });
             let earlier = implicit.iter().find(|(h, p)| *h == host && (p.is_none() || port.is_none() || *p == port)).map(|(_, p)| *p);
             if earlier.is_none() { implicit.push((host, port)) }
             let reached = earlier.unwrap_or(port);

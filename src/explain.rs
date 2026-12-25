@@ -570,7 +570,7 @@ fn backend_line(p: Pass<'_>, w: &Written, level: &ReadLevel, r: &crate::vars::Re
     if let Err(e) = crate::http::upstream_uri(p, r, "") { return format!("{name} {} status=500 {e}", w.at) }
     let address = url.render(r, &Sent::default());
     if level.grpc { return format!("{name} {} {address}", w.at) }
-    let scheme = ["uwsgi://", "suwsgi://"].into_iter().find(|s| level.uwsgi && w.value.starts_with(s)).unwrap_or_default();
+    let scheme = ["uwsgi://", "suwsgi://"].into_iter().filter(|_| level.uwsgi).find_map(|s| w.value.get(..s.len()).filter(|v| v.eq_ignore_ascii_case(s))).unwrap_or_default();
     let address = address.strip_prefix("http://").or_else(|| address.strip_prefix("https://")).unwrap_or(&address);
     format!("{name} {} {scheme}{address}", w.at)
 }

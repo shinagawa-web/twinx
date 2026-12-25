@@ -9,6 +9,7 @@ pub(super) use crate::upstream::Upstream;
 #[derive(Debug, Clone)]
 pub struct Proxy {
     pub host: String,
+    pub scheme: String,
     pub ssl: bool,
     pub upstream: Arc<Upstream>,
     pub uri: Option<String>,
@@ -16,6 +17,12 @@ pub struct Proxy {
     pub grpc: bool,
     pub groups: Arc<HashMap<String, Arc<Upstream>>>,
     pub implicit: Implicit,
+}
+
+impl Proxy {
+    pub fn scheme(&self) -> &str {
+        match (self.scheme.as_str(), self.ssl) { ("", true) => "https", ("", false) => "http", (written, _) => written }
+    }
 }
 
 pub type Implicit = Arc<Mutex<HashMap<String, Arc<Upstream>>>>;
@@ -41,7 +48,7 @@ pub(super) fn build_passes(passes: HashMap<usize, PlainPass>, groups: &HashMap<S
         };
         let upstream = upstream.unwrap_or_else(|| Arc::new(Upstream::new(Vec::new())));
         let (groups, implicit) = if p.group == PassGroup::Variable { (Arc::clone(&every), implicit.clone()) } else { Default::default() };
-        (id, Arc::new(Proxy { host: p.host, ssl: p.ssl, upstream, uri: p.uri, url: p.url, grpc: p.grpc, groups, implicit }))
+        (id, Arc::new(Proxy { host: p.host, scheme: p.scheme, ssl: p.ssl, upstream, uri: p.uri, url: p.url, grpc: p.grpc, groups, implicit }))
     }).collect()
 }
 

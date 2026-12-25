@@ -1419,13 +1419,13 @@ impl Builder<'_> {
 
     fn default_redirect(&self, p: &PassFacts) -> Option<CookieRewrite> {
         let text = |s: String| Template::new(vec![Part::Text(s)]);
-        let url = format!("{}://{}{}", if p.ssl { "https" } else { "http" }, p.host, p.uri.as_deref().unwrap_or("/"));
+        let url = format!("{}://{}{}", p.scheme, p.host, p.uri.as_deref().unwrap_or("/"));
         let replacement = if p.uri.is_some() { self.location.clone() } else { "/".to_string() };
         (!p.variable).then(|| CookieRewrite { pattern: CookiePattern::Text(text(url)), replacement: text(replacement) })
     }
 
     fn pass(&self, module: PassModule, a: &str) -> Result<PlainPass, String> {
-        let wrapped = |plain: &str, secure: &str| match (a.strip_prefix(plain), a.strip_prefix(secure)) { (Some(r), _) => format!("http://{r}"), (_, Some(r)) => format!("https://{r}"), _ => format!("http://{a}") };
+        let wrapped = |plain: &str, secure: &str| match (pass_ports::strip_scheme(a, plain), pass_ports::strip_scheme(a, secure)) { (Some(r), _) => format!("http://{r}"), (_, Some(r)) => format!("https://{r}"), _ => format!("http://{a}") };
         if module != PassModule::Proxy && !pass_ports::takes_variables(module, a) && let Some(e) = pass_ports::address_error(pass_ports::address(module, a), false) { return Err(e) }
         let url = match module {
             PassModule::Proxy => return self.proxy(a),
@@ -1453,7 +1453,7 @@ impl Builder<'_> {
         let rest = pass_ports::address(module, a);
         match self.pass_ports.of(d) {
             Some(Some(port)) => Ok(PlainPass { host: rest.to_string(), ..self.pass(module, &format!("{a}:{port}"))? }),
-            Some(None) if self.pass_ports.missing.is_some() => Ok(PlainPass { host: rest.to_string(), ssl: false, uri: None, url: None, grpc: false, group: PassGroup::Variable }),
+            Some(None) if self.pass_ports.missing.is_some() => Ok(PlainPass { host: rest.to_string(), scheme: String::new(), ssl: false, uri: None, url: None, grpc: false, group: PassGroup::Variable }),
             _ => self.pass(module, a),
         }
     }
@@ -1466,16 +1466,17 @@ impl Builder<'_> {
     fn proxy(&self, url: &str) -> Result<PlainPass, String> {
         let template = self.template(url)?;
         if template.0.iter().any(|p| matches!(p, Part::Var(_))) {
-            return Ok(PlainPass { host: String::new(), ssl: false, uri: None, url: Some(template), grpc: false, group: PassGroup::Variable });
+            return Ok(PlainPass { host: String::new(), scheme: String::new(), ssl: false, uri: None, url: Some(template), grpc: false, group: PassGroup::Variable });
         }
         self.fixed_proxy(url)
     }
 
     fn fixed_proxy(&self, url: &str) -> Result<PlainPass, String> {
-        let (rest, ssl) = url.strip_prefix("http://").map(|r| (r, false)).or_else(|| Some((url.strip_prefix("https://")?, true))).ok_or("invalid URL prefix")?;
+        let (rest, ssl) = pass_ports::strip_scheme(url, "http://").map(|r| (r, false)).or_else(|| Some((pass_ports::strip_scheme(url, "https://")?, true))).ok_or("invalid URL prefix")?;
+        let scheme = url[..if ssl { 5 } else { 4 }].to_string();
         if let Some(e) = pass_ports::address_error(rest, true) { return Err(e) }
         if let Some((path, uri)) = unix_url(rest) {
-            return Ok(PlainPass { host: "localhost".into(), ssl, uri, url: None, grpc: false, group: PassGroup::Unix(Addr::Unix(crate::try_files::os_path(path).into())) });
+            return Ok(PlainPass { host: "localhost".into(), scheme, ssl, uri, url: None, grpc: false, group: PassGroup::Unix(Addr::Unix(crate::try_files::os_path(path).into())) });
         }
         let (host, uri) = rest.find('/').map_or((rest, None), |i| (&rest[..i], Some(rest[i..].to_string())));
         let implicit = || {
@@ -1493,7 +1494,7 @@ impl Builder<'_> {
         };
         let group = self.group(host)?.map(PassGroup::Named).map_or_else(implicit, Ok);
         let group = group.map_err(|_| format!("host not found in upstream \"{}\"", host_port(host, 80).map_or(host, |(name, _)| name)))?;
-        Ok(PlainPass { host: host.to_string(), ssl, uri, url: None, grpc: false, group })
+        Ok(PlainPass { host: host.to_string(), scheme, ssl, uri, url: None, grpc: false, group })
     }
 
     fn format_later(&self, name: &str) -> bool {

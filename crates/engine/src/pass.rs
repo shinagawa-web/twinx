@@ -5,6 +5,7 @@ use crate::vars::{Names, Template};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PassFacts {
+    pub scheme: String,
     pub ssl: bool,
     pub host: String,
     pub uri: Option<String>,
@@ -14,6 +15,7 @@ pub struct PassFacts {
 #[derive(Debug, Clone)]
 pub struct PlainPass {
     pub host: String,
+    pub scheme: String,
     pub ssl: bool,
     pub uri: Option<String>,
     pub url: Option<Template>,
@@ -26,7 +28,7 @@ pub enum PassGroup { Named(String), Implicit(String), Unix(Addr), Variable }
 
 impl PassFacts {
     pub fn of(p: &PlainPass) -> PassFacts {
-        PassFacts { ssl: p.ssl, host: p.host.clone(), uri: p.uri.clone(), variable: p.url.is_some() }
+        PassFacts { scheme: p.scheme.clone(), ssl: p.ssl, host: p.host.clone(), uri: p.uri.clone(), variable: p.url.is_some() }
     }
 }
 
