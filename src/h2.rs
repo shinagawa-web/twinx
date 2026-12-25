@@ -1225,7 +1225,7 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
     frame(&mut c.out, SETTINGS, 0, 0, &[&[0, 3][..], &(concurrent as u32).to_be_bytes(), &[0, 4], &(c.preread as u32).to_be_bytes(), &[0, 5, 0, 0xff, 0xff, 0xff]].concat());
     frame(&mut c.out, WINDOW_UPDATE, 0, 0, &((MAX_WINDOW - 65535) as u32).to_be_bytes());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let (mut preface, mut failed, mut partial, mut reads) = (false, None, None::<(u32, Instant)>, true);
+    let (mut preface, mut failed, mut partial, mut reads, mut idle) = (false, None, None::<(u32, Instant)>, true, None::<(u64, Instant)>);
     if let Some(tcp) = stream.tcp().filter(|_| level.tcp_nodelay && !crate::http::nodelay_settled(&config, addrs.0, addrs.3.is_some())) { let _ = tcp.set_nodelay(true); }
     loop {
         if crate::http::shutting() && !c.goaway { c.goaway(); }
@@ -1286,6 +1286,8 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
         recycle(out);
         c.written();
         if c.goaway && c.streams.is_empty() { return crate::http::close(&mut stream, lingers).await }
+        let unasked = c.streams.is_empty() && if c.requests == 0 { c.block.is_none() } else { partial.is_none() || c.block.as_ref().is_some_and(|b| b.3) };
+        idle = unasked.then(|| idle.filter(|i| i.0 == c.requests).unwrap_or_else(|| (c.requests, Instant::now())));
         tokio::select! {
             n = lend(&mut stream, &mut buf, usize::MAX), if failed.is_none() && !c.paused => match n { Ok(n) if n > 0 => { c.received += n as u64; reads = true; } _ => return },
             Some(told) = rx.recv() => {
@@ -1295,7 +1297,7 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
             }
             () = crate::http::SHUTDOWN.notified() => {}
             () = tokio::time::sleep_until(wake.unwrap_or(c.started).into()), if wake.is_some() => c.expire(partial.take().filter(|p| p.1.elapsed() >= header_timeout).map(|p| p.0)),
-            () = tokio::time::sleep(if c.requests == 0 { HEADER_TIMEOUT.saturating_sub(c.started.elapsed()) } else { c.keepalive.1 }), if c.streams.is_empty() && c.block.is_none() && !c.keepalive.1.is_zero() => c.goaway(),
+            () = tokio::time::sleep(if c.requests == 0 { HEADER_TIMEOUT.saturating_sub(c.started.elapsed()) } else { c.keepalive.1.saturating_sub(idle.map_or(Duration::ZERO, |i| i.1.elapsed())) }), if idle.is_some() && !c.keepalive.1.is_zero() => c.goaway(),
         }
     }
 }
