@@ -46,6 +46,7 @@ pub struct Shared {
     pub steps: twinx_engine::backtrack::Steps,
     pub internal: Cell<bool>,
     pub body_read: Cell<bool>,
+    pub gathered: RefCell<Vec<(u64, u64)>>,
     pub timedout: Cell<bool>,
     pub reset_timedout: Cell<bool>,
     pub counted: Lent<Counted>,
@@ -132,14 +133,14 @@ impl Shared {
         let Shared {
             number, unread, finished, limit_rate, vars, geo, unparsed, trailers, cache_status, updater, updated, subrequest, depth, background, mirrors, config, err_status, files, id, fd, completion, gzip,
             nodelay, rewritten, prefix_lost, unlocated, steps, internal, body_read, timedout, reset_timedout, counted, accessed, limited, realip, client, held, referers, browser, secure_link,
-            secure_link_expires, slice_range, userid, userid_ctx, uninitialized, warned, errors, evaluating, cycled, cycle_values, tables, sent,
+            secure_link_expires, slice_range, userid, userid_ctx, uninitialized, warned, errors, evaluating, cycled, cycle_values, tables, sent, gathered,
         } = self;
         (*number, *limit_rate, *steps, *fd) = Default::default();
         (*updater, *updated, *subrequest, *depth) = (false, None, false, 0);
         (err_status.set(0), evaluating.set(0), sent.set(0));
         for flag in [nodelay, rewritten, prefix_lost, unlocated, internal, body_read, timedout, reset_timedout, accessed, cycled] { flag.set(false); }
         vars.get_mut().forget();
-        (forget(geo), forget(trailers), forget(mirrors), forget(warned), forget(cycle_values));
+        (forget(geo), forget(trailers), forget(mirrors), forget(warned), forget(cycle_values), forget(gathered));
         (*unread.get_mut(), *finished.get_mut(), *cache_status.get_mut(), *background.get_mut(), *files.get_mut(), *gzip.get_mut()) = Default::default();
         (*limited.get_mut(), *secure_link_expires.get_mut(), *slice_range.get_mut(), *userid_ctx.get_mut()) = Default::default();
         (*config, *unparsed, *completion, *realip, *client) = Default::default();
