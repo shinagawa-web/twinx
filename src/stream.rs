@@ -23,7 +23,18 @@ pub enum Stream {
 }
 
 #[derive(Debug)]
-pub enum Pipe { Duplex(tokio::io::DuplexStream, Option<tokio::sync::oneshot::Sender<()>>), Answer(Box<Answer>) }
+pub enum Pipe { Duplex(tokio::io::DuplexStream, Option<Asking>), Answer(Box<Answer>), Reading(Reading) }
+
+type Asking = tokio::sync::oneshot::Sender<()>;
+
+#[derive(Debug)]
+pub struct Reading { from: tokio::io::ReadHalf<tokio::io::DuplexStream>, pump: Option<tokio::task::JoinHandle<()>> }
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        if let Some(pump) = &self.pump { pump.abort(); }
+    }
+}
 
 #[derive(Debug)]
 pub struct Answer { to: Held, handing: Option<Handing>, asked: Asked, sending: Option<Arc<OnceLock<crate::http::Answering>>> }
@@ -92,6 +103,10 @@ impl Parts {
         if let Some(feeder) = feeder { feeder.wake(); }
         Poll::Ready(Ok(()))
     }
+}
+
+impl AsyncRead for Parts {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context, buf: &mut ReadBuf) -> Poll<std::io::Result<()>> { Parts::poll_read(self.get_mut(), cx, buf) }
 }
 
 impl Drop for Parts {
@@ -238,6 +253,7 @@ impl AsyncRead for Pipe {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context, buf: &mut ReadBuf) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
             Pipe::Duplex(end, _) => Pin::new(end).poll_read(cx, buf),
+            Pipe::Reading(half) => Pin::new(&mut half.from).poll_read(cx, buf),
             Pipe::Answer(answer) => match &mut answer.asked { Asked::Nothing => Poll::Ready(Ok(())), Asked::Parts(parts) => parts.poll_read(cx, buf) },
         }
     }
@@ -249,7 +265,7 @@ impl AsyncWrite for Pipe {
     }
 
     fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context, bufs: &[IoSlice]) -> Poll<std::io::Result<usize>> {
-        match self.get_mut() { Pipe::Duplex(end, _) => Pin::new(end).poll_write_vectored(cx, bufs), Pipe::Answer(answer) => answer.poll_write(cx, bufs) }
+        match self.get_mut() { Pipe::Duplex(end, _) => Pin::new(end).poll_write_vectored(cx, bufs), Pipe::Answer(answer) => answer.poll_write(cx, bufs), Pipe::Reading(_) => Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into())) }
     }
 
     fn is_write_vectored(&self) -> bool { true }
@@ -257,11 +273,32 @@ impl AsyncWrite for Pipe {
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context) -> Poll<std::io::Result<()>> { Poll::Ready(Ok(())) }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context) -> Poll<std::io::Result<()>> {
-        match self.get_mut() { Pipe::Duplex(end, _) => Pin::new(end).poll_shutdown(cx), Pipe::Answer(answer) => { answer.to.end(); Poll::Ready(Ok(())) } }
+        match self.get_mut() { Pipe::Duplex(end, _) => Pin::new(end).poll_shutdown(cx), Pipe::Answer(answer) => { answer.to.end(); Poll::Ready(Ok(())) } Pipe::Reading(_) => Poll::Ready(Ok(())) }
     }
 }
 
 impl Stream {
+    pub fn take_parts(&mut self) -> Option<Parts> {
+        let Stream::Pipe(Pipe::Answer(a)) = self else { return None };
+        match std::mem::replace(&mut a.asked, Asked::Nothing) { Asked::Parts(parts) => Some(parts), Asked::Nothing => None }
+    }
+
+    pub fn put_parts(&mut self, parts: Parts) {
+        if let Stream::Pipe(Pipe::Answer(a)) = self { a.asked = Asked::Parts(parts); }
+    }
+
+    pub fn split_off(&mut self) -> Option<(tokio::io::WriteHalf<tokio::io::DuplexStream>, Option<Asking>)> {
+        let Stream::Pipe(pipe @ Pipe::Duplex(..)) = self else { return None };
+        let Pipe::Duplex(end, asking) = std::mem::replace(pipe, tokio::io::duplex(1).0.into()) else { return None };
+        let (from, to) = tokio::io::split(end);
+        *pipe = Pipe::Reading(Reading { from, pump: None });
+        Some((to, asking))
+    }
+
+    pub fn pumped(&mut self, pump: tokio::task::JoinHandle<()>) {
+        if let Stream::Pipe(Pipe::Reading(half)) = self { half.pump = Some(pump); }
+    }
+
     pub fn handing(&mut self) -> Option<&mut Option<Handing>> {
         match self { Stream::Pipe(Pipe::Answer(a)) => Some(&mut a.handing).filter(|h| h.is_some()), _ => None }
     }
@@ -580,7 +617,7 @@ pub async fn closed(tcp: &TcpStream) {
 pub async fn gone(client: &Stream) {
     match client {
         Stream::Pipe(Pipe::Answer(answer)) => answer.to.gone().await,
-        Stream::Pipe(Pipe::Duplex(..)) => std::future::pending().await,
+        Stream::Pipe(Pipe::Duplex(..) | Pipe::Reading(_)) => std::future::pending().await,
         _ => if let Some(tcp) = client.tcp() { closed(tcp).await },
     }
 }

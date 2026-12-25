@@ -2043,7 +2043,10 @@ fn note(resp: &mut Response, rest: &mut Rest, read: usize) {
     if rest.store.is_none() && let Some(Conn { stream: Stream::Fastcgi(stdout), .. }) = &mut rest.conn { stdout.settle(); }
     let (start, before, after) = rest.raw.as_ref().map_or((rest.started, rest.end as u64, read as u64), |raw| (raw.start, raw.before, raw.came.load(Ordering::Relaxed)));
     if let Some(t) = resp.upstream_time.as_mut().and_then(|t| t.last_mut()) { t[2] = Some(crate::clock::since(start).as_millis()); }
-    if let Some(b) = resp.upstream_bytes.as_mut().and_then(|b| b.last_mut()) { (b[0], b[1]) = (after, before + after); }
+    if let Some(b) = resp.upstream_bytes.as_mut().and_then(|b| b.last_mut()) {
+        (b[0], b[1]) = (after, before + after);
+        b[2] += rest.slot.as_ref().map_or(0, |slot| std::mem::take(&mut slot.lock().unwrap().passed));
+    }
 }
 
 impl Rest {
@@ -6644,12 +6647,9 @@ fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std::fs::
         if conn.slot.is_some() {
             bytes[2] += handed.map_or(0, |h| h.1 as u64) + send_with(s, req, file, send).await?;
             if let Some(u) = unread {
-                bytes[2] += Box::pin(pass_body_while(u, client.as_deref_mut().ok_or(Other(String::new()))?, max, (s, send), ended, conn.slot.as_ref(), async |c: &Stream| {
-                    let stuck = conn.slot.as_ref().map(|slot| slot.lock().unwrap().stuck.clone()).unwrap_or_default();
-                    tokio::select! { () = crate::stream::gone(c), if watch => true, () = stuck.notified() => false }
-                })).await?;
-                cut = u.cut;
+                cut = Box::pin(pass_body_over_h2(u, client.as_deref_mut().ok_or(Other(String::new()))?, max, (s, send), ended, conn.slot.as_ref(), (level.grpc, watch))).await?;
             }
+            bytes[2] += conn.slot.as_ref().map_or(0, |slot| std::mem::take(&mut slot.lock().unwrap().passed));
         } else {
             let alone = unread.is_none() && file.is_none_or(|f| f.1 == 0);
             let went = if alone { send_at_once(s, req).await? } else { Some(0) };
@@ -7097,6 +7097,57 @@ async fn pass_body<C: AsyncRead + Unpin, W: AsyncWrite + Unpin>(u: &mut Unread, 
     pass_body_while(u, client, max, to, ended, None, async |_: &C| std::future::pending().await).await
 }
 
+async fn pass_body_over_h2(u: &mut Unread, client: &mut Stream, max: u64, (s, send): (&mut Stream, Option<Duration>), ended: Option<Arc<tokio::sync::Notify>>, slot: Option<&crate::h2::Slot>, (beside, watch): (bool, bool)) -> Result<bool, NoAnswer> {
+    if let Some(parts) = if beside { client.take_parts() } else { None } {
+        return pass_beside(u, (parts, client), max, (s, send), ended, slot, watch).await
+    }
+    pass_body_while(u, client, max, (s, send), ended, slot, async |c: &Stream| {
+        let stuck = slot.map(|slot| slot.lock().unwrap().stuck.clone()).unwrap_or_default();
+        tokio::select! { () = crate::stream::gone(c), if watch => true, () = stuck.notified() => false }
+    }).await?;
+    Ok(u.cut)
+}
+
+async fn pass_beside(u: &mut Unread, (mut parts, client): (crate::stream::Parts, &mut Stream), max: u64, (s, send): (&mut Stream, Option<Duration>), ended: Option<Arc<tokio::sync::Notify>>, slot: Option<&crate::h2::Slot>, watch: bool) -> Result<bool, NoAnswer> {
+    let (Some(slot), Some((mut to, asking))) = (slot.cloned(), s.split_off()) else { return Err(NoAnswer::Other(String::new())) };
+    let (headed, failing) = (slot.lock().unwrap().headed.clone(), slot.clone());
+    let mut own = std::mem::replace(u, Unread { left: 0, chunked: None, rest: Vec::new(), cut: true, wait: None, expired: None });
+    let mut pump = Box::pin(async move {
+        let sent = pass_body_while(&mut own, &mut parts, max, (&mut to, send), ended, Some(&slot), async |_: &crate::stream::Parts| std::future::pending().await).await;
+        (sent, own, parts, to, asking)
+    });
+    let done = tokio::select! {
+        biased;
+        done = &mut pump => Some(done),
+        () = headed.notified() => None,
+        () = crate::stream::gone(client), if watch => return Err(NoAnswer::Client(LEFT)),
+    };
+    if let Some((sent, own, parts, to, asking)) = done {
+        *u = own;
+        client.put_parts(parts);
+        s.pumped(crate::clock::spawn_local(async move { let _held = (to, asking); std::future::pending().await }));
+        return sent.map(|_| u.cut)
+    }
+    s.pumped(crate::clock::spawn_local(async move {
+        let (sent, _own, _parts, mut to, asking) = pump.await;
+        let Err(e) = sent else { return std::future::pending().await };
+        let why = match e {
+            NoAnswer::TimedOut(_) => TIMED_OUT,
+            NoAnswer::Client(408) => "client timed out",
+            NoAnswer::Client(413) => "client intended to send too large chunked body",
+            NoAnswer::Client(_) => "client prematurely closed connection",
+            _ => PREMATURE,
+        };
+        {
+            let mut ending = failing.lock().unwrap();
+            if ending.end == crate::h2::End::Closed { (ending.end, ending.why) = (crate::h2::End::Failed, why.to_string()); }
+        }
+        drop(asking);
+        let _ = tokio::io::AsyncWriteExt::shutdown(&mut to).await;
+    }));
+    Ok(false)
+}
+
 async fn pass_body_while<C: AsyncRead + Unpin, W: AsyncWrite + Unpin>(u: &mut Unread, client: &mut C, max: u64, (to, send): (&mut W, Option<Duration>), ended: Option<Arc<tokio::sync::Notify>>, slot: Option<&crate::h2::Slot>, gone: impl AsyncFn(&C) -> bool) -> Result<u64, NoAnswer> {
     let (mut buf, mut written) = (vec![0u8; 4096], 0);
     let quiet = |e: NoAnswer| if matches!(e, NoAnswer::TimedOut(_)) { e } else { NoAnswer::Other(String::new()) };
@@ -7119,7 +7170,11 @@ async fn pass_body_while<C: AsyncRead + Unpin, W: AsyncWrite + Unpin>(u: &mut Un
         let sent = tokio::select! { biased; sent = send_up(to, data, send.filter(|_| slot.is_none())) => sent, () = early() => return Ok(false), () = stalled() => Err(NoAnswer::TimedOut(SENDING)), left = gone(client) => return if left { Err(NoAnswer::Client(LEFT)) } else { Ok(false) } };
         match sent {
             Err(NoAnswer::Closed(_)) if crate::stream::at_once(early()).await.is_some() => Ok(false),
-            sent => sent.map(|()| true).map_err(quiet),
+            Ok(()) => {
+                if let Some(slot) = slot { slot.lock().unwrap().passed += data.len() as u64; }
+                Ok(true)
+            }
+            Err(e) => Err(quiet(e)),
         }
     };
     let wait = u.wait;
