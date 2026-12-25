@@ -1170,20 +1170,27 @@ impl Builder<'_> {
 
     pub fn session_cache(&mut self, d: &Directive) -> Result<(bool, u64, Option<String>), String> {
         let at = |m: String| crate::units::at(d, m);
-        if let Some(a) = d.args.iter().find(|a| !(["off", "none", "builtin"].contains(&a.as_str()) || a.strip_prefix("builtin:").is_some_and(atoi) || a.starts_with("shared:") && a.matches(':').count() == 2)) { return Err(at(format!("invalid session cache \"{a}\""))); }
         let mut zone = None;
-        for (a, (name, n)) in d.args.iter().filter_map(|a| Some((a, a.strip_prefix("shared:")?.split_once(':')?))) {
-            let n = size(n).map_err(|_| at(format!("invalid session cache \"{a}\"")))?;
-            if n < 8 * self.host.page_size() { return Err(at(format!("session cache \"{a}\" is too small"))); }
-            let declared = *self.ssl_zones.entry(name.to_string()).or_insert(n);
+        for (name, n) in session_zones(d, 8 * self.host.page_size())? {
+            let declared = *self.ssl_zones.entry(name.clone()).or_insert(n);
             if declared != n { return Err(at(format!("the size {n} of shared memory zone \"{name}\" conflicts with already declared size {declared}"))); }
-            self.record_session_zone(name.to_string(), n, d.at.clone());
-            zone = Some(name.to_string());
+            self.record_session_zone(name.clone(), n, d.at.clone());
+            zone = Some(name);
         }
         let cache = d.args.iter().all(|a| a != "off" && a != "none");
         let builtin = d.args.iter().rev().find_map(|a| if a == "builtin" { Some(BUILTIN) } else { a.strip_prefix("builtin:")?.parse().ok() });
         Ok((cache, builtin.unwrap_or(BUILTIN), zone.filter(|_| cache)))
     }
+}
+
+pub fn session_zones(d: &Directive, min_size: u64) -> Result<Vec<(String, u64)>, String> {
+    let at = |m: String| crate::units::at(d, m);
+    if let Some(a) = d.args.iter().find(|a| !(["off", "none", "builtin"].contains(&a.as_str()) || a.strip_prefix("builtin:").is_some_and(atoi) || a.starts_with("shared:") && a.matches(':').count() == 2)) { return Err(at(format!("invalid session cache \"{a}\""))); }
+    d.args.iter().filter_map(|a| Some((a, a.strip_prefix("shared:")?.split_once(':')?))).map(|(a, (name, n))| {
+        let n = size(n).map_err(|_| at(format!("invalid session cache \"{a}\"")))?;
+        if n < min_size { return Err(at(format!("session cache \"{a}\" is too small"))); }
+        Ok((name.to_string(), n))
+    }).collect()
 }
 
 #[cfg(test)]
