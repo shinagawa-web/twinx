@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpStream, UdpSocket};
@@ -250,8 +250,8 @@ impl Resolver {
     }
 
     async fn query(&self, name: &str, types: &[u16], first: usize, deadline: Instant) -> Vec<Reply> {
-        let id = (SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos()) ^ (first as u32) << 5) as u16 & !1;
-        let queries: Vec<_> = types.iter().map(|&qtype| (qtype, id | (qtype == AAAA) as u16, encode(id | (qtype == AAAA) as u16, name, qtype))).collect();
+        let Some(ids) = ids(types.len()) else { return types.iter().map(|_| Reply::Failed).collect() };
+        let queries: Vec<_> = types.iter().zip(ids).map(|(&qtype, id)| (qtype, id, encode(id, name, qtype))).collect();
         let (mut replies, mut waiting) = (Vec::new(), (0..queries.len()).collect::<Vec<_>>());
         let mut sockets: Vec<Option<UdpSocket>> = self.servers.iter().map(|_| None).collect();
         let mut buf = [0u8; 4096];
@@ -348,6 +348,18 @@ fn arpa(ip: IpAddr) -> String {
 
 fn queried(name: &str) -> bool {
     name.split('.').all(|l| (1..=255).contains(&l.len()))
+}
+
+fn ids(count: usize) -> Option<Vec<u16>> {
+    let random = ring::rand::SystemRandom::new();
+    let mut ids = Vec::with_capacity(count);
+    while ids.len() < count {
+        let mut id = [0u8; 2];
+        ring::rand::SecureRandom::fill(&random, &mut id).ok()?;
+        let id = u16::from_be_bytes(id);
+        if !ids.contains(&id) { ids.push(id) }
+    }
+    Some(ids)
 }
 
 fn encode(id: u16, name: &str, qtype: u16) -> Vec<u8> {
@@ -740,6 +752,37 @@ mod tests {
             }
         });
         (Asking(r, addr), count)
+    }
+
+    #[test]
+    fn ids_of_queries_are_random() {
+        let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        let r = Asking(Resolver::new(checked(&[addr.to_string()]).unwrap()), addr);
+        let (seen, asked) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            while let Ok((n @ 1.., from)) = server.recv_from(&mut buf) {
+                let _ = seen.send((u16::from_be_bytes([buf[n - 4], buf[n - 3]]), u16::from_be_bytes([buf[0], buf[1]])));
+                let mut reply = reply(0x8180, &[]);
+                reply[..2].copy_from_slice(&buf[..2]);
+                reply[17..19].copy_from_slice(&buf[n - 4..n - 2]);
+                let _ = server.send_to(&reply, from);
+            }
+        });
+        let (mut four, mut six) = (Vec::new(), Vec::new());
+        for _ in 0..300 {
+            assert_eq!(block_on(r.renew("a.b", Duration::from_secs(5))).0, Some(Vec::new()));
+            for (qtype, id) in asked.try_iter() { if qtype == A { four.push(id) } else { six.push(id) } }
+        }
+        assert_eq!((four.len(), six.len()), (300, 300));
+        assert!(four.iter().zip(&six).all(|(a, b)| a != b));
+        let between: Vec<u16> = four.iter().zip(&six).map(|(a, b)| a ^ b).collect();
+        for ids in [&four, &six, &between] {
+            assert_eq!(ids.iter().fold(0, |bits, id| bits | id), 0xffff);
+            assert_eq!(ids.iter().fold(0xffff, |bits, id| bits & id), 0);
+        }
+        assert!(four.iter().chain(&six).collect::<std::collections::HashSet<_>>().len() > 550);
     }
 
     #[test]
