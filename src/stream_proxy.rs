@@ -994,12 +994,15 @@ async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: 
     let mut client = match client {
         crate::stream::Stream::Tcp(tcp) if ssl => {
             session.doing.set(" while SSL handshaking");
+            let logs = Cell::new(&server.error_log);
+            let failed = |text: &str| session.error(logs.get(), INFO, &format!("{text} while SSL handshaking"), true);
             let choose = |name: Option<&str>| {
                 let found = match name.map_or(Ok(None), |n| on.named(n, &session.steps)) {
                     Ok(found) => found,
                     Err(failed) => { session.error(&server.error_log, ALERT, &format!("{} while SSL handshaking", failed.0), true); return None }
                 };
                 let (chosen, captures) = found.unwrap_or((on.default(), Vec::new()));
+                logs.set(&chosen.error_log);
                 *session.server_name.borrow_mut() = chosen.server_name.clone();
                 if chosen.reject_handshake { return Some(None) }
                 let owner = if chosen.tls.is_some() { chosen } else { on.default() };
@@ -1018,7 +1021,7 @@ async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: 
                 };
                 Some(Some((config, (chosen.clone(), captures))))
             };
-            match crate::tls::accept_choosing(tcp, server.ssl_handshake_timeout, choose).await {
+            match crate::tls::accept_choosing(tcp, server.ssl_handshake_timeout, failed, choose).await {
                 Some((stream, (chosen, captures), id)) => {
                     *session.ssl_session_id.borrow_mut() = Some(id);
                     if !captures.is_empty() { *session.captures.borrow_mut() = captures }
