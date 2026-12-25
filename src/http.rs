@@ -916,12 +916,14 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
         let mut phase = Phase::default();
         let default = &config.servers[at];
         let known = std::sync::Mutex::new(None::<Box<(String, (usize, usize))>>);
+        let sni = ssl.as_deref().filter(|_| !matches!(stream, Stream::Pipe(_)));
         let buffers = |host: Option<&str>| {
             let mut known = known.lock().unwrap();
             if let Some(k) = known.as_ref().filter(|k| Some(&*k.0) == host) { return k.1 }
             let steps = Steps::default();
-            let found = server(config, listen, host, &steps).0.level.large_header_buffers;
-            if let Some(host) = host.filter(|_| steps.left() < twinx_engine::backtrack::STEPS) { *known = Some(Box::new((host.to_string(), found))) }
+            let Some(name) = host else { return server_when_read(config, listen, sni, None).level.large_header_buffers };
+            let found = server(config, listen, Some(name), &steps).0.level.large_header_buffers;
+            if steps.left() < twinx_engine::backtrack::STEPS { *known = Some(Box::new((name.to_string(), found))) }
             found
         };
         let (mut timed_out, mut ends) = (None, Ends::default());
