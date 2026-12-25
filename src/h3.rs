@@ -662,7 +662,7 @@ fn admitted(incoming: quinn::Incoming, retry: bool, exiting: bool) -> Option<qui
     Some(incoming)
 }
 
-struct Active<F> { count: Cell<usize>, done: crate::stream::Bell, unheard: RefCell<Unheard<F>> }
+struct Active<F> { count: Cell<usize>, since: Cell<Instant>, done: crate::stream::Bell, unheard: RefCell<Unheard<F>> }
 
 const UNHEARD: usize = 32;
 
@@ -681,11 +681,33 @@ impl<F: Future> Unheard<F> {
         }
     }
 
+    fn is_empty(&self) -> bool {
+        self.first.is_none() && self.rest.is_empty()
+    }
+
     async fn all(mut self) {
         loop {
             if let Some(stopped) = self.first.as_mut().as_pin_mut() { stopped.await; }
             let Some(next) = self.rest.pop_front() else { return };
             self.first.set(Some(next));
+        }
+    }
+}
+
+impl<F: Future> Active<F> {
+    async fn unused(&self, timeout: std::time::Duration) {
+        let idle = || self.count.get() == 0;
+        loop {
+            self.done.until(idle).await;
+            let Some(end) = self.since.get().checked_add(timeout) else { return std::future::pending().await };
+            if crate::clock::tick_instant() >= end { break }
+            tokio::time::sleep_until(end.into()).await;
+        }
+        loop {
+            self.done.until(idle).await;
+            let unheard = self.unheard.replace(Unheard::new());
+            if unheard.is_empty() { return }
+            unheard.all().await;
         }
     }
 }
@@ -733,22 +755,25 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
     frame(&mut settings, SETTINGS, &values);
     if control.write_all(&settings).await.is_err() { return }
     let level = &crate::http::default_server(&config, listen).level;
-    let session = Rc::new(Session { table: RefCell::new(Table::default()), grew: Notify::new(), decoder: RefCell::new(None), blocked: Cell::new(0), limits: level.large_header_buffers, headers: level.max_headers, timeout: crate::http::server_when_read(&config, listen, addrs.3.as_deref(), None).level.client_header_timeout, conn: conn.clone(), config: config.clone(), addrs, early });
+    let named = &crate::http::server_when_read(&config, listen, addrs.3.as_deref(), None).level;
+    let session = Rc::new(Session { table: RefCell::new(Table::default()), grew: Notify::new(), decoder: RefCell::new(None), blocked: Cell::new(0), limits: level.large_header_buffers, headers: level.max_headers, timeout: named.client_header_timeout, conn: conn.clone(), config: config.clone(), addrs, early });
     let (peers, uni_session) = (conn.clone(), session.clone());
     crate::clock::spawn_local(async move {
         while let Ok(uni) = peers.accept_uni().await {
             crate::clock::spawn_local(unidirectional(uni_session.clone(), uni));
         }
     });
-    let (connected, active) = (crate::clock::tick_instant(), Rc::new(Active { count: Cell::new(0), done: crate::stream::Bell::default(), unheard: RefCell::new(Unheard::new()) }));
+    let (connected, active) = (crate::clock::tick_instant(), Rc::new(Active { count: Cell::new(0), since: Cell::new(crate::clock::tick_instant()), done: crate::stream::Bell::default(), unheard: RefCell::new(Unheard::new()) }));
     let (mut number, mut next) = (0, 0);
     let (requests, time) = (level.keepalive_requests, level.keepalive_time);
+    let mut unused = std::pin::pin!(active.unused(named.keepalive_timeout));
     loop {
         let accepted = tokio::select! {
             biased;
             s = conn.accept_bi() => s,
             () = crate::http::SHUTDOWN.notified(), if !crate::http::shutting() => continue,
             () = std::future::ready(()), if crate::http::shutting() => break,
+            () = &mut unused => return conn.close(NO_ERROR.into(), b"keepalive timeout"),
         };
         let Ok((send, recv)) = accepted else { return };
         number += 1;
@@ -762,6 +787,7 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
             request((send, recv), from, &session, (connected, number)).await;
             active.unheard.borrow_mut().add(stopped);
             active.count.set(active.count.get() - 1);
+            active.since.set(crate::clock::tick_instant());
             active.done.ring();
         })).await;
         if last { break }
