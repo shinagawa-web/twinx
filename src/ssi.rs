@@ -55,9 +55,11 @@ fn command(b: &[u8], value_len: usize) -> Option<(Piece, usize)> {
         if b[after..].starts_with(b"-->") { return Some((Piece::Command(name, params), after + 3)) }
         if after == i || b.get(after) == Some(&b'-') { return None }
         let key_end = name_end(after, true)?;
-        if key_end - after > 32 || b.get(key_end) != Some(&b'=') { return None }
-        let quote = *b.get(key_end + 1).filter(|q| **q == b'"' || **q == b'\'')?;
-        let (mut value, mut j) = (Vec::new(), key_end + 2);
+        let equals = space(key_end);
+        if key_end - after > 32 || b.get(equals) != Some(&b'=') { return None }
+        let open = space(equals + 1);
+        let quote = *b.get(open).filter(|q| **q == b'"' || **q == b'\'')?;
+        let (mut value, mut j) = (Vec::new(), open + 1);
         loop {
             match *b.get(j)? {
                 c if c == quote => break,
