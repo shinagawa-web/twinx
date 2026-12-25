@@ -542,6 +542,7 @@ fn proxy_lines(passes: &HashMap<usize, PlainPass>, l: &ReadLocation, level: &Rea
     let (Some(p), Some(w)) = (level.proxy_id.and_then(|id| passes.get(&id)), &level.proxy_pass) else { return Vec::new() };
     let p = Pass::from(p);
     if level.grpc || level.uwsgi || level.scgi { return vec![backend_line(p, w, level, r)] }
+    let p = Pass { args: true, ..p };
     if p.url.is_some_and(|u| u.0.iter().any(|p| matches!(p, Part::Var(v) if later(v, r)))) {
         let mut lines = vec![format!("upstream {} unevaluated {}", w.at, w.value), format!("uri {} unevaluated", w.at)];
         lines.extend(proxy_header_lines(level, r, None));
