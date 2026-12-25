@@ -485,12 +485,51 @@ pub struct Request {
     pub requests: u64,
     pub length: usize,
     pub body: Body,
-    pub body_file: Option<PathBuf>,
+    pub body_file: Option<BodyFile>,
     pub upstream_past: Option<Box<[Option<String>; 8]>>,
     pub upstream: Lines,
     pub captures: Vec<(String, String)>,
     pub shared: std::rc::Rc<Shared>,
     pub ssl: Option<std::sync::Arc<crate::tls::Session>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct BodyFile {
+    path: PathBuf,
+    held: Rc<OnceCell<Arc<std::fs::File>>>,
+}
+
+impl From<PathBuf> for BodyFile {
+    fn from(path: PathBuf) -> BodyFile {
+        BodyFile { path, held: Rc::default() }
+    }
+}
+
+impl AsRef<std::path::Path> for BodyFile {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl BodyFile {
+    pub fn hold(&self) {
+        if let Ok(file) = self.open() { let _ = self.held.set(file); }
+    }
+
+    pub fn open(&self) -> std::io::Result<Arc<std::fs::File>> {
+        match self.held.get() {
+            Some(file) => Ok(file.clone()),
+            None => std::fs::File::open(&self.path).map(Arc::new),
+        }
+    }
+
+    pub fn len(&self) -> u64 {
+        self.held.get().map_or_else(|| std::fs::metadata(&self.path), |f| f.metadata()).map_or(0, |m| m.len())
+    }
+
+    pub fn remove(self) {
+        if self.held.get().is_none() { let _ = std::fs::remove_file(&self.path); }
+    }
 }
 
 impl Request {
@@ -507,7 +546,7 @@ impl Request {
     pub fn read_length(&self) -> Option<u64> {
         let chunked = self.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("transfer-encoding"));
         if !chunked || !self.shared.body_read.get() { return None }
-        Some(self.body_file.as_ref().map_or(self.body.len() as u64, |f| std::fs::metadata(f).map_or(0, |m| m.len())))
+        Some(self.body_file.as_ref().map_or(self.body.len() as u64, BodyFile::len))
     }
 
     pub fn recycle(&mut self) {
@@ -851,7 +890,7 @@ impl Evaluate for Var {
             Var::ProxyAddXForwardedFor => joined(&r.headers, "x-forwarded-for", ", ").map_or_else(|| r.peer.get().ip().to_string(), |x| format!("{x}, {}", r.peer.get().ip())),
             Var::Args => args(r)?.to_string(),
             Var::RequestBody => return (!r.body.is_empty() && r.body_file.is_none()).then(|| r.body.to_vec()),
-            Var::RequestBodyFile => twinx_engine::try_files::path_text(r.body_file.as_ref()?),
+            Var::RequestBodyFile => twinx_engine::try_files::path_text(r.body_file.as_ref()?.as_ref()),
             Var::ContentLength => joined(&r.headers, "content-length", ", ").or_else(|| r.read_length().map(|n| n.to_string()))?,
             Var::Arg(name) => arg(r, name)?.to_string(),
             Var::Http(name) => joined(&r.headers, name, if name.eq_ignore_ascii_case("cookie") { "; " } else { ", " })?,
