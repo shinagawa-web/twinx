@@ -211,14 +211,18 @@ fn class(p: &str) -> Option<(String, &str)> {
         if !set && rest.starts_with(['[', ']', '&', '~', '-']) { out.push('\\') }
         let bytes_of = vertical(&rest[..len]);
         bytes |= bytes_of.is_some();
-        out += bytes_of.unwrap_or(&rest[..len]);
+        match rest.chars().next()? {
+            c if c == '#' || c.is_ascii() && c.is_whitespace() => out += &format!("\\x{:02x}", u32::from(c)),
+            c if c.is_whitespace() => return None,
+            _ => out += bytes_of.unwrap_or(&rest[..len]),
+        }
         (rest, low, high) = (&rest[len..], !set && !high, false);
     }
 }
 
 fn classes(p: &str, end: &str) -> Result<String, regex::Error> {
-    let (mut out, mut rest) = (String::new(), p);
-    while let Some(i) = rest.find(['\\', '[', '$']) {
+    let (mut out, mut rest, mut spaced) = (String::new(), p, false);
+    while let Some(i) = rest.find(['\\', '[', '$', '(', '#']) {
         out += &rest[..i];
         let after = &rest[i + 1..];
         rest = match rest.as_bytes()[i] {
@@ -228,6 +232,14 @@ fn classes(p: &str, end: &str) -> Result<String, regex::Error> {
                 next
             }
             b'$' => { out += end; after }
+            b'(' => {
+                let flags = after.strip_prefix('?').unwrap_or_default();
+                spaced |= flags.chars().take_while(|c| c.is_ascii_alphabetic() || "^-".contains(*c)).any(|c| c == 'x');
+                out.push('(');
+                after
+            }
+            b'#' if spaced => return Err(regex::Error::Syntax("comment".into())),
+            b'#' => { out.push('#'); after }
             _ => {
                 let len = after.chars().next().map_or(0, char::len_utf8);
                 let escape = &rest[i..i + 1 + len];
@@ -488,6 +500,35 @@ mod tests {
         let is = |p: &str, s: &[u8]| bytes_regex(p, false).unwrap().is_match(s, &Steps::default()).unwrap();
         assert!(is("^[\\p{L}&&]+$", b"a&\xe9") && !is("[\\p{L}&&]", b"1") && is("^[[\\PL]+$", b"[1") && is("^[\\Qa\\E-c]$", b"b"));
         for p in ["[[:nope:]]", "[[.a.]]", "[[=a=]]", "[[.a.]](?!b)", "[A-[:digit:]]", "[[:digit:]-z]", "[\\d-z]", "[\\p{L}-z]", "[b-a]", "[a--b]", "[\\w--]", "[a", "[]", "[^]", "[a&&"] { assert!(bytes_regex(p, false).is_err(), "{p}"); }
+    }
+
+    #[test]
+    fn white_space_and_a_hash_in_a_class_are_those_characters_when_extended() {
+        let plain = [
+            "(?x) a [ ] b", "(?x: a [ b])", "(?x: a [ b]) [ ]", "(?x)^/ [ \\#a]+ $", "(?x)^/ [ #a]+ $", "(?x) [^ ] b", "(?x) [^#] b", "(?x) [ -\\x23] b", "(?x) [\\x1f-#] b", "(?x) [\t] b", "(?x) [\n#] b", "(?x) [\x0b\x0c\r] b",
+            "(?x) [] ] b", "(?x) [\\ ] b", "(?x) [\\d ] b", "(?x) [[:alpha:] #] b", "(?x) [ [] b", "(?x) [ &&#] b", "(?ix) A [ ] B", "(?x) a \\# [ ]", "(?x) a [ \\v] b", "(?-x)a[ ]b", "a[ #]b", "[ ]#", "(?x-i) a [ ] b", "(?x) a \\[ [ ]",
+        ];
+        let own = [
+            "(?x) a # [\n b", "(?x) a # [ ]\n [ ] b", "(?x) a # \\\n b", "(?x) a # \\Q\n b+", "(?x) a # ]\n [#] b", "(?x) a [ ] b # [", "(?x: a # [\n ) [ ]", "(?x: a )#[ ]", "(?xx) a [b] b", "(?x) a [\u{a0}]",
+        ];
+        let mut subjects: Vec<Vec<u8>> = (0..=255u8).flat_map(|c| [vec![c], vec![b'a', c], vec![c, b'b'], vec![b'a', c, b'b'], vec![b'/', c]]).collect();
+        subjects.extend([&b""[..], b"ab", b"abb", b"/a #a", b"/a #ab", b"a [", b"a[ ", b"a# ", b"b# [", b"a  ", b"a b ", b"ab  "].map(<[u8]>::to_vec));
+        let steps = Steps::default();
+        for p in plain.into_iter().chain(own) {
+            for caseless in [false, true] {
+                let parsed = Backtrack::new(p, caseless).unwrap_or_else(|e| panic!("{}", e.shown(p)));
+                let re = bytes_regex(p, caseless).unwrap();
+                assert_eq!(matches!(re, BytesRegex::Plain(..)), plain.contains(&p), "{p}");
+                for s in &subjects {
+                    let expected = parsed.find(s, &steps).unwrap().map(|spans| spans.into_iter().map(|r| r.map_or(&b""[..], |r| &s[r]).to_vec()).collect::<Vec<_>>());
+                    let all = |re: &BytesRegex| re.captures(s, &steps).unwrap().map(|c| (0..c.count()).map(|i| c.get(i).to_vec()).collect::<Vec<_>>());
+                    assert_eq!(all(&re), expected, "{p} {caseless} {s:x?}");
+                    if !caseless && s.is_ascii() { assert_eq!(all(&BytesRegex::as_written(p).unwrap()), expected, "{p} {s:x?}"); }
+                }
+            }
+        }
+        let is = |p: &str, s: &[u8]| bytes_regex(p, false).unwrap().is_match(s, &Steps::default()).unwrap();
+        assert!(is("(?x) a [ ] b", b"a b") && !is("(?x) a [ ] b", b"ab") && is("(?x)^/ [ #a]+ $", b"/a #") && is("(?x) a # [\n b", b"ab"));
     }
 
     #[test]
