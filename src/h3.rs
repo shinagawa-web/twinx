@@ -773,9 +773,8 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
     for v in [1, MAX_TABLE_CAPACITY as u64, 7, MAX_BLOCKED_STREAMS as u64] { varint(&mut values, v); }
     frame(&mut settings, SETTINGS, &values);
     if control.write_all(&settings).await.is_err() { return }
-    let level = &crate::http::default_server(&config, listen).level;
-    let named = &crate::http::server_when_read(&config, listen, addrs.3.as_deref(), None).level;
-    let session = Rc::new(Session { table: RefCell::new(Table::default()), grew: Notify::new(), decoder: RefCell::new(None), blocked: Cell::new(0), count: Rc::default(), limits: level.large_header_buffers, headers: level.max_headers, timeout: named.client_header_timeout, conn: conn.clone(), config: config.clone(), addrs, early });
+    let level = &crate::http::server_when_read(&config, listen, addrs.3.as_deref(), None).level;
+    let session = Rc::new(Session { table: RefCell::new(Table::default()), grew: Notify::new(), decoder: RefCell::new(None), blocked: Cell::new(0), count: Rc::default(), limits: level.large_header_buffers, headers: level.max_headers, timeout: level.client_header_timeout, conn: conn.clone(), config: config.clone(), addrs, early });
     session.count.add(settings.len(), 0);
     let (peers, uni_session) = (conn.clone(), session.clone());
     crate::clock::spawn_local(async move {
@@ -789,7 +788,7 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
     let (connected, active) = (crate::clock::tick_instant(), Rc::new(Active { count: Cell::new(0), since: Cell::new(crate::clock::tick_instant()), done: crate::stream::Bell::default(), unheard: RefCell::new(Unheard::new()) }));
     let (mut number, mut next) = (0, 0);
     let (requests, time) = (level.keepalive_requests, level.keepalive_time);
-    let mut unused = std::pin::pin!(active.unused(named.keepalive_timeout));
+    let mut unused = std::pin::pin!(active.unused(level.keepalive_timeout));
     loop {
         let accepted = tokio::select! {
             biased;
@@ -918,7 +917,7 @@ async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAd
     let sid = u64::from(recv.id());
     let mut frames = Frames { buf: small(), count: session.count.clone(), ..Frames::default() };
     let (number_of, size) = session.limits;
-    let mut scan = Scan::new(&session.table, size, number_of * size, session.headers);
+    let mut scan = Scan::new(&session.table, size, number_of * size, session);
     let mut wait = Wait::default();
     let (block, over, skip) = loop {
         let read = read_head(&mut recv, &mut frames, &mut scan, (session, &mut wait)).await;
@@ -975,7 +974,7 @@ async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAd
         session.count.add(frames.buf.len(), 0);
         over
     };
-    let first = first_refusal(fields.fields(), number_of * size, session.headers);
+    let first = first_refusal(fields.fields(), number_of * size, session);
     let large = over || first == Some(Broken::Large);
     let declared: Option<u64> = fields.fields().find(|f| f.0 == b"content-length").and_then(|f| std::str::from_utf8(f.1).ok()?.parse().ok());
     let head = if large || first.is_some() || empty { None } else { crate::h2::request(fields.fields(), ended, b"HTTP/3.0") };
@@ -1224,22 +1223,50 @@ async fn finished(recv: &mut RecvStream, buf: &mut Vec<u8>) -> bool {
 #[derive(Debug, PartialEq)]
 enum Broken { Reset, Bad, Field(u32), Large, Blocked(u64), Invalid, Late, Flood }
 
-fn first_refusal<'a>(fields: impl Iterator<Item = (&'a [u8], &'a [u8])>, mut left: usize, mut headers: usize) -> Option<Broken> {
+struct Headers<'a> { count: usize, most: usize, hosted: bool, session: Option<&'a Session> }
+
+impl From<usize> for Headers<'_> {
+    fn from(most: usize) -> Self {
+        Headers { count: 0, most, hosted: false, session: None }
+    }
+}
+
+impl<'a> From<&'a Session> for Headers<'a> {
+    fn from(session: &'a Session) -> Self {
+        Headers { session: Some(session), ..session.headers.into() }
+    }
+}
+
+impl Headers<'_> {
+    fn add(&mut self, name: &[u8], value: &[u8]) -> Result<(), Broken> {
+        if header(name) {
+            if self.count >= self.most { return Err(Broken::Large) }
+            self.count += 1;
+        }
+        if !self.hosted && (name == b":authority" || name == b"host") {
+            self.hosted = true;
+            if let Some(session) = self.session { self.most = session.max_headers(value) }
+        }
+        Ok(())
+    }
+}
+
+fn first_refusal<'a, 's>(fields: impl Iterator<Item = (&'a [u8], &'a [u8])>, mut left: usize, headers: impl Into<Headers<'s>>) -> Option<Broken> {
+    let mut headers = headers.into();
     for (name, value) in fields {
         let Some(rest) = left.checked_sub(name.len() + value.len()) else { return Some(Broken::Large) };
         left = rest;
         if crate::h2::refused(name, value) { return Some(Broken::Invalid) }
-        let Some(rest) = headers.checked_sub(usize::from(header(name))) else { return Some(Broken::Large) };
-        headers = rest;
+        if let Err(broken) = headers.add(name, value) { return Some(broken) }
     }
     None
 }
 
-struct Scan<'a> { at: usize, limit: usize, left: usize, headers: usize, prefix: Option<(u64, u64)>, table: &'a RefCell<Table> }
+struct Scan<'a> { at: usize, limit: usize, left: usize, headers: Headers<'a>, prefix: Option<(u64, u64)>, table: &'a RefCell<Table> }
 
 impl<'a> Scan<'a> {
-    fn new(table: &'a RefCell<Table>, limit: usize, left: usize, headers: usize) -> Self {
-        Scan { at: 0, limit, left, headers, prefix: None, table }
+    fn new(table: &'a RefCell<Table>, limit: usize, left: usize, headers: impl Into<Headers<'a>>) -> Self {
+        Scan { at: 0, limit, left, headers: headers.into(), prefix: None, table }
     }
 
     fn seen(&self, buf: &[u8]) -> Block {
@@ -1280,7 +1307,7 @@ impl<'a> Scan<'a> {
                     self.at = at;
                     self.left = self.left.checked_sub(name.len() + value.len()).ok_or(Broken::Large)?;
                     if crate::h2::refused(name, value) { return Err(Broken::Invalid) }
-                    if header(name) { self.headers = self.headers.checked_sub(1).ok_or(Broken::Large)? }
+                    self.headers.add(name, value)?;
                 }
                 Err(Short::More) => return Ok(()),
                 Err(Short::Bad(code)) => return Err(Broken::Field(code)),
@@ -1487,6 +1514,10 @@ impl Drop for Session {
 impl Session {
     fn addrs(&self, (peer, early): (SocketAddr, bool)) -> crate::h2::Addrs {
         (self.addrs.0, self.addrs.1, (peer, self.addrs.2.1), if early { Some(self.early.clone()) } else { self.addrs.3.clone() })
+    }
+
+    fn max_headers(&self, host: &[u8]) -> usize {
+        crate::http::server_when_read(&self.config, self.addrs.0, self.addrs.3.as_deref(), Some(&crate::vars::text(host))).level.max_headers
     }
 
     fn header_timeout(&self, fields: &Block) -> std::time::Duration {

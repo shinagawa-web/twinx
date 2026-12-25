@@ -916,12 +916,13 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
         let mut phase = Phase::default();
         let default = &config.servers[at];
         let known = std::sync::Mutex::new(None::<Box<(String, (usize, usize))>>);
-        let sni = ssl.as_deref().filter(|_| !matches!(stream, Stream::Pipe(_)));
+        let h3 = ssl.as_ref().is_some_and(|s| s.alpn == "h3");
+        let sni = ssl.as_deref().filter(|_| h3 || !matches!(stream, Stream::Pipe(_)));
         let buffers = |host: Option<&str>| {
             let mut known = known.lock().unwrap();
             if let Some(k) = known.as_ref().filter(|k| Some(&*k.0) == host) { return k.1 }
             let steps = Steps::default();
-            let Some(name) = host else { return server_when_read(config, listen, sni, None).level.large_header_buffers };
+            let Some(name) = host.filter(|_| !h3) else { return server_when_read(config, listen, sni, None).level.large_header_buffers };
             let found = server(config, listen, Some(name), &steps).0.level.large_header_buffers;
             if steps.left() < twinx_engine::backtrack::STEPS { *known = Some(Box::new((name.to_string(), found))) }
             found
@@ -1008,7 +1009,8 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
 fn begun(config: Arc<Config>, mut stream: Stream, addrs: crate::h2::Addrs, origin: Box<Origin>) -> Result<Turns, impl Future<Output = ()>> {
     let listen = addrs.0;
     let at = config.servers.iter().position(|s| s.listen.contains(&listen)).unwrap_or(0);
-    let buffers = |host: Option<&str>| server(&config, listen, host, &Steps::default()).0.level.large_header_buffers;
+    let sni = addrs.3.as_deref().filter(|s| s.alpn == "h3");
+    let buffers = |host: Option<&str>| if sni.is_some() { server_when_read(&config, listen, sni, None) } else { server(&config, listen, host, &Steps::default()).0 }.level.large_header_buffers;
     let room = origin.fields.as_ref().and_then(|f| Some((spare_room(f, config.servers[at].level.header_buffer, buffers)?, f.ended)));
     let Some((room, ended)) = room else { return Err(Box::pin(connection(config, stream, addrs, Busy::new(), Some(origin), Vec::new(), None))) };
     let (started, phase, mut buf) = (crate::clock::Stamp::now(), Phase::default(), Vec::new());
