@@ -1478,7 +1478,7 @@ impl Builder<'_> {
         if let Some((path, uri)) = unix_url(rest) {
             return Ok(PlainPass { host: "localhost".into(), scheme, ssl, uri, url: None, grpc: false, group: PassGroup::Unix(Addr::Unix(crate::try_files::os_path(path).into())) });
         }
-        let (host, uri) = rest.find('/').map_or((rest, None), |i| (&rest[..i], Some(rest[i..].to_string())));
+        let (host, uri) = rest.find(['/', '?']).map_or((rest, None), |i| (&rest[..i], Some(rest[i..].to_string())));
         let implicit = || {
             let (name, port) = host_port(host, if ssl { 443 } else { 80 }).ok_or(())?;
             let key = format!("{}:{port}", name.to_ascii_lowercase());
