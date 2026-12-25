@@ -73,7 +73,10 @@ pub(super) fn run(load: Load, logs: &[Arc<crate::log::Log>]) -> Result<(), Strin
         }
         Open::Path(path) => {
             let target = if analyzing { Path::new("/dev/null") } else { path.as_path() };
-            crate::log::open(target).map_err(|e| format!("open() \"{}\" failed ({e})", path.display()))
+            crate::log::open(target).map_err(|e| {
+                let why = if load.at.is_empty() { crate::http::os_error(&e) } else { format!("({e})") };
+                format!("open() \"{}\" failed {why}", path.display())
+            })
         }
         Open::Syslog(_, _) if analyzing => File::open("/dev/null").map_err(|e| e.to_string()),
         Open::Syslog(_, server) if twinx_engine::addr::unix_url(&server).is_some() => {
@@ -84,7 +87,7 @@ pub(super) fn run(load: Load, logs: &[Arc<crate::log::Log>]) -> Result<(), Strin
         }
         Open::Syslog(addr, server) => addr.and_then(connect).ok_or_else(|| format!("host not found in \"{server}\"")),
     };
-    let file = file.map_err(|e| format!("{e} in {}", load.at))?;
+    let file = file.map_err(|e| if load.at.is_empty() { e } else { format!("{e} in {}", load.at) })?;
     if let Some(log) = logs.get(load.log) { let _ = log.file.set(file); }
     Ok(())
 }

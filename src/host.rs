@@ -70,6 +70,9 @@ impl<H: Host> Host for Prefixed<H> {
 }
 
 impl Host for Os {
+    #[cfg(test)]
+    fn default_access_log(&self) -> &str { "/dev/null" }
+
     fn cannot_open(&self, path: &std::path::Path) -> Option<(i32, &'static str)> { directory_refused(path) }
 
     fn dangles(&self, path: &std::path::Path, made: &[&std::path::Path]) -> bool {
