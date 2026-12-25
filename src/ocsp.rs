@@ -93,6 +93,7 @@ const CLOSED: &str = "OCSP responder prematurely closed connection";
 const ABOUT: &str = " while requesting certificate status, responder: ";
 
 pub type Line = (&'static str, String, String);
+pub type Names<'a> = Option<(&'a Arc<crate::resolver::Resolver>, Duration)>;
 pub type Logs<'a> = (&'a [(Arc<crate::log::Log>, usize)], u64);
 
 pub fn log((logs, number): Logs, lines: &[Line], certificate: Option<&str>) {
@@ -100,26 +101,40 @@ pub fn log((logs, number): Logs, lines: &[Line], certificate: Option<&str>) {
     for (severity, said, about) in lines { crate::http::log_about(logs, severity, said, (number, &format!("{about}{certificate}\n"))) }
 }
 
-pub fn check(ocsp: &Ocsp, chain: &[X509Certificate], lines: &mut Vec<Line>) -> Result<(), &'static str> {
+pub fn check(ocsp: &Ocsp, chain: &[X509Certificate], names: Names, lines: &mut Vec<Line>) -> Result<(), &'static str> {
     let n = if ocsp.leaf { chain.len().min(2) } else { chain.len() };
     for pair in chain[..n].windows(2) {
-        match status(ocsp, &pair[0], &pair[1], lines).ok_or("certificate status request failed")? { Status::Good => {} Status::Revoked => return Err("certificate revoked"), Status::Unknown => return Err("certificate status unknown") }
+        match status(ocsp, &pair[0], &pair[1], names, lines).ok_or("certificate status request failed")? { Status::Good => {} Status::Revoked => return Err("certificate revoked"), Status::Unknown => return Err("certificate status unknown") }
     }
     Ok(())
 }
 
-fn status(ocsp: &Ocsp, cert: &X509Certificate, issuer: &X509Certificate, lines: &mut Vec<Line>) -> Option<Status> {
+fn status(ocsp: &Ocsp, cert: &X509Certificate, issuer: &X509Certificate, names: Names, lines: &mut Vec<Line>) -> Option<Status> {
     let (id, now) = (cert_id(cert, issuer), chrono::Utc::now().timestamp());
     let zone = ocsp.cache.as_deref().and_then(Zone::find);
     if let Some(status) = zone.and_then(|z| z.lookup(&id, now)) { return Some(status) }
     let (url, addrs) = match ocsp.responder.clone().filter(|u| !u.is_empty()) {
         Some(url) => (url, ocsp.addrs.clone()),
-        None => responder(cert).map(|url| { let addrs = responder_literal(&url).into_iter().collect(); (url, addrs) })?,
+        None => { let url = responder(cert)?; let addrs = located(&url, names, lines)?; (url, addrs) }
     };
     let (body, about) = fetch(&url, &addrs, &request(&id), TIMEOUT, lines)?;
     let (status, next) = verify(&body, &id, issuer, now, true).map_err(|said| lines.push(("error", said, about))).ok()?;
     if let Some(z) = zone { z.store(&id, status, next.unwrap_or(now + 3600), now) }
     Some(status)
+}
+
+fn located(url: &str, names: Names, lines: &mut Vec<Line>) -> Option<Vec<SocketAddr>> {
+    if let Some(addr) = responder_literal(url) { return Some(vec![addr]) }
+    split(url)?;
+    let rest = &url[7..];
+    if twinx_engine::addr::unix_url(rest).is_some() || twinx_engine::addr::url_error(rest, true, false).is_some() { return None }
+    let (name, port) = twinx_engine::tls_keys::name_and_port(rest);
+    let found = match names {
+        Some((resolver, timeout)) => tokio::runtime::Handle::current().block_on(resolver.resolve(name, timeout)).ok_or_else(|| format!("{name} could not be resolved (3: Host not found)")),
+        None => Err(format!("no resolver defined to resolve {name}")),
+    };
+    let addrs = found.map_err(|said| lines.push(("error", said, format!("{ABOUT}{name}")))).ok()?;
+    Some(addrs.into_iter().map(|ip| SocketAddr::new(ip, port)).collect())
 }
 
 pub fn request(id: &[u8]) -> Vec<u8> {
@@ -380,10 +395,10 @@ mod tests {
         let ders: Vec<Vec<u8>> = rustls::pki_types::CertificateDer::pem_slice_iter(text.as_bytes()).map(|c| c.unwrap().to_vec()).collect();
         let certs: Vec<X509Certificate> = ders.iter().map(|d| X509Certificate::from_der(d).unwrap().1).collect();
         let ocsp = Ocsp { leaf: true, responder: None, addrs: Vec::new(), cache: None };
-        assert_eq!(check(&ocsp, &certs[1..], &mut Vec::new()), Ok(()));
+        assert_eq!(check(&ocsp, &certs[1..], None, &mut Vec::new()), Ok(()));
         assert_eq!(responder(&certs[0]).as_deref(), Some("http://127.0.0.1:1"));
         let mut lines = Vec::new();
-        assert_eq!(check(&ocsp, &certs, &mut lines), Err("certificate status request failed"));
+        assert_eq!(check(&ocsp, &certs, None, &mut lines), Err("certificate status request failed"));
         let about = " while requesting certificate status, responder: 127.0.0.1, peer: 127.0.0.1:1";
         assert_eq!(lines, [("error", "recv() failed (111: Connection refused)".into(), about.into()), ("error", CLOSED.to_string(), about.into())]);
         let id = cert_id(&certs[0], &certs[1]);
@@ -397,6 +412,16 @@ mod tests {
         assert_eq!(split("HTTP://127.0.0.1:8081/ocsp"), Some(("127.0.0.1:8081", "/ocsp")));
         assert_eq!(split("Http://127.0.0.1"), Some(("127.0.0.1", "")));
         assert_eq!(split("https://127.0.0.1/"), None);
+    }
+
+    #[test]
+    fn a_responder_named_in_the_certificate_needs_a_resolver() {
+        let mut lines = Vec::new();
+        assert_eq!(located("http://127.0.0.1:81/", None, &mut lines), Some(at("http://127.0.0.1:81/")));
+        for url in ["https://ocsp.example/", "http://", "http:///ocsp", "http://ocsp.example:0/", "http://unix:/ocsp"] { assert_eq!(located(url, None, &mut lines), None, "{url}") }
+        assert_eq!(lines, []);
+        assert_eq!(located("http://ocsp.example:81/ocsp", None, &mut lines), None);
+        assert_eq!(lines, [("error", "no resolver defined to resolve ocsp.example".into(), " while requesting certificate status, responder: ocsp.example".into())]);
     }
 
     #[test]

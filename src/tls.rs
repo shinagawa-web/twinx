@@ -1217,7 +1217,8 @@ pub async fn accept(tcp: TcpStream, config: &Config, listen: SocketAddr, client:
         (session.sigalg, session.client_sigalg) = (sigalg(ours), sigalg(theirs));
         let chain = stream.get_ref().1.peer_certificates().map(<[_]>::to_vec).unwrap_or_default();
         let server = named.get().unwrap_or_else(|| crate::http::default_server(config, listen));
-        peer(&mut session, chain, tls, (&server.level.error_log, client.1)).await?;
+        let owner = if server.tls.is_some() { server } else { crate::http::default_server(config, listen) };
+        peer(&mut session, chain, tls, owner.level.resolver.as_ref().map(|r| (r, owner.level.resolver_timeout)), (&server.level.error_log, client.1)).await?;
         Some((kernel(stream, tls.ktls, most)?, session))
     };
     let accepted = tokio::time::timeout(left, accepted).await;
@@ -1280,19 +1281,20 @@ async fn record_exact((accepted, cut): (rustls::server::Accepted, Vec<u8>), mut 
     tokio_rustls::TlsAcceptor::from(config).accept_with(tcp, |c| *c = conn).await.ok()
 }
 
-pub async fn peer(session: &mut Session, chain: Vec<CertificateDer<'static>>, tls: &ServerTls, logs: crate::ocsp::Logs<'_>) -> Option<()> {
-    session.verify = chain_verified(chain.clone(), tls, logs).await?;
+pub async fn peer(session: &mut Session, chain: Vec<CertificateDer<'static>>, tls: &ServerTls, names: crate::ocsp::Names<'_>, logs: crate::ocsp::Logs<'_>) -> Option<()> {
+    session.verify = chain_verified(chain.clone(), tls, names, logs).await?;
     (session.subject, session.cert) = (chain.first().and_then(|c| subject(c)), chain.first().cloned());
     Some(())
 }
 
-async fn chain_verified(chain: Vec<CertificateDer<'static>>, tls: &ServerTls, logs: crate::ocsp::Logs<'_>) -> Option<String> {
+async fn chain_verified(chain: Vec<CertificateDer<'static>>, tls: &ServerTls, names: crate::ocsp::Names<'_>, logs: crate::ocsp::Logs<'_>) -> Option<String> {
     match tls.ocsp.clone().filter(|_| !chain.is_empty()) {
         Some(ocsp) => {
             let (trusted, crls, depth) = (tls.trusted.clone(), tls.crls.clone(), tls.depth);
+            let names = names.map(|(resolver, timeout)| (resolver.clone(), timeout));
             let (verify, lines) = tokio::task::spawn_blocking(move || {
                 let mut lines = Vec::new();
-                (verified(&chain, (&trusted, crls.as_deref(), depth), Some((&ocsp, &mut lines))), lines)
+                (verified(&chain, (&trusted, crls.as_deref(), depth), Some((&ocsp, names.as_ref().map(|(resolver, timeout)| (resolver, *timeout)), &mut lines))), lines)
             }).await.ok()?;
             crate::ocsp::log(logs, &lines, None);
             Some(verify)
@@ -1301,10 +1303,10 @@ async fn chain_verified(chain: Vec<CertificateDer<'static>>, tls: &ServerTls, lo
     }
 }
 
-pub async fn client_verify(stream: &crate::stream::Stream, tls: &ServerTls, logs: crate::ocsp::Logs<'_>) -> String {
+pub async fn client_verify(stream: &crate::stream::Stream, tls: &ServerTls, names: crate::ocsp::Names<'_>, logs: crate::ocsp::Logs<'_>) -> String {
     let crate::stream::Stream::Server(s, _) = stream else { return "NONE".to_string() };
     let chain = s.get_ref().1.peer_certificates().map(<[_]>::to_vec).unwrap_or_default();
-    chain_verified(chain, tls, logs).await.unwrap_or_else(|| "FAILED:certificate status request failed".to_string())
+    chain_verified(chain, tls, names, logs).await.unwrap_or_else(|| "FAILED:certificate status request failed".to_string())
 }
 
 async fn refuse_old(tcp: &mut TcpStream, came: &[u8]) {
@@ -1649,9 +1651,9 @@ impl ClientCertVerifier for AnyClient {
     }
 }
 
-fn verified(chain: &[CertificateDer<'static>], (trusted, crls, depth): (&[CertificateDer<'static>], Option<&[Crl]>, usize), ocsp: Option<(&crate::ocsp::Ocsp, &mut Vec<crate::ocsp::Line>)>) -> String {
+fn verified(chain: &[CertificateDer<'static>], (trusted, crls, depth): (&[CertificateDer<'static>], Option<&[Crl]>, usize), ocsp: Option<(&crate::ocsp::Ocsp, crate::ocsp::Names, &mut Vec<crate::ocsp::Line>)>) -> String {
     let Some(leaf) = chain.first() else { return "NONE".to_string() };
-    let checked = verify_chain(leaf, &chain[1..], trusted, crls, depth, true).and_then(|certs| ocsp.map_or(Ok(()), |(o, lines)| crate::ocsp::check(o, &certs, lines)));
+    let checked = verify_chain(leaf, &chain[1..], trusted, crls, depth, true).and_then(|certs| ocsp.map_or(Ok(()), |(o, names, lines)| crate::ocsp::check(o, &certs, names, lines)));
     checked.map_or_else(|e| format!("FAILED:{e}"), |()| "SUCCESS".to_string())
 }
 
@@ -3089,11 +3091,11 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
                 let config = client((false, true, [true, true]), signed.then_some((&c, &k, None)), None).unwrap();
                 let _client = connect(TcpStream::connect(addr).await.unwrap(), (addr.ip(), Some("localhost")), Duration::from_secs(5), &config).await.unwrap();
                 let stream = accepted.await.unwrap();
-                assert_eq!(client_verify(&stream, &tls, (&[], 0)).await, if signed { "SUCCESS" } else { "NONE" });
+                assert_eq!(client_verify(&stream, &tls, None, (&[], 0)).await, if signed { "SUCCESS" } else { "NONE" });
             }
             let (l, addr) = listener().await;
             let _plain = TcpStream::connect(addr).await.unwrap();
-            assert_eq!(client_verify(&Stream::Tcp(l.accept().await.unwrap().0), &tls, (&[], 0)).await, "NONE");
+            assert_eq!(client_verify(&Stream::Tcp(l.accept().await.unwrap().0), &tls, None, (&[], 0)).await, "NONE");
         });
     }
 
