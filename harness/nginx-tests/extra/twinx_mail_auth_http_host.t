@@ -88,7 +88,7 @@ chmod 0777, $t->testdir() . '/auth.sock';
 $t->run();
 
 is(host(8143, $tcp), '127.0.0.1', 'address with a port');
-is(host(8144, $tcp), 'LocalHost', 'name with a port');
+is(host(8144, $tcp, $v6), 'LocalHost', 'name with a port');
 is(host(8146, $unix), 'localhost', 'unix socket');
 
 SKIP: {
@@ -97,7 +97,7 @@ SKIP: {
 }
 
 sub host {
-	my ($port, $auth) = @_;
+	my ($port, @auth) = @_;
 
 	my $s = IO::Socket::INET->new(
 		Proto => 'tcp',
@@ -107,7 +107,8 @@ sub host {
 
 	$s->syswrite('a01 LOGIN user secret' . CRLF);
 
-	return 'no request' unless IO::Select->new($auth)->can_read(5);
+	my ($auth) = IO::Select->new(grep { $_ } @auth)->can_read(5)
+		or return 'no request';
 	my $c = $auth->accept();
 
 	my $request = '';
