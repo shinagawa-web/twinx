@@ -26,6 +26,7 @@ const PING: u64 = 6;
 const GOAWAY: u64 = 7;
 const WINDOW_UPDATE: u64 = 8;
 const CONTINUATION: u64 = 9;
+const MAX_PUSH_ID: u64 = 13;
 const CONTROL: u8 = 0;
 const ENCODER: u64 = 2;
 const DECODER: u8 = 3;
@@ -1113,6 +1114,14 @@ async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAd
                     session.cancel(sid);
                     return turns.reset.set(Some(NO_ERROR));
                 }
+                Some(Err(Broken::Field(code))) => {
+                    turns.reading.until(|| turns.timing.get().is_some() || turns.answered.get()).await;
+                    let _ = recv.stop(NO_ERROR.into());
+                    session.cancel(sid);
+                    if turns.answered.get() { return }
+                    refuse();
+                    return turns.reset.set(Some(code));
+                }
                 Some(Err(Broken::Flood)) => return session.flooded("", fields.as_ref().map(|fields| (fields, from))),
                 Some(Err(_)) => return,
                 None => break,
@@ -1435,7 +1444,7 @@ fn spelled(fields: &Block) -> usize {
 }
 
 #[derive(Default)]
-struct Frames { buf: Vec<u8>, data: u64, skip: u64, trailers: bool, count: Rc<Count> }
+struct Frames { buf: Vec<u8>, data: u64, skip: u64, trailers: bool, whole: bool, count: Rc<Count> }
 
 impl Frames {
     fn next(&mut self, scan: &mut Option<&mut Scan<'_>>, heads: bool) -> Option<Result<(u64, Vec<u8>), Broken>> {
@@ -1452,10 +1461,13 @@ impl Frames {
             return Some(Ok((DATA, self.cut(piece))));
         }
         let mut at = 0;
-        let (kind, len) = read_varint(&self.buf, &mut at).zip(read_varint(&self.buf, &mut at))?;
+        let kind = read_varint(&self.buf, &mut at)?;
+        if !self.whole && matches!(kind, PRIORITY..=CONTINUATION | MAX_PUSH_ID) { return Some(Err(Broken::Field(FRAME_UNEXPECTED))) }
+        let len = read_varint(&self.buf, &mut at)?;
         if kind != HEADERS || !heads {
             self.buf.drain(..at);
             self.trailers = kind == HEADERS;
+            self.whole |= self.trailers;
             if kind == DATA { self.data = len } else { self.skip = len }
             return Some(Ok((kind, Vec::new())));
         }
