@@ -1086,52 +1086,11 @@ async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: 
         session.status.set(500);
         return (Some(client), End::Done)
     }
-    let mut head = server.proxy_protocol.then(|| crate::proxy_protocol::header(session.remote, session.local));
     if let Some(tcp) = client.tcp().filter(|_| server.nodelay) { let _ = tcp.set_nodelay(true); }
     let rate = |pieces: &[Piece]| crate::conf::size(&String::from_utf8_lossy(&session.eval(pieces, &crate::vars::Now::default()))).unwrap_or(0);
     let rates = (rate(&server.upload_rate), rate(&server.download_rate));
     let Some((mut up, started)) = connect(server, session).await else { if session.status.get() == 200 { session.status.set(502) } return (Some(client), End::Done) };
-    up = match (up, server.proxy_ssl.as_ref().and_then(|s| s.get())) {
-        (up, None) | (up @ (Up::Unix(_) | Up::Tls(_) | Up::Udp(..)), _) => up,
-        (Up::Tcp(mut s), Some(base)) => {
-            if let Some(h) = head.take() && s.write_all(&h).await.is_err() { session.status.set(502); return (Some(client), End::Done) }
-            let now = crate::vars::Now::default();
-            let names = server.proxy_ssl_vars.as_ref().map(|(c, k, prefix)| (crate::vars::text(&session.eval(c, &now)), crate::vars::text(&session.eval(k, &now)), prefix));
-            let tls = match names.filter(|(c, ..)| !c.is_empty()) {
-                Some((c, k, prefix)) => match crate::tls::client_cert(base, (&crate::tls::certificate_path(prefix, &c), &crate::tls::key_path(prefix, &k), server.proxy_ssl_files.2.as_deref()), server.proxy_ssl_cache.as_deref()) {
-                    Ok(tls) => tls,
-                    Err(e) => { session.error(&server.error_log, ERROR, &e, true); session.status.set(500); return (Some(client), End::Done) }
-                },
-                None => base.clone(),
-            };
-            let tls = match session.resumed.borrow().as_ref().filter(|_| server.proxy_ssl_reuse) {
-                Some((group, i)) => group.resuming(*i, &tls),
-                None => tls,
-            };
-            let tls = &tls;
-            let ip = session.upstream.borrow().addr.map_or([127, 0, 0, 1].into(), |a| a.ip());
-            let name = (server.proxy_ssl_server_name || server.proxy_ssl_verify.0).then(|| match (&server.proxy_ssl_name, &server.pass_var) {
-                (Some(pieces), _) | (None, Some(pieces)) => String::from_utf8_lossy(&session.eval(pieces, &now)).into_owned(),
-                (None, None) => server.pass_name.clone().unwrap_or_default(),
-            });
-            let name = name.as_deref().map(ssl_name).filter(|n| !n.is_empty() && n.parse::<IpAddr>().is_err());
-        match crate::tls::connect(s, (ip, name), server.connect_timeout, tls).await {
-            Ok(s) => Up::Tls(Box::new(s)),
-            Err(e) => {
-                let text = match e.kind() {
-                    std::io::ErrorKind::WouldBlock => "upstream timed out (110: Connection timed out) while SSL handshaking to upstream".to_string(),
-                    std::io::ErrorKind::UnexpectedEof => "peer closed connection in SSL handshake while SSL handshaking to upstream".to_string(),
-                    _ if e.raw_os_error().is_some() => format!("peer closed connection in SSL handshake {} while SSL handshaking to upstream", crate::http::os_error(&e)),
-                    _ => format!("SSL_do_handshake() failed (SSL: {e}) while SSL handshaking to upstream"),
-                };
-                session.error(&server.error_log, ERROR, &text, true);
-                session.status.set(502);
-                return (Some(client), End::Done)
-            }
-        }
-        }
-    };
-    session.upstream.borrow_mut().connect = Some(started.elapsed());
+    let head = (server.proxy_protocol && !matches!(up, Up::Tls(_))).then(|| crate::proxy_protocol::header(session.remote, session.local));
     let first = [head.unwrap_or_default(), read].concat();
     let traffic = &session.traffic;
     let piped = match &mut up {
@@ -1226,6 +1185,56 @@ fn tcp_up(s: TcpStream, server: &Server) -> Up {
     let _ = s.set_nodelay(true);
     if server.socket_keepalive { let _ = socket2::SockRef::from(&s).set_keepalive(true); }
     Up::Tcp(s)
+}
+
+enum Unsecured {
+    Next,
+    End,
+}
+
+async fn secure(server: &Server, session: &Session<'_>, up: Up) -> Result<Up, Unsecured> {
+    let (mut s, base) = match (up, server.proxy_ssl.as_ref().and_then(|s| s.get())) {
+        (Up::Tcp(s), Some(base)) => (s, base),
+        (up, _) => return Ok(up),
+    };
+    if server.proxy_protocol && s.write_all(&crate::proxy_protocol::header(session.remote, session.local)).await.is_err() { return Err(Unsecured::End) }
+    let now = crate::vars::Now::default();
+    let names = server.proxy_ssl_vars.as_ref().map(|(c, k, prefix)| (crate::vars::text(&session.eval(c, &now)), crate::vars::text(&session.eval(k, &now)), prefix));
+    let tls = match names.filter(|(c, ..)| !c.is_empty()) {
+        Some((c, k, prefix)) => match crate::tls::client_cert(base, (&crate::tls::certificate_path(prefix, &c), &crate::tls::key_path(prefix, &k), server.proxy_ssl_files.2.as_deref()), server.proxy_ssl_cache.as_deref()) {
+            Ok(tls) => tls,
+            Err(e) => { session.error(&server.error_log, ERROR, &e, true); session.status.set(500); return Err(Unsecured::End) }
+        },
+        None => base.clone(),
+    };
+    let tls = match session.resumed.borrow().as_ref().filter(|_| server.proxy_ssl_reuse) {
+        Some((group, i)) => group.resuming(*i, &tls),
+        None => tls,
+    };
+    let ip = session.upstream.borrow().addr.map_or([127, 0, 0, 1].into(), |a| a.ip());
+    let name = (server.proxy_ssl_server_name || server.proxy_ssl_verify.0).then(|| match (&server.proxy_ssl_name, &server.pass_var) {
+        (Some(pieces), _) | (None, Some(pieces)) => String::from_utf8_lossy(&session.eval(pieces, &now)).into_owned(),
+        (None, None) => server.pass_name.clone().unwrap_or_default(),
+    });
+    let name = name.as_deref().map(ssl_name).filter(|n| !n.is_empty() && n.parse::<IpAddr>().is_err());
+    let e = match crate::tls::connect(s, (ip, name), server.connect_timeout, &tls).await {
+        Ok(s) => return Ok(Up::Tls(Box::new(s))),
+        Err(e) => e,
+    };
+    let text = match e.kind() {
+        std::io::ErrorKind::WouldBlock => return Err(Unsecured::Next),
+        std::io::ErrorKind::UnexpectedEof => "peer closed connection in SSL handshake".to_string(),
+        _ if e.raw_os_error().is_some() => format!("peer closed connection in SSL handshake {}", crate::http::os_error(&e)),
+        _ => {
+            let text = e.to_string();
+            match text.strip_prefix("unexpected error: ").filter(|t| t.starts_with("upstream SSL certificate ")) {
+                Some(refused) => refused.to_string(),
+                None => format!("SSL_do_handshake() failed (SSL: {text})"),
+            }
+        }
+    };
+    session.error(&server.error_log, ERROR, &format!("{text} while SSL handshaking to upstream"), true);
+    Err(Unsecured::Next)
 }
 
 async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)> {
@@ -1341,10 +1350,16 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
         };
         match up {
             Ok(Ok(up)) => {
+                let up = match secure(server, session, up).await {
+                    Ok(up) => up,
+                    Err(Unsecured::Next) => { session.free(true); continue }
+                    Err(Unsecured::End) => { session.free(false); return None }
+                };
                 session.free(false);
                 session.upstream.borrow_mut().connect = Some(started.elapsed());
                 session.info(&server.error_log, || {
-                    let local = match &up { Up::Tcp(s) => s.local_addr().map(|a| a.to_string()).unwrap_or_default(), Up::Unix(_) | Up::Tls(_) | Up::Udp(..) => "unix:".into() };
+                    let tcp = match &up { Up::Tcp(s) => Some(s), Up::Tls(s) => s.tcp(), Up::Unix(_) | Up::Udp(..) => None };
+                    let local = tcp.map_or_else(|| "unix:".into(), |s| s.local_addr().map(|a| a.to_string()).unwrap_or_default());
                     format!("proxy {local} connected to {}", crate::unix::show(&addr))
                 }, true);
                 return Some((up, started))
