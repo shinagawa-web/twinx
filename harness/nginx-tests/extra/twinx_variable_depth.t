@@ -143,26 +143,26 @@ like(http_get('/split/file'), qr/ 404 /,
 
 $t->stop();
 
-is(cycles('self'), '', 'no line, split_clients of itself');
-is(cycles('pair'), '', 'no line, split_clients of each other');
-is(cycles('link'), 'secure_link secure_link', 'lines, secure_link');
-is(cycles('twice'), 'secure_link ' x 3 . 'secure_link',
+is(cycles($t, 'self'), '', 'no line, split_clients of itself');
+is(cycles($t, 'pair'), '', 'no line, split_clients of each other');
+is(cycles($t, 'link'), 'secure_link secure_link', 'lines, secure_link');
+is(cycles($t, 'twice'), 'secure_link ' x 3 . 'secure_link',
 	'lines, secure_link twice');
-is(cycles('md5'), 'arg_h arg_h', 'lines, secure_link_md5');
-is(cycles('root'), 'request_filename request_filename', 'lines, root');
-like(cycles('root_file'), qr/^request_filename( request_filename)+$/,
+is(cycles($t, 'md5'), 'arg_h arg_h', 'lines, secure_link_md5');
+is(cycles($t, 'root'), 'request_filename request_filename', 'lines, root');
+like(cycles($t, 'root_file'), qr/^request_filename( request_filename)+$/,
 	'lines, root, a file');
-is(cycles('alias'), 'request_filename request_filename', 'lines, alias');
-like(cycles('alias_file'), qr/^request_filename( request_filename)+$/,
+is(cycles($t, 'alias'), 'request_filename request_filename', 'lines, alias');
+like(cycles($t, 'alias_file'), qr/^request_filename( request_filename)+$/,
 	'lines, alias, a file');
-is(cycles('split'), '', 'no line, split_clients of the root');
-is(cycles('split_file'), '', 'no line, split_clients of the root, a file');
+is(cycles($t, 'split'), '', 'no line, split_clients of the root');
+is(cycles($t, 'split_file'), '', 'no line, split_clients of the root, a file');
 
 like($t->read_file('link.log'), qr/\[error\] .*cycle while evaluating variable "secure_link", client: 127\.0\.0\.1, server: localhost, request: "GET \/link HTTP\/1\.0", host: "localhost"/,
 	'the line');
 
 sub cycles {
-	my ($name) = @_;
+	my ($t, $name) = @_;
 	return join ' ', $t->read_file("$name.log")
 		=~ /cycle while evaluating variable "(\w+)"/g;
 }
