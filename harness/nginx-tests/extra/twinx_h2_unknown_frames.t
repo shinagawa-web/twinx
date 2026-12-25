@@ -76,16 +76,18 @@ sub answer {
 		select undef, undef, undef, 0.02 if @pieces > 1;
 	}
 
-	my $frames = $s->read(all => [{ type => 'GOAWAY' },
-		{ sid => 1, fin => 1 }]);
+	my $first;
 
-	for my $frame (@$frames) {
+	while (my ($frame) = @{$s->read()}) {
 		my $type = $frame->{type};
-		return "$type $frame->{code}" if $type eq 'GOAWAY';
-		return "$type $frame->{headers}->{':status'}" if $type eq 'HEADERS';
+		$first //= "$type $frame->{code}" if $type eq 'GOAWAY';
+		$first //= "$type $frame->{headers}->{':status'}"
+			if $type eq 'HEADERS';
+		last if $type eq 'GOAWAY'
+			|| $frame->{sid} == 1 && $frame->{flags} & 1;
 	}
 
-	return 'nothing';
+	return $first // 'nothing';
 }
 
 sub head {
