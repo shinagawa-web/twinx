@@ -3140,7 +3140,8 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request, client: Option<&mut Stre
     if let Some(e) = stale.take_if(|e| matches!(refresh, Some(None)) && updating(e)) { noted("UPDATING"); return fastcgi_hit(e) }
     if let Some(e) = stale.take_if(|e| level.fastcgi_cache_background_update && !r.shared.updater && updating(e)) {
         noted("STALE");
-        let (f, level, update) = (f.clone(), level.clone(), updater(r));
+        let (f, tag, level, mut update) = (f.clone(), level as *const Level as usize, level.clone(), updater(r));
+        if let Some(shared) = Rc::get_mut(&mut update.shared) { shared.updated = Some(tag); }
         if let Some(Some(noted)) = refresh { noted.hand_over(); }
         let (zone, key) = (zone.cloned(), key.to_string());
         *r.shared.background.borrow_mut() = Some(crate::clock::spawn_local(async move {
@@ -3294,7 +3295,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     let mut req = ASKED.with_borrow_mut(Vec::pop).unwrap_or_default();
     params.fastcgi(&mut req, r, &Sent::default(), level.fastcgi_keep_conn, body.len());
     crate::fastcgi::stdin(body, !streams, &mut req);
-    let tag = level as *const Level as usize;
+    let tag = r.shared.updated.unwrap_or(level as *const Level as usize);
     let (host, up) = match &f.url {
         None => (Cow::Borrowed(f.host.as_str()), f.upstream.renewed()),
         Some(_) => match Box::pin(async { let (host, uri, _) = upstream_uri(f.into(), r, "").map_err(|_| 500u16)?; resolved(&host, uri, f, level).await }).await { Ok(t) => (Cow::Owned(t.0), Some(t.2)), Err(status) => return special(status) },
