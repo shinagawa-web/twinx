@@ -122,7 +122,26 @@ impl Regex {
     }
 }
 
+fn literal_escapes(p: &str) -> String {
+    let (mut out, mut rest) = (String::new(), p);
+    while let Some(i) = rest.find('\\') {
+        let after = &rest[i + 1..];
+        let border = ["b{start}", "b{end}", "b{start-half}", "b{end-half}"].iter().any(|b| after.starts_with(b));
+        let (escape, len) = match after.chars().next() {
+            Some('<') => ("\\x3c", 1),
+            Some('>') => ("\\x3e", 1),
+            Some('b') if border => ("\\b\\{", 2),
+            c => (&rest[i..i + 1 + c.map_or(0, char::len_utf8)], c.map_or(0, char::len_utf8)),
+        };
+        out += &rest[..i];
+        out += escape;
+        rest = &after[len..];
+    }
+    out + rest
+}
+
 fn new_bytes(p: &str) -> Result<BytesRegex, regex::Error> {
+    let p = &literal_escapes(p);
     if crate::vars::plain(p.as_bytes()) { return regex::bytes::Regex::new(p).map(plain_bytes) }
     let p = String::from_utf8(bytes(p)).map_err(|e| regex::Error::Syntax(e.to_string()))?;
     regex::bytes::Regex::new(&p).map(plain_bytes)
@@ -326,5 +345,30 @@ mod tests {
         assert!(!is("^\\p{Lu}+$", false, b"A\xe9") && is("^\\p{Lu}+$", true, b"a\xe9") && !is("\\P{Lu}", true, b"aA"));
         assert!(!is("\\p{Lm}", false, b"a\xe9") && is("^\\\\p{2}$", false, b"\\pp"));
         assert!(Regex::new("\\p{Nope}", false).is_err() && Regex::new("\\p{L", false).is_err());
+    }
+
+    #[test]
+    fn an_escaped_angle_bracket_is_that_character() {
+        let patterns = [
+            "\\<", "\\>", "\\<\\?php", "\\<!--", "\\</", "\\?\\>", "\\<script", "(\\<|%3C).*script.*(\\>|%3E)", "\\\\<", "\\\\\\<", "\\\\\\\\\\>", "[\\<]", "[^\\>a]", "[\\<-\\>]", "[]\\<]", "\\<+a", "\\>{2}",
+            "\\Q\\<\\E", "\\Q<\\E\\>", "\\Q\\b{start}\\E", "(?i)\\<A", "(?i:\\<)a", "\\ba\\b", "\\Ba", "\\b{start}", "\\b{end}", "a\\b{start-half}", "\\b{end-half}", "\\\\b{2}", "\\b{start}{2}", "\\b\\Q{end}\\E", "[\\b]",
+        ];
+        let subjects = ["", "a", "A", "<a", "<A", "a>", "<", ">", ">>", "=", "]", "\\", "\\<", "\\\\>", "\\a", "\\bb", "b", "<<a", "<?php", "?php", "<!--", "a!--", "</", "a/", "?>", "?a", "<script", "<SCRIPT", "script", "q=description", "q=<script>", "q=%3Cscript%3e", "a{start}", "a{start}}", "{start}", "start", "a{end}", "a{start-half}", "a{end-half}", "\\b{start}", "\x08", "\u{e9}<a", "a b"];
+        let steps = Steps::default();
+        for p in patterns {
+            for caseless in [false, true] {
+                let own = Backtrack::new(p, caseless).unwrap_or_else(|e| panic!("{}", e.shown(p)));
+                let re = bytes_regex(p, caseless).unwrap();
+                assert!(matches!(re, BytesRegex::Plain(..)) || p == "[\\b]", "{p}");
+                for s in subjects {
+                    let spans = own.find(s.as_bytes(), &steps).unwrap();
+                    let expected = spans.map(|spans| spans.into_iter().map(|r| r.map_or(&b""[..], |r| &s.as_bytes()[r]).to_vec()).collect::<Vec<_>>());
+                    let all = |re: &BytesRegex| re.captures(s.as_bytes(), &steps).unwrap().map(|c| (0..c.count()).map(|i| c.get(i).to_vec()).collect::<Vec<_>>());
+                    assert_eq!(all(&re), expected, "{p} {caseless} {s:?}");
+                    if !caseless && s.is_ascii() { assert_eq!(all(&BytesRegex::as_written(p).unwrap()), expected, "{p} {s:?}"); }
+                }
+            }
+        }
+        assert!(bytes_regex("(?\\<n>a)", false).is_err());
     }
 }
