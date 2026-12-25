@@ -41,6 +41,7 @@ pub struct Shared {
     pub nodelay: Cell<bool>,
     pub sent: Cell<usize>,
     pub rewritten: Cell<bool>,
+    pub prefix_lost: Cell<bool>,
     pub unlocated: Cell<bool>,
     pub steps: twinx_engine::backtrack::Steps,
     pub internal: Cell<bool>,
@@ -129,13 +130,13 @@ impl Shared {
     pub fn next(&mut self) {
         let Shared {
             number, unread, finished, limit_rate, vars, geo, unparsed, trailers, cache_status, updater, updated, subrequest, depth, background, mirrors, config, err_status, files, id, fd, completion, gzip,
-            nodelay, rewritten, unlocated, steps, internal, body_read, timedout, reset_timedout, counted, accessed, limited, realip, held, referers, browser, secure_link,
+            nodelay, rewritten, prefix_lost, unlocated, steps, internal, body_read, timedout, reset_timedout, counted, accessed, limited, realip, held, referers, browser, secure_link,
             secure_link_expires, slice_range, userid, userid_ctx, uninitialized, warned, errors, evaluating, cycled, cycle_values, tables, sent,
         } = self;
         (*number, *limit_rate, *steps, *fd) = Default::default();
         (*updater, *updated, *subrequest, *depth) = (false, None, false, 0);
         (err_status.set(0), evaluating.set(0), sent.set(0));
-        for flag in [nodelay, rewritten, unlocated, internal, body_read, timedout, reset_timedout, accessed, cycled] { flag.set(false); }
+        for flag in [nodelay, rewritten, prefix_lost, unlocated, internal, body_read, timedout, reset_timedout, accessed, cycled] { flag.set(false); }
         vars.get_mut().forget();
         (forget(geo), forget(trailers), forget(mirrors), forget(warned), forget(cycle_values));
         (*unread.get_mut(), *finished.get_mut(), *cache_status.get_mut(), *background.get_mut(), *files.get_mut(), *gzip.get_mut()) = Default::default();
@@ -1158,7 +1159,7 @@ pub(crate) mod tests {
         shared.limit_rate.set(5);
         shared.steps.set(1);
         shared.err_status.set(502);
-        for flag in [&shared.nodelay, &shared.rewritten, &shared.unlocated, &shared.internal, &shared.body_read, &shared.timedout, &shared.reset_timedout, &shared.accessed] { flag.set(true); }
+        for flag in [&shared.nodelay, &shared.rewritten, &shared.prefix_lost, &shared.unlocated, &shared.internal, &shared.body_read, &shared.timedout, &shared.reset_timedout, &shared.accessed] { flag.set(true); }
         shared.vars.borrow_mut().put("a", "b".into());
         shared.geo.borrow_mut().push((1, "g".into()));
         shared.trailers.borrow_mut().push(("t".into(), "v".into()));

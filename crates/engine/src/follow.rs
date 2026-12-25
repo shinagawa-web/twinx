@@ -117,12 +117,11 @@ pub struct Going {
     pub tried: bool,
     pub limited: bool,
     pub server_moved: bool,
-    pub location_moved: bool,
 }
 
 impl Default for Going {
     fn default() -> Self {
-        Going { changes: URI_CHANGES, named: None, paged: false, explained: false, valid: true, tried: false, limited: false, server_moved: false, location_moved: false }
+        Going { changes: URI_CHANGES, named: None, paged: false, explained: false, valid: true, tried: false, limited: false, server_moved: false }
     }
 }
 
@@ -260,7 +259,6 @@ fn search<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, s
         out.steps.extend(s.said.take().unwrap_or_default().into_iter().map(Step::Said));
         out.level = s.level;
         going.valid &= !s.moved || s.changed;
-        going.location_moved |= s.moved;
         out.answer = match stop {
             Stop::Return(code, text) => Answer::Return(code, text),
             Stop::Redirect(code, location) => Answer::Redirect(code, location),
