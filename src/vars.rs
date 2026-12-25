@@ -745,6 +745,12 @@ pub struct ProxyHost {
 }
 
 impl ProxyHost {
+    pub fn new(mut host: String, ssl: bool, unix: bool) -> ProxyHost {
+        let default = if ssl { 443 } else { 80 };
+        if !unix && let Some((name, port)) = host.rsplit_once(':') && !port.contains(']') && port.parse() == Ok(default) { host.truncate(name.len()) }
+        ProxyHost { host: host.into(), ssl, unix }
+    }
+
     fn port(&self) -> &str {
         let (default, number) = if self.ssl { ("443", 443) } else { ("80", 80) };
         if self.unix { return "" }

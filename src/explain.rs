@@ -564,7 +564,7 @@ fn proxy_lines(passes: &HashMap<usize, PlainPass>, l: &ReadLocation, level: &Rea
     let uri = if level.try_files.is_some() && !tried { "unevaluated".to_string() } else { uri };
     let mut lines = vec![format!("upstream {} {upstream}", w.at), format!("uri {} {uri}", w.at)];
     let unix = p.unix || host.starts_with("unix:");
-    lines.extend(proxy_header_lines(level, r, Some(ProxyHost { host: host.into(), ssl, unix })));
+    lines.extend(proxy_header_lines(level, r, Some(ProxyHost::new(host, ssl, unix))));
     lines
 }
 

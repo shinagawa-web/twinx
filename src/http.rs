@@ -6509,7 +6509,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let up = up.as_ref().unwrap_or(&p.upstream);
     let get = matches!(r.method.as_str(), "GET" | "HEAD") || r.method == "POST" && level.proxy_cache_post;
     let Ok(cache) = cache_zone(level.proxy_cache.as_ref().filter(|_| get), level, r) else { return special(500) };
-    let mut sent = Sent { proxy_host: Some(ProxyHost { host: host.into(), ssl: p.ssl, unix }), ..Sent::default() };
+    let mut sent = Sent { proxy_host: Some(if p.grpc { ProxyHost { host: host.into(), ssl: p.ssl, unix } } else { ProxyHost::new(host, p.ssl, unix) }), ..Sent::default() };
     let host = sent.proxy_host.as_ref().map_or("", |h| &*h.host);
     let main = if cache.is_some() { level.proxy_cache_key.as_ref().map_or_else(|| [p.scheme(), "://", host, uri.as_str()].concat(), |k| k.render(r, &sent)) } else { String::new() };
     let bypass = cache.is_some() && any_set(&level.proxy_cache_bypass, r, &sent);
