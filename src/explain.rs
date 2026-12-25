@@ -473,7 +473,7 @@ pub fn explain(Accepted { config, passes, .. }: &Accepted, ask: &Ask) -> Result<
     let denied = ended || access.as_ref().is_some_and(|a| a.ends_with("status=403"));
     lines.extend(access);
     if !denied {
-        lines.extend(location.zip(level).map_or_else(Vec::new, |(l, level)| proxy_lines(passes, l, level, r, going.location_moved, going.tried || going.limited)));
+        lines.extend(location.zip(level).map_or_else(Vec::new, |(l, level)| proxy_lines(passes, l, level, r, !going.valid, going.tried || going.limited)));
         lines.extend(level.map_or_else(Vec::new, |level| fastcgi_lines(&names, level, r)));
         lines.extend(location.zip(level).map_or_else(Vec::new, |(l, level)| file_lines(l, level, r, going.limited)));
     }
@@ -1144,6 +1144,14 @@ mod tests {
     fn says_the_uri_a_rewrite_changes() {
         let conf = "location / { rewrite ^/a(.*)$ /b$1 break; proxy_pass http://127.0.0.1:9000/x/; }";
         assert_eq!(explained(&format!("server {{ listen 127.0.0.1:8080;\n{conf}\n}}"), "GET", "http://a:8080/a1?k", &[])[2..5], ["rewrite t:4 /a1 -> /b1?k (break)", "upstream t:4 http://127.0.0.1:9000", "uri t:4 /b1?k"]);
+    }
+
+    #[test]
+    fn says_whether_the_prefix_is_replaced_after_a_rewrite() {
+        let conf = "server { listen 127.0.0.1:8080;\nrewrite ^/a/(.*)$ /i/$1 break;\nrewrite ^/d/(.*)$ /i/$1;\nbreak;\nlocation /i/ {\nrewrite ^/i/l/(.*)$ /i/$1 last;\nproxy_pass http://127.0.0.1:9000/c/;\n}\n}";
+        for (path, uri) in [("/i/x", "/c/x"), ("/i/l/x", "/c/x"), ("/a/x", "/i/x"), ("/a/l/x", "/i/x"), ("/d/x", "/i/x"), ("/d/l/x", "/i/x")] {
+            assert_eq!(script_of(conf, &format!("http://a:8080{path}")).last().unwrap(), &format!("uri t:9 {uri}"), "{path}");
+        }
     }
 
     fn script_of(conf: &str, url: &str) -> Vec<String> {

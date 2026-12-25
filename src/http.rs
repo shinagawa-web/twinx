@@ -2374,6 +2374,10 @@ fn keep_files(server: &Server, level: &Level, prefix: &str, r: &Request) {
     if server.tables.names.files_used() { *r.shared.files.borrow_mut() = Some(crate::vars::Files::of(level, prefix)); }
 }
 
+fn keep_break(r: &Request, s: &Script<'_, Runtime>) {
+    if s.moved && !s.changed { r.shared.prefix_lost.set(true); }
+}
+
 async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (prefix, level, auto): Found<'a>, mut client: Option<&mut Stream>) -> (Box<Response>, &'a Level, Option<Request>) {
     let unlocated = r.shared.unlocated.replace(false);
     let decided = r.shared.accessed.take().then(|| r.shared.limited.take());
@@ -2386,14 +2390,15 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
         Ok(()) if auto => return (Box::new(redirect(301, format!("{}/{}", escape_uri(&r.uri), args(r)))), level, None),
         Ok(()) => {}
     }
-    r.shared.rewritten.set(false);
+    r.shared.rewritten.set(r.shared.prefix_lost.get());
     prepare(server, level, prefix, r);
     let mut to = Cow::Borrowed(r);
     let mut s = Script::new(level, false);
     let scripted = !level.script.is_empty();
     let stop = if scripted { script(&mut to, &level.script, &mut s) } else { Stop::No };
     let other = (s.level.fastcgi_id, s.level.memcached_id) != (level.fastcgi_id, level.memcached_id);
-    let (level, moved) = (s.level, s.moved);
+    keep_break(r, &s);
+    let (level, moved) = (s.level, r.shared.prefix_lost.get());
     if scripted { uninitialized_warn(r, server, level); }
     if s.proxied && level.proxy.is_none() && !other { log_at(level, r, "alert", "no upstream configuration", ""); return (Box::new(special(500)), level, None); }
     if let Some(resp) = ended(&to, level, stop) { return (resp, level, owned(to)); }
@@ -4313,6 +4318,7 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
         if let Some(last) = &last { to.upstream_past.clone_from(&last.upstream_past); }
         pass_states(&mut resp, &mut to);
         to.upstream = std::mem::take(&mut resp.upstream);
+        if named.is_none() { to.shared.prefix_lost.set(false); }
         if named.is_none() && !["HEAD", "GET"].contains(&to.method.as_str()) { to.method = "GET".to_string(); }
         let status = error_page_status(ep, resp.status);
         to.shared.err_status.set(status);
@@ -4715,7 +4721,10 @@ async fn post_action(server: &Server, r: &Request, level: &Level, client: Option
     let Some(url) = &level.post_action else { return };
     let named = server.locations.iter().find(|l| matches!(l.kind, Match::Named) && &l.path == url);
     let mut to = r.clone();
-    if named.is_none() { to.redirect(url.split('?').next().unwrap_or_default().to_string(), url.clone()); }
+    if named.is_none() {
+        to.redirect(url.split('?').next().unwrap_or_default().to_string(), url.clone());
+        to.shared.prefix_lost.set(false);
+    }
     to.set_internal();
     let found = named.map_or_else(|| located(server, &to, &to.uri), |l| (l.path.as_str(), &l.level, false));
     let (mut resp, at, last) = answer(server, &to, Ok(()), found, client).await;
@@ -5409,6 +5418,7 @@ async fn answer<'a, 'r>(server: &'a Server, r: &'r Request, parsed: Result<(), u
             if resp.as_get && next.method != "HEAD" { next.method = "GET".to_string(); }
             let uri = match goal { Goal::Uri(uri) => uri, Goal::Named => target.split('?').next().unwrap_or_default().to_string() };
             next.redirect(uri, target);
+            if !rewritten { next.shared.prefix_lost.set(false); }
             let found = located(server, &to, &to.uri);
             if rewritten || redirects > 10 { Ok(found) } else { server_rewrite(server, &mut to, found) }
         };
@@ -5438,6 +5448,7 @@ fn server_rewrite<'a>(server: &'a Server, to: &mut Cow<'_, Request>, found: Foun
     keep_files(server, &server.level, "", to);
     let mut s = Script { proxied: false, ..Script::new(&server.level, false) };
     let stop = script(to, &server.level.script, &mut s);
+    keep_break(to, &s);
     match ended(to, s.level, stop) {
         Some(resp) => { to.shared.unlocated.set(false); Err((resp, s.level)) }
         None if s.moved => Ok(located(server, to, &to.uri)),
