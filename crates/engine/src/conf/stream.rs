@@ -940,6 +940,7 @@ impl Builder<'_> {
 
     pub fn stream_level(&mut self, block: &[Directive], ctx: u16, context: Context, mut p: StreamLevel) -> Result<StreamLevel, String> {
         let mut access: Option<Vec<(Option<crate::geo::Net>, bool)>> = None;
+        let mut real_from: Option<Vec<crate::geo::Net>> = None;
         let mut logs: Option<super::log::AccessList> = None;
         let mut errors: Option<Vec<super::log::ErrorPlain>> = None;
         let mut conns: Option<(Vec<Vec<String>>, Vec<crate::limit::ConnPlain>)> = None;
@@ -1109,7 +1110,7 @@ impl Builder<'_> {
                     Ok(pieces) => p.sets.push((d.args[0][1..].to_ascii_lowercase(), pieces)),
                     Err(name) => self.unimplemented_stream(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
                 },
-                "set_real_ip_from" => p.real_ip_from.extend(self.real_ip_from(d)?),
+                "set_real_ip_from" => real_from.get_or_insert_default().extend(self.real_ip_from(d)?),
                 "allow" | "deny" => {
                     access.get_or_insert_default().push((access_net(&d.args[0]).map_err(at)?, d.name == "allow"));
                     self.obsolete.extend(crate::geo::low_bits(&d.args[0], &d.at));
@@ -1141,6 +1142,7 @@ impl Builder<'_> {
             }
         }
         if let Some(access) = access { p.access = access }
+        if let Some(from) = real_from { p.real_ip_from = from }
         if let Some((_, conns)) = conns { p.conn_limits = conns }
         if let Some(logs) = logs { p.access_log = logs.written() }
         if let Some(errors) = errors { p.error_log = errors }
