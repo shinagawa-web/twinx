@@ -3293,11 +3293,10 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request, client: Option<&mut Stre
         noted("STALE");
         let (f, tag, level, mut update) = (f.clone(), level as *const Level as usize, level.clone(), updater(r));
         if let Some(shared) = Rc::get_mut(&mut update.shared) { shared.updated = Some(tag); }
-        if let Some(Some(noted)) = refresh { noted.hand_over(); }
-        let (zone, key) = (zone.cloned(), key.to_string());
+        let refreshed = refresh.flatten().map(crate::cache::Refresh::keep);
         *r.shared.background.borrow_mut() = Some(crate::clock::spawn_local(async move {
             Box::pin(fastcgi(&f, &level, &update, None)).await;
-            if let Some(zone) = zone { zone.release(&key); }
+            drop(refreshed);
         }));
         return fastcgi_hit(e);
     }
@@ -5931,11 +5930,10 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         noted("STALE");
         let (p, tag, level, mut update, prefix) = (p.clone(), level as *const Level as usize, level.clone(), updater(r), prefix.to_string());
         if let Some(shared) = Rc::get_mut(&mut update.shared) { shared.updated = Some(tag); }
-        if let Some(Some(noted)) = refresh { noted.hand_over(); }
-        let (zone, key) = (cache.cloned(), key.to_string());
+        let refreshed = refresh.flatten().map(crate::cache::Refresh::keep);
         *r.shared.background.borrow_mut() = Some(crate::clock::spawn_local(async move {
             Box::pin(proxy(&p, &level, &update, &prefix, None)).await;
-            if let Some(zone) = zone { zone.release(&key); }
+            drop(refreshed);
         }));
         return hit(e);
     }
