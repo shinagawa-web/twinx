@@ -18,6 +18,43 @@ pub struct Log {
     pub syslog: Option<Syslog>,
     pub unix: std::sync::OnceLock<(std::os::unix::net::UnixDatagram, PathBuf)>,
     pub alerts: std::sync::OnceLock<Vec<std::sync::Weak<Log>>>,
+    pub path: std::sync::OnceLock<PathBuf>,
+}
+
+#[derive(Debug)]
+pub struct Lost {
+    full: bool,
+    text: String,
+}
+
+fn put(mut file: &File, path: &Path, data: &[u8], gzip: bool) -> Option<Lost> {
+    let (full, why) = match file.write(data) {
+        Ok(n) if n == data.len() => return None,
+        Ok(_) if gzip => (false, "failed".into()),
+        Ok(n) => (false, format!("was incomplete: {n} of {}", data.len())),
+        Err(e) => (e.raw_os_error() == Some(libc::ENOSPC), format!("failed {}", crate::http::os_error(&e))),
+    };
+    Some(Lost { full, text: format!("write() to \"{}\" {why}", twinx_engine::try_files::path_text(path)) })
+}
+
+#[derive(Debug, Default)]
+pub struct Failures {
+    full: std::sync::atomic::AtomicI64,
+    told: std::sync::atomic::AtomicI64,
+}
+
+impl Failures {
+    pub fn full(&self) -> bool {
+        let at = self.full.load(std::sync::atomic::Ordering::Relaxed);
+        at != 0 && at == crate::clock::seconds()
+    }
+
+    pub fn note(&self, lost: Lost, tell: impl FnOnce(&str)) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let now = crate::clock::seconds();
+        if lost.full { self.full.store(now, Relaxed) }
+        if self.told.try_update(Relaxed, Relaxed, |at| (now - at > 59).then_some(now)).is_ok() { tell(&lost.text) }
+    }
 }
 
 static PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -37,7 +74,7 @@ thread_local! {
 #[cfg(test)]
 impl Log {
     pub fn file(file: File) -> Log {
-        Log { file: file.into(), syslog: None, unix: std::sync::OnceLock::new(), alerts: std::sync::OnceLock::new() }
+        Log { file: file.into(), syslog: None, unix: std::sync::OnceLock::new(), alerts: std::sync::OnceLock::new(), path: std::sync::OnceLock::new() }
     }
 }
 
@@ -62,6 +99,14 @@ impl Log {
             Some(s) => file.write(&message(s, line)).map(drop),
             None => file.write_all(line),
         }
+    }
+
+    pub fn put(&self, data: &[u8], gzip: bool) -> Option<Lost> {
+        if self.syslog.is_some() {
+            let _ = self.write_all(data);
+            return None
+        }
+        put(self.file.get()?, self.path.get().map_or(Path::new(""), PathBuf::as_path), data, gzip)
     }
 
     fn alert(&self, msg: &str) {
@@ -89,6 +134,7 @@ pub struct AccessLog {
     pub condition: Option<Template>,
     pub gzip: Option<u32>,
     pub buffer: Option<Arc<Buffer>>,
+    pub failures: Failures,
 }
 
 #[derive(Debug)]
@@ -109,19 +155,31 @@ impl Buffer {
         Buffer { file, size, flush, gzip, held: Mutex::new((Vec::new(), None)), known: false.into() }
     }
 
-    pub fn write(self: &Arc<Self>, line: &[u8]) {
+    pub fn write(self: &Arc<Self>, line: &[u8], lost: &mut dyn FnMut(Lost)) {
         if !self.known.swap(true, std::sync::atomic::Ordering::Relaxed) { self.register() }
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        if held.0.len() + line.len() > self.size { self.out(&mut held) }
-        if line.len() > self.size { drop(self.file.write_all(&self.pack(line))); return }
+        if held.0.len() + line.len() > self.size && let Some(l) = self.out(&mut held) { lost(l) }
+        if line.len() > self.size {
+            if let Some(l) = self.put(line) { lost(l) }
+            return
+        }
         if held.0.is_empty() { held.1 = self.flush.map(|f| Instant::now() + f) }
         held.0.extend_from_slice(line);
     }
 
-    fn out(&self, held: &mut (Vec<u8>, Option<Instant>)) {
-        if !held.0.is_empty() { drop(self.file.write_all(&self.pack(&held.0))) }
+    fn out(&self, held: &mut (Vec<u8>, Option<Instant>)) -> Option<Lost> {
+        let lost = if held.0.is_empty() { None } else { self.put(&held.0) };
         held.0.clear();
         held.1 = None;
+        lost
+    }
+
+    fn put(&self, data: &[u8]) -> Option<Lost> {
+        self.file.put(&self.pack(data), self.gzip.is_some())
+    }
+
+    fn flush(&self, held: &mut (Vec<u8>, Option<Instant>)) {
+        if let Some(l) = self.out(held) { self.file.alert(&l.text) }
     }
 
     fn pack<'a>(&self, data: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
@@ -140,7 +198,7 @@ impl Buffer {
                 let now = Instant::now();
                 each(|b| {
                     let mut held = b.held.lock().unwrap_or_else(|e| e.into_inner());
-                    if held.1.is_some_and(|d| d <= now) { b.out(&mut held) }
+                    if held.1.is_some_and(|d| d <= now) { b.flush(&mut held) }
                 });
             });
         });
@@ -162,7 +220,7 @@ pub fn gzip(data: &[u8], level: u32) -> Vec<u8> {
 }
 
 pub fn flush_all() {
-    each(|b| b.out(&mut b.held.lock().unwrap_or_else(|e| e.into_inner())));
+    each(|b| b.flush(&mut b.held.lock().unwrap_or_else(|e| e.into_inner())));
 }
 
 thread_local! { static LINE: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) }; }
@@ -170,23 +228,21 @@ thread_local! { static LINE: std::cell::Cell<Vec<u8>> = const { std::cell::Cell:
 impl AccessLog {
     pub fn write(&self, level: &Level, r: &Request, s: &Sent) {
         let skip = self.condition.as_ref().map(|c| c.render(r, s)).is_some_and(|c| c.is_empty() || c == "0");
-        if skip { return; }
+        if skip || self.failures.full() { return; }
         let mut line = LINE.take();
         line.clear();
         self.format.line.log_line(r, s, self.format.escape, &mut line);
         line.push(b'\n');
         let buffer = self.buffer.as_ref();
         if let (None, Some(level)) = (buffer, self.gzip) { line = gzip(&line, level) }
+        let mut lost = |l| self.failures.note(l, |text| crate::http::log_lost(level, r, text));
         match (&self.target, buffer) {
-            (Target::File(_), Some(buffer)) => buffer.write(&line),
-            (Target::File(file), None) => drop(file.write_all(&line)),
+            (Target::File(_), Some(buffer)) => buffer.write(&line, &mut lost),
+            (Target::File(file), None) => if let Some(l) = file.put(&line, self.gzip.is_some()) { lost(l) },
             (Target::Path(_), _) if !level.alias.as_deref().unwrap_or(&level.root).is_dir() => {}
             (Target::Path(path), _) => {
                 let path = twinx_engine::try_files::os_path(&path.render(r, s));
-                match &level.log_cache {
-                    Some(cache) => cache.write(&path, &line),
-                    None => drop(open(&path).and_then(|mut f| f.write_all(&line))),
-                }
+                if let Some(l) = write_path(level.log_cache.as_deref(), &path, &line) { lost(l) }
             }
         }
         if line.capacity() <= 4096 { LINE.set(line) }
@@ -201,6 +257,13 @@ pub fn creating() -> OpenOptions {
 
 pub fn open(path: &Path) -> std::io::Result<File> {
     creating().append(true).open(path)
+}
+
+pub fn write_path(cache: Option<&Cache>, path: &Path, line: &[u8]) -> Option<Lost> {
+    match cache {
+        Some(cache) => cache.write(path, line),
+        None => put(&open(path).ok()?, path, line, false),
+    }
 }
 
 #[derive(Debug)]
@@ -226,7 +289,7 @@ impl Cache {
         Cache { max, inactive, min_uses, valid, entries: Mutex::new(Vec::new()) }
     }
 
-    pub(crate) fn write(&self, path: &Path, data: &[u8]) {
+    fn write(&self, path: &Path, data: &[u8]) -> Option<Lost> {
         let now = Instant::now();
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         entries.retain(|e| now - e.used <= self.inactive);
@@ -234,12 +297,12 @@ impl Cache {
         let new = found.is_none();
         let mut e = found.unwrap_or(Entry { path: path.to_path_buf(), file: None, uses: 0, opened: now, used: now });
         if e.file.is_none() || now - e.opened >= self.valid { (e.file, e.opened) = (open(path).ok(), now); }
-        let Some(file) = &mut e.file else { return };
-        let _ = file.write_all(data);
+        let lost = put(e.file.as_ref()?, path, data, false);
         (e.uses, e.used) = (e.uses + 1, now);
         if e.uses < self.min_uses { e.file = None; }
         if new && entries.len() >= self.max { entries.pop(); }
         entries.insert(0, e);
+        lost
     }
 }
 
@@ -253,7 +316,7 @@ mod tests {
         let out = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         out.connect(socket.local_addr().unwrap()).unwrap();
         let syslog = |severity, hostname: Option<&str>| Syslog { facility: 1, severity, tag: "t".into(), hostname: hostname.map(str::to_string) };
-        let log = Log { file: File::from(std::os::fd::OwnedFd::from(out.try_clone().unwrap())).into(), syslog: Some(syslog(None, Some("h"))), unix: std::sync::OnceLock::new(), alerts: std::sync::OnceLock::new() };
+        let log = Log { file: File::from(std::os::fd::OwnedFd::from(out.try_clone().unwrap())).into(), syslog: Some(syslog(None, Some("h"))), unix: std::sync::OnceLock::new(), alerts: std::sync::OnceLock::new(), path: std::sync::OnceLock::new() };
         let mut buf = [0u8; 512];
         for (line, pri) in [("2026/12/03 01:00:00 [warn] 1#0: x\n", "<12>"), ("2026/12/03 01:00:00 [bogus] 1#0: x\n", "<11>"), ("short", "<11>")] {
             log.write_all(line.as_bytes()).unwrap();
@@ -274,7 +337,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let out = dir.join("error.log");
         let main = Arc::new(Log::file(OpenOptions::new().create(true).append(true).open(&out).unwrap()));
-        let syslog = Arc::new(Log { file: std::sync::OnceLock::new(), syslog: Some(Syslog { facility: 23, severity: None, tag: "nginx".into(), hostname: None }), unix: std::sync::OnceLock::new(), alerts: std::sync::OnceLock::new() });
+        let syslog = Arc::new(Log { file: std::sync::OnceLock::new(), syslog: Some(Syslog { facility: 23, severity: None, tag: "nginx".into(), hostname: None }), unix: std::sync::OnceLock::new(), alerts: std::sync::OnceLock::new(), path: std::sync::OnceLock::new() });
         let missing = dir.join("missing.sock");
         syslog.unix.set((std::os::unix::net::UnixDatagram::unbound().unwrap(), missing.clone())).unwrap();
         syslog.alerts.set(vec![Arc::downgrade(&main), Arc::downgrade(&syslog)]).unwrap();
@@ -310,12 +373,12 @@ mod tests {
         let long = [vec![b'b'; 99], b"\n".to_vec()].concat();
         let mut plain = Vec::new();
         for line in [&short, &short, &short, &long, &short] {
-            buffer.write(line);
+            buffer.write(line, &mut |l| panic!("{l:?}"));
             plain.extend_from_slice(line);
         }
         assert!(!std::fs::read(&path).unwrap().is_empty());
-        buffer.out(&mut buffer.held.lock().unwrap());
-        buffer.out(&mut buffer.held.lock().unwrap());
+        assert!(buffer.out(&mut buffer.held.lock().unwrap()).is_none());
+        assert!(buffer.out(&mut buffer.held.lock().unwrap()).is_none());
         let data = std::fs::read(&path).unwrap();
         let (mut rest, mut members, mut out) = (&data[..], Vec::new(), Vec::new());
         while !rest.is_empty() {

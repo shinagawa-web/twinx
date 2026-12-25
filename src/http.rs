@@ -6168,6 +6168,11 @@ pub(crate) fn log_to(logs: &[(Arc<crate::log::Log>, usize)], r: &Request, severi
     log_line(logs, severity, r.shared.number, format_args!("{msg}{}", About(r, upstream, None)))
 }
 
+pub(crate) fn log_lost(level: &Level, r: &Request, msg: &str) {
+    let (doing, uri) = if r.shared.subrequest { ("sending response to client", Some(&*r.uri)) } else { ("logging request", None) };
+    log_line(&level.error_log, "alert", r.shared.number, format_args!("{msg} while {doing}{}", About(r, "", uri)))
+}
+
 struct About<'a>(&'a Request, &'a str, Option<&'a str>);
 
 impl std::fmt::Display for About<'_> {
