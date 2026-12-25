@@ -303,8 +303,8 @@ fn hash_init_as_nginx() {
     let keys: Vec<Option<&str>> = many.iter().map(|k| Some(k.as_str())).collect();
     assert_eq!(hash_init(&crate::host::Os, "h", &keys, 1, 64).unwrap_err(), "could not build h, you should increase h_max_size: 1");
     let mut wildcards = HashKeys::default();
-    ["*.a.com", ".b.com", "www.c.*"].iter().for_each(|k| wildcards.add(k, true));
-    assert_eq!(wildcards.exact, ["b.com"]);
+    ["*.a.com", ".b.com", "www.c.*", "b.com", ".a.com", "*.b.com", "d.com", ".d.com"].iter().for_each(|k| wildcards.add(k, true));
+    assert_eq!(wildcards.exact, ["d.com"]);
     assert_eq!(wildcards.head, [b"com.a.".to_vec(), b"com.b".to_vec()]);
     assert_eq!(wildcards.tail, [b"www.c".to_vec()]);
     let c = build_text("http { proxy_headers_hash_max_size 1; server { } }").unwrap();
