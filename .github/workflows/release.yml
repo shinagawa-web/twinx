@@ -45,10 +45,34 @@ jobs:
             exit 1
           fi
 
+      - name: Refuse a tag that does not exist
+        if: inputs.tag != ''
+        env:
+          TAG_INPUT: ${{ inputs.tag }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          tags=$(git ls-remote --tags "$REPO_URL")
+          if ! cut -f2 <<<"$tags" | grep -Fx -e "refs/tags/$TAG_INPUT" >/dev/null; then
+            echo "release: the tag $TAG_INPUT does not exist" >&2
+            exit 1
+          fi
+
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag || github.sha }}
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
+          fetch-depth: ${{ inputs.tag && '0' || '1' }}
           persist-credentials: false
+
+      - name: Refuse a tag whose commit is not on main
+        if: inputs.tag != ''
+        env:
+          TAG_INPUT: ${{ inputs.tag }}
+        run: |
+          commit=$(git rev-parse HEAD)
+          if ! git merge-base --is-ancestor "$commit" refs/remotes/origin/main; then
+            echo "release: the tag $TAG_INPUT is on $commit, which is not on main" >&2
+            exit 1
+          fi
 
       - name: Choose the commit and the tag, and check Cargo.toml's version and that a new tag does not exist yet
         id: target
