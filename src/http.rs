@@ -3160,7 +3160,7 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request, client: Option<&mut Stre
     let revalidate = stale.as_ref().filter(|_| level.fastcgi_cache_revalidate && !scarce && !far);
     let stored = zone.filter(|_| !scarce && !far && !matches!(locked, Some(None)));
     let failed = Cell::new(Cause::Named("error"));
-    let mut resp = Box::pin(fastcgi_fetch(f, level, r, client, (zone, if bypass { Err(&main) } else { Ok(&key) }, stored, revalidate), &failed)).await;
+    let mut resp = Box::pin(fastcgi_fetch(f, level, r, client, (zone, (&main, (!bypass).then_some(&*key)), stored, revalidate), &failed)).await;
     if let Some(store) = resp.rest.as_mut().and_then(|rest| rest.store.as_mut()) {
         store.lock = locked.flatten().flatten();
         store.refreshed = refresh.flatten().map(crate::cache::Refresh::keep);
@@ -3280,7 +3280,7 @@ fn came_with(at: usize, opening: Option<(usize, usize)>, parts: &[(usize, usize)
     parts.iter().rev().chain(&opening).find(|p| p.0 < at).map_or(0, |p| p.1 + at - p.0)
 }
 
-type FastcgiCache<'a> = (Option<&'a Arc<crate::cache::Zone>>, Result<&'a str, &'a str>, Option<&'a Arc<crate::cache::Zone>>, Option<&'a crate::cache::Found>);
+type FastcgiCache<'a> = (Option<&'a Arc<crate::cache::Zone>>, (&'a str, Option<&'a str>), Option<&'a Arc<crate::cache::Zone>>, Option<&'a crate::cache::Found>);
 
 async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option<&mut Stream>, (zone, key, stored, revalidate): FastcgiCache<'_>, failed: &Cell<Cause>) -> Response {
     let fail = |cause: &'static str| failed.set(Cause::Named(cause));
@@ -3538,7 +3538,8 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     let buffered = !unbuffered(&headers);
     if let (Some(z), Some(e), 304) = (zone, revalidate, status) {
         *r.shared.cache_status.borrow_mut() = Some("REVALIDATED");
-        if let Some(valid) = crate::cache::validity(&level.fastcgi_cache_valid, e.status) { z.renew(key.unwrap_or_else(|main| main), (crate::clock::seconds() + valid.as_secs() as i64, 0), None); }
+        let vary = headers.iter().any(|h| h.0.eq_ignore_ascii_case("vary")).then(|| crate::cache::vary(&headers)).flatten().filter(|_| !ignored("vary"));
+        if let Some(valid) = crate::cache::validity(&level.fastcgi_cache_valid, e.status) { z.renew(key.1.unwrap_or(key.0), (crate::clock::seconds() + valid.as_secs() as i64, 0), vary.map(|v| (v, &r.headers[..]))); }
         return seen.on(fastcgi_hit(e.again()));
     }
     let accel = |name: &str| headers.iter().filter(|_| !ignored(name)).find(|h| h.0.eq_ignore_ascii_case(name)).map(|h| h.1.to_string());
@@ -3599,16 +3600,17 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     resp
 }
 
-fn fastcgi_entry((zone, key): (&Arc<crate::cache::Zone>, Result<&str, &str>), (level, r): (&Level, &Request), (status, ctype, headers): (u16, Option<&str>, &crate::vars::Lines), length: Option<usize>) -> Result<Option<Store>, String> {
+fn fastcgi_entry((zone, (main, key)): (&Arc<crate::cache::Zone>, (&str, Option<&str>)), (level, r): (&Level, &Request), (status, ctype, headers): (u16, Option<&str>, &crate::vars::Lines), length: Option<usize>) -> Result<Option<Store>, String> {
     let now = crate::clock::seconds();
     let valid = crate::cache::said(headers, &level.fastcgi_ignore_headers, now).and_then(|(until, updating)| until.or_else(|| crate::cache::validity(&level.fastcgi_cache_valid, status).map(|t| now.saturating_add(t.as_secs() as i64))).map(|u| (u, updating)));
-    let Some((until, updating)) = valid else { return Ok(None) };
-    let key = key.map_or_else(|main| { let (key, looked) = zone.resolved(main, &r.headers); zone.used(&looked); key }, Cow::Borrowed).into_owned();
-    let temp = if zone.use_temp { zone.temp_open((level.fastcgi_temp_path.as_path(), level.fastcgi_temp_levels.as_slice())) } else { zone.temp_beside((&*key, &*key).into(), (&[], &r.headers)) }?;
+    let vary = if level.fastcgi_ignore_headers.iter().any(|i| i == "vary") { Some(Vec::new()) } else { crate::cache::vary(headers) };
+    let Some(((until, updating), vary)) = valid.zip(vary) else { return Ok(None) };
+    let key = key.map_or_else(|| { let (key, looked) = zone.resolved(main, &r.headers); zone.used(&looked); key }, Cow::Borrowed).into_owned();
     let md5 = crate::cache::digest(&key);
+    let temp = if zone.use_temp { zone.temp_open((level.fastcgi_temp_path.as_path(), level.fastcgi_temp_levels.as_slice())) } else { zone.temp_beside(crate::cache::At(main, &key, Some(md5)), (&vary, &r.headers)) }?;
     let fields = fastcgi_fields(headers).iter().map(|h| (h.0.to_string(), h.1.to_string())).collect();
     let times = (until, updating, crate::cache::stale_if_error(headers, &level.fastcgi_ignore_headers));
-    Ok(Some(Store { file: None, zone: Some(zone.clone()), keys: (key.clone(), key, md5), head: (status, ctype.map(str::to_string), fields), told: (length, None, headers.clone()), times, vary: Default::default(), raw: Kept::default(), lock: None, refreshed: None, temp, filling: None, log: (level.error_log.clone(), r.shared.number, About(r, "", None).to_string()) }))
+    Ok(Some(Store { file: None, zone: Some(zone.clone()), keys: (main.to_string(), key, md5), head: (status, ctype.map(str::to_string), fields), told: (length, None, headers.clone()), times, vary: if vary.is_empty() { Default::default() } else { (vary, r.headers.to_vec()) }, raw: Kept::default(), lock: None, refreshed: None, temp, filling: None, log: (level.error_log.clone(), r.shared.number, About(r, "", None).to_string()) }))
 }
 
 async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
