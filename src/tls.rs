@@ -697,6 +697,15 @@ impl TicketKey {
     }
 }
 
+const TLS13_TICKET_LIFETIME: u64 = 7 * 24 * 60 * 60;
+
+thread_local! { static SEALED_TLS13: Cell<bool> = const { Cell::new(false) } }
+
+fn is_tls13(session: &[u8]) -> bool {
+    let name = match session { [1, n, ..] => 1 + usize::from(*n), _ => 0 };
+    session.get(1 + name..3 + name) == Some(&[3, 4])
+}
+
 #[derive(Debug)]
 struct Timed<T>(T, u64, [u8; 32]);
 
@@ -717,10 +726,12 @@ impl rustls::server::ProducesTickets for Timed<Rotated> {
     }
 
     fn lifetime(&self) -> u32 {
-        self.1.min(u32::MAX.into()) as u32
+        let most = if SEALED_TLS13.with(Cell::get) { TLS13_TICKET_LIFETIME } else { u32::MAX.into() };
+        self.1.min(most) as u32
     }
 
     fn encrypt(&self, plain: &[u8]) -> Option<Vec<u8>> {
+        SEALED_TLS13.with(|s| s.set(is_tls13(plain)));
         self.0.encrypt(&[&self.2[..], &Self::stamp(plain)].concat())
     }
 
@@ -2801,6 +2812,22 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let (one, same, other) = (keyed([1; 32]), keyed([1; 32]), keyed([2; 32]));
         let ticket = one.encrypt(b"t").unwrap();
         assert_eq!((same.decrypt(&ticket), other.decrypt(&ticket)), (Some(b"t".to_vec()), None));
+    }
+
+    #[test]
+    fn tls13_tickets_name_seven_days_at_most() {
+        use rustls::server::ProducesTickets;
+        let named = |timeout, session: &[u8]| {
+            let tickets = Timed(Rotated::new(None, Vec::new()).unwrap(), timeout, [0; 32]);
+            tickets.encrypt(session).unwrap();
+            tickets.lifetime()
+        };
+        for session in [&[0, 3, 4, 19, 1][..], &[1, 2, 3, 3, 3, 4, 19, 1]] {
+            assert_eq!((named(2592000, session), named(3600, session)), (604800, 3600));
+        }
+        for session in [&[0, 3, 3, 3, 4][..], &[1, 2, 3, 4, 3, 3, 192, 47]] {
+            assert_eq!((named(2592000, session), named(3600, session)), (2592000, 3600));
+        }
     }
 
     async fn listener() -> (tokio::net::TcpListener, SocketAddr) {
