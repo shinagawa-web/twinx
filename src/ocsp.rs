@@ -1,8 +1,9 @@
 use std::io::{ErrorKind, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+use twinx_engine::tls_keys::{responder_addrs, responder_literal};
 use x509_parser::prelude::*;
 
 pub use crate::conf::Ocsp;
@@ -100,8 +101,11 @@ fn status(ocsp: &Ocsp, cert: &X509Certificate, issuer: &X509Certificate) -> Opti
     let (id, now) = (cert_id(cert, issuer), chrono::Utc::now().timestamp());
     let zone = ocsp.cache.as_deref().and_then(Zone::find);
     if let Some(status) = zone.and_then(|z| z.lookup(&id, now)) { return Some(status) }
-    let url = ocsp.responder.clone().filter(|u| !u.is_empty()).or_else(|| responder(cert))?;
-    let (status, next) = verify(&fetch(&url, &request(&id), TIMEOUT)?, &id, issuer, now, true)?;
+    let (url, addrs) = match ocsp.responder.clone().filter(|u| !u.is_empty()) {
+        Some(url) => (url, ocsp.addrs.clone()),
+        None => responder(cert).map(|url| { let addrs = responder_literal(&url).into_iter().collect(); (url, addrs) })?,
+    };
+    let (status, next) = verify(&fetch(&url, &addrs, &request(&id), TIMEOUT)?, &id, issuer, now, true)?;
     if let Some(z) = zone { z.store(&id, status, next.unwrap_or(now + 3600), now) }
     Some(status)
 }
@@ -110,21 +114,23 @@ pub fn request(id: &[u8]) -> Vec<u8> {
     der(0x30, &der(0x30, &der(0x30, &der(0x30, id))))
 }
 
-pub type Source = (String, Vec<u8>, Vec<u8>, Vec<u8>);
+pub type Source = (String, Vec<SocketAddr>, Vec<u8>, Vec<u8>, Vec<u8>);
 
 pub fn stapled(chain: &[rustls::pki_types::CertificateDer], trusted: &[rustls::pki_types::CertificateDer], responder_url: Option<&str>, host: &dyn twinx_engine::host::Host) -> Result<Option<Source>, String> {
     let Some((_, cert)) = chain.first().and_then(|d| X509Certificate::from_der(d).ok()) else { return Ok(None) };
     let issued = |d: &&rustls::pki_types::CertificateDer| X509Certificate::from_der(d).is_ok_and(|(_, c)| c.subject().as_raw() == cert.issuer().as_raw() && cert.verify_signature(Some(c.public_key())).is_ok());
     let issuer_der = chain[1..].iter().chain(trusted).find(issued).ok_or_else(|| "issuer certificate not found for certificate".to_string())?;
     let Ok((_, issuer)) = X509Certificate::from_der(issuer_der) else { return Ok(None) };
-    let url = responder_url.filter(|u| !u.is_empty()).map(str::to_string).or_else(|| responder(&cert)).ok_or_else(|| "no OCSP responder URL in the certificate".to_string())?;
-    if let Some(e) = twinx_engine::tls_keys::responder_error(&url, host) { return Err(e) }
+    let configured = responder_url.filter(|u| !u.is_empty());
+    let url = configured.map(str::to_string).or_else(|| responder(&cert)).ok_or_else(|| "no OCSP responder URL in the certificate".to_string())?;
+    let found = responder_addrs(&url, host).map_err(|e| format!("{e} in the certificate"))?;
+    let addrs = if configured.is_some() { found } else { responder_literal(&url).into_iter().collect() };
     let id = cert_id(&cert, &issuer);
-    Ok(Some((url, request(&id), id, issuer_der.to_vec())))
+    Ok(Some((url, addrs, request(&id), id, issuer_der.to_vec())))
 }
 
-pub fn staple(url: &str, (request, id, issuer): (&[u8], &[u8], &[u8]), check: bool, now: i64) -> Option<(Vec<u8>, Option<i64>)> {
-    let body = fetch(url, request, TIMEOUT)?;
+pub fn staple((url, addrs): (&str, &[SocketAddr]), (request, id, issuer): (&[u8], &[u8], &[u8]), check: bool, now: i64) -> Option<(Vec<u8>, Option<i64>)> {
+    let body = fetch(url, addrs, request, TIMEOUT)?;
     let (status, next) = verify(&body, id, &X509Certificate::from_der(issuer).ok()?.1, now, check)?;
     (status == Status::Good).then_some((body, next))
 }
@@ -167,20 +173,24 @@ fn responder(cert: &X509Certificate) -> Option<String> {
 
 fn split(url: &str) -> Option<(&str, &str)> {
     let rest = url.get(..7).filter(|p| p.eq_ignore_ascii_case("http://")).map(|_| &url[7..])?;
-    Some(rest.split_at(rest.find('/').unwrap_or(rest.len())))
+    Some(rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len())))
 }
 
 fn left(end: Instant) -> Option<Duration> {
     end.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
 }
 
-fn fetch(url: &str, request: &[u8], time: Duration) -> Option<Vec<u8>> {
-    let end = Instant::now() + time;
+fn fetch(url: &str, addrs: &[SocketAddr], request: &[u8], time: Duration) -> Option<Vec<u8>> {
     let (host, path) = split(url)?;
-    let addr = host.parse::<SocketAddr>().ok().or_else(|| host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().ok().map(|ip| SocketAddr::new(ip, 80)))?;
     let slash = if path.ends_with('/') { "" } else { "/" };
-    let mut s = TcpStream::connect_timeout(&addr, time).ok()?;
-    let request = format!("GET {path}{slash}{} HTTP/1.0\r\nHost: {host}\r\n\r\n", crate::tls::escape(&crate::tls::base64(request)));
+    let name = twinx_engine::tls_keys::name_and_port(host).0;
+    let request = format!("GET {path}{slash}{} HTTP/1.0\r\nHost: {name}\r\n\r\n", crate::tls::escape(&crate::tls::base64(request)));
+    addrs.iter().find_map(|addr| ask(addr, &request, time))?
+}
+
+fn ask(addr: &SocketAddr, request: &str, time: Duration) -> Option<Option<Vec<u8>>> {
+    let end = Instant::now() + time;
+    let mut s = TcpStream::connect_timeout(addr, time).ok()?;
     let mut unsent = request.as_bytes();
     while !unsent.is_empty() {
         s.set_write_timeout(Some(left(end)?)).ok()?;
@@ -205,16 +215,18 @@ fn fetch(url: &str, request: &[u8], time: Duration) -> Option<Vec<u8>> {
     }
     answer.truncate(len);
     let mut lines = Vec::new();
-    let mut at = 0;
+    let (mut at, mut ended) = (0, false);
     while let Some(n) = answer[at..].iter().position(|b| *b == b'\n') {
         let line = String::from_utf8_lossy(&answer[at..at + n]).trim_end_matches('\r').to_string();
         at += n + 1;
-        if line.is_empty() { break }
+        if line.is_empty() { ended = true; break }
         lines.push(line);
     }
+    let kind = lines.iter().filter_map(|l| l.split_once(':')).find(|(n, _)| n.eq_ignore_ascii_case("content-type"));
+    let typed = kind.is_some_and(|(_, v)| v.trim().eq_ignore_ascii_case("application/ocsp-response"));
+    if !ended || (kind.is_some() && !typed) { return None }
     let ok = lines.first()?.split(' ').nth(1) == Some("200");
-    let typed = lines.iter().any(|l| l.split_once(':').is_some_and(|(n, v)| n.eq_ignore_ascii_case("content-type") && v.trim().eq_ignore_ascii_case("application/ocsp-response")));
-    (ok && typed).then(|| answer[at..].to_vec())
+    Some((ok && typed).then(|| answer[at..].to_vec()))
 }
 
 fn verify(body: &[u8], id: &[u8], issuer: &X509Certificate, now: i64, check: bool) -> Option<(Status, Option<i64>)> {
@@ -266,14 +278,14 @@ mod tests {
         let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/ocsp.pem")).unwrap();
         let ders: Vec<Vec<u8>> = rustls::pki_types::CertificateDer::pem_slice_iter(text.as_bytes()).map(|c| c.unwrap().to_vec()).collect();
         let certs: Vec<X509Certificate> = ders.iter().map(|d| X509Certificate::from_der(d).unwrap().1).collect();
-        let ocsp = Ocsp { leaf: true, responder: None, cache: None };
+        let ocsp = Ocsp { leaf: true, responder: None, addrs: Vec::new(), cache: None };
         assert_eq!(check(&ocsp, &certs[1..]), Ok(()));
         assert_eq!(responder(&certs[0]).as_deref(), Some("http://127.0.0.1:1"));
         assert_eq!(check(&ocsp, &certs), Err("certificate status request failed"));
         let id = cert_id(&certs[0], &certs[1]);
         assert_eq!(&id[..13], &[0x30, id.len() as u8 - 2, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00]);
         assert!(verify(b"\x30\x03\x0a\x01\x01", &id, &certs[1], 0, true).is_none());
-        assert!(fetch("https://127.0.0.1/", b"", TIMEOUT).is_none());
+        assert!(fetch("https://127.0.0.1/", &["127.0.0.1:1".parse().unwrap()], b"", TIMEOUT).is_none());
         assert_eq!(split("HTTP://127.0.0.1:8081/ocsp"), Some(("127.0.0.1:8081", "/ocsp")));
         assert_eq!(split("Http://127.0.0.1"), Some(("127.0.0.1", "")));
         assert_eq!(split("https://127.0.0.1/"), None);
@@ -286,7 +298,7 @@ mod tests {
         let certs: Vec<X509Certificate> = ders.iter().map(|d| X509Certificate::from_der(d).unwrap().1).collect();
         let id = cert_id(&certs[0], &certs[1]);
         let os = crate::host::Os;
-        assert_eq!(stapled(&ders, &[], None, &os), Ok(Some(("http://127.0.0.1:1".to_string(), request(&id), id.clone(), ders[1].to_vec()))));
+        assert_eq!(stapled(&ders, &[], None, &os), Ok(Some(("http://127.0.0.1:1".to_string(), vec!["127.0.0.1:1".parse().unwrap()], request(&id), id.clone(), ders[1].to_vec()))));
         assert_eq!(stapled(&ders[..1], &ders[1..], Some("http://127.0.0.1:2/"), &os).unwrap().unwrap().0, "http://127.0.0.1:2/");
         assert_eq!(stapled(&ders, &[], Some(""), &os).unwrap().unwrap().0, "http://127.0.0.1:1");
         assert_eq!(stapled(&ders[..1], &[], None, &os), Err("issuer certificate not found for certificate".into()));
@@ -299,13 +311,43 @@ mod tests {
         assert_eq!(declined("http://unix:"), "no path in the unix domain socket in OCSP responder \"unix:\" in the certificate");
         assert_eq!(declined("http://[x]/"), "invalid IPv6 address in OCSP responder \"[x]/\" in the certificate");
         assert_eq!(stapled(&ders, &[], Some("HTTP://127.0.0.1:2"), &os).unwrap().unwrap().0, "HTTP://127.0.0.1:2");
-        assert!(staple("http://127.0.0.1:1", (&request(&id), &id, &ders[1]), true, 0).is_none());
+        assert!(staple(("http://127.0.0.1:1", &["127.0.0.1:1".parse().unwrap()]), (&request(&id), &id, &ders[1]), true, 0).is_none());
+    }
+
+    fn at(url: &str) -> Vec<SocketAddr> {
+        responder_literal(url).into_iter().collect()
     }
 
     fn responder_at(serve: impl FnOnce(TcpStream) + Send + 'static) -> (String, std::thread::JoinHandle<()>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         (url, std::thread::spawn(move || serve(listener.accept().unwrap().0)))
+    }
+
+    #[test]
+    fn asks_the_next_address_until_one_answers() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let answering = |text: &'static str| responder_at(move |mut s| {
+            let mut asked = Vec::new();
+            while !asked.ends_with(b"\r\n\r\n") {
+                let mut b = [0; 512];
+                let n = s.read(&mut b).unwrap();
+                assert!(n > 0);
+                asked.extend_from_slice(&b[..n]);
+            }
+            assert!(String::from_utf8(asked).unwrap().ends_with("\r\nHost: ocsp.example\r\n\r\n"));
+            s.write_all(text.as_bytes()).unwrap();
+        });
+        let good = "HTTP/1.0 200 OK\r\nContent-Type: application/ocsp-response\r\n\r\nanswer";
+        for (first, second) in [("HTTP/1.0 200 OK\r\nContent-Type: text/html\r\n\r\nno", Some(&b"answer"[..])), ("HTTP/1.0 200 OK\r\n", Some(b"answer")), ("HTTP/1.0 404 Not Found\r\n\r\n", None)] {
+            let ((bad, one), (last, two)) = (answering(first), answering(good));
+            let addrs = [vec![closed], at(&bad), at(&last)].concat();
+            let fetched = fetch("http://ocsp.example:8081/", &addrs, b"request", Duration::from_secs(10));
+            assert_eq!(fetched.as_deref(), second, "{first}");
+            if second.is_none() { assert!(fetch("http://ocsp.example/", &at(&last), b"request", Duration::from_secs(10)).is_some()) }
+            one.join().unwrap();
+            two.join().unwrap();
+        }
     }
 
     #[test]
@@ -317,7 +359,7 @@ mod tests {
             }
         });
         let start = Instant::now();
-        assert!(fetch(&url, b"request", Duration::from_millis(500)).is_none());
+        assert!(fetch(&url, &at(&url), b"request", Duration::from_millis(500)).is_none());
         let took = start.elapsed();
         assert!(took >= Duration::from_millis(500) && took < Duration::from_secs(2), "{took:?}");
         served.join().unwrap();
@@ -331,7 +373,7 @@ mod tests {
             drop(s);
         });
         let start = Instant::now();
-        assert!(fetch(&(url + &"a".repeat(16 << 20)), b"request", Duration::from_millis(500)).is_none());
+        assert!(fetch(&(url.clone() + &"a".repeat(16 << 20)), &at(&url), b"request", Duration::from_millis(500)).is_none());
         let took = start.elapsed();
         assert!(took < Duration::from_secs(4), "{took:?}");
         drop(done);
@@ -353,7 +395,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(50));
             }
         });
-        assert_eq!(fetch(&url, b"request", Duration::from_secs(10)).as_deref(), Some(&b"answer"[..]));
+        assert_eq!(fetch(&url, &at(&url), b"request", Duration::from_secs(10)).as_deref(), Some(&b"answer"[..]));
         served.join().unwrap();
     }
 }

@@ -486,10 +486,12 @@ pub struct StreamLogs {
     pub access: Vec<super::log::AccessPlain<Vec<crate::piece::Piece>>>,
 }
 
-fn stream_tls_conflict(tls: &StreamTls, host: &dyn Host) -> Option<(ssl::Conflict, String)> {
+fn stream_tls_conflict(tls: &StreamTls, host: &dyn Host, ocsp_addrs: &mut Vec<std::net::SocketAddr>) -> Option<(ssl::Conflict, String)> {
     if let Some(e) = ssl::verify_client_missing_ca(tls.verify, tls.client_certificate.is_some(), tls.trusted_certificate.is_some()) { return Some((ssl::Conflict::Verify, e.into())) }
     if tls.ocsp.is_some() && tls.verify == 3 { return Some((ssl::Conflict::Ocsp, "\"ssl_ocsp\" is incompatible with \"ssl_verify_client optional_no_ca\"".into())) }
-    if let Some(e) = tls.ocsp.and_then(|_| ssl::ocsp_responder_error(tls.ocsp_responder.as_deref(), host)) { return Some((ssl::Conflict::Ocsp, e)) }
+    if tls.ocsp.is_some() {
+        match ssl::ocsp_responder_addrs(tls.ocsp_responder.as_deref(), host) { Ok(addrs) => *ocsp_addrs = addrs, Err(e) => return Some((ssl::Conflict::Ocsp, e)) }
+    }
     (tls.stapling.0 && tls.compress).then(|| (ssl::Conflict::Stapling, "\"ssl_stapling\" is incompatible with \"ssl_certificate_compression\"".into()))
 }
 
@@ -847,7 +849,8 @@ impl Builder<'_> {
                     None => self.stream_tls(ssl::Load::StreamCiphers { list: list.clone(), protocols: level.tls.protocols, at: at.clone() }),
                 }
             }
-            let conflict = stream_tls_conflict(&level.tls, self.host).filter(|_| used);
+            let mut ocsp_addrs = Vec::new();
+            let conflict = stream_tls_conflict(&level.tls, self.host, &mut ocsp_addrs).filter(|_| used);
             let reads_files = used && self.analysis && !self.loading && !self.host.files().complete();
             let given = |name: &str| inner.iter().rfind(|e| e.name == name).or_else(|| block.iter().rfind(|e| e.name == name)).map_or(d.at.as_str(), |e| e.at.as_str()).to_string();
             let mut files = Vec::new();
@@ -880,7 +883,7 @@ impl Builder<'_> {
             }
             if used && (!self.analysis || self.loading) {
                 let trust_files = level.tls.verify > 0 || crate::nginx_version::since("1.27");
-                let ocsp = level.tls.ocsp.map(|leaf| Ocsp { leaf, responder: level.tls.ocsp_responder.clone(), cache: level.tls.ocsp_cache.clone() });
+                let ocsp = level.tls.ocsp.map(|leaf| Ocsp { leaf, responder: level.tls.ocsp_responder.clone(), addrs: ocsp_addrs, cache: level.tls.ocsp_cache.clone() });
                 let options = ssl::ServerOptions { verify: level.tls.verify > 0, sessions: ssl::SessionOptions { tickets: level.tls.tickets, cache: level.tls.session_cache.on, builtin: level.tls.session_cache.builtin, zone: level.tls.session_cache.shared.as_ref().map(|s| s.0.clone()), timeout: level.tls.session_timeout, early_data: false }, compress: level.tls.compress, ciphers: level.tls.ciphers.as_ref().map(|c| c.0.clone()), protocols: level.tls.protocols, prefer: level.tls.prefer, curves: level.tls.curves.clone(), crl: level.tls.crl.clone().filter(|_| trust_files), depth: level.tls.verify_depth, ocsp, ticket_keys: level.tls.ticket_keys.clone(), stapling: level.tls.stapling.0.then(|| level.tls.stapling.1.clone()), client_ca: level.tls.client_certificate.clone() };
                 let client_ca = level.tls.client_certificate.as_ref().filter(|_| level.tls.verify > 0);
                 let trust: Vec<PathBuf> = [level.tls.trusted_certificate.as_ref().filter(|_| trust_files), client_ca].into_iter().flatten().cloned().collect();
