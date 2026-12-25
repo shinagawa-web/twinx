@@ -827,10 +827,10 @@ async fn serve_with(on: Arc<Named>, config: Option<Arc<crate::conf::Config>>, cl
             (None, End::Done)
         }
     };
-    if let End::Pass(to) = end && let (Some(stream), Some(config)) = (client.take(), config) {
+    if let End::Pass(to, _) = &end && let (Some(stream), Some(config)) = (client.take(), config) {
         let number = session.number;
         drop((session, busy));
-        Box::pin(crate::http::handed(config, stream, to, (local, peer, number))).await;
+        Box::pin(crate::http::handed(config, stream, *to, (local, peer, number))).await;
         return
     }
     session.log(&server.logs, server.log_cache.as_deref());
@@ -840,7 +840,7 @@ async fn serve_with(on: Arc<Named>, config: Option<Arc<crate::conf::Config>>, cl
 
 enum End {
     Up(Up),
-    Pass(SocketAddr),
+    Pass(SocketAddr, Option<Vec<crate::limit::Held>>),
     Done,
 }
 
@@ -921,7 +921,7 @@ async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: 
         let value = session.eval(value, &crate::vars::Now::default());
         session.sets.borrow_mut().push((name.clone(), value));
     }
-    let _held = match crate::limit::hold_with(&server.conn_limits, |key| session.eval(key, &crate::vars::Now::default())) {
+    let held = match crate::limit::hold_with(&server.conn_limits, |key| session.eval(key, &crate::vars::Now::default())) {
         None => None,
         Some(Ok(held)) => { session.conn_status.set(Some("PASSED")); Some(held) }
         Some(Err(zone)) => {
@@ -1041,7 +1041,7 @@ async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: 
             return (Some(client), End::Done)
         };
         session.status.set(200);
-        return (Some(client), End::Pass(listen))
+        return (Some(client), End::Pass(listen, held))
     }
     if let Some(ret) = &server.ret {
         let text = session.eval(ret, &crate::vars::Now::default());
