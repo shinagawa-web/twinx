@@ -3795,9 +3795,9 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         let status = head.as_ref().map(|h| h.2);
         seen.end(Some(status.unwrap_or(502)));
         if status.is_some() { seen.head_at(headed_at); }
-        let again = status.filter(|&s| tries > 0 && !streams && Cause::Answered(s).among(&level.fastcgi_next_upstream));
+        let again = status.filter(|&s| tries > 0 && Cause::Answered(s).among(&level.fastcgi_next_upstream) && next(&format!("http_{s}"), true));
         disabled(status.is_none() || again.is_some_and(|s| !matches!(s, 403 | 404)));
-        if let Some(s) = again { failed.set(Cause::Answered(s)); if next(&format!("http_{s}"), true) { continue } return gave(s, &mut seen) }
+        if let Some(s) = again { failed.set(Cause::Answered(s)); continue }
         if let Some(h) = head.as_ref().filter(|_| stored.is_some() && refused.is_none()) { refused = Some(refuses(h, &seen)); }
         let Some((headers, at, status)) = head else {
             let cause = if big || caught || malformed.is_some() || matches!(ended, Ok(true)) { "invalid_header" } else { "error" };
@@ -4170,7 +4170,7 @@ struct Followed {
     pages: usize,
     spent: bool,
     unsatisfied: bool,
-    own: bool,
+    closes: bool,
 }
 
 enum Begun<'a> {
@@ -4183,7 +4183,7 @@ fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Result<()
 }
 
 async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, parsed: Result<(), u16>, begun: Begun<'_>, local: SocketAddr, ahead: &[u8]) -> Option<Duration> {
-    let ((mut resp, mut level, mut last), Followed { mut redirected, mut pages, mut spent, unsatisfied, mut own }) = match begun {
+    let ((mut resp, mut level, mut last), Followed { mut redirected, mut pages, mut spent, unsatisfied, mut closes }) = match begun {
         Begun::Answered(answered) => *answered,
         Begun::Found(found) => {
             let mut answered = answer(server, first, parsed, found, Some(&mut *stream)).await;
@@ -4196,7 +4196,7 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
         let from = redirected.as_deref().unwrap_or(r);
         let intercepted = if resp.fastcgi { level.fastcgi_intercept_errors } else { !resp.proxied || if level.grpc { level.grpc_intercept_errors } else if level.scgi { level.scgi_intercept_errors } else if level.uwsgi { level.uwsgi_intercept_errors } else { level.proxy_intercept_errors } };
         let Some(ep) = error_page_for(&level.error_page, resp.status, intercepted && (resp.status, resp.logged) != (LEFT, Some(400))) else { break };
-        own |= matches!(resp.status, 400 | 413 | 414 | 495..=497 | 500 | 501);
+        closes |= matches!(resp.status, 400 | 413 | 414 | 495..=497 | 500 | 501);
         let recursive = level.recursive_error_pages;
         let auth = |h: &&Field| resp.proxied && resp.status == 401 && h.0.eq_ignore_ascii_case("www-authenticate");
         let kept: Vec<_> = resp.headers.iter().filter(|h| auth(h) || unsatisfied && resp.generated || !resp.proxied && h.0.eq_ignore_ascii_case("location")).cloned().collect();
@@ -4238,8 +4238,8 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
         spent = !recursive;
     }
     let base = redirected.as_deref().unwrap_or(r);
-    own |= resp.generated;
     if (495..=497).contains(&resp.status) && resp.generated { resp.status = 400; }
+    closes |= resp.generated && [400, 413, 414, 500, 501].contains(&resp.status);
     let r = last.as_deref().unwrap_or(base);
     if level.msie_refresh && resp.generated && [301, 302].contains(&resp.status) && header(r, "user-agent").is_some_and(crate::browser::msie) { refresh(&mut resp); }
     not_modified(r, level, &mut resp);
@@ -4338,7 +4338,7 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
     }
     if ranged != 416 && resp.status == 416 {
         if !spent && error_page_for(&level.error_page, 416, true).is_some() {
-            return Box::pin(exchange_from(stream, server, first, parsed, Begun::Answered(Box::new(((resp, level, last), Followed { redirected, pages, spent, unsatisfied: true, own }))), local, ahead)).await;
+            return Box::pin(exchange_from(stream, server, first, parsed, Begun::Answered(Box::new(((resp, level, last), Followed { redirected, pages, spent, unsatisfied: true, closes }))), local, ahead)).await;
         }
         add_headers(level, r, &mut resp, false, false);
     }
@@ -4358,7 +4358,7 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
     let passed = resp.proxied && (!r.shared.trailers.borrow().is_empty() || resp.rest.as_ref().is_some_and(|rest| rest.trailers.is_some() || rest.slot.is_some())) && r.method != "HEAD" && ![204, 304].contains(&status);
     let h2 = (unknown || trailing || passed) && !upgraded && multiplexed(&r.line);
     let chunked = (unknown || trailing) && http11(&r.line) && level.chunked && !upgraded && !resp.http09 && status >= 200 || h2;
-    let keepalive = parsed.is_ok() && keepalive(r) && keeps_alive(r, level) && !shutting() && !(own && [400, 413, 414, 500, 501].contains(&status)) && (chunked || !unknown) && !upgraded && !r.shared.unread.borrow().as_ref().is_some_and(Unread::broken);
+    let keepalive = parsed.is_ok() && keepalive(r) && keeps_alive(r, level) && !shutting() && !closes && (chunked || !unknown) && !upgraded && !r.shared.unread.borrow().as_ref().is_some_and(Unread::broken);
     let mut out = buffer();
     if !silent && !http09(r.line.as_bytes()) && !resp.http09 {
         let line = resp.status_line.as_deref().map(|l| &**l).filter(|line| line.starts_with(&[100, 10, 1].map(|d| b'0' + (status / d % 10) as u8)));
@@ -4653,7 +4653,7 @@ fn range(r: &Request, level: &Level, resp: &mut Response) {
     if level.max_ranges == Some(0) { resp.headers.retain(|h| !h.0.eq_ignore_ascii_case("accept-ranges")); return; }
     let Some((len, asked)) = ranges_asked(r, resp) else { return };
     let ranges = match asked {
-        Ok(Some(ranges)) if !(resp.single_range && ranges.len() > 1) && level.max_ranges.is_none_or(|max| ranges.len() <= max) => ranges,
+        Ok(Some(ranges)) if !(resp.single_range && ranges.len() > 1) && level.max_ranges.map_or_else(|| parts_fit(&ranges, len), |max| ranges.len() <= max) => ranges,
         Ok(_) => return,
         Err(()) => {
             let mut headers = std::mem::take(&mut resp.headers);
@@ -4748,8 +4748,11 @@ fn byte_ranges(spec: &str, len: u64) -> Result<Option<Vec<(u64, u64)>>, ()> {
         i += 1;
     }
     if ranges.is_empty() { return Err(()) }
-    let parts = 256 * ranges.len() as u64;
-    Ok(Some(ranges).filter(|_| size <= len && size.saturating_add(parts) <= len.saturating_add(4096)))
+    Ok(Some(ranges).filter(|_| size <= len))
+}
+
+fn parts_fit(ranges: &[(u64, u64)], len: u64) -> bool {
+    ranges.iter().fold(0, |size: u64, (start, end)| size.saturating_add(end - start + 256)) <= len.saturating_add(4096)
 }
 
 fn etag_match(list: &str, etag: Option<&str>, weak: bool) -> bool {
@@ -8184,16 +8187,14 @@ pub(crate) mod tests {
     #[test]
     fn too_many_ranges_for_the_length_give_the_whole() {
         let singles = |n: u64| (0..n).map(|i| format!("{i}-{i}")).collect::<Vec<_>>().join(",");
-        assert_eq!(byte_ranges(&singles(16), 100).map(|r| r.map(|r| r.len())), Ok(Some(16)));
-        assert_eq!(byte_ranges(&singles(17), 100), Ok(None));
-        assert_eq!(byte_ranges(&singles(54), 10000).map(|r| r.map(|r| r.len())), Ok(Some(54)));
-        assert_eq!(byte_ranges(&singles(55), 10000), Ok(None));
+        let fit = |n, len| parts_fit(&byte_ranges(&singles(n), len).unwrap().unwrap(), len);
+        assert_eq!([(16, 100), (17, 100), (54, 10000), (55, 10000)].map(|(n, len)| fit(n, len)), [true, false, true, false]);
     }
 
     #[test]
     fn max_ranges_limits_ranges() {
         let ranged = |max, h: &str| {
-            let mut resp = Response { status: 200, body: b"0123456789".to_vec(), ranges: true, headers: vec![("Accept-Ranges".into(), "bytes".into())], ..Response::default() };
+            let mut resp = Response { status: 200, body: vec![0; 20], ranges: true, headers: vec![("Accept-Ranges".into(), "bytes".into())], ..Response::default() };
             range(&request(&format!("GET / HTTP/1.0\n{h}\n\n")).1, &Level { max_ranges: max, ..Level::default() }, &mut resp);
             (resp.status, resp.headers.len())
         };
@@ -8201,6 +8202,8 @@ pub(crate) mod tests {
         assert_eq!(ranged(Some(1), "Range: bytes=1-2,4-5"), (200, 1));
         assert_eq!(ranged(Some(2), "Range: bytes=1-2,4-5").0, 206);
         assert_eq!(ranged(None, "Range: bytes=1-2").0, 206);
+        let many = format!("Range: bytes={}", ["0-0"; 17].join(","));
+        assert_eq!([None, Some(16), Some(17)].map(|max| ranged(max, &many).0), [200, 200, 206]);
     }
 
     #[test]
