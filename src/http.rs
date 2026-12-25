@@ -8405,7 +8405,7 @@ pub(crate) mod tests {
 
     #[test]
     fn binds_a_socket_for_each_worker_with_reuseport() {
-        let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let addr = TcpListener::bind("127.0.0.84:0").unwrap().local_addr().unwrap();
         let bound = |conf: &str, option: &str| {
             let text = format!("{conf} events {{ }} http {{ server {{ listen {addr} {option}; }} }}");
             let config = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
