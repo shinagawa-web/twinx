@@ -227,6 +227,8 @@ const DEAD: u32 = 0;
 const LAST: u32 = 1;
 const FIRST: u32 = 2;
 const REST: u32 = u32::MAX;
+const EVICTED: usize = 5;
+const FORCED: usize = 2;
 
 static ZONES: std::sync::Mutex<Vec<(String, u64, &'static Zone)>> = std::sync::Mutex::new(Vec::new());
 
@@ -376,12 +378,18 @@ impl Parts<'_> {
         run(next..slots).or_else(|| run(0..(next + n - 1).min(slots)))
     }
 
-    fn evict(&mut self, n: usize) -> Option<usize> {
-        while let Some(i) = followed(self.state.oldest) {
+    fn beside(&self, i: usize, n: usize) -> Option<usize> {
+        let start = i - self.links[..i].iter().rev().take(n).take_while(|&&l| l == DEAD).count();
+        (self.links[start..].iter().take(n).take_while(|&&l| l == DEAD).count() == n).then_some(start)
+    }
+
+    fn evict(&mut self, n: usize, idle: impl Fn(&[u8]) -> bool) -> Option<usize> {
+        for turn in 0..EVICTED {
+            let i = followed(self.state.oldest)?;
+            if turn != FORCED && !idle(self.value(i)) { continue }
             self.detach(i);
             self.remove(i);
-            let start = i - self.links[..i].iter().rev().take(n).take_while(|&&l| l == DEAD).count();
-            if self.links[start..].iter().take(n).take_while(|&&l| l == DEAD).count() == n { return Some(start) }
+            if let Some(at) = self.beside(i, n) { return Some(at) }
         }
         None
     }
@@ -453,25 +461,25 @@ impl Zone {
         true
     }
 
-    pub fn update<const N: usize>(&self, key: &[u8], change: impl FnOnce(Option<[u8; N]>) -> Option<[u8; N]>) {
+    pub fn update<const N: usize>(&self, key: &[u8], change: impl FnOnce(Option<[u8; N]>) -> Option<[u8; N]>, idle: impl Fn(&[u8]) -> bool) -> bool {
         let bucket = self.bucket(key);
         self.locked(|p| {
             let found = p.find(bucket, key);
             if let Some(i) = found { p.renew(i) }
-            let Some(value) = change(found.and_then(|i| p.value(i).try_into().ok())) else { return };
+            let Some(value) = change(found.and_then(|i| p.value(i).try_into().ok())) else { return true };
             if let Some(i) = found {
                 let at = i * p.slot + 12 + key.len();
-                return p.data[at..at + N].copy_from_slice(&value);
+                p.data[at..at + N].copy_from_slice(&value);
+                return true;
             }
-            if !self.fits(key, &value) { return }
             let n = needed(self.slot, key, &value);
             let kept = if n > 1 { self.slots / 16 } else { 0 };
-            let free = if p.state.used + kept > self.slots { None } else { p.room(n) };
-            if let Some(at) = free.or_else(|| p.evict(n)) {
-                p.insert(at, bucket, key, &value);
-                p.attach(at);
-            }
-        });
+            let free = if p.state.used + kept > self.slots { p.beside(p.state.next, n) } else { p.room(n) };
+            let Some(at) = free.or_else(|| p.evict(n, idle)) else { return false };
+            p.insert(at, bucket, key, &value);
+            p.attach(at);
+            true
+        })
     }
 
     pub fn count(&self, key: &[u8], up: bool, max: u32) -> bool {
@@ -680,30 +688,51 @@ mod tests {
         assert_eq!(z.get(b"a", 0), None);
         let none = zone("zone of no slots", 300).unwrap();
         assert!(!none.count(b"a", true, 1) && !none.put(b"a", b"", 0) && none.get(b"a", 0).is_none());
-        none.update::<1>(b"a", |v| { assert_eq!(v, None); Some([1]) });
+        assert!(!none.update::<1>(b"a", |v| { assert_eq!(v, None); Some([1]) }, |_| false));
     }
 
     #[test]
     fn a_full_zone_forgets_the_entry_used_longest_ago() {
         let z = limits("zone oldest", REQ_SLOT, 8);
-        let set = |k: &[u8]| z.update::<16>(k, |_| Some([1; 16]));
-        for i in 0..8u8 { set(&[i]) }
+        let set = |k: &[u8]| z.update::<16>(k, |_| Some([1; 16]), |_| false);
+        for i in 0..8u8 { assert!(set(&[i])) }
         for i in 8..200u8 {
-            z.update::<16>(&[0], |v| { assert_eq!(v, Some([1; 16])); None });
-            set(&[i]);
+            z.update::<16>(&[0], |v| { assert_eq!(v, Some([1; 16])); None }, |_| false);
+            assert!(set(&[i]));
             check_limits(z, true);
             assert!(z.get(&[i - 6], 0).is_some() && z.get(&[i - 7], 0).is_none());
         }
-        let long = [7; 300];
-        set(&long);
+    }
+
+    #[test]
+    fn a_full_zone_removes_a_few_entries_at_most_for_a_new_key() {
+        let z = limits("zone few", REQ_SLOT, 32);
+        let set = |k: &[u8], idle: bool| z.update::<16>(k, |_| Some([1; 16]), |_| idle);
+        let held = |k: u8| z.get(&[k], 0).is_some();
+        let used: Vec<u8> = (0..32u8).map(|i| i * 5 % 32).collect();
+        for i in 0..32u8 { assert!(set(&[i], false)) }
+        for &i in &used { assert!(set(&[i], false)) }
+        assert!(!set(&[7; 1000], false) && z.get(&[7; 1000], 0).is_none());
         check_limits(z, true);
-        assert!(z.get(&long, 0).is_some() && z.get(&[199], 0).is_some());
-        set(&[8; 8 * REQ_SLOT - 28]);
+        assert_eq!(used.iter().map(|&i| held(i)).collect::<Vec<_>>(), (0..32).map(|n| n >= 1).collect::<Vec<_>>());
+        assert!(set(b"short", false) && used[1..].iter().all(|&i| held(i)));
+        assert!(set(b"other", false) && !held(used[1]) && used[2..].iter().all(|&i| held(i)));
         check_limits(z, true);
-        assert!(z.get(&[8; 8 * REQ_SLOT - 28], 0).is_some() && z.get(&long, 0).is_none());
-        set(b"a");
+        assert!(!set(&[7; 1000], true));
         check_limits(z, true);
-        assert!(z.get(b"a", 0).is_some());
+        assert_eq!(used.iter().map(|&i| held(i)).collect::<Vec<_>>(), (0..32).map(|n| n >= 2 + EVICTED).collect::<Vec<_>>());
+        assert!(!set(&[7; 32 * REQ_SLOT], false) && !held(used[7]) && used[8..].iter().all(|&i| held(i)));
+        check_limits(z, true);
+    }
+
+    #[test]
+    fn a_long_key_takes_the_room_of_the_oldest_long_key() {
+        let z = limits("zone long", REQ_SLOT, 32);
+        for i in 0..100u8 {
+            assert!(z.update::<16>(&[i; 300], |_| Some([1; 16]), |_| false));
+            check_limits(z, true);
+        }
+        assert!((92..100u8).all(|i| z.get(&[i; 300], 0).is_some()));
     }
 
     #[test]
@@ -720,7 +749,7 @@ mod tests {
             let n = if up { (n + 1).min(3) } else { n.saturating_sub(1) };
             if n == 0 { model.remove(&key); } else { model.insert(key.clone(), n); }
             assert_eq!(counts.get(&key, 0), (n > 0).then(|| n.to_le_bytes().to_vec()));
-            rates.update::<16>(&key, |_| Some([step as u8; 16]));
+            assert!(rates.update::<16>(&key, |_| Some([step as u8; 16]), |_| false));
             assert_eq!(rates.get(&key, 0), Some(vec![step as u8; 16]));
             if step % 16 == 0 {
                 check_limits(counts, false);
