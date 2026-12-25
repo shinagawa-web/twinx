@@ -1,15 +1,8 @@
 name: nginx-minors
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - crates/engine/**
-      - crates/engine-wasm/**
-      - harness/nginx-minors/**
-      - Cargo.lock
-      - rust-toolchain.toml
-      - .github/workflows/nginx-minors.yml
+  schedule:
+    - cron: "17 19 * * *"
   workflow_dispatch:
 
 concurrency:
