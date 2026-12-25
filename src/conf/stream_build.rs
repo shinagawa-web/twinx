@@ -29,7 +29,7 @@ fn built_logs(plain: StreamLogs, logs: &super::log_build::BuiltLogs) -> Vec<Arc<
     plain.access.into_iter().map(|AccessPlain { target, format, condition, gzip }| {
         let buffer = logs.buffer(&target);
         let target = match target { TargetPlain::Log(i) => Target::File(Arc::clone(&logs.files[i])), TargetPlain::Path(path) => Target::Path(path) };
-        Arc::new(crate::stream_proxy::AccessLog { target, format: Arc::clone(&formats[&format]), condition, gzip, buffer })
+        Arc::new(crate::stream_proxy::AccessLog { target, format: Arc::clone(&formats[&format]), condition, gzip, buffer, failures: Default::default() })
     }).collect()
 }
 

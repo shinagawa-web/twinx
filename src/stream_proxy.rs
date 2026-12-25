@@ -39,6 +39,7 @@ pub struct AccessLog {
     pub condition: Option<Vec<Piece>>,
     pub gzip: Option<u32>,
     pub buffer: Option<Arc<crate::log::Buffer>>,
+    pub failures: crate::log::Failures,
 }
 
 pub fn built(peer: Peer<Socket>) -> Peer {
@@ -486,6 +487,7 @@ struct Session<'a> {
     path: RefCell<Option<crate::unix::Held>>,
     steps: Steps,
     passes: usize,
+    doing: Cell<&'static str>,
 }
 
 const MAX_PASSES: usize = 10;
@@ -522,7 +524,7 @@ impl<'a> Session<'a> {
 
     fn new(maps: &'a Maps<crate::geoip::Conf>, (listen, peer, local): (SocketAddr, SocketAddr, SocketAddr), udp: bool, carried: Carried) -> Session<'a> {
         let Carried { number, passes, proxied, ssl_reused, ssl_server_name, ssl_alpn, ssl_protocol, ssl_session_id, ssl_cipher, ssl_client } = carried;
-        Session { remote: peer, peer, local, proxied, number, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), tries: RefCell::default(), evaluating: RefCell::default(), listen, upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused, ssl_server_name, ssl_alpn, ssl_protocol, ssl_session_id, ssl_cipher, ssl_client, preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default(), udp, picked: RefCell::default(), resumed: RefCell::default(), held: RefCell::default(), owner: RefCell::default(), path: RefCell::default(), steps: Steps::default(), passes }
+        Session { remote: peer, peer, local, proxied, number, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), tries: RefCell::default(), evaluating: RefCell::default(), listen, upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused, ssl_server_name, ssl_alpn, ssl_protocol, ssl_session_id, ssl_cipher, ssl_client, preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default(), udp, picked: RefCell::default(), resumed: RefCell::default(), held: RefCell::default(), owner: RefCell::default(), path: RefCell::default(), steps: Steps::default(), passes, doing: Cell::new(" while initializing session") }
     }
 }
 
@@ -675,23 +677,21 @@ impl Session<'_> {
         out
     }
 
-    fn log(&self, logs: &[Arc<AccessLog>], cache: Option<&crate::log::Cache>) {
+    fn log(&self, server: &Server) {
         let now = crate::vars::Now::default();
-        for log in logs {
+        for log in &server.logs {
             let skip = log.condition.as_ref().map(|c| self.eval(c, &now)).is_some_and(|c| c.is_empty() || c == b"0");
-            if skip { continue }
+            if skip || log.failures.full() { continue }
             let mut line = self.line(&log.format, &now);
             let buffer = log.buffer.as_ref();
             if let (None, Some(level)) = (buffer, log.gzip) { line = crate::log::gzip(&line, level) }
+            let mut lost = |l| log.failures.note(l, |text| self.error(&server.error_log, ALERT, &format!("{text}{}", self.doing.get()), true));
             match (&log.target, buffer) {
-                (Target::File(_), Some(buffer)) => buffer.write(&line),
-                (Target::File(file), None) => drop(file.write_all(&line)),
+                (Target::File(_), Some(buffer)) => buffer.write(&line, &mut lost),
+                (Target::File(file), None) => if let Some(l) = file.put(&line, log.gzip.is_some()) { lost(l) },
                 (Target::Path(path), _) => {
                     let path = twinx_engine::try_files::os_path(&crate::vars::as_text(&self.eval(path, &now)));
-                    match cache {
-                        Some(cache) => cache.write(&path, &line),
-                        None => drop(crate::log::open(&path).and_then(|mut f| f.write_all(&line))),
-                    }
+                    if let Some(l) = crate::log::write_path(server.log_cache.as_deref(), &path, &line) { lost(l) }
                 }
             }
         }
@@ -843,7 +843,7 @@ async fn serve_with(on: Arc<Named>, config: Option<Arc<crate::conf::Config>>, cl
         Box::pin(crate::http::handed(config, stream, to.0, (local, peer, number))).await;
         return
     }
-    session.log(&server.logs, server.log_cache.as_deref());
+    session.log(&server);
     tokio::join!(
         async { if let End::Up(mut up) = end { up.close().await } },
         async { if let Some(mut client) = client { close(&mut client).await } },
@@ -952,6 +952,7 @@ async fn preread(client: &mut crate::stream::Stream, size: usize, timeout: Durat
 async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: &mut Arc<Server>, mut client: crate::stream::Stream, addr: SocketAddr, session: &mut Session<'_>) -> (Option<crate::stream::Stream>, End) {
     if server.proxy_protocol_listen.contains(&addr) {
         let crate::stream::Stream::Tcp(tcp) = &mut client else { return (Some(client), End::Done) };
+        session.doing.set(" while reading PROXY protocol");
         let proxied = match tokio::time::timeout(server.proxy_protocol_timeout, crate::proxy_protocol::read(tcp)).await {
             Ok(Ok(proxied)) => proxied,
             Ok(Err(line)) if !line.is_empty() => {
@@ -962,6 +963,7 @@ async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: 
             _ => return (Some(client), End::Done),
         };
         session.proxied = Some(proxied);
+        session.doing.set(" while initializing session");
     }
     if let Some(proxied) = &session.proxied {
         let trusted = server.real_ip_from.iter().any(|n| n.matches(crate::geo::mapped(session.peer.ip())));
@@ -991,6 +993,7 @@ async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: 
     if ssl && !matches!(client, crate::stream::Stream::Tcp(_)) && unverified(session, server) { return (Some(client), End::Done) }
     let mut client = match client {
         crate::stream::Stream::Tcp(tcp) if ssl => {
+            session.doing.set(" while SSL handshaking");
             let choose = |name: Option<&str>| {
                 let found = match name.map_or(Ok(None), |n| on.named(n, &session.steps)) {
                     Ok(found) => found,
@@ -1046,6 +1049,7 @@ async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: 
     };
     let mut read = Vec::new();
     if server.preread {
+        session.doing.set(" while prereading client data");
         let (got, hello) = match preread(&mut client, server.preread_buffer, server.preread_timeout).await {
             Preread::Read(got, hello) => (got, hello),
             Preread::Full => {
@@ -1075,8 +1079,10 @@ async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: 
         }
     }
     let server = &**server;
+    session.doing.set("");
     *session.server_name.borrow_mut() = server.server_name.clone();
     if let Some(to) = &server.pass_to {
+        session.doing.set(" while passing connection to port");
         session.status.set(500);
         if !read.is_empty() {
             session.error(&server.error_log, ERROR, "cannot pass connection with preread data while passing connection to port", true);
@@ -1103,6 +1109,7 @@ async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: 
         return (Some(client), End::Pass((if stream { target } else { listen }, stream), held))
     }
     if let Some(ret) = &server.ret {
+        session.doing.set(" while returning text");
         let text = session.eval(ret, &crate::vars::Now::default());
         if !write_text(&mut client, &text, &session.traffic.sent).await {
             session.error(&server.error_log, INFO, "connection timed out (110: Connection timed out) while returning text", true);
@@ -1290,6 +1297,7 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
             }
         }
     };
+    session.doing.set(" while connecting to upstream");
     let group = group.map(|g| g.now());
     if let Some(e) = group.as_ref().and_then(|g| g.missing_points()) {
         session.error(&server.error_log, EMERG, &e, true);
@@ -1383,6 +1391,7 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
                     Err(Unsecured::End) => { session.free(false); return None }
                 };
                 session.free(false);
+                session.doing.set(" while proxying connection");
                 session.upstream.borrow_mut().connect = Some(started.elapsed());
                 session.info(&server.error_log, || {
                     let tcp = match &up { Up::Tcp(s) => Some(s), Up::Tls(s) => s.tcp(), Up::Unix(_) | Up::Udp(..) => None };
@@ -1485,7 +1494,7 @@ pub async fn serve_udp(config: Arc<crate::conf::Config>, datagrams: Datagrams, (
     let _busy = crate::http::Busy::new();
     session.info(&server.error_log, || format!("udp client {} connected to {}", crate::unix::show(&peer), crate::unix::show(&addr)), false);
     udp_session(server, &session, datagrams).await;
-    session.log(&server.logs, server.log_cache.as_deref());
+    session.log(server);
 }
 
 async fn udp_session(server: &Server, session: &Session<'_>, mut d: Datagrams) {
@@ -1514,6 +1523,7 @@ async fn udp_session(server: &Server, session: &Session<'_>, mut d: Datagrams) {
         return
     }
     if let Some(ret) = &server.ret {
+        session.doing.set(" while returning text");
         let text = session.eval(ret, &now);
         if d.send(&text, session.peer).await.is_ok() { t.sent.set(text.len() as u64) }
         return
@@ -2226,7 +2236,7 @@ mod tests {
 
     fn session<'a>(maps: &'a Maps<crate::geoip::Conf>) -> Session<'a> {
         let at = |s: &str| s.parse::<SocketAddr>().unwrap();
-        Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), tries: RefCell::default(), evaluating: RefCell::default(), listen: at("127.0.0.1:9000"), upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default(), udp: false, picked: RefCell::default(), resumed: RefCell::default(), held: RefCell::default(), owner: RefCell::default(), path: RefCell::default(), steps: Steps::default(), passes: 0 }
+        Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), tries: RefCell::default(), evaluating: RefCell::default(), listen: at("127.0.0.1:9000"), upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default(), udp: false, picked: RefCell::default(), resumed: RefCell::default(), held: RefCell::default(), owner: RefCell::default(), path: RefCell::default(), steps: Steps::default(), passes: 0, doing: Cell::default() }
     }
 
     #[test]

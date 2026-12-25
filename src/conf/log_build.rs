@@ -19,7 +19,7 @@ pub(super) struct BuiltLogs {
 pub(super) fn build_logs(list: Vec<LogPlain>) -> BuiltLogs {
     let mut built = BuiltLogs::default();
     for LogPlain { syslog, buffer } in list {
-        let file = Arc::new(crate::log::Log { file: std::sync::OnceLock::new(), syslog, unix: std::sync::OnceLock::new(), alerts: std::sync::OnceLock::new() });
+        let file = Arc::new(crate::log::Log { file: std::sync::OnceLock::new(), syslog, unix: std::sync::OnceLock::new(), alerts: std::sync::OnceLock::new(), path: std::sync::OnceLock::new() });
         built.buffers.push(buffer.map(|(size, flush, gzip)| Arc::new(crate::log::Buffer::new(file.clone(), size as usize, flush, gzip))));
         built.files.push(file);
     }
@@ -40,7 +40,7 @@ impl BuiltLogs {
         plain.into_iter().map(|AccessPlain { target, format, condition, gzip }| {
             let buffer = self.buffer(&target);
             let target = match target { TargetPlain::Log(i) => Target::File(Arc::clone(&self.files[i])), TargetPlain::Path(path) => Target::Path(path) };
-            Arc::new(AccessLog { target, format: Arc::clone(&formats[&format]), condition, gzip, buffer })
+            Arc::new(AccessLog { target, format: Arc::clone(&formats[&format]), condition, gzip, buffer, failures: Default::default() })
         }).collect()
     }
 
@@ -54,7 +54,7 @@ impl BuiltLogs {
             if level.is_some_and(|l| l <= 3) { config.warn_logs.push(file.clone()) }
             if level.is_none_or(|l| l <= 2) { config.notice_logs.push(file.clone()) }
         }
-        for file in self.files.iter().filter(|f| f.syslog.is_some()) {
+        for file in &self.files {
             let _ = file.alerts.set(config.alert_logs.iter().map(Arc::downgrade).collect());
         }
     }
@@ -72,6 +72,7 @@ pub(super) fn run(load: Load, logs: &[Arc<crate::log::Log>]) -> Result<(), Strin
             std::io::stderr().as_fd().try_clone_to_owned().map(File::from).map_err(|e| format!("dup() failed ({e})"))
         }
         Open::Path(path) => {
+            if let Some(log) = logs.get(load.log) { let _ = log.path.set(path.clone()); }
             let target = if analyzing { Path::new("/dev/null") } else { path.as_path() };
             crate::log::open(target).map_err(|e| {
                 let why = if load.at.is_empty() { crate::http::os_error(&e) } else { format!("({e})") };
