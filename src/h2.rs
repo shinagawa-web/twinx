@@ -1125,7 +1125,10 @@ impl Connection {
 
     fn answer(&mut self, sid: u32, part: Part) {
         let Some(s) = self.streams.get_mut(&sid) else { return };
-        for hint in &part.hints { header_frames(&mut self.out, sid, hint, self.frame_size, false); }
+        for mut hint in part.hints {
+            if std::mem::take(&mut self.table_update) { hint.insert(0, 0x20); }
+            header_frames(&mut self.out, sid, &hint, self.frame_size, false);
+        }
         if part.head.is_none() && s.answer.is_none() && part.data.is_empty() && part.ended.is_none() { return }
         if let Some((mut block, chunked)) = part.head {
             if std::mem::take(&mut self.table_update) { block.insert(0, 0x20); }
