@@ -749,6 +749,7 @@ impl Builder<'_> {
         }
         let names = self.stream_maps.clone();
         let min = 8 * self.host.page_size();
+        self.zone_clash = crate::limit::zone_clash(block, None, min)?;
         let conn_zones = crate::limit::declare_conn_plain_with(block, min, crate::limit::Kind::StreamConn, |k| Ok(crate::piece::template_with(k, &names).unwrap_or_default()), &mut self.record_limit_zone())?;
         self.stream_conn_zones = conn_zones;
         let mut zones: HashMap<String, u64> = HashMap::new();
@@ -956,6 +957,7 @@ impl Builder<'_> {
                 continue;
             }
             self.check(d, ctx)?;
+            if let Some((_, e)) = self.zone_clash.as_ref().filter(|c| c.0 == std::ptr::from_ref(d) as usize) { return Err(e.clone()) }
             once_in(&block[..i], d, &["proxy_next_upstream", "return"])?;
             let mut notes = self.notes();
             let read = stream_level_plain(self.host, &mut p, d, &self.stream_maps, &mut self.obsolete, &mut notes);

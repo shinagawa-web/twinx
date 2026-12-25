@@ -108,11 +108,11 @@ fn sized(a: &str, zone: &str, min_size: u64) -> Result<(String, u64), String> {
 
 type Declared = (String, &'static str, Option<u64>);
 
-fn declared_zones(d: &Directive, names: &Names, min_size: u64) -> Result<Vec<Declared>, String> {
+fn declared_zones(d: &Directive, names: Option<&Names>, min_size: u64) -> Result<Vec<Declared>, String> {
     let one = std::slice::from_ref(d);
     Ok(match d.name.as_str() {
-        "limit_req_zone" => declare_plain(one, names, min_size, &mut |_| {})?.into_iter().map(|z| (z.name, "limit_req", None)).collect(),
-        "limit_conn_zone" => declare_conn_plain(one, names, min_size, &mut |_| {})?.into_iter().map(|z| (z.name, "limit_conn", None)).collect(),
+        "limit_req_zone" => names.map_or(Ok(Vec::new()), |n| declare_plain(one, n, min_size, &mut |_| {}))?.into_iter().map(|z| (z.name, "limit_req", None)).collect(),
+        "limit_conn_zone" => conn_zones(one, min_size, Kind::Conn, |k| names.map_or(Ok(()), |n| Template::parse_in(n, k).map(drop)), &mut |_| {})?.into_iter().map(|z| (z.name, "limit_conn", None)).collect(),
         "ssl_session_cache" => crate::conf::stream::session_zones(d, min_size)?.into_iter().map(|(name, size)| (name, "ssl_session", Some(size))).collect(),
         "ssl_ocsp_cache" => crate::conf::ssl::ocsp_zone(d.args.first().map_or("", String::as_str), min_size / 8)?.into_iter().map(|(name, size)| (name, "ssl_ocsp", Some(size))).collect(),
         name if name.ends_with("_cache_path") => d.args.iter().rev().find_map(|a| a.strip_prefix("keys_zone=")).and_then(|z| z.split(':').next()).map(|z| (z.to_string(), "cache", None)).into_iter().collect(),
@@ -128,7 +128,15 @@ fn upstream_zone(d: &Directive) -> Option<Declared> {
     }
 }
 
-pub fn different_use<'a>(block: &'a [Directive], names: &Names, min_size: u64) -> Option<(&'a Directive, String)> {
+pub fn zone_clash(block: &[Directive], names: Option<&Names>, min_size: u64) -> Result<Option<(usize, String)>, String> {
+    match different_use(block, names, min_size) {
+        Some((d, e)) if ["ssl_session_cache", "ssl_ocsp_cache"].contains(&d.name.as_str()) => Ok(Some((std::ptr::from_ref(d) as usize, e))),
+        Some((_, e)) => Err(e),
+        None => Ok(None),
+    }
+}
+
+fn different_use<'a>(block: &'a [Directive], names: Option<&Names>, min_size: u64) -> Option<(&'a Directive, String)> {
     let mut declared: Vec<Declared> = Vec::new();
     for d in block {
         let inner = d.block.iter().flatten();
@@ -208,6 +216,15 @@ mod tests {
             assert_eq!(refused(&format!("{first}\n{second}")), "the shared memory zone \"z\" is already declared for a different use in t.conf:3", "{first} {second}");
         }
         assert_eq!(refused(&format!("ssl_session_cache shared:z:1k;\n{req}")), "session cache \"shared:z:1k\" is too small in t.conf:2");
+    }
+
+    #[test]
+    fn a_zone_of_stream_has_one_use() {
+        let (up, ssl, conn) = ("upstream u { server 127.0.0.1:1; zone z 1m; }", "ssl_session_cache shared:z:1m;", "limit_conn_zone $protocol zone=z:1m;");
+        let server = format!("server {{ listen 127.0.0.1:8081; {ssl} return 1; }}");
+        for (first, second) in [(up, ssl), (ssl, up), (up, conn), (conn, up), (ssl, conn), (conn, ssl), (up, &server), (&server, conn)] {
+            assert_eq!(error(&format!("events {{ }} stream {{\n{first}\n{second}\n}}")), "the shared memory zone \"z\" is already declared for a different use in t.conf:3", "{first} {second}");
+        }
     }
 
     #[test]
