@@ -329,6 +329,15 @@ fn received(config: &conf::Config, (sig, from): (c_int, pid_t), daemonized: bool
 struct Upgrade {
     new_binary: pid_t,
     noaccepting: bool,
+    lost: Vec<usize>,
+}
+
+#[derive(Default)]
+struct Replaced {
+    config: Option<Arc<conf::Config>>,
+    listeners: Vec<http::Listener>,
+    quic: Vec<(std::net::UdpSocket, SocketAddr)>,
+    udp: Vec<(std::net::UdpSocket, SocketAddr)>,
 }
 
 fn wait_signal_until(set: &sigset_t, until: Option<Instant>) -> Option<(c_int, pid_t)> {
@@ -404,7 +413,7 @@ fn run(a: &Args) -> Result<(), String> {
         log(&config.notice_logs, "notice", "exit");
         return Ok(())
     }
-    let mut workers = spawn(&config, &mut listeners, &set)?;
+    let mut workers = spawn_first(&config, &mut listeners, &set)?;
     let mut old = Vec::new();
     let mut up = Upgrade::default();
     let mut managing = manager_start(&config);
@@ -438,6 +447,7 @@ fn run(a: &Args) -> Result<(), String> {
         if sig == SIGWINCH {
             if daemonized {
                 up.noaccepting = true;
+                up.lost.clear();
                 (managing, loading) = (None, None);
                 workers.iter().for_each(|&(w, _)| unsafe { libc::kill(w, SIGQUIT); });
                 old.extend(workers.drain(..).map(|(w, _)| w));
@@ -446,12 +456,15 @@ fn run(a: &Args) -> Result<(), String> {
         }
         if sig != SIGHUP { break sig }
         if up.new_binary > 0 {
-            workers.extend(spawn(&config, &mut listeners, &set)?);
+            let started = spawn(&config, &mut listeners, &set, &mut Replaced::default());
+            if started.is_empty() { continue }
+            workers.extend(started);
             up.noaccepting = false;
             (managing, loading) = (manager_start(&config), loader_start(&config));
             continue
         }
         log(&config.notice_logs, "notice", "reconfiguring");
+        let mut before = Replaced { config: None, listeners: Vec::new(), quic: h3::copies(), udp: stream_udp::copies() };
         let Ok((new, open)) = load(a).map(|mut c| {
             if c.lock_file.as_os_str() != config.lock_file.as_os_str() { log(&config.emerg_logs, "emerg", "\"lock_file\" could not be changed, ignored") }
             c.lock_file = config.lock_file.clone();
@@ -459,12 +472,21 @@ fn run(a: &Args) -> Result<(), String> {
         }).and_then(|c| Ok((c.clone(), bind(&c, &listeners, false)?))).map_err(|e| emerg(&e, Some(&a.prefix.join(&a.error_log)))) else { continue };
         open_files(&new, false);
         log(&new.notice_logs, "notice", EVENT_METHOD);
-        if let Err((level, msg)) = guarded("grouping the QUIC sockets", || Ok(bpf::build(&new, &h3::sockets()))).unwrap_or_else(|e| Err(("emerg", e))) {
-            log(if level == "emerg" { &new.emerg_logs } else { &new.alert_logs }, level, &msg);
-            log(&new.emerg_logs, "emerg", bpf::RELOAD_FAILED);
+        group_quic(&new);
+        before.config = Some(std::mem::replace(&mut config, new));
+        before.listeners = std::mem::replace(&mut listeners, open);
+        let started = spawn(&config, &mut listeners, &set, &mut before);
+        if started.is_empty() {
+            if let Some(kept) = before.config.take() {
+                go_back(&listeners, &mut before);
+                (config, listeners) = (kept, before.listeners);
+                group_quic(&config);
+            }
+            continue
         }
-        (config, listeners) = (new, open);
-        let replaced = std::mem::replace(&mut workers, spawn(&config, &mut listeners, &set)?);
+        drop(before);
+        up.lost.clear();
+        let replaced = std::mem::replace(&mut workers, started);
         (managing, loading) = (manager_start(&config), loader_start(&config));
         std::thread::sleep(Duration::from_millis(100));
         replaced.iter().for_each(|&(w, _)| unsafe { libc::kill(w, SIGQUIT); });
@@ -485,6 +507,22 @@ fn run(a: &Args) -> Result<(), String> {
     Ok(())
 }
 
+fn group_quic(config: &conf::Config) {
+    if let Err((level, msg)) = guarded("grouping the QUIC sockets", || Ok(bpf::build(config, &h3::sockets()))).unwrap_or_else(|e| Err(("emerg", e))) {
+        log(if level == "emerg" { &config.emerg_logs } else { &config.alert_logs }, level, &msg);
+        log(&config.emerg_logs, "emerg", bpf::RELOAD_FAILED);
+    }
+}
+
+fn go_back(opened: &[http::Listener], before: &mut Replaced) {
+    let kept: Vec<SocketAddr> = http::addresses(&before.listeners).into_iter().chain(before.udp.iter().map(|s| s.1)).collect();
+    h3::swap(std::mem::take(&mut before.quic));
+    let udp = stream_udp::swap(std::mem::take(&mut before.udp));
+    for path in http::addresses(opened).iter().chain(udp.iter().map(|s| &s.1)).filter(|a| !kept.contains(a)).filter_map(unix::path) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 fn remove_unix_sockets(config: &conf::Config, addrs: &[SocketAddr], taken: &[SocketAddr], parent: pid_t) {
     let parent_runs = unsafe { libc::getppid() } == parent;
     for path in addrs.iter().filter(|a| !(parent_runs && taken.contains(a))).filter_map(unix::path) {
@@ -503,21 +541,30 @@ fn daemon() -> Result<(), String> {
     Ok(())
 }
 
-fn spawn(config: &Arc<conf::Config>, listeners: &mut Vec<http::Listener>, set: &sigset_t) -> Result<Vec<(pid_t, usize)>, String> {
+fn spawn_first(config: &Arc<conf::Config>, listeners: &mut Vec<http::Listener>, set: &sigset_t) -> Result<Vec<(pid_t, usize)>, String> {
     log(&config.notice_logs, "notice", "start worker processes");
     let mut started = Vec::new();
     for n in 0..config.workers {
-        let w = start(config, listeners, set, n).inspect_err(|_| stop(config, &started, SIGTERM, false))?;
+        let w = start(config, listeners, set, n, &mut Replaced::default()).inspect_err(|_| stop(config, &started, SIGTERM, false)).map_err(|e| format!("fork() failed ({e})"))?;
         started.push(w);
     }
     Ok(started.into_iter().zip(0..).collect())
 }
 
-fn start(config: &Arc<conf::Config>, listeners: &mut Vec<http::Listener>, set: &sigset_t, n: usize) -> Result<pid_t, String> {
+fn spawn(config: &Arc<conf::Config>, listeners: &mut Vec<http::Listener>, set: &sigset_t, before: &mut Replaced) -> Vec<(pid_t, usize)> {
+    log(&config.notice_logs, "notice", "start worker processes");
+    (0..config.workers).filter_map(|n| start(config, listeners, set, n, before).inspect_err(|e| alert(config, &not_forked(e))).ok().map(|w| (w, n))).collect()
+}
+
+fn not_forked(e: &std::io::Error) -> String {
+    format!("fork() failed while spawning \"worker process\" {}", http::os_error(e))
+}
+
+fn start(config: &Arc<conf::Config>, listeners: &mut Vec<http::Listener>, set: &sigset_t, n: usize, before: &mut Replaced) -> std::io::Result<pid_t> {
     let mut gate = [-1; 2];
     if unsafe { libc::pipe(gate.as_mut_ptr()) } == -1 { gate = [-1; 2] }
     let child = unsafe { libc::fork() };
-    if child == 0 { wait_for_master(gate) }
+    if child == 0 { wait_for_master(gate); drop(std::mem::take(before)) }
     let w = forked(child, config, listeners, set, n);
     if let Ok(w) = &w { log(&config.notice_logs, "notice", &format!("start worker process {w}")) }
     gate.iter().filter(|&&fd| fd >= 0).for_each(|&fd| unsafe { libc::close(fd); });
@@ -550,9 +597,12 @@ fn reap(config: &Arc<conf::Config>, listeners: &mut Vec<http::Listener>, set: &s
             workers.remove(slot);
             continue
         }
-        match start(config, listeners, set, workers[slot].1) {
-            Ok(w) => workers[slot].0 = w,
-            Err(e) => { alert(config, &e); alert(config, "could not respawn worker process"); workers.remove(slot); }
+        up.lost.push(workers.remove(slot).1);
+    }
+    for n in std::mem::take(&mut up.lost) {
+        match start(config, listeners, set, n, &mut Replaced::default()) {
+            Ok(w) => workers.push((w, n)),
+            Err(e) => { alert(config, &not_forked(&e)); alert(config, "could not respawn worker process"); up.lost.push(n) }
         }
     }
 }
@@ -566,10 +616,7 @@ fn back_from_new_binary(config: &Arc<conf::Config>, listeners: &mut Vec<http::Li
     up.new_binary = 0;
     if let Err(e) = bpf::restore(&h3::sockets()) { alert(config, &e) }
     if std::mem::take(&mut up.noaccepting) {
-        match spawn(config, listeners, set) {
-            Ok(w) => workers.extend(w),
-            Err(e) => alert(config, &e),
-        }
+        workers.extend(spawn(config, listeners, set, &mut Replaced::default()));
     }
 }
 
@@ -606,9 +653,9 @@ fn exited(config: &conf::Config, name: &str, pid: pid_t, status: c_int) {
 }
 
 #[inline(never)]
-fn forked(child: pid_t, config: &Arc<conf::Config>, listeners: &mut Vec<http::Listener>, set: &sigset_t, n: usize) -> Result<pid_t, String> {
+fn forked(child: pid_t, config: &Arc<conf::Config>, listeners: &mut Vec<http::Listener>, set: &sigset_t, n: usize) -> std::io::Result<pid_t> {
     if child == 0 { worker(config, std::mem::take(listeners), set, n) }
-    (child > 0).then_some(child).ok_or_else(|| format!("fork() failed ({})", std::io::Error::last_os_error()))
+    (child > 0).then_some(child).ok_or_else(std::io::Error::last_os_error)
 }
 
 fn worker(config: &Arc<conf::Config>, listeners: Vec<http::Listener>, set: &sigset_t, n: usize) -> ! {
