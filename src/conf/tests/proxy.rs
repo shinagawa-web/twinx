@@ -216,30 +216,35 @@ fn passes_are_built_from_the_configuration() {
 #[test]
 fn installed_passes_follow_locations_ifs_and_limit_except() {
     let text = "events { } http { server { listen 127.0.0.1:8080; \
-        location /a { proxy_pass http://127.0.0.1:9001/a/; set $memcached_key $uri; memcached_pass 127.0.0.1:11211; if ($arg_x) { proxy_pass http://127.0.0.1:9002; } if ($arg_y) { fastcgi_pass 127.0.0.1:9000; } limit_except GET { } \
+        location /a { set $memcached_key $uri; memcached_pass 127.0.0.1:11211; proxy_pass http://127.0.0.1:9001/a/; if ($arg_x) { proxy_pass http://127.0.0.1:9002; } if ($arg_y) { fastcgi_pass 127.0.0.1:9000; } if ($arg_z) { } limit_except GET { } \
             location /a/n { } location /a/m { grpc_pass 127.0.0.1:9003; } } \
-        location /b { proxy_pass http://127.0.0.1:9001/b/; limit_except GET { proxy_pass https://127.0.0.1:9004; } } location /c { } } }";
+        location /b { proxy_pass http://127.0.0.1:9001/b/; limit_except GET { proxy_pass https://127.0.0.1:9004; } } location /c { } \
+        location /d { fastcgi_pass 127.0.0.1:9000; memcached_pass 127.0.0.1:11211; if ($arg_x) { grpc_pass 127.0.0.1:9003; } if ($arg_y) { } limit_except GET { proxy_pass http://127.0.0.1:9002; } } } }";
     let c = build_text(text).unwrap();
     let l = &c.servers[0].locations;
     let (a, n, m, b, last) = (&l[0].level, &l[1].level, &l[2].level, &l[3].level, &l[4].level);
     let (pa, pb) = (a.proxy.clone().unwrap(), b.proxy.clone().unwrap());
     assert_eq!((pa.host.as_str(), pa.uri.as_deref(), pb.uri.as_deref(), pb.ssl), ("127.0.0.1:9001", Some("/a/"), Some("/b/"), false));
     assert!(Arc::ptr_eq(&pa.upstream, &pb.upstream));
-    assert!(a.memcached.is_some() && a.fastcgi.is_none());
+    assert!(a.memcached.is_none() && a.fastcgi.is_none());
     assert_eq!(a.pass_facts.as_ref().map(|f| (f.host.clone(), f.uri.clone(), f.ssl, f.variable)), Some(("127.0.0.1:9001".into(), Some("/a/".into()), false, false)));
-    let ifs: Vec<&Level> = a.script.iter().filter_map(|op| if let Op::If(_, _, l, _) = op { Some(&**l) } else { None }).collect();
-    assert_eq!(ifs.len(), 2);
+    let ifs_of = |level: &Level| -> Vec<Arc<Level>> { level.script.iter().filter_map(|op| if let Op::If(_, _, l, _) = op { Some(l.clone()) } else { None }).collect() };
+    let ifs = ifs_of(a);
+    assert_eq!(ifs.len(), 3);
     assert_eq!(ifs[0].proxy.as_ref().map(|p| (p.host.as_str(), p.uri.clone())), Some(("127.0.0.1:9002", None)));
-    assert!(Arc::ptr_eq(ifs[0].memcached.as_ref().unwrap(), a.memcached.as_ref().unwrap()));
-    assert!(Arc::ptr_eq(ifs[1].proxy.as_ref().unwrap(), &pa) && ifs[1].fastcgi.is_some());
+    assert!(ifs[1].proxy.is_none() && ifs[1].fastcgi.is_some());
+    assert!(Arc::ptr_eq(ifs[2].proxy.as_ref().unwrap(), &pa) && ifs[2].fastcgi.is_none());
     assert!(Arc::ptr_eq(a.limit_except.as_ref().unwrap().1.proxy.as_ref().unwrap(), &pa));
-    assert!(Arc::ptr_eq(a.limit_except.as_ref().unwrap().1.memcached.as_ref().unwrap(), a.memcached.as_ref().unwrap()));
     let own = b.limit_except.as_ref().unwrap().1.proxy.clone().unwrap();
     assert!(own.ssl && own.host == "127.0.0.1:9004" && !Arc::ptr_eq(&own, &pb));
     assert!(n.proxy.is_none() && n.memcached.is_none() && n.pass_facts.is_none());
     assert!(m.grpc && m.proxy.as_ref().is_some_and(|p| p.host == "127.0.0.1:9003") && m.memcached.is_none());
     assert!(last.proxy.is_none() && c.servers[0].level.proxy.is_none());
-    assert_eq!(format!("{:?}", ifs[1].proxy), format!("{:?}", a.proxy));
+    assert_eq!(format!("{:?}", ifs[2].proxy), format!("{:?}", a.proxy));
+    let d = &l[5].level;
+    let kinds = |l: &Level| (l.proxy.is_some(), l.fastcgi.is_some(), l.memcached.is_some());
+    assert_eq!((kinds(d), kinds(&ifs_of(d)[0]), kinds(&ifs_of(d)[1])), ((false, false, true), (true, false, false), (false, false, true)));
+    assert_eq!(kinds(&d.limit_except.as_ref().unwrap().1), (true, false, false));
 }
 
 #[test]

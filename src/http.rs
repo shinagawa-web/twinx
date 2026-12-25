@@ -2317,9 +2317,10 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
     let mut s = Script::new(level, false);
     let scripted = !level.script.is_empty();
     let stop = if scripted { script(&mut to, &level.script, &mut s) } else { Stop::No };
+    let other = (s.level.fastcgi_id, s.level.memcached_id) != (level.fastcgi_id, level.memcached_id);
     let (level, moved) = (s.level, s.moved);
     if scripted { uninitialized_warn(r, server, level); }
-    if s.proxied && level.proxy.is_none() { log_at(level, r, "alert", "no upstream configuration", ""); return (Box::new(special(500)), level, None); }
+    if s.proxied && level.proxy.is_none() && !other { log_at(level, r, "alert", "no upstream configuration", ""); return (Box::new(special(500)), level, None); }
     if let Some(resp) = ended(&to, level, stop) { return (resp, level, owned(to)); }
     if s.changed {
         let mut to = to.into_owned();
