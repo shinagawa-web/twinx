@@ -801,7 +801,7 @@ impl Staple {
 
     fn refresh(&self, key: &rustls::sign::CertifiedKey) {
         let now = chrono::Utc::now().timestamp();
-        let fetched = self.source.as_ref().and_then(|(url, request, id, issuer)| crate::ocsp::staple(url, (request, id, issuer), self.verify, now));
+        let fetched = self.source.as_ref().and_then(|(url, addrs, request, id, issuer)| crate::ocsp::staple((url, addrs), (request, id, issuer), self.verify, now));
         let mut state = self.state.lock().unwrap();
         state.2 = false;
         let Some((response, next)) = fetched else { state.1 = now + 300; return };
@@ -2537,7 +2537,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert!(warnings.is_empty());
         assert!(Staple::new(&key, &stapling(None, Some("http://127.0.0.1:1/")), &[], Path::new("/p/c.crt"), &mut warnings).unwrap().is_none());
         assert_eq!(warnings, ["\"ssl_stapling\" ignored, issuer certificate not found for certificate \"/p/c.crt\""]);
-        let fetched = Arc::new(Staple { source: Some(("http://127.0.0.1:1/".into(), Vec::new(), Vec::new(), Vec::new())), verify: false, state: Mutex::new((None, 0, false)) });
+        let fetched = Arc::new(Staple { source: Some(("http://127.0.0.1:1/".into(), Vec::new(), Vec::new(), Vec::new(), Vec::new())), verify: false, state: Mutex::new((None, 0, false)) });
         assert!(fetched.key(&key).ocsp.is_none());
         while fetched.state.lock().unwrap().2 { std::thread::yield_now(); }
         assert!(fetched.state.lock().unwrap().1 > chrono::Utc::now().timestamp());

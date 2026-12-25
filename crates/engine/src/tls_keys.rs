@@ -1,3 +1,4 @@
+use std::net::{IpAddr, SocketAddr};
 use crate::nginx_version::{before, since};
 
 const RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
@@ -517,17 +518,36 @@ pub fn responder_error(url: &str, host: &dyn crate::host::Host) -> Option<String
 }
 
 pub fn responder_fault(url: &str, host: &dyn crate::host::Host) -> Option<String> {
-    let rest = url.get(..7).filter(|p| p.eq_ignore_ascii_case("http://")).map(|_| &url[7..]).filter(|r| !r.is_empty());
-    let Some(rest) = rest else { return Some(format!("invalid URL prefix in OCSP responder \"{url}\"")) };
-    let error = crate::addr::unix_error(rest, true).or_else(|| crate::addr::url_error(rest, true, false)).or_else(|| not_found(rest, host).then_some("host not found"));
-    error.map(|e| format!("{e} in OCSP responder \"{rest}\""))
+    responder_addrs(url, host).err()
 }
 
-fn not_found(rest: &str, host: &dyn crate::host::Host) -> bool {
-    if crate::addr::unix_url(rest).is_some() || rest.starts_with('[') { return false }
-    let name = rest.split(['/', '?', ':']).next().unwrap_or_default();
-    if crate::addr::ip_literal(name).is_some() { return false }
-    if host.asks_system() { crate::addr::addresses(host, name, 80).is_empty() } else { crate::addr::not_found(host, name) }
+pub fn responder_addrs(url: &str, host: &dyn crate::host::Host) -> Result<Vec<SocketAddr>, String> {
+    let rest = url.get(..7).filter(|p| p.eq_ignore_ascii_case("http://")).map(|_| &url[7..]).filter(|r| !r.is_empty());
+    let Some(rest) = rest else { return Err(format!("invalid URL prefix in OCSP responder \"{url}\"")) };
+    let refused = |e: &str| format!("{e} in OCSP responder \"{rest}\"");
+    if let Some(e) = crate::addr::unix_error(rest, true).or_else(|| crate::addr::url_error(rest, true, false)) { return Err(refused(&e)) }
+    if crate::addr::unix_url(rest).is_some() { return Ok(Vec::new()) }
+    let (name, port) = name_and_port(rest);
+    if let Some(ip) = literal(name) { return Ok(vec![SocketAddr::new(ip, port)]) }
+    let found = if host.asks_system() { crate::addr::addresses(host, name, port) } else { Vec::new() };
+    let missing = if host.asks_system() { found.is_empty() } else { crate::addr::not_found(host, name) };
+    if missing { Err(refused("host not found")) } else { Ok(found) }
+}
+
+pub fn responder_literal(url: &str) -> Option<SocketAddr> {
+    let rest = url.get(7..).filter(|r| crate::addr::url_error(r, true, false).is_none())?;
+    let (name, port) = name_and_port(rest);
+    literal(name).map(|ip| SocketAddr::new(ip, port))
+}
+
+pub fn name_and_port(rest: &str) -> (&str, u16) {
+    let authority = &rest[..rest.find(['/', '?']).unwrap_or(rest.len())];
+    let port = authority.rsplit_once(':').filter(|(name, _)| !name.starts_with('[') || name.ends_with(']'));
+    port.map_or((authority, 80), |(name, port)| (name, port.parse().unwrap_or(80)))
+}
+
+fn literal(name: &str) -> Option<IpAddr> {
+    match name.strip_prefix('[').and_then(|n| n.strip_suffix(']')) { Some(ip) => ip.parse().ok(), None => crate::addr::ip_literal(name) }
 }
 
 pub fn stapling_ignored(chain: &[Vec<u8>], store: &[Vec<u8>], responder: Option<&str>, host: &dyn crate::host::Host) -> Option<String> {
@@ -588,6 +608,15 @@ mod tests {
     const AIA_CERT: &str = "-----BEGIN CERTIFICATE-----\nMIIBpzCCAU2gAwIBAgIUerS6KTv8Bgq+Mqnh2qsdGoHKQ90wCgYIKoZIzj0EAwIw\nDjEMMAoGA1UEAwwDYWlhMB4XDTI2MTIyMTA2NDQzN1oXDTM2MTIxODA2NDQzN1ow\nDjEMMAoGA1UEAwwDYWlhMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEHBdEBYMV\n+H7b7R15ahLqnouHVT06zX9jvcj4XFyLCgxdmPyUrZfzGlMP3pwcVCMII+1XpKMd\nzMH2+tynrSNSa6OBiDCBhTAdBgNVHQ4EFgQU2jdwcs+/DIbzqprEJem4zrd0JTEw\nHwYDVR0jBBgwFoAU2jdwcs+/DIbzqprEJem4zrd0JTEwDwYDVR0TAQH/BAUwAwEB\n/zAyBggrBgEFBQcBAQQmMCQwIgYIKwYBBQUHMAGGFmh0dHA6Ly8xMjcuMC4wLjE6\nODA4MS8wCgYIKoZIzj0EAwIDSAAwRQIhAOKIa5mD6TavML/flHZFE+uI6PqbaYY7\nqNxmWQY9RnTPAiBpwBW0B18VJqWMA/P0m/C4iK5AoaIbpmHtdo1Mosh1ew==\n-----END CERTIFICATE-----\n";
 
     use crate::report::tests::unresolved;
+
+    #[test]
+    fn a_responder_is_split_into_its_name_and_port() {
+        for (url, addr) in [("http://127.0.0.1", Some("127.0.0.1:80")), ("http://127.0.0.1:81?a:b", Some("127.0.0.1:81")), ("http://[::1]/x", Some("[::1]:80")), ("http://[::1]:82/", Some("[::1]:82")), ("http://127.0.0.1:99999/", None), ("http://localhost/", None)] {
+            assert_eq!(responder_literal(url), addr.map(|a| a.parse().unwrap()), "{url}");
+        }
+        assert_eq!(name_and_port("ocsp.example:8081/a"), ("ocsp.example", 8081));
+        assert_eq!(name_and_port("[::1]/a"), ("[::1]", 80));
+    }
 
     #[test]
     fn stapling_is_ignored_when_the_responder_does_not_resolve() {
