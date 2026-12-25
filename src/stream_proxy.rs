@@ -21,6 +21,7 @@ pub use twinx_engine::stream_upstream::{Balance, Maps, Peer, Resolving, chash_po
 use crate::vars::Escape;
 
 const BUFFER: usize = 16384;
+const RETURN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub enum Target {
@@ -1072,7 +1073,9 @@ async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: 
     }
     if let Some(ret) = &server.ret {
         let text = session.eval(ret, &crate::vars::Now::default());
-        if crate::stream::write_all(&mut client, &text, None).await { session.traffic.sent.set(text.len() as u64) }
+        if !write_text(&mut client, &text, &session.traffic.sent).await {
+            session.error(&server.error_log, INFO, "connection timed out (110: Connection timed out) while returning text", true);
+        }
         return (Some(client), End::Done)
     }
     if server.pass.is_none() && server.group.is_none() && server.pass_var.is_none() {
@@ -1152,6 +1155,26 @@ async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: 
     u.first_byte = traffic.first_byte.get().map(|t| t - started);
     u.session = Some(started.elapsed());
     (Some(client), End::Up(up))
+}
+
+async fn write_text(client: &mut crate::stream::Stream, text: &[u8], sent: &Cell<u64>) -> bool {
+    let plain = matches!(client, crate::stream::Stream::Tcp(_));
+    let mut writing = std::pin::pin!(async {
+        let mut left = text;
+        while !left.is_empty() {
+            let Some(n) = crate::stream::write_once(client, &[std::io::IoSlice::new(left)], None).await else { return };
+            left = &left[n..];
+            if plain { sent.set((text.len() - left.len()) as u64) }
+        }
+        if client.flush().await.is_ok() { sent.set(text.len() as u64) }
+    });
+    let mut timer = std::pin::pin!(tokio::time::sleep(RETURN_TIMEOUT));
+    std::future::poll_fn(|cx| {
+        if timer.as_mut().poll(cx).is_ready() { return std::task::Poll::Ready(false) }
+        if writing.as_mut().poll(cx).is_ready() { return std::task::Poll::Ready(true) }
+        timer.as_mut().reset(tokio::time::Instant::now() + RETURN_TIMEOUT);
+        timer.as_mut().poll(cx).map(|()| false)
+    }).await
 }
 
 async fn until_halted(piping: impl Future<Output = bool>) -> Option<bool> {
