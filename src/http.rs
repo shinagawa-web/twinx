@@ -610,10 +610,10 @@ pub(crate) fn not_enough(n: usize) -> String {
 }
 
 pub(crate) fn refused(config: &Config, addr: SocketAddr, n: usize) {
-    let Some(server) = config.servers.iter().find(|s| s.listen.contains(&addr)) else { return };
+    let Some(on) = route::on_address(config, &addr) else { return };
     let line = not_enough(n);
     let alert = crate::conf::LEVELS.iter().position(|l| *l == "alert");
-    server.level.error_log.iter().filter(|l| alert >= Some(l.1)).for_each(|l| { let _ = l.0.write_all(line.as_bytes()); });
+    config.servers[on.default].level.error_log.iter().filter(|l| alert >= Some(l.1)).for_each(|l| { let _ = l.0.write_all(line.as_bytes()); });
 }
 
 fn serving(config: Arc<Config>, stream: TcpStream, tls: bool, (addr, local, peer): (SocketAddr, SocketAddr, (SocketAddr, u64)), fresh: Busy) -> impl Future<Output = ()> {
@@ -905,7 +905,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
     if ssl.as_ref().is_some_and(|s| s.alpn == "h2") && !matches!(stream, Stream::Pipe(_)) {
         return Box::pin(crate::h2::serve(owned, stream, buf, (listen, local, peer, ssl), fresh.take())).await;
     }
-    let at = owned.servers.iter().position(|s| s.listen.contains(&listen)).unwrap_or(0);
+    let at = default_at(&owned, listen);
     let seat = SEAT.try_with(|s| s.0.clone()).ok();
     loop {
         let config = &owned;
@@ -1008,7 +1008,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
 
 fn begun(config: Arc<Config>, mut stream: Stream, addrs: crate::h2::Addrs, origin: Box<Origin>) -> Result<Turns, impl Future<Output = ()>> {
     let listen = addrs.0;
-    let at = config.servers.iter().position(|s| s.listen.contains(&listen)).unwrap_or(0);
+    let at = default_at(&config, listen);
     let sni = addrs.3.as_deref().filter(|s| s.alpn == "h3");
     let buffers = |host: Option<&str>| if sni.is_some() { server_when_read(&config, listen, sni, None) } else { server(&config, listen, host, &Steps::default()).0 }.level.large_header_buffers;
     let room = origin.fields.as_ref().and_then(|f| Some((spare_room(f, config.servers[at].level.header_buffer, buffers)?, f.ended)));
@@ -7355,6 +7355,10 @@ fn location_captures<K: Kind>(server: &ServerOf<K>, regex: Option<route::Hit>, r
 
 pub fn http2(config: &Config, listen: SocketAddr, server: &Server) -> bool {
     server.level.http2 || route::on_address(config, &listen).is_some_and(|on| on.http2)
+}
+
+fn default_at(config: &Config, listen: SocketAddr) -> usize {
+    route::on_address(config, &listen).map_or(0, |on| on.default)
 }
 
 pub fn default_server(config: &Config, listen: SocketAddr) -> &Server {
