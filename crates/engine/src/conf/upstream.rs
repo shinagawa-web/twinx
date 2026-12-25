@@ -1,15 +1,20 @@
 use super::*;
 
 pub fn peer(host: &dyn Host, args: &[String], analysis: bool) -> Result<Peer, String> {
+    peers(host, args, analysis).map(|mut p| p.swap_remove(0))
+}
+
+fn peers(host: &dyn Host, args: &[String], analysis: bool) -> Result<Vec<Peer>, String> {
     if let Some(e) = crate::addr::unix_error(&args[0], false) { return Err(format!("{e} in upstream \"{}\"", args[0])) }
     let name = host_port(&args[0], 80).and_then(|(name, port)| Some((unresolved(host, name, analysis)?, port)));
-    let addr = match (unix_path(&args[0]), name) {
-        (Some(path), _) => Addr::Unix(crate::try_files::os_path(path).into()),
-        (None, Some((name, port))) => Addr::Name(name.into(), port),
+    let addrs: Vec<Addr> = match (unix_path(&args[0]), name) {
+        (Some(path), _) => vec![Addr::Unix(crate::try_files::os_path(path).into())],
+        (None, Some((name, port))) => vec![Addr::Name(name.into(), port)],
         (None, None) if args[0].rsplit_once(':').is_some_and(|(h, p)| (!h.contains(':') || h.ends_with(']')) && !p.parse::<u16>().is_ok_and(|p| p > 0)) => return Err(format!("invalid port in upstream \"{}\"", args[0])),
-        (None, None) => listen(host, &args[0]).map_err(|_| format!("host not found in upstream \"{}\"", args[0]))?.into(),
+        (None, None) => crate::listen::host_addrs(host, &args[0], 80).into_iter().map(Addr::from).collect(),
     };
-    if matches!(addr, Addr::Inet(a) if a.port() == 0) || matches!(addr, Addr::Name(_, 0)) { return Err(format!("invalid port in upstream \"{}\"", args[0])); }
+    if addrs.is_empty() { return Err(format!("host not found in upstream \"{}\"", args[0])) }
+    if addrs.iter().any(|a| matches!(a, Addr::Inet(a) if a.port() == 0) || matches!(a, Addr::Name(_, 0))) { return Err(format!("invalid port in upstream \"{}\"", args[0])); }
     let (mut values, mut backup, mut down, mut drain, mut route) = ([("weight", 1u64), ("max_fails", 1), ("fail_timeout", 10), ("max_conns", 0)], false, false, false, None);
     for a in &args[1..] {
         if a == "backup" { backup = true; continue; }
@@ -27,13 +32,14 @@ pub fn peer(host: &dyn Host, args: &[String], analysis: bool) -> Result<Peer, St
         if name == "weight" && slot.1 == 0 { return Err(invalid()); }
     }
     let [weight, max_fails, fail_timeout, max_conns] = values.map(|v| v.1);
-    Ok(Peer { addr, name: args[0].as_str().into(), route, weight: weight as i64, max_fails, fail_timeout, backup, down, drain, max_conns })
+    let name: Arc<str> = args[0].as_str().into();
+    Ok(addrs.into_iter().map(|addr| Peer { addr, name: name.clone(), route: route.clone(), weight: weight as i64, max_fails, fail_timeout, backup, down, drain, max_conns }).collect())
 }
 
-pub fn http_peer(resolver: &dyn Host, args: &[String], analysis: bool) -> Result<(Resolving, Peer), String> {
+pub fn http_peer(resolver: &dyn Host, args: &[String], analysis: bool) -> Result<(Resolving, Vec<Peer>), String> {
     if crate::nginx_version::before("1.27") {
         if let Some(e) = url_error(&args[0], false, false) { return Err(format!("{e} in upstream \"{}\"", args[0])) }
-        return Ok((None, peer(resolver, args, analysis)?))
+        return Ok((None, peers(resolver, args, analysis)?))
     }
     let (resolve, service) = (args[1..].iter().any(|a| a == "resolve"), args[1..].iter().find_map(|a| a.strip_prefix("service=")));
     let rest = || args[1..].iter().filter(|a| *a != "resolve" && !a.starts_with("service="));
@@ -48,15 +54,15 @@ pub fn http_peer(resolver: &dyn Host, args: &[String], analysis: bool) -> Result
         if host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().is_ok() { return Err(format!("service upstream \"{host}\" requires domain name")) }
         let name = if service.starts_with('_') { format!("{service}.{host}") } else { format!("_{service}._tcp.{host}") };
         let p = peer(resolver, &std::iter::once("0.0.0.0:1".to_string()).chain(rest().cloned()).collect::<Vec<_>>(), analysis)?;
-        return Ok((Some((host.clone(), 0, Some(name))), Peer { name: host.as_str().into(), ..p }))
+        return Ok((Some((host.clone(), 0, Some(name))), vec![Peer { name: host.as_str().into(), ..p }]))
     }
     if resolve && host.parse::<SocketAddr>().is_err() && unix_path(host).is_none() {
         let (name, port) = if host.contains(':') { host.rsplit_once(':').filter(|(h, _)| !h.is_empty()).ok_or_else(|| format!("no port in upstream \"{host}\""))? } else { (host.as_str(), "80") };
         let port = port.parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(|| format!("invalid port in upstream \"{host}\""))?;
         let p = peer(resolver, &std::iter::once(format!("0.0.0.0:{port}")).chain(rest().cloned()).collect::<Vec<_>>(), analysis)?;
-        return Ok((Some((name.to_string(), port, None)), Peer { name: host.as_str().into(), ..p }))
+        return Ok((Some((name.to_string(), port, None)), vec![Peer { name: host.as_str().into(), ..p }]))
     }
-    Ok((None, peer(resolver, &std::iter::once(host.clone()).chain(rest().cloned()).collect::<Vec<_>>(), analysis)?))
+    Ok((None, peers(resolver, &std::iter::once(host.clone()).chain(rest().cloned()).collect::<Vec<_>>(), analysis)?))
 }
 
 pub fn upstream_keepalive(block: &[Directive]) -> Result<Option<Keepalive>, String> {
@@ -190,12 +196,12 @@ pub fn http_upstream(host: &dyn Host, d: &Directive, notes: &mut crate::config::
     let mut upstream = HttpUpstream { name: d.args[0].clone(), ..HttpUpstream::default() };
     least_time(block, false, notes)?;
     for (i, s) in block.iter().enumerate().filter(|(_, s)| s.name == "server") {
-        let (found, p) = backup_refused(host, &block[..i], &s.args).and_then(|()| http_peer(host, &s.args, names_noted)).map_err(|e| crate::units::at(s, e))?;
+        let (found, mut peers) = backup_refused(host, &block[..i], &s.args).and_then(|()| http_peer(host, &s.args, names_noted)).map_err(|e| crate::units::at(s, e))?;
         match found {
-            Some((host, port, service)) => upstream.resolving.push((crate::upstream::Resolving { peer: p, host, port, service }, s.at.clone())),
+            Some((host, port, service)) => upstream.resolving.push((crate::upstream::Resolving { peer: peers.swap_remove(0), host, port, service }, s.at.clone())),
             None => {
-                if let Addr::Name(name, _) = &p.addr { notes.note(&s.at, format!("host \"{name}\" not resolved")) }
-                upstream.peers.push(p)
+                if let Addr::Name(name, _) = &peers[0].addr { notes.note(&s.at, format!("host \"{name}\" not resolved")) }
+                upstream.peers.append(&mut peers)
             }
         }
     }
@@ -232,7 +238,7 @@ mod tests {
     #[test]
     fn a_unix_server_keeps_its_whole_path() {
         let args = |line: &str| line.split(' ').map(String::from).collect::<Vec<_>>();
-        let http = |line: &str| http_peer(&Literals, &args(line), false).map(|(_, p)| (p.addr, p.name.to_string()));
+        let http = |line: &str| http_peer(&Literals, &args(line), false).map(|(_, p)| (p[0].addr.clone(), p[0].name.to_string()));
         let stream = |line: &str| stream::stream_peer(&Literals, &args(line)).map(|r| r.map(|(p, _)| (p.addr, p.name)));
         for (line, path) in [
             ("unix:/run/app:1.sock", "/run/app:1.sock"),

@@ -289,7 +289,7 @@ fn upstream_server_resolve_without_port_uses_port_80() {
 #[test]
 fn upstream_server_unix_prefix_with_resolve_matches_in_any_case() {
     use crate::nginx_version::with;
-    let http = |line: &str| upstream::http_peer(&Literals, &args(line), true).map(|(r, p)| (r.is_some(), p.addr));
+    let http = |line: &str| upstream::http_peer(&Literals, &args(line), true).map(|(r, p)| (r.is_some(), p[0].addr.clone()));
     let lower = with(at_minor("1.27"), || http("unix:/tmp/a.sock resolve"));
     assert_eq!(lower, Ok((false, Addr::Unix(Path::new("/tmp/a.sock").into()))));
     assert_eq!(with(at_minor("1.27"), || http("UNIX:/tmp/a.sock resolve")), lower);

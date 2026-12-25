@@ -718,6 +718,7 @@ def run_file(tag, name, binary, check_configs=False, source=None, keep=None, roo
     container = f"twinx-test-{uuid.uuid4().hex[:12]}"
     command = [
         "docker", "run", "--rm", "--name", container, "--network", "none", "--sysctl", "net.ipv4.tcp_fastopen=3",
+        *(a for n in (1, 2, 3) for a in ("--add-host", f"multi.test:127.0.0.{n}")),
         *(ROOT if root else UNPRIVILEGED), "--read-only", "--tmpfs", "/tmp:rw,exec,size=512m",
         "--security-opt", "no-new-privileges",
         "--pids-limit", "512", "--memory", "2g", "-e", "HOME=/tmp", "-w", "/nginx-tests",
