@@ -1743,6 +1743,7 @@ dependencies = [
 name = "twinx"
 version = "0.15.0"
 dependencies = [
+ "base64ct",
  "chrono",
  "crc32fast",
  "crypto-bigint",
@@ -1764,6 +1765,7 @@ dependencies = [
  "tokio-rustls",
  "twinx-engine",
  "x509-parser",
+ "yescrypt",
 ]
 
 [[package]]
@@ -2064,6 +2066,19 @@ dependencies = [
  "rusticata-macros",
  "thiserror",
  "time",
+]
+
+[[package]]
+name = "yescrypt"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f02bbacd58fdb2f95e4f18bb76819d9a9bfa9b2df0774ae294428652782862a6"
+dependencies = [
+ "ctutils",
+ "hmac 0.13.0",
+ "pbkdf2",
+ "salsa20",
+ "sha2 0.11.1",
 ]
 
 [[package]]
