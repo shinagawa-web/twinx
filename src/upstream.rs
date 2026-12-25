@@ -435,7 +435,7 @@ impl Upstream {
             let (mut best, mut total): (Option<(usize, i64)>, i64) = (None, 0);
             for (i, p) in self.peers.iter().enumerate().filter(|(i, p)| p.backup == backup && !p.down && (single || !tried[*i])) {
                 let s = &mut state[i];
-                if !single && p.max_fails > 0 && s.fails >= p.max_fails && now - s.checked <= p.fail_timeout { continue; }
+                if !single && p.max_fails > 0 && s.fails >= p.max_fails && now.saturating_sub(s.checked) <= p.fail_timeout { continue; }
                 if p.max_conns > 0 && s.conns >= p.max_conns { continue; }
                 s.current += s.effective;
                 total += s.effective;
@@ -444,7 +444,7 @@ impl Upstream {
             }
             let b = stuck.or(best.map(|b| b.0))?;
             (state[b].current, state[b].conns) = (state[b].current - total, state[b].conns + 1);
-            if now - state[b].checked > self.peers[b].fail_timeout { state[b].checked = now; }
+            if now.saturating_sub(state[b].checked) > self.peers[b].fail_timeout { state[b].checked = now; }
             tried[b] = true;
             Some(b)
         })
@@ -491,12 +491,12 @@ impl Upstream {
 
     fn stickable(&self, i: usize, s: &State, now: u64) -> bool {
         let p = &self.peers[i];
-        (!p.down || p.drain) && !(p.max_fails > 0 && s.fails >= p.max_fails && now - s.checked <= p.fail_timeout) && !(p.max_conns > 0 && s.conns >= p.max_conns)
+        (!p.down || p.drain) && !(p.max_fails > 0 && s.fails >= p.max_fails && now.saturating_sub(s.checked) <= p.fail_timeout) && !(p.max_conns > 0 && s.conns >= p.max_conns)
     }
 
     fn chosen(&self, i: usize, state: &mut [State], tried: &mut [bool], now: u64) -> Option<usize> {
         state[i].conns += 1;
-        if now - state[i].checked > self.peers[i].fail_timeout { state[i].checked = now; }
+        if now.saturating_sub(state[i].checked) > self.peers[i].fail_timeout { state[i].checked = now; }
         tried[i] = true;
         Some(i)
     }
@@ -1016,6 +1016,29 @@ mod tests {
         assert_eq!(u.pick(&mut tried), None);
         assert_eq!(u.pick(&mut [false, false]), Some(1));
         u.done(1, false);
+    }
+
+    #[test]
+    fn a_failed_server_rests_when_its_check_is_later_than_now() {
+        let points = |u: &Upstream| crate::stream_proxy::chash_points(u.peers.iter().enumerate().map(|(i, p)| (i, &*p.name, p.weight as u64))).unwrap();
+        let key = || Template::parse("k").unwrap();
+        let consistent = Balance::Consistent(key(), points(&peers(3, 1)));
+        let kinds = [(Balance::RoundRobin, false), (Balance::LeastConn, false), (Balance::IpHash, false), (Balance::Hash(key()), false), (consistent, false), (Balance::Random(false), false), (Balance::Random(true), false), (Balance::RoundRobin, true), (Balance::LeastConn, true)];
+        for (balance, sticky) in kinds {
+            let mut u = peers(3, 1);
+            u.balance = balance;
+            if sticky { u.sticky_route = vec![key()] }
+            let later = now() + 60;
+            for failed in 0..3 {
+                for (i, s) in u.lock().iter_mut().enumerate() { (s.fails, s.accessed, s.checked) = (u64::from(i == failed), later, later) }
+                for k in 0..30u8 {
+                    let value = if sticky { sticky_id(&u.peers[failed]) } else { k.to_string() };
+                    let picked = u.choose(&mut [false; 3], &mut u.hashed([10, 0, k, 1].into(), &[], |_| value.clone()));
+                    assert!(picked.is_some_and(|i| i != failed), "{:?} {sticky} {failed} {picked:?}", u.balance);
+                }
+                assert!(u.lock().iter().all(|s| s.checked == later), "{:?} {sticky}", u.balance);
+            }
+        }
     }
 
     #[test]
