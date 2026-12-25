@@ -403,11 +403,11 @@ impl Table<'_> {
 }
 
 #[derive(Debug)]
-pub struct Held(Keys, String);
+pub struct Held(Keys, String, i64);
 
 impl Drop for Held {
     fn drop(&mut self) {
-        self.0.existing(&self.1, |s| s.held = false);
+        self.0.existing(&self.1, |s| if s.since == self.2 { s.held = false });
     }
 }
 
@@ -815,22 +815,18 @@ impl Zone {
         self.with_digest(md5, |t, i| { t.slots[i].exists = true; t.set_blocks(i, blocks) });
     }
 
-    pub async fn lock(&self, key: &str, wait: Duration, age: Duration) -> Option<Option<Held>> {
+    pub async fn lock(&self, key: &str, wait: Duration, age: Duration) -> Option<Held> {
         let (deadline, age) = (Instant::now() + wait, i64::try_from(age.as_millis()).unwrap_or(i64::MAX));
         loop {
             let now = crate::clock::now().as_millis() as i64;
             let (took, since) = self.with(key, |t, i| {
                 let s = &mut t.slots[i];
-                let took = if !s.held { s.held = true; Some(true) } else { (s.since.saturating_add(age) <= now).then_some(false) };
-                if took.is_some() { s.since = now }
+                let took = !s.held || s.since.saturating_add(age) <= now;
+                if took { (s.held, s.since) = (true, now) }
                 (took, s.since)
             });
-            match took {
-                Some(true) => return Some(Some(Held(self.keys(), key.to_string()))),
-                Some(false) => return Some(None),
-                None if Instant::now() >= deadline => return None,
-                None => {}
-            }
+            if took { return Some(Held(self.keys(), key.to_string(), since)) }
+            if Instant::now() >= deadline { return None }
             let aged = Duration::from_millis(u64::try_from(since.saturating_add(age) - now).unwrap_or(0));
             tokio::time::sleep(aged.min(deadline.saturating_duration_since(Instant::now())).min(Duration::from_millis(500))).await;
         }
@@ -1061,17 +1057,22 @@ mod tests {
     fn one_request_at_a_time_holds_a_key() {
         let z = Zone::default();
         crate::stream::block_on(async {
-            let (ms, long) = (Duration::from_millis, LOCK_TIMEOUT);
-            let held = z.lock("k", long, long).await.unwrap().unwrap();
-            assert!(z.lock("other", ms(50), long).await.unwrap().is_some());
-            assert!(z.lock("k", ms(50), long).await.is_none());
-            assert!(z.lock("k", long, ms(100)).await.unwrap().is_none());
+            let (none, age, long) = (Duration::ZERO, Duration::from_millis(100), Duration::from_secs(600));
+            let first = z.lock("k", long, long).await.unwrap();
+            assert!(z.lock("other", none, long).await.is_some());
+            assert!(z.lock("k", none, long).await.is_none());
             let start = Instant::now();
-            assert!(z.lock("k", long, ms(100)).await.unwrap().is_none());
-            assert!(start.elapsed() >= ms(90));
-            assert!(z.lock("k", ms(50), ms(100)).await.is_none());
-            drop(held);
-            assert!(z.lock("k", ms(50), long).await.unwrap().is_some());
+            let second = z.lock("k", long, age).await.unwrap();
+            let third = z.lock("k", long, age).await.unwrap();
+            assert!(start.elapsed() >= age * 9 / 10);
+            drop(first);
+            assert!(z.lock("k", none, long).await.is_none());
+            drop(third);
+            let fourth = z.lock("k", none, long).await.unwrap();
+            drop(second);
+            assert!(z.lock("k", none, long).await.is_none());
+            drop(fourth);
+            assert!(z.lock("k", none, long).await.is_some());
         });
     }
 

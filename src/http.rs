@@ -3324,7 +3324,7 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request, client: Option<&mut Stre
     let failed = Cell::new(Cause::Named("error"));
     let mut resp = Box::pin(fastcgi_fetch(f, level, r, client, (zone, (&main, (!bypass).then_some(&*key)), stored, revalidate), &failed)).await;
     if let Some(store) = resp.rest.as_mut().and_then(|rest| rest.store.as_mut()) {
-        store.lock = locked.flatten().flatten();
+        store.lock = locked.flatten();
         store.refreshed = refresh.flatten().map(crate::cache::Refresh::keep);
     }
     let failed = if resp.generated { failed.get() } else { Cause::Answered(resp.status) };
@@ -6288,7 +6288,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
 
 type Unmasked = (Option<String>, Vec<Field>);
 
-async fn kept_answer(mut resp: Response, (level, r, prefix): (&Level, &Request, &str), cache: Option<(&Arc<crate::cache::Zone>, Unmasked)>, (key, main, md5): (String, String, [u8; 16]), (locked, uses, far, no_cache): (Option<Option<Option<crate::cache::Held>>>, u64, bool, bool)) -> Response {
+async fn kept_answer(mut resp: Response, (level, r, prefix): (&Level, &Request, &str), cache: Option<(&Arc<crate::cache::Zone>, Unmasked)>, (key, main, md5): (String, String, [u8; 16]), (locked, uses, far, no_cache): (Option<Option<crate::cache::Held>>, u64, bool, bool)) -> Response {
     let ignored = |name: &str| level.proxy_ignore_headers.iter().any(|i| i == name);
     let (cache, kept) = cache.unzip();
     let vary = if ignored("vary") { Some(Vec::new()) } else { crate::cache::vary(&resp.upstream) };
@@ -6303,7 +6303,7 @@ async fn kept_answer(mut resp: Response, (level, r, prefix): (&Level, &Request, 
         resp.unknown_length |= length.is_none();
         let unsatisfiable = resp.ranges && resp.status == 200 && ranges_asked(r, &resp).is_some_and(|(_, asked)| asked.is_err());
         let line = resp.status_line.as_deref().map(|l| crate::vars::text(l));
-        let lock = locked.flatten().flatten();
+        let lock = locked.flatten();
         let temp = match if unsatisfiable { Ok(None) } else if zone.use_temp {
             let to = buffering(level, &resp).3;
             zone.temp_open((to.0.as_path(), to.1.as_slice()))
