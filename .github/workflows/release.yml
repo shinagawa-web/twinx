@@ -254,9 +254,18 @@ jobs:
           name: dist-engine-wasm
           path: dist/
 
+  nginx-minors:
+    needs: release-tag
+    if: needs.release-tag.outputs.new == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/nginx-minors.yml
+    with:
+      ref: ${{ needs.release-tag.outputs.sha }}
+
   publish:
-    needs: [release-tag, build, engine-wasm, image-check]
-    if: ${{ !inputs.dry_run }}
+    needs: [release-tag, build, engine-wasm, image-check, nginx-minors]
+    if: ${{ !failure() && !cancelled() && !inputs.dry_run }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -380,6 +389,7 @@ jobs:
 
   image:
     needs: [release-tag, publish]
+    if: ${{ !failure() && !cancelled() && needs.publish.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
