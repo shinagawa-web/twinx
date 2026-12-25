@@ -5941,8 +5941,8 @@ fn set_charset(level: &Level, r: &Request, resp: &mut Response, to: String) {
     let mime = crate::charset::mime(ctype).to_ascii_lowercase();
     resp.ctype = Some(if [301, 302].contains(&resp.status) { mime } else { format!("{mime}; charset={to}") }.into());
     let Some(Ok(table)) = table else { return };
-    let coder = Some(Box::new(Coder::recode(table)));
-    match (&mut resp.rest, &mut resp.file, &mut resp.slices) { (Some(rest), ..) => rest.coder = coder, (_, Some(file), _) => file.coder = coder, (_, _, Some(s)) => slice_coded(&mut resp.body, s, Coder::recode(table)), _ => (resp.body, resp.cached) = (resp.bytes().iter().map(|&c| table[usize::from(c)]).collect(), None) }
+    if resp.rest.is_some() || resp.file.is_some() || resp.slices.is_some() { return code_with(resp, Coder::recode(table)) }
+    (resp.body, resp.cached) = (resp.bytes().iter().map(|&c| table[usize::from(c)]).collect(), None);
 }
 
 fn index_error(level: &Level, r: &Request, path: &std::path::Path, err: &std::io::Error) -> Response {
