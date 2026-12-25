@@ -3,6 +3,9 @@
 use warnings;
 use strict;
 
+use IO::Handle;
+use IO::Select;
+use IPC::Open3;
 use Test::More;
 
 BEGIN { use FindBin; chdir($FindBin::Bin); }
@@ -174,13 +177,34 @@ run_openssl("rand -out $d/ticket.key 80");
 
 $t->run()->plan(20);
 
+my $ok = qr/\* OK IMAP4 ready/;
+
 sub client {
 	my ($port, $opts) = @_;
 	my $p = port($port);
-	return `sleep 1 | openssl s_client -connect 127.0.0.1:$p $opts 2>&1`;
-}
+	my $limit = 30;
 
-my $ok = qr/\* OK IMAP4 ready/;
+	my $pid = open3(my $in, my $out, undef, 'openssl', 's_client',
+		'-connect', "127.0.0.1:$p", split(' ', $opts));
+
+	my $select = IO::Select->new($out);
+	my $deadline = time() + $limit;
+	my $output = '';
+
+	while (1) {
+		my $left = $deadline - time();
+		if ($left <= 0 || !$select->can_read($left)) {
+			kill 'KILL', $pid;
+			waitpid($pid, 0);
+			die "s_client $opts on port $port did not end in $limit s\n";
+		}
+		last unless sysread($out, $output, 4096, length $output);
+		close $in if $in->opened() && $output =~ $ok;
+	}
+
+	waitpid($pid, 0);
+	return $output;
+}
 
 like(client(8993, '-tls1_3 -groups X25519'), $ok,
 	'ssl_ecdh_curve default: X25519 accepted');
