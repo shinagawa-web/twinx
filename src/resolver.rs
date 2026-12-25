@@ -1,11 +1,13 @@
 use std::collections::{BTreeMap, HashMap};
+use std::future::poll_fn;
 use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::watch;
 
@@ -251,13 +253,15 @@ impl Resolver {
         let id = (SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos()) ^ (first as u32) << 5) as u16 & !1;
         let queries: Vec<_> = types.iter().map(|&qtype| (qtype, id | (qtype == AAAA) as u16, encode(id | (qtype == AAAA) as u16, name, qtype))).collect();
         let (mut replies, mut waiting) = (Vec::new(), (0..queries.len()).collect::<Vec<_>>());
-        let Ok(socket) = UdpSocket::bind("0.0.0.0:0").await else { return replies };
+        let mut sockets: Vec<Option<UdpSocket>> = self.servers.iter().map(|_| None).collect();
         let mut buf = [0u8; 4096];
-        for server in self.servers.iter().cycle().skip(first % self.servers.len()) {
-            for &i in &waiting { let _ = socket.send_to(&queries[i].2, server).await; }
+        let mut retry = true;
+        for (at, server) in self.servers.iter().enumerate().cycle().skip(first % self.servers.len()) {
+            let sent = send(&mut sockets[at], server, waiting.iter().map(|&i| &queries[i].2[..])).await;
+            if std::mem::take(&mut retry) && sent.is_err() { continue }
             let resend = (Instant::now() + RESEND).min(deadline);
             while let Some(left) = resend.checked_duration_since(Instant::now()).filter(|d| !d.is_zero() && !waiting.is_empty()) {
-                let Ok(Ok(n)) = tokio::time::timeout(left, socket.recv(&mut buf)).await else { break };
+                let Ok(n) = tokio::time::timeout(left, receive(&mut sockets, &mut buf)).await else { break };
                 let Some((at, reply)) = waiting.iter().enumerate().map(|(at, &i)| (at, decode(&buf[..n], queries[i].1, name, queries[i].0))).find(|(_, r)| *r != Reply::Ignore) else { continue };
                 let (qtype, id, query) = &queries[waiting.remove(at)];
                 let reply = if reply == Reply::Truncated { tcp(server, query, deadline).await.map_or(Reply::Failed, |a| decode(&a, *id, name, *qtype)) } else { reply };
@@ -268,6 +272,35 @@ impl Resolver {
         replies.resize_with(queries.len(), || Reply::Failed);
         replies
     }
+}
+
+async fn send<'a>(socket: &mut Option<UdpSocket>, server: &SocketAddr, queries: impl Iterator<Item = &'a [u8]>) -> std::io::Result<()> {
+    let connected = match socket.take() {
+        Some(connected) => connected,
+        None => {
+            let new = UdpSocket::bind("0.0.0.0:0").await?;
+            new.connect(server).await?;
+            new
+        }
+    };
+    for query in queries { connected.send(query).await?; }
+    *socket = Some(connected);
+    Ok(())
+}
+
+async fn receive(sockets: &mut [Option<UdpSocket>], buf: &mut [u8]) -> usize {
+    poll_fn(|cx| {
+        for socket in sockets.iter_mut() {
+            let Some(connected) = socket else { continue };
+            let mut read = ReadBuf::new(buf);
+            match connected.poll_recv(cx, &mut read) {
+                Poll::Ready(Ok(())) => return Poll::Ready(read.filled().len()),
+                Poll::Ready(Err(_)) => *socket = None,
+                Poll::Pending => {}
+            }
+        }
+        Poll::Pending
+    }).await
 }
 
 async fn tcp(server: &SocketAddr, query: &[u8], deadline: Instant) -> Option<Vec<u8>> {
