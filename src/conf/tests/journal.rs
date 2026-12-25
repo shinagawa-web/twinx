@@ -509,7 +509,7 @@ fn stream_group_loads(journal: Vec<Event>) -> Vec<stream::GroupLoad> {
 }
 
 fn stream_group_filled(g: &crate::stream_proxy::Group) -> (bool, bool) {
-    (format!("{g:?}").contains("conns: Conns([0], OnceLock([0]))"), g.memory.get().is_some())
+    (format!("{g:?}").contains("zone: OnceLock(Zone("), g.memory.get().is_some())
 }
 
 #[test]

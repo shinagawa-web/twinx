@@ -4,7 +4,6 @@ use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -20,6 +19,7 @@ pub use twinx_engine::piece::template_with;
 use twinx_engine::server_name::ServerName;
 pub use twinx_engine::stream_upstream::{Balance, Maps, Peer, Resolving, chash_points, missing_points, points};
 
+use crate::upstream::{Shared, State, now};
 use crate::vars::Escape;
 
 const BUFFER: usize = 16384;
@@ -68,27 +68,14 @@ pub struct Group {
     pub memory: std::sync::OnceLock<&'static crate::shm::Zone>,
     resolved: std::sync::RwLock<Option<Arc<Group>>>,
     sessions: Box<[Arc<rustls::client::ClientSessionMemoryCache>]>,
-    current: std::sync::Mutex<Vec<i64>>,
-    conns: Conns,
-    mapping: std::sync::OnceLock<crate::shm::Trial>,
-    failed: std::sync::Mutex<Vec<Failed>>,
-}
-
-#[derive(Debug)]
-struct Conns(Box<[AtomicU64]>, std::sync::OnceLock<&'static [AtomicU64]>);
-
-impl std::ops::Deref for Conns {
-    type Target = [AtomicU64];
-    fn deref(&self) -> &[AtomicU64] {
-        self.1.get().copied().unwrap_or(&*self.0)
-    }
+    state: Shared,
 }
 
 struct Held(Arc<Group>, usize);
 
 impl Drop for Held {
     fn drop(&mut self) {
-        if let Some(c) = self.0.conns.get(self.1) { let _ = c.try_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1)); }
+        if let Some(s) = self.0.state.lock().get_mut(self.1) { s.conns = s.conns.saturating_sub(1) }
     }
 }
 
@@ -100,25 +87,15 @@ pub struct Hashing {
     tries: u32,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-struct Failed {
-    effective: i64,
-    fails: u64,
-    accessed: Option<Instant>,
-    checked: Option<Instant>,
-}
-
 fn whole(peer: &Peer) -> i64 {
     i64::try_from(peer.weight).unwrap_or(i64::MAX)
 }
 
 impl Group {
     pub fn new(name: String, peers: Vec<Peer>) -> Group {
-        let current = std::sync::Mutex::new(vec![0; peers.len()]);
-        let failed = std::sync::Mutex::new(peers.iter().map(|p| Failed { effective: whole(p), ..Failed::default() }).collect());
-        let conns = Conns(peers.iter().map(|_| AtomicU64::new(0)).collect(), std::sync::OnceLock::new());
+        let state = Shared::new(peers.iter().map(whole));
         let sessions = peers.iter().map(|_| Arc::new(rustls::client::ClientSessionMemoryCache::new(1))).collect();
-        Group { name, peers, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, memory: std::sync::OnceLock::new(), resolved: std::sync::RwLock::default(), sessions, current, conns, mapping: std::sync::OnceLock::new(), failed }
+        Group { name, peers, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, memory: std::sync::OnceLock::new(), resolved: std::sync::RwLock::default(), sessions, state }
     }
 
     pub fn now(self: &Arc<Self>) -> Arc<Group> {
@@ -197,15 +174,7 @@ impl Group {
     }
 
     pub fn share(&self) -> Result<(), String> {
-        let len = self.peers.len();
-        let _ = self.mapping.set(crate::shm::Trial::new(len * size_of::<AtomicU64>())?);
-        let Some(p) = self.mapping.get().map(crate::shm::Trial::start) else { return Ok(()) };
-        let _ = self.conns.1.set(unsafe { std::slice::from_raw_parts(p.cast::<AtomicU64>(), len) });
-        Ok(())
-    }
-
-    fn counts(&self) -> Vec<u64> {
-        self.conns.iter().map(|c| c.load(Ordering::Acquire)).collect()
+        self.state.share(&self.name)
     }
 
     pub fn key(&self) -> Option<&[Piece]> {
@@ -225,51 +194,55 @@ impl Group {
     fn choose(&self, tried: &[usize], hashing: Option<&mut Hashing>) -> Option<usize> {
         match (hashing, &self.balance) {
             (Some(h), Balance::Random(two)) => self.pick_random(tried, h, *two),
-            (_, _) if self.single() => (tried.is_empty() && !self.peers[0].down && !self.full(0, &self.counts())).then_some(0),
+            (_, _) if self.single() => (tried.is_empty() && !self.peers[0].down && !self.full(0, &self.state.lock()[0])).then_some(0),
             (Some(h), _) => self.pick_hashed(tried, h),
             (None, Balance::LeastConn) => self.pick_least(tried),
             (None, _) => self.pick(tried),
         }
     }
 
-    fn full(&self, i: usize, conns: &[u64]) -> bool {
-        self.peers[i].max_conns > 0 && conns[i] >= self.peers[i].max_conns
+    fn full(&self, i: usize, s: &State) -> bool {
+        self.peers[i].max_conns > 0 && s.conns >= self.peers[i].max_conns
+    }
+
+    fn usable(&self, i: usize, s: &State, now: u64) -> bool {
+        let p = &self.peers[i];
+        !p.down && !(p.max_fails > 0 && s.fails >= p.max_fails && now.saturating_sub(s.checked) <= p.fail_timeout.as_secs()) && !self.full(i, s)
+    }
+
+    fn chosen(&self, i: usize, s: &mut State, now: u64) -> Option<usize> {
+        if now.saturating_sub(s.checked) > self.peers[i].fail_timeout.as_secs() { s.checked = now }
+        Some(i)
     }
 
     fn hold(self: &Arc<Self>, i: usize) -> Held {
-        if let Some(c) = self.conns.get(i) { c.fetch_add(1, Ordering::AcqRel); }
+        if let Some(s) = self.state.lock().get_mut(i) { s.conns += 1 }
         Held(self.clone(), i)
     }
 
-    fn turn(&self, live: &[usize], failed: &mut [Failed]) -> Option<usize> {
-        let mut current = self.current.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    fn turn(&self, live: &[usize], state: &mut [State]) -> Option<usize> {
         let mut total = 0;
         for &i in live {
-            let effective = &mut failed[i].effective;
-            current[i] += *effective;
-            total += *effective;
-            *effective += i64::from(*effective < whole(&self.peers[i]));
+            let s = &mut state[i];
+            s.current += s.effective;
+            total += s.effective;
+            s.effective += i64::from(s.effective < whole(&self.peers[i]));
         }
-        let best = *live.iter().rev().max_by_key(|&&i| current[i])?;
-        current[best] -= total;
+        let best = *live.iter().rev().max_by_key(|&&i| state[i].current)?;
+        state[best].current -= total;
         Some(best)
     }
 
     fn pick_least(&self, tried: &[usize]) -> Option<usize> {
-        let now = Instant::now();
-        let mut failed = self.failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let conns = self.counts();
-        let resting = |i: usize, f: &Failed| { let p = &self.peers[i]; p.max_fails > 0 && f.fails >= p.max_fails && f.checked.is_some_and(|c| now - c <= p.fail_timeout) };
-        let ratio = |a: usize, b: usize| u128::from(conns[a]) * u128::from(self.peers[b].weight);
+        let (mut state, now) = (self.state.lock(), now());
+        let ratio = |a: usize, b: usize| u128::from(state[a].conns) * u128::from(self.peers[b].weight);
         for backup in [false, true] {
-            let live: Vec<usize> = (0..self.peers.len()).filter(|&i| self.peers[i].backup == backup && !self.peers[i].down && !tried.contains(&i) && !resting(i, &failed[i]) && !self.full(i, &conns)).collect();
+            let live: Vec<usize> = (0..self.peers.len()).filter(|&i| self.peers[i].backup == backup && !tried.contains(&i) && self.usable(i, &state[i], now)).collect();
             let Some(&first) = live.first() else { continue };
             let least = live.iter().copied().fold(first, |best, i| if ratio(i, best) < ratio(best, i) { i } else { best });
             let tied: Vec<usize> = live.into_iter().filter(|&i| ratio(i, least) == ratio(least, i)).collect();
-            let best = if tied.len() < 2 { least } else { self.turn(&tied, &mut failed)? };
-            let f = &mut failed[best];
-            if f.checked.is_none_or(|c| now - c > self.peers[best].fail_timeout) { f.checked = Some(now) }
-            return Some(best)
+            let best = if tied.len() < 2 { least } else { self.turn(&tied, &mut state)? };
+            return self.chosen(best, &mut state[best], now)
         }
         None
     }
@@ -278,45 +251,37 @@ impl Group {
         let primary: Vec<usize> = (0..self.peers.len()).filter(|&i| !self.peers[i].backup).collect();
         let total: u64 = primary.iter().map(|&i| self.peers[i].weight).sum();
         if h.tries > 20 || primary.len() < 2 || total == 0 { return self.pick(tried) }
-        let now = Instant::now();
-        let mut failed = self.failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let conns = self.counts();
-        let usable = |i: usize, f: &Failed| { let p = &self.peers[i]; !tried.contains(&i) && !p.down && !(p.max_fails > 0 && f.fails >= p.max_fails && f.checked.is_some_and(|c| now - c <= p.fail_timeout)) && !self.full(i, &conns) };
+        let (mut state, now) = (self.state.lock(), now());
         let mut prev = None;
         let best = loop {
             let mut random = [0u8; 4];
             let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random);
             let mut w = u64::from(u32::from_le_bytes(random)) % total;
             let p = *primary.iter().find(|&&i| { let found = w < self.peers[i].weight; if !found { w -= self.peers[i].weight } found })?;
-            if usable(p, &failed[p]) && prev != Some(p) {
+            if !tried.contains(&p) && self.usable(p, &state[p], now) && prev != Some(p) {
                 match prev {
                     None if two => prev = Some(p),
-                    Some(q) if u128::from(conns[p]) * u128::from(self.peers[q].weight) > u128::from(conns[q]) * u128::from(self.peers[p].weight) => break q,
+                    Some(q) if u128::from(state[p].conns) * u128::from(self.peers[q].weight) > u128::from(state[q].conns) * u128::from(self.peers[p].weight) => break q,
                     _ => break p,
                 }
             }
             h.tries += 1;
-            if h.tries > 20 { drop((failed, conns)); return self.pick(tried) }
+            if h.tries > 20 { drop(state); return self.pick(tried) }
         };
-        let f = &mut failed[best];
-        if f.checked.is_none_or(|c| now - c > self.peers[best].fail_timeout) { f.checked = Some(now) }
-        Some(best)
+        self.chosen(best, &mut state[best], now)
     }
 
     fn pick_hashed(&self, tried: &[usize], h: &mut Hashing) -> Option<usize> {
         let primary: Vec<usize> = (0..self.peers.len()).filter(|&i| !self.peers[i].backup).collect();
         let total: u64 = primary.iter().map(|&i| self.peers[i].weight).sum();
         if h.tries > 20 || primary.len() < 2 || h.key.is_empty() || total == 0 { return self.pick(tried) }
-        let now = Instant::now();
-        let mut failed = self.failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let conns = self.counts();
-        let usable = |i: usize, f: &Failed| { let p = &self.peers[i]; !tried.contains(&i) && !p.down && !(p.max_fails > 0 && f.fails >= p.max_fails && f.checked.is_some_and(|c| now - c <= p.fail_timeout)) && !self.full(i, &conns) };
+        let (mut state, now) = (self.state.lock(), now());
         let best = loop {
             match &self.balance {
                 Balance::Consistent(_, points) if !points.is_empty() => {
                     let name = &self.peers[points[(h.hash % points.len() as u64) as usize].1].name;
-                    let live: Vec<usize> = primary.iter().copied().filter(|&i| self.peers[i].name == *name && usable(i, &failed[i])).collect();
-                    if let Some(best) = self.turn(&live, &mut failed) { break best }
+                    let live: Vec<usize> = primary.iter().copied().filter(|&i| self.peers[i].name == *name && !tried.contains(&i) && self.usable(i, &state[i], now)).collect();
+                    if let Some(best) = self.turn(&live, &mut state) { break best }
                     h.hash = h.hash.wrapping_add(1);
                 }
                 _ => {
@@ -327,29 +292,22 @@ impl Group {
                     h.rehash += 1;
                     let mut w = h.hash % total;
                     let p = *primary.iter().find(|&&i| { let found = w < self.peers[i].weight; if !found { w -= self.peers[i].weight } found })?;
-                    if usable(p, &failed[p]) { break p }
+                    if !tried.contains(&p) && self.usable(p, &state[p], now) { break p }
                 }
             }
             h.tries += 1;
-            if h.tries > 20 { drop((failed, conns)); return self.pick(tried) }
+            if h.tries > 20 { drop(state); return self.pick(tried) }
         };
-        let f = &mut failed[best];
-        if f.checked.is_none_or(|c| now - c > self.peers[best].fail_timeout) { f.checked = Some(now) }
-        Some(best)
+        self.chosen(best, &mut state[best], now)
     }
 
     fn pick(&self, tried: &[usize]) -> Option<usize> {
-        let now = Instant::now();
-        let mut failed = self.failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let conns = self.counts();
-        let resting = |i: usize, f: &Failed| { let p = &self.peers[i]; p.max_fails > 0 && f.fails >= p.max_fails && f.checked.is_some_and(|c| now - c <= p.fail_timeout) };
-        let usable = |backup: bool| (0..self.peers.len()).filter(|&i| self.peers[i].backup == backup && !self.peers[i].down && !tried.contains(&i) && !resting(i, &failed[i]) && !self.full(i, &conns)).collect::<Vec<_>>();
+        let (mut state, now) = (self.state.lock(), now());
+        let usable = |backup: bool| (0..self.peers.len()).filter(|&i| self.peers[i].backup == backup && !tried.contains(&i) && self.usable(i, &state[i], now)).collect::<Vec<_>>();
         let primary = usable(false);
         let live = if primary.is_empty() { usable(true) } else { primary };
-        let best = self.turn(&live, &mut failed)?;
-        let f = &mut failed[best];
-        if f.checked.is_none_or(|c| now - c > self.peers[best].fail_timeout) { f.checked = Some(now) }
-        Some(best)
+        let best = self.turn(&live, &mut state)?;
+        self.chosen(best, &mut state[best], now)
     }
 
     fn resuming(&self, i: usize, base: &Arc<rustls::ClientConfig>) -> Arc<rustls::ClientConfig> {
@@ -364,16 +322,14 @@ impl Group {
 
     fn free(&self, i: usize, failure: bool) {
         if self.single() { return }
-        let now = Instant::now();
-        let mut failed = self.failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(f) = failed.get_mut(i) else { return };
+        let (mut state, now) = (self.state.lock(), now());
+        let Some(s) = state.get_mut(i) else { return };
         if failure {
-            f.fails += 1;
-            (f.accessed, f.checked) = (Some(now), Some(now));
+            (s.fails, s.accessed, s.checked) = (s.fails + 1, now, now);
             let p = &self.peers[i];
-            if p.max_fails > 0 { f.effective = (f.effective - whole(p) / i64::try_from(p.max_fails).unwrap_or(i64::MAX)).max(0) }
-        } else if f.accessed < f.checked {
-            f.fails = 0;
+            if p.max_fails > 0 { s.effective = (s.effective - whole(p) / i64::try_from(p.max_fails).unwrap_or(i64::MAX)).max(0) }
+        } else if s.accessed < s.checked {
+            s.fails = 0;
         }
     }
 }
@@ -2350,9 +2306,9 @@ mod tests {
         z.share().unwrap();
         let z = Arc::new(z);
         let held = z.hold(1);
-        assert_eq!(z.counts(), [0, 1]);
+        assert_eq!(z.state.lock().iter().map(|s| s.conns).collect::<Vec<_>>(), [0, 1]);
         drop(held);
-        assert_eq!(z.counts(), [0, 0]);
+        assert_eq!(z.state.lock().iter().map(|s| s.conns).collect::<Vec<_>>(), [0, 0]);
         let mut one = Group::new("o".into(), vec![peer(1, false)]);
         one.balance = Balance::Random(true);
         assert_eq!(Arc::new(one).choose(&[], Some(&mut g.hashing(Vec::new()))), Some(0));
