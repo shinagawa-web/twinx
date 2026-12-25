@@ -58,6 +58,20 @@ struct Tick { wall_ms: u64, mono_ms: u64 }
 
 thread_local! { static TICK: Cell<Option<Tick>> = const { Cell::new(None) } }
 
+pub struct Held(Tick);
+
+impl Held {
+    pub fn now() -> Held {
+        Held(Tick { wall_ms: now().as_millis() as u64, mono_ms: tick_msec() })
+    }
+
+    pub fn during(&self, f: impl FnOnce()) {
+        let before = TICK.replace(Some(self.0));
+        f();
+        TICK.set(before);
+    }
+}
+
 fn refresh() {
     TICK.set(Some(Tick { wall_ms: kept().as_millis() as u64, mono_ms: msec() }));
 }

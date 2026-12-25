@@ -2526,7 +2526,7 @@ async fn auth_request(server: &Server, level: &Level, to: &mut Cow<'_, Request>)
     let uri = level.auth_request.as_ref()?;
     let mut sub = subrequest_of(to, uri, uri);
     let (mut resp, at, mut moved) = run_subrequest(server, &mut sub).await;
-    log_subrequest(at, moved.as_deref().unwrap_or(&sub), &to.method, &mut resp, true);
+    if let Some(late) = sub_line(at, moved.as_deref().unwrap_or(&sub), &to.method, &mut resp, true) { late.write(0); }
     if !level.auth_request_set.is_empty() {
         note_subrequest(&mut resp, true);
         let done = moved.as_deref_mut().unwrap_or(&mut sub);
@@ -2559,17 +2559,17 @@ fn mirror(server: &Server, level: &Level, r: &Request) {
         let mut sub = subrequest_of(r, uri, &format!("{uri}{}", args(r)));
         sub.method.clone_from(&r.method);
         if level.mirror_request_body { (sub.body, sub.body_file) = (r.body.clone(), r.body_file.clone()); }
-        let config = config.clone();
+        let (config, main) = (config.clone(), r.shared.clone());
         let handle = crate::clock::spawn_local(async move {
             let server = &config.servers[at];
             let method = sub.method.clone();
             let (mut resp, at, moved) = run_subrequest(server, &mut sub).await;
             let done = moved.as_deref().unwrap_or(&sub);
             let head_only = resp.rest.as_ref().is_some_and(|rest| rest.store.is_none());
-            if head_only { log_subrequest(at, done, &method, &mut resp, true); }
+            if head_only && let Some(late) = sub_line(at, done, &method, &mut resp, true) { late.write(main.sent.get()); }
             finish_discarding(&mut resp, (at, done)).await;
             drain_slices(at, done, &mut resp).await;
-            if !head_only { log_subrequest(at, done, &method, &mut resp, true); }
+            if !head_only && let Some(late) = sub_line(at, done, &method, &mut resp, true) { late.write(main.sent.get()); }
         });
         r.shared.mirrors.borrow_mut().push(handle);
     }
@@ -2612,8 +2612,17 @@ fn note_subrequest(resp: &mut Response, head_only: bool) {
     }
 }
 
-fn log_subrequest(at: &Level, done: &Request, method: &str, resp: &mut Response, head_only: bool) {
-    if !at.log_subrequest || at.access_log.is_empty() { return }
+struct SubLine<'a> { at: &'a Level, logged: Request, sent: Sent, held: crate::clock::Held }
+
+impl SubLine<'_> {
+    fn write(mut self, bytes: usize) {
+        (self.sent.bytes, self.sent.body) = (bytes, bytes);
+        self.held.during(|| self.at.access_log.iter().for_each(|log| log.write(self.at, &self.logged, &self.sent)));
+    }
+}
+
+fn sub_line<'a>(at: &'a Level, done: &Request, method: &str, resp: &mut Response, head_only: bool) -> Option<Box<SubLine<'a>>> {
+    if !at.log_subrequest || at.access_log.is_empty() { return None }
     note_subrequest(resp, head_only);
     let logged = Request { method: method.to_string(), ..done.clone() };
     let sent = Sent {
@@ -2621,23 +2630,64 @@ fn log_subrequest(at: &Level, done: &Request, method: &str, resp: &mut Response,
         upstream_addr: resp.upstream_addr.clone(), upstream_status: resp.upstream_status.clone(), upstream_time: resp.upstream_time.clone(), upstream_bytes: resp.upstream_bytes.clone(),
         proxy_host: resp.proxy_host.clone(), ..Sent::default()
     };
-    at.access_log.iter().for_each(|log| log.write(at, &logged, &sent));
+    Some(Box::new(SubLine { at, logged, sent, held: crate::clock::Held::now() }))
 }
 
-async fn sub_body(server: &Server, r: &Request, (uri, target): (&str, &str), vars: &RefCell<crate::ssi::Vars>) -> Option<Vec<u8>> {
-    match sub_answer(server, r, (uri, target), vars, false).await.0 { Err(None) => None, got => Some(got.unwrap_or_default()) }
+enum Passing<'a> { Out(usize), Log(Box<SubLine<'a>>), Sub(Flow<'a>), Unsent(Flow<'a>) }
+
+type Passings<'a> = RefCell<Vec<Passing<'a>>>;
+
+type Flow<'a> = Rc<Passings<'a>>;
+
+struct Flushed { total: usize, sent: usize, postpone: u64, chunked: bool, held: bool }
+
+impl Flushed {
+    fn add(&mut self, length: usize) {
+        self.total += length;
+        if !self.held && (self.total - self.sent) as u64 >= self.postpone { self.sent = self.total; }
+    }
+
+    fn follow(&mut self, flow: &Passings, unsent: bool) {
+        for step in flow.take() {
+            match step {
+                Passing::Out(n) if n > 0 && !unsent => {
+                    let (mut size, mut tail) = (Vec::new(), Vec::new());
+                    in_chunk(self.chunked, n, &mut size, &mut tail);
+                    self.add(size.len() + n + tail.len());
+                }
+                Passing::Out(_) => {}
+                Passing::Log(late) => late.write(self.sent),
+                Passing::Sub(flow) => self.follow(&flow, unsent),
+                Passing::Unsent(flow) => self.follow(&flow, true),
+            }
+        }
+    }
 }
 
-async fn sub_answer(server: &Server, r: &Request, (uri, target): (&str, &str), vars: &RefCell<crate::ssi::Vars>, in_memory: bool) -> (Result<Vec<u8>, Failure>, bool, usize) {
+fn flushed((level, r): (&Level, &Request), resp: &Response, (chunked, h2): (bool, bool), head: usize, total: usize) -> Flushed {
+    let named = if h2 { "Transfer-Encoding: chunked\r\n".len() } else { 0 };
+    let mut flushed = Flushed { total: 0, sent: 0, postpone: level.postpone_output, chunked: chunked && !h2, held: false };
+    flushed.add(total.saturating_sub(named));
+    if multiplexed(&r.line) { flushed.sent = flushed.sent.max(head.saturating_sub(named)); }
+    flushed.held = resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding"));
+    flushed
+}
+
+async fn sub_body<'a>(server: &'a Server, r: &Request, (uri, target): (&str, &str), vars: &RefCell<crate::ssi::Vars>, flow: &Passings<'a>) -> Option<Vec<u8>> {
+    match sub_answer(server, r, (uri, target), vars, false, flow).await.0 { Err(None) => None, got => Some(got.unwrap_or_default()) }
+}
+
+async fn sub_answer<'a>(server: &'a Server, r: &Request, (uri, target): (&str, &str), vars: &RefCell<crate::ssi::Vars>, in_memory: bool, flow: &Passings<'a>) -> (Result<Vec<u8>, Failure>, bool, usize) {
     let (mut resp, at, done) = subrequest_at(server, r, uri, target).await;
     let sliced = resp.slices.is_some();
-    if sliced { log_subrequest(at, &done, &r.method, &mut resp, false); }
-    let got = sub_read(server, (at, &done), &mut resp, vars, in_memory).await;
-    if !sliced { log_subrequest(at, &done, &r.method, &mut resp, false); }
+    let mut logged = if sliced { sub_line(at, &done, &r.method, &mut resp, false) } else { None };
+    let got = sub_read(server, (at, &done), &mut resp, vars, in_memory, flow).await;
+    if !sliced { logged = sub_line(at, &done, &r.method, &mut resp, false); }
+    flow.borrow_mut().extend(logged.map(Passing::Log));
     got
 }
 
-async fn sub_read(server: &Server, (at, done): (&Level, &Request), resp: &mut Response, vars: &RefCell<crate::ssi::Vars>, in_memory: bool) -> (Result<Vec<u8>, Failure>, bool, usize) {
+async fn sub_read<'a>(server: &'a Server, (at, done): (&Level, &Request), resp: &mut Response, vars: &RefCell<crate::ssi::Vars>, in_memory: bool, flow: &Passings<'a>) -> (Result<Vec<u8>, Failure>, bool, usize) {
     let limit = at.subrequest_output_buffer_size;
     let gzipped = at.gunzip && resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && h.1.eq_ignore_ascii_case("gzip"));
     let held = if in_memory && !gzipped && !subs(at, resp) && !ssis(at, resp) { limit as u64 + 1 } else { u64::MAX };
@@ -2668,7 +2718,8 @@ async fn sub_read(server: &Server, (at, done): (&Level, &Request), resp: &mut Re
     finish_within(resp, (at, done), if plain { limit } else { usize::MAX }).await;
     load(done, at, resp);
     let body = match subbing { Some(m) => { sub_clears(at, resp); substituted(at, done, resp, &m) }, None => resp.bytes().to_vec() };
-    match if nested { Box::pin(ssi_body(server, at, done, body, vars)).await } else { Ok(body) } {
+    if !nested { flow.borrow_mut().push(Passing::Out(body.len())); }
+    match if nested { Box::pin(ssi_body(server, at, done, body, vars, flow)).await } else { Ok(body) } {
         Ok(body) if in_memory && body.len() > limit => (Err(Some(TOO_BIG.to_string())), failed, limit),
         got => (got, failed, limit),
     }
@@ -2692,7 +2743,7 @@ fn ssis(level: &Level, resp: &Response) -> bool {
     level.ssi && !bodiless(resp) && typed(&level.ssi_types, resp)
 }
 
-async fn ssi(server: &Server, level: &Level, r: &Request, resp: &mut Response) {
+async fn ssi<'a>(server: &'a Server, level: &Level, r: &Request, resp: &mut Response, flow: &Passings<'a>) {
     let kept = |name: &str| !["content-length", "accept-ranges"].iter().chain(if level.ssi_last_modified { &[][..] } else { &["last-modified", "etag"][..] }).any(|n| name.eq_ignore_ascii_case(n));
     resp.headers.retain(|h| kept(&h.0));
     resp.headers.retain_mut(|h| !h.0.eq_ignore_ascii_case("etag") || h.1.starts_with("W/") || h.1.starts_with('"') && { h.1 = format!("W/{}", h.1).into(); true });
@@ -2707,7 +2758,7 @@ async fn ssi(server: &Server, level: &Level, r: &Request, resp: &mut Response) {
         (resp.body, resp.cached) = (resp.bytes()[..memory].to_vec(), None);
         resp.cut = Some(Box::new(Cut { length: None, malformed: false, failed: None }));
     }
-    match ssi_body(server, level, r, resp.bytes().to_vec(), &RefCell::default()).await {
+    match ssi_body(server, level, r, resp.bytes().to_vec(), &RefCell::default(), flow).await {
         Ok(body) => (resp.body, resp.cached) = (body, None),
         Err(why) => {
             if let Some(why) = why { log_at(level, r, "error", &format!("{why} while sending to client"), ""); }
@@ -2718,10 +2769,10 @@ async fn ssi(server: &Server, level: &Level, r: &Request, resp: &mut Response) {
 
 type Included<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, Failure>> + 'a>>;
 
-struct Include<'a> { body: Included<'a>, set: Option<String>, wait: bool }
+struct Include<'a, 's> { body: Included<'a>, set: Option<String>, wait: bool, steps: Flow<'s> }
 
-async fn ssi_body(server: &Server, level: &Level, r: &Request, body: Vec<u8>, vars: &RefCell<crate::ssi::Vars>) -> Result<Vec<u8>, Failure> {
-    let (mut out, mut pending) = (Vec::new(), Vec::new());
+async fn ssi_body<'a>(server: &'a Server, level: &Level, r: &Request, body: Vec<u8>, vars: &RefCell<crate::ssi::Vars>, flow: &Passings<'a>) -> Result<Vec<u8>, Failure> {
+    let (mut out, mut pending, mut passed) = (Vec::new(), Vec::new(), 0);
     let (mut timefmt, mut errmsg) = (crate::ssi::TIMEFMT.to_string(), crate::ssi::ERROR.to_vec());
     let mut state = Conditional { output: true, chosen: false, open: false };
     let (mut blocks, mut block) = (std::collections::HashMap::new(), None::<(String, Vec<u8>)>);
@@ -2756,11 +2807,18 @@ async fn ssi_body(server: &Server, level: &Level, r: &Request, body: Vec<u8>, va
                 _ => Err(()),
             },
             crate::ssi::Piece::Command(name, params) => match ssi_command(server, (level, r), (&name, &params), (vars, &timefmt, &blocks), &mut out) {
-                Ok(Some(Include { body, set: None, wait: false })) => { pending.push((out.len(), body)); Ok(()) }
-                Ok(Some(Include { body, set, .. })) => {
+                Ok(Some(Include { body, set: None, wait: false, steps })) => {
+                    flow.borrow_mut().extend([Passing::Out(out.len() - passed), Passing::Sub(steps)]);
+                    passed = out.len();
+                    pending.push((out.len(), body));
+                    Ok(())
+                }
+                Ok(Some(Include { body, set, steps, .. })) => {
+                    flow.borrow_mut().extend([Passing::Out(out.len() - passed), if set.is_some() { Passing::Unsent(steps) } else { Passing::Sub(steps) }]);
                     pending.push((usize::MAX, body));
                     let got = settle(&mut out, std::mem::take(&mut pending)).await?;
                     match set { Some(v) => { vars.borrow_mut().insert(v, got); } None => out.extend(got) }
+                    passed = out.len();
                     Ok(())
                 }
                 Ok(None) => Ok(()),
@@ -2769,6 +2827,7 @@ async fn ssi_body(server: &Server, level: &Level, r: &Request, body: Vec<u8>, va
         };
         if done.is_err() && !level.ssi_silent_errors { block.as_mut().map_or(&mut out, |b| &mut b.1).extend_from_slice(&errmsg) }
     }
+    flow.borrow_mut().push(Passing::Out(out.len() - passed));
     settle(&mut out, pending).await?;
     Ok(out)
 }
@@ -2815,7 +2874,7 @@ fn ssi_variable(server: &Server, r: &Request, vars: &RefCell<crate::ssi::Vars>, 
     })
 }
 
-fn ssi_command<'a>(server: &'a Server, (level, r): (&Level, &'a Request), (name, params): (&str, &[(String, String)]), (vars, timefmt, blocks): (&'a RefCell<crate::ssi::Vars>, &str, &std::collections::HashMap<String, Vec<u8>>), out: &mut Vec<u8>) -> Result<Option<Include<'a>>, ()> {
+fn ssi_command<'a, 's: 'a>(server: &'s Server, (level, r): (&Level, &'a Request), (name, params): (&str, &[(String, String)]), (vars, timefmt, blocks): (&'a RefCell<crate::ssi::Vars>, &str, &std::collections::HashMap<String, Vec<u8>>), out: &mut Vec<u8>) -> Result<Option<Include<'a, 's>>, ()> {
     let allowed: &[&str] = match name { "echo" => &["var", "default", "encoding"], "set" => &["var", "value"], "include" => &["virtual", "file", "set", "wait", "stub"], _ => return Err(()) };
     if params.iter().any(|p| !allowed.contains(&p.0.as_str())) { return Err(()) }
     let param = |k: &str| params.iter().find(|p| p.0 == k).map(|p| p.1.as_str());
@@ -2842,12 +2901,18 @@ fn ssi_command<'a>(server: &'a Server, (level, r): (&Level, &'a Request), (name,
                 log_line(&level.error_log, "error", r.shared.number, format_args!("subrequests cycle while processing \"{uri}\" while sending response to client{}", About(r, "", Some(&r.uri))));
                 return Err(());
             }
+            let steps = Flow::default();
+            let flow = steps.clone();
             let body = Box::pin(async move {
-                let (body, failed, limit) = sub_answer(server, r, (&uri, &target), vars, in_memory).await;
+                let (body, failed, limit) = sub_answer(server, r, (&uri, &target), vars, in_memory, &flow).await;
                 let body = body.and_then(|b| if in_memory && b.len() > limit { Err(Some(TOO_BIG.to_string())) } else { Ok(b) })?;
-                Ok(stub.filter(|_| failed).unwrap_or(body))
+                let Some(stub) = stub.filter(|_| failed) else { return Ok(body) };
+                let mut steps = flow.borrow_mut();
+                steps.retain(|s| !matches!(s, Passing::Out(_)));
+                steps.insert(0, Passing::Out(stub.len()));
+                Ok(stub)
             });
-            return Ok(Some(Include { body, set: param("set").map(str::to_ascii_lowercase), wait }));
+            return Ok(Some(Include { body, set: param("set").map(str::to_ascii_lowercase), wait, steps }));
         }
     }
     Ok(None)
@@ -2909,19 +2974,20 @@ fn sub_filter(level: &Level, r: &Request, resp: &mut Response, ctype: Option<Cow
     (resp.body, resp.cached) = (substituted(level, r, resp, &m), None);
 }
 
-async fn addition(server: &Server, level: &Level, r: &Request, resp: &mut Response, streamed: bool) -> Option<Vec<u8>> {
+async fn addition<'a>(server: &'a Server, level: &Level, r: &Request, resp: &mut Response, streamed: bool, flow: &Passings<'a>) -> Option<Vec<u8>> {
     resp.headers.retain(|h| !h.0.eq_ignore_ascii_case("content-length") && !h.0.eq_ignore_ascii_case("accept-ranges"));
     resp.headers.retain_mut(|h| !h.0.eq_ignore_ascii_case("etag") || h.1.starts_with("W/") || h.1.starts_with('"') && { h.1 = format!("W/{}", h.1).into(); true });
     (resp.told, resp.unknown_length, resp.ranges) = (None, true, false);
     if r.method == "HEAD" { return None; }
-    let before = if level.addition[0].is_empty() { Some(Vec::new()) } else { sub_body(server, r, (&level.addition[0], &level.addition[0]), &RefCell::default()).await };
+    let before = if level.addition[0].is_empty() { Some(Vec::new()) } else { sub_body(server, r, (&level.addition[0], &level.addition[0]), &RefCell::default(), flow).await };
     let Some(mut body) = before else { *resp = special(444); return None };
     if streamed { return Some(body); }
     finish(resp, (level, r)).await;
     load(r, level, resp);
     body.extend_from_slice(resp.bytes());
+    flow.borrow_mut().push(Passing::Out(resp.bytes().len()));
     if !level.addition[1].is_empty() && resp.cut.is_none() {
-        let Some(after) = sub_body(server, r, (&level.addition[1], &level.addition[1]), &RefCell::default()).await else { *resp = special(444); return None };
+        let Some(after) = sub_body(server, r, (&level.addition[1], &level.addition[1]), &RefCell::default(), flow).await else { *resp = special(444); return None };
         body.extend(after);
     }
     (resp.body, resp.cached) = (body, None);
@@ -4189,8 +4255,12 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     };
     let copy = |resp: &Response| Response { status: resp.status, ctype: resp.ctype.clone(), headers: resp.headers.clone(), upstream: resp.upstream.clone(), upstream_addr: resp.upstream_addr.clone(), upstream_status: resp.upstream_status.clone(), upstream_time: resp.upstream_time.clone(), upstream_bytes: resp.upstream_bytes.clone(), proxy_host: resp.proxy_host.clone(), ..Response::default() };
     header_filters(level, r, &mut resp, added, subbing.then_some(streamed_sub));
-    let before = if adding { Box::pin(addition(server, level, r, &mut resp, streamed_add)).await } else { None };
-    if including { Box::pin(ssi(server, level, r, &mut resp)).await; }
+    let flow = (adding || including).then(Box::<Passings>::default);
+    let before = match &flow { Some(flow) if adding => Box::pin(addition(server, level, r, &mut resp, streamed_add, flow)).await.map(Box::new), _ => None };
+    if let Some(flow) = flow.as_deref().filter(|_| including) {
+        if adding { flow.replace_with(|added| vec![Passing::Unsent(Flow::new(std::mem::take(added).into()))]); }
+        Box::pin(ssi(server, level, r, &mut resp, flow)).await;
+    }
     if resp.status == 304 && resp.told.is_none() { resp.told = resp.rest.as_ref().map(|rest| rest.length); }
     if !streams { finish(&mut resp, (level, r)).await; }
     if resp.generated && !level.server_tokens {
@@ -4289,6 +4359,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         }
     }
     let head_len = out.len();
+    if let Some(flow) = &flow { flushed((level, r), &resp, (chunked, h2), head_len, head_len).follow(flow, false); }
     let body_len = if r.method == "HEAD" || silent { 0 } else { resp.bytes().len() };
     if chunked && body_len > 0 { out.extend_from_slice(format!("{body_len:x}\r\n").as_bytes()); }
     let ending = |resp: &Response, to: &mut Vec<u8>| {
@@ -4320,11 +4391,11 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     stream.sending(|| Answering::new(level, r));
     let (mut written, mut bytes, mut body, mut trailers, mut data);
     let before = before.filter(|_| !silent);
-    let lead = before.as_ref().map_or(0, Vec::len);
+    let lead = before.as_ref().map_or(0, |b| b.len());
     if let Some(before) = before.as_ref().filter(|b| !b.is_empty()) {
         let (mut size, mut tail) = (Vec::new(), Vec::new());
         in_chunk(chunked, lead, &mut size, &mut tail);
-        out.extend([&size[..], before, &tail].concat());
+        out.extend([&size[..], &before[..], &tail].concat());
     }
     let ended = |resp: &Response, to: &mut Vec<u8>| if before.is_some() { Vec::new() } else { ending(resp, to) };
     let mut after_pace = pace.clone();
@@ -4365,7 +4436,8 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     if before.is_some() {
         data += lead.min(body);
         if written && !cut {
-            let after = if level.addition[1].is_empty() { Some(Vec::new()) } else { Box::pin(sub_body(server, r, (&level.addition[1], &level.addition[1]), &RefCell::default())).await };
+            let after = match &flow { Some(flow) if !level.addition[1].is_empty() => Box::pin(sub_body(server, r, (&level.addition[1], &level.addition[1]), &RefCell::default(), flow)).await, _ => Some(Vec::new()) };
+            if let Some(flow) = &flow { flushed((level, r), &resp, (chunked, h2), head_len, bytes).follow(flow, false); }
             if let Some(after) = after {
                 let (mut size, mut tail) = (Vec::new(), Vec::new());
                 in_chunk(chunked, after.len(), &mut size, &mut tail);
@@ -4388,6 +4460,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         if late { log_at(level, r, "info", &format!("{TIMED_OUT} while proxying upgraded connection"), &url); }
         (bytes, body) = (bytes + passed, body + passed);
     }
+    r.shared.sent.set(bytes);
     if written && level.post_action.is_some() { Box::pin(post_action(server, r, level, Some(stream))).await; }
     if resp.body.capacity() >= 1024 { recycle(std::mem::take(&mut resp.body)); }
     if !level.access_log.is_empty() {
