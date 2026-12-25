@@ -496,12 +496,13 @@ pub struct Request {
 #[derive(Clone, Debug)]
 pub struct BodyFile {
     path: PathBuf,
-    held: Rc<OnceCell<Arc<std::fs::File>>>,
+    file: Arc<std::fs::File>,
+    moved: Rc<Cell<bool>>,
 }
 
-impl From<PathBuf> for BodyFile {
-    fn from(path: PathBuf) -> BodyFile {
-        BodyFile { path, held: Rc::default() }
+impl From<(PathBuf, std::fs::File)> for BodyFile {
+    fn from((path, file): (PathBuf, std::fs::File)) -> BodyFile {
+        BodyFile { path, file: Arc::new(file), moved: Rc::default() }
     }
 }
 
@@ -512,23 +513,20 @@ impl AsRef<std::path::Path> for BodyFile {
 }
 
 impl BodyFile {
-    pub fn hold(&self) {
-        if let Ok(file) = self.open() { let _ = self.held.set(file); }
+    pub fn moved(&self) {
+        self.moved.set(true);
     }
 
-    pub fn open(&self) -> std::io::Result<Arc<std::fs::File>> {
-        match self.held.get() {
-            Some(file) => Ok(file.clone()),
-            None => std::fs::File::open(&self.path).map(Arc::new),
-        }
+    pub fn opened(&self) -> std::io::Result<(u64, Arc<std::fs::File>)> {
+        Ok((self.file.metadata()?.len(), self.file.clone()))
     }
 
     pub fn len(&self) -> u64 {
-        self.held.get().map_or_else(|| std::fs::metadata(&self.path), |f| f.metadata()).map_or(0, |m| m.len())
+        self.file.metadata().map_or(0, |m| m.len())
     }
 
     pub fn remove(self) {
-        if self.held.get().is_none() { let _ = std::fs::remove_file(&self.path); }
+        if !self.moved.get() { let _ = std::fs::remove_file(&self.path); }
     }
 }
 
