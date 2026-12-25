@@ -3044,9 +3044,13 @@ async fn ssi_body<'a>(server: &'a Server, (level, r): (&Level, &Request), sent: 
             crate::ssi::Piece::Invalid => Err(()),
             crate::ssi::Piece::Command(name, params) if ["if", "elif", "else", "endif"].contains(&name.as_str()) => state.apply(&name, &params, |e| {
                 let (matched, captures) = crate::ssi::test(e, &r.shared.steps, |n| ssi_variable(server, (r, sent), vars, n, &timefmt)).map_err(|fault| {
-                    let crate::ssi::Fault::OpenPattern(expr) = fault else { return };
+                    let said = match fault {
+                        crate::ssi::Fault::OpenPattern(expr) => format!("invalid expression in \"{expr}\""),
+                        crate::ssi::Fault::BadPattern(said) => said,
+                        crate::ssi::Fault::Other => return,
+                    };
                     let uri = r.shared.subrequest.then_some(&*r.uri);
-                    log_line(&level.error_log, "error", r.shared.number, format_args!("invalid expression in \"{expr}\" while sending response to client{}", About(r, "", uri)));
+                    log_line(&level.error_log, "error", r.shared.number, format_args!("{said} while sending response to client{}", About(r, "", uri)));
                 })?;
                 if matched { vars.borrow_mut().extend(captures) }
                 Ok(matched)
