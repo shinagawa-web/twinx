@@ -65,7 +65,7 @@ foreach my $name ('localhost', 'client') {
 		or die "Can't create certificate for $name: $!\n";
 }
 
-$t->run_daemon(\&http_daemon);
+$t->run_daemon(\&http_daemon, $t);
 $t->run()->waitforsocket('127.0.0.1:' . port(8081));
 
 http_get(
@@ -87,6 +87,8 @@ like($request, qr/^X-Cert: \[[^\]]*\]\x0d\x0aX-Next: next\x0d\x0a/m,
 	'next header');
 
 sub http_daemon {
+	my ($t) = @_;
+
 	my $server = IO::Socket::INET->new(
 		Proto => 'tcp',
 		LocalAddr => '127.0.0.1:' . port(8081),
