@@ -1,3 +1,12 @@
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll, ready};
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, ReadBuf};
+
+use crate::upstream::{Addr, Conn, Upstream};
 pub const TRAILER: &[u8] = b"\r\nEND\r\n";
 const MAX_LENGTH: usize = i64::MAX as usize - TRAILER.len();
 
@@ -43,6 +52,87 @@ pub fn head(buf: &[u8], key: &[u8]) -> Option<Head> {
         return Some(Head::Invalid(format!("memcached sent invalid length in response \"{}\" for key \"{}\"", shown(), crate::vars::as_text(key))));
     };
     Some(Head::Value { flags, length, at: end + 1 })
+}
+
+type Log = Box<dyn Fn(Option<&std::io::Error>)>;
+
+struct Reading { conn: Option<Conn>, left: usize, window: (usize, usize), tail: Vec<u8>, wait: Duration, sleep: Option<Pin<Box<tokio::time::Sleep>>>, home: Option<(Arc<Upstream>, Addr, usize)>, log: Log, came: Arc<AtomicU64> }
+
+pub struct Value(Box<Reading>);
+
+impl std::fmt::Debug for Value {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("Value") }
+}
+
+impl Value {
+    pub fn new(conn: Conn, (left, tail): (usize, Vec<u8>), wait: Duration, home: (Arc<Upstream>, Addr, usize), log: Log, came: Arc<AtomicU64>) -> Value {
+        Value(Box::new(Reading { conn: Some(conn), left, window: (0, usize::MAX), tail, wait, sleep: None, home: Some(home), log, came }))
+    }
+
+    pub fn only(&mut self, skip: usize, most: usize) {
+        self.0.window = (skip, most);
+    }
+
+    pub fn poll_read(&mut self, cx: &mut Context, out: &mut ReadBuf) -> Poll<std::io::Result<()>> {
+        let value = &mut self.0;
+        loop {
+            if value.left == 0 { return value.poll_end(cx).map(Ok) }
+            if out.remaining() == 0 { return Poll::Ready(Ok(())) }
+            let to = out.initialize_unfilled();
+            let n = ready!(value.poll_some(cx, to))?;
+            let content = n.min(value.left);
+            value.tail.extend_from_slice(&to[content..n.min(content + TRAILER.len() + 1)]);
+            let skipped = value.window.0.min(content);
+            let passed = value.window.1.min(content - skipped);
+            if skipped > 0 { to.copy_within(skipped..skipped + passed, 0); }
+            value.window = (value.window.0 - skipped, value.window.1 - passed);
+            out.advance(passed);
+            value.left -= content;
+            if value.left == 0 { let _ = value.poll_end(cx); }
+            if passed > 0 { return Poll::Ready(Ok(())) }
+        }
+    }
+}
+
+impl Reading {
+    fn poll_some(&mut self, cx: &mut Context, to: &mut [u8]) -> Poll<std::io::Result<usize>> {
+        let Some(conn) = &mut self.conn else { return Poll::Ready(Err(std::io::ErrorKind::UnexpectedEof.into())) };
+        let mut to = ReadBuf::new(to);
+        let read = match Pin::new(&mut conn.stream).poll_read(cx, &mut to) {
+            Poll::Ready(read) => read.map(|()| to.filled().len()),
+            Poll::Pending => {
+                let wait = self.wait;
+                ready!(self.sleep.get_or_insert_with(|| Box::pin(tokio::time::sleep(wait))).as_mut().poll(cx));
+                Err(std::io::ErrorKind::TimedOut.into())
+            }
+        };
+        self.sleep = None;
+        let read = read.and_then(|n| if n == 0 { Err(std::io::ErrorKind::UnexpectedEof.into()) } else { Ok(n) });
+        match &read {
+            Ok(n) => { self.came.fetch_add(*n as u64, Ordering::Relaxed); }
+            Err(_) => self.conn = None,
+        }
+        Poll::Ready(read)
+    }
+
+    fn poll_end(&mut self, cx: &mut Context) -> Poll<()> {
+        while self.conn.is_some() {
+            if !TRAILER.starts_with(&self.tail) {
+                self.conn = None;
+                (self.log)(None);
+            } else if self.tail.len() == TRAILER.len() {
+                if let (Some(conn), Some((up, addr, tag))) = (self.conn.take(), self.home.take()) { up.put(conn, addr, tag) }
+            } else {
+                let mut more = [0; TRAILER.len() + 1];
+                let room = more.len() - self.tail.len();
+                match ready!(self.poll_some(cx, &mut more[..room])) {
+                    Ok(n) => self.tail.extend_from_slice(&more[..n]),
+                    Err(e) => (self.log)(Some(&e)),
+                }
+            }
+        }
+        Poll::Ready(())
+    }
 }
 
 #[cfg(test)]

@@ -1878,7 +1878,9 @@ async fn finish_with(resp: &mut Response, (level, r): (&Level, &Request), (keep,
     if !keep && rest.store.is_some() { return store_discarding(resp, rest, (level, r)).await }
     let (read, ended, why);
     let (keep, max) = if rest.store.is_some() { (true, usize::MAX) } else { (keep, max) };
-    (resp.body, read, ended, resp.cut, why) = read_body(&mut rest.conn.as_mut().unwrap().stream, &rest.answer[rest.end..], (rest.length, rest.chunked, keep, max), rest.rate, rest.wait, rest.slot.as_ref()).await;
+    let framed = rest.framed();
+    (resp.body, read, ended, resp.cut, why) = read_body(&mut rest.conn.as_mut().unwrap().stream, &rest.answer[rest.end..], (framed, rest.chunked, keep, max), rest.rate, rest.wait, rest.slot.as_ref()).await;
+    if let Some(cut) = &mut resp.cut { cut.length = rest.length; }
     if let Some(t) = rest.trailers.as_ref().filter(|_| resp.cut.is_none()) {
         let any = t.take(&mut rest.conn.as_mut().unwrap().stream, Some(rest.wait.unwrap_or_default())).await;
         resp.unknown_length |= any && rest.length.is_none();
@@ -1974,6 +1976,19 @@ fn note(resp: &mut Response, rest: &mut Rest, read: usize) {
 impl Rest {
     fn url(&self) -> String {
         self.to.as_ref().map_or_else(String::new, |(scheme, addr, uri)| format!("{scheme}://{}", addr.with_uri(uri)))
+    }
+
+    fn only(&mut self, start: usize, end: usize) {
+        let here = self.answer.len() - self.end;
+        let (from, to) = (start.min(here), end.min(here));
+        self.answer.truncate(self.end + to);
+        self.answer.drain(self.end..self.end + from);
+        self.length = Some(end - start);
+        if let Some(Conn { stream: Stream::Memcached(value), .. }) = &mut self.conn { value.only(start - from, end - start - (to - from)); }
+    }
+
+    fn framed(&self) -> Option<usize> {
+        self.length.filter(|_| self.slot.is_none() && !matches!(self.conn, Some(Conn { stream: Stream::Memcached(_), .. })))
     }
 
     fn whole_store(&mut self) -> Option<Box<Store>> {
@@ -3640,7 +3655,7 @@ async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
             return seen.on(special(if timed && tries == 0 { 504 } else { 502 }))
         };
         seen.begin(&up.peers[i].addr.to_string());
-        let (addr, _held) = (up.peers[i].addr.clone(), up.held(i));
+        let (addr, held) = (up.peers[i].addr.clone(), up.held(i));
         let url = format!("memcached://{}", addr.with_uri(""));
         tries -= 1;
         let more = tries > 0;
@@ -3675,36 +3690,31 @@ async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
         }
         let (mut buf, mut chunk, mut headed_at) = (Vec::new(), vec![0; 16384], None);
         let read = async {
-            let mut asked = Instant::now();
+            let asked = Instant::now();
             loop {
                 let head = crate::memcached::head(&buf, &key);
-                if head.is_some() { asked = Instant::now(); headed_at.get_or_insert(asked); }
-                let (head_length, wanted) = match head {
-                    Some(crate::memcached::Head::Value { at, .. }) if r.method == "HEAD" => (at, at),
-                    Some(crate::memcached::Head::Value { length, at, .. }) => (at, at + length + crate::memcached::TRAILER.len()),
-                    Some(crate::memcached::Head::NotFound { at }) => (at, 0),
-                    Some(crate::memcached::Head::Invalid(_)) => (0, 0),
-                    None => (buf.len() + 1, usize::MAX),
+                if head.is_some() { headed_at = Some(Instant::now()); }
+                let head_length = match head {
+                    Some(crate::memcached::Head::Value { at, .. } | crate::memcached::Head::NotFound { at }) => at,
+                    Some(crate::memcached::Head::Invalid(_)) => 0,
+                    None => buf.len() + 1,
                 };
                 if head_length > level.memcached_buffer_size { return Err(std::io::Error::other(BIG_HEADER)) }
-                if buf.len() >= wanted { return Ok(Some(true)) }
-                let Some(n) = crate::stream::within(Some(read_timeout.saturating_sub(asked.elapsed())), s.stream.read(&mut chunk)).await else { return Ok(None) };
+                if head.is_some() { return Ok(true) }
+                let Some(n) = crate::stream::within(Some(read_timeout.saturating_sub(asked.elapsed())), s.stream.read(&mut chunk)).await else { return Err(std::io::ErrorKind::TimedOut.into()) };
                 let n = n?;
-                if n == 0 { return Ok::<Option<bool>, std::io::Error>(Some(false)) }
+                if n == 0 { return Ok::<bool, std::io::Error>(false) }
                 buf.extend_from_slice(&chunk[..n]);
             }
         };
         let ended = read.await;
         seen.count([0, buf.len() as u64, req.len() as u64]);
         seen.end(Some(502));
-        let mut lost = PREMATURE;
-        let ended = match ended {
-            Ok(None) if matches!(crate::memcached::head(&buf, &key), Some(crate::memcached::Head::Value { .. })) => { lost = TIMED_OUT; false }
+        match ended {
             Err(e) if e.to_string() == BIG_HEADER => { log_at(level, r, "error", &format!("{BIG_HEADER} while {READING_HEAD}"), &url); disabled(true); if more && next("invalid_response") { continue } return seen.on(special(502)) }
-            Ok(Some(ended)) => ended,
-            Err(_) => false,
-            Ok(None) => { log_at(level, r, "error", &format!("{TIMED_OUT} while {READING_HEAD}"), &format!("memcached://{addr}")); timed = true; seen.end(Some(504)); disabled(true); if more && next("timeout") { continue } return seen.on(special(504)) }
-        };
+            Err(e) if e.raw_os_error().is_none() && e.kind() == std::io::ErrorKind::TimedOut => { log_at(level, r, "error", &format!("{TIMED_OUT} while {READING_HEAD}"), &format!("memcached://{addr}")); timed = true; seen.end(Some(504)); disabled(true); if more && next("timeout") { continue } return seen.on(special(504)) }
+            _ => {}
+        }
         match crate::memcached::head(&buf, &key) {
             None => { log_at(level, r, "error", "upstream prematurely closed connection while reading response header from upstream", &url); disabled(true); tries += usize::from(kept); if (more || kept) && next("error") { continue } return seen.on(special(502)) }
             Some(crate::memcached::Head::Invalid(e)) => { log_at(level, r, "error", &e, &url); disabled(true); if more && next("invalid_response") { continue } return seen.on(special(502)) }
@@ -3724,21 +3734,25 @@ async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
                 disabled(false);
                 let mut headers = Vec::new();
                 if flags & level.memcached_gzip_flag != 0 { headers.push(("Content-Encoding".into(), "gzip".into())) }
+                headers.push(("Accept-Ranges".into(), "bytes".into()));
                 let ctype = Some(content_type(level, exten(&r.uri)));
-                let body = buf.get(at..at + length).map(<[u8]>::to_vec);
-                if r.method == "HEAD" { return seen.on(Response { status: 200, ctype, headers, told: Some(Some(length)), ..Response::default() }) }
-                let Some(body) = body else {
-                    log_at(level, r, "error", &format!("{lost} while reading upstream"), &url);
-                    let have = buf[at..].to_vec();
-                    return seen.on(Response { status: 200, ctype, headers, body: have, cut: Some(Box::new(Cut { length: Some(length), malformed: false, failed: None })), ..Response::default() });
-                };
-                let trailer = &buf[at + length..];
-                match (ended, trailer == crate::memcached::TRAILER) {
-                    (true, true) => up.put(s, addr, tag),
-                    (true, false) => log_at(level, r, "error", "memcached sent invalid trailer while reading upstream", &url),
-                    (false, _) => log_at(level, r, "error", &format!("{lost} while reading upstream"), &url),
+                if r.method == "HEAD" { return seen.on(Response { status: 200, ctype, headers, ranges: true, single_range: true, told: Some(Some(length)), ..Response::default() }) }
+                let end = at + length;
+                if buf.len() < end + crate::memcached::TRAILER.len() {
+                    let raw = Raw { came: Arc::new(std::sync::atomic::AtomicU64::new((buf.len() - at) as u64)), before: at as u64, start: seen.start };
+                    let (logs, number, about) = (level.error_log.clone(), r.shared.number, About(r, &url, None).to_string());
+                    let log = Box::new(move |e: Option<&std::io::Error>| {
+                        let msg = e.map_or_else(|| INVALID_TRAILER.to_string(), |e| format!("{} while reading upstream", read_failed("recv", e)));
+                        log_about(&logs, "error", &msg, (number, &about));
+                    });
+                    let tail = buf.split_off(end.min(buf.len()));
+                    let value = crate::memcached::Value::new(s, (end - buf.len(), tail), read_timeout, (up.clone(), addr.clone(), tag), log, raw.came.clone());
+                    let rest = Rest { conn: Some(Conn::new(Stream::Memcached(value), Instant::now())), answer: buf, end: at, length: Some(length), chunked: false, rate: 0, started: seen.start, wait: None, keep: false, home: None, held: Some(held), trailers: None, slot: None, sizes: Err(level.memcached_buffer_size), coder: None, to: Some(("memcached", addr, String::new())), store: None, raw: Some(raw) };
+                    return seen.on(Response { status: 200, ctype, headers, ranges: true, single_range: true, rest: Some(Box::new(rest)), unbuffered: true, ..Response::default() });
                 }
-                return seen.on(Response { status: 200, ctype, headers, body, ..Response::default() });
+                let body = buf[at..end].to_vec();
+                if buf[end..] == *crate::memcached::TRAILER { up.put(s, addr, tag) } else { log_at(level, r, "error", INVALID_TRAILER, &url) }
+                return seen.on(Response { status: 200, ctype, headers, ranges: true, single_range: true, body, ..Response::default() });
             }
         }
     }
@@ -4306,6 +4320,7 @@ fn range(r: &Request, level: &Level, resp: &mut Response) {
                 resp.lead.drain(..start.min(lead) as usize);
             }
             None if resp.told.is_some() => resp.told = Some(Some((end - start) as usize)),
+            None if resp.rest.is_some() => if let Some(rest) = &mut resp.rest { rest.only(start as usize, end as usize); },
             None => (resp.body, resp.cached) = (resp.bytes()[start as usize..end as usize].to_vec(), None),
         }
         return;
@@ -4336,7 +4351,7 @@ fn ranges_asked(r: &Request, resp: &Response) -> Option<(u64, Result<Option<Vec<
     let sent = |name: &str| resp.headers.iter().find(|h| h.0.eq_ignore_ascii_case(name)).map(|h| h.1.clone());
     let same = |v: &str| if v.len() >= 2 && v.ends_with('"') { sent("etag").as_deref() == Some(v) } else { sent("last-modified").and_then(|t| expires::http_time(&t)).is_some_and(|t| expires::http_time(v) == Some(t)) };
     if !header(r, "if-range").is_none_or(same) { return None; }
-    let len = resp.told.flatten().unwrap_or(resp.len()) as u64;
+    let len = resp.told.flatten().or(resp.rest.as_ref().and_then(|rest| rest.length)).unwrap_or(resp.len()) as u64;
     Some((len, byte_ranges(spec, len)))
 }
 
@@ -4583,7 +4598,7 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
     let Some(from) = rest.as_mut() else { return Some(true) };
     let (level, time) = (of.0, send_timeout(of.0));
     let (mut size, mut tail, mut lent, mut ending) = (Vec::new(), Vec::new(), Vec::new(), Some(ending));
-    let body = Body::new(from.length.filter(|_| from.slot.is_none()).map(|n| n as u64), from.chunked).keep_trailers(level.proxy_pass_trailers);
+    let body = Body::new(from.framed().map(|n| n as u64), from.chunked).keep_trailers(level.proxy_pass_trailers);
     let whole_at = from.length.filter(|_| from.slot.is_some());
     let mut buffers = Buffers::new(body, from.slot.is_some(), from.sizes.ok(), from.end, body_buffer());
     let (mut coder, unbuffered, rate) = (from.coder.take(), from.sizes.is_err(), from.rate);
@@ -4712,7 +4727,7 @@ async fn unless_aborted<F: Future>(level: &Level, client: &Stream, f: F) -> Opti
 }
 
 fn ignores_client_abort(level: &Level) -> bool {
-    if level.fastcgi.is_some() { level.fastcgi_ignore_client_abort } else if level.scgi { level.scgi_ignore_client_abort } else if level.uwsgi { level.uwsgi_ignore_client_abort } else { level.proxy_ignore_client_abort }
+    if level.memcached.is_some() { false } else if level.fastcgi.is_some() { level.fastcgi_ignore_client_abort } else if level.scgi { level.scgi_ignore_client_abort } else if level.uwsgi { level.uwsgi_ignore_client_abort } else { level.proxy_ignore_client_abort }
 }
 
 fn release(buffers: &mut Buffers, lent: &mut Vec<u8>, owned: bool, end: usize) {
@@ -6365,6 +6380,7 @@ const CONNECTING: &str = "connecting to upstream";
 const HANDSHAKING: &str = "SSL handshaking to upstream";
 const READING_HEAD: &str = "reading response header from upstream";
 const TIMED_OUT: &str = "upstream timed out (110: Connection timed out)";
+const INVALID_TRAILER: &str = "memcached sent invalid trailer while reading upstream";
 const PREMATURE: &str = "upstream prematurely closed connection";
 const SENDING: &str = "sending request to upstream";
 const BIG_HEADER: &str = "upstream sent too big header";
