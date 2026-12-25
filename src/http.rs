@@ -1043,7 +1043,7 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
         let parsed = if let Some(failed) = failed.filter(|_| parsed.is_ok()) { log_at(&server.level, &r, "alert", &failed.0, ""); Err(CLOSED) } else { parsed };
         let parsed = parsed.and_then(|()| if r.headers.len().saturating_sub(origin.as_ref().map_or(0, |o| o.made)) > server.level.max_headers { Err(400) } else { Ok(()) });
         let parsed = parsed.and_then(|()| if to_https { Err(497) } else { Ok(()) });
-        let parsed = parsed.and_then(|()| if misdirected(r.ssl.as_deref(), r.host.as_deref(), server.level.ssl_verify_client) { Err(421) } else { Ok(()) });
+        let parsed = parsed.and_then(|()| if misdirected(config, listen, r.ssl.as_deref(), r.host.as_deref(), server.level.ssl_verify_client) { log_misdirected(config, listen, &mut r); Err(421) } else { Ok(()) });
         let parsed = parsed.and_then(|()| if matches!(stream, Stream::Pipe(_)) && !r.line.ends_with(" HTTP/3.0") && r.ssl.as_ref().is_none_or(|s| s.alpn != "hq-interop") && !http2(config, listen, server) { Err(421) } else { Ok(()) });
         let parsed = parsed.and_then(|()| cert_error(server.level.ssl_verify_client, r.ssl.as_deref()));
         if !Arc::ptr_eq(&r.server_name, &server.name) { r.server_name = server.name.clone(); }
@@ -2055,9 +2055,29 @@ impl Rest {
     }
 }
 
-fn misdirected(ssl: Option<&crate::tls::Session>, host: Option<&str>, verify: u8) -> bool {
-    let sni = ssl.map(|s| s.server_name.as_str()).filter(|n| !n.is_empty());
-    sni.zip(host).is_some_and(|(sni, host)| !sni.eq_ignore_ascii_case(host) && verify > 0)
+fn negotiated<'a>(config: &'a Config, listen: SocketAddr, sni: &str) -> Option<&'a Server> {
+    let name = sni.strip_suffix('.').unwrap_or(sni).to_ascii_lowercase();
+    route::named(config, &listen, Some(&name), &Steps::default()).ok().flatten().map(|(server, ..)| server)
+}
+
+fn misdirected(config: &Config, listen: SocketAddr, ssl: Option<&crate::tls::Session>, host: Option<&str>, verify: u8) -> bool {
+    let Some(sni) = ssl.map(|s| s.server_name.as_str()).filter(|n| !n.is_empty() && verify > 0) else { return false };
+    match host {
+        Some(host) => !sni.eq_ignore_ascii_case(host),
+        None => {
+            let mut here = config.servers.iter().filter(|s| s.listen.contains(&listen));
+            let captures = here.next().is_some_and(|s| s.names.iter().any(|n| matches!(n, twinx_engine::server_name::ServerName::Regex(re) if re.groups() > 1)));
+            (captures || here.next().is_some()) && negotiated(config, listen, sni).is_some()
+        }
+    }
+}
+
+fn log_misdirected(config: &Config, listen: SocketAddr, r: &mut Request) {
+    let server = r.ssl.as_ref().and_then(|s| negotiated(config, listen, &s.server_name)).unwrap_or_else(|| default_server(config, listen));
+    let headers = r.line.contains(" HTTP/") && r.line.split(' ').filter(|w| !w.is_empty()).nth(1).is_some_and(|t| t.starts_with('/'));
+    let action = if headers { "request headers" } else { "request line" };
+    r.server_name = server.name.clone();
+    log_at(&server.level, r, "info", &format!("client attempted to request the server name different from the one that was negotiated while reading client {action}"), "");
 }
 
 pub fn cert_error(mode: u8, ssl: Option<&crate::tls::Session>) -> Result<(), u16> {
@@ -9755,13 +9775,19 @@ pub(crate) mod tests {
 
     #[test]
     fn finds_misdirected_requests() {
+        let text = "events {} http { server { listen 127.0.0.1:8080; server_name a; } server { listen 127.0.0.1:8080; server_name b; } server { listen 127.0.0.1:8081; server_name a; } }";
+        let config = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let ssl = |name: &str| Some(crate::tls::Session { server_name: name.to_string(), ..Default::default() });
-        assert!(misdirected(ssl("a").as_ref(), Some("b"), 2));
-        assert!(!misdirected(ssl("A").as_ref(), Some("a"), 2));
-        assert!(!misdirected(ssl("a").as_ref(), Some("b"), 0));
-        assert!(!misdirected(ssl("").as_ref(), Some("b"), 1));
-        assert!(!misdirected(None, Some("b"), 1));
-        assert!(!misdirected(ssl("a").as_ref(), None, 1));
+        let on = |addr: &str, ssl: Option<crate::tls::Session>, host, verify| misdirected(&config, addr.parse().unwrap(), ssl.as_ref(), host, verify);
+        let (two, one) = ("127.0.0.1:8080", "127.0.0.1:8081");
+        assert!(on(two, ssl("a"), Some("b"), 2));
+        assert!(!on(two, ssl("A"), Some("a"), 2));
+        assert!(!on(two, ssl("a"), Some("b"), 0));
+        assert!(!on(two, ssl(""), Some("b"), 1));
+        assert!(!on(two, None, Some("b"), 1));
+        assert!(on(two, ssl("a"), None, 1) && on(two, ssl("B."), None, 1));
+        assert!(!on(two, ssl("a"), None, 0) && !on(two, ssl("c"), None, 1) && !on(two, ssl(""), None, 1) && !on(two, None, None, 1));
+        assert!(!on(one, ssl("a"), None, 1));
         assert!(String::from_utf8(special(421).body).unwrap().contains("<title>421 Misdirected Request</title>"));
     }
 
