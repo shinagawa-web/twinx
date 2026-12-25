@@ -50,26 +50,32 @@ pub fn num(s: &str) -> Result<u64, ()> {
 }
 
 pub fn millis(s: &str) -> Result<Duration, String> {
-    let (b, mut i, mut total, mut value, mut valid, mut step, mut unit) = (s.as_bytes(), 0, 0i64, 0i64, false, 0, false);
+    time(s, false).map(|t| Duration::from_millis(t as u64)).ok_or_else(|| "invalid value".to_string())
+}
+
+pub fn time(s: &str, is_sec: bool) -> Option<i64> {
+    let (b, thousand) = (s.as_bytes(), if is_sec { 1 } else { 1000 });
+    let (mut i, mut total, mut value, mut valid, mut step) = (0, 0i64, 0i64, false, if is_sec { 0 } else { 2 });
     while i < b.len() {
         let c = b[i];
         if c.is_ascii_digit() {
-            value = value.checked_mul(10).and_then(|v| v.checked_add(i64::from(c - b'0'))).ok_or("invalid value")?;
-            (valid, unit, i) = (true, false, i + 1);
+            value = value.checked_mul(10)?.checked_add(i64::from(c - b'0'))?;
+            (valid, i) = (true, i + 1);
             continue;
         }
-        if c == b' ' && unit { i += 1; continue; }
         let (len, order, scale) = match c {
-            b'w' => (1, 1, 604_800_000), b'd' => (1, 2, 86_400_000), b'h' => (1, 3, 3_600_000),
-            b'm' if b.get(i + 1) == Some(&b's') => (2, 6, 1), b'm' => (1, 4, 60_000), b's' => (1, 5, 1000),
-            _ => return Err("invalid value".into()),
+            b'y' => (1, 1, 31_536_000 * thousand), b'M' => (1, 2, 2_592_000 * thousand), b'w' => (1, 3, 604_800 * thousand),
+            b'd' => (1, 4, 86_400 * thousand), b'h' => (1, 5, 3600 * thousand),
+            b'm' if b.get(i + 1) == Some(&b's') => (2, 8, 1), b'm' => (1, 6, 60 * thousand), b's' => (1, 7, thousand),
+            b' ' => (1, 9, thousand),
+            _ => return None,
         };
-        if order <= step { return Err("invalid value".into()) }
-        total = value.checked_mul(scale).and_then(|v| total.checked_add(v)).ok_or("invalid value")?;
-        (step, value, unit, i) = (order, 0, true, i + len);
+        if order <= step || order == 8 && is_sec || order == 9 && step >= 7 { return None }
+        total = total.checked_add(value.checked_mul(scale)?)?;
+        (step, value, i) = (order, 0, i + len);
+        while b.get(i) == Some(&b' ') { i += 1; }
     }
-    let total = value.checked_mul(1000).and_then(|v| total.checked_add(v)).filter(|_| valid).ok_or("invalid value")?;
-    Ok(Duration::from_millis(total as u64))
+    total.checked_add(value.checked_mul(thousand)?).filter(|_| valid)
 }
 
 pub fn size_value(names: &Names, s: &str) -> Result<Template, String> {
@@ -109,5 +115,29 @@ pub fn pool_size(name: &str, n: u64) -> Result<u64, String> {
         "request_pool_size" | "connection_pool_size" | "http2_pool_size" if n < 112 => Err("the pool size must be no less than 112".into()),
         "request_pool_size" | "connection_pool_size" | "http2_pool_size" if n % 16 != 0 => Err("the pool size must be a multiple of 16".into()),
         _ => Ok(n),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_are_read_as_ngx_parse_time_reads_them() {
+        for (s, seconds, milliseconds) in [
+            ("", None, None), (" ", None, None), ("60", Some(60), Some(60000)), ("60 ", Some(60), Some(60000)),
+            (" 60", Some(60), Some(60000)), (" 60 ", None, None), ("  60", Some(60), Some(60000)), ("6 0", Some(6), Some(6000)),
+            ("1 2 3", None, None), ("1m ", Some(60), Some(60000)), ("1m 30", Some(90), Some(90000)), ("1m 30 ", Some(90), Some(90000)),
+            ("1m  30s", Some(90), Some(90000)), (" 1m", None, None), ("1 m", None, None), ("60 s", None, None),
+            ("1s ", Some(1), Some(1000)), ("1s 5", Some(6), Some(6000)), ("1s 5 ", None, None), ("s", None, None),
+            ("s1", Some(1), Some(1000)), ("m1", Some(1), Some(1000)), ("ym1", Some(1), None), ("1y1M1w1d1h1m1s1", Some(34822862), None),
+            ("1M", Some(2592000), None), ("1y", Some(31536000), None), ("1h1h", None, None), ("1s1m", None, None),
+            ("1m1h", None, None), ("5ms", None, Some(5)), ("1s5ms", None, Some(1005)), ("5ms1", None, Some(1005)),
+            ("5ms 1", None, Some(1005)), ("5ms1s", None, None), (" 5ms", None, None), ("1ms1ms", None, None),
+            ("9223372036854775807", Some(9223372036854775807), None), ("9223372036854775808", None, None), ("9223372036854775", Some(9223372036854775), Some(9223372036854775000)), ("9223372036854776", Some(9223372036854776), None),
+            ("9223372036854775807 ", Some(9223372036854775807), None), ("9223372036854775807 1", None, None), ("9223372036854775807s1", None, None), ("153722867280912930m", Some(9223372036854775800), None),
+            ("153722867280912931m", None, None), ("9223372036854775s807ms", None, Some(9223372036854775807)), ("9223372036854775s808ms", None, None), ("1x", None, None),
+            ("-1", None, None),
+        ] { assert_eq!((time(s, true), time(s, false)), (seconds, milliseconds), "{s:?}") }
     }
 }
