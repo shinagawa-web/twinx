@@ -175,8 +175,11 @@ fn private_key(key: &Path, passwords: Option<&Path>, kept: bool) -> Result<(Key,
     }
     let decrypt = |doc: &pkcs8::der::Document| passwords.lines().find_map(|p| pkcs8::EncryptedPrivateKeyInfoRef::try_from(doc.as_bytes()).ok()?.decrypt(p).ok());
     let found = match &encrypted { Some(doc) => decrypt(doc).map(|d| PrivateKeyDer::Pkcs8(d.as_bytes().to_vec().into())), None => PrivateKeyDer::from_pem_slice(text.as_bytes()).ok() };
-    let found = found.filter(|k| provider().key_provider.load_private_key(k.clone_key()).is_ok());
-    Ok((Key::Der(found.ok_or_else(|| format!("cannot load certificate key \"{}\"", shown(key)))?), encrypted.is_some()))
+    let found = found.and_then(|k| match provider().key_provider.load_private_key(k.clone_key()) {
+        Ok(_) => Some(Key::Der(k)),
+        Err(_) => crate::rsa::RsaKey::load(&k).map(|k| Key::Signing(Arc::new(k))),
+    });
+    Ok((found.ok_or_else(|| format!("cannot load certificate key \"{}\"", shown(key)))?, encrypted.is_some()))
 }
 
 pub use twinx_engine::tls::{certificate_path, key_path};
