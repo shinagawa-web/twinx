@@ -1105,7 +1105,7 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
             };
             while let Some(left) = want.checked_sub(buf.len()).filter(|&n| n > 0) { if crate::stream::read_ready(&mut stream, &mut buf, left) == 0 { break } }
         }
-        let limited = framing.is_ok_and(|n| matches!(take_body(&buf, n, level.max_body), Ok(None))) && preaccess(server, found, &r, &stream).await;
+        let limited = framing.is_ok_and(|n| matches!(take_body(&buf, n, level.max_body), Ok(None))) && preaccess(server, found, &mut r, &stream).await;
         let late = origin.is_none() && (limited || reading == Reading::Discarded);
         let between = (!matches!(stream, Stream::Pipe(_))).then_some(level.client_body_timeout);
         let parsed = match framing {
@@ -2349,14 +2349,16 @@ fn limit_conn(level: &Level, r: &Request) -> Option<Box<Response>> {
     (status == "REJECTED").then(|| Box::new(special(level.limit_conn_status)))
 }
 
-async fn preaccess(server: &Server, (prefix, level, auto): Found<'_>, r: &Request, client: &Stream) -> bool {
-    let checked = level.auth_request.is_none() && !(level.access.is_empty() && level.auth_basic.is_none());
+async fn preaccess(server: &Server, (prefix, level, auto): Found<'_>, r: &mut Request, client: &Stream) -> bool {
+    let checked = !(level.access.is_empty() && level.auth_basic.is_none() && level.auth_request.is_none());
     if auto || !checked && level.limit_req.is_empty() && level.limit_conn.is_empty() || level.internal && !r.internal() || !level.script.is_empty() || !server.level.script.is_empty() { return false }
     prepare(server, level, prefix, r);
     realip(level, r);
     let mut refused = limit_req(level, r, Some(client)).await.or_else(|| limit_conn(level, r));
     if refused.is_none() && checked {
-        refused = Box::pin(access(server, level, &mut Cow::Borrowed(r))).await;
+        let mut to = Cow::Borrowed(&*r);
+        refused = Box::pin(access(server, level, &mut to)).await;
+        if let Some(changed) = owned(to) { *r = changed; }
         r.shared.accessed.set(true);
     }
     let Some(resp) = refused else { return false };
