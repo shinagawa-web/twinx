@@ -1,4 +1,5 @@
 pub const TRAILER: &[u8] = b"\r\nEND\r\n";
+const MAX_LENGTH: usize = i64::MAX as usize - TRAILER.len();
 
 pub fn escape(key: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(key.len());
@@ -38,7 +39,7 @@ pub fn head(buf: &[u8], key: &[u8]) -> Option<Head> {
     };
     let rest = &rest[space + 1..];
     let digits = rest.iter().position(|&b| b == b'\r' || b == b' ').unwrap_or(rest.len());
-    let Some(length) = std::str::from_utf8(&rest[..digits]).ok().filter(|d| !d.is_empty() && d.bytes().all(|c| c.is_ascii_digit())).and_then(|d| d.parse().ok()) else {
+    let Some(length) = std::str::from_utf8(&rest[..digits]).ok().filter(|d| !d.is_empty() && d.bytes().all(|c| c.is_ascii_digit())).and_then(|d| d.parse().ok()).filter(|&l| l <= MAX_LENGTH) else {
         return Some(Head::Invalid(format!("memcached sent invalid length in response \"{}\" for key \"{}\"", shown(), crate::vars::as_text(key))));
     };
     Some(Head::Value { flags, length, at: end + 1 })
@@ -64,5 +65,18 @@ mod tests {
         assert!(matches!(head(b"VALUE /x 0 1\r\n", b"/"), Some(Head::Invalid(e)) if e.contains("invalid key")));
         assert!(matches!(head(b"VALUE / z 1\r\n", b"/"), Some(Head::Invalid(e)) if e.contains("invalid flags")));
         assert!(matches!(head(b"VALUE / 0 -1\r\n", b"/"), Some(Head::Invalid(e)) if e.contains("invalid length")));
+    }
+
+    #[test]
+    fn lengths() {
+        for (length, value) in [("0", 0), ("9223372036854775800", 9223372036854775800)] {
+            let line = format!("VALUE / 0 {length}\r\n");
+            assert_eq!(head(line.as_bytes(), b"/"), Some(Head::Value { flags: 0, length: value, at: line.len() }));
+            assert!(line.len().checked_add(value).and_then(|n| n.checked_add(TRAILER.len())).is_some());
+        }
+        for length in ["9223372036854775801", "9223372036854775807", "9223372036854775808", "18446744073709551608", "18446744073709551615", "99999999999999999999", "", "5x"] {
+            let error = format!("memcached sent invalid length in response \"VALUE / 0 {length}\" for key \"/\"");
+            assert_eq!(head(format!("VALUE / 0 {length}\r\n").as_bytes(), b"/"), Some(Head::Invalid(error)));
+        }
     }
 }
