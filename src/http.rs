@@ -3219,7 +3219,7 @@ async fn send_within<W: AsyncWrite + Unpin>(to: &mut W, mut data: &[u8], wait: D
 }
 
 #[derive(Debug)]
-enum Unsent { Client(u16), Server(std::io::Error), File(std::io::Error) }
+enum Unsent { Client(u16), Server(std::io::Error), File(crate::spool::Cut) }
 
 fn broken_body(r: &Request, status: u16) -> Response {
     match status {
@@ -3229,21 +3229,23 @@ fn broken_body(r: &Request, status: u16) -> Response {
     }
 }
 
-fn stdin_piece(file: &std::fs::File, (at, len): (u64, u64), ends: bool, out: &mut Vec<u8>) -> std::io::Result<u64> {
+fn stdin_piece(file: &std::fs::File, (at, len): (u64, u64), ends: bool, out: &mut Vec<u8>) -> Result<u64, crate::spool::Cut> {
     const PIECE: u64 = 32768;
     let mut piece = vec![0u8; PIECE.min(len - at) as usize];
-    file.read_exact_at(&mut piece, at)?;
-    let at = at + piece.len() as u64;
-    crate::fastcgi::stdin(&piece, ends && at == len, out);
-    Ok(at)
+    let to = at + piece.len() as u64;
+    let read = crate::spool::read_piece(file, &mut piece, at, (at, to));
+    crate::fastcgi::stdin(&piece, ends && to == len, out);
+    read.map(|()| to)
 }
 
-async fn send_stdin_file<W: AsyncWrite + Unpin>(file: &std::fs::File, (mut at, len): (u64, u64), ends: bool, to: &mut W, (send, count): (Duration, &Cell<u64>)) -> Result<(), Unsent> {
+async fn send_stdin_file<W: AsyncWrite + Unpin>(file: &std::fs::File, (mut at, len): (u64, u64), ends: bool, to: &mut W, (send, count, reads): (Duration, &Cell<u64>, crate::spool::Reads)) -> Result<(), Unsent> {
     let mut out = Vec::new();
     while at < len {
         out.clear();
-        at = stdin_piece(file, (at, len), ends, &mut out).map_err(Unsent::File)?;
+        let read = stdin_piece(file, (at, len), ends, &mut out);
+        if let Err(cut) = &read { out.truncate(8 + cut.goes(reads)); }
         send_within(to, &out, send, count).await.map_err(Unsent::Server)?;
+        at = read.map_err(Unsent::File)?;
     }
     Ok(())
 }
@@ -3441,11 +3443,16 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     let fail = |cause: &'static str| failed.set(Cause::Named(cause));
     body_read(r);
     let path = r.body_file.as_ref().filter(|_| level.fastcgi_pass_request_body);
-    let unreadable = |call: &str, e: std::io::Error| {
-        log_at(level, r, "crit", &format!("{call} \"{}\" failed {}", path.map(|p| p.as_ref().display().to_string()).unwrap_or_default(), os_error(&e)), "");
+    let reads = file_reads(level, false);
+    let unreadable = |e: std::io::Error| {
+        log_at(level, r, "crit", &format!("fstat() \"{}\" failed {}", path.map(|p| p.as_ref().display().to_string()).unwrap_or_default(), os_error(&e)), "");
         special(500)
     };
-    let file = match path.map(crate::vars::BodyFile::opened).transpose() { Ok(file) => file, Err(e) => return unreadable("fstat()", e) };
+    let short = |cut: &crate::spool::Cut, url: &str| {
+        let (severity, why) = cut.reason(path.map_or(std::path::Path::new(""), AsRef::as_ref), reads);
+        log_at(level, r, severity, &format!("{why} while {SENDING}"), url);
+    };
+    let file = match path.map(crate::vars::BodyFile::opened).transpose() { Ok(file) => file, Err(e) => return unreadable(e) };
     let body = if level.fastcgi_pass_request_body && file.is_none() { &r.body[..] } else { &[] };
     let mut unread = Lent::from(&r.shared.unread);
     let streams = level.fastcgi_pass_request_body && unread.as_ref().is_some_and(|u| !u.broken());
@@ -3453,7 +3460,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     let mut req = ASKED.with_borrow_mut(Vec::pop).unwrap_or_default();
     params.fastcgi(&mut req, r, &Sent::default(), level.fastcgi_keep_conn, body.len());
     let rest = match &file {
-        Some((len, file)) => match stdin_piece(file, (0, *len), !streams, &mut req) { Ok(at) => Some((file, (at, *len))).filter(|_| at < *len), Err(e) => return unreadable("pread()", e) },
+        Some((len, file)) => match stdin_piece(file, (0, *len), !streams, &mut req) { Ok(at) => Some((file, (at, *len))).filter(|_| at < *len), Err(cut) => { short(&cut, ""); return special(502) } },
         None => { crate::fastcgi::stdin(body, !streams, &mut req); None }
     };
     let tag = r.shared.updated.unwrap_or(level as *const Level as usize);
@@ -3529,7 +3536,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         seen.mark(0);
         let (mut received, mut emptied, mut body_from, wrote) = (0usize, 0usize, None, Cell::new(0));
         let (mut drained, mut opening, mut parts, mut headed_at, mut invalid, mut parsed) = (0, None, Vec::new(), None, None, None);
-        let (mut whole, mut lost, mut owed, mut client_failed) = (false, None, (0, 0), None);
+        let (mut whole, mut lost, mut owed, mut client_failed, mut unread_file) = (false, None, (0, 0), None, None);
         refused = None;
         let held = level.fastcgi_buffer_size + level.fastcgi_buffers.0 * level.fastcgi_buffers.1;
         borrow_timer(&mut s.timer);
@@ -3543,7 +3550,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
                 let (mut sending, mut over) = (!went || rest.is_some() || streams && feeding.is_some(), false);
                 let mut upload = std::pin::pin!(async {
                     if !went { Box::pin(send_within(&mut Writing(&link), &req[wrote.get() as usize..], level.fastcgi_send_timeout, &wrote)).await.map_err(Unsent::Server)?; }
-                    if let Some((file, left)) = rest { Box::pin(send_stdin_file(file, left, !streams, &mut Writing(&link), (level.fastcgi_send_timeout, &wrote))).await?; }
+                    if let Some((file, left)) = rest { Box::pin(send_stdin_file(file, left, !streams, &mut Writing(&link), (level.fastcgi_send_timeout, &wrote, reads))).await?; }
                     let (Some(u), Some(c)) = (unread.as_mut(), feeding.as_deref_mut()) else { return Ok(()) };
                     Box::pin(stream_stdin(u, c, &mut Writing(&link), level.max_body, (level.fastcgi_send_timeout, &wrote))).await
                 });
@@ -3619,7 +3626,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
                                 match sent {
                                     Ok(()) => whole = true,
                                     Err(Unsent::Client(status)) => { client_failed = Some(status); return Ok(false) }
-                                    Err(Unsent::File(e)) => return Err(e),
+                                    Err(Unsent::File(cut)) => { unread_file = Some(cut); return Err(std::io::ErrorKind::Other.into()) }
                                     Err(Unsent::Server(e)) if head.is_none() && e.kind() == std::io::ErrorKind::TimedOut => return Err(e),
                                     Err(Unsent::Server(e)) => lost = Some(e),
                                 }
@@ -3663,7 +3670,8 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         let (head, malformed) = match parsed.map_or_else(|| crate::fastcgi::head(&out), |h| Ok(Some(h))) { Ok(h) => { let why = invalid.as_ref().filter(|_| h.is_none()).map(|i| i.0.clone()); (h, why) } Err(why) => (None, Some(why).filter(|_| ended.is_ok() && !caught)) };
         let big = big || head.as_ref().is_some_and(|h| h.1 + 8 > level.fastcgi_buffer_size);
         let head = head.filter(|_| ended.is_ok() && !caught && !big);
-        if big { log_at(level, r, "error", "upstream sent too big header while reading response header from upstream", &url()) }
+        if let Some(cut) = &unread_file { short(cut, &url()) }
+        else if big { log_at(level, r, "error", "upstream sent too big header while reading response header from upstream", &url()) }
         else if let Some(why) = &malformed { log_at(level, r, "error", &format!("{why} while {READING_HEAD}"), &url()); }
         else if head.is_none() && !caught {
             let why = match &ended {
@@ -6115,7 +6123,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
             let stream = match asked.as_ref().filter(|_| handed.is_some() || in_memory && crate::h2::goes_at_once(&c, req.len())) {
                 Some(asked) => {
                     let polled = crate::h2::Polled::new(c, asked, level.proxy_buffer_size, slot.clone(), sending);
-                    Stream::Http2(match handed { Some(file) => polled.with_file(file.clone()), None => polled })
+                    Stream::Http2(match handed { Some(file) => polled.with_file(file.clone(), file_reads(level, p.ssl)), None => polled })
                 }
                 None => {
                     let (ours, theirs) = tokio::io::duplex(65536);
@@ -6133,7 +6141,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
             Ok(conn) => {
                 time[0] = Some(crate::clock::since(connecting).as_millis());
                 if handed.is_some() { counted[2] = sending.length; }
-                fetch(conn, connecting, (&req, file.as_ref().filter(|_| handed.is_none()).map(|(n, f)| (&**f, *n, chunked))), level, client.as_deref_mut(), (&mut time, &mut counted), &rate, unread.as_mut().filter(|_| pass_body), level.max_body, (upgrade, hints, !cacheable && !level.proxy_ignore_client_abort)).await
+                fetch(conn, connecting, (&req, file.as_ref().filter(|_| handed.is_none()).map(|(n, f)| (&**f, *n, chunked, file_reads(level, p.ssl)))), level, client.as_deref_mut(), (&mut time, &mut counted), &rate, unread.as_mut().filter(|_| pass_body), level.max_body, (upgrade, hints, !cacheable && !level.proxy_ignore_client_abort)).await
             }
             Err(e) => Err(e),
         };
@@ -6168,6 +6176,11 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
                 return Response { upstream_addr: Some(addrs), upstream_status: Some(statuses), upstream_time: Some(times), upstream_bytes: Some(bytes), ..broken_body(r, status) };
             }
             Err(NoAnswer::Closed(msg) | NoAnswer::Other(msg)) => { why = msg; None }
+            Err(NoAnswer::Unread(cut)) => {
+                let (how, msg) = cut.reason(r.body_file.as_ref().map_or(std::path::Path::new(""), AsRef::as_ref), file_reads(level, p.ssl));
+                (severity, why) = (how, format!("{msg} while {SENDING}"));
+                None
+            }
             Err(NoAnswer::Unconnected(how, msg)) => { (severity, why) = (how, msg); None }
         };
         if let Some(slot) = slot.as_ref().filter(|_| stream_failed && !why.is_empty()) { why = format!("{} while {READING_HEAD}", failed_over_h2(slot)); }
@@ -6583,6 +6596,7 @@ async fn secure(mut conn: Conn, peer: &Addr, (tls, name): (&Arc<rustls::ClientCo
 enum NoAnswer {
     Closed(String),
     Unconnected(&'static str, String),
+    Unread(Box<crate::spool::Cut>),
     TimedOut(&'static str),
     Gone(String),
     Other(String),
@@ -6640,7 +6654,7 @@ pub fn invalid_length(headers: &crate::vars::Lines) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std::fs::File, u64, bool)>), level: &Level, mut client: Option<&mut Stream>, (time, bytes): (&mut [Option<u128>; 3], &mut [u64; 3]), rate: &dyn Fn(&Response) -> u64, unread: Option<&mut Unread>, max: u64, (upgrade, hints, watch): (bool, bool, bool)) -> impl Future<Output = Result<(Response, Option<Conn>), NoAnswer>> {
+fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<Whole<'_>>), level: &Level, mut client: Option<&mut Stream>, (time, bytes): (&mut [Option<u128>; 3], &mut [u64; 3]), rate: &dyn Fn(&Response) -> u64, unread: Option<&mut Unread>, max: u64, (upgrade, hints, watch): (bool, bool, bool)) -> impl Future<Output = Result<(Response, Option<Conn>), NoAnswer>> {
     let (wait, send) = (Some(level.proxy_read_timeout).filter(|t| !t.is_zero()), Some(level.proxy_send_timeout).filter(|t| !t.is_zero()));
     async move {
         use NoAnswer::{Closed, Gone, Other, TimedOut};
@@ -6715,8 +6729,10 @@ fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std::fs::
                         let (left, action) = timer();
                         if conn.slot.is_none() || left.is_some_and(|t| t.is_zero()) { break Err(action) }
                     } } => match n.map_err(TimedOut)? {
-                        Ok(0) if conn.slot.as_ref().is_some_and(|slot| slot.lock().unwrap().unreadable) => return Err(Other(String::new())),
-                        Ok(0) => return Err(Closed(format!("{PREMATURE} while {READING_HEAD}"))),
+                        Ok(0) => return Err(match conn.slot.as_ref().and_then(|slot| slot.lock().unwrap().unreadable.take()) {
+                            Some(cut) => NoAnswer::Unread(Box::new(cut)),
+                            None => Closed(format!("{PREMATURE} while {READING_HEAD}")),
+                        }),
                         Ok(_) => {}
                         Err(e) => return Err(Closed(format!("{} while {READING_HEAD}", read_failed("recv", &e)))),
                     },
@@ -6996,20 +7012,25 @@ fn chunk(data: &[u8]) -> Vec<u8> {
     [format!("{:x}\r\n", data.len()).as_bytes(), data, b"\r\n"].concat()
 }
 
-async fn send_with<W: AsyncWrite + Unpin>(to: &mut W, head: &[u8], file: Option<(&std::fs::File, u64, bool)>, send: Option<Duration>) -> Result<u64, NoAnswer> {
+async fn send_with<W: AsyncWrite + Unpin>(to: &mut W, head: &[u8], file: Option<Whole<'_>>, send: Option<Duration>) -> Result<u64, NoAnswer> {
     if let Some(file) = file.filter(|f| f.1 > 0) { return Box::pin(send_with_file(to, head, file, send)).await }
     send_up(to, head, send).await?;
     Ok(head.len() as u64)
 }
 
-async fn send_with_file<W: AsyncWrite + Unpin>(to: &mut W, head: &[u8], (file, len, chunked): (&std::fs::File, u64, bool), send: Option<Duration>) -> Result<u64, NoAnswer> {
+async fn send_with_file<W: AsyncWrite + Unpin>(to: &mut W, head: &[u8], (file, len, chunked, reads): Whole<'_>, send: Option<Duration>) -> Result<u64, NoAnswer> {
     const PIECE: usize = 65536;
     let (mut buf, mut at, mut sent) = (Vec::with_capacity(head.len() + PIECE + 2), 0, 0);
     buf.extend_from_slice(head);
     while at < len {
         let from = buf.len();
         buf.resize(from + PIECE.min((len - at) as usize), 0);
-        file.read_exact_at(&mut buf[from..], at).map_err(|_| NoAnswer::Other(String::new()))?;
+        let read = crate::spool::read_piece(file, &mut buf[from..], at, (0, len));
+        if let Err(cut) = read {
+            buf.truncate(from + cut.goes(reads));
+            send_up(to, &buf, send).await?;
+            return Err(NoAnswer::Unread(Box::new(cut)))
+        }
         at += (buf.len() - from) as u64;
         if chunked && at == len { buf.extend_from_slice(b"\r\n"); }
         send_up(to, &buf, send).await?;
@@ -7063,7 +7084,13 @@ fn head_came(mut buf: &[u8], cgi: bool) -> bool {
     }
 }
 
-type Upload<'a> = (&'a [u8], Option<(&'a std::fs::File, u64, bool)>, Option<(&'a mut Unread, &'a mut Stream, u64)>);
+fn file_reads(level: &Level, ssl: bool) -> crate::spool::Reads {
+    crate::spool::Reads { sendfile: level.sendfile && !ssl, size: u32::try_from(level.body_buffer).unwrap_or(u32::MAX) }
+}
+
+type Whole<'a> = (&'a std::fs::File, u64, bool, crate::spool::Reads);
+
+type Upload<'a> = (&'a [u8], Option<Whole<'a>>, Option<(&'a mut Unread, &'a mut Stream, u64)>);
 
 async fn send_until_answered(s: &mut Stream, (head, file, mut body): Upload<'_>, send: Option<Duration>, (answer, most, cgi): (&mut Vec<u8>, usize, bool)) -> Result<(u64, bool), NoAnswer> {
     let (link, sent, failed) = (RefCell::new(s), Cell::new(0), Cell::new(false));
