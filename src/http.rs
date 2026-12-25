@@ -2640,7 +2640,7 @@ async fn sub_answer(server: &Server, r: &Request, (uri, target): (&str, &str), v
 async fn sub_read(server: &Server, (at, done): (&Level, &Request), resp: &mut Response, vars: &RefCell<crate::ssi::Vars>, in_memory: bool) -> (Result<Vec<u8>, Failure>, bool, usize) {
     let limit = at.subrequest_output_buffer_size;
     let gzipped = at.gunzip && resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && h.1.eq_ignore_ascii_case("gzip"));
-    let held = if in_memory && !gzipped && subs(at, done, resp).is_none() && !ssis(at, resp) { limit as u64 + 1 } else { u64::MAX };
+    let held = if in_memory && !gzipped && !subs(at, resp) && !ssis(at, resp) { limit as u64 + 1 } else { u64::MAX };
     held_slices(at, done, resp, held).await;
     if resp.slices.take().is_some() {
         return (Err(Some(TOO_BIG.to_string())), false, limit);
@@ -2658,7 +2658,7 @@ async fn sub_read(server: &Server, (at, done): (&Level, &Request), resp: &mut Re
             return (Err(None), false, limit);
         }
     }
-    let (subbing, nested) = (subs(at, done, resp), ssis(at, resp));
+    let (subbing, nested) = (if subs(at, resp) { patterns(at, done, resp) } else { None }, ssis(at, resp));
     let plain = in_memory && !gzipped && subbing.is_none() && !nested;
     let stored = resp.rest.as_ref().is_some_and(|rest| rest.store.is_some());
     if let Some(n) = told_length(resp).filter(|&n| plain && n > limit) {
@@ -2667,7 +2667,7 @@ async fn sub_read(server: &Server, (at, done): (&Level, &Request), resp: &mut Re
     }
     finish_within(resp, (at, done), if plain { limit } else { usize::MAX }).await;
     load(done, at, resp);
-    let body = match subbing { Some(m) => m.replace(resp.bytes(), at.sub_filter_once, |i| crate::vars::bytes(&at.sub_filter[i].1.render(done, &Sent::default()))), None => resp.bytes().to_vec() };
+    let body = match subbing { Some(m) => { sub_clears(at, resp); substituted(at, done, resp, &m) }, None => resp.bytes().to_vec() };
     match if nested { Box::pin(ssi_body(server, at, done, body, vars)).await } else { Ok(body) } {
         Ok(body) if in_memory && body.len() > limit => (Err(Some(TOO_BIG.to_string())), failed, limit),
         got => (got, failed, limit),
@@ -2870,25 +2870,43 @@ fn bodiless(resp: &Response) -> bool {
     }
 }
 
-fn subs(level: &Level, r: &Request, resp: &Response) -> Option<Box<crate::sub::Matches>> {
-    if level.sub_filter.is_empty() || bodiless(resp) || !typed(&level.sub_filter_types, resp) { return None; }
-    let pattern = |(i, (m, _)): (usize, &(Template, Template))| Some((crate::vars::bytes(&m.render(r, &Sent::default())).to_ascii_lowercase(), i)).filter(|p| !p.0.is_empty());
+fn subs(level: &Level, resp: &Response) -> bool {
+    level.sub_filter.iter().any(|(m, _)| m.fixed() != Some("")) && !bodiless(resp) && typed(&level.sub_filter_types, resp)
+}
+
+fn patterns(level: &Level, r: &Request, resp: &mut Response) -> Option<Box<crate::sub::Matches>> {
+    let pattern = |(i, (m, _)): (usize, &(Template, Template))| Some((crate::vars::bytes(&rendered(m, r, resp)).to_ascii_lowercase(), i)).filter(|p| !p.0.is_empty());
     crate::sub::Matches::new(level.sub_filter.iter().enumerate().filter_map(pattern).collect()).map(Box::new)
 }
 
-fn sub_filter(level: &Level, r: &Request, resp: &mut Response, m: Box<crate::sub::Matches>, streamed: bool) {
+fn substituted(level: &Level, r: &Request, resp: &mut Response, m: &crate::sub::Matches) -> Vec<u8> {
+    let lent = lend(resp);
+    let body = m.replace(resp.bytes(), level.sub_filter_once, |i| crate::vars::bytes(&level.sub_filter[i].1.render(r, &lent.0)));
+    give_back(resp, lent);
+    body
+}
+
+fn sub_clears(level: &Level, resp: &mut Response) {
     let proxied = resp.proxied;
     let dropped = |name: &str| name.eq_ignore_ascii_case("content-length") || !proxied && name.eq_ignore_ascii_case("accept-ranges")
         || !level.sub_filter_last_modified && (name.eq_ignore_ascii_case("last-modified") || name.eq_ignore_ascii_case("etag"));
     resp.headers.retain(|h| !dropped(&h.0));
     resp.headers.retain_mut(|h| !h.0.eq_ignore_ascii_case("etag") || h.1.starts_with("W/") || h.1.starts_with('"') && { h.1 = format!("W/{}", h.1).into(); true });
+}
+
+fn sub_filter(level: &Level, r: &Request, resp: &mut Response, ctype: Option<Cow<'static, str>>, streamed: bool) {
+    let charset = std::mem::replace(&mut resp.ctype, ctype);
+    let matches = patterns(level, r, resp);
+    resp.ctype = charset;
+    let Some(m) = matches else { return };
+    sub_clears(level, resp);
     (resp.told, resp.unknown_length, resp.ranges) = (None, true, false);
     if r.method == "HEAD" { return; }
     if streamed {
-        let values = level.sub_filter.iter().map(|(_, v)| crate::vars::bytes(&v.render(r, &Sent::default()))).collect();
+        let values = level.sub_filter.iter().map(|(_, v)| crate::vars::bytes(&rendered(v, r, resp))).collect();
         return code_with(resp, Coder::sub(crate::sub::Streaming::new(m, values, level.sub_filter_once)));
     }
-    (resp.body, resp.cached) = (m.replace(resp.bytes(), level.sub_filter_once, |i| crate::vars::bytes(&level.sub_filter[i].1.render(r, &Sent::default()))), None);
+    (resp.body, resp.cached) = (substituted(level, r, resp, &m), None);
 }
 
 async fn addition(server: &Server, level: &Level, r: &Request, resp: &mut Response, streamed: bool) -> Option<Vec<u8>> {
@@ -4059,6 +4077,19 @@ fn add_headers(level: &Level, r: &Request, resp: &mut Response, added: bool, rep
     if let Some(lent) = lent { give_back(resp, lent); }
 }
 
+fn header_filters(level: &Level, r: &Request, resp: &mut Response, added: bool, subbing: Option<bool>) {
+    let uncharset = subbing.map(|streamed| (resp.ctype.clone(), streamed));
+    if let Some(to) = resp.ctype.as_deref().and_then(|t| overriding(level, r, &resp.upstream).unwrap_or_else(|| destination(level, r, t))) { set_charset(level, r, resp, to); }
+    resp.content_ranges = resp.headers.iter().filter(|h| h.0.eq_ignore_ascii_case("content-range")).count() as u32;
+    add_headers(level, r, resp, added, true);
+    if level.userid.enable >= crate::userid::Enable::V1 {
+        let (cookie, logs) = crate::userid::headers(&level.userid, r);
+        logs.iter().for_each(|(severity, msg)| log_at(level, r, severity, msg, ""));
+        resp.headers.extend(cookie.into_iter().map(field));
+    }
+    if let Some((ctype, streamed)) = uncharset { sub_filter(level, r, resp, ctype, streamed); }
+}
+
 async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Result<(), u16>, found: Found<'_>, local: SocketAddr, ahead: &[u8]) -> Option<Duration> {
     let mut redirected: Option<Box<Request>> = None;
     let (mut resp, mut level, mut last) = answer(server, r, parsed, found, Some(&mut *stream)).await;
@@ -4119,19 +4150,19 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         let port = if level.port_in_redirect && local.port() != default { format!(":{}", local.port()) } else { String::new() };
         h.1 = format!("{scheme}://{host}{port}{}", h.1).into();
     }
-    let (adding, mut subbing, including) = (adds(level, &resp), subs(level, r, &resp), ssis(level, &resp));
-    let encoded = subbing.is_some() && resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && !h.1.is_empty());
+    let (adding, subbing, including) = (adds(level, &resp), subs(level, &resp), ssis(level, &resp));
+    let encoded = subbing && resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && !h.1.is_empty());
     let recharsets = resp.ctype.as_deref().and_then(|t| overriding(level, r, &resp.upstream).unwrap_or_else(|| destination(level, r, t)).filter(|to| charset_from(level, r, t, to).is_some())).is_some();
     let gzipped = |resp: &Response| resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && h.1.eq_ignore_ascii_case("gzip"));
-    let piecewise = [200, 206].contains(&resp.status) && !adding && subbing.is_none() && !including && !(level.gunzip && gzipped(&resp));
+    let piecewise = [200, 206].contains(&resp.status) && !adding && !subbing && !including && !(level.gunzip && gzipped(&resp));
     if resp.slices.is_some() {
         let held = if piecewise && (resp.status == 206 || header(r, "range").is_none()) { level.postpone_output } else { u64::MAX };
         Box::pin(held_slices(level, r, &mut resp, held)).await;
     }
     let large = resp.file.is_some() && resp.len() as u64 > PIECE && r.method != "HEAD";
-    let streamed_sub = subbing.is_some() && !including && (large || streams(r, &resp)) && !encoded && !recharsets && !gzips(level, &resp);
-    let streamed_add = adding && !including && (large && resp.pool_missing.is_none() || streams(r, &resp)) && (subbing.is_none() || streamed_sub) && !(recharsets && level.gunzip && gzipped(&resp)) && !gzips(level, &resp);
-    if (adding && !streamed_add || subbing.is_some() && !streamed_sub || including) && r.method != "HEAD" {
+    let streamed_sub = subbing && !including && (large || streams(r, &resp)) && !encoded && !recharsets && !gzips(level, &resp);
+    let streamed_add = adding && !including && (large && resp.pool_missing.is_none() || streams(r, &resp)) && (!subbing || streamed_sub) && !(recharsets && level.gunzip && gzipped(&resp)) && !gzips(level, &resp);
+    if (adding && !streamed_add || subbing && !streamed_sub || including) && r.method != "HEAD" {
         finish(&mut resp, (level, r)).await;
         load(r, level, &mut resp);
     }
@@ -4156,19 +4187,11 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         resp.headers.retain(|h| !h.0.eq_ignore_ascii_case("expires") && !h.0.eq_ignore_ascii_case("cache-control"));
         resp.headers.extend([("Expires".into(), e.into()), ("Cache-Control".into(), cc.into())]);
     }
-    if let Some(to) = resp.ctype.as_deref().and_then(|t| overriding(level, r, &resp.upstream).unwrap_or_else(|| destination(level, r, t))) { set_charset(level, r, &mut resp, to); }
     let so_far = |resp: Response, trailers: Vec<(String, String)>| {
         Sent { status: resp.status, ctype: resp.ctype, headers: resp.headers, upstream: resp.upstream, trailers, upstream_addr: resp.upstream_addr, upstream_status: resp.upstream_status, upstream_time: resp.upstream_time, upstream_bytes: resp.upstream_bytes, proxy_host: resp.proxy_host, ..Sent::default() }
     };
     let copy = |resp: &Response| Response { status: resp.status, ctype: resp.ctype.clone(), headers: resp.headers.clone(), upstream: resp.upstream.clone(), upstream_addr: resp.upstream_addr.clone(), upstream_status: resp.upstream_status.clone(), upstream_time: resp.upstream_time.clone(), upstream_bytes: resp.upstream_bytes.clone(), proxy_host: resp.proxy_host.clone(), ..Response::default() };
-    resp.content_ranges = resp.headers.iter().filter(|h| h.0.eq_ignore_ascii_case("content-range")).count() as u32;
-    add_headers(level, r, &mut resp, added, true);
-    if level.userid.enable >= crate::userid::Enable::V1 {
-        let (cookie, logs) = crate::userid::headers(&level.userid, r);
-        logs.iter().for_each(|(severity, msg)| log_at(level, r, severity, msg, ""));
-        resp.headers.extend(cookie.into_iter().map(field));
-    }
-    if let Some(m) = subbing.take() { sub_filter(level, r, &mut resp, m, streamed_sub); }
+    header_filters(level, r, &mut resp, added, subbing.then_some(streamed_sub));
     let before = if adding { Box::pin(addition(server, level, r, &mut resp, streamed_add)).await } else { None };
     if including { Box::pin(ssi(server, level, r, &mut resp)).await; }
     if resp.status == 304 && resp.told.is_none() { resp.told = resp.rest.as_ref().map(|rest| rest.length); }
