@@ -1,8 +1,10 @@
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 pub use twinx_engine::mail::*;
@@ -278,6 +280,16 @@ impl Io {
 
     async fn pass(&mut self, data: &[u8]) -> Result<(), Closed> {
         self.stream.write_all(data).await.map_err(|e| Closed::Broken("send()", e))
+    }
+
+    async fn drain(&mut self, limit: Duration) -> Result<(), Closed> {
+        let broken = |e| Closed::Broken("send()", e);
+        loop {
+            let flushed = std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut self.stream).poll_flush(cx))).await;
+            if let Poll::Ready(flushed) = flushed { return flushed.map_err(broken) }
+            let Some(tcp) = self.stream.tcp() else { return Ok(()) };
+            tokio::time::timeout(limit, tcp.writable()).await.map_err(|_| Closed::Timeout)?.map_err(broken)?;
+        }
     }
 
     fn rest(&mut self) -> Vec<u8> {
@@ -882,19 +894,29 @@ async fn proxy(of: Context<'_>, addr: SocketAddr, mut client: Io, (mut up, reply
     if client.pass(&pending).await.is_err() { return Ok(()) }
     let (mut a, mut b) = ([0u8; BUFFER], [0u8; BUFFER]);
     loop {
-        let moving = tokio::time::timeout(of.server.proxy_timeout, async {
-            let done = || { of.log("info", "proxied session done", ""); false };
-            tokio::select! {
-                r = client.stream.read(&mut a) => match r { Ok(n @ 1..) => up.stream.write_all(&a[..n]).await.is_ok(), _ => done() },
-                r = up.stream.read(&mut b) => match r { Ok(n @ 1..) => client.stream.write_all(&b[..n]).await.is_ok(), _ => done() },
+        let limit = of.server.proxy_timeout;
+        let moving = async {
+            let step = tokio::time::timeout(limit, async {
+                tokio::select! {
+                    r = client.stream.read(&mut a) => match r { Ok(n @ 1..) => up.stream.write_all(&a[..n]).await.map(|()| None), _ => Ok(Some(false)) },
+                    r = up.stream.read(&mut b) => match r { Ok(n @ 1..) => client.stream.write_all(&b[..n]).await.map(|()| None), _ => Ok(Some(true)) },
+                }
+            });
+            let Ok(Ok(ended)) = step.await else { return false };
+            let Some(answered) = ended else { return true };
+            match if answered { client.drain(limit).await } else { Ok(()) } {
+                Ok(()) => of.log("info", "proxied session done", ""),
+                Err(Closed::Timeout) => of.log("info", TIMED_OUT, "proxying"),
+                Err(_) => {}
             }
-        });
+            false
+        };
         let moved = tokio::select! {
             biased;
             moved = moving => moved,
             () = crate::http::halted() => { of.log("info", "shutdown timeout", "proxying"); return Ok(()) }
         };
-        if moved != Ok(true) { return Ok(()) }
+        if !moved { return Ok(()) }
     }
 }
 
