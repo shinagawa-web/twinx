@@ -71,7 +71,10 @@ pub fn mail_server(host: &dyn Host, d: &Directive, l: &MailLevel, seen: &mut Vec
     let auth = l.auth[i].unwrap_or_else(|| protocol.default_auth());
     let auth_http = l.auth_http.as_deref().and_then(crate::mail::AuthHttp::parse).filter(|_| !analysis).and_then(|(host_name, uri)| match crate::addr::Socket::unix(&host_name) {
         Some(addr) => Some(crate::mail::AuthHttp { addr, host: "localhost".into(), uri }),
-        None => self::listen(host, &host_name).ok().map(|addr| crate::mail::AuthHttp { addr: addr.into(), host: host_name, uri }),
+        None => self::listen(host, &host_name).ok().map(|addr| {
+            let name = if crate::addr::has_port(&host_name) { host_name.rsplit_once(':').map_or("", |(name, _)| name) } else { &host_name };
+            crate::mail::AuthHttp { addr: addr.into(), host: name.into(), uri }
+        }),
     });
     let server = MailServer {
         listen, sockets, binds, protocol, name, capabilities, auth,
