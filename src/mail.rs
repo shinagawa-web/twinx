@@ -213,19 +213,25 @@ struct Io {
     pos: usize,
     ssl: Option<Box<crate::tls::Session>>,
     timeout: Duration,
+    deadline: tokio::time::Instant,
     limit: usize,
 }
 
 impl Io {
     fn new(stream: Stream, timeout: Duration) -> Io {
-        Io { stream, buf: Vec::new(), pos: 0, ssl: None, timeout, limit: BUFFER }
+        Io { stream, buf: Vec::new(), pos: 0, ssl: None, timeout, deadline: tokio::time::Instant::now() + timeout, limit: BUFFER }
+    }
+
+    fn restart(&mut self) {
+        self.deadline = tokio::time::Instant::now() + self.timeout;
     }
 
     async fn fill(&mut self) -> Result<(), Closed> {
         self.buf.drain(..self.pos);
         self.pos = 0;
         let mut chunk = [0u8; BUFFER];
-        match tokio::time::timeout(self.timeout, self.stream.read(&mut chunk)).await {
+        if tokio::time::Instant::now() >= self.deadline { return Err(Closed::Timeout) }
+        match tokio::time::timeout_at(self.deadline, self.stream.read(&mut chunk)).await {
             Ok(Ok(0)) => Err(Closed::Eof),
             Ok(Ok(n)) => { self.buf.extend_from_slice(&chunk[..n]); Ok(()) }
             Ok(Err(e)) => Err(Closed::Broken("recv()", e)),
@@ -266,8 +272,8 @@ impl Io {
 
     async fn secure(self, server: &Server) -> Result<Io, Closed> {
         let (Stream::Tcp(tcp), Some(tls)) = (self.stream, server.tls.as_deref()) else { return Err(Closed::Error) };
-        let (stream, session) = Box::pin(crate::tls::accept_fixed(tcp, tls, self.timeout)).await.ok_or(Closed::Error)?;
-        let mut io = Io { stream, buf: Vec::new(), pos: 0, ssl: None, timeout: self.timeout, limit: self.limit };
+        let (stream, session) = tokio::time::timeout_at(self.deadline, Box::pin(crate::tls::accept_fixed(tcp, tls, self.timeout))).await.ok().flatten().ok_or(Closed::Error)?;
+        let mut io = Io { stream, buf: Vec::new(), pos: 0, ssl: None, timeout: self.timeout, deadline: self.deadline, limit: self.limit };
         if let Err(status) = crate::http::cert_error(server.verify, Some(&session)) {
             let _ = io.send(cert_reply(server.protocol, status == 496)).await;
             return Err(Closed::Error)
@@ -925,6 +931,7 @@ async fn imap(server: &Server, mut io: Io, salt: &str, client: &Client) -> Resul
                 if wait == 0 { let _ = io.send(&reply).await; return Ok(()) }
                 tokio::time::sleep(Duration::from_secs(wait)).await;
                 io.send(&reply).await?;
+                io.restart();
             }
             Auth::Error | Auth::Wait(_) => { let _ = io.send(INTERNAL).await; return Ok(()) }
             Auth::Ok { addr, login, passwd } => {
@@ -982,6 +989,7 @@ async fn pop3(server: &Server, mut io: Io, salt: &str, client: &Client) -> Resul
                 if wait == 0 { let _ = io.send(&reply).await; return Ok(()) }
                 tokio::time::sleep(Duration::from_secs(wait)).await;
                 io.send(&reply).await?;
+                io.restart();
             }
             Auth::Error | Auth::Wait(_) => { let _ = io.send(POP3_INTERNAL).await; return Ok(()) }
             Auth::Ok { addr, login, passwd } => {
@@ -1072,6 +1080,7 @@ async fn login(server: &Server, mut io: Io, c: Credentials, (salt, attempt, clie
             if wait == 0 { let _ = io.send(&reply).await; return Ok(None) }
             tokio::time::sleep(Duration::from_secs(wait)).await;
             io.send(&reply).await?;
+            io.restart();
             Ok(Some(io))
         }
         Auth::Error | Auth::Wait(_) => { let _ = io.send(SMTP_INTERNAL).await; Ok(None) }
@@ -1125,10 +1134,12 @@ async fn smtp_login(of: Context<'_>, addr: SocketAddr, state: &Smtp, (passwd, no
 pub async fn serve(server: Arc<Server>, mut tcp: TcpStream, (peer, addr, number): (SocketAddr, SocketAddr, u64)) {
     info(&server, &format!("*{number} client {peer} connected to {addr}"));
     let local = tcp.local_addr().unwrap_or(addr);
+    let deadline = tokio::time::Instant::now() + server.timeout;
     let proxied = if server.proxy_protocol.contains(&addr) {
-        match tokio::time::timeout(server.timeout, crate::proxy_protocol::read(&mut tcp)).await {
+        match tokio::time::timeout_at(deadline, crate::proxy_protocol::read(&mut tcp)).await {
             Ok(Ok(p)) => Some(p),
-            _ => return,
+            Ok(Err(_)) => return,
+            Err(_) => return info(&server, &format!("*{number} client timed out (110: Connection timed out) while reading PROXY protocol, client: {}, server: {addr}", peer.ip())),
         }
     } else { None };
     let trusted = server.real_ip_from.iter().any(|n| n.matches(crate::geo::mapped(peer.ip())));
@@ -1137,22 +1148,25 @@ pub async fn serve(server: Arc<Server>, mut tcp: TcpStream, (peer, addr, number)
     let state = |what: &str| info(&server, &format!("*{number} {what} while in auth state, client: {}, server: {addr}", peer.ip()));
     let salt = salt(&server);
     let mut io = Io::new(Stream::Tcp(tcp), server.timeout);
+    io.deadline = deadline;
     if server.ssl.contains(&addr) {
         let Ok(secured) = io.secure(&server).await else { return };
         io = secured;
     }
     if server.protocol == Protocol::Smtp { client.host = client_host(&server, peer.ip()).await }
+    io.restart();
     if server.protocol == Protocol::Smtp && !server.greeting_delay.is_zero() {
-        match tokio::time::timeout(server.greeting_delay, io.fill()).await {
-            Err(_) => {}
-            Ok(Ok(())) => {
+        io.deadline = tokio::time::Instant::now() + server.greeting_delay;
+        match io.fill().await {
+            Err(Closed::Timeout) => io.restart(),
+            Ok(()) => {
                 let sent: Vec<u8> = io.rest().iter().map(|&b| if b == b'\r' || b == b'\n' { b'_' } else { b }).collect();
                 state(&format!("client was rejected before greeting: \"{}\"", String::from_utf8_lossy(&sent)));
                 let _ = io.send(b"554 5.7.0 Improper use of SMTP command pipelining\r\n").await;
                 let _ = io.stream.shutdown().await;
                 return
             }
-            Ok(Err(_)) => return,
+            Err(_) => return,
         }
     }
     if io.send(&greeting(&server, &salt)).await.is_err() { return }
