@@ -599,7 +599,11 @@ impl Crypto {
         let Some((loads, (addrs, listen, number))) = chosen.3.as_ref().zip(client) else { return Ok(chosen.clone()) };
         match loads.0.load(&chosen.2, addrs, &asked_name(hello).unwrap_or_default()) {
             Some(Ok(tls)) => return Ok((chosen.0.clone(), chosen.1, tls, None)),
-            Some(Err(e)) => crate::http::log_connection(&loads.1, "error", &format!("{e} while handling frames"), (addrs.0, number), listen),
+            Some(Err(crate::tls::Unloaded::File(e))) => crate::http::log_connection(&loads.1, "error", &format!("{e} while handling frames"), (addrs.0, number), listen),
+            Some(Err(crate::tls::Unloaded::OtherKey(e))) => {
+                crate::http::log_connection(&loads.1, "error", &format!("{e} while handling frames"), (addrs.0, number), listen);
+                crate::http::log_connection(&loads.1, "info", "SSL_do_handshake() failed while SSL handshaking", (addrs.0, number), listen);
+            }
             None => {}
         }
         Err(quinn_proto::TransportError { code: quinn_proto::TransportErrorCode::crypto(0x50), frame: None, reason: "certificate not loaded".into() })
