@@ -96,6 +96,7 @@ struct Module {
     path: PathBuf,
     ctx: Pkcs11,
     pid: u32,
+    engine_logins: Vec<(Slot, Option<AuthPin>)>,
 }
 
 fn modules() -> &'static Mutex<Vec<Module>> {
@@ -127,8 +128,22 @@ pub fn open_module(path: &Path) -> Result<Pkcs11, String> {
     }
     let ctx = Pkcs11::new(path).map_err(|e| format!("cannot load PKCS#11 module \"{}\": {e}", path.display()))?;
     initialize(&ctx).map_err(failed)?;
-    list.push(Module { path: path.to_path_buf(), ctx: ctx.clone(), pid });
+    list.push(Module { path: path.to_path_buf(), ctx: ctx.clone(), pid, engine_logins: Vec::new() });
     Ok(ctx)
+}
+
+fn engine_login(path: &Path, slot: Slot) -> Option<Option<AuthPin>> {
+    let list = modules().lock().unwrap_or_else(|e| e.into_inner());
+    let module = list.iter().find(|m| m.path == path)?;
+    module.engine_logins.iter().find(|(s, _)| *s == slot).map(|(_, pin)| pin.clone())
+}
+
+fn keep_engine_login(path: &Path, slot: Slot, pin: Option<AuthPin>) {
+    let mut list = modules().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(module) = list.iter_mut().find(|m| m.path == path) {
+        module.engine_logins.retain(|(s, _)| *s != slot);
+        module.engine_logins.push((slot, pin));
+    }
 }
 
 pub fn list_tokens(ctx: &Pkcs11) -> Result<Vec<(Slot, TokenDesc)>, String> {
@@ -921,7 +936,8 @@ impl Token {
     }
 }
 
-fn engine_try(ctx: &Pkcs11, tokens: &[(Slot, TokenDesc)], slots: &[usize], e: &EngineId, pin: Option<&str>, login: bool, failed: &mut Option<RvError>) -> Option<Arc<dyn rustls::sign::SigningKey>> {
+fn engine_try(module: &Path, tokens: &[(Slot, TokenDesc)], slots: &[usize], e: &EngineId, pin: Option<&str>, login: bool, failed: &mut Option<RvError>) -> Option<Arc<dyn rustls::sign::SigningKey>> {
+    let ctx = open_module(module).ok()?;
     for &i in slots {
         let (slot, desc) = &tokens[i];
         let mut token = Token {
@@ -942,6 +958,12 @@ fn engine_try(ctx: &Pkcs11, tokens: &[(Slot, TokenDesc)], slots: &[usize], e: &E
                 continue;
             }
         };
+        if token.login_required {
+            keep_engine_login(module, *slot, token.pin.clone());
+        } else if let Some(pin) = engine_login(module, *slot) {
+            token.login_required = true;
+            token.pin = pin;
+        }
         let Ok(key) = Pkcs11Key::new(Arc::new(Mutex::new(token)), &key) else { continue };
         return Some(Arc::new(key));
     }
@@ -954,17 +976,18 @@ pub fn engine_key(key: &str) -> Result<Arc<dyn rustls::sign::SigningKey>, String
     let loaded = crate::openssl_conf::load();
     let conf = loaded.engine.clone().unwrap_or_default();
     let module = conf.module(loaded.module_env[0].clone());
+    let module = Path::new(&module);
     let pin = e.pin.as_ref().filter(|p| p.first().is_some_and(|c| *c != 0)).map(|p| String::from_utf8_lossy(p).into_owned()).or(conf.pin.clone());
-    let ctx = open_module(Path::new(&module)).map_err(|_| ENGINE_LOAD.to_string())?;
+    let ctx = open_module(module).map_err(|_| ENGINE_LOAD.to_string())?;
     let tokens = list_tokens(&ctx).map_err(|_| ENGINE_LOAD.to_string())?;
     let descs: Vec<TokenDesc> = tokens.iter().map(|(_, d)| d.clone()).collect();
     let matched = engine_slots(&descs, &e);
     let mut failed = None;
-    if let Some(key) = engine_try(&ctx, &tokens, &matched, &e, None, false, &mut failed) {
+    if let Some(key) = engine_try(module, &tokens, &matched, &e, None, false, &mut failed) {
         return Ok(key);
     }
     let (slots, login) = engine_login_slots(&descs, &matched);
-    engine_try(&ctx, &tokens, &slots, &e, pin.as_deref(), login, &mut failed).ok_or_else(|| engine_load_failed(&failed.map_or_else(|| ENGINE_NOT_FOUND.to_string(), ckr_error)))
+    engine_try(module, &tokens, &slots, &e, pin.as_deref(), login, &mut failed).ok_or_else(|| engine_load_failed(&failed.map_or_else(|| ENGINE_NOT_FOUND.to_string(), ckr_error)))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
