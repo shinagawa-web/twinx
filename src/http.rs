@@ -5422,6 +5422,7 @@ fn error_log(level: &Level, r: &Request, msg: &str) {
 
 fn uninitialized_warn(r: &Request, server: &Server, level: &Level) {
     r.shared.tables.set(Some(&server.tables));
+    r.shared.errors.set((level.secure_link.is_some() || server.tables.names.files_used()).then_some(&level.error_log));
     if !server.tables.set.is_empty() { r.shared.uninitialized.set(level.uninitialized_variable_warn.then_some(&level.error_log)); }
 }
 
