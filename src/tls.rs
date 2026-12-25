@@ -559,7 +559,7 @@ pub struct ServerTls {
     trusted: Vec<CertificateDer<'static>>,
     crls: Option<Arc<[Crl]>>,
     depth: usize,
-    named: Option<Named>,
+    named: Option<Arc<Named>>,
     no_version: bool,
     ocsp: Option<crate::ocsp::Ocsp>,
     #[allow(dead_code)]
@@ -854,7 +854,7 @@ pub struct Options {
 }
 
 #[derive(Debug)]
-struct Named {
+pub struct Named {
     files: Vec<(crate::vars::Template, crate::vars::Template)>,
     passwords: Option<PathBuf>,
     cache: Option<Arc<CertCache>>,
@@ -941,7 +941,7 @@ pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Path>), named: Opt
     }
     let template = |names: &crate::vars::Names, p: &Path| crate::vars::Template::parse_named(names, &p.to_string_lossy());
     let templates = |names: &crate::vars::Names| files.iter().map(|(c, k)| Ok((template(names, c)?, template(names, k)?))).collect::<Result<Vec<_>, String>>();
-    let named = named.map(|(cache, prefix, names)| Named { files: templates(names).unwrap_or_default(), passwords: passwords.map(Path::to_path_buf), cache, prefix: prefix.to_path_buf() });
+    let named = named.map(|(cache, prefix, names)| Arc::new(Named { files: templates(names).unwrap_or_default(), passwords: passwords.map(Path::to_path_buf), cache, prefix: prefix.to_path_buf() }));
     let trusted = trust.iter().map(|p| trusted(p)).collect::<Result<Vec<_>, _>>()?.concat();
     let ciphers = options.ciphers.as_deref().map(|list| crate::tls_names::server_ciphers(list, options.protocols)).transpose()?;
     let curves = crate::tls_names::curves(options.curves.as_deref().unwrap_or("auto"))?;
@@ -997,8 +997,7 @@ impl ServerTls {
         self
     }
 
-    pub fn quic(&self, alpn: Vec<Vec<u8>>) -> Option<ServerConfig> {
-        if self.named.is_some() { return None }
+    pub fn quic(&self, alpn: Vec<Vec<u8>>) -> ServerConfig {
         let mut config = (*self.config).clone();
         config.alpn_protocols = alpn;
         config.max_fragment_size = None;
@@ -1006,7 +1005,7 @@ impl ServerTls {
             config.max_early_data_size = u32::MAX;
         }
         noting(&mut config);
-        Some(config)
+        config
     }
 
     pub fn with_files(&self, files: &[(PathBuf, PathBuf)]) -> Option<Result<Arc<ServerConfig>, String>> {
@@ -1025,20 +1024,29 @@ impl ServerTls {
         Some(Ok(Arc::new(config)))
     }
 
-    fn for_connection(&self, (peer, local): (SocketAddr, SocketAddr), name: &str) -> Option<Result<Arc<ServerConfig>, String>> {
-        let Some(n) = self.named.as_ref().filter(|_| !self.no_version) else { return Some(Ok(self.config.clone())) };
+    pub fn named(&self) -> Option<&Arc<Named>> {
+        self.named.as_ref().filter(|_| !self.no_version)
+    }
+
+    fn for_connection(&self, addrs: (SocketAddr, SocketAddr), name: &str) -> Option<Result<Arc<ServerConfig>, String>> {
+        self.named().map_or_else(|| Some(Ok(self.config.clone())), |n| n.load(&self.config, addrs, name))
+    }
+}
+
+impl Named {
+    pub fn load(&self, base: &Arc<ServerConfig>, (peer, local): (SocketAddr, SocketAddr), name: &str) -> Option<Result<Arc<ServerConfig>, String>> {
         let r = crate::vars::Request::connection(peer, local, Some(Arc::new(Session { server_name: name.to_string(), ..Session::default() })));
         let sent = crate::vars::Sent::default();
         let mut keys = Vec::new();
-        for (cert, key) in &n.files {
-            let (cert, key) = (certificate_path(&n.prefix, &cert.render(&r, &sent)), key_path(&n.prefix, &key.render(&r, &sent)));
-            match cached((&cert, &key, n.passwords.as_deref()), n.cache.as_deref(), &certified) {
+        for (cert, key) in &self.files {
+            let (cert, key) = (certificate_path(&self.prefix, &cert.render(&r, &sent)), key_path(&self.prefix, &key.render(&r, &sent)));
+            match cached((&cert, &key, self.passwords.as_deref()), self.cache.as_deref(), &certified) {
                 Ok(Ok(k)) => keys.push(k),
                 Ok(Err(_)) => return None,
                 Err(e) => return Some(Err(e)),
             }
         }
-        let mut config = (*self.config).clone();
+        let mut config = (**base).clone();
         config.cert_resolver = Arc::new(Fixed::new(keys));
         Some(Ok(Arc::new(config)))
     }

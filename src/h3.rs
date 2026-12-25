@@ -139,11 +139,11 @@ pub fn serve(config: &Arc<Config>, worker: usize) {
 
 fn endpoint(config: &Arc<Config>, socket: UdpSocket, addr: SocketAddr) -> Option<quinn::Endpoint> {
     let default_server = crate::http::default_server(config, addr);
-    let tls_of = |s: &crate::conf::Server| s.tls.as_ref()?.quic(alpn(&s.level));
+    let tls_of = |s: &crate::conf::Server| s.tls.as_ref().map(|t| (t.quic(alpn(&s.level)), t.named().map(|n| Arc::new(Loads(n.clone(), s.level.error_log.clone())))));
     let tls = tls_of(default_server).or_else(|| config.servers.iter().filter(|s| s.sockets.contains(&(addr, true))).find_map(tls_of))?;
-    let quic = |tls: rustls::ServerConfig| {
+    let quic = |(tls, loads): (rustls::ServerConfig, Option<Arc<Loads>>)| {
         let tls = Arc::new(tls);
-        Some((Arc::new(quinn::crypto::rustls::QuicServerConfig::try_from(tls.clone()).ok()?), tls.max_early_data_size > 0, tls))
+        Some((Arc::new(quinn::crypto::rustls::QuicServerConfig::try_from(tls.clone()).ok()?), tls.max_early_data_size > 0, tls, loads))
     };
     let default = quic(tls)?;
     let choice = |s: &crate::conf::Server| Choice { names: s.names.clone(), reject: s.level.ssl_reject_handshake, quic: tls_of(s).and_then(quic) };
@@ -523,7 +523,9 @@ const MAX_UNI_STREAMS: u32 = 3;
 
 const HQ: &[u8] = b"hq-interop";
 
-type Quic = (Arc<quinn::crypto::rustls::QuicServerConfig>, bool, Arc<rustls::ServerConfig>);
+type Quic = (Arc<quinn::crypto::rustls::QuicServerConfig>, bool, Arc<rustls::ServerConfig>, Option<Arc<Loads>>);
+
+struct Loads(Arc<crate::tls::Named>, Vec<(Arc<crate::log::Log>, usize)>);
 
 struct Choice { names: Vec<crate::conf::ServerName>, reject: bool, quic: Option<Quic> }
 
@@ -539,10 +541,18 @@ struct Crypto {
     id_limit: u64,
 }
 
+type Client = ((SocketAddr, SocketAddr), SocketAddr, u64);
+
+thread_local! { static ACCEPTING: Cell<Option<Client>> = const { Cell::new(None) } }
+
+fn asked_name(hello: &[u8]) -> Option<String> {
+    crate::tls::hello_name(hello).map(|n| n.strip_suffix('.').unwrap_or(&n).to_ascii_lowercase())
+}
+
 impl Crypto {
     fn chosen(&self, hello: &[u8]) -> Result<&Quic, quinn_proto::TransportError> {
         let Some(fallback) = &self.fallback else { return Ok(&self.default) };
-        let name = crate::tls::hello_name(hello).map(|n| n.strip_suffix('.').unwrap_or(&n).to_ascii_lowercase());
+        let name = asked_name(hello);
         let found = self.by_name.search(|i| &self.servers[i].names, name.as_deref(), &Default::default());
         let found = found.map_err(|failed| quinn_proto::TransportError { code: quinn_proto::TransportErrorCode::crypto(0x50), frame: None, reason: failed.0 })?;
         let server = found.map_or(fallback, |(i, _, _)| &self.servers[i]);
@@ -550,6 +560,16 @@ impl Crypto {
             return Err(quinn_proto::TransportError { code: quinn_proto::TransportErrorCode::crypto(0x70), frame: None, reason: "unrecognized name".into() });
         }
         Ok(server.quic.as_ref().unwrap_or(&self.default))
+    }
+
+    fn loaded(&self, chosen: &Quic, hello: &[u8], client: Option<Client>) -> Result<Quic, quinn_proto::TransportError> {
+        let Some((loads, (addrs, listen, number))) = chosen.3.as_ref().zip(client) else { return Ok(chosen.clone()) };
+        match loads.0.load(&chosen.2, addrs, &asked_name(hello).unwrap_or_default()) {
+            Some(Ok(tls)) => return Ok((chosen.0.clone(), chosen.1, tls, None)),
+            Some(Err(e)) => crate::http::log_connection(&loads.1, "error", &format!("{e} while handling frames"), (addrs.0, number), listen),
+            None => {}
+        }
+        Err(quinn_proto::TransportError { code: quinn_proto::TransportErrorCode::crypto(0x50), frame: None, reason: "certificate not loaded".into() })
     }
 }
 
@@ -564,13 +584,13 @@ impl quinn::crypto::ServerConfig for Crypto {
 
     fn start_session(self: Arc<Self>, version: u32, params: &quinn_proto::transport_parameters::TransportParameters) -> Box<dyn quinn::crypto::Session> {
         let inner = session(&self.default, version, params, self.id_limit);
-        Box::new(Tracked { inner, reused: false, early_data: self.default.1, hello: Some((self.clone(), version, *params, Vec::new())), cipher: None, ciphers: Vec::new() })
+        Box::new(Tracked { inner, reused: false, early_data: self.default.1, hello: Some((self.clone(), version, *params, Vec::new(), ACCEPTING.take())), cipher: None, ciphers: Vec::new() })
     }
 }
 
 struct Handshake { server_name: Option<String>, reused: bool, early: bool, cipher: String, ciphers: String, alpn: Vec<u8> }
 
-type Hello = (Arc<Crypto>, u32, quinn_proto::transport_parameters::TransportParameters, Vec<u8>);
+type Hello = (Arc<Crypto>, u32, quinn_proto::transport_parameters::TransportParameters, Vec<u8>, Option<Client>);
 
 struct Tracked { inner: Box<dyn quinn::crypto::Session>, reused: bool, early_data: bool, hello: Option<Hello>, cipher: Option<u16>, ciphers: Vec<u16> }
 
@@ -603,14 +623,14 @@ impl quinn::crypto::Session for Tracked {
     }
 
     fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, quinn_proto::TransportError> {
-        if let Some((_, _, _, hello)) = &mut self.hello {
+        if let Some((_, _, _, hello, _)) = &mut self.hello {
             hello.extend_from_slice(buf);
             let length = hello.get(1..4).map(|l| usize::from(l[0]) << 16 | usize::from(l[1]) << 8 | usize::from(l[2]));
             if length.is_none_or(|l| hello.len() < 4 + l) { return Ok(false) }
-            let Some((crypto, version, params, hello)) = self.hello.take() else { return Ok(false) };
+            let Some((crypto, version, params, hello, client)) = self.hello.take() else { return Ok(false) };
             self.ciphers = crate::tls::hello_ciphers(&hello).unwrap_or_default();
-            let chosen = crypto.chosen(&hello)?;
-            if !Arc::ptr_eq(&chosen.0, &crypto.default.0) { self.inner = session(chosen, version, &params, crypto.id_limit); }
+            let chosen = crypto.loaded(crypto.chosen(&hello)?, &hello, client)?;
+            if !Arc::ptr_eq(&chosen.2, &crypto.default.2) { self.inner = session(&chosen, version, &params, crypto.id_limit); }
             self.early_data = chosen.1;
             return self.read_handshake(&hello);
         }
@@ -739,7 +759,10 @@ impl<F: Future> Active<F> {
 async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: SocketAddr, (seat, _busy): (crate::http::Seat, Busy)) {
     let seat = Rc::new(seat);
     seat.idle(true);
+    let local_of = |ip: Option<std::net::IpAddr>| ip.filter(|_| listen.ip().is_unspecified()).map_or(listen, |ip| SocketAddr::new(ip, listen.port()));
+    let number = crate::shm::connection_number();
     let handshake = async {
+        ACCEPTING.set(Some(((incoming.remote_address(), local_of(incoming.local_ip())), listen, number)));
         let mut connecting = incoming.accept().ok()?;
         let data = connecting.handshake_data().await.ok()?.downcast::<Handshake>().ok()?;
         let handshaking = Rc::new(Cell::new(false));
@@ -765,11 +788,10 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
     };
     let Some((data, handshaking, conn)) = shaken else { return };
     let peer = conn.remote_address();
-    let local = conn.local_ip().filter(|_| listen.ip().is_unspecified()).map_or(listen, |ip| SocketAddr::new(ip, listen.port()));
+    let local = local_of(conn.local_ip());
     let mut session = crate::tls::Session { protocol: "TLSv1.3".into(), server_name: data.server_name.clone().unwrap_or_default(), reused: data.reused, alpn: crate::vars::text(&data.alpn), cipher: data.cipher.clone(), ciphers: data.ciphers.clone(), ..crate::tls::Session::default() };
     let chain = conn.peer_identity().and_then(|p| p.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>().ok()).map(|c| *c).unwrap_or_default();
     let server = crate::http::server(&config, listen, data.server_name.as_deref(), &Default::default()).0;
-    let number = crate::shm::connection_number();
     let owner = if server.tls.is_some() { server } else { crate::http::default_server(&config, listen) };
     if let Some(tls) = &owner.tls {
         if crate::tls::peer(&mut session, chain, tls, owner.level.resolver.as_ref().map(|r| (r, owner.level.resolver_timeout)), (&server.level.error_log, number)).await.is_none() { return }
@@ -2051,7 +2073,7 @@ mod tests {
 
     fn quic_of(tls: rustls::ServerConfig, early: bool) -> Quic {
         let tls = Arc::new(tls);
-        (Arc::new(quinn::crypto::rustls::QuicServerConfig::try_from(tls.clone()).unwrap()), early, tls)
+        (Arc::new(quinn::crypto::rustls::QuicServerConfig::try_from(tls.clone()).unwrap()), early, tls, None)
     }
 
     fn over_quic<F: std::future::Future<Output = ()>>(config: Arc<Config>, user: impl FnOnce(Connection) -> F) {
