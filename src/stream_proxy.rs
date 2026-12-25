@@ -1331,7 +1331,7 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
         if session.udp {
             let socket = match bind {
                 None => None,
-                Some((a, transparent)) => match crate::conf::local_addr(&a).and_then(|local| crate::http::bound_as(socket2::Type::DGRAM, &addr, (local, transparent))) {
+                Some((a, transparent)) => match crate::conf::local_addr(&a).filter(|_| crate::unix::path(&addr).is_none()).and_then(|local| crate::http::bound_as(socket2::Type::DGRAM, &addr, (local, transparent))) {
                     Some(socket) => Some(socket),
                     None => { session.error(&server.error_log, ERROR, &format!("bind({a}) failed while connecting to upstream"), true); return None }
                 },
@@ -1349,7 +1349,7 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
                 Ok(s) => {
                     session.upstream.borrow_mut().connect = Some(started.elapsed());
                     session.info(&server.error_log, || {
-                        let local = s.local_addr().map(|a| a.to_string()).unwrap_or_default();
+                        let local = if crate::unix::is(&addr) { "unix:".into() } else { s.local_addr().map(|a| a.to_string()).unwrap_or_default() };
                         format!("udp proxy {local} connected to {}", crate::unix::show(&addr))
                     }, true);
                     return Some((Up::Udp(s, seat), started))
@@ -1398,9 +1398,10 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
 }
 
 fn udp_to(addr: SocketAddr, bound: Option<socket2::Socket>) -> std::io::Result<tokio::net::UdpSocket> {
-    let socket = bound.map_or_else(|| socket2::Socket::new(socket2::Domain::for_address(addr), socket2::Type::DGRAM, None), Ok)?;
+    let to = crate::unix::path(&addr).map_or_else(|| Ok(addr.into()), socket2::SockAddr::unix)?;
+    let socket = bound.map_or_else(|| socket2::Socket::new(to.domain(), socket2::Type::DGRAM, None), Ok)?;
     socket.set_nonblocking(true)?;
-    socket.connect(&addr.into())?;
+    socket.connect(&to)?;
     tokio::net::UdpSocket::from_std(socket.into())
 }
 
@@ -1423,11 +1424,11 @@ impl Datagrams {
         crate::stream_udp::send(&self.socket, data, peer, self.source).await
     }
 
-    async fn pass(&self, up: &tokio::net::UdpSocket, data: &[u8], buffer: usize) -> bool {
+    async fn pass(&self, up: &tokio::net::UdpSocket, data: &[u8], (buffer, timeout): (usize, Duration)) -> bool {
         match socket2::SockRef::from(up).send(data) {
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 self.inbox.hold(Some(buffer.saturating_sub(data.len())));
-                let sent = up.send(data).await.is_ok();
+                let sent = matches!(tokio::time::timeout(timeout, up.send(data)).await, Ok(Ok(_)));
                 self.inbox.hold(None);
                 sent
             }
@@ -1532,7 +1533,7 @@ async fn udp_session(server: &Server, session: &Session<'_>, mut d: Datagrams) {
     let mut first = if server.proxy_protocol { crate::proxy_protocol::header(session.remote, session.local) } else { Vec::new() };
     let buffer = server.buffer + first.len();
     first.extend_from_slice(&d.first);
-    if d.pass(&up, &first, buffer).await { t.upstream_sent.set(first.len() as u64) }
+    if d.pass(&up, &first, (buffer, server.timeout)).await { t.upstream_sent.set(first.len() as u64) }
     let (client, to) = (d.socket.clone(), (session.peer, d.source));
     let rate = |pieces: &[Piece]| crate::conf::size(&String::from_utf8_lossy(&session.eval(pieces, &now))).unwrap_or(0);
     let mut download = Pace::new(rate(&server.download_rate));
@@ -1543,7 +1544,7 @@ async fn udp_session(server: &Server, session: &Session<'_>, mut d: Datagrams) {
         while let Some(data) = d.inbox.take() {
             requests += 1;
             t.received.set(t.received.get() + data.len() as u64);
-            if d.pass(&up, &data, server.buffer).await { t.upstream_sent.set(t.upstream_sent.get() + data.len() as u64) }
+            if d.pass(&up, &data, (server.buffer, server.timeout)).await { t.upstream_sent.set(t.upstream_sent.get() + data.len() as u64) }
         }
         if server.requests > 0 && requests >= server.requests { d.detach() }
         let answered = |responses: usize| server.responses.is_none_or(|n| responses >= n.saturating_mul(requests));
