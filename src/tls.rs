@@ -1700,7 +1700,7 @@ fn verify_chain<'a>(end: &'a [u8], sent: &'a [CertificateDer], trusted: &'a [Cer
         if chain.get(i + 1).is_some_and(|issuer| !signs(issuer)) { errors.push(usage) }
         if !c.validity().is_valid() { errors.push(if c.validity().not_before > ASN1Time::now() { "certificate is not yet valid" } else { "certificate has expired" }) }
     }
-    if let Some(e) = crate::name_constraints::check(&chain).last().filter(|_| last || errors.is_empty()) { return Err(e) }
+    if let Some(e) = crate::name_constraints::check(&chain).last() { return Err(e) }
     match if last || errors.contains(&usage) || errors.contains(&unhandled) { errors.last() } else { errors.first() } { Some(e) => Err(e), None => Ok(chain) }
 }
 

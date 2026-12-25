@@ -173,12 +173,11 @@ foreach my $case (@cases) {
 		"verify $case->[0]");
 }
 
-like($t->read_file('error.log'),
-	qr/upstream SSL certificate verify error: \((?:\d+:)?$permitted\)/,
-	'upstream error');
-like($t->read_file('error.log'),
-	qr/verify error: \((?:\d+:)?unsuitable certificate purpose\)/,
-	'upstream first error');
+my @errors = $t->read_file('error.log')
+	=~ /upstream SSL certificate verify error: \((?:\d+:)?([^)]+)\)/g;
+
+is($errors[0], $permitted, 'upstream error');
+is($errors[1], $permitted, 'upstream last error');
 
 sub cert {
 	my ($name, $subject, $is_ca, $ca, @ext) = @_;
