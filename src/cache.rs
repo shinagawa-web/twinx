@@ -279,7 +279,7 @@ fn aimed<'k>(At(key, at, md5): At<'k>, vary: &[String], variant: &str) -> (&'k s
 
 fn digest(key: &str) -> [u8; 16] {
     use md5::Digest;
-    md5::Md5::digest(key.as_bytes()).into()
+    md5::Md5::digest(crate::vars::raw(key)).into()
 }
 
 impl Keys {

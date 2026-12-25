@@ -12,7 +12,7 @@ pub enum Socket {
 
 impl Socket {
     pub fn unix(arg: &str) -> Option<Socket> {
-        unix_path(arg).map(|path| Socket::Unix(Path::new(path).into()))
+        unix_path(arg).map(|path| Socket::Unix(crate::try_files::os_path(path).into()))
     }
 }
 

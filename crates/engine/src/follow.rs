@@ -370,7 +370,7 @@ fn indexed<K: Kind>(level: &LevelOf<K>, env: &impl Env, valid: bool) -> Option<I
     let (method, uri) = (text(&method), env.uri());
     let ends = crate::index::ends_static(level, &method, &uri);
     let known = |t: &Template| crate::script::render(t, env).known().map(str::to_string);
-    let evaluated = |base: &std::path::Path, vars: &Option<Template>| vars.as_ref().map_or_else(|| Some(base.display().to_string()), |t| known(t).map(|v| crate::try_files::full(base, t, v)));
+    let evaluated = |base: &std::path::Path, vars: &Option<Template>| vars.as_ref().map_or_else(|| Some(crate::try_files::path_text(base)), |t| known(t).map(|v| crate::try_files::full(base, t, v)));
     let path = match (&level.alias, level.alias_len) {
         (Some(alias), Some(n)) => evaluated(alias, &level.alias_vars).map(|dir| format!("{dir}{}", uri.get(n..).unwrap_or_default())),
         (Some(alias), None) => evaluated(alias, &level.alias_vars),
@@ -411,7 +411,7 @@ fn tried<K: Kind>(level: &LevelOf<K>, env: &mut impl Env, going: &mut Going, sai
     for (t, wants_dir) in &tf.files {
         let (opened, _) = name(t, level, env, &mut read);
         let dir = crate::try_files::dir(level, |t| crate::script::render(t, env).text);
-        let path = format!("{}{opened}", dir.display());
+        let path = format!("{}{opened}", crate::try_files::path_text(&dir));
         if env.tested(&path, 'e') == Some(true) && env.tested(&path, 'd') == Some(*wants_dir) {
             let uri = match (&level.alias, level.alias_len) {
                 (Some(_), Some(n)) => format!("{}{opened}", env.uri().get(..n).unwrap_or_default()),

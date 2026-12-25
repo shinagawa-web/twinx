@@ -24,12 +24,12 @@ impl Search<'_> {
         let files = self.host.files();
         let (path, message) = match (d.name.as_str(), &d.args[..]) {
             ("xslt_stylesheet", [file, ..]) => {
-                let path = files.nginx_prefix().unwrap_or(self.prefix).join(file);
+                let path = files.nginx_prefix().unwrap_or(self.prefix).join(crate::try_files::os_path(file));
                 let message = format!("xsltParseStylesheetFile(\"{}\") failed", path.display());
                 (path, message)
             }
             ("xml_entities", [_]) if block[..i].iter().any(|b| b.name == d.name) => return Some(format!("\"xml_entities\" directive is duplicate in {}", d.at)),
-            ("xml_entities", [file]) if !file.contains("://") => (PathBuf::from(file), "xmlParseDTD() failed".to_string()),
+            ("xml_entities", [file]) if !file.contains("://") => (crate::try_files::os_path(file), "xmlParseDTD() failed".to_string()),
             _ => return None,
         };
         match files.bytes(&path, None) {

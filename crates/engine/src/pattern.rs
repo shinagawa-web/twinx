@@ -118,9 +118,15 @@ impl Regex {
     }
 }
 
+fn new_bytes(p: &str) -> Result<BytesRegex, regex::Error> {
+    if crate::vars::plain(p.as_bytes()) { return regex::bytes::Regex::new(p).map(plain_bytes) }
+    let p = String::from_utf8(bytes(p)).map_err(|e| regex::Error::Syntax(e.to_string()))?;
+    regex::bytes::Regex::new(&p).map(plain_bytes)
+}
+
 impl BytesRegex {
     pub fn as_written(p: &str) -> Result<BytesRegex, String> {
-        choose(regex::bytes::Regex::new(p).map(plain_bytes), p, false, BytesRegex::Back)
+        choose(new_bytes(p), p, false, BytesRegex::Back)
     }
 
     pub fn names(&self) -> impl Iterator<Item = Option<&str>> {
@@ -186,7 +192,7 @@ pub fn bytes_regex(p: &str, caseless: bool) -> Result<BytesRegex, String> {
         }
         out.push(c);
     }
-    choose(regex::bytes::Regex::new(&format!("(?{}-u){out}", if caseless { "i" } else { "" })).map(plain_bytes), written, caseless, BytesRegex::Back)
+    choose(new_bytes(&format!("(?{}-u){out}", if caseless { "i" } else { "" })), written, caseless, BytesRegex::Back)
 }
 
 #[cfg(test)]

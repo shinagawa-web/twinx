@@ -196,7 +196,7 @@ fn unescape(raw: &[u8]) -> String {
         out.push(if escaped { match raw[i] { b't' => b'\t', b'r' => b'\r', b'n' => b'\n', c => c } } else { raw[i] });
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    crate::vars::text(&out)
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -487,7 +487,7 @@ impl Notes {
 
 #[allow(clippy::too_many_arguments)]
 fn include(name: &str, depth: usize, geo: bool, dir: &Path, at: &str, source: &impl Files, line_of: LineOf, out: &mut Vec<Directive>, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<(), String> {
-    let path = dir.join(name);
+    let path = dir.join(crate::try_files::os_path(name));
     let pattern = path.to_string_lossy().contains(['*', '?', '[']) && !(geo && crate::nginx_version::before("1.29"));
     let one_geo_file = geo && !pattern;
     if one_geo_file {
@@ -574,7 +574,7 @@ fn geo_base_entries(base: &[u8], ptr: usize, at: &str, out: &mut Vec<Directive>)
     let short = |from: usize| Some(u16::from_ne_bytes(bytes(from, 2)?.try_into().ok()?));
     let int = |from: usize| Some(u32::from_ne_bytes(bytes(from, 4)?.try_into().ok()?) as usize);
     let word = |from: usize| if ptr == 4 { int(from) } else { usize::try_from(u64::from_ne_bytes(bytes(from, 8)?.try_into().ok()?)).ok() };
-    let value = |from: usize| Some(String::from_utf8_lossy(bytes(word(from.checked_add(ptr)?)?, int(from)? & 0x0fff_ffff)?).into_owned());
+    let value = |from: usize| Some(crate::vars::text(bytes(word(from.checked_add(ptr)?)?, int(from)? & 0x0fff_ffff)?));
     let mut table = 16;
     while let Some(data) = word(table + ptr).filter(|&data| data != 0) {
         let Some(len) = int(table).filter(|_| data < base.len()) else { return };

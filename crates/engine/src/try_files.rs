@@ -18,7 +18,9 @@ pub fn dir<K: Kind>(level: &LevelOf<K>, render: impl Fn(&Template) -> String) ->
 
 pub fn under(base: &Path, rest: &str) -> PathBuf {
     let Some(base) = base.to_str().filter(|base| [base, rest].iter().all(|part| crate::vars::plain(part.as_bytes()))) else {
-        return os_path(&format!("{}{rest}", base.display()))
+        let mut path = base.as_os_str().to_owned();
+        path.push(os_path(rest));
+        return path.into()
     };
     let mut path = String::with_capacity(base.len() + rest.len());
     path.push_str(base);
@@ -28,9 +30,13 @@ pub fn under(base: &Path, rest: &str) -> PathBuf {
 
 pub fn full(prefix: &Path, t: &Template, value: String) -> String {
     if value.starts_with('/') || !matches!(t.0.first(), Some(Part::Var(_))) { return value }
-    let prefix = prefix.display().to_string();
+    let prefix = path_text(prefix);
     let slash = if prefix.is_empty() || prefix.ends_with('/') { "" } else { "/" };
     format!("{prefix}{slash}{value}")
+}
+
+pub fn path_text(path: &Path) -> String {
+    crate::vars::text(path.as_os_str().as_encoded_bytes())
 }
 
 #[cfg(unix)]
@@ -59,8 +65,9 @@ pub fn tried<K: Kind>(tf: &TryFiles, level: &LevelOf<K>, uri: &str, render: impl
 
 pub fn unaliased(name: &str, measured: usize, alias: Option<usize>, uri: &str) -> (String, String) {
     let whole = || (name.to_string(), name.to_string());
-    let (Some(n), mut buf) = (alias, crate::vars::bytes(name)) else { return whole() };
-    if !crate::vars::bytes(uri).get(..n).is_some_and(|p| buf.starts_with(p)) { return whole() }
+    let (Some(prefix), mut buf) = (alias.and_then(|n| uri.get(..n)).map(crate::vars::bytes), crate::vars::bytes(name)) else { return whole() };
+    if !buf.starts_with(&prefix) { return whole() }
+    let n = prefix.len();
     let len = if crate::nginx_version::since("1.31") { buf.len() } else { measured };
     let sent = buf.len() - n;
     buf.push(0);

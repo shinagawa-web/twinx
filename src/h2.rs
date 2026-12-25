@@ -262,7 +262,7 @@ pub struct AnsweredUp { pub(crate) length: usize, pub(crate) fields: crate::vars
 impl AnsweredUp {
     fn new(status: u16, block: &Block) -> AnsweredUp {
         let (mut length, mut fields) = (17, crate::vars::Head::with_room(block.bytes.len()));
-        let whole = std::str::from_utf8(&block.bytes).unwrap_or_default();
+        let whole = std::str::from_utf8(&block.bytes).ok().filter(|_| !twinx_engine::vars::odd(&block.bytes)).unwrap_or_default();
         let string = |from: usize, to: usize| whole.get(from..to).map_or_else(|| Cow::Owned(crate::vars::text(&block.bytes[from..to])), Cow::Borrowed);
         let mut start = 0;
         for &(name, end) in &block.ends {
@@ -484,7 +484,7 @@ impl Asked {
 
     fn new(mut head: Block, ended: bool) -> Asked {
         let named = head.fields().skip(1).all(|(name, _)| !name.is_empty());
-        let plain = std::str::from_utf8(&head.bytes).is_ok_and(|text| head.ends.iter().all(|e| text.is_char_boundary(e.0) && text.is_char_boundary(e.1)));
+        let plain = std::str::from_utf8(&head.bytes).is_ok_and(|text| head.ends.iter().all(|e| text.is_char_boundary(e.0) && text.is_char_boundary(e.1))) && !twinx_engine::vars::odd(&head.bytes);
         if !named || !plain {
             let line = head.fields().next().map_or(&[][..], |(line, _)| line);
             return Asked::Text(head_text(line, head.fields().skip(1)))
@@ -660,6 +660,7 @@ struct Open {
     body_timeout: Duration,
     heard: Option<Instant>,
     stalled: Option<Instant>,
+    expired: Option<Arc<std::sync::atomic::AtomicBool>>,
     held: std::rc::Rc<std::cell::RefCell<Vec<crate::limit::Held>>>,
 }
 
@@ -831,7 +832,10 @@ impl Connection {
         if let Some(sid) = header { frame(&mut self.out, RST_STREAM, 0, sid, &PROTOCOL_ERROR.to_be_bytes()); self.dropped = Some(sid); }
         let stalled = |s: &Open| s.stalled.zip(self.send_timeout).is_some_and(|(at, t)| at.elapsed() >= t);
         let late: Vec<u32> = self.streams.iter().filter(|(_, s)| s.body.is_some() && s.heard.is_some_and(|h| h.elapsed() >= s.body_timeout) || stalled(s)).map(|(&sid, _)| sid).collect();
-        late.into_iter().for_each(|sid| self.rst(sid, PROTOCOL_ERROR));
+        for sid in late {
+            if let Some(expired) = self.streams.get(&sid).and_then(|s| s.expired.as_ref()) { expired.store(true, std::sync::atomic::Ordering::Relaxed); }
+            self.rst(sid, PROTOCOL_ERROR);
+        }
     }
 
     fn rst(&mut self, sid: u32, code: u32) {
@@ -1165,7 +1169,8 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
             };
             let (tx, config, addrs, number) = (tx.clone(), config.clone(), addrs.clone(), s.exchange);
             let told = tx.clone();
-            let origin = Origin { connected: c.started, number: s.number, made, length: s.block, reading: Some(Box::new(move |r, timeout, chunk, at_once| { let _ = told.send((sid, number, Told::Reading(r, timeout, chunk, at_once))); Some(Box::new(move || { let _ = told.send((sid, number, Told::Widen)); }) as Box<dyn FnOnce()>) })), held: s.held.clone(), refuse: None, expired: None, received: None, fields: None };
+            if taker.is_some() { s.expired = Some(Arc::default()); }
+            let origin = Origin { connected: c.started, number: s.number, made, length: s.block, reading: Some(Box::new(move |r, timeout, chunk, at_once| { let _ = told.send((sid, number, Told::Reading(r, timeout, chunk, at_once))); Some(Box::new(move || { let _ = told.send((sid, number, Told::Widen)); }) as Box<dyn FnOnce()>) })), held: s.held.clone(), refuse: None, expired: s.expired.clone(), received: None, fields: None };
             let (taken, sent) = sending(0);
             s.taken = Some(taken);
             let taken = tx.clone();
@@ -2439,7 +2444,7 @@ mod tests {
 
     #[test]
     fn fields_are_text_each_for_itself() {
-        for fields in [&[(&b"a"[..], &b" b "[..]), (b"c", "\u{e9}".as_bytes())][..], &[(b"a\xc3", b"\xa9"), (b"b", b"c")], &[(b"a", b"\xff"), (b"b", "\u{e9}".as_bytes())], &[(b"a", b"")]] {
+        for fields in [&[(&b"a"[..], &b" b "[..]), (b"c", "\u{e9}".as_bytes())][..], &[(b"a\xc3", b"\xa9"), (b"b", b"c")], &[(b"a", b"\xff"), (b"b", "\u{e9}".as_bytes())], &[(b"a", b"")], &[(b"a", "\u{10FF2E}".as_bytes()), (b"b", b"c")]] {
             let mut block = Block::default();
             block.add(&[b":status"], &[b"200"]);
             for (n, v) in fields { block.add(&[n], &[v]); }
@@ -2448,6 +2453,20 @@ mod tests {
             let got = AnsweredUp::new(200, &block);
             assert_eq!(format!("{:?}", got.fields), format!("{want:?}"));
             assert_eq!(got.length, 17 + fields.iter().map(|(n, v)| n.len() + v.len() + 4).sum::<usize>());
+        }
+    }
+
+    #[test]
+    fn a_request_of_the_last_characters_is_read_from_its_bytes() {
+        for (value, handed) in [("\u{10FEFF}\u{e9}", true), ("\u{10FF0A}", false), ("a\u{10FFFF}", false)] {
+            let path = format!("/{value}");
+            for fields in [[(":path", path.as_str()), ("x", "a")], [(":path", "/"), ("x", value)]] {
+                let fields = [(":method", "GET"), (":scheme", "http"), (":authority", "a"), fields[0], fields[1]];
+                let asked = request(fields.iter().map(|(n, v)| (n.as_bytes(), v.as_bytes())), true, b"HTTP/2.0").unwrap().asked;
+                let text = match &asked { Asked::Fields(f) => f.text(), Asked::Text(t) => t.clone() };
+                assert_eq!(matches!(asked, Asked::Fields(_)), handed, "{fields:?}");
+                assert!(text.windows(value.len()).any(|w| w == value.as_bytes()), "{fields:?}");
+            }
         }
     }
 

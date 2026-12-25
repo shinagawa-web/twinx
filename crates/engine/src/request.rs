@@ -4,7 +4,7 @@ use std::cell::Cell;
 use crate::conf::LevelOf;
 use crate::conf::kind::Kind;
 use crate::nginx_version::{before, since};
-use crate::vars::text;
+use crate::vars::{as_text, raw, text};
 
 pub struct Head<'a> {
     pub method: &'a mut String,
@@ -98,7 +98,8 @@ fn split_lines<'a>(text: &'a str, ends: &'a [u16]) -> impl Iterator<Item = &'a s
 }
 
 fn parse_noted(to: Head<'_>, head: &[u8], ends: &[u16], merges_slashes: bool, h2: bool, mut flags: NameFlags, after_host: impl Fn(&str) -> NameFlags) -> Result<(), u16> {
-    let (text, ends) = std::str::from_utf8(head).map_or_else(|_| (Cow::Owned(text(head)), &[][..]), |text| (Cow::Borrowed(text), ends));
+    let text = as_text(head);
+    let ends = if matches!(text, Cow::Borrowed(_)) { ends } else { &[] };
     let mut lines = split_lines(&text, ends).map(|l| l.strip_suffix('\r').unwrap_or(l));
     let mut spare = SPARE.take();
     *to.line = copy(&mut spare, lines.next().unwrap_or_default());
@@ -331,10 +332,10 @@ pub fn http11(line: &str) -> bool {
 }
 
 pub fn decode(s: &str) -> Option<String> {
-    let (b, mut out, mut i) = (s.as_bytes(), Vec::with_capacity(s.len()), 0);
+    let (b, mut out, mut i) = (raw(s), Vec::with_capacity(s.len()), 0);
+    let hex = |c: u8| char::from(c).to_digit(16).map(|d| d as u8);
     while i < b.len() {
-        let hex = |h: &str| h.bytes().all(|c| c.is_ascii_hexdigit()).then(|| u8::from_str_radix(h, 16).ok()).flatten();
-        out.push(if b[i] == b'%' { i += 2; hex(s.get(i - 1..i + 1)?)? } else { b[i] });
+        out.push(if b[i] == b'%' { i += 2; hex(*b.get(i - 1)?)? << 4 | hex(*b.get(i)?)? } else { b[i] });
         i += 1;
     }
     Some(text(&out))

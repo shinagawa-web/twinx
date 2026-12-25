@@ -97,7 +97,7 @@ pub fn load_module(files: &dyn crate::config::Files, before: &[Directive], d: &D
     if before.iter().any(|b| ["events", "http", "mail", "stream"].contains(&b.name.as_str())) {
         return Err(format!("\"load_module\" directive is specified too late in {}", d.at));
     }
-    let load = Load { path: files.nginx_prefix().unwrap_or(prefix).join(&d.args[0]), at: d.at.clone() };
+    let load = Load { path: files.nginx_prefix().unwrap_or(prefix).join(crate::try_files::os_path(&d.args[0])), at: d.at.clone() };
     if analysis { journal.push(super::journal::Event::Load(super::journal::Phase::Directive, super::journal::Load::Module(load))) } else { load.run(files)?; }
     if before.iter().any(|b| b.name == "load_module" && file(&b.args[0]) == name) {
         return Err(format!("module \"{}\" is already loaded in {}", name.trim_end_matches(".so"), d.at));

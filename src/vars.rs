@@ -10,7 +10,7 @@ use std::time::Instant;
 use chrono::{DateTime, Local};
 
 use twinx_engine::pattern::{BytesCaptures, BytesRegex, Captures, Failed, Regex};
-pub use twinx_engine::vars::{bytes, decode_base64, plain, push_text, raw, text, Names, Part, Template, Var};
+pub use twinx_engine::vars::{as_text, bytes, decode_base64, plain, push_text, raw, text, Names, Part, Template, Var};
 #[cfg(test)]
 pub use twinx_engine::vars::{add_set, add_user, builtin_in, changeable, nginx_has};
 
@@ -236,7 +236,7 @@ impl Files {
 
     fn root(&self, r: &Request, s: &Sent) -> String {
         let (base, vars) = self.alias.as_ref().map_or((&self.root, &self.root_vars), |alias| (alias, &self.alias_vars));
-        vars.as_ref().map_or_else(|| base.display().to_string(), |t| twinx_engine::try_files::full(base, t, t.render(r, s)))
+        vars.as_ref().map_or_else(|| twinx_engine::try_files::path_text(base), |t| twinx_engine::try_files::full(base, t, t.render(r, s)))
     }
 
     pub fn below_root<'a>(&self, r: &'a Request) -> Option<&'a str> {
@@ -563,7 +563,7 @@ impl Request {
     }
 
     pub fn set_byte_captures(&self, re: &BytesRegex, caps: &BytesCaptures) {
-        let group = |i: usize| std::str::from_utf8(caps.get(i)).map_or_else(|_| Cow::Owned(text(caps.get(i))), Cow::Borrowed);
+        let group = |i: usize| as_text(caps.get(i));
         self.shared.vars.borrow_mut().capture(caps.count(), re.names(), group);
     }
 }
@@ -736,7 +736,7 @@ impl Evaluate for Var {
             Var::DocumentRoot => r.shared.files.borrow().as_ref()?.root(r, s),
             Var::FastcgiScriptName => r.shared.files.borrow().as_ref()?.fastcgi_split(r, |script, index, _| [script, index].concat()),
             Var::FastcgiPathInfo => r.shared.files.borrow().as_ref()?.fastcgi_split(r, |_, _, info| info.to_string()),
-            Var::RealpathRoot => std::fs::canonicalize(r.shared.files.borrow().as_ref()?.root(r, s)).ok()?.display().to_string(),
+            Var::RealpathRoot => twinx_engine::try_files::path_text(&std::fs::canonicalize(twinx_engine::try_files::os_path(&r.shared.files.borrow().as_ref()?.root(r, s))).ok()?),
             Var::RequestFilename => r.shared.files.borrow().as_ref()?.filename(r, s)?,
             Var::RequestId => r.shared.id.get_or_init(request_id).clone(),
             Var::InvalidReferer => {
@@ -783,8 +783,8 @@ impl Evaluate for Var {
             Var::ProxyPort => s.proxy_host.as_ref()?.rsplit_once(':').map_or("80", |(_, p)| p).to_string(),
             Var::ProxyAddXForwardedFor => joined(&r.headers, "x-forwarded-for", ", ").map_or_else(|| r.peer.get().ip().to_string(), |x| format!("{x}, {}", r.peer.get().ip())),
             Var::Args => args(r)?.to_string(),
-            Var::RequestBody => (!r.body.is_empty() && r.body_file.is_none()).then(|| String::from_utf8_lossy(&r.body).into_owned())?,
-            Var::RequestBodyFile => r.body_file.as_ref()?.display().to_string(),
+            Var::RequestBody => return (!r.body.is_empty() && r.body_file.is_none()).then(|| r.body.to_vec()),
+            Var::RequestBodyFile => twinx_engine::try_files::path_text(r.body_file.as_ref()?),
             Var::ContentLength => joined(&r.headers, "content-length", ", ").or_else(|| r.read_length().map(|n| n.to_string()))?,
             Var::Arg(name) => arg(r, name)?.to_string(),
             Var::Http(name) => joined(&r.headers, name, if name.eq_ignore_ascii_case("cookie") { "; " } else { ", " })?,
@@ -889,7 +889,7 @@ pub fn request_port(r: &Request) -> &str {
 }
 
 fn basic_user(r: &Request) -> Option<String> {
-    basic_credentials(r).map(|(user, _)| String::from_utf8_lossy(&user).into_owned())
+    basic_credentials(r).map(|(user, _)| text(&user))
 }
 
 pub fn basic_credentials(r: &Request) -> Option<(Vec<u8>, Vec<u8>)> {
@@ -931,7 +931,7 @@ impl Render for Template {
     fn log_line(&self, r: &Request, s: &Sent, escape: Escape, out: &mut Vec<u8>) {
         let now = Now::default();
         for part in &self.0 {
-            let var = match part { Part::Text(t) => { out.extend_from_slice(t.as_bytes()); continue } Part::Var(v) => v };
+            let var = match part { Part::Text(t) => { out.extend_from_slice(&raw(t)); continue } Part::Var(v) => v };
             if log(var, r, s, &now, escape, out) { continue }
             match (var.value(r, s, &now), escape) {
                 (None, Escape::Default) => out.push(b'-'),

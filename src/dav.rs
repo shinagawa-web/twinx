@@ -47,25 +47,25 @@ pub fn rename(from: &Path, to: &Path, path_access: u32, create: bool) -> Result<
     let mut tried = fs::rename(from, to);
     if let Err(e) = &tried {
         if e.raw_os_error() == Some(libc::ENOENT) && create {
-            create_full_path(to, dir_access(path_access)).map_err(|e| (format!("create full path \"{}\"", to.display()), e))?;
+            create_full_path(to, dir_access(path_access)).map_err(|e| (format!("create full path \"{}\"", twinx_engine::try_files::path_text(&to)), e))?;
             tried = fs::rename(from, to);
         }
     }
     match tried {
         Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
-            let meta = fs::metadata(from).map_err(|e| (format!("stat() \"{}\"", from.display()), e))?;
+            let meta = fs::metadata(from).map_err(|e| (format!("stat() \"{}\"", twinx_engine::try_files::path_text(&from)), e))?;
             copy_file(from, to, meta.mode() & 0o7777, mtime(&meta))?;
-            fs::remove_file(from).map_err(|e| (format!("unlink() \"{}\"", from.display()), e))
+            fs::remove_file(from).map_err(|e| (format!("unlink() \"{}\"", twinx_engine::try_files::path_text(&from)), e))
         }
-        Err(e) => Err((format!("rename() \"{}\" to \"{}\"", from.display(), to.display()), e)),
+        Err(e) => Err((format!("rename() \"{}\" to \"{}\"", twinx_engine::try_files::path_text(&from), twinx_engine::try_files::path_text(&to)), e)),
         Ok(()) => Ok(()),
     }
 }
 
 pub fn copy_file(from: &Path, to: &Path, mode: u32, time: i64) -> Result<(), (String, io::Error)> {
-    let mut src = fs::File::open(from).map_err(|e| (format!("open() \"{}\"", from.display()), e))?;
-    let mut dst = fs::File::options().write(true).create(true).truncate(true).mode(mode).open(to).map_err(|e| (format!("open() \"{}\"", to.display()), e))?;
-    io::copy(&mut src, &mut dst).map_err(|e| (format!("write() \"{}\"", to.display()), e))?;
+    let mut src = fs::File::open(from).map_err(|e| (format!("open() \"{}\"", twinx_engine::try_files::path_text(&from)), e))?;
+    let mut dst = fs::File::options().write(true).create(true).truncate(true).mode(mode).open(to).map_err(|e| (format!("open() \"{}\"", twinx_engine::try_files::path_text(&to)), e))?;
+    io::copy(&mut src, &mut dst).map_err(|e| (format!("write() \"{}\"", twinx_engine::try_files::path_text(&to)), e))?;
     let _ = dst.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(time.max(0) as u64));
     Ok(())
 }
@@ -75,7 +75,7 @@ pub fn delete_tree(dir: &Path, log: &mut dyn FnMut(String, io::Error)) -> io::Re
         let path = entry.path();
         let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
         let done = if is_dir { delete_tree(&path, log) } else { fs::remove_file(&path) };
-        if let Err(e) = done { log(format!("{}() \"{}\"", if is_dir { "rmdir" } else { "unlink" }, path.display()), e); }
+        if let Err(e) = done { log(format!("{}() \"{}\"", if is_dir { "rmdir" } else { "unlink" }, twinx_engine::try_files::path_text(&path)), e); }
     }
     fs::remove_dir(dir)
 }
@@ -85,9 +85,9 @@ pub fn copy_tree(from: &Path, to: &Path, log: &mut dyn FnMut(String, io::Error))
         let (path, target) = (entry.path(), to.join(entry.file_name()));
         let Ok(meta) = fs::symlink_metadata(&path) else { continue };
         if meta.is_dir() {
-            if let Err(e) = fs::DirBuilder::new().mode(dir_access(meta.mode() & 0o7777)).create(&target) { log(format!("mkdir() \"{}\"", target.display()), e); }
+            if let Err(e) = fs::DirBuilder::new().mode(dir_access(meta.mode() & 0o7777)).create(&target) { log(format!("mkdir() \"{}\"", twinx_engine::try_files::path_text(&target)), e); }
             copy_tree(&path, &target, log)?;
-            if let Err(e) = set_mtime(&target, mtime(&meta)) { log(format!("utimes() \"{}\"", target.display()), e); }
+            if let Err(e) = set_mtime(&target, mtime(&meta)) { log(format!("utimes() \"{}\"", twinx_engine::try_files::path_text(&target)), e); }
         } else if meta.is_file() {
             if let Err((what, e)) = copy_file(&path, &target, meta.mode() & 0o7777, mtime(&meta)) { log(what, e); }
         }

@@ -396,13 +396,14 @@ fn run(a: &Args) -> Result<(), String> {
     log(&config.notice_logs, "notice", http::NAME);
     if !config.master_process {
         set_environment(&config);
-        serve(&config, &listeners, &set, 0, Some(a));
-        remove_unix_sockets(&config, &listeners, &taken, parent);
+        let addrs = http::addresses(&listeners);
+        serve(&config, (listeners, Vec::new()), &set, 0, Some(a));
+        remove_unix_sockets(&config, &addrs, &taken, parent);
         let _ = std::fs::remove_file(&pid);
         log(&config.notice_logs, "notice", "exit");
         return Ok(())
     }
-    let mut workers = spawn(&config, &listeners, &set)?;
+    let mut workers = spawn(&config, &mut listeners, &set)?;
     let mut old = Vec::new();
     let mut up = Upgrade::default();
     let mut managing = manager_start(&config);
@@ -417,7 +418,7 @@ fn run(a: &Args) -> Result<(), String> {
         let sig = got.0;
         let ignored = sig == SIGUSR2 && (unsafe { libc::getppid() } == parent || up.new_binary > 0);
         received(&config, got, daemonized, ignored);
-        if sig == SIGCHLD { reap(&config, &listeners, &set, &mut workers, &mut old, &mut up); continue }
+        if sig == SIGCHLD { reap(&config, &mut listeners, &set, &mut workers, &mut old, &mut up); continue }
         if sig == SIGUSR1 {
             reopen(&config, config.user.as_ref().map(|u| u.uid));
             workers.iter().for_each(|&(w, _)| unsafe { libc::kill(w, SIGUSR1); });
@@ -444,7 +445,7 @@ fn run(a: &Args) -> Result<(), String> {
         }
         if sig != SIGHUP { break sig }
         if up.new_binary > 0 {
-            workers.extend(spawn(&config, &listeners, &set)?);
+            workers.extend(spawn(&config, &mut listeners, &set)?);
             up.noaccepting = false;
             (managing, loading) = (manager_start(&config), loader_start(&config));
             continue
@@ -461,13 +462,15 @@ fn run(a: &Args) -> Result<(), String> {
             log(if level == "emerg" { &new.emerg_logs } else { &new.alert_logs }, level, &msg);
             log(&new.emerg_logs, "emerg", bpf::RELOAD_FAILED);
         }
-        let replaced = std::mem::replace(&mut workers, spawn(&new, &open, &set)?);
         (config, listeners) = (new, open);
+        let replaced = std::mem::replace(&mut workers, spawn(&config, &mut listeners, &set)?);
         (managing, loading) = (manager_start(&config), loader_start(&config));
         std::thread::sleep(Duration::from_millis(100));
         replaced.iter().for_each(|&(w, _)| unsafe { libc::kill(w, SIGQUIT); });
         old.extend(replaced.into_iter().map(|(w, _)| w));
     };
+    let addrs = http::addresses(&listeners);
+    if sig == SIGQUIT { listeners.clear() }
     stop(&config, &workers.into_iter().map(|(w, _)| w).chain(old).collect::<Vec<_>>(), sig, daemonized);
     if let Err(e) = bpf::exit() { log(&config.emerg_logs, "emerg", &e) }
     if up.new_binary > 0 {
@@ -475,15 +478,15 @@ fn run(a: &Args) -> Result<(), String> {
         log(&config.notice_logs, "notice", "exit");
         return Ok(())
     }
-    remove_unix_sockets(&config, &listeners, &taken, parent);
+    remove_unix_sockets(&config, &addrs, &taken, parent);
     let _ = std::fs::remove_file(&pid);
     log(&config.notice_logs, "notice", "exit");
     Ok(())
 }
 
-fn remove_unix_sockets(config: &conf::Config, listeners: &[http::Listener], taken: &[SocketAddr], parent: pid_t) {
+fn remove_unix_sockets(config: &conf::Config, addrs: &[SocketAddr], taken: &[SocketAddr], parent: pid_t) {
     let parent_runs = unsafe { libc::getppid() } == parent;
-    for path in listeners.iter().filter(|l| !(parent_runs && taken.contains(&l.1))).filter_map(|l| unix::path(&l.1)) {
+    for path in addrs.iter().filter(|a| !(parent_runs && taken.contains(a))).filter_map(unix::path) {
         if let Err(e) = std::fs::remove_file(&path) { log(&config.emerg_logs, "emerg", &format!("unlink() {} failed {}", path.display(), http::os_error(&e))) }
     }
 }
@@ -499,7 +502,7 @@ fn daemon() -> Result<(), String> {
     Ok(())
 }
 
-fn spawn(config: &Arc<conf::Config>, listeners: &[http::Listener], set: &sigset_t) -> Result<Vec<(pid_t, usize)>, String> {
+fn spawn(config: &Arc<conf::Config>, listeners: &mut Vec<http::Listener>, set: &sigset_t) -> Result<Vec<(pid_t, usize)>, String> {
     log(&config.notice_logs, "notice", "start worker processes");
     let mut started = Vec::new();
     for n in 0..config.workers {
@@ -509,7 +512,7 @@ fn spawn(config: &Arc<conf::Config>, listeners: &[http::Listener], set: &sigset_
     Ok(started.into_iter().zip(0..).collect())
 }
 
-fn start(config: &Arc<conf::Config>, listeners: &[http::Listener], set: &sigset_t, n: usize) -> Result<pid_t, String> {
+fn start(config: &Arc<conf::Config>, listeners: &mut Vec<http::Listener>, set: &sigset_t, n: usize) -> Result<pid_t, String> {
     let mut gate = [-1; 2];
     if unsafe { libc::pipe(gate.as_mut_ptr()) } == -1 { gate = [-1; 2] }
     let child = unsafe { libc::fork() };
@@ -530,7 +533,7 @@ fn wait_for_master([read, write]: [i32; 2]) {
     }
 }
 
-fn reap(config: &Arc<conf::Config>, listeners: &[http::Listener], set: &sigset_t, workers: &mut Vec<(pid_t, usize)>, old: &mut Vec<pid_t>, up: &mut Upgrade) {
+fn reap(config: &Arc<conf::Config>, listeners: &mut Vec<http::Listener>, set: &sigset_t, workers: &mut Vec<(pid_t, usize)>, old: &mut Vec<pid_t>, up: &mut Upgrade) {
     let mut status = 0;
     while let pid @ 1.. = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) } {
         if pid == up.new_binary {
@@ -553,7 +556,7 @@ fn reap(config: &Arc<conf::Config>, listeners: &[http::Listener], set: &sigset_t
     }
 }
 
-fn back_from_new_binary(config: &Arc<conf::Config>, listeners: &[http::Listener], set: &sigset_t, workers: &mut Vec<(pid_t, usize)>, up: &mut Upgrade) {
+fn back_from_new_binary(config: &Arc<conf::Config>, listeners: &mut Vec<http::Listener>, set: &sigset_t, workers: &mut Vec<(pid_t, usize)>, up: &mut Upgrade) {
     let old = upgrade::oldbin(&config.pid);
     if let Err(e) = std::fs::rename(&old, &config.pid) {
         let binary = std::env::args().next().unwrap_or_default();
@@ -602,12 +605,12 @@ fn exited(config: &conf::Config, name: &str, pid: pid_t, status: c_int) {
 }
 
 #[inline(never)]
-fn forked(child: pid_t, config: &Arc<conf::Config>, listeners: &[http::Listener], set: &sigset_t, n: usize) -> Result<pid_t, String> {
-    if child == 0 { worker(config, listeners, set, n) }
+fn forked(child: pid_t, config: &Arc<conf::Config>, listeners: &mut Vec<http::Listener>, set: &sigset_t, n: usize) -> Result<pid_t, String> {
+    if child == 0 { worker(config, std::mem::take(listeners), set, n) }
     (child > 0).then_some(child).ok_or_else(|| format!("fork() failed ({})", std::io::Error::last_os_error()))
 }
 
-fn worker(config: &Arc<conf::Config>, listeners: &[http::Listener], set: &sigset_t, n: usize) -> ! {
+fn worker(config: &Arc<conf::Config>, listeners: Vec<http::Listener>, set: &sigset_t, n: usize) -> ! {
     log::keep_pid();
     set_environment(config);
     if config.priority != 0 && unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, config.priority) } == -1 {
@@ -618,8 +621,7 @@ fn worker(config: &Arc<conf::Config>, listeners: &[http::Listener], set: &sigset
     if let Some(u) = &config.user { switch_user(config, u) }
     if let Some(cpus) = config.worker_cpus(n) { set_affinity(config, &cpus) }
     if !enter_working_directory(config) { std::process::exit(2) }
-    let listeners = http::own(listeners, n).unwrap_or_else(|e| fail(&format!("dup() failed ({e})"), None));
-    serve(config, &listeners, set, n, None);
+    serve(config, http::own(listeners, n), set, n, None);
     std::process::exit(0)
 }
 
@@ -660,28 +662,29 @@ fn set_environment(config: &conf::Config) {
     }
 }
 
-fn serve(config: &Arc<conf::Config>, listeners: &[http::Listener], set: &sigset_t, worker: usize, single: Option<&Args>) {
+fn serve(config: &Arc<conf::Config>, (listeners, mut kept): (Vec<http::Listener>, Vec<http::Listener>), set: &sigset_t, worker: usize, single: Option<&Args>) {
     crate::clock::keep_for(config.timer_resolution);
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap_or_else(|e| fail(&e.to_string(), None));
     crate::clock::block_on(&runtime, async {
+        let addrs = http::addresses(&listeners);
         let accepting = http::accept(config.clone(), listeners, worker).unwrap_or_else(|e| fail(&e, None));
         let signals = signal_fd(set).unwrap_or_else(|e| fail(&format!("signalfd() failed ({e})"), None));
         let mut sig = SIGHUP;
-        let mut kept = Vec::new();
         while sig == SIGHUP || sig == SIGUSR1 {
             sig = heard(config, &signals, single.is_some()).await;
             if sig == SIGUSR1 { reopen(config, None) }
-            if let (SIGHUP, Some(a)) = (sig, single) { reconfigure(a, config, listeners, &mut kept) }
+            if let (SIGHUP, Some(a)) = (sig, single) { reconfigure(a, config, &addrs, &mut kept) }
         }
         if sig == SIGQUIT {
             log(&config.notice_logs, "notice", "gracefully shutting down");
+            drop(kept);
             quit(config, &signals, single.is_some(), http::shut_down(accepting, config.shutdown_timeout)).await
         }
     });
     crate::log::flush_all();
 }
 
-fn reconfigure(a: &Args, config: &conf::Config, listeners: &[http::Listener], kept: &mut Vec<TcpListener>) {
+fn reconfigure(a: &Args, config: &conf::Config, addrs: &[SocketAddr], kept: &mut Vec<http::Listener>) {
     log(&config.notice_logs, "notice", "reconfiguring");
     let new = match load(a) {
         Ok(new) => new,
@@ -690,9 +693,9 @@ fn reconfigure(a: &Args, config: &conf::Config, listeners: &[http::Listener], ke
     open_files(&new, false);
     log(&new.notice_logs, "notice", EVENT_METHOD);
     http::retire(new.connections);
-    let open: std::collections::HashSet<SocketAddr> = listeners.iter().map(|l| l.1).chain(kept.iter().filter_map(|k| k.local_addr().ok())).collect();
+    let open: std::collections::HashSet<SocketAddr> = addrs.iter().copied().chain(kept.iter().map(|k| k.1)).collect();
     let fresh: Vec<SocketAddr> = new.servers.iter().flat_map(|s| &s.sockets).filter(|s| !s.1 && !crate::unix::is(&s.0)).map(|s| s.0).filter(|s| !open.contains(s)).collect();
-    kept.extend(fresh.into_iter().filter_map(|s| TcpListener::bind(s).ok()));
+    kept.extend(fresh.into_iter().filter_map(|s| Some((TcpListener::bind(s).ok()?, s, http::Module::Http))));
 }
 
 async fn quit(config: &conf::Config, signals: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>, single: bool, shutting: impl Future<Output = ()>) {

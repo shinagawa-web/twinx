@@ -4,7 +4,7 @@ pub fn peer(host: &dyn Host, args: &[String], analysis: bool) -> Result<Peer, St
     if let Some(e) = crate::addr::unix_error(&args[0], false) { return Err(format!("{e} in upstream \"{}\"", args[0])) }
     let name = host_port(&args[0], 80).and_then(|(name, port)| Some((unresolved(host, name, analysis)?, port)));
     let addr = match (unix_path(&args[0]), name) {
-        (Some(path), _) => Addr::Unix(Path::new(path).into()),
+        (Some(path), _) => Addr::Unix(crate::try_files::os_path(path).into()),
         (None, Some((name, port))) => Addr::Name(name.into(), port),
         (None, None) if args[0].rsplit_once(':').is_some_and(|(h, p)| (!h.contains(':') || h.ends_with(']')) && !p.parse::<u16>().is_ok_and(|p| p > 0)) => return Err(format!("invalid port in upstream \"{}\"", args[0])),
         (None, None) => listen(host, &args[0]).map_err(|_| format!("host not found in upstream \"{}\"", args[0]))?.into(),

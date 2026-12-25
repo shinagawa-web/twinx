@@ -33,7 +33,7 @@ impl Default for SessionOptions {
 }
 
 pub fn key_path(prefix: &Path, key: &str) -> PathBuf {
-    if key.starts_with("engine:") || key.starts_with("store:") && crate::nginx_version::since("1.29") { PathBuf::from(key) } else { prefix.join(key) }
+    if key.starts_with("engine:") || key.starts_with("store:") && crate::nginx_version::since("1.29") { PathBuf::from(key) } else { prefix.join(crate::try_files::os_path(key)) }
 }
 
 #[cfg(test)]

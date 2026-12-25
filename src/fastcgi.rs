@@ -84,10 +84,10 @@ pub fn head(out: &[u8]) -> Result<Option<Head>, String> {
             return end.map(|end| status(&headers).map(|status| (headers, end + 1, status))).transpose()
         }
         if let Some(n) = invalid(line, end.is_some()) {
-            return Err(format!("upstream sent invalid header: \"{}\\x{:02x}...\"", String::from_utf8_lossy(&line[..n]), line.get(n).unwrap_or(&b'\n')))
+            return Err(format!("upstream sent invalid header: \"{}\\x{:02x}...\"", crate::vars::as_text(&line[..n]), line.get(n).unwrap_or(&b'\n')))
         }
         let Some(end) = end else { return Ok(None) };
-        let line = String::from_utf8_lossy(line);
+        let line = crate::vars::as_text(line);
         let (name, value) = line.split_once(':').unwrap_or((&line, ""));
         headers.push(name, value.trim());
         at = end + 1;
