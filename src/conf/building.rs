@@ -158,6 +158,8 @@ pub(super) fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mute
     let logs = log_build::build_logs(list);
     logs.install_main(&mut config, paths, &main_logs);
     for zone in &limit_zones.req { let _ = zone.alerts.set(config.alert_logs.clone()); }
+    let main_errors: Vec<_> = main_logs.iter().map(|&(log, level)| (log, level.unwrap_or(4))).collect();
+    for resolver in resolvers.values() { let _ = resolver.logs.set(logs.errors(&main_errors)); }
     let access = logs.access(access, formats);
     let access_logs: plain_build::BuiltAccessLogs = access_logs.into_iter().map(|(id, l)| (id, l.into_iter().map(|i| Arc::clone(&access[i])).collect())).collect();
     let error_logs: plain_build::BuiltErrorLogs = error_logs.into_iter().map(|(id, l)| (id, logs.errors(&l))).collect();
