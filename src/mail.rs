@@ -197,6 +197,7 @@ impl Session<'_> {
 }
 
 const BUFFER: usize = 4096;
+const TAG: usize = 32;
 
 fn info(server: &Server, text: &str) {
     let line = format!("{} [info] {}#0: {text}\n", crate::clock::local().format("%Y/%m/%d %H:%M:%S"), std::process::id());
@@ -204,7 +205,7 @@ fn info(server: &Server, text: &str) {
 }
 
 #[derive(Debug)]
-enum Closed { Eof, Timeout, Error, TooLong, Broken(&'static str, std::io::Error) }
+enum Closed { Eof, Timeout, Error, TooLong, LiteralFollows, Broken(&'static str, std::io::Error) }
 
 struct Io {
     stream: Stream,
@@ -291,6 +292,23 @@ async fn imap_words(io: &mut Io, tag: &mut Option<Vec<u8>>) -> Result<Vec<Vec<u8
             b
         }};
     }
+    let mut first = Vec::new();
+    loop {
+        let mut b = byte!();
+        if b == b' ' { break }
+        if first.len() < TAG && (b.is_ascii_alphanumeric() || b"-._".contains(&b)) {
+            first.push(b);
+            continue
+        }
+        let mut skipped = Vec::new();
+        while b != b'\n' {
+            skipped.push(b);
+            b = byte!();
+        }
+        let skipped = skipped.strip_suffix(b"\r").unwrap_or(&skipped);
+        return if skipped.ends_with(b"+}") && io.pos.max(taken) > b"{1+}\n".len() { Err(Closed::LiteralFollows) } else { Ok(words) }
+    }
+    words.push(first);
     loop {
         match byte!() {
             b'\n' => break,
@@ -730,7 +748,7 @@ impl Backend<'_> {
             Closed::Broken("recv()", e) => self.of.broken("recv()", &e, READING),
             Closed::Broken(call, e) => self.of.broken(call, &e, self.action),
             Closed::Timeout => self.of.log("info", "upstream timed out (110: Connection timed out)", self.action),
-            Closed::Eof | Closed::Error | Closed::TooLong => {}
+            Closed::Eof | Closed::Error | Closed::TooLong | Closed::LiteralFollows => {}
         }
     }
 
@@ -869,9 +887,15 @@ async fn imap(server: &Server, mut io: Io, salt: &str, client: &Client) -> Resul
                 let _ = io.stream.shutdown().await;
                 return Ok(())
             }
+            Err(Closed::LiteralFollows) => {
+                too_many(server, &mut errors);
+                let _ = io.send(b"* BAD invalid command\r\n").await;
+                let _ = io.stream.shutdown().await;
+                return Ok(())
+            }
             words => words?,
         };
-        let tag = words.first().filter(|t| !t.is_empty()).map_or_else(|| b"* ".to_vec(), |t| [t.as_slice(), b" "].concat());
+        let tag = words.first().map_or_else(|| b"* ".to_vec(), |t| [t.as_slice(), b" "].concat());
         let command = words.get(1).map(|c| String::from_utf8_lossy(c).to_ascii_uppercase()).unwrap_or_default();
         let args = words.get(2..).unwrap_or_default();
         let only = io.ssl.is_none() && server.starttls == Starttls::Only;
