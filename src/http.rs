@@ -433,6 +433,18 @@ pub(crate) fn seat() -> Result<Seat, usize> {
 }
 
 impl Seat {
+    pub(crate) fn idle(&self, idle: bool) {
+        Seat::waiting(&self.0, idle)
+    }
+
+    pub(crate) fn reused(&self) -> impl Future<Output = ()> {
+        std::future::poll_fn(|cx| {
+            if self.0.freed.get() { return Poll::Ready(()) }
+            self.0.wakes(cx.waker());
+            Poll::Pending
+        })
+    }
+
     fn waiting(place: &Place, waiting: bool) {
         PLACES.with_borrow_mut(|p| {
             if waiting && !place.freed.get() { p.waiting.push_last(place) } else { p.waiting.remove(place) }
@@ -597,7 +609,7 @@ pub(crate) fn not_enough(n: usize) -> String {
     format!("{} [alert] {}#0: {n} worker_connections are not enough\n", crate::clock::local().format("%Y/%m/%d %H:%M:%S"), std::process::id())
 }
 
-fn refused(config: &Config, addr: SocketAddr, n: usize) {
+pub(crate) fn refused(config: &Config, addr: SocketAddr, n: usize) {
     let Some(server) = config.servers.iter().find(|s| s.listen.contains(&addr)) else { return };
     let line = not_enough(n);
     let alert = crate::conf::LEVELS.iter().position(|l| *l == "alert");
