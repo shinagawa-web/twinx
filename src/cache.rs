@@ -68,10 +68,10 @@ impl Entry {
         self.until >= crate::clock::seconds()
     }
 
-    fn other_key(&self, key: &str, request: &[(String, String)]) -> Option<String> {
+    fn other_key(&self, key: &str, md5: &[u8; 16], request: &[(String, String)]) -> Option<String> {
         if self.vary.is_empty() { return None }
-        let v = variant(&self.vary, request);
-        (v != self.variant).then(|| format!("{key}\n{v}"))
+        let v = variant(md5, &self.vary, request);
+        (v != self.variant).then(|| variant_key(key, &v))
     }
 
     pub fn erring(&self) -> bool {
@@ -140,7 +140,24 @@ fn words(s: &str) -> impl Iterator<Item = &str> {
     s.split([' ', ',']).filter(|w| !w.is_empty())
 }
 
-pub fn variant(names: &[String], request: &[(String, String)]) -> String {
+const VARIANT: char = '\u{10FF00}';
+
+fn variant_key(key: &str, variant: &str) -> String {
+    format!("{key}{VARIANT}{variant}")
+}
+
+fn main_key(key: &str) -> (&str, Option<&str>) {
+    key.split_once(VARIANT).map_or((key, None), |(main, variant)| (main, Some(variant)))
+}
+
+fn variant(main: &[u8; 16], names: &[String], request: &[(String, String)]) -> String {
+    use md5::Digest;
+    if names.is_empty() { return String::new() }
+    let md5 = md5::Md5::new().chain_update(main).chain_update(crate::vars::raw(&varied(names, request))).finalize().into();
+    std::str::from_utf8(&hex(&md5)).unwrap_or_default().to_string()
+}
+
+fn varied(names: &[String], request: &[(String, String)]) -> String {
     names.iter().map(|n| {
         let values = request.iter().filter(|h| h.0.eq_ignore_ascii_case(n)).map(|h| h.1.as_str());
         let values: Vec<&str> = if ["accept-charset", "accept-encoding", "accept-language"].contains(&n.as_str()) { values.flat_map(words).collect() } else { values.collect() };
@@ -273,12 +290,31 @@ impl<'k> From<(&'k str, &'k str)> for At<'k> {
     }
 }
 
-fn aimed<'k>(At(key, at, md5): At<'k>, vary: &[String], variant: &str) -> (&'k str, Option<[u8; 16]>) {
-    if at == key || (!vary.is_empty() && at == format!("{key}\n{variant}")) { (at, md5) } else { (key, None) }
+fn aimed<'k>(At(key, at, md5): At<'k>, vary: &[String], request: &[(String, String)]) -> (&'k str, [u8; 16], String) {
+    let main = md5.filter(|_| at == key).unwrap_or_else(|| digest(key));
+    let variant = variant(&main, vary, request);
+    if !vary.is_empty() && main_key(at) == (key, Some(&variant)) { (at, digest(at), variant) } else { (key, main, variant) }
+}
+
+fn hex(md5: &[u8; 16]) -> [u8; 32] {
+    let mut hex = [0; 32];
+    for (two, b) in hex.chunks_exact_mut(2).zip(md5) {
+        two.copy_from_slice(&[b"0123456789abcdef"[usize::from(b >> 4)], b"0123456789abcdef"[usize::from(b & 15)]]);
+    }
+    hex
+}
+
+fn unhex(hex: &[u8]) -> Option<[u8; 16]> {
+    let digit = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let mut md5 = [0; 16];
+    if hex.len() != 32 { return None }
+    for (b, two) in md5.iter_mut().zip(hex.chunks_exact(2)) { *b = (digit(two[0])? << 4) | digit(two[1])?; }
+    Some(md5)
 }
 
 pub fn digest(key: &str) -> [u8; 16] {
     use md5::Digest;
+    if let Some(md5) = main_key(key).1.and_then(|v| unhex(v.as_bytes())) { return md5 }
     md5::Md5::digest(crate::vars::raw(key)).into()
 }
 
@@ -551,10 +587,7 @@ impl Zone {
     }
 
     fn named(&self, dir: &std::path::Path, md5: &[u8; 16]) -> std::path::PathBuf {
-        let mut hex = [0; 32];
-        for (two, b) in hex.chunks_exact_mut(2).zip(md5) {
-            two.copy_from_slice(&[b"0123456789abcdef"[usize::from(b >> 4)], b"0123456789abcdef"[usize::from(b & 15)]]);
-        }
+        let hex = hex(md5);
         let name = std::str::from_utf8(&hex).unwrap_or_default();
         let mut path = std::path::PathBuf::with_capacity(dir.as_os_str().len() + 1 + self.levels.iter().map(|l| l + 1).sum::<usize>() + name.len());
         path.push(dir);
@@ -618,7 +651,7 @@ impl Zone {
 
     pub fn resolved<'k>(&self, key: &'k str, request: &[(String, String)]) -> (Cow<'k, str>, Looked) {
         let (looked, found) = self.looked(key);
-        match found.and_then(|(e, _)| e.other_key(key, request)) {
+        match found.and_then(|(e, _)| e.other_key(key, &looked.md5, request)) {
             None => (Cow::Borrowed(key), looked),
             Some(other) => {
                 let md5 = digest(&other);
@@ -629,7 +662,7 @@ impl Zone {
 
     pub fn look<'k>(&self, key: &'k str, request: &[(String, String)]) -> (Cow<'k, str>, Option<Found>, Looked) {
         let (looked, found) = self.looked(key);
-        match found.as_ref().and_then(|(e, _)| e.other_key(key, request)) {
+        match found.as_ref().and_then(|(e, _)| e.other_key(key, &looked.md5, request)) {
             None => (Cow::Borrowed(key), found.and_then(opened), looked),
             Some(other) => {
                 drop(found);
@@ -645,7 +678,7 @@ impl Zone {
         let Ok(old) = std::fs::File::open(&file) else { return };
         let Some((mut e, at, len)) = old.metadata().ok().and_then(|m| located(&old, key, m.len())) else { return };
         (e.until, e.updating) = (until, updating);
-        if let Some((names, request)) = vary { e.variant = variant(&names, request); e.vary = names; }
+        if let Some((names, request)) = vary { e.variant = variant(&digest(main_key(key).0), &names, request); e.vary = names; }
         let mut head = encode(key, &e);
         let end = head.len();
         head[end - 8..].copy_from_slice(&len.to_le_bytes());
@@ -711,8 +744,7 @@ impl Zone {
 
     pub fn temp_beside(&self, at: At, (vary, request): (&[String], &[(String, String)])) -> Result<Option<Temp>, String> {
         let Some(dir) = &self.dir else { return Ok(None) };
-        let (key, md5) = aimed(at, vary, &variant(vary, request));
-        self.beside(dir, &self.named(dir, &md5.unwrap_or_else(|| digest(key)))).map(Some)
+        self.beside(dir, &self.named(dir, &aimed(at, vary, request).1)).map(Some)
     }
 
     fn beside(&self, dir: &std::path::Path, file: &std::path::Path) -> Result<Temp, String> {
@@ -737,10 +769,8 @@ impl Zone {
     }
 
     pub fn put<'k, U: Into<Lines>>(&self, key: impl Into<At<'k>>, (status, ctype, headers, body): (u16, Option<String>, Vec<(String, String)>, Vec<u8>), (length, line, upstream): (Option<usize>, Option<String>, U), (until, updating, error): (i64, i64, i64), (vary, request): (Vec<String>, &[(String, String)]), temp: Option<Temp>) -> Option<String> {
-        let variant = variant(&vary, request);
-        let (key, md5) = aimed(key.into(), &vary, &variant);
+        let (key, md5, variant) = aimed(key.into(), &vary, request);
         let e = Entry { status, ctype, headers, body: Arc::new(body), length, line, upstream: upstream.into(), until, updating, error, vary, variant, stamp: None, at: 0 };
-        let md5 = md5.unwrap_or_else(|| digest(key));
         let Some(dir) = &self.dir else {
             self.touched(md5, false);
             self.entries.lock().unwrap().insert(key.to_string(), Arc::new(e));
@@ -752,10 +782,9 @@ impl Zone {
     }
 
     pub fn start(&self, key: At, (status, ctype, headers): (u16, Option<String>, Vec<(String, String)>), (length, line, upstream): (Option<usize>, Option<String>, Lines), (until, updating, error): (i64, i64, i64), (vary, request): (Vec<String>, &[(String, String)]), temp: Temp, piece: &[u8]) -> Result<Filling, String> {
-        let variant = variant(&vary, request);
-        let (key, md5) = aimed(key, &vary, &variant);
+        let (key, md5, variant) = aimed(key, &vary, request);
         let e = Entry { status, ctype, headers, body: Arc::new(piece.to_vec()), length, line, upstream, until, updating, error, vary, variant, stamp: None, at: 0 };
-        Filling::new(temp, (key, md5.unwrap_or_else(|| digest(key))), &encode(key, &e), piece.len())
+        Filling::new(temp, (key, md5), &encode(key, &e), piece.len())
     }
 
     pub fn finish(&self, filling: Filling) -> Option<String> {
@@ -888,7 +917,9 @@ fn stamped(f: &std::fs::File) -> Option<(u64, i64, i64, u64)> {
 
 fn located(f: impl Read, key: &str, size: u64) -> Option<(Entry, u64, u64)> {
     let (k, e, at, len) = head(&mut std::io::BufReader::new(f))?;
-    (k == key && at.checked_add(len)? == size).then_some((e, at, len))
+    let (main, variant) = main_key(key);
+    let same = k == main && variant.is_none_or(|v| e.vary.is_empty() || e.variant == v);
+    (same && at.checked_add(len)? == size).then_some((e, at, len))
 }
 
 fn copied(from: impl Read, to: &mut impl std::io::Write, len: u64) -> std::io::Result<()> {
@@ -911,14 +942,7 @@ fn loaded_key(file: &std::path::Path) -> Option<Option<[u8; 16]>> {
     let path = file.as_os_str().as_bytes();
     if path.len() < 32 { return Some(None) }
     if path.len() >= 32 + 1 + 10 && path[path.len() - 11] == b'.' { return None }
-    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
-    let tail = &path[path.len() - 32..];
-    let mut md5 = [0; 16];
-    for (i, b) in md5.iter_mut().enumerate() {
-        let (Some(hi), Some(lo)) = (hex(tail[2 * i]), hex(tail[2 * i + 1])) else { return Some(None) };
-        *b = (hi << 4) | lo;
-    }
-    Some(Some(md5))
+    Some(unhex(&path[path.len() - 32..]))
 }
 
 fn next_file(dirs: &mut Vec<std::fs::ReadDir>) -> Option<std::path::PathBuf> {
@@ -956,7 +980,7 @@ fn encode(key: &str, e: &Entry) -> Vec<u8> {
         out.extend_from_slice(&(f.len() as u64).to_le_bytes());
         out.extend_from_slice(f);
     };
-    field(key.as_bytes());
+    field(main_key(key).0.as_bytes());
     field(e.status.to_string().as_bytes());
     for n in [e.until, e.updating, e.error] { field(n.to_string().as_bytes()); }
     field(e.vary.join(",").as_bytes());
@@ -1024,6 +1048,10 @@ mod tests {
 
     fn strings(s: &[&str]) -> Vec<String> {
         s.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn foo(value: &str) -> String {
+        variant(&digest("k"), &strings(&["foo"]), &h(&[("Foo", value)]))
     }
 
     #[test]
@@ -1125,12 +1153,13 @@ mod tests {
         z.renew("other", (0, 0), None);
         assert!(z.get("k").is_some() && z.stale("other").is_none());
         z.renew("k", (crate::clock::seconds() + 60, 0), Some((vec!["foo".into()], &h(&[("Foo", "a")]))));
-        assert_eq!((z.resolve("k", &h(&[("Foo", "a")])), z.resolve("k", &[])), ("k".into(), "k\nfoo:\n".into()));
+        assert_eq!((z.resolve("k", &h(&[("Foo", "a")])), z.resolve("k", &[])), ("k".into(), variant_key("k", &foo("")).into()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn variants_by_vary() {
+        let variant = |names: &[String], request: &[(String, String)]| variant(&digest("k"), names, request);
         assert_eq!(vary(&h(&[("Vary", ",, Accept-encoding , ,"), ("vary", "Foo")]).into()), Some(vec!["accept-encoding".to_string(), "foo".to_string()]));
         assert_eq!(vary(&h(&[("Vary", "Foo, *")]).into()), Some(vec!["foo".to_string(), "*".to_string()]));
         assert_eq!(vary(&h(&[("Vary", "*"), ("Vary", "Foo")]).into()), None);
@@ -1177,7 +1206,7 @@ mod tests {
         let again = Zone::at(dir.clone(), &[1, 2], ("t", 1 << 20), 600, (u64::MAX, 0), (Manager::default(), Manager::default(), false)).unwrap();
         let e = again.get("k").unwrap();
         assert_eq!((e.status, e.ctype.as_deref(), e.headers.clone(), (*e.body).clone(), e.updating, e.error), (200, Some("text/plain"), headers, b"body".to_vec(), 5, 7));
-        assert_eq!(again.resolve("k", &h(&[("Foo", "2")])), "k\nfoo:2\n");
+        assert_eq!(again.resolve("k", &h(&[("Foo", "2")])), variant_key("k", &foo("2")));
         assert_eq!(again.get("n").map(|e| (e.status, e.ctype, e.until, e.length)), Some((404, None, valid.0 + 1, Some(3))));
         assert_eq!(again.get("n").map(|e| (e.line, e.upstream)), Some((Some("404 Gone".into()), h(&[("X-A", "a"), ("X-A", "b")]).into())));
         assert_eq!(e.length, None);
@@ -1214,7 +1243,7 @@ mod tests {
         z.renew("k", (now + 60, 5), Some((vec!["foo".into()], &h(&[("Foo", "1")]))));
         let file = z.file(&dir, "k");
         let (key, e) = decode(&std::fs::read(&file).unwrap()).unwrap();
-        assert_eq!((key.as_str(), e.until, e.updating, e.variant.as_str(), e.headers, e.length), ("k", now + 60, 5, "foo:1\n", headers, Some(body.len())));
+        assert_eq!((key.as_str(), e.until, e.updating, e.variant, e.headers, e.length), ("k", now + 60, 5, foo("1"), headers, Some(body.len())));
         assert!(*e.body == body);
         assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
         std::fs::write(&file, b"garbage").unwrap();
@@ -1248,7 +1277,7 @@ mod tests {
         assert_eq!((key.as_str(), length, at + length, file.1), ("k", body.len() as u64, size, at));
         assert!(at < 4096 && e.body.is_empty());
         assert_eq!((e.status, e.ctype.as_deref(), e.headers, e.upstream, e.length), (200, Some("text/plain"), headers, h(&[("X-A", "a")]).into(), Some(body.len())));
-        assert_eq!((e.until, e.updating, e.error, e.vary, e.variant.as_str()), (valid.0, 5, 7, vec!["foo".to_string()], "foo:1\n"));
+        assert_eq!((e.until, e.updating, e.error, e.vary, e.variant), (valid.0, 5, 7, vec!["foo".to_string()], foo("1")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1270,7 +1299,7 @@ mod tests {
         let body: Vec<u8> = (0..8 << 20).map(|i: usize| (i % 251) as u8).collect();
         z.put(("k", "k"), (200, None, h(&[("Vary", "Foo")]), body.clone()), (Some(body.len()), None, Vec::new()), valid, (vec!["foo".into()], &h(&[("Foo", "1")])), None);
         *z.entries.lock().unwrap() = Recent::default();
-        assert_eq!(z.resolve("k", &h(&[("Foo", "2")])), "k\nfoo:2\n");
+        assert_eq!(z.resolve("k", &h(&[("Foo", "2")])), variant_key("k", &foo("2")));
         assert_eq!(z.resolve("k", &h(&[("Foo", "1")])), "k");
         assert!(z.entries.lock().unwrap().get("k").unwrap().body.is_empty());
         let path = z.file(&dir, "k");
@@ -1398,11 +1427,44 @@ mod tests {
         let (key, none, _) = z.look("k", &one);
         assert!(key == "k" && none.is_none());
         put("k", "one", &one);
-        put("k\nfoo:2\n", "two", &two);
-        for (request, at, body) in [(&one, "k", Some("one")), (&two, "k\nfoo:2\n", Some("two")), (&three, "k\nfoo:3\n", None)] {
+        let (second, third) = (variant_key("k", &foo("2")), variant_key("k", &foo("3")));
+        put(&second, "two", &two);
+        for (request, at, body) in [(&one, "k", Some("one")), (&two, &*second, Some("two")), (&three, &*third, None)] {
             let (key, e, _) = z.look("k", request);
             assert_eq!((key.as_ref(), e.as_ref().map(sent)), (at, body.map(|b| b.as_bytes().to_vec())));
             assert!(key == z.resolve("k", request) && e.is_none_or(|e| e.fresh()));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_main_key_names_a_variant() {
+        let (z, dir) = zone("variant", 1 << 20, (u64::MAX, 0), Manager::default());
+        let valid = (crate::clock::seconds() + 60, 0, 0);
+        let (one, two) = (h(&[("Foo", "1")]), h(&[("Foo", "2")]));
+        let put = |main: &str, at: &str, body: &str, request: &[(String, String)]| assert!(z.put((main, at), (200, None, Vec::new(), body.as_bytes().to_vec()), (None, None, Vec::new()), valid, (vec!["foo".into()], request), None).is_none());
+        put("k", "k", "one", &one);
+        let second = z.resolve("k", &two).into_owned();
+        put("k", &second, "two", &two);
+        let hashed = crate::vars::text(&[&digest("k")[..], b"foo:2\n"].concat());
+        assert_eq!(digest(&hashed), digest(&second));
+        for main in ["k\nfoo:2\n", &crate::vars::text(second.as_bytes()), &hashed] {
+            assert!(z.look(main, &two).1.is_none(), "{main:?}");
+            put(main, main, "main", &two);
+            assert_eq!(sent(&z.look(main, &two).1.unwrap()), b"main");
+            assert_eq!(z.look("k", &two).1.as_ref().map(sent), (main != hashed).then(|| b"two".to_vec()));
+        }
+        put("k", &second, "two", &two);
+        assert_eq!(decode(&std::fs::read(z.file(&dir, &second)).unwrap()).unwrap().0, "k");
+        let again = Zone::at(dir.clone(), &[], ("variant again", 1 << 20), 600, (u64::MAX, 0), (Manager::default(), Manager::default(), false)).unwrap();
+        while again.load().is_some() {}
+        assert_eq!(again.look("k", &two).1.as_ref().map(sent), Some(b"two".to_vec()));
+        z.renew(&second, (valid.0, 0), Some((vec!["foo".into()], &one)));
+        assert!(z.look("k", &two).1.is_none());
+        let former = Entry { status: 200, ctype: None, headers: Vec::new(), body: Arc::new(b"former".to_vec()), length: None, line: None, upstream: Lines::default(), until: valid.0, updating: 0, error: 0, vary: vec!["foo".into()], variant: "foo:2\n".into(), stamp: None, at: 0 };
+        for key in ["k", "k\nfoo:2\n"] {
+            std::fs::write(z.file(&dir, key), encode(key, &former)).unwrap();
+            assert!(z.look(key, &two).1.is_none());
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1571,10 +1633,10 @@ mod tests {
         let (_, found, hit) = z.look("k", &one);
         assert!(found.is_some() && hit.uses.is_none() && z.get_open("k").is_some() && slot("k") == 3);
         let (key, none, miss) = z.look("k", &two);
-        assert_eq!((key.as_ref(), none.is_none(), z.used(&miss), slot("k"), slot(&key)), ("k\nfoo:2\n", true, 1, 3, 1));
+        assert_eq!((key.to_string(), none.is_none(), z.used(&miss), slot("k"), slot(&key)), (variant_key("k", &foo("2")), true, 1, 3, 1));
         put(At("k", &key, Some(miss.md5)), &two);
         assert!(z.look("k", &two).1.is_some() && z.file(&dir, &key).exists());
-        put(At("k", "gone\nfoo:2\n", Some(digest("gone"))), &one);
+        put(At("k", &variant_key("gone", &foo("2")), Some(digest("gone"))), &one);
         assert!(z.look("k", &one).1.is_some() && !z.file(&dir, "gone").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
