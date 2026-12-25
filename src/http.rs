@@ -6163,7 +6163,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
             Err(e) => Err(e),
         };
         let mut fetched = fetched;
-        if cacheable && fetched.is_ok() && client.as_deref().is_some_and(went) { fetched = Err(NoAnswer::Gone(String::new())); }
+        if cacheable && !level.proxy_ignore_client_abort && fetched.is_ok() && client.as_deref().is_some_and(went) { fetched = Err(NoAnswer::Gone(String::new())); }
         let trailers = slot.as_ref().filter(|_| level.proxy_pass_trailers).map(|slot| Trailers { slot: slot.clone(), hide: level.proxy_hide_header.clone(), pass: level.proxy_pass_header.clone(), to: r.shared.clone() });
         if let (Some(t), Ok((_, Some(c)))) = (&trailers, &mut fetched) { Box::pin(t.take(&mut c.stream, Some(level.proxy_read_timeout))).await; }
         let closed = matches!(fetched, Err(NoAnswer::Closed(_)));
