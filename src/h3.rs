@@ -18,8 +18,14 @@ use crate::http::{Busy, Origin};
 
 const DATA: u64 = 0;
 const HEADERS: u64 = 1;
+const PRIORITY: u64 = 2;
+const CANCEL_PUSH: u64 = 3;
 const SETTINGS: u64 = 4;
+const PUSH_PROMISE: u64 = 5;
+const PING: u64 = 6;
 const GOAWAY: u64 = 7;
+const WINDOW_UPDATE: u64 = 8;
+const CONTINUATION: u64 = 9;
 const CONTROL: u8 = 0;
 const ENCODER: u64 = 2;
 const DECODER: u8 = 3;
@@ -32,6 +38,9 @@ const FRAME_UNEXPECTED: u32 = 0x105;
 const EXCESSIVE_LOAD: u32 = 0x107;
 const UNPAID_ALLOWANCE: u64 = 1 << 20;
 const TOO_MANY: &[u8] = b"too many requests per connection";
+const ID_ERROR: u32 = 0x108;
+const SETTINGS_ERROR: u32 = 0x109;
+const MISSING_SETTINGS: u32 = 0x10a;
 const REQUEST_REJECTED: u32 = 0x10b;
 const DECOMPRESSION_FAILED: u32 = 0x200;
 const ENCODER_STREAM_ERROR: u32 = 0x201;
@@ -1689,18 +1698,25 @@ impl Session {
 async fn unidirectional(session: Rc<Session>, mut uni: RecvStream) {
     let mut buf = Vec::new();
     let mut kind = None;
+    let mut control = Control::default();
     while let Ok(Some(chunk)) = uni.read_chunk(usize::MAX, true).await {
         session.count.add(chunk.bytes.len(), 0);
         if session.count.flooded() { return session.flooded(" while waiting for request", None) }
-        if kind.is_some_and(|k| k != ENCODER) { continue }
+        if kind.is_some_and(|k| k != ENCODER && k != u64::from(CONTROL)) { continue }
         buf.extend_from_slice(&chunk.bytes);
         let mut at = 0;
         if kind.is_none() {
             let Some(k) = read_varint(&buf, &mut at) else { continue };
             kind = Some(k);
             buf.drain(..at);
-            if k != ENCODER { continue }
         }
+        if kind == Some(CONTROL.into()) {
+            match control.read(&buf) {
+                Ok(read) => { buf.drain(..read); }
+                Err(code) => return session.conn.close(code.into(), b"stream error"),
+            }
+        }
+        if kind != Some(ENCODER) { continue }
         loop {
             let mut at = 0;
             match session.table.borrow_mut().instruction(&buf, &mut at, session.limits.1) {
@@ -1710,6 +1726,47 @@ async fn unidirectional(session: Rc<Session>, mut uni: RecvStream) {
             }
         }
         session.inserted();
+    }
+}
+
+#[derive(Default)]
+struct Control { settled: bool, settings: u64, skip: u64 }
+
+impl Control {
+    fn read(&mut self, buf: &[u8]) -> Result<usize, u32> {
+        let mut read = 0;
+        loop {
+            let (rest, mut at) = (&buf[read..], 0);
+            let within = |len: u64| usize::try_from(len).unwrap_or(usize::MAX).min(rest.len());
+            if self.skip > 0 {
+                let skipped = within(self.skip);
+                self.skip -= skipped as u64;
+                read += skipped;
+                if self.skip > 0 { return Ok(read) }
+                continue;
+            }
+            if self.settings > 0 {
+                let part = &rest[..within(self.settings)];
+                if read_varint(part, &mut at).and_then(|_| read_varint(part, &mut at)).is_none() {
+                    return if part.len() as u64 == self.settings { Err(SETTINGS_ERROR) } else { Ok(read) };
+                }
+                self.settings -= at as u64;
+                read += at;
+                continue;
+            }
+            let Some(kind) = read_varint(rest, &mut at) else { return Ok(read) };
+            match kind {
+                SETTINGS if !self.settled => {}
+                _ if !self.settled => return Err(MISSING_SETTINGS),
+                DATA | HEADERS | PRIORITY | SETTINGS | PUSH_PROMISE | PING | WINDOW_UPDATE | CONTINUATION => return Err(FRAME_UNEXPECTED),
+                CANCEL_PUSH => return Err(ID_ERROR),
+                _ => {}
+            }
+            let Some(len) = read_varint(rest, &mut at) else { return Ok(read) };
+            self.settled = true;
+            if kind == SETTINGS { self.settings = len } else { self.skip = len }
+            read += at;
+        }
     }
 }
 
