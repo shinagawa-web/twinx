@@ -86,6 +86,7 @@ impl Zone {
 }
 
 const TIMEOUT: Duration = Duration::from_secs(60);
+const ANSWER: usize = 16384;
 
 pub fn check(ocsp: &Ocsp, chain: &[X509Certificate]) -> Result<(), &'static str> {
     let n = if ocsp.leaf { chain.len().min(2) } else { chain.len() };
@@ -176,8 +177,9 @@ fn fetch(url: &str, request: &[u8]) -> Option<Vec<u8>> {
     let mut s = TcpStream::connect_timeout(&addr, TIMEOUT).ok()?;
     s.set_read_timeout(Some(TIMEOUT)).ok()?;
     s.write_all(format!("GET {path}{slash}{} HTTP/1.0\r\nHost: {host}\r\n\r\n", crate::tls::escape(&crate::tls::base64(request))).as_bytes()).ok()?;
-    let mut answer = Vec::new();
-    s.read_to_end(&mut answer).ok()?;
+    let mut answer = Vec::with_capacity(ANSWER);
+    (&s).take(ANSWER as u64).read_to_end(&mut answer).ok()?;
+    if answer.len() == ANSWER { s.peek(&mut [0]).ok()?; }
     let mut lines = Vec::new();
     let mut at = 0;
     while let Some(n) = answer[at..].iter().position(|b| *b == b'\n') {
