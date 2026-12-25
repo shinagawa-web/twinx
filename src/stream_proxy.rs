@@ -70,6 +70,7 @@ pub struct Group {
     sessions: Box<[Arc<rustls::client::ClientSessionMemoryCache>]>,
     current: std::sync::Mutex<Vec<i64>>,
     conns: Conns,
+    mapping: std::sync::OnceLock<crate::shm::Trial>,
     failed: std::sync::Mutex<Vec<Failed>>,
 }
 
@@ -112,7 +113,7 @@ impl Group {
         let failed = std::sync::Mutex::new(vec![Failed::default(); peers.len()]);
         let conns = Conns(peers.iter().map(|_| AtomicU64::new(0)).collect(), std::sync::OnceLock::new());
         let sessions = peers.iter().map(|_| Arc::new(rustls::client::ClientSessionMemoryCache::new(1))).collect();
-        Group { name, peers, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, memory: std::sync::OnceLock::new(), resolved: std::sync::RwLock::default(), sessions, current, conns, failed }
+        Group { name, peers, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, memory: std::sync::OnceLock::new(), resolved: std::sync::RwLock::default(), sessions, current, conns, mapping: std::sync::OnceLock::new(), failed }
     }
 
     pub fn now(self: &Arc<Self>) -> Arc<Group> {
@@ -192,7 +193,8 @@ impl Group {
 
     pub fn share(&self) -> Result<(), String> {
         let len = self.peers.len();
-        let p = crate::shm::zeroed(len * size_of::<AtomicU64>())?;
+        let _ = self.mapping.set(crate::shm::Trial::new(len * size_of::<AtomicU64>())?);
+        let Some(p) = self.mapping.get().map(crate::shm::Trial::start) else { return Ok(()) };
         let _ = self.conns.1.set(unsafe { std::slice::from_raw_parts(p.cast::<AtomicU64>(), len) });
         Ok(())
     }
