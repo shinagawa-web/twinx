@@ -1665,7 +1665,7 @@ pub fn verify(trust: Option<&Path>, crl: Option<&Path>, depth: usize) -> Result<
 impl Verify {
     fn check(&self, end: &CertificateDer, sent: &[CertificateDer], name: &ServerName) -> Result<(), rustls::Error> {
         let name = match name { ServerName::IpAddress(ip) => IpAddr::from(*ip).to_string(), n => n.to_str().into_owned() };
-        let chain = verify_chain(end, sent, &self.trusted, self.crls.as_deref(), self.depth, false).map_err(|e| rustls::Error::General(format!("upstream SSL certificate verify error: ({e})")))?;
+        let chain = verify_chain(end, sent, &self.trusted, self.crls.as_deref(), self.depth, false).map_err(|e| rustls::Error::General(format!("upstream SSL certificate verify error: ({})", numbered(e))))?;
         for_name(&chain[0], &name).then_some(()).ok_or_else(|| rustls::Error::General(format!("upstream SSL certificate does not match \"{name}\"")))
     }
 }
@@ -1703,6 +1703,33 @@ const KNOWN_EXTENSIONS: [&str; 15] = [
     "2.5.29.54",
 ];
 
+const WEAK_DIGEST: &str = "CA signature digest algorithm too weak";
+
+const WEAK_DIGESTS: [&str; 3] = ["1.3.14.3.2.26", "1.2.840.113549.2.5", "1.3.36.3.2.1"];
+
+const WEAK_SIGNATURES: [&str; 8] = [
+    "1.2.840.113549.1.1.5",
+    "1.3.14.3.2.29",
+    "1.2.840.10045.4.1",
+    "1.2.840.10040.4.3",
+    "1.3.14.3.2.27",
+    "1.2.840.113549.1.1.4",
+    "1.3.14.3.2.3",
+    "1.3.36.3.3.1.2",
+];
+
+fn weak_digest(cert: &X509Certificate) -> bool {
+    let algorithm = &cert.signature_algorithm;
+    let id = algorithm.algorithm.to_id_string();
+    if id != "1.2.840.113549.1.1.10" { return WEAK_SIGNATURES.contains(&id.as_str()) }
+    let params = algorithm.parameters.as_ref().and_then(|p| x509_parser::signature_algorithm::RsaSsaPssParams::try_from(p).ok());
+    params.is_some_and(|p| WEAK_DIGESTS.contains(&p.hash_algorithm_oid().to_id_string().as_str()))
+}
+
+pub(crate) fn numbered(error: &str) -> String {
+    if error == WEAK_DIGEST { format!("68:{error}") } else { error.to_string() }
+}
+
 fn verify_chain<'a>(end: &'a [u8], sent: &'a [CertificateDer], trusted: &'a [CertificateDer], crls: Option<&'a [Crl]>, depth: usize, last: bool) -> Result<Vec<X509Certificate<'a>>, &'static str> {
     let parse = |d: &'a [u8]| X509Certificate::from_der(d).ok().map(|(_, c)| c);
     let (anchors, sent): (Vec<_>, Vec<_>) = (trusted.iter().filter_map(|d| parse(d)).collect(), sent.iter().filter_map(|d| parse(d)).collect());
@@ -1712,9 +1739,13 @@ fn verify_chain<'a>(end: &'a [u8], sent: &'a [CertificateDer], trusted: &'a [Cer
         let cur = chain.last().unwrap();
         let self_signed = cur.subject().as_raw() == cur.issuer().as_raw();
         if self_signed && is_trusted(cur) { break }
-        let issued = |c: &&X509Certificate<'a>| c.subject().as_raw() == cur.issuer().as_raw() && cur.verify_signature(Some(c.public_key())).is_ok();
+        let issued = |c: &&X509Certificate<'a>| c.subject().as_raw() == cur.issuer().as_raw() && match cur.verify_signature(Some(c.public_key())) {
+            Err(x509_parser::error::X509Error::SignatureUnsupportedAlgorithm) => weak_digest(cur),
+            verified => verified.is_ok(),
+        };
         let issuer = if self_signed || chain.len() > depth + 1 { None } else { anchors.iter().find(issued).or_else(|| sent.iter().find(issued)) };
         let Some(issuer) = issuer.cloned() else {
+            if chain[..chain.len() - 1].iter().any(weak_digest) { return Err(WEAK_DIGEST) }
             let alone = if chain.len() == 1 { "self-signed certificate" } else { "self-signed certificate in certificate chain" };
             if !self_signed && last && chain.len() == 1 { return Err("unable to verify the first certificate") }
             return Err(if self_signed { alone } else if chain.iter().any(is_trusted) { "unable to get issuer certificate" } else { "unable to get local issuer certificate" });
@@ -1738,6 +1769,7 @@ fn verify_chain<'a>(end: &'a [u8], sent: &'a [CertificateDer], trusted: &'a [Cer
         if i > 0 && limit.is_some_and(|l| below > l) { errors.push("path length constraint exceeded") }
         if i > 0 && !self_issued(c) { below += 1 }
     }
+    if chain[..chain.len() - 1].iter().any(weak_digest) { errors.push(WEAK_DIGEST) }
     for (i, c) in chain.iter().enumerate().filter(|(_, c)| crls.is_some() && !self_issued(c)) {
         let issuer = chain.get(i + 1).unwrap_or(c);
         let now = ASN1Time::now();
@@ -1755,7 +1787,7 @@ fn verify_chain<'a>(end: &'a [u8], sent: &'a [CertificateDer], trusted: &'a [Cer
         if !c.validity().is_valid() { errors.push(if c.validity().not_before > ASN1Time::now() { "certificate is not yet valid" } else { "certificate has expired" }) }
     }
     if let Some(e) = crate::name_constraints::check(&chain).last() { return Err(e) }
-    match if last || errors.contains(&usage) || errors.contains(&unhandled) { errors.last() } else { errors.first() } { Some(e) => Err(e), None => Ok(chain) }
+    match if last || errors.contains(&usage) || errors.contains(&unhandled) || errors.contains(&WEAK_DIGEST) { errors.last() } else { errors.first() } { Some(e) => Err(e), None => Ok(chain) }
 }
 
 fn for_name(cert: &X509Certificate, name: &str) -> bool {

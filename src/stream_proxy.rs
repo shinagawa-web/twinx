@@ -1003,7 +1003,7 @@ async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: 
                     let ssl = crate::tls::Session { verify, subject: cert.as_deref().and_then(crate::tls::subject), cert, ..crate::tls::Session::default() };
                     *session.ssl_client.borrow_mut() = Some(ssl.clone());
                     if crate::http::cert_error(owner.verify, Some(&ssl)).is_err() {
-                        let text = ssl.verify.strip_prefix("FAILED:").map_or_else(|| "client sent no required SSL certificate".to_string(), |e| format!("client SSL certificate verify error: {e}"));
+                        let text = ssl.verify.strip_prefix("FAILED:").map_or_else(|| "client sent no required SSL certificate".to_string(), |e| format!("client SSL certificate verify error: {}", crate::tls::numbered(e)));
                         session.error(&owner.error_log, INFO, &text, true);
                         session.status.set(500);
                         return (Some(stream), End::Done)
