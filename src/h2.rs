@@ -49,7 +49,6 @@ const CONCURRENT: usize = 128;
 pub(crate) const WAITING: usize = 65536;
 pub(crate) const PIPE: usize = 16384;
 const FRAME: usize = 16384;
-const HEADER_TIMEOUT: Duration = Duration::from_secs(60);
 const TABLE_SIZE: usize = 4096;
 const UNREAD_ALLOWANCE: u64 = 1 << 20;
 
@@ -1215,7 +1214,8 @@ impl Connection {
 }
 
 pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, addrs: Addrs, _busy: Option<Busy>) {
-    let level = &crate::http::default_server(&config, addrs.0).level;
+    let level = &crate::http::server_when_read(&config, addrs.0, addrs.3.as_deref(), None).level;
+    let first_timeout = crate::http::default_server(&config, addrs.0).level.client_header_timeout;
     let (limits, keepalive) = (level.large_header_buffers, (level.keepalive_requests, level.keepalive_timeout, level.keepalive_time));
     let lingers = level.lingering_close.is_some().then(|| crate::http::lingering(level));
     let send = crate::http::send_timeout(level);
@@ -1225,7 +1225,7 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
     frame(&mut c.out, SETTINGS, 0, 0, &[&[0, 3][..], &(concurrent as u32).to_be_bytes(), &[0, 4], &(c.preread as u32).to_be_bytes(), &[0, 5, 0, 0xff, 0xff, 0xff]].concat());
     frame(&mut c.out, WINDOW_UPDATE, 0, 0, &((MAX_WINDOW - 65535) as u32).to_be_bytes());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let (mut preface, mut failed, mut partial, mut reads, mut idle) = (false, None, None::<(u32, Instant)>, true, None::<(u64, Instant)>);
+    let (mut preface, mut begun, mut failed, mut partial, mut reads, mut idle) = (false, false, None, None::<(u32, Instant)>, true, None::<(u64, Instant)>);
     if let Some(tcp) = stream.tcp().filter(|_| level.tcp_nodelay && !crate::http::nodelay_settled(&config, addrs.0, addrs.3.is_some())) { let _ = tcp.set_nodelay(true); }
     loop {
         if crate::http::shutting() && !c.goaway { c.goaway(); }
@@ -1286,7 +1286,9 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
         recycle(out);
         c.written();
         if c.goaway && c.streams.is_empty() { return crate::http::close(&mut stream, lingers).await }
-        let unasked = c.streams.is_empty() && if c.requests == 0 { c.block.is_none() } else { partial.is_none() || c.block.as_ref().is_some_and(|b| b.3) };
+        let refused = c.block.as_ref().is_some_and(|b| b.3);
+        begun |= c.requests > 0 || partial.is_some() && !refused;
+        let unasked = c.streams.is_empty() && (partial.is_none() || refused);
         idle = unasked.then(|| idle.filter(|i| i.0 == c.requests).unwrap_or_else(|| (c.requests, Instant::now())));
         tokio::select! {
             n = lend(&mut stream, &mut buf, usize::MAX), if failed.is_none() && !c.paused => match n { Ok(n) if n > 0 => { c.received += n as u64; reads = true; } _ => return },
@@ -1297,7 +1299,7 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
             }
             () = crate::http::SHUTDOWN.notified() => {}
             () = tokio::time::sleep_until(wake.unwrap_or(c.started).into()), if wake.is_some() => c.expire(partial.take().filter(|p| p.1.elapsed() >= header_timeout).map(|p| p.0)),
-            () = tokio::time::sleep(if c.requests == 0 { HEADER_TIMEOUT.saturating_sub(c.started.elapsed()) } else { c.keepalive.1.saturating_sub(idle.map_or(Duration::ZERO, |i| i.1.elapsed())) }), if idle.is_some() && !c.keepalive.1.is_zero() => c.goaway(),
+            () = tokio::time::sleep(if !begun { first_timeout.saturating_sub(c.started.elapsed()) } else { c.keepalive.1.saturating_sub(idle.map_or(Duration::ZERO, |i| i.1.elapsed())) }), if idle.is_some() && (!begun || !c.keepalive.1.is_zero()) => c.goaway(),
         }
     }
 }
