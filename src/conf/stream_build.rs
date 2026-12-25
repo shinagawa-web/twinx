@@ -6,7 +6,7 @@ use super::stream::{GroupLoad, StreamLevel, StreamLogs, StreamRead, StreamServer
 pub(super) fn apply(level: StreamLevel, s: &mut crate::stream_proxy::Server, zones: &[Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>]) {
     (s.sets, s.real_ip_from, s.access, s.cert_vars) = (level.sets, level.real_ip_from, level.access, level.cert_vars);
     s.conn_limits = crate::limit::built_conn(&level.conn_limits, zones);
-    (s.requests, s.responses, s.pass, s.pass_name, s.pass_var, s.pass_to, s.ret, s.bind) = (level.requests as usize, level.responses.map(|n| n as usize), level.pass.as_ref().map(crate::unix::of), level.pass_name, level.pass_var, level.pass_to, level.ret, level.bind);
+    (s.requests, s.responses, s.pass, s.pass_name, s.pass_var, s.pass_to, s.ret, s.bind) = (level.requests as usize, level.responses.map(|n| n as usize), level.pass.first().map(crate::unix::of), level.pass_name, level.pass_var, level.pass_to, level.ret, level.bind);
     (s.connect_timeout, s.timeout, s.preread_timeout, s.proxy_protocol_timeout, s.ssl_handshake_timeout, s.resolver_timeout) = (level.connect_timeout, level.timeout, level.preread_timeout, level.proxy_protocol_timeout, level.ssl_handshake_timeout, level.resolver_timeout);
     (s.proxy_protocol, s.download_rate, s.upload_rate, s.conn_dry_run, s.conn_log_level) = (level.proxy_protocol, level.download_rate, level.upload_rate, level.conn_dry_run, level.conn_log_level);
     (s.server_name, s.names, s.name_regexes) = (level.server_name, level.names, level.name_regexes);
@@ -39,6 +39,7 @@ pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: &[Arc<crate::limi
     let ssl: Vec<Socket> = read.iter().flat_map(|r| r.server.ssl_listen.clone()).collect();
     let proxied: Vec<Socket> = read.iter().flat_map(|r| r.server.proxy_protocol_listen.clone()).collect();
     let mut log_caches: HashMap<usize, Arc<Cache>> = HashMap::new();
+    let mut implicit: HashMap<String, Arc<crate::stream_proxy::Group>> = HashMap::new();
     read.into_iter().map(|StreamRead { mut server, level, .. }| {
         let mut built = crate::stream_proxy::Server {
             logs: level.access_log.iter().map(|&i| Arc::clone(&logs[i])).collect(),
@@ -46,7 +47,7 @@ pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: &[Arc<crate::limi
             error_log: files.errors(&level.error_log),
             maps: Arc::clone(&maps),
             resolver: level.resolver.and_then(|id| resolvers.get(&id).cloned()),
-            group: level.pass_group.as_deref().and_then(|name| named_group(groups, name)).cloned(),
+            group: level.pass_group.as_deref().and_then(|name| named_group(groups, name)).cloned().or_else(|| implicit_group(&level, &mut implicit)),
             ..crate::stream_proxy::Server::default()
         };
         if level.pass_var.is_some() { built.groups = Arc::clone(groups) }
@@ -82,6 +83,13 @@ pub(super) type BuiltGroups = Arc<Vec<Arc<crate::stream_proxy::Group>>>;
 
 pub(super) fn build_groups(groups: Vec<StreamUpstream>, resolvers: &super::plain_build::BuiltResolvers) -> BuiltGroups {
     Arc::new(groups.into_iter().map(|plain| Arc::new(built_group(plain, resolvers))).collect())
+}
+
+fn implicit_group(level: &StreamLevel, known: &mut HashMap<String, Arc<crate::stream_proxy::Group>>) -> Option<Arc<crate::stream_proxy::Group>> {
+    let (name, _) = level.pass_name.as_deref().filter(|_| level.pass.len() > 1)?.rsplit_once(':')?;
+    let key = format!("{}:{}", name.to_ascii_lowercase(), crate::unix::of(&level.pass[0]).port());
+    let peer = |addr: &Socket| crate::stream_proxy::Peer { name: addr.to_string(), addr: crate::unix::of(addr), weight: 1, down: false, backup: false, max_fails: 1, fail_timeout: std::time::Duration::from_secs(10), max_conns: 0 };
+    Some(Arc::clone(known.entry(key).or_insert_with(|| Arc::new(crate::stream_proxy::Group::new(name.to_string(), level.pass.iter().map(peer).collect())))))
 }
 
 fn named_group<'a>(groups: &'a [Arc<crate::stream_proxy::Group>], name: &str) -> Option<&'a Arc<crate::stream_proxy::Group>> {

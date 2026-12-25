@@ -11,7 +11,7 @@ use twinx_engine::conf::analysis::regex_sample;
 use twinx_engine::conf::log::log_cache_params;
 use twinx_engine::conf::main::{account, default_user};
 use twinx_engine::conf::ssl::ssl_to;
-use twinx_engine::conf::stream::stream_upstream;
+use twinx_engine::conf::stream::stream_upstream_addrs;
 use twinx_engine::conf::upstream::peer;
 use twinx_engine::directive_checks::nginx_has;
 use twinx_engine::hash::{HashKeys, hash_init};
