@@ -162,27 +162,36 @@ struct Args {
 const SIGNALS: [(&str, c_int); 4] = [("stop", SIGTERM), ("quit", SIGQUIT), ("reopen", SIGUSR1), ("reload", SIGHUP)];
 
 fn args(list: &[String]) -> Result<Args, String> {
-    let mut values = [("-p", PREFIX), ("-c", "conf/nginx.conf"), ("-e", "logs/error.log"), ("-g", "")].map(|(o, v)| (o, v.to_string()));
+    let mut values = [('p', PREFIX, "directory name"), ('c', "conf/nginx.conf", "file name"), ('e', "logs/error.log", "file name"), ('g', "", "parameter")]
+        .map(|(o, v, needs)| (o, v.to_string(), needs));
     let (mut help, mut version, mut test, mut dump, mut quiet, mut signal) = (false, false, false, false, false, None);
     let mut it = list.iter();
     while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "-h" | "-?" | "--help" => help = true,
-            "-V" | "-v" => version = true,
-            "-t" => test = true,
-            "-T" => (test, dump) = (true, true),
-            "-q" => quiet = true,
-            "-s" => {
-                let name = it.next().ok_or("option \"-s\" requires parameter")?;
-                signal = Some(SIGNALS.iter().find(|(n, _)| n == name).ok_or_else(|| format!("invalid option: \"-s {name}\""))?.1);
-            }
-            _ => {
-                let slot = values.iter_mut().find(|(o, _)| o == arg).ok_or_else(|| format!("invalid option: \"{arg}\""))?;
-                slot.1 = it.next().cloned().ok_or_else(|| format!("option \"{arg}\" requires an argument"))?;
+        if arg == "--help" { help = true; continue }
+        let mut letters = arg.strip_prefix('-').ok_or_else(|| format!("invalid option: \"{arg}\""))?.chars();
+        while let Some(letter) = letters.next() {
+            let mut value = |needs: &str| {
+                let joined = std::mem::replace(&mut letters, "".chars()).as_str();
+                if joined.is_empty() { it.next().cloned().ok_or_else(|| format!("option \"-{letter}\" requires {needs}")) } else { Ok(joined.to_string()) }
+            };
+            match letter {
+                'h' | '?' => help = true,
+                'V' | 'v' => version = true,
+                't' => test = true,
+                'T' => (test, dump) = (true, true),
+                'q' => quiet = true,
+                's' => {
+                    let name = value("parameter")?;
+                    signal = Some(SIGNALS.iter().find(|(n, _)| *n == name).ok_or_else(|| format!("invalid option: \"-s {name}\""))?.1);
+                }
+                _ => {
+                    let slot = values.iter_mut().find(|(o, ..)| *o == letter).ok_or_else(|| format!("invalid option: \"{letter}\""))?;
+                    slot.1 = value(slot.2)?;
+                }
             }
         }
     }
-    let [p, c, e, g] = values.map(|(_, v)| v);
+    let [p, c, e, g] = values.map(|(_, v, _)| v);
     Ok(Args { help, prefix: p.into(), conf: c.into(), error_log: e.into(), globals: g, version, test, dump, quiet, signal })
 }
 
@@ -1426,8 +1435,13 @@ mod tests {
         assert_eq!((a.test, a.dump, a.quiet, a.signal), (true, true, true, Some(SIGUSR1)));
         assert_eq!(args(&strings(&["-s", "x"])).unwrap_err(), "invalid option: \"-s x\"");
         assert_eq!(args(&strings(&["-s"])).unwrap_err(), "option \"-s\" requires parameter");
-        assert_eq!(args(&strings(&["-x"])).unwrap_err(), "invalid option: \"-x\"");
-        assert_eq!(args(&strings(&["-p"])).unwrap_err(), "option \"-p\" requires an argument");
+        assert_eq!(args(&strings(&["-x"])).unwrap_err(), "invalid option: \"x\"");
+        assert_eq!(args(&strings(&["-p"])).unwrap_err(), "option \"-p\" requires directory name");
+        let a = args(&strings(&["-tqp/t/", "-cnginx.conf", "-eerror.log", "-gpid x;", "-sreload", "-"])).unwrap();
+        assert_eq!((a.test, a.quiet, a.signal, a.prefix.to_str(), a.conf.to_str()), (true, true, Some(SIGHUP), Some("/t/"), Some("nginx.conf")));
+        assert_eq!((a.error_log.to_str(), a.globals.as_str()), (Some("error.log"), "pid x;"));
+        assert_eq!(args(&strings(&["-tx"])).unwrap_err(), "invalid option: \"x\"");
+        assert_eq!(args(&strings(&["x"])).unwrap_err(), "invalid option: \"x\"");
     }
 
     #[test]
