@@ -8,6 +8,8 @@ pub const TOO_MANY_OPEN: &str = "failed (24: Too many open files)";
 
 pub const TOO_LARGE: &str = "is too large to be read here";
 
+pub const MAX_NESTED: usize = 64;
+
 const FILE_BUFFER: usize = 4096;
 
 pub trait Files {
@@ -18,7 +20,7 @@ pub trait Files {
     fn complete(&self) -> bool { true }
     fn whole(&self) -> bool { false }
     fn nginx_prefix(&self) -> Option<&Path> { None }
-    fn deepest(&self) -> usize { usize::MAX }
+    fn deepest(&self) -> usize { MAX_NESTED }
     fn mtime(&self, _: &Path) -> Option<i64> { None }
     fn arch(&self) -> &str { DEFAULT_ARCH }
 }
@@ -892,6 +894,27 @@ pub(crate) mod tests {
         fn glob(&self, pattern: &Path) -> Option<Vec<PathBuf>> {
             self.files.glob(pattern)
         }
+    }
+
+    #[test]
+    fn blocks_nested_deeper_than_the_limit_are_refused() {
+        let nested = |block: &str, n: usize| format!("{}{}", format!("{block} {{\n").repeat(n), "}\n".repeat(n));
+        let read = |text: &str, files: &Mem| parse(text, Path::new("/c/main.conf"), files).map(|d| d.len());
+        let deep = |at: &str| Err(format!("blocks are nested too deeply to be read here in {at}"));
+        let none = Mem(vec![]);
+        let line = MAX_NESTED + 1;
+        assert_eq!(read(&nested("location /", MAX_NESTED), &none), Ok(1));
+        for n in [line, 100_000] { assert_eq!(read(&nested("location /", n), &none), deep(&format!("/c/main.conf:{line}"))); }
+        assert_eq!(read(&"a_by_lua_block {\n".repeat(100_000), &none), deep(&format!("/c/main.conf:{line}")));
+        let lua = |n: usize| format!("{}a_by_lua_block {{ {} }}\n{}", "location / {\n".repeat(n), nested("if", 1000), "}\n".repeat(n));
+        assert_eq!(read(&lua(MAX_NESTED - 1), &none), Ok(1));
+        assert_eq!(read(&lua(MAX_NESTED), &none), deep(&format!("/c/main.conf:{line}")));
+        let included = Mem(vec![("/c/b.conf", "a {\nb {\n}\n}\n")]);
+        let including = |n: usize| format!("{}include b.conf;\n{}", "a {\n".repeat(n), "}\n".repeat(n));
+        assert_eq!(read(&including(MAX_NESTED - 2), &included), Ok(1));
+        assert_eq!(read(&including(MAX_NESTED - 1), &included), deep("/c/b.conf:2"));
+        let (parsed, error) = read_up_to_error(&nested("a", 100_000), Path::new("/c/main.conf"), Path::new("/c"), &none);
+        assert_eq!((parsed.directives.len(), error), (1, deep(&format!("/c/main.conf:{line}")).err()));
     }
 
     #[test]
