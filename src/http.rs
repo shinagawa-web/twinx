@@ -2773,7 +2773,7 @@ fn sub_filter(level: &Level, r: &Request, resp: &mut Response, m: Box<crate::sub
     if r.method == "HEAD" { return; }
     if streamed {
         let values = level.sub_filter.iter().map(|(_, v)| crate::vars::bytes(&v.render(r, &Sent::default()))).collect();
-        return coded(resp, Coder::sub(crate::sub::Streaming::new(m, values, level.sub_filter_once)));
+        return code_with(resp, Coder::sub(crate::sub::Streaming::new(m, values, level.sub_filter_once)));
     }
     (resp.body, resp.cached) = (m.replace(resp.bytes(), level.sub_filter_once, |i| crate::vars::bytes(&level.sub_filter[i].1.render(r, &Sent::default()))), None);
 }
@@ -3975,15 +3975,15 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     }
     let (adding, mut subbing, including) = (adds(level, &resp), subs(level, r, &resp), ssis(level, &resp));
     let encoded = subbing.is_some() && resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && !h.1.is_empty());
-    let recharsets = resp.ctype.as_deref().and_then(|t| overriding(level, r, &resp.upstream).unwrap_or_else(|| destination(level, r, t))).is_some();
+    let recharsets = resp.ctype.as_deref().and_then(|t| overriding(level, r, &resp.upstream).unwrap_or_else(|| destination(level, r, t)).filter(|to| charset_from(level, r, t, to).is_some())).is_some();
     let gzipped = |resp: &Response| resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && h.1.eq_ignore_ascii_case("gzip"));
     let piecewise = [200, 206].contains(&resp.status) && !adding && subbing.is_none() && !including && !(level.gunzip && gzipped(&resp));
     if resp.slices.is_some() {
         let held = if piecewise && (resp.status == 206 || header(r, "range").is_none()) { level.postpone_output } else { u64::MAX };
         Box::pin(held_slices(level, r, &mut resp, held)).await;
     }
-    let unbuffered = resp.rest.as_ref().is_some_and(|rest| rest.sizes.is_err());
-    let streamed_sub = subbing.is_some() && !adding && !including && unbuffered && streams(r, &resp) && !encoded && !recharsets && !gzips(level, &resp);
+    let large = resp.file.is_some() && resp.len() as u64 > PIECE && r.method != "HEAD";
+    let streamed_sub = subbing.is_some() && !adding && !including && (large || streams(r, &resp)) && !encoded && !recharsets && !gzips(level, &resp);
     if (adding || subbing.is_some() && !streamed_sub || including) && r.method != "HEAD" {
         finish(&mut resp, (level, r)).await;
         load(r, level, &mut resp);
@@ -4458,6 +4458,10 @@ fn streams(r: &Request, resp: &Response) -> bool {
 fn coded(resp: &mut Response, coder: Coder) {
     recoded(resp);
     resp.unknown_length = true;
+    code_with(resp, coder);
+}
+
+fn code_with(resp: &mut Response, coder: Coder) {
     match (&mut resp.rest, &mut resp.file, &mut resp.slices) { (Some(rest), ..) => rest.coder = Some(Box::new(coder)), (_, Some(file), _) => file.coder = Some(Box::new(coder)), (_, _, Some(s)) => slice_coded(&mut resp.body, s, coder), _ => {} }
 }
 
@@ -5451,9 +5455,13 @@ fn overriding(level: &Level, r: &Request, upstream: &crate::vars::Lines) -> Opti
     Some(Some(to))
 }
 
+fn charset_from(level: &Level, r: &Request, ctype: &str, to: &str) -> Option<String> {
+    crate::charset::param(ctype).map(str::to_string).or_else(|| level.source_charset.as_ref().map(|t| t.render(r, &Sent::default()))).filter(|from| !from.eq_ignore_ascii_case(to))
+}
+
 fn set_charset(level: &Level, r: &Request, resp: &mut Response, to: String) {
     let ctype = resp.ctype.as_deref().unwrap_or_default();
-    let from = crate::charset::param(ctype).map(str::to_string).or_else(|| level.source_charset.as_ref().map(|t| t.render(r, &Sent::default()))).filter(|from| !from.eq_ignore_ascii_case(&to));
+    let from = charset_from(level, r, ctype, &to);
     let table = from.as_ref().map(|from| crate::charset::table(&level.charset_maps, from, &to).ok_or(from));
     if let Some(Err(from)) = table { return error_log(level, r, &format!("no \"charset_map\" between the charsets \"{from}\" and \"{to}\"")) }
     let coded = resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && !h.1.is_empty());
