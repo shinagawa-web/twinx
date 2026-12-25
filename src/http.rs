@@ -4100,10 +4100,12 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     let (mut resp, mut level, mut last) = answer(server, r, parsed, found, Some(&mut *stream)).await;
     if precondition_fails(r, &resp) { *resp = special(412); }
     let mut pages = 0;
+    let mut own = false;
     loop {
         let from = redirected.as_deref().unwrap_or(r);
         let intercepted = if resp.fastcgi { level.fastcgi_intercept_errors } else { !resp.proxied || if level.grpc { level.grpc_intercept_errors } else if level.scgi { level.scgi_intercept_errors } else if level.uwsgi { level.uwsgi_intercept_errors } else { level.proxy_intercept_errors } };
         let Some(ep) = error_page_for(&level.error_page, resp.status, intercepted && (resp.status, resp.logged) != (LEFT, Some(400))) else { break };
+        own |= matches!(resp.status, 400 | 413 | 414 | 495..=497 | 500 | 501);
         let recursive = level.recursive_error_pages;
         let auth = |h: &&Field| resp.proxied && resp.status == 401 && h.0.eq_ignore_ascii_case("www-authenticate");
         let kept: Vec<_> = resp.headers.iter().filter(|h| auth(h) || !resp.proxied && h.0.eq_ignore_ascii_case("location")).cloned().collect();
@@ -4144,6 +4146,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         if !recursive { break }
     }
     let base = redirected.as_deref().unwrap_or(r);
+    own |= resp.generated;
     if (495..=497).contains(&resp.status) && resp.generated { resp.status = 400; }
     let r = last.as_deref().unwrap_or(base);
     if level.msie_refresh && resp.generated && [301, 302].contains(&resp.status) && header(r, "user-agent").is_some_and(crate::browser::msie) { refresh(&mut resp); }
@@ -4256,7 +4259,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     let passed = resp.proxied && (!r.shared.trailers.borrow().is_empty() || resp.rest.as_ref().is_some_and(|rest| rest.trailers.is_some() || rest.slot.is_some())) && r.method != "HEAD" && ![204, 304].contains(&status);
     let h2 = (unknown || trailing || passed) && !upgraded && multiplexed(&r.line);
     let chunked = (unknown || trailing) && http11(&r.line) && level.chunked && !upgraded && !resp.http09 && status >= 200 || h2;
-    let keepalive = parsed.is_ok() && keepalive(r) && keeps_alive(r, level) && !shutting() && ![400, 413, 414, 500, 501].contains(&status) && (chunked || !unknown) && !upgraded && !r.shared.unread.borrow().as_ref().is_some_and(Unread::broken);
+    let keepalive = parsed.is_ok() && keepalive(r) && keeps_alive(r, level) && !shutting() && !(own && [400, 413, 414, 500, 501].contains(&status)) && (chunked || !unknown) && !upgraded && !r.shared.unread.borrow().as_ref().is_some_and(Unread::broken);
     let mut out = buffer();
     if !silent && !http09(r.line.as_bytes()) && !resp.http09 {
         let line = resp.status_line.as_deref().map(|l| &**l).filter(|line| line.starts_with(&[100, 10, 1].map(|d| b'0' + (status / d % 10) as u8)));
