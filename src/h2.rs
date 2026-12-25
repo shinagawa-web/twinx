@@ -3645,6 +3645,49 @@ mod tests {
         })
     }
 
+    type Seen = Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>;
+
+    fn plays_as_seen(head: &str, parts: &[&str], waits: &[usize], closes: bool) -> (std::net::SocketAddr, crate::http::tests::Told<()>, Seen) {
+        let seen = Arc::new((std::sync::Mutex::new(0), std::sync::Condvar::new()));
+        let pieces: Vec<_> = after_head(head, parts, 0).into_iter().map(|p| p.1).zip([0].into_iter().chain(waits.iter().copied())).collect();
+        let upstream_seen = seen.clone();
+        let (addr, told) = listening::<()>(move |_, mut s, _| {
+            let (pieces, seen) = (pieces.clone(), upstream_seen.clone());
+            std::thread::spawn(move || {
+                let mut got = Vec::new();
+                while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let mut part = [0; 1024];
+                    match std::io::Read::read(&mut s, &mut part) { Ok(n @ 1..) => got.extend_from_slice(&part[..n]), _ => return }
+                }
+                for (piece, wait) in pieces {
+                    let (count, ready) = &*seen;
+                    let held = ready.wait_timeout_while(count.lock().unwrap(), Duration::from_secs(30), |n| *n < wait).unwrap().1.timed_out();
+                    if held || std::io::Write::write_all(&mut s, &piece).is_err() { return }
+                }
+                if !closes { let _ = std::io::Read::read(&mut s, &mut [0; 1]); }
+            });
+        });
+        (addr, told, seen)
+    }
+
+    fn got_as_seen(head: &str, parts: &[&str], waits: &[usize], directives: &str) -> Vec<(usize, i64, String)> {
+        let (addr, _told, seen) = plays_as_seen(head, parts, waits, false);
+        let (second, mut times) = (crate::clock::seconds(), Vec::new());
+        let all = crate::stream::block_on(async {
+            let mut c = Client::new(&passing(addr, directives), 1 << 20).await;
+            let asked = Instant::now();
+            c.get(1, "GET").await;
+            let all = c.all_telling(1, || {
+                times.push((asked.elapsed().as_millis() as usize, chrono::Utc::now().timestamp() - second));
+                *seen.0.lock().unwrap() += 1;
+                seen.1.notify_all();
+            }).await;
+            c.close().await;
+            all
+        });
+        times.into_iter().zip(all).map(|((ms, seconds), (_, text))| (ms, seconds, text)).collect()
+    }
+
     const OK: &str = ":status: 200;";
     const OK4: &str = ":status: 200;content-length: 4;";
 
@@ -3664,25 +3707,7 @@ mod tests {
             (DELIMITED, &["ab", "cd", ""], [1, 1], true, "", vec![OK, "abcd|"]),
             (&length, &["", "ab", "cd"], [1, 2], false, "proxy_buffering off;", vec![OK4, "ab", "cd|"]),
         ], |(head, parts, waits, closes, directives, want)| {
-            let seen = Arc::new((std::sync::Mutex::new(0), std::sync::Condvar::new()));
-            let pieces: Vec<_> = after_head(head, parts, 0).into_iter().map(|p| p.1).zip([0].into_iter().chain(waits)).collect();
-            let upstream_seen = seen.clone();
-            let (addr, _told) = listening::<()>(move |_, mut s, _| {
-                let (pieces, seen) = (pieces.clone(), upstream_seen.clone());
-                std::thread::spawn(move || {
-                    let mut got = Vec::new();
-                    while !got.windows(4).any(|w| w == b"\r\n\r\n") {
-                        let mut part = [0; 1024];
-                        match std::io::Read::read(&mut s, &mut part) { Ok(n @ 1..) => got.extend_from_slice(&part[..n]), _ => return }
-                    }
-                    for (piece, wait) in pieces {
-                        let (count, ready) = &*seen;
-                        let held = ready.wait_timeout_while(count.lock().unwrap(), Duration::from_secs(30), |n| *n < wait).unwrap().1.timed_out();
-                        if held || std::io::Write::write_all(&mut s, &piece).is_err() { return }
-                    }
-                    if !closes { let _ = std::io::Read::read(&mut s, &mut [0; 1]); }
-                });
-            });
+            let (addr, _told, seen) = plays_as_seen(head, parts, &waits, closes);
             let all = crate::stream::block_on(async {
                 let mut c = Client::new(&passing(addr, directives), 1 << 20).await;
                 c.get(1, "GET").await;
@@ -4093,20 +4118,27 @@ mod tests {
         let log = log_path("streams");
         let (length, data) = (LENGTH.replace("30000", "5000"), "x".repeat(2500));
         let to_log = format!("access_log {} f;", log.display());
-        at_once(["limit_rate 2000;", "limit_rate 2000; proxy_limit_rate 1m;"], |directives| {
-            let all = got(&after_head(&length, &[&data, &data], 100), false, &format!("{directives} {to_log}"), "GET");
-            let last = all.last().unwrap().0;
-            assert!((600..3500).contains(&last) && all[1].0 < 300, "{:?}", all.iter().map(|f| (f.0, f.1.len())).collect::<Vec<_>>());
+        let chunk = format!("9c4\r\n{data}\r\n");
+        let (whole, chunks) = ([data.as_str(), &data], [chunk.as_str(), &chunk, "0\r\n\r\n"]);
+        let answers = [(length.as_str(), &whole[..], &[1][..]), (CHUNKED, &chunks, &[2, 2])];
+        at_once(answers.into_iter().flat_map(|a| ["limit_rate 2000;", "limit_rate 2000; proxy_limit_rate 1m;"].map(|d| (a, d))), |((head, parts, waits), directives)| {
+            let mut sent = 0;
+            for (ms, seconds, text) in got_as_seen(head, parts, waits, &format!("{directives} {to_log}")).into_iter().skip(1) {
+                assert!(ms >= sent * 1000 / 2000, "{directives} {sent} bytes were sent before {ms} ms");
+                sent += text.trim_end_matches('|').len();
+                assert!(sent <= 2000 * (seconds as usize + 1), "{directives} {sent} bytes came within {seconds} turns of the second");
+            }
+            assert_eq!(sent, 5000, "{directives}");
         });
         let _ = logged(&log);
         let body = |text: &str| text.split(' ').take(3).map(|n| n.parse::<usize>().unwrap()).collect::<Vec<_>>();
         let mut bytes = Vec::new();
-        for (head, pieces, directives, data) in [
-            (length.replace("5000", "4"), &["ab", "cd"][..], "", 4), (CHUNKED.to_string(), &["2\r\nab\r\n", "2\r\ncd\r\n0\r\n\r\n"], "", 4),
-            (CHUNKED.to_string(), &["4\r\nabcd\r\n0\r\n\r\n"], "", 4), (length.replace("5000", "4"), &["ab", "cd"], "add_trailer Xyz 123;", 4),
-            (CHUNKED.to_string(), &["2\r\nab\r\n", "zz\r\nz"], "", 2),
+        for (head, pieces, wait, directives, data) in [
+            (length.replace("5000", "4"), &["ab", "cd"][..], 1, "", 4), (CHUNKED.to_string(), &["2\r\nab\r\n", "2\r\ncd\r\n0\r\n\r\n"], 2, "", 4),
+            (CHUNKED.to_string(), &["4\r\nabcd\r\n0\r\n\r\n"], 0, "", 4), (length.replace("5000", "4"), &["ab", "cd"], 1, "add_trailer Xyz 123;", 4),
+            (CHUNKED.to_string(), &["2\r\nab\r\n", "zz\r\nz"], 2, "", 2),
         ] {
-            got(&after_head(&head, pieces, 30), false, &format!("{directives} {to_log}"), "GET");
+            got_as_seen(&head, pieces, &[wait], &format!("{directives} {to_log}"));
             let line = body(&logged(&log));
             assert_eq!(line[..2], [200, data], "{head} {pieces:?}");
             bytes.push(line[2] - line[1]);
