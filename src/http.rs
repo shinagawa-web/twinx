@@ -1946,7 +1946,7 @@ struct Store { file: Option<Box<StoreFile>>, zone: Option<Arc<crate::cache::Zone
 type Logged = (Vec<(Arc<crate::log::Log>, usize)>, u64, String);
 
 #[derive(Debug, Default)]
-struct Kept { body: Option<Body>, data: Vec<u8>, file: Option<Spooled>, seen: usize, failed: bool, ended: bool }
+struct Kept { body: Option<Body>, data: Vec<u8>, file: Option<Spooled>, seen: usize, failed: bool, ended: bool, trailers: bool }
 
 #[derive(Debug)]
 struct Spooled(std::fs::File, Option<PathBuf>);
@@ -2065,7 +2065,7 @@ async fn finish_with(resp: &mut Response, (level, r): (&Level, &Request), (keep,
     let (read, ended, why);
     let (keep, max) = if rest.store.is_some() { (true, usize::MAX) } else { (keep, max) };
     let framed = rest.framed();
-    (resp.body, read, ended, resp.cut, why) = read_body(&mut rest.conn.as_mut().unwrap().stream, &rest.answer[rest.end..], (framed, rest.chunked, keep, max), rest.rate, rest.wait, rest.slot.as_ref()).await;
+    (resp.body, read, ended, resp.cut, why) = read_body(&mut rest.conn.as_mut().unwrap().stream, &rest.answer[rest.end..], (framed, (rest.chunked, level.proxy_pass_trailers), keep, max), rest.rate, rest.wait, rest.slot.as_ref()).await;
     if let Some(cut) = &mut resp.cut { cut.length = rest.length; }
     if let Some(t) = rest.trailers.as_ref().filter(|_| resp.cut.is_none()) {
         let any = t.take(&mut rest.conn.as_mut().unwrap().stream, Some(rest.wait.unwrap_or_default())).await;
@@ -2103,12 +2103,12 @@ async fn store_discarding(resp: &mut Response, mut rest: Box<Rest>, (level, r): 
         }
     }
     let store = rest.store.take();
+    if came == Came::Malformed && let Some(body) = store.as_ref().and_then(|s| s.raw.body.as_ref()) { why = body.malformed(); }
     let cut = store.as_ref().is_none_or(|s| s.raw.cut(failed));
     resp.cut = cut.then(|| Box::new(Cut { length: rest.length, malformed: came == Came::Malformed, failed: None }));
     if let Some(t) = rest.trailers.as_ref().filter(|_| !cut) { t.take(&mut rest.conn.as_mut().unwrap().stream, Some(rest.wait.unwrap_or_default())).await; }
     if let Some(store) = store.filter(|_| !cut) && store.over(rest.conn.as_mut()).await { store.put(); }
     note(resp, &mut rest, read);
-    if came == Came::Malformed { why = "upstream sent invalid chunked response".to_string(); }
     if cut && !why.is_empty() { log_at(level, r, "error", &format!("{why} while reading upstream"), &rest.url()); }
     rest.give_back(came == Came::Whole { followed: false }, !cut);
 }
@@ -2274,7 +2274,7 @@ impl Rest {
         let length = self.length.filter(|_| self.slot.is_none()).map(|n| n as u64);
         let Some(store) = self.store.as_mut() else { return Came::More };
         if store.raw.body.is_none() {
-            store.raw.body = Some(Body::new(length, self.chunked));
+            store.raw.body = Some(Body::new(length, self.chunked).keep_trailers(store.raw.trailers));
             store.keep(&self.answer[self.end..]);
         }
         store.keep(piece)
@@ -5092,9 +5092,10 @@ impl Incoming<'_> {
     fn log(&self) {
         let Some(from) = self.rest.as_ref() else { return };
         let failed = from.slot.as_ref().filter(|slot| slot.lock().unwrap().end == crate::h2::End::Failed).map(failed_over_h2);
+        let malformed = self.buffers.malformed();
         let (severity, msg) = match self.buffers.came() {
             _ if failed.is_some() => ("error", failed.as_deref().unwrap_or_default()),
-            _ if self.malformed && self.why.is_empty() => ("error", "upstream sent invalid chunked response"),
+            _ if self.malformed && self.why.is_empty() => ("error", malformed.as_str()),
             Came::Whole { followed: true } if from.slot.is_none() => ("warn", if from.chunked { "upstream sent data after final chunk" } else { MORE }),
             _ if self.resp.cut.is_none() => return,
             _ if self.why.is_empty() => ("error", PREMATURE),
@@ -5201,7 +5202,10 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
             unless_aborted(level, stream, std::pin::pin!(incoming.next(true))).await?;
         }
         if incoming.pause() { unless_aborted(level, stream, std::pin::pin!(incoming.finish())).await?; }
-        if incoming.malformed { return Some(true) }
+        if incoming.malformed {
+            let headed = incoming.buffers.bad_trailer() && of.1.line.ends_with(" HTTP/2.0") && !head.is_empty();
+            return Some(!headed || head_alone(stream, head, pace, time).await)
+        }
         while !lent.is_empty() || incoming.spool.left() > 0 || incoming.buffers.ready > 0 || incoming.ended && ending.is_some() {
             if pace.until.is_some_and(|until| !incoming.ended && !unbuffered && until > Instant::now()) {
                 if let Err(written) = Box::pin(behind(stream, &[], 0, pace, &mut incoming)).await { return written }
@@ -5277,6 +5281,10 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
     recycle_body(std::mem::take(&mut incoming.buffers.data));
     recycle_body(lent);
     Some(true)
+}
+
+fn head_alone<'a>(stream: &'a mut Stream, head: &'a [u8], pace: &'a mut Pace, time: Option<Duration>) -> std::pin::Pin<Box<dyn Future<Output = bool> + 'a>> {
+    Box::pin(async move { send(stream, &[head], pace, time).await })
 }
 
 fn ends_after_the_store(chunked: bool, unsent: usize, postponed: u64) -> bool {
@@ -6689,12 +6697,12 @@ async fn kept_answer(mut resp: Response, (level, r, prefix): (&Level, &Request, 
             }
             Ok(t) => t,
         };
-        let store = Store { file: None, zone: Some(zone.clone()), keys: (main, key, md5), head: (resp.status, kept.0, kept.1.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect()), told: (length, line, resp.upstream.clone()), times: (valid.0, valid.1, crate::cache::stale_if_error(&resp.upstream, &level.proxy_ignore_headers)), vary: vary.filter(|names| !names.is_empty()).map_or_else(Default::default, |names| (names, r.headers.to_vec())), raw: Kept::default(), lock, refreshed: None, temp, filling: None, log: (level.error_log.clone(), r.shared.number, About(r, "", None).to_string()) };
+        let store = Store { file: None, zone: Some(zone.clone()), keys: (main, key, md5), head: (resp.status, kept.0, kept.1.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect()), told: (length, line, resp.upstream.clone()), times: (valid.0, valid.1, crate::cache::stale_if_error(&resp.upstream, &level.proxy_ignore_headers)), vary: vary.filter(|names| !names.is_empty()).map_or_else(Default::default, |names| (names, r.headers.to_vec())), raw: Kept { trailers: level.proxy_pass_trailers, ..Kept::default() }, lock, refreshed: None, temp, filling: None, log: (level.error_log.clone(), r.shared.number, About(r, "", None).to_string()) };
         if unsatisfiable {} else if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put_body(&resp.body); }
     } else if let Some(to) = level.proxy_store.as_ref().filter(|_| cache.is_none() && r.method == "GET" && resp.status == 200 && !resp.unbuffered && !resp.generated) {
         let path = to.as_ref().map_or_else(|| file_path(level, r, prefix), |t| os_path(&t.render(r, &Sent::default())));
         let mtime = resp.upstream.iter().find(|h| h.0.eq_ignore_ascii_case("last-modified")).and_then(|h| expires::http_time(&h.1));
-        let store = Store { log: (level.error_log.clone(), r.shared.number, About(r, "", None).to_string()), ..Store::file(StoreFile { path, temp: (level.proxy_temp_path.clone(), level.proxy_temp_levels.clone()), access: level.proxy_store_access, mtime }) };
+        let store = Store { log: (level.error_log.clone(), r.shared.number, About(r, "", None).to_string()), raw: Kept { trailers: level.proxy_pass_trailers, ..Kept::default() }, ..Store::file(StoreFile { path, temp: (level.proxy_temp_path.clone(), level.proxy_temp_levels.clone()), access: level.proxy_store_access, mtime }) };
         if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put_body(&resp.body); }
     }
     if r.shared.updater { finish_discarding(&mut resp, (level, r)).await; }
@@ -7256,9 +7264,9 @@ fn upstream_header(line: &str) -> Option<(&str, &str)> {
     Some((name, value))
 }
 
-async fn read_body(s: &mut Stream, after: &[u8], (length, chunked, keep, max): (Option<usize>, bool, bool, usize), rate: u64, wait: Option<Duration>, slot: Option<&crate::h2::Slot>) -> (Vec<u8>, usize, bool, Option<Box<Cut>>, String) {
+async fn read_body(s: &mut Stream, after: &[u8], (length, (chunked, trailers), keep, max): (Option<usize>, (bool, bool), bool, usize), rate: u64, wait: Option<Duration>, slot: Option<&crate::h2::Slot>) -> (Vec<u8>, usize, bool, Option<Box<Cut>>, String) {
     let (mut intake, mut chunk, mut failed, mut malformed, mut why) = (Intake::new(rate, after.len()), Vec::new(), false, false, PREMATURE.to_string());
-    let (mut body, mut data, mut read, mut got) = (Body::new(length.filter(|_| slot.is_none()).map(|n| n as u64), chunked), Vec::new(), after.len(), false);
+    let (mut body, mut data, mut read, mut got) = (Body::new(length.filter(|_| slot.is_none()).map(|n| n as u64), chunked).keep_trailers(trailers), Vec::new(), after.len(), false);
     let (mut came, mut over) = (body.take(after, &mut data), false);
     while came == Came::More {
         if data.len() > max { over = true; break }
@@ -7284,7 +7292,7 @@ async fn read_body(s: &mut Stream, after: &[u8], (length, chunked, keep, max): (
     }
     if !keep { data.clear(); }
     let cut = (over || body.cut(failed)).then(|| Box::new(Cut { length, malformed: malformed || came == Came::Malformed, failed: None }));
-    if came == Came::Malformed { why = "upstream sent invalid chunked response".to_string(); }
+    if came == Came::Malformed { why = body.malformed(); }
     let why = if cut.is_none() || why.is_empty() { String::new() } else { format!("{why} while reading upstream") };
     (data, read, came == Came::Whole { followed: false }, cut, why)
 }
@@ -8189,7 +8197,7 @@ pub(crate) mod tests {
             });
             let mut s = Stream::Pipe(theirs.into());
             let length = (!chunked).then_some(total);
-            let got = read_body(&mut s, b"", (length, chunked, keep, usize::MAX), 0, None, None).await;
+            let got = read_body(&mut s, b"", (length, (chunked, false), keep, usize::MAX), 0, None, None).await;
             drop(writer.await.unwrap());
             (got.0.len(), got.0.capacity(), got.2, got.3.is_none())
         });
@@ -8584,7 +8592,7 @@ pub(crate) mod tests {
                     }
                 });
                 let mut s = Stream::Pipe(theirs.into());
-                let got = read_body(&mut s, b"", ((!chunked).then_some(300_000), chunked, true, 4096), 0, None, None).await;
+                let got = read_body(&mut s, b"", ((!chunked).then_some(300_000), (chunked, false), true, 4096), 0, None, None).await;
                 drop(s);
                 writer.await.unwrap();
                 (got.0.len(), got.2, got.3.is_some())
