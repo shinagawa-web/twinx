@@ -42,7 +42,7 @@ stream {
 
     server {
         listen       127.0.0.1:8080;
-        return "first";
+        return "$pid first";
     }
 
     server {
@@ -172,18 +172,31 @@ is(tls_line(8083), 'engine second', 'engine key after reload');
 
 sub reload {
 	my ($t) = @_;
-	my $line = '';
+	my ($old) = answer();
+	return 'no answer before reload' unless $old;
 
 	kill 'HUP', $t->read_file('nginx.pid') =~ /(\d+)/;
 
-	for (1 .. 50) {
-		my $s = IO::Socket::INET->new('127.0.0.1:' . port(8080));
-		$line = $s ? $s->getline() // '' : '';
-		last if $line eq 'second';
+	my $line = '';
+
+	for (1 .. 100) {
+		(my $pid, $line) = answer();
+		last if $line eq 'second' && $pid != $old;
 		select undef, undef, undef, 0.1;
 	}
 
-	return $line;
+	for (1 .. 100) {
+		return $line unless kill 0, $old;
+		select undef, undef, undef, 0.1;
+	}
+
+	return "old worker $old still runs";
+}
+
+sub answer {
+	my $s = IO::Socket::INET->new('127.0.0.1:' . port(8080));
+	my $line = $s ? $s->getline() // '' : '';
+	return $line =~ /^(\d+) (\w+)$/ ? ($1, $2) : (0, '');
 }
 
 sub tls_line {
