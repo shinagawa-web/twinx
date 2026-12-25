@@ -89,14 +89,16 @@ fn want_pktinfo(socket: &tokio::net::UdpSocket, addr: SocketAddr) -> bool {
 #[cfg(not(target_os = "linux"))]
 fn want_pktinfo(_: &tokio::net::UdpSocket, _: SocketAddr) -> bool { false }
 
-pub async fn recv(socket: &tokio::net::UdpSocket, buf: &mut [u8], raw: bool) -> std::io::Result<(usize, SocketAddr, Option<IpAddr>)> {
+type Received = ((usize, SocketAddr, Option<IpAddr>), Option<crate::unix::Held>);
+
+async fn recv(socket: &tokio::net::UdpSocket, buf: &mut [u8], raw: bool) -> std::io::Result<Received> {
     #[cfg(target_os = "linux")]
     if raw {
         use std::os::fd::AsRawFd;
         return socket.async_io(tokio::io::Interest::READABLE, || sys::recv(socket.as_raw_fd(), buf)).await
     }
     let _ = raw;
-    socket.recv_from(buf).await.map(|(n, peer)| (n, peer, None))
+    socket.recv_from(buf).await.map(|(n, peer)| ((n, peer, None), None))
 }
 
 pub async fn send(socket: &tokio::net::UdpSocket, data: &[u8], peer: SocketAddr, source: Option<IpAddr>) -> std::io::Result<usize> {
@@ -147,13 +149,14 @@ mod sys {
         }
     }
 
-    fn unix(addr: &libc::sockaddr_storage, len: libc::socklen_t) -> SocketAddr {
+    fn unix(addr: &libc::sockaddr_storage, len: libc::socklen_t) -> (SocketAddr, Option<crate::unix::Held>) {
         use std::os::unix::ffi::OsStrExt;
         let a = unsafe { &*std::ptr::from_ref(addr).cast::<libc::sockaddr_un>() };
         let n = (len as usize).saturating_sub(std::mem::offset_of!(libc::sockaddr_un, sun_path)).min(a.sun_path.len());
         let path: Vec<u8> = a.sun_path[..n].iter().map(|&c| c as u8).take_while(|&c| c != 0).collect();
-        if path.is_empty() { return crate::unix::PEER }
-        crate::unix::addr(std::path::Path::new(std::ffi::OsStr::from_bytes(&path)))
+        if path.is_empty() { return (crate::unix::PEER, None) }
+        let held = crate::unix::Held::new(std::path::Path::new(std::ffi::OsStr::from_bytes(&path)));
+        (held.addr(), Some(held))
     }
 
     fn storage(addr: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
@@ -179,7 +182,7 @@ mod sys {
         (storage, len as libc::socklen_t)
     }
 
-    pub fn recv(fd: RawFd, buf: &mut [u8]) -> io::Result<(usize, SocketAddr, Option<IpAddr>)> {
+    pub fn recv(fd: RawFd, buf: &mut [u8]) -> io::Result<super::Received> {
         let mut from: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
         let mut control = [0u64; 16];
         let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
@@ -192,7 +195,7 @@ mod sys {
         msg.msg_controllen = std::mem::size_of_val(&control) as _;
         let n = unsafe { libc::recvmsg(fd, &raw mut msg, 0) };
         if n < 0 { return Err(io::Error::last_os_error()) }
-        let peer = if msg.msg_namelen == 0 || libc::c_int::from(from.ss_family) == libc::AF_UNIX { unix(&from, msg.msg_namelen) } else { name(&from).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "recvmsg() gave no inet address"))? };
+        let (peer, held) = if msg.msg_namelen == 0 || libc::c_int::from(from.ss_family) == libc::AF_UNIX { unix(&from, msg.msg_namelen) } else { (name(&from).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "recvmsg() gave no inet address"))?, None) };
         let mut to = None;
         unsafe {
             let mut c = libc::CMSG_FIRSTHDR(&raw const msg);
@@ -211,7 +214,7 @@ mod sys {
                 c = libc::CMSG_NXTHDR(&raw const msg, c);
             }
         }
-        Ok((n as usize, peer, to))
+        Ok(((n as usize, peer, to), held))
     }
 
     pub fn send(fd: RawFd, data: &[u8], peer: SocketAddr, source: IpAddr) -> io::Result<usize> {
@@ -257,7 +260,7 @@ async fn receive(config: Arc<Config>, socket: Rc<tokio::net::UdpSocket>, addr: S
     let limit = |addr: SocketAddr| config.stream.iter().filter(|s| s.udp_listen.contains(&addr)).min_by_key(|s| !s.udp_defaults.contains(&addr)).map_or(0, |s| s.requests);
     let raw = crate::unix::is(&addr) || (addr.ip().is_unspecified() && want_pktinfo(&socket, addr));
     loop {
-        let Ok((n, peer, to)) = recv(&socket, &mut buf, raw).await else { tokio::time::sleep(std::time::Duration::from_millis(10)).await; continue };
+        let Ok(((n, peer, to), path)) = recv(&socket, &mut buf, raw).await else { tokio::time::sleep(std::time::Duration::from_millis(10)).await; continue };
         let data = buf[..n].to_vec();
         let key = (peer, to);
         let listen = to.map(|ip| SocketAddr::new(ip, addr.port())).filter(|l| addr.ip().is_unspecified() && config.stream.iter().any(|s| s.udp_listen.contains(l))).unwrap_or(addr);
@@ -288,7 +291,11 @@ async fn receive(config: Arc<Config>, socket: Rc<tokio::net::UdpSocket>, addr: S
             None if addr.ip().is_unspecified() => socket.local_addr().unwrap_or(addr),
             None => addr,
         };
-        crate::clock::spawn_local(crate::stream_proxy::serve_udp(config.clone(), datagrams, (listen, peer, local)));
+        let session = crate::stream_proxy::serve_udp(config.clone(), datagrams, (listen, peer, local));
+        crate::clock::spawn_local(async move {
+            session.await;
+            drop(path);
+        });
     }
 }
 
@@ -330,7 +337,7 @@ mod tests {
             client.connect(("127.0.0.2", addr.port())).await.unwrap();
             client.send(b"q").await.unwrap();
             let mut buf = [0u8; 8];
-            let (n, peer, to) = recv(&socket, &mut buf, true).await.unwrap();
+            let ((n, peer, to), _held) = recv(&socket, &mut buf, true).await.unwrap();
             assert_eq!((n, peer, to), (1, client.local_addr().unwrap(), Some("127.0.0.2".parse().unwrap())));
             send(&socket, b"ab", peer, to).await.unwrap();
             assert_eq!(client.recv(&mut buf).await.unwrap(), 2);
@@ -350,13 +357,13 @@ mod tests {
             let client = std::os::unix::net::UnixDatagram::bind(dir.join("c.sock")).unwrap();
             client.send_to(b"q", dir.join("s.sock")).unwrap();
             let mut buf = [0u8; 8];
-            let (n, peer, to) = recv(&socket, &mut buf, true).await.unwrap();
+            let ((n, peer, to), _held) = recv(&socket, &mut buf, true).await.unwrap();
             assert_eq!((n, crate::unix::ip(&peer), to), (1, format!("unix:{}", dir.join("c.sock").display()), None));
             send(&socket, b"ab", peer, to).await.unwrap();
             assert_eq!(client.recv(&mut buf).unwrap(), 2);
             let unbound = std::os::unix::net::UnixDatagram::unbound().unwrap();
             unbound.send_to(b"z", dir.join("s.sock")).unwrap();
-            assert_eq!(recv(&socket, &mut buf, true).await.unwrap().1, crate::unix::PEER);
+            assert_eq!(recv(&socket, &mut buf, true).await.unwrap().0.1, crate::unix::PEER);
             assert!(send(&socket, b"x", crate::unix::PEER, None).await.is_err());
             std::fs::remove_dir_all(dir).unwrap();
         });
