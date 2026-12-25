@@ -762,6 +762,25 @@ pub(crate) struct Origin {
     pub expired: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub received: Option<Rc<std::cell::Cell<usize>>>,
     pub fields: Option<crate::h2::AskedHead>,
+    pub sending: Option<Arc<std::sync::OnceLock<Answering>>>,
+}
+
+#[derive(Debug)]
+pub struct Answering { pub timeout: Option<Duration>, logs: Vec<(Arc<crate::log::Log>, usize)>, number: u64, about: String }
+
+impl Answering {
+    fn new(level: &Level, r: &Request) -> Self {
+        let info = crate::conf::LEVELS.iter().position(|l| *l == "info");
+        let logs: Vec<_> = level.error_log.iter().filter(|l| info >= Some(l.1)).cloned().collect();
+        let about = if logs.is_empty() { String::new() } else { About(r, "", None).to_string() };
+        Self { timeout: send_timeout(level), logs, number: r.shared.number, about }
+    }
+
+    pub fn timed_out(&self, named: bool) {
+        if self.logs.is_empty() { return }
+        let about = self.about.rsplit_once(", host: \"").filter(|_| !named).map_or_else(|| self.about.clone(), |(about, _)| format!("{about}\n"));
+        log_about(&self.logs, "info", "client timed out (110: Connection timed out) while sending response to client", (self.number, &about));
+    }
 }
 
 struct Client {
@@ -4114,6 +4133,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         let rate = if resp.unbuffered { 0 } else { r.shared.limit_rate.get().unwrap_or_else(|| size(&level.limit_rate)) };
         Pace::new(rate, size(&level.limit_rate_after), r.started.sec)
     };
+    stream.sending(|| Answering::new(level, r));
     let (mut written, mut bytes, mut body, mut trailers, mut data);
     if let Some(rest) = resp.rest.take() {
         (written, (bytes, data), trailers) = if !chunked && rest.all_here() {

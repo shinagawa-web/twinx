@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::IoSlice;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -25,7 +25,7 @@ pub enum Stream {
 pub enum Pipe { Duplex(tokio::io::DuplexStream), Answer(Box<Answer>) }
 
 #[derive(Debug)]
-pub struct Answer { to: Held, handing: Option<Handing>, asked: Asked }
+pub struct Answer { to: Held, handing: Option<Handing>, asked: Asked, sending: Option<Arc<OnceLock<crate::http::Answering>>> }
 
 #[derive(Debug)]
 pub enum Asked { Nothing, Parts(Parts) }
@@ -114,7 +114,7 @@ pub enum Came { Head(crate::h2::Answered), Bytes(usize) }
 pub fn answer(most: usize, asked: Asked, hands: bool) -> (Reads, Stream) {
     let held = Held(Arc::new(Mutex::new(Hold { most, ..Hold::default() })));
     let handing = hands.then(Handing::default);
-    (Reads(held.clone()), Stream::Pipe(Pipe::Answer(Box::new(Answer { to: held, handing, asked }))))
+    (Reads(held.clone()), Stream::Pipe(Pipe::Answer(Box::new(Answer { to: held, handing, asked, sending: None }))))
 }
 
 fn listen(waits: &mut Option<Waker>, cx: &Context) {
@@ -263,6 +263,14 @@ impl AsyncWrite for Pipe {
 impl Stream {
     pub fn handing(&mut self) -> Option<&mut Option<Handing>> {
         match self { Stream::Pipe(Pipe::Answer(a)) => Some(&mut a.handing).filter(|h| h.is_some()), _ => None }
+    }
+
+    pub fn tell_sending(&mut self, to: Option<Arc<OnceLock<crate::http::Answering>>>) {
+        if let Stream::Pipe(Pipe::Answer(a)) = self { a.sending = to; }
+    }
+
+    pub fn sending(&self, how: impl FnOnce() -> crate::http::Answering) {
+        if let Stream::Pipe(Pipe::Answer(a)) = self && let Some(to) = &a.sending { let _ = to.set(how()); }
     }
 
     pub fn tcp(&self) -> Option<&TcpStream> {
