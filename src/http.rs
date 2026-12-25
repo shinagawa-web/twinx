@@ -32,7 +32,7 @@ pub(crate) use twinx_engine::script::Script;
 #[cfg(test)]
 use twinx_engine::script::{escape_args, unescape_redirect};
 use twinx_engine::script::escape_uri;
-use crate::vars::{Evaluate, Part, Render, Template};
+use crate::vars::{Evaluate, Part, Render, Template, Var};
 use crate::expires;
 use crate::shm::{Counted, Phase, Stat};
 use crate::upstream::{Addr, Conn, Held, Peer, Upstream};
@@ -3736,7 +3736,12 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     let mut broken = None;
     let refuses = |(headers, _, status): &(crate::vars::Lines, usize, u16), seen: &Seen| !level.fastcgi_no_cache.is_empty() && {
         let statuses = format!("{}{status}", &seen.statuses[..seen.last]);
-        any_set(&level.fastcgi_no_cache, r, &Sent { status: *status, upstream: headers.clone(), upstream_addr: Some(seen.addrs.clone()), upstream_status: Some(statuses), ..Sent::default() })
+        let (ctype, fields) = if tests_head(&level.fastcgi_no_cache) {
+            let ctype = headers.named("content-type").next().filter(|_| !fastcgi_hidden(level, "content-type")).map(|v| v.to_string().into());
+            let fields = fastcgi_fields(headers).into_iter().filter(|h| !fastcgi_hidden(level, &h.0)).collect();
+            head_sent(level, r, Response { status: *status, ctype, headers: fields, upstream: headers.clone(), upstream_addr: Some(seen.addrs.clone()), upstream_status: Some(statuses.clone()), upstream_time: Some(seen.times.clone()), upstream_bytes: Some(seen.bytes.clone()), ..Response::default() })
+        } else { Default::default() };
+        any_set(&level.fastcgi_no_cache, r, &Sent { status: *status, ctype, headers: fields, upstream: headers.clone(), upstream_addr: Some(seen.addrs.clone()), upstream_status: Some(statuses), ..Sent::default() })
     };
     let redirects = |head: &crate::vars::Lines| !ignored("x-accel-redirect") && head.iter().any(|h| h.0.eq_ignore_ascii_case("x-accel-redirect"));
     let mut refused;
@@ -4307,6 +4312,17 @@ fn add_headers(level: &Level, r: &Request, resp: &mut Response, added: bool, rep
     if let Some(lent) = lent { give_back(resp, lent); }
 }
 
+const ADDED: &[u16] = &[200, 201, 204, 206, 301, 302, 303, 304, 307, 308];
+
+fn expire(level: &Level, r: &Request, resp: &mut Response, added: bool) {
+    let expires = level.expires.as_ref().filter(|_| added).and_then(|e| expires::parse(&rendered(e, r, resp)));
+    let modified = |resp: &Response| resp.headers.iter().find(|h| h.0.eq_ignore_ascii_case("last-modified")).and_then(|h| chrono::DateTime::parse_from_rfc2822(&h.1).ok()).map(|t| t.timestamp());
+    if let Some((e, cc)) = expires.and_then(|e| expires::headers(e, modified(resp))) {
+        resp.headers.retain(|h| !h.0.eq_ignore_ascii_case("expires") && !h.0.eq_ignore_ascii_case("cache-control"));
+        resp.headers.extend([("Expires".into(), e.into()), ("Cache-Control".into(), cc.into())]);
+    }
+}
+
 fn header_filters(level: &Level, r: &Request, resp: &mut Response, added: bool, subbing: Option<bool>) {
     let uncharset = subbing.map(|streamed| (resp.ctype.clone(), streamed));
     if let Some(to) = resp.ctype.as_deref().and_then(|t| overriding(level, r, &resp.upstream).unwrap_or_else(|| destination(level, r, t))) { set_charset(level, r, resp, to); }
@@ -4438,14 +4454,8 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
             }
         }
     }
-    const ADDED: &[u16] = &[200, 201, 204, 206, 301, 302, 303, 304, 307, 308];
     let added = ADDED.contains(&resp.status);
-    let expires = level.expires.as_ref().filter(|_| added).and_then(|e| expires::parse(&rendered(e, r, &mut resp)));
-    let modified = |resp: &Response| resp.headers.iter().find(|h| h.0.eq_ignore_ascii_case("last-modified")).and_then(|h| chrono::DateTime::parse_from_rfc2822(&h.1).ok()).map(|t| t.timestamp());
-    if let Some((e, cc)) = expires.and_then(|e| expires::headers(e, modified(&resp))) {
-        resp.headers.retain(|h| !h.0.eq_ignore_ascii_case("expires") && !h.0.eq_ignore_ascii_case("cache-control"));
-        resp.headers.extend([("Expires".into(), e.into()), ("Cache-Control".into(), cc.into())]);
-    }
+    expire(level, r, &mut resp, added);
     let so_far = |resp: Response, trailers: Vec<(String, String)>| {
         Sent { status: resp.status, ctype: resp.ctype, headers: resp.headers, upstream: resp.upstream, trailers, upstream_addr: resp.upstream_addr, upstream_status: resp.upstream_status, upstream_time: resp.upstream_time, upstream_bytes: resp.upstream_bytes, proxy_host: resp.proxy_host, ..Sent::default() }
     };
@@ -6041,10 +6051,28 @@ fn any_set(templates: &[Template], r: &Request, sent: &Sent) -> bool {
     templates.iter().any(|t| !matches!(t.render(r, sent).as_str(), "" | "0"))
 }
 
+fn tests_head(templates: &[Template]) -> bool {
+    templates.iter().flat_map(|t| &t.0).any(|p| matches!(p, Part::Var(Var::SentHttp(_) | Var::Map(_) | Var::Geo(_) | Var::Split(_) | Var::Set(..))))
+}
+
+fn head_sent(level: &Level, r: &Request, mut head: Response) -> (Option<Cow<'static, str>>, Vec<Field>) {
+    if !r.shared.updater && !r.shared.subrequest {
+        not_modified(r, level, &mut head);
+        let status = match r.shared.err_status.get() { 0 => head.status, status => status };
+        let added = ADDED.contains(&status);
+        expire(level, r, &mut head, added);
+        add_headers(level, r, &mut head, added, true);
+    }
+    (head.ctype, head.headers)
+}
+
 fn proxy_no_cache(level: &Level, r: &Request, resp: &mut Response) -> bool {
     if level.proxy_no_cache.is_empty() { return false }
     use std::mem::take;
-    let sent = Sent { status: resp.status, upstream: take(&mut resp.upstream), upstream_addr: resp.upstream_addr.take(), upstream_status: resp.upstream_status.take(), upstream_time: resp.upstream_time.take(), upstream_bytes: resp.upstream_bytes.take(), proxy_host: resp.proxy_host.take(), ..Sent::default() };
+    let (ctype, headers) = if tests_head(&level.proxy_no_cache) {
+        head_sent(level, r, Response { status: resp.status, ctype: resp.ctype.clone(), headers: resp.headers.clone(), upstream: resp.upstream.clone(), upstream_addr: resp.upstream_addr.clone(), upstream_status: resp.upstream_status.clone(), upstream_time: resp.upstream_time.clone(), upstream_bytes: resp.upstream_bytes.clone(), proxy_host: resp.proxy_host.clone(), unconditional: resp.unconditional, ..Response::default() })
+    } else { Default::default() };
+    let sent = Sent { status: resp.status, ctype, headers, upstream: take(&mut resp.upstream), upstream_addr: resp.upstream_addr.take(), upstream_status: resp.upstream_status.take(), upstream_time: resp.upstream_time.take(), upstream_bytes: resp.upstream_bytes.take(), proxy_host: resp.proxy_host.take(), ..Sent::default() };
     let set = any_set(&level.proxy_no_cache, r, &sent);
     (resp.upstream, resp.upstream_addr, resp.upstream_status, resp.upstream_time, resp.upstream_bytes, resp.proxy_host) = (sent.upstream, sent.upstream_addr, sent.upstream_status, sent.upstream_time, sent.upstream_bytes, sent.proxy_host);
     set
@@ -6634,7 +6662,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let accel = |name: &str| resp.upstream.named(name).next().filter(|_| !ignored(name)).map(str::to_string);
     if let Some(rate) = accel("x-accel-limit-rate").and_then(|v| v.parse().ok()) { r.shared.limit_rate.set(rate); }
     if let Some(to) = accel("x-accel-redirect") { return accel_redirect(resp, to) }
-    let untouched = cache.is_some() && !resp.headers.iter().any(|h| ["set-cookie", "location", "refresh"].iter().any(|n| h.0.eq_ignore_ascii_case(n)));
+    let untouched = cache.is_some() && !tests_head(&level.proxy_no_cache) && !resp.headers.iter().any(|h| ["set-cookie", "location", "refresh"].iter().any(|n| h.0.eq_ignore_ascii_case(n)));
     let early = untouched.then(|| proxy_no_cache(level, r, &mut resp));
     let kept = cache.map(|_| if early == Some(true) { Unmasked::default() } else { (resp.ctype.as_deref().map(str::to_string), resp.headers.clone()) });
     if up.sticky_cookie.is_some() { sent.proxy_host.clone_from(&resp.proxy_host); }
