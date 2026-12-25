@@ -593,7 +593,7 @@ fn retired() -> bool {
     PLACES.with_borrow(|p| p.retired)
 }
 
-fn not_enough(n: usize) -> String {
+pub(crate) fn not_enough(n: usize) -> String {
     format!("{} [alert] {}#0: {n} worker_connections are not enough\n", crate::clock::local().format("%Y/%m/%d %H:%M:%S"), std::process::id())
 }
 

@@ -871,12 +871,12 @@ enum Up {
     Tcp(TcpStream),
     Unix(tokio::net::UnixStream),
     Tls(Box<crate::stream::Stream>),
-    Udp(tokio::net::UdpSocket),
+    Udp(tokio::net::UdpSocket, crate::http::Seat),
 }
 
 impl Up {
     async fn close(&mut self) {
-        match self { Up::Tcp(s) => { let _ = s.shutdown().await; } Up::Unix(s) => { let _ = s.shutdown().await; } Up::Tls(s) => close(s).await, Up::Udp(_) => {} }
+        match self { Up::Tcp(s) => { let _ = s.shutdown().await; } Up::Unix(s) => { let _ = s.shutdown().await; } Up::Tls(s) => close(s).await, Up::Udp(..) => {} }
     }
 }
 
@@ -1088,7 +1088,7 @@ async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: 
     let rates = (rate(&server.upload_rate), rate(&server.download_rate));
     let Some((mut up, started)) = connect(server, session).await else { if session.status.get() == 200 { session.status.set(502) } return (Some(client), End::Done) };
     up = match (up, server.proxy_ssl.as_ref().and_then(|s| s.get())) {
-        (up, None) | (up @ (Up::Unix(_) | Up::Tls(_) | Up::Udp(_)), _) => up,
+        (up, None) | (up @ (Up::Unix(_) | Up::Tls(_) | Up::Udp(..)), _) => up,
         (Up::Tcp(mut s), Some(base)) => {
             if let Some(h) = head.take() && s.write_all(&h).await.is_err() { session.status.set(502); return (Some(client), End::Done) }
             let now = crate::vars::Now::default();
@@ -1143,7 +1143,7 @@ async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: 
             if !first.is_empty() && (s.write_all(&first).await.is_err() || s.flush().await.is_err()) { return (Some(client), End::Up(up)) }
             until_halted(pipe(&mut client, &mut **s, server.timeout, rates, traffic, (server.half_close, server.buffer))).await
         }
-        Up::Udp(_) => return (Some(client), End::Up(up)),
+        Up::Udp(..) => return (Some(client), End::Up(up)),
     };
     let t = traffic;
     let ended = |upstream| format!("{} disconnected, bytes from/to client:{}/{}, bytes from/to upstream:{}/{}", if upstream { "upstream" } else { "client" }, t.received.get(), t.sent.get(), t.upstream_received.get(), t.upstream_sent.get());
@@ -1296,6 +1296,15 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
                     None => { session.error(&server.error_log, ERROR, &format!("bind({a}) failed while connecting to upstream"), true); return None }
                 },
             };
+            let seat = match crate::http::seat() {
+                Ok(seat) => seat,
+                Err(n) => {
+                    session.error(&server.error_log, ALERT, &format!("{n} worker_connections are not enough while connecting to upstream"), true);
+                    session.status.set(500);
+                    session.free(false);
+                    return None
+                }
+            };
             match udp_to(addr, local) {
                 Ok(s) => {
                     session.upstream.borrow_mut().connect = Some(started.elapsed());
@@ -1303,7 +1312,7 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
                         let local = s.local_addr().map(|a| a.to_string()).unwrap_or_default();
                         format!("udp proxy {local} connected to {}", crate::unix::show(&addr))
                     }, true);
-                    return Some((Up::Udp(s), started))
+                    return Some((Up::Udp(s, seat), started))
                 }
                 Err(e) => { session.unconnected(server, &addr, &e); session.free(true); continue }
             }
@@ -1331,7 +1340,7 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
                 session.free(false);
                 session.upstream.borrow_mut().connect = Some(started.elapsed());
                 session.info(&server.error_log, || {
-                    let local = match &up { Up::Tcp(s) => s.local_addr().map(|a| a.to_string()).unwrap_or_default(), Up::Unix(_) | Up::Tls(_) | Up::Udp(_) => "unix:".into() };
+                    let local = match &up { Up::Tcp(s) => s.local_addr().map(|a| a.to_string()).unwrap_or_default(), Up::Unix(_) | Up::Tls(_) | Up::Udp(..) => "unix:".into() };
                     format!("proxy {local} connected to {}", crate::unix::show(&addr))
                 }, true);
                 return Some((up, started))
@@ -1402,6 +1411,12 @@ async fn pass_back(up: &tokio::net::UdpSocket, client: &tokio::net::UdpSocket, (
     })).await
 }
 
+pub fn refused_udp(config: &crate::conf::Config, addr: &SocketAddr, n: usize) {
+    let Some(server) = config.stream.by_address().udp.get(addr) else { return };
+    let line = crate::http::not_enough(n);
+    server.error_log.iter().filter(|l| l.1 <= ALERT).for_each(|l| drop(l.0.write_all(line.as_bytes())));
+}
+
 pub async fn serve_udp(config: Arc<crate::conf::Config>, datagrams: Datagrams, (addr, peer, local): (SocketAddr, SocketAddr, SocketAddr)) {
     let Some(server) = config.stream.by_address().udp.get(&addr) else { return };
     let session = Session::new(&server.maps, (addr, peer, local), true);
@@ -1446,7 +1461,7 @@ async fn udp_session(server: &Server, session: &Session<'_>, mut d: Datagrams) {
         session.status.set(500);
         return
     }
-    let Some((Up::Udp(up), started)) = connect(server, session).await else { if session.status.get() == 200 { session.status.set(502) } return };
+    let Some((Up::Udp(up, _seat), started)) = connect(server, session).await else { if session.status.get() == 200 { session.status.set(502) } return };
     let (mut requests, mut responses) = (1usize, 0usize);
     let mut reading = true;
     if up.send(&d.first).await.is_ok() { t.upstream_sent.set(d.first.len() as u64) }

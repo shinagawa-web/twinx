@@ -279,6 +279,10 @@ async fn receive(config: Arc<Config>, socket: Rc<tokio::net::UdpSocket>, addr: S
             None => data,
         };
         drop(held);
+        let seat = match crate::http::seat() {
+            Ok(seat) => seat,
+            Err(n) => { crate::stream_proxy::refused_udp(&config, &addr, n); continue }
+        };
         next += 1;
         let (to, more) = tokio::sync::mpsc::unbounded_channel();
         if limit != 1 && shared { sessions.borrow_mut().insert(key, (next, 1, to)); }
@@ -292,10 +296,12 @@ async fn receive(config: Arc<Config>, socket: Rc<tokio::net::UdpSocket>, addr: S
             None => addr,
         };
         let session = crate::stream_proxy::serve_udp(config.clone(), datagrams, (listen, peer, local));
-        crate::clock::spawn_local(async move {
+        let mut session = Box::pin(async move {
             session.await;
-            drop(path);
+            drop((path, seat));
         });
+        let ended = std::future::poll_fn(|cx| std::task::Poll::Ready(session.as_mut().poll(cx).is_ready())).await;
+        if !ended { crate::clock::spawn_local(session); }
     }
 }
 
