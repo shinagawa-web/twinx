@@ -9,7 +9,10 @@ const NGINX_STATE: usize = 8192 + 16 + (1 << 17) + 131072 + (5 << 14);
 pub struct Coder { coding: Coding, out: Vec<u8>, ready: usize, taken: usize, begun: bool, flush: bool, to: Option<std::rc::Rc<crate::vars::Shared>> }
 
 #[derive(Debug)]
-enum Coding { Gzip(Gzip), Gunzip(Gunzip), Recode(Box<[u8; 256]>), Sub(Box<crate::sub::Streaming>) }
+enum Coding { Gzip(Gzip), Gunzip(Gunzip), Recode(Box<[u8; 256]>), Sub(Box<crate::sub::Streaming>), Chain(Box<Chain>) }
+
+#[derive(Debug)]
+struct Chain { first: Coder, second: Coder, all: Option<bool> }
 
 struct Gzip { deflate: Deflate, crc: Crc, held: bool, filled: bool, postpone: usize, waiting: Option<Vec<u8>>, from: usize, no_buffer: bool, size: usize, number: usize }
 
@@ -120,6 +123,10 @@ impl Coder {
         Coder::new(Coding::Sub(Box::new(streaming)), Vec::new())
     }
 
+    pub fn then(self, second: Coder) -> Coder {
+        Coder::new(Coding::Chain(Box::new(Chain { first: self, second, all: None })), Vec::new())
+    }
+
     fn new(coding: Coding, out: Vec<u8>) -> Coder {
         Coder { coding, out, ready: 0, taken: 0, begun: false, flush: false, to: None }
     }
@@ -160,6 +167,11 @@ impl Coder {
                 self.ready = self.out.len();
                 true
             }
+            Coding::Chain(chain) => {
+                let all = chain.code(&mut self.out, data, flush, cut)?;
+                self.ready = self.out.len();
+                all
+            }
         };
         if all { (self.taken, self.begun) = (0, false); }
         Ok(all)
@@ -177,6 +189,7 @@ impl Coder {
             Coding::Gunzip(gunzip) => if gunzip.at != At::End { return Err("inflate() returned -5 on response end".to_string()) },
             Coding::Recode(_) => {}
             Coding::Sub(streaming) => streaming.end(&mut self.out),
+            Coding::Chain(chain) => chain.end(&mut self.out)?,
         }
         self.ready = self.out.len();
         Ok(())
@@ -189,6 +202,38 @@ impl Coder {
     pub fn written(&mut self) {
         self.out.drain(..self.ready);
         self.ready = 0;
+    }
+}
+
+impl Chain {
+    fn code(&mut self, out: &mut Vec<u8>, data: &[u8], flush: bool, cut: bool) -> Result<bool, String> {
+        loop {
+            let first = match self.all { Some(all) => all, None => self.first.code(data, flush, cut)? };
+            self.all = Some(first);
+            let second = self.second.code(self.first.ready(), flush && first, cut && first)?;
+            out.extend_from_slice(self.second.ready());
+            self.second.written();
+            if second {
+                self.first.written();
+                self.all = None;
+                if first { return Ok(true) }
+            }
+            if !out.is_empty() { return Ok(false) }
+        }
+    }
+
+    fn end(&mut self, out: &mut Vec<u8>) -> Result<(), String> {
+        self.first.end()?;
+        while !self.first.ready().is_empty() {
+            let all = self.second.code(self.first.ready(), false, false)?;
+            out.extend_from_slice(self.second.ready());
+            self.second.written();
+            if all { self.first.written(); }
+        }
+        self.second.end()?;
+        out.extend_from_slice(self.second.ready());
+        self.second.written();
+        Ok(())
     }
 }
 
@@ -325,6 +370,29 @@ mod tests {
             coder.written();
             if all { return Ok(parts) }
         }
+    }
+
+    #[test]
+    fn coders_follow_each_other() {
+        let mut table: [u8; 256] = std::array::from_fn(|n| n as u8);
+        table[usize::from(b'l')] = b'L';
+        let plain = text(600_000);
+        let wanted: Vec<u8> = plain.iter().map(|&c| table[usize::from(c)]).collect();
+        for (postpone, flush) in [(0, false), (0, true), (1 << 20, false)] {
+            let mut coder = Coder::recode(&table).then(Coder::gzip(None).shaped((postpone, false, (0, 0))));
+            let mut out: Vec<u8> = plain.chunks(200_000).flat_map(|c| coded(&mut coder, c, flush).unwrap().concat()).collect();
+            out.extend(ended(&mut coder));
+            let mut got = Vec::new();
+            flate2::read::GzDecoder::new(&out[..]).read_to_end(&mut got).unwrap();
+            assert!(got == wanted);
+        }
+        let mut coder = Coder::gunzip().then(Coder::recode(&table));
+        let mut out = coded(&mut coder, &gzipped(&plain), false).unwrap().concat();
+        out.extend(ended(&mut coder));
+        assert!(out == wanted);
+        let mut coder = Coder::gunzip().then(Coder::recode(&table));
+        coded(&mut coder, &gzipped(&plain)[..1000], false).unwrap();
+        assert!(coder.end().is_err());
     }
 
     fn ended(coder: &mut Coder) -> Vec<u8> {

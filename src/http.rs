@@ -4898,7 +4898,8 @@ fn coded(resp: &mut Response, coder: Coder) {
 }
 
 fn code_with(resp: &mut Response, coder: Coder) {
-    match (&mut resp.rest, &mut resp.file, &mut resp.slices) { (Some(rest), ..) => rest.coder = Some(Box::new(coder)), (_, Some(file), _) => file.coder = Some(Box::new(coder)), (_, _, Some(s)) => slice_coded(&mut resp.body, s, coder), _ => {} }
+    let place = match (&mut resp.rest, &mut resp.file, &mut resp.slices) { (Some(rest), ..) => &mut rest.coder, (_, Some(file), _) => &mut file.coder, (_, _, Some(s)) => return slice_coded(&mut resp.body, s, coder), _ => return };
+    *place = Some(Box::new(match place.take() { Some(first) => first.then(coder), None => coder }));
 }
 
 async fn pass<E: FnOnce(&Response, &mut Vec<u8>) -> Vec<(String, String)>>(stream: &mut Stream, rest: Box<Rest>, resp: &mut Response, head: (&[u8], bool), mut pace: Pace, of: (&Level, &Request), ending: E) -> (bool, (usize, usize), Vec<(String, String)>) {
