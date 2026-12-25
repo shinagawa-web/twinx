@@ -2885,6 +2885,7 @@ async fn sub_read<'a>(server: &'a Server, (at, done): (&Level, &Request), resp: 
     if !nested { flow.borrow_mut().push(Passing::Out(body.len())); }
     match if nested { Box::pin(ssi_answered(server, (at, done), resp, body, vars, flow)).await } else { Ok(body) } {
         Ok(body) if in_memory && body.len() > limit => (Err(Some(TOO_BIG.to_string())), failed, limit),
+        Ok(_) if in_memory && resp.status >= 300 => (Ok(Vec::new()), failed, limit),
         got => (got, failed, limit),
     }
 }
