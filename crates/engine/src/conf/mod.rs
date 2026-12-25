@@ -1404,6 +1404,10 @@ impl Builder<'_> {
         self.host.files().conf_prefix().unwrap_or(self.prefix)
     }
 
+    fn optional_path(&self, p: &str) -> Option<PathBuf> {
+        (!p.is_empty()).then(|| self.conf_path(p))
+    }
+
     fn conf_path(&self, p: &str) -> PathBuf {
         self.conf_prefix().join(crate::try_files::os_path(p))
     }

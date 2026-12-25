@@ -1067,7 +1067,7 @@ impl Builder<'_> {
                 "ssl_session_timeout" => p.tls.session_timeout = seconds(&d.args[0]).map_err(|_| at(format!("\"{}\" directive invalid value", d.name)))?.as_secs(),
                 "ssl_session_ticket_key" => ticket_keys.get_or_insert_default().push(self.conf_path(&d.args[0])),
                 "ssl_certificate_compression" => p.tls.compress = flag(d).map_err(at)?,
-                "ssl_dhparam" => p.tls.dhparam = Some(self.conf_path(&d.args[0])),
+                "ssl_dhparam" => p.tls.dhparam = self.optional_path(&d.args[0]),
                 "ssl_ech_file" => p.tls.ech = true,
                 "ssl_ecdh_curve" => p.tls.curves = Some(d.args[0].clone()),
                 "ssl_password_file" => {
@@ -1085,9 +1085,9 @@ impl Builder<'_> {
                 "ssl_prefer_server_ciphers" => p.tls.prefer = flag(d).map_err(at)?,
                 "ssl_verify_client" => p.tls.verify = verify_client(&d.args[0]).map_err(at)?,
                 "ssl_verify_depth" => p.tls.verify_depth = d.args[0].parse().map_err(|_| at(format!("invalid value \"{}\" in \"{}\" directive", d.args[0], d.name)))?,
-                "ssl_client_certificate" => p.tls.client_certificate = Some(self.conf_path(&d.args[0])),
-                "ssl_trusted_certificate" => p.tls.trusted_certificate = Some(self.conf_path(&d.args[0])),
-                "ssl_crl" => p.tls.crl = Some(self.conf_path(&d.args[0])),
+                "ssl_client_certificate" => p.tls.client_certificate = self.optional_path(&d.args[0]),
+                "ssl_trusted_certificate" => p.tls.trusted_certificate = self.optional_path(&d.args[0]),
+                "ssl_crl" => p.tls.crl = self.optional_path(&d.args[0]),
                 "ssl_ocsp" => p.tls.ocsp = crate::units::word(&d.args[0], &[("off", None), ("on", Some(false)), ("leaf", Some(true))]).map_err(at)?,
                 "ssl_ocsp_responder" => p.tls.ocsp_responder = Some(d.args[0].clone()),
                 "ssl_ocsp_cache" => {
