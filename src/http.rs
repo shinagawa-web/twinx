@@ -1094,7 +1094,7 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
         let expect = header(&r, "expect").is_some_and(|e| e.eq_ignore_ascii_case("100-continue"));
         if framing.is_ok() && expect && http11(&r.line) { write_all(&mut stream, b"HTTP/1.1 100 Continue\r\n\r\n", send_timeout(level)).await; }
         let reading = if !(reads_body(level, &server.level.script) || r.method == "PUT" && level.dav_methods & 1 != 0) { Reading::Discarded } else if !mirrored(level) && (level.proxy.is_some() && (level.grpc || streams_body(level, (level.scgi || level.uwsgi) && matches!(framing, Ok(None)))) || level.fastcgi.is_some() && !level.fastcgi_request_buffering) { Reading::Unbuffered } else { Reading::Buffered };
-        let mut widen = framing.as_ref().ok().and_then(|_| origin.as_mut()?.reading.take()).and_then(|tell| tell(reading, level.client_body_timeout, level.http2_chunk_size, level.limit_req.is_empty() && level.limit_conn.is_empty() && level.auth_request.is_none()));
+        let mut widen = framing.as_ref().ok().and_then(|_| origin.as_mut()?.reading.take()).and_then(|tell| tell(reading, level.client_body_timeout, level.http2_chunk_size, level.limit_req.is_empty() && level.limit_conn.is_empty() && level.access.is_empty() && level.auth_basic.is_none() && level.auth_request.is_none()));
         let discarded = origin.is_some() && reading == Reading::Discarded;
         if reading == Reading::Unbuffered {
             let buffer = usize::try_from(level.body_buffer).unwrap_or(usize::MAX);
@@ -2247,18 +2247,7 @@ pub(crate) fn script<'a, K: Run>(to: &mut Cow<'_, Request>, ops: &'a [OpOf<K>], 
     }
 }
 
-async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (prefix, level, auto): Found<'a>, client: Option<&mut Stream>) -> (Box<Response>, &'a Level, Option<Request>) {
-    let unlocated = r.shared.unlocated.replace(false);
-    match parsed {
-        Err(CLOSED) => return (Box::new(Response { logged: Some(500), ..special(CLOSED) }), level, None),
-        Err(LEFT) => return (Box::new(Response { status: LEFT, logged: Some(400), ..Response::default() }), level, None),
-        Err(status) => return (Box::new(special(status)), level, None),
-        Ok(()) if unlocated => return (Box::new(special(500)), level, None),
-        Ok(()) if level.internal && !r.internal() => return (Box::new(special(404)), level, None),
-        Ok(()) if auto => return (Box::new(redirect(301, format!("{}/{}", escape_uri(&r.uri), args(r)))), level, None),
-        Ok(()) => {}
-    }
-    r.shared.rewritten.set(false);
+fn prepare(server: &Server, level: &Level, prefix: &str, r: &Request) {
     r.shared.referers.set(level.referers.as_ref());
     r.shared.browser.set(level.browser.as_ref());
     uninitialized_warn(r, server, level);
@@ -2272,6 +2261,22 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
         };
         *r.shared.files.borrow_mut() = Some(files);
     }
+}
+
+async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (prefix, level, auto): Found<'a>, client: Option<&mut Stream>) -> (Box<Response>, &'a Level, Option<Request>) {
+    let unlocated = r.shared.unlocated.replace(false);
+    let decided = r.shared.accessed.take().then(|| r.shared.limited.take());
+    match parsed {
+        Err(CLOSED) => return (Box::new(Response { logged: Some(500), ..special(CLOSED) }), level, None),
+        Err(LEFT) => return (Box::new(Response { status: LEFT, logged: Some(400), ..Response::default() }), level, None),
+        Err(status) => return (Box::new(special(status)), level, None),
+        Ok(()) if unlocated => return (Box::new(special(500)), level, None),
+        Ok(()) if level.internal && !r.internal() => return (Box::new(special(404)), level, None),
+        Ok(()) if auto => return (Box::new(redirect(301, format!("{}/{}", escape_uri(&r.uri), args(r)))), level, None),
+        Ok(()) => {}
+    }
+    r.shared.rewritten.set(false);
+    prepare(server, level, prefix, r);
     let mut to = Cow::Borrowed(r);
     let mut s = Script::new(level, false);
     let scripted = !level.script.is_empty();
@@ -2286,9 +2291,11 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
         return (Box::new(Response { internal, rewritten: true, ..Response::default() }), level, Some(to));
     }
     if !level.unguarded {
-        realip(level, &to);
-        if let Some(resp) = limit_req(level, &to, client.as_deref()).await.or_else(|| limit_conn(level, &to)) { return (resp, level, owned(to)); }
-        let denied = access(server, level, &mut to).await;
+        let denied = if let Some(denied) = decided { denied } else {
+            realip(level, &to);
+            if let Some(resp) = limit_req(level, &to, client.as_deref()).await.or_else(|| limit_conn(level, &to)) { return (resp, level, owned(to)); }
+            access(server, level, &mut to).await
+        };
         if let Some(resp) = denied {
             if resp.status == 401 && !level.auth_delay.is_zero() { Box::pin(tokio::time::sleep(level.auth_delay)).await; }
             return (resp, level, owned(to));
@@ -2342,10 +2349,17 @@ fn limit_conn(level: &Level, r: &Request) -> Option<Box<Response>> {
     (status == "REJECTED").then(|| Box::new(special(level.limit_conn_status)))
 }
 
-async fn preaccess(server: &Server, (_, level, auto): Found<'_>, r: &Request, client: &Stream) -> bool {
-    if auto || level.limit_req.is_empty() && level.limit_conn.is_empty() || level.internal && !r.internal() || !level.script.is_empty() || !server.level.script.is_empty() { return false }
+async fn preaccess(server: &Server, (prefix, level, auto): Found<'_>, r: &Request, client: &Stream) -> bool {
+    let checked = level.auth_request.is_none() && !(level.access.is_empty() && level.auth_basic.is_none());
+    if auto || !checked && level.limit_req.is_empty() && level.limit_conn.is_empty() || level.internal && !r.internal() || !level.script.is_empty() || !server.level.script.is_empty() { return false }
+    prepare(server, level, prefix, r);
     realip(level, r);
-    let Some(resp) = limit_req(level, r, Some(client)).await.or_else(|| limit_conn(level, r)) else { return false };
+    let mut refused = limit_req(level, r, Some(client)).await.or_else(|| limit_conn(level, r));
+    if refused.is_none() && checked {
+        refused = Box::pin(access(server, level, &mut Cow::Borrowed(r))).await;
+        r.shared.accessed.set(true);
+    }
+    let Some(resp) = refused else { return false };
     let unread = !page_reads_body(server, level, r, resp.status);
     *r.shared.limited.borrow_mut() = Some(resp);
     unread
