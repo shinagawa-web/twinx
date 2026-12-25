@@ -918,11 +918,12 @@ pub(crate) mod tests {
             (&[8080], "listen 127.0.0.1:8080; listen 8081;", &["127.0.0.1:8080"]),
             (&[8080], "listen 8080 reuseport;", &["0.0.0.0:8080", "0.0.0.0:8080"]),
             (&[8080], "listen [::]:8080 ipv6only=off;", &["[::]:8080"]),
+            (&[8080], "listen [::]:8080 ssl ipv6only=off; listen [::]:8080 quic;", &["[::]:8080"]),
             (&[8080, 8081], "listen 8080; listen 8081;", &["0.0.0.0:8080", "0.0.0.0:8081"]),
         ] {
             assert_eq!(start(taken, listens), refused(round), "{listens}");
         }
-        for (taken, listens) in [(&[][..], "listen 8080;"), (&[8081], "listen 8080;"), (&[8080], "listen [::]:8080;"), (&[8080], "listen 8080 quic;"), (&[8080], "listen unix:/tmp/a.sock;")] {
+        for (taken, listens) in [(&[][..], "listen 8080;"), (&[8081], "listen 8080;"), (&[8080], "listen [::]:8080;"), (&[8080], "listen 8080 quic;"), (&[8080], "listen [::]:8080 ssl; listen [::]:8080 quic ipv6only=off;"), (&[8080], "listen unix:/tmp/a.sock;")] {
             assert_eq!(start(taken, listens), started("1.30.6", 2), "{listens}");
         }
     }

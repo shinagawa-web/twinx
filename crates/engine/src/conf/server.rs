@@ -56,7 +56,7 @@ impl Builder<'_> {
                         let given = [("fastopen", opts.fastopen.is_some()), ("backlog", has("backlog")), ("deferred", opts.deferred), ("multipath", has("multipath")), ("ssl", has("ssl")), ("http2", has("http2")), ("so_keepalive", opts.keepalive.is_some()), ("proxy_protocol", has("proxy_protocol"))];
                         if let Some((name, _)) = given.iter().find(|(_, on)| *on) { return Err(format!("\"listen\" directive \"{name}\" parameter is incompatible with \"quic\" in {}", d.at)); }
                     }
-                    if params.ipv6only_off { s.ipv6only_off.extend_from_slice(&addrs); }
+                    if params.ipv6only_off { s.ipv6only_off.extend(addrs.iter().map(|a| (a.clone(), quic))); }
                     s.listen.extend(addrs);
                     if since("1.23") { self.obsolete.append(&mut redefined) }
                 }
