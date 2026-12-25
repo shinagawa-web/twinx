@@ -6690,7 +6690,7 @@ fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<Whole<'_>>)
                 let (sent, answered) = send_until_headed(s, (req, file), send, headed, unread.is_none() && file.is_none()).await?;
                 let cut = match unread {
                     Some(u) if answered => { u.cut |= u.left > 0 || u.chunked.is_some(); true }
-                    Some(u) => pass_body_over_h2(u, client.as_deref_mut().ok_or(Other(String::new()))?, max, (s, send), ended, conn.slot.as_ref(), (level.grpc, watch)).await?,
+                    Some(u) => pass_body_over_h2(u, client.as_deref_mut().ok_or(Other(String::new()))?, max, (s, send), ended, conn.slot.as_ref(), watch).await?,
                     None => answered,
                 };
                 Ok((sent, cut))
@@ -7183,8 +7183,8 @@ async fn pass_body<C: AsyncRead + Unpin, W: AsyncWrite + Unpin>(u: &mut Unread, 
     pass_body_while(u, client, max, to, ended, None, async |_: &C| std::future::pending().await).await
 }
 
-async fn pass_body_over_h2(u: &mut Unread, client: &mut Stream, max: u64, (s, send): (&mut Stream, Option<Duration>), ended: Option<Arc<tokio::sync::Notify>>, slot: Option<&crate::h2::Slot>, (beside, watch): (bool, bool)) -> Result<bool, NoAnswer> {
-    if let Some(parts) = if beside { client.take_parts() } else { None } {
+async fn pass_body_over_h2(u: &mut Unread, client: &mut Stream, max: u64, (s, send): (&mut Stream, Option<Duration>), ended: Option<Arc<tokio::sync::Notify>>, slot: Option<&crate::h2::Slot>, watch: bool) -> Result<bool, NoAnswer> {
+    if let Some(parts) = client.take_parts() {
         return pass_beside(u, (parts, client), max, (s, send), ended, slot, watch).await
     }
     pass_body_while(u, client, max, (s, send), ended, slot, async |c: &Stream| {
