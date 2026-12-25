@@ -513,11 +513,7 @@ pub fn stream_server(host: &dyn Host, d: &Directive, defaults: &HashSet<(Socket,
     let mut seen: Vec<(Socket, bool)> = Vec::new();
     for e in inner.iter().filter(|e| e.name == "listen") {
         let udp = e.args[1..].iter().any(|p| p == "udp");
-        crate::listen::listen_url(&e.args[0]).map_err(|m| format!("{m} in {}", e.at))?;
-        let addrs: Vec<Socket> = match Socket::unix(&e.args[0]) {
-            Some(socket) => vec![socket],
-            None => listen_addr(host, &e.args[0], analysis, 0).map_err(|m| crate::units::at(e, m))?.into_iter().map(Socket::from).collect(),
-        };
+        let addrs = listen_ports(host, &e.args[0], analysis, 0).map_err(|m| crate::units::at(e, m))?;
         let params = stream_listening(&e.args[1..], &e.at)?;
         let has = |w: &str| e.args[1..].iter().any(|a| a == w);
         for a in e.args[1..].iter().filter(|a| a.starts_with("accept_filter=")) { ignored.push(format!("accept filters \"{a}\" are not supported on this platform, ignored in {}", e.at)) }

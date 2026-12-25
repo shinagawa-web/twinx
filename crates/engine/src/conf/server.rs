@@ -12,7 +12,7 @@ impl Builder<'_> {
         for d in block {
             match d.name.as_str() {
                 "listen" => {
-                    let addrs = listen_ports(self.host, &d.args[0], self.names_noted()).map_err(|e| crate::units::at(d, e))?;
+                    let addrs = listen_ports(self.host, &d.args[0], self.names_noted(), 80).map_err(|e| crate::units::at(d, e))?;
                     if let Some(name) = listen_name(&d.args[0]).filter(|_| self.names_noted()) {
                         self.note(&d.at, format!("host \"{name}\" not resolved"));
                     }
