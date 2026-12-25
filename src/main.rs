@@ -331,6 +331,7 @@ fn received(config: &conf::Config, (sig, from): (c_int, pid_t), daemonized: bool
 
 #[derive(Default)]
 struct Upgrade {
+    pid: PathBuf,
     new_binary: pid_t,
     noaccepting: bool,
     lost: Vec<usize>,
@@ -405,13 +406,13 @@ fn run(a: &Args) -> Result<(), String> {
     DAEMONIZED.store(daemonized, std::sync::atomic::Ordering::Relaxed);
     if config.daemon && !inheriting { parent = std::process::id() as pid_t; daemon()? }
     log::keep_pid();
-    let pid = config.pid.clone();
-    log::creating().write(true).truncate(true).open(&pid).and_then(|mut f| f.write_all(format!("{}\n", std::process::id()).as_bytes())).map_err(|e| format!("open() \"{}\" failed ({e})", pid.display()))?;
+    write_pid(&config.pid)?;
     log(&config.notice_logs, "notice", http::NAME);
     if !config.master_process {
         set_environment(&config);
         let addrs = http::addresses(&listeners);
-        serve(&config, (listeners, Vec::new()), &set, 0, Some(a));
+        let mut pid = config.pid.clone();
+        serve(&config, (listeners, Vec::new()), &set, 0, Some((a, &mut pid)));
         remove_unix_sockets(&config, &addrs, &taken, parent);
         let _ = std::fs::remove_file(&pid);
         log(&config.notice_logs, "notice", "exit");
@@ -419,7 +420,7 @@ fn run(a: &Args) -> Result<(), String> {
     }
     let mut workers = spawn_first(&config, &mut listeners, &set)?;
     let mut old = Vec::new();
-    let mut up = Upgrade::default();
+    let mut up = Upgrade { pid: config.pid.clone(), ..Upgrade::default() };
     let mut managing = manager_start(&config);
     let mut loading = loader_start(&config);
     let sig = loop {
@@ -442,7 +443,7 @@ fn run(a: &Args) -> Result<(), String> {
             if ignored { continue }
             log(&config.notice_logs, "notice", "changing binary");
             let fds: Vec<_> = listeners.iter().map(|l| std::os::fd::AsRawFd::as_raw_fd(&l.0)).chain(h3::sockets().into_iter().filter(|s| !bpf::grouped().contains(&s.1)).map(|s| s.0)).chain(stream_udp::fds()).collect();
-            match upgrade::exec(&config, &fds) {
+            match upgrade::exec(&config, &up.pid, &fds) {
                 Ok(p) => { log(&config.notice_logs, "notice", &format!("start new binary process {p}")); up.new_binary = p }
                 Err(e) => alert(&config, &e),
             }
@@ -473,7 +474,11 @@ fn run(a: &Args) -> Result<(), String> {
             if c.lock_file.as_os_str() != config.lock_file.as_os_str() { log(&config.emerg_logs, "emerg", "\"lock_file\" could not be changed, ignored") }
             c.lock_file = config.lock_file.clone();
             Arc::new(c)
-        }).and_then(|c| Ok((c.clone(), bind(&c, &listeners, false)?))).map_err(|e| emerg(&e, Some(&a.prefix.join(&a.error_log)))) else { continue };
+        }).and_then(|c| {
+            move_pid(&config, &up.pid, &c.pid)?;
+            Ok((c.clone(), bind(&c, &listeners, false)?))
+        }).map_err(|e| emerg(&e, Some(&a.prefix.join(&a.error_log)))) else { continue };
+        up.pid.clone_from(&new.pid);
         open_files(&new, false);
         log(&new.notice_logs, "notice", EVENT_METHOD);
         group_quic(&new);
@@ -502,13 +507,25 @@ fn run(a: &Args) -> Result<(), String> {
     stop(&config, &workers.into_iter().map(|(w, _)| w).chain(old).collect::<Vec<_>>(), sig, daemonized);
     if let Err(e) = bpf::exit() { log(&config.emerg_logs, "emerg", &e) }
     if up.new_binary > 0 {
-        let _ = std::fs::remove_file(upgrade::oldbin(&pid));
+        let _ = std::fs::remove_file(upgrade::oldbin(&up.pid));
         log(&config.notice_logs, "notice", "exit");
         return Ok(())
     }
     remove_unix_sockets(&config, &addrs, &taken, parent);
-    let _ = std::fs::remove_file(&pid);
+    let _ = std::fs::remove_file(&up.pid);
     log(&config.notice_logs, "notice", "exit");
+    Ok(())
+}
+
+fn write_pid(pid: &Path) -> Result<(), String> {
+    let mut file = log::creating().write(true).truncate(true).open(pid).map_err(|e| spool::failed("open()", pid, &e))?;
+    file.write_all(format!("{}\n", std::process::id()).as_bytes()).map_err(|e| spool::failed("pwrite()", pid, &e))
+}
+
+fn move_pid(config: &conf::Config, old: &Path, new: &Path) -> Result<(), String> {
+    if new.as_os_str() == old.as_os_str() { return Ok(()) }
+    write_pid(new)?;
+    if let Err(e) = std::fs::remove_file(old) { alert(config, &spool::failed("unlink()", old, &e)) }
     Ok(())
 }
 
@@ -630,10 +647,10 @@ fn reap(config: &Arc<conf::Config>, listeners: &mut Vec<http::Listener>, set: &s
 }
 
 fn back_from_new_binary(config: &Arc<conf::Config>, listeners: &mut Vec<http::Listener>, set: &sigset_t, workers: &mut Vec<(pid_t, usize)>, up: &mut Upgrade) {
-    let old = upgrade::oldbin(&config.pid);
-    if let Err(e) = std::fs::rename(&old, &config.pid) {
+    let old = upgrade::oldbin(&up.pid);
+    if let Err(e) = std::fs::rename(&old, &up.pid) {
         let binary = std::env::args().next().unwrap_or_default();
-        alert(config, &format!("rename() {} back to {} failed {} after the new binary process \"{binary}\" exited", old.display(), config.pid.display(), http::os_error(&e)));
+        alert(config, &format!("rename() {} back to {} failed {} after the new binary process \"{binary}\" exited", old.display(), up.pid.display(), http::os_error(&e)));
     }
     up.new_binary = 0;
     if let Err(e) = bpf::restore(&h3::sockets()) { alert(config, &e) }
@@ -748,7 +765,7 @@ fn set_environment(config: &conf::Config) {
     }
 }
 
-fn serve(config: &Arc<conf::Config>, (listeners, mut kept): (Vec<http::Listener>, Vec<http::Listener>), set: &sigset_t, worker: usize, single: Option<&Args>) {
+fn serve(config: &Arc<conf::Config>, (listeners, mut kept): (Vec<http::Listener>, Vec<http::Listener>), set: &sigset_t, worker: usize, mut single: Option<(&Args, &mut PathBuf)>) {
     crate::clock::keep_for(config.timer_resolution);
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap_or_else(|e| fail(&e.to_string(), None));
     crate::clock::block_on(&runtime, async {
@@ -759,7 +776,7 @@ fn serve(config: &Arc<conf::Config>, (listeners, mut kept): (Vec<http::Listener>
         while sig == SIGHUP || sig == SIGUSR1 {
             sig = heard(config, &signals, single.is_some()).await;
             if sig == SIGUSR1 { reopen(config, None) }
-            if let (SIGHUP, Some(a)) = (sig, single) { reconfigure(a, config, &addrs, &mut kept) }
+            if let (SIGHUP, Some((a, pid))) = (sig, &mut single) { reconfigure(a, config, pid, &addrs, &mut kept) }
         }
         if sig == SIGQUIT {
             log(&config.notice_logs, "notice", "gracefully shutting down");
@@ -770,12 +787,13 @@ fn serve(config: &Arc<conf::Config>, (listeners, mut kept): (Vec<http::Listener>
     crate::log::flush_all();
 }
 
-fn reconfigure(a: &Args, config: &conf::Config, addrs: &[SocketAddr], kept: &mut Vec<http::Listener>) {
+fn reconfigure(a: &Args, config: &conf::Config, pid: &mut PathBuf, addrs: &[SocketAddr], kept: &mut Vec<http::Listener>) {
     log(&config.notice_logs, "notice", "reconfiguring");
-    let new = match load(a) {
+    let new = match load(a).and_then(|new| move_pid(config, pid, &new.pid).map(|()| new)) {
         Ok(new) => new,
         Err(e) => return log(&config.emerg_logs, "emerg", &e),
     };
+    pid.clone_from(&new.pid);
     open_files(&new, false);
     log(&new.notice_logs, "notice", EVENT_METHOD);
     http::retire(new.connections);
