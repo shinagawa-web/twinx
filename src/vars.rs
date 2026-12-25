@@ -58,6 +58,10 @@ pub struct Shared {
     pub userid_ctx: RefCell<Option<crate::userid::Ctx>>,
     pub uninitialized: KeptLogs,
     pub warned: RefCell<Vec<String>>,
+    pub errors: KeptLogs,
+    pub evaluating: Cell<u8>,
+    pub cycled: Cell<bool>,
+    pub cycle_values: RefCell<Vec<(Var, Option<Vec<u8>>)>>,
     pub tables: Kept<Tables>,
 }
 
@@ -117,19 +121,19 @@ impl Shared {
         let Shared {
             number, unread, limit_rate, vars, geo, unparsed, trailers, cache_status, updater, subrequest, depth, background, mirrors, config, err_status, files, id, fd, completion, gzip,
             nodelay, rewritten, unlocated, steps, internal, body_read, timedout, reset_timedout, limit_req, limited, limit_conn, realip, held, referers, browser, secure_link,
-            secure_link_expires, slice_range, userid, userid_ctx, uninitialized, warned, tables,
+            secure_link_expires, slice_range, userid, userid_ctx, uninitialized, warned, errors, evaluating, cycled, cycle_values, tables,
         } = self;
         (*number, *limit_rate, *steps, *fd) = Default::default();
         (*updater, *subrequest, *depth) = (false, false, 0);
-        err_status.set(0);
-        for flag in [nodelay, rewritten, unlocated, internal, body_read, timedout, reset_timedout] { flag.set(false); }
+        (err_status.set(0), evaluating.set(0));
+        for flag in [nodelay, rewritten, unlocated, internal, body_read, timedout, reset_timedout, cycled] { flag.set(false); }
         vars.get_mut().forget();
-        (forget(geo), forget(trailers), forget(mirrors), forget(warned));
+        (forget(geo), forget(trailers), forget(mirrors), forget(warned), forget(cycle_values));
         (*unread.get_mut(), *cache_status.get_mut(), *background.get_mut(), *files.get_mut(), *gzip.get_mut()) = Default::default();
         (*limited.get_mut(), *secure_link_expires.get_mut(), *slice_range.get_mut(), *userid_ctx.get_mut()) = Default::default();
         (*config, *unparsed, *completion, *limit_req, *limit_conn, *realip) = Default::default();
         (id.0, held.0) = Default::default();
-        (referers.unset(), browser.unset(), secure_link.unset(), userid.unset(), uninitialized.unset(), tables.unset());
+        (referers.unset(), browser.unset(), secure_link.unset(), userid.unset(), uninitialized.unset(), errors.unset(), tables.unset());
     }
 
     pub fn begin(&mut self, config: &Arc<crate::conf::Config>, number: u64, fd: Option<i32>, nodelay: bool, held: Lent<RefCell<Vec<crate::limit::Held>>>) {
@@ -602,6 +606,55 @@ fn uninitialized(r: &Request, name: &str) {
     crate::http::log_to(&logs, r, "warn", &format!("using uninitialized \"{name}\" variable"), "");
 }
 
+const DEPTH: u8 = 100;
+
+fn cycle(var: &Var, r: &Request) {
+    r.shared.cycled.set(true);
+    let line = format!("cycle while evaluating variable \"{}\"", name_of(var, r));
+    let logs = r.shared.errors.get();
+    let config = r.shared.config.get();
+    let server = config.map(|c| c.servers.iter().find(|s| s.name == r.server_name).unwrap_or(&c.servers[0]));
+    let Some(logs) = logs.as_ref().or(server.map(|s| &s.level.error_log)) else { return };
+    for _ in ["length", "value"] { crate::http::log_to(logs, r, "error", &line, ""); }
+}
+
+fn name_of(var: &Var, r: &Request) -> String {
+    let prefixed = |prefix: &str, name: &str| format!("{prefix}{}", name.replace('-', "_"));
+    match var {
+        Var::User(name) | Var::Set(name, _) | Var::Capture(name) | Var::Unprovided(name) => return name.clone(),
+        Var::Arg(name) => return format!("arg_{name}"),
+        Var::Cookie(name) => return format!("cookie_{name}"),
+        Var::UpstreamCookie(name) => return format!("upstream_cookie_{name}"),
+        Var::ProxyProtocolTlv(name) => return format!("proxy_protocol_tlv_{name}"),
+        Var::Http(name) => return prefixed("http_", name),
+        Var::SentHttp(name) => return prefixed("sent_http_", name),
+        Var::SentTrailer(name) => return prefixed("sent_trailer_", name),
+        Var::UpstreamHttp(name) => return prefixed("upstream_http_", name),
+        Var::UpstreamTrailer(name) => return prefixed("upstream_trailer_", name),
+        _ => {}
+    }
+    let tables = r.shared.tables.get();
+    let own = tables.as_ref().and_then(|t| t.names.defined.iter().find(|d| Var::named_in(&t.names, &d.0).as_ref() == Some(var))).map(|d| d.0.as_str());
+    let builtin = || twinx_engine::nginx_version::variables().iter().filter(|v| !v.prefix && Var::named(v.name).as_ref() == Some(var)).map(|v| v.name).min_by_key(|n| n.len());
+    own.or_else(builtin).unwrap_or_default().to_string()
+}
+
+fn cycle_value(var: &Var, r: &Request) -> Option<Option<Vec<u8>>> {
+    r.shared.cycle_values.borrow().iter().find(|v| v.0 == *var).map(|v| v.1.clone())
+}
+
+fn keep_cycle_value(var: &Var, r: &Request, value: &Option<Vec<u8>>) {
+    let mut values = r.shared.cycle_values.borrow_mut();
+    if matches!(var, Var::SecureLink | Var::DocumentRoot | Var::RealpathRoot | Var::RequestFilename) {
+        values.retain(|v| v.0 != *var);
+        values.push((var.clone(), value.clone()));
+    }
+    if r.shared.evaluating.get() == 0 {
+        values.retain(|v| v.0 == Var::SecureLink);
+        r.shared.cycled.set(!values.is_empty());
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Sent {
     pub status: u16,
@@ -670,6 +723,7 @@ impl Now {
 pub trait Evaluate: Sized {
     fn requested(r: &Request, name: &str) -> Option<Self>;
     fn value(&self, r: &Request, s: &Sent, now: &Now) -> Option<Vec<u8>>;
+    fn evaluated(&self, r: &Request, s: &Sent, now: &Now) -> Option<Vec<u8>>;
 }
 
 impl Evaluate for Var {
@@ -682,6 +736,17 @@ impl Evaluate for Var {
     }
 
     fn value(&self, r: &Request, s: &Sent, now: &Now) -> Option<Vec<u8>> {
+        if r.shared.cycled.get() && let Some(value) = cycle_value(self, r) { return value }
+        let depth = r.shared.evaluating.get();
+        if depth == DEPTH { cycle(self, r); return None }
+        r.shared.evaluating.set(depth + 1);
+        let value = self.evaluated(r, s, now);
+        r.shared.evaluating.set(depth);
+        if r.shared.cycled.get() { keep_cycle_value(self, r, &value) }
+        value
+    }
+
+    fn evaluated(&self, r: &Request, s: &Sent, now: &Now) -> Option<Vec<u8>> {
         Some(into_bytes(match self {
             Var::Uri | Var::RequestMethod if r.method.is_empty() => return None,
             Var::Uri => r.uri.clone(),
@@ -755,7 +820,7 @@ impl Evaluate for Var {
             Var::UidSet => { let u = r.shared.userid.get(); return crate::userid::set_value(u.as_deref()?, r).map(String::into_bytes) }
             Var::UidReset => String::new(),
             Var::SliceRange => r.shared.slice_range.borrow().clone()?,
-            Var::IsArgs => (if Var::Args.value(r, s, now).is_some_and(|a| !a.is_empty()) { "?" } else { "" }).to_string(),
+            Var::IsArgs => (if args(r).is_some_and(|a| !a.is_empty()) { "?" } else { "" }).to_string(),
             Var::NginxVersion => env!("CARGO_PKG_VERSION").to_string(),
             Var::Hostname => hostname().to_string(),
             Var::TcpInfo(which) => tcpinfo(r.shared.fd?, *which)?.to_string(),
@@ -801,7 +866,7 @@ impl Evaluate for Var {
             Var::Split(split) => crate::split::value(split, r, s)?,
             Var::Set(name, var) => {
                 let found = r.shared.vars.borrow().get(name).map(str::to_string);
-                match found { Some(v) => v, None => return var.value(r, s, now) }
+                match found { Some(v) => v, None => return var.evaluated(r, s, now) }
             }
         }))
     }
@@ -921,7 +986,7 @@ impl Render for Template {
         for part in &self.0 {
             match part {
                 Part::Text(t) => out.push_str(t),
-                Part::Var(v) if put(v, r, &mut out) => {}
+                Part::Var(v) if r.shared.evaluating.get() < DEPTH && put(v, r, &mut out) => {}
                 Part::Var(v) => if let Some(v) = v.value(r, s, &now) { push_text(&mut out, v) },
             }
         }
