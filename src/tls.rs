@@ -1285,13 +1285,16 @@ fn not_shaken(server: &crate::conf::Server, text: &str, client: (SocketAddr, u64
     crate::http::log_connection(&server.level.error_log, "info", &format!("{text} while SSL handshaking"), client, listen);
 }
 
-fn handshake_failed(server: &crate::conf::Server, e: &std::io::Error, client: (SocketAddr, u64), listen: SocketAddr) {
-    let text = match e.kind() {
+fn handshake_error(e: &std::io::Error) -> String {
+    match e.kind() {
         std::io::ErrorKind::UnexpectedEof => "peer closed connection in SSL handshake".to_string(),
         _ if e.raw_os_error().is_some() => format!("peer closed connection in SSL handshake {}", crate::http::os_error(e)),
         _ => format!("SSL_do_handshake() failed (SSL: {e})"),
-    };
-    not_shaken(server, &text, client, listen);
+    }
+}
+
+fn handshake_failed(server: &crate::conf::Server, e: &std::io::Error, client: (SocketAddr, u64), listen: SocketAddr) {
+    not_shaken(server, &handshake_error(e), client, listen);
 }
 
 fn hello_failed(server: &crate::conf::Server, read: std::io::Result<usize>, begun: bool, client: (SocketAddr, u64), listen: SocketAddr) {
@@ -1392,7 +1395,7 @@ pub async fn accept_fixed(mut tcp: TcpStream, tls: &ServerTls, timeout: Duration
     if too_old(&first[..n]).is_some() { refuse_old(&mut tcp, &first[..n]).await; return None }
     let stream = if tls.ktls {
         let exact = async {
-            let accepted = read_hello(&mut tcp).await?;
+            let accepted = read_hello(&mut tcp, |_| {}).await?;
             let mut id = Vec::new();
             Box::pin(record_exact(accepted, tcp, tls.config.clone(), &mut id)).await.ok()
         };
@@ -1575,39 +1578,42 @@ fn client_hello(msg: &[u8]) -> Result<Option<Hello>, ()> {
 const UNRECOGNIZED_NAME: [u8; 7] = [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x70];
 const INTERNAL_ERROR: [u8; 7] = [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x50];
 
-async fn read_hello(tcp: &mut TcpStream) -> Option<(rustls::server::Accepted, Vec<u8>)> {
+async fn read_hello(tcp: &mut TcpStream, failed: impl Fn(&str)) -> Option<(rustls::server::Accepted, Vec<u8>)> {
     let (mut acceptor, mut buf, mut came) = (rustls::server::Acceptor::default(), Vec::new(), Vec::new());
     loop {
         buf.clear();
-        if crate::stream::read_into(tcp, &mut buf, None).await == 0 { return None }
+        let read = crate::stream::lend(tcp, &mut buf, usize::MAX).await;
+        if !matches!(read, Ok(1..)) { failed(&handshake_error(&read.err().unwrap_or_else(|| std::io::ErrorKind::UnexpectedEof.into()))); return None }
         came.extend_from_slice(&buf);
         let mut data = &buf[..];
-        while !data.is_empty() { if acceptor.read_tls(&mut data).ok()? == 0 { break } }
+        while !data.is_empty() { if acceptor.read_tls(&mut data).inspect_err(|e| failed(&handshake_error(e))).ok()? == 0 { break } }
         match acceptor.accept() {
             Ok(Some(accepted)) => return Some((accepted, cut_record(&came).to_vec())),
             Ok(None) => {}
-            Err(_) => { refuse_old(tcp, &came).await; return None }
+            Err((e, _)) => { failed(&handshake_error(&std::io::Error::new(std::io::ErrorKind::InvalidData, e))); refuse_old(tcp, &came).await; return None }
         }
     }
 }
 
-pub async fn accept_choosing<T>(mut tcp: TcpStream, timeout: Duration, choose: impl FnOnce(Option<&str>) -> Option<Option<(Arc<ServerConfig>, T)>>) -> Option<(Stream, T, String)> {
+pub async fn accept_choosing<T>(mut tcp: TcpStream, timeout: Duration, failed: impl Fn(&str), choose: impl FnOnce(Option<&str>) -> Option<Option<(Arc<ServerConfig>, T)>>) -> Option<(Stream, T, String)> {
     let handshake = async {
-        let (accepted, cut) = read_hello(&mut tcp).await?;
+        let (accepted, cut) = read_hello(&mut tcp, &failed).await?;
         let Some((config, chosen)) = choose(accepted.client_hello().server_name())? else {
+            failed("handshake rejected");
             let _ = tcp.write_all(&UNRECOGNIZED_NAME).await;
             return None
         };
         let mut id = Vec::new();
         let tickets = issues_tickets(&config);
         let stream = if config.enable_secret_extraction {
-            Box::pin(record_exact((accepted, cut), tcp, config, &mut id)).await.ok()?
+            Box::pin(record_exact((accepted, cut), tcp, config, &mut id)).await
         } else {
             tokio_rustls::StartHandshake::from_parts(accepted, tcp).into_stream_with(config, |conn| {
                 id = session_id(conn);
                 conn.set_resumption_data(&id);
-            }).await.ok()?
+            }).await
         };
+        let stream = stream.inspect_err(|e| failed(&handshake_error(e))).ok()?;
         acknowledge(&stream, tickets);
         Some((Stream::Server(Box::new(stream), None), chosen, id.iter().map(|b| format!("{b:02x}")).collect()))
     };
@@ -2991,7 +2997,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let (l, addr) = listener().await;
             let accepted = crate::clock::spawn_local(async move {
                 let tcp = l.accept().await.unwrap().0;
-                accept_choosing(tcp, Duration::from_secs(5), |name| { assert_eq!(name, Some("virtual")); Some(None::<(Arc<ServerConfig>, ())>) }).await.is_none()
+                accept_choosing(tcp, Duration::from_secs(5), |_| {}, |name| { assert_eq!(name, Some("virtual")); Some(None::<(Arc<ServerConfig>, ())>) }).await.is_none()
             });
             let tls = client((false, true, [true, true]), None, None).unwrap();
             let refused = connect(TcpStream::connect(addr).await.unwrap(), (addr.ip(), Some("virtual")), Duration::from_secs(5), &tls).await.err().unwrap();
@@ -3020,7 +3026,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let (l, addr) = listener().await;
             let accepted = crate::clock::spawn_local(async move {
                 let tcp = l.accept().await.unwrap().0;
-                accept_choosing(tcp, Duration::from_secs(5), |_| -> Option<Option<(Arc<ServerConfig>, ())>> { panic!("no server is chosen for it") }).await.is_none()
+                accept_choosing(tcp, Duration::from_secs(5), |_| {}, |_| -> Option<Option<(Arc<ServerConfig>, ())>> { panic!("no server is chosen for it") }).await.is_none()
             });
             let mut tcp = TcpStream::connect(addr).await.unwrap();
             tcp.write_all(&old_hello([3, 2], None)).await.unwrap();
@@ -3043,7 +3049,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let accepted = crate::clock::spawn_local(async move {
                 let mut ids = Vec::new();
                 for _ in 0..2 {
-                    let (mut stream, (), id) = accept_choosing(l.accept().await.unwrap().0, Duration::from_secs(5), |_| Some(Some((server.clone(), ())))).await.unwrap();
+                    let (mut stream, (), id) = accept_choosing(l.accept().await.unwrap().0, Duration::from_secs(5), |_| {}, |_| Some(Some((server.clone(), ())))).await.unwrap();
                     stream.write_all(b"x").await.unwrap();
                     stream.shutdown().await.unwrap();
                     ids.push(id);
@@ -3698,7 +3704,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
                 let server = config.stream[0].tls.as_ref().unwrap().config.clone();
                 let accepted = crate::clock::spawn_local(async move {
                     let tcp = l.accept().await.unwrap().0;
-                    accept_choosing(tcp, Duration::from_secs(5), |_| Some(Some((server, ())))).await.unwrap().0
+                    accept_choosing(tcp, Duration::from_secs(5), |_| {}, |_| Some(Some((server, ())))).await.unwrap().0
                 });
                 let client = client((true, false, [true, true]), None, None).unwrap();
                 let _stream = connect(TcpStream::connect(addr).await.unwrap(), (addr.ip(), None), Duration::from_secs(5), &client).await.unwrap();
