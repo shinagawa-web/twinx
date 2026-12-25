@@ -34,6 +34,7 @@ const REUSED: &[u8] = b"graceful shutdown";
 const GENERAL_PROTOCOL_ERROR: u32 = 0x101;
 const INTERNAL_ERROR: u32 = 0x102;
 const STREAM_CREATION_ERROR: u32 = 0x103;
+const CLOSED_CRITICAL_STREAM: u32 = 0x104;
 const FRAME_UNEXPECTED: u32 = 0x105;
 const EXCESSIVE_LOAD: u32 = 0x107;
 const UNPAID_ALLOWANCE: u64 = 1 << 20;
@@ -837,7 +838,7 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
     frame(&mut settings, SETTINGS, &values);
     if control.write_all(&settings).await.is_err() { return }
     let level = &crate::http::server_when_read(&config, listen, addrs.3.as_deref(), None).level;
-    let session = Rc::new(Session { table: RefCell::new(Table::default()), grew: Notify::new(), decoder: RefCell::new(None), blocked: Cell::new(0), count: Rc::default(), limits: level.large_header_buffers, headers: level.max_headers, timeout: level.client_header_timeout, conn: conn.clone(), config: config.clone(), addrs, early });
+    let session = Rc::new(Session { table: RefCell::new(Table::default()), grew: Notify::new(), decoder: RefCell::new(None), blocked: Cell::new(0), critical: Cell::new(0), count: Rc::default(), limits: level.large_header_buffers, headers: level.max_headers, timeout: level.client_header_timeout, conn: conn.clone(), config: config.clone(), addrs, early });
     session.count.add(settings.len(), 0);
     let (peers, uni_session) = (conn.clone(), session.clone());
     crate::clock::spawn_local(async move {
@@ -1552,6 +1553,7 @@ struct Session {
     grew: Notify,
     decoder: RefCell<Option<Rc<Outbox>>>,
     blocked: Cell<usize>,
+    critical: Cell<u8>,
     count: Rc<Count>,
     limits: (usize, usize),
     headers: usize,
@@ -1699,7 +1701,14 @@ async fn unidirectional(session: Rc<Session>, mut uni: RecvStream) {
     let mut buf = Vec::new();
     let mut kind = None;
     let mut control = Control::default();
-    while let Ok(Some(chunk)) = uni.read_chunk(usize::MAX, true).await {
+    let critical = |k: u64| k == u64::from(CONTROL) || k == ENCODER || k == u64::from(DECODER);
+    loop {
+        let chunk = match uni.read_chunk(usize::MAX, true).await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) if kind.is_some_and(critical) => return session.conn.close(CLOSED_CRITICAL_STREAM.into(), b"stream error"),
+            Err(quinn::ReadError::Reset(_)) if kind.is_none_or(critical) => return session.conn.close(INTERNAL_ERROR.into(), b"stream error"),
+            _ => return,
+        };
         session.count.add(chunk.bytes.len(), 0);
         if session.count.flooded() { return session.flooded(" while waiting for request", None) }
         if kind.is_some_and(|k| k != ENCODER && k != u64::from(CONTROL)) { continue }
@@ -1707,6 +1716,11 @@ async fn unidirectional(session: Rc<Session>, mut uni: RecvStream) {
         let mut at = 0;
         if kind.is_none() {
             let Some(k) = read_varint(&buf, &mut at) else { continue };
+            if critical(k) {
+                let seen = session.critical.get();
+                if seen & (1 << k) != 0 { return session.conn.close(STREAM_CREATION_ERROR.into(), b"stream error") }
+                session.critical.set(seen | 1 << k);
+            }
             kind = Some(k);
             buf.drain(..at);
         }
