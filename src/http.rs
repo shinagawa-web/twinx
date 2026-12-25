@@ -1383,13 +1383,20 @@ pub(crate) fn lingering(level: &Level) -> (Duration, Duration) {
 
 async fn discard(u: &mut Unread, stream: &mut Stream, max: u64, (timeout, time): (Duration, Duration)) -> bool {
     let end = Instant::now() + time;
-    if u.chunked.is_some() { return within(Some(time), pass_body(u, stream, max, (&mut tokio::io::sink(), None), None)).await.is_some_and(|r| r.is_ok()); }
     let mut buf = Vec::new();
-    while u.left > 0 {
+    while u.left > 0 || u.chunked.is_some() {
+        if let Some(c) = &mut u.chunked {
+            match c.decode(max) {
+                Ok((_, true)) => { (u.rest, u.chunked) = (std::mem::take(&mut c.tail), None); return true }
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
         let wait = end.saturating_duration_since(Instant::now()).min(timeout);
         buf.clear();
         let got = if wait.is_zero() { 0 } else { read_into(stream, &mut buf, Some(wait)).await } as u64;
         if got == 0 { return false }
+        if let Some(c) = &mut u.chunked { c.tail.extend_from_slice(&buf); continue }
         let used = got.min(u.left);
         u.left -= used;
         u.rest = buf[used as usize..].to_vec();
