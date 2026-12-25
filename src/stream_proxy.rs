@@ -113,18 +113,18 @@ impl Group {
         group
     }
 
-    fn keep_resolved(self: &Arc<Self>) -> Vec<tokio::task::JoinHandle<()>> {
+    fn keep_resolved(self: &Arc<Self>, log: bool) -> Vec<tokio::task::JoinHandle<()>> {
         let Some((resolver, timeout)) = self.resolver.clone() else { return Vec::new() };
         let known: Vec<Option<Vec<Found>>> = self.resolving.iter().map(|r| self.remembered(r)).collect();
         if known.iter().any(Option::is_some) { self.publish(&known) }
         let known = Rc::new(RefCell::new(known));
-        (0..self.resolving.len()).map(|i| crate::clock::spawn_local(self.clone().keep_name(i, resolver.clone(), timeout, known.clone()))).collect()
+        (0..self.resolving.len()).map(|i| crate::clock::spawn_local(self.clone().keep_name(i, (resolver.clone(), timeout, log), known.clone()))).collect()
     }
 
-    async fn keep_name(self: Arc<Self>, i: usize, resolver: Arc<crate::resolver::Resolver>, timeout: Duration, known: Rc<RefCell<Vec<Option<Vec<Found>>>>>) {
+    async fn keep_name(self: Arc<Self>, i: usize, (resolver, timeout, log): (Arc<crate::resolver::Resolver>, Duration, bool), known: Rc<RefCell<Vec<Option<Vec<Found>>>>>) {
         let r = &self.resolving[i];
         loop {
-            let (found, until) = self.lookup(&resolver, r, timeout).await;
+            let (found, until) = self.lookup(&resolver, r, timeout, log).await;
             if let Some(found) = found.filter(|f| known.borrow()[i].as_deref().is_none_or(|k| !same(k, f))) {
                 self.remember(r, &found);
                 known.borrow_mut()[i] = Some(found);
@@ -135,12 +135,12 @@ impl Group {
         }
     }
 
-    async fn lookup(&self, resolver: &crate::resolver::Resolver, r: &Resolving, timeout: Duration) -> (Option<Vec<Found>>, Instant) {
-        let Some(name) = &r.service else {
-            let (addrs, until) = resolver.renew(&r.host, timeout).await;
+    async fn lookup(&self, resolver: &crate::resolver::Resolver, r: &Resolving, timeout: Duration, log: bool) -> (Option<Vec<Found>>, Instant) {
+        let Some(service) = &r.service else {
+            let (addrs, until) = resolver.renew(&r.host, timeout, log).await;
             return (addrs.map(|a| a.into_iter().map(|ip| (SocketAddr::new(ip, r.port), r.peer.weight, false)).collect()), until)
         };
-        let (services, until) = resolver.service(name, timeout).await;
+        let (services, until) = resolver.service(&crate::resolver::service_name(service, &r.host), timeout, log.then_some((service, &r.host))).await;
         (services.map(|s| self.served(r, s)), until)
     }
 
@@ -1101,12 +1101,12 @@ pub async fn until_halted(piping: impl Future<Output = Piped>) -> Option<Piped> 
     tokio::select! { biased; ended = piping => Some(ended), () = crate::http::halted() => None }
 }
 
-pub fn resolving(config: &crate::conf::Config) -> Vec<tokio::task::JoinHandle<()>> {
+pub fn resolving(config: &crate::conf::Config, log: bool) -> Vec<tokio::task::JoinHandle<()>> {
     let mut groups: Vec<&Arc<Group>> = Vec::new();
     for g in config.stream.iter().flat_map(|s| s.group.iter().chain(s.groups.iter())).filter(|g| !g.resolving.is_empty()) {
         if !groups.iter().any(|known| Arc::ptr_eq(known, g)) { groups.push(g) }
     }
-    groups.into_iter().flat_map(|g| g.keep_resolved()).collect()
+    groups.into_iter().flat_map(|g| g.keep_resolved(log)).collect()
 }
 
 async fn resolve(server: &Server, session: &Session<'_>, value: &str) -> Option<Vec<SocketAddr>> {
@@ -2374,9 +2374,9 @@ mod tests {
         let again = Group::new("u".into(), Vec::new());
         let _ = again.memory.set(zone);
         assert_eq!(again.remembered(&named(81, None)), Some(vec![("127.0.0.1:81".parse().unwrap(), 1, false), ("[::1]:81".parse().unwrap(), 1, false)]));
-        assert_eq!(again.remembered(&named(0, Some("_http._tcp.example.net"))), None);
-        again.remember(&named(0, Some("_http._tcp.example.net")), &[(a, 5, false), (b, 7, true)]);
-        assert_eq!(g.remembered(&named(0, Some("_http._tcp.example.net"))), Some(vec![(a, 5, false), (b, 7, true)]));
+        assert_eq!(again.remembered(&named(0, Some("http"))), None);
+        again.remember(&named(0, Some("http")), &[(a, 5, false), (b, 7, true)]);
+        assert_eq!(g.remembered(&named(0, Some("http"))), Some(vec![(a, 5, false), (b, 7, true)]));
         assert_eq!(Group::new("u2".into(), Vec::new()).remembered(&named(80, None)), None);
         again.remember(&named(80, None), &[]);
         assert_eq!(g.remembered(&named(80, None)), Some(Vec::new()));
@@ -2385,7 +2385,7 @@ mod tests {
     #[test]
     fn services_of_a_later_priority_are_backups_where_the_balancer_has_them() {
         let (a, b): (SocketAddr, SocketAddr) = ("127.0.0.1:80".parse().unwrap(), "127.0.0.2:81".parse().unwrap());
-        let r = Resolving { peer: template(1), host: "example.net".into(), port: 0, service: Some("_http._tcp.example.net".into()) };
+        let r = Resolving { peer: template(1), host: "example.net".into(), port: 0, service: Some("http".into()) };
         let mut g = Group::new("u".into(), Vec::new());
         assert_eq!(g.served(&r, vec![(a, 5, 1), (b, 6, 2)]), [(a, 5, false), (b, 6, true)]);
         assert_eq!(g.served(&Resolving { peer: template(3), ..r.clone() }, vec![(a, 5, 1)]), [(a, 3, false)]);

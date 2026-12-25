@@ -331,18 +331,18 @@ impl Upstream {
         up
     }
 
-    pub fn keep_resolved(self: &Arc<Self>) -> Vec<tokio::task::JoinHandle<()>> {
+    pub fn keep_resolved(self: &Arc<Self>, log: bool) -> Vec<tokio::task::JoinHandle<()>> {
         let Some((resolver, timeout)) = self.resolver.clone() else { return Vec::new() };
         let known: Vec<Option<Vec<Found>>> = self.resolving.iter().map(|r| self.remembered(r)).collect();
         if known.iter().any(Option::is_some) { self.publish(&known) }
         let known = Rc::new(RefCell::new(known));
-        (0..self.resolving.len()).map(|i| crate::clock::spawn_local(self.clone().keep_name(i, resolver.clone(), timeout, known.clone()))).collect()
+        (0..self.resolving.len()).map(|i| crate::clock::spawn_local(self.clone().keep_name(i, (resolver.clone(), timeout, log), known.clone()))).collect()
     }
 
-    async fn keep_name(self: Arc<Self>, i: usize, resolver: Arc<crate::resolver::Resolver>, timeout: Duration, known: Rc<RefCell<Vec<Option<Vec<Found>>>>>) {
+    async fn keep_name(self: Arc<Self>, i: usize, (resolver, timeout, log): (Arc<crate::resolver::Resolver>, Duration, bool), known: Rc<RefCell<Vec<Option<Vec<Found>>>>>) {
         let r = &self.resolving[i];
         loop {
-            let (found, until) = self.lookup(&resolver, r, timeout).await;
+            let (found, until) = self.lookup(&resolver, r, timeout, log).await;
             if let Some(found) = found.filter(|f| known.borrow()[i].as_deref().is_none_or(|k| !same(k, f))) {
                 self.remember(r, &found);
                 known.borrow_mut()[i] = Some(found);
@@ -353,12 +353,12 @@ impl Upstream {
         }
     }
 
-    async fn lookup(&self, resolver: &crate::resolver::Resolver, r: &Resolving, timeout: Duration) -> (Option<Vec<Found>>, Instant) {
-        let Some(name) = &r.service else {
-            let (addrs, until) = resolver.renew(&r.host, timeout).await;
+    async fn lookup(&self, resolver: &crate::resolver::Resolver, r: &Resolving, timeout: Duration, log: bool) -> (Option<Vec<Found>>, Instant) {
+        let Some(service) = &r.service else {
+            let (addrs, until) = resolver.renew(&r.host, timeout, log).await;
             return (addrs.map(|a| a.into_iter().map(|ip| (SocketAddr::new(ip, r.port), r.peer.weight, false)).collect()), until)
         };
-        let (services, until) = resolver.service(name, timeout).await;
+        let (services, until) = resolver.service(&crate::resolver::service_name(service, &r.host), timeout, log.then_some((service, &r.host))).await;
         (services.map(|s| self.served(r, s)), until)
     }
 

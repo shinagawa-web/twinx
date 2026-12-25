@@ -201,8 +201,7 @@ pub fn stream_peer(host: &dyn Host, args: &[String]) -> Result<Result<(Vec<crate
         if let Some(e) = url_error(host, false, false) { return Err(format!("{e} in upstream \"{host}\"")) }
         if host.parse::<SocketAddr>().is_ok() || !host.starts_with('[') && host.matches(':').count() == 1 { return Err(format!("service upstream \"{host}\" may not have port")) }
         if host.trim_start_matches('[').trim_end_matches(']').parse::<core::net::IpAddr>().is_ok() { return Err(format!("service upstream \"{host}\" requires domain name")) }
-        let name = if service.starts_with('_') { format!("{service}.{host}") } else { format!("_{service}._tcp.{host}") };
-        return Ok(Ok((vec![peer], Some((host.clone(), 0, Some(name))))))
+        return Ok(Ok((vec![peer], Some((host.clone(), 0, Some(service))))))
     }
     if let Some(e) = url_error(&args[0], false, false) { return Err(format!("{e} in upstream \"{}\"", args[0])) }
     if resolve && args[0].parse::<SocketAddr>().is_err() && unix_path(&args[0]).is_none() {
