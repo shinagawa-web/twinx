@@ -227,7 +227,10 @@ fn ssi_on_flags_file_variables() {
 fn resolver_is_built_from_its_plain_value() {
     let args = ["127.0.0.1", "valid=30s", "ipv6=off"].map(String::from);
     let c = build_text("http { resolver 127.0.0.1 valid=30s ipv6=off; server { listen 127.0.0.1:8080; } }").unwrap();
-    assert_eq!(format!("{:?}", c.servers[0].level.resolver), format!("{:?}", Some(crate::resolver::Resolver::new(crate::resolver::Params::parse(&args, "t.conf:1", &crate::host::Os, false, &mut crate::config::Notes::default()).unwrap()))));
+    let built = c.servers[0].level.resolver.as_ref().unwrap();
+    let expected = crate::resolver::Resolver::new(crate::resolver::Params::parse(&args, "t.conf:1", &crate::host::Os, false, &mut crate::config::Notes::default()).unwrap());
+    expected.logs.set(built.logs.get().unwrap().clone()).unwrap();
+    assert_eq!(format!("{built:?}"), format!("{expected:?}"));
     assert!(build_text("http { resolver 127.0.0.1 ipv4=maybe; }").unwrap_err().contains("invalid parameter: ipv4=maybe in t.conf:1"));
 }
 

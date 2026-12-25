@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::future::poll_fn;
 use std::hash::Hash;
+use std::io::Error;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
@@ -33,6 +34,7 @@ pub struct Resolver {
     asking: Mutex<HashMap<String, watch::Receiver<Option<Step>>>>,
     services: Mutex<Kept<String, Vec<Record>>>,
     asking_services: Mutex<HashMap<String, watch::Receiver<Option<Records>>>>,
+    pub(crate) logs: OnceLock<Vec<(Arc<crate::log::Log>, usize)>>,
 }
 
 #[derive(Debug)]
@@ -144,7 +146,7 @@ pub type Service = (SocketAddr, u16, u16);
 
 impl Resolver {
     pub fn new(Params { servers, valid, types }: Params) -> Resolver {
-        Resolver { servers, valid, types, next: AtomicUsize::new(0), cache: Mutex::new(Kept::new()), names: Mutex::new(Kept::new()), asking: Mutex::new(HashMap::new()), services: Mutex::new(Kept::new()), asking_services: Mutex::new(HashMap::new()) }
+        Resolver { servers, valid, types, next: AtomicUsize::new(0), cache: Mutex::new(Kept::new()), names: Mutex::new(Kept::new()), asking: Mutex::new(HashMap::new()), services: Mutex::new(Kept::new()), asking_services: Mutex::new(HashMap::new()), logs: OnceLock::new() }
     }
 
     pub async fn resolve(&self, name: &str, timeout: Duration) -> Option<Vec<IpAddr>> {
@@ -258,6 +260,10 @@ impl Resolver {
         let mut retry = true;
         for (at, server) in self.servers.iter().enumerate().cycle().skip(first % self.servers.len()) {
             let sent = send(&mut sockets[at], server, waiting.iter().map(|&i| &queries[i].2[..])).await;
+            if let Err((severity, said)) = &sent {
+                let about = format!(" while resolving, resolver: {server}\n");
+                crate::http::log_about(self.logs.get().map_or(&[], Vec::as_slice), severity, said, (0, &about));
+            }
             if std::mem::take(&mut retry) && sent.is_err() { continue }
             let resend = (Instant::now() + RESEND).min(deadline);
             while let Some(left) = resend.checked_duration_since(Instant::now()).filter(|d| !d.is_zero() && !waiting.is_empty()) {
@@ -274,16 +280,32 @@ impl Resolver {
     }
 }
 
-async fn send<'a>(socket: &mut Option<UdpSocket>, server: &SocketAddr, queries: impl Iterator<Item = &'a [u8]>) -> std::io::Result<()> {
+type Unsent = (&'static str, String);
+
+fn unsent(severity: &'static str, call: &str, error: &Error) -> Unsent {
+    (severity, format!("{call} failed {}", crate::http::os_error(error)))
+}
+
+fn send_severity(error: &Error) -> &'static str {
+    match error.raw_os_error() {
+        Some(libc::ECONNRESET | libc::EPIPE | libc::ENOTCONN | libc::ETIMEDOUT | libc::ECONNREFUSED | libc::ENETDOWN | libc::ENETUNREACH | libc::EHOSTDOWN | libc::EHOSTUNREACH) => "error",
+        _ => "alert",
+    }
+}
+
+fn connect(server: &SocketAddr) -> Result<UdpSocket, Unsent> {
+    let socket = socket2::Socket::new(socket2::Domain::for_address(*server), socket2::Type::DGRAM, None).map_err(|e| unsent("alert", "socket()", &e))?;
+    socket.set_nonblocking(true).map_err(|e| unsent("alert", "ioctl(FIONBIO)", &e))?;
+    socket.connect(&(*server).into()).map_err(|e| unsent("crit", "connect()", &e))?;
+    UdpSocket::from_std(socket.into()).map_err(|e| unsent("alert", "epoll_ctl()", &e))
+}
+
+async fn send<'a>(socket: &mut Option<UdpSocket>, server: &SocketAddr, queries: impl Iterator<Item = &'a [u8]>) -> Result<(), Unsent> {
     let connected = match socket.take() {
         Some(connected) => connected,
-        None => {
-            let new = UdpSocket::bind("0.0.0.0:0").await?;
-            new.connect(server).await?;
-            new
-        }
+        None => connect(server)?,
     };
-    for query in queries { connected.send(query).await?; }
+    for query in queries { connected.send(query).await.map_err(|e| unsent(send_severity(&e), "send()", &e))?; }
     *socket = Some(connected);
     Ok(())
 }
@@ -630,6 +652,42 @@ mod tests {
             }
         });
         Asking(r, addr)
+    }
+
+    #[test]
+    fn the_socket_has_the_family_of_the_server() {
+        let path = std::env::temp_dir().join(format!("twinx-resolver-ipv6-{}", std::process::id()));
+        let log = Arc::new(crate::log::Log::file(std::fs::File::create(&path).unwrap()));
+        let six = std::net::UdpSocket::bind("[::1]:0");
+        let addr = six.as_ref().map_or("[::1]:53".parse().unwrap(), |s| s.local_addr().unwrap());
+        let r = Resolver::new(checked(&[addr.to_string()]).unwrap());
+        r.logs.set(vec![(log, 4)]).unwrap();
+        assert_eq!(block_on(r.resolve("a.b", Duration::from_millis(50))), None);
+        let said = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        match six {
+            Ok(six) => {
+                six.set_nonblocking(true).unwrap();
+                assert!(six.recv(&mut [0; 512]).is_ok() && said.is_empty(), "{said}");
+            }
+            Err(_) => {
+                let end = format!(" [alert] {}#0: socket() failed (97: Address family not supported by protocol) while resolving, resolver: [::1]:53", crate::log::pid());
+                assert!(said.lines().count() == 2 && said.lines().all(|l| l.ends_with(&end)), "{said}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_query_that_cannot_be_sent_goes_to_the_next_server_at_once() {
+        let mut r = server(|t| if t == A { reply(0x8180, &[(1, 60, &[127, 0, 0, 9])]) } else { reply(0x8180, &[]) });
+        r.0.servers.insert(0, "255.255.255.255:53".parse().unwrap());
+        let path = std::env::temp_dir().join(format!("twinx-resolver-unsent-{}", std::process::id()));
+        r.logs.set(vec![(Arc::new(crate::log::Log::file(std::fs::File::create(&path).unwrap())), 4)]).unwrap();
+        let found = block_on(r.resolve("a.b", Duration::from_secs(3)));
+        let said = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(found, Some(vec!["127.0.0.9".parse().unwrap()]));
+        assert!(said.lines().count() == 1 && said.contains(" [crit] ") && said.contains("#0: connect() failed (") && said.ends_with(") while resolving, resolver: 255.255.255.255:53\n"), "{said}");
     }
 
     #[test]
