@@ -6074,6 +6074,10 @@ fn body_read(r: &Request) {
     if r.shared.unread.borrow().is_none() { r.shared.body_read.set(true) }
 }
 
+fn pooled(level: &Level) -> bool {
+    !(level.scgi || level.uwsgi)
+}
+
 async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: Option<&mut Stream>) -> Response {
     body_read(r);
     let (host, uri, ssl) = match upstream_uri(Pass { args: !p.grpc, ..p.into() }, r, prefix) { Ok(t) => t, Err(e) => { error_log(level, r, &e); return special(500) } };
@@ -6254,7 +6258,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         last = Some(i);
         listed(&mut addrs, up.addr_text(i));
         let (taken, cached, handshake) = {
-            let taken = up.take_in_turn(&addr, tag, level.proxy_h2, &mut waited).await;
+            let taken = if pooled(level) { up.take_in_turn(&addr, tag, level.proxy_h2, &mut waited).await } else { None };
             let (cached, handshake) = (taken.is_some(), p.ssl && taken.as_ref().is_none_or(|c| matches!(c.stream, Stream::Tcp(_))));
             (taken, cached, handshake)
         };
@@ -6371,7 +6375,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
             Some(conn) if level.proxy_h2 => if let Some(slot) = slot.as_ref().filter(|slot| answer.as_ref().is_some_and(|a| a.rest.is_none()) && (conn.is_some() || slot.lock().unwrap().bodiless)) {
                 crate::h2::give_back(slot, (up.clone(), addr.clone(), tag, Some(level.proxy_read_timeout).filter(|t| !t.is_zero())));
             }
-            conn => if let Some(conn) = conn.flatten() { up.put(conn, addr.clone(), tag) },
+            conn => if let Some(conn) = conn.flatten().filter(|_| pooled(level)) { up.put(conn, addr.clone(), tag) },
         }
         if let (Some(a), Some(h)) = (answer.as_ref().filter(|a| up.sticky_learn.is_some() && !again && !a.generated && a.status != 499), held.as_mut()) {
             let created = up.sticky_learn.iter().flat_map(|l| &l.plain.create).map(|t| t.render(r, &Sent { upstream: a.upstream.clone(), ..Sent::default() })).find(|v| !v.is_empty());
@@ -6380,7 +6384,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         if let Some(up) = answer.as_mut().and_then(|a| a.tunnel.as_mut()) { (up.1, up.2) = (url(&addr, &uri), start); }
         if let Some(rest) = answer.as_mut().and_then(|a| a.rest.as_mut()).filter(|_| !again) {
             (rest.started, rest.trailers, rest.to) = (start, trailers, Some((scheme.to_string(), addr.clone(), if named { std::mem::take(&mut uri) } else { String::new() })));
-            (rest.slot, rest.home, rest.held) = (slot, Some((up.clone(), addr.clone(), tag)), held.take());
+            (rest.slot, rest.home, rest.held) = (slot, pooled(level).then(|| (up.clone(), addr.clone(), tag)), held.take());
         }
         if up.done(i, answer.is_none() || timed_out || again && !matches!(status, Some(403 | 404))) {
             let action = why.rsplit_once(" while ").map_or(READING_HEAD, |w| w.1);
