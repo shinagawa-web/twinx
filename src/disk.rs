@@ -12,13 +12,28 @@ fn reason(e: &std::io::Error) -> (i32, String) {
     (e.raw_os_error().unwrap_or(0), e.to_string().split(" (os error").next().unwrap_or_default().to_string())
 }
 
+const CONF_BUFFER: u64 = 4096;
+
+pub fn configuration(path: &Path) -> Result<(Vec<u8>, File), String> {
+    let f = File::open(path).map_err(|e| crate::spool::failed("open()", path, &e))?;
+    let size = f.metadata().map_err(|e| crate::spool::failed("fstat()", path, &e))?.len();
+    let text = sized(&f, size, path)?;
+    Ok((text, f))
+}
+
+fn sized(from: impl Read, size: u64, path: &Path) -> Result<Vec<u8>, String> {
+    let mut text = Vec::new();
+    from.take(size).read_to_end(&mut text).map_err(|e| crate::spool::failed("pread()", path, &e))?;
+    let got = text.len() as u64;
+    if got == size { return Ok(text) }
+    let last = got % CONF_BUFFER;
+    let start = got - last;
+    let line = 1 + text[..start as usize].iter().filter(|b| **b == b'\n').count();
+    Err(format!("pread() returned only {last} bytes instead of {} in {}:{line}", CONF_BUFFER.min(size - start), twinx_engine::try_files::path_text(path)))
+}
+
 impl crate::config::Files for Disk {
-    fn read(&self, path: &Path) -> Result<(Vec<u8>, impl Sized), String> {
-        let mut f = File::open(path).map_err(|e| crate::spool::failed("open()", path, &e))?;
-        let mut text = Vec::new();
-        f.read_to_end(&mut text).map_err(|e| crate::spool::failed("pread()", path, &e))?;
-        Ok((text, f))
-    }
+    fn read(&self, path: &Path) -> Result<(Vec<u8>, impl Sized), String> { configuration(path) }
 
     fn bytes(&self, path: &Path, limit: Option<u64>) -> Result<Vec<u8>, Unread> {
         let mut f = File::open(path).map_err(|e| { let (code, text) = reason(&e); Unread::Open(code, text) })?;
@@ -62,7 +77,30 @@ impl crate::config::Files for Prefixed {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn a_configuration_file_is_read_up_to_the_size_that_fstat_gives() {
+        let dir = std::env::temp_dir().join(format!("twinx-read-sized-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.conf");
+        std::fs::write(&file, "events { }\n").unwrap();
+        let read = |path: &Path| super::configuration(path).map(|(text, _)| text);
+        assert_eq!(read(&file), Ok(b"events { }\n".to_vec()));
+        assert_eq!(read(Path::new("/dev/zero")), Ok(Vec::new()));
+        let included = crate::config::read("include /dev/zero;", &file, &super::Disk).unwrap();
+        assert_eq!((included.directives.len(), included.read), (0, vec![("/dev/zero".into(), Vec::new())]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_shorter_than_fstat_said_is_refused_as_nginx_does() {
+        let sized = |text: &[u8], size| super::sized(text, size, Path::new("/c/a"));
+        assert_eq!(sized(b"a;\nb;\n", 3), Ok(b"a;\n".to_vec()));
+        assert_eq!(sized(b"a;\n", 4096), Err("pread() returned only 3 bytes instead of 4096 in /c/a:1".into()));
+        assert_eq!(sized(&b"a;\n\n".repeat(1025), 5000), Err("pread() returned only 4 bytes instead of 904 in /c/a:2049".into()));
+    }
 
     #[test]
     fn a_binary_geo_base_older_than_its_text_file_on_disk_is_stale() {

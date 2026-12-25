@@ -504,6 +504,7 @@ fn include(name: &str, depth: usize, geo: bool, dir: &Path, at: &str, source: &i
     for file in files {
         let (text, _open) = match source.read(&file) {
             Ok(read) => read,
+            Err(e) if e.starts_with("pread() ") => return Err(e),
             Err(e) if (source.whole() || !notes.analyzing() || e.ends_with("failed (21: Is a directory)")) && source.is_dir(&file) == Ok(true) => return Err(format!("pread() \"{}\" failed (21: Is a directory)", file.display())),
             Err(e) if source.whole() && !e.ends_with(TOO_MANY_OPEN) && !e.ends_with(TOO_LARGE) => return Err(format!("open() \"{}\" failed (2: No such file or directory) in {at}", file.display())),
             Err(e) if notes.analyzing() && !e.ends_with(TOO_MANY_OPEN) && !e.ends_with(TOO_LARGE) => { notes.unread(at, format!("include \"{}\" not read: {e}", file.display())); continue }

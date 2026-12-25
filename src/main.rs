@@ -227,7 +227,7 @@ fn load_unguarded(a: &Args) -> Result<(conf::Config, Vec<(PathBuf, Vec<u8>)>), S
     let refused = |main: &[config::Directive], error: String| twinx_engine::check::refusal_noting(main, nginx_directives::Context::Main, Some((&host::Os, &a.prefix)), &mut Vec::new()).unwrap_or(error);
     let (globals, error) = config::read_parameter(&a.globals, dir, &disk::Disk);
     if let Some(e) = error { return Err(refused(&globals.directives, e)) }
-    let text = std::fs::read(&file).map_err(|e| conf::command_line_error(&globals.directives, &a.prefix, &host::Os).unwrap_or_else(|| if e.kind() == std::io::ErrorKind::IsADirectory { unread_main(&file, &e) } else { format!("open() \"{}\" failed ({e})", file.display()) }))?;
+    let (text, _) = disk::configuration(&file).map_err(|e| conf::command_line_error(&globals.directives, &a.prefix, &host::Os).unwrap_or(e))?;
     #[cfg(test)]
     if text.starts_with(b"#panic") {
         let _held = (cache::holding(), ocsp::holding(), shm::holding(), tls::holding());
@@ -925,11 +925,7 @@ fn nginx(given: &str) -> Result<&'static NginxVersion, String> {
 }
 
 fn read_main(file: &Path) -> Result<Vec<u8>, String> {
-    std::fs::read(file).map_err(|e| unread_main(file, &e))
-}
-
-fn unread_main(file: &Path, e: &std::io::Error) -> String {
-    spool::failed(if e.kind() == std::io::ErrorKind::IsADirectory { "pread()" } else { "open()" }, file, e)
+    disk::configuration(file).map(|(text, _)| text)
 }
 
 fn warnings(report: &report::Report) -> Vec<String> {
