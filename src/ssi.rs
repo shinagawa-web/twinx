@@ -42,19 +42,20 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 fn command(b: &[u8], value_len: usize) -> Option<(Piece, usize)> {
-    let word = |b: &[u8], from: usize| from + b[from..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_' || **c == b'-').count();
-    let space = |b: &[u8], from: usize| from + b[from..].iter().take_while(|c| c.is_ascii_whitespace()).count();
-    let start = space(b, 0);
-    let end = word(b, start);
-    if end == start || end - start > 32 { return None }
+    let blank = |c: &u8| matches!(c, b' ' | b'\r' | b'\n' | b'\t');
+    let space = |from: usize| from + b[from..].iter().take_while(|c| blank(c)).count();
+    let name_end = |from: usize, equals: bool| Some(from + 1 + b.get(from + 1..)?.iter().take_while(|c| !blank(c) && **c != b'-' && !(equals && **c == b'=')).count());
+    let start = space(0);
+    let end = name_end(start, false)?;
+    if end - start > 32 { return None }
     let name = String::from_utf8_lossy(&b[start..end]).into_owned();
     let (mut params, mut i) = (Vec::new(), end);
     loop {
-        let after = space(b, i);
+        let after = space(i);
         if b[after..].starts_with(b"-->") { return Some((Piece::Command(name, params), after + 3)) }
-        if after == i { return None }
-        let key_end = word(b, after);
-        if key_end == after || b.get(key_end) != Some(&b'=') { return None }
+        if after == i || b.get(after) == Some(&b'-') { return None }
+        let key_end = name_end(after, true)?;
+        if key_end - after > 32 || b.get(key_end) != Some(&b'=') { return None }
         let quote = *b.get(key_end + 1).filter(|q| **q == b'"' || **q == b'\'')?;
         let (mut value, mut j) = (Vec::new(), key_end + 2);
         loop {
