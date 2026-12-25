@@ -1653,7 +1653,7 @@ pub(crate) struct Response {
 }
 
 #[derive(Debug)]
-struct Slices { prefix: String, next: u64, end: u64, window: (u64, u64), etag: Option<String>, coders: Vec<Coder> }
+struct Slices { prefix: String, moved: bool, next: u64, end: u64, window: (u64, u64), etag: Option<String>, coders: Vec<Coder> }
 
 impl Response {
     fn len(&self) -> usize {
@@ -2418,10 +2418,8 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
     }
     if !level.unguarded { mirror(server, level, &to); }
     let resp = match level.proxy.as_deref().filter(|p| moved && p.uri.is_some() && level.try_files.is_none()) {
-        Some(p) => {
-            let (p, own) = (Box::new(Proxy { uri: None, ..p.clone() }), own_level(level));
-            Box::new(Box::pin(proxy(&p, own.as_ref().map_or_else(|own| &**own, |level| level), &to, prefix, client)).await)
-        }
+        Some(_) if in_slices(level) => Box::new(Box::pin(sliced(level, &to, prefix, true)).await),
+        Some(p) => Box::new(Box::pin(proxy_moved(p, level, &to, prefix, client)).await),
         None => {
             let (resp, found) = serve(&to, level, prefix, client).await;
             if let Some(found) = found { to = Cow::Owned(found); }
@@ -3099,7 +3097,7 @@ async fn serve(r: &Request, level: &Level, prefix: &str, client: Option<&mut Str
             let (resp, found) = Box::pin(try_files(tf, level, r, prefix, client)).await;
             return (Box::new(resp), found);
         }
-        None if in_slices(level) => Box::pin(sliced(level, r, prefix)).await,
+        None if in_slices(level) => Box::pin(sliced(level, r, prefix, false)).await,
         None => handled(level, r, prefix, client, || dav(level, r, prefix).or_else(|| mp4(level, r, prefix)).or_else(|| flv(level, r, prefix)).unwrap_or_else(|| file(level, r, prefix))).await,
     };
     (Box::new(resp), None)
@@ -3110,7 +3108,7 @@ fn in_slices(level: &Level) -> bool {
 }
 
 async fn upstream(level: &Level, r: &Request, prefix: &str, client: Option<&mut Stream>, otherwise: impl FnOnce() -> Response) -> Response {
-    if in_slices(level) { return Box::pin(sliced(level, r, prefix)).await }
+    if in_slices(level) { return Box::pin(sliced(level, r, prefix, false)).await }
     handled(level, r, prefix, client, otherwise).await
 }
 
@@ -3139,9 +3137,17 @@ async fn handled(level: &Level, r: &Request, prefix: &str, client: Option<&mut S
     }
 }
 
-async fn slice_at(level: &Level, r: &Request, prefix: &str, start: u64) -> Response {
+async fn proxy_moved(p: &Proxy, level: &Level, r: &Request, prefix: &str, client: Option<&mut Stream>) -> Response {
+    let (p, own) = (Box::new(Proxy { uri: None, ..p.clone() }), own_level(level));
+    Box::pin(proxy(&p, own.as_ref().map_or_else(|own| &**own, |level| level), r, prefix, client)).await
+}
+
+async fn slice_at(level: &Level, r: &Request, prefix: &str, start: u64, moved: bool) -> Response {
     *r.shared.slice_range.borrow_mut() = Some(format!("bytes={start}-{}", start + level.slice - 1));
-    let mut resp = Box::pin(handled(level, r, prefix, None, || special(404))).await;
+    let mut resp = match level.proxy.as_deref().filter(|_| moved) {
+        Some(p) => Box::pin(proxy_moved(p, level, r, prefix, None)).await,
+        None => Box::pin(handled(level, r, prefix, None, || special(404))).await,
+    };
     finish(&mut resp, (level, r)).await;
     load(r, level, &mut resp);
     resp
@@ -3192,10 +3198,10 @@ fn slice_checked(level: &Level, r: &Request, resp: &Response, (start, etag): (u6
     Ok((end, complete))
 }
 
-async fn sliced(level: &Level, r: &Request, prefix: &str) -> Response {
+async fn sliced(level: &Level, r: &Request, prefix: &str, moved: bool) -> Response {
     let size = level.slice;
     let start = size * (slice_start(r) / size);
-    let mut first = slice_at(level, r, prefix, start).await;
+    let mut first = slice_at(level, r, prefix, start, moved).await;
     if first.status != 206 { return first }
     let etag = first.headers.iter().find(|h| h.0.eq_ignore_ascii_case("etag")).map(|h| h.1.to_string());
     let Ok((mut next, complete)) = slice_checked(level, r, &first, (start, None)) else { return special(444) };
@@ -3229,7 +3235,7 @@ async fn sliced(level: &Level, r: &Request, prefix: &str) -> Response {
     }
     if next < end {
         first.told = Some(Some((window.1 - window.0) as usize));
-        first.slices = Some(Box::new(Slices { prefix: prefix.to_string(), next, end, window, etag, coders: Vec::new() }));
+        first.slices = Some(Box::new(Slices { prefix: prefix.to_string(), moved, next, end, window, etag, coders: Vec::new() }));
     }
     first
 }
@@ -3282,7 +3288,7 @@ fn slice_of(r: &Request) -> Request {
 async fn next_slice(level: &Level, r: &Request, s: &mut Slices) -> Result<Vec<u8>, ()> {
     let sub = slice_of(r);
     let at = s.next;
-    let mut resp = slice_at(level, &sub, &s.prefix, at).await;
+    let mut resp = slice_at(level, &sub, &s.prefix, at, s.moved).await;
     (s.next, _) = slice_checked(level, r, &resp, (at, s.etag.as_deref()))?;
     let got = resp.cached.take().map_or_else(|| std::mem::take(&mut resp.body), |c| c.to_vec());
     let piece = windowed(got, at, s.window);
