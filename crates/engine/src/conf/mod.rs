@@ -16,7 +16,7 @@ pub use crate::gzip::GZIP_PROXIED;
 use crate::host::Host;
 use crate::inherit::inherited;
 pub use crate::inherit::Inherit;
-use crate::listen::{http_listening, listen, listen_addr, listen_name, listen_ports, mail_listening, not_looked_up, shown, stream_listening, unchecked_host};
+use crate::listen::{http_listening, listen, listen_name, listen_ports, mail_listen_ports, mail_listening, not_looked_up, shown, stream_listening, unchecked_host};
 pub use crate::listen::{LISTEN_BACKLOG, Listening, SockOpts};
 use crate::location::{error_page, location, try_files};
 pub use crate::location::{ErrorPage, Fallback, Match, TryFiles};

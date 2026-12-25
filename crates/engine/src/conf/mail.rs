@@ -49,8 +49,9 @@ pub fn mail_server(host: &dyn Host, d: &Directive, l: &MailLevel, seen: &mut Vec
     let (mut ssl, mut ssl_at, mut proxy_protocol) = (Vec::new(), None, Vec::new());
     let (mut sockets, mut binds) = (Vec::new(), Vec::new());
     for e in inner.iter().filter(|e| e.name == "listen") {
-        let addrs = listen_addr(host, &e.args[0], analysis, 0).map_err(|m| crate::units::at(e, m))?;
+        let addrs = mail_listen_ports(host, &e.args[0], analysis).map_err(|m| crate::units::at(e, m))?;
         let params = mail_listening(&e.args[1..], &e.at)?;
+        if guessed.is_none() { guessed = addrs.first().and_then(|a| Protocol::by_port(a.port())) }
         for addr in addrs {
             if seen.contains(&addr) { return Err(format!("duplicate \"{}\" address and port pair in {}", shown(host, &e.args[0], &addr.into()), e.at)) }
             seen.push(addr);
@@ -59,7 +60,6 @@ pub fn mail_server(host: &dyn Host, d: &Directive, l: &MailLevel, seen: &mut Vec
             listen.push(addr);
             if e.args[1..].iter().any(|p| p == "ssl") { ssl.push(addr); ssl_at = Some(e.at.clone()); }
             if e.args[1..].iter().any(|p| p == "proxy_protocol") { proxy_protocol.push(addr) }
-            if guessed.is_none() { guessed = Protocol::by_port(addr.port()) }
         }
     }
     if listen.is_empty() { return Err(format!("no \"listen\" is defined for server in {}", d.at)) }
@@ -190,7 +190,7 @@ impl Builder<'_> {
             let protocol = |n: &str| Protocol::named(n.split('_').next().unwrap_or_default());
             match d.name.as_str() {
                 "server_name" => l.server_name = Some(d.args[0].clone()),
-                "listen" if ctx == MSRV => { listen_addr(self.host, &d.args[0], self.names_noted(), 0).map_err(at)?; }
+                "listen" if ctx == MSRV => { mail_listen_ports(self.host, &d.args[0], self.names_noted()).map_err(at)?; }
                 "timeout" => l.timeout = millis(&d.args[0]).map_err(at)?,
                 "proxy_timeout" => l.proxy_timeout = millis(&d.args[0]).map_err(at)?,
                 "proxy_pass_error_message" => l.pass_error_message = flag(d).map_err(at)?,
