@@ -220,6 +220,26 @@ fn levels_of_temporary_files() {
 }
 
 #[test]
+fn a_store_turns_off_an_inherited_cache_and_a_cache_an_inherited_store() {
+    for m in ["proxy", "fastcgi", "scgi", "uwsgi"] {
+        let c = build_text(&format!("events {{ }} http {{ {m}_cache_path c keys_zone=Z:1m; {m}_cache_key k; \
+            server {{ listen 127.0.0.1:8080; location /on {{ {m}_store on; location /on/in {{ }} location /on/back {{ {m}_cache Z; }} }} location /path {{ {m}_store /s$uri; }} location /off {{ {m}_store off; }} location /no {{ {m}_cache off; {m}_store on; }} {m}_cache Z; }} \
+            server {{ listen 127.0.0.1:8081; {m}_store on; location /z {{ {m}_cache Z; location /z/in {{ {m}_cache off; }} }} location /named {{ {m}_cache $arg_z; }} location /off {{ {m}_cache off; }} }} }}")).unwrap();
+        let on = |l: &Level| match m {
+            "proxy" => (l.proxy_cache.is_some(), l.proxy_store.is_some()),
+            "fastcgi" => (l.fastcgi_cache.is_some(), l.fastcgi_store.is_some()),
+            "scgi" => (l.scgi_cache.is_some(), l.scgi_store.is_some()),
+            _ => (l.uwsgi_cache.is_some(), l.uwsgi_store.is_some()),
+        };
+        let (cached, stored, neither) = ((true, false), (false, true), (false, false));
+        let [s, t] = [0, 1].map(|i| &c.servers[i]);
+        assert_eq!((on(&s.level), on(&t.level)), (cached, stored), "{m}");
+        assert_eq!(s.locations.iter().map(|l| on(&l.level)).collect::<Vec<_>>(), [stored, stored, cached, stored, cached, stored], "{m}");
+        assert_eq!(t.locations.iter().map(|l| on(&l.level)).collect::<Vec<_>>(), [cached, neither, cached, stored], "{m}");
+    }
+}
+
+#[test]
 fn proxy_store_takes_on_off_or_a_path() {
     let c = build_text("http { proxy_store on; proxy_store_access user:rw group:r; server { listen 127.0.0.1:8080; location /a { } location /b { proxy_store off; } location /c { proxy_store /s$uri; proxy_store_access all:r; } } }").unwrap();
     let [a, b, p] = [0, 1, 2].map(|i| &c.servers[0].locations[i].level);
