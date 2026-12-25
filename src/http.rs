@@ -2327,7 +2327,7 @@ async fn subrequest_at<'a>(server: &'a Server, to: &Request, uri: &str, target: 
 }
 
 fn subrequest_of(to: &Request, uri: &str, target: &str) -> Request {
-    let shared = crate::vars::Shared { number: to.shared.number, fd: to.shared.fd, limit_req: to.shared.limit_req.clone(), limit_conn: to.shared.limit_conn.clone(), id: to.shared.id.clone(), subrequest: true, ..Default::default() };
+    let shared = crate::vars::Shared { number: to.shared.number, fd: to.shared.fd, limit_req: to.shared.limit_req.clone(), limit_conn: to.shared.limit_conn.clone(), id: to.shared.id.clone(), subrequest: true, depth: to.shared.depth.saturating_add(1), ..Default::default() };
     let sub = Request {
         line: lent(&to.line), method: lent("GET"), host: to.host.as_deref().map(lent), target: lent(target), uri: lent(uri), headers: to.headers.clone(),
         server_name: to.server_name.clone(), peer: to.peer.clone(), local: to.local, started: to.started, pipelined: to.pipelined, connected: to.connected, requests: to.requests,
@@ -2411,6 +2411,8 @@ async fn sub_read(server: &Server, (at, done): (&Level, &Request), resp: &mut Re
     }
 }
 
+const MAX_SUBREQUESTS: u8 = 50;
+
 const TOO_BIG: &str = "too big subrequest response";
 
 type Failure = Option<String>;
@@ -2487,10 +2489,10 @@ async fn ssi_body(server: &Server, level: &Level, r: &Request, body: Vec<u8>, va
                 _ => Err(()),
             },
             crate::ssi::Piece::Command(name, params) if in_block => match name.as_str() {
-                "echo" | "set" => ssi_command(server, r, (&name, &params), (vars, &timefmt, &blocks), sink).map(drop),
+                "echo" | "set" => ssi_command(server, (level, r), (&name, &params), (vars, &timefmt, &blocks), sink).map(drop),
                 _ => Err(()),
             },
-            crate::ssi::Piece::Command(name, params) => match ssi_command(server, r, (&name, &params), (vars, &timefmt, &blocks), &mut out) {
+            crate::ssi::Piece::Command(name, params) => match ssi_command(server, (level, r), (&name, &params), (vars, &timefmt, &blocks), &mut out) {
                 Ok(Some(Include { body, set: None, wait: false })) => { pending.push((out.len(), body)); Ok(()) }
                 Ok(Some(Include { body, set, .. })) => {
                     pending.push((usize::MAX, body));
@@ -2550,7 +2552,7 @@ fn ssi_variable(server: &Server, r: &Request, vars: &RefCell<crate::ssi::Vars>, 
     })
 }
 
-fn ssi_command<'a>(server: &'a Server, r: &'a Request, (name, params): (&str, &[(String, String)]), (vars, timefmt, blocks): (&'a RefCell<crate::ssi::Vars>, &str, &std::collections::HashMap<String, Vec<u8>>), out: &mut Vec<u8>) -> Result<Option<Include<'a>>, ()> {
+fn ssi_command<'a>(server: &'a Server, (level, r): (&Level, &'a Request), (name, params): (&str, &[(String, String)]), (vars, timefmt, blocks): (&'a RefCell<crate::ssi::Vars>, &str, &std::collections::HashMap<String, Vec<u8>>), out: &mut Vec<u8>) -> Result<Option<Include<'a>>, ()> {
     let allowed: &[&str] = match name { "echo" => &["var", "default", "encoding"], "set" => &["var", "value"], "include" => &["virtual", "file", "set", "wait", "stub"], _ => return Err(()) };
     if params.iter().any(|p| !allowed.contains(&p.0.as_str())) { return Err(()) }
     let param = |k: &str| params.iter().find(|p| p.0 == k).map(|p| p.1.as_str());
@@ -2572,6 +2574,11 @@ fn ssi_command<'a>(server: &'a Server, r: &'a Request, (name, params): (&str, &[
             let target = args.map_or_else(|| uri.clone(), |a| format!("{uri}?{a}"));
             let stub = param("stub").map(|name| blocks.get(name).cloned().ok_or(())).transpose()?;
             let in_memory = param("set").is_some();
+            if r.shared.depth > MAX_SUBREQUESTS {
+                if let Some(name) = param("set") { vars.borrow_mut().entry(name.to_ascii_lowercase()).or_default(); }
+                log_line(&level.error_log, "error", r.shared.number, format_args!("subrequests cycle while processing \"{uri}\" while sending response to client{}", About(r, "", Some(&r.uri))));
+                return Err(());
+            }
             let body = Box::pin(async move {
                 let (body, failed, limit) = sub_answer(server, r, (&uri, &target), vars, in_memory).await;
                 let body = body.and_then(|b| if in_memory && b.len() > limit { Err(Some(TOO_BIG.to_string())) } else { Ok(b) })?;
@@ -3408,7 +3415,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         let home = Some((up.clone(), addr.clone(), tag)).filter(|_| level.fastcgi_keep_conn && whole);
         let logs: Vec<_> = level.error_log.iter().filter(|l| crate::conf::LEVELS.iter().position(|v| *v == "error") >= Some(l.1)).cloned().collect();
         let stderr = (!logs.is_empty()).then(|| {
-            let (number, about) = (r.shared.number, About(r, &url()).to_string());
+            let (number, about) = (r.shared.number, About(r, &url(), None).to_string());
             Box::new(move |said: &[u8]| log_about(&logs, "error", &format!("FastCGI sent in stderr: \"{}\" while reading upstream", crate::vars::as_text(said).trim_end()), (number, &about))) as Box<dyn Fn(&[u8])>
         });
         let stdout = crate::fastcgi::Stdout::new(conn, held, level.fastcgi_read_timeout, (home, stderr), buffered.then_some((level.fastcgi_buffer_size, level.fastcgi_buffers.1)), (raw.came.clone(), before as usize));
@@ -5282,15 +5289,16 @@ fn log_at(level: &Level, r: &Request, severity: &str, msg: &str, upstream: &str)
 pub(crate) fn log_to(logs: &[(Arc<crate::log::Log>, usize)], r: &Request, severity: &str, msg: &dyn std::fmt::Display, upstream: &str) {
     let least = crate::conf::LEVELS.iter().position(|l| *l == severity);
     if !logs.iter().any(|l| least >= Some(l.1)) { return }
-    log_line(logs, severity, r.shared.number, format_args!("{msg}{}", About(r, upstream)))
+    log_line(logs, severity, r.shared.number, format_args!("{msg}{}", About(r, upstream, None)))
 }
 
-struct About<'a>(&'a Request, &'a str);
+struct About<'a>(&'a Request, &'a str, Option<&'a str>);
 
 impl std::fmt::Display for About<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let About(r, upstream) = self;
+        let About(r, upstream, subrequest) = self;
         write!(f, ", client: {}, server: {}, request: \"{}\"", r.peer.get().ip(), r.server_name, r.line)?;
+        if let Some(uri) = subrequest { write!(f, ", subrequest: \"{uri}\"")?; }
         if !upstream.is_empty() { write!(f, ", upstream: \"{upstream}\"")?; }
         if let Some(host) = header(r, "host") { write!(f, ", host: \"{host}\"")?; }
         f.write_str("\n")
@@ -5877,7 +5885,7 @@ async fn kept_answer(mut resp: Response, (level, r, prefix): (&Level, &Request, 
             }
             Ok(t) => t,
         };
-        let store = Store { file: None, zone: Some(zone.clone()), keys: (main, key, md5), head: (resp.status, kept.0, kept.1.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect()), told: (length, line, resp.upstream.clone()), times: (valid.0, valid.1, crate::cache::stale_if_error(&resp.upstream, &level.proxy_ignore_headers)), vary: vary.filter(|names| !names.is_empty()).map_or_else(Default::default, |names| (names, r.headers.to_vec())), raw: Kept::default(), lock, temp, log: (level.error_log.clone(), r.shared.number, About(r, "").to_string()) };
+        let store = Store { file: None, zone: Some(zone.clone()), keys: (main, key, md5), head: (resp.status, kept.0, kept.1.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect()), told: (length, line, resp.upstream.clone()), times: (valid.0, valid.1, crate::cache::stale_if_error(&resp.upstream, &level.proxy_ignore_headers)), vary: vary.filter(|names| !names.is_empty()).map_or_else(Default::default, |names| (names, r.headers.to_vec())), raw: Kept::default(), lock, temp, log: (level.error_log.clone(), r.shared.number, About(r, "", None).to_string()) };
         if unsatisfiable {} else if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put_body(resp.body.clone()); }
     } else if let Some(to) = level.proxy_store.as_ref().filter(|_| cache.is_none() && r.method == "GET" && resp.status == 200 && !resp.unbuffered && !resp.generated) {
         let path = to.as_ref().map_or_else(|| file_path(level, r, prefix), |t| os_path(&t.render(r, &Sent::default())));
