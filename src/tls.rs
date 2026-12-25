@@ -23,7 +23,7 @@ use crate::conf::Config;
 use crate::stream::Stream;
 use crate::tls_names::{cipher, curve};
 use crate::vars::Render;
-use twinx_engine::tls_files::{no_start_line, unmarked, Kind};
+use twinx_engine::tls_files::{bad_end, no_start_line, unmarked, Kind};
 
 #[derive(Debug)]
 enum Key {
@@ -99,7 +99,9 @@ fn chain(cert: &Path, kept: bool) -> Result<Vec<CertificateDer<'static>>, String
         std::io::ErrorKind::IsADirectory => format!("PEM_read_bio_X509_AUX() failed (SSL: {})", no_start_line(Kind::Certificate)),
         _ => bio_failed(cert, &e),
     }))?;
-    certificates(&unmarked(&pem)).filter(|c| !c.is_empty()).ok_or_else(|| format!("cannot load certificate \"{}\"", shown(cert)))
+    let pem = unmarked(&pem);
+    if let Some(e) = bad_end(Kind::Certificate, &pem) { return Err(format!("cannot load certificate \"{}\": {e}", shown(cert))) }
+    certificates(&pem).filter(|c| !c.is_empty()).ok_or_else(|| format!("cannot load certificate \"{}\"", shown(cert)))
 }
 
 fn empty_directory(e: std::io::Error) -> std::io::Result<Vec<u8>> {
@@ -169,6 +171,7 @@ fn private_key(key: &Path, passwords: Option<&Path>, kept: bool) -> Result<(Key,
     let path = stored(key);
     let text = read(&path, kept).map_err(|e| format!("cannot load certificate key \"{}\": {}", shown(key), bio_failed(&path, &e)))?;
     let text = String::from_utf8(unmarked(&text).into_owned()).unwrap_or_default();
+    if let Some(e) = bad_end(Kind::Key, text.as_bytes()) { return Err(format!("cannot load certificate key \"{}\": PEM_read_bio_PrivateKey() failed (SSL: {e})", shown(key))) }
     let encrypted = pkcs8::der::Document::from_pem(&text).ok().filter(|(label, _)| *label == "ENCRYPTED PRIVATE KEY").map(|(_, doc)| doc);
     if given && let Some(e) = encrypted.as_ref().and_then(|doc| twinx_engine::tls_keys::illegal_scrypt(doc.as_bytes())) {
         return Err(format!("cannot load certificate key \"{}\": PEM_read_bio_PrivateKey() failed (SSL: {e})", shown(key)));
@@ -276,7 +279,12 @@ impl CertCache {
 
 fn trusted(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
     let pem = read(path, true).map_err(|e| format!("cannot load certificate \"{}\": {}", path.display(), bio_failed(path, &e)))?;
-    let certs = certificates(&unmarked(&pem)).filter(|c| !c.is_empty());
+    let pem = unmarked(&pem);
+    if let Some(e) = bad_end(Kind::Trusted, &pem) {
+        let shown = path.display();
+        return Err(if twinx_engine::nginx_version::before("1.27") { format!("SSL_CTX_load_verify_locations(\"{shown}\") failed{e}") } else { format!("cannot load certificate \"{shown}\": {e}") });
+    }
+    let certs = certificates(&pem).filter(|c| !c.is_empty());
     certs.ok_or_else(|| format!("cannot load certificate \"{}\": PEM_read_bio_X509_AUX() failed", path.display()))
 }
 
@@ -284,6 +292,7 @@ fn crls(path: &Path) -> Result<Arc<[Crl]>, String> {
     let lookup = twinx_engine::nginx_version::before("1.27");
     let failed = |why: String| if lookup { format!("X509_LOOKUP_load_file(\"{}\") failed{why}", path.display()) } else { format!("cannot load CRL \"{}\": {why}", path.display()) };
     let pem = read(path, true).or_else(empty_directory).map_err(|e| if lookup { failed(fopen_failed(path, &e).map(|ssl| format!(" (SSL: {ssl})")).unwrap_or_default()) } else { failed(bio_failed(path, &e)) })?;
+    if let Some(e) = bad_end(Kind::Crl, &pem) { return Err(failed(e)) }
     let crls: Option<Vec<Crl>> = CertificateRevocationListDer::pem_slice_iter(&pem).map(|c| c.ok().and_then(|c| Crl::load(&c))).collect();
     let found = CertificateRevocationListDer::pem_slice_iter(&pem).next().is_some();
     crls.filter(|c| !c.is_empty()).map(Arc::from).ok_or_else(|| failed(crl_queue(lookup, found)))
@@ -1124,8 +1133,10 @@ pub fn dhparam(file: &Path) -> Result<(), String> {
         Some(ssl) => format!("BIO_new_file(\"{}\") failed (SSL: {ssl})", file.display()),
         None => format!("BIO_new_file(\"{}\") failed", file.display()),
     })?;
+    let bad = bad_end(Kind::Dhparam, &text);
     let text = String::from_utf8_lossy(&text);
     let read = |e: &str| format!("PEM_read_bio_DHparams(\"{}\") failed (SSL: {e})", file.display());
+    if let Some(e) = bad { return Err(read(&e)) }
     let block = text.split("-----BEGIN ").skip(1).find_map(|b| {
         let (label, rest) = b.split_once("-----")?;
         let x942 = match label { "DH PARAMETERS" => false, "X9.42 DH PARAMETERS" => true, _ => return None };
