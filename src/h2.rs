@@ -13,6 +13,7 @@ use crate::conf::Config;
 use crate::http::{Busy, Origin, Reading};
 use crate::stream::{Came, Stream, at_once, buffer, lend, read_more, recycle, within, write_all};
 use crate::upstream::{Conn, Upstream};
+use twinx_engine::request::Authority;
 
 pub const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
@@ -511,7 +512,7 @@ pub(crate) struct AskedHead { text: String, ends: Vec<(usize, usize)>, pub ended
 impl AskedHead {
     pub fn line(&self) -> &str { &self.text[..self.ends[0].1] }
 
-    pub fn headers(&self) -> impl Iterator<Item = (&str, &str)> {
+    pub fn headers(&self) -> impl Iterator<Item = (&str, &str)> + Clone {
         self.ends.windows(2).map(|w| (&self.text[w[0].1..w[1].0], &self.text[w[1].0..w[1].1]))
     }
 
@@ -551,7 +552,7 @@ fn head_text<T: AsRef<[u8]>>(line: &[u8], headers: impl Iterator<Item = (T, T)>)
     head
 }
 
-pub(crate) struct Decoded { pub asked: Asked, pub made: usize, pub chunked: bool }
+pub(crate) struct Decoded { pub asked: Asked, pub made: usize, pub authority: Option<Authority>, pub chunked: bool }
 
 pub(crate) fn request<'a>(fields: impl Iterator<Item = (&'a [u8], &'a [u8])> + Clone, end: bool, version: &[u8]) -> Option<Decoded> {
     request_of(fields, end, version, false)
@@ -559,15 +560,17 @@ pub(crate) fn request<'a>(fields: impl Iterator<Item = (&'a [u8], &'a [u8])> + C
 
 fn request_of<'a>(fields: impl Iterator<Item = (&'a [u8], &'a [u8])> + Clone, end: bool, version: &[u8], sound: bool) -> Option<Decoded> {
     let mut pseudo: [Option<&[u8]>; 4] = [None; 4];
-    let (mut cookies, mut host, mut length) = (false, None, None);
+    let (mut cookies, mut host, mut length, mut before, mut crumb, mut from) = (false, None, None, 0, None, None);
     for (name, value) in fields.clone() {
         if !sound && refused(name, value) { return None }
         if let Some(own) = name.strip_prefix(b":") {
             let i = [&b"method"[..], b"scheme", b"path", b"authority"].iter().position(|p| *p == own)?;
             if value.is_empty() || pseudo[i].replace(value).is_some() { return None }
+            if i == 3 { from = Some(before); }
             continue;
         }
-        match name { b"cookie" => cookies = true, b"host" => host = Some(value), b"content-length" => length = Some(value), _ => {} }
+        match name { b"cookie" => { cookies = true; crumb = crumb.or(Some(before)); } b"host" => host = Some(value), b"content-length" => length = Some(value), _ => {} }
+        if name != b"cookie" { before += 1; }
     }
     let [Some(method), Some(scheme), Some(path), authority] = pseudo else { return None };
     if !method.iter().all(|&c| c.is_ascii_uppercase() || c == b'_' || c == b'-') { return None }
@@ -592,7 +595,9 @@ fn request_of<'a>(fields: impl Iterator<Item = (&'a [u8], &'a [u8])> + Clone, en
     let chunked = length.is_none() && !end;
     if chunked { head.add(&[b"transfer-encoding"], &[b"chunked"]); }
     let made = head.ends.len() - sent;
-    Some(Decoded { asked: Asked::new(head, end), made, chunked })
+    let after_kept = version == b"HTTP/3.0";
+    let from = from.map(|at| Authority { at: if after_kept { crumb.unwrap_or(before) } else { at }, after_kept });
+    Some(Decoded { asked: Asked::new(head, end), made, authority: from, chunked })
 }
 
 #[derive(Debug)]
@@ -696,7 +701,7 @@ fn frame(out: &mut Vec<u8>, kind: u8, flags: u8, sid: u32, payload: &[u8]) {
 
 #[derive(Default)]
 struct Open {
-    send: i64, recv: i64, head: Option<(Asked, usize)>, ended: bool, reading: Option<Reading>,
+    send: i64, recv: i64, head: Option<(Asked, usize, Option<Authority>)>, ended: bool, reading: Option<Reading>,
     body: Option<UnboundedSender<Vec<u8>>>, taker: Option<UnboundedReceiver<Vec<u8>>>,
     declared: Option<u64>, got: u64, chunked: bool, bad: bool, pending: VecDeque<i64>, queued: i64,
     answer: Option<Vec<u8>>, sent: usize, end: Option<Ended>, closed: bool, more: bool, taken: Option<Taken>, untold: usize,
@@ -993,7 +998,7 @@ impl Connection {
         let head = if dropped { None } else { request_of(fields.fields(), ended, b"HTTP/2.0", true) };
         let declared = fields.fields().find(|f| f.0 == b"content-length").and_then(|f| std::str::from_utf8(f.1).ok()?.parse().ok());
         let chunked = head.as_ref().is_some_and(|h| h.chunked);
-        let head = head.map(|h| (h.asked, h.made));
+        let head = head.map(|h| (h.asked, h.made, h.authority));
         let (body, taker) = (!ended).then(tokio::sync::mpsc::unbounded_channel).unzip();
         self.payload += block.len() as u64;
         self.streams.insert(sid, Open { send: self.window, recv: self.preread, at_once: head.is_none(), head, ended, body, taker, declared, chunked, number: self.requests, block: block.len(), chunk: self.chunk, ..Open::default() });
@@ -1213,14 +1218,14 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
         for (sid, bad) in std::mem::take(&mut c.ready).into_iter().map(|sid| (sid, false)).chain(bad) {
             let Some(s) = c.streams.get_mut(&sid) else { continue };
             if s.bad && !bad { continue }
-            let (request, made, taker) = match s.head.take().filter(|_| !bad) {
-                Some((asked, made)) => (asked, made, s.taker.take()),
-                None => (Asked::refused(), 0, None),
+            let (request, made, authority, taker) = match s.head.take().filter(|_| !bad) {
+                Some((asked, made, authority)) => (asked, made, authority, s.taker.take()),
+                None => (Asked::refused(), 0, None, None),
             };
             let (tx, config, addrs, number) = (tx.clone(), config.clone(), addrs.clone(), s.exchange);
             let told = tx.clone();
             if taker.is_some() { s.expired = Some(Arc::default()); }
-            let origin = Origin { connected: c.started, number: s.number, made, length: s.block, reading: Some(Box::new(move |r, timeout, chunk, at_once| { let _ = told.send((sid, number, Told::Reading(r, timeout, chunk, at_once))); Some(Box::new(move || { let _ = told.send((sid, number, Told::Widen)); }) as Box<dyn FnOnce()>) })), held: s.held.clone(), refuse: None, expired: s.expired.clone(), received: None, fields: None };
+            let origin = Origin { connected: c.started, number: s.number, made, authority, length: s.block, reading: Some(Box::new(move |r, timeout, chunk, at_once| { let _ = told.send((sid, number, Told::Reading(r, timeout, chunk, at_once))); Some(Box::new(move || { let _ = told.send((sid, number, Told::Widen)); }) as Box<dyn FnOnce()>) })), held: s.held.clone(), refuse: None, expired: s.expired.clone(), received: None, fields: None };
             let (taken, sent) = sending(0);
             s.taken = Some(taken);
             let taken = tx.clone();
@@ -3205,7 +3210,7 @@ mod tests {
         let config = Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &dir).unwrap());
         let at: SocketAddr = "127.0.0.1:1".parse().unwrap();
         let addrs: Addrs = (at, at, (at, 1), None);
-        let origin = || Origin { connected: Instant::now(), number: 1, made: 0, length: 0, reading: None, held: Default::default(), refuse: None, expired: None, received: None, fields: None };
+        let origin = || Origin { connected: Instant::now(), number: 1, made: 0, authority: None, length: 0, reading: None, held: Default::default(), refuse: None, expired: None, received: None, fields: None };
         let add = |all: &mut Part, part: Part| {
             assert!(part.head.is_none() || all.head.is_none());
             all.head = part.head.or(all.head.take());
@@ -3286,7 +3291,7 @@ mod tests {
             for (path, more, want, line) in cases {
                 let fields = base.iter().copied().chain([(":path", path)]).chain(more.iter().copied());
                 let head = super::request(fields.map(|(n, v)| (n.as_bytes(), v.as_bytes())), true, b"HTTP/2.0").unwrap();
-                let origin = Origin { connected: Instant::now(), number: 1, made: head.made, length: 0, reading: None, held: Default::default(), refuse: None, expired: None, received: None, fields: None };
+                let origin = Origin { connected: Instant::now(), number: 1, made: head.made, authority: head.authority, length: 0, reading: None, held: Default::default(), refuse: None, expired: None, received: None, fields: None };
                 let (_taken, sent) = sending(1 << 20);
                 let got = std::cell::RefCell::new(Vec::new());
                 let answered = exchange(config.clone(), (head.asked, shown), (None, || {}), (at, at, (at, 1), None), origin, |part| got.borrow_mut().extend(part.data), sent);

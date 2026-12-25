@@ -880,7 +880,7 @@ async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAd
     let declared: Option<u64> = fields.fields().find(|f| f.0 == b"content-length").and_then(|f| std::str::from_utf8(f.1).ok()?.parse().ok());
     let head = if large || first.is_some() || empty { None } else { crate::h2::request(fields.fields(), ended, b"HTTP/3.0") };
     drop(fields);
-    let (request, made, chunked) = head.map_or_else(|| (crate::h2::Asked::refused(), 0, false), |h| (h.asked, h.made, h.chunked));
+    let (request, made, authority, chunked) = head.map_or_else(|| (crate::h2::Asked::refused(), 0, None, false), |h| (h.asked, h.made, h.authority, h.chunked));
     let (body, taker) = if ended { (None, None) } else { let (tx, rx) = mpsc::unbounded_channel(); (Some(tx), Some(rx)) };
     let turns = &Rc::new(Turns::default());
     let expired = (!ended).then(|| Arc::new(AtomicBool::new(false)));
@@ -889,18 +889,18 @@ async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAd
         let turns = turns.clone();
         Box::new(move |r, timeout, _, _| { if r != crate::http::Reading::Discarded { turns.timing.set(Some(timeout)); turns.reading.ring(); } None }) as Box<dyn FnOnce(crate::http::Reading, std::time::Duration, usize, bool) -> Option<Box<dyn FnOnce()>>>
     };
-    let origin = |made, refuse| Origin { connected, number, made, length, reading: (!ended).then(tell), held: Default::default(), refuse, expired: expired.clone(), received: received.clone(), fields: None };
+    let origin = |made, authority, refuse| Origin { connected, number, made, authority, length, reading: (!ended).then(tell), held: Default::default(), refuse, expired: expired.clone(), received: received.clone(), fields: None };
     let (taken, sent) = crate::h2::sending(0);
     let telling = |at: u8| move |part| if turns.current.get() == at && !turns.answered.get() { turns.parts.borrow_mut().push(part); };
     let taken_part = || { turns.queued.set(turns.queued.get().saturating_sub(1)); turns.reading.ring(); };
-    let mut first = std::pin::pin!(Some(crate::h2::exchange(session.config.clone(), (request, encode), (taker, taken_part), session.addrs(from), origin(made, large.then_some(494)), telling(0), sent.clone())));
+    let mut first = std::pin::pin!(Some(crate::h2::exchange(session.config.clone(), (request, encode), (taker, taken_part), session.addrs(from), origin(made, authority, large.then_some(494)), telling(0), sent.clone())));
     let exchanging = async move {
         tokio::select! {
             biased;
             () = turns.exchanging.until(|| turns.wrong.get()), if !ended => {
                 first.set(None);
                 if turns.started.get() { telling(1)(Part { ended: Some(Ended::Cut), ..Part::default() }); } else {
-                    Box::pin(crate::h2::exchange(session.config.clone(), (crate::h2::Asked::refused(), encode), (None, || {}), session.addrs(from), origin(0, None), telling(1), sent)).await;
+                    Box::pin(crate::h2::exchange(session.config.clone(), (crate::h2::Asked::refused(), encode), (None, || {}), session.addrs(from), origin(0, None, None), telling(1), sent)).await;
                 }
             }
             () = std::future::poll_fn(|cx| first.as_mut().as_pin_mut().map_or(Poll::Ready(()), |f| f.poll(cx))) => {}
@@ -1706,7 +1706,7 @@ mod tests {
         let config = Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &dir).unwrap());
         let at: SocketAddr = "127.0.0.1:1".parse().unwrap();
         let addrs: crate::h2::Addrs = (at, at, (at, 1), None);
-        let origin = || Origin { connected: Instant::now(), number: 1, made: 0, length: 0, reading: None, held: Default::default(), refuse: None, expired: None, received: None, fields: None };
+        let origin = || Origin { connected: Instant::now(), number: 1, made: 0, authority: None, length: 0, reading: None, held: Default::default(), refuse: None, expired: None, received: None, fields: None };
         let head = b"PUT /x HTTP/3.0\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
         crate::stream::block_on(async {
             let (_taken, sent) = crate::h2::sending(0);
