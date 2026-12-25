@@ -2376,8 +2376,13 @@ fn realip(level: &Level, to: &Request) {
     to.peer.set(addr);
 }
 
+fn already_counted(own: &std::cell::OnceCell<&'static str>, page: &std::cell::OnceCell<&'static str>) -> bool {
+    if let Some(status) = page.get() { let _ = own.set(status); }
+    own.get().is_some()
+}
+
 fn limit_conn(level: &Level, r: &Request) -> Option<Box<Response>> {
-    if r.shared.limit_conn.get().is_some() { return r.shared.limited.borrow_mut().take() }
+    if already_counted(&r.shared.limit_conn, &r.shared.counted.conn) { return r.shared.limited.borrow_mut().take() }
     let dry = level.limit_conn_dry_run;
     let status = match crate::limit::hold(&level.limit_conn, r)? {
         Ok(held) => { *r.shared.held.borrow_mut() = held; "PASSED" }
@@ -2386,7 +2391,7 @@ fn limit_conn(level: &Level, r: &Request) -> Option<Box<Response>> {
             if dry { "REJECTED_DRY_RUN" } else { "REJECTED" }
         }
     };
-    let _ = r.shared.limit_conn.set(status);
+    let _ = (r.shared.limit_conn.set(status), r.shared.counted.conn.set(status));
     (status == "REJECTED").then(|| Box::new(special(level.limit_conn_status)))
 }
 
@@ -2420,18 +2425,20 @@ fn page_reads_body(server: &Server, level: &Level, r: &Request, status: u16) -> 
 }
 
 async fn limit_req(level: &Level, r: &Request, client: Option<&Stream>) -> Option<Box<Response>> {
-    if r.shared.limit_req.get().is_some() { return r.shared.limited.borrow_mut().take() }
+    if already_counted(&r.shared.limit_req, &r.shared.counted.req) { return r.shared.limited.borrow_mut().take() }
     let (dry, severity) = (if level.limit_req_dry_run { ", dry run" } else { "" }, level.limit_req_log_level);
     let status = match crate::limit::verdict(&level.limit_req, r)? {
         crate::limit::Verdict::Pass(0, ..) => "PASSED",
         crate::limit::Verdict::Pass(ms, e, zone) => {
             log_to(&level.error_log, r, crate::conf::LEVELS[severity.saturating_sub(1).max(1)], &format_args!("delaying request{dry}, excess: {}.{:03}, by zone \"{zone}\"", e / 1000, e % 1000), "");
+            let status = if level.limit_req_dry_run { "DELAYED_DRY_RUN" } else { "DELAYED" };
+            let _ = r.shared.counted.req.set(status);
             if !level.limit_req_dry_run && !Box::pin(delayed(Duration::from_millis(ms), client)).await {
                 let _ = r.shared.limit_req.set("DELAYED");
                 log_at(level, r, "info", "client prematurely closed connection", "");
                 return Some(Box::new(Response { status: 499, ..Response::default() }));
             }
-            if level.limit_req_dry_run { "DELAYED_DRY_RUN" } else { "DELAYED" }
+            status
         }
         crate::limit::Verdict::Reject(e, zone) => {
             log_to(&level.error_log, r, crate::conf::LEVELS[severity], &format_args!("limiting requests{dry}, excess: {}.{:03} by zone \"{zone}\"", e / 1000, e % 1000), "");
@@ -2442,7 +2449,7 @@ async fn limit_req(level: &Level, r: &Request, client: Option<&Stream>) -> Optio
             if level.limit_req_dry_run { "REJECTED_DRY_RUN" } else { "REJECTED" }
         }
     };
-    let _ = r.shared.limit_req.set(status);
+    let _ = (r.shared.limit_req.set(status), r.shared.counted.req.set(status));
     (status == "REJECTED").then(|| Box::new(special(level.limit_req_status)))
 }
 
@@ -2583,7 +2590,7 @@ async fn subrequest_at<'a>(server: &'a Server, to: &Request, uri: &str, target: 
 }
 
 fn subrequest_of(to: &Request, uri: &str, target: &str) -> Request {
-    let shared = crate::vars::Shared { number: to.shared.number, fd: to.shared.fd, limit_req: to.shared.limit_req.clone(), limit_conn: to.shared.limit_conn.clone(), id: to.shared.id.clone(), vars: to.shared.vars.clone(), subrequest: true, depth: to.shared.depth.saturating_add(1), ..Default::default() };
+    let shared = crate::vars::Shared { number: to.shared.number, fd: to.shared.fd, limit_req: to.shared.limit_req.clone(), limit_conn: to.shared.limit_conn.clone(), counted: to.shared.counted.clone(), held: to.shared.held.clone(), id: to.shared.id.clone(), vars: to.shared.vars.clone(), subrequest: true, depth: to.shared.depth.saturating_add(1), ..Default::default() };
     let sub = Request {
         line: lent(&to.line), method: lent("GET"), host: to.host.as_deref().map(lent), target: lent(target), uri: lent(uri), headers: to.headers.clone(),
         server_name: to.server_name.clone(), peer: to.peer.clone(), local: to.local, started: to.started, pipelined: to.pipelined, connected: to.connected, requests: to.requests,
