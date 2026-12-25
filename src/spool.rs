@@ -22,6 +22,46 @@ pub fn failed(call: &str, path: &Path, e: &Error) -> String {
     format!("{call} \"{}\" failed ({}: {})", twinx_engine::try_files::path_text(path), e.raw_os_error().unwrap_or(0), text.split(" (os error").next().unwrap_or_default())
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Reads { pub sendfile: bool, pub size: u32 }
+
+#[derive(Debug)]
+pub struct Cut { from: u64, start: u64, at: u64, end: u64, error: Option<Error> }
+
+impl Cut {
+    fn piece(&self, size: u32) -> u64 {
+        if self.at == self.from { self.at } else { self.at - (self.at - self.start) % u64::from(size.max(1)) }
+    }
+
+    pub fn goes(&self, reads: Reads) -> usize {
+        (if reads.sendfile { self.at } else { self.piece(reads.size) }).saturating_sub(self.from) as usize
+    }
+
+    pub fn reason(&self, path: &Path, reads: Reads) -> (&'static str, String) {
+        let (name, piece) = (twinx_engine::try_files::path_text(path), self.piece(reads.size));
+        match &self.error {
+            Some(e) if reads.sendfile => ("alert", format!("sendfile() failed {}", crate::http::os_error(e))),
+            Some(e) => ("crit", failed("pread()", path, e)),
+            None if reads.sendfile => ("alert", format!("sendfile() reported that \"{name}\" was truncated at {}", self.at)),
+            None => ("alert", format!("pread() read only {} of {} from \"{name}\"", self.at - piece, u64::from(reads.size.max(1)).min(self.end - piece))),
+        }
+    }
+}
+
+pub fn read_piece(file: &File, buf: &mut [u8], from: u64, (start, end): (u64, u64)) -> Result<(), Cut> {
+    let mut got = 0;
+    while got < buf.len() {
+        let error = match file.read_at(&mut buf[got..], from + got as u64) {
+            Ok(n) if n > 0 => { got += n; continue }
+            Ok(_) => None,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => Some(e),
+        };
+        return Err(Cut { from, start, at: from + got as u64, end, error })
+    }
+    Ok(())
+}
+
 pub fn make_dirs(dirs: &[PathBuf], owner: Option<u32>) -> Result<(), String> {
     for dir in dirs {
         match DirBuilder::new().mode(0o700).create(dir) {

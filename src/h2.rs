@@ -1309,7 +1309,7 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
 pub enum End { Whole, #[default] Closed, Failed }
 
 #[derive(Debug, Default)]
-pub struct Ending { pub asked: Option<Arc<AskedUp>>, pub hand: bool, pub answered: Option<AnsweredUp>, pub end: End, pub why: String, pub trailers: Vec<(String, String)>, pub bodiless: bool, pub unreadable: bool, ended: Option<Arc<tokio::sync::Notify>>, conn: Option<Conn>, home: Option<Home>, left: Option<tokio::sync::oneshot::Receiver<()>>, pub stuck: Arc<tokio::sync::Notify>, pub blocked: bool, pub blocks: Arc<tokio::sync::Notify>, pub headed: Arc<tokio::sync::Notify>, pub passed: u64, pub sent: Option<std::time::Instant>, pub moved: Option<std::time::Instant>, pub heard: Option<std::time::Instant> }
+pub struct Ending { pub asked: Option<Arc<AskedUp>>, pub hand: bool, pub answered: Option<AnsweredUp>, pub end: End, pub why: String, pub trailers: Vec<(String, String)>, pub bodiless: bool, pub unreadable: Option<crate::spool::Cut>, ended: Option<Arc<tokio::sync::Notify>>, conn: Option<Conn>, home: Option<Home>, left: Option<tokio::sync::oneshot::Receiver<()>>, pub stuck: Arc<tokio::sync::Notify>, pub blocked: bool, pub blocks: Arc<tokio::sync::Notify>, pub headed: Arc<tokio::sync::Notify>, pub passed: u64, pub sent: Option<std::time::Instant>, pub moved: Option<std::time::Instant>, pub heard: Option<std::time::Instant> }
 
 impl Ending {
     pub fn ended(&mut self) -> Arc<tokio::sync::Notify> {
@@ -1427,7 +1427,7 @@ enum Heard { Part, Whole, Failed }
 struct Talk {
     slot: Slot, hand: bool, id: u32, head_size: usize,
     window: i64, initial: i64, recv: i64, skipped: u64, stream_window: i64, stream_recv: i64, data_sent: u64,
-    out: Vec<u8>, got: Vec<u8>, buf: Vec<u8>, pending: Vec<u8>, body: Body, file: Option<(Arc<std::fs::File>, u64)>, finished: bool, ended: bool, told: bool,
+    out: Vec<u8>, got: Vec<u8>, buf: Vec<u8>, pending: Vec<u8>, body: Body, file: Option<(Arc<std::fs::File>, u64, crate::spool::Reads)>, finished: bool, ended: bool, told: bool,
     table: Table, answer: Option<(u8, Vec<u8>)>, headed: bool, hinted: bool, size: usize,
     head_method: bool, no_body: bool, bodiless: bool, keep: bool, left: Option<u64>, kept: Option<Box<Session>>,
 }
@@ -1504,19 +1504,20 @@ impl Talk {
 
     fn frame_of_file(&mut self, deaf: bool) {
         let room = self.room();
-        let (Some((file, at)), Body::Length(left)) = (&mut self.file, &mut self.body) else { return };
+        let (Some((file, at, reads)), Body::Length(left)) = (&mut self.file, &mut self.body) else { return };
         let n = (*left).min(room).min(if deaf { u64::MAX } else { FRAME as u64 });
         if self.ended || n == 0 { return }
         if !deaf {
+            if self.slot.lock().unwrap().unreadable.is_some() { return }
             let from = self.out.len() + 9;
             self.out.reserve(9 + n as usize);
             self.out.extend_from_slice(&(n as u32).to_be_bytes()[1..]);
             self.out.extend_from_slice(&[DATA, if n == *left { END_STREAM } else { 0 }]);
             self.out.extend_from_slice(&self.id.to_be_bytes());
             self.out.resize(from + n as usize, 0);
-            if std::os::unix::fs::FileExt::read_exact_at(&**file, &mut self.out[from..], *at).is_err() {
-                self.slot.lock().unwrap().unreadable = true;
-                self.out.truncate(from - 9);
+            if let Err(cut) = crate::spool::read_piece(file, &mut self.out[from..], *at, (0, *at + *left)) {
+                self.out.truncate(from + cut.goes(*reads));
+                self.slot.lock().unwrap().unreadable = Some(cut);
                 return
             }
         }
@@ -1715,8 +1716,8 @@ impl Polled {
         Polled(Some(Box::new(Polling { conn: Some(conn), talk, at: 0, deaf: false, given: Vec::new(), taken: 0 })))
     }
 
-    pub fn with_file(mut self, file: Arc<std::fs::File>) -> Polled {
-        if let Some(p) = &mut self.0 { p.talk.file = Some((file, 0)); }
+    pub fn with_file(mut self, file: Arc<std::fs::File>, reads: crate::spool::Reads) -> Polled {
+        if let Some(p) = &mut self.0 { p.talk.file = Some((file, 0, reads)); }
         self
     }
 
@@ -1798,13 +1799,13 @@ impl Polling {
     fn poll_turn(&mut self, cx: &mut Context) -> Poll<()> {
         let n = loop {
             self.talk.frames(self.deaf);
-            if self.talk.file.is_some() && self.talk.slot.lock().unwrap().unreadable { self.conn = None; }
             let sent = if self.deaf || self.talk.out.is_empty() { Poll::Ready(true) } else { self.poll_sent(cx) };
             if sent == Poll::Ready(false) {
                 self.deaf = true;
                 self.talk.moved();
             }
             if self.deaf { self.talk.out.clear(); self.at = 0; }
+            if sent.is_ready() && self.talk.file.is_some() && self.talk.slot.lock().unwrap().unreadable.is_some() { self.conn = None; }
             if sent.is_ready() { self.talk.sent(); } else if self.talk.out.len() > WAITING { return Poll::Pending }
             let Some(conn) = &mut self.conn else { return Poll::Ready(()) };
             self.talk.got.reserve(4096);
@@ -3105,7 +3106,7 @@ mod tests {
         let file = Arc::new(std::fs::File::open(&path).unwrap());
         std::fs::remove_file(&path).unwrap();
         let answer = [framed(HEADERS, END_HEADERS, 1, &header_block(200, &[], false)), framed(DATA, END_STREAM, 1, b"ok")].concat();
-        let asked = |up: tokio::io::DuplexStream, slot: &Slot, length: u64| Stream::Http2(Polled::new(Conn::new(Stream::Pipe(up.into()), Instant::now()), &asks("POST"), 4096, slot.clone(), Framing { length, ..GET }).with_file(file.clone()));
+        let asked = |up: tokio::io::DuplexStream, slot: &Slot, length: u64| Stream::Http2(Polled::new(Conn::new(Stream::Pipe(up.into()), Instant::now()), &asks("POST"), 4096, slot.clone(), Framing { length, ..GET }).with_file(file.clone(), crate::spool::Reads { sendfile: false, size: 1024 }));
         for (room, step) in [(1 << 20, 65535), (100, 30_000), (20_000, 1000)] {
             crate::stream::block_on(async {
                 let ((up, mut server), slot) = (tokio::io::duplex(room), Slot::default());
@@ -3151,7 +3152,7 @@ mod tests {
                 }
                 within(Some(Duration::from_secs(5)), s.read_to_end(&mut answered)).await.expect("it stands still").unwrap();
                 let ending = slot.lock().unwrap();
-                assert_eq!((answered.ends_with(b"ok"), ending.unreadable, ending.conn.is_some()), (want, !want, false), "{closes} {length}");
+                assert_eq!((answered.ends_with(b"ok"), ending.unreadable.is_some(), ending.conn.is_some()), (want, !want, false), "{closes} {length}");
             });
         }
     }
