@@ -49,6 +49,7 @@ pub fn password_lines(bytes: &[u8]) -> Vec<Vec<u8>> {
 
 pub fn decrypted(key: &[u8], passwords: &[Vec<u8>]) -> Result<Option<(String, Vec<u8>)>, std::borrow::Cow<'static, str>> {
     if let Some((_, der)) = block(key, |name| name == "ENCRYPTED PRIVATE KEY") {
+        if let Some(e) = illegal_scrypt(&der) { return Err(e.into()) }
         let Ok(info) = pkcs8::EncryptedPrivateKeyInfoRef::try_from(der.as_slice()) else { return Ok(None) };
         let mut refused = true;
         for password in passwords {
@@ -72,6 +73,17 @@ pub fn decrypted(key: &[u8], passwords: &[Vec<u8>]) -> Result<Option<(String, Ve
     let plain = passwords.iter().find_map(|password| unpadded(cipher, &bytes_to_key(password, &iv[..8], cipher.size), &iv, &body)).ok_or(legacy_bad_decrypt())?;
     if let Some(e) = crate::tls_files::key_der_error(&name, &plain) { return Err(e.into()) }
     Ok(Some((name, plain)))
+}
+
+pub fn illegal_scrypt(der: &[u8]) -> Option<&'static str> {
+    let info = pkcs8::EncryptedPrivateKeyInfoRef::try_from(der).ok()?;
+    let scrypt = info.encryption_algorithm.pbes2()?.kdf.scrypt()?;
+    if scrypt.cost_parameter > 1 && scrypt.cost_parameter.is_power_of_two() && scrypt.block_size > 0 && scrypt.parallelization > 0 { return None }
+    Some(if since("1.25") {
+        "error:030000AB:digital envelope routines::illegal scrypt parameters error:030000AB:digital envelope routines::illegal scrypt parameters"
+    } else {
+        "error:060B40AB:digital envelope routines:PKCS5_v2_scrypt_keyivgen:illegal scrypt parameters error:06074078:digital envelope routines:EVP_PBE_CipherInit:keygen failure error:23077073:PKCS12 routines:PKCS12_pbe_crypt:pkcs12 algor cipherinit error error:2306A075:PKCS12 routines:PKCS12_item_decrypt_d2i:pkcs12 pbe crypt error error:0907B00D:PEM routines:PEM_read_bio_PrivateKey:ASN1 lib"
+    })
 }
 
 fn unsupported_encryption() -> &'static str {
@@ -1145,6 +1157,39 @@ MC4CAQAwBQYDK2VuBCIEIACDvELmYyZ44MZ0i56v76ZWsarRo0X6JwVzDOlZjNBU
     fn a_pkcs8_key_is_accepted_when_any_line_decrypts_it() {
         assert_eq!(tried("1.31", PKCS8_SECRET, "secret\n"), None);
         assert_eq!(tried("1.31", PKCS8_SECRET, "wrong-secret\nsecret\n"), None);
+    }
+
+    const SCRYPT_SECRET: &str = "-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIHjME4GCSqGSIb3DQEFDTBBMCAGCSsGAQQB2kcECzATBAgZpGEy+lJyBwIBEAIB
+CAIBATAdBglghkgBZQMEASoEELkdySknU8HTRXS+jBpvaisEgZAVh97ZQTcYxdR8
+3yDXMhSNZ72Ou+TY0G8iLiu3iIZLN6GaFGfIMONNiGjHNj6VnDbHBZTBIgh6AxYU
+UL3Vsie7L1Fijb2ATIQ8EijTA5KSlOGLyP1iDUF/7I3No744U3sD9BPEcoKygNsg
+6Xcpm1biSIPIyEHOUMg1X4V//v6bffvJdPa7UCzsQ1mYfI94bRk=
+-----END ENCRYPTED PRIVATE KEY-----
+";
+
+    fn scrypt_key(n: u8, r: u8, p: u8) -> String {
+        let (_, mut der) = block(SCRYPT_SECRET.as_bytes(), |name| name == "ENCRYPTED PRIVATE KEY").unwrap();
+        let at = der.windows(9).position(|w| w == [2, 1, 16, 2, 1, 8, 2, 1, 1]).unwrap();
+        der[at..at + 9].copy_from_slice(&[2, 1, n, 2, 1, r, 2, 1, p]);
+        let digits = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let body: String = der.chunks(3).flat_map(|c| {
+            let bits = c.iter().chain([&0; 2]).take(3).fold(0, |v, &b| v << 8 | usize::from(b));
+            (0..4).map(move |i| if i > c.len() { '=' } else { char::from(digits[bits >> (18 - 6 * i) & 63]) })
+        }).collect();
+        format!("-----BEGIN ENCRYPTED PRIVATE KEY-----\n{body}\n-----END ENCRYPTED PRIVATE KEY-----\n")
+    }
+
+    #[test]
+    fn a_scrypt_key_with_odd_numbers_is_refused_per_minor() {
+        assert_eq!(tried("1.31", &scrypt_key(16, 8, 1), "secret\n"), None);
+        for (n, r, p) in [(0, 8, 1), (1, 8, 1), (3, 8, 1), (16, 0, 1), (16, 8, 0)] {
+            let key = scrypt_key(n, r, p);
+            for file in ["secret\n", "wrong-secret\n", ""] {
+                assert_eq!(tried("1.25", &key, file), Some("error:030000AB:digital envelope routines::illegal scrypt parameters error:030000AB:digital envelope routines::illegal scrypt parameters"), "{n} {r} {p}");
+                assert!(tried("1.24", &key, file).unwrap().starts_with("error:060B40AB:digital envelope routines:PKCS5_v2_scrypt_keyivgen:illegal scrypt parameters error:06074078:"), "{n} {r} {p}");
+            }
+        }
     }
 
     #[test]
