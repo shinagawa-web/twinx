@@ -41,7 +41,7 @@ fn listen_so_keepalive_twice() {
 #[test]
 fn listen_ipv6only() {
     let c = build_text("events {} http { server { listen [::]:8080 ipv6only=off; listen [::]:8081 ipv6only=on; listen [::]:8082; } }").unwrap();
-    assert_eq!(c.servers[0].ipv6only_off, vec!["[::]:8080".parse::<SocketAddr>().unwrap()]);
+    assert_eq!(c.servers[0].ipv6only_off, vec![("[::]:8080".parse::<SocketAddr>().unwrap(), false)]);
     for (bad, e) in [("ox", "invalid ipv6only flags \"ox\" in "), ("x", "invalid parameter \"ipv6only=x\" in ")] {
         assert!(build_text(&format!("events {{}} http {{ server {{ listen [::]:8080 ipv6only={bad}; }} }}")).unwrap_err().starts_with(e));
     }

@@ -70,7 +70,7 @@ pub fn bind_failures(main: &[Directive], Accepted { config, stream, mail, .. }: 
     for d in main {
         match d.name.as_str() {
             "http" => sockets.extend(own_sockets(config.servers.iter().flat_map(|s| s.sockets.iter().filter(|(_, quic)| !quic).map(|(a, _)| {
-                let given = Listening { ipv6only_off: s.ipv6only_off.contains(a), reuseport: s.reuseport.contains(&(a.clone(), false)), ..Listening::default() };
+                let given = Listening { ipv6only_off: s.ipv6only_off.contains(&(a.clone(), false)), reuseport: s.reuseport.contains(&(a.clone(), false)), ..Listening::default() };
                 listened(a.clone(), false, s.binds.contains(a), Some(&given))
             })))),
             "stream" => sockets.extend(own_sockets(stream.iter().map(|s| &s.server).flat_map(|s| {
