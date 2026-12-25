@@ -2825,21 +2825,23 @@ fn sub_filter(level: &Level, r: &Request, resp: &mut Response, m: Box<crate::sub
     (resp.body, resp.cached) = (m.replace(resp.bytes(), level.sub_filter_once, |i| crate::vars::bytes(&level.sub_filter[i].1.render(r, &Sent::default()))), None);
 }
 
-async fn addition(server: &Server, level: &Level, r: &Request, resp: &mut Response) {
+async fn addition(server: &Server, level: &Level, r: &Request, resp: &mut Response, streamed: bool) -> Option<Vec<u8>> {
     resp.headers.retain(|h| !h.0.eq_ignore_ascii_case("content-length") && !h.0.eq_ignore_ascii_case("accept-ranges"));
     resp.headers.retain_mut(|h| !h.0.eq_ignore_ascii_case("etag") || h.1.starts_with("W/") || h.1.starts_with('"') && { h.1 = format!("W/{}", h.1).into(); true });
     (resp.told, resp.unknown_length, resp.ranges) = (None, true, false);
-    if r.method == "HEAD" { return; }
+    if r.method == "HEAD" { return None; }
     let before = if level.addition[0].is_empty() { Some(Vec::new()) } else { sub_body(server, r, (&level.addition[0], &level.addition[0]), &RefCell::default()).await };
-    let Some(mut body) = before else { *resp = special(444); return };
+    let Some(mut body) = before else { *resp = special(444); return None };
+    if streamed { return Some(body); }
     finish(resp, (level, r)).await;
     load(r, level, resp);
     body.extend_from_slice(resp.bytes());
     if !level.addition[1].is_empty() && resp.cut.is_none() {
-        let Some(after) = sub_body(server, r, (&level.addition[1], &level.addition[1]), &RefCell::default()).await else { *resp = special(444); return };
+        let Some(after) = sub_body(server, r, (&level.addition[1], &level.addition[1]), &RefCell::default()).await else { *resp = special(444); return None };
         body.extend(after);
     }
     (resp.body, resp.cached) = (body, None);
+    None
 }
 
 fn owned(to: Cow<'_, Request>) -> Option<Request> {
@@ -4029,8 +4031,9 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         Box::pin(held_slices(level, r, &mut resp, held)).await;
     }
     let large = resp.file.is_some() && resp.len() as u64 > PIECE && r.method != "HEAD";
-    let streamed_sub = subbing.is_some() && !adding && !including && (large || streams(r, &resp)) && !encoded && !recharsets && !gzips(level, &resp);
-    if (adding || subbing.is_some() && !streamed_sub || including) && r.method != "HEAD" {
+    let streamed_sub = subbing.is_some() && !including && (large || streams(r, &resp)) && !encoded && !recharsets && !gzips(level, &resp);
+    let streamed_add = adding && !including && (large && resp.pool_missing.is_none() || streams(r, &resp)) && (subbing.is_none() || streamed_sub) && !(recharsets && level.gunzip && gzipped(&resp)) && !gzips(level, &resp);
+    if (adding && !streamed_add || subbing.is_some() && !streamed_sub || including) && r.method != "HEAD" {
         finish(&mut resp, (level, r)).await;
         load(r, level, &mut resp);
     }
@@ -4065,7 +4068,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         resp.headers.extend(cookie.into_iter().map(field));
     }
     if let Some(m) = subbing.take() { sub_filter(level, r, &mut resp, m, streamed_sub); }
-    if adding { Box::pin(addition(server, level, r, &mut resp)).await; }
+    let before = if adding { Box::pin(addition(server, level, r, &mut resp, streamed_add)).await } else { None };
     if including { Box::pin(ssi(server, level, r, &mut resp)).await; }
     if resp.status == 304 && resp.told.is_none() { resp.told = resp.rest.as_ref().map(|rest| rest.length); }
     if !streams { finish(&mut resp, (level, r)).await; }
@@ -4195,17 +4198,26 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     };
     stream.sending(|| Answering::new(level, r));
     let (mut written, mut bytes, mut body, mut trailers, mut data);
+    let before = before.filter(|_| !silent);
+    let lead = before.as_ref().map_or(0, Vec::len);
+    if let Some(before) = before.as_ref().filter(|b| !b.is_empty()) {
+        let (mut size, mut tail) = (Vec::new(), Vec::new());
+        in_chunk(chunked, lead, &mut size, &mut tail);
+        out.extend([&size[..], before, &tail].concat());
+    }
+    let ended = |resp: &Response, to: &mut Vec<u8>| if before.is_some() { Vec::new() } else { ending(resp, to) };
+    let mut after_pace = pace.clone();
     if let Some(rest) = resp.rest.take() {
         (written, (bytes, data), trailers) = if !chunked && rest.all_here() {
             let (written, bytes) = pass_whole(stream, rest, &mut resp, &out, pace, level).await;
             (written, bytes, Vec::new())
         } else {
-            Box::pin(pass(stream, rest, &mut resp, (&out, chunked), pace, (level, r), ending)).await
+            Box::pin(pass(stream, rest, &mut resp, (&out, chunked), pace, (level, r), ended)).await
         };
         (body, cut) = (bytes.saturating_sub(head_len), resp.cut.is_some());
         if let Some(failed) = resp.cut.as_ref().and_then(|c| c.failed.as_ref()) { error_log(level, r, failed); }
     } else if let Some(file) = resp.file.take().filter(|_| r.method != "HEAD" && !silent && !headed) {
-        (written, (bytes, data), trailers) = Box::pin(send_file(stream, file, &resp, (&out, chunked), pace, (r, level), ending)).await;
+        (written, (bytes, data), trailers) = Box::pin(send_file(stream, file, &resp, (&out, chunked), pace, (r, level), ended)).await;
         body = bytes.saturating_sub(head_len);
     } else {
         let mut tail = Vec::new();
@@ -4227,6 +4239,21 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
                 written = send_watched(stream, &[&tail], &mut pace, send_timeout(level)).await;
                 bytes += tail.len();
             }
+        }
+    }
+    if before.is_some() {
+        data += lead.min(body);
+        if written && !cut {
+            let after = if level.addition[1].is_empty() { Some(Vec::new()) } else { Box::pin(sub_body(server, r, (&level.addition[1], &level.addition[1]), &RefCell::default())).await };
+            if let Some(after) = after {
+                let (mut size, mut tail) = (Vec::new(), Vec::new());
+                in_chunk(chunked, after.len(), &mut size, &mut tail);
+                if chunked { trailers = ending(&resp, &mut tail); }
+                after_pace.sent = bytes;
+                if size.len() + after.len() + tail.len() > 0 { written = send_watched(stream, &[&size, &after, &tail], &mut after_pace, send_timeout(level)).await; }
+                let sent = after_pace.sent - bytes;
+                (bytes, body, data) = (bytes + sent, body + sent, data + sent.saturating_sub(size.len()).min(after.len()));
+            } else { cut = true; }
         }
     }
     if h2 { (bytes, body) = (bytes.min(head_len).saturating_sub("Transfer-Encoding: chunked\r\n".len()) + data + trailers.iter().map(|(n, v)| n.len() + v.len() + 4).sum::<usize>(), data); }
@@ -4848,6 +4875,7 @@ fn in_chunk(chunked: bool, length: usize, before: &mut Vec<u8>, after: &mut Vec<
     }
 }
 
+#[derive(Clone)]
 struct Pace { rate: i64, after: i64, start: i64, sent: usize, until: Option<Instant> }
 
 impl Pace {
