@@ -138,6 +138,15 @@ impl Stdout {
     pub fn settle(&mut self) -> bool {
         self.0.as_mut().is_none_or(|r| r.poll_end(&mut Context::from_waker(Waker::noop()), false).is_ready())
     }
+
+    pub async fn over(&mut self) -> bool {
+        if let Some(r) = self.0.as_mut() { std::future::poll_fn(|cx| r.poll_end(cx, true)).await }
+        self.whole()
+    }
+
+    pub fn whole(&self) -> bool {
+        self.0.as_ref().and_then(|r| r.over.as_ref()).is_none_or(|over| over.as_ref().is_none_or(|lost| lost.1 == std::io::ErrorKind::UnexpectedEof))
+    }
 }
 
 impl Drop for Stdout {

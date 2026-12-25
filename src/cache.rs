@@ -277,7 +277,7 @@ fn aimed<'k>(At(key, at, md5): At<'k>, vary: &[String], variant: &str) -> (&'k s
     if at == key || (!vary.is_empty() && at == format!("{key}\n{variant}")) { (at, md5) } else { (key, None) }
 }
 
-fn digest(key: &str) -> [u8; 16] {
+pub fn digest(key: &str) -> [u8; 16] {
     use md5::Digest;
     md5::Md5::digest(crate::vars::raw(key)).into()
 }
@@ -386,6 +386,21 @@ impl Drop for Refresh<'_> {
 impl Refresh<'_> {
     pub fn hand_over(self) {
         std::mem::forget(self);
+    }
+
+    pub fn keep(mut self) -> Refreshed {
+        let kept = Refreshed(self.0.keys(), std::mem::take(&mut self.1));
+        self.hand_over();
+        kept
+    }
+}
+
+#[derive(Debug)]
+pub struct Refreshed(Keys, String);
+
+impl Drop for Refreshed {
+    fn drop(&mut self) {
+        self.0.existing(&self.1, |s| s.refreshing = false);
     }
 }
 
