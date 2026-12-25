@@ -6666,14 +6666,19 @@ fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<Whole<'_>>)
         let head_method = handed.map_or_else(|| req.starts_with(b"HEAD "), |h| h.0);
         let mut cut = false;
         if conn.slot.is_some() {
+            let head = handed.map_or(0, |h| h.1 as u64);
             let sent;
-            (sent, cut) = Box::pin(send_until_headed(s, (req, file), send, conn.slot.as_ref().map(|slot| slot.lock().unwrap().headed.clone()).unwrap_or_default(), unread.is_none() && file.is_none())).await?;
-            bytes[2] += handed.map_or(0, |h| h.1 as u64) + sent;
-            match unread {
-                Some(u) if cut => u.cut |= u.left > 0 || u.chunked.is_some(),
-                Some(u) => cut = Box::pin(pass_body_over_h2(u, client.as_deref_mut().ok_or(Other(String::new()))?, max, (s, send), ended, conn.slot.as_ref(), (level.grpc, watch))).await?,
-                None => {}
-            }
+            (sent, cut) = Box::pin(async {
+                let headed = conn.slot.as_ref().map(|slot| slot.lock().unwrap().headed.clone()).unwrap_or_default();
+                let (sent, answered) = send_until_headed(s, (req, file), send, headed, unread.is_none() && file.is_none()).await?;
+                let cut = match unread {
+                    Some(u) if answered => { u.cut |= u.left > 0 || u.chunked.is_some(); true }
+                    Some(u) => pass_body_over_h2(u, client.as_deref_mut().ok_or(Other(String::new()))?, max, (s, send), ended, conn.slot.as_ref(), (level.grpc, watch)).await?,
+                    None => answered,
+                };
+                Ok((sent, cut))
+            }).await?;
+            bytes[2] += head + sent;
             bytes[2] += conn.slot.as_ref().map_or(0, |slot| std::mem::take(&mut slot.lock().unwrap().passed));
         } else {
             let alone = unread.is_none() && file.is_none_or(|f| f.1 == 0);
