@@ -6,7 +6,7 @@ impl Builder<'_> {
         let (temp, proxy_temp, fastcgi_temp, scgi_temp, uwsgi_temp) = (self.prefixed(&self.default_temp("client_body")), self.prefixed(&self.default_temp("proxy")), self.prefixed(&self.default_temp("fastcgi")), self.prefixed(&self.default_temp("scgi")), self.prefixed(&self.default_temp("uwsgi")));
         let mut ssl = ReadSslTo { session_reuse: true, verify_depth: 1, protocols: crate::tls_names::default_protocols(), ..ReadSslTo::default() };
         self.ssl_to_tls(&mut ssl, true, "proxy", true);
-        let mut level = ReadLevel { root: self.path("html"), proxy_temp_path: proxy_temp, index: vec![self.template("index.html")?], body_temp_path: temp, proxy_ssl: ssl.clone(), grpc_ssl: ssl.clone(), uwsgi_ssl: ssl, fastcgi_temp_path: fastcgi_temp, scgi_temp_path: scgi_temp, uwsgi_temp_path: uwsgi_temp, error_log_id, ..ReadLevel::nginx() };
+        let mut level = ReadLevel { root: self.prefixed("html"), proxy_temp_path: proxy_temp, index: vec![self.template("index.html")?], body_temp_path: temp, proxy_ssl: ssl.clone(), grpc_ssl: ssl.clone(), uwsgi_ssl: ssl, fastcgi_temp_path: fastcgi_temp, scgi_temp_path: scgi_temp, uwsgi_temp_path: uwsgi_temp, error_log_id, ..ReadLevel::nginx() };
         let (mut hashes, mut stickies) = (Vec::new(), Vec::new());
         let (mut upstream_zones, mut remembering): (HashMap<String, u64>, Vec<(String, String)>) = (HashMap::new(), Vec::new());
         let http = block;

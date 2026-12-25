@@ -52,7 +52,7 @@ pub fn same_locations(block: &[Directive]) -> Result<(), String> {
 impl Builder<'_> {
     fn document_path(&self, written: &str) -> (PathBuf, String) {
         if written.starts_with('$') { return (self.prefixed(""), written.to_string()) }
-        let path = self.path(written);
+        let path = self.prefixed(written);
         let text = path.to_string_lossy().into_owned();
         (path, text)
     }
