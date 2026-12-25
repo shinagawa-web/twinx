@@ -882,13 +882,18 @@ async fn proxy(of: Context<'_>, addr: SocketAddr, mut client: Io, (mut up, reply
     if client.pass(&pending).await.is_err() { return Ok(()) }
     let (mut a, mut b) = ([0u8; BUFFER], [0u8; BUFFER]);
     loop {
-        let moved = tokio::time::timeout(of.server.proxy_timeout, async {
+        let moving = tokio::time::timeout(of.server.proxy_timeout, async {
             let done = || { of.log("info", "proxied session done", ""); false };
             tokio::select! {
                 r = client.stream.read(&mut a) => match r { Ok(n @ 1..) => up.stream.write_all(&a[..n]).await.is_ok(), _ => done() },
                 r = up.stream.read(&mut b) => match r { Ok(n @ 1..) => client.stream.write_all(&b[..n]).await.is_ok(), _ => done() },
             }
-        }).await;
+        });
+        let moved = tokio::select! {
+            biased;
+            moved = moving => moved,
+            () = crate::http::halted() => { of.log("info", "shutdown timeout", "proxying"); return Ok(()) }
+        };
         if moved != Ok(true) { return Ok(()) }
     }
 }
@@ -1175,7 +1180,15 @@ async fn smtp_login(of: Context<'_>, addr: SocketAddr, state: &Smtp, (passwd, no
     Ok((up.io, b"235 2.0.0 OK\r\n".to_vec()))
 }
 
-pub async fn serve(server: Arc<Server>, mut tcp: TcpStream, (peer, addr, number): (SocketAddr, SocketAddr, u64)) {
+pub fn serve(server: Arc<Server>, tcp: TcpStream, addrs: (SocketAddr, SocketAddr, u64)) -> impl Future<Output = ()> {
+    let busy = crate::http::Busy::new();
+    async move {
+        let _busy = busy;
+        tokio::select! { biased; () = session(server, tcp, addrs) => {} () = crate::http::halted() => {} }
+    }
+}
+
+async fn session(server: Arc<Server>, mut tcp: TcpStream, (peer, addr, number): (SocketAddr, SocketAddr, u64)) {
     info(&server, &format!("*{number} client {peer} connected to {addr}"));
     let local = tcp.local_addr().unwrap_or(addr);
     let deadline = tokio::time::Instant::now() + server.timeout;
