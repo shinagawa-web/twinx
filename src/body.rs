@@ -141,6 +141,8 @@ pub struct Buffers {
     came: Came,
     pub late: bool,
     window: Option<(usize, usize)>,
+    sure: usize,
+    bounded: bool,
 }
 
 impl Buffers {
@@ -148,7 +150,7 @@ impl Buffers {
         let s = sizes.unwrap_or(Sizes { first: 0, count: 0, size: 0, busy: 0 });
         let came = if body.need() == Some(0) { Came::Whole { followed: false } } else { Came::More };
         let need = if any { Some(1) } else { body.need() };
-        let mut buffers = Buffers { body, data, ready: 0, any, sizes, free: VecDeque::from([s.first]), room: s.first.saturating_sub(head), held: 0, more: s.count, need, full: VecDeque::new(), lent: Vec::new(), came, late: false, window: None };
+        let mut buffers = Buffers { body, data, ready: 0, any, sizes, free: VecDeque::from([s.first]), room: s.first.saturating_sub(head), held: 0, more: s.count, need, full: VecDeque::new(), lent: Vec::new(), came, late: false, window: None, sure: 0, bounded: true };
         if sizes.is_some() && buffers.room == 0 { buffers.pass(); }
         buffers
     }
@@ -223,9 +225,15 @@ impl Buffers {
         self.full.clear();
     }
 
-    pub fn drop_held(&mut self) {
-        self.data.clear();
-        self.ready = 0;
+    pub fn stand(&mut self, (left, got): (usize, usize)) {
+        let held = self.data.len() - self.ready;
+        let fresh = held - self.sure;
+        if fresh > 0 && (left == 0 || fresh > got || self.bounded && fresh == got) { (self.sure, self.bounded) = (held, left == 0); }
+    }
+
+    pub fn drop_held(&mut self, sure: bool) {
+        self.ready = if sure && self.ready == 0 { self.sure } else { 0 };
+        self.data.truncate(self.ready);
         self.full.clear();
     }
 
@@ -301,6 +309,7 @@ impl Buffers {
 
     fn pass(&mut self) {
         self.look();
+        (self.sure, self.bounded) = (0, false);
         let Some(s) = self.sizes else { self.ready = self.data.len(); return };
         let size = self.free.pop_front().unwrap_or(s.size);
         if self.data.len() > self.ready {
@@ -524,7 +533,7 @@ mod tests {
             assert_eq!(parts(&mut b, &x[..5 * 4096]), [8192, 8192, 4096]);
             b.take(&x[..4094]);
             assert_eq!((b.ready, b.data.len(), b.room()), (0, 4095, 8 * 4096 + 1));
-            b.drop_held();
+            b.drop_held(false);
             assert!(b.data.is_empty());
         }
         let mut b = buffers(Body::new(Some(30000), false), Some(SIZES), 96);
@@ -570,7 +579,7 @@ mod tests {
         b.take(&x[..9000]);
         lent.clear();
         b.lend(4000, &mut lent);
-        b.drop_held();
+        b.drop_held(false);
         assert!(lent == x[..4000] && b.data.is_empty() && b.ready == 0 && b.cut(true));
         let mut b = buffers(Body::new(Some(60000), false), None, 96);
         b.take(&x[..9000]);

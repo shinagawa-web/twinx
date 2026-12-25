@@ -119,7 +119,7 @@ const BEYOND: usize = 512;
 
 enum Step { Stdout, End, More, Invalid(Invalid) }
 
-struct Reading { conn: Option<Conn>, buf: Vec<u8>, at: usize, left: usize, pad: usize, skip: usize, done: bool, over: Option<Lost>, wait: Duration, sleep: Option<Pin<Box<tokio::time::Sleep>>>, home: Home, stderr: Log, buffers: Option<(usize, usize)>, came: Arc<AtomicU64>, before: usize }
+struct Reading { conn: Option<Conn>, buf: Vec<u8>, at: usize, left: usize, size: usize, pad: usize, skip: usize, done: bool, over: Option<Lost>, wait: Duration, sleep: Option<Pin<Box<tokio::time::Sleep>>>, home: Home, stderr: Log, buffers: Option<(usize, usize)>, came: Arc<AtomicU64>, before: usize }
 
 pub struct Stdout(Option<Box<Reading>>);
 
@@ -130,11 +130,15 @@ impl std::fmt::Debug for Stdout {
 impl Stdout {
     pub fn new(conn: Conn, (buf, (left, pad)): (Vec<u8>, Sizes), wait: Duration, (home, stderr): (Home, Log), buffers: Option<(usize, usize)>, (came, before): (Arc<AtomicU64>, usize)) -> Stdout {
         let (pad, skip) = if left > 0 { (pad, 0) } else { (0, pad) };
-        Stdout(Some(Box::new(Reading { conn: Some(conn), buf, at: 0, left, pad, skip, done: false, over: None, wait, sleep: None, home, stderr, buffers, came, before })))
+        Stdout(Some(Box::new(Reading { conn: Some(conn), buf, at: 0, left, size: left, pad, skip, done: false, over: None, wait, sleep: None, home, stderr, buffers, came, before })))
     }
 
     pub fn poll_read(&mut self, cx: &mut Context, out: &mut ReadBuf) -> Poll<std::io::Result<()>> {
         self.0.as_mut().map_or(Poll::Ready(Ok(())), |r| r.poll_read(cx, out))
+    }
+
+    pub fn standing(&self) -> Option<(usize, usize)> {
+        self.0.as_ref().filter(|r| r.buffers.is_some() && r.home.is_some()).map(|r| (r.left, r.size - r.left))
     }
 
     pub fn settle(&mut self) -> bool {
@@ -174,7 +178,7 @@ impl Reading {
             let record = match next(held) { Ok(record) => record, Err(why) => return Step::Invalid(why) };
             if let Some((len, pad)) = stdout(held) {
                 self.at += 8;
-                if self.done || len == 0 { self.skip = len + pad; } else { (self.left, self.pad) = (len, pad); }
+                if self.done || len == 0 { self.skip = len + pad; } else { (self.left, self.size, self.pad) = (len, len, pad); }
                 self.done |= len == 0 && self.buffers.is_some() && self.home.is_none();
                 continue
             }
