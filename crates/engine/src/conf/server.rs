@@ -222,9 +222,9 @@ impl Builder<'_> {
             match d.name.as_str() {
                 "limit_except" => {
                     const METHODS: &[&str] = &["GET", "HEAD", "POST", "PUT", "DELETE", "MKCOL", "COPY", "MOVE", "OPTIONS", "PROPFIND", "PROPPATCH", "LOCK", "UNLOCK", "PATCH"];
-                    if let Some(m) = d.args.iter().find(|m| !METHODS.contains(&m.as_str())) { return Err(at(format!("invalid method \"{m}\""))); }
-                    let get = d.args.iter().any(|m| m == "GET").then(|| "HEAD".to_string());
-                    limit = Some((d.args.iter().cloned().chain(get).collect::<Vec<_>>(), d));
+                    let mut methods = d.args.iter().map(|a| METHODS.iter().find(|m| m.eq_ignore_ascii_case(a)).map(|m| m.to_string()).ok_or_else(|| at(format!("invalid method \"{a}\"")))).collect::<Result<Vec<_>, _>>()?;
+                    if methods.iter().any(|m| m == "GET") { methods.push("HEAD".to_string()); }
+                    limit = Some((methods, d));
                 }
                 _ => {}
             }
