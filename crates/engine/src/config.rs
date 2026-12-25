@@ -20,6 +20,7 @@ pub trait Files {
     fn complete(&self) -> bool { true }
     fn whole(&self) -> bool { false }
     fn nginx_prefix(&self) -> Option<&Path> { None }
+    fn conf_prefix(&self) -> Option<&Path> { None }
     fn deepest(&self) -> usize { MAX_NESTED }
     fn mtime(&self, _: &Path) -> Option<i64> { None }
     fn arch(&self) -> &str { DEFAULT_ARCH }

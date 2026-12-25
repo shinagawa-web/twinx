@@ -1238,10 +1238,10 @@ impl Builder<'_> {
             "session_reuse" => s.session_reuse = flag(d)?,
             "certificate" => (s.certificate, s.certificate_text, s.file_at[0]) = (Some(self.file_template(a)?), a.clone(), d.at.clone()),
             "certificate_key" => (s.certificate_key, s.file_at[1]) = (Some(self.file_template(a)?), d.at.clone()),
-            "password_file" => s.password_file = Some(self.path(a)),
+            "password_file" => s.password_file = Some(self.conf_path(a)),
             "verify" => s.verify = flag(d)?,
-            "trusted_certificate" => (s.trusted_certificate, s.file_at[2]) = ((!a.is_empty()).then(|| self.path(a)), d.at.clone()),
-            "crl" => (s.crl, s.file_at[3]) = ((!a.is_empty()).then(|| self.path(a)), d.at.clone()),
+            "trusted_certificate" => (s.trusted_certificate, s.file_at[2]) = ((!a.is_empty()).then(|| self.conf_path(a)), d.at.clone()),
+            "crl" => (s.crl, s.file_at[3]) = ((!a.is_empty()).then(|| self.conf_path(a)), d.at.clone()),
             "verify_depth" => s.verify_depth = a.parse().map_err(|_| format!("invalid value \"{a}\" in \"{}\" directive", d.name))?,
             "server_name" => s.server_name = flag(d)?,
             "protocols" => s.protocols = protocols(&d.args)?,
@@ -1252,7 +1252,7 @@ impl Builder<'_> {
             "conf_command" => {
                 self.note_option(d);
                 s.file_at[4] = d.at.clone();
-                s.conf_commands.push((a.clone(), if conf_command_file(a) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() }));
+                s.conf_commands.push((a.clone(), if conf_command_file(a) { self.conf_path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() }));
             }
             "name" => s.name = Some(self.template(a)?),
             _ => {}
@@ -1333,8 +1333,8 @@ impl Builder<'_> {
             return
         }
         let names = s.certificate.clone().zip(s.certificate_key.clone()).filter(|(c, _)| !c.0.is_empty());
-        let fixed = names.as_ref().and_then(|(c, k)| text(c).zip(text(k))).map(|(c, k)| (crate::tls::certificate_path(self.prefix, &c), crate::tls::key_path(self.prefix, &k)));
-        s.certificate_vars = names.filter(|_| fixed.is_none()).map(|(c, k)| (c, k, self.prefix.to_path_buf()));
+        let fixed = names.as_ref().and_then(|(c, k)| text(c).zip(text(k))).map(|(c, k)| (crate::tls::certificate_path(self.conf_prefix(), &c), crate::tls::key_path(self.conf_prefix(), &k)));
+        s.certificate_vars = names.filter(|_| fixed.is_none()).map(|(c, k)| (c, k, self.conf_prefix().to_path_buf()));
         let keyless = s.certificate.as_ref().filter(|c| (!c.0.is_empty() && !s.certificate_text.is_empty() || (crate::nginx_version::since("1.21") && crate::nginx_version::before("1.23"))) && s.certificate_key.is_none()).map(|_| s.certificate_text.clone());
         let load = ssl::ClientLoad { commands: s.conf_commands.clone(), protocols: s.protocols, fixed, keyless, password: s.password_file.clone(), verify: (s.verify, s.trusted_certificate.clone(), s.crl.clone(), s.verify_depth), ciphers: s.ciphers.clone(), reuse: s.session_reuse, server_name: s.server_name, used, module: module.to_string(), analyzing: self.analysis && !self.loading };
         let id = self.clients.len();
@@ -1372,14 +1372,14 @@ impl Builder<'_> {
         use crate::tls_files::Kind;
         if !self.analysis || self.loading || self.host.files().complete() { return [None, None] }
         let names = s.certificate.as_ref().zip(s.certificate_key.as_ref()).filter(|(c, _)| !c.0.is_empty());
-        let fixed = names.and_then(|(c, k)| text(c).zip(text(k))).map(|(c, k)| (crate::tls::certificate_path(self.prefix, &c), crate::tls::key_path(self.prefix, &k)));
+        let fixed = names.and_then(|(c, k)| text(c).zip(text(k))).map(|(c, k)| (crate::tls::certificate_path(self.conf_prefix(), &c), crate::tls::key_path(self.conf_prefix(), &k)));
         let certificate: Vec<(Kind, PathBuf, String)> = fixed.into_iter().flat_map(|(c, k)| [(Kind::Certificate, c, s.file_at[0].clone()), (Kind::Key, k, s.file_at[1].clone())]).collect();
         let mut cas: Vec<(Kind, PathBuf, String)> = if s.verify && s.trusted_certificate.is_some() {
             [(Kind::Trusted, s.trusted_certificate.clone(), &s.file_at[2]), (Kind::Crl, s.crl.clone(), &s.file_at[3])].into_iter().filter_map(|(kind, path, at)| path.map(|p| (kind, p, at.clone()))).collect()
         } else { Vec::new() };
         cas.extend(crate::tls_files::conf_ca_files(&s.conf_commands, &s.file_at[4]));
         let module = match module { "grpc" => "grpc_", "uwsgi" => "uwsgi_", _ => "proxy_" };
-        [certificate, cas].map(|files| (!files.is_empty()).then(|| crate::tls_files::Load { prefix: self.prefix.to_path_buf(), module, files, passwords: s.password_file.clone(), stapling: None }))
+        [certificate, cas].map(|files| (!files.is_empty()).then(|| crate::tls_files::Load { prefix: self.conf_prefix().to_path_buf(), module, files, passwords: s.password_file.clone(), stapling: None }))
     }
 
     fn at_http_end(&mut self, message: String, at: &str) -> String {
@@ -1398,6 +1398,14 @@ impl Builder<'_> {
 
     fn path(&self, p: &str) -> PathBuf {
         self.prefix.join(crate::try_files::os_path(p))
+    }
+
+    fn conf_prefix(&self) -> &Path {
+        self.host.files().conf_prefix().unwrap_or(self.prefix)
+    }
+
+    fn conf_path(&self, p: &str) -> PathBuf {
+        self.conf_prefix().join(crate::try_files::os_path(p))
     }
 
     fn prefixed(&self, p: &str) -> PathBuf {

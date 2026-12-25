@@ -49,9 +49,12 @@ fn link_to_nothing(path: &std::path::Path) -> Option<std::path::PathBuf> {
     Some(at)
 }
 
-pub struct Prefixed<H>(pub H, pub crate::disk::Prefixed);
+pub struct Prefixed<H, F = crate::disk::Prefixed>(pub H, pub F);
 
-impl<H: Host> Host for Prefixed<H> {
+impl<H: Host, F: crate::config::Files> Host for Prefixed<H, F> {
+    #[cfg(test)]
+    fn default_access_log(&self) -> &str { self.0.default_access_log() }
+
     fn root(&self) -> bool { self.0.root() }
     fn open_files(&self) -> Option<u64> { self.0.open_files() }
     fn cannot_open(&self, path: &std::path::Path) -> Option<(i32, &'static str)> { self.0.cannot_open(path) }
