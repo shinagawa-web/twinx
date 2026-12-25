@@ -1412,7 +1412,7 @@ enum Sent {
 
 async fn pass_back(up: &tokio::net::UdpSocket, client: &tokio::net::UdpSocket, (peer, source): (SocketAddr, Option<std::net::IpAddr>)) -> std::io::Result<(usize, Sent)> {
     let readable = tokio::io::Interest::READABLE | tokio::io::Interest::ERROR;
-    up.async_io(readable, || DATAGRAM.with_borrow_mut(|buf| {
+    let got = up.async_io(readable, || DATAGRAM.with_borrow_mut(|buf| {
         let n = std::io::Read::read(&mut &*socket2::SockRef::from(up), buf)?;
         let sent = match crate::stream_udp::try_send(client, &buf[..n], peer, source) {
             Ok(_) => Sent::Whole,
@@ -1420,7 +1420,9 @@ async fn pass_back(up: &tokio::net::UdpSocket, client: &tokio::net::UdpSocket, (
             Err(_) => Sent::Failed,
         };
         Ok((n, sent))
-    })).await
+    })).await;
+    if got.is_err() { let _ = up.try_io(readable, || Err::<(), _>(std::io::ErrorKind::WouldBlock.into())); }
+    got
 }
 
 pub fn refused_udp(config: &crate::conf::Config, addr: &SocketAddr, n: usize) {
@@ -1480,7 +1482,7 @@ async fn udp_session(server: &Server, session: &Session<'_>, mut d: Datagrams) {
         return
     };
     let (mut requests, mut responses) = (1usize, 0usize);
-    let mut reading = true;
+    let mut failed = false;
     d.inbox.hold(None);
     if d.pass(&up, &d.first, server.buffer).await { t.upstream_sent.set(d.first.len() as u64) }
     let (client, to) = (d.socket.clone(), (session.peer, d.source));
@@ -1507,7 +1509,7 @@ async fn udp_session(server: &Server, session: &Session<'_>, mut d: Datagrams) {
                 let n = waiting.take().map_or(0, |data| data.len());
                 if sent.is_ok() { t.sent.set(t.sent.get() + n as u64) }
             }
-            got = async { download.allow(1).await; pass_back(&up, &client, to).await }, if reading && waiting.is_none() => {
+            got = async { download.allow(1).await; pass_back(&up, &client, to).await }, if waiting.is_none() => {
                 responses += 1;
                 match got {
                     Ok((n, sent)) => {
@@ -1521,7 +1523,7 @@ async fn udp_session(server: &Server, session: &Session<'_>, mut d: Datagrams) {
                         }
                     }
                     Err(e) => {
-                        reading = false;
+                        failed = true;
                         session.error(&server.error_log, ERROR, &format!("recv() failed {} while proxying and reading from upstream", crate::http::os_error(&e)), true);
                     }
                 }
@@ -1537,12 +1539,13 @@ async fn udp_session(server: &Server, session: &Session<'_>, mut d: Datagrams) {
                 } else {
                     session.error(&server.error_log, ERROR, "upstream timed out (110: Connection timed out) while proxying connection", true);
                     session.status.set(502);
+                    failed = true;
                 }
                 break
             }
         }
     }
-    session.free(!reading);
+    session.free(failed);
     let mut u = session.upstream.borrow_mut();
     u.first_byte = t.first_byte.get().map(|at| at - started);
     u.session = Some(started.elapsed());
