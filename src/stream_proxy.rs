@@ -1368,7 +1368,7 @@ async fn shut_down() {
 pub struct Datagrams {
     pub socket: std::rc::Rc<tokio::net::UdpSocket>,
     pub first: Vec<u8>,
-    pub more: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    pub inbox: std::rc::Rc<crate::stream_udp::Inbox>,
     pub detach: Option<Box<dyn FnOnce()>>,
     pub source: Option<std::net::IpAddr>,
 }
@@ -1376,6 +1376,18 @@ pub struct Datagrams {
 impl Datagrams {
     async fn send(&self, data: &[u8], peer: SocketAddr) -> std::io::Result<usize> {
         crate::stream_udp::send(&self.socket, data, peer, self.source).await
+    }
+
+    async fn pass(&self, up: &tokio::net::UdpSocket, data: &[u8], buffer: usize) -> bool {
+        match socket2::SockRef::from(up).send(data) {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                self.inbox.hold(Some(buffer.saturating_sub(data.len())));
+                let sent = up.send(data).await.is_ok();
+                self.inbox.hold(None);
+                sent
+            }
+            sent => sent.is_ok(),
+        }
     }
 
     fn detach(&mut self) {
@@ -1432,6 +1444,7 @@ async fn udp_session(server: &Server, session: &Session<'_>, mut d: Datagrams) {
     let now = crate::vars::Now::default();
     let t = &session.traffic;
     t.received.set(d.first.len() as u64);
+    d.inbox.hold(Some(server.buffer));
     for (name, value) in &server.sets {
         let value = session.eval(value, &now);
         session.sets.borrow_mut().push((name.clone(), value));
@@ -1461,45 +1474,51 @@ async fn udp_session(server: &Server, session: &Session<'_>, mut d: Datagrams) {
         session.status.set(500);
         return
     }
-    let Some((Up::Udp(up, _seat), started)) = connect(server, session).await else { if session.status.get() == 200 { session.status.set(502) } return };
+    let Some((Up::Udp(up, _seat), started)) = connect(server, session).await else {
+        t.received.set(t.received.get() + d.inbox.bytes() as u64);
+        if session.status.get() == 200 { session.status.set(502) }
+        return
+    };
     let (mut requests, mut responses) = (1usize, 0usize);
     let mut reading = true;
-    if up.send(&d.first).await.is_ok() { t.upstream_sent.set(d.first.len() as u64) }
+    d.inbox.hold(None);
+    if d.pass(&up, &d.first, server.buffer).await { t.upstream_sent.set(d.first.len() as u64) }
     let (client, to) = (d.socket.clone(), (session.peer, d.source));
     let rate = |pieces: &[Piece]| crate::conf::size(&String::from_utf8_lossy(&session.eval(pieces, &now))).unwrap_or(0);
-    let (mut upload, mut download) = (Pace::new(rate(&server.upload_rate)), Pace::new(rate(&server.download_rate)));
-    upload.done = d.first.len() as u64;
+    let mut download = Pace::new(rate(&server.download_rate));
+    d.inbox.limit(rate(&server.upload_rate));
+    let mut waiting: Option<Vec<u8>> = None;
     let counts = |requests: usize, responses: usize| format!("packets from/to client:{requests}/{responses}, bytes from/to client:{}/{}, bytes from/to upstream:{}/{}", t.received.get(), t.sent.get(), t.upstream_received.get(), t.upstream_sent.get());
     loop {
+        while let Some(data) = d.inbox.take() {
+            requests += 1;
+            t.received.set(t.received.get() + data.len() as u64);
+            if d.pass(&up, &data, server.buffer).await { t.upstream_sent.set(t.upstream_sent.get() + data.len() as u64) }
+        }
         if server.requests > 0 && requests >= server.requests { d.detach() }
         let answered = |responses: usize| server.responses.is_none_or(|n| responses >= n.saturating_mul(requests));
-        if (server.requests == 0 || requests >= server.requests) && server.responses.is_some() && answered(responses) {
+        if (server.requests == 0 || requests >= server.requests) && server.responses.is_some() && answered(responses) && waiting.is_none() {
             session.info(&server.error_log, || format!("udp done, {}", counts(requests, responses)), false);
             break
         }
         tokio::select! {
-            more = async { upload.allow(1).await; d.more.recv().await }, if d.detach.is_some() => match more {
-                Some(data) => {
-                    upload.read(data.len());
-                    requests += 1;
-                    t.received.set(t.received.get() + data.len() as u64);
-                    if up.send(&data).await.is_ok() { t.upstream_sent.set(t.upstream_sent.get() + data.len() as u64) }
-                }
-                None => d.detach(),
-            },
-            got = async { download.allow(1).await; pass_back(&up, &client, to).await }, if reading => {
+            () = d.inbox.more() => {}
+            sent = async { d.send(waiting.as_deref().unwrap_or_default(), session.peer).await }, if waiting.is_some() => {
+                let n = waiting.take().map_or(0, |data| data.len());
+                if sent.is_ok() { t.sent.set(t.sent.get() + n as u64) }
+            }
+            got = async { download.allow(1).await; pass_back(&up, &client, to).await }, if reading && waiting.is_none() => {
                 responses += 1;
                 match got {
                     Ok((n, sent)) => {
                         download.read(n);
                         if t.first_byte.get().is_none() { t.first_byte.set(Some(Instant::now())) }
                         t.upstream_received.set(t.upstream_received.get() + n as u64);
-                        let sent = match sent {
-                            Sent::Whole => true,
-                            Sent::Failed => false,
-                            Sent::Waiting(data) => d.send(&data, session.peer).await.is_ok(),
-                        };
-                        if sent { t.sent.set(t.sent.get() + n as u64) }
+                        match sent {
+                            Sent::Whole => t.sent.set(t.sent.get() + n as u64),
+                            Sent::Failed => {}
+                            Sent::Waiting(data) => waiting = Some(data),
+                        }
                     }
                     Err(e) => {
                         reading = false;
@@ -1512,6 +1531,7 @@ async fn udp_session(server: &Server, session: &Session<'_>, mut d: Datagrams) {
                 break
             }
             () = tokio::time::sleep(server.timeout) => {
+                if !d.inbox.is_empty() { continue }
                 if answered(responses) {
                     session.info(&server.error_log, || format!("udp timed out, {}", counts(requests, responses)), false);
                 } else {
@@ -1532,8 +1552,8 @@ fn denied(access: &[(Option<crate::geo::Net>, bool)], remote: SocketAddr) -> boo
     crate::geo::denied(access, remote.ip())
 }
 
-struct Pace {
-    rate: u64,
+pub struct Pace {
+    pub rate: u64,
     start: u64,
     done: u64,
     ready: Option<tokio::time::Instant>,
@@ -1544,7 +1564,7 @@ fn wall_seconds() -> u64 {
 }
 
 impl Pace {
-    fn new(rate: u64) -> Pace {
+    pub fn new(rate: u64) -> Pace {
         Pace { rate, start: wall_seconds(), done: 0, ready: None }
     }
 
@@ -1555,14 +1575,22 @@ impl Pace {
                 tokio::time::sleep_until(at).await;
                 self.ready = None;
             }
-            let limit = i128::from(self.rate) * i128::from(wall_seconds() - self.start + 1) - i128::from(self.done);
-            if limit > 0 { return want.min(usize::try_from(limit).unwrap_or(usize::MAX)) }
-            let wait = u64::try_from(-limit * 1000 / i128::from(self.rate) + 1).unwrap_or(u64::MAX);
-            self.ready = Some(tokio::time::Instant::now() + Duration::from_millis(wait));
+            if let Some(n) = self.left() { return want.min(n) }
         }
     }
 
-    fn read(&mut self, n: usize) {
+    pub fn left(&mut self) -> Option<usize> {
+        if self.rate == 0 { return Some(usize::MAX) }
+        if self.ready.is_some_and(|at| tokio::time::Instant::now() < at) { return None }
+        self.ready = None;
+        let limit = i128::from(self.rate) * i128::from(wall_seconds() - self.start + 1) - i128::from(self.done);
+        if limit > 0 { return Some(usize::try_from(limit).unwrap_or(usize::MAX)) }
+        let wait = u64::try_from(-limit * 1000 / i128::from(self.rate) + 1).unwrap_or(u64::MAX);
+        self.ready = Some(tokio::time::Instant::now() + Duration::from_millis(wait));
+        None
+    }
+
+    pub fn read(&mut self, n: usize) {
         self.done += n as u64;
         if self.rate == 0 { return }
         let wait = n as u64 * 1000 / self.rate;
@@ -1728,12 +1756,12 @@ mod tests {
             let (listen, peer) = (front.local_addr().unwrap(), client.local_addr().unwrap());
             let maps = Maps::default();
             let run = |responses, requests, sent: Option<&'static [u8]>| {
-                let (to, more) = tokio::sync::mpsc::unbounded_channel();
-                let datagrams = Datagrams { socket: front.clone(), first: b"1".to_vec(), more, detach: Some(Box::new(|| {})), source: None };
+                let inbox = std::rc::Rc::new(crate::stream_udp::Inbox::new(1));
+                let datagrams = Datagrams { socket: front.clone(), first: b"1".to_vec(), inbox: inbox.clone(), detach: Some(Box::new(|| {})), source: None };
                 let server = Server { pass: Some(backend.local_addr().unwrap()), responses, requests, timeout: Duration::from_millis(200), ..Server::default() };
-                if let Some(data) = sent { to.send(data.to_vec()).unwrap() }
+                if let Some(data) = sent { assert!(inbox.offer(data)) }
                 let session = Session::new(&maps, (listen, peer, listen), true);
-                async move { udp_session(&server, &session, datagrams).await; drop(to); (session.status.get(), session.traffic.received.get(), session.value("protocol", &crate::vars::Now::default())) }
+                async move { udp_session(&server, &session, datagrams).await; (session.status.get(), session.traffic.received.get(), session.value("protocol", &crate::vars::Now::default())) }
             };
             let answer = async {
                 let mut buf = [0u8; 16];
@@ -1761,7 +1789,7 @@ mod tests {
             let (backend, up, client) = (bound().await, bound().await, bound().await);
             up.connect(backend.local_addr().unwrap()).await.unwrap();
             let (to, peer) = (up.local_addr().unwrap(), client.local_addr().unwrap());
-            let datagrams = |front| Datagrams { socket: std::rc::Rc::new(front), first: Vec::new(), more: tokio::sync::mpsc::unbounded_channel().1, detach: None, source: None };
+            let datagrams = |front| Datagrams { socket: std::rc::Rc::new(front), first: Vec::new(), inbox: std::rc::Rc::new(crate::stream_udp::Inbox::new(0)), detach: None, source: None };
             let ready = datagrams(bound().await);
             ready.socket.writable().await.unwrap();
             let large: Vec<u8> = (0..65507u32).map(|i| (i % 251) as u8).collect();
@@ -1817,27 +1845,35 @@ mod tests {
     }
 
     #[test]
-    fn a_udp_upload_rate_counts_the_first_datagram_and_delays_the_next_whole() {
+    fn a_udp_upload_rate_counts_the_first_datagram_and_drops_what_comes_in_the_pause() {
         crate::stream::block_on(async {
             let backend = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let front = std::rc::Rc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
             let listen = front.local_addr().unwrap();
             let maps = Maps::default();
-            let (to, more) = tokio::sync::mpsc::unbounded_channel();
-            to.send(vec![b'y'; 1000]).unwrap();
-            let datagrams = Datagrams { socket: front.clone(), first: vec![b'x'; 1000], more, detach: Some(Box::new(|| {})), source: None };
+            let inbox = std::rc::Rc::new(crate::stream_udp::Inbox::new(1000));
+            let datagrams = Datagrams { socket: front.clone(), first: vec![b'x'; 1000], inbox: inbox.clone(), detach: Some(Box::new(|| {})), source: None };
             let server = Server { pass: Some(backend.local_addr().unwrap()), responses: Some(0), requests: 2, upload_rate: vec![Piece::Text("500".into())], ..Server::default() };
             let session = Session::new(&maps, (listen, listen, listen), true);
-            let started = Instant::now();
             let ((), ()) = tokio::join!(udp_session(&server, &session, datagrams), async {
                 let mut buf = [0u8; 2000];
                 assert_eq!(backend.recv(&mut buf).await.unwrap(), 1000);
-                assert!(started.elapsed() < Duration::from_millis(500));
-                assert_eq!((backend.recv(&mut buf).await.unwrap(), buf[0]), (1000, b'y'));
-                assert!(started.elapsed() >= Duration::from_millis(1000));
+                assert!(!inbox.offer(b"y"));
+                tokio::time::sleep(Duration::from_millis(3100)).await;
+                assert!(inbox.offer(b"z"));
+                assert_eq!((backend.recv(&mut buf).await.unwrap(), buf[0]), (1, b'z'));
             });
-            drop(to);
         });
+    }
+
+    #[test]
+    fn a_session_that_is_not_connected_takes_what_its_buffer_holds() {
+        let inbox = crate::stream_udp::Inbox::new(5);
+        inbox.hold(Some(8));
+        assert_eq!([&b"12345"[..], b"67890", b"x"].map(|data| inbox.offer(data)), [true, true, false]);
+        inbox.hold(None);
+        assert!(inbox.offer(b"y"));
+        assert_eq!(std::iter::from_fn(|| inbox.take()).collect::<Vec<_>>(), [&b"12345"[..], b"678", b"y"]);
     }
 
     #[test]
