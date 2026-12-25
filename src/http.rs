@@ -5855,7 +5855,10 @@ fn random_index(level: &Level, r: &Request, dir: &std::path::Path) -> Option<Res
 }
 
 fn beneath(r: &Request, name: &str) -> Option<Box<(String, Goal)>> {
-    let uri = format!("{}{name}", r.uri);
+    with_args(r, format!("{}{name}", r.uri))
+}
+
+fn with_args(r: &Request, uri: String) -> Option<Box<(String, Goal)>> {
     Some(Box::new((format!("{uri}{}", args(r)), Goal::Uri(uri))))
 }
 
@@ -5945,7 +5948,7 @@ fn index(level: &Level, r: &Request, dir: &std::path::Path) -> Response {
     use std::io::ErrorKind::{InvalidFilename, NotADirectory, NotFound, PermissionDenied};
     let mut dir_tested = false;
     for name in level.index.iter().map(|t| t.render(r, &Sent::default())) {
-        if name.starts_with('/') { return Response { internal: goal(format!("{name}{}", args(r))), ..Response::default() }; }
+        if name.starts_with('/') { return Response { internal: with_args(r, name), ..Response::default() }; }
         let file = dir.join(os_path(&name));
         let err = match tested(level, r, &file) {
             Ok(_) => return Response { internal: beneath(r, &name), ..Response::default() },
