@@ -1,4 +1,4 @@
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 
 use super::*;
 use super::building::{AccessLog, Cache, Target};
@@ -73,7 +73,7 @@ pub(super) fn run(load: Load, logs: &[Arc<crate::log::Log>]) -> Result<(), Strin
         }
         Open::Path(path) => {
             let target = if analyzing { Path::new("/dev/null") } else { path.as_path() };
-            OpenOptions::new().create(true).append(true).open(target).map_err(|e| format!("open() \"{}\" failed ({e})", path.display()))
+            crate::log::open(target).map_err(|e| format!("open() \"{}\" failed ({e})", path.display()))
         }
         Open::Syslog(_, _) if analyzing => File::open("/dev/null").map_err(|e| e.to_string()),
         Open::Syslog(_, server) if twinx_engine::addr::unix_url(&server).is_some() => {

@@ -700,7 +700,7 @@ impl Session<'_> {
                     let path = twinx_engine::try_files::os_path(&crate::vars::as_text(&self.eval(path, &now)));
                     match cache {
                         Some(cache) => cache.write(&path, &line),
-                        None => drop(std::fs::OpenOptions::new().create(true).append(true).open(path).and_then(|mut f| f.write_all(&line))),
+                        None => drop(crate::log::open(&path).and_then(|mut f| f.write_all(&line))),
                     }
                 }
             }
