@@ -27,6 +27,7 @@ const NO_ERROR: u32 = 0x100;
 const REUSED: &[u8] = b"graceful shutdown";
 const GENERAL_PROTOCOL_ERROR: u32 = 0x101;
 const INTERNAL_ERROR: u32 = 0x102;
+const STREAM_CREATION_ERROR: u32 = 0x103;
 const FRAME_UNEXPECTED: u32 = 0x105;
 const EXCESSIVE_LOAD: u32 = 0x107;
 const TOO_MANY: &[u8] = b"too many requests per connection";
@@ -501,12 +502,15 @@ fn transport(stream_buffer_size: u64, idle: std::time::Duration) -> quinn::Trans
     transport.max_idle_timeout(Some(idle.try_into().unwrap_or(quinn::VarInt::MAX.into())));
     transport.stream_receive_window(quinn::VarInt::from_u64(stream_buffer_size).unwrap_or(quinn::VarInt::MAX));
     transport.stream_send_window(stream_buffer_size);
+    transport.max_concurrent_uni_streams(MAX_UNI_STREAMS.into());
     transport
 }
 
 fn alpn(level: &crate::conf::Level) -> Vec<Vec<u8>> {
     [(level.http3, &b"h3"[..]), (level.http3_hq, HQ)].into_iter().filter(|p| p.0).map(|p| p.1.to_vec()).collect()
 }
+
+const MAX_UNI_STREAMS: u32 = 3;
 
 const HQ: &[u8] = b"hq-interop";
 
@@ -774,6 +778,9 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
     let (peers, uni_session) = (conn.clone(), session.clone());
     crate::clock::spawn_local(async move {
         while let Ok(uni) = peers.accept_uni().await {
+            if u64::from(uni.id()) >> 2 >= u64::from(MAX_UNI_STREAMS) {
+                return peers.close(STREAM_CREATION_ERROR.into(), b"reached maximum number of uni streams");
+            }
             crate::clock::spawn_local(unidirectional(uni_session.clone(), uni));
         }
     });
