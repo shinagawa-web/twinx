@@ -396,6 +396,7 @@ pub struct Ktls {
     closed: bool,
     notified: bool,
     answer: bool,
+    blocked: bool,
     keys: Option<Box<Keys>>,
     pending: Vec<u8>,
 }
@@ -408,7 +409,7 @@ impl std::fmt::Debug for Ktls {
 
 impl Ktls {
     pub fn new(tcp: TcpStream, early: Vec<u8>) -> Ktls {
-        Ktls { tcp, early, closed: false, notified: false, answer: false, keys: None, pending: Vec::new() }
+        Ktls { tcp, early, closed: false, notified: false, answer: false, blocked: false, keys: None, pending: Vec::new() }
     }
 
     pub fn client(tcp: TcpStream, early: Vec<u8>, kernel: KernelConnection<ClientConnectionData>) -> Ktls {
@@ -461,6 +462,10 @@ impl Ktls {
 
     pub fn tcp(&self) -> &TcpStream {
         &self.tcp
+    }
+
+    pub fn blocked(&self) -> bool {
+        self.blocked
     }
 
     pub fn drained(&self) -> bool {
@@ -517,14 +522,20 @@ impl AsyncRead for Ktls {
 impl AsyncWrite for Ktls {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context, buf: &[u8]) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
+        this.blocked = true;
         ready!(this.poll_answer(cx))?;
-        Pin::new(&mut this.tcp).poll_write(cx, buf)
+        let wrote = ready!(Pin::new(&mut this.tcp).poll_write(cx, buf));
+        this.blocked = false;
+        Poll::Ready(wrote)
     }
 
     fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context, bufs: &[IoSlice]) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
+        this.blocked = true;
         ready!(this.poll_answer(cx))?;
-        Pin::new(&mut this.tcp).poll_write_vectored(cx, bufs)
+        let wrote = ready!(Pin::new(&mut this.tcp).poll_write_vectored(cx, bufs));
+        this.blocked = false;
+        Poll::Ready(wrote)
     }
 
     fn is_write_vectored(&self) -> bool {

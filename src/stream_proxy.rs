@@ -848,8 +848,16 @@ async fn serve_with(on: Arc<Named>, config: Option<Arc<crate::conf::Config>>, cl
         return
     }
     session.log(&server.logs, server.log_cache.as_deref());
-    if let End::Up(mut up) = end { let _ = up.shutdown().await; }
-    if let Some(mut client) = client { let _ = client.shutdown().await; }
+    tokio::join!(
+        async { if let End::Up(mut up) = end { up.close().await } },
+        async { if let Some(mut client) = client { close(&mut client).await } },
+    );
+}
+
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
+
+async fn close(stream: &mut crate::stream::Stream) {
+    if !stream.buffered() { let _ = tokio::time::timeout(CLOSE_TIMEOUT, stream.shutdown()).await; }
 }
 
 enum End {
@@ -866,8 +874,8 @@ enum Up {
 }
 
 impl Up {
-    async fn shutdown(&mut self) -> std::io::Result<()> {
-        match self { Up::Tcp(s) => s.shutdown().await, Up::Unix(s) => s.shutdown().await, Up::Tls(s) => s.shutdown().await, Up::Udp(..) => Ok(()) }
+    async fn close(&mut self) {
+        match self { Up::Tcp(s) => { let _ = s.shutdown().await; } Up::Unix(s) => { let _ = s.shutdown().await; } Up::Tls(s) => close(s).await, Up::Udp(..) => {} }
     }
 }
 
@@ -1556,7 +1564,7 @@ pub async fn pipe(client: &mut (impl AsyncRead + AsyncWrite + Unpin), up: &mut (
                         if ok { None } else { Some(true) }
                     }
                     Ok(0) if half_close && up_open => { client_open = false; let _ = up.shutdown().await; None }
-                    _ => Some(false),
+                    _ => { let _ = up.flush().await; Some(false) }
                 },
                 r = async { let n = downward.allow(b.len()).await; up.read(&mut b[..n]).await }, if up_open => match r {
                     Ok(n @ 1..) => {

@@ -6,6 +6,7 @@ use crate::backtrack::Steps;
 use crate::conf::ServerOf;
 use crate::conf::kind::Kind;
 use crate::pattern::Failed;
+use crate::request::NameFlags;
 use crate::route::Captures;
 use crate::server_name::ServerName;
 
@@ -95,6 +96,7 @@ pub struct OnAddress {
     pub ssl: bool,
     pub http2: bool,
     pub proxy_protocol: bool,
+    pub name_flags: Option<NameFlags>,
     pub by_name: ByName,
 }
 
@@ -121,7 +123,9 @@ impl<A: Clone + Eq + Hash> ByAddress<A> {
                 let default = on.iter().copied().find(|&i| servers[i].defaults.contains(address)).unwrap_or(on[0]);
                 let by_name = ByName::new(on.iter().map(|&i| (i, names_of(&servers[i]))));
                 let any = |marked: fn(&ServerOf<K>) -> &[A]| on.iter().any(|&i| marked(&servers[i]).contains(address));
-                (address.clone(), OnAddress { default, ssl: any(|s| &s.ssl), http2: any(|s| &s.http2), proxy_protocol: any(|s| &s.proxy_protocol), by_name })
+                let flags = NameFlags::of(&servers[default].level);
+                let name_flags = on.iter().all(|&i| NameFlags::of(&servers[i].level) == flags).then_some(flags);
+                (address.clone(), OnAddress { default, ssl: any(|s| &s.ssl), http2: any(|s| &s.http2), proxy_protocol: any(|s| &s.proxy_protocol), name_flags, by_name })
             }).collect()
         })
     }

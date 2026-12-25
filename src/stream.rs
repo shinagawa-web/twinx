@@ -269,6 +269,10 @@ impl Stream {
         match self { Stream::Tcp(s) => Some(s), Stream::Server(s, _) => Some(s.get_ref().0), Stream::Client(s) => Some(s.get_ref().0), Stream::Ktls(s) => Some(s.tcp()), Stream::Pipe(_) | Stream::Fastcgi(_) | Stream::Http2(_) => None }
     }
 
+    pub fn buffered(&self) -> bool {
+        match self { Stream::Server(s, _) => s.get_ref().1.wants_write(), Stream::Client(s) => s.get_ref().1.wants_write(), Stream::Ktls(s) => s.blocked(), Stream::Tcp(_) | Stream::Pipe(_) | Stream::Fastcgi(_) | Stream::Http2(_) => false }
+    }
+
     pub fn drained(&mut self) -> bool {
         let state = match self {
             Stream::Tcp(_) | Stream::Pipe(_) | Stream::Fastcgi(_) | Stream::Http2(_) => return true,

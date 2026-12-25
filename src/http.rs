@@ -24,7 +24,7 @@ use twinx_engine::conf::{ConfigOf, LevelOf, OpOf, ServerOf};
 use twinx_engine::pass::PlainPass;
 use twinx_engine::backtrack::Steps;
 use twinx_engine::pattern::Failed;
-use twinx_engine::request::{Head, decode, http11, lent, valid_host};
+use twinx_engine::request::{Authority, Head, NameFlags, decode, http11, lent, valid_host};
 use twinx_engine::location::{ErrorPageTarget, error_page_allowed, error_page_for, error_page_status, error_page_target};
 use twinx_engine::route;
 use twinx_engine::script::{At, Env, Scripted, Stop as Ran, Value, Values, joined_or_only, render, store};
@@ -754,6 +754,7 @@ pub(crate) struct Origin {
     pub connected: Instant,
     pub number: u64,
     pub made: usize,
+    pub authority: Option<Authority>,
     pub length: usize,
     pub reading: Option<Box<dyn FnOnce(Reading, Duration, usize, bool) -> Option<Box<dyn FnOnce()>>>>,
     pub held: Rc<RefCell<Vec<crate::limit::Held>>>,
@@ -1027,12 +1028,15 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
             upstream: Default::default(),
             captures: Vec::new(),
             shared: spare.lend(config, peer.1, stream.tcp().map(std::os::fd::AsRawFd::as_raw_fd), undelayed, origin.as_ref().map(|o| o.held.clone().into()).unwrap_or_default()),
-            ssl: ssl.take(),
+            ssl: None,
         };
+        let authority = origin.as_ref().and_then(|o| o.authority);
+        let flags_for = |host: Option<&str>| name_flags(config, listen, ssl.as_deref(), host);
         let parsed = match origin.as_mut().and_then(|o| o.fields.take()) {
-            Some(f) => twinx_engine::request::parse_fields(head_of(&mut r), f.line(), f.headers(), &default.level),
-            None => twinx_engine::request::parse_at_ends(head_of(&mut r), &buf[..end], ends.noted(), &default.level, matches!(stream, Stream::Pipe(_))),
+            Some(f) => twinx_engine::request::parse_fields(head_of(&mut r), f.line(), f.headers(), default.level.merge_slashes, authority, flags_for),
+            None => twinx_engine::request::parse_at_ends(head_of(&mut r), &buf[..end], ends.noted(), default.level.merge_slashes, matches!(stream, Stream::Pipe(_)), authority, flags_for),
         };
+        r.ssl = ssl.take();
         phase.writing();
         buf.drain(..end);
         let parsed = overflowed.map_or(parsed, Err);
@@ -2062,6 +2066,15 @@ impl Rest {
 fn negotiated<'a>(config: &'a Config, listen: SocketAddr, sni: &str) -> Option<&'a Server> {
     let name = sni.strip_suffix('.').unwrap_or(sni).to_ascii_lowercase();
     route::named(config, &listen, Some(&name), &Steps::default()).ok().flatten().map(|(server, ..)| server)
+}
+
+fn name_flags(config: &Config, listen: SocketAddr, ssl: Option<&crate::tls::Session>, host: Option<&str>) -> NameFlags {
+    if let Some(flags) = route::on_address(config, &listen).and_then(|on| on.name_flags) { return flags }
+    let found = match host {
+        Some(host) => server(config, listen, valid_host(host).as_deref(), &Steps::default()).0,
+        None => ssl.filter(|s| !s.server_name.is_empty()).and_then(|s| negotiated(config, listen, &s.server_name)).unwrap_or_else(|| default_server(config, listen)),
+    };
+    NameFlags::of(&found.level)
 }
 
 fn misdirected(config: &Config, listen: SocketAddr, ssl: Option<&crate::tls::Session>, host: Option<&str>, verify: u8) -> bool {
@@ -8779,7 +8792,7 @@ pub(crate) mod tests {
                         assert_eq!(spare_room(&fields, first, sizes), overflow(&text, first, &mut Scan::default(), sizes).ok().map(|limit| limit - text.len()), "{first} {case:?}");
                     }
                     let (mut a, mut b) = (request("").1, request("").1);
-                    let read = (parse(&mut a, &text, &level, true), twinx_engine::request::parse_fields(head_of(&mut b), fields.line(), fields.headers(), &level));
+                    let read = (parse(&mut a, &text, &level, true), twinx_engine::request::parse_fields(head_of(&mut b), fields.line(), fields.headers(), level.merge_slashes, None, |_| NameFlags::of(&level)));
                     assert_eq!(read.0, read.1, "{minor} {case:?}");
                     let all = |r: Request| (r.method, r.uri, r.target, r.line, r.headers, r.host);
                     assert_eq!(all(a), all(b), "{minor} {case:?}");
@@ -8885,7 +8898,7 @@ pub(crate) mod tests {
             let read = |ends: &[u16], end: usize| {
                 let mut r = crate::vars::tests::request();
                 r.headers = Default::default();
-                let parsed = twinx_engine::request::parse_at_ends(head_of(&mut r), &head[..end], ends, &Level::default(), false);
+                let parsed = twinx_engine::request::parse_at_ends(head_of(&mut r), &head[..end], ends, true, false, None, |_| NameFlags::of(&Level::default()));
                 (parsed, r.line.clone(), r.uri.clone(), r.headers.iter().cloned().collect::<Vec<_>>())
             };
             assert!(!ends.noted().is_empty());
