@@ -1499,7 +1499,7 @@ mod tests {
     fn says_only_the_headers_of_a_location_with_its_own() {
         let conf = "add_header X-A a;\nlocation / {\nadd_header X-C c;\n}\nlocation /m/ {\nadd_header_inherit merge;\nadd_header X-M m;\n}";
         assert_eq!(headers_of(conf, "http://a:8080/"), [format!("header t:6 {ADDED_FOR} X-C: c")]);
-        assert_eq!(headers_of(conf, "http://a:8080/m/"), [format!("header t:4 {ADDED_FOR} X-A: a"), format!("header t:10 {ADDED_FOR} X-M: m")]);
+        assert_eq!(headers_of(conf, "http://a:8080/m/"), [format!("header t:10 {ADDED_FOR} X-M: m"), format!("header t:4 {ADDED_FOR} X-A: a")]);
         assert_eq!(headers_of("add_header X-A a;\nlocation / { add_header_inherit off; }", "http://a:8080/"), Vec::<String>::new());
     }
 

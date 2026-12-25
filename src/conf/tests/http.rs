@@ -23,12 +23,15 @@ fn headers_inherited() {
     let c = build_text(
         "http { add_header A a; add_trailer T t; server { \
          location /m { add_header_inherit merge; add_header B b; add_trailer U u; } \
-         location /o { add_header_inherit off; add_trailer_inherit merge; } location /n { add_header B b; } } }",
+         location /o { add_header_inherit off; add_trailer_inherit merge; } location /n { add_header B b; } } \
+         server { add_header_inherit merge; add_trailer_inherit merge; add_header B b; add_trailer U u; \
+         location / { add_header C c; add_header D d; add_trailer V v; add_trailer W w; } } }",
     )
     .unwrap();
     let names = |l: &Level| (l.add_header.iter().map(|h| h.0.as_str()).collect::<Vec<_>>().join(""), l.add_trailer.iter().map(|h| h.0.as_str()).collect::<Vec<_>>().join(""));
     let [m, o, n] = [0, 1, 2].map(|i| names(&c.servers[0].locations[i].level));
-    assert_eq!((m.0.as_str(), m.1.as_str(), o.0.as_str(), o.1.as_str(), n.0.as_str(), n.1.as_str()), ("AB", "U", "", "T", "B", "T"));
+    assert_eq!((m.0.as_str(), m.1.as_str(), o.0.as_str(), o.1.as_str(), n.0.as_str(), n.1.as_str()), ("BA", "U", "", "T", "B", "T"));
+    assert_eq!(names(&c.servers[1].locations[0].level), ("CDBA".to_string(), "VWUT".to_string()));
     assert_eq!(c.servers[0].locations[0].level.add_inherit, [Inherit::Merge, Inherit::On]);
     assert_eq!(build_text("http { add_header_inherit yes; }").unwrap_err(), "invalid value \"yes\" in t.conf:1");
 }
