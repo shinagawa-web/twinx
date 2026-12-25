@@ -108,6 +108,7 @@ struct Parser<'a> {
     names: Vec<(String, usize)>,
     depth: usize,
     possessive: bool,
+    line_starts: bool,
     same: bool,
     quoted: bool,
     looks: usize,
@@ -252,7 +253,8 @@ impl Parser<'_> {
         let c = self.p[self.at];
         self.at += 1;
         Ok(Some(match c {
-            b'^' => Node::Assert(if self.flags.lines { Assert::LineStart } else { Assert::Start }),
+            b'^' if self.flags.lines => { self.line_starts = true; Node::Assert(Assert::LineStart) }
+            b'^' => Node::Assert(Assert::Start),
             b'$' => Node::Assert(if self.flags.lines { Assert::LineEnd } else { Assert::LastEnd }),
             b'.' => Node::Set(if self.flags.dotall { ANY } else { DOT }),
             b'[' => self.class()?,
@@ -830,6 +832,7 @@ pub struct Backtrack {
     same: bool,
     pub remember_after: usize,
     pub possessive: bool,
+    pub line_starts: bool,
 }
 
 pub type Spans = Vec<Option<std::ops::Range<usize>>>;
@@ -837,10 +840,10 @@ pub type Spans = Vec<Option<std::ops::Range<usize>>>;
 impl Backtrack {
     pub fn new(pattern: &str, caseless: bool) -> Result<Backtrack, Invalid> {
         let bytes = crate::vars::bytes(pattern);
-        let mut parser = Parser { p: &bytes, at: 0, flags: Flags { caseless, ..Flags::default() }, groups: 0, names: Vec::new(), depth: 0, possessive: false, same: false, quoted: false, looks: 0, keeps: 0, references: Vec::new() };
+        let mut parser = Parser { p: &bytes, at: 0, flags: Flags { caseless, ..Flags::default() }, groups: 0, names: Vec::new(), depth: 0, possessive: false, line_starts: false, same: false, quoted: false, looks: 0, keeps: 0, references: Vec::new() };
         let node = parser.alternatives(false)?;
         if parser.at < bytes.len() { return parser.err("unmatched closing parenthesis") }
-        let Parser { groups, names: named, possessive, same, references, .. } = parser;
+        let Parser { groups, names: named, possessive, line_starts, same, references, .. } = parser;
         if let Some((_, _, at)) = references.into_iter().find(|(n, name, _)| n.is_some_and(|n| n > groups) || name.as_ref().is_some_and(|name| !named.iter().any(|n| n.0 == *name))) {
             return Err(Invalid { reason: "reference to non-existent subpattern".into(), at });
         }
@@ -861,7 +864,7 @@ impl Backtrack {
         let mut names = vec![None; groups + 1];
         for (name, group) in &named { names[*group] = Some(name.as_str()) }
         let names = crate::pattern::variable_names(names.into_iter());
-        Ok(Backtrack { pattern: pattern.to_string(), ops, slots, names, from: begins(&node, same), first: (!start.1).then(|| Box::new(start.0)), marks, marked, rows, inner, same, remember_after: REMEMBER_AFTER, possessive })
+        Ok(Backtrack { pattern: pattern.to_string(), ops, slots, names, from: begins(&node, same), first: (!start.1).then(|| Box::new(start.0)), marks, marked, rows, inner, same, remember_after: REMEMBER_AFTER, possessive, line_starts })
     }
 
     pub fn as_str(&self) -> &str { &self.pattern }

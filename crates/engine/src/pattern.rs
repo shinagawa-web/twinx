@@ -20,12 +20,13 @@ pub enum BytesRegex {
 }
 
 fn choose<T>(plain: Result<T, regex::Error>, p: &str, caseless: bool, back: impl Fn(Arc<Backtrack>) -> T) -> Result<T, String> {
+    let own = ["*+", "++", "?+", "}+"].iter().any(|q| p.contains(q)) || p.contains("(?") && p.contains('^');
     let plain = match plain {
-        Ok(plain) if !["*+", "++", "?+", "}+"].iter().any(|q| p.contains(q)) => return Ok(plain),
+        Ok(plain) if !own => return Ok(plain),
         plain => plain,
     };
     match (plain, Backtrack::new(p, caseless)) {
-        (Ok(plain), Ok(b)) if !b.possessive => Ok(plain),
+        (Ok(plain), Ok(b)) if !b.possessive && !b.line_starts => Ok(plain),
         (_, Ok(b)) => Ok(back(Arc::new(b))),
         (Ok(plain), Err(_)) => Ok(plain),
         (Err(_), Err(e)) => Err(e.shown(p)),
@@ -221,8 +222,8 @@ fn class(p: &str) -> Option<(String, &str)> {
 }
 
 fn classes(p: &str, end: &str) -> Result<String, regex::Error> {
-    let (mut out, mut rest, mut spaced) = (String::new(), p, false);
-    while let Some(i) = rest.find(['\\', '[', '$', '(', '#']) {
+    let (mut out, mut rest, mut spaced, mut lines, mut outer) = (String::new(), p, false, false, Vec::new());
+    while let Some(i) = rest.find(['\\', '[', '$', '(', ')', '#']) {
         out += &rest[..i];
         let after = &rest[i + 1..];
         rest = match rest.as_bytes()[i] {
@@ -231,13 +232,28 @@ fn classes(p: &str, end: &str) -> Result<String, regex::Error> {
                 out += &class;
                 next
             }
-            b'$' => { out += end; after }
+            b'$' => { out += if lines { "$" } else { end }; after }
             b'(' => {
                 let flags = after.strip_prefix('?').unwrap_or_default();
-                spaced |= flags.chars().take_while(|c| c.is_ascii_alphabetic() || "^-".contains(*c)).any(|c| c == 'x');
+                let (flags, next) = flags.split_at(flags.find(|c: char| !c.is_ascii_alphabetic() && !"^-".contains(c)).unwrap_or(flags.len()));
+                spaced |= flags.contains('x');
+                let (on, off) = flags.split_once('-').unwrap_or((flags, ""));
+                let set = (lines || on.contains('m')) && !off.contains('m');
                 out.push('(');
-                after
+                match next.strip_prefix(')') {
+                    Some(next) => {
+                        lines = set;
+                        out += &after[..after.len() - next.len()];
+                        next
+                    }
+                    None => {
+                        outer.push(lines);
+                        if next.starts_with(':') { lines = set }
+                        after
+                    }
+                }
             }
+            b')' => { lines = outer.pop().unwrap_or_default(); out.push(')'); after }
             b'#' if spaced => return Err(regex::Error::Syntax("comment".into())),
             b'#' => { out.push('#'); after }
             _ => {
@@ -558,5 +574,34 @@ mod tests {
         for p in ["[\\v-z]", "[\\V-z]", "[+-\\v]", "[+-\\V]"] {
             assert!(bytes_regex(p, false).is_err() && BytesRegex::as_written(p).is_err(), "{p}");
         }
+    }
+
+    #[test]
+    fn a_line_starts_and_ends_at_each_newline_with_the_flag_m() {
+        let plain = [
+            "(?m)a$", "(?m:a$)", "(?im)A$", "(?mi:a$)", "(?m)$", "(?m)(a|b)$", "(?m)a$\n", "(?m)a$\nb$", "(?m)a(?-m)$", "(?m)a(?-m:$)", "(?m)(?-m:a$)|b$", "(?m:a$)|b$", "((?m)a$)|b$", "(?:(?m)a$)|b$", "a(?m)|b$", "(?i-m)a$",
+            "(?m-i)a$", "(?s-m)a$", "(?m)(?i)a$", "(?m)(?i:a)$", "(?m)[(]?a$", "(?m)\\(?a$", "(?m)[$)]?a$", "(?m)(?<n>a)$", "(?<m>a)$", "(?m)a\\$?", "(?mx) a $ ", "(?m)(a(b)?)$", "(?m:(a))$", "(?i)^a$",
+        ];
+        let own = ["(?m-m)a$", "(?m)^", "(?m)^b", "(?m:^b)", "(?m)^$", "(?m)^a$", "(?im)^B$", "(?m)a\n^", "(?m)a\n(^|b)", "(?m)(^|a)$", "(?:(?m)^)|a", "(?m)(?-m:^)^b", "(?mx) a $ # [\n", "(?m)a(?!b)$", "(?^m)a$", "(?m)(?^:a$)"];
+        let subjects = ["", "\n", "\n\n", "a", "b", "A", "a\n", "a\n\n", "a\nb", "a\nb\n", "b\na", "b\na\n", "\na", "\nb\n", "ab\nab", "a\n\nb", "(a\nb", "a$\n", "a\r\nb", "B\nc", "c\nB\nc", "a\nc", "b\nc"];
+        let steps = Steps::default();
+        for p in plain.into_iter().chain(own) {
+            for caseless in [false, true] {
+                let parsed = Backtrack::new(p, caseless).unwrap_or_else(|e| panic!("{}", e.shown(p)));
+                let re = bytes_regex(p, caseless).unwrap();
+                assert_eq!(matches!(re, BytesRegex::Plain(..)), plain.contains(&p), "{p}");
+                for s in subjects {
+                    let expected = parsed.find(s.as_bytes(), &steps).unwrap().map(|spans| spans.into_iter().map(|r| r.map_or("", |r| &s[r]).trim_end_matches('\n').as_bytes().to_vec()).collect::<Vec<_>>());
+                    let all = |re: &BytesRegex| re.captures(s.as_bytes(), &steps).unwrap().map(|c| (0..c.count()).map(|i| c.get(i).strip_suffix(b"\n").unwrap_or(c.get(i)).to_vec()).collect::<Vec<_>>());
+                    assert_eq!(all(&re), expected, "{p} {caseless} {s:?}");
+                    if !caseless && !s.ends_with('\n') { assert_eq!(all(&BytesRegex::as_written(p).unwrap()), expected, "{p} {s:?}"); }
+                }
+            }
+        }
+        let is = |p: &str, s: &[u8]| bytes_regex(p, false).unwrap().is_match(s, &Steps::default()).unwrap();
+        assert!(is("(?m)\\p{L}$", b"a\n1") && !is("(?m)\\p{L}(?-m)$", b"a\n1") && is("(?m)^\\p{L}$", b"1\na\n1") && is("(?m)a$", b"\xff\na\n\xff"));
+        assert!(!is("(?m)a\n^", b"a\n") && is("(?m)a\n^", b"a\nb") && !is("a$", b"a\nb") && is("a$", b"a\n"));
+        let written = |p: &str, s: &[u8]| BytesRegex::as_written(p).unwrap().is_match(s, &Steps::default()).unwrap();
+        assert!(written("(?m)a$", b"a\n") && !written("(?m)a\n^", b"a\n"));
     }
 }
