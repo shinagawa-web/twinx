@@ -28,7 +28,7 @@ events {
 http {
     %%TEST_GLOBALS_HTTP%%
 
-    limit_req_zone  $server_name$uri  zone=tight:1m  rate=1r/m;
+    limit_req_zone  $server_name$uri  zone=tight:1m  rate=10r/m;
     limit_req_zone  $server_name$uri  zone=loose:1m  rate=1000000r/s;
     limit_req_log_level  info;
 
