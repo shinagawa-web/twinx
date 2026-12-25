@@ -5654,7 +5654,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let tag = level as *const Level as usize;
     if let Some(e) = up.missing_points() { log_at(level, r, "emerg", &e, ""); return special(500) }
     let mut hashed = up.hashed(r.peer.get().ip(), &r.headers, |k| k.render(r, &sent));
-    let (mut last, mut waited) = (None, false);
+    let (mut last, mut waited, mut left) = (None, false, false);
     let scheme = match (level.scgi, level.uwsgi, level.grpc) {
         (true, ..) => "scgi",
         (_, true, _) => if p.ssl { "suwsgi" } else { "uwsgi" },
@@ -5738,6 +5738,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         if let (Some(t), Ok((_, Some(c)))) = (&trailers, &mut fetched) { Box::pin(t.take(&mut c.stream, Some(level.proxy_read_timeout))).await; }
         let closed = matches!(fetched, Err(NoAnswer::Closed(_)));
         let unanswered = matches!(fetched, Err(NoAnswer::Gone(_)));
+        left = unanswered;
         let stream_failed = slot.as_ref().is_some_and(|slot| slot.lock().unwrap().end == crate::h2::End::Failed);
         let failure = if stream_failed || matches!(fetched, Err(NoAnswer::Other(_))) { "invalid_header" } else { "error" };
         failed = failure;
@@ -5828,6 +5829,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let (upstream_addr, upstream_status, upstream_time, upstream_bytes, proxy_host) = (Some(addrs), Some(statuses), Some(times), Some(bytes), sent.proxy_host.take());
     let Some(mut resp) = answer else { return Response { upstream_addr, upstream_status, upstream_time, upstream_bytes, proxy_host, ..special(502) } };
     (resp.upstream_addr, resp.upstream_status, resp.upstream_time, resp.upstream_bytes, resp.proxy_host) = (upstream_addr, upstream_status, upstream_time, upstream_bytes, proxy_host);
+    if left { return resp }
     let accel = |name: &str| resp.upstream.named(name).next().filter(|_| !ignored(name)).map(str::to_string);
     if let Some(rate) = accel("x-accel-limit-rate").and_then(|v| v.parse().ok()) { r.shared.limit_rate.set(rate); }
     if let Some(to) = accel("x-accel-redirect") { return accel_redirect(resp, to) }
