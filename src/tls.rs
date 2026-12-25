@@ -11,7 +11,7 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer, ServerName, UnixTime};
-use x509_parser::asn1_rs::{Any, BitString};
+use x509_parser::asn1_rs::{Any, BitString, Tag};
 use x509_parser::prelude::{ASN1Time, AlgorithmIdentifier, CertificateRevocationList, FromDer, GeneralName, ParsedExtension, SubjectPublicKeyInfo, X509Certificate, X509Extension, X509Version};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{ClientConfig, DigitallySignedStruct, DistinguishedName, ServerConfig, SignatureScheme};
@@ -1051,11 +1051,26 @@ fn escape_2253(value: &str) -> String {
     }).collect()
 }
 
+fn string_value(value: &Any, legacy: bool) -> String {
+    let width = match value.tag() {
+        Tag::NumericString | Tag::PrintableString | Tag::T61String | Tag::Ia5String => 1,
+        Tag::BmpString => 2,
+        Tag::UniversalString => 4,
+        _ => return String::new(),
+    };
+    if legacy { return value.data.iter().map(|&c| if matches!(c, b' '..=b'~') { (c as char).to_string() } else { format!("\\x{c:02X}") }).collect() }
+    let char = |unit: &[u8]| char::from_u32(unit.iter().fold(0, |n, &b| n << 8 | u32::from(b)));
+    escape_2253(&value.data.chunks_exact(width).filter_map(char).collect::<String>())
+}
+
 fn name(name: &x509_parser::x509::X509Name, legacy: bool) -> String {
     let attr = |a: &x509_parser::x509::AttributeTypeAndValue| {
         let oid = a.attr_type().to_id_string();
-        let value = a.as_str().unwrap_or_default();
-        format!("{}={}", ATTRIBUTES.iter().find(|t| t.0 == oid).map_or(oid.as_str(), |t| t.1), if legacy { value.to_string() } else { escape_2253(value) })
+        let value = match a.as_str() {
+            Ok(text) => if legacy { text.to_string() } else { escape_2253(text) },
+            Err(_) => string_value(a.attr_value(), legacy),
+        };
+        format!("{}={value}", ATTRIBUTES.iter().find(|t| t.0 == oid).map_or(oid.as_str(), |t| t.1))
     };
     if legacy { return name.iter_attributes().map(|a| format!("/{}", attr(a))).collect() }
     let attrs: Vec<(usize, String)> = name.iter_rdn().enumerate().flat_map(|(i, rdn)| rdn.iter().map(move |a| (i, attr(a)))).collect();
