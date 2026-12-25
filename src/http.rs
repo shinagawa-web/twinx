@@ -901,7 +901,8 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
             let empty = buf.iter().take_while(|&&c| c == b'\r' || c == b'\n').count();
             buf.drain(..empty);
             if empty > 0 { scan = Scan::default() }
-            let end = noted_end(&buf, &mut ends);
+            let preface = requests == 1 && ssl.is_none() && !to_https && !buf.is_empty() && buf.len() < crate::h2::PREFACE.len() && crate::h2::PREFACE.starts_with(&buf) && http2(config, listen, default) && !matches!(stream, Stream::Pipe(_));
+            let end = if preface { None } else { noted_end(&buf, &mut ends) };
             let max = match (overflow(&buf[..end.unwrap_or(buf.len())], default.level.header_buffer, &mut scan, buffers), end) {
                 (Err((status, at)), _) => break (at, Some(status), 0),
                 (Ok(limit), Some(end)) => break (end, None, u32::try_from(limit.saturating_sub(end)).unwrap_or(u32::MAX)),
@@ -946,20 +947,17 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
                 got
             };
             if got == 0 {
-                if !buf.is_empty() && head_by.is_some_and(|d| Instant::now() >= d) {
+                if !buf.is_empty() && !preface && head_by.is_some_and(|d| Instant::now() >= d) {
                     timed_out = Some(buf.contains(&b'\n'));
                     break (buf.len(), Some(408), 0);
                 }
-                if buf.is_empty() && head_by.is_some_and(|d| Instant::now() >= d) {
+                if (buf.is_empty() || preface) && head_by.is_some_and(|d| Instant::now() >= d) {
                     log_connection(&default.level.error_log, "info", "client timed out (110: Connection timed out) while waiting for request", peer, listen);
                 }
                 return;
             }
             if first { started = crate::clock::Stamp::now(); }
         };
-        if requests == 1 && ssl.is_none() && !to_https && http2(config, listen, default) && buf.starts_with(b"PRI * HTTP/2.0\r\n") && !matches!(stream, Stream::Pipe(_)) {
-            while buf.len() < crate::h2::PREFACE.len() && crate::h2::PREFACE.starts_with(&buf) && stream.read_buf(&mut buf).await.unwrap_or(0) > 0 {}
-        }
         if requests == 1 && ssl.is_none() && !to_https && http2(config, listen, default) && buf.starts_with(crate::h2::PREFACE) && !matches!(stream, Stream::Pipe(_)) {
             return Box::pin(crate::h2::serve(config.clone(), stream, buf, (listen, local, peer, None), fresh.take())).await;
         }
