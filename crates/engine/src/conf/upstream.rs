@@ -239,7 +239,7 @@ mod tests {
     fn a_unix_server_keeps_its_whole_path() {
         let args = |line: &str| line.split(' ').map(String::from).collect::<Vec<_>>();
         let http = |line: &str| http_peer(&Literals, &args(line), false).map(|(_, p)| (p[0].addr.clone(), p[0].name.to_string()));
-        let stream = |line: &str| stream::stream_peer(&Literals, &args(line)).map(|r| r.map(|(p, _)| (p.addr, p.name)));
+        let stream = |line: &str| stream::stream_peer(&Literals, &args(line)).map(|r| r.map(|(p, _)| (p[0].addr.clone(), p[0].name.clone())));
         for (line, path) in [
             ("unix:/run/app:1.sock", "/run/app:1.sock"),
             ("unix:/run/app:/uri", "/run/app:/uri"),

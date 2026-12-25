@@ -174,7 +174,7 @@ pub fn stream_reads(d: &Directive, ctx: u16) -> bool {
     directives().any(|s| s.0 == d.name && s.1 & ctx != 0 && s.1 & (STREAM | SSRV) != 0)
 }
 
-pub fn stream_peer(host: &dyn Host, args: &[String]) -> Result<Result<(crate::stream_upstream::Peer<Socket>, Resolving), String>, String> {
+pub fn stream_peer(host: &dyn Host, args: &[String]) -> Result<Result<(Vec<crate::stream_upstream::Peer<Socket>>, Resolving), String>, String> {
     let mut peer = crate::stream_upstream::Peer { name: args[0].clone(), addr: SocketAddr::from(([0, 0, 0, 0], 0)).into(), weight: 1, down: false, backup: false, max_fails: 1, fail_timeout: Duration::from_secs(10), max_conns: 0 };
     let (mut resolve, mut service) = (false, None);
     for a in &args[1..] {
@@ -202,28 +202,31 @@ pub fn stream_peer(host: &dyn Host, args: &[String]) -> Result<Result<(crate::st
         if host.parse::<SocketAddr>().is_ok() || !host.starts_with('[') && host.matches(':').count() == 1 { return Err(format!("service upstream \"{host}\" may not have port")) }
         if host.trim_start_matches('[').trim_end_matches(']').parse::<core::net::IpAddr>().is_ok() { return Err(format!("service upstream \"{host}\" requires domain name")) }
         let name = if service.starts_with('_') { format!("{service}.{host}") } else { format!("_{service}._tcp.{host}") };
-        return Ok(Ok((peer, Some((host.clone(), 0, Some(name))))))
+        return Ok(Ok((vec![peer], Some((host.clone(), 0, Some(name))))))
     }
     if let Some(e) = url_error(&args[0], false, false) { return Err(format!("{e} in upstream \"{}\"", args[0])) }
     if resolve && args[0].parse::<SocketAddr>().is_err() && unix_path(&args[0]).is_none() {
         let (host, port) = args[0].rsplit_once(':').filter(|(h, _)| !h.is_empty()).ok_or_else(|| format!("no port in upstream \"{}\"", args[0]))?;
         let port = port.parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(|| format!("invalid port in upstream \"{}\"", args[0]))?;
-        return Ok(Ok((peer, Some((host.to_string(), port, None)))))
+        return Ok(Ok((vec![peer], Some((host.to_string(), port, None)))))
     }
-    match stream_upstream(host, &args[0]) {
-        Ok(addr) => peer.addr = addr,
-        Err(m) if m.contains("not implemented") => return Err(format!("no port in upstream \"{}\"", args[0])),
-        Err(m) => return Err(m),
+    match stream_upstream_addrs(host, &args[0]) {
+        Ok(addrs) => Ok(Ok((addrs.into_iter().map(|addr| crate::stream_upstream::Peer { addr, ..peer.clone() }).collect(), None))),
+        Err(m) if m.contains("not implemented") => Err(format!("no port in upstream \"{}\"", args[0])),
+        Err(m) => Err(m),
     }
-    Ok(Ok((peer, None)))
 }
 
 pub fn stream_upstream(host: &dyn Host, arg: &str) -> Result<Socket, String> {
-    if let Some(socket) = Socket::unix(arg).filter(|_| !arg.contains('$')) { return Ok(socket) }
+    stream_upstream_addrs(host, arg).map(|mut a| a.swap_remove(0))
+}
+
+fn stream_upstream_addrs(host: &dyn Host, arg: &str) -> Result<Vec<Socket>, String> {
+    if let Some(socket) = Socket::unix(arg).filter(|_| !arg.contains('$')) { return Ok(vec![socket]) }
     if arg.contains('$') || unix_path(arg).is_some() { return Err(format!("\"proxy_pass\" to \"{arg}\" is not implemented by twinx")) }
     let port = arg.rsplit_once(':').filter(|(host, _)| !host.is_empty() && (!host.starts_with('[') || host.ends_with(']'))).map(|p| p.1);
     match port {
-        Some(p) if p.parse::<u16>().is_ok_and(|p| p > 0) => socket_addrs(host, arg).ok().and_then(|a| a.into_iter().next()).map(Socket::from).ok_or_else(|| format!("host not found in upstream \"{arg}\"")),
+        Some(p) if p.parse::<u16>().is_ok_and(|p| p > 0) => socket_addrs(host, arg).ok().filter(|a| !a.is_empty()).map(|a| a.into_iter().map(Socket::from).collect()).ok_or_else(|| format!("host not found in upstream \"{arg}\"")),
         Some(_) => Err(format!("invalid port in upstream \"{arg}\"")),
         None => Err(format!("\"proxy_pass\" to the upstream \"{arg}\" is not implemented by twinx")),
     }
@@ -633,11 +636,11 @@ pub fn stream_upstream_block(host: &dyn Host, d: &Directive, names: &[String], z
         }
         check_directive(e, SUPS)?;
         match stream_peer(host, &e.args) {
-            Ok(Ok((p, None))) => {
+            Ok(Ok((mut peers, None))) => {
                 if let Some(name) = not_looked_up(host, &e.args[0]) { notes.note(&e.at, unchecked_host(name, &e.name)) }
-                upstream.peers.push(p)
+                upstream.peers.append(&mut peers)
             }
-            Ok(Ok((peer, Some((name, port, service))))) => upstream.resolving.push((crate::stream_upstream::Resolving { peer, host: name, port, service }, e.at.clone())),
+            Ok(Ok((mut peers, Some((name, port, service))))) => upstream.resolving.push((crate::stream_upstream::Resolving { peer: peers.swap_remove(0), host: name, port, service }, e.at.clone())),
             Ok(Err(m)) => stream_unimplemented(notes, &e.at, m)?,
             Err(m) => return Err(format!("{m} in {}", e.at)),
         }
