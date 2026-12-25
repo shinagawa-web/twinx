@@ -1964,7 +1964,7 @@ struct Store { file: Option<Box<StoreFile>>, zone: Option<Arc<crate::cache::Zone
 type Logged = (Vec<(Arc<crate::log::Log>, usize)>, u64, String);
 
 #[derive(Debug, Default)]
-struct Kept { body: Option<Body>, data: Vec<u8>, file: Option<Spooled>, seen: usize, failed: bool, ended: bool, trailers: bool }
+struct Kept { body: Option<Body>, data: Vec<u8>, file: Option<Spooled>, seen: usize, failed: bool, ended: bool, trailers: Option<usize> }
 
 #[derive(Debug)]
 struct Spooled(std::fs::File, Option<PathBuf>);
@@ -2083,7 +2083,7 @@ async fn finish_with(resp: &mut Response, (level, r): (&Level, &Request), (keep,
     let (read, ended, why);
     let (keep, max) = if rest.store.is_some() { (true, usize::MAX) } else { (keep, max) };
     let framed = rest.framed();
-    (resp.body, read, ended, resp.cut, why) = read_body(&mut rest.conn.as_mut().unwrap().stream, &rest.answer[rest.end..], (framed, (rest.chunked, level.proxy_pass_trailers), keep, max), rest.rate, rest.wait, rest.slot.as_ref()).await;
+    (resp.body, read, ended, resp.cut, why) = read_body(&mut rest.conn.as_mut().unwrap().stream, &rest.answer[rest.end..], (framed, (rest.chunked, kept_trailers(level)), keep, max), rest.rate, rest.wait, rest.slot.as_ref()).await;
     if let Some(cut) = &mut resp.cut { cut.length = rest.length; }
     if let Some(t) = rest.trailers.as_ref().filter(|_| resp.cut.is_none()) {
         let any = t.take(&mut rest.conn.as_mut().unwrap().stream, Some(rest.wait.unwrap_or_default())).await;
@@ -5053,7 +5053,7 @@ impl Drop for Late {
     }
 }
 
-struct Incoming<'a> { rest: &'a mut Option<Box<Rest>>, read: &'a mut usize, resp: &'a mut Response, buffers: Buffers, spool: Spool<'a>, of: (&'a Level, &'a Request), buf: Vec<u8>, intake: Intake, came: bool, ended: bool, failed: bool, malformed: bool, unbuffered: bool, why: String, late: Late }
+struct Incoming<'a> { rest: &'a mut Option<Box<Rest>>, read: &'a mut usize, resp: &'a mut Response, buffers: Buffers, spool: Spool<'a>, of: (&'a Level, &'a Request), buf: Vec<u8>, intake: Intake, came: bool, ended: bool, failed: bool, malformed: bool, unbuffered: bool, waited: bool, why: String, late: Late }
 
 impl Incoming<'_> {
     async fn next(&mut self, waits: bool) -> bool {
@@ -5064,7 +5064,10 @@ impl Incoming<'_> {
         if self.buf.capacity() == 0 { self.buf = body_buffer(); }
         let got = if waits || self.intake.rate > 0 {
             let piece = read_piece(&mut from.conn.as_mut().unwrap().stream, &mut self.buf, part, (&mut self.intake, *self.read), from.wait, from.slot.as_ref());
-            if waits { piece.await } else { match at_once(piece).await { Some(got) => got, None => return false } }
+            if waits {
+                let (mut piece, waited) = (std::pin::pin!(piece), &mut self.waited);
+                std::future::poll_fn(|cx| { let got = piece.as_mut().poll(cx); *waited |= got.is_pending(); got }).await
+            } else { match at_once(piece).await { Some(got) => got, None => return false } }
         } else {
             match at_once(read_more(&mut from.conn.as_mut().unwrap().stream, &mut self.buf, part)).await { Some(got) => got, None => return false }
         };
@@ -5130,7 +5133,12 @@ impl Incoming<'_> {
             _ => ("error", self.why.as_str()),
         };
         let with_head = self.unbuffered && *self.read == from.answer.len() - from.end && (self.malformed && self.why.is_empty() || severity == "warn");
-        log_at(self.of.0, self.of.1, severity, &format!("{msg} while {}", if with_head { READING_HEAD } else { "reading upstream" }), &from.url());
+        let action = match with_head {
+            true => READING_HEAD,
+            false if self.unbuffered && !self.waited && self.buffers.big_trailers() => "sending to client",
+            false => "reading upstream",
+        };
+        log_at(self.of.0, self.of.1, severity, &format!("{msg} while {action}"), &from.url());
     }
 
     async fn ahead(&mut self) -> Result<(), Option<bool>> {
@@ -5187,7 +5195,7 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
     let Some(from) = rest.as_mut() else { return Some(true) };
     let (level, time) = (of.0, send_timeout(of.0));
     let (mut size, mut tail, mut lent, mut ending) = (Vec::new(), Vec::new(), Vec::new(), Some(ending));
-    let body = Body::new(from.framed().map(|n| n as u64), from.chunked).keep_trailers(level.proxy_pass_trailers);
+    let body = Body::new(from.framed().map(|n| n as u64), from.chunked).keep_trailers(kept_trailers(level));
     let whole_at = from.whole().filter(|_| from.slot.is_some());
     let mut buffers = Buffers::new(body, from.slot.is_some(), from.sizes.ok(), from.end, body_buffer());
     if let Some(((start, _), length)) = from.part.zip(from.length) { buffers.only(start, length); }
@@ -5204,7 +5212,7 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
         _ => Spool::new((&level.proxy_temp_path, &level.proxy_temp_levels), level.proxy_max_temp_file_size, level.proxy_temp_file_write_size.unwrap_or(2 * level.proxy_buffer_size.max(level.proxy_buffers.1))),
     };
     let intake = Intake::new(rate, *read);
-    let mut incoming = Incoming { rest, read, resp, buffers, spool, of, buf: Vec::new(), intake, came, ended: false, failed: false, malformed: false, unbuffered, why: String::new(), late: Late(None) };
+    let mut incoming = Incoming { rest, read, resp, buffers, spool, of, buf: Vec::new(), intake, came, ended: false, failed: false, malformed: false, unbuffered, waited: !came, why: String::new(), late: Late(None) };
     incoming.stand();
     let postponed = !matches!(stream, Stream::Pipe(_)) && (head.len() as u64) < level.postpone_output && (!unbuffered || came);
     while incoming.rest.is_some() {
@@ -6746,12 +6754,12 @@ async fn kept_answer(mut resp: Response, (level, r, prefix): (&Level, &Request, 
             }
             Ok(t) => t,
         };
-        let store = Store { file: None, zone: Some(zone.clone()), keys: (main, key, md5), head: (resp.status, kept.0, kept.1.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect()), told: (length, line, resp.upstream.clone()), times: (valid.0, valid.1, crate::cache::stale_if_error(&resp.upstream, &level.proxy_ignore_headers)), vary: vary.filter(|names| !names.is_empty()).map_or_else(Default::default, |names| (names, r.headers.to_vec())), raw: Kept { trailers: level.proxy_pass_trailers, ..Kept::default() }, lock, refreshed: None, temp, filling: None, log: (level.error_log.clone(), r.shared.number, About(r, "", None).to_string()) };
+        let store = Store { file: None, zone: Some(zone.clone()), keys: (main, key, md5), head: (resp.status, kept.0, kept.1.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect()), told: (length, line, resp.upstream.clone()), times: (valid.0, valid.1, crate::cache::stale_if_error(&resp.upstream, &level.proxy_ignore_headers)), vary: vary.filter(|names| !names.is_empty()).map_or_else(Default::default, |names| (names, r.headers.to_vec())), raw: Kept { trailers: kept_trailers(level), ..Kept::default() }, lock, refreshed: None, temp, filling: None, log: (level.error_log.clone(), r.shared.number, About(r, "", None).to_string()) };
         if unsatisfiable {} else if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put_body(&resp.body); }
     } else if let Some(to) = level.proxy_store.as_ref().filter(|_| cache.is_none() && r.method == "GET" && resp.status == 200 && !resp.unbuffered && !resp.generated) {
         let path = to.as_ref().map_or_else(|| file_path(level, r, prefix), |t| os_path(&t.render(r, &Sent::default())));
         let mtime = resp.upstream.iter().find(|h| h.0.eq_ignore_ascii_case("last-modified")).and_then(|h| expires::http_time(&h.1));
-        let store = Store { log: (level.error_log.clone(), r.shared.number, About(r, "", None).to_string()), raw: Kept { trailers: level.proxy_pass_trailers, ..Kept::default() }, ..Store::file(StoreFile { path, temp: (level.proxy_temp_path.clone(), level.proxy_temp_levels.clone()), access: level.proxy_store_access, mtime }) };
+        let store = Store { log: (level.error_log.clone(), r.shared.number, About(r, "", None).to_string()), raw: Kept { trailers: kept_trailers(level), ..Kept::default() }, ..Store::file(StoreFile { path, temp: (level.proxy_temp_path.clone(), level.proxy_temp_levels.clone()), access: level.proxy_store_access, mtime }) };
         if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put_body(&resp.body); }
     }
     if r.shared.updater { finish_discarding(&mut resp, (level, r)).await; }
@@ -7313,7 +7321,11 @@ fn upstream_header(line: &str) -> Option<(&str, &str)> {
     Some((name, value))
 }
 
-async fn read_body(s: &mut Stream, after: &[u8], (length, (chunked, trailers), keep, max): (Option<usize>, (bool, bool), bool, usize), rate: u64, wait: Option<Duration>, slot: Option<&crate::h2::Slot>) -> (Vec<u8>, usize, bool, Option<Box<Cut>>, String) {
+fn kept_trailers(level: &Level) -> Option<usize> {
+    level.proxy_pass_trailers.then_some(level.proxy_buffer_size)
+}
+
+async fn read_body(s: &mut Stream, after: &[u8], (length, (chunked, trailers), keep, max): (Option<usize>, (bool, Option<usize>), bool, usize), rate: u64, wait: Option<Duration>, slot: Option<&crate::h2::Slot>) -> (Vec<u8>, usize, bool, Option<Box<Cut>>, String) {
     let (mut intake, mut chunk, mut failed, mut malformed, mut why) = (Intake::new(rate, after.len()), Vec::new(), false, false, PREMATURE.to_string());
     let (mut body, mut data, mut read, mut got) = (Body::new(length.filter(|_| slot.is_none()).map(|n| n as u64), chunked).keep_trailers(trailers), Vec::new(), after.len(), false);
     let (mut came, mut over) = (body.take(after, &mut data), false);
@@ -8246,7 +8258,7 @@ pub(crate) mod tests {
             });
             let mut s = Stream::Pipe(theirs.into());
             let length = (!chunked).then_some(total);
-            let got = read_body(&mut s, b"", (length, (chunked, false), keep, usize::MAX), 0, None, None).await;
+            let got = read_body(&mut s, b"", (length, (chunked, None), keep, usize::MAX), 0, None, None).await;
             drop(writer.await.unwrap());
             (got.0.len(), got.0.capacity(), got.2, got.3.is_none())
         });
@@ -8641,7 +8653,7 @@ pub(crate) mod tests {
                     }
                 });
                 let mut s = Stream::Pipe(theirs.into());
-                let got = read_body(&mut s, b"", ((!chunked).then_some(300_000), (chunked, false), true, 4096), 0, None, None).await;
+                let got = read_body(&mut s, b"", ((!chunked).then_some(300_000), (chunked, None), true, 4096), 0, None, None).await;
                 drop(s);
                 writer.await.unwrap();
                 (got.0.len(), got.2, got.3.is_some())

@@ -16,8 +16,6 @@ pub struct Body { state: State, left: u64, followed: bool, fields: Option<Box<Fi
 
 const MAX: u64 = i64::MAX as u64;
 
-const KEPT: usize = 64 << 10;
-
 impl Body {
     pub fn new(length: Option<u64>, chunked: bool) -> Body {
         let state = match length {
@@ -29,8 +27,8 @@ impl Body {
         Body { state, left: length.filter(|_| !chunked).unwrap_or(0), followed: false, fields: None }
     }
 
-    pub fn keep_trailers(self, keep: bool) -> Body {
-        Body { fields: keep.then(Box::default), ..self }
+    pub fn keep_trailers(self, most: Option<usize>) -> Body {
+        Body { fields: most.map(|most| Box::new(Fields { most, ..Fields::default() })), ..self }
     }
 
     pub fn trailers(&self) -> Vec<(String, String)> {
@@ -42,8 +40,13 @@ impl Body {
     pub fn malformed(&self) -> String {
         match self.fields.as_ref().and_then(|f| f.wrong) {
             Some((start, end, c)) => format!("upstream sent invalid trailer: \"{}\\x{c:02x}...\"", crate::vars::text(&self.fields.as_ref().unwrap().kept[start..end])),
+            None if self.big_trailers() => "upstream sent too big trailers".to_string(),
             None => "upstream sent invalid chunked response".to_string(),
         }
+    }
+
+    fn big_trailers(&self) -> bool {
+        self.state == State::Malformed && self.fields.as_ref().is_some_and(|f| f.wrong.is_none() && !f.kept.is_empty())
     }
 
     pub fn take(&mut self, piece: &[u8], data: &mut Vec<u8>) -> Came {
@@ -132,13 +135,13 @@ impl Body {
 enum Field { #[default] Start, Name, Before, Value, After, Ignored, Lf, LastLf }
 
 #[derive(Debug, Default)]
-struct Fields { state: Field, kept: Vec<u8>, start: usize, end: usize, wrong: Option<(usize, usize, u8)> }
+struct Fields { state: Field, most: usize, kept: Vec<u8>, start: usize, end: usize, wrong: Option<(usize, usize, u8)> }
 
 impl Fields {
     fn take(&mut self, c: u8) -> State {
         use Field::*;
         let at = self.kept.len();
-        if at < KEPT { self.kept.push(c); }
+        self.kept.push(c);
         if self.state == Start { self.start = at; }
         let ends = match self.state { Start | Name | Before | Value => matches!(c, b'\r' | b'\n'), _ => false };
         if ends || self.state == Value && c == b' ' { self.end = at; }
@@ -151,20 +154,20 @@ impl Fields {
             (Name, b'/') if self.kept[self.start..at] == *b"HTTP" => Ignored,
             (Start, b':') | (Start | Name, ..=b' ' | 0x7f) | (Before | Value | After, 0) => {
                 self.end = at;
-                return self.refuse(c);
+                return self.refuse();
             }
-            (Lf | LastLf, _) => return self.refuse(c),
+            (Lf | LastLf, _) => return self.refuse(),
             (Start | Name, _) => Name,
             (Before, b' ') => Before,
             (Value | After, b' ') => After,
             (Before | Value | After, _) => Value,
             (Ignored, _) => Ignored,
         };
-        State::Fields
+        if self.kept.len() >= self.most { State::Malformed } else { State::Fields }
     }
 
-    fn refuse(&mut self, c: u8) -> State {
-        self.wrong = Some((self.start, self.end, self.kept.get(self.end).copied().unwrap_or(c)));
+    fn refuse(&mut self) -> State {
+        self.wrong = Some((self.start, self.end, self.kept[self.end]));
         State::Malformed
     }
 }
@@ -229,7 +232,11 @@ impl Buffers {
     }
 
     pub fn bad_trailer(&self) -> bool {
-        self.body.fields.as_ref().is_some_and(|f| f.wrong.is_some())
+        self.big_trailers() || self.body.fields.as_ref().is_some_and(|f| f.wrong.is_some())
+    }
+
+    pub fn big_trailers(&self) -> bool {
+        self.body.big_trailers()
     }
 
     pub fn cut(&self, failed: bool) -> bool {
@@ -719,7 +726,7 @@ mod tests {
 
     #[test]
     fn trailers_are_kept() {
-        let mut body = Body::new(None, true).keep_trailers(true);
+        let mut body = Body::new(None, true).keep_trailers(Some(4096));
         assert_eq!(body.take(b"2\r\nab\r\n0\r\nX-A: b \r\nX-B:c", &mut Vec::new()), MORE);
         assert_eq!(body.trailers(), Vec::new());
         assert_eq!(body.take(b"\r\nbad\r\n\r\n", &mut Vec::new()), WHOLE);
@@ -727,9 +734,13 @@ mod tests {
         let mut body = Body::new(None, true);
         body.take(b"0\r\nX-A: b\r\n\r\n", &mut Vec::new());
         assert_eq!(body.trailers(), Vec::new());
-        let mut body = Body::new(None, true).keep_trailers(true);
-        body.take(&[b"0\r\nX-A: ".as_slice(), &vec![b'a'; KEPT * 2], b"\r\n\r\n"].concat(), &mut Vec::new());
-        assert_eq!(body.trailers()[0].1.len(), KEPT - "X-A: ".len());
+        let mut body = Body::new(None, true).keep_trailers(Some(4096));
+        let sized = |size: usize| [b"0\r\nX-A: ".as_slice(), &vec![b'a'; size - 9], b"\r\n\r\n"].concat();
+        assert_eq!(body.take(&sized(4096), &mut Vec::new()), WHOLE);
+        assert_eq!(body.trailers()[0].1.len(), 4096 - 9);
+        let mut body = Body::new(None, true).keep_trailers(Some(4096));
+        assert_eq!(body.take(&sized(4097), &mut Vec::new()), Came::Malformed);
+        assert_eq!((body.malformed(), body.trailers()), ("upstream sent too big trailers".to_string(), Vec::new()));
     }
 
     #[test]
@@ -738,19 +749,19 @@ mod tests {
             ("X A: v", r"X\x20"), (" X: v", r"\x20"), ("X\x01A: v", r"X\x01"), ("X\x7fA: v", r"X\x7f"), ("X\0A: v", r"X\x00"), (": v", r"\x3a"),
             ("X-A:\0", r"X-A:\x00"), ("X-A: v\0", r"X-A: v\x00"), ("X-A: v \0", r"X-A: v \x00"), ("X-A: v\rw", r"X-A: v\x0d"), ("X-A: v  \rw", r"X-A: v\x20"), ("X-A\rw", r"X-A\x0d"), ("\rw", r"\x0d"),
         ] {
-            let mut body = Body::new(None, true).keep_trailers(true);
+            let mut body = Body::new(None, true).keep_trailers(Some(4096));
             let sent = format!("0\r\nX-B: w\r\n{sent}\r\n\r\n");
             assert_eq!(sent.bytes().map(|c| body.take(&[c], &mut Vec::new())).last(), Some(Came::Malformed), "{sent:?}");
             assert_eq!((body.malformed(), body.trailers()), (format!("upstream sent invalid trailer: \"{wrong}...\""), Vec::new()));
         }
-        let mut body = Body::new(None, true).keep_trailers(true);
+        let mut body = Body::new(None, true).keep_trailers(Some(4096));
         assert_eq!(body.take(b"0\r\nHTTP/1.1 200: OK\r\nX-A: \tv\x01 w \r\r\nHTTP: a\nX-B:\n\n", &mut Vec::new()), WHOLE);
         assert_eq!(body.trailers(), [("X-A", "\tv\x01 w"), ("HTTP", "a"), ("X-B", "")].map(|(n, v)| (n.to_string(), v.to_string())));
-        let mut body = Body::new(None, true).keep_trailers(true);
+        let mut body = Body::new(None, true).keep_trailers(Some(4096));
         assert_eq!(body.take(b"zz", &mut Vec::new()), Came::Malformed);
         assert_eq!(body.malformed(), "upstream sent invalid chunked response");
-        let mut body = Body::new(None, true).keep_trailers(true);
-        body.take(&[b"0\r\nX-A: ".as_slice(), &vec![b'a'; KEPT * 2], b"\0"].concat(), &mut Vec::new());
+        let mut body = Body::new(None, true).keep_trailers(Some(4096));
+        body.take(&[b"0\r\nX-A: ".as_slice(), &vec![b'a'; 4096 - 6], b"\0"].concat(), &mut Vec::new());
         assert!(body.malformed().ends_with(r#"a\x00...""#));
     }
 }
