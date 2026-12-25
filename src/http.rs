@@ -1498,6 +1498,17 @@ fn header<'a>(r: &'a Request, name: &str) -> Option<&'a str> {
     r.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
 }
 
+#[derive(Debug)]
+enum Goal {
+    Named,
+    Uri(String),
+}
+
+fn goal(target: String) -> Option<Box<(String, Goal)>> {
+    let to = if target.starts_with('@') { Goal::Named } else { Goal::Uri(target.split('?').next().unwrap_or_default().to_string()) };
+    Some(Box::new((target, to)))
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Response {
     status: u16,
@@ -1513,7 +1524,7 @@ pub(crate) struct Response {
     tunnel: Option<Box<(Stream, String, Instant)>>,
     generated: bool,
     upstream: crate::vars::Lines,
-    internal: Option<Box<(String, Option<String>)>>,
+    internal: Option<Box<(String, Goal)>>,
     upstream_addr: Option<String>,
     upstream_status: Option<String>,
     upstream_time: Option<Vec<[Option<u128>; 3]>>,
@@ -2271,9 +2282,8 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
     if let Some(resp) = ended(&to, level, stop) { return (resp, level, owned(to)); }
     if s.changed {
         let mut to = to.into_owned();
-        let to_named = to.target.starts_with('@');
-        let internal = Some(Box::new((std::mem::take(&mut to.target), Some(std::mem::take(&mut to.uri)))));
-        return (Box::new(Response { internal, rewritten: true, ..Response::default() }), level, (!to_named).then_some(to));
+        let internal = Some(Box::new((std::mem::take(&mut to.target), Goal::Uri(std::mem::take(&mut to.uri)))));
+        return (Box::new(Response { internal, rewritten: true, ..Response::default() }), level, Some(to));
     }
     if !level.unguarded {
         realip(level, &to);
@@ -3847,7 +3857,7 @@ async fn try_files(tf: &TryFiles, level: &Level, r: &Request, prefix: &str, clie
     }
     match &tf.fallback {
         Fallback::Status(code) => special(*code),
-        Fallback::Uri(uri) => Response { internal: Some(Box::new((try_files_name(uri, level, r), None))), ..Response::default() },
+        Fallback::Uri(uri) => Response { internal: goal(try_files_name(uri, level, r)), ..Response::default() },
     }
 }
 
@@ -4982,20 +4992,22 @@ async fn answer<'a, 'r>(server: &'a Server, r: &'r Request, parsed: Result<(), u
     if let Some(moved) = moved { to = Cow::Owned(moved); }
     let mut redirects = 0;
     while let Some(internal) = resp.internal.take() {
-        let (target, uri) = *internal;
+        let (target, goal) = *internal;
         redirects += 1;
         to.set_internal();
         let proxied = resp.proxied;
         if resp.upstream_addr.is_some() { pass_states(&mut resp, to.to_mut()); }
         if proxied { to.to_mut().upstream = std::mem::take(&mut resp.upstream); }
         let kept = (proxied || !resp.headers.is_empty() || resp.ctype.is_some()).then(|| (std::mem::take(&mut resp.headers), resp.ctype.take()));
-        let named = server.locations.iter().find(|l| matches!(l.kind, Match::Named) && l.path == target);
+        let to_named = matches!(goal, Goal::Named);
+        let named = server.locations.iter().find(|l| to_named && matches!(l.kind, Match::Named) && l.path == target);
         let rewritten = std::mem::take(&mut resp.rewritten);
-        let unnamed = named.is_none() && target.starts_with('@');
+        let unnamed = named.is_none() && to_named;
         let found = if let Some(l) = named { Ok((l.path.as_str(), &l.level, false)) } else {
             let next = to.to_mut();
             if resp.as_get && next.method != "HEAD" { next.method = "GET".to_string(); }
-            next.redirect(uri.unwrap_or_else(|| target.split('?').next().unwrap_or_default().to_string()), target);
+            let uri = match goal { Goal::Uri(uri) => uri, Goal::Named => target.split('?').next().unwrap_or_default().to_string() };
+            next.redirect(uri, target);
             let found = located(server, &to, &to.uri);
             if rewritten || redirects > 10 { Ok(found) } else { server_rewrite(server, &mut to, found) }
         };
@@ -5345,7 +5357,12 @@ fn random_index(level: &Level, r: &Request, dir: &std::path::Path) -> Option<Res
     let mut random = [0u8; 4];
     let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random);
     let name = names[u32::from_le_bytes(random) as usize % names.len()].as_encoded_bytes();
-    Some(Response { internal: Some(Box::new((format!("{}{}{}", r.uri, crate::vars::as_text(name), args(r)), None))), ..Response::default() })
+    Some(Response { internal: beneath(r, &crate::vars::as_text(name)), ..Response::default() })
+}
+
+fn beneath(r: &Request, name: &str) -> Option<Box<(String, Goal)>> {
+    let uri = format!("{}{name}", r.uri);
+    Some(Box::new((format!("{uri}{}", args(r)), Goal::Uri(uri))))
 }
 
 fn mp4(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
@@ -5434,10 +5451,10 @@ fn index(level: &Level, r: &Request, dir: &std::path::Path) -> Response {
     use std::io::ErrorKind::{InvalidFilename, NotADirectory, NotFound, PermissionDenied};
     let mut dir_tested = false;
     for name in level.index.iter().map(|t| t.render(r, &Sent::default())) {
-        if name.starts_with('/') { return Response { internal: Some(Box::new((format!("{name}{}", args(r)), None))), ..Response::default() }; }
+        if name.starts_with('/') { return Response { internal: goal(format!("{name}{}", args(r))), ..Response::default() }; }
         let file = dir.join(os_path(&name));
         let err = match tested(level, r, &file) {
-            Ok(_) => return Response { internal: Some(Box::new((format!("{}{name}{}", r.uri, args(r)), None))), ..Response::default() },
+            Ok(_) => return Response { internal: beneath(r, &name), ..Response::default() },
             Err(e) => e,
         };
         if matches!(err.kind(), NotADirectory | InvalidFilename | PermissionDenied) { return index_error(level, r, &file, &err); }
@@ -6186,7 +6203,7 @@ fn accel_redirect(mut resp: Response, to: String) -> Response {
     let named = to.starts_with('@');
     let Some((uri, args)) = (if named { Some((to, None)) } else { unsafe_uri(&to) }) else { return Response { headers: resp.headers, ..special(404) } };
     let target = args.map_or_else(|| uri.clone(), |a| format!("{uri}?{a}"));
-    Response { internal: Some(Box::new((target, (!named).then_some(uri)))), as_get: !named, ..resp }
+    Response { internal: Some(Box::new((target, if named { Goal::Named } else { Goal::Uri(uri) }))), as_get: !named, ..resp }
 }
 
 fn updater(r: &Request) -> Request {
@@ -14395,7 +14412,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         for (target, status, body) in [
             ("/s/a+b?x=1", 200, "/e/a+b|l=a%2Bb&s=1&x=1|/s/a+b?x=1|body|POST /s/a+b?x=1 HTTP/1.0"), ("/l/a?x=1", 200, "/e/a|l=a&x=1|/l/a?x=1|body|POST /l/a?x=1 HTTP/1.0"),
             ("/q?x=1", 200, "/e/q||/q?x=1|body|POST /q?x=1 HTTP/1.0"), ("/set?x=1", 200, "/e/set|z=9|/set?x=1|body|POST /set?x=1 HTTP/1.0"),
-            ("/loop", 500, ""), ("/at", 200, "/at|/at"), ("/at?x=1", 500, ""), ("/none", 500, ""),
+            ("/loop", 500, ""), ("/at", 404, ""), ("/at?x=1", 404, ""), ("/none", 404, ""),
         ] {
             let mut r = request(&format!("POST {target} HTTP/1.0\n\n")).1;
             r.body = b"body".to_vec().into();
