@@ -316,21 +316,32 @@ async fn imap_words(io: &mut Io, tag: &mut Option<Vec<u8>>) -> Result<Vec<Vec<u8
             b
         }};
     }
+    macro_rules! invalid {
+        ($from:expr) => {{
+            let mut b = $from;
+            let mut skipped = Vec::new();
+            while b != b'\n' {
+                skipped.push(b);
+                b = byte!();
+            }
+            let skipped = skipped.strip_suffix(b"\r").unwrap_or(&skipped);
+            if skipped.ends_with(b"+}") && io.pos.max(taken) > b"{1+}\n".len() {
+                *tag = words.first().cloned();
+                return Err(Closed::LiteralFollows)
+            }
+            words.truncate(1);
+            return Ok(words)
+        }};
+    }
     let mut first = Vec::new();
     loop {
-        let mut b = byte!();
+        let b = byte!();
         if b == b' ' { break }
         if first.len() < TAG && (b.is_ascii_alphanumeric() || b"-._".contains(&b)) {
             first.push(b);
             continue
         }
-        let mut skipped = Vec::new();
-        while b != b'\n' {
-            skipped.push(b);
-            b = byte!();
-        }
-        let skipped = skipped.strip_suffix(b"\r").unwrap_or(&skipped);
-        return if skipped.ends_with(b"+}") && io.pos.max(taken) > b"{1+}\n".len() { Err(Closed::LiteralFollows) } else { Ok(words) }
+        invalid!(b)
     }
     words.push(first);
     loop {
@@ -351,23 +362,31 @@ async fn imap_words(io: &mut Io, tag: &mut Option<Vec<u8>>) -> Result<Vec<Vec<u8
                 words.push(quoted);
             }
             b'{' if word.is_none() => {
-                let mut spec = Vec::new();
+                let (mut n, mut sync) = (0usize, true);
                 loop {
                     match byte!() {
-                        b'}' => break,
-                        b'\n' => return Ok(words),
-                        c => spec.push(c),
+                        b'}' if !sync || n <= usize::MAX / 10 => break,
+                        b'+' if sync && n <= usize::MAX / 10 => sync = false,
+                        b @ b'0'..=b'9' if sync && n <= usize::MAX / 10 => n = n.wrapping_mul(10).wrapping_add(usize::from(b - b'0')),
+                        b => invalid!(b),
                     }
                 }
-                let sync = spec.last() != Some(&b'+');
-                if !sync { spec.pop(); }
-                let n = std::str::from_utf8(&spec).ok().filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).and_then(|n| n.parse::<usize>().ok());
-                let n = n.filter(|&n| n <= BUFFER).ok_or(Closed::Error)?;
-                while byte!() != b'\n' {}
+                loop {
+                    match byte!() {
+                        b'\r' => {}
+                        b'\n' => break,
+                        b => invalid!(b),
+                    }
+                }
                 if sync { io.send(b"+ OK\r\n").await? }
-                let mut literal = Vec::with_capacity(n);
-                for _ in 0..n { literal.push(byte!()) }
+                let mut literal = Vec::new();
+                for _ in 0..n.max(1) { literal.push(byte!()) }
                 words.push(literal);
+                match byte!() {
+                    b' ' | b'\r' => {}
+                    b'\n' => break,
+                    b => invalid!(b),
+                }
             }
             c => word.get_or_insert_default().push(c),
         }
@@ -915,7 +934,8 @@ async fn imap(server: &Server, mut io: Io, salt: &str, client: &Client) -> Resul
             }
             Err(Closed::LiteralFollows) => {
                 too_many(server, &mut errors);
-                io.send(b"* BAD invalid command\r\n").await?;
+                let tag = started.map_or_else(|| b"* ".to_vec(), |t| [t.as_slice(), b" "].concat());
+                io.send(&[tag.as_slice(), b"BAD invalid command\r\n"].concat()).await?;
                 io.close().await;
                 return Ok(())
             }
