@@ -834,6 +834,7 @@ struct Connection {
     ready: Vec<u32>,
     bad: Vec<u32>,
     block: Option<(u32, u8, Vec<u8>, bool, Decoder)>,
+    partial: Option<(Table, Decoder)>,
     last_sid: u32,
     table: Table,
     tree: Priorities,
@@ -901,6 +902,7 @@ impl Connection {
             self.paused = head[3] == DATA && self.block.is_none() && len as i64 <= self.recv && self.streams.get(&sid).is_some_and(|s| s.reading.is_none() && s.answer.is_none() && len as i64 > s.recv);
             if self.paused { break Ok(()) }
             let Some(payload) = buf.get(at + 9..at + 9 + len) else { break self.early([head[3], head[4]], sid, &buf[at + 9..], len) };
+            self.partial = None;
             if let Err(code) = self.frame(head[3], head[4], sid, payload) { break Err(code) }
             at += 9 + len;
         };
@@ -914,9 +916,10 @@ impl Connection {
         if kind != HEADERS || self.block.is_some() || p.len() <= skip { return Ok(()) }
         let length = len.saturating_sub(skip + if flags & PADDED != 0 { usize::from(p[0]) } else { 0 });
         let whole = if flags & END_HEADERS != 0 { length } else { usize::MAX };
-        match self.table.clone().block(&p[skip..p.len().min(skip + length)], whole, self.limits, Some(&mut false)) {
+        let (mut table, mut decoder) = self.partial.take().unwrap_or_else(|| (self.table.clone(), Decoder::new(self.limits, Some(false))));
+        match table.resume(&p[skip..p.len().min(skip + length)], whole, self.limits.1, &mut decoder) {
             Err(code) if code != AGAIN => { self.last_sid = sid; Err(code) }
-            _ => Ok(()),
+            _ => { self.partial = Some((table, decoder)); Ok(()) }
         }
     }
 
@@ -1190,7 +1193,7 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
     let send = crate::http::send_timeout(level);
     let (concurrent, header_timeout) = (level.http2_max_concurrent_streams, level.client_header_timeout);
     let table = Table { entries: VecDeque::new(), size: TABLE_SIZE, used: 0, limit: TABLE_SIZE };
-    let mut c = Connection { out: Vec::new(), streams: BTreeMap::new(), ready: Vec::new(), bad: Vec::new(), block: None, last_sid: 0, table, tree: Priorities::new(), limits, send: 65535, window: 65535, frame_size: 16384, recv: MAX_WINDOW, table_update: false, started: crate::clock::tick_instant(), requests: 0, goaway: false, keepalive, priorities: concurrent.max(100), refused: 0, concurrent, chunk: level.http2_chunk_size, dropped: None, send_timeout: send, preread: level.http2_body_preread_size, acked: false, paused: false, received: buf.len() as u64, payload: 0, untold: Vec::new() };
+    let mut c = Connection { out: Vec::new(), streams: BTreeMap::new(), ready: Vec::new(), bad: Vec::new(), block: None, partial: None, last_sid: 0, table, tree: Priorities::new(), limits, send: 65535, window: 65535, frame_size: 16384, recv: MAX_WINDOW, table_update: false, started: crate::clock::tick_instant(), requests: 0, goaway: false, keepalive, priorities: concurrent.max(100), refused: 0, concurrent, chunk: level.http2_chunk_size, dropped: None, send_timeout: send, preread: level.http2_body_preread_size, acked: false, paused: false, received: buf.len() as u64, payload: 0, untold: Vec::new() };
     frame(&mut c.out, SETTINGS, 0, 0, &[&[0, 3][..], &(concurrent as u32).to_be_bytes(), &[0, 4], &(c.preread as u32).to_be_bytes(), &[0, 5, 0, 0xff, 0xff, 0xff]].concat());
     frame(&mut c.out, WINDOW_UPDATE, 0, 0, &((MAX_WINDOW - 65535) as u32).to_be_bytes());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -4029,7 +4032,7 @@ mod tests {
 
     fn connection() -> Connection {
         let table = Table { entries: VecDeque::new(), size: TABLE_SIZE, used: 0, limit: TABLE_SIZE };
-        Connection { out: Vec::new(), streams: BTreeMap::new(), ready: Vec::new(), bad: Vec::new(), block: None, last_sid: 0, table, tree: Priorities::new(), limits: (4, 8192), send: 65535, window: 65535, frame_size: 16384, recv: MAX_WINDOW, table_update: false, started: Instant::now(), requests: 0, goaway: false, keepalive: (2, Duration::from_secs(75), Duration::from_secs(3600)), priorities: CONCURRENT.max(100), refused: 0, concurrent: CONCURRENT, chunk: 8192, dropped: None, send_timeout: None, preread: PREREAD, acked: true, paused: false, received: 0, payload: 0, untold: Vec::new() }
+        Connection { out: Vec::new(), streams: BTreeMap::new(), ready: Vec::new(), bad: Vec::new(), block: None, partial: None, last_sid: 0, table, tree: Priorities::new(), limits: (4, 8192), send: 65535, window: 65535, frame_size: 16384, recv: MAX_WINDOW, table_update: false, started: Instant::now(), requests: 0, goaway: false, keepalive: (2, Duration::from_secs(75), Duration::from_secs(3600)), priorities: CONCURRENT.max(100), refused: 0, concurrent: CONCURRENT, chunk: 8192, dropped: None, send_timeout: None, preread: PREREAD, acked: true, paused: false, received: 0, payload: 0, untold: Vec::new() }
     }
 
     fn parents(t: &Priorities, sids: &[u32]) -> Vec<Option<u32>> {
@@ -4576,6 +4579,28 @@ mod tests {
             assert!(DECODED.get() <= block.len() + 100, "{} of {} in frames of {size}", DECODED.get(), block.len());
             assert!(c.block.is_none() && c.streams[&1].head.is_some());
             assert_eq!((c.table.entries.len(), c.streams[&1].block), (2, block.len() - 3));
+        }
+    }
+
+    #[test]
+    fn a_frame_in_many_reads_is_decoded_once_early() {
+        let mut block = vec![0x82, 0x86, 0x84, 0x41, 0x01, b'h', 0x40, 0x01, b'x', 0x01, b'y', 0xbe, 0x00];
+        write_string(&mut block, &[b'n'; 4000], true);
+        write_string(&mut block, &[b'v'; 4000], false);
+        let padded = [&[3, 0, 0, 0, 0, 15][..], &block, &[0; 3]].concat();
+        for (flags, payload) in [(0, &block), (PADDED | PRIORITY_FLAG, &padded)] {
+            let mut c = Connection { limits: (4, 8192), ..connection() };
+            let mut buf = Vec::new();
+            DECODED.set(0);
+            for sid in [1, 3] {
+                for &octet in &framed(HEADERS, END_STREAM | END_HEADERS | flags, sid, payload) {
+                    buf.push(octet);
+                    assert_eq!(c.read(&mut buf), Ok(()));
+                }
+                assert!(buf.is_empty() && c.partial.is_none() && c.streams[&sid].head.is_some());
+            }
+            assert!(DECODED.get() <= 4 * block.len() + 200, "{} of {}", DECODED.get(), block.len());
+            assert_eq!((c.table.entries.len(), c.streams[&3].block), (4, block.len()));
         }
     }
 
