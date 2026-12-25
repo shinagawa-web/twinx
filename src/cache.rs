@@ -878,7 +878,7 @@ fn temp_dir_there(temp_dir: &std::path::Path, levels: &[usize], at: &std::path::
     Err(crate::spool::failed(call, &first, &std::io::Error::from_raw_os_error(2)))
 }
 
-fn numbered(file: &std::path::Path, add: u64) -> std::path::PathBuf {
+pub fn numbered(file: &std::path::Path, add: u64) -> std::path::PathBuf {
     let mut name = file.as_os_str().to_owned();
     name.push(format!(".{:010}", crate::shm::temp_number(add) as u32));
     name.into()

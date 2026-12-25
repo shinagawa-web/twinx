@@ -1,5 +1,5 @@
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::time::{Duration, SystemTime};
@@ -20,9 +20,12 @@ pub fn status(e: &io::Error, missing: u16) -> (u16, &'static str) {
     }
 }
 
+fn system_time(time: i64) -> SystemTime {
+    if time >= 0 { SystemTime::UNIX_EPOCH + Duration::from_secs(time as u64) } else { SystemTime::UNIX_EPOCH - Duration::from_secs(time.unsigned_abs()) }
+}
+
 pub fn set_mtime(path: &Path, time: i64) -> io::Result<()> {
-    let at = if time >= 0 { SystemTime::UNIX_EPOCH + Duration::from_secs(time as u64) } else { SystemTime::UNIX_EPOCH - Duration::from_secs(time.unsigned_abs()) };
-    fs::File::options().write(true).open(path).or_else(|_| fs::File::open(path))?.set_modified(at)
+    fs::File::options().write(true).open(path).or_else(|_| fs::File::open(path))?.set_modified(system_time(time))
 }
 
 fn mtime(meta: &fs::Metadata) -> i64 {
@@ -43,23 +46,53 @@ pub fn create_full_path(path: &Path, mode: u32) -> io::Result<()> {
     Ok(())
 }
 
-pub fn rename(from: &Path, to: &Path, path_access: u32, create: bool) -> Result<(), (String, io::Error)> {
+#[derive(Debug)]
+pub enum Failed { Os(String, io::Error), Told(&'static str, String) }
+
+pub fn rename(from: &Path, to: &Path, path_access: u32, create: bool) -> Result<(), Failed> {
     let mut tried = fs::rename(from, to);
     if let Err(e) = &tried {
         if e.raw_os_error() == Some(libc::ENOENT) && create {
-            create_full_path(to, dir_access(path_access)).map_err(|e| (format!("create full path \"{}\"", twinx_engine::try_files::path_text(&to)), e))?;
+            create_full_path(to, dir_access(path_access)).map_err(|e| Failed::Os(format!("create full path \"{}\"", twinx_engine::try_files::path_text(&to)), e))?;
             tried = fs::rename(from, to);
         }
     }
     match tried {
-        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
-            let meta = fs::metadata(from).map_err(|e| (format!("stat() \"{}\"", twinx_engine::try_files::path_text(&from)), e))?;
-            copy_file(from, to, meta.mode() & 0o7777, mtime(&meta))?;
-            fs::remove_file(from).map_err(|e| (format!("unlink() \"{}\"", twinx_engine::try_files::path_text(&from)), e))
-        }
-        Err(e) => Err((format!("rename() \"{}\" to \"{}\"", twinx_engine::try_files::path_text(&from), twinx_engine::try_files::path_text(&to)), e)),
+        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => rename_copy(from, to),
+        Err(e) => Err(Failed::Os(rename_text(from, to), e)),
         Ok(()) => Ok(()),
     }
+}
+
+fn rename_text(from: &Path, to: &Path) -> String {
+    format!("rename() \"{}\" to \"{}\"", twinx_engine::try_files::path_text(from), twinx_engine::try_files::path_text(to))
+}
+
+fn rename_copy(from: &Path, to: &Path) -> Result<(), Failed> {
+    let beside = crate::cache::numbered(to, 1);
+    let placed = copy_beside(from, &beside)
+        .and_then(|()| fs::rename(&beside, to).map_err(|e| Failed::Told("crit", crate::spool::failed(&format!("rename() \"{}\" to", twinx_engine::try_files::path_text(&beside)), to, &e))));
+    if placed.is_err() { let _ = fs::remove_file(&beside); }
+    placed?;
+    fs::remove_file(from).map_err(|e| Failed::Told("crit", crate::spool::failed("unlink()", from, &e)))
+}
+
+fn copy_beside(from: &Path, to: &Path) -> Result<(), Failed> {
+    let failed = |level, call: &str, path: &Path, e: io::Error| Failed::Told(level, crate::spool::failed(call, path, &e));
+    let mut src = fs::File::open(from).map_err(|e| failed("crit", "open()", from, e))?;
+    let meta = src.metadata().map_err(|e| failed("alert", "fstat()", from, e))?;
+    let mut dst = fs::File::options().write(true).create(true).truncate(true).mode(meta.mode() & 0o7777).open(to).map_err(|e| failed("crit", "open()", to, e))?;
+    let mut left = meta.len();
+    let mut buf = vec![0; left.min(65536) as usize];
+    while left > 0 {
+        let len = left.min(65536) as usize;
+        let n = src.read(&mut buf[..len]).map_err(|e| failed("alert", "read()", from, e))?;
+        if n != len { return Err(Failed::Told("alert", format!("read() has read only {n} of {left} from {}", twinx_engine::try_files::path_text(from)))) }
+        let n = dst.write(&buf[..len]).map_err(|e| failed("alert", "write()", to, e))?;
+        if n != len { return Err(Failed::Told("alert", format!("write() has written only {n} of {left} to {}", twinx_engine::try_files::path_text(to)))) }
+        left -= n as u64;
+    }
+    dst.set_modified(system_time(mtime(&meta))).map_err(|e| failed("alert", "utimes()", to, e))
 }
 
 pub fn copy_file(from: &Path, to: &Path, mode: u32, time: i64) -> Result<(), (String, io::Error)> {
