@@ -2442,12 +2442,13 @@ async fn subrequest_at<'a>(server: &'a Server, to: &Request, uri: &str, target: 
 }
 
 fn subrequest_of(to: &Request, uri: &str, target: &str) -> Request {
-    let shared = crate::vars::Shared { number: to.shared.number, fd: to.shared.fd, limit_req: to.shared.limit_req.clone(), limit_conn: to.shared.limit_conn.clone(), id: to.shared.id.clone(), subrequest: true, depth: to.shared.depth.saturating_add(1), ..Default::default() };
+    let shared = crate::vars::Shared { number: to.shared.number, fd: to.shared.fd, limit_req: to.shared.limit_req.clone(), limit_conn: to.shared.limit_conn.clone(), id: to.shared.id.clone(), vars: to.shared.vars.clone(), subrequest: true, depth: to.shared.depth.saturating_add(1), ..Default::default() };
     let sub = Request {
         line: lent(&to.line), method: lent("GET"), host: to.host.as_deref().map(lent), target: lent(target), uri: lent(uri), headers: to.headers.clone(),
         server_name: to.server_name.clone(), peer: to.peer.clone(), local: to.local, started: to.started, pipelined: to.pipelined, connected: to.connected, requests: to.requests,
-        length: 0, body: Default::default(), body_file: None, upstream_past: None, upstream: Default::default(), captures: Vec::new(), shared: Rc::new(shared), ssl: to.ssl.clone(),
+        length: 0, body: Default::default(), body_file: None, upstream_past: None, upstream: Default::default(), captures: to.captures.clone(), shared: Rc::new(shared), ssl: to.ssl.clone(),
     };
+    sub.clear_captures();
     sub.shared.unparsed.get_or_init(|| lent(to.request_uri()));
     sub.set_internal();
     sub
@@ -2937,7 +2938,7 @@ fn windowed(mut got: Vec<u8>, at: u64, (lo, hi): (u64, u64)) -> Vec<u8> {
 fn slice_of(r: &Request) -> Request {
     let mut sub = subrequest_of(r, &r.uri, &r.target);
     sub.method.clone_from(&r.method);
-    (sub.length, sub.body, sub.body_file, sub.captures) = (r.length, r.body.clone(), r.body_file.clone(), r.captures.clone());
+    (sub.length, sub.body, sub.body_file) = (r.length, r.body.clone(), r.body_file.clone());
     if let Some(shared) = Rc::get_mut(&mut sub.shared) {
         (shared.unparsed, shared.realip, shared.rewritten) = (r.shared.unparsed.clone(), r.shared.realip.clone(), r.shared.rewritten.clone());
         (shared.vars, shared.geo) = (r.shared.vars.clone(), r.shared.geo.clone());
@@ -7163,15 +7164,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_subrequest_shares_the_headers_and_leaves_the_body_and_captures() {
+    fn a_subrequest_shares_the_headers_and_variables_and_leaves_the_body_and_numbered_captures() {
         let mut r = request("POST /a?b=1 HTTP/1.1\nHost: h\nX-A: 1\n\n").1;
         (r.body, r.length, r.captures) = (b"body".to_vec().into(), 4, vec![("n".into(), "v".into())]);
+        let re = twinx_engine::pattern::Regex::new("/(?<m>a)", false).unwrap();
+        r.set_captures(&re, &re.captures("/a", &Default::default()).unwrap().unwrap());
+        r.set_var("v", "1".to_string());
         r.peer.set("192.0.2.1:0".parse().unwrap());
         let mut sub = subrequest_of(&r, "/s", "/s?c=2");
         let shown = |r: &Request, t: &str| crate::vars::Template::parse(t).unwrap().render(r, &Sent::default());
         assert_eq!(shown(&sub, "$request_method $uri $args $request_uri $http_x_a $host $remote_addr [$request_body] $request"), "GET /s c=2 /a?b=1 1 h 192.0.2.1 [] POST /a?b=1 HTTP/1.1");
         assert!(std::ptr::eq(&sub.headers[..], &r.headers[..]));
-        assert!(sub.internal() && !r.internal() && sub.captures.is_empty() && sub.length == 0);
+        assert!(sub.internal() && !r.internal() && sub.captures == r.captures && sub.length == 0);
+        let vars = sub.shared.vars.borrow().clone();
+        assert_eq!((vars.get("v"), vars.get("m"), vars.get("1"), r.shared.vars.borrow().get("1")), (Some("1"), Some("a"), None, Some("a")));
         sub.headers.push(("X-B".into(), "2".into()));
         sub.peer.set("192.0.2.2:0".parse().unwrap());
         assert_eq!((r.headers.len(), sub.headers.len(), shown(&r, "$remote_addr")), (2, 3, "192.0.2.1".into()));
