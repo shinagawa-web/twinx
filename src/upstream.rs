@@ -312,7 +312,7 @@ impl Upstream {
                 next = next.min(until);
             }
             if changed { self.publish(&known) }
-            tokio::time::sleep_until(next.max(Instant::now() + Duration::from_millis(1)).into()).await;
+            tokio::time::sleep_until(next.max(Instant::now() + Duration::from_secs(1)).into()).await;
         }
     }
 
