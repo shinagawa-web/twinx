@@ -1244,10 +1244,10 @@ fn serial(raw: &[u8]) -> String {
     format!("{}{}", if negative { "-" } else { "" }, if hex.is_empty() { "00" } else { &hex })
 }
 
-pub async fn plain(tcp: &TcpStream) -> Option<bool> {
+pub async fn plain(tcp: &TcpStream) -> std::io::Result<bool> {
     let mut first = [0];
-    let n = tcp.peek(&mut first).await.ok()?;
-    Some(n == 1 && first[0] != 0x16 && first[0] & 0x80 == 0)
+    let n = tcp.peek(&mut first).await?;
+    Ok(n == 1 && first[0] != 0x16 && first[0] & 0x80 == 0)
 }
 
 pub async fn accept(tcp: TcpStream, config: &Config, listen: SocketAddr, client: (SocketAddr, u64), left: Duration) -> Option<(Stream, Session)> {
@@ -1270,6 +1270,36 @@ pub async fn accept(tcp: TcpStream, config: &Config, listen: SocketAddr, client:
 
 pub fn timed_out(server: &crate::conf::Server, client: (SocketAddr, u64), listen: SocketAddr) {
     crate::http::log_connection(&server.level.error_log, "info", "client timed out (110: Connection timed out) while SSL handshaking", client, listen);
+}
+
+pub fn unread(plain: Result<std::io::Result<bool>, tokio::time::error::Elapsed>, server: &crate::conf::Server, client: (SocketAddr, u64), listen: SocketAddr) -> Option<bool> {
+    match plain {
+        Ok(Ok(plain)) => return Some(plain),
+        Ok(Err(e)) => not_shaken(server, &format!("recv() failed {}", crate::http::os_error(&e)), client, listen),
+        Err(_) => timed_out(server, client, listen),
+    }
+    None
+}
+
+fn not_shaken(server: &crate::conf::Server, text: &str, client: (SocketAddr, u64), listen: SocketAddr) {
+    crate::http::log_connection(&server.level.error_log, "info", &format!("{text} while SSL handshaking"), client, listen);
+}
+
+fn handshake_failed(server: &crate::conf::Server, e: &std::io::Error, client: (SocketAddr, u64), listen: SocketAddr) {
+    let text = match e.kind() {
+        std::io::ErrorKind::UnexpectedEof => "peer closed connection in SSL handshake".to_string(),
+        _ if e.raw_os_error().is_some() => format!("peer closed connection in SSL handshake {}", crate::http::os_error(e)),
+        _ => format!("SSL_do_handshake() failed (SSL: {e})"),
+    };
+    not_shaken(server, &text, client, listen);
+}
+
+fn hello_failed(server: &crate::conf::Server, read: std::io::Result<usize>, begun: bool, client: (SocketAddr, u64), listen: SocketAddr) {
+    match read {
+        Ok(_) if !begun => not_shaken(server, "client closed connection", client, listen),
+        Ok(_) => handshake_failed(server, &std::io::ErrorKind::UnexpectedEof.into(), client, listen),
+        Err(e) => handshake_failed(server, &e, client, listen),
+    }
 }
 
 pub fn to_kernel(stream: Stream, on: bool) -> Option<Stream> {
@@ -1308,20 +1338,20 @@ fn acknowledge(stream: &tokio_rustls::server::TlsStream<TcpStream>, tickets: boo
     if !answered { let _ = tcp.set_quickack(true); }
 }
 
-async fn record_exact((accepted, cut): (rustls::server::Accepted, Vec<u8>), mut tcp: TcpStream, config: Arc<ServerConfig>, id: &mut Vec<u8>) -> Option<tokio_rustls::server::TlsStream<TcpStream>> {
+async fn record_exact((accepted, cut): (rustls::server::Accepted, Vec<u8>), mut tcp: TcpStream, config: Arc<ServerConfig>, id: &mut Vec<u8>) -> std::io::Result<tokio_rustls::server::TlsStream<TcpStream>> {
     let mut conn = match accepted.into_connection(config.clone()) {
         Ok(conn) => conn,
-        Err((_, mut alert)) => {
+        Err((e, mut alert)) => {
             let mut out = Vec::new();
             let _ = alert.write_all(&mut out);
             let _ = tcp.write_all(&out).await;
-            return None
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
         }
     };
     *id = session_id(&conn);
     conn.set_resumption_data(&id[..]);
     handshake_records(&mut tcp, &mut conn, cut).await?;
-    tokio_rustls::TlsAcceptor::from(config).accept_with(tcp, |c| *c = conn).await.ok()
+    tokio_rustls::TlsAcceptor::from(config).accept_with(tcp, |c| *c = conn).await
 }
 
 pub async fn peer(session: &mut Session, chain: Vec<CertificateDer<'static>>, tls: &ServerTls, names: crate::ocsp::Names<'_>, logs: crate::ocsp::Logs<'_>) -> Option<()> {
@@ -1364,7 +1394,7 @@ pub async fn accept_fixed(mut tcp: TcpStream, tls: &ServerTls, timeout: Duration
         let exact = async {
             let accepted = read_hello(&mut tcp).await?;
             let mut id = Vec::new();
-            Box::pin(record_exact(accepted, tcp, tls.config.clone(), &mut id)).await
+            Box::pin(record_exact(accepted, tcp, tls.config.clone(), &mut id)).await.ok()
         };
         tokio::time::timeout(timeout, exact).await.ok()??
     } else {
@@ -1571,7 +1601,7 @@ pub async fn accept_choosing<T>(mut tcp: TcpStream, timeout: Duration, choose: i
         let mut id = Vec::new();
         let tickets = issues_tickets(&config);
         let stream = if config.enable_secret_extraction {
-            Box::pin(record_exact((accepted, cut), tcp, config, &mut id)).await?
+            Box::pin(record_exact((accepted, cut), tcp, config, &mut id)).await.ok()?
         } else {
             tokio_rustls::StartHandshake::from_parts(accepted, tcp).into_stream_with(config, |conn| {
                 id = session_id(conn);
@@ -1587,16 +1617,24 @@ pub async fn accept_choosing<T>(mut tcp: TcpStream, timeout: Duration, choose: i
 async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, (listen, client): (SocketAddr, (SocketAddr, u64)), addrs: (SocketAddr, SocketAddr), named: &std::cell::Cell<Option<&'a crate::conf::Server>>) -> Option<(tokio_rustls::server::TlsStream<TcpStream>, &'a ServerTls, Session, Option<usize>)> {
     let (mut acceptor, mut buf) = (rustls::server::Acceptor::default(), Vec::new());
     let mut came = Vec::new();
+    let first = || crate::http::default_server(config, listen);
     let accepted = loop {
         buf.clear();
-        if crate::stream::read_into(&mut tcp, &mut buf, None).await == 0 { return None }
+        let read = crate::stream::lend(&mut tcp, &mut buf, usize::MAX).await;
+        if !matches!(read, Ok(1..)) { hello_failed(first(), read, !came.is_empty(), client, listen); return None }
         came.extend_from_slice(&buf);
         let mut data = &buf[..];
-        while !data.is_empty() { if acceptor.read_tls(&mut data).ok()? == 0 { break } }
+        while !data.is_empty() {
+            match acceptor.read_tls(&mut data) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) => { handshake_failed(first(), &e, client, listen); return None }
+            }
+        }
         match acceptor.accept() {
             Ok(Some(accepted)) => break accepted,
             Ok(None) => {}
-            Err(_) => { refuse_old(&mut tcp, &came).await; return None }
+            Err((e, _)) => { handshake_failed(first(), &std::io::Error::new(std::io::ErrorKind::InvalidData, e), client, listen); refuse_old(&mut tcp, &came).await; return None }
         }
     };
     let hello = accepted.client_hello();
@@ -1610,7 +1648,7 @@ async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, (listen, client):
         let _ = tcp.write_all(&INTERNAL_ERROR).await;
         return None
     }
-    if server.level.ssl_reject_handshake { let _ = tcp.write_all(&UNRECOGNIZED_NAME).await; return None }
+    if server.level.ssl_reject_handshake { not_shaken(server, "handshake rejected", client, listen); let _ = tcp.write_all(&UNRECOGNIZED_NAME).await; return None }
     let tls = server.tls.as_ref().or(crate::http::default_server(config, listen).tls.as_ref())?;
     let ciphers = hello.cipher_suites().iter().map(|c| cipher(u16::from(*c))).collect::<Vec<_>>().join(":");
     let curves = hello.named_groups().unwrap_or_default().iter().map(|g| curve(u16::from(*g))).collect::<Vec<_>>().join(":");
@@ -1627,13 +1665,17 @@ async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, (listen, client):
     let mut id = Vec::new();
     let tickets = issues_tickets(&for_connection);
     let stream = if tls.ktls {
-        Box::pin(record_exact((accepted, cut_record(&came).to_vec()), tcp, Arc::new(for_connection), &mut id)).await?
+        Box::pin(record_exact((accepted, cut_record(&came).to_vec()), tcp, Arc::new(for_connection), &mut id)).await
     } else {
         let start = tokio_rustls::StartHandshake::from_parts(accepted, tcp);
         start.into_stream_with(Arc::new(for_connection), |conn| {
             id = session_id(conn);
             conn.set_resumption_data(&id);
-        }).await.ok()?
+        }).await
+    };
+    let stream = match stream {
+        Ok(stream) => stream,
+        Err(e) => { handshake_failed(server, &e, client, listen); return None }
     };
     if id.is_empty() { return None }
     acknowledge(&stream, tickets);
@@ -2031,22 +2073,22 @@ async fn read_rest<S: tokio::io::AsyncRead + Unpin>(io: &mut S, buf: &mut Vec<u8
     Ok(5 + len)
 }
 
-async fn flush_tls<S: tokio::io::AsyncWrite + Unpin, C: std::ops::DerefMut<Target = rustls::ConnectionCommon<D>>, D>(io: &mut S, conn: &mut C) -> Option<()> {
+async fn flush_tls<S: tokio::io::AsyncWrite + Unpin, C: std::ops::DerefMut<Target = rustls::ConnectionCommon<D>>, D>(io: &mut S, conn: &mut C) -> std::io::Result<()> {
     let mut out = Vec::new();
-    while conn.wants_write() { conn.write_tls(&mut out).ok()?; }
-    if !out.is_empty() { io.write_all(&out).await.ok()?; }
-    Some(())
+    while conn.wants_write() { conn.write_tls(&mut out)?; }
+    if !out.is_empty() { io.write_all(&out).await?; }
+    Ok(())
 }
 
-pub async fn handshake_records<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin, C: std::ops::DerefMut<Target = rustls::ConnectionCommon<D>>, D>(io: &mut S, conn: &mut C, mut record: Vec<u8>) -> Option<()> {
+pub async fn handshake_records<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin, C: std::ops::DerefMut<Target = rustls::ConnectionCommon<D>>, D>(io: &mut S, conn: &mut C, mut record: Vec<u8>) -> std::io::Result<()> {
     loop {
-        if conn.process_new_packets().is_err() { let _ = flush_tls(io, conn).await; return None }
+        if let Err(e) = conn.process_new_packets() { let _ = flush_tls(io, conn).await; return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e)) }
         flush_tls(io, conn).await?;
-        if !conn.is_handshaking() { return Some(()) }
+        if !conn.is_handshaking() { return Ok(()) }
         let had = record.len();
-        read_rest(io, &mut record, 0).await.ok()?;
+        read_rest(io, &mut record, 0).await?;
         let mut data = &record[had..];
-        while !data.is_empty() { if conn.read_tls(&mut data).ok()? == 0 { return None } }
+        while !data.is_empty() { if conn.read_tls(&mut data)? == 0 { return Err(std::io::ErrorKind::UnexpectedEof.into()) } }
         record.clear();
     }
 }
@@ -3304,7 +3346,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let peer = crate::clock::spawn_local(async move { let mut s = l.accept().await.unwrap().0; s.write_all(b"HTTP/1.0 400\r\n\r\n").await.unwrap(); });
             assert!(connect(TcpStream::connect(addr).await.unwrap(), (addr.ip(), None), Duration::from_secs(5), &client((true, false, [true, true]), None, None).unwrap()).await.is_err());
             peer.await.unwrap();
-            let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", "http { }"), Path::new("t"), &crate::disk::Disk).unwrap(), &dir()).unwrap();
+            let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", "http { server { } }"), Path::new("t"), &crate::disk::Disk).unwrap(), &dir()).unwrap();
             let (l, addr) = listener().await;
             let mut other = TcpStream::connect(addr).await.unwrap();
             other.write_all(b"GET / HTTP/1.0\r\n\r\n").await.unwrap();
@@ -3323,7 +3365,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
                 let mut other = TcpStream::connect(addr).await.unwrap();
                 other.write_all(first).await.unwrap();
                 if first.is_empty() { drop(other) } else { open.push(other) }
-                assert_eq!(plain(&l.accept().await.unwrap().0).await, expected);
+                assert_eq!(plain(&l.accept().await.unwrap().0).await.ok(), expected);
             }
         });
     }
