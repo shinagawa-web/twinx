@@ -1,4 +1,6 @@
 use super::*;
+use regex_syntax::hir::{Class, Hir, HirKind};
+use std::cell::Cell;
 
 pub fn by_address<'a, T: std::hash::Hash + Eq + 'a>(lists: impl Iterator<Item = &'a [T]>) -> Vec<(&'a T, Vec<usize>)> {
     let (mut places, mut out) = (HashMap::<&T, usize>::new(), Vec::<(&T, Vec<usize>)>::new());
@@ -108,7 +110,96 @@ pub fn dropped_arrays(block: &[Directive]) -> Vec<(String, String)> {
 
 const CATCH_ALL: [&str; 13] = ["", ".", "/", "^", "^/", ".*", "^.*", ".*$", "^.*$", "(.*)", "^(.*)$", "^/.*", "^/(.*)"];
 
+fn needed_literals(hir: &Hir) -> Vec<String> {
+    let folded = |hir: &Hir| -> Option<String> {
+        let bytes = match hir.kind() {
+            HirKind::Literal(l) => l.0.to_vec(),
+            HirKind::Class(Class::Bytes(c)) => {
+                let first = c.ranges().first()?.start();
+                if !c.ranges().iter().all(|r| r.start() == r.end() && r.start().eq_ignore_ascii_case(&first)) { return None }
+                vec![first]
+            }
+            _ => return None,
+        };
+        Some(String::from_utf8_lossy(&bytes).to_ascii_lowercase())
+    };
+    match hir.kind() {
+        HirKind::Capture(c) => needed_literals(&c.sub),
+        HirKind::Repetition(r) if r.min > 0 => needed_literals(&r.sub),
+        HirKind::Alternation(list) => {
+            let each: Vec<Vec<String>> = list.iter().map(needed_literals).collect();
+            if each.iter().any(Vec::is_empty) { Vec::new() } else { each.concat() }
+        }
+        HirKind::Concat(list) => {
+            let (mut found, mut run) = (Vec::new(), String::new());
+            for part in list {
+                if let Some(l) = folded(part) { run += &l; continue }
+                if !run.is_empty() { found.push(vec![std::mem::take(&mut run)]) }
+                found.push(needed_literals(part));
+            }
+            if !run.is_empty() { found.push(vec![run]) }
+            found.into_iter().max_by_key(|l| l.iter().map(String::len).min().unwrap_or(0)).unwrap_or_default()
+        }
+        _ => folded(hir).into_iter().collect(),
+    }
+}
+
+struct Regexes<'a> {
+    list: Vec<&'a BytesRegex>,
+    needed: Vec<Vec<String>>,
+    matches: &'a Cell<usize>,
+}
+
+struct Part {
+    inside: Vec<u64>,
+    edge: Vec<u64>,
+}
+
+impl<'a> Regexes<'a> {
+    fn new(list: Vec<&'a BytesRegex>, matches: &'a Cell<usize>) -> Self {
+        let needed = list.iter().map(|re| match re {
+            BytesRegex::Plain(re, _) => regex_syntax::ParserBuilder::new().utf8(false).build().parse(re.as_str()).map_or_else(|_| Vec::new(), |hir| needed_literals(&hir)),
+            BytesRegex::Back(_) => Vec::new(),
+        }).collect();
+        Regexes { list, needed, matches }
+    }
+
+    fn part(&self, text: &str, touches: impl Fn(&[u8], &[u8], usize) -> bool) -> Part {
+        let text = text.to_ascii_lowercase();
+        let mut part = Part { inside: vec![0; self.list.len().div_ceil(64)], edge: vec![0; self.list.len().div_ceil(64)] };
+        for (i, needed) in self.needed.iter().enumerate() {
+            let bit = 1 << (i % 64);
+            if needed.is_empty() || needed.iter().any(|l| text.contains(l.as_str())) { part.inside[i / 64] |= bit }
+            else if needed.iter().any(|l| (1..l.len()).any(|k| touches(text.as_bytes(), l.as_bytes(), k))) { part.edge[i / 64] |= bit }
+        }
+        part
+    }
+
+    fn start(&self, text: &str) -> Part {
+        self.part(text, |text, literal, k| text.ends_with(&literal[..k]))
+    }
+
+    fn end(&self, text: &str) -> Part {
+        self.part(text, |text, literal, k| text.starts_with(&literal[k..]))
+    }
+
+    fn first(&self, uri: &str, possible: &[u64]) -> Option<usize> {
+        possible.iter().enumerate().flat_map(|(w, bits)| (0..64).filter(move |b| bits >> b & 1 == 1).map(move |b| w * 64 + b)).find(|&i| {
+            self.matches.set(self.matches.get() + 1);
+            self.list[i].is_match(uri.as_bytes(), &Default::default()) == Ok(true)
+        })
+    }
+}
+
+fn joined(start: &Part, end: &Part) -> Vec<u64> {
+    (0..start.inside.len()).map(|w| start.inside[w] | end.inside[w] | start.edge[w] & end.edge[w]).collect()
+}
+
 pub fn location_order(block: &[Directive]) -> Vec<(String, String)> {
+    counted_location_order(block, &Cell::new(0))
+}
+
+fn counted_location_order(block: &[Directive], matches: &Cell<usize>) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for server in block.iter().filter(|d| d.name == "server") {
         let locations: Vec<(&Directive, Match, String)> = server.block.iter().flatten().filter(|d| d.name == "location")
@@ -130,18 +221,35 @@ pub fn location_order(block: &[Directive]) -> Vec<(String, String)> {
         }
         let prefixes: HashSet<&str> = locations.iter().filter(|(_, k, _)| matches!(k, Match::Prefix | Match::NoRegex)).map(|(_, _, p)| p.as_str()).collect();
         let exacts: HashSet<&str> = locations.iter().filter(|(_, k, _)| matches!(k, Match::Exact)).map(|(_, _, p)| p.as_str()).collect();
-        let samples: Vec<String> = regexes.iter().map(|(_, _, p)| regex_sample(p)).collect();
+        let tried = Regexes::new(regexes.iter().map(|(_, re, _)| *re).collect(), matches);
+        let samples: Vec<[(String, Part); 2]> = regexes.iter().map(|(_, _, p)| {
+            let sample = regex_sample(p);
+            [format!("a{sample}"), sample].map(|s| { let part = tried.end(&s); (s, part) })
+        }).collect();
+        let mut alone: Vec<Option<Option<usize>>> = vec![None; samples.len()];
         for (d, kind, path) in &locations {
             if !matches!(kind, Match::Prefix) || path == "/" || d.block.iter().flatten().any(|d| d.name == "location") { continue }
             let longer = |uri: &str| (path.len() + 1..=uri.len()).any(|n| prefixes.contains(&uri[..n]));
-            let found = samples.iter().find_map(|s| {
-                [format!("{path}a{s}"), format!("{path}{s}"), s.clone(), path.clone()].into_iter().find(|u| {
-                    u.starts_with(path.as_str()) && !u.contains("//") && u.bytes().all(|c| c.is_ascii_graphic() && !b"?#%".contains(&c))
-                        && !longer(u) && !exacts.contains(u.as_str()) && regexes.iter().any(|(_, re, _)| re.is_match(u.as_bytes(), &Default::default()) == Ok(true))
+            let asked = |u: &str| u.starts_with(path.as_str()) && !u.contains("//") && u.bytes().all(|c| c.is_ascii_graphic() && !b"?#%".contains(&c)) && !longer(u) && !exacts.contains(u);
+            let start = tried.start(path);
+            let mut bare = None;
+            let found = samples.iter().zip(&mut alone).find_map(|(ends, alone)| {
+                ends.iter().find_map(|(end, part)| {
+                    let possible = joined(&start, part);
+                    if possible.iter().all(|&w| w == 0) { return None }
+                    let uri = format!("{path}{end}");
+                    if !asked(&uri) { return None }
+                    tried.first(&uri, &possible).map(|r| (uri, r))
+                }).or_else(|| {
+                    let (sample, part) = &ends[1];
+                    if !asked(sample) { return None }
+                    alone.get_or_insert_with(|| tried.first(sample, &part.inside)).map(|r| (sample.clone(), r))
+                }).or_else(|| {
+                    bare.get_or_insert_with(|| if asked(path) { tried.first(path, &start.inside) } else { None }).map(|r| (path.clone(), r))
                 })
             });
-            if let Some(uri) = found {
-                let (r, _, _) = regexes.iter().find(|(_, re, _)| re.is_match(uri.as_bytes(), &Default::default()) == Ok(true)).unwrap();
+            if let Some((uri, r)) = found {
+                let (r, _, _) = &regexes[r];
                 out.push((d.at.clone(), format!("location \"{}\" of {} answers \"{uri}\" instead of location \"{path}\": nginx tries the regexes before a prefix without \"^~\"", name(r), r.at)));
             }
         }
@@ -220,4 +328,73 @@ pub fn skipped_try_files(block: &[Directive]) -> Vec<(String, String)> {
     let mut out = Vec::new();
     walk(block, &mut out);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn http(locations: &[String]) -> Vec<Directive> {
+        let text = format!("server {{\n{}\n}}", locations.iter().map(|l| format!("location {l} {{ }}")).collect::<Vec<_>>().join("\n"));
+        crate::config::parse(&text, Path::new("t.conf"), &crate::config::tests::Mem(Vec::new())).unwrap()
+    }
+
+    fn matched_one_by_one(block: &[Directive]) -> Vec<(String, String)> {
+        let locations: Vec<(&Directive, Match, String)> = block[0].block.iter().flatten().filter_map(|d| location(&d.args).ok().map(|(kind, path)| (d, kind, path))).collect();
+        let regexes: Vec<(&Directive, &BytesRegex, &String)> = locations.iter().filter_map(|(d, kind, path)| if let Match::Regex(re) = kind { Some((*d, re, path)) } else { None }).collect();
+        let first = |u: &str| regexes.iter().find(|(_, re, _)| re.is_match(u.as_bytes(), &Default::default()) == Ok(true));
+        let mut out = Vec::new();
+        for (d, kind, path) in &locations {
+            if !matches!(kind, Match::Prefix) || path == "/" { continue }
+            let taken = |u: &str| locations.iter().any(|(_, k, p)| match k {
+                Match::Prefix | Match::NoRegex => p.len() > path.len() && u.starts_with(p.as_str()),
+                Match::Exact => p == u,
+                _ => false,
+            });
+            let found = regexes.iter().map(|(_, _, p)| regex_sample(p)).find_map(|s| {
+                [format!("{path}a{s}"), format!("{path}{s}"), s.clone(), path.clone()].into_iter()
+                    .filter(|u| u.starts_with(path.as_str()) && !u.contains("//") && u.bytes().all(|c| c.is_ascii_graphic() && !b"?#%".contains(&c)) && !taken(u))
+                    .find_map(|u| first(&u).map(|(r, _, _)| (r.args.join(" "), r.at.clone(), u)))
+            });
+            if let Some((r, at, uri)) = found { out.push((d.at.clone(), format!("location \"{r}\" of {at} answers \"{uri}\" instead of location \"{path}\": nginx tries the regexes before a prefix without \"^~\""))) }
+        }
+        out
+    }
+
+    #[test]
+    fn location_order_gives_what_matching_one_by_one_gives() {
+        let paths = ["/a", "/a/", "/ab/c", "/IMG/", "/img", "/x.php", "/a/b1", "/api/v1/", "= /a/b", "= /aa.js", "^~ /img/a", "/ba"];
+        let patterns = [
+            "\\.php$", "\\.(js|css)$", "^/a/b[0-9]+$", "^/(a|ab)/c", "/v1/[a-z]{2}$", "^/api/(?!v1)", "^/img", "x\\.p", "a/*b", "^/a(/b1)?$", "(b|)1", "[^/]b", "^/[a-z]+/v[12]/", "/(aa|b)a?/",
+            "(ab)+c", "^/a$|^/ba$", "\\bimg\\b", "(.)\\1", "^/x.php/", "/a/a", "[aA]\\.js", "^/ab", "%20", "\\Q.php\\E", "b{0}a", "(?i)IMG/A",
+        ];
+        let mut seed = 7u64;
+        let mut next = |n: usize| { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (seed >> 33) as usize % n };
+        let mut advised = 0;
+        for _ in 0..400 {
+            let mut chosen: Vec<String> = Vec::new();
+            for _ in 0..2 + next(5) { chosen.push(paths[next(paths.len())].to_string()) }
+            for _ in 0..1 + next(5) { chosen.push(format!("{} \"{}\"", ["~", "~*"][next(2)], patterns[next(patterns.len())])) }
+            let block = http(&chosen);
+            let got: Vec<_> = location_order(&block).into_iter().filter(|(_, what)| !what.contains("is never used")).collect();
+            advised += got.len();
+            assert_eq!(got, matched_one_by_one(&block), "{chosen:?}");
+        }
+        assert!(advised > 200, "{advised}");
+    }
+
+    #[test]
+    fn location_order_matches_grow_with_prefixes_times_regexes() {
+        for form in ["^/r{}/[0-9]+$", "^/[a-z]+/r{}/[0-9]+$", "^/(r{}|s{})/x$", "^/a/(?:b|c)\\.e{}x$"] {
+            for caseless in ["~", "~*"] {
+                for n in [20, 40, 80] {
+                    let mut locations: Vec<String> = (0..n).map(|i| format!("/p{i}/")).collect();
+                    locations.extend((0..2 * n).map(|i| format!("{caseless} \"{}\"", form.replace("{}", &format!("{i:03}")))));
+                    let matches = Cell::new(0);
+                    assert!(counted_location_order(&http(&locations), &matches).is_empty());
+                    assert!(matches.get() <= 4 * n * 2 * n, "{form} {n}: {}", matches.get());
+                }
+            }
+        }
+    }
 }
