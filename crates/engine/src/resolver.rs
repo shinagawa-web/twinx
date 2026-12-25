@@ -40,7 +40,7 @@ impl Params {
                 continue;
             }
             let not_found = || format!("host not found in resolver \"{a}\"");
-            let written = crate::addr::host_port(a, 53).filter(|(name, _)| notes.analyzing() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b)));
+            let written = crate::addr::host_port(a, 53).filter(|(name, _)| name.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b)));
             let (name, port) = written.ok_or_else(not_found)?;
             if crate::addr::not_found(host, name) { return Err(not_found()) }
             if noted {
@@ -157,9 +157,12 @@ mod tests {
             fn files(&self) -> &dyn crate::config::Files { self.0.files() }
         }
         let parse = |a: &str| {
-            let mut notes = crate::config::Notes::taking();
-            let read = Params::parse(&[a.to_string()], "t.conf:3", &Dns(Literals), false, &mut notes).map(|r| r.servers);
-            (read, notes.into_vec().len())
+            let [checked, run] = [crate::config::Notes::taking(), crate::config::Notes::default()].map(|mut notes| {
+                let read = Params::parse(&[a.to_string()], "t.conf:3", &Dns(Literals), false, &mut notes).map(|r| r.servers);
+                (read, notes.into_vec().len())
+            });
+            assert_eq!(checked, run);
+            run
         };
         assert_eq!(parse("dns.example:5353"), (Ok(vec!["127.0.0.9:5353".parse().unwrap(), "[::1]:5353".parse().unwrap()]), 0));
         assert_eq!(parse("nosuch.invalid:5353"), (Err("host not found in resolver \"nosuch.invalid:5353\"".into()), 0));
