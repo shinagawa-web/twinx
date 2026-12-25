@@ -47,6 +47,34 @@ mod tests {
     }
 
     #[test]
+    fn explain_gives_the_value_of_the_server() {
+        let chain = |n: usize| (1..n).map(|i| format!("split_clients $s{} $s{i} {{ 50% \"\"; * a; }} ", i + 1)).collect::<String>() + &format!("split_clients $request_method $s{n} {{ 50% \"\"; * a; }}");
+        let cases = [
+            ("split_clients $x $x { 50% low; * high; }".to_string(), "$x-$x"),
+            ("split_clients a$x $x { 50% low; * high; }".to_string(), "$x-$x"),
+            ("split_clients a$args $args { 50% low; * high; }".to_string(), "$args-$args"),
+            ("split_clients $b $a { 50% low; * high; } split_clients a$a $b { 50% a; * abc; }".to_string(), "$a-$b"),
+            ("split_clients $b $a { 50% low; * high; } split_clients a$a $b { 50% a; * abc; }".to_string(), "$b-$a"),
+            ("split_clients b$b $args { 50% low; * high; } split_clients a$args $b { 50% a; * abc; }".to_string(), "$args-$b-$args"),
+            (chain(3), "[$s1]"),
+            (chain(99), "[$s1]"),
+            (chain(100), "[$s1]"),
+            (chain(101), "[$s1]"),
+            (chain(101), "[$s2][$s1]"),
+        ];
+        for (text, shown) in cases {
+            let block = crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap();
+            let mut names = crate::vars::Names { defined: block.iter().map(|d| (d.args[1][1..].to_string(), "split_clients")).collect(), ..Default::default() };
+            let splits = declare(&mut names, &block).unwrap();
+            define(&names, splits).unwrap();
+            let template = crate::vars::Template::parse_in(&names, shown).unwrap();
+            let r = crate::vars::tests::request();
+            let asked = twinx_engine::script::Asked { method: r.method.clone(), ..Default::default() };
+            assert_eq!(twinx_engine::script::render(&template, &asked).known(), Some(&*template.render(&r, &Sent::default())), "{shown} of {text}");
+        }
+    }
+
+    #[test]
     fn accepted() {
         for shares in ["", "* a;", "* a; * b;", "50% a; * b; * c;", "60% a; 40% b;", "60% a; 40% b; * c;", "50% a b; * c d;", "10%;", "10% a; *;"] {
             assert_eq!(splits(&format!("split_clients $args $split_x {{ {shares} }}")), Ok(()), "{shares}");
