@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root=$(cd "$(dirname "$0")" && pwd)
-usage='usage: perf/soak.sh build <source directory> <binary>, or perf/soak.sh run <binary> <steady|churn|reload> <seconds> <output directory>'
+usage='usage: perf/soak.sh build <source directory> <binary>, or perf/soak.sh run <binary> <steady|churn|reload|full-static|full-proxy|full-h2> <seconds> <output directory>'
 common=(--rm --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges)
 case "${1:-}" in
   build)
