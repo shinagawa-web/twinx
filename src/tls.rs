@@ -12,7 +12,7 @@ use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer, ServerName, UnixTime};
 use x509_parser::asn1_rs::{Any, BitString};
-use x509_parser::prelude::{ASN1Time, AlgorithmIdentifier, CertificateRevocationList, FromDer, GeneralName, SubjectPublicKeyInfo, X509Certificate, X509Version};
+use x509_parser::prelude::{ASN1Time, AlgorithmIdentifier, CertificateRevocationList, FromDer, GeneralName, ParsedExtension, SubjectPublicKeyInfo, X509Certificate, X509Extension, X509Version};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{ClientConfig, DigitallySignedStruct, DistinguishedName, ServerConfig, SignatureScheme};
 
@@ -290,6 +290,8 @@ fn crl_queue(lookup: bool, found: bool) -> String {
     }
 }
 
+const DELTA_CRL_INDICATOR: &str = "2.5.29.27";
+
 #[derive(Debug)]
 struct Crl {
     der: Vec<u8>,
@@ -297,13 +299,29 @@ struct Crl {
     last_update: ASN1Time,
     next_update: Option<ASN1Time>,
     revoked: HashSet<Vec<u8>>,
+    usable: bool,
+    critical: bool,
+    only_user: bool,
+    only_ca: bool,
+    only_attribute: bool,
 }
 
 impl Crl {
     fn load(der: &[u8]) -> Option<Crl> {
         let (_, crl) = CertificateRevocationList::from_der(der).ok()?;
         let revoked = crl.iter_revoked_certificates().map(|r| r.raw_serial().to_vec()).collect();
-        Some(Crl { der: der.to_vec(), issuer: crl.issuer().as_raw().to_vec(), last_update: crl.last_update(), next_update: crl.next_update(), revoked })
+        let unknown = |extensions: &[X509Extension], known: &[&str]| extensions.iter().any(|e| e.critical && !known.contains(&e.oid.to_id_string().as_str()));
+        let critical = unknown(crl.extensions(), &[DELTA_CRL_INDICATOR, "2.5.29.28", "2.5.29.35"]) || crl.iter_revoked_certificates().any(|r| unknown(r.extensions(), &["2.5.29.29"]));
+        let delta = crl.extensions().iter().any(|e| e.oid.to_id_string() == DELTA_CRL_INDICATOR);
+        let scope = crl.extensions().iter().find_map(|e| if let ParsedExtension::IssuingDistributionPoint(p) = e.parsed_extension() { Some(p) } else { None });
+        let (only_user, only_ca, only_attribute) = scope.map_or((false, false, false), |p| (p.only_contains_user_certs, p.only_contains_ca_certs, p.only_contains_attribute_certs));
+        let only = [only_user, only_ca, only_attribute].into_iter().filter(|o| *o).count();
+        let usable = !delta && scope.is_none_or(|p| !p.indirect_crl && p.only_some_reasons.is_none() && (only == 1 || only == 0 && p.distribution_point.is_some()));
+        Some(Crl { der: der.to_vec(), issuer: crl.issuer().as_raw().to_vec(), last_update: crl.last_update(), next_update: crl.next_update(), revoked, usable, critical, only_user, only_ca, only_attribute })
+    }
+
+    fn covers(&self, cert: &X509Certificate) -> bool {
+        !self.only_attribute && if cert.is_ca() { !self.only_user } else { !self.only_ca }
     }
 
     fn time_errors(&self, now: ASN1Time) -> impl Iterator<Item = &'static str> {
@@ -1703,13 +1721,16 @@ fn verify_chain<'a>(end: &'a [u8], sent: &'a [CertificateDer], trusted: &'a [Cer
         if i > 0 && limit.is_some_and(|l| below > l) { errors.push("path length constraint exceeded") }
         if i > 0 && !self_issued(c) { below += 1 }
     }
-    for (i, c) in chain.iter().enumerate().filter(|_| crls.is_some()) {
+    for (i, c) in chain.iter().enumerate().filter(|(_, c)| crls.is_some() && !self_issued(c)) {
         let issuer = chain.get(i + 1).unwrap_or(c);
         let now = ASN1Time::now();
-        let found = crls.into_iter().flatten().filter(|l| l.issuer == c.issuer().as_raw() && l.signed_by(issuer.public_key()));
-        let Some(crl) = found.rev().max_by_key(|l| (l.time_errors(now).next().is_none(), l.last_update)) else { errors.push("unable to get certificate CRL"); continue };
+        let found = crls.into_iter().flatten().filter(|l| l.usable && l.issuer == c.issuer().as_raw() && l.signed_by(issuer.public_key()));
+        let Some(crl) = found.rev().max_by_key(|l| (!l.critical, l.covers(c), l.time_errors(now).next().is_none(), l.last_update)) else { errors.push("unable to get certificate CRL"); continue };
+        if !crl.covers(c) { errors.push("different CRL scope") }
         errors.extend(crl.time_errors(now));
+        if crl.critical { errors.push("unhandled critical CRL extension") }
         if crl.revoked.contains(c.raw_serial()) { errors.push("certificate revoked") }
+        if !crl.covers(c) { errors.push("unable to get certificate CRL") }
     }
     let usage = "key usage does not include certificate signing";
     for (i, c) in chain.iter().enumerate().rev() {
