@@ -182,11 +182,13 @@ $t->run_daemon(\&backend_daemon, port(8026), 'smtp');
 $t->run();
 $t->waitforsocket('127.0.0.1:' . port($_)) for 8080, 8144, 8111, 8026;
 
+my @logins = map { login_process($cases[$_], "u$_") } 0 .. $#cases;
+
 for my $i (0 .. $#cases) {
 	my ($name, $got, $quick) = @{$cases[$i]}{qw/ name got quick /};
-	my $start = time();
-	is(logs_in($cases[$i], "u$i"), defined $got ? "$got$n closed" : 'left', $name);
-	cmp_ok(time() - $start, '<', 1.5, "$name, at once") if $quick;
+	my ($took, $result) = split / /, join('', readline $logins[$i]), 2;
+	is($result, defined $got ? "$got$n closed" : 'left', $name);
+	cmp_ok($took, '<', 1.5, "$name, at once") if $quick;
 }
 
 select undef, undef, undef, 1.5;
@@ -240,6 +242,18 @@ sub sized {
 sub cut {
 	my ($text, $at) = @_;
 	return (substr($text, 0, $at), substr($text, $at));
+}
+
+sub login_process {
+	my ($case, $login) = @_;
+
+	my $pid = open(my $from, '-|') // die "Unable to fork(): $!\n";
+	return $from if $pid;
+
+	my $start = time();
+	my $result = eval { logs_in($case, $login) } // "died: $@";
+	syswrite STDOUT, time() - $start . " $result";
+	POSIX::_exit(0);
 }
 
 sub logs_in {
@@ -318,7 +332,9 @@ sub auth_daemon {
 	open my $asks, '>>', $file or die "Can't open $file: $!\n";
 	$asks->autoflush(1);
 
-	my (%count, @open);
+	local $SIG{CHLD} = 'IGNORE';
+
+	my %count;
 
 	while (my $s = $server->accept()) {
 		my $request = '';
@@ -336,17 +352,31 @@ sub auth_daemon {
 		my $i = $count{$case}++;
 		my $says = $script->[$i < @$script ? $i : -1];
 
-		for my $piece (ref $says ? @$says : $says) {
-			if ($piece eq 'open') {
-				push @open, $s;
-				last;
-			}
-			$s->syswrite($piece);
-			select undef, undef, undef, 0.2
-				if ref $says || length $says > 1024;
+		my $pid = fork();
+		die "Unable to fork(): $!\n" unless defined $pid;
+
+		if ($pid == 0) {
+			close $server;
+			says($s, $says);
+			close $s;
+			POSIX::_exit(0);
 		}
 
-		undef $s;
+		close $s;
+	}
+}
+
+sub says {
+	my ($s, $says) = @_;
+
+	for my $piece (ref $says ? @$says : $says) {
+		if ($piece eq 'open') {
+			$s->sysread(my $rest, 1);
+			return;
+		}
+		$s->syswrite($piece);
+		select undef, undef, undef, 0.2
+			if ref $says || length $says > 1024;
 	}
 }
 
