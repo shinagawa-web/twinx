@@ -458,7 +458,7 @@ pub fn explain(Accepted { config, passes, .. }: &Accepted, ask: &Ask) -> Result<
     lines.extend(default_line(&chosen, r.host.as_deref()));
     let mut to: std::borrow::Cow<'_, crate::vars::Request> = std::borrow::Cow::Owned(r);
     let shared = to.shared.clone();
-    let (mut followed, going) = follow::explained(server, &mut Explained(crate::http::Scope { to: &mut to, level: &server.level, now: crate::vars::Now::default() }, client), &shared.steps);
+    let (mut followed, going) = follow::explained(server, &mut Explained(crate::http::Scope { to: &mut to, level: &server.level, now: crate::vars::Now::default() }, client, &server.level), &shared.steps);
     let first = followed.steps.iter().position(|s| matches!(s, Step::Location(_))).filter(|_| !going.server_moved).map(|i| followed.steps.remove(i));
     lines.push(location_line(server, if let Some(Step::Location(found)) = first { found } else { location }));
     lines.extend(followed.steps.into_iter().map(|s| match s { Step::Location(found) => location_line(server, found), Step::Said(line) => line }));
@@ -495,10 +495,13 @@ fn location_line(server: &ReadServer, location: Option<usize>) -> String {
     location.map(|i| &server.locations[i]).map_or_else(|| "location none".to_string(), |l| format!("location {} {}", l.at, l.args.join(" ")))
 }
 
-struct Explained<'l, 'a, 'b>(crate::http::Scope<'l, 'a, 'b, Plain>, Option<IpAddr>);
+struct Explained<'l, 'a, 'b>(crate::http::Scope<'l, 'a, 'b, Plain>, Option<IpAddr>, &'l ReadLevel);
 
 impl<'l> At<'l, Plain> for Explained<'l, '_, '_> {
-    fn enter(&mut self, level: &'l ReadLevel) { self.0.enter(level) }
+    fn enter(&mut self, level: &'l ReadLevel) {
+        if std::ptr::eq(level, self.2) { *self.0.to.shared.files.borrow_mut() = Some(crate::vars::Files::of(level, "")) }
+        self.0.enter(level)
+    }
 }
 
 impl Values for Explained<'_, '_, '_> {
@@ -506,6 +509,7 @@ impl Values for Explained<'_, '_, '_> {
 }
 
 impl Env for Explained<'_, '_, '_> {
+    fn searching(&mut self) { *self.0.to.shared.files.borrow_mut() = None }
     fn set_var(&mut self, name: &str, value: Value) {
         if matches!(value, Value::Unknown) && self.0.to.peer.get() == UNKNOWN_CLIENT { return self.0.to.shared.vars.borrow_mut().remove(name) }
         self.0.set_var(name, value)
@@ -1172,6 +1176,15 @@ mod tests {
         assert_eq!(script_of(conf, "http://a:8080/old/z"), ["location none", "rewrite t:4 /old/z -> /new/z (no flag)", "location t:5 /new/", "return t:6 302 /n/new/z"]);
         assert_eq!(script_of(conf, "http://a:8080/p"), ["location t:8 /p", "rewrite t:9 /p -> http://e.example/p (permanent)"]);
         assert_eq!(script_of(conf, "http://a:8080/t"), ["location t:11 /t", "return t:12 200 t /t"]);
+    }
+
+    #[test]
+    fn gives_the_root_of_the_server_to_its_script() {
+        let conf = "root /h;\nserver { listen 127.0.0.1:8080;\nset $d $document_root;\nif ($arg_r) {\nreturn 200 $document_root$uri;\n}\nlocation / {\nroot /l;\nreturn 200 $d;\n}\n}";
+        assert_eq!(script_of(conf, "http://a:8080/f?r=1").last().unwrap(), "return t:7 200 /h/f");
+        assert_eq!(script_of(conf, "http://a:8080/f").last().unwrap(), "return t:11 200 /h");
+        let varied = "server { listen 127.0.0.1:8080;\nroot /v/$arg_d;\nreturn 200 $document_root;\n}";
+        assert_eq!(script_of(varied, "http://a:8080/f?d=x").last().unwrap(), "return t:5 200 /v/x");
     }
 
     #[test]

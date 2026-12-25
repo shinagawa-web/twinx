@@ -226,6 +226,14 @@ pub struct Files {
 }
 
 impl Files {
+    pub fn of<K: twinx_engine::conf::kind::Kind>(level: &twinx_engine::conf::LevelOf<K>, prefix: &str) -> Files {
+        Files {
+            root: level.root.clone(), root_vars: level.root_vars.clone(), alias: level.alias.clone(), alias_vars: level.alias_vars.clone(),
+            alias_len: level.alias_len, prefix: prefix.to_string(),
+            fastcgi_split: level.fastcgi_split_path_info.clone(), fastcgi_index: level.fastcgi_index.clone(),
+        }
+    }
+
     pub fn fastcgi_split<T>(&self, r: &Request, with: impl FnOnce(&str, &str, &str) -> T) -> T {
         let index = |script: &str| self.fastcgi_index.as_deref().filter(|_| script.ends_with('/')).unwrap_or_default();
         match self.fastcgi_split.as_ref().map_or(Ok(None), |re| re.captures(&r.uri, &Default::default())) {
