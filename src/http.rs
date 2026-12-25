@@ -3233,7 +3233,7 @@ pub(crate) fn passed_level(level: &Level) -> Option<Level> {
         proxy_pass_trailers: true, proxy_connect_timeout: connect, proxy_read_timeout: read, proxy_send_timeout: send, proxy_cache: None, proxy_method: None, proxy_set_body: None,
         proxy_pass_request_headers: true, proxy_pass_request_body: true, proxy_redirect: None, proxy_hide_header: level.grpc_hide_header.clone(), proxy_pass_header: level.grpc_pass_header.clone(), proxy_intercept_errors: level.grpc_intercept_errors,
         proxy_ignore_headers: level.grpc_ignore_headers.clone(), proxy_bind: level.grpc_bind.clone(), proxy_socket_keepalive: level.grpc_socket_keepalive,
-        proxy_ssl: level.grpc_ssl.clone(), proxy_next_upstream: level.grpc_next_upstream.0.clone(), proxy_next_upstream_tries: level.grpc_next_upstream.1, proxy_next_upstream_timeout: level.grpc_next_upstream.2, proxy_store: None, proxy_limit_rate: Default::default(),
+        proxy_ssl: level.grpc_ssl.clone(), proxy_next_upstream: level.grpc_next_upstream.0.clone(), proxy_next_upstream_tries: level.grpc_next_upstream.1, proxy_next_upstream_timeout: level.grpc_next_upstream.2, proxy_store: None, proxy_limit_rate: Default::default(), proxy_force_ranges: false,
         passed: None, ..level.clone()
     })
 }
