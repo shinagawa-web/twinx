@@ -49,7 +49,7 @@ impl Builder<'_> {
                     if default && quic { s.quic_defaults.extend_from_slice(&addrs); }
                     let opts = params.opts;
                     if let Some(n) = params.backlog { s.backlogs.extend(addrs.iter().map(|addr| (addr.clone(), n))); }
-                    if params.buffers != [None; 2] { s.buffers.extend(addrs.iter().map(|addr| (addr.clone(), params.buffers))); }
+                    if params.buffers != [None; 2] { s.buffers.extend(addrs.iter().map(|addr| (addr.clone(), (quic, params.buffers)))); }
                     if opts != SockOpts::default() { s.sockopts.extend(addrs.iter().filter(|_| !quic).map(|addr| (addr.clone(), opts))); }
                     if quic {
                         let has = |w: &str| d.args[1..].iter().any(|a| a == w || a.split_once('=').is_some_and(|(n, _)| n == w));

@@ -105,9 +105,12 @@ fn open(config: &Config, kept: &[(UdpSocket, SocketAddr)], fresh: &[SocketAddr])
     let reused: HashSet<SocketAddr> = config.servers.iter().flat_map(|s| &s.reuseport).filter(|r| r.1).map(|r| r.0).collect();
     let reuseport = |addr: SocketAddr| reused.contains(&addr);
     let ipv6only = |addr: SocketAddr| !config.servers.iter().any(|s| s.ipv6only_off.contains(&(addr, true)));
+    let sizes = crate::http::first(config.servers.iter().flat_map(|s| &s.buffers).filter(|b| b.1.0));
+    let buffers = |addr: SocketAddr| sizes.get(&addr).map(|b| b.1).unwrap_or_default();
     let clones = |addr: SocketAddr| if reuseport(addr) && config.master_process { config.workers.max(1) } else { 1 };
-    let get = |addr: SocketAddr, n: usize| kept.iter().filter(|o| o.1 == addr && !fresh.contains(&addr)).nth(n).map_or_else(|| udp(addr, reuseport(addr), ipv6only(addr)), |o| -> std::io::Result<UdpSocket> {
+    let get = |addr: SocketAddr, n: usize| kept.iter().filter(|o| o.1 == addr && !fresh.contains(&addr)).nth(n).map_or_else(|| udp(addr, reuseport(addr), ipv6only(addr), buffers(addr)), |o| -> std::io::Result<UdpSocket> {
         if reuseport(addr) { socket2::SockRef::from(&o.0).set_reuse_port(true)? }
+        resize(&socket2::SockRef::from(&o.0), buffers(addr))?;
         o.0.try_clone()
     });
     addrs.into_iter().flat_map(|addr| (0..clones(addr)).map(move |n| (addr, n))).map(|(addr, n)| get(addr, n).map(|s| (s, addr)).map_err(|e| format!("bind() to {addr} failed {}", crate::http::os_error(&e)))).collect()
@@ -121,12 +124,19 @@ fn own(sockets: &[(UdpSocket, SocketAddr)], worker: usize) -> Vec<(UdpSocket, So
     }).filter_map(|(_, (s, a))| Some((s.try_clone().ok()?, *a))).collect()
 }
 
-fn udp(addr: SocketAddr, reuseport: bool, ipv6only: bool) -> std::io::Result<UdpSocket> {
+fn resize(socket: &socket2::Socket, [rcvbuf, sndbuf]: [Option<usize>; 2]) -> std::io::Result<()> {
+    if let Some(n) = rcvbuf { socket.set_recv_buffer_size(n)?; }
+    if let Some(n) = sndbuf { socket.set_send_buffer_size(n)?; }
+    Ok(())
+}
+
+fn udp(addr: SocketAddr, reuseport: bool, ipv6only: bool, buffers: [Option<usize>; 2]) -> std::io::Result<UdpSocket> {
     let socket = socket2::Socket::new(socket2::Domain::for_address(addr), socket2::Type::DGRAM, None)?;
     socket.set_reuse_address(true)?;
     if reuseport { socket.set_reuse_port(true)?; }
     if addr.is_ipv6() { socket.set_only_v6(ipv6only)?; }
     socket.bind(&addr.into())?;
+    resize(&socket, buffers)?;
     Ok(socket.into())
 }
 
@@ -1882,6 +1892,24 @@ mod tests {
     }
 
     #[test]
+    fn buffers_of_a_quic_listen_go_to_the_quic_socket() {
+        let addr = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let config = |tcp: &str, quic: &str| {
+            let text = format!("events {{ }} http {{ server {{ ssl_reject_handshake on; listen {addr} ssl {tcp}; listen {addr} quic {quic}; }} }}");
+            crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap()
+        };
+        let sizes = |s: &UdpSocket| (socket2::SockRef::from(s).recv_buffer_size().unwrap(), socket2::SockRef::from(s).send_buffer_size().unwrap());
+        let default = sizes(&UdpSocket::bind("127.0.0.1:0").unwrap());
+        let mut kept = open(&config("rcvbuf=48k sndbuf=40k", ""), &[], &[]).unwrap();
+        assert_eq!(sizes(&kept[0].0), default);
+        for (quic, expected) in [("rcvbuf=24k sndbuf=20k", (24576, 20480)), ("rcvbuf=32k", (32768, 20480)), ("", (32768, 20480))] {
+            kept = open(&config("rcvbuf=48k sndbuf=40k", quic), &kept, &[]).unwrap();
+            let (rcvbuf, sndbuf) = sizes(&kept[0].0);
+            assert!([(rcvbuf, sndbuf), (rcvbuf / 2, sndbuf / 2)].contains(&expected), "{quic}: {rcvbuf} {sndbuf}");
+        }
+    }
+
+    #[test]
     fn reload_opens_fresh_sockets_for_bpf_grouped_addresses_and_keeps_the_others() {
         let grouped = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let plain = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
@@ -2073,7 +2101,7 @@ mod tests {
     fn quic_gso_off_sends_one_datagram_a_call() {
         crate::stream::block_on(async {
             let wrapped = || {
-                let socket = udp("127.0.0.1:0".parse().unwrap(), false, true).unwrap();
+                let socket = udp("127.0.0.1:0".parse().unwrap(), false, true, [None; 2]).unwrap();
                 socket.set_nonblocking(true).unwrap();
                 quinn::Runtime::wrap_udp_socket(&quinn::TokioRuntime, socket).unwrap()
             };
