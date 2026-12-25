@@ -1557,12 +1557,12 @@ impl ClientCertVerifier for AnyClient {
 
     fn verify_tls12_signature(&self, message: &[u8], cert: &CertificateDer, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
         signed(1, dss.scheme);
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.0)
+        signature_tls12(message, cert, dss, &self.0)
     }
 
     fn verify_tls13_signature(&self, message: &[u8], cert: &CertificateDer, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
         signed(1, dss.scheme);
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.0)
+        signature_tls13(message, cert, dss, &self.0)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -1591,10 +1591,10 @@ impl ServerCertVerifier for Proxied {
         Ok(ServerCertVerified::assertion())
     }
 
-    fn verify_tls12_signature(&self, m: &[u8], c: &CertificateDer, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> { rustls::crypto::verify_tls12_signature(m, c, d, &self.0) }
+    fn verify_tls12_signature(&self, m: &[u8], c: &CertificateDer, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> { signature_tls12(m, c, d, &self.0) }
 
     fn verify_tls13_signature(&self, message: &[u8], cert: &CertificateDer, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.0)
+        signature_tls13(message, cert, dss, &self.0)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -1621,6 +1621,39 @@ impl Verify {
     }
 }
 
+fn signature_tls12(message: &[u8], cert: &CertificateDer, dss: &DigitallySignedStruct, algorithms: &WebPkiSupportedAlgorithms) -> Result<HandshakeSignatureValid, rustls::Error> {
+    let bad = |e| rustls::Error::InvalidCertificate(e);
+    let (_, c) = X509Certificate::from_der(cert).map_err(|_| bad(rustls::CertificateError::BadEncoding))?;
+    let key = c.public_key();
+    let (_, id) = Any::from_der(key.raw).and_then(|(_, k)| Any::from_der(k.data)).map_err(|_| bad(rustls::CertificateError::BadEncoding))?;
+    let (_, known) = algorithms.mapping.iter().find(|(s, _)| *s == dss.scheme).ok_or(rustls::PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme)?;
+    let valid = known.iter().any(|a| a.public_key_alg_id().as_ref() == id.data && a.verify_signature(&key.subject_public_key.data, message, dss.signature()).is_ok());
+    if valid { Ok(HandshakeSignatureValid::assertion()) } else { Err(bad(rustls::CertificateError::BadSignature)) }
+}
+
+fn signature_tls13(message: &[u8], cert: &CertificateDer, dss: &DigitallySignedStruct, algorithms: &WebPkiSupportedAlgorithms) -> Result<HandshakeSignatureValid, rustls::Error> {
+    let (_, c) = X509Certificate::from_der(cert).map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
+    rustls::crypto::verify_tls13_signature_with_raw_key(message, &c.public_key().raw.into(), dss, algorithms)
+}
+
+const KNOWN_EXTENSIONS: [&str; 15] = [
+    "2.16.840.1.113730.1.1",
+    "2.5.29.15",
+    "2.5.29.17",
+    "2.5.29.19",
+    "2.5.29.32",
+    "2.5.29.31",
+    "2.5.29.37",
+    "1.3.6.1.5.5.7.1.7",
+    "1.3.6.1.5.5.7.1.8",
+    "1.3.6.1.5.5.7.48.1.5",
+    "2.5.29.36",
+    "1.3.6.1.5.5.7.1.14",
+    "2.5.29.30",
+    "2.5.29.33",
+    "2.5.29.54",
+];
+
 fn verify_chain<'a>(end: &'a [u8], sent: &'a [CertificateDer], trusted: &'a [CertificateDer], crls: Option<&'a [Crl]>, depth: usize, last: bool) -> Result<Vec<X509Certificate<'a>>, &'static str> {
     let parse = |d: &'a [u8]| X509Certificate::from_der(d).ok().map(|(_, c)| c);
     let (anchors, sent): (Vec<_>, Vec<_>) = (trusted.iter().filter_map(|d| parse(d)).collect(), sent.iter().filter_map(|d| parse(d)).collect());
@@ -1643,8 +1676,10 @@ fn verify_chain<'a>(end: &'a [u8], sent: &'a [CertificateDer], trusted: &'a [Cer
     let signs = |c: &X509Certificate| c.key_usage().is_ok_and(|u| u.is_none_or(|u| u.value.key_cert_sign()));
     let purpose = |c: &&X509Certificate| c.extended_key_usage().ok().flatten().is_some_and(|u| !if last { u.value.client_auth } else { u.value.server_auth });
     let self_issued = |c: &X509Certificate| c.subject().as_raw() == c.issuer().as_raw();
+    let unhandled = "unhandled critical extension";
     let mut below = 0;
     for (i, c) in chain.iter().enumerate() {
+        if c.extensions().iter().any(|e| e.critical && !KNOWN_EXTENSIONS.contains(&e.oid.to_id_string().as_str())) { errors.push(unhandled) }
         if i > 0 && (!signs(c) || !c.is_ca() && (c.version() != X509Version::V1 || !self_issued(c))) {
             errors.extend(["invalid CA certificate", "unsuitable certificate purpose"]);
         } else if !is_trusted(c) && purpose(&c) {
@@ -1665,7 +1700,7 @@ fn verify_chain<'a>(end: &'a [u8], sent: &'a [CertificateDer], trusted: &'a [Cer
         if chain.get(i + 1).is_some_and(|issuer| !signs(issuer)) { errors.push(usage) }
         if !c.validity().is_valid() { errors.push(if c.validity().not_before > ASN1Time::now() { "certificate is not yet valid" } else { "certificate has expired" }) }
     }
-    match if last || errors.contains(&usage) { errors.last() } else { errors.first() } { Some(e) => Err(e), None => Ok(chain) }
+    match if last || errors.contains(&usage) || errors.contains(&unhandled) { errors.last() } else { errors.first() } { Some(e) => Err(e), None => Ok(chain) }
 }
 
 fn for_name(cert: &X509Certificate, name: &str) -> bool {
@@ -2424,6 +2459,33 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert!(Arc::ptr_eq(&chosen(&[SignatureScheme::RSA_PSS_SHA256, SignatureScheme::ED25519]), &ed));
         assert!(Arc::ptr_eq(&chosen(&[SignatureScheme::RSA_PSS_SHA256]), &ed));
         assert!(Fixed::new(Vec::new()).choose(&[SignatureScheme::ED25519]).is_none());
+    }
+
+    #[test]
+    fn takes_only_the_signature_of_the_key_of_the_certificate() {
+        use rustls::internal::msgs::codec::Codec;
+        let algorithms = provider().signature_verification_algorithms;
+        let (ec, ed) = (SignatureScheme::ECDSA_NISTP256_SHA256, SignatureScheme::ED25519);
+        let sign = |key: &str, scheme| {
+            let key = provider().key_provider.load_private_key(PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap()).unwrap();
+            key.choose_scheme(&[scheme]).unwrap().sign(b"message").unwrap()
+        };
+        let checked = |message: &[u8], cert: &str, scheme: SignatureScheme, signature: &[u8]| {
+            let bytes = [&u16::from(scheme).to_be_bytes()[..], &(signature.len() as u16).to_be_bytes(), signature].concat();
+            let signed = DigitallySignedStruct::read_bytes(&bytes).unwrap();
+            [signature_tls12, signature_tls13].map(|verify| verify(message, &der(cert), &signed, &algorithms).is_ok())
+        };
+        for (cert, key, scheme, other, wrong) in [(CERT, KEY, ec, ED_CERT, ed), (ED_CERT, ED_KEY, ed, CERT, ec)] {
+            let good = sign(key, scheme);
+            let mut bad = good.clone();
+            *bad.last_mut().unwrap() ^= 1;
+            assert_eq!(checked(b"message", cert, scheme, &good), [true; 2]);
+            assert_eq!(checked(b"another", cert, scheme, &good), [false; 2]);
+            assert_eq!(checked(b"message", cert, scheme, &bad), [false; 2]);
+            assert_eq!(checked(b"message", cert, scheme, b""), [false; 2]);
+            assert_eq!(checked(b"message", cert, wrong, &good), [false; 2]);
+            assert_eq!(checked(b"message", other, scheme, &good), [false; 2]);
+        }
     }
 
     #[test]
