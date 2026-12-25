@@ -848,7 +848,12 @@ impl Evaluate for Var {
             Var::DocumentRoot => r.shared.files.borrow().as_ref()?.root(r, s),
             Var::FastcgiScriptName => r.shared.files.borrow().as_ref()?.fastcgi_split(r, |script, index, _| [script, index].concat()),
             Var::FastcgiPathInfo => r.shared.files.borrow().as_ref()?.fastcgi_split(r, |_, _, info| info.to_string()),
-            Var::RealpathRoot => twinx_engine::try_files::path_text(&std::fs::canonicalize(twinx_engine::try_files::os_path(&r.shared.files.borrow().as_ref()?.root(r, s))).ok()?),
+            Var::RealpathRoot => {
+                let files = r.shared.files.borrow();
+                let files = files.as_ref()?;
+                let root = if files.fixed_root() == Some("") { "/".to_string() } else { files.root(r, s) };
+                twinx_engine::try_files::path_text(&std::fs::canonicalize(twinx_engine::try_files::os_path(&root)).ok()?)
+            }
             Var::RequestFilename => r.shared.files.borrow().as_ref()?.filename(r, s)?,
             Var::RequestId => r.shared.id.get_or_init(request_id).clone(),
             Var::InvalidReferer => {
@@ -1376,6 +1381,8 @@ pub(crate) mod tests {
         r.shared.rewritten.set(false);
         *r.shared.files.borrow_mut() = Some(Files { root: "/".into(), ..Files::default() });
         assert_eq!(Template::parse("$realpath_root").unwrap().render(&r, &Sent::default()), "/");
+        *r.shared.files.borrow_mut() = Some(Files::default());
+        assert_eq!(t.render(&r, &Sent::default()), "[][/a][/]");
         let fcgi = Template::parse("[$fastcgi_script_name][$fastcgi_path_info]").unwrap();
         assert_eq!(fcgi.render(&r, &Sent::default()), "[/a][]");
         let split = |uri: &str| {

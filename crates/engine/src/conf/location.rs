@@ -63,7 +63,10 @@ impl Builder<'_> {
         match d.name.as_str() {
             "root" => {
                 root_variables(d).map_err(at)?;
-                let (path, text) = self.document_path(d.args[0].strip_suffix('/').filter(|p| p.starts_with('$')).unwrap_or(&d.args[0]));
+                let (path, text) = match d.args[0].strip_suffix('/') {
+                    Some("") => Default::default(),
+                    cut => self.document_path(cut.unwrap_or(&d.args[0])),
+                };
                 let vars = self.template(&text).map_err(at)?;
                 (level.root, level.root_vars, level.alias, level.alias_vars) = (path, vars.0.iter().any(|p| matches!(p, Part::Var(_))).then_some(vars), None, None);
                 level.root_written = Some(("root", Written { value: d.args[0].clone(), at: d.at.clone() }));
