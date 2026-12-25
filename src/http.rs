@@ -5675,7 +5675,7 @@ fn mp4(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
     }
     let (from, to) = data;
     let len = lead.len() as u64 + to - from;
-    let ctype = content_type(level, path.extension().and_then(|e| e.to_str()).unwrap_or_default());
+    let ctype = content_type(level, exten(&r.uri));
     let mut headers = vec![("Last-Modified".to_string(), expires::http_date(mtime as i64))];
     if level.etag { headers.push(("ETag".to_string(), format!("\"{mtime:x}-{len:x}\""))) }
     headers.push(("Accept-Ranges".to_string(), "bytes".to_string()));
@@ -5712,7 +5712,7 @@ fn flv(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
     let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
     let (lead, from) = start.map_or((Vec::new(), 0), |start| (FLV_HEADER.to_vec(), start));
     let len = lead.len() as u64 + size - from;
-    let ctype = content_type(level, path.extension().and_then(|e| e.to_str()).unwrap_or_default());
+    let ctype = content_type(level, exten(&r.uri));
     let mut headers = vec![("Last-Modified".to_string(), expires::http_date(mtime as i64))];
     if level.etag { headers.push(("ETag".to_string(), format!("\"{mtime:x}-{len:x}\""))) }
     headers.push(("Accept-Ranges".to_string(), "bytes".to_string()));
@@ -5933,7 +5933,7 @@ fn file_at(level: &Level, r: &Request, path: PathBuf) -> Response {
     if r.method == "POST" { return special(405); }
     let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
     let modified = expires::http_date(mtime as i64);
-    let ctype = content_type(level, path.extension().and_then(|e| e.to_str()).unwrap_or_default());
+    let ctype = content_type(level, exten(&r.uri));
     let mut headers = Vec::with_capacity(4);
     headers.push(("Last-Modified".into(), modified.into()));
     headers.extend(gz.as_ref().map(|_| ("Content-Encoding".into(), "gzip".into())));
@@ -5989,7 +5989,7 @@ fn content_type(level: &Level, ext: &str) -> Cow<'static, str> {
 }
 
 fn exten(uri: &str) -> &str {
-    uri.rsplit('/').next().and_then(|last| last.rsplit_once('.')).map_or("", |(_, ext)| ext)
+    uri.rsplit('/').next().and_then(|last| last.rsplit_once('.')).filter(|(name, _)| !name.is_empty()).map_or("", |(_, ext)| ext)
 }
 
 fn gzip_ok(r: &Request, level: &Level, resp: Option<&Response>) -> bool {
@@ -8225,7 +8225,7 @@ pub(crate) mod tests {
 
     #[test]
     fn return_types_by_the_extension_of_the_uri() {
-        assert_eq!([exten("/a.html"), exten("/a.b/c"), exten("/a/b.tar.GZ"), exten("/")], ["html", "", "GZ", ""]);
+        assert_eq!([exten("/a.html"), exten("/a.b/c"), exten("/a/b.tar.GZ"), exten("/"), exten("/.html"), exten("/a/..html")], ["html", "", "GZ", "", "", "html"]);
         let text = "http { server { location / { return 200 ok; } location /t/ { types { text/x x; } default_type a/b; return 200 ok; } } }";
         let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         for (uri, ctype) in [("/a.html", "text/html"), ("/a.HTML", "text/html"), ("/a", "text/plain"), ("/t/a.x", "text/x"), ("/t/a.html", "a/b")] {
