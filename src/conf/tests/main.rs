@@ -289,6 +289,7 @@ fn reading_http_stream_and_mail_takes_machine_facts_from_the_host_only() {
     let read = super::super::read(&main, Path::new("/p"), &Fake, None).unwrap_or_else(|r| panic!("{}", r.error));
     let addr = |port: u16| SocketAddr::from(([10, 0, 0, 1], port));
     let both = |port: u16| vec![addr(port), SocketAddr::from(([10, 0, 0, 2], port))];
+    let sockets = |port: u16| both(port).into_iter().map(Into::into).collect::<Vec<twinx_engine::addr::Socket>>();
     let pass = || Some(vec![crate::stream_proxy::Piece::Text("10.0.0.1:9002".into())]);
     assert_eq!(read.error, Ok(()));
     assert_eq!((read.config.workers, read.config.user.as_ref().map(|u| (u.uid, u.gid))), (6, Some((33, 34))));
@@ -299,7 +300,7 @@ fn reading_http_stream_and_mail_takes_machine_facts_from_the_host_only() {
     assert_eq!(read.implicit.values().map(|(_, a)| a.clone()).collect::<Vec<_>>(), [[Addr::Inet(addr(8082)), Addr::Inet("[::2]:8082".parse().unwrap())]]);
     assert_eq!((&read.stream[0].server.listen, &read.stream[0].level.pass_to), (&both(9000).into_iter().map(Into::into).collect::<Vec<twinx_engine::addr::Socket>>(), &pass()));
     assert_eq!(read.stream_groups[0].peers.iter().map(|p| (&*p.name, p.addr.clone())).collect::<Vec<_>>(), both(9001).into_iter().map(|a| ("backend:9001", a.into())).collect::<Vec<_>>());
-    assert_eq!(read.mail.iter().map(|m| (m.server.name.as_str(), m.server.listen.clone(), m.server.auth_http.as_ref().map(|a| crate::unix::of(&a.addr)))).collect::<Vec<_>>(), [("fake", both(25), Some(addr(81))), ("mx", both(26), Some(addr(81)))]);
+    assert_eq!(read.mail.iter().map(|m| (m.server.name.as_str(), m.server.listen.clone(), m.server.auth_http.as_ref().map(|a| crate::unix::of(&a.addr)))).collect::<Vec<_>>(), [("fake", sockets(25), Some(addr(81))), ("mx", sockets(26), Some(addr(81)))]);
     let analyzed = super::super::read(&main, Path::new("/p"), &Fake, Some(&mut Vec::new())).unwrap_or_else(|r| panic!("{}", r.error));
     assert_eq!(analyzed.error, Ok(()));
     assert_eq!((analyzed.mail[0].server.name.as_str(), &analyzed.stream[0].level.pass_to), ("fake", &pass()));

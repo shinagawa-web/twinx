@@ -79,7 +79,7 @@ pub fn bind_failures(main: &[Directive], Accepted { config, stream, mail, .. }: 
                 of(false, &s.listen, &s.sockets).into_iter().chain(of(true, &s.udp_listen, &s.udp_sockets))
             }))),
             "mail" => sockets.extend(own_sockets(mail.iter().map(|s| &s.server).flat_map(|s| {
-                s.listen.iter().map(|a| listened(Socket::from(*a), false, s.binds.contains(a), s.sockets.iter().find(|g| g.0 == *a).map(|g| &g.1)))
+                s.listen.iter().map(|a| listened(a.clone(), false, s.binds.contains(a), s.sockets.iter().find(|g| g.0 == *a).map(|g| &g.1)))
             }))),
             _ => {}
         }

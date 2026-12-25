@@ -499,7 +499,7 @@ impl<'a> Context<'a> {
         let Client { number, peer, addr, .. } = self.client;
         let starttls = if self.starttls { " using starttls" } else { "" };
         let action = if action.is_empty() { String::new() } else { format!(" while {action}") };
-        let mut line = [format!("*{number} ").as_bytes(), text, format!("{action}, client: {}{starttls}, server: {addr}", peer.ip()).as_bytes()].concat();
+        let mut line = [format!("*{number} ").as_bytes(), text, format!("{action}, client: {}{starttls}, server: {}", crate::unix::ip(peer), crate::unix::show(addr)).as_bytes()].concat();
         if !self.login.is_empty() { line.extend([b", login: \"", self.login, b"\""].concat()) }
         if let Some(up) = self.upstream { line.extend(format!(", upstream: {}:{}", up.ip(), up.port()).into_bytes()) }
         line
@@ -535,6 +535,7 @@ fn valid_host(name: &str) -> bool {
 
 async fn client_host(server: &Server, ip: std::net::IpAddr) -> String {
     let Some((resolver, timeout)) = &server.resolver else { return UNAVAILABLE.into() };
+    if crate::geo::stand_in(ip) { return TEMPUNAVAIL.into() }
     let unresolved = |none: bool| if none { UNAVAILABLE } else { TEMPUNAVAIL }.to_string();
     let host = match resolver.reverse(ip, *timeout).await {
         Ok(host) if valid_host(&host) => host,
@@ -586,7 +587,7 @@ fn auth_request(server: &Server, a: &AuthHttp, c: &Credentials, (salt, attempt, 
         "Auth-SMTP-Helo: {}\r\nAuth-SMTP-From: {}\r\nAuth-SMTP-To: {}\r\n", String::from_utf8_lossy(&m.helo), String::from_utf8_lossy(&m.from), String::from_utf8_lossy(&m.to)));
     format!(
         "GET {} HTTP/1.0\r\nHost: {}\r\nAuth-Method: {}\r\nAuth-User: {}\r\nAuth-Pass: {}\r\n{salt}Auth-Protocol: {protocol}\r\nAuth-Login-Attempt: {attempt}\r\nClient-IP: {}\r\n{host}{proxied}{envelope}{}{}\r\n",
-        a.uri, a.host, c.method, escape(&c.login), escape(&c.passwd), client.peer.ip(), ssl_headers(server, ssl), server.auth_http_headers
+        a.uri, a.host, c.method, escape(&c.login), escape(&c.passwd), crate::unix::ip(&client.peer), ssl_headers(server, ssl), server.auth_http_headers
     ).into_bytes()
 }
 
@@ -1155,9 +1156,9 @@ fn hello(esmtp: bool, name: &[u8]) -> Vec<u8> {
 }
 
 fn xclient(server: &Server, client: &Client, login: &[u8]) -> Vec<u8> {
-    let v6 = if client.peer.is_ipv6() { "IPV6:" } else { "" };
+    let v6 = if client.peer.is_ipv6() && !crate::unix::is(&client.peer) { "IPV6:" } else { "" };
     let login = if login.is_empty() || server.smtp_auth { String::new() } else { format!(" LOGIN={}", xtext(login)) };
-    format!("XCLIENT ADDR={v6}{}{login} NAME={}\r\n", client.peer.ip(), client.host).into_bytes()
+    format!("XCLIENT ADDR={v6}{}{login} NAME={}\r\n", crate::unix::ip(&client.peer), client.host).into_bytes()
 }
 
 async fn smtp_login(of: Context<'_>, addr: SocketAddr, state: &Smtp, (passwd, none): (Option<&[u8]>, bool)) -> Result<(Io, Vec<u8>), Refusal> {
@@ -1191,20 +1192,20 @@ pub fn serve(server: Arc<Server>, tcp: TcpStream, addrs: (SocketAddr, SocketAddr
 }
 
 async fn session(server: Arc<Server>, mut tcp: TcpStream, (peer, addr, number): (SocketAddr, SocketAddr, u64)) {
-    info(&server, &format!("*{number} client {peer} connected to {addr}"));
+    info(&server, &format!("*{number} client {} connected to {}", crate::unix::show(&peer), crate::unix::show(&addr)));
     let local = tcp.local_addr().unwrap_or(addr);
     let deadline = tokio::time::Instant::now() + server.timeout;
     let proxied = if server.proxy_protocol.contains(&addr) {
         match tokio::time::timeout_at(deadline, crate::proxy_protocol::read(&mut tcp)).await {
             Ok(Ok(p)) => Some(p),
             Ok(Err(_)) => return,
-            Err(_) => return info(&server, &format!("*{number} client timed out (110: Connection timed out) while reading PROXY protocol, client: {}, server: {addr}", peer.ip())),
+            Err(_) => return info(&server, &format!("*{number} client timed out (110: Connection timed out) while reading PROXY protocol, client: {}, server: {}", crate::unix::ip(&peer), crate::unix::show(&addr))),
         }
     } else { None };
     let trusted = server.real_ip_from.iter().any(|n| n.matches(crate::geo::mapped(peer.ip())));
     let peer = proxied.as_ref().and_then(|p| p.src).filter(|a| trusted && !crate::geo::stand_in(a.ip())).unwrap_or(peer);
     let mut client = Client { number, peer, local, addr, proxied, host: String::new() };
-    let during = |what: &str, action: &str| info(&server, &format!("*{number} {what} while {action}, client: {}, server: {addr}", peer.ip()));
+    let during = |what: &str, action: &str| info(&server, &format!("*{number} {what} while {action}, client: {}, server: {}", crate::unix::ip(&peer), crate::unix::show(&addr)));
     let state = |what: &str| during(what, "in auth state");
     let salt = salt(&server);
     let mut io = Io::new(Stream::Tcp(tcp), server.timeout);
