@@ -164,11 +164,15 @@ fn private_key(key: &Path, passwords: Option<&Path>, kept: bool) -> Result<(Key,
         let (signing, asked) = crate::pkcs11::store_key(spec, crate::openssl_conf::load(), password)?;
         return Ok((Key::Signing(Arc::new(signing)), asked));
     }
+    let given = passwords.is_some();
     let passwords = passwords.unwrap_or_default();
     let path = stored(key);
     let text = read(&path, kept).map_err(|e| format!("cannot load certificate key \"{}\": {}", shown(key), bio_failed(&path, &e)))?;
     let text = String::from_utf8(text).unwrap_or_default();
     let encrypted = pkcs8::der::Document::from_pem(&text).ok().filter(|(label, _)| *label == "ENCRYPTED PRIVATE KEY").map(|(_, doc)| doc);
+    if given && let Some(e) = encrypted.as_ref().and_then(|doc| twinx_engine::tls_keys::illegal_scrypt(doc.as_bytes())) {
+        return Err(format!("cannot load certificate key \"{}\": PEM_read_bio_PrivateKey() failed (SSL: {e})", shown(key)));
+    }
     let decrypt = |doc: &pkcs8::der::Document| passwords.lines().find_map(|p| pkcs8::EncryptedPrivateKeyInfoRef::try_from(doc.as_bytes()).ok()?.decrypt(p).ok());
     let found = match &encrypted { Some(doc) => decrypt(doc).map(|d| PrivateKeyDer::Pkcs8(d.as_bytes().to_vec().into())), None => PrivateKeyDer::from_pem_slice(text.as_bytes()).ok() };
     let found = found.filter(|k| provider().key_provider.load_private_key(k.clone_key()).is_ok());
@@ -2699,6 +2703,33 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         std::fs::write(&new, "c").unwrap();
         std::fs::rename(&new, &path).unwrap();
         assert_eq!(read(&path, true).unwrap(), b"c");
+    }
+
+    #[test]
+    fn a_scrypt_key_with_odd_numbers_is_refused() {
+        let (_, good) = pkcs8::der::Document::from_pem("-----BEGIN ENCRYPTED PRIVATE KEY-----\n\
+            MIHjME4GCSqGSIb3DQEFDTBBMCAGCSsGAQQB2kcECzATBAgZpGEy+lJyBwIBEAIB\n\
+            CAIBATAdBglghkgBZQMEASoEELkdySknU8HTRXS+jBpvaisEgZAVh97ZQTcYxdR8\n\
+            3yDXMhSNZ72Ou+TY0G8iLiu3iIZLN6GaFGfIMONNiGjHNj6VnDbHBZTBIgh6AxYU\n\
+            UL3Vsie7L1Fijb2ATIQ8EijTA5KSlOGLyP1iDUF/7I3No744U3sD9BPEcoKygNsg\n\
+            6Xcpm1biSIPIyEHOUMg1X4V//v6bffvJdPa7UCzsQ1mYfI94bRk=\n\
+            -----END ENCRYPTED PRIVATE KEY-----\n").unwrap();
+        let at = good.as_bytes().windows(9).position(|w| w == [2, 1, 16, 2, 1, 8, 2, 1, 1]).unwrap();
+        let dir = std::env::temp_dir().join(format!("twinx-scrypt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (key, passwords) = (dir.join("e.pem"), dir.join("passwords"));
+        std::fs::write(&passwords, "secret\n").unwrap();
+        let loaded = |n: u8, r: u8, p: u8| {
+            let mut der = good.as_bytes().to_vec();
+            der[at..at + 9].copy_from_slice(&[2, 1, n, 2, 1, r, 2, 1, p]);
+            std::fs::write(&key, format!("-----BEGIN ENCRYPTED PRIVATE KEY-----\n{}\n-----END ENCRYPTED PRIVATE KEY-----\n", base64(&der).as_bytes().chunks(64).map(|l| std::str::from_utf8(l).unwrap()).collect::<Vec<_>>().join("\n"))).unwrap();
+            private_key(&key, Some(&passwords), false).map(drop)
+        };
+        assert_eq!(loaded(16, 8, 1), Ok(()));
+        for (n, r, p) in [(0, 8, 1), (3, 8, 1), (16, 0, 1), (16, 8, 0)] {
+            assert_eq!(loaded(n, r, p), Err(format!("cannot load certificate key \"{}\": PEM_read_bio_PrivateKey() failed (SSL: error:030000AB:digital envelope routines::illegal scrypt parameters error:030000AB:digital envelope routines::illegal scrypt parameters)", key.display())));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
