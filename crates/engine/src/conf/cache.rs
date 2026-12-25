@@ -179,6 +179,14 @@ fn store_against_cache(before: &[Directive], d: &Directive) -> Result<(), String
     Err(crate::units::at(d, format!("\"{}\" directive is incompatible with \"{other}\"", d.name)))
 }
 
+fn store_of<'l>(level: &'l mut ReadLevel, directive: &str) -> &'l mut Option<Option<Template>> {
+    match directive.split_once('_').map_or("", |(module, _)| module) { "proxy" => &mut level.proxy_store, "scgi" => &mut level.scgi_store, "uwsgi" => &mut level.uwsgi_store, _ => &mut level.fastcgi_store }
+}
+
+fn cache_name_of<'l>(level: &'l mut ReadLevel, directive: &str) -> &'l mut Option<(usize, String)> {
+    match directive.split_once('_').map_or("", |(module, _)| module) { "proxy" => &mut level.proxy_cache_name, "scgi" => &mut level.scgi_cache_name, "uwsgi" => &mut level.uwsgi_cache_name, _ => &mut level.fastcgi_cache_name }
+}
+
 fn cache_valid(d: &Directive) -> Result<Vec<(Option<u16>, Duration)>, String> {
     let (time, statuses) = d.args.split_last().ok_or("invalid value")?;
     let time = seconds(time).map_err(|_| format!("invalid time value \"{time}\""))?;
@@ -353,7 +361,8 @@ impl Builder<'_> {
             "proxy_cache" | "fastcgi_cache" | "scgi_cache" | "uwsgi_cache" => {
                 store_against_cache(&block[..i], d)?;
                 self.cache_zone_check(d, ctx)?;
-                *match d.name.as_str() { "proxy_cache" => &mut level.proxy_cache_name, "scgi_cache" => &mut level.scgi_cache_name, "uwsgi_cache" => &mut level.uwsgi_cache_name, _ => &mut level.fastcgi_cache_name } = Some((std::ptr::from_ref(d) as usize, d.args[0].clone()));
+                *cache_name_of(level, &d.name) = Some((std::ptr::from_ref(d) as usize, d.args[0].clone()));
+                if d.args[0] != "off" { *store_of(level, &d.name) = None; }
             }
             "proxy_cache_valid" | "fastcgi_cache_valid" | "scgi_cache_valid" | "uwsgi_cache_valid" => {
                 let valid = block[..=i].iter().filter(|v| v.name == d.name).map(|v| cache_valid(v).map_err(|e| crate::units::at(v, e)));
@@ -434,7 +443,8 @@ impl Builder<'_> {
             "open_file_cache_errors" => level.open_file_cache_use.errors = flag(d).map_err(at)?,
             "proxy_store" | "fastcgi_store" | "scgi_store" | "uwsgi_store" => {
                 if !d.args[0].is_empty() || crate::nginx_version::before("1.27") { store_against_cache(&block[..i], d)?; }
-                *match d.name.as_str() { "proxy_store" => &mut level.proxy_store, "scgi_store" => &mut level.scgi_store, "uwsgi_store" => &mut level.uwsgi_store, _ => &mut level.fastcgi_store } = match d.args[0].as_str() { "off" => None, "" if crate::nginx_version::since("1.27") => return Err(at("empty path".into())), "on" => Some(None), a => Some(Some(self.template(a).map_err(at)?)) };
+                *store_of(level, &d.name) = match d.args[0].as_str() { "off" => None, "" if crate::nginx_version::since("1.27") => return Err(at("empty path".into())), "on" => Some(None), a => Some(Some(self.template(a).map_err(at)?)) };
+                if d.args[0] != "off" { *cache_name_of(level, &d.name) = None; }
             }
             "proxy_store_access" | "fastcgi_store_access" | "scgi_store_access" | "uwsgi_store_access" => *match d.name.as_str() { "proxy_store_access" => &mut level.proxy_store_access, "scgi_store_access" => &mut level.scgi_store_access, "uwsgi_store_access" => &mut level.uwsgi_store_access, _ => &mut level.fastcgi_store_access } = crate::dav::access(&d.args).map_err(at)?,
             _ => return Ok(false),
