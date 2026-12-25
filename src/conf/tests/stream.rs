@@ -407,7 +407,7 @@ fn stream_upstreams_and_error_logs_are_read() {
     assert_eq!(err("stream { upstream u { zone z 1m; server example.net resolve; } }"), "no port in upstream \"example.net\" in t.conf:1");
     let c = build_text("stream { resolver 127.0.0.1; upstream u { zone z 1m; server example.net resolve service=http; server example.org resolve service=_ldap._udp; } server { listen 127.0.0.1:9000; proxy_pass u; } }").unwrap();
     let g = c.stream[0].group.as_ref().unwrap();
-    assert_eq!(g.resolving.iter().map(|r| r.service.as_deref()).collect::<Vec<_>>(), [Some("_http._tcp.example.net"), Some("_ldap._udp.example.org")]);
+    assert_eq!(g.resolving.iter().map(|r| r.service.as_deref()).collect::<Vec<_>>(), [Some("http"), Some("_ldap._udp")]);
     assert_eq!(err("stream { upstream u { server example.net service=http; } }"), "service upstream \"example.net\" requires \"resolve\" parameter in t.conf:1");
     assert_eq!(err("stream { upstream u { zone z 1m; server example.net:80 resolve service=http; } }"), "service upstream \"example.net:80\" may not have port in t.conf:1");
     assert_eq!(err("stream { upstream u { zone z 1m; server 127.0.0.1 resolve service=http; } }"), "service upstream \"127.0.0.1\" requires domain name in t.conf:1");

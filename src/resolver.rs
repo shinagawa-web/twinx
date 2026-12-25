@@ -18,6 +18,8 @@ const RESEND: Duration = Duration::from_secs(5);
 const UNUSED: Duration = Duration::from_secs(30);
 const EMPTY: Duration = Duration::from_secs(10);
 const STEPS: usize = 128;
+const NOT_FOUND: u16 = 3;
+const TIMED_OUT: u16 = 110;
 const FOREVER: Duration = Duration::from_secs(u32::MAX as u64);
 
 const PTR: u16 = 12;
@@ -77,9 +79,9 @@ impl<K: Clone + Eq + Hash, V: Clone> Kept<K, V> {
     }
 }
 
-type Step = Option<(Vec<IpAddr>, Option<String>, Instant)>;
+type Step = Result<(Vec<IpAddr>, Option<String>, Instant), u16>;
 
-type Records = Option<(Vec<Record>, Instant)>;
+type Records = Result<(Vec<Record>, Instant), u16>;
 
 type Asking<T> = Mutex<HashMap<String, watch::Receiver<Option<T>>>>;
 
@@ -133,7 +135,7 @@ fn after(valid: Duration) -> Instant {
 enum Reply {
     Ignore,
     Truncated,
-    Failed,
+    Failed(u16),
     NotFound,
     Found(Vec<IpAddr>, Option<String>, u32),
     Named(String, u32),
@@ -152,40 +154,53 @@ impl Resolver {
     pub async fn resolve(&self, name: &str, timeout: Duration) -> Option<Vec<IpAddr>> {
         let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
         if !queried(&name) { return None; }
-        self.lookup(&name, Instant::now() + timeout, 0).await.map(|(addrs, _)| addrs).filter(|addrs| !addrs.is_empty())
+        self.lookup(&name, Instant::now() + timeout, 0).await.ok().map(|(addrs, _)| addrs).filter(|addrs| !addrs.is_empty())
     }
 
-    pub async fn renew(&self, name: &str, timeout: Duration) -> (Option<Vec<IpAddr>>, Instant) {
+    pub async fn renew(&self, name: &str, timeout: Duration, log: bool) -> (Option<Vec<IpAddr>>, Instant) {
         let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
-        let found = if queried(&name) { self.lookup(&name, Instant::now() + timeout, 0).await } else { None };
+        let found = if queried(&name) { self.lookup(&name, Instant::now() + timeout, 0).await } else { Err(NOT_FOUND) };
+        if let Some(state) = state(&found).filter(|_| log) { self.unresolved(&name, state, "") }
         match found {
-            Some((addrs, until)) => (Some(addrs), until),
-            None => (None, after(self.valid.unwrap_or(EMPTY))),
+            Ok((addrs, until)) => (Some(addrs), until),
+            Err(_) => (None, after(self.valid.unwrap_or(EMPTY))),
         }
     }
 
-    pub async fn service(&self, name: &str, timeout: Duration) -> (Option<Vec<Service>>, Instant) {
+    fn unresolved(&self, what: &str, state: u16, about: &str) {
+        let msg = format!("{what} could not be resolved ({state}: {})", reason(state));
+        crate::http::log_about(self.logs.get().map_or(&[], Vec::as_slice), "error", &msg, (0, &format!("{about}\n")));
+    }
+
+    pub async fn service(&self, name: &str, timeout: Duration, log: Option<(&str, &str)>) -> (Option<Vec<Service>>, Instant) {
         let failed = (None, after(self.valid.unwrap_or(EMPTY)));
         let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
+        let log = log.map(|(service, host)| (service, host.strip_suffix('.').unwrap_or(host)));
+        let unresolved = |state| if let Some((service, host)) = log { self.unresolved(&format!("service {service} of {host}"), state, "") };
         let cached = self.services.lock().unwrap().get(&name, Instant::now());
         let (mut records, mut until) = match cached {
             Some(found) => found,
-            None => match shared(&self.asking_services, &name, Instant::now() + timeout, || self.ask_service(&name, timeout)).await.flatten() {
-                Some(found) => {
+            None => match shared(&self.asking_services, &name, Instant::now() + timeout, || self.ask_service(&name, timeout)).await.unwrap_or(Err(TIMED_OUT)) {
+                Ok(found) => {
                     self.services.lock().unwrap().insert(name.clone(), found.0.clone(), found.1, Instant::now());
                     found
                 }
-                None => return failed,
+                Err(state) => { unresolved(state); return failed }
             },
         };
-        if records.is_empty() { return (Some(Vec::new()), until) }
+        if records.is_empty() { unresolved(NOT_FOUND); return (Some(Vec::new()), until) }
         records.sort_by_key(|r| r.0);
-        let mut found = Vec::new();
+        let (mut found, mut states) = (Vec::new(), Vec::new());
         for (_, _, _, target) in &records {
             let target = target.to_ascii_lowercase();
-            found.push(if queried(&target) { self.lookup(&target, Instant::now() + timeout, 0).await.map(|(a, u)| { if !a.is_empty() { until = until.min(u) } a }) } else { None });
+            let answer = if queried(&target) { self.lookup(&target, Instant::now() + timeout, 0).await } else { Err(NOT_FOUND) };
+            let state = state(&answer);
+            if let (Some(state), Some((service, host))) = (state, log) { self.unresolved(&target, state, &format!(" while resolving service {service} of {host}")) }
+            states.extend(state);
+            found.push(answer.ok().map(|(a, u)| { if !a.is_empty() { until = until.min(u) } a }));
         }
         if found.iter().all(|f| f.as_ref().is_none_or(Vec::is_empty)) {
+            unresolved(if states.contains(&NOT_FOUND) { NOT_FOUND } else { states[0] });
             return (found.iter().any(Option::is_some).then(Vec::new), until)
         }
         let mut random = [0u8; 8];
@@ -197,13 +212,14 @@ impl Resolver {
         let mut asked = name.to_string();
         let mut depth = 0;
         loop {
-            if !queried(&asked) { return None }
+            if !queried(&asked) { return Err(NOT_FOUND) }
             let first = self.next.fetch_add(1, Ordering::Relaxed);
             match self.query(&asked, &[SRV], first, Instant::now() + timeout).await.pop() {
                 Some(Reply::Services(records, Some(alias), _)) if records.is_empty() && depth < 10 => { asked = alias; depth += 1 }
-                Some(Reply::Services(records, _, ttl)) => return Some((records, after(self.valid.unwrap_or(if ttl == u32::MAX { EMPTY } else { Duration::from_secs(ttl as u64) })))),
-                Some(Reply::NotFound) => return Some((Vec::new(), after(self.valid.unwrap_or(EMPTY)))),
-                _ => return None,
+                Some(Reply::Services(records, _, ttl)) => return Ok((records, after(self.valid.unwrap_or(if ttl == u32::MAX { EMPTY } else { Duration::from_secs(ttl as u64) })))),
+                Some(Reply::NotFound) => return Ok((Vec::new(), after(self.valid.unwrap_or(EMPTY)))),
+                Some(Reply::Failed(state)) => return Err(state),
+                _ => return Err(TIMED_OUT),
             }
         }
     }
@@ -223,37 +239,38 @@ impl Resolver {
         }
     }
 
-    async fn lookup(&self, name: &str, deadline: Instant, depth: usize) -> Option<(Vec<IpAddr>, Instant)> {
-        if depth > 10 { return None; }
+    async fn lookup(&self, name: &str, deadline: Instant, depth: usize) -> Result<(Vec<IpAddr>, Instant), u16> {
+        if depth > 10 { return Err(NOT_FOUND); }
         let cached = self.cache.lock().unwrap().get(name, Instant::now());
-        if let Some((addrs, until)) = cached { return Some((rotated(addrs, random()), until)) }
-        let (addrs, cname, until) = shared(&self.asking, name, deadline, || self.ask(name, deadline)).await.flatten()?;
+        if let Some((addrs, until)) = cached { return Ok((rotated(addrs, random()), until)) }
+        let (addrs, cname, until) = shared(&self.asking, name, deadline, || self.ask(name, deadline)).await.unwrap_or(Err(TIMED_OUT))?;
         let (addrs, until) = match cname.filter(|_| addrs.is_empty()) {
             Some(alias) => Box::pin(self.lookup(&alias, deadline, depth + 1)).await.map(|(a, u)| (a, u.min(until)))?,
-            None if addrs.is_empty() => return Some((addrs, until)),
+            None if addrs.is_empty() => return Ok((addrs, until)),
             None => (addrs, until),
         };
         self.cache.lock().unwrap().insert(name.to_string(), addrs.clone(), until, Instant::now());
-        Some((addrs, until))
+        Ok((addrs, until))
     }
 
     async fn ask(&self, name: &str, deadline: Instant) -> Step {
         let first = self.next.fetch_add(1, Ordering::Relaxed);
         let replies = self.query(name, &self.types, first, deadline).await;
+        let last = replies.iter().rev().find_map(|r| match r { Reply::Failed(state) => Some(*state), Reply::NotFound => Some(NOT_FOUND), _ => None }).unwrap_or(TIMED_OUT);
         let (mut addrs, mut cname, mut ttl) = (Vec::new(), None, u32::MAX);
         for reply in replies {
-            let (found, alias, t) = match reply { Reply::Found(found, alias, t) => (found, alias, t), Reply::NotFound => (Vec::new(), None, u32::MAX), _ => return None };
+            let (found, alias, t) = match reply { Reply::Found(found, alias, t) => (found, alias, t), Reply::NotFound => (Vec::new(), None, u32::MAX), _ => return Err(last) };
             cname = alias.filter(|_| found.is_empty());
             ttl = if found.is_empty() && cname.is_none() { ttl } else { ttl.min(t) };
             addrs.extend(found);
         }
         addrs.sort_by_key(IpAddr::is_ipv6);
         let valid = if ttl == u32::MAX { EMPTY } else { Duration::from_secs(ttl as u64) };
-        Some((addrs, cname, after(self.valid.unwrap_or(valid))))
+        Ok((addrs, cname, after(self.valid.unwrap_or(valid))))
     }
 
     async fn query(&self, name: &str, types: &[u16], first: usize, deadline: Instant) -> Vec<Reply> {
-        let Some(ids) = ids(types.len()) else { return types.iter().map(|_| Reply::Failed).collect() };
+        let Some(ids) = ids(types.len()) else { return types.iter().map(|_| Reply::Failed(TIMED_OUT)).collect() };
         let queries: Vec<_> = types.iter().zip(ids).map(|(&qtype, id)| (qtype, id, encode(id, name, qtype))).collect();
         let (mut replies, mut waiting) = (Vec::new(), (0..queries.len()).collect::<Vec<_>>());
         let mut sockets: Vec<Option<UdpSocket>> = self.servers.iter().map(|_| None).collect();
@@ -271,12 +288,12 @@ impl Resolver {
                 let Ok(n) = tokio::time::timeout(left, receive(&mut sockets, &mut buf)).await else { break };
                 let Some((at, reply)) = waiting.iter().enumerate().map(|(at, &i)| (at, decode(&buf[..n], queries[i].1, name, queries[i].0))).find(|(_, r)| *r != Reply::Ignore) else { continue };
                 let (qtype, id, query) = &queries[waiting.remove(at)];
-                let reply = if reply == Reply::Truncated { tcp(server, query, deadline).await.map_or(Reply::Failed, |a| decode(&a, *id, name, *qtype)) } else { reply };
+                let reply = if reply == Reply::Truncated { tcp(server, query, deadline).await.map_or(Reply::Failed(TIMED_OUT), |a| decode(&a, *id, name, *qtype)) } else { reply };
                 replies.push(reply);
             }
             if waiting.is_empty() || Instant::now() >= deadline { break; }
         }
-        replies.resize_with(queries.len(), || Reply::Failed);
+        replies.resize_with(queries.len(), || Reply::Failed(TIMED_OUT));
         replies
     }
 }
@@ -386,6 +403,29 @@ fn arpa(ip: IpAddr) -> String {
     }
 }
 
+pub fn service_name(service: &str, host: &str) -> String {
+    if service.starts_with('_') { format!("{service}.{host}") } else { format!("_{service}._tcp.{host}") }
+}
+
+fn state(found: &Result<(Vec<IpAddr>, Instant), u16>) -> Option<u16> {
+    match found {
+        Ok((addrs, _)) => addrs.is_empty().then_some(NOT_FOUND),
+        Err(state) => Some(*state),
+    }
+}
+
+fn reason(state: u16) -> &'static str {
+    match state {
+        1 => "Format error",
+        2 => "Server failure",
+        NOT_FOUND => "Host not found",
+        4 => "Unimplemented",
+        5 => "Operation refused",
+        TIMED_OUT => "Operation timed out",
+        _ => "Unknown error",
+    }
+}
+
 fn queried(name: &str) -> bool {
     name.split('.').all(|l| (1..=255).contains(&l.len()))
 }
@@ -449,7 +489,7 @@ fn answer(msg: &[u8], id: u16, asked: &str, qtype: u16) -> Option<Reply> {
     let rcode = flags & 0xf;
     if question != asked || rcode == 1 { return Some(Reply::Ignore); }
     if rcode == 3 { return Some(Reply::NotFound); }
-    if rcode != 0 { return Some(Reply::Failed); }
+    if rcode != 0 { return Some(Reply::Failed(if rcode > 5 { TIMED_OUT } else { rcode })); }
     if flags & 0x0200 != 0 { return Some(Reply::Truncated); }
     if qtype == PTR { return Some(pointer(msg, at + 4, word(6)?)) }
     let (mut at, mut addrs, mut alias, mut ttl) = (at + 4, Vec::new(), None, u32::MAX);
@@ -477,15 +517,15 @@ fn answer(msg: &[u8], id: u16, asked: &str, qtype: u16) -> Option<Reply> {
 fn pointer(msg: &[u8], mut at: usize, count: u16) -> Reply {
     let word = |at: usize| msg.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
     for _ in 0..count {
-        let Some(next) = skip(msg, at) else { return Reply::Failed };
-        let (Some(kind), Some(len), Some(ttl)) = (word(next), word(next + 8), msg.get(next + 4..next + 8)) else { return Reply::Failed };
+        let Some(next) = skip(msg, at) else { return Reply::Failed(TIMED_OUT) };
+        let (Some(kind), Some(len), Some(ttl)) = (word(next), word(next + 8), msg.get(next + 4..next + 8)) else { return Reply::Failed(TIMED_OUT) };
         if kind == PTR {
             let found = (len > 0).then(|| name(msg, next + 10)).flatten();
-            return found.map_or(Reply::Failed, |(host, _)| Reply::Named(host, u32::from_be_bytes([ttl[0], ttl[1], ttl[2], ttl[3]])));
+            return found.map_or(Reply::Failed(TIMED_OUT), |(host, _)| Reply::Named(host, u32::from_be_bytes([ttl[0], ttl[1], ttl[2], ttl[3]])));
         }
         at = next + 10 + usize::from(len);
     }
-    Reply::Failed
+    Reply::Failed(TIMED_OUT)
 }
 
 #[cfg(test)]
@@ -533,13 +573,13 @@ mod tests {
         assert_eq!(decode(&a, 7, "x.b", A), Reply::Ignore);
         assert_eq!(decode(&a[..a.len() - 1], 7, "a.b", A), Reply::Ignore);
         assert_eq!(decode(&reply(0x8181, &[]), 7, "a.b", A), Reply::Ignore);
-        assert_eq!(decode(&reply(0x8182, &[]), 7, "a.b", A), Reply::Failed);
+        assert_eq!(decode(&reply(0x8182, &[]), 7, "a.b", A), Reply::Failed(2));
         assert_eq!(decode(&reply(0x8380, &[]), 7, "a.b", A), Reply::Truncated);
         assert_eq!(decode(&reply(0x8180, &[(1, 1, &[1, 2])]), 7, "a.b", A), Reply::Ignore);
         assert_eq!(decode(&reply(0x8183, &[]), 7, "a.b", PTR), Reply::NotFound);
         assert_eq!(decode(&reply(0x8180, &[(5, 1, &[1, b'c', 0xc0, 14]), (12, 60, &[1, b'h', 0])]), 7, "a.b", PTR), Reply::Named("h".into(), 60));
-        assert_eq!(decode(&reply(0x8180, &[(12, 60, &[])]), 7, "a.b", PTR), Reply::Failed);
-        assert_eq!(decode(&reply(0x8180, &[(39, 60, &[1, b'h', 0])]), 7, "a.b", PTR), Reply::Failed);
+        assert_eq!(decode(&reply(0x8180, &[(12, 60, &[])]), 7, "a.b", PTR), Reply::Failed(TIMED_OUT));
+        assert_eq!(decode(&reply(0x8180, &[(39, 60, &[1, b'h', 0])]), 7, "a.b", PTR), Reply::Failed(TIMED_OUT));
         assert_eq!(arpa("127.0.0.1".parse().unwrap()), "1.0.0.127.in-addr.arpa");
         assert!(arpa("::1".parse().unwrap()).starts_with("1.0.0.0.") && arpa("::1".parse().unwrap()).ends_with(".0.ip6.arpa"));
     }
@@ -720,25 +760,25 @@ mod tests {
     fn an_answer_is_kept_for_the_longest_time_a_configuration_can_give() {
         let r = server_with(|t| if t == A { reply(0x8180, &[(1, 60, &[127, 0, 0, 9])]) } else { reply(0x8180, &[]) }, &["valid=9223372036854775807s"]);
         assert_eq!(r.0.valid, Some(Duration::from_secs(i64::MAX as u64)));
-        let (found, until) = block_on(r.renew("a.b", Duration::from_secs(5)));
+        let (found, until) = block_on(r.renew("a.b", Duration::from_secs(5), false));
         assert_eq!(found, Some(vec!["127.0.0.9".parse().unwrap()]));
         assert!(until > Instant::now() + Duration::from_secs(1 << 31));
         assert_eq!(block_on(r.resolve("a.b", Duration::from_millis(1))), found);
-        assert!(block_on(r.service("a.b", Duration::from_millis(1))).1 > Instant::now() + Duration::from_secs(1 << 31));
+        assert!(block_on(r.service("a.b", Duration::from_millis(1), None)).1 > Instant::now() + Duration::from_secs(1 << 31));
     }
 
     #[test]
     fn renewing_tells_an_empty_answer_from_a_failed_one() {
         let empty = server(|_| reply(0x8180, &[]));
-        let (addrs, until) = block_on(empty.renew("a.b", Duration::from_secs(5)));
+        let (addrs, until) = block_on(empty.renew("a.b", Duration::from_secs(5), false));
         assert_eq!(addrs, Some(Vec::new()));
         assert!(until > Instant::now() + Duration::from_secs(9));
         let gone = server(|_| reply(0x8183, &[]));
-        assert_eq!(block_on(gone.renew("a.b", Duration::from_secs(5))).0, Some(Vec::new()));
+        assert_eq!(block_on(gone.renew("a.b", Duration::from_secs(5), false)).0, Some(Vec::new()));
         let failed = server(|_| reply(0x8182, &[]));
-        assert_eq!(block_on(failed.renew("a.b", Duration::from_secs(5))).0, None);
+        assert_eq!(block_on(failed.renew("a.b", Duration::from_secs(5), false)).0, None);
         let found = server(|t| if t == A { reply(0x8180, &[(1, 3, &[127, 0, 0, 9])]) } else { reply(0x8180, &[]) });
-        let (addrs, until) = block_on(found.renew("a.b", Duration::from_secs(5)));
+        let (addrs, until) = block_on(found.renew("a.b", Duration::from_secs(5), false));
         assert_eq!(addrs, Some(vec!["127.0.0.9".parse().unwrap()]));
         assert!(until <= Instant::now() + Duration::from_secs(3));
     }
@@ -774,17 +814,17 @@ mod tests {
             A => reply(0x8180, &[(A, 30, &[127, 0, 0, 9])]),
             _ => reply(0x8180, &[]),
         });
-        let (services, until) = block_on(found.service("a.b", Duration::from_secs(5)));
+        let (services, until) = block_on(found.service("a.b", Duration::from_secs(5), None));
         assert_eq!(services, Some(vec![("127.0.0.9:80".parse().unwrap(), 5, 1)]));
         assert!(until > Instant::now() + Duration::from_secs(25));
         let none = server(|t| if t == SRV { reply(0x8180, &[]) } else { reply(0x8182, &[]) });
-        assert_eq!(block_on(none.service("a.b", Duration::from_secs(5))).0, Some(Vec::new()));
+        assert_eq!(block_on(none.service("a.b", Duration::from_secs(5), None)).0, Some(Vec::new()));
         let failed = server(|t| if t == SRV { reply(0x8182, &[]) } else { reply(0x8180, &[]) });
-        assert_eq!(block_on(failed.service("a.b", Duration::from_secs(5))).0, None);
+        assert_eq!(block_on(failed.service("a.b", Duration::from_secs(5), None)).0, None);
         let targets_failed = server(|t| if t == SRV { reply(0x8180, &[(SRV, 30, &srv(1, 5, 80))]) } else { reply(0x8182, &[]) });
-        assert_eq!(block_on(targets_failed.service("a.b", Duration::from_secs(5))).0, None);
+        assert_eq!(block_on(targets_failed.service("a.b", Duration::from_secs(5), None)).0, None);
         let targets_empty = server(|t| if t == SRV { reply(0x8180, &[(SRV, 30, &srv(1, 5, 80))]) } else { reply(0x8180, &[]) });
-        assert_eq!(block_on(targets_empty.service("a.b", Duration::from_secs(5))).0, Some(Vec::new()));
+        assert_eq!(block_on(targets_empty.service("a.b", Duration::from_secs(5), None)).0, Some(Vec::new()));
     }
 
     #[test]
@@ -859,7 +899,7 @@ mod tests {
         });
         let (mut four, mut six) = (Vec::new(), Vec::new());
         for _ in 0..300 {
-            assert_eq!(block_on(r.renew("a.b", Duration::from_secs(5))).0, Some(Vec::new()));
+            assert_eq!(block_on(r.renew("a.b", Duration::from_secs(5), false)).0, Some(Vec::new()));
             for (qtype, id) in asked.try_iter() { if qtype == A { four.push(id) } else { six.push(id) } }
         }
         assert_eq!((four.len(), six.len()), (300, 300));
@@ -875,15 +915,15 @@ mod tests {
     #[test]
     fn a_service_is_asked_once_and_kept() {
         let (r, count) = counting(Duration::from_millis(200));
-        let (one, two) = block_on(async { tokio::join!(r.service("a.b", Duration::from_secs(5)), r.service("a.b", Duration::from_secs(5))) });
+        let (one, two) = block_on(async { tokio::join!(r.service("a.b", Duration::from_secs(5), None), r.service("a.b", Duration::from_secs(5), None)) });
         assert_eq!(one.0, Some(vec![("127.0.0.9:80".parse().unwrap(), 5, 1)]));
         assert_eq!(two.0, one.0);
         assert_eq!(count.load(Ordering::SeqCst), 3);
-        assert_eq!(block_on(r.service("a.b.", Duration::from_secs(5))).0, one.0);
+        assert_eq!(block_on(r.service("a.b.", Duration::from_secs(5), None)).0, one.0);
         assert_eq!(count.load(Ordering::SeqCst), 3);
         assert!(r.asking_services.lock().unwrap().is_empty());
         r.services.lock().unwrap().found.values_mut().for_each(|v| v.1 = Instant::now());
-        block_on(r.service("a.b", Duration::from_secs(5)));
+        block_on(r.service("a.b", Duration::from_secs(5), None));
         assert_eq!(count.load(Ordering::SeqCst), 4);
     }
 
@@ -980,7 +1020,7 @@ mod tests {
             r.cache.lock().unwrap().insert(name.into(), Vec::new(), until, past);
             r.services.lock().unwrap().insert(name.into(), Vec::new(), until, past);
         }
-        assert!(block_on(r.service("a.b", Duration::from_secs(5))).0.is_some());
+        assert!(block_on(r.service("a.b", Duration::from_secs(5), None)).0.is_some());
         assert_eq!(r.cache.lock().unwrap().found.keys().collect::<Vec<_>>(), ["a.b"]);
         assert_eq!(r.services.lock().unwrap().found.keys().collect::<Vec<_>>(), ["a.b"]);
         assert_eq!(count.load(Ordering::SeqCst), 3);

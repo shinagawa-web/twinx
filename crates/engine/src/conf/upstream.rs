@@ -52,9 +52,8 @@ pub fn http_peer(resolver: &dyn Host, args: &[String], analysis: bool) -> Result
     if let Some(service) = service {
         if host.parse::<SocketAddr>().is_ok() || !host.starts_with('[') && host.matches(':').count() == 1 { return Err(format!("service upstream \"{host}\" may not have port")) }
         if host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().is_ok() { return Err(format!("service upstream \"{host}\" requires domain name")) }
-        let name = if service.starts_with('_') { format!("{service}.{host}") } else { format!("_{service}._tcp.{host}") };
         let p = peer(resolver, &std::iter::once("0.0.0.0:1".to_string()).chain(rest().cloned()).collect::<Vec<_>>(), analysis)?;
-        return Ok((Some((host.clone(), 0, Some(name))), vec![Peer { name: host.as_str().into(), ..p }]))
+        return Ok((Some((host.clone(), 0, Some(service.to_string()))), vec![Peer { name: host.as_str().into(), ..p }]))
     }
     if resolve && host.parse::<SocketAddr>().is_err() && unix_path(host).is_none() {
         let (name, port) = if host.contains(':') { host.rsplit_once(':').filter(|(h, _)| !h.is_empty()).ok_or_else(|| format!("no port in upstream \"{host}\""))? } else { (host.as_str(), "80") };

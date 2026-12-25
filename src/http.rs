@@ -495,8 +495,8 @@ pub fn accept(config: Arc<Config>, listeners: Vec<Listener>, worker: usize) -> R
     let mut listening = Listening::new(listeners).map_err(|e| e.to_string())?;
     crate::h3::serve(&config, worker);
     let mut quic = crate::stream_udp::serve(&config, worker);
-    quic.extend(crate::stream_proxy::resolving(&config));
-    quic.extend(config.upstreams.iter().filter(|u| !u.resolving.is_empty()).flat_map(|u| u.keep_resolved()));
+    quic.extend(crate::stream_proxy::resolving(&config, worker == 0));
+    quic.extend(config.upstreams.iter().filter(|u| !u.resolving.is_empty()).flat_map(|u| u.keep_resolved(worker == 0)));
     Ok(quic.into_iter().chain([crate::clock::spawn_local(async move {
         loop {
             let (i, accepted) = listening.next().await;
