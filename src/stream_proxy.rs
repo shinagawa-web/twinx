@@ -1329,10 +1329,10 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
         begun = started;
         let bind = server.bind.as_ref().map(|(pieces, transparent)| (String::from_utf8_lossy(&session.eval(pieces, &crate::vars::Now::default())).into_owned(), *transparent)).filter(|(a, _)| !a.is_empty());
         if session.udp {
-            let local = match &bind {
+            let socket = match bind {
                 None => None,
-                Some((a, _)) => match crate::conf::local_addr(a) {
-                    Some(local) => Some(local),
+                Some((a, transparent)) => match crate::conf::local_addr(&a).and_then(|local| crate::http::bound_as(socket2::Type::DGRAM, &addr, (local, transparent))) {
+                    Some(socket) => Some(socket),
                     None => { session.error(&server.error_log, ERROR, &format!("bind({a}) failed while connecting to upstream"), true); return None }
                 },
             };
@@ -1345,7 +1345,7 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
                     return None
                 }
             };
-            match udp_to(addr, local) {
+            match udp_to(addr, socket) {
                 Ok(s) => {
                     session.upstream.borrow_mut().connect = Some(started.elapsed());
                     session.info(&server.error_log, || {
@@ -1397,9 +1397,8 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
     }
 }
 
-fn udp_to(addr: SocketAddr, local: Option<SocketAddr>) -> std::io::Result<tokio::net::UdpSocket> {
-    let socket = socket2::Socket::new(socket2::Domain::for_address(addr), socket2::Type::DGRAM, None)?;
-    if let Some(local) = local { socket.bind(&local.into())? }
+fn udp_to(addr: SocketAddr, bound: Option<socket2::Socket>) -> std::io::Result<tokio::net::UdpSocket> {
+    let socket = bound.map_or_else(|| socket2::Socket::new(socket2::Domain::for_address(addr), socket2::Type::DGRAM, None), Ok)?;
     socket.set_nonblocking(true)?;
     socket.connect(&addr.into())?;
     tokio::net::UdpSocket::from_std(socket.into())
