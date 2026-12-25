@@ -1,12 +1,11 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::mpsc::UnboundedSender;
-
 use crate::conf::Config;
+use crate::stream_proxy::Pace;
 
 static SOCKETS: Mutex<Vec<(UdpSocket, SocketAddr)>> = Mutex::new(Vec::new());
 
@@ -75,7 +74,56 @@ pub fn serve(config: &Arc<Config>, worker: usize) -> Vec<tokio::task::JoinHandle
     }).collect()
 }
 
-type Sessions = Rc<RefCell<HashMap<(SocketAddr, Option<IpAddr>), (u64, usize, UnboundedSender<Vec<u8>>)>>>;
+type Sessions = Rc<RefCell<HashMap<(SocketAddr, Option<IpAddr>), (u64, usize, Rc<Inbox>)>>>;
+
+struct Taken {
+    queue: VecDeque<Vec<u8>>,
+    bytes: usize,
+    room: Option<usize>,
+    pace: Pace,
+}
+
+pub struct Inbox {
+    taken: RefCell<Taken>,
+    more: tokio::sync::Notify,
+}
+
+impl Inbox {
+    pub fn new(first: usize) -> Inbox {
+        let mut pace = Pace::new(0);
+        pace.read(first);
+        Inbox { taken: RefCell::new(Taken { queue: VecDeque::new(), bytes: 0, room: None, pace }), more: tokio::sync::Notify::new() }
+    }
+
+    pub fn offer(&self, data: &[u8]) -> bool {
+        let mut t = self.taken.borrow_mut();
+        let room = t.room.map_or(usize::MAX, |room| room.saturating_sub(t.bytes));
+        if room == 0 || t.pace.left().is_none() { return false }
+        let data = &data[..data.len().min(room)];
+        t.pace.read(data.len());
+        t.bytes += data.len();
+        t.queue.push_back(data.to_vec());
+        self.more.notify_one();
+        true
+    }
+
+    pub fn take(&self) -> Option<Vec<u8>> {
+        let mut t = self.taken.borrow_mut();
+        let data = t.queue.pop_front()?;
+        t.bytes -= data.len();
+        Some(data)
+    }
+
+    pub fn hold(&self, room: Option<usize>) { self.taken.borrow_mut().room = room }
+
+    pub fn limit(&self, rate: u64) { self.taken.borrow_mut().pace.rate = rate }
+
+    pub fn bytes(&self) -> usize { self.taken.borrow().bytes }
+
+    pub fn is_empty(&self) -> bool { self.taken.borrow().queue.is_empty() }
+
+    pub async fn more(&self) { self.more.notified().await }
+}
 
 #[cfg(target_os = "linux")]
 fn want_pktinfo(socket: &tokio::net::UdpSocket, addr: SocketAddr) -> bool {
@@ -257,39 +305,38 @@ async fn receive(config: Arc<Config>, socket: Rc<tokio::net::UdpSocket>, addr: S
     let sessions: Sessions = Rc::default();
     let mut buf = vec![0u8; 65536];
     let mut next = 0u64;
+    let mut handed = false;
     let limit = |addr: SocketAddr| config.stream.iter().filter(|s| s.udp_listen.contains(&addr)).min_by_key(|s| !s.udp_defaults.contains(&addr)).map_or(0, |s| s.requests);
     let raw = crate::unix::is(&addr) || (addr.ip().is_unspecified() && want_pktinfo(&socket, addr));
     loop {
         let Ok(((n, peer, to), path)) = recv(&socket, &mut buf, raw).await else { tokio::time::sleep(std::time::Duration::from_millis(10)).await; continue };
-        let data = buf[..n].to_vec();
+        let data = &buf[..n];
         let key = (peer, to);
         let listen = to.map(|ip| SocketAddr::new(ip, addr.port())).filter(|l| addr.ip().is_unspecified() && config.stream.iter().any(|s| s.udp_listen.contains(l))).unwrap_or(addr);
         let limit = limit(listen);
         let shared = peer != crate::unix::PEER;
         let mut held = sessions.borrow_mut();
-        let data = match held.get_mut(&key).filter(|_| shared) {
-            Some((_, taken, to)) => match to.send(data) {
-                Ok(()) => {
-                    *taken += 1;
-                    if limit > 0 && *taken >= limit { held.remove(&key); }
-                    continue
-                }
-                Err(e) => e.0,
-            },
-            None => data,
-        };
+        if let Some((_, taken, inbox)) = held.get_mut(&key).filter(|_| shared) {
+            if inbox.offer(data) {
+                handed = true;
+                *taken += 1;
+                if limit > 0 && *taken >= limit { held.remove(&key); }
+            }
+            continue
+        }
         drop(held);
+        if std::mem::take(&mut handed) { tokio::task::yield_now().await }
         let seat = match crate::http::seat() {
             Ok(seat) => seat,
             Err(n) => { crate::stream_proxy::refused_udp(&config, &addr, n); continue }
         };
         next += 1;
-        let (to, more) = tokio::sync::mpsc::unbounded_channel();
-        if limit != 1 && shared { sessions.borrow_mut().insert(key, (next, 1, to)); }
+        let inbox = Rc::new(Inbox::new(n));
+        if shared { sessions.borrow_mut().insert(key, (next, 1, inbox.clone())); }
         let (id, held) = (next, sessions.clone());
         let detach = Box::new(move || { let mut held = held.borrow_mut(); if held.get(&key).is_some_and(|s| s.0 == id) { held.remove(&key); } });
         let source = key.1;
-        let datagrams = crate::stream_proxy::Datagrams { socket: socket.clone(), first: data, more, detach: Some(detach), source };
+        let datagrams = crate::stream_proxy::Datagrams { socket: socket.clone(), first: data.to_vec(), inbox, detach: Some(detach), source };
         let local = match source {
             Some(ip) => SocketAddr::new(ip, addr.port()),
             None if addr.ip().is_unspecified() => socket.local_addr().unwrap_or(addr),
