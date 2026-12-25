@@ -73,13 +73,13 @@ pub fn cookie_time(t: i64) -> String {
 }
 
 #[derive(Debug, Default, Clone, Copy)]
-struct State {
-    current: i64,
-    effective: i64,
-    fails: u64,
-    accessed: u64,
-    checked: u64,
-    conns: u64,
+pub struct State {
+    pub current: i64,
+    pub effective: i64,
+    pub fails: u64,
+    pub accessed: u64,
+    pub checked: u64,
+    pub conns: u64,
 }
 
 #[derive(Debug)]
@@ -208,8 +208,7 @@ pub struct Upstream {
     pub memory: OnceLock<&'static crate::shm::Zone>,
     addrs: Vec<Box<str>>,
     resolved: RwLock<Option<Arc<Upstream>>>,
-    state: Mutex<Vec<State>>,
-    zone: OnceLock<Zone>,
+    state: Shared,
     cache: Mutex<Cache>,
     out: AtomicUsize,
 }
@@ -239,7 +238,13 @@ fn lock_of(name: &str) -> Result<&'static crate::shm::Lock, String> {
 unsafe impl Send for Zone {}
 unsafe impl Sync for Zone {}
 
-struct Locked<'a>(&'a Upstream, #[expect(dead_code)] Option<crate::shm::Locked<'a>>, MutexGuard<'a, Vec<State>>);
+#[derive(Debug)]
+pub struct Shared {
+    state: Mutex<Vec<State>>,
+    zone: OnceLock<Zone>,
+}
+
+pub struct Locked<'a>(&'a Shared, #[expect(dead_code)] Option<crate::shm::Locked<'a>>, MutexGuard<'a, Vec<State>>);
 
 impl std::ops::Deref for Locked<'_> {
     type Target = Vec<State>;
@@ -257,15 +262,45 @@ impl Drop for Locked<'_> {
     }
 }
 
-fn now() -> u64 {
+pub fn now() -> u64 {
     crate::clock::seconds() as u64
+}
+
+impl Shared {
+    pub fn new(weights: impl Iterator<Item = i64>) -> Shared {
+        Shared { state: Mutex::new(weights.map(|effective| State { effective, ..State::default() }).collect()), zone: OnceLock::new() }
+    }
+
+    pub fn share(&self, name: &str) -> Result<(), String> {
+        let state = self.state.lock().unwrap();
+        if state.is_empty() { return Ok(()) }
+        let lock = lock_of(name)?;
+        let memory = crate::shm::Trial::new(8 + state.len() * size_of::<State>())?;
+        let p = memory.start();
+        unsafe {
+            let states = p.cast::<u8>().add(8).cast::<State>();
+            std::ptr::copy_nonoverlapping(state.as_ptr(), states, state.len());
+            let _ = self.zone.set(Zone(lock, states, memory));
+        }
+        Ok(())
+    }
+
+    pub fn lock(&self) -> Locked<'_> {
+        let mut state = self.state.lock().unwrap();
+        let held = self.zone.get().map(|Zone(lock, states, _)| {
+            let held = lock.lock();
+            unsafe { std::ptr::copy_nonoverlapping(*states, state.as_mut_ptr(), state.len()) }
+            held
+        });
+        Locked(self, held, state)
+    }
 }
 
 impl Upstream {
     pub fn new(peers: Vec<Peer>) -> Upstream {
-        let state = peers.iter().map(|p| State { effective: p.weight, ..State::default() }).collect();
+        let state = Shared::new(peers.iter().map(|p| p.weight));
         let addrs = peers.iter().map(|p| p.addr.to_string().into()).collect();
-        Upstream { addrs, name: String::new(), sticky_route: Vec::new(), sticky_cookie: None, sticky_learn: None, peers, keepalive: None, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, memory: OnceLock::new(), resolved: RwLock::default(), out: AtomicUsize::new(0), state: Mutex::new(state), zone: OnceLock::new(), cache: Mutex::default() }
+        Upstream { addrs, name: String::new(), sticky_route: Vec::new(), sticky_cookie: None, sticky_learn: None, peers, keepalive: None, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, memory: OnceLock::new(), resolved: RwLock::default(), out: AtomicUsize::new(0), state, cache: Mutex::default() }
     }
 
     pub fn addr_text(&self, i: usize) -> &str {
@@ -357,27 +392,11 @@ impl Upstream {
     }
 
     pub fn share(&self) -> Result<(), String> {
-        let state = self.state.lock().unwrap();
-        if state.is_empty() { return Ok(()) }
-        let lock = lock_of(&self.name)?;
-        let memory = crate::shm::Trial::new(8 + state.len() * size_of::<State>())?;
-        let p = memory.start();
-        unsafe {
-            let states = p.cast::<u8>().add(8).cast::<State>();
-            std::ptr::copy_nonoverlapping(state.as_ptr(), states, state.len());
-            let _ = self.zone.set(Zone(lock, states, memory));
-        }
-        Ok(())
+        self.state.share(&self.name)
     }
 
     fn lock(&self) -> Locked<'_> {
-        let mut state = self.state.lock().unwrap();
-        let held = self.zone.get().map(|Zone(lock, states, _)| {
-            let held = lock.lock();
-            unsafe { std::ptr::copy_nonoverlapping(*states, state.as_mut_ptr(), state.len()) }
-            held
-        });
-        Locked(self, held, state)
+        self.state.lock()
     }
 
     pub fn tries(&self) -> usize {
@@ -390,7 +409,7 @@ impl Upstream {
     }
 
     fn uncounted(&self) -> bool {
-        self.lone() && self.peers[0].max_conns == 0 && self.zone.get().is_none()
+        self.lone() && self.peers[0].max_conns == 0 && self.state.zone.get().is_none()
     }
 
     pub fn pick(&self, tried: &mut [bool]) -> Option<usize> {
