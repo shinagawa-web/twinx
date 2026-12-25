@@ -27,7 +27,7 @@ pub struct Resolver {
     types: Vec<u16>,
     next: AtomicUsize,
     cache: Mutex<Kept<String, Vec<IpAddr>>>,
-    names: Mutex<HashMap<IpAddr, (String, Instant)>>,
+    names: Mutex<Kept<IpAddr, String>>,
     asking: Mutex<HashMap<String, watch::Receiver<Option<Step>>>>,
     services: Mutex<Kept<String, Vec<Record>>>,
     asking_services: Mutex<HashMap<String, watch::Receiver<Option<Records>>>>,
@@ -142,7 +142,7 @@ pub type Service = (SocketAddr, u16, u16);
 
 impl Resolver {
     pub fn new(Params { servers, valid, types }: Params) -> Resolver {
-        Resolver { servers, valid, types, next: AtomicUsize::new(0), cache: Mutex::new(Kept::new()), names: Mutex::new(HashMap::new()), asking: Mutex::new(HashMap::new()), services: Mutex::new(Kept::new()), asking_services: Mutex::new(HashMap::new()) }
+        Resolver { servers, valid, types, next: AtomicUsize::new(0), cache: Mutex::new(Kept::new()), names: Mutex::new(Kept::new()), asking: Mutex::new(HashMap::new()), services: Mutex::new(Kept::new()), asking_services: Mutex::new(HashMap::new()) }
     }
 
     pub async fn resolve(&self, name: &str, timeout: Duration) -> Option<Vec<IpAddr>> {
@@ -205,12 +205,13 @@ impl Resolver {
     }
 
     pub async fn reverse(&self, ip: IpAddr, timeout: Duration) -> Result<String, bool> {
-        if let Some((name, _)) = self.names.lock().unwrap().get(&ip).filter(|(_, until)| *until > Instant::now()) { return Ok(name.clone()) }
+        let cached = self.names.lock().unwrap().get(&ip, Instant::now());
+        if let Some((name, _)) = cached { return Ok(name) }
         let first = self.next.fetch_add(1, Ordering::Relaxed);
         match self.query(&arpa(ip), &[PTR], first, Instant::now() + timeout).await.pop() {
             Some(Reply::Named(name, ttl)) => {
                 let until = after(self.valid.unwrap_or(Duration::from_secs(ttl as u64)));
-                self.names.lock().unwrap().insert(ip, (name.clone(), until));
+                self.names.lock().unwrap().insert(ip, name.clone(), until, Instant::now());
                 Ok(name)
             }
             Some(Reply::NotFound) => Err(true),
@@ -820,5 +821,20 @@ mod tests {
         assert_eq!(r.cache.lock().unwrap().found.keys().collect::<Vec<_>>(), ["a.b"]);
         assert_eq!(r.services.lock().unwrap().found.keys().collect::<Vec<_>>(), ["a.b"]);
         assert_eq!(count.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn a_lookup_removes_names_of_addresses_not_used() {
+        let r = server(|_| reply(0x8182, &[]));
+        let past = Instant::now().checked_sub(Duration::from_secs(31)).unwrap();
+        let until = Instant::now() + Duration::from_secs(3600);
+        let ip = |n: u8| IpAddr::from([127, 0, 0, n]);
+        for n in 1..=4 { r.names.lock().unwrap().insert(ip(n), format!("{n}.a.b"), until, past); }
+        let left = || r.names.lock().unwrap().used.values().map(|(ip, _)| *ip).collect::<Vec<_>>();
+        assert_eq!(block_on(r.reverse(ip(1), Duration::from_secs(5))), Ok("1.a.b".into()));
+        assert_eq!(left(), [ip(4), ip(1)]);
+        assert_eq!(block_on(r.reverse(ip(2), Duration::from_secs(5))), Err(false));
+        assert_eq!(left(), [ip(1)]);
+        assert_eq!(r.names.lock().unwrap().found.keys().collect::<Vec<_>>(), [&ip(1)]);
     }
 }
