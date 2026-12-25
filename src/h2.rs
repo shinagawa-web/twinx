@@ -863,6 +863,7 @@ struct Connection {
     preread: i64,
     acked: bool,
     paused: bool,
+    skipping: usize,
     received: u64,
     payload: u64,
     untold: Vec<u32>,
@@ -902,22 +903,27 @@ impl Connection {
     fn read(&mut self, buf: &mut Vec<u8>) -> Result<(), u32> {
         let mut at = 0;
         let read = loop {
+            let skipped = self.skipping.min(buf.len() - at);
+            self.skipping -= skipped;
+            at += skipped;
             let Some(head) = buf.get(at..at + 9) else { break Ok(()) };
             let len = u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
             let sid = u32::from_be_bytes([head[5], head[6], head[7], head[8]]) & 0x7fff_ffff;
             self.paused = head[3] == DATA && self.block.is_none() && len as i64 <= self.recv && self.streams.get(&sid).is_some_and(|s| s.reading.is_none() && s.answer.is_none() && len as i64 > s.recv);
             if self.paused { break Ok(()) }
-            let Some(payload) = buf.get(at + 9..at + 9 + len) else { break self.early([head[3], head[4]], sid, &buf[at + 9..], len) };
+            let needed = if head[3] > CONTINUATION { 0 } else if head[3] == GOAWAY { len.min(8) } else { len };
+            let Some(payload) = buf.get(at + 9..at + 9 + needed) else { break self.early([head[3], head[4]], sid, &buf[at + 9..], len) };
             self.partial = None;
             if let Err(code) = self.frame(head[3], head[4], sid, payload) { break Err(code) }
-            at += 9 + len;
+            at += 9 + needed;
+            self.skipping = len - needed;
         };
         buf.drain(..at);
         read
     }
 
     fn early(&mut self, [kind, flags]: [u8; 2], sid: u32, p: &[u8], len: usize) -> Result<(), u32> {
-        if kind <= CONTINUATION { self.header([kind, flags], sid, len)?; }
+        self.header([kind, flags], sid, len)?;
         let skip = Self::skip(flags);
         if kind != HEADERS || self.block.is_some() || p.len() <= skip { return Ok(()) }
         let length = len.saturating_sub(skip + if flags & PADDED != 0 { usize::from(p[0]) } else { 0 });
@@ -1215,7 +1221,7 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
     let send = crate::http::send_timeout(level);
     let (concurrent, header_timeout) = (level.http2_max_concurrent_streams, level.client_header_timeout);
     let table = Table { entries: VecDeque::new(), size: TABLE_SIZE, used: 0, limit: TABLE_SIZE };
-    let mut c = Connection { out: Vec::new(), streams: BTreeMap::new(), ready: Vec::new(), bad: Vec::new(), block: None, partial: None, last_sid: 0, table, tree: Priorities::new(), limits, send: 65535, window: 65535, frame_size: 16384, recv: MAX_WINDOW, table_update: false, started: crate::clock::tick_instant(), requests: 0, goaway: false, keepalive, priorities: concurrent.max(100), refused: 0, concurrent, chunk: level.http2_chunk_size, dropped: None, send_timeout: send, preread: level.http2_body_preread_size, acked: false, paused: false, received: buf.len() as u64, payload: 0, untold: Vec::new() };
+    let mut c = Connection { out: Vec::new(), streams: BTreeMap::new(), ready: Vec::new(), bad: Vec::new(), block: None, partial: None, last_sid: 0, table, tree: Priorities::new(), limits, send: 65535, window: 65535, frame_size: 16384, recv: MAX_WINDOW, table_update: false, started: crate::clock::tick_instant(), requests: 0, goaway: false, keepalive, priorities: concurrent.max(100), refused: 0, concurrent, chunk: level.http2_chunk_size, dropped: None, send_timeout: send, preread: level.http2_body_preread_size, acked: false, paused: false, skipping: 0, received: buf.len() as u64, payload: 0, untold: Vec::new() };
     frame(&mut c.out, SETTINGS, 0, 0, &[&[0, 3][..], &(concurrent as u32).to_be_bytes(), &[0, 4], &(c.preread as u32).to_be_bytes(), &[0, 5, 0, 0xff, 0xff, 0xff]].concat());
     frame(&mut c.out, WINDOW_UPDATE, 0, 0, &((MAX_WINDOW - 65535) as u32).to_be_bytes());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -4054,7 +4060,7 @@ mod tests {
 
     fn connection() -> Connection {
         let table = Table { entries: VecDeque::new(), size: TABLE_SIZE, used: 0, limit: TABLE_SIZE };
-        Connection { out: Vec::new(), streams: BTreeMap::new(), ready: Vec::new(), bad: Vec::new(), block: None, partial: None, last_sid: 0, table, tree: Priorities::new(), limits: (4, 8192), send: 65535, window: 65535, frame_size: 16384, recv: MAX_WINDOW, table_update: false, started: Instant::now(), requests: 0, goaway: false, keepalive: (2, Duration::from_secs(75), Duration::from_secs(3600)), priorities: CONCURRENT.max(100), refused: 0, concurrent: CONCURRENT, chunk: 8192, dropped: None, send_timeout: None, preread: PREREAD, acked: true, paused: false, received: 0, payload: 0, untold: Vec::new() }
+        Connection { out: Vec::new(), streams: BTreeMap::new(), ready: Vec::new(), bad: Vec::new(), block: None, partial: None, last_sid: 0, table, tree: Priorities::new(), limits: (4, 8192), send: 65535, window: 65535, frame_size: 16384, recv: MAX_WINDOW, table_update: false, started: Instant::now(), requests: 0, goaway: false, keepalive: (2, Duration::from_secs(75), Duration::from_secs(3600)), priorities: CONCURRENT.max(100), refused: 0, concurrent: CONCURRENT, chunk: 8192, dropped: None, send_timeout: None, preread: PREREAD, acked: true, paused: false, skipping: 0, received: 0, payload: 0, untold: Vec::new() }
     }
 
     fn parents(t: &Priorities, sids: &[u32]) -> Vec<Option<u32>> {
@@ -4179,6 +4185,30 @@ mod tests {
             assert_eq!(goaway.map(|p| p[4..8].to_vec()), Some(vec![0; 4]));
             within(Some(Duration::from_secs(5)), &mut c.task).await.expect("still served").unwrap();
         });
+    }
+
+    #[test]
+    fn skipped_payloads_leave_the_buffer_as_they_come() {
+        for (kind, needed) in [(77, 0), (CONTINUATION + 1, 0), (GOAWAY, 8)] {
+            let mut c = connection();
+            let all = [framed(kind, 0xff, 0, &[1; 100_000]), framed(kind, 0, 0, &[0; 8]), framed(PING, 0, 0, b"12345678")].concat();
+            let mut buf = Vec::new();
+            for (i, piece) in all[..90_000].chunks(1000).enumerate() {
+                buf.extend_from_slice(piece);
+                assert_eq!(c.read(&mut buf), Ok(()));
+                assert_eq!((buf.len(), c.skipping), (0, 100_009 - (i + 1) * 1000));
+            }
+            buf.extend_from_slice(&all[90_000..]);
+            assert_eq!((c.read(&mut buf), buf.len(), c.skipping), (Ok(()), 0, 0));
+            assert_eq!(c.out, framed(PING, ACK, 0, b"12345678"));
+            buf = framed(kind, 0, 0, &[0; 100])[..9 + needed].to_vec();
+            assert_eq!((c.read(&mut buf), buf.len(), c.skipping), (Ok(()), 0, 100 - needed));
+            let mut c = connection();
+            buf = [framed(HEADERS, 0, 1, &[0x82]), framed(kind, 0, 1, &[0; 100])[..9].to_vec()].concat();
+            assert_eq!(c.read(&mut buf), Err(PROTOCOL_ERROR));
+        }
+        let mut buf = framed(GOAWAY, 0, 1, &[0; 100])[..17].to_vec();
+        assert_eq!(connection().read(&mut buf), Err(PROTOCOL_ERROR));
     }
 
     #[test]
