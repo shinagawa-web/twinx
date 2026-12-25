@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -112,23 +113,24 @@ impl Group {
         group
     }
 
-    async fn keep_resolved(self: Arc<Self>) {
-        let Some((resolver, timeout)) = self.resolver.clone() else { return };
-        let mut known: Vec<Option<Vec<Found>>> = self.resolving.iter().map(|r| self.remembered(r)).collect();
+    fn keep_resolved(self: &Arc<Self>) -> Vec<tokio::task::JoinHandle<()>> {
+        let Some((resolver, timeout)) = self.resolver.clone() else { return Vec::new() };
+        let known: Vec<Option<Vec<Found>>> = self.resolving.iter().map(|r| self.remembered(r)).collect();
         if known.iter().any(Option::is_some) { self.publish(&known) }
+        let known = Rc::new(RefCell::new(known));
+        (0..self.resolving.len()).map(|i| crate::clock::spawn_local(self.clone().keep_name(i, resolver.clone(), timeout, known.clone()))).collect()
+    }
+
+    async fn keep_name(self: Arc<Self>, i: usize, resolver: Arc<crate::resolver::Resolver>, timeout: Duration, known: Rc<RefCell<Vec<Option<Vec<Found>>>>>) {
+        let r = &self.resolving[i];
         loop {
-            let mut next = Instant::now() + Duration::from_secs(3600);
-            let mut changed = false;
-            for (i, r) in self.resolving.iter().enumerate() {
-                let (found, until) = self.lookup(&resolver, r, timeout).await;
-                if let Some(found) = found.filter(|f| known[i].as_deref().is_none_or(|k| !same(k, f))) {
-                    self.remember(r, &found);
-                    known[i] = Some(found);
-                    changed = true
-                }
-                next = next.min(until);
+            let (found, until) = self.lookup(&resolver, r, timeout).await;
+            if let Some(found) = found.filter(|f| known.borrow()[i].as_deref().is_none_or(|k| !same(k, f))) {
+                self.remember(r, &found);
+                known.borrow_mut()[i] = Some(found);
+                self.publish(&known.borrow());
             }
-            if changed { self.publish(&known) }
+            let next = until.min(Instant::now() + Duration::from_secs(3600));
             tokio::time::sleep_until(next.max(Instant::now() + Duration::from_secs(1)).into()).await;
         }
     }
@@ -1104,7 +1106,7 @@ pub fn resolving(config: &crate::conf::Config) -> Vec<tokio::task::JoinHandle<()
     for g in config.stream.iter().flat_map(|s| s.group.iter().chain(s.groups.iter())).filter(|g| !g.resolving.is_empty()) {
         if !groups.iter().any(|known| Arc::ptr_eq(known, g)) { groups.push(g) }
     }
-    groups.into_iter().map(|g| crate::clock::spawn_local(g.clone().keep_resolved())).collect()
+    groups.into_iter().flat_map(|g| g.keep_resolved()).collect()
 }
 
 async fn resolve(server: &Server, session: &Session<'_>, value: &str) -> Option<Vec<SocketAddr>> {
