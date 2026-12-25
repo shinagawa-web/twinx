@@ -62,6 +62,7 @@ pub fn headers(e: Expires, last_modified: Option<i64>) -> Option<(String, String
     let (expires, cc) = match e {
         Expires::Off => return None,
         Expires::Fixed(t, cc) => (t, cc.to_string()),
+        Expires::Modified(0) => (now, "max-age=0".to_string()),
         Expires::Access(t) | Expires::Modified(t) | Expires::Daily(t) => {
             let base = match e {
                 Expires::Modified(_) => last_modified.unwrap_or(now),
