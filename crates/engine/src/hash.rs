@@ -92,19 +92,19 @@ impl HashKeys {
     pub fn add(&mut self, key: &str, wildcard: bool) {
         let key = key.to_ascii_lowercase();
         let reversed = |s: &str| s.split('.').rev().collect::<Vec<_>>().join(".");
-        let (head, k) = if wildcard && key.len() > 1 && key.starts_with('.') {
-            if self.seen[0].insert(key[1..].to_string()) { self.exact.push(key[1..].to_string()) }
-            (true, reversed(&key[1..]))
+        let (head, name, k) = if wildcard && key.len() > 1 && key.starts_with('.') {
+            if !self.seen[0].insert(key[1..].to_string()) { return }
+            (true, &key[1..], reversed(&key[1..]))
         } else if wildcard && key.len() > 2 && key.starts_with("*.") {
-            (true, reversed(&key[2..]) + ".")
+            (true, &key[2..], reversed(&key[2..]) + ".")
         } else if wildcard && key.len() > 2 && key.ends_with(".*") {
-            (false, key[..key.len() - 2].to_string())
+            (false, &key[..key.len() - 2], key[..key.len() - 2].to_string())
         } else {
             if self.seen[0].insert(key.clone()) { self.exact.push(key) }
             return
         };
         let (list, seen) = if head { (&mut self.head, 1) } else { (&mut self.tail, 2) };
-        if self.seen[seen].insert(k.clone()) { list.push(k.into_bytes()) }
+        if self.seen[seen].insert(name.to_string()) { list.push(k.into_bytes()) }
     }
 
     pub fn is_empty(&self) -> bool { self.exact.is_empty() && self.head.is_empty() && self.tail.is_empty() }
