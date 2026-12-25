@@ -2346,7 +2346,11 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
             let (p, own) = (Box::new(Proxy { uri: None, ..p.clone() }), own_level(level));
             Box::new(Box::pin(proxy(&p, own.as_ref().map_or_else(|own| &**own, |level| level), &to, prefix, client)).await)
         }
-        None => serve(&to, level, prefix, client).await,
+        None => {
+            let (resp, found) = serve(&to, level, prefix, client).await;
+            if let Some(found) = found { to = Cow::Owned(found); }
+            resp
+        }
     };
     (resp, level, owned(to))
 }
@@ -2913,12 +2917,16 @@ fn returned(r: &Request, level: &Level, code: u16, text: &Template) -> Response 
     Response { status: code, ctype, told: (code == 304).then_some(Some(body.len())), body, ..Response::default() }
 }
 
-async fn serve(r: &Request, level: &Level, prefix: &str, client: Option<&mut Stream>) -> Box<Response> {
-    Box::new(match level.try_files.as_deref() {
-        Some(tf) => Box::pin(try_files(tf, level, r, prefix, client)).await,
+async fn serve(r: &Request, level: &Level, prefix: &str, client: Option<&mut Stream>) -> (Box<Response>, Option<Request>) {
+    let resp = match level.try_files.as_deref() {
+        Some(tf) => {
+            let (resp, found) = Box::pin(try_files(tf, level, r, prefix, client)).await;
+            return (Box::new(resp), found);
+        }
         None if in_slices(level) => Box::pin(sliced(level, r, prefix)).await,
         None => handled(level, r, prefix, client, || dav(level, r, prefix).or_else(|| mp4(level, r, prefix)).or_else(|| flv(level, r, prefix)).unwrap_or_else(|| file(level, r, prefix))).await,
-    })
+    };
+    (Box::new(resp), None)
 }
 
 fn in_slices(level: &Level) -> bool {
@@ -3928,16 +3936,29 @@ fn fastcgi_sizes(level: &Level, buffered: bool) -> Result<Sizes, usize> {
     if buffered { Ok(Sizes { first, count, size, busy: level.fastcgi_busy_buffers_size.unwrap_or(2 * first.max(size)) }) } else { Err(first) }
 }
 
-async fn try_files(tf: &TryFiles, level: &Level, r: &Request, prefix: &str, client: Option<&mut Stream>) -> Response {
-    if let Some(refused) = alias_refused(level, r, prefix) { return refused }
+async fn try_files(tf: &TryFiles, level: &Level, r: &Request, prefix: &str, client: Option<&mut Stream>) -> (Response, Option<Request>) {
+    if let Some(refused) = alias_refused(level, r, prefix) { return (refused, None) }
     if let Some((name, path)) = tried_file(tf, level, r) {
         let to = Request { uri: name, ..r.clone() };
-        return upstream(level, &to, prefix, client, || if to.uri.ends_with('/') { index(level, &to, &path) } else { file_at(level, &to, path) }).await;
+        let resp = upstream(level, &to, prefix, client, || if to.uri.ends_with('/') { index(level, &to, &path) } else { file_at(level, &to, path) }).await;
+        return (resp, Some(found_request(level, r, to)));
     }
-    match &tf.fallback {
+    let resp = match &tf.fallback {
         Fallback::Status(code) => special(*code),
         Fallback::Uri(uri) => Response { internal: goal(try_files_name(uri, level, r)), ..Response::default() },
+    };
+    (resp, None)
+}
+
+fn found_request(level: &Level, r: &Request, mut to: Request) -> Request {
+    match (&level.alias, level.alias_len.and_then(|n| r.uri.get(..n))) {
+        (None, _) => {}
+        (Some(_), Some(prefix)) => if !to.uri.starts_with(prefix) { to.uri.insert_str(0, prefix); },
+        (Some(_), None) if to.uri.ends_with('/') => to.uri.clone_from(&r.uri),
+        (Some(_), None) => if let Some(files) = r.shared.files.borrow_mut().as_mut() { files.alias_len = Some(0); },
     }
+    if to.args_at() != r.args_at() { to.target = r.args_at().map_or_else(|| to.uri.clone(), |at| to.uri.clone() + &r.target[at..]); }
+    to
 }
 
 fn try_files_name(t: &Template, level: &Level, r: &Request) -> String {
@@ -14860,7 +14881,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(answer("/t/").0, 301);
         let (_, r) = request("GET /w/ HTTP/1.0\n\n");
         let level = location(s, &r.uri).1;
-        assert_eq!(block_on(super::try_files(level.try_files.as_deref().unwrap(), level, &r, "/w/", None)).internal.map(|i| i.0), Some("/w/index.html".to_string()));
+        assert_eq!(block_on(super::try_files(level.try_files.as_deref().unwrap(), level, &r, "/w/", None)).0.internal.map(|i| i.0), Some("/w/index.html".to_string()));
         assert_eq!(answer("/w/e/").0, 403);
     }
 
@@ -14875,7 +14896,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         for (uri, to) in [("/c/abc", "abc/fbc"), ("/d/abc", "/abc/fbd"), ("/n/abc", "fbnabc"), ("/o/abc", "/other/o/abc"), ("/p/abc", "/p/fbp"), ("/r/abc", "/r/abc/fbr"), ("/x/abc", "/x/abc/fbx")] {
             let (_, r) = request(&format!("GET {uri} HTTP/1.0\n\n"));
             let (prefix, level, _) = located(s, &r, uri);
-            let resp = block_on(super::try_files(level.try_files.as_deref().unwrap(), level, &r, prefix, None));
+            let (resp, _) = block_on(super::try_files(level.try_files.as_deref().unwrap(), level, &r, prefix, None));
             assert_eq!(resp.internal.map(|i| i.0).as_deref(), Some(to), "{uri}");
         }
     }
