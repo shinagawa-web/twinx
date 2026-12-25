@@ -4386,9 +4386,10 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
         }
         let lines = out.len();
         let mut to = HeadLines { out: &mut out, fields: &mut fields };
-        let (server, date) = if !resp.proxied || level.proxy_pass_header.is_empty() { (true, true) } else {
-            let adds = level.proxy_h2 && !level.grpc && !level.scgi && !level.uwsgi;
-            let passes = |name: &str| level.proxy_pass_header.iter().any(|p| p == name) && !(adds && resp.upstream.named(name).next().is_none());
+        let passed = if level.scgi { &level.scgi_pass_header } else if level.uwsgi { &level.uwsgi_pass_header } else if level.grpc { &level.grpc_pass_header } else { &level.proxy_pass_header };
+        let (server, date) = if !resp.proxied || passed.is_empty() { (true, true) } else {
+            let adds = level.scgi || level.uwsgi || level.grpc || level.proxy_h2;
+            let passes = |name: &str| passed.iter().any(|p| p == name) && !(adds && resp.upstream.named(name).next().is_none());
             (!passes("server"), !passes("date"))
         };
         if server { to.ready("Server".len(), if level.server_tokens { SERVER_LINE } else { "Server: twinx\r\n" }); }
