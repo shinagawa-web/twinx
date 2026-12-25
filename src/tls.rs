@@ -23,7 +23,7 @@ use crate::conf::Config;
 use crate::stream::Stream;
 use crate::tls_names::{cipher, curve};
 use crate::vars::Render;
-use twinx_engine::tls_files::{no_start_line, Kind};
+use twinx_engine::tls_files::{no_start_line, unmarked, Kind};
 
 #[derive(Debug)]
 enum Key {
@@ -99,7 +99,7 @@ fn chain(cert: &Path, kept: bool) -> Result<Vec<CertificateDer<'static>>, String
         std::io::ErrorKind::IsADirectory => format!("PEM_read_bio_X509_AUX() failed (SSL: {})", no_start_line(Kind::Certificate)),
         _ => bio_failed(cert, &e),
     }))?;
-    certificates(&pem).filter(|c| !c.is_empty()).ok_or_else(|| format!("cannot load certificate \"{}\"", shown(cert)))
+    certificates(&unmarked(&pem)).filter(|c| !c.is_empty()).ok_or_else(|| format!("cannot load certificate \"{}\"", shown(cert)))
 }
 
 fn empty_directory(e: std::io::Error) -> std::io::Result<Vec<u8>> {
@@ -168,7 +168,7 @@ fn private_key(key: &Path, passwords: Option<&Path>, kept: bool) -> Result<(Key,
     let passwords = passwords.unwrap_or_default();
     let path = stored(key);
     let text = read(&path, kept).map_err(|e| format!("cannot load certificate key \"{}\": {}", shown(key), bio_failed(&path, &e)))?;
-    let text = String::from_utf8(text).unwrap_or_default();
+    let text = String::from_utf8(unmarked(&text).into_owned()).unwrap_or_default();
     let encrypted = pkcs8::der::Document::from_pem(&text).ok().filter(|(label, _)| *label == "ENCRYPTED PRIVATE KEY").map(|(_, doc)| doc);
     if given && let Some(e) = encrypted.as_ref().and_then(|doc| twinx_engine::tls_keys::illegal_scrypt(doc.as_bytes())) {
         return Err(format!("cannot load certificate key \"{}\": PEM_read_bio_PrivateKey() failed (SSL: {e})", shown(key)));
@@ -276,7 +276,7 @@ impl CertCache {
 
 fn trusted(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
     let pem = read(path, true).map_err(|e| format!("cannot load certificate \"{}\": {}", path.display(), bio_failed(path, &e)))?;
-    let certs = certificates(&pem).filter(|c| !c.is_empty());
+    let certs = certificates(&unmarked(&pem)).filter(|c| !c.is_empty());
     certs.ok_or_else(|| format!("cannot load certificate \"{}\": PEM_read_bio_X509_AUX() failed", path.display()))
 }
 

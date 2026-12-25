@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use crate::config::{Files, Unread};
@@ -118,7 +119,7 @@ impl Load {
     }
 
     fn staples(&self, files: &dyn Files, host: &dyn crate::host::Host, responder: Option<&str>) -> Vec<String> {
-        let read = |path: &PathBuf| files.bytes(path, None).map(|b| certificates(&b)).unwrap_or_default();
+        let read = |path: &PathBuf| files.bytes(path, None).map(|b| certificates(&unmarked(&b))).unwrap_or_default();
         let store: Vec<Vec<u8>> = self.files.iter().filter(|(kind, ..)| matches!(kind, Kind::Client | Kind::Trusted)).flat_map(|(_, path, _)| read(path)).collect();
         let certs = self.files.iter().filter(|(kind, ..)| *kind == Kind::Certificate);
         certs.filter_map(|(_, path, _)| crate::tls_keys::stapling_ignored(&read(path), &store, responder, host).map(|why| format!("\"ssl_stapling\" ignored, {why} \"{}\"", crate::tls::shown(path)))).collect()
@@ -138,12 +139,13 @@ impl Load {
                 Err(_) => return Ok(false),
             },
         };
+        let bytes = unmarked(&bytes);
         if let Some(e) = pem(kind, &bytes) { return Err(format!("cannot load {} \"{shown}\": {} failed (SSL: {e})", kind.what(), kind.reader())) }
         if kind == Kind::Certificate {
             if let Some(e) = chain(&bytes) { return Err(format!("cannot load {} \"{shown}\": PEM_read_bio_X509() failed (SSL: {e})", kind.what())) }
             if let Some(e) = crate::tls_keys::unknown_certificate(&bytes) { return Err(format!("SSL_CTX_use_certificate(\"{shown}\") failed (SSL: {e})")) }
             if let Some((call, e)) = crate::tls_keys::weak_certificate(&bytes) { return Err(format!("{call}(\"{shown}\") failed (SSL: {e})")) }
-            *cert = Some(bytes);
+            *cert = Some(bytes.into_owned());
             return Ok(true);
         }
         if self.passwords.is_none() && let Some(e) = crate::tls_keys::no_password(&bytes) { return Err(format!("cannot load {} \"{shown}\": {} failed (SSL: {e})", kind.what(), kind.reader())) }
@@ -203,6 +205,7 @@ fn ca_file(kind: Kind, path: &Path, files: &dyn Files) -> Result<bool, String> {
         Err(e) if matches!(e, Unread::Open(2, _)) || e == Unread::NotGiven && files.whole() => return Err(kind.ca_missing(&shown)),
         Err(_) => return Ok(false),
     };
+    let bytes = if kind == Kind::Crl { Cow::Borrowed(bytes.as_slice()) } else { unmarked(&bytes) };
     match kind.ca_read(&shown, &bytes) {
         Some(e) => Err(e),
         None => Ok(true),
@@ -453,6 +456,21 @@ pub(crate) fn certificates(bytes: &[u8]) -> Vec<Vec<u8>> {
     blocks(bytes).into_iter().filter(|(name, _)| ["TRUSTED CERTIFICATE", "CERTIFICATE", "X509 CERTIFICATE"].contains(&name.as_str())).filter_map(|(_, body)| base64(&body)).collect()
 }
 
+const BYTE_ORDER_MARK: &[u8] = b"\xef\xbb\xbf";
+
+pub fn unmarked(bytes: &[u8]) -> Cow<'_, [u8]> {
+    if before("1.25") || !bytes.windows(BYTE_ORDER_MARK.len()).any(|w| w == BYTE_ORDER_MARK) { return Cow::Borrowed(bytes) }
+    let mut kept = Vec::with_capacity(bytes.len());
+    let (mut first, mut inside) = (true, false);
+    for line in bytes.split_inclusive(|&b| b == b'\n') {
+        let line = line.strip_prefix(BYTE_ORDER_MARK).filter(|_| first).unwrap_or(line);
+        first = inside && line.starts_with(b"-----END ");
+        inside = !first && (inside || line.starts_with(b"-----BEGIN "));
+        kept.extend_from_slice(line);
+    }
+    Cow::Owned(kept)
+}
+
 fn blocks(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
     let text = String::from_utf8_lossy(bytes);
     let mut lines = text.lines().map(|l| l.trim_end_matches('\r'));
@@ -566,6 +584,19 @@ mod tests {
         assert!(said("1.24", Kind::Certificate, short).is_some_and(|e| e.starts_with("error:0D07209B:asn1 encoding routines:ASN1_get_object:too long")));
         assert!(said("1.25", Kind::Certificate, short).is_some_and(|e| e.starts_with("error:0680009B:asn1 encoding routines::too long")));
         assert_eq!(said("1.28", Kind::Certificate, CERT), None);
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_dropped_where_openssl_starts_to_read() {
+        let mark = "\u{feff}";
+        let count = |minor, text: String| at_nginx(minor, || certificates(&unmarked(text.as_bytes())).len());
+        for (minor, start, joined) in [("1.18", 0, 1), ("1.24", 0, 1), ("1.25", 1, 2), ("1.30", 1, 2)] {
+            assert_eq!(count(minor, format!("{mark}{CERT}")), start);
+            assert_eq!(count(minor, format!("{CERT}{mark}{CERT}")), joined);
+            assert_eq!(count(minor, format!("{CERT}\n{mark}{CERT}")), 1);
+            assert_eq!(count(minor, format!("{mark}{mark}{CERT}")), 0);
+            assert_eq!(count(minor, format!("text\n{mark}{CERT}")), 0);
+        }
     }
 
     #[test]
