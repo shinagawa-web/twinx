@@ -8,17 +8,7 @@ pub enum Expires {
 }
 
 pub fn parse_time(s: &str) -> Option<i64> {
-    const UNITS: &[(char, i64)] = &[('y', 31_536_000), ('M', 2_592_000), ('w', 604_800), ('d', 86_400), ('h', 3600), ('m', 60), ('s', 1)];
-    let (mut total, mut number, mut next, mut unit) = (0i64, String::new(), 0, false);
-    for c in s.chars() {
-        if c.is_ascii_digit() { (number, unit) = (number + &c.to_string(), false); continue; }
-        if c == ' ' && unit { continue; }
-        let i = UNITS.iter().position(|u| u.0 == c).filter(|i| *i >= next)?;
-        (next, unit) = (i + 1, true);
-        total = std::mem::take(&mut number).parse::<i64>().ok()?.checked_mul(UNITS[i].1)?.checked_add(total)?;
-    }
-    let rest = if number.is_empty() { 0 } else { number.parse::<i64>().ok()? };
-    total.checked_add(rest).filter(|_| !s.is_empty())
+    crate::units::time(s, true)
 }
 
 const INVALID: &str = "invalid value";
