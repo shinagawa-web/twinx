@@ -539,7 +539,10 @@ pub fn accept(config: Arc<Config>, listeners: Vec<Listener>, worker: usize) -> R
         loop {
             let (i, accepted) = listening.next().await;
             let (addr, tls, module) = addrs[i];
-            if accepted.is_ok() { crate::shm::count(Stat::Accepted) }
+            match &accepted {
+                Ok(_) => crate::shm::count(Stat::Accepted),
+                Err(e) => { tokio::time::sleep(not_accepted(&config, (addr, module), e)).await; continue }
+            }
             let Ok((stream, peer)) = accepted.and_then(|(s, peer)| TcpStream::from_std(s).map(|s| (s, peer))) else { tokio::time::sleep(Duration::from_millis(10)).await; continue };
             let seat = match seat() {
                 Ok(seat) => seat,
@@ -566,6 +569,21 @@ pub fn accept(config: Arc<Config>, listeners: Vec<Listener>, worker: usize) -> R
             crate::clock::spawn_local(SEAT.scope(seat, Box::pin(serving(config, stream, tls, (addr, local, (peer, number())), fresh))));
         }
     })]).collect())
+}
+
+fn not_accepted(config: &Config, (addr, module): (SocketAddr, Module), e: &std::io::Error) -> Duration {
+    let (severity, delay) = match e.raw_os_error() {
+        Some(libc::EMFILE | libc::ENFILE) => ("crit", 500),
+        Some(libc::ECONNABORTED) => ("error", 10),
+        _ => ("alert", 10),
+    };
+    let logs = match module {
+        Module::Http => route::on_address(config, &addr).map(|on| &config.servers[on.default].level.error_log),
+        Module::Stream => config.stream.on(&addr).map(|on| &on.default().error_log),
+        Module::Mail => config.mail.iter().find(|s| s.listen.contains(&addr)).map(|s| &s.error_log),
+    };
+    log_about(logs.map_or(&[], Vec::as_slice), severity, &format!("accept4() failed {}", os_error(e)), (0, "\n"));
+    Duration::from_millis(delay)
 }
 
 pub fn listener(config: &Config, to: SocketAddr) -> Option<SocketAddr> {
