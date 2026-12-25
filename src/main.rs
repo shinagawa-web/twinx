@@ -393,7 +393,7 @@ fn run(a: &Args) -> Result<(), String> {
     })?;
     let inheriting = inherited.is_some();
     let taken = inherited.as_ref().map_or_else(Vec::new, upgrade::Inherited::unix);
-    drop(inherited);
+    if let Some(i) = inherited { delete_unix_sockets(&config, i.stream.iter().map(|s| s.1).chain(i.datagram.iter().map(|s| s.1)), &listeners) }
     let set = signal_set();
     let mut master = set;
     unsafe { for s in [SIGCHLD, SIGUSR2, SIGWINCH] { libc::sigaddset(&mut master, s); } libc::sigprocmask(libc::SIG_BLOCK, &master, std::ptr::null_mut()) };
@@ -485,6 +485,7 @@ fn run(a: &Args) -> Result<(), String> {
             }
             continue
         }
+        delete_unix_sockets(&config, before.listeners.iter().map(|l| l.1).chain(before.udp.iter().map(|s| s.1)), &listeners);
         drop(before);
         up.lost.clear();
         let replaced = std::mem::replace(&mut workers, started);
@@ -527,8 +528,20 @@ fn go_back(opened: &[http::Listener], before: &mut Replaced) {
 fn remove_unix_sockets(config: &conf::Config, addrs: &[SocketAddr], taken: &[SocketAddr], parent: pid_t) {
     let parent_runs = unsafe { libc::getppid() } == parent;
     for path in addrs.iter().filter(|a| !(parent_runs && taken.contains(a))).filter_map(unix::path) {
-        if let Err(e) = std::fs::remove_file(&path) { log(&config.emerg_logs, "emerg", &format!("unlink() {} failed {}", path.display(), http::os_error(&e))) }
+        unlink(config, &path);
     }
+}
+
+fn delete_unix_sockets(config: &conf::Config, before: impl Iterator<Item = SocketAddr>, listeners: &[http::Listener]) {
+    let open: Vec<SocketAddr> = http::addresses(listeners).into_iter().chain(stream_udp::addresses()).collect();
+    for path in before.filter(|a| !open.contains(a)).filter_map(|a| unix::path(&a)) {
+        log(&config.warn_logs, "warn", &format!("deleting socket {}", path.display()));
+        unlink(config, &path);
+    }
+}
+
+fn unlink(config: &conf::Config, path: &Path) {
+    if let Err(e) = std::fs::remove_file(path) { log(&config.emerg_logs, "emerg", &format!("unlink() {} failed {}", path.display(), http::os_error(&e))) }
 }
 
 fn daemon() -> Result<(), String> {
