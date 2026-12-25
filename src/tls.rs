@@ -1241,7 +1241,7 @@ fn acknowledge(stream: &tokio_rustls::server::TlsStream<TcpStream>, tickets: boo
     if !answered { let _ = tcp.set_quickack(true); }
 }
 
-async fn record_exact(accepted: rustls::server::Accepted, mut tcp: TcpStream, config: Arc<ServerConfig>, id: &mut Vec<u8>) -> Option<tokio_rustls::server::TlsStream<TcpStream>> {
+async fn record_exact((accepted, cut): (rustls::server::Accepted, Vec<u8>), mut tcp: TcpStream, config: Arc<ServerConfig>, id: &mut Vec<u8>) -> Option<tokio_rustls::server::TlsStream<TcpStream>> {
     let mut conn = match accepted.into_connection(config.clone()) {
         Ok(conn) => conn,
         Err((_, mut alert)) => {
@@ -1253,7 +1253,7 @@ async fn record_exact(accepted: rustls::server::Accepted, mut tcp: TcpStream, co
     };
     *id = session_id(&conn);
     conn.set_resumption_data(&id[..]);
-    handshake_records(&mut tcp, &mut conn).await?;
+    handshake_records(&mut tcp, &mut conn, cut).await?;
     tokio_rustls::TlsAcceptor::from(config).accept_with(tcp, |c| *c = conn).await.ok()
 }
 
@@ -1472,7 +1472,7 @@ fn client_hello(msg: &[u8]) -> Result<Option<Hello>, ()> {
 const UNRECOGNIZED_NAME: [u8; 7] = [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x70];
 const INTERNAL_ERROR: [u8; 7] = [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x50];
 
-async fn read_hello(tcp: &mut TcpStream) -> Option<rustls::server::Accepted> {
+async fn read_hello(tcp: &mut TcpStream) -> Option<(rustls::server::Accepted, Vec<u8>)> {
     let (mut acceptor, mut buf, mut came) = (rustls::server::Acceptor::default(), Vec::new(), Vec::new());
     loop {
         buf.clear();
@@ -1481,7 +1481,7 @@ async fn read_hello(tcp: &mut TcpStream) -> Option<rustls::server::Accepted> {
         let mut data = &buf[..];
         while !data.is_empty() { if acceptor.read_tls(&mut data).ok()? == 0 { break } }
         match acceptor.accept() {
-            Ok(Some(accepted)) => return Some(accepted),
+            Ok(Some(accepted)) => return Some((accepted, cut_record(&came).to_vec())),
             Ok(None) => {}
             Err(_) => { refuse_old(tcp, &came).await; return None }
         }
@@ -1490,7 +1490,7 @@ async fn read_hello(tcp: &mut TcpStream) -> Option<rustls::server::Accepted> {
 
 pub async fn accept_choosing<T>(mut tcp: TcpStream, timeout: Duration, choose: impl FnOnce(Option<&str>) -> Option<Option<(Arc<ServerConfig>, T)>>) -> Option<(Stream, T, String)> {
     let handshake = async {
-        let accepted = read_hello(&mut tcp).await?;
+        let (accepted, cut) = read_hello(&mut tcp).await?;
         let Some((config, chosen)) = choose(accepted.client_hello().server_name())? else {
             let _ = tcp.write_all(&UNRECOGNIZED_NAME).await;
             return None
@@ -1498,7 +1498,7 @@ pub async fn accept_choosing<T>(mut tcp: TcpStream, timeout: Duration, choose: i
         let mut id = Vec::new();
         let tickets = issues_tickets(&config);
         let stream = if config.enable_secret_extraction {
-            Box::pin(record_exact(accepted, tcp, config, &mut id)).await?
+            Box::pin(record_exact((accepted, cut), tcp, config, &mut id)).await?
         } else {
             tokio_rustls::StartHandshake::from_parts(accepted, tcp).into_stream_with(config, |conn| {
                 id = session_id(conn);
@@ -1554,7 +1554,7 @@ async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, (listen, client):
     let mut id = Vec::new();
     let tickets = issues_tickets(&for_connection);
     let stream = if tls.ktls {
-        Box::pin(record_exact(accepted, tcp, Arc::new(for_connection), &mut id)).await?
+        Box::pin(record_exact((accepted, cut_record(&came).to_vec()), tcp, Arc::new(for_connection), &mut id)).await?
     } else {
         let start = tokio_rustls::StartHandshake::from_parts(accepted, tcp);
         start.into_stream_with(Arc::new(for_connection), |conn| {
@@ -1929,14 +1929,30 @@ async fn connect_kernel(mut tcp: TcpStream, name: ServerName<'static>, config: A
 const MAX_RECORD: usize = 16384 + 2048;
 
 pub async fn read_record<S: tokio::io::AsyncRead + Unpin>(io: &mut S, buf: &mut Vec<u8>) -> std::io::Result<usize> {
-    use tokio::io::AsyncReadExt;
     let start = buf.len();
-    buf.resize(start + 5, 0);
-    io.read_exact(&mut buf[start..]).await?;
+    read_rest(io, buf, start).await
+}
+
+fn cut_record(mut records: &[u8]) -> &[u8] {
+    while let [_, _, _, hi, lo, more @ ..] = records {
+        let Some(next) = more.get(usize::from(u16::from_be_bytes([*hi, *lo]))..) else { break };
+        records = next;
+    }
+    records
+}
+
+async fn read_rest<S: tokio::io::AsyncRead + Unpin>(io: &mut S, buf: &mut Vec<u8>, start: usize) -> std::io::Result<usize> {
+    use tokio::io::AsyncReadExt;
+    let mut had = buf.len();
+    if had < start + 5 {
+        buf.resize(start + 5, 0);
+        io.read_exact(&mut buf[had..]).await?;
+        had = start + 5;
+    }
     let len = usize::from(u16::from_be_bytes([buf[start + 3], buf[start + 4]]));
     if len > MAX_RECORD { return Err(std::io::ErrorKind::InvalidData.into()) }
     buf.resize(start + 5 + len, 0);
-    io.read_exact(&mut buf[start + 5..]).await?;
+    io.read_exact(&mut buf[had..]).await?;
     Ok(5 + len)
 }
 
@@ -1947,16 +1963,16 @@ async fn flush_tls<S: tokio::io::AsyncWrite + Unpin, C: std::ops::DerefMut<Targe
     Some(())
 }
 
-pub async fn handshake_records<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin, C: std::ops::DerefMut<Target = rustls::ConnectionCommon<D>>, D>(io: &mut S, conn: &mut C) -> Option<()> {
-    let mut record = Vec::new();
+pub async fn handshake_records<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin, C: std::ops::DerefMut<Target = rustls::ConnectionCommon<D>>, D>(io: &mut S, conn: &mut C, mut record: Vec<u8>) -> Option<()> {
     loop {
+        if conn.process_new_packets().is_err() { let _ = flush_tls(io, conn).await; return None }
         flush_tls(io, conn).await?;
         if !conn.is_handshaking() { return Some(()) }
-        record.clear();
-        read_record(io, &mut record).await.ok()?;
-        let mut data = &record[..];
+        let had = record.len();
+        read_rest(io, &mut record, 0).await.ok()?;
+        let mut data = &record[had..];
         while !data.is_empty() { if conn.read_tls(&mut data).ok()? == 0 { return None } }
-        if conn.process_new_packets().is_err() { let _ = flush_tls(io, conn).await; return None }
+        record.clear();
     }
 }
 
@@ -3404,7 +3420,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
                 let accepted = crate::clock::spawn_local(async move {
                     let mut tcp = l.accept().await.unwrap().0;
                     let mut conn = rustls::ServerConnection::new(server).unwrap();
-                    handshake_records(&mut tcp, &mut conn).await.unwrap();
+                    handshake_records(&mut tcp, &mut conn, Vec::new()).await.unwrap();
                     let mut plain = [0u8; 16];
                     let buffered = std::io::Read::read(&mut conn.reader(), &mut plain).is_ok();
                     let mut record = Vec::new();
@@ -3416,6 +3432,53 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
                 stream.flush().await.unwrap();
                 assert_eq!(accepted.await.unwrap(), (false, 0x17, true), "{protocols}");
                 drop(stream);
+            }
+        });
+    }
+
+    #[test]
+    fn a_ktls_handshake_goes_on_when_early_data_is_cut_inside_a_record() {
+        use std::io::{Read, Write};
+        let dir = dir();
+        crate::stream::block_on(async {
+            let (l, addr) = listener().await;
+            let text = format!("events {{ }} http {{ server {{ listen {addr} ssl; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_protocols TLSv1.3; ssl_early_data on; ssl_conf_command Options KTLS; }} }}");
+            let config = crate::conf::build(&crate::config::parse(&text, Path::new("t"), &crate::disk::Disk).unwrap(), &dir).unwrap();
+            let mut c = (*client((true, false, [false, true]), None, None).unwrap()).clone();
+            c.enable_early_data = true;
+            let c = Arc::new(c);
+            for (len, cut) in [(100, 0), (100, 2), (100, 5), (100, 20), (12000, 3), (12000, 11000)] {
+                let c = c.clone();
+                let client = std::thread::spawn(move || {
+                    let early = vec![b'e'; len];
+                    for resumes in [false, true] {
+                        let mut conn = rustls::ClientConnection::new(c.clone(), ServerName::from(addr.ip())).unwrap();
+                        let mut tcp = std::net::TcpStream::connect(addr).unwrap();
+                        tcp.set_nodelay(true).unwrap();
+                        let mut flight = Vec::new();
+                        conn.write_tls(&mut flight).unwrap();
+                        if resumes {
+                            conn.early_data().unwrap().write_all(&early).unwrap();
+                            while conn.wants_write() { conn.write_tls(&mut flight).unwrap(); }
+                            let mut at = 0;
+                            while flight[at] != 0x17 { at += 5 + usize::from(u16::from_be_bytes([flight[at + 3], flight[at + 4]])); }
+                            tcp.write_all(&flight[..at + cut]).unwrap();
+                            std::thread::sleep(Duration::from_millis(100));
+                            flight.drain(..at + cut);
+                        }
+                        tcp.write_all(&flight).unwrap();
+                        let mut got = [0; 1];
+                        let _ = rustls::Stream::new(&mut conn, &mut tcp).read(&mut got);
+                    }
+                });
+                for expected in [0, len] {
+                    let accepted = accept(l.accept().await.unwrap().0, &config, addr, (addr, 0), Duration::from_secs(5)).await;
+                    let (mut stream, session) = accepted.unwrap_or_else(|| panic!("no handshake, {len} bytes cut at {cut}"));
+                    assert_eq!(session.early_data, vec![b'e'; expected], "{len} bytes cut at {cut}");
+                    tokio::io::AsyncWriteExt::write_all(&mut stream, b"x").await.unwrap();
+                    tokio::io::AsyncWriteExt::flush(&mut stream).await.unwrap();
+                }
+                client.join().unwrap();
             }
         });
     }
