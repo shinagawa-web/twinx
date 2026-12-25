@@ -2275,6 +2275,10 @@ async fn limit_req(level: &Level, r: &Request, client: Option<&Stream>) -> Optio
             log_to(&level.error_log, r, crate::conf::LEVELS[severity], &format_args!("limiting requests{dry}, excess: {}.{:03} by zone \"{zone}\"", e / 1000, e % 1000), "");
             if level.limit_req_dry_run { "REJECTED_DRY_RUN" } else { "REJECTED" }
         }
+        crate::limit::Verdict::Full(zone) => {
+            alert(zone.alerts.get().map_or(&[], Vec::as_slice), vec![format!("could not allocate node in limit_req zone \"{}\"", zone.name)]);
+            if level.limit_req_dry_run { "REJECTED_DRY_RUN" } else { "REJECTED" }
+        }
     };
     let _ = r.shared.limit_req.set(status);
     (status == "REJECTED").then(|| Box::new(special(level.limit_req_status)))

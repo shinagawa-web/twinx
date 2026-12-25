@@ -10,6 +10,7 @@ pub struct Zone {
     key: Template,
     rate: u64,
     shm: Shm,
+    pub(crate) alerts: OnceLock<Vec<Arc<crate::log::Log>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -94,7 +95,7 @@ impl Fill for ZoneLoad {
 }
 
 pub fn build_zones(plain: Vec<ReqZonePlain>) -> Vec<Arc<Zone>> {
-    plain.into_iter().map(|ReqZonePlain { name, key, rate }| Arc::new(Zone { name, key, rate, shm: Shm::new() })).collect()
+    plain.into_iter().map(|ReqZonePlain { name, key, rate }| Arc::new(Zone { name, key, rate, shm: Shm::new(), alerts: OnceLock::new() })).collect()
 }
 
 pub fn build_conn_zones<K>(plain: Vec<ConnZonePlain<K>>) -> Vec<Arc<ConnZone<K>>> {
@@ -108,6 +109,7 @@ fn shm(slot: &Shm) -> &'static crate::shm::Zone {
 pub enum Verdict<'a> {
     Pass(u64, u64, &'a str),
     Reject(u64, &'a str),
+    Full(&'a Zone),
 }
 
 pub fn built_conn<K>(plain: &[ConnPlain], zones: &[Arc<ConnZone<K>>]) -> Vec<ConnLimit<K>> {
@@ -150,6 +152,12 @@ fn stored(excess: u64, now: u64) -> [u8; 16] {
     (u128::from(now) << 64 | u128::from(excess)).to_le_bytes()
 }
 
+fn idle(limit: &Limit, v: &[u8], now: u64) -> bool {
+    let Ok(v) = v.try_into().map(u128::from_le_bytes) else { return false };
+    let (excess, passed) = (v as u64, now.abs_diff((v >> 64) as u64));
+    passed >= 60000 && excess <= limit.zone.rate.saturating_mul(passed) / 1000
+}
+
 pub fn verdict<'a>(limits: &'a [Limit], r: &Request) -> Option<Verdict<'a>> {
     let now = crate::clock::tick_msec();
     let mut found = Vec::new();
@@ -157,16 +165,18 @@ pub fn verdict<'a>(limits: &'a [Limit], r: &Request) -> Option<Verdict<'a>> {
         let key = key(&limit.zone.key, r);
         if key.is_empty() || key.len() > usize::from(u16::MAX) { continue }
         let (mut over, last) = (0, i + 1 == limits.len());
-        shm(&limit.zone.shm).update(&key, |v| {
+        let kept = shm(&limit.zone.shm).update(&key, |v| {
             over = excess(limit, v, now);
-            (last && over <= limit.burst).then(|| stored(over, now))
-        });
+            if !last { return v.is_none().then(|| stored(0, 0)) }
+            (over <= limit.burst).then(|| stored(over, now))
+        }, |v| idle(limit, v, now));
+        if !kept { return Some(Verdict::Full(&limit.zone)) }
         let excess = over;
         if excess > limit.burst { return Some(Verdict::Reject(excess, &limit.zone.name)) }
         found.push((limit, key, excess, last));
     }
     for (limit, key, excess, _) in found.iter().filter(|f| !f.3) {
-        shm(&limit.zone.shm).update(key, |_| Some(stored(*excess, now)));
+        shm(&limit.zone.shm).update(key, |_| Some(stored(*excess, now)), |v| idle(limit, v, now));
     }
     let delay = |(l, _, e, _): &&(&Limit, Vec<u8>, u64, bool)| e.saturating_sub(l.delay) * 1000 / l.zone.rate;
     let last = found.last()?;
@@ -284,19 +294,19 @@ mod tests {
     #[test]
     fn requests_over_the_rate_wait_then_are_rejected() {
         let shm = Shm::from(crate::shm::zone("limit_req test", 64 << 10).unwrap());
-        let zone = Arc::new(Zone { name: "z".into(), key: Template::parse("$remote_addr").unwrap(), rate: 16, shm: shm.clone() });
+        let zone = Arc::new(Zone { name: "z".into(), key: Template::parse("$remote_addr").unwrap(), rate: 16, shm: shm.clone(), alerts: OnceLock::new() });
         let limits = [Limit { zone, burst: 2000, delay: 1000 }];
         let r = crate::vars::tests::request();
-        let verdicts: Vec<_> = (0..4).map(|_| match verdict(&limits, &r).unwrap() { Verdict::Pass(d, e, z) => (d, e, z.to_string()), Verdict::Reject(e, z) => (u64::MAX, e, z.to_string()) }).collect();
+        let verdicts: Vec<_> = (0..4).map(|_| match verdict(&limits, &r).unwrap() { Verdict::Pass(d, e, z) => (d, e, z.to_string()), Verdict::Reject(e, z) => (u64::MAX, e, z.to_string()), Verdict::Full(z) => (u64::MAX, 0, z.name.clone()) }).collect();
         assert_eq!(verdicts.iter().map(|v| (v.0, v.1)).collect::<Vec<_>>(), [(0, 0), (0, 1000), (62500, 2000), (u64::MAX, 3000)]);
         assert_eq!(verdicts[3].2, "z");
-        let none = [Limit { zone: Arc::new(Zone { name: "n".into(), key: Template::parse("$arg_none").unwrap(), rate: 1000, shm }), burst: 0, delay: 0 }];
+        let none = [Limit { zone: Arc::new(Zone { name: "n".into(), key: Template::parse("$arg_none").unwrap(), rate: 1000, shm, alerts: OnceLock::new() }), burst: 0, delay: 0 }];
         assert!(verdict(&none, &r).is_none());
     }
 
     #[test]
     fn a_request_refused_by_one_zone_counts_in_none() {
-        let limit = |name: &str, key: &str, burst: u64| Limit { zone: Arc::new(Zone { name: name.into(), key: Template::parse(key).unwrap(), rate: 1, shm: Shm::from(crate::shm::zone(name, 64 << 10).unwrap()) }), burst, delay: burst };
+        let limit = |name: &str, key: &str, burst: u64| Limit { zone: Arc::new(Zone { name: name.into(), key: Template::parse(key).unwrap(), rate: 1, shm: Shm::from(crate::shm::zone(name, 64 << 10).unwrap()), alerts: OnceLock::new() }), burst, delay: burst };
         let (a, b, none) = (limit("req_two_a", "$remote_addr", 5000), limit("req_two_b", "$remote_addr", 1000), limit("req_two_none", "$arg_none", 0));
         let r = crate::vars::tests::request();
         let key = crate::vars::bytes(&a.zone.key.render(&r, &Sent::default()));
@@ -310,5 +320,24 @@ mod tests {
         assert!(matches!(verdict(&[a.clone(), none], &r), Some(Verdict::Pass(..))));
         assert!(kept(&a) > before.0);
         assert_eq!(kept(&b), before.1);
+    }
+
+    #[test]
+    fn a_full_zone_refuses_a_key_it_has_no_room_for() {
+        let limit = |name: &str, key: &str| Limit { zone: Arc::new(Zone { name: name.into(), key: Template::parse(key).unwrap(), rate: 1, shm: Shm::from(crate::shm::zone_of(name, 2048, crate::shm::REQ_SLOT).unwrap()), alerts: OnceLock::new() }), burst: 0, delay: 0 };
+        let r = crate::vars::tests::request();
+        let (long, short) = (limit("req_full", &"k".repeat(3000)), limit("req_other", "short"));
+        let both = [long.clone(), short.clone()];
+        assert!(matches!(verdict(&both, &r), Some(Verdict::Full(z)) if z.name == "req_full"));
+        assert_eq!(short.zone.shm.get().unwrap().get(b"short", 0), None);
+        let both = [short.clone(), long];
+        assert!(matches!(verdict(&both, &r), Some(Verdict::Full(z)) if z.name == "req_full"));
+        assert_eq!(short.zone.shm.get().unwrap().get(b"short", 0), Some(stored(0, 0).to_vec()));
+    }
+
+    #[test]
+    fn an_entry_is_idle_after_a_minute_once_its_excess_is_gone() {
+        let limit = Limit { zone: Arc::new(Zone { name: "idle".into(), key: Template::parse("k").unwrap(), rate: 10, shm: Shm::new(), alerts: OnceLock::new() }), burst: 0, delay: 0 };
+        assert_eq!([(0, 59999), (0, 60000), (600, 60000), (601, 60000), (601, 60100)].map(|(e, now)| idle(&limit, &stored(e, 0), now)), [false, true, true, false, true]);
     }
 }
