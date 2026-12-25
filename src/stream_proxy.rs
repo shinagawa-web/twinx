@@ -1132,7 +1132,7 @@ async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: 
     session.upstream.borrow_mut().connect = Some(started.elapsed());
     let first = [head.unwrap_or_default(), read].concat();
     let traffic = &session.traffic;
-    let upstream_ended = match &mut up {
+    let piped = match &mut up {
         Up::Tcp(s) => {
             if !first.is_empty() && s.write_all(&first).await.is_err() { return (Some(client), End::Up(up)) }
             until_halted(pipe(&mut client, s, server.timeout, rates, traffic, (server.half_close, server.buffer))).await
@@ -1149,8 +1149,8 @@ async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: 
     };
     let t = traffic;
     let ended = |upstream| format!("{} disconnected, bytes from/to client:{}/{}, bytes from/to upstream:{}/{}", if upstream { "upstream" } else { "client" }, t.received.get(), t.sent.get(), t.upstream_received.get(), t.upstream_sent.get());
-    match upstream_ended {
-        Some(upstream) => session.error(&server.error_log, INFO, &ended(upstream), false),
+    match piped {
+        Some(piped) => session.error(&server.error_log, INFO, &ended(matches!(piped, Piped::Ended(true) | Piped::Broken(true))), false),
         None => session.error(&server.error_log, INFO, "shutdown timeout", true),
     }
     let mut u = session.upstream.borrow_mut();
@@ -1179,8 +1179,8 @@ async fn write_text(client: &mut crate::stream::Stream, text: &[u8], sent: &Cell
     }).await
 }
 
-async fn until_halted(piping: impl Future<Output = bool>) -> Option<bool> {
-    tokio::select! { biased; upstream = piping => Some(upstream), () = crate::http::halted() => None }
+pub async fn until_halted(piping: impl Future<Output = Piped>) -> Option<Piped> {
+    tokio::select! { biased; ended = piping => Some(ended), () = crate::http::halted() => None }
 }
 
 pub fn resolving(config: &crate::conf::Config) -> Vec<tokio::task::JoinHandle<()>> {
@@ -1683,7 +1683,14 @@ impl Way {
     }
 }
 
-pub async fn pipe(client: &mut (impl AsyncRead + AsyncWrite + Unpin), up: &mut (impl AsyncRead + AsyncWrite + Unpin), timeout: Duration, (upload, download): (u64, u64), traffic: &Traffic, (half_close, buffer): (bool, usize)) -> bool {
+#[derive(Debug, PartialEq)]
+pub enum Piped {
+    Ended(bool),
+    Broken(bool),
+    TimedOut,
+}
+
+pub async fn pipe(client: &mut (impl AsyncRead + AsyncWrite + Unpin), up: &mut (impl AsyncRead + AsyncWrite + Unpin), timeout: Duration, (upload, download): (u64, u64), traffic: &Traffic, (half_close, buffer): (bool, usize)) -> Piped {
     let (mut upward, mut downward) = (Way::new(upload, buffer), Way::new(download, buffer));
     let add = |c: &Cell<u64>, n: usize| c.set(c.get() + n as u64);
     let after = |timeout: Duration| {
@@ -1701,10 +1708,10 @@ pub async fn pipe(client: &mut (impl AsyncRead + AsyncWrite + Unpin), up: &mut (
             }
             match upward.poll_write(cx, up, &traffic.upstream_sent) {
                 Ok(wrote) => moved |= wrote,
-                Err(_) => return Poll::Ready(Some(true)),
+                Err(_) => return Poll::Ready(Some(Piped::Broken(true))),
             }
             match upward.poll_end(cx, up, &downward.end, half_close) {
-                Some(true) => return Poll::Ready(Some(false)),
+                Some(true) => return Poll::Ready(Some(Piped::Ended(false))),
                 Some(false) => moved = true,
                 None => {}
             }
@@ -1715,10 +1722,10 @@ pub async fn pipe(client: &mut (impl AsyncRead + AsyncWrite + Unpin), up: &mut (
             }
             match downward.poll_write(cx, client, &traffic.sent) {
                 Ok(wrote) => moved |= wrote,
-                Err(_) => return Poll::Ready(Some(false)),
+                Err(_) => return Poll::Ready(Some(Piped::Broken(false))),
             }
             match downward.poll_end(cx, client, &upward.end, half_close) {
-                Some(true) => return Poll::Ready(Some(true)),
+                Some(true) => return Poll::Ready(Some(Piped::Ended(true))),
                 Some(false) => moved = true,
                 None => {}
             }
@@ -1730,14 +1737,14 @@ pub async fn pipe(client: &mut (impl AsyncRead + AsyncWrite + Unpin), up: &mut (
             if timer.deadline() != next { timer.as_mut().reset(next) }
             match timer.as_mut().poll(cx) {
                 Poll::Pending => Poll::Pending,
-                Poll::Ready(()) if next == deadline => Poll::Ready(Some(false)),
+                Poll::Ready(()) if next == deadline => Poll::Ready(Some(Piped::TimedOut)),
                 Poll::Ready(()) => {
                     timer.as_mut().reset(deadline);
                     Poll::Ready(None)
                 }
             }
         }).await;
-        if let Some(upstream) = ended { return upstream }
+        if let Some(ended) = ended { return ended }
     }
 }
 
@@ -1847,7 +1854,7 @@ mod tests {
             client_end.read_exact(&mut seen).await.unwrap();
             assert_eq!(&seen, b"SEE");
             drop(up_end);
-            assert!(piping.await.unwrap());
+            assert_eq!(piping.await.unwrap(), Piped::Ended(true));
         });
     }
 
@@ -2649,7 +2656,7 @@ mod tests {
             let (mut client, _ours) = tokio::io::duplex(64);
             let (mut up, _theirs) = tokio::io::duplex(64);
             let started = Instant::now();
-            pipe(&mut client, &mut up, Duration::from_millis(50), (0, 0), &Traffic::default(), (false, BUFFER)).await;
+            assert_eq!(pipe(&mut client, &mut up, Duration::from_millis(50), (0, 0), &Traffic::default(), (false, BUFFER)).await, Piped::TimedOut);
             assert!(started.elapsed() < Duration::from_secs(5));
         });
     }
