@@ -1141,6 +1141,7 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
                 };
                 let spills = length.filter(|&n| n > 0 && !unbuffered(level, false) && (level.body_in_file_only || n > room as u64 || (origin.is_some() && n > level.body_buffer)));
                 let mut spill: Option<Spill> = None;
+                let mut decoded = Decoded::default();
                 loop {
                     if let Some(s) = spill.as_mut() {
                         match s.write(&r, level, &mut buf) {
@@ -1151,10 +1152,12 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
                     } else if let Some(n) = spills.filter(|&n| buf.len() as u64 > level.body_buffer && (buf.len() as u64) < n) {
                         spill = Some(Spill::open(&r, level, Some(n)));
                         continue;
-                    } else { match take_body(&buf, length, level.max_body) {
+                    } else { match if length.is_none() { decoded.take(&buf, level.max_body) } else { take_body(&buf, length, level.max_body) } {
                         Ok(None) if length.is_none() && buf.len() as u64 > level.body_buffer && !unbuffered(level, true) && (level.body_in_file_only || buf.len() as u64 > room as u64
-                            || (origin.is_some() && decode_chunked(&buf, level.max_body).is_ok_and(|(body, _)| body.len() as u64 > level.body_buffer))) => {
-                            spill = Some(Spill::open(&r, level, None));
+                            || (origin.is_some() && decoded.body.len() as u64 > level.body_buffer)) => {
+                            let mut s = Spill::open(&r, level, None);
+                            s.resume(&r, level, &mut buf, std::mem::take(&mut decoded));
+                            spill = Some(s);
                             continue;
                         }
                         Ok(None) => {}
@@ -1310,8 +1313,24 @@ enum ChunkPart { #[default] Start, Size, Extension, ExtensionLf, Data, AfterData
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct Dechunk { part: ChunkPart, size: u64 }
 
+#[derive(Default)]
+struct Decoded { dechunk: Dechunk, at: usize, body: Vec<u8> }
+
+impl Decoded {
+    fn take(&mut self, buf: &[u8], max: u64) -> Result<Option<(Vec<u8>, usize)>, u16> {
+        let (used, ended) = chunks_onto(&mut self.body, &buf[self.at..], &mut self.dechunk, 0, max)?;
+        self.at += used;
+        Ok(ended.then(|| (std::mem::take(&mut self.body), self.at)))
+    }
+}
+
 fn chunks(buf: &[u8], d: &mut Dechunk, had: u64, max: u64) -> Result<(Vec<u8>, usize, bool), u16> {
-    let (mut body, mut at) = (Vec::new(), 0);
+    let mut body = Vec::new();
+    chunks_onto(&mut body, buf, d, had, max).map(|(used, ended)| (body, used, ended))
+}
+
+fn chunks_onto(body: &mut Vec<u8>, buf: &[u8], d: &mut Dechunk, had: u64, max: u64) -> Result<(usize, bool), u16> {
+    let mut at = 0;
     while at < buf.len() {
         if d.part == ChunkPart::Data {
             let n = d.size.min((buf.len() - at) as u64) as usize;
@@ -1345,11 +1364,11 @@ fn chunks(buf: &[u8], d: &mut Dechunk, had: u64, max: u64) -> Result<(Vec<u8>, u
             (ChunkPart::LastExtensionLf, b'\n') | (ChunkPart::TrailerHeaderLf, b'\n') => ChunkPart::Trailer,
             (ChunkPart::Trailer, b'\r') => ChunkPart::TrailerLf,
             (ChunkPart::Trailer, _) => ChunkPart::TrailerHeader,
-            (ChunkPart::TrailerLf, b'\n') => { *d = Dechunk::default(); return Ok((body, at, true)) }
+            (ChunkPart::TrailerLf, b'\n') => { *d = Dechunk::default(); return Ok((at, true)) }
             _ => return Err(400),
         };
     }
-    Ok((body, at, false))
+    Ok((at, false))
 }
 
 pub(crate) fn lingering(level: &Level) -> (Duration, Duration) {
@@ -1421,6 +1440,12 @@ impl Spill {
         };
         let n = length.unwrap_or(0);
         Spill { path, file, length: n, left: n, chunked: length.is_none().then_some(0), dechunk: Dechunk::default() }
+    }
+
+    fn resume(&mut self, r: &Request, level: &Level, buf: &mut Vec<u8>, decoded: Decoded) {
+        self.put(r, level, &decoded.body);
+        buf.drain(..decoded.at);
+        (self.length, self.chunked, self.dechunk) = (decoded.at as u64, Some(decoded.body.len() as u64), decoded.dechunk);
     }
 
     fn write(&mut self, r: &Request, level: &Level, buf: &mut Vec<u8>) -> Result<bool, u16> {
@@ -14236,6 +14261,34 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(decode_chunked(b"3\r\nabc\r\n", 2), Err(413));
         assert_eq!(decode_chunked(b"3\r\nabc\r", 100), Ok((b"abc".to_vec(), None)));
         assert_eq!(decode_chunked(b"3\r\nabc\r\n0\r\nA: b\r", 100), Ok((b"abc".to_vec(), None)));
+    }
+
+    #[test]
+    fn chunked_bodies_cut_anywhere_decode_as_the_whole() {
+        let small: String = (0..60).map(|i| format!("{:x}{}\r\n{}\r\n", 1 + i % 17, [";e=1", "", " "][i % 3], &"abcdefghijklmnopq"[..1 + i % 17])).collect();
+        let mut bodies: Vec<Vec<u8>> = ["0\r\n\r\nNEXT", "0;x\r\nA: b\r\nC: d\r\n\r\nNEXT", "0\r\nA: b\rc\r\n\r\n", "0\r\n\n", "z\r\n", "3\nabc", "3\r\nabcd\r\n", "3\r\nabc\rx", "ffffffffffffffff\r\n", "7fffffffffffffff\r\n", "3\r\nab"]
+            .iter().flat_map(|end| [end.to_string(), format!("{small}{end}")]).map(String::into_bytes).collect();
+        bodies.push([b"1000\r\n".to_vec(), vec![b'x'; 4096], b"\r\n0\r\n\r\n".to_vec()].concat());
+        let mut seed = 1u64;
+        let mut random = |n: usize| { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); 1 + (seed >> 33) as usize % n };
+        for raw in &bodies {
+            for max in [0, 2, 3, 100, 520, 4095, 4096, u64::MAX] {
+                let whole: Vec<_> = (0..=raw.len()).map(|n| decode_chunked(&raw[..n], max)).collect();
+                for cut in 0..8 {
+                    let (mut decoded, mut end) = (Decoded::default(), 0);
+                    while end < raw.len() {
+                        end = raw.len().min(end + match cut { 0 => 1, 1 => 2, n => random(1 << n) });
+                        let got = decoded.take(&raw[..end], max);
+                        match &whole[end] {
+                            Err(status) => assert_eq!(got, Err(*status)),
+                            Ok((body, Some(used))) => assert_eq!(got, Ok(Some((body.clone(), *used)))),
+                            Ok((body, None)) => assert_eq!((got, &decoded.body, decoded.at), (Ok(None), body, end)),
+                        }
+                        if !matches!(whole[end], Ok((_, None))) { break }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
