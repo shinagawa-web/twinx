@@ -2,14 +2,14 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::backtrack::{Backtrack, Spans, Steps};
-use crate::vars::{bytes, text};
+use crate::vars::{as_text, bytes, raw, text};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Failed(pub String);
 
 #[derive(Debug, Clone)]
 pub enum Regex {
-    Plain(regex::Regex, Arc<[Option<String>]>),
+    Plain(regex::bytes::Regex, Arc<[Option<String>]>, Arc<str>),
     Back(Arc<Backtrack>),
 }
 
@@ -42,18 +42,13 @@ pub fn variable_names<'n>(names: impl Iterator<Item = Option<&'n str>>) -> Arc<[
     names.iter().map(|n| n.filter(|n| !hidden(n)).map(str::to_ascii_lowercase)).collect()
 }
 
-fn plain(re: regex::Regex) -> Regex {
-    let names = variable_names(re.capture_names());
-    Regex::Plain(re, names)
-}
-
 fn plain_bytes(re: regex::bytes::Regex) -> BytesRegex {
     let names = variable_names(re.capture_names());
     BytesRegex::Plain(re, names)
 }
 
 pub enum Captures<'s> {
-    Plain(regex::Captures<'s>),
+    Plain(regex::bytes::Captures<'s>),
     Back(Vec<u8>, Spans),
 }
 
@@ -64,7 +59,7 @@ impl Captures<'_> {
 
     pub fn get(&self, i: usize) -> Cow<'_, str> {
         match self {
-            Captures::Plain(c) => Cow::Borrowed(c.get(i).map_or("", |m| m.as_str())),
+            Captures::Plain(c) => c.get(i).map_or(Cow::Borrowed(""), |m| as_text(m.as_bytes())),
             Captures::Back(s, spans) => spans.get(i).cloned().flatten().map_or(Cow::Borrowed(""), |g| Cow::Owned(text(&s[g]))),
         }
     }
@@ -90,29 +85,38 @@ impl BytesCaptures<'_> {
 
 impl Regex {
     pub fn new(p: &str, caseless: bool) -> Result<Regex, String> {
-        choose(regex::Regex::new(&format!("{}{}", if caseless { "(?i)" } else { "" }, pcre(p))).map(plain), p, caseless, Regex::Back)
+        Ok(match bytes_regex(p, caseless)? {
+            BytesRegex::Plain(re, names) => Regex::Plain(re, names, p.into()),
+            BytesRegex::Back(b) => Regex::Back(b),
+        })
     }
 
     pub fn as_str(&self) -> &str {
-        match self { Regex::Plain(re, _) => re.as_str(), Regex::Back(b) => b.as_str() }
+        match self { Regex::Plain(_, _, written) => written, Regex::Back(b) => b.as_str() }
     }
 
     pub fn groups(&self) -> usize {
-        match self { Regex::Plain(re, _) => re.captures_len(), Regex::Back(b) => b.names().len() }
+        match self { Regex::Plain(re, ..) => re.captures_len(), Regex::Back(b) => b.names().len() }
     }
 
     pub fn names(&self) -> impl Iterator<Item = Option<&str>> {
-        let names: &[Option<String>] = match self { Regex::Plain(_, names) => names, Regex::Back(b) => b.names() };
+        let names: &[Option<String>] = match self { Regex::Plain(_, names, _) => names, Regex::Back(b) => b.names() };
         names.iter().map(Option::as_deref)
     }
 
     pub fn is_match(&self, s: &str, steps: &Steps) -> Result<bool, Failed> {
-        match self { Regex::Plain(re, _) => Ok(re.is_match(s)), Regex::Back(b) => Ok(find(b, &bytes(s), steps)?.is_some()) }
+        match self { Regex::Plain(re, ..) => Ok(re.is_match(&raw(s))), Regex::Back(b) => Ok(find(b, &raw(s), steps)?.is_some()) }
     }
 
     pub fn captures<'s>(&self, s: &'s str, steps: &Steps) -> Result<Option<Captures<'s>>, Failed> {
         match self {
-            Regex::Plain(re, _) => Ok(re.captures(s).map(Captures::Plain)),
+            Regex::Plain(re, ..) => Ok(match raw(s) {
+                Cow::Borrowed(s) => re.captures(s).map(Captures::Plain),
+                Cow::Owned(s) => {
+                    let spans = re.captures(&s).map(|c| c.iter().map(|m| m.map(|m| m.range())).collect());
+                    spans.map(|spans| Captures::Back(s, spans))
+                }
+            }),
             Regex::Back(b) => { let s = bytes(s); Ok(find(b, &s, steps)?.map(|spans| Captures::Back(s, spans))) }
         }
     }
@@ -172,6 +176,34 @@ pub fn pcre(p: &str) -> String {
     out + rest
 }
 
+fn property(token: &str, caseless: bool) -> Option<String> {
+    let cased = caseless && ["{Lu}", "{Ll}", "{Lt}"].contains(&&token[2..]);
+    let probe = match cased {
+        true => format!("[{}\\p{{Lu}}\\p{{Ll}}\\p{{Lt}}]", if token.starts_with("\\P") { "^" } else { "" }),
+        false => token.to_string(),
+    };
+    let re = regex::Regex::new(&format!("^{probe}$")).ok()?;
+    let found: String = (0..=255u8).filter(|&b| re.is_match(char::from(b).encode_utf8(&mut [0; 4]))).map(|b| format!("\\x{b:02x}")).collect();
+    Some(if found.is_empty() { "[^\\x00-\\xff]".to_string() } else { format!("[{found}]") })
+}
+
+fn properties(p: &str, caseless: bool) -> String {
+    let (mut out, mut rest) = (String::new(), p);
+    while let Some(i) = rest.find('\\') {
+        let after = &rest[i + 1..];
+        let first = after.chars().next().map_or(0, char::len_utf8);
+        let named = after.strip_prefix(['p', 'P']).and_then(|n| if n.starts_with('{') { n.find('}').map(|e| e + 2) } else { n.chars().next().map(|c| 1 + c.len_utf8()) });
+        let end = i + 1 + named.unwrap_or(first);
+        out += &rest[..i];
+        match named.and_then(|_| property(&rest[i..end], caseless)) {
+            Some(class) => out += &class,
+            None => out += &rest[i..end],
+        }
+        rest = &rest[end..];
+    }
+    out + rest
+}
+
 pub fn capture_names(p: &str) -> Vec<&str> {
     let starts = p.match_indices("(?<").map(|(i, _)| i + 3).chain(p.match_indices("(?P<").map(|(i, _)| i + 4)).map(|i| (i, '>')).chain(p.match_indices("(?'").map(|(i, _)| (i + 3, '\'')));
     let name = |(i, end): (usize, char)| p[i..].split_once(end).map(|(n, _)| n).filter(|n| n.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && n.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'));
@@ -192,6 +224,7 @@ pub fn bytes_regex(p: &str, caseless: bool) -> Result<BytesRegex, String> {
         }
         out.push(c);
     }
+    let out = properties(&out, caseless);
     choose(new_bytes(&format!("(?{}-u){out}", if caseless { "i" } else { "" })), written, caseless, BytesRegex::Back)
 }
 
@@ -251,5 +284,47 @@ mod tests {
         let re = bytes_regex("^/[$]a.b$", false).unwrap();
         assert!(re.is_match(b"/$a\xffb", &Steps::default()).unwrap() && !re.is_match("/$a\u{e9}b".as_bytes(), &Steps::default()).unwrap());
         assert!(bytes_regex("^/[]$]$", false).unwrap().is_match(b"/$\n", &Steps::default()).unwrap() && bytes_regex("^/[^]]\\$", false).unwrap().is_match(b"/a$", &Steps::default()).unwrap());
+    }
+
+    #[test]
+    fn regex_matches_the_bytes_that_bytes_regex_matches() {
+        let patterns = ["\\.(bak|sql)$", "[\\x80-\\xff]", "\\W", "^\\w+$", "^/(..)", "^/(.)(.)?", "(?<n>\\S+)$", "[^a]", "k", "\u{e9}", "^/(..)(?!x)", "\\Q.\\E(.)$", "[$]$"];
+        let subjects = [&b"/x.sql\n"[..], b"/x.SQL\n\n", b"/a.b", b"abc", b"", b"\n", b"/$\n", "\u{e9}".as_bytes(), "/\u{20ac}z".as_bytes(), "\u{212a}".as_bytes(), "/\u{1f600}".as_bytes(), "/\u{10ffff}".as_bytes(), b"/\xff\xc3", b"/a\xe9"];
+        let steps = Steps::default();
+        for p in patterns {
+            for caseless in [false, true] {
+                let (ours, theirs) = (Regex::new(p, caseless).unwrap(), bytes_regex(p, caseless).unwrap());
+                assert_eq!((ours.as_str(), ours.names().collect::<Vec<_>>()), (p, theirs.names().collect()));
+                for s in subjects {
+                    let stored = text(s);
+                    let found = ours.captures(&stored, &steps).unwrap().map(|c| (0..c.count()).map(|i| bytes(&c.get(i))).collect::<Vec<_>>());
+                    let expected = theirs.captures(s, &steps).unwrap().map(|c| (0..c.count()).map(|i| c.get(i).to_vec()).collect::<Vec<_>>());
+                    assert_eq!(found, expected, "{p} {caseless} {s:x?}");
+                    assert_eq!(ours.is_match(&stored, &steps).unwrap(), expected.is_some(), "{p} {caseless} {s:x?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_capture_may_cut_a_character() {
+        let re = Regex::new("^/(..)", false).unwrap();
+        let caps = re.captures("/\u{20ac}z", &Steps::default()).unwrap().unwrap();
+        assert_eq!(bytes(&caps.get(1)), b"\xe2\x82");
+        assert!(Regex::new("^/x$", true).unwrap().is_match("/X\n", &Steps::default()).unwrap());
+    }
+
+    #[test]
+    fn a_property_holds_for_the_code_of_a_byte() {
+        let is = |p: &str, caseless: bool, s: &[u8]| {
+            let found = bytes_regex(p, caseless).unwrap().is_match(s, &Steps::default()).unwrap();
+            assert_eq!(Regex::new(p, caseless).unwrap().is_match(&text(s), &Steps::default()).unwrap(), found, "{p}");
+            found
+        };
+        assert!(is("^\\p{N}+$", false, b"12\xb2") && !is("^\\pN$", false, b"a") && is("^[\\p{N}$_]+$", false, b"1$_"));
+        assert!(is("^\\p{L}+$", false, b"a\xe9") && !is("^\\p{L}+$", false, "\u{e9}".as_bytes()) && is("^\\PL$", false, b"\xa9"));
+        assert!(!is("^\\p{Lu}+$", false, b"A\xe9") && is("^\\p{Lu}+$", true, b"a\xe9") && !is("\\P{Lu}", true, b"aA"));
+        assert!(!is("\\p{Lm}", false, b"a\xe9") && is("^\\\\p{2}$", false, b"\\pp"));
+        assert!(Regex::new("\\p{Nope}", false).is_err() && Regex::new("\\p{L", false).is_err());
     }
 }

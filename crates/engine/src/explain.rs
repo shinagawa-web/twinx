@@ -313,7 +313,7 @@ pub fn name(n: &ServerName) -> String {
         ServerName::Exact(n) | ServerName::Bare(n) => n.clone(),
         ServerName::Leading(suffix) => format!("*{suffix}"),
         ServerName::Trailing(prefix) => format!("{prefix}*"),
-        ServerName::Regex(re) => format!("~{}", re.as_str().strip_prefix("(?i)").unwrap_or(re.as_str())),
+        ServerName::Regex(re) => format!("~{}", re.as_str()),
     }
 }
 
