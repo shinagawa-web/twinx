@@ -5650,7 +5650,7 @@ fn destination(level: &Level, r: &Request, ctype: &str) -> Option<String> {
     let charset = level.charset.as_ref()?;
     let set = if param(ctype).is_some() { level.override_charset } else {
         let mime = mime(ctype);
-        level.charset_types.as_ref().map_or_else(|| TYPES.iter().any(|t| lowered_is(mime, t)), |t| t.iter().any(|t| t == "*" || lowered_is(mime, t)))
+        level.charset_types.as_ref().map_or_else(|| TYPES.iter().any(|t| lowered_is(mime, t)), |t| lowered_is(mime, "text/html") || t.iter().any(|t| t == "*" || lowered_is(mime, t)))
     };
     set.then(|| charset.render(r, &Sent::default()))
 }
@@ -14698,6 +14698,8 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(run("/r", "text/html; charset=A", 200, vec![]), ("text/html; charset=A".into(), "XYZ".into()));
         assert_eq!(run("/o", "text/html; charset=\"A\"", 200, vec![]), ("text/html; charset=B".into(), "XXZ".into()));
         assert_eq!(run("/t", "text/foo", 200, vec![]), ("text/foo; charset=A".into(), "XYZ".into()));
+        assert_eq!(run("/t", "text/html", 200, vec![]), ("text/html; charset=A".into(), "XYZ".into()));
+        assert_eq!(run("/t", "text/plain", 200, vec![]), ("text/plain".into(), "XYZ".into()));
         assert_eq!(run("/n?c=C", "text/html", 200, vec![]), ("text/html".into(), "XYZ".into()));
         assert!(std::fs::read_to_string(dir.join("e.log")).unwrap().contains("no \"charset_map\" between the charsets \"B\" and \"C\""));
         let (_, r) = request("GET /x HTTP/1.0\n\n");
