@@ -3231,7 +3231,7 @@ mod tests {
                 feed.add(request.clone()).await;
                 drop(feed);
                 let (mut ours, pipe) = crate::stream::answer(1 << 20, crate::stream::Asked::Parts(parts), false);
-                Box::pin(crate::http::connection(config.clone(), pipe, addrs.clone(), Busy::new(), Some(Box::new(origin())), Vec::new())).await;
+                Box::pin(crate::http::connection(config.clone(), pipe, addrs.clone(), Busy::new(), Some(Box::new(origin())), Vec::new(), None)).await;
                 let mut reply = Reply { buf: Vec::new(), bodiless: name.starts_with("HEAD "), comes: None, encode: shown };
                 while !matches!(ours.next(&mut reply.buf, usize::MAX).await, Came::Bytes(0)) {}
                 let mut old = Part::default();

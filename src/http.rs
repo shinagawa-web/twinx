@@ -529,7 +529,7 @@ pub async fn handed(config: Arc<Config>, client: Stream, addr: SocketAddr, (loca
         Stream::Tcp(tcp) => serving(config, tcp, tls, (addr, local, (peer, number)), Busy::new()).await,
         stream => {
             let _active = Counted::new(Stat::Active);
-            connection(config, stream, (addr, local, (peer, number), None), Busy::new(), None, Vec::new()).await
+            connection(config, stream, (addr, local, (peer, number), None), Busy::new(), None, Vec::new(), None).await
         }
     }
 }
@@ -608,6 +608,7 @@ fn serving(config: Arc<Config>, stream: TcpStream, tls: bool, (addr, local, peer
     async move {
         let _active = Counted::new(Stat::Active);
         let mut stream = stream;
+        let arrived = crate::clock::tick_instant();
         let mut ahead = Vec::new();
         let proxied = if config.servers.iter().any(|s| s.proxy_protocol.contains(&addr)) {
             let begun = Instant::now();
@@ -620,11 +621,14 @@ fn serving(config: Arc<Config>, stream: TcpStream, tls: bool, (addr, local, peer
             }
         } else { None };
         let _proxied = proxied;
-        let Some(plain) = (if tls { Box::pin(crate::tls::plain(&stream)).await } else { Some(true) }) else { return };
+        let left = || default_server(&config, addr).level.client_header_timeout.saturating_sub(arrived.elapsed());
+        let plain = if tls { Box::pin(tokio::time::timeout(left(), crate::tls::plain(&stream))).await } else { Ok(Some(true)) };
+        if plain.is_err() { crate::tls::timed_out(default_server(&config, addr), peer, addr); }
+        let Ok(Some(plain)) = plain else { return };
         if !plain && !crate::unix::is(&addr) && nodelay_settled(&config, addr, true) { let _ = stream.set_nodelay(true); }
-        let accepted = if !plain { Box::pin(crate::tls::accept(stream, &config, addr, peer)).await.map(|(s, mut ssl)| (s, std::mem::take(&mut ssl.early_data), Some(Arc::new(ssl)))) } else { Some((Stream::Tcp(stream), ahead, None)) };
+        let accepted = if !plain { Box::pin(crate::tls::accept(stream, &config, addr, peer, left())).await.map(|(s, mut ssl)| (s, std::mem::take(&mut ssl.early_data), Some(Arc::new(ssl)))) } else { Some((Stream::Tcp(stream), ahead, None)) };
         let Some((stream, early, ssl)) = accepted else { return };
-        connection(config, stream, (addr, local, peer, ssl), fresh, None, early).await
+        connection(config, stream, (addr, local, peer, ssl), fresh, None, early, Some(arrived)).await
     }
 }
 
@@ -856,7 +860,7 @@ async fn turns(steps: Handover) {
     }
 }
 
-pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, local, peer, ssl): crate::h2::Addrs, fresh: Busy, mut origin: Option<Box<Origin>>, early: Vec<u8>) {
+pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, local, peer, ssl): crate::h2::Addrs, fresh: Busy, mut origin: Option<Box<Origin>>, early: Vec<u8>, arrived: Option<Instant>) {
     let (mut stream, mut ssl) = (stream, ssl);
     let mut fresh = Some(fresh);
     let mut buf = early;
@@ -918,7 +922,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
             };
             let wait = wait.map(|w| w.saturating_sub(held.unwrap_or_default()));
             let pipe = matches!(stream, Stream::Pipe(_));
-            let head_by = (!pipe && !(first && requests > 1)).then(|| (if requests == 1 { head_from(config, listen, peer.1, connected) } else { started.instant() }).checked_add(header_timeout(config, listen, ssl.as_deref(), default, requests))).flatten();
+            let head_by = (!pipe && !(first && requests > 1)).then(|| (if requests == 1 { head_from(config, listen, peer.1, arrived.unwrap_or(connected)) } else { started.instant() }).checked_add(header_timeout(config, listen, ssl.as_deref(), default, requests))).flatten();
             let got = if let Some(n) = early { n } else {
                 let counted = first && !matches!(stream, Stream::Pipe(_));
                 let place = seat.as_ref().filter(|_| counted);
@@ -974,7 +978,7 @@ fn begun(config: Arc<Config>, mut stream: Stream, addrs: crate::h2::Addrs, origi
     let at = config.servers.iter().position(|s| s.listen.contains(&listen)).unwrap_or(0);
     let buffers = |host: Option<&str>| server(&config, listen, host, &Steps::default()).0.level.large_header_buffers;
     let room = origin.fields.as_ref().and_then(|f| Some((spare_room(f, config.servers[at].level.header_buffer, buffers)?, f.ended)));
-    let Some((room, ended)) = room else { return Err(Box::pin(connection(config, stream, addrs, Busy::new(), Some(origin), Vec::new()))) };
+    let Some((room, ended)) = room else { return Err(Box::pin(connection(config, stream, addrs, Busy::new(), Some(origin), Vec::new(), None))) };
     let (started, phase, mut buf) = (crate::clock::Stamp::now(), Phase::default(), Vec::new());
     if room > 0 && !ended { crate::stream::read_ready(&mut stream, &mut buf, room); }
     let asked = Asked { default: at, end: 0, ends: Ends::default(), overflowed: None, room: 0, timed_out: None, started, pipelined: false, phase };
@@ -11042,7 +11046,7 @@ pub(crate) mod tests {
                 let config = Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap());
                 let (stream, mut client) = pair().await;
                 let (addr, ssl) = ("127.0.0.1:8443".parse().unwrap(), Arc::new(crate::tls::Session { server_name: "sni".into(), ..Default::default() }));
-                let task = crate::clock::spawn_local(async move { connection(config, stream, (addr, addr, (addr, 0), Some(ssl)), Busy::new(), None, Vec::new()).await });
+                let task = crate::clock::spawn_local(async move { connection(config, stream, (addr, addr, (addr, 0), Some(ssl)), Busy::new(), None, Vec::new(), None).await });
                 if keepalive { client.write_all(b"GET / HTTP/1.1\r\nHost: sni\r\n\r\n").await.unwrap(); }
                 client.write_all(b"GET /x").await.unwrap();
                 let mut answer = Vec::new();
@@ -14923,7 +14927,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let (stream, peer) = l.accept().await.unwrap();
         let (config, seat) = (config.clone(), seat().unwrap());
         let task = crate::clock::spawn_local(SEAT.scope(seat, async move {
-            connection(config.clone(), Stream::Tcp(stream), (addr, addr, (peer, 1), None), Busy::new(), None, Vec::new()).await
+            connection(config.clone(), Stream::Tcp(stream), (addr, addr, (peer, 1), None), Busy::new(), None, Vec::new(), None).await
         }));
         (task, client)
     }
