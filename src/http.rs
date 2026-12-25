@@ -3145,11 +3145,11 @@ async fn sliced(level: &Level, r: &Request, prefix: &str) -> Response {
         Some((_, Err(()))) => return first,
         _ => None,
     };
-    let got = first.cached.take().map_or_else(|| std::mem::take(&mut first.body), |c| c.to_vec());
     if r.method == "HEAD" {
-        first.body = got;
+        (first.body, first.cached, first.told) = (Vec::new(), None, Some(Some(complete as usize)));
         return first
     }
+    let got = first.cached.take().map_or_else(|| std::mem::take(&mut first.body), |c| c.to_vec());
     let end = wanted.map_or(complete, |w| w.1);
     let mut at = start;
     if let Some((from, _)) = wanted.filter(|w| next + size <= w.0) { (next, at) = (size * (from / size), size * (from / size)); }
