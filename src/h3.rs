@@ -743,7 +743,7 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
         let mut connecting = incoming.accept().ok()?;
         let data = connecting.handshake_data().await.ok()?.downcast::<Handshake>().ok()?;
         let handshaking = Rc::new(Cell::new(false));
-        let conn = if data.early {
+        let conn = if data.early && data.reused {
             let (conn, accepted) = connecting.into_0rtt().ok()?;
             handshaking.set(true);
             let done = handshaking.clone();
