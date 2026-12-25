@@ -135,10 +135,7 @@ impl Builder<'_> {
         }
         block.iter().filter(|d| ["limit_req_zone", "limit_conn_zone"].contains(&d.name.as_str())).try_for_each(|d| self.check(d, HTTP))?;
         let min = 8 * self.host.page_size();
-        if let Some((d, e)) = crate::limit::different_use(block, &self.names, min) {
-            if !["ssl_session_cache", "ssl_ocsp_cache"].contains(&d.name.as_str()) { return Err(e) }
-            self.zone_clash = Some((std::ptr::from_ref(d) as usize, e));
-        }
+        self.zone_clash = crate::limit::zone_clash(block, Some(&self.names), min)?;
         let names = std::mem::take(&mut self.names);
         let req = crate::limit::declare_plain(block, &names, min, &mut self.record_limit_zone());
         let conn = if req.is_ok() { crate::limit::declare_conn_plain(block, &names, min, &mut self.record_limit_zone()) } else { Ok(Vec::new()) };
