@@ -3921,6 +3921,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     if let Some(m) = subbing.take() { sub_filter(level, r, &mut resp, m, streamed_sub); }
     if adding { Box::pin(addition(server, level, r, &mut resp)).await; }
     if including { Box::pin(ssi(server, level, r, &mut resp)).await; }
+    if resp.status == 304 && resp.told.is_none() { resp.told = resp.rest.as_ref().map(|rest| rest.length); }
     if !streams { finish(&mut resp, (level, r)).await; }
     if resp.generated && !level.server_tokens {
         resp.body = String::from_utf8_lossy(&resp.body).replace(&format!("<hr><center>{NAME}</center>"), "<hr><center>twinx</center>").into_bytes();
@@ -3961,6 +3962,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     if ranged != 416 && resp.status == 416 {
         add_headers(level, r, &mut resp, false, false);
     }
+    if [204, 304].contains(&resp.status) { without_body(&mut resp); }
     let once = if level.sendfile && sends_files(stream) { PIECE / 2 } else { PIECE };
     let coded = resp.file.as_ref().is_some_and(|f| f.coder.is_some());
     if r.method != "HEAD" && resp.len() as u64 <= once && !coded && !headed { load(r, level, &mut resp); }
@@ -4106,6 +4108,15 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     let kept = written && keepalive && !silent && !cut && !headed;
     if let Some(tcp) = stream.tcp().filter(|_| kept && level.tcp_nodelay) { set_nodelay(tcp, r); }
     kept.then_some(level.keepalive_timeout)
+}
+
+fn without_body(resp: &mut Response) {
+    if resp.told.is_none() {
+        if resp.status == 204 { resp.ctype = None; }
+        else if resp.file.is_some() || resp.len() > 0 { resp.told = Some(Some(resp.len())); }
+    }
+    resp.body.clear();
+    (resp.cached, resp.file, resp.slices) = (None, None, None);
 }
 
 struct HeadLines<'a> { out: &'a mut Vec<u8>, fields: &'a mut Option<crate::h2::Answered> }
