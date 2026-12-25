@@ -4879,8 +4879,9 @@ impl Incoming<'_> {
         let part = if self.intake.rate > 0 { self.buffers.at_once() } else { self.buffers.room() }.min(size);
         self.buf.clear();
         if self.buf.capacity() == 0 { self.buf = body_buffer(); }
-        let got = if waits {
-            read_piece(&mut from.conn.as_mut().unwrap().stream, &mut self.buf, part, (&mut self.intake, *self.read), from.wait, from.slot.as_ref()).await
+        let got = if waits || self.intake.rate > 0 {
+            let piece = read_piece(&mut from.conn.as_mut().unwrap().stream, &mut self.buf, part, (&mut self.intake, *self.read), from.wait, from.slot.as_ref());
+            if waits { piece.await } else { match at_once(piece).await { Some(got) => got, None => return false } }
         } else {
             match at_once(read_more(&mut from.conn.as_mut().unwrap().stream, &mut self.buf, part)).await { Some(got) => got, None => return false }
         };
@@ -4951,13 +4952,12 @@ impl Incoming<'_> {
     async fn ahead(&mut self) -> Result<(), Option<bool>> {
         if self.ended { self.finish().await; self.late.put(); }
         if self.ended || self.unbuffered { std::future::pending::<()>().await; }
-        let paced = self.intake.rate > 0;
         while self.buffers.came() == Came::More && !self.ended {
             if self.buffers.room() == 0 && !self.to_file()? {
                 if self.came { break }
                 std::future::pending::<()>().await;
             }
-            if self.came && paced || !self.next(!self.came).await { break }
+            if self.came && self.intake.until.is_some() || !self.next(!self.came).await { break }
         }
         if self.pause() { self.finish().await; self.late.put(); }
         if self.malformed { Err(Some(true)) } else { Ok(()) }
@@ -5025,7 +5025,7 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
     let postponed = !matches!(stream, Stream::Pipe(_)) && (head.len() as u64) < level.postpone_output && (!unbuffered || came);
     while incoming.rest.is_some() {
         while incoming.buffers.came() == Came::More && !incoming.ended {
-            if incoming.buffers.room() == 0 || incoming.came && (unbuffered || rate > 0 || whole_at.is_some_and(|n| *incoming.read >= n)) { break }
+            if incoming.buffers.room() == 0 || incoming.came && (unbuffered || incoming.intake.until.is_some() || whole_at.is_some_and(|n| *incoming.read >= n)) { break }
             if incoming.came {
                 if !incoming.next(false).await { break }
                 continue
@@ -12365,12 +12365,49 @@ pub(crate) mod tests {
         assert_eq!(body(&over_h2(&[[&close[..], &data, &trailer(5)].concat()], false, on, request)), "5\r\nabcde\r\n0\r\nx-t: 1\r\n\r\n");
     }
 
-    async fn failed_on(answer: &str, resets: bool, directives: &str, request: &str) -> String {
-        let ((a, came_a), (b, came_b)) = (failing(answer, resets), failing(answer, resets));
-        let http = format!("log_format f '$status $upstream_status $upstream_bytes_received $upstream_response_length'; access_log off; upstream u {{ server {a}; server {b}; }} \
-                            server {{ proxy_read_timeout 1s; proxy_next_upstream error timeout; {directives} location / {{ proxy_pass http://u; }} }}");
-        let got = received(&http, request).await;
-        assert_eq!((*came_a.lock().unwrap(), *came_b.lock().unwrap()), (1, 0), "{answer} {resets} {directives}");
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Fails { Late, ResetAtOnce, ResetOnceRead }
+
+    fn is_open(at: SocketAddr, to: SocketAddr) -> bool {
+        let ends = format!(" 0100007F:{:04X} 0100007F:{:04X} ", at.port(), to.port());
+        std::fs::read_to_string("/proc/self/net/tcp").unwrap().contains(&ends)
+    }
+
+    async fn resets(listener: tokio::net::TcpListener, answer: String, fails: Fails) {
+        let (mut s, twinx) = listener.accept().await.unwrap();
+        let (server, mut got) = (s.local_addr().unwrap(), Vec::new());
+        while head_end(&got).is_none() { assert!(s.read_buf(&mut got).await.unwrap() > 0); }
+        s.writable().await.unwrap();
+        assert_eq!(s.try_write(answer.as_bytes()).unwrap(), answer.len());
+        let mut idle = 0;
+        while fails == Fails::ResetOnceRead && idle < 5 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            idle = if arrived(&s) { idle + 1 } else { 0 };
+        }
+        socket2::SockRef::from(&s).set_linger(Some(Duration::ZERO)).unwrap();
+        drop(s);
+        while is_open(twinx, server) { thread::sleep(Duration::from_millis(1)); }
+    }
+
+    async fn failed_on(answer: &str, fails: Fails, directives: &str, request: &str) -> String {
+        let timeout = if fails == Fails::Late { "proxy_read_timeout 1s;" } else { "" };
+        let http = |a: SocketAddr, b: SocketAddr| format!("log_format f '$status $upstream_status $upstream_bytes_received $upstream_response_length'; access_log off; upstream u {{ server {a}; server {b}; }} \
+                            server {{ {timeout} proxy_next_upstream error timeout; {directives} location / {{ proxy_pass http://u; }} }}");
+        let (b, came_b) = failing(answer, false);
+        let (got, came_a) = if fails == Fails::Late {
+            let (a, came_a) = failing(answer, false);
+            let got = received(&http(a, b), request).await;
+            let came = *came_a.lock().unwrap();
+            (got, came)
+        } else {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let a = listener.local_addr().unwrap();
+            let upstream = crate::clock::spawn_local(resets(listener, answer.to_string(), fails));
+            let got = received(&http(a, b), request).await;
+            upstream.await.unwrap();
+            (got, 1)
+        };
+        assert_eq!((came_a, *came_b.lock().unwrap()), (1, 0), "{answer} {fails:?} {directives}");
         String::from_utf8(got).unwrap()
     }
 
@@ -12382,27 +12419,28 @@ pub(crate) mod tests {
         let (big, delimited) = ("x".repeat(20000), LENGTH.replace("Content-Length: 30000\r\n", ""));
         let full = "x".repeat(4 * 4096 - LENGTH.len());
         let cases = [
-            (format!("{LENGTH}ab"), http11, "", length.clone()),
-            (format!("{LENGTH}ab"), http11, OFF, format!("{length}ab")),
-            (LENGTH.to_string(), http11, "", length.clone()),
-            (format!("{LENGTH}{big}"), http11, "", format!("{length}{full}")),
-            (format!("{LENGTH}{big}"), http11, OFF, format!("{length}{big}")),
-            (format!("{CHUNKED}2\r\nab\r\n"), http11, "", format!("{chunked}2\r\nab\r\n")),
-            (format!("{CHUNKED}2\r\nab\r\n5\r\ncd"), http11, "", format!("{chunked}4\r\nabcd\r\n")),
-            (CHUNKED.to_string(), http11, "", chunked.clone()),
-            (format!("{CHUNKED}2\r\nab\r\n0\r\n"), http11, "", format!("{chunked}2\r\nab\r\n")),
-            (format!("{CHUNKED}2\r\nab\r\n"), http10, "", format!("{}ab", head("", "close"))),
-            (format!("{CHUNKED}2\r\nab\r\nzz"), http11, "", String::new()),
-            (format!("{delimited}ab"), http11, "", chunked.clone()),
-            (format!("{delimited}ab"), http11, OFF, format!("{chunked}2\r\nab\r\n")),
-            (format!("{delimited}ab"), http10, "", head("", "close")),
-            (format!("{delimited}ab"), http10, OFF, format!("{}ab", head("", "close"))),
-            (format!("{}ab", LENGTH.replace("30000", "2")), http10, "", format!("{}ab", head("Content-Length: 2\r\n", "close"))),
+            (format!("{LENGTH}ab"), http11, "", length.clone(), Some(format!("{length}ab"))),
+            (format!("{LENGTH}ab"), http11, OFF, format!("{length}ab"), None),
+            (LENGTH.to_string(), http11, "", length.clone(), None),
+            (format!("{LENGTH}{big}"), http11, "", format!("{length}{full}"), Some(format!("{length}{big}"))),
+            (format!("{LENGTH}{big}"), http11, OFF, format!("{length}{big}"), None),
+            (format!("{CHUNKED}2\r\nab\r\n"), http11, "", format!("{chunked}2\r\nab\r\n"), None),
+            (format!("{CHUNKED}2\r\nab\r\n5\r\ncd"), http11, "", format!("{chunked}4\r\nabcd\r\n"), None),
+            (CHUNKED.to_string(), http11, "", chunked.clone(), None),
+            (format!("{CHUNKED}2\r\nab\r\n0\r\n"), http11, "", format!("{chunked}2\r\nab\r\n"), None),
+            (format!("{CHUNKED}2\r\nab\r\n"), http10, "", format!("{}ab", head("", "close")), None),
+            (format!("{CHUNKED}2\r\nab\r\nzz"), http11, "", String::new(), None),
+            (format!("{delimited}ab"), http11, "", chunked.clone(), Some(format!("{chunked}2\r\nab\r\n"))),
+            (format!("{delimited}ab"), http11, OFF, format!("{chunked}2\r\nab\r\n"), None),
+            (format!("{delimited}ab"), http10, "", head("", "close"), Some(format!("{}ab", head("", "close")))),
+            (format!("{delimited}ab"), http10, OFF, format!("{}ab", head("", "close")), None),
+            (format!("{}ab", LENGTH.replace("30000", "2")), http10, "", format!("{}ab", head("Content-Length: 2\r\n", "close")), None),
         ];
         at_once(RATES, |rate| block_on(async {
-            let all: Vec<_> = [false, true].into_iter().flat_map(|resets| cases.iter().cloned().map(move |c| (c, resets))).map(|((answer, request, directives, want), resets)| crate::clock::spawn_local(async move {
+            let all: Vec<_> = [Fails::Late, Fails::ResetAtOnce, Fails::ResetOnceRead].into_iter().flat_map(|fails| cases.iter().cloned().map(move |c| (c, fails))).map(|((answer, request, directives, want, there), fails)| crate::clock::spawn_local(async move {
                 let directives = format!("{directives} {rate}");
-                assert_eq!(failed_on(&answer, resets, &directives, request).await, want, "{answer} {resets} {directives}");
+                let want = there.filter(|_| fails == Fails::ResetAtOnce && (rate.is_empty() || answer.len() < 4096)).unwrap_or(want);
+                assert_eq!(failed_on(&answer, fails, &directives, request).await, want, "{answer} {fails:?} {directives}");
             })).collect();
             for task in all { task.await.unwrap(); }
         }));
@@ -12412,9 +12450,9 @@ pub(crate) mod tests {
     fn answers_whose_reading_fails_are_logged() {
         let _busy = serving_on();
         let answer = format!("HTTP/1.1 200 OK\r\nContent-Length: 10000\r\n\r\n{}", "x".repeat(100));
-        at_once([false, true].into_iter().flat_map(|resets| [RATES[0], RATES[1], OFF].map(|rate| (resets, rate))), |(resets, rate)| {
+        at_once([Fails::Late, Fails::ResetOnceRead].into_iter().flat_map(|fails| [RATES[0], RATES[1], OFF].map(|rate| (fails, rate))), |(fails, rate)| {
             let log = log_path("failed");
-            let got = block_on(failed_on(&answer, resets, &format!("access_log {} f; {rate}", log.display()), "GET / HTTP/1.1\r\nHost: a\r\n\r\n"));
+            let got = block_on(failed_on(&answer, fails, &format!("access_log {} f; {rate}", log.display()), "GET / HTTP/1.1\r\nHost: a\r\n\r\n"));
             assert!(got.ends_with(&if rate == OFF { "x".repeat(100) } else { "\r\n\r\n".into() }), "{got}");
             assert_eq!(logged(&log), "200 200 142 100\n");
         });
