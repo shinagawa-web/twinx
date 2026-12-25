@@ -241,7 +241,7 @@ impl Builder<'_> {
                     l.keys.push(crate::tls::key_path(self.conf_prefix(), &d.args[0]));
                 }
                 "ssl_verify_client" => l.verify = verify_client(&d.args[0]).map_err(at)?,
-                "ssl_client_certificate" => l.client_certificate = Some(self.conf_path(&d.args[0])),
+                "ssl_client_certificate" => l.client_certificate = self.optional_path(&d.args[0]),
                 "ssl_password_file" => {
                     l.password_file = Some(self.conf_path(&d.args[0]));
                     let load = crate::tls_files::Load { prefix: self.conf_prefix().to_path_buf(), module: "", files: vec![(crate::tls_files::Kind::Password, self.conf_path(&d.args[0]), d.at.clone())], passwords: None, stapling: None };
@@ -259,10 +259,10 @@ impl Builder<'_> {
                     self.note_option(d);
                     l.conf_commands.push((d.args[0].clone(), value));
                 }
-                "ssl_trusted_certificate" => l.trusted_certificate = Some(self.conf_path(&d.args[0])),
+                "ssl_trusted_certificate" => l.trusted_certificate = self.optional_path(&d.args[0]),
                 "ssl_certificate_compression" => l.compress = flag(d).map_err(at)?,
-                "ssl_crl" => l.crl = Some(self.conf_path(&d.args[0])),
-                "ssl_dhparam" => l.dhparam = Some(self.conf_path(&d.args[0])),
+                "ssl_crl" => l.crl = self.optional_path(&d.args[0]),
+                "ssl_dhparam" => l.dhparam = self.optional_path(&d.args[0]),
                 "ssl_ecdh_curve" => { self.note_curves(d); l.curves = Some(d.args[0].clone()) }
                 "ssl_session_ticket_key" => {
                     if !keys_set { l.ticket_keys.clear(); keys_set = true; }

@@ -328,12 +328,12 @@ impl Builder<'_> {
                 }
                 level.ssl_ocsp_cache = zone.map(|z| z.0);
             }
-            "ssl_trusted_certificate" => level.ssl_trusted_certificate = Some(self.conf_path(&d.args[0])),
-            "ssl_dhparam" => level.ssl_dhparam = Some(self.conf_path(&d.args[0])),
+            "ssl_trusted_certificate" => level.ssl_trusted_certificate = self.optional_path(&d.args[0]),
+            "ssl_dhparam" => level.ssl_dhparam = self.optional_path(&d.args[0]),
             "ssl_ech_file" => level.ssl_ech_file = true,
             "ssl_buffer_size" => level.ssl_buffer_size = Some((size(&d.args[0]).map_err(|_| invalid())?, d.at.clone())),
-            "ssl_client_certificate" => level.ssl_client_certificate = Some(self.conf_path(&d.args[0])),
-            "ssl_crl" => level.ssl_crl = Some(self.conf_path(&d.args[0])),
+            "ssl_client_certificate" => level.ssl_client_certificate = self.optional_path(&d.args[0]),
+            "ssl_crl" => level.ssl_crl = self.optional_path(&d.args[0]),
             "ssl_verify_depth" => level.ssl_verify_depth = d.args[0].parse().map_err(|_| at(format!("invalid value \"{}\" in \"ssl_verify_depth\" directive", d.args[0])))?,
             "ssl_certificate_cache" => level.ssl_certificate_cache_id = Some(self.record_cert_cache(d).map_err(at)?),
             n if ssl_to(n).is_some() => {
