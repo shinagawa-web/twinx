@@ -1498,7 +1498,7 @@ impl Builder<'_> {
 
     fn group(&self, host: &str) -> Result<Option<String>, String> {
         let named = |name: &str| self.upstream_names.get(&name.to_ascii_lowercase()).cloned();
-        if let Some(up) = named(host) { return Ok(Some(up)) }
+        if let Some(up) = named(host).filter(|_| !crate::addr::has_port(host)) { return Ok(Some(up)) }
         match host.rsplit_once(':') {
             Some((name, port)) if named(name).is_some() => Err(port_refused(self.written(name), port)),
             _ => Ok(None),

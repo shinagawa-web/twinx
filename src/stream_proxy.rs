@@ -1199,7 +1199,7 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
         None => (server.group.clone(), server.pass.into_iter().collect()),
         Some(pieces) => {
             let value = String::from_utf8_lossy(&session.eval(pieces, &crate::vars::Now::default())).into_owned();
-            match server.groups.iter().find(|g| g.name.eq_ignore_ascii_case(&value)) {
+            match server.groups.iter().find(|g| g.name.eq_ignore_ascii_case(&value) && !twinx_engine::addr::has_port(&value)) {
                 Some(group) => (Some(group.clone()), Vec::new()),
                 None => match crate::unix::Held::read(&value) {
                     Some(Ok(held)) => {

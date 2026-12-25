@@ -974,7 +974,7 @@ impl Builder<'_> {
                 "proxy_pass" => {
                     if let Some(e) = url_error(&d.args[0], false, false).or_else(|| crate::addr::unix_error(&d.args[0], false)) { return Err(at(format!("{e} in upstream \"{}\"", d.args[0]))) }
                     p.pass_name = Some(d.args[0].clone());
-                    match self.stream_group_names.get(&d.args[0].to_ascii_lowercase()) {
+                    match self.stream_group_names.get(&d.args[0].to_ascii_lowercase()).filter(|_| !crate::addr::has_port(&d.args[0])) {
                         Some(group) => p.pass_group = Some(group.clone()),
                         None if d.args[0].rsplit_once(':').is_some_and(|(name, _)| self.stream_group_names.contains_key(&name.to_ascii_lowercase())) => {
                             let (name, port) = d.args[0].rsplit_once(':').unwrap_or_default();

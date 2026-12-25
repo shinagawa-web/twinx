@@ -46,6 +46,10 @@ pub fn host_port(host: &str, default: u16) -> Option<(&str, u16)> {
     Some((name.strip_prefix('[').and_then(|n| n.strip_suffix(']')).unwrap_or(name), port))
 }
 
+pub fn has_port(host: &str) -> bool {
+    host.rsplit_once(':').is_some_and(|(_, port)| !port.contains(']'))
+}
+
 fn number(s: &str) -> Option<i64> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) { return None }
     s.parse().ok()
