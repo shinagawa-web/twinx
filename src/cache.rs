@@ -120,8 +120,16 @@ pub fn said(headers: &Lines, ignored: &[String], now: i64) -> Option<(Option<i64
 }
 
 pub fn stale_if_error(headers: &Lines, ignored: &[String]) -> i64 {
+    if_error(headers, ignored, &[]).unwrap_or(0)
+}
+
+pub fn stale_if_error_kept(renewal: &Lines, stored: &Lines, ignored: &[String]) -> i64 {
+    if_error(stored, ignored, &[]).or_else(|| if_error(renewal, ignored, &["no-cache", "no-store", "private", "s-maxage=", "max-age="])).unwrap_or(0)
+}
+
+fn if_error(headers: &Lines, ignored: &[String], ending: &[&str]) -> Option<i64> {
     let controls = headers.iter().filter(|h| h.0.eq_ignore_ascii_case("cache-control") && !ignored.iter().any(|i| i == "cache-control"));
-    controls.filter_map(|h| { let lower = h.1.to_ascii_lowercase(); lower.find("stale-if-error=").and_then(|i| seconds(&lower[i + 15..])) }).last().unwrap_or(0)
+    controls.map(|h| h.1.to_ascii_lowercase()).filter(|lower| !ending.iter().any(|d| lower.contains(d))).filter_map(|lower| lower.find("stale-if-error=").and_then(|i| seconds(&lower[i + 15..]))).last()
 }
 
 fn seconds(s: &str) -> Option<i64> {
@@ -672,14 +680,14 @@ impl Zone {
         }
     }
 
-    pub fn renew(&self, key: &str, found: &Found, (until, updating): (i64, i64), vary: Option<(Vec<String>, &[(String, String)])>) {
+    pub fn renew(&self, key: &str, found: &Found, (until, updating, error): (i64, i64, i64), vary: Option<(Vec<String>, &[(String, String)])>) {
         let Some(dir) = &self.dir else { return };
         let Ok(old) = std::fs::OpenOptions::new().read(true).write(true).open(self.file(dir, key)) else { return };
         let Some((ino, _, _, size)) = stamped(&old) else { return };
         if found.stamp.is_none_or(|s| (s.0, s.3) != (ino, size)) { return }
         let Some((mut e, at, len)) = located(&old, key, size) else { return };
         if (at, e.status, &e.headers) != (found.at, found.status, &found.headers) { return }
-        (e.until, e.updating) = (until, updating);
+        (e.until, e.updating, e.error) = (until, updating, error);
         if let Some((names, request)) = vary { e.variant = variant(&digest(main_key(key).0), &names, request); e.vary = names; }
         let mut head = encode(key, &e);
         let end = head.len();
@@ -1112,6 +1120,11 @@ mod tests {
         assert_eq!(stale_if_error(&h(&[("Cache-Control", "max-age=1, stale-if-error=60")]).into(), none), 60);
         assert_eq!(stale_if_error(&h(&[("Cache-Control", "stale-if-error=60")]).into(), &["cache-control".to_string()]), 0);
         assert_eq!(stale_if_error(&h(&[("Expires", "0")]).into(), none), 0);
+        let kept = |renewal: &str, stored: &str| stale_if_error_kept(&h(&[("Cache-Control", renewal)]).into(), &h(&[("Cache-Control", stored)]).into(), none);
+        assert_eq!(kept("public", "stale-if-error=60"), 60);
+        assert_eq!(kept("stale-if-error=5", "stale-if-error=0"), 0);
+        assert_eq!(kept("stale-if-error=5", "max-age=1"), 5);
+        assert_eq!(kept("max-age=0, stale-if-error=5", "max-age=1"), 0);
         let ignored = ["set-cookie".to_string(), "cache-control".to_string()];
         assert_eq!(super::said(&h(&[("Set-Cookie", "a"), ("Cache-Control", "no-cache")]).into(), &ignored, 1000), Some((None, 0)));
     }
@@ -1129,10 +1142,10 @@ mod tests {
         z.put(("k", "k"), (200, None, Vec::new(), Vec::new()), (None, None, Vec::new()), (0, 0, 0), (Vec::new(), &[]), None);
         assert!(z.get("k").is_none());
         let e = z.look("k", &[]).1.unwrap();
-        z.renew("k", &e, (crate::clock::seconds() + 60, 0), None);
-        z.renew("other", &e, (0, 0), None);
+        z.renew("k", &e, (crate::clock::seconds() + 60, 0, 0), None);
+        z.renew("other", &e, (0, 0, 0), None);
         assert!(z.get("k").is_some() && z.stale("other").is_none());
-        z.renew("k", &e, (crate::clock::seconds() + 60, 0), Some((vec!["foo".into()], &h(&[("Foo", "a")]))));
+        z.renew("k", &e, (crate::clock::seconds() + 60, 0, 0), Some((vec!["foo".into()], &h(&[("Foo", "a")]))));
         assert_eq!((z.resolve("k", &h(&[("Foo", "a")])), z.resolve("k", &[])), ("k".into(), variant_key("k", &foo("")).into()));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1181,7 +1194,7 @@ mod tests {
         let headers = h(&[("ETag", "\"x\""), ("Vary", "Foo")]);
         z.put(("k", "k"), (200, Some("text/plain".into()), headers.clone(), b"body".to_vec()), (None, None, Vec::new()), valid, (vec!["foo".into()], &h(&[("Foo", "1")])), None);
         z.put(("n", "n"), (404, None, Vec::new(), Vec::new()), (Some(3), Some("404 Gone".into()), h(&[("X-A", "a"), ("X-A", "b")])), valid, (Vec::new(), &[]), None);
-        z.renew("n", &z.look("n", &[]).1.unwrap(), (valid.0 + 1, 0), None);
+        z.renew("n", &z.look("n", &[]).1.unwrap(), (valid.0 + 1, 0, 0), None);
         std::fs::write(dir.join("junk"), b"x").unwrap();
         let again = Zone::at(dir.clone(), &[1, 2], ("t", 1 << 20), 600, (u64::MAX, 0), (Manager::default(), Manager::default(), false)).unwrap();
         let e = again.get("k").unwrap();
@@ -1229,24 +1242,24 @@ mod tests {
         let e = z.look("k", &[]).1.unwrap();
         assert!(!e.fresh());
         let long = "x".repeat(128);
-        for (until, updating, names) in [(now + 60, 5, vec!["foo"]), (i64::MAX, i64::MAX, vec![long.as_str()]), (7, -1, vec![]), (i64::MIN, 0, vec!["foo", "bar"]), (now + 90, 12345, vec!["foo"])] {
+        for (until, updating, error, names) in [(now + 60, 5, 9, vec!["foo"]), (i64::MAX, i64::MAX, i64::MAX, vec![long.as_str()]), (7, -1, -1, vec![]), (i64::MIN, 0, 0, vec!["foo", "bar"]), (now + 90, 12345, 7, vec!["foo"])] {
             let (names, request) = (strings(&names), h(&[("Foo", "1")]));
             let v = variant(&digest("k"), &names, &request);
-            z.renew("k", &e, (until, updating), Some((names.clone(), &request)));
+            z.renew("k", &e, (until, updating, error), Some((names.clone(), &request)));
             assert_eq!(kept(), before);
             let (key, e) = decode(&std::fs::read(&file).unwrap()).unwrap();
-            assert_eq!((key.as_str(), e.until, e.updating, e.error), ("k", until, updating, 7));
+            assert_eq!((key.as_str(), e.until, e.updating, e.error), ("k", until, updating, error));
             assert_eq!((&e.vary, &e.variant, &e.headers, e.length), (&names, &v, &headers, Some(body.len())));
             assert!(*e.body == body);
             for zone in [&z, &open()] {
                 let e = zone.stale("k").unwrap();
-                assert_eq!((e.until, e.updating, &e.vary, &e.variant), (until, updating, &names, &v));
+                assert_eq!((e.until, e.updating, e.error, &e.vary, &e.variant), (until, updating, error, &names, &v));
                 assert!(*e.body == body);
             }
         }
         assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
         std::fs::write(&file, b"garbage").unwrap();
-        z.renew("k", &e, (now + 90, 0), None);
+        z.renew("k", &e, (now + 90, 0, 0), None);
         assert_eq!(std::fs::read(&file).unwrap(), b"garbage");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1334,7 +1347,7 @@ mod tests {
         let next = z.look("k", &[]).1.unwrap();
         assert!(Arc::ptr_eq(&e.entry, &next.entry));
         let until = e.until;
-        z.renew("k", &e, (until + 60, 5), None);
+        z.renew("k", &e, (until + 60, 5, 0), None);
         assert!(e.until == until && sent(&next.again()) == body);
         let renewed = z.look("k", &[]).1.unwrap();
         assert!(renewed.until == until + 60 && sent(&renewed) == body);
@@ -1405,14 +1418,14 @@ mod tests {
             put(by, body);
             let stored = std::fs::read(&file).unwrap();
             for _ in 0..2 {
-                z.renew("k", &old, (now + 60, 0), None);
+                z.renew("k", &old, (now + 60, 0, 0), None);
                 assert!(std::fs::read(&file).unwrap() == stored);
             }
             let e = z.look("k", &[]).1.unwrap();
             assert!(!e.fresh() && sent(&e) == body.as_bytes());
             assert_eq!((e.headers.clone(), e.length), (h(&[("ETag", body)]), Some(body.len())));
             for (by, until) in [(&other, now + 60), (&z, now + 90)] {
-                by.renew("k", &e, (until, 0), None);
+                by.renew("k", &e, (until, 0, 0), None);
                 assert_eq!(z.look("k", &[]).1.map(|e| (e.until, sent(&e))), Some((until, body.as_bytes().to_vec())));
             }
         }
@@ -1467,7 +1480,7 @@ mod tests {
         let again = Zone::at(dir.clone(), &[], ("variant again", 1 << 20), 600, (u64::MAX, 0), (Manager::default(), Manager::default(), false)).unwrap();
         while again.load().is_some() {}
         assert_eq!(again.look("k", &two).1.as_ref().map(sent), Some(b"two".to_vec()));
-        z.renew(&second, &z.look("k", &two).1.unwrap(), (valid.0, 0), Some((vec!["foo".into()], &one)));
+        z.renew(&second, &z.look("k", &two).1.unwrap(), (valid.0, 0, 0), Some((vec!["foo".into()], &one)));
         assert!(z.look("k", &two).1.is_none());
         let former = Entry { status: 200, ctype: None, headers: Vec::new(), body: Arc::new(b"former".to_vec()), length: None, line: None, upstream: Lines::default(), until: valid.0, updating: 0, error: 0, vary: vec!["foo".into()], variant: "foo:2\n".into(), stamp: None, at: 0 };
         for key in ["k", "k\nfoo:2\n"] {
