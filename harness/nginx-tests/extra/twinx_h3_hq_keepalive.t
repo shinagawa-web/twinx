@@ -136,21 +136,49 @@ my ($old) = (get($idle, 0.5, '/')->{body}{0} || '') =~ /pid=(\d+)\./;
 my $busy = hq(8980);
 get($busy, 0.5, '/slow');
 
+my $master = $t->read_file('nginx.pid');
+chomp $master;
+
 $t->reload();
 
-is(get($idle, 3)->{close}{phrase}, 'connection shutdown', 'reload - idle');
-$got = get($busy, 5);
-is($got->{close}{phrase}, 'connection shutdown', 'reload - busy');
-is(length($busy->{hq}{0} || ''), 3000, 'reload - answered whole');
-
+my $new = stop_new($master, $old);
 my $gone;
-for (1 .. 50) {
-	last if $gone = !kill 0, $old;
-	select undef, undef, undef, 0.1;
-}
+
+my $done = eval {
+	is(get($idle, 3)->{close}{phrase}, 'connection shutdown', 'reload - idle');
+	$got = get($busy, 5);
+	is($got->{close}{phrase}, 'connection shutdown', 'reload - busy');
+	is(length($busy->{hq}{0} || ''), 3000, 'reload - answered whole');
+
+	for (1 .. 300) {
+		last if $gone = !kill 0, $old;
+		select undef, undef, undef, 0.1;
+	}
+	1;
+};
+my $error = $@;
+
+kill 'CONT', $new if $new;
+die $error unless $done;
 
 ok($gone, 'reload - old worker gone');
 like(http_get('/'), qr/pid=(?!$old\.)\d+\./, 'reload - new worker answers');
+
+sub stop_new {
+	my ($master, $old) = @_;
+
+	for (1 .. 500) {
+		open my $f, '<', "/proc/$master/task/$master/children" or last;
+		my ($pid) = grep { $_ != $old } split ' ', <$f> // '';
+		if ($pid) {
+			kill 'STOP', $pid;
+			return $pid;
+		}
+		select undef, undef, undef, 0.01;
+	}
+
+	return;
+}
 
 sub hq {
 	my ($port) = @_;
