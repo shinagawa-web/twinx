@@ -5,7 +5,7 @@ pub use twinx_engine::secure_link::*;
 use crate::vars::{Render, Request, Sent};
 
 pub fn value(link: &SecureLink, r: &Request, s: &Sent) -> Option<Vec<u8>> {
-    if let Some(secret) = &link.secret { return old_style(r.request_uri().as_bytes(), secret).map(<[u8]>::to_vec) }
+    if let Some(secret) = &link.secret { return old_style(&crate::vars::raw(r.request_uri()), secret).map(<[u8]>::to_vec) }
     let (variable, md5) = (link.variable.as_ref()?, link.md5.as_ref()?);
     let value = crate::vars::bytes(&variable.render(r, s));
     let (hash, expires) = match value.iter().position(|&c| c == b',') {
