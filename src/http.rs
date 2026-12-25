@@ -6547,7 +6547,7 @@ fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std::fs::
         if conn.slot.is_some() {
             bytes[2] += handed.map_or(0, |h| h.1 as u64) + send_with(s, req, file, send).await?;
             if let Some(u) = unread {
-                bytes[2] += Box::pin(pass_body_while(u, client.as_deref_mut().ok_or(Other(String::new()))?, max, (s, send), ended, async |c: &Stream| {
+                bytes[2] += Box::pin(pass_body_while(u, client.as_deref_mut().ok_or(Other(String::new()))?, max, (s, send), ended, conn.slot.as_ref(), async |c: &Stream| {
                     let stuck = conn.slot.as_ref().map(|slot| slot.lock().unwrap().stuck.clone()).unwrap_or_default();
                     tokio::select! { () = crate::stream::gone(c), if watch => true, () = stuck.notified() => false }
                 })).await?;
@@ -6997,15 +6997,29 @@ async fn send_until_answered(s: &mut Stream, (head, file, mut body): Upload<'_>,
 }
 
 async fn pass_body<C: AsyncRead + Unpin, W: AsyncWrite + Unpin>(u: &mut Unread, client: &mut C, max: u64, to: (&mut W, Option<Duration>), ended: Option<Arc<tokio::sync::Notify>>) -> Result<u64, NoAnswer> {
-    pass_body_while(u, client, max, to, ended, async |_: &C| std::future::pending().await).await
+    pass_body_while(u, client, max, to, ended, None, async |_: &C| std::future::pending().await).await
 }
 
-async fn pass_body_while<C: AsyncRead + Unpin, W: AsyncWrite + Unpin>(u: &mut Unread, client: &mut C, max: u64, (to, send): (&mut W, Option<Duration>), ended: Option<Arc<tokio::sync::Notify>>, gone: impl AsyncFn(&C) -> bool) -> Result<u64, NoAnswer> {
+async fn pass_body_while<C: AsyncRead + Unpin, W: AsyncWrite + Unpin>(u: &mut Unread, client: &mut C, max: u64, (to, send): (&mut W, Option<Duration>), ended: Option<Arc<tokio::sync::Notify>>, slot: Option<&crate::h2::Slot>, gone: impl AsyncFn(&C) -> bool) -> Result<u64, NoAnswer> {
     let (mut buf, mut written) = (vec![0u8; 4096], 0);
     let quiet = |e: NoAnswer| if matches!(e, NoAnswer::TimedOut(_)) { e } else { NoAnswer::Other(String::new()) };
     let early = || async { match &ended { Some(n) => n.notified().await, None => std::future::pending().await } };
+    let fed = Cell::new(Instant::now());
+    let stalled = || async {
+        let (Some(slot), Some(send)) = (slot, send) else { return std::future::pending().await };
+        let blocks = slot.lock().unwrap().blocks.clone();
+        loop {
+            let since = { let e = slot.lock().unwrap(); e.blocked.then(|| e.moved.map_or(fed.get(), |m| m.max(fed.get()))) };
+            match since.map(|at| send.saturating_sub(at.elapsed())) {
+                None => blocks.notified().await,
+                Some(left) if left.is_zero() => return,
+                Some(left) => tokio::time::sleep(left).await,
+            }
+        }
+    };
     let mut pass = async |client: &C, data: &[u8]| {
-        let sent = tokio::select! { biased; sent = send_up(to, data, send) => sent, () = early() => return Ok(false), left = gone(client) => return if left { Err(NoAnswer::Client(LEFT)) } else { Ok(false) } };
+        fed.set(Instant::now());
+        let sent = tokio::select! { biased; sent = send_up(to, data, send.filter(|_| slot.is_none())) => sent, () = early() => return Ok(false), () = stalled() => Err(NoAnswer::TimedOut(SENDING)), left = gone(client) => return if left { Err(NoAnswer::Client(LEFT)) } else { Ok(false) } };
         match sent {
             Err(NoAnswer::Closed(_)) if crate::stream::at_once(early()).await.is_some() => Ok(false),
             sent => sent.map(|()| true).map_err(quiet),
@@ -7014,7 +7028,7 @@ async fn pass_body_while<C: AsyncRead + Unpin, W: AsyncWrite + Unpin>(u: &mut Un
     let wait = u.wait;
     if u.chunked.is_none() {
         while u.left > 0 {
-            let got = tokio::select! { biased; got = within(wait, client.read(&mut buf[..u.left.min(4096) as usize])) => got, () = early() => { u.cut = true; return Ok(written) } };
+            let got = tokio::select! { biased; got = within(wait, client.read(&mut buf[..u.left.min(4096) as usize])) => got, () = early() => { u.cut = true; return Ok(written) }, () = stalled() => return Err(NoAnswer::TimedOut(SENDING)) };
             let got = u.came(got).map_err(NoAnswer::Client)?;
             u.left -= got as u64;
             if !pass(client, &buf[..got]).await.inspect_err(|e| if matches!(e, NoAnswer::Client(_)) { u.fail(LEFT); })? { u.cut = true; return Ok(written) }
@@ -7031,7 +7045,7 @@ async fn pass_body_while<C: AsyncRead + Unpin, W: AsyncWrite + Unpin>(u: &mut Un
         if !pass(client, &out).await.inspect_err(|e| if matches!(e, NoAnswer::Client(_)) { u.fail(LEFT); })? { u.cut = true; return Ok(written) }
         written += out.len() as u64;
         if ended { (u.rest, u.chunked) = (tail, None); return Ok(written); }
-        let got = tokio::select! { biased; got = within(wait, client.read(&mut buf)) => got, () = early() => { u.cut = true; return Ok(written) } };
+        let got = tokio::select! { biased; got = within(wait, client.read(&mut buf)) => got, () = early() => { u.cut = true; return Ok(written) }, () = stalled() => return Err(NoAnswer::TimedOut(SENDING)) };
         let got = u.came(got).map_err(NoAnswer::Client)?;
         if let Some(c) = &mut u.chunked { c.tail.extend_from_slice(&buf[..got]); }
     }

@@ -1306,7 +1306,7 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
 pub enum End { Whole, #[default] Closed, Failed }
 
 #[derive(Debug, Default)]
-pub struct Ending { pub asked: Option<Arc<AskedUp>>, pub hand: bool, pub answered: Option<AnsweredUp>, pub end: End, pub why: String, pub trailers: Vec<(String, String)>, pub bodiless: bool, pub unreadable: bool, ended: Option<Arc<tokio::sync::Notify>>, conn: Option<Conn>, home: Option<Home>, left: Option<tokio::sync::oneshot::Receiver<()>>, pub stuck: Arc<tokio::sync::Notify>, pub sent: Option<std::time::Instant>, pub moved: Option<std::time::Instant>, pub heard: Option<std::time::Instant> }
+pub struct Ending { pub asked: Option<Arc<AskedUp>>, pub hand: bool, pub answered: Option<AnsweredUp>, pub end: End, pub why: String, pub trailers: Vec<(String, String)>, pub bodiless: bool, pub unreadable: bool, ended: Option<Arc<tokio::sync::Notify>>, conn: Option<Conn>, home: Option<Home>, left: Option<tokio::sync::oneshot::Receiver<()>>, pub stuck: Arc<tokio::sync::Notify>, pub blocked: bool, pub blocks: Arc<tokio::sync::Notify>, pub sent: Option<std::time::Instant>, pub moved: Option<std::time::Instant>, pub heard: Option<std::time::Instant> }
 
 impl Ending {
     pub fn ended(&mut self) -> Arc<tokio::sync::Notify> {
@@ -1368,18 +1368,21 @@ pub async fn upstream(mut conn: Conn, mut pipe: tokio::io::DuplexStream, scheme:
     };
     let mut talk = Talk::new(kept, (block, head_method), (buf, framing), head_size, slot);
     let (up, mut deaf, mut rest) = (&mut conn.stream, false, None);
+    let noted = left.as_ref().map(|_| talk.slot.clone());
     loop {
         talk.frames(false);
         let mut full = left.as_mut().filter(|_| !talk.pending.is_empty());
         let (frames, had) = (std::mem::take(&mut talk.out), talk.buf.len());
         if !frames.is_empty() && !deaf {
+            if noted.is_some() { talk.blocked(true); }
             tokio::select! {
-                sent = within(rest.flatten(), up.write_all(&frames)) => { deaf = !matches!(sent, Some(Ok(()))); talk.moved(); }
+                sent = within(rest.flatten(), write_noted(up, &frames, noted.as_ref())) => { deaf = !matches!(sent, Some(Ok(()))); talk.moved(); }
                 () = unwanted(&mut pipe, &mut talk.buf), if rest.is_none() && full.is_none() => return,
                 () = gone(&mut full), if full.is_some() => return,
             }
             if talk.buf.len() > had { continue }
         }
+        if noted.is_some() { talk.blocked(!talk.pending.is_empty()); }
         talk.sent();
         talk.got.reserve(4096);
         tokio::select! {
@@ -1451,6 +1454,15 @@ impl Talk {
 
     fn moved(&self) {
         if !self.told { self.slot.lock().unwrap().moved = Some(Instant::now()); }
+    }
+
+    fn blocked(&self, blocked: bool) {
+        let mut ending = self.slot.lock().unwrap();
+        if std::mem::replace(&mut ending.blocked, blocked) == blocked { return }
+        if blocked {
+            ending.moved = Some(Instant::now());
+            ending.blocks.notify_one();
+        }
     }
 
     fn sent(&mut self) {
@@ -1867,6 +1879,17 @@ fn unpadded(kind: u8, flags: u8, p: &[u8]) -> Option<&[u8]> {
     let skip = usize::from(padded) + if kind == HEADERS && flags & PRIORITY_FLAG != 0 { 5 } else { 0 };
     let padding = if padded { usize::from(*p.first()?) } else { 0 };
     p.get(skip..p.len().checked_sub(padding)?)
+}
+
+async fn write_noted<W: tokio::io::AsyncWrite + Unpin>(up: &mut W, mut data: &[u8], slot: Option<&Slot>) -> std::io::Result<()> {
+    let Some(slot) = slot else { return up.write_all(data).await };
+    while !data.is_empty() {
+        let n = up.write(data).await?;
+        if n == 0 { return Err(std::io::ErrorKind::WriteZero.into()) }
+        data = &data[n..];
+        slot.lock().unwrap().moved = Some(Instant::now());
+    }
+    Ok(())
 }
 
 async fn gone(asking: &mut Option<&mut tokio::sync::oneshot::Receiver<()>>) {
