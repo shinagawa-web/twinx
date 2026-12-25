@@ -2283,10 +2283,14 @@ fn realip(level: &Level, to: &Request) {
     if level.real_ip_from.is_empty() && to.shared.realip.get().is_none() { return }
     let peer = to.shared.realip.get().map_or(to.peer.get(), |a| a.0);
     let trusted = || level.real_ip_from.iter().any(|n| n.matches(crate::geo::mapped(peer.ip())));
+    let sent = || match level.real_ip_header.as_str() {
+        "X-Forwarded-For" => joined_or_only(&to.headers, "X-Forwarded-For", ", "),
+        name => header(to, name).map(Cow::Borrowed),
+    };
     let found = match to.shared.realip.get() {
         Some(a) => Some(a.1),
         None if level.real_ip_header.eq_ignore_ascii_case("proxy_protocol") => crate::proxy_protocol::of(to.shared.number).and_then(|p| p.src).filter(|a| trusted() && !crate::geo::stand_in(a.ip())),
-        None => joined_or_only(&to.headers, &level.real_ip_header, ", ").and_then(|xff| crate::geo::forwarded_from(peer.ip(), &xff, &level.real_ip_from, level.real_ip_recursive)).map(|ip| SocketAddr::new(ip, 0)),
+        None => sent().and_then(|list| crate::geo::forwarded_from(peer.ip(), &list, &level.real_ip_from, level.real_ip_recursive)).map(|ip| SocketAddr::new(ip, 0)),
     };
     let Some(addr) = found else { return };
     let _ = to.shared.realip.set((peer, addr));
