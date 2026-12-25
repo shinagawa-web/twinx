@@ -1317,6 +1317,7 @@ impl Session {
             tokio::select! {
                 () = grew => {}
                 reset = recv.received_reset(), if open => if reset.is_ok_and(|r| r.is_some()) { break Ok(false) } else { open = false },
+                _ = self.conn.closed() => break Err(GENERAL_PROTOCOL_ERROR),
                 () = tokio::time::sleep_until(deadline) => break Err(GENERAL_PROTOCOL_ERROR),
             }
         };
@@ -1804,6 +1805,44 @@ mod tests {
             assert_eq!(endpoint.open_connections(), 0);
             let closed = tokio::time::timeout(std::time::Duration::from_secs(2), conn.closed()).await.unwrap();
             assert!(matches!(closed, quinn::ConnectionError::ApplicationClosed(ref c) if c.error_code == quinn::VarInt::from(NO_ERROR)), "{closed:?}");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_request_waiting_for_the_qpack_table_ends_when_its_connection_is_lost_in_its_own_process() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        let _alone = crate::http::tests::alone();
+        let dir = std::env::temp_dir().join(format!("twinx-h3-lost-{}", std::process::id()));
+        let config = configured(&dir, "client_header_timeout 30s; location / { return 200 ok; }");
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let key = PrivateKeyDer::from_pem_slice(crate::http::tests::KEY.as_bytes()).unwrap();
+        let chain = vec![CertificateDer::from_pem_slice(crate::http::tests::CERT.as_bytes()).unwrap()];
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let mut client = (*crate::tls::client((false, false, [false, true]), None, None).unwrap()).clone();
+        client.alpn_protocols = vec![b"h3".to_vec()];
+        crate::stream::block_on(async {
+            let server = quinn::ServerConfig::with_crypto(Arc::new(Crypto { default: quic_of(tls, false), servers: Vec::new(), by_name: ByName::default(), fallback: None, id_limit: 2 }));
+            let endpoint = quinn::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap();
+            let at = endpoint.local_addr().unwrap();
+            crate::clock::spawn_local(accept(config, endpoint.clone(), "127.0.0.1:1".parse().unwrap()));
+            let mut ours = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            ours.set_default_client_config(quinn::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(client)).unwrap())));
+            let conn = ours.connect(at, "localhost").unwrap().await.unwrap();
+            let (mut whole, _answer) = conn.open_bi().await.unwrap();
+            whole.write_all(&[HEADERS as u8, 3, 2, 0, 0x80]).await.unwrap();
+            whole.finish().unwrap();
+            let (mut partial, _other) = conn.open_bi().await.unwrap();
+            partial.write_all(&[HEADERS as u8, 9, 2, 0, 0x80]).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let mut shut = std::pin::pin!(crate::http::shut_down(Vec::new(), None));
+            assert!(tokio::time::timeout(std::time::Duration::from_millis(300), shut.as_mut()).await.is_err());
+            assert!(conn.close_reason().is_none());
+            conn.close(0u32.into(), b"");
+            let lost = Instant::now();
+            let ended = tokio::time::timeout(std::time::Duration::from_secs(5), shut).await;
+            assert!(ended.is_ok(), "still waiting {:?} after the connection was lost, {} connections open", lost.elapsed(), endpoint.open_connections());
         });
         let _ = std::fs::remove_dir_all(&dir);
     }
