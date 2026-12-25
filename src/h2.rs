@@ -560,16 +560,17 @@ pub(crate) fn request<'a>(fields: impl Iterator<Item = (&'a [u8], &'a [u8])> + C
 
 fn request_of<'a>(fields: impl Iterator<Item = (&'a [u8], &'a [u8])> + Clone, end: bool, version: &[u8], sound: bool) -> Option<Decoded> {
     let mut pseudo: [Option<&[u8]>; 4] = [None; 4];
-    let (mut cookies, mut host, mut length, mut before, mut crumb, mut from) = (false, None, None, 0, None, None);
+    let (mut cookies, mut host, mut length, mut before, mut crumb, mut from, mut before_path) = (false, None, None, 0, None, None, false);
     for (name, value) in fields.clone() {
         if !sound && refused(name, value) { return None }
         if let Some(own) = name.strip_prefix(b":") {
             let i = [&b"method"[..], b"scheme", b"path", b"authority"].iter().position(|p| *p == own)?;
             if value.is_empty() || pseudo[i].replace(value).is_some() { return None }
-            if i == 3 { from = Some(before); }
+            if i == 3 { from = from.or(Some(before)); }
+            if i == 2 { before_path = from.is_some() && version != b"HTTP/3.0"; }
             continue;
         }
-        match name { b"cookie" => { cookies = true; crumb = crumb.or(Some(before)); } b"host" => host = Some(value), b"content-length" => length = Some(value), _ => {} }
+        match name { b"cookie" => { cookies = true; crumb = crumb.or(Some(before)); } b"host" => { host = Some(value); if version != b"HTTP/3.0" { from = from.or(Some(before)); } } b"content-length" => length = Some(value), _ => {} }
         if name != b"cookie" { before += 1; }
     }
     let [Some(method), Some(scheme), Some(path), authority] = pseudo else { return None };
@@ -596,7 +597,7 @@ fn request_of<'a>(fields: impl Iterator<Item = (&'a [u8], &'a [u8])> + Clone, en
     if chunked { head.add(&[b"transfer-encoding"], &[b"chunked"]); }
     let made = head.ends.len() - sent;
     let after_kept = version == b"HTTP/3.0";
-    let from = from.map(|at| Authority { at: if after_kept { crumb.unwrap_or(before) } else { at }, after_kept });
+    let from = from.map(|at| Authority { at: if after_kept { crumb.unwrap_or(before) } else { at }, after_kept, before_path });
     Some(Decoded { asked: Asked::new(head, end), made, authority: from, chunked })
 }
 

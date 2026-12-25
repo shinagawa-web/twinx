@@ -97,6 +97,7 @@ pub struct OnAddress {
     pub http2: bool,
     pub proxy_protocol: bool,
     pub name_flags: Option<NameFlags>,
+    pub merge_slashes: Option<bool>,
     pub by_name: ByName,
 }
 
@@ -125,7 +126,9 @@ impl<A: Clone + Eq + Hash> ByAddress<A> {
                 let any = |marked: fn(&ServerOf<K>) -> &[A]| on.iter().any(|&i| marked(&servers[i]).contains(address));
                 let flags = NameFlags::of(&servers[default].level);
                 let name_flags = on.iter().all(|&i| NameFlags::of(&servers[i].level) == flags).then_some(flags);
-                (address.clone(), OnAddress { default, ssl: any(|s| &s.ssl), http2: any(|s| &s.http2), proxy_protocol: any(|s| &s.proxy_protocol), name_flags, by_name })
+                let merges = servers[default].level.merge_slashes;
+                let merge_slashes = on.iter().all(|&i| servers[i].level.merge_slashes == merges).then_some(merges);
+                (address.clone(), OnAddress { default, ssl: any(|s| &s.ssl), http2: any(|s| &s.http2), proxy_protocol: any(|s| &s.proxy_protocol), name_flags, merge_slashes, by_name })
             }).collect()
         })
     }

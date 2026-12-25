@@ -67,6 +67,11 @@ fn copy(spare: &mut Vec<String>, text: &str) -> String {
 pub struct Authority {
     pub at: usize,
     pub after_kept: bool,
+    pub before_path: bool,
+}
+
+fn when_uri_read<'a>(authority: Option<Authority>, host: Option<&'a str>) -> Option<&'a str> {
+    host.filter(|_| authority.is_some_and(|from| from.before_path))
 }
 
 struct Reading<'a, F> {
@@ -99,13 +104,13 @@ impl<'a, F: Fn(Option<&str>) -> NameFlags> Reading<'a, F> {
 }
 
 pub fn parse<K: Kind>(to: Head<'_>, head: &[u8], level: &LevelOf<K>, h2: bool) -> Result<(), u16> {
-    parse_at_ends(to, head, &[], level.merge_slashes, h2, None, |_| NameFlags::of(level))
+    parse_at_ends(to, head, &[], |_| level.merge_slashes, h2, None, |_| NameFlags::of(level))
 }
 
-pub fn parse_fields<'a>(to: Head<'_>, line: &str, fields: impl Iterator<Item = (&'a str, &'a str)> + Clone, merges_slashes: bool, authority: Option<Authority>, flags_for: impl Fn(Option<&str>) -> NameFlags) -> Result<(), u16> {
+pub fn parse_fields<'a>(to: Head<'_>, line: &str, fields: impl Iterator<Item = (&'a str, &'a str)> + Clone, merges_slashes: impl FnOnce(Option<&str>) -> bool, authority: Option<Authority>, flags_for: impl Fn(Option<&str>) -> NameFlags) -> Result<(), u16> {
     let mut spare = SPARE.take();
     *to.line = copy(&mut spare, line);
-    let parsed = parse_with(to, &mut spare, merges_slashes, true, |headers, spare, in_line| {
+    let parsed = parse_with(to, &mut spare, |host| merges_slashes(when_uri_read(authority, host)), true, |headers, spare, in_line| {
         let mut reading = Reading::new(flags_for, in_line, authority);
         let host = || fields.clone().find(|(name, _)| name.eq_ignore_ascii_case("host")).map(|(_, value)| value.trim_matches(' '));
         for (at, (name, value)) in fields.clone().enumerate() {
@@ -131,13 +136,13 @@ fn split_lines<'a>(text: &'a str, ends: &'a [u16]) -> impl Iterator<Item = &'a s
     noted.chain(rest.split('\n'))
 }
 
-pub fn parse_at_ends(to: Head<'_>, head: &[u8], ends: &[u16], merges_slashes: bool, h2: bool, authority: Option<Authority>, flags_for: impl Fn(Option<&str>) -> NameFlags) -> Result<(), u16> {
+pub fn parse_at_ends(to: Head<'_>, head: &[u8], ends: &[u16], merges_slashes: impl FnOnce(Option<&str>) -> bool, h2: bool, authority: Option<Authority>, flags_for: impl Fn(Option<&str>) -> NameFlags) -> Result<(), u16> {
     let text = as_text(head);
     let ends = if matches!(text, Cow::Borrowed(_)) { ends } else { &[] };
     let mut lines = split_lines(&text, ends).map(|l| l.strip_suffix('\r').unwrap_or(l));
     let mut spare = SPARE.take();
     *to.line = copy(&mut spare, lines.next().unwrap_or_default());
-    let parsed = parse_with(to, &mut spare, merges_slashes, h2, |headers, spare, in_line| {
+    let parsed = parse_with(to, &mut spare, |host| merges_slashes(when_uri_read(authority, host)), h2, |headers, spare, in_line| {
         let mut reading = Reading::new(flags_for, in_line, authority);
         let lines = lines.filter(|l| !l.is_empty());
         let host = || lines.clone().filter_map(|l| l.split_once(':')).find(|(name, _)| name.eq_ignore_ascii_case("host")).map(|(_, value)| value.trim_matches(' '));
@@ -173,7 +178,7 @@ fn plain_path(target: &str) -> Option<usize> {
     (!target.is_empty()).then_some(target.len())
 }
 
-fn parse_with(to: Head<'_>, spare: &mut Vec<String>, merges_slashes: bool, h2: bool, read: impl FnOnce(&mut Vec<(String, String)>, &mut Vec<String>, Option<&str>) -> Result<(), u16>) -> Result<(), u16> {
+fn parse_with(to: Head<'_>, spare: &mut Vec<String>, merges_slashes: impl FnOnce(Option<&str>) -> bool, h2: bool, read: impl FnOnce(&mut Vec<(String, String)>, &mut Vec<String>, Option<&str>) -> Result<(), u16>) -> Result<(), u16> {
     let mut words = to.line.split(' ').filter(|w| !w.is_empty());
     let (method, target, version) = if let Some(plain) = plain_line(to.line) { plain } else if before("1.21") { space_in_uri(&to.line).ok_or(400u16)? } else {
         match [(); 4].map(|()| words.next()) { [Some(m), Some(t), Some(v), None] => (m, t, v), [Some(m @ "GET"), Some(t), None, _] => (m, t, ""), _ => return Err(400) }
@@ -237,7 +242,7 @@ fn parse_with(to: Head<'_>, spare: &mut Vec<String>, merges_slashes: bool, h2: b
     let marks = |u: &str| u.bytes().fold((false, false, false, 0), |(p, s, d, b), c| (p || c == b'%', s || b == b'/' && c == b'/', d || b == b'/' && c == b'.', c));
     let (percent, mut slashes, mut dot, _) = marks(&uri);
     if percent { uri = decode(&uri).filter(|u| !u.contains('\0')).ok_or(400u16)?.into(); (_, slashes, dot, _) = marks(&uri); }
-    if merges_slashes && slashes { uri = merge_slashes(&uri).into(); }
+    if slashes && merges_slashes(to.host.as_deref()) { uri = merge_slashes(&uri).into(); }
     if dot { uri = dots(&uri).ok_or(400u16)?.into(); }
     *to.uri = uri.into_owned();
     *to.target = path;
@@ -542,7 +547,7 @@ mod tests {
             let (mut method, mut uri, mut target, mut line, mut headers, mut host) = Default::default();
             let to = Head { method: &mut method, uri: &mut uri, target: &mut target, line: &mut line, headers: &mut headers, host: &mut host };
             let flags = NameFlags { underscores: false, ignore_invalid: true };
-            let status = parse_at_ends(to, head, &[], true, false, None, |_| flags);
+            let status = parse_at_ends(to, head, &[], |_| true, false, None, |_| flags);
             (status, [method, uri, target, line, host.unwrap_or_default()], headers)
         };
         let heads: [&[u8]; 6] = [b"DELETE /a/long/path/of/some/file?with=arguments HTTP/1.1\r\nHost: WWW.Example.com:80\r\nX-Long-Name: a long value\r\n\r\n", b"GET / HTTP/1.1\r\nHost: a\r\nE:\r\n\r\n",
@@ -683,7 +688,7 @@ mod tests {
         let names = |head: &[u8], first: NameFlags, then: NameFlags| {
             let (mut method, mut uri, mut target, mut line, mut headers, mut host) = Default::default();
             let to = Head { method: &mut method, uri: &mut uri, target: &mut target, line: &mut line, headers: &mut headers, host: &mut host };
-            parse_at_ends(to, head, &[], true, false, None, |h| if h == Some("a") { then } else { first }).unwrap();
+            parse_at_ends(to, head, &[], |_| true, false, None, |h| if h == Some("a") { then } else { first }).unwrap();
             headers.into_iter().map(|(n, _)| n).collect::<Vec<_>>()
         };
         let head = b"GET / HTTP/1.1\r\nA_1: 1\r\nA.1: 1\r\nhost:  a \r\nB_1: 1\r\nB.1: 1\r\n\r\n";
