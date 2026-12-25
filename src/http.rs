@@ -2830,9 +2830,24 @@ fn windowed(mut got: Vec<u8>, at: u64, (lo, hi): (u64, u64)) -> Vec<u8> {
     got
 }
 
-async fn next_slice(level: &Level, r: &Request, s: &mut Slices) -> Result<Vec<u8>, ()> {
+fn slice_of(r: &Request) -> Request {
     let mut sub = subrequest_of(r, &r.uri, &r.target);
     sub.method.clone_from(&r.method);
+    (sub.length, sub.body, sub.body_file, sub.captures) = (r.length, r.body.clone(), r.body_file.clone(), r.captures.clone());
+    if let Some(shared) = Rc::get_mut(&mut sub.shared) {
+        (shared.unparsed, shared.realip, shared.rewritten) = (r.shared.unparsed.clone(), r.shared.realip.clone(), r.shared.rewritten.clone());
+        (shared.vars, shared.geo) = (r.shared.vars.clone(), r.shared.geo.clone());
+        shared.tables.set(r.shared.tables.get().as_ref());
+        shared.referers.set(r.shared.referers.get().as_ref());
+        shared.browser.set(r.shared.browser.get().as_ref());
+        shared.secure_link.set(r.shared.secure_link.get().as_ref());
+        shared.userid.set(r.shared.userid.get().as_ref());
+    }
+    sub
+}
+
+async fn next_slice(level: &Level, r: &Request, s: &mut Slices) -> Result<Vec<u8>, ()> {
+    let sub = slice_of(r);
     let at = s.next;
     let mut resp = slice_at(level, &sub, &s.prefix, at).await;
     (s.next, _) = slice_checked(level, r, &resp, (at, s.etag.as_deref()))?;
@@ -6960,6 +6975,24 @@ pub(crate) mod tests {
         sub.headers.push(("X-B".into(), "2".into()));
         sub.peer.set("192.0.2.2:0".parse().unwrap());
         assert_eq!((r.headers.len(), sub.headers.len(), shown(&r, "$remote_addr")), (2, 3, "192.0.2.1".into()));
+    }
+
+    #[test]
+    fn a_slice_keeps_the_variables_captures_and_raw_uri() {
+        let r = request("POST /a%2Fb?c=1 HTTP/1.1\nHost: h\n\n").1;
+        let r = Request { uri: "/a/b".into(), body: b"body".to_vec().into(), captures: vec![("n".into(), "v".into())], ..r };
+        let re = twinx_engine::pattern::Regex::new("/(a)", false).unwrap();
+        r.set_captures(&re, &re.captures("/a", &Default::default()).unwrap().unwrap());
+        r.set_var("v", "1".to_string());
+        let sub = slice_of(&r);
+        let vars = sub.shared.vars.borrow().clone();
+        assert_eq!((vars.get("1"), vars.get("v"), sub.captures.as_slice()), (Some("a"), Some("1"), r.captures.as_slice()));
+        assert_eq!((passed(&sub), sub.request_uri(), sub.method.as_str(), &sub.body[..]), ("/a%2Fb?c=1".into(), "/a%2Fb?c=1", "POST", &b"body"[..]));
+        r.shared.unparsed.set("/raw".into()).unwrap();
+        r.shared.rewritten.set(true);
+        let sub = slice_of(&r);
+        assert_eq!((passed(&sub), sub.request_uri()), ("/a/b?c=1".into(), "/raw"));
+        assert!(sub.rewritten() && sub.internal() && !Rc::ptr_eq(&sub.shared, &r.shared));
     }
 
     #[test]
