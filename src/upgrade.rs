@@ -65,8 +65,7 @@ fn take(config: &crate::conf::Config, value: &str, notices: &mut Vec<(&'static s
     inherited
 }
 
-pub fn exec(config: &crate::conf::Config, fds: &[RawFd]) -> Result<pid_t, String> {
-    let pid = &config.pid;
+pub fn exec(config: &crate::conf::Config, pid: &Path, fds: &[RawFd]) -> Result<pid_t, String> {
     let args: Vec<CString> = std::env::args_os().filter_map(|a| CString::new(a.into_vec()).ok()).collect();
     let Some(path) = args.first().cloned() else { return Err("no binary to execute".into()) };
     let value: String = fds.iter().map(|fd| format!("{fd};")).collect();
