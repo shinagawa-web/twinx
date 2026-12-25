@@ -4,6 +4,7 @@ use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 const PIECE: u64 = 2 * 32768;
+const PATH_TRIES: usize = 10;
 
 pub fn temp_path(dir: &Path, levels: &[usize]) -> PathBuf {
     numbered(dir, levels, crate::shm::temp_number(1) as u32)
@@ -134,6 +135,7 @@ pub fn open_new(dir: &Path, levels: &[usize]) -> Result<(File, PathBuf), String>
 
 pub fn open_new_if(dir: &Path, levels: &[usize], there: impl Fn(&Path) -> Result<(), String>) -> Result<(File, PathBuf), String> {
     let mut path = temp_path(dir, levels);
+    let mut tries = 0;
     loop {
         match OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&path) {
             Ok(file) => return Ok((file, path)),
@@ -143,8 +145,9 @@ pub fn open_new_if(dir: &Path, levels: &[usize], there: impl Fn(&Path) -> Result
             }
             Err(e) => {
                 there(&path)?;
-                let parent = path.parent().filter(|p| e.kind() == ErrorKind::NotFound && !p.exists()).ok_or_else(|| failed("open()", &path, &e))?;
+                let parent = path.parent().filter(|_| e.kind() == ErrorKind::NotFound && tries < PATH_TRIES).ok_or_else(|| failed("open()", &path, &e))?;
                 DirBuilder::new().recursive(true).mode(0o700).create(parent).map_err(|e| failed("mkdir()", parent, &e))?;
+                tries += 1;
             }
         }
     }
@@ -217,6 +220,27 @@ mod tests {
             assert!(e.starts_with(&format!("open() \"{}/", dir.display())) && e.ends_with("\" failed (20: Not a directory)"), "{e}");
         }
         std::fs::remove_file(&dir).unwrap();
+    }
+
+    #[test]
+    fn directories_made_by_another_worker() {
+        let dir = dir("another");
+        let asked = std::cell::Cell::new(0);
+        let (_, path) = open_new_if(&dir, &[1, 2], |at| {
+            asked.set(asked.get() + 1);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            Ok(())
+        }).unwrap();
+        assert!(asked.get() == 1 && path.starts_with(&dir) && path.is_file(), "{path:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_is_never_made_ends_the_tries() {
+        let asked = std::cell::Cell::new(0);
+        let e = open_new_if(Path::new("/proc"), &[], |_| { asked.set(asked.get() + 1); Ok(()) }).unwrap_err();
+        assert!(e.starts_with("open() \"/proc/") && e.ends_with("\" failed (2: No such file or directory)"), "{e}");
+        assert_eq!(asked.get(), PATH_TRIES + 1);
     }
 
     #[test]
