@@ -5973,6 +5973,14 @@ fn file(level: &Level, r: &Request, prefix: &str) -> Response {
     file_at(level, r, path)
 }
 
+fn opendir_error(e: &std::io::Error) -> (u16, &'static str) {
+    match e.raw_os_error() {
+        Some(libc::ENOENT | libc::ENOTDIR | libc::ENAMETOOLONG) => (404, "error"),
+        Some(libc::EACCES) => (403, "error"),
+        _ => (500, "crit"),
+    }
+}
+
 fn random_index(level: &Level, r: &Request, dir: &std::path::Path) -> Option<Response> {
     if !level.random_index { return None }
     let dir = std::path::Path::new(dir.as_os_str().to_str().map_or(dir.as_os_str(), |d| std::ffi::OsStr::new(d.trim_end_matches('/'))));
@@ -5980,7 +5988,7 @@ fn random_index(level: &Level, r: &Request, dir: &std::path::Path) -> Option<Res
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) => {
-            let (status, at) = match e.raw_os_error() { Some(libc::ENOENT | libc::ENOTDIR | libc::ENAMETOOLONG) => (404, "error"), Some(libc::EACCES) => (403, "error"), _ => (500, "crit") };
+            let (status, at) = opendir_error(&e);
             log_at(level, r, at, &format!("opendir() \"{}\" failed {}", path_text(&dir), os_error(&e)), "");
             return Some(special(status));
         }
@@ -6127,7 +6135,15 @@ fn autoindex(level: &Level, r: &Request, dir: &std::path::Path) -> Response {
     let utf8 = destination(level, r, ctype).is_some_and(|c| c.eq_ignore_ascii_case("utf-8"));
     let offset = if level.autoindex_localtime { i64::from(crate::clock::local().offset().local_minus_utc()) } else { 0 };
     let html = crate::autoindex::Html { utf8, exact_size: level.autoindex_exact_size, offset };
-    let listed = crate::autoindex::list(dir, &crate::vars::bytes(&r.uri), level.autoindex_format, html, &callback).map_err(|e| { log_at(level, r, "error", &format!("opendir() \"{}\" failed {}", path_text(&dir), os_error(&e)), ""); special(if e.kind() == std::io::ErrorKind::PermissionDenied { 403 } else { 404 }) });
+    let failed = |at: &str, status: u16, e: &std::io::Error| { log_at(level, r, at, &format!("opendir() \"{}\" failed {}", path_text(&dir), os_error(e)), ""); special(status) };
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            let (status, at) = opendir_error(&e);
+            return failed(at, status, &e);
+        }
+    };
+    let listed = crate::autoindex::list(entries, &crate::vars::bytes(&r.uri), level.autoindex_format, html, &callback).map_err(|e| failed("error", if e.kind() == std::io::ErrorKind::PermissionDenied { 403 } else { 404 }, &e));
     listed.map(|body| Response { status: 200, ctype: Some(ctype.into()), body, unknown_length: true, generated: true, ..Response::default() }).unwrap_or_else(|e| e)
 }
 
