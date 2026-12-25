@@ -1646,6 +1646,37 @@ mod tests {
     }
 
     #[test]
+    fn check_reads_certificates_and_keys_given_as_data() {
+        let file = std::env::temp_dir().join(format!("twinx-check-data-{}.conf", std::process::id()));
+        let checked = |text: &str, offline: bool| {
+            let report = if offline { report::check(text.as_bytes(), &file, &disk::Disk, &host::Os) } else { conf::check_loading(text.as_bytes(), &file, &disk::Disk, &host::Os) };
+            (report.error.map(|e| e.to_string()), format!("{:?}", report.notes.iter().map(|n| &n.what).collect::<Vec<_>>()))
+        };
+        let (cert, key) = (crate::tls::tests::CERT, crate::tls::tests::KEY);
+        let broken = key.replace("-----BEGIN", "-----BROKEN");
+        let secret = key.lines().nth(1).unwrap();
+        for (before, after) in [
+            ("http {\nserver {\nlisten 127.0.0.1:8443 ssl;\nssl_", "}\n}\n"),
+            ("stream {\nserver {\nlisten 127.0.0.1:8443 ssl;\nreturn x;\nssl_", "}\n}\n"),
+            ("mail {\nserver {\nlisten 127.0.0.1:8993 ssl;\nprotocol imap;\nauth_http 127.0.0.1:1;\nssl_", "}\n}\n"),
+            ("http {\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\nproxy_pass https://127.0.0.1:8445;\nproxy_ssl_", "}\n}\n}\n"),
+            ("stream {\nserver {\nlisten 127.0.0.1:8080;\nproxy_pass 127.0.0.1:8445;\nproxy_ssl on;\nproxy_ssl_", "}\n}\n"),
+        ] {
+            let directive = before.lines().last().unwrap();
+            let pair = |cert: &str, key: &str| format!("events {{ }}\n{before}certificate \"data:{cert}\";\n{directive}certificate_key \"data:{key}\";\n{after}");
+            for offline in [false, true] {
+                assert_eq!(checked(&pair(cert, key), offline).0, None, "{before}");
+                let (error, notes) = checked(&pair(cert, &broken), offline);
+                assert!(!format!("{error:?}{notes}").contains(secret), "{before}: {error:?} {notes}");
+                assert!(offline || error.is_some_and(|e| e.starts_with("cannot load certificate key \"data:\"")), "{before}");
+                let keyless = format!("events {{ }}\n{before}certificate \"data:{cert}{key}\";\n{after}");
+                let (error, notes) = checked(&keyless, offline);
+                assert!(!format!("{error:?}{notes}").contains(secret), "{before}: {error:?} {notes}");
+            }
+        }
+    }
+
+    #[test]
     fn check_refuses_a_password_file_line_too_long_for_nginx() {
         let dir = std::env::temp_dir().join(format!("twinx-check-password-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

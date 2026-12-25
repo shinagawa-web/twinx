@@ -1333,7 +1333,7 @@ impl Builder<'_> {
             return
         }
         let names = s.certificate.clone().zip(s.certificate_key.clone()).filter(|(c, _)| !c.0.is_empty());
-        let fixed = names.as_ref().and_then(|(c, k)| text(c).zip(text(k))).map(|(c, k)| (self.path(&c), crate::tls::key_path(self.prefix, &k)));
+        let fixed = names.as_ref().and_then(|(c, k)| text(c).zip(text(k))).map(|(c, k)| (crate::tls::certificate_path(self.prefix, &c), crate::tls::key_path(self.prefix, &k)));
         s.certificate_vars = names.filter(|_| fixed.is_none()).map(|(c, k)| (c, k, self.prefix.to_path_buf()));
         let keyless = s.certificate.as_ref().filter(|c| (!c.0.is_empty() && !s.certificate_text.is_empty() || (crate::nginx_version::since("1.21") && crate::nginx_version::before("1.23"))) && s.certificate_key.is_none()).map(|_| s.certificate_text.clone());
         let load = ssl::ClientLoad { commands: s.conf_commands.clone(), protocols: s.protocols, fixed, keyless, password: s.password_file.clone(), verify: (s.verify, s.trusted_certificate.clone(), s.crl.clone(), s.verify_depth), ciphers: s.ciphers.clone(), reuse: s.session_reuse, server_name: s.server_name, used, module: module.to_string(), analyzing: self.analysis && !self.loading };
@@ -1372,7 +1372,7 @@ impl Builder<'_> {
         use crate::tls_files::Kind;
         if !self.analysis || self.loading || self.host.files().complete() { return [None, None] }
         let names = s.certificate.as_ref().zip(s.certificate_key.as_ref()).filter(|(c, _)| !c.0.is_empty());
-        let fixed = names.and_then(|(c, k)| text(c).zip(text(k))).map(|(c, k)| (self.path(&c), crate::tls::key_path(self.prefix, &k)));
+        let fixed = names.and_then(|(c, k)| text(c).zip(text(k))).map(|(c, k)| (crate::tls::certificate_path(self.prefix, &c), crate::tls::key_path(self.prefix, &k)));
         let certificate: Vec<(Kind, PathBuf, String)> = fixed.into_iter().flat_map(|(c, k)| [(Kind::Certificate, c, s.file_at[0].clone()), (Kind::Key, k, s.file_at[1].clone())]).collect();
         let mut cas: Vec<(Kind, PathBuf, String)> = if s.verify && s.trusted_certificate.is_some() {
             [(Kind::Trusted, s.trusted_certificate.clone(), &s.file_at[2]), (Kind::Crl, s.crl.clone(), &s.file_at[3])].into_iter().filter_map(|(kind, path, at)| path.map(|p| (kind, p, at.clone()))).collect()
@@ -1402,10 +1402,6 @@ impl Builder<'_> {
 
     fn prefixed(&self, p: &str) -> PathBuf {
         self.host.files().nginx_prefix().unwrap_or(self.prefix).join(crate::try_files::os_path(p))
-    }
-
-    fn path_or_template(&self, p: &str) -> PathBuf {
-        if p.contains('$') { PathBuf::from(p) } else { self.path(p) }
     }
 
     fn temp_path(&mut self, p: &str, levels: &[usize], at: Option<&str>) -> Result<(), String> {

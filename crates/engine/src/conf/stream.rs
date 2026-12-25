@@ -821,7 +821,7 @@ impl Builder<'_> {
             if plain.listen.is_empty() && plain.udp_listen.is_empty() { continue }
             let certified = !level.tls.certificates.is_empty();
             let mut used = certified || level.tls.reject_handshake;
-            let keyless = level.tls.certificates.last().filter(|_| level.tls.keys.len() < level.tls.certificates.len()).map(|c| c.strip_prefix(self.prefix).unwrap_or(c).display().to_string());
+            let keyless = level.tls.certificates.last().filter(|_| level.tls.keys.len() < level.tls.certificates.len()).map(|c| crate::tls::shown_in(self.prefix, c));
             if before("1.25") {
                 let listen_ssl = inner.iter().filter(|e| e.name == "listen" && e.args.iter().skip(1).any(|a| a == "ssl")).last();
                 let missing = match (certified, level.tls.keys.is_empty(), &keyless) {
@@ -838,7 +838,7 @@ impl Builder<'_> {
                 if self.analysis && !all_read {
                     ssl::note_keyless(self, [block, inner], (level.tls.certificates.len() - 1, cert.as_path()), &mut inherited)
                 } else {
-                    self.stream_tls(ssl::Load::Refused { error: format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", cert.strip_prefix(self.prefix).unwrap_or(cert).display()) })
+                    self.stream_tls(ssl::Load::Refused { error: format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", crate::tls::shown_in(self.prefix, cert)) })
                 }
             }
             if let Some((list, at)) = level.tls.ciphers.as_ref().filter(|_| used) {
@@ -1060,7 +1060,7 @@ impl Builder<'_> {
                     let shared = zone.and_then(|name| self.ssl_zones.get(&name).copied().map(|size| (name, size)));
                     p.tls.session_cache = StreamSessionCache { on, builtin, shared };
                 }
-                "ssl_certificate" => certificates.get_or_insert_default().push(self.path_or_template(&d.args[0])),
+                "ssl_certificate" => certificates.get_or_insert_default().push(if d.args[0].contains('$') { PathBuf::from(&d.args[0]) } else { crate::tls::certificate_path(self.prefix, &d.args[0]) }),
                 "ssl_certificate_key" => keys.get_or_insert_default().push(if d.args[0].contains('$') { PathBuf::from(&d.args[0]) } else { crate::tls::key_path(self.prefix, &d.args[0]) }),
                 "ssl_session_tickets" => p.tls.tickets = flag(d).map_err(at)?,
                 "ssl_session_timeout" => p.tls.session_timeout = seconds(&d.args[0]).map_err(|_| at(format!("\"{}\" directive invalid value", d.name)))?.as_secs(),
@@ -1153,7 +1153,7 @@ impl Builder<'_> {
         if let Some(keys) = ticket_keys { p.tls.ticket_keys = keys }
         let literal = |p: &[crate::piece::Piece]| p.iter().map(|p| match p { crate::piece::Piece::Text(t) => Some(t.as_str()), _ => None }).collect::<Option<String>>();
         let names = p.proxy_tls.files.0.clone().zip(p.proxy_tls.files.1.clone()).filter(|(c, _)| !c.is_empty());
-        let fixed = names.as_ref().and_then(|(c, k)| literal(c).zip(literal(k))).map(|(c, k)| (self.path(&c), crate::tls::key_path(self.prefix, &k)));
+        let fixed = names.as_ref().and_then(|(c, k)| literal(c).zip(literal(k))).map(|(c, k)| (crate::tls::certificate_path(self.prefix, &c), crate::tls::key_path(self.prefix, &k)));
         if let Some(on) = proxy_ssl {
             p.proxy_tls.vars = names.filter(|_| fixed.is_none()).map(|(c, k)| (c, k, self.prefix.to_path_buf()));
             p.proxy_tls.slot = on.then_some(self.stream_clients);

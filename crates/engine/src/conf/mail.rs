@@ -108,7 +108,7 @@ impl Builder<'_> {
             written.extend(ssl_on.and_then(|_| last_written([block, inner], "ssl")));
             written.extend(last_written([block, inner], "auth_http"));
             let mut missing_ca = None;
-            let keyless = l.certificates.last().filter(|_| l.keys.len() < l.certificates.len()).map(|c| c.strip_prefix(self.prefix).unwrap_or(c).display().to_string());
+            let keyless = l.certificates.last().filter(|_| l.keys.len() < l.certificates.len()).map(|c| crate::tls::shown_in(self.prefix, c));
             let missing_key = |mode: &str| keyless.as_ref().map(|cert| match l.keys.is_empty() {
                 true => format!("no \"ssl_certificate_key\" is defined for the \"{mode}\" directive"),
                 false => format!("no \"ssl_certificate_key\" is defined for certificate \"{cert}\" and the \"{mode}\" directive"),
@@ -234,7 +234,7 @@ impl Builder<'_> {
                 }
                 "ssl_certificate" => {
                     if !certs_set[0] { l.certificates.clear(); certs_set[0] = true; }
-                    l.certificates.push(self.path(&d.args[0]));
+                    l.certificates.push(crate::tls::certificate_path(self.prefix, &d.args[0]));
                 }
                 "ssl_certificate_key" => {
                     if !certs_set[1] { l.keys.clear(); certs_set[1] = true; }

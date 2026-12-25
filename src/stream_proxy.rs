@@ -976,7 +976,7 @@ async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: 
                     *session.ssl_server_name.borrow_mut() = name.map(str::to_string);
                     let now = crate::vars::Now::default();
                     let value = |p: &[Piece]| crate::vars::text(&session.eval(p, &now));
-                    match tls.with_files(&files.iter().map(|(c, k)| (prefix.join(twinx_engine::try_files::os_path(&value(c))), crate::tls::key_path(prefix, &value(k)))).collect::<Vec<_>>())? {
+                    match tls.with_files(&files.iter().map(|(c, k)| (crate::tls::certificate_path(prefix, &value(c)), crate::tls::key_path(prefix, &value(k)))).collect::<Vec<_>>())? {
                         Ok(config) => config,
                         Err(e) => { session.error(&server.error_log, ERROR, &format!("{e} while SSL handshaking"), true); return None }
                     }
@@ -1094,7 +1094,7 @@ async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: 
             let now = crate::vars::Now::default();
             let names = server.proxy_ssl_vars.as_ref().map(|(c, k, prefix)| (crate::vars::text(&session.eval(c, &now)), crate::vars::text(&session.eval(k, &now)), prefix));
             let tls = match names.filter(|(c, ..)| !c.is_empty()) {
-                Some((c, k, prefix)) => match crate::tls::client_cert(base, (&prefix.join(twinx_engine::try_files::os_path(&c)), &crate::tls::key_path(prefix, &k), server.proxy_ssl_files.2.as_deref()), server.proxy_ssl_cache.as_deref()) {
+                Some((c, k, prefix)) => match crate::tls::client_cert(base, (&crate::tls::certificate_path(prefix, &c), &crate::tls::key_path(prefix, &k), server.proxy_ssl_files.2.as_deref()), server.proxy_ssl_cache.as_deref()) {
                     Ok(tls) => tls,
                     Err(e) => { session.error(&server.error_log, ERROR, &e, true); session.status.set(500); return (Some(client), End::Done) }
                 },
