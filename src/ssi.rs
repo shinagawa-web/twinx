@@ -120,15 +120,26 @@ pub fn date(gmt: bool, format: &str) -> Option<Vec<u8>> {
 
 pub type Captures = Vec<(String, Vec<u8>)>;
 
-pub fn test(expr: &str, steps: &twinx_engine::backtrack::Steps, lookup: impl Fn(&str) -> Option<Vec<u8>>) -> Result<(bool, Captures), ()> {
-    let expr = expr.trim_start_matches([' ', '\t']);
+#[derive(Debug, PartialEq)]
+pub enum Fault { OpenPattern(String), Other }
+
+impl From<()> for Fault {
+    fn from((): ()) -> Fault { Fault::Other }
+}
+
+pub fn test(given: &str, steps: &twinx_engine::backtrack::Steps, lookup: impl Fn(&str) -> Option<Vec<u8>>) -> Result<(bool, Captures), Fault> {
+    let expr = given.trim_start_matches([' ', '\t']);
     let end = expr.find([' ', '\t', '=', '!']).unwrap_or(expr.len());
-    if end == 0 { return Err(()) }
+    if end == 0 { return Err(Fault::Other) }
     let left = expand(&expr[..end], &lookup, true)?;
     let rest = expr[end..].trim_start_matches([' ', '\t']);
     if rest.is_empty() { return Ok((!left.is_empty(), Vec::new())) }
     let (negative, right) = match rest.strip_prefix("!=") { Some(r) => (true, r), None => (false, rest.strip_prefix('=').ok_or(())?) };
     let right = right.trim_start_matches([' ', '\t']);
+    if right.len() > 1 && right.starts_with('/') && !right.ends_with('/') {
+        let spaces = &given[..given.len() - expr.len()];
+        return Err(Fault::OpenPattern(format!("{spaces}{}{}", expr[..end].to_ascii_lowercase(), &expr[end..])));
+    }
     let (matched, captures) = match right.strip_prefix('/').and_then(|r| r.strip_suffix('/')) {
         Some(pattern) => {
             let pattern = crate::vars::text(&expand(pattern, &lookup, false)?);
@@ -215,6 +226,8 @@ mod tests {
         assert!(matched);
         assert_eq!(captures, [("0".to_string(), b"reee".to_vec()), ("1".into(), b"r".to_vec()), ("2".into(), b"eee".to_vec()), ("n".into(), b"eee".to_vec())]);
         assert!(test("", &Default::default(), lookup).is_err() && test("$a ~ b", &Default::default(), lookup).is_err() && test("$a = /(/", &Default::default(), lookup).is_err());
+        assert_eq!(test("$A != /X", &Default::default(), lookup), Err(Fault::OpenPattern("$a != /X".into())));
+        assert_eq!(test("$a = /", &Default::default(), lookup), Ok((false, vec![])));
         assert_eq!(test("$a = /(e)\\1(?!e)/", &Default::default(), lookup).unwrap().1[0].1, b"ee");
     }
 
