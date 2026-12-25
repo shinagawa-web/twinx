@@ -504,11 +504,23 @@ impl Found {
         let mut handle = self.handle.lock().unwrap_or_else(|e| e.into_inner());
         let pid = std::process::id();
         if handle.0 != pid {
-            let key = token.find_private_key(Some(&self.id), Some(&self.label))?;
+            let key = token.find_private_key(Some(&self.id), Some(&self.label)).inspect_err(|_| token.session = None)?;
             *handle = (pid, key.handle);
         }
         Ok(handle.1)
     }
+
+    fn forget(&self) {
+        self.handle.lock().unwrap_or_else(|e| e.into_inner()).0 = 0;
+    }
+}
+
+fn session_lost(e: &Error) -> bool {
+    already(e, RvError::SessionHandleInvalid) || already(e, RvError::SessionClosed)
+}
+
+fn key_lost(e: &Error) -> bool {
+    already(e, RvError::ObjectHandleInvalid) || already(e, RvError::KeyHandleInvalid) || already(e, RvError::UserNotLoggedIn)
 }
 
 impl std::fmt::Debug for Pkcs11Key {
@@ -547,13 +559,31 @@ impl std::fmt::Debug for Pkcs11Signer {
     }
 }
 
+impl Pkcs11Signer {
+    fn sign_once(&self, token: &mut Token, mechanism: &Mechanism<'_>, input: &[u8]) -> Result<Result<Vec<u8>, Error>, rustls::Error> {
+        let handle = self.found.handle(token).map_err(rustls::Error::General)?;
+        let session = token.session().map_err(rustls::Error::General)?;
+        Ok(session.sign(mechanism, handle, input))
+    }
+}
+
 impl rustls::sign::Signer for Pkcs11Signer {
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
         let (mechanism, input) = sign_input(self.scheme, message).ok_or_else(|| rustls::Error::General("unsupported signature scheme".to_string()))?;
         let mut token = self.token.lock().unwrap_or_else(|e| e.into_inner());
-        let handle = self.found.handle(&mut token).map_err(rustls::Error::General)?;
-        let session = token.session().map_err(rustls::Error::General)?;
-        let signature = session.sign(&mechanism, handle, &input).map_err(|e| rustls::Error::General(format!("PKCS#11 sign failed: {e}")))?;
+        let mut signed = self.sign_once(&mut token, &mechanism, &input)?;
+        if let Err(e) = &signed {
+            let lost = session_lost(e);
+            if lost || key_lost(e) {
+                let session = token.session.take();
+                if lost {
+                    std::mem::forget(session);
+                }
+                self.found.forget();
+                signed = self.sign_once(&mut token, &mechanism, &input)?;
+            }
+        }
+        let signature = signed.map_err(|e| rustls::Error::General(format!("PKCS#11 sign failed: {e}")))?;
         match self.scheme {
             SignatureScheme::ECDSA_NISTP256_SHA256 | SignatureScheme::ECDSA_NISTP384_SHA384 => {
                 rs_to_der(&signature).ok_or_else(|| rustls::Error::General("invalid PKCS#11 ECDSA signature".to_string()))
