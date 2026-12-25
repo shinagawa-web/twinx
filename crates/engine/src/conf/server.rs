@@ -17,7 +17,7 @@ impl Builder<'_> {
                         self.note(&d.at, format!("host \"{name}\" not resolved"));
                     }
                     let quic = d.args[1..].iter().any(|a| a == "quic");
-                    let valued = |a: &String| a.contains('=');
+                    let valued = |a: &String| a.contains('=') && !a.starts_with("accept_filter=");
                     let params = http_listening(&d.args[1..], &d.at);
                     for a in d.args[1..].iter().take(params.as_ref().map_or_else(|(i, _)| i + 1, |_| usize::MAX)) {
                         self.obsolete.extend(crate::listen::superseded(a, &d.at));
