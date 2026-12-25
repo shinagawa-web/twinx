@@ -1,3 +1,4 @@
+use base64ct::{Base64ShaCrypt, Encoding};
 use md5::{Digest, Md5};
 use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 
@@ -36,7 +37,36 @@ fn crypt(key: &[u8], salt: &[u8]) -> Option<Vec<u8>> {
     if salt.starts_with(b"{SHA}") {
         return Some(format!("{{SHA}}{}", base64(&sha1(key))).into_bytes());
     }
+    if let Some(setting) = salt.strip_prefix(b"$y$") {
+        return yescrypt(key, std::str::from_utf8(setting).ok()?);
+    }
     pwhash::unix::crypt(key, std::str::from_utf8(salt).ok()?).ok().map(String::into_bytes)
+}
+
+fn yescrypt(key: &[u8], setting: &str) -> Option<Vec<u8>> {
+    const MAX_SALT: usize = 64;
+    let (params, rest) = setting.split_once('$')?;
+    let (salt, _) = rest.rsplit_once('$')?;
+    let params: yescrypt::Params = params.parse().ok()?;
+    let mut buf = [0; MAX_SALT];
+    let salt = Base64ShaCrypt::decode(salt, &mut buf).ok()?;
+    if !allocatable(&params) {
+        return None;
+    }
+    let mut hash = [0; 32];
+    yescrypt::yescrypt(key, salt, &params, &mut hash).ok()?;
+    Some(format!("$y${params}${}${}", Base64ShaCrypt::encode_string(salt), Base64ShaCrypt::encode_string(&hash)).into_bytes())
+}
+
+fn allocatable(params: &yescrypt::Params) -> bool {
+    const SBOXES: u64 = 12 * 1024 + 64;
+    let (n, r, p) = (params.n(), u64::from(params.r()), u64::from(params.p()));
+    let blocks = n.checked_add(p).and_then(|b| b.checked_add(2)).and_then(|b| b.checked_mul(128 * r));
+    let size = blocks.and_then(|b| b.checked_add(p * SBOXES)).and_then(|b| usize::try_from(b).ok());
+    let mut probe = Vec::<u8>::new();
+    let fits = size.is_some_and(|s| probe.try_reserve_exact(s).is_ok());
+    std::hint::black_box(&probe);
+    fits
 }
 
 fn md5_crypt(key: &[u8], setting: &[u8], magic: &[u8]) -> Vec<u8> {
@@ -101,6 +131,19 @@ mod tests {
         assert!(!verify(b"password", b"{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g"));
         for broken in ["$1$", "$apr1$", "{SSHA}_____wQadOA1e+/f+T+H3eCQQhRzYWx0", "{SSHA}Zm9vCg==", "$9$x"] {
             assert!(!verify(b"1", broken.as_bytes()), "{broken}");
+        }
+    }
+
+    #[test]
+    fn verifies_yescrypt() {
+        let stored = "$y$j75$abcdefgh$uMUXG79B2cFpoAYyDccUnsaH/aGTyBYMlnQidzyag01";
+        assert!(verify(b"secret", stored.as_bytes()));
+        assert!(!verify(b"wrong", stored.as_bytes()));
+        for end in 0..stored.len() {
+            assert!(!verify(b"secret", &stored.as_bytes()[..end]), "{end}");
+        }
+        for params in ["jg5", "jzzzzz", "jxzzzzz", "j7", "j751", "jv5", "zzzzzz"] {
+            assert!(!verify(b"secret", stored.replace("j75", params).as_bytes()), "{params}");
         }
     }
 
