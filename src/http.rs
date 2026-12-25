@@ -7243,9 +7243,13 @@ fn closes<'a>(version: &str, mut connection: impl Iterator<Item = &'a str>) -> b
     !matches!(version.strip_prefix("HTTP/1.").map(str::as_bytes), Some([b'1'..=b'9'])) || connection.any(|v| v.as_bytes().windows(5).any(|w| w.eq_ignore_ascii_case(b"close")))
 }
 
-pub fn bound(peer: &SocketAddr, (local, transparent): (SocketAddr, bool)) -> Option<socket2::Socket> {
+pub fn bound(peer: &SocketAddr, local: (SocketAddr, bool)) -> Option<socket2::Socket> {
+    bound_as(socket2::Type::STREAM, peer, local)
+}
+
+pub fn bound_as(kind: socket2::Type, peer: &SocketAddr, (local, transparent): (SocketAddr, bool)) -> Option<socket2::Socket> {
     use std::os::fd::AsRawFd;
-    let s = socket2::Socket::new(socket2::Domain::for_address(*peer), socket2::Type::STREAM, None).ok()?;
+    let s = socket2::Socket::new(socket2::Domain::for_address(*peer), kind, None).ok()?;
     let set = |level: i32, name: i32| {
         let on: libc::c_int = 1;
         unsafe { libc::setsockopt(s.as_raw_fd(), level, name, (&on as *const libc::c_int).cast(), size_of::<libc::c_int>() as libc::socklen_t) == 0 }
