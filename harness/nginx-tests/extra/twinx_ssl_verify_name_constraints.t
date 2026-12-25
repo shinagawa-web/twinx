@@ -59,6 +59,11 @@ http {
             proxy_pass https://127.0.0.1:8444;
         }
 
+        location /purpose {
+            proxy_ssl_name www.example.org;
+            proxy_pass https://127.0.0.1:8446;
+        }
+
         location /permitted {
             proxy_ssl_name example.com;
             proxy_pass https://127.0.0.1:8445;
@@ -81,6 +86,14 @@ http {
         ssl_certificate_key permitted.key;
 
         return 200 "upstream";
+    }
+
+    server {
+        listen       127.0.0.1:8446 ssl;
+        server_name  localhost;
+
+        ssl_certificate purpose.crt;
+        ssl_certificate_key purpose.key;
     }
 }
 
@@ -135,15 +148,21 @@ foreach my $case (@cases) {
 		$t->read_file("$name.crt") . $t->read_file("$ca.crt"));
 }
 
+cert('purpose', '/CN=end', 0, 'names', 'subjectAltName=DNS:www.example.org',
+	'extendedKeyUsage=clientAuth');
+$t->write_file('purpose.crt',
+	$t->read_file('purpose.crt') . $t->read_file('names.crt'));
+
 $t->write_file('roots.crt', $t->read_file('root.crt'));
 
-$t->run()->plan(@cases + 3);
+$t->run()->plan(@cases + 5);
 
 http_get('/', SSL => 1, SSL_cert_file => "$d/$_->[0].crt",
 	SSL_key_file => "$d/$_->[0].key") for @cases;
 
 like(http_get('/permitted'), qr/200 OK.*upstream/s, 'upstream permitted');
 like(http_get('/outside'), qr/502 Bad/, 'upstream outside');
+like(http_get('/purpose'), qr/502 Bad/, 'upstream outside, other purpose');
 
 $t->stop();
 
@@ -157,6 +176,9 @@ foreach my $case (@cases) {
 like($t->read_file('error.log'),
 	qr/upstream SSL certificate verify error: \((?:\d+:)?$permitted\)/,
 	'upstream error');
+like($t->read_file('error.log'),
+	qr/verify error: \((?:\d+:)?unsuitable certificate purpose\)/,
+	'upstream first error');
 
 sub cert {
 	my ($name, $subject, $is_ca, $ca, @ext) = @_;
