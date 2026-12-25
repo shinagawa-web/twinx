@@ -24,6 +24,7 @@ const CONTROL: u8 = 0;
 const ENCODER: u64 = 2;
 const DECODER: u8 = 3;
 const NO_ERROR: u32 = 0x100;
+const REUSED: &[u8] = b"graceful shutdown";
 const GENERAL_PROTOCOL_ERROR: u32 = 0x101;
 const INTERNAL_ERROR: u32 = 0x102;
 const FRAME_UNEXPECTED: u32 = 0x105;
@@ -641,12 +642,20 @@ async fn accept(config: Arc<Config>, endpoint: quinn::Endpoint, addr: SocketAddr
         let Some(incoming) = incoming else { break };
         let Some(incoming) = admitted(incoming, retry, crate::http::shutting()) else { continue };
         crate::shm::count(crate::shm::Stat::Accepted);
+        let seat = match crate::http::seat() {
+            Ok(seat) => seat,
+            Err(n) => {
+                crate::http::refused(&config, addr, n);
+                incoming.ignore();
+                continue
+            }
+        };
         crate::shm::count(crate::shm::Stat::Handled);
         if expired {
             incoming.ignore();
             continue;
         }
-        crate::clock::spawn_local(connection(config.clone(), incoming, addr, Busy::new()));
+        crate::clock::spawn_local(connection(config.clone(), incoming, addr, (seat, Busy::new())));
     }
 }
 
@@ -712,7 +721,9 @@ impl<F: Future> Active<F> {
     }
 }
 
-async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: SocketAddr, _busy: Busy) {
+async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: SocketAddr, (seat, _busy): (crate::http::Seat, Busy)) {
+    let seat = Rc::new(seat);
+    seat.idle(true);
     let handshake = async {
         let mut connecting = incoming.accept().ok()?;
         let data = connecting.handshake_data().await.ok()?.downcast::<Handshake>().ok()?;
@@ -734,6 +745,7 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
     let shaken = tokio::select! {
         biased;
         h = handshake => h,
+        () = seat.reused() => None,
         () = crate::http::shut() => None,
     };
     let Some((data, handshaking, conn)) = shaken else { return };
@@ -747,7 +759,7 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
     }
     let early = Arc::new(crate::tls::Session { early: true, ..session.clone() });
     let addrs: crate::h2::Addrs = (listen, local, (peer, crate::shm::connection_number()), Some(Arc::new(session)));
-    if data.alpn == HQ { return hq(config, conn, addrs).await }
+    if data.alpn == HQ { return hq(config, conn, addrs, seat).await }
     let Ok(mut control) = conn.open_uni().await else { return };
     let mut settings = vec![CONTROL];
     let mut values = Vec::new();
@@ -770,6 +782,7 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
     loop {
         let accepted = tokio::select! {
             biased;
+            () = seat.reused() => return conn.close(NO_ERROR.into(), REUSED),
             s = conn.accept_bi() => s,
             () = crate::http::SHUTDOWN.notified(), if !crate::http::shutting() => continue,
             () = std::future::ready(()), if crate::http::shutting() => break,
@@ -781,12 +794,14 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
         next = next.max(index + 1);
         let last = closing(index, requests, crate::clock::since(connected), time);
         active.count.set(active.count.get() + 1);
-        let (from, session, active) = ((conn.remote_address(), handshaking.get()), session.clone(), active.clone());
+        seat.idle(false);
+        let (from, session, active, seat) = ((conn.remote_address(), handshaking.get()), session.clone(), active.clone(), seat.clone());
         let stopped = send.stopped();
         crate::clock::begin(Box::pin(async move {
             request((send, recv), from, &session, (connected, number)).await;
             active.unheard.borrow_mut().add(stopped);
             active.count.set(active.count.get() - 1);
+            if active.count.get() == 0 { seat.idle(true); }
             active.since.set(crate::clock::tick_instant());
             active.done.ring();
         })).await;
@@ -803,8 +818,18 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
     conn.close(NO_ERROR.into(), b"");
 }
 
-async fn hq(config: Arc<Config>, conn: Connection, addrs: crate::h2::Addrs) {
-    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+async fn hq(config: Arc<Config>, conn: Connection, addrs: crate::h2::Addrs, seat: Rc<crate::http::Seat>) {
+    let count = Rc::new(Cell::new(0usize));
+    loop {
+        let accepted = tokio::select! {
+            biased;
+            () = seat.reused() => return conn.close(NO_ERROR.into(), REUSED),
+            s = conn.accept_bi() => s,
+        };
+        let Ok((mut send, mut recv)) = accepted else { return };
+        count.set(count.get() + 1);
+        seat.idle(false);
+        let (count, seat) = (count.clone(), seat.clone());
         let (config, addrs) = (config.clone(), (addrs.0, addrs.1, (conn.remote_address(), addrs.2.1), addrs.3.clone()));
         crate::clock::spawn_local(async move {
             let (ours, theirs) = tokio::io::duplex(1 << 16);
@@ -823,6 +848,8 @@ async fn hq(config: Arc<Config>, conn: Connection, addrs: crate::h2::Addrs) {
                 _ = async { tokio::join!(serving, answering) } => {}
                 () = asking => {}
             }
+            count.set(count.get() - 1);
+            if count.get() == 0 { seat.idle(true); }
         });
     }
 }
@@ -1911,7 +1938,7 @@ mod tests {
             let serving = endpoint.clone();
             crate::clock::spawn_local(async move {
                 let incoming = serving.accept().await.unwrap();
-                connection(config, incoming, "127.0.0.1:1".parse().unwrap(), Busy::new()).await;
+                connection(config, incoming, "127.0.0.1:1".parse().unwrap(), (crate::http::seat().unwrap(), Busy::new())).await;
             });
             let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
             endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(client)).unwrap())));
