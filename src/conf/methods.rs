@@ -22,11 +22,16 @@ impl<K: kind::Kind> LevelMethods for LevelOf<K> {
 
 pub trait SslToMethods {
     fn client(&self) -> Option<&Arc<rustls::ClientConfig>>;
+    fn passwords(&self) -> Option<&crate::tls::Passwords>;
 }
 
 impl SslToMethods for SslTo {
     fn client(&self) -> Option<&Arc<rustls::ClientConfig>> {
-        self.tls.as_ref()?.get()
+        self.tls.as_ref()?.get().map(|c| &c.0)
+    }
+
+    fn passwords(&self) -> Option<&crate::tls::Passwords> {
+        self.tls.as_ref()?.get()?.1.as_deref()
     }
 }
 

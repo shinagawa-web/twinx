@@ -37,7 +37,26 @@ impl Key {
     }
 }
 
-fn load(cert: &Path, key: &Path, passwords: Option<&Path>, kept: bool) -> Result<(Vec<CertificateDer<'static>>, Key), String> {
+pub struct Passwords(Vec<Vec<u8>>);
+
+impl std::fmt::Debug for Passwords {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Passwords")
+    }
+}
+
+impl Passwords {
+    pub fn read(path: &Path) -> Result<Passwords, String> {
+        let mut bytes = Vec::new();
+        let mut opened = std::fs::File::open(path).map_err(|e| crate::spool::failed("open()", path, &e))?;
+        std::io::Read::read_to_end(&mut opened, &mut bytes).map_err(|e| crate::spool::failed("read()", path, &e))?;
+        Ok(Passwords(twinx_engine::tls_keys::password_lines(&bytes)))
+    }
+}
+
+pub type Client = (Arc<ClientConfig>, Option<Arc<Passwords>>);
+
+fn load(cert: &Path, key: &Path, passwords: Option<&Passwords>, kept: bool) -> Result<(Vec<CertificateDer<'static>>, Key), String> {
     Ok((chain(cert, kept)?, private_key(key, passwords, kept)?.0))
 }
 
@@ -149,19 +168,14 @@ pub fn ticket_keys(files: &[PathBuf]) -> Result<(), String> {
     files.iter().try_for_each(|f| TicketKey::load(f).map(drop))
 }
 
-fn private_key(key: &Path, passwords: Option<&Path>, kept: bool) -> Result<(Key, bool), String> {
+fn private_key(key: &Path, passwords: Option<&Passwords>, kept: bool) -> Result<(Key, bool), String> {
     if let Some(spec) = key.to_str().filter(|k| k.starts_with("engine:")) {
         return crate::pkcs11::engine_key(spec).map(|k| (Key::Signing(k), false)).map_err(|e| engine_error(spec, &e));
     }
-    let passwords = passwords.map(|p| {
-        let mut text = String::new();
-        let mut opened = std::fs::File::open(p).map_err(|e| crate::spool::failed("open()", p, &e))?;
-        std::io::Read::read_to_string(&mut opened, &mut text).map_err(|e| crate::spool::failed("read()", p, &e))?;
-        Ok::<_, String>(text)
-    }).transpose()?;
+    let passwords = passwords.map(|p| p.0.as_slice());
     if let Some(spec) = key.to_str().filter(|k| k.strip_prefix("store:").and_then(crate::pkcs11::store_scheme).is_some()) {
-        let password = passwords.as_deref().map(|p| p.lines().next().unwrap_or_default());
-        let (signing, asked) = crate::pkcs11::store_key(spec, crate::openssl_conf::load(), password)?;
+        let password = passwords.map(|p| p.first().map(|p| String::from_utf8_lossy(p)).unwrap_or_default());
+        let (signing, asked) = crate::pkcs11::store_key(spec, crate::openssl_conf::load(), password.as_deref())?;
         return Ok((Key::Signing(Arc::new(signing)), asked));
     }
     let given = passwords.is_some();
@@ -173,7 +187,7 @@ fn private_key(key: &Path, passwords: Option<&Path>, kept: bool) -> Result<(Key,
     if given && let Some(e) = encrypted.as_ref().and_then(|doc| twinx_engine::tls_keys::illegal_scrypt(doc.as_bytes())) {
         return Err(format!("cannot load certificate key \"{}\": PEM_read_bio_PrivateKey() failed (SSL: {e})", shown(key)));
     }
-    let decrypt = |doc: &pkcs8::der::Document| passwords.lines().find_map(|p| pkcs8::EncryptedPrivateKeyInfoRef::try_from(doc.as_bytes()).ok()?.decrypt(p).ok());
+    let decrypt = |doc: &pkcs8::der::Document| passwords.iter().find_map(|p| pkcs8::EncryptedPrivateKeyInfoRef::try_from(doc.as_bytes()).ok()?.decrypt(p).ok());
     let found = match &encrypted { Some(doc) => decrypt(doc).map(|d| PrivateKeyDer::Pkcs8(d.as_bytes().to_vec().into())), None => PrivateKeyDer::from_pem_slice(text.as_bytes()).ok() };
     let found = found.and_then(|k| match provider().key_provider.load_private_key(k.clone_key()) {
         Ok(_) => Some(Key::Der(k)),
@@ -859,12 +873,12 @@ pub struct Options {
 #[derive(Debug)]
 pub struct Named {
     files: Vec<(crate::vars::Template, crate::vars::Template)>,
-    passwords: Option<PathBuf>,
+    passwords: Option<Arc<Passwords>>,
     cache: Option<Arc<CertCache>>,
     prefix: PathBuf,
 }
 
-fn cached<T>((cert, key, passwords): (&Path, &Path, Option<&Path>), cache: Option<&CertCache>, check: &dyn Fn(Vec<CertificateDer<'static>>, Key) -> Result<T, rustls::Error>) -> Result<Result<T, rustls::Error>, String> {
+fn cached<T>((cert, key, passwords): (&Path, &Path, Option<&Passwords>), cache: Option<&CertCache>, check: &dyn Fn(Vec<CertificateDer<'static>>, Key) -> Result<T, rustls::Error>) -> Result<Result<T, rustls::Error>, String> {
     let fetch = |key: bool, path: &Path, invalidate: bool, create: &dyn Fn() -> Result<(Object, bool), String>| match cache.filter(|_| data(path).is_none()) { Some(c) => c.fetch(key, path, invalidate, create), None => create().map(|o| o.0) };
     let mut invalidate = false;
     loop {
@@ -936,15 +950,15 @@ fn sigalg(scheme: Option<SignatureScheme>) -> String {
     scheme.map(u16::from).map_or_else(String::new, |id| SIGALGS.iter().find(|s| s.0 == id).map_or_else(|| format!("0x{id:04x}"), |s| s.1.to_string()))
 }
 
-pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Path>), named: Option<(Option<Arc<CertCache>>, &Path, &crate::vars::Names)>, trust: &[&Path], options: Options) -> Result<ServerTls, String> {
+pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Arc<Passwords>>), named: Option<(Option<Arc<CertCache>>, &Path, &crate::vars::Names)>, trust: &[&Path], options: Options) -> Result<ServerTls, String> {
     let mut fixed = Vec::new();
     for (cert, key) in files.iter().filter(|_| named.is_none()) {
-        let (chain, key) = load(cert, key, passwords, true)?;
+        let (chain, key) = load(cert, key, passwords.map(Arc::as_ref), true)?;
         fixed.push(certified(chain, key).map_err(|e| format!("cannot load certificate \"{}\" ({e})", shown(cert)))?);
     }
     let template = |names: &crate::vars::Names, p: &Path| crate::vars::Template::parse_named(names, &p.to_string_lossy());
     let templates = |names: &crate::vars::Names| files.iter().map(|(c, k)| Ok((template(names, c)?, template(names, k)?))).collect::<Result<Vec<_>, String>>();
-    let named = named.map(|(cache, prefix, names)| Arc::new(Named { files: templates(names).unwrap_or_default(), passwords: passwords.map(Path::to_path_buf), cache, prefix: prefix.to_path_buf() }));
+    let named = named.map(|(cache, prefix, names)| Arc::new(Named { files: templates(names).unwrap_or_default(), passwords: passwords.cloned(), cache, prefix: prefix.to_path_buf() }));
     let trusted = trust.iter().map(|p| trusted(p)).collect::<Result<Vec<_>, _>>()?.concat();
     let ciphers = options.ciphers.as_deref().map(|list| crate::tls_names::server_ciphers(list, options.protocols)).transpose()?;
     let curves = crate::tls_names::curves(options.curves.as_deref().unwrap_or("auto"))?;
@@ -1852,7 +1866,7 @@ fn host_matches(pattern: &str, name: &str) -> bool {
     rest.eq_ignore_ascii_case(nrest) && n.len() >= (pre.len() + post.len()).max(1) && n[..pre.len()].eq_ignore_ascii_case(pre.as_bytes()) && n[n.len() - post.len()..].eq_ignore_ascii_case(post.as_bytes())
 }
 
-pub fn client(options: (bool, bool, [bool; 2]), cert: Option<(&Path, &Path, Option<&Path>)>, verify: Option<Verify>) -> Result<Arc<ClientConfig>, String> {
+pub fn client(options: (bool, bool, [bool; 2]), cert: Option<(&Path, &Path, Option<&Passwords>)>, verify: Option<Verify>) -> Result<Arc<ClientConfig>, String> {
     client_suites(options, Commanded::default(), cert, verify)
 }
 
@@ -1864,7 +1878,7 @@ pub struct Commanded {
     pub ktls: bool,
 }
 
-pub fn client_suites((reuse, sni, protocols): (bool, bool, [bool; 2]), commanded: Commanded, cert: Option<(&Path, &Path, Option<&Path>)>, verify: Option<Verify>) -> Result<Arc<ClientConfig>, String> {
+pub fn client_suites((reuse, sni, protocols): (bool, bool, [bool; 2]), commanded: Commanded, cert: Option<(&Path, &Path, Option<&Passwords>)>, verify: Option<Verify>) -> Result<Arc<ClientConfig>, String> {
     let builder = proxied(verify, protocols, commanded.suites.as_deref().map(suites), commanded.groups.as_deref().map(groups))?;
     let mut c = match cert.map(|(c, k, p)| load(c, k, p, true)).transpose()? {
         Some((chain, key)) => authed(builder, chain, key).map_err(|e| e.to_string())?,
@@ -1898,7 +1912,7 @@ fn proxied(verify: Option<Verify>, protocols: [bool; 2], suites: Option<Vec<rust
     Ok(ClientConfig::builder_with_provider(provider).with_protocol_versions(&versions).map_err(|e| e.to_string())?.dangerous().with_custom_certificate_verifier(verifier))
 }
 
-pub fn client_cert(base: &Arc<ClientConfig>, files: (&Path, &Path, Option<&Path>), cache: Option<&CertCache>) -> Result<Arc<ClientConfig>, String> {
+pub fn client_cert(base: &Arc<ClientConfig>, files: (&Path, &Path, Option<&Passwords>), cache: Option<&CertCache>) -> Result<Arc<ClientConfig>, String> {
     let config = cached(files, cache, &|chain, pkey| authed(proxied(None, [true, true], None, None).expect("TLS 1.2 and 1.3 are both had"), chain, pkey))?;
     let mut c = (**base).clone();
     c.client_auth_cert_resolver = config.map_err(|e| format!("SSL_use_PrivateKey(\"{}\") failed ({e})", shown(files.1)))?.client_auth_cert_resolver;
@@ -2512,8 +2526,8 @@ I61QvXzPDKBIrPi9LHZWM2cbrzivAiAdnLkWx83gXtUxJ0FDQlw2NYTCBnB7K3cP
         let none = dir.join("none");
         assert_eq!(load(&none, &dir.join("k.pem"), None, false).unwrap_err(), format!("cannot load certificate \"{0}\": BIO_new_file() failed (SSL: error:80000002:system library::No such file or directory:calling fopen({0}, r) error:10000080:BIO routines::no such file)", none.display()));
         assert_eq!(load(&dir.join("c.pem"), &dir.join("c.pem"), None, false).unwrap_err(), format!("cannot load certificate key \"{}\"", dir.join("c.pem").display()));
-        assert!(load(&dir.join("c.pem"), &dir.join("k.pem"), Some(&dir.join("none")), false).unwrap_err().starts_with("open() "));
-        assert_eq!(load(&dir.join("c.pem"), &dir.join("k.pem"), Some(&dir), false).unwrap_err(), format!("read() \"{}\" failed (21: Is a directory)", dir.display()));
+        assert!(Passwords::read(&dir.join("none")).unwrap_err().starts_with("open() "));
+        assert_eq!(Passwords::read(&dir).unwrap_err(), format!("read() \"{}\" failed (21: Is a directory)", dir.display()));
         assert_eq!(trusted(&dir.join("c.pem")).unwrap().len(), 1);
     }
 
@@ -2734,7 +2748,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let mut der = good.as_bytes().to_vec();
             der[at..at + 9].copy_from_slice(&[2, 1, n, 2, 1, r, 2, 1, p]);
             std::fs::write(&key, format!("-----BEGIN ENCRYPTED PRIVATE KEY-----\n{}\n-----END ENCRYPTED PRIVATE KEY-----\n", base64(&der).as_bytes().chunks(64).map(|l| std::str::from_utf8(l).unwrap()).collect::<Vec<_>>().join("\n"))).unwrap();
-            private_key(&key, Some(&passwords), false).map(drop)
+            private_key(&key, Some(&Passwords::read(&passwords).unwrap()), false).map(drop)
         };
         assert_eq!(loaded(16, 8, 1), Ok(()));
         for (n, r, p) in [(0, 8, 1), (3, 8, 1), (16, 0, 1), (16, 8, 0)] {
@@ -2750,8 +2764,8 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         std::fs::write(dir.join("e.pem"), encrypted).unwrap();
         std::fs::write(dir.join("passwords"), "wrong\nright\n").unwrap();
         std::fs::write(dir.join("wrong"), "wrong").unwrap();
-        assert!(load(&dir.join("c.pem"), &dir.join("e.pem"), Some(&dir.join("passwords")), false).is_ok());
-        assert!(load(&dir.join("c.pem"), &dir.join("e.pem"), Some(&dir.join("wrong")), false).is_err());
+        assert!(load(&dir.join("c.pem"), &dir.join("e.pem"), Some(&Passwords::read(&dir.join("passwords")).unwrap()), false).is_ok());
+        assert!(load(&dir.join("c.pem"), &dir.join("e.pem"), Some(&Passwords::read(&dir.join("wrong")).unwrap()), false).is_err());
     }
 
     #[test]
