@@ -120,7 +120,7 @@ impl Builder<'_> {
             "set_real_ip_from" => real_from.get_or_insert_default().extend(self.real_ip_from(d)?),
             "real_ip_header" => level.real_ip_header = d.args[0].clone(),
             "real_ip_recursive" => level.real_ip_recursive = flag(d).map_err(at)?,
-            "auth_basic_user_file" => level.auth_basic_user_file = Some((self.template(&d.args[0]).map_err(at)?, self.prefix.to_path_buf())),
+            "auth_basic_user_file" => level.auth_basic_user_file = Some((self.template(&d.args[0]).map_err(at)?, self.conf_prefix().to_path_buf())),
             _ => return Ok(false),
         }
         Ok(true)

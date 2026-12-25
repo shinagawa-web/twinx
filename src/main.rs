@@ -224,10 +224,11 @@ fn load_read(a: &Args) -> Result<(conf::Config, Vec<(PathBuf, Vec<u8>)>), String
 fn load_unguarded(a: &Args) -> Result<(conf::Config, Vec<(PathBuf, Vec<u8>)>), String> {
     let file = a.prefix.join(&a.conf);
     let dir = file.parent().unwrap_or(Path::new(""));
-    let refused = |main: &[config::Directive], error: String| twinx_engine::check::refusal_noting(main, nginx_directives::Context::Main, Some((&host::Os, &a.prefix)), &mut Vec::new()).unwrap_or(error);
+    let host = host::Prefixed(host::Os, disk::Configured(dir));
+    let refused = |main: &[config::Directive], error: String| twinx_engine::check::refusal_noting(main, nginx_directives::Context::Main, Some((&host, &a.prefix)), &mut Vec::new()).unwrap_or(error);
     let (globals, error) = config::read_parameter(&a.globals, dir, &disk::Disk);
     if let Some(e) = error { return Err(refused(&globals.directives, e)) }
-    let (text, _) = disk::configuration(&file).map_err(|e| conf::command_line_error(&globals.directives, &a.prefix, &host::Os).unwrap_or(e))?;
+    let (text, _) = disk::configuration(&file).map_err(|e| conf::command_line_error(&globals.directives, &a.prefix, &host).unwrap_or(e))?;
     #[cfg(test)]
     if text.starts_with(b"#panic") {
         let _held = (cache::holding(), ocsp::holding(), shm::holding(), tls::holding());
@@ -241,8 +242,8 @@ fn load_unguarded(a: &Args) -> Result<(conf::Config, Vec<(PathBuf, Vec<u8>)>), S
     let mut read = vec![(file.clone(), text)];
     read.extend(globals.read.into_iter().chain(parsed.read));
     if !main.iter().any(|d| d.name == "error_log") { main.extend(config::parse(&format!("error_log \"{}\" error;", a.error_log.display()), &file, &disk::Disk)?); }
-    let config = conf::build_refusing(&main, &a.prefix, &host::Os).map_err(|r| {
-        let first = twinx_engine::check::before_later(&main, &r.error, Some((&host::Os, &a.prefix)));
+    let config = conf::build_refusing(&main, &a.prefix, &host).map_err(|r| {
+        let first = twinx_engine::check::before_later(&main, &r.error, Some((&host, &a.prefix)));
         let r = first.map_or(r, |(error, warnings)| twinx_engine::refused::Refused { error, warnings });
         r.warnings.iter().for_each(|w| report("warn", w, Some(&a.prefix.join(&a.error_log))));
         r.error

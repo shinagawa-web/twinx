@@ -84,7 +84,7 @@ impl Builder<'_> {
         let l = &s.level;
         let ssl_on = ssl::last_ssl(block).map_or(self.ssl_on_in_http, |d| ssl::ssl_on(Some(d)));
         if let Some(cert) = l.ssl_certificate.last().filter(|_| l.ssl_certificate_key.len() < l.ssl_certificate.len() && !ssl_on && (!self.analysis || self.block_read(&[Context::Http], Context::HttpServer, nth))) {
-            return Err(format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", crate::tls::shown_in(self.prefix, cert)));
+            return Err(format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", crate::tls::shown_in(self.conf_prefix(), cert)));
         }
         let reads_files = self.analysis && !self.loading && !self.host.files().complete();
         let bad_variable = ssl::bad_variable(self, l);
@@ -140,7 +140,7 @@ impl Builder<'_> {
             }
             if let Some(e) = missing_ca {
                 if !files.is_empty() {
-                    let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), module: "", files: std::mem::take(&mut files), passwords: l.ssl_password_file.clone(), stapling: None };
+                    let load = crate::tls_files::Load { prefix: self.conf_prefix().to_path_buf(), module: "", files: std::mem::take(&mut files), passwords: l.ssl_password_file.clone(), stapling: None };
                     self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::TlsFiles(load)));
                 }
                 self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::Tls(ssl::Load::Refused { error: e.into() })));
@@ -156,12 +156,12 @@ impl Builder<'_> {
             }
             if !self.host.files().complete() && !files.is_empty() {
                 let stapling = (l.ssl_stapling && l.ssl_stapling_file.is_none() && strict && missing_ca.is_none() && stapling_conflict.is_none()).then(|| l.ssl_stapling_responder.clone());
-                let load = crate::tls_files::Load { prefix: self.prefix.to_path_buf(), module: "", files, passwords: l.ssl_password_file.clone(), stapling };
+                let load = crate::tls_files::Load { prefix: self.conf_prefix().to_path_buf(), module: "", files, passwords: l.ssl_password_file.clone(), stapling };
                 self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::TlsFiles(load)));
             }
         } else {
             let files: Vec<(PathBuf, PathBuf)> = l.ssl_certificate.iter().zip(&l.ssl_certificate_key).map(|(cert, key)| (cert.clone(), key.clone())).collect();
-            let load = ssl::ServerLoad { passwords: l.ssl_password_file.clone(), named: Some(self.prefix.to_path_buf()), trust: trust.iter().map(|p| p.to_path_buf()).collect(), options, files };
+            let load = ssl::ServerLoad { passwords: l.ssl_password_file.clone(), named: Some(self.conf_prefix().to_path_buf()), trust: trust.iter().map(|p| p.to_path_buf()).collect(), options, files };
             let load = ssl::Load::Server { load: Box::new(load), commands: l.ssl_conf_command.clone(), strict, dhparam: l.ssl_dhparam.clone().filter(|_| strict), cache: l.ssl_certificate_cache_id };
             self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::Tls(load)));
         }

@@ -75,6 +75,17 @@ impl crate::config::Files for Prefixed {
     fn nginx_prefix(&self) -> Option<&Path> { Some(&self.0) }
 }
 
+pub struct Configured<'a>(pub &'a Path);
+
+impl crate::config::Files for Configured<'_> {
+    fn read(&self, path: &Path) -> Result<(Vec<u8>, impl Sized), String> { Disk.read(path) }
+    fn bytes(&self, path: &Path, limit: Option<u64>) -> Result<Vec<u8>, Unread> { Disk.bytes(path, limit) }
+    fn mtime(&self, path: &Path) -> Option<i64> { Disk.mtime(path) }
+    fn is_dir(&self, path: &Path) -> Result<bool, Unread> { Disk.is_dir(path) }
+    fn glob(&self, pattern: &Path) -> Option<Vec<PathBuf>> { Disk.glob(pattern) }
+    fn conf_prefix(&self) -> Option<&Path> { Some(self.0) }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;

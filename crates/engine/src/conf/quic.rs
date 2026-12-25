@@ -32,7 +32,7 @@ impl Builder<'_> {
 impl Builder<'_> {
     pub fn quic_host_key(&mut self, d: &Directive) -> Result<usize, String> {
         let id = std::ptr::from_ref(d) as usize;
-        let path = self.path(&d.args[0]);
+        let path = self.conf_path(&d.args[0]);
         let load = Load { path: path.clone(), at: d.at.clone(), id };
         let key = if self.analysis { self.journal.push(super::journal::Event::Load(super::journal::Phase::Directive, super::journal::Load::File(load))); None } else { load.read(self.host.files())? };
         self.quic_keys.insert(id, (path, key));
