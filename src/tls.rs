@@ -1641,8 +1641,18 @@ fn verify_chain<'a>(end: &'a [u8], sent: &'a [CertificateDer], trusted: &'a [Cer
     }
     let mut errors = Vec::new();
     let purpose = |c: &&X509Certificate| c.extended_key_usage().ok().flatten().is_some_and(|u| !if last { u.value.client_auth } else { u.value.server_auth });
-    if chain.iter().filter(|c| !is_trusted(c)).any(|c| purpose(&c)) { errors.push("unsuitable certificate purpose") }
-    if chain[1..].iter().any(|c| !c.is_ca() && (c.version() != X509Version::V1 || c.subject().as_raw() != c.issuer().as_raw())) { errors.extend(["invalid CA certificate", "unsuitable certificate purpose"]) }
+    let self_issued = |c: &X509Certificate| c.subject().as_raw() == c.issuer().as_raw();
+    let mut below = 0;
+    for (i, c) in chain.iter().enumerate() {
+        if i > 0 && !c.is_ca() && (c.version() != X509Version::V1 || !self_issued(c)) {
+            errors.extend(["invalid CA certificate", "unsuitable certificate purpose"]);
+        } else if !is_trusted(c) && purpose(&c) {
+            errors.push("unsuitable certificate purpose");
+        }
+        let limit = c.basic_constraints().ok().flatten().and_then(|b| b.value.path_len_constraint);
+        if i > 0 && limit.is_some_and(|l| below > l) { errors.push("path length constraint exceeded") }
+        if i > 0 && !self_issued(c) { below += 1 }
+    }
     for (i, c) in chain.iter().enumerate().filter(|_| crls.is_some()) {
         let issuer = chain.get(i + 1).unwrap_or(c);
         let Some(crl) = crls.into_iter().flatten().find(|l| l.issuer == c.issuer().as_raw() && l.signed_by(issuer.public_key())) else { errors.push("unable to get certificate CRL"); continue };
@@ -2021,6 +2031,82 @@ hkjOPQQDAgNIADBFAiAi4yq8e8RK86m9nUQnfmU1j/ZZC8qpauJM1+uZ6QktLAIh
 AOzYkVyGPNNBaETlI8m7qIgDgVDdAhTxJzLzSAe3A6aG
 -----END CERTIFICATE-----
 ";
+    const PATH_0_ROOT: &str = "-----BEGIN CERTIFICATE-----
+MIIBYzCCAQmgAwIBAgIUas1BtvDJnHqx6P1udb2PPmWjW5UwCgYIKoZIzj0EAwIw
+FTETMBEGA1UEAwwKcGF0aF9yb290MDAgFw0yNjEyMjUwMDIyNDRaGA8yMTI2MTIw
+MTAwMjI0NFowFTETMBEGA1UEAwwKcGF0aF9yb290MDBZMBMGByqGSM49AgEGCCqG
+SM49AwEHA0IABDRAF8xBtEWRhFPPDbmis3RxaYifpQpBAVbzlQyw2vN5x2ZAzBcI
+c6INMlBLkeo+50uKAookhYY91GLk2bsrTROjNTAzMBIGA1UdEwEB/wQIMAYBAf8C
+AQAwHQYDVR0OBBYEFCj7/Zm4wWOjCZamkji6vfINj2qfMAoGCCqGSM49BAMCA0gA
+MEUCIGvXTD2F4UWQaE22k59GgBV1/BftFJOs8vPwtHZsulVPAiEAnfGO/a+5nP+r
+/ejcnwqoTvLKWCrTwE9nJjNqt/TJUuM=
+-----END CERTIFICATE-----
+";
+    const PATH_0_INT: &str = "-----BEGIN CERTIFICATE-----
+MIIBgDCCASagAwIBAgIUdqr/gMOn4TITMxJKMmhqbT7viPwwCgYIKoZIzj0EAwIw
+FTETMBEGA1UEAwwKcGF0aF9yb290MDAgFw0yNjEyMjUwMDIyNDRaGA8yMTI2MTIw
+MTAwMjI0NFowFDESMBAGA1UEAwwJcGF0aF9pbnQwMFkwEwYHKoZIzj0CAQYIKoZI
+zj0DAQcDQgAEHxLEd3SWooRaL7EnuUWRZwc+0UPp5lXQwMGArf+dH7AmUA+/nxHL
+cuNIs2RcEXZLJ+SjtZ/OqdjxqFTYQ6/SiaNTMFEwDwYDVR0TAQH/BAUwAwEB/zAd
+BgNVHQ4EFgQUuBFQqV1AiBirYXv19NC8tddeWTswHwYDVR0jBBgwFoAUKPv9mbjB
+Y6MJlqaSOLq98g2Pap8wCgYIKoZIzj0EAwIDSAAwRQIgHKPlgvElm8W1qiI2lIta
+hfb0/2SZIs+0YtkGaLCek9gCIQC4VlaMU9ga79KhFeExKFaYYsuowFHuUiBoeZPL
+zJdVDg==
+-----END CERTIFICATE-----
+";
+    const PATH_0_END: &str = "-----BEGIN CERTIFICATE-----
+MIIBJDCBywIUfayl/TQuxLYDXyV8GfV5LHplfFcwCgYIKoZIzj0EAwIwFDESMBAG
+A1UEAwwJcGF0aF9pbnQwMCAXDTI2MTIyNTAwMjI0NFoYDzIxMjYxMjAxMDAyMjQ0
+WjAUMRIwEAYDVQQDDAlwYXRoX2VuZDAwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC
+AASjh81M9p5+i/ed1rzwMABY6SYFrS2fIDA3SV3WN7k+DGnAIiTga7zrznzUvUk+
+jFN235mfXa0QrWSvwbMVhsBRMAoGCCqGSM49BAMCA0gAMEUCIBTmw0FbExDCdAMg
+dwN3EopN14X2asNSxMXkdihQMse4AiEAxhaPg/KJIY0/U3VkrI/AsqSG2x097smC
+spfuTjg4UF0=
+-----END CERTIFICATE-----
+";
+    const PATH_0_DIRECT: &str = "-----BEGIN CERTIFICATE-----
+MIIBKDCBzwIUDqQJBh+J00pLd41Ji/dakr4dVqEwCgYIKoZIzj0EAwIwFTETMBEG
+A1UEAwwKcGF0aF9yb290MDAgFw0yNjEyMjUwMDIyNDRaGA8yMTI2MTIwMTAwMjI0
+NFowFzEVMBMGA1UEAwwMcGF0aF9kaXJlY3QwMFkwEwYHKoZIzj0CAQYIKoZIzj0D
+AQcDQgAENGuYenzZHD6cYv6a+a3xIeBiXLplRhTsIDkquVIHygYu1qFW5cooL1Cs
+Au8Cm2lGKTMDPap1NbdIhH9uuFibHzAKBggqhkjOPQQDAgNIADBFAiAL/8dl9kvd
+i8Dc5wHwUbUPxCsTOdNGxt9m/u6dVV86LgIhANZtxvMLzolR8pNp0RULzeVw8kq7
+NjfAkPWJldDOCZbZ
+-----END CERTIFICATE-----
+";
+    const PATH_1_ROOT: &str = "-----BEGIN CERTIFICATE-----
+MIIBYzCCAQmgAwIBAgIUBsIQwWJKiKa4JBadzmaYFDt5zgUwCgYIKoZIzj0EAwIw
+FTETMBEGA1UEAwwKcGF0aF9yb290MTAgFw0yNjEyMjUwMDIyNDRaGA8yMTI2MTIw
+MTAwMjI0NFowFTETMBEGA1UEAwwKcGF0aF9yb290MTBZMBMGByqGSM49AgEGCCqG
+SM49AwEHA0IABL0mrITQzAwJfLoSHVh3m9dun2bmG+xKhwVTTNbrNcunZsFMDYkC
+qx41a1uJf0mh5AYrt63+JepPs8HESDiRCW6jNTAzMBIGA1UdEwEB/wQIMAYBAf8C
+AQEwHQYDVR0OBBYEFOau4zzNw5Ni00ciZW4VViXmT9kBMAoGCCqGSM49BAMCA0gA
+MEUCIQCDTHQb4T/H7KMkn950YX/crYvcSz7MKXjYjPbvoslypQIgJfYm9exgmfSh
+udgEeFWxod6m9l7RXuPwVp8GLrQVi/o=
+-----END CERTIFICATE-----
+";
+    const PATH_1_INT: &str = "-----BEGIN CERTIFICATE-----
+MIIBfzCCASagAwIBAgIUVMSAL+XU+49rLig0iNgpCte/FqowCgYIKoZIzj0EAwIw
+FTETMBEGA1UEAwwKcGF0aF9yb290MTAgFw0yNjEyMjUwMDIyNDRaGA8yMTI2MTIw
+MTAwMjI0NFowFDESMBAGA1UEAwwJcGF0aF9pbnQxMFkwEwYHKoZIzj0CAQYIKoZI
+zj0DAQcDQgAEEhZJZwSchJGNHLKNmacfOzmHbARiDb8pXZM+OXeI+MJwvx6Um/xz
+Cc6/OCAjqmaULu4zVjtr5l2Pe+ezm8nCE6NTMFEwDwYDVR0TAQH/BAUwAwEB/zAd
+BgNVHQ4EFgQURof028uyciCsmPuegZYfDPiJwQcwHwYDVR0jBBgwFoAU5q7jPM3D
+k2LTRyJlbhVWJeZP2QEwCgYIKoZIzj0EAwIDRwAwRAIgcvhiiz7jV3gRPLWg2Pyt
+AZ0WU5mJ8oCp46bOb3h6JJkCIGWoYMJ1rNxGnP0TZkvye5us5MJk9/ZZbLYaj4lA
+MeFl
+-----END CERTIFICATE-----
+";
+    const PATH_1_END: &str = "-----BEGIN CERTIFICATE-----
+MIIBIzCBywIUSpjB9PqKJnLjUC4lHRrZxHpa0pMwCgYIKoZIzj0EAwIwFDESMBAG
+A1UEAwwJcGF0aF9pbnQxMCAXDTI2MTIyNTAwMjI0NFoYDzIxMjYxMjAxMDAyMjQ0
+WjAUMRIwEAYDVQQDDAlwYXRoX2VuZDEwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC
+AAQOO6OOLftlACj+PoIjsIc/uZi0ARC1t+7sWLg+6OZrsnm64F+KXcTL3Hp2y8wZ
+B6PJ0v7S3qNiwNbu9tPnuEfrMAoGCCqGSM49BAMCA0cAMEQCIHnQDm4J9PpkarZg
+I61QvXzPDKBIrPi9LHZWM2cbrzivAiAdnLkWx83gXtUxJ0FDQlw2NYTCBnB7K3cP
+6+4DyzVAZQ==
+-----END CERTIFICATE-----
+";
 
     fn der(pem: &str) -> CertificateDer<'static> {
         CertificateDer::from_pem_slice(pem.as_bytes()).unwrap()
@@ -2068,6 +2154,24 @@ AOzYkVyGPNNBaETlI8m7qIgDgVDdAhTxJzLzSAe3A6aG
             assert_eq!(check(&end, &[], &[int.clone(), root.clone()]), Err(refused));
         }
         assert_eq!(verified(&[end, int], (&[root], None, 2), None), "FAILED:unsuitable certificate purpose");
+    }
+
+    #[test]
+    fn applies_path_lengths_as_openssl() {
+        let exceeded = Err("path length constraint exceeded");
+        for last in [false, true] {
+            let check = |end: &str, int: &[&str], root: &str| {
+                let sent: Vec<_> = int.iter().map(|c| der(c)).collect();
+                verify_chain(&der(end), &sent, &[der(root)], None, 2, last).map(|_| ())
+            };
+            assert_eq!(check(PATH_0_END, &[PATH_0_INT], PATH_0_ROOT), exceeded);
+            assert_eq!(check(PATH_0_DIRECT, &[], PATH_0_ROOT), Ok(()));
+            assert_eq!(check(PATH_1_END, &[PATH_1_INT], PATH_1_ROOT), Ok(()));
+        }
+        let (root, int, end) = (der(PATH_0_ROOT), der(PATH_0_INT), der(PATH_0_END));
+        let crls = |last| verify_chain(&end, std::slice::from_ref(&int), std::slice::from_ref(&root), Some(&[]), 2, last).map(|_| ());
+        assert_eq!(crls(false), exceeded);
+        assert_eq!(crls(true), Err("unable to get certificate CRL"));
     }
 
     #[test]
