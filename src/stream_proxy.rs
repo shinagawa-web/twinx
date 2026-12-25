@@ -102,15 +102,20 @@ pub struct Hashing {
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Failed {
+    effective: i64,
     fails: u64,
     accessed: Option<Instant>,
     checked: Option<Instant>,
 }
 
+fn whole(peer: &Peer) -> i64 {
+    i64::try_from(peer.weight).unwrap_or(i64::MAX)
+}
+
 impl Group {
     pub fn new(name: String, peers: Vec<Peer>) -> Group {
         let current = std::sync::Mutex::new(vec![0; peers.len()]);
-        let failed = std::sync::Mutex::new(vec![Failed::default(); peers.len()]);
+        let failed = std::sync::Mutex::new(peers.iter().map(|p| Failed { effective: whole(p), ..Failed::default() }).collect());
         let conns = Conns(peers.iter().map(|_| AtomicU64::new(0)).collect(), std::sync::OnceLock::new());
         let sessions = peers.iter().map(|_| Arc::new(rustls::client::ClientSessionMemoryCache::new(1))).collect();
         Group { name, peers, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, memory: std::sync::OnceLock::new(), resolved: std::sync::RwLock::default(), sessions, current, conns, mapping: std::sync::OnceLock::new(), failed }
@@ -236,6 +241,20 @@ impl Group {
         Held(self.clone(), i)
     }
 
+    fn turn(&self, live: &[usize], failed: &mut [Failed]) -> Option<usize> {
+        let mut current = self.current.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut total = 0;
+        for &i in live {
+            let effective = &mut failed[i].effective;
+            current[i] += *effective;
+            total += *effective;
+            *effective += i64::from(*effective < whole(&self.peers[i]));
+        }
+        let best = *live.iter().rev().max_by_key(|&&i| current[i])?;
+        current[best] -= total;
+        Some(best)
+    }
+
     fn pick_least(&self, tried: &[usize]) -> Option<usize> {
         let now = Instant::now();
         let mut failed = self.failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -247,14 +266,7 @@ impl Group {
             let Some(&first) = live.first() else { continue };
             let least = live.iter().copied().fold(first, |best, i| if ratio(i, best) < ratio(best, i) { i } else { best });
             let tied: Vec<usize> = live.into_iter().filter(|&i| ratio(i, least) == ratio(least, i)).collect();
-            let best = if tied.len() < 2 { least } else {
-                let mut current = self.current.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                let weight = |i: usize| i64::try_from(self.peers[i].weight).unwrap_or(i64::MAX);
-                tied.iter().for_each(|&i| current[i] += weight(i));
-                let best = *tied.iter().rev().max_by_key(|&&i| current[i])?;
-                current[best] -= tied.iter().map(|&i| weight(i)).sum::<i64>();
-                best
-            };
+            let best = if tied.len() < 2 { least } else { self.turn(&tied, &mut failed)? };
             let f = &mut failed[best];
             if f.checked.is_none_or(|c| now - c > self.peers[best].fail_timeout) { f.checked = Some(now) }
             return Some(best)
@@ -304,14 +316,7 @@ impl Group {
                 Balance::Consistent(_, points) if !points.is_empty() => {
                     let name = &self.peers[points[(h.hash % points.len() as u64) as usize].1].name;
                     let live: Vec<usize> = primary.iter().copied().filter(|&i| self.peers[i].name == *name && usable(i, &failed[i])).collect();
-                    if !live.is_empty() {
-                        let mut current = self.current.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let weight = |i: usize| i64::try_from(self.peers[i].weight).unwrap_or(i64::MAX);
-                        live.iter().for_each(|&i| current[i] += weight(i));
-                        let best = *live.iter().rev().max_by_key(|&&i| current[i])?;
-                        current[best] -= live.iter().map(|&i| weight(i)).sum::<i64>();
-                        break best
-                    }
+                    if let Some(best) = self.turn(&live, &mut failed) { break best }
                     h.hash = h.hash.wrapping_add(1);
                 }
                 _ => {
@@ -341,12 +346,7 @@ impl Group {
         let usable = |backup: bool| (0..self.peers.len()).filter(|&i| self.peers[i].backup == backup && !self.peers[i].down && !tried.contains(&i) && !resting(i, &failed[i]) && !self.full(i, &conns)).collect::<Vec<_>>();
         let primary = usable(false);
         let live = if primary.is_empty() { usable(true) } else { primary };
-        if live.is_empty() { return None }
-        let mut current = self.current.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let weight = |i: usize| i64::try_from(self.peers[i].weight).unwrap_or(i64::MAX);
-        live.iter().for_each(|&i| current[i] += weight(i));
-        let best = *live.iter().rev().max_by_key(|&&i| current[i])?;
-        current[best] -= live.iter().map(|&i| weight(i)).sum::<i64>();
+        let best = self.turn(&live, &mut failed)?;
         let f = &mut failed[best];
         if f.checked.is_none_or(|c| now - c > self.peers[best].fail_timeout) { f.checked = Some(now) }
         Some(best)
@@ -370,6 +370,8 @@ impl Group {
         if failure {
             f.fails += 1;
             (f.accessed, f.checked) = (Some(now), Some(now));
+            let p = &self.peers[i];
+            if p.max_fails > 0 { f.effective = (f.effective - whole(p) / i64::try_from(p.max_fails).unwrap_or(i64::MAX)).max(0) }
         } else if f.accessed < f.checked {
             f.fails = 0;
         }
