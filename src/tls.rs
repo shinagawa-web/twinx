@@ -2462,6 +2462,33 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     }
 
     #[test]
+    fn takes_only_the_signature_of_the_key_of_the_certificate() {
+        use rustls::internal::msgs::codec::Codec;
+        let algorithms = provider().signature_verification_algorithms;
+        let (ec, ed) = (SignatureScheme::ECDSA_NISTP256_SHA256, SignatureScheme::ED25519);
+        let sign = |key: &str, scheme| {
+            let key = provider().key_provider.load_private_key(PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap()).unwrap();
+            key.choose_scheme(&[scheme]).unwrap().sign(b"message").unwrap()
+        };
+        let checked = |message: &[u8], cert: &str, scheme: SignatureScheme, signature: &[u8]| {
+            let bytes = [&u16::from(scheme).to_be_bytes()[..], &(signature.len() as u16).to_be_bytes(), signature].concat();
+            let signed = DigitallySignedStruct::read_bytes(&bytes).unwrap();
+            [signature_tls12, signature_tls13].map(|verify| verify(message, &der(cert), &signed, &algorithms).is_ok())
+        };
+        for (cert, key, scheme, other, wrong) in [(CERT, KEY, ec, ED_CERT, ed), (ED_CERT, ED_KEY, ed, CERT, ec)] {
+            let good = sign(key, scheme);
+            let mut bad = good.clone();
+            *bad.last_mut().unwrap() ^= 1;
+            assert_eq!(checked(b"message", cert, scheme, &good), [true; 2]);
+            assert_eq!(checked(b"another", cert, scheme, &good), [false; 2]);
+            assert_eq!(checked(b"message", cert, scheme, &bad), [false; 2]);
+            assert_eq!(checked(b"message", cert, scheme, b""), [false; 2]);
+            assert_eq!(checked(b"message", cert, wrong, &good), [false; 2]);
+            assert_eq!(checked(b"message", other, scheme, &good), [false; 2]);
+        }
+    }
+
+    #[test]
     fn takes_a_signing_key_as_it_takes_der() {
         let der_key = || Key::Der(PrivateKeyDer::from_pem_slice(KEY.as_bytes()).unwrap());
         let Key::Der(loaded) = der_key() else { unreachable!() };
