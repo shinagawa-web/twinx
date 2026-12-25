@@ -988,16 +988,21 @@ fn explained(list: &[String]) -> Result<Vec<String>, (i32, String)> {
 
 fn test(a: &Args) -> i32 {
     let file = a.prefix.join(&a.conf);
+    let mut logs = None;
     let checked = load_read(a).and_then(|(config, read)| {
         if !a.quiet { to_stderr(&format!("twinx: the configuration file {} syntax is ok\n", file.display())) }
         log::creating().write(true).open(&config.pid).map_err(|e| spool::failed("open()", &config.pid, &e))?;
         open_files(&config, true);
+        guarded("opening the listening sockets", || http::test(&config)).inspect_err(|_| logs = Some(config.emerg_logs.clone()))?;
         Ok(read)
     });
     let files = match checked {
         Ok(files) => files,
         Err(e) => {
-            emerg(&e, Some(&a.prefix.join(&a.error_log)));
+            match logs {
+                Some(logs) => { log(&logs, "emerg", &e); to_stderr(&format!("twinx: [emerg] {e}\n")) }
+                None => emerg(&e, Some(&a.prefix.join(&a.error_log))),
+            }
             to_stderr(&format!("twinx: configuration file {} test failed\n", file.display()));
             return 1
         }

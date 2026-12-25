@@ -65,7 +65,7 @@ pub fn module(config: &Config, addr: SocketAddr) -> Module {
     if config.mail.iter().any(|s| s.listen.contains(&addr)) { Module::Mail } else if config.stream.iter().any(|s| s.listen.contains(&addr)) { Module::Stream } else { Module::Http }
 }
 
-pub fn bind(config: &Config, open: &[Listener], mut busy: impl FnMut(Option<&str>)) -> Result<Vec<Listener>, String> {
+fn sockets(config: &Config) -> Vec<(SocketAddr, Module)> {
     let mut addrs = distinct(config.servers.iter().flat_map(|s| &s.sockets).filter(|a| !a.1).map(|a| a.0));
     let binds: HashSet<SocketAddr> = config.servers.iter().flat_map(|s| &s.binds).copied().collect();
     fold(&mut addrs, |a| binds.contains(a));
@@ -76,13 +76,51 @@ pub fn bind(config: &Config, open: &[Listener], mut busy: impl FnMut(Option<&str
     let mut stream = distinct(config.stream.iter().flat_map(|s| &s.listen).copied().filter(|a| !taken.contains(a)));
     let binds: HashSet<SocketAddr> = config.stream.iter().flat_map(|s| &s.binds).filter(|b| !b.1).map(|b| b.0).collect();
     fold(&mut stream, |a| binds.contains(a));
-    let addrs: Vec<(SocketAddr, Module)> = addrs.into_iter().map(|a| (a, Module::Http)).chain(mail.into_iter().map(|a| (a, Module::Mail))).chain(stream.into_iter().map(|a| (a, Module::Stream))).collect();
+    addrs.into_iter().map(|a| (a, Module::Http)).chain(mail.into_iter().map(|a| (a, Module::Mail))).chain(stream.into_iter().map(|a| (a, Module::Stream))).collect()
+}
+
+fn both_families(config: &Config) -> HashSet<SocketAddr> {
+    let given = first(config.mail.iter().flat_map(|s| &s.sockets).chain(config.stream.iter().flat_map(|s| &s.sockets)));
+    config.servers.iter().flat_map(|s| &s.ipv6only_off).filter(|o| !o.1).map(|o| o.0).chain(given.into_iter().filter(|g| g.1.ipv6only_off).map(|g| g.0)).collect()
+}
+
+fn multipath(config: &Config) -> HashSet<SocketAddr> {
+    let options = first(config.servers.iter().flat_map(|s| &s.sockopts));
+    let given = first(config.mail.iter().flat_map(|s| &s.sockets).chain(config.stream.iter().flat_map(|s| &s.sockets)));
+    let given = given.into_iter().filter(|g| !options.contains_key(&g.0)).map(|g| (g.0, g.1.opts));
+    options.iter().map(|o| (*o.0, *o.1)).chain(given).filter(|o| o.1.multipath).map(|o| o.0).collect()
+}
+
+pub fn test(config: &Config) -> Result<(), String> {
+    crate::h3::test(config)?;
+    crate::stream_udp::test(config)?;
+    let (both, multipath) = (both_families(config), multipath(config));
+    sockets(config).into_iter().try_for_each(|(addr, _)| try_bind(addr, socket2::Type::STREAM, !both.contains(&addr), multipath.contains(&addr)))
+}
+
+pub(crate) fn try_bind(addr: SocketAddr, kind: socket2::Type, ipv6only: bool, multipath: bool) -> Result<(), String> {
+    let failed = |call: &str, e: std::io::Error| format!("{call} {} failed {}", crate::unix::show(&addr), os_error(&e));
+    let path = crate::unix::path(&addr);
+    let domain = if path.is_some() { socket2::Domain::UNIX } else { socket2::Domain::for_address(addr) };
+    let socket = socket2::Socket::new(domain, kind, multipath.then_some(socket2::Protocol::from(libc::IPPROTO_MPTCP))).map_err(|e| failed("socket()", e))?;
+    if kind == socket2::Type::STREAM { socket.set_reuse_address(true).map_err(|e| failed("setsockopt(SO_REUSEADDR)", e))? }
+    if path.is_none() && addr.is_ipv6() { let _ = socket.set_only_v6(ipv6only); }
+    let to = path.as_ref().map_or_else(|| Ok(addr.into()), socket2::SockAddr::unix).map_err(|e| failed("bind() to", e))?;
+    match socket.bind(&to) {
+        Err(e) if e.raw_os_error() == Some(libc::EADDRINUSE) => Ok(()),
+        Err(e) => Err(failed("bind() to", e)),
+        Ok(()) => { if let Some(path) = path { let _ = std::fs::remove_file(path); } Ok(()) }
+    }
+}
+
+pub fn bind(config: &Config, open: &[Listener], mut busy: impl FnMut(Option<&str>)) -> Result<Vec<Listener>, String> {
+    let addrs = sockets(config);
     let given = first(config.mail.iter().flat_map(|s| &s.sockets).chain(config.stream.iter().flat_map(|s| &s.sockets)));
     let listening = |addr: SocketAddr| given.get(&addr).copied().unwrap_or_default();
     let backlogs = first(config.servers.iter().flat_map(|s| &s.backlogs));
     let backlog = |addr| backlogs.get(&addr).copied().or(listening(addr).backlog).unwrap_or(crate::conf::LISTEN_BACKLOG);
-    let ipv6only_off: HashSet<SocketAddr> = config.servers.iter().flat_map(|s| &s.ipv6only_off).filter(|o| !o.1).map(|o| o.0).collect();
-    let ipv6only = |addr| !ipv6only_off.contains(&addr) && !listening(addr).ipv6only_off;
+    let both = both_families(config);
+    let ipv6only = |addr| !both.contains(&addr);
     let sizes = first(config.servers.iter().flat_map(|s| &s.buffers).filter(|b| !b.1.0));
     let buffers = |addr| sizes.get(&addr).map(|b| b.1).unwrap_or_else(|| listening(addr).buffers.map(|n| n.map(|n| n as usize)));
     let reused: HashSet<SocketAddr> = config.servers.iter().flat_map(|s| &s.reuseport).filter(|r| !r.1).map(|r| r.0).collect();
@@ -113,7 +151,7 @@ pub fn bind(config: &Config, open: &[Listener], mut busy: impl FnMut(Option<&str
             match get(addr, module, n) {
                 Ok(l) => *slot = Some(l),
                 Err(e) => {
-                    let msg = format!("bind() to {addr} failed {}", os_error(&e));
+                    let msg = format!("bind() to {} failed {}", crate::unix::show(&addr), os_error(&e));
                     if e.raw_os_error() != Some(libc::EADDRINUSE) { return Err(msg) }
                     busy(Some(&msg));
                     failed = true;

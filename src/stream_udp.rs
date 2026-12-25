@@ -30,10 +30,23 @@ pub fn fds() -> Vec<std::os::fd::RawFd> {
     SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().map(|s| std::os::fd::AsRawFd::as_raw_fd(&s.0)).collect()
 }
 
-pub fn bind(config: &Config) -> Result<(), String> {
+fn opened(config: &Config) -> Vec<SocketAddr> {
     let mut addrs = crate::http::distinct(config.stream.iter().flat_map(|s| &s.udp_listen).copied());
     crate::http::fold(&mut addrs, |a| config.stream.iter().any(|s| s.binds.contains(&(*a, true))));
-    let listening = |addr: SocketAddr| config.stream.iter().flat_map(|s| &s.udp_sockets).find(|o| o.0 == addr).map_or_else(crate::conf::Listening::default, |o| o.1);
+    addrs
+}
+
+fn listening(config: &Config, addr: SocketAddr) -> crate::conf::Listening {
+    config.stream.iter().flat_map(|s| &s.udp_sockets).find(|o| o.0 == addr).map_or_else(crate::conf::Listening::default, |o| o.1)
+}
+
+pub fn test(config: &Config) -> Result<(), String> {
+    opened(config).into_iter().try_for_each(|addr| crate::http::try_bind(addr, socket2::Type::DGRAM, !listening(config, addr).ipv6only_off, false))
+}
+
+pub fn bind(config: &Config) -> Result<(), String> {
+    let addrs = opened(config);
+    let listening = |addr: SocketAddr| listening(config, addr);
     let clones = |addr: SocketAddr| if listening(addr).reuseport && config.master_process { config.workers.max(1) } else { 1 };
     let mut sockets = SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let get = |addr: SocketAddr, n: usize| sockets.iter().filter(|o| o.1 == addr).nth(n).map_or_else(|| udp(addr, listening(addr)), |o| configure(&o.0, listening(addr)).and_then(|()| o.0.try_clone()));
