@@ -52,6 +52,7 @@ pub struct Shared {
     pub accessed: Cell<bool>,
     pub limited: RefCell<Option<Box<crate::http::Response>>>,
     pub realip: OnceCell<(SocketAddr, SocketAddr)>,
+    pub client: [Cell<Option<SocketAddr>>; 3],
     pub held: Lent<RefCell<Vec<crate::limit::Held>>>,
     pub referers: Kept<crate::referer::Referers>,
     pub browser: Kept<crate::browser::Browser>,
@@ -130,7 +131,7 @@ impl Shared {
     pub fn next(&mut self) {
         let Shared {
             number, unread, finished, limit_rate, vars, geo, unparsed, trailers, cache_status, updater, updated, subrequest, depth, background, mirrors, config, err_status, files, id, fd, completion, gzip,
-            nodelay, rewritten, prefix_lost, unlocated, steps, internal, body_read, timedout, reset_timedout, counted, accessed, limited, realip, held, referers, browser, secure_link,
+            nodelay, rewritten, prefix_lost, unlocated, steps, internal, body_read, timedout, reset_timedout, counted, accessed, limited, realip, client, held, referers, browser, secure_link,
             secure_link_expires, slice_range, userid, userid_ctx, uninitialized, warned, errors, evaluating, cycled, cycle_values, tables, sent,
         } = self;
         (*number, *limit_rate, *steps, *fd) = Default::default();
@@ -141,7 +142,7 @@ impl Shared {
         (forget(geo), forget(trailers), forget(mirrors), forget(warned), forget(cycle_values));
         (*unread.get_mut(), *finished.get_mut(), *cache_status.get_mut(), *background.get_mut(), *files.get_mut(), *gzip.get_mut()) = Default::default();
         (*limited.get_mut(), *secure_link_expires.get_mut(), *slice_range.get_mut(), *userid_ctx.get_mut()) = Default::default();
-        (*config, *unparsed, *completion, *realip) = Default::default();
+        (*config, *unparsed, *completion, *realip, *client) = Default::default();
         (id.0, held.0, counted.0) = Default::default();
         (referers.unset(), browser.unset(), secure_link.unset(), userid.unset(), uninitialized.unset(), errors.unset(), tables.unset());
     }
@@ -593,6 +594,13 @@ impl Request {
         match after { Some(a) if a.is_empty() || a.starts_with('?') => (!a.is_empty()).then_some(self.uri.len()), _ => self.target.find('?') }
     }
 
+    pub fn client(&self, var: &Var) -> SocketAddr {
+        let kept = &self.shared.client[match var { Var::RemoteAddr => 0, Var::BinaryRemoteAddr => 1, _ => 2 }];
+        let addr = kept.get().unwrap_or_else(|| self.peer.get());
+        if self.shared.realip.get().is_none() { kept.set(Some(addr)); }
+        addr
+    }
+
     pub fn redirect(&mut self, uri: String, target: String) {
         let old = std::mem::replace(&mut self.target, target);
         self.shared.unparsed.get_or_init(|| old);
@@ -816,9 +824,9 @@ impl Evaluate for Var {
             Var::TimeIso8601 => return Some(now.text(true)),
             Var::TimeLocal => return Some(now.text(false)),
             Var::Date(gmt) => return crate::ssi::date(*gmt, crate::ssi::TIMEFMT),
-            Var::RemoteAddr => crate::unix::ip(&r.peer.get()),
-            Var::RemotePort => if r.peer.get().port() == 0 { String::new() } else { r.peer.get().port().to_string() },
-            Var::BinaryRemoteAddr => return Some(match r.peer.get().ip() { IpAddr::V4(a) => a.octets().to_vec(), IpAddr::V6(a) => a.octets().to_vec() }),
+            Var::RemoteAddr => crate::unix::ip(&r.client(self)),
+            Var::RemotePort => match r.client(self).port() { 0 => String::new(), port => port.to_string() },
+            Var::BinaryRemoteAddr => return Some(match r.client(self).ip() { IpAddr::V4(a) => a.octets().to_vec(), IpAddr::V6(a) => a.octets().to_vec() }),
             Var::ServerAddr => crate::unix::ip(&r.local),
             Var::ServerPort => if r.local.port() == 0 { String::new() } else { r.local.port().to_string() },
             Var::RemoteUser => basic_user(r)?,
@@ -1079,7 +1087,7 @@ fn log(var: &Var, r: &Request, s: &Sent, now: &Now, escape: Escape, out: &mut Ve
         Var::RequestLength => return write!(out, "{}", r.length).is_ok(),
         Var::BytesSent => return write!(out, "{}", s.bytes).is_ok(),
         Var::BodyBytesSent => return write!(out, "{}", s.body).is_ok(),
-        Var::RemoteAddr if !crate::unix::is(&r.peer.get()) => return write!(out, "{}", r.peer.get().ip()).is_ok(),
+        Var::RemoteAddr if !crate::unix::is(&r.client(var)) => return write!(out, "{}", r.client(var).ip()).is_ok(),
         Var::TimeIso8601 | Var::TimeLocal => { now.with_text(matches!(var, Var::TimeIso8601), |text| out.extend_from_slice(text)); return true }
         _ => return false,
     };
@@ -1168,6 +1176,7 @@ pub(crate) mod tests {
         shared.unparsed.set("/u".into()).unwrap();
         shared.completion.set(true).unwrap();
         shared.realip.set((([127, 0, 0, 1], 1).into(), ([127, 0, 0, 1], 2).into())).unwrap();
+        shared.client[0].set(Some(([127, 0, 0, 1], 1).into()));
         shared.id.set("i".into()).unwrap();
         shared.held.borrow_mut().clear();
         (*shared.cache_status.borrow_mut(), *shared.files.borrow_mut(), *shared.gzip.borrow_mut()) = (Some("HIT"), Some(Files::default()), Some((1, 2)));

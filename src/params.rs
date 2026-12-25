@@ -82,9 +82,9 @@ fn push_direct(var: &Var, r: &Request, out: &mut Vec<u8>) -> bool {
         Var::ServerProtocol => r.line.split(' ').filter(|w| !w.is_empty()).nth(2).unwrap_or_default(),
         Var::Scheme => if r.ssl.is_some() { "https" } else { "http" },
         Var::Https => if r.ssl.is_some() { "on" } else { "" },
-        Var::RemotePort => return port(r.peer.get().port(), out),
+        Var::RemotePort => return port(r.client(var).port(), out),
         Var::ServerPort => return port(r.local.port(), out),
-        Var::RemoteAddr => return ip(&r.peer.get(), out),
+        Var::RemoteAddr => return ip(&r.client(var), out),
         Var::ServerAddr => return ip(&r.local, out),
         Var::Http(name) => return put_header(&r.headers, name, out),
         Var::ContentLength if crate::vars::named(&r.headers, "content-length").next().is_some() => return put_header(&r.headers, "content-length", out),
@@ -433,6 +433,7 @@ mod tests {
         r.headers.push(h("Content-Length", "7"));
         same(&r, "content_length");
         r.peer.set(SocketAddr::V6(std::net::SocketAddrV6::new(std::net::Ipv6Addr::UNSPECIFIED, 0, 0, 0)));
+        r.shared.client[0].set(None);
         same(&r, "remote_addr");
     }
 
