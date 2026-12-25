@@ -887,6 +887,19 @@ pub struct Named {
     prefix: PathBuf,
 }
 
+#[derive(Debug)]
+pub enum Unloaded {
+    File(String),
+    OtherKey(String),
+}
+
+pub const CERT_CB_ERROR: &str = "SSL_do_handshake() failed (SSL: error:0A000179:SSL routines::cert cb error)";
+
+fn unfit(key: &Path, e: &rustls::Error) -> Option<Unloaded> {
+    let other = matches!(e, rustls::Error::InconsistentKeys(rustls::InconsistentKeys::KeyMismatch));
+    other.then(|| Unloaded::OtherKey(format!("SSL_use_PrivateKey(\"{}\") failed (SSL: error:05800074:x509 certificate routines::key values mismatch)", shown(key))))
+}
+
 fn cached<T>((cert, key, passwords): (&Path, &Path, Option<&Passwords>), cache: Option<&CertCache>, check: &dyn Fn(Vec<CertificateDer<'static>>, Key) -> Result<T, rustls::Error>) -> Result<Result<T, rustls::Error>, String> {
     let fetch = |key: bool, path: &Path, invalidate: bool, create: &dyn Fn() -> Result<(Object, bool), String>| match cache.filter(|_| data(path).is_none()) { Some(c) => c.fetch(key, path, invalidate, create), None => create().map(|o| o.0) };
     let mut invalidate = false;
@@ -1034,15 +1047,15 @@ impl ServerTls {
         config
     }
 
-    pub fn with_files(&self, files: &[(PathBuf, PathBuf)]) -> Option<Result<Arc<ServerConfig>, String>> {
+    pub fn with_files(&self, files: &[(PathBuf, PathBuf)]) -> Option<Result<Arc<ServerConfig>, Unloaded>> {
         let n = self.named.as_ref()?;
         if self.no_version { return Some(Ok(self.config.clone())) }
         let mut keys = Vec::new();
         for (c, k) in files {
             match cached((c, k, n.passwords.as_deref()), n.cache.as_deref(), &certified) {
                 Ok(Ok(key)) => keys.push(key),
-                Ok(Err(_)) => return None,
-                Err(e) => return Some(Err(e)),
+                Ok(Err(e)) => return unfit(k, &e).map(Err),
+                Err(e) => return Some(Err(Unloaded::File(e))),
             }
         }
         let mut config = (*self.config).clone();
@@ -1054,13 +1067,13 @@ impl ServerTls {
         self.named.as_ref().filter(|_| !self.no_version)
     }
 
-    fn for_connection(&self, addrs: (SocketAddr, SocketAddr), name: &str) -> Option<Result<Arc<ServerConfig>, String>> {
+    fn for_connection(&self, addrs: (SocketAddr, SocketAddr), name: &str) -> Option<Result<Arc<ServerConfig>, Unloaded>> {
         self.named().map_or_else(|| Some(Ok(self.config.clone())), |n| n.load(&self.config, addrs, name))
     }
 }
 
 impl Named {
-    pub fn load(&self, base: &Arc<ServerConfig>, (peer, local): (SocketAddr, SocketAddr), name: &str) -> Option<Result<Arc<ServerConfig>, String>> {
+    pub fn load(&self, base: &Arc<ServerConfig>, (peer, local): (SocketAddr, SocketAddr), name: &str) -> Option<Result<Arc<ServerConfig>, Unloaded>> {
         let r = crate::vars::Request::connection(peer, local, Some(Arc::new(Session { server_name: name.to_string(), ..Session::default() })));
         let sent = crate::vars::Sent::default();
         let mut keys = Vec::new();
@@ -1068,8 +1081,8 @@ impl Named {
             let (cert, key) = (certificate_path(&self.prefix, &cert.render(&r, &sent)), key_path(&self.prefix, &key.render(&r, &sent)));
             match cached((&cert, &key, self.passwords.as_deref()), self.cache.as_deref(), &certified) {
                 Ok(Ok(k)) => keys.push(k),
-                Ok(Err(_)) => return None,
-                Err(e) => return Some(Err(e)),
+                Ok(Err(e)) => return unfit(&key, &e).map(Err),
+                Err(e) => return Some(Err(Unloaded::File(e))),
             }
         }
         let mut config = (**base).clone();
@@ -1660,7 +1673,12 @@ async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, (listen, client):
     let curves = hello.named_groups().unwrap_or_default().iter().map(|g| curve(u16::from(*g))).collect::<Vec<_>>().join(":");
     let mut for_connection = match tls.for_connection(addrs, &name)? {
         Ok(c) => (*c).clone(),
-        Err(e) => { crate::http::log_connection(&server.level.error_log, "error", &format!("{e} while SSL handshaking"), client, listen); return None }
+        Err(Unloaded::File(e)) => { crate::http::log_connection(&server.level.error_log, "error", &format!("{e} while SSL handshaking"), client, listen); return None }
+        Err(Unloaded::OtherKey(e)) => {
+            crate::http::log_connection(&server.level.error_log, "error", &format!("{e} while SSL handshaking"), client, listen);
+            not_shaken(server, CERT_CB_ERROR, client, listen);
+            return None
+        }
     };
     let h2 = crate::http::http2(config, listen, server).then_some(&b"h2"[..]);
     let was = Arc::new(Mutex::new(None));

@@ -1014,7 +1014,12 @@ async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: 
                         let value = |p: &[Piece]| crate::vars::text(&session.eval(p, &now));
                         match tls.with_files(&files.iter().map(|(c, k)| (crate::tls::certificate_path(prefix, &value(c)), crate::tls::key_path(prefix, &value(k)))).collect::<Vec<_>>())? {
                             Ok(config) => config,
-                            Err(e) => { session.error(&server.error_log, ERROR, &format!("{e} while SSL handshaking"), true); return None }
+                            Err(crate::tls::Unloaded::File(e)) => { session.error(&server.error_log, ERROR, &format!("{e} while SSL handshaking"), true); return None }
+                            Err(crate::tls::Unloaded::OtherKey(e)) => {
+                                session.error(logs.get(), ERROR, &format!("{e} while SSL handshaking"), true);
+                                failed(crate::tls::CERT_CB_ERROR);
+                                return None
+                            }
                         }
                     }
                     None => tls.config.clone(),
