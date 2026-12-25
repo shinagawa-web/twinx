@@ -435,8 +435,8 @@ pub async fn read_into<S: AsyncRead + Unpin>(s: &mut S, buf: &mut Vec<u8>, time:
     until(|| time.and_then(|t| Instant::now().checked_add(t)), lend(s, buf, usize::MAX)).await.and_then(Result::ok).unwrap_or(0)
 }
 
-pub async fn read_until<S: AsyncRead + Unpin>(s: &mut S, buf: &mut Vec<u8>, max: usize, timer: &mut Timer, deadline: impl Fn() -> Option<Instant>) -> usize {
-    reset_until(timer, deadline, lend(s, buf, max.max(1))).await.and_then(Result::ok).unwrap_or(0)
+pub async fn read_until<S: AsyncRead + Unpin>(s: &mut S, buf: &mut Vec<u8>, max: usize, timer: &mut Timer, deadline: impl Fn() -> Option<Instant>) -> std::io::Result<usize> {
+    reset_until(timer, deadline, lend(s, buf, max.max(1))).await.unwrap_or_else(|| Err(std::io::ErrorKind::TimedOut.into()))
 }
 
 pub fn read_ready<S: AsyncRead + Unpin>(s: &mut S, buf: &mut Vec<u8>, max: usize) -> usize {
@@ -640,6 +640,10 @@ mod tests {
     use tokio::io::AsyncReadExt;
 
     fn asked(asked: Asked) -> Stream { answer(1, asked, false).1 }
+
+    async fn read_until<S: AsyncRead + Unpin>(s: &mut S, buf: &mut Vec<u8>, max: usize, timer: &mut Timer, deadline: impl Fn() -> Option<Instant>) -> usize {
+        super::read_until(s, buf, max, timer, deadline).await.unwrap_or(0)
+    }
 
     #[test]
     fn an_answer_is_held_up_to_its_most_and_ends_with_either_side() {
