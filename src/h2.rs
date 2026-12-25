@@ -407,14 +407,16 @@ impl Table {
             let start = d.fields.ends.last().map_or(0, |e| e.1);
             let (add, name, whole) = if let Some((add, name)) = d.open { (add, name, false) } else {
                 let (bits, add) = match block[d.at] { 0x80.. => (7, false), 0x40.. => (6, true), 0x20.. => (5, false), _ => (4, false) };
-                let index = integer(block, &mut d.at, bits, length)?;
+                let mut at = d.at;
+                let index = integer(block, &mut at, bits, length)?;
                 if bits == 5 {
                     if index > self.limit { return Err(COMPRESSION_ERROR) }
-                    (self.size, _) = (index, self.evict(index));
+                    (self.size, _, d.at) = (index, self.evict(index), at);
                     continue;
                 }
                 let named = index != 0 || bits == 7;
                 let (known, value) = if named { self.field(index).ok_or(COMPRESSION_ERROR)? } else { Default::default() };
+                d.at = at;
                 d.fields.bytes.extend_from_slice(known);
                 let name = named.then_some(d.fields.bytes.len());
                 if bits == 7 { d.fields.bytes.extend_from_slice(value); }
@@ -952,7 +954,7 @@ impl Connection {
         if p.is_empty() && !last { return Ok(()) }
         block.extend_from_slice(p);
         let mut done = self.table.resume(block, if last { block.len() } else { usize::MAX }, size, decoder);
-        if done == Err(COMPRESSION_ERROR) { done = self.table.resume(block, block.len(), size, decoder); }
+        if !last && done == Err(COMPRESSION_ERROR) { done = self.table.resume(block, block.len(), size, decoder); }
         squeeze(block, self.table.limit, decoder);
         if !last && matches!(done, Ok(()) | Err(AGAIN)) { return Ok(()) }
         self.headers_done(done)
@@ -4580,8 +4582,13 @@ mod tests {
     #[test]
     fn a_block_cut_anywhere_reads_as_a_whole_one() {
         let start = [&[0x82, 0x86, 0x84, 0x3f, 0xe1, 0x1f, 0x20, 0x21, 0x3f, 0xe1, 0x1f, 0x41, 0x8c][..], &[0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff]].concat();
-        let ends: [&[u8]; 9] = [&[0x40, 0x01, b'x', 0x01, b'y', 0xbe], &[0x20, 0x3f, 0xe1, 0x1f], &[0x00, 0x00, 0x00], &[0x00, 0x01, b'x', 0x81, 0x00], &[0x3f, 0xe2, 0x1f], &[0x00, 0x01, b'X', 0x01, b'y', 0x20, 0x20, 0x00, 0x00], &[0xff, 0xff, 0xff, 0xff, 0xff], &[0x00, 0x01, b'x', 0x05, b'y'], &[0x00, 0x7f, 0xff, 0x7f]];
-        for end in ends {
+        let ends: [(&[u8], Result<(), u32>); 10] = [
+            (&[0x40, 0x01, b'x', 0x01, b'y', 0xbe], Ok(())), (&[0x20, 0x3f, 0xe1, 0x1f], Ok(())), (&[0x00, 0x00, 0x00], Err(PROTOCOL_ERROR)),
+            (&[0x00, 0x01, b'x', 0x81, 0x00], Err(COMPRESSION_ERROR)), (&[0x3f, 0xe2, 0x1f], Err(COMPRESSION_ERROR)), (&[0xc5, 0x82], Err(COMPRESSION_ERROR)),
+            (&[0x00, 0x01, b'X', 0x01, b'y', 0x20, 0x20, 0x00, 0x00], Err(PROTOCOL_ERROR)), (&[0xff, 0xff, 0xff, 0xff, 0xff], Err(COMPRESSION_ERROR)),
+            (&[0x00, 0x01, b'x', 0x05, b'y'], Err(FRAME_SIZE_ERROR)), (&[0x00, 0x7f, 0xff, 0x7f], Err(ENHANCE_YOUR_CALM)),
+        ];
+        for (end, answer) in ends {
             let block = [&start[..], end].concat();
             let read = |cuts: &[usize]| {
                 let (mut c, mut from, mut kind, mut done) = (connection(), 0, HEADERS, Ok(()));
@@ -4594,6 +4601,7 @@ mod tests {
                 (done, s, c.table.entries, c.table.size, c.table.used)
             };
             let whole = read(&[]);
+            assert_eq!(whole.0, answer, "{end:x?}");
             for a in 1..block.len() {
                 for b in a..block.len() {
                     let cut = read(&[a, b]);
