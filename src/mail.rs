@@ -979,8 +979,17 @@ async fn pop3_login(of: Context<'_>, addr: SocketAddr, passwd: &[u8]) -> Result<
 async fn pop3(server: &Server, mut io: Io, salt: &str, client: &Client) -> Result<(), Closed> {
     const INVALID: &[u8] = b"-ERR invalid command\r\n";
     let (mut attempt, mut errors, mut user) = (0, 0, None);
+    io.cr_ends = true;
     loop {
-        let line = io.line().await?;
+        let line = match io.line().await {
+            Err(Closed::Invalid) => {
+                user = None;
+                io.send(INVALID).await?;
+                if too_many(server, &mut errors) { io.close().await; return Ok(()) }
+                continue
+            }
+            line => line?,
+        };
         let words: Vec<Vec<u8>> = line.split(|&b| b == b' ').filter(|w| !w.is_empty()).map(<[u8]>::to_vec).collect();
         let command = words.first().map(|c| String::from_utf8_lossy(c).to_ascii_uppercase()).unwrap_or_default();
         let args = words.get(1..).unwrap_or_default();
@@ -990,7 +999,11 @@ async fn pop3(server: &Server, mut io: Io, salt: &str, client: &Client) -> Resul
             "PASS" if args.len() == 1 && !only && user.is_some() => user.take().map(|login| Credentials { login, passwd: args[0].clone(), method: "plain" }),
             "APOP" if args.len() == 2 && !only && server.auth & APOP != 0 => Some(Credentials { login: args[0].clone(), passwd: args[1].clone(), method: "apop" }),
             "AUTH" if args.is_empty() && !only => { io.send(&server.replies.methods).await?; continue }
-            "AUTH" if !only => authenticate(server, &mut io, args, salt, "+ ").await?,
+            "AUTH" if !only => match authenticate(server, &mut io, args, salt, "+ ").await {
+                Err(Closed::Invalid) if !too_many(server, &mut errors) => None,
+                Err(Closed::Invalid) => { io.send(INVALID).await?; io.close().await; return Ok(()) }
+                credentials => credentials?,
+            },
             "USER" | "PASS" | "APOP" | "AUTH" => None,
             _ => {
                 let (reply, next) = Session { server, tls: io.ssl.is_some() }.command(&line);
