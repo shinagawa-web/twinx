@@ -23,7 +23,7 @@ pub enum Stream {
 }
 
 #[derive(Debug)]
-pub enum Pipe { Duplex(tokio::io::DuplexStream), Answer(Box<Answer>) }
+pub enum Pipe { Duplex(tokio::io::DuplexStream, Option<tokio::sync::oneshot::Sender<()>>), Answer(Box<Answer>) }
 
 #[derive(Debug)]
 pub struct Answer { to: Held, handing: Option<Handing>, asked: Asked }
@@ -231,13 +231,13 @@ impl Bell {
 pub struct Handing { pub head: Option<(crate::h2::Answered, usize)> }
 
 impl From<tokio::io::DuplexStream> for Pipe {
-    fn from(end: tokio::io::DuplexStream) -> Pipe { Pipe::Duplex(end) }
+    fn from(end: tokio::io::DuplexStream) -> Pipe { Pipe::Duplex(end, None) }
 }
 
 impl AsyncRead for Pipe {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context, buf: &mut ReadBuf) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
-            Pipe::Duplex(end) => Pin::new(end).poll_read(cx, buf),
+            Pipe::Duplex(end, _) => Pin::new(end).poll_read(cx, buf),
             Pipe::Answer(answer) => match &mut answer.asked { Asked::Nothing => Poll::Ready(Ok(())), Asked::Parts(parts) => parts.poll_read(cx, buf) },
         }
     }
@@ -249,7 +249,7 @@ impl AsyncWrite for Pipe {
     }
 
     fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context, bufs: &[IoSlice]) -> Poll<std::io::Result<usize>> {
-        match self.get_mut() { Pipe::Duplex(end) => Pin::new(end).poll_write_vectored(cx, bufs), Pipe::Answer(answer) => answer.poll_write(cx, bufs) }
+        match self.get_mut() { Pipe::Duplex(end, _) => Pin::new(end).poll_write_vectored(cx, bufs), Pipe::Answer(answer) => answer.poll_write(cx, bufs) }
     }
 
     fn is_write_vectored(&self) -> bool { true }
@@ -257,7 +257,7 @@ impl AsyncWrite for Pipe {
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context) -> Poll<std::io::Result<()>> { Poll::Ready(Ok(())) }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context) -> Poll<std::io::Result<()>> {
-        match self.get_mut() { Pipe::Duplex(end) => Pin::new(end).poll_shutdown(cx), Pipe::Answer(answer) => { answer.to.end(); Poll::Ready(Ok(())) } }
+        match self.get_mut() { Pipe::Duplex(end, _) => Pin::new(end).poll_shutdown(cx), Pipe::Answer(answer) => { answer.to.end(); Poll::Ready(Ok(())) } }
     }
 }
 
@@ -572,7 +572,7 @@ pub async fn closed(tcp: &TcpStream) {
 pub async fn gone(client: &Stream) {
     match client {
         Stream::Pipe(Pipe::Answer(answer)) => answer.to.gone().await,
-        Stream::Pipe(Pipe::Duplex(_)) => std::future::pending().await,
+        Stream::Pipe(Pipe::Duplex(..)) => std::future::pending().await,
         _ => if let Some(tcp) = client.tcp() { closed(tcp).await },
     }
 }

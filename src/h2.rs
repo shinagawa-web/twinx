@@ -1306,13 +1306,19 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
 pub enum End { Whole, #[default] Closed, Failed }
 
 #[derive(Debug, Default)]
-pub struct Ending { pub asked: Option<Arc<AskedUp>>, pub hand: bool, pub answered: Option<AnsweredUp>, pub end: End, pub why: String, pub trailers: Vec<(String, String)>, pub bodiless: bool, pub unreadable: bool, ended: Option<Arc<tokio::sync::Notify>>, conn: Option<Conn>, home: Option<Home>, pub sent: Option<std::time::Instant>, pub moved: Option<std::time::Instant>, pub heard: Option<std::time::Instant> }
+pub struct Ending { pub asked: Option<Arc<AskedUp>>, pub hand: bool, pub answered: Option<AnsweredUp>, pub end: End, pub why: String, pub trailers: Vec<(String, String)>, pub bodiless: bool, pub unreadable: bool, ended: Option<Arc<tokio::sync::Notify>>, conn: Option<Conn>, home: Option<Home>, left: Option<tokio::sync::oneshot::Receiver<()>>, pub stuck: Arc<tokio::sync::Notify>, pub sent: Option<std::time::Instant>, pub moved: Option<std::time::Instant>, pub heard: Option<std::time::Instant> }
 
 impl Ending {
     pub fn ended(&mut self) -> Arc<tokio::sync::Notify> {
         let ended = self.ended.get_or_insert_default().clone();
         if self.end != End::Closed { ended.notify_one(); }
         ended
+    }
+
+    pub fn passes_on(&mut self) -> tokio::sync::oneshot::Sender<()> {
+        let (asking, left) = tokio::sync::oneshot::channel();
+        self.left = Some(left);
+        asking
     }
 }
 
@@ -1346,7 +1352,7 @@ pub type Slot = Arc<std::sync::Mutex<Ending>>;
 
 pub async fn upstream(mut conn: Conn, mut pipe: tokio::io::DuplexStream, scheme: &str, head_size: usize, slot: Slot, framing: Framing) {
     let (kept, mut buf) = (conn.h2.take(), Vec::new());
-    let asked = slot.lock().unwrap().asked.clone();
+    let (asked, mut left) = { let mut ending = slot.lock().unwrap(); (ending.asked.clone(), ending.left.take()) };
     let (head_method, text);
     let block = match &asked {
         Some(asked) => {
@@ -1364,18 +1370,21 @@ pub async fn upstream(mut conn: Conn, mut pipe: tokio::io::DuplexStream, scheme:
     let (up, mut deaf, mut rest) = (&mut conn.stream, false, None);
     loop {
         talk.frames(false);
+        let mut full = left.as_mut().filter(|_| !talk.pending.is_empty());
         let (frames, had) = (std::mem::take(&mut talk.out), talk.buf.len());
         if !frames.is_empty() && !deaf {
             tokio::select! {
                 sent = within(rest.flatten(), up.write_all(&frames)) => { deaf = !matches!(sent, Some(Ok(()))); talk.moved(); }
-                () = unwanted(&mut pipe, &mut talk.buf), if rest.is_none() => return,
+                () = unwanted(&mut pipe, &mut talk.buf), if rest.is_none() && full.is_none() => return,
+                () = gone(&mut full), if full.is_some() => return,
             }
             if talk.buf.len() > had { continue }
         }
         talk.sent();
         talk.got.reserve(4096);
         tokio::select! {
-            n = pipe.read_buf(&mut talk.buf), if rest.is_none() => if n.unwrap_or(0) == 0 {
+            () = gone(&mut full), if full.is_some() => return,
+            n = pipe.read_buf(&mut talk.buf), if rest.is_none() && full.is_none() => if n.unwrap_or(0) == 0 {
                 rest = talk.slot.lock().unwrap().home.as_ref().map(|h| h.3);
                 if rest.is_none() || !talk.keep || !talk.ended { return }
             },
@@ -1386,7 +1395,17 @@ pub async fn upstream(mut conn: Conn, mut pipe: tokio::io::DuplexStream, scheme:
         }
         let mut to_pipe = Vec::new();
         let came = talk.read(&mut to_pipe);
-        if pipe.write_all(&to_pipe).await.is_err() || came == Heard::Failed { return }
+        let answered = {
+            let mut answering = std::pin::pin!(pipe.write_all(&to_pipe));
+            match at_once(answering.as_mut()).await {
+                Some(answered) => answered,
+                None => {
+                    if left.is_some() && !talk.pending.is_empty() { talk.slot.lock().unwrap().stuck.notify_one(); }
+                    answering.await
+                }
+            }
+        };
+        if answered.is_err() || came == Heard::Failed { return }
         if came == Heard::Whole {
             let Some(session) = talk.over(deaf) else { return };
             let mut sent = async || talk.out.is_empty() || at_once(async { up.write_all(&talk.out).await.is_ok() && up.flush().await.is_ok() }).await == Some(true);
@@ -1848,6 +1867,10 @@ fn unpadded(kind: u8, flags: u8, p: &[u8]) -> Option<&[u8]> {
     let skip = usize::from(padded) + if kind == HEADERS && flags & PRIORITY_FLAG != 0 { 5 } else { 0 };
     let padding = if padded { usize::from(*p.first()?) } else { 0 };
     p.get(skip..p.len().checked_sub(padding)?)
+}
+
+async fn gone(asking: &mut Option<&mut tokio::sync::oneshot::Receiver<()>>) {
+    if let Some(asking) = asking { let _ = asking.await; }
 }
 
 async fn unwanted(pipe: &mut tokio::io::DuplexStream, buf: &mut Vec<u8>) {
