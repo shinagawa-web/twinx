@@ -140,6 +140,7 @@ pub struct Buffers {
     lent: Vec<usize>,
     came: Came,
     pub late: bool,
+    window: Option<(usize, usize)>,
 }
 
 impl Buffers {
@@ -147,9 +148,22 @@ impl Buffers {
         let s = sizes.unwrap_or(Sizes { first: 0, count: 0, size: 0, busy: 0 });
         let came = if body.need() == Some(0) { Came::Whole { followed: false } } else { Came::More };
         let need = if any { Some(1) } else { body.need() };
-        let mut buffers = Buffers { body, data, ready: 0, any, sizes, free: VecDeque::from([s.first]), room: s.first.saturating_sub(head), held: 0, more: s.count, need, full: VecDeque::new(), lent: Vec::new(), came, late: false };
+        let mut buffers = Buffers { body, data, ready: 0, any, sizes, free: VecDeque::from([s.first]), room: s.first.saturating_sub(head), held: 0, more: s.count, need, full: VecDeque::new(), lent: Vec::new(), came, late: false, window: None };
         if sizes.is_some() && buffers.room == 0 { buffers.pass(); }
         buffers
+    }
+
+    pub fn only(&mut self, skip: usize, most: usize) {
+        self.window = Some((skip, most));
+    }
+
+    fn cut_from(&mut self, at: usize) {
+        let Some((skip, most)) = &mut self.window else { return };
+        let skipped = (*skip).min(self.data.len() - at);
+        self.data.drain(at..at + skipped);
+        let passed = (*most).min(self.data.len() - at);
+        self.data.truncate(at + passed);
+        (*skip, *most) = (*skip - skipped, *most - passed);
     }
 
     pub fn came(&self) -> Came {
@@ -189,7 +203,9 @@ impl Buffers {
                 self.room = s.size.max(1);
             }
             let (part, rest) = piece.split_at(if self.sizes.is_some() { self.room.min(piece.len()) } else { piece.len() });
+            let at = self.data.len();
             let came = self.body.take(part, &mut self.data);
+            self.cut_from(at);
             piece = rest;
             self.held += part.len();
             self.room = self.room.saturating_sub(part.len());

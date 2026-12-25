@@ -1757,7 +1757,7 @@ struct Cut { length: Option<usize>, malformed: bool, failed: Option<String> }
 struct Raw { came: Arc<std::sync::atomic::AtomicU64>, before: u64, start: Instant }
 
 #[derive(Debug)]
-struct Rest { conn: Option<Conn>, answer: Vec<u8>, end: usize, length: Option<usize>, chunked: bool, rate: u64, started: Instant, wait: Option<Duration>, keep: bool, home: Option<(Arc<Upstream>, Addr, usize)>, held: Option<Held>, trailers: Option<Trailers>, slot: Option<crate::h2::Slot>, sizes: Result<Sizes, usize>, coder: Option<Box<Coder>>, to: Option<(&'static str, Addr, String)>, store: Option<Box<Store>>, raw: Option<Raw> }
+struct Rest { conn: Option<Conn>, answer: Vec<u8>, end: usize, length: Option<usize>, chunked: bool, rate: u64, started: Instant, wait: Option<Duration>, keep: bool, home: Option<(Arc<Upstream>, Addr, usize)>, held: Option<Held>, trailers: Option<Trailers>, slot: Option<crate::h2::Slot>, sizes: Result<Sizes, usize>, coder: Option<Box<Coder>>, part: Option<(usize, usize)>, to: Option<(&'static str, Addr, String)>, store: Option<Box<Store>>, raw: Option<Raw> }
 
 #[derive(Debug)]
 struct Store { file: Option<Box<StoreFile>>, zone: Option<Arc<crate::cache::Zone>>, keys: (String, String, [u8; 16]), head: (u16, Option<String>, Vec<(String, String)>), told: (Option<usize>, Option<String>, crate::vars::Lines), times: (i64, i64, i64), vary: (Vec<String>, Vec<(String, String)>), raw: Kept, lock: Option<crate::cache::Held>, refreshed: Option<crate::cache::Refreshed>, temp: Option<crate::cache::Temp>, filling: Option<Result<crate::cache::Filling, String>>, log: Logged }
@@ -1979,6 +1979,11 @@ impl Rest {
     }
 
     fn only(&mut self, start: usize, end: usize) {
+        if !matches!(self.conn, Some(Conn { stream: Stream::Memcached(_), .. })) {
+            self.part = self.length.map(|whole| (start, whole));
+            self.length = Some(end - start);
+            return
+        }
         let here = self.answer.len() - self.end;
         let (from, to) = (start.min(here), end.min(here));
         self.answer.truncate(self.end + to);
@@ -1987,8 +1992,12 @@ impl Rest {
         if let Some(Conn { stream: Stream::Memcached(value), .. }) = &mut self.conn { value.only(start - from, end - start - (to - from)); }
     }
 
+    fn whole(&self) -> Option<usize> {
+        self.part.map(|(_, whole)| whole).or(self.length)
+    }
+
     fn framed(&self) -> Option<usize> {
-        self.length.filter(|_| self.slot.is_none() && !matches!(self.conn, Some(Conn { stream: Stream::Memcached(_), .. })))
+        self.whole().filter(|_| self.slot.is_none() && !matches!(self.conn, Some(Conn { stream: Stream::Memcached(_), .. })))
     }
 
     fn whole_store(&mut self) -> Option<Box<Store>> {
@@ -2004,7 +2013,7 @@ impl Rest {
     fn all_here(&self) -> bool {
         let here = !self.chunked && self.length.is_some_and(|n| n > 0 && self.answer.len() - self.end == n);
         let ended = || self.slot.as_ref().map_or_else(|| self.conn.as_ref().is_some_and(|c| c.stream.tcp().is_some()), |slot| slot.lock().unwrap().end == crate::h2::End::Whole);
-        here && self.coder.is_none() && self.store.is_none() && self.trailers.is_none() && ended()
+        here && self.part.is_none() && self.coder.is_none() && self.store.is_none() && self.trailers.is_none() && ended()
     }
 
     fn give_back(mut self, ended: bool, whole: bool) {
@@ -2810,8 +2819,7 @@ async fn fastcgi_answer(f: &Proxy, level: &Level, r: &Request, prefix: &str, cli
     resp.headers.retain(|h| !fastcgi_hidden(level, &h.0));
     if fastcgi_hidden(level, "content-type") && !resp.generated { resp.ctype = None; }
     if level.fastcgi_force_ranges && !resp.ranges {
-        if resp.status == 200 && header(r, "range").is_some() { Box::pin(finish(&mut resp, (level, r))).await; }
-        allow_ranges(&mut resp, true, true);
+        Box::pin(force_ranges(&mut resp, (level, r))).await;
     }
     resp
 }
@@ -3617,7 +3625,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
             }
             Ok(store) => store.map(Box::new),
         };
-        let rest = Rest { conn: Some(Conn::new(Stream::Fastcgi(stdout), Instant::now())), answer: out, end: at, length, chunked: false, rate: if buffered { rate } else { 0 }, started: crate::clock::tick_instant(), wait: None, keep: false, home: None, held: None, trailers: None, slot: None, sizes, coder: None, to: Some(("fastcgi", addr, String::new())), store, raw: Some(raw) };
+        let rest = Rest { conn: Some(Conn::new(Stream::Fastcgi(stdout), Instant::now())), answer: out, end: at, length, chunked: false, rate: if buffered { rate } else { 0 }, started: crate::clock::tick_instant(), wait: None, keep: false, home: None, held: None, trailers: None, slot: None, sizes, coder: None, part: None, to: Some(("fastcgi", addr, String::new())), store, raw: Some(raw) };
         return seen.on(Response { status, ctype: ctype.map(Into::into), headers: fastcgi_fields(&headers), upstream: headers, rest: Some(Box::new(rest)), told, unbuffered: !buffered, fastcgi: true, ..Response::default() });
     }
     let mut body = out.split_off(at);
@@ -3776,7 +3784,7 @@ async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
                     });
                     let tail = buf.split_off(end.min(buf.len()));
                     let value = crate::memcached::Value::new(s, (end - buf.len(), tail), read_timeout, (up.clone(), addr.clone(), tag), log, raw.came.clone());
-                    let rest = Rest { conn: Some(Conn::new(Stream::Memcached(value), Instant::now())), answer: buf, end: at, length: Some(length), chunked: false, rate: 0, started: seen.start, wait: None, keep: false, home: None, held: Some(held), trailers: None, slot: None, sizes: Err(level.memcached_buffer_size), coder: None, to: Some(("memcached", addr, String::new())), store: None, raw: Some(raw) };
+                    let rest = Rest { conn: Some(Conn::new(Stream::Memcached(value), Instant::now())), answer: buf, end: at, length: Some(length), chunked: false, rate: 0, started: seen.start, wait: None, keep: false, home: None, held: Some(held), trailers: None, slot: None, sizes: Err(level.memcached_buffer_size), coder: None, part: None, to: Some(("memcached", addr, String::new())), store: None, raw: Some(raw) };
                     return seen.on(Response { status: 200, ctype, headers, ranges: true, single_range: true, rest: Some(Box::new(rest)), unbuffered: true, ..Response::default() });
                 }
                 let body = buf[at..end].to_vec();
@@ -4628,8 +4636,9 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
     let (level, time) = (of.0, send_timeout(of.0));
     let (mut size, mut tail, mut lent, mut ending) = (Vec::new(), Vec::new(), Vec::new(), Some(ending));
     let body = Body::new(from.framed().map(|n| n as u64), from.chunked).keep_trailers(level.proxy_pass_trailers);
-    let whole_at = from.length.filter(|_| from.slot.is_some());
+    let whole_at = from.whole().filter(|_| from.slot.is_some());
     let mut buffers = Buffers::new(body, from.slot.is_some(), from.sizes.ok(), from.end, body_buffer());
+    if let Some(((start, _), length)) = from.part.zip(from.length) { buffers.only(start, length); }
     let (mut coder, unbuffered, rate) = (from.coder.take(), from.sizes.is_err(), from.rate);
     let came = from.answer.len() > from.end;
     let alone = unbuffered && !came;
@@ -6117,8 +6126,7 @@ async fn kept_answer(mut resp: Response, (level, r, prefix): (&Level, &Request, 
     }
     if r.shared.updater { finish_discarding(&mut resp, (level, r)).await; }
     if level.proxy_force_ranges && !resp.ranges {
-        if resp.status == 200 && header(r, "range").is_some() { finish(&mut resp, (level, r)).await; }
-        allow_ranges(&mut resp, true, true);
+        force_ranges(&mut resp, (level, r)).await;
     }
     resp
 }
@@ -6163,6 +6171,13 @@ fn field((name, value): (String, String)) -> Field { (name.into(), value.into())
 
 fn has_header(resp: &Response, name: &str) -> bool {
     resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case(name))
+}
+
+async fn force_ranges(resp: &mut Response, at: (&Level, &Request)) {
+    let known = resp.rest.as_ref().is_none_or(|rest| rest.length.is_some());
+    let passes = |resp: &Response| resp.rest.as_ref().is_some_and(|rest| rest.store.is_none()) && (!known || matches!(ranges_asked(at.1, resp), Some((_, Ok(Some(ranges)))) if ranges.len() == 1));
+    if resp.status == 200 && header(at.1, "range").is_some() && !passes(resp) { finish(resp, at).await; }
+    allow_ranges(resp, true, known);
 }
 
 fn allow_ranges(resp: &mut Response, single: bool, known: bool) {
@@ -6546,7 +6561,7 @@ fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std::fs::
             };
             let Some(end) = end else {
                 time[1] = Some(crate::clock::since(start).as_millis());
-                let rest = Rest { conn: Some(conn), answer, end: 0, length: None, chunked: false, rate: 0, started: start, wait, keep: false, home: None, held: None, trailers: None, slot: None, sizes: Err(level.proxy_buffer_size), coder: None, to: None, store: None, raw: None };
+                let rest = Rest { conn: Some(conn), answer, end: 0, length: None, chunked: false, rate: 0, started: start, wait, keep: false, home: None, held: None, trailers: None, slot: None, sizes: Err(level.proxy_buffer_size), coder: None, part: None, to: None, store: None, raw: None };
                 return Ok((Response { status: 200, proxied: true, http09: true, unbuffered: true, rest: Some(Box::new(rest)), ..Response::default() }, None));
             };
             if let Some(given) = conn.slot.as_ref().and_then(|slot| slot.lock().unwrap().answered.take()) { break (Cow::Borrowed("HTTP/1.1"), Some(given.fields), end, (given.status, status_code(&answer))) }
@@ -6618,7 +6633,7 @@ fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std::fs::
         let (first, (count, size)) = (level.proxy_buffer_size, level.proxy_buffers);
         let sizes = if buffering { Ok(Sizes { first, count, size, busy: level.proxy_busy_buffers_size.unwrap_or(2 * first.max(size)) }) } else { Err(first) };
         let rate = if buffering { rate(&resp) } else { 0 };
-        Ok((Response { rest: Some(Box::new(Rest { conn: Some(conn), answer, end, length, chunked, rate, started: start, wait, keep, home: None, held: None, trailers: None, slot: None, sizes, coder: None, to: None, store: None, raw: None })), unbuffered: !buffering, ..resp }, None))
+        Ok((Response { rest: Some(Box::new(Rest { conn: Some(conn), answer, end, length, chunked, rate, started: start, wait, keep, home: None, held: None, trailers: None, slot: None, sizes, coder: None, part: None, to: None, store: None, raw: None })), unbuffered: !buffering, ..resp }, None))
     }
 }
 
@@ -7314,7 +7329,7 @@ pub(crate) mod tests {
                 mine
             });
             let store = Store::file(StoreFile { path: dir.join("f"), temp: (dir.join("temp"), vec![1]), access: 0o600, mtime: None });
-            let rest = Rest { conn: Some(Conn::new(Stream::Pipe(theirs.into()), Instant::now())), answer: b"HTTP/1.1 200 OK\r\n\r\nxxxx".to_vec(), end: 19, length: Some(total), chunked: false, rate: 0, started: Instant::now(), wait: None, keep: false, home: None, held: None, trailers: None, slot: None, sizes: Err(4096), coder: None, to: None, store: Some(Box::new(store)), raw: None };
+            let rest = Rest { conn: Some(Conn::new(Stream::Pipe(theirs.into()), Instant::now())), answer: b"HTTP/1.1 200 OK\r\n\r\nxxxx".to_vec(), end: 19, length: Some(total), chunked: false, rate: 0, started: Instant::now(), wait: None, keep: false, home: None, held: None, trailers: None, slot: None, sizes: Err(4096), coder: None, part: None, to: None, store: Some(Box::new(store)), raw: None };
             let mut resp = Response { rest: Some(Box::new(rest)), proxied: true, ..Response::default() };
             finish_discarding(&mut resp, (&Level::default(), &r)).await;
             drop(writer.await.unwrap());
@@ -13616,7 +13631,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             slot.lock().unwrap().end = end;
             let trailers = trailers.then(|| Trailers { slot: slot.clone(), hide: Vec::new(), pass: Vec::new(), to: Rc::default() });
             let conn = Conn::new(Stream::Pipe(tokio::io::duplex(1).0.into()), Instant::now());
-            let rest = Rest { conn: Some(conn), answer: b"head hello".to_vec(), end: 5, length: Some(length), chunked: false, rate: 0, started: Instant::now(), wait: None, keep: true, home: None, held: None, trailers, slot: Some(slot), sizes: Err(4096), coder: None, to: None, store: None, raw: None };
+            let rest = Rest { conn: Some(conn), answer: b"head hello".to_vec(), end: 5, length: Some(length), chunked: false, rate: 0, started: Instant::now(), wait: None, keep: true, home: None, held: None, trailers, slot: Some(slot), sizes: Err(4096), coder: None, part: None, to: None, store: None, raw: None };
             assert_eq!(rest.all_here(), here, "{end:?} {length}");
         }
     }
@@ -13629,7 +13644,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
                 let (mut to, mut client) = pair().await;
                 let mut filled = 0;
                 while let Ok(n) = to.tcp().unwrap().try_write(&[b'-'; 65536]) { filled += n; }
-                let rest = Rest { conn: Some(Conn::new(pair().await.0, Instant::now())), answer: b"HTTP/1.1 200 OK\r\n\r\nhello".to_vec(), end: 19, length: Some(5), chunked: false, rate: 0, started: Instant::now(), wait: None, keep: false, home: None, held: None, trailers: None, slot: None, sizes: Err(4096), coder: None, to: None, store: None, raw: None };
+                let rest = Rest { conn: Some(Conn::new(pair().await.0, Instant::now())), answer: b"HTTP/1.1 200 OK\r\n\r\nhello".to_vec(), end: 19, length: Some(5), chunked: false, rate: 0, started: Instant::now(), wait: None, keep: false, home: None, held: None, trailers: None, slot: None, sizes: Err(4096), coder: None, part: None, to: None, store: None, raw: None };
                 assert!(rest.all_here());
                 let mut resp = Response { status: 200, upstream_bytes: Some(vec![[0; 3]]), ..Response::default() };
                 let passing = pass_whole(&mut to, Box::new(rest), &mut resp, b"head ", Pace::new(0, 0, 0), &level);
