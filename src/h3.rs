@@ -992,7 +992,6 @@ async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAd
             Some(Ok((HEADERS, block))) => break (block, false, false),
             Some(Err(Broken::Large)) => break (Vec::new(), true, true),
             Some(Err(Broken::Invalid)) => break (Vec::new(), false, true),
-            Some(Ok((DATA, _))) => return conn.close(FRAME_UNEXPECTED.into(), b""),
             Some(Ok(_)) => {}
             Some(Err(Broken::Reset)) => {
                 let _ = send.reset(NO_ERROR.into());
@@ -1462,7 +1461,7 @@ impl Frames {
         }
         let mut at = 0;
         let kind = read_varint(&self.buf, &mut at)?;
-        if !self.whole && matches!(kind, PRIORITY..=CONTINUATION | MAX_PUSH_ID) { return Some(Err(Broken::Field(FRAME_UNEXPECTED))) }
+        if heads && kind == DATA || !self.whole && matches!(kind, PRIORITY..=CONTINUATION | MAX_PUSH_ID) { return Some(Err(Broken::Field(FRAME_UNEXPECTED))) }
         let len = read_varint(&self.buf, &mut at)?;
         if kind != HEADERS || !heads {
             self.buf.drain(..at);
