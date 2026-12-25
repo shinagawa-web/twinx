@@ -4005,11 +4005,11 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
 }
 
 fn fastcgi_entry((zone, (main, key)): (&Arc<crate::cache::Zone>, (&str, Option<&str>)), (level, r): (&Level, &Request), (status, ctype, headers): (u16, Option<&str>, &crate::vars::Lines), length: Option<usize>) -> Result<Option<Store>, String> {
+    let key = key.map_or_else(|| { let (key, looked) = zone.resolved(main, &r.headers); zone.used(&looked); key }, Cow::Borrowed).into_owned();
     let now = crate::clock::seconds();
     let valid = crate::cache::said(headers, &level.fastcgi_ignore_headers, now).and_then(|(until, updating)| until.or_else(|| crate::cache::validity(&level.fastcgi_cache_valid, status).map(|t| now.saturating_add(t.as_secs() as i64))).map(|u| (u, updating)));
     let vary = if level.fastcgi_ignore_headers.iter().any(|i| i == "vary") { Some(Vec::new()) } else { crate::cache::vary(headers) };
     let Some(((until, updating), vary)) = valid.zip(vary) else { return Ok(None) };
-    let key = key.map_or_else(|| { let (key, looked) = zone.resolved(main, &r.headers); zone.used(&looked); key }, Cow::Borrowed).into_owned();
     let md5 = crate::cache::digest(&key);
     let temp = if zone.use_temp { zone.temp_open((level.fastcgi_temp_path.as_path(), level.fastcgi_temp_levels.as_slice())) } else { zone.temp_beside(crate::cache::At(main, &key, Some(md5)), (&vary, &r.headers)) }?;
     let fields = fastcgi_fields(headers).iter().map(|h| (h.0.to_string(), h.1.to_string())).collect();
@@ -6303,7 +6303,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         return hit(e);
     }
     noted(if bypass { "BYPASS" } else if stale.is_some() { "EXPIRED" } else { "MISS" });
-    let (mut uses, mut md5) = (cache.filter(|_| !bypass).map_or(0, |z| z.used(&looked)), looked.md5);
+    let (uses, mut md5) = (cache.filter(|_| !bypass).map_or(0, |z| z.used(&looked)), looked.md5);
     let locked = match cache.filter(|_| level.proxy_cache_lock && !bypass && stale.is_none()) {
         Some(zone) => Some(Box::pin(zone.lock(&key, level.proxy_cache_lock_timeout, level.proxy_cache_lock_age)).await),
         None => None,
@@ -6610,19 +6610,20 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     if discarded && !r.shared.updater && !level.proxy_force_ranges { return resp }
     if let Some(zone) = cache.filter(|_| bypass && !no_cache) {
         let (name, looked) = zone.resolved(&main, &r.headers);
-        (key, uses, md5) = (name, zone.used(&looked), looked.md5);
+        zone.used(&looked);
+        (key, md5) = (name, looked.md5);
     }
     let keys = (key.into_owned(), main, md5);
-    Box::pin(kept_answer(resp, (level, r, prefix), cache.zip(kept), keys, (locked, uses, far, no_cache))).await
+    Box::pin(kept_answer(resp, (level, r, prefix), cache.zip(kept), keys, (locked, scarce, far, no_cache))).await
 }
 
 type Unmasked = (Option<String>, Vec<Field>);
 
-async fn kept_answer(mut resp: Response, (level, r, prefix): (&Level, &Request, &str), cache: Option<(&Arc<crate::cache::Zone>, Unmasked)>, (key, main, md5): (String, String, [u8; 16]), (locked, uses, far, no_cache): (Option<Option<crate::cache::Held>>, u64, bool, bool)) -> Response {
+async fn kept_answer(mut resp: Response, (level, r, prefix): (&Level, &Request, &str), cache: Option<(&Arc<crate::cache::Zone>, Unmasked)>, (key, main, md5): (String, String, [u8; 16]), (locked, scarce, far, no_cache): (Option<Option<crate::cache::Held>>, bool, bool, bool)) -> Response {
     let ignored = |name: &str| level.proxy_ignore_headers.iter().any(|i| i == name);
     let (cache, kept) = cache.unzip();
     let vary = if ignored("vary") { Some(Vec::new()) } else { crate::cache::vary(&resp.upstream) };
-    let cacheable = !matches!(locked, Some(None)) && uses >= level.proxy_cache_min_uses && !far && !no_cache && vary.is_some() && !resp.unbuffered;
+    let cacheable = !matches!(locked, Some(None)) && !scarce && !far && !no_cache && vary.is_some() && !resp.unbuffered;
     let now = crate::clock::seconds();
     let said = cache.filter(|_| cacheable).and_then(|_| crate::cache::said(&resp.upstream, &level.proxy_ignore_headers, now));
     let valid = said.and_then(|(until, updating)| until.or_else(|| crate::cache::validity(&level.proxy_cache_valid, resp.status).map(|t| now.saturating_add(t.as_secs() as i64))).map(|u| (u, updating)));
