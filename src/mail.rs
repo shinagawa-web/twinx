@@ -974,6 +974,11 @@ async fn pop3_login(of: Context<'_>, addr: SocketAddr, passwd: &[u8]) -> Result<
     Ok((up.io, reply))
 }
 
+fn pop3_argument(line: &[u8]) -> Option<Vec<u8>> {
+    let from = |line: &[u8], space: bool| line.iter().position(|&b| (b == b' ') == space).map(|i| line[i..].to_vec());
+    from(&from(&from(line, false)?, true)?, false)
+}
+
 async fn pop3(server: &Server, mut io: Io, salt: &str, client: &Client) -> Result<(), Closed> {
     const INVALID: &[u8] = b"-ERR invalid command\r\n";
     let (mut attempt, mut errors, mut user) = (0, 0, None);
@@ -990,7 +995,11 @@ async fn pop3(server: &Server, mut io: Io, salt: &str, client: &Client) -> Resul
         };
         let words: Vec<Vec<u8>> = line.split(|&b| b == b' ').filter(|w| !w.is_empty()).map(<[u8]>::to_vec).collect();
         let command = words.first().map(|c| String::from_utf8_lossy(c).to_ascii_uppercase()).unwrap_or_default();
-        let args = words.get(1..).unwrap_or_default();
+        let rest = pop3_argument(&line);
+        let args = match command.as_str() {
+            "USER" | "PASS" => rest.as_slice(),
+            _ => words.get(1..).unwrap_or_default(),
+        };
         let only = io.ssl.is_none() && server.starttls == Starttls::Only;
         let credentials = match command.as_str() {
             "USER" if args.len() == 1 && !only => { user = Some(args[0].clone()); io.send(b"+OK\r\n").await?; continue }
