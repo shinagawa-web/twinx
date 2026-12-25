@@ -87,8 +87,52 @@ pub fn tls_version(version: ProtocolVersion) -> Option<u16> {
     }
 }
 
-pub fn supported(version: ProtocolVersion, suite: CipherSuite) -> bool {
-    tls_version(version).is_some() && cipher(suite).is_some()
+#[derive(Debug, Default)]
+pub struct Answers(Vec<(ProtocolVersion, Cipher)>);
+
+static ANSWERS: std::sync::OnceLock<Answers> = std::sync::OnceLock::new();
+static NO_ANSWERS: Answers = Answers(Vec::new());
+
+impl Answers {
+    pub fn from(mut takes: impl FnMut(ProtocolVersion, Cipher) -> bool) -> Answers {
+        let ciphers = [Cipher::Aes128Gcm, Cipher::Aes256Gcm, Cipher::Chacha20Poly1305];
+        let all = [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3].into_iter().flat_map(|v| ciphers.map(|c| (v, c)));
+        Answers(all.filter(|(v, c)| takes(*v, *c)).collect())
+    }
+
+    pub fn supported(&self, version: ProtocolVersion, suite: CipherSuite) -> bool {
+        cipher(suite).is_some_and(|c| self.0.contains(&(version, c)))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+pub fn answers() -> &'static Answers {
+    ANSWERS.get().unwrap_or(&NO_ANSWERS)
+}
+
+pub fn ask() {
+    if ANSWERS.get().is_none() && let Ok(answers) = asked() {
+        let _ = ANSWERS.set(answers);
+    }
+}
+
+fn asked() -> io::Result<Answers> {
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let addr = listener.local_addr()?;
+    let pair = || -> io::Result<_> {
+        let near = std::net::TcpStream::connect(addr)?;
+        let far = listener.accept()?.0;
+        ulp(near.as_raw_fd())?;
+        Ok((near, far))
+    };
+    pair()?;
+    Ok(Answers::from(|version, cipher| {
+        let made_up = tls_version(version).and_then(|v| crypto_info(v, cipher, &vec![1; cipher.key_len()], &[1; NONCE_LEN], 0));
+        made_up.zip(pair().ok()).is_some_and(|(info, (near, _far))| set_crypto(near.as_raw_fd(), &info, &info).is_ok())
+    }))
 }
 
 pub fn crypto_info(version: u16, cipher: Cipher, key: &[u8], iv: &[u8], seq: u64) -> Option<Vec<u8>> {
@@ -724,10 +768,32 @@ mod tests {
             Some(Cipher::Chacha20Poly1305)
         );
         assert_eq!(cipher(CipherSuite::TLS_RSA_WITH_AES_128_CBC_SHA), None);
-        assert!(supported(ProtocolVersion::TLSv1_3, CipherSuite::TLS13_CHACHA20_POLY1305_SHA256));
-        assert!(!supported(ProtocolVersion::TLSv1_1, CipherSuite::TLS13_AES_128_GCM_SHA256));
         assert_eq!(tls_version(ProtocolVersion::TLSv1_2), Some(0x0303));
         assert_eq!(tls_version(ProtocolVersion::TLSv1_3), Some(0x0304));
+    }
+
+    #[test]
+    fn only_what_the_kernel_takes_is_supported() {
+        let mut asked = Vec::new();
+        let answers = Answers::from(|version, cipher| {
+            asked.push((version, cipher));
+            cipher != Cipher::Chacha20Poly1305 && (version, cipher) != (ProtocolVersion::TLSv1_2, Cipher::Aes256Gcm)
+        });
+        assert_eq!(asked.len(), 6);
+        assert!(!answers.is_empty() && Answers::from(|_, _| false).is_empty());
+        let (v12, v13) = (ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3);
+        for (version, suite, supported) in [
+            (v12, CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, true),
+            (v13, CipherSuite::TLS13_AES_128_GCM_SHA256, true),
+            (v12, CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384, false),
+            (v13, CipherSuite::TLS13_AES_256_GCM_SHA384, true),
+            (v12, CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256, false),
+            (v13, CipherSuite::TLS13_CHACHA20_POLY1305_SHA256, false),
+            (ProtocolVersion::TLSv1_1, CipherSuite::TLS13_AES_128_GCM_SHA256, false),
+            (v12, CipherSuite::TLS_RSA_WITH_AES_128_CBC_SHA, false),
+        ] {
+            assert_eq!(answers.supported(version, suite), supported, "{version:?} {suite:?}");
+        }
     }
 
     #[test]

@@ -953,7 +953,10 @@ pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Path>), named: Opt
     if sessions.tickets && !sessions.early_data { config.ticketer = Arc::new(Timed(keys, sessions.timeout, context)); }
     if sessions.early_data { config.max_early_data_size = 16384; }
     config.enable_secret_extraction = options.ktls;
-    if options.ktls { config.key_log = Arc::new(crate::ktls::TrafficLog); }
+    if options.ktls {
+        crate::ktls::ask();
+        config.key_log = Arc::new(crate::ktls::TrafficLog);
+    }
     Ok(ServerTls { config: Arc::new(config), trusted, crls: options.crl.as_deref().map(crls).transpose()?, depth: options.depth, named, ocsp: options.ocsp, ktls: options.ktls, warnings })
 }
 
@@ -1216,7 +1219,7 @@ fn kernel(stream: tokio_rustls::server::TlsStream<TcpStream>, on: bool, most: Op
     use std::os::fd::AsRawFd;
     let conn = stream.get_ref().1;
     let chosen = conn.protocol_version().filter(|_| on).zip(conn.negotiated_cipher_suite().map(|s| s.suite()));
-    let Some((version, _)) = chosen.filter(|(v, s)| crate::ktls::supported(*v, *s) && crate::ktls::ulp(stream.get_ref().0.as_raw_fd()).is_ok()) else {
+    let Some((version, _)) = chosen.filter(|(v, s)| crate::ktls::answers().supported(*v, *s) && crate::ktls::ulp(stream.get_ref().0.as_raw_fd()).is_ok()) else {
         return Some(Stream::Server(Box::new(stream), most))
     };
     let (tcp, mut conn) = stream.into_inner();
@@ -1823,6 +1826,7 @@ pub fn client_suites((reuse, sni, protocols): (bool, bool, [bool; 2]), commanded
         None => builder.with_no_client_auth(),
     };
     c.enable_sni = sni;
+    if commanded.ktls { crate::ktls::ask(); }
     c.enable_secret_extraction = commanded.ktls;
     if commanded.no_tickets { c.resumption = c.resumption.tls12_resumption(rustls::client::Tls12Resumption::SessionIdOnly); }
     if !reuse { c.resumption = rustls::client::Resumption::disabled(); }
@@ -1873,12 +1877,18 @@ pub async fn connect(tcp: TcpStream, (peer, name): (IpAddr, Option<&str>), timeo
     }
 }
 
-async fn connect_kernel(mut tcp: TcpStream, name: ServerName<'static>, config: Arc<ClientConfig>) -> std::io::Result<Stream> {
+async fn connect_kernel(tcp: TcpStream, name: ServerName<'static>, config: Arc<ClientConfig>) -> std::io::Result<Stream> {
     use std::os::fd::AsRawFd;
-    use rustls::unbuffered::{ConnectionState, EncodeError};
-    if crate::ktls::ulp(tcp.as_raw_fd()).is_err() {
+    let answers = crate::ktls::answers();
+    if answers.is_empty() || crate::ktls::ulp(tcp.as_raw_fd()).is_err() {
         return tokio_rustls::TlsConnector::from(config).connect(name, tcp).await.map(|s| Stream::Client(Box::new(s)))
     }
+    connect_answered(tcp, name, config, answers).await
+}
+
+async fn connect_answered(mut tcp: TcpStream, name: ServerName<'static>, config: Arc<ClientConfig>, answers: &crate::ktls::Answers) -> std::io::Result<Stream> {
+    use std::os::fd::AsRawFd;
+    use rustls::unbuffered::ConnectionState;
     let refused = |e: rustls::Error| std::io::Error::new(std::io::ErrorKind::ConnectionAborted, e.to_string());
     let mut conn = rustls::client::UnbufferedClientConnection::new(config, name).map_err(std::io::Error::other)?;
     let (mut incoming, mut outgoing, mut early) = (Vec::new(), Vec::new(), Vec::new());
@@ -1887,16 +1897,7 @@ async fn connect_kernel(mut tcp: TcpStream, name: ServerName<'static>, config: A
         let mut discard = status.discard;
         let (read, done) = match status.state.map_err(refused)? {
             ConnectionState::EncodeTlsData(mut state) => {
-                let start = outgoing.len();
-                outgoing.resize(start + 1024, 0);
-                let n = loop {
-                    match state.encode(&mut outgoing[start..]) {
-                        Ok(n) => break n,
-                        Err(EncodeError::InsufficientSize(e)) => outgoing.resize(start + e.required_size, 0),
-                        Err(e) => return Err(std::io::Error::other(e)),
-                    }
-                };
-                outgoing.truncate(start + n);
+                crate::unbuffered::encode(&mut state, &mut outgoing)?;
                 (false, false)
             }
             ConnectionState::TransmitTlsData(state) => {
@@ -1920,6 +1921,10 @@ async fn connect_kernel(mut tcp: TcpStream, name: ServerName<'static>, config: A
         incoming.drain(..discard);
         if done && incoming.is_empty() { break }
         if read { read_record(&mut tcp, &mut incoming).await?; }
+    }
+    let chosen = conn.protocol_version().zip(conn.negotiated_cipher_suite().map(|s| s.suite()));
+    if !chosen.is_some_and(|(v, s)| answers.supported(v, s)) {
+        return Ok(Stream::Unbuffered(Box::new(crate::unbuffered::Client::new(tcp, conn, early))))
     }
     let (secrets, kernel) = conn.dangerous_into_kernel_connection().map_err(std::io::Error::other)?;
     crate::ktls::start(tcp.as_raw_fd(), kernel.protocol_version(), &secrets)?;
@@ -3391,6 +3396,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
                     }
                     reused
                 });
+                crate::ktls::ask();
                 let store = Arc::new(Counted(rustls::client::ClientSessionMemoryCache::new(8), std::sync::atomic::AtomicUsize::new(0)));
                 let mut c = (*client((true, false, [true, true]), None, None).unwrap()).clone();
                 c.enable_secret_extraction = true;
@@ -3403,6 +3409,49 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
                 }
                 assert_eq!(accepted.await.unwrap(), [false, true], "{protocols}");
                 assert_eq!(store.1.load(std::sync::atomic::Ordering::Relaxed), takes, "{protocols}");
+            }
+        });
+    }
+
+    #[test]
+    fn an_upstream_cipher_that_the_kernel_refuses_uses_tls_in_user_space() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = dir();
+        crate::stream::block_on(async {
+            let answers = crate::ktls::Answers::from(|_, cipher| cipher != crate::ktls::Cipher::Chacha20Poly1305);
+            for (protocols, suite, in_kernel) in [("TLSv1.2", 0xcca9, false), ("TLSv1.3", 0x1303, false), ("TLSv1.2", 0xc02b, true), ("TLSv1.3", 0x1301, true)] {
+                let (l, addr) = listener().await;
+                let text = format!("events {{ }} http {{ server {{ listen {addr} ssl; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_protocols {protocols}; }} }}");
+                let config = Arc::new(crate::conf::build(&crate::config::parse(&text, Path::new("t"), &crate::disk::Disk).unwrap(), &dir).unwrap());
+                let accepted = crate::clock::spawn_local(async move { accept(l.accept().await.unwrap().0, &config, addr, (addr, 0), Duration::from_secs(5)).await.unwrap().0 });
+                let commanded = Commanded { suites: Some(vec![suite]), ktls: true, ..Commanded::default() };
+                let tls = client_suites((true, false, [true, true]), commanded, None, None).unwrap();
+                let connected = connect_answered(TcpStream::connect(addr).await.unwrap(), ServerName::from(addr.ip()), tls, &answers).await;
+                let mut server = accepted.await.unwrap();
+                if in_kernel {
+                    assert!(connected.is_err(), "{protocols}: keys were not given to a socket without the tls ULP");
+                    continue;
+                }
+                let mut client = connected.unwrap();
+                assert!(matches!(client, Stream::Unbuffered(_)), "{protocols}");
+                let sent = (0..300_000u32).map(|i| i as u8).collect::<Vec<_>>();
+                let (mut there, mut back) = (vec![0; sent.len()], vec![0; sent.len()]);
+                let echo = async {
+                    server.read_exact(&mut there).await.unwrap();
+                    assert!(crate::stream::write_all(&mut server, &there, None).await);
+                    server.shutdown().await.unwrap();
+                    server
+                };
+                let ask = async {
+                    assert!(crate::stream::write_all(&mut client, &sent, None).await);
+                    client.read_exact(&mut back).await.unwrap();
+                };
+                let (mut server, ()) = tokio::join!(echo, ask);
+                assert!(back == sent, "{protocols}");
+                assert_eq!(client.read(&mut [0; 4]).await.unwrap(), 0, "{protocols}");
+                assert!(!client.drained(), "{protocols}");
+                client.shutdown().await.unwrap();
+                assert_eq!(server.read(&mut [0; 4]).await.unwrap(), 0, "{protocols}");
             }
         });
     }

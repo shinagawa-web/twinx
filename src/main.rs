@@ -54,6 +54,7 @@ mod stream;
 mod stream_udp;
 mod symlinks;
 mod tls;
+mod unbuffered;
 mod unix;
 mod upgrade;
 mod upstream;
