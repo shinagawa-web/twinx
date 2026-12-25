@@ -1046,6 +1046,7 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
             log_at(&default.level, &r, "info", &format!("client timed out (110: Connection timed out) while reading client {action}"), "");
         }
         let (server, captures, failed) = server(config, listen, r.host.as_deref(), &r.shared.steps);
+        let server = if r.host.is_none() && origin.as_ref().is_some_and(|o| o.refuse == Some(408)) { server_when_read(config, listen, r.ssl.as_deref(), None) } else { server };
         name_captures(&mut r, captures);
         let parsed = if let Some(failed) = failed.filter(|_| parsed.is_ok()) { log_at(&server.level, &r, "alert", &failed.0, ""); Err(CLOSED) } else { parsed };
         let parsed = parsed.and_then(|()| if r.headers.len().saturating_sub(origin.as_ref().map_or(0, |o| o.made)) > server.level.max_headers { Err(400) } else { Ok(()) });
@@ -2077,7 +2078,7 @@ fn merges_slashes(config: &Config, listen: SocketAddr, ssl: Option<&crate::tls::
     agreed.unwrap_or_else(|| server_when_read(config, listen, ssl, host).level.merge_slashes)
 }
 
-fn server_when_read<'a>(config: &'a Config, listen: SocketAddr, ssl: Option<&crate::tls::Session>, host: Option<&str>) -> &'a Server {
+pub(crate) fn server_when_read<'a>(config: &'a Config, listen: SocketAddr, ssl: Option<&crate::tls::Session>, host: Option<&str>) -> &'a Server {
     match host {
         Some(host) => server(config, listen, valid_host(host).as_deref(), &Steps::default()).0,
         None => ssl.filter(|s| !s.server_name.is_empty()).and_then(|s| negotiated(config, listen, &s.server_name)).unwrap_or_else(|| default_server(config, listen)),
@@ -5475,7 +5476,7 @@ impl std::fmt::Display for About<'_> {
     }
 }
 
-fn log_about(logs: &[(Arc<crate::log::Log>, usize)], severity: &str, msg: &str, (number, about): (u64, &str)) {
+pub(crate) fn log_about(logs: &[(Arc<crate::log::Log>, usize)], severity: &str, msg: &str, (number, about): (u64, &str)) {
     log_line(logs, severity, number, format_args!("{msg}{about}"))
 }
 
