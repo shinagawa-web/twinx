@@ -1308,7 +1308,7 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
 pub enum End { Whole, #[default] Closed, Failed }
 
 #[derive(Debug, Default)]
-pub struct Ending { pub asked: Option<Arc<AskedUp>>, pub hand: bool, pub answered: Option<AnsweredUp>, pub end: End, pub why: String, pub trailers: Vec<(String, String)>, pub bodiless: bool, pub unreadable: bool, ended: Option<Arc<tokio::sync::Notify>>, conn: Option<Conn>, home: Option<Home>, left: Option<tokio::sync::oneshot::Receiver<()>>, pub stuck: Arc<tokio::sync::Notify>, pub blocked: bool, pub blocks: Arc<tokio::sync::Notify>, pub sent: Option<std::time::Instant>, pub moved: Option<std::time::Instant>, pub heard: Option<std::time::Instant> }
+pub struct Ending { pub asked: Option<Arc<AskedUp>>, pub hand: bool, pub answered: Option<AnsweredUp>, pub end: End, pub why: String, pub trailers: Vec<(String, String)>, pub bodiless: bool, pub unreadable: bool, ended: Option<Arc<tokio::sync::Notify>>, conn: Option<Conn>, home: Option<Home>, left: Option<tokio::sync::oneshot::Receiver<()>>, pub stuck: Arc<tokio::sync::Notify>, pub blocked: bool, pub blocks: Arc<tokio::sync::Notify>, pub headed: Arc<tokio::sync::Notify>, pub passed: u64, pub sent: Option<std::time::Instant>, pub moved: Option<std::time::Instant>, pub heard: Option<std::time::Instant> }
 
 impl Ending {
     pub fn ended(&mut self) -> Arc<tokio::sync::Notify> {
@@ -1552,7 +1552,7 @@ impl Talk {
     }
 
     fn read(&mut self, to_pipe: &mut Vec<u8>) -> Heard {
-        let (id, head_size, head_method, hand) = (self.id, self.head_size, self.head_method, self.hand);
+        let (id, head_size, head_method, hand, headed) = (self.id, self.head_size, self.head_method, self.hand, self.headed);
         let (mut head_end, mut done, mut reset, mut failed) = (to_pipe.len(), false, false, false);
         let (mut why, mut moved, mut answered, mut trailers) = (String::new(), false, None, Vec::new());
         let (mut got, mut at) = (std::mem::take(&mut self.got), 0);
@@ -1679,6 +1679,7 @@ impl Talk {
         if moved { ending.moved = ending.heard; }
         ending.bodiless = self.bodiless;
         if answered.is_some() { ending.answered = answered; }
+        if self.headed && !headed { ending.headed.notify_one(); }
         if !trailers.is_empty() { ending.trailers.append(&mut trailers); }
         if failed || done {
             ending.end = if failed { End::Failed } else { End::Whole };
