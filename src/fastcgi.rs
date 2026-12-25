@@ -81,6 +81,8 @@ pub fn head(out: &[u8]) -> Result<Option<Head>, String> {
         let line = &out[at..end.unwrap_or(out.len())];
         if matches!(line, b"" | b"\r") {
             let headers = Lines::from(headers);
+            let framing = end.map(|_| crate::http::invalid_length(&headers)).unwrap_or_default();
+            if !framing.is_empty() { return Err(framing) }
             return end.map(|end| status(&headers).map(|status| (headers, end + 1, status))).transpose()
         }
         if let Some(n) = invalid(line, end.is_some()) {
