@@ -54,13 +54,15 @@ impl Kind {
 
     fn ca_read(self, shown: &str, bytes: &[u8]) -> Option<String> {
         if !since("1.27") { return cert_crl_file(bytes).map(|e| format!("{}{e}", self.lookup(shown))) }
-        if self != Kind::Crl { return pem(Kind::Certificate, bytes).map(|e| format!("cannot load certificate \"{shown}\": PEM_read_bio_X509_AUX() failed (SSL: {e})")) }
-        let e = match blocks(bytes).into_iter().find(|(name, _)| name == "X509 CRL") {
+        if self != Kind::Crl { return pem(Kind::Certificate, bytes).map(|e| format!("PEM_read_bio_X509_AUX() failed (SSL: {e})")).or_else(|| bad_end(self, bytes)).map(|e| format!("cannot load certificate \"{shown}\": {e}")) }
+        let bad = bad_end(self, bytes).map(|e| format!("cannot load CRL \"{shown}\": {e}"));
+        let e = match blocks(ended(bytes)).into_iter().find(|(name, _)| name == "X509 CRL") {
+            None if bad.is_some() => return bad,
             None => "error:0480006C:PEM routines::no start line:Expecting: X509 CRL".to_string(),
             Some((_, body)) => match base64(&body) {
                 None => bad_base64(),
                 Some(der) if der_too_long(&der) => format!("{} error:0488000D:PEM routines::ASN1 lib", too_long_head("X509_CRL")),
-                Some(_) => return None,
+                Some(_) => return bad,
             },
         };
         Some(format!("cannot load CRL \"{shown}\": PEM_read_bio_X509_CRL() failed (SSL: {e})"))
@@ -288,6 +290,7 @@ fn read(kind: Kind, path: &Path, at: &str, files: &dyn Files) -> Result<bool, St
     match kind {
         Kind::Password if data.split(|&b| b == b'\n').any(|line| line.len() >= PASSWORD_BUFFER) => Err(format!("too long line in \"{p}\" in {at}")),
         Kind::TicketKey if data.len() != 48 && data.len() != 80 => Err(format!("\"{p}\" must be 48 or 80 bytes in {at}")),
+        Kind::Dhparam if let Some(e) = bad_end(kind, &data) => Err(format!("PEM_read_bio_DHparams(\"{p}\") failed (SSL: {e})")),
         Kind::Dhparam if !dh_block(&data) => Err(format!("PEM_read_bio_DHparams(\"{p}\") failed (SSL: {})", no_start_line(kind))),
         Kind::Dhparam if let Some(e) = dh_der(&data) => Err(format!("PEM_read_bio_DHparams(\"{p}\") failed (SSL: {e})")),
         Kind::Stapling => match ocsp_der(&data) {
@@ -414,6 +417,51 @@ pub fn no_start_line(kind: Kind) -> String {
     }
 }
 
+fn bad_end_line() -> String {
+    if since("1.25") { "error:04800066:PEM routines::bad end line".into() } else { "error:0908F066:PEM routines:get_header_and_data:bad end line".into() }
+}
+
+pub fn bad_end(kind: Kind, bytes: &[u8]) -> Option<String> {
+    let at = unended(bytes)?;
+    let read = |bytes: &[u8]| blocks(bytes).iter().any(|(name, _)| kind.named(name));
+    let call = match kind {
+        Kind::Key if since("1.25") => return (!read(bytes)).then(|| no_start_line(kind)),
+        Kind::Key => return (!read(&bytes[..at])).then(bad_end_line),
+        Kind::Dhparam => return (!dh_block(&bytes[..at])).then(bad_end_line),
+        Kind::Crl | Kind::Client | Kind::Trusted if before("1.27") => return Some(lookup_bad_end()),
+        Kind::Crl => "PEM_read_bio_X509_CRL()",
+        Kind::Certificate if read(&bytes[..at]) => "PEM_read_bio_X509()",
+        _ => "PEM_read_bio_X509_AUX()",
+    };
+    Some(format!("{call} failed (SSL: {})", bad_end_line()))
+}
+
+fn unended(bytes: &[u8]) -> Option<usize> {
+    let mut at = 0;
+    let mut open: Option<(usize, &[u8])> = None;
+    for line in bytes.split_inclusive(|&b| b == b'\n') {
+        let start = at;
+        at += line.len();
+        let line = &line[..line.iter().rposition(|b| (0x21..0x80).contains(b)).map_or(0, |i| i + 1)];
+        let Some((begin, name)) = open else {
+            open = line.strip_prefix(b"-----BEGIN ").and_then(|l| l.strip_suffix(b"-----")).map(|name| (start, name));
+            continue;
+        };
+        let Some(end) = line.strip_prefix(b"-----END ") else { continue };
+        if end.strip_suffix(b"-----") != Some(name) { return Some(begin) }
+        open = None;
+    }
+    None
+}
+
+fn ended(bytes: &[u8]) -> &[u8] {
+    &bytes[..unended(bytes).unwrap_or(bytes.len())]
+}
+
+fn end_line(line: &str) -> Option<&str> {
+    line.starts_with("-----END ").then(|| line.trim_end_matches(|c: char| c <= ' ' || !c.is_ascii()))
+}
+
 fn bad_base64() -> String {
     if since("1.25") { "error:04800064:PEM routines::bad base64 decode".into() } else { "error:09091064:PEM routines:PEM_read_bio_ex:bad base64 decode".into() }
 }
@@ -431,16 +479,25 @@ fn too_long() -> String {
     format!("{} {tail}", too_long_head("X509"))
 }
 
+fn lookup_lib() -> &'static str {
+    if since("1.25") { "error:05880009:x509 certificate routines::PEM lib" } else { "error:0B084009:x509 certificate routines:X509_load_cert_crl_file:PEM lib" }
+}
+
+fn lookup_bad_end() -> String {
+    format!(" (SSL: {} {})", bad_end_line(), lookup_lib())
+}
+
 fn cert_crl_file(bytes: &[u8]) -> Option<String> {
     let mut found = false;
-    for (name, body) in blocks(bytes) {
+    let lib = lookup_lib();
+    for (name, body) in blocks(ended(bytes)) {
         let kind = match name.as_str() {
             "X509 CRL" => "X509_CRL",
             n if Kind::Certificate.named(n) => "X509",
             _ => continue,
         };
         match base64(&body) {
-            None => return Some(format!(" (SSL: {} {})", bad_base64(), if since("1.25") { "error:05880009:x509 certificate routines::PEM lib" } else { "error:0B084009:x509 certificate routines:X509_load_cert_crl_file:PEM lib" })),
+            None => return Some(format!(" (SSL: {} {lib})", bad_base64())),
             Some(der) if der_too_long(&der) => {
                 let tail = if since("1.25") { "error:0488000D:PEM routines::ASN1 lib error:05880009:x509 certificate routines::PEM lib" } else { "error:0907400D:PEM routines:PEM_X509_INFO_read_bio:ASN1 lib error:0B084009:x509 certificate routines:X509_load_cert_crl_file:PEM lib" };
                 return Some(format!(" (SSL: {} {tail})", too_long_head(kind)));
@@ -448,6 +505,7 @@ fn cert_crl_file(bytes: &[u8]) -> Option<String> {
             Some(_) => found = true,
         }
     }
+    if unended(bytes).is_some() { return Some(lookup_bad_end()) }
     if found { return None }
     Some(if since("1.25") { " (SSL: error:05800088:x509 certificate routines::no certificate or crl found)".into() } else { " (SSL: error:0B084088:x509 certificate routines:X509_load_cert_crl_file:no certificate or crl found)".into() })
 }
@@ -475,12 +533,12 @@ fn blocks(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
     let text = String::from_utf8_lossy(bytes);
     let mut lines = text.lines().map(|l| l.trim_end_matches('\r'));
     let mut found = Vec::new();
-    while let Some(line) = lines.next() {
+    'blocks: while let Some(line) = lines.next() {
         let Some(name) = line.strip_prefix("-----BEGIN ").and_then(|l| l.strip_suffix("-----")) else { continue };
         let end = format!("-----END {name}-----");
         let mut body = Vec::new();
         for line in lines.by_ref() {
-            if line == end { break }
+            if let Some(line) = end_line(line) { if line == end { break } else { continue 'blocks } }
             if line.contains(':') { continue }
             body.extend(line.bytes().filter(|b| !b.is_ascii_whitespace()));
         }
@@ -490,21 +548,23 @@ fn blocks(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
 }
 
 fn pem(kind: Kind, bytes: &[u8]) -> Option<String> {
-    let text = String::from_utf8_lossy(bytes);
+    let skips = kind == Kind::Key && since("1.25");
+    let text = String::from_utf8_lossy(if skips { bytes } else { ended(bytes) });
     let mut lines = text.lines().map(|l| l.trim_end_matches('\r'));
-    let name = loop {
-        let Some(line) = lines.next() else { return Some(no_start_line(kind)) };
+    let (name, body, headers) = 'blocks: loop {
+        let Some(line) = lines.next() else { return Some(if !skips && unended(bytes).is_some() { bad_end_line() } else { no_start_line(kind) }) };
         let Some(name) = line.strip_prefix("-----BEGIN ").and_then(|l| l.strip_suffix("-----")) else { continue };
-        if kind.named(name) { break name.to_string() }
+        if !kind.named(name) { continue }
+        let end = format!("-----END {name}-----");
+        let mut body = Vec::new();
+        let mut headers = false;
+        for line in lines.by_ref() {
+            if let Some(line) = end_line(line) { if line == end { break } else { continue 'blocks } }
+            if line.contains(':') { headers = true; continue }
+            body.extend(line.bytes().filter(|b| !b.is_ascii_whitespace()));
+        }
+        break (name.to_string(), body, headers);
     };
-    let end = format!("-----END {name}-----");
-    let mut body = Vec::new();
-    let mut headers = false;
-    for line in lines.by_ref() {
-        if line == end { break }
-        if line.contains(':') { headers = true; continue }
-        body.extend(line.bytes().filter(|b| !b.is_ascii_whitespace()));
-    }
     if kind == Kind::Key { return key_der(&name, &body, headers) }
     let Some(der) = base64(&body) else { return Some(bad_base64()) };
     if der_too_long(&der) { return Some(too_long()) }
@@ -512,12 +572,12 @@ fn pem(kind: Kind, bytes: &[u8]) -> Option<String> {
 }
 
 fn chain(bytes: &[u8]) -> Option<String> {
-    for (name, body) in blocks(bytes).into_iter().filter(|(name, _)| Kind::Certificate.named(name)).skip(1) {
+    for (name, body) in blocks(ended(bytes)).into_iter().filter(|(name, _)| Kind::Certificate.named(name)).skip(1) {
         if name == "TRUSTED CERTIFICATE" { continue }
         let Some(der) = base64(&body) else { return Some(bad_base64()) };
         if der_too_long(&der) { return Some(too_long()) }
     }
-    None
+    unended(bytes).map(|_| bad_end_line())
 }
 
 pub(crate) fn base64(body: &[u8]) -> Option<Vec<u8>> {
@@ -584,6 +644,46 @@ mod tests {
         assert!(said("1.24", Kind::Certificate, short).is_some_and(|e| e.starts_with("error:0D07209B:asn1 encoding routines:ASN1_get_object:too long")));
         assert!(said("1.25", Kind::Certificate, short).is_some_and(|e| e.starts_with("error:0680009B:asn1 encoding routines::too long")));
         assert_eq!(said("1.28", Kind::Certificate, CERT), None);
+    }
+
+    #[test]
+    fn blocks_joined_without_a_line_break_are_refused_as_by_openssl() {
+        let join = |parts: &[&str]| parts.iter().map(|p| p.trim_end()).collect::<String>() + "\n";
+        let (new, old) = ("error:04800066:PEM routines::bad end line", "error:0908F066:PEM routines:get_header_and_data:bad end line");
+        let joined = join(&[CERT, CERT]);
+        for (minor, e) in [("1.24", old), ("1.26", new), ("1.30", new)] {
+            for text in [joined.clone(), join(&[KEY, CERT]), format!("{}x\n{CERT}", CERT.trim_end()), CERT.replace("END CERT", "END X CERT")] {
+                assert_eq!(said(minor, Kind::Certificate, &text), Some(e.into()));
+                assert_eq!(at_nginx(minor, || bad_end(Kind::Certificate, text.as_bytes())), Some(format!("PEM_read_bio_X509_AUX() failed (SSL: {e})")));
+            }
+            let later = format!("{CERT}{joined}");
+            assert_eq!(said(minor, Kind::Certificate, &later), None);
+            assert_eq!(at_nginx(minor, || chain(later.as_bytes())), Some(e.into()));
+            assert_eq!(at_nginx(minor, || bad_end(Kind::Certificate, later.as_bytes())), Some(format!("PEM_read_bio_X509() failed (SSL: {e})")));
+            for text in [format!("{} \t\r\n{CERT}", CERT.trim_end()), format!("{KEY}{CERT}"), CERT.trim_end().to_string()] {
+                assert_eq!(said(minor, Kind::Certificate, &text), None);
+                assert_eq!(at_nginx(minor, || chain(text.as_bytes()).or_else(|| bad_end(Kind::Certificate, text.as_bytes()))), None);
+            }
+            let dh = CERT.replace("CERTIFICATE", "DH PARAMETERS");
+            assert_eq!(read_at(minor, Kind::Dhparam, Some(join(&[&dh, CERT]).as_bytes())), Err(format!("PEM_read_bio_DHparams(\"/c/f\") failed (SSL: {e})")));
+            assert_eq!(at_nginx(minor, || bad_end(Kind::Dhparam, format!("{dh}{joined}").as_bytes())), None);
+        }
+        for text in [joined.clone(), format!("{CERT}{joined}")] {
+            assert_eq!(ca("1.24", Kind::Trusted, &text), Some(format!("SSL_CTX_load_verify_locations(\"/c/ca.pem\") failed (SSL: {old} error:0B084009:x509 certificate routines:X509_load_cert_crl_file:PEM lib)")));
+            assert_eq!(ca("1.26", Kind::Client, &text), Some(format!("SSL_CTX_load_verify_locations(\"/c/ca.pem\") failed (SSL: {new} error:05880009:x509 certificate routines::PEM lib)")));
+            assert_eq!(ca("1.30", Kind::Client, &text), Some(format!("cannot load certificate \"/c/ca.pem\": PEM_read_bio_X509_AUX() failed (SSL: {new})")));
+        }
+        for text in [join(&[CRL, CRL]), format!("{CRL}{joined}"), join(&[CERT, CRL])] {
+            assert_eq!(ca("1.24", Kind::Crl, &text), Some(format!("X509_LOOKUP_load_file(\"/c/ca.pem\") failed (SSL: {old} error:0B084009:x509 certificate routines:X509_load_cert_crl_file:PEM lib)")));
+            assert_eq!(ca("1.30", Kind::Crl, &text), Some(format!("cannot load CRL \"/c/ca.pem\": PEM_read_bio_X509_CRL() failed (SSL: {new})")));
+        }
+        let unsupported = "error:1E08010C:DECODER routines::unsupported:No supported data to decode. Input type: PEM";
+        for (text, before, after) in [(join(&[KEY, CERT]), Some(old), Some(unsupported)), (join(&[CERT, KEY]), Some(old), Some(unsupported)), (format!("{joined}{KEY}"), Some(old), None), (format!("{KEY}{joined}"), None, None)] {
+            for (minor, e) in [("1.24", before), ("1.26", after), ("1.30", after)] {
+                assert_eq!(said(minor, Kind::Key, &text).as_deref(), e);
+                assert_eq!(at_nginx(minor, || bad_end(Kind::Key, text.as_bytes())).as_deref(), e);
+            }
+        }
     }
 
     #[test]
