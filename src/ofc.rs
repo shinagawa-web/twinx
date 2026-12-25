@@ -5,6 +5,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use crate::symlinks::Walk;
+
 pub use twinx_engine::ofc::*;
 
 pub type Fresh = std::io::Result<(File, Metadata)>;
@@ -36,7 +38,7 @@ pub struct Cache { max: usize, inactive: u64, files: Mutex<Files> }
 struct Files { map: HashMap<OsString, Entry>, tick: u64, due: u64 }
 
 #[derive(Debug)]
-struct Entry { state: State, created: u64, accessed: u64, uses: u64, order: u64 }
+struct Entry { state: State, walk: Option<Walk>, created: u64, accessed: u64, uses: u64, order: u64 }
 
 #[derive(Debug)]
 enum State {
@@ -57,7 +59,7 @@ impl Cache {
         Cache { max, inactive, files: Mutex::new(Files::default()) }
     }
 
-    pub fn open(&self, path: &Path, u: Use, now: u64, open: impl Fn(&Path) -> Fresh) -> Opened {
+    pub fn open_walked(&self, path: &Path, u: Use, now: u64, walk: Option<Walk>, open: impl Fn(&Path) -> Fresh) -> Opened {
         let open = |p: &Path| open(p).map(|(file, meta)| (Arc::new(file), meta));
         let shared = |(file, meta)| (Handle::Shared(file), meta);
         let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
@@ -66,7 +68,8 @@ impl Cache {
         match files.map.get_mut(path.as_os_str()) {
             Some(e) => {
                 e.uses += 1;
-                if let State::Open(file, meta) = &e.state && now.saturating_sub(e.created) < u.valid && e.uses >= u.min_uses {
+                let valid = now.saturating_sub(e.created) < u.valid && e.walk == walk;
+                if let State::Open(file, meta) = &e.state && valid && e.uses >= u.min_uses {
                     let got = shared((file.clone(), meta.clone()));
                     (e.accessed, e.order) = (now, tick);
                     if now > files.due { self.expire(&mut files, now, 1) }
@@ -74,7 +77,8 @@ impl Cache {
                 }
                 let got = match &e.state {
                     State::Closed => Some(open(path)),
-                    _ if now.saturating_sub(e.created) < u.valid => None,
+                    _ if valid => None,
+                    State::Open(file, meta) if walk.is_some() => Some(open(path).map(|(new, m)| (if m.ino() == meta.ino() { file.clone() } else { new }, m))),
                     State::Open(file, meta) => Some(match std::fs::metadata(path) {
                         Ok(m) if m.ino() == meta.ino() => Ok((file.clone(), m)),
                         Ok(_) => open(path),
@@ -85,7 +89,7 @@ impl Cache {
                 if let Some(got) = got {
                     match state(&got, u.errors) {
                         None => { files.map.remove(path.as_os_str()); return got.map(shared) }
-                        Some(s) => (e.state, e.created) = (s, now),
+                        Some(s) => (e.state, e.created, e.walk) = (s, now, walk),
                     }
                 }
             }
@@ -93,7 +97,7 @@ impl Cache {
                 let got = open(path);
                 let Some(s) = state(&got, u.errors) else { return got.map(shared) };
                 if files.map.len() >= self.max { self.expire(&mut files, now, 0) }
-                files.map.insert(path.as_os_str().to_owned(), Entry { state: s, created: now, accessed: now, uses: 1, order: tick });
+                files.map.insert(path.as_os_str().to_owned(), Entry { state: s, walk, created: now, accessed: now, uses: 1, order: tick });
             }
         }
         let e = files.map.get_mut(path.as_os_str()).expect("the entry just used");
@@ -117,6 +121,9 @@ impl Cache {
             files.map.remove(&path);
         }
     }
+
+    #[cfg(test)]
+    fn open(&self, path: &Path, u: Use, now: u64, open: impl Fn(&Path) -> Fresh) -> Opened { self.open_walked(path, u, now, None, open) }
 
     #[cfg(test)]
     fn cached(&self) -> Vec<(std::path::PathBuf, &'static str)> {

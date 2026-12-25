@@ -2156,10 +2156,9 @@ impl Run for Runtime {
 impl Run for Plain {
     fn log_at(_: &LevelOf<Plain>, _: &Request, _: &str, _: &str) {}
     fn tested(level: &LevelOf<Plain>, r: &Request, p: &std::path::Path) -> std::io::Result<std::fs::Metadata> {
-        unlinked(level, r, p, libc::O_PATH)?;
         match level.open_file_cache_params {
-            None => std::fs::metadata(p),
-            Some(_) => { unlinked(level, r, p, libc::O_RDONLY | libc::O_NONBLOCK)?; nonblocking(p).map(|o| o.1) }
+            None => stated(level, r, p),
+            Some(_) => nonblocking(p, walk(level, r, p)).map(|o| o.1),
         }
     }
 }
@@ -3774,34 +3773,40 @@ fn tried_file(tf: &TryFiles, level: &Level, r: &Request) -> Option<(String, Path
     twinx_engine::try_files::tried(tf, level, &r.uri, |t| t.render(r, &Sent::default()), |p| tested(level, r, p).ok().map(|m| m.is_dir()))
 }
 
-fn nonblocking(p: &std::path::Path) -> crate::ofc::Fresh {
+fn nonblocking(p: &std::path::Path, walk: Option<crate::symlinks::Walk>) -> crate::ofc::Fresh {
+    if let Some(walk) = walk { return walk.open(p, libc::O_RDONLY | libc::O_NONBLOCK) }
     std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(p).and_then(|f| f.metadata().map(|m| (f, m)))
 }
 
 fn opened(level: &Level, r: &Request, p: &std::path::Path) -> crate::ofc::Opened {
-    unlinked(level, r, p, libc::O_RDONLY | libc::O_NONBLOCK)?;
+    let walk = walk(level, r, p);
     match &level.open_file_cache {
-        None => nonblocking(p).map(|(file, meta)| (file.into(), meta)),
-        Some(cache) => cache.open(p, level.open_file_cache_use, crate::clock::seconds() as u64, nonblocking),
+        None => nonblocking(p, walk).map(|(file, meta)| (file.into(), meta)),
+        Some(cache) => cache.open_walked(p, level.open_file_cache_use, crate::clock::seconds() as u64, walk, |p| nonblocking(p, walk)),
     }
 }
 
 pub(crate) fn tested(level: &Level, r: &Request, p: &std::path::Path) -> std::io::Result<std::fs::Metadata> {
-    unlinked(level, r, p, libc::O_PATH)?;
     match level.open_file_cache {
-        None => std::fs::metadata(p),
+        None => stated(level, r, p),
         Some(_) => opened(level, r, p).map(|o| o.1),
     }
 }
 
-fn unlinked<K: Kind>(level: &LevelOf<K>, r: &Request, p: &std::path::Path, last: i32) -> std::io::Result<()> {
+fn stated<K: Kind>(level: &LevelOf<K>, r: &Request, p: &std::path::Path) -> std::io::Result<std::fs::Metadata> {
+    match walk(level, r, p) {
+        None => std::fs::metadata(p),
+        Some(walk) => walk.open(p, libc::O_PATH).map(|o| o.1),
+    }
+}
+
+fn walk<K: Kind>(level: &LevelOf<K>, r: &Request, p: &std::path::Path) -> Option<crate::symlinks::Walk> {
     use std::os::unix::ffi::OsStrExt;
     let (mode, from) = &level.disable_symlinks;
-    if *mode == crate::symlinks::OFF { return Ok(()) }
+    if *mode == crate::symlinks::OFF { return None }
     let b = p.as_os_str().as_bytes();
     let from = from.as_ref().and_then(|t| crate::symlinks::from(b, &crate::vars::bytes(&t.render(r, &Sent::default()))));
-    if from == Some(b.len()) { return Ok(()) }
-    crate::symlinks::open(p, *mode, from, last).map(drop)
+    (from != Some(b.len())).then_some(crate::symlinks::Walk { mode: *mode, from: from.filter(|&n| n > 0) })
 }
 
 fn args(r: &Request) -> &str {
@@ -5016,7 +5021,7 @@ impl<K: Run> Env for Scope<'_, '_, '_, K> {
     fn file(&self, path: &str, op: char) -> Option<bool> {
         use std::os::unix::fs::PermissionsExt;
         let path = os_path(path);
-        let meta = unlinked(self.level, self.to, &path, libc::O_PATH).and_then(|()| std::fs::metadata(&path));
+        let meta = stated(self.level, self.to, &path);
         Some(meta.is_ok_and(|m| match op { 'f' => m.is_file(), 'd' => m.is_dir(), 'x' => m.permissions().mode() & 0o111 != 0, _ => true }))
     }
 
@@ -7054,6 +7059,54 @@ pub(crate) mod tests {
         assert_eq!(seen(&second), (0, 0));
         let mut buf = [0u8; 1000];
         assert_eq!(std::os::unix::fs::FileExt::read_at(&*second.file.as_ref().unwrap().file, &mut buf, 1001).unwrap(), 1000);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn with_disable_symlinks_the_file_of_the_walk_is_the_one_used() {
+        use crate::symlinks::{IF_NOT_OWNER, ON};
+        use std::os::unix::fs::MetadataExt;
+        let d = std::env::temp_dir().join(format!("twinx-walked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("f"), "walked").unwrap();
+        let ino = std::fs::metadata(d.join("f")).unwrap().ino();
+        let only_walked = PathBuf::from(format!("{}/{}f", d.display(), "./".repeat(libc::PATH_MAX as usize)));
+        assert_eq!(std::fs::metadata(&only_walked).unwrap_err().raw_os_error(), Some(libc::ENAMETOOLONG));
+        let r = request("GET /f HTTP/1.0\n\n").1;
+        for mode in [ON, IF_NOT_OWNER] {
+            for cache in [None, Some(std::sync::Arc::new(crate::ofc::Cache::new(10, 60)))] {
+                let level = Level { disable_symlinks: (mode, None), open_file_cache: cache, ..Level::default() };
+                for _ in 0..2 {
+                    let (file, meta) = super::opened(&level, &r, &only_walked).unwrap();
+                    assert_eq!((file.metadata().unwrap().ino(), meta.ino()), (ino, ino));
+                    assert_eq!(super::tested(&level, &r, &only_walked).unwrap().ino(), ino);
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_cached_file_is_used_for_the_disable_symlinks_it_was_opened_with() {
+        use crate::symlinks::{IF_NOT_OWNER, ON};
+        use std::os::unix::fs::MetadataExt;
+        let d = std::env::temp_dir().join(format!("twinx-walked-ofc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("f");
+        std::fs::write(&path, "first").unwrap();
+        std::fs::write(d.join("other"), "other").unwrap();
+        let cache = Some(std::sync::Arc::new(crate::ofc::Cache::new(10, 60)));
+        let level = |mode, valid| Level { disable_symlinks: (mode, None), open_file_cache: cache.clone(), open_file_cache_use: crate::ofc::Use { valid, min_uses: 1, errors: false }, ..Level::default() };
+        let r = request("GET /f HTTP/1.0\n\n").1;
+        let first = super::opened(&level(ON, 3600), &r, &path).unwrap().1.ino();
+        std::fs::rename(&path, d.join("moved")).unwrap();
+        std::os::unix::fs::symlink("other", &path).unwrap();
+        assert_eq!(super::opened(&level(ON, 3600), &r, &path).unwrap().0.metadata().unwrap().ino(), first);
+        let other = std::fs::metadata(d.join("other")).unwrap().ino();
+        assert_eq!(super::opened(&level(IF_NOT_OWNER, 3600), &r, &path).unwrap().0.metadata().unwrap().ino(), other);
+        assert_eq!(super::opened(&level(ON, 3600), &r, &path).unwrap_err().raw_os_error(), Some(libc::ELOOP));
         let _ = std::fs::remove_dir_all(&d);
     }
 
