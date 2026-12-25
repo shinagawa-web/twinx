@@ -4092,7 +4092,11 @@ mod tests {
                 crate::stream::block_on(async {
                     let mut c = Client::new(&passing(addr, &format!("{directives} access_log {} f;", log.display())), window).await;
                     c.get(1, "GET").await;
-                    if reads == 0 { tokio::time::sleep(Duration::from_millis(60)).await; } else { assert!(!c.next().await.is_empty()); }
+                    if reads == 0 {
+                        let asked = Instant::now();
+                        while count.lock().unwrap()[2] == 0 { assert!(asked.elapsed() < Duration::from_secs(8), "{pieces:.0?}"); tokio::time::sleep(Duration::from_millis(1)).await; }
+                        for _ in 0..32 { tokio::task::yield_now().await; }
+                    } else { assert!(!c.next().await.is_empty()); }
                     assert_eq!(count.lock().unwrap()[1], 0);
                     let mut left = None;
                     if closes { c.close().await; } else { c.send(&[framed(RST_STREAM, 0, 1, &[0, 0, 0, 8])]).await; left = Some(c); }
