@@ -18,6 +18,7 @@ pub use twinx_engine::vars::{add_set, add_user, builtin_in, changeable, nginx_ha
 pub struct Shared {
     pub number: u64,
     pub unread: RefCell<Option<crate::http::Unread>>,
+    pub finished: RefCell<Option<(Option<BodyFile>, Vec<u8>)>>,
     pub limit_rate: Rate,
     pub vars: RefCell<Vars>,
     pub geo: RefCell<Vec<(usize, String)>>,
@@ -127,7 +128,7 @@ pub struct Counted {
 impl Shared {
     pub fn next(&mut self) {
         let Shared {
-            number, unread, limit_rate, vars, geo, unparsed, trailers, cache_status, updater, updated, subrequest, depth, background, mirrors, config, err_status, files, id, fd, completion, gzip,
+            number, unread, finished, limit_rate, vars, geo, unparsed, trailers, cache_status, updater, updated, subrequest, depth, background, mirrors, config, err_status, files, id, fd, completion, gzip,
             nodelay, rewritten, unlocated, steps, internal, body_read, timedout, reset_timedout, counted, accessed, limited, realip, held, referers, browser, secure_link,
             secure_link_expires, slice_range, userid, userid_ctx, uninitialized, warned, errors, evaluating, cycled, cycle_values, tables, sent,
         } = self;
@@ -137,7 +138,7 @@ impl Shared {
         for flag in [nodelay, rewritten, unlocated, internal, body_read, timedout, reset_timedout, accessed, cycled] { flag.set(false); }
         vars.get_mut().forget();
         (forget(geo), forget(trailers), forget(mirrors), forget(warned), forget(cycle_values));
-        (*unread.get_mut(), *cache_status.get_mut(), *background.get_mut(), *files.get_mut(), *gzip.get_mut()) = Default::default();
+        (*unread.get_mut(), *finished.get_mut(), *cache_status.get_mut(), *background.get_mut(), *files.get_mut(), *gzip.get_mut()) = Default::default();
         (*limited.get_mut(), *secure_link_expires.get_mut(), *slice_range.get_mut(), *userid_ctx.get_mut()) = Default::default();
         (*config, *unparsed, *completion, *realip) = Default::default();
         (id.0, held.0, counted.0) = Default::default();

@@ -1096,7 +1096,7 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
         if framing.is_ok() { realip(&server.level, &r); }
         let framing = framing.and_then(|n| if n.unwrap_or(0) > level.max_body { Err(413) } else { Ok(n) });
         let expect = framing.is_ok() && http11(&r.line) && header(&r, "expect").is_some_and(|e| e.eq_ignore_ascii_case("100-continue"));
-        let reading = if !(reads_body(level, &server.level.script) || r.method == "PUT" && level.dav_methods & 1 != 0) { Reading::Discarded } else if !mirrored(level) && (level.proxy.is_some() && (level.grpc || streams_body(level, (level.scgi || level.uwsgi) && matches!(framing, Ok(None)))) || level.fastcgi.is_some() && !level.fastcgi_request_buffering) { Reading::Unbuffered } else { Reading::Buffered };
+        let reading = if !(reads_body(level, &server.level.script) || r.method == "PUT" && level.dav_methods & 1 != 0) { Reading::Discarded } else if with_ifs(level, |l| sends_unread(l, (l.scgi || l.uwsgi) && matches!(framing, Ok(None)))) { Reading::Unbuffered } else { Reading::Buffered };
         let mut widen = framing.as_ref().ok().and_then(|_| origin.as_mut()?.reading.take()).and_then(|tell| tell(reading, level.client_body_timeout, level.http2_chunk_size, level.limit_req.is_empty() && level.limit_conn.is_empty() && level.access.is_empty() && level.auth_basic.is_none() && level.auth_request.is_none()));
         let discarded = origin.is_some() && reading == Reading::Discarded;
         if reading == Reading::Unbuffered {
@@ -1127,13 +1127,13 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
                 Ok(())
             }
             Err(status) => Err(status),
-            Ok(Some(n)) if (n > 0 || origin.is_some()) && !mirrored(level) && (level.proxy.is_some() && (level.grpc || streams_body(level, false)) && (buf.len() as u64) < n || level.fastcgi.is_some() && !level.fastcgi_request_buffering && ((buf.len() as u64) < n || origin.is_some() && buf.len() as u64 == n)) => {
+            Ok(Some(n)) if (n > 0 || origin.is_some()) && with_ifs(level, |l| sends_unread(l, false) && ((buf.len() as u64) < n || l.fastcgi.is_some() && origin.is_some() && buf.len() as u64 == n)) => {
                 r.length += n as usize;
                 r.body = std::mem::take(&mut buf).into();
                 *r.shared.unread.borrow_mut() = Some(Unread { left: n - r.body.len() as u64, chunked: None, rest: Vec::new(), cut: false, wait: between, expired: origin.as_ref().and_then(|o| o.expired.clone()) });
                 Ok(())
             }
-            Ok(None) if !mirrored(level) && (level.proxy.is_some() && (level.grpc || streams_body(level, true)) || level.fastcgi.is_some() && !level.fastcgi_request_buffering) && matches!(dechunk(&buf, level.max_body), Ok(None)) => {
+            Ok(None) if with_ifs(level, |l| sends_unread(l, true)) && matches!(dechunk(&buf, level.max_body), Ok(None)) => {
                 let (body, chunked) = Chunked::after(std::mem::take(&mut buf), level.max_body);
                 r.body = body.into();
                 *r.shared.unread.borrow_mut() = Some(Unread { left: 0, chunked: Some(chunked), rest: Vec::new(), cut: false, wait: between, expired: origin.as_ref().and_then(|o| o.expired.clone()) });
@@ -1202,6 +1202,7 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
         if let Some(update) = background { let _ = update.await; }
         let mirrors = std::mem::take(&mut *r.shared.mirrors.borrow_mut());
         for m in mirrors { let _ = m.await; }
+        if let Some((file, rest)) = r.shared.finished.take() { (r.body_file, buf) = (file, rest); }
         let unread = r.shared.unread.borrow_mut().take();
         let (unbuffered, cut) = (unread.is_some(), unread.as_ref().is_some_and(|u| u.cut));
         let closing = idle.is_none() || SHUTTING.load(Ordering::SeqCst);
@@ -1508,6 +1509,66 @@ fn mirrored(level: &Level) -> bool {
 fn unbuffered(level: &Level, chunked: bool) -> bool {
     let pass_body = if level.scgi { level.scgi_pass_request_body } else if level.uwsgi { level.uwsgi_pass_request_body } else { level.proxy_pass_request_body };
     !mirrored(level) && level.proxy.is_some() && pass_body && level.proxy_set_body.is_none() && streams_body(level, chunked)
+}
+
+fn with_ifs(level: &Level, holds: impl Fn(&Level) -> bool) -> bool {
+    holds(level) || level.script.iter().any(|op| matches!(op, Op::If(_, _, inner, _) if holds(inner)))
+}
+
+fn sends_unread(level: &Level, chunked: bool) -> bool {
+    !mirrored(level) && (level.proxy.is_some() && (level.grpc || streams_body(level, chunked)) || level.fastcgi.is_some() && !level.fastcgi_request_buffering)
+}
+
+fn wants_whole_body(level: &Level, r: &Request, client: &Stream) -> bool {
+    let whole = level.proxy.is_some() || level.fastcgi.is_some() || mirrored(level) || r.method == "PUT" && level.dav_methods & 1 != 0;
+    whole && r.upstream_past.is_none() && r.shared.unread.borrow().as_ref().is_some_and(|u| !u.cut && (u.wait.is_some() || matches!(client, Stream::Pipe(_))) && !sends_unread(level, u.chunked.is_some()))
+}
+
+async fn whole_body(level: &Level, r: &mut Request, client: &mut Stream) -> Result<(), u16> {
+    let Some(mut u) = r.shared.unread.take() else { return Ok(()) };
+    let got = rest_of_body(level, r, &mut u, client).await;
+    if got.is_err() { r.shared.unread.replace(Some(u)); } else { r.shared.finished.replace(Some((r.body_file.clone(), u.rest))); }
+    got
+}
+
+async fn rest_of_body(level: &Level, r: &mut Request, u: &mut Unread, client: &mut Stream) -> Result<(), u16> {
+    let limit = if matches!(client, Stream::Pipe(_)) { level.body_buffer } else { in_memory(level.body_buffer, u.chunked.is_some(), 0, 0) };
+    let (mut body, mut buf, mut spill) = (r.body.to_vec(), Vec::new(), None::<Spill>);
+    let read = loop {
+        if let Some(s) = &mut spill {
+            s.put(r, level, &body);
+            body.clear();
+        } else if body.len() as u64 > limit {
+            spill = Some(Spill::open(r, level, Some(0)));
+            continue;
+        }
+        if u.chunked.is_none() && u.left == 0 { break Ok(()) }
+        buf.resize(if u.chunked.is_some() { 16384 } else { u.left.min(16384) as usize }, 0);
+        let came = within(u.wait, tokio::io::AsyncReadExt::read(client, &mut buf)).await;
+        let n = match u.came(came) { Ok(n) => n, Err(status) => break Err(status) };
+        let Some(c) = &mut u.chunked else {
+            u.left -= n as u64;
+            body.extend_from_slice(&buf[..n]);
+            continue
+        };
+        c.tail.extend_from_slice(&buf[..n]);
+        r.length += n;
+        match c.decode(level.max_body) {
+            Ok((data, ended)) => {
+                body.extend_from_slice(&data);
+                if ended {
+                    (u.rest, u.chunked) = (std::mem::take(&mut c.tail), None);
+                    r.length -= u.rest.len();
+                }
+            }
+            Err(status) => break Err(u.fail(status)),
+        }
+    };
+    match (read, spill) {
+        (Ok(()), Some(s)) => { r.body = Vec::new().into(); s.done(r) }
+        (Ok(()), None) => keep_body(r, level, body, true),
+        (Err(status), spill) => { if let Some(s) = spill { s.remove(level); } Err(status) }
+    }
 }
 
 fn streams_body(level: &Level, chunked: bool) -> bool {
@@ -2307,7 +2368,7 @@ fn keep_files(server: &Server, level: &Level, prefix: &str, r: &Request) {
     if server.tables.names.files_used() { *r.shared.files.borrow_mut() = Some(crate::vars::Files::of(level, prefix)); }
 }
 
-async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (prefix, level, auto): Found<'a>, client: Option<&mut Stream>) -> (Box<Response>, &'a Level, Option<Request>) {
+async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (prefix, level, auto): Found<'a>, mut client: Option<&mut Stream>) -> (Box<Response>, &'a Level, Option<Request>) {
     let unlocated = r.shared.unlocated.replace(false);
     let decided = r.shared.accessed.take().then(|| r.shared.limited.take());
     match parsed {
@@ -2345,8 +2406,11 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
             if resp.status == 401 && !level.auth_delay.is_zero() { Box::pin(tokio::time::sleep(level.auth_delay)).await; }
             return (resp, level, owned(to));
         }
-        mirror(server, level, &to);
     }
+    if let Some(client) = client.as_deref_mut().filter(|c| wants_whole_body(level, &to, c)) {
+        if let Err(status) = Box::pin(whole_body(level, to.to_mut(), client)).await { return (Box::new(broken_body(&to, status)), level, owned(to)) }
+    }
+    if !level.unguarded { mirror(server, level, &to); }
     let resp = match level.proxy.as_deref().filter(|p| moved && p.uri.is_some() && level.try_files.is_none()) {
         Some(p) => {
             let (p, own) = (Box::new(Proxy { uri: None, ..p.clone() }), own_level(level));
