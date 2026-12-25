@@ -1108,6 +1108,7 @@ async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAd
                     turns.queued.set(turns.queued.get() + 1);
                     if chunked { let _ = body.send([format!("{:x}\r\n", data.len()).as_bytes(), &data, b"\r\n"].concat()); } else { let _ = body.send(data); }
                 }
+                Some(Ok((HEADERS, _))) => break,
                 Some(Ok(_)) => {}
                 Some(Err(Broken::Reset)) => {
                     session.cancel(sid);
@@ -1126,8 +1127,24 @@ async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAd
                 None => break,
             }
         }
-        if declared.is_some_and(|n| got < n) { return refuse() }
-        if chunked { let _ = body.send(b"0\r\n\r\n".to_vec()); }
+        if declared.is_some_and(|n| got < n) { refuse(); } else if chunked { let _ = body.send(b"0\r\n\r\n".to_vec()); }
+        drop(body);
+        while frames.whole {
+            let frame = tokio::select! {
+                biased;
+                frame = read_frame(&mut recv, &mut frames) => frame,
+                () = turns.reading.until(|| turns.answered.get()) => {
+                    let _ = recv.stop(NO_ERROR.into());
+                    return session.cancel(sid);
+                }
+            };
+            match frame {
+                Some(Ok(_)) => {}
+                Some(Err(Broken::Flood)) => return session.flooded("", fields.as_ref().map(|fields| (fields, from))),
+                Some(Err(Broken::Reset)) => return session.cancel(sid),
+                Some(Err(_)) | None => return,
+            }
+        }
     };
     let reading = async move { if let Some(body) = body { Box::pin(reading(body)).await } };
     let writing = async move {
