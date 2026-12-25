@@ -1094,9 +1094,8 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
         let expect = header(&r, "expect").is_some_and(|e| e.eq_ignore_ascii_case("100-continue"));
         if framing.is_ok() && expect && http11(&r.line) { write_all(&mut stream, b"HTTP/1.1 100 Continue\r\n\r\n", send_timeout(level)).await; }
         let reading = if !(reads_body(level, &server.level.script) || r.method == "PUT" && level.dav_methods & 1 != 0) { Reading::Discarded } else if !mirrored(level) && (level.proxy.is_some() && (level.grpc || streams_body(level, (level.scgi || level.uwsgi) && matches!(framing, Ok(None)))) || level.fastcgi.is_some() && !level.fastcgi_request_buffering) { Reading::Unbuffered } else { Reading::Buffered };
-        let mut widen = framing.as_ref().ok().and_then(|_| origin.as_mut()?.reading.take()).and_then(|tell| tell(reading, level.client_body_timeout, level.http2_chunk_size, level.limit_req.is_empty() && level.auth_request.is_none()));
+        let mut widen = framing.as_ref().ok().and_then(|_| origin.as_mut()?.reading.take()).and_then(|tell| tell(reading, level.client_body_timeout, level.http2_chunk_size, level.limit_req.is_empty() && level.limit_conn.is_empty() && level.auth_request.is_none()));
         let discarded = origin.is_some() && reading == Reading::Discarded;
-        let late = origin.is_none() && reading == Reading::Discarded;
         if reading == Reading::Unbuffered {
             let buffer = usize::try_from(level.body_buffer).unwrap_or(usize::MAX);
             let want = match framing {
@@ -1106,10 +1105,11 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
             };
             while let Some(left) = want.checked_sub(buf.len()).filter(|&n| n > 0) { if crate::stream::read_ready(&mut stream, &mut buf, left) == 0 { break } }
         }
-        let limited = framing.is_ok_and(|n| origin.is_some() && matches!(take_body(&buf, n, level.max_body), Ok(None))) && preaccess(server, found, &r, &stream).await;
+        let limited = framing.is_ok_and(|n| matches!(take_body(&buf, n, level.max_body), Ok(None))) && preaccess(server, found, &r, &stream).await;
+        let late = origin.is_none() && (limited || reading == Reading::Discarded);
         let between = (!matches!(stream, Stream::Pipe(_))).then_some(level.client_body_timeout);
         let parsed = match framing {
-            Ok(_) if discarded || limited => Ok(()),
+            Ok(_) if discarded || limited && origin.is_some() => Ok(()),
             Ok(Some(n)) if late && (buf.len() as u64) < n => {
                 r.length += buf.len();
                 *r.shared.unread.borrow_mut() = Some(Unread { left: n - buf.len() as u64, chunked: None, rest: Vec::new(), cut: false, wait: None, expired: None });
@@ -2329,7 +2329,7 @@ fn realip(level: &Level, to: &Request) {
 }
 
 fn limit_conn(level: &Level, r: &Request) -> Option<Box<Response>> {
-    if r.shared.limit_conn.get().is_some() { return None }
+    if r.shared.limit_conn.get().is_some() { return r.shared.limited.borrow_mut().take() }
     let dry = level.limit_conn_dry_run;
     let status = match crate::limit::hold(&level.limit_conn, r)? {
         Ok(held) => { *r.shared.held.borrow_mut() = held; "PASSED" }
@@ -2343,11 +2343,23 @@ fn limit_conn(level: &Level, r: &Request) -> Option<Box<Response>> {
 }
 
 async fn preaccess(server: &Server, (_, level, auto): Found<'_>, r: &Request, client: &Stream) -> bool {
-    if auto || level.limit_req.is_empty() || level.internal && !r.internal() || !level.script.is_empty() || !server.level.script.is_empty() { return false }
+    if auto || level.limit_req.is_empty() && level.limit_conn.is_empty() || level.internal && !r.internal() || !level.script.is_empty() || !server.level.script.is_empty() { return false }
     realip(level, r);
-    let Some(resp) = limit_req(level, r, Some(client)).await else { return false };
+    let Some(resp) = limit_req(level, r, Some(client)).await.or_else(|| limit_conn(level, r)) else { return false };
+    let unread = !page_reads_body(server, level, r, resp.status);
     *r.shared.limited.borrow_mut() = Some(resp);
-    true
+    unread
+}
+
+fn page_reads_body(server: &Server, level: &Level, r: &Request, status: u16) -> bool {
+    let Some(page) = error_page_for(&level.error_page, status, true) else { return false };
+    let url = page.url.render(r, &Sent::default());
+    let named = server.locations.iter().find(|l| matches!(l.kind, Match::Named) && l.path == url);
+    let to = match error_page_target(page, &url, named.is_some()) {
+        ErrorPageTarget::Failed | ErrorPageTarget::Redirect(_) => return false,
+        _ => named.map_or_else(|| route::search(server, url.split('?').next().unwrap_or_default(), &r.shared.steps).0.1, |l| &l.level),
+    };
+    reads_body(to, &server.level.script)
 }
 
 async fn limit_req(level: &Level, r: &Request, client: Option<&Stream>) -> Option<Box<Response>> {
