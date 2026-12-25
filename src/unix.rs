@@ -119,6 +119,7 @@ pub fn ip(addr: &SocketAddr) -> String {
 pub fn bind(path: &Path, backlog: i32) -> std::io::Result<TcpListener> {
     let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
     socket.bind(&socket2::SockAddr::unix(path)?)?;
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o666))?;
     socket.listen(backlog)?;
     Ok(unsafe { TcpListener::from_raw_fd(socket.into_raw_fd()) })
 }
