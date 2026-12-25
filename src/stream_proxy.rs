@@ -1528,7 +1528,13 @@ async fn udp_session(server: &Server, session: &Session<'_>, mut d: Datagrams) {
         if d.send(&text, session.peer).await.is_ok() { t.sent.set(text.len() as u64) }
         return
     }
-    if server.pass_to.is_some() || (server.pass.is_none() && server.group.is_none() && server.pass_var.is_none()) {
+    if server.pass_to.is_some() {
+        session.doing.set(" while passing connection to port");
+        session.status.set(500);
+        session.error(&server.error_log, ERROR, "cannot pass udp connection while passing connection to port", true);
+        return
+    }
+    if server.pass.is_none() && server.group.is_none() && server.pass_var.is_none() {
         session.status.set(500);
         return
     }
