@@ -1580,6 +1580,7 @@ pub(crate) struct Response {
     content_ranges: u32,
     relative: bool,
     rest: Option<Box<Rest>>,
+    unsent: Option<Box<Rest>>,
     cut: Option<Box<Cut>>,
     told: Option<Option<usize>>,
     unbuffered: bool,
@@ -1976,6 +1977,11 @@ async fn finish_with(resp: &mut Response, (level, r): (&Level, &Request), (keep,
     note(resp, &mut rest, read);
     if !why.is_empty() { log_at(level, r, "error", &why, &rest.url()); }
     rest.give_back(ended, resp.cut.is_none());
+}
+
+async fn store_unsent(resp: &mut Response, at: (&Level, &Request)) {
+    resp.rest = resp.unsent.take();
+    finish_discarding(resp, at).await;
 }
 
 async fn discarded(mut resp: Response, at: (&Level, &Request)) -> Response {
@@ -4511,6 +4517,7 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
         if late { log_at(level, r, "info", &format!("{TIMED_OUT} while proxying upgraded connection"), &url); }
         (bytes, body) = (bytes + passed, body + passed);
     }
+    if resp.unsent.is_some() { Box::pin(store_unsent(&mut resp, (level, r))).await; }
     r.shared.sent.set(bytes);
     if written && level.post_action.is_some() { Box::pin(post_action(server, r, level, Some(stream))).await; }
     if resp.body.capacity() >= 1024 { recycle(std::mem::take(&mut resp.body)); }
@@ -4646,6 +4653,7 @@ fn not_modified(r: &Request, level: &Level, resp: &mut Response) {
     let (ims, inm) = (header(r, "if-modified-since"), header(r, "if-none-match"));
     let same = |t: &str| level.if_modified_since.zip(modified).is_some_and(|(before, m)| expires::http_time(t).is_some_and(|t| t == m || before && t > m));
     if (ims.is_none() && inm.is_none()) || ims.is_some_and(|t| !same(t)) || inm.is_some_and(|v| !etag_match(v, etag.as_deref(), true)) { return; }
+    resp.unsent = resp.rest.take().filter(|rest| rest.store.is_some());
     (resp.status, resp.ctype, resp.body, resp.cached, resp.file, resp.rest, resp.cut, resp.told) = (304, None, Vec::new(), None, None, None, None, None);
     resp.headers.retain(|h| !h.0.eq_ignore_ascii_case("accept-ranges") && !h.0.eq_ignore_ascii_case("content-encoding"));
 }
