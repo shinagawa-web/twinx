@@ -641,12 +641,17 @@ fn back_from_new_binary(config: &Arc<conf::Config>, listeners: &mut Vec<http::Li
 
 fn stop(config: &conf::Config, workers: &[pid_t], sig: c_int, daemonized: bool) {
     let send = |left: &[pid_t], sig| left.iter().for_each(|&w| unsafe { libc::kill(w, sig); });
-    send(workers, sig);
+    let mut terminating = sig != SIGQUIT;
+    let mut delay = Duration::from_millis(50);
+    let mut sigio = if terminating { config.workers + 2 } else { 0 };
+    send(workers, if terminating { SIGTERM } else { SIGQUIT });
     let mut waiting = signal_set();
     unsafe { libc::sigaddset(&mut waiting, SIGCHLD) };
     let mut left = workers.to_vec();
     while !left.is_empty() {
-        let got = wait_signal(&waiting);
+        let got = wait_signal_until(&waiting, terminating.then(|| Instant::now() + delay));
+        let alarm = got.is_none();
+        let got = got.unwrap_or((libc::SIGALRM, 0));
         received(config, got, daemonized, false);
         match got.0 {
             SIGCHLD => left.retain(|&w| {
@@ -655,8 +660,19 @@ fn stop(config: &conf::Config, workers: &[pid_t], sig: c_int, daemonized: bool) 
                 if done == w { exited(config, "worker process", w, status) }
                 done == 0
             }),
-            s @ (SIGTERM | SIGINT) if sig == SIGQUIT => send(&left, s),
+            SIGTERM | SIGINT => terminating = true,
             _ => {}
+        }
+        if !terminating { continue }
+        if sigio > 0 {
+            sigio -= 1;
+        } else {
+            sigio = config.workers + 2;
+            send(&left, if delay > Duration::from_millis(1000) { libc::SIGKILL } else { SIGTERM });
+        }
+        if alarm {
+            sigio = 0;
+            delay *= 2;
         }
     }
 }
