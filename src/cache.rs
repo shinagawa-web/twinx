@@ -672,10 +672,13 @@ impl Zone {
         }
     }
 
-    pub fn renew(&self, key: &str, (until, updating): (i64, i64), vary: Option<(Vec<String>, &[(String, String)])>) {
+    pub fn renew(&self, key: &str, found: &Found, (until, updating): (i64, i64), vary: Option<(Vec<String>, &[(String, String)])>) {
         let Some(dir) = &self.dir else { return };
         let Ok(old) = std::fs::OpenOptions::new().read(true).write(true).open(self.file(dir, key)) else { return };
-        let Some((mut e, at, len)) = old.metadata().ok().and_then(|m| located(&old, key, m.len())) else { return };
+        let Some((ino, _, _, size)) = stamped(&old) else { return };
+        if found.stamp.is_none_or(|s| (s.0, s.3) != (ino, size)) { return }
+        let Some((mut e, at, len)) = located(&old, key, size) else { return };
+        if (at, e.status, &e.headers) != (found.at, found.status, &found.headers) { return }
         (e.until, e.updating) = (until, updating);
         if let Some((names, request)) = vary { e.variant = variant(&digest(main_key(key).0), &names, request); e.vary = names; }
         let mut head = encode(key, &e);
@@ -1124,10 +1127,11 @@ mod tests {
         let (z, dir) = zone("conditions", 1 << 20, (u64::MAX, 0), Manager::default());
         z.put(("k", "k"), (200, None, Vec::new(), Vec::new()), (None, None, Vec::new()), (0, 0, 0), (Vec::new(), &[]), None);
         assert!(z.get("k").is_none());
-        z.renew("k", (crate::clock::seconds() + 60, 0), None);
-        z.renew("other", (0, 0), None);
+        let e = z.look("k", &[]).1.unwrap();
+        z.renew("k", &e, (crate::clock::seconds() + 60, 0), None);
+        z.renew("other", &e, (0, 0), None);
         assert!(z.get("k").is_some() && z.stale("other").is_none());
-        z.renew("k", (crate::clock::seconds() + 60, 0), Some((vec!["foo".into()], &h(&[("Foo", "a")]))));
+        z.renew("k", &e, (crate::clock::seconds() + 60, 0), Some((vec!["foo".into()], &h(&[("Foo", "a")]))));
         assert_eq!((z.resolve("k", &h(&[("Foo", "a")])), z.resolve("k", &[])), ("k".into(), variant_key("k", &foo("")).into()));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1176,7 +1180,7 @@ mod tests {
         let headers = h(&[("ETag", "\"x\""), ("Vary", "Foo")]);
         z.put(("k", "k"), (200, Some("text/plain".into()), headers.clone(), b"body".to_vec()), (None, None, Vec::new()), valid, (vec!["foo".into()], &h(&[("Foo", "1")])), None);
         z.put(("n", "n"), (404, None, Vec::new(), Vec::new()), (Some(3), Some("404 Gone".into()), h(&[("X-A", "a"), ("X-A", "b")])), valid, (Vec::new(), &[]), None);
-        z.renew("n", (valid.0 + 1, 0), None);
+        z.renew("n", &z.look("n", &[]).1.unwrap(), (valid.0 + 1, 0), None);
         std::fs::write(dir.join("junk"), b"x").unwrap();
         let again = Zone::at(dir.clone(), &[1, 2], ("t", 1 << 20), 600, (u64::MAX, 0), (Manager::default(), Manager::default(), false)).unwrap();
         let e = again.get("k").unwrap();
@@ -1221,12 +1225,13 @@ mod tests {
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
         let kept = || { let m = std::fs::metadata(&file).unwrap(); (m.ino(), m.mode(), m.len()) };
         let before = kept();
-        assert!(z.look("k", &[]).1.is_some_and(|e| !e.fresh()));
+        let e = z.look("k", &[]).1.unwrap();
+        assert!(!e.fresh());
         let long = "x".repeat(128);
         for (until, updating, names) in [(now + 60, 5, vec!["foo"]), (i64::MAX, i64::MAX, vec![long.as_str()]), (7, -1, vec![]), (i64::MIN, 0, vec!["foo", "bar"]), (now + 90, 12345, vec!["foo"])] {
             let (names, request) = (strings(&names), h(&[("Foo", "1")]));
             let v = variant(&digest("k"), &names, &request);
-            z.renew("k", (until, updating), Some((names.clone(), &request)));
+            z.renew("k", &e, (until, updating), Some((names.clone(), &request)));
             assert_eq!(kept(), before);
             let (key, e) = decode(&std::fs::read(&file).unwrap()).unwrap();
             assert_eq!((key.as_str(), e.until, e.updating, e.error), ("k", until, updating, 7));
@@ -1240,7 +1245,7 @@ mod tests {
         }
         assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
         std::fs::write(&file, b"garbage").unwrap();
-        z.renew("k", (now + 90, 0), None);
+        z.renew("k", &e, (now + 90, 0), None);
         assert_eq!(std::fs::read(&file).unwrap(), b"garbage");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1328,7 +1333,7 @@ mod tests {
         let next = z.look("k", &[]).1.unwrap();
         assert!(Arc::ptr_eq(&e.entry, &next.entry));
         let until = e.until;
-        z.renew("k", (until + 60, 5), None);
+        z.renew("k", &e, (until + 60, 5), None);
         assert!(e.until == until && sent(&next.again()) == body);
         let renewed = z.look("k", &[]).1.unwrap();
         assert!(renewed.until == until + 60 && sent(&renewed) == body);
@@ -1387,19 +1392,28 @@ mod tests {
     }
 
     #[test]
-    fn renew_after_a_put_in_between_keeps_the_new_answer() {
+    fn renew_leaves_a_file_stored_in_between_alone() {
         let (z, dir) = zone("between", 1 << 20, (u64::MAX, 0), Manager::default());
         let other = Zone::at(dir.clone(), &[], ("between", 1 << 20), 600, (u64::MAX, 0), (Manager::default(), Manager::default(), false)).unwrap();
         let now = crate::clock::seconds();
         let put = |z: &Zone, body: &str| assert!(z.put(("k", "k"), (200, None, h(&[("ETag", body)]), body.as_bytes().to_vec()), (Some(body.len()), None, Vec::new()), (now - 1, 0, 0), (Vec::new(), &[]), None).is_none());
+        let file = z.file(&dir, "k");
         put(&z, "first");
-        for (by, body) in [(&z, "the second"), (&other, "third")] {
-            assert!(z.look("k", &[]).1.is_some());
+        for (by, body) in [(&z, "the second"), (&other, "third"), (&other, "3rd..")] {
+            let old = z.look("k", &[]).1.unwrap();
             put(by, body);
-            z.renew("k", (now + 60, 0), None);
+            let stored = std::fs::read(&file).unwrap();
+            for _ in 0..2 {
+                z.renew("k", &old, (now + 60, 0), None);
+                assert!(std::fs::read(&file).unwrap() == stored);
+            }
             let e = z.look("k", &[]).1.unwrap();
-            assert!(e.fresh() && sent(&e) == body.as_bytes());
+            assert!(!e.fresh() && sent(&e) == body.as_bytes());
             assert_eq!((e.headers.clone(), e.length), (h(&[("ETag", body)]), Some(body.len())));
+            for (by, until) in [(&other, now + 60), (&z, now + 90)] {
+                by.renew("k", &e, (until, 0), None);
+                assert_eq!(z.look("k", &[]).1.map(|e| (e.until, sent(&e))), Some((until, body.as_bytes().to_vec())));
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1452,7 +1466,7 @@ mod tests {
         let again = Zone::at(dir.clone(), &[], ("variant again", 1 << 20), 600, (u64::MAX, 0), (Manager::default(), Manager::default(), false)).unwrap();
         while again.load().is_some() {}
         assert_eq!(again.look("k", &two).1.as_ref().map(sent), Some(b"two".to_vec()));
-        z.renew(&second, (valid.0, 0), Some((vec!["foo".into()], &one)));
+        z.renew(&second, &z.look("k", &two).1.unwrap(), (valid.0, 0), Some((vec!["foo".into()], &one)));
         assert!(z.look("k", &two).1.is_none());
         let former = Entry { status: 200, ctype: None, headers: Vec::new(), body: Arc::new(b"former".to_vec()), length: None, line: None, upstream: Lines::default(), until: valid.0, updating: 0, error: 0, vary: vec!["foo".into()], variant: "foo:2\n".into(), stamp: None, at: 0 };
         for key in ["k", "k\nfoo:2\n"] {
