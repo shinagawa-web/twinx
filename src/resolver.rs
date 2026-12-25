@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11,6 +12,7 @@ use tokio::sync::watch;
 pub use twinx_engine::resolver::*;
 
 const RESEND: Duration = Duration::from_secs(5);
+const UNUSED: Duration = Duration::from_secs(30);
 const EMPTY: Duration = Duration::from_secs(10);
 const STEPS: usize = 128;
 const FOREVER: Duration = Duration::from_secs(u32::MAX as u64);
@@ -24,11 +26,51 @@ pub struct Resolver {
     valid: Option<Duration>,
     types: Vec<u16>,
     next: AtomicUsize,
-    cache: Mutex<HashMap<String, (Vec<IpAddr>, Instant)>>,
+    cache: Mutex<Kept<String, Vec<IpAddr>>>,
     names: Mutex<HashMap<IpAddr, (String, Instant)>>,
     asking: Mutex<HashMap<String, watch::Receiver<Option<Step>>>>,
-    services: Mutex<HashMap<String, (Vec<Record>, Instant)>>,
+    services: Mutex<Kept<String, Vec<Record>>>,
     asking_services: Mutex<HashMap<String, watch::Receiver<Option<Records>>>>,
+}
+
+#[derive(Debug)]
+struct Kept<K, V> {
+    found: HashMap<K, (V, Instant, u64)>,
+    used: BTreeMap<u64, (K, Instant)>,
+    uses: u64,
+}
+
+impl<K: Clone + Eq + Hash, V: Clone> Kept<K, V> {
+    fn new() -> Kept<K, V> {
+        Kept { found: HashMap::new(), used: BTreeMap::new(), uses: 0 }
+    }
+
+    fn get<Q: Eq + Hash + ?Sized>(&mut self, key: &Q, now: Instant) -> Option<(V, Instant)> where K: std::borrow::Borrow<Q> {
+        let valid = self.found.get_mut(key).filter(|(_, until, _)| *until > now).map(|(value, until, at)| {
+            if let Some((key, _)) = self.used.remove(at) {
+                self.uses += 1;
+                *at = self.uses;
+                self.used.insert(*at, (key, now + UNUSED));
+            }
+            (value.clone(), *until)
+        });
+        self.expire(now);
+        valid
+    }
+
+    fn insert(&mut self, key: K, value: V, until: Instant, now: Instant) {
+        self.uses += 1;
+        self.used.insert(self.uses, (key.clone(), now + UNUSED));
+        if let Some((_, _, at)) = self.found.insert(key, (value, until, self.uses)) { self.used.remove(&at); }
+    }
+
+    fn expire(&mut self, now: Instant) {
+        for _ in 0..2 {
+            let Some(oldest) = self.used.first_entry().filter(|e| now > e.get().1) else { return };
+            let (key, _) = oldest.remove();
+            self.found.remove(&key);
+        }
+    }
 }
 
 type Step = Option<(Vec<IpAddr>, Option<String>, Instant)>;
@@ -100,7 +142,7 @@ pub type Service = (SocketAddr, u16, u16);
 
 impl Resolver {
     pub fn new(Params { servers, valid, types }: Params) -> Resolver {
-        Resolver { servers, valid, types, next: AtomicUsize::new(0), cache: Mutex::new(HashMap::new()), names: Mutex::new(HashMap::new()), asking: Mutex::new(HashMap::new()), services: Mutex::new(HashMap::new()), asking_services: Mutex::new(HashMap::new()) }
+        Resolver { servers, valid, types, next: AtomicUsize::new(0), cache: Mutex::new(Kept::new()), names: Mutex::new(HashMap::new()), asking: Mutex::new(HashMap::new()), services: Mutex::new(Kept::new()), asking_services: Mutex::new(HashMap::new()) }
     }
 
     pub async fn resolve(&self, name: &str, timeout: Duration) -> Option<Vec<IpAddr>> {
@@ -121,12 +163,12 @@ impl Resolver {
     pub async fn service(&self, name: &str, timeout: Duration) -> (Option<Vec<Service>>, Instant) {
         let failed = (None, after(self.valid.unwrap_or(EMPTY)));
         let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
-        let cached = self.services.lock().unwrap().get(&name).filter(|(_, until)| *until > Instant::now()).cloned();
+        let cached = self.services.lock().unwrap().get(&name, Instant::now());
         let (mut records, mut until) = match cached {
             Some(found) => found,
             None => match shared(&self.asking_services, &name, Instant::now() + timeout, || self.ask_service(&name, timeout)).await.flatten() {
                 Some(found) => {
-                    self.services.lock().unwrap().insert(name.clone(), found.clone());
+                    self.services.lock().unwrap().insert(name.clone(), found.0.clone(), found.1, Instant::now());
                     found
                 }
                 None => return failed,
@@ -178,16 +220,15 @@ impl Resolver {
 
     async fn lookup(&self, name: &str, deadline: Instant, depth: usize) -> Option<(Vec<IpAddr>, Instant)> {
         if depth > 10 { return None; }
-        if let Some((addrs, until)) = self.cache.lock().unwrap().get(name).filter(|(_, until)| *until > Instant::now()) {
-            return Some((addrs.clone(), *until));
-        }
+        let cached = self.cache.lock().unwrap().get(name, Instant::now());
+        if cached.is_some() { return cached }
         let (addrs, cname, until) = shared(&self.asking, name, deadline, || self.ask(name, deadline)).await.flatten()?;
         let (addrs, until) = match cname.filter(|_| addrs.is_empty()) {
             Some(alias) => Box::pin(self.lookup(&alias, deadline, depth + 1)).await.map(|(a, u)| (a, u.min(until)))?,
             None if addrs.is_empty() => return Some((addrs, until)),
             None => (addrs, until),
         };
-        self.cache.lock().unwrap().insert(name.to_string(), (addrs.clone(), until));
+        self.cache.lock().unwrap().insert(name.to_string(), addrs.clone(), until, Instant::now());
         Some((addrs, until))
     }
 
@@ -677,7 +718,7 @@ mod tests {
         assert_eq!(block_on(r.service("a.b.", Duration::from_secs(5))).0, one.0);
         assert_eq!(count.load(Ordering::SeqCst), 3);
         assert!(r.asking_services.lock().unwrap().is_empty());
-        r.services.lock().unwrap().values_mut().for_each(|v| v.1 = Instant::now());
+        r.services.lock().unwrap().found.values_mut().for_each(|v| v.1 = Instant::now());
         block_on(r.service("a.b", Duration::from_secs(5)));
         assert_eq!(count.load(Ordering::SeqCst), 4);
     }
@@ -711,5 +752,73 @@ mod tests {
         let (one, two) = block_on(async { tokio::join!(r.resolve("a.b", Duration::from_secs(5)), r.resolve("a.b", Duration::from_secs(5))) });
         assert_eq!((one, two), (None, None));
         assert!(r.asking.lock().unwrap().is_empty());
+    }
+
+    fn kept(names: &[&str], until: Instant, now: Instant) -> Kept<String, u8> {
+        let mut kept = Kept::new();
+        for name in names { kept.insert(name.to_string(), 1, until, now); }
+        kept
+    }
+
+    fn left(kept: &Kept<String, u8>) -> Vec<&str> {
+        assert_eq!(kept.found.len(), kept.used.len());
+        kept.used.iter().map(|(at, (name, _))| { assert_eq!(kept.found[name].2, *at); name.as_str() }).collect()
+    }
+
+    #[test]
+    fn names_not_used_for_30_seconds_are_removed_two_at_a_lookup() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let mut names = kept(&["a", "b", "c", "d", "e"], at(3600), start);
+        assert_eq!(names.get("x", at(30)), None);
+        assert_eq!(left(&names), ["a", "b", "c", "d", "e"]);
+        assert_eq!(names.get("x", at(31)), None);
+        assert_eq!(left(&names), ["c", "d", "e"]);
+        assert_eq!(names.get("a", at(31)), None);
+        assert_eq!(left(&names), ["e"]);
+        assert_eq!(names.get("x", at(31)), None);
+        assert!(left(&names).is_empty());
+        assert_eq!(names.get("x", at(31)), None);
+    }
+
+    #[test]
+    fn a_name_in_use_stays() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let mut names = kept(&["a", "b", "c"], at(3600), start);
+        for s in [20, 40, 60, 80] { assert_eq!(names.get("a", at(s)), Some((1, at(3600)))); }
+        assert_eq!(left(&names), ["a"]);
+        names.insert("a".into(), 2, at(7200), at(100));
+        assert_eq!(names.get("x", at(130)), None);
+        assert_eq!(names.get("a", at(130)), Some((2, at(7200))));
+        assert_eq!(left(&names), ["a"]);
+    }
+
+    #[test]
+    fn a_name_no_longer_valid_is_not_found_and_is_removed_after_its_last_use() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let mut names = kept(&["a"], at(5), start);
+        assert_eq!(names.get("a", at(4)), Some((1, at(5))));
+        assert_eq!(names.get("a", at(5)), None);
+        assert_eq!(names.get("a", at(34)), None);
+        assert_eq!(left(&names), ["a"]);
+        assert_eq!(names.get("a", at(35)), None);
+        assert!(left(&names).is_empty());
+    }
+
+    #[test]
+    fn a_lookup_removes_names_and_services_not_used() {
+        let (r, count) = counting(Duration::ZERO);
+        let past = Instant::now().checked_sub(Duration::from_secs(31)).unwrap();
+        let until = Instant::now() + Duration::from_secs(3600);
+        for name in ["c.d", "e.f"] {
+            r.cache.lock().unwrap().insert(name.into(), Vec::new(), until, past);
+            r.services.lock().unwrap().insert(name.into(), Vec::new(), until, past);
+        }
+        assert!(block_on(r.service("a.b", Duration::from_secs(5))).0.is_some());
+        assert_eq!(r.cache.lock().unwrap().found.keys().collect::<Vec<_>>(), ["a.b"]);
+        assert_eq!(r.services.lock().unwrap().found.keys().collect::<Vec<_>>(), ["a.b"]);
+        assert_eq!(count.load(Ordering::SeqCst), 3);
     }
 }
