@@ -286,6 +286,7 @@ impl Builder<'_> {
         let Pending { certs, commands, ticket_keys, own_tls, own_commands, .. } = p;
         let at = |e: String| crate::units::at(d, e);
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));
+        if let Some((_, e)) = self.zone_clash.as_ref().filter(|c| c.0 == std::ptr::from_ref(d) as usize) { return Err(e.clone()) }
         match d.name.as_str() {
             "ssl_certificate" | "ssl_certificate_key" => {
                 let key = d.name == "ssl_certificate_key";

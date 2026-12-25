@@ -460,7 +460,7 @@ fn session_cache_loads_name_their_zone() {
 fn failing_session_cache_zones_keep_their_errors_and_order() {
     for (text, line) in [
         ("http {\nssl_session_cache shared:huge:1000000000m;\nserver { listen 127.0.0.1:8080;\nssl_session_cache shared:huge:1000000000m; }\n}", 2),
-        ("http {\nssl_session_cache shared:huge:1000000000m;\nlimit_req_zone $uri zone=huge:1000000000m rate=1r/s;\n}", 3),
+        ("http {\nssl_session_cache shared:huge:1000000000m;\nlimit_req_zone $uri zone=huge_req:1000000000m rate=1r/s;\n}", 3),
         ("mail {\nauth_http 127.0.0.1:1;\nssl_session_cache shared:huge:1000000000m;\n}\nhttp {\nlimit_req_zone $uri zone=huge:1000000000m rate=1r/s;\n}", 3),
     ] {
         let e = build_text(text).unwrap_err();
