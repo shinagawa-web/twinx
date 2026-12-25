@@ -22,21 +22,19 @@ runs:
         echo "version=$v" >> "$GITHUB_OUTPUT"
 
     - name: Restore wasm-bindgen-cli
-      id: bindgen-cache
       uses: actions/cache@v6
       with:
-        path: ${{ runner.temp }}/wasm-bindgen
-        key: wasm-bindgen-cli-${{ steps.bindgen.outputs.version }}-sha256
+        path: ${{ runner.temp }}/wasm-bindgen.tar.gz
+        key: wasm-bindgen-cli-${{ steps.bindgen.outputs.version }}-tar-gz
 
-    - name: Download wasm-bindgen-cli
-      if: steps.bindgen-cache.outputs.cache-hit != 'true'
+    - name: Check and unpack wasm-bindgen-cli
       shell: bash
       env:
         V: ${{ steps.bindgen.outputs.version }}
         SHA256: 9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f
       run: |
         tgz="$RUNNER_TEMP/wasm-bindgen.tar.gz"
-        curl -fsSL -o "$tgz" "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$V/wasm-bindgen-$V-x86_64-unknown-linux-musl.tar.gz"
+        [ -f "$tgz" ] || curl -fsSL -o "$tgz" "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$V/wasm-bindgen-$V-x86_64-unknown-linux-musl.tar.gz"
         echo "$SHA256  $tgz" | sha256sum -c -
         mkdir -p "$RUNNER_TEMP/wasm-bindgen"
         tar -xzf "$tgz" -C "$RUNNER_TEMP/wasm-bindgen" --strip-components=1 "wasm-bindgen-$V-x86_64-unknown-linux-musl/wasm-bindgen"
