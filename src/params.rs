@@ -33,6 +33,10 @@ fn names(param: &str, header: &str) -> bool {
     param.strip_prefix("HTTP_").is_some_and(|p| p.len() == header.len() && p.bytes().eq(upper(header.as_bytes())))
 }
 
+fn only_hides(name: &str, value: &Template) -> bool {
+    name.strip_prefix("HTTP_").is_some_and(|n| !n.is_empty()) && value.fixed() == Some("")
+}
+
 fn push_text(text: &str, out: &mut Vec<u8>) {
     if crate::vars::plain(text.as_bytes()) { out.extend_from_slice(text.as_bytes()) } else { out.extend(crate::vars::bytes(text)) }
 }
@@ -144,7 +148,6 @@ impl Params<'_> {
 
     fn write(&self, form: Form, r: &Request, sent: &Sent, out: &mut Vec<u8>) {
         let is_host = |n: &str| n.eq_ignore_ascii_case("HTTP_HOST");
-        let only_hides = |n: &str, t: &Template| is_host(n) && n.starts_with("HTTP_") && t.fixed() == Some("");
         for (n, t, skip) in self.set.iter().filter(|(n, t, _)| !only_hides(n, t)) {
             form.pair(Name::Given(n), *skip, out, |out| push_value(t, r, sent, out));
         }
@@ -238,7 +241,6 @@ mod tests {
 
     fn own_params(set: &[(String, Template, bool)], r: &Request, sent: &Sent) -> Vec<(String, Vec<u8>)> {
         let is_host = |n: &str| n.eq_ignore_ascii_case("HTTP_HOST");
-        let only_hides = |n: &str, t: &Template| is_host(n) && n.starts_with("HTTP_") && t.fixed() == Some("");
         let given = set.iter().filter(|(n, t, _)| !only_hides(n, t)).map(|(n, t, skip)| (n.clone(), crate::vars::bytes(&t.render(r, sent)), *skip));
         let mut own: Vec<_> = given.filter(|p| !(p.2 && p.1.is_empty())).map(|p| (p.0, p.1)).collect();
         if !set.iter().any(|p| is_host(&p.0)) {
@@ -450,8 +452,8 @@ mod tests {
         assert_eq!(params(&big).uwsgi(&r, &Sent::default(), [0, 0], 0), Err(70005));
         let two = [set("A", "bc", false), set("QUERY_STRING", "", false)];
         assert_eq!(params(&two).uwsgi(&r, &Sent::default(), [5, 1], 0).unwrap(), b"\x05\x17\x00\x01\x01\x00A\x02\x00bc\x0c\x00QUERY_STRING\x00\x00");
-        let two = [set("SCGI", "1", false), set("HTTP_X", "", false)];
-        assert_eq!(params(&two).scgi(&r, &Sent::default(), 12, 0), b"33:CONTENT_LENGTH\x0012\x00SCGI\x001\x00HTTP_X\x00\x00,");
+        let four = [set("SCGI", "1", false), set("HTTP_X", "", false), set("HTTP_Y", "$arg_none", false), set("HTTP_", "", false)];
+        assert_eq!(params(&four).scgi(&r, &Sent::default(), 12, 0), b"40:CONTENT_LENGTH\x0012\x00SCGI\x001\x00HTTP_Y\x00\x00HTTP_\x00\x00,");
     }
 
     #[test]
