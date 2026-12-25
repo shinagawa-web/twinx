@@ -4725,8 +4725,20 @@ fn byte_ranges(spec: &str, len: u64) -> Result<Option<Vec<(u64, u64)>>, ()> {
 fn etag_match(list: &str, etag: Option<&str>, weak: bool) -> bool {
     if list == "*" { return true; }
     let Some(etag) = etag else { return false };
-    let etag = etag.strip_prefix("W/").filter(|e| weak && !e.is_empty()).unwrap_or(etag);
-    list.split(',').map(|e| e.trim_matches([' ', '\t'])).any(|e| (if weak { e.strip_prefix("W/").unwrap_or(e) } else { e }) == etag)
+    let bare = |v: &[u8]| if weak && v.len() > 2 && v.starts_with(b"W/") { 2 } else { 0 };
+    let etag = &etag.as_bytes()[bare(etag.as_bytes())..];
+    let mut rest = list.as_bytes();
+    while !rest.is_empty() {
+        rest = &rest[bare(rest)..];
+        if etag.len() > rest.len() { return false; }
+        if let Some(after) = rest.strip_prefix(etag) {
+            rest = &after[after.iter().take_while(|&&c| matches!(c, b' ' | b'\t')).count()..];
+            if matches!(rest.first(), None | Some(b',')) { return true; }
+        }
+        let next = rest.iter().skip_while(|&&c| c != b',').skip_while(|&&c| matches!(c, b' ' | b'\t' | b',')).count();
+        rest = &rest[rest.len() - next..];
+    }
+    false
 }
 
 fn streams(r: &Request, resp: &Response) -> bool {
@@ -13136,6 +13148,33 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             assert_eq!((resp.status, resp.body.len(), parts), (206, length, wanted.to_vec()), "{body}");
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn etag_match_compares_the_whole_etag_at_each_position() {
+        for (list, etag, weak, strong) in [
+            ("\"a,b\"", "\"a,b\"", true, true),
+            ("\"x\", \"a,b\"", "\"a,b\"", true, true),
+            ("\"a,b\" \t, \"x\"", "\"a,b\"", true, true),
+            ("\"x\",,\t ,\"a,b\"", "\"a,b\"", true, true),
+            ("\"x,\"a,b\"", "\"a,b\"", true, true),
+            ("\"a,b\"x, \"a,b\"", "\"a,b\"", true, true),
+            ("\"a,b\"x", "\"a,b\"", false, false),
+            ("\"a, b\"", "\"a,b\"", false, false),
+            ("\"x\", \"a,b", "\"a,b\"", false, false),
+            ("\"x\",", "\"a,b\"", false, false),
+            ("", "\"a,b\"", false, false),
+            ("*, \"x\"", "\"a,b\"", false, false),
+            ("W/\"a,b\"", "\"a,b\"", true, false),
+            ("\"x\", W/\"a,b\"", "\"a,b\"", true, false),
+            ("\"a,b\"", "W/\"a,b\"", true, false),
+            ("W/\"a,b\"", "W/\"a,b\"", true, true),
+            ("W/ \"a\"", "\"a\"", false, false),
+            ("W/W/\"a\"", "\"a\"", false, false),
+            ("W/", "W/", true, true),
+        ] {
+            assert_eq!((etag_match(list, Some(etag), true), etag_match(list, Some(etag), false)), (weak, strong), "{list} {etag}");
+        }
     }
 
     #[test]
