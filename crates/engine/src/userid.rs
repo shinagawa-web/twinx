@@ -51,9 +51,9 @@ impl Userid {
                         "off" => {}
                         "secure" => self.secure = true,
                         "httponly" => self.httponly = true,
-                        "samesite=strict" => self.samesite = Some("strict"),
-                        "samesite=lax" => self.samesite = Some("lax"),
-                        "samesite=none" => self.samesite = Some("none"),
+                        "samesite=strict" => self.samesite = self.samesite.or(Some("strict")),
+                        "samesite=lax" => self.samesite = self.samesite.or(Some("lax")),
+                        "samesite=none" => self.samesite = self.samesite.or(Some("none")),
                         _ => return Err(format!("invalid value \"{a}\"")),
                     }
                 }
