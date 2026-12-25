@@ -491,10 +491,10 @@ impl Parser<'_> {
         if self.eat("\\E") { return Ok(None) }
         if self.eat("\\Q") { self.quoted = true; return Ok(None) }
         if self.eat("\\b") { return Ok(Some(Err(8))) }
-        if self.eat("[:") {
-            let rest = &self.p[self.at..];
-            let end = rest.windows(2).position(|w| w == b":]").filter(|&n| rest[..n].iter().all(|c| c.is_ascii_alphabetic() || *c == b'^'));
-            let Some(end) = end else { self.at -= 1; return Ok(Some(Err(b'['))) };
+        if c == b'[' && let Some(end) = crate::pattern::posix_end(&self.p[self.at + 1..]) {
+            if self.p[self.at + 1] != b':' { self.at += end + 3; return self.err("POSIX collating elements are not supported") }
+            self.at += 2;
+            let (rest, end) = (&self.p[self.at..], end - 1);
             let (negative, name) = rest[..end].strip_prefix(b"^").map_or((false, &rest[..end]), |n| (true, n));
             let set = match name {
                 b"alpha" => set_of(|c| c.is_ascii_alphabetic()),

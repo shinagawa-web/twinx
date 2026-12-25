@@ -140,6 +140,91 @@ fn literal_escapes(p: &str) -> String {
     out + rest
 }
 
+const POSIX_CLASSES: [&str; 14] = ["alpha", "lower", "upper", "alnum", "ascii", "blank", "cntrl", "digit", "graph", "print", "punct", "space", "word", "xdigit"];
+
+pub(crate) fn posix_end(p: &[u8]) -> Option<usize> {
+    let mark = *p.first().filter(|c| b":.=".contains(c))?;
+    let mut i = 1;
+    while i + 1 < p.len() {
+        match (p[i], p[i + 1]) {
+            (b'\\', b']' | b'\\') => i += 1,
+            (b']', _) => return None,
+            (b'[', next) if next == mark => return None,
+            (c, b']') if c == mark => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn named_property(after: &str) -> Option<usize> {
+    let name = after.strip_prefix(['p', 'P'])?;
+    if name.starts_with('{') { name.find('}').map(|e| e + 2) } else { name.chars().next().map(|c| 1 + c.len_utf8()) }
+}
+
+fn class_item(p: &str) -> Option<(usize, bool)> {
+    let first = p.chars().next()?;
+    if first == '[' {
+        let Some(end) = posix_end(&p.as_bytes()[1..]) else { return Some((1, false)) };
+        let name = p[1..=end].strip_prefix(':')?;
+        return POSIX_CLASSES.contains(&name.strip_prefix('^').unwrap_or(name)).then_some((end + 3, true));
+    }
+    if first != '\\' { return Some((first.len_utf8(), false)) }
+    let after = &p[1..];
+    if let Some(len) = named_property(after) { return Some((1 + len, true)) }
+    let escaped = after.chars().next()?;
+    let digits = match after.strip_prefix('x') {
+        Some(code) if code.starts_with('{') => code.find('}')? + 1,
+        Some(code) => code.bytes().take(2).take_while(u8::is_ascii_hexdigit).count(),
+        None => 0,
+    };
+    Some((1 + escaped.len_utf8() + digits, "dDwWsShH".contains(escaped)))
+}
+
+fn class(p: &str) -> Option<(String, &str)> {
+    let (mut out, mut rest) = (String::from("["), p);
+    if let Some(after) = rest.strip_prefix('^') { out.push('^'); rest = after }
+    let (mut first, mut low, mut high) = (true, false, false);
+    loop {
+        if !first && let Some(after) = rest.strip_prefix(']') { out.push(']'); return Some((out, after)) }
+        first = false;
+        let ranged = |p: &str| p.starts_with('-') && !p.starts_with("-]");
+        if low && ranged(rest) {
+            out.push('-');
+            (rest, low, high) = (&rest[1..], false, true);
+            continue;
+        }
+        let (len, set) = class_item(rest)?;
+        if set && (high || ranged(&rest[len..])) { return None }
+        if !set && rest.starts_with(['[', ']', '&', '~', '-']) { out.push('\\') }
+        out += &rest[..len];
+        (rest, low, high) = (&rest[len..], !set && !high, false);
+    }
+}
+
+fn classes(p: &str, end: &str) -> Result<String, regex::Error> {
+    let (mut out, mut rest) = (String::new(), p);
+    while let Some(i) = rest.find(['\\', '[', '$']) {
+        out += &rest[..i];
+        let after = &rest[i + 1..];
+        rest = match rest.as_bytes()[i] {
+            b'[' => {
+                let (class, next) = class(after).ok_or_else(|| regex::Error::Syntax("character class".into()))?;
+                out += &class;
+                next
+            }
+            b'$' => { out += end; after }
+            _ => {
+                let len = after.chars().next().map_or(0, char::len_utf8);
+                out += &rest[i..i + 1 + len];
+                &after[len..]
+            }
+        };
+    }
+    Ok(out + rest)
+}
+
 fn new_bytes(p: &str) -> Result<BytesRegex, regex::Error> {
     let p = &literal_escapes(p);
     if crate::vars::plain(p.as_bytes()) { return regex::bytes::Regex::new(p).map(plain_bytes) }
@@ -149,7 +234,7 @@ fn new_bytes(p: &str) -> Result<BytesRegex, regex::Error> {
 
 impl BytesRegex {
     pub fn as_written(p: &str) -> Result<BytesRegex, String> {
-        choose(new_bytes(p), p, false, BytesRegex::Back)
+        choose(classes(p, "$").and_then(|p| new_bytes(&p)), p, false, BytesRegex::Back)
     }
 
     pub fn names(&self) -> impl Iterator<Item = Option<&str>> {
@@ -211,7 +296,7 @@ fn properties(p: &str, caseless: bool) -> String {
     while let Some(i) = rest.find('\\') {
         let after = &rest[i + 1..];
         let first = after.chars().next().map_or(0, char::len_utf8);
-        let named = after.strip_prefix(['p', 'P']).and_then(|n| if n.starts_with('{') { n.find('}').map(|e| e + 2) } else { n.chars().next().map(|c| 1 + c.len_utf8()) });
+        let named = named_property(after);
         let end = i + 1 + named.unwrap_or(first);
         out += &rest[..i];
         match named.and_then(|_| property(&rest[i..end], caseless)) {
@@ -230,21 +315,8 @@ pub fn capture_names(p: &str) -> Vec<&str> {
 }
 
 pub fn bytes_regex(p: &str, caseless: bool) -> Result<BytesRegex, String> {
-    let (written, p, mut out, mut class, mut escaped) = (p, pcre(p), String::new(), false, false);
-    for c in p.chars() {
-        let opened = class && (out.ends_with('[') || out.ends_with("[^"));
-        match c {
-            _ if escaped => escaped = false,
-            '\\' => escaped = true,
-            '[' => class = true,
-            ']' if !opened => class = false,
-            '$' if !class => { out += "(?:\\n?\\z)"; continue }
-            _ => {}
-        }
-        out.push(c);
-    }
-    let out = properties(&out, caseless);
-    choose(new_bytes(&format!("(?{}-u){out}", if caseless { "i" } else { "" })), written, caseless, BytesRegex::Back)
+    let plain = classes(&pcre(p), "(?:\\n?\\z)").and_then(|out| new_bytes(&format!("(?{}-u){}", if caseless { "i" } else { "" }, properties(&out, caseless))));
+    choose(plain, p, caseless, BytesRegex::Back)
 }
 
 #[cfg(test)]
@@ -370,5 +442,34 @@ mod tests {
             }
         }
         assert!(bytes_regex("(?\\<n>a)", false).is_err());
+    }
+
+    #[test]
+    fn a_class_holds_the_characters_it_names() {
+        let patterns = [
+            "[;|&&]", "[a&&b]", "[&&]", "[^&&a]", "[ --]", "[--a]", "[+--]", "[a-c--]", "[^--a]", "[a-]", "[-a]", "[a-c-e]", "[a~~b]", "[~~]", "[[a]b]", "[[a]", "[^[a]", "[a[]", "[a[]$", "[a[^]", "[[]", "[[-a]", "[Z-[]",
+            "[]a]", "[^]a]", "[]-a]", "[]&&a]", "[][a]", "[[:digit:]&&a]", "[[:^digit:]]", "[[:digit:]-]", "[[:alpha:][:digit:]]", "[[:alpha]", "[[:a]:]", "[[.a]", "[[=]", "[:digit:]", "[\\d&&a]", "[\\]&&]", "[\\[a]", "[\\[]$",
+            "[ -\\x2f-a]", "[ -\\x2f--]", "[\\x26&~]", "[\\x{26}-\\x{2d}--]", "[\\&&]", "[\\\\&&]", "[\\\\-a]", "[\\Q&&\\E]", "[\\Q[a]\\Eb]", "[\\Q]\\E&&]", "[a\\Q-\\Ez]", "[a-\\Qc\\E]", "[\\Q[:digit:]\\E]", "\\Q[a\\E&&b", "\\[a&&b", "\\[[a]b]",
+            "(?i)[a&&b]", "(?i)[^a~~b]", "(?i)[[A]b]", "(?i)[[:upper:]&&]", "([;&&])([[a])", "[&&]+$", "[$&&]$", "[&&]|[~~]",
+        ];
+        let mut subjects: Vec<String> = (0..128u8).map(|c| char::from(c).to_string()).collect();
+        subjects.extend(["", "ab]", "[b]", "[a]", "a]", "b]", "]]", "[a&&b", ":]", "[]", ";a", "&[", "a&&b"].map(String::from));
+        let steps = Steps::default();
+        for p in patterns {
+            for caseless in [false, true] {
+                let own = Backtrack::new(p, caseless).unwrap_or_else(|e| panic!("{}", e.shown(p)));
+                let re = bytes_regex(p, caseless).unwrap();
+                assert!(matches!(re, BytesRegex::Plain(..)), "{p}");
+                for s in &subjects {
+                    let expected = own.find(s.as_bytes(), &steps).unwrap().map(|spans| spans.into_iter().map(|r| r.map_or(&b""[..], |r| &s.as_bytes()[r]).to_vec()).collect::<Vec<_>>());
+                    let all = |re: &BytesRegex| re.captures(s.as_bytes(), &steps).unwrap().map(|c| (0..c.count()).map(|i| c.get(i).to_vec()).collect::<Vec<_>>());
+                    assert_eq!(all(&re), expected, "{p} {caseless} {s:?}");
+                    if !caseless { assert_eq!(all(&BytesRegex::as_written(p).unwrap()), expected, "{p} {s:?}"); }
+                }
+            }
+        }
+        let is = |p: &str, s: &[u8]| bytes_regex(p, false).unwrap().is_match(s, &Steps::default()).unwrap();
+        assert!(is("^[\\p{L}&&]+$", b"a&\xe9") && !is("[\\p{L}&&]", b"1") && is("^[[\\PL]+$", b"[1") && is("^[\\Qa\\E-c]$", b"b"));
+        for p in ["[[:nope:]]", "[[.a.]]", "[[=a=]]", "[[.a.]](?!b)", "[A-[:digit:]]", "[[:digit:]-z]", "[\\d-z]", "[\\p{L}-z]", "[b-a]", "[a--b]", "[\\w--]", "[a", "[]", "[^]", "[a&&"] { assert!(bytes_regex(p, false).is_err(), "{p}"); }
     }
 }
