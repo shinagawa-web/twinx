@@ -136,7 +136,7 @@ pub fn planned<V>(load: &ClientLoad, certificate: impl FnOnce() -> Result<(), St
     let replaced = load.commands.iter().any(|c| c.0.eq_ignore_ascii_case("CipherString"));
     let mut certificate = Some(certificate);
     let mut certificates = || -> Result<(), String> {
-        if let Some(cert) = &load.keyless { return Err(format!("no \"{module}_ssl_certificate_key\" is defined for certificate \"{cert}\"")) }
+        if let Some(cert) = &load.keyless { return Err(format!("no \"{module}_ssl_certificate_key\" is defined for certificate \"{}\"", crate::tls::shown(cert.as_ref()))) }
         certificate.take().map_or(Ok(()), |c| c())
     };
     let early = crate::nginx_version::before("1.21");

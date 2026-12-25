@@ -1002,6 +1002,10 @@ OfAYpYz4EPd/tye6KhptveyRzV3hvozxjH3+R9QHlA8=
         assert_eq!(loaded(&[("/c/ec.crt", "/c/ec.key"), ("/c/rsa.crt", "/c/other.key")], false), Err("SSL_CTX_use_PrivateKey(\"/c/other.key\") failed (SSL: error:05800074:x509 certificate routines::key values mismatch)".into()));
         assert_eq!(loaded(&[("/c/rsa.crt", "/c/enc.key")], false).unwrap_err().split(" failed").next(), Some("cannot load certificate key \"/c/enc.key\": PEM_read_bio_PrivateKey()"));
         assert_eq!(loaded(&[("/c/rsa.crt", "/c/enc.key")], true), Ok(()));
+        let (cert, key, other) = (format!("data:{RSA_2048}"), format!("data:{RSA_2048_KEY}"), format!("data:{RSA_2048_OTHER}"));
+        assert_eq!(loaded(&[(&cert, &key)], false), Ok(()));
+        assert_eq!(loaded(&[(&cert, &other)], false), Err("SSL_CTX_use_PrivateKey(\"data:\") failed (SSL: error:05800074:x509 certificate routines::key values mismatch)".into()));
+        assert_eq!(loaded(&[(&cert, "data:broken")], false).unwrap_err().split(" failed").next(), Some("cannot load certificate key \"data:\": PEM_read_bio_PrivateKey()"));
     }
 
     #[test]

@@ -197,6 +197,7 @@ pub fn certificate_error(http: &[Directive], end: &str) -> Option<String> {
             return ssl.filter(|_| !rejects).map(|d| format!("no \"ssl_certificate\" is defined for the \"ssl\" directive in {}", d.at))
         };
         if keys.len() < certs.len() {
+            let last = crate::tls::shown(last.as_ref());
             return Some(match ssl {
                 Some(d) if keys.is_empty() => format!("no \"ssl_certificate_key\" is defined for the \"ssl\" directive in {}", d.at),
                 Some(d) => format!("no \"ssl_certificate_key\" is defined for certificate \"{last}\" and the \"ssl\" directive in {}", d.at),

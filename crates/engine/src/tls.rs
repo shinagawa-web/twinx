@@ -32,13 +32,43 @@ impl Default for SessionOptions {
     }
 }
 
+pub const DATA: &str = "data:";
+
+pub fn data(path: &Path) -> Option<&[u8]> {
+    path.as_os_str().as_encoded_bytes().strip_prefix(DATA.as_bytes())
+}
+
+pub fn shown(path: &Path) -> String {
+    if data(path).is_some() { DATA.to_string() } else { path.display().to_string() }
+}
+
+pub fn shown_in(prefix: &Path, path: &Path) -> String {
+    shown(path.strip_prefix(prefix).unwrap_or(path))
+}
+
+pub fn certificate_path(prefix: &Path, certificate: &str) -> PathBuf {
+    let path = crate::try_files::os_path(certificate);
+    if data(&path).is_some() { path } else { prefix.join(path) }
+}
+
 pub fn key_path(prefix: &Path, key: &str) -> PathBuf {
-    if key.starts_with("engine:") || key.starts_with("store:") && crate::nginx_version::since("1.29") { PathBuf::from(key) } else { prefix.join(crate::try_files::os_path(key)) }
+    if key.starts_with("engine:") || key.starts_with("store:") && crate::nginx_version::since("1.29") { PathBuf::from(key) } else { certificate_path(prefix, key) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_is_neither_joined_with_the_prefix_nor_shown() {
+        let prefix = Path::new("/p");
+        for path in [certificate_path(prefix, "data:a//b/"), key_path(prefix, "data:a//b/")] {
+            assert_eq!(data(&path), Some(&b"a//b/"[..]));
+            assert_eq!((shown(&path), shown_in(prefix, &path)), ("data:".to_string(), "data:".to_string()));
+        }
+        let file = certificate_path(prefix, "a.crt");
+        assert_eq!((data(&file), shown(&file), shown_in(prefix, &file)), (None, "/p/a.crt".to_string(), "a.crt".to_string()));
+    }
 
     #[test]
     fn token_keys_are_not_joined_with_the_prefix() {

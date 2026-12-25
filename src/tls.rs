@@ -72,6 +72,7 @@ pub fn holding() -> impl Sized {
 }
 
 fn read(path: &Path, kept: bool) -> std::io::Result<Vec<u8>> {
+    if let Some(data) = data(path) { return Ok(data.to_vec()) }
     let ((inheritable, generation), mut loaded) = (current(|c| (c.0.load(Ordering::Relaxed), c.1.load(Ordering::Relaxed))), LOADED.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
     if let Some(old) = loaded.iter().find(|l| kept && l.0 == path && l.2 == generation) { return Ok(old.3.clone()) }
     let (meta, inherit) = (file(path), kept && inheritable);
@@ -94,11 +95,11 @@ fn certificates(pem: &[u8]) -> Option<Vec<CertificateDer<'static>>> {
 }
 
 fn chain(cert: &Path, kept: bool) -> Result<Vec<CertificateDer<'static>>, String> {
-    let pem = read(cert, kept).map_err(|e| format!("cannot load certificate \"{}\": {}", cert.display(), match e.kind() {
+    let pem = read(cert, kept).map_err(|e| format!("cannot load certificate \"{}\": {}", shown(cert), match e.kind() {
         std::io::ErrorKind::IsADirectory => format!("PEM_read_bio_X509_AUX() failed (SSL: {})", no_start_line(Kind::Certificate)),
         _ => bio_failed(cert, &e),
     }))?;
-    certificates(&pem).filter(|c| !c.is_empty()).ok_or_else(|| format!("cannot load certificate \"{}\"", cert.display()))
+    certificates(&pem).filter(|c| !c.is_empty()).ok_or_else(|| format!("cannot load certificate \"{}\"", shown(cert)))
 }
 
 fn empty_directory(e: std::io::Error) -> std::io::Result<Vec<u8>> {
@@ -165,16 +166,17 @@ fn private_key(key: &Path, passwords: Option<&Path>, kept: bool) -> Result<(Key,
     }
     let passwords = passwords.unwrap_or_default();
     let path = stored(key);
-    let text = read(&path, kept).map_err(|e| format!("cannot load certificate key \"{}\": {}", key.display(), bio_failed(&path, &e)))?;
+    let text = read(&path, kept).map_err(|e| format!("cannot load certificate key \"{}\": {}", shown(key), bio_failed(&path, &e)))?;
     let text = String::from_utf8(text).unwrap_or_default();
     let encrypted = pkcs8::der::Document::from_pem(&text).ok().filter(|(label, _)| *label == "ENCRYPTED PRIVATE KEY").map(|(_, doc)| doc);
     let decrypt = |doc: &pkcs8::der::Document| passwords.lines().find_map(|p| pkcs8::EncryptedPrivateKeyInfoRef::try_from(doc.as_bytes()).ok()?.decrypt(p).ok());
     let found = match &encrypted { Some(doc) => decrypt(doc).map(|d| PrivateKeyDer::Pkcs8(d.as_bytes().to_vec().into())), None => PrivateKeyDer::from_pem_slice(text.as_bytes()).ok() };
     let found = found.filter(|k| provider().key_provider.load_private_key(k.clone_key()).is_ok());
-    Ok((Key::Der(found.ok_or_else(|| format!("cannot load certificate key \"{}\"", key.display()))?), encrypted.is_some()))
+    Ok((Key::Der(found.ok_or_else(|| format!("cannot load certificate key \"{}\"", shown(key)))?), encrypted.is_some()))
 }
 
-pub use twinx_engine::tls::key_path;
+pub use twinx_engine::tls::{certificate_path, key_path};
+use twinx_engine::tls::{data, shown};
 
 fn engine_error(key: &str, reason: &str) -> String {
     if reason == crate::pkcs11::ENGINE_BY_ID { return format!("cannot load certificate key \"{key}\": {}", crate::pkcs11::engine_by_id_failed(key)) }
@@ -780,7 +782,7 @@ impl Staple {
             return Ok(Some(Arc::new(Staple { source: None, verify: false, state: Mutex::new((Some((stapled, i64::MAX)), i64::MAX, false)) })));
         }
         let source = crate::ocsp::stapled(&key.cert, trusted, stapling.responder.as_deref(), &crate::host::Os).unwrap_or_else(|e| {
-            warnings.push(format!("\"ssl_stapling\" ignored, {e} \"{}\"", name.display()));
+            warnings.push(format!("\"ssl_stapling\" ignored, {e} \"{}\"", shown(name)));
             None
         });
         Ok(source.map(|source| Arc::new(Staple { source: Some(source), verify: stapling.verify, state: Mutex::new((None, 0, false)) })))
@@ -837,7 +839,7 @@ struct Named {
 }
 
 fn cached<T>((cert, key, passwords): (&Path, &Path, Option<&Path>), cache: Option<&CertCache>, check: &dyn Fn(Vec<CertificateDer<'static>>, Key) -> Result<T, rustls::Error>) -> Result<Result<T, rustls::Error>, String> {
-    let fetch = |key: bool, path: &Path, invalidate: bool, create: &dyn Fn() -> Result<(Object, bool), String>| match cache { Some(c) => c.fetch(key, path, invalidate, create), None => create().map(|o| o.0) };
+    let fetch = |key: bool, path: &Path, invalidate: bool, create: &dyn Fn() -> Result<(Object, bool), String>| match cache.filter(|_| data(path).is_none()) { Some(c) => c.fetch(key, path, invalidate, create), None => create().map(|o| o.0) };
     let mut invalidate = false;
     loop {
         let chain = fetch(false, cert, invalidate, &|| Ok((Object { chain: chain(cert, false)?, key: None }, false)))?.chain;
@@ -912,7 +914,7 @@ pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Path>), named: Opt
     let mut fixed = Vec::new();
     for (cert, key) in files.iter().filter(|_| named.is_none()) {
         let (chain, key) = load(cert, key, passwords, true)?;
-        fixed.push(certified(chain, key).map_err(|e| format!("cannot load certificate \"{}\" ({e})", cert.display()))?);
+        fixed.push(certified(chain, key).map_err(|e| format!("cannot load certificate \"{}\" ({e})", shown(cert)))?);
     }
     let template = |names: &crate::vars::Names, p: &Path| crate::vars::Template::parse_named(names, &p.to_string_lossy());
     let templates = |names: &crate::vars::Names| files.iter().map(|(c, k)| Ok((template(names, c)?, template(names, k)?))).collect::<Result<Vec<_>, String>>();
@@ -1000,7 +1002,7 @@ impl ServerTls {
         let sent = crate::vars::Sent::default();
         let mut keys = Vec::new();
         for (cert, key) in &n.files {
-            let (cert, key) = (twinx_engine::try_files::os_path(&cert.render(&r, &sent)), key_path(&n.prefix, &key.render(&r, &sent)));
+            let (cert, key) = (certificate_path(&n.prefix, &cert.render(&r, &sent)), key_path(&n.prefix, &key.render(&r, &sent)));
             match cached((&cert, &key, n.passwords.as_deref()), n.cache.as_deref(), &certified) {
                 Ok(Ok(k)) => keys.push(k),
                 Ok(Err(_)) => return None,
@@ -1818,7 +1820,7 @@ fn proxied(verify: Option<Verify>, protocols: [bool; 2], suites: Option<Vec<rust
 pub fn client_cert(base: &Arc<ClientConfig>, files: (&Path, &Path, Option<&Path>), cache: Option<&CertCache>) -> Result<Arc<ClientConfig>, String> {
     let config = cached(files, cache, &|chain, pkey| authed(proxied(None, [true, true], None, None).expect("TLS 1.2 and 1.3 are both had"), chain, pkey))?;
     let mut c = (**base).clone();
-    c.client_auth_cert_resolver = config.map_err(|e| format!("SSL_use_PrivateKey(\"{}\") failed ({e})", files.1.display()))?.client_auth_cert_resolver;
+    c.client_auth_cert_resolver = config.map_err(|e| format!("SSL_use_PrivateKey(\"{}\") failed ({e})", shown(files.1)))?.client_auth_cert_resolver;
     Ok(Arc::new(c))
 }
 
@@ -3183,6 +3185,20 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         cache.nodes.lock().unwrap()[0].accessed = 0;
         fetch(true, &b, false);
         assert_eq!(cache.nodes.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn data_for_a_connection_is_loaded_and_never_shown() {
+        let (base, cache) = (client((true, false, [true, true]), None, None).unwrap(), CertCache::new(4, 60, 10));
+        let given = |text: &str| certificate_path(Path::new("/p"), &format!("data:{text}"));
+        let (cert, key) = (given(CERT), given(KEY));
+        let load = |cert: &Path, key: &Path| client_cert(&base, (cert, key, None), Some(&cache)).map(drop);
+        assert_eq!(load(&cert, &key), Ok(()));
+        assert!(cache.nodes.lock().unwrap().is_empty());
+        let other = given("-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgwQWPnC2Jx/3u3hdA\njGUmqcD72PuhGmag3j4c7dVV64OhRANCAATANLzVnsMiRvhgpGBwTwrnsEsESgL3\nwQJBCIlLunPAFCk9taxLVaqjkHBX5E7184ZLnPSc8ZVLhpB/saEm9hMD\n-----END PRIVATE KEY-----\n");
+        assert!(load(&cert, &other).unwrap_err().starts_with("SSL_use_PrivateKey(\"data:\") failed ("));
+        assert_eq!(load(&cert, &given("broken")), Err("cannot load certificate key \"data:\"".into()));
+        assert_eq!(load(&given("broken"), &key), Err("cannot load certificate \"data:\"".into()));
     }
 
     #[test]

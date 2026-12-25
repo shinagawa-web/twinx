@@ -161,7 +161,7 @@ pub fn note_keyless(b: &Builder<'_>, [outer, inner]: [&[Directive]; 2], (n, cert
         None if std::mem::replace(inherited, true) => return,
         None => given(outer).unwrap_or_default(),
     };
-    b.note(&at, format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", cert.strip_prefix(b.prefix).unwrap_or(cert).display()))
+    b.note(&at, format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", crate::tls::shown_in(b.prefix, cert)))
 }
 
 pub fn last_ssl(block: &[Directive]) -> Option<&Directive> {
@@ -193,7 +193,7 @@ pub fn ssl_on_certified(b: &Builder<'_>, block: &[Directive], servers: &[ReadSer
             _ if certs.is_empty() && s.level.ssl_reject_handshake => continue,
             _ if certs.is_empty() => "no \"ssl_certificate\" is defined for the \"ssl\" directive".to_string(),
             _ if keys == 0 => "no \"ssl_certificate_key\" is defined for the \"ssl\" directive".to_string(),
-            Some(cert) => format!("no \"ssl_certificate_key\" is defined for certificate \"{}\" and the \"ssl\" directive", cert.strip_prefix(b.prefix).unwrap_or(cert).display()),
+            Some(cert) => format!("no \"ssl_certificate_key\" is defined for certificate \"{}\" and the \"ssl\" directive", crate::tls::shown_in(b.prefix, cert)),
             None => continue,
         };
         if b.block_read(&[Context::Http], Context::HttpServer, nth) { return Err(format!("{what} in {}", on.at)) }
@@ -289,7 +289,7 @@ impl Builder<'_> {
         match d.name.as_str() {
             "ssl_certificate" | "ssl_certificate_key" => {
                 let key = d.name == "ssl_certificate_key";
-                certs[usize::from(key)].get_or_insert_default().push(match (key, d.args[0].contains('$')) { (true, true) => PathBuf::from(&d.args[0]), (true, false) => crate::tls::key_path(self.prefix, &d.args[0]), _ => self.path(&d.args[0]) });
+                certs[usize::from(key)].get_or_insert_default().push(if d.args[0].contains('$') { PathBuf::from(&d.args[0]) } else if key { crate::tls::key_path(self.prefix, &d.args[0]) } else { crate::tls::certificate_path(self.prefix, &d.args[0]) });
             }
             "ssl_certificate_compression" => level.ssl_certificate_compression = flag(d).map_err(at)?,
             "ssl_ciphers" => level.ssl_ciphers = Some((d.args[0].clone(), d.at.clone())),

@@ -121,17 +121,16 @@ impl Load {
         let read = |path: &PathBuf| files.bytes(path, None).map(|b| certificates(&b)).unwrap_or_default();
         let store: Vec<Vec<u8>> = self.files.iter().filter(|(kind, ..)| matches!(kind, Kind::Client | Kind::Trusted)).flat_map(|(_, path, _)| read(path)).collect();
         let certs = self.files.iter().filter(|(kind, ..)| *kind == Kind::Certificate);
-        certs.filter_map(|(_, path, _)| crate::tls_keys::stapling_ignored(&read(path), &store, responder, host).map(|why| format!("\"ssl_stapling\" ignored, {why} \"{}\"", path.display()))).collect()
+        certs.filter_map(|(_, path, _)| crate::tls_keys::stapling_ignored(&read(path), &store, responder, host).map(|why| format!("\"ssl_stapling\" ignored, {why} \"{}\"", crate::tls::shown(path)))).collect()
     }
 
     fn pem_file(&self, kind: Kind, path: &Path, files: &dyn Files, cert: &mut Option<Vec<u8>>, lines: Option<&[Vec<u8>]>) -> Result<bool, String> {
-        let given = path.strip_prefix(&self.prefix).ok().and_then(Path::to_str).and_then(|p| p.strip_prefix("data:"));
-        let shown = match given { Some(data) => format!("data:{data}"), None => path.display().to_string() };
+        let (given, shown) = (crate::tls::data(path), crate::tls::shown(path));
         if kind == Kind::Certificate { *cert = None }
         if given.is_none() && let Some(name) = path.to_str().filter(|p| p.starts_with("engine:")) { return engine_key(name, files) }
         if given.is_none() && let Some(name) = path.to_str().filter(|p| p.starts_with("store:") && since("1.29")) { return store_key(name, files) }
         let bytes = match given {
-            Some(data) => data.as_bytes().to_vec(),
+            Some(data) => data.to_vec(),
             None => match files.bytes(path, None) {
                 Ok(bytes) => bytes,
                 Err(Unread::Read(21, _)) => Vec::new(),
