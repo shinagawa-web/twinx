@@ -134,11 +134,12 @@ only locations and other directives of a server.
                  minor of a full version such as 1.24.0 counts (the default
                  is 1.30)
   -p PREFIX      the prefix nginx is started with, which a relative
-                 load_module, xslt_stylesheet, pid, error_log, access_log,
-                 *_cache_path, *_temp_path and (from 1.31)
+                 root, alias, load_module, xslt_stylesheet, pid, error_log,
+                 access_log, *_cache_path, *_temp_path and (from 1.31)
                  working_directory are resolved against (default: /etc/nginx,
-                 as in nginx.org's packages and images); other relative paths
-                 are resolved against the directory of <file>
+                 as in nginx.org's packages and images, also when <file> is
+                 elsewhere); other relative paths are resolved against the
+                 directory of <file>
 
 The exit status is 0 when it reads to the end, 1 when nginx would refuse the
 configuration or the file cannot be read, and 2 when it is not given one file,
@@ -1666,6 +1667,32 @@ mod tests {
             assert_eq!(status(&plain, &["-g", "load_module modules/twinx_m.so;", "-p", p]), Ok(()), "{ask:?}");
             assert_eq!(status(&plain, &["-g", "load_module modules/twinx_m.so;"]), failed("/etc/nginx", "twinx_m.so", "command line"), "{ask:?}");
             assert_eq!(status(&given, &["-p"]), Err((2, "option \"-p\" requires an argument".into())), "{ask:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn check_and_explain_resolve_a_relative_root_and_alias_against_the_prefix() {
+        let dir = std::env::temp_dir().join(format!("twinx-root-prefix-{}", std::process::id()));
+        let conf = dir.join("conf");
+        std::fs::create_dir_all(&conf).unwrap();
+        let file = conf.join("nginx.conf");
+        let text = "events { }\nhttp {\nserver {\nlisten 8080;\nlocation /r/ { root site; }\nlocation /a/ { alias files/; }\nlocation /d/ { }\n}\n}\n";
+        std::fs::write(&file, text).unwrap();
+        let (f, p) = (file.display().to_string(), dir.display().to_string());
+        for (options, at) in [(&["-p", p.as_str()][..], p.as_str()), (&[], NGINX_PREFIX)] {
+            let at = at.trim_end_matches('/');
+            for (uri, root, served) in [("/r/x", format!("root {f}:5 site"), "site/r/x"), ("/a/x", format!("alias {f}:6 files/"), "files/x"), ("/d/x", format!("root default {at}/html"), "html/d/x")] {
+                let url = format!("http://a:8080{uri}");
+                let lines = explained(&strings(&[&[f.as_str(), "GET", url.as_str()], options].concat())).unwrap();
+                let said: Vec<String> = lines.into_iter().filter(|l| ["root ", "alias ", "file "].iter().any(|n| l.starts_with(n))).collect();
+                assert_eq!(said, [root, format!("file {at}/{served}")]);
+            }
+            let host = host::Prefixed(host::Os, disk::Prefixed(at.into()));
+            let main = crate::config::parse(text, &file, &host.1).unwrap();
+            let checked = twinx_engine::conf::accept(&main, &conf, &host, Vec::new()).0.unwrap();
+            assert_eq!(checked.config.servers[0].level.root, Path::new(at).join("html"));
+            assert_eq!(check(&strings(&[options, &[f.as_str()]].concat())), 0);
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
