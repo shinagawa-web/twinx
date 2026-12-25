@@ -217,11 +217,7 @@ pub fn stream_peer(host: &dyn Host, args: &[String]) -> Result<Result<(Vec<crate
     }
 }
 
-pub fn stream_upstream(host: &dyn Host, arg: &str) -> Result<Socket, String> {
-    stream_upstream_addrs(host, arg).map(|mut a| a.swap_remove(0))
-}
-
-fn stream_upstream_addrs(host: &dyn Host, arg: &str) -> Result<Vec<Socket>, String> {
+pub fn stream_upstream_addrs(host: &dyn Host, arg: &str) -> Result<Vec<Socket>, String> {
     if let Some(socket) = Socket::unix(arg).filter(|_| !arg.contains('$')) { return Ok(vec![socket]) }
     if arg.contains('$') || unix_path(arg).is_some() { return Err(format!("\"proxy_pass\" to \"{arg}\" is not implemented by twinx")) }
     let port = arg.rsplit_once(':').filter(|(host, _)| !host.is_empty() && (!host.starts_with('[') || host.ends_with(']'))).map(|p| p.1);
@@ -250,7 +246,7 @@ pub struct StreamServer {
 pub struct StreamLevel {
     pub requests: u64,
     pub responses: Option<u64>,
-    pub pass: Option<Socket>,
+    pub pass: Vec<Socket>,
     pub pass_name: Option<String>,
     pub pass_group: Option<String>,
     pub pass_var: Option<Vec<crate::piece::Piece>>,
@@ -368,7 +364,7 @@ impl Default for StreamProxyTls {
 
 impl Default for StreamLevel {
     fn default() -> StreamLevel {
-        StreamLevel { requests: 0, responses: None, pass: None, pass_name: None, pass_group: None, pass_var: None, pass_to: None, ret: None, bind: None, proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), preread_timeout: Duration::from_secs(30), proxy_protocol_timeout: Duration::from_secs(30), ssl_handshake_timeout: Duration::from_secs(60), resolver_timeout: Duration::from_secs(30), download_rate: Vec::new(), upload_rate: Vec::new(), conn_dry_run: false, conn_log_level: 4, server_name: String::new(), names: Vec::new(), name_regexes: Vec::new(), preread: false, preread_buffer: 16384, half_close: false, buffer: 16384, nodelay: true, socket_keepalive: false, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, tls: StreamTls::default(), proxy_tls: StreamProxyTls::default(), sets: Vec::new(), real_ip_from: Vec::new(), access: Vec::new(), conn_limits: Vec::new(), error_log: Vec::new(), access_log: Vec::new(), open_log_file_cache: None, cert_vars: None, resolver: None }
+        StreamLevel { requests: 0, responses: None, pass: Vec::new(), pass_name: None, pass_group: None, pass_var: None, pass_to: None, ret: None, bind: None, proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), preread_timeout: Duration::from_secs(30), proxy_protocol_timeout: Duration::from_secs(30), ssl_handshake_timeout: Duration::from_secs(60), resolver_timeout: Duration::from_secs(30), download_rate: Vec::new(), upload_rate: Vec::new(), conn_dry_run: false, conn_log_level: 4, server_name: String::new(), names: Vec::new(), name_regexes: Vec::new(), preread: false, preread_buffer: 16384, half_close: false, buffer: 16384, nodelay: true, socket_keepalive: false, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, tls: StreamTls::default(), proxy_tls: StreamProxyTls::default(), sets: Vec::new(), real_ip_from: Vec::new(), access: Vec::new(), conn_limits: Vec::new(), error_log: Vec::new(), access_log: Vec::new(), open_log_file_cache: None, cert_vars: None, resolver: None }
     }
 }
 
@@ -985,8 +981,8 @@ impl Builder<'_> {
                             let (name, port) = d.args[0].rsplit_once(':').unwrap_or_default();
                             return Err(at(port_refused(self.written(name), port)));
                         }
-                        None => match stream_upstream(self.host, &d.args[0]).map_err(|m| if m.starts_with("host not found") { format!("host not found in upstream \"{}\"", host_port(&d.args[0], 0).map_or(d.args[0].as_str(), |(name, _)| name)) } else { m }) {
-                            Ok(addr) => { self.note_host(d, &d.args[0]); p.pass = Some(addr) }
+                        None => match stream_upstream_addrs(self.host, &d.args[0]).map_err(|m| if m.starts_with("host not found") { format!("host not found in upstream \"{}\"", host_port(&d.args[0], 0).map_or(d.args[0].as_str(), |(name, _)| name)) } else { m }) {
+                            Ok(addrs) => { self.note_host(d, &d.args[0]); p.pass = addrs }
                             Err(m) if self.analysis && m.ends_with("is not implemented by twinx") => {
                                 let what = format!("no port in upstream \"{}\"", d.args[0]);
                                 self.note_refusal(&d.at, what.clone(), what, self.all_read(&[Context::Stream]))

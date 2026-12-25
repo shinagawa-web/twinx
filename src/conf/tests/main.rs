@@ -317,8 +317,8 @@ fn name_lookups_go_through_host() {
     assert_eq!(listen(&Fake, "backend:82"), Ok("10.0.0.1:82".parse().unwrap()));
     assert_eq!(listen(&Fake, "backend"), Ok("10.0.0.1:80".parse().unwrap()));
     assert_eq!(listen(&Fake, "missing:82").unwrap_err(), "host not found in \"missing:82\" of the \"listen\" directive");
-    assert_eq!(stream_upstream(&Fake, "backend:83"), Ok(Socket::Inet("10.0.0.1:83".parse().unwrap())));
-    assert_eq!(stream_upstream(&Fake, "missing:83").unwrap_err(), "host not found in upstream \"missing:83\"");
+    assert_eq!(stream_upstream_addrs(&Fake, "backend:83"), Ok(["10.0.0.1:83", "10.0.0.2:83"].map(|a| Socket::Inet(a.parse().unwrap())).to_vec()));
+    assert_eq!(stream_upstream_addrs(&Fake, "missing:83").unwrap_err(), "host not found in upstream \"missing:83\"");
     assert_eq!(real_ip_from(&Fake, "backend"), Ok(vec![crate::geo::net("10.0.0.1").unwrap(), crate::geo::net("10.0.0.2").unwrap()]));
     assert_eq!(real_ip_from(&Fake, "missing").unwrap_err(), "host not found in set_real_ip_from \"missing\"");
     assert_eq!(real_ip_from(&Fake, "255.255.255.255"), Ok(vec![crate::geo::host_net([255, 255, 255, 255].into())]));
