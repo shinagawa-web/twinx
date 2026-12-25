@@ -3083,7 +3083,7 @@ async fn send_within<W: AsyncWrite + Unpin>(to: &mut W, mut data: &[u8], wait: D
 }
 
 #[derive(Debug)]
-enum Unsent { Client(u16), Server(std::io::Error) }
+enum Unsent { Client(u16), Server(std::io::Error), File(std::io::Error) }
 
 fn broken_body(r: &Request, status: u16) -> Response {
     match status {
@@ -3091,6 +3091,25 @@ fn broken_body(r: &Request, status: u16) -> Response {
         LEFT => Response { status, logged: Some(400), ..Response::default() },
         _ => special(status),
     }
+}
+
+fn stdin_piece(file: &std::fs::File, (at, len): (u64, u64), ends: bool, out: &mut Vec<u8>) -> std::io::Result<u64> {
+    const PIECE: u64 = 32768;
+    let mut piece = vec![0u8; PIECE.min(len - at) as usize];
+    file.read_exact_at(&mut piece, at)?;
+    let at = at + piece.len() as u64;
+    crate::fastcgi::stdin(&piece, ends && at == len, out);
+    Ok(at)
+}
+
+async fn send_stdin_file<W: AsyncWrite + Unpin>(file: &std::fs::File, (mut at, len): (u64, u64), ends: bool, to: &mut W, (send, count): (Duration, &Cell<u64>)) -> Result<(), Unsent> {
+    let mut out = Vec::new();
+    while at < len {
+        out.clear();
+        at = stdin_piece(file, (at, len), ends, &mut out).map_err(Unsent::File)?;
+        send_within(to, &out, send, count).await.map_err(Unsent::Server)?;
+    }
+    Ok(())
 }
 
 async fn stream_stdin<W: AsyncWrite + Unpin>(u: &mut Unread, client: &mut Stream, to: &mut W, max: u64, (send, count): (Duration, &Cell<u64>)) -> Result<(), Unsent> {
@@ -3286,14 +3305,22 @@ type FastcgiCache<'a> = (Option<&'a Arc<crate::cache::Zone>>, (&'a str, Option<&
 async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option<&mut Stream>, (zone, key, stored, revalidate): FastcgiCache<'_>, failed: &Cell<Cause>) -> Response {
     let fail = |cause: &'static str| failed.set(Cause::Named(cause));
     body_read(r);
-    let file = r.body_file.as_ref().filter(|_| level.fastcgi_pass_request_body).map(|f| std::fs::read(f).unwrap_or_default());
-    let body = file.as_deref().unwrap_or(if level.fastcgi_pass_request_body { &r.body[..] } else { &[] });
+    let path = r.body_file.as_ref().filter(|_| level.fastcgi_pass_request_body);
+    let unreadable = |call: &str, e: std::io::Error| {
+        log_at(level, r, "crit", &format!("{call} \"{}\" failed {}", path.map(|p| p.display().to_string()).unwrap_or_default(), os_error(&e)), "");
+        special(500)
+    };
+    let file = match path.map(|f| std::fs::File::open(f).and_then(|f| Ok((f.metadata()?.len(), f)))).transpose() { Ok(file) => file, Err(e) => return unreadable("open()", e) };
+    let body = if level.fastcgi_pass_request_body && file.is_none() { &r.body[..] } else { &[] };
     let mut unread = Lent::from(&r.shared.unread);
     let streams = level.fastcgi_pass_request_body && unread.as_ref().is_some_and(|u| !u.broken());
     let params = crate::params::Params { set: &level.fastcgi_param, headers: level.fastcgi_pass_request_headers, cached: level.fastcgi_cache.is_some(), conditions: revalidate.map(|e| e.conditions()).unwrap_or_default() };
     let mut req = ASKED.with_borrow_mut(Vec::pop).unwrap_or_default();
     params.fastcgi(&mut req, r, &Sent::default(), level.fastcgi_keep_conn, body.len());
-    crate::fastcgi::stdin(body, !streams, &mut req);
+    let rest = match &file {
+        Some((len, file)) => match stdin_piece(file, (0, *len), !streams, &mut req) { Ok(at) => Some((file, (at, *len))).filter(|_| at < *len), Err(e) => return unreadable("pread()", e) },
+        None => { crate::fastcgi::stdin(body, !streams, &mut req); None }
+    };
     let tag = r.shared.updated.unwrap_or(level as *const Level as usize);
     let (host, up) = match &f.url {
         None => (Cow::Borrowed(f.host.as_str()), f.upstream.renewed()),
@@ -3362,7 +3389,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
                 return gave(if late { 504 } else { 502 }, &mut seen)
             }
         } };
-        if streams && level.tcp_nodelay { s.set_nodelay(); }
+        if (streams || rest.is_some()) && level.tcp_nodelay { s.set_nodelay(); }
         let (mut buf, mut out, mut caught, mut headed, mut big, mut late) = (Vec::new(), Vec::new(), false, false, false, false);
         seen.mark(0);
         let (mut received, mut emptied, mut body_from, wrote) = (0usize, 0usize, None, Cell::new(0));
@@ -3377,10 +3404,11 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
                 let link = RefCell::new(stream);
                 let mut from = Writing(&link);
                 let went = crate::stream::at_once(send_within(&mut from, &req, level.fastcgi_send_timeout, &wrote)).await.transpose()?.is_some();
-                whole = went && !streams;
-                let (mut sending, mut over) = (!went || streams && feeding.is_some(), false);
+                whole = went && !streams && rest.is_none();
+                let (mut sending, mut over) = (!went || rest.is_some() || streams && feeding.is_some(), false);
                 let mut upload = std::pin::pin!(async {
                     if !went { Box::pin(send_within(&mut Writing(&link), &req[wrote.get() as usize..], level.fastcgi_send_timeout, &wrote)).await.map_err(Unsent::Server)?; }
+                    if let Some((file, left)) = rest { Box::pin(send_stdin_file(file, left, !streams, &mut Writing(&link), (level.fastcgi_send_timeout, &wrote))).await?; }
                     let (Some(u), Some(c)) = (unread.as_mut(), feeding.as_deref_mut()) else { return Ok(()) };
                     Box::pin(stream_stdin(u, c, &mut Writing(&link), level.max_body, (level.fastcgi_send_timeout, &wrote))).await
                 });
@@ -3456,6 +3484,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
                                 match sent {
                                     Ok(()) => whole = true,
                                     Err(Unsent::Client(status)) => { client_failed = Some(status); return Ok(false) }
+                                    Err(Unsent::File(e)) => return Err(e),
                                     Err(Unsent::Server(e)) if head.is_none() && e.kind() == std::io::ErrorKind::TimedOut => return Err(e),
                                     Err(Unsent::Server(e)) => lost = Some(e),
                                 }
@@ -13719,6 +13748,29 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             assert_eq!((resp.status, resp.upstream_addr, resp.upstream_status, resp.proxy_host), (204, Some(addr.to_string()), Some("204".to_string()), Some(host)), "{directives}");
             assert_eq!(got.join().unwrap().replace(&addr.to_string(), "ADDR"), want, "{directives}");
         }
+    }
+
+    #[test]
+    fn sends_fastcgi_stdin_of_a_file_in_pieces() {
+        let path = std::env::temp_dir().join(format!("twinx-stdin-pieces-{}", std::process::id()));
+        for len in [0, 1000, 32768, 65535, 65536, 100_000] {
+            let body: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            std::fs::write(&path, &body).unwrap();
+            let file = std::fs::File::open(&path).unwrap();
+            for ends in [true, false] {
+                let (mut at, mut got, mut want) = (0, Vec::new(), Vec::new());
+                loop {
+                    let mut out = Vec::new();
+                    at = stdin_piece(&file, (at, len), ends, &mut out).unwrap();
+                    assert!(out.len() <= 32768 + 16);
+                    got.extend(out);
+                    if at == len { break }
+                }
+                crate::fastcgi::stdin(&body, ends, &mut want);
+                assert!(got == want, "{len} {ends}");
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
