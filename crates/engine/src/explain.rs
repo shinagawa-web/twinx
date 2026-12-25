@@ -6,7 +6,7 @@ use crate::conf::stream::StreamRead;
 use crate::conf::{Accepted, OpOf, ReadConfig, ReadLevel, ReadLocation, ReadServer, StreamMaps, Written};
 use crate::location::Match;
 use crate::piece::Piece;
-use crate::request::{Head, NameFlags, authority, h2_header, h2_hop, h3_authority, parse_switching};
+use crate::request::{Head, NameFlags, authority, h2_header, h2_hop, h3_authority, parse_at_ends};
 use crate::route;
 use crate::server_name::ServerName;
 
@@ -458,7 +458,7 @@ pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>
     };
     let reading = Reading::new(ask, sni.as_deref(), default, server_of);
     let flags_of = |s: Option<&ReadServer>| NameFlags::of(s.filter(|_| !h2).map_or(first, |s| &s.level));
-    let parsed = parse_switching(to, head.as_bytes(), first.merge_slashes, h2, flags_of(reading.first), |host| flags_of(reading.after_host(host)));
+    let parsed = parse_at_ends(to, head.as_bytes(), &[], first.merge_slashes, h2, None, |host| flags_of(host.map_or(reading.first, |h| reading.after_host(h))));
     if let Err(status) = parsed && status != 405 { return Ok(Err(status)) }
     if h2 {
         headers.retain(|(n, _)| host_header.is_none() && n.eq_ignore_ascii_case("host"));
