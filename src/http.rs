@@ -10878,14 +10878,18 @@ pub(crate) mod tests {
                     let (mut client, task) = served_by(&passing(addr, &format!("{directives} access_log {} f;", log.display()))).await;
                     client.write_all(HTTP11.as_bytes()).await.unwrap();
                     let (mut came, mut buf) = (0, [0; 512]);
-                    if reads == 0 { tokio::time::sleep(Duration::from_millis(60)).await; }
+                    if reads == 0 {
+                        let asked = Instant::now();
+                        while count.lock().unwrap()[2] == 0 { assert!(asked.elapsed() < Duration::from_secs(8)); tokio::time::sleep(Duration::from_millis(1)).await; }
+                        for _ in 0..32 { tokio::task::yield_now().await; }
+                    }
                     for _ in 0..reads { came += client.read(&mut buf).await.unwrap(); }
                     if pieces.len() == 3 { tokio::time::sleep(Duration::from_millis(60)).await; }
                     if resets { socket2::SockRef::from(&client).set_linger(Some(Duration::ZERO)).unwrap(); }
                     drop(client);
                     within(Some(Duration::from_secs(1)), task).await.unwrap().unwrap();
                     let text = logged(&log);
-                    let line: Vec<usize> = text.split(' ').take(6).map(|n| n.parse().unwrap()).collect();
+                    let line: Vec<usize> = text.split(' ').take(6).map(|n| n.parse().unwrap_or_else(|e| panic!("{e}: {reads} {directives} {text}"))).collect();
                     assert!(text.starts_with(&format!("{status} ")) && line[2] >= came && (reads > 0 || line[2] == 0) && line[1] <= line[2] && line[4] < 2 * big.len(), "{pieces:.0?} {text}");
                 });
                 let started = Instant::now();
