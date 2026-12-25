@@ -927,7 +927,14 @@ async fn imap(server: &Server, mut io: Io, salt: &str, client: &Client) -> Resul
         let only = io.ssl.is_none() && server.starttls == Starttls::Only;
         let credentials = match command.as_str() {
             "LOGIN" if args.len() == 2 && !only => Some(Credentials { login: args[0].clone(), passwd: args[1].clone(), method: "plain" }),
-            "AUTHENTICATE" if !only => authenticate(server, &mut io, args, salt, "+ ").await?,
+            "AUTHENTICATE" if !only => match authenticate(server, &mut io, args, salt, "+ ").await {
+                Err(Closed::TooLong) => {
+                    io.send(&[tag.as_slice(), b"BAD invalid command\r\n"].concat()).await?;
+                    io.close().await;
+                    return Ok(())
+                }
+                credentials => credentials?,
+            },
             "LOGIN" | "AUTHENTICATE" => None,
             _ => {
                 let (reply, next) = Session { server, tls: io.ssl.is_some() }.imap_command(&tag, &command);
@@ -985,6 +992,7 @@ async fn pop3(server: &Server, mut io: Io, salt: &str, client: &Client) -> Resul
     io.cr_ends = true;
     loop {
         let line = match io.line().await {
+            Err(Closed::TooLong) => { io.send(INVALID).await?; io.close().await; return Ok(()) }
             Err(Closed::Invalid) => {
                 user = None;
                 io.send(INVALID).await?;
@@ -1008,7 +1016,7 @@ async fn pop3(server: &Server, mut io: Io, salt: &str, client: &Client) -> Resul
             "AUTH" if args.is_empty() && !only => { io.send(&server.replies.methods).await?; continue }
             "AUTH" if !only => match authenticate(server, &mut io, args, salt, "+ ").await {
                 Err(Closed::Invalid) if !too_many(server, &mut errors) => None,
-                Err(Closed::Invalid) => { io.send(INVALID).await?; io.close().await; return Ok(()) }
+                Err(Closed::Invalid | Closed::TooLong) => { io.send(INVALID).await?; io.close().await; return Ok(()) }
                 credentials => credentials?,
             },
             "USER" | "PASS" | "APOP" | "AUTH" => None,
@@ -1089,7 +1097,7 @@ async fn smtp(server: &Server, mut io: Io, salt: &str, client: &Client, log: &dy
                 Ok(Some(c)) => match login(server, io, c, (salt, &mut attempt, client), &state).await? { Some(back) => { io = back; continue } None => return Ok(()) },
                 Ok(None) => INVALID,
                 Err(Closed::Invalid) if !too_many(server, &mut errors) => INVALID,
-                Err(Closed::Invalid) => { io.send(INVALID).await?; io.close().await; return Ok(()) }
+                Err(Closed::Invalid | Closed::TooLong) => { io.send(INVALID).await?; io.close().await; return Ok(()) }
                 Err(e) => return Err(e),
             },
             "MAIL" if server.auth & NONE == 0 => {
