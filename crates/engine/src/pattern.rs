@@ -179,15 +179,26 @@ fn class_item(p: &str) -> Option<(usize, bool)> {
         Some(code) => code.bytes().take(2).take_while(u8::is_ascii_hexdigit).count(),
         None => 0,
     };
-    Some((1 + escaped.len_utf8() + digits, "dDwWsShH".contains(escaped)))
+    Some((1 + escaped.len_utf8() + digits, "dDwWsShHvV".contains(escaped)))
+}
+
+fn vertical(escape: &str) -> Option<&'static str> {
+    match escape {
+        "\\v" => Some("\\x0a-\\x0d\\x85"),
+        "\\V" => Some("\\x00-\\x09\\x0e-\\x84\\x86-\\xff"),
+        _ => None,
+    }
 }
 
 fn class(p: &str) -> Option<(String, &str)> {
     let (mut out, mut rest) = (String::from("["), p);
     if let Some(after) = rest.strip_prefix('^') { out.push('^'); rest = after }
-    let (mut first, mut low, mut high) = (true, false, false);
+    let (mut first, mut low, mut high, mut bytes) = (true, false, false, false);
     loop {
-        if !first && let Some(after) = rest.strip_prefix(']') { out.push(']'); return Some((out, after)) }
+        if !first && let Some(after) = rest.strip_prefix(']') {
+            out.push(']');
+            return Some((if bytes { format!("(?-u:{out})") } else { out }, after));
+        }
         first = false;
         let ranged = |p: &str| p.starts_with('-') && !p.starts_with("-]");
         if low && ranged(rest) {
@@ -198,7 +209,9 @@ fn class(p: &str) -> Option<(String, &str)> {
         let (len, set) = class_item(rest)?;
         if set && (high || ranged(&rest[len..])) { return None }
         if !set && rest.starts_with(['[', ']', '&', '~', '-']) { out.push('\\') }
-        out += &rest[..len];
+        let bytes_of = vertical(&rest[..len]);
+        bytes |= bytes_of.is_some();
+        out += bytes_of.unwrap_or(&rest[..len]);
         (rest, low, high) = (&rest[len..], !set && !high, false);
     }
 }
@@ -217,7 +230,11 @@ fn classes(p: &str, end: &str) -> Result<String, regex::Error> {
             b'$' => { out += end; after }
             _ => {
                 let len = after.chars().next().map_or(0, char::len_utf8);
-                out += &rest[i..i + 1 + len];
+                let escape = &rest[i..i + 1 + len];
+                match vertical(escape) {
+                    Some(set) => { out += "(?-u:["; out += set; out += "])" }
+                    None => out += escape,
+                }
                 &after[len..]
             }
         };
@@ -471,5 +488,34 @@ mod tests {
         let is = |p: &str, s: &[u8]| bytes_regex(p, false).unwrap().is_match(s, &Steps::default()).unwrap();
         assert!(is("^[\\p{L}&&]+$", b"a&\xe9") && !is("[\\p{L}&&]", b"1") && is("^[[\\PL]+$", b"[1") && is("^[\\Qa\\E-c]$", b"b"));
         for p in ["[[:nope:]]", "[[.a.]]", "[[=a=]]", "[[.a.]](?!b)", "[A-[:digit:]]", "[[:digit:]-z]", "[\\d-z]", "[\\p{L}-z]", "[b-a]", "[a--b]", "[\\w--]", "[a", "[]", "[^]", "[a&&"] { assert!(bytes_regex(p, false).is_err(), "{p}"); }
+    }
+
+    #[test]
+    fn vertical_space_is_a_set_of_bytes() {
+        let patterns = [
+            "\\v", "\\V", "^\\v$", "^\\V+$", "a\\vb", "a\\Vb", "\\v{2}", "\\v?b", "\\\\v", "\\\\\\v", "(\\v)(\\V)", "(?i)\\V", "[\\v]", "[\\V]", "[^\\v]", "[^\\V]", "[\\v\\V]", "[^\\v\\V]", "[a\\v]", "[\\va-c]", "[a-c\\V]", "[]\\v]",
+            "[\\v-]", "[-\\v]", "[\\v&&a]", "[\\\\v]", "[\\d\\v]", "[^\\w\\v]", "[[:alpha:]\\v]", "(?i)[k\\v]", "[\\v]+$", "\\Q\\v\\E", "\\Q[\\v]\\E", "[\\Q\\v\\E]",
+        ];
+        let mut subjects: Vec<Vec<u8>> = (0..=255u8).flat_map(|c| [vec![c], vec![b'a', c, b'b']]).collect();
+        subjects.extend([&b""[..], b"ab", b"\r\n", b"\\v", b"[\\v]", b"\xc2\x85", b"\n\x85b"].map(<[u8]>::to_vec));
+        let steps = Steps::default();
+        for p in patterns {
+            for caseless in [false, true] {
+                let own = Backtrack::new(p, caseless).unwrap_or_else(|e| panic!("{}", e.shown(p)));
+                let re = bytes_regex(p, caseless).unwrap();
+                assert!(matches!(re, BytesRegex::Plain(..)), "{p}");
+                let whole = usize::from(p.ends_with('$'));
+                for s in &subjects {
+                    let expected = own.find(s, &steps).unwrap();
+                    let all = |re: &BytesRegex| re.captures(s, &steps).unwrap().map(|c| (whole..c.count()).map(|i| c.get(i).to_vec()).collect::<Vec<_>>());
+                    let expected = expected.map(|spans| spans.into_iter().skip(whole).map(|r| r.map_or(&b""[..], |r| &s[r]).to_vec()).collect::<Vec<_>>());
+                    assert_eq!(all(&re), expected, "{p} {caseless} {s:x?}");
+                    if !caseless && !(p.ends_with('$') && s.ends_with(b"\n")) { assert_eq!(all(&BytesRegex::as_written(p).unwrap()), expected, "{p} {s:x?}"); }
+                }
+            }
+        }
+        for p in ["[\\v-z]", "[\\V-z]", "[+-\\v]", "[+-\\V]"] {
+            assert!(bytes_regex(p, false).is_err() && BytesRegex::as_written(p).is_err(), "{p}");
+        }
     }
 }
