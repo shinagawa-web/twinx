@@ -2531,7 +2531,10 @@ async fn auth_request(server: &Server, level: &Level, to: &mut Cow<'_, Request>)
     let (mut resp, at, mut moved) = run_subrequest(server, &mut sub).await;
     log_subrequest(at, moved.as_deref().unwrap_or(&sub), &to.method, &mut resp, true);
     if !level.auth_request_set.is_empty() {
-        let mut done = Cow::Borrowed(moved.as_deref().unwrap_or(&sub));
+        note_subrequest(&mut resp, true);
+        let done = moved.as_deref_mut().unwrap_or(&mut sub);
+        pass_states(&mut resp, done);
+        let mut done = Cow::Borrowed(&*done);
         for op in &level.auth_request_set {
             if let Op::Set(name, value) = op {
                 let value = render(value, &Scope { to: &mut done, level, now: crate::vars::Now::default() });
@@ -2603,14 +2606,18 @@ async fn run_subrequest<'a>(server: &'a Server, sub: &mut Request) -> (Box<Respo
     (resp, at, moved)
 }
 
-fn log_subrequest(at: &Level, done: &Request, method: &str, resp: &mut Response, head_only: bool) {
-    if !at.log_subrequest || at.access_log.is_empty() { return }
+fn note_subrequest(resp: &mut Response, head_only: bool) {
     if let Some(mut rest) = resp.rest.take() {
         let came = rest.answer.len() - rest.end;
         note(resp, &mut rest, came);
         if head_only && rest.store.is_none() && let Some(b) = resp.upstream_bytes.as_mut().and_then(|b| b.last_mut()) { b[0] = 0; }
         resp.rest = Some(rest);
     }
+}
+
+fn log_subrequest(at: &Level, done: &Request, method: &str, resp: &mut Response, head_only: bool) {
+    if !at.log_subrequest || at.access_log.is_empty() { return }
+    note_subrequest(resp, head_only);
     let logged = Request { method: method.to_string(), ..done.clone() };
     let sent = Sent {
         status: resp.logged.unwrap_or(resp.status), ctype: resp.ctype.clone(), headers: resp.headers.clone(), upstream: resp.upstream.clone(),
