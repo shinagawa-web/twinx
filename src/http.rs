@@ -690,9 +690,8 @@ fn serving(config: Arc<Config>, stream: TcpStream, tls: bool, (addr, local, peer
         } else { None };
         let _proxied = proxied;
         let left = || default_server(&config, addr).level.client_header_timeout.saturating_sub(arrived.elapsed());
-        let plain = if tls { Box::pin(tokio::time::timeout(left(), crate::tls::plain(&stream))).await } else { Ok(Some(true)) };
-        if plain.is_err() { crate::tls::timed_out(default_server(&config, addr), peer, addr); }
-        let Ok(Some(plain)) = plain else { return };
+        let plain = if tls { Box::pin(tokio::time::timeout(left(), crate::tls::plain(&stream))).await } else { Ok(Ok(true)) };
+        let Some(plain) = crate::tls::unread(plain, default_server(&config, addr), peer, addr) else { return };
         if !plain && !crate::unix::is(&addr) && nodelay_settled(&config, addr, true) { let _ = stream.set_nodelay(true); }
         let accepted = if !plain { Box::pin(crate::tls::accept(stream, &config, addr, peer, left())).await.map(|(s, mut ssl)| (s, std::mem::take(&mut ssl.early_data), Some(Arc::new(ssl)))) } else { Some((Stream::Tcp(stream), ahead, None)) };
         let Some((stream, early, ssl)) = accepted else { return };
