@@ -3200,7 +3200,11 @@ async fn sliced(level: &Level, r: &Request, prefix: &str) -> Response {
     let probe = Response { status: 200, headers: first.headers.clone(), told: Some(Some(complete as usize)), ranges: true, single_range: true, ..Response::default() };
     let wanted = match ranges_asked(r, &probe) {
         Some((_, Ok(Some(ranges)))) if ranges.len() == 1 && level.max_ranges.is_none_or(|m| m > 0) => Some(ranges[0]),
-        Some((_, Err(()))) => return first,
+        Some((_, Err(()))) if r.shared.subrequest || level.max_ranges == Some(0) => return first,
+        Some((_, Err(()))) if start > 0 => {
+            first.told = Some(Some(complete as usize));
+            return first
+        }
         _ => None,
     };
     if r.method == "HEAD" {
