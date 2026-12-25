@@ -61,7 +61,7 @@ impl Builder<'_> {
                     if since("1.23") { self.obsolete.append(&mut redefined) }
                 }
                 "server_name" => {
-                    if s.names.is_empty() { let first = host_named(self.host, &d.args[0]); s.name = first.strip_prefix('.').unwrap_or(&first).into(); }
+                    if s.names.is_empty() { let first = host_named(self.host, &d.args[0]); s.name = if first.starts_with('~') { first.into() } else { first.strip_prefix('.').unwrap_or(&first).to_ascii_lowercase().into() }; }
                     for n in &d.args {
                         let found = server_name(&host_named(self.host, n));
                         if n.contains('/') && !found.as_ref().is_err_and(|e| e.ends_with("is invalid")) { self.obsolete.push(format!("server name \"{n}\" has suspicious symbols in {}", d.at)) }
