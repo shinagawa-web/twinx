@@ -733,7 +733,7 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
     frame(&mut settings, SETTINGS, &values);
     if control.write_all(&settings).await.is_err() { return }
     let level = &crate::http::default_server(&config, listen).level;
-    let session = Rc::new(Session { table: RefCell::new(Table::default()), grew: Notify::new(), decoder: RefCell::new(None), blocked: Cell::new(0), limits: level.large_header_buffers, headers: level.max_headers, timeout: level.client_header_timeout, conn: conn.clone(), config: config.clone(), addrs, early });
+    let session = Rc::new(Session { table: RefCell::new(Table::default()), grew: Notify::new(), decoder: RefCell::new(None), blocked: Cell::new(0), limits: level.large_header_buffers, headers: level.max_headers, timeout: crate::http::server_when_read(&config, listen, addrs.3.as_deref(), None).level.client_header_timeout, conn: conn.clone(), config: config.clone(), addrs, early });
     let (peers, uni_session) = (conn.clone(), session.clone());
     crate::clock::spawn_local(async move {
         while let Ok(uni) = peers.accept_uni().await {
@@ -831,8 +831,9 @@ async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAd
     let mut frames = Frames { buf: small(), ..Frames::default() };
     let (number_of, size) = session.limits;
     let mut scan = Scan::new(&session.table, size, number_of * size, session.headers);
+    let mut wait = Wait::default();
     let (block, over, skip) = loop {
-        match read_checked(&mut recv, &mut frames, Some(&mut scan), true).await {
+        match read_head(&mut recv, &mut frames, &mut scan, (session, &mut wait)).await {
             Some(Ok((HEADERS, block))) => break (block, false, false),
             Some(Err(Broken::Large)) => break (Vec::new(), true, true),
             Some(Err(Broken::Invalid)) => break (Vec::new(), false, true),
@@ -847,28 +848,31 @@ async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAd
                 let _ = send.reset(code.into());
                 return session.cancel(sid);
             }
-            Some(Err(Broken::Blocked(required))) => match session.wait(required, &mut recv).await {
+            Some(Err(Broken::Blocked(required))) => match session.wait(required, &mut recv, &mut wait).await {
                 Ok(true) => {}
                 Ok(false) => {
                     let _ = send.reset(NO_ERROR.into());
                     return session.cancel(sid);
                 }
-                Err(code) => {
+                Err(Broken::Field(code)) => {
                     let _ = send.reset(code.into());
                     return session.cancel(sid);
                 }
+                Err(_) => return Box::pin(late((send, recv), from, session, (connected, number), (Block::default(), &wait))).await,
             },
+            Some(Err(Broken::Late)) => return Box::pin(late((send, recv), from, session, (connected, number), (scan.seen(&frames.buf), &wait))).await,
             None => return,
         }
     };
     let fields = if skip { Block::default() } else {
-        match session.fields(&block, sid, &mut recv).await {
+        match session.fields(&block, sid, &mut recv, &mut wait).await {
             Ok(Some(fields)) => fields,
             Ok(None) => Block::default(),
-            Err(code) => {
+            Err(Broken::Field(code)) => {
                 let _ = send.reset(code.into());
                 return session.cancel(sid);
             }
+            Err(_) => return Box::pin(late((send, recv), from, session, (connected, number), (Block::default(), &wait))).await,
         }
     };
     let length = framed(block.len());
@@ -966,6 +970,49 @@ async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAd
 }
 
 #[derive(Default)]
+struct Wait { until: Option<tokio::time::Instant>, heard: usize }
+
+impl Wait {
+    fn deadline(&mut self, timeout: impl FnOnce() -> std::time::Duration) -> tokio::time::Instant {
+        *self.until.get_or_insert_with(|| tokio::time::sleep(timeout()).deadline())
+    }
+}
+
+fn asked_host(fields: &Block) -> Option<Option<String>> {
+    if !fields.fields().any(|(name, _)| !name.starts_with(b":")) { return None }
+    let named = |wanted: &[u8]| fields.fields().find(|f| f.0 == wanted).map(|f| crate::vars::text(f.1));
+    Some(named(b":authority").or_else(|| named(b"host")).and_then(|host| twinx_engine::request::valid_host(&host)))
+}
+
+async fn late((mut send, mut recv): (SendStream, RecvStream), from: (SocketAddr, bool), session: &Session, (connected, number): (Instant, u64), (fields, wait): (Block, &Wait)) {
+    const LATE: &str = "client timed out (110: Connection timed out) while";
+    let _ = send.reset(GENERAL_PROTOCOL_ERROR.into());
+    let _ = recv.stop(NO_ERROR.into());
+    session.cancel(recv.id().into());
+    let (config, listen, addrs) = (&session.config, session.addrs.0, session.addrs(from));
+    let default = crate::http::default_server(config, listen);
+    if wait.heard == 0 {
+        return crate::http::log_connection(&default.level.error_log, "info", &format!("{LATE} waiting for request"), addrs.2, listen);
+    }
+    let host = asked_host(&fields);
+    let server = crate::http::server_when_read(config, listen, addrs.3.as_deref(), host.as_ref().and_then(|h| h.as_deref()));
+    let level = if host.as_ref().is_some_and(Option::is_some) { &server.level } else { &default.level };
+    let mut about = format!(", client: {}, server: {}", addrs.2.0.ip(), server.name);
+    let named = |wanted: &[u8]| fields.fields().find(|f| f.0 == wanted).map(|f| crate::vars::text(f.1));
+    if let Some((method, path)) = host.and(named(b":method").zip(named(b":path"))) {
+        about += &format!(", request: \"{method} {path} HTTP/3.0\"");
+        if let Some(host) = named(b"host") { about += &format!(", host: \"{host}\""); }
+    }
+    about.push('\n');
+    crate::http::log_about(&level.error_log, "info", &format!("{LATE} reading client request"), (addrs.2.1, &about));
+    let head = fields.fields().any(|f| !f.0.starts_with(b":")).then(|| crate::h2::request(fields.fields(), false, b"HTTP/3.0")).flatten();
+    let (request, made, authority) = head.map_or_else(|| (crate::h2::Asked::refused(), 0, None), |h| (h.asked, h.made, h.authority));
+    let origin = Origin { connected, number, made, authority, length: wait.heard, reading: None, held: Default::default(), refuse: Some(408), expired: None, received: None, fields: None };
+    let (_taken, sent) = crate::h2::sending(0);
+    crate::h2::exchange(session.config.clone(), (request, encode), (None, || {}), addrs, origin, |_| {}, sent).await;
+}
+
+#[derive(Default)]
 struct Parts { first: Option<Part>, rest: VecDeque<Part> }
 
 impl Parts {
@@ -1051,7 +1098,7 @@ async fn finished(recv: &mut RecvStream, buf: &mut Vec<u8>) -> bool {
 }
 
 #[derive(Debug, PartialEq)]
-enum Broken { Reset, Bad, Field(u32), Large, Blocked(u64), Invalid }
+enum Broken { Reset, Bad, Field(u32), Large, Blocked(u64), Invalid, Late }
 
 fn first_refusal<'a>(fields: impl Iterator<Item = (&'a [u8], &'a [u8])>, mut left: usize, mut headers: usize) -> Option<Broken> {
     for (name, value) in fields {
@@ -1069,6 +1116,17 @@ struct Scan<'a> { at: usize, limit: usize, left: usize, headers: usize, prefix: 
 impl<'a> Scan<'a> {
     fn new(table: &'a RefCell<Table>, limit: usize, left: usize, headers: usize) -> Self {
         Scan { at: 0, limit, left, headers, prefix: None, table }
+    }
+
+    fn seen(&self, buf: &[u8]) -> Block {
+        let (mut at, mut fields) = (0, Block::default());
+        let Some((_, base)) = self.prefix else { return fields };
+        let _ = read_varint(buf, &mut at).zip(read_varint(buf, &mut at));
+        let (payload, table) = (&buf[at..], self.table.borrow());
+        at = 0;
+        let _ = prefixed(payload, &mut at, 8).and_then(|_| prefixed(payload, &mut at, 7));
+        while at < self.at && line(payload, &mut at, self.limit, &table, base, &mut fields).is_ok() {}
+        fields
     }
 
     fn check(&mut self, payload: &[u8]) -> Result<(), Broken> {
@@ -1200,6 +1258,26 @@ async fn read_checked(recv: &mut RecvStream, frames: &mut Frames, mut scan: Opti
     }
 }
 
+async fn read_head(recv: &mut RecvStream, frames: &mut Frames, scan: &mut Scan<'_>, (session, wait): (&Session, &mut Wait)) -> Option<Result<(u64, Vec<u8>), Broken>> {
+    loop {
+        if let Some(next) = frames.next(&mut Some(&mut *scan), true) { return Some(next) }
+        let chunk = tokio::select! {
+            biased;
+            chunk = recv.read_chunk(usize::MAX, true) => chunk,
+            () = async { tokio::time::sleep_until(wait.deadline(|| session.header_timeout(&scan.seen(&frames.buf)))).await } => return Some(Err(Broken::Late)),
+        };
+        match chunk {
+            Ok(Some(chunk)) => {
+                wait.heard += chunk.bytes.len();
+                frames.buf.extend_from_slice(&chunk.bytes);
+            }
+            Ok(None) if frames.idle() => return None,
+            Err(quinn::ReadError::Reset(_)) => return Some(Err(Broken::Reset)),
+            _ => return Some(Err(Broken::Bad)),
+        }
+    }
+}
+
 fn read_varint(buf: &[u8], at: &mut usize) -> Option<u64> {
     let first = *buf.get(*at)?;
     let len = 1 << (first >> 6);
@@ -1258,6 +1336,11 @@ impl Session {
         (self.addrs.0, self.addrs.1, (peer, self.addrs.2.1), if early { Some(self.early.clone()) } else { self.addrs.3.clone() })
     }
 
+    fn header_timeout(&self, fields: &Block) -> std::time::Duration {
+        let Some(Some(host)) = asked_host(fields) else { return self.timeout };
+        crate::http::server_when_read(&self.config, self.addrs.0, self.addrs.3.as_deref(), Some(&host)).level.client_header_timeout
+    }
+
     fn instruct(&self, bytes: &[u8]) {
         let mut decoder = self.decoder.borrow_mut();
         let outbox = decoder.get_or_insert_with(|| {
@@ -1298,18 +1381,18 @@ impl Session {
         self.grew.notify_waiters();
     }
 
-    async fn wait(&self, required: u64, recv: &mut RecvStream) -> Result<bool, u32> {
+    async fn wait(&self, required: u64, recv: &mut RecvStream, wait: &mut Wait) -> Result<bool, Broken> {
         if required <= self.table.borrow().inserted() { return Ok(true) }
-        Box::pin(self.grown(required, recv)).await
+        Box::pin(self.grown(required, recv, wait)).await
     }
 
-    async fn grown(&self, required: u64, recv: &mut RecvStream) -> Result<bool, u32> {
+    async fn grown(&self, required: u64, recv: &mut RecvStream, wait: &mut Wait) -> Result<bool, Broken> {
         if self.blocked.get() == MAX_BLOCKED_STREAMS {
             self.conn.close(DECOMPRESSION_FAILED.into(), b"too many blocked streams");
-            return Err(DECOMPRESSION_FAILED);
+            return Err(Broken::Field(DECOMPRESSION_FAILED));
         }
         self.blocked.set(self.blocked.get() + 1);
-        let deadline = tokio::time::Instant::now() + self.timeout;
+        let deadline = wait.deadline(|| self.timeout);
         let mut open = true;
         let waited = loop {
             let grew = self.grew.notified();
@@ -1317,18 +1400,18 @@ impl Session {
             tokio::select! {
                 () = grew => {}
                 reset = recv.received_reset(), if open => if reset.is_ok_and(|r| r.is_some()) { break Ok(false) } else { open = false },
-                _ = self.conn.closed() => break Err(GENERAL_PROTOCOL_ERROR),
-                () = tokio::time::sleep_until(deadline) => break Err(GENERAL_PROTOCOL_ERROR),
+                _ = self.conn.closed() => break Err(Broken::Field(GENERAL_PROTOCOL_ERROR)),
+                () = tokio::time::sleep_until(deadline) => break Err(Broken::Late),
             }
         };
         self.blocked.set(self.blocked.get() - 1);
         waited
     }
 
-    async fn fields(&self, block: &[u8], sid: u64, recv: &mut RecvStream) -> Result<Option<Block>, u32> {
-        let (required, base, at) = self.table.borrow().prefix(block)?;
-        if !self.wait(required, recv).await? { return Ok(None) }
-        let fields = self.table.borrow().fields(block, at, base, self.limits.1, self.limits.0 * self.limits.1)?;
+    async fn fields(&self, block: &[u8], sid: u64, recv: &mut RecvStream, wait: &mut Wait) -> Result<Option<Block>, Broken> {
+        let (required, base, at) = self.table.borrow().prefix(block).map_err(Broken::Field)?;
+        if !self.wait(required, recv, wait).await? { return Ok(None) }
+        let fields = self.table.borrow().fields(block, at, base, self.limits.1, self.limits.0 * self.limits.1).map_err(Broken::Field)?;
         if required > 0 {
             let mut out = Vec::new();
             write_integer(&mut out, 0x80, 7, sid as usize);
