@@ -1328,7 +1328,7 @@ impl Session {
     async fn fields(&self, block: &[u8], sid: u64, recv: &mut RecvStream) -> Result<Option<Block>, u32> {
         let (required, base, at) = self.table.borrow().prefix(block)?;
         if !self.wait(required, recv).await? { return Ok(None) }
-        let fields = self.table.borrow().fields(block, at, base, self.limits.1)?;
+        let fields = self.table.borrow().fields(block, at, base, self.limits.1, self.limits.0 * self.limits.1)?;
         if required > 0 {
             let mut out = Vec::new();
             write_integer(&mut out, 0x80, 7, sid as usize);
@@ -1449,9 +1449,9 @@ impl Table {
         (required != 0).then_some(required)
     }
 
-    fn fields(&self, block: &[u8], mut at: usize, base: u64, limit: usize) -> Result<Block, u32> {
+    fn fields(&self, block: &[u8], mut at: usize, base: u64, limit: usize, room: usize) -> Result<Block, u32> {
         let mut fields = Block::spare();
-        while at < block.len() {
+        while at < block.len() && fields.bytes.len() <= room {
             line(block, &mut at, limit, self, base, &mut fields).map_err(|short| match short { Short::Bad(code) => code, Short::More => DECOMPRESSION_FAILED })?;
         }
         Ok(fields)
@@ -2373,7 +2373,7 @@ mod tests {
 
     fn decode(table: &Table, block: &[u8]) -> Result<Fields, u32> {
         let (_, base, at) = table.prefix(block)?;
-        table.fields(block, at, base, 8192).map(|b| b.fields().map(|(n, v)| (n.to_vec(), v.to_vec())).collect())
+        table.fields(block, at, base, 8192, usize::MAX).map(|b| b.fields().map(|(n, v)| (n.to_vec(), v.to_vec())).collect())
     }
 
     fn texts(fields: &Fields) -> Vec<String> {
@@ -2390,7 +2390,7 @@ mod tests {
         assert!(decode(&table, &[0x00, 0x00, 0xff, 0x7f]).is_err());
         assert!(decode(&table, &[0x00, 0x00, 0x10]).is_err());
         assert!(decode(&table, &[0x00, 0x00, 0x51, 0x05, b'/']).is_err());
-        assert_eq!(table.fields(&[0x23, b'x', b'-', b'a', 0x01, b'b'], 0, 0, 2).unwrap_err(), EXCESSIVE_LOAD);
+        assert_eq!(table.fields(&[0x23, b'x', b'-', b'a', 0x01, b'b'], 0, 0, 2, usize::MAX).unwrap_err(), EXCESSIVE_LOAD);
         let empty = RefCell::new(Table::default());
         let partial = [0x00, 0x00, 0xd1, 0x23, b'x', b'-', b'a', 0x7f, 0xd9, 0x03, b'v'];
         assert_eq!(Scan::new(&empty, 512, usize::MAX, usize::MAX).check(&partial), Err(Broken::Field(EXCESSIVE_LOAD)));
@@ -2492,6 +2492,20 @@ mod tests {
         let mut table = shared.into_inner();
         table.evict(34);
         assert_eq!(decode(&table, &[0x03, 0x00, 0x81]), Err(DECOMPRESSION_FAILED));
+    }
+
+    #[test]
+    fn a_whole_field_section_is_expanded_up_to_the_limit() {
+        let mut table = Table { capacity: MAX_TABLE_CAPACITY, ..Table::default() };
+        assert!(table.insert(b"x-a".to_vec(), vec![b'v'; 3997]).is_ok());
+        let block = [&[0x02, 0x00][..], &[0x80; 10_000]].concat();
+        let (_, base, at) = table.prefix(&block).unwrap();
+        let fields = table.fields(&block, at, base, 8192, 32_768).unwrap();
+        assert_eq!((fields.ends.len(), fields.bytes.len()), (9, 36_000));
+        assert_eq!(first_refusal(fields.fields(), 32_768, usize::MAX), Some(Broken::Large));
+        let fields = table.fields(&block[..10], at, base, 8192, 32_000).unwrap();
+        assert_eq!((fields.ends.len(), fields.bytes.len()), (8, 32_000));
+        assert_eq!(first_refusal(fields.fields(), 32_000, usize::MAX), None);
     }
 
     #[test]
