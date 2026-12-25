@@ -1,5 +1,4 @@
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
 
 pub use twinx_engine::autoindex::*;
 
@@ -24,10 +23,10 @@ pub struct Html {
     pub offset: i64,
 }
 
-pub fn list(dir: &Path, uri: &[u8], format: Format, html_as: Html, callback: &str) -> std::io::Result<Vec<u8>> {
+pub fn list(dir: std::fs::ReadDir, uri: &[u8], format: Format, html_as: Html, callback: &str) -> std::io::Result<Vec<u8>> {
     use std::os::unix::fs::MetadataExt;
     let mut entries = Vec::new();
-    for de in std::fs::read_dir(dir)? {
+    for de in dir {
         let de = de?;
         let name = de.file_name().as_bytes().to_vec();
         if name.starts_with(b".") { continue }
@@ -210,11 +209,10 @@ mod tests {
         std::fs::write(dir.join("a"), "xy").unwrap();
         std::fs::write(dir.join(".hidden"), "").unwrap();
         std::os::unix::fs::symlink(dir.join("gone"), dir.join("broken")).unwrap();
-        let body = String::from_utf8(list(&dir, b"/", Format::Xml, EXACT, "").unwrap()).unwrap();
+        let body = String::from_utf8(list(std::fs::read_dir(&dir).unwrap(), b"/", Format::Xml, EXACT, "").unwrap()).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         let names: Vec<_> = body.lines().filter_map(|l| l.split('>').nth(1)?.split('<').next()).filter(|n| !n.is_empty()).collect();
         assert_eq!(names, ["sub", "a", "broken"]);
         assert!(body.contains("<other mtime"));
-        assert!(list(Path::new("/nonexistent/dir"), b"/", Format::Html, EXACT, "").is_err());
     }
 }
