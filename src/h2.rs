@@ -207,6 +207,8 @@ pub(crate) fn unhuffman(mut src: &[u8], out: &mut Vec<u8>) -> bool {
 
 pub(crate) fn integer(block: &[u8], at: &mut usize, bits: u8, length: usize) -> Result<usize, u32> {
     let (rest, prefix, length) = (&block[*at..], (1 << bits) - 1, length - *at);
+    #[cfg(test)]
+    DECODED.set(DECODED.get() + 1);
     let mut value = usize::from(rest[0]) & prefix;
     if value < prefix { *at += 1; return Ok(value) }
     for (i, &octet) in rest[1..rest.len().min(4)].iter().enumerate() {
@@ -221,6 +223,9 @@ pub(crate) const MAX_FIELD: usize = 127 + (1 << 21) - 1;
 
 #[cfg(test)]
 thread_local! { pub(crate) static AS_TEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+#[cfg(test)]
+thread_local! { static DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 pub(crate) fn hands_heads() -> bool {
     #[cfg(test)]
@@ -301,6 +306,38 @@ pub(crate) fn write_integer(out: &mut Vec<u8>, first: u8, bits: u8, mut value: u
 #[derive(Clone)]
 struct Table { entries: VecDeque<(Vec<u8>, usize)>, size: usize, used: usize, limit: usize }
 
+#[derive(Default)]
+struct Decoder {
+    fields: Block, at: usize, left: usize, seen: [bool; 4], last: usize, dropped: Option<bool>,
+    open: Option<(bool, Option<usize>)>, string: Option<(bool, usize)>, scanned: usize, strings: usize,
+}
+
+impl Decoder {
+    fn new((number, size): (usize, usize), dropped: Option<bool>) -> Decoder {
+        Decoder { fields: Block::spare(), left: number * size, last: usize::MAX, dropped, ..Decoder::default() }
+    }
+
+    fn string(&mut self, block: &[u8], length: usize, size: usize) -> Result<(), u32> {
+        let (huff, len) = match self.string {
+            Some(string) => string,
+            None => {
+                let huff = block.get(self.at).ok_or(if self.at < length { AGAIN } else { FRAME_SIZE_ERROR })? & 0x80 != 0;
+                let len = integer(block, &mut self.at, 7, length)?;
+                if len > size { return Err(ENHANCE_YOUR_CALM) }
+                *self.string.insert((huff, len))
+            }
+        };
+        if self.at + len > length { return Err(FRAME_SIZE_ERROR) }
+        let raw = block.get(self.at..self.at + len).ok_or(AGAIN)?;
+        #[cfg(test)]
+        DECODED.set(DECODED.get() + len);
+        let to = &mut self.fields.bytes;
+        if !huff { to.extend_from_slice(raw); } else if !unhuffman(raw, to) { return Err(COMPRESSION_ERROR) }
+        (self.at, self.string) = (self.at + len, None);
+        Ok(())
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Block { pub bytes: Vec<u8>, pub ends: Vec<(usize, usize)> }
 
@@ -358,54 +395,66 @@ impl Table {
         self.block(block, length, limits, None).map(|b| b.fields().map(|(n, v)| (n.to_vec(), v.to_vec())).collect())
     }
 
-    fn block(&mut self, block: &[u8], length: usize, (number, size): (usize, usize), mut dropped: Option<&mut bool>) -> Result<Block, u32> {
-        let (mut fields, mut at, mut left) = (Block::spare(), 0, number * size);
-        let (mut seen, mut last) = ([false; 4], usize::MAX);
-        let string = |at: &mut usize, to: &mut Vec<u8>| -> Result<(), u32> {
-            let huff = block.get(*at).ok_or(if *at < length { AGAIN } else { FRAME_SIZE_ERROR })? & 0x80 != 0;
-            let len = integer(block, at, 7, length)?;
-            if len > size { return Err(ENHANCE_YOUR_CALM) }
-            if *at + len > length { return Err(FRAME_SIZE_ERROR) }
-            let raw = block.get(*at..*at + len).ok_or(AGAIN)?;
-            *at += len;
-            if !huff { to.extend_from_slice(raw); } else if !unhuffman(raw, to) { return Err(COMPRESSION_ERROR) }
-            Ok(())
-        };
-        while at < block.len() {
-            let (bits, add) = match block[at] { 0x80.. => (7, false), 0x40.. => (6, true), 0x20.. => (5, false), _ => (4, false) };
-            let index = integer(block, &mut at, bits, length)?;
-            if bits == 5 {
-                if index > self.limit { return Err(COMPRESSION_ERROR) }
-                (self.size, _) = (index, self.evict(index));
-                continue;
+    fn block(&mut self, block: &[u8], length: usize, limits: (usize, usize), dropped: Option<&mut bool>) -> Result<Block, u32> {
+        let mut decoder = Decoder::new(limits, dropped.as_deref().copied());
+        let done = self.resume(block, length, limits.1, &mut decoder);
+        if let (Some(to), Some(d)) = (dropped, decoder.dropped) { *to = d; }
+        done.map(|()| decoder.fields)
+    }
+
+    fn resume(&mut self, block: &[u8], length: usize, size: usize, d: &mut Decoder) -> Result<(), u32> {
+        while d.open.is_some() || d.at < block.len() {
+            let start = d.fields.ends.last().map_or(0, |e| e.1);
+            let (add, name, whole) = if let Some((add, name)) = d.open { (add, name, false) } else {
+                let (bits, add) = match block[d.at] { 0x80.. => (7, false), 0x40.. => (6, true), 0x20.. => (5, false), _ => (4, false) };
+                let mut at = d.at;
+                let index = integer(block, &mut at, bits, length)?;
+                if bits == 5 {
+                    if index > self.limit { return Err(COMPRESSION_ERROR) }
+                    (self.size, _, d.at) = (index, self.evict(index), at);
+                    continue;
+                }
+                let named = index != 0 || bits == 7;
+                let (known, value) = if named { self.field(index).ok_or(COMPRESSION_ERROR)? } else { Default::default() };
+                d.at = at;
+                d.fields.bytes.extend_from_slice(known);
+                let name = named.then_some(d.fields.bytes.len());
+                if bits == 7 { d.fields.bytes.extend_from_slice(value); }
+                d.open = Some((add, name));
+                (add, name, bits == 7)
+            };
+            let skip = d.dropped == Some(true) && !add;
+            let name = if let Some(name) = name { name } else {
+                d.string(block, length, size)?;
+                let name = d.fields.bytes.len();
+                if skip && d.last == 0 || name == start { return Err(PROTOCOL_ERROR) }
+                if !skip { d.last = name - start; }
+                d.open = Some((add, Some(name)));
+                name
+            };
+            if !whole {
+                d.string(block, length, size)?;
+                if !skip { d.last = d.fields.bytes.len() - name; }
             }
-            let (to, start) = (&mut fields.bytes, fields.ends.last().map_or(0, |e| e.1));
-            let (known, value) = if index == 0 && bits != 7 { Default::default() } else { self.field(index).ok_or(COMPRESSION_ERROR)? };
-            to.extend_from_slice(known);
-            let skip = dropped.as_deref() == Some(&true) && !add;
-            if index == 0 && bits != 7 {
-                string(&mut at, to)?;
-                if skip && last == 0 { return Err(PROTOCOL_ERROR) }
-                last = if skip { last } else { to.len() - start };
-            }
-            let name = to.len();
-            if bits == 7 { to.extend_from_slice(value); } else {
-                if name == start { return Err(PROTOCOL_ERROR) }
-                string(&mut at, to)?;
-                last = if skip { last } else { to.len() - name };
-            }
-            left = left.checked_sub(to.len() - start).ok_or(ENHANCE_YOUR_CALM)?;
+            let to = &d.fields.bytes;
+            d.left = d.left.checked_sub(to.len() - start).ok_or(ENHANCE_YOUR_CALM)?;
             if add { self.add(&to[start..], name - start); }
-            if let Some(d) = dropped.as_deref_mut().filter(|d| !**d) { *d = drops(&to[start..name], &to[name..], &mut seen); }
-            fields.ends.push((name, to.len()));
+            if d.dropped == Some(false) { d.dropped = Some(drops(&to[start..name], &to[name..], &mut d.seen)); }
+            d.fields.ends.push((name, to.len()));
+            d.open = None;
         }
-        Ok(fields)
+        Ok(())
     }
 }
 
-fn squeeze(block: &mut Vec<u8>, limit: usize) {
-    let (mut at, mut runs, mut run) = (0, Vec::new(), None::<(usize, usize, usize, usize)>);
-    'scan: while at < block.len() {
+fn squeeze(block: &mut Vec<u8>, limit: usize, d: &mut Decoder) {
+    let (mut at, mut runs, mut run) = (d.scanned, Vec::new(), None::<(usize, usize, usize, usize)>);
+    while at < block.len() {
+        if d.strings > 0 {
+            let Ok(len) = integer(block, &mut at, 7, usize::MAX) else { break };
+            (at, d.strings) = (at + len, d.strings - 1);
+            continue;
+        }
         let start = at;
         let bits = match block[at] { 0x80.. => 7, 0x40.. => 6, 0x20.. => 5, _ => 4 };
         let Ok(index) = integer(block, &mut at, bits, usize::MAX) else { break };
@@ -416,19 +465,18 @@ fn squeeze(block: &mut Vec<u8>, limit: usize) {
             continue;
         }
         runs.extend(run.take());
-        let strings = if bits == 7 { 0 } else if index == 0 { 2 } else { 1 };
-        for _ in 0..strings {
-            if at >= block.len() { break 'scan }
-            let Ok(len) = integer(block, &mut at, 7, usize::MAX) else { break 'scan };
-            at += len;
-        }
+        d.strings = if bits == 7 { 0 } else if index == 0 { 2 } else { 1 };
     }
+    d.scanned = run.map_or(at, |r| r.0);
     runs.extend(run);
     for (first, end, min, last) in runs.into_iter().rev() {
         let mut out = Vec::with_capacity(8);
         if min != last { write_integer(&mut out, 0x20, 5, min); }
         write_integer(&mut out, 0x20, 5, last);
-        if out.len() < end - first { block.splice(first..end, out); }
+        let less = (end - first).saturating_sub(out.len());
+        if less == 0 { continue }
+        block.splice(first..end, out);
+        for at in [&mut d.at, &mut d.scanned] { if *at > first { *at -= less; } }
     }
 }
 
@@ -785,7 +833,7 @@ struct Connection {
     streams: BTreeMap<u32, Open>,
     ready: Vec<u32>,
     bad: Vec<u32>,
-    block: Option<(u32, u8, Vec<u8>, bool)>,
+    block: Option<(u32, u8, Vec<u8>, bool, Decoder)>,
     last_sid: u32,
     table: Table,
     tree: Priorities,
@@ -900,16 +948,16 @@ impl Connection {
     }
 
     fn header_block(&mut self, flags: u8, p: &[u8]) -> Result<(), u32> {
-        let limit = self.table.limit;
-        let Some((_, first, block, _)) = &mut self.block else { return Ok(()) };
+        let Some((_, first, block, _, decoder)) = &mut self.block else { return Ok(()) };
         *first |= flags;
+        let (last, size) = (flags & END_HEADERS != 0, self.limits.1);
+        if p.is_empty() && !last { return Ok(()) }
         block.extend_from_slice(p);
-        squeeze(block, limit);
-        if flags & END_HEADERS != 0 { return self.headers_done() }
-        match self.table.clone().block(block, usize::MAX, self.limits, Some(&mut false)) {
-            Err(code) if code != AGAIN => self.headers_done().and(Err(code)),
-            _ => Ok(()),
-        }
+        let mut done = self.table.resume(block, if last { block.len() } else { usize::MAX }, size, decoder);
+        if !last && done == Err(COMPRESSION_ERROR) { done = self.table.resume(block, block.len(), size, decoder); }
+        squeeze(block, self.table.limit, decoder);
+        if !last && matches!(done, Ok(()) | Err(AGAIN)) { return Ok(()) }
+        self.headers_done(done)
     }
 
     fn headers(&mut self, flags: u8, sid: u32, p: &[u8]) -> Result<(), u32> {
@@ -929,15 +977,14 @@ impl Connection {
         if !refused { self.priorities += self.concurrent; self.tree.open(sid, depends); }
         let (requests, timeout, time) = self.keepalive;
         if !refused && (timeout.is_zero() || self.requests >= requests || crate::clock::since(self.started) > time) { self.goaway(); }
-        self.block = Some((sid, flags, Vec::new(), refused));
+        self.block = Some((sid, flags, Vec::new(), refused, Decoder::new(self.limits, Some(false))));
         self.header_block(flags, &p[pad + priority..p.len() - padding])
     }
 
-    fn headers_done(&mut self) -> Result<(), u32> {
-        let Some((sid, flags, block, refused)) = self.block.take() else { return Ok(()) };
-        let mut dropped = false;
-        let fields = self.table.block(&block, block.len(), self.limits, Some(&mut dropped));
-        let (fields, error) = match fields { Err(code) if dropped && !refused => (Block::default(), Some(code)), fields => (fields?, None) };
+    fn headers_done(&mut self, done: Result<(), u32>) -> Result<(), u32> {
+        let Some((sid, flags, block, refused, decoder)) = self.block.take() else { return Ok(()) };
+        let dropped = decoder.dropped == Some(true);
+        let (fields, error) = match done { Err(code) if dropped && !refused => (Block::default(), Some(code)), done => (done.map(|()| decoder.fields)?, None) };
         if refused { if self.dropped != Some(sid) { self.rst(sid, REFUSED_STREAM); } return Ok(()) }
         let ended = flags & END_STREAM != 0;
         let head = if dropped { None } else { request_of(fields.fields(), ended, b"HTTP/2.0", true) };
@@ -4508,5 +4555,59 @@ mod tests {
         let mut c = connection();
         let head = framed(HEADERS, END_STREAM | END_HEADERS, 1, &block);
         assert_eq!(c.read(&mut head[..head.len() - 2].to_vec()), Err(FRAME_SIZE_ERROR));
+    }
+
+    #[test]
+    fn a_block_in_many_frames_is_decoded_once() {
+        let mut name = vec![0x00];
+        write_string(&mut name, &[b'n'; 4000], true);
+        let mut value = Vec::new();
+        write_string(&mut value, &[b'v'; 4000], false);
+        let block = [&[0x82, 0x86, 0x84, 0x3f, 0xe1, 0x1f, 0x20, 0x3f, 0xe1, 0x1f, 0x41, 0x01, b'h', 0x40, 0x01, b'x', 0x01, b'y', 0xbe][..], &name, &value].concat();
+        for (size, empty) in [(1, 0), (1, 2), (7, 1), (1000, 100)] {
+            let mut c = Connection { limits: (4, 8192), ..connection() };
+            DECODED.set(0);
+            assert_eq!(c.frame(HEADERS, END_STREAM, 1, &block[..1]), Ok(()));
+            for p in block[1..].chunks(size) {
+                assert_eq!(c.frame(CONTINUATION, 0, 1, p), Ok(()));
+                for _ in 0..empty { assert_eq!(c.frame(CONTINUATION, 0, 1, &[]), Ok(())); }
+            }
+            assert_eq!(c.frame(CONTINUATION, END_HEADERS, 1, &[]), Ok(()));
+            assert!(DECODED.get() <= block.len() + 100, "{} of {} in frames of {size}", DECODED.get(), block.len());
+            assert!(c.block.is_none() && c.streams[&1].head.is_some());
+            assert_eq!((c.table.entries.len(), c.streams[&1].block), (2, block.len() - 3));
+        }
+    }
+
+    #[test]
+    fn a_block_cut_anywhere_reads_as_a_whole_one() {
+        let start = [&[0x82, 0x86, 0x84, 0x3f, 0xe1, 0x1f, 0x20, 0x21, 0x3f, 0xe1, 0x1f, 0x41, 0x8c][..], &[0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff]].concat();
+        let ends: [(&[u8], Result<(), u32>); 10] = [
+            (&[0x40, 0x01, b'x', 0x01, b'y', 0xbe], Ok(())), (&[0x20, 0x3f, 0xe1, 0x1f], Ok(())), (&[0x00, 0x00, 0x00], Err(PROTOCOL_ERROR)),
+            (&[0x00, 0x01, b'x', 0x81, 0x00], Err(COMPRESSION_ERROR)), (&[0x3f, 0xe2, 0x1f], Err(COMPRESSION_ERROR)), (&[0xc5, 0x82], Err(COMPRESSION_ERROR)),
+            (&[0x00, 0x01, b'X', 0x01, b'y', 0x20, 0x20, 0x00, 0x00], Err(PROTOCOL_ERROR)), (&[0xff, 0xff, 0xff, 0xff, 0xff], Err(COMPRESSION_ERROR)),
+            (&[0x00, 0x01, b'x', 0x05, b'y'], Err(FRAME_SIZE_ERROR)), (&[0x00, 0x7f, 0xff, 0x7f], Err(ENHANCE_YOUR_CALM)),
+        ];
+        for (end, answer) in ends {
+            let block = [&start[..], end].concat();
+            let read = |cuts: &[usize]| {
+                let (mut c, mut from, mut kind, mut done) = (connection(), 0, HEADERS, Ok(()));
+                for &to in cuts.iter().chain([&block.len()]) {
+                    done = c.frame(kind, if to == block.len() { END_HEADERS } else { 0 }, 1, &block[from..to]);
+                    if done.is_err() { break }
+                    (from, kind) = (to, CONTINUATION);
+                }
+                let s = c.streams.get(&1).map(|s| (s.block, s.head.as_ref().map(|h| match &h.0 { Asked::Fields(h) => h.text(), Asked::Text(t) => t.clone() })));
+                (done, s, c.table.entries, c.table.size, c.table.used)
+            };
+            let whole = read(&[]);
+            assert_eq!(whole.0, answer, "{end:x?}");
+            for a in 1..block.len() {
+                for b in a..block.len() {
+                    let cut = read(&[a, b]);
+                    if whole.0.is_ok() { assert_eq!(cut, whole, "{end:x?} {a} {b}"); } else { assert!(cut.0.is_err(), "{end:x?} {a} {b}"); }
+                }
+            }
+        }
     }
 }

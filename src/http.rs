@@ -1752,7 +1752,7 @@ struct Raw { came: Arc<std::sync::atomic::AtomicU64>, before: u64, start: Instan
 struct Rest { conn: Option<Conn>, answer: Vec<u8>, end: usize, length: Option<usize>, chunked: bool, rate: u64, started: Instant, wait: Option<Duration>, keep: bool, home: Option<(Arc<Upstream>, Addr, usize)>, held: Option<Held>, trailers: Option<Trailers>, slot: Option<crate::h2::Slot>, sizes: Result<Sizes, usize>, coder: Option<Box<Coder>>, to: Option<(&'static str, Addr, String)>, store: Option<Box<Store>>, raw: Option<Raw> }
 
 #[derive(Debug)]
-struct Store { file: Option<Box<StoreFile>>, zone: Option<Arc<crate::cache::Zone>>, keys: (String, String, [u8; 16]), head: (u16, Option<String>, Vec<(String, String)>), told: (Option<usize>, Option<String>, crate::vars::Lines), times: (i64, i64, i64), vary: (Vec<String>, Vec<(String, String)>), raw: Kept, lock: Option<crate::cache::Held>, temp: Option<crate::cache::Temp>, log: Logged }
+struct Store { file: Option<Box<StoreFile>>, zone: Option<Arc<crate::cache::Zone>>, keys: (String, String, [u8; 16]), head: (u16, Option<String>, Vec<(String, String)>), told: (Option<usize>, Option<String>, crate::vars::Lines), times: (i64, i64, i64), vary: (Vec<String>, Vec<(String, String)>), raw: Kept, lock: Option<crate::cache::Held>, temp: Option<crate::cache::Temp>, filling: Option<Result<crate::cache::Filling, String>>, log: Logged }
 
 type Logged = (Vec<(Arc<crate::log::Log>, usize)>, u64, String);
 
@@ -1813,12 +1813,12 @@ impl Kept {
 
 impl Store {
     fn file(file: StoreFile) -> Self {
-        Store { file: Some(Box::new(file)), zone: None, keys: Default::default(), head: Default::default(), told: Default::default(), times: Default::default(), vary: Default::default(), raw: Kept::default(), lock: None, temp: None, log: Default::default() }
+        Store { file: Some(Box::new(file)), zone: None, keys: Default::default(), head: Default::default(), told: Default::default(), times: Default::default(), vary: Default::default(), raw: Kept::default(), lock: None, temp: None, filling: None, log: Default::default() }
     }
 
-    fn put_body(mut self, body: Vec<u8>) {
+    fn put_body(mut self, body: &[u8]) {
         self.raw.body = Some(Body::new(None, false));
-        self.keep(&body);
+        for piece in body.chunks(65536) { self.keep(piece); }
         self.put();
     }
 
@@ -1832,7 +1832,7 @@ impl Store {
         let Some(zone) = &self.zone else { return };
         let (status, ctype, headers) = self.head;
         let body = std::mem::take(&mut self.raw.data);
-        let failed = zone.put(crate::cache::At(&self.keys.0, &self.keys.1, Some(self.keys.2)), (status, ctype, headers, body), self.told, self.times, (self.vary.0, &self.vary.1), self.temp);
+        let failed = if let Some(filling) = self.filling { filling.map_or_else(Some, |f| zone.finish(f)) } else { zone.put(crate::cache::At(&self.keys.0, &self.keys.1, Some(self.keys.2)), (status, ctype, headers, body), self.told, self.times, (self.vary.0, &self.vary.1), self.temp) };
         drop(self.lock);
         if let Some(msg) = failed { log_about(&self.log.0, "crit", &msg, (self.log.1, &self.log.2)); }
     }
@@ -1876,7 +1876,7 @@ async fn finish_with(resp: &mut Response, (level, r): (&Level, &Request), (keep,
         resp.unknown_length |= any && rest.length.is_none();
     }
     if resp.cut.is_none() && (resp.proxied || resp.fastcgi) && rest.sizes.is_ok() && rest.slot.is_none() { hold(resp, (level, r), (&rest.url(), rest.length)); }
-    if let Some(store) = rest.store.take().filter(|_| resp.cut.is_none()) { store.put_body(resp.body.clone()); }
+    if let Some(store) = rest.store.take().filter(|_| resp.cut.is_none()) { store.put_body(&resp.body); }
     note(resp, &mut rest, read);
     if !why.is_empty() { log_at(level, r, "error", &why, &rest.url()); }
     rest.give_back(ended, resp.cut.is_none());
@@ -2003,7 +2003,24 @@ impl Drop for Rest {
 
 impl Store {
     fn keep(&mut self, piece: &[u8]) -> Came {
-        self.raw.take(piece, self.file.as_deref())
+        let came = self.raw.take(piece, self.file.as_deref());
+        if !self.raw.data.is_empty() { self.fill(); }
+        came
+    }
+
+    fn fill(&mut self) {
+        let Some(zone) = &self.zone else { return };
+        let data = &self.raw.data;
+        match (&mut self.filling, self.temp.take()) {
+            (Some(Ok(f)), _) => if let Err(msg) = f.write(data) { self.filling = Some(Err(msg)); },
+            (Some(Err(_)), _) => {}
+            (None, Some(temp)) => {
+                let (keys, vary) = (&self.keys, std::mem::take(&mut self.vary));
+                self.filling = Some(zone.start(crate::cache::At(&keys.0, &keys.1, Some(keys.2)), std::mem::take(&mut self.head), std::mem::take(&mut self.told), self.times, (vary.0, &vary.1), temp, data));
+            }
+            (None, None) => return,
+        }
+        self.raw.data.clear();
     }
 }
 
@@ -2850,9 +2867,24 @@ fn windowed(mut got: Vec<u8>, at: u64, (lo, hi): (u64, u64)) -> Vec<u8> {
     got
 }
 
-async fn next_slice(level: &Level, r: &Request, s: &mut Slices) -> Result<Vec<u8>, ()> {
+fn slice_of(r: &Request) -> Request {
     let mut sub = subrequest_of(r, &r.uri, &r.target);
     sub.method.clone_from(&r.method);
+    (sub.length, sub.body, sub.body_file, sub.captures) = (r.length, r.body.clone(), r.body_file.clone(), r.captures.clone());
+    if let Some(shared) = Rc::get_mut(&mut sub.shared) {
+        (shared.unparsed, shared.realip, shared.rewritten) = (r.shared.unparsed.clone(), r.shared.realip.clone(), r.shared.rewritten.clone());
+        (shared.vars, shared.geo) = (r.shared.vars.clone(), r.shared.geo.clone());
+        shared.tables.set(r.shared.tables.get().as_ref());
+        shared.referers.set(r.shared.referers.get().as_ref());
+        shared.browser.set(r.shared.browser.get().as_ref());
+        shared.secure_link.set(r.shared.secure_link.get().as_ref());
+        shared.userid.set(r.shared.userid.get().as_ref());
+    }
+    sub
+}
+
+async fn next_slice(level: &Level, r: &Request, s: &mut Slices) -> Result<Vec<u8>, ()> {
+    let sub = slice_of(r);
     let at = s.next;
     let mut resp = slice_at(level, &sub, &s.prefix, at).await;
     (s.next, _) = slice_checked(level, r, &resp, (at, s.etag.as_deref()))?;
@@ -3082,7 +3114,7 @@ fn fastcgi_store(level: &Level, r: &Request, prefix: &str, resp: &mut Response) 
     let path = to.as_ref().map_or_else(|| file_path(level, r, prefix), |t| os_path(&t.render(r, &Sent::default())));
     let mtime = resp.upstream.iter().find(|h| h.0.eq_ignore_ascii_case("last-modified")).and_then(|h| expires::http_time(&h.1));
     let store = Store::file(StoreFile { path, temp: (level.fastcgi_temp_path.clone(), level.fastcgi_temp_levels.clone()), access: level.fastcgi_store_access, mtime });
-    if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put_body(resp.body.clone()); }
+    if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put_body(&resp.body); }
 }
 
 fn fastcgi_hit(mut e: crate::cache::Found) -> Response {
@@ -5173,22 +5205,14 @@ fn flv(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
     let start = if args(r).is_empty() { None } else { Template::requested(r, "$arg_start").ok().map(|t| t.render(r, &Sent::default())) };
     let start = start.filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())).and_then(|v| v.parse::<u64>().ok()).filter(|s| (1..size).contains(s));
     let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-    let (mut body, mut file, mut len) = (Vec::new(), Some(Box::new(FileBody { file, path: path.clone(), start: 0, len: size, coder: None, directio: 0 })), size);
-    if let Some(start) = start {
-        let rest = file.take().map(|f| f.file)?;
-        body = FLV_HEADER.to_vec();
-        body.resize(FLV_HEADER.len() + (size - start) as usize, 0);
-        if let Err(e) = rest.read_exact_at(&mut body[FLV_HEADER.len()..], start) {
-            log_at(level, r, "crit", &format!("pread() \"{}\" failed {}", path_text(&path), os_error(&e)), "");
-            return Some(special(500));
-        }
-        len = body.len() as u64;
-    }
+    let (lead, from) = start.map_or((Vec::new(), 0), |start| (FLV_HEADER.to_vec(), start));
+    let len = lead.len() as u64 + size - from;
     let ctype = content_type(level, path.extension().and_then(|e| e.to_str()).unwrap_or_default());
     let mut headers = vec![("Last-Modified".to_string(), expires::http_date(mtime as i64))];
     if level.etag { headers.push(("ETag".to_string(), format!("\"{mtime:x}-{len:x}\""))) }
     headers.push(("Accept-Ranges".to_string(), "bytes".to_string()));
-    Some(Response { status: 200, ctype: Some(ctype), headers: headers.into_iter().map(field).collect(), body, file, ranges: true, ..Response::default() })
+    let file = Some(Box::new(FileBody { file, path, start: from, len: size - from, coder: None, directio: 0 }));
+    Some(Response { status: 200, ctype: Some(ctype), headers: headers.into_iter().map(field).collect(), file, lead, ranges: true, ..Response::default() })
 }
 
 pub(crate) fn file_path<K: Kind>(level: &LevelOf<K>, r: &Request, prefix: &str) -> PathBuf {
@@ -5922,13 +5946,13 @@ async fn kept_answer(mut resp: Response, (level, r, prefix): (&Level, &Request, 
             }
             Ok(t) => t,
         };
-        let store = Store { file: None, zone: Some(zone.clone()), keys: (main, key, md5), head: (resp.status, kept.0, kept.1.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect()), told: (length, line, resp.upstream.clone()), times: (valid.0, valid.1, crate::cache::stale_if_error(&resp.upstream, &level.proxy_ignore_headers)), vary: vary.filter(|names| !names.is_empty()).map_or_else(Default::default, |names| (names, r.headers.to_vec())), raw: Kept::default(), lock, temp, log: (level.error_log.clone(), r.shared.number, About(r, "", None).to_string()) };
-        if unsatisfiable {} else if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put_body(resp.body.clone()); }
+        let store = Store { file: None, zone: Some(zone.clone()), keys: (main, key, md5), head: (resp.status, kept.0, kept.1.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect()), told: (length, line, resp.upstream.clone()), times: (valid.0, valid.1, crate::cache::stale_if_error(&resp.upstream, &level.proxy_ignore_headers)), vary: vary.filter(|names| !names.is_empty()).map_or_else(Default::default, |names| (names, r.headers.to_vec())), raw: Kept::default(), lock, temp, filling: None, log: (level.error_log.clone(), r.shared.number, About(r, "", None).to_string()) };
+        if unsatisfiable {} else if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put_body(&resp.body); }
     } else if let Some(to) = level.proxy_store.as_ref().filter(|_| cache.is_none() && r.method == "GET" && resp.status == 200 && !resp.unbuffered && !resp.generated) {
         let path = to.as_ref().map_or_else(|| file_path(level, r, prefix), |t| os_path(&t.render(r, &Sent::default())));
         let mtime = resp.upstream.iter().find(|h| h.0.eq_ignore_ascii_case("last-modified")).and_then(|h| expires::http_time(&h.1));
         let store = Store::file(StoreFile { path, temp: (level.proxy_temp_path.clone(), level.proxy_temp_levels.clone()), access: level.proxy_store_access, mtime });
-        if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put_body(resp.body.clone()); }
+        if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put_body(&resp.body); }
     }
     if r.shared.updater { finish_discarding(&mut resp, (level, r)).await; }
     if level.proxy_force_ranges && !resp.ranges {
@@ -6988,6 +7012,24 @@ pub(crate) mod tests {
         sub.headers.push(("X-B".into(), "2".into()));
         sub.peer.set("192.0.2.2:0".parse().unwrap());
         assert_eq!((r.headers.len(), sub.headers.len(), shown(&r, "$remote_addr")), (2, 3, "192.0.2.1".into()));
+    }
+
+    #[test]
+    fn a_slice_keeps_the_variables_captures_and_raw_uri() {
+        let r = request("POST /a%2Fb?c=1 HTTP/1.1\nHost: h\n\n").1;
+        let r = Request { uri: "/a/b".into(), body: b"body".to_vec().into(), captures: vec![("n".into(), "v".into())], ..r };
+        let re = twinx_engine::pattern::Regex::new("/(a)", false).unwrap();
+        r.set_captures(&re, &re.captures("/a", &Default::default()).unwrap().unwrap());
+        r.set_var("v", "1".to_string());
+        let sub = slice_of(&r);
+        let vars = sub.shared.vars.borrow().clone();
+        assert_eq!((vars.get("1"), vars.get("v"), sub.captures.as_slice()), (Some("a"), Some("1"), r.captures.as_slice()));
+        assert_eq!((passed(&sub), sub.request_uri(), sub.method.as_str(), &sub.body[..]), ("/a%2Fb?c=1".into(), "/a%2Fb?c=1", "POST", &b"body"[..]));
+        r.shared.unparsed.set("/raw".into()).unwrap();
+        r.shared.rewritten.set(true);
+        let sub = slice_of(&r);
+        assert_eq!((passed(&sub), sub.request_uri()), ("/a/b?c=1".into(), "/raw"));
+        assert!(sub.rewritten() && sub.internal() && !Rc::ptr_eq(&sub.shared, &r.shared));
     }
 
     #[test]
@@ -8441,7 +8483,7 @@ pub(crate) mod tests {
 
     #[test]
     fn binds_a_socket_for_each_worker_with_reuseport() {
-        let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let addr = TcpListener::bind("127.0.0.84:0").unwrap().local_addr().unwrap();
         let bound = |conf: &str, option: &str| {
             let text = format!("{conf} events {{ }} http {{ server {{ listen {addr} {option}; }} }}");
             let config = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
@@ -14101,7 +14143,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             block_on(answer(s, &r, Ok(()), location(s, &r.uri), None)).0
         };
         let cut = answer("GET /v.flv?start=7");
-        assert_eq!((cut.status, cut.bytes()), (200, &b"FLV\x01\x05\0\0\0\x09\0\0\0\0789"[..]));
+        assert_eq!((cut.status, &cut.lead[..], cut.file.as_ref().map(|f| (f.start, f.len))), (200, FLV_HEADER, Some((7, 3))));
         for whole in ["GET /v.flv", "GET /v.flv?start=10", "GET /v.flv?start=x", "GET /v.flv?start=0"] {
             let resp = answer(whole);
             assert_eq!((resp.status, resp.file.as_ref().map(|f| f.len)), (200, Some(10)), "{whole}");
