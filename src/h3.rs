@@ -157,7 +157,7 @@ fn endpoint(config: &Arc<Config>, socket: UdpSocket, addr: SocketAddr) -> Option
     server.transport_config(Arc::new(transport));
     let random = *HOST_KEY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let (reset, token) = host_keys(level.quic_host_key.as_deref().and_then(std::sync::OnceLock::get).map_or(&random[..], |k| &k[..]));
-    server.retry_token_lifetime(RETRY_TOKEN_LIFETIME).validation_token_config(new_token()).token_key(token);
+    server.retry_token_lifetime(RETRY_TOKEN_LIFETIME).validation_token_config(new_token(level.quic_retry)).token_key(token);
     socket.set_nonblocking(true).ok()?;
     let ids = ServerIds { fd: std::os::fd::AsRawFd::as_raw_fd(&socket), logs: level.error_log.clone() };
     let socket = segmenting(quinn::Runtime::wrap_udp_socket(&quinn::TokioRuntime, socket).ok()?, level.quic_gso);
@@ -259,9 +259,9 @@ fn host_keys(host_key: &[u8]) -> (Arc<ring::hmac::Key>, Arc<ring::hkdf::Prk>) {
 
 const RETRY_TOKEN_LIFETIME: std::time::Duration = std::time::Duration::from_secs(3);
 
-fn new_token() -> quinn_proto::ValidationTokenConfig {
+fn new_token(retry: bool) -> quinn_proto::ValidationTokenConfig {
     let mut tokens = quinn_proto::ValidationTokenConfig::default();
-    tokens.lifetime(std::time::Duration::from_secs(600)).sent(1).log(Arc::new(Reusable));
+    tokens.lifetime(std::time::Duration::from_secs(600)).sent(retry.into()).log(Arc::new(Reusable));
     tokens
 }
 
@@ -1896,9 +1896,11 @@ mod tests {
     }
 
     #[test]
-    fn one_new_token_is_sent_and_tokens_may_be_used_again_within_their_lifetime() {
-        let shown = format!("{:?}", new_token());
-        assert!(shown.contains("lifetime: 600s") && shown.contains("sent: 1"), "{shown}");
+    fn one_new_token_is_sent_with_retry_and_none_without_and_tokens_may_be_used_again_within_their_lifetime() {
+        for (retry, sent) in [(true, "sent: 1"), (false, "sent: 0")] {
+            let shown = format!("{:?}", new_token(retry));
+            assert!(shown.contains("lifetime: 600s") && shown.contains(sent), "{shown}");
+        }
         let issued = std::time::SystemTime::now();
         for _ in 0..2 {
             assert!(quinn_proto::TokenLog::check_and_insert(&Reusable, 7, issued, std::time::Duration::from_secs(600)).is_ok());
@@ -1918,7 +1920,7 @@ mod tests {
         let seen = Rc::new(RefCell::new(Vec::new()));
         crate::stream::block_on(async {
             let mut server = quinn::ServerConfig::with_crypto(Arc::new(quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap()));
-            server.retry_token_lifetime(RETRY_TOKEN_LIFETIME).validation_token_config(new_token());
+            server.retry_token_lifetime(RETRY_TOKEN_LIFETIME).validation_token_config(new_token(true));
             let endpoint = quinn::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap();
             let at = endpoint.local_addr().unwrap();
             let (serving, noted) = (endpoint.clone(), seen.clone());
