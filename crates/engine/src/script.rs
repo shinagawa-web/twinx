@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use crate::backtrack::Steps;
 use crate::conf::OpOf;
@@ -18,6 +18,7 @@ pub enum Value {
 
 pub trait Values {
     fn value(&self, var: &Var) -> Value;
+    fn evaluated(&self, var: &Var) -> Value { self.value(var) }
     fn put(&self, _: &Var, _: &mut String) -> bool { false }
 }
 
@@ -374,6 +375,7 @@ pub struct Asked {
     pub client: Option<core::net::IpAddr>,
     pub vars: RefCell<Vec<(String, Value)>>,
     pub kept: RefCell<Vec<(*const (), Value)>>,
+    pub evaluating: Cell<u8>,
     pub document_root: Option<String>,
     pub nginx_version: String,
     pub internal: bool,
@@ -383,6 +385,8 @@ pub struct Asked {
 }
 
 static INVALID_REFERER: u8 = 0;
+
+const DEPTH: u8 = 100;
 
 impl Asked {
     fn args_at(&self) -> Option<usize> {
@@ -427,6 +431,16 @@ impl Asked {
         value
     }
 
+    fn split(&self, split: &crate::split::Split) -> Value {
+        let key = std::ptr::from_ref(split).cast();
+        if let Some(kept) = self.kept.borrow().iter().find(|k| k.0 == key) { return kept.1.clone() }
+        self.kept.borrow_mut().push((key, Value::Known(Vec::new())));
+        let value = crate::split::evaluate(split, self);
+        let mut kept = self.kept.borrow_mut();
+        if split.volatile { kept.retain(|k| k.0 != key) } else if let Some(k) = kept.iter_mut().find(|k| k.0 == key) { k.1 = value.clone() }
+        value
+    }
+
     fn forget_captures(&self) {
         self.vars.borrow_mut().retain(|v| !v.0.bytes().all(|c| c.is_ascii_digit()));
     }
@@ -434,6 +448,15 @@ impl Asked {
 
 impl Values for Asked {
     fn value(&self, var: &Var) -> Value {
+        let depth = self.evaluating.get();
+        if depth == DEPTH { return Value::NotFound }
+        self.evaluating.set(depth + 1);
+        let value = self.evaluated(var);
+        self.evaluating.set(depth);
+        value
+    }
+
+    fn evaluated(&self, var: &Var) -> Value {
         let known = |s: &str| Value::Known(bytes(s));
         let found = |s: Option<String>| s.map_or(Value::NotFound, |s| Value::Known(bytes(&s)));
         match var {
@@ -462,7 +485,7 @@ impl Values for Asked {
             Var::BinaryRemoteAddr => self.client.map_or(Value::Unknown, |ip| Value::Known(crate::geo::octets(ip))),
             Var::Capture(name) => self.set(name).unwrap_or(Value::NotFound),
             Var::User(name) => self.set(name).unwrap_or(Value::NotFound),
-            Var::Set(name, var) => self.set(name).unwrap_or_else(|| self.value(var)),
+            Var::Set(name, var) => self.set(name).unwrap_or_else(|| self.evaluated(var)),
             Var::DocumentRoot => self.document_root.as_deref().map_or(Value::Unknown, known),
             Var::NginxVersion => known(&self.nginx_version),
             Var::InvalidReferer => {
@@ -472,7 +495,7 @@ impl Values for Asked {
             }
             Var::Unprovided(_) => Value::NotFound,
             Var::Map(slot) => slot.0.get().map_or(Value::Unknown, |map| self.mapped(map)),
-            Var::Split(slot) => slot.0.get().map_or(Value::Unknown, |split| self.keep(std::ptr::from_ref(split).cast(), split.volatile, || crate::split::evaluate(split, self))),
+            Var::Split(slot) => slot.0.get().map_or(Value::Unknown, |split| self.split(split)),
             Var::Geo(geo) => self.keep(std::sync::Arc::as_ptr(geo).cast(), geo.volatile, || crate::geo::evaluate(geo, self)),
             _ => Value::Unknown,
         }
@@ -719,6 +742,45 @@ mod tests {
         assert_eq!(last(&http(""), read), "return t:3 200 ten-high:ten-high");
         assert_eq!(last(&http("volatile;"), read), "return t:3 200 ten-high:no-high");
         assert_eq!(last(&http(""), "set $args ip=1.1.1.1; return 200 $g_v-$s_v;"), "return t:3 200 no-low");
+    }
+
+    fn split_answer(http: &str, text: &str) -> String {
+        decided(http, &format!("return 200 {text};"), "/?k=a", &[]).1.pop().unwrap()
+    }
+
+    #[test]
+    fn a_split_clients_that_names_itself_reads_itself_as_empty() {
+        for name in ["x", "args"] {
+            assert_eq!(split_answer(&format!("split_clients ${name} ${name} {{ 50% low; * high; }}"), &format!("${name}-${name}")), "return t:3 200 low-low", "{name}");
+            assert_eq!(split_answer(&format!("split_clients a${name} ${name} {{ 50% low; * high; }}"), &format!("${name}-${name}")), "return t:3 200 high-high", "{name}");
+        }
+    }
+
+    #[test]
+    fn split_clients_that_name_each_other_have_a_value() {
+        let http = "split_clients $b $a { 50% low; * high; } split_clients a$a $b { 50% a; * abc; }";
+        assert_eq!(split_answer(http, "$a-$b"), "return t:3 200 low-abc");
+        assert_eq!(split_answer(http, "$b-$a"), "return t:3 200 a-low");
+    }
+
+    #[test]
+    fn a_chain_of_split_clients_is_evaluated_to_a_depth_of_100() {
+        let chain = |n: usize| (1..n).map(|i| format!("split_clients $s{} $s{i} {{ 50% \"\"; * a; }} ", i + 1)).collect::<String>() + &format!("split_clients $arg_k $s{n} {{ 50% \"\"; * a; }}");
+        for (n, value) in [(1, "[a]"), (3, "[a]"), (99, "[a]"), (100, "[]"), (101, "[]")] {
+            assert_eq!(split_answer(&chain(n), "[$s1]"), format!("return t:3 200 {value}"), "{n}");
+        }
+    }
+
+    #[test]
+    fn a_geo_at_the_last_depth_reads_the_address_of_the_client() {
+        let chain: String = (1..99).map(|i| format!("split_clients $s{} $s{i} {{ 50% \"\"; * a; }} ", i + 1)).collect();
+        let http = format!("{chain} split_clients $g $s99 {{ 50% \"\"; * a; }} geo $g {{ default \"\"; 10.0.0.0/8 a; }}");
+        let config = server_in(&http, "return 200 [$s1];");
+        let level = &config.servers[0].level;
+        let mut env = Asked { client: Some([10, 0, 0, 1].into()), ..asked() };
+        let mut s = Script::new(level, true);
+        run(&mut env, &level.script, &mut s, &Steps::default());
+        assert_eq!(s.said.unwrap(), ["return t:3 200 [a]"]);
     }
 
     #[test]

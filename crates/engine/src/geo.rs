@@ -478,10 +478,10 @@ pub fn evaluate(geo: &Geo, env: &impl crate::script::Values) -> crate::script::V
     use crate::script::Value;
     let source = match geo.source() {
         Some(source) => once(geo, || crate::script::render(source, env).known().map(str::to_string)).unwrap_or_else(|| Some(String::new())),
-        None => match env.value(&crate::vars::Var::RemoteAddr) { Value::Known(v) => String::from_utf8(v).ok(), _ => None },
+        None => match env.evaluated(&crate::vars::Var::RemoteAddr) { Value::Known(v) => String::from_utf8(v).ok(), _ => None },
     };
     let Some(key) = source else { return Value::Unknown };
-    let xff = match env.value(&crate::vars::Var::Http("x-forwarded-for".into())) {
+    let xff = match env.evaluated(&crate::vars::Var::Http("x-forwarded-for".into())) {
         Value::Known(v) => String::from_utf8_lossy(&v).into_owned(),
         Value::NotFound => String::new(),
         Value::Unknown => return Value::Unknown,
