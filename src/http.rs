@@ -1197,8 +1197,7 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
             }
             Ok(length) => {
                 if let Some(widen) = widen.take() { widen(); }
-                let preread = if origin.is_some() { u64::MAX } else { buf.len().min(room as usize) as u64 };
-                gathers(&r, level, length.filter(|_| origin.is_none()), preread, room.into());
+                r.shared.preread.set(if origin.is_some() || length.is_some_and(|n| n <= room as u64) { 0 } else { buf.len().min(room as usize) as u64 });
                 room = if origin.is_some() { u32::MAX } else {
                     let room = room as usize;
                     u32::try_from(in_memory(level.body_buffer, length.is_none(), buf.len().min(room), room)).unwrap_or(u32::MAX)
@@ -1208,7 +1207,6 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
                 let mut decoded = Decoded::default();
                 loop {
                     if let Some(s) = spill.as_mut() {
-                        s.preread = preread;
                         match s.write(&r, level, &mut buf) {
                             Ok(false) => {}
                             Ok(true) => if let Some(s) = spill.take() { r.length += s.length as usize; break s.done(&mut r); },
@@ -1221,7 +1219,6 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
                         Ok(None) if length.is_none() && buf.len() as u64 > level.body_buffer && !unbuffered(level, true) && (level.body_in_file_only || buf.len() as u64 > room as u64
                             || (origin.is_some() && decoded.body.len() as u64 > level.body_buffer)) => {
                             let mut s = Spill::open(&r, level, None);
-                            s.preread = preread;
                             s.resume(&r, level, &mut buf, std::mem::take(&mut decoded));
                             spill = Some(s);
                             continue;
@@ -1229,13 +1226,11 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
                         Ok(None) => {}
                         Ok(Some((body, used))) => {
                             r.length += used;
-                            if length.is_none() && origin.is_none() && (level.body_in_file_only || used as u64 > room as u64 || r.method == "PUT") {
-                                *r.shared.gathered.borrow_mut() = gathered(&buf[..used], Dechunk::default(), (0, 0), preread, level.body_buffer);
-                            }
-                            buf.drain(..used);
-                            if !body.is_empty() && unbuffered(level, length.is_none()) { r.body = body.into(); break Ok(()); }
+                            let raw = if length.is_none() && origin.is_none() { &buf[..used] } else { &[] };
                             let fits = used as u64 <= room as u64 && (origin.is_none() || body.len() as u64 <= level.body_buffer);
-                            break keep_body(&mut r, level, body, fits);
+                            let kept = if !body.is_empty() && unbuffered(level, length.is_none()) { r.body = body.into(); Ok(()) } else { keep_body(&mut r, level, body, fits, raw) };
+                            buf.drain(..used);
+                            break kept;
                         }
                         Err(status) => break Err(status),
                     } }
@@ -1485,59 +1480,40 @@ pub fn send_timeout(level: &Level) -> Option<Duration> {
     Some(level.send_timeout).filter(|t| !t.is_zero())
 }
 
-fn keep_body(r: &mut Request, level: &Level, body: Vec<u8>, fits: bool) -> Result<(), u16> {
+fn keep_body(r: &mut Request, level: &Level, body: Vec<u8>, fits: bool, raw: &[u8]) -> Result<(), u16> {
     let framed = || header(r, "content-length").is_some() || header(r, "transfer-encoding").is_some();
     let to_file = (level.body_in_file_only || !fits) && (!body.is_empty() || framed());
     if !to_file { r.body = body.into(); return Ok(()); }
-    let written = open_new(&level.body_temp_path, &level.body_temp_levels).and_then(|(mut file, path)| match file.write_all(&body) {
-        Ok(()) => Ok((path, file)),
-        Err(e) => { unwritten(r, level, &file, &path, &e); Err(String::new()) }
-    });
-    match written {
-        Ok(kept) => r.body_file = Some(kept.into()),
-        Err(e) => { if !e.is_empty() { error_log(level, r, &e); } return Err(500); }
+    let (mut file, path) = open_new(&level.body_temp_path, &level.body_temp_levels).map_err(|e| { error_log(level, r, &e); 500u16 })?;
+    if let Err(e) = file.write_all(&body) {
+        let gathered = if raw.is_empty() { gathered(r, level, body.len() as u64) } else { gathered_chunks(r, level, &body, raw) };
+        unwritten(r, level, (&file, &path), &e, gathered);
+        return Err(500);
     }
+    r.body_file = Some((path, file).into());
     Ok(())
 }
 
-fn gathers(r: &Request, level: &Level, length: Option<u64>, preread: u64, room: u64) {
-    let mut gathered = r.shared.gathered.borrow_mut();
-    gathered.clear();
-    let Some(n) = length.filter(|&n| preread > 0 && n > room) else { return };
-    let rest = n - preread;
-    let whole = rest < level.body_buffer.saturating_add(level.body_buffer / 4);
-    gathered.push((0, preread + if whole { rest } else { level.body_buffer }));
+fn gathered(r: &Request, level: &Level, length: u64) -> u64 {
+    let preread = r.shared.preread.get();
+    if preread == 0 || header(r, "transfer-encoding").is_some() { return 0 }
+    let rest = length.saturating_sub(preread);
+    preread + if rest < level.body_buffer.saturating_add(level.body_buffer / 4) { rest } else { level.body_buffer }
 }
 
-fn gathered(raw: &[u8], mut dechunk: Dechunk, (mut at, mut had): (u64, u64), preread: u64, buffer: u64) -> Vec<(u64, u64)> {
-    let first = preread + buffer;
-    let mut end = if at < first { first } else { first + ((at - first) / buffer.max(1) + 1) * buffer.max(1) };
-    let mut known = at == 0 || at + buffer == end && at >= first;
-    let (mut found, mut start, mut parts, mut inside, mut one) = (Vec::new(), had, 0, false, Vec::new());
-    for c in raw.chunks(1) {
-        if at == end {
-            if parts > 1 { found.push((start, if known { had - start } else { u64::MAX })); }
-            (end, known, start, parts, inside) = (end + buffer.max(1), true, had, 0, false);
-        }
-        if at == preread { inside = false; }
-        one.clear();
-        let Ok((_, ended)) = chunks_onto(&mut one, c, &mut dechunk, 0, u64::MAX) else { break };
-        if !one.is_empty() && !inside { parts += 1; }
-        inside = !one.is_empty();
-        (at, had) = (at + 1, had + one.len() as u64);
-        if ended { end = at; }
-    }
-    if parts > 1 { found.push((start, if known && at == end { had - start } else { u64::MAX })); }
-    found
+fn gathered_chunks(r: &Request, level: &Level, body: &[u8], raw: &[u8]) -> u64 {
+    let preread = r.shared.preread.get();
+    let start = raw.iter().position(|&c| c == b'\n').map_or(0, |i| i + 1);
+    let end = start + body.len();
+    let one = raw.get(start..end) == Some(body) && (preread <= start as u64 || preread >= end as u64);
+    if one || raw.len() as u64 > preread.saturating_add(level.body_buffer) { 0 } else { body.len() as u64 }
 }
 
-fn unwritten(r: &Request, level: &Level, file: &std::fs::File, path: &std::path::Path, e: &std::io::Error) {
+fn unwritten(r: &Request, level: &Level, (file, path): (&std::fs::File, &std::path::Path), e: &std::io::Error, gathered: u64) {
     let at = file.metadata().map_or(0, |m| m.len());
-    let gathered = r.shared.gathered.borrow().iter().copied().find(|&(start, size)| at >= start && at - start < size);
-    let said = match gathered {
-        Some((start, size)) if at > start && size < u64::MAX => format!("pwritev() \"{}\" has written only {} of {size}", path_text(path), at - start),
-        Some(_) => crate::spool::failed("pwritev()", path, e),
-        None => crate::spool::failed("pwrite()", path, e),
+    let said = match at {
+        1.. if at < gathered => format!("pwritev() \"{}\" has written only {at} of {gathered}", path_text(path)),
+        _ => crate::spool::failed(if at < gathered { "pwritev()" } else { "pwrite()" }, path, e),
     };
     log_at(level, r, "crit", &said, "");
 }
@@ -1549,7 +1525,6 @@ struct Spill {
     left: u64,
     chunked: Option<u64>,
     dechunk: Dechunk,
-    preread: u64,
 }
 
 impl Spill {
@@ -1559,11 +1534,11 @@ impl Spill {
             Err(e) => { error_log(level, r, &e); (None, PathBuf::new()) }
         };
         let n = length.unwrap_or(0);
-        Spill { path, file, length: n, left: n, chunked: length.is_none().then_some(0), dechunk: Dechunk::default(), preread: 0 }
+        Spill { path, file, length: n, left: n, chunked: length.is_none().then_some(0), dechunk: Dechunk::default() }
     }
 
     fn resume(&mut self, r: &Request, level: &Level, buf: &mut Vec<u8>, decoded: Decoded) {
-        self.put(r, level, &decoded.body, Some((&buf[..decoded.at], Dechunk::default())));
+        self.put(r, level, &decoded.body);
         buf.drain(..decoded.at);
         (self.length, self.chunked, self.dechunk) = (decoded.at as u64, Some(decoded.body.len() as u64), decoded.dechunk);
     }
@@ -1571,26 +1546,22 @@ impl Spill {
     fn write(&mut self, r: &Request, level: &Level, buf: &mut Vec<u8>) -> Result<bool, u16> {
         let Some(had) = self.chunked else {
             let n = self.left.min(buf.len() as u64) as usize;
-            self.put(r, level, &buf[..n], None);
+            self.put(r, level, &buf[..n]);
             buf.drain(..n);
             self.left -= n as u64;
             return Ok(self.left == 0);
         };
-        let before = self.dechunk;
         let (body, used, ended) = chunks(buf, &mut self.dechunk, had, level.max_body)?;
-        self.put(r, level, &body, Some((&buf[..used], before)));
+        self.put(r, level, &body);
         buf.drain(..used);
         (self.length, self.chunked) = (self.length + used as u64, Some(had + body.len() as u64));
         Ok(ended)
     }
 
-    fn put(&mut self, r: &Request, level: &Level, data: &[u8], raw: Option<(&[u8], Dechunk)>) {
+    fn put(&mut self, r: &Request, level: &Level, data: &[u8]) {
         let Some(file) = &mut self.file else { return };
         let Err(e) = file.write_all(data) else { return };
-        if let Some((raw, dechunk)) = raw.filter(|_| self.preread != u64::MAX) {
-            *r.shared.gathered.borrow_mut() = gathered(raw, dechunk, (self.length, self.chunked.unwrap_or(0)), self.preread, level.body_buffer);
-        }
-        unwritten(r, level, file, &self.path, &e);
+        unwritten(r, level, (file, &self.path), &e, gathered(r, level, self.length));
         self.file = None;
     }
 
@@ -1644,10 +1615,9 @@ async fn whole_body(level: &Level, r: &mut Request, client: &mut Stream) -> Resu
 async fn rest_of_body(level: &Level, r: &mut Request, u: &mut Unread, client: &mut Stream) -> Result<(), u16> {
     let limit = if matches!(client, Stream::Pipe(_)) { level.body_buffer } else { in_memory(level.body_buffer, u.chunked.is_some(), 0, 0) };
     let (mut body, mut buf, mut spill) = (r.body.to_vec(), Vec::new(), None::<Spill>);
-    r.shared.gathered.replace(if body.is_empty() || matches!(client, Stream::Pipe(_)) { Vec::new() } else { vec![(0, body.len() as u64)] });
     let read = loop {
         if let Some(s) = &mut spill {
-            s.put(r, level, &body, None);
+            s.put(r, level, &body);
             body.clear();
         } else if body.len() as u64 > limit {
             spill = Some(Spill::open(r, level, Some(0)));
@@ -1677,7 +1647,7 @@ async fn rest_of_body(level: &Level, r: &mut Request, u: &mut Unread, client: &m
     };
     match (read, spill) {
         (Ok(()), Some(s)) => { r.body = Vec::new().into(); s.done(r) }
-        (Ok(()), None) => keep_body(r, level, body, true),
+        (Ok(()), None) => keep_body(r, level, body, true, &[]),
         (Err(status), spill) => { if let Some(s) = spill { s.remove(level); } Err(status) }
     }
 }
@@ -5770,7 +5740,7 @@ fn dav_put(level: &Level, r: &Request, prefix: &str) -> Result<Response, u16> {
         None => {
             let (mut file, temp) = crate::spool::open_new(&level.body_temp_path, &level.body_temp_levels).map_err(|e| { log_at(level, r, "crit", &e, ""); 500u16 })?;
             file.write_all(&r.body).map_err(|e| {
-                unwritten(r, level, &file, &temp, &e);
+                unwritten(r, level, (&file, &temp), &e, gathered(r, level, r.body.len() as u64));
                 let _ = std::fs::remove_file(&temp);
                 500u16
             })?;
@@ -13760,14 +13730,14 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let dir = std::env::temp_dir().join(format!("twinx-body-{}", std::process::id()));
         let level = Level { body_buffer: 4, body_temp_path: dir, ..Level::default() };
         let (_, mut r) = request("GET / HTTP/1.0\n\n");
-        keep_body(&mut r, &level, b"abc".to_vec(), true).unwrap();
+        keep_body(&mut r, &level, b"abc".to_vec(), true, &[]).unwrap();
         assert_eq!((&r.body[..], r.body_file.is_none()), (&b"abc"[..], true));
         let (_, mut r) = request("GET / HTTP/1.0\n\n");
-        keep_body(&mut r, &level, b"abcde".to_vec(), false).unwrap();
+        keep_body(&mut r, &level, b"abcde".to_vec(), false, &[]).unwrap();
         assert_eq!(std::fs::read(r.body_file.unwrap()).unwrap(), b"abcde");
         let level = Level { body_buffer: 4, body_temp_path: std::env::current_exe().unwrap(), ..Level::default() };
         let (_, mut r) = request("GET / HTTP/1.0\n\n");
-        assert_eq!(keep_body(&mut r, &level, b"abcde".to_vec(), false), Err(500));
+        assert_eq!(keep_body(&mut r, &level, b"abcde".to_vec(), false, &[]), Err(500));
     }
 
     #[test]
@@ -13822,7 +13792,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         for p in &taken { std::fs::write(p, "x").unwrap(); }
         let level = Level { body_buffer: 4, body_temp_path: dir.clone(), ..Level::default() };
         let (_, mut r) = request("GET / HTTP/1.0\n\n");
-        keep_body(&mut r, &level, b"abcde".to_vec(), false).unwrap();
+        keep_body(&mut r, &level, b"abcde".to_vec(), false, &[]).unwrap();
         let kept = r.body_file.unwrap().as_ref().to_path_buf();
         let (_, mut r) = request("POST / HTTP/1.0\nContent-Length: 3\n\n");
         let (mut s, mut buf) = (Spill::open(&r, &level, Some(3)), b"abc".to_vec());
@@ -13963,10 +13933,10 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let dir = std::env::temp_dir().join(format!("twinx-empty-body-{}", std::process::id()));
         let level = Level { body_in_file_only: true, body_buffer: 4, body_temp_path: dir, ..Level::default() };
         let (_, mut r) = request("POST / HTTP/1.0\nContent-Length: 0\n\n");
-        keep_body(&mut r, &level, Vec::new(), true).unwrap();
+        keep_body(&mut r, &level, Vec::new(), true, &[]).unwrap();
         assert_eq!(std::fs::read(r.body_file.unwrap()).unwrap(), b"");
         let (_, mut r) = request("GET / HTTP/1.0\n\n");
-        keep_body(&mut r, &level, Vec::new(), true).unwrap();
+        keep_body(&mut r, &level, Vec::new(), true, &[]).unwrap();
         assert!(r.body_file.is_none());
     }
 
