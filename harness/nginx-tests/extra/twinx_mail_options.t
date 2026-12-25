@@ -136,21 +136,24 @@ $s->send('a01 LOGIN test@example.com secret');
 $s->check(qr/internal server error/i,
 	'proxy_buffer 64: long backend greeting is an error');
 
-$s = imap(8143);
-ok(!$s->can_read(2), 'timeout default: idle client kept');
+my $idle = imap(8143);
+my $idle_short = imap(8147);
+my $auth_short = imap(8148);
+my $auth = imap(8149);
+$auth_short->send('a01 LOGIN test@example.com secret');
+$auth->send('a01 LOGIN test@example.com secret');
 
-$s = imap(8147);
-ok($s->can_read(4), 'timeout 1s: idle client closed');
-is($s->read(), undef, 'timeout 1s: closed without an answer');
+ok(!$idle->can_read(2), 'timeout default: idle client kept');
 
-$s = imap(8148);
-$s->send('a01 LOGIN test@example.com secret');
-$s->check(qr/internal server error/i,
+ok($idle_short->can_read(2), 'timeout 1s: idle client closed');
+is($idle_short->read(), undef, 'timeout 1s: closed without an answer');
+
+$auth_short->check(qr/internal server error/i,
 	'auth_http_timeout 1s: silent auth_http is an error');
 
-$s = imap(8149);
-$s->send('a01 LOGIN test@example.com secret');
-ok(!$s->can_read(3), 'auth_http_timeout default: still waiting');
+ok(!$auth->can_read(1), 'auth_http_timeout default: still waiting');
+
+$t->stop_daemons();
 
 $s = Test::Nginx::POP3->new(PeerAddr => '127.0.0.1:' . port(8110));
 $s->read();
