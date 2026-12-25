@@ -16,7 +16,7 @@ use Test::Nginx;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http rewrite proxy/)
+my $t = Test::Nginx->new()->has(qw/http rewrite proxy/)->plan(36)
 	->write_file_expand('nginx.conf', <<'EOF');
 
 %%TEST_GLOBALS%%
@@ -80,8 +80,6 @@ foreach my $case (@cases, [ 'empty', 304 ]) {
 	like($second, qr!^HTTP/1\.1 200 .*\x0d\x0a\x0d\x0anext$!s,
 		"$where $status, next answer");
 }
-
-$t->done_testing();
 
 ###############################################################################
 
