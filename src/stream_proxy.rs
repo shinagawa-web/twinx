@@ -2,11 +2,13 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 
 use twinx_engine::addr::Socket;
@@ -1601,49 +1603,148 @@ impl Pace {
     }
 }
 
+enum Reading {
+    Open,
+    Eof,
+    Failed,
+    Done,
+}
+
+struct Way {
+    buffer: Vec<u8>,
+    pos: usize,
+    last: usize,
+    flush: bool,
+    end: Reading,
+    pace: Pace,
+    held: Option<tokio::time::Instant>,
+}
+
+impl Way {
+    fn new(rate: u64, buffer: usize) -> Way {
+        Way { buffer: vec![0; buffer], pos: 0, last: 0, flush: false, end: Reading::Open, pace: Pace::new(rate), held: None }
+    }
+
+    fn poll_read(&mut self, cx: &mut Context<'_>, from: &mut (impl AsyncRead + Unpin)) -> Option<usize> {
+        self.held = None;
+        if !matches!(self.end, Reading::Open) || self.last == self.buffer.len() { return None }
+        let Some(allowed) = self.pace.left() else {
+            self.held = self.pace.ready;
+            return None;
+        };
+        let to = self.buffer.len().min(self.last.saturating_add(allowed));
+        let mut room = ReadBuf::new(&mut self.buffer[self.last..to]);
+        let got = match Pin::new(from).poll_read(cx, &mut room) {
+            Poll::Pending => return None,
+            Poll::Ready(got) => got.map(|()| room.filled().len()),
+        };
+        let n = got.as_ref().map_or(0, |n| *n);
+        if n > 0 {
+            self.last += n;
+            self.pace.read(n);
+        } else {
+            self.end = if got.is_ok() { Reading::Eof } else { Reading::Failed };
+        }
+        self.flush = true;
+        Some(n)
+    }
+
+    fn poll_write(&mut self, cx: &mut Context<'_>, to: &mut (impl AsyncWrite + Unpin), sent: &Cell<u64>) -> std::io::Result<bool> {
+        let mut moved = false;
+        while self.pos < self.last {
+            match Pin::new(&mut *to).poll_write(cx, &self.buffer[self.pos..self.last]) {
+                Poll::Pending => return Ok(moved),
+                Poll::Ready(Ok(0)) => return Err(std::io::ErrorKind::WriteZero.into()),
+                Poll::Ready(Ok(n)) => {
+                    self.pos += n;
+                    sent.set(sent.get() + n as u64);
+                    moved = true;
+                }
+                Poll::Ready(Err(e)) => return Err(e),
+            }
+        }
+        if !self.flush { return Ok(moved) }
+        match Pin::new(to).poll_flush(cx) {
+            Poll::Pending => return Ok(moved),
+            Poll::Ready(Err(e)) if matches!(self.end, Reading::Open) => return Err(e),
+            Poll::Ready(_) => {}
+        }
+        (self.pos, self.last, self.flush) = (0, 0, false);
+        Ok(true)
+    }
+
+    fn poll_end(&mut self, cx: &mut Context<'_>, to: &mut (impl AsyncWrite + Unpin), other: &Reading, half_close: bool) -> Option<bool> {
+        if self.flush || matches!(self.end, Reading::Open | Reading::Done) { return None }
+        let shut = half_close && matches!(self.end, Reading::Eof) && !matches!(other, Reading::Done);
+        if !shut && matches!(other, Reading::Open | Reading::Done) { return Some(true) }
+        if shut && Pin::new(to).poll_shutdown(cx).is_pending() { return None }
+        self.end = Reading::Done;
+        Some(false)
+    }
+}
+
 pub async fn pipe(client: &mut (impl AsyncRead + AsyncWrite + Unpin), up: &mut (impl AsyncRead + AsyncWrite + Unpin), timeout: Duration, (upload, download): (u64, u64), traffic: &Traffic, (half_close, buffer): (bool, usize)) -> bool {
-    let (mut a, mut b) = (vec![0u8; buffer], vec![0u8; buffer]);
-    let (mut upward, mut downward) = (Pace::new(upload), Pace::new(download));
+    let (mut upward, mut downward) = (Way::new(upload, buffer), Way::new(download, buffer));
     let add = |c: &Cell<u64>, n: usize| c.set(c.get() + n as u64);
-    let (mut client_open, mut up_open) = (true, true);
+    let after = |timeout: Duration| {
+        let now = tokio::time::Instant::now();
+        now.checked_add(timeout).unwrap_or(now + Duration::from_secs(86400 * 365 * 30))
+    };
+    let mut deadline = after(timeout);
+    let mut timer = std::pin::pin!(tokio::time::sleep_until(deadline));
     loop {
-        let moved = tokio::time::timeout(timeout, async {
-            tokio::select! {
-                r = async { let n = upward.allow(a.len()).await; client.read(&mut a[..n]).await }, if client_open => match r {
-                    Ok(n @ 1..) => {
-                        upward.read(n);
-                        add(&traffic.received, n);
-                        let ok = up.write_all(&a[..n]).await.is_ok();
-                        if ok { add(&traffic.upstream_sent, n) }
-                        if ok { None } else { Some(true) }
-                    }
-                    Ok(0) if half_close && up_open => { client_open = false; let _ = up.shutdown().await; None }
-                    _ => { let _ = up.flush().await; Some(false) }
-                },
-                r = async { let n = downward.allow(b.len()).await; up.read(&mut b[..n]).await }, if up_open => match r {
-                    Ok(n @ 1..) => {
-                        downward.read(n);
-                        add(&traffic.upstream_received, n);
-                        if traffic.first_byte.get().is_none() { traffic.first_byte.set(Some(Instant::now())) }
-                        let ok = client.write_all(&b[..n]).await.is_ok() && client.flush().await.is_ok();
-                        if ok { add(&traffic.sent, n) }
-                        if ok { None } else { Some(false) }
-                    }
-                    Ok(0) if half_close && client_open => { up_open = false; let _ = client.shutdown().await; None }
-                    _ => Some(true),
-                },
+        let ended = std::future::poll_fn(|cx| {
+            let mut moved = false;
+            if let Some(n) = upward.poll_read(cx, client) {
+                add(&traffic.received, n);
+                moved = true;
+            }
+            match upward.poll_write(cx, up, &traffic.upstream_sent) {
+                Ok(wrote) => moved |= wrote,
+                Err(_) => return Poll::Ready(Some(true)),
+            }
+            match upward.poll_end(cx, up, &downward.end, half_close) {
+                Some(true) => return Poll::Ready(Some(false)),
+                Some(false) => moved = true,
+                None => {}
+            }
+            if let Some(n) = downward.poll_read(cx, up) {
+                add(&traffic.upstream_received, n);
+                if n > 0 && traffic.first_byte.get().is_none() { traffic.first_byte.set(Some(Instant::now())) }
+                moved = true;
+            }
+            match downward.poll_write(cx, client, &traffic.sent) {
+                Ok(wrote) => moved |= wrote,
+                Err(_) => return Poll::Ready(Some(false)),
+            }
+            match downward.poll_end(cx, client, &upward.end, half_close) {
+                Some(true) => return Poll::Ready(Some(true)),
+                Some(false) => moved = true,
+                None => {}
+            }
+            if moved {
+                deadline = after(timeout);
+                return Poll::Ready(None);
+            }
+            let next = [upward.held, downward.held].into_iter().flatten().fold(deadline, |a, b| a.min(b));
+            if timer.deadline() != next { timer.as_mut().reset(next) }
+            match timer.as_mut().poll(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(()) if next == deadline => Poll::Ready(Some(false)),
+                Poll::Ready(()) => {
+                    timer.as_mut().reset(deadline);
+                    Poll::Ready(None)
+                }
             }
         }).await;
-        match moved {
-            Ok(None) => {}
-            Ok(Some(upstream)) => return upstream,
-            Err(_) => return false,
-        }
+        if let Some(upstream) = ended { return upstream }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::AsyncReadExt;
+
     use super::*;
 
     #[tokio::test]
