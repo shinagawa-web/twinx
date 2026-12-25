@@ -34,7 +34,7 @@ impl Body {
     pub fn trailers(&self) -> Vec<(String, String)> {
         let Some(fields) = self.fields.as_ref().filter(|_| self.state == State::Whole) else { return Vec::new() };
         let lines = crate::vars::text(&fields.kept);
-        lines.split('\n').filter(|l| !l.starts_with("HTTP/")).filter_map(|l| l.trim_end_matches('\r').split_once(':')).map(|(n, v)| (n.to_string(), v.trim_matches(' ').to_string())).collect()
+        lines.split('\n').map(|l| l.trim_end_matches('\r')).filter(|l| !l.is_empty() && !l.starts_with("HTTP/")).map(|l| l.split_once(':').unwrap_or((l, ""))).map(|(n, v)| (n.to_string(), v.trim_matches(' ').to_string())).collect()
     }
 
     pub fn malformed(&self) -> String {
@@ -730,7 +730,7 @@ mod tests {
         assert_eq!(body.take(b"2\r\nab\r\n0\r\nX-A: b \r\nX-B:c", &mut Vec::new()), MORE);
         assert_eq!(body.trailers(), Vec::new());
         assert_eq!(body.take(b"\r\nbad\r\n\r\n", &mut Vec::new()), WHOLE);
-        assert_eq!(body.trailers(), [("X-A".to_string(), "b".to_string()), ("X-B".to_string(), "c".to_string())]);
+        assert_eq!(body.trailers(), [("X-A", "b"), ("X-B", "c"), ("bad", "")].map(|(n, v)| (n.to_string(), v.to_string())));
         let mut body = Body::new(None, true);
         body.take(b"0\r\nX-A: b\r\n\r\n", &mut Vec::new());
         assert_eq!(body.trailers(), Vec::new());
