@@ -102,7 +102,7 @@ for my $p ('imap', 'pop3', 'smtp') {
 push @cases, (
 	{ name => 'OK at once', answers => [$ok{imap}] },
 	{ name => 'WAIT twice', wait => 2, answers => [$wait, $wait, $ok{imap}] },
-	{ name => 'WAIT many times without Auth-Wait', wait => 1,
+	{ name => 'WAIT many times without Auth-Wait', wait => 1, last => 1,
 		answers => [($again) x 30, $wait, $ok{imap}] },
 	{ name => 'OK after WAIT without Auth-Wait', wait => 1,
 		answers => [$again, $ok{imap}, $ok{imap},
@@ -205,7 +205,8 @@ for my $i (0 .. $#cases) {
 		"$name, requests");
 
 	if ($wait) {
-		my $took = @mine ? $mine[-1][1] - $mine[0][1] : 0;
+		my $from = $cases[$i]{last} ? -2 : 0;
+		my $took = @mine > 1 ? $mine[-1][1] - $mine[$from][1] : 0;
 		ok($took > $wait - 0.1 && $took < $wait + 0.9, "$name, waited")
 			or diag("took $took");
 	}
