@@ -1285,7 +1285,8 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
         if !out.is_empty() && !write_all(&mut stream, &out, send).await { return }
         recycle(out);
         c.written();
-        if c.goaway && c.streams.is_empty() { return crate::http::close(&mut stream, lingers).await }
+        let asking = c.block.as_ref().is_some_and(|b| !b.3 && c.dropped != Some(b.0));
+        if c.goaway && c.streams.is_empty() && !asking { return crate::http::close(&mut stream, lingers).await }
         let refused = c.block.as_ref().is_some_and(|b| b.3);
         begun |= c.requests > 0 || partial.is_some() && !refused;
         let unasked = c.streams.is_empty() && (partial.is_none() || refused);
