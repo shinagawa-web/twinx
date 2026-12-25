@@ -1642,7 +1642,7 @@ fn verify_chain<'a>(end: &'a [u8], sent: &'a [CertificateDer], trusted: &'a [Cer
     let mut errors = Vec::new();
     let purpose = |c: &&X509Certificate| c.extended_key_usage().ok().flatten().is_some_and(|u| !if last { u.value.client_auth } else { u.value.server_auth });
     if chain.iter().filter(|c| !is_trusted(c)).any(|c| purpose(&c)) { errors.push("unsuitable certificate purpose") }
-    if chain[1..].iter().any(|c| !c.is_ca() && c.version() != X509Version::V1) { errors.push("invalid CA certificate") }
+    if chain[1..].iter().any(|c| !c.is_ca() && (c.version() != X509Version::V1 || c.subject().as_raw() != c.issuer().as_raw())) { errors.extend(["invalid CA certificate", "unsuitable certificate purpose"]) }
     for (i, c) in chain.iter().enumerate().filter(|_| crls.is_some()) {
         let issuer = chain.get(i + 1).unwrap_or(c);
         let Some(crl) = crls.into_iter().flatten().find(|l| l.issuer == c.issuer().as_raw() && l.signed_by(issuer.public_key())) else { errors.push("unable to get certificate CRL"); continue };
@@ -1994,6 +1994,34 @@ zj0EAwIDSQAwRgIhAKrH2gSMjnYnNwAuqh5X34wyu2L1YI9k8XkzT+cGx1t6AiEA
 -----END X509 CRL-----
 ";
 
+    const OLD_ROOT: &str = "-----BEGIN CERTIFICATE-----
+MIIBDjCBtgIBATAKBggqhkjOPQQDAjATMREwDwYDVQQDDAhvbGRfcm9vdDAgFw0y
+NjEyMjUwMDAzNTRaGA8yMTI2MTIwMTAwMDM1NFowEzERMA8GA1UEAwwIb2xkX3Jv
+b3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASp9yEL/il/2nSBj40i1YqV/Ube
+PX5Uksk9rLCs/hEznUEJbvDvrDA2ktQF7aCuzwT4DScpy1zoTL+rMnQPCmklMAoG
+CCqGSM49BAMCA0cAMEQCIHY1B3ML/zpkl/6KB4NnLRo9C7g31U+V2YWj6t4MyTo8
+AiAjIqfhwa66g4LVvS0KnEgzHauqu1GRK4sJ0x7UsErwAQ==
+-----END CERTIFICATE-----
+";
+    const OLD_INT: &str = "-----BEGIN CERTIFICATE-----
+MIIBDzCBtQIBAjAKBggqhkjOPQQDAjATMREwDwYDVQQDDAhvbGRfcm9vdDAgFw0y
+NjEyMjUwMDAzNTRaGA8yMTI2MTIwMTAwMDM1NFowEjEQMA4GA1UEAwwHb2xkX2lu
+dDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABNWYibpYvmyWlvIbDIBdqvLoL5S3
+U3/m7PNAGz4t9lJDkHQ9f8ptwHE6gtbOv17YuUtOWCyOb00X/uFps+wLCdAwCgYI
+KoZIzj0EAwIDSQAwRgIhAJhEqqNfMhtK4ZttZ31iFgolPkVNG1k38aGE5Xe7cGK2
+AiEA9sdka4SfD2QttQYElgUn3NjNAdDT3RPNxl0SH9ubZT8=
+-----END CERTIFICATE-----
+";
+    const OLD_END: &str = "-----BEGIN CERTIFICATE-----
+MIIBDTCBtAIBAzAKBggqhkjOPQQDAjASMRAwDgYDVQQDDAdvbGRfaW50MCAXDTI2
+MTIyNTAwMDM1NFoYDzIxMjYxMjAxMDAwMzU0WjASMRAwDgYDVQQDDAdvbGRfZW5k
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE57ExMwvR+5k+T+AyiAud2ue4puz9
+LzWi3tr1NUoqL7Xu46GhIYWH32zejIIiI7YHBx3x3lw0XOY2nSPboxsceTAKBggq
+hkjOPQQDAgNIADBFAiAi4yq8e8RK86m9nUQnfmU1j/ZZC8qpauJM1+uZ6QktLAIh
+AOzYkVyGPNNBaETlI8m7qIgDgVDdAhTxJzLzSAe3A6aG
+-----END CERTIFICATE-----
+";
+
     fn der(pem: &str) -> CertificateDer<'static> {
         CertificateDer::from_pem_slice(pem.as_bytes()).unwrap()
     }
@@ -2025,6 +2053,21 @@ zj0EAwIDSQAwRgIhAKrH2gSMjnYnNwAuqh5X34wyu2L1YI9k8XkzT+cGx1t6AiEA
         assert!(verify_chain(&root, &[], &[root.clone()], None, 0, false).is_ok());
         assert_eq!(verify_chain(&root, &[], &[], None, 0, false).map(|_| ()), Err("self-signed certificate"));
         assert_eq!(verify_chain(&int, &[root.clone()], &[], None, 1, false).map(|_| ()), Err("self-signed certificate in certificate chain"));
+    }
+
+    #[test]
+    fn takes_version_1_issuers_as_openssl() {
+        let (root, int, end) = (der(OLD_ROOT), der(OLD_INT), der(OLD_END));
+        for cert in [&root, &int, &end] {
+            assert_eq!(X509Certificate::from_der(cert).unwrap().1.version(), X509Version::V1);
+        }
+        for (last, refused) in [(false, "invalid CA certificate"), (true, "unsuitable certificate purpose")] {
+            let check = |end, sent: &[CertificateDer<'static>], trusted: &[CertificateDer<'static>]| verify_chain(end, sent, trusted, None, 2, last).map(|_| ());
+            assert_eq!(check(&int, &[], &[root.clone()]), Ok(()));
+            assert_eq!(check(&end, &[int.clone()], &[root.clone()]), Err(refused));
+            assert_eq!(check(&end, &[], &[int.clone(), root.clone()]), Err(refused));
+        }
+        assert_eq!(verified(&[end, int], (&[root], None, 2), None), "FAILED:unsuitable certificate purpose");
     }
 
     #[test]
