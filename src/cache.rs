@@ -674,21 +674,15 @@ impl Zone {
 
     pub fn renew(&self, key: &str, (until, updating): (i64, i64), vary: Option<(Vec<String>, &[(String, String)])>) {
         let Some(dir) = &self.dir else { return };
-        let file = self.file(dir, key);
-        let Ok(old) = std::fs::File::open(&file) else { return };
+        let Ok(old) = std::fs::OpenOptions::new().read(true).write(true).open(self.file(dir, key)) else { return };
         let Some((mut e, at, len)) = old.metadata().ok().and_then(|m| located(&old, key, m.len())) else { return };
         (e.until, e.updating) = (until, updating);
         if let Some((names, request)) = vary { e.variant = variant(&digest(main_key(key).0), &names, request); e.vary = names; }
         let mut head = encode(key, &e);
         let end = head.len();
         head[end - 8..].copy_from_slice(&len.to_le_bytes());
-        let _ = write_numbered(&file, &head).and_then(|(mut to, temp)| {
-            let done = std::io::Seek::seek(&mut &old, std::io::SeekFrom::Start(at))
-                .and_then(|_| copied(&old, &mut to, len))
-                .and_then(|()| std::fs::rename(&temp, &file));
-            if done.is_err() { let _ = std::fs::remove_file(&temp); }
-            done
-        });
+        if end as u64 != at || std::os::unix::fs::FileExt::write_all_at(&old, &head, 0).is_err() { return }
+        self.entries.lock().unwrap().remove(key);
     }
 
     fn move_to(&self, file: &std::path::Path, mut temp: Temp) -> Result<Option<std::fs::Metadata>, String> {
@@ -887,20 +881,6 @@ fn numbered(file: &std::path::Path, add: u64) -> std::path::PathBuf {
     name.into()
 }
 
-fn write_numbered(file: &std::path::Path, data: &[u8]) -> std::io::Result<(std::fs::File, std::path::PathBuf)> {
-    let mut temp = numbered(file, 1);
-    loop {
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&temp) {
-            Ok(mut f) => return match std::io::Write::write_all(&mut f, data) {
-                Ok(()) => Ok((f, temp)),
-                Err(e) => { let _ = std::fs::remove_file(&temp); Err(e) }
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => temp = numbered(file, std::process::id().into()),
-            Err(e) => return Err(e),
-        }
-    }
-}
-
 type Kept = (Arc<Entry>, Option<(std::fs::File, std::path::PathBuf)>);
 
 fn opened((entry, file): Kept) -> Option<Found> {
@@ -920,11 +900,6 @@ fn located(f: impl Read, key: &str, size: u64) -> Option<(Entry, u64, u64)> {
     let (main, variant) = main_key(key);
     let same = k == main && variant.is_none_or(|v| e.vary.is_empty() || e.variant == v);
     (same && at.checked_add(len)? == size).then_some((e, at, len))
-}
-
-fn copied(from: impl Read, to: &mut impl std::io::Write, len: u64) -> std::io::Result<()> {
-    let n = std::io::copy(&mut from.take(len), to)?;
-    if n == len { Ok(()) } else { Err(std::io::ErrorKind::UnexpectedEof.into()) }
 }
 
 fn owner_dirs(dir: &std::path::Path) -> std::io::Result<()> {
@@ -974,17 +949,17 @@ fn encode(key: &str, e: &Entry) -> Vec<u8> {
     let headers = || e.headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).chain(e.upstream.iter());
     let (count, size) = headers().fold((13, 0), |(count, size), (n, v)| (count + 2, size + n.len() + v.len()));
     let (ctype, line) = (e.ctype.as_deref().unwrap_or_default(), e.line.as_deref().unwrap_or_default());
-    let mut out = Vec::with_capacity(8 * (count + 2) + size + key.len() + 2 * e.variant.len() + ctype.len() + line.len() + e.body.len() + 128);
+    let mut out = Vec::with_capacity(8 * (count + 2) + size + key.len() + ctype.len() + line.len() + e.body.len() + 256);
     out.extend_from_slice(&(count as u64).to_le_bytes());
     let mut field = |f: &[u8]| {
         out.extend_from_slice(&(f.len() as u64).to_le_bytes());
         out.extend_from_slice(f);
     };
-    field(main_key(key).0.as_bytes());
     field(e.status.to_string().as_bytes());
-    for n in [e.until, e.updating, e.error] { field(n.to_string().as_bytes()); }
-    field(e.vary.join(",").as_bytes());
-    field(e.variant.as_bytes());
+    for n in [e.until, e.updating, e.error] { field(format!("{n:020}").as_bytes()); }
+    field(format!("{:,<128}", e.vary.join(",")).as_bytes());
+    field(format!("{:32}", e.variant).as_bytes());
+    field(main_key(key).0.as_bytes());
     field(e.ctype.is_some().to_string().as_bytes());
     field(ctype.as_bytes());
     field(e.length.map_or_else(String::new, |n| n.to_string()).as_bytes());
@@ -1025,11 +1000,11 @@ fn head(r: &mut impl Read) -> Option<(String, Entry, u64, u64)> {
 }
 
 fn entry(strings: Vec<String>, body: Arc<Vec<u8>>) -> Option<(String, Entry)> {
-    let [key, status, until, updating, error, vary, variant, typed, ctype, length, lined, line, count] = <[String; 13]>::try_from(strings.get(..13)?.to_vec()).ok()?;
+    let [status, until, updating, error, vary, variant, key, typed, ctype, length, lined, line, count] = <[String; 13]>::try_from(strings.get(..13)?.to_vec()).ok()?;
     let mut headers: Vec<(String, String)> = strings[13..].chunks_exact(2).map(|h| (h[0].clone(), h[1].clone())).collect();
     let upstream = headers.split_off(count.parse::<usize>().ok()?.min(headers.len()));
     let vary = vary.split(',').filter(|n| !n.is_empty()).map(str::to_string).collect();
-    Some((key, Entry { status: status.parse().ok()?, ctype: (typed == "true").then_some(ctype), headers, body, length: length.parse().ok(), line: (lined == "true").then_some(line), upstream: upstream.into(), until: until.parse().ok()?, updating: updating.parse().ok()?, error: error.parse().ok()?, vary, variant, stamp: None, at: 0 }))
+    Some((key, Entry { status: status.parse().ok()?, ctype: (typed == "true").then_some(ctype), headers, body, length: length.parse().ok(), line: (lined == "true").then_some(line), upstream: upstream.into(), until: until.parse().ok()?, updating: updating.parse().ok()?, error: error.parse().ok()?, vary, variant: variant.trim_end().to_string(), stamp: None, at: 0 }))
 }
 
 pub fn validity(valid: &[(Option<u16>, Duration)], status: u16) -> Option<Duration> {
@@ -1231,20 +1206,38 @@ mod tests {
     }
 
     #[test]
-    fn renewed_body_copied_from_the_file() {
+    fn renewed_in_place() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let dir = std::env::temp_dir().join(format!("twinx-cache-renew-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let z = Zone::at(dir.clone(), &[1, 2], ("r", 1 << 20), 600, (u64::MAX, 0), (Manager::default(), Manager::default(), false)).unwrap();
+        let open = || Zone::at(dir.clone(), &[1, 2], ("r", 1 << 20), 600, (u64::MAX, 0), (Manager::default(), Manager::default(), false)).unwrap();
+        let z = open();
         let now = crate::clock::seconds();
         let body: Vec<u8> = (0..(3 << 20) + 7).map(|i: usize| (i * 31 % 251) as u8).collect();
         let headers = h(&[("ETag", "\"x\"")]);
-        z.put(("k", "k"), (200, Some("text/plain".into()), headers.clone(), body.clone()), (Some(body.len()), None, Vec::new()), (now - 10, 0, 0), (Vec::new(), &[]), None);
-        z.renew("k", (now + 60, 5), Some((vec!["foo".into()], &h(&[("Foo", "1")]))));
+        z.put(("k", "k"), (200, Some("text/plain".into()), headers.clone(), body.clone()), (Some(body.len()), None, Vec::new()), (now - 10, 0, 7), (Vec::new(), &[]), None);
         let file = z.file(&dir, "k");
-        let (key, e) = decode(&std::fs::read(&file).unwrap()).unwrap();
-        assert_eq!((key.as_str(), e.until, e.updating, e.variant, e.headers, e.length), ("k", now + 60, 5, foo("1"), headers, Some(body.len())));
-        assert!(*e.body == body);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let kept = || { let m = std::fs::metadata(&file).unwrap(); (m.ino(), m.mode(), m.len()) };
+        let before = kept();
+        assert!(z.look("k", &[]).1.is_some_and(|e| !e.fresh()));
+        let long = "x".repeat(128);
+        for (until, updating, names) in [(now + 60, 5, vec!["foo"]), (i64::MAX, i64::MAX, vec![long.as_str()]), (7, -1, vec![]), (i64::MIN, 0, vec!["foo", "bar"]), (now + 90, 12345, vec!["foo"])] {
+            let (names, request) = (strings(&names), h(&[("Foo", "1")]));
+            let v = variant(&digest("k"), &names, &request);
+            z.renew("k", (until, updating), Some((names.clone(), &request)));
+            assert_eq!(kept(), before);
+            let (key, e) = decode(&std::fs::read(&file).unwrap()).unwrap();
+            assert_eq!((key.as_str(), e.until, e.updating, e.error), ("k", until, updating, 7));
+            assert_eq!((&e.vary, &e.variant, &e.headers, e.length), (&names, &v, &headers, Some(body.len())));
+            assert!(*e.body == body);
+            for zone in [&z, &open()] {
+                let e = zone.stale("k").unwrap();
+                assert_eq!((e.until, e.updating, &e.vary, &e.variant), (until, updating, &names, &v));
+                assert!(*e.body == body);
+            }
+        }
         assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
         std::fs::write(&file, b"garbage").unwrap();
         z.renew("k", (now + 90, 0), None);
@@ -1490,24 +1483,6 @@ mod tests {
     }
 
     #[test]
-    fn body_copied_in_pieces() {
-        struct Reads<'a>(&'a [u8], usize);
-        impl Read for Reads<'_> {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> { self.1 = self.1.max(buf.len()); self.0.read(buf) }
-        }
-        struct Sink(Vec<u8>);
-        impl std::io::Write for Sink {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> { self.0.extend_from_slice(buf); Ok(buf.len()) }
-            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
-        }
-        let body: Vec<u8> = (0..(1 << 20) + 3).map(|i: usize| i as u8).collect();
-        let (mut from, mut to) = (Reads(&body, 0), Sink(Vec::new()));
-        copied(&mut from, &mut to, body.len() as u64).unwrap();
-        assert!(to.0 == body && from.1 <= 64 << 10);
-        assert!(copied(&body[..10], &mut Sink(Vec::new()), 11).is_err());
-    }
-
-    #[test]
     fn level_directories_owner_only() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("twinx-cache-mode-{}", std::process::id()));
@@ -1590,7 +1565,9 @@ mod tests {
     #[test]
     fn the_head_of_a_stored_file_keeps_its_form() {
         let e = Entry { status: 200, ctype: Some("a/b".into()), headers: h(&[("X", "1")]), body: Arc::new(b"body".to_vec()), length: Some(4), line: None, upstream: h(&[("Y", "2")]).into(), until: 7, updating: 0, error: -1, vary: vec!["a".into(), "b".into()], variant: "v".into(), stamp: None, at: 0 };
-        let fields = ["k", "200", "7", "0", "-1", "a,b", "v", "true", "a/b", "4", "false", "", "1", "X", "1", "Y", "2"];
+        let vary = format!("a,b{}", ",".repeat(125));
+        let variant = format!("v{}", " ".repeat(31));
+        let fields = ["200", "00000000000000000007", "00000000000000000000", "-0000000000000000001", &vary, &variant, "k", "true", "a/b", "4", "false", "", "1", "X", "1", "Y", "2"];
         let mut form = 17u64.to_le_bytes().to_vec();
         for f in fields.into_iter().chain(["body"]) { form.extend((f.len() as u64).to_le_bytes()); form.extend(f.as_bytes()); }
         assert_eq!(encode("k", &e), form);
@@ -1790,9 +1767,9 @@ mod tests {
         assert_eq!((temp.parent(), entry), (file.parent(), file.file_name().unwrap().as_bytes()));
         assert!(number[0] == b'.' && number[1..].iter().all(u8::is_ascii_digit));
         assert_eq!(loaded_key(&temp), None);
-        let written = write_numbered(&file, b"x").unwrap().1;
-        assert!(written != temp && written.as_os_str().len() == temp.as_os_str().len() && std::fs::read(&written).unwrap() == b"x");
-        std::fs::remove_file(&written).unwrap();
+        let written = z.beside(&dir, &file).unwrap();
+        assert!(written.1 != temp && written.1.as_os_str().len() == temp.as_os_str().len() && written.1.exists());
+        drop(written);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
