@@ -87,13 +87,12 @@ fn tokenize(b: &[u8], limit: usize, out: &mut Vec<(Tok, usize)>) -> Result<(), (
                 i = end - 1;
             }
             b'"' | b'\'' => {
-                let (start, mut raw) = (line, Vec::new());
+                let start = line;
                 i += 1;
                 let from = i;
                 while i < b.len() && b[i] != c {
-                    if b[i] == b'\\' && i + 1 < b.len() { raw.push(b[i]); i += 1; }
+                    if b[i] == b'\\' && i + 1 < b.len() { i += 1; }
                     line += (b[i] == b'\n') as usize;
-                    raw.push(b[i]);
                     i += 1;
                 }
                 too_long(b, from, i, limit, Some(c)).map_err(|e| (e, start))?;
@@ -101,20 +100,19 @@ fn tokenize(b: &[u8], limit: usize, out: &mut Vec<(Tok, usize)>) -> Result<(), (
                 too_long(b, from, i + 1 + blank(b, i + 1), limit, None).map_err(|e| (e, start))?;
                 let next = b.get(i + 1).copied().unwrap_or(b' ');
                 if !b" \t\r\n;{})".contains(&next) { return Err((format!("unexpected \"{}\"", next as char), line)); }
-                out.push((Tok::Word(unescape(utf8(&raw, start)?)), start));
+                out.push((Tok::Word(unescape(utf8(&b[from..i], start)?)), start));
             }
             _ => {
-                let (start, first, mut raw, mut var) = (i, line, Vec::new(), false);
-                while i < b.len() && !b" \t\r\n;".contains(&b[i]) {
+                let (start, first, mut var) = (i, line, false);
+                while i < b.len() && !matches!(b[i], b' ' | b'\t' | b'\r' | b'\n' | b';') {
                     if b[i] == b'{' && !var { break; }
                     var = matches!(b[i], b'$' | b'{');
-                    if b[i] == b'\\' && i + 1 < b.len() { raw.push(b[i]); i += 1; }
+                    if b[i] == b'\\' && i + 1 < b.len() { i += 1; }
                     line += (b[i] == b'\n') as usize;
-                    raw.push(b[i]);
                     i += 1;
                 }
                 too_long(b, start, i + blank(b, i), limit, None).map_err(|e| (e, first))?;
-                out.push((Tok::Word(unescape(utf8(&raw, first)?)), first));
+                out.push((Tok::Word(unescape(utf8(&b[start..i], first)?)), first));
                 continue;
             }
         }
@@ -189,6 +187,7 @@ fn utf8(raw: &[u8], line: usize) -> Result<&[u8], (String, usize)> {
 }
 
 fn unescape(raw: &[u8]) -> String {
+    if !raw.contains(&b'\\') { return crate::vars::text(raw) }
     let (mut out, mut i) = (Vec::with_capacity(raw.len()), 0);
     while i < raw.len() {
         let escaped = raw[i] == b'\\' && matches!(raw.get(i + 1), Some(b'"' | b'\'' | b'\\' | b't' | b'r' | b'n'));
