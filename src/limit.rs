@@ -158,8 +158,33 @@ fn idle(limit: &Limit, v: &[u8], now: u64) -> bool {
     passed >= 60000 && excess <= limit.zone.rate.saturating_mul(passed) / 1000
 }
 
+fn account(limit: &Limit, value: [u8; 16], now: u64) -> (u64, u64) {
+    let v = u128::from_le_bytes(value);
+    let (excess, last) = (v as u64, (v >> 64) as u64);
+    let passed = match now.wrapping_sub(last) as i64 {
+        ..-60000 => 1,
+        ms => ms.max(0) as u64,
+    };
+    let excess = (excess + 1000).saturating_sub(limit.zone.rate.saturating_mul(passed) / 1000);
+    (excess, if passed == 0 { last } else { now })
+}
+
+struct Found<'a> {
+    limit: &'a Limit,
+    key: Vec<u8>,
+    excess: u64,
+    last: bool,
+}
+
 pub fn verdict<'a>(limits: &'a [Limit], r: &Request) -> Option<Verdict<'a>> {
     let now = crate::clock::tick_msec();
+    match look_up(limits, r, now) {
+        Ok(found) => settle(found, now),
+        Err(verdict) => Some(verdict),
+    }
+}
+
+fn look_up<'a>(limits: &'a [Limit], r: &Request, now: u64) -> Result<Vec<Found<'a>>, Verdict<'a>> {
     let mut found = Vec::new();
     for (i, limit) in limits.iter().enumerate() {
         let key = key(&limit.zone.key, r);
@@ -170,18 +195,25 @@ pub fn verdict<'a>(limits: &'a [Limit], r: &Request) -> Option<Verdict<'a>> {
             if !last { return v.is_none().then(|| stored(0, 0)) }
             (over <= limit.burst).then(|| stored(over, now))
         }, |v| idle(limit, v, now));
-        if !kept { return Some(Verdict::Full(&limit.zone)) }
-        let excess = over;
-        if excess > limit.burst { return Some(Verdict::Reject(excess, &limit.zone.name)) }
-        found.push((limit, key, excess, last));
+        if !kept { return Err(Verdict::Full(&limit.zone)) }
+        if over > limit.burst { return Err(Verdict::Reject(over, &limit.zone.name)) }
+        found.push(Found { limit, key, excess: over, last });
     }
-    for (limit, key, excess, _) in found.iter().filter(|f| !f.3) {
-        shm(&limit.zone.shm).update(key, |_| Some(stored(*excess, now)), |v| idle(limit, v, now));
+    Ok(found)
+}
+
+fn settle(mut found: Vec<Found>, now: u64) -> Option<Verdict> {
+    for Found { limit, key, excess, .. } in found.iter_mut().filter(|f| !f.last) {
+        shm(&limit.zone.shm).update(key, |v| {
+            let (over, last) = v.map_or((*excess, now), |v| account(limit, v, now));
+            *excess = over;
+            Some(stored(over, last))
+        }, |v| idle(limit, v, now));
     }
-    let delay = |(l, _, e, _): &&(&Limit, Vec<u8>, u64, bool)| e.saturating_sub(l.delay) * 1000 / l.zone.rate;
+    let delay = |f: &Found| f.excess.saturating_sub(f.limit.delay) * 1000 / f.limit.zone.rate;
     let last = found.last()?;
-    let most = found.iter().rev().fold(last, |most, f| if delay(&f) > delay(&most) { f } else { most });
-    Some(Verdict::Pass(delay(&most), most.2, &most.0.zone.name))
+    let most = found.iter().rev().fold(last, |most, f| if delay(f) > delay(most) { f } else { most });
+    Some(Verdict::Pass(delay(most), most.excess, &most.limit.zone.name))
 }
 
 #[cfg(test)]
@@ -333,6 +365,36 @@ mod tests {
         let both = [short.clone(), long];
         assert!(matches!(verdict(&both, &r), Some(Verdict::Full(z)) if z.name == "req_full"));
         assert_eq!(short.zone.shm.get().unwrap().get(b"short", 0), Some(stored(0, 0).to_vec()));
+    }
+
+    #[test]
+    fn requests_whose_steps_are_interleaved_are_all_counted() {
+        let zone = |name: &str| crate::shm::zone_of(name, 32 << 10, crate::shm::REQ_SLOT).unwrap();
+        let limit = |name: &str, rate, delay| {
+            let shm = Shm::new();
+            shm.set(zone(name)).unwrap();
+            Limit { zone: Arc::new(Zone { name: name.into(), key: Template::parse("k").unwrap(), rate, shm, alerts: OnceLock::new() }), burst: 5000, delay }
+        };
+        let limits = [limit("req_interleaved_a", 1000, 0), limit("req_interleaved_b", 1000000, u64::MAX)];
+        let r = crate::vars::tests::request();
+        let now = 1_000_000;
+        let step = |now| look_up(&limits, &r, now).ok().unwrap();
+        let (first, second, third) = (step(now), step(now), step(now - 5));
+        let passed = |found, now| match settle(found, now) {
+            Some(Verdict::Pass(delay, excess, name)) => (delay, excess, name.to_string()),
+            _ => panic!("not passed"),
+        };
+        assert_eq!(passed(first, now).0, 0);
+        assert_eq!(passed(second, now), (1000, 1000, "req_interleaved_a".into()));
+        assert_eq!(passed(third, now - 5), (2000, 2000, "req_interleaved_a".into()));
+        assert_eq!(limits[0].zone.shm.get().unwrap().get(b"k", 0), Some(stored(2000, now).to_vec()));
+    }
+
+    #[test]
+    fn the_second_step_takes_the_time_passed_as_nginx_does() {
+        let limit = Limit { zone: Arc::new(Zone { name: "account".into(), key: Template::parse("k").unwrap(), rate: 1000, shm: Shm::new(), alerts: OnceLock::new() }), burst: 0, delay: 0 };
+        let at = |now| account(&limit, stored(3000, 100_000), now);
+        assert_eq!([100_000, 100_500, 104_000, 99_999, 40_000, 39_999].map(at), [(4000, 100_000), (3500, 100_500), (0, 104_000), (4000, 100_000), (4000, 100_000), (3999, 39_999)]);
     }
 
     #[test]
