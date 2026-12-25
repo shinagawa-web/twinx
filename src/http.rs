@@ -6683,10 +6683,19 @@ fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<Whole<'_>>)
         let head_method = handed.map_or_else(|| req.starts_with(b"HEAD "), |h| h.0);
         let mut cut = false;
         if conn.slot.is_some() {
-            bytes[2] += handed.map_or(0, |h| h.1 as u64) + send_with(s, req, file, send).await?;
-            if let Some(u) = unread {
-                cut = Box::pin(pass_body_over_h2(u, client.as_deref_mut().ok_or(Other(String::new()))?, max, (s, send), ended, conn.slot.as_ref(), (level.grpc, watch))).await?;
-            }
+            let head = handed.map_or(0, |h| h.1 as u64);
+            let sent;
+            (sent, cut) = Box::pin(async {
+                let headed = conn.slot.as_ref().map(|slot| slot.lock().unwrap().headed.clone()).unwrap_or_default();
+                let (sent, answered) = send_until_headed(s, (req, file), send, headed, unread.is_none() && file.is_none()).await?;
+                let cut = match unread {
+                    Some(u) if answered => { u.cut |= u.left > 0 || u.chunked.is_some(); true }
+                    Some(u) => pass_body_over_h2(u, client.as_deref_mut().ok_or(Other(String::new()))?, max, (s, send), ended, conn.slot.as_ref(), (level.grpc, watch)).await?,
+                    None => answered,
+                };
+                Ok((sent, cut))
+            }).await?;
+            bytes[2] += head + sent;
             bytes[2] += conn.slot.as_ref().map_or(0, |slot| std::mem::take(&mut slot.lock().unwrap().passed));
         } else {
             let alone = unread.is_none() && file.is_none_or(|f| f.1 == 0);
@@ -7108,6 +7117,32 @@ fn file_reads(level: &Level, ssl: bool) -> crate::spool::Reads {
 type Whole<'a> = (&'a std::fs::File, u64, bool, crate::spool::Reads);
 
 type Upload<'a> = (&'a [u8], Option<Whole<'a>>, Option<(&'a mut Unread, &'a mut Stream, u64)>);
+
+async fn send_until_headed(s: &mut Stream, (req, file): (&[u8], Option<Whole<'_>>), send: Option<Duration>, headed: Arc<tokio::sync::Notify>, whole: bool) -> Result<(u64, bool), NoAnswer> {
+    let (sent, failed) = (Cell::new(0), Cell::new(false));
+    let went = {
+        let link = RefCell::new(&mut *s);
+        let mut to = Sending { to: Writing(&link), sent: &sent, failed: &failed };
+        tokio::select! {
+            biased;
+            went = send_with(&mut to, req, file, send) => Some(went),
+            () = headed.notified(), if whole => None,
+        }
+    };
+    match went {
+        Some(Ok(_)) => return Ok((sent.get(), false)),
+        Some(Err(e)) => if !failed.get() || crate::stream::at_once(headed.notified()).await.is_none() { return Err(e) },
+        None => if let Some((mut to, asking)) = s.split_off() {
+            let rest = req[sent.get() as usize..].to_vec();
+            s.pumped(crate::clock::spawn_local(async move {
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut to, &rest).await;
+                let _held = (to, asking);
+                std::future::pending().await
+            }));
+        },
+    }
+    Ok((sent.get(), true))
+}
 
 async fn send_until_answered(s: &mut Stream, (head, file, mut body): Upload<'_>, send: Option<Duration>, (answer, most, cgi): (&mut Vec<u8>, usize, bool)) -> Result<(u64, bool), NoAnswer> {
     let (link, sent, failed) = (RefCell::new(s), Cell::new(0), Cell::new(false));
