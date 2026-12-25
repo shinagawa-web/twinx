@@ -144,7 +144,7 @@ pub fn ocsp_zone(value: &str, page_size: u64) -> Result<Option<(String, u64)>, S
     Ok(Some((name.to_string(), n)))
 }
 
-pub fn ocsp_responder_addrs(url: Option<&str>, host: &dyn crate::host::Host) -> Result<Vec<std::net::SocketAddr>, String> {
+pub fn ocsp_responder_addrs(url: Option<&str>, host: &dyn crate::host::Host) -> Result<Vec<core::net::SocketAddr>, String> {
     let Some(url) = url.filter(|u| !u.is_empty()) else { return Ok(Vec::new()) };
     crate::tls_keys::responder_addrs(url, host).map_err(|e| format!("{e} in \"ssl_ocsp_responder\""))
 }

@@ -13,7 +13,7 @@ pub struct Stapling {
 pub struct Ocsp {
     pub leaf: bool,
     pub responder: Option<String>,
-    pub addrs: Vec<std::net::SocketAddr>,
+    pub addrs: Vec<core::net::SocketAddr>,
     pub cache: Option<String>,
 }
 
