@@ -1783,6 +1783,7 @@ dependencies = [
  "p521",
  "pkcs8",
  "regex",
+ "regex-syntax",
 ]
 
 [[package]]
