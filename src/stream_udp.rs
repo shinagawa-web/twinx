@@ -22,6 +22,10 @@ pub fn copies() -> Vec<(UdpSocket, SocketAddr)> {
     SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().filter_map(|(s, a)| Some((s.try_clone().ok()?, *a))).collect()
 }
 
+pub fn addresses() -> Vec<SocketAddr> {
+    SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().map(|s| s.1).collect()
+}
+
 pub fn fds() -> Vec<std::os::fd::RawFd> {
     SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().map(|s| std::os::fd::AsRawFd::as_raw_fd(&s.0)).collect()
 }
