@@ -556,6 +556,7 @@ pub struct ServerTls {
     crls: Option<Arc<[Crl]>>,
     depth: usize,
     named: Option<Named>,
+    no_version: bool,
     ocsp: Option<crate::ocsp::Ocsp>,
     #[allow(dead_code)]
     pub(crate) ktls: bool,
@@ -944,7 +945,8 @@ pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Path>), named: Opt
     let suites = CryptoProvider { cipher_suites: suites(&ciphers), kx_groups: groups(&curves), ..(*provider()).clone() };
     let versions: Vec<_> = [&rustls::version::TLS12, &rustls::version::TLS13].into_iter().zip(options.protocols).filter_map(|(v, on)| on.then_some(v)).collect();
     let loaded = fixed.clone();
-    let (versions, fixed) = if versions.is_empty() { (vec![&rustls::version::TLS13], Vec::new()) } else { (versions, fixed) };
+    let no_version = versions.is_empty();
+    let (versions, fixed) = if no_version { (vec![&rustls::version::TLS13], Vec::new()) } else { (versions, fixed) };
     let builder = ServerConfig::builder_with_provider(Arc::new(suites)).with_protocol_versions(&versions).map_err(|e| e.to_string())?;
     let cas = if options.verify { ca_names(options.client_ca.as_deref())? } else { Vec::new() };
     let builder = if options.verify { builder.with_client_cert_verifier(Arc::new(AnyClient(provider().signature_verification_algorithms, cas.clone()))) } else { builder.with_no_client_auth() };
@@ -976,7 +978,7 @@ pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Path>), named: Opt
         crate::ktls::ask();
         config.key_log = Arc::new(crate::ktls::TrafficLog);
     }
-    Ok(ServerTls { config: Arc::new(config), trusted, crls: options.crl.as_deref().map(crls).transpose()?, depth: options.depth, named, ocsp: options.ocsp, ktls: options.ktls, warnings, main_logs })
+    Ok(ServerTls { config: Arc::new(config), trusted, crls: options.crl.as_deref().map(crls).transpose()?, depth: options.depth, named, no_version, ocsp: options.ocsp, ktls: options.ktls, warnings, main_logs })
 }
 
 impl ServerTls {
@@ -1005,6 +1007,7 @@ impl ServerTls {
 
     pub fn with_files(&self, files: &[(PathBuf, PathBuf)]) -> Option<Result<Arc<ServerConfig>, String>> {
         let n = self.named.as_ref()?;
+        if self.no_version { return Some(Ok(self.config.clone())) }
         let mut keys = Vec::new();
         for (c, k) in files {
             match cached((c, k, n.passwords.as_deref()), n.cache.as_deref(), &certified) {
@@ -1019,7 +1022,7 @@ impl ServerTls {
     }
 
     fn for_connection(&self, (peer, local): (SocketAddr, SocketAddr), name: &str) -> Option<Result<Arc<ServerConfig>, String>> {
-        let Some(n) = &self.named else { return Some(Ok(self.config.clone())) };
+        let Some(n) = self.named.as_ref().filter(|_| !self.no_version) else { return Some(Ok(self.config.clone())) };
         let r = crate::vars::Request::connection(peer, local, Some(Arc::new(Session { server_name: name.to_string(), ..Session::default() })));
         let sent = crate::vars::Sent::default();
         let mut keys = Vec::new();
